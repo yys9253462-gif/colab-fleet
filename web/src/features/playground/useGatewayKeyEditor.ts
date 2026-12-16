@@ -1,11 +1,12 @@
 import { computed, reactive, ref, watch } from "vue";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatShortTime } from "@/shared/utils/format";
 import {
   computeExpiryIso,
+  gatewayKeyPath,
   normalizeAllowedModels,
   toggleScopeWithMcpRule,
   toLocalDatetimeInput,
@@ -186,16 +187,16 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
 
   const patchPolicyMutation = useMutation({
     mutationFn: (payload: {
-      id: string;
+      path: string;
       body: {
-        name: string;
-        rate_limit_rpm: number;
-        scopes: string[];
+        name?: string;
+        rate_limit_rpm?: number;
+        scopes?: string[];
         expires_at?: string;
-        allowed_models: string[];
+        allowed_models?: string[];
       };
     }) =>
-      apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(payload.id)}`, {
+      apiFetch<PolicyGatewayKey>(payload.path, {
         method: "PATCH",
         body: payload.body
       }),
@@ -203,9 +204,16 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
       ui.notify("success", `密钥「${updated.name}」策略已热更新`, "新权限与限速已实时生效，无需更换密钥明文");
       cancelEdit();
       void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+      if (updated.fixed_mode) {
+        void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+      }
     },
     onError: (err) => {
       formError.value = err instanceof Error ? err.message : "保存密钥策略失败";
+      if (err instanceof ApiError && err.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+        void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+      }
     }
   });
 
@@ -232,14 +240,16 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
     const rpm = Math.max(1, Math.min(10000, Math.round(Number(form.rate_limit_rpm) || 60)));
 
     if (editingKey.value) {
+      // 改备注或续期时不得把旧授权、原有有效期等字段覆盖回服务器。
+      const original = editingKey.value;
       patchPolicyMutation.mutate({
-        id: editingKey.value.id,
+        path: gatewayKeyPath(original),
         body: {
-          name: cleanName,
-          rate_limit_rpm: rpm,
-          scopes: [...form.scopes],
-          ...(preserveOrigExpiry ? {} : { expires_at: expiresIso }),
-          allowed_models: cleanModels
+          ...(cleanName === original.name ? {} : { name: cleanName }),
+          ...(rpm === original.rate_limit_rpm ? {} : { rate_limit_rpm: rpm }),
+          ...(JSON.stringify(form.scopes) === JSON.stringify(original.scopes || []) ? {} : { scopes: [...form.scopes] }),
+          ...(preserveOrigExpiry || expiresIso === (original.expires_at || "") ? {} : { expires_at: expiresIso }),
+          ...(JSON.stringify(cleanModels) === JSON.stringify(original.allowed_models || []) ? {} : { allowed_models: cleanModels })
         }
       });
     } else {

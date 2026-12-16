@@ -7,7 +7,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, r
 import { useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Activity, ChevronLeft, ChevronRight, Layers, RefreshCw, Rocket, Search, Trash2, X } from "lucide-vue-next";
-import { apiFetch, resolveApiUrl } from "@/shared/api/client";
+import { ApiError, apiFetch, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
@@ -23,6 +23,7 @@ import OnlineNodesBanner, { type MergedNodeStatus } from "./OnlineNodesBanner.vu
 const DeployProgressPanel = defineAsyncComponent(lazyModule("DeployProgressPanel", () => import("../recipes/DeployProgressPanel.vue")));
 const TuningReconfigureModal = defineAsyncComponent(lazyModule("TuningReconfigureModal", () => import("./TuningReconfigureModal.vue")));
 import { buildParamBadges, resolveCardTelemetry } from "./deploymentHelpers";
+import { sameModel, syncDeploymentKeys } from "./deploymentKeySync";
 import { isSshNode } from "../recipes/nodeSource";
 import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";
 import { useNodeAccountPoints } from "../accounts/useNodeAccountPoints";
@@ -126,7 +127,7 @@ function reconcileFreshKeyMap(list: RecipeDeploymentOut[], listFetchedAt: number
   const byId = new Map(list.map((d) => [d.id, d]));
   for (const [depId, meta] of Array.from(freshKeyMeta.entries())) {
     const dep = byId.get(depId);
-    if (!dep || !isActiveStatus(dep.status)) {
+    if (!dep || !isActiveStatus(dep.status) || dep.gateway_access?.key_unavailable_reason) {
       clearFreshKey(depId);
       continue;
     }
@@ -168,13 +169,19 @@ function reconcileFreshKeyMap(list: RecipeDeploymentOut[], listFetchedAt: number
 
 const tuningTarget = ref<RecipeDeploymentOut | null>(null);
 const tuningOpen = ref(false);
-const rotateTarget = ref<RecipeDeploymentOut | null>(null);
+// 确认范围按打开弹窗时的状态锁定，不随后台列表刷新改变，也不复制明文密钥。
+function keyTarget({ id, mode, model_name, fixed_model_key, gateway_access }: RecipeDeploymentOut) {
+  return { id, mode, model_name, fixed_model_key, key_version: gateway_access?.key_version };
+}
+type KeyTarget = ReturnType<typeof keyTarget>;
+const rotateTarget = ref<KeyTarget | null>(null);
+const fixedTarget = ref<KeyTarget | null>(null);
 const stopTarget = ref<RecipeDeploymentOut | null>(null);
 const pruneOpen = ref(false);
 const heartbeatingNodes = reactive(new Set<string>());
 const updatingKeepAlive = reactive(new Set<string>());
 
-const depsQuery = useQuery(deploymentListQuery({ limit: 100 }));
+const depsQuery = useQuery({ ...deploymentListQuery({ limit: 100 }), staleTime: 0 });
 const needsActiveSupplement = computed(() => {
   const data = depsQuery.data.value;
   if (!data) return false;
@@ -186,6 +193,7 @@ const needsActiveSupplement = computed(() => {
 });
 const activeDepsQuery = useQuery({
   ...deploymentListQuery({ status: "active", limit: 200 }),
+  staleTime: 0,
   enabled: needsActiveSupplement
 });
 const accountsQuery = useAccountSummary(60_000);
@@ -487,8 +495,12 @@ async function refreshAfterTuning(updated: RecipeDeploymentOut): Promise<void> {
   }
   const lists = { queryKey: ["recipe-deployments"] };
   const nodes = { queryKey: ["pool-nodes"] };
-  await Promise.all([queryClient.cancelQueries(lists), queryClient.cancelQueries(nodes)]);
-  await Promise.all([queryClient.invalidateQueries(lists), queryClient.invalidateQueries(nodes)]);
+  await Promise.all([
+    queryClient.cancelQueries(nodes).then(() => queryClient.invalidateQueries(nodes)),
+    id && id !== updated.id
+      ? syncDeploymentKeys(queryClient, updated, false, [id])
+      : queryClient.cancelQueries(lists).then(() => queryClient.invalidateQueries(lists))
+  ]);
 }
 
 async function refreshAfterTuningError(id: string): Promise<void> {
@@ -705,22 +717,70 @@ watch(
 
 watch(() => [...startingDeploymentIds.value].sort().join(","), () => syncStartingPoll(), { immediate: true });
 
+async function applyKeyChange(updated: RecipeDeploymentOut, split = false) {
+  for (const dep of deployments.value) {
+    if (dep.id === updated.id || ((updated.fixed_model_key || split) && sameModel(dep, updated))) {
+      clearFreshKey(dep.id);
+    }
+  }
+  const previous = deployments.value.find(dep => dep.id === updated.id);
+  recordFreshKey(updated, previous?.gateway_access);
+  await syncDeploymentKeys(queryClient, updated, split);
+}
+
+function keyActionPath(target: KeyTarget, action: "rotate-key" | "fixed-key") {
+  const params = new URLSearchParams({ expected_binding: target.fixed_model_key ? "fixed" : "independent" });
+  if (target.key_version) params.set("expected_key_version", target.key_version);
+  return `/api/recipes/deployments/${encodeURIComponent(target.id)}/${action}?${params}`;
+}
+
+async function keyActionFailed(err: Error, target: KeyTarget, title: string) {
+  const detail = deploymentMessage(target.id, err.message);
+  if (!(err instanceof ApiError && err.status === 409)) {
+    ui.notify("error", title, detail);
+    return;
+  }
+  fixedTarget.value = null;
+  rotateTarget.value = null;
+  ui.notify("error", "请核对最新密钥设置后重新确认", detail);
+  for (const dep of deployments.value) {
+    if (dep.mode === target.mode && dep.model_name === target.model_name) clearFreshKey(dep.id);
+  }
+  await Promise.all(["recipe-deployments", "gateway-keys"].map(async name => {
+    const filter = { queryKey: [name] };
+    await queryClient.cancelQueries(filter);
+    queryClient.removeQueries({ ...filter, type: "inactive" });
+    await queryClient.invalidateQueries(filter);
+  }));
+}
+
+const fixedKeyMutation = useMutation({
+  mutationFn: (target: KeyTarget) =>
+    apiFetch<RecipeDeploymentOut>(keyActionPath(target, "fixed-key"), {
+      method: "PUT", body: { enabled: !target.fixed_model_key }
+    }),
+  onSuccess: async updated => {
+    await applyKeyChange(updated, !updated.fixed_model_key);
+    fixedTarget.value = null;
+    ui.notify("success", updated.fixed_model_key ? "已开启固定密钥" : "已关闭固定密钥",
+      updated.fixed_model_key ? "同一模式下该模型的所有显卡已共用这把密钥，停服后仍保留。" : "本卡密钥已保留，其他显卡已恢复独立密钥。");
+  },
+  onError: (err, target) => keyActionFailed(err, target, "更改固定密钥失败")
+});
+
 const rotateKeyMutation = useMutation({
-  mutationFn: (depId: string) =>
-    apiFetch<RecipeDeploymentOut>(`/api/recipes/deployments/${encodeURIComponent(depId)}/rotate-key`, {
+  mutationFn: (target: KeyTarget) =>
+    apiFetch<RecipeDeploymentOut>(keyActionPath(target, "rotate-key"), {
       method: "POST",
       body: { revoke_previous: true }
     }),
-  onSuccess: (updated) => {
-    const prevAccess = deployments.value.find((d) => d.id === updated.id)?.gateway_access;
+  onSuccess: async (updated) => {
+    await applyKeyChange(updated);
     rotateTarget.value = null;
-    recordFreshKey(updated, prevAccess);
-    ui.notify("success", `模型「${updated.model_name}」专属密钥已重签`, "请立即复制保存新明文密钥");
-    void queryClient.cancelQueries({ queryKey: ["recipe-deployments"] }).finally(() => {
-      void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
-    });
+    ui.notify("success", `模型「${updated.model_name}」密钥已重签`,
+      updated.fixed_model_key ? "所有显卡已同步，请更新客户端密钥。" : "请更新客户端密钥。");
   },
-  onError: (err, id) => ui.notify("error", "重签密钥失败", deploymentMessage(id, err instanceof Error ? err.message : undefined))
+  onError: (err, target) => keyActionFailed(err, target, "重签密钥失败")
 });
 
 const heartbeatMutation = useMutation({
@@ -812,7 +872,7 @@ const stopMutation = useMutation({
           const hadActive = (old.items || []).some((d) => d.id === depId && isActiveStatus(d.status));
           return {
             ...old,
-            items: (old.items || []).map((d) => (d.id === depId ? { ...d, status: "stopped" } : d)),
+            items: (old.items || []).map((d) => (d.id === depId ? { ...d, status: "stopped", gateway_access: undefined } : d)),
             running_count:
               hadActive && old.running_count !== undefined
                 ? Math.max(0, old.running_count - 1)
@@ -822,6 +882,7 @@ const stopMutation = useMutation({
       );
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] }),
+        queryClient.invalidateQueries({ queryKey: ["gateway-keys"] }),
         queryClient.invalidateQueries({ queryKey: ["pool-nodes"] })
       ]);
     })();
@@ -1112,14 +1173,15 @@ function refreshAll(): void {
         :fresh-key="freshKeyMap[dep.id]"
         :probing="pendingProbes.has(dep.id)"
         :probe-error="probeErrors[dep.id]"
-        :rotating="rotateKeyMutation.isPending.value"
+        :rotating="rotateKeyMutation.isPending.value || fixedKeyMutation.isPending.value"
         :heartbeating="heartbeatingNodes.has(dep.node_id)"
         :toggling-keep-alive="updatingKeepAlive.has(dep.node_id)"
         @refresh-telemetry="refreshProbe"
         @open-progress="openProgress"
         @open-playground="goPlayground"
         @open-tuning="(d) => { tuningTarget = d; tuningOpen = true; }"
-        @request-rotate-key="(d) => { rotateTarget = d; }"
+        @request-rotate-key="(d) => { rotateTarget = keyTarget(d); }"
+        @request-fixed-key="(d) => { fixedTarget = keyTarget(d); }"
         @heartbeat="sendHeartbeat"
         @toggle-keep-alive="(node) => updateKeepAlive(node, !node.keep_alive_enabled, Number(node.keep_alive_interval_seconds) || 300)"
         @change-keep-alive-interval="({ node, intervalSeconds }) => updateKeepAlive(node, true, intervalSeconds)"
@@ -1194,21 +1256,34 @@ function refreshAll(): void {
       @submission-failed="refreshAfterTuningError"
     />
     <ConfirmActionModal
+      :open="Boolean(fixedTarget)"
+      :title="fixedTarget?.fixed_model_key ? '关闭固定密钥' : '开启固定密钥'"
+      :description="`此操作影响当前运行模式下，模型标识为「${fixedTarget?.model_name || ''}」的所有显卡。`"
+      :bullets="fixedTarget?.fixed_model_key
+        ? ['本卡保留当前密钥。其他在线卡将各自获得新的独立密钥，请更新对应客户端。', '此后每次部署独立签发密钥，停服时自动吊销。']
+        : ['所有在线卡将改用本卡密钥。其他卡原有的专属密钥立即失效，请更新对应客户端。', '停服后保留这把密钥，换卡部署也会沿用。在任意一张卡上重签都会同步更新。']"
+      tone="warning"
+      :confirm-label="fixedTarget?.fixed_model_key ? '确认关闭固定密钥' : '确认开启固定密钥'"
+      :loading="fixedKeyMutation.isPending.value"
+      @update:open="(v) => { if (!v) fixedTarget = null; }"
+      @confirm="() => { if (fixedTarget) fixedKeyMutation.mutate(fixedTarget); }"
+    />
+    <ConfirmActionModal
       :open="Boolean(rotateTarget)"
-      title="确认重签模型专属密钥"
+      :title="rotateTarget?.fixed_model_key ? '确认重签模型固定密钥' : '确认重签模型专属密钥'"
       :description="`即将为在线模型「${rotateTarget?.model_name || ''}」生成全新的专属接口密钥。`"
-      :bullets="['旧专属密钥将立即吊销失效，已配置的外部客户端需更新为新密钥', '模型推理进程零中断，新明文仅展示一次请及时保存']"
+      :bullets="[rotateTarget?.fixed_model_key ? '当前模式下该模型的所有显卡将同步使用新密钥，停服后仍保留。' : '本次只更新这张卡上的部署密钥。', '旧密钥将立即失效，使用它的客户端需更新为新密钥。']"
       tone="warning"
       confirm-label="确认重签新密钥"
       :loading="rotateKeyMutation.isPending.value"
       @update:open="(v) => { if (!v) rotateTarget = null; }"
-      @confirm="() => { if (rotateTarget) rotateKeyMutation.mutate(rotateTarget.id); }"
+      @confirm="() => { if (rotateTarget) rotateKeyMutation.mutate(rotateTarget); }"
     />
     <ConfirmActionModal
       :open="Boolean(stopTarget)"
       title="确认下线停服在线模型"
       :description="`即将停止运行在「${stopTarget ? displayNode(stopTarget) : ''}」上的模型「${stopTarget?.model_name || ''}」，释放显存并关闭对应推理路由。`"
-      :bullets="['远端推理进程与端口将被安全清理，绑定专属密钥同步停用', '显卡节点本身保持在线不被释放，可随时部署新模型']"
+      :bullets="[stopTarget?.fixed_model_key ? '停服后保留固定密钥。其他卡可以继续使用，下次部署同一模型时自动沿用。' : '远端推理进程与端口将被安全清理，绑定专属密钥同步停用', '显卡节点本身保持在线不被释放，可随时部署新模型']"
       tone="danger"
       confirm-label="确认下线停服"
       :loading="stopMutation.isPending.value"

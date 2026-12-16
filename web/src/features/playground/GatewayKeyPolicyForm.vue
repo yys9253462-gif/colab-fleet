@@ -99,7 +99,7 @@ const {
       <div class="space-y-2 rounded-xl border border-nexus-border/80 bg-nexus-surface/65 p-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-medium text-nexus-text">授权作用域（至少选 1 项）</span>
-          <div class="flex flex-wrap items-center gap-1.5">
+          <div v-if="!editingKey?.fixed_model" class="flex flex-wrap items-center gap-1.5">
             <span class="text-[10px] text-nexus-muted">场景快选：</span>
             <button
               v-for="preset in SCOPE_SCENARIO_PRESETS"
@@ -130,10 +130,11 @@ const {
             {{ sc.label }}
           </button>
 
-          <span class="mx-0.5 hidden h-4 w-px bg-nexus-border sm:inline-block" aria-hidden="true" />
+          <span v-if="!editingKey?.fixed_model" class="mx-0.5 hidden h-4 w-px bg-nexus-border sm:inline-block" aria-hidden="true" />
 
           <!-- MCP 智能体读写分权互斥双胶囊 -->
           <button
+            v-if="!editingKey?.fixed_model"
             type="button"
             title="允许调用 6 项只读查询工具（概览/账号/节点/模型/配方/账单），禁止远端执行与释放显卡"
             class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px]"
@@ -148,6 +149,7 @@ const {
             智能体只读（推荐）
           </button>
           <button
+            v-if="!editingKey?.fixed_model"
             type="button"
             title="开放全部 11 项智能体工具，包含远端代码执行、抢卡、部署与释放节点，请谨慎授予"
             class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px]"
@@ -206,12 +208,15 @@ const {
 
         <!-- 模型白名单限制 -->
         <div class="space-y-2 rounded-xl border border-nexus-border/80 bg-nexus-surface/65 p-3">
+          <p v-if="editingKey?.fixed_mode && !editingKey.fixed_model" class="text-[11px] text-nexus-muted">
+            这把独立密钥仍保留原模型和运行模式限制。修改授权模型或授予智能体权限后，将恢复普通密钥的访问规则。
+          </p>
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="inline-flex items-center gap-1 font-medium text-nexus-text">
               <Layers class="h-3.5 w-3.5 text-indigo-500" />
               模型调用白名单
             </span>
-            <div class="inline-flex rounded-lg border border-nexus-border bg-nexus-elevated p-0.5 text-[11px] sm:text-[10px]">
+            <div v-if="!editingKey?.fixed_model" class="inline-flex rounded-lg border border-nexus-border bg-nexus-elevated p-0.5 text-[11px] sm:text-[10px]">
               <button
                 type="button"
                 class="min-h-[32px] rounded-md px-2.5 py-1 font-medium transition sm:min-h-[26px] sm:px-2 sm:py-0.5"
@@ -231,7 +236,11 @@ const {
             </div>
           </div>
 
-          <div v-if="!form.restrictModels" class="text-[11px] text-nexus-muted">
+          <div v-if="editingKey?.fixed_model" class="break-all text-[11px] text-nexus-muted">
+            <p class="mb-1 font-medium text-nexus-text">{{ editingKey.fixed_model }}</p>
+            固定密钥只允许调用此模型，不能修改白名单或授权智能体。策略变更对所有关联显卡生效。
+          </div>
+          <div v-else-if="!form.restrictModels" class="text-[11px] text-nexus-muted">
             当前允许访问授权作用域内的全部在线模型；切至「仅限指定模型」可锁定单模型或指定模型组。
           </div>
           <div v-else class="space-y-2">

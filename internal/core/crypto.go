@@ -100,6 +100,14 @@ func HashToken(rawToken string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// GatewayKeyVersion 返回管理页面用于比较版本的不透明标识。不能作为网关凭据使用。
+func GatewayKeyVersion(id, keyHash string) string {
+	if id == "" || keyHash == "" {
+		return ""
+	}
+	return HashToken("gateway-key-version:v1\x00" + id + "\x00" + keyHash)[:32]
+}
+
 // RandomURLToken 生成指定随机字节数对应的安全网址编码令牌。
 func RandomURLToken(byteLen int) (string, error) {
 	buf := make([]byte, byteLen)

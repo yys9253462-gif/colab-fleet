@@ -2,7 +2,7 @@
 import "./gatewayDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 统一网关密钥企业级细粒度策略治理抽屉（新建/在线编辑、有效期与临期倒计时、模型白名单多选、MCP 读写分级与 24 小时用量统计）
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   Activity,
@@ -14,7 +14,7 @@ import {
   ShieldAlert,
   Trash2
 } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCompactNumber, formatLatencyMs, formatShortTime } from "@/shared/utils/format";
@@ -25,9 +25,10 @@ import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import GatewayRequestsTab from "./GatewayRequestsTab.vue";
 import GatewayKeyPolicyForm from "./GatewayKeyPolicyForm.vue";
 import { useGatewayKeyEditor, type PolicyGatewayKey } from "./useGatewayKeyEditor";
-import { normalizeAllowedModels, resolveKeyLifecycle, scopeShortLabel, type PolicyGatewayKeyLike } from "./gatewayKeyPolicy";
+import { gatewayKeyPath, normalizeAllowedModels, resolveKeyLifecycle, scopeShortLabel, type PolicyGatewayKeyLike } from "./gatewayKeyPolicy";
 
 type GatewayKeyCreateResult = components["schemas"]["GatewayKeyCreateResult"];
+type GatewayKeyList = { items: PolicyGatewayKey[] | null; total: number };
 type GatewayUsageStats = components["schemas"]["GatewayUsageStats"];
 
 interface StatusBreakdownResponse {
@@ -73,7 +74,8 @@ const togglingKeyIds = ref<Set<string>>(new Set());
 
 const keysQuery = useQuery({
   queryKey: ["gateway-keys"],
-  queryFn: () => apiFetch<{ items: PolicyGatewayKey[] | null; total: number }>("/api/gateway/keys"),
+  staleTime: 0,
+  queryFn: ({ signal }) => apiFetch<GatewayKeyList>("/api/gateway/keys", { signal }),
   enabled: computed(() => props.open)
 });
 
@@ -103,7 +105,8 @@ const metricsQuery = useQuery({
 });
 
 const keys = computed<PolicyGatewayKey[]>(() => keysQuery.data.value?.items || []);
-const disabledKeysCount = computed(() => keys.value.filter((k) => !k.enabled).length);
+const purgeableKeys = computed(() => keys.value.filter((k) => !k.enabled && !k.fixed_model));
+const disabledKeysCount = computed(() => purgeableKeys.value.length);
 const stats = computed(() => statsQuery.data.value || null);
 const breakdown = computed(() => breakdownQuery.data.value || null);
 const modelMetrics = computed(() => metricsQuery.data.value?.items || []);
@@ -144,28 +147,69 @@ function retireKey(key: PolicyGatewayKey) {
   if (latestIssuedKey.value?.key.id === key.id) latestIssuedKey.value = null;
 }
 
-function refreshKeys() {
+// 列表刷新后，旧签发结果和编辑框都不能继续显示已失效的明文。
+watch(keys, (current, previous) => {
+  const byId = new Map(current.map(k => [k.id, k]));
+  for (const before of previous) {
+    if (before.raw_key && before.raw_key !== byId.get(before.id)?.raw_key) emit("invalidate-key", before);
+  }
+  const issued = latestIssuedKey.value;
+  if (issued && byId.get(issued.key.id)?.raw_key !== issued.raw_key) latestIssuedKey.value = null;
+  const editing = editingKey.value;
+  if (!editing) return;
+  const next = byId.get(editing.id);
+  if (!next || next.fixed_model !== editing.fixed_model || next.fixed_mode !== editing.fixed_mode ||
+      next.key_version !== editing.key_version || next.key_prefix !== editing.key_prefix) {
+    resetCreateForm();
+    ui.notify("info", "密钥已变化，请重新选择要编辑的密钥");
+  } else if (next.raw_key !== editing.raw_key) {
+    editingKey.value = { ...editing, raw_key: next.raw_key };
+  }
+});
+
+function refreshKeys(clearInactiveDeployments = false, updated?: PolicyGatewayKey, removedId?: string) {
   const lists = { queryKey: ["recipe-deployments"] };
+  void queryClient.cancelQueries({ queryKey: ["gateway-keys"] });
+  // 先用写入回执更新明文和版本，列表请求失败时也不能把已经吊销的旧值留给复制按钮。
+  if (updated || removedId) {
+    queryClient.setQueryData<GatewayKeyList>(["gateway-keys"], old => {
+      if (!old?.items) return old;
+      const items = updated ? old.items.map(k => k.id === updated.id ? updated : k) : old.items.filter(k => k.id !== removedId);
+      return { ...old, items, total: old.total - (old.items.length - items.length) };
+    });
+  }
   void queryClient.cancelQueries(lists);
+  if (clearInactiveDeployments) {
+    queryClient.removeQueries({ ...lists, type: "inactive" });
+  }
   void queryClient.invalidateQueries(lists);
   void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+}
+
+function handleKeyError(err: Error, title: string) {
+  if (err instanceof ApiError && err.status === 409) {
+    refreshKeys(true);
+    ui.notify("info", "密钥设置已变化，请核对后重新确认", err.message);
+    return;
+  }
+  ui.notify("error", title, err.message);
 }
 
 const quickRenewMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) => {
     renewingKeyIds.value.add(k.id);
     const nextIso = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
-    return apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(k.id)}`, {
+    return apiFetch<PolicyGatewayKey>(gatewayKeyPath(k), {
       method: "PATCH",
-      body: { expires_at: nextIso, enabled: true }
+      body: { expires_at: nextIso }
     });
   },
   onSuccess: (updated) => {
-    ui.notify("success", `密钥「${updated.name}」已续期 30 天并恢复可用`);
-    refreshKeys();
+    ui.notify("success", `密钥「${updated.name}」已续期 30 天${updated.enabled ? "" : "，仍保持停用"}`);
+    refreshKeys(!!updated.fixed_mode, updated);
   },
   onError: (err) => {
-    ui.notify("error", "一键续期失败", err instanceof Error ? err.message : undefined);
+    handleKeyError(err, "一键续期失败");
   },
   onSettled: (_data, _err, k) => {
     renewingKeyIds.value.delete(k.id);
@@ -181,7 +225,7 @@ function handleQuickRenew(k: PolicyGatewayKey): void {
 const toggleMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) => {
     togglingKeyIds.value.add(k.id);
-    return apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(k.id)}`, {
+    return apiFetch<PolicyGatewayKey>(gatewayKeyPath(k), {
       method: "PATCH",
       body: { enabled: !k.enabled }
     });
@@ -189,10 +233,10 @@ const toggleMutation = useMutation({
   onSuccess: (updated, old) => {
     if (!updated.enabled) retireKey(old);
     ui.notify("success", `密钥「${updated.name}」已${updated.enabled ? "启用" : "停用"}`);
-    refreshKeys();
+    refreshKeys(!!updated.fixed_mode, updated);
   },
   onError: (err) => {
-    ui.notify("error", "切换密钥状态失败", err instanceof Error ? err.message : undefined);
+    handleKeyError(err, "切换密钥状态失败");
   },
   onSettled: (_data, _err, k) => {
     togglingKeyIds.value.delete(k.id);
@@ -207,7 +251,7 @@ function handleToggleKey(k: PolicyGatewayKey): void {
 
 const rotateMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) =>
-    apiFetch<GatewayKeyCreateResult>(`/api/gateway/keys/${encodeURIComponent(k.id)}/rotate`, {
+    apiFetch<GatewayKeyCreateResult>(gatewayKeyPath(k, true), {
       method: "POST"
     }),
   onSuccess: (res, old) => {
@@ -216,10 +260,11 @@ const rotateMutation = useMutation({
     latestIssuedKey.value = res;
     policyFormExpanded.value = true;
     ui.notify("success", `密钥「${res.key.name}」已完成原地轮换`, "旧密钥立即失效，请复制上方新明文");
-    refreshKeys();
+    refreshKeys(!!old.fixed_mode, { ...res.key, raw_key: res.raw_key });
   },
   onError: (err) => {
-    ui.notify("error", "轮换密钥失败", err instanceof Error ? err.message : undefined);
+    rotateTarget.value = null;
+    handleKeyError(err, "轮换密钥失败");
   }
 });
 
@@ -229,7 +274,7 @@ const cleanDisabledMutation = useMutation({
       method: "DELETE"
     }),
   onSuccess: (res) => {
-    keys.value.filter(k => !k.enabled).forEach(retireKey);
+    purgeableKeys.value.forEach(retireKey);
     cleanDisabledOpen.value = false;
     ui.notify("success", res.message || `已清理 ${res.deleted_count} 条已停用密钥`);
     refreshKeys();
@@ -254,14 +299,27 @@ const resetBreakersMutation = useMutation({
   }
 });
 
+function requestDelete(k: PolicyGatewayKey) {
+  if (k.fixed_model && k.enabled) {
+    ui.notify("info", "请先停用固定密钥", "停用会立即撤销访问。没有活跃部署时，可单独吊销并解除固定。");
+    return;
+  }
+  deleteTarget.value = k;
+}
+
+function fixedKeyLabel(k: PolicyGatewayKey) {
+  const mode = k.fixed_mode === "simulation" ? "演练" : "真实";
+  return k.fixed_model ? `固定密钥 · ${mode} · ${k.fixed_model}` : `独立密钥 · 仅限${mode} · ${k.allowed_models?.[0] || ""}`;
+}
+
 const deleteMutation = useMutation({
-  mutationFn: (id: string) =>
-    apiFetch<{ message: string }>(`/api/gateway/keys/${encodeURIComponent(id)}`, {
+  mutationFn: (key: PolicyGatewayKey) =>
+    apiFetch<{ message: string }>(gatewayKeyPath(key), {
       method: "DELETE"
     }),
-  onSuccess: (res, id) => {
-    const old = keys.value.find(k => k.id === id) ?? deleteTarget.value;
-    if (old && old.id === id) retireKey(old);
+  onSuccess: (res, old) => {
+    const id = old.id;
+    retireKey(old);
     if (editingKey.value?.id === id) {
       resetCreateForm();
     }
@@ -269,10 +327,11 @@ const deleteMutation = useMutation({
       deleteTarget.value = null;
     }
     ui.notify("success", res.message || "密钥已永久吊销删除");
-    refreshKeys();
+    refreshKeys(true, undefined, id);
   },
   onError: (err) => {
-    ui.notify("error", "吊销密钥失败", err instanceof Error ? err.message : undefined);
+    deleteTarget.value = null;
+    handleKeyError(err, "吊销密钥失败");
   }
 });
 
@@ -520,13 +579,16 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
               </div>
             </div>
 
+            <p v-if="k.fixed_mode" class="break-all text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+              {{ fixedKeyLabel(k) }}
+            </p>
             <!-- 移动端密钥明文/前缀直显与一键复制/填入试验场 -->
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-nexus-border/80 bg-nexus-elevated/60 px-2.5 py-1.5">
               <span
                 class="min-w-0 flex-1 break-all font-mono text-[11px]"
                 :class="k.raw_key ? 'font-medium text-nexus-text' : 'text-nexus-muted'"
               >
-                {{ ui.privacyMask ? '••••••••' : k.raw_key || `${k.key_prefix}（旧密钥，可轮换升级明文）` }}
+                {{ ui.privacyMask ? '••••••••' : k.raw_key || (k.fixed_mode ? k.key_prefix : `${k.key_prefix}（旧密钥，可轮换升级明文）`) }}
               </span>
               <div v-if="k.raw_key" class="flex shrink-0 items-center gap-1.5">
                 <CopyButton :text="k.raw_key" label="复制" toast-target="网关接口密钥" size="xs" />
@@ -586,7 +648,8 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                 </button>
                 <button
                   type="button"
-                  class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-text hover:border-amber-500/45"
+                  class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-text hover:border-amber-500/45 disabled:opacity-50"
+                  :disabled="!k.enabled || !!k.fixed_mode && keyLifecycle(k).kind === 'expired'"
                   @click="rotateTarget = k"
                 >
                   <RefreshCw class="h-3.5 w-3.5 text-amber-500" />
@@ -605,7 +668,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
               <button
                 type="button"
                 class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
-                @click="deleteTarget = k"
+                @click="requestDelete(k)"
               >
                 <Trash2 class="h-3.5 w-3.5" />
                 吊销
@@ -634,6 +697,9 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
               >
                 <td class="px-3 py-2.5">
                   <div class="font-medium text-nexus-text">{{ k.name }}</div>
+                  <div v-if="k.fixed_mode" class="mt-1 max-w-[260px] break-all text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                    {{ fixedKeyLabel(k) }}
+                  </div>
                   <div class="mt-1 flex flex-wrap items-center gap-1">
                     <template v-if="k.scopes && k.scopes.length > 0">
                       <span
@@ -696,7 +762,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                   </div>
                   <div v-else class="whitespace-nowrap font-mono text-[11px] text-nexus-muted tabular-nums">
                     <div>{{ ui.privacyMask ? '••••••••' : k.key_prefix }}</div>
-                    <div class="text-[10px] opacity-75">旧密钥 · 轮换后直显明文</div>
+                    <div v-if="!k.fixed_mode" class="text-[10px] opacity-75">旧密钥 · 轮换后直显明文</div>
                   </div>
                 </td>
                 <td class="px-3 py-2.5">
@@ -711,7 +777,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                       v-if="keyLifecycle(k).kind === 'expired' || keyLifecycle(k).kind === 'expiring'"
                       type="button"
                       :disabled="renewingKeyIds.has(k.id)"
-                      title="一键续期 30 天并保持启用"
+                      title="一键续期 30 天"
                       class="inline-flex min-h-[28px] items-center rounded-md border border-amber-500/45 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
                       @click="handleQuickRenew(k)"
                     >
@@ -738,8 +804,9 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                     </button>
                     <button
                       type="button"
-                      class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-elevated p-1.5 text-nexus-muted hover:text-amber-600"
+                      class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-elevated p-1.5 text-nexus-muted hover:text-amber-600 disabled:opacity-50"
                       title="原地轮换新密钥（旧密钥立即失效）"
+                      :disabled="!k.enabled || !!k.fixed_mode && keyLifecycle(k).kind === 'expired'"
                       @click="rotateTarget = k"
                     >
                       <RefreshCw class="h-3.5 w-3.5" />
@@ -757,7 +824,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                       type="button"
                       class="ml-0.5 inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
                       title="永久吊销删除"
-                      @click="deleteTarget = k"
+                      @click="requestDelete(k)"
                     >
                       <Trash2 class="h-3.5 w-3.5" />
                     </button>
@@ -778,7 +845,11 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     <ConfirmActionModal
       :open="Boolean(rotateTarget)"
       title="确认原地轮换网关密钥"
-      :description="`即将为「${rotateTarget?.name || ''}」生成新明文密钥并保留原有作用域、白名单、有效期与限速配置，旧密钥将立即失效。`"
+      :description="rotateTarget?.fixed_model
+        ? `「${rotateTarget.fixed_model}」的所有关联显卡将同步换用新密钥，此后部署也会复用。旧密钥立即失效，请同步更新外部客户端。`
+        : rotateTarget?.fixed_mode
+        ? '本次仅轮换当前独立密钥。旧密钥立即失效，新密钥不再限定运行模式，模型白名单恢复普通匹配规则。'
+        : `即将为「${rotateTarget?.name || ''}」生成新明文密钥并保留原有作用域、白名单、有效期与限速配置，旧密钥将立即失效。`"
       tone="warning"
       confirm-label="确认轮换"
       :loading="rotateMutation.isPending.value"
@@ -789,7 +860,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     <ConfirmActionModal
       :open="cleanDisabledOpen"
       title="一键清理已停用密钥"
-      :description="`将永久删除当前 ${disabledKeysCount} 条处于「已停用」状态的失效密钥记录，不影响启用中的密钥。`"
+      :description="`将永久删除 ${disabledKeysCount} 条已停用的普通密钥。所有固定密钥和启用中的密钥都会保留。`"
       tone="warning"
       confirm-label="确认清理"
       :loading="cleanDisabledMutation.isPending.value"
@@ -800,12 +871,14 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     <ConfirmActionModal
       :open="Boolean(deleteTarget)"
       title="确认永久吊销网关密钥"
-      :description="`即将永久吊销密钥「${deleteTarget?.name || ''}」（${ui.privacyMask ? '••••••••' : deleteTarget?.key_prefix || ''}），使用该密钥的所有外部软件将立即失去访问权限。`"
+      :description="deleteTarget?.fixed_model
+        ? `将永久删除「${fixedKeyLabel(deleteTarget)}」并解除固定，未来部署不再复用。有活跃部署时，请先在「在线模型」中关闭「固定密钥」。`
+        : `即将永久吊销密钥「${deleteTarget?.name || ''}」（${ui.privacyMask ? '••••••••' : deleteTarget?.key_prefix || ''}），使用该密钥的所有外部软件将立即失去访问权限。`"
       tone="danger"
-      confirm-label="永久吊销"
+      :confirm-label="deleteTarget?.fixed_model ? '删除并解除固定' : '永久吊销'"
       :loading="deleteMutation.isPending.value"
       @update:open="(v) => { if (!v) deleteTarget = null; }"
-      @confirm="() => { if (deleteTarget) deleteMutation.mutate(deleteTarget.id); }"
+      @confirm="() => { if (deleteTarget) deleteMutation.mutate(deleteTarget); }"
     />
   </ModalDialog>
 </template>

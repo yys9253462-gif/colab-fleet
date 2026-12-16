@@ -356,8 +356,10 @@ async function handleSave(): Promise<void> {
       );
       ui.notify(
         "success",
-        maskDeploymentText(res.message, ui.privacyMask, props.hostNode, dep) || "保密钥原位重建已下发",
-        res.preserved_api_key ? "原专属网关密钥与地址已完整保留" : undefined
+        maskDeploymentText(res.message, ui.privacyMask, props.hostNode, dep) || "原位重建已下发",
+        res.preserved_api_key
+          ? "已保留原接口地址与密钥。"
+          : "密钥已变更，请到「在线模型」复制当前密钥并更新客户端。"
       );
       emit("updated", res.deployment);
       emit("update:open", false);
@@ -577,7 +579,7 @@ const engineBadgeLabel = computed(() => {
             hostIsSsh
               ? "保存后会重载自有主机上的推理进程，服务可能短暂中断。"
               : "保存后会重启节点上的推理进程，服务可能短暂中断。"
-          }}<strong>接口地址与专属密钥保持不变。</strong>
+          }}<strong>仅调整精度与上下文会保留密钥。模型标识改变时，按新模型的密钥设置接入。</strong>
         </div>
 
         <p v-if="loading" role="status" class="text-nexus-muted">正在核算显存…</p>

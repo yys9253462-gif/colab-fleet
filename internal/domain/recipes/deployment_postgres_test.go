@@ -25,9 +25,9 @@ func TestPostgresProbeTransitionKeepsFailureEvidence(t *testing.T) {
 	for _, stmt := range []string{
 		"SET search_path TO pg_temp",
 		"CREATE TEMP TABLE recipe_deployments(id text PRIMARY KEY, status text, ready_at text, logs_json text, api_key_id text)",
-		"CREATE TEMP TABLE gateway_keys(id text PRIMARY KEY, enabled integer)",
+		"CREATE TEMP TABLE gateway_keys(id text PRIMARY KEY, enabled integer, fixed_model text NOT NULL DEFAULT '')",
 		`INSERT INTO recipe_deployments VALUES ('sample','starting','','["已下发"]','test-id')`,
-		"INSERT INTO gateway_keys VALUES ('test-id',1)",
+		"INSERT INTO gateway_keys (id,enabled) VALUES ('test-id',1)",
 	} {
 		if _, err := store.SQL.ExecContext(ctx, stmt); err != nil {
 			t.Fatal(err)

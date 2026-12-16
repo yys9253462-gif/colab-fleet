@@ -132,10 +132,10 @@ class LayoutAndGatewayTest(unittest.TestCase):
                     dialog.get_by_role("button", name="密钥策略与用量统计").click()
                     expect(field).to_have_value("新策略")
                     expect(dialog.get_by_label("移除白名单模型")).to_have_count(2)
-                    with page.expect_response(lambda r: r.request.method == "PATCH" and r.url.endswith("/api/gateway/keys/demo")):
+                    with page.expect_response(lambda r: r.request.method == "PATCH" and urlsplit(r.url).path == "/api/gateway/keys/demo") as patched:
                         dialog.get_by_role("button", name="保存策略热生效").click()
-                    self.assertEqual(saved, [dict(name="新策略", rate_limit_rpm=125, scopes=["chat"],
-                                                  expires_at="", allowed_models=["demo-A", "demo-B"])])
+                    self.assertEqual(parse_qs(urlsplit(patched.value.url).query), {"expected_binding": ["independent"]})
+                    self.assertEqual(saved, [dict(name="新策略", rate_limit_rpm=125, allowed_models=["demo-A", "demo-B"])])
                     self.assertTrue({"/api/gateway/keys", "/api/gateway/stats?hours=24",
                                      "/api/gateway/status-breakdown?hours=24",
                                      "/api/gateway/models/metrics?hours=24&limit=8",

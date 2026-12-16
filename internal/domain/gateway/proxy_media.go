@@ -47,8 +47,8 @@ func (s *Service) handleJSONMediaForward(
 	scope, modality, protocol, upstreamPath, label string,
 ) {
 	started := time.Now()
-	key, ok := s.authenticateV1(w, r, scope, protocol)
-	if !ok {
+	key, r := s.authenticateV1(w, r, scope, protocol)
+	if r == nil {
 		return
 	}
 	payload, err := readJSONMap(w, r)
@@ -200,8 +200,8 @@ func validateVideoSteps(model string, payload map[string]any) error {
 
 func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	key, ok := s.authenticateV1(w, r, "audio", "openai-audio")
-	if !ok {
+	key, r := s.authenticateV1(w, r, "audio", "openai-audio")
+	if r == nil {
 		return
 	}
 	payload, err := readJSONMap(w, r)

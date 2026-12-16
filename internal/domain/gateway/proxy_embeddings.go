@@ -17,8 +17,8 @@ import (
 // handleEmbeddings 承载 OpenAI 标准 /v1/embeddings 向量化接口（校验 embeddings 作用域并路由至健康推理节点）。
 func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	key, ok := s.authenticateV1(w, r, "embeddings", "openai-embeddings")
-	if !ok {
+	key, r := s.authenticateV1(w, r, "embeddings", "openai-embeddings")
+	if r == nil {
 		return
 	}
 	payload, err := readJSONMap(w, r)

@@ -54,8 +54,8 @@ func filterModelsForKey(models []OpenAIModelObject, key GatewayKey) []OpenAIMode
 }
 
 func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.authenticateV1AnyModelScope(w, r, "openai-models")
-	if !ok {
+	key, r := s.authenticateV1AnyModelScope(w, r, "openai-models")
+	if r == nil {
 		return
 	}
 	models, err := s.ListAvailableModels(r.Context())
@@ -70,8 +70,8 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.authenticateV1AnyModelScope(w, r, "openai-models")
-	if !ok {
+	key, r := s.authenticateV1AnyModelScope(w, r, "openai-models")
+	if r == nil {
 		return
 	}
 	rawModelID := strings.TrimSpace(chi.URLParam(r, "*"))
@@ -87,6 +87,10 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 	modelID, _, modelErrMsg := validateRequestModelName(decodedID)
 	if modelErrMsg != "" {
 		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", "invalid_model_id")
+		return
+	}
+	if model := key.restrictedModel(); model != "" && !matchesRestrictedModel(model, modelID) {
+		writeOpenAIError(w, http.StatusNotFound, fmt.Sprintf("未找到模型：%s", modelID), "invalid_request_error", "model_not_found")
 		return
 	}
 	models, err := s.ListAvailableModels(r.Context())
@@ -119,8 +123,8 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	key, ok := s.authenticateV1(w, r, "chat", "openai-chat")
-	if !ok {
+	key, r := s.authenticateV1(w, r, "chat", "openai-chat")
+	if r == nil {
 		return
 	}
 	payload, err := readJSONMap(w, r)

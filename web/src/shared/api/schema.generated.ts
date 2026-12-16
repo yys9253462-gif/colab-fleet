@@ -640,7 +640,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** 批量物理清理全部已停用网关密钥（保护全部启用密钥） */
+        /** 批量清理已停用的非固定网关密钥 */
         delete: operations["delete-gateway-keys-disabled"];
         options?: never;
         head?: never;
@@ -657,7 +657,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** 永久吊销并删除指定网关密钥 */
+        /** 永久删除网关密钥（固定密钥须已停用且无活跃部署） */
         delete: operations["delete-gateway-key"];
         options?: never;
         head?: never;
@@ -1641,6 +1641,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/recipes/deployments/{deployment_id}/fixed-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** 开启或关闭同模型跨显卡固定密钥 */
+        put: operations["put-recipe-deployment-fixed-key"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/recipes/deployments/{deployment_id}/health": {
         parameters: {
             query?: never;
@@ -1704,7 +1721,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 一键重签专属网关密钥并一次性返回新明文 */
+        /** 重签部署密钥，启用固定时同步更换同模型全部显卡的密钥 */
         post: operations["post-deployment-rotate-key"];
         delete?: never;
         options?: never;
@@ -1747,6 +1764,23 @@ export interface paths {
          * @description 保存到当前活跃部署。部署已停服、被替换或节点正处理其他部署操作时返回 409。
          */
         patch: operations["patch-deployment-tuning"];
+        trace?: never;
+    };
+    "/api/recipes/fixed-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询当前模式下该模型是否固定密钥 */
+        get: operations["get-recipe-fixed-key"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/recipes/hub/import": {
@@ -3515,6 +3549,9 @@ export interface components {
              */
             updated_count: number;
         };
+        FixedKeyInputBody: {
+            enabled: boolean;
+        };
         GPUSpendStat: {
             /**
              * Format: double
@@ -3562,6 +3599,10 @@ export interface components {
             curl_example: string;
             endpoint_url: string;
             key_notice: string;
+            /** @description 当前密钥不可用的原因 */
+            key_unavailable_reason?: string;
+            /** @description 敏感操作确认时使用的密钥版本标识 */
+            key_version?: string;
             model_name: string;
             protocol: string;
             python_example: string;
@@ -3630,12 +3671,18 @@ export interface components {
             enabled: boolean;
             /** @description 过期时间（RFC3339 UTC；空字符串表示永不过期） */
             expires_at: string;
+            /** @description 固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation） */
+            fixed_mode?: string;
+            /** @description 固定密钥绑定的完整模型标识 */
+            fixed_model?: string;
             /** @description 密钥唯一编号 */
             id: string;
             /** @description 当前是否已过期 */
             is_expired: boolean;
             /** @description 密钥展示前缀 */
             key_prefix: string;
+            /** @description 当前凭据的版本标识，轮换、编辑和删除前用于核对 */
+            key_version?: string;
             /** @description 最近一次调用时间 */
             last_used_at?: string;
             /** @description 密钥备注名称 */
@@ -4105,6 +4152,10 @@ export interface components {
             node: components["schemas"]["PoolNodeOut"];
             /** @description 操作是否成功 */
             ok: boolean;
+        };
+        KeyState: {
+            enabled: boolean;
+            unavailable_reason?: string;
         };
         KeysListOutBody: {
             /** @description 网关密钥列表（管理员态含已加密存储密钥的明文回显） */
@@ -5242,6 +5293,13 @@ export interface components {
             recipe_name: string;
         };
         RecipeDeployRequest: {
+            /**
+             * @description 部署确认时的固定状态，变化后需重新确认
+             * @enum {string}
+             */
+            expected_binding?: "independent" | "fixed";
+            /** @description 启用同一模式下该模型的固定密钥，未指定时沿用现有设置 */
+            fixed_model_key?: boolean;
             /** @description 是否强制忽略显存与磁盘安全防爆拦截 */
             force_override?: boolean;
             /** @description 指定目标显卡节点编号（留空则优先自动选择空闲够用显卡） */
@@ -5263,6 +5321,8 @@ export interface components {
             /** Format: int64 */
             elapsed_seconds: number;
             engine_type: string;
+            /** @description 当前部署使用跨节点固定的模型密钥 */
+            fixed_model_key: boolean;
             gateway_access?: components["schemas"]["GatewayAccessInfo"];
             id: string;
             logs: string[] | null;
@@ -5638,7 +5698,7 @@ export interface components {
             revoked_count: number;
         };
         RotateKeyInputBody: {
-            /** @description 是否自动吊销旧专属密钥（默认 true） */
+            /** @description 是否吊销旧密钥（默认 true，固定密钥始终使旧值失效） */
             revoke_previous?: boolean;
         };
         RuntimeTuningConfig: {
@@ -8100,13 +8160,18 @@ export interface operations {
     };
     "delete-gateway-key": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 确认时的绑定状态，状态有变化则拒绝本次操作 */
+                expected_binding?: "fixed" | "independent";
+                /** @description 确认时的凭据版本，已轮换则拒绝本次操作 */
+                expected_key_version?: string;
+            };
             header?: {
                 /** @description 管理员会话令牌 */
                 Authorization?: string;
             };
             path: {
-                /** @description 资源编号 */
+                /** @description 密钥编号 */
                 id: string;
             };
             cookie?: never;
@@ -8135,7 +8200,12 @@ export interface operations {
     };
     "patch-gateway-key": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 确认时的绑定状态，状态有变化则拒绝本次操作 */
+                expected_binding?: "fixed" | "independent";
+                /** @description 确认时的凭据版本，已轮换则拒绝本次操作 */
+                expected_key_version?: string;
+            };
             header?: {
                 /** @description 管理员会话令牌 */
                 Authorization?: string;
@@ -8174,13 +8244,18 @@ export interface operations {
     };
     "post-gateway-key-rotate": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 确认时的绑定状态，状态有变化则拒绝本次操作 */
+                expected_binding?: "fixed" | "independent";
+                /** @description 确认时的凭据版本，已轮换则拒绝本次操作 */
+                expected_key_version?: string;
+            };
             header?: {
                 /** @description 管理员会话令牌 */
                 Authorization?: string;
             };
             path: {
-                /** @description 资源编号 */
+                /** @description 密钥编号 */
                 id: string;
             };
             cookie?: never;
@@ -10567,6 +10642,50 @@ export interface operations {
             };
         };
     };
+    "put-recipe-deployment-fixed-key": {
+        parameters: {
+            query?: {
+                /** @description 确认时的密钥版本，已变更时拒绝操作 */
+                expected_key_version?: string;
+                /** @description 确认时的绑定状态，状态有变化则拒绝本次操作 */
+                expected_binding?: "independent" | "fixed";
+            };
+            header?: {
+                Authorization?: string;
+                Host?: string;
+                "X-Forwarded-Proto"?: string;
+            };
+            path: {
+                deployment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FixedKeyInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipeDeploymentOut"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
     "get-deployment-health": {
         parameters: {
             query?: never;
@@ -10730,7 +10849,12 @@ export interface operations {
     };
     "post-deployment-rotate-key": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 确认时的密钥版本，已变更时拒绝操作 */
+                expected_key_version?: string;
+                /** @description 确认时的绑定状态，状态有变化则拒绝本次操作 */
+                expected_binding?: "independent" | "fixed";
+            };
             header?: {
                 Authorization?: string;
                 Host?: string;
@@ -10885,6 +11009,39 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "get-recipe-fixed-key": {
+        parameters: {
+            query: {
+                model_name: string;
+            };
+            header?: {
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeyState"];
+                };
+            };
+            /** @description Error */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };

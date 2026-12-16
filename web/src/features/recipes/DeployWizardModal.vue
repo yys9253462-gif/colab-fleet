@@ -18,7 +18,7 @@ import {
   ShieldCheck,
   SlidersHorizontal
 } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
@@ -27,6 +27,7 @@ import { playgroundModality, toCompatibleDraftModality } from "../playground/aud
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useVramMatrix, describeEstimate } from "./useVramMatrix";
 import DeploySuccessView from "./DeploySuccessView.vue";
+import FixedKeySwitch from "../deployments/FixedKeySwitch.vue";
 import {
   CONTEXT_PRESETS,
   VRAM_SAFE_FRACTION,
@@ -68,7 +69,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: "update:open", value: boolean): void;
-  (e: "deployed", dep: RecipeDeploymentOut): void;
+  (e: "deployed", dep: RecipeDeploymentOut, replaced: string[]): void;
 }>();
 
 const router = useRouter();
@@ -87,6 +88,16 @@ const deploying = ref(false);
 const deployError = ref("");
 const deployResult = ref<RecipeDeploymentOut | null>(null);
 const formParams = reactive<Record<string, unknown>>({});
+
+// 确认弹窗可能跨过另一个标签页的重签或停服。只跟随同一次部署的列表快照。
+watch(() => props.activeDeployments, (active, previous) => {
+  const result = deployResult.value;
+  if (!result) return;
+  const matches = (dep: RecipeDeploymentOut) => dep.id === result.id && dep.mode === result.mode;
+  const latest = active.find(matches);
+  if (latest) deployResult.value = latest;
+  else if (previous.some(matches)) deployResult.value = { ...result, gateway_access: undefined };
+});
 
 const activeModelByNode = computed(() => {
   const map = new Map<string, string[]>();
@@ -297,6 +308,46 @@ watch(
   { immediate: true }
 );
 
+// 和服务端 resolveModelName 保持一致，允许在高级参数中修改实际模型标识。
+const fixedModelName = computed(() => {
+  const recipe = props.recipe;
+  if (!props.open || !recipe || deployResult.value) return "";
+  return [formParams.model_id, formParams.model_name, recipe.workflow_json?.model_id, recipe.model_repo, recipe.id]
+    .map(value => String(value ?? "").trim()).find(Boolean) || "";
+});
+const fixedMode = computed(() => chosenNode.value?.mode || onlineNodes.value[0]?.mode);
+const fixedState = ref<"loading" | "error" | "fixed" | "independent">("loading");
+const fixedUnavailable = ref("");
+const fixedRetry = ref(0);
+const requestFixedKey = ref(false);
+const confirmShare = ref(false);
+const needsShareConfirm = computed(() => requestFixedKey.value && !confirmShare.value);
+const blockedByKey = computed(() => fixedState.value === "loading" || fixedState.value === "error" ||
+  !!fixedUnavailable.value || needsShareConfirm.value);
+
+watch([fixedModelName, fixedMode, fixedRetry], ([model, mode], previous, onCleanup) => {
+  requestFixedKey.value = false;
+  confirmShare.value = false;
+  fixedState.value = "loading";
+  fixedUnavailable.value = "";
+  if (!model || !mode) return;
+  const controller = new AbortController();
+  const timer = setTimeout(async () => {
+    try {
+      const params = new URLSearchParams({ model_name: model });
+      const result = await apiFetch<components["schemas"]["KeyState"]>(`/api/recipes/fixed-key?${params}`, {
+        signal: controller.signal, timeoutMs: 8000
+      });
+      if (controller.signal.aborted) return;
+      fixedUnavailable.value = result?.unavailable_reason || "";
+      fixedState.value = typeof result?.enabled !== "boolean" ? "error" : result.enabled ? "fixed" : "independent";
+    } catch {
+      if (!controller.signal.aborted) fixedState.value = "error";
+    }
+  }, previous?.[0] && previous[0] !== model ? 200 : 0);
+  onCleanup(() => { clearTimeout(timer); controller.abort(); });
+}, { immediate: true });
+
 const chosenNodeIsSsh = computed(() => isSshNode(chosenNode.value));
 const chosenNodeEndpoint = computed(() => formatSshEndpoint(chosenNode.value, ui.privacyMask));
 const chosenNodeDiskBudget = computed(() =>
@@ -313,7 +364,7 @@ function formatNodeOption(n: PoolNodeOut): string {
 }
 
 async function handleSubmit(): Promise<void> {
-  if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value) return;
+  if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value || blockedByKey.value) return;
   if (needsReplaceConfirm.value) {
     deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
     return;
@@ -323,20 +374,29 @@ async function handleSubmit(): Promise<void> {
   deployError.value = "";
   try {
     const shouldReplace = Boolean(chosenNodeBusyModel.value && busyStrategy.value === "replace" && confirmReplaceBusy.value);
+    const replaced = shouldReplace ? props.activeDeployments
+      .filter(dep => dep.node_id === submittedNode.id && dep.mode === submittedNode.mode)
+      .map(dep => dep.id) : [];
     const dep = await apiFetch<RecipeDeploymentOut>("/api/recipes/deploy", {
       method: "POST",
       body: {
         recipe_id: props.recipe.id,
         node_id: chosenNode.value.id,
         params: { ...formParams },
+        expected_binding: fixedState.value,
+        ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
         force_override: forceOverride.value,
         replace_existing: shouldReplace
       }
     });
     deployResult.value = dep;
     ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
-    emit("deployed", dep);
+    emit("deployed", dep, replaced);
   } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      fixedRetry.value++;
+      confirmReplaceBusy.value = false;
+    }
     if (submittedNode.id === chosenNode.value?.id) {
       deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
     } else {
@@ -501,7 +561,7 @@ function goRacer(): void {
                 <RefreshCw class="h-3.5 w-3.5 text-amber-500" />
                 替换旧模型（释放其显存）
               </span>
-              <span class="text-[10px] text-nexus-muted">自动安全停服同卡旧模型并吊销旧专属密钥</span>
+              <span class="text-[10px] text-nexus-muted">停服同卡旧模型，保留固定密钥，吊销独立密钥</span>
             </button>
           </div>
 
@@ -620,6 +680,42 @@ function goRacer(): void {
           </div>
         </div>
 
+        <div class="space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2">
+          <div class="flex flex-wrap items-center gap-x-3">
+            <FixedKeySwitch
+              :checked="fixedState === 'fixed' || requestFixedKey"
+              :disabled="fixedState !== 'independent' || deploying"
+              aria-describedby="fixed-key-hint"
+              @toggle="requestFixedKey = !requestFixedKey; confirmShare = false"
+            />
+            <span class="min-w-0 break-all font-mono text-nexus-muted">{{ fixedModelName }}</span>
+          </div>
+          <p id="fixed-key-hint" aria-live="polite" class="leading-relaxed text-nexus-secondary">
+            <template v-if="fixedState === 'loading'">正在查询固定密钥设置…</template>
+            <template v-else-if="fixedState === 'error'">
+              暂时无法查询密钥设置，请重试后再部署。
+              <button type="button" class="text-nexus-accent underline" @click="fixedRetry++">重新查询</button>
+            </template>
+            <template v-else-if="fixedUnavailable">
+              {{ fixedUnavailable }} 请在「试验场」的「密钥」中处理后重新查询。
+              <button type="button" class="text-nexus-accent underline" @click="fixedRetry++">重新查询</button>
+            </template>
+            <template v-else-if="fixedState === 'fixed'">
+              已开启。本次部署沿用该模型的固定密钥。需要关闭或重签时，请前往「在线模型」。
+            </template>
+            <template v-else>
+              开启后，当前运行模式下，模型标识相同的所有显卡共用一把密钥。停服保留，换卡部署自动沿用。
+            </template>
+          </p>
+          <div v-if="requestFixedKey" class="space-y-1 leading-relaxed text-amber-800 dark:text-amber-200">
+            <p>如已有同模型在线，将沿用最早仍在线的部署密钥。要指定保留哪把密钥，请先到「在线模型」从对应显卡开启。</p>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="confirmShare" :disabled="deploying" type="checkbox" class="accent-amber-600" />
+              <span>我确认共用密钥，其他在线部署的旧密钥将立即失效。</span>
+            </label>
+          </div>
+        </div>
+
         <div v-if="quantParam || contextParam" class="inference-options grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label v-if="quantParam" class="block space-y-1.5">
             <span class="font-medium text-nexus-text">{{ quantParam.label || "模型精度与量化档位" }}</span>
@@ -726,7 +822,7 @@ function goRacer(): void {
       <button
         v-if="onlineNodes.length > 0"
         type="button"
-        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm"
+        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm || blockedByKey"
         class="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
         :class="chosenNodeBusyModel && busyStrategy === 'replace' ? 'bg-amber-600 hover:bg-amber-500' : 'nexus-btn-primary'"
         @click="void handleSubmit()"

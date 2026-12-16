@@ -46,7 +46,7 @@ defineProps<{
         <template v-else>{{ coveredCount }} <span class="denominator">/ {{ activeCount }}</span></template>
       </div>
       <div v-if="remoteCount" class="metric-note">仅统计本面板部署的模型</div>
-      <div v-else class="metric-note">停服后自动吊销<span class="hidden sm:inline">专属密钥</span></div>
+      <div v-else class="metric-note">停服后仅保留固定密钥</div>
     </div>
 
     <div class="metric-card nexus-card-hover gateway">

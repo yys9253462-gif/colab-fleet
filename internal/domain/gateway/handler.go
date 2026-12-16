@@ -186,9 +186,11 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	})
 
 	type keyPatchReq struct {
-		Authorization string               `header:"Authorization" doc:"管理员会话令牌"`
-		ID            string               `path:"id" doc:"密钥编号"`
-		Body          GatewayKeyPatchInput `json:"body"`
+		Authorization      string               `header:"Authorization" doc:"管理员会话令牌"`
+		ID                 string               `path:"id" doc:"密钥编号"`
+		ExpectedBinding    string               `query:"expected_binding" enum:"fixed,independent" doc:"确认时的绑定状态，状态有变化则拒绝本次操作"`
+		ExpectedKeyVersion string               `query:"expected_key_version" doc:"确认时的凭据版本，已轮换则拒绝本次操作"`
+		Body               GatewayKeyPatchInput `json:"body"`
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "patch-gateway-key",
@@ -200,8 +202,11 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		updated, err := svc.UpdateKey(ctx, input.ID, input.Body)
+		updated, err := svc.updateKey(ctx, input.ID, input.Body, keyConfirmation{input.ExpectedBinding, input.ExpectedKeyVersion})
 		if err != nil {
+			if errors.Is(err, ErrKeyBindingChanged) {
+				return nil, huma.Error409Conflict(ErrKeyBindingChanged.Error())
+			}
 			if errors.Is(err, ErrKeyNotFound) {
 				return nil, huma.Error404NotFound(err.Error())
 			}
@@ -234,7 +239,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		OperationID: "delete-gateway-keys-disabled",
 		Method:      http.MethodDelete,
 		Path:        "/api/gateway/keys/disabled",
-		Summary:     "批量物理清理全部已停用网关密钥（保护全部启用密钥）",
+		Summary:     "批量清理已停用的非固定网关密钥",
 		Tags:        []string{"统一多协议网关"},
 	}, func(ctx context.Context, input *authOnlyInput) (*purgeKeysOut, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -251,18 +256,27 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return out, nil
 	})
 
+	type keyMutationReq struct {
+		Authorization      string `header:"Authorization" doc:"管理员会话令牌"`
+		ID                 string `path:"id" doc:"密钥编号"`
+		ExpectedBinding    string `query:"expected_binding" enum:"fixed,independent" doc:"确认时的绑定状态，状态有变化则拒绝本次操作"`
+		ExpectedKeyVersion string `query:"expected_key_version" doc:"确认时的凭据版本，已轮换则拒绝本次操作"`
+	}
 	huma.Register(api, huma.Operation{
 		OperationID: "post-gateway-key-rotate",
 		Method:      http.MethodPost,
 		Path:        "/api/gateway/keys/{id}/rotate",
 		Summary:     "原地轮换指定网关密钥并一次性返回新明文（旧密钥即刻失效）",
 		Tags:        []string{"统一多协议网关"},
-	}, func(ctx context.Context, input *keyIDReq) (*keyCreateOut, error) {
+	}, func(ctx context.Context, input *keyMutationReq) (*keyCreateOut, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		res, err := svc.RotateKey(ctx, input.ID)
+		res, err := svc.rotateKey(ctx, input.ID, keyConfirmation{input.ExpectedBinding, input.ExpectedKeyVersion})
 		if err != nil {
+			if errors.Is(err, ErrKeyBindingChanged) {
+				return nil, huma.Error409Conflict(ErrKeyBindingChanged.Error())
+			}
 			if errors.Is(err, ErrKeyNotFound) {
 				return nil, huma.Error404NotFound(err.Error())
 			}
@@ -278,15 +292,21 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		OperationID: "delete-gateway-key",
 		Method:      http.MethodDelete,
 		Path:        "/api/gateway/keys/{id}",
-		Summary:     "永久吊销并删除指定网关密钥",
+		Summary:     "永久删除网关密钥（固定密钥须已停用且无活跃部署）",
 		Tags:        []string{"统一多协议网关"},
-	}, func(ctx context.Context, input *keyIDReq) (*okMsgOut, error) {
+	}, func(ctx context.Context, input *keyMutationReq) (*okMsgOut, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		if err := svc.DeleteKey(ctx, input.ID); err != nil {
+		if err := svc.deleteKey(ctx, input.ID, keyConfirmation{input.ExpectedBinding, input.ExpectedKeyVersion}); err != nil {
+			if errors.Is(err, ErrKeyBindingChanged) {
+				return nil, huma.Error409Conflict(ErrKeyBindingChanged.Error())
+			}
 			if errors.Is(err, ErrKeyNotFound) {
 				return nil, huma.Error404NotFound(err.Error())
+			}
+			if errors.Is(err, ErrInvalidRequest) {
+				return nil, huma.Error400BadRequest(err.Error())
 			}
 			return nil, huma.Error500InternalServerError("删除网关密钥失败")
 		}

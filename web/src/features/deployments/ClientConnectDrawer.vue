@@ -53,7 +53,7 @@ watch(chat, (canChat) => {
 
 const examples = computed(() => {
   const access = props.deployment.gateway_access;
-  const key = props.freshKey || access?.api_key || "YOUR_API_KEY";
+  const key = activeApiKey.value || "YOUR_API_KEY";
   const savedKey = access?.api_key || access?.api_key_prefix || "sk-nexus-YOUR_API_KEY";
   const fallback = makeGatewayExample(
     protocol.value,
@@ -63,7 +63,7 @@ const examples = computed(() => {
     transcription.value,
     props.deployment.recipe_id
   );
-  if (audio.value) return { ...fallback, key };
+  if (audio.value || !activeApiKey.value || props.deployment.fixed_model_key || props.freshKey) return { ...fallback, key };
   return {
     powershell: fallback.powershell,
     curl: access?.curl_example?.replaceAll(savedKey, key) || fallback.curl,
@@ -73,7 +73,9 @@ const examples = computed(() => {
 });
 
 const snippet = computed(() => (activeClient.value === "curl" ? examples.value.curl : activeClient.value === "powershell" ? examples.value.powershell : examples.value.python));
-const activeApiKey = computed(() => props.freshKey || props.deployment.gateway_access?.api_key || "");
+const ended = computed(() => ["failed", "stopped"].includes(props.deployment.status));
+const keyUnavailable = computed(() => props.deployment.gateway_access?.key_unavailable_reason || "");
+const activeApiKey = computed(() => ended.value || keyUnavailable.value ? "" : props.freshKey || props.deployment.gateway_access?.api_key || "");
 const hasRealKey = computed(() => examples.value.key !== "YOUR_API_KEY");
 
 const guideSteps = computed(() => {
@@ -81,7 +83,7 @@ const guideSteps = computed(() => {
     return [
       "打开 Cherry Studio → 左下角「设置」→「模型服务」→ 点击「添加自定义服务商」，类型选「OpenAI 兼容」。",
       `在「API 地址」栏粘贴：${baseUrl.value}（注意保留末尾 /v1）。`,
-      `在「API 密钥」栏粘贴您的专属密钥（${activeApiKey.value ? "可从下方直接复制" : "若忘记旧密钥，点击卡片下方「重签密钥」即可获取新明文"}）。`,
+      activeApiKey.value ? "可从下方复制密钥，粘贴到「API 密钥」栏。" : "请先在「试验场」的「密钥」中确认可用的密钥。",
       `点击「添加模型」并填入模型标识：${modelName.value}，保存后点击「检查连通性」即可对话。`
     ];
   }
@@ -96,7 +98,7 @@ const guideSteps = computed(() => {
   return [
     "打开 Cursor → 右上角齿轮「Settings」→「Models」→ 展开「OpenAI API Key」设置区。",
     `开启「Override OpenAI Base URL」并填入：${baseUrl.value}。`,
-    "在上方「OpenAI API Key」栏填入本卡专属密钥并点击验证。",
+    "在上方「OpenAI API Key」栏填入模型专属密钥并点击验证。",
     `在「Model Names」点击「+ Add model」填入：${modelName.value}，勾选启用即可在编程对话框选用。`
   ];
 });
@@ -169,9 +171,9 @@ const guideSteps = computed(() => {
         <div>
           <span
             class="truncate font-mono text-[11px] text-amber-600 dark:text-amber-300"
-            :title="ui.privacyMask ? undefined : activeApiKey || deployment.gateway_access?.api_key_prefix || ''"
+            :title="ui.privacyMask || ended || keyUnavailable ? undefined : activeApiKey || deployment.gateway_access?.api_key_prefix || ''"
           >
-            {{ ui.privacyMask ? '••••••••' : activeApiKey || deployment.gateway_access?.api_key_prefix || "请重签获取明文" }}
+            {{ ended ? '部署已结束' : keyUnavailable || (ui.privacyMask ? '••••••••' : activeApiKey || deployment.gateway_access?.api_key_prefix || "暂无密钥") }}
           </span>
           <CopyButton v-if="activeApiKey" :text="activeApiKey" label="密钥" toast-target="专属密钥" size="xs" />
           <button

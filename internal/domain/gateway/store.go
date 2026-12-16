@@ -232,6 +232,9 @@ func NewService(store *db.Store, opts ...Option) *Service {
 
 // RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。
 func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
+	if binding, ok := ctx.Value(fixedBindingContextKey{}).(fixedBinding); ok {
+		return core.RuntimeMode(binding.mode)
+	}
 	if s.store == nil || s.store.SQL == nil {
 		return s.defaultMode
 	}

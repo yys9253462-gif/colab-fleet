@@ -120,9 +120,10 @@ watch(activeTab, () => {
   prefillLang.value = null;
 }, { flush: "sync" });
 const lockedLaunchModel = ref("");
+const lockedLaunchId = ref("");
 let prefillSeq = 0;
 
-const depsQuery = useQuery(deploymentListQuery({ status: "active", limit: 200 }));
+const depsQuery = useQuery({ ...deploymentListQuery({ status: "active", limit: 200 }), staleTime: 0 });
 
 const tasksQuery = useQuery({
   queryKey: ["playground-tasks"],
@@ -278,6 +279,7 @@ function applyLaunchContext(): void {
     if (targetModel) {
       selectedModel.value = targetModel;
       lockedLaunchModel.value = targetModel;
+      lockedLaunchId.value = draft.deploymentId || "";
     }
     const resolvedVoiceId = (draft.voiceId || queryVoiceId).trim();
     pendingLaunchVoiceId.value = resolvedVoiceId;
@@ -359,12 +361,15 @@ watch(
 
     if (lockedLaunchModel.value) {
       const lockedName = lockedLaunchModel.value.trim();
-      const targetDep = onlineDeployments.value.find((d) => d.model_name.trim() === lockedName);
+      const targetDep = onlineDeployments.value.find(d =>
+        d.model_name.trim() === lockedName && (!lockedLaunchId.value || d.id === lockedLaunchId.value)
+      );
       if (targetDep) {
         const realTab = getDepTab(targetDep);
         selectedModel.value = targetDep.model_name.trim();
         customModelMode.value = false;
         lockedLaunchModel.value = "";
+        lockedLaunchId.value = "";
         const carriedVoiceId =
           pendingLaunchVoiceId.value ||
           (typeof prefillPrompt.value?.params?.voice_selection === "string" &&
@@ -411,6 +416,7 @@ watch(
       // 链接也可直达未列入本页的模型。首次未匹配时保留输入，已匹配后下线才切换。
       customModelMode.value = true;
       lockedLaunchModel.value = "";
+      lockedLaunchId.value = "";
       return;
     }
 

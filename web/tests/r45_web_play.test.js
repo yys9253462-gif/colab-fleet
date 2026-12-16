@@ -15,6 +15,7 @@ import * as codeHighlightMod from "../src/features/playground/codeHighlight.ts";
 import * as errorGuidanceMod from "../src/features/playground/errorGuidance.ts";
 import * as formatUtil from "../src/shared/utils/format.ts";
 import * as safeUrlUtil from "../src/shared/utils/safeUrl.ts";
+import { gatewayKeyPath } from "../src/features/playground/gatewayKeyPolicy.ts";
 
 const readSrc = (rel) => readFileSync(new URL("../src/" + rel, import.meta.url), "utf8");
 
@@ -1139,22 +1140,23 @@ test("P2-13：排障助手将 503 繁忙与熔断归入重试类，密钥抽屉�
               return p;
             }
           }),
-          useQueryClient: () => ({ cancelQueries: () => {}, invalidateQueries: () => {} })
+          useQueryClient: () => ({ cancelQueries: () => {}, invalidateQueries: () => {}, setQueryData() {}, removeQueries() {} })
         },
         "@/shared/api/deploymentList": { deploymentListQuery: () => ({ queryKey: ["recipe-deployments"] }) },
         "@/shared/api/client": {
           apiFetch: (url, opts) => {
             if (opts?.method === "PATCH" && "expires_at" in (opts.body || {})) {
-              const id = url.split("/").pop();
+              const id = url.split("?")[0].split("/").pop();
+              assert.equal("enabled" in opts.body, false, "续期不能一并启用已停用密钥");
               return new Promise((resolve) => pendingCalls.set(`renew:${id}`, resolve));
             }
             if (opts?.method === "PATCH" && "enabled" in (opts.body || {})) {
               toggleRequests += 1;
-              const id = url.split("/").pop();
+              const id = url.split("?")[0].split("/").pop();
               return new Promise((resolve) => pendingCalls.set(`toggle:${id}`, resolve));
             }
             if (opts?.method === "DELETE") {
-              const id = url.split("/").pop();
+              const id = url.split("?")[0].split("/").pop();
               return new Promise((resolve) => pendingCalls.set(`del:${id}`, resolve));
             }
             return Promise.resolve({});
@@ -1175,6 +1177,7 @@ test("P2-13：排障助手将 503 繁忙与熔断归入重试类，密钥抽屉�
           })
         },
         "./gatewayKeyPolicy": {
+          gatewayKeyPath,
           normalizeAllowedModels: (l) => l,
           resolveKeyLifecycle: () => ({ kind: "expiring", tone: "warning", label: "临期", detail: "" }),
           scopeShortLabel: (s) => s
@@ -1212,7 +1215,7 @@ test("P2-13：排障助手将 503 繁忙与熔断归入重试类，密钥抽屉�
 
     // 删除进行中先关闭确认窗置空 deleteTarget，删除完成后仍按 id 清理编辑态
     drawer.deleteTarget.value = keyA;
-    drawer.deleteMutation.mutate("k-a");
+    drawer.deleteMutation.mutate(keyA);
     drawer.deleteTarget.value = null;
     pendingCalls.get("del:k-a")({ message: "已删除" });
     await new Promise((resolve) => setTimeout(resolve, 10));

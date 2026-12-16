@@ -40,6 +40,7 @@ var validKeyScopes = map[string]bool{
 // 网关标准领域错误集合。
 var (
 	ErrKeyNotFound             = errors.New("网关密钥不存在")
+	ErrKeyBindingChanged       = errors.New("密钥或固定状态已变化，请刷新列表后重新确认操作")
 	ErrKeyUnauthorized         = errors.New("网关接口密钥无效或已禁用")
 	ErrKeyVerifyUnavailable    = errors.New("网关鉴权存储暂不可用，请稍后重试")
 	ErrKeyExpired              = errors.New("当前网关接口密钥已过期，请续期或轮换密钥")
@@ -150,9 +151,12 @@ type GatewayKey struct {
 	ID            string   `json:"id" doc:"密钥唯一编号"`
 	Name          string   `json:"name" doc:"密钥备注名称"`
 	KeyPrefix     string   `json:"key_prefix" doc:"密钥展示前缀"`
+	KeyVersion    string   `json:"key_version,omitempty" doc:"当前凭据的版本标识，轮换、编辑和删除前用于核对"`
 	RawKey        string   `json:"raw_key,omitempty" doc:"管理员视角解密回显的完整接口密钥（历史未加密存量密钥留空回退前缀）"`
 	Scopes        []string `json:"scopes" doc:"授权作用域列表"`
 	AllowedModels []string `json:"allowed_models" doc:"授权模型白名单（空数组表示不限模型）"`
+	FixedModel    string   `json:"fixed_model,omitempty" doc:"固定密钥绑定的完整模型标识"`
+	FixedMode     string   `json:"fixed_mode,omitempty" doc:"固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation）"`
 	ExpiresAt     string   `json:"expires_at" doc:"过期时间（RFC3339 UTC；空字符串表示永不过期）"`
 	IsExpired     bool     `json:"is_expired" doc:"当前是否已过期"`
 	RateLimitRPM  int      `json:"rate_limit_rpm" doc:"每分钟请求限流上限"`

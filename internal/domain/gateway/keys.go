@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,15 +15,43 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// ListKeys 列出全部网关密钥元数据（管理员态下对已加密存储的密钥解密回填 RawKey；历史未加密存量密钥留空回退前缀）。
-func (s *Service) ListKeys(ctx context.Context) ([]GatewayKey, error) {
-	rows, err := s.store.Reader().QueryContext(
-		ctx,
-		`SELECT id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
-		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
-		        rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at
-		 FROM gateway_keys ORDER BY created_at DESC`,
+const gatewayKeyColumns = `id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
+	COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''), rate_limit_rpm, enabled,
+	COALESCE(last_used_at, ''), created_at, fixed_model, fixed_mode`
+
+// 管理员读取与更新返回同一套字段，确保所有入口保留固定标识。
+func (s *Service) scanAdminKey(row interface{ Scan(...any) error }, now time.Time) (GatewayKey, error) {
+	var item GatewayKey
+	var keyHash, keyEnc, scopesJSON, allowedJSON string
+	var enabled int
+	err := row.Scan(
+		&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON,
+		&allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled,
+		&item.LastUsedAt, &item.CreatedAt, &item.FixedModel, &item.FixedMode,
 	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return GatewayKey{}, ErrKeyNotFound
+	}
+	if err != nil {
+		return GatewayKey{}, err
+	}
+	item.Enabled = enabled != 0
+	item.IsExpired = isKeyExpiredAt(item.ExpiresAt, now)
+	item.KeyVersion = core.GatewayKeyVersion(item.ID, keyHash)
+	if item.Enabled && !(item.IsExpired && (item.FixedModel != "" || item.FixedMode != "")) {
+		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
+	}
+	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
+	if item.Scopes == nil {
+		item.Scopes = []string{}
+	}
+	item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
+	return item, nil
+}
+
+// ListKeys 列出管理员可见的网关密钥。
+func (s *Service) ListKeys(ctx context.Context) ([]GatewayKey, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, "SELECT "+gatewayKeyColumns+" FROM gateway_keys ORDER BY created_at DESC")
 	if err != nil {
 		return nil, fmt.Errorf("查询网关密钥列表失败: %w", err)
 	}
@@ -31,66 +60,65 @@ func (s *Service) ListKeys(ctx context.Context) ([]GatewayKey, error) {
 	nowUTC := time.Now().UTC()
 	items := make([]GatewayKey, 0)
 	for rows.Next() {
-		var item GatewayKey
-		var keyHash, keyEnc, scopesJSON, allowedJSON string
-		var enabled int
-		if scanErr := rows.Scan(
-			&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON,
-			&allowedJSON, &item.ExpiresAt,
-			&item.RateLimitRPM, &enabled, &item.LastUsedAt, &item.CreatedAt,
-		); scanErr != nil {
+		item, scanErr := s.scanAdminKey(rows, nowUTC)
+		if scanErr != nil {
 			return nil, scanErr
 		}
-		if enabled != 0 {
-			item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
-		}
-		item.Enabled = enabled != 0
-		_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
-		if item.Scopes == nil {
-			item.Scopes = []string{}
-		}
-		item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-		item.IsExpired = isKeyExpiredAt(item.ExpiresAt, nowUTC)
 		items = append(items, item)
 	}
 	return items, rows.Err()
 }
 
-// GetKey 按编号查询单个网关密钥信息（管理员态下解密回填 RawKey，历史未加密密钥留空回退前缀）。
+// GetKey 按编号查询管理员可见的网关密钥。
 func (s *Service) GetKey(ctx context.Context, id string) (GatewayKey, error) {
-	cleanID := strings.TrimSpace(id)
-	var item GatewayKey
-	var keyHash, keyEnc, scopesJSON, allowedJSON string
-	var enabled int
-	err := s.store.Reader().QueryRowContext(
-		ctx,
-		`SELECT id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
-		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
-		        rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at
-		 FROM gateway_keys WHERE id = ?`,
-		cleanID,
-	).Scan(
-		&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON,
-		&allowedJSON, &item.ExpiresAt,
-		&item.RateLimitRPM, &enabled, &item.LastUsedAt, &item.CreatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return GatewayKey{}, ErrKeyNotFound
+	row := s.store.Reader().QueryRowContext(ctx, "SELECT "+gatewayKeyColumns+" FROM gateway_keys WHERE id = ?", strings.TrimSpace(id))
+	return s.scanAdminKey(row, time.Now().UTC())
+}
+
+type keyConfirmation struct{ binding, version string }
+
+func (expected keyConfirmation) check(fixedModel, version string) error {
+	if expected.binding != "" && (expected.binding == "fixed") != (fixedModel != "") ||
+		expected.version != "" && expected.version != version {
+		return ErrKeyBindingChanged
 	}
-	if err != nil {
-		return GatewayKey{}, err
-	}
-	if enabled != 0 {
-		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
-	}
-	item.Enabled = enabled != 0
-	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
-	if item.Scopes == nil {
-		item.Scopes = []string{}
-	}
-	item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-	item.IsExpired = isKeyExpiredAt(item.ExpiresAt, time.Now().UTC())
-	return item, nil
+	return nil
+}
+
+type keyBeforeEdit struct{ fixedMode, allowedJSON string }
+
+// 在锁内核对修改前的绑定和凭据，不解密旧密钥。旧客户端不传确认参数时保持兼容。
+func (s *Service) withKeyTransaction(ctx context.Context, id string, expected keyConfirmation, fn func(*sql.Tx, keyBeforeEdit) error) error {
+	return db.RunWithRetry(ctx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
+		var before keyBeforeEdit
+		var fixedModel, hash string
+		query := `SELECT fixed_model, fixed_mode, key_hash, COALESCE(allowed_models_json,'[]') FROM gateway_keys WHERE id=?`
+		if s.store.Dialect == db.DialectPostgres {
+			query += " FOR UPDATE"
+		}
+		err = tx.QueryRowContext(ctx, query, id).Scan(&fixedModel, &before.fixedMode, &hash, &before.allowedJSON)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrKeyNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := expected.check(fixedModel, core.GatewayKeyVersion(id, hash)); err != nil {
+			return err
+		}
+		if err := fn(tx, before); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // CreateKey 签发新的 sk-nexus-... 密钥（支持模型白名单、过期时间与 mcp_read；数据库中存储 SHA-256 哈希与 AES-256-GCM 静态密文，绝不裸存明文）。
@@ -150,6 +178,7 @@ func (s *Service) CreateKey(ctx context.Context, in GatewayKeyCreateInput) (Gate
 			ID:            keyID,
 			Name:          name,
 			KeyPrefix:     keyPrefix,
+			KeyVersion:    core.GatewayKeyVersion(keyID, keyHash),
 			RawKey:        rawKey,
 			Scopes:        scopes,
 			AllowedModels: allowedModels,
@@ -165,6 +194,10 @@ func (s *Service) CreateKey(ctx context.Context, in GatewayKeyCreateInput) (Gate
 
 // UpdateKey 局部修改指定密钥的名称、作用域、模型白名单、过期时间、限速或启停状态。
 func (s *Service) UpdateKey(ctx context.Context, id string, patch GatewayKeyPatchInput) (GatewayKey, error) {
+	return s.updateKey(ctx, id, patch, keyConfirmation{})
+}
+
+func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatchInput, expected keyConfirmation) (GatewayKey, error) {
 	cleanID := strings.TrimSpace(id)
 	var columns []string
 	var args []any
@@ -215,51 +248,69 @@ func (s *Service) UpdateKey(ctx context.Context, id string, patch GatewayKeyPatc
 	}
 
 	if len(columns) == 0 {
-		return s.GetKey(ctx, cleanID)
+		item, err := s.GetKey(ctx, cleanID)
+		if err != nil {
+			return GatewayKey{}, err
+		}
+		if err := expected.check(item.FixedModel, item.KeyVersion); err != nil {
+			return GatewayKey{}, err
+		}
+		return item, nil
 	}
 	args = append(args, cleanID)
 	var item GatewayKey
-	var keyHash, keyEnc, scopesJSON, allowedJSON string
-	var enabled int
-	err := db.RunWithRetry(ctx, 5, func() error {
-		return s.store.SQL.QueryRowContext(ctx, "UPDATE gateway_keys SET "+strings.Join(columns, ",")+` WHERE id=? RETURNING id,name,key_prefix,key_hash,COALESCE(key_encrypted,''),scopes_json,COALESCE(allowed_models_json,'[]'),COALESCE(expires_at,''),rate_limit_rpm,enabled,COALESCE(last_used_at,''),created_at`, args...).Scan(&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON, &allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled, &item.LastUsedAt, &item.CreatedAt)
-	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return GatewayKey{}, ErrKeyNotFound
-	}
-	if err != nil {
-		return GatewayKey{}, fmt.Errorf("更新网关密钥失败: %w", err)
-	}
-	item.Enabled = enabled != 0
-	item.IsExpired = isKeyExpiredAt(item.ExpiresAt, time.Now().UTC())
-	if item.Enabled {
-		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
-	}
-	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
-	if item.Scopes == nil {
-		item.Scopes = []string{}
-	}
-	item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-	return item, nil
-}
-
-// DeleteKey 永久吊销并删除指定网关密钥。
-func (s *Service) DeleteKey(ctx context.Context, id string) error {
-	cleanID := strings.TrimSpace(id)
-	var affected int64
-	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM gateway_keys WHERE id = ?`, cleanID)
-		if execErr != nil {
-			return execErr
+	err := s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, before keyBeforeEdit) error {
+		row := tx.QueryRowContext(ctx, "UPDATE gateway_keys SET "+strings.Join(columns, ",")+" WHERE id=? RETURNING "+gatewayKeyColumns, args...)
+		updated, err := s.scanAdminKey(row, time.Now().UTC())
+		if err != nil {
+			return err
 		}
-		affected, _ = res.RowsAffected()
+		addsMCP := patch.Scopes != nil && (slices.Contains(updated.Scopes, "mcp") || slices.Contains(updated.Scopes, "mcp_read"))
+		if updated.FixedModel != "" {
+			if patch.AllowedModels != nil && !slices.Equal(updated.AllowedModels, []string{updated.FixedModel}) {
+				return fmt.Errorf("%w: 固定密钥仅限绑定模型，不能更改白名单", ErrInvalidRequest)
+			}
+			if addsMCP {
+				return fmt.Errorf("%w: 固定密钥仅用于模型调用，不能授权智能体工具", ErrInvalidRequest)
+			}
+		} else if updated.FixedMode != "" && (addsMCP || patch.AllowedModels != nil && !slices.Equal(updated.AllowedModels, parseAllowedModelsJSON(before.allowedJSON))) {
+			// 编辑器保存备注时也会原样带回白名单。只在实际改变授权范围时解除旧密钥的限制。
+			if _, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET fixed_mode='' WHERE id=?`, cleanID); err != nil {
+				return err
+			}
+			updated.FixedMode = ""
+		}
+		item = updated
 		return nil
 	})
 	if err != nil {
-		return err
+		return GatewayKey{}, fmt.Errorf("更新网关密钥失败: %w", err)
 	}
-	if affected == 0 {
-		return ErrKeyNotFound
+	return item, nil
+}
+
+// DeleteKey 永久删除指定密钥。固定密钥可随时停用，无活跃部署后方可单独删除并解除绑定。
+func (s *Service) DeleteKey(ctx context.Context, id string) error {
+	return s.deleteKey(ctx, id, keyConfirmation{})
+}
+
+func (s *Service) deleteKey(ctx context.Context, id string, expected keyConfirmation) error {
+	cleanID := strings.TrimSpace(id)
+	err := s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, _ keyBeforeEdit) error {
+		res, err := tx.ExecContext(ctx, `DELETE FROM gateway_keys WHERE id = ? AND (
+			fixed_model = '' OR (enabled = 0 AND NOT EXISTS (
+				SELECT 1 FROM recipe_deployments d WHERE d.api_key_id = gateway_keys.id
+				AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))))`, cleanID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n > 0 {
+			return err
+		}
+		return fmt.Errorf("%w: 请先停用固定密钥以立即撤销访问。有活跃部署时，请先在「在线模型」中关闭「固定密钥」", ErrInvalidRequest)
+	})
+	if err != nil {
+		return err
 	}
 	s.rpmMu.Lock()
 	delete(s.rpmWindows, cleanID)
@@ -272,6 +323,10 @@ func (s *Service) DeleteKey(ctx context.Context, id string) error {
 
 // RotateKey 原地轮换指定启用态网关密钥：在单个事务内以 UPDATE ... RETURNING 原子更新并读取最新档案，拒绝已停用密钥，旧密钥立即失效。
 func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateResult, error) {
+	return s.rotateKey(ctx, id, keyConfirmation{})
+}
+
+func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirmation) (GatewayKeyCreateResult, error) {
 	cleanID := strings.TrimSpace(id)
 	rawKey, keyHash, keyPrefix, err := core.GenerateGatewayAPIKey()
 	if err != nil {
@@ -283,69 +338,43 @@ func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateRes
 	}
 
 	var cur GatewayKey
-	var scopesJSON, allowedJSON string
-	var enabled int
-	var notFound, disabled bool
-	err = db.RunWithRetry(ctx, 5, func() error {
-		notFound, disabled = false, false
-		tx, err := s.store.SQL.BeginTx(ctx, nil)
+	err = s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, before keyBeforeEdit) error {
+		row := tx.QueryRowContext(ctx, `UPDATE gateway_keys SET key_hash = ?, key_prefix = ?, key_encrypted = ?,
+			fixed_mode = CASE WHEN fixed_model='' THEN '' ELSE fixed_mode END
+			WHERE id = ? RETURNING `+gatewayKeyColumns, keyHash, keyPrefix, keyEnc, cleanID)
+		updated, err := s.scanAdminKey(row, time.Now().UTC())
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		rowErr := tx.QueryRowContext(
-			ctx,
-			`UPDATE gateway_keys
-			 SET key_hash = ?, key_prefix = ?, key_encrypted = ?
-			 WHERE id = ? AND enabled != 0
-			 RETURNING id, name, key_prefix, scopes_json,
-			           COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
-			           rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at`,
-			keyHash, keyPrefix, keyEnc, cleanID,
-		).Scan(
-			&cur.ID, &cur.Name, &cur.KeyPrefix, &scopesJSON, &allowedJSON,
-			&cur.ExpiresAt, &cur.RateLimitRPM, &enabled, &cur.LastUsedAt, &cur.CreatedAt,
-		)
-		if errors.Is(rowErr, sql.ErrNoRows) {
-			var existsEnabled int
-			chkErr := tx.QueryRowContext(ctx, `SELECT enabled FROM gateway_keys WHERE id = ?`, cleanID).Scan(&existsEnabled)
-			if errors.Is(chkErr, sql.ErrNoRows) {
-				notFound = true
-				return nil
-			}
-			if chkErr != nil {
-				return chkErr
-			}
-			disabled = true
-			return nil
+		if !updated.Enabled {
+			return fmt.Errorf("%w: 已停用的网关密钥不允许轮换，请先启用后再操作", ErrInvalidRequest)
 		}
-		if rowErr != nil {
-			return rowErr
+		if updated.IsExpired && (updated.FixedModel != "" || before.fixedMode != "") {
+			return fmt.Errorf("%w: 密钥已过期，请先续期再轮换", ErrInvalidRequest)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE recipe_deployments SET api_key_prefix = ? WHERE api_key_id = ?`, keyPrefix, cur.ID); err != nil {
+		query := "UPDATE recipe_deployments SET api_key_prefix = ? WHERE api_key_id = ?"
+		if updated.FixedModel != "" {
+			// 固定密钥必须能被下一次部署解密复用。静态加密缺失或回读校验失败时保留原密钥。
+			if updated.RawKey == "" {
+				return fmt.Errorf("%w: 无法加密保存新的固定密钥，请检查密钥加密配置", ErrInvalidRequest)
+			}
+			query += " AND status IN (" + core.ActiveDeploymentStatusSQLIn + ")"
+		}
+		if _, err := tx.ExecContext(ctx, query, keyPrefix, updated.ID); err != nil {
 			return err
 		}
-		return tx.Commit()
+		cur = updated
+		return nil
 	})
 	if err != nil {
 		return GatewayKeyCreateResult{}, fmt.Errorf("持久化轮换网关密钥失败: %w", err)
 	}
-	if notFound {
-		return GatewayKeyCreateResult{}, ErrKeyNotFound
+	// 固定密钥轮换前后沿用同一份限额，与部署侧重签及共享计数器保持一致。
+	if cur.FixedModel == "" {
+		s.rpmMu.Lock()
+		delete(s.rpmWindows, cur.ID)
+		s.rpmMu.Unlock()
 	}
-	if disabled {
-		return GatewayKeyCreateResult{}, fmt.Errorf("%w: 已停用的网关密钥不允许轮换，请先启用后再操作", ErrInvalidRequest)
-	}
-	cur.Enabled = enabled != 0
-	_ = json.Unmarshal([]byte(scopesJSON), &cur.Scopes)
-	if cur.Scopes == nil {
-		cur.Scopes = []string{}
-	}
-	cur.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-	cur.IsExpired = isKeyExpiredAt(cur.ExpiresAt, time.Now().UTC())
-	s.rpmMu.Lock()
-	delete(s.rpmWindows, cur.ID)
-	s.rpmMu.Unlock()
 	cur.RawKey = rawKey
 	return GatewayKeyCreateResult{
 		Key:    cur,
@@ -353,11 +382,11 @@ func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateRes
 	}, nil
 }
 
-// PurgeDisabledKeys 通过单条原子 DELETE ... RETURNING id 物理清理已停用密钥，精准清理对应限流桶与活跃时间缓存。
+// PurgeDisabledKeys 通过单条原子 DELETE ... RETURNING id 物理清理已停用的非固定密钥，精准清理对应限流桶与活跃时间缓存。
 func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
 	var deletedIDs []string
 	err := db.RunWithRetry(ctx, 5, func() error {
-		rows, execErr := s.store.SQL.QueryContext(ctx, `DELETE FROM gateway_keys WHERE enabled = 0 RETURNING id`)
+		rows, execErr := s.store.SQL.QueryContext(ctx, `DELETE FROM gateway_keys WHERE enabled = 0 AND fixed_model = '' RETURNING id`)
 		if execErr != nil {
 			return execErr
 		}

@@ -14,6 +14,7 @@ import * as gpuEligibility from "../src/features/accounts/gpuEligibility.ts";
 import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
 import * as taskStatus from "../src/features/racer/taskStatus.ts";
 import * as tuningVoice from "../src/features/deployments/tuningVoice.ts";
+import * as deploymentKeySync from "../src/features/deployments/deploymentKeySync.ts";
 import * as gatewayKeyPolicy from "../src/features/playground/gatewayKeyPolicy.ts";
 
 const readSrc = (rel) => readFileSync(new URL("../src/" + rel, import.meta.url), "utf8");
@@ -1683,6 +1684,7 @@ test("E-08：DeploymentsPage 按服务端 updated_at 合并且终态不复活、
           "@/features/accounts/remoteNode": { isDiscoveredCloud: () => false, remoteNodeSummary: () => undefined },
           "../playground/audioCapabilities": { deploymentAudioProtocol: () => "openai-chat", playgroundModality: () => "chat", toCompatibleDraftModality: () => "chat" },
           "./deploymentHelpers": { buildParamBadges: () => [], resolveCardTelemetry: () => ({}) },
+          "./deploymentKeySync": deploymentKeySync,
           "../recipes/nodeSource": { isSshNode: () => false },
           "../accounts/poolQueries": {
             useAccountSummary: () => ({ data: vue.ref({ items: [], mode: "live" }) }),
@@ -1976,7 +1978,8 @@ test("14-P2-08：useGatewayKeyEditor 允许编辑已过期密钥的其他字段�
     assert.equal(editor.formError.value, "");
     assert.equal(apiCalls.length, 1);
     assert.equal(apiCalls[0].method, "PATCH");
-    assert.equal(apiCalls[0].url, "/api/gateway/keys/key-exp-1");
+    assert.equal(apiCalls[0].url, "/api/gateway/keys/key-exp-1?expected_binding=independent");
+    for (const key of ["scopes", "allowed_models", "enabled"]) assert.equal(Object.hasOwn(apiCalls[0].body, key), false);
     assert.equal(apiCalls[0].body.name, "已过期业务密钥-改备注");
     assert.equal(apiCalls[0].body.rate_limit_rpm, 120);
     assert.equal(Object.hasOwn(apiCalls[0].body, "expires_at"), false, "未改到期时间时不应发送 expires_at");

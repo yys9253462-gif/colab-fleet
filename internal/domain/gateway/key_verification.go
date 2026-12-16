@@ -54,10 +54,10 @@ func (s *Service) verifyGatewayKeyCore(ctx context.Context, rawKey string, allow
 		ctx,
 		`SELECT id, name, key_prefix, scopes_json,
 		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
-		        rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at
+		        rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at, fixed_model, fixed_mode
 		 FROM gateway_keys WHERE key_hash = ?`,
 		keyHash,
-	).Scan(&item.ID, &item.Name, &item.KeyPrefix, &scopesJSON, &allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled, &item.LastUsedAt, &item.CreatedAt)
+	).Scan(&item.ID, &item.Name, &item.KeyPrefix, &scopesJSON, &allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled, &item.LastUsedAt, &item.CreatedAt, &item.FixedModel, &item.FixedMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GatewayKey{}, ErrKeyUnauthorized
 	}
@@ -70,13 +70,37 @@ func (s *Service) verifyGatewayKeyCore(ctx context.Context, rawKey string, allow
 	if !item.Enabled {
 		return GatewayKey{}, ErrKeyUnauthorized
 	}
-	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
+	scopesErr := json.Unmarshal([]byte(scopesJSON), &item.Scopes)
 	if item.Scopes == nil {
 		item.Scopes = []string{}
 	}
-	item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-	if len(item.AllowedModels) == 1 && item.AllowedModels[0] == "" {
-		return GatewayKey{}, ErrKeyUnauthorized
+	if item.FixedModel != "" || item.FixedMode != "" {
+		// 绑定范围必须直接来自唯一的原始标识，不能先去空格、忽略大小写去重或采用部分解码的权限。
+		if enabled != 1 || scopesErr != nil || len(item.Scopes) == 0 ||
+			json.Unmarshal([]byte(allowedJSON), &item.AllowedModels) != nil || len(item.AllowedModels) != 1 {
+			return GatewayKey{}, ErrKeyUnauthorized
+		}
+		model, _, invalid := validateRequestModelName(item.AllowedModels[0])
+		if invalid != "" || len(model) > 200 || model != item.AllowedModels[0] || item.FixedModel != "" && model != item.FixedModel {
+			return GatewayKey{}, ErrKeyUnauthorized
+		}
+		for _, scope := range item.Scopes {
+			if !slices.Contains(allModelInferenceScopes, scope) {
+				return GatewayKey{}, ErrKeyUnauthorized
+			}
+		}
+		mode, modeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
+		if modeErr != nil {
+			return GatewayKey{}, ErrKeyVerifyUnavailable
+		}
+		if string(mode) != item.FixedMode {
+			return GatewayKey{}, ErrKeyUnauthorized
+		}
+	} else {
+		item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
+		if len(item.AllowedModels) == 1 && item.AllowedModels[0] == "" {
+			return GatewayKey{}, ErrKeyUnauthorized
+		}
 	}
 	now := time.Now()
 	// ② 再验过期：已过期严格返回 ErrKeyExpired 且绝不消耗每分钟 RPM 配额

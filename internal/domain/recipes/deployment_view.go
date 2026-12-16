@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 func (s *Service) assembleDeploymentOut(raw deploymentRawRecord, rec *RecipeOut, publicOrigin string, oneTimeRawKey *string) RecipeDeploymentOut {
@@ -48,19 +49,32 @@ func (s *Service) assembleDeploymentOut(raw deploymentRawRecord, rec *RecipeOut,
 		baseURL, endpointURL = s.buildGatewayURLs(publicOrigin, protocol)
 	}
 	// 优先使用本次刚签发/重签的明文，否则自动解密库内静态密文（历史空密文老密钥安全回退仅展示前缀）
-	effectiveKeyPtr := oneTimeRawKey
-	if effectiveKeyPtr == nil || strings.TrimSpace(*effectiveKeyPtr) == "" {
-		if dec := s.decryptGatewayKey(raw.apiKeyEnc, raw.apiKeyHash); dec != "" {
-			effectiveKeyPtr = &dec
-		} else {
-			effectiveKeyPtr = nil
+	var effectiveKeyPtr *string
+	var unavailable, version string
+	active := core.IsActiveDeploymentStatus(out.Status)
+	if active {
+		version = core.GatewayKeyVersion(raw.apiKeyID.String, raw.apiKeyHash)
+		out.FixedModelKey = raw.apiKeyModel != "" && raw.apiKeyMode == out.Mode && raw.apiKeyModel == out.ModelName
+		restricted := raw.apiKeyMode != "" || raw.apiKeyModel != ""
+		if restricted {
+			unavailable = modelKeyBlockReason(raw.apiKeyEnabled, raw.apiKeyExpires, s.nowUTC())
+			if raw.apiKeyMode != out.Mode || raw.apiKeyModel != "" && !out.FixedModelKey {
+				unavailable = "密钥与当前部署不匹配，请在网关密钥管理中核对"
+			}
+		}
+		if unavailable == "" && raw.apiKeyEnabled == 1 {
+			if oneTimeRawKey != nil && core.HashToken(*oneTimeRawKey) == raw.apiKeyHash {
+				effectiveKeyPtr = oneTimeRawKey
+			} else if dec := s.decryptGatewayKey(raw.apiKeyEnc, raw.apiKeyHash); dec != "" {
+				effectiveKeyPtr = &dec
+			} else if restricted {
+				unavailable = keyUnreadable
+			}
 		}
 	}
-	keyShow := raw.apiKeyPref
+	keyShow := "sk-nexus-YOUR_API_KEY"
 	if effectiveKeyPtr != nil && *effectiveKeyPtr != "" {
 		keyShow = *effectiveKeyPtr
-	} else if keyShow == "" {
-		keyShow = "sk-nexus-YOUR_API_KEY"
 	}
 	curlEx, pyEx, presets := buildGatewayExamples(baseURL, endpointURL, protocol, out.ModelName, keyShow)
 	var keyIDPtr *string
@@ -72,7 +86,15 @@ func (s *Service) assembleDeploymentOut(raw deploymentRawRecord, rec *RecipeOut,
 	if effectiveKeyPtr != nil {
 		keyNotice = "专属接口密钥已采用 AES-256-GCM 静态加密落盘，管理后台可直接复制使用。"
 	}
+	if unavailable != "" {
+		keyNotice = unavailable
+	} else if out.FixedModelKey {
+		keyNotice = "同一模式下相同模型共用固定密钥，停服后保留，重签对全部显卡生效。"
+	} else if !active {
+		keyNotice = "历史部署不显示可用密钥。"
+	}
 	out.GatewayAccess = &GatewayAccessInfo{
+		KeyVersion: version, KeyUnavailableReason: unavailable,
 		BaseURL:       baseURL,
 		EndpointURL:   endpointURL,
 		Protocol:      protocol,

@@ -37,6 +37,25 @@ export function usePlaygroundKey(
     const draft = incoming.value;
     if (draft && (draft.model !== name || draft.tab !== active)) incoming.value = null;
   });
+  // 一次性明文只覆盖跳转到列表首次拉回之间的空档。后续保留部署编号以跟随拆分，
+  // 即使停服导致整条记录消失，也不能把旧密钥从草稿里恢复。
+  watch(() => {
+    const draft = incoming.value;
+    if (!draft) return;
+    return deployments.value.find(dep => draft.id ? dep.id === draft.id : dep.model_name.trim() === draft.model);
+  }, (dep, previous) => {
+    const draft = incoming.value;
+    if (!draft) return;
+    if (!dep) {
+      if (previous && draft.id === previous.id) incoming.value = null;
+      return;
+    }
+    const access = dep.gateway_access;
+    // 兼容首屏只提供协议、没有任何密钥元数据的旧部署。
+    if (access?.api_key || access?.api_key_id || access?.key_unavailable_reason || dep.model_name.trim() !== draft.model) {
+      draft.key = "";
+    }
+  }, { flush: "sync" });
   // 只有旧快照需要屏蔽。刷新后新对象可携带轮换后的同 ID 新密钥。
   const retired = ref(new WeakMap<object, string>());
   function invalidateKey(key: { id: string; raw_key?: string; key_prefix?: string }) {
@@ -51,7 +70,9 @@ export function usePlaygroundKey(
     };
     for (const dep of deployments.value) {
       const access = dep.gateway_access;
-      if (access && (access.api_key_id === key.id || matches(access.api_key))) retired.value.set(access, access.api_key || "");
+      if (access && (matches(access.api_key) || (!key.raw_key && !key.key_prefix && access.api_key_id === key.id))) {
+        retired.value.set(access, access.api_key || "");
+      }
     }
     if (matches(incoming.value?.key)) incoming.value = null;
     if (matches(manual.value?.trim())) useDeploymentKey();
@@ -59,16 +80,13 @@ export function usePlaygroundKey(
   const deploymentKey = computed(() => {
     const name = model.value;
     if (!name) return "";
-    const draft = incoming.value;
-    const matches = compatible.value.filter(dep => dep.model_name.trim() === name &&
-      (!dep.gateway_access || retired.value.get(dep.gateway_access) !== dep.gateway_access.api_key));
-    const exact = draft?.id && draft.model === name ? matches.find(d => d.id === draft.id) : null;
-    const current = exact || matches.find(dep => dep.gateway_access?.api_key?.trim());
-    if (current?.gateway_access?.api_key) return current.gateway_access.api_key.trim();
-    if (draft?.model !== name || draft.tab !== tab.value) return "";
-    // 首次下发时部署列表可能尚未刷新。只允许本次跳转指定的模型和部署使用一次性密钥。
-    if (draft.id && !matches.some(d => d.id === draft.id) && deployments.value.some(d => d.id === draft.id)) return "";
-    return draft.key;
+    const draft = incoming.value?.model === name && incoming.value.tab === tab.value ? incoming.value : null;
+    const current = compatible.value.find(dep => {
+      if (dep.model_name.trim() !== name || (draft?.id && dep.id !== draft.id)) return false;
+      const access = dep.gateway_access;
+      return !!access?.api_key?.trim() && retired.value.get(access) !== access.api_key;
+    });
+    return current?.gateway_access?.api_key?.trim() || draft?.key || "";
   });
   const apiKeyInput = computed({
     get: () => manual.value ?? deploymentKey.value,

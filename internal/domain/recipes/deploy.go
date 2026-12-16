@@ -106,6 +106,14 @@ func stopReplacedInTx(ctx context.Context, tx *sql.Tx, deps []activeNodeDeployme
 	return err
 }
 
+// 多个页面同时首次启用时复用已固定的密钥。若确认后被取消，旧请求不能重新开启。
+func checkDeployBinding(expected string, want, fixed bool) error {
+	if expected == "independent" && want && fixed {
+		return nil
+	}
+	return checkExpectedBinding(expected, fixed)
+}
+
 // DeployRecipe 按「空闲卡绝对优先」自动或按指定节点一键部署模型，签发专属网关密钥并返回接入三件套。
 func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, publicOrigin, actor string) (RecipeDeploymentOut, error) {
 	rec, err := s.GetRecipe(ctx, req.RecipeID)
@@ -171,15 +179,14 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, protocol)
 
 	// 密钥生成和加密必须早于旧服务的清理。
-	rawKey, keyHash, keyPrefix, err := core.GenerateGatewayAPIKey()
+	if err = s.checkModelKey(ctx, mode, modelName, protocol, req.FixedModelKey, req.ExpectedBinding); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	candidate, rawKey, err := s.newModelCredential()
 	if err != nil {
-		return RecipeDeploymentOut{}, fmt.Errorf("签发专属网关密钥失败: %w", err)
+		return RecipeDeploymentOut{}, err
 	}
-	keyEnc, encErr := s.encryptGatewayKey(rawKey)
-	if encErr != nil {
-		return RecipeDeploymentOut{}, fmt.Errorf("加密专属网关密钥失败: %w", encErr)
-	}
-	keyID := "gwk-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	var issued *string
 	depID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 
 	status := "running"
@@ -273,6 +280,9 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
 		if !rec.Builtin {
 			if err := s.checkDeploymentRecipe(ctx, tx, rec.ID); err != nil {
 				return err
@@ -281,18 +291,47 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		if _, err := advanceGPURevision(ctx, tx, node.ID, mode); err != nil {
 			return err
 		}
+		k, err := s.readModelKey(ctx, tx, mode, modelName, "")
+		if err != nil {
+			return err
+		}
+		if err := checkDeployBinding(req.ExpectedBinding, req.FixedModelKey, k.id != ""); err != nil {
+			return err
+		}
+		if k.id != "" {
+			if err = s.validateModelKey(k, modelName, protocol); err != nil {
+				return err
+			}
+		} else if req.FixedModelKey {
+			members, err := s.modelMembers(ctx, tx, mode, modelName)
+			if err != nil {
+				return err
+			}
+			if len(members) > 0 {
+				k, err = s.pinModelKey(ctx, tx, mode, modelName, members, members[0], protocol)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
 			return err
 		}
-
-		if _, execErr := tx.ExecContext(ctx, `
-INSERT INTO gateway_keys (id, name, key_hash, key_prefix, key_encrypted, scopes_json, allowed_models_json, rate_limit_rpm, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, 120, 1, ?)`,
-			keyID, fmt.Sprintf("模型专属 · %s (%s)", rec.Name, depID), keyHash, keyPrefix, keyEnc, string(scopesBytes), string(allowedModelsBytes), now,
-		); execErr != nil {
-			return fmt.Errorf("保存专属网关密钥失败: %w", execErr)
+		issued = nil
+		if k.id == "" {
+			fixedMode, fixedModel := "", ""
+			if req.FixedModelKey {
+				fixedMode, fixedModel = mode, modelName
+			}
+			k = candidate
+			if _, execErr := tx.ExecContext(ctx, `
+INSERT INTO gateway_keys (id,name,key_hash,key_prefix,key_encrypted,scopes_json,allowed_models_json,rate_limit_rpm,enabled,created_at,fixed_mode,fixed_model)
+VALUES (?, ?, ?, ?, ?, ?, ?, 120, 1, ?, ?, ?)`,
+				k.id, fmt.Sprintf("模型专属 · %s (%s)", rec.Name, depID), k.hash, k.prefix, k.encrypted, string(scopesBytes), string(allowedModelsBytes), now, fixedMode, fixedModel); execErr != nil {
+				return fmt.Errorf("保存专属网关密钥失败: %w", execErr)
+			}
+			issued = &rawKey
 		}
-
 		if _, execErr := tx.ExecContext(ctx, `
 INSERT INTO recipe_deployments (
 	id, recipe_id, recipe_name, node_id, node_name, status,
@@ -303,7 +342,7 @@ INSERT INTO recipe_deployments (
 			depID, rec.ID, rec.Name, node.ID, node.Name, status,
 			string(paramsBytes), accessURL, string(logsBytes), modelName,
 			baseURL, endpointURL, protocol,
-			keyID, keyPrefix, string(tuningBytes), mode, now,
+			k.id, k.prefix, string(tuningBytes), mode, now,
 		); execErr != nil {
 			return fmt.Errorf("保存部署记录失败: %w", execErr)
 		}
@@ -353,7 +392,7 @@ INSERT INTO recipe_deployments (
 
 	s.bumpNodeEpoch(node.ID)
 	s.writeAudit(ctx, actor, "recipe.deploy", depID, "ok", fmt.Sprintf("部署模型 %s 至节点 %s（模式 %s，替换旧部署 %d 个）", modelName, node.ID, mode, len(replacedDeps)))
-	return s.getDeploymentOut(ctx, depID, publicOrigin, &rawKey)
+	return s.getDeploymentOut(ctx, depID, publicOrigin, issued)
 }
 
 // markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，

@@ -454,6 +454,55 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 }
 
 func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
+	type keyStateInput struct {
+		Authorization string `header:"Authorization"`
+		ModelName     string `query:"model_name" required:"true" minLength:"1"`
+	}
+	type keyState struct {
+		UnavailableReason string `json:"unavailable_reason,omitempty"`
+		Enabled           bool   `json:"enabled"`
+	}
+	huma.Register(api, huma.Operation{OperationID: "get-recipe-fixed-key", Method: http.MethodGet, Path: "/api/recipes/fixed-key", Summary: "查询当前模式下该模型是否固定密钥", Tags: []string{"模型部署"}}, func(ctx context.Context, input *keyStateInput) (*struct{ Body keyState }, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		model := strings.TrimSpace(input.ModelName)
+		if model == "" {
+			return nil, huma.Error400BadRequest("模型标识不能为空")
+		}
+		k, err := svc.readModelKey(ctx, svc.store.Reader(), svc.currentMode(ctx), model, "")
+		if err != nil {
+			return nil, mapServiceError(err)
+		}
+		state := keyState{Enabled: k.id != ""}
+		if state.Enabled {
+			state.UnavailableReason = modelKeyBlockReason(k.enabled, k.expires, svc.nowUTC())
+			if state.UnavailableReason == "" && svc.decryptGatewayKey(k.encrypted, k.hash) == "" {
+				state.UnavailableReason = keyUnreadable
+			}
+		}
+		return &struct{ Body keyState }{Body: state}, nil
+	})
+	type fixedKeyInput struct {
+		ExpectedVersion string `query:"expected_key_version" maxLength:"64" doc:"确认时的密钥版本，已变更时拒绝操作"`
+		ExpectedBinding string `query:"expected_binding" enum:"independent,fixed" doc:"确认时的绑定状态，状态有变化则拒绝本次操作"`
+		Authorization   string `header:"Authorization"`
+		DeploymentOriginInput
+		DeploymentID string `path:"deployment_id"`
+		Body         struct {
+			Enabled bool `json:"enabled"`
+		}
+	}
+	huma.Register(api, huma.Operation{OperationID: "put-recipe-deployment-fixed-key", Method: http.MethodPut, Path: "/api/recipes/deployments/{deployment_id}/fixed-key", Summary: "开启或关闭同模型跨显卡固定密钥", Tags: []string{"模型部署"}}, func(ctx context.Context, input *fixedKeyInput) (*struct{ Body RecipeDeploymentOut }, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		res, err := svc.setFixedModelKey(ctx, input.DeploymentID, input.Body.Enabled, input.origin(svc.settings), "admin", input.ExpectedBinding, input.ExpectedVersion)
+		if err != nil {
+			return nil, mapServiceError(err)
+		}
+		return &struct{ Body RecipeDeploymentOut }{Body: res}, nil
+	})
 	type deployInput struct {
 		Authorization string `header:"Authorization"`
 		DeploymentOriginInput
@@ -659,18 +708,20 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 	})
 
 	type rotateKeyInput struct {
-		Authorization string `header:"Authorization"`
+		ExpectedVersion string `query:"expected_key_version" maxLength:"64" doc:"确认时的密钥版本，已变更时拒绝操作"`
+		ExpectedBinding string `query:"expected_binding" enum:"independent,fixed" doc:"确认时的绑定状态，状态有变化则拒绝本次操作"`
+		Authorization   string `header:"Authorization"`
 		DeploymentOriginInput
 		DeploymentID string `path:"deployment_id"`
 		Body         struct {
-			RevokePrevious *bool `json:"revoke_previous,omitempty" doc:"是否自动吊销旧专属密钥（默认 true）"`
+			RevokePrevious *bool `json:"revoke_previous,omitempty" doc:"是否吊销旧密钥（默认 true，固定密钥始终使旧值失效）"`
 		}
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "post-deployment-rotate-key",
 		Method:      http.MethodPost,
 		Path:        "/api/recipes/deployments/{deployment_id}/rotate-key",
-		Summary:     "一键重签专属网关密钥并一次性返回新明文",
+		Summary:     "重签部署密钥，启用固定时同步更换同模型全部显卡的密钥",
 		Tags:        []string{"模型部署"},
 	}, func(ctx context.Context, input *rotateKeyInput) (*struct{ Body RecipeDeploymentOut }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -680,7 +731,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		if input.Body.RevokePrevious != nil {
 			revoke = *input.Body.RevokePrevious
 		}
-		res, err := svc.RotateDeploymentKey(ctx, input.DeploymentID, revoke, input.origin(svc.settings), "admin")
+		res, err := svc.rotateDeploymentKey(ctx, input.DeploymentID, revoke, input.origin(svc.settings), "admin", input.ExpectedBinding, input.ExpectedVersion)
 		if err != nil {
 			return nil, mapServiceError(err)
 		}

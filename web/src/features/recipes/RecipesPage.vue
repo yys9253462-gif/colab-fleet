@@ -33,6 +33,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import RecipeCard from "./RecipeCard.vue";
+import { syncDeploymentKeys } from "../deployments/deploymentKeySync";
 const VramMatrixModal = defineAsyncComponent(lazyModule("VramMatrixModal", () => import("./VramMatrixModal.vue")));
 const DeployWizardModal = defineAsyncComponent(lazyModule("DeployWizardModal", () => import("./DeployWizardModal.vue")));
 const ImportRecipeModal = defineAsyncComponent(lazyModule("ImportRecipeModal", () => import("./ImportRecipeModal.vue")));
@@ -97,7 +98,7 @@ const nodesQuery = useQuery({
   queryKey: ["pool-nodes"],
   queryFn: () => apiFetch<{ items: PoolNodeOut[] | null; total: number }>("/api/pool/nodes")
 });
-const deploymentsQuery = useQuery(deploymentListQuery({ status: "active", limit: 200 }));
+const deploymentsQuery = useQuery({ ...deploymentListQuery({ status: "active", limit: 200 }), staleTime: 0 });
 
 const recipes = computed(() => recipesQuery.data.value?.items || []);
 const nodes = computed(() => nodesQuery.data.value?.items || []);
@@ -323,6 +324,11 @@ function runningNodeLabel(dep: RecipeDeploymentOut): string {
 
 function refreshAll(): void {
   void Promise.all([recipesQuery.refetch(), nodesQuery.refetch(), deploymentsQuery.refetch()]);
+}
+
+function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void {
+  void syncDeploymentKeys(queryClient, dep, false, replaced);
+  void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
 }
 </script>
 
@@ -567,7 +573,7 @@ function refreshAll(): void {
       :nodes="nodes"
       :active-deployments="activeDeployments"
       :preferred-node-id="selectedGuideNodeId || undefined"
-      @deployed="() => { void queryClient.invalidateQueries({ queryKey: ['recipe-deployments'] }); void queryClient.invalidateQueries({ queryKey: ['pool-nodes'] }); void queryClient.invalidateQueries({ queryKey: ['gateway-keys'] }); }"
+      @deployed="refreshAfterDeploy"
     />
     <ImportRecipeModal
       v-if="importOpen"

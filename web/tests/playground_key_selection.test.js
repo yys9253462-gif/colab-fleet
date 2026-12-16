@@ -52,6 +52,31 @@ test("重复部署先按入口指定的部署匹配，草稿不能跨协议或�
   assert.equal(f.apiKeyInput.value, "");
 });
 
+test("已看到入口部署后，停用、过期、重签再停服均不回退到跳转前的密钥", () => {
+  const f = fixture();
+  f.receiveDeploymentKey("voice", "example/speech", "audio-only");
+  assert.equal(f.apiKeyInput.value, "audio-only");
+  f.all.value = [row("voice", "example/speech", undefined)];
+  assert.equal(f.apiKeyInput.value, "");
+  f.all.value = [row("voice", "example/speech", "rotated")];
+  assert.equal(f.apiKeyInput.value, "rotated");
+  f.all.value = [];
+  assert.equal(f.apiKeyInput.value, "");
+  assert.equal(f.saved.size, 0);
+});
+
+test("首次跳转尚未看到指定部署时只用随附密钥，列表到达后按指定卡跟随拆分", () => {
+  const f = fixture();
+  f.tab.value = "chat";
+  f.model.value = "example/chat";
+  f.receiveDeploymentKey("other", "example/chat", "shared");
+  assert.equal(f.apiKeyInput.value, "shared");
+  f.all.value.push(row("other", "example/chat", "split"));
+  assert.equal(f.apiKeyInput.value, "split");
+  f.all.value = [row("qa", "example/chat", "shared"), row("other", "example/chat", undefined)];
+  assert.equal(f.apiKeyInput.value, "");
+});
+
 test("旧会话中可识别的部署值自动迁移，用户手选的值即使相同也保留", () => {
   const saved = new Map([[keySlot, "chat-only"]]);
   const f = fixture(saved);

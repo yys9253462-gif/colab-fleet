@@ -166,6 +166,10 @@ func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
 		entry.CreatedAt = core.UTCNowISO()
 	}
 	entry = sanitizeRequestLogEntry(entry)
+	// 异步队列不携带请求上下文，入队前保存鉴权时的绑定模式，避免批写时读到切换后的模式。
+	if binding, ok := ctx.Value(fixedBindingContextKey{}).(fixedBinding); ok && entry.Mode == "" {
+		entry.Mode = binding.mode
+	}
 	if entry.StatusCode != 200 || (entry.Mode != "" && entry.Mode != string(core.ModeLive)) {
 		entry.timings = nativeTimings{}
 	}

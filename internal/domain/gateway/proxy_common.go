@@ -87,8 +87,25 @@ func extractGatewayAPIKeyForProtocol(r *http.Request, protocol string) string {
 
 var allModelInferenceScopes = []string{"chat", "messages", "images", "videos", "audio", "embeddings"}
 
-// authenticateV1 校验数据面密钥、作用域与每分钟限流；失败时按协议标准输出错误结构与 Retry-After 头并落盘带 key_id 的审计日志。
-func (s *Service) authenticateV1(w http.ResponseWriter, r *http.Request, scope, protocol string) (GatewayKey, bool) {
+// 在同一请求内固定已验证的模式和模型，防止模式切换后路由、模拟执行和审计读取到不同模式。
+type fixedBindingContextKey struct{}
+type fixedBinding struct{ model, mode string }
+
+// 解除固定后原卡的旧密钥仍保留模式范围，鉴权已确认它只授权一个模型。
+func (key GatewayKey) restrictedModel() string {
+	if key.FixedMode != "" && len(key.AllowedModels) == 1 {
+		return key.AllowedModels[0]
+	}
+	return ""
+}
+
+// 模型详情和推理按相同大小写匹配，短名只允许指向已绑定的完整模型。
+func matchesRestrictedModel(model, requested string) bool {
+	return requested == model || !strings.Contains(requested, "/") && strings.HasSuffix(model, "/"+requested)
+}
+
+// authenticateV1 校验数据面密钥、作用域与每分钟限流，失败时写入协议错误并返回 nil 请求。
+func (s *Service) authenticateV1(w http.ResponseWriter, r *http.Request, scope, protocol string) (GatewayKey, *http.Request) {
 	var allowed []string
 	if strings.TrimSpace(scope) != "" {
 		allowed = []string{strings.TrimSpace(scope)}
@@ -97,11 +114,11 @@ func (s *Service) authenticateV1(w http.ResponseWriter, r *http.Request, scope, 
 }
 
 // authenticateV1AnyModelScope 允许任意推理模型作用域访问 /v1/models 元数据接口，且不扣减推理每分钟 RPM 配额。
-func (s *Service) authenticateV1AnyModelScope(w http.ResponseWriter, r *http.Request, protocol string) (GatewayKey, bool) {
+func (s *Service) authenticateV1AnyModelScope(w http.ResponseWriter, r *http.Request, protocol string) (GatewayKey, *http.Request) {
 	return s.authenticateV1Scopes(w, r, allModelInferenceScopes, protocol, false)
 }
 
-func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, allowedScopes []string, protocol string, consumeRPM bool) (GatewayKey, bool) {
+func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, allowedScopes []string, protocol string, consumeRPM bool) (GatewayKey, *http.Request) {
 	rawKey := extractGatewayAPIKeyForProtocol(r, protocol)
 	var (
 		key GatewayKey
@@ -112,8 +129,13 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 	} else {
 		key, err = s.VerifyGatewayKeyAnyScopeNoRPM(r.Context(), rawKey, allowedScopes)
 	}
+	// 已识别的过期、限流和作用域拒绝同样需要记录鉴权时的模式。
+	if model := key.restrictedModel(); model != "" {
+		binding := fixedBinding{model: model, mode: key.FixedMode}
+		r = r.WithContext(context.WithValue(r.Context(), fixedBindingContextKey{}, binding))
+	}
 	if err == nil {
-		return key, true
+		return key, r
 	}
 	writeError := writeOpenAIError
 	if protocol == "anthropic" {
@@ -159,7 +181,7 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 	default:
 		writeError(w, http.StatusUnauthorized, ErrKeyUnauthorized.Error(), "authentication_error", "invalid_api_key")
 	}
-	return GatewayKey{}, false
+	return GatewayKey{}, nil
 }
 
 // enforceKeyModelAccess 在路由前校验当前密钥的模型白名单；未命中严返 403 + code=model_not_allowed 并落审计含真实 key_id。
@@ -170,6 +192,14 @@ func (s *Service) enforceKeyModelAccess(
 	modelName, protocol string,
 	started time.Time,
 ) bool {
+	if model := key.restrictedModel(); model != "" {
+		// 仍允许按短名请求有组织前缀的模型，候选部署在 loadActiveDeployments 按完整标识过滤。
+		if matchesRestrictedModel(model, modelName) {
+			return true
+		}
+		s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
+		return false
+	}
 	if len(key.AllowedModels) == 0 || keyAllowsModelName(key.AllowedModels, modelName) {
 		return true
 	}

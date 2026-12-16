@@ -213,6 +213,7 @@ func (s *Service) RecordNodeSuccess(nodeID string) {
 // loadActiveDeployments 查询当前模式下全部在线运行中且绑定健康节点的部署记录。
 func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, error) {
 	mode := string(s.RuntimeMode(ctx))
+	binding, fixed := ctx.Value(fixedBindingContextKey{}).(fixedBinding)
 	// 先独立读取近 24 小时节点平均延迟并关闭结果集，严禁在单连接池（SetMaxOpenConns=1）下嵌套查询造成死锁。
 	avgMap := s.loadNodeAvgLatencyMap(ctx, mode)
 
@@ -247,6 +248,10 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 			&t.CUPerHour, &t.AccountBalance, &tuningRaw, &t.builtinAudio,
 		); scanErr != nil {
 			return nil, scanErr
+		}
+		// 在模型发现去重和推理候选匹配之前排除同短名或仅大小写不同的部署。
+		if fixed && t.ModelName != binding.model {
+			continue
 		}
 		t.Modality = protocolToModality(t.GatewayProtocol)
 		t.AvgLatencyMS = avgMap[t.NodeID]

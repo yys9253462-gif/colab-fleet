@@ -42,7 +42,7 @@ test("N34-P1-21 缓存同引用更新时解除直达锁，切回列表时恢复�
   const depsQuery={isLoading:ref(false),isSuccess:ref(true),isFetching:ref(true)};
   const lockedLaunchModel=ref("absent"),selectedModel=ref("absent");
   section("PlaygroundPage.vue","watch(\n  [onlineDeployments","const quickIssueKeyMutation",{
-    onlineDeployments,activeTab,customModelMode,depsQuery,lockedLaunchModel,selectedModel,currentTabOnlineDeps:onlineDeployments,
+    onlineDeployments,activeTab,customModelMode,depsQuery,lockedLaunchModel,lockedLaunchId:ref(""),selectedModel,currentTabOnlineDeps:onlineDeployments,
     unavailableModel:computed(()=>!customModelMode.value&&selectedModel.value==="absent"),modalityMismatchDep:ref(null),
     syncUrlQuery(){},ui:{notify(){}}
   },"");

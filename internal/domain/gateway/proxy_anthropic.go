@@ -41,8 +41,8 @@ type anthropicTranslationResult struct {
 
 func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	key, ok := s.authenticateV1(w, r, "messages", "anthropic")
-	if !ok {
+	key, r := s.authenticateV1(w, r, "messages", "anthropic")
+	if r == nil {
 		return
 	}
 	payload, err := readJSONMap(w, r)

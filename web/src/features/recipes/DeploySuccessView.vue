@@ -186,7 +186,7 @@ function handleDiagnosisAction(kind: string): void {
   >
     <template #tools>
       <CopyButton
-        v-if="deployment.gateway_access"
+        v-if="deployment.gateway_access && !isStopped && !isFailed"
         :text="buildAllBundle()"
         :label="deployment.gateway_access.api_key ? '一键复制三件套' : '复制接入信息（密钥占位）'"
         toast-target="全部接入信息"
@@ -195,7 +195,7 @@ function handleDiagnosisAction(kind: string): void {
     </template>
 
     <!-- 统一网关接入三件套 -->
-    <div v-if="deployment.gateway_access" class="deployment-connection space-y-3">
+    <div v-if="deployment.gateway_access && !isStopped && !isFailed" class="deployment-connection space-y-3">
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
           <div class="mb-1 flex items-center justify-between text-nexus-muted">
@@ -220,7 +220,7 @@ function handleDiagnosisAction(kind: string): void {
 
       <div class="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3">
         <div class="mb-1.5 flex items-center justify-between">
-          <span class="font-medium text-amber-800 dark:text-amber-200">专属接口密钥</span>
+          <span class="font-medium text-amber-800 dark:text-amber-200">{{ deployment.fixed_model_key ? "固定密钥" : "专属接口密钥" }}</span>
           <div class="flex items-center gap-1.5">
             <CopyButton
               v-if="deployment.gateway_access.api_key"
@@ -231,15 +231,19 @@ function handleDiagnosisAction(kind: string): void {
           </div>
         </div>
         <div class="break-all font-mono font-semibold text-nexus-text">
-          {{ ui.privacyMask ? '••••••••' : deployment.gateway_access.api_key || deployment.gateway_access.api_key_prefix }}
+          {{ deployment.gateway_access.key_unavailable_reason || (ui.privacyMask ? '••••••••' : deployment.gateway_access.api_key || deployment.gateway_access.api_key_prefix) }}
+          <span v-if="deployment.gateway_access.key_unavailable_reason">可在「试验场」的「密钥」中管理。</span>
         </div>
+        <p v-if="deployment.fixed_model_key" class="mt-2 text-nexus-secondary">
+          当前模式下该模型的所有显卡共用此密钥。停服后保留，在任一张卡上重签都会同步更新。
+        </p>
       </div>
     </div>
 
     <template #footer="{ hasDiagnosis }">
       <!-- 五大客户端傻瓜接入清单 -->
       <ClientConnectDrawer
-        v-if="deployment.gateway_access"
+        v-if="deployment.gateway_access && !isStopped && !isFailed"
         :deployment="deployment"
         :default-base-url="defaultBaseUrl"
         :fresh-key="deployment.gateway_access.api_key || undefined"

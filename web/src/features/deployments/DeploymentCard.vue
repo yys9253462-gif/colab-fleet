@@ -38,6 +38,7 @@ import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ClientConnectDrawer from "./ClientConnectDrawer.vue";
+import FixedKeySwitch from "./FixedKeySwitch.vue";
 import ModelSpeedReadout from "./ModelSpeedReadout.vue";
 import NodeAccountPoints from "../accounts/NodeAccountPoints.vue";
 import NodeExpiryCountdown from "../accounts/NodeExpiryCountdown.vue";
@@ -110,6 +111,7 @@ const emit = defineEmits<{
   (e: "open-playground", dep: RecipeDeploymentOut): void;
   (e: "open-tuning", dep: RecipeDeploymentOut): void;
   (e: "request-rotate-key", dep: RecipeDeploymentOut): void;
+  (e: "request-fixed-key", dep: RecipeDeploymentOut): void;
   (e: "heartbeat", nodeId: string): void;
   (e: "toggle-keep-alive", node: PoolNodeOut): void;
   (e: "change-keep-alive-interval", payload: { node: PoolNodeOut; intervalSeconds: number }): void;
@@ -128,7 +130,9 @@ const frozenReadyEndMs = ref<number | null>(null);
 let startupTimer: number | null = null;
 let bundleCopiedTimer: number | null = null;
 
-const resolvedApiKey = computed(() => props.freshKey || props.deployment.gateway_access?.api_key || "");
+const keyUnavailable = computed(() => props.deployment.gateway_access?.key_unavailable_reason || "");
+const resolvedApiKey = computed(() => props.active && !keyUnavailable.value ? props.freshKey || props.deployment.gateway_access?.api_key || "" : "");
+watch(resolvedApiKey, () => { bundleCopied.value = false; });
 // 实时探活结果优先：ready_at 在失败时也会写入，且在线部署掉回 starting 后不会清空，不能单独当作"已就绪"。
 const isReadyNow = computed(() => {
   if (props.liveStatus) return Boolean(props.liveStatus.ready);
@@ -296,10 +300,8 @@ async function copyBundleSafely(): Promise<void> {
   const baseUrl = props.deployment.gateway_access?.base_url || props.defaultBaseUrl;
   const plainKey = resolvedApiKey.value;
   const hasPlain = Boolean(plainKey);
-  const keyLine = hasPlain
-    ? plainKey
-    : "<旧历史密钥未存档明文，请点击「重签」升级为永久可显明文>";
-  const text = `接口地址：${baseUrl}\n模型标识：${props.deployment.model_name}\n专属密钥：${keyLine}`;
+  const text = `接口地址：${baseUrl}\n模型标识：${props.deployment.model_name}` +
+    (hasPlain ? `\n专属密钥：${plainKey}` : "");
   const ok = await copyToClipboard(text);
   if (ok) {
     bundleCopied.value = true;
@@ -311,11 +313,7 @@ async function copyBundleSafely(): Promise<void> {
     if (hasPlain) {
       ui.notify("success", "已复制完整网关三件套（含可用明文密钥）");
     } else {
-      ui.notify(
-        "info",
-        "已复制接口地址与模型标识（密钥为占位符）",
-        "该部署属于旧版历史密钥；点击下方密钥槽「重签」即可加密存档并永久直显明文"
-      );
+      ui.notify("info", "已复制接口地址与模型标识，未包含密钥");
     }
   } else {
     ui.notify("error", "浏览器剪贴板受限，请手动选中三件套内容复制");
@@ -627,10 +625,21 @@ onBeforeUnmount(() => {
         </div>
         <div class="endpoint access-key">
           <div class="endpoint-label">
-            <KeyRound aria-hidden="true" /><span>专属密钥</span>
+            <KeyRound aria-hidden="true" />
+            <FixedKeySwitch
+              v-if="active"
+              :checked="Boolean(deployment.fixed_model_key)"
+              :disabled="rotating"
+              :title="deployment.fixed_model_key
+                ? '同一模式下，该模型跨卡共用密钥，停服仍保留。点击可恢复每张卡独立使用密钥。'
+                : '开启后，同一模式下该模型的所有显卡将共用这把密钥，停服后也会保留。'"
+              @toggle="emit('request-fixed-key', deployment)"
+            />
+            <span v-else>专属密钥</span>
             <div class="inline-flex items-center gap-1">
               <CopyButton
                 v-if="resolvedApiKey"
+                :key="deployment.gateway_access?.api_key_id"
                 :text="resolvedApiKey"
                 toast-target="专属接口密钥"
                 size="xs" variant="ghost"
@@ -639,7 +648,9 @@ onBeforeUnmount(() => {
                 v-if="active"
                 type="button"
                 :disabled="rotating"
-                title="重签后旧密钥立即失效，使用该密钥的客户端也需要更新。"
+                :title="deployment.fixed_model_key
+                  ? '重签将同步更新该模型所有显卡的固定密钥，旧密钥立即失效。'
+                  : '重签后旧密钥立即失效，使用该密钥的客户端也需要更新。'"
                 class="inline-flex items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
                 @click="emit('request-rotate-key', deployment)"
               >
@@ -648,7 +659,12 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+          <div v-if="!active" class="endpoint-value">部署已结束</div>
+          <div v-else-if="keyUnavailable" class="break-words text-[11px] text-nexus-secondary">
+            {{ keyUnavailable }} 可在「试验场」的「密钥」中管理。
+          </div>
           <div
+            v-else
             class="endpoint-value"
             :title="ui.privacyMask ? undefined : resolvedApiKey || deployment.gateway_access?.api_key_prefix || ''"
           >
@@ -656,7 +672,7 @@ onBeforeUnmount(() => {
               ui.privacyMask && (resolvedApiKey || deployment.gateway_access?.api_key_prefix) ? '••••••••' : resolvedApiKey ||
               (deployment.gateway_access?.api_key_prefix
                 ? `${deployment.gateway_access.api_key_prefix}（旧密钥，可重签升级直显）`
-                : active ? "点击「重签」获取密钥" : "暂无可用密钥")
+                : "请刷新列表获取密钥")
             }}
           </div>
         </div>
@@ -732,7 +748,7 @@ onBeforeUnmount(() => {
         :deployment="deployment"
         :default-base-url="defaultBaseUrl"
         :fresh-key="freshKey"
-        :can-rotate-key="active"
+        :can-rotate-key="active && !rotating"
         @request-rotate-key="emit('request-rotate-key', deployment)"
       />
 

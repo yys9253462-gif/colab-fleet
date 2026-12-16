@@ -12,18 +12,20 @@ import (
 )
 
 type deploymentRawRecord struct {
-	out         RecipeDeploymentOut
-	paramsRaw   string
-	accessURL   sql.NullString
-	logsRaw     string
-	baseURL     string
-	endpointURL string
-	protocol    string
-	apiKeyID    sql.NullString
-	apiKeyPref  string
-	apiKeyEnc   string
-	apiKeyHash  string
-	tuningRaw   string
+	out                                    RecipeDeploymentOut
+	paramsRaw                              string
+	accessURL                              sql.NullString
+	logsRaw                                string
+	baseURL                                string
+	endpointURL                            string
+	protocol                               string
+	apiKeyID                               sql.NullString
+	apiKeyPref                             string
+	apiKeyEnc                              string
+	apiKeyHash                             string
+	apiKeyEnabled                          int
+	apiKeyExpires, apiKeyMode, apiKeyModel string
+	tuningRaw                              string
 }
 
 func scanDeploymentRaw(scanner interface{ Scan(dest ...any) error }) (deploymentRawRecord, error) {
@@ -33,7 +35,7 @@ func scanDeploymentRaw(scanner interface{ Scan(dest ...any) error }) (deployment
 		&r.paramsRaw, &r.accessURL, &r.logsRaw, &r.out.ModelName,
 		&r.baseURL, &r.endpointURL, &r.protocol,
 		&r.apiKeyID, &r.apiKeyPref, &r.tuningRaw, &r.out.Mode, &r.out.CreatedAt,
-		&r.out.ReadyAt, &r.apiKeyEnc, &r.apiKeyHash,
+		&r.out.ReadyAt, &r.apiKeyEnc, &r.apiKeyHash, &r.apiKeyEnabled, &r.apiKeyExpires, &r.apiKeyMode, &r.apiKeyModel,
 	)
 	return r, err
 }
@@ -118,9 +120,11 @@ SELECT d.id, d.recipe_id, d.recipe_name, d.node_id, d.node_name, d.status,
        d.params_json, d.access_url, d.logs_json, d.model_name,
        d.gateway_base_url, d.gateway_endpoint_url, d.gateway_protocol,
        d.api_key_id, d.api_key_prefix, d.runtime_tuning_json, d.mode, d.created_at,
-       COALESCE(d.ready_at, ''), COALESCE(k.key_encrypted, ''), COALESCE(k.key_hash, '')
+       COALESCE(d.ready_at, ''), CASE WHEN k.enabled=1 THEN k.key_encrypted ELSE '' END,
+       COALESCE(k.key_hash,''), COALESCE(k.enabled,0), COALESCE(k.expires_at,''),
+       COALESCE(k.fixed_mode,''), COALESCE(k.fixed_model,'')
 FROM recipe_deployments d
-LEFT JOIN gateway_keys k ON k.id = d.api_key_id AND k.enabled=1`
+LEFT JOIN gateway_keys k ON k.id = d.api_key_id`
 	var conds []string
 	var args []any
 	if !allModes {
@@ -346,9 +350,11 @@ SELECT d.id, d.recipe_id, d.recipe_name, d.node_id, d.node_name, d.status,
        d.params_json, d.access_url, d.logs_json, d.model_name,
        d.gateway_base_url, d.gateway_endpoint_url, d.gateway_protocol,
        d.api_key_id, d.api_key_prefix, d.runtime_tuning_json, d.mode, d.created_at,
-       COALESCE(d.ready_at, ''), COALESCE(k.key_encrypted, ''), COALESCE(k.key_hash, '')
+       COALESCE(d.ready_at, ''), CASE WHEN k.enabled=1 THEN k.key_encrypted ELSE '' END,
+       COALESCE(k.key_hash,''), COALESCE(k.enabled,0), COALESCE(k.expires_at,''),
+       COALESCE(k.fixed_mode,''), COALESCE(k.fixed_model,'')
 FROM recipe_deployments d
-LEFT JOIN gateway_keys k ON k.id = d.api_key_id AND k.enabled=1
+LEFT JOIN gateway_keys k ON k.id = d.api_key_id
 WHERE d.id = ?`, strings.TrimSpace(depID))
 	raw, err := scanDeploymentRaw(row)
 	if err != nil {

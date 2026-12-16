@@ -2912,6 +2912,18 @@
         ],
         "type": "object"
       },
+      "FixedKeyInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
       "GPUSpendStat": {
         "additionalProperties": false,
         "properties": {
@@ -3028,6 +3040,14 @@
             "type": "string"
           },
           "key_notice": {
+            "type": "string"
+          },
+          "key_unavailable_reason": {
+            "description": "当前密钥不可用的原因",
+            "type": "string"
+          },
+          "key_version": {
+            "description": "敏感操作确认时使用的密钥版本标识",
             "type": "string"
           },
           "model_name": {
@@ -3155,6 +3175,14 @@
             "description": "过期时间（RFC3339 UTC；空字符串表示永不过期）",
             "type": "string"
           },
+          "fixed_mode": {
+            "description": "固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation）",
+            "type": "string"
+          },
+          "fixed_model": {
+            "description": "固定密钥绑定的完整模型标识",
+            "type": "string"
+          },
           "id": {
             "description": "密钥唯一编号",
             "type": "string"
@@ -3165,6 +3193,10 @@
           },
           "key_prefix": {
             "description": "密钥展示前缀",
+            "type": "string"
+          },
+          "key_version": {
+            "description": "当前凭据的版本标识，轮换、编辑和删除前用于核对",
             "type": "string"
           },
           "last_used_at": {
@@ -4161,6 +4193,21 @@
           "ok",
           "node",
           "message"
+        ],
+        "type": "object"
+      },
+      "KeyState": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled"
         ],
         "type": "object"
       },
@@ -6647,6 +6694,18 @@
       "RecipeDeployRequest": {
         "additionalProperties": false,
         "properties": {
+          "expected_binding": {
+            "description": "部署确认时的固定状态，变化后需重新确认",
+            "enum": [
+              "independent",
+              "fixed"
+            ],
+            "type": "string"
+          },
+          "fixed_model_key": {
+            "description": "启用同一模式下该模型的固定密钥，未指定时沿用现有设置",
+            "type": "boolean"
+          },
           "force_override": {
             "description": "是否强制忽略显存与磁盘安全防爆拦截",
             "type": "boolean"
@@ -6702,6 +6761,10 @@
           },
           "engine_type": {
             "type": "string"
+          },
+          "fixed_model_key": {
+            "description": "当前部署使用跨节点固定的模型密钥",
+            "type": "boolean"
           },
           "gateway_access": {
             "$ref": "#/components/schemas/GatewayAccessInfo"
@@ -6760,6 +6823,7 @@
           }
         },
         "required": [
+          "fixed_model_key",
           "id",
           "recipe_id",
           "recipe_name",
@@ -7618,7 +7682,7 @@
         "additionalProperties": false,
         "properties": {
           "revoke_previous": {
-            "description": "是否自动吊销旧专属密钥（默认 true）",
+            "description": "是否吊销旧密钥（默认 true，固定密钥始终使旧值失效）",
             "type": "boolean"
           }
         },
@@ -11905,7 +11969,7 @@
             "description": "Error"
           }
         },
-        "summary": "批量物理清理全部已停用网关密钥（保护全部启用密钥）",
+        "summary": "批量清理已停用的非固定网关密钥",
         "tags": [
           "统一多协议网关"
         ]
@@ -11925,12 +11989,36 @@
             }
           },
           {
-            "description": "资源编号",
+            "description": "密钥编号",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "资源编号",
+              "description": "密钥编号",
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_binding",
+            "schema": {
+              "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+              "enum": [
+                "fixed",
+                "independent"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的凭据版本，已轮换则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_key_version",
+            "schema": {
+              "description": "确认时的凭据版本，已轮换则拒绝本次操作",
               "type": "string"
             }
           }
@@ -11957,7 +12045,7 @@
             "description": "Error"
           }
         },
-        "summary": "永久吊销并删除指定网关密钥",
+        "summary": "永久删除网关密钥（固定密钥须已停用且无活跃部署）",
         "tags": [
           "统一多协议网关"
         ]
@@ -11981,6 +12069,30 @@
             "required": true,
             "schema": {
               "description": "密钥编号",
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_binding",
+            "schema": {
+              "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+              "enum": [
+                "fixed",
+                "independent"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的凭据版本，已轮换则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_key_version",
+            "schema": {
+              "description": "确认时的凭据版本，已轮换则拒绝本次操作",
               "type": "string"
             }
           }
@@ -12037,12 +12149,36 @@
             }
           },
           {
-            "description": "资源编号",
+            "description": "密钥编号",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "资源编号",
+              "description": "密钥编号",
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_binding",
+            "schema": {
+              "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+              "enum": [
+                "fixed",
+                "independent"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的凭据版本，已轮换则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_key_version",
+            "schema": {
+              "description": "确认时的凭据版本，已轮换则拒绝本次操作",
               "type": "string"
             }
           }
@@ -15956,6 +16092,103 @@
         ]
       }
     },
+    "/api/recipes/deployments/{deployment_id}/fixed-key": {
+      "put": {
+        "operationId": "put-recipe-deployment-fixed-key",
+        "parameters": [
+          {
+            "description": "确认时的密钥版本，已变更时拒绝操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_key_version",
+            "schema": {
+              "description": "确认时的密钥版本，已变更时拒绝操作",
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_binding",
+            "schema": {
+              "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+              "enum": [
+                "independent",
+                "fixed"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Host",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Forwarded-Proto",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "deployment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FixedKeyInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecipeDeploymentOut"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "开启或关闭同模型跨显卡固定密钥",
+        "tags": [
+          "模型部署"
+        ]
+      }
+    },
     "/api/recipes/deployments/{deployment_id}/health": {
       "get": {
         "operationId": "get-deployment-health",
@@ -16194,6 +16427,31 @@
         "operationId": "post-deployment-rotate-key",
         "parameters": [
           {
+            "description": "确认时的密钥版本，已变更时拒绝操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_key_version",
+            "schema": {
+              "description": "确认时的密钥版本，已变更时拒绝操作",
+              "maxLength": 64,
+              "type": "string"
+            }
+          },
+          {
+            "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+            "explode": false,
+            "in": "query",
+            "name": "expected_binding",
+            "schema": {
+              "description": "确认时的绑定状态，状态有变化则拒绝本次操作",
+              "enum": [
+                "independent",
+                "fixed"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "in": "header",
             "name": "Authorization",
             "schema": {
@@ -16255,7 +16513,7 @@
             "description": "Error"
           }
         },
-        "summary": "一键重签专属网关密钥并一次性返回新明文",
+        "summary": "重签部署密钥，启用固定时同步更换同模型全部显卡的密钥",
         "tags": [
           "模型部署"
         ]
@@ -16439,6 +16697,56 @@
           }
         },
         "summary": "全四大模态免重启运行期参数热调（保存即生效）",
+        "tags": [
+          "模型部署"
+        ]
+      }
+    },
+    "/api/recipes/fixed-key": {
+      "get": {
+        "operationId": "get-recipe-fixed-key",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "model_name",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "查询当前模式下该模型是否固定密钥",
         "tags": [
           "模型部署"
         ]

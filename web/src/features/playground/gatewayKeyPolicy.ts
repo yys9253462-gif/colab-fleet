@@ -16,6 +16,13 @@ export interface PolicyGatewayKeyLike {
   is_expired?: boolean;
 }
 
+// 仅发送打开确认框时的绑定和版本，URL 不包含密钥或前缀。
+export function gatewayKeyPath(key: { id: string; fixed_model?: string; key_version?: string }, rotate = false): string {
+  const params = new URLSearchParams({ expected_binding: key.fixed_model ? "fixed" : "independent" });
+  if (key.key_version) params.set("expected_key_version", key.key_version);
+  return `/api/gateway/keys/${encodeURIComponent(key.id)}${rotate ? "/rotate" : ""}?${params}`;
+}
+
 export interface KeyLifecycleStatus {
   kind: "active" | "expiring" | "expired" | "disabled";
   tone: "success" | "warning" | "danger" | "neutral";

@@ -247,21 +247,25 @@ type RuntimeTuningConfig struct {
 
 // GatewayAccessInfo 描述模型部署完成后的统一网关接入三件套与客户端示例。
 type GatewayAccessInfo struct {
-	BaseURL       string           `json:"base_url"`
-	EndpointURL   string           `json:"endpoint_url"`
-	Protocol      string           `json:"protocol"`
-	ModelName     string           `json:"model_name"`
-	APIKey        *string          `json:"api_key,omitempty"`
-	APIKeyPrefix  string           `json:"api_key_prefix"`
-	APIKeyID      *string          `json:"api_key_id,omitempty"`
-	CurlExample   string           `json:"curl_example"`
-	PythonExample string           `json:"python_example"`
-	ClientPresets []map[string]any `json:"client_presets"`
-	KeyNotice     string           `json:"key_notice"`
+	KeyVersion           string           `json:"key_version,omitempty" doc:"敏感操作确认时使用的密钥版本标识"`
+	KeyUnavailableReason string           `json:"key_unavailable_reason,omitempty" doc:"当前密钥不可用的原因"`
+	BaseURL              string           `json:"base_url"`
+	EndpointURL          string           `json:"endpoint_url"`
+	Protocol             string           `json:"protocol"`
+	ModelName            string           `json:"model_name"`
+	APIKey               *string          `json:"api_key,omitempty"`
+	APIKeyPrefix         string           `json:"api_key_prefix"`
+	APIKeyID             *string          `json:"api_key_id,omitempty"`
+	CurlExample          string           `json:"curl_example"`
+	PythonExample        string           `json:"python_example"`
+	ClientPresets        []map[string]any `json:"client_presets"`
+	KeyNotice            string           `json:"key_notice"`
 }
 
 // RecipeDeployRequest 表示模型配方一键部署请求体。
 type RecipeDeployRequest struct {
+	ExpectedBinding string         `json:"expected_binding,omitempty" enum:"independent,fixed" doc:"部署确认时的固定状态，变化后需重新确认"`
+	FixedModelKey   bool           `json:"fixed_model_key,omitempty" doc:"启用同一模式下该模型的固定密钥，未指定时沿用现有设置"`
 	RecipeID        string         `json:"recipe_id" minLength:"1" doc:"目标模型配方编号"`
 	NodeID          *string        `json:"node_id,omitempty" doc:"指定目标显卡节点编号（留空则优先自动选择空闲够用显卡）"`
 	Params          map[string]any `json:"params,omitempty" doc:"部署可调参数覆盖映射"`
@@ -271,6 +275,7 @@ type RecipeDeployRequest struct {
 
 // RecipeDeploymentOut 表示单个已部署模型的完整运行态与接入信息。
 type RecipeDeploymentOut struct {
+	FixedModelKey         bool                `json:"fixed_model_key" doc:"当前部署使用跨节点固定的模型密钥"`
 	ID                    string              `json:"id"`
 	RecipeID              string              `json:"recipe_id"`
 	RecipeName            string              `json:"recipe_name"`

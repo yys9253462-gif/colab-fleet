@@ -15,6 +15,7 @@ import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
 import * as taskStatus from "../src/features/racer/taskStatus.ts";
 import * as deployProgress from "../src/features/recipes/deployProgress.ts";
 import * as vramEstimate from "../src/features/recipes/vramEstimate.ts";
+import * as deploymentKeySync from "../src/features/deployments/deploymentKeySync.ts";
 
 const readSrc = (rel) => readFileSync(new URL("../src/" + rel, import.meta.url), "utf8");
 
@@ -1407,6 +1408,7 @@ test("1645-P1-5：跨端重签后刷新列表自动清理过期 freshKeyMap，�
             useQueryClient: () => ({
               cancelQueries: async () => {},
               setQueriesData() {},
+              removeQueries() {},
               invalidateQueries: async () => {}
             })
           },
@@ -1415,7 +1417,7 @@ test("1645-P1-5：跨端重签后刷新列表自动清理过期 freshKeyMap，�
           "@/shared/api/client": {
             resolveApiUrl: (p) => p,
             apiFetch: async (url) => {
-              if (url.endsWith("/rotate-key")) {
+              if (url.endsWith("/rotate-key?expected_binding=independent")) {
                 return {
                   id: "dep-1",
                   model_name: "Qwen3-8B",
@@ -1432,6 +1434,7 @@ test("1645-P1-5：跨端重签后刷新列表自动清理过期 freshKeyMap，�
           "@/features/accounts/remoteNode": { isDiscoveredCloud: () => false, remoteNodeSummary: () => undefined },
           "../playground/audioCapabilities": { deploymentAudioProtocol: () => "openai-chat", playgroundModality: () => "chat", toCompatibleDraftModality: () => "chat" },
           "./deploymentHelpers": { buildParamBadges: () => [], resolveCardTelemetry: () => ({}) },
+          "./deploymentKeySync": deploymentKeySync,
           "../recipes/nodeSource": { isSshNode: () => false },
           "../accounts/poolQueries": {
             useAccountSummary: () => ({ data: vue.ref({ items: [], mode: "live" }) }),
@@ -1444,7 +1447,7 @@ test("1645-P1-5：跨端重签后刷新列表自动清理过期 freshKeyMap，�
     );
 
     // 1. 本页重签得到 K1：在列表尚未刷新完成前，freshKeyMap 生效展示 K1
-    await page.rotateKeyMutation.mutate("dep-1");
+    await page.rotateKeyMutation.mutate(page.deployments.value[0]);
     assert.equal(page.freshKeyMap["dep-1"], "sk-nexus-K1-local");
     page.goPlayground(page.deployments.value[0]);
     assert.equal(drafts.at(-1).apiKey, "sk-nexus-K1-local");

@@ -78,7 +78,7 @@ func DisableEndedKeysInTx(ctx context.Context, tx *sql.Tx, ids ...string) error 
 	}
 	_, err := tx.ExecContext(ctx, `
 UPDATE gateway_keys SET enabled=0
-WHERE enabled=1 AND id IN (
+WHERE enabled=1 AND fixed_model='' AND id IN (
 	SELECT api_key_id FROM recipe_deployments
 	WHERE id IN (`+placeholders(len(ids))+`) AND status IN ('stopped','failed') AND api_key_id<>''
 ) AND NOT EXISTS (

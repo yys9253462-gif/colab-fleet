@@ -18,8 +18,8 @@ import (
 
 func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	key, ok := s.authenticateV1(w, r, "audio", "openai-audio-transcriptions")
-	if !ok {
+	key, r := s.authenticateV1(w, r, "audio", "openai-audio-transcriptions")
+	if r == nil {
 		return
 	}
 	const maxAudioFile = 32 << 20
