@@ -18,7 +18,7 @@ func TestP1R04FinishReviewsChecksRemainingClaims(t *testing.T) {
 		_, c := reviewFixture(t, a)
 		c.records["acc-r1"] = &reviewRecord{Isolated: true, Claims: []ReviewClaim{{Kind: "cli", Name: "a"}, {Kind: "cli", Name: "b"}}}
 		c.ready = []reviewOutcome{{id: "acc-r1", cards: []*AllocateResult{autoCard("acc-r1", "ep1")}}}
-		_, unresolved := c.finishReviews(t.Context(), winner, nil)
+		_, unresolved, _ := c.finishReviews(t.Context(), winner, nil)
 		if !slices.Contains(unresolved, "acc-r1") {
 			t.Fatalf("第二条线索未核对：reads=%d unresolved=%v", reads.Load(), unresolved)
 		}
@@ -32,7 +32,7 @@ func TestP1R04FinishReviewsChecksRemainingClaims(t *testing.T) {
 		_, c := reviewFixture(t, a)
 		c.records["acc-r1"] = &reviewRecord{Isolated: true, Claims: []ReviewClaim{{Kind: "cli", Name: "a"}}}
 		c.ready = []reviewOutcome{{id: "acc-r1", cards: []*AllocateResult{autoCard("acc-r1", "ep1")}, uncertain: true}}
-		_, unresolved := c.finishReviews(t.Context(), winner, nil)
+		_, unresolved, _ := c.finishReviews(t.Context(), winner, nil)
 		if reads.Load() != 1 || !slices.Contains(unresolved, "acc-r1") {
 			t.Fatalf("不确定结果未补查：reads=%d unresolved=%v", reads.Load(), unresolved)
 		}
@@ -46,7 +46,7 @@ func TestP1R04FinishReviewsChecksRemainingClaims(t *testing.T) {
 		_, c := reviewFixture(t, a)
 		c.records["acc-r1"] = &reviewRecord{Isolated: true, Claims: []ReviewClaim{{Kind: "cli", Name: "a"}}}
 		c.ready = []reviewOutcome{{id: "acc-r1", cards: []*AllocateResult{autoCard("acc-r1", "ep1")}}}
-		_, unresolved := c.finishReviews(t.Context(), winner, nil)
+		_, unresolved, _ := c.finishReviews(t.Context(), winner, nil)
 		if reads.Load() != 0 || len(unresolved) != 0 {
 			t.Fatalf("reads=%d unresolved=%v", reads.Load(), unresolved)
 		}

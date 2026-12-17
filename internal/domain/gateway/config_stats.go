@@ -347,19 +347,35 @@ func (s *Service) ListRequestsFiltered(ctx context.Context, q GatewayRequestQuer
 }
 
 // PruneRequests 按天数清理当前运行模式下超期的网关调用流水记录。
+// 在短写事务内通过 core.ReadRuntimeMode 严格读取生效模式，读库出错立即中止，严禁静默回退默认生产模式跨模式误删。
 func (s *Service) PruneRequests(ctx context.Context, olderThanDays int) (int, error) {
 	if olderThanDays < 1 || olderThanDays > 3650 {
 		return 0, fmt.Errorf("%w: older_than_days 必须在 1~3650 天之间", ErrInvalidRequest)
 	}
-	mode := string(s.RuntimeMode(ctx))
 	cutoff := time.Now().UTC().Add(-time.Duration(olderThanDays) * 24 * time.Hour).Format("2006-01-02T15:04:05Z")
 	var deleted int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM gateway_requests WHERE mode = ? AND created_at < ?`, mode, cutoff)
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		mode, err := core.ReadRuntimeMode(ctx, tx, s.defaultMode)
+		if err != nil {
+			return fmt.Errorf("读取清理流水的运行模式失败: %w", err)
+		}
+		res, execErr := tx.ExecContext(ctx, `DELETE FROM gateway_requests WHERE mode = ? AND created_at < ?`, string(mode), cutoff)
 		if execErr != nil {
 			return execErr
 		}
-		deleted, _ = res.RowsAffected()
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		deleted = affected
 		return nil
 	})
 	if err != nil {
@@ -489,6 +505,13 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 		t.ArtifactMeta = map[string]any{}
 		_ = json.Unmarshal([]byte(paramsJSON), &t.Params)
 		_ = json.Unmarshal([]byte(metaJSON), &t.ArtifactMeta)
+		// 历史迁移数据可能存有字面量 'null'，json.Unmarshal 会将已初始化映射置为 nil，反序列化后须再次兜底。
+		if t.Params == nil {
+			t.Params = map[string]any{}
+		}
+		if t.ArtifactMeta == nil {
+			t.ArtifactMeta = map[string]any{}
+		}
 		if !keepFull {
 			trimPlaygroundTaskArtifacts(&t)
 		}
@@ -498,6 +521,9 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 }
 
 func trimPlaygroundTaskArtifacts(t *PlaygroundTask) {
+	if t.ArtifactMeta == nil {
+		t.ArtifactMeta = map[string]any{}
+	}
 	trimmedAny := false
 	if isLargeDataURI(t.OutputText) {
 		origBytes := len(t.OutputText)

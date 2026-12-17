@@ -141,6 +141,15 @@ FROM voice_profiles WHERE name_key = ?`, key).Scan(&vp.Name, &vp.Kind, &vp.Train
 	return &vp, nil
 }
 
+// isManagedBuiltinAudioTuning 判断部署是否由平台托管的内置语音合成适配器运行且命中已知内置音频模型家族，
+// 与网关侧 routing.go / proxy_media.go 的「我的音色」查表及音频参数护栏判定保持完全一致。
+func isManagedBuiltinAudioTuning(recipe RecipeOut, controls catalog.AudioControls) bool {
+	if !controls.IsKnown() {
+		return false
+	}
+	return recipe.Builtin || ResolveAdapter(recipe).EngineKind() == string(catalog.EngineTTSServer)
+}
+
 func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeDeploymentOut, modelName string, cfg RuntimeTuningConfig) error {
 	if dep.TuningProtocol == string(catalog.ProtocolAudioTranscriptions) {
 		// 语音转写协议不使用语音合成（TTS）音色与仅输出 WAV 约束。
@@ -158,11 +167,8 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 		targetModel = dep.ModelName
 	}
 	controls := catalog.BuiltinAudioControls(targetModel)
-	if !recipe.Builtin {
-		// 克隆的内置音频配方若仍由平台语音合成适配器托管且命中已知内置模型家族，同样强制执行音色与参数防错护栏。
-		if ResolveAdapter(recipe).EngineKind() != string(catalog.EngineTTSServer) || !controls.IsKnown() {
-			return nil
-		}
+	if !isManagedBuiltinAudioTuning(recipe, controls) {
+		return nil
 	}
 	voice, format, speed := "", "", 1.0
 	if cfg.Voice != nil {
@@ -323,23 +329,21 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 
 	modelName := resolveModelName(rec, mergedParams)
 	initialKeyID := derefString(dep.GatewayAccess.APIKeyID)
-	preflight, err := s.planReloadKey(ctx, s.store.Reader(), dep, initialKeyID, modelName, "")
+	preflight, err := s.planReloadKey(ctx, s.store.Reader(), dep, initialKeyID, modelName, false)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
-	// 先备妥跨模型或远端重载中固定密钥失效时的候选密钥，最终按事务中的实际状态决定是否使用。
-	var fallbackID string
-	if dep.Mode == string(core.ModeLive) && preflight.fixed {
-		fallbackID = preflight.key.id
-	}
+	// 实机重载下发期间密钥可能被停用、过期或被他卡切换为固定密钥后失效：提前备好候选独立密钥，写库事务中按实况决定是否回退。
+	allowPostLaunchFallback := dep.Mode == string(core.ModeLive)
 	var candidate modelCredential
-	if (modelName != dep.ModelName || fallbackID != "") && s.vault != nil {
+	if (modelName != dep.ModelName || allowPostLaunchFallback) && s.vault != nil {
 		candidate, _, err = s.newModelCredential()
 		if err != nil {
 			return DeploymentReconfigureResponse{}, err
 		}
 	}
-	if (preflight.issueIndependent || fallbackID != "") && candidate.encrypted == "" {
+	requireCandidate := preflight.issueIndependent || (allowPostLaunchFallback && (preflight.fixed || preflight.key.mode != ""))
+	if requireCandidate && candidate.encrypted == "" {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 无法加密保存新模型密钥", ErrConflict)
 	}
 	oldPort := resolveDeploymentPort(dep.Params, rec.WorkflowJSON, derefString(dep.AccessURL), dep.TuningProtocol)
@@ -388,7 +392,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			}
 			return DeploymentReconfigureResponse{}, err
 		}
-		if reloadOut, _, code, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, script, 180*time.Second); execErr != nil || code != 0 {
+		if reloadOut, reloadErr, code, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, script, 180*time.Second); execErr != nil || code != 0 {
 			// 旧进程确定已不在时落为 failed；否则退回 starting，交给巡检按真实探活结果恢复或判失败，避免误杀健康部署。
 			// 只有端口变更时已主动清理旧端口，或脚本里的端口守卫确实执行完毕（输出完成标记）时，才能断定旧进程已不在；
 			// 脚本在守卫之前就失败时旧进程仍健康，不能落为 failed。
@@ -414,7 +418,8 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			if markErr != nil {
 				return DeploymentReconfigureResponse{}, errors.Join(markErr, cleanupErr)
 			}
-			return DeploymentReconfigureResponse{}, errors.Join(fmt.Errorf("远端原地重载失败（退出码 %d）: %s", code, redactSecrets(fmt.Sprint(execErr))), cleanupErr)
+			launchErr := describeLaunchFailure(port, code, reloadErr, execErr, cleanupErr != nil)
+			return DeploymentReconfigureResponse{}, errors.Join(launchErr, cleanupErr)
 		}
 		// 已收到节点重载回执，页面关闭不应撤销部署与密钥继承的本地事务。
 		var finish context.CancelFunc
@@ -434,6 +439,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 
 	var fallbackReason string
+	var fallbackFromFixed bool
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -464,11 +470,12 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		if err != nil {
 			return err
 		}
-		plan, err := s.planReloadKey(ctx, tx, dep, oldKeyID.String, modelName, fallbackID)
+		plan, err := s.planReloadKeyInTx(ctx, tx, dep, oldKeyID.String, modelName, allowPostLaunchFallback)
 		if err != nil {
 			return err
 		}
 		fallbackReason = plan.fallbackReason
+		fallbackFromFixed = plan.fixed
 		key, err := plan.apply(ctx, tx, dep.ID, newDepID, oldKeyID.String, modelName, now, candidate)
 		if err != nil {
 			return err
@@ -496,7 +503,10 @@ INSERT INTO recipe_deployments (
 			defer cleanCancel()
 			var cleanErr error
 			orphanCleaned := false
-			if s.checkNodePort(cleanCtx, dep.NodeID, dep.Mode, dep.ID, port) == nil {
+			if checkErr := s.checkNodePort(cleanCtx, dep.NodeID, dep.Mode, dep.ID, port); checkErr != nil {
+				cleanErr = fmt.Errorf("写库失败后未回收端口 %d，请核对占用情况: %w", port, checkErr)
+				s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "failed", fmt.Sprintf("重载写库失败后未回收节点 %s 端口 %d（核对失败）：%v", dep.NodeID, port, checkErr))
+			} else {
 				cleanErr = s.cleanDeploymentPort(cleanCtx, dep.NodeID, port)
 				if cleanErr == nil {
 					orphanCleaned = true
@@ -541,7 +551,11 @@ INSERT INTO recipe_deployments (
 		message = "已完成原地重载，网关密钥已变化，请更新客户端配置"
 	}
 	if fallbackReason != "" && !rebuilt.FixedModelKey && derefString(rebuilt.GatewayAccess.APIKeyID) == candidate.id && rebuilt.GatewayAccess.APIKey != nil {
-		notice := "重载期间固定密钥已" + fallbackReason + "，已改用独立密钥，请更新客户端密钥。"
+		keyKind := "原密钥"
+		if fallbackFromFixed {
+			keyKind = "固定密钥"
+		}
+		notice := "重载期间" + keyKind + "已" + fallbackReason + "，已改用独立密钥，请更新客户端密钥。"
 		rebuilt.GatewayAccess.KeyNotice = notice
 		message = "已完成原地重载。" + notice
 	}
@@ -776,7 +790,7 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 		if err != nil {
 			return err
 		}
-		fixed, err := s.readModelKey(ctx, tx, dep.Mode, dep.ModelName, "")
+		fixed, err := s.readModelKeyForUpdate(ctx, tx, dep.Mode, dep.ModelName, "")
 		if err != nil {
 			return err
 		}

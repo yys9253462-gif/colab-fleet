@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // 等待的动态退避秒数会变化，比较原因时去掉末尾倒计时，展示仍采用最新文案。
@@ -105,7 +106,38 @@ func perAccountAlertLog(kind string) bool {
 	return false
 }
 
+// logEntryLater 按与前端 unresolvedReleaseUnconfirmed 一致的事件顺序口径，判断 candidate 是否晚于 target。
+func logEntryLater(candidate, target RacerLogEntry, candidateIdx, targetIdx int) bool {
+	if candidate.EventSource != "" && target.EventSource != "" &&
+		candidate.EventSource == target.EventSource && candidate.Seq > 0 && target.Seq > 0 {
+		return candidate.Seq > target.Seq
+	}
+	if candidate.EventSource == "" && target.EventSource == "" && candidate.Seq > 0 && target.Seq > 0 {
+		return candidate.Seq > target.Seq
+	}
+	candTS := candidate.LastTimestamp
+	if candTS == "" {
+		candTS = candidate.Timestamp
+	}
+	targetTS := target.LastTimestamp
+	if targetTS == "" {
+		targetTS = target.Timestamp
+	}
+	if candTS != "" && targetTS != "" && candTS != targetTS {
+		if ct, cerr := time.Parse(time.RFC3339Nano, candTS); cerr == nil {
+			if tt, terr := time.Parse(time.RFC3339Nano, targetTS); terr == nil {
+				if !ct.Equal(tt) {
+					return ct.After(tt)
+				}
+			}
+		}
+	}
+	return candidateIdx > targetIdx
+}
+
 // 先保留最新状态，再分配各账号维度计费/等待告警、任务开始与恢复标记、各账号首次隔离及其最新状态的空间。
+// 已由同账号更晚 account_resumed 闭合的 release_unconfirmed 必须与该恢复事件原子成对保护，
+// 避免历史尾部裁剪或后续再次隔离滚动丢弃恢复记录，导致前端待核对横幅复活。
 // 其余位置从尾部补足；同一事件重复上报或单类多账号告警不会独占所有保护名额。
 func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 	keep := make([]bool, len(logs))
@@ -116,18 +148,23 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 			limit--
 		}
 	}
-	pin(len(logs) - 1)
 	latestGlobal := make(map[string]int)
 	type alertDimKey struct {
 		kind, accountID, nodeID string
 	}
 	latestAlerts := make(map[alertDimKey]int)
+	latestResumed := make(map[string]int)
 	first := make(map[string]int)
 	states := make(map[string]int)
 	for i, ev := range logs {
 		if ev.Type == "account_isolated" {
 			if saved, ok := first[ev.AccountID]; !ok || earlierIsolation(ev, logs[saved]) {
 				first[ev.AccountID] = i
+			}
+		}
+		if ev.Type == "account_resumed" && ev.AccountID != "" {
+			if saved, ok := latestResumed[ev.AccountID]; !ok || logEntryLater(ev, logs[saved], i, saved) {
+				latestResumed[ev.AccountID] = i
 			}
 		}
 		if ev.Type == "account_isolated" || ev.Type == "account_resumed" {
@@ -139,8 +176,65 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 			latestGlobal[ev.Type] = i
 		}
 	}
+	closingResumedIndex := func(uIdx int) int {
+		ev := logs[uIdx]
+		if ev.Type != "release_unconfirmed" || ev.AccountID == "" {
+			return -1
+		}
+		if rIdx, ok := latestResumed[ev.AccountID]; ok && logEntryLater(logs[rIdx], ev, rIdx, uIdx) {
+			return rIdx
+		}
+		return -1
+	}
+	pinReleaseOrPair := func(uIdx int) bool {
+		rIdx := closingResumedIndex(uIdx)
+		if rIdx < 0 {
+			if keep[uIdx] {
+				return true
+			}
+			if limit < 1 {
+				return false
+			}
+			pin(uIdx)
+			return true
+		}
+		need := 0
+		if !keep[uIdx] {
+			need++
+		}
+		if !keep[rIdx] {
+			need++
+		}
+		if limit < need {
+			return false
+		}
+		pin(uIdx)
+		pin(rIdx)
+		return true
+	}
+
+	if !pinReleaseOrPair(len(logs) - 1) {
+		pin(len(logs) - 1)
+	}
+
+	// 全局最新未闭合 release_unconfirmed 优先于已闭合记录，确保窄尾部优先保住真正待核对项。
+	latestUnresolvedRelease := -1
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].Type == "release_unconfirmed" && closingResumedIndex(i) < 0 {
+			latestUnresolvedRelease = i
+			break
+		}
+	}
 	// 先保障每类关键里程碑与告警至少保留全局最新 1 条，避免单类多账号告警在窄尾部中挤掉其他关键类型。
 	for _, kind := range []string{"release_unconfirmed", "winner_pending", "task_started", "task_resumed", "review_alert", "racer_wait_alert"} {
+		if kind == "release_unconfirmed" {
+			if latestUnresolvedRelease >= 0 {
+				pin(latestUnresolvedRelease)
+			} else if i, ok := latestGlobal[kind]; ok {
+				pinReleaseOrPair(i)
+			}
+			continue
+		}
 		if i, ok := latestGlobal[kind]; ok {
 			pin(i)
 		}
@@ -157,6 +251,30 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 		}
 	}
 	for _, kind := range []string{"release_unconfirmed", "review_alert", "racer_wait_alert"} {
+		if kind == "release_unconfirmed" {
+			// 先保留所有未闭合的 release_unconfirmed，再原子成对保留已闭合记录。
+			for _, wantClosed := range []bool{false, true} {
+				for i := len(logs) - 1; i >= 0 && limit > 0 && kindPinned[kind] < perKindCap && totalPinned < totalAlertCap; i-- {
+					ev := logs[i]
+					if ev.Type != kind || keep[i] {
+						continue
+					}
+					key := alertDimKey{kind: ev.Type, accountID: ev.AccountID, nodeID: ev.NodeID}
+					if latestAlerts[key] != i {
+						continue
+					}
+					isClosed := closingResumedIndex(i) >= 0
+					if isClosed != wantClosed {
+						continue
+					}
+					if pinReleaseOrPair(i) {
+						kindPinned[kind]++
+						totalPinned++
+					}
+				}
+			}
+			continue
+		}
 		for i := len(logs) - 1; i >= 0 && limit > 0 && kindPinned[kind] < perKindCap && totalPinned < totalAlertCap; i-- {
 			ev := logs[i]
 			if ev.Type != kind || keep[i] {
@@ -181,6 +299,13 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 		}
 	}
 	for i := len(logs) - 1; limit > 0 && i >= 0; i-- {
+		if keep[i] {
+			continue
+		}
+		if logs[i].Type == "release_unconfirmed" {
+			pinReleaseOrPair(i)
+			continue
+		}
 		pin(i)
 	}
 	return keep

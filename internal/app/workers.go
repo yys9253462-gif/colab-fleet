@@ -7,9 +7,14 @@ import (
 	"log"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/workbench"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
+
+var _ interface {
+	PruneOrphanExecutions(ctx context.Context) (int64, error)
+} = (*workbench.Service)(nil)
 
 // launchWorker 在排水前原子登记任务，避免 Wait 与最后一次 Add 交错。
 func (a *Application) launchWorker(fn func()) bool {
@@ -117,7 +122,21 @@ func (a *Application) runStorageMaintenanceOnce(ctx context.Context) bool {
 		log.Printf("[星穹二代] 清理过期授权会话失败：%v", err)
 	}
 	a.pruneHighVolumeHistory(ctx)
+	if err := a.pruneWorkbenchOrphans(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("[星穹二代] 清理工作台孤儿执行历史失败：%v", err)
+	}
 	return true
+}
+
+func (a *Application) pruneWorkbenchOrphans(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if a == nil || a.Workbench == nil {
+		return nil
+	}
+	_, err := a.Workbench.PruneOrphanExecutions(ctx)
+	return err
 }
 
 const (

@@ -39,6 +39,66 @@ function normalizeRegionCodes(raw: unknown): string[] {
   return cleaned;
 }
 
+/** 拆分历史斜杠混合档位（对齐后端 expandTierTokens），保持带容量后缀的 A100/H100 继承规则。 */
+function expandTierParts(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (!trimmed.includes("/")) return [trimmed];
+  const parts = trimmed.split("/").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 2) {
+    const leftUpper = parts[0].toUpperCase();
+    const rightUpper = parts[1].toUpperCase();
+    if (leftUpper === "A100" && rightUpper.startsWith("H100")) {
+      const a100Tier = rightUpper.includes("80")
+        ? "A100-80GB"
+        : rightUpper.includes("40")
+        ? "A100-40GB"
+        : "A100";
+      return [parts[1], a100Tier];
+    }
+  }
+  return parts;
+}
+
+/** 返回显卡档位可分到的最大标称显存（GB），与后端 acceptableGPUChoices / tierCapacityGB 保持一致；TPU/NONE 按 0 GB 计，未知新型号不按显存剔除。 */
+export function tierMaxVramGB(tier: string): number {
+  const trimmed = tier.trim();
+  if (!trimmed) return 0;
+  if (trimmed.includes("/")) {
+    let largest = 0;
+    for (const part of expandTierParts(trimmed)) {
+      largest = Math.max(largest, tierMaxVramGB(part));
+    }
+    return largest;
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper.includes("BLACKWELL") || /\bG4\b|^G4[-_/]/.test(upper)) return 96;
+  if (upper.includes("H100")) return 80;
+  if (upper.includes("A100")) {
+    if (upper.includes("40") && !upper.includes("80")) return 40;
+    return 80;
+  }
+  if (/\bL4\b|^L4[-_/]/.test(upper)) return 24;
+  if (/\bT4\b|^T4[-_/]/.test(upper)) return 16;
+  if (upper.includes("V5E1") || upper.includes("V6E1") || /\bTPU\b|^TPU[-_/]/.test(upper) || /\bNONE\b/.test(upper)) {
+    return 0;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+/** 按最低显存下限剔除标称显存不达标的候选档位（minVramGb <= 0 时原样保留）。 */
+export function filterAcceptableGpuTiers(tiers: readonly string[], minVramGb: number): string[] {
+  const minGb = Number(minVramGb);
+  if (!Number.isFinite(minGb) || minGb <= 0) {
+    return tiers.filter((t) => Boolean(t && t.trim()));
+  }
+  return tiers.filter((t) => {
+    const clean = t.trim();
+    if (!clean) return false;
+    return tierMaxVramGB(clean) >= minGb;
+  });
+}
+
 /** 用当前代理池可用地区集清洗持久化草稿中已不存在的脏地区码，确保界面勾选与提交载荷一致。 */
 export function pruneUnavailableRegions(selected: readonly string[], availableCodes: readonly string[]): string[] {
   const valid = new Set(normalizeRegionCodes(availableCodes));
@@ -222,9 +282,14 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
   );
 
   const minVramGB = computed(() => form.minVramGB === "" ? 0 : form.minVramGB);
+  const acceptableGpuPriority = computed(() => filterAcceptableGpuTiers(form.gpuPriority, minVramGB.value));
   const numericInputError = computed(() => {
     if (!Number.isFinite(minVramGB.value) || minVramGB.value < 0 || minVramGB.value > 128) {
       return "最低显存须为 0 至 128 GB。";
+    }
+    if (minVramGB.value > 0 && form.gpuPriority.length > 0 && acceptableGpuPriority.value.length === 0) {
+      const maxCap = Math.max(0, ...form.gpuPriority.map(tierMaxVramGB).filter(Number.isFinite));
+      return `最低显存 ${minVramGB.value} GB 超出所选档位的最大标称显存（${maxCap} GB），请调低最低显存或勾选更大显存档位。`;
     }
     if (!Number.isFinite(form.intervalSeconds) || form.intervalSeconds < 1 || form.intervalSeconds > 3600) {
       return "轮询间隔须为 1 至 3600 秒。";
@@ -235,5 +300,15 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
     return "";
   });
 
-  return { form, singleAccount, singleGpu, draftSourceBanner, autoSelectedRegionsDone, hadSavedNonEmptyRegions, minVramGB, numericInputError };
+  return {
+    form,
+    singleAccount,
+    singleGpu,
+    draftSourceBanner,
+    autoSelectedRegionsDone,
+    hadSavedNonEmptyRegions,
+    minVramGB,
+    acceptableGpuPriority,
+    numericInputError
+  };
 }

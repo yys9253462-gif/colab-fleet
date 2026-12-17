@@ -30,10 +30,7 @@ func TestAllEmbeddedAssetsPureLFAndUnder500Lines(t *testing.T) {
 }
 
 func TestVideoRuntimeRejectsOneStepH3BeforeGPU(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	py := requirePythonForTest(t)
 	// Execute the embedded endpoint with a recording GPU dispatcher, without importing CUDA or model weights.
 	check := `
 import ast, sys
@@ -89,13 +86,12 @@ func TestMultimodalServerSourceIntegrityAndPythonAST(t *testing.T) {
 		}
 	}
 
-	// 若本机存在 python，直接校验拼装后的完整多模态脚本抽象语法树合法性
-	if py, err := exec.LookPath("python"); err == nil {
-		cmd := exec.Command(py, "-X", "utf8", "-c", "import ast, sys; ast.parse(sys.stdin.read())")
-		cmd.Stdin = strings.NewReader(src)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("Python AST 校验拼装后的多模态服务端失败: %v\n%s", err, string(out))
-		}
+	// 直接校验拼装后的完整多模态脚本抽象语法树合法性（缺失 Python 时显式跳过，绝不静默假绿）
+	py := requirePythonForTest(t)
+	cmd := exec.Command(py, "-X", "utf8", "-c", "import ast, sys; ast.parse(sys.stdin.read())")
+	cmd.Stdin = strings.NewReader(src)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Python AST 校验拼装后的多模态服务端失败: %v\n%s", err, string(out))
 	}
 }
 

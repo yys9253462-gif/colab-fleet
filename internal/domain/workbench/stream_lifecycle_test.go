@@ -19,6 +19,7 @@ import (
 type streamFixture struct {
 	t       *testing.T
 	dir     string
+	python  string
 	limit   chan time.Duration
 	stopped chan struct{}
 }
@@ -46,7 +47,11 @@ func (f *streamFixture) ExecPythonInput(ctx context.Context, _ NodeTarget, code 
 	if len(code) > 16384 {
 		f.t.Fatal("远端命令参数过长")
 	}
-	cmd := exec.CommandContext(ctx, "python", "-I", "-B", "-X", "utf8", "-c", code)
+	pyBin := f.python
+	if pyBin == "" {
+		pyBin = findLocalPython(f.t)
+	}
+	cmd := exec.CommandContext(ctx, pyBin, "-I", "-B", "-X", "utf8", "-c", code)
 	cmd.Dir = f.dir
 	cmd.Stdin = in
 	out, err := cmd.CombinedOutput()
@@ -63,14 +68,12 @@ func isolatedStream(t *testing.T, mode core.RuntimeMode) (*Service, *streamFixtu
 	if _, err := store.SQL.Exec("INSERT INTO pool_nodes(id,name,source_type,gpu_type,status,mode,last_heartbeat_at,created_at,updated_at) VALUES('demo','demo','ssh','T4','running',?,'2026','2026','2026')", string(mode)); err != nil {
 		t.Fatal(err)
 	}
-	f := &streamFixture{t, dir, make(chan time.Duration, 1), make(chan struct{})}
+	f := &streamFixture{t: t, dir: dir, limit: make(chan time.Duration, 1), stopped: make(chan struct{})}
 	return NewService(store, WithDefaultMode(mode), WithExecutor(f)), f
 }
 func TestWorkbenchWriteFullLimitStdin(t *testing.T) {
 	svc, f := isolatedStream(t, core.ModeLive)
-	if _, err := exec.LookPath("python"); err != nil {
-		t.Skip("无 Python 解释器")
-	}
+	f.python = findLocalPython(t)
 	data := strings.Repeat("星", MaxRemoteFileSizeBytes/3) + "!"
 	if _, err := svc.WriteFileContent(t.Context(), "demo", RemoteFileWriteInput{Path: "output.txt", Content: data}); err != nil {
 		t.Fatal(err)
@@ -183,7 +186,8 @@ func TestWorkbenchRemoteRootSlash(t *testing.T) {
 	svc.executor = executor
 	_, _ = svc.ListFiles(t.Context(), "demo", "sub")
 	code := "import os,posixpath,json;os.supports_dir_fd=set();os.path=posixpath;os.sep='/';os.path.realpath=lambda x: '/' if x=='.' else x;os.listdir=lambda _: [];os.path.isdir=lambda _:True\n" + executor.lastCode
-	cmd := exec.CommandContext(t.Context(), "python", "-I", "-B", "-c", code)
+	pyBin := findLocalPython(t)
+	cmd := exec.CommandContext(t.Context(), pyBin, "-I", "-B", "-c", code)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("根目录子项越界误报: %s %v", out, err)

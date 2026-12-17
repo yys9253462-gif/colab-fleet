@@ -114,6 +114,9 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 		return nil, false
 	}
 	q := c.request(p.AccountID)
+	// 补登记胜卡已持久化最终规格（后续会直接覆写 GPUType/VRAMGB），无需跨洋显存探测。
+	q.SkipMeasure = true
+	q.MeasureFirst = nil
 	// 遗留记录缺基线时只能用官方清单确认消失，不能仅凭同型号认领。
 	if q.Baseline != nil && !q.Baseline.Uncertain {
 		q.Claims = []ReviewClaim{p.Claim}
@@ -183,9 +186,55 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 					if q.Baseline != nil && !q.Baseline.Uncertain && (q.Baseline.Owner == "" || snap.Owner == q.Baseline.Owner) && snap.Kind == q.Baseline.Kind {
 						if matching >= 0 {
 							item := *snap.Owned[matching]
-							card = &item
-							card.GPUType, card.VerifiedVRAMGB, card.VRAMTotalGB = p.GPUType, p.VRAMGB, p.VRAMGB
-							card.DiskTotalGB, card.CUPerHour = p.DiskGB, p.CUPerHour
+							item.GPUType, item.VerifiedVRAMGB, item.VRAMTotalGB = p.GPUType, p.VRAMGB, p.VRAMGB
+							item.DiskTotalGB, item.CUPerHour = p.DiskGB, p.CUPerHour
+							if anonymousCLICard(&item) {
+								// 官方 CLI 实例丢失本地会话别名后无法建隧道，严禁以空 cli_session_name 入池；
+								// 必须在胜卡互斥锁保护下双查释放并清理胜卡标记，释放失败时保留标记重试。
+								if relSetErr := c.setWinnerReleasing(true); relSetErr != nil {
+									if errors.Is(relSetErr, context.Canceled) {
+										return nil, false
+									}
+									if !sleepWithCancel(ctx, min(time.Second, c.recoveryRemaining())) {
+										break
+									}
+									continue
+								}
+								ok, relErr := c.svc.releaseWithGuard(ctx, ReleaseRequest{
+									Reviewed:           true,
+									AccountID:          item.AccountID,
+									RuntimeID:          item.RuntimeID,
+									ColabEndpoint:      item.ColabEndpoint,
+									EndpointURL:        item.EndpointURL,
+									CLISessionName:     "",
+									EnforceDoubleCheck: true,
+									Mode:               c.mode,
+									ManagedCLI:         true,
+								})
+								for {
+									if clearErr := c.setWinnerReleasing(false); clearErr == nil {
+										break
+									} else if errors.Is(clearErr, context.Canceled) || !sleepWithCancel(ctx, time.Second) {
+										return nil, false
+									}
+								}
+								if errors.Is(relErr, ErrInPool) {
+									return nil, c.finishUnlocated("胜卡恢复时官方 CLI 本地会话名已丢失且该端点已在显卡池中")
+								}
+								if ok && relErr == nil {
+									item.Mode = c.mode
+									_ = c.svc.reconcileReleasedPeer(ctx, p.WonAt, &item)
+									c.finishEndpoint(p.AccountID, p.Claim.Endpoint, true)
+									if c.clearWinner() == nil {
+										alert(p.AccountID, "恢复胜卡端点 "+p.Claim.Endpoint+" 时官方 CLI 本地会话名已丢失，已拒绝入池并完成双重核对释放。")
+										return nil, true
+									}
+								} else if c.dueAlert("pending-winner") {
+									alert(p.AccountID, "恢复胜卡端点 "+p.Claim.Endpoint+" 时官方 CLI 本地会话名已丢失，双查释放尚未确认，将继续重试核对。")
+								}
+							} else {
+								card = &item
+							}
 						} else if visible && slices.Contains(snap.Registered, p.Claim.Endpoint) {
 							card = p.card(c.mode)
 						}

@@ -117,11 +117,10 @@ func dialV27WS(t *testing.T, ctx context.Context, srv *httptest.Server) *websock
 }
 
 func TestV27WSTerminalCancelClearsPendingQueue(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
 	stub := newV27TerminalExecStub()
 	srv, _ := newV27WSTerminalFixture(t, stub, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	conn := dialV27WS(t, ctx, srv)
 
 	// 1. 先发送耗时命令并确认已进入执行期。
@@ -317,9 +316,6 @@ func TestV27WSTerminalSessionTransientDBBusyToleranceAndRevokeDrain(t *testing.T
 	t.Cleanup(func() { terminalExecHeartbeatInterval = origInterval })
 
 	t.Run("数据库瞬时繁忙宽容不中断长命令", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		var checks atomic.Int32
 		verify := func(context.Context) (bool, error) {
 			n := checks.Add(1)
@@ -331,6 +327,8 @@ func TestV27WSTerminalSessionTransientDBBusyToleranceAndRevokeDrain(t *testing.T
 		}
 		stub := newV27TerminalExecStub()
 		srv, _ := newV27WSTerminalFixture(t, stub, verify)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		conn := dialV27WS(t, ctx, srv)
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"slow_task"}`)); err != nil {
@@ -365,9 +363,6 @@ func TestV27WSTerminalSessionTransientDBBusyToleranceAndRevokeDrain(t *testing.T
 	})
 
 	t.Run("会话明确吊销立即强断1008并等待后台协程收尾", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		var revoked atomic.Bool
 		verify := func(context.Context) (bool, error) {
 			if revoked.Load() {
@@ -377,6 +372,8 @@ func TestV27WSTerminalSessionTransientDBBusyToleranceAndRevokeDrain(t *testing.T
 		}
 		stub := newV27TerminalExecStub()
 		srv, loopDone := newV27WSTerminalFixture(t, stub, verify)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		conn := dialV27WS(t, ctx, srv)
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"slow_task"}`)); err != nil {
@@ -415,9 +412,6 @@ func TestV27WSTerminalSessionTransientDBBusyToleranceAndRevokeDrain(t *testing.T
 	})
 
 	t.Run("数据库持续不可用超出宽容上限最终安全断开", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		var checks atomic.Int32
 		verify := func(context.Context) (bool, error) {
 			if checks.Add(1) == 1 {
@@ -427,6 +421,8 @@ func TestV27WSTerminalSessionTransientDBBusyToleranceAndRevokeDrain(t *testing.T
 		}
 		stub := newV27TerminalExecStub()
 		srv, loopDone := newV27WSTerminalFixture(t, stub, verify)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		conn := dialV27WS(t, ctx, srv)
 
 		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"slow_task"}`)); err != nil {

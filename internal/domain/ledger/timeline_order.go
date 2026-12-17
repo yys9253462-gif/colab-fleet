@@ -52,6 +52,13 @@ const utcTimelineIsCanonicalSQL = `(CASE WHEN length(created_at) >= 19
 const utcTimelineOrderSQL = "(" + utcTimelineKeySQL + ") DESC, id DESC"
 const utcTimelineWindowSQL = "(" + utcTimelineKeySQL + ") >= ? AND (" + utcTimelineKeySQL + ") < ?"
 
+// utcTimelineCanonicalFlagSQL 将标准 UTC 布尔判定显式映射为 1/0 确定性整数表达式，
+// 与迁移 0044_s54_perf_indexes.sql 中的表达式索引定义逐字一致，同时兼容 SQLite 与 PostgreSQL。
+const utcTimelineCanonicalFlagSQL = `CASE WHEN ` + utcTimelineIsCanonicalSQL + ` THEN 1 ELSE 0 END`
+
+// utcTimelineIsNonCanonicalSQL 用于非规范时间前置探针与慢路径读取，命中 0/1 表达式索引消除干净库线性扫描。
+const utcTimelineIsNonCanonicalSQL = `(` + utcTimelineCanonicalFlagSQL + `) = 0`
+
 // PostgreSQL 的本地化排序可能把 A 排在 a 之后。分页截取前缀和 Go 堆归并都按字节比较。
 func (s *Service) timelineOrderSQL() string {
 	if s.store.Dialect == db.DialectPostgres {
@@ -95,6 +102,9 @@ func parseLedgerTimelineUTC(raw string) (time.Time, bool) {
 		return t.UTC(), true
 	}
 	if t, err := time.Parse("2006-01-02T15:04:05.999999999-0700", norm); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05.999999999-07", norm); err == nil {
 		return t.UTC(), true
 	}
 	if t, err := time.Parse("2006-01-02T15:04:05.999999999", norm); err == nil {

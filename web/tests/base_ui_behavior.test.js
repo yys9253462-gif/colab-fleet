@@ -93,8 +93,10 @@ test("存储禁用时授权只在内存保持，过期或跨登录不恢复，�
   const key = "nexus_v2_pending_cli_environment";
   const marker = pending.currentLoginMarker();
   assert.equal(marker,pending.currentLoginMarker());
+  const envId = "cli-" + "a".repeat(32);
+  const serviceCmd = `cd /opt/colab-nexus-v2 && sudo -u colab-nexus-svc env COLAB_NEXUS_DATA_DIR=/var/lib/colab-nexus-v2 COLAB_NEXUS_CLI_BIN=/opt/colab-nexus-v2/cli/bin/colab HOME=/var/lib/colab-nexus-v2 ./colab-nexus cli-login --environment ${envId}`;
   const put = (login, time) => storage.safeLocal.setItem(key,JSON.stringify({
-    login, expires_at:new Date(time).toISOString(), commandStyle:"service", alias:"测试", environment_id:"cli-"+"a".repeat(32)
+    login, expires_at:new Date(time).toISOString(), commandStyle:"service", terminal_command: serviceCmd, alias:"测试", environment_id: envId
   }));
   put("其他",Date.now()+60000);
   assert.equal(pending.hasPendingCLI(),false);

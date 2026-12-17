@@ -477,6 +477,12 @@ func (c *recordingPGConn) QueryContext(_ context.Context, query string, _ []driv
 	if strings.Contains(query, "CASE WHEN EXISTS(") {
 		return &singleValRows{cols: []string{"has_non_canonical"}, val: int64(0)}, nil
 	}
+	if strings.Contains(query, "COALESCE(SUM(pool_nodes.cu_per_hour)") {
+		return &multiValRows{
+			cols: []string{"active_cnt", "total_burn", "runway_cnt", "runway_burn"},
+			vals: []driver.Value{int64(0), float64(0), int64(0), float64(0)},
+		}, nil
+	}
 	if strings.Contains(query, "COALESCE(SUM(cu_per_hour)") {
 		return &singleValRows{cols: []string{"burn"}, val: float64(0)}, nil
 	}
@@ -490,9 +496,9 @@ func (*recordingPGTx) Rollback() error { return nil }
 
 type emptyRows struct{}
 
-func (*emptyRows) Columns() []string              { return []string{"c1"} }
-func (*emptyRows) Close() error                   { return nil }
-func (*emptyRows) Next(_ []driver.Value) error    { return io.EOF }
+func (*emptyRows) Columns() []string           { return []string{"c1"} }
+func (*emptyRows) Close() error                { return nil }
+func (*emptyRows) Next(_ []driver.Value) error { return io.EOF }
 
 type singleValRows struct {
 	cols []string
@@ -508,6 +514,23 @@ func (r *singleValRows) Next(dest []driver.Value) error {
 	}
 	r.done = true
 	dest[0] = r.val
+	return nil
+}
+
+type multiValRows struct {
+	cols []string
+	vals []driver.Value
+	done bool
+}
+
+func (r *multiValRows) Columns() []string { return r.cols }
+func (r *multiValRows) Close() error      { return nil }
+func (r *multiValRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.vals)
 	return nil
 }
 

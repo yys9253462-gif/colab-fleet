@@ -30,10 +30,21 @@ func TestStopRetryIsReviewablePerAccount(t *testing.T) {
 			out <- err
 		}()
 	}
+	unconfirmedCount, noCapacityCount := 0, 0
 	for range 2 {
-		if err := <-out; !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
-			t.Errorf("同批未确认的停止换档未传递账号隔离标记，待核对=%t", errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed))
+		err := <-out
+		switch {
+		case errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed):
+			unconfirmedCount++
+		case errors.Is(err, colab.ErrNoCapacity):
+			noCapacityCount++
+		default:
+			t.Errorf("非预期返回错误：%v", err)
 		}
+	}
+	// 至少真正未确认路必须传递待核对隔离标记；503 同伴仅在批组显式回报 HasUnconfirmed 时才转待核对，否则保留原无库存错误并停止换档。
+	if unconfirmedCount < 1 || unconfirmedCount+noCapacityCount != 2 {
+		t.Errorf("同批未确认场景返回分布异常：待核对=%d 无库存=%d", unconfirmedCount, noCapacityCount)
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "entered-*"))
 	if len(files) != 2 {
@@ -153,7 +164,8 @@ func TestReviewWebUsesExactIdentityWithoutCreating(t *testing.T) {
 					if mode == "pending" {
 						return replyReceipt(`{"name":"operations/example","done":false}`), nil
 					}
-					return replyReceipt(`{"name":"operations/example","done":true}`), nil
+					// 按 P1-50 契约，公开接口明确失败的后台操作才可视为空闲，已成功完成但无 error 的操作仍须视为待定。
+					return replyReceipt(`{"name":"operations/example","done":true,"error":{"code":8,"message":"RESOURCE_EXHAUSTED"}}`), nil
 				case "/tun/m/ccu-info":
 					if mode == "idle" {
 						return replyReceipt(`{"currentBalance":100,"assignmentsCount":0,"consumptionRateHourly":0}`), nil

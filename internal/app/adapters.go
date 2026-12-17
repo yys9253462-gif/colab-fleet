@@ -329,5 +329,6 @@ func (b *colabRuntimeBridge) newColabClientForAccount(ctx context.Context, accou
 
 var (
 	_ gateway.EndpointResolver      = (*colabRuntimeBridge)(nil).ResolveEndpoint
+	_ racer.RuntimeAllocator        = (*colabRuntimeBridge)(nil)
 	_ racer.MultiSlotRegionProvider = (*proxyRegionAdapter)(nil)
 )

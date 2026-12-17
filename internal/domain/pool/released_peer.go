@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -41,9 +42,22 @@ func RemoveReleasedPeerInTxWithIDs(ctx context.Context, tx *sql.Tx, account, end
 	if err := rows.Err(); err != nil || len(nodes) == 0 {
 		return nil, err
 	}
+	cleanAccount := strings.TrimSpace(account)
+	cleanEndpoint := strings.TrimSpace(endpoint)
+	meta := map[string]any{
+		"mode":             string(core.ModeLive),
+		"verified_stopped": true,
+		"stopped_at":       now,
+	}
+	if cleanAccount != "" {
+		meta["account_id"] = cleanAccount
+	}
+	if cleanEndpoint != "" {
+		meta["colab_endpoint"] = cleanEndpoint
+	}
 	ids := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		if err := recordNodeRemovalInTx(ctx, tx, "racer", n.id, n.name, "colab", now); err != nil {
+		if err := recordNodeRemovalWithMetaInTx(ctx, tx, "racer", n.id, n.name, "colab", meta, now); err != nil {
 			return nil, err
 		}
 		ids = append(ids, n.id)

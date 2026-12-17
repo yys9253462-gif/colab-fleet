@@ -26,7 +26,7 @@ import { deniedFamilies, gpuEligibility } from "../accounts/gpuEligibility";
 import { useAccountSync } from "../accounts/poolQueries";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { accountRestrictions, balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
-import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
+import { GPU_TIERS, filterAcceptableGpuTiers, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
 import { useRacerConcurrency } from "./useRacerConcurrency";
@@ -490,15 +490,17 @@ const selectedAccountIds = computed(() =>
 const skippedAccountCount = computed(() =>
   form.accountIds === null ? 0 : form.accountIds.length - participating.value.length
 );
+// 同步后端最低显存档位剔除规则，权限预判仅针对满足最低显存要求的有效目标档位。
+const effectiveGpuPriority = computed(() => filterAcceptableGpuTiers(form.gpuPriority, minVramGB.value));
 // 不修改保存的优先级或全池范围，后端每轮按最新清单重新判断。
-const permitted = computed(() => participating.value.filter(acc => hasTarget(acc, form.gpuPriority)));
+const permitted = computed(() => participating.value.filter(acc => hasTarget(acc, effectiveGpuPriority.value)));
 const participatingHealthy = computed(() =>
   permitted.value.filter((acc) => acc.status === "active" && !isAccountCooling(acc, accountsCheckedAt.value))
 );
 const permissionNote = computed(() => {
-  const tiers = form.gpuPriority;
+  const tiers = effectiveGpuPriority.value;
   if (requestMode.value !== "live" || !tiers.length || !participating.value.length) return "";
-  if (!permitted.value.length) return `符合其他条件的 ${participating.value.length} 个账号均无当前档位的申请权限，请更换型号或重新核对清单。`;
+  if (!permitted.value.length) return `符合其他条件的 ${participating.value.length} 个账号均无满足当前显存要求的档位申请权限，请更换型号、调低最低显存或重新核对清单。`;
   const messages: string[] = [];
   for (const tier of tiers) {
     const count = participating.value.filter(acc => denied(acc, tier)).length;
@@ -547,7 +549,7 @@ const regionInputError = computed(() => {
   return "";
 });
 const canStartRace = computed(() =>
-  Boolean(requestMode.value) && permitted.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
+  Boolean(requestMode.value) && permitted.value.length > 0 && !mixedPublicAccounts.value && effectiveGpuPriority.value.length > 0 &&
   !numericInputError.value && !regionInputError.value
 );
 
@@ -670,7 +672,8 @@ const overviewSummary = computed(() => {
     pendingWinnerDraining.value ? "正在核对胜卡补登记" : draining.value ? "核对在途申请与退卡回执" : meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
     meter.peak == null ? "" : `峰值 ${meter.peak} 路`,
     activePhase.value?.reason ? maskRacerText(activePhase.value.reason) : activeSummary.value,
-    activePhase.value?.isolated.length ? `${activePhase.value.isolated.length} 个账号等待核对` : ""
+    activePhase.value?.isolated.length ? `${activePhase.value.isolated.length} 个账号等待核对` : "",
+    activePhase.value?.rechecking?.length ? `${activePhase.value.rechecking.length} 个账号后台复查中` : ""
   ].filter(Boolean).join(" · ");
 });
 // 运行中的细节可能早于 SSE 回放窗口，已结束任务的列表摘要最多 12 条。
@@ -769,8 +772,12 @@ const retryBlocks = computed(() => {
       (acc): acc is Account => !!acc && acc.role !== "storage"
     ) : accounts.value.filter(acc => !isPublicGrantAccount(acc));
     const candidates = specified ? matched : poolEligibleAccounts.value;
-    const tiers = task.zero_cu_t4 ? ["T4"] : task.gpu_priority ?? [];
+    const rawTiers = task.gpu_priority ?? [];
+    const tiers = task.zero_cu_t4 ? ["T4"] : filterAcceptableGpuTiers(rawTiers, task.min_vram_gb ?? 0);
     const blocks: string[] = [];
+    if (!task.zero_cu_t4 && rawTiers.length > 0 && tiers.length === 0) {
+      blocks.push("原任务所选档位均低于最低显存要求");
+    }
     if (task.zero_cu_t4 && !zeroCUAccounts.value.some(acc => ids?.includes(acc.id))) {
       blocks.push("原账号当前不符合零余额 T4 的申请条件");
     }
@@ -919,6 +926,7 @@ const TERMINAL_RACE_EVENTS = new Set([
   "task_cancelled",
   "task_resumed",
   "task_suspended",
+  "account_resumed",
   "release_unconfirmed"
 ]);
 

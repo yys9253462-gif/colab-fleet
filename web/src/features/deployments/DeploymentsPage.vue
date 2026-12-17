@@ -23,8 +23,8 @@ import OnlineNodesBanner, { type MergedNodeStatus } from "./OnlineNodesBanner.vu
 const DeployProgressPanel = defineAsyncComponent(lazyModule("DeployProgressPanel", () => import("../recipes/DeployProgressPanel.vue")));
 const TuningReconfigureModal = defineAsyncComponent(lazyModule("TuningReconfigureModal", () => import("./TuningReconfigureModal.vue")));
 import { buildParamBadges, resolveCardTelemetry } from "./deploymentHelpers";
-import { sameModel, syncDeploymentKeys } from "./deploymentKeySync";
-import { isSshNode } from "../recipes/nodeSource";
+import { isDeploymentKeyPending, sameModel, syncDeploymentKeys } from "./deploymentKeySync";
+import { isExclusivelyLocked, isSshNode } from "../recipes/nodeSource";
 import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";
 import { useNodeAccountPoints } from "../accounts/useNodeAccountPoints";
 
@@ -170,12 +170,36 @@ function reconcileFreshKeyMap(list: RecipeDeploymentOut[], listFetchedAt: number
 const tuningTarget = ref<RecipeDeploymentOut | null>(null);
 const tuningOpen = ref(false);
 // 确认范围按打开弹窗时的状态锁定，不随后台列表刷新改变，也不复制明文密钥。
-function keyTarget({ id, mode, model_name, fixed_model_key, gateway_access }: RecipeDeploymentOut) {
-  return { id, mode, model_name, fixed_model_key, key_version: gateway_access?.key_version };
+function keyTarget(dep: RecipeDeploymentOut) {
+  const { id, mode, model_name, fixed_model_key, gateway_access } = dep;
+  return {
+    id,
+    mode,
+    model_name,
+    fixed_model_key,
+    key_version: gateway_access?.key_version,
+    key_sync_pending: isDeploymentKeyPending(dep)
+  };
 }
 type KeyTarget = ReturnType<typeof keyTarget>;
 const rotateTarget = ref<KeyTarget | null>(null);
 const fixedTarget = ref<KeyTarget | null>(null);
+function requestRotateKey(dep: RecipeDeploymentOut): void {
+  if (isDeploymentKeyPending(dep)) {
+    ui.notify("info", "正在同步最新密钥版本", "请等待列表刷新完成后再执行重签。");
+    void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+    return;
+  }
+  rotateTarget.value = keyTarget(dep);
+}
+function requestFixedKey(dep: RecipeDeploymentOut): void {
+  if (isDeploymentKeyPending(dep)) {
+    ui.notify("info", "正在同步最新密钥版本", "请等待列表刷新完成后再更改固定密钥设置。");
+    void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+    return;
+  }
+  fixedTarget.value = keyTarget(dep);
+}
 const stopTarget = ref<RecipeDeploymentOut | null>(null);
 const pruneOpen = ref(false);
 const heartbeatingNodes = reactive(new Set<string>());
@@ -423,7 +447,7 @@ const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
 );
 
 const idleOnlineCount = computed(() =>
-  mergedNodeItems.value.filter(item => !item.busyModels.length && item.remote === undefined).length
+  mergedNodeItems.value.filter(item => !item.busyModels.length && item.remote === undefined && !isExclusivelyLocked(item.node)).length
 );
 const hasRemoteNodes = computed(() => mergedNodeItems.value.some(item => item.remote !== undefined));
 // 同一远端模型可以出现在不同显卡上。单独供检索与展示，避免混入本站的管理、探活和清理流程。
@@ -729,8 +753,14 @@ async function applyKeyChange(updated: RecipeDeploymentOut, split = false) {
 }
 
 function keyActionPath(target: KeyTarget, action: "rotate-key" | "fixed-key") {
-  const params = new URLSearchParams({ expected_binding: target.fixed_model_key ? "fixed" : "independent" });
-  if (target.key_version) params.set("expected_key_version", target.key_version);
+  const version = target.key_version?.trim();
+  if (target.key_sync_pending && !version) {
+    throw new Error("当前部署正在同步最新密钥版本，请等待列表刷新后再操作");
+  }
+  const params = new URLSearchParams({
+    expected_binding: target.fixed_model_key ? "fixed" : "independent"
+  });
+  if (version) params.set("expected_key_version", version);
   return `/api/recipes/deployments/${encodeURIComponent(target.id)}/${action}?${params}`;
 }
 
@@ -1180,8 +1210,8 @@ function refreshAll(): void {
         @open-progress="openProgress"
         @open-playground="goPlayground"
         @open-tuning="(d) => { tuningTarget = d; tuningOpen = true; }"
-        @request-rotate-key="(d) => { rotateTarget = keyTarget(d); }"
-        @request-fixed-key="(d) => { fixedTarget = keyTarget(d); }"
+        @request-rotate-key="requestRotateKey"
+        @request-fixed-key="requestFixedKey"
         @heartbeat="sendHeartbeat"
         @toggle-keep-alive="(node) => updateKeepAlive(node, !node.keep_alive_enabled, Number(node.keep_alive_interval_seconds) || 300)"
         @change-keep-alive-interval="({ node, intervalSeconds }) => updateKeepAlive(node, true, intervalSeconds)"

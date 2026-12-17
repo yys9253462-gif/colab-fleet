@@ -72,19 +72,52 @@ func (r *cliRecheckReader) run(ctx context.Context, verb string) (string, error)
 	}
 }
 
+// wrapCLIProxyBridgeError 在临时代理桥关闭后回读底层拨号或懒握手错误：
+// 1）context.Canceled、context.DeadlineExceeded、ErrCLIAllocationTimeout、ErrCLILoginRequired 始终无条件放行；
+// 2）ErrAuth、ErrRateLimit 与 *APIError 仅在已向白名单上游转发过字节（forwardedUpstream=true）时放行；
+// 3）确凿 0 字节发往上游且存在桥错时，包装返回 ErrCLIProxyFailed 与脱敏桥错，防止本地代理桥 403/502 被误判为上游业务错。
+func wrapCLIProxyBridgeError(bridge *cliProxyBridge, err error) error {
+	if bridge == nil || err == nil {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrCLIAllocationTimeout) || errors.Is(err, ErrCLILoginRequired) {
+		return err
+	}
+	if bridge.forwardedUpstream.Load() {
+		if errors.Is(err, ErrAuth) || errors.Is(err, ErrRateLimit) {
+			return err
+		}
+		var gateway *APIError
+		if errors.As(err, &gateway) {
+			return err
+		}
+	}
+	if dialErr := bridge.LastDialError(); dialErr != nil {
+		return fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
+	}
+	return err
+}
+
 func (r *cliRecheckReader) readOne(ctx context.Context, verb string) (string, error) {
 	check, done := context.WithTimeout(ctx, cliReadWindow)
 	defer done()
 	var env []string
+	var bridge *cliProxyBridge
 	if dial := r.routes[0].dial; dial != nil {
-		bridge, err := startCLIProxyBridge(dial)
+		var err error
+		bridge, err = startCLIProxyBridge(dial)
 		if err != nil {
 			return "", ErrCLIProxyFailed
 		}
-		defer bridge.Close()
 		env = buildCLIProxyOverrideEnv(bridge.ProxyURL())
 	}
-	return r.profile.runWithEnv(check, env, verb)
+	out, err := r.profile.runWithEnv(check, env, verb)
+	if bridge != nil {
+		_ = bridge.Close()
+		err = wrapCLIProxyBridgeError(bridge, err)
+	}
+	return out, err
 }
 
 func (r *cliRecheckReader) sessions(ctx context.Context) ([]CLIListedSession, error) {

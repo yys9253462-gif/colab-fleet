@@ -29,19 +29,97 @@ for _i in 1 2 3 4 5 6 7 8; do
   NEXUS_ANCESTORS="$NEXUS_ANCESTORS$_p "
 done
 _nexus_uid=$(id -u 2>/dev/null || echo "")
-NEXUS_PAT='vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_'
+NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_'
 if [ "$NEXUS_KILL_TRAINING" = "1" ]; then
-  NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train\.py"
+  NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py"
+fi
+# 删除前先以 O_NOFOLLOW 安全读取端口进程号文件，并经 /proc/<pid>/stat 启动时刻与非僵尸态防复用，覆盖命令行不含关键字的自定义推理进程。
+_nexus_file_pids=""
+if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    _nexus_file_pids=$(python3 - "$NEXUS_RUN_DIR" <<'__NEXUS_PID_CHK__' 2>/dev/null || true
+import glob, os, stat, sys
+rdir = sys.argv[1]
+uid = os.getuid() if hasattr(os, "getuid") else None
+proc_stat, btime = "/proc/stat", 0
+if os.path.isfile(proc_stat):
+    try:
+        with open(proc_stat, encoding="ascii", errors="ignore") as f:
+            for ln in f:
+                if ln.startswith("btime "):
+                    btime = int(ln.split()[1]); break
+    except (OSError, ValueError):
+        pass
+clk = max(1, os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+out = []
+for path in sorted(glob.glob(os.path.join(rdir, "nexus_port_*.pid"))):
+    try:
+        lst = os.lstat(path)
+        if not stat.S_ISREG(lst.st_mode) or (uid is not None and lst.st_uid != uid):
+            continue
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        continue
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 64 or (uid is not None and st.st_uid != uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+            continue
+        raw = os.read(fd, 32)
+    except OSError:
+        continue
+    finally:
+        os.close(fd)
+    try:
+        s = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        continue
+    if not (s.isascii() and s.isdigit()) or len(s) > 7:
+        continue
+    pid = int(s)
+    if pid <= 1 or pid > 4194304:
+        continue
+    if os.path.isfile(proc_stat):
+        pdir = f"/proc/{pid}"
+        try:
+            pst = os.lstat(pdir)
+            if not stat.S_ISDIR(pst.st_mode) or (uid is not None and pst.st_uid != uid):
+                continue
+            with open(f"{pdir}/stat", "rb") as sf:
+                fields = sf.read().rsplit(b")", 1)[1].split()
+            if not fields or fields[0] in (b"Z", b"X", b"x"):
+                continue
+            if btime > 0 and len(fields) > 19 and btime + int(fields[19]) / clk > st.st_mtime + 2.0:
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+    out.append(str(pid))
+print(" ".join(out))
+__NEXUS_PID_CHK__
+)
+  elif [ "$(uname -s 2>/dev/null || true)" != "Linux" ]; then
+    for _pf in "$NEXUS_RUN_DIR"/nexus_port_*.pid; do
+      [ ! -L "$_pf" ] && [ -f "$_pf" ] && [ -O "$_pf" ] || continue
+      IFS= read -r _rpid < "$_pf" 2>/dev/null || true
+      _rpid=$(printf '%s' "${_rpid:-}" | tr -d ' \t\r\n')
+      case "$_rpid" in ''|0|1|*[!0-9]*) ;; *) _nexus_file_pids="$_nexus_file_pids $_rpid" ;; esac
+    done
+  fi
 fi
 # 严格限定当前用户标识枚举并加宽行参数，自有主机模式绝不触碰或统计同机其他用户进程。
 _nexus_ps_tbl=$(ps -ww -eo uid=,pid=,ppid=,args= 2>/dev/null || ps -eo uid=,pid=,ppid=,args= 2>/dev/null || true)
-NEXUS_ROOTS=$(printf '%s\n' "$_nexus_ps_tbl" | awk -v uid="$_nexus_uid" -v anc="$NEXUS_ANCESTORS" -v self="$NEXUS_SELF" -v pat="$NEXUS_PAT" '
+NEXUS_ROOTS=$(printf '%s\n' "$_nexus_ps_tbl" | awk -v uid="$_nexus_uid" -v anc="$NEXUS_ANCESTORS" -v self="$NEXUS_SELF" -v pat="$NEXUS_PAT" -v fpids=" $_nexus_file_pids " -v kill_train="$NEXUS_KILL_TRAINING" '
   NF >= 4 {
     if (uid != "" && $1 != uid) next
     if ($2 == self || $3 == self || $2 <= 1 || index(anc, " " $2 " ")) next
     cmd = $0
     sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", cmd)
     if (cmd ~ /(grep|node_reset)/) next
+    lcmd = tolower(cmd)
+    if (index(fpids, " " $2 " ")) {
+      if (kill_train != "1" && lcmd ~ /(nexus_train_job|voice_train[.]py)/) next
+      if (lcmd !~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) print $2
+      next
+    }
     if (cmd ~ pat) print $2
   }
 ' || true)
@@ -66,7 +144,7 @@ if [ "$NEXUS_KILL_ALL_GPU" = "1" ] && command -v nvidia-smi >/dev/null 2>&1; the
     case "$gpid" in ''|*[!0-9]*) continue ;; esac
     case "$NEXUS_ANCESTORS" in *" $gpid "*) continue ;; esac
     gargs=$(ps -o args= -p "$gpid" 2>/dev/null || true)
-    if printf '%s' "$gargs" | grep -qiE 'jupyter|ipykernel|colab|sshd|google'; then
+    if printf '%s' "$gargs" | grep -qiE '(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd)([[:space:]:]|$)|(^|[[:space:]])/(opt/google|datalab)/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)'; then
       echo "[重置] 跳过运行时守护进程 $gpid：${gargs%% *}"
       continue
     fi

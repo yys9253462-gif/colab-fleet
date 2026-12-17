@@ -236,7 +236,7 @@ function outcomeOf(line: DisplayLogLine): OutcomeFilter | null {
   if (line.type === "gpu_receipt") return "allocated";
   if (line.type === "gpu_skipped") return "skipped";
   if (line.type === "gpu_no_capacity") return "capacity";
-  if (line.type === "release_unconfirmed") return "pending";
+  if (line.type === "release_unconfirmed" || line.type === "review_alert") return "pending";
   if (line.type === "no_capacity" || (line.type === "probe_error" && /无空闲|没有空闲|无库存|暂无库存/.test(line.message))) return "capacity";
   return null;
 }

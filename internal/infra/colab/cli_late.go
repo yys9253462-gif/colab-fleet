@@ -2,8 +2,10 @@ package colab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,14 +30,23 @@ func WithCLIAllocationTracking(ctx context.Context) context.Context {
 
 // 每个账号的字段由互斥锁保护，确保在 Go 内存模型与并发检测下具备明确同步边界。账号目录复用时必须再次核对身份。
 type cliLateGuard struct {
-	mu          sync.Mutex
-	owner       string
-	prior       map[string]string
-	pending     map[string]string    // 已经连续复核无新增的申请名称及所请求的加速器
-	sentAt      map[string]time.Time // 各申请名称的发出时间，用于限定无名实例的认领窗口
-	remaining   map[string]int       // 无名回执仅消耗同档名额，不猜测它对应哪一路
-	overflow    bool
-	poolMutated bool // 登记超时后本任务是否已合法接受新卡入池
+	mu             sync.Mutex
+	owner          string
+	prior          map[string]string
+	pending        map[string]string      // 已经连续复核无新增的申请名称及所请求的加速器
+	sentAt         map[string]time.Time   // 各申请名称的发出时间，用于限定无名实例的认领窗口
+	remaining      map[string]int         // 无名回执仅消耗同档名额，不猜测它对应哪一路
+	unnamedClaimed map[string][]time.Time // 按卡型记录已确认回收无名卡的认领时间，随 remaining 归零清空
+	overflow       bool
+	poolMutated    bool // 登记超时后本任务是否已合法接受新卡入池
+	nowFn          func() time.Time
+}
+
+func (g *cliLateGuard) now() time.Time {
+	if g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
 }
 
 func (g *cliLateGuard) hasPending() bool {
@@ -67,6 +78,24 @@ func (g *cliLateGuard) recordAccepted(p *CLIProfile, s CLIListedSession) {
 	}
 	g.prior[s.Endpoint] = s.Name
 	g.poolMutated = true
+}
+
+// recordReleased 在本任务对已释放实例完成双查停机确认后，从 prior 基线同步剔除该端点，
+// 防止已释放的降级卡残留 prior 导致后续精确具名迟到卡被拒绝自动回收。
+func (g *cliLateGuard) recordReleased(p *CLIProfile, endpoint string) {
+	if g == nil || p == nil || endpoint == "" {
+		return
+	}
+	owner := p.initialIdentity.Load()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) == 0 {
+		return
+	}
+	if owner == nil || !strings.EqualFold(*owner, g.owner) {
+		return
+	}
+	delete(g.prior, endpoint)
 }
 
 func (p *CLIProfile) lateGuard(ctx context.Context) *cliLateGuard {
@@ -102,6 +131,7 @@ func (g *cliLateGuard) rememberSent(p *CLIProfile, b *cliBillingBaseline, names 
 		g.pending = map[string]string{}
 		g.sentAt = map[string]time.Time{}
 		g.remaining = map[string]int{}
+		g.unnamedClaimed = map[string][]time.Time{}
 		g.poolMutated = false
 	}
 	for name, accel := range names {
@@ -115,7 +145,7 @@ func (g *cliLateGuard) rememberSent(p *CLIProfile, b *cliBillingBaseline, names 
 		g.pending[name] = accel
 		at, ok := sent[name]
 		if !ok || at.IsZero() {
-			at = time.Now()
+			at = g.now()
 		}
 		g.sentAt[name] = at
 		g.remaining[accel]++
@@ -132,18 +162,9 @@ func (g *cliLateGuard) candidates(rows []CLIListedSession) ([]CLIListedSession, 
 
 func (g *cliLateGuard) candidatesLocked(rows []CLIListedSession) ([]CLIListedSession, error) {
 	remaining := maps.Clone(g.remaining)
-	// 无名实例只能消耗窗口内仍未闭合的同型申请名额。
-	fresh := map[string]int{}
-	now := time.Now()
-	for name, accel := range g.pending {
-		if at, ok := g.sentAt[name]; ok && now.Sub(at) <= cliLateUnnamedWindow {
-			fresh[accel]++
-		}
-	}
-	for accel, n := range fresh {
-		fresh[accel] = min(n, remaining[accel])
-	}
-	var matched []CLIListedSession
+	seenNamed := map[string]bool{}
+	// 第一遍：先核对全部旧基线与精确具名迟到卡，确定哪些窗口内申请已由具名回执自身消耗，
+	// 防止无名实例（无论排在具名之前还是之后）借用已具名匹配项的新鲜名额。
 	for _, s := range rows {
 		if name, ok := g.prior[s.Endpoint]; ok {
 			if name != s.Name {
@@ -152,23 +173,91 @@ func (g *cliLateGuard) candidatesLocked(rows []CLIListedSession) ([]CLIListedSes
 			continue
 		}
 		// 跨轮已发生合法卡池变更时，禁止仅凭卡型名额盲停无名 [?] 实例，交由人工或持久复核处理。
-		if s.Name == "" && g.poolMutated {
-			return nil, errCLIWrongSession
+		if s.Name == "" {
+			if g.poolMutated {
+				return nil, errCLIWrongSession
+			}
+			continue
 		}
 		accel := strings.ToUpper(s.Accelerator)
-		if !cliEndpointValue.MatchString(s.Endpoint) || remaining[accel] <= 0 || (s.Name != "" && g.pending[s.Name] != accel) {
+		if !cliEndpointValue.MatchString(s.Endpoint) || remaining[accel] <= 0 || g.pending[s.Name] != accel || seenNamed[s.Name] {
 			return nil, errCLIWrongSession
 		}
+		seenNamed[s.Name] = true
+		remaining[accel]--
+	}
+
+	// 仅统计未被本轮具名回执与历史无名回收消耗、且仍在 10 分钟窗口内的同型申请名额供无名实例认领。
+	now := g.now()
+	sentByAccel := map[string][]time.Time{}
+	for name, accel := range g.pending {
+		if seenNamed[name] {
+			continue
+		}
+		if at, ok := g.sentAt[name]; ok {
+			sentByAccel[accel] = append(sentByAccel[accel], at)
+		}
+	}
+	fresh := map[string]int{}
+	for accel, sentTimes := range sentByAccel {
+		slices.SortFunc(sentTimes, time.Time.Compare)
+		used := make([]bool, len(sentTimes))
+		claimedTimes := slices.Clone(g.unnamedClaimed[accel])
+		slices.SortFunc(claimedTimes, time.Time.Compare)
+		for _, claimedAt := range claimedTimes {
+			matchedIdx := -1
+			for i, st := range sentTimes {
+				if used[i] {
+					continue
+				}
+				if !st.After(claimedAt) && claimedAt.Sub(st) <= cliLateUnnamedWindow {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx < 0 {
+				// 时钟微小回拨兜底：保守扣减最早一条当前窗口内未消耗申请，杜绝超额放行。
+				for i, st := range sentTimes {
+					if !used[i] && now.Sub(st) <= cliLateUnnamedWindow {
+						matchedIdx = i
+						break
+					}
+				}
+			}
+			if matchedIdx >= 0 {
+				used[matchedIdx] = true
+			}
+		}
+		count := 0
+		for i, st := range sentTimes {
+			if !used[i] && now.Sub(st) <= cliLateUnnamedWindow {
+				count++
+			}
+		}
+		fresh[accel] = min(count, remaining[accel])
+	}
+
+	// 第二遍：按原清单顺序汇总待回收项并校核无名实例名额。
+	var matched []CLIListedSession
+	hasUnnamed := false
+	for _, s := range rows {
+		if _, ok := g.prior[s.Endpoint]; ok {
+			continue
+		}
 		if s.Name == "" {
-			if fresh[accel] <= 0 {
+			accel := strings.ToUpper(s.Accelerator)
+			if !cliEndpointValue.MatchString(s.Endpoint) || remaining[accel] <= 0 || fresh[accel] <= 0 {
 				return nil, errCLIWrongSession
 			}
 			fresh[accel]--
+			remaining[accel]--
+			hasUnnamed = true
 		}
-		remaining[accel]--
 		matched = append(matched, s)
 	}
-	if len(matched) > 0 && len(rows) != len(g.prior)+len(matched) {
+	// 仅当待回收集合含无名 [?] 实例时，强制要求全部旧基线端点均在位，防旧基线丢别名被误停；
+	// 若待回收集合全为精确具名匹配且清单无未归属会话，允许旧基线卡已降级释放或自然下线后安全回收。
+	if hasUnnamed && len(rows) != len(g.prior)+len(matched) {
 		return nil, errCLIWrongSession
 	}
 	return matched, nil
@@ -179,10 +268,16 @@ func (g *cliLateGuard) confirmedLocked(s CLIListedSession) {
 	if s.Name != "" {
 		delete(g.pending, s.Name)
 		delete(g.sentAt, s.Name)
+	} else {
+		if g.unnamedClaimed == nil {
+			g.unnamedClaimed = map[string][]time.Time{}
+		}
+		g.unnamedClaimed[accel] = append(g.unnamedClaimed[accel], g.now())
 	}
 	g.remaining[accel]--
 	if g.remaining[accel] == 0 {
 		delete(g.remaining, accel)
+		delete(g.unnamedClaimed, accel)
 		maps.DeleteFunc(g.pending, func(name string, card string) bool {
 			if card == accel {
 				delete(g.sentAt, name)
@@ -276,6 +371,11 @@ func (p *CLIProfile) checkLateBeforeBaseline(ctx context.Context, dial DialConte
 	}
 	fresh, err := p.lateGuard(ctx).clean(ctx, p, dial, rows, local, receipt)
 	if err != nil {
+		if dial != nil && errors.Is(err, ErrCLIProxyFailed) {
+			return nil, &cliUnconfirmedProxyError{
+				msg: fmt.Sprintf("%s；超时后出现新会话，经代理核对或释放时代理连接中断（%s），请先核对显卡池", ErrRuntimeCleanupUnconfirmed, RedactSecrets(err.Error())),
+			}
+		}
 		return nil, fmt.Errorf("%w；超时后出现新会话，未能安全确认归属或释放，请先核对显卡池", ErrRuntimeCleanupUnconfirmed)
 	}
 	// 同一把账号锁内已双查释放的迟到卡，不再属于下一次快照。

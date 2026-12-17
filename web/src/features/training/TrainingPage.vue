@@ -13,7 +13,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { safeHref } from "@/shared/utils/safeUrl";
 import { archiveName, progressPercent, voiceNameError, selectWeightTarget, writeWeights } from "./trainingFiles";
-import { apiFetch, getStoredToken, resolveApiUrl, handleUnauthorizedResponse } from "@/shared/api/client";
+import { ApiError, apiFetch, getStoredToken, resolveApiUrl, handleUnauthorizedResponse } from "@/shared/api/client";
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -438,7 +438,7 @@ function clearConfirmation() {
   pendingAction.value = undefined;
 }
 
-watch(selectedId, clearConfirmation, { flush: "sync" });
+watch([selectedId, () => job.value?.status], clearConfirmation, { flush: "sync" });
 onBeforeUnmount(clearConfirmation);
 
 function confirmAction(action: JobAction) {
@@ -461,6 +461,9 @@ async function cancelJob() {
     await refreshAll();
   } catch (err) {
     ui.notify("error", "停止失败", err instanceof Error ? err.message : "");
+    if (err instanceof ApiError && err.status === 409) {
+      void refreshAll();
+    }
   } finally {
     actionJobs.value.delete(id);
   }
@@ -894,6 +897,9 @@ function showTasks() {
             title="节点在显卡池确认停机或已删除后才能停止归档"
             @click="cancelJob"
           >{{ pendingAction === "cancel" ? "再点一次停止" : "停止归档" }}</button>
+          <p v-if="job.status === 'saving'" class="w-full text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+            前提说明：仅当训练节点已在「显卡池」确认停机或已被删除时才能停止归档；正常归档中请稍候页面自动完成。
+          </p>
         </div>
 
         <p v-if="job.status === 'review' && listedJob?.status === 'review' && !review" class="text-xs text-nexus-muted">

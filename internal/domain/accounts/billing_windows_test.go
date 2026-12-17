@@ -55,9 +55,9 @@ func TestRoundedDustAndTinyBurn(t *testing.T) {
 	if _, err := store.SQL.Exec("INSERT INTO pool_nodes(id,name,account_id,source_type,status,mode,cu_per_hour,gpu_type,created_at,updated_at,last_heartbeat_at) VALUES('n','n',?,'colab','running','live',0.0001,'T4','2026','2026','2026')", id); err != nil {
 		t.Fatal(err)
 	}
-	count, burn, err := queryPoolBurnStatsExec(t.Context(), store.Reader(), "live")
-	runway, _ := formatBurnForecast(count, burn, 1)
-	if err != nil || burn != 0.0001 || runway == nil || *runway != 10000 {
+	count, burn, repCount, repBurn, err := queryPoolRunwayBurnStatsExec(t.Context(), store.Reader(), "live")
+	runway, _ := formatBurnForecast(repCount, repBurn, 1)
+	if err != nil || count != 1 || burn != 0.0001 || repCount != 1 || repBurn != 0.0001 || runway == nil || *runway != 10000 {
 		t.Errorf("低燃速 %g 续航计算异常 %v", burn, err)
 	}
 }

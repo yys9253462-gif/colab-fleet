@@ -1,13 +1,5 @@
 """内置语音转写服务端。有界并发闸门、分块流式写入受限私有临时文件、单缓冲零拷贝解码并仅绑定本机回环。"""
-import asyncio
-import io
-import os
-import selectors
-import subprocess
-import sys
-import tempfile
-import threading
-import time
+import asyncio, io, os, selectors, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 # 默认单次上传音频体积上限（单位：MiB），与统一网关 32 MiB 限制对齐。
@@ -17,7 +9,7 @@ MAX_DURATION_SECONDS = 7200
 SAMPLE_RATE = 16000
 MAX_PCM_BYTES = MAX_DURATION_SECONDS * SAMPLE_RATE * 4
 UPLOAD_CHUNK_BYTES = 1024 * 1024
-ALLOWED_RESPONSE_FORMATS = ("json", "text", "srt", "vtt")
+ALLOWED_RESPONSE_FORMATS = ("json", "verbose_json", "text", "srt", "vtt")
 
 
 def _default_http_exc():
@@ -52,7 +44,7 @@ def resolve_max_concurrent(env=None):
 
 
 def validate_response_format(response_format, exc_cls=None):
-    """校验并归一化转写响应格式，仅放行 json / text / srt / vtt。"""
+    """校验并归一化转写响应格式，放行 json / verbose_json / text / srt / vtt。"""
     fmt = (response_format or "json").strip().lower()
     if fmt not in ALLOWED_RESPONSE_FORMATS:
         err_type = exc_cls or _default_http_exc()
@@ -207,27 +199,34 @@ def stamp(seconds, vtt):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}{sep}{ms:03d}"
 
 
-def subtitle(text, duration, chunks, vtt):
-    cues = []
+def _extract_cues(text, duration, chunks):
+    cues, dur = [], max(0.0, float(duration or 0.0))
     for item in chunks or []:
-        times = item.get("timestamp")
-        part = (item.get("text") or "").strip()
+        times, part = item.get("timestamp"), (item.get("text") or "").strip()
         if not times or not part:
             continue
-        start, end = times
-        start = max(0, start or 0)
-        end = min(duration, end if end is not None else duration)
+        start = max(0.0, float(times[0] or 0.0))
+        end = min(dur, float(times[1]) if times[1] is not None else dur)
         if end > start:
             cues.append((start, end, part))
     # 不提供分段时间戳的模型返回整段时间轴，不虚构字词时间。
     if not cues and text:
-        cues = [(0, duration, text)]
+        cues = [(0.0, dur, text)]
+    return cues
+
+def subtitle(text, duration, chunks, vtt):
     lines = ["WEBVTT", ""] if vtt else []
-    for i, (start, end, part) in enumerate(cues, 1):
+    for i, (start, end, part) in enumerate(_extract_cues(text, duration, chunks), 1):
         if not vtt:
             lines.append(str(i))
         lines.extend([stamp(start, vtt) + " --> " + stamp(end, vtt), " ".join(part.splitlines()), ""])
     return "\n".join(lines) + "\n"
+
+def verbose_payload(text, duration, chunks, mid):
+    dur = round(max(0.0, float(duration or 0.0)), 3)
+    segs = [{"id": i, "start": round(s, 3), "end": round(e, 3), "text": p}
+            for i, (s, e, p) in enumerate(_extract_cues(text, dur, chunks))]
+    return {"task": "transcribe", "language": "", "duration": dur, "text": text, "segments": segs, "model": mid}
 
 
 def decode_file(audio_path, exc_cls=None, max_pcm_bytes=MAX_PCM_BYTES, timeout_s=180):
@@ -262,17 +261,25 @@ def decode_file(audio_path, exc_cls=None, max_pcm_bytes=MAX_PCM_BYTES, timeout_s
         except Exception:
             pass
 
+    raw_fd = None
+    if os.name == "posix" and proc.stdout is not None:
+        try:
+            raw_fd = proc.stdout.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            raw_fd = None
+
     def _on_timeout():
         timed_out.set()
         try:
             proc.kill()
         except Exception:
             pass
-        try:
-            if proc.stdout is not None:
+        # POSIX 分支由 proc.kill() 关写端与 selector 超时唤醒主线程，严禁跨线程关 proc.stdout 防 fd 复用盗读。
+        if raw_fd is None and proc.stdout is not None:
+            try:
                 proc.stdout.close()
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     watchdog = threading.Timer(timeout_val, _on_timeout)
     watchdog.daemon = True
@@ -280,12 +287,6 @@ def decode_file(audio_path, exc_cls=None, max_pcm_bytes=MAX_PCM_BYTES, timeout_s
     try:
         assert proc.stdout is not None
         step_bytes = min(UPLOAD_CHUNK_BYTES, 65536)
-        raw_fd = None
-        if os.name == "posix":
-            try:
-                raw_fd = proc.stdout.fileno()
-            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-                raw_fd = None
         if raw_fd is not None:
             sel = selectors.DefaultSelector()
             sel.register(raw_fd, selectors.EVENT_READ)
@@ -295,7 +296,7 @@ def decode_file(audio_path, exc_cls=None, max_pcm_bytes=MAX_PCM_BYTES, timeout_s
                     _stop_proc()
                     raise err_type(422, "录音解码超时，请检查格式或缩短时长")
                 events = sel.select(timeout=remaining)
-                if not events:
+                if timed_out.is_set() or not events:
                     _stop_proc()
                     raise err_type(422, "录音解码超时，请检查格式或缩短时长")
                 chunk = os.read(raw_fd, step_bytes)
@@ -413,7 +414,7 @@ def transcribe_upload(stream, response_format, mid, whisper, engine, postprocess
         else:
             raw = read_upload_limited(stream, max_bytes=max_upload_bytes, exc_cls=err_type)
             data = decode_fn(raw)
-        timed = fmt in ("srt", "vtt")
+        timed = fmt in ("srt", "vtt", "verbose_json")
         with guard:
             if whisper:
                 result = engine({"array": data, "sampling_rate": SAMPLE_RATE}, return_timestamps=timed or len(data) > 480000)
@@ -480,6 +481,8 @@ def serve():
                                      media_type="text/vtt" if vtt else "application/x-subrip")
         if fmt == "text":
             return PlainTextResponse(text)
+        if fmt == "verbose_json":
+            return verbose_payload(text, duration, chunks, mid)
         return {"text": text, "model": mid}
 
     # 对齐全仓推理引擎隧道隔离基线，严格绑定本机回环地址 127.0.0.1。

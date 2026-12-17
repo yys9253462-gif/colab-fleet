@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -20,6 +21,8 @@ func TestR44PeerReviewDoesNotDelayWinner(t *testing.T) {
 				a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
 				var checks atomic.Int32
 				ready := make(chan struct{})
+				usClaimed := make(chan struct{})
+				var usClaimedOnce sync.Once
 				pending := kind != "完整503" && kind != "取消未发出"
 				a.read = func(q ReviewRequest) (ReviewSnapshot, error) {
 					if len(q.Claims) == 0 {
@@ -33,8 +36,10 @@ func TestR44PeerReviewDoesNotDelayWinner(t *testing.T) {
 					if r.RegionCode == "US" {
 						<-ready
 						if err := r.OnReviewClaim(ReviewClaim{Kind: "legacy", Endpoint: "won", NotebookHash: "successful", PostIntent: true}); err != nil {
+							usClaimedOnce.Do(func() { close(usClaimed) })
 							return nil, err
 						}
+						usClaimedOnce.Do(func() { close(usClaimed) })
 						return autoCard(r.AccountID, "won"), nil
 					}
 					if kind == "取消未发出" {
@@ -60,9 +65,18 @@ func TestR44PeerReviewDoesNotDelayWinner(t *testing.T) {
 						r.WebRound.Recheck(r.AccountID)
 						return nil, ctx.Err()
 					case "补查401":
+						// 等待 US 协程完成胜卡线索登记再触发同轮补查与 401，消除高并发竞态下的偶发假红。
+						select {
+						case <-usClaimed:
+						case <-ctx.Done():
+						}
 						r.WebRound.Recheck(r.AccountID)
 						return nil, colab.ErrAuth
 					default:
+						select {
+						case <-usClaimed:
+						case <-ctx.Done():
+						}
 						r.WebRound.Recheck(r.AccountID)
 						return nil, &RateLimitError{StatusCode: 429, CooldownSeconds: 90}
 					}

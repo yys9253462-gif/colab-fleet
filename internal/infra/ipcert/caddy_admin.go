@@ -486,11 +486,11 @@ func findCaddyHTTPServer(servers map[string]caddyServerMeta, ip, port string) (s
 		for _, raw := range meta.Listen {
 			kind := matchCaddyListenPort(raw, ip, port)
 			if kind == 2 {
-				return name, len(meta.Routes) > 0
+				return name, meta.Routes != nil
 			}
 			if kind == 1 && wildcardName == "" {
 				wildcardName = name
-				wildcardRoutes = len(meta.Routes) > 0
+				wildcardRoutes = meta.Routes != nil
 			}
 		}
 	}

@@ -97,17 +97,18 @@ type RecipeOut struct {
 }
 
 // RecipeImportRequest 表示用户粘贴导入自定义模型工作流的请求体（兼容直接粘贴导出信封 JSON）。
+// 顶层不设 Huma default 标签，避免请求解析阶段提前填入默认值覆盖嵌套 recipe 信封配置；默认值统一在拆包后由服务层兜底。
 type RecipeImportRequest struct {
 	Name            string           `json:"name,omitempty" maxLength:"100" doc:"自定义配方名称"`
-	Category        string           `json:"category,omitempty" default:"custom" doc:"配方分类"`
+	Category        string           `json:"category,omitempty" doc:"配方分类（省略时默认 custom）"`
 	Description     string           `json:"description,omitempty" maxLength:"500" doc:"配方中文描述"`
-	DefaultGPU      string           `json:"default_gpu,omitempty" default:"L4" doc:"建议默认显卡型号"`
-	EstimatedVRAMGB float64          `json:"estimated_vram_gb,omitempty" default:"14" doc:"预计显存占用（GB）"`
-	EstimatedDiskGB float64          `json:"estimated_disk_gb,omitempty" default:"28" doc:"预计磁盘占用（GB）"`
+	DefaultGPU      string           `json:"default_gpu,omitempty" doc:"建议默认显卡型号（省略时默认 L4）"`
+	EstimatedVRAMGB float64          `json:"estimated_vram_gb,omitempty" doc:"预计显存占用（GB，省略时默认 14）"`
+	EstimatedDiskGB float64          `json:"estimated_disk_gb,omitempty" doc:"预计磁盘占用（GB，省略时默认 28）"`
 	ModelRepo       string           `json:"model_repo,omitempty" maxLength:"200" doc:"开源模型仓库标识"`
 	LicenseName     string           `json:"license_name,omitempty" maxLength:"80" doc:"开源许可证"`
 	ParamsB         float64          `json:"params_b,omitempty" doc:"模型参数量（十亿）"`
-	DefaultQuant    string           `json:"default_quant,omitempty" default:"bf16" doc:"默认精度"`
+	DefaultQuant    string           `json:"default_quant,omitempty" maxLength:"64" doc:"默认精度（省略时默认 bf16）"`
 	ReleaseLabel    string           `json:"release_label,omitempty" maxLength:"80" doc:"版本或来源标签"`
 	SourceURL       string           `json:"source_url,omitempty" maxLength:"300" doc:"来源地址"`
 	WorkflowJSON    map[string]any   `json:"workflow_json,omitempty" doc:"可执行工作流配置对象"`
@@ -264,13 +265,14 @@ type GatewayAccessInfo struct {
 
 // RecipeDeployRequest 表示模型配方一键部署请求体。
 type RecipeDeployRequest struct {
-	ExpectedBinding string         `json:"expected_binding,omitempty" enum:"independent,fixed" doc:"部署确认时的固定状态，变化后需重新确认"`
-	FixedModelKey   bool           `json:"fixed_model_key,omitempty" doc:"启用同一模式下该模型的固定密钥，未指定时沿用现有设置"`
-	RecipeID        string         `json:"recipe_id" minLength:"1" doc:"目标模型配方编号"`
-	NodeID          *string        `json:"node_id,omitempty" doc:"指定目标显卡节点编号（留空则优先自动选择空闲够用显卡）"`
-	Params          map[string]any `json:"params,omitempty" doc:"部署可调参数覆盖映射"`
-	ForceOverride   bool           `json:"force_override,omitempty" doc:"是否强制忽略显存与磁盘安全防爆拦截"`
-	ReplaceExisting bool           `json:"replace_existing,omitempty" doc:"是否自动替换目标节点上已运行的旧活跃部署并释放显存与旧专属密钥"`
+	ExpectedBinding   string         `json:"expected_binding,omitempty" enum:"independent,fixed" doc:"部署确认时的固定状态，变化后需重新确认"`
+	FixedModelKey     bool           `json:"fixed_model_key,omitempty" doc:"启用同一模式下该模型的固定密钥，未指定时沿用现有设置"`
+	RecipeID          string         `json:"recipe_id" minLength:"1" doc:"目标模型配方编号"`
+	NodeID            *string        `json:"node_id,omitempty" doc:"指定目标显卡节点编号（留空则优先自动选择空闲够用显卡）"`
+	Params            map[string]any `json:"params,omitempty" doc:"部署可调参数覆盖映射"`
+	ForceOverride     bool           `json:"force_override,omitempty" doc:"是否强制忽略显存与磁盘安全防爆拦截"`
+	ReplaceExisting   bool           `json:"replace_existing,omitempty" doc:"是否自动替换目标节点上已运行的旧活跃部署并释放显存与旧专属密钥"`
+	ConfirmLockedNode bool           `json:"confirm_locked_node,omitempty" doc:"是否已明确确认覆盖目标节点的独占认领锁"`
 }
 
 // RecipeDeploymentOut 表示单个已部署模型的完整运行态与接入信息。

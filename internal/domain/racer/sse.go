@@ -150,6 +150,14 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 					replaySlice = history[start:]
 				}
 			case clearedSeq >= lastEventID:
+				// 若清空历史之后再次发生环形覆盖（evictedSeq > clearedSeq），或清空后新增事件超过客户端 replay 窗口，
+				// 同纪元重连均存在已流失未回放事件，必须下发 gap 断档通知。
+				if evictedSeq > clearedSeq {
+					emitGap = true
+					if len(history) > 0 {
+						gapOldestSeq = history[0].Seq
+					}
+				}
 				if replayCount > 0 && len(history) > 0 {
 					var newer []RacerLogEntry
 					for _, ev := range history {
@@ -158,7 +166,11 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 						}
 					}
 					if len(newer) > replayCount {
+						emitGap = true
 						newer = newer[len(newer)-replayCount:]
+					}
+					if emitGap && len(newer) > 0 {
+						gapOldestSeq = newer[0].Seq
 					}
 					replaySlice = newer
 				}
@@ -285,7 +297,8 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 				if checkErr != nil {
 					consecutiveAuthErrs++
 					if consecutiveAuthErrs >= 2 {
-						sendRevokedAndClose()
+						// 连续两次存储只读故障无法确认会话状态时仅主动断开连接，触发客户端按退避重连重新鉴权，
+						// 绝不下发 session_revoked，避免短暂数据库异常误清除有效管理员登录态。
 						return
 					}
 				} else {

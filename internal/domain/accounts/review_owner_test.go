@@ -90,10 +90,9 @@ func TestR44SyncClosesOnlyMissingWinnerNotices(t *testing.T) {
 			}
 			_, err = svc.SyncAccount(ctx, a.ID, "admin")
 			want := 0
-			if kind == "清单归零" {
+			if kind == "清单归零" || kind == "仍有其他卡" {
+				// P2-18：清单归零时两条均由缺失关闭；仍有其他卡时 gone 因缺失关闭、other 因同步纳管入池对称关闭。
 				want = 2
-			} else if kind == "仍有其他卡" {
-				want = 1
 			}
 			if err != nil && want > 0 {
 				t.Fatal(err)
@@ -101,6 +100,12 @@ func TestR44SyncClosesOnlyMissingWinnerNotices(t *testing.T) {
 			var n int
 			if err = st.Reader().QueryRow("SELECT COUNT(*) FROM audit_logs WHERE action='pool.winner_reviewed' AND actor='system'").Scan(&n); err != nil || n != want {
 				t.Errorf("自动关闭记录=%d，期望 %d，错误 %v", n, want, err)
+			}
+			if kind == "仍有其他卡" {
+				var adopted int
+				if err = st.Reader().QueryRow("SELECT COUNT(*) FROM pool_nodes WHERE account_id=? AND colab_endpoint='other' AND status='running'", a.ID).Scan(&adopted); err != nil || adopted != 1 {
+					t.Errorf("在线端点 other 未被同步纳管入池：adopted=%d err=%v", adopted, err)
+				}
 			}
 		})
 	}

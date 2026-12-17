@@ -103,7 +103,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
-		writeSimulatedTranscription(w, normalizedFormat)
+		writeSimulatedTranscription(w, normalizedFormat, target.ModelName)
 		return
 	}
 
@@ -166,7 +166,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 
-func writeSimulatedTranscription(w http.ResponseWriter, format string) {
+func writeSimulatedTranscription(w http.ResponseWriter, format, modelName string) {
 	const sample = "【语音转写演练】这是一段示例字幕。"
 	switch format {
 	case "text":
@@ -180,7 +180,7 @@ func writeSimulatedTranscription(w http.ResponseWriter, format string) {
 		_, _ = io.WriteString(w, "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n"+sample+"\n")
 	case "verbose_json":
 		writeJSON(w, http.StatusOK, map[string]any{
-			"text": sample, "task": "transcribe", "language": "zh", "duration": 1,
+			"text": sample, "task": "transcribe", "language": "zh", "duration": 1, "model": modelName,
 			"segments": []map[string]any{{"id": 0, "start": 0, "end": 1, "text": sample}},
 		})
 	default:

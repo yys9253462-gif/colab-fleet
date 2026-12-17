@@ -19,6 +19,7 @@ type VRAMNodeCapacity struct {
 	OccupiedVRAMGB        float64 `json:"occupied_vram_gb"`
 	ReplaceOccupiedVRAMGB float64 `json:"replace_occupied_vram_gb"`
 	ActiveDeployments     int     `json:"active_deployments"`
+	LockHolder            string  `json:"lock_holder"`
 }
 
 func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest, resp VRAMMatrixResponse) (VRAMMatrixResponse, error) {
@@ -63,6 +64,7 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 		resp.NodeCapacities = append(resp.NodeCapacities, VRAMNodeCapacity{
 			NodeID: n.ID, TotalVRAMGB: n.VRAMTotalGB, OccupiedVRAMGB: n.OccupiedVRAMGB,
 			ReplaceOccupiedVRAMGB: n.ReplaceOccupiedVRAMGB, ActiveDeployments: n.ActiveDepCount,
+			LockHolder: n.LockHolder,
 		})
 	}
 	return resp, nil
@@ -185,7 +187,16 @@ func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 	if acc.totalActiveDeps == 0 {
 		node.OccupiedVRAMGB = measured
 		node.ReplaceOccupiedVRAMGB = measured
+		node.KnownActiveVRAMGB = 0
+		node.HasUnknownActiveDep = false
 		return
+	}
+	if acc.excludedFound {
+		node.KnownActiveVRAMGB = acc.remainingKnown
+		node.HasUnknownActiveDep = acc.remainingHasUnknown
+	} else {
+		node.KnownActiveVRAMGB = acc.knownTotal
+		node.HasUnknownActiveDep = acc.anyUnknown
 	}
 	isSSH := strings.EqualFold(strings.TrimSpace(node.SourceType), "ssh")
 	externalReserve := 0.0

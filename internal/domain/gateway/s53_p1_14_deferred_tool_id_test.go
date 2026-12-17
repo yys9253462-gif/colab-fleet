@@ -80,17 +80,17 @@ func TestS53UnindexedDeferredToolNameKeepsCachedArgs(t *testing.T) {
 	}
 }
 
-// TestS53UnindexedSecondToolStillSplits 回归：无索引流里已定名的旧调用之后出现新函数名，仍须拆成新调用。
+// TestS53UnindexedSecondToolStillSplits 回归：无索引且无 id 流里已定名的旧调用闭合后出现新调用，仍须拆成新调用。
 func TestS53UnindexedSecondToolStillSplits(t *testing.T) {
 	code, body := g11StreamBody(t,
-		`{"delta":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"a","arguments":"{\"x\":\"1\"}"}}]}}`,
-		`{"delta":{"tool_calls":[{"id":"c2","type":"function","function":{"name":"a","arguments":"{\"x\":\"2\"}"}}]}}`,
+		`{"delta":{"tool_calls":[{"type":"function","function":{"name":"a","arguments":"{\"x\":\"1\"}"}}]}}`,
+		`{"delta":{"tool_calls":[{"type":"function","function":{"name":"a","arguments":"{\"x\":\"2\"}"}}]}}`,
 		`{"delta":{},"finish_reason":"tool_calls"}`)
 	if code != http.StatusOK {
 		t.Fatalf("状态码 %d", code)
 	}
 	ids, _, args, n := s53ToolCalls(t, body)
-	if n != 2 || ids[0] != "c1" || ids[1] != "c2" || args[0] != `{"x":"1"}` || args[1] != `{"x":"2"}` {
-		t.Fatalf("两个调用被合并：count=%d ids=%v args=%v", n, ids, args)
+	if n != 2 || ids[0] == "" || ids[1] == "" || ids[0] == ids[1] || args[0] != `{"x":"1"}` || args[1] != `{"x":"2"}` {
+		t.Fatalf("两个无索引无编号调用被合并：count=%d ids=%v args=%v", n, ids, args)
 	}
 }

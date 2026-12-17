@@ -421,6 +421,7 @@ def _assert_pipeline_components_ready(pipe: Any, kind: str, model_dir: str) -> N
         return
 
     declared_non_null: List[str] = []
+    declared_null = set()
     if model_dir and os.path.isdir(model_dir):
         for idx_name in ("modular_model_index.json", "model_index.json"):
             idx_path = Path(model_dir) / idx_name
@@ -435,10 +436,11 @@ def _assert_pipeline_components_ready(pipe: Any, kind: str, model_dir: str) -> N
             for ck, spec in doc.items():
                 if not isinstance(ck, str) or ck.startswith("_"):
                     continue
-                if spec is None:
+                if spec is None or (isinstance(spec, list) and (not spec or all(item is None for item in spec))):
+                    if ck not in declared_non_null:
+                        declared_null.add(ck)
                     continue
-                if isinstance(spec, list) and (not spec or all(item is None for item in spec)):
-                    continue
+                declared_null.discard(ck)
                 if ck in _CRITICAL_PIPELINE_COMPONENTS and ck not in declared_non_null:
                     declared_non_null.append(ck)
 
@@ -451,6 +453,8 @@ def _assert_pipeline_components_ready(pipe: Any, kind: str, model_dir: str) -> N
             if val is None and ck not in missing:
                 missing.append(ck)
         for ck in _CRITICAL_PIPELINE_COMPONENTS:
+            if ck in declared_null:
+                continue
             if ck in comps_dict and comps_dict.get(ck) is None and ck not in missing:
                 missing.append(ck)
     else:

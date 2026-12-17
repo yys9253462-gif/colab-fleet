@@ -148,22 +148,23 @@ type DeploymentEndpointResolver func(ctx context.Context, deploymentID, nodeID, 
 
 // GatewayKey 表示管理员视角下的网关密钥信息（静态加密落盘，管理员接口按需解密回显明文；历史未加密存量密钥留空回退前缀）。
 type GatewayKey struct {
-	ID                   string   `json:"id" doc:"密钥唯一编号"`
-	Name                 string   `json:"name" doc:"密钥备注名称"`
-	KeyPrefix            string   `json:"key_prefix" doc:"密钥展示前缀"`
-	KeyVersion           string   `json:"key_version,omitempty" doc:"当前凭据的版本标识，轮换、编辑和删除前用于核对"`
-	RawKey               string   `json:"raw_key,omitempty" doc:"管理员可查看已启用且可解密的完整密钥，已过期密钥仍不可用于鉴权"`
-	Scopes               []string `json:"scopes" doc:"授权作用域列表"`
-	AllowedModels        []string `json:"allowed_models" doc:"授权模型白名单（空数组表示不限模型）"`
-	FixedModel           string   `json:"fixed_model,omitempty" doc:"固定密钥绑定的完整模型标识"`
-	FixedMode            string   `json:"fixed_mode,omitempty" doc:"固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation）"`
-	HasActiveDeployments *bool    `json:"has_active_deployments,omitempty" doc:"仅固定密钥返回，表示同模式同模型或直接引用此密钥的活跃部署是否存在"`
-	ExpiresAt            string   `json:"expires_at" doc:"过期时间（RFC3339 UTC；空字符串表示永不过期）"`
-	IsExpired            bool     `json:"is_expired" doc:"当前是否已过期"`
-	RateLimitRPM         int      `json:"rate_limit_rpm" doc:"每分钟请求限流上限"`
-	Enabled              bool     `json:"enabled" doc:"是否处于启用状态"`
-	LastUsedAt           string   `json:"last_used_at,omitempty" doc:"最近一次调用时间"`
-	CreatedAt            string   `json:"created_at" doc:"创建时间"`
+	ID                           string   `json:"id" doc:"密钥唯一编号"`
+	Name                         string   `json:"name" doc:"密钥备注名称"`
+	KeyPrefix                    string   `json:"key_prefix" doc:"密钥展示前缀"`
+	KeyVersion                   string   `json:"key_version,omitempty" doc:"当前凭据的版本标识，轮换、编辑和删除前用于核对"`
+	RawKey                       string   `json:"raw_key,omitempty" doc:"管理员可查看已启用且可解密的完整密钥，已过期密钥仍不可用于鉴权"`
+	Scopes                       []string `json:"scopes" doc:"授权作用域列表"`
+	AllowedModels                []string `json:"allowed_models" doc:"授权模型白名单（空数组表示不限模型）"`
+	FixedModel                   string   `json:"fixed_model,omitempty" doc:"固定密钥绑定的完整模型标识"`
+	FixedMode                    string   `json:"fixed_mode,omitempty" doc:"固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation）"`
+	HasActiveDeployments         *bool    `json:"has_active_deployments,omitempty" doc:"仅固定密钥返回，表示同模式同模型或直接引用此密钥的活跃部署是否存在"`
+	ReferencedByActiveDeployment bool     `json:"referenced_by_active_deployment" doc:"是否存在活跃部署（含跨运行模式）直接引用此密钥"`
+	ExpiresAt                    string   `json:"expires_at" doc:"过期时间（RFC3339 UTC；空字符串表示永不过期）"`
+	IsExpired                    bool     `json:"is_expired" doc:"当前是否已过期"`
+	RateLimitRPM                 int      `json:"rate_limit_rpm" doc:"每分钟请求限流上限"`
+	Enabled                      bool     `json:"enabled" doc:"是否处于启用状态"`
+	LastUsedAt                   string   `json:"last_used_at,omitempty" doc:"最近一次调用时间"`
+	CreatedAt                    string   `json:"created_at" doc:"创建时间"`
 }
 
 // GatewayKeyCreateInput 创建网关密钥的入参。
@@ -235,19 +236,20 @@ type RuntimeTuning struct {
 
 // RouteTarget 描述一个已匹配的可路由上游节点及部署信息。
 type RouteTarget struct {
-	DeploymentID    string
-	NodeID          string
-	NodeName        string
-	GPUType         string
-	ModelName       string
-	GatewayProtocol string
-	Modality        string
-	builtinAudio    bool
-	EndpointURL     string
-	CUPerHour       float64
-	AccountBalance  float64
-	AvgLatencyMS    float64
-	Tuning          *RuntimeTuning
+	DeploymentID      string
+	NodeID            string
+	NodeName          string
+	GPUType           string
+	ModelName         string
+	GatewayProtocol   string
+	Modality          string
+	builtinAudio      bool // 是否命中已知内置音频模型家族并启用「我的音色」与参数护栏
+	builtinSpeechOnly bool // 历史旧协议 openai-audio 登记的内置合成配方子模态隔离标记
+	EndpointURL       string
+	CUPerHour         float64
+	AccountBalance    float64
+	AvgLatencyMS      float64
+	Tuning            *RuntimeTuning
 }
 
 // GatewayRequestLog 表示单条网关请求计量流水。

@@ -1,9 +1,9 @@
 // 本文件对本轮远端工作台全部高危与中危修复项（T-06、T-07、VER-P2-04）执行真实行为回归验证：
-// 1. T-06：终端命令执行协程纳入服务与会话级 bgWG 优雅停机排水；取消竞态下若 execErr==nil 必须保留真实输出与 cwd 切换；
-//    空闲 ping 心跳帧与静默空闲周期均复核管理员会话并及时以 1008 踢断；畸形 JSON 控制帧绝不降级为 bash 执行；
-// 2. T-07：基于虚拟 POSIX dir_fd/O_NOFOLLOW/O_NONBLOCK/flock 内核桩，真实解释执行列/读/写/建目录/删全链路脚本，
-//    验证防符号链接越界、防 TOCTOU 替换与 FIFO 阻塞、10 MB 边界并发增长拒截断、共享/排他锁协同；
-// 3. VER-P2-04：在线编辑可选乐观锁（ETag/mtime）防并发覆盖返回 409、32 MB 转义后请求体预算、ListFiles 不穿透符号链接判定目录。
+//  1. T-06：终端命令执行协程纳入服务与会话级 bgWG 优雅停机排水；取消竞态下若 execErr==nil 必须保留真实输出与 cwd 切换；
+//     空闲 ping 心跳帧与静默空闲周期均复核管理员会话并及时以 1008 踢断；畸形 JSON 控制帧绝不降级为 bash 执行；
+//  2. T-07：基于虚拟 POSIX dir_fd/O_NOFOLLOW/O_NONBLOCK/flock 内核桩，真实解释执行列/读/写/建目录/删全链路脚本，
+//     验证防符号链接越界、防 TOCTOU 替换与 FIFO 阻塞、10 MB 边界并发增长拒截断、共享/排他锁协同；
+//  3. VER-P2-04：在线编辑可选乐观锁（ETag/mtime）防并发覆盖返回 409、32 MB 转义后请求体预算、ListFiles 不穿透符号链接判定目录。
 package workbench
 
 import (
@@ -33,9 +33,6 @@ import (
 )
 
 func TestR29WSTerminalCancelRacePreservesSucceededOutputAndCwd(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
 	var mu sync.Mutex
 	var cmds []string
 	cdEntered := make(chan struct{})
@@ -56,6 +53,8 @@ func TestR29WSTerminalCancelRacePreservesSucceededOutputAndCwd(t *testing.T) {
 	})
 
 	srv, _ := newV27WSTerminalFixture(t, execStub, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	conn := dialV27WS(t, ctx, srv)
 
 	// 1. 发送纯 cd 命令并排队一条后续危险命令。
@@ -125,10 +124,7 @@ func TestR29WSTerminalBgWGGracefulShutdownDrain(t *testing.T) {
 	terminalExecDrainTimeout = 20 * time.Millisecond
 	t.Cleanup(func() { terminalExecDrainTimeout = origDrain })
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "r29_drain.db"), "")
+	store, err := db.Open(t.Context(), filepath.Join(t.TempDir(), "r29_drain.db"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +159,8 @@ func TestR29WSTerminalBgWGGracefulShutdownDrain(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	conn := dialV27WS(t, ctx, srv)
 	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"long_clean"}`)); err != nil {
 		t.Fatal(err)
@@ -179,14 +177,13 @@ func TestR29WSTerminalBgWGGracefulShutdownDrain(t *testing.T) {
 
 func TestR29WSTerminalIdleSessionReverifyAndMalformedJSONGuard(t *testing.T) {
 	t.Run("空闲ping心跳帧复核吊销会话立即1008强断", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		var revoked atomic.Bool
 		verify := func(context.Context) (bool, error) {
 			return !revoked.Load(), nil
 		}
 		srv, loopDone := newV27WSTerminalFixture(t, newV27TerminalExecStub(), verify)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		conn := dialV27WS(t, ctx, srv)
 
 		// 会话有效时 ping 正常回 pong。
@@ -219,14 +216,13 @@ func TestR29WSTerminalIdleSessionReverifyAndMalformedJSONGuard(t *testing.T) {
 		terminalIdleSessionCheckInterval = 25 * time.Millisecond
 		t.Cleanup(func() { terminalIdleSessionCheckInterval = origIdle })
 
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		var revoked atomic.Bool
 		verify := func(context.Context) (bool, error) {
 			return !revoked.Load(), nil
 		}
 		srv, loopDone := newV27WSTerminalFixture(t, newV27TerminalExecStub(), verify)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		conn := dialV27WS(t, ctx, srv)
 
 		revoked.Store(true)
@@ -242,14 +238,13 @@ func TestR29WSTerminalIdleSessionReverifyAndMalformedJSONGuard(t *testing.T) {
 	})
 
 	t.Run("截断JSON控制帧拒绝降级执行且新命令前库超时失效关闭", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		stub := newV27TerminalExecStub()
 		verify := func(context.Context) (bool, error) {
 			return false, context.DeadlineExceeded
 		}
 		srv, loopDone := newV27WSTerminalFixture(t, stub, verify)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		conn := dialV27WS(t, ctx, srv)
 
 		// 畸形截断 JSON 帧必须返回格式错误提示，绝不可当作 bash 命令送给执行器。

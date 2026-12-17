@@ -33,51 +33,75 @@ func sameDeploymentKey(before, after RecipeDeploymentOut) bool {
 	return derefString(a.APIKeyID) == derefString(b.APIKeyID) && a.APIKeyPrefix == b.APIKeyPrefix
 }
 
-// 仅当预检通过的固定密钥在远端重载期间失效，才为这张卡签独立密钥。
-// 修改的是新密钥的策略副本，原记录及其他卡保持不变。权限、密文和有效期格式仍须验证。
-func (s *Service) planFixedReloadKey(k modelCredential, model, protocol, fallbackID string) (reloadKeyPlan, error) {
+// 仅当远端重载下发后的写库事务中发现固定密钥或已解绑受限独立密钥停用/过期时，才回退为新独立密钥。
+// 修改的是新密钥的策略副本，原记录及其他卡保持不变。权限、密文和无效有效期格式仍须由 validateModelKey 严格拦截。
+func applyReloadKeyFallback(plan *reloadKeyPlan, now time.Time) {
+	if plan.key.enabled == 0 {
+		plan.key.enabled = 1
+		plan.fallbackReason = "停用"
+	}
+	if at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(plan.key.expires)); err == nil && !at.After(now) {
+		plan.key.expires = ""
+		plan.fallbackReason = "过期"
+	}
+	if plan.fallbackReason != "" {
+		plan.issueIndependent = true
+	}
+}
+
+func (s *Service) planFixedReloadKey(k modelCredential, model, protocol string, allowFallback bool) (reloadKeyPlan, error) {
 	plan := reloadKeyPlan{key: k, fixed: true}
-	if k.id == fallbackID {
-		if k.enabled == 0 {
-			plan.key.enabled = 1
-			plan.fallbackReason = "停用"
-		}
-		if at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(k.expires)); err == nil && !at.After(s.nowUTC()) {
-			plan.key.expires = ""
-			plan.fallbackReason = "过期"
-		}
-		plan.issueIndependent = plan.fallbackReason != ""
+	if allowFallback {
+		applyReloadKeyFallback(&plan, s.nowUTC())
 	}
 	return plan, s.validateModelKey(plan.key, model, protocol)
 }
 
-// 远端操作前预检，写库时按最新引用重算。不能用旧页面的固定状态判断原密钥能否迁移。
-func (s *Service) planReloadKey(ctx context.Context, q keyReader, dep RecipeDeploymentOut, oldID, model, fallbackID string) (reloadKeyPlan, error) {
+// 远端操作前预检（allowFallback=false），写库时按最新引用重算（实机下发后 allowFallback=true）。
+// 非事务读连接自动纳入只读快照事务（不拼 FOR UPDATE），避免跨查询读到半提交的固定密钥升级态。
+// 不能用旧页面的固定状态判断原密钥能否迁移。
+func (s *Service) planReloadKey(ctx context.Context, q keyReader, dep RecipeDeploymentOut, oldID, model string, allowFallback bool) (reloadKeyPlan, error) {
+	if _, isDB := q.(*sql.DB); isDB && s.store != nil && s.store.Reader() != nil {
+		roTx, err := s.beginReadSnapshotTx(ctx)
+		if err != nil {
+			return reloadKeyPlan{}, err
+		}
+		defer roTx.Rollback()
+		return s.planReloadKeyWithLock(ctx, roTx, dep, oldID, model, allowFallback, false)
+	}
+	return s.planReloadKeyWithLock(ctx, q, dep, oldID, model, allowFallback, false)
+}
+
+func (s *Service) planReloadKeyInTx(ctx context.Context, tx *sql.Tx, dep RecipeDeploymentOut, oldID, model string, allowFallback bool) (reloadKeyPlan, error) {
+	return s.planReloadKeyWithLock(ctx, tx, dep, oldID, model, allowFallback, true)
+}
+
+func (s *Service) planReloadKeyWithLock(ctx context.Context, q keyReader, dep RecipeDeploymentOut, oldID, model string, allowFallback, forUpdate bool) (reloadKeyPlan, error) {
 	var plan reloadKeyPlan
 	if model != dep.ModelName {
 		if err := validateFixedModelName(model); err != nil {
 			return plan, err
 		}
-		target, err := s.readModelKey(ctx, q, dep.Mode, model, "")
+		target, err := s.readModelKeyWithLock(ctx, q, dep.Mode, model, "", forUpdate)
 		if err != nil {
 			return plan, err
 		}
 		if target.id != "" {
-			return s.planFixedReloadKey(target, model, dep.TuningProtocol, fallbackID)
+			return s.planFixedReloadKey(target, model, dep.TuningProtocol, allowFallback)
 		}
 	}
-	previous, err := s.readModelKey(ctx, q, dep.Mode, dep.ModelName, "")
+	previous, err := s.readModelKeyWithLock(ctx, q, dep.Mode, dep.ModelName, "", forUpdate)
 	if err != nil {
 		return plan, err
 	}
 	if previous.id != "" && previous.id == oldID {
-		plan, err = s.planFixedReloadKey(previous, dep.ModelName, dep.TuningProtocol, fallbackID)
+		plan, err = s.planFixedReloadKey(previous, dep.ModelName, dep.TuningProtocol, allowFallback)
 		plan.issueIndependent = plan.issueIndependent || model != dep.ModelName
 		return plan, err
 	}
 	// 其他卡仍可能使用旧固定密钥，本卡回退后再次重载要沿用它自己的独立密钥。
 	if oldID != "" {
-		previous, err = s.readModelKey(ctx, q, dep.Mode, dep.ModelName, oldID)
+		previous, err = s.readModelKeyWithLock(ctx, q, dep.Mode, dep.ModelName, oldID, forUpdate)
 		if err != nil {
 			return plan, err
 		}
@@ -91,9 +115,13 @@ func (s *Service) planReloadKey(ctx context.Context, q keyReader, dep RecipeDepl
 		return plan, nil
 	}
 	if previous.mode != "" {
-		// 取消固定后，原密钥可能仍在其他客户端使用。不能让它随重配获得新模型的权限。
+		// 取消固定后，原密钥可能仍在其他客户端使用。不能让它随重配获得新模型的权限；
+		// 若下发窄窗口内该受限独立密钥停用或过期，同样平滑回退签发新独立密钥，避免误杀新进程。
 		plan.issueIndependent = model != dep.ModelName
-		return plan, s.validateModelKey(previous, dep.ModelName, dep.TuningProtocol)
+		if allowFallback {
+			applyReloadKeyFallback(&plan, s.nowUTC())
+		}
+		return plan, s.validateModelKey(plan.key, dep.ModelName, dep.TuningProtocol)
 	}
 	if strings.EqualFold(model, strings.TrimSpace(dep.ModelName)) {
 		return plan, nil

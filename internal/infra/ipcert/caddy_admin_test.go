@@ -54,12 +54,12 @@ func (s *fakeCaddyServer) MarshalJSON() ([]byte, error) {
 }
 
 type fakeCaddy struct {
-	mu               sync.Mutex
-	servers          map[string]*fakeCaddyServer
-	admin            *httptest.Server
-	httpSrv          *httptest.Server
-	failDeleteCount  int
-	deleteCalls      []string
+	mu              sync.Mutex
+	servers         map[string]*fakeCaddyServer
+	admin           *httptest.Server
+	httpSrv         *httptest.Server
+	failDeleteCount int
+	deleteCalls     []string
 }
 
 func newFakeCaddy(t *testing.T, initial map[string]*fakeCaddyServer) *fakeCaddy {
@@ -86,6 +86,10 @@ func (f *fakeCaddy) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if srv.Routes == nil && !srv.keepEmptyRoutes {
+			http.Error(w, "routes key missing", http.StatusBadRequest)
+			return
+		}
 		var route fakeCaddyRoute
 		if err := json.NewDecoder(r.Body).Decode(&route); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -98,6 +102,11 @@ func (f *fakeCaddy) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		srv, ok := f.servers[name]
 		if !ok {
 			http.NotFound(w, r)
+			return
+		}
+		// 对齐真实 Caddy 管理接口契约：PUT 仅允许创建不存在的键，对已存在 routes（含空数组 []）返回 409 Conflict。
+		if srv.Routes != nil || srv.keepEmptyRoutes {
+			http.Error(w, "key already exists", http.StatusConflict)
 			return
 		}
 		var routes []fakeCaddyRoute

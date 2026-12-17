@@ -430,7 +430,7 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("连接自有 SSH 服务器 %s 失败: %s", target, RedactSecrets(err.Error()))
+		return nil, wrapTunnelContextErr(dialCtx, fmt.Sprintf("连接自有 SSH 服务器 %s 超时或已取消", target), fmt.Sprintf("连接自有 SSH 服务器 %s 失败", target), err)
 	}
 	if dl, ok := dialCtx.Deadline(); ok {
 		_ = rawConn.SetDeadline(dl)
@@ -472,10 +472,7 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 	}
 	if err != nil {
 		_ = rawConn.Close()
-		if dialCtx.Err() != nil {
-			return nil, fmt.Errorf("自有 SSH 服务器 %s 握手超时或已取消: %v", target, dialCtx.Err())
-		}
-		return nil, fmt.Errorf("自有 SSH 服务器 %s 认证或握手失败: %s", target, RedactSecrets(err.Error()))
+		return nil, wrapTunnelContextErr(dialCtx, fmt.Sprintf("自有 SSH 服务器 %s 握手超时或已取消", target), fmt.Sprintf("自有 SSH 服务器 %s 认证或握手失败", target), err)
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 	client := ssh.NewClient(sshConn, chans, reqs)
@@ -649,7 +646,7 @@ func resolveAndAssertSSHHost(ctx context.Context, host string, allowLoopbackForT
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", clean)
 	if err != nil {
-		return nil, fmt.Errorf("解析自有 SSH 主机域名失败：%s", RedactSecrets(err.Error()))
+		return nil, wrapTunnelContextErr(lookupCtx, "解析自有 SSH 主机域名超时或已取消", "解析自有 SSH 主机域名失败", err)
 	}
 	if len(addrs) == 0 {
 		return nil, errors.New("自有 SSH 主机域名未解析到有效网络地址")

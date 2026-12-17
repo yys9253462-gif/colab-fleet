@@ -47,9 +47,9 @@ func TestPhase2ParityRuntimeScriptsHardening(t *testing.T) {
 		}
 	}
 
-	// 5. 若本机装有 python，实跑验证解析器反射匹配与前缀匹配逻辑
-	if py, err := exec.LookPath("python"); err == nil {
-		check := `
+	// 5. 实跑验证解析器反射匹配与前缀匹配逻辑（缺失 Python 时显式跳过，绝不静默假绿）
+	py := requirePythonForTest(t)
+	check := `
 import types, sys
 # 构造假 vllm 注册表模块，校验反射探测能拿到 kimi_k3 与前缀匹配 qwen4_custom
 vllm_mod = types.ModuleType("vllm")
@@ -80,15 +80,14 @@ subprocess.run = lambda *a, **kw: FakeProc()
 ns = {}
 exec(compile(body, "vllm_parser_probe.py", "exec"), ns)
 `
-		cmd := exec.Command(py, "-X", "utf8", "-c", check)
-		cmd.Stdin = strings.NewReader(vllmScript)
-		out, runErr := cmd.CombinedOutput()
-		if runErr != nil {
-			t.Fatalf("执行 vLLM 阶段 E 解析器探测逻辑失败: %v\n%s", runErr, string(out))
-		}
-		got := strings.TrimSpace(string(out))
-		if !strings.Contains(got, "--reasoning-parser kimi_k3_thinking") || !strings.Contains(got, "--tool-call-parser kimi_k3") || !strings.Contains(got, "--enable-prefix-caching") {
-			t.Fatalf("vLLM 阶段 E 反射探测结果不符合预期，实际输出: %q", got)
-		}
+	cmd := exec.Command(py, "-X", "utf8", "-c", check)
+	cmd.Stdin = strings.NewReader(vllmScript)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("执行 vLLM 阶段 E 解析器探测逻辑失败: %v\n%s", runErr, string(out))
+	}
+	got := strings.TrimSpace(string(out))
+	if !strings.Contains(got, "--reasoning-parser kimi_k3_thinking") || !strings.Contains(got, "--tool-call-parser kimi_k3") || !strings.Contains(got, "--enable-prefix-caching") {
+		t.Fatalf("vLLM 阶段 E 反射探测结果不符合预期，实际输出: %q", got)
 	}
 }

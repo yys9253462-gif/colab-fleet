@@ -414,6 +414,9 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 			w = n.CUPerHour
 		}
 		if w <= 0 {
+			w = fallbackDelayedBillingRate(n.GPUType)
+		}
+		if w <= 0 {
 			w = 1.0
 		}
 		weights = append(weights, weighted{id: n.ID, w: w})
@@ -517,12 +520,45 @@ func ComputeRunwayMetrics(cuBalance float64, tier, role string) (map[string]floa
 	return hours, &rec
 }
 
+// RecommendGPUByBalance 仅按真实算力余额推导推荐显卡档位（供建档默认 tier='free' 的原生命令行账号使用）。
+func RecommendGPUByBalance(cuBalance float64, role string) *string {
+	if strings.EqualFold(role, "storage") {
+		return nil
+	}
+	bal := math.Max(0, cuBalance)
+	var rec string
+	switch {
+	case bal >= 200:
+		rec = "G4-Blackwell-96GB"
+	case bal >= 120:
+		rec = "H100-80GB"
+	case bal >= 60:
+		rec = "A100-40GB"
+	case bal >= 15:
+		rec = "L4-24GB"
+	default:
+		rec = "T4-16GB"
+	}
+	return &rec
+}
+
 func parseISOUTC(raw string) (time.Time, bool) {
 	return core.ParseUTCTimestamp(raw)
 }
 
 func formatISOUTC(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05Z")
+}
+
+// formatSampleUTC 保留余额采样时刻的完整纳秒精度（整秒时退化为与 formatISOUTC 一致的 2006-01-02T15:04:05Z），
+// 使同自然秒内晚于 9 位小数纳秒审计发生的采样不会因截断整秒而与审计先后倒挂。
+func formatSampleUTC(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func sameSecondStamp(raw string, sec time.Time) bool {
+	parsed, ok := parseISOUTC(raw)
+	return ok && parsed.UTC().Truncate(time.Second).Equal(sec.UTC().Truncate(time.Second))
 }
 
 func round1(v float64) float64 {

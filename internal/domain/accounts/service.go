@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -82,19 +83,20 @@ type Service struct {
 	perAccountTimeout   time.Duration
 	clock               func() time.Time
 
-	manualSyncs       manualSyncLimiter
-	accountSyncs      sync.Map // 仅保存正在同步的账号及其完成通知
-	tokenRefreshes    sync.Map // 仅保存正在刷新 OAuth 访问令牌的账号互斥通知（防临期并发重复刷新）
-	webADCSyncs       sync.Map // 仅保存正在同步网页命令行凭据文件的账号互斥通知（防轮换后并发争抢操作锁）
-	cliVerification   sync.Mutex
-	cliWebMu          sync.Mutex
-	cliWebSessions    map[string]*managedCLIWebLogin
-	cliWebReserved    int // 已预占、尚未写入 cliWebSessions 的网页登录名额（受 cliWebMu 保护）
-	mutateCbMu        sync.RWMutex
-	onAccountMutated  func(accountID string)
-	onNodeInvalidated func(nodeID string)
-	onRuntimeSync     func(accountID string)
-	onBatchesChanged  func()
+	manualSyncs              manualSyncLimiter
+	accountSyncs             sync.Map // 仅保存正在同步的账号及其完成通知
+	tokenRefreshes           sync.Map // 仅保存正在刷新 OAuth 访问令牌的账号互斥通知（防临期并发重复刷新）
+	webADCSyncs              sync.Map // 仅保存正在同步网页命令行凭据文件的账号互斥通知（防轮换后并发争抢操作锁）
+	cliVerification          sync.Mutex
+	cliWebMu                 sync.Mutex
+	cliWebSessions           map[string]*managedCLIWebLogin
+	cliWebReserved           int // 已预占、尚未写入 cliWebSessions 的网页登录名额（受 cliWebMu 保护）
+	cliWebBeforeRegisterHook func(envID string)
+	mutateCbMu               sync.RWMutex
+	onAccountMutated         func(accountID string)
+	onNodeInvalidated        func(nodeID string)
+	onRuntimeSync            func(accountID string)
+	onBatchesChanged         func()
 }
 
 // SetOnRuntimeSync 在 CLI 账号同步完成后通知已纳管节点的观察器。
@@ -306,7 +308,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		}
 	}
 
-	activeBillingCnt, totalBurnRate, forecastErr := queryPoolBurnStatsExec(ctx, reader, mode)
+	activeBillingCnt, totalBurnRate, reportedBillingCnt, reportedBurnRate, forecastErr := queryPoolRunwayBurnStatsExec(ctx, reader, mode)
 	if forecastErr != nil {
 		return nil, forecastErr
 	}
@@ -316,8 +318,27 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		_ = s.persistDirtyAccountBatches(ctx, dirtyAccountIDs, now)
 	}
 
-	// 严格使用全精度 usableCU 测算续航，杜绝 0.001 CU 等合法微余额因提前 round2 被抹零误判耗尽。
-	runway, forecastText := formatBurnForecast(activeBillingCnt, totalBurnRate, usableCU)
+	var runway *float64
+	var forecastText string
+	switch {
+	case mode != string(core.ModeLive):
+		// 离线演练模式绝不将虚拟卡燃速与真实余额混算，避免误报可用算力已耗尽。
+		if activeBillingCnt == 0 || totalBurnRate <= 0 {
+			forecastText = "当前暂无正在计费的运行中显卡，算力零消耗"
+		} else {
+			forecastText = fmt.Sprintf("演练模式当前 %d 张虚拟显卡参考消耗 %.2f 单元/时（不消耗真实算力余额）", activeBillingCnt, totalBurnRate)
+		}
+	case reportedBillingCnt > 0 && reportedBurnRate > 0:
+		// 严格使用全精度 usableCU 与同口径（活跃计算/混合且已上报余额）账号燃速测算续航，杜绝分子分母口径失配与 0.001 CU 抹零误判。
+		runway, forecastText = formatBurnForecast(reportedBillingCnt, reportedBurnRate, usableCU)
+		if activeBillingCnt > reportedBillingCnt {
+			forecastText += fmt.Sprintf("（另有 %d 张未上报余额或非可调度账号显卡未计入续航分母）", activeBillingCnt-reportedBillingCnt)
+		}
+	case activeBillingCnt > 0 && totalBurnRate > 0:
+		forecastText = fmt.Sprintf("当前 %d 张活跃显卡所属账号未提供官方算力余额或未计入可调度余额，暂不折算全池续航", activeBillingCnt)
+	default:
+		forecastText = "当前暂无正在计费的运行中显卡，算力零消耗"
+	}
 	return &AccountListSummary{
 		Items:                        items,
 		Total:                        len(items),
@@ -532,7 +553,11 @@ func (a *AccountOut) setBalanceObservation(mode string, at, snapshot sql.NullStr
 // DeleteAccount 删除指定账号及其关联的 90 天计算单元批次记录。
 func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) error {
 	var deletedAlias, profile, role, status string
+	var expiredReauthEnvs []string
 	err := db.RunWithRetry(ctx, 5, func() error {
+		profile = ""
+		expiredReauthEnvs = nil
+
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
@@ -546,18 +571,8 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 			}
 			return scanErr
 		}
-		var activeCloudCards int
-		if qErr := tx.QueryRowContext(ctx,
-			`SELECT COUNT(1) FROM pool_nodes
-			 WHERE account_id = ? AND source_type = 'colab'
-			   AND (status != 'stopped' OR verified_stopped = 0)`,
-			accountID,
-		).Scan(&activeCloudCards); qErr != nil {
-			return qErr
-		}
-		if activeCloudCards > 0 {
-			return fmt.Errorf("%w：账号「%s」名下仍有 %d 张未释放或待核对的云端显卡，请先在显卡池释放或移除本地记录后再删除账号",
-				ErrConflict, deletedAlias, activeCloudCards)
+		if err := checkActiveCloudCardsTx(ctx, tx, accountID, deletedAlias, "删除账号"); err != nil {
+			return err
 		}
 		mode, err := core.ReadRuntimeMode(ctx, tx, s.settings.Mode)
 		if err != nil {
@@ -580,6 +595,35 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		} else {
 			profile = ""
 		}
+		// 删除账号前先将名下所有 pending/authenticating 定向重授权环境标为 expired，
+		// 避免外键 ON DELETE SET NULL 抹空 account_id 后静默降级为无邮箱校验的新建账号环境。
+		reauthRows, reauthErr := tx.QueryContext(
+			ctx,
+			`UPDATE cli_account_environments SET result_status='expired'
+			 WHERE account_id=? AND result_status IN ('pending','authenticating')
+			 RETURNING id`,
+			accountID,
+		)
+		if reauthErr != nil {
+			return reauthErr
+		}
+		for reauthRows.Next() {
+			var envID string
+			if scanErr := reauthRows.Scan(&envID); scanErr != nil {
+				_ = reauthRows.Close()
+				return scanErr
+			}
+			if cliEnvironmentID.MatchString(envID) && envID != profile {
+				expiredReauthEnvs = append(expiredReauthEnvs, envID)
+			}
+		}
+		if rowsErr := reauthRows.Err(); rowsErr != nil {
+			_ = reauthRows.Close()
+			return rowsErr
+		}
+		if closeErr := reauthRows.Close(); closeErr != nil {
+			return closeErr
+		}
 		if _, execErr := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, accountID); execErr != nil {
 			return execErr
 		}
@@ -590,9 +634,16 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 	}
 	s.notifyAccountMutated(accountID)
 	s.notifyBatchesChanged()
+	cleanupCtx := context.WithoutCancel(ctx)
 	if profile != "" {
-		if err := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), profile); err != nil {
+		if err := s.cleanupExpiredCLIEnvironment(cleanupCtx, profile); err != nil {
 			s.writeAuditLog(ctx, actor, "account.profile_cleanup", accountID, "warning", "账号已删除，凭据目录等待下一次回收", nil)
+		}
+	}
+	for _, envID := range expiredReauthEnvs {
+		_, _ = s.CancelCLIWebLogin(cleanupCtx, envID)
+		if cleanErr := s.cleanupExpiredCLIEnvironment(cleanupCtx, envID); cleanErr != nil {
+			slog.Warn("删除账号后回收已过期定向重授权环境目录暂未完成，将等待下一次清理", "account_id", accountID, "environment_id", envID, "error", colab.RedactSecrets(cleanErr.Error()))
 		}
 	}
 	s.writeAuditLog(ctx, actor, "account.delete", accountID, "ok", fmt.Sprintf("删除账号「%s」", deletedAlias), nil)
@@ -612,6 +663,9 @@ func (s *Service) writeAuditLog(ctx context.Context, actor, action, resource, st
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(actor) == "" {
 		actor = "admin"
 	}
@@ -621,26 +675,45 @@ func (s *Service) writeAuditLog(ctx context.Context, actor, action, resource, st
 			metaJSON = string(b)
 		}
 	}
-	_ = db.RunWithRetry(ctx, 3, func() error {
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := db.RunWithRetry(auditCtx, 3, func() error {
 		_, err := s.store.SQL.ExecContext(
-			ctx,
+			auditCtx,
 			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaJSON, formatISOUTC(s.now()),
 		)
 		return err
-	})
+	}); err != nil {
+		slog.Warn("写入账号审计日志失败", "action", action, "resource", resource, "error", colab.RedactSecrets(err.Error()))
+	}
 }
 
-func queryPoolBurnStatsExec(ctx context.Context, exec sqlExecutor, mode string) (activeCount int, totalBurnRate float64, err error) {
+// queryPoolRunwayBurnStatsExec 同时统计全池活跃计费卡总燃速，以及与 usableCU 同口径（活跃计算/混合且已上报余额，或无主历史卡）的续航分母燃速。
+func queryPoolRunwayBurnStatsExec(ctx context.Context, exec sqlExecutor, mode string) (
+	activeCount int, totalBurnRate float64,
+	reportedCount int, reportedBurnRate float64,
+	err error,
+) {
+	// 注意：BalanceReportedSQL 显式引用 accounts 表名，因此 LEFT JOIN accounts 不使用表别名。
+	const usableOwnerCond = `COALESCE(pool_nodes.account_id, '') = '' OR (
+		accounts.id IS NOT NULL
+		AND accounts.status NOT IN ('frozen', 'paused', 'disabled', 'expired')
+		AND accounts.role IN ('compute', 'hybrid')
+		AND (` + BalanceReportedSQL + `)
+	)`
 	err = exec.QueryRowContext(
 		ctx,
-		`SELECT COUNT(1), COALESCE(SUM(cu_per_hour), 0.0)
+		`SELECT COUNT(1), COALESCE(SUM(pool_nodes.cu_per_hour), 0.0),
+		        COALESCE(SUM(CASE WHEN `+usableOwnerCond+` THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN `+usableOwnerCond+` THEN pool_nodes.cu_per_hour ELSE 0.0 END), 0.0)
 		 FROM pool_nodes
-		 WHERE source_type = 'colab' AND mode = ? AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`,
+		 LEFT JOIN accounts ON accounts.id = pool_nodes.account_id
+		 WHERE pool_nodes.source_type = 'colab' AND pool_nodes.mode = ? AND pool_nodes.status IN ('running', 'warm', 'orphan') AND pool_nodes.cu_per_hour > 0`,
 		mode,
-	).Scan(&activeCount, &totalBurnRate)
-	return activeCount, cu.Round(math.Max(0, totalBurnRate)), err
+	).Scan(&activeCount, &totalBurnRate, &reportedCount, &reportedBurnRate)
+	return activeCount, cu.Round(math.Max(0, totalBurnRate)), reportedCount, cu.Round(math.Max(0, reportedBurnRate)), err
 }
 
 func formatBurnForecast(activeCount int, totalBurnRate, usableCU float64) (*float64, string) {
@@ -673,22 +746,40 @@ func stringPtrToNull(p *string) sql.NullString {
 	return sql.NullString{String: strings.TrimSpace(*p), Valid: true}
 }
 
-func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string, mode core.RuntimeMode, eligible bool) error {
+// checkActiveCloudCardsTx 在写事务内核查账号名下是否仍有未释放或待复核的云端显卡。
+func checkActiveCloudCardsTx(ctx context.Context, tx *sql.Tx, accountID, alias, action string) error {
+	var activeCloudCards int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM pool_nodes
+		 WHERE account_id = ? AND source_type = 'colab'
+		   AND (status != 'stopped' OR verified_stopped = 0)`,
+		accountID,
+	).Scan(&activeCloudCards); err != nil {
+		return err
+	}
+	if activeCloudCards > 0 {
+		return fmt.Errorf("%w：账号「%s」名下仍有 %d 张未释放或待核对的云端显卡，请先在显卡池释放或移除本地记录后再%s",
+			ErrConflict, alias, activeCloudCards, action)
+	}
+	return nil
+}
+
+// checkComputeReferencesTx 核查账号是否仍被活跃部署、训练或进行中/收尾中的抢卡任务引用。
+func checkComputeReferencesTx(ctx context.Context, tx *sql.Tx, id string, mode core.RuntimeMode, eligible bool, action string) error {
 	var busy bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE storage_account_id=?
- UNION ALL SELECT 1 FROM pool_nodes n WHERE n.account_id=? AND (
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pool_nodes n WHERE n.account_id=? AND (
  EXISTS(SELECT 1 FROM recipe_deployments d WHERE d.node_id=n.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))
- OR EXISTS(SELECT 1 FROM training_jobs j WHERE j.node_id=n.id AND j.status IN ('preparing','training','saving') AND j.finished_at='')))`, id, id).Scan(&busy)
+ OR EXISTS(SELECT 1 FROM training_jobs j WHERE j.node_id=n.id AND j.status IN ('preparing','training','saving') AND j.finished_at='')))`, id).Scan(&busy)
 	if err != nil {
 		return err
 	}
 	if busy {
-		return fmt.Errorf("%w：请先解除存储绑定或结束关联部署、训练任务", ErrConflict)
+		return fmt.Errorf("%w：请先结束关联部署或训练任务再%s", ErrConflict, action)
 	}
-	// 同时覆盖进行中与“已取消但尚在收尾”的抢卡任务，并核对胜出账号与未结清认领记录，避免先暂停再删号绕过保护。
+	// 同时覆盖进行中与“已取消/已胜出但尚在收尾补查”的抢卡任务，并核对胜出账号与未结清认领记录，避免提前改动或删号破坏在途收尾。
 	rows, err := tx.QueryContext(ctx, `SELECT account_ids_json, mode, COALESCE(winner_account_id,''), COALESCE(review_json,'')
 		FROM racer_tasks
-		WHERE status IN ('pending','running','queued') OR (status = 'cancelled' AND finished_at IS NULL)`)
+		WHERE status IN ('pending','running','queued') OR (status IN ('cancelled','succeeded') AND finished_at IS NULL)`)
 	if err != nil {
 		return err
 	}
@@ -704,10 +795,21 @@ func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string, mode cor
 			slices.Contains(ids, id) ||
 			strings.TrimSpace(winnerID) == id ||
 			racerReviewReferencesAccount(reviewRaw, id) {
-			return fmt.Errorf("%w：请先结束关联抢卡任务再删除账号", ErrConflict)
+			return fmt.Errorf("%w：请先结束关联抢卡任务再%s", ErrConflict, action)
 		}
 	}
 	return rows.Err()
+}
+
+func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string, mode core.RuntimeMode, eligible bool) error {
+	var storageUsed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE storage_account_id=?)`, id).Scan(&storageUsed); err != nil {
+		return err
+	}
+	if storageUsed {
+		return fmt.Errorf("%w：请先解除存储绑定或结束关联部署、训练任务", ErrConflict)
+	}
+	return checkComputeReferencesTx(ctx, tx, id, mode, eligible, "删除账号")
 }
 
 // racerReviewReferencesAccount 判断抢卡任务复核检查点中是否存在指定账号的未结清认领或复核记录。

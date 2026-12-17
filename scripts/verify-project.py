@@ -63,6 +63,7 @@ INSTALLER_SHELL_CHECKS = (
     ("发行版下载与校验回归", ("deploy/install/test-release-latest.sh",), False),
     ("损坏下载受控重试回归", ("deploy/install/test-release-retry.sh",), False),
     ("当前版本地升级回放", ("deploy/install/test-upgrade-current-release.sh",), False),
+    ("升级数据库回滚与单元刷新", ("deploy/install/test-upgrade-rollback.sh",), False),
     ("彻底卸载安全边界回归", ("deploy/install/test-purge.sh",), True),
 )
 
@@ -73,6 +74,8 @@ INSTALLER_ENVIRONMENT_ONLY = (
     "deploy/install/test-panel-updates.sh（需一次性 systemd 容器与双版本正式发行包）",
     "deploy/install/test-port-fallback.sh（需一次性 Podman/systemd 容器）",
     "deploy/install/test-ip-https.sh（需普通用户权限与对应平台 Linux 二进制）",
+    "deploy/test-container-apt.py（需容器镜像构建与 apt 软件源环境）",
+    "deploy/test-container-live.sh（需容器运行环境与构建完成的正式镜像）",
 )
 
 WINDOWS_OFFLINE_SCRIPTS = ("lifecycle", "reuse", "install", "bootstrap", "window")

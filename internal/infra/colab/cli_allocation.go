@@ -14,9 +14,22 @@ func (p *CLIProfile) Allocate(ctx context.Context, name, accelerator string, hig
 	return p.AllocateViaProxy(ctx, name, accelerator, highMem, nil)
 }
 
+// cliUnconfirmedProxyError 表示代理断流且复核未干净的待核对错误。
+// 不包装 ErrCLIProxyFailed 以防上层把待核对误降级为普通代理路由错，通过 ProxyFailed() 供引擎同步熔断坏代理并驱逐拨号器。
+type cliUnconfirmedProxyError struct {
+	msg string
+}
+
+func (e *cliUnconfirmedProxyError) Error() string     { return e.msg }
+func (e *cliUnconfirmedProxyError) Unwrap() error     { return ErrRuntimeCleanupUnconfirmed }
+func (e *cliUnconfirmedProxyError) ProxyFailed() bool { return true }
+
+var _ ProxyFailedError = (*cliUnconfirmedProxyError)(nil)
+
 func unconfirmedCLIAllocation(name string, attemptErr error, detail string) error {
 	var gateway *APIError
 	var cause string
+	proxyFailed := false
 	switch {
 	case errors.As(attemptErr, &gateway):
 		cause = fmt.Sprintf("上游网关返回 HTTP %d", gateway.StatusCode)
@@ -24,10 +37,16 @@ func unconfirmedCLIAllocation(name string, attemptErr error, detail string) erro
 		cause = "等待分配回执超时"
 	case errors.Is(attemptErr, ErrCLIProxyFailed):
 		cause = "代理连接中断，未收到分配回执"
+		proxyFailed = true
 	case errors.Is(attemptErr, context.Canceled):
 		cause = "等待分配回执时申请被取消"
 	default:
 		cause = "CLI 未返回可确认的分配回执"
+	}
+	if proxyFailed {
+		return &cliUnconfirmedProxyError{
+			msg: fmt.Sprintf("%s；%s；%s，请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, cause, detail, name),
+		}
 	}
 	return fmt.Errorf("%w；%s；%s，请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, cause, detail, name)
 }
@@ -135,14 +154,16 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		return nil, attemptErr
 	}
 	var gateway *APIError
-	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil &&
+	if attemptErr != nil &&
 		!errors.Is(attemptErr, context.DeadlineExceeded) &&
 		!errors.Is(attemptErr, ErrCLIAllocationTimeout) &&
 		!errors.As(attemptErr, &gateway) {
-		// 仅当本地代理桥确实录到已认证请求的拨号、懒握手或未转发上游时的 403 白名单拦截故障时，才归类为代理故障并附真实底层错因。
-		attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
-		if !bridge.forwardedUpstream.Load() {
-			// 本次代理桥从未连接上游，回执明确标记为未发出，无云端申请需要核对。
+		if dialErr := bridge.LastDialError(); dialErr != nil {
+			// 仅当本地代理桥确实录到已认证请求的拨号、懒握手或未转发上游时的 403 白名单拦截故障时，才归类为代理故障并附真实底层错因。
+			attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
+		}
+		if errors.Is(attemptErr, ErrCLIProxyFailed) && !bridge.forwardedUpstream.Load() {
+			// 本次代理桥从未向白名单上游转发字节，回执明确标记为未发出，无云端申请需要核对。
 			if receipt != nil {
 				receipt.Started = false
 			}
@@ -376,6 +397,113 @@ func (p *CLIProfile) FindSessionVerified(ctx context.Context, endpoint, register
 	return nil, nil
 }
 
+// StopEndpointVerified 在单次 .nexus-operation.lock 账号锁内合并身份核验、在线会话查找与双查停卡：
+// 1）仅执行 1 次 whoami 与 1 次停前 sessions，消除 FindSessionVerified + StopVerified 背靠背的 2 次重复请求与无锁间隙；
+// 2）目标端点在线且会话名非空（指定 expectedSessionName 时须一致）时，直接执行 stop -s 与 2 轮双查确认释放（共 7 次命令）；
+// 3）目标端点首次清单未见时，复用同一把锁执行 usage + 二次 sessions（已离线保留 4 次快路径；若复查现身则同锁直接停卡并双查）。
+func (p *CLIProfile) StopEndpointVerified(ctx context.Context, endpoint, expectedSessionName, registeredEmail string) error {
+	if p.UsesWebADC() {
+		return errCLIWebCommand
+	}
+	wantEndpoint := strings.TrimSpace(endpoint)
+	wantName := strings.TrimSpace(expectedSessionName)
+	wantEmail := strings.TrimSpace(registeredEmail)
+	if wantEndpoint == "" || wantEmail == "" {
+		return errCLIWrongSession
+	}
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	identity, err := p.whoAmI(ctx)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(identity.Email, wantEmail) {
+		return fmt.Errorf("%w：未释放显卡，请重新授权", ErrCLIIdentityMismatch)
+	}
+	p.initialIdentity.CompareAndSwap(nil, &identity.Email)
+
+	list, err := p.sessions(ctx)
+	if err != nil {
+		return err
+	}
+	matched, err := resolveVerifiedStopSession(list, wantEndpoint, wantName)
+	if err != nil {
+		return err
+	}
+	if matched != nil {
+		if err := p.stopMatchedDirectLocked(ctx, matched.Name, wantEndpoint); err != nil {
+			return err
+		}
+		p.lateGuard(ctx).recordReleased(p, wantEndpoint)
+		return nil
+	}
+
+	// 首次清单未见目标端点：复用同一把锁做 usage + 二次 sessions 核验确认离线（4 次快路径），
+	// 若二次复查重新发现目标实例则在同一把锁内直接停卡并双查。
+	usage, err := p.usage(ctx)
+	if err != nil {
+		return err
+	}
+	recheck, err := p.sessions(ctx)
+	if err != nil {
+		return err
+	}
+	matched, err = resolveVerifiedStopSession(recheck, wantEndpoint, wantName)
+	if err != nil {
+		return err
+	}
+	if matched != nil {
+		if err := p.stopMatchedDirectLocked(ctx, matched.Name, wantEndpoint); err != nil {
+			return err
+		}
+		p.lateGuard(ctx).recordReleased(p, wantEndpoint)
+		return nil
+	}
+	first, err := LegacyInventoryEndpoints(usage, CLIAssignments(list))
+	if err != nil {
+		return err
+	}
+	second, err := LegacyInventoryEndpoints(usage, CLIAssignments(recheck))
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(first, second) {
+		return errors.New("官方 CLI 返回的两次实例清单不同，请稍后复核")
+	}
+	p.lateGuard(ctx).recordReleased(p, wantEndpoint)
+	return nil
+}
+
+func resolveVerifiedStopSession(rows []CLIListedSession, wantEndpoint, wantName string) (*CLIListedSession, error) {
+	var matched *CLIListedSession
+	for i := range rows {
+		row := rows[i]
+		if row.Endpoint == wantEndpoint {
+			if row.Name == "" || !cliName.MatchString(row.Name) || (wantName != "" && row.Name != wantName) {
+				return nil, fmt.Errorf("%w：本账号的 CLI 环境没有该实例的匹配会话", errCLIWrongSession)
+			}
+			copied := row
+			matched = &copied
+		}
+	}
+	if matched != nil {
+		if found, err := cliStopOwner(rows, matched.Name, wantEndpoint); err != nil || !found {
+			return nil, fmt.Errorf("%w：本账号的 CLI 环境没有该实例的匹配会话", errCLIWrongSession)
+		}
+	}
+	return matched, nil
+}
+
+func (p *CLIProfile) stopMatchedDirectLocked(ctx context.Context, name, endpoint string) error {
+	if _, err := p.runWithEnv(ctx, nil, "stop", "-s", name); err != nil {
+		return err
+	}
+	return p.verifyStoppedOnRouteLocked(ctx, name, endpoint, nil)
+}
+
 // StopVerified 在单次 .nexus-operation.lock 账号锁内先核对当前 CLI 登录邮箱与登记邮箱一致，再执行停卡与二次复核，
 // 与 StopAdopted 保持同等级别的防切号误判停机护栏。
 func (p *CLIProfile) StopVerified(ctx context.Context, name, endpoint, registeredEmail string) error {
@@ -397,7 +525,12 @@ func (p *CLIProfile) StopVerified(ctx context.Context, name, endpoint, registere
 	if !strings.EqualFold(identity.Email, registeredEmail) {
 		return fmt.Errorf("%w：未释放显卡，请重新授权", ErrCLIIdentityMismatch)
 	}
-	return p.stopLocked(ctx, name, endpoint)
+	p.initialIdentity.CompareAndSwap(nil, &identity.Email)
+	if err := p.stopLocked(ctx, name, endpoint); err != nil {
+		return err
+	}
+	p.lateGuard(ctx).recordReleased(p, endpoint)
+	return nil
 }
 
 func (p *CLIProfile) Stop(ctx context.Context, name, endpoint string) error {
@@ -412,7 +545,11 @@ func (p *CLIProfile) Stop(ctx context.Context, name, endpoint string) error {
 		return err
 	}
 	defer unlock()
-	return p.stopLocked(ctx, name, endpoint)
+	if err := p.stopLocked(ctx, name, endpoint); err != nil {
+		return err
+	}
+	p.lateGuard(ctx).recordReleased(p, endpoint)
+	return nil
 }
 
 // StopAdopted 只用于已纳管的跨控制台卡。在同一个账号锁内重新核对身份，
@@ -434,16 +571,34 @@ func (p *CLIProfile) StopAdopted(ctx context.Context, endpoint, registeredEmail 
 		return err
 	}
 	if !strings.EqualFold(identity.Email, registeredEmail) {
-		return errors.New("CLI 当前账号与登记邮箱不同，未释放显卡，请重新授权")
+		return fmt.Errorf("%w：未释放显卡，请重新授权", ErrCLIIdentityMismatch)
 	}
-	return p.stopLocked(ctx, "", endpoint)
+	p.initialIdentity.CompareAndSwap(nil, &identity.Email)
+	if err := p.stopLocked(ctx, "", endpoint); err != nil {
+		return err
+	}
+	p.lateGuard(ctx).recordReleased(p, endpoint)
+	return nil
 }
 
 // CLI 0.8.1 的 stop -s 优先匹配本地名称。遍历完整清单排除同名的其他实例，
 // 也不能把多个 [?] 视作同一个别名。隧道仍仅使用原有的 cliOwner 校验。
 func cliStopOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {
 	if name != "" {
-		return cliOwner(rows, name, endpoint)
+		found := false
+		for _, row := range rows {
+			if row.Endpoint == endpoint || row.Name == name {
+				if row.Endpoint == endpoint && row.Name == name {
+					if found {
+						return false, errCLIWrongSession
+					}
+					found = true
+					continue
+				}
+				return false, errCLIWrongSession
+			}
+		}
+		return found, nil
 	}
 	found := false
 	for _, row := range rows {
@@ -464,16 +619,31 @@ func (p *CLIProfile) stopLocked(ctx context.Context, name, endpoint string) erro
 	return p.stopOnRouteLocked(ctx, name, endpoint, nil)
 }
 
-func (p *CLIProfile) stopOnRouteLocked(ctx context.Context, name, endpoint string, dial DialContextFunc) error {
+// startCLIProxyBridgeForRoute 为包内代理桥启动入口，便于单测注入桥启动失败场景。
+var startCLIProxyBridgeForRoute = startCLIProxyBridge
+
+// runViaRoute 为单条官方命令行子进程按需启停独立短命代理桥，用完立即关桥并回读桥错，
+// 避免跨子进程复用同一代理桥导致前序瞬断错误串扰后续失败命令。
+func (p *CLIProfile) runViaRoute(ctx context.Context, dial DialContextFunc, args ...string) (string, error) {
 	var env []string
+	var bridge *cliProxyBridge
 	if dial != nil {
-		bridge, err := startCLIProxyBridge(dial)
+		var err error
+		bridge, err = startCLIProxyBridgeForRoute(dial)
 		if err != nil {
-			return err
+			return "", fmt.Errorf("%w：%s", ErrCLIProxyFailed, err.Error())
 		}
-		defer bridge.Close()
 		env = buildCLIProxyOverrideEnv(bridge.ProxyURL())
 	}
+	out, err := p.runWithEnv(ctx, env, args...)
+	if bridge != nil {
+		_ = bridge.Close()
+		err = wrapCLIProxyBridgeError(bridge, err)
+	}
+	return out, err
+}
+
+func (p *CLIProfile) stopOnRouteLocked(ctx context.Context, name, endpoint string, dial DialContextFunc) error {
 	before, err := p.sessionsVia(ctx, dial)
 	if err != nil {
 		return err
@@ -490,24 +660,28 @@ func (p *CLIProfile) stopOnRouteLocked(ctx context.Context, name, endpoint strin
 			}
 			target = endpoint
 		}
-		if _, err = p.runWithEnv(ctx, env, "stop", "-s", target); err != nil {
+		if _, err = p.runViaRoute(ctx, dial, "stop", "-s", target); err != nil {
 			return err
 		}
 	}
+	return p.verifyStoppedOnRouteLocked(ctx, name, endpoint, dial)
+}
+
+func (p *CLIProfile) verifyStoppedOnRouteLocked(ctx context.Context, name, endpoint string, dial DialContextFunc) error {
 	var prior map[string]bool
 	for range 2 {
 		after, err := p.sessionsVia(ctx, dial)
 		if err != nil {
 			return err
 		}
-		found, err = cliStopOwner(after, name, endpoint)
+		found, err := cliStopOwner(after, name, endpoint)
 		if err != nil {
 			return err
 		}
 		if found {
 			return errors.New("官方 Colab CLI 仍列有目标实例，释放尚未确认")
 		}
-		output, err := p.runWithEnv(ctx, env, "usage")
+		output, err := p.runViaRoute(ctx, dial, "usage")
 		if err != nil {
 			return err
 		}

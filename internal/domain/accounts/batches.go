@@ -255,6 +255,9 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 		if err := addManualBatchDeltaTx(ctx, tx, accountID, granted, batchID); err != nil {
 			return err
 		}
+		if err := writeAuditLogInTx(ctx, tx, actor, "account.batch_add", accountID, "ok", fmt.Sprintf("为账号追加 %.4f 计算单元批次（有效期 %d 天）", granted, validDays), nil, now); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -262,7 +265,6 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 	}
 
 	s.notifyBatchesChanged()
-	s.writeAuditLog(ctx, actor, "account.batch_add", accountID, "ok", fmt.Sprintf("为账号追加 %.4f 计算单元批次（有效期 %d 天）", granted, validDays), nil)
 	return &CUBatchOut{
 		ID:          batchID,
 		GrantedCU:   granted,
@@ -342,8 +344,8 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 			}
 			activeBal = round4(bal)
 		}
-		// 删批造成的本地余额减少记入观测快照，下次同步不会因此吞掉一次真实下降。
-		if err := addManualBatchDeltaTx(ctx, tx, cleanAcc, activeBal-round4(balBefore), ""); err != nil {
+		// 删批造成的本地余额减少记入观测快照，并从本周期手工批次追踪名单移出已删批号，下次同步不会因此吞掉一次真实下降。
+		if err := updateManualBatchSnapshotTx(ctx, tx, cleanAcc, activeBal-round4(balBefore), "", cleanBatch); err != nil {
 			return err
 		}
 
@@ -358,13 +360,15 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 		); err != nil {
 			return err
 		}
+		if err := writeAuditLogInTx(ctx, tx, actor, "account.batch_deleted", cleanAcc, "ok", fmt.Sprintf("删除计算单元批次 %s（原授信 %.4f CU，重算后余额 %.4f CU）", cleanBatch, deletedGranted, activeBal), nil, now); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
 		return 0, err
 	}
 	s.notifyBatchesChanged()
-	s.writeAuditLog(ctx, actor, "account.batch_deleted", cleanAcc, "ok", fmt.Sprintf("删除计算单元批次 %s（原授信 %.4f CU，重算后余额 %.4f CU）", cleanBatch, deletedGranted, activeBal), nil)
 	return activeBal, nil
 }
 
@@ -430,6 +434,10 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				deleted += int(n)
+				// 同步从当前观测快照的手工追踪名单中移出已物理删除的批次编号，避免残留悬空旧批号。
+				if snapErr := updateManualBatchSnapshotTx(ctx, tx, cleanAcc, 0, "", bid); snapErr != nil {
+					return snapErr
+				}
 			}
 		}
 
@@ -444,12 +452,16 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 			} else {
 				activeBal = 0
 			}
+			// 官方观测基准 last_cu_observed_balance 只由官方同步写入，清理本地历史批次绝不得覆写。
 			if _, upErr := tx.ExecContext(
 				ctx,
-				`UPDATE accounts SET cu_balance = ?, last_cu_observed_balance = ?, updated_at = ? WHERE id = ?`,
-				activeBal, activeBal, nowISO, cleanAcc,
+				`UPDATE accounts SET cu_balance = ?, updated_at = ? WHERE id = ?`,
+				activeBal, nowISO, cleanAcc,
 			); upErr != nil {
 				return upErr
+			}
+			if err := writeAuditLogInTx(ctx, tx, actor, "account.batches_expired_pruned", cleanAcc, "ok", fmt.Sprintf("已清理账号 %d 笔已过期或已耗尽的历史算力批次", deleted), map[string]any{"deleted": deleted}, now); err != nil {
+				return err
 			}
 		}
 		return tx.Commit()
@@ -459,7 +471,6 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 	}
 	if deleted > 0 {
 		s.notifyBatchesChanged()
-		s.writeAuditLog(ctx, actor, "account.batches_expired_pruned", cleanAcc, "ok", fmt.Sprintf("已清理账号 %d 笔已过期或已耗尽的历史算力批次", deleted), map[string]any{"deleted": deleted})
 	}
 	return deleted, nil
 }

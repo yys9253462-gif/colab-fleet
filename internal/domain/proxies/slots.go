@@ -6,11 +6,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
@@ -55,65 +56,79 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 		}
 	}
 
-	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT n.id, n.name, n.protocol, n.region_code, n.region_label, n.region_flag,
-		       n.colab_recommended, n.latency_ms
-		FROM proxy_nodes n
-		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
-		WHERE n.enabled = 1
-		  AND COALESCE(s.enabled, 1) = 1
-		  AND (n.last_test_ok IS NULL OR n.last_test_ok = 1)
-		ORDER BY
-			CASE WHEN n.last_test_ok = 1 THEN 0 ELSE 1 END ASC,
-			n.colab_recommended DESC,
-			COALESCE(n.latency_ms, 999999) ASC,
-			n.id ASC
-	`)
+	var (
+		grouped map[string]*RegionSlotMeta
+		recFlag map[string]bool
+	)
+	// 强一致读主写库以避开主从复制延迟，同时通过 db.RunWithRetry 吸收 SQLite 写锁繁忙及 PG 死锁/序列化瞬时冲突；
+	// 最终失败一律向上透传原始错误链（返 nil 切片），绝不吞错伪造空槽位导致上层误拆健康拨号器池。
+	err := db.RunWithRetry(ctx, 5, func() error {
+		rows, queryErr := s.store.SQL.QueryContext(ctx, `
+			SELECT n.id, n.name, n.protocol, n.region_code, n.region_label, n.region_flag,
+			       n.colab_recommended, n.latency_ms
+			FROM proxy_nodes n
+			LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
+			WHERE n.enabled = 1
+			  AND COALESCE(s.enabled, 1) = 1
+			  AND (n.last_test_ok IS NULL OR n.last_test_ok = 1)
+			ORDER BY
+				CASE WHEN n.last_test_ok = 1 THEN 0 ELSE 1 END ASC,
+				n.colab_recommended DESC,
+				COALESCE(n.latency_ms, 999999) ASC,
+				n.id ASC
+		`)
+		if queryErr != nil {
+			return queryErr
+		}
+		defer rows.Close()
+
+		localGrouped := make(map[string]*RegionSlotMeta)
+		localRecFlag := make(map[string]bool)
+		for rows.Next() {
+			var (
+				c   RegionCandidateMeta
+				rec int
+				lat sql.NullInt64
+			)
+			if scanErr := rows.Scan(&c.NodeID, &c.NodeName, &c.Protocol, &c.RegionCode, &c.RegionLabel, &c.RegionFlag, &rec, &lat); scanErr != nil {
+				return scanErr
+			}
+			rc := strings.ToUpper(strings.TrimSpace(c.RegionCode))
+			if rc == "" {
+				rc = "UN"
+			}
+			c.RegionCode = rc
+			if len(wantSet) > 0 {
+				if _, ok := wantSet[rc]; !ok {
+					continue
+				}
+			}
+			if lat.Valid {
+				c.LatencyMs = int(lat.Int64)
+			}
+			slot, exists := localGrouped[rc]
+			if !exists {
+				slot = &RegionSlotMeta{
+					RegionCode:  rc,
+					RegionLabel: c.RegionLabel,
+					RegionFlag:  c.RegionFlag,
+					IsDirect:    false,
+					Candidates:  make([]RegionCandidateMeta, 0, 4),
+				}
+				localGrouped[rc] = slot
+				localRecFlag[rc] = rec == 1
+			}
+			slot.Candidates = append(slot.Candidates, c)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return rowsErr
+		}
+		grouped = localGrouped
+		recFlag = localRecFlag
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("检索多区域候选代理槽位失败: %w", err)
-	}
-	defer rows.Close()
-
-	grouped := make(map[string]*RegionSlotMeta)
-	recFlag := make(map[string]bool)
-	for rows.Next() {
-		var (
-			c   RegionCandidateMeta
-			rec int
-			lat sql.NullInt64
-		)
-		if scanErr := rows.Scan(&c.NodeID, &c.NodeName, &c.Protocol, &c.RegionCode, &c.RegionLabel, &c.RegionFlag, &rec, &lat); scanErr != nil {
-			return nil, scanErr
-		}
-		rc := strings.ToUpper(strings.TrimSpace(c.RegionCode))
-		if rc == "" {
-			rc = "UN"
-		}
-		c.RegionCode = rc
-		if len(wantSet) > 0 {
-			if _, ok := wantSet[rc]; !ok {
-				continue
-			}
-		}
-		if lat.Valid {
-			c.LatencyMs = int(lat.Int64)
-		}
-		slot, exists := grouped[rc]
-		if !exists {
-			slot = &RegionSlotMeta{
-				RegionCode:  rc,
-				RegionLabel: c.RegionLabel,
-				RegionFlag:  c.RegionFlag,
-				IsDirect:    false,
-				Candidates:  make([]RegionCandidateMeta, 0, 4),
-			}
-			grouped[rc] = slot
-			recFlag[rc] = rec == 1
-		}
-		slot.Candidates = append(slot.Candidates, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 
 	order := make([]string, 0, len(grouped))
@@ -197,13 +212,16 @@ func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDiale
 		name, protocol, rc, rLabel, rFlag, cfgEnc string
 		lat                                       sql.NullInt64
 	)
-	// 与 ListRegionCandidates 保持一致走主写库强一致读取，消除读写分离主从延迟导致新同步节点误报不存在。
-	err := s.store.SQL.QueryRowContext(ctx, `
-		SELECT n.name, n.protocol, n.region_code, n.region_label, n.region_flag, n.config_encrypted, n.latency_ms
-		FROM proxy_nodes n
-		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
-		WHERE n.id = ? AND n.enabled = 1 AND COALESCE(s.enabled, 1) = 1
-	`, cleanID).Scan(&name, &protocol, &rc, &rLabel, &rFlag, &cfgEnc, &lat)
+	// 与 ListRegionCandidates 保持一致走主写库强一致读取，消除读写分离主从延迟导致新同步节点误报不存在，
+	// 同时接入 db.RunWithRetry 防止瞬时锁忙直接中止按节点懒建连。
+	err := db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `
+			SELECT n.name, n.protocol, n.region_code, n.region_label, n.region_flag, n.config_encrypted, n.latency_ms
+			FROM proxy_nodes n
+			LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
+			WHERE n.id = ? AND n.enabled = 1 AND COALESCE(s.enabled, 1) = 1
+		`, cleanID).Scan(&name, &protocol, &rc, &rLabel, &rFlag, &cfgEnc, &lat)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w：节点 %s 不存在或已停用", ErrNoAvailableNode, cleanID)
 	}

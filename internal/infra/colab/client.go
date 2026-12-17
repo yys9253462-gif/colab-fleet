@@ -54,13 +54,14 @@ var (
 
 // APIError 表示谷歌协作笔记本隧道接口返回的结构化协议错误。
 type APIError struct {
-	publicNotFound   bool
-	unstructuredBody bool
-	StatusCode       int
-	Method           string
-	Endpoint         string
-	Message          string
-	Err              error
+	publicNotFound    bool
+	publicUnavailable bool
+	unstructuredBody  bool
+	StatusCode        int
+	Method            string
+	Endpoint          string
+	Message           string
+	Err               error
 }
 
 // Error 返回已脱敏的中文错误描述。
@@ -89,15 +90,24 @@ type CCUInfo struct {
 
 // RuntimeProxyInfo 表示云端运行时的官方代理地址与访问令牌。
 type RuntimeProxyInfo struct {
-	Token                 string `json:"token"`
-	TokenExpiresInSeconds int    `json:"tokenExpiresInSeconds"`
-	URL                   string `json:"url"`
+	Token                 string    `json:"token"`
+	TokenExpiresInSeconds int       `json:"tokenExpiresInSeconds"`
+	URL                   string    `json:"url"`
+	ExpireAt              time.Time `json:"-"`
 }
 
 // ExpiresAt 返回运行时代理令牌的绝对过期时间（UTC）。
+// 公开接口携带绝对过期时间 ExpireAt 时直接返回；显式负数秒数按已过期原样换算；
+// 仅对未携带绝对过期时间且秒数为 0 的旧网页缺省回执保留 3600 秒兜底。
 func (p RuntimeProxyInfo) ExpiresAt(now time.Time) time.Time {
+	if !p.ExpireAt.IsZero() {
+		return p.ExpireAt.UTC()
+	}
+	if p.TokenExpiresInSeconds < 0 {
+		return now.UTC().Add(time.Duration(p.TokenExpiresInSeconds) * time.Second)
+	}
 	sec := p.TokenExpiresInSeconds
-	if sec <= 0 {
+	if sec == 0 {
 		sec = 3600
 	}
 	return now.UTC().Add(time.Duration(sec) * time.Second)

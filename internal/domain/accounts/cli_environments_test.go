@@ -73,11 +73,13 @@ func TestMain(m *testing.M) {
 }
 
 func runAccountsWebLoginFixture(home, config string) int {
-	// 配置格式：expectedCode|email
-	expectedCode, email, ok := strings.Cut(config, "|")
-	if !ok {
+	// 配置格式：expectedCode|email 或 expectedCode|email|hold（换证阶段写入标记并阻塞等待释放或被终止）
+	parts := strings.Split(config, "|")
+	if len(parts) < 2 {
 		return 2
 	}
+	expectedCode, email := parts[0], parts[1]
+	hold := len(parts) >= 3 && parts[2] == "hold"
 	authURL := "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=764086051850-accounts-fixture.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fsdk.cloud.google.com%2Fapplicationdefaultauthcode.html&scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcolaboratory&state=acc-" + filepath.Base(home) + "&access_type=offline&code_challenge=abc123XYZ_fixture_challenge_value_01234567890&code_challenge_method=S256&token_usage=remote"
 	fmt.Fprintln(os.Stderr, "Go to the following link in your browser:")
 	fmt.Fprintln(os.Stderr, "    "+authURL)
@@ -90,6 +92,16 @@ func runAccountsWebLoginFixture(home, config string) int {
 	if code != expectedCode {
 		fmt.Fprintln(os.Stderr, "invalid_grant: Malformed auth code")
 		return 1
+	}
+	if hold {
+		_ = os.WriteFile(filepath.Join(home, "fixture-submit-entered"), []byte("1"), 0600)
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(filepath.Join(home, "fixture-submit-release")); statErr == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 	if email == "timeout@example.invalid" {
 		fmt.Fprintln(os.Stderr, "Connection to token service timed out (network timeout)")
@@ -175,8 +187,18 @@ func TestCLIEnvironmentRegistrationAndReconciliation(t *testing.T) {
 	if err := store.SQL.QueryRow("SELECT cli_session_name FROM pool_nodes WHERE account_id=? AND colab_endpoint='test-endpoint'", acc.ID).Scan(&sessionName); err != nil || sessionName != "test-session" {
 		t.Fatal(sessionName, err)
 	}
-	if _, _, err := BeginCLIProfileLogin(ctx, store, s.settings.DataDir, start.EnvironmentID); !errors.Is(err, ErrConflict) {
-		t.Fatal("admitted terminal to a registered CLI account", err)
+	// S53-P2-31：已注册的原生 CLI 环境允许通过终端原地刷新登录态（保持 registered 状态并持租约互斥）。
+	refreshDir, refreshFinish, err := BeginCLIProfileLogin(ctx, store, s.settings.DataDir, start.EnvironmentID)
+	if err != nil || refreshDir != dir {
+		t.Fatalf("已注册原生 CLI 环境应允许终端原地刷新: dir=%q err=%v", refreshDir, err)
+	}
+	if _, _, dupErr := BeginCLIProfileLogin(ctx, store, s.settings.DataDir, start.EnvironmentID); !errors.Is(dupErr, ErrConflict) {
+		_ = refreshFinish()
+		t.Fatalf("已注册原生 CLI 环境终端刷新并发二次进入应被租约锁拦截: %v", dupErr)
+	}
+	checkStatus("registered", 2)
+	if err := refreshFinish(); err != nil {
+		t.Fatal(err)
 	}
 
 	writeCLIReply(t, dir, "sessions", "[colab] No active sessions found on server.")

@@ -160,19 +160,27 @@ func deriveTuningParamMeta(out *RecipeDeploymentOut, rec RecipeOut) {
 			ck := "max_model_len"
 			out.ContextParamKey = &ck
 		}
-		if len(out.AvailableQuantOptions) == 0 {
-			repoOrModel := strings.TrimSpace(rec.ModelRepo)
-			if repoOrModel == "" {
-				repoOrModel = out.ModelName
+		actualModel := strings.TrimSpace(out.ModelName)
+		recipeRepo := strings.TrimSpace(rec.ModelRepo)
+		modelOverridden := actualModel != "" && recipeRepo != "" && !strings.EqualFold(actualModel, recipeRepo)
+		repoOrModel := actualModel
+		defaultQuant := rec.DefaultQuant
+		if repoOrModel == "" {
+			repoOrModel = recipeRepo
+		} else if modelOverridden {
+			defaultQuant = ""
+		}
+		if isPrequantizedRepo(repoOrModel, defaultQuant) {
+			// 实际运行原生预量化仓库（如 -FP8 / -AWQ / -GPTQ / -NVFP4 / -INT4 / -INT8）时，
+			// 无论是否覆盖 model_id 均无条件清除动态量化选项，避免重配向 vLLM 注入非法动态量化参数。
+			out.AvailableQuantOptions = []string{}
+			out.QuantParamKey = nil
+		} else if len(out.AvailableQuantOptions) == 0 {
+			if out.QuantParamKey == nil {
+				qk := "quantization"
+				out.QuantParamKey = &qk
 			}
-			// 原生预量化仓库（如 -FP8 / -AWQ / -GPTQ / -NVFP4）禁止硬塞非法的动态量化档位
-			if !isPrequantizedRepo(repoOrModel, rec.DefaultQuant) {
-				if out.QuantParamKey == nil {
-					qk := "quantization"
-					out.QuantParamKey = &qk
-				}
-				out.AvailableQuantOptions = []string{"bf16", "fp8", "bitsandbytes"}
-			}
+			out.AvailableQuantOptions = []string{"bf16", "fp8", "bitsandbytes"}
 		}
 	case string(catalog.EngineLlamaServer):
 		if out.ContextParamKey == nil {

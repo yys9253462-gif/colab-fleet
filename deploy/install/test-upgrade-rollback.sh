@@ -252,3 +252,158 @@ UNIT
   ! grep -Fq 'daemon-reload' "$state/unit-events"
   echo '通过：跨大版本升级原子刷新官方旧单元并保留手工改写单元'
 )
+
+# S54 S53-P2-67：中止恢复原程序健康检查失败不得反向放行租约、回滚 .recovery 须持有排他验证锁、面板更新摘要不得覆盖真实任务阻塞原因。
+(
+  # 1) 中止恢复分支：停旧服务失败且重启原程序健康检查失败时，必须保持正租约不提前释放。
+  state=$work/s54-p2-67-abort-unhealthy
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  mkdir -p "$app" "$data" "$conf" "$tmp"
+  for key in repo port mode; do printf '%s\n' "${!key}" > "$conf/$key"; done
+  printf 'v1.0.0\n' > "$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  printf '%s\n' "$tag" > "$tmp/binary"
+  printf 'enable_ip() { :; }\n' > "$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        INSERT INTO racer_tasks(status, owner_id, finished_at, suspend_requested, zero_cu_t4, max_attempts)
+            VALUES('queued', '', NULL, 0, 0, 0);
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+  systemctl() {
+    case $1 in
+      stop) return 1;;
+      start) return 0;;
+      *) return 0;;
+    esac
+  }
+  wait_health() { return 1; }
+  rc=0
+  set +e
+  (set -e; upgrade) >"$state/result" 2>&1
+  rc=$?
+  set -e
+  [[ $rc == 1 ]]
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys, time
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    lease_val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert lease_val > int(time.time()), f"S54 S53-P2-67 失败：原程序健康检查异常时反向释放了抢卡租约，suspend_requested={lease_val}"
+PY
+  echo '通过 S54 S53-P2-67 (1/3)：中止恢复原程序健康检查失败时保留抢卡挂起租约'
+
+  # 2) 回滚旧程序分支：.recovery 替换到 $app/colab-nexus 后的新 inode 在旧程序 wait_health 期间必须持有排他锁。
+  state=$work/s54-p2-67-recovery-lock
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  mkdir -p "$app" "$data" "$conf" "$tmp"
+  for key in repo port mode; do printf '%s\n' "${!key}" > "$conf/$key"; done
+  printf 'v1.0.0\n' > "$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  cp "$app/colab-nexus" "$state/running"
+  printf '%s\n' "$tag" > "$tmp/binary"
+  printf 'enable_ip() { :; }\n' > "$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        INSERT INTO racer_tasks(status, owner_id, finished_at, suspend_requested, zero_cu_t4, max_attempts)
+            VALUES('queued', '', NULL, 0, 0, 0);
+        CREATE TABLE training_jobs(status TEXT);
+        CREATE TABLE goose_db_version(version_id INTEGER, is_applied INTEGER);
+        INSERT INTO goose_db_version VALUES(34, 1);
+    """)
+PY
+  systemctl() {
+    case $1 in
+      stop) rm -f "$state/running"; return 0;;
+      restart|start) cp "$app/colab-nexus" "$state/running"; return 0;;
+      *) return 0;;
+    esac
+  }
+  wait_health() {
+    if [[ $1 == "$tag" ]]; then
+      if ! flock -sn "$app/colab-nexus" true; then touch "$state/new-guarded"; fi
+      return 1
+    fi
+    if ! flock -sn "$app/colab-nexus" true; then touch "$state/recovery-guarded"; fi
+    return 0
+  }
+  rc=0
+  set +e
+  (set -e; upgrade) >"$state/result" 2>&1
+  rc=$?
+  set -e
+  [[ $rc == 1 && -f $state/new-guarded ]]
+  [[ -f $state/recovery-guarded ]] || { echo 'S54 S53-P2-67 失败：回滚 .recovery 新索引节点脱离 validation_fd 排他锁' >&2; exit 1; }
+  flock -sn "$app/colab-nexus" true || { echo 'S54 S53-P2-67 失败：回滚完成后未释放旧程序验证锁' >&2; exit 1; }
+  echo '通过 S54 S53-P2-67 (2/3)：回滚 .recovery 新索引节点在旧程序验证期持有排他锁并在完成后释放'
+
+  # 3) process_panel_update 失败日志摘要：不得让尾行泛化安装器提示覆盖前文真实任务阻塞原因。
+  state=$work/s54-p2-67-panel-detail
+  mkdir -p "$state/state" "$state/run/inbox" "$state/tmp" "$state/conf"
+  (
+    source <(sed -n '/^say() /p; /^die() /p; /^saved() /p; /^require_managed() /p; /^managed() /p; /^update_result() {$/,/^}$/p; /^consume_update_request() {$/,/^}$/p; /^process_panel_update() {$/,/^}$/p' "$script" |
+      sed "s|/run/lock/colab-nexus-v2.install.lock|$state/install.lock|g")
+    conf=$state/conf tmp=$state/tmp update_state=$state/state update_run=$state/run
+    official_repo=yys9253462-gif/colab-fleet marker='星穹算力台 VPS 安装器 1'
+    printf '%s\n' "$marker" >"$conf/managed"
+    printf '1\n' >"$conf/panel-updates"
+    printf '%s\n' "$official_repo" >"$conf/repo"
+    printf 'v1.0.0\n' >"$conf/tag"
+    printf '8765\n' >"$conf/port"
+    printf 'live\n' >"$conf/mode"
+    read_update_request() { printf 'v1.0.1\n'; }
+    latest_release_tag() { printf 'v1.0.1\n'; }
+    check_database() { return 0; }
+    sync_panel_updates() { :; }
+    for case_name in racer-blocker deploy-blocker drain-timeout normal-tail; do
+      touch "$update_run/inbox/request"
+      upgrade() {
+        case "$case_name" in
+          racer-blocker)
+            printf '存在进行中的抢卡或训练任务，本次操作已停止。\n' >&2
+            die '停止旧服务后的最终数据库快照未通过检查，未切换程序，原程序已重新启动并通过健康检查。备份 /tmp/b'
+            ;;
+          deploy-blocker)
+            printf '存在进行中的模型部署或停止任务，本次操作已停止。\n' >&2
+            die '停止旧服务后的最终数据库快照未通过检查，未切换程序，原程序已重新启动并通过健康检查。备份 /tmp/b'
+            ;;
+          drain-timeout)
+            printf '安装器：抢卡尚未完成收尾，未切换程序，已解除本次挂起请求。\n' >&2
+            die '无法续期抢卡挂起租约，未切换程序，原程序已重新启动并通过健康检查。备份 /tmp/b'
+            ;;
+          normal-tail)
+            die '官方最新正式版已变化，请重新检查更新。'
+            ;;
+        esac
+      }
+      process_panel_update >/dev/null 2>&1
+      python3 -I - "$update_state/status.json" "$case_name" <<'PY'
+import json, sys
+rec = json.load(open(sys.argv[1], encoding="utf-8"))
+case_name = sys.argv[2]
+assert rec["status"] == "failed", rec
+msg = rec["message"]
+expected = {
+    "racer-blocker": "存在进行中的抢卡或训练任务",
+    "deploy-blocker": "存在进行中的模型部署或停止任务",
+    "drain-timeout": "抢卡尚未完成收尾",
+    "normal-tail": "官方最新正式版已变化",
+}[case_name]
+assert expected in msg, f"S54 S53-P2-67 失败({case_name})：真实根因被覆盖，实际 message={msg!r}"
+PY
+    done
+  )
+  echo '通过 S54 S53-P2-67 (3/3)：process_panel_update 保留真实任务阻塞原因不被尾行覆盖'
+)

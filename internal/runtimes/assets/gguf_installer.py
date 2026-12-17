@@ -34,41 +34,42 @@ def detect_driver_cuda():
         pass
     return None
 
+def _parse_release_assets(rel):
+    cuda_mains, cudart_map, cpu_main = [], {}, None
+    for a in (rel.get("assets") or []):
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "").strip()
+        url = str(a.get("browser_download_url") or "").strip()
+        if not name or not is_safe_url(url):
+            continue
+        mc = CUDA_ASSET_RE.fullmatch(name)
+        if mc:
+            cuda_mains.append(((int(mc.group(1)), int(mc.group(2))), name, url))
+            continue
+        mr = CUDART_ASSET_RE.fullmatch(name)
+        if mr:
+            cudart_map[(int(mr.group(1)), int(mr.group(2)))] = (name, url)
+            continue
+        if CPU_ASSET_RE.fullmatch(name):
+            cpu_main = (name, url)
+    return str(rel.get("tag_name") or "").strip(), cuda_mains, cudart_map, cpu_main
+
 def select_assets(releases, drv_cuda):
     ordered = [r for r in releases if isinstance(r, dict) and not r.get("draft")]
     ordered = [r for r in ordered if not r.get("prerelease")] + [r for r in ordered if r.get("prerelease")]
-    for rel in ordered:
-        assets = rel.get("assets") or []
-        cuda_mains = []
-        cudart_map = {}
-        cpu_main = None
-        for a in assets:
-            if not isinstance(a, dict):
-                continue
-            name = str(a.get("name") or "").strip()
-            url = str(a.get("browser_download_url") or "").strip()
-            if not name or not is_safe_url(url):
-                continue
-            mc = CUDA_ASSET_RE.fullmatch(name)
-            if mc:
-                cuda_mains.append(((int(mc.group(1)), int(mc.group(2))), name, url))
-                continue
-            mr = CUDART_ASSET_RE.fullmatch(name)
-            if mr:
-                cudart_map[(int(mr.group(1)), int(mr.group(2)))] = (name, url)
-                continue
-            if CPU_ASSET_RE.fullmatch(name):
-                cpu_main = (name, url)
-        if not cuda_mains and not cpu_main:
-            continue
-        tag = str(rel.get("tag_name") or "").strip()
-        if drv_cuda is not None and cuda_mains:
+    parsed = [_parse_release_assets(rel) for rel in ordered]
+    # 第一轮：有 GPU 驱动时先扫完全部候选发行版，择优返回首个兼容 CUDA 构建，避免新版暂缺/升 CUDA 时误退纯 CPU。
+    if drv_cuda is not None:
+        for tag, cuda_mains, cudart_map, _cpu_main in parsed:
             compat = [x for x in cuda_mains if x[0] <= drv_cuda]
             if compat:
                 compat.sort(key=lambda x: x[0], reverse=True)
                 ver, mname, murl = compat[0]
                 rt = cudart_map.get(ver)
                 return tag, mname, murl, (rt[0] if rt else None), (rt[1] if rt else None), f"{ver[0]}.{ver[1]}"
+    # 第二轮：无 GPU 节点或全部发行版均无兼容 CUDA 构建时，再回退纯 CPU 预编译包。
+    for tag, _cuda_mains, _cudart_map, cpu_main in parsed:
         if cpu_main:
             return tag, cpu_main[0], cpu_main[1], None, None, None
     return None, None, None, None, None, None
@@ -220,7 +221,7 @@ def fetch_releases_via_html():
         for t in re.findall(r"/ggml-org/llama\.cpp/releases/tag/(b\d+)", list_html):
             if t not in candidate_tags:
                 candidate_tags.append(t)
-            if len(candidate_tags) >= 3:
+            if len(candidate_tags) >= 6:
                 break
     except Exception:
         pass
@@ -370,6 +371,8 @@ def main():
         print("[安装警告] 未在 llama.cpp 官方发布页找到适配的 Ubuntu x64 预编译包，将回退 llama-cpp-python", flush=True)
         return
 
+    if drv_cuda is not None and not cver:
+        print(f"[安装警告] __NEXUS_CPU_FALLBACK__ 全部候选发行版均无兼容 CUDA {drv_cuda[0]}.{drv_cuda[1]} 构建，已回退纯 CPU 预编译包", flush=True)
     print(f"[引擎安装] 选定 llama.cpp {tag} 官方包: {mname} (CUDA={cver or 'CPU'})，正在下载...", flush=True)
     # 每个版本解压到独立子目录并清理旧版本：跨版本共用一个目录时，选二进制与拼 LD_LIBRARY_PATH 可能混入旧版 libggml。
     base_root = install_root

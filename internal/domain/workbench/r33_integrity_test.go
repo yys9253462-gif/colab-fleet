@@ -95,10 +95,10 @@ func TestR33TerminalCD(t *testing.T) {
 	}
 }
 func TestR33TerminalQueue(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	stub := newV27TerminalExecStub()
 	srv, _ := newV27WSTerminalFixture(t, stub, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	c := dialV27WS(t, ctx, srv)
 	if err := c.Write(ctx, websocket.MessageText, []byte("slow_task")); err != nil {
 		t.Fatal(err)

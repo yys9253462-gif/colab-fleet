@@ -76,6 +76,30 @@ func (s *Service) updateSaving(ctx context.Context, id, set string, args ...any)
 func (s *Service) updateTraining(ctx context.Context, id, set string, args ...any) error {
 	return s.updateOwned(ctx, id, StatusTraining, "", set, args...)
 }
+
+// updateTrainingKeepUpdatedAt 按当前租约更新训练中任务字段，但不刷新 updated_at，
+// 防止写入失联待核或空闲核实提示时顺延启动回执丢失任务的 15 分钟 launchTimeout 判定基准。
+func (s *Service) updateTrainingKeepUpdatedAt(ctx context.Context, id, set string, args ...any) error {
+	l, ok := leaseFrom(ctx)
+	if !ok {
+		return ErrConflict
+	}
+	return db.RunWithRetry(ctx, 3, func() error {
+		execArgs := make([]any, 0, len(args)+4)
+		execArgs = append(execArgs, args...)
+		execArgs = append(execArgs, id, StatusTraining, l.owner, l.token)
+		result, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET `+set+`
+   WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ?`, execArgs...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n != 1 {
+			return fmt.Errorf("%w: 训练状态或归属已变化，请刷新查看", ErrConflict)
+		}
+		return err
+	})
+}
 func (s *Service) updatePreparing(ctx context.Context, id, set string, args ...any) error {
 	return s.updateOwned(ctx, id, StatusPreparing, "", set, args...)
 }

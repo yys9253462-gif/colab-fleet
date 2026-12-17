@@ -643,6 +643,17 @@ func ValidateDialectCompatibility(dialect Dialect, query string) error {
 			return fmt.Errorf("%w：%s", ErrDialectIncompatible, fnRule.hint)
 		}
 	}
+	for _, scalarFn := range []struct {
+		name string
+		hint string
+	}{
+		{"MAX", "PostgreSQL 不支持 SQLite 专有多参标量 MAX(a, b)，请改用标准 CASE WHEN 或 GREATEST"},
+		{"MIN", "PostgreSQL 不支持 SQLite 专有多参标量 MIN(a, b)，请改用标准 CASE WHEN 或 LEAST"},
+	} {
+		if hasMultiArgSQLFunction(normalized, scalarFn.name) {
+			return fmt.Errorf("%w：%s", ErrDialectIncompatible, scalarFn.hint)
+		}
+	}
 	if hasUnaliasedFromSubquery(upper) {
 		return fmt.Errorf("%w：PostgreSQL 要求 FROM (...) 派生子查询必须声明别名（如 AS sub）", ErrDialectIncompatible)
 	}
@@ -800,6 +811,41 @@ func hasSQLFunction(upper, fnName string) bool {
 			pos := skipSQLSpaces(upper, end)
 			if pos < len(upper) && upper[pos] == '(' {
 				return true
+			}
+		}
+		offset = start + 1
+	}
+}
+
+// hasMultiArgSQLFunction 检查是否存在顶层包含逗号（即 2 个及以上参数）的函数调用，
+// 用于精准拦截 SQLite 专有标量 MAX(a, b) / MIN(a, b)，同时放行单参聚合 MAX(col) 及其内部嵌套的多参函数。
+func hasMultiArgSQLFunction(upper, fnName string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(upper[offset:], fnName)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(fnName)
+		leftOK := start == 0 || (!isSQLIdentChar(upper[start-1]) && upper[start-1] != '.')
+		rightOK := end < len(upper) && !isSQLIdentChar(upper[end])
+		if leftOK && rightOK {
+			pos := skipSQLSpaces(upper, end)
+			if pos < len(upper) && upper[pos] == '(' {
+				depth := 1
+				for i := pos + 1; i < len(upper) && depth > 0; i++ {
+					switch upper[i] {
+					case '(':
+						depth++
+					case ')':
+						depth--
+					case ',':
+						if depth == 1 {
+							return true
+						}
+					}
+				}
 			}
 		}
 		offset = start + 1

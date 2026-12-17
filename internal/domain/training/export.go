@@ -34,10 +34,42 @@ func (s *Service) failUnlessShuttingDown(ctx context.Context, id, msg string) {
 	s.fail(dbCtx, id, msg)
 }
 
+// hasCompletedArchive 判断归档中任务是否已具备可脱离显卡独立收尾的有效成果。
+// 满足以下任一条件即应豁免停机/删卡误杀与取消覆写，交由零显卡 resumeSavedArchive 收尾为 done：
+// 1. finishArchive 写库重试耗尽后已记录 finished_at 标记；
+// 2. 仅存云盘（save_server=0）且已落库非空 drive_path 回执；
+// 3. 保存服务器（save_server=1）且音色已登记归属本任务，本地权重与配置均完整。
+func (s *Service) hasCompletedArchive(ctx context.Context, j Job) bool {
+	if j.Status != StatusSaving {
+		return false
+	}
+	if s.isFinalizingArchive(j.ID) {
+		return true
+	}
+	if strings.TrimSpace(j.FinishedAt) != "" {
+		return true
+	}
+	if j.SaveDrive && !j.SaveServer && strings.TrimSpace(j.DrivePath) != "" {
+		return true
+	}
+	if j.SaveServer && strings.TrimSpace(j.VoiceID) != "" && s.voices != nil {
+		spec := specOf(j.Model)
+		registered, err := s.registeredArchive(ctx, j, spec)
+		if err == nil && registered {
+			size, sizeErr := localArchiveSize(s.voices.VoiceLoraDir(j.VoiceID), spec, j.LoraBytes)
+			if sizeErr == nil && size > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // save 在显卡上导出结果（含试听），按选择下载到服务器并登记音色、复制到谷歌云盘。
-func (s *Service) save(ctx context.Context, j Job) {
+// 返回 keepLease=true 表示导出未确认停止且写待确认令牌失败，调用方退出时必须跳过 releaseOwnerLease 保留原令牌。
+func (s *Service) save(ctx context.Context, j Job) (keepLease bool) {
 	if s.isShuttingDown() || ctx.Err() != nil {
-		return
+		return false
 	}
 	spec := specOf(j.Model)
 	j.DrivePath = strings.TrimSpace(j.DrivePath)
@@ -120,18 +152,23 @@ func (s *Service) save(ctx context.Context, j Job) {
 		if errors.Is(err, errStageStopUnconfirmed) {
 			if lease, hasLease := leaseFrom(ctx); hasLease && lease.token != "" {
 				dbCtx, cancelDB := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				var markErr error
 				if s.isShuttingDown() || errors.Is(ctx.Err(), context.Canceled) {
-					_ = s.updateSaving(dbCtx, j.ID,
+					markErr = s.updateSaving(dbCtx, j.ID,
 						"owner_id = '', owner_heartbeat_at = '', owner_token = ?",
 						pendingExportResumePrefix+lease.token)
 				} else {
-					_ = s.updateSaving(dbCtx, j.ID,
+					markErr = s.updateSaving(dbCtx, j.ID,
 						"error = ?, message = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ?",
 						"导出训练结果失败："+core.RedactSecrets(err.Error()), "导出阶段连接中断，正在确认远端进程停止", pendingExportFailPrefix+lease.token)
 				}
 				cancelDB()
+				if markErr != nil && !errors.Is(markErr, ErrConflict) {
+					slog.Error("导出阶段未确认停止且写入待确认令牌失败，保留原租约令牌禁止释放为 released", "job", j.ID, "error", markErr)
+					return true
+				}
 				slog.Warn("导出阶段失败且未确认远端进程停止，保留节点占用待巡检回收", "job", j.ID, "error", core.RedactSecrets(err.Error()))
-				return
+				return false
 			}
 		}
 		s.failUnlessShuttingDown(ctx, j.ID, "导出训练结果失败："+err.Error())
@@ -266,6 +303,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 		if leaseErr := s.renewLease(ctx, j.ID, StatusSaving); leaseErr != nil {
 			return
 		}
+		// 权重已完整下载到本机并即将原子发布登记，后续不再依赖显卡；置本地收尾护栏防止同机停机巡检或取消拆裂状态。
+		s.setFinalizingArchive(j.ID, true)
+		defer s.setFinalizingArchive(j.ID, false)
 		newDirectory, err := publishArchive(stage, vdir, registered)
 		if err != nil {
 			cleanupStage()
@@ -277,9 +317,11 @@ func (s *Service) save(ctx context.Context, j Job) {
 			finish, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer done()
 			if leaseErr := s.renewLease(finish, j.ID, StatusSaving); leaseErr != nil {
-				if newDirectory != nil && !errors.Is(leaseErr, ErrConflict) {
+				if newDirectory != nil {
 					cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					_ = s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory)
+					if !errors.Is(leaseErr, ErrConflict) || s.shouldDiscardAfterLeaseConflict(cleanCtx, j.ID) {
+						_ = s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory)
+					}
 					cleanCancel()
 				}
 				return
@@ -289,9 +331,7 @@ func (s *Service) save(ctx context.Context, j Job) {
 					// 使用独立短超时上下文而非已可能耗尽的 finish，确保停机取消或登记超时后可靠清理 4~8 GiB 未登记目录。
 					cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					leaseErr := s.renewLease(cleanCtx, j.ID, StatusSaving)
-					if leaseErr == nil {
-						err = errors.Join(err, s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory))
-					} else if !errors.Is(leaseErr, ErrConflict) {
+					if leaseErr == nil || !errors.Is(leaseErr, ErrConflict) || s.shouldDiscardAfterLeaseConflict(cleanCtx, j.ID) {
 						err = errors.Join(err, s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory))
 					}
 					cleanCancel()
@@ -306,7 +346,29 @@ func (s *Service) save(ctx context.Context, j Job) {
 			}
 		}
 	}
-	_ = s.finishArchive(ctx, j, spec, drivePath, loraBytes, notes)
+	if finishErr := s.finishArchive(ctx, j, spec, drivePath, loraBytes, notes); errors.Is(finishErr, ErrConflict) && j.SaveServer && strings.TrimSpace(j.VoiceID) != "" {
+		checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		latest, readErr := s.Get(checkCtx, j.ID)
+		checkCancel()
+		if readErr == nil && (latest.Status == StatusFailed || latest.Status == StatusCancelled) {
+			slog.Warn("音色已登记入库但训练任务被并发终结，存在音色与任务状态分裂风险，请核对音色库与任务记录",
+				"job", j.ID, "voice_id", j.VoiceID, "status", latest.Status, "drive_path", drivePath)
+		}
+	}
+	return false
+}
+
+// shouldDiscardAfterLeaseConflict 在 publishArchive 后 renewLease 报租约冲突时复查任务最新状态：
+// 仅当任务已进入 failed/cancelled 终态（或记录已删除）而非被他实例接管继续 saving/done 时，才清理本次未登记的新目录。
+func (s *Service) shouldDiscardAfterLeaseConflict(ctx context.Context, id string) bool {
+	latest, err := s.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return latest.Status == StatusFailed || latest.Status == StatusCancelled
 }
 
 func (s *Service) resumeSavedArchive(ctx context.Context, j Job, spec ModelSpec, size int64) {

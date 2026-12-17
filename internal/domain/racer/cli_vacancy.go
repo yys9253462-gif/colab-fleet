@@ -144,8 +144,21 @@ func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, 
 	return owner, ""
 }
 
+// vacancyPrepareIdentityError 将运行期准备阶段收到的 CLI 身份不匹配错误转为专属换绑隔离错误，
+// 并按账号级换绑告警限频向显卡池事件总线广播未定位计费实例风险提示。
+func vacancyPrepareIdentityError(ctx context.Context, c *continuousRun, id string, err error) error {
+	if !errors.Is(err, colab.ErrCLIIdentityMismatch) {
+		return nil
+	}
+	if c != nil && c.svc != nil && c.dueAlert("owner:"+id) {
+		c.svc.warnVacancyOwner(ctx, id)
+	}
+	return errVacancyChangedOwner
+}
+
 func (a candidateAccount) vacantSnapshot(b *ReviewSnapshot) bool {
-	if b == nil || b.Kind != "cli" || b.Owner != a.vacancyOwner || len(b.Endpoints) != 0 || b.Rate != 0 {
+	if b == nil || b.Kind != "cli" || a.vacancyOwner == "" || b.Owner != a.vacancyOwner ||
+		b.Uncertain || len(b.Owned) != 0 || len(b.Endpoints) != 0 || b.Rate != 0 {
 		return false
 	}
 	for _, row := range a.vacancyRows {

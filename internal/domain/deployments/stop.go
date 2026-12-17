@@ -67,26 +67,61 @@ func stopBatch(ctx context.Context, tx *sql.Tx, batch []StopTarget) ([]string, e
 	return ids, rows.Err()
 }
 
-// DisableEndedKeysInTx 只接收本次已下线或失败的部署编号。密钥可能被其他节点或模式下的活跃部署继承。
+// UpgradedKeyConditionSQL 识别已被管理员放宽升级为全模型、多模型或含 MCP/通配权限的密钥，
+// 这类密钥可能同时服务其他模型或外部智能体客户端，原部署结束或固定密钥合并时不得自动停用。
+const UpgradedKeyConditionSQL = `(
+	REPLACE(TRIM(COALESCE(gateway_keys.allowed_models_json,'')),' ','') IN ('','[]')
+	OR REPLACE(COALESCE(gateway_keys.allowed_models_json,''),' ','') LIKE '%","%'
+	OR REPLACE(COALESCE(gateway_keys.scopes_json,''),' ','') LIKE '%"mcp"%'
+	OR REPLACE(COALESCE(gateway_keys.scopes_json,''),' ','') LIKE '%"mcp_read"%'
+	OR REPLACE(COALESCE(gateway_keys.scopes_json,''),' ','') LIKE '%"*"%'
+)`
+
+// SingleModelAllowedNormalized 返回单模型白名单 JSON 去空白转小写后的规范串，
+// 与 SQL 侧 LOWER(REPLACE(TRIM(COALESCE(gateway_keys.allowed_models_json,”)),' ',”)) 保持同源口径。
+func SingleModelAllowedNormalized(model string) string {
+	return strings.ToLower(`["` + strings.ReplaceAll(strings.TrimSpace(model), " ", "") + `"]`)
+}
+
+// UpgradedOrReboundKeyConditionSQL 在 UpgradedKeyConditionSQL 基础上额外识别白名单已不再仅授权当前模型的密钥，
+// 调用方须在条件位置绑定一个由 SingleModelAllowedNormalized 生成的规范字符串参数。
+const UpgradedOrReboundKeyConditionSQL = `(` + UpgradedKeyConditionSQL + `
+	OR LOWER(REPLACE(TRIM(COALESCE(gateway_keys.allowed_models_json,'')),' ','')) <> ?
+)`
+
+// DisableEndedKeysInTx 只接收本次已下线或失败的部署编号。密钥可能被其他节点或模式下的活跃部署继承，
+// 也可能已被管理员放宽为全模型、多模型白名单、改绑他模型或追加 MCP 权限而脱离单模型专属回收范围。
 func DisableEndedKeysInTx(ctx context.Context, tx *sql.Tx, ids ...string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
-	}
-	_, err := tx.ExecContext(ctx, `
+	for batch := range slices.Chunk(ids, 128) {
+		args := make([]any, 0, len(batch)*2)
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		inList := placeholders(len(batch))
+		_, err := tx.ExecContext(ctx, `
 UPDATE gateway_keys SET enabled=0
-WHERE enabled=1 AND fixed_model='' AND id IN (
+WHERE enabled=1 AND fixed_model='' AND NOT `+UpgradedKeyConditionSQL+`
+AND id IN (
 	SELECT api_key_id FROM recipe_deployments
-	WHERE id IN (`+placeholders(len(ids))+`) AND status IN ('stopped','failed') AND api_key_id<>''
+	WHERE id IN (`+inList+`) AND status IN ('stopped','failed') AND api_key_id<>''
 ) AND NOT EXISTS (
 	SELECT 1 FROM recipe_deployments d
 	WHERE d.api_key_id=gateway_keys.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+) AND NOT EXISTS (
+	SELECT 1 FROM recipe_deployments d
+	WHERE d.id IN (`+inList+`) AND d.api_key_id=gateway_keys.id
+	  AND d.status IN ('stopped','failed') AND TRIM(COALESCE(d.model_name,''))<>''
+	  AND LOWER(REPLACE(TRIM(COALESCE(gateway_keys.allowed_models_json,'')),' ','')) <> LOWER('["' || REPLACE(TRIM(d.model_name),' ','') || '"]')
 )`, args...)
-	if err != nil {
-		return fmt.Errorf("停用部署专属网关密钥失败: %w", err)
+		if err != nil {
+			return fmt.Errorf("停用部署专属网关密钥失败: %w", err)
+		}
 	}
 	return nil
 }

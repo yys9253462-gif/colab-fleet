@@ -1,6 +1,7 @@
 package colab
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,22 +94,26 @@ func (c *Client) fetchSubscription(ctx context.Context, base, accessToken string
 		Error struct{ Details []struct{ Reason string } }
 	}
 	err = json.Unmarshal(raw, &body)
+	if err != nil || !isJSONObject(raw) {
+		return
+	}
 	switch resp.StatusCode {
 	case http.StatusOK:
-		if err == nil {
-			info.subscription(body.Tier)
-		}
+		info.subscription(body.Tier)
 	case http.StatusUnauthorized, http.StatusForbidden:
 		info.SubscriptionStatus = "permission_denied"
-		if err == nil {
-			for _, item := range body.Error.Details {
-				if item.Reason == "SERVICE_DISABLED" {
-					info.SubscriptionStatus = "api_disabled"
-					break
-				}
+		for _, item := range body.Error.Details {
+			if item.Reason == "SERVICE_DISABLED" {
+				info.SubscriptionStatus = "api_disabled"
+				break
 			}
 		}
 	}
+}
+
+func isJSONObject(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && trimmed[0] == '{'
 }
 
 var acceleratorCode = regexp.MustCompile(`^[A-Z]{1,3}[0-9]{1,4}[A-Z]?[0-9]{0,2}$`)

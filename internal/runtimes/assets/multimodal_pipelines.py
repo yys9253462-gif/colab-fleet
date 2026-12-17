@@ -344,7 +344,7 @@ class _AudReq(BaseModel):
     model: str = MODEL_ID
     input: str = Field(..., min_length=1, max_length=8000)
     voice: str = Field(default="default", max_length=2000)
-    response_format: str = "wav"
+    response_format: Optional[str] = "wav"
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
     steps: Optional[int] = Field(default=None, ge=1, le=200)
     num_inference_steps: Optional[int] = Field(default=None, ge=1, le=200)

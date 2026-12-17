@@ -394,6 +394,31 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 		res.disableParallel = true
 	}
 
+	// 解析克劳德顶层 thinking 思考开关并映射为 chat_template_kwargs，兼容热调 OverrideClient 优先级与强制工具调用防冲突。
+	if rawThinking, ok := in["thinking"].(map[string]any); ok && rawThinking != nil {
+		thinkingType := strings.ToLower(strings.TrimSpace(anthropicStringField(rawThinking, "type")))
+		switch thinkingType {
+		case "disabled":
+			ctk, _ := out["chat_template_kwargs"].(map[string]any)
+			if ctk == nil {
+				ctk = map[string]any{}
+			}
+			ctk["enable_thinking"] = false
+			ctk["reasoning_effort"] = disabledReasoningEffortForModel(asString(out["model"]))
+			out["chat_template_kwargs"] = ctk
+		case "enabled":
+			if !hasForcedToolChoice(out) {
+				ctk, _ := out["chat_template_kwargs"].(map[string]any)
+				if ctk == nil {
+					ctk = map[string]any{}
+				}
+				ctk["enable_thinking"] = true
+				ctk["reasoning_effort"] = "high"
+				out["chat_template_kwargs"] = ctk
+			}
+		}
+	}
+
 	res.payload = out
 	return res, nil
 }
@@ -688,10 +713,10 @@ func parseStrictAnthropicToolInputObject(raw any) (map[string]any, bool) {
 		if cur == "" || cur == "null" {
 			return nil, false
 		}
-		// 最多解包两层以兼容双编码 JSON 对象字符串，但要求最终必须严格解析为完整对象。
+		// 最多解包两层以兼容双编码 JSON 对象字符串，但要求最终必须严格解析为完整对象并保留大整数精度。
 		for range 2 {
 			var decoded any
-			if err := json.Unmarshal([]byte(cur), &decoded); err != nil {
+			if err := decodeJSONUseNumber(cur, &decoded); err != nil {
 				return nil, false
 			}
 			switch val := decoded.(type) {
@@ -732,10 +757,10 @@ func normalizeAnthropicToolInputObject(raw any) map[string]any {
 		if cur == "" || cur == "null" {
 			return map[string]any{}
 		}
-		// 最多解包两层以兼容开源模型常见的双编码 JSON 对象字符串（如 "\"{\\\"a\\\":1}\""）。
+		// 最多解包两层以兼容开源模型常见的双编码 JSON 对象字符串（如 "\"{\\\"a\\\":1}\""），同时保留大整数精度。
 		for range 2 {
 			var decoded any
-			if err := json.Unmarshal([]byte(cur), &decoded); err != nil {
+			if err := decodeJSONUseNumber(cur, &decoded); err != nil {
 				break
 			}
 			switch val := decoded.(type) {
@@ -1207,11 +1232,20 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 		}
 		name := strings.TrimSpace(anthropicStringField(fn, "name"))
 		if name == "" {
+			if isLengthTruncated {
+				hasTruncatedTool = true
+			}
 			return
 		}
-		// 若本次请求声明了工具白名单，过滤掉上游幻觉或截断产生的未声明幽灵工具。
+		// 若本次请求声明了工具白名单，过滤掉上游幻觉或截断产生的未声明幽灵工具；
+		// 若处于 length 长度截断且参数为空/未闭合（典型如后续工具在函数名阶段截断为半截前缀），同步置截断标记保留 max_tokens。
 		if len(meta.allowedToolNames) > 0 {
 			if _, allowed := meta.allowedToolNames[name]; !allowed {
+				if isLengthTruncated {
+					if _, validObj := parseStrictAnthropicToolInputObject(fn["arguments"]); !validObj {
+						hasTruncatedTool = true
+					}
+				}
 				return
 			}
 		}
@@ -1258,6 +1292,23 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 		}
 	} else if legacyFn, ok := msg["function_call"].(map[string]any); ok {
 		appendToolCall("", legacyFn)
+	} else if !meta.forbidAllTools && len(meta.allowedToolNames) > 0 {
+		// 上游未返回结构化工具调用时，复用同源 <tool_call> 标签兜底提取器扫描正文及空正文时的思考尾部。
+		remText, calls := extractToolCallTagsFromText(text, meta.allowedToolNames, meta.toolSchemas)
+		if len(calls) > 0 {
+			text = remText
+			for _, c := range calls {
+				appendToolCall("", map[string]any{"name": c.name, "arguments": c.args})
+			}
+		} else if strings.TrimSpace(text) == "" && thinking != "" {
+			remThinking, rCalls := extractToolCallTagsFromText(thinking, meta.allowedToolNames, meta.toolSchemas)
+			if len(rCalls) > 0 {
+				thinking = remThinking
+				for _, c := range rCalls {
+					appendToolCall("", map[string]any{"name": c.name, "arguments": c.args})
+				}
+			}
+		}
 	}
 
 	hasExecutableToolUse := len(toolUses) > 0 && !(isLengthTruncated && hasTruncatedTool)

@@ -120,19 +120,51 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		sort.Strings(req.AccountIDs)
 	}
 
-	// 将持卡原生 CLI 的外部 ReviewAllocation 空置预检严格移至 startMu 锁外执行，
-	// 防止最长 25s×N 的云端网络探测阻塞无关账号的 StartTask 与 resumeTask。
+	// 锁外纯本地只读快速拦截：在拉起持卡原生 CLI 外部空置联网预检及争抢 startMu 前，
+	// 提前拦下必返 409 的并发上限满载、3 秒防双击与在途账号/全池冲突，锁内与事务内仍保留完整原子复核。
 	preMode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("读取抢卡运行模式失败: %w", err)
 	}
-	if req.ExpectedMode != "" && req.ExpectedMode != string(preMode) {
+	preModeStr := string(preMode)
+	if req.ExpectedMode != "" && req.ExpectedMode != preModeStr {
 		return RacerTaskOut{}, racerModeConflict()
 	}
-	vacancy := s.cliVacancyCheck(string(preMode), req, nil)
+	preRunningSets, err := s.runningAccountSets(ctx, preModeStr)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("检查运行中抢卡任务失败: %w", err)
+	}
+	if len(preRunningSets) >= maxConcurrentRacerTasks {
+		return RacerTaskOut{}, fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请等待旧任务停止并完成核对后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
+	}
+	if !req.ExecuteSync && !retried {
+		preFP := buildRacerStartFingerprint(preModeStr, req, normRegions, includeDirectFlag)
+		if err := s.checkRecentStartConflict(preModeStr, preFP, reqAccSet, time.Now(), false); err != nil {
+			return RacerTaskOut{}, err
+		}
+	}
+	if len(preRunningSets) > 0 {
+		var prePublicOnly map[string]bool
+		if needsPublicOnlyCheck(preRunningSets, reqAccSet) {
+			prePublicOnly, err = s.loadPublicOnlyAccounts(ctx, s.store.Reader(), preModeStr)
+			if err != nil {
+				return RacerTaskOut{}, fmt.Errorf("检查公开授权账号失败: %w", err)
+			}
+		}
+		if conflictAcc, conflict := findRunningAccountConflict(preRunningSets, reqAccSet, prePublicOnly); conflict {
+			if conflictAcc != "" {
+				return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict, conflictAcc)
+			}
+			return RacerTaskOut{}, fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict)
+		}
+	}
+
+	// 将持卡原生 CLI 的外部 ReviewAllocation 空置预检严格移至 startMu 锁外执行，
+	// 防止最长 25s×N 的云端网络探测阻塞无关账号的 StartTask 与 resumeTask。
+	vacancy := s.cliVacancyCheck(preModeStr, req, nil)
 	if vacancy != nil {
 		preCooldownSkips := 0
-		if _, _, preErr := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), string(preMode), req, &preCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy); preErr != nil {
+		if _, _, preErr := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), preModeStr, req, &preCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy); preErr != nil {
 			return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", preErr)
 		}
 		// 外部网络探测已在锁外完成；后续入锁与入事务仅凭 vacancy.verified / vacancy.failed 做零网络一致性复核。
@@ -174,40 +206,13 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	fp := ""
 	if !req.ExecuteSync {
 		fp = buildRacerStartFingerprint(activeMode, req, normRegions, includeDirectFlag)
-		s.mu.Lock()
-		if s.recentStarts == nil {
-			s.recentStarts = make(map[string]time.Time)
-		}
-		for k, ts := range s.recentStarts {
-			if now.Sub(ts) > racerDuplicateStartWindow*2 {
-				delete(s.recentStarts, k)
-			}
-		}
 		if !retried {
-			if prevAt, ok := s.recentStarts[fp]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
-				s.mu.Unlock()
-				return RacerTaskOut{}, fmt.Errorf("%w: 检测到重复提交，请勿短时间内连续双击启动相同抢卡任务", ErrTaskConflict)
+			if err := s.checkRecentStartConflict(activeMode, fp, reqAccSet, now, true); err != nil {
+				return RacerTaskOut{}, err
 			}
+		} else {
+			s.pruneRecentStarts(now)
 		}
-		// 对显式指定账号的异步抢卡，检查是否同账号正处于短窗并发提交期（防不同任务名并发轰炸同一账号）。
-		if len(reqAccSet) > 0 && !retried {
-			if s.recentAccountStarts == nil {
-				s.recentAccountStarts = make(map[string]time.Time)
-			}
-			for k, ts := range s.recentAccountStarts {
-				if now.Sub(ts) > racerDuplicateStartWindow*2 {
-					delete(s.recentAccountStarts, k)
-				}
-			}
-			for accID := range reqAccSet {
-				if prevAt, ok := s.recentAccountStarts[activeMode+"|"+accID]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
-					s.mu.Unlock()
-					return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 正在处理并发抢卡请求，请勿短时间内重复触发", ErrTaskConflict, accID)
-				}
-			}
-		}
-		s.mu.Unlock()
-
 	}
 
 	// 先检查在途任务，再查其可能刚入池的赢家。任务结束与赢家节点入库在同一事务中提交。
@@ -526,6 +531,91 @@ func (s *Service) runningAccountSetsWithReader(ctx context.Context, reader taskH
 		sets = append(sets, normalizeAccountIDSet(existing))
 	}
 	return sets, rows.Err()
+}
+
+func (s *Service) checkRecentStartConflict(mode, fp string, reqAccSet map[string]struct{}, now time.Time, prune bool) error {
+	if prune {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.recentStarts == nil {
+			s.recentStarts = make(map[string]time.Time)
+		}
+		for k, ts := range s.recentStarts {
+			if now.Sub(ts) > racerDuplicateStartWindow*2 {
+				delete(s.recentStarts, k)
+			}
+		}
+		if len(reqAccSet) > 0 {
+			if s.recentAccountStarts == nil {
+				s.recentAccountStarts = make(map[string]time.Time)
+			}
+			for k, ts := range s.recentAccountStarts {
+				if now.Sub(ts) > racerDuplicateStartWindow*2 {
+					delete(s.recentAccountStarts, k)
+				}
+			}
+		}
+	} else {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
+	if prevAt, ok := s.recentStarts[fp]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
+		return fmt.Errorf("%w: 检测到重复提交，请勿短时间内连续双击启动相同抢卡任务", ErrTaskConflict)
+	}
+	if len(reqAccSet) > 0 {
+		for accID := range reqAccSet {
+			if prevAt, ok := s.recentAccountStarts[mode+"|"+accID]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
+				return fmt.Errorf("%w: 账号 %s 正在处理并发抢卡请求，请勿短时间内重复触发", ErrTaskConflict, accID)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) pruneRecentStarts(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, ts := range s.recentStarts {
+		if now.Sub(ts) > racerDuplicateStartWindow*2 {
+			delete(s.recentStarts, k)
+		}
+	}
+	for k, ts := range s.recentAccountStarts {
+		if now.Sub(ts) > racerDuplicateStartWindow*2 {
+			delete(s.recentAccountStarts, k)
+		}
+	}
+}
+
+func needsPublicOnlyCheck(running []map[string]struct{}, requested map[string]struct{}) bool {
+	if len(requested) == 0 {
+		return true
+	}
+	for _, active := range running {
+		if len(active) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) loadPublicOnlyAccounts(ctx context.Context, reader taskHistoryReader, mode string) (map[string]bool, error) {
+	rows, err := reader.QueryContext(ctx, `SELECT account_id FROM google_account_bindings WHERE mode = ?`, mode)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if clean := strings.TrimSpace(id); clean != "" {
+			out[clean] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 func findRunningAccountConflict(running []map[string]struct{}, requested map[string]struct{}, publicOnly map[string]bool) (string, bool) {

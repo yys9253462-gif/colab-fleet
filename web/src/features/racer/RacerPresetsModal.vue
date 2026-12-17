@@ -1,12 +1,13 @@
 <script setup lang="ts">
 // 保存当前抢卡参数为可复用策略预设弹窗（严格对齐 CreatePresetRequest 契约）
-import { reactive, watch } from "vue";
+import { computed, reactive, watch } from "vue";
 import { useMutation } from "@tanstack/vue-query";
 import { ArrowRight, BookmarkPlus, CircleAlert, LoaderCircle, UsersRound } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { filterAcceptableGpuTiers } from "./useRacerDraft";
 
 type CreatePresetRequest = components["schemas"]["CreatePresetRequest"];
 type PresetOut = components["schemas"]["PresetOut"];
@@ -40,11 +41,20 @@ watch(
   }
 );
 
+const vramTierMismatch = computed(() => {
+  const minGb = Number(props.minVramGb) || 0;
+  return minGb > 0 && props.gpuTiers.length > 0 && filterAcceptableGpuTiers(props.gpuTiers, minGb).length === 0;
+});
+
 const saveMutation = useMutation({
   mutationFn: async () => {
     const cleanName = form.name.trim();
     if (!cleanName) throw new Error("请填写策略预设名称");
     if (props.gpuTiers.length === 0) throw new Error("请至少勾选一个优先显卡档位");
+    const minGb = Number(props.minVramGb) || 0;
+    if (minGb > 0 && filterAcceptableGpuTiers(props.gpuTiers, minGb).length === 0) {
+      throw new Error(`最低显存 ${minGb} GB 超出所选档位的最大标称显存，请调低最低显存或选择更大显存档位后再保存预设`);
+    }
     if (props.accountIds?.length === 0) throw new Error("请先选择空闲账号或恢复全池");
     if (props.pollIntervalSeconds > 600 || props.maxRounds > 10000) {
       throw new Error("保存预设时轮间间隔最多 600 秒，最多 10000 轮。请调低参数或直接启动任务。");
@@ -127,13 +137,16 @@ const saveMutation = useMutation({
       <p v-if="accountIds?.length === 0" role="status" class="preset-warning">
         <CircleAlert aria-hidden="true" class="h-4 w-4 shrink-0" />指定范围内没有空闲账号，请返回重新选择。
       </p>
+      <p v-else-if="vramTierMismatch" role="alert" class="preset-warning">
+        <CircleAlert aria-hidden="true" class="h-4 w-4 shrink-0" />所选显卡档位均低于最低显存要求（{{ minVramGb }} GB），请先返回调整后再保存预设。
+      </p>
     </form>
 
     <template #footer>
       <button :disabled="saveMutation.isPending.value" type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:flex-1" @click="emit('update:open', false)">
         取消
       </button>
-      <button type="submit" form="preset-form" :disabled="saveMutation.isPending.value || accountIds?.length === 0"
+      <button type="submit" form="preset-form" :disabled="saveMutation.isPending.value || accountIds?.length === 0 || vramTierMismatch"
         :aria-busy="saveMutation.isPending.value" class="nexus-btn-primary max-sm:min-h-11 max-sm:flex-[2]">
         <LoaderCircle v-if="saveMutation.isPending.value" class="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
         <BookmarkPlus v-else class="h-4 w-4" aria-hidden="true" />

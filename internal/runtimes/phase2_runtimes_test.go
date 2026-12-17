@@ -112,11 +112,8 @@ func TestPhase2MultimodalVideoEnvDefaultsAndInferenceMode(t *testing.T) {
 		}
 	}
 
-	// 使用本机 python 真实运行 AST 提取的 _align_multiple/_parse_optional_wh/_resolve_video_wh，验证 6 大视频分支默认画幅与显式环境变量对齐规则
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("本机未找到 python，跳过运行时辅助函数校验")
-	}
+	// 使用本机 python3/python 真实运行 AST 提取的 _align_multiple/_parse_optional_wh/_resolve_video_wh，验证 6 大视频分支默认画幅与显式环境变量对齐规则
+	py := requirePythonForTest(t)
 	pyCheck := `
 import ast, sys
 from typing import Optional, Tuple
@@ -190,10 +187,7 @@ func TestPhase3KokoroVenvExportNoUvTorchReinstallAndSystemExitCapture(t *testing
 
 	// 2. 验证 multimodal_pipelines.py 与 multimodal_server.py 捕获 SystemExit(2) 写入 _LOAD_ERROR 并触发非零退出（同时不拦截 KeyboardInterrupt）
 	src := MultimodalServerSource()
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("本机未找到 python，跳过 SystemExit 捕获真实运行校验")
-	}
+	py := requirePythonForTest(t)
 	pyCompileCmd := exec.Command(py, "-X", "utf8", "-c", "import ast, sys; compile(ast.parse(sys.stdin.read()), 'multimodal_server.py', 'exec'); print('PY_COMPILE_OK')")
 	pyCompileCmd.Stdin = strings.NewReader(src)
 	if out, cErr := pyCompileCmd.CombinedOutput(); cErr != nil || !strings.Contains(string(out), "PY_COMPILE_OK") {

@@ -49,6 +49,10 @@ import {
 type RecipeOut = components["schemas"]["RecipeOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
+// 跨组契约兼容类型：后端 VRAMNodeCapacity 补充返回实时 lock_holder（契约文件由集成阶段统一生成）
+type VRAMNodeCapacityWithLock = components["schemas"]["VRAMNodeCapacity"] & {
+  lock_holder?: string | null;
+};
 
 interface ExtractedParam {
   key: string;
@@ -63,15 +67,17 @@ const props = withDefaults(
     open: boolean;
     recipe: RecipeOut | null;
     nodes: PoolNodeOut[];
+    nodesUpdatedAt?: number;
     activeDeployments: RecipeDeploymentOut[];
     preferredNodeId?: string;
   }>(),
-  { preferredNodeId: "" }
+  { nodesUpdatedAt: 0, preferredNodeId: "" }
 );
 
 const emit = defineEmits<{
   (e: "update:open", value: boolean): void;
   (e: "deployed", dep: RecipeDeploymentOut, replaced: string[]): void;
+  (e: "refresh-nodes"): void;
 }>();
 
 const router = useRouter();
@@ -155,12 +161,55 @@ const estimateRequest = computed(() => {
     include_node_capacity: true
   };
 });
-const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
+const { result: estimate, updatedAt: estimateUpdatedAt, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
 function budgetFor(node?: PoolNodeOut | null) {
   return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization);
 }
 const dynamicVramGb = computed(() => budgetFor(chosenNode.value).required);
-const capacityById = computed(() => new Map((estimate.value?.node_capacities ?? []).map(c => [c.node_id, c])));
+const capacityById = computed(
+  () => new Map(((estimate.value?.node_capacities ?? []) as VRAMNodeCapacityWithLock[]).map(c => [c.node_id, c]))
+);
+
+// 比较节点列表与显存矩阵快照的新旧：仅当矩阵响应不早于节点列表时才用其独占持有人覆盖，避免旧矩阵盖掉较新解锁或加锁
+let snapshotClock = 0;
+const nodesSnapshotSeq = ref(++snapshotClock);
+const estimateSnapshotSeq = ref(estimate.value ? ++snapshotClock : 0);
+watch(
+  () => [props.nodes, props.nodes.map((n) => `${n.id}:${(n.lock_holder || "").trim()}`).join("|")] as const,
+  () => {
+    nodesSnapshotSeq.value = ++snapshotClock;
+  },
+  { flush: "sync" }
+);
+watch(
+  estimate,
+  (val) => {
+    if (val) estimateSnapshotSeq.value = ++snapshotClock;
+  },
+  { flush: "sync" }
+);
+const matrixLockIsFresh = computed(() => {
+  if (!estimate.value) return false;
+  const matTs = estimateUpdatedAt?.value ?? 0;
+  const nodesTs = props.nodesUpdatedAt ?? 0;
+  if (matTs > 0 && nodesTs > 0 && matTs !== nodesTs) {
+    return matTs > nodesTs;
+  }
+  return estimateSnapshotSeq.value >= nodesSnapshotSeq.value;
+});
+
+// 将显存矩阵快照里的实时独占持有人合入节点视图，防止模型广场缓存过期导致误判为空闲
+function mergeCapacityLock(node: PoolNodeOut): PoolNodeOut {
+  if (!matrixLockIsFresh.value) return node;
+  const cap = capacityById.value.get(node.id);
+  if (cap && Object.prototype.hasOwnProperty.call(cap, "lock_holder")) {
+    const liveHolder = (cap.lock_holder || "").trim();
+    if (liveHolder !== (node.lock_holder?.trim() || "")) {
+      return { ...node, lock_holder: liveHolder };
+    }
+  }
+  return node;
+}
 
 function fitsWithExisting(nodeId: string): boolean {
   const cap = capacityById.value.get(nodeId);
@@ -175,6 +224,7 @@ function needsOccupancyCheck(node: PoolNodeOut) {
 }
 
 const onlineNodes = computed(() => props.nodes.filter(n => n.status === "running" || n.status === "warm")
+  .map(mergeCapacityLock)
   .sort((a, b) => {
     const locked = Number(isExclusivelyLocked(a)) - Number(isExclusivelyLocked(b));
     if (locked) return locked;
@@ -244,7 +294,8 @@ const vramStatus = computed(() => {
 });
 
 const blockedByVram = computed(() => Boolean(hardwareBlocked.value) || vramStatus.value?.level === "blocked" && !forceOverride.value);
-// 手动选择被独占认领的显卡时，后端按显式指定放行，需管理员确认会与独占作业争抢显存。
+// 手动选择被独占认领的显卡时，后端按显式指定复核，需管理员确认会与独占作业争抢显存。
+const chosenNodeLockHolder = computed(() => chosenNode.value?.lock_holder?.trim() || "");
 const chosenNodeLocked = computed(() => isExclusivelyLocked(chosenNode.value));
 const needsLockedConfirm = computed(() => chosenNodeLocked.value && !confirmLockedNode.value);
 const needsReplaceConfirm = computed(
@@ -279,17 +330,60 @@ function chooseNode(id: string) {
   selectedNodeId.value = id;
 }
 
+// 切换节点或同卡独占持有人发生变更时自动重置二次确认，防止旧确认穿透到新独占作业
+watch([selectedNodeId, chosenNodeLockHolder], () => {
+  confirmLockedNode.value = false;
+});
+
 watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
-  if (!props.open || deployResult.value || chosenNode.value) return;
+  if (!props.open || deployResult.value) return;
+  if (chosenNode.value) {
+    // 自动预选中的显卡在快照刷新后变为独占锁定时，自动改选其他未锁定卡或清空，避免盲传被锁节点编号；
+    // 若撤离前存在未消费的提交错误（如 409 独占冲突），先转为吐司提醒，避免节点切换后静默清空报错。
+    if (!hasExplicitTarget && isExclusivelyLocked(chosenNode.value)) {
+      const nextId = budget
+        ? (idleFitNode.value || pickDefaultDeployNode(nodes, n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || ""
+        : "";
+      if (nextId !== selectedNodeId.value) {
+        const pendingError = deployError.value.trim();
+        if (pendingError) {
+          if (nextId) {
+            ui.notify("info", "原预选显卡已被独占，已自动切换至其他空闲显卡", pendingError);
+          } else {
+            ui.notify("error", "原预选显卡已被独占，请重新选择可用显卡", pendingError);
+          }
+        }
+        selectedNodeId.value = nextId;
+      }
+    }
+    return;
+  }
   if (hasExplicitTarget) {
     const id = selectedNodeId.value;
     if (id && (props.nodes.length || previousNodes.some(n => n.id === id) || (budget && !capacityById.value.has(id)))) {
+      const pendingError = deployError.value.trim();
+      if (pendingError) {
+        ui.notify("error", "原所选显卡已离线，请重新选择可用显卡", pendingError);
+      }
       selectedNodeId.value = "";
       mustReselectNode.value = true;
     }
     return;
   }
-  if (budget) selectedNodeId.value = (idleFitNode.value || pickDefaultDeployNode(nodes, n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || "";
+  if (budget) {
+    const nextId = (idleFitNode.value || pickDefaultDeployNode(nodes, n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || "";
+    if (selectedNodeId.value && nextId !== selectedNodeId.value) {
+      const pendingError = deployError.value.trim();
+      if (pendingError) {
+        if (nextId) {
+          ui.notify("info", "原预选显卡状态已变更，已自动切换至其他空闲显卡", pendingError);
+        } else {
+          ui.notify("error", "原预选显卡已离线，请重新选择可用显卡", pendingError);
+        }
+      }
+    }
+    selectedNodeId.value = nextId;
+  }
 });
 
 watch(
@@ -399,6 +493,7 @@ async function handleSubmit(): Promise<void> {
         params: { ...formParams },
         expected_binding: fixedState.value,
         ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
+        ...(chosenNodeLocked.value && confirmLockedNode.value ? { confirm_locked_node: true } : {}),
         force_override: forceOverride.value,
         replace_existing: shouldReplace
       }
@@ -411,6 +506,9 @@ async function handleSubmit(): Promise<void> {
     if (err instanceof ApiError && err.status === 409) {
       fixedRetry.value++;
       confirmReplaceBusy.value = false;
+      confirmLockedNode.value = false;
+      retry();
+      emit("refresh-nodes");
     }
     if (submittedNode.id === chosenNode.value?.id) {
       deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
@@ -426,6 +524,7 @@ function handleRetryDeploy(): void {
   deployResult.value = null;
   deployError.value = "";
   confirmReplaceBusy.value = false;
+  confirmLockedNode.value = false;
   forceOverride.value = false;
   strategyInitializedNodeId = "";
   ui.notify("info", "已返回部署向导，可降低量化档位、勾选替换模式或更换更大显卡后重试");
@@ -665,7 +764,7 @@ function goRacer(): void {
         </label>
         <label v-if="chosenNodeLocked" class="flex cursor-pointer items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
           <input v-model="confirmLockedNode" type="checkbox" class="h-4 w-4 accent-amber-600" />
-          <span>该显卡正被智能体或自动化作业独占使用，我确认仍要部署（可能与其争抢显存）</span>
+          <span>该显卡正被「{{ chosenNodeLockHolder }}」独占使用，我确认仍要部署（可能与其争抢显存）</span>
         </label>
 
         <!-- 承载节点来源与磁盘预算提示条（自有主机取消 195 GB 云盘红线误判与计费焦虑） -->

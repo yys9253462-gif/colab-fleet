@@ -118,7 +118,7 @@ func (s *Service) syncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 					Skipped:   cooling,
 					CUBalance: &bal,
 					Status:    row.status,
-					Error:     colab.RedactSecrets(syncErr.Error()),
+					Error:     formatAccountSyncError(syncErr),
 				}
 				return
 			}
@@ -175,16 +175,201 @@ func (s *Service) ListActiveColabAccountIDsForReconcile(ctx context.Context) ([]
 	return ids, err
 }
 
+// isRealCloudEndpointForReconcile 与 pool.isRealCloudEndpoint 同口径：仅接受可用于云端精确比对的真实 ASCII 端点标识。
+func isRealCloudEndpointForReconcile(ep string) bool {
+	ep = strings.TrimSpace(ep)
+	if len(ep) == 0 || len(ep) > 201 {
+		return false
+	}
+	first := ep[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')) {
+		return false
+	}
+	for i := 1; i < len(ep); i++ {
+		c := ep[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// pendingUnlocatedWinnerAccounts 收集近 7 天内存在未核销实机未定位胜卡告警（racer.winner_unlocated）且可由同步闭环的账号编号：
+// 对齐 pool.WinnerNoticesForSync 核销边界，排除空邮箱账号、旧邮箱归属与换绑前无主旧告警；
+// 对无真实云端端点的标签型/空端点告警，仅在账号尚无晚于告警创建时刻的成功同步记录时安排一次兜底核对，避免空闲账号连续 7 天盲同步。
+func (s *Service) pendingUnlocatedWinnerAccounts(ctx context.Context, now time.Time) (map[string]bool, error) {
+	cutoff := now.UTC().Add(-7 * 24 * time.Hour)
+	// 额外预留一天兼容历史非标准时间格式，最终按精确解析后的 UTC 时刻判断 7 天窗口。
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT a.metadata_json, a.created_at FROM audit_logs a
+		WHERE a.action = 'racer.winner_unlocated' AND a.created_at >= ?
+		  AND NOT EXISTS (SELECT 1 FROM audit_logs r WHERE r.id = 'wack-' || a.id)
+		  AND a.metadata_json LIKE '%"mode":"live"%'
+		ORDER BY a.created_at DESC, a.id DESC LIMIT 500`,
+		cutoff.Add(-24*time.Hour).Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	type candidateNotice struct {
+		accountID       string
+		endpoint        string
+		endpointIsLabel bool
+		owner           string
+		createdAt       time.Time
+	}
+	var notices []candidateNotice
+	for rows.Next() {
+		var raw, createdAt string
+		if err := rows.Scan(&raw, &createdAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		at, ok := parseISOUTC(createdAt)
+		if !ok || at.Before(cutoff) {
+			continue
+		}
+		var meta struct {
+			Mode            string `json:"mode"`
+			AccountID       string `json:"account_id"`
+			Endpoint        string `json:"endpoint"`
+			EndpointIsLabel bool   `json:"endpoint_is_label"`
+			Owner           string `json:"owner"`
+		}
+		if json.Unmarshal([]byte(raw), &meta) != nil || meta.Mode != string(core.ModeLive) {
+			continue
+		}
+		aid := strings.TrimSpace(meta.AccountID)
+		if aid == "" {
+			continue
+		}
+		notices = append(notices, candidateNotice{
+			accountID:       aid,
+			endpoint:        strings.TrimSpace(meta.Endpoint),
+			endpointIsLabel: meta.EndpointIsLabel,
+			owner:           strings.TrimSpace(meta.Owner),
+			createdAt:       at,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	out := make(map[string]bool)
+	if len(notices) == 0 {
+		return out, nil
+	}
+
+	type accountIdentity struct {
+		ownerHash string
+		valid     bool
+	}
+	identities := make(map[string]accountIdentity)
+	emailChanges := make(map[string]time.Time)
+	lastSyncOKs := make(map[string]time.Time)
+	reader := s.store.Reader()
+	syncSince := cutoff.Add(-24 * time.Hour).Format("2006-01-02")
+
+	for _, n := range notices {
+		if out[n.accountID] {
+			continue
+		}
+		ident, seen := identities[n.accountID]
+		if !seen {
+			var email string
+			scanErr := reader.QueryRowContext(ctx, `SELECT COALESCE(email, '') FROM accounts WHERE id = ?`, n.accountID).Scan(&email)
+			if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+				return nil, scanErr
+			}
+			cleanEmail := strings.TrimSpace(email)
+			if cleanEmail != "" {
+				ident = accountIdentity{
+					ownerHash: core.HashToken(strings.ToLower(cleanEmail)),
+					valid:     true,
+				}
+			}
+			identities[n.accountID] = ident
+		}
+		// 空邮箱账号在同步核销路径中会被严格跳过，不纳入后台自动对账。
+		if !ident.valid {
+			continue
+		}
+		if n.owner != "" {
+			if n.owner != ident.ownerHash {
+				continue
+			}
+		} else {
+			changed, hasChanged := emailChanges[n.accountID]
+			if !hasChanged {
+				var rawChanged string
+				cErr := reader.QueryRowContext(ctx, `
+					SELECT created_at FROM audit_logs
+					WHERE action = 'account.registered_email_changed' AND resource = ? AND status = 'ok'
+					ORDER BY created_at DESC LIMIT 1`, n.accountID,
+				).Scan(&rawChanged)
+				if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
+					return nil, cErr
+				}
+				if cErr == nil {
+					if parsed, ok := parseISOUTC(rawChanged); ok {
+						changed = parsed
+					} else {
+						changed = now
+					}
+				}
+				emailChanges[n.accountID] = changed
+			}
+			if !n.createdAt.After(changed) {
+				continue
+			}
+		}
+		// 真实云端端点告警可由同步核销，直接纳入后台对账。
+		if !n.endpointIsLabel && isRealCloudEndpointForReconcile(n.endpoint) {
+			out[n.accountID] = true
+			continue
+		}
+		// 无真实云端端点的标签型/空端点告警仅在尚无晚于告警时刻的成功同步记录时安排一次兜底核对。
+		lastOK, hasSync := lastSyncOKs[n.accountID]
+		if !hasSync {
+			var rawSync string
+			sErr := reader.QueryRowContext(ctx, `
+				SELECT created_at FROM audit_logs
+				WHERE action = 'account.sync_live' AND resource = ? AND status = 'ok' AND created_at >= ?
+				ORDER BY created_at DESC LIMIT 1`, n.accountID, syncSince,
+			).Scan(&rawSync)
+			if sErr != nil && !errors.Is(sErr, sql.ErrNoRows) {
+				return nil, sErr
+			}
+			if sErr == nil {
+				if parsed, ok := parseISOUTC(rawSync); ok {
+					lastOK = parsed
+				}
+			}
+			lastSyncOKs[n.accountID] = lastOK
+		}
+		if lastOK.IsZero() || !lastOK.After(n.createdAt) {
+			out[n.accountID] = true
+		}
+	}
+	return out, nil
+}
+
 // reconcileSchedule 只将到期的账号交给后台；返回距下一账号到期的时间。interval=0 列出所有符合条件的账号。
 func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration) ([]string, time.Duration, error) {
 	now := s.now()
+	pendingWinners, err := s.pendingUnlocatedWinnerAccounts(ctx, now)
+	if err != nil {
+		return nil, interval, err
+	}
 	// 只需读取近期证据；额外保留一天兼容迁移记录的日期格式和时区。
 	since := now.Add(-interval - 24*time.Hour).UTC().Format("2006-01-02")
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT a.id, COALESCE(recent.last_checked, ''), COALESCE(a.inventory_observation,''),
 			a.last_cu_observed_rate, a.burn_rate_per_hour,
 			EXISTS (SELECT 1 FROM pool_nodes p WHERE p.account_id = a.id
-				AND p.source_type = 'colab' AND p.mode = 'live' AND p.status IN ('running', 'warm', 'orphan')),
+				AND p.source_type = 'colab' AND p.mode = 'live'
+				AND (p.status IN ('running', 'warm', 'orphan') OR (p.status = 'stopped' AND p.verified_stopped = 0))),
 			COALESCE(a.last_error,'') LIKE '%活跃实例数或燃速与清单不一致%'
 		FROM accounts a
 		LEFT JOIN (
@@ -212,7 +397,7 @@ func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration)
 		observation := pool.ReadInventoryObservation(raw)
 		// 旧库可能只保存了余额快照中的官方燃速或清单不一致的失败原因。下一次有效观测覆盖旧证据。
 		legacy := observation.ObservedAt == "" && (priorRate > 0 || localRate > 0 || legacyMismatch)
-		if !active && !legacy && observation.Count <= 0 && observation.Rate <= 0 {
+		if !active && !pendingWinners[id] && !legacy && observation.Count <= 0 && observation.Rate <= 0 {
 			continue
 		}
 		if last, ok := parseISOUTC(lastChecked); ok && interval > 0 {
@@ -275,8 +460,8 @@ func (s *Service) runReconcile(ctx context.Context, interval time.Duration) (*Re
 		cancel()
 		if syncErr != nil {
 			if interval > 0 && ctx.Err() == nil {
-				// 后台失败也保留重试间隔，避免服务反复重启时反复请求同一账号。
-				s.writeAuditLog(ctx, "system_billing_reconcile", "account.reconcile_failed", aid, "error", "后台云端对账失败，将在下个周期重试", nil)
+				// 后台失败也保留重试间隔，避免服务反复重启时反复请求同一账号；使用脱离取消的短超时写审计并记录失败告警。
+				s.writeAuditLogDetached(ctx, "system_billing_reconcile", "account.reconcile_failed", aid, "error", "后台云端对账失败，将在下个周期重试", nil)
 			}
 			failed++
 			slog.Warn("后台定时账单对账同步账号失败已跳过", "account_id", aid, "error", colab.RedactSecrets(syncErr.Error()))

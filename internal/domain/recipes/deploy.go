@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -20,30 +21,55 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
-var prequantRepoMarkers = []string{
-	"-fp8", "_fp8", ".fp8", "nvfp4", "-awq", "_awq", "-gptq", "_gptq",
-	"-int4", "_int4", "-int8", "_int8", "bnb-4bit", "bnb_4bit", "4bit",
+var (
+	prequantAWQRepoRe     = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])AWQ(?:$|[^A-Z0-9])`)
+	prequantGPTQRepoRe    = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])GPTQ(?:$|[^A-Z0-9])`)
+	prequantBNB4BitRepoRe = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(?:BNB[-_.]?(?:4BIT|INT4)|(?:4BIT|INT4)[-_.]?BNB)(?:$|[^A-Z0-9])`)
+	prequantINT4RepoRe    = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(?:INT4|(?:BNB[-_.]?)?4BIT)(?:$|[^A-Z0-9])`)
+	prequantINT8RepoRe    = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])INT8(?:$|[^A-Z0-9])`)
+)
+
+func isNativeBNB4BitRepo(modelID string) bool {
+	return prequantBNB4BitRepoRe.MatchString(strings.TrimSpace(modelID))
+}
+
+// isNativeNonBNBINT4Repo 识别非 bitsandbytes 的原生 INT4 / 4bit 预量化仓库（如 AutoRound、compressed-tensors），
+// 此类仓库显存仍按 int4（0.58 字节/参数）估算，但启动 vLLM 时不得强注 bitsandbytes 加载参数。
+func isNativeNonBNBINT4Repo(modelID string) bool {
+	return detectNativePrequantQuant(modelID) == "int4" && !isNativeBNB4BitRepo(modelID)
 }
 
 func isNativeFP8Repo(modelID string) bool {
 	return runtimes.IsNativeFP8ModelRepo(modelID)
 }
 
-func isPrequantizedRepo(modelID, defaultQuant string) bool {
-	if isNativeFP8Repo(modelID) {
-		return true
+// detectNativePrequantQuant 按词边界识别仓库名中自带的原生预量化格式，返回标准量化名（未命中返回空串）。
+func detectNativePrequantQuant(modelID string) string {
+	clean := strings.TrimSpace(modelID)
+	switch {
+	case clean == "":
+		return ""
+	case isNativeNVFP4Repo(clean):
+		return "nvfp4"
+	case isNativeFP8Repo(clean):
+		return "fp8"
+	case prequantAWQRepoRe.MatchString(clean):
+		return "awq"
+	case prequantGPTQRepoRe.MatchString(clean):
+		return "gptq"
+	case prequantINT4RepoRe.MatchString(clean):
+		return "int4"
+	case prequantINT8RepoRe.MatchString(clean):
+		return "int8"
+	default:
+		return ""
 	}
-	q := strings.ToLower(strings.TrimSpace(defaultQuant))
-	switch q {
-	case "fp8", "awq", "gptq", "int4", "int8":
-		low := strings.ToLower(strings.TrimSpace(modelID))
-		for _, mk := range prequantRepoMarkers {
-			if strings.Contains(low, mk) {
-				return true
-			}
-		}
-	}
-	return false
+}
+
+// isPrequantizedRepo 判断给定模型仓库标识是否为自带量化权重的原生预量化仓库；
+// 判定严格取决于仓库标识本身，不受配方表列 defaultQuant 干扰。
+func isPrequantizedRepo(modelID, _ string) bool {
+	return detectNativePrequantQuant(modelID) != ""
 }
 
 // 初次部署与原地重载必须采用同一套架构检查。仅动态 FP8 可以转换为兼容量化。
@@ -51,8 +77,12 @@ func adaptT4Precision(gpuType string, rec RecipeOut, params map[string]any, forc
 	if !strings.Contains(strings.ToUpper(gpuType), "T4") || ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) {
 		return "", nil
 	}
-	if isNativeFP8Repo(resolveModelName(rec, params)) && !force {
-		return "", fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡", ErrBadRequest, rec.Name)
+	if isNativeFP8Repo(resolveModelName(rec, params)) {
+		if !force {
+			return "", fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡", ErrBadRequest, rec.Name)
+		}
+		// 强制覆写原生预量化仓库时保持原配置放行，绝不落入动态量化降级分支。
+		return "", nil
 	}
 	if strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant), "fp8") {
 		params["quantization"] = "bitsandbytes"
@@ -299,7 +329,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
 			return err
 		}
-		k, err := s.readModelKey(ctx, tx, mode, modelName, "")
+		k, err := s.readModelKeyForUpdate(ctx, tx, mode, modelName, "")
 		if err != nil {
 			return err
 		}
@@ -312,7 +342,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		} else if err := checkDeployBinding(req.ExpectedBinding, req.FixedModelKey, false); err != nil {
 			return err
 		} else if req.FixedModelKey {
-			members, err := s.modelMembers(ctx, tx, mode, modelName)
+			members, err := s.modelMembersForUpdate(ctx, tx, mode, modelName)
 			if err != nil {
 				return err
 			}
@@ -367,14 +397,15 @@ INSERT INTO recipe_deployments (
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
 			defer cleanCancel()
 			orphanCleaned := false
-			if s.checkNodePort(cleanCtx, node.ID, mode, "", port) == nil {
-				if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
-					extraErrs = append(extraErrs, fmt.Errorf("写库失败后回收远端孤儿进程（端口 %d）失败: %w", port, cleanErr))
-					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "failed", fmt.Sprintf("写库失败后清理端口 %d 失败：%v", port, cleanErr))
-				} else {
-					orphanCleaned = true
-					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "ok", fmt.Sprintf("写库失败后已自动清理节点 %s 端口 %d 孤儿进程", node.ID, port))
-				}
+			if checkErr := s.checkNodePort(cleanCtx, node.ID, mode, "", port); checkErr != nil {
+				extraErrs = append(extraErrs, fmt.Errorf("写库失败后未回收端口 %d，请核对占用情况: %w", port, checkErr))
+				s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "failed", fmt.Sprintf("写库失败后未回收端口 %d（核对失败）：%v", port, checkErr))
+			} else if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
+				extraErrs = append(extraErrs, fmt.Errorf("写库失败后回收远端孤儿进程（端口 %d）失败: %w", port, cleanErr))
+				s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "failed", fmt.Sprintf("写库失败后清理端口 %d 失败：%v", port, cleanErr))
+			} else {
+				orphanCleaned = true
+				s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "ok", fmt.Sprintf("写库失败后已自动清理节点 %s 端口 %d 孤儿进程", node.ID, port))
 			}
 			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
 			if orphanCleaned || len(replacedDeps) == 0 {
@@ -548,6 +579,24 @@ func trimSnippet(s string, maxLen int) string {
 	return string(runes[:maxLen]) + "..."
 }
 
+// autoSelectErrPriority 为自动选卡循环中的可顺延/残余错误定义覆盖优先级：
+// ErrConflict(4) > ErrVRAMBlocked(3) > ErrBadRequest(2) > ErrNoAvailableNode(1) > 其他/已删卡瞬时错(0)。
+// ErrNotFound 与 sql.ErrNoRows 优先级为 0，绝不写入 lastErr 覆盖其余在线卡的真实架构、显存或冲突错误。
+func autoSelectErrPriority(err error) int {
+	switch {
+	case errors.Is(err, ErrConflict):
+		return 4
+	case errors.Is(err, ErrVRAMBlocked):
+		return 3
+	case errors.Is(err, ErrBadRequest):
+		return 2
+	case errors.Is(err, ErrNoAvailableNode):
+		return 1
+	default:
+		return 0
+	}
+}
+
 // 自动选卡在锁竞争时跳过忙卡。仅在未下发任何命令前重选，显式指定节点不顺延。
 func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployRequest, rec RecipeOut, params map[string]any, mode string, port int) (context.Context, func(), nodeSelectionPlan, error) {
 	explicit := req.NodeID != nil && strings.TrimSpace(*req.NodeID) != ""
@@ -556,7 +605,7 @@ func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployReq
 	for {
 		plan, err := s.selectTargetNodePlan(ctx, rec, params, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, skipped)
 		if err != nil {
-			if lastErr != nil && (errors.Is(err, ErrVRAMBlocked) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoAvailableNode)) {
+			if curPrio := autoSelectErrPriority(err); curPrio > 0 && autoSelectErrPriority(lastErr) > curPrio {
 				err = lastErr
 			}
 			return nil, nil, nodeSelectionPlan{}, err
@@ -569,9 +618,14 @@ func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployReq
 			guarded, unguard, err = s.guardTrainingReservation(locked, nodeID)
 			if err == nil {
 				plan, err = s.selectTargetNodePlan(guarded, rec, params, &nodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, nil)
-				if err == nil && !explicit && plan.node.LockHolder != "" {
-					// 锁内复核：自动选中后若节点已被独占认领，换下一张卡。
-					err = fmt.Errorf("%w: 节点 %s 已被独占认领", ErrConflict, plan.node.Name)
+				if err == nil && plan.node.LockHolder != "" {
+					if !explicit {
+						// 锁内复核：自动选中后若节点已被独占认领，换下一张卡。
+						err = fmt.Errorf("%w: 节点 %s 已被独占认领", ErrConflict, plan.node.Name)
+					} else if !req.ConfirmLockedNode {
+						// 显式指定节点命中独占锁且未显式确认时拒绝覆盖，返回持有人名称供前端二次确认。
+						err = fmt.Errorf("%w: 节点 %s 已被「%s」独占认领，请确认覆盖独占锁后再部署", ErrConflict, plan.node.Name, plan.node.LockHolder)
+					}
 				}
 				if err == nil {
 					return guarded, func() { unguard(); release() }, plan, nil
@@ -584,7 +638,9 @@ func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployReq
 			return nil, nil, nodeSelectionPlan{}, err
 		}
 		skipped[nodeID] = true
-		lastErr = err
+		if autoSelectErrPriority(err) > autoSelectErrPriority(lastErr) {
+			lastErr = err
+		}
 	}
 }
 

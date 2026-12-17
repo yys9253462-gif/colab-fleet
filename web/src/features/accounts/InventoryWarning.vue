@@ -5,7 +5,7 @@ import { apiFetch } from "@/shared/api/client";
 import { Check, ExternalLink, TriangleAlert } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDateTime, maskAccountAlias } from "@/shared/utils/format";
+import { formatDateTime, maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
 
 const props = defineProps<{
   accounts: components["schemas"]["AccountOut"][];
@@ -31,11 +31,24 @@ const pending = computed(() => props.accounts.filter((item) => item.inventory_wa
         <strong>{{ maskAccountAlias(item.alias, ui.privacyMask) }}</strong> · {{ item.inventory_warning }}
       </p>
       <div v-if="winners?.length" class="mt-2">
-        <p>以下胜卡未完成登记。请在 Colab 管理会话中核对，关闭提示不会停止云端计费。</p>
+        <p v-if="winners.some((w) => w.source_type === 'restart_peer_recheck' || w.source_type === 'restart_stop_recheck' || w.phase === 'restart_peer_recheck')">
+          以下云端实例或创建请求尚未完成核对。请在 Colab 管理会话中核对，关闭提示不会停止云端计费。
+        </p>
+        <p v-else>以下胜卡未完成登记。请在 Colab 管理会话中核对，关闭提示不会停止云端计费。</p>
         <ul class="mt-1 space-y-1">
           <li v-for="(winner, idx) in winners" :key="winner.notice_id || winner.endpoint || idx" class="flex flex-wrap items-center justify-between gap-2 py-1">
             <span class="min-w-0">
-              未定位实例 · <code>{{ ui.privacyMask ? "端点已隐藏" : winner.endpoint }}</code>
+              <strong
+                v-if="winner.account_alias || (winner.account_id && accounts.find((a) => a.id === winner.account_id)?.alias)"
+                class="mr-1"
+              >{{ maskAccountAlias(winner.account_alias || accounts.find((a) => a.id === winner.account_id)?.alias || '', ui.privacyMask) }} ·</strong>
+              {{
+                winner.source_type === "restart_peer_recheck" || winner.source_type === "restart_stop_recheck" || winner.phase === "restart_peer_recheck"
+                  ? "重启补查待核对"
+                  : "未定位实例"
+              }} ·
+              <code v-if="winner.endpoint && !winner.endpoint_is_label">{{ ui.privacyMask ? "端点已隐藏" : winner.endpoint }}</code>
+              <span v-else>{{ maskPrivacyText(winner.endpoint || "未定位到实例端点", ui.privacyMask) }}</span>
               <span v-if="winner.created_at" class="ml-1.5 text-xs opacity-85 num-tabular">· 登记于 {{ formatDateTime(winner.created_at) }}</span>
             </span>
             <button v-if="winner.notice_id" type="button" class="nexus-btn-secondary text-xs"

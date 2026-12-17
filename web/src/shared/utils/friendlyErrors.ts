@@ -65,8 +65,11 @@ function translateTechnicalReason(msg: string): string {
   if (lower.includes("sql: no rows") || lower.includes("not found")) {
     return "目标记录不存在或已被移除，请刷新列表核对";
   }
-  if (lower.includes("validation failed") || lower.includes("expected length") || lower.includes("expected number")) {
+  if (lower.includes("validation failed") || lower.includes("expected length") || lower.includes("expected number") || lower.includes("expected string")) {
     return "提交的参数格式或长度不符合要求，请核对表单输入后重试";
+  }
+  if (lower.includes("invalid character") || lower.includes("unmarshal") || lower.includes("syntax error")) {
+    return "数据格式解析失败，请核对配置或输入内容后重试";
   }
   if (lower.includes("dial tcp") || lower.includes("connection reset") || lower.includes("unexpected eof") || lower.includes("tls:")) {
     return "网络连接中断或目标节点握手失败，请检查代理连通性后重试";
@@ -74,15 +77,70 @@ function translateTechnicalReason(msg: string): string {
   return translateKnownEnglishReason(msg);
 }
 
+// 数据库与运行时崩溃类底层裸错：无论前面是否有简短中文前缀均整句替换为统一中文提示
+const HARD_TECHNICAL_LEAK_RE =
+  /(sqlite_busy|sqlite_constraint|database is locked|unique constraint failed|foreign key constraint|not null constraint|sql:\s*no rows|no such table|no such column|panic:|runtime error:|goroutine\s+\d+)/i;
+
+function conciseTechnicalTailReason(snippet: string): string {
+  const lower = snippet.toLowerCase();
+  if (lower.includes("validation failed") || lower.includes("expected length") || lower.includes("expected number") || lower.includes("expected string")) {
+    return "参数校验未通过";
+  }
+  if (lower.includes("invalid character") || lower.includes("unmarshal") || lower.includes("syntax error")) {
+    return "格式解析失败";
+  }
+  if (lower.includes("context deadline exceeded") || lower.includes("i/o timeout") || lower.includes("timed out") || lower.includes("timeout")) {
+    return "等待超时";
+  }
+  if (lower.includes("connection reset")) return "连接被重置";
+  if (lower.includes("connection refused")) return "连接被拒绝";
+  if (lower.includes("unexpected eof") || /\beof\b/.test(lower)) return "连接意外中断";
+  if (lower.includes("tls:") || lower.includes("x509:")) return "安全握手失败";
+  if (lower.includes("bad gateway")) return "上游网关未响应";
+  return "底层连接异常";
+}
+
+function countChineseChars(text: string): number {
+  return (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+}
+
+// 保留已具备完整中文业务警示的文本（例如工作台「未确认远端退出码」），仅将尾部或括号内泄露的底层英文片段局部转译
+function sanitizeEmbeddedTechnicalTail(raw: string): string | null {
+  if (HARD_TECHNICAL_LEAK_RE.test(raw)) return null;
+  const cleaned = raw.replace(/([：:])\s*([^）\u4e00-\u9fff]+)(?=）|$)/g, (full, sep: string, tail: string) => {
+    let core = tail;
+    let trailingClose = "";
+    let parenBalance = 0;
+    for (const ch of tail) {
+      if (ch === "(") parenBalance++;
+      else if (ch === ")") parenBalance--;
+    }
+    while (parenBalance < 0 && core.endsWith(")")) {
+      core = core.slice(0, -1);
+      trailingClose += ")";
+      parenBalance++;
+    }
+    if (!RAW_TECHNICAL_LEAK_RE.test(core)) return full;
+    return `${sep}${conciseTechnicalTailReason(core)}${trailingClose}`;
+  });
+  if (cleaned !== raw && !RAW_TECHNICAL_LEAK_RE.test(cleaned) && countChineseChars(cleaned) >= 10) {
+    return cleaned;
+  }
+  return null;
+}
+
 /**
  * 清洗混合中英文报错：
- * - 若含底层数据库/网络/校验英文裸错，无论前面是否带中文前缀均转为纯净中文原因；
+ * - 若含完整中文业务警示且仅尾部附带网络/超时底层英文原因，保留中文业务警示并局部清洗英文尾串；
+ * - 若含底层数据库/崩溃或纯英文裸错，转为纯净中文原因；
  * - 若全为纯英文，尝试翻译常见业务原因，仍无法翻译则交由状态码中文兜底。
  */
 function sanitizeErrorMessage(rawMsg: string): string {
   const trimmed = rawMsg.trim();
   if (!trimmed) return "";
   if (RAW_TECHNICAL_LEAK_RE.test(trimmed)) {
+    const preserved = sanitizeEmbeddedTechnicalTail(trimmed);
+    if (preserved) return preserved;
     const mapped = translateTechnicalReason(trimmed);
     if (mapped !== trimmed && hasChinese(mapped)) {
       return mapped;
@@ -203,6 +261,13 @@ function translateKnownEnglishReason(msg: string): string {
   if (lower.includes("model not found") || lower.includes("no healthy")) {
     return "未找到该模型的健康在线实例，请前往「我的在线模型」确认模型运行状态";
   }
+  // 具体底层通信超时与代理超时必须在通用 timeout/deadline exceeded 之前判定，避免遮蔽成死代码
+  if (lower.includes("proxy") && (lower.includes("timeout") || lower.includes("refused") || lower.includes("eof") || lower.includes("handshake"))) {
+    return "代理通道握手超时或断开，请前往「代理节点池」重新测活并切换健康节点";
+  }
+  if (lower.includes("context deadline exceeded") || lower.includes("i/o timeout")) {
+    return "与云端实例或上游接口通信超时，请检查出口代理连通性后重试";
+  }
   if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("deadline exceeded")) {
     return "上游模型推理响应超时，请稍后重试或在「系统设置 → 网关与智能体」适当调大超时时间";
   }
@@ -218,9 +283,6 @@ function translateKnownEnglishReason(msg: string): string {
   if (lower.includes("cuda out of memory") || lower.includes("out of memory") || lower.includes("oom")) {
     return "目标显卡显存不足，请调低上下文长度、换用量化档位（如 FP8/4-bit），或更换更大显存显卡";
   }
-  if (lower.includes("proxy") && (lower.includes("timeout") || lower.includes("refused") || lower.includes("eof") || lower.includes("handshake"))) {
-    return "代理通道握手超时或断开，请前往「代理节点池」重新测活并切换健康节点";
-  }
   if (lower.includes("access_denied") || lower.includes("invalid_grant") || lower.includes("token expired")) {
     return "谷歌开放授权令牌已失效或被拒绝，请前往「账号」点击「重新授权」刷新凭据";
   }
@@ -235,9 +297,6 @@ function translateKnownEnglishReason(msg: string): string {
   }
   if (lower.includes("connection refused") || lower.includes("econnrefused")) {
     return "远端推理服务尚未监听端口，可能仍在下载权重或冷启动，请打开实时日志查看进度";
-  }
-  if (lower.includes("context deadline exceeded") || lower.includes("i/o timeout")) {
-    return "与云端实例或上游接口通信超时，请检查出口代理连通性后重试";
   }
   return msg;
 }

@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"database/sql"
+	"math"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -80,4 +81,47 @@ func SummarizeAccountBalances(items []AccountBalanceView) (total, dispatchable f
 		}
 	}
 	return RoundFloat(total, 4), RoundFloat(dispatchable, 4)
+}
+
+// PoolRunwayBurnStats 同时包含全池实际计费燃速（用于面板总燃速展示）与可调度余额同口径续航分母燃速。
+type PoolRunwayBurnStats struct {
+	ActiveCount    int
+	TotalBurnRate  float64
+	RunwayCount    int
+	RunwayBurnRate float64
+}
+
+// RunwayOwnerSQL 定义与可调度余额（dispatchableCU / usable_cu_balance）100% 同源的续航分母节点归属条件：
+// 保留无主历史卡（account_id 为空），其余仅计入非 frozen/paused/disabled/expired、role 为 compute/hybrid 且已上报余额的账号。
+// 注意：core.AccountBalanceReportedSQL 显式引用 accounts 表名，因此 LEFT JOIN accounts 不得起表别名。
+const RunwayOwnerSQL = `COALESCE(pool_nodes.account_id, '') = '' OR (
+	accounts.id IS NOT NULL
+	AND accounts.status NOT IN ('frozen', 'paused', 'disabled', 'expired')
+	AND accounts.role IN ('compute', 'hybrid')
+	AND (` + core.AccountBalanceReportedSQL + `)
+)`
+
+// QueryPoolRunwayBurnStats 在同一只读快照中查询全池活跃计费显卡总燃速与续航分母燃速，
+// 与 accounts/service.go:queryPoolRunwayBurnStatsExec 保持严格同口径。
+func QueryPoolRunwayBurnStats(ctx context.Context, reader ledgerReader, mode string) (PoolRunwayBurnStats, error) {
+	var stats PoolRunwayBurnStats
+	err := reader.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1), COALESCE(SUM(pool_nodes.cu_per_hour), 0.0),
+		        COALESCE(SUM(CASE WHEN `+RunwayOwnerSQL+` THEN 1 ELSE 0 END), 0),
+		        COALESCE(SUM(CASE WHEN `+RunwayOwnerSQL+` THEN pool_nodes.cu_per_hour ELSE 0.0 END), 0.0)
+		 FROM pool_nodes
+		 LEFT JOIN accounts ON accounts.id = pool_nodes.account_id
+		 WHERE pool_nodes.source_type = 'colab'
+		   AND pool_nodes.mode = ?
+		   AND pool_nodes.status IN ('running', 'warm', 'orphan')
+		   AND pool_nodes.cu_per_hour > 0`,
+		mode,
+	).Scan(&stats.ActiveCount, &stats.TotalBurnRate, &stats.RunwayCount, &stats.RunwayBurnRate)
+	if err != nil {
+		return PoolRunwayBurnStats{}, err
+	}
+	stats.TotalBurnRate = cu.Round(math.Max(0, stats.TotalBurnRate))
+	stats.RunwayBurnRate = cu.Round(math.Max(0, stats.RunwayBurnRate))
+	return stats, nil
 }

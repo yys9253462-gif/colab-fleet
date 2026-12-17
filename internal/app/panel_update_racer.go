@@ -6,16 +6,34 @@ import (
 	"log"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// 升级只能跳过已明确交出执行权且不含待登记胜卡的任务，不能用“已请求挂起”代替“已收尾”。
+// 升级只能跳过已明确交出执行权且不含待登记胜卡的任务，不能用“已请求挂起”代替“已收尾”；
+// 另一运行模式已交权、无心跳且不含待登记胜卡的留置补查任务不得阻塞当前模式升级。
 func verifyPanelRacesSuspended(ctx context.Context, store *db.Store) error {
+	return verifyPanelRacesSuspendedInMode(ctx, store, "")
+}
+
+func verifyPanelRacesSuspendedInMode(ctx context.Context, store *db.Store, fallbackMode core.RuntimeMode) error {
+	return verifyPanelRacesSuspendedWithUnsettled(ctx, store, fallbackMode, racer.UnsettledTaskSQL)
+}
+
+func verifyPanelRacesSuspendedWithUnsettled(ctx context.Context, store *db.Store, fallbackMode core.RuntimeMode, unsettledSQL string) error {
+	if store == nil {
+		return errors.New("无法核对抢卡任务挂起状态，请稍后重试")
+	}
+	activeMode, err := core.ReadRuntimeMode(ctx, store.Reader(), fallbackMode)
+	if err != nil {
+		return err
+	}
 	var pending bool
-	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+racer.UnsettledTaskSQL+`
- AND NOT (status='queued' AND max_attempts=0 AND zero_cu_t4=0 AND owner_id='' AND suspend_requested>? AND NOT (`+racer.PendingWinnerSQL+`)))
- OR (`+racer.PendingWinnerSQL+`))`, time.Now().Unix()).Scan(&pending)
+	err = store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+unsettledSQL+`
+ AND NOT (status='queued' AND max_attempts=0 AND zero_cu_t4=0 AND owner_id='' AND suspend_requested>? AND NOT (`+racer.PendingWinnerSQL+`))
+ AND NOT (`+crossModeHandedOffRecheckSQL+`))
+ OR (`+racer.PendingWinnerSQL+`))`, time.Now().Unix(), string(activeMode)).Scan(&pending)
 	if err != nil {
 		return err
 	}
@@ -92,7 +110,11 @@ func approveSuspendedPanelRaces(ctx context.Context, store *db.Store) (int64, er
 
 // Windows 在发行件下载和校验之后才发出请求。升级失败主动解除，崩溃时依靠到期租约恢复。
 func suspendPanelRaces(ctx context.Context, store *db.Store) (func(), error) {
-	if err := panelUpdateTasksIdle(ctx, store); err != nil {
+	return suspendPanelRacesInMode(ctx, store, "")
+}
+
+func suspendPanelRacesInMode(ctx context.Context, store *db.Store, fallbackMode core.RuntimeMode) (func(), error) {
+	if err := panelUpdateTasksIdleInMode(ctx, store, fallbackMode); err != nil {
 		return nil, err
 	}
 	until := time.Now().Add(panelRaceSuspendLeaseTTL).Unix()
@@ -107,11 +129,11 @@ func suspendPanelRaces(ctx context.Context, store *db.Store) (func(), error) {
 	wait, done := context.WithTimeout(ctx, 4*time.Minute)
 	defer done()
 	for {
-		if err := panelUpdateTasksIdle(wait, store); err != nil {
+		if err := panelUpdateTasksIdleInMode(wait, store, fallbackMode); err != nil {
 			release()
 			return nil, err
 		}
-		if err := verifyPanelRacesSuspended(wait, store); err == nil {
+		if err := verifyPanelRacesSuspendedInMode(wait, store, fallbackMode); err == nil {
 			return release, nil
 		} else if !errors.Is(err, errRacesDraining) {
 			release()

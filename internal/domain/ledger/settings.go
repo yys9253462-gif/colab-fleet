@@ -412,6 +412,7 @@ var (
 	proxyPrefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
 	proxyPrefix6to4       = netip.MustParsePrefix("2002::/16")
 	proxyPrefixV4Compat   = netip.MustParsePrefix("::/96")
+	proxyPrefixSIIT       = netip.MustParsePrefix("::ffff:0:0:0/96")
 	proxyPrefixTeredo     = netip.MustParsePrefix("2001::/32")
 	proxyAddrAliyunMeta   = netip.MustParseAddr("100.100.100.200")
 	proxyAddrOracleMeta   = netip.MustParseAddr("192.0.0.192")
@@ -616,19 +617,19 @@ func isDisallowedProxyIP(addr netip.Addr) bool {
 	if a.Is6() && !a.IsLoopback() {
 		b := a.As16()
 		switch {
-		case proxyPrefixNAT64Well.Contains(a), proxyPrefixNAT64Local.Contains(a), proxyPrefixV4Compat.Contains(a):
+		case proxyPrefixNAT64Well.Contains(a), proxyPrefixNAT64Local.Contains(a), proxyPrefixV4Compat.Contains(a), proxyPrefixSIIT.Contains(a):
 			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-			if isDisallowedProxyIP(embedded) {
+			if embedded.IsLoopback() || isDisallowedProxyIP(embedded) {
 				return true
 			}
 		case proxyPrefix6to4.Contains(a):
 			embedded := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
-			if isDisallowedProxyIP(embedded) {
+			if embedded.IsLoopback() || isDisallowedProxyIP(embedded) {
 				return true
 			}
 		case proxyPrefixTeredo.Contains(a):
 			embedded := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
-			if isDisallowedProxyIP(embedded) {
+			if embedded.IsLoopback() || isDisallowedProxyIP(embedded) {
 				return true
 			}
 		}

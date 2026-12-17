@@ -55,7 +55,8 @@ mktemp(){ return 1; }
 rm(){ echo unexpected-cleanup; }
 ps(){ :; }
 ss(){ :; }
-curl(){ case "$*" in *'-o /dev/null '*) echo 503 ;; *) exit 1 ;; esac; }
+# S53-P2-54 改为零落盘纯内存捕获响应体，满盘下 curl 不再使用 -o /dev/null 丢弃响应体。
+curl(){ case "$*" in *' -o '*) exit 1 ;; *'--noproxy *'*) printf '\n503\n' ;; *) exit 1 ;; esac; }
 """+probe,NEXUS_RUN_DIR=str(run),PATH=str(self.root)+":/usr/bin:/bin")
         self.assertEqual(result.returncode,0,result.stderr)
         for evidence in ("__NEXUS_HTTP__:503","__NEXUS_ALIVE__:0","No space left","__NEXUS_GPU__:40960"):

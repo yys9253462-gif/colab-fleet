@@ -476,7 +476,8 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				if !ok {
 					return fmt.Errorf("%w: 工作台命令书签分类不在合法白名单内", ErrInvalidLedgerInput)
 				}
-				// 快照里的脱敏占位无法还原原值。同 ID 已存在时保留本地条目，避免完整命令被占位符不可逆覆盖。
+				// 快照里的脱敏占位无法还原原值。同 ID 已存在时保留本地条目，避免完整命令被占位符不可逆覆盖；
+				// 跨机新库首次导入含脱敏占位的书签时允许落库并追加补全凭据提醒。
 				if backupSnippetHasRedaction(sn) {
 					var exists int
 					if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM workbench_snippets WHERE id = ?", cleanID).Scan(&exists); err != nil {
@@ -486,6 +487,7 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 						res.Warnings = append(res.Warnings, fmt.Sprintf("工作台书签 %q 在快照中含脱敏占位，本地已有同编号条目，已跳过以保留原命令；如需覆盖请手工编辑。", cleanID))
 						continue
 					}
+					res.Warnings = append(res.Warnings, fmt.Sprintf("工作台书签 %q 包含脱敏占位，跨机首次导入后请手工补全真实凭据。", cleanID))
 				}
 				if _, execErr := tx.ExecContext(
 					ctx,
@@ -538,6 +540,15 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				}
 				if chkErr != nil && !errors.Is(chkErr, sql.ErrNoRows) {
 					return chkErr
+				}
+				// 快照里的脱敏占位无法还原原值。同编号自定义配方已存在时保留本地条目，严防脚本、链接与默认令牌被占位符静默覆写；
+				// 跨机新库首次导入含脱敏占位的配方时允许落库并追加补全凭据提醒。
+				if backupCustomRecipeHasRedaction(r) {
+					if chkErr == nil && isBuiltin == 0 {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("自定义配方 %q 在快照中含脱敏占位，本地已有同编号配方，已跳过以保留原脚本、链接与凭据；如需覆盖请手工编辑。", rid))
+						continue
+					}
+					res.Warnings = append(res.Warnings, fmt.Sprintf("自定义配方 %q 包含脱敏占位，跨机首次导入后请手工补全脚本、链接或默认参数中的真实凭据。", rid))
 				}
 				cat := strings.ToLower(strings.TrimSpace(r.Category))
 				if cat == "" {
@@ -627,14 +638,60 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 	return res, nil
 }
 
+func backupTextHasRedaction(raw string) bool {
+	return strings.Contains(raw, "[已脱敏]") || strings.Contains(raw, "://***@")
+}
+
+func backupValueHasRedaction(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return backupTextHasRedaction(x)
+	case []any:
+		for _, item := range x {
+			if backupValueHasRedaction(item) {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range x {
+			if backupTextHasRedaction(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range x {
+			if backupValueHasRedaction(item) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, item := range x {
+			if backupValueHasRedaction(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // backupSnippetHasRedaction 判断书签字段是否含导出脱敏留下的占位（[已脱敏] 或 ://***@）。
 func backupSnippetHasRedaction(sn BackupSnippetItem) bool {
 	for _, field := range []string{sn.Title, sn.Command, sn.Description} {
-		if strings.Contains(field, "[已脱敏]") || strings.Contains(field, "://***@") {
+		if backupTextHasRedaction(field) {
 			return true
 		}
 	}
 	return false
+}
+
+// backupCustomRecipeHasRedaction 递归判断自定义配方名称、说明、来源链接、工作流及提取参数是否含脱敏占位。
+func backupCustomRecipeHasRedaction(r BackupCustomRecipeItem) bool {
+	for _, field := range []string{r.Name, r.Description, r.SourceURL} {
+		if backupTextHasRedaction(field) {
+			return true
+		}
+	}
+	return backupValueHasRedaction(r.Workflow) || backupValueHasRedaction(r.ExtractedParams)
 }
 
 func buildBackupRestoreWarnings(snap RedactedBackupSnapshot) []string {

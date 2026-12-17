@@ -28,6 +28,8 @@ type candidateNode struct {
 	ActiveDepCount        int
 	OccupiedVRAMGB        float64
 	ReplaceOccupiedVRAMGB float64
+	KnownActiveVRAMGB     float64
+	HasUnknownActiveDep   bool
 }
 
 type nodeSelectionPlan struct {
@@ -138,7 +140,30 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 				return nodeSelectionPlan{}, fmt.Errorf("检查候选节点活跃训练状态失败: %w", tErr)
 			}
 			if busy {
-				skippedTraining++
+				// 核实该训练卡是否架构与显存兼容：剔除训练进程产生的临时实测显存占用，仅保留非训练的共存推理部署占用，
+				// 避免真机训练推高 vram_used_gb 时把 409 训练冲突误判为 400 显存不足，也避免被池中其他不兼容卡的 400 错误覆盖。
+				trainEval := n
+				trainEval.VRAMUsedGB = 0
+				if n.ActiveDepCount == 0 {
+					trainEval.OccupiedVRAMGB = 0
+					trainEval.ReplaceOccupiedVRAMGB = 0
+				} else {
+					trainEval.ReplaceOccupiedVRAMGB = 0
+					if n.HasUnknownActiveDep {
+						trainEval.OccupiedVRAMGB = n.KnownActiveVRAMGB + n.VRAMTotalGB
+					} else {
+						trainEval.OccupiedVRAMGB = n.KnownActiveVRAMGB
+					}
+				}
+				if _, evalErr := evaluateCandidateForDeploy(trainEval, rec, params, forceOverride, replaceExisting, explicitRequiredVRAMGB); evalErr == nil {
+					skippedTraining++
+				} else if errors.Is(evalErr, ErrBadRequest) {
+					if firstArchErr == nil {
+						firstArchErr = evalErr
+					}
+				} else {
+					hasResourceErr = true
+				}
 				continue
 			}
 		}
@@ -156,8 +181,8 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 		}
 	}
 	if len(suitable) == 0 {
-		if skippedTraining > 0 && !hasResourceErr && firstArchErr == nil {
-			return nodeSelectionPlan{}, fmt.Errorf("%w: 当前在线显卡均存在进行中的训练任务，暂无法自动分配部署（请等待训练完成）", ErrConflict)
+		if skippedTraining > 0 {
+			return nodeSelectionPlan{}, fmt.Errorf("%w: 当前兼容显卡均存在进行中的训练任务，暂无法自动分配部署（请等待训练完成）", ErrConflict)
 		}
 		if firstArchErr != nil && !hasResourceErr {
 			return nodeSelectionPlan{}, firstArchErr

@@ -418,3 +418,46 @@ func cloneHeaders(src map[string]string) map[string]string {
 	}
 	return dst
 }
+
+// backfillShadowsocksPluginHost 在生产模式执行域名解析钉扎改写服务器地址为数字 IP 之前，
+// 为省略主机名参数的 v2ray-plugin / obfs-local 暗影套接口插件补回转义后的原始域名，避免握手 SNI/Host 退化。
+func backfillShadowsocksPluginHost(pluginRaw, optsRaw, origHost string) (string, string) {
+	plugin, cleanOpts := SanitizeSSPlugin(pluginRaw, optsRaw)
+	host := strings.TrimSpace(origHost)
+	if plugin == "" || host == "" || hasControlChars(host) {
+		return plugin, cleanOpts
+	}
+	pairs := parseSIP003PluginOpts(cleanOpts)
+	var hostKey string
+	switch plugin {
+	case "v2ray-plugin":
+		for _, p := range pairs {
+			if p.hasVal && strings.EqualFold(strings.TrimSpace(p.key), "host") && strings.TrimSpace(p.val) != "" {
+				return plugin, cleanOpts
+			}
+		}
+		hostKey = "host"
+	case "obfs-local":
+		for _, p := range pairs {
+			if !p.hasVal || strings.TrimSpace(p.val) == "" {
+				continue
+			}
+			lk := strings.ToLower(strings.TrimSpace(p.key))
+			if lk == "obfs-host" || lk == "host" {
+				return plugin, cleanOpts
+			}
+		}
+		hostKey = "obfs-host"
+	default:
+		return plugin, cleanOpts
+	}
+	addition := hostKey + "=" + escapeSIP003Value(host)
+	merged := addition
+	if cleanOpts != "" {
+		merged = cleanOpts + ";" + addition
+	}
+	if len(merged) > ssPluginOptsMaxLen {
+		return plugin, cleanOpts
+	}
+	return SanitizeSSPlugin(plugin, merged)
+}

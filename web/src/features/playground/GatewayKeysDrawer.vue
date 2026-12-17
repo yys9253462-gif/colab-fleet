@@ -28,7 +28,17 @@ import { useGatewayKeyEditor, type PolicyGatewayKey } from "./useGatewayKeyEdito
 import { gatewayKeyPath, normalizeAllowedModels, resolveKeyLifecycle, scopeShortLabel, type PolicyGatewayKeyLike } from "./gatewayKeyPolicy";
 
 type GatewayKeyCreateResult = components["schemas"]["GatewayKeyCreateResult"];
-type GatewayKeyList = { items: PolicyGatewayKey[] | null; total: number };
+// 兼容后端扩展只读字段：普通密钥是否仍被活跃模型部署引用（契约文件集成后统一生成）
+type GatewayKeyWithActiveRef = PolicyGatewayKey & {
+  referenced_by_active_deployment?: boolean;
+};
+type GatewayKeyList = { items: GatewayKeyWithActiveRef[] | null; total: number };
+type CleanDisabledKeysResult = {
+  ok: boolean;
+  deleted_count: number;
+  skipped_active_count?: number;
+  message: string;
+};
 type GatewayUsageStats = components["schemas"]["GatewayUsageStats"];
 
 interface StatusBreakdownResponse {
@@ -105,8 +115,26 @@ const metricsQuery = useQuery({
   retry: false
 });
 
-const keys = computed<PolicyGatewayKey[]>(() => keysQuery.data.value?.items || []);
-const purgeableKeys = computed(() => keys.value.filter((k) => !k.enabled && !k.fixed_model));
+const keys = computed<GatewayKeyWithActiveRef[]>(() => keysQuery.data.value?.items || []);
+const activeDeploymentKeyIds = computed(() => {
+  const ids = new Set<string>();
+  for (const dep of deploymentsQuery.data.value?.items || []) {
+    const st = (dep.status || "").toLowerCase();
+    if (st === "stopped" || st === "failed" || st === "error") continue;
+    const keyId = dep.gateway_access?.api_key_id;
+    if (keyId) ids.add(keyId);
+  }
+  return ids;
+});
+function isReferencedByActiveDeployment(k: GatewayKeyWithActiveRef): boolean {
+  return Boolean(k.referenced_by_active_deployment || k.has_active_deployments || activeDeploymentKeyIds.value.has(k.id));
+}
+const purgeableKeys = computed(() =>
+  keys.value.filter((k) => !k.enabled && !k.fixed_model && !isReferencedByActiveDeployment(k))
+);
+const skippedActiveDisabledCount = computed(() =>
+  keys.value.filter((k) => !k.enabled && !k.fixed_model && isReferencedByActiveDeployment(k)).length
+);
 const disabledKeysCount = computed(() => purgeableKeys.value.length);
 const stats = computed(() => statsQuery.data.value || null);
 const breakdown = computed(() => breakdownQuery.data.value || null);
@@ -269,21 +297,67 @@ const rotateMutation = useMutation({
   }
 });
 
+interface CleanDisabledSnapshot {
+  skippedCount: number;
+  purgeable: GatewayKeyWithActiveRef[];
+}
+
+let pendingCleanSnapshot: CleanDisabledSnapshot = { skippedCount: 0, purgeable: [] };
+
 const cleanDisabledMutation = useMutation({
-  mutationFn: () =>
-    apiFetch<{ ok: boolean; deleted_count: number; message: string }>("/api/gateway/keys/disabled", {
+  mutationFn: (snapshot?: CleanDisabledSnapshot) => {
+    pendingCleanSnapshot = snapshot ?? {
+      skippedCount: skippedActiveDisabledCount.value,
+      purgeable: [...purgeableKeys.value]
+    };
+    return apiFetch<CleanDisabledKeysResult>("/api/gateway/keys/disabled", {
       method: "DELETE"
-    }),
-  onSuccess: (res) => {
-    purgeableKeys.value.forEach(retireKey);
+    });
+  },
+  onSuccess: (res, snapshot) => {
+    const captured = snapshot ?? pendingCleanSnapshot;
+    const deleted = Number(res.deleted_count ?? 0);
+    const backendSkipped = res.skipped_active_count;
+    const skipped =
+      typeof backendSkipped === "number" && Number.isFinite(backendSkipped)
+        ? Math.max(0, Math.floor(backendSkipped))
+        : captured.skippedCount;
+    if (deleted > 0) {
+      captured.purgeable.forEach(retireKey);
+    }
     cleanDisabledOpen.value = false;
-    ui.notify("success", res.message || `已清理 ${res.deleted_count} 条已停用密钥`);
+    if (deleted === 0 && skipped > 0) {
+      ui.notify(
+        "info",
+        "暂无可清理的已停用密钥",
+        `已跳过 ${skipped} 条仍被在线部署引用的已停用密钥，请先在「在线模型」停服或重签后再清理。`
+      );
+    } else if (skipped > 0) {
+      const rawMsg = (res.message || "").trim();
+      const title = /跳过|在线部署/.test(rawMsg)
+        ? `已安全清理 ${deleted} 条已停用网关密钥`
+        : (rawMsg || `已清理 ${deleted} 条已停用密钥`);
+      ui.notify(
+        "info",
+        title,
+        `另有 ${skipped} 条仍被在线部署引用已跳过保留。`
+      );
+    } else {
+      ui.notify("success", res.message || `已清理 ${deleted} 条已停用密钥`);
+    }
     refreshKeys();
   },
   onError: (err) => {
     ui.notify("error", "清理停用密钥失败", err instanceof Error ? err.message : undefined);
   }
 });
+
+function handleConfirmCleanDisabled(): void {
+  cleanDisabledMutation.mutate({
+    skippedCount: skippedActiveDisabledCount.value,
+    purgeable: [...purgeableKeys.value]
+  });
+}
 
 const resetBreakersMutation = useMutation({
   mutationFn: () =>
@@ -912,12 +986,14 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     <ConfirmActionModal
       :open="cleanDisabledOpen"
       title="一键清理已停用密钥"
-      :description="`将永久删除 ${disabledKeysCount} 条已停用的普通密钥。所有固定密钥和启用中的密钥都会保留。`"
+      :description="skippedActiveDisabledCount > 0
+        ? `将永久删除 ${disabledKeysCount} 条未被引用的已停用普通密钥。另有 ${skippedActiveDisabledCount} 条仍被在线部署引用的已停用密钥、所有固定密钥和启用中的密钥都会保留。`
+        : `将永久删除 ${disabledKeysCount} 条已停用的普通密钥。所有固定密钥、启用中的密钥以及仍被在线部署引用的密钥都会保留。`"
       tone="warning"
       confirm-label="确认清理"
       :loading="cleanDisabledMutation.isPending.value"
       @update:open="(v) => { cleanDisabledOpen = v; }"
-      @confirm="() => cleanDisabledMutation.mutate()"
+      @confirm="handleConfirmCleanDisabled"
     />
 
     <ConfirmActionModal

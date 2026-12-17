@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -116,13 +117,16 @@ func normalizeOriginHost(scheme, rawHost string) string {
 	return net.JoinHostPort(h, p)
 }
 
-func parseExactOrigin(raw string) (scheme, normHost, rawHost string, ok bool) {
+func parseOrigin(raw string, allowPath bool) (scheme, normHost, rawHost string, ok bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "null") {
 		return "", "", "", false
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", "", "", false
+	}
+	if !allowPath && (u.Path != "" || u.RawPath != "") {
 		return "", "", "", false
 	}
 	s := strings.ToLower(strings.TrimSpace(u.Scheme))
@@ -146,14 +150,85 @@ func parseExactOrigin(raw string) (scheme, normHost, rawHost string, ok bool) {
 	return s, nh, strings.ToLower(strings.TrimSpace(u.Host)), true
 }
 
+// parseExactOrigin 严格解析 HTTP Origin 请求头（禁止携带任何路径、查询串、片段或通配符）。
+func parseExactOrigin(raw string) (scheme, normHost, rawHost string, ok bool) {
+	return parseOrigin(raw, false)
+}
+
+// parseConfiguredOrigin 解析受信任面板基址或来源白名单配置（允许含前缀路径或尾斜杠，仅提取协议与主机端口）。
+func parseConfiguredOrigin(raw string) (scheme, normHost, rawHost string, ok bool) {
+	return parseOrigin(raw, true)
+}
+
 func escapeOriginPatternLiteral(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(s)
+}
+
+func (s *Service) effectiveProxySettings() core.Settings {
+	if s != nil && s.proxySettingsSet {
+		return s.proxySettings
+	}
+	trustRaw := strings.ToLower(strings.TrimSpace(os.Getenv("COLAB_NEXUS_TRUST_PROXY_HEADERS")))
+	trust := trustRaw == "1" || trustRaw == "true" || trustRaw == "yes" || trustRaw == "on"
+	var proxies []string
+	if raw := strings.TrimSpace(os.Getenv("COLAB_NEXUS_TRUSTED_PROXIES")); raw != "" {
+		for _, item := range strings.Split(raw, ",") {
+			if clean := strings.TrimSpace(item); clean != "" {
+				proxies = append(proxies, clean)
+			}
+		}
+	}
+	return core.Settings{
+		TrustProxyHeaders: trust,
+		TrustedProxies:    proxies,
+	}
+}
+
+func (s *Service) isRequestHTTPS(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.TLS != nil {
+		return true
+	}
+	settings := s.effectiveProxySettings()
+	if !settings.TrustProxyHeaders {
+		return false
+	}
+	peer := strings.TrimSpace(req.RemoteAddr)
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	peer = strings.Trim(peer, "[]")
+	if !settings.IsTrustedProxyAddr(peer) {
+		return false
+	}
+	lines := req.Header.Values("X-Forwarded-Proto")
+	if len(lines) == 0 {
+		return false
+	}
+	// 与全站 http_middleware.go 口径一致：从右向左取最靠近后端可信代理追加的最右非空协议段，
+	// 防止客户端伪造前置 X-Forwarded-Proto 绕过加密降级拦截。
+	for i := len(lines) - 1; i >= 0; i-- {
+		parts := strings.Split(lines[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			proto := strings.TrimSpace(parts[j])
+			if proto == "" {
+				continue
+			}
+			return strings.EqualFold(proto, "https")
+		}
+	}
+	return false
 }
 
 func (s *Service) configuredTrustedOrigins() []string {
 	var rawList []string
 	if s != nil {
 		rawList = append(rawList, s.allowedWSOrigins...)
+		if pub := strings.TrimSpace(s.proxySettings.PublicBaseURL); pub != "" {
+			rawList = append(rawList, pub)
+		}
 	}
 	if pub := strings.TrimSpace(os.Getenv("COLAB_NEXUS_PUBLIC_BASE_URL")); pub != "" {
 		rawList = append(rawList, pub)
@@ -181,10 +256,10 @@ func (s *Service) validateWSOrigin(req *http.Request) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	// 1. 严格同源比对（直连加密通道禁止降级为明文来源）。
+	// 1. 严格同源比对（直连加密通道或可信反代终止加密的 HTTPS 通道均禁止降级为明文来源）。
 	reqHost := strings.TrimSpace(req.Host)
 	if reqHost != "" {
-		if req.TLS == nil || originScheme == "https" {
+		if !s.isRequestHTTPS(req) || originScheme == "https" {
 			if normalizeOriginHost(originScheme, reqHost) == originNormHost {
 				return []string{escapeOriginPatternLiteral(originScheme + "://" + originRawHost)}, true
 			}
@@ -192,7 +267,7 @@ func (s *Service) validateWSOrigin(req *http.Request) ([]string, bool) {
 	}
 	// 2. 匹配显式配置的受信任公网基址或来源白名单（禁止通配符）。
 	for _, cand := range s.configuredTrustedOrigins() {
-		cs, cNormHost, _, valid := parseExactOrigin(cand)
+		cs, cNormHost, _, valid := parseConfiguredOrigin(cand)
 		if !valid {
 			continue
 		}
@@ -477,6 +552,7 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 	if strings.EqualFold(node.SourceType, "ssh") {
 		cwd = ""
 	}
+	prevCwd := ""
 	welcome := fmt.Sprintf("已接入节点「%s」（%s · %s），支持会话级目录保持；输入 help 查看内置指令，输入 exit 断开连接。", node.Name, node.GPUType, node.ID)
 	if err := sendFrame(wsServerFrame{Type: "system", NodeID: node.ID, Message: welcome}); err != nil {
 		return
@@ -612,11 +688,20 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 		isPureCD := isPureCDCommand(lang, cmd)
 		if isPureCD {
 			cleanCD := trimCDComment(cmd)
-			if cwd != "" {
-				// 记录的目录可能已被删除：回退到家目录再执行 cd，避免会话永久卡死在无效目录。
-				execCode = fmt.Sprintf("{ cd %s"+cwdFallbackSuffix+"%s && pwd", shellSingleQuote(cwd), cleanCD)
-			} else {
-				execCode = cleanCD + " && pwd"
+			var localErr string
+			execCode, localErr = preparePureCDExec(cleanCD, cwd, prevCwd)
+			if localErr != "" {
+				exitCode := 1
+				if sendFrame(wsServerFrame{
+					Type:     "output",
+					NodeID:   node.ID,
+					ExitCode: &exitCode,
+					Stderr:   localErr + "\n",
+					Done:     true,
+				}) != nil {
+					return
+				}
+				continue
 			}
 		} else if lang == "bash" && cwd != "" {
 			// 非 cd 命令仍要求在记录目录内执行（不能悄悄换目录跑 rm 等命令），目录失效时给出明确提示。
@@ -754,7 +839,7 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 				ticker.Stop()
 				// 若 execErr == nil，说明远端命令已真实执行成功并落库，严禁因 stop() 使 runCtx.Err()!=nil 而吞掉真实输出与 cwd 切换。
 				if wasCancelled && execErr != nil && (errors.Is(execErr, context.Canceled) || runCtx.Err() != nil) {
-					execErr = errors.New("本次命令已取消")
+					execErr = errTerminalCommandCanceled
 				}
 				break executing
 			}
@@ -763,7 +848,7 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 			if sendFrame(wsServerFrame{
 				Type:    "error",
 				NodeID:  node.ID,
-				Message: execErr.Error(),
+				Message: sanitizeTerminalExecError(node.ID, execErr),
 			}) != nil {
 				return
 			}
@@ -772,7 +857,12 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 		if isPureCD && rec.ExitCode == 0 {
 			lines := strings.Split(strings.TrimSuffix(rec.Stdout, "\n"), "\n")
 			if last := strings.TrimSuffix(lines[len(lines)-1], "\r"); strings.HasPrefix(last, "/") && !strings.ContainsAny(last, "\x00\r\n") && utf8.ValidString(last) {
-				cwd = last
+				if last != cwd {
+					if cwd != "" {
+						prevCwd = cwd
+					}
+					cwd = last
+				}
 			}
 		}
 
@@ -899,6 +989,223 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+type pureCDToken struct {
+	val          string
+	quotedFirst  bool
+	prefixQuoted bool // 首个未引用 '/' 之前是否出现过引号或反斜杠转义（决定 Bash 是否禁止波浪号展开）。
+}
+
+func tokenizePureCDArgs(cleanCD string) []pureCDToken {
+	rest := strings.TrimSpace(strings.TrimPrefix(cleanCD, "cd"))
+	if rest == "" {
+		return nil
+	}
+	var tokens []pureCDToken
+	var cur strings.Builder
+	inToken := false
+	quotedFirst := false
+	prefixQuoted := false
+	seenUnquotedSlash := false
+	var quote byte
+	escaped := false
+
+	flush := func() {
+		if inToken {
+			tokens = append(tokens, pureCDToken{
+				val:          cur.String(),
+				quotedFirst:  quotedFirst,
+				prefixQuoted: prefixQuoted,
+			})
+			cur.Reset()
+			inToken = false
+			quotedFirst = false
+			prefixQuoted = false
+			seenUnquotedSlash = false
+		}
+	}
+
+	for i := 0; i < len(rest); i++ {
+		ch := rest[i]
+		if escaped {
+			if !inToken {
+				inToken = true
+				quotedFirst = true
+			}
+			if !seenUnquotedSlash {
+				prefixQuoted = true
+			}
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if quote == '"' && ch == '\\' {
+				if !inToken {
+					inToken = true
+					quotedFirst = true
+				}
+				if !seenUnquotedSlash {
+					prefixQuoted = true
+				}
+				// POSIX / GNU Bash 规则：双引号内反斜杠仅对 $、`、"、\ 与换行续行具备转义语义，
+				// 对其余字符（如 \/、\a）必须原样保留字面反斜杠。
+				if i+1 < len(rest) {
+					next := rest[i+1]
+					switch next {
+					case '$', '`', '"', '\\':
+						cur.WriteByte(next)
+						i++
+						continue
+					case '\n':
+						i++
+						continue
+					}
+				}
+				cur.WriteByte(ch)
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			if !inToken {
+				inToken = true
+				quotedFirst = true
+			}
+			if !seenUnquotedSlash {
+				prefixQuoted = true
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ' ' || ch == '\t' {
+			flush()
+			continue
+		}
+		if ch == '\\' {
+			if !inToken {
+				inToken = true
+				quotedFirst = true
+			}
+			if !seenUnquotedSlash {
+				prefixQuoted = true
+			}
+			escaped = true
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			if !inToken {
+				inToken = true
+				quotedFirst = true
+			}
+			if !seenUnquotedSlash {
+				prefixQuoted = true
+			}
+			quote = ch
+			continue
+		}
+		if !inToken {
+			inToken = true
+		}
+		if ch == '/' {
+			seenUnquotedSlash = true
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return tokens
+}
+
+func isValidCDFlag(flag string) bool {
+	if len(flag) < 2 || flag[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(flag); i++ {
+		switch flag[i] {
+		case 'L', 'P', 'e', '@':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// buildPureCDExecCommand 保留给单测及调用方直接获取纯 cd 的包装命令字符串。
+func buildPureCDExecCommand(cleanCD, cwd, prevCwd string) string {
+	execCode, localErr := preparePureCDExec(cleanCD, cwd, prevCwd)
+	if localErr != "" {
+		return fmt.Sprintf("echo %s >&2; exit 1", shellSingleQuote(localErr))
+	}
+	return execCode
+}
+
+// preparePureCDExec 按真实 GNU Bash 语义构造纯 cd 执行命令：
+//  1. 去引号在调用内建 cd 前完成，因此 cd "-" / cd '-' / cd \- 与 cd - 同语义均切回会话 prevCwd；
+//  2. cd -- -（及带合法选项如 cd -P -- -）改写为 cd [flags] -- ./- 并走 cwdGuardSuffix，
+//     杜绝无状态子进程前置 cd '<cwd>' 设置 OLDPWD 后把 -- - 劫持切回子进程启动目录；
+//  3. 仅首个未引用 '/' 之前无任何引号/转义的波浪号（如 ~、~/sub、~/"my dir"）及真实绝对路径免依赖旧 cwd；
+//     cd "\/tmp"、cd ~"sub"、cd ~\sub 等均按相对路径走 cwdGuardSuffix。
+func preparePureCDExec(cleanCD, cwd, prevCwd string) (execCode string, localErr string) {
+	tokens := tokenizePureCDArgs(cleanCD)
+	var flags []string
+	var operands []pureCDToken
+	endOfOpts := false
+	isPrevDash := false
+
+	for _, tok := range tokens {
+		if !endOfOpts {
+			if tok.val == "--" {
+				endOfOpts = true
+				continue
+			}
+			if tok.val == "-" {
+				isPrevDash = true
+				operands = append(operands, tok)
+				continue
+			}
+			if strings.HasPrefix(tok.val, "-") && isValidCDFlag(tok.val) {
+				flags = append(flags, tok.val)
+				continue
+			}
+		}
+		operands = append(operands, tok)
+	}
+
+	if len(operands) == 0 {
+		// cd / cd -P / cd -- ：无目标参数即切回家目录，不依赖旧 cwd。
+		return cleanCD + " && pwd", ""
+	}
+	if len(operands) == 1 && isPrevDash {
+		if prevCwd == "" {
+			return "", "尚无上一个工作目录，请先切换到有效目录"
+		}
+		if len(flags) > 0 {
+			return fmt.Sprintf("cd %s -- %s && pwd", strings.Join(flags, " "), shellSingleQuote(prevCwd)), ""
+		}
+		return fmt.Sprintf("cd -- %s && pwd", shellSingleQuote(prevCwd)), ""
+	}
+	if len(operands) == 1 && endOfOpts && operands[0].val == "-" {
+		literalDashCmd := "cd -- ./-"
+		if len(flags) > 0 {
+			literalDashCmd = fmt.Sprintf("cd %s -- ./-", strings.Join(flags, " "))
+		}
+		if cwd != "" {
+			return fmt.Sprintf("cd %s"+cwdGuardSuffix+"%s && pwd", shellSingleQuote(cwd), literalDashCmd), ""
+		}
+		return literalDashCmd + " && pwd", ""
+	}
+	if len(operands) == 1 {
+		target := operands[0]
+		if strings.HasPrefix(target.val, "/") || (!target.prefixQuoted && strings.HasPrefix(target.val, "~")) {
+			return cleanCD + " && pwd", ""
+		}
+	}
+	if cwd != "" {
+		return fmt.Sprintf("cd %s"+cwdGuardSuffix+"%s && pwd", shellSingleQuote(cwd), cleanCD), ""
+	}
+	return cleanCD + " && pwd", ""
+}
+
 func parseWSInput(raw []byte) (cmd, lang, frameType string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
@@ -936,6 +1243,32 @@ func writeWSError(w http.ResponseWriter, statusCode int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"detail": message,
 	})
+}
+
+var errTerminalCommandCanceled = errors.New("本次命令已取消")
+
+// sanitizeTerminalExecError 将交互终端错误帧收口为受控中文提示，屏蔽底层数据库与本机路径报错。
+func sanitizeTerminalExecError(nodeID string, err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, errTerminalCommandCanceled),
+		errors.Is(err, ErrNodeNotFound),
+		errors.Is(err, ErrNodeStopped),
+		errors.Is(err, ErrSimulationNode),
+		errors.Is(err, ErrInvalidInput),
+		errors.Is(err, ErrNodeExecBusy),
+		errors.Is(err, ErrExecutorUnavailable),
+		errors.Is(err, ErrRemoteUnavailable):
+		return err.Error()
+	default:
+		log.Printf("[工作台终端] 节点 %s 执行或落库底层异常：%s", nodeID, redactWorkbenchLogError(err.Error()))
+		if strings.Contains(err.Error(), "保存工作台执行历史") {
+			return "保存命令执行历史失败，请稍后重试"
+		}
+		return "执行远程命令失败，请稍后重试"
+	}
 }
 
 type terminalRegistration struct {

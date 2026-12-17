@@ -87,7 +87,11 @@ const hasOverride = computed(() =>
 );
 
 function applyPrefill(p: { id: number; text: string; params?: Record<string, unknown> }): void {
-  if (operation.value !== "speech") return;
+  if (!capabilities.value.speech) return;
+  // 双能力音频模型当前处于「转写音频」子视图时，复用语音合成归档需先切回「语音合成」再完整回填
+  if (operation.value !== "speech") {
+    operation.value = "speech";
+  }
   applyingPrefill = true;
   try {
     if (p.text) {

@@ -249,15 +249,20 @@ func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
 }
 func (p *CLIProfile) sessionsVia(ctx context.Context, dial DialContextFunc) ([]CLIListedSession, error) {
 	var env []string
+	var bridge *cliProxyBridge
 	if dial != nil {
-		bridge, err := startCLIProxyBridge(dial)
+		var err error
+		bridge, err = startCLIProxyBridge(dial)
 		if err != nil {
 			return nil, fmt.Errorf("%w：清单出口不可用", ErrCLIProxyFailed)
 		}
-		defer bridge.Close()
 		env = buildCLIProxyOverrideEnv(bridge.ProxyURL())
 	}
 	output, err := p.runWithEnv(ctx, env, "sessions")
+	if bridge != nil {
+		_ = bridge.Close()
+		err = wrapCLIProxyBridgeError(bridge, err)
+	}
 	if errors.Is(err, errCLIReply) {
 		return nil, errCLISessionReply
 	}

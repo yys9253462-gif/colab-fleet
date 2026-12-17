@@ -84,6 +84,9 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 	if profile != nil {
 		rows, info, err := profile.TryReviewInventory(ctx, email)
 		if err != nil {
+			if errors.Is(err, colab.ErrCLIIdentityMismatch) {
+				b.EvictAccountCLICache(req.AccountID)
+			}
 			if len(req.Claims) == 0 || info == nil || !errors.Is(err, colab.ErrAllocationPreflight) {
 				return out, err
 			}
@@ -113,10 +116,18 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			return priority[b.ColabEndpoint] - priority[a.ColabEndpoint]
 		})
 	}
-	measureReviewCards(parent, started, cards, func(probe context.Context, card *racer.AllocateResult) {
-		measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
-	})
+	if !req.SkipMeasure {
+		measureReviewCards(parent, started, cards, func(probe context.Context, card *racer.AllocateResult) {
+			measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
+		})
+	}
 	return out, nil
+}
+
+// isAnonymousCLICard 识别复核找回但缺少本地会话名的官方命令行实例：
+// 这类实例无法打开隧道测显存，按产品约定直接交由引擎双查释放，绝不延期实测或占用探测预算。
+func isAnonymousCLICard(card *racer.AllocateResult) bool {
+	return card != nil && card.ManagedCLI && !card.PublicV1Beta && strings.TrimSpace(card.CLISessionName) == ""
 }
 
 func measureReviewCards(parent context.Context, started time.Time, cards []*racer.AllocateResult, measure func(context.Context, *racer.AllocateResult)) {
@@ -125,7 +136,7 @@ func measureReviewCards(parent context.Context, started time.Time, cards []*race
 	// 慢清单后仅队首可尝试使用不足一整份的余量。上一张卡耗尽预算时，后续卡照常延期。
 	slow := time.Since(started) >= 30*time.Second
 	for _, card := range cards {
-		if card.GPUType != "A100" {
+		if card == nil || card.GPUType != "A100" || isAnonymousCLICard(card) {
 			continue
 		}
 		remaining := time.Until(deadline)
@@ -214,11 +225,17 @@ func recentAnonymousClaim(c racer.ReviewClaim) bool {
 	return !c.ObservedAt.IsZero() && age >= 0 && age <= 10*time.Minute
 }
 
+// cliUsageLagged 判断官方命令行用量接口的实例计数是否滞后于当前已可见会话清单（S55-P1-05 / M02-04）。
+func cliUsageLagged(info *colab.CCUInfo, rowCount int) bool {
+	return info != nil && info.AssignmentsCount < rowCount
+}
+
 func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.CLIListedSession, info *colab.CCUInfo) error {
 	if info == nil || info.BalanceUnavailable {
 		return errors.New("CLI 未返回可核对的用量")
 	}
-	lagged := info.AssignmentsCount < len(rows)
+	lagged := cliUsageLagged(info, len(rows))
+	out.UsageLagged = lagged
 	namedOnly := lagged || out.Uncertain
 	if !lagged {
 		if _, err := colab.LegacyInventoryEndpoints(info, colab.CLIAssignments(rows)); err != nil {
@@ -300,6 +317,31 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 	return reviewWebWithPeers(ctx, cli, token, req, out, nil)
 }
 
+const publicOpConsistencyWindow = 5 * time.Minute
+
+func withinPublicOpConsistencyWindow(claim racer.ReviewClaim, now time.Time) bool {
+	if claim.ObservedAt.IsZero() {
+		return true
+	}
+	return now.Sub(claim.ObservedAt) <= publicOpConsistencyWindow
+}
+
+// isPublicOperationNotFoundErr 判定公开接口后台操作查询返回谷歌标准结构化 NOT_FOUND 404，
+// 避免将代理网关非标 HTML 404 误当成历史操作过期。
+func isPublicOperationNotFoundErr(err error) bool {
+	var apiErr *colab.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || errors.Is(err, colab.ErrInvalidAllocationReply) {
+		return false
+	}
+	return strings.Contains(apiErr.Message, "NOT_FOUND")
+}
+
+// isIgnorableNotebookLookupErr 判定旧网页笔记本查询的确定性可忽略错误：仅 404（无对应笔记本）与 412（配额已满）可沿用原清单项继续核对。
+func isIgnorableNotebookLookupErr(err error) bool {
+	var apiErr *colab.APIError
+	return errors.Is(err, colab.ErrTooManyAssignments) || (errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound)
+}
+
 func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, req racer.ReviewRequest, out *racer.ReviewSnapshot, round *racer.WebRound) error {
 	var info *colab.CCUInfo
 	var err error
@@ -347,16 +389,53 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 				return err
 			}
 			if item == nil {
-				if claim.Operation != "" {
-					busy, e := cli.PublicOperationPending(ctx, token, claim.Operation)
-					if e != nil {
+				if claim.Operation == "" {
+					continue
+				}
+				state, e := cli.PublicOperationState(ctx, token, claim.Operation)
+				if e != nil {
+					// 历史后台操作记录过期返回谷歌标准 NOT_FOUND 404：仅在超出有界最终一致性窗口、
+					// 清单未见且二次 GetAssignment 复查仍严格 404 时放行收敛，避免已删实例永久报错死锁。
+					if !seen[claim.Endpoint] && !withinPublicOpConsistencyWindow(claim, time.Now().UTC()) && isPublicOperationNotFoundErr(e) {
+						recheckItem, recheckErr := cli.GetAssignment(ctx, token, claim.Endpoint)
+						if recheckErr != nil {
+							return recheckErr
+						}
+						if recheckItem == nil {
+							continue
+						}
+						item = recheckItem
+					} else {
 						return e
 					}
-					if busy {
+				} else {
+					switch state {
+					case colab.PublicOperationStatusFailed:
+						continue
+					case colab.PublicOperationStatusPending:
 						out.Uncertain = true
+						continue
+					case colab.PublicOperationStatusSucceeded:
+						// 后台操作已成功但首次 GetAssignment 撞上严格 404：当轮立即二次复查尝试认领或回收。
+						recheckItem, recheckErr := cli.GetAssignment(ctx, token, claim.Endpoint)
+						if recheckErr != nil {
+							return recheckErr
+						}
+						if recheckItem != nil {
+							item = recheckItem
+						} else {
+							// 二次仍严格 404：清单仍见或尚在有界一致性窗口内时保持 Uncertain，
+							// 超窗且清单亦未见时允许结合引擎稳定空读收敛，防止已删实例永久死锁隔离。
+							if seen[claim.Endpoint] || withinPublicOpConsistencyWindow(claim, time.Now().UTC()) {
+								out.Uncertain = true
+							}
+							continue
+						}
+					default:
+						out.Uncertain = true
+						continue
 					}
 				}
-				continue
 			}
 			if !seen[item.Endpoint] {
 				// 运行时按编号已存在，但列表仍未更新。
@@ -366,9 +445,15 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 			}
 		} else {
 			if row, ok := pending[claim.Endpoint]; ok && claim.Endpoint != "" {
-				// 端点已写回线索（如上轮延期实测）时清单项可能缺地址、令牌或卡型，按笔记本补齐；查不到时沿用清单项。
+				// 端点已写回线索（如上轮延期实测）时清单项可能缺地址、令牌或卡型，按笔记本补齐；
+				// 仅在 404 或 412 时沿用原清单项，其余非确定性、鉴权或限流错误必须立即上抛以触发重试或账号门控。
 				if claim.NotebookHash != "" && incompleteListedAssignment(row) {
-					if linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator); e == nil && linked != nil && linked.Endpoint == claim.Endpoint {
+					linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator)
+					if e != nil {
+						if !isIgnorableNotebookLookupErr(e) {
+							return e
+						}
+					} else if linked != nil && linked.Endpoint == claim.Endpoint {
 						row = fillListedAssignment(row, *linked)
 					}
 				}
@@ -377,8 +462,7 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 				linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator)
 				if e != nil {
 					// 404 无对应笔记本，412 只说明配额已满。都要继续核对其他线索、清单和官方计数。
-					var apiErr *colab.APIError
-					if errors.Is(e, colab.ErrTooManyAssignments) || (errors.As(e, &apiErr) && apiErr.StatusCode == http.StatusNotFound) {
+					if isIgnorableNotebookLookupErr(e) {
 						continue
 					}
 					return e

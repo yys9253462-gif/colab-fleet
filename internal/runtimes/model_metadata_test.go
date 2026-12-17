@@ -32,13 +32,7 @@ func TestModelMetadataBoundaries(t *testing.T) {
 }
 
 func TestModelMetadataAtomicPublish(t *testing.T) {
-	py, err := exec.LookPath("python3")
-	if err != nil {
-		py, err = exec.LookPath("python")
-	}
-	if err != nil {
-		t.Skip("未找到 Python")
-	}
+	py := requirePythonForTest(t)
 	script, err := RenderLaunchPortGuard(8200, "MiniMaxAI/MiniMax-H3", time.Time{})
 	if err != nil {
 		t.Fatal(err)

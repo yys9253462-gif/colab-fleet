@@ -560,7 +560,7 @@ func (s *Service) forwardChatStreamWithPolicy(
 			break
 		}
 	}
-	if r.Context().Err() != nil {
+	if !(sawDone && streamStatus == http.StatusOK) && r.Context().Err() != nil {
 		streamStatus, streamErrMsg = 499, "客户端在流式输出途中断开连接"
 	} else if streamStatus >= 400 && streamStatus != 499 {
 		errType := strings.TrimSpace(streamErrType)

@@ -402,15 +402,13 @@ func (s *Service) syncWebADC(ctx context.Context, id string, cfg colab.OAuthConf
 	if creds.ClientID == "" || creds.ClientID != cfg.ClientID || cfg.ClientSecret == "" || creds.RefreshToken == "" {
 		return fmt.Errorf("%w：网页授权客户端已变更，请重新授权", ErrConflict)
 	}
-	if webADCMatches(dir, cfg, creds.RefreshToken) {
-		return nil
-	}
+	// 先获取进程内按账号串行锁再检查磁盘凭据，防止 Windows 上并发读句柄与原子重命名撞车报 Access is denied，
+	// 同时在无争用快路径下仅做内存同步、复查命中即直接返回而不碰跨进程文件锁。
 	unlockADC, err := s.lockWebADCSync(ctx, id)
 	if err != nil {
 		return err
 	}
 	defer unlockADC()
-	// 拿到进程内账号锁后复查磁盘凭据是否已由前序并发请求写好，避免无谓争抢非阻塞文件锁。
 	if webADCMatches(dir, cfg, creds.RefreshToken) {
 		return nil
 	}

@@ -1,6 +1,7 @@
 package runtimes
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -8,10 +9,7 @@ import (
 
 // 克隆音色：参考录音必须真正传进 VoxCPM / OmniVoice / Chatterbox；版本不支持时明确报错而不是悄悄用默认音色。
 func TestR18VoiceCloneArgumentsReachModels(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	py := requirePythonForTest(t)
 	check := `
 import ast, base64, inspect, os, re, sys, tempfile
 from pathlib import Path
@@ -67,10 +65,23 @@ else: raise AssertionError("kokoro accepted a reference")
 try: forward(Vox(), "voxcpm", req(reference_audio_b64="bm90LXdhdg=="), None)
 except HTTPException as e: assert e.status_code == 422
 else: raise AssertionError("non-WAV reference accepted")
+if hasattr(os, "getuid") and os.environ.get("NEXUS_BAD_RUN_DIR"):
+    os.environ["NEXUS_RUN_DIR"] = os.environ["NEXUS_BAD_RUN_DIR"]
+    try: forward(Vox(), "voxcpm", req(), None)
+    except HTTPException as e: assert e.status_code == 422 and "权限" in e.detail
+    else: raise AssertionError("0755 NEXUS_RUN_DIR must be rejected")
 print("CLONE_OK")
 `
+	runDir := t.TempDir()
+	if err := os.Chmod(runDir, 0o700); err != nil {
+		t.Fatalf("收紧测试运行目录权限失败: %v", err)
+	}
+	badRunDir := t.TempDir()
+	if err := os.Chmod(badRunDir, 0o755); err != nil {
+		t.Fatalf("设置反例运行目录权限失败: %v", err)
+	}
 	cmd := exec.Command(py, "-X", "utf8", "-I", "-c", check)
-	cmd.Env = []string{"NEXUS_RUN_DIR=" + t.TempDir()}
+	cmd.Env = []string{"NEXUS_RUN_DIR=" + runDir, "NEXUS_BAD_RUN_DIR=" + badRunDir}
 	cmd.Stdin = strings.NewReader(MultimodalServerSource())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "CLONE_OK") {

@@ -510,10 +510,10 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = panelUpdateTasksIdle(ctx, store); err != nil {
+	if err = panelUpdateTasksIdleInMode(ctx, store, s.Mode); err != nil {
 		return err
 	}
-	release, err := suspendPanelRaces(ctx, store)
+	release, err := suspendPanelRacesInMode(ctx, store, s.Mode)
 	if err != nil {
 		return err
 	}
@@ -567,10 +567,10 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = panelUpdateTasksIdle(ctx, store); err != nil {
+	if err = panelUpdateTasksIdleInMode(ctx, store, s.Mode); err != nil {
 		return err
 	}
-	if err := verifyPanelRacesSuspended(ctx, store); err != nil {
+	if err := verifyPanelRacesSuspendedInMode(ctx, store, s.Mode); err != nil {
 		return err
 	}
 	var parent windows.Handle

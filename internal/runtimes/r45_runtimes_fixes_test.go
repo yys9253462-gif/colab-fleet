@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,7 +31,11 @@ func TestR45P1PortCleanupCollectsTreeBeforeKillAndReadsPIDFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 写入自定义配方在未监听端口前登记的 PID 文件，以及解析器临时参数文件。
-	if err := os.WriteFile(filepath.Join(runDir, "nexus_port_8090.pid"), []byte("32001\n"), 0o600); err != nil {
+	customPID := "32001"
+	if runtime.GOOS == "linux" {
+		customPID = strconv.Itoa(startRealSleepProcess(t))
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "nexus_port_8090.pid"), []byte(customPID+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(runDir, "nexus_vllm_parser_8090.args"), []byte("--tool-call-parser hermes\n"), 0o600); err != nil {
@@ -92,8 +97,8 @@ ps() {
       # 显存核心工作子进程命令行不含端口也不含引擎入口关键字。
       echo "${TEST_UID} 31002 ${_worker_ppid} VLLM::EngineCore_DP0 --gpu-worker"
       # 自定义 exec 配方进程（尚未监听端口且不含引擎白名单关键字，仅在 nexus_port_8090.pid 中登记）。
-      echo "${TEST_UID} 32001 1 python3 custom_srv.py --download-weights"
-      echo "${TEST_UID} 32002 32001 python3 custom_child_worker.py"
+      echo "${TEST_UID} ` + customPID + ` 1 python3 custom_srv.py --download-weights"
+      echo "${TEST_UID} 32002 ` + customPID + ` python3 custom_child_worker.py"
       # 其他用户的同端口进程（严禁误杀）。
       echo "${TEST_OTHER_UID} 39001 1 python3 -m vllm.entrypoints.openai.api_server --port 8090"
       echo "${TEST_OTHER_UID} 39002 39001 VLLM::EngineCore_OtherUser"
@@ -153,7 +158,7 @@ rm() {
 	}
 	rawKill, _ := os.ReadFile(killLog)
 	killText := " " + strings.ReplaceAll(string(rawKill), "\n", " ") + " "
-	for _, want := range []string{"31001", "31002", "32001", "32002"} {
+	for _, want := range []string{"31001", "31002", customPID, "32002"} {
 		if !strings.Contains(killText, " "+want+" ") {
 			t.Errorf("漏杀目标进程或子孙进程 %s，实际 kill 记录:\n%s", want, string(rawKill))
 		}
@@ -631,8 +636,12 @@ curl() { return 7; }
 	}
 
 	// 场景 B：已落盘 PID 文件指向自定义 exec 进程（命令行不含任何端口或引擎关键字） -> 必须为 ALIVE=1
-	outPID, _ := runProbeCase("pid_file_alive", "64200\n", `
-      echo "${TEST_UID} 64200 1 S python3 /opt/custom/my_engine.py"
+	alivePID := "64200"
+	if runtime.GOOS == "linux" {
+		alivePID = strconv.Itoa(startRealSleepProcess(t))
+	}
+	outPID, _ := runProbeCase("pid_file_alive", alivePID+"\n", `
+      echo "${TEST_UID} `+alivePID+` 1 S python3 /opt/custom/my_engine.py"
 `)
 	if !strings.Contains(outPID, "__NEXUS_ALIVE__:1") {
 		t.Fatalf("有效 PID 文件指向的存活自有进程应识别为 ALIVE=1，实际输出:\n%s", outPID)

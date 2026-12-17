@@ -172,7 +172,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		   (SELECT COALESCE(MAX(using_default_password), 0) FROM admin_auth WHERE id = 1),
 		   (SELECT COUNT(1) FROM admin_sessions WHERE revoked = 0 AND expires_at > ?),
 		   (SELECT COUNT(1) FROM audit_logs WHERE action = 'auth.login_failed' AND `+utcTimelineIsCanonicalSQL+` AND (`+utcTimelineKeySQL+`) >= ?),
-		   (SELECT CASE WHEN EXISTS(SELECT 1 FROM audit_logs WHERE action = 'auth.login_failed' AND NOT (`+utcTimelineIsCanonicalSQL+`)) THEN 1 ELSE 0 END)`,
+		   (SELECT CASE WHEN EXISTS(SELECT 1 FROM audit_logs WHERE action = 'auth.login_failed' AND `+utcTimelineIsNonCanonicalSQL+`) THEN 1 ELSE 0 END)`,
 		nowISO, sevenDaysAgoKey,
 	).Scan(
 		&cntAccounts, &cntPoolNodes, &cntDeployments, &cntLedger,
@@ -185,7 +185,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		return report, fmt.Errorf("读取系统核心状态失败: %w", coreErr)
 	}
 	if nonCanonicalFailed != 0 {
-		rows, qErr := tx.QueryContext(ctx, `SELECT created_at FROM audit_logs WHERE action = 'auth.login_failed' AND NOT (`+utcTimelineIsCanonicalSQL+`)`)
+		rows, qErr := tx.QueryContext(ctx, `SELECT created_at FROM audit_logs WHERE action = 'auth.login_failed' AND `+utcTimelineIsNonCanonicalSQL)
 		if qErr != nil {
 			return report, fmt.Errorf("读取非标准时间失败登录记录失败: %w", qErr)
 		}

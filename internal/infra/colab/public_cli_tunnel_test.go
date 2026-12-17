@@ -34,6 +34,13 @@ import (
 // do not have the optional official CLI installed.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "--config" {
+		if len(os.Args) > 2 {
+			if mode, err := os.ReadFile(filepath.Join(filepath.Dir(os.Args[2]), "fixture-s54-net")); err == nil {
+				if rc, handled := runS54ColabNetFixture(filepath.Dir(os.Args[2]), strings.TrimSpace(string(mode)), os.Args[1:]); handled {
+					os.Exit(rc)
+				}
+			}
+		}
 		if os.Getenv("PYTHON_KEYRING_BACKEND") == "keyrings.alt.file.PlaintextKeyring" {
 			os.Exit(runProfileCLIFixture(os.Args[1:]))
 		}

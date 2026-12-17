@@ -37,6 +37,10 @@ type TaskLog = Partial<components["schemas"]["RacerLogEntry"]>;
 type ProgressTask = Pick<components["schemas"]["RacerTaskOut"],
   "id" | "status" | "finished_at" | "logs" | "max_attempts" | "zero_cu_t4">;
 
+const STOP_RECHECK_UNCONFIRMED_RE = /仍有\s*\d+\s*个账号.*未能确认|回执自动核对未能确认/;
+const STOP_RECHECK_CLEARED_RE = /已自动核对全部待核对回执，没有新增计费/;
+const CLEAN_PROXY_RECHECK_RE = /连续三次核对未见新增|后台再复查一轮后自动恢复/;
+
 const waitLabels = ["等待账号权限更新", "等待人工处理未定位实例", "等待核对", "等待可用账号", "等待可用代理", "等待数据库恢复", "等待重试入池"];
 
 // 只留每个任务最后的轮次状态、每个账号最后的隔离状态和续跑标记。
@@ -104,23 +108,46 @@ export function unresolvedReleaseUnconfirmed(
     if (!event.task_id || event.task_id === task.id) combined.push(event);
   }
   const resumed: Array<{ entry: TaskLog; index: number }> = [];
+  const clearedAll: Array<{ entry: TaskLog; index: number }> = [];
   combined.forEach((entry, index) => {
     if (entry.type === "account_resumed" && entry.account_id) {
       resumed.push({ entry, index });
     }
+    if (entry.type === "task_cancelled" && STOP_RECHECK_CLEARED_RE.test(entry.message || "")) {
+      clearedAll.push({ entry, index });
+    }
   });
-  return combined.filter((entry, index) => {
+  const pending = combined.filter((entry, index) => {
     if (entry.type !== "release_unconfirmed") return false;
+    if (clearedAll.some(({ entry: c, index: cIdx }) => isEventLater(c, entry, cIdx, index))) {
+      return false;
+    }
     if (!entry.account_id) return true;
     return !resumed.some(
       ({ entry: r, index: rIdx }) => r.account_id === entry.account_id && isEventLater(r, entry, rIdx, index)
     );
   });
+  if (pending.length > 0) return pending;
+  // 停机收尾自动复查若未确认但未单独补发 release_unconfirmed，需按终态总结日志兜底触发待核对告警
+  const stopUnconfirmed = combined.filter(
+    (entry, index) =>
+      (entry.type === "task_cancelled" || entry.type === "task_failed") &&
+      STOP_RECHECK_UNCONFIRMED_RE.test(entry.message || "") &&
+      !clearedAll.some(({ entry: c, index: cIdx }) => isEventLater(c, entry, cIdx, index))
+  );
+  return stopUnconfirmed;
 }
 
 export function racerProgress(task: ProgressTask, live?: Map<string, TaskLog>) {
   const hasUnconfirmedRelease = unresolvedReleaseUnconfirmed(task, live).length > 0;
-  const state = { label: "", reason: "", isolated: [] as string[], resumed: false, hasUnconfirmedRelease };
+  const state = {
+    label: "",
+    reason: "",
+    isolated: [] as string[],
+    rechecking: [] as string[],
+    resumed: false,
+    hasUnconfirmedRelease
+  };
   if (task.zero_cu_t4 || task.max_attempts !== 0 || !isActiveRacerTask(task) || isDrainingRacerTask(task)) {
     return state;
   }
@@ -137,7 +164,13 @@ export function racerProgress(task: ProgressTask, live?: Map<string, TaskLog>) {
   }
   state.resumed = latest.has("resume");
   for (const event of latest.values()) {
-    if (event.type === "account_isolated" && event.message) state.isolated.push(event.message);
+    if (event.type === "account_isolated" && event.message) {
+      if (CLEAN_PROXY_RECHECK_RE.test(event.message)) {
+        state.rechecking.push(event.message);
+      } else {
+        state.isolated.push(event.message);
+      }
+    }
   }
   return state;
 }

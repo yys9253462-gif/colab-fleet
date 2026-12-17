@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"os/exec"
 	"path"
 	"regexp"
 	"strings"
@@ -113,9 +114,14 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 	}
 	m := &DriveMount{stdin: stdin, stdout: stdout, stderr: stderr, done: make(chan struct{}), cancel: cancel, Started: time.Now()}
 	go func() {
-		m.waitErr = cmd.Wait()
+		defer cancel()
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
+			// 主进程已正常零退出，仅因派生助手持有继承管道触发 WaitDelay 排空结束，不得误判为挂载失败。
+			err = nil
+		}
+		m.waitErr = err
 		close(m.done)
-		cancel()
 	}()
 	deadline := time.NewTimer(90 * time.Second)
 	defer deadline.Stop()

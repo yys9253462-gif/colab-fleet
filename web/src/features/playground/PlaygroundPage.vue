@@ -557,10 +557,12 @@ function handleReuseTask(task: PlaygroundTask): void {
   const rawType = (task.task_type || "").toLowerCase();
   const reuseModel = (task.model || "").trim();
   const paramsObj = (task.params && typeof task.params === "object" ? task.params : {}) as Record<string, unknown>;
+  const matchedDep = onlineDeployments.value.find((d) => d.model_name.trim() === reuseModel);
+  const matchedOnlyAsr = Boolean(matchedDep && getDepTab(matchedDep) === "transcription");
   const isAsrTask =
     rawType === "transcription" ||
     String(paramsObj.operation || "").toLowerCase() === "transcription" ||
-    (rawType === "audio" && isTranscriptionModelName(reuseModel));
+    (rawType === "audio" && (isTranscriptionModelName(reuseModel) || matchedOnlyAsr));
   const targetTab: ActiveTab = isAsrTask
     ? "transcription"
     : rawType === "image" || rawType === "video" || rawType === "audio"
@@ -568,7 +570,7 @@ function handleReuseTask(task: PlaygroundTask): void {
     : "chat";
   lockedLaunchModel.value = reuseModel;
   activeTab.value = targetTab;
-  const matchedOnline = onlineDeployments.value.some((d) => d.model_name.trim() === reuseModel);
+  const matchedOnline = Boolean(matchedDep);
   if (matchedOnline) {
     customModelMode.value = false;
     selectedModel.value = reuseModel;

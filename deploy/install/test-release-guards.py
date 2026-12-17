@@ -346,5 +346,35 @@ class ComposeAndCaddyGuards(unittest.TestCase):
         self.assertIn("encode zstd gzip", example.split("handle {", 1)[1])
 
 
+class TestS54P278VerifyProjectInstallerCoverage(unittest.TestCase):
+    def test_s54_p2_78_verify_project_covers_all_deploy_installer_tests(self):
+        vp = load_module("verify_project_s54", "scripts/verify-project.py")
+        py_paths = [args[0] for _, args in vp.INSTALLER_PYTHON_CHECKS]
+        sh_entries = {args[0]: forbid_root for _, args, forbid_root in vp.INSTALLER_SHELL_CHECKS}
+        env_paths = [item.split("（", 1)[0].strip() for item in vp.INSTALLER_ENVIRONMENT_ONLY]
+
+        # 1) 核心离线回滚回归必须纳入 INSTALLER_SHELL_CHECKS 且不限制 root 身份。
+        self.assertIn("deploy/install/test-upgrade-rollback.sh", sh_entries)
+        self.assertFalse(sh_entries["deploy/install/test-upgrade-rollback.sh"])
+
+        # 2) 容器集成测试必须在受限清单中显式披露。
+        for env_script in ("deploy/test-container-apt.py", "deploy/test-container-live.sh"):
+            self.assertIn(env_script, env_paths)
+
+        # 3) 反向全覆盖守卫：deploy/install/test-* 与 deploy/test-* 零遗漏、零重复、零幽灵条目。
+        all_listed = py_paths + list(sh_entries.keys()) + env_paths
+        self.assertEqual(len(all_listed), len(set(all_listed)), f"安装器验收清单存在重复条目：{all_listed}")
+        for rel in all_listed:
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"验收清单引用了不存在的脚本：{rel}")
+
+        disk_scripts = sorted(
+            p.relative_to(REPO_ROOT).as_posix()
+            for pattern in ("deploy/install/test-*.sh", "deploy/install/test-*.py", "deploy/test-*.sh", "deploy/test-*.py")
+            for p in REPO_ROOT.glob(pattern)
+        )
+        missing = [rel for rel in disk_scripts if rel not in set(all_listed)]
+        self.assertEqual(missing, [], f"verify-project.py 遗漏安装/容器测试脚本：{missing}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

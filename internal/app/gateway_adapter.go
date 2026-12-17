@@ -25,10 +25,15 @@ func (b *colabRuntimeBridge) ResolveEndpoint(ctx context.Context, nodeID, endpoi
 func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, deploymentID, nodeID, endpointURL, protocol string) (string, error) {
 	cacheKey := deploymentID + "|" + nodeID + "|" + protocol + "|" + endpointURL
 	if hit, ok := b.routeCache.get(cacheKey); ok {
-		if localURL, err := b.forwardResolved(ctx, nodeID, endpointURL, hit); err == nil {
+		localURL, err := b.forwardResolved(ctx, nodeID, endpointURL, hit)
+		if err == nil {
 			return localURL, nil
 		}
-		// 缓存转发失败时联动失效路由缓存与旧隧道并推进代际，避免继续复用僵尸连接。
+		// 客户端主动取消或请求上下文超时绝非底层共享隧道故障，立即返回错误，严禁误拆健康持久化隧道或清空热路由缓存。
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return "", err
+		}
+		// 非调用方取消引起的缓存转发失败时，联动失效路由缓存与旧隧道并推进代际，避免继续复用僵尸连接。
 		b.invalidateNodeTunnelAndRoute(nodeID)
 	}
 	startGen := b.routeCache.gen(nodeID)

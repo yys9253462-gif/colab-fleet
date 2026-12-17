@@ -40,6 +40,10 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
 	maxLen := extractIntParam(mergedParams, recipe.WorkflowJSON, "max_model_len", 16384)
 	quant := extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", recipe.DefaultQuant)
+	if isNativeNonBNBINT4Repo(modelID) && strings.EqualFold(quant, "int4") {
+		// 非 bitsandbytes 原生 INT4 预量化仓库由 vLLM 自动识别 config.json，不得强注 bitsandbytes 与 REQUIRE_BNB=1。
+		quant = ""
+	}
 	pkgs := extractStringSlice(recipe.WorkflowJSON, "packages")
 	// 若用户基于内置配方覆盖了不同的 model_id 且未显式指定解析器，则不沿用旧模型的预设解析器，交由启动器按新模型自动探测。
 	wfForParser := recipe.WorkflowJSON
@@ -256,7 +260,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			return "", fmt.Errorf("内置语音转写服务端脚本包含非法控制字符，已拦截")
 		}
 		asrDelim := randomHeredocDelimiter("NEXUS_ASR_CODE_", pySrc)
-		verifyMods := "fastapi, uvicorn, numpy, soundfile, transformers, accelerate"
+		verifyMods := "fastapi, uvicorn, numpy, soundfile, huggingface_hub, transformers, accelerate"
 		if asrEngine == "sensevoice" {
 			verifyMods = "fastapi, uvicorn, numpy, soundfile, funasr, modelscope, huggingface_hub"
 		}
@@ -274,7 +278,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			"  export PATH=\"$NEXUS_ASR_ENV_ROOT/bin:$PATH\"\n" +
 			"fi\n" +
 			"NEXUS_ASR_CUDA_BEFORE=$(\"$NEXUS_ASR_PY\" -c \"import torch; print(1 if torch.cuda.is_available() else 0)\" 2>/dev/null || echo 0)\n" +
-			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "\" >/dev/null 2>&1; then\n" +
+			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "; from fastapi.dependencies.utils import ensure_multipart_is_installed; ensure_multipart_is_installed()\" >/dev/null 2>&1; then\n" +
 			"  \"$NEXUS_ASR_PY\" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
 			"fi\n" +
 			"if [ \"$NEXUS_ASR_CUDA_BEFORE\" = \"1\" ]; then\n" +
@@ -488,11 +492,10 @@ func declaredGatewayProtocol(workflow map[string]any) catalog.Protocol {
 	return catalog.NormalizeDeclaredProtocol(extractStringParam(nil, workflow, "gateway_protocol", ""))
 }
 
-// tts-server 引擎由 multimodal_server.py 承载，只提供语音合成。克隆或社区导入的配方未显式声明协议时，
-// 与内置配方一样按语音合成登记，避免网关把语音转写请求路由过去。
+// 由 AudioAdapter（tts-server / multimodal_server.py）实际承载的配方只提供语音合成。
+// 按实际运行适配器判定，避免省略 engine 时漏判，也避免克隆后切自定义 start_command 被误锁死。
 func isUndeclaredTTSServer(recipe RecipeOut) bool {
-	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
-	return eng == string(catalog.EngineTTSServer) && declaredGatewayProtocol(recipe.WorkflowJSON) == ""
+	return declaredGatewayProtocol(recipe.WorkflowJSON) == "" && ResolveAdapter(recipe).EngineKind() == string(catalog.EngineTTSServer)
 }
 
 func validateAudioStartCommand(workflow map[string]any) error {
@@ -562,7 +565,7 @@ func resolveProtocolAndScopes(recipe RecipeOut) (protocol string, scopes []strin
 		proto = catalog.ProtocolAudioSpeech
 	} else if !recipe.Builtin {
 		switch declared := declaredGatewayProtocol(recipe.WorkflowJSON); declared {
-		case catalog.ProtocolImage, catalog.ProtocolVideo, catalog.ProtocolAudio, catalog.ProtocolAudioSpeech, catalog.ProtocolAudioTranscriptions:
+		case catalog.ProtocolChat, catalog.ProtocolImage, catalog.ProtocolVideo, catalog.ProtocolAudio, catalog.ProtocolAudioSpeech, catalog.ProtocolAudioTranscriptions:
 			proto = declared
 		}
 	}

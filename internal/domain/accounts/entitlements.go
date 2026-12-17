@@ -52,6 +52,7 @@ type entitlementCache struct {
 	IncreaseCU          float64  `json:"increase_cu,omitempty"`
 	IntervalDays        int      `json:"interval_days,omitempty"`
 	hardwareSnapshot
+	HardwareUnsupported     bool   `json:"hardware_unsupported,omitempty"`
 	AttemptedAt             string `json:"attempted_at,omitempty"`
 	SubscriptionTier        string `json:"subscription_tier,omitempty"`
 	SubscriptionStatus      string `json:"subscription_status,omitempty"`
@@ -90,9 +91,11 @@ func (c entitlementCache) subscriptionDue(now time.Time) bool {
 
 func (c entitlementCache) refreshDue(now time.Time) bool {
 	// 闲置账号的定期查询独立于排除名单的有效期，名单过期后按未知放行。
+	// 仅硬件查询成功或上游明确返回成功但不提供硬件清单（如公开 v1beta）且订阅态稳定时采用 12 小时周期；
+	// 本次请求失败（info == nil）一律维持 1 小时快速退避重试。
 	ttl := time.Hour
 	stableSubscription := c.SubscriptionStatus == "ok" || c.SubscriptionStatus == "api_disabled" || c.SubscriptionStatus == "permission_denied"
-	if c.HardwareStatus == "ok" || (c.HardwareStatus == "unavailable" && stableSubscription) {
+	if c.HardwareStatus == "ok" || (c.HardwareStatus == "unavailable" && c.HardwareUnsupported && stableSubscription) {
 		ttl = 12 * time.Hour
 	}
 	return c.subscriptionDue(now) || !recentObservation(c.AttemptedAt, now, ttl)
@@ -108,13 +111,15 @@ func (c entitlementCache) observe(info *colab.CCUInfo, now time.Time, probe bool
 		c.observeBalance(info, now)
 	}
 	c.HardwareStatus = "unavailable"
-	if info != nil && info.Hardware != nil {
-		h := info.Hardware
-		if h.EligibleGPUs != nil || h.IneligibleGPUs != nil || h.EligibleTPUs != nil || h.IneligibleTPUs != nil {
+	c.HardwareUnsupported = false
+	if info != nil {
+		if h := info.Hardware; h != nil && (h.EligibleGPUs != nil || h.IneligibleGPUs != nil || h.EligibleTPUs != nil || h.IneligibleTPUs != nil) {
 			c.hardwareSnapshot = hardwareSnapshot{
 				EligibleGPUs: h.EligibleGPUs, IneligibleGPUs: h.IneligibleGPUs, EligibleTPUs: h.EligibleTPUs, IneligibleTPUs: h.IneligibleTPUs,
 				HardwareStatus: "ok", HardwareCheckedAt: stamp,
 			}
+		} else {
+			c.HardwareUnsupported = true
 		}
 	}
 	if probe || info != nil && info.SubscriptionStatus != "" {
@@ -143,6 +148,11 @@ func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {
 	a.Entitlements = v
 	if n, ok := planQuota[plan]; ok {
 		v.GoogleAIPlan, v.GoogleAISource, v.MonthlyCU = plan, "manual", n
+		v.PlanConfidence, v.PlanStatus = "manual", "manual"
+		v.PlanReason = "套餐由你手动标注。没有匹配的月度记录时，暂不预测到账。"
+	}
+	if a.CLIManaged && !strings.EqualFold(a.Role, "storage") {
+		a.RecommendedGPU = RecommendGPUByBalance(a.CUBalance, a.Role)
 	}
 	if mode != string(core.ModeLive) || a.Role == "storage" {
 		return
@@ -165,23 +175,28 @@ func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {
 	if !v.HardwareFresh || v.EligibleGPUs == nil && v.IneligibleGPUs == nil {
 		return
 	}
-	// 建议不改变真实的硬件资格。优先考虑官方清单和按余额可维持的型号。
-	candidates := []string{}
-	if a.CUBalance >= 200 {
-		candidates = append(candidates, "G4-Blackwell-96GB")
-	}
-	if a.CUBalance >= 120 {
-		candidates = append(candidates, "H100-80GB")
-	}
-	if a.CUBalance >= 60 {
-		candidates = append(candidates, "A100-40GB")
-	}
-	if a.CUBalance >= 15 {
-		candidates = append(candidates, "L4-24GB")
-	}
-	candidates = append(candidates, "T4-16GB", "L4-24GB", "A100-40GB", "G4-Blackwell-96GB", "H100-80GB")
-	if a.RecommendedGPU != nil && (!a.CLIManaged || v.EligibleGPUs == nil) {
-		candidates = slices.Insert(candidates, 0, *a.RecommendedGPU)
+	// 建议不改变真实的硬件资格。优先考虑官方清单和按余额可维持的型号；
+	// 零余额账号在候选中仅保留可试的 T4-16GB，避免在部分可用清单下误推付费高阶卡。
+	var candidates []string
+	if a.CUBalance <= 0 {
+		candidates = []string{"T4-16GB"}
+	} else {
+		if a.CUBalance >= 200 {
+			candidates = append(candidates, "G4-Blackwell-96GB")
+		}
+		if a.CUBalance >= 120 {
+			candidates = append(candidates, "H100-80GB")
+		}
+		if a.CUBalance >= 60 {
+			candidates = append(candidates, "A100-40GB")
+		}
+		if a.CUBalance >= 15 {
+			candidates = append(candidates, "L4-24GB")
+		}
+		candidates = append(candidates, "T4-16GB", "L4-24GB", "A100-40GB", "G4-Blackwell-96GB", "H100-80GB")
+		if a.RecommendedGPU != nil && !a.CLIManaged {
+			candidates = slices.Insert(candidates, 0, *a.RecommendedGPU)
+		}
 	}
 	a.RecommendedGPU = nil
 	for _, tier := range candidates {

@@ -22,16 +22,18 @@ func TestStopActiveBatchesAndRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`INSERT INTO gateway_keys (id,name,key_hash,key_prefix,created_at) VALUES
-		('shared','','a','',''), ('manual','','b','',''), ('history','','c','','')`)
-	exec(`INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,status,api_key_id,created_at)
-		VALUES ('history','','','n','failed','history','')`)
+	exec(`INSERT INTO gateway_keys (id,name,key_hash,key_prefix,scopes_json,allowed_models_json,created_at) VALUES
+		('shared','','a','','["chat"]','["Qwen/Qwen3-8B"]',''),
+		('manual','','b','','["chat"]','["Qwen/Qwen3-8B"]',''),
+		('history','','c','','["chat"]','["Qwen/Qwen3-8B"]','')`)
+	exec(`INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,model_name,status,api_key_id,created_at)
+		VALUES ('history','','','n','Qwen/Qwen3-8B','failed','history','')`)
 	targets := make([]StopTarget, 301)
 	for i := range targets {
 		id := fmt.Sprintf("d-%d", i)
 		targets[i] = StopTarget{ID: id, LogsJSON: fmt.Sprintf(`["%s"]`, id)}
-		exec(`INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,status,api_key_id,created_at)
-			VALUES (?,'','','n','running','shared','')`, id)
+		exec(`INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,model_name,status,api_key_id,created_at)
+			VALUES (?,'','','n','Qwen/Qwen3-8B','running','shared','')`, id)
 	}
 	// 所有批次都已更新后，最后一个活跃引用消失时才应停用共享密钥。
 	exec(`CREATE TRIGGER block_disable BEFORE UPDATE ON gateway_keys BEGIN SELECT RAISE(ABORT, 'blocked'); END`)

@@ -13,7 +13,7 @@ func TestPoolOverviewReportsIncompleteReads(t *testing.T) {
 				CASE WHEN rowid = (SELECT MAX(rowid) FROM source_accounts)
 				THEN abs(-9223372036854775808) ELSE status END AS status FROM source_accounts`},
 		{"显卡游标中途失败", `ALTER TABLE pool_nodes RENAME TO source_nodes;
-			CREATE VIEW pool_nodes AS SELECT status, vram_used_gb, lock_holder, cu_per_hour, source_type, mode,
+			CREATE VIEW pool_nodes AS SELECT id, status, verified_stopped, vram_used_gb, vram_used_observed, lock_holder, cu_per_hour, source_type, mode,
 				CASE WHEN rowid = (SELECT MAX(rowid) FROM source_nodes)
 				THEN abs(-9223372036854775808) ELSE vram_total_gb END AS vram_total_gb FROM source_nodes`},
 		{"在线模型计数失败", `ALTER TABLE recipe_deployments RENAME TO unavailable_deployments`},

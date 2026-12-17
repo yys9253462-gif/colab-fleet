@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"os/exec"
 	"path"
 	"sort"
 	"strings"
@@ -317,7 +319,7 @@ def _open_dir_in_root(root_real, rel, create=False):
                 continue
             except FileNotFoundError:
                 if not create:
-                    raise SystemExit('NOT_DIR')
+                    raise SystemExit('FILE_NOT_FOUND')
                 try:
                     os.mkdir(seg, 0o777, dir_fd=stack[-1])
                 except FileExistsError:
@@ -469,9 +471,46 @@ func remoteWorkspaceRoot(node NodeTarget) string {
 	return "/content"
 }
 
+// isLocalProcessExitError 识别本地测试执行器（exec.Command 或测试桩）返回的进程非零退出码错误，
+// 避免与真实远端隧道/鉴权/失联类基础设施执行错误混淆。
+func isLocalProcessExitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return true
+	}
+	msg := strings.TrimSpace(err.Error())
+	var rest string
+	switch {
+	case strings.HasPrefix(msg, "exit status "):
+		rest = strings.TrimPrefix(msg, "exit status ")
+	case strings.HasPrefix(msg, "exit "):
+		rest = strings.TrimPrefix(msg, "exit ")
+	default:
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // classifyRemoteFileError 将远端文件操作脚本错误与基础设施故障严格分类，并剥离未预期脚本堆栈。
 func classifyRemoteFileError(opLabel string, out ExecOutput, execErr error) error {
 	rawStderr := strings.TrimSpace(out.Stderr)
+	// 对齐真实执行器契约：通道、鉴权、缺令牌或云端运行时失联时 execErr != nil（非本地进程退出码），
+	// 须优先于 rawStderr 业务关键字扫描统一返回 503，避免纯中文错误落入 500 或上游 NOT_FOUND 误报 404。
+	if execErr != nil && !isLocalProcessExitError(execErr) {
+		log.Printf("[工作台] %s底层执行通道异常：%s", opLabel, redactWorkbenchLogError(execErr.Error()))
+		return fmt.Errorf("%w: %s超时或远端连接中断，请稍后重试", ErrRemoteUnavailable, opLabel)
+	}
 	if rawStderr != "" {
 		switch {
 		case strings.Contains(rawStderr, "VERSION_CONFLICT"):
@@ -569,6 +608,8 @@ func isRemoteInfraTransportError(execErr error, rawStderr string) bool {
 		"eof", "broken pipe", "connection reset", "connection refused",
 		"ssh", "tunnel", "dial ", "handshake", "network is unreachable",
 		"no route to host", "closed network connection", "unavailable",
+		"隧道", "代理令牌", "实时隧道", "活跃运行时", "官方 cli 会话",
+		"刷新运行时", "连接中断", "鉴权失败", "连接配置", "超时",
 	} {
 		if strings.Contains(msg, marker) {
 			return true
@@ -635,6 +676,10 @@ func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (Remote
 	if s.executor == nil {
 		return RemoteFileListResult{}, ErrExecutorUnavailable
 	}
+	if !s.acquireNodeExecSlot(node.ID) {
+		return RemoteFileListResult{}, ErrNodeExecBusy
+	}
+	defer s.releaseNodeExecSlot(node.ID)
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
 	py := "import os, json, base64, datetime\n" + remoteDirFDHelperPy + fmt.Sprintf(`
@@ -683,7 +728,17 @@ else:
     if target != root and not target.startswith(root.rstrip(os.sep) + os.sep):
         raise SystemExit('PATH_ESCAPE')
     if not os.path.isdir(target):
-        raise SystemExit('NOT_DIR')
+        if os.path.lexists(target):
+            raise SystemExit('NOT_DIR')
+        cur = os.path.dirname(target)
+        while cur and cur != root and cur.startswith(root.rstrip(os.sep) + os.sep):
+            if os.path.lexists(cur) and not os.path.isdir(cur):
+                raise SystemExit('NOT_DIR')
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        raise SystemExit('FILE_NOT_FOUND')
     raw_names = os.listdir(target)
     valid_names = []
     for name in raw_names:
@@ -789,6 +844,10 @@ func (s *Service) ReadFileContent(ctx context.Context, nodeID, relPath string) (
 	if s.executor == nil {
 		return RemoteFileContentResult{}, ErrExecutorUnavailable
 	}
+	if !s.acquireNodeExecSlot(node.ID) {
+		return RemoteFileContentResult{}, ErrNodeExecBusy
+	}
+	defer s.releaseNodeExecSlot(node.ID)
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
 	py := "import os, base64, json, hashlib, datetime\n" + remoteDirFDHelperPy + fmt.Sprintf(`
@@ -997,6 +1056,10 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 	if !ok {
 		return RemoteFileMutationResult{}, ErrExecutorUnavailable
 	}
+	if !s.acquireNodeExecSlot(node.ID) {
+		return RemoteFileMutationResult{}, ErrNodeExecBusy
+	}
+	defer s.releaseNodeExecSlot(node.ID)
 	out, execErr := stream.ExecPythonInput(ctx, node, py, strings.NewReader(in.Content), 120*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
 		return RemoteFileMutationResult{}, classifyRemoteFileError("写入远端文件", out, execErr)
@@ -1059,6 +1122,10 @@ func (s *Service) MakeDir(ctx context.Context, nodeID, relPath string) (RemoteFi
 	if s.executor == nil {
 		return RemoteFileMutationResult{}, ErrExecutorUnavailable
 	}
+	if !s.acquireNodeExecSlot(node.ID) {
+		return RemoteFileMutationResult{}, ErrNodeExecBusy
+	}
+	defer s.releaseNodeExecSlot(node.ID)
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
 	py := "import os, base64\n" + remoteDirFDHelperPy + fmt.Sprintf(`
@@ -1110,6 +1177,10 @@ func (s *Service) DeletePath(ctx context.Context, nodeID, relPath string) (Remot
 	if s.executor == nil {
 		return RemoteFileMutationResult{}, ErrExecutorUnavailable
 	}
+	if !s.acquireNodeExecSlot(node.ID) {
+		return RemoteFileMutationResult{}, ErrNodeExecBusy
+	}
+	defer s.releaseNodeExecSlot(node.ID)
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
 	py := "import os, shutil, base64\n" + remoteDirFDHelperPy + fmt.Sprintf(`

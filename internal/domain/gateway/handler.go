@@ -230,9 +230,10 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	}
 	type purgeKeysOut struct {
 		Body struct {
-			OK           bool   `json:"ok" doc:"操作是否成功"`
-			DeletedCount int    `json:"deleted_count" doc:"本次清理的已停用密钥数量"`
-			Message      string `json:"message" doc:"中文操作回执"`
+			OK                 bool   `json:"ok" doc:"操作是否成功"`
+			DeletedCount       int    `json:"deleted_count" doc:"本次清理的已停用密钥数量"`
+			SkippedActiveCount int    `json:"skipped_active_count" doc:"因仍被活跃部署（含跨运行模式）引用而跳过保留的已停用非固定密钥数量"`
+			Message            string `json:"message" doc:"中文操作回执"`
 		}
 	}
 	huma.Register(api, huma.Operation{
@@ -245,14 +246,22 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		deleted, err := svc.PurgeDisabledKeys(ctx)
+		deleted, skipped, err := svc.PurgeDisabledKeysDetailed(ctx)
 		if err != nil {
 			return nil, huma.Error500InternalServerError("清理已停用网关密钥失败")
 		}
 		out := &purgeKeysOut{}
 		out.Body.OK = true
 		out.Body.DeletedCount = deleted
-		out.Body.Message = fmt.Sprintf("已安全清理 %d 条已停用网关密钥", deleted)
+		out.Body.SkippedActiveCount = skipped
+		switch {
+		case skipped > 0 && deleted > 0:
+			out.Body.Message = fmt.Sprintf("已安全清理 %d 条已停用网关密钥，另有 %d 条仍被在线部署引用已跳过保留", deleted, skipped)
+		case skipped > 0:
+			out.Body.Message = fmt.Sprintf("未清理可删除密钥，%d 条已停用密钥仍被在线部署引用已跳过保留", skipped)
+		default:
+			out.Body.Message = fmt.Sprintf("已安全清理 %d 条已停用网关密钥", deleted)
+		}
 		return out, nil
 	})
 

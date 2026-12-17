@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -38,17 +39,41 @@ func (s *Service) newModelCredential() (modelCredential, string, error) {
 	return modelCredential{id: "gwk-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10], prefix: prefix, hash: hash, encrypted: enc}, plain, nil
 }
 
-func (s *Service) readModelKey(ctx context.Context, q keyReader, mode, model, byID string) (modelCredential, error) {
-	var k modelCredential
+func (s *Service) beginReadSnapshotTx(ctx context.Context) (*sql.Tx, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	return s.store.Reader().BeginTx(ctx, opts)
+}
+
+func readModelKeyClause(dialect db.Dialect, byID string, forUpdate bool) string {
 	clause := "fixed_model<>'' AND fixed_mode=? AND fixed_model=?"
-	args := []any{mode, model}
 	if byID != "" {
 		clause = "id=? AND fixed_model=''"
-		args = []any{byID}
 	}
-	if _, ok := q.(*sql.Tx); ok && s.store.Dialect == db.DialectPostgres {
+	// 仅显式写事务允许拼接 FOR UPDATE；只读快照事务在 PostgreSQL 上拼 FOR UPDATE 会触发 25006 错误。
+	if forUpdate && dialect == db.DialectPostgres {
 		clause += " FOR UPDATE"
 	}
+	return clause
+}
+
+func (s *Service) readModelKey(ctx context.Context, q keyReader, mode, model, byID string) (modelCredential, error) {
+	return s.readModelKeyWithLock(ctx, q, mode, model, byID, false)
+}
+
+func (s *Service) readModelKeyForUpdate(ctx context.Context, tx *sql.Tx, mode, model, byID string) (modelCredential, error) {
+	return s.readModelKeyWithLock(ctx, tx, mode, model, byID, true)
+}
+
+func (s *Service) readModelKeyWithLock(ctx context.Context, q keyReader, mode, model, byID string, forUpdate bool) (modelCredential, error) {
+	var k modelCredential
+	args := []any{mode, model}
+	if byID != "" {
+		args = []any{byID}
+	}
+	clause := readModelKeyClause(s.store.Dialect, byID, forUpdate)
 	err := q.QueryRowContext(ctx, `SELECT id,key_prefix,key_hash,key_encrypted,allowed_models_json,scopes_json,COALESCE(expires_at,''),enabled,fixed_mode
  FROM gateway_keys WHERE `+clause, args...).Scan(&k.id, &k.prefix, &k.hash, &k.encrypted, &k.allowed, &k.scopes, &k.expires, &k.enabled, &k.mode)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -122,8 +147,12 @@ func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol strin
 	if want && s.vault == nil {
 		return "", fmt.Errorf("%w: 需要启用密钥加密存储才能固定密钥", ErrConflict)
 	}
-	q := s.store.Reader()
-	k, err := s.readModelKey(ctx, q, mode, model, "")
+	roTx, err := s.beginReadSnapshotTx(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer roTx.Rollback()
+	k, err := s.readModelKey(ctx, roTx, mode, model, "")
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +165,7 @@ func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol strin
 	if !want {
 		return "", nil
 	}
-	members, err := s.modelMembers(ctx, q, mode, model)
+	members, err := s.modelMembers(ctx, roTx, mode, model)
 	if err != nil {
 		return "", err
 	}
@@ -144,18 +173,30 @@ func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol strin
 	if len(members) == 0 {
 		return "", nil
 	}
-	_, err = s.checkSharedKey(ctx, q, mode, model, members, members[0], protocol)
+	_, err = s.checkSharedKey(ctx, roTx, mode, model, members, members[0], protocol)
 	return "", err
 }
 
 type modelMember struct{ id, key, protocol string }
 
-func (s *Service) modelMembers(ctx context.Context, q keyReader, mode, model string) ([]modelMember, error) {
+func modelMembersQuery(dialect db.Dialect, forUpdate bool) string {
 	query := `SELECT id,COALESCE(api_key_id,''),gateway_protocol FROM recipe_deployments WHERE mode=? AND model_name=? AND status IN (` + core.ActiveDeploymentStatusSQLIn + `) ORDER BY created_at,id`
-	if _, ok := q.(*sql.Tx); ok && s.store.Dialect == db.DialectPostgres {
+	if forUpdate && dialect == db.DialectPostgres {
 		query += " FOR UPDATE"
 	}
-	rows, err := q.QueryContext(ctx, query, mode, model)
+	return query
+}
+
+func (s *Service) modelMembers(ctx context.Context, q keyReader, mode, model string) ([]modelMember, error) {
+	return s.modelMembersWithLock(ctx, q, mode, model, false)
+}
+
+func (s *Service) modelMembersForUpdate(ctx context.Context, tx *sql.Tx, mode, model string) ([]modelMember, error) {
+	return s.modelMembersWithLock(ctx, tx, mode, model, true)
+}
+
+func (s *Service) modelMembersWithLock(ctx context.Context, q keyReader, mode, model string, forUpdate bool) ([]modelMember, error) {
+	rows, err := q.QueryContext(ctx, modelMembersQuery(s.store.Dialect, forUpdate), mode, model)
 	if err != nil {
 		return nil, err
 	}
@@ -172,16 +213,13 @@ func (s *Service) modelMembers(ctx context.Context, q keyReader, mode, model str
 }
 
 func (s *Service) checkSharedKey(ctx context.Context, q keyReader, mode, model string, members []modelMember, chosen modelMember, incomingProtocol string) (modelCredential, error) {
+	return s.checkSharedKeyWithLock(ctx, q, mode, model, members, chosen, incomingProtocol, false)
+}
+
+func (s *Service) checkSharedKeyWithLock(ctx context.Context, q keyReader, mode, model string, members []modelMember, chosen modelMember, incomingProtocol string, forUpdate bool) (modelCredential, error) {
 	var k modelCredential
 	if chosen.key == "" {
 		return k, fmt.Errorf("%w: 当前部署缺少专属密钥，请先重签", ErrConflict)
-	}
-	k, err := s.readModelKey(ctx, q, mode, model, chosen.key)
-	if err != nil {
-		return k, err
-	}
-	if k.mode != "" && k.mode != mode {
-		return k, fmt.Errorf("%w: 不能将其它运行模式的密钥设为当前模型的固定密钥", ErrConflict)
 	}
 	protocols := make([]string, 0, len(members)+1)
 	if incomingProtocol != "" {
@@ -189,6 +227,28 @@ func (s *Service) checkSharedKey(ctx context.Context, q keyReader, mode, model s
 	}
 	for _, m := range members {
 		protocols = append(protocols, m.protocol)
+	}
+	k, err := s.readModelKeyWithLock(ctx, q, mode, model, chosen.key, forUpdate)
+	if err != nil {
+		return k, err
+	}
+	if k.id == "" {
+		// 显式拦截查无普通密钥行：若因并发已升级为当前模型固定密钥则按固定密钥核验，
+		// 否则返回明确状态变化冲突，绝不以零值（enabled=0）落入 validateModelKey 误报「密钥已停用」。
+		fixed, fErr := s.readModelKeyWithLock(ctx, q, mode, model, "", forUpdate)
+		if fErr != nil {
+			return k, fErr
+		}
+		if fixed.id != "" && fixed.id == chosen.key {
+			if err = s.validateModelKey(fixed, model, protocols...); err != nil {
+				return k, err
+			}
+			return fixed, nil
+		}
+		return k, fmt.Errorf("%w: 当前部署引用的密钥已删除或绑定状态已变化，请刷新后重试", ErrConflict)
+	}
+	if k.mode != "" && k.mode != mode {
+		return k, fmt.Errorf("%w: 不能将其它运行模式的密钥设为当前模型的固定密钥", ErrConflict)
 	}
 	if err = s.validateModelKey(k, model, protocols...); err != nil {
 		return k, err
@@ -205,7 +265,7 @@ func (s *Service) checkSharedKey(ctx context.Context, q keyReader, mode, model s
 
 // 先保留选定部署的密钥，再将同模型所有活跃部署切换到同一行。未提交时不得露出部分切换结果。
 func (s *Service) pinModelKey(ctx context.Context, tx *sql.Tx, mode, model string, members []modelMember, chosen modelMember, incomingProtocol string) (modelCredential, error) {
-	k, err := s.checkSharedKey(ctx, tx, mode, model, members, chosen, incomingProtocol)
+	k, err := s.checkSharedKeyWithLock(ctx, tx, mode, model, members, chosen, incomingProtocol, true)
 	if err != nil {
 		return k, err
 	}
@@ -215,12 +275,14 @@ func (s *Service) pinModelKey(ctx context.Context, tx *sql.Tx, mode, model strin
 	if _, err = tx.ExecContext(ctx, `UPDATE recipe_deployments SET api_key_id=?,api_key_prefix=? WHERE mode=? AND model_name=? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, k.id, k.prefix, mode, model); err != nil {
 		return k, err
 	}
+	expectedAllowed := deployments.SingleModelAllowedNormalized(model)
 	for _, m := range members {
 		if m.key == "" || m.key == k.id {
 			continue
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE gateway_keys SET enabled=0 WHERE id=? AND fixed_model='' AND NOT EXISTS(
-   SELECT 1 FROM recipe_deployments WHERE api_key_id=gateway_keys.id AND status IN (`+core.ActiveDeploymentStatusSQLIn+`))`, m.key); err != nil {
+   SELECT 1 FROM recipe_deployments WHERE api_key_id=gateway_keys.id AND status IN (`+core.ActiveDeploymentStatusSQLIn+`))
+   AND NOT `+deployments.UpgradedOrReboundKeyConditionSQL, m.key, expectedAllowed); err != nil {
 			return k, err
 		}
 	}
@@ -307,7 +369,7 @@ func (s *Service) setFixedModelKey(ctx context.Context, depID string, enabled bo
 		if strings.TrimSpace(model) == "" {
 			return fmt.Errorf("%w: 当前部署没有可用的模型标识", ErrConflict)
 		}
-		members, err := s.modelMembers(ctx, tx, mode, model)
+		members, err := s.modelMembersForUpdate(ctx, tx, mode, model)
 		if err != nil {
 			return err
 		}
@@ -322,7 +384,7 @@ func (s *Service) setFixedModelKey(ctx context.Context, depID string, enabled bo
 		if chosen.id == "" {
 			return errDeploymentNoLongerActive
 		}
-		k, err := s.readModelKey(ctx, tx, mode, model, "")
+		k, err := s.readModelKeyForUpdate(ctx, tx, mode, model, "")
 		if err != nil {
 			return err
 		}

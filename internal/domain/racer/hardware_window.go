@@ -72,7 +72,11 @@ type hardwarePenaltyResult struct {
 }
 
 // 同一端点的标记、失败次数和检查点原子更新。重复复核不能把一次故障算成多次。
+// 无会话名官方命令行卡不可入池，也不算硬件探测故障，绝不惩罚出口或账号。
 func (c *continuousRun) coolUnknown(card *AllocateResult, target *DispatchTarget, b *proxyCircuitBreaker, slots []RegionExitSlot, direct bool, round int) hardwarePenaltyResult {
+	if card == nil || anonymousCLICard(card) {
+		return hardwarePenaltyResult{}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(card.AccountID)
@@ -142,7 +146,18 @@ func (c *continuousRun) queueMeasurements(id string, cards []*AllocateResult) ma
 	expired := make(map[string]bool)
 	changed := false
 	for _, card := range cards {
-		if card == nil || card.AccountID != id || card.ColabEndpoint == "" || (!card.MeasurementDeferred && card.GPUType != "A100") {
+		if card == nil || card.AccountID != id || card.ColabEndpoint == "" {
+			continue
+		}
+		if anonymousCLICard(card) {
+			// 无会话名官方命令行卡不可建隧道也不得入池，绝不延期实测或触发满限惩罚，顺手清退旧检查点残留记录。
+			if _, ok := r.A100Wait[card.ColabEndpoint]; ok {
+				delete(r.A100Wait, card.ColabEndpoint)
+				changed = true
+			}
+			continue
+		}
+		if !card.MeasurementDeferred && card.GPUType != "A100" {
 			continue
 		}
 		ep := card.ColabEndpoint

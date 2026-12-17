@@ -534,6 +534,10 @@ func TestReconcileOrphanEligibilityExcludesDisabledAndSimulation(t *testing.T) {
 	seedReconcileNode(t, svc, store, "paused-orphan", "colab", "live", "orphan", "paused")
 	seedReconcileNode(t, svc, store, "ssh-orphan", "ssh", "live", "orphan", "active")
 	seedReconcileNode(t, svc, store, "stopped", "colab", "live", "stopped", "active")
+	// S53-P2-21：未核实停机卡（verified_stopped=0）须纳入后台对账复核，仅已确认停机卡（verified_stopped=1）应被排除。
+	if _, err := store.SQL.Exec(`UPDATE pool_nodes SET verified_stopped = 1 WHERE id = 'node-stopped'`); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	ids, err := svc.ListActiveColabAccountIDsForReconcile(ctx)
 	if err != nil || len(ids) != 1 || ids[0] != live {

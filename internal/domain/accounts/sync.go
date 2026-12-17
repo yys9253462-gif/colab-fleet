@@ -220,7 +220,8 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	probe := prior.subscriptionDue(s.now())
 	var nextRights string
 	defer func() {
-		if resultErr == nil || errors.Is(ctx.Err(), context.Canceled) {
+		if resultErr == nil || errors.Is(ctx.Err(), context.Canceled) ||
+			errors.Is(resultErr, ErrAccountFrozen) || errors.Is(resultErr, ErrNotFound) {
 			return
 		}
 		// 遇到 45 秒单账号同步超时（context.DeadlineExceeded）时仍需使用独立短超时上下文落盘 last_error，避免吞掉故障诊断。
@@ -266,6 +267,14 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	notices, err := pool.WinnerNoticesForSync(ctx, s.store.Reader(), accountID, email, snapshotAt)
 	if err != nil {
 		return nil, err
+	}
+	// 在公开接口路径剔除在线端点前，先记录本轮已过邮箱与换绑边界校验的待核销端点集合，
+	// 供写事务内纳管或复活在线端点时对称写入确认记录（避免无告警时的多余查库及误关旧身份告警）。
+	syncNoticeEndpoints := make(map[string]bool, len(notices))
+	for _, n := range notices {
+		if ep := strings.TrimSpace(n.Endpoint); ep != "" {
+			syncNoticeEndpoints[ep] = true
+		}
 	}
 	usageCtx := ctx
 	if probe {
@@ -414,8 +423,10 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 				return nil // defer 回滚整份快照
 			}
 			if scanErr == nil && nodeStatus == "stopped" && (verified || !seen) {
-				if updatedAt >= snapshotStarted {
-					continue
+				uAt, ok := parseISOUTC(updatedAt)
+				if (ok && !uAt.Before(snapshotAt.UTC().Truncate(time.Second))) || (!ok && updatedAt >= snapshotStarted) {
+					superseded = true
+					return nil // 并发新纳管并停机说明本轮快照已陈旧，整体回滚避免倒灌旧燃速与误冲回停机估算
 				}
 				scanErr = sql.ErrNoRows
 			}
@@ -426,16 +437,27 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 				if hasStoppedAt {
 					stoppedAtClearSQL = "stopped_at = CASE WHEN status='stopped' THEN '' ELSE stopped_at END,\n\t\t\t\t\t     "
 				}
+				// 未知新型加速卡的静态参考显存为 0，若在池节点已由保活探针测出真实总显存，同步时不得覆写归零；无卡 CPU 会话除外。
+				preserveUnknownVRAM := spec.VRAMGB <= 0 && !colab.IsCPUAccelerator(rt.Accelerator)
+				// 张量处理器（V5E1/V6E1 等）或未知加速卡无静态参考费率时，遇单次官方零燃速回执不得抹零已校准的 cu_per_hour。
+				preserveCalibratedRate := spec.CUPerHour <= 0 && !colab.IsCPUAccelerator(rt.Accelerator)
 				update, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
 					 SET account_id = ?, gpu_type = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') THEN gpu_type ELSE ? END,
-					     vram_total_gb = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') AND vram_total_gb>0 THEN vram_total_gb ELSE ? END,
+					     vram_total_gb = CASE
+					         WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') AND vram_total_gb>0 THEN vram_total_gb
+					         WHEN ? AND vram_total_gb>0 THEN vram_total_gb
+					         ELSE ? END,
 					     created_at = CASE WHEN status='stopped' THEN ? ELSE created_at END,
 					     status = CASE WHEN status='stopped' THEN 'running' ELSE status END,
 					     keep_alive_enabled = CASE WHEN status='stopped' THEN COALESCE(keep_alive_manual,1) ELSE keep_alive_enabled END,
 					     heartbeat_failed_at = CASE WHEN status='stopped' THEN NULL ELSE heartbeat_failed_at END,
-					     `+stoppedAtClearSQL+`cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
+					     `+stoppedAtClearSQL+`cu_per_hour = CASE
+					         WHEN zero_cu_t4=0 AND ? AND cu_per_hour>0 THEN cu_per_hour
+					         WHEN zero_cu_t4=0 THEN ?
+					         WHEN ? THEN 0
+					         ELSE cu_per_hour END,
 					     colab_presence_revision = colab_presence_revision + 1,
 					     colab_endpoint = ?,
 					     cli_session_name = COALESCE(NULLIF(?,''),cli_session_name),
@@ -446,7 +468,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					     mode = 'live', verified_stopped = 0,
 					     last_heartbeat_at = ?, updated_at = ?
 					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status=? AND (status<>'stopped' OR verified_stopped=0)`,
-					accountID, rt.Accelerator == "A100", gpuLabel, rt.Accelerator == "A100", spec.VRAMGB, billingStartISO, spec.CUPerHour, officialZeroRate,
+					accountID, rt.Accelerator == "A100", gpuLabel, rt.Accelerator == "A100", preserveUnknownVRAM, spec.VRAMGB, billingStartISO, preserveCalibratedRate, spec.CUPerHour, officialZeroRate,
 					ep, rt.CLISessionName,
 					proxyURL, proxyURL,
 					proxyURL, proxyURL,
@@ -491,6 +513,12 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			if err := pool.BindNodeOwner(ctx, tx, accountID, ep, email); err != nil {
 				return err
 			}
+			// 账号同步纳管、复活或刷新在线云卡时，对称持久化关闭本轮冻结的同端点未定位胜卡告警。
+			if syncNoticeEndpoints[ep] {
+				if err := pool.ResolveWinnerNoticesForEndpoint(ctx, tx, string(core.ModeLive), accountID, ep, "账号同步确认该端点已在显卡池登记，自动关闭提示", snapshotAt); err != nil {
+					return err
+				}
+			}
 			if start, ok := starts[ep]; ok {
 				if err := pool.RecordRuntimeStart(ctx, tx, accountID, string(core.ModeLive), ep, start); err != nil {
 					return err
@@ -499,8 +527,14 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		}
 
 		// 将云端已终止消失的本地活跃节点标记停机并级联下线其模型部署。
-		if err := markVanishedNodesStoppedTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO, hasStoppedAt, &stopped); err != nil {
+		// 若同步在途期间有更晚的在线证据（存在性版本号或计费起点推进），须回滚整份陈旧快照。
+		vanishedSuperseded, err := markVanishedNodesStoppedWithSupersedeTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO, hasStoppedAt, &stopped)
+		if err != nil {
 			return err
+		}
+		if vanishedSuperseded {
+			superseded = true
+			return nil
 		}
 
 		if err := pool.CloseMissingWinnerNotices(ctx, tx, accountID, email, notices, remoteEndpoints, now); err != nil {
@@ -510,16 +544,21 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			if err := pool.RecalculateAccountBurnRateInTx(ctx, tx, accountID, string(core.ModeLive), nowISO); err != nil {
 				return err
 			}
+			auditDetail := fmt.Sprintf("已同步 %d 个云端实例；Colab 公开接口未提供 CU 余额或实时费率。", len(assignments))
+			auditMeta := map[string]any{"assignments_count": len(assignments), "balance_unavailable": true}
+			if err := writeAuditLogInTx(ctx, tx, actor, "account.sync_live", accountID, "ok", auditDetail, auditMeta, now); err != nil {
+				return err
+			}
 			return tx.Commit()
 		}
-		// 用谷歌官方 consumptionRateHourly 动态校准活跃节点 cu_per_hour 与账号燃速。
-		if err := calibrateAccountBurnRatesTx(ctx, tx, accountID, officialRate, nowISO); err != nil {
+		// 用谷歌官方 consumptionRateHourly 动态校准本轮官方清单内活跃节点的 cu_per_hour 与账号总燃速（保留在途未入清单新卡既有费率）。
+		if err := calibrateAccountBurnRatesTx(ctx, tx, accountID, officialRate, remoteEndpoints, nowISO); err != nil {
 			return err
 		}
 
 		// 余额对齐与真实降幅 > 0.005 CU 自动记账（前缀「谷歌官方账单余额同步实扣」）。
 		// 扣费与审计必须使用同一个余额采样时刻。会话清单可能在数秒后才返回。
-		loggedConsumed, err = reconcileSampledCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now, receivedAt)
+		loggedConsumed, err = reconcileSampledCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now, receivedAt, remoteEndpoints)
 		if err != nil {
 			return err
 		}
@@ -527,6 +566,31 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			if _, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET balance_synced=1 WHERE account_id=? AND result_status='registered'`, accountID); err != nil {
 				return err
 			}
+		}
+		var activeSynced int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM pool_nodes WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status != 'stopped'`,
+			accountID,
+		).Scan(&activeSynced); err != nil {
+			return err
+		}
+		targetBal := round4(math.Max(0, ccuInfo.CurrentBalance))
+		auditDetail := fmt.Sprintf("同步账号「%s」官方余额 %.2f 单元，活跃云端实例 %d 个", alias, targetBal, activeSynced)
+		if loggedConsumed > 0 {
+			auditDetail += fmt.Sprintf("，自动记录账单实扣 %.2f 单元", loggedConsumed)
+		}
+		auditMeta := map[string]any{
+			"assignments_count":       len(assignments),
+			"balance_unavailable":     false,
+			"current_balance":         ccuInfo.CurrentBalance,
+			"observed_at":             formatSampleUTC(receivedAt),
+			"consumption_rate_hourly": officialRate,
+			"logged_cu_consumed":      loggedConsumed,
+		}
+		// 将 account.sync_live 审计放入同一写事务，采用固定 9 位小数 UTC 时间保序，避免提交后断连丢失同步边界审计。
+		if err := writeAuditLogInTx(ctx, tx, actor, "account.sync_live", accountID, "ok", auditDetail, auditMeta, now); err != nil {
+			return err
 		}
 		return tx.Commit()
 	})
@@ -574,14 +638,6 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		detail += fmt.Sprintf("，自动记录账单实扣 %.2f 单元", loggedConsumed)
 	}
 	if !superseded {
-		audit := map[string]any{"assignments_count": count, "balance_unavailable": unavailable}
-		if !unavailable {
-			audit["current_balance"] = ccuInfo.CurrentBalance
-			audit["observed_at"] = formatISOUTC(receivedAt)
-			audit["consumption_rate_hourly"] = officialRate
-			audit["logged_cu_consumed"] = loggedConsumed
-		}
-		s.writeAuditLog(ctx, actor, "account.sync_live", accountID, "ok", detail, audit)
 		if (profileDir != "" || publicV1Beta) && len(syncedNodes) > 0 {
 			s.mutateCbMu.RLock()
 			fn := s.onRuntimeSync
@@ -707,12 +763,18 @@ func confirmPublicListOmissions(ctx context.Context, client ColabAPI, token stri
 }
 
 func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string, hasStoppedAt bool, stopped *[]string) error {
+	_, err := markVanishedNodesStoppedWithSupersedeTx(ctx, tx, accountID, remoteEndpoints, locals, nowISO, hasStoppedAt, stopped)
+	return err
+}
+
+func markVanishedNodesStoppedWithSupersedeTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string, hasStoppedAt bool, stopped *[]string) (bool, error) {
 	for _, ln := range locals {
 		if ln.ep != "" && !remoteEndpoints[ln.ep] {
 			var result sql.Result
 			var execErr error
 			stamp := ""
-			args := []any{nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision}
+			// 仅以存在性版本号与计费起点作为乐观锁，避免保活瞬时超时等非存在性 updated_at 刷新阻断消失云卡停机。
+			args := []any{nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.createdAt, ln.revision}
 			if hasStoppedAt {
 				stamp = "stopped_at = CASE WHEN COALESCE(stopped_at,'')='' THEN ? ELSE stopped_at END,"
 				args = append([]any{nowISO}, args...)
@@ -726,31 +788,50 @@ func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID strin
                          verified_stopped=1,keep_alive_enabled=0,`+stamp+`updated_at=?
                      WHERE id=? AND account_id=? AND TRIM(colab_endpoint)=? AND mode='live' AND source_type='colab'
                      AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
-                     AND updated_at=? AND colab_presence_revision=?`, args...)
+                     AND created_at=? AND colab_presence_revision=?`, args...)
 			if execErr != nil {
-				return execErr
+				return false, execErr
 			}
 			count, err := result.RowsAffected()
 			if err != nil {
-				return err
+				return false, err
 			}
 			if count == 0 {
+				var curStatus, curCreatedAt string
+				var curVerified bool
+				var curRev int64
+				qErr := tx.QueryRowContext(
+					ctx,
+					`SELECT status, verified_stopped, created_at, colab_presence_revision
+					 FROM pool_nodes WHERE id=? AND account_id=? AND mode='live' AND source_type='colab'`,
+					ln.id, accountID,
+				).Scan(&curStatus, &curVerified, &curCreatedAt, &curRev)
+				if errors.Is(qErr, sql.ErrNoRows) {
+					continue
+				}
+				if qErr != nil {
+					return false, qErr
+				}
+				// 存在性版本号推进、计费起点变更或待复核卡已复活，说明同步期间已有更新在线证据，整份陈旧快照须回滚。
+				if curRev > ln.revision || curCreatedAt != ln.createdAt || (ln.pendingStop && curStatus != "stopped") {
+					return true, nil
+				}
 				continue
 			}
 			// 与保活发现会话消失相同：级联停止部署，并在同一事务停用不再被活跃部署使用的专属密钥。
 			if _, execErr := pool.CascadeStopNodeDeploymentsInTx(ctx, tx, ln.id, "账号同步确认云端实例已不存在", nowISO); execErr != nil {
-				return execErr
+				return false, execErr
 			}
 			*stopped = append(*stopped, ln.id)
 		}
 	}
-	return nil
+	return false, nil
 }
 
-func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID string, officialRate float64, nowISO string) error {
+func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID string, officialRate float64, remoteEndpoints map[string]bool, nowISO string) error {
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, gpu_type, cu_per_hour FROM pool_nodes
+		`SELECT id, gpu_type, cu_per_hour, COALESCE(colab_endpoint, '') FROM pool_nodes
 		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
 		 ORDER BY id ASC`,
 		accountID,
@@ -758,14 +839,20 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	if err != nil {
 		return err
 	}
-	active := make([]rateNode, 0)
+	observed := make([]rateNode, 0)
+	unobserved := make([]rateNode, 0)
 	for rows.Next() {
 		var n rateNode
-		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour); scanErr != nil {
+		var ep string
+		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &ep); scanErr != nil {
 			_ = rows.Close()
 			return scanErr
 		}
-		active = append(active, n)
+		if remoteEndpoints == nil || remoteEndpoints[strings.TrimSpace(ep)] {
+			observed = append(observed, n)
+		} else {
+			unobserved = append(unobserved, n)
+		}
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
@@ -773,22 +860,32 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	}
 
 	if officialRate > 0 {
-		allocated := DistributeOfficialBurnRate(active, officialRate)
-		for nid, rate := range allocated {
-			if _, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes SET cu_per_hour = ?, updated_at = ? WHERE id = ?`, rate, nowISO, nid); execErr != nil {
-				return execErr
+		// 仅按本轮官方清单内活跃节点分摊官方燃速；未入清单的同秒/在途新卡保留既有费率并计入账号总燃速。
+		if len(observed) > 0 {
+			allocated := DistributeOfficialBurnRate(observed, officialRate)
+			for nid, rate := range allocated {
+				if _, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes SET cu_per_hour = ?, updated_at = ? WHERE id = ?`, rate, nowISO, nid); execErr != nil {
+					return execErr
+				}
 			}
+		}
+		totalBurn := officialRate
+		for _, n := range unobserved {
+			totalBurn += math.Max(0, n.CUPerHour)
 		}
 		_, err = tx.ExecContext(
 			ctx,
 			`UPDATE accounts SET burn_rate_per_hour = ?, updated_at = ? WHERE id = ?`,
-			officialRate, nowISO, accountID,
+			round2(totalBurn), nowISO, accountID,
 		)
 		return err
 	}
 
 	fallbackRate := 0.0
-	for _, n := range active {
+	for _, n := range observed {
+		fallbackRate += math.Max(0, n.CUPerHour)
+	}
+	for _, n := range unobserved {
 		fallbackRate += math.Max(0, n.CUPerHour)
 	}
 	_, err = tx.ExecContext(
@@ -824,15 +921,75 @@ func (s *Service) listAccountColabNodes(ctx context.Context, accountID, mode str
 	return out, rows.Err()
 }
 
+// writeAuditLogInTx 在既有写事务内原子写入审计日志，采用固定 9 位小数 UTC 时间戳保证同秒顺序严格单调。
+func writeAuditLogInTx(ctx context.Context, tx *sql.Tx, actor, action, resource, status, detail string, meta map[string]any, at time.Time) error {
+	if strings.TrimSpace(actor) == "" {
+		actor = "admin"
+	}
+	metaJSON := "{}"
+	if len(meta) > 0 {
+		b, err := json.Marshal(meta)
+		if err != nil {
+			return err
+		}
+		metaJSON = string(b)
+	}
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"aud-"+uuid.NewString()[:12],
+		actor,
+		action,
+		resource,
+		status,
+		detail,
+		metaJSON,
+		at.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+	)
+	return err
+}
+
+// writeAuditLogDetached 在事务外写入辅助审计（如后台对账失败记录）时使用脱离取消的短超时上下文并记录告警日志，避免静默吞错。
+func (s *Service) writeAuditLogDetached(ctx context.Context, actor, action, resource, status, detail string, meta map[string]any) {
+	if s == nil || s.store == nil || s.store.SQL == nil {
+		return
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "admin"
+	}
+	metaJSON := "{}"
+	if len(meta) > 0 {
+		if b, err := json.Marshal(meta); err == nil {
+			metaJSON = string(b)
+		}
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := db.RunWithRetry(writeCtx, 3, func() error {
+		_, execErr := s.store.SQL.ExecContext(
+			writeCtx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaJSON,
+			s.now().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		)
+		return execErr
+	})
+	if err != nil {
+		slog.Warn("写入事务外审计日志失败", "action", action, "resource", resource, "error", colab.RedactSecrets(err.Error()))
+	}
+}
+
 func (s *Service) recordAccountLastError(ctx context.Context, accountID string, revision int64, syncErr error, previousRights, rights string) {
 	if syncErr == nil {
 		return
 	}
-	msg := colab.RedactSecrets(syncErr.Error())
+	msg := formatAccountSyncError(syncErr)
 	msg = truncateRunes(msg, 280)
 	_ = db.RunWithRetry(ctx, 3, func() error {
 		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error=?, updated_at=?,colab_entitlements=CASE WHEN colab_entitlements=? THEN ? ELSE colab_entitlements END
-			WHERE id=? AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), previousRights, rights, accountID, revision, revision)
+			WHERE id=? AND status='active' AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), previousRights, rights, accountID, revision, revision)
 		return err
 	})
 }
@@ -851,7 +1008,9 @@ func (s *Service) recordIncompleteInventory(ctx context.Context, id string, revi
 	defer cancel()
 	warning, err := pool.RecordInventoryCheck(writeCtx, s.store, pub, id, revision, true, info, endpoints, s.now())
 	if err != nil {
-		return errors.Join(cause, fmt.Errorf("记录实例复核结果失败: %w", err))
+		// 复核结果写库失败仅写入内部告警日志，严禁经 errors.Join 将底层数据库原始错误混入对外业务返回错误。
+		slog.Warn("记录实例复核结果失败", "account_id", id, "revision", revision, "error", colab.RedactSecrets(err.Error()))
+		return cause
 	}
 	if warning != "" {
 		return fmt.Errorf("%s %w", warning, cause)

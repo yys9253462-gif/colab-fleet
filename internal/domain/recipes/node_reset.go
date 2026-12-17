@@ -100,13 +100,24 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		parsed := parseNodeResetOutput(stdout)
 		parsed.Logs = append(parsed.Logs, nonEmptyLines(stderr)...)
 		if execErr != nil || code != 0 || !strings.Contains(stdout, runtimes.NodeResetDoneMarker) {
-			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口。
+			reason := strings.TrimSpace(fmt.Sprintf("%s %s", redactSecrets(fmt.Sprint(execErr)), trimSnippet(stderr, 200)))
+			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口，
+			// 同时立即清除节点观测与隧道缓存并落盘失败审计，确保真实清杀与下线有迹可循。
 			if parsed.KilledProcesses > 0 {
-				if _, writeErr := s.settleGPUChange(ctx, cleanID, mode, deps); writeErr != nil {
+				auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer auditCancel()
+				if _, writeErr := s.settleGPUChange(auditCtx, cleanID, mode, deps); writeErr != nil {
+					s.writeAudit(auditCtx, actor, "pool.node_reset", cleanID, "failed",
+						fmt.Sprintf("重置中途失败（退出码 %d）：已杀 %d 个推理进程，但回写停服 %d 个部署失败（%v）；原因：%s", code, parsed.KilledProcesses, len(deps), writeErr, reason))
 					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
 				}
+				if s.onNodeReset != nil {
+					s.onNodeReset(cleanID)
+				}
+				s.writeAudit(auditCtx, actor, "pool.node_reset", cleanID, "failed",
+					fmt.Sprintf("重置中途失败（退出码 %d）：已杀 %d 个推理进程并下线 %d 个部署，已清节点缓存；原因：%s", code, parsed.KilledProcesses, len(deps), reason))
 			}
-			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%s %s", code, redactSecrets(fmt.Sprint(execErr)), trimSnippet(stderr, 200))
+			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%s", code, reason)
 		}
 		out.KilledProcesses = parsed.KilledProcesses
 		out.RemainingGPUProcess = parsed.RemainingGPUProcess
@@ -116,22 +127,34 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		out.Logs = append(out.Logs, "离线演练模式：已模拟结束推理进程并清理临时文件")
 	}
 
-	// 远端已确认重置。递增节点代际作废所有在途旧探针，并优先提交停服与密钥回收，不让后续遥测写入失败恢复失效路由。
+	// 远端已确认重置。递增节点代际作废所有在途旧探针，并将版本号推进、显存回写、停服部署与密钥回收合并进同一笔原子事务，
+	// 消除两笔事务间隙内并发保活心跳更新 gpu_sample_revision 导致的 409 误冲突与漏清缓存/漏记审计。
+	s.bumpNodeEpoch(cleanID)
 	ctx, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer finish()
-	revision, err := s.settleGPUChange(ctx, cleanID, mode, deps)
-	if err != nil {
-		return NodeResetResponse{}, err
-	}
 	// 没有读数时清除重置前的残留占用，不标成实测零值；不猜测仍有进程的外部显存。
 	var resetUsed any = out.VRAMUsedGB
 	if out.VRAMUsedGB == nil && out.RemainingGPUProcess == 0 {
 		resetUsed = 0
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
-		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = COALESCE(?,vram_used_gb), vram_total_gb=COALESCE(?,vram_total_gb), vram_used_observed = ?,
-                    gpu_util_percent=0,gpu_util_observed=FALSE,gpu_temperature_c=NULL,
-                    updated_at = ? WHERE id = ? AND mode = ? AND gpu_sample_revision=?`, resetUsed, out.VRAMTotalGB, out.VRAMUsedGB != nil, core.UTCNowISO(), cleanID, mode, revision)
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		res, e := tx.ExecContext(ctx, `UPDATE pool_nodes
+SET gpu_revision = gpu_revision + 1,
+    gpu_sample_revision = gpu_revision + 1,
+    vram_used_gb = COALESCE(?, vram_used_gb),
+    vram_total_gb = COALESCE(?, vram_total_gb),
+    vram_used_observed = ?,
+    gpu_util_percent = 0,
+    gpu_util_observed = FALSE,
+    gpu_temperature_c = NULL,
+    updated_at = ?
+WHERE id = ? AND mode = ? AND status IN ('running', 'warm')`,
+			resetUsed, out.VRAMTotalGB, out.VRAMUsedGB != nil, core.UTCNowISO(), cleanID, mode)
 		if e != nil {
 			return e
 		}
@@ -140,12 +163,39 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 			return e
 		}
 		if n != 1 {
-			return fmt.Errorf("%w: 节点状态或显卡读数已更新", ErrConflict)
+			return fmt.Errorf("%w: 显卡已下线或运行模式已变化", ErrConflict)
 		}
-		return nil
+		if e = stopReplacedInTx(ctx, tx, deps); e != nil {
+			return e
+		}
+		return tx.Commit()
 	})
 	if err != nil {
-		return NodeResetResponse{}, fmt.Errorf("节点已重置，显存回写失败，请刷新显卡信息：%w", err)
+		// 派生独立超时上下文执行兜底结算与失败审计，避免前面重试耗尽原 ctx 导致兜底与审计连带超时。
+		fallbackCtx, fallbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer fallbackCancel()
+		// 若单笔合并事务因遥测列写库失败而回滚，但节点仍在线（非 ErrConflict），
+		// 仍须兜底独立提交停服与密钥回收，严禁让远端已杀死的模型恢复为活跃路由。
+		if !errors.Is(err, ErrConflict) {
+			if _, settleErr := s.settleGPUChange(fallbackCtx, cleanID, mode, deps); settleErr == nil {
+				if s.onNodeReset != nil {
+					s.onNodeReset(cleanID)
+				}
+				s.writeAudit(fallbackCtx, actor, "pool.node_reset", cleanID, "failed",
+					fmt.Sprintf("节点已重置（已杀 %d 个推理进程并下线 %d 个部署，已清节点缓存），但显存回写失败：%v", out.KilledProcesses, len(deps), err))
+				return NodeResetResponse{}, fmt.Errorf("节点已重置并下线旧部署，但显存回写失败，请刷新显卡信息：%w", err)
+			} else {
+				s.writeAudit(fallbackCtx, actor, "pool.node_reset", cleanID, "failed",
+					fmt.Sprintf("旧模型进程已清理（已杀 %d 个推理进程），但单笔回写与兜底停服 %d 个部署均失败：%v；兜底错误：%v", out.KilledProcesses, len(deps), err, settleErr))
+				return NodeResetResponse{}, errors.Join(fmt.Errorf("旧模型进程已清理，但节点或部署状态回写失败，请核对在线模型：%w", err), settleErr)
+			}
+		}
+		s.writeAudit(fallbackCtx, actor, "pool.node_reset", cleanID, "failed",
+			fmt.Sprintf("旧模型进程已清理（已杀 %d 个推理进程，原活跃部署 %d 个），但节点或部署状态回写冲突：%v", out.KilledProcesses, len(deps), err))
+		return NodeResetResponse{}, fmt.Errorf("旧模型进程已清理，但节点或部署状态回写失败，请核对在线模型：%w", err)
+	}
+	for _, d := range deps {
+		s.resetProbeFailure(d.ID)
 	}
 	if s.onNodeReset != nil {
 		s.onNodeReset(cleanID)

@@ -228,6 +228,97 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 	return allocateCLIForIdentity(ctx, cli, req, "")
 }
 
+// isStopRetryOnly 识别批组因同批胜卡、降级卡、限流、配额、鉴权或代理核清而仅抑制本路换档的信号。
+func isStopRetryOnly(err error) bool {
+	var sr interface{ StopRetryOnly() bool }
+	return errors.As(err, &sr) && sr.StopRetryOnly()
+}
+
+// isUnconfirmedPeerErr 识别批组显式传递的同批待核对同伴错误信号。
+func isUnconfirmedPeerErr(err error) bool {
+	var up interface{ UnconfirmedPeer() bool }
+	if errors.As(err, &up) && up.UnconfirmedPeer() {
+		return true
+	}
+	var hu interface{ HasUnconfirmed() bool }
+	return errors.As(err, &hu) && hu.HasUnconfirmed()
+}
+
+// unconfirmedProxyPeerError 在零字节代理失败且同批存在真实待核对同伴时返回：
+// 既包装 colab.ErrRuntimeCleanupUnconfirmed 阻止上层热切备胎并隔离账号复核，
+// 又实现 ProxyFailed() bool 以咬合抢卡引擎（P1-10）同步熔断并驱逐故障代理。
+type unconfirmedProxyPeerError struct {
+	cause error
+}
+
+func (e unconfirmedProxyPeerError) Error() string {
+	return fmt.Sprintf("%s：同批存在待核对回执，暂停该账号追加申请（%v）", colab.ErrRuntimeCleanupUnconfirmed.Error(), e.cause)
+}
+
+func (e unconfirmedProxyPeerError) Unwrap() []error {
+	return []error{colab.ErrRuntimeCleanupUnconfirmed, e.cause}
+}
+
+func (e unconfirmedProxyPeerError) ProxyFailed() bool { return true }
+
+// proxyRouteNoFailoverError 在零字节代理失败且同批已触发纯停止换档（如胜卡实测、降级卡、限流、配额满、鉴权或有限轮）时返回：
+// 包装 *racer.ProxyRouteError 以保持引擎熔断驱逐死代理，并通过 NoFailover() bool 通知引擎跳过同国备胎热切。
+type proxyRouteNoFailoverError struct {
+	route *racer.ProxyRouteError
+}
+
+func (e proxyRouteNoFailoverError) Error() string {
+	return e.route.Error()
+}
+
+func (e proxyRouteNoFailoverError) Unwrap() error {
+	return e.route
+}
+
+func (e proxyRouteNoFailoverError) NoFailover() bool { return true }
+
+// proxyIdleNoFailoverError 在代理中途断流且已三次核清无新增、同时同批触发停止换档时返回：
+// 保留完整 colab.ErrCLIProxyIdle 错误链使有限轮命中引擎专属核清分支，并通过 NoFailover() 阻止本轮热切同国备胎。
+type proxyIdleNoFailoverError struct {
+	cause error
+}
+
+func (e proxyIdleNoFailoverError) Error() string    { return e.cause.Error() }
+func (e proxyIdleNoFailoverError) Unwrap() error    { return e.cause }
+func (e proxyIdleNoFailoverError) NoFailover() bool { return true }
+
+// 编译期护栏（X3-05）：确保应用层自建跨包错误标记包装器始终满足抢卡引擎 errors.As 契约。
+var (
+	_ interface{ ProxyFailed() bool } = unconfirmedProxyPeerError{}
+	_ interface{ Unwrap() []error }   = unconfirmedProxyPeerError{}
+	_ interface{ NoFailover() bool }  = proxyRouteNoFailoverError{}
+	_ interface{ Unwrap() error }     = proxyRouteNoFailoverError{}
+	_ interface{ NoFailover() bool }  = proxyIdleNoFailoverError{}
+	_ interface{ Unwrap() error }     = proxyIdleNoFailoverError{}
+)
+
+// classifyCLIProxyRouteFailure 对官方命令行代理路由失败（ErrCLIProxyFailed 或代理侧区域受限）执行停止换档精细分流（REV1-03）。
+func classifyCLIProxyRouteFailure(req racer.AllocateRequest, stopRetry bool, err error) error {
+	if errors.Is(err, colab.ErrCLIProxyIdle) {
+		if !stopRetry {
+			return err
+		}
+		if req.OnReviewClaim != nil && !isStopRetryOnly(err) && isUnconfirmedPeerErr(err) {
+			req.WebRound.Incomplete(req.AccountID)
+			return unconfirmedProxyPeerError{cause: err}
+		}
+		return proxyIdleNoFailoverError{cause: err}
+	}
+	if !stopRetry {
+		return &racer.ProxyRouteError{Message: err.Error()}
+	}
+	if req.OnReviewClaim != nil && !isStopRetryOnly(err) && isUnconfirmedPeerErr(err) {
+		req.WebRound.Incomplete(req.AccountID)
+		return unconfirmedProxyPeerError{cause: err}
+	}
+	return proxyRouteNoFailoverError{route: &racer.ProxyRouteError{Message: err.Error()}}
+}
+
 func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string) (*racer.AllocateResult, error) {
 	ctx = colab.WithCLIAllocationShutdown(ctx, req.Shutdown)
 	var dialFn colab.DialContextFunc
@@ -267,18 +358,23 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 				}})
 			}
 		}
+		stopRetry := false
 		if err != nil {
 			if resolveErr := claim.resolve(req, attempt.receipt, err); resolveErr != nil {
 				attempt.failed(resolveErr, false)
 				return nil, resolveErr
 			}
 			canFallbackTier := !req.ZeroCUT4 && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAcceleratorRejected))
-			attempt.failed(err, !attempt.receipt.StopRetry && canFallbackTier)
-			if attempt.receipt.StopRetry && (canFallbackTier || errors.Is(err, colab.ErrCLIProxyFailed)) {
-				if req.OnReviewClaim != nil {
-					return nil, fmt.Errorf("%w：同批已有实例、账号受限或待核对，暂停该账号追加申请", colab.ErrRuntimeCleanupUnconfirmed)
+			stopRetry = attempt.receipt.StopRetry || isStopRetryOnly(err)
+			attempt.failed(err, !stopRetry && canFallbackTier)
+			if stopRetry && canFallbackTier {
+				// 仅在批组显式携带同批待核对同伴信号且非纯停止换档时，向不限轮上层传递待核对错误；
+				// 正常胜卡、降级卡、限流、配额、鉴权或代理核清引起的 StopRetry 只终止本路换档，原样返回业务错误。
+				if req.OnReviewClaim != nil && !isStopRetryOnly(err) && isUnconfirmedPeerErr(err) {
+					req.WebRound.Incomplete(req.AccountID)
+					return nil, fmt.Errorf("%w：同批存在待核对回执，暂停该账号追加申请", colab.ErrRuntimeCleanupUnconfirmed)
 				}
-				return nil, errors.New("同批已有实例、账号受限或待核对，暂停追加申请")
+				return nil, err
 			}
 		}
 		if !req.ZeroCUT4 && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAcceleratorRejected)) {
@@ -290,7 +386,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			continue
 		}
 		if errors.Is(err, colab.ErrCLIProxyFailed) || (dialFn != nil && errors.Is(err, colab.ErrGeoRestricted)) {
-			return nil, &racer.ProxyRouteError{Message: err.Error()}
+			return nil, classifyCLIProxyRouteFailure(req, stopRetry, err)
 		}
 		if errors.Is(err, colab.ErrRateLimit) || errors.Is(err, colab.ErrTooManyAssignments) {
 			code := http.StatusTooManyRequests
@@ -363,6 +459,20 @@ func findCLIRuntime(ctx context.Context, cli *colab.CLIProfile, endpoint string)
 	return nil, nil
 }
 
+// isCLIIdentityMismatchErr 判断官方命令行调用是否因受管目录外部切号而身份失配（REV1-08）：
+// 优先匹配 colab.ErrCLIIdentityMismatch 哨兵错误，同时兼容旧版固定中文切号报错文案，
+// 确保捕获身份失配后立即驱逐 60 秒身份核验缓存。
+func isCLIIdentityMismatchErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, colab.ErrCLIIdentityMismatch) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "与登记邮箱不同") || strings.Contains(msg, "CLI 环境已切换账号")
+}
+
 func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.CLIProfile, req pool.ReleaseRuntimeRequest) (bool, error) {
 	// 只允许释放显卡池中同一账号实际纳管的端点，不接受外部传入的任意实例。
 	var email string
@@ -375,27 +485,39 @@ func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.C
 		return false, fmt.Errorf("%w: 无法核对显卡所属账号与端点，请先同步账号", pool.ErrStopNotVerified)
 	}
 	if err := cli.StopAdopted(ctx, req.ColabEndpoint, email); err != nil {
+		if isCLIIdentityMismatchErr(err) {
+			b.EvictAccountCLICache(req.AccountID)
+		}
 		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, err)
 	}
 	return true, nil
 }
 
-// releaseCLIVerified 在单次账号锁内先核对登记邮箱一致再查找会话与执行停卡，避免外部切号误报已停机。
-func releaseCLIVerified(ctx context.Context, cli *colab.CLIProfile, registeredEmail string, req pool.ReleaseRuntimeRequest) (bool, error) {
-	session, err := cli.FindSessionVerified(ctx, req.ColabEndpoint, registeredEmail)
-	if err != nil {
-		return false, err
-	}
-	if session == nil {
-		return req.EnforceDoubleCheck, nil
-	}
-	if session.Name == "" || (req.CLISessionName != "" && req.CLISessionName != session.Name) {
-		return false, fmt.Errorf("%w: 本账号的 CLI 环境没有该实例的匹配会话", pool.ErrStopNotVerified)
-	}
-	if err := cli.StopVerified(ctx, session.Name, session.Endpoint, registeredEmail); err != nil {
+// verifiedCLIEndpointStopper 对接 colab.CLIProfile 的单锁合并停卡方法（O-04 跨组契约），
+// 在单次账号文件锁内仅执行 1 次 whoami 与 1 次停前 sessions，避免背靠背重复拉起解释器与重入间隙。
+type verifiedCLIEndpointStopper interface {
+	StopEndpointVerified(ctx context.Context, endpoint, expectedSessionName, registeredEmail string) error
+}
+
+var _ verifiedCLIEndpointStopper = (*colab.CLIProfile)(nil)
+
+// releaseCLIVerifiedSingleLock 通过单锁合并停卡接口执行停卡，保持身份失配与不匹配会话的错误契约一致。
+func releaseCLIVerifiedSingleLock(ctx context.Context, stopper verifiedCLIEndpointStopper, registeredEmail string, req pool.ReleaseRuntimeRequest) (bool, error) {
+	if err := stopper.StopEndpointVerified(ctx, req.ColabEndpoint, req.CLISessionName, registeredEmail); err != nil {
+		if !errors.Is(err, pool.ErrStopNotVerified) && strings.Contains(err.Error(), "本账号的 CLI 环境没有该实例的匹配会话") {
+			return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, err)
+		}
 		return false, err
 	}
 	return req.EnforceDoubleCheck, nil
+}
+
+// releaseCLIVerified 在单次账号锁内先核对登记邮箱一致再查找会话与执行停卡，避免外部切号误报已停机。
+func releaseCLIVerified(ctx context.Context, cli *colab.CLIProfile, registeredEmail string, req pool.ReleaseRuntimeRequest) (bool, error) {
+	if cli == nil {
+		return false, fmt.Errorf("%w: 缺少官方 CLI 环境句柄", pool.ErrStopNotVerified)
+	}
+	return releaseCLIVerifiedSingleLock(ctx, cli, registeredEmail, req)
 }
 
 func releaseCLI(ctx context.Context, cli *colab.CLIProfile, req pool.ReleaseRuntimeRequest) (bool, error) {

@@ -63,7 +63,7 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 		return nil, 0, fmt.Errorf("无法核对所选账号身份，未提交 T4 申请：%w", err)
 	}
 	if !strings.EqualFold(identity.Email, registeredEmail) {
-		return nil, 0, errors.New("CLI 环境已切换账号，未提交 T4 申请")
+		return nil, 0, fmt.Errorf("%w：未提交 T4 申请", ErrCLIIdentityMismatch)
 	}
 	local, err := direct.localSessionIndex()
 	if err != nil {
@@ -86,11 +86,11 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 	if usage.AssignmentsCount != 0 {
 		return nil, 0, errors.New("官方报告账号仍有运行时，未提交 T4 申请")
 	}
-	direct.initialIdentity.Store(&identity.Email)
-	var baseline *cliBillingBaseline
-	if usage.ConsumptionRateHourly == 0 {
-		baseline = &cliBillingBaseline{known: map[string]string{}}
+	if usage.ConsumptionRateHourly > 0 {
+		return nil, 0, fmt.Errorf("%w：官方清单为空但仍报告燃速 %.2f CU/小时，未提交 T4 申请", ErrUnlocatedRate, usage.ConsumptionRateHourly)
 	}
+	direct.initialIdentity.Store(&identity.Email)
+	baseline := &cliBillingBaseline{known: map[string]string{}}
 	session, err := direct.allocateDirectLocked(ctx, name, "T4", false, receipt, before, local, baseline)
 	if err != nil {
 		return nil, 0, err

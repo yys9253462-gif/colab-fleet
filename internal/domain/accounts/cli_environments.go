@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -152,9 +153,35 @@ func (s *Service) expireShortCLIEnvironment(ctx context.Context, alias string) e
 }
 
 func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnvironmentStart, error) {
+	return s.startCLIEnvironmentForAccount(ctx, alias, "")
+}
+
+func (s *Service) startCLIEnvironmentForAccount(ctx context.Context, alias, reauthorizeAccountID string) (CLIEnvironmentStart, error) {
 	var out CLIEnvironmentStart
 	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
 		return out, fmt.Errorf("%w：请切换到真实云端模式", ErrConflict)
+	}
+	targetID := strings.TrimSpace(reauthorizeAccountID)
+	if targetID != "" {
+		var targetAlias string
+		var cliManaged, publicBinding bool
+		err := s.store.Reader().QueryRowContext(
+			ctx,
+			`SELECT alias, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+` FROM accounts WHERE id=?`,
+			targetID,
+		).Scan(&targetAlias, &cliManaged, &publicBinding)
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, ErrNotFound
+		}
+		if err != nil {
+			return out, err
+		}
+		if !cliManaged || publicBinding {
+			return out, fmt.Errorf("%w：目标账号不是原生命令行授权账号，请使用对应的授权方式重新授权", ErrConflict)
+		}
+		if strings.TrimSpace(alias) == "" {
+			alias = targetAlias
+		}
 	}
 	alias, err := sanitizeAlias(alias)
 	if err != nil {
@@ -183,15 +210,18 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 		return out, err
 	}
 	expires := formatISOUTC(s.now().Add(30 * time.Minute))
-	var saved string
-	err = s.store.SQL.QueryRowContext(ctx, `INSERT INTO cli_account_environments(id,alias,expires_at) VALUES(?,?,?)
+	var saved, savedAccountID string
+	err = s.store.SQL.QueryRowContext(ctx, `INSERT INTO cli_account_environments(id,alias,expires_at,account_id) VALUES(?,?,?,NULLIF(?,''))
 		ON CONFLICT (alias) WHERE result_status IN ('pending','authenticating') DO UPDATE SET alias=excluded.alias
-		RETURNING id,expires_at`, id, alias, expires).Scan(&saved, &expires)
+		RETURNING id,expires_at,COALESCE(account_id,'')`, id, alias, expires, targetID).Scan(&saved, &expires, &savedAccountID)
 	if err != nil || saved != id {
 		_ = os.Remove(path)
 	}
 	if err != nil {
 		return out, err
+	}
+	if savedAccountID != targetID {
+		return out, fmt.Errorf("%w：已有同名待完成登录环境，请先取消原环境或更换别名后再重试", ErrConflict)
 	}
 	host := cliCommandHost{GOOS: runtime.GOOS, CLIBin: cliBin, Home: os.Getenv("HOME")}
 	host.WorkDir, _ = os.Getwd()
@@ -265,20 +295,324 @@ func beginCLIProfileLoginAt(ctx context.Context, store *db.Store, dataDir, id st
 		lease.Close()
 		return "", nil, err
 	}
+	if n == 1 {
+		finish := func() error {
+			defer lease.Close()
+			finishCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return db.RunWithRetry(finishCtx, 5, func() error {
+				_, execErr := store.SQL.ExecContext(finishCtx, "UPDATE cli_account_environments SET result_status='pending' WHERE id=? AND result_status='authenticating'", id)
+				return execErr
+			})
+		}
+		return dir, finish, nil
+	}
+
+	// 已注册的原生 CLI 环境允许通过终端原地刷新登录态：保持 result_status='registered' 不中断持卡与纳管，
+	// 通过 .login.lock 阻止并发终端登录，具体 CLI 命令执行仍由 InteractiveWhoAmI 持 .nexus-operation.lock 串行化。
+	res, err = store.SQL.ExecContext(ctx, `UPDATE cli_account_environments
+		SET login_revision = login_revision + 1
+		WHERE id = ? AND result_status = 'registered'
+		  AND EXISTS (
+		      SELECT 1 FROM accounts
+		      WHERE accounts.id = cli_account_environments.account_id
+		        AND accounts.cli_profile_dir = cli_account_environments.id
+		        AND NOT `+publicAccountBindingSQL+`
+		  )`, id)
+	if err != nil {
+		lease.Close()
+		return "", nil, err
+	}
+	n, err = res.RowsAffected()
+	if err != nil {
+		lease.Close()
+		return "", nil, err
+	}
 	if n != 1 {
 		lease.Close()
 		return "", nil, fmt.Errorf("%w：登录环境已过期、已完成或正在登录", ErrConflict)
 	}
-	finish := func() error {
-		defer lease.Close()
-		finishCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return db.RunWithRetry(finishCtx, 5, func() error {
-			_, execErr := store.SQL.ExecContext(finishCtx, "UPDATE cli_account_environments SET result_status='pending' WHERE id=? AND result_status='authenticating'", id)
-			return execErr
-		})
+	return dir, lease.Close, nil
+}
+
+// CLIRegisteredEnvInfo 描述终端 cli-login 目标是否为已注册的原生 CLI 环境及其归属账号信息。
+type CLIRegisteredEnvInfo struct {
+	Registered bool
+	AccountID  string
+	Alias      string
+	Email      string
+}
+
+// InspectCLIProfileLoginTarget 查询指定 CLI 环境编号是否对应已注册的原生 CLI 账号，
+// 供终端 cli-login 区分「新号/定向重授权临时环境」与「已注册原生环境原地刷新」。
+func InspectCLIProfileLoginTarget(ctx context.Context, store *db.Store, envID string) (CLIRegisteredEnvInfo, error) {
+	var out CLIRegisteredEnvInfo
+	if store == nil || store.SQL == nil {
+		return out, nil
 	}
-	return dir, finish, nil
+	cleanEnv := strings.TrimSpace(envID)
+	if !cliEnvironmentID.MatchString(cleanEnv) {
+		return out, fmt.Errorf("%w：CLI 登录环境编号无效", ErrInvalidInput)
+	}
+	var status, accID, alias, email string
+	var isPublic bool
+	err := store.SQL.QueryRowContext(ctx, `
+		SELECT e.result_status, COALESCE(accounts.id, ''), COALESCE(accounts.alias, ''), COALESCE(accounts.email, ''),
+		       (accounts.id IS NOT NULL AND `+publicAccountBindingSQL+`)
+		FROM cli_account_environments e
+		LEFT JOIN accounts ON accounts.id = e.account_id AND accounts.cli_profile_dir = e.id
+		WHERE e.id = ?`, cleanEnv,
+	).Scan(&status, &accID, &alias, &email, &isPublic)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, fmt.Errorf("%w：未找到指定的 CLI 登录环境", ErrNotFound)
+	}
+	if err != nil {
+		return out, err
+	}
+	if status == "registered" && strings.TrimSpace(accID) != "" && !isPublic {
+		out.Registered = true
+		out.AccountID = accID
+		out.Alias = alias
+		out.Email = email
+	}
+	return out, nil
+}
+
+// PrepareRegisteredCLIRefreshStaging 在与在用凭据目录同级的 cli_profiles 下创建隔离临时目录，
+// 让终端交互登录先在临时目录完成并核对邮箱，避免操作员误登他号时直接覆写污染原凭据目录。
+func PrepareRegisteredCLIRefreshStaging(dir string) (string, func(), error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	if cleanDir == "" || !filepath.IsAbs(cleanDir) {
+		return "", nil, fmt.Errorf("%w：无效的 CLI 凭据目录路径", ErrInvalidInput)
+	}
+	parent := filepath.Dir(cleanDir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", nil, err
+	}
+	stagingDir, err := os.MkdirTemp(parent, "."+filepath.Base(cleanDir)+".refresh-*")
+	if err != nil {
+		return "", nil, err
+	}
+	_ = os.Chmod(stagingDir, 0o700)
+	cleanup := func() {
+		_ = os.RemoveAll(stagingDir)
+	}
+	return stagingDir, cleanup, nil
+}
+
+func isCLIProfileLockFile(name string) bool {
+	return name == ".nexus-operation.lock" || strings.HasSuffix(name, ".lock")
+}
+
+func copyCLIProfileTree(srcDir, dstDir string) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if isCLIProfileLockFile(name) {
+			continue
+		}
+		srcPath := filepath.Join(srcDir, name)
+		dstPath := filepath.Join(dstDir, name)
+		info, err := os.Lstat(srcPath)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w：CLI 凭据目录不允许包含符号链接 %s", ErrInvalidInput, name)
+		}
+		if info.IsDir() {
+			if err := os.MkdirAll(dstPath, 0o700); err != nil {
+				return err
+			}
+			if err := copyCLIProfileTree(srcPath, dstPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(srcPath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dstPath, data, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearCLIProfileTreeExceptLocks(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if isCLIProfileLockFile(name) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func acquireCLIOperationLease(ctx context.Context, dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(dir, ".nexus-operation.lock")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return lease, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("%w：该 CLI 凭据目录正被后台任务占用，请稍后重试终端刷新", ErrConflict)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// FinalizeRegisteredCLIRefresh 在已注册原生 CLI 环境终端登录完成后执行邮箱核验、
+// 凭据目录安全替换（带操作锁与失败回滚）、账号状态与同步版本号恢复以及 account.reauthorize 审计落盘。
+func FinalizeRegisteredCLIRefresh(ctx context.Context, store *db.Store, dir, stagingDir, envID, identityEmail string) (string, error) {
+	return finalizeRegisteredCLIRefreshAt(ctx, store, dir, stagingDir, envID, identityEmail, time.Now().UTC())
+}
+
+func finalizeRegisteredCLIRefreshAt(ctx context.Context, store *db.Store, dir, stagingDir, envID, identityEmail string, now time.Time) (string, error) {
+	cleanEnv := strings.TrimSpace(envID)
+	cleanIdentity := strings.TrimSpace(identityEmail)
+	if !cliEnvironmentID.MatchString(cleanEnv) {
+		return "", fmt.Errorf("%w：CLI 登录环境编号无效", ErrInvalidInput)
+	}
+	if cleanIdentity == "" {
+		return "", fmt.Errorf("%w：无法核实登录后的谷歌账号邮箱，已保留原凭据目录不受影响", ErrConflict)
+	}
+	target, err := InspectCLIProfileLoginTarget(ctx, store, cleanEnv)
+	if err != nil {
+		return "", err
+	}
+	if !target.Registered {
+		return "", fmt.Errorf("%w：目标 CLI 环境已非已注册原生命令行账号，无法执行原地刷新", ErrConflict)
+	}
+	if !strings.EqualFold(strings.TrimSpace(target.Email), cleanIdentity) {
+		return "", fmt.Errorf("%w：终端刷新登录的谷歌账号邮箱（%s）与原账号登记邮箱不一致，已保留原凭据目录不受影响", ErrConflict, MaskEmail(cleanIdentity))
+	}
+
+	opLease, err := acquireCLIOperationLease(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = opLease.Close() }()
+
+	// 备份原凭据目录（跳过锁文件），若后续目录替换或数据库事务失败立即完整回滚。
+	backupDir, err := os.MkdirTemp(filepath.Dir(dir), "."+filepath.Base(dir)+".refresh-bak-*")
+	if err != nil {
+		return "", err
+	}
+	_ = os.Chmod(backupDir, 0o700)
+	defer func() { _ = os.RemoveAll(backupDir) }()
+
+	if err := copyCLIProfileTree(dir, backupDir); err != nil {
+		return "", fmt.Errorf("备份原 CLI 凭据目录失败: %w", err)
+	}
+	restoreBackup := func() {
+		_ = clearCLIProfileTreeExceptLocks(dir)
+		_ = copyCLIProfileTree(backupDir, dir)
+	}
+	if err := clearCLIProfileTreeExceptLocks(dir); err != nil {
+		restoreBackup()
+		return "", fmt.Errorf("清理旧 CLI 凭据文件失败: %w", err)
+	}
+	if err := copyCLIProfileTree(stagingDir, dir); err != nil {
+		restoreBackup()
+		return "", fmt.Errorf("写入新 CLI 凭据文件失败，已自动回滚原凭据: %w", err)
+	}
+
+	nowISO := formatISOUTC(now)
+	auditStamp := now.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	var accAlias string
+	txErr := db.RunWithRetry(ctx, 5, func() error {
+		tx, err := store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		var accID, alias, email string
+		var cliManaged, publicBinding bool
+		lockClause := ""
+		if store.Dialect == db.DialectPostgres {
+			lockClause = " FOR UPDATE"
+		}
+		scanErr := tx.QueryRowContext(ctx, `
+			SELECT accounts.id, accounts.alias, accounts.email, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+			FROM accounts
+			JOIN cli_account_environments e ON e.account_id = accounts.id AND e.id = accounts.cli_profile_dir
+			WHERE e.id = ? AND e.result_status = 'registered'`+lockClause, cleanEnv,
+		).Scan(&accID, &alias, &email, &cliManaged, &publicBinding)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w：目标原生 CLI 账号已不存在或环境状态已变更", ErrNotFound)
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+		if !cliManaged || publicBinding {
+			return fmt.Errorf("%w：目标账号已非原生命令行授权账号", ErrConflict)
+		}
+		if !strings.EqualFold(strings.TrimSpace(email), cleanIdentity) {
+			return fmt.Errorf("%w：终端刷新登录的谷歌账号邮箱（%s）与原账号登记邮箱不一致，已保留原凭据目录不受影响", ErrConflict, MaskEmail(cleanIdentity))
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE accounts
+			SET colab_entitlements = '{}',
+			    sync_revision = sync_revision + 1,
+			    sync_applied_revision = sync_revision + 1,
+			    last_error = NULL,
+			    status = CASE WHEN status = 'expired' THEN 'active' ELSE status END,
+			    updated_at = ?
+			WHERE id = ?`, nowISO, accID,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			VALUES (?, 'admin', 'account.reauthorize', ?, 'ok', ?, '{}', ?)`,
+			"aud-"+uuid.NewString(), accID,
+			fmt.Sprintf("原生命令行账号「%s」终端原地重新授权", alias),
+			auditStamp,
+		); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		accAlias = alias
+		return nil
+	})
+	if txErr != nil {
+		restoreBackup()
+		return "", txErr
+	}
+	return accAlias, nil
 }
 
 func (s *Service) ManagedCLIProfile(ctx context.Context, accountID string) (string, error) {
@@ -487,7 +821,7 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	}
 	dir, err := checkedCLIProfile(s.settings.DataDir, id)
 	if err != nil {
-		if current, e := readCLIEnvironment(ctx, s.store.SQL, id); e == nil && current.accountID != "" {
+		if current, e := readCLIEnvironment(ctx, s.store.SQL, id); e == nil && current.accountID != "" && (current.status == "registered" || current.status == "already_registered") {
 			return current.completion(), nil
 		}
 		return out, err
@@ -563,8 +897,8 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	if err != nil {
 		return out, err
 	}
-	// 登记核验身份时尚未形成账号独立代理，统一回退注入系统默认出口代理以打通受限网络；默认代理异常时严阻直连。
-	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
+	// 定向重授权优先沿用目标账号专属出口代理，新号登记回退系统默认出口代理；代理异常时严阻直连。
+	sysProxy, proxyErr := s.resolveCLIEnvironmentProxy(ctx, record.accountID)
 	if proxyErr != nil {
 		return out, proxyErr
 	}
@@ -579,6 +913,9 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	}
 	if err != nil {
 		return out, errors.New("官方 Colab CLI 身份查询失败，请检查服务器连接后重试")
+	}
+	if targetID := strings.TrimSpace(record.accountID); targetID != "" {
+		return s.completeCLIReauthorization(ctx, id, record.revision, targetID, identity.Email, lockPath, closeLease)
 	}
 	_, err = s.createAccount(ctx, AccountCreateInput{Alias: record.alias, Email: identity.Email, Role: "compute", Tier: "free"}, "admin", nil, &cliRegistration{id, record.revision})
 	if err != nil {
@@ -606,6 +943,325 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 		return out, nil
 	}
 	return record.completion(), nil
+}
+
+func (s *Service) resolveCLIEnvironmentProxy(ctx context.Context, targetAccountID string) (string, error) {
+	if cleanID := strings.TrimSpace(targetAccountID); cleanID != "" {
+		proxy, err := s.accountEgressProxy(ctx, cleanID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", ErrNotFound
+			}
+			return "", err
+		}
+		return proxy, nil
+	}
+	return s.resolveSystemDefaultProxy(ctx)
+}
+
+// openCLIVaultReadOnly 仅以只读方式加载已有主密钥用于解密出口代理，绝不自动建目录或生成新 master.key。
+func openCLIVaultReadOnly(settings core.Settings) (*core.Vault, error) {
+	if secret := strings.TrimSpace(settings.MasterKeyEnv); secret != "" {
+		return core.NewVaultWithSecret(settings.VaultDir, secret), nil
+	}
+	vaultDir := strings.TrimSpace(settings.VaultDir)
+	if vaultDir == "" {
+		return nil, errors.New("未配置环境变量主密钥且保险箱目录为空")
+	}
+	keyFile := filepath.Join(vaultDir, "master.key")
+	info, err := os.Lstat(keyFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("未找到主密钥文件 %s，请核对保险箱目录配置（只读模式绝不自动生成新密钥）", keyFile)
+		}
+		return nil, fmt.Errorf("检查主密钥文件状态失败: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("主密钥路径 %s 不是常规文件，拒绝读取", keyFile)
+	}
+	raw, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("只读读取主密钥文件失败: %w", err)
+	}
+	secret := strings.TrimSpace(string(raw))
+	if secret == "" {
+		return nil, fmt.Errorf("主密钥文件 %s 内容为空，请从原始备份恢复", keyFile)
+	}
+	return core.NewVaultWithSecret(vaultDir, secret), nil
+}
+
+// ResolveSystemDefaultProxyReadOnly 以只读方式读取并校验系统默认出口代理，供终端命令安全复用。
+func ResolveSystemDefaultProxyReadOnly(ctx context.Context, store *db.Store, settings core.Settings) (string, error) {
+	if store == nil || store.SQL == nil {
+		return "", nil
+	}
+	var raw string
+	err := store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取系统默认出口代理配置失败，已拒绝直连谷歌: %w", err)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == `""` || trimmed == "null" {
+		return "", nil
+	}
+	var enc string
+	if err := json.Unmarshal([]byte(trimmed), &enc); err != nil {
+		return "", fmt.Errorf("系统默认出口代理配置已损坏（无法解析），已拒绝直连谷歌: %w", err)
+	}
+	enc = strings.TrimSpace(enc)
+	if enc == "" {
+		return "", nil
+	}
+	vault, err := openCLIVaultReadOnly(settings)
+	if err != nil {
+		return "", fmt.Errorf("只读打开主密钥保险箱解密系统默认出口代理失败，已拒绝直连谷歌: %w", err)
+	}
+	plain, err := vault.Decrypt(enc)
+	if err != nil {
+		return "", fmt.Errorf("系统默认出口代理解密失败，已拒绝直连谷歌: %w", err)
+	}
+	clean := strings.TrimSpace(plain)
+	if clean == "" {
+		return "", nil
+	}
+	if _, err := validateProxyURL(clean); err != nil {
+		return "", errors.New("系统默认出口代理不合法，已拒绝直连谷歌")
+	}
+	validated, err := colab.ValidateCLIProxy(clean)
+	if err != nil {
+		return "", errors.New("系统默认出口代理不合法，已拒绝直连谷歌")
+	}
+	return validated, nil
+}
+
+// ResolveCLIEnvironmentProxyReadOnly 按 CLI 环境编号解析有效出口代理（与网页侧一致：账号专属优先，其次系统默认，异常严阻直连）。
+func ResolveCLIEnvironmentProxyReadOnly(ctx context.Context, store *db.Store, settings core.Settings, envID string) (string, error) {
+	if store == nil || store.SQL == nil {
+		return "", nil
+	}
+	cleanEnv := strings.TrimSpace(envID)
+	if !cliEnvironmentID.MatchString(cleanEnv) {
+		return "", fmt.Errorf("%w：CLI 登录环境编号无效", ErrInvalidInput)
+	}
+	var targetAccountID string
+	err := store.SQL.QueryRowContext(ctx, `SELECT COALESCE(account_id, '') FROM cli_account_environments WHERE id = ?`, cleanEnv).Scan(&targetAccountID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w：未找到指定的 CLI 登录环境", ErrNotFound)
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取 CLI 登录环境关联账号失败，已拒绝直连谷歌: %w", err)
+	}
+	if cleanAccID := strings.TrimSpace(targetAccountID); cleanAccID != "" {
+		var proxyEnc string
+		accErr := store.SQL.QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, cleanAccID).Scan(&proxyEnc)
+		if errors.Is(accErr, sql.ErrNoRows) {
+			return "", fmt.Errorf("%w：登录环境关联的目标账号已不存在，已拒绝直连谷歌", ErrNotFound)
+		}
+		if accErr != nil {
+			return "", fmt.Errorf("读取目标账号 %s 专属出口代理失败，已拒绝直连谷歌: %w", cleanAccID, accErr)
+		}
+		if strings.TrimSpace(proxyEnc) != "" {
+			vault, vaultErr := openCLIVaultReadOnly(settings)
+			if vaultErr != nil {
+				return "", fmt.Errorf("只读打开主密钥保险箱解密账号 %s 专属出口代理失败，已拒绝直连谷歌: %w", cleanAccID, vaultErr)
+			}
+			plain, decErr := vault.Decrypt(proxyEnc)
+			if decErr != nil {
+				return "", fmt.Errorf("账号 %s 专属出口代理解密失败，已拒绝直连谷歌: %w", cleanAccID, decErr)
+			}
+			if clean := strings.TrimSpace(plain); clean != "" {
+				if _, valErr := validateProxyURL(clean); valErr != nil {
+					return "", fmt.Errorf("账号 %s 专属出口代理未通过安全校验，已拒绝直连谷歌: %w", cleanAccID, valErr)
+				}
+				validated, cliErr := colab.ValidateCLIProxy(clean)
+				if cliErr != nil {
+					return "", fmt.Errorf("账号 %s 专属出口代理未通过安全校验，已拒绝直连谷歌: %w", cleanAccID, cliErr)
+				}
+				return validated, nil
+			}
+		}
+	}
+	return ResolveSystemDefaultProxyReadOnly(ctx, store, settings)
+}
+
+// completeCLIReauthorization 核验新环境谷歌身份与目标原生 CLI 账号邮箱一致后，
+// 在同一写事务内原子切换 accounts.cli_profile_dir、标记旧环境过期并写入 account.reauthorize 审计，随后安全回收旧目录。
+func (s *Service) completeCLIReauthorization(ctx context.Context, id string, revision int, targetAccountID, identityEmail, lockPath string, closeLease func()) (CLIEnvironmentCompletion, error) {
+	var out CLIEnvironmentCompletion
+	var alreadyDone, emailMismatch, notNative, targetGone bool
+	var oldProfileToCleanup string
+
+	now := s.now()
+	nowISO := formatISOUTC(now)
+	err := db.RunWithRetry(ctx, 5, func() error {
+		alreadyDone, emailMismatch, notNative, targetGone = false, false, false, false
+		oldProfileToCleanup = ""
+
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		if err := s.lockEmailRegistration(ctx, tx, identityEmail); err != nil {
+			return err
+		}
+		if core.ResolveRuntimeMode(ctx, tx, s.settings.Mode) != core.ModeLive {
+			return fmt.Errorf("%w：运行模式已改变", ErrConflict)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='pending'
+			WHERE id=? AND result_status='pending' AND login_revision=? AND expires_at>? AND account_id=?`,
+			id, revision, formatISOUTC(s.now()), targetAccountID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			cur, rErr := readCLIEnvironment(ctx, tx, id)
+			if rErr != nil {
+				return rErr
+			}
+			if cur.status == "registered" && cur.accountID == targetAccountID {
+				alreadyDone = true
+				return nil
+			}
+			return fmt.Errorf("%w：登录环境已更新或过期，请重新创建", ErrConflict)
+		}
+
+		var accAlias, accEmail, oldProfile string
+		var cliManaged, publicBinding bool
+		scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT alias, email, COALESCE(cli_profile_dir,''), `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+			 FROM accounts WHERE id=?`+s.accountWriteLock(),
+			targetAccountID,
+		).Scan(&accAlias, &accEmail, &oldProfile, &cliManaged, &publicBinding)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			if _, e := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status='pending'`, id); e != nil {
+				return e
+			}
+			if e := tx.Commit(); e != nil {
+				return e
+			}
+			targetGone = true
+			return nil
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+		if !cliManaged || publicBinding {
+			if _, e := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status='pending'`, id); e != nil {
+				return e
+			}
+			if e := tx.Commit(); e != nil {
+				return e
+			}
+			notNative = true
+			return nil
+		}
+		if !strings.EqualFold(strings.TrimSpace(accEmail), strings.TrimSpace(identityEmail)) {
+			if _, e := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status='pending'`, id); e != nil {
+				return e
+			}
+			if e := tx.Commit(); e != nil {
+				return e
+			}
+			emailMismatch = true
+			return nil
+		}
+
+		var oldBalanceSynced int
+		if oldProfile != "" {
+			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(balance_synced, 0) FROM cli_account_environments WHERE id=? AND account_id=? AND result_status='registered'`, oldProfile, targetAccountID).Scan(&oldBalanceSynced)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='registered', account_id=?, balance_synced=? WHERE id=?`, targetAccountID, oldBalanceSynced, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE accounts
+			 SET cli_profile_dir=?,
+			     colab_entitlements='{}',
+			     sync_revision=sync_revision+1,
+			     sync_applied_revision=sync_revision+1,
+			     last_error=NULL,
+			     status=CASE WHEN status='expired' THEN 'active' ELSE status END,
+			     updated_at=?
+			 WHERE id=?`,
+			id, nowISO, targetAccountID,
+		); err != nil {
+			return err
+		}
+		if oldProfile != "" && oldProfile != id && cliEnvironmentID.MatchString(oldProfile) {
+			expRes, expErr := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired'
+				WHERE id=? AND account_id=? AND NOT EXISTS(SELECT 1 FROM accounts WHERE cli_profile_dir=? AND id<>?)`,
+				oldProfile, targetAccountID, oldProfile, targetAccountID)
+			if expErr != nil {
+				return expErr
+			}
+			if n, nErr := expRes.RowsAffected(); nErr != nil {
+				return nErr
+			} else if n > 0 {
+				oldProfileToCleanup = oldProfile
+			}
+		}
+		// 事务内原子写入 account.reauthorize 截断审计（固定 9 位小数 UTC 时间戳保序）。
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, 'admin', 'account.reauthorize', ?, 'ok', ?, '{}', ?)`,
+			"aud-"+uuid.NewString(), targetAccountID,
+			fmt.Sprintf("原生命令行账号「%s」原地重新授权", accAlias),
+			s.now().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return out, err
+	}
+	if targetGone || notNative || emailMismatch {
+		closeLease()
+		_ = os.Remove(lockPath)
+		if cleanErr := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), id); cleanErr != nil {
+			slog.Warn("清理无效重授权临时 CLI 环境失败，将等待后续清理", "environment_id", id, "error", colab.RedactSecrets(cleanErr.Error()))
+		}
+		switch {
+		case targetGone:
+			return out, ErrNotFound
+		case notNative:
+			return out, fmt.Errorf("%w：目标账号已非原生命令行授权账号，请重新创建授权环境", ErrConflict)
+		default:
+			return out, fmt.Errorf("%w：重新授权使用的谷歌账号邮箱（%s）与目标账号登记邮箱不一致，请重新创建授权环境并使用原邮箱登录", ErrConflict, MaskEmail(identityEmail))
+		}
+	}
+	if alreadyDone {
+		closeLease()
+		return CLIEnvironmentCompletion{Status: "registered", Message: "CLI 账号已完成重新授权。", AccountID: targetAccountID}, nil
+	}
+
+	closeLease()
+	_ = os.Remove(lockPath)
+	s.notifyAccountMutated(targetAccountID)
+	if oldProfileToCleanup != "" {
+		if cleanErr := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), oldProfileToCleanup); cleanErr != nil {
+			slog.Warn("原生 CLI 重授权后回收旧凭据目录暂未完成，将等待下一次清理", "environment_id", oldProfileToCleanup, "error", colab.RedactSecrets(cleanErr.Error()))
+		}
+	}
+	out = CLIEnvironmentCompletion{Status: "registered", AccountID: targetAccountID}
+	if _, syncErr := s.SyncAccount(ctx, targetAccountID, "admin"); syncErr != nil {
+		out.Message = "CLI 账号已原地重新授权。余额与实例尚未同步，请在账号卡片重试同步。"
+	} else {
+		out.Message = "CLI 账号已原地重新授权，官方余额与实例已同步。"
+	}
+	return out, nil
 }
 
 func (s *Service) removeCLIProfile(id string) error {

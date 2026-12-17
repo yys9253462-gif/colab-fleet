@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -19,18 +20,87 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
+// simulateAllocationSpec 按抢卡准入规则为演练模式选择首个满足显存下限的档位：
+// 1）不限容量 A100 在 MinVRAMGB > 40 时映射为 A100-80GB，避免固定 40GB 引发循环降级释放；
+// 2）TPU 档位保留原始型号与合理显存，绝不回退 L4-24GB；
+// 3）多档列表中跳过低于显存下限的前置档位，选用首个满足下限的候选档位。
+func simulateAllocationSpec(priority []string, minVRAMGB float64) (string, colab.GPUSpec) {
+	resolveOne := func(raw string) (colab.GPUSpec, bool) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return colab.GPUSpec{}, false
+		}
+		upper := strings.ToUpper(trimmed)
+		accel := colab.ToAccelerator(trimmed)
+		if accel == "NONE" {
+			return colab.GPUSpec{}, false
+		}
+		if accel == "V5E1" || accel == "V6E1" || strings.Contains(upper, "TPU") {
+			vram := 16.0
+			rate := 2.0
+			if accel == "V6E1" || strings.Contains(upper, "V6E") {
+				vram = 32.0
+				rate = 3.5
+			}
+			if minVRAMGB > vram {
+				vram = minVRAMGB
+			}
+			return colab.GPUSpec{
+				Label:       trimmed,
+				Accelerator: accel,
+				VRAMGB:      vram,
+				DiskGB:      195.0,
+				CUPerHour:   rate,
+			}, true
+		}
+		if strings.Contains(upper, "H100") {
+			return colab.OfficialGPUSpecs["H100-80GB"], true
+		}
+		if accel == "A100" {
+			if strings.Contains(upper, "80") || (!strings.Contains(upper, "40") && minVRAMGB > 40) {
+				return colab.OfficialGPUSpecs["A100-80GB"], true
+			}
+			return colab.OfficialGPUSpecs["A100-40GB"], true
+		}
+		if spec, ok := colab.LookupGPUSpec(trimmed); ok {
+			return spec, true
+		}
+		return colab.OfficialGPUSpecs["T4-16GB"], true
+	}
+
+	var firstTier string
+	var firstSpec colab.GPUSpec
+	for _, raw := range priority {
+		spec, ok := resolveOne(raw)
+		if !ok {
+			continue
+		}
+		if firstTier == "" {
+			firstTier, firstSpec = raw, spec
+		}
+		if minVRAMGB <= 0 || spec.VRAMGB >= minVRAMGB {
+			return raw, spec
+		}
+	}
+	if firstTier != "" {
+		return firstTier, firstSpec
+	}
+	switch {
+	case minVRAMGB > 80:
+		return "G4-Blackwell-96GB", colab.OfficialGPUSpecs["G4-Blackwell-96GB"]
+	case minVRAMGB > 40:
+		return "A100-80GB", colab.OfficialGPUSpecs["A100-80GB"]
+	case minVRAMGB > 24:
+		return "A100-40GB", colab.OfficialGPUSpecs["A100-40GB"]
+	default:
+		return "L4-24GB", colab.OfficialGPUSpecs["L4-24GB"]
+	}
+}
+
 // Allocate 满足 racer.RuntimeAllocator：经指定国家区域原生拨号器向谷歌发起抢卡分配。
 func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateRequest) (*racer.AllocateResult, error) {
 	if strings.EqualFold(req.Mode, string(core.ModeSimulation)) {
-		tier := "L4-24GB"
-		if len(req.GPUPriority) > 0 && strings.TrimSpace(req.GPUPriority[0]) != "" {
-			tier = req.GPUPriority[0]
-		}
-		label := colab.NormalizeGPULabel(tier, 0)
-		spec := colab.OfficialGPUSpecs[label]
-		if spec.Label == "" {
-			spec = colab.OfficialGPUSpecs["L4-24GB"]
-		}
+		tier, spec := simulateAllocationSpec(req.GPUPriority, req.MinVRAMGB)
 		if req.ZeroCUT4 {
 			// 演练使用虚拟资源，不产生计算单元费用。
 			spec.CUPerHour = 0
@@ -59,22 +129,29 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		if err != nil {
 			return nil, err
 		}
-		return allocateCLIForIdentity(ctx, profile, req, email)
+		allocated, err := allocateCLIForIdentity(ctx, profile, req, email)
+		if err != nil && isCLIIdentityMismatchErr(err) {
+			b.EvictAccountCLICache(req.AccountID)
+		}
+		return allocated, err
 	}
 
 	profile, err := b.accountCLI(ctx, req.AccountID)
 	if err != nil {
 		skipCardAttempts(req, racer.AcceleratorPriority(req.GPUPriority), 0, "账号授权准备未完成，未发出显卡申请")
-		return nil, err
+		return nil, normalizeAccountPrepareErr(ctx, err)
 	}
 	var allocated *racer.AllocateResult
 	if profile != nil {
 		allocated, err = allocateCLI(ctx, profile, req)
+		if err != nil && isCLIIdentityMismatchErr(err) {
+			b.EvictAccountCLICache(req.AccountID)
+		}
 	} else {
 		cli, tok, clientErr := b.newColabClientForAccount(ctx, req.AccountID, req.DialContext)
 		if clientErr != nil {
 			skipCardAttempts(req, racer.AcceleratorPriority(req.GPUPriority), 0, "账号连接准备未完成，未发出显卡申请")
-			return nil, clientErr
+			return nil, normalizeAccountPrepareErr(ctx, clientErr)
 		}
 		allocated, err = allocateWithColabClient(ctx, cli, tok, req)
 	}
@@ -82,6 +159,45 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		b.measureAllocatedA100(ctx, req, profile, allocated)
 	}
 	return allocated, err
+}
+
+// unproxiedPrepareError 标记账号授权或连接准备阶段（全程未拨号区域代理）产生的错误，
+// 保留完整 Unwrap() 错误链，供抢卡引擎按账号每轮去重且禁止调用 breaker.recordHealthy 洗白未拨号代理（跨组契约 M01-04）。
+type unproxiedPrepareError struct {
+	cause error
+}
+
+func (e unproxiedPrepareError) Error() string          { return e.cause.Error() }
+func (e unproxiedPrepareError) Unwrap() error          { return e.cause }
+func (e unproxiedPrepareError) UnproxiedPrepare() bool { return true }
+
+var (
+	_ interface{ UnproxiedPrepare() bool } = unproxiedPrepareError{}
+	_ interface{ Unwrap() error }          = unproxiedPrepareError{}
+)
+
+// normalizeAccountPrepareErr 处理账号授权与连接准备阶段（原生命令行与非命令行通用）的错误：
+// 该阶段全程未拨号任何区域代理，对非调用方取消引起的内部超时剥离 context.DeadlineExceeded 错误链并包装为
+// colab.ErrAllocationPreflight，杜绝连环误熔断健康主代理与备胎；遇限流/配额满则转为 *racer.RateLimitError，
+// 并统一附带 UnproxiedPrepare() 标记供引擎按账号每轮去重且禁止洗白未拨号代理。
+func normalizeAccountPrepareErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if errors.Is(err, colab.ErrRateLimit) || errors.Is(err, colab.ErrTooManyAssignments) {
+		code := http.StatusTooManyRequests
+		if errors.Is(err, colab.ErrTooManyAssignments) {
+			code = http.StatusPreconditionFailed
+		}
+		return unproxiedPrepareError{cause: &racer.RateLimitError{StatusCode: code, CooldownSeconds: 90, Message: err.Error()}}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return unproxiedPrepareError{cause: fmt.Errorf("%w：账号授权或连接准备超时（未拨号区域代理）：%s", colab.ErrAllocationPreflight, err.Error())}
+	}
+	return unproxiedPrepareError{cause: err}
 }
 
 func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string, req racer.AllocateRequest) (*racer.AllocateResult, error) {
@@ -111,6 +227,7 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 			if assignRes.ReusedExisting {
 				attempt.report("error", "预检返回已有运行时，未创建新实例", false)
 				if req.OnReviewClaim != nil {
+					req.WebRound.Incomplete(req.AccountID)
 					return nil, errors.Join(colab.ErrRuntimeCleanupUnconfirmed, errors.New("预检返回已有运行时，请核对账号"))
 				}
 				return nil, errors.New("Google 返回了已经存在的运行时，本次申请没有新建实例。请在账号池同步后查看。")
@@ -246,6 +363,9 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 				return false, err
 			}
 			if err = profile.StopAdopted(ctx, req.ColabEndpoint, email); err != nil {
+				if isCLIIdentityMismatchErr(err) {
+					b.EvictAccountCLICache(req.AccountID)
+				}
 				return false, err
 			}
 			return true, nil
@@ -263,6 +383,7 @@ type proxyRegionAdapter struct {
 	svc *proxies.Service
 
 	mu         sync.Mutex
+	allGen     uint64
 	nodeGen    map[string]uint64
 	activeByID map[string]map[*managedProxyDialer]struct{}
 	// openNodeOverride 仅供同包单测替换底层按节点建连逻辑，生产留空并统一调用 svc.DialNodeByID。
@@ -324,16 +445,11 @@ func (a *proxyRegionAdapter) EvictAllProxyNodes() int {
 	var victims []*managedProxyDialer
 
 	a.mu.Lock()
+	a.allGen++
 	if a.nodeGen == nil {
 		a.nodeGen = make(map[string]uint64)
 	}
-	for id := range a.nodeGen {
-		a.nodeGen[id]++
-	}
-	for id, set := range a.activeByID {
-		if _, ok := a.nodeGen[id]; !ok {
-			a.nodeGen[id] = 1
-		}
+	for _, set := range a.activeByID {
 		for m := range set {
 			victims = append(victims, m)
 		}
@@ -370,7 +486,7 @@ func (a *proxyRegionAdapter) ActiveDialerCount(nodeID string) int {
 func (a *proxyRegionAdapter) currentGen(nodeID string) uint64 {
 	clean := strings.TrimSpace(nodeID)
 	a.mu.Lock()
-	localGen := a.nodeGen[clean]
+	localGen := a.allGen + a.nodeGen[clean]
 	a.mu.Unlock()
 	if a.svc != nil && clean != "" {
 		localGen += a.svc.DialerGeneration(clean)
@@ -432,14 +548,15 @@ func (a *proxyRegionAdapter) wrapManagedDialer(nodeID string, rd *proxies.Region
 
 func (a *proxyRegionAdapter) openManagedDialer(ctx context.Context, nodeID string) (*managedProxyDialer, error) {
 	cleanID := strings.TrimSpace(nodeID)
-	// 若建连期间恰好发生订阅更新驱逐（节点代数推进），最多自动按新配置重拉一次以避开微秒级竞态。
+	// 若建连期间恰好发生订阅更新驱逐（节点代数推进）或底层句柄已关闭，最多自动按新配置重拉一次；
+	// 两次均失效时拒绝放行陈旧或关闭句柄，显式报错通知上层重试或切备胎。
 	for attempt := 0; attempt < 2; attempt++ {
 		gen := a.currentGen(cleanID)
 		rd, err := a.openNodeDialer(ctx, cleanID)
 		if err != nil {
 			return nil, err
 		}
-		if a.currentGen(cleanID) != gen && attempt == 0 {
+		if a.currentGen(cleanID) != gen || isRegionDialerClosed(rd) {
 			_ = rd.Close()
 			continue
 		}
@@ -458,6 +575,7 @@ type managedProxyDialer struct {
 	mu           sync.Mutex
 	rd           *proxies.RegionDialer
 	gen          uint64
+	evictSeq     uint64
 	ownerClosed  bool
 	unregistered bool
 }
@@ -533,31 +651,53 @@ func (m *managedProxyDialer) rebuildIfStale(ctx context.Context, failedRD *proxi
 		_ = oldToClose.Close()
 	}
 
-	targetGen := m.adapter.currentGen(m.nodeID)
-	freshRD, err := m.adapter.openNodeDialer(ctx, m.nodeID)
-	if err != nil {
-		return nil, err
-	}
-
-	m.mu.Lock()
-	if m.ownerClosed {
+	for attempt := 0; attempt < 2; attempt++ {
+		m.mu.Lock()
+		if m.ownerClosed {
+			m.mu.Unlock()
+			return nil, errManagedDialerOwnerClosed
+		}
+		beforeEvict := m.evictSeq
 		m.mu.Unlock()
-		_ = freshRD.Close()
-		return nil, errManagedDialerOwnerClosed
-	}
-	prev := m.rd
-	m.rd = freshRD
-	m.gen = targetGen
-	m.mu.Unlock()
 
-	if prev != nil && prev != freshRD {
-		_ = prev.Close()
+		targetGen := m.adapter.currentGen(m.nodeID)
+		freshRD, err := m.adapter.openNodeDialer(ctx, m.nodeID)
+		if err != nil {
+			return nil, err
+		}
+		if m.adapter.currentGen(m.nodeID) != targetGen || isRegionDialerClosed(freshRD) {
+			_ = freshRD.Close()
+			continue
+		}
+
+		m.mu.Lock()
+		if m.ownerClosed {
+			m.mu.Unlock()
+			_ = freshRD.Close()
+			return nil, errManagedDialerOwnerClosed
+		}
+		// 写回前复核本句柄在建连返回到加锁期间是否发生驱逐或关闭，绝不回写陈旧关闭句柄。
+		if m.evictSeq != beforeEvict || isRegionDialerClosed(freshRD) {
+			m.mu.Unlock()
+			_ = freshRD.Close()
+			continue
+		}
+		prev := m.rd
+		m.rd = freshRD
+		m.gen = targetGen
+		m.mu.Unlock()
+
+		if prev != nil && prev != freshRD {
+			_ = prev.Close()
+		}
+		return freshRD, nil
 	}
-	return freshRD, nil
+	return nil, errors.New("代理节点配置频繁变动，请重试")
 }
 
 func (m *managedProxyDialer) evictCurrent() bool {
 	m.mu.Lock()
+	m.evictSeq++
 	old := m.rd
 	m.rd = nil
 	m.mu.Unlock()

@@ -83,8 +83,9 @@ if __name__ == "__main__":
     output = sys.stdout
     def send(value):
         print(json.dumps(value, allow_nan=False), file=output, flush=True)
-    # 屏蔽官方库的交互提示、HTTP 诊断和异常原文，避免私有账号数据出现在同步日志。
-    with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
+    # 屏蔽官方库的交互提示、HTTP 诊断和异常原文，避免私有账号数据出现在同步日志；
+    # 重定向至 os.devnull 真实黑洞流而非 None，防止依赖库直接调用 .write()/.flush()/.isatty() 抛 AttributeError。
+    with open(os.devnull, "w", encoding="utf-8") as devnull, contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
         try:
             collect(sys.argv[1] == "adc", sys.argv[2] == "probe", send)
         except Exception as exc:

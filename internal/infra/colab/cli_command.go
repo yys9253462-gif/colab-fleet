@@ -345,6 +345,8 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 			return "", wrapProxyErr()
 		case strings.Contains(line, "authorization code") && (!allocating || (!strings.Contains(line, "session ready") && !strings.Contains(line, "backend returned http"))):
 			return "", ErrCLILoginRequired
+		case cmd.bridge != nil && !cmd.bridge.forwardedUpstream.Load() && bridgeDialErr != nil:
+			return "", wrapProxyErr()
 		case !allocating && (strings.Contains(line, "http 401") || strings.Contains(line, "http 403") || strings.Contains(line, "unauthorized") || strings.Contains(line, "forbidden")):
 			return "", ErrAuth
 		case !allocating && (strings.Contains(line, "http 502") || strings.Contains(line, "502 bad gateway")):

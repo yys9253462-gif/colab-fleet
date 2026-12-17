@@ -8,22 +8,10 @@
 用法: python voice_train.py <prep|train|status|export|cancel|cleanup> <任务目录> [JSON 参数]
 每个子命令最后输出一行 __NEXUS_TRAIN__{json}，供控制面解析。训练代码固定到已验证的官方提交。
 """
-import errno
-import json
-import math
-import os
-import re
-import shlex
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
-import time
+import contextlib, errno, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 MARK = "__NEXUS_TRAIN__"
-
 
 def _default_mm_cache(env=None, uid=None):
     """返回当前用户隔离的多模态模型缓存目录，与 mm_downloader.py 保持一致。"""
@@ -32,14 +20,7 @@ def _default_mm_cache(env=None, uid=None):
     h_norm = h.rstrip("/\\") if len(h) > 1 else h
     if h_norm:
         hp = Path(h_norm)
-        if (
-            hp.is_absolute()
-            and ".." not in hp.parts
-            and not h_norm.startswith("//")
-            and hp not in (Path("/"), Path("/tmp"))
-            and not any(os.path.islink(str(p)) for p in (hp, *hp.parents))
-            and os.path.isdir(h_norm)
-        ):
+        if hp.is_absolute() and ".." not in hp.parts and not h_norm.startswith("//") and hp not in (Path("/"), Path("/tmp")) and not any(os.path.islink(str(p)) for p in (hp, *hp.parents)) and os.path.isdir(h_norm):
             return hp / ".cache" / "colab-nexus" / "mm_models"
     u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
     if uid is not None or os.name == "posix":
@@ -324,19 +305,61 @@ def live_group(group):
     return members
 
 
-def stop_members(ticket):
+def stop_members(ticket, allow_relay=False):
     if not ticket or ticket["boot"] != Path("/proc/sys/kernel/random/boot_id").read_text():
         return {}
     members = live_group(ticket["group"])
-    if members and not any(ticket["members"].get(pid) == born for pid, born in members.items()):
-        raise RuntimeError("无法核实当前进程组是否仍属于原训练任务")
-    return members
+    if not members:
+        return {}
+    known = ticket.get("members") or {}
+    if any(known.get(pid) == born for pid, born in members.items()):
+        return members
+    if allow_relay:
+        borns = [b for b in known.values() if isinstance(b, int)]
+        if borns and all(born >= min(borns) for born in members.values()):
+            return members
+    raise RuntimeError("无法核实当前进程组是否仍属于原训练任务")
+
+
+def write_json_atomic(path, obj):
+    p = Path(path)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(p)
 
 
 def write_stop_ticket(job, ticket):
-    tmp = job / f".stop_requested.{os.getpid()}"
-    tmp.write_text(json.dumps(ticket))
-    tmp.replace(job / "stop_requested")
+    write_json_atomic(job / "stop_requested", ticket)
+
+
+def stop_ticket_group(ticket, persist_fn, term_delay=0.1, term_rounds=20):
+    """核实归属后向同独立会话进程组依次发 TERM/KILL，轮询中累积合并接力子进程并原子落盘。"""
+    if not stop_members(ticket, allow_relay=False):
+        return True
+    for sig, delay, rounds in ((signal.SIGTERM, term_delay, term_rounds), (signal.SIGKILL, 0.1, 20)):
+        members = stop_members(ticket, allow_relay=True)
+        if not members:
+            return True
+        merged = {**(ticket.get("members") or {}), **members}
+        if merged != ticket.get("members"):
+            ticket["members"] = merged
+            persist_fn(ticket)
+        signal_members(ticket["group"], members, sig)
+        sent = dict(members)
+        for _ in range(rounds):
+            members = stop_members(ticket, allow_relay=True)
+            if not members:
+                return True
+            merged = {**ticket["members"], **members}
+            if merged != ticket["members"]:
+                ticket["members"] = merged
+                persist_fn(ticket)
+            fresh = {p: b for p, b in members.items() if sent.get(p) != b}
+            if fresh:
+                signal_members(ticket["group"], fresh, sig)
+                sent.update(fresh)
+            time.sleep(delay)
+    return not stop_members(ticket, allow_relay=True)
 
 
 def signal_members(group, members, sig):
@@ -373,18 +396,7 @@ def stop_stage(job, stage, token):
         if not marker.exists():
             return
         ticket = json.loads(marker.read_text())
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            members = stop_members(ticket)
-            if not members:
-                break
-            ticket["members"] = members
-            marker.write_text(json.dumps(ticket))
-            signal_members(ticket["group"], members, sig)
-            for _ in range(20):
-                if not stop_members(ticket):
-                    break
-                time.sleep(.1)
-        if stop_members(ticket):
+        if not stop_ticket_group(ticket, lambda t: write_json_atomic(marker, t), term_delay=0.1, term_rounds=20):
             fail("仍有准备或导出进程未停止，请稍后重试")
         marker.unlink(missing_ok=True)
 
@@ -409,7 +421,7 @@ def run_stage(job, stage, token, script):
                       "boot": Path("/proc/sys/kernel/random/boot_id").read_text()}
             if not ticket["members"]:
                 fail("无法核实准备或导出进程")
-            marker.write_text(json.dumps(ticket))
+            write_json_atomic(marker, ticket)
             child.stdin.write(b"go\n")
         finally:
             child.stdin.close()
@@ -434,16 +446,39 @@ def load_manifest(job):
     return rows
 
 
+@contextlib.contextmanager
+def train_lock(job):
+    """对训练启动与取消路径加排他文件锁，阻断依赖安装窗口的取消屏障竞态。"""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    with open(str(job / ".train.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def train_cancelled(job):
+    return (job / ".train.cancel").exists() or (job / "stop_requested").exists()
+
+
 def write_runner(job, script_lines):
-    # 第一行注释带上任务标记，供 proc_alive 识别训练进程
-    body = "# nexus_train_job\nset -e -o pipefail\n" + "\n".join(script_lines) + "\n"
-    (job / "runner.sh").write_text(body, encoding="utf-8")
-    for f in ("train.log", "exit_code", "stop_requested"):
-        (job / f).unlink(missing_ok=True)
-    runner_sh = shlex.quote(str(job / "runner.sh"))
-    train_log = shlex.quote(str(job / "train.log"))
-    exit_code = shlex.quote(str(job / "exit_code"))
-    runner = f"bash {runner_sh} nexus_train_job > {train_log} 2>&1; echo $? > {exit_code}"
-    p = subprocess.Popen(["bash", "-c", runner, "nexus_train_job"], start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    (job / "train.pid").write_text(str(p.pid))
+    # 第一行注释带上任务标记，供 proc_alive 识别训练进程；持锁校验取消屏障，绝不抹除 stop_requested。
+    with train_lock(job):
+        if train_cancelled(job):
+            fail("该训练任务已取消")
+        body = "# nexus_train_job\nset -e -o pipefail\n" + "\n".join(script_lines) + "\n"
+        (job / "runner.sh").write_text(body, encoding="utf-8")
+        for f in ("train.log", "exit_code"):
+            (job / f).unlink(missing_ok=True)
+        runner_sh = shlex.quote(str(job / "runner.sh"))
+        train_log = shlex.quote(str(job / "train.log"))
+        exit_code = shlex.quote(str(job / "exit_code"))
+        runner = f"bash {runner_sh} nexus_train_job > {train_log} 2>&1; echo $? > {exit_code}"
+        p = subprocess.Popen(["bash", "-c", runner, "nexus_train_job"], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (job / "train.pid").write_text(str(p.pid))

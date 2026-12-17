@@ -58,6 +58,7 @@ var quantBytesPerParam = map[string]float64{
 	"gptq":         0.58,
 	"bitsandbytes": 0.58,
 	"gguf_q4":      0.55,
+	"nvfp4":        0.55,
 }
 
 func roundTo(v float64, decimals int) float64 {
@@ -92,6 +93,8 @@ func resolveQuantBytesFactor(raw string) (float64, string) {
 		return 0.26, "iq1_s"
 	case strings.Contains(q, "fp16"), strings.Contains(q, "bf16"), strings.Contains(q, "f16"):
 		return 2.0, "bf16"
+	case strings.Contains(q, "nvfp4"):
+		return 0.55, "nvfp4"
 	case strings.Contains(q, "fp8"):
 		return 1.05, "fp8"
 	case strings.Contains(q, "bnb"), strings.Contains(q, "4bit"), strings.Contains(q, "int4"), strings.Contains(q, "awq"), strings.Contains(q, "gptq"):

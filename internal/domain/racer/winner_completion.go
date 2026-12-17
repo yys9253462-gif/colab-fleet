@@ -128,6 +128,7 @@ func (old *inactiveWinner) expired(p *pendingWinner, now time.Time) bool {
 func (s *Service) completePendingWinner(ctx context.Context, id string, run *continuousRun, reason string, old *inactiveWinner) error {
 	var ev RacerLogEntry
 	var resumed *reviewCheckpoint
+	var keepOpenForPeerRecheck bool
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
@@ -218,6 +219,7 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		// 只将无法确定归属的端点交给人工。仍在运行时保留原任务和账号席位，
 		// 原账号只有连续三次确认端点消失才可重新派发。
 		resumed = nil
+		keepOpenForPeerRecheck = false
 		if cp.Accounts == nil {
 			cp.Accounts = make(map[string]*reviewRecord)
 		}
@@ -233,6 +235,13 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 			item.Until = time.Time{}
 			item.Inventory = inventoryFailures{}
 			resumed = &cp
+		} else if status == "cancelled" && len(openReviewAccounts(cp)) > 0 {
+			// 手停待登记胜卡剔除胜卡后仍有同伴未闭合线索：严禁直接写死 finished_at。
+			// 执行协程在场时交回 run 汇入统一停止核对；管理员放弃或跨模式超时时释放 owner 交由后台补查接力。
+			keepOpenForPeerRecheck = true
+			if run != nil {
+				resumed = &cp
+			}
 		}
 		next, err := json.Marshal(cp)
 		if err != nil {
@@ -241,9 +250,11 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		stamp := now.Format(time.RFC3339Nano)
 		update := `UPDATE racer_tasks SET review_json=?,logs_json=?,logs_tail_json=?`
 		args := []any{string(next), string(data), string(tail)}
-		if resumed == nil {
+		if resumed == nil && !keepOpenForPeerRecheck {
 			update += `,status='cancelled',finished_at=?`
 			args = append(args, stamp)
+		} else if resumed == nil && keepOpenForPeerRecheck {
+			update += `,status='cancelled',owner_id='',owner_heartbeat_at=NULL`
 		} else if old != nil {
 			// 原运行模式没有可接管的执行者。保持挂起，切回原模式后再恢复派发。
 			update += `,status='queued',owner_id='',owner_heartbeat_at=NULL,
@@ -288,6 +299,9 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		// 待登记胜卡已彻底结清或被管理员放弃：立即唤醒本机与集群其他副本的收尾协程，防止长期占用 activeLogs 报 409。
 		s.cancelLocalWinner(id)
 		s.publishWinnerSettled(ctx, id)
+		if keepOpenForPeerRecheck {
+			s.wakeReviewRecovery()
+		}
 	}
 	s.publishTaskEvent(ctx, ev, false)
 	return nil

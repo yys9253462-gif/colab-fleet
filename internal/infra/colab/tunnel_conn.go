@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -180,7 +181,7 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 				return nil, fmt.Errorf("%w（目标 %s）", ErrTunnelUnsupported, safeTarget)
 			}
 		}
-		return nil, fmt.Errorf("连接 Colab 官方隧道 %s 失败: %s", safeTarget, RedactSecrets(err.Error()))
+		return nil, wrapTunnelContextErr(dialCtx, fmt.Sprintf("连接 Colab 官方隧道 %s 超时或已取消", safeTarget), fmt.Sprintf("连接 Colab 官方隧道 %s 失败", safeTarget), err)
 	}
 	// 关闭单帧大小上限，避免模型大输出或长日志触发 WebSocket 读限制断连。
 	wsConn.SetReadLimit(-1)
@@ -201,7 +202,9 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 	}
 
 	// ssh.ClientConfig.Timeout 只作用于 ssh.Dial 的 TCP 拨号，对 NewClientConn 无效；运行时 sshd 卡住时握手会永久阻塞并占住节点锁。
-	_ = netConn.SetDeadline(time.Now().Add(timeout))
+	if dl, ok := dialCtx.Deadline(); ok {
+		_ = netConn.SetDeadline(dl)
+	}
 	stopWatch := watchSSHHandshake(dialCtx, func() { _ = netConn.SetDeadline(time.Now()) })
 	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, "colab-runtime", sshCfg)
 	if watchErr := stopWatch(); watchErr != nil && err == nil {
@@ -218,7 +221,7 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 		if ownedHTTPClient {
 			hc.CloseIdleConnections()
 		}
-		return nil, fmt.Errorf("Colab 官方 SSH 隧道握手失败（%s）: %s", safeTarget, RedactSecrets(err.Error()))
+		return nil, wrapTunnelContextErr(dialCtx, fmt.Sprintf("Colab 官方 SSH 隧道握手超时或已取消（%s）", safeTarget), fmt.Sprintf("Colab 官方 SSH 隧道握手失败（%s）", safeTarget), err)
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 
@@ -389,6 +392,22 @@ func bridgeDuplex(a, b net.Conn) {
 	go copySide(a, b)
 	go copySide(b, a)
 	wg.Wait()
+}
+
+// wrapTunnelContextErr 在拨号与握手报错时优先保留上下文取消/超时哨兵错误链，其余网络错误继续脱敏输出。
+func wrapTunnelContextErr(ctx context.Context, ctxPrefix, failPrefix string, err error) error {
+	if ctx != nil {
+		if cause := ctx.Err(); cause != nil {
+			return fmt.Errorf("%s: %w", ctxPrefix, cause)
+		}
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s: %w", ctxPrefix, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Errorf("%s: %w", ctxPrefix, context.DeadlineExceeded)
+	}
+	return fmt.Errorf("%s: %s", failPrefix, RedactSecrets(err.Error()))
 }
 
 func validateTunnelOptions(opts TunnelConnectOptions) error {

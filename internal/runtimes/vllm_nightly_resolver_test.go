@@ -44,11 +44,17 @@ func TestVLLMNightlyInstallWithoutHash(t *testing.T) {
 		const commands = `set -e
 unset NEXUS_WHL_LOCAL
 export NEXUS_RUN_DIR=$PWD
+vllm_ready=0
 uv() { :; }
-__nexus_run_uv_pip() { echo "uv-args:$*"; return "$uv_result"; }
+__nexus_run_uv_pip() { echo "uv-args:$*"; [ "$uv_result" = "0" ] && vllm_ready=1; return "$uv_result"; }
 python3() {
   case "$1" in
     -) printf '%s\n' 'https://wheels.vllm.ai/test/vllm-nightly.whl' ;;
+    -c)
+      case "$2" in
+        *import\ vllm*) [ "$vllm_ready" = "1" ] && return 0 || return 1 ;;
+        *) return 99 ;;
+      esac ;;
     -m) echo "pip-install:$*"; return 99 ;;
     *) return 99 ;;
   esac
@@ -87,8 +93,9 @@ uv_result=$1
 		const commands = `set -e
 unset NEXUS_WHL_LOCAL
 export NEXUS_RUN_DIR=$PWD
+vllm_ready=0
 uv() { :; }
-__nexus_run_uv_pip() { echo "uv-install:$*"; return "$uv_result"; }
+__nexus_run_uv_pip() { echo "uv-install:$*"; [ "$uv_result" = "0" ] && vllm_ready=1; return "$uv_result"; }
 python3() {
   case "$1" in
     -) printf '%s\n%s\n' 'https://wheels.vllm.ai/test/vllm-0.9.0-cp38-abi3-manylinux_2_31_x86_64.whl' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
@@ -96,9 +103,10 @@ python3() {
       case "$2" in
         *unquote*) echo 'vllm-0.9.0-cp38-abi3-manylinux_2_31_x86_64.whl' ;;
         *hashlib*) : > "$4"; return 0 ;;
+        *import\ vllm*) [ "$vllm_ready" = "1" ] && return 0 || return 1 ;;
         *) return 99 ;;
       esac ;;
-    -m) echo "pip-install:$*"; return "$pip_result" ;;
+    -m) echo "pip-install:$*"; [ "$pip_result" = "0" ] && vllm_ready=1; return "$pip_result" ;;
     *) return 99 ;;
   esac
 }

@@ -34,9 +34,8 @@ const (
 )
 
 var (
-	backupSecretTokenRe        = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}|gh[pous]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|ya29\.[A-Za-z0-9._-]{8,}|1//[A-Za-z0-9._-]{8,}|nxs_[A-Za-z0-9._-]{8,}|nxt_[A-Za-z0-9._-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,})`)
-	backupURLCredRe            = regexp.MustCompile(`(?i)(https?|socks5h?)://[^/\s@]+:[^/\s@]+@`)
-	backupInlineSecretAssignRe = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|apikey|credential|authorization))\s*=\s*(['"]?)([^'"\s;|&$` + "`" + `{}\[\]]{4,})(['"]?)`)
+	backupInlineAssignPrefixRe = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|apikey|credential|authorization))[ \t]*=[ \t]*`)
+	backupEnvVarPlaceholderRe  = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})$`)
 )
 
 // 导出与恢复使用相同的单行规则。原因仅描述字段和限制，不插入名称、命令或工作流内容。
@@ -528,37 +527,204 @@ func isSensitiveBackupKey(keyHint string) bool {
 }
 
 func sanitizeBackupString(raw string) (string, bool) {
-	out := backupSecretTokenRe.ReplaceAllString(raw, "[已脱敏]")
-	out = backupURLCredRe.ReplaceAllString(out, "${1}://***@")
+	if raw == "" {
+		return "", false
+	}
+	// 复用核心备份脚本模式脱敏引擎（覆盖全协议带密连接串、主流令牌、JWT、鉴权/Cookie 协议头与词法边界，
+	// 同时豁免标准环境变量引用、POSIX PWD 与空密码赋值），再补充处理其余行内敏感赋值。
+	out := core.RedactSecretsForBackup(raw)
 	out = replaceInlineBackupSecrets(out)
 	return out, out != raw
 }
 
 func replaceInlineBackupSecrets(raw string) string {
-	matches := backupInlineSecretAssignRe.FindAllStringSubmatchIndex(raw, -1)
+	matches := backupInlineAssignPrefixRe.FindAllStringSubmatchIndex(raw, -1)
 	if len(matches) == 0 {
 		return raw
 	}
 	var b strings.Builder
+	b.Grow(len(raw))
 	last := 0
 	for _, m := range matches {
+		if m[0] < last {
+			continue
+		}
 		key := raw[m[2]:m[3]]
 		if !isSensitiveBackupKey(key) {
 			continue
 		}
-		b.WriteString(raw[last:m[0]])
-		b.WriteString(key)
-		b.WriteByte('=')
-		b.WriteString(raw[m[4]:m[5]])
-		b.WriteString("[已脱敏]")
-		b.WriteString(raw[m[8]:m[9]])
-		last = m[1]
+		valStart := m[1]
+		if valStart >= len(raw) || raw[valStart] == '\r' || raw[valStart] == '\n' {
+			continue
+		}
+		switch raw[valStart] {
+		case '"', '\'':
+			quote := raw[valStart]
+			valEnd, closed := scanBackupQuotedValueEnd(raw, valStart, quote, quote == '"')
+			// 闭引号后紧邻非空白拼接字符（如 "$VAR"FAKE_TAIL、""'FAKE'、"HEAD"'TAIL'）时，
+			// 属于 Shell 词拼接而非纯空引号或纯环境变量引用，须连续吸收完整词并整体脱敏。
+			if closed && valEnd < len(raw) && !isBackupValueBoundary(raw, valEnd) {
+				concatEnd := scanBackupUnquotedValueEnd(raw, valEnd)
+				b.WriteString(raw[last:valStart])
+				b.WriteString("[已脱敏]")
+				last = concatEnd
+				continue
+			}
+			var inner string
+			if closed {
+				inner = raw[valStart+1 : valEnd-1]
+			} else {
+				inner = raw[valStart+1 : valEnd]
+			}
+			if inner == "" || inner == "[已脱敏]" {
+				continue
+			}
+			// 双引号闭合串支持 shell 环境变量展开（如 "$NEXUS_HF_TOKEN" / "${NEXUS_API_KEY}"），保留占位不误脱敏；
+			// 单引号内 $ 为字面量，以及未闭合引号值一律脱敏（未闭合兜底至行尾防明文泄露）。
+			if closed && quote == '"' && backupEnvVarPlaceholderRe.MatchString(inner) {
+				continue
+			}
+			b.WriteString(raw[last : valStart+1])
+			b.WriteString("[已脱敏]")
+			if closed {
+				b.WriteByte(quote)
+			}
+			last = valEnd
+		default:
+			valEnd := scanBackupUnquotedValueEnd(raw, valStart)
+			if valEnd <= valStart {
+				continue
+			}
+			val := raw[valStart:valEnd]
+			if val == "[已脱敏]" || backupEnvVarPlaceholderRe.MatchString(val) {
+				continue
+			}
+			if len(val) < 4 && !strings.HasPrefix(val, "$") {
+				continue
+			}
+			b.WriteString(raw[last:valStart])
+			b.WriteString("[已脱敏]")
+			last = valEnd
+		}
 	}
 	if last == 0 {
 		return raw
 	}
 	b.WriteString(raw[last:])
 	return b.String()
+}
+
+func scanBackupQuotedValueEnd(s string, quoteStart int, quote byte, allowBackslashEscape bool) (int, bool) {
+	n := len(s)
+	i := quoteStart + 1
+	for i < n {
+		ch := s[i]
+		if ch == '\r' || ch == '\n' {
+			return i, false
+		}
+		if allowBackslashEscape && ch == '\\' && i+1 < n && s[i+1] != '\r' && s[i+1] != '\n' {
+			i += 2
+			continue
+		}
+		if ch == quote {
+			return i + 1, true
+		}
+		i++
+	}
+	return i, false
+}
+
+func isBackupValueBoundary(s string, pos int) bool {
+	if pos >= len(s) {
+		return true
+	}
+	switch s[pos] {
+	case ' ', '\t', '\r', '\n', ';', '|', '&', ')', ',', '<', '>':
+		return true
+	}
+	return false
+}
+
+func scanBackupUnquotedValueEnd(s string, start int) int {
+	n := len(s)
+	// 仅当无引号标准环境变量占位 ${VAR} 的 '}' 后紧邻串尾、空白或合法命令分隔符时才作为纯占位跳过，
+	// 严防 ${NEXUS_TOKEN}_extra_secret / ${PREFIX}FAKE_TAIL 拼接尾被整体豁免。
+	if strings.HasPrefix(s[start:], "${") {
+		if end := strings.IndexByte(s[start+2:], '}'); end >= 0 {
+			candidateEnd := start + 2 + end + 1
+			if backupEnvVarPlaceholderRe.MatchString(s[start:candidateEnd]) && isBackupValueBoundary(s, candidateEnd) {
+				return candidateEnd
+			}
+		}
+	}
+	i := start
+	braceDepth := 0
+	for i < n {
+		if strings.HasPrefix(s[i:], "[已脱敏]") {
+			i += len("[已脱敏]")
+			continue
+		}
+		ch := s[i]
+		if ch == '\\' && i+1 < n && s[i+1] != '\r' && s[i+1] != '\n' {
+			i += 2
+			continue
+		}
+		// 相邻单/双引号属于 Shell 词拼接（如 abc'FAKE_SECRET'），连续吸收引号段直至真正词边界。
+		if ch == '\'' || ch == '"' {
+			qEnd, _ := scanBackupQuotedValueEnd(s, i, ch, ch == '"')
+			i = qEnd
+			continue
+		}
+		// 成对吸收值内花括号（如 ${lowercase_secret} 或 HEAD{MID}TAIL），仅在外层深度为 0 时停在闭花括号处。
+		if ch == '{' {
+			braceDepth++
+			i++
+			continue
+		}
+		if ch == '}' {
+			if braceDepth > 0 {
+				braceDepth--
+				i++
+				continue
+			}
+			return i
+		}
+		switch ch {
+		case ' ', '\t', '\r', '\n', '|', '&', '`', '(', ')', ',', '<', '>':
+			return i
+		case ';':
+			// 仅当分号后紧邻合法键值对、空白、行尾或管道/逻辑分隔符时停止，防止无引号含分号口令截断漏尾。
+			if isBackupSemicolonBoundary(s, i+1) {
+				return i
+			}
+			i++
+			continue
+		}
+		i++
+	}
+	return i
+}
+
+func isBackupSemicolonBoundary(s string, pos int) bool {
+	n := len(s)
+	if pos >= n {
+		return true
+	}
+	switch s[pos] {
+	case ' ', '\t', '\r', '\n', '|', '&', ')', '}', ',', '\'', '"':
+		return true
+	}
+	if !((s[pos] >= 'a' && s[pos] <= 'z') || (s[pos] >= 'A' && s[pos] <= 'Z') || s[pos] == '_') {
+		return false
+	}
+	j := pos + 1
+	for j < n && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9') || s[j] == '_' || s[j] == '-' || s[j] == '.') {
+		j++
+	}
+	for j < n && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	return j < n && s[j] == '='
 }
 
 func sanitizeBackupAny(v any, keyHint string) (any, bool) {

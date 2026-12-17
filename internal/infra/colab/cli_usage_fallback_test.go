@@ -82,7 +82,11 @@ func TestCLIUsageFallsBackOnSDKMismatch(t *testing.T) {
 					t.Fatal("真实 429 不应回退重试", err)
 				}
 			} else {
-				if err != nil || got.CurrentBalance != 15.2 || got.AssignmentsCount != 0 || got.ConsumptionRateHourly != 1.96 || got.SubscriptionStatus != "unavailable" || got.Hardware != nil {
+				wantStatus := ""
+				if tc.probe {
+					wantStatus = "unavailable"
+				}
+				if err != nil || got.CurrentBalance != 15.2 || got.AssignmentsCount != 0 || got.ConsumptionRateHourly != 1.96 || got.SubscriptionStatus != wantStatus || got.Hardware != nil {
 					t.Fatal("SDK 变更后未保留余额同步或状态", err)
 				}
 				if _, err = r.Sessions(ctx); err != nil {

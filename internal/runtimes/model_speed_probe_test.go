@@ -14,13 +14,7 @@ import (
 )
 
 func TestModelSpeedProbe(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		python, err = exec.LookPath("python")
-	}
-	if err != nil {
-		t.Skip("未找到 Python")
-	}
+	python := requirePythonForTest(t)
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("未找到 curl")
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 func s53SeedWinnerNotice(t *testing.T, e *poolTestEnv, id, account, endpoint string, at time.Time) {
@@ -74,7 +76,7 @@ func TestS53WinnerNoticeClosedOnVerifiedStop(t *testing.T) {
 	}
 }
 
-// P1-25：游离扫描读到完整空清单时，与账号同步一样关闭不在官方清单里的提示。
+// P1-25 / P1-08：游离扫描读到有完整官方用量背书的空清单时，与账号同步一样关闭不在官方清单里的提示。
 func TestS53ScanClosesMissingWinnerNotice(t *testing.T) {
 	e := newPoolTestEnv(t)
 	ctx := context.Background()
@@ -83,10 +85,16 @@ func TestS53ScanClosesMissingWinnerNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	s53SeedWinnerNotice(t, e, "aud-s53-scan", "acc-s53", "ep-gone", time.Now().Add(-time.Minute))
+	e.svc.operator = &a45InventoryOperator{
+		fakePoolOperator: e.op,
+		onScanInventory: func(_ context.Context, _ string) ([]RemoteAssignment, *colab.CCUInfo, error) {
+			return []RemoteAssignment{}, &colab.CCUInfo{AssignmentsCount: 0, ConsumptionRateHourly: 0}, nil
+		},
+	}
 	if _, err := e.svc.ScanAccountsForUntracked(ctx, []string{"acc-s53"}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if !s53Acked(t, e, "aud-s53-scan") {
-		t.Fatal("云端清单已为空，扫描仍未关闭未定位提示")
+		t.Fatal("云端清单已为空且官方用量为零，扫描仍未关闭未定位提示")
 	}
 }

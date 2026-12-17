@@ -36,6 +36,7 @@ echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_VLLM_PORT}.pid" 2>/dev/null || 
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 NEXUS_T_ALL=$(date +%s 2>/dev/null || echo 0)
 NEXUS_VLLM_EXTRA_ARGS="" NEXUS_VLLM_DTYPE="bfloat16" NEXUS_VLLM_MM_ATTN_ARGS="" NEXUS_VLLM_ATTN_ARGS="" NEXUS_VLLM_PARSER_ARGS=""
+if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "fp16" ]; then NEXUS_VLLM_DTYPE="float16"; fi
 
 __nexus_print_vllm_versions() {
   python3 -c 'import importlib.metadata as m, sys
@@ -58,7 +59,16 @@ __nexus_is_frontier_model() {
 }
 __nexus_install_nightly_vllm() {
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q -U uv || true
-  local NIGHTLY_URL="https://wheels.vllm.ai/nightly" NEXUS_WHL_LOCAL="" install_rc=0
+  local NIGHTLY_URL="https://wheels.vllm.ai/nightly" NEXUS_WHL_LOCAL="" install_rc=0 had_vllm=0 uv_tb="" uv_h=""
+  python3 -c "import vllm" >/dev/null 2>&1 && had_vllm=1 || true
+  if command -v uv >/dev/null 2>&1; then uv_h=$(uv pip install --help 2>&1 || true)
+  elif python3 -m uv --version >/dev/null 2>&1; then uv_h=$(python3 -m uv pip install --help 2>&1 || true); fi
+  if [ -n "$uv_h" ] && ! printf "%s" "$uv_h" | grep -q -- "--torch-backend"; then
+    python3 -m pip install -q -U uv >/dev/null 2>&1 || true
+    if command -v uv >/dev/null 2>&1; then uv_h=$(uv pip install --help 2>&1 || true)
+    elif python3 -m uv --version >/dev/null 2>&1; then uv_h=$(python3 -m uv pip install --help 2>&1 || true); fi
+  fi
+  if [ -z "$uv_h" ] || printf "%s" "$uv_h" | grep -q -- "--torch-backend"; then uv_tb="--torch-backend=auto"; fi
   NEXUS_NIGHTLY_WHL_URL=$(python3 - <<'__NEXUS_NIGHTLY_WHL_RESOLVE__'
 from html.parser import HTMLParser
 import platform, re, sys, urllib.parse, urllib.request
@@ -122,12 +132,13 @@ def resolve_nightly_wheel(html_text, index_url=INDEX_URL, arch=None, py_ver=None
             continue
         vm = re.match(r"(\d+)\.(\d+)\.(\d+)", ver_l)
         ver_t = tuple(int(vm.group(i)) for i in (1, 2, 3)) if vm else (0, 0, 0)
-        dm = re.search(r"\.dev(\d+)", ver_l)
-        # 同一 X.Y.Z 下正式版 > rc/dev 预发布版：正式版（无 rc/dev 标记）排序值取最大。
+        # 按 PEP 440 版本号优先于 ABI：dev < a < b < rc < 正式版 < post，同阶段无 .dev 高于带 .devN。
         public_v = ver_l.split("+", 1)[0]
-        pre = bool(dm) or bool(re.search(r"(rc|a|b)\d+", public_v[len(vm.group(0)):] if vm else public_v))
-        dev_rank = int(dm.group(1)) if dm else (-1 if pre else 10**9)
-        score = (abi_rank, ver_t, dev_rank, idx)
+        rest = public_v[vm.end():] if vm else public_v
+        pm, dm, postm = re.search(r"(a|b|rc)(\d+)", rest), re.search(r"\.dev(\d+)", rest), re.search(r"\.post(\d+)", rest)
+        pre_rank = ({"a": 1, "b": 2, "rc": 3}[pm.group(1)], int(pm.group(2))) if pm else ((5, int(postm.group(1))) if postm else ((0, 0) if dm else (4, 0)))
+        dev_rank = (0, int(dm.group(1))) if dm else (1, 0)
+        score = (ver_t, pre_rank, dev_rank, abi_rank, idx)
         if best is None or score > best[0]:
             best = (score, clean)
     return best[1] if best else ""
@@ -172,16 +183,25 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
   fi
   if [ -n "${NEXUS_NIGHTLY_WHL_URL:-}" ]; then
     echo "[自动升级] 已解析夜间版精确轮子直链：${NEXUS_NIGHTLY_WHL_URL}"
-    if ! __nexus_run_uv_pip --prerelease=allow --reinstall-package vllm "$NEXUS_NIGHTLY_WHL_URL" --torch-backend=auto --extra-index-url "$NIGHTLY_URL"; then
-      echo "[自动升级] uv 直链安装异常，降级使用 pip 强制覆写夜间版轮子（不重装 torch）..."
-      python3 -m pip install -q --force-reinstall --no-deps "$NEXUS_NIGHTLY_WHL_URL" || install_rc=$?
+    if ! __nexus_run_uv_pip --prerelease=allow --reinstall-package vllm "$NEXUS_NIGHTLY_WHL_URL" ${uv_tb:+"$uv_tb"} --extra-index-url "$NIGHTLY_URL"; then
+      if [ "$had_vllm" -eq 1 ]; then
+        echo "[自动升级] uv 直链安装异常，降级使用 pip 强制覆写夜间版轮子（不重装 torch）..."
+        python3 -m pip install -q --force-reinstall --no-deps "$NEXUS_NIGHTLY_WHL_URL" || install_rc=$?
+      else
+        echo "[自动升级] 空白节点 uv 直链安装异常，改用常规 pip 完整安装夜间版轮子..."
+        python3 -m pip install -q --extra-index-url "$NIGHTLY_URL" "$NEXUS_NIGHTLY_WHL_URL" || install_rc=$?
+      fi
     fi
     if [ -n "$NEXUS_WHL_LOCAL" ]; then rm -rf -- "$wheel_dir"; fi
-    return "$install_rc"
   else
     echo "[自动升级] 未解析到已验签夜间版直链，回退通过官方夜间索引尝试升级..."
-    __nexus_run_uv_pip --prerelease=allow -U vllm --torch-backend=auto --extra-index-url "$NIGHTLY_URL"
+    __nexus_run_uv_pip --prerelease=allow -U vllm ${uv_tb:+"$uv_tb"} --extra-index-url "$NIGHTLY_URL" || install_rc=$?
   fi
+  if [ "$install_rc" -eq 0 ] && ! python3 -c "import vllm" >/dev/null 2>&1; then
+    echo "[自动升级] 夜间版安装后无法导入 vllm，判定安装失败" >&2
+    install_rc=1
+  fi
+  return "$install_rc"
 }
 # 阶段 A：[阶段 1/4 安装与加速] 空白新卡极速安装（前沿模型一步直装夜间版防双装）并激活 hf_transfer
 NEXUS_T_S1=$(date +%s 2>/dev/null || echo 0)
@@ -191,12 +211,35 @@ if ! python3 -c "import vllm" >/dev/null 2>&1; then
   if __nexus_is_frontier_model; then
     echo "[阶段 1/4 安装与加速] 识别到前沿架构模型，跳过正式版一步直装官方夜间版 vLLM + 加速组件..."
     if __nexus_install_nightly_vllm; then NEXUS_NIGHTLY_DONE=1; else echo "[自动升级] 夜间版安装失败，尝试正式版"; __nexus_run_uv_pip -U vllm || python3 -m pip install -q -U vllm; fi
-    # 自定义配方在 vllm 之外声明的依赖不能因走夜间版分支被跳过。
-    NEXUS_EXTRA_PKGS=""; for __p in {{INSTALL_PKGS}}; do case "$__p" in vllm|vllm[=\<\>\!~\[]*) ;; *) NEXUS_EXTRA_PKGS="$NEXUS_EXTRA_PKGS $__p" ;; esac; done
-    [ -z "$NEXUS_EXTRA_PKGS" ] || __nexus_run_uv_pip -U $NEXUS_EXTRA_PKGS || python3 -m pip install -q -U $NEXUS_EXTRA_PKGS || true
   else
     echo "[极速安装] 检测到全新云卡尚未安装 vLLM，正在通过 uv 多线程加速安装..."
     __nexus_run_uv_pip -U {{INSTALL_PKGS}} || python3 -m pip install -q -U {{INSTALL_PKGS}}
+  fi
+fi
+# 无论节点是否已安装 vLLM，均按需核验并补装配方声明的额外依赖包。
+NEXUS_EXTRA_CANDS=""; for __p in {{INSTALL_PKGS}}; do case "$__p" in [Vv][Ll][Ll][Mm]|[Vv][Ll][Ll][Mm][=\<\>\!~\[]*) ;; *) NEXUS_EXTRA_CANDS="$NEXUS_EXTRA_CANDS $__p" ;; esac; done
+if [ -n "${NEXUS_EXTRA_CANDS:-}" ]; then
+  NEXUS_EXTRA_MISS=$(python3 - $NEXUS_EXTRA_CANDS <<'__NEXUS_VLLM_EXTRA_CHK__'
+import importlib.metadata as md, re, sys
+miss = []
+for pkg in sys.argv[1:]:
+    name = re.split(r"[\[<>=!~;\s]", pkg, maxsplit=1)[0]
+    if not name or name.lower() == "vllm": continue
+    if "[" in pkg: miss.append(pkg); continue
+    try: inst = md.version(name)
+    except Exception: miss.append(pkg); continue
+    try:
+        from packaging.requirements import Requirement
+        spec = Requirement(pkg).specifier
+        if spec and not spec.contains(inst, prereleases=True): miss.append(pkg)
+    except Exception:
+        if "==" in pkg and inst != pkg.split("==", 1)[1]: miss.append(pkg)
+print(" ".join(miss))
+__NEXUS_VLLM_EXTRA_CHK__
+  ) || true
+  if [ -n "${NEXUS_EXTRA_MISS:-}" ]; then
+    echo "[依赖补齐] 正在按需补装额外依赖：${NEXUS_EXTRA_MISS}"
+    __nexus_run_uv_pip -U $NEXUS_EXTRA_MISS || python3 -m pip install -q -U $NEXUS_EXTRA_MISS || true
   fi
 fi
 if [ "$NEXUS_REQUIRE_BNB" = "1" ]; then
@@ -274,7 +317,9 @@ __NEXUS_VLLM_PREFLIGHT__
     else
       echo "[自动升级] 检测到前沿架构未收录，正在直连解析官方夜间版 vLLM 轮子并强制升级..."
       __nexus_print_vllm_versions "升级前"
-      __nexus_install_nightly_vllm
+      NEXUS_NIGHTLY_RC=0
+      __nexus_install_nightly_vllm || NEXUS_NIGHTLY_RC=$?
+      [ "$NEXUS_NIGHTLY_RC" -eq 0 ] || echo "[自动升级] 夜间版升级失败（退出码=${NEXUS_NIGHTLY_RC}），保留当前引擎继续复检与兼容回退..." >&2
       __nexus_print_vllm_versions "升级后"
     fi
     if ! python3 -c "import tiktoken" >/dev/null 2>&1; then
@@ -356,13 +401,13 @@ fi
 # 阶段 D：FlashAttention2 核函数真机 PTX 自检 + FlashInfer 官方预编译 CUBIN 核函数预拉取
 if python3 -c "import vllm" >/dev/null 2>&1; then
   NEXUS_FA_PROBE_RC=0
-  python3 - <<'__NEXUS_VLLM_FA_PROBE__' || NEXUS_FA_PROBE_RC=$?
-import sys
+  NEXUS_VLLM_DTYPE="$NEXUS_VLLM_DTYPE" python3 - <<'__NEXUS_VLLM_FA_PROBE__' || NEXUS_FA_PROBE_RC=$?
+import os, sys
 try:
     import torch
     if not torch.cuda.is_available(): sys.exit(0)
     major, _ = torch.cuda.get_device_capability(0)
-    dt = torch.bfloat16 if major >= 8 else torch.float16
+    dt = torch.float16 if (major < 8 or os.environ.get("NEXUS_VLLM_DTYPE") == "float16") else torch.bfloat16
     from vllm.vllm_flash_attn import flash_attn_varlen_func
     q, k, v = [torch.randn(16, 4, 64, device="cuda", dtype=dt) for _ in range(3)]
     cu = torch.tensor([0, 16], device="cuda", dtype=torch.int32)

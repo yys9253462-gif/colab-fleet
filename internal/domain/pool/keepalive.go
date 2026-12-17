@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -337,6 +338,8 @@ func (s *Service) executeKeepAliveForNode(
 	// 每个成功心跳将 presence 与计数各加一。两者之差变化表示另外的账号同步已经确认会话。
 	externalAtStart := presence - int64(prevCount)
 	sessionOnly := automatic && zeroCUT4 && mode == string(core.ModeLive)
+	// 在发起远端保活探针前冻结告警核销截止时刻，避免探针耗时期间复用同端点产生的新未定位告警被滞后 now 误关。
+	probeStarted := s.nowUTC()
 	res, err := s.operator.PingKeepAlive(ctx, KeepAliveRequest{
 		CheckCLISessionOnly: sessionOnly,
 		NodeID:              nodeID,
@@ -363,7 +366,7 @@ func (s *Service) executeKeepAliveForNode(
 			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accountID); err != nil {
 				return err
 			}
-			var dbNodeName, gpuType, dbCreatedAt string
+			var dbNodeName, gpuType, dbCreatedAt, stoppedAtISO string
 			var cuPerHour float64
 			err := tx.QueryRowContext(
 				ctx,
@@ -378,9 +381,9 @@ func (s *Service) executeKeepAliveForNode(
 				     last_keep_alive_error = '云端会话已终止回收', heartbeat_failed_at=NULL, gpu_temperature_c=NULL, updated_at = ?
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=?
 				   AND status IN ('running','warm') AND heartbeat_revision=? AND colab_presence_revision-keep_alive_count=?
-				 RETURNING keep_alive_count, name, gpu_type, cu_per_hour, created_at`,
+				 RETURNING keep_alive_count, name, gpu_type, cu_per_hour, created_at, COALESCE(NULLIF(stopped_at, ''), updated_at)`,
 				nowISO, nowISO, nodeID, mode, accountID, colabEp, ticket, externalAtStart,
-			).Scan(&prevCount, &dbNodeName, &gpuType, &cuPerHour, &dbCreatedAt)
+			).Scan(&prevCount, &dbNodeName, &gpuType, &cuPerHour, &dbCreatedAt, &stoppedAtISO)
 			if errors.Is(err, sql.ErrNoRows) {
 				return errHeartbeatNotApplied
 			}
@@ -402,12 +405,36 @@ func (s *Service) executeKeepAliveForNode(
 				return err
 			}
 			if sourceType == "colab" {
-				if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, accountID, colabEp, "保活确认该端点云端会话已回收，自动关闭提示", now); err != nil {
+				if mode == string(core.ModeLive) && accountID != "" {
+					if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, accountID); err != nil {
+						return err
+					}
+				}
+				if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, accountID, colabEp, "保活确认该端点云端会话已回收，自动关闭提示", probeStarted); err != nil {
 					return err
 				}
 			}
-			writeAuditInTx(ctx, tx, actor, "pool.keep_alive_session_gone", nodeID, "warning",
-				fmt.Sprintf("保活心跳发现节点「%s」云端会话已回收，已自动停机并级联下线关联模型", nodeName), nil, nowISO)
+			if strings.TrimSpace(stoppedAtISO) == "" {
+				stoppedAtISO = nowISO
+			}
+			var goneMeta map[string]any
+			if sourceType == "colab" {
+				goneMeta = map[string]any{
+					"mode":             mode,
+					"stopped_at":       strings.TrimSpace(stoppedAtISO),
+					"verified_stopped": true,
+				}
+				if cleanAcc := strings.TrimSpace(accountID); cleanAcc != "" {
+					goneMeta["account_id"] = cleanAcc
+				}
+				if cleanEp := strings.TrimSpace(colabEp); cleanEp != "" {
+					goneMeta["colab_endpoint"] = cleanEp
+				}
+			}
+			if err := writeAuditInTx(ctx, tx, actor, "pool.keep_alive_session_gone", nodeID, "warning",
+				fmt.Sprintf("保活心跳发现节点「%s」云端会话已回收，已自动停机并级联下线关联模型", nodeName), goneMeta, nowISO); err != nil {
+				return err
+			}
 			return tx.Commit()
 		})
 		if saveErr != nil {

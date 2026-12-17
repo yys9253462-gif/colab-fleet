@@ -46,6 +46,63 @@ func (t *RacerTaskOut) applyConcurrency(ev RacerLogEntry) {
 	t.ConcurrencySeq = ev.Seq
 }
 
+type activeConcurrencySnapshot struct {
+	mode   string
+	latest RacerLogEntry
+}
+
+func cloneConcurrencyLogEntry(ev RacerLogEntry) RacerLogEntry {
+	if ev.InFlight != nil {
+		n := *ev.InFlight
+		ev.InFlight = &n
+	}
+	return ev
+}
+
+// snapshotActiveConcurrency 在数据库查询前预拍全部活跃任务的并发快照，
+// 配合退出侧“先 persistTaskState 提交、后 unregisterActiveTask 注销”的顺序，消除查询 TOCTOU 竞态。
+func (s *Service) snapshotActiveConcurrency() map[string]activeConcurrencySnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.activeLogs) == 0 {
+		return nil
+	}
+	snaps := make(map[string]activeConcurrencySnapshot, len(s.activeLogs))
+	for id, run := range s.activeLogs {
+		if run != nil {
+			snaps[id] = activeConcurrencySnapshot{
+				mode:   run.mode,
+				latest: cloneConcurrencyLogEntry(run.latest),
+			}
+		}
+	}
+	return snaps
+}
+
+// snapshotTaskConcurrency 在数据库查询前预拍单条活跃任务的并发快照。
+func (s *Service) snapshotTaskConcurrency(taskID string) (activeConcurrencySnapshot, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if run := s.activeLogs[taskID]; run != nil {
+		return activeConcurrencySnapshot{
+			mode:   run.mode,
+			latest: cloneConcurrencyLogEntry(run.latest),
+		}, true
+	}
+	return activeConcurrencySnapshot{}, false
+}
+
+func applyConcurrencySnapshots(tasks []RacerTaskOut, snaps map[string]activeConcurrencySnapshot) {
+	if len(snaps) == 0 {
+		return
+	}
+	for i := range tasks {
+		if snap, ok := snaps[tasks[i].ID]; ok && snap.mode == tasks[i].Mode {
+			tasks[i].applyConcurrency(snap.latest)
+		}
+	}
+}
+
 // 调度中不为每次计数变化写库。刷新页面时从任务自身的最新事件补齐。
 func (s *Service) fillConcurrency(tasks []RacerTaskOut) {
 	s.mu.RLock()

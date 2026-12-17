@@ -159,6 +159,9 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 					}
 				}
 			}
+			if normCfg.Protocol == "shadowsocks" && strings.TrimSpace(normCfg.Plugin) != "" {
+				normCfg.Plugin, normCfg.PluginOpts = backfillShadowsocksPluginHost(normCfg.Plugin, normCfg.PluginOpts, origHost)
+			}
 			ordered := orderPublicAddrsIPv4First(pinnedAddrs)
 			if len(ordered) > 0 {
 				normCfg.Server = ordered[0].String()

@@ -9,10 +9,7 @@ import (
 // OmniVoice：首个训练音色包裹 PeftModel，之后 load_adapter/set_adapter，最多缓存 3 个；不带 lora_id 时关闭适配器。
 // Qwen3-TTS：训练模型按需加载、复用部署模型的分词器文件、最多缓存 2 个。
 func TestR20TrainedVoiceSwitching(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	py := requirePythonForTest(t)
 	check := `
 import ast, sys, os, tempfile, types, contextlib
 from pathlib import Path

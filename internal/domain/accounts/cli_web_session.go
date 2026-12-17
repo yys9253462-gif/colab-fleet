@@ -41,6 +41,10 @@ type managedCLIWebLogin struct {
 	expiresTime time.Time
 	revision    int
 
+	submitting   bool
+	cancelled    bool
+	submitCancel context.CancelFunc
+
 	releaseOnce sync.Once
 	released    chan struct{}
 }
@@ -65,18 +69,37 @@ func (s *Service) Shutdown() {
 	s.ShutdownCLIWebLogins()
 }
 
-// ShutdownCLIWebLogins 终止并清理所有正在等待网页提交授权码的官方命令行子进程。
+func (s *Service) removeManagedCLIWebLogin(item *managedCLIWebLogin) {
+	if item == nil {
+		return
+	}
+	s.cliWebMu.Lock()
+	if cur, ok := s.cliWebSessions[item.id]; ok && cur == item {
+		delete(s.cliWebSessions, item.id)
+	}
+	s.cliWebMu.Unlock()
+}
+
+// ShutdownCLIWebLogins 终止并清理所有正在等待授权码或正在换证中的官方命令行子进程。
 func (s *Service) ShutdownCLIWebLogins() {
 	s.cliWebMu.Lock()
 	active := make([]*managedCLIWebLogin, 0, len(s.cliWebSessions))
-	for id, item := range s.cliWebSessions {
+	cancels := make([]context.CancelFunc, 0, len(s.cliWebSessions))
+	for _, item := range s.cliWebSessions {
+		item.cancelled = true
+		if item.submitCancel != nil {
+			cancels = append(cancels, item.submitCancel)
+		}
 		active = append(active, item)
-		delete(s.cliWebSessions, id)
 	}
 	s.cliWebMu.Unlock()
 
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, item := range active {
 		item.release()
+		s.removeManagedCLIWebLogin(item)
 	}
 }
 
@@ -84,15 +107,26 @@ func (s *Service) pruneDeadCLIWebLogins() {
 	now := s.now()
 	s.cliWebMu.Lock()
 	var dead []*managedCLIWebLogin
-	for id, item := range s.cliWebSessions {
-		if !item.session.Alive() || !item.expiresTime.After(now) {
+	var cancels []context.CancelFunc
+	for _, item := range s.cliWebSessions {
+		expired := !item.expiresTime.After(now)
+		if expired || (!item.submitting && !item.session.Alive()) {
+			if expired {
+				item.cancelled = true
+				if item.submitCancel != nil {
+					cancels = append(cancels, item.submitCancel)
+				}
+			}
 			dead = append(dead, item)
-			delete(s.cliWebSessions, id)
 		}
 	}
 	s.cliWebMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, item := range dead {
 		item.release()
+		s.removeManagedCLIWebLogin(item)
 	}
 }
 
@@ -139,9 +173,21 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 
 	// 检查内存是否已有同环境的活跃托管会话。
 	var toRelease *managedCLIWebLogin
+	var toCancel context.CancelFunc
+	var replaceTarget *managedCLIWebLogin
+	reusedSlot := false
 	s.cliWebMu.Lock()
 	if existing, ok := s.cliWebSessions[id]; ok {
-		if !forceRestart && existing.session.Alive() && existing.expiresTime.After(now) {
+		if existing.submitting {
+			if !forceRestart {
+				s.cliWebMu.Unlock()
+				return out, fmt.Errorf("%w：当前官方授权会话正在换取凭据，请稍候或先取消后再试", ErrConflict)
+			}
+			if !existing.cancelled {
+				reusedSlot = true
+			}
+			replaceTarget = existing
+		} else if !forceRestart && !existing.cancelled && existing.session.Alive() && existing.expiresTime.After(now) {
 			resp := CLIWebLoginStart{
 				Status:        "awaiting_code",
 				EnvironmentID: id,
@@ -152,19 +198,30 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 			}
 			s.cliWebMu.Unlock()
 			return resp, nil
+		} else {
+			if !existing.cancelled {
+				reusedSlot = true
+			}
+			replaceTarget = existing
 		}
-		toRelease = existing
-		delete(s.cliWebSessions, id)
 	}
-	// 在锁内预占名额：检查与插入之间要拉起官方 CLI 子进程，若只读计数，并发发起会突破上限。
-	if len(s.cliWebSessions)+s.cliWebReserved >= maxActiveCLIWebLogins {
+	// 在锁内预占名额：检查与插入之间要拉起官方 CLI 子进程，若只读计数，并发发起会突破上限；
+	// 在途换证会话保留在 cliWebSessions 中并计入上限，替换同环境旧会话时复用其名额。
+	// 仅在并发上限校验通过并成功预占名额后，才标记并销毁既有会话，避免超限 409 时误杀原活跃会话。
+	activeCount := len(s.cliWebSessions) + s.cliWebReserved
+	if reusedSlot {
+		activeCount--
+	}
+	if activeCount >= maxActiveCLIWebLogins {
 		s.cliWebMu.Unlock()
-		if toRelease != nil {
-			toRelease.release()
-		}
 		return out, fmt.Errorf("%w：当前同时进行中的网页授权会话过多，请先完成或取消已有窗口后再试", ErrConflict)
 	}
 	s.cliWebReserved++
+	if replaceTarget != nil {
+		replaceTarget.cancelled = true
+		toCancel = replaceTarget.submitCancel
+		toRelease = replaceTarget
+	}
 	s.cliWebMu.Unlock()
 	reserved := true
 	releaseReservation := func() {
@@ -179,8 +236,12 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		s.cliWebMu.Unlock()
 	}()
 
+	if toCancel != nil {
+		toCancel()
+	}
 	if toRelease != nil {
 		toRelease.release()
+		s.removeManagedCLIWebLogin(toRelease)
 	}
 
 	bin, err := cliExecutable()
@@ -213,8 +274,8 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		}
 		return out, err
 	}
-	// 原生命令行网页登录尚无账号独立代理，统一注入面板加密存储的系统默认出口代理；默认代理异常时严阻直连。
-	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
+	// 定向重授权优先沿用目标账号专属出口代理，新号接入统一注入面板加密存储的系统默认出口代理；代理异常时严阻直连。
+	sysProxy, proxyErr := s.resolveCLIEnvironmentProxy(ctx, record.accountID)
 	if proxyErr != nil {
 		if finishErr := finish(); finishErr != nil {
 			slog.Warn("默认代理校验失败后归位 CLI 环境状态失败", "environment_id", id, "error", colab.RedactSecrets(finishErr.Error()))
@@ -257,7 +318,22 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		return out, errors.New("官方命令行身份校验尚未就绪，请重试生成授权链接")
 	}
 
-	latest, _ := readCLIEnvironment(ctx, s.store.SQL, id)
+	latest, latestErr := readCLIEnvironment(ctx, s.store.SQL, id)
+	if latestErr != nil || latest.status == "expired" {
+		_ = session.Close()
+		if finishErr := finish(); finishErr != nil {
+			slog.Warn("CLI 环境在启动网页授权期间已失效，释放登录锁失败", "environment_id", id, "error", colab.RedactSecrets(finishErr.Error()))
+		}
+		if latestErr == nil && latest.status == "expired" {
+			if cleanErr := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), id); cleanErr != nil {
+				slog.Warn("启动网页授权检出环境过期后回收目录失败，将等待后续清理", "environment_id", id, "error", colab.RedactSecrets(cleanErr.Error()))
+			}
+		}
+		if errors.Is(latestErr, ErrNotFound) || latest.status == "expired" {
+			return out, fmt.Errorf("%w：CLI 登录环境已过期，请重新创建", ErrConflict)
+		}
+		return out, latestErr
+	}
 	revision := latest.revision
 	if revision <= 0 {
 		revision = record.revision + 1
@@ -272,6 +348,13 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		expiresTime: expiresTime,
 		revision:    revision,
 		released:    make(chan struct{}),
+	}
+
+	s.cliWebMu.Lock()
+	beforeHook := s.cliWebBeforeRegisterHook
+	s.cliWebMu.Unlock()
+	if beforeHook != nil {
+		beforeHook(id)
 	}
 
 	s.cliWebMu.Lock()
@@ -296,15 +379,36 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 	releaseReservation()
 	s.cliWebMu.Unlock()
 
-	// 后台看门狗：当子进程因超时或外部原因自然退出时，自动回收表项与文件锁并归位环境状态。
+	// 写入 cliWebSessions 后复查一次环境未过期，封死 readCLIEnvironment 与登记内存表之间并发删号导致 CancelCLIWebLogin 扑空的微窗口。
+	postCheck, postErr := readCLIEnvironment(context.WithoutCancel(ctx), s.store.SQL, id)
+	if postErr != nil || postCheck.status == "expired" {
+		s.cliWebMu.Lock()
+		managed.cancelled = true
+		s.cliWebMu.Unlock()
+		managed.release()
+		s.removeManagedCLIWebLogin(managed)
+		if postErr == nil && postCheck.status == "expired" {
+			if cleanErr := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), id); cleanErr != nil {
+				slog.Warn("登记网页授权会话后复查环境过期并回收目录失败，将等待后续清理", "environment_id", id, "error", colab.RedactSecrets(cleanErr.Error()))
+			}
+		}
+		if errors.Is(postErr, ErrNotFound) || postCheck.status == "expired" {
+			return out, fmt.Errorf("%w：CLI 登录环境已过期，请重新创建", ErrConflict)
+		}
+		return out, postErr
+	}
+
+	// 后台看门狗：当空闲等待中的子进程因超时或外部原因自然退出时，先释放锁并归位状态，再移除映射表项。
 	go func(item *managedCLIWebLogin) {
 		<-item.session.Done()
 		s.cliWebMu.Lock()
-		if cur, ok := s.cliWebSessions[item.id]; ok && cur == item {
-			delete(s.cliWebSessions, item.id)
-		}
+		submitting := item.submitting
 		s.cliWebMu.Unlock()
+		if submitting {
+			return
+		}
 		item.release()
+		s.removeManagedCLIWebLogin(item)
 	}(managed)
 
 	return CLIWebLoginStart{
@@ -333,17 +437,38 @@ func (s *Service) SubmitCLIWebLoginCode(ctx context.Context, id, rawCode string)
 		return out, fmt.Errorf("%w：%s", ErrInvalidInput, parseErr.Error())
 	}
 
+	var submitCtx context.Context
+	var submitCancel context.CancelFunc
 	s.cliWebMu.Lock()
 	managed, ok := s.cliWebSessions[id]
-	if ok {
-		delete(s.cliWebSessions, id)
-	}
-	s.cliWebMu.Unlock()
-
-	if !ok || managed == nil || !managed.session.Alive() {
-		if managed != nil {
+	if ok && managed != nil {
+		if managed.cancelled {
+			s.cliWebMu.Unlock()
 			managed.release()
+			s.removeManagedCLIWebLogin(managed)
+			return out, fmt.Errorf("%w：当前官方授权会话已取消，请重新生成授权链接", ErrConflict)
 		}
+		if managed.submitting {
+			s.cliWebMu.Unlock()
+			return out, fmt.Errorf("%w：当前授权会话正在提交授权码换证中，请勿重复提交", ErrConflict)
+		}
+		if !managed.session.Alive() {
+			s.cliWebMu.Unlock()
+			managed.release()
+			s.removeManagedCLIWebLogin(managed)
+			ok = false
+			managed = nil
+		} else {
+			submitCtx, submitCancel = context.WithCancel(ctx)
+			managed.submitting = true
+			managed.submitCancel = submitCancel
+			s.cliWebMu.Unlock()
+		}
+	} else {
+		s.cliWebMu.Unlock()
+	}
+
+	if !ok || managed == nil {
 		record, err := readCLIEnvironment(ctx, s.store.SQL, id)
 		if err != nil {
 			return out, err
@@ -358,9 +483,21 @@ func (s *Service) SubmitCLIWebLoginCode(ctx context.Context, id, rawCode string)
 		return out, fmt.Errorf("%w：当前官方授权会话已超时或未启动，请点击「重新生成链接」后再试", ErrConflict)
 	}
 
-	_, submitErr := managed.session.SubmitCode(ctx, cleanCode)
-	// 无论换证成败，必须立刻释放子进程、操作锁及环境租约锁，确保状态回到 pending 以便重试或登记。
+	defer submitCancel()
+	_, submitErr := managed.session.SubmitCode(submitCtx, cleanCode)
+	// 无论换证成败，必须先释放子进程、操作锁及环境租约锁，再从活跃映射中移除，确保取消与优雅停服全程可追踪并等待回收。
 	managed.release()
+	s.cliWebMu.Lock()
+	wasCancelled := managed.cancelled
+	managed.submitCancel = nil
+	if cur, exists := s.cliWebSessions[id]; exists && cur == managed {
+		delete(s.cliWebSessions, id)
+	}
+	s.cliWebMu.Unlock()
+
+	if wasCancelled {
+		return out, fmt.Errorf("%w：当前官方授权会话已取消，请重新生成授权链接", ErrConflict)
+	}
 
 	if submitErr != nil {
 		switch {
@@ -383,20 +520,26 @@ func (s *Service) SubmitCLIWebLoginCode(ctx context.Context, id, rawCode string)
 	return s.completeCLIEnvironment(ctx, id)
 }
 
-// CancelCLIWebLogin 主动终止并清理指定环境的网页托管官方命令行授权进程。
+// CancelCLIWebLogin 主动终止并清理指定环境的网页托管官方命令行授权进程（含在途换证中进程）。
 func (s *Service) CancelCLIWebLogin(_ context.Context, id string) (CLIWebLoginCancelResult, error) {
 	if !cliEnvironmentID.MatchString(id) {
 		return CLIWebLoginCancelResult{}, ErrNotFound
 	}
+	var cancel context.CancelFunc
 	s.cliWebMu.Lock()
 	managed, ok := s.cliWebSessions[id]
-	if ok {
-		delete(s.cliWebSessions, id)
+	if ok && managed != nil {
+		managed.cancelled = true
+		cancel = managed.submitCancel
 	}
 	s.cliWebMu.Unlock()
 
 	if ok && managed != nil {
+		if cancel != nil {
+			cancel()
+		}
 		managed.release()
+		s.removeManagedCLIWebLogin(managed)
 		return CLIWebLoginCancelResult{OK: true, Message: "已关闭并回收官方授权会话"}, nil
 	}
 	return CLIWebLoginCancelResult{OK: true, Message: "当前没有进行中的网页托管授权会话"}, nil

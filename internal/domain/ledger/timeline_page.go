@@ -81,7 +81,7 @@ func (s *Service) precisePage(ctx context.Context, r ledgerReader, table, fields
 	if err := read(canonical+" ORDER BY "+s.timelineOrderSQL()+" LIMIT ?", append(standardArgs, prefix), true); err != nil {
 		return nil, 0, err
 	}
-	if err := read(where+"NOT "+utcTimelineIsCanonicalSQL, args, false); err != nil {
+	if err := read(where+utcTimelineIsNonCanonicalSQL, args, false); err != nil {
 		return nil, 0, err
 	}
 	if offset >= len(top) {

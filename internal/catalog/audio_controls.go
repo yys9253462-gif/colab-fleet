@@ -107,9 +107,9 @@ func (c AudioControls) validateVoiceWithCustom(voice string, resolveCustom func(
 	if isDefaultVoiceAlias(voice) {
 		return nil
 	}
-	// 纯曲风/文本描述型模型（如 MiniMax-Music3，既不支持克隆也不支持训练音色）直接放行自由描述词，
-	// 避免描述词碰巧与「我的音色」库中某条跨系列记录重名时被误拦。
-	if c.voice == "description" && !c.SupportsCustomVoice() {
+	// 不支持自定义音色的内置模型（如 MiniMax-Music3、Kokoro-82M）在命中自身合法内置音色或自由描述时直接放行，
+	// 避免合法发音人/曲风碰巧与「我的音色」库重名时被误拦，与网关合成路由口径保持一致。
+	if !c.SupportsCustomVoice() && c.AcceptsVoice(voice) {
 		return nil
 	}
 	if resolveCustom != nil {

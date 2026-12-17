@@ -85,8 +85,9 @@ func (bs Batches) ReleaseManualExpiry(ctx context.Context, exec executor) error 
 
 // 快照字段与 accounts.officialBalanceSnapshot 对应；按原始 JSON 修改，保留其余字段不变。
 const (
-	manualDeltaKey = "manual_batch_delta_cu"
-	manualIDsKey   = "manual_batch_ids"
+	manualDeltaKey   = "manual_batch_delta_cu"
+	manualIDsKey     = "manual_batch_ids"
+	manualAmountsKey = "manual_batch_amounts"
 )
 
 func releaseManualExpiry(ctx context.Context, exec executor, accountID string, amounts map[string]float64) error {
@@ -113,10 +114,15 @@ func releaseManualExpiry(ctx context.Context, exec executor, accountID string, a
 	if v, ok := snap[manualDeltaKey]; ok {
 		_ = json.Unmarshal(v, &delta)
 	}
+	var trackedAmounts map[string]float64
+	if v, ok := snap[manualAmountsKey]; ok {
+		_ = json.Unmarshal(v, &trackedAmounts)
+	}
 	released := 0.0
 	ids = slices.DeleteFunc(ids, func(id string) bool {
 		if amount, ok := amounts[id]; ok {
 			released += amount
+			delete(trackedAmounts, id)
 			return true
 		}
 		return false
@@ -133,6 +139,11 @@ func releaseManualExpiry(ctx context.Context, exec executor, accountID string, a
 	if len(ids) == 0 {
 		delete(snap, manualIDsKey)
 	} else if snap[manualIDsKey], err = json.Marshal(ids); err != nil {
+		return err
+	}
+	if len(trackedAmounts) == 0 {
+		delete(snap, manualAmountsKey)
+	} else if snap[manualAmountsKey], err = json.Marshal(trackedAmounts); err != nil {
 		return err
 	}
 	out, err := json.Marshal(snap)

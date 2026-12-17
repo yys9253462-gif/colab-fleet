@@ -27,9 +27,14 @@ type planPosting struct {
 	// reconcile 表示同步对账写入的「停机估算冲回」或「账号余额调整」。它们按清单返回时刻落账，
 	// 可能晚于余额采样秒，但反映的是该采样本身。
 	reconcile bool
+	// ledger 表示该事件来自整秒精度的 ledger_records 账本表，比较采样起止边界时按整秒对齐；
+	// 审计事件（如加删批）具备 9 位小数纳秒精度，直接按完整纳秒比较。
+	ledger bool
 }
 
 func (s *Service) planPostings(ctx context.Context, id string, from, to time.Time) ([]planPosting, error) {
+	fromSec := from.UTC().Truncate(time.Second)
+	toSec := to.UTC().Truncate(time.Second)
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT created_at,cu_consumed,balance_adjustment_cu,note
  FROM ledger_records WHERE account_id=? AND mode='live' AND created_at>=? AND created_at<?
  AND (balance_adjustment_cu<>0 OR cu_consumed<>0) ORDER BY created_at DESC`,
@@ -46,14 +51,14 @@ func (s *Service) planPostings(ctx context.Context, id string, from, to time.Tim
 			return nil, err
 		}
 		at, ok := parseISOUTC(stamp)
-		if !ok || !at.After(from) || at.After(to) {
+		if !ok || !at.After(fromSec) || at.After(toSec) {
 			continue
 		}
 		// 同步实扣只在两次证据中间出现独立扣款时使用。停机估算、冲回、
 		// 原因未明的余额调整及其他账务修正均不当作实际使用量或官方过期。
 		clean := adjust == 0 && paid > 0 && strings.HasPrefix(note, LiveBalanceSyncLedgerNotePrefix)
 		reconcile := adjust != 0 || strings.HasPrefix(note, settlementOffsetNotePrefix)
-		out = append(out, planPosting{at: at, paid: paid, uncertain: !clean, reconcile: reconcile})
+		out = append(out, planPosting{at: at, paid: paid, uncertain: !clean, reconcile: reconcile, ledger: true})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -64,6 +69,7 @@ func (s *Service) planPostings(ctx context.Context, id string, from, to time.Tim
 // 旧版对账单独记录了采样时刻、同步完成时刻和该次实扣总额。仅当两者之间
 // 恰好有同一结算时刻、合计金额完全相符的实扣，才将其归回这一采样，不按秒数猜测。
 func previousDebit(from time.Time, events []planPosting) time.Time {
+	fromSec := from.UTC().Truncate(time.Second)
 	for _, audit := range events {
 		if audit.auditEnd.IsZero() || !audit.at.Equal(from) {
 			continue
@@ -71,7 +77,7 @@ func previousDebit(from time.Time, events []planPosting) time.Time {
 		var at time.Time
 		var amount float64
 		for _, post := range events {
-			if !post.auditEnd.IsZero() || post.reconcile || !post.at.After(from) || post.at.After(audit.auditEnd) {
+			if !post.auditEnd.IsZero() || !post.ledger || post.reconcile || !post.at.After(fromSec) || post.at.After(audit.auditEnd) {
 				continue
 			}
 			if post.uncertain || (!at.IsZero() && !post.at.Equal(at)) {
@@ -88,6 +94,8 @@ func previousDebit(from time.Time, events []planPosting) time.Time {
 }
 
 func intervalCost(from, to time.Time, events []planPosting) grantInterval {
+	fromSec := from.UTC().Truncate(time.Second)
+	toSec := to.UTC().Truncate(time.Second)
 	previous := previousDebit(from, events)
 	// 起点采样所属那次同步的完成时刻。其间落账的冲回与调整归回起点采样。
 	var sameSync time.Time
@@ -98,19 +106,32 @@ func intervalCost(from, to time.Time, events []planPosting) grantInterval {
 	}
 	var r grantInterval
 	for _, e := range events {
-		if !e.auditEnd.IsZero() || !e.at.After(from) || e.at.After(to) {
+		if !e.auditEnd.IsZero() {
 			continue
 		}
-		if e.reconcile && !e.at.After(sameSync) {
+		if e.ledger {
+			if !e.at.After(fromSec) || e.at.After(toSec) {
+				continue
+			}
+			if e.reconcile && !e.at.After(sameSync) {
+				continue
+			}
+			if e.uncertain {
+				r.uncertain = true
+				continue
+			}
+			// 两端的同步实扣已反映在对应余额中，仅累加中间的独立实扣。
+			if e.at.Before(toSec) && !e.at.Equal(previous) {
+				r.paid += e.paid
+			}
+			continue
+		}
+		// 审计类干扰事件（手工加删批）具备完整纳秒精度，按纳秒严格判定先后。
+		if !e.at.After(from) || e.at.After(to) {
 			continue
 		}
 		if e.uncertain {
 			r.uncertain = true
-			continue
-		}
-		// 两端的同步实扣已反映在对应余额中，仅累加中间的独立实扣。
-		if e.at.Before(to) && !e.at.Equal(previous) {
-			r.paid += e.paid
 		}
 	}
 	return r
@@ -136,7 +157,10 @@ func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, 
 			return nil, nil, time.Time{}, err
 		}
 		at, ok := parseISOUTC(stamp)
-		if !ok || at.Before(from) || at.After(to) {
+		if !ok || at.Before(from) {
+			continue
+		}
+		if action != "account.sync_live" && at.After(to) {
 			continue
 		}
 		switch action {
@@ -158,15 +182,21 @@ func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, 
 			if json.Unmarshal([]byte(body), &obs) != nil || obs.Unavailable || obs.Amount == nil || *obs.Amount < 0 {
 				continue
 			}
+			sampleAt := at
 			if observed, valid := parseISOUTC(obs.At); valid && !observed.After(at) {
+				if observed.Before(from) || observed.After(to) {
+					continue
+				}
 				// 无论本次是否实扣都记录同步边界，供 intervalCost 识别同轮冲回与调整。
 				if observed.Before(at) && (history || observed.Equal(from)) {
 					markers = append(markers, planPosting{at: observed, paid: obs.Paid, auditEnd: at})
 				}
-				at = observed
+				sampleAt = observed
+			} else if at.After(to) {
+				continue
 			}
 			if history {
-				samples = append(samples, planSample{at.UTC().Truncate(time.Second), *obs.Amount, obs.Rate, obs.Count})
+				samples = append(samples, planSample{sampleAt.UTC(), *obs.Amount, obs.Rate, obs.Count})
 			}
 		}
 	}
@@ -199,6 +229,16 @@ func (s *Service) replayPlanHistory(ctx context.Context, id string, c *entitleme
 		samples = append(samples, planSample{t, *c.LastReportedBalance, c.LastRate, c.LastCount})
 		slices.SortFunc(samples, func(a, b planSample) int { return a.at.Compare(b.at) })
 	}
+	// 先剥离换绑/重授权边界之前（含同纳秒）与窗口之外的样本，既不占 24 窗口额度，
+	// 也避免同秒内先旧号采样、后重授权、再新号采样被误判为同秒冲突。
+	filtered := samples[:0]
+	for _, sample := range samples {
+		if !sample.at.After(boundary) || sample.at.Before(from) {
+			continue
+		}
+		filtered = append(filtered, sample)
+	}
+	samples = filtered
 	// 仅读取有正向变动的窗口。即使频繁调整余额，单账号回放也至多查最近 24 个窗口。
 	begin := 0
 	for i, n := len(samples)-1, 0; i > 0; i-- {
@@ -214,23 +254,27 @@ func (s *Service) replayPlanHistory(ctx context.Context, id string, c *entitleme
 	var result entitlementCache
 	for i := 0; i < len(samples); {
 		e := samples[i]
+		eSec := e.at.UTC().Truncate(time.Second)
 		i++
 		conflict := false
-		for i < len(samples) && samples[i].at.Equal(e.at) {
+		for i < len(samples) && samples[i].at.UTC().Truncate(time.Second).Equal(eSec) {
 			if samples[i].balance != e.balance {
 				conflict = true
+			}
+			latestAt := e.at
+			if samples[i].at.After(latestAt) {
+				latestAt = samples[i].at
 			}
 			if samples[i].rate > e.rate {
 				e = samples[i]
 			}
+			e.at = latestAt
 			i++
-		}
-		if !e.at.After(boundary) || e.at.Before(from) {
-			continue
 		}
 		if conflict {
 			result.LastReportedBalance = nil
-			result.ConflictAt = formatISOUTC(e.at)
+			result.LastBalanceAt = formatSampleUTC(e.at)
+			result.ConflictAt = formatISOUTC(eSec)
 			continue
 		}
 		if last := result.LastReportedBalance; last != nil && e.balance > *last {
@@ -319,7 +363,7 @@ func (s *Service) observeEntitlements(ctx context.Context, id string, c entitlem
 			c.LastReportedBalance = nil
 			c.DeferredBalance = c.DeferredBalance[len(c.DeferredBalance)-63:]
 		}
-		c.DeferredBalance = append(c.DeferredBalance, deferredBalance{formatISOUTC(now), info.CurrentBalance, info.ConsumptionRateHourly, info.AssignmentsCount})
+		c.DeferredBalance = append(c.DeferredBalance, deferredBalance{formatSampleUTC(now), info.CurrentBalance, info.ConsumptionRateHourly, info.AssignmentsCount})
 		// 硬件清单和订阅照常更新，实际余额、对账仍由原同步路径处理。
 		onlyRights := *info
 		onlyRights.BalanceUnavailable = true

@@ -211,8 +211,1040 @@ STUB
   )
   echo '通过 异常中断清理同步删除自检探针并回收临时目录'
 )
+test_s54_p1_45_ip_validation_preflight_and_rollback() (
+  # S54 P1-45 离线回归：证书剩余 >60 小时切验证方式须执行本地预检，签发失败须回滚既有有效策略。
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  local app="$lab/app" conf="$lab/conf" tmp="$lab/tmp"
+  local ip_dir="$app/ip-https" ip_acme_dir="$conf/ip-acme"
+  local ip_unit="$lab/ip.conf" ip_renew_unit="$lab/colab-fleet-ip-renew"
+  local ip_ca_bundle="$lab/root.pem"
+  local service=fixture.service public_ip=8.8.8.8 public_port=8443
+  local ip_validation=auto ip_webroot='' ip_relay_listen='' ip_method_given=1
+  local marker='星穹算力台 VPS 安装器 1'
+  local user
+  user=$(id -gn)
+  mkdir -p "$app" "$conf" "$tmp" "$ip_dir"
+  touch "$ip_unit"
+  printf '%s\n' "$marker" >"$conf/managed"
+  printf '%s %s\n' "$public_ip" "$public_port" >"$conf/ip-https"
+  printf '%s\n' "$public_ip" >"$ip_dir/auto-renew"
+  printf 'auto\n\n' >"$conf/ip-validation"
+
+  # 构造本地离线测试 CA 与两张受信任正式证书：long（6天 >60h）与 short（1天 <=60h）。
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=S54Root \
+    -addext basicConstraints=critical,CA:TRUE -keyout "$lab/root.key" -out "$ip_ca_bundle" 2>/dev/null
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=S54Issuer \
+    -keyout "$lab/issuer.key" -out "$lab/issuer.csr" 2>/dev/null
+  printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' >"$lab/issuer.ext"
+  openssl x509 -req -in "$lab/issuer.csr" -CA "$ip_ca_bundle" -CAkey "$lab/root.key" -set_serial 10 -days 20 \
+    -extfile "$lab/issuer.ext" -out "$lab/issuer.pem" 2>/dev/null
+  openssl ecparam -name prime256v1 -genkey -noout -out "$ip_dir/key.pem" 2>/dev/null
+  openssl req -new -key "$ip_dir/key.pem" -subj "/CN=$public_ip" -out "$lab/leaf.csr" 2>/dev/null
+  printf 'subjectAltName=IP:%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' "$public_ip" >"$lab/leaf.ext"
+  openssl x509 -req -in "$lab/leaf.csr" -CA "$lab/issuer.pem" -CAkey "$lab/issuer.key" -set_serial 11 -days 6 \
+    -extfile "$lab/leaf.ext" -out "$lab/long.pem" 2>/dev/null
+  cat "$lab/issuer.pem" >>"$lab/long.pem"
+  openssl x509 -req -in "$lab/leaf.csr" -CA "$lab/issuer.pem" -CAkey "$lab/issuer.key" -set_serial 12 -days 1 \
+    -extfile "$lab/leaf.ext" -out "$lab/short.pem" 2>/dev/null
+  cat "$lab/issuer.pem" >>"$lab/short.pem"
+  cp "$lab/long.pem" "$ip_dir/cert.pem"
+
+  source <(sed -n '
+    /^say() /p
+    /^die() /p
+    /^# IP_METHOD_BEGIN$/,/^# IP_METHOD_END$/p
+    /^ip_renew_service() {$/,/^}$/p
+    /^ip_renew_timer() {$/,/^}$/p
+    /^ip_cert_trusted() {$/,/^}$/p
+    /^renew_ip_certificate() {$/,/^ip_ready() {$/ { /^ip_ready() {/!p; }
+  ' "$src")
+  require_managed() { :; }
+  check_ip_files() { :; }
+  ip_require_support() { :; }
+  ip_renew_layout() { :; }
+  ip_cert_loaded() { return 0; }
+  ip_listener_owned() { return 0; }
+  occupied() {
+    case $1 in
+      80) [[ ${mock_busy_80:-0} == 1 ]];;
+      443) [[ ${mock_busy_443:-0} == 1 ]];;
+      *) return 1;;
+    esac
+  }
+  stat() {
+    if [[ $1 == -c && $2 == %u ]]; then echo 0; else command stat "$@"; fi
+  }
+  systemctl() { return 0; }
+  issue_ip_certificate() {
+    echo "called:$ip_validation:$ip_webroot:${ip_relay_listen:-}" >>"$lab/issues"
+    return 1
+  }
+  : >"$lab/issues"
+
+  # 分配两个本地空闲端口用于离线反代预检与空端口探针。
+  read -r dead_http_port relay_port proxy_port web_port < <(python3 -I - <<'PY'
+import socket
+socks = []
+ports = []
+for _ in range(4):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(s.getsockname()[1])
+    socks.append(s)
+for s in socks:
+    s.close()
+print(*ports)
+PY
+  )
+
+  # 场景甲-1：现有正式证书剩余 >60h，切换至不可达 relay 必须预检失败并保留原 auto 策略，不得静默落盘。
+  local rc=0
+  set +e
+  (
+    set -e
+    export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$dead_http_port"
+    ip_validation=relay ip_webroot='' ip_relay_listen="127.0.0.1:$relay_port"
+    activate_ip_certificate
+  ) >"$lab/case_a1.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 ]]; then
+    echo "S54 P1-45 场景甲-1 失败：证书 >60h 时切不可达 relay 跳过预检并返回 0" >&2
+    cat "$lab/case_a1.log" >&2
+    exit 1
+  fi
+  if [[ $(head -n 1 "$conf/ip-validation") != auto ]]; then
+    echo "S54 P1-45 场景甲-1 失败：不可达 relay 预检失败后原 auto 策略已被覆写为 $(head -n 1 "$conf/ip-validation")" >&2
+    exit 1
+  fi
+  [[ ! -s $lab/issues ]] || { echo 'S54 P1-45 场景甲-1 失败：预检不应消耗上游签发额度' >&2; exit 1; }
+
+  # 场景甲-2：现有正式证书剩余 >60h，启动本地测试反代正确转发至 relay 端口时预检通过、保存新策略且不耗上游额度。
+  rm -f "$lab/proxy.ready"
+  python3 -I - "$proxy_port" "$relay_port" "$public_ip" "$lab/proxy.ready" <<'PY' &
+import http.server, pathlib, sys, urllib.request
+proxy_port, relay_port, expect_host, ready_file = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Host", "").split(":", 1)[0] == expect_host and self.path.startswith("/.well-known/acme-challenge/"):
+            with opener.open(f"http://127.0.0.1:{relay_port}{self.path}", timeout=2) as r:
+                body = r.read()
+                self.send_response(r.status)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", proxy_port), Proxy)
+pathlib.Path(ready_file).write_text("ok", encoding="utf-8")
+srv.timeout = 10
+srv.handle_request()
+srv.server_close()
+PY
+  local proxy_pid=$!
+  for _ in $(seq 1 50); do [[ -f $lab/proxy.ready ]] && break; sleep 0.05; done
+  (
+    set -e
+    export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$proxy_port"
+    ip_validation=relay ip_webroot='' ip_relay_listen="127.0.0.1:$relay_port"
+    activate_ip_certificate
+  ) >"$lab/case_a2.log" 2>&1 || { cat "$lab/case_a2.log" >&2; kill "$proxy_pid" 2>/dev/null || true; exit 1; }
+  wait "$proxy_pid" || true
+  [[ $(head -n 1 "$conf/ip-validation") == relay && $(sed -n '2p' "$conf/ip-validation") == "127.0.0.1:$relay_port" ]] ||
+    { echo 'S54 P1-45 场景甲-2 失败：通过预检的 relay 策略未落盘' >&2; exit 1; }
+  [[ ! -s $lab/issues ]] || { echo 'S54 P1-45 场景甲-2 失败：>60h 预检不应触发真实下单' >&2; exit 1; }
+  grep -Fq '本地通道预检' "$lab/case_a2.log" || { echo 'S54 P1-45 场景甲-2 失败：缺少预检且未联机续期的清晰提示' >&2; exit 1; }
+
+  # 场景甲-3：证书 >60h 切 http 但 80 被占、切 alpn 但 443 被占、切 reuse 但 80 无监听，均须拦截并保留原 relay 策略。
+  for bad_case in 'http|1|0' 'alpn|0|1' 'reuse|0|0'; do
+    IFS='|' read -r m b80 b443 <<<"$bad_case"
+    set +e
+    (
+      set -e
+      mock_busy_80=$b80 mock_busy_443=$b443
+      ip_validation=$m ip_webroot='' ip_relay_listen=''
+      activate_ip_certificate
+    ) >"$lab/case_a3_$m.log" 2>&1
+    rc=$?
+    set -e
+    if [[ $rc == 0 ]]; then
+      echo "S54 P1-45 场景甲-3 失败：不满足本地条件的 $m 策略未被拦截" >&2
+      exit 1
+    fi
+    [[ $(head -n 1 "$conf/ip-validation") == relay ]] ||
+      { echo "S54 P1-45 场景甲-3 失败：$m 预检失败破坏了原 relay 策略" >&2; exit 1; }
+  done
+
+  # 场景甲-4：证书 >60h 切 webroot（静态目录预检通过且清理探针，不可达时拦截）。
+  local site_dir="$lab/site"
+  mkdir -p "$site_dir"
+  printf 'keep-home\n' >"$site_dir/index.html"
+  set +e
+  (
+    set -e
+    ip_webroot_allowed() { return 0; }
+    export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$dead_http_port"
+    ip_validation=webroot ip_webroot="$site_dir" ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a4_fail.log" 2>&1
+  rc=$?
+  set -e
+  [[ $rc != 0 && $(head -n 1 "$conf/ip-validation") == relay ]] ||
+    { echo 'S54 P1-45 场景甲-4 失败：不可达 webroot 未拦截或破坏原策略' >&2; exit 1; }
+  [[ ! -e $site_dir/.well-known && $(cat "$site_dir/index.html") == keep-home ]] ||
+    { echo 'S54 P1-45 场景甲-4 失败：webroot 预检残留临时目录或改坏原有文件' >&2; exit 1; }
+  rm -f "$lab/web.ready"
+  python3 -I - "$web_port" "$site_dir" "$public_ip" "$lab/web.ready" <<'PY' &
+import http.server, pathlib, sys
+web_port, root, expect_host, ready_file = int(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+class Static(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Host", "").split(":", 1)[0] == expect_host and self.path.startswith("/.well-known/acme-challenge/"):
+            target = root / self.path.lstrip("/")
+            if target.is_file():
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(target.read_bytes())
+                return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", web_port), Static)
+pathlib.Path(ready_file).write_text("ok", encoding="utf-8")
+srv.timeout = 10
+srv.handle_request()
+srv.server_close()
+PY
+  local web_pid=$!
+  for _ in $(seq 1 50); do [[ -f $lab/web.ready ]] && break; sleep 0.05; done
+  (
+    set -e
+    ip_webroot_allowed() { return 0; }
+    export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$web_port"
+    ip_validation=webroot ip_webroot="$site_dir" ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a4_ok.log" 2>&1 || { cat "$lab/case_a4_ok.log" >&2; kill "$web_pid" 2>/dev/null || true; exit 1; }
+  wait "$web_pid" || true
+  [[ $(head -n 1 "$conf/ip-validation") == webroot && $(sed -n '2p' "$conf/ip-validation") == "$site_dir" ]] ||
+    { echo 'S54 P1-45 场景甲-4 失败：通过预检的 webroot 策略未保存' >&2; exit 1; }
+  [[ ! -e $site_dir/.well-known && $(cat "$site_dir/index.html") == keep-home ]] ||
+    { echo 'S54 P1-45 场景甲-4 失败：通过预检后未清理临时探针目录' >&2; exit 1; }
+
+  # 场景甲-5（REV4-04）：caddy 预检必须拒绝 admin off 宿主机 Caddy，并通过宿主机/Docker 桥接容器命名空间 127.0.0.1:2019/config/ 探测。
+  printf 'auto\n\n' >"$conf/ip-validation"
+  # 5a) 宿主机 Caddy 监听 80 但关闭 2019 管理接口（admin off）：严禁仅凭 ss 进程名误放行。
+  set +e
+  (
+    set -e
+    ss() { printf 'LISTEN 0 128 0.0.0.0:80 0.0.0.0:* users:(("caddy",pid=456,fd=6))\n'; }
+    export COLAB_FLEET_PREFLIGHT_CADDY_ADMIN="127.0.0.1:$dead_http_port"
+    docker_sock="$lab/no-docker.sock"
+    ip_validation=caddy ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a5_admin_off.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 ]]; then
+    echo 'S54 REV4-04 场景 5a 失败：关闭 2019 管理接口的宿主机 Caddy 仍被 ss 进程名误放行' >&2
+    cat "$lab/case_a5_admin_off.log" >&2
+    exit 1
+  fi
+  [[ $(head -n 1 "$conf/ip-validation") == auto ]] ||
+    { echo 'S54 REV4-04 场景 5a 失败：admin off 拦截后破坏了原 auto 策略' >&2; exit 1; }
+
+  # 5b) 宿主机 2019 返回非 JSON HTML 假服务须拦截，返回合法 Caddy JSON 配置则通过。
+  read -r caddy_bad_port caddy_ok_port < <(python3 -I - <<'PY'
+import socket
+s1, s2 = socket.socket(), socket.socket()
+s1.bind(("127.0.0.1", 0)); s2.bind(("127.0.0.1", 0))
+p1, p2 = s1.getsockname()[1], s2.getsockname()[1]
+s1.close(); s2.close()
+print(p1, p2)
+PY
+  )
+  rm -f "$lab/caddy-bad.ready" "$lab/caddy-ok.ready"
+  python3 -I - "$caddy_bad_port" "$lab/caddy-bad.ready" <<'PY' &
+import http.server, pathlib, sys
+port, ready = int(sys.argv[1]), sys.argv[2]
+class BadCaddy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"<html>not caddy json</html>")
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", port), BadCaddy)
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+srv.timeout = 10
+srv.handle_request()
+srv.server_close()
+PY
+  local caddy_bad_pid=$!
+  for _ in $(seq 1 50); do [[ -f $lab/caddy-bad.ready ]] && break; sleep 0.05; done
+  set +e
+  (
+    set -e
+    export COLAB_FLEET_PREFLIGHT_CADDY_ADMIN="127.0.0.1:$caddy_bad_port"
+    docker_sock="$lab/no-docker.sock"
+    ip_validation=caddy ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a5_bad_json.log" 2>&1
+  rc=$?
+  set -e
+  wait "$caddy_bad_pid" || true
+  [[ $rc != 0 && $(head -n 1 "$conf/ip-validation") == auto ]] ||
+    { echo 'S54 REV4-04 场景 5b 失败：2019 返回非 JSON 内容未被拦截' >&2; exit 1; }
+
+  python3 -I - "$caddy_ok_port" "$lab/caddy-ok.ready" <<'PY' &
+import http.server, pathlib, sys
+port, ready = int(sys.argv[1]), sys.argv[2]
+class OkCaddy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/config/apps/http/servers":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"srv0":{"listen":[":80"]}}')
+            return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", port), OkCaddy)
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+srv.timeout = 10
+srv.handle_request()
+srv.server_close()
+PY
+  local caddy_ok_pid=$!
+  for _ in $(seq 1 50); do [[ -f $lab/caddy-ok.ready ]] && break; sleep 0.05; done
+  (
+    set -e
+    export COLAB_FLEET_PREFLIGHT_CADDY_ADMIN="127.0.0.1:$caddy_ok_port"
+    docker_sock="$lab/no-docker.sock"
+    ip_validation=caddy ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a5_host_ok.log" 2>&1 || { cat "$lab/case_a5_host_ok.log" >&2; kill "$caddy_ok_pid" 2>/dev/null || true; exit 1; }
+  wait "$caddy_ok_pid" || true
+  [[ $(head -n 1 "$conf/ip-validation") == caddy ]] ||
+    { echo 'S54 REV4-04 场景 5b 失败：宿主机有效 Caddy 2019 管理接口未通过预检' >&2; exit 1; }
+
+  # 5c) Docker 桥接容器内 Caddy：宿主机 127.0.0.1:2019 不可达时，隔离读取本地 Docker 套接字、精确过滤 80/tcp 容器并进入容器 netns 探测。
+  printf 'auto\n\n' >"$conf/ip-validation"
+  mkdir -p "$lab/docker-bin"
+  python3 -I - "$lab/docker.sock" <<'PY'
+import os, socket, sys
+p = sys.argv[1]
+if os.path.exists(p):
+    os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+PY
+  cat >"$lab/docker-bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+[[ ${DOCKER_HOST:-} == "unix://$docker_sock" && -z ${DOCKER_CONTEXT:-} && ${DOCKER_CONFIG:-} == /proc/self ]] || exit 91
+if [[ $1 == ps ]]; then
+  cat "$lab/docker-ps.out"
+elif [[ $1 == inspect ]]; then
+  for arg in "$@"; do
+    case "$arg" in
+      cid_wrong_prefix) echo 41001;;
+      cid_wrong_dot) echo 41002;;
+      cid_udp) echo 41003;;
+      cid_nginx) echo 41004;;
+      cid_caddy) echo 41005;;
+    esac
+  done
+fi
+FAKE
+  chmod 700 "$lab/docker-bin/docker"
+  cat >"$lab/docker-ps.out" <<'EOF'
+cid_wrong_prefix 18.8.8.8:80->80/tcp
+cid_wrong_dot 8x8x8x8:80->80/tcp
+cid_udp 0.0.0.0:80->80/udp, 8.8.8.8:80->80/udp
+cid_nginx 0.0.0.0:80->80/tcp
+cid_caddy 0.0.0.0:443->443/tcp, 8.8.8.8:80->8080/tcp
+EOF
+  # 先测容器内无 2019 管理接口（如纯 Nginx 容器）：必须失败拦截并保留原 auto 策略。
+  : >"$lab/netns-probed"
+  set +e
+  (
+    set -e
+    export lab docker_sock="$lab/docker.sock"
+    export PATH="$lab/docker-bin:/usr/bin:/bin"
+    export DOCKER_HOST='tcp://203.0.113.99:2375' DOCKER_CONTEXT='untrusted'
+    export COLAB_FLEET_PREFLIGHT_CADDY_ADMIN="127.0.0.1:$dead_http_port"
+    preflight_caddy_admin_in_netns() { echo "$1" >>"$lab/netns-probed"; return 1; }
+    ip_validation=caddy ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a5_docker_fail.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 ]]; then
+    echo 'S54 REV4-04 场景 5c 失败：无 2019 管理接口的 Docker 容器未被拦截' >&2
+    exit 1
+  fi
+  [[ $(head -n 1 "$conf/ip-validation") == auto ]] ||
+    { echo 'S54 REV4-04 场景 5c 失败：Docker 预检失败破坏原 auto 策略' >&2; exit 1; }
+  [[ $(tr '\n' ',' <"$lab/netns-probed") == '41004,41005,' ]] ||
+    { echo "S54 REV4-04 场景 5c 失败：Docker 80/tcp 容器过滤不准确，实际探测 PID=$(tr '\n' ',' <"$lab/netns-probed")" >&2; exit 1; }
+
+  # 再测容器内 Caddy（PID 41005）2019 管理接口可达：宿主机 2019 不可达时仍应预检通过并落盘 caddy 策略。
+  : >"$lab/netns-probed"
+  (
+    set -e
+    export lab docker_sock="$lab/docker.sock"
+    export PATH="$lab/docker-bin:/usr/bin:/bin"
+    export DOCKER_HOST='tcp://203.0.113.99:2375' DOCKER_CONTEXT='untrusted'
+    export COLAB_FLEET_PREFLIGHT_CADDY_ADMIN="127.0.0.1:$dead_http_port"
+    preflight_caddy_admin_in_netns() { echo "$1" >>"$lab/netns-probed"; [[ $1 == 41005 ]]; }
+    ip_validation=caddy ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_a5_docker_ok.log" 2>&1 || { echo 'S54 REV4-04 场景 5c 失败：桥接容器内 Caddy 未通过预检' >&2; cat "$lab/case_a5_docker_ok.log" >&2; exit 1; }
+  [[ $(head -n 1 "$conf/ip-validation") == caddy ]] ||
+    { echo 'S54 REV4-04 场景 5c 失败：桥接容器 Caddy 通过预检后未保存策略' >&2; exit 1; }
+
+  # 5d) 真 Linux 内核网络命名空间跨 netns 实测（unshare -Ur + unshare -n）：无需宿主 root 实跑真实 preflight_caddy_admin_in_netns。
+  if command -v unshare >/dev/null 2>&1 && unshare -Urn -- true 2>/dev/null; then
+    unshare -Ur -- bash -euo pipefail -s "$src" "$lab" <<'NS_TEST'
+src=$1 lab=$2
+source <(sed -n '/^renew_ip_certificate() {$/,/^ip_ready() {$/ { /^ip_ready() {/!p; }' "$src")
+rm -f "$lab/ns-caddy.ready" "$lab/ns-empty.ready"
+# 在独立 netns 中拉起回环网卡并监听 127.0.0.1:2019/config/，外层宿主机 netns 不可达。
+unshare -n -- python3 -I - "$lab/ns-caddy.ready" <<'PY' &
+import fcntl, http.server, pathlib, socket, struct, sys
+ready = sys.argv[1]
+# 通过 SIOCSIFFLAGS 启用隔离命名空间的 lo 环回接口（不依赖 ip 命令）。
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ifreq = struct.pack("16sH14s", b"lo\0", 0x1 | 0x8 | 0x40, b"\0" * 14)
+fcntl.ioctl(s.fileno(), 0x8914, ifreq)
+s.close()
+class ContainerCaddy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/config/apps/http/servers":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"srv0":{"listen":[":80"]}}')
+            return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", 2019), ContainerCaddy)
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+srv.timeout = 10
+srv.handle_request()
+srv.server_close()
+PY
+caddy_ns_pid=$!
+unshare -n -- python3 -I - "$lab/ns-empty.ready" <<'PY' &
+import pathlib, sys, time
+pathlib.Path(sys.argv[1]).write_text("ok", encoding="utf-8")
+time.sleep(10)
+PY
+empty_ns_pid=$!
+trap 'kill "$caddy_ns_pid" "$empty_ns_pid" 2>/dev/null || true; wait "$caddy_ns_pid" "$empty_ns_pid" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do [[ -f $lab/ns-caddy.ready && -f $lab/ns-empty.ready ]] && break; sleep 0.05; done
+[[ -f $lab/ns-caddy.ready && -f $lab/ns-empty.ready ]]
+if preflight_caddy_admin_in_netns "$empty_ns_pid"; then
+  echo 'S54 REV4-04 场景 5d 失败：空 netns 不应通过 Caddy 2019 探测' >&2
+  exit 1
+fi
+preflight_caddy_admin_in_netns "$caddy_ns_pid" || { echo 'S54 REV4-04 场景 5d 失败：真实跨 netns 探测容器 Caddy 2019 失败' >&2; exit 1; }
+NS_TEST
+  fi
+  echo '通过 S54 REV4-04 宿主机 admin off 拦截与 Docker 桥接容器命名空间 Caddy 管理接口探测'
+
+  # 场景乙-1：现有正式证书剩余 <=60h，从既有有效 auto 切换为签发失败的 relay 时，必须回滚恢复原 auto 策略。
+  cp "$lab/short.pem" "$ip_dir/cert.pem"
+  printf 'auto\n\n' >"$conf/ip-validation"
+  : >"$lab/issues"
+  set +e
+  (
+    set -e
+    ip_validation=relay ip_webroot='' ip_relay_listen="127.0.0.1:$relay_port"
+    activate_ip_certificate
+  ) >"$lab/case_b1.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 ]]; then
+    echo 'S54 P1-45 场景乙-1 失败：签发失败应返回非零' >&2
+    exit 1
+  fi
+  if [[ $(head -n 1 "$conf/ip-validation") != auto ]]; then
+    echo "S54 P1-45 场景乙-1 失败：签发失败未回滚原 auto 策略，当前文件=$(tr '\n' '|' <"$conf/ip-validation")" >&2
+    exit 1
+  fi
+  grep -Fq 'called:relay::' "$lab/issues" || { echo 'S54 P1-45 场景乙-1 失败：未尝试以新策略签发' >&2; exit 1; }
+
+  # 场景乙-2：原 ip-validation 损坏时，菜单修复切新策略即便签发失败也不得把损坏配置拷回。
+  printf 'invalid\n' >"$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_validation=alpn ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_b2.log" 2>&1
+  rc=$?
+  set -e
+  [[ $rc != 0 && $(head -n 1 "$conf/ip-validation") == alpn ]] ||
+    { echo 'S54 P1-45 场景乙-2 失败：原损坏配置不应被回滚恢复' >&2; exit 1; }
+
+  # 场景乙-3：首次开启自动续期（had_auto_renew=0）签发失败时仍保留首签配置与定时器便于后续重试。
+  rm -f "$ip_dir/auto-renew" "$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_validation=http ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/case_b3.log" 2>&1
+  rc=$?
+  set -e
+  [[ $rc != 0 && -f $ip_dir/auto-renew && $(head -n 1 "$conf/ip-validation") == http ]] ||
+    { echo 'S54 P1-45 场景乙-3 失败：首签失败未保留首次配置与自动续期标记' >&2; exit 1; }
+
+  echo '通过 S54 P1-45 证书 >60h 切换策略本地预检及签发失败回滚既有有效策略'
+)
+test_s55_m27_01_webroot_dir_mode_under_umask_077() (
+  # S55-P1-39（M27-01）：全局 umask 077 下，webroot 预检新建的 .well-known / acme-challenge 目录必须为 0755，既有目录权限不得改动。
+  umask 077
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  local site_dir="$lab/site"
+  local public_ip=8.8.8.8 ip_validation=webroot ip_webroot="$site_dir" ip_relay_listen=''
+  mkdir -p "$site_dir"
+  chmod 0755 "$site_dir"
+  source <(sed -n '
+    /^say() /p
+    /^die() /p
+    /^preflight_ip_validation() {$/,/^activate_ip_certificate() {$/ { /^activate_ip_certificate() {/!p; }
+  ' "$src")
+  local web_port
+  web_port=$(python3 -I - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+p = s.getsockname()[1]
+s.close()
+print(p)
+PY
+  )
+  run_webroot_mode_probe() {
+    local out_file=$1
+    rm -f "$lab/web.ready" "$out_file"
+    python3 -I - "$web_port" "$site_dir" "$public_ip" "$lab/web.ready" "$out_file" <<'PY' &
+import http.server, json, os, pathlib, stat, sys
+web_port, root, expect_host, ready_file, out_file = int(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+class Static(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Host", "").split(":", 1)[0] == expect_host and self.path.startswith("/.well-known/acme-challenge/"):
+            target = root / self.path.lstrip("/")
+            if target.is_file():
+                info = {
+                    "wk": stat.S_IMODE(os.stat(root / ".well-known").st_mode),
+                    "acme": stat.S_IMODE(os.stat(root / ".well-known/acme-challenge").st_mode),
+                    "file": stat.S_IMODE(os.stat(target).st_mode),
+                }
+                pathlib.Path(out_file).write_text(json.dumps(info), encoding="utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(target.read_bytes())
+                return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", web_port), Static)
+pathlib.Path(ready_file).write_text("ok", encoding="utf-8")
+srv.timeout = 10
+srv.handle_request()
+srv.server_close()
+PY
+    local web_pid=$!
+    for _ in $(seq 1 50); do [[ -f $lab/web.ready ]] && break; sleep 0.05; done
+    COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$web_port" preflight_ip_validation || {
+      kill "$web_pid" 2>/dev/null || true
+      wait "$web_pid" || true
+      return 1
+    }
+    wait "$web_pid" || true
+  }
+
+  # 场景 A：全新新建 .well-known 与 acme-challenge，均须为 0755，探针文件为 0644，完成后彻底清理。
+  run_webroot_mode_probe "$lab/modes_a.json"
+  python3 -I - "$lab/modes_a.json" <<'PY'
+import json, pathlib, sys
+m = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert m["wk"] == 0o755, f"S55 M27-01 失败：新建 .well-known 权限应为 0o755，实际 {oct(m['wk'])}"
+assert m["acme"] == 0o755, f"S55 M27-01 失败：新建 acme-challenge 权限应为 0o755，实际 {oct(m['acme'])}"
+assert m["file"] == 0o644, f"S55 M27-01 失败：新建探针文件权限应为 0o644，实际 {oct(m['file'])}"
+PY
+  [[ ! -e $site_dir/.well-known ]] || { echo 'S55 M27-01 失败：全新新建的 .well-known 未清理' >&2; exit 1; }
+
+  # 场景 B：既有 .well-known 权限为 0750 时不得改写其权限，仅新建的 acme-challenge 设为 0755。
+  mkdir -m 0750 "$site_dir/.well-known"
+  chmod 0750 "$site_dir/.well-known"
+  run_webroot_mode_probe "$lab/modes_b.json"
+  python3 -I - "$lab/modes_b.json" "$site_dir/.well-known" <<'PY'
+import json, os, pathlib, stat, sys
+m = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert m["wk"] == 0o750, f"S55 M27-01 失败：既有 .well-known 权限被误改，期望 0o750，实际 {oct(m['wk'])}"
+assert m["acme"] == 0o755, f"S55 M27-01 失败：新建 acme-challenge 权限应为 0o755，实际 {oct(m['acme'])}"
+after = stat.S_IMODE(os.stat(sys.argv[2]).st_mode)
+assert after == 0o750, f"S55 M27-01 失败：清理后既有 .well-known 权限改变，实际 {oct(after)}"
+PY
+  [[ -d $site_dir/.well-known && ! -e $site_dir/.well-known/acme-challenge ]] ||
+    { echo 'S55 M27-01 失败：清理后未保留既有 .well-known 或残留 acme-challenge' >&2; exit 1; }
+  echo '通过 S55 M27-01 全局 umask 077 下 webroot 预检新建目录权限为 0755 且保留既有目录权限'
+)
+test_s55_m27_04_preflight_catches_http_exception() (
+  # S55-P2-65（M27-04）：Caddy/relay/webroot 预检遇到非 HTTP 横幅（BadStatusLine）或截断响应（IncompleteRead）时，
+  # 必须捕获 http.client.HTTPException，不抛出 Python 堆栈，并在多目标探测时继续探测次目标。
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  local site_dir="$lab/site"
+  local public_ip=8.8.8.8 ip_validation='' ip_webroot="$site_dir" ip_relay_listen=''
+  mkdir -p "$site_dir"
+  chmod 0755 "$site_dir"
+  source <(sed -n '
+    /^say() /p
+    /^die() /p
+    /^preflight_caddy_admin_http() {$/,/^activate_ip_certificate() {$/ { /^activate_ip_certificate() {/!p; }
+  ' "$src")
+  read -r ssh_port trunc_port relay_port proxy_port web_port < <(python3 -I - <<'PY'
+import socket
+socks, ports = [], []
+for _ in range(5):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(s.getsockname()[1])
+    socks.append(s)
+for s in socks:
+    s.close()
+print(*ports)
+PY
+  )
+  # 启动两个原始 TCP 假服务端：一个返回 SSH 横幅（触发 BadStatusLine），一个返回截断正文（触发 IncompleteRead）。
+  python3 -I - "$ssh_port" "$trunc_port" "$lab/raw.ready" <<'PY' &
+import pathlib, socket, sys, threading
+ssh_port, trunc_port, ready = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+def serve_raw(port, payload, max_conn):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(8)
+    srv.settimeout(12)
+    try:
+        for _ in range(max_conn):
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                break
+            try:
+                conn.settimeout(2)
+                try:
+                    conn.recv(1024)
+                except OSError:
+                    pass
+                conn.sendall(payload)
+            finally:
+                conn.close()
+    finally:
+        srv.close()
+t1 = threading.Thread(target=serve_raw, args=(ssh_port, b"SSH-2.0-OpenSSH_9.6\r\n", 8), daemon=True)
+t2 = threading.Thread(target=serve_raw, args=(trunc_port, b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\nhi", 8), daemon=True)
+t1.start(); t2.start()
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+t1.join(12); t2.join(12)
+PY
+  local raw_pid=$!
+  trap 'kill "$raw_pid" 2>/dev/null || true; wait "$raw_pid" 2>/dev/null || true; rm -rf -- "$lab"' EXIT
+  for _ in $(seq 1 50); do [[ -f $lab/raw.ready ]] && break; sleep 0.05; done
+
+  # 1) Caddy 预检探测 SSH 横幅与截断响应均应返回非零且不得打印 Python 堆栈。
+  local rc=0
+  for p in "$ssh_port" "$trunc_port"; do
+    set +e
+    preflight_caddy_admin_http "127.0.0.1:$p" >"$lab/caddy_$p.log" 2>&1
+    rc=$?
+    set -e
+    if [[ $rc == 0 ]]; then
+      echo "S55 M27-04 失败：Caddy 预检误放行非 HTTP/截断端口 $p" >&2; exit 1
+    fi
+    if grep -Eq 'Traceback|BadStatusLine|IncompleteRead|HTTPException' "$lab/caddy_$p.log"; then
+      echo "S55 M27-04 失败：Caddy 预检漏捕 HTTPException 抛出堆栈（端口 $p）：" >&2
+      cat "$lab/caddy_$p.log" >&2
+      exit 1
+    fi
+  done
+
+  # 2) relay 与 webroot 单目标探测 SSH 横幅与截断响应均须干净报中文错且无堆栈。
+  for p in "$ssh_port" "$trunc_port"; do
+    set +e
+    (
+      set -e
+      export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$p"
+      ip_validation=relay ip_relay_listen="127.0.0.1:$relay_port"
+      preflight_ip_validation
+    ) >"$lab/relay_$p.log" 2>&1
+    rc=$?
+    set -e
+    if [[ $rc == 0 ]] || grep -Eq 'Traceback|BadStatusLine|IncompleteRead' "$lab/relay_$p.log" || ! grep -Fq '反代转发预检未通过' "$lab/relay_$p.log"; then
+      echo "S55 M27-04 失败：relay 预检遇非 HTTP/截断响应未优雅处理（端口 $p）：" >&2
+      cat "$lab/relay_$p.log" >&2
+      exit 1
+    fi
+
+    set +e
+    (
+      set -e
+      export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$p"
+      ip_validation=webroot ip_webroot="$site_dir"
+      preflight_ip_validation
+    ) >"$lab/webroot_$p.log" 2>&1
+    rc=$?
+    set -e
+    if [[ $rc == 0 ]] || grep -Eq 'Traceback|BadStatusLine|IncompleteRead' "$lab/webroot_$p.log" || ! grep -Fq '网站目录预检未通过' "$lab/webroot_$p.log"; then
+      echo "S55 M27-04 失败：webroot 预检遇非 HTTP/截断响应未优雅处理（端口 $p）：" >&2
+      cat "$lab/webroot_$p.log" >&2
+      exit 1
+    fi
+    [[ ! -e $site_dir/.well-known ]] || { echo 'S55 M27-04 失败：webroot 预检异常后残留临时目录' >&2; exit 1; }
+  done
+
+  # 3) 双目标探测：首目标返回 SSH 横幅（BadStatusLine），次目标为有效反代/站点 -> 不中断循环并成功通过预检。
+  python3 -I - "$proxy_port" "$relay_port" "$public_ip" "$lab/proxy2.ready" <<'PY' &
+import http.server, pathlib, sys, urllib.request
+proxy_port, relay_port, expect_host, ready = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Host", "").split(":", 1)[0] == expect_host and self.path.startswith("/.well-known/acme-challenge/"):
+            with opener.open(f"http://127.0.0.1:{relay_port}{self.path}", timeout=2) as r:
+                body = r.read()
+                self.send_response(r.status); self.end_headers(); self.wfile.write(body); return
+        self.send_response(404); self.end_headers()
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", proxy_port), Proxy)
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+srv.timeout = 10; srv.handle_request(); srv.server_close()
+PY
+  local proxy2_pid=$!
+  for _ in $(seq 1 50); do [[ -f $lab/proxy2.ready ]] && break; sleep 0.05; done
+  (
+    set -e
+    export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$ssh_port,127.0.0.1:$proxy_port"
+    ip_validation=relay ip_relay_listen="127.0.0.1:$relay_port"
+    preflight_ip_validation
+  ) >"$lab/relay_fallback.log" 2>&1 || {
+    echo 'S55 M27-04 失败：relay 首目标非 HTTP 响应中断了次目标探测' >&2
+    cat "$lab/relay_fallback.log" >&2
+    kill "$proxy2_pid" 2>/dev/null || true
+    exit 1
+  }
+  wait "$proxy2_pid" || true
+
+  python3 -I - "$web_port" "$site_dir" "$public_ip" "$lab/web2.ready" <<'PY' &
+import http.server, pathlib, sys
+web_port, root, expect_host, ready = int(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+class Static(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Host", "").split(":", 1)[0] == expect_host and self.path.startswith("/.well-known/acme-challenge/"):
+            target = root / self.path.lstrip("/")
+            if target.is_file():
+                self.send_response(200); self.end_headers(); self.wfile.write(target.read_bytes()); return
+        self.send_response(404); self.end_headers()
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", web_port), Static)
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+srv.timeout = 10; srv.handle_request(); srv.server_close()
+PY
+  local web2_pid=$!
+  for _ in $(seq 1 50); do [[ -f $lab/web2.ready ]] && break; sleep 0.05; done
+  (
+    set -e
+    export COLAB_FLEET_PREFLIGHT_HTTP_ADDR="127.0.0.1:$trunc_port,127.0.0.1:$web_port"
+    ip_validation=webroot ip_webroot="$site_dir"
+    preflight_ip_validation
+  ) >"$lab/webroot_fallback.log" 2>&1 || {
+    echo 'S55 M27-04 失败：webroot 首目标截断响应中断了次目标探测' >&2
+    cat "$lab/webroot_fallback.log" >&2
+    kill "$web2_pid" 2>/dev/null || true
+    exit 1
+  }
+  wait "$web2_pid" || true
+  echo '通过 S55 M27-04 Caddy/relay/webroot 预检捕获 HTTPException 且不中断次目标探测'
+)
+test_s55_m27_05_caddy_preflight_requires_nonempty_http_servers() (
+  # S55-P2-66（M27-05）：Caddy 预检必须请求 /config/apps/http/servers 且要求 200 非空 JSON 对象，拒绝 {} / null / 无 HTTP 服务。
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  source <(sed -n '
+    /^say() /p
+    /^die() /p
+    /^preflight_caddy_admin_http() {$/,/^preflight_caddy_docker_containers() {$/ { /^preflight_caddy_docker_containers() {/!p; }
+  ' "$src")
+  read -r p_empty p_null p_no_http p_ok < <(python3 -I - <<'PY'
+import socket
+socks, ports = [], []
+for _ in range(4):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(s.getsockname()[1])
+    socks.append(s)
+for s in socks:
+    s.close()
+print(*ports)
+PY
+  )
+  python3 -I - "$p_empty" "$p_null" "$p_no_http" "$p_ok" "$lab/servers.ready" <<'PY' &
+import http.server, pathlib, sys, threading
+p_empty, p_null, p_no_http, p_ok = map(int, sys.argv[1:5])
+ready = sys.argv[5]
+def run_one(port, handler_cls):
+    srv = http.server.HTTPServer(("127.0.0.1", port), handler_cls)
+    srv.timeout = 10
+    srv.handle_request()
+    srv.server_close()
+class EmptyObj(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b"{}")
+    def log_message(self, *_): pass
+class NullBody(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        if self.path == "/config/":
+            self.wfile.write(b'{"admin":{"listen":"127.0.0.1:2019"}}')
+        else:
+            self.wfile.write(b"null")
+    def log_message(self, *_): pass
+class NonHttpCaddy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/config/":
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{"apps":{}}')
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *_): pass
+class ValidServers(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/config/apps/http/servers":
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(b'{"srv0":{"listen":[":80"]}}')
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *_): pass
+threads = [
+    threading.Thread(target=run_one, args=(p_empty, EmptyObj), daemon=True),
+    threading.Thread(target=run_one, args=(p_null, NullBody), daemon=True),
+    threading.Thread(target=run_one, args=(p_no_http, NonHttpCaddy), daemon=True),
+    threading.Thread(target=run_one, args=(p_ok, ValidServers), daemon=True),
+]
+for t in threads: t.start()
+pathlib.Path(ready).write_text("ok", encoding="utf-8")
+for t in threads: t.join(12)
+PY
+  local srv_pid=$!
+  trap 'kill "$srv_pid" 2>/dev/null || true; wait "$srv_pid" 2>/dev/null || true; rm -rf -- "$lab"' EXIT
+  for _ in $(seq 1 50); do [[ -f $lab/servers.ready ]] && break; sleep 0.05; done
+
+  if preflight_caddy_admin_http "127.0.0.1:$p_empty"; then
+    echo 'S55 M27-05 失败：Caddy 预检误放行空对象 {}' >&2; exit 1
+  fi
+  if preflight_caddy_admin_http "127.0.0.1:$p_null"; then
+    echo 'S55 M27-05 失败：Caddy 预检误放行 /config/apps/http/servers 为 null 的实例' >&2; exit 1
+  fi
+  if preflight_caddy_admin_http "127.0.0.1:$p_no_http"; then
+    echo 'S55 M27-05 失败：Caddy 预检误放行无 HTTP 服务列表（404）的实例' >&2; exit 1
+  fi
+  preflight_caddy_admin_http "127.0.0.1:$p_ok" ||
+    { echo 'S55 M27-05 失败：有效非空 /config/apps/http/servers 未通过预检' >&2; exit 1; }
+
+  # 若内核支持无 root unshare，则同时验证跨 netns 探针拒绝空 {}。
+  if command -v unshare >/dev/null 2>&1 && unshare -Urn -- true 2>/dev/null; then
+    unshare -Ur -- bash -euo pipefail -s "$src" "$lab" <<'NS_TEST'
+src=$1 lab=$2
+source <(sed -n '/^preflight_caddy_admin_in_netns() {$/,/^preflight_caddy_docker_containers() {$/ { /^preflight_caddy_docker_containers() {/!p; }' "$src")
+rm -f "$lab/ns-empty-obj.ready"
+unshare -n -- python3 -I - "$lab/ns-empty-obj.ready" <<'PY' &
+import fcntl, http.server, pathlib, socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+fcntl.ioctl(s.fileno(), 0x8914, struct.pack("16sH14s", b"lo\0", 0x1 | 0x8 | 0x40, b"\0" * 14))
+s.close()
+class EmptyCaddy(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(b"{}")
+    def log_message(self, *_): pass
+srv = http.server.HTTPServer(("127.0.0.1", 2019), EmptyCaddy)
+pathlib.Path(sys.argv[1]).write_text("ok", encoding="utf-8")
+srv.timeout = 10; srv.handle_request(); srv.server_close()
+PY
+empty_pid=$!
+trap 'kill "$empty_pid" 2>/dev/null || true; wait "$empty_pid" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do [[ -f $lab/ns-empty-obj.ready ]] && break; sleep 0.05; done
+if preflight_caddy_admin_in_netns "$empty_pid"; then
+  echo 'S55 M27-05 失败：跨 netns Caddy 预检误放行空对象 {}' >&2
+  exit 1
+fi
+NS_TEST
+  fi
+  echo '通过 S55 M27-05 Caddy 预检强制校验 /config/apps/http/servers 非空对象并拒绝空配置与无 HTTP 服务实例'
+)
+test_s55_m27_06_implicit_auto_rollback_on_failure() (
+  # S55-P2-67（M27-06）：旧版已启自动续期但缺失 ip-validation（隐式 auto）的实例，
+  # 在三处失败回滚分支（setup_ok 失败 / cert_fresh 未加载 / 签发失败）均须删除新写入的坏配置恢复隐式 auto，
+  # 同时保留“原文件损坏不拷回”与“首签失败保留首次配置”的既有语义。
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  local app="$lab/app" conf="$lab/conf" tmp="$lab/tmp"
+  local ip_dir="$app/ip-https" ip_acme_dir="$conf/ip-acme"
+  local ip_unit="$lab/ip.conf" ip_renew_unit="$lab/colab-fleet-ip-renew"
+  local ip_ca_bundle="$lab/root.pem"
+  local service=fixture.service public_ip=8.8.8.8 public_port=8443
+  local ip_validation=auto ip_webroot='' ip_relay_listen='' ip_method_given=1
+  local marker='星穹算力台 VPS 安装器 1'
+  local user
+  user=$(id -gn)
+  mkdir -p "$app" "$conf" "$tmp" "$ip_dir"
+  touch "$ip_unit"
+  printf '%s\n' "$marker" >"$conf/managed"
+  printf '%s %s\n' "$public_ip" "$public_port" >"$conf/ip-https"
+  printf '%s\n' "$public_ip" >"$ip_dir/auto-renew"
+
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=S55Root \
+    -addext basicConstraints=critical,CA:TRUE -keyout "$lab/root.key" -out "$ip_ca_bundle" 2>/dev/null
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=S55Issuer \
+    -keyout "$lab/issuer.key" -out "$lab/issuer.csr" 2>/dev/null
+  printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' >"$lab/issuer.ext"
+  openssl x509 -req -in "$lab/issuer.csr" -CA "$ip_ca_bundle" -CAkey "$lab/root.key" -set_serial 21 -days 20 \
+    -extfile "$lab/issuer.ext" -out "$lab/issuer.pem" 2>/dev/null
+  openssl ecparam -name prime256v1 -genkey -noout -out "$ip_dir/key.pem" 2>/dev/null
+  openssl req -new -key "$ip_dir/key.pem" -subj "/CN=$public_ip" -out "$lab/leaf.csr" 2>/dev/null
+  printf 'subjectAltName=IP:%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' "$public_ip" >"$lab/leaf.ext"
+  openssl x509 -req -in "$lab/leaf.csr" -CA "$lab/issuer.pem" -CAkey "$lab/issuer.key" -set_serial 22 -days 6 \
+    -extfile "$lab/leaf.ext" -out "$lab/long.pem" 2>/dev/null
+  cat "$lab/issuer.pem" >>"$lab/long.pem"
+  openssl x509 -req -in "$lab/leaf.csr" -CA "$lab/issuer.pem" -CAkey "$lab/issuer.key" -set_serial 23 -days 1 \
+    -extfile "$lab/leaf.ext" -out "$lab/short.pem" 2>/dev/null
+  cat "$lab/issuer.pem" >>"$lab/short.pem"
+
+  source <(sed -n '
+    /^say() /p
+    /^die() /p
+    /^# IP_METHOD_BEGIN$/,/^# IP_METHOD_END$/p
+    /^ip_renew_service() {$/,/^}$/p
+    /^ip_renew_timer() {$/,/^}$/p
+    /^ip_cert_trusted() {$/,/^}$/p
+    /^renew_ip_certificate() {$/,/^ip_ready() {$/ { /^ip_ready() {/!p; }
+  ' "$src")
+  require_managed() { :; }
+  check_ip_files() { :; }
+  ip_require_support() { :; }
+  ip_renew_layout() { :; }
+  ip_listener_owned() { return 0; }
+  occupied() { return 1; }
+  stat() { if [[ $1 == -c && $2 == %u ]]; then echo 0; else command stat "$@"; fi; }
+  issue_ip_certificate() { return 1; }
+  local rc=0
+
+  # 路径 1（renew_rc != 0）：隐式 auto + 证书 <=60h，切换 relay 签发失败必须删除失效 ip-validation。
+  cp "$lab/short.pem" "$ip_dir/cert.pem"
+  rm -f "$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_cert_loaded() { return 0; }
+    systemctl() { return 0; }
+    ip_validation=relay ip_webroot='' ip_relay_listen=127.0.0.1:18088
+    activate_ip_certificate
+  ) >"$lab/p1.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 || -e $conf/ip-validation ]]; then
+    echo 'S55 M27-06 路径 1 失败：隐式 auto 签发失败后残留了坏策略 ip-validation' >&2; exit 1
+  fi
+
+  # 路径 2（!setup_ok）：隐式 auto + systemctl enable 失败，必须删除刚写入的 ip-validation。
+  rm -f "$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_cert_loaded() { return 0; }
+    systemctl() { [[ $1 != enable ]]; }
+    ip_validation=alpn ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/p2.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 || -e $conf/ip-validation ]]; then
+    echo 'S55 M27-06 路径 2 失败：隐式 auto 启用定时器失败后残留了坏策略 ip-validation' >&2; exit 1
+  fi
+
+  # 路径 3（cert_fresh 但 ! ip_cert_loaded）：隐式 auto + 证书 >60h 但面板未加载证书，必须删除刚写入的 ip-validation。
+  cp "$lab/long.pem" "$ip_dir/cert.pem"
+  rm -f "$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_cert_loaded() { return 1; }
+    systemctl() { return 0; }
+    ip_validation=http ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/p3.log" 2>&1
+  rc=$?
+  set -e
+  if [[ $rc == 0 || -e $conf/ip-validation ]]; then
+    echo 'S55 M27-06 路径 3 失败：隐式 auto 证书未加载报错后残留了坏策略 ip-validation' >&2; exit 1
+  fi
+
+  # 反向保护 1：原文件损坏时（非缺失），签发失败不得删除也不得拷回损坏原文件。
+  cp "$lab/short.pem" "$ip_dir/cert.pem"
+  printf 'corrupted\n' >"$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_cert_loaded() { return 0; }
+    systemctl() { return 0; }
+    ip_validation=alpn ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/p4.log" 2>&1
+  rc=$?
+  set -e
+  [[ $rc != 0 && -f $conf/ip-validation && $(head -n 1 "$conf/ip-validation") == alpn ]] ||
+    { echo 'S55 M27-06 反向保护 1 失败：损坏原文件场景不应删除新配置或拷回损坏原文件' >&2; exit 1; }
+
+  # 反向保护 2：首次开启自动续期（had_auto_renew=0）签发失败时，仍须保留首次配置以便重试。
+  rm -f "$ip_dir/auto-renew" "$conf/ip-validation"
+  set +e
+  (
+    set -e
+    ip_cert_loaded() { return 0; }
+    systemctl() { return 0; }
+    ip_validation=http ip_webroot='' ip_relay_listen=''
+    activate_ip_certificate
+  ) >"$lab/p5.log" 2>&1
+  rc=$?
+  set -e
+  [[ $rc != 0 && -f $ip_dir/auto-renew && -f $conf/ip-validation && $(head -n 1 "$conf/ip-validation") == http ]] ||
+    { echo 'S55 M27-06 反向保护 2 失败：首次开启自动续期失败时未保留首次配置' >&2; exit 1; }
+  echo '通过 S55 M27-06 旧版隐式 auto 切换失败三处回滚分支均清理坏策略，且保留损坏原文件与首签语义'
+)
 if [[ ${2:-} == --nginx-only ]]; then
   test_host_nginx_challenge
+  test_s54_p1_45_ip_validation_preflight_and_rollback
+  test_s55_m27_01_webroot_dir_mode_under_umask_077
+  test_s55_m27_04_preflight_catches_http_exception
+  test_s55_m27_05_caddy_preflight_requires_nonempty_http_servers
+  test_s55_m27_06_implicit_auto_rollback_on_failure
   exit 0
 fi
 binary=$(realpath "$2")
@@ -460,18 +1492,20 @@ echo '通过 续期失败、证书 IP 不符或密钥不匹配时保留原有效
     if [[ $method == relay ]]; then expected_line2=$ip_relay_listen; fi
     : >request-options
     failure_case activate_ip_certificate
-    [[ $(head -n 1 "$conf/ip-validation") == "$method" ]]
-    [[ $(sed -n '2p' "$conf/ip-validation") == "$expected_line2" ]]
+    # P1-45：已有自动续期且存在合法旧策略时，新策略签发失败必须回滚原策略而不覆写破坏。
     [[ $(<request-options) == "$expected" ]]
-    # 定时器启动新进程时，必须重新读取配置，不能依赖上一次的内存参数。
+    [[ $(head -n 1 "$conf/ip-validation") == auto ]]
+    # 模拟该策略已通过签发落盘，再验证定时器新进程从磁盘重读策略而不依赖内存变量。
+    printf '%s\n%s\n' "$method" "$expected_line2" >"$conf/ip-validation"
     ip_validation=auto ip_webroot='' ip_relay_listen=''
     : >request-options
     failure_case renew_ip_certificate
     [[ $(<request-options) == "$expected" ]]
+    printf 'auto\n\n' >"$conf/ip-validation"
     assert_served short.pem "$ip_ca_bundle"
   done
   [[ $(<"$work/site/index.html") == 保留内容 ]]
-  echo '通过 自动、Caddy 协作及反代转发策略均传给签发器，80 被占用时自动模式仍可交由签发器选择'
+  echo '通过 自动、Caddy 协作及反代转发策略均传给签发器，签发失败回滚原策略且定时续期重读磁盘策略'
   rm -- "$conf/ip-validation"
   : >request-options
   ip_validation=http ip_webroot='' ip_relay_listen=''
@@ -500,3 +1534,8 @@ disable_ip >/dev/null
 health
 echo '通过 关闭 IP 入口同时撤销定时续期，保留回环面板'
 test_host_nginx_challenge
+test_s54_p1_45_ip_validation_preflight_and_rollback
+test_s55_m27_01_webroot_dir_mode_under_umask_077
+test_s55_m27_04_preflight_catches_http_exception
+test_s55_m27_05_caddy_preflight_requires_nonempty_http_servers
+test_s55_m27_06_implicit_auto_rollback_on_failure

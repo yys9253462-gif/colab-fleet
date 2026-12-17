@@ -100,6 +100,110 @@ type Application struct {
 	lastPubWarnUnix           atomic.Int64
 }
 
+// hasActiveExternalNodeGuard 核验节点当前是否存在未过期的外部维护保护（部署、停机、删卡或节点重置写入的非 claim: 令牌）。
+func hasActiveExternalNodeGuard(ctx context.Context, store *db.Store, nodeID string) (bool, error) {
+	if store == nil || store.SQL == nil || strings.TrimSpace(nodeID) == "" {
+		return false, nil
+	}
+	now := time.Now().UTC()
+	if store.Dialect == db.DialectPostgres {
+		if err := store.Reader().QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			return false, err
+		}
+	}
+	var count int
+	if err := store.Reader().QueryRowContext(
+		ctx,
+		`SELECT COUNT(1) FROM training_node_guards WHERE node_id = ? AND expires_at > ? AND token NOT LIKE 'claim:%'`,
+		strings.TrimSpace(nodeID), now.Unix(),
+	).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// verifyUnlockedMCPCandidate 在共享节点操作锁保护内复核省略 holder 认领的候选节点：
+// 必须同时确认节点仍在线、无独占锁、无外部维护保护、无活跃训练且实时显存余量满足要求。
+func verifyUnlockedMCPCandidate(
+	ctx context.Context,
+	store *db.Store,
+	poolSvc *pool.Service,
+	recipesSvc *recipes.Service,
+	trainSvc *training.Service,
+	nodeID string,
+	minVRAMGB float64,
+) (*pool.NodeOut, bool, error) {
+	latest, err := poolSvc.GetNode(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pool.ErrNodeNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if latest.Status != "running" && latest.Status != "warm" {
+		return nil, false, nil
+	}
+	if latest.LockHolder != nil && strings.TrimSpace(*latest.LockHolder) != "" {
+		return nil, false, nil
+	}
+	guarded, err := hasActiveExternalNodeGuard(ctx, store, nodeID)
+	if err != nil {
+		return nil, false, err
+	}
+	if guarded {
+		return nil, false, nil
+	}
+	if trainSvc != nil {
+		active, tErr := trainSvc.HasActiveTrainingOnNode(ctx, nodeID)
+		if tErr != nil {
+			return nil, false, tErr
+		}
+		if active {
+			return nil, false, nil
+		}
+	}
+	recheck, err := recipesSvc.NodeOccupiedVRAM(ctx, nodeID)
+	if err != nil {
+		return nil, false, err
+	}
+	occ, ok := recheck[nodeID]
+	if !ok {
+		return nil, false, nil
+	}
+	if minVRAMGB > 0 && latest.VRAMTotalGB-max(latest.VRAMUsedGB, occ) < minVRAMGB {
+		return nil, false, nil
+	}
+	return &latest, true, nil
+}
+
+// confirmLockedMCPCandidate 在 MCP 领卡完成条件加锁后复核实时显存占用：
+// 1）显式校验目标节点键存在于 recheck 中，缺键（如并发切模式或节点已不可见）绝不按零占用放行；
+// 2）复核报错、取消或余量不足时，基于 context.WithoutCancel 派生独立 3 秒超时上下文补偿解锁，杜绝 lock_holder 永久泄漏。
+func confirmLockedMCPCandidate(
+	ctx context.Context,
+	poolSvc *pool.Service,
+	recheckFn func(context.Context, string) (map[string]float64, error),
+	updated pool.NodeOut,
+	lockHolder string,
+	minVRAMGB float64,
+) (bool, error) {
+	recheck, recheckErr := recheckFn(ctx, updated.ID)
+	if recheckErr == nil {
+		if occ, ok := recheck[updated.ID]; ok && (minVRAMGB <= 0 || updated.VRAMTotalGB-max(updated.VRAMUsedGB, occ) >= minVRAMGB) {
+			return true, nil
+		}
+	}
+	unlockCtx, unlockCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer unlockCancel()
+	if unlockErr := poolSvc.UnlockNodeByHolderInMode(unlockCtx, updated.ID, updated.Mode, lockHolder); unlockErr != nil && !errors.Is(unlockErr, pool.ErrNodeNotFound) {
+		return false, unlockErr
+	}
+	if recheckErr != nil {
+		return false, recheckErr
+	}
+	return false, nil
+}
+
 // isClusteredRuntime 统一集群判定：使用外部 PostgreSQL 数据库或配置了 Redis 总线时均按集群模式运行。
 func isClusteredRuntime(store *db.Store, settings core.Settings) bool {
 	return (store != nil && store.Dialect == db.DialectPostgres) || strings.TrimSpace(settings.RedisURL) != ""
@@ -185,7 +289,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		// 多副本部署（外部 Redis）时，每把密钥的每分钟限额在全部网关副本间共享。
 		gateway.WithSharedRateCounter(rc)(gwSvc)
 	}
-	wbSvc := workbench.NewService(store, workbench.WithDefaultMode(settings.Mode), workbench.WithExecutor(bridge))
+	wbSvc := workbench.NewService(store, workbench.WithDefaultMode(settings.Mode), workbench.WithExecutor(bridge), workbench.WithOriginSettings(settings))
 	trainSvc := training.NewService(store, bridge, bridge, voiceRegistryAdapter{gw: gwSvc}, settings.DataDir, settings.Mode)
 	trainSvc.SetInstanceID(instanceID)
 	if clustered {
@@ -295,7 +399,11 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				return nil, occErr
 			}
 			hasRoom := func(id string, total, used float64, occupied map[string]float64) bool {
-				return minVRAMGB <= 0 || total-max(used, occupied[id]) >= minVRAMGB
+				occ, ok := occupied[id]
+				if !ok {
+					return false
+				}
+				return minVRAMGB <= 0 || total-max(used, occ) >= minVRAMGB
 			}
 			// 优先按指定显卡顺序匹配在线且未加锁的空闲节点；requireIdle 为真时排除承载活跃部署的节点。
 			matchCandidate := func(wantGPU string, requireIdle bool) *pool.NodeOut {
@@ -325,6 +433,10 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 					if trainingActive, tErr := trainSvc.HasActiveTrainingOnNode(cCtx, n.ID); tErr != nil || trainingActive {
 						continue
 					}
+					// 避开处于部署、停机、删卡或节点重置外部维护保护期内的算力节点，防并发双赢。
+					if guarded, gErr := hasActiveExternalNodeGuard(cCtx, store, n.ID); gErr != nil || guarded {
+						continue
+					}
 					return n
 				}
 				return nil
@@ -346,31 +458,63 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				return nil
 			}
 			var claimedNode *pool.NodeOut
-			// 列表快照可能已过期：以条件加锁（lock_holder 为空才写入）原子认领，被他人抢先则换下一个候选，避免两个智能体拿到同一张卡。
+			// 列表快照可能已过期：复用与配方部署一致的共享节点操作锁 recipes:node:<mode>:<nodeID>，
+			// 在省略 holder 时同样完成锁内在线/保护表/训练/显存复核；带 holder 时以条件加锁原子认领。
 			for chosen = pick(); chosen != nil; chosen = pick() {
 				tried[chosen.ID] = true
+				nodeMode := strings.TrimSpace(chosen.Mode)
+				if nodeMode == "" {
+					nodeMode = string(core.ResolveRuntimeMode(cCtx, store.Reader(), settings.Mode))
+				}
+				var unlockNodeOp func()
+				if evBus != nil {
+					unlock, acquired, opLockErr := evBus.TryLock(cCtx, "recipes:node:"+nodeMode+":"+chosen.ID, 30*time.Second)
+					if opLockErr != nil {
+						return nil, opLockErr
+					}
+					if !acquired {
+						continue
+					}
+					unlockNodeOp = unlock
+				}
 				if lockHolder == "" {
-					claimedNode = chosen
+					verified, ok, vErr := verifyUnlockedMCPCandidate(cCtx, store, poolSvc, recipesSvc, trainSvc, chosen.ID, minVRAMGB)
+					if unlockNodeOp != nil {
+						unlockNodeOp()
+					}
+					if vErr != nil {
+						return nil, vErr
+					}
+					if !ok {
+						continue
+					}
+					claimedNode = verified
 					break
 				}
 				updated, ok, lockErr := poolSvc.ClaimNodeLock(cCtx, chosen.ID, lockHolder)
 				if lockErr != nil {
+					if unlockNodeOp != nil {
+						unlockNodeOp()
+					}
 					return nil, lockErr
 				}
 				if !ok {
+					if unlockNodeOp != nil {
+						unlockNodeOp()
+					}
 					continue
 				}
-				// 加锁后复核：快照之后新开的部署可能已占掉余量，超额则释放自己的锁换下一个候选。
-				recheck, recheckErr := recipesSvc.NodeOccupiedVRAM(cCtx, chosen.ID)
-				if recheckErr == nil && hasRoom(chosen.ID, updated.VRAMTotalGB, updated.VRAMUsedGB, recheck) {
+				// 加锁后复核：快照之后新开的部署可能已占掉余量、或并发切模式致缺键，不达标则用脱离取消的上下文释放锁。
+				confirmed, confirmErr := confirmLockedMCPCandidate(cCtx, poolSvc, recipesSvc.NodeOccupiedVRAM, updated, lockHolder, minVRAMGB)
+				if unlockNodeOp != nil {
+					unlockNodeOp()
+				}
+				if confirmErr != nil {
+					return nil, confirmErr
+				}
+				if confirmed {
 					claimedNode = &updated
 					break
-				}
-				if _, unlockErr := poolSvc.UnlockNodeByHolder(cCtx, chosen.ID, lockHolder); unlockErr != nil {
-					return nil, unlockErr
-				}
-				if recheckErr != nil {
-					return nil, recheckErr
 				}
 			}
 			if claimedNode != nil {
@@ -454,10 +598,11 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		}),
 		mcp.WithRecipeDeployer(func(dCtx context.Context, recipeID string, nodeID *string, params map[string]any, forceOverride bool) (map[string]any, error) {
 			dep, depErr := recipesSvc.DeployRecipe(dCtx, recipes.RecipeDeployRequest{
-				RecipeID:      recipeID,
-				NodeID:        nodeID,
-				Params:        params,
-				ForceOverride: forceOverride,
+				RecipeID:          recipeID,
+				NodeID:            nodeID,
+				Params:            params,
+				ForceOverride:     forceOverride,
+				ConfirmLockedNode: mcp.ConfirmLockedNode(dCtx) || forceOverride,
 			}, mcp.RequestOrigin(dCtx), "mcp")
 			if depErr != nil {
 				return nil, depErr

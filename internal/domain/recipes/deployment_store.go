@@ -138,6 +138,7 @@ LEFT JOIN gateway_keys k ON k.id = d.api_key_id`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
+	// 与 0044 复合索引 recipe_deployments(mode, created_at DESC, id DESC) 对齐，避免分页列表排序产生临时树。
 	query += ` ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 

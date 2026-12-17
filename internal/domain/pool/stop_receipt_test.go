@@ -27,10 +27,12 @@ func stopReceiptFixture(t *testing.T) *poolTestEnv {
 	seedAccountAndColabNode(t, env.store, "a", "target", 100, 5, start.Format(time.RFC3339), "")
 	seedAccountAndColabNode(t, env.store, "b", "other", 80, 2, start.Format(time.RFC3339), "")
 	for _, id := range []string{"target", "other"} {
-		if _, err := env.store.SQL.Exec(`INSERT INTO gateway_keys(id,name,key_prefix,key_hash,scopes_json,rate_limit_rpm,enabled,created_at) VALUES (?,?,?,?,'["chat"]',60,1,?)`, id, id, id, id, start.Format(time.RFC3339)); err != nil {
+		modelName := "model-" + id
+		allowedJSON := `["` + modelName + `"]`
+		if _, err := env.store.SQL.Exec(`INSERT INTO gateway_keys(id,name,key_prefix,key_hash,allowed_models_json,scopes_json,rate_limit_rpm,enabled,created_at) VALUES (?,?,?,?,?,'["chat"]',60,1,?)`, id, id, id, id, allowedJSON, start.Format(time.RFC3339)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := env.store.SQL.Exec(`INSERT INTO recipe_deployments(id,recipe_id,recipe_name,node_id,status,api_key_id,mode,created_at) VALUES (?,'test','测试',?,'running',?,'live',?)`, id, id, id, start.Format(time.RFC3339)); err != nil {
+		if _, err := env.store.SQL.Exec(`INSERT INTO recipe_deployments(id,recipe_id,recipe_name,model_name,node_id,status,api_key_id,mode,created_at) VALUES (?,'test','测试',?,?,'running',?,'live',?)`, id, modelName, id, id, start.Format(time.RFC3339)); err != nil {
 			t.Fatal(err)
 		}
 	}

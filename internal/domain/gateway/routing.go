@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
@@ -58,7 +59,7 @@ func effectiveTargetModality(t RouteTarget, reqMod string) string {
 			return "audio-transcriptions"
 		default:
 			// 历史内置音频部署通过 openai-audio 提供语音合成；自定义通用音频上游可同时承接合成与转写。
-			if t.builtinAudio {
+			if t.builtinAudio || t.builtinSpeechOnly {
 				return "audio-speech"
 			}
 			return reqMod
@@ -224,7 +225,7 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		        COALESCE(NULLIF(n.endpoint_url, ''), NULLIF(n.proxy_url, ''), NULLIF(d.access_url, ''), ''),
 		        COALESCE(n.cu_per_hour, 0.0), COALESCE(a.cu_balance, 0.0),
 		        COALESCE(d.runtime_tuning_json, '{}'),
-		        CASE WHEN r.builtin = 1 AND r.category = 'audio' THEN 1 ELSE 0 END
+		        COALESCE(r.id, ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''), COALESCE(r.workflow_json, '{}')
 		 FROM recipe_deployments d
 		 INNER JOIN pool_nodes n ON n.id = d.node_id
 		 LEFT JOIN accounts a ON a.id = n.account_id
@@ -241,11 +242,13 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 	targets := make([]RouteTarget, 0)
 	for rows.Next() {
 		var t RouteTarget
-		var tuningRaw string
+		var tuningRaw, recipeID, recipeCategory, workflowRaw string
+		var recipeBuiltin int
 		if scanErr := rows.Scan(
 			&t.DeploymentID, &t.NodeID, &t.NodeName, &t.GPUType,
 			&t.ModelName, &t.GatewayProtocol, &t.EndpointURL,
-			&t.CUPerHour, &t.AccountBalance, &tuningRaw, &t.builtinAudio,
+			&t.CUPerHour, &t.AccountBalance, &tuningRaw,
+			&recipeID, &recipeBuiltin, &recipeCategory, &workflowRaw,
 		); scanErr != nil {
 			return nil, scanErr
 		}
@@ -254,6 +257,8 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 			continue
 		}
 		t.Modality = protocolToModality(t.GatewayProtocol)
+		t.builtinAudio = isManagedSpeechTarget(t, recipeID, recipeBuiltin, recipeCategory, workflowRaw)
+		t.builtinSpeechOnly = isBuiltinLegacySpeechTarget(t, recipeID, recipeBuiltin, recipeCategory, workflowRaw)
 		t.AvgLatencyMS = avgMap[t.NodeID]
 		if t.AvgLatencyMS <= 0 {
 			t.AvgLatencyMS = 100.0
@@ -267,6 +272,143 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		targets = append(targets, t)
 	}
 	return targets, rows.Err()
+}
+
+// isManagedSpeechTarget 判断在线部署是否由平台内置语音合成运行时托管且命中已知内置音频模型家族，
+// 与控制面 recipes/lifecycle.go 的 isManagedBuiltinAudioTuning 保持完全同源：
+// 先校验音频模态与已知内置音频控制项，再区分内置音频配方与无自定义启动命令的托管 tts-server 克隆/导入部署，
+// 防止内置配方覆写未知 model_id 时误用空 AudioControls{} 清空热调或前置 422 拦截。
+func isManagedSpeechTarget(t RouteTarget, recipeID string, recipeBuiltin int, recipeCategory, workflowRaw string) bool {
+	if protocolToModality(t.GatewayProtocol) != "audio" {
+		return false
+	}
+	if requestedProtocolModality(t.GatewayProtocol) == "audio-transcriptions" {
+		return false
+	}
+	if !catalog.BuiltinAudioControls(t.ModelName).IsKnown() {
+		return false
+	}
+	var wf map[string]any
+	if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+		_ = json.Unmarshal([]byte(trimmed), &wf)
+	}
+	declaredProto := catalog.NormalizeDeclaredProtocol(workflowString(wf, "gateway_protocol"))
+	if declaredProto == catalog.ProtocolAudioTranscriptions {
+		return false
+	}
+	isBuiltin := recipeBuiltin != 0
+	if isManagedASRWorkflow(recipeID, isBuiltin, wf) {
+		return false
+	}
+	if isBuiltin {
+		return strings.EqualFold(strings.TrimSpace(recipeCategory), "audio")
+	}
+	eng := strings.ToLower(strings.TrimSpace(workflowString(wf, "engine")))
+	if startCmd := strings.TrimSpace(workflowString(wf, "start_command")); startCmd != "" {
+		if workflowBool(wf, "use_custom_start_command") {
+			return false
+		}
+		switch eng {
+		case string(catalog.EngineTTSServer), "audio":
+		case string(catalog.EngineAudioServer):
+			if declaredProto == catalog.ProtocolAudio {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	switch eng {
+	case string(catalog.EngineTTSServer), string(catalog.EngineAudioServer), "audio":
+		return true
+	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
+		string(catalog.EngineDiffusersImage), "image",
+		string(catalog.EngineDiffusersVideo), "video-diffusers", "video":
+		return false
+	default:
+		return strings.EqualFold(strings.TrimSpace(recipeCategory), "audio")
+	}
+}
+
+// isBuiltinLegacySpeechTarget 识别内置语音合成配方（含覆写未知模型名并以旧协议 openai-audio 登记的场景），
+// 仅用于 effectiveTargetModality 保持语音合成与语音转写子模态隔离，不影响已知内置音频参数护栏判定。
+func isBuiltinLegacySpeechTarget(t RouteTarget, recipeID string, recipeBuiltin int, recipeCategory, workflowRaw string) bool {
+	if recipeBuiltin == 0 || protocolToModality(t.GatewayProtocol) != "audio" {
+		return false
+	}
+	if requestedProtocolModality(t.GatewayProtocol) == "audio-transcriptions" {
+		return false
+	}
+	var wf map[string]any
+	if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+		_ = json.Unmarshal([]byte(trimmed), &wf)
+	}
+	if catalog.NormalizeDeclaredProtocol(workflowString(wf, "gateway_protocol")) == catalog.ProtocolAudioTranscriptions {
+		return false
+	}
+	if isManagedASRWorkflow(recipeID, true, wf) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(recipeCategory), "audio")
+}
+
+// isManagedASRWorkflow 识别由平台托管语音转写服务端承载的配方，避免被误判为语音合成。
+func isManagedASRWorkflow(recipeID string, builtin bool, wf map[string]any) bool {
+	if !builtin && workflowBool(wf, "use_custom_start_command") {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(workflowString(wf, "pipeline_kind"))) {
+	case "whisper_asr", "sensevoice_asr":
+		return true
+	}
+	sourceID := strings.TrimSpace(workflowString(wf, "source_recipe_id"))
+	for _, id := range []string{strings.TrimSpace(recipeID), sourceID} {
+		switch id {
+		case "model-whisper-large-v3-turbo", "model-funasr-sensevoice-small":
+			return true
+		}
+	}
+	if !builtin && strings.TrimSpace(workflowString(wf, "start_command")) != "" {
+		return false
+	}
+	declaredProto := catalog.NormalizeDeclaredProtocol(workflowString(wf, "gateway_protocol"))
+	eng := strings.ToLower(strings.TrimSpace(workflowString(wf, "engine")))
+	return (declaredProto == catalog.ProtocolAudioTranscriptions || declaredProto == catalog.ProtocolAudio) && eng == "transformers-audio"
+}
+
+func workflowString(wf map[string]any, key string) string {
+	if wf == nil {
+		return ""
+	}
+	v, ok := wf[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func workflowBool(wf map[string]any, key string) bool {
+	if wf == nil {
+		return false
+	}
+	switch v := wf[key].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true" || v == "1"
+	default:
+		return false
+	}
 }
 
 // InvalidateLatencyCache 清除节点平均延迟短时缓存。

@@ -13,6 +13,7 @@ export function describeEstimate(result: MatrixResponse): string {
 
 export function useVramMatrix(request: ComputedRef<MatrixRequest | null>) {
   const result = shallowRef<MatrixResponse | null>(null);
+  const updatedAt = ref(0);
   const error = ref("");
   const loading = ref(false);
   const revision = ref(0);
@@ -29,7 +30,10 @@ export function useVramMatrix(request: ComputedRef<MatrixRequest | null>) {
         const response = await apiFetch<MatrixResponse>("/api/recipes/vram-matrix", {
           method: "POST", body, signal: controller.signal
         });
-        if (!controller.signal.aborted) result.value = response;
+        if (!controller.signal.aborted) {
+          result.value = response;
+          updatedAt.value = Date.now();
+        }
       } catch (err) {
         if (!controller.signal.aborted) error.value = err instanceof Error ? err.message : "显存估算失败";
       } finally {
@@ -45,5 +49,5 @@ export function useVramMatrix(request: ComputedRef<MatrixRequest | null>) {
   function retry(): void {
     revision.value++;
   }
-  return { result, error, loading, retry };
+  return { result, updatedAt, error, loading, retry };
 }

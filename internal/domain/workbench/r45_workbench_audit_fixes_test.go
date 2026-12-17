@@ -360,9 +360,9 @@ print("OK")
 func TestR45P1WSTerminalShutdownCloseOrderTimeoutAndBgWGIsolation(t *testing.T) {
 	t.Run("停机稳定下发1001关闭码不丢失为1006", func(t *testing.T) {
 		for round := 0; round < 6; round++ {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			_, authSvc, svc, router, token := newR45TestEnv(t, core.ModeSimulation, nil)
 			srv := httptest.NewServer(router)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 
 			ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
 			if err != nil {
@@ -410,11 +410,11 @@ func TestR45P1WSTerminalShutdownCloseOrderTimeoutAndBgWGIsolation(t *testing.T) 
 		terminalCloseTimeout = 120 * time.Millisecond
 		t.Cleanup(func() { terminalCloseTimeout = origClose })
 
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
 		_, authSvc, svc, router, token := newR45TestEnv(t, core.ModeSimulation, nil)
 		srv := httptest.NewServer(router)
 		defer srv.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
 		ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
 		if err != nil {
@@ -451,9 +451,6 @@ func TestR45P1WSTerminalShutdownCloseOrderTimeoutAndBgWGIsolation(t *testing.T) 
 			terminalCloseTimeout = origClose
 		})
 
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		entered := make(chan struct{})
 		releaseHung := make(chan struct{})
 		hungExec := NodeExecutorFunc(func(_ context.Context, _ NodeTarget, _, _ string, _ time.Duration) (ExecOutput, error) {
@@ -466,6 +463,8 @@ func TestR45P1WSTerminalShutdownCloseOrderTimeoutAndBgWGIsolation(t *testing.T) 
 		_, authSvc, svc, router, token := newR45TestEnv(t, core.ModeLive, hungExec)
 		srv := httptest.NewServer(router)
 		defer srv.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
 		ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
 		if err != nil {
@@ -508,15 +507,14 @@ func TestR45P1WSTerminalShutdownCloseOrderTimeoutAndBgWGIsolation(t *testing.T) 
 // TestR45P1WSTerminalConcurrencyLimitsAndStrictOriginCheck 验证并发连接上限、单节点并发执行护栏与严格来源头白名单校验。
 func TestR45P1WSTerminalConcurrencyLimitsAndStrictOriginCheck(t *testing.T) {
 	t.Run("来源头白名单拦截跨站连接且不消耗一次性流票据", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		_, authSvc, _, router, token := newR45TestEnv(
 			t, core.ModeSimulation, nil,
 			WithAllowedWSOrigins("https://trusted-panel.example"),
 		)
 		srv := httptest.NewServer(router)
 		defer srv.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/workbench/ws/node-r45-a"
 
 		ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
@@ -562,9 +560,6 @@ func TestR45P1WSTerminalConcurrencyLimitsAndStrictOriginCheck(t *testing.T) {
 	})
 
 	t.Run("IPv6字面量同源与白名单放行且非法方括号域名拦截", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		// 1. 直接核验 parseExactOrigin：放行合法 IPv6 字面量，拦截非 IPv6 通配符与非法方括号主机名。
 		for _, tc := range []struct {
 			raw      string
@@ -624,6 +619,8 @@ func TestR45P1WSTerminalConcurrencyLimitsAndStrictOriginCheck(t *testing.T) {
 		// 3. 端到端白名单握手：验证转义模式经 coder/websocket.Accept 后放行合法 IPv6 白名单并拒绝非法含方括号域名。
 		srv := httptest.NewServer(router)
 		defer srv.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/workbench/ws/node-r45-a"
 
 		ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
@@ -672,8 +669,10 @@ func TestR45P1WSTerminalConcurrencyLimitsAndStrictOriginCheck(t *testing.T) {
 			srv6.Start()
 			defer srv6.Close()
 
+			ctx6, cancel6 := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel6()
 			ws6URL := "ws" + strings.TrimPrefix(srv6.URL, "http") + "/api/workbench/ws/node-r45-a"
-			connSame6, respSame6, dialErr6 := websocket.Dial(ctx, ws6URL, &websocket.DialOptions{
+			connSame6, respSame6, dialErr6 := websocket.Dial(ctx6, ws6URL, &websocket.DialOptions{
 				HTTPHeader: http.Header{
 					"Authorization": []string{"Bearer " + tokenSame6},
 					"Origin":        []string{srv6.URL},
@@ -687,13 +686,12 @@ func TestR45P1WSTerminalConcurrencyLimitsAndStrictOriginCheck(t *testing.T) {
 	})
 
 	t.Run("单会话与全局并发终端连接超限返429且断开后恢复", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		_, authSvc, _, router, tokenA := newR45TestEnv(
 			t, core.ModeSimulation, nil,
 			WithTerminalLimits(2, 3, 3),
 		)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		tokenB, _, _, err := authSvc.Login(ctx, "FAKE-R45-WB-ADMIN-PASS-TEST-ONLY", "127.0.0.1")
 		if err != nil {
 			t.Fatalf("登录第二会话失败: %v", err)
@@ -1057,12 +1055,11 @@ print("ALL_OK")
 
 // TestR45P1WSTerminalHelpUnlocksPrompt 验证终端内置 help 返回带完成标记的输出帧并保持会话畅通不锁死。
 func TestR45P1WSTerminalHelpUnlocksPrompt(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
 	_, authSvc, _, router, token := newR45TestEnv(t, core.ModeSimulation, nil)
 	srv := httptest.NewServer(router)
 	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
 	if err != nil {
@@ -1133,9 +1130,6 @@ func TestR45P2AllFiveFixes(t *testing.T) {
 		}
 
 		// 2. 终端切换目录后运行含 from __future__ 的 Python 脚本：外层壳切目录，历史表仅落盘原始命令与原始语言。
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
 		var capturedLang, capturedCode string
 		var mu sync.Mutex
 		execStub := NodeExecutorFunc(func(_ context.Context, _ NodeTarget, lang, code string, _ time.Duration) (ExecOutput, error) {
@@ -1154,6 +1148,8 @@ func TestR45P2AllFiveFixes(t *testing.T) {
 		_, authSvc, svc, router, token := newR45TestEnv(t, core.ModeLive, execStub)
 		srv := httptest.NewServer(router)
 		defer srv.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
 		ticket, _, _, err := authSvc.IssueStreamTicket("workbench_ws", token)
 		if err != nil {
@@ -1350,8 +1346,7 @@ print("SYMLINK_SAFE")
 	})
 
 	t.Run("P2-10_停机前置不耗票据与鉴权库故障返503及远端文件分码脱敏", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
+		ctx := t.Context()
 
 		// 1. 停机检查前置到消耗一次性票据之前：停机期返 503，票据完好未消耗。
 		_, authSvc, svc, router, token := newR45TestEnv(t, core.ModeSimulation, nil)

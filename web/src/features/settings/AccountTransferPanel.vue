@@ -9,7 +9,7 @@ import { AlertTriangle, Download, KeyRound, Upload } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias, maskEmail } from "@/shared/utils/format";
+import { maskAccountAlias, maskEmail, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
 import { currentLoginMarker, loginChangedEvent } from "@/shared/utils/pendingOAuth";
 
 type ExportOut = components["schemas"]["CredentialExportOutput"];
@@ -74,8 +74,16 @@ onScopeDispose(() => {
   discardTransfers(false);
 });
 
-function displayDetail(text: string) {
-  return ui.privacyMask ? text.replace(/账号「(.+)」/gu, (_, alias) => `账号「${maskAccountAlias(alias)}」`) : text;
+function displayDetail(text: string, extra?: { alias?: string; email?: string }) {
+  if (!ui.privacyMask) return text;
+  const targets: PrivacyMaskTarget[] = [];
+  if (extra?.alias) targets.push({ value: extra.alias, kind: "alias" });
+  if (extra?.email) targets.push({ value: extra.email, kind: "email" });
+  for (const item of importResult.value?.items ?? []) {
+    if (item.alias) targets.push({ value: item.alias, kind: "alias" });
+    if (item.email) targets.push({ value: item.email, kind: "email" });
+  }
+  return maskPrivacyText(text, true, targets);
 }
 
 async function doExport() {
@@ -230,7 +238,7 @@ const oauthLabel: Record<string, string> = {
           <Upload class="h-3.5 w-3.5" />选择迁移文件
           <input type="file" accept=".json,application/json" class="sr-only" :disabled="importing" @change="onFile" />
         </label>
-        <span v-if="importName" class="text-xs text-nexus-muted">{{ importName }}</span>
+        <span v-if="importName" class="text-xs text-nexus-muted">{{ ui.privacyMask ? "已选择迁移文件（隐私模式已隐藏文件名）" : importName }}</span>
       </div>
       <label v-if="importEncrypted" class="block space-y-1 text-xs">
         <span class="text-nexus-muted">这个文件已加密，请输入导出时设置的迁移口令</span>
@@ -246,7 +254,7 @@ const oauthLabel: Record<string, string> = {
           <div v-for="(item, index) in importResult.items" :key="index" class="flex items-start justify-between gap-2 rounded-lg border border-nexus-border px-2.5 py-1.5">
             <div class="min-w-0">
               <div class="truncate font-medium text-nexus-text">{{ maskAccountAlias(item.alias, ui.privacyMask) }} <span class="font-normal text-nexus-muted">{{ maskEmail(item.email, ui.privacyMask) }}</span></div>
-              <div class="text-[11px] text-nexus-muted">{{ displayDetail(item.message) }}</div>
+              <div class="text-[11px] text-nexus-muted">{{ displayDetail(item.message, item) }}</div>
             </div>
             <span class="shrink-0" :class="item.result === 'created' ? 'text-emerald-600' : item.result === 'failed' ? 'text-rose-600' : 'text-nexus-muted'">{{ resultLabel[item.result] || item.result }}</span>
           </div>

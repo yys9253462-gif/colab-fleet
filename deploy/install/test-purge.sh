@@ -296,4 +296,228 @@ rm -f lab/app/ip-https/auto-renew lab/conf/ip-acme/account.pem
 run purge
 verify_gone
 echo '通过：公网证书半截中断残留续期单元与 ip-acme 可被彻底卸载完整清理'
+
+# 3) S54 S53-P2-68：工作目录含 .env 或历史回滚程序 colab-nexus.bak-* 时，卸载保留数据后选 1 恢复与选 7 彻底卸载均不得死锁，且符号链接/陌生文件仍须拦截。
+fresh
+printf 'COLAB_NEXUS_EXTRA=1\n' >lab/app/.env
+printf 'old-bak-binary\n' >lab/app/colab-nexus.bak-20261217
+run remove
+verify_kept
+[[ -f lab/app/.env && -f lab/app/colab-nexus.bak-20261217 && ! -e lab/app/colab-nexus ]] ||
+  { echo 'S54 S53-P2-68 失败：普通卸载保留数据时未保留 .env 或历史回滚程序' >&2; failed=1; }
+
+# 3a) 卸载保留态（retained=1）下模拟选 1 恢复安装（fresh_install）不得因保留 .env / bak 的 $app 目录死锁。
+(
+  set -euo pipefail
+  restore_dir="$work/s54-restore"
+  mkdir -p "$restore_dir/tmp" "$restore_dir/bin"
+  cp -a "$work/lab" "$restore_dir/lab"
+  source <(sed -n '/^fresh_install() {$/,/^}$/p; /^purge_[a-z_]*() {$/,/^}$/p; /^managed() /p; /^saved() /p; /^save() /p; /^say() /p; /^die() /p' "$src")
+  app="$restore_dir/lab/app"
+  data="$restore_dir/lab/data"
+  conf="$restore_dir/lab/conf"
+  unit="$restore_dir/lab/panel.service"
+  menu_cmd="$restore_dir/lab/bin/colab-fleet"
+  retained_marker="$restore_dir/lab/data-retained"
+  retained_mode="$restore_dir/lab/data-retained-mode"
+  purge_state="$retained_marker.purging"
+  tmp="$restore_dir/tmp"
+  service=colab-nexus-v2.service
+  user=$(id -un)
+  marker='星穹算力台 VPS 安装器 1'
+  mode=live repo=yys9253462-gif/colab-fleet tag=v2.2.54 port=18765 interactive=0 retained=1
+  printf 'new-bin\n' >"$tmp/binary"
+  printf '#!/usr/bin/env bash\n' >"$tmp/install.sh"
+  mkdir -p /tmp
+  base_tools() { :; }
+  select_port() { :; }
+  fetch_binary() { :; }
+  write_unit() { printf 'unit\n' >"$unit"; }
+  wait_health() { return 0; }
+  access_hint() { :; }
+  systemctl() {
+    if [[ $1 == show && $* == *LoadState* ]]; then echo not-found; return 0; fi
+    return 0
+  }
+  stat() {
+    if [[ $1 == -c && $2 == %u ]]; then echo 0
+    elif [[ $1 == -c && $2 == %U ]]; then echo "$user"
+    else command stat "$@"; fi
+  }
+  id() {
+    if [[ $1 == -gn ]]; then echo "$user"; else return 0; fi
+  }
+  install() {
+    if [[ $* == *"/usr/local/bin"* ]]; then return 0; fi
+    if [[ $1 == -d && $2 == -m && $3 == 0700 && $4 == -o ]]; then mkdir -p "${@: -1}"; return 0; fi
+    command install "$@"
+  }
+  fresh_install >"$restore_dir/ok.log" 2>&1
+  [[ $(cat "$app/.env") == 'COLAB_NEXUS_EXTRA=1' && $(cat "$app/colab-nexus.bak-20261217") == 'old-bak-binary' && -x $app/colab-nexus ]]
+  # 反例：retained=0 或 $app 混入陌生文件 / 符号链接 .env 时必须拒绝接管。
+  rm -rf "$restore_dir/lab2"
+  cp -a "$work/lab" "$restore_dir/lab2"
+  app="$restore_dir/lab2/app" data="$restore_dir/lab2/data" conf="$restore_dir/lab2/conf"
+  unit="$restore_dir/lab2/panel.service" menu_cmd="$restore_dir/lab2/bin/colab-fleet"
+  retained_marker="$restore_dir/lab2/data-retained" purge_state="$retained_marker.purging"
+  if (retained=0; fresh_install) >"$restore_dir/bad0.log" 2>&1; then exit 1; fi
+  touch "$app/unrelated"
+  if (retained=1; fresh_install) >"$restore_dir/bad1.log" 2>&1; then exit 1; fi
+  rm -f "$app/unrelated" "$app/.env"
+  ln -s "$work/outside/keep" "$app/.env"
+  if (retained=1; fresh_install) >"$restore_dir/bad2.log" 2>&1; then exit 1; fi
+) || { echo 'S54 S53-P2-68 失败：卸载保留态选 1 恢复安装（fresh_install）被死锁或未拦截非法残留' >&2; failed=1; }
+
+# 3b) 卸载保留态下直接选 7 彻底卸载必须解除死锁并清理干净。
+if ! run purge || ! verify_gone; then
+  echo 'S54 S53-P2-68 失败：存在 .env 与 colab-nexus.bak-* 卸载保留后无法选 7 彻底卸载' >&2
+  cat output >&2 || true
+  failed=1
+fi
+
+# 3c) 已安装态下存在 .env 与 colab-nexus.bak-* 直接选 7 彻底卸载也须一次性清理干净。
+fresh
+printf 'COLAB_NEXUS_EXTRA=1\n' >lab/app/.env
+printf 'old-bak-binary\n' >lab/app/colab-nexus.bak-20261217
+if ! run purge || ! verify_gone; then
+  echo 'S54 S53-P2-68 失败：已安装态存在 .env 与 colab-nexus.bak-* 无法直接彻底卸载' >&2
+  cat output >&2 || true
+  failed=1
+fi
+
+# 3d) 符号链接 .env 与符号链接 colab-nexus.bak-* 仍必须被彻底卸载拦截，严禁误删外部目标。
+for sym_name in .env colab-nexus.bak-20261217; do
+  fresh
+  ln -s "$work/outside/keep" "lab/app/$sym_name"
+  if run purge; then
+    echo "S54 S53-P2-68 失败：彻底卸载未拦截符号链接 $sym_name" >&2
+    failed=1
+  fi
+  verify_kept
+  [[ -f outside/keep ]] || { echo "S54 S53-P2-68 失败：误删外部链接目标 $sym_name" >&2; failed=1; }
+done
+echo '通过：S54 S53-P2-68 存在 .env 与历史回滚程序时卸载保留后可恢复也可彻底卸载，并拦截链接伪造'
+
+# 4) S54 S53-P2-69：彻底卸载门禁 purge_check_tasks 同步拦截 succeeded 延迟补查收尾态及非取消态待补登记胜卡（"Owned":{），写终态后放行。
+for s69_case in succeeded-delayed-recheck failed-pending-winner succeeded-pending-winner; do
+  fresh
+  python3 -I - "$s69_case" <<'PY'
+import sqlite3, sys
+case = sys.argv[1]
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_heartbeat_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN finished_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN review_json TEXT")
+    if case == "succeeded-delayed-recheck":
+        db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,review_json) VALUES ('succeeded','2026-12-15T00:00:00Z',NULL,'{}')")
+    elif case == "failed-pending-winner":
+        db.execute("""INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,review_json) VALUES ('failed',NULL,NULL,'{"Owned":{"endpoint":"https://x"}}')""")
+    elif case == "succeeded-pending-winner":
+        db.execute("""INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,review_json) VALUES ('succeeded',NULL,NULL,'{"Owned":{"endpoint":"https://x"}}')""")
+    db.commit()
+PY
+  rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+  if (source ./functions; data=$work/lab/data; purge_check_tasks) >/dev/null 2>&1; then
+    echo "S54 S53-P2-69 失败：purge_check_tasks 漏过 $s69_case" >&2
+    failed=1
+    continue
+  fi
+  [[ ! -e lab/data/nexus_v2.db-shm ]] || { echo "S54 S53-P2-69 失败：拦截 $s69_case 后残留 -shm" >&2; failed=1; }
+  if run purge; then
+    echo "S54 S53-P2-69 失败：完整彻底卸载流程漏过 $s69_case" >&2
+    failed=1
+    continue
+  fi
+  verify_kept
+  # 写入终态 finished_at 后应当放行。
+  python3 -I - <<'PY'
+import sqlite3
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("UPDATE racer_tasks SET finished_at='2026-12-15T00:02:00Z'")
+    db.commit()
+PY
+  rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+  if ! (source ./functions; data=$work/lab/data; purge_check_tasks) >/dev/null 2>&1; then
+    echo "S54 S53-P2-69 失败：$s69_case 写入终态后仍被误拦截" >&2
+    failed=1
+  fi
+done
+echo '通过：S54 S53-P2-69 彻底卸载门禁拦截 succeeded 延迟补查与非取消态待补登记胜卡，写终态后放行'
+
+# 5) S55-P1-41（X2-01 / M27-02）：彻底卸载门禁 purge_check_tasks 跨全模式用 json.loads 拦截无心跳未闭合 Claims、非空 ManualEndpoint 及畸形 review_json，全闭合与写终态放行。
+for s55_case in cancelled-open-claim succeeded-open-claim cancelled-manual-ep succeeded-manual-ep sim-open-claim malformed-review; do
+  fresh
+  python3 -I - "$s55_case" <<'PY'
+import sqlite3, sys
+case = sys.argv[1]
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN mode TEXT DEFAULT 'live'")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_heartbeat_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN finished_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN review_json TEXT")
+    cases = {
+        "cancelled-open-claim": ("cancelled", "live", '{"Accounts":{"acc-1":{"Claims":[{"Kind":"cli","Name":"s-1","Resolved":false}]}}}'),
+        "succeeded-open-claim": ("succeeded", "live", '{"Accounts":{"acc-1":{"Claims":[{"Kind":"cli","Name":"s-2"}]}}}'),
+        "cancelled-manual-ep": ("cancelled", "live", '{"Accounts":{"acc-1":{"ManualEndpoint":"m-s-manual-1"}}}'),
+        "succeeded-manual-ep": ("succeeded", "live", '{"Accounts":{"acc-1":{"ManualEndpoint":"m-s-manual-2"}}}'),
+        "sim-open-claim": ("cancelled", "simulation", '{"Accounts":{"acc-2":{"Claims":[{"Kind":"legacy","NotebookHash":"abc"}]}}}'),
+        "malformed-review": ("cancelled", "live", '{broken-json'),
+    }
+    st, md, raw = cases[case]
+    db.execute(
+        "INSERT INTO racer_tasks(status,mode,owner_heartbeat_at,finished_at,review_json) VALUES (?,?,NULL,NULL,?)",
+        (st, md, raw),
+    )
+    db.commit()
+PY
+  rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+  if (source ./functions; data=$work/lab/data; purge_check_tasks) >/dev/null 2>&1; then
+    echo "S55 X2-01/M27-02 失败：purge_check_tasks 漏过无心跳留置场景 $s55_case" >&2
+    failed=1
+    continue
+  fi
+  [[ ! -e lab/data/nexus_v2.db-shm ]] || { echo "S55 X2-01/M27-02 失败：拦截 $s55_case 后残留 -shm" >&2; failed=1; }
+  if run purge; then
+    echo "S55 X2-01/M27-02 失败：完整彻底卸载流程漏过 $s55_case" >&2
+    failed=1
+    continue
+  fi
+  verify_kept
+  # 写入终态 finished_at 后应当放行。
+  python3 -I - <<'PY'
+import sqlite3
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("UPDATE racer_tasks SET finished_at='2026-12-17T00:05:00Z'")
+    db.commit()
+PY
+  rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+  if ! (source ./functions; data=$work/lab/data; purge_check_tasks) >/dev/null 2>&1; then
+    echo "S55 X2-01/M27-02 失败：$s55_case 写入终态后仍被误拦截" >&2
+    failed=1
+  fi
+done
+# 正例防假阳性：Claims 全部 Resolved=true 且无 ManualEndpoint / Owned 时放行彻底卸载检查。
+fresh
+python3 -I - <<'PY'
+import sqlite3
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN mode TEXT DEFAULT 'live'")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_heartbeat_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN finished_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN review_json TEXT")
+    db.execute(
+        """INSERT INTO racer_tasks(status,mode,owner_heartbeat_at,finished_at,review_json)
+           VALUES ('cancelled','live',NULL,NULL,'{"Accounts":{"acc-1":{"Claims":[{"Kind":"cli","Name":"s-done","Resolved":true}]}}}')"""
+    )
+    db.commit()
+PY
+rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+if ! (source ./functions; data=$work/lab/data; purge_check_tasks) >/dev/null 2>&1; then
+  echo 'S55 X2-01/M27-02 失败：全部已闭合 Claims 触发了 purge_check_tasks 假阳性拦截' >&2
+  failed=1
+fi
+echo '通过：S55 X2-01/M27-02 彻底卸载门禁跨全模式精确解析 review_json，拦截无心跳未闭合留置且无全闭合假阳性'
 ((failed == 0))

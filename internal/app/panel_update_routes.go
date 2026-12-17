@@ -174,16 +174,33 @@ func (a *Application) panelUpdateStatus() PanelUpdateStatus {
 	return out
 }
 
+// crossModeHandedOffRecheckSQL 匹配另一运行模式已交权、无心跳且不含待登记胜卡的留置补查任务（REV1-01）。
+// 仅依赖既有表列与 racer.PendingWinnerSQL，不耦合其他分支新增 SQL 常量，兼容 SQLite 与 PostgreSQL。
+const crossModeHandedOffRecheckSQL = `COALESCE(NULLIF(TRIM(mode),''),'live')<>? AND status IN ('cancelled','succeeded') AND COALESCE(owner_id,'')='' AND COALESCE(owner_heartbeat_at,'')='' AND NOT (` + racer.PendingWinnerSQL + `)`
+
 func panelUpdateTasksIdle(ctx context.Context, store *db.Store) error {
+	return panelUpdateTasksIdleInMode(ctx, store, "")
+}
+
+func panelUpdateTasksIdleInMode(ctx context.Context, store *db.Store, fallbackMode core.RuntimeMode) error {
+	return panelUpdateTasksIdleWithUnsettled(ctx, store, fallbackMode, racer.UnsettledTaskSQL)
+}
+
+func panelUpdateTasksIdleWithUnsettled(ctx context.Context, store *db.Store, fallbackMode core.RuntimeMode, unsettledSQL string) error {
 	if store == nil {
 		return errors.New("无法核对抢卡、训练与模型部署任务，请稍后重试")
 	}
+	activeMode, err := core.ReadRuntimeMode(ctx, store.Reader(), fallbackMode)
+	if err != nil {
+		return errors.New("无法核对抢卡、训练与模型部署任务，请稍后重试")
+	}
 	var busy bool
-	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+racer.UnsettledTaskSQL+`
- AND (status='cancelled' OR max_attempts<>0 OR zero_cu_t4<>0 OR finished_at IS NOT NULL))
+	err = store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+unsettledSQL+`
+ AND (status IN ('cancelled','succeeded') OR max_attempts<>0 OR zero_cu_t4<>0 OR finished_at IS NOT NULL)
+ AND NOT (`+crossModeHandedOffRecheckSQL+`))
  OR (`+racer.PendingWinnerSQL+`))
  OR EXISTS(SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving'))
- OR EXISTS(SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring'))`).Scan(&busy)
+ OR EXISTS(SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring'))`, string(activeMode)).Scan(&busy)
 	if err != nil {
 		return errors.New("无法核对抢卡、训练与模型部署任务，请稍后重试")
 	}
@@ -263,7 +280,7 @@ func (a *Application) requestPanelInstall(ctx context.Context, tag string) (Pane
 	if out.Latest == nil || out.Latest.Tag != tag || out.Comparison != "available" {
 		return empty, huma.Error409Conflict("可用版本已变化，请重新查看发行说明")
 	}
-	if err := panelUpdateTasksIdle(ctx, a.Store); err != nil {
+	if err := panelUpdateTasksIdleInMode(ctx, a.Store, a.Settings.Mode); err != nil {
 		return empty, huma.Error409Conflict(err.Error())
 	}
 	if a.shuttingDown.Load() {

@@ -11,10 +11,7 @@ func TestR33RuntimeOffline(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("涉及 Linux 软链和目录权限")
 	}
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("需 Python 3")
-	}
+	python := requirePythonForTest(t)
 	cmd := exec.Command(python, "-I", "-B", "testdata/r33_runtime.py", "-v")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%s %v", out, err)

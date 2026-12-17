@@ -46,6 +46,7 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 	}
 	alreadyConfirmedStopped := state == "stopped" && verified
 	absent := alreadyConfirmedStopped
+	var checkStarted time.Time
 	if mode == string(core.ModeSimulation) {
 		absent = state == "stopped"
 	} else if !absent {
@@ -56,6 +57,8 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		if !ok || endpoint == "" {
 			return ReconcileNodeResult{}, fmt.Errorf("%w：无法核实账号或实例，记录已保留，请先同步账号", ErrNodeStateConflict)
 		}
+		// 冻结云端核对发起前时刻，避免核对在途期间复用同端点产生的新未定位告警被本次滞后核对误关。
+		checkStarted = s.nowUTC()
 		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
 		absent, err = checker.ConfirmRuntimeAbsent(checkCtx, account, endpoint)
@@ -89,7 +92,7 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		}
 		if retainFor72h {
 			// 等待官方清单时可能刚完成一次心跳、换绑或重新纳管，晚到的结论不能覆盖更新的在线证据。
-			var name, gpuType string
+			var name, gpuType, stoppedAtISO string
 			var cuPerHour float64
 			err = tx.QueryRowContext(ctx, `UPDATE pool_nodes
 				SET status = 'stopped',
@@ -112,8 +115,8 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 				WHERE id=? AND mode=? AND source_type='colab'
 				  AND COALESCE(account_id,'')=? AND TRIM(COALESCE(colab_endpoint,''))=?
 				  AND status=? AND verified_stopped=? AND created_at=? AND colab_presence_revision=?
-				RETURNING name, gpu_type, cu_per_hour`,
-				nowISO, nowISO, id, mode, account, endpoint, state, verifiedInt, created, revision).Scan(&name, &gpuType, &cuPerHour)
+				RETURNING name, gpu_type, cu_per_hour, COALESCE(NULLIF(stopped_at, ''), updated_at)`,
+				nowISO, nowISO, id, mode, account, endpoint, state, verifiedInt, created, revision).Scan(&name, &gpuType, &cuPerHour, &stoppedAtISO)
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("%w：核对期间显卡状态已变化，请刷新后重试", ErrNodeStateConflict)
 			}
@@ -137,9 +140,19 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 				if err := RecalculateAccountBurnRateInTx(ctx, tx, account, mode, nowISO); err != nil {
 					return err
 				}
+				if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, account); err != nil {
+					return err
+				}
 			}
-			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, account, endpoint, "单卡核对确认该端点已停机，自动关闭提示", now); err != nil {
+			noticeCutoff := checkStarted
+			if noticeCutoff.IsZero() {
+				noticeCutoff = now
+			}
+			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, account, endpoint, "单卡核对确认该端点已停机，自动关闭提示", noticeCutoff); err != nil {
 				return err
+			}
+			if strings.TrimSpace(stoppedAtISO) == "" {
+				stoppedAtISO = nowISO
 			}
 			if err := writeAuditInTx(ctx, tx, actor, "pool.node_reconciled", id, "ok",
 				fmt.Sprintf("核对确认云端节点「%s」已消失，已转入 72 小时停机护账窗（补记 %.4f CU，级联下线部署 %d 个）",
@@ -150,6 +163,11 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 					"already_synced_cu":    plan.AlreadySyncedCU,
 					"dedup_skipped":        plan.DedupSkipped,
 					"cascaded_deployments": cascaded,
+					"account_id":           account,
+					"colab_endpoint":       endpoint,
+					"mode":                 mode,
+					"stopped_at":           stoppedAtISO,
+					"verified_stopped":     true,
 				}, nowISO); err != nil {
 				return err
 			}
@@ -157,25 +175,39 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		}
 
 		// 演练模式停机卡或已处于 72 小时已确认停机态的记录：直接物理清理。
-		var name string
+		var name, delStoppedAt string
 		err = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes WHERE id=? AND mode=? AND source_type='colab'
 			AND COALESCE(account_id,'')=? AND TRIM(COALESCE(colab_endpoint,''))=?
-			AND status=? AND verified_stopped=? AND created_at=? AND colab_presence_revision=? RETURNING name`,
-			id, mode, account, endpoint, state, verifiedInt, created, revision).Scan(&name)
+			AND status=? AND verified_stopped=? AND created_at=? AND colab_presence_revision=?
+			RETURNING name, COALESCE(NULLIF(stopped_at, ''), updated_at)`,
+			id, mode, account, endpoint, state, verifiedInt, created, revision).Scan(&name, &delStoppedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w：核对期间显卡状态已变化，请刷新后重试", ErrNodeStateConflict)
 		}
 		if err != nil {
 			return err
 		}
-		if err := recordNodeRemovalInTx(ctx, tx, actor, id, name, source, nowISO); err != nil {
+		delMeta := map[string]any{
+			"mode":             mode,
+			"verified_stopped": verified,
+			"stopped_at":       strings.TrimSpace(delStoppedAt),
+		}
+		if account != "" {
+			delMeta["account_id"] = account
+		}
+		if endpoint != "" {
+			delMeta["colab_endpoint"] = endpoint
+		}
+		if err := recordNodeRemovalWithMetaInTx(ctx, tx, actor, id, name, source, delMeta, nowISO); err != nil {
 			return err
 		}
-		if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, account, endpoint, "单卡核对确认该端点已停机，自动关闭提示", now); err != nil {
-			return err
-		}
+		// 历史已确认停机留痕或演练停机卡物理清理未访问云端，绝不在此调用 ResolveWinnerNoticesForEndpoint，
+		// 避免用未核对云端的当前时刻误关 72 小时内同端点复用产生的新未定位胜卡告警。
 		if mode == string(core.ModeLive) && account != "" {
 			if err := RecalculateAccountBurnRateInTx(ctx, tx, account, mode, nowISO); err != nil {
+				return err
+			}
+			if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, account); err != nil {
 				return err
 			}
 		}

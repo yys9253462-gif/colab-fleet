@@ -52,33 +52,49 @@ const finishedCount = computed(
 );
 const unconfirmedTasks = computed(() => new Set(
   props.tasks
-    .filter((task) => task.progress?.hasUnconfirmedRelease ?? unresolvedReleaseUnconfirmed(task).length > 0)
+    .filter((task) =>
+      (task.progress?.hasUnconfirmedRelease ?? unresolvedReleaseUnconfirmed(task).length > 0) ||
+      (!isActiveRacerTask(task) && unresolvedWarnings(task).some((entry) => entry.type === "review_alert"))
+    )
     .map((task) => task.id)
 ));
 
 // 兼容历史任务。列表通常只有末尾 12 条（首条 60 条），其中一条旧告警不能代表整个任务。
 function unresolvedWarnings(task: RacerTaskOut) {
   const logs = task.logs ?? [];
+  const isLater = (a: Partial<components["schemas"]["RacerLogEntry"]>, aIdx: number, b: Partial<components["schemas"]["RacerLogEntry"]>, bIdx: number) => {
+    if (a.event_source && b.event_source && a.event_source === b.event_source && a.seq && b.seq) return a.seq > b.seq;
+    if (!a.event_source && !b.event_source && a.seq && b.seq) return a.seq > b.seq;
+    const aMs = Date.parse(a.last_timestamp || a.timestamp || "");
+    const bMs = Date.parse(b.last_timestamp || b.timestamp || "");
+    if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return aMs > bMs;
+    return aIdx > bIdx;
+  };
   const resumed = logs
     .map((entry, index) => ({ entry, index }))
     .filter(({ entry }) => entry.type === "account_resumed" && entry.account_id);
-  return logs.filter((entry, index) => {
+  const clearedAll = logs
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => entry.type === "task_cancelled" && /已自动核对全部待核对回执，没有新增计费/.test(entry.message || ""));
+  const pending = logs.filter((entry, index) => {
     if (entry.type !== "release_unconfirmed") return false;
+    if (clearedAll.some(({ entry: c, index: cIdx }) => isLater(c, cIdx, entry, index))) return false;
     if (!entry.account_id) return true;
-    return !resumed.some(({ entry: r, index: rIdx }) => {
-      if (r.account_id !== entry.account_id) return false;
-      if (r.event_source && entry.event_source && r.event_source === entry.event_source && r.seq && entry.seq) {
-        return r.seq > entry.seq;
-      }
-      if (!r.event_source && !entry.event_source && r.seq && entry.seq) {
-        return r.seq > entry.seq;
-      }
-      const rMs = Date.parse(r.last_timestamp || r.timestamp || "");
-      const eMs = Date.parse(entry.last_timestamp || entry.timestamp || "");
-      if (Number.isFinite(rMs) && Number.isFinite(eMs) && rMs !== eMs) return rMs > eMs;
-      return rIdx > index;
-    });
+    return !resumed.some(({ entry: r, index: rIdx }) => r.account_id === entry.account_id && isLater(r, rIdx, entry, index));
   });
+  if (pending.length > 0) return pending;
+  const reviewAlerts = logs.filter((entry, index) => {
+    if (entry.type !== "review_alert") return false;
+    if (!entry.account_id) return true;
+    return !resumed.some(({ entry: r, index: rIdx }) => r.account_id === entry.account_id && isLater(r, rIdx, entry, index));
+  });
+  if (reviewAlerts.length > 0) return reviewAlerts;
+  return logs.filter(
+    (entry, index) =>
+      (entry.type === "task_cancelled" || entry.type === "task_failed") &&
+      /仍有\s*\d+\s*个账号.*未能确认|回执自动核对未能确认/.test(entry.message || "") &&
+      !clearedAll.some(({ entry: c, index: cIdx }) => isLater(c, cIdx, entry, index))
+  );
 }
 function mayHaveEarlierWarnings(task: RacerTaskOut) {
   const logs = task.logs ?? [];
@@ -86,6 +102,9 @@ function mayHaveEarlierWarnings(task: RacerTaskOut) {
 }
 function receiptNotice(task: RacerTaskOut): string {
   const warnings = unresolvedWarnings(task);
+  if (warnings.length && warnings.every(entry => entry.type === "review_alert")) {
+    return warnings[0].message?.trim() || "重启补查发现仍有未定位的云端创建请求，可能仍在计费。请前往显卡池核对并扫描游离卡。";
+  }
   if (!mayHaveEarlierWarnings(task) && warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("代理连接中断"))) {
     return "代理中断，未确认是否开卡。请先同步账号并扫描游离卡，确认没有新增计费后再重试。";
   }
@@ -139,11 +158,11 @@ function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; 
   if (isWonTask(task)) {
     return { label: "抢卡胜出", tone: "success", pulse: false, barClass: "bg-emerald-500" };
   }
-  if (st === "stopped" || st === "cancelled") {
-    return { label: "已停止", tone: "neutral", pulse: false, barClass: "bg-nexus-muted/60" };
-  }
   if (unconfirmedTasks.value.has(task.id)) {
     return { label: "待核对云端实例", tone: "warning", pulse: false, barClass: "bg-amber-500" };
+  }
+  if (st === "stopped" || st === "cancelled") {
+    return { label: "已停止", tone: "neutral", pulse: false, barClass: "bg-nexus-muted/60" };
   }
   return { label: "未中签", tone: "danger", pulse: false, barClass: "bg-rose-500/80" };
 }
@@ -245,12 +264,15 @@ function taskRounds(task: RacerTaskOut): number {
           </span>
         </div>
 
-        <div v-if="task.progress?.reason || task.progress?.isolated.length" class="recheck-notice" role="status">
+        <div v-if="task.progress?.reason || task.progress?.isolated.length || task.progress?.rechecking?.length" class="recheck-notice" role="status">
           <TriangleAlert aria-hidden="true" />
           <div class="min-w-0">
             <p v-if="task.progress.reason">{{ maskTaskText(task.progress.reason) }}</p>
-            <p v-for="(reason, i) in task.progress.isolated" :key="i">
+            <p v-for="(reason, i) in task.progress.isolated" :key="`iso-${i}`">
               等待核对 · {{ maskTaskText(reason) }}
+            </p>
+            <p v-for="(reason, i) in task.progress.rechecking" :key="`chk-${i}`">
+              后台复查中 · {{ maskTaskText(reason) }}
             </p>
           </div>
         </div>
@@ -264,7 +286,7 @@ function taskRounds(task: RacerTaskOut): number {
         <div v-if="unconfirmedTasks.has(task.id)" class="recheck-notice" @click.stop>
           <TriangleAlert aria-hidden="true" />
           <div>
-            <p>{{ receiptNotice(task) }}</p>
+            <p>{{ maskTaskText(receiptNotice(task)) }}</p>
             <RouterLink :to="recheckTarget(task)">前往显卡池核对 <ArrowUpRight aria-hidden="true" /></RouterLink>
           </div>
         </div>

@@ -66,6 +66,8 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 	}
 
 	verifiedStopped := true
+	// 在发起云端释放外联之前冻结未定位胜卡告警核销截止时刻，避免释卡耗时期间同端点复用新产生的告警被滞后 now 误关。
+	releaseStarted := s.nowUTC()
 	if node.SourceType == "colab" {
 		relReq := ReleaseRuntimeRequest{
 			NodeID:             node.ID,
@@ -125,7 +127,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		}
 		const stopGuard = ` AND created_at=? AND (? OR (TRIM(COALESCE(lock_holder,''))='' AND NOT EXISTS(
  SELECT 1 FROM training_jobs WHERE node_id=pool_nodes.id AND status IN ('preparing','training','saving') AND finished_at='')))`
-		var liveName, liveGPUType string
+		var liveName, liveGPUType, stoppedAtISO string
 		var liveCUPerHour float64
 		var changed int64
 		scanErr := tx.QueryRowContext(ctx,
@@ -142,9 +144,9 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			     gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 			     updated_at = ?
 			 WHERE id = ? AND mode = ? AND status <> 'stopped'`+stopGuard+`
-			 RETURNING name, gpu_type, cu_per_hour`,
+			 RETURNING name, gpu_type, cu_per_hour, COALESCE(NULLIF(stopped_at, ''), updated_at)`,
 			nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode, node.CreatedAt, req.Force,
-		).Scan(&liveName, &liveGPUType, &liveCUPerHour)
+		).Scan(&liveName, &liveGPUType, &liveCUPerHour, &stoppedAtISO)
 		if scanErr == nil {
 			changed = 1
 		} else if !errors.Is(scanErr, sql.ErrNoRows) {
@@ -162,20 +164,19 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 				return ErrNodeStateConflict
 			}
 			if verifiedStopped {
-				upgrade, err := tx.ExecContext(ctx, `UPDATE pool_nodes
+				upErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
 					SET verified_stopped = 1,
 					    stopped_at = COALESCE(NULLIF(stopped_at, ''), ?),
 					    lock_holder = NULL, locked_at = NULL,
 					    proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 					    gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 					    updated_at = ?
-					WHERE id = ? AND mode = ? AND status = 'stopped' AND verified_stopped = 0`+stopGuard, nowISO, nowISO, node.ID, activeMode, node.CreatedAt, req.Force)
-				if err != nil {
-					return err
-				}
-				confirmed, err = upgrade.RowsAffected()
-				if err != nil {
-					return err
+					WHERE id = ? AND mode = ? AND status = 'stopped' AND verified_stopped = 0`+stopGuard+`
+					RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at)`, nowISO, nowISO, node.ID, activeMode, node.CreatedAt, req.Force).Scan(&stoppedAtISO)
+				if upErr == nil {
+					confirmed = 1
+				} else if !errors.Is(upErr, sql.ErrNoRows) {
+					return upErr
 				}
 			}
 			if confirmed == 0 {
@@ -218,8 +219,13 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			}
 		}
 
+		if (changed == 1 || confirmed == 1) && node.Mode == string(core.ModeLive) && node.SourceType == "colab" && strings.TrimSpace(derefStr(node.AccountID)) != "" {
+			if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, derefStr(node.AccountID)); err != nil {
+				return err
+			}
+		}
 		if verifiedStopped && (changed == 1 || confirmed == 1) && node.SourceType == "colab" {
-			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, node.Mode, derefStr(node.AccountID), derefStr(node.ColabEndpoint), "显卡池已确认该端点停机，自动关闭提示", now); err != nil {
+			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, node.Mode, derefStr(node.AccountID), derefStr(node.ColabEndpoint), "显卡池已确认该端点停机，自动关闭提示", releaseStarted); err != nil {
 				return err
 			}
 		}
@@ -232,16 +238,29 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		if changed == 0 && confirmed == 1 {
 			auditDetail = fmt.Sprintf("完成未核实停机节点「%s」的云端停费二次复核确认（无重复结算）", node.Name)
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.node_stopped", node.ID, "ok",
-			auditDetail,
-			map[string]any{
-				"settled_cu":           plan.SettledCU,
-				"already_synced_cu":    plan.AlreadySyncedCU,
-				"dedup_skipped":        plan.DedupSkipped,
-				"verified_stopped":     verifiedStopped,
-				"recheck_upgrade":      changed == 0 && confirmed == 1,
-				"cascaded_deployments": cascaded,
-			}, nowISO)
+		if strings.TrimSpace(stoppedAtISO) == "" {
+			stoppedAtISO = nowISO
+		}
+		auditMeta := map[string]any{
+			"settled_cu":           plan.SettledCU,
+			"already_synced_cu":    plan.AlreadySyncedCU,
+			"dedup_skipped":        plan.DedupSkipped,
+			"verified_stopped":     verifiedStopped,
+			"recheck_upgrade":      changed == 0 && confirmed == 1,
+			"cascaded_deployments": cascaded,
+			"mode":                 node.Mode,
+			"stopped_at":           stoppedAtISO,
+		}
+		if accID := strings.TrimSpace(derefStr(node.AccountID)); accID != "" {
+			auditMeta["account_id"] = accID
+		}
+		if ep := strings.TrimSpace(derefStr(node.ColabEndpoint)); ep != "" {
+			auditMeta["colab_endpoint"] = ep
+		}
+		if err := writeAuditInTx(ctx, tx, actor, "pool.node_stopped", node.ID, "ok",
+			auditDetail, auditMeta, nowISO); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -558,13 +577,17 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		var remotes []RemoteAssignment
 		var info *colab.CCUInfo
 		var scanErr error
-		// 与账号同步一致：云端请求前冻结本轮可核实的未定位胜卡提示，完整清单返回后关闭已不在清单里的端点。
-		notices, noticeErr := WinnerNoticesForSync(ctx, s.store.Reader(), acc.id, acc.email, s.nowUTC())
-		if noticeErr != nil {
+		// 冻结云端读取开始前时刻：精确纳秒时刻用于本轮未定位告警冻结与核销截止，
+		// 截断到秒的 scanStarted 与 stopped_at 精度对齐并偏保守，入库时据此拒绝期间已确认停机的端点。
+		scanObservedAt := s.nowUTC()
+		// 与账号同步一致：云端请求前一次性冻结本账号可核实的未定位胜卡提示（同时按端点索引供写事务 O(1) 命中，消除 N+1 查库）。
+		noticeSnap, noticeErr := loadWinnerNoticesForScan(ctx, s.store.Reader(), acc.id, acc.email, scanObservedAt)
+		noticeSnapLoaded := noticeErr == nil
+		notices := noticeSnap.forMissing
+		if !noticeSnapLoaded {
 			notices = nil
 		}
-		// 记录云端读取开始时刻（截到秒，与 stopped_at 精度一致并偏保守），入库时据此拒绝期间已确认停机的端点。
-		scanStarted := s.nowUTC().Truncate(time.Second)
+		scanStarted := scanObservedAt.Truncate(time.Second)
 		if scanner, ok := s.operator.(inventoryScanner); ok {
 			remotes, info, scanErr = scanner.ScanRemoteInventory(ctx, acc.id)
 		} else {
@@ -591,40 +614,74 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」复核邮箱归属失败：%s", acc.alias, SanitizeLogError(checkErr.Error(), 120)))
 			continue
 		}
-		if scanErr == nil && len(notices) > 0 {
-			visible := endpointSet(remotes)
-			if err := db.RunWithRetry(ctx, 3, func() error {
-				tx, err := s.store.SQL.BeginTx(ctx, nil)
+		visible := endpointSet(remotes)
+		// 先对谷歌侧已消失的本地旧卡执行二次复核并标停，避免旧卡在随后的库存观测中被计入 known 抵消未定位计数。
+		vanishOut := s.markVanishedCloudNodesForScan(ctx, acc.id, activeMode, candidates, visible, &vanishedScanSnapshot{
+			remotes:    remotes,
+			info:       info,
+			scanErr:    scanErr,
+			observedAt: scanObservedAt,
+		}, actor, &acc.revision)
+		if vanishOut.err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」未完成离线复核，请同步账号后重试", acc.alias))
+		}
+		// 若离线二次复核已取得更新的官方用量与清单，优先采用最新快照记录库存观测；
+		// 若无最新二次快照但离线复核出错或已反证发现首轮漏列的在线端点，跳过以陈旧首轮快照覆写已有观测。
+		obsInfo := info
+		obsRemotes := remotes
+		if vanishOut.hasSecondInventory {
+			obsInfo = vanishOut.secondInfo
+			obsRemotes = vanishOut.secondRemotes
+		} else if vanishOut.err != nil || vanishOut.discoveredOnline {
+			obsInfo = nil
+		}
+		if obsInfo != nil {
+			// markVanishedCloudNodes 存在外联窗口，写库存观测前再复核账号仍活跃且邮箱未换绑。
+			var obsStatus, obsEmail string
+			obsCheckErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, email FROM accounts WHERE id = ?`, acc.id).Scan(&obsStatus, &obsEmail)
+			if obsCheckErr == nil && obsStatus == "active" && strings.EqualFold(strings.TrimSpace(obsEmail), strings.TrimSpace(acc.email)) {
+				listed := make([]string, 0, len(obsRemotes))
+				for _, rem := range obsRemotes {
+					listed = append(listed, rem.ColabEndpoint)
+				}
+				warning, err := RecordInventoryCheck(ctx, s.store, s.bus, acc.id, acc.revision, false, obsInfo, listed, s.nowUTC())
 				if err != nil {
-					return err
+					res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」计费复核结果保存失败", acc.alias))
+				} else if warning != "" {
+					res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」%s", acc.alias, warning))
 				}
-				defer tx.Rollback()
-				if err := CloseMissingWinnerNotices(ctx, tx, acc.id, acc.email, notices, visible, s.nowUTC()); err != nil {
-					return err
-				}
-				return tx.Commit()
-			}); err != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」未定位胜卡提示核对结果保存失败", acc.alias))
 			}
 		}
-		if info != nil {
-			listed := make([]string, 0, len(remotes))
-			for _, rem := range remotes {
-				listed = append(listed, rem.ColabEndpoint)
+		// 仅当首轮扫描无错、离线二次复核无错且未发现首轮漏列的在线端点时，才允许按缺失清单自动关闭未定位胜卡告警。
+		if scanErr == nil && vanishOut.err == nil && !vanishOut.discoveredOnline && len(notices) > 0 {
+			var closable []UnlocatedWinner
+			if info != nil && !info.BalanceUnavailable {
+				// 有官方用量背书时：必须严格校验实例数与燃速完整一致，绝不凭残缺清单误关真实计费告警。
+				if isCompleteRemoteInventory(remotes, visible, info) {
+					closable = notices
+				}
+			} else if checker, ok := s.operator.(runtimeAbsenceChecker); ok {
+				// 无可用官方用量背书（例如公开 v1beta 接口）时：逐端点经 ConfirmRuntimeAbsent 核实缺失后再关闭。
+				closable = confirmMissingWinnerNotices(ctx, checker, acc.id, notices, visible)
 			}
-			warning, err := RecordInventoryCheck(ctx, s.store, s.bus, acc.id, acc.revision, false, info, listed, s.nowUTC())
-			if err != nil {
-				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」计费复核结果保存失败", acc.alias))
-			} else if warning != "" {
-				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」%s", acc.alias, warning))
+			if len(closable) > 0 {
+				if err := db.RunWithRetry(ctx, 3, func() error {
+					tx, err := s.store.SQL.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
+					defer tx.Rollback()
+					if err := CloseMissingWinnerNotices(ctx, tx, acc.id, acc.email, closable, visible, s.nowUTC()); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}); err != nil {
+					res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」未定位胜卡提示核对结果保存失败", acc.alias))
+				}
 			}
 		}
 		if len(remotes) == 0 {
 			successfulChecks++
-		}
-		// 谷歌侧已不存在的卡（被收回或已在别处停掉）：二次复核后标记停止，随后统一自动删除记录。
-		if err := s.markVanishedCloudNodes(ctx, acc.id, activeMode, candidates, endpointSet(remotes), actor); err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」未完成离线复核，请同步账号后重试", acc.alias))
 		}
 		for _, rem := range remotes {
 			ep := strings.TrimSpace(rem.ColabEndpoint)
@@ -737,7 +794,13 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 							return err
 						}
 					}
-					if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", itemNow); err != nil {
+					if noticeSnapLoaded {
+						if hits := noticeSnap.byEndpoint[ep]; len(hits) > 0 {
+							if err := resolveFrozenWinnerNoticesInTx(ctx, tx, acc.id, hits, "游离扫描确认该端点已在显卡池登记，自动关闭提示", scanObservedAt); err != nil {
+								return err
+							}
+						}
+					} else if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", scanObservedAt); err != nil {
 						return err
 					}
 					_ = writeAuditInTx(ctx, tx, actor, "pool.node_revived", registeredID, "ok",
@@ -768,8 +831,27 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						}
 					}
 					if before.status != "stopped" {
-						if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", itemNow); err != nil {
-							return err
+						hits := noticeSnap.byEndpoint[ep]
+						if !noticeSnapLoaded || len(hits) > 0 {
+							// 慢扫描在途期间本地节点可能已被并发删除或停机：写事务内必须实时复查库中仍存在活跃云卡，
+							// 且以云端读取前冻结的 scanObservedAt 为截止时刻，绝不凭陈旧内存或滞后 itemNow 误关告警。
+							var stillActive bool
+							if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+								SELECT 1 FROM pool_nodes
+								WHERE account_id = ? AND TRIM(colab_endpoint) = ? AND mode = ?
+								  AND source_type = 'colab' AND status IN ('running', 'warm', 'orphan')
+							)`, acc.id, ep, activeMode).Scan(&stillActive); err != nil {
+								return err
+							}
+							if stillActive {
+								if noticeSnapLoaded {
+									if err := resolveFrozenWinnerNoticesInTx(ctx, tx, acc.id, hits, "游离扫描确认该端点已在显卡池登记，自动关闭提示", scanObservedAt); err != nil {
+										return err
+									}
+								} else if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", scanObservedAt); err != nil {
+									return err
+								}
+							}
 						}
 					}
 					return tx.Commit()
@@ -810,7 +892,13 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				if count == 0 && upgradedID == "" {
 					return tx.Commit()
 				}
-				if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描已将该端点纳管入显卡池，自动关闭提示", itemNow); err != nil {
+				if noticeSnapLoaded {
+					if hits := noticeSnap.byEndpoint[ep]; len(hits) > 0 {
+						if err := resolveFrozenWinnerNoticesInTx(ctx, tx, acc.id, hits, "游离扫描已将该端点纳管入显卡池，自动关闭提示", scanObservedAt); err != nil {
+							return err
+						}
+					}
+				} else if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描已将该端点纳管入显卡池，自动关闭提示", scanObservedAt); err != nil {
 					return err
 				}
 				if activeMode == string(core.ModeLive) {
@@ -912,6 +1000,32 @@ func RecordRuntimeStart(ctx context.Context, tx *sql.Tx, account, mode, endpoint
 		}
 	}
 	return nil
+}
+
+// confirmMissingWinnerNotices 在无可用官方用量背书时逐端点复核不在清单里的未定位告警，
+// 按端点去重调用 ConfirmRuntimeAbsent，仅放行明确确认已不在云端的告警。
+func confirmMissingWinnerNotices(ctx context.Context, checker runtimeAbsenceChecker, accountID string, notices []UnlocatedWinner, visible map[string]bool) []UnlocatedWinner {
+	checked := make(map[string]bool, len(notices))
+	absent := make(map[string]bool, len(notices))
+	var confirmed []UnlocatedWinner
+	for _, n := range notices {
+		ep := strings.TrimSpace(n.Endpoint)
+		if !isRealCloudEndpoint(ep) || visible[ep] {
+			continue
+		}
+		if !checked[ep] {
+			if ctx.Err() != nil {
+				break
+			}
+			gone, err := checker.ConfirmRuntimeAbsent(ctx, accountID, ep)
+			checked[ep] = true
+			absent[ep] = err == nil && gone
+		}
+		if absent[ep] {
+			confirmed = append(confirmed, n)
+		}
+	}
+	return confirmed
 }
 
 func nullStrPtr(ns sql.NullString) *string {

@@ -185,7 +185,7 @@ func TestR43WinnerMergePreservesSettingsAndStopped(t *testing.T) {
 			if _, err := e.store.SQL.Exec(insertOccupiedGPU, "live"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET colab_endpoint='ep',status=?,keep_alive_enabled=0, keep_alive_interval_seconds=600, last_keep_alive_at='original' WHERE id='held-gpu'", status); err != nil {
+			if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET colab_endpoint='ep',status=?,keep_alive_enabled=0, keep_alive_manual=0, keep_alive_interval_seconds=600, last_keep_alive_at='original' WHERE id='held-gpu'", status); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := e.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at,max_attempts,owner_id) VALUES('task','test','cancelled','live','2026-01-01',0,?)", e.svc.eventSource); err != nil {

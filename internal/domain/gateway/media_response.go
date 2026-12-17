@@ -182,10 +182,15 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		if isJSON {
 			var res struct {
 				Text            *string
+				Duration        *float64
 				Segments, Words []json.RawMessage
 				Error           json.RawMessage
 			}
 			if json.Unmarshal(raw, &res) != nil || hasResponseError(res.Error) || res.Text == nil && res.Segments == nil && res.Words == nil {
+				return bad
+			}
+			// verbose_json 必须包含 text 与至少一项结构化时间戳元数据（segments/words/duration），拒绝上游静默降级为纯 {"text":"..."}。
+			if format == "verbose_json" && (res.Text == nil || (res.Segments == nil && res.Words == nil && res.Duration == nil)) {
 				return bad
 			}
 		} else {

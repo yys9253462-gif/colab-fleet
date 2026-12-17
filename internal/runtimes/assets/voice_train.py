@@ -132,8 +132,9 @@ def train_qwen(job, args, rows, free):
 
 
 def cmd_train(job, args):
+    if train_cancelled(job):
+        fail("该训练任务已取消")
     import torch
-
     model = args.get("model") or "voxcpm2"
     if model not in REPOS:
         fail("不支持的训练模型")
@@ -256,13 +257,11 @@ def place(src, dst):
     if os.name == "posix":
         os.chmod(dst, 0o600)
 
-
 def ensure_lora_base():
     """确保音色缓存根目录存在且逐级非符号链接、属主合法与 0700 权限（兼容单测覆写 LORA_CACHE）。"""
     if LORA_CACHE == _DEFAULT_LORA_CACHE:
         return resolve_lora_cache(create=True)
-    base = Path(LORA_CACHE)
-    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    base, my_uid = Path(LORA_CACHE), (os.getuid() if hasattr(os, "getuid") else None)
     if base.is_symlink():
         raise RuntimeError(f"音色缓存目录存在非法符号链接: {base}")
     base.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -272,10 +271,8 @@ def ensure_lora_base():
         os.chmod(base, 0o700)
     return base
 
-
 def save_sample(response, out):
     import tempfile
-
     with tempfile.TemporaryDirectory(dir=out) as scratch:
         pending = Path(scratch) / "sample.wav"
         with pending.open("wb") as dst:
@@ -285,8 +282,7 @@ def save_sample(response, out):
                 if remaining < 0:
                     raise ValueError("试听超过 8 MiB")
                 dst.write(chunk)
-        length = response.headers.get("Content-Length")
-        size = pending.stat().st_size
+        length, size = response.headers.get("Content-Length"), pending.stat().st_size
         if length is not None and size != int(length):
             raise ValueError("试听响应长度与声明不符")
         with pending.open("rb") as src:
@@ -300,7 +296,6 @@ def save_sample(response, out):
         if declared != 0xffffffff and declared + 8 > size:
             raise ValueError("试听 WAV 未传输完整")
         pending.replace(out / "sample.wav")
-
 
 def drive_folder_name(raw):
     name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str(raw))[:80].strip()
@@ -407,20 +402,7 @@ def stop_training(job):
             ticket = {"group": pid, "members": members, "boot": Path("/proc/sys/kernel/random/boot_id").read_text()}
             write_stop_ticket(job, ticket)
     if ticket:
-        for sig, delay in ((signal.SIGTERM, 1), (signal.SIGKILL, 0.1)):
-            members = stop_members(ticket)
-            if not members:
-                break
-            signal_members(ticket["group"], members, sig)
-            for _ in range(20):
-                members = stop_members(ticket)
-                if not members:
-                    break
-                if members != ticket["members"]:
-                    ticket["members"] = members
-                    write_stop_ticket(job, ticket)
-                time.sleep(delay)
-        if stop_members(ticket):
+        if not stop_ticket_group(ticket, lambda t: write_stop_ticket(job, t), term_delay=0.15, term_rounds=80):
             fail("显卡上的训练进程仍在运行，请稍后重试")
         write_stop_ticket(job, {})
     if proc_alive(job):
@@ -452,14 +434,26 @@ def cmd_cancel(job, args):
     if args and args.get("stage"):
         stop_stage(job, args["stage"], args.get("token", ""))
         emit({"ok": True, "stopped": True}); return
-    stop_training(job)
-    marker, exit_file = job / "stop_requested", job / "exit_code"
-    completed = exit_file.is_file() and exit_file.read_text().strip() == "0"
-    emit({"ok": True, "stopped": marker.is_file() and not completed})
+    while True:
+        stop_training(job)
+        with train_lock(job):
+            if proc_alive(job):
+                continue
+            marker, exit_file, meta_file = job / "stop_requested", job / "exit_code", job / "train_meta.json"
+            code = exit_file.read_text().strip() if exit_file.is_file() else ""
+            completed = code == "0"
+            if not marker.is_file() and not code and not meta_file.is_file():
+                (job / ".train.cancel").touch()
+                write_stop_ticket(job, {})
+                emit({"ok": True, "stopped": True, "already_idle": True, "idle": True, "state": "idle"}); return
+            if marker.is_file() and not completed:
+                if (job / ".train.cancel").exists() and not code and not meta_file.is_file():
+                    emit({"ok": True, "stopped": True, "already_idle": True, "idle": True, "state": "idle"}); return
+                emit({"ok": True, "stopped": True}); return
+            emit({"ok": True, "stopped": False, "state": "done" if completed else "failed"}); return
 
 def cmd_cleanup(job, args):
     stop_training(job); shutil.rmtree(job); emit({"ok": True})
-
 
 def main():
     if len(sys.argv) < 3:
@@ -470,12 +464,10 @@ def main():
     try:
         args = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
         if cmd == "cancel" and args and args.get("verify_idle"):
-            emit({"ok": True, "idle": legacy_prep_idle(job)})
-            return
+            emit({"ok": True, "idle": legacy_prep_idle(job)}); return
         job.mkdir(parents=True, exist_ok=True)
         if cmd == "stage":
-            run_stage(job, args["stage"], args["token"], sys.argv[4])
-            return
+            run_stage(job, args["stage"], args["token"], sys.argv[4]); return
         fn = {"prep": cmd_prep, "train": cmd_train, "status": cmd_status, "export": cmd_export,
               "cancel": cmd_cancel, "cleanup": cmd_cleanup}.get(cmd)
         if fn is None:
@@ -485,7 +477,6 @@ def main():
         raise
     except Exception as e:
         fail(f"{type(e).__name__}: {str(e)[:400]}")
-
 
 if __name__ == "__main__":
     main()

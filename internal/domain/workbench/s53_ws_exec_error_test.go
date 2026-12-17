@@ -12,12 +12,12 @@ import (
 
 // P1-35：交互终端执行器超时时下发 error 帧，而不是伪造退出码的 output 帧。
 func TestS53WSTerminalExecTimeoutSendsErrorFrame(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	exec := NodeExecutorFunc(func(context.Context, NodeTarget, string, string, time.Duration) (ExecOutput, error) {
 		return ExecOutput{}, context.DeadlineExceeded
 	})
 	srv, _ := newV27WSTerminalFixture(t, exec, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	conn := dialV27WS(t, ctx, srv)
 	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"sleep 99"}`)); err != nil {
 		t.Fatal(err)

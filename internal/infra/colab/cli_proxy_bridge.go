@@ -13,9 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -46,7 +48,8 @@ type cliProxyBridge struct {
 	closed         bool
 	lastDialErr    error
 	lastBlockedErr error
-	conns          map[net.Conn]struct{}
+	clientConns    map[net.Conn]struct{}
+	upstreamConns  map[net.Conn]*atomic.Bool
 	wg             sync.WaitGroup
 }
 
@@ -89,7 +92,8 @@ func startCLIProxyBridge(dial DialContextFunc, opts ...cliProxyBridgeOptions) (*
 		dial:            dial,
 		allowTestTarget: opt.allowTestTarget,
 		connSem:         make(chan struct{}, maxConns),
-		conns:           make(map[net.Conn]struct{}),
+		clientConns:     make(map[net.Conn]struct{}),
+		upstreamConns:   make(map[net.Conn]*atomic.Bool),
 	}
 
 	b.wg.Add(1)
@@ -131,6 +135,19 @@ func (b *cliProxyBridge) recordDialError(err error) {
 	}
 }
 
+// recordUpstreamWriteError 供双向转发写协程在 bridge.Close() 正在 wg.Wait() 收尾期间保留真实上游写错（如懒握手失败），
+// 防止对端先 EOF 令 CLI 迅速退出触发 bridge.Close() 提前置 b.closed=true 而吞弃真实写错。
+func (b *cliProxyBridge) recordUpstreamWriteError(err error) {
+	if err == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lastDialErr == nil {
+		b.lastDialErr = err
+	}
+}
+
 func (b *cliProxyBridge) recordBlockedError(err error) {
 	if err == nil {
 		return
@@ -152,7 +169,8 @@ func (b *cliProxyBridge) isClosed() bool {
 	return closed
 }
 
-// Close 立即停止监听并关闭所有活跃隧道连接。
+// Close 停止监听并先关闭客户端连接，短暂等待写协程自然收尾（保留真实懒握手错）后，
+// 再标记 closedByBridge 并强制关闭仍残留的上游连接，杜绝关桥自身触发的上游写错污染 LastDialError。
 func (b *cliProxyBridge) Close() error {
 	b.mu.Lock()
 	if b.closed {
@@ -161,33 +179,78 @@ func (b *cliProxyBridge) Close() error {
 	}
 	b.closed = true
 	b.cancel()
-	active := make([]net.Conn, 0, len(b.conns))
-	for c := range b.conns {
-		active = append(active, c)
+	clients := make([]net.Conn, 0, len(b.clientConns))
+	for c := range b.clientConns {
+		clients = append(clients, c)
 	}
 	b.mu.Unlock()
 
 	err := b.listener.Close()
-	for _, c := range active {
+	for _, c := range clients {
 		_ = c.Close()
 	}
-	b.wg.Wait()
+
+	waitDone := make(chan struct{})
+	go func() {
+		b.wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		return err
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	type trackedUpstream struct {
+		conn           net.Conn
+		closedByBridge *atomic.Bool
+	}
+	b.mu.Lock()
+	upstreams := make([]trackedUpstream, 0, len(b.upstreamConns))
+	for u, flag := range b.upstreamConns {
+		upstreams = append(upstreams, trackedUpstream{conn: u, closedByBridge: flag})
+	}
+	b.mu.Unlock()
+
+	for _, item := range upstreams {
+		if item.closedByBridge != nil {
+			item.closedByBridge.Store(true)
+		}
+		_ = item.conn.Close()
+	}
+	<-waitDone
 	return err
 }
 
-func (b *cliProxyBridge) trackConn(c net.Conn) bool {
+func (b *cliProxyBridge) trackClientConn(c net.Conn) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return false
 	}
-	b.conns[c] = struct{}{}
+	b.clientConns[c] = struct{}{}
 	return true
 }
 
-func (b *cliProxyBridge) untrackConn(c net.Conn) {
+func (b *cliProxyBridge) untrackClientConn(c net.Conn) {
 	b.mu.Lock()
-	delete(b.conns, c)
+	delete(b.clientConns, c)
+	b.mu.Unlock()
+}
+
+func (b *cliProxyBridge) trackUpstreamConn(c net.Conn, closedByBridge *atomic.Bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.upstreamConns[c] = closedByBridge
+	return true
+}
+
+func (b *cliProxyBridge) untrackUpstreamConn(c net.Conn) {
+	b.mu.Lock()
+	delete(b.upstreamConns, c)
 	b.mu.Unlock()
 }
 
@@ -205,7 +268,7 @@ func (b *cliProxyBridge) acceptLoop() {
 			_ = conn.Close()
 			continue
 		}
-		if !b.trackConn(conn) {
+		if !b.trackClientConn(conn) {
 			<-b.connSem
 			_ = conn.Close()
 			return
@@ -214,7 +277,7 @@ func (b *cliProxyBridge) acceptLoop() {
 		go func(c net.Conn) {
 			defer func() { <-b.connSem }()
 			defer b.wg.Done()
-			defer b.untrackConn(c)
+			defer b.untrackClientConn(c)
 			defer c.Close()
 			b.handleClient(c)
 		}(conn)
@@ -315,17 +378,18 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 			return
 		}
-		if !b.trackConn(upstream) {
+		var upstreamClosedByBridge atomic.Bool
+		if !b.trackUpstreamConn(upstream, &upstreamClosedByBridge) {
 			_ = upstream.Close()
 			return
 		}
-		defer b.untrackConn(upstream)
+		defer b.untrackUpstreamConn(upstream)
 		defer upstream.Close()
 
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		b.pipeBiDirectional(client, upstream, reader)
+		b.pipeBiDirectionalGuarded(client, upstream, reader, &upstreamClosedByBridge)
 		return
 	}
 
@@ -369,7 +433,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 				b.recordDialError(dErr)
 				return nil, dErr
 			}
-			if !b.trackConn(c) {
+			if !b.trackUpstreamConn(c, nil) {
 				_ = c.Close()
 				return nil, net.ErrClosed
 			}
@@ -397,7 +461,7 @@ type bridgeHTTPConn struct {
 }
 
 func (c *bridgeHTTPConn) Close() error {
-	c.bridge.untrackConn(c.Conn)
+	c.bridge.untrackUpstreamConn(c.Conn)
 	return c.Conn.Close()
 }
 
@@ -429,17 +493,66 @@ func (w *writeErrorRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// pipeBiDirectional 在本地 CLI 与上游代理隧道之间双向透传，并在懒握手（EarlyConn）首包失败或上游异常中断时记录真实错因，
-// 同时严格忽略对端正常关闭（如客户端 ReadTimeout 主动关闭或被强杀）触发的读重置与收尾超时错误，杜绝误记为代理故障。
-func (b *cliProxyBridge) pipeBiDirectional(client, upstream net.Conn, bufferedClient *bufio.Reader) {
-	done := make(chan struct{}, 2)
-	var peerClosing atomic.Bool
+// isPeerResetOrPipeErr 识别跨平台（Linux/Windows）半关闭或正常收尾阶段由对端触发的连接重置或管道破裂错误。
+func isPeerResetOrPipeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "forcibly closed by the remote host")
+}
 
-	recordIfUpstreamBroken := func(err error) {
-		if err == nil || peerClosing.Load() || b.isClosed() {
+// pipeBiDirectional 在本地 CLI 与上游代理隧道之间双向透传，并在懒握手（EarlyConn）首包失败或上游异常中断时记录真实错因。
+func (b *cliProxyBridge) pipeBiDirectional(client, upstream net.Conn, bufferedClient *bufio.Reader) {
+	b.pipeBiDirectionalGuarded(client, upstream, bufferedClient, nil)
+}
+
+func (b *cliProxyBridge) pipeBiDirectionalGuarded(client, upstream net.Conn, bufferedClient *bufio.Reader, upstreamClosedByBridge *atomic.Bool) {
+	const (
+		pipeWriteDone = 1
+		pipeReadDone  = 2
+	)
+	done := make(chan int, 2)
+	var readDeadlineArmed atomic.Bool
+	var clientReadDone atomic.Bool
+	var downstreamForwarded atomic.Bool
+	var upstreamReadEOF atomic.Bool
+
+	recordIfUpstreamBroken := func(err error, fromWrite bool) {
+		if err == nil {
 			return
 		}
-		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		if fromWrite && upstreamClosedByBridge != nil && upstreamClosedByBridge.Load() {
+			return
+		}
+		if !fromWrite && b.isClosed() {
+			return
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, os.ErrClosed) || errors.Is(err, context.Canceled) {
+			return
+		}
+		// 单向精细状态守卫：客户端先正常结束写端（CloseWrite）后对端不支持半关闭回 RST，
+		// 或上游已正常回包并 EOF 后客户端收尾写（如 TLS close_notify）遇 EPIPE/ECONNRESET，均不记为代理故障。
+		if !fromWrite && clientReadDone.Load() && isPeerResetOrPipeErr(err) {
+			return
+		}
+		if fromWrite && upstreamReadEOF.Load() && downstreamForwarded.Load() && isPeerResetOrPipeErr(err) {
+			return
+		}
+		// 仅对读协程（!fromWrite）豁免由写侧先结束施加的 200ms 读收尾超时；上游写超时绝不因读收尾死线被丢弃。
+		if !fromWrite && readDeadlineArmed.Load() {
+			var ne net.Error
+			if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+				return
+			}
+		}
+		if fromWrite {
+			b.recordUpstreamWriteError(err)
 			return
 		}
 		b.recordDialError(err)
@@ -448,30 +561,39 @@ func (b *cliProxyBridge) pipeBiDirectional(client, upstream net.Conn, bufferedCl
 	go func() {
 		rec := &writeErrorRecorder{dst: upstreamDeliveryConn{Conn: upstream, forwarded: &b.forwardedUpstream}}
 		_, _ = io.Copy(rec, bufferedClient)
+		if rec.writeErr == nil {
+			clientReadDone.Store(true)
+		}
 		// 仅记录真实上游写错误（含 sing-box 懒握手失败），本地客户端读 RST 绝不误记为代理故障。
-		recordIfUpstreamBroken(rec.writeErr)
-		peerClosing.Store(true)
+		recordIfUpstreamBroken(rec.writeErr, true)
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
-		done <- struct{}{}
+		done <- pipeWriteDone
 	}()
 	go func() {
-		rec := &writeErrorRecorder{dst: client}
+		rec := &writeErrorRecorder{dst: upstreamDeliveryConn{Conn: client, forwarded: &downstreamForwarded}}
 		_, copyErr := io.Copy(rec, upstream)
 		// 仅当写客户端无错而读上游真实报错时才记为上游故障（排除客户端先断开导致的写客户端错）。
 		if rec.writeErr == nil {
-			recordIfUpstreamBroken(copyErr)
+			if copyErr == nil {
+				upstreamReadEOF.Store(true)
+			}
+			recordIfUpstreamBroken(copyErr, false)
 		}
-		peerClosing.Store(true)
 		if cw, ok := client.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
-		done <- struct{}{}
+		done <- pipeReadDone
 	}()
-	<-done
-	peerClosing.Store(true)
-	_ = client.SetDeadline(time.Now().Add(200 * time.Millisecond))
-	_ = upstream.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	if <-done == pipeWriteDone {
+		// 写协程先结束：仅对 upstream 施加 200ms 读收尾死线并置 readDeadlineArmed，豁免读侧收尾超时。
+		readDeadlineArmed.Store(true)
+		_ = client.SetDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = upstream.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	} else {
+		// 读协程先结束：仅对 client 设读截止防写协程挂死，绝不对未转发字节的 upstream 强施 200ms 写死线砍断慢懒握手。
+		_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	}
 	<-done
 }

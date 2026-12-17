@@ -107,6 +107,8 @@ func runAppCLIFixture(args []string) int {
 		}
 		modeBytes, _ := os.ReadFile(filepath.Join(dir, "fixture-new-mode"))
 		switch strings.TrimSpace(string(modeBytes)) {
+		case "s54-p111-win-and-503", "s54-p111-ratelimit-and-503", "s54-p111-ratelimit-and-dead-proxy":
+			return runS54P111CLINewFixture(dir, strings.TrimSpace(string(modeBytes)), args[4], args[6])
 		case "review-uncertain-peer":
 			if err := os.WriteFile(filepath.Join(dir, "entered-"+args[4]), nil, 0600); err != nil {
 				return 2

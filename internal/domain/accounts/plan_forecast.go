@@ -40,7 +40,9 @@ func grantPlan(n float64) string {
 }
 
 func (c *entitlementCache) observeBalance(info *colab.CCUInfo, now time.Time) {
-	now = now.UTC().Truncate(time.Second)
+	now = now.UTC()
+	nowSec := now.Truncate(time.Second)
+	nowSecISO := formatISOUTC(nowSec)
 	prev, ok := parseISOUTC(c.LastBalanceAt)
 	amount := info.CurrentBalance
 	if amount < 0 || math.IsNaN(amount) || math.IsInf(amount, 0) || ok && now.Before(prev) {
@@ -49,12 +51,13 @@ func (c *entitlementCache) observeBalance(info *colab.CCUInfo, now time.Time) {
 	cost := c.pending
 	c.pending = grantInterval{}
 	last, rate, count := c.LastReportedBalance, c.LastRate, c.LastCount
-	c.LastReportedBalance, c.LastBalanceAt = &amount, formatISOUTC(now)
+	c.LastReportedBalance, c.LastBalanceAt = &amount, formatSampleUTC(now)
 	c.LastRate, c.LastCount = info.ConsumptionRateHourly, info.AssignmentsCount
-	if ok && now.Equal(prev) && ((last != nil && amount != *last) || last == nil && c.ConflictAt == c.LastBalanceAt) {
+	sameSecond := ok && nowSec.Equal(prev.UTC().Truncate(time.Second))
+	if sameSecond && ((last != nil && amount != *last) || last == nil && sameSecondStamp(c.ConflictAt, nowSec)) {
 		c.LastReportedBalance = nil
-		c.ConflictAt = c.LastBalanceAt
-		if len(c.RecentGrants) > 0 && c.RecentGrants[0].ObservedAt == c.ConflictAt {
+		c.ConflictAt = nowSecISO
+		if len(c.RecentGrants) > 0 && sameSecondStamp(c.RecentGrants[0].ObservedAt, nowSec) {
 			c.RecentGrants = c.RecentGrants[1:]
 		}
 		return
@@ -67,11 +70,11 @@ func (c *entitlementCache) observeBalance(info *colab.CCUInfo, now time.Time) {
 		return
 	}
 	elapsed := now.Sub(prev)
-	if elapsed <= 0 || elapsed > maxGrantWindow || cost.uncertain {
-		c.ConflictAt = c.LastBalanceAt
+	if sameSecond || elapsed <= 0 || elapsed > maxGrantWindow || cost.uncertain {
+		c.ConflictAt = nowSecISO
 		return
 	}
-	e := PlanEvidence{ObservedAt: c.LastBalanceAt, NetCU: net, UsageCU: round4(cost.paid)}
+	e := PlanEvidence{ObservedAt: nowSecISO, NetCU: net, UsageCU: round4(cost.paid)}
 	e.EstimatedCU = round4(net + e.UsageCU)
 	// 官方余额显示到分。只有命中固定面额才记录。没有独立实扣时，短窗内用前后
 	// 相同的非零实例数和官方总费率估算，绝不叠加账本和费率两种口径。
@@ -85,7 +88,7 @@ func (c *entitlementCache) observeBalance(info *colab.CCUInfo, now time.Time) {
 		}
 	}
 	if grantPlan(e.EstimatedCU) == "" {
-		c.ConflictAt = c.LastBalanceAt
+		c.ConflictAt = nowSecISO
 		return
 	}
 	c.recordGrant(e)
@@ -112,19 +115,24 @@ func nextGrantMonth(latest time.Time, anchor int) time.Time {
 }
 
 func (c entitlementCache) projectPlan(v *AccountEntitlements, now time.Time) {
-	v.PlanConfidence, v.PlanStatus = "unknown", "insufficient"
-	v.PlanReason = "还没有观察到可识别的到账。首次余额、累计获得量和手动批次不代表月度权益。"
-	if c.VerifyOwner {
-		v.PlanReason = "授权身份待核对，未沿用旧账号记录。"
-		return
-	}
-	events := c.RecentGrants
-	v.PlanEvidence = slices.Clone(events[:min(len(events), 3)])
 	manual := v.GoogleAISource == "manual"
 	if manual {
 		v.PlanStatus, v.PlanConfidence = "manual", "manual"
 		v.PlanReason = "套餐由你手动标注。没有匹配的月度记录时，暂不预测到账。"
+	} else {
+		v.PlanConfidence, v.PlanStatus = "unknown", "insufficient"
+		v.PlanReason = "还没有观察到可识别的到账。首次余额、累计获得量和手动批次不代表月度权益。"
 	}
+	if c.VerifyOwner {
+		if manual {
+			v.PlanReason = "套餐由你手动标注。授权身份待核对，暂不结合旧账号记录预测下次到账。"
+		} else {
+			v.PlanReason = "授权身份待核对，未沿用旧账号记录。"
+		}
+		return
+	}
+	events := c.RecentGrants
+	v.PlanEvidence = slices.Clone(events[:min(len(events), 3)])
 	conflict, _ := parseISOUTC(c.ConflictAt)
 	var at time.Time
 	var plan string

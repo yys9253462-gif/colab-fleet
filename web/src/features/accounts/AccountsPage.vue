@@ -13,7 +13,15 @@ import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu, maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
-import { clearPendingOAuth, hasPendingCLI, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
+import {
+  clearPendingOAuth,
+  hasPendingCLI,
+  loginChangedEvent,
+  pendingCLIDraftKey,
+  pendingCLIReauthorizeAccountId,
+  readPendingOAuth,
+  type OAuthStep
+} from "@/shared/utils/pendingOAuth";
 import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { isAccountCooling } from "../racer/racerAccounts";
@@ -117,6 +125,9 @@ function closeForLoginChange(): void {
   resumedStep.value = null;
   oauthOpen.value = false;
   oauthAccount.value = null;
+  cliAccountOpen.value = false;
+  cliReauthorizeAccount.value = null;
+  handledCLIDraftKey = null;
 }
 
 function maskAccountMessage(text: string | null | undefined, acc?: Partial<AccountOut> | null): string {
@@ -152,14 +163,48 @@ function handleReauthorize(acc: AccountOut): void {
   openOAuth(acc);
 }
 
+// 记录本页已自动恢复或手动关闭过的原生命令行草稿指纹，防止账号列表周期刷新反复把已关弹窗强行弹回。
+let handledCLIDraftKey: string | null = null;
+
+function currentPendingCLIDraftKey(): string | null {
+  const key = pendingCLIDraftKey?.();
+  if (key) return key;
+  if (hasPendingCLI()) return "__legacy_pending_cli__";
+  const reauthId = pendingCLIReauthorizeAccountId?.();
+  return reauthId ? `reauth:${reauthId}` : null;
+}
+
 watch(cliAccountOpen, (open) => {
-  if (!open) cliReauthorizeAccount.value = null;
+  if (!open) {
+    const key = currentPendingCLIDraftKey();
+    if (key) handledCLIDraftKey = key;
+    cliReauthorizeAccount.value = null;
+  }
 });
 
 watch(accountsQuery.data, restoreOAuth);
-watch(() => accountsQuery.data.value?.mode, (mode) => {
-  if (mode === "live" && !pendingRestore && !oauthOpen.value && hasPendingCLI()) {
+watch([() => accountsQuery.data.value?.mode, () => accountsQuery.data.value?.items ?? []], ([mode, list]) => {
+  const draftKey = currentPendingCLIDraftKey();
+  if (!draftKey) {
+    handledCLIDraftKey = null;
+    return;
+  }
+  if (mode !== "live" || pendingRestore || oauthOpen.value || cliAccountOpen.value || handledCLIDraftKey === draftKey) {
+    return;
+  }
+  if (hasPendingCLI()) {
+    handledCLIDraftKey = draftKey;
+    cliReauthorizeAccount.value = null;
     cliAccountOpen.value = true;
+    return;
+  }
+  const reauthId = pendingCLIReauthorizeAccountId?.();
+  if (reauthId) {
+    const target = list.find((acc) => acc.id === reauthId && acc.cli_managed && !acc.cli_web_oauth);
+    if (target) {
+      handledCLIDraftKey = draftKey;
+      openCLIModal(target);
+    }
   }
 }, { immediate: true });
 onMounted(() => {

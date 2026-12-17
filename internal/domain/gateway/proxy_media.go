@@ -297,7 +297,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		var cloneVoice *resolvedVoice
 		var vErr error
 		controls := catalog.BuiltinAudioControls(t.ModelName)
-		// 仅内置音频部署联查本地「我的音色」库，非内置自定义模型直接透传原生音色名，防止重名误封杀 422。
+		// 仅内置及平台托管语音合成（tts-server）部署联查本地「我的音色」库，自定义启动命令或非内置家族模型直接透传原生音色名，防止重名误封杀 422。
 		if t.builtinAudio {
 			// 支持自由描述且不支持克隆的内置模型，曲风不应作为本地音色名查询。
 			if controls.SupportsCustomVoice() || !controls.AcceptsVoice(effVoice) {
@@ -330,12 +330,19 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		delete(checkPayload, "lora_id")
 		delete(checkPayload, "reference_audio_b64")
 		delete(checkPayload, "reference_text")
+		// 显式空字符串 response_format 视作未指定：在注入热调前删键，既不阻断热调默认格式注入，
+		// 也避免保留空串键透传内置引擎触发 422（非空纯空白串仍保留由 validateSpeechTarget 报错拦截）。
+		if rawFmt, ok := checkPayload["response_format"].(string); ok && rawFmt == "" {
+			delete(checkPayload, "response_format")
+		}
 		// 先应用部署级调优覆写（确保 OverrideClient=true 对音色、格式、语速、步数与种子在校验前生效）。
 		ApplyTuningToAudioPayload(checkPayload, compatibleAudioTuning(t))
 		// 统一对字符串类型的 response_format 去首尾空白并转小写，确保转发上游与响应校验口径完全一致。
 		if rawFmt, ok := checkPayload["response_format"].(string); ok {
 			if normFmt := strings.ToLower(strings.TrimSpace(rawFmt)); normFmt != "" {
 				checkPayload["response_format"] = normFmt
+			} else if rawFmt == "" {
+				delete(checkPayload, "response_format")
 			}
 		}
 		if cloneVoice != nil {

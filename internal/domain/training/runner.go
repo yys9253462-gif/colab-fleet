@@ -212,6 +212,11 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 	if !in.SaveServer && !in.SaveDrive {
 		return Job{}, fmt.Errorf("%w: 请至少选择一个保存位置", ErrInvalid)
 	}
+	if in.SaveServer && s.voices != nil {
+		if _, err := s.voices.ValidateVoiceName(ctx, j.Name); err != nil {
+			return Job{}, fmt.Errorf("%w: %s", ErrInvalid, strings.TrimPrefix(err.Error(), "请求参数无效: "))
+		}
+	}
 	if in.SaveDrive {
 		st := s.DriveState(ctx, j.NodeID)
 		if !st.Mounted {
@@ -255,33 +260,46 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		return Job{}, err
 	}
 	now := at.Format(time.RFC3339Nano)
+	lease := s.newLease()
+	ctx, cancelLaunch := context.WithCancel(lease.bind(ctx))
+	var leaseLost atomic.Bool
+	onLeaseLost := func() {
+		leaseLost.Store(true)
+		cancelLaunch()
+	}
 	s.mu.Lock()
 	if s.launching[id] || s.isShuttingDown() {
 		s.mu.Unlock()
+		cancelLaunch()
 		return Job{}, ErrConflict
 	}
 	s.bg.Add(1)
 	defer s.bg.Done()
 	s.launching[id] = true
+	s.launchStops[id] = watchStop{token: lease.token, cancel: onLeaseLost}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.launching, id); s.mu.Unlock() }()
-	lease := s.newLease()
-	ctx = lease.bind(ctx)
-	err = s.reserveNode(ctx, j.NodeID, spec, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
+	defer func() {
+		cancelLaunch()
+		s.mu.Lock()
+		delete(s.launching, id)
+		if s.launchStops[id].token == lease.token {
+			delete(s.launchStops, id)
+		}
+		s.mu.Unlock()
+	}()
+	checkVoiceName := ""
+	if in.SaveServer {
+		checkVoiceName = j.Name
+	}
+	err = s.reserveNodeWithVoiceCheck(ctx, j.NodeID, spec, id, checkVoiceName, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
 		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', owner_id = ?, owner_token = ?, owner_heartbeat_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
 		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, lease.owner, lease.token, now, now, id, StatusReview)
 	if err != nil {
 		return Job{}, err
 	}
-	ctx, cancelLaunch := context.WithCancel(ctx)
-	defer cancelLaunch()
 	stopShutdown := context.AfterFunc(s.baseCtx, cancelLaunch)
 	defer stopShutdown()
-	var leaseLost atomic.Bool
-	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusTraining}, func() {
-		leaseLost.Store(true)
-		cancelLaunch()
-	})
+	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusTraining}, onLeaseLost)
 	defer stopHB()
 	upCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	err = s.nodes.UploadToNode(upCtx, j.NodeID, remoteJobDir(id)+"/train_manifest.jsonl", bytes.NewReader(manifest.Bytes()))
@@ -381,13 +399,17 @@ type watchStop struct {
 	cancel context.CancelFunc
 }
 
-// interruptWatch 取消该任务当前的本地监控协程。只应在任务已按租约落为终态后调用。
+// interruptWatch 取消该任务当前的本地启动或监控协程。只应在任务已按租约落为终态后调用。
 func (s *Service) interruptWatch(id string) {
 	s.mu.Lock()
-	stop := s.watchStops[id]
+	watchCancel := s.watchStops[id].cancel
+	launchCancel := s.launchStops[id].cancel
 	s.mu.Unlock()
-	if stop.cancel != nil {
-		stop.cancel()
+	if watchCancel != nil {
+		watchCancel()
+	}
+	if launchCancel != nil {
+		launchCancel()
 	}
 }
 
@@ -397,6 +419,10 @@ const lostTransportThreshold = 9
 // lostTransportMessage 失联待核时写入任务说明，前端按原训练中状态显示并保留停止入口。
 const lostTransportMessage = "失联待核：连续 3 分钟连不上显卡，尚未确认远端训练已停止，显卡继续保留给本任务。" +
 	"恢复连接后会自动继续；也可点停止训练，或在显卡池确认停机后自动释放。"
+
+// pendingLaunchIdleMessage 启动回执丢失转交监控后、远端回报空闲且尚在 15 分钟等待期内时写入，
+// 既替代过期的「正在启动训练」或失联待核提示，也让多控制面集群模式可安全放行取消，且不刷新 updated_at 基准。
+const pendingLaunchIdleMessage = "已恢复连接，显卡暂未启动训练；可点停止训练，或等待超时后自动退回草稿。"
 
 // monitorBackoff 失联后逐步拉长巡检间隔，最长为常规间隔的 15 倍。
 func monitorBackoff(failures int) time.Duration {
@@ -411,7 +437,11 @@ func (s *Service) monitor(parent context.Context, id string, lease ownerLease) {
 	defer monCancel()
 	stopHB := s.runOwnerHeartbeat(monCtx, id, []string{StatusTraining, StatusSaving}, monCancel)
 	defer stopHB()
+	keepLease := false
 	defer func() {
+		if keepLease {
+			return
+		}
 		// 监控异常退出时也主动释放，供下一次巡检续传。
 		s.releaseOwnerLease(monCtx, id, []string{StatusTraining, StatusSaving})
 	}()
@@ -427,7 +457,7 @@ func (s *Service) monitor(parent context.Context, id string, lease ownerLease) {
 		}
 		switch j.Status {
 		case StatusSaving:
-			s.save(monCtx, j)
+			keepLease = s.save(monCtx, j)
 			return
 		case StatusTraining:
 		default:
@@ -447,7 +477,7 @@ func (s *Service) monitor(parent context.Context, id string, lease ownerLease) {
 			if stateErr == nil && (missing || verifiedStopped) {
 				failure = "连不上显卡，且节点已确认停机或已删除，训练中断：" + core.RedactSecrets(err.Error())
 			} else if failures >= lostTransportThreshold && j.Message != lostTransportMessage {
-				writeErr = s.updateTraining(monCtx, id, "message = ?", lostTransportMessage)
+				writeErr = s.updateTrainingKeepUpdatedAt(monCtx, id, "message = ?", lostTransportMessage)
 			}
 		} else {
 			failures = 0
@@ -493,6 +523,9 @@ func (s *Service) monitor(parent context.Context, id string, lease ownerLease) {
 					reservedAt, ok := core.ParseUTCTimestamp(j.UpdatedAt)
 					now, clockErr := s.sharedNow(monCtx)
 					if clockErr != nil || (ok && now.Sub(reservedAt) < launchTimeout) {
+						if j.Message != pendingLaunchIdleMessage {
+							writeErr = s.updateTrainingKeepUpdatedAt(monCtx, id, "message = ?", pendingLaunchIdleMessage)
+						}
 						break
 					}
 					writeErr = s.finishPendingLaunch(monCtx, id, StatusReview, "显卡未启动训练，可以重试", "")

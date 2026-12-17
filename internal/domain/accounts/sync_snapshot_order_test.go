@@ -206,8 +206,9 @@ func TestFirstAccountSyncReportsPersistenceFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal("合成授权应保存账号")
 	}
-	if out.Account.LastError == nil || !strings.Contains(*out.Account.LastError, "模拟节点快照保存失败") || !strings.Contains(out.Message, "重试") {
-		t.Error("首次同步的数据库错误未在账号卡反馈，或没有提示重试")
+	if out.Account.LastError == nil || strings.TrimSpace(*out.Account.LastError) == "" ||
+		strings.Contains(*out.Account.LastError, "constraint failed") || !strings.Contains(out.Message, "重试") {
+		t.Errorf("首次同步的数据库错误应在账号卡反馈脱敏后的可读提示且提示重试，实际 last_error=%v msg=%q", out.Account.LastError, out.Message)
 	}
 	state := readSyncedState(t, store, out.Account.ID)
 	if state.nodes != 0 || state.entries != 0 || state.successes != 0 {

@@ -2,8 +2,11 @@
 package proxycore
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const maxFlowDepth = 32
@@ -294,6 +297,13 @@ func unquoteYAMLScalar(s string) string {
 		return s
 	}
 	if s[0] == '"' && s[len(s)-1] == '"' {
+		var decoded string
+		if err := json.Unmarshal([]byte(s), &decoded); err == nil {
+			return decoded
+		}
+		if decoded, ok := unescapeYAMLDoubleQuoted(s[1 : len(s)-1]); ok {
+			return decoded
+		}
 		if unq, err := strconv.Unquote(s); err == nil {
 			return unq
 		}
@@ -303,6 +313,101 @@ func unquoteYAMLScalar(s string) string {
 		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
 	}
 	return s
+}
+
+// unescapeYAMLDoubleQuoted 按 YAML 1.2 双引号标量转义规范解码（兼顾 JSON 不支持的 \x、\U、\0、\a、\v、\e、\ 空格与代理对混用）。
+func unescapeYAMLDoubleQuoted(inner string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			b.WriteByte(inner[i])
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", false
+		}
+		i++
+		switch inner[i] {
+		case '"':
+			b.WriteByte('"')
+		case '\\':
+			b.WriteByte('\\')
+		case '/':
+			b.WriteByte('/')
+		case '0':
+			b.WriteByte(0)
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 't', '\t':
+			b.WriteByte('\t')
+		case 'n':
+			b.WriteByte('\n')
+		case 'v':
+			b.WriteByte('\v')
+		case 'f':
+			b.WriteByte('\f')
+		case 'r':
+			b.WriteByte('\r')
+		case 'e':
+			b.WriteByte(0x1b)
+		case ' ':
+			b.WriteByte(' ')
+		case 'N':
+			b.WriteRune('\u0085')
+		case '_':
+			b.WriteRune('\u00a0')
+		case 'L':
+			b.WriteRune('\u2028')
+		case 'P':
+			b.WriteRune('\u2029')
+		case 'x':
+			if i+2 >= len(inner) {
+				return "", false
+			}
+			v, err := strconv.ParseUint(inner[i+1:i+3], 16, 32)
+			if err != nil {
+				return "", false
+			}
+			b.WriteRune(rune(v))
+			i += 2
+		case 'u':
+			if i+4 >= len(inner) {
+				return "", false
+			}
+			v, err := strconv.ParseUint(inner[i+1:i+5], 16, 32)
+			if err != nil {
+				return "", false
+			}
+			r := rune(v)
+			i += 4
+			if utf16.IsSurrogate(r) && i+6 < len(inner) && inner[i+1] == '\\' && inner[i+2] == 'u' {
+				if v2, err2 := strconv.ParseUint(inner[i+3:i+7], 16, 32); err2 == nil {
+					if combined := utf16.DecodeRune(r, rune(v2)); combined != utf8.RuneError {
+						b.WriteRune(combined)
+						i += 6
+						continue
+					}
+				}
+			}
+			b.WriteRune(r)
+		case 'U':
+			if i+8 >= len(inner) {
+				return "", false
+			}
+			v, err := strconv.ParseUint(inner[i+1:i+9], 16, 32)
+			if err != nil || v > utf8.MaxRune {
+				return "", false
+			}
+			b.WriteRune(rune(v))
+			i += 8
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
 }
 
 func stripYAMLComment(line string) string {

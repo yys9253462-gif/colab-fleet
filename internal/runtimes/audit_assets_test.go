@@ -148,10 +148,7 @@ func TestVLLMPreflightTrustRemoteCodeBehavior(t *testing.T) {
 		}
 	}
 
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("缺少 Python")
-	}
+	py := requirePythonForTest(t)
 	check := `
 import io, os, sys, types
 
@@ -240,10 +237,7 @@ print("VLLM_PREFLIGHT_TRUST_OK")
 
 // TestTranscriptionServerIsolationUploadLimitAndSenseVoiceHub 实跑验证语音转写服务端本机回环绑定、锁外分块限额（HTTP 413）与 SenseVoice 下载源/缺包诊断。
 func TestTranscriptionServerIsolationUploadLimitAndSenseVoiceHub(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("缺少 Python")
-	}
+	py := requirePythonForTest(t)
 	check := `
 import io, os, sys, threading, types
 
@@ -535,10 +529,7 @@ sleep() { return 0; }
 }
 
 func TestAuditVoicePathAndCache(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("缺少 Python")
-	}
+	py := requirePythonForTest(t)
 	cmd := exec.Command(py, "-I", "-c", `
 import sys,ast,tempfile,os,base64
 from pathlib import Path
@@ -569,10 +560,7 @@ with tempfile.TemporaryDirectory() as td:
 }
 
 func TestAuditSubtitleTimecodes(t *testing.T) {
-	py, e := exec.LookPath("python")
-	if e != nil {
-		t.Skip("缺少 Python")
-	}
+	py := requirePythonForTest(t)
 	cmd := exec.Command(py, "-I", "-c", `import sys
 scope={"__name__":"test"}
 exec(sys.stdin.buffer.read().decode('utf-8'),scope)

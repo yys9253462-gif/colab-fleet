@@ -188,6 +188,7 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
   const patchPolicyMutation = useMutation({
     mutationFn: (payload: {
       path: string;
+      hadFixedMode?: boolean;
       body: {
         name?: string;
         rate_limit_rpm?: number;
@@ -200,11 +201,13 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
         method: "PATCH",
         body: payload.body
       }),
-    onSuccess: (updated) => {
+    onSuccess: (updated, variables) => {
+      const hadFixedMode = Boolean(variables?.hadFixedMode || editingKey.value?.fixed_mode);
       ui.notify("success", `密钥「${updated.name}」策略已热更新`, "新权限与限速已实时生效，无需更换密钥明文");
       cancelEdit();
       void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
-      if (updated.fixed_mode) {
+      // 原先绑定运行模式的独立密钥放宽升级为普通密钥后，后端返回的 fixed_mode 会清空，必须同样失效部署快照
+      if (hadFixedMode || updated.fixed_mode) {
         void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
       }
     },
@@ -244,6 +247,7 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
       const original = editingKey.value;
       patchPolicyMutation.mutate({
         path: gatewayKeyPath(original),
+        hadFixedMode: Boolean(original.fixed_mode),
         body: {
           ...(cleanName === original.name ? {} : { name: cleanName }),
           ...(rpm === original.rate_limit_rpm ? {} : { rate_limit_rpm: rpm }),

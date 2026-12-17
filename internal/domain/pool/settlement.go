@@ -207,8 +207,44 @@ func settleCloudNodeStopInTx(
 	return plan, nil
 }
 
+// advanceAccountSyncRevisionInTx 在已持有账号行锁（先 accounts 后 pool_nodes）的事务内
+// 同步推进 accounts.sync_revision 与 accounts.sync_applied_revision，阻断早先发起的在途慢扫描或旧同步
+// 将刚停机或已物理清除的云卡重建入池并引发二次扣账。返回推进前后的 sync_applied_revision。
+func advanceAccountSyncRevisionInTx(ctx context.Context, tx *sql.Tx, accountID string) (prevApplied, nextApplied int64, err error) {
+	cleanAcc := strings.TrimSpace(accountID)
+	if cleanAcc == "" {
+		return 0, 0, nil
+	}
+	var syncRev int64
+	err = tx.QueryRowContext(ctx, `SELECT sync_revision, sync_applied_revision FROM accounts WHERE id = ?`, cleanAcc).Scan(&syncRev, &prevApplied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	nextApplied = syncRev
+	if prevApplied > nextApplied {
+		nextApplied = prevApplied
+	}
+	nextApplied++
+	if _, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_revision = ?, sync_applied_revision = ? WHERE id = ?`, nextApplied, nextApplied, cleanAcc); err != nil {
+		return 0, 0, err
+	}
+	return prevApplied, nextApplied, nil
+}
+
+type stoppedEndpointAuditMeta struct {
+	AccountID       string `json:"account_id"`
+	ColabEndpoint   string `json:"colab_endpoint"`
+	Mode            string `json:"mode"`
+	StoppedAt       string `json:"stopped_at"`
+	VerifiedStopped bool   `json:"verified_stopped"`
+}
+
 // hasStoppedEndpointAtOrAfter 判断同账号同模式同端点是否存在已确认停机且停机时刻不早于 start 的留痕记录，
-// 用于 72 小时旧端点复用防污染卫兵，阻止旧会话开卡时间回拨或污染新卡。
+// 同时核查 pool_nodes 在表停机行与 audit_logs 持久化停机/清理审计，防止用户手动清除 72 小时留痕后
+// 慢扫描重建已停机节点或旧会话开卡时间回拨污染新卡。
 func hasStoppedEndpointAtOrAfter(
 	ctx context.Context,
 	q interface {
@@ -230,18 +266,59 @@ func hasStoppedEndpointAtOrAfter(
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
 	startUTC := start.UTC()
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
 			return false, err
 		}
 		if stoppedAt, ok := parseISOUTC(strings.TrimSpace(raw)); ok && !stoppedAt.Before(startUTC) {
+			_ = rows.Close()
 			return true, nil
 		}
 	}
-	return false, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	// 兜底核查 audit_logs 中持久化的已确认停机与停机留痕清理证据（pool_nodes 留痕行被手动清除后依然生效）。
+	auditSince := startUTC.Add(-time.Minute).Format(time.RFC3339)
+	auditRows, err := q.QueryContext(ctx, `SELECT COALESCE(metadata_json, ''), created_at FROM audit_logs
+		WHERE action IN ('pool.node_stopped', 'pool.node_reconciled', 'pool.node_vanished', 'pool.keep_alive_session_gone', 'pool.node_deleted')
+		  AND created_at >= ?
+		  AND metadata_json LIKE ?
+		  AND metadata_json LIKE ?
+		ORDER BY created_at DESC LIMIT 50`,
+		auditSince, `%"account_id":"`+cleanAcc+`"%`, `%"colab_endpoint":"`+cleanEp+`"%`)
+	if err != nil {
+		return false, err
+	}
+	defer auditRows.Close()
+	for auditRows.Next() {
+		var rawMeta, auditCreated string
+		if err := auditRows.Scan(&rawMeta, &auditCreated); err != nil {
+			return false, err
+		}
+		var meta stoppedEndpointAuditMeta
+		if json.Unmarshal([]byte(rawMeta), &meta) != nil {
+			continue
+		}
+		if !meta.VerifiedStopped || strings.TrimSpace(meta.AccountID) != cleanAcc ||
+			strings.TrimSpace(meta.Mode) != mode || strings.TrimSpace(meta.ColabEndpoint) != cleanEp {
+			continue
+		}
+		stopRaw := strings.TrimSpace(meta.StoppedAt)
+		if stopRaw == "" {
+			stopRaw = strings.TrimSpace(auditCreated)
+		}
+		if stoppedAt, ok := parseISOUTC(stopRaw); ok && !stoppedAt.Before(startUTC) {
+			return true, nil
+		}
+	}
+	return false, auditRows.Err()
 }
 
 // DeductAccountCUBatchesInTx 按 90 天先到期先扣（FIFO）顺序扣减有效批次并同步 accounts.cu_balance。

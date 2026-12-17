@@ -51,6 +51,7 @@ func (c *allocationClaim) confirm(req racer.AllocateRequest, endpoint string) er
 	}
 	c.claim.Endpoint = endpoint
 	if err := req.OnReviewClaim(c.claim); err != nil {
+		req.WebRound.Incomplete(req.AccountID)
 		return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
 	}
 	return nil
@@ -76,6 +77,7 @@ func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, tok
 	}
 	base := req.ReviewBaseline
 	if base == nil || base.Uncertain || base.Kind != c.claim.Kind {
+		req.WebRound.Incomplete(req.AccountID)
 		return colab.ErrRuntimeCleanupUnconfirmed
 	}
 	if ctx.Err() != nil {
@@ -101,6 +103,7 @@ func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, tok
 		return ctx.Err()
 	}
 	if checkErr != nil || snap.Uncertain || len(snap.Owned) > 0 {
+		req.WebRound.Incomplete(req.AccountID)
 		return colab.ErrRuntimeCleanupUnconfirmed
 	}
 	// 还没有本次分配的证据。沿用已有的三次稳定保护，但不把同轮已知卡报成游离卡。
@@ -121,17 +124,46 @@ func cancelledWebClaim(ctx context.Context, err error) error {
 	return ctx.Err()
 }
 
+// isVerifiedNoExtra 识别经官方命令行批组连续三次核清无新增且非代理断流（如他路胜出或同批已认领触发取消）的错误。
+func isVerifiedNoExtra(err error) bool {
+	var verified interface{ VerifiedNoExtra() bool }
+	return errors.As(err, &verified) && verified.VerifiedNoExtra()
+}
+
 // 只有能确认没有分配的回执才可删除申请线索。超时、断流和进程未正常返回都留给复核。
 func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.AllocationReceipt, err error) error {
-	if c == nil || !c.recorded || err == nil || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+	if err != nil && errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+		// 底层已判定待核对（含官方命令行在 receipt.record 落盘前即返回预检待核对的场景）：
+		// 立即同步阻断同账号本轮其余出口，消除主循环隔离落地前的抢跑下档窗口。
+		req.WebRound.Incomplete(req.AccountID)
+		return nil
+	}
+	if c == nil || !c.recorded || err == nil {
 		return nil
 	}
 	if receipt.Started && (c.claim.Kind == "legacy" || c.claim.Kind == "public") && !completeWebRejection(receipt, err) {
+		req.WebRound.Incomplete(req.AccountID)
 		return colab.ErrRuntimeCleanupUnconfirmed
+	}
+	// 官方命令行代理中断但已连续三次核清无新增：保留未闭合线索交由引擎后台复查一轮后自动恢复，
+	// 绝不再覆写或包装为待核对错误，同时立即同步阻断同账号本轮其余出口避免抢跑下档。
+	if c.claim.Kind == "cli" && errors.Is(err, colab.ErrCLIProxyIdle) {
+		req.WebRound.Incomplete(req.AccountID)
+		return err
+	}
+	// 非代理断流且经批组三次核清无新增（如他路胜出或同批已认领引起的取消）：不再覆写为待核对，直接安全闭合线索。
+	if c.claim.Kind == "cli" && isVerifiedNoExtra(err) {
+		c.claim.Resolved = true
+		if saveErr := req.OnReviewClaim(c.claim); saveErr != nil {
+			req.WebRound.Incomplete(req.AccountID)
+			return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, saveErr)
+		}
+		return nil
 	}
 	// 已发往上游后的代理中断或超时复核暂时无新增，都不能证明创建请求未到达云端；
 	// 但代理桥确凿未转发上游（receipt.Started == false）时，可安全闭合未发出线索并交由上层触发代理熔断。
 	if (receipt.Started && errors.Is(err, colab.ErrCLIProxyFailed)) || errors.Is(err, colab.ErrCLITimeoutNoAllocation) {
+		req.WebRound.Incomplete(req.AccountID)
 		return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
 	}
 	if receipt.Started && !errors.Is(err, colab.ErrNoCapacity) && !errors.Is(err, colab.ErrAuth) && !errors.Is(err, colab.ErrBillingRestricted) &&
@@ -139,11 +171,13 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 		!(receipt.HTTPStatus >= 400 && receipt.HTTPStatus < 500) {
 		var op *colab.RuntimeOperationError
 		if !errors.As(err, &op) {
+			req.WebRound.Incomplete(req.AccountID)
 			return colab.ErrRuntimeCleanupUnconfirmed
 		}
 	}
 	c.claim.Resolved = true
 	if err := req.OnReviewClaim(c.claim); err != nil {
+		req.WebRound.Incomplete(req.AccountID)
 		return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
 	}
 	return nil

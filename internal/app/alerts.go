@@ -390,14 +390,29 @@ func extractEndpointAfterPrefix(msg, prefix string) string {
 	return rest
 }
 
-// classifyReviewAlert 区分一次性终态胜卡扣费告警、首胜中断/延迟补查告警、记录损坏告警与普通过程核对提醒，
-// 防止同账号普通核对/隔离提醒占锁 3 分钟后静默吞掉一次性终态扣费告警。
+// classifyReviewAlert 区分一次性终态胜卡扣费告警、重启补查告警、胜卡合并失败告警、首胜中断/延迟补查告警、记录损坏告警与普通过程核对提醒，
+// 防止同账号普通核对/隔离提醒占锁 3 分钟后静默吞掉一次性终态扣费告警，也防止无账号重启补查告警被丢弃。
 func classifyReviewAlert(msg string) (kind string, scope string) {
 	switch {
 	case strings.Contains(msg, "核对记录损坏"):
 		return "restore_corrupt", ""
-	case strings.HasPrefix(msg, "胜卡端点 ") || strings.Contains(msg, "未确认云端已停止") || strings.Contains(msg, "人工核对计费"):
-		ep := extractEndpointAfterPrefix(msg, "胜卡端点 ")
+	case strings.Contains(msg, "补查其他创建请求前中断") || strings.Contains(msg, "重启后仍有") || strings.Contains(msg, "重启补查"):
+		return "restart_peer_recheck", ""
+	case strings.Contains(msg, "停止任务后自动核对未能确认") || strings.Contains(msg, "停止自动核对未能确认") || strings.Contains(msg, "停止后自动核对未能确认") || strings.Contains(msg, "停止后核对未闭合创建请求时"):
+		return "stop_recheck", ""
+	case strings.Contains(msg, "任务状态多次未能合并提交"):
+		return "winner_merge_failed", ""
+	case strings.Contains(msg, "已复核胜卡归属，重试仍无法入池"):
+		return "winner_pool_retry_failed", ""
+	case strings.HasPrefix(msg, "恢复胜卡端点 ") && strings.Contains(msg, "双查释放尚未确认"):
+		return "winner_recover_release_retry", extractEndpointAfterPrefix(msg, "恢复胜卡端点 ")
+	case strings.HasPrefix(msg, "恢复胜卡端点 ") && strings.Contains(msg, "完成双重核对释放"):
+		return "winner_recover_released", extractEndpointAfterPrefix(msg, "恢复胜卡端点 ")
+	case strings.HasPrefix(msg, "恢复胜卡端点 ") || strings.HasPrefix(msg, "胜卡端点 ") || strings.Contains(msg, "未确认云端已停止") || strings.Contains(msg, "人工核对计费"):
+		ep := extractEndpointAfterPrefix(msg, "恢复胜卡端点 ")
+		if ep == "" {
+			ep = extractEndpointAfterPrefix(msg, "胜卡端点 ")
+		}
 		return "winner_terminal", ep
 	case strings.Contains(msg, "已结束本次补登记"):
 		ep := extractEndpointAfterPrefix(msg, "原胜卡端点 ")
@@ -426,13 +441,16 @@ func racerAlert(raw []byte) (alertJob, bool) {
 			return alertJob{}, false
 		}
 		kind, scope := classifyReviewAlert(msg)
-		if account == "" && kind == "" {
-			return alertJob{}, false
-		}
-		dedupKey := alertDedupKeyFromParts(AlertUnlocatedAssignment, account)
-		if kind != "" {
-			// 一次性终态扣费告警与首胜中断补查告警独立去重，不与普通账号级核对/隔离提醒互斥。
+		var dedupKey string
+		switch {
+		case kind != "":
+			// 一次性终态扣费告警、重启补查告警与首胜中断补查告警独立去重，不与普通账号级核对/隔离提醒互斥。
 			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, kind, taskID, account, scope)
+		case account != "":
+			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, account)
+		default:
+			// 无账号且未命中固定分类时按任务与文案摘要兜底去重放行，避免文案漂移导致告警被静默丢弃。
+			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, "task_review", taskID, core.HashToken(msg))
 		}
 		return alertJob{
 			event:    AlertUnlocatedAssignment,

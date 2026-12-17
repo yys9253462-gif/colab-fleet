@@ -106,12 +106,20 @@ const scanOrphansMutation = useMutation({
   mutationFn: () => apiFetch<OrphanScanResult>("/api/pool/scan-orphans", { method: "POST" }),
   onSuccess: (res) => {
     orphanResult.value = res;
+    const warningCount = res.warnings?.length ?? 0;
     ui.notify(
-      res.errors?.length ? "error" : res.busy_accounts || res.orphans_found > 0 ? "info" : "success",
-      res.errors?.length ? "游离巡检存在错误" : res.busy_accounts ? "部分账号暂缓巡检" : "游离巡检完成",
-      res.busy_accounts
-        ? `${res.busy_accounts} 个账号正在抢卡复核，稍后扫描`
-        : `已巡检 ${res.scanned_accounts} 个账号，实际登记 ${res.orphans_found} 台`
+      res.errors?.length ? "error" : res.busy_accounts || warningCount > 0 || res.orphans_found > 0 ? "info" : "success",
+      res.errors?.length
+        ? "游离巡检存在错误"
+        : warningCount > 0
+        ? "游离巡检存在待人工核对警告"
+        : res.busy_accounts
+        ? "部分账号暂缓巡检"
+        : "游离巡检完成",
+      [
+        res.busy_accounts ? `${res.busy_accounts} 个账号正在抢卡复核，稍后扫描` : `已巡检 ${res.scanned_accounts} 个账号，实际登记 ${res.orphans_found} 台`,
+        warningCount > 0 ? `另有 ${warningCount} 条未知型号或待人工核对警告，请查看下方巡检结果` : ""
+      ].filter(Boolean).join("；")
     );
     invalidateAll();
   },
@@ -579,12 +587,12 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
     <section
       v-if="orphanResult"
       class="scan-result"
-      :class="{ warning: orphanResult.errors?.length || orphanResult.orphans_found || orphanResult.busy_accounts }"
+      :class="{ warning: orphanResult.errors?.length || orphanResult.warnings?.length || orphanResult.orphans_found || orphanResult.busy_accounts }"
       aria-label="游离卡巡检结果"
       role="status"
     >
       <span class="result-icon" aria-hidden="true">
-        <TriangleAlert v-if="orphanResult.errors?.length || orphanResult.busy_accounts" />
+        <TriangleAlert v-if="orphanResult.errors?.length || orphanResult.warnings?.length || orphanResult.busy_accounts" />
         <Radar v-else-if="orphanResult.orphans_found" />
         <CircleCheck v-else />
       </span>
@@ -594,6 +602,10 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
           <span>共检查 {{ orphanResult.scanned_accounts }} 个账号，登记 {{ orphanResult.orphans_found }} 台游离实例</span>
         </div>
         <p v-if="orphanResult.busy_accounts" class="mt-1">{{ orphanResult.busy_accounts }} 个账号正在抢卡复核，稍后扫描</p>
+        <ul v-if="orphanResult.warnings?.length" class="mt-1 list-inside list-disc text-amber-800 dark:text-amber-300">
+          <li v-if="ui.privacyMask">巡检共出现 {{ orphanResult.warnings.length }} 条未知型号或待人工核对警告，隐私打码模式下已隐藏明细</li>
+          <li v-else v-for="(warn, index) in orphanResult.warnings" :key="index">{{ warn }}</li>
+        </ul>
         <ul v-if="orphanResult.errors?.length" class="mt-1 list-inside list-disc text-rose-700 dark:text-rose-300">
           <li v-if="ui.privacyMask">巡检共出现 {{ orphanResult.errors.length }} 条账号异常，隐私打码模式下已隐藏明细</li>
           <li v-else v-for="(error, index) in orphanResult.errors" :key="index">{{ error }}</li>

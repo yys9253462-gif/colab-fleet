@@ -15,7 +15,6 @@ if [ -z "${NEXUS_RUN_DIR:-}" ]; then
     NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
   fi
 fi
-NEXUS_PROBE_TMP=""
 _nexus_run_ok=0
 if _nexus_safe_path "$NEXUS_RUN_DIR"; then
   if [ "$_nexus_home_ok" = "1" ]; then
@@ -31,18 +30,6 @@ if _nexus_safe_path "$NEXUS_RUN_DIR"; then
     [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" 2>/dev/null && _nexus_run_ok=1
   fi
 fi
-if [ "$_nexus_run_ok" = 1 ] && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  NEXUS_PROBE_TMP=$(mktemp -d "${NEXUS_RUN_DIR}/probe.XXXXXX" 2>/dev/null || true)
-fi
-if [ -z "$NEXUS_PROBE_TMP" ]; then
-  NEXUS_PROBE_TMP=$(mktemp -d 2>/dev/null || true)
-fi
-# 磁盘满时只丢弃响应体，仍返回状态、进程、日志与 GPU 观测。
-RESP_FILE=/dev/null
-if [ -n "$NEXUS_PROBE_TMP" ] && [ -d "$NEXUS_PROBE_TMP" ]; then
-  RESP_FILE="${NEXUS_PROBE_TMP}/resp.tmp"
-  trap '[ -n "$NEXUS_PROBE_TMP" ] && rm -rf -- "$NEXUS_PROBE_TMP" 2>/dev/null || true' EXIT
-fi
 
 # 收集自身与 8 层祖先进程号白名单，先于内嵌测速脚本做存活判定，彻底避免并发探针互相匹配或截断假存活。
 NEXUS_SELF=$$
@@ -57,7 +44,61 @@ _nexus_uid=$(id -u 2>/dev/null || echo "")
 _nexus_pid_target=""
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   _nexus_pf="${NEXUS_RUN_DIR}/nexus_port_${PORT}.pid"
-  if [ ! -L "$_nexus_pf" ] && [ -f "$_nexus_pf" ] && [ -O "$_nexus_pf" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    _nexus_pid_target=$(python3 - "$_nexus_pf" <<'__NEXUS_PID_CHK__' 2>/dev/null || true
+import os, stat, sys
+path = sys.argv[1]
+uid = os.getuid() if hasattr(os, "getuid") else None
+try:
+    lst = os.lstat(path)
+    if not stat.S_ISREG(lst.st_mode) or (uid is not None and lst.st_uid != uid):
+        sys.exit(0)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except OSError:
+    sys.exit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 64 or (uid is not None and st.st_uid != uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+        sys.exit(0)
+    raw = os.read(fd, 32)
+except OSError:
+    sys.exit(0)
+finally:
+    os.close(fd)
+try:
+    s = raw.decode("ascii").strip()
+except UnicodeDecodeError:
+    sys.exit(0)
+if not (s.isascii() and s.isdigit()) or len(s) > 7:
+    sys.exit(0)
+pid = int(s)
+if pid <= 1 or pid > 4194304:
+    sys.exit(0)
+proc_stat = "/proc/stat"
+if os.path.isfile(proc_stat):
+    btime = 0
+    try:
+        with open(proc_stat, encoding="ascii", errors="ignore") as f:
+            for ln in f:
+                if ln.startswith("btime "):
+                    btime = int(ln.split()[1]); break
+        pdir = f"/proc/{pid}"
+        pst = os.lstat(pdir)
+        if not stat.S_ISDIR(pst.st_mode) or (uid is not None and pst.st_uid != uid):
+            sys.exit(0)
+        with open(f"{pdir}/stat", "rb") as sf:
+            fields = sf.read().rsplit(b")", 1)[1].split()
+        if not fields or fields[0] in (b"Z", b"X", b"x"):
+            sys.exit(0)
+        clk = max(1, os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+        if btime > 0 and len(fields) > 19 and btime + int(fields[19]) / clk > st.st_mtime + 2.0:
+            sys.exit(0)
+    except (OSError, ValueError, IndexError):
+        sys.exit(0)
+print(pid)
+__NEXUS_PID_CHK__
+)
+  elif [ "$(uname -s 2>/dev/null || true)" != "Linux" ] && [ ! -L "$_nexus_pf" ] && [ -f "$_nexus_pf" ] && [ -O "$_nexus_pf" ]; then
     IFS= read -r _nexus_raw_pid < "$_nexus_pf" 2>/dev/null || true
     _nexus_raw_pid=$(printf '%s' "${_nexus_raw_pid:-}" | tr -d ' \t\r\n')
     case "$_nexus_raw_pid" in
@@ -71,7 +112,7 @@ if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -qE "[:.]${PORT}[
   PROC_ALIVE=1
 else
   _nexus_ps_tbl=$(ps -ww -eo uid=,pid=,ppid=,stat=,args= 2>/dev/null || ps -eo uid=,pid=,ppid=,stat=,args= 2>/dev/null || true)
-  _nexus_port_pat="(--port[= ]*${PORT}|-p[= ]*${PORT}|:${PORT}|nexus_gguf_runner_${PORT}\\.sh|nexus_mm_runner_${PORT}\\.sh|nexus_mm_server_${PORT}\\.py|nexus_vllm_runner_${PORT}\\.sh|nexus_custom_runner_${PORT}\\.sh|nexus_asr_server_${PORT}\\.py)([^0-9]|$)"
+  _nexus_port_pat="(--port[= ]*${PORT}|-p[= ]*${PORT}|:${PORT}|nexus_gguf_runner_${PORT}[.]sh|nexus_mm_runner_${PORT}[.]sh|nexus_mm_server_${PORT}[.]py|nexus_vllm_runner_${PORT}[.]sh|nexus_custom_runner_${PORT}[.]sh|nexus_asr_server_${PORT}[.]py)([^0-9]|$)"
   # 优先核验已落盘端口进程号文件，再以宽行参数按当前用户扫描引擎进程，彻底排除并发探针与只读查看命令。
   _nexus_alive_hit=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
     -v uid="$_nexus_uid" \
@@ -96,8 +137,9 @@ else
       sub(/[[:space:]].*$/, "", first)
       sub(/^.*\//, "", first)
       if (first ~ /^(tail|cat|head|less|more|grep|egrep|fgrep|awk|gawk|mawk|sed|ps|ss|curl|wc|ls|stat|journalctl)$/) next
+      lcmd = tolower(cmd)
       if (fpid != "" && pid == fpid) {
-        if (cmd !~ /(^|[\/[:space:]])(sshd|jupyter|ipykernel)([[:space:]]|$)/) {
+        if (lcmd !~ /(nexus_train_job|voice_train[.]py)/ && lcmd !~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
           print 1; exit
         }
       }
@@ -113,17 +155,44 @@ else
   fi
 fi
 
-HTTP_CODE=$(curl --noproxy '*' -sS -o "$RESP_FILE" -w '%{http_code}' --max-time 5 "http://127.0.0.1:${PORT}${HPATH}" 2>/dev/null) || HTTP_CODE="000"
-[ -z "$HTTP_CODE" ] && HTTP_CODE="000"
+# 纯内存捕获 HTTP 状态码与响应体，避免磁盘写满时 curl -o 失败或回退 /dev/null 丢失模型清单。
+# 全段使用纯 POSIX sh 换行变量与管道限流，确保默认登录壳为 dash 的自有 SSH 主机零兼容退化。
+_nexus_nl=$(printf '\n_')
+_nexus_nl="${_nexus_nl%_}"
+HTTP_CODE="000"
+RESP_BODY=""
+_nexus_raw=$(curl --noproxy '*' -sS -w "${_nexus_nl}%{http_code}" --max-time 5 "http://127.0.0.1:${PORT}${HPATH}" 2>/dev/null) && {
+  HTTP_CODE="${_nexus_raw##*"$_nexus_nl"}"
+  [ "$_nexus_raw" != "$HTTP_CODE" ] && RESP_BODY="${_nexus_raw%"$_nexus_nl"*}"
+} || HTTP_CODE="000"
+case "${HTTP_CODE:-}" in [0-9][0-9][0-9]) ;; *) HTTP_CODE="000"; RESP_BODY="" ;; esac
 if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "405" ]; then
-  ALT_CODE=$(curl --noproxy '*' -sS -o "$RESP_FILE" -w '%{http_code}' --max-time 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null) || ALT_CODE="000"
-  [ "$ALT_CODE" = "200" ] && HTTP_CODE="200"
+  ALT_CODE="000"
+  _nexus_alt=$(curl --noproxy '*' -sS -w "${_nexus_nl}%{http_code}" --max-time 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null) && {
+    ALT_CODE="${_nexus_alt##*"$_nexus_nl"}"
+    if [ "$ALT_CODE" = "200" ]; then
+      HTTP_CODE="200"
+      [ "$_nexus_alt" != "$ALT_CODE" ] && RESP_BODY="${_nexus_alt%"$_nexus_nl"*}" || RESP_BODY=""
+    fi
+  } || true
 fi
 echo "__NEXUS_HTTP__:${HTTP_CODE}"
-if [ "$HTTP_CODE" = "200" ] && [ -s "$RESP_FILE" ]; then
-  NEXUS_RESP_FILE="$RESP_FILE" NEXUS_SPEED_PORT="$PORT" NEXUS_SPEED_ENGINE='{{SPEED_ENGINE}}' NEXUS_SPEED_MODEL='{{SPEED_MODEL}}' python3 - <<'__NEXUS_PARSE_MODELS__' 2>/dev/null || true
+_nexus_run_model_probe() {
+  NEXUS_RESP_FILE="$1" NEXUS_SPEED_PORT="$PORT" NEXUS_SPEED_ENGINE='{{SPEED_ENGINE}}' NEXUS_SPEED_MODEL='{{SPEED_MODEL}}' python3 - <<'__NEXUS_PARSE_MODELS__' 2>/dev/null || true
 {{MODEL_SPEED_PROBE_PY}}
 __NEXUS_PARSE_MODELS__
+}
+if [ "$HTTP_CODE" = "200" ] && [ -n "$RESP_BODY" ]; then
+  if [ -e /proc/self/fd/0 ]; then
+    printf '%s' "$RESP_BODY" | head -c 65536 | _nexus_run_model_probe "/proc/self/fd/3" 3<&0
+  else
+    _nexus_tmp=$(mktemp -d 2>/dev/null || true)
+    if [ -n "$_nexus_tmp" ] && [ -d "$_nexus_tmp" ]; then
+      printf '%s' "$RESP_BODY" | head -c 65536 > "${_nexus_tmp}/resp.tmp" 2>/dev/null || true
+      _nexus_run_model_probe "${_nexus_tmp}/resp.tmp"
+      rm -rf -- "$_nexus_tmp" 2>/dev/null || true
+    fi
+  fi
 fi
 echo "__NEXUS_ALIVE__:${PROC_ALIVE}"
 LOG_FILE=""

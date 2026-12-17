@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -31,9 +32,12 @@ type transferOrigin struct {
 	ObservedRate     float64                  `json:"last_cu_observed_rate,omitempty"`
 }
 
-// 旧版快照可能含同步审计的其他字段。只迁移已公开的余额，不带原服务器的停机流水编号。
+// 旧版快照可能含同步审计的其他字段。只迁移已公开的余额与未消化手工批次净变动、编号及追加额，不带原服务器的停机流水编号。
 type transferOfficialSnapshot struct {
-	Amount *float64 `json:"current_balance"`
+	Amount             *float64           `json:"current_balance"`
+	ManualBatchDeltaCU float64            `json:"manual_batch_delta_cu,omitempty"`
+	ManualBatchIDs     []string           `json:"manual_batch_ids,omitempty"`
+	ManualBatchAmounts map[string]float64 `json:"manual_batch_amounts,omitempty"`
 }
 
 func (v *transferOfficialSnapshot) Scan(src any) error {
@@ -41,10 +45,39 @@ func (v *transferOfficialSnapshot) Scan(src any) error {
 	if err := raw.Scan(src); err != nil {
 		return err
 	}
-	v.Amount = nil
+	*v = transferOfficialSnapshot{}
 	var saved officialBalanceSnapshot
-	if raw.Valid && json.Unmarshal([]byte(raw.String), &saved) == nil && !saved.Unavailable && saved.Amount != nil && *saved.Amount >= 0 {
+	if raw.Valid && json.Unmarshal([]byte(raw.String), &saved) == nil && !saved.Unavailable && saved.Amount != nil && *saved.Amount >= 0 && !math.IsNaN(*saved.Amount) && !math.IsInf(*saved.Amount, 0) {
 		v.Amount = saved.Amount
+		if !math.IsNaN(saved.ManualBatchDeltaCU) && !math.IsInf(saved.ManualBatchDeltaCU, 0) {
+			v.ManualBatchDeltaCU = round4(saved.ManualBatchDeltaCU)
+		}
+		if len(saved.ManualBatchIDs) > 0 {
+			seen := make(map[string]struct{}, len(saved.ManualBatchIDs))
+			for _, rawID := range saved.ManualBatchIDs {
+				clean := strings.TrimSpace(rawID)
+				if clean == "" || len(clean) > 128 {
+					continue
+				}
+				if _, dup := seen[clean]; !dup {
+					seen[clean] = struct{}{}
+					v.ManualBatchIDs = append(v.ManualBatchIDs, clean)
+				}
+			}
+		}
+		if len(saved.ManualBatchAmounts) > 0 {
+			amts := make(map[string]float64, len(saved.ManualBatchAmounts))
+			for rawID, amt := range saved.ManualBatchAmounts {
+				clean := strings.TrimSpace(rawID)
+				if clean == "" || len(clean) > 128 || amt <= 0 || math.IsNaN(amt) || math.IsInf(amt, 0) {
+					continue
+				}
+				amts[clean] = round4(amt)
+			}
+			if len(amts) > 0 {
+				v.ManualBatchAmounts = amts
+			}
+		}
 	}
 	return nil
 }
@@ -65,7 +98,7 @@ func (a *transferAccount) needsTransferClient() bool {
 		(len(a.Credentials) > 0 && len(a.CLIFiles) == 0 && a.BindingMode == "" && a.credentialBindingMode() == "")
 }
 
-func (a *transferAccount) restoreTransferOrigin(ctx context.Context, tx *sql.Tx, id, email string) error {
+func (a *transferAccount) restoreTransferOrigin(ctx context.Context, tx *sql.Tx, id, email string, batchIDMap map[string]string) error {
 	mode := a.BindingMode
 	credentialMode := a.credentialBindingMode()
 	if mode == "" {
@@ -105,16 +138,73 @@ func (a *transferAccount) restoreTransferOrigin(ctx context.Context, tx *sql.Tx,
 		return fmt.Errorf("%w：命令行账号余额同步状态无效", ErrInvalidInput)
 	}
 	amount := a.OfficialSnapshot.Amount
+	manualDelta := a.OfficialSnapshot.ManualBatchDeltaCU
+	if math.IsNaN(manualDelta) || math.IsInf(manualDelta, 0) {
+		return fmt.Errorf("%w：迁移文件中的余额观测无效", ErrInvalidInput)
+	}
 	if a.ObservedAt == "" && amount == nil {
 		return nil
 	}
 	when, ok := parseISOUTC(a.ObservedAt)
-	if !ok || a.ObservedBalance < 0 || a.ObservedRate < 0 || (amount != nil && *amount < 0) {
+	if !ok || a.ObservedBalance < 0 || a.ObservedRate < 0 ||
+		math.IsNaN(a.ObservedBalance) || math.IsInf(a.ObservedBalance, 0) ||
+		math.IsNaN(a.ObservedRate) || math.IsInf(a.ObservedRate, 0) ||
+		(amount != nil && (*amount < 0 || math.IsNaN(*amount) || math.IsInf(*amount, 0))) {
 		return fmt.Errorf("%w：迁移文件中的余额观测无效", ErrInvalidInput)
 	}
 	var snapshot sql.NullString
 	if amount != nil {
-		raw, err := json.Marshal(officialBalanceSnapshot{Amount: amount, ObservedStopIDs: []string{}})
+		var restoredManualIDs []string
+		if len(a.OfficialSnapshot.ManualBatchIDs) > 0 {
+			seen := make(map[string]struct{}, len(a.OfficialSnapshot.ManualBatchIDs))
+			for _, rawID := range a.OfficialSnapshot.ManualBatchIDs {
+				clean := strings.TrimSpace(rawID)
+				if clean == "" {
+					continue
+				}
+				if len(clean) > 128 || strings.IndexFunc(clean, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+					return fmt.Errorf("%w：迁移文件中的余额观测无效", ErrInvalidInput)
+				}
+				// 仅保留在 batchIDMap 中命中目标库新批号的条目，丢弃源库悬空旧批号，严防写入无效编号。
+				mapped, ok := batchIDMap[clean]
+				if !ok || mapped == "" {
+					continue
+				}
+				if _, dup := seen[mapped]; !dup {
+					seen[mapped] = struct{}{}
+					restoredManualIDs = append(restoredManualIDs, mapped)
+				}
+			}
+		}
+		var restoredManualAmounts map[string]float64
+		if len(a.OfficialSnapshot.ManualBatchAmounts) > 0 {
+			amts := make(map[string]float64, len(a.OfficialSnapshot.ManualBatchAmounts))
+			for rawID, val := range a.OfficialSnapshot.ManualBatchAmounts {
+				clean := strings.TrimSpace(rawID)
+				if clean == "" {
+					continue
+				}
+				if len(clean) > 128 || strings.IndexFunc(clean, func(r rune) bool { return r < 32 || r == 127 }) >= 0 ||
+					val < 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+					return fmt.Errorf("%w：迁移文件中的余额观测无效", ErrInvalidInput)
+				}
+				mapped, ok := batchIDMap[clean]
+				if !ok || mapped == "" || round4(val) <= 0 {
+					continue
+				}
+				amts[mapped] = round4(val)
+			}
+			if len(amts) > 0 {
+				restoredManualAmounts = amts
+			}
+		}
+		raw, err := json.Marshal(officialBalanceSnapshot{
+			Amount:             amount,
+			ObservedStopIDs:    []string{},
+			ManualBatchDeltaCU: round4(manualDelta),
+			ManualBatchIDs:     restoredManualIDs,
+			ManualBatchAmounts: restoredManualAmounts,
+		})
 		if err != nil {
 			return err
 		}

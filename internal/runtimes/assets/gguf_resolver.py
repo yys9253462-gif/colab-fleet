@@ -1,10 +1,4 @@
-import os
-import re
-import shutil
-import sys
-import tempfile
-import threading
-import time
+import os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
 EXCLUDE_TOKEN_RE = re.compile(r"(?:^|[/_.-])(?:patch|draft|lora|adapter|mtp|dspark|eagle|mmproj)(?:$|[/_.-])", re.IGNORECASE)
@@ -94,14 +88,18 @@ def select_gguf_files(repo_files, preferred_quant="", file_sizes=None):
     return c["entry_file"], list(c["files"]), lbl
 
 def dir_bytes(root_path):
+    """统计目录真实磁盘占用字节（POSIX 按 min(st_size, st_blocks*512) 避免稀疏半截文件虚算，跳过软链与锁文件）。"""
     total = 0
     try:
         for dp, _dn, fns in os.walk(str(root_path)):
             for fn in fns:
-                fp = os.path.join(dp, fn)
+                if fn == DL_LOCK_NAME:
+                    continue
                 try:
-                    if not os.path.islink(fp):
-                        total += os.path.getsize(fp)
+                    st = os.lstat(os.path.join(dp, fn))
+                    if (st.st_mode & 0o170000) == 0o100000:
+                        blk = getattr(st, "st_blocks", None)
+                        total += min(st.st_size, blk * 512) if blk is not None else st.st_size
                 except OSError:
                     pass
     except OSError:
@@ -138,14 +136,7 @@ def resolve_default_cache_dir(env=None, uid=None):
     h_norm = h.rstrip("/\\") if len(h) > 1 else h
     if h_norm:
         hp = Path(h_norm)
-        if (
-            hp.is_absolute()
-            and ".." not in hp.parts
-            and not h_norm.startswith("//")
-            and hp not in (Path("/"), Path("/tmp"))
-            and not _has_symlink_in_chain(hp)
-            and hp.is_dir()
-        ):
+        if hp.is_absolute() and ".." not in hp.parts and not h_norm.startswith("//") and hp not in (Path("/"), Path("/tmp")) and not _has_symlink_in_chain(hp) and hp.is_dir():
             if uid is not None or my_uid is None or hp.lstat().st_uid == my_uid:
                 return hp / ".cache" / "colab-nexus" / "gguf_models"
     u = my_uid if my_uid is not None else 0
@@ -160,12 +151,7 @@ def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
         raise ValueError("模型缓存根目录为空")
     norm = raw.rstrip("/\\") if len(raw) > 1 else raw
     root = Path(norm)
-    if (
-        not root.is_absolute()
-        or ".." in root.parts
-        or norm.startswith("//")
-        or root in (Path("/"), Path("/tmp"))
-    ):
+    if not root.is_absolute() or ".." in root.parts or norm.startswith("//") or root in (Path("/"), Path("/tmp")):
         raise ValueError("模型缓存根目录路径非法")
     uid = my_uid if my_uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
     chain = list(reversed((root, *root.parents)))
@@ -194,32 +180,73 @@ def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
             raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
     return root
 
+def _read_pid_file(pidf, my_uid):
+    try:
+        lst = pidf.lstat()
+        if (lst.st_mode & 0o170000) != 0o100000 or (my_uid is not None and lst.st_uid != my_uid):
+            return "", 0.0
+        fd = os.open(str(pidf), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return "", 0.0
+    try:
+        st, real = os.fstat(fd), isinstance(lst, os.stat_result)
+        if (st.st_mode & 0o170000) != 0o100000 or st.st_size > 64 or (real and ((my_uid is not None and st.st_uid != my_uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino))):
+            return "", 0.0
+        raw = os.read(fd, 32)
+    except OSError:
+        return "", 0.0
+    finally:
+        os.close(fd)
+    try:
+        pid = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return "", 0.0
+    if not (pid.isascii() and pid.isdigit()) or len(pid) > 7:
+        return "", 0.0
+    val = int(pid)
+    return (str(val), st.st_mtime) if 1 < val <= 4194304 else ("", 0.0)
+
 def _stale_path_file(pf, my_uid, proc_root="/proc"):
-    """端口未监听且同目录同端口启动器进程已退出的路径文件为停服残留；读不到 /proc 监听表或出错时保守视为在用。"""
+    """端口未监听且同端口进程已退出/僵尸/PID复用或 PID 文件无效时为停服残留；读不到监听表时保守视为在用。"""
     try:
         m, tables = re.match(r"nexus_(?:mm|gguf)_path_(\d+)\.txt$", pf.name), [Path(proc_root, "net", n) for n in ("tcp", "tcp6")]
         rows = [r.split() for t in tables if t.is_file() for r in t.read_text(encoding="ascii", errors="ignore").splitlines()[1:]]
         if not m or not any(t.is_file() for t in tables) or any(len(r) > 3 and r[3] == "0A" and r[1].upper().endswith(":%04X" % int(m.group(1))) for r in rows):
             return False
-        pid = pidf.read_text(encoding="ascii").strip() if (pidf := pf.parent / f"nexus_port_{m.group(1)}.pid").is_file() and not pidf.is_symlink() and (my_uid is None or pidf.lstat().st_uid == my_uid) else ""
-        return not (pid.isdigit() and int(pid) > 1 and Path(proc_root, pid).is_dir() and (my_uid is None or Path(proc_root, pid).lstat().st_uid == my_uid))
+        pid, pid_mtime = _read_pid_file(pf.parent / f"nexus_port_{m.group(1)}.pid", my_uid)
+        if not pid:
+            return True
+        pdir = Path(proc_root, pid)
+        if not pdir.is_dir() or (my_uid is not None and pdir.lstat().st_uid != my_uid):
+            return True
+        pstat, sys_stat = pdir / "stat", Path(proc_root, "stat")
+        if pstat.is_file():
+            try:
+                fields = pstat.read_bytes().rsplit(b")", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            if not fields or fields[0] in (b"Z", b"X", b"x"):
+                return True
+            if sys_stat.is_file() and len(fields) > 19:
+                btime = next((int(ln.split()[1]) for ln in sys_stat.read_text(encoding="ascii", errors="ignore").splitlines() if ln.startswith("btime ")), 0)
+                if btime > 0 and btime + int(fields[19]) / max(1, os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100) > pid_mtime + 2.0:
+                    return True
+        elif sys_stat.is_file():
+            return True
+        return False
     except (OSError, ValueError):
         return False
 
 
 def active_protected_dirs(cache_root, path_glob):
     """扫描当前用户私有运行目录与历史 /tmp 中归属当前用户的活跃模型路径文件，避免误删在跑模型且防他人伪造。"""
-    protected = set()
-    root_path = Path(cache_root)
+    protected, root_path = set(), Path(cache_root)
     if _has_symlink_in_chain(root_path):
         return protected
-    root_resolved = root_path.resolve()
-    my_uid = os.getuid() if hasattr(os, "getuid") else None
-    search_dirs = []
-    run_dir = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+    root_resolved, my_uid = root_path.resolve(), (os.getuid() if hasattr(os, "getuid") else None)
+    search_dirs, run_dir, home = [], (os.environ.get("NEXUS_RUN_DIR") or "").strip(), (os.environ.get("HOME") or "").strip().rstrip("/")
     if run_dir:
         search_dirs.append(Path(run_dir))
-    home = (os.environ.get("HOME") or "").strip().rstrip("/")
     if home and home != "/tmp" and not _has_symlink_in_chain(home) and os.path.isdir(home):
         search_dirs.append(Path(home) / ".cache" / "colab-nexus" / "run")
     if my_uid is not None:
@@ -227,14 +254,10 @@ def active_protected_dirs(cache_root, path_glob):
     search_dirs.append(Path("/tmp"))
     for sdir in search_dirs:
         try:
-            if _has_symlink_in_chain(sdir) or not sdir.is_dir():
-                continue
-            if sdir != Path("/tmp") and my_uid is not None and sdir.lstat().st_uid != my_uid:
+            if _has_symlink_in_chain(sdir) or not sdir.is_dir() or (sdir != Path("/tmp") and my_uid is not None and sdir.lstat().st_uid != my_uid):
                 continue
             for pf in sdir.glob(path_glob):
-                if pf.is_symlink() or not pf.is_file():
-                    continue
-                if (my_uid is not None and pf.lstat().st_uid != my_uid) or _stale_path_file(pf, my_uid):
+                if pf.is_symlink() or not pf.is_file() or (my_uid is not None and pf.lstat().st_uid != my_uid) or _stale_path_file(pf, my_uid):
                     continue
                 raw = pf.read_text(encoding="utf-8", errors="ignore").strip()
                 if not raw:
@@ -251,9 +274,7 @@ def active_protected_dirs(cache_root, path_glob):
             continue
     return protected
 
-
 LEGACY_CACHE_ROOT = "/tmp/nexus_gguf_models"
-
 
 def legacy_cache_root(my_uid):
     """升级前版本的默认缓存目录。仅在未自定义缓存目录、目录存在、非符号链接且属于当前用户时返回。"""
@@ -262,9 +283,7 @@ def legacy_cache_root(my_uid):
         if p.is_symlink() or not p.is_dir():
             return None
         st = p.lstat()
-        if my_uid is not None and (st.st_uid != my_uid or (st.st_mode & 0o002) != 0):
-            return None
-        return p
+        return None if (my_uid is not None and (st.st_uid != my_uid or (st.st_mode & 0o002) != 0)) else p
     except OSError:
         return None
 
@@ -275,25 +294,19 @@ def adopt_legacy_dir(legacy_root, target_dir, my_uid):
         return
     old = legacy_root / target_dir.name
     try:
-        if old.is_symlink() or not old.is_dir():
-            return
-        if my_uid is not None and old.lstat().st_uid != my_uid:
-            return
-        if old.resolve() in active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"):
+        if old.is_symlink() or not old.is_dir() or (my_uid is not None and old.lstat().st_uid != my_uid) or old.resolve() in active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"):
             return
         os.rename(old, target_dir)
         print(f"[GGUF 下载] 复用升级前的模型缓存：{old.name}", flush=True)
     except OSError:
         pass
 
-
 DL_LOCK_NAME = ".nexus_download.lock"
 
 def open_dir_lock(d, blocking):
     """打开目录内下载锁并加 fcntl.flock 独占锁；非阻塞拿不到时返回 None。无 fcntl 时抛 ImportError。"""
     import fcntl
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(Path(d) / DL_LOCK_NAME), flags, 0o600)
+    fd = os.open(str(Path(d) / DL_LOCK_NAME), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB))
     except OSError:
@@ -303,42 +316,52 @@ def open_dir_lock(d, blocking):
         return None
     return fd
 
-def reclaim_cache_dirs(candidates, need_free, free_bytes, log_prefix):
-    """按最久未用顺序挑选能非阻塞拿到下载锁的目录，先确认可回收总量足够再删；不够就一个都不删。
-    删除时保留锁文件和空目录本身，避免与刚开始下载到同名目录的进程竞争。"""
-    picked, gain = [], 0
-    try:
-        for _mt, d in sorted(candidates):
-            if free_bytes + gain >= need_free:
-                break
-            try:
-                if d.is_symlink() or not d.is_dir():
+def reclaim_cache_dirs(candidates, need_free, free_bytes, log_prefix, free_fn=None):
+    """按最久未用顺序多轮挑选可加锁且具真实物理占用的目录，确认够用再删；跳过 0 字节空壳与纯稀疏目录。"""
+    remaining, any_reclaimed = sorted(candidates), False
+    while free_bytes < need_free and remaining:
+        picked, gain, next_rem = [], 0, []
+        try:
+            for idx, (_mt, d) in enumerate(remaining):
+                if free_bytes + gain >= need_free:
+                    next_rem.extend(remaining[idx:])
+                    break
+                try:
+                    if d.is_symlink() or not d.is_dir():
+                        continue
+                    fd = open_dir_lock(d, blocking=False)
+                except (OSError, ImportError):
                     continue
-                fd = open_dir_lock(d, blocking=False)
-            except (OSError, ImportError):
-                continue
-            if fd is None:
-                continue
-            picked.append((d, fd))
-            gain += dir_bytes(d)
-        if free_bytes + gain < need_free:
-            return False
-        for d, _fd in picked:
-            print(f"{log_prefix} 磁盘不足，清理最久未用的模型缓存：{d.name}", flush=True)
-            for child in d.iterdir():
-                if child.name == DL_LOCK_NAME:
+                if fd is None:
                     continue
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    try:
-                        child.unlink()
-                    except OSError:
-                        pass
-        return True
-    finally:
-        for _d, fd in picked:
-            os.close(fd)
+                sz = dir_bytes(d)
+                if sz <= 0:
+                    os.close(fd)
+                    continue
+                picked.append((d, fd))
+                gain += sz
+            if not picked or free_bytes + gain < need_free:
+                return any_reclaimed
+            for d, _fd in picked:
+                print(f"{log_prefix} 磁盘不足，清理最久未用的模型缓存：{d.name}", flush=True)
+                for child in d.iterdir():
+                    if child.name == DL_LOCK_NAME:
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        try:
+                            child.unlink()
+                        except OSError:
+                            pass
+            any_reclaimed = True
+        finally:
+            for _d, fd in picked:
+                os.close(fd)
+        if free_fn is None:
+            return True
+        free_bytes, remaining = free_fn(), next_rem
+    return any_reclaimed or free_bytes >= need_free
 
 def main():
     repo_id = (os.environ.get("NEXUS_GGUF_REPO") or "").strip()
@@ -408,22 +431,15 @@ def main():
     except ImportError:
         _dl_lock_fd = None
 
-    existing_bytes = sum(
-        (target_dir / f).stat().st_size
-        for f in selected_files
-        if (target_dir / f).is_file() and not (target_dir / f).is_symlink()
-    )
+    existing_bytes = sum((target_dir / f).stat().st_size for f in selected_files if (target_dir / f).is_file() and not (target_dir / f).is_symlink())
     total_bytes = sum(int(size_map.get(f, 0) or 0) for f in selected_files)
-    remain_needed = max(0, total_bytes - existing_bytes)
-    free_bytes = shutil.disk_usage(str(target_dir)).free
+    remain_needed, free_bytes = max(0, total_bytes - existing_bytes), shutil.disk_usage(str(target_dir)).free
     if remain_needed > 0 and free_bytes < int(remain_needed * 1.05):
         # 空间不足时按最久未使用顺序回收未在用、归属当前用户且未被下载锁占用的缓存目录；先算够再删。
         ensure_safe_cache_root(cache_root_path, my_uid=my_uid, create=False)
         protected = active_protected_dirs(cache_root, "nexus_gguf_path_*.txt")
         protected.add(target_dir.resolve())
-        others = []
-        # 升级前的 /tmp 旧缓存目录同样参与清理，否则旧版下载的大模型会一直占满磁盘。
-        roots = [(cache_root_path, protected)]
+        others, roots = [], [(cache_root_path, protected)]
         if legacy_root is not None:
             roots.append((legacy_root, active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt")))
         for root_dir, root_protected in roots:
@@ -436,50 +452,31 @@ def main():
                     if my_uid is not None and (st_d.st_uid != my_uid or (st_d.st_mode & 0o002) != 0):
                         continue
                     d_res = d.resolve()
-                    if d_res.parent != root_resolved or d_res in root_protected:
-                        continue
-                    others.append((st_d.st_mtime, d))
+                    if d_res.parent == root_resolved and d_res not in root_protected:
+                        others.append((st_d.st_mtime, d))
                 except OSError:
                     pass
-        if reclaim_cache_dirs(others, int(remain_needed * 1.05), free_bytes, "[GGUF 下载]"):
+        if reclaim_cache_dirs(others, int(remain_needed * 1.05), free_bytes, "[GGUF 下载]", free_fn=lambda: shutil.disk_usage(str(target_dir)).free):
             free_bytes = shutil.disk_usage(str(target_dir)).free
     if remain_needed > 0 and free_bytes < int(remain_needed * 1.05):
-        req_gb = remain_needed / (1024 ** 3)
-        need_gb = (remain_needed * 1.05) / (1024 ** 3)
-        free_gb = free_bytes / (1024 ** 3)
-        raise RuntimeError(
-            f"磁盘空间不足拦截：目标权重需约 {req_gb:.2f} GB（含 5% 冗余需 {need_gb:.2f} GB），"
-            f"但当前云卡仅剩 {free_gb:.2f} GB，已提前中止避免白等爆盘；请改选体积更小的量化档位或清理旧缓存后重试。"
-        )
+        req_gb, need_gb, free_gb = remain_needed / (1024 ** 3), (remain_needed * 1.05) / (1024 ** 3), free_bytes / (1024 ** 3)
+        raise RuntimeError(f"磁盘空间不足拦截：目标权重需约 {req_gb:.2f} GB（含 5% 冗余需 {need_gb:.2f} GB），但当前云卡仅剩 {free_gb:.2f} GB，已提前中止避免白等爆盘；请改选体积更小的量化档位或清理旧缓存后重试。")
 
     tot_gb_note = f"，总大小 {total_bytes / (1024 ** 3):.2f} GB，云卡剩盘 {free_bytes / (1024 ** 3):.2f} GB" if total_bytes > 0 else ""
-    print(
-        f"[星穹GGUF] 已选定档位 {label}（共 {len(selected_files)} 个文件，入口 {entry_file}{tot_gb_note}），"
-        f"正在下载模型权重 (downloading .gguf)...",
-        flush=True,
-    )
+    print(f"[星穹GGUF] 已选定档位 {label}（共 {len(selected_files)} 个文件，入口 {entry_file}{tot_gb_note}），正在下载模型权重 (downloading .gguf)...", flush=True)
 
     stop_evt = threading.Event()
     def _monitor():
-        last_b = dir_bytes(target_dir)
-        last_t = time.monotonic()
+        last_b, last_t = dir_bytes(target_dir), time.monotonic()
         while not stop_evt.wait(3.0):
-            cur_b = dir_bytes(target_dir)
-            cur_t = time.monotonic()
-            dt = max(0.1, cur_t - last_t)
-            spd = max(0.0, (cur_b - last_b) / dt)
-            print(fmt_progress(cur_b, total_bytes, spd), flush=True)
+            cur_b, cur_t = dir_bytes(target_dir), time.monotonic()
+            print(fmt_progress(cur_b, total_bytes, max(0.0, (cur_b - last_b) / max(0.1, cur_t - last_t))), flush=True)
             last_b, last_t = cur_b, cur_t
 
     mon_thread = threading.Thread(target=_monitor, daemon=True)
     mon_thread.start()
     try:
-        snapshot_download(
-            repo_id=repo_id,
-            allow_patterns=selected_files,
-            local_dir=str(target_dir),
-            max_workers=8,
-        )
+        snapshot_download(repo_id=repo_id, allow_patterns=selected_files, local_dir=str(target_dir), max_workers=8)
     finally:
         stop_evt.set()
         mon_thread.join(timeout=1.0)

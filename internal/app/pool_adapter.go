@@ -12,6 +12,17 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
+// 编译期护栏（X3-05）：确保 colabRuntimeBridge 始终满足算力池主接口、带用量清单扫描与单卡离线二次核验契约。
+var (
+	_ pool.ColabRuntimeOperator = (*colabRuntimeBridge)(nil)
+	_ interface {
+		ScanRemoteInventory(ctx context.Context, accountID string) ([]pool.RemoteAssignment, *colab.CCUInfo, error)
+	} = (*colabRuntimeBridge)(nil)
+	_ interface {
+		ConfirmRuntimeAbsent(ctx context.Context, accountID, endpoint string) (bool, error)
+	} = (*colabRuntimeBridge)(nil)
+)
+
 // ReleaseRuntime 满足 pool.ColabRuntimeOperator：执行原生谷歌运行时卸载与二次停费复核。
 func (b *colabRuntimeBridge) ReleaseRuntime(ctx context.Context, req pool.ReleaseRuntimeRequest) (bool, error) {
 	return b.releaseRuntime(ctx, req, true)
@@ -340,6 +351,9 @@ func (b *colabRuntimeBridge) scanRemoteInventory(ctx context.Context, accountID 
 			return nil, nil, err
 		}
 		rows, info, scanErr := profile.TryScanInventory(ctx, email)
+		if errors.Is(scanErr, colab.ErrCLIIdentityMismatch) {
+			b.EvictAccountCLICache(accountID)
+		}
 		if rows == nil && scanErr != nil {
 			return nil, nil, scanErr
 		}

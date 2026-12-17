@@ -99,19 +99,42 @@ def preflight(folder):
 
 
 def main():
+    out = sys.stdout
+    saved_fd1 = None
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            folder = prepare()
-    except InvalidSnapshot:
-        sys.exit("[分词器预检失败] 兼容分词器文件校验失败，请检查模型镜像或缓存。")
+        out_fd, err_fd = out.fileno(), sys.stderr.fileno()
+        if out_fd == 1 and err_fd >= 0:
+            out.flush()
+            sys.stderr.flush()
+            saved_fd1 = os.dup(1)
+            os.dup2(err_fd, 1)
     except Exception:
-        sys.exit("[分词器预检失败] 无法下载兼容分词器，请检查模型仓库连接。")
+        saved_fd1 = None
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            preflight(folder)
-    except Exception:
-        sys.exit("[分词器预检失败] 兼容分词器加载失败，请检查 Transformers 和 tokenizers 版本。")
-    print(folder)
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                folder = prepare()
+        except InvalidSnapshot:
+            sys.exit("[分词器预检失败] 兼容分词器文件校验失败，请检查模型镜像或缓存。")
+        except Exception:
+            sys.exit("[分词器预检失败] 无法下载兼容分词器，请检查模型仓库连接。")
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                preflight(folder)
+        except Exception:
+            sys.exit("[分词器预检失败] 兼容分词器加载失败，请检查 Transformers 和 tokenizers 版本。")
+    finally:
+        if saved_fd1 is not None:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            try:
+                os.dup2(saved_fd1, 1)
+            finally:
+                os.close(saved_fd1)
+    print(folder, file=out)
 
 
 if __name__ == "__main__":

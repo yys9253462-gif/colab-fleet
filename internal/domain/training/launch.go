@@ -34,6 +34,12 @@ func isTransitionalDeploymentStatus(status string) bool {
 // reserveNode 在同一事务内校验节点在线、独占锁、活跃部署冲突及同卡训练占用，并写入整理或训练任务。
 // SQLite 使用即时写事务；PostgreSQL 先锁显卡行，使同卡并发请求顺序化，而不同显卡仍可并行。
 func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec, query string, args ...any) error {
+	return s.reserveNodeWithVoiceCheck(ctx, nodeID, spec, "", "", query, args...)
+}
+
+// reserveNodeWithVoiceCheck 在 reserveNode 事务保护之上，当 voiceName 非空时额外原子校验服务器音色名
+// 未被音色库或其他保存服务器的活跃训练/归档任务占用，防止白耗显卡算力。
+func (s *Service) reserveNodeWithVoiceCheck(ctx context.Context, nodeID string, spec ModelSpec, excludeJobID, voiceName, query string, args ...any) error {
 	return db.RunWithRetry(ctx, 3, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
@@ -78,6 +84,34 @@ func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec
 		}
 		if guards != 0 {
 			return fmt.Errorf("%w: 这张卡正在执行节点操作，请稍后重试", ErrConflict)
+		}
+
+		if cleanVoice := strings.TrimSpace(voiceName); cleanVoice != "" {
+			voiceKey := strings.ToLower(cleanVoice)
+			if s.store.Dialect == db.DialectPostgres {
+				// PostgreSQL 默认读已提交隔离级别下，单卡 pool_nodes 行锁无法互斥跨不同节点并发启动同名服务器音色；
+				// 按归一化小写音色名追加事务级咨询锁，保证同名重名校验原子串行且不阻塞不同音色并发。
+				if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "training_voice_name:"+voiceKey); err != nil {
+					return err
+				}
+			}
+			var existingVoices int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM voice_profiles WHERE name_key = ?", voiceKey).Scan(&existingVoices); err != nil {
+				return err
+			}
+			if existingVoices > 0 {
+				return fmt.Errorf("%w: 已存在同名音色「%s」", ErrInvalid, cleanVoice)
+			}
+			var activeSameName int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM training_jobs WHERE id <> ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND save_server = 1 AND status IN (?, ?)`,
+				excludeJobID, cleanVoice, StatusTraining, StatusSaving,
+			).Scan(&activeSameName); err != nil {
+				return err
+			}
+			if activeSameName > 0 {
+				return fmt.Errorf("%w: 已有同名音色「%s」正在训练或保存，请等它结束或改用其他名称", ErrConflict, cleanVoice)
+			}
 		}
 
 		// 校验同卡活跃模型部署冲突：正在启动/下载中的部署，或其他非目标语音模型的在线部署，均会与训练争抢显存。

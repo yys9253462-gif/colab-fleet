@@ -18,7 +18,7 @@ else
 fi
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 {{HF_ENV}}
 {{RUN_DIR}}
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_gguf_runner_${NEXUS_GGUF_PORT}.sh"
@@ -29,7 +29,7 @@ cat <<'__NEXUS_GGUF_RUNNER__' > "$RUNNER_SCRIPT"
 set -e
 umask 077
 echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_GGUF_PORT}.pid" 2>/dev/null || true
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
 if "${NEXUS_MM_PY:-python3}" -c "import hf_transfer" >/dev/null 2>&1; then
   export HF_HUB_ENABLE_HF_TRANSFER="1"
@@ -39,22 +39,40 @@ fi
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
 
-# 阶段 A：按需自动安装原生 CUDA 加速 llama-server（已有且支持 --jinja 则 0 秒跳过，旧版则自动升级）
-if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1 && llama-server --help 2>&1 | grep -q -- "--jinja"; then
+# 注入 Colab CUDA 12/13 驱动与共享库路径，保障 libggml-cuda.so 在 --version 自检与真卡卸载阶段均生效
+__nexus_export_cuda_libs() {
+  for _ndir in /usr/lib64-nvidia /usr/local/lib/python*/dist-packages/nvidia/*/lib /usr/lib/python*/dist-packages/nvidia/*/lib /usr/local/cuda/lib64; do
+    if [ -d "$_ndir" ]; then
+      case ":${LD_LIBRARY_PATH:-}:" in *":${_ndir}:"*) ;; *) export LD_LIBRARY_PATH="${_ndir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ;; esac
+    fi
+  done
+}
+__nexus_llama_server_usable() {
+  command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1
+}
+__nexus_export_cuda_libs
+
+# 阶段 A：按需自动安装原生 CUDA 加速 llama-server（已有且 --version 与 --jinja 均通过则 0 秒跳过，旧版或损坏则自动重装）
+if __nexus_llama_server_usable && llama-server --help 2>&1 | grep -q -- "--jinja"; then
   echo "[自检通过] 已检测到支持 Jinja 工具调用的原生 llama-server，跳过重复安装"
 else
   if command -v llama-server >/dev/null 2>&1; then
-    echo "[引擎升级] 检测到节点现有 llama-server 版本偏旧（未支持 --jinja 工具调用），正在拉取新版..."
+    if ! llama-server --version >/dev/null 2>&1; then
+      echo "[引擎修复] 检测到节点现有 llama-server 无法正常执行（疑似动态库不兼容），正在重新拉取..."
+    else
+      echo "[引擎升级] 检测到节点现有 llama-server 版本偏旧（未支持 --jinja 工具调用），正在拉取新版..."
+    fi
   fi
   python3 - <<'__NEXUS_GGUF_INSTALLER__'
 {{GGUF_INSTALLER_PY}}
 __NEXUS_GGUF_INSTALLER__
 fi
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
-if ! command -v llama-server >/dev/null 2>&1; then
-  echo "[兼容兜底] 原生 llama-server 暂不可用，确保 llama-cpp-python[server] 可用..."
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+__nexus_export_cuda_libs
+if ! __nexus_llama_server_usable; then
+  echo "[兼容兜底] 原生 llama-server 暂不可用或 --version 自检未通过，确保 llama-cpp-python[server] 可用..."
   if command -v nvidia-smi >/dev/null 2>&1; then
-    echo "[性能告警] __NEXUS_CPU_FALLBACK__ 检测到 GPU 但原生 CUDA llama-server 安装失败，pip 版 llama-cpp-python 默认为 CPU 构建，推理会显著变慢；请查看上方安装日志后重新部署"
+    echo "[性能告警] __NEXUS_CPU_FALLBACK__ 检测到 GPU 但原生 CUDA llama-server 不可用，pip 版 llama-cpp-python 默认为 CPU 构建，推理会显著变慢；请查看上方安装日志后重新部署"
   fi
   python3 -c "import llama_cpp" >/dev/null 2>&1 || python3 -m pip install -q -U "llama-cpp-python[server]" || true
 fi
@@ -81,11 +99,8 @@ if [ -z "$LOCAL_GGUF" ] || [ ! -f "$LOCAL_GGUF" ]; then
   exit 1
 fi
 echo "[星穹GGUF] 权重已就绪，开始加载模型：$LOCAL_GGUF"
-# 注入 Colab CUDA 12/13 驱动与共享库路径，保障 libggml-cuda.so 真卡卸载生效
-for _ndir in /usr/lib64-nvidia /usr/local/lib/python*/dist-packages/nvidia/*/lib /usr/lib/python*/dist-packages/nvidia/*/lib /usr/local/cuda/lib64; do
-  [ -d "$_ndir" ] && export LD_LIBRARY_PATH="${_ndir}:${LD_LIBRARY_PATH:-}"
-done
-if command -v llama-server >/dev/null 2>&1; then
+__nexus_export_cuda_libs
+if __nexus_llama_server_usable; then
   echo "[星穹GGUF] 探测加速设备列表："
   llama-server --list-devices 2>/dev/null | head -n 6 || true
   LLAMA_HELP="$(llama-server --help 2>&1 || true)"

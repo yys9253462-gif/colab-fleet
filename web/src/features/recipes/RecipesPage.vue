@@ -186,6 +186,13 @@ const {
   handlePickCapability, toggleStar, resetAllFilters
 } = useRecipeFilters(recipes, currentGuideNode, selectedGuideNodeId);
 
+// 打开部署向导时主动拉取最新节点缓存，避免停留期间外部独占锁变化未及时同步
+function openDeployWizard(rec: RecipeOut): void {
+  deployTarget.value = rec;
+  deployOpen.value = true;
+  void nodesQuery.refetch();
+}
+
 // 支持从「我的在线模型」失败卡片一键直达重新弹出对应模型的部署向导
 watch(
   [() => route.query.deployRecipe, recipes],
@@ -193,8 +200,7 @@ watch(
     if (typeof recipeId !== "string" || !recipeId.trim() || list.length === 0) return;
     const matched = list.find((r) => r.id === recipeId.trim());
     if (matched) {
-      deployTarget.value = matched;
-      deployOpen.value = true;
+      openDeployWizard(matched);
       const query = { ...route.query };
       delete query.deployRecipe;
       void router.replace({ path: "/recipes", query });
@@ -545,7 +551,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
         @matrix="openMatrixFor"
         @clone="requestCloneRecipe"
         @export="(r) => exportMutation.mutate(r)"
-        @deploy="(r) => { deployTarget = r; deployOpen = true; }"
+        @deploy="openDeployWizard"
         @open-running="openRunningRecipe"
         @pick-capability="handlePickCapability"
         @race="goRaceForRecipe"
@@ -563,7 +569,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
       v-model:open="compareOpen"
       :models="comparedModels"
       :max-active-vram-gb="maxActiveVramGb"
-      @deploy="(r) => { compareOpen = false; deployTarget = r; deployOpen = true; }"
+      @deploy="(r) => { compareOpen = false; openDeployWizard(r); }"
       @race="goRaceForRecipe"
       @remove="(id) => { compareIds = compareIds.filter((x) => x !== id); }"
       @clear="compareIds = []"
@@ -573,9 +579,11 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
       v-model:open="deployOpen"
       :recipe="deployTarget"
       :nodes="nodes"
+      :nodes-updated-at="nodesQuery.dataUpdatedAt.value"
       :active-deployments="activeDeployments"
       :preferred-node-id="selectedGuideNodeId || undefined"
       @deployed="refreshAfterDeploy"
+      @refresh-nodes="void nodesQuery.refetch()"
     />
     <ImportRecipeModal
       v-if="importOpen"

@@ -363,6 +363,9 @@ func (s *Service) ImportCustomRecipe(ctx context.Context, req RecipeImportReques
 	if defaultQuant == "" {
 		defaultQuant = "bf16"
 	}
+	if err := validateRecipeDefaultQuant(defaultQuant); err != nil {
+		return RecipeOut{}, err
+	}
 	if req.SourceURL != "" {
 		if err := validateHTTPURL(req.SourceURL); err != nil {
 			return RecipeOut{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
@@ -372,6 +375,12 @@ func (s *Service) ImportCustomRecipe(ctx context.Context, req RecipeImportReques
 	modelRepo := strings.TrimSpace(req.ModelRepo)
 	if modelRepo == "" {
 		modelRepo = strings.TrimSpace(toString(req.WorkflowJSON["model_id"]))
+	}
+	if modelRepo == "" {
+		modelRepo = strings.TrimSpace(toString(req.WorkflowJSON["model_name"]))
+	}
+	if err := validateRecipeModelRepo(modelRepo); err != nil {
+		return RecipeOut{}, err
 	}
 	extracted := extractTunableParams(req.WorkflowJSON)
 	wfBytes, err := json.Marshal(req.WorkflowJSON)
@@ -586,8 +595,8 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 	oldRepo, oldQuant := rec.ModelRepo, rec.DefaultQuant
 	if req.ModelRepo != nil {
 		v := strings.TrimSpace(*req.ModelRepo)
-		if len(v) > 200 || hasDisallowedControl(v, false) {
-			return RecipeOut{}, fmt.Errorf("%w: 模型仓库标识非法", ErrBadRequest)
+		if err := validateRecipeModelRepo(v); err != nil {
+			return RecipeOut{}, err
 		}
 		rec.ModelRepo = v
 		changed = true
@@ -605,8 +614,8 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 	}
 	if req.DefaultQuant != nil {
 		v := strings.TrimSpace(*req.DefaultQuant)
-		if len(v) > 64 || hasDisallowedControl(v, false) {
-			return RecipeOut{}, fmt.Errorf("%w: 默认精度非法", ErrBadRequest)
+		if err := validateRecipeDefaultQuant(v); err != nil {
+			return RecipeOut{}, err
 		}
 		rec.DefaultQuant = v
 		changed = true
@@ -633,14 +642,14 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		rec.WorkflowJSON = nextWF
 		rec.ExtractedParams = extractTunableParams(rec.WorkflowJSON)
 		changed = true
-	} else {
-		// 编辑表单未改高级工作流时，部署与显存预检仍优先读工作流和可调参数，需同步表列的实际改动。
-		syncRecipeRepoAndQuant(&rec, oldRepo, oldQuant)
 	}
 	if req.StartCommand != nil {
 		cleanCmd := strings.ReplaceAll(strings.ReplaceAll(*req.StartCommand, "\r\n", "\n"), "\r", "\n")
 		if hasDisallowedControl(cleanCmd, true) {
 			return RecipeOut{}, fmt.Errorf("%w: start_command 包含非法控制字符", ErrBadRequest)
+		}
+		if rec.WorkflowJSON == nil {
+			rec.WorkflowJSON = map[string]any{}
 		}
 		rec.WorkflowJSON["start_command"] = cleanCmd
 		rec.WorkflowJSON["use_custom_start_command"] = strings.TrimSpace(cleanCmd) != ""
@@ -648,6 +657,10 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 			return RecipeOut{}, err
 		}
 		changed = true
+	}
+	if req.WorkflowJSON == nil {
+		// 须在写入 start_command 之后再同步仓库与量化，确保自定义启动命令中的 {quant_tag}/{quantization} 键判定准确。
+		syncRecipeRepoAndQuant(&rec, oldRepo, oldQuant)
 	}
 	portPtr := req.ServicePort
 	if portPtr == nil {
@@ -788,6 +801,20 @@ func validatedWorkflow(wf map[string]any) (map[string]any, error) {
 	return nextWF, nil
 }
 
+func validateRecipeModelRepo(v string) error {
+	if len(v) > 200 || hasDisallowedControl(v, false) {
+		return fmt.Errorf("%w: 模型仓库标识非法", ErrBadRequest)
+	}
+	return nil
+}
+
+func validateRecipeDefaultQuant(v string) error {
+	if len(v) > 64 || hasDisallowedControl(v, false) {
+		return fmt.Errorf("%w: 默认精度非法", ErrBadRequest)
+	}
+	return nil
+}
+
 func validatePorts(nextWF map[string]any) error {
 	for _, pk := range []string{"port", "service_port"} {
 		if rawP, exists := nextWF[pk]; exists && rawP != nil {
@@ -805,22 +832,91 @@ var quantLabelAliases = map[string][]string{
 	"fp16": {"fp16", "bf16"}, "bf16": {"bf16"},
 }
 
+// normalizeVLLMQuantValue 将表列 default_quant 映射为 vLLM 工作流可识别的标准量化名；
+// 无选项列表时保持 fp16 不降格为 bf16，标准预量化名（awq/gptq/fp8/nvfp4 等）原样保留。
+func normalizeVLLMQuantValue(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "int4", "bnb", "nf4", "bitsandbytes":
+		return "bitsandbytes"
+	case "fp16":
+		return "fp16"
+	case "bf16":
+		return "bf16"
+	case "fp8":
+		return "fp8"
+	case "nvfp4":
+		return "nvfp4"
+	case "mxfp4":
+		return "mxfp4"
+	case "awq":
+		return "awq"
+	case "gptq":
+		return "gptq"
+	case "int8":
+		return "int8"
+	case "bf16_nvfp4_kv":
+		return "bf16_nvfp4_kv"
+	default:
+		return ""
+	}
+}
+
+// normalizeGGUFQuantTag 校验并返回 GGUF 量化档位标签（去除首尾空白并确保不含内部空白）。
+func normalizeGGUFQuantTag(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" || strings.ContainsAny(clean, " \t\r\n") {
+		return ""
+	}
+	return clean
+}
+
 func syncRecipeRepoAndQuant(rec *RecipeOut, oldRepo, oldQuant string) {
 	if rec.WorkflowJSON == nil {
 		rec.WorkflowJSON = map[string]any{}
 	}
-	if repo := rec.ModelRepo; repo != "" && repo != oldRepo {
-		if _, ok := rec.WorkflowJSON["model_id"]; ok {
-			rec.WorkflowJSON["model_id"] = repo
-		}
+	repoChanged := rec.ModelRepo != "" && rec.ModelRepo != oldRepo
+	if repoChanged {
+		repo := rec.ModelRepo
+		_, hasWFModelID := rec.WorkflowJSON["model_id"]
+		hasParamModelID := false
 		for _, p := range rec.ExtractedParams {
 			if p["key"] == "model_id" {
 				p["default"] = repo
+				hasParamModelID = true
+			}
+		}
+		if hasWFModelID {
+			rec.WorkflowJSON["model_id"] = repo
+		} else if _, hasWFModelName := rec.WorkflowJSON["model_name"]; hasWFModelName {
+			rec.WorkflowJSON["model_name"] = repo
+		}
+		if !hasWFModelID && !hasParamModelID {
+			for _, p := range rec.ExtractedParams {
+				if p["key"] == "model_name" {
+					p["default"] = repo
+				}
+			}
+		}
+		if isPrequantizedRepo(rec.ModelRepo, rec.DefaultQuant) {
+			// 换仓为原生预量化仓库时，无论 default_quant 是否变更或是否命中旧枚举，均主动删除 quantization 的陈旧动态量化选项。
+			nonBNBINT4 := isNativeNonBNBINT4Repo(rec.ModelRepo)
+			keepExplicitBNB := strings.EqualFold(strings.TrimSpace(rec.DefaultQuant), "bitsandbytes") || strings.EqualFold(strings.TrimSpace(rec.DefaultQuant), "bnb")
+			for _, p := range rec.ExtractedParams {
+				if p["key"] == "quantization" {
+					delete(p, "options")
+					if nonBNBINT4 && !keepExplicitBNB {
+						p["default"] = ""
+					}
+				}
+			}
+			if nonBNBINT4 && !keepExplicitBNB {
+				// 克隆带 bitsandbytes 的动态量化配方换仓为非 bnb 原生 INT4 仓时，清除残留动态量化配置，交由 vLLM 自动识别。
+				delete(rec.WorkflowJSON, "quantization")
 			}
 		}
 	}
-	quant := rec.DefaultQuant
-	if quant == "" || strings.EqualFold(quant, oldQuant) {
+	quant := strings.TrimSpace(rec.DefaultQuant)
+	if quant == "" {
 		return
 	}
 	_, quantKey := memoryParamKeys(*rec)
@@ -831,22 +927,41 @@ func syncRecipeRepoAndQuant(rec *RecipeOut, oldRepo, oldQuant string) {
 		}
 	}
 	_, inWorkflow := rec.WorkflowJSON[quantKey]
-	if param == nil && !inWorkflow {
+	customPlaceholder := ResolveAdapter(*rec).EngineKind() == "custom" &&
+		strings.Contains(toString(rec.WorkflowJSON["start_command"]), "{"+quantKey+"}")
+	if strings.EqualFold(quant, oldQuant) && !(customPlaceholder && param == nil && !inWorkflow) {
 		return
 	}
-	candidates := append([]string{strings.ToLower(quant)}, quantLabelAliases[strings.ToLower(quant)]...)
+	if param == nil && !inWorkflow && !customPlaceholder {
+		return
+	}
+	lowerQuant := strings.ToLower(quant)
+	candidates := append([]string{lowerQuant}, quantLabelAliases[lowerQuant]...)
 	value := ""
 	var options []any
-	switch v := param["options"].(type) {
-	case []any:
-		options = v
-	case []string:
-		for _, o := range v {
-			options = append(options, o)
+	if param != nil {
+		switch v := param["options"].(type) {
+		case []any:
+			options = v
+		case []string:
+			for _, o := range v {
+				options = append(options, o)
+			}
 		}
 	}
 	if len(options) > 0 {
-		for _, c := range candidates {
+		matchCandidates := candidates
+		if repoChanged {
+			// 换仓后旧选项可能已过时，仅接受精确命中（或 int4->bitsandbytes 等确定别名），
+			// 不将新仓库的 fp16 强行降格为旧选项里的 bf16。
+			matchCandidates = []string{lowerQuant}
+			if quantKey == "quantization" {
+				if norm := normalizeVLLMQuantValue(quant); norm != "" && norm != lowerQuant {
+					matchCandidates = append(matchCandidates, norm)
+				}
+			}
+		}
+		for _, c := range matchCandidates {
 			for _, o := range options {
 				if strings.EqualFold(toString(o), c) {
 					value = toString(o)
@@ -857,16 +972,47 @@ func syncRecipeRepoAndQuant(rec *RecipeOut, oldRepo, oldQuant string) {
 				break
 			}
 		}
-	} else if quantKey == "quantization" {
-		value = candidates[len(candidates)-1]
+		if value == "" {
+			switch quantKey {
+			case "quantization":
+				if isNativeNonBNBINT4Repo(rec.ModelRepo) && strings.EqualFold(quant, "int4") {
+					value = "int4"
+				} else {
+					value = normalizeVLLMQuantValue(quant)
+				}
+			case "quant_tag":
+				value = normalizeGGUFQuantTag(quant)
+			}
+			if value != "" && param != nil {
+				if repoChanged {
+					// 同步换仓且新量化超出旧选项时清理陈旧静态枚举，避免后续部署界面锁死旧选项。
+					delete(param, "options")
+				} else {
+					param["options"] = append(options, value)
+				}
+			}
+		}
+	} else {
+		switch quantKey {
+		case "quantization":
+			if isNativeNonBNBINT4Repo(rec.ModelRepo) && strings.EqualFold(quant, "int4") {
+				value = "int4"
+			} else {
+				value = normalizeVLLMQuantValue(quant)
+			}
+		case "quant_tag":
+			value = normalizeGGUFQuantTag(quant)
+		}
 	}
 	if value == "" {
 		return
 	}
-	if inWorkflow {
+	if inWorkflow || customPlaceholder {
 		rec.WorkflowJSON[quantKey] = value
 	}
 	if param != nil {
 		param["default"] = value
+	} else if customPlaceholder {
+		rec.ExtractedParams = append(rec.ExtractedParams, extractTunableParams(map[string]any{quantKey: value})...)
 	}
 }

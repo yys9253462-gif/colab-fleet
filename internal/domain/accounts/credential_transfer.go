@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -102,6 +103,7 @@ type transferOAuthClient struct {
 }
 
 type transferBatch struct {
+	ID          string  `json:"id,omitempty"`
 	GrantedCU   float64 `json:"granted_cu"`
 	RemainingCU float64 `json:"remaining_cu"`
 	GrantedAt   string  `json:"granted_at"`
@@ -554,8 +556,30 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 			needClient = true
 		}
 		acc.Batches = make([]transferBatch, 0, len(batches[r.id]))
+		existingBatchIDs := make(map[string]struct{}, len(batches[r.id]))
 		for _, b := range batches[r.id] {
-			acc.Batches = append(acc.Batches, transferBatch{GrantedCU: b.grantedCU, RemainingCU: b.remainingCU, GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, Note: b.note})
+			existingBatchIDs[b.id] = struct{}{}
+			var manualID string
+			if slices.Contains(acc.OfficialSnapshot.ManualBatchIDs, b.id) {
+				manualID = b.id
+			}
+			acc.Batches = append(acc.Batches, transferBatch{ID: manualID, GrantedCU: b.grantedCU, RemainingCU: b.remainingCU, GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, Note: b.note})
+		}
+		if len(acc.OfficialSnapshot.ManualBatchIDs) > 0 {
+			acc.OfficialSnapshot.ManualBatchIDs = slices.DeleteFunc(acc.OfficialSnapshot.ManualBatchIDs, func(id string) bool {
+				_, ok := existingBatchIDs[id]
+				return !ok
+			})
+		}
+		if len(acc.OfficialSnapshot.ManualBatchAmounts) > 0 {
+			for id := range acc.OfficialSnapshot.ManualBatchAmounts {
+				if _, ok := existingBatchIDs[id]; !ok {
+					delete(acc.OfficialSnapshot.ManualBatchAmounts, id)
+				}
+			}
+			if len(acc.OfficialSnapshot.ManualBatchAmounts) == 0 {
+				acc.OfficialSnapshot.ManualBatchAmounts = nil
+			}
 		}
 		payload.Accounts = append(payload.Accounts, acc)
 	}

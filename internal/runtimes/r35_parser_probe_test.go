@@ -30,7 +30,9 @@ func findBashBinary() string {
 func findPythonBinary() string {
 	for _, cand := range []string{"python", "python3"} {
 		if p, err := exec.LookPath(cand); err == nil {
-			return p
+			if exec.Command(p, "--version").Run() == nil {
+				return p
+			}
 		}
 	}
 	return ""

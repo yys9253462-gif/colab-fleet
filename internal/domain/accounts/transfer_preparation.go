@@ -17,6 +17,7 @@ import (
 )
 
 type preparedTransferBatch struct {
+	sourceID    string
 	grantedCU   float64
 	remainingCU float64
 	grantedAt   string
@@ -71,6 +72,7 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 
 	row.alias, row.email, row.tier, row.role, row.note, row.status = alias, email, tier, role, note, status
 	row.batches = make([]preparedTransferBatch, 0, len(acc.Batches))
+	seenBatchIDs := make(map[string]struct{}, len(acc.Batches))
 	for _, b := range acc.Batches {
 		granted, ok := parseISOUTC(b.GrantedAt)
 		expires, valid := parseISOUTC(b.ExpiresAt)
@@ -81,7 +83,18 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 		if noteErr != nil {
 			return fmt.Errorf("%w：计算单元批次备注包含非法字符", ErrInvalidInput)
 		}
+		sourceID := strings.TrimSpace(b.ID)
+		if len(sourceID) > 128 || strings.IndexFunc(sourceID, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+			return fmt.Errorf("%w：计算单元批次标识包含非法字符", ErrInvalidInput)
+		}
+		if sourceID != "" {
+			if _, dup := seenBatchIDs[sourceID]; dup {
+				return fmt.Errorf("%w：同一账号的计算单元批次标识存在重复", ErrInvalidInput)
+			}
+			seenBatchIDs[sourceID] = struct{}{}
+		}
 		row.batches = append(row.batches, preparedTransferBatch{
+			sourceID:    sourceID,
 			grantedCU:   round4(b.GrantedCU),
 			remainingCU: round4(b.RemainingCU),
 			grantedAt:   formatISOUTC(granted),

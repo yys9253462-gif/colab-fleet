@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +14,10 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 )
 
-const defaultStartingWatcherInterval = 15 * time.Second
+const (
+	defaultStartingWatcherInterval = 15 * time.Second
+	startingWatcherBatchLimit      = 20
+)
 
 // StartStartingWatcher 启动轻量后台定时巡检协程，默认每 15 秒扫描处于 starting/loading/downloading 的部署，
 // 驱动其根据真实远端探针自动翻转至 running 或 failed，监听 ctx.Done() 优雅退出。
@@ -39,10 +43,23 @@ func (s *Service) RunStartingWatcher(ctx context.Context, interval ...time.Durat
 	}
 }
 
+// startingDeploymentsQuerySQL 不带 ORDER BY / LIMIT，确保 SQLite 与 PostgreSQL 精准命中
+// idx_recipe_deployments_mode_status(mode, status) 定位少量启动中部署，避免 0044 复合索引
+// (mode, created_at DESC, id DESC) 在常态无启动中部署时回表全扫全部历史记录；
+// 扫描结果在 Go 内存按 created_at DESC, id DESC 排序并截断前 20 条，并通过只读连接池执行避免抢占 SQLite 单写连接。
+const startingDeploymentsQuerySQL = `
+SELECT id, created_at FROM recipe_deployments
+WHERE mode = ? AND status IN ('starting', 'loading', 'downloading')`
+
+type startingDeploymentCandidate struct {
+	id        string
+	createdAt string
+}
+
 // ProbeStartingDeploymentsOnce 单轮巡检当前模式下处于启动中/下载中/加载中的部署，返回实际探测数量。
-// 通过分布式互斥锁防止多 worker 副本并发重复探针轰炸远端节点；严守 SQLite 单连接池防死锁纪律，先完整读出 ID 切片并关闭 rows。
+// 通过分布式互斥锁防止多 worker 副本并发重复探针轰炸远端节点；扫描查询走只读连接池 s.store.Reader()，先完整读出候选切片并关闭 rows。
 func (s *Service) ProbeStartingDeploymentsOnce(ctx context.Context) int {
-	if s.store == nil || s.store.SQL == nil || s.executor == nil {
+	if s.store == nil || s.store.Reader() == nil || s.executor == nil {
 		return 0
 	}
 	mode := s.currentMode(ctx)
@@ -58,28 +75,48 @@ func (s *Service) ProbeStartingDeploymentsOnce(ctx context.Context) int {
 		defer release()
 	}
 
-	rows, err := s.store.SQL.QueryContext(ctx, `
-SELECT id FROM recipe_deployments
-WHERE mode = ? AND status IN ('starting', 'loading', 'downloading')
-ORDER BY created_at DESC LIMIT 20`, mode)
+	rows, err := s.store.Reader().QueryContext(ctx, startingDeploymentsQuerySQL, mode)
 	if err != nil {
 		return 0
 	}
-	var ids []string
+	var candidates []startingDeploymentCandidate
 	for rows.Next() {
-		var id string
-		if scanErr := rows.Scan(&id); scanErr == nil && strings.TrimSpace(id) != "" {
-			ids = append(ids, strings.TrimSpace(id))
+		var id, createdAt string
+		if scanErr := rows.Scan(&id, &createdAt); scanErr == nil && strings.TrimSpace(id) != "" {
+			candidates = append(candidates, startingDeploymentCandidate{
+				id:        strings.TrimSpace(id),
+				createdAt: createdAt,
+			})
 		}
 	}
 	_ = rows.Close()
 
+	// 在 Go 内存严格按 created_at DESC, id DESC 排序并截断前 20 条，与原 SQL 排序语义完全一致。
+	slices.SortFunc(candidates, func(a, b startingDeploymentCandidate) int {
+		if a.createdAt != b.createdAt {
+			if a.createdAt > b.createdAt {
+				return -1
+			}
+			return 1
+		}
+		if a.id > b.id {
+			return -1
+		}
+		if a.id < b.id {
+			return 1
+		}
+		return 0
+	})
+	if len(candidates) > startingWatcherBatchLimit {
+		candidates = candidates[:startingWatcherBatchLimit]
+	}
+
 	probed := 0
-	for _, id := range ids {
+	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
-		if _, pErr := s.GetDeploymentLiveStatus(ctx, id); pErr == nil {
+		if _, pErr := s.GetDeploymentLiveStatus(ctx, cand.id); pErr == nil {
 			probed++
 		}
 	}

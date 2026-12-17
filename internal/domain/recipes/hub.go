@@ -19,9 +19,14 @@ import (
 var ErrHubUpstream = errors.New("连接开源模型社区失败")
 
 var (
-	validHubRepoIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$`)
-	paramsBGuessRe   = regexp.MustCompile(`(?i)(?:^|[-_./\s])(\d{1,3}(?:\.\d{1,2})?)b(?:$|[-_./\s])`)
+	validHubRepoIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$`)
+	paramsBGuessRe    = regexp.MustCompile(`(?i)(?:^|[-_./\s])(\d{1,3}(?:\.\d{1,2})?)b(?:$|[-_./\s])`)
+	nativeNVFP4RepoRe = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])NVFP4(?:$|[^A-Z0-9])`)
 )
+
+func isNativeNVFP4Repo(repoID string) bool {
+	return nativeNVFP4RepoRe.MatchString(strings.TrimSpace(repoID))
+}
 
 // unwrapRecipeImportEnvelope 兼容直接粘贴导出信封 JSON（或含嵌套 recipe 字段的对象）导入为自定义配方。
 func unwrapRecipeImportEnvelope(req RecipeImportRequest) RecipeImportRequest {
@@ -298,14 +303,16 @@ func (s *Service) ImportHubModel(ctx context.Context, req HubImportRequest, acto
 		switch {
 		case isGGUF:
 			quant = "Q4_K_M"
-		case isNativeFP8Repo(repoID):
-			quant = "fp8"
 		default:
-			quant = "bf16"
+			if preq := detectNativePrequantQuant(repoID); preq != "" {
+				quant = preq
+			} else {
+				quant = "bf16"
+			}
 		}
 	}
 
-	workflow := buildHubWorkflow(repoID, cat, quant, isGGUF)
+	workflow := buildHubWorkflowWithMeta(repoID, cat, quant, isGGUF, meta.PipelineTag, meta.Tags)
 	estVRAM, estDisk, defaultGPU := estimateHubResources(cat, paramsB, quant, isGGUF)
 
 	displayName := strings.TrimSpace(req.Name)
@@ -419,6 +426,9 @@ func inferHubCategory(repoID, pipelineTag string, tags []string, hint string) st
 	case strings.Contains(lowPipe, "audio") || strings.Contains(lowPipe, "speech"):
 		return "audio"
 	}
+	if isHubASRModel(repoID, pipelineTag, tags) {
+		return "audio"
+	}
 	if strings.Contains(lowRepo, "uncensored") || strings.Contains(lowRepo, "abliterated") || strings.Contains(lowRepo, "heretic") {
 		return "uncensored"
 	}
@@ -491,7 +501,28 @@ func extractLicenseFromTags(tags []string) string {
 	return ""
 }
 
+func isHubASRModel(repoID, pipelineTag string, tags []string) bool {
+	lowPipe := strings.ToLower(strings.TrimSpace(pipelineTag))
+	if lowPipe == "automatic-speech-recognition" {
+		return true
+	}
+	if lowPipe != "" {
+		return false
+	}
+	for _, t := range tags {
+		if strings.EqualFold(strings.TrimSpace(t), "automatic-speech-recognition") {
+			return true
+		}
+	}
+	lowRepo := strings.ToLower(strings.TrimSpace(repoID))
+	return strings.Contains(lowRepo, "whisper") || strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr")
+}
+
 func buildHubWorkflow(repoID, category, quant string, isGGUF bool) map[string]any {
+	return buildHubWorkflowWithMeta(repoID, category, quant, isGGUF, "", nil)
+}
+
+func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipelineTag string, tags []string) map[string]any {
 	switch category {
 	case "image":
 		return map[string]any{
@@ -518,6 +549,25 @@ func buildHubWorkflow(repoID, category, quant string, isGGUF bool) map[string]an
 			"packages":     []string{"diffusers", "transformers", "accelerate", "imageio", "imageio-ffmpeg"},
 		}
 	case "audio":
+		if isHubASRModel(repoID, pipelineTag, tags) {
+			lowRepo := strings.ToLower(repoID)
+			pipeKind := "whisper_asr"
+			pkgs := []string{"huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}
+			if strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr") {
+				pipeKind = "sensevoice_asr"
+				pkgs = []string{"huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"}
+			}
+			return map[string]any{
+				"engine":           "transformers-audio",
+				"gateway_protocol": "audio-transcriptions",
+				"pipeline_kind":    pipeKind,
+				"model_id":         repoID,
+				"port":             8090,
+				"service_port":     8090,
+				"health_path":      "/health",
+				"packages":         pkgs,
+			}
+		}
 		return map[string]any{
 			"engine":       "tts-server",
 			"model_id":     repoID,
@@ -540,16 +590,21 @@ func buildHubWorkflow(repoID, category, quant string, isGGUF bool) map[string]an
 				"packages":     []string{"huggingface_hub"},
 			}
 		}
-		return map[string]any{
+		wf := map[string]any{
 			"engine":        "vllm",
 			"model_id":      repoID,
 			"port":          8000,
 			"service_port":  8000,
 			"health_path":   "/v1/models",
-			"quantization":  quant,
 			"max_model_len": 16384,
 			"packages":      []string{"vllm"},
 		}
+		// 非 bitsandbytes 的原生 INT4/4bit 仓库保留 default_quant="int4" 用于显存估算，
+		// 不向 workflow_json 写入 "quantization":"int4"，避免 vLLM 强注冲突的 bitsandbytes 参数。
+		if !(isNativeNonBNBINT4Repo(repoID) && strings.EqualFold(quant, "int4")) {
+			wf["quantization"] = quant
+		}
+		return wf
 	}
 }
 

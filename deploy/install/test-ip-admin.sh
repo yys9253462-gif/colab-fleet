@@ -56,6 +56,54 @@ with http.server.HTTPServer(("127.0.0.1",0),Status) as srv:
         "port": str(srv.server_port), "data": str(linked_dir), "PATH": "/usr/bin:/bin"
     }, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
     assert r.returncode != 0, "未拦截符号链接父目录"
+
+    # S54 P2-66 场景 1：umask 077 下无 -shm/-wal 的 WAL 库调用 ensure_admin，绝不得在数据目录遗留 -shm/-wal。
+    wal_dir = pathlib.Path.cwd() / "s54-wal-clean"
+    wal_dir.mkdir()
+    wal_db = wal_dir / "nexus_v2.db"
+    with sqlite3.connect(wal_db) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE admin_auth(id INTEGER PRIMARY KEY, using_default_password INTEGER)")
+        db.execute("INSERT INTO admin_auth VALUES(1, 0)")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for suffix in ("-wal", "-shm"):
+        (wal_dir / ("nexus_v2.db" + suffix)).unlink(missing_ok=True)
+    assert sorted(p.name for p in wal_dir.iterdir()) == ["nexus_v2.db"]
+    r = subprocess.run(["bash", "-eu", "-c", "umask 077\n" + script + "\nensure_admin"], env={
+        "port": str(srv.server_port), "data": str(wal_dir), "PATH": "/usr/bin:/bin"
+    }, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+    assert r.returncode == 0, f"S54 P2-66 场景 1 意外失败：{r.stderr.decode(errors='replace')}"
+    after_files = sorted(p.name for p in wal_dir.iterdir())
+    assert after_files == ["nexus_v2.db"], f"S54 P2-66 失败：umask 077 下 ensure_admin 遗留了伴生文件 {after_files}"
+
+    # S54 P2-66 场景 2：WAL 中存在尚未 checkpoint 的最新提交（主库仍为 1，-wal 中为 0），必须准确读出最新值 0。
+    wal_active_dir = pathlib.Path.cwd() / "s54-wal-active"
+    wal_active_dir.mkdir()
+    wal_active_db = wal_active_dir / "nexus_v2.db"
+    with sqlite3.connect(wal_active_db) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE admin_auth(id INTEGER PRIMARY KEY, using_default_password INTEGER)")
+        db.execute("INSERT INTO admin_auth VALUES(1, 1)")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    holder = sqlite3.connect(wal_active_db)
+    try:
+        holder.execute("PRAGMA wal_autocheckpoint=0")
+        holder.execute("UPDATE admin_auth SET using_default_password=0 WHERE id=1")
+        holder.commit()
+        assert (wal_active_dir / "nexus_v2.db-wal").stat().st_size > 0
+        r = subprocess.run(["bash", "-eu", "-c", "umask 077\n" + script + "\nensure_admin"], env={
+            "port": str(srv.server_port), "data": str(wal_active_dir), "PATH": "/usr/bin:/bin"
+        }, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+        assert r.returncode == 0, f"S54 P2-66 场景 2 失败：未读到活跃 -wal 中的最新管理员状态：{r.stderr.decode(errors='replace')}"
+    finally:
+        holder.close()
+
+    # S54 P2-66 场景 3：源码核验 root 身份下按服务账号降权（setgroups/setgid/setuid）后再打开 SQLite。
+    for token in ('"${user:-}"', "os.geteuid() == 0", "os.setgroups([])", "os.setgid", "os.setuid"):
+        assert token in script, f"S54 P2-66 场景 3 失败：ensure_admin 缺少 root 降权关键调用 {token}"
+
     srv.shutdown()
-print("通过 匿名状态隐藏默认标记时，由本机只读核验独立管理员口令（含父目录与 WAL/SHM 防护）")
+print("通过 匿名状态隐藏默认标记时，由本机只读核验独立管理员口令（含父目录、WAL/SHM 零残留与降权防护）")
 PY

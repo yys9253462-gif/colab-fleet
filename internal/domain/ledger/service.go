@@ -188,7 +188,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		ctx,
 		`SELECT CASE WHEN EXISTS(
 			SELECT 1 FROM ledger_records
-			WHERE mode = ? AND NOT (`+utcTimelineIsCanonicalSQL+`)
+			WHERE mode = ? AND `+utcTimelineIsNonCanonicalSQL+`
 		) THEN 1 ELSE 0 END`,
 		mode,
 	).Scan(&hasNonCanonical); err != nil {
@@ -391,23 +391,18 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	out.TotalCURemaining = out.TotalCUBalance
 	out.DispatchableCURemaining = RoundFloat(dispatchableCU, 4)
 
-	// 6. 查询当前口径活跃计费显卡燃速；仅真实云端口径使用真实账号余额折算预计续航，演练模式绝不混用真实账号余额。
-	var rawBurnRate float64
-	if err := tx.QueryRowContext(
-		ctx,
-		`SELECT COALESCE(SUM(cu_per_hour), 0.0)
-		 FROM pool_nodes
-		 WHERE mode = ? AND `+BillablePoolNodeSQL,
-		mode,
-	).Scan(&rawBurnRate); err != nil {
+	// 6. 查询当前口径全池实际计费燃速与同源续航分母燃速；
+	// 保留全池实际总燃速展示不变，仅真实云端口径按已上报余额可调度账号燃速折算预计续航，与 /api/accounts 100% 同源。
+	burnStats, err := QueryPoolRunwayBurnStats(ctx, tx, mode)
+	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询当前活跃显卡燃速失败: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("提交账单汇总只读快照失败: %w", err)
 	}
-	out.ActiveBurnRatePerHour = RoundFloat(rawBurnRate, 4)
-	if mode == string(core.ModeLive) {
-		out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, rawBurnRate)
+	out.ActiveBurnRatePerHour = RoundFloat(burnStats.TotalBurnRate, 4)
+	if mode == string(core.ModeLive) && burnStats.RunwayCount > 0 && burnStats.RunwayBurnRate > 0 {
+		out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, burnStats.RunwayBurnRate)
 	}
 	return out, nil
 }
@@ -464,7 +459,7 @@ func (s *Service) populateSummaryWindowPrecise(
 		        COALESCE(gpu_type, ''), duration_minutes, cu_consumed, COALESCE(note, ''), created_at
 		 FROM ledger_records
 		 WHERE mode = ? AND balance_adjustment_cu = 0
-		   AND ((`+utcTimelineWindowSQL+`) OR NOT (`+utcTimelineIsCanonicalSQL+`))`,
+		   AND ((`+utcTimelineWindowSQL+`) OR `+utcTimelineIsNonCanonicalSQL+`)`,
 		func(rows *sql.Rows) error {
 			var r windowRecord
 			var stamp string
@@ -819,7 +814,7 @@ func (s *Service) listRecordsWithMaxLimit(
 	var hasNonCanonical int
 	if err := reader.QueryRowContext(
 		ctx,
-		`SELECT CASE WHEN EXISTS(SELECT 1 FROM ledger_records `+baseClause+` AND NOT (`+utcTimelineIsCanonicalSQL+`)) THEN 1 ELSE 0 END`,
+		`SELECT CASE WHEN EXISTS(SELECT 1 FROM ledger_records `+baseClause+` AND `+utcTimelineIsNonCanonicalSQL+`) THEN 1 ELSE 0 END`,
 		baseArgs...,
 	).Scan(&hasNonCanonical); err != nil {
 		return nil, 0, err
@@ -1032,10 +1027,10 @@ func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam
 		}
 
 		// 对含非零时区偏移、小写 z 等非标准时间行按真实 UTC 时刻精确裁定，严防负偏移提前失去 72 小时结算保护。
-		nonCanonQuery := `SELECT id, mode, COALESCE(note, ''), balance_adjustment_cu, created_at FROM ledger_records WHERE NOT (` + utcTimelineIsCanonicalSQL + `)`
+		nonCanonQuery := `SELECT id, mode, COALESCE(note, ''), balance_adjustment_cu, created_at FROM ledger_records WHERE ` + utcTimelineIsNonCanonicalSQL
 		nonCanonArgs := make([]any, 0, 1)
 		if cleanMode != "" {
-			nonCanonQuery = `SELECT id, mode, COALESCE(note, ''), balance_adjustment_cu, created_at FROM ledger_records WHERE mode = ? AND NOT (` + utcTimelineIsCanonicalSQL + `)`
+			nonCanonQuery = `SELECT id, mode, COALESCE(note, ''), balance_adjustment_cu, created_at FROM ledger_records WHERE mode = ? AND ` + utcTimelineIsNonCanonicalSQL
 			nonCanonArgs = append(nonCanonArgs, cleanMode)
 		}
 		rows, qErr := tx.QueryContext(ctx, nonCanonQuery, nonCanonArgs...)
@@ -1147,7 +1142,7 @@ func (s *Service) ListAuditLogs(
 	defer tx.Rollback()
 
 	baseWhere, baseArgs := auditLogBaseFilter(action, actor, statusFilter)
-	nonCanonWhere := append(append([]string(nil), baseWhere...), "NOT ("+utcTimelineIsCanonicalSQL+")")
+	nonCanonWhere := append(append([]string(nil), baseWhere...), utcTimelineIsNonCanonicalSQL)
 	var hasNonCanonical int
 	if err := tx.QueryRowContext(
 		ctx,
@@ -1214,7 +1209,7 @@ func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilt
 	defer tx.Rollback()
 
 	baseWhere, baseArgs := auditLogBaseFilter(action, actor, statusFilter)
-	nonCanonWhere := append(append([]string(nil), baseWhere...), "NOT ("+utcTimelineIsCanonicalSQL+")")
+	nonCanonWhere := append(append([]string(nil), baseWhere...), utcTimelineIsNonCanonicalSQL)
 	var hasNonCanonical int
 	if err := tx.QueryRowContext(
 		ctx,

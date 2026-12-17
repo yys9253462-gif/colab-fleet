@@ -191,10 +191,15 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 		round4(acc.CUBalance), round4(acc.CUTotalGranted), nowISO, nowISO, plan); err != nil {
 		return "", "", err
 	}
+	batchIDMap := make(map[string]string, len(row.batches))
 	for _, b := range row.batches {
+		newBatchID := "batch-" + uuid.NewString()[:10]
 		if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			"batch-"+uuid.NewString()[:10], accID, b.grantedCU, b.remainingCU, b.grantedAt, b.expiresAt, b.note); err != nil {
+			newBatchID, accID, b.grantedCU, b.remainingCU, b.grantedAt, b.expiresAt, b.note); err != nil {
 			return "", "", err
+		}
+		if b.sourceID != "" {
+			batchIDMap[b.sourceID] = newBatchID
 		}
 	}
 	if row.cliID != "" {
@@ -211,7 +216,7 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 			return "", "", err
 		}
 	}
-	if err := acc.restoreTransferOrigin(ctx, tx, accID, row.email); err != nil {
+	if err := acc.restoreTransferOrigin(ctx, tx, accID, row.email, batchIDMap); err != nil {
 		return "", "", err
 	}
 	msg := "已导入"

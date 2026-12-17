@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/google/uuid"
@@ -50,6 +51,21 @@ func (s *Service) CreatePreset(ctx context.Context, req CreatePresetRequest, act
 	if len(tiers) == 0 {
 		return PresetOut{}, fmt.Errorf("%w: 请至少选择一个目标显卡档位", ErrInvalidRacerInput)
 	}
+	if req.MinVRAMGB < 0 || math.IsNaN(req.MinVRAMGB) || math.IsInf(req.MinVRAMGB, 0) {
+		return PresetOut{}, fmt.Errorf("%w: 最低显存门槛不能为负数", ErrInvalidRacerInput)
+	}
+	if req.MaxRounds < 0 {
+		return PresetOut{}, fmt.Errorf("%w: 最大探测轮数不能为负数", ErrInvalidRacerInput)
+	}
+	// 与 StartTask 的 R01 准入口径一致：先规范化档位并过滤标称显存必不达标的档位，禁止落库必败预设。
+	choices := acceptableGPUChoices(tiers, req.MinVRAMGB)
+	if len(choices) == 0 {
+		if req.MinVRAMGB > 0 {
+			return PresetOut{}, fmt.Errorf("%w: 所选档位 %s 的标称显存均低于下限 %g GB，无法启动抢卡。请调低显存下限或加选更大显存的档位", ErrInvalidRacerInput, strings.Join(tiers, " / "), req.MinVRAMGB)
+		}
+		return PresetOut{}, fmt.Errorf("%w: 所选档位 %s 没有可申请的显卡", ErrInvalidRacerInput, strings.Join(tiers, " / "))
+	}
+	tiers = choices
 	accIDs := cleanStringList(req.AccountIDs)
 	interval := req.PollIntervalSeconds
 	if interval <= 0 {

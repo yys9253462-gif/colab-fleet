@@ -24,10 +24,10 @@ func TestPostgresProbeTransitionKeepsFailureEvidence(t *testing.T) {
 	defer store.Close()
 	for _, stmt := range []string{
 		"SET search_path TO pg_temp",
-		"CREATE TEMP TABLE recipe_deployments(id text PRIMARY KEY, status text, ready_at text, logs_json text, api_key_id text)",
-		"CREATE TEMP TABLE gateway_keys(id text PRIMARY KEY, enabled integer, fixed_model text NOT NULL DEFAULT '')",
-		`INSERT INTO recipe_deployments VALUES ('sample','starting','','["已下发"]','test-id')`,
-		"INSERT INTO gateway_keys (id,enabled) VALUES ('test-id',1)",
+		"CREATE TEMP TABLE recipe_deployments(id text PRIMARY KEY, status text, ready_at text, logs_json text, api_key_id text, model_name text NOT NULL DEFAULT '')",
+		"CREATE TEMP TABLE gateway_keys(id text PRIMARY KEY, enabled integer, fixed_model text NOT NULL DEFAULT '', allowed_models_json text NOT NULL DEFAULT '[]', scopes_json text NOT NULL DEFAULT '[\"chat\"]')",
+		`INSERT INTO recipe_deployments VALUES ('sample','starting','','["已下发"]','test-id','test/model')`,
+		`INSERT INTO gateway_keys (id,enabled,allowed_models_json,scopes_json) VALUES ('test-id',1,'["test/model"]','["chat"]')`,
 	} {
 		if _, err := store.SQL.ExecContext(ctx, stmt); err != nil {
 			t.Fatal(err)

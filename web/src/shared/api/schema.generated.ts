@@ -3045,6 +3045,8 @@ export interface components {
         };
         CliStartInputBody: {
             alias: string;
+            /** @description 可选：定向重新授权的原原生命令行账号标识，验证邮箱一致后原地切换凭据目录 */
+            reauthorize_account_id?: string;
         };
         CliWebLoginCodeInputBody: {
             /** @description 谷歌授权页显示的一次性授权码或完整回调链接 */
@@ -3696,6 +3698,8 @@ export interface components {
             rate_limit_rpm: number;
             /** @description 管理员可查看已启用且可解密的完整密钥，已过期密钥仍不可用于鉴权 */
             raw_key?: string;
+            /** @description 是否存在活跃部署（含跨运行模式）直接引用此密钥 */
+            referenced_by_active_deployment: boolean;
             /** @description 授权作用域列表 */
             scopes: string[] | null;
         };
@@ -5109,6 +5113,11 @@ export interface components {
             message: string;
             /** @description 操作是否成功 */
             ok: boolean;
+            /**
+             * Format: int64
+             * @description 因仍被活跃部署（含跨运行模式）引用而跳过保留的已停用非固定密钥数量
+             */
+            skipped_active_count: number;
         };
         RacerLogEntry: {
             /** @description 关联账号编号 */
@@ -5299,6 +5308,8 @@ export interface components {
             recipe_name: string;
         };
         RecipeDeployRequest: {
+            /** @description 是否已明确确认覆盖目标节点的独占认领锁 */
+            confirm_locked_node?: boolean;
             /**
              * @description 部署确认时的固定状态，变化后需重新确认
              * @enum {string}
@@ -5379,35 +5390,24 @@ export interface components {
         RecipeImportRequest: {
             /** @description 内置标记（导入恒定落盘为自定义配方） */
             builtin?: boolean;
-            /**
-             * @description 配方分类
-             * @default custom
-             */
-            category: string;
-            /**
-             * @description 建议默认显卡型号
-             * @default L4
-             */
-            default_gpu: string;
-            /**
-             * @description 默认精度
-             * @default bf16
-             */
-            default_quant: string;
+            /** @description 配方分类（省略时默认 custom） */
+            category?: string;
+            /** @description 建议默认显卡型号（省略时默认 L4） */
+            default_gpu?: string;
+            /** @description 默认精度（省略时默认 bf16） */
+            default_quant?: string;
             /** @description 配方中文描述 */
             description?: string;
             /**
              * Format: double
-             * @description 预计磁盘占用（GB）
-             * @default 28
+             * @description 预计磁盘占用（GB，省略时默认 28）
              */
-            estimated_disk_gb: number;
+            estimated_disk_gb?: number;
             /**
              * Format: double
-             * @description 预计显存占用（GB）
-             * @default 14
+             * @description 预计显存占用（GB，省略时默认 14）
              */
-            estimated_vram_gb: number;
+            estimated_vram_gb?: number;
             /** @description 导出时间戳（自动兼容忽略） */
             exported_at?: string;
             /** @description 导出信封附带的可调参数声明（自动重抽取） */
@@ -6296,12 +6296,24 @@ export interface components {
             name: string;
         };
         UnlocatedWinner: {
+            /** @description 所属账号别名（不含邮箱） */
+            account_alias?: string;
+            /** @description 所属账号编号 */
+            account_id?: string;
             /** @description 登记时间 */
             created_at: string;
-            /** @description 需到官方会话核对的实例端点 */
+            /** @description 需到官方会话核对的实例端点或线索说明 */
             endpoint: string;
+            /** @description 端点文本是否为人类可读线索说明而非真实云端端点 */
+            endpoint_is_label?: boolean;
+            /** @description 账号渠道类型 */
+            kind?: string;
             /** @description 仅用于确认此条提示的审计编号 */
             notice_id: string;
+            /** @description 告警产生阶段 */
+            phase?: string;
+            /** @description 告警来源类型 */
+            source_type?: string;
         };
         UpdateNodeInput: {
             /** @description 是否启用该代理节点 */
@@ -6465,6 +6477,7 @@ export interface components {
         VRAMNodeCapacity: {
             /** Format: int64 */
             active_deployments: number;
+            lock_holder: string;
             node_id: string;
             /** Format: double */
             occupied_vram_gb: number;
@@ -7514,6 +7527,15 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Conflict */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

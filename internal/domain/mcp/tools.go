@@ -90,12 +90,46 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		}
 	}
 
-	var totalNodes, runningNodes, warmNodes, lockedNodes int
-	var totalVRAM, usedVRAM, nodeBurnRate float64
+	type depVRAMOverlay struct {
+		depCount  int
+		estVRAMGB float64
+	}
+	depOverlay := make(map[string]depVRAMOverlay)
+	// 先独立完成只读聚合再打开节点主游标，严防 SQLite 单连接池嵌套游标引发死锁。
+	depRows, err := reader.QueryContext(
+		ctx,
+		`SELECT d.node_id, COUNT(1), COALESCE(SUM(COALESCE(r.estimated_vram_gb, 4.0)), 0.0)
+		 FROM recipe_deployments d
+		 LEFT JOIN recipes r ON r.id = d.recipe_id
+		 WHERE d.mode = ? AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+		 GROUP BY d.node_id`,
+		mode,
+	)
+	if err != nil {
+		return nil, wrapToolStorageError("读取活跃部署显存估算", err)
+	}
+	for depRows.Next() {
+		var nid string
+		var ov depVRAMOverlay
+		if scanErr := depRows.Scan(&nid, &ov.depCount, &ov.estVRAMGB); scanErr != nil {
+			_ = depRows.Close()
+			return nil, wrapToolStorageError("扫描活跃部署显存估算", scanErr)
+		}
+		if nid != "" {
+			depOverlay[nid] = ov
+		}
+	}
+	_ = depRows.Close()
+	if err := depRows.Err(); err != nil {
+		return nil, wrapToolStorageError("读取活跃部署显存估算游标", err)
+	}
+
+	var totalNodes, retainedStoppedNodes, runningNodes, warmNodes, lockedNodes int
+	var totalVRAM, usedVRAM float64
 	nodeRows, err := reader.QueryContext(
 		ctx,
-		`SELECT status, vram_total_gb, vram_used_gb, COALESCE(lock_holder, ''),
-		        CASE WHEN `+ledger.BillablePoolNodeSQL+` THEN cu_per_hour ELSE 0 END
+		`SELECT id, COALESCE(source_type, 'colab'), status, COALESCE(verified_stopped, 0),
+		        vram_total_gb, vram_used_gb, vram_used_observed, COALESCE(lock_holder, '')
 		 FROM pool_nodes WHERE mode = ?`,
 		mode,
 	)
@@ -103,15 +137,35 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		return nil, wrapToolStorageError("读取算力节点总览", err)
 	}
 	for nodeRows.Next() {
-		var st, holder string
-		var vt, vu, rate float64
-		if scanErr := nodeRows.Scan(&st, &vt, &vu, &holder, &rate); scanErr != nil {
+		var nid, sourceType, st, holder string
+		var verifiedInt int
+		var vt, vu float64
+		var vramObserved bool
+		if scanErr := nodeRows.Scan(&nid, &sourceType, &st, &verifiedInt, &vt, &vu, &vramObserved, &holder); scanErr != nil {
 			_ = nodeRows.Close()
 			return nil, wrapToolStorageError("扫描算力节点总览", scanErr)
 		}
+		// 对齐显卡池 PoolStats 口径：72 小时对账留痕的已确认停机云卡单独计入 retained_stopped_nodes，不计入有效纳管总数。
+		if strings.EqualFold(sourceType, "colab") && st == "stopped" && verifiedInt == 1 {
+			retainedStoppedNodes++
+			continue
+		}
 		totalNodes++
-		nodeBurnRate += rate
 		if st == "running" || st == "warm" {
+			// 对尚未完成首次遥测观测的活跃节点叠加活跃部署显存估算（上限 92%），已观测到的零值原样保留。
+			if !vramObserved && vu <= 0.01 && vt > 0 {
+				if ov, ok := depOverlay[nid]; ok && ov.depCount > 0 {
+					est := ov.estVRAMGB
+					if est <= 0 {
+						est = float64(ov.depCount) * 4.0
+					}
+					capVRAM := math.Round(vt*0.92*10) / 10
+					if est > capVRAM {
+						est = capVRAM
+					}
+					vu = math.Round(est*10) / 10
+				}
+			}
 			totalVRAM += vt
 			usedVRAM += vu
 			if st == "running" {
@@ -129,6 +183,11 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		return nil, wrapToolStorageError("读取显卡总览游标", err)
 	}
 
+	burnStats, err := ledger.QueryPoolRunwayBurnStats(ctx, reader, mode)
+	if err != nil {
+		return nil, wrapToolStorageError("读取算力池燃速与续航分母", err)
+	}
+
 	var onlineModels int
 	if err := reader.QueryRowContext(
 		ctx,
@@ -141,10 +200,10 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	if err := reader.Commit(); err != nil {
 		return nil, wrapToolStorageError("提交总览只读事务", err)
 	}
-	// 与账本汇总口径保持一致：仅真实云端口径使用真实账号可调度余额折算续航，演练模式返回 nil 绝不混算。
+	// 与账号列表及账本汇总口径保持 100% 同源：保留全池总燃速展示，仅真实云端口径按同口径可调度已上报余额账号燃速折算续航。
 	var estimatedRunway *float64
-	if mode == string(core.ModeLive) {
-		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, nodeBurnRate)
+	if mode == string(core.ModeLive) && burnStats.RunwayCount > 0 && burnStats.RunwayBurnRate > 0 {
+		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, burnStats.RunwayBurnRate)
 	}
 	return map[string]any{
 		"mode":                      mode,
@@ -153,9 +212,10 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		"frozen_accounts":           frozenAccounts,
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
-		"total_burn_rate_per_hour":  ledger.RoundFloat(nodeBurnRate, 4),
+		"total_burn_rate_per_hour":  ledger.RoundFloat(burnStats.TotalBurnRate, 4),
 		"estimated_runway_hours":    estimatedRunway,
 		"total_nodes":               totalNodes,
+		"retained_stopped_nodes":    retainedStoppedNodes,
 		"running_nodes":             runningNodes,
 		"warm_nodes":                warmNodes,
 		"locked_nodes":              lockedNodes,
@@ -420,17 +480,20 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	var todaySpent, windowSpent, totalBurn float64
+	var todaySpent, windowSpent float64
 	if err := tx.QueryRowContext(
 		ctx,
 		`SELECT COALESCE(SUM(CASE WHEN created_at >= ? THEN cu_consumed ELSE 0 END), 0.0),
-		        COALESCE(SUM(cu_consumed), 0.0),
-		        COALESCE((SELECT SUM(cu_per_hour) FROM pool_nodes WHERE mode = ? AND `+ledger.BillablePoolNodeSQL+`), 0.0)
+		        COALESCE(SUM(cu_consumed), 0.0)
 		 FROM ledger_records
 		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0`,
-		now.Format(time.DateOnly), mode, mode, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly),
-	).Scan(&todaySpent, &windowSpent, &totalBurn); err != nil {
+		now.Format(time.DateOnly), mode, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly),
+	).Scan(&todaySpent, &windowSpent); err != nil {
 		return nil, wrapToolStorageError("查询统计窗口算力消耗", err)
+	}
+	burnStats, err := ledger.QueryPoolRunwayBurnStats(ctx, tx, mode)
+	if err != nil {
+		return nil, wrapToolStorageError("查询统计窗口燃速与续航分母", err)
 	}
 	balances, err := ledger.ReadAccountBalances(ctx, tx, now, "")
 	if err != nil {
@@ -440,10 +503,10 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		return nil, wrapToolStorageError("结束读取账单快照", err)
 	}
 	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
-	// 与账本汇总口径保持一致：仅真实云端口径使用真实账号可调度余额折算续航，演练模式返回 nil 绝不混算。
+	// 与账号列表及账本汇总口径保持 100% 同源：保留全池总燃速展示，仅真实云端口径按同口径可调度已上报余额账号燃速折算续航。
 	var estimatedRunway *float64
-	if mode == string(core.ModeLive) {
-		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, totalBurn)
+	if mode == string(core.ModeLive) && burnStats.RunwayCount > 0 && burnStats.RunwayBurnRate > 0 {
+		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, burnStats.RunwayBurnRate)
 	}
 
 	return map[string]any{
@@ -453,7 +516,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		"window_cu_spent":           math.Round(windowSpent*10000) / 10000,
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
-		"burn_rate_per_hour":        ledger.RoundFloat(totalBurn, 4),
+		"burn_rate_per_hour":        ledger.RoundFloat(burnStats.TotalBurnRate, 4),
 		"estimated_runway_hours":    estimatedRunway,
 		"checked_at":                nowISO,
 	}, nil
@@ -647,7 +710,31 @@ func (s *Service) toolDeployRecipe(ctx context.Context, args map[string]any) (ma
 		nodeIDPtr = &clean
 	}
 	params, _ := args["params"].(map[string]any)
-	forceOverride, _ := args["force_override"].(bool)
+	var forceOverride bool
+	if raw, exists := args["force_override"]; exists && raw != nil {
+		v, ok := raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("deploy_recipe 的 force_override 参数必须为布尔值")
+		}
+		forceOverride = v
+	}
+	var confirmLockedNode bool
+	var confirmProvided bool
+	if raw, exists := args["confirm_locked_node"]; exists && raw != nil {
+		v, ok := raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("deploy_recipe 的 confirm_locked_node 参数必须为布尔值")
+		}
+		confirmLockedNode = v
+		confirmProvided = true
+	}
+	// S55-P2-31（M12-04/M25-01）：显式拦截反向冲突参数 force_override=true 搭配 confirm_locked_node=false，
+	// 防止服务端为兼容旧版 force_override 覆锁而静默推翻调用方显式拒绝覆盖独占锁的声明（对齐 release_node 契约）。
+	if forceOverride && confirmProvided && !confirmLockedNode {
+		return nil, fmt.Errorf("deploy_recipe 参数冲突：不能同时传入 force_override=true 与 confirm_locked_node=false，请明确是否允许覆盖独占锁（若仅确认覆盖独占锁请传 confirm_locked_node=true）")
+	}
+	// 始终显式写入上下文以覆盖可能残留的外层 ConfirmLockedNode 值，杜绝跨层污染。
+	ctx = WithConfirmLockedNode(ctx, confirmLockedNode)
 	return s.deployRecipe(ctx, strings.TrimSpace(recipeID), nodeIDPtr, params, forceOverride)
 }
 

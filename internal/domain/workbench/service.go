@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -171,6 +173,26 @@ func WithAllowedWSOrigins(origins ...string) Option {
 	}
 }
 
+// WithOriginSettings 注入反向代理信任配置与公网基址，用于交互终端来源头与协议降级核验。
+func WithOriginSettings(settings core.Settings) Option {
+	return func(s *Service) {
+		s.proxySettings = core.Settings{
+			PublicBaseURL:     strings.TrimSpace(settings.PublicBaseURL),
+			TrustProxyHeaders: settings.TrustProxyHeaders,
+			TrustedProxies:    append([]string(nil), settings.TrustedProxies...),
+		}
+		s.proxySettingsSet = true
+	}
+}
+
+// WithTrustProxyHeaders 显式控制交互终端来源校验是否采信可信反向代理透传的 X-Forwarded-Proto 协议头。
+func WithTrustProxyHeaders(trust bool) Option {
+	return func(s *Service) {
+		s.proxySettings.TrustProxyHeaders = trust
+		s.proxySettingsSet = true
+	}
+}
+
 // WithTerminalLimits 配置交互终端单会话、单节点与全局并发连接上限。
 func WithTerminalLimits(perSession, perNode, global int) Option {
 	return func(s *Service) {
@@ -222,6 +244,8 @@ type Service struct {
 	maxTerminalsNode    int
 	maxTerminalsGlobal  int
 	allowedWSOrigins    []string
+	proxySettings       core.Settings
+	proxySettingsSet    bool
 
 	execMu         sync.Mutex
 	execByNode     map[string]int
@@ -471,11 +495,9 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ExecutionRecord{}, ctxErr
 			}
-			reason := "远端连接中断"
-			if errors.Is(err, context.DeadlineExceeded) {
-				reason = fmt.Sprintf("命令超过 %d 秒未返回", timeoutSec)
-			}
-			return ExecutionRecord{}, fmt.Errorf("%w（%s，未确认远端退出码：%s）", ErrRemoteUnavailable, reason, core.RedactSecrets(err.Error()))
+			log.Printf("[工作台] 节点 %s 执行命令底层异常（未确认远端退出码）：%s", node.ID, redactWorkbenchLogError(err.Error()))
+			reason := classifyExecUnavailableReason(err, timeoutSec)
+			return ExecutionRecord{}, fmt.Errorf("%w（%s，未确认远端退出码）", ErrRemoteUnavailable, reason)
 		}
 	} else {
 		return ExecutionRecord{}, ErrExecutorUnavailable
@@ -584,18 +606,51 @@ func simulateExec(node NodeTarget, lang, code string) ExecOutput {
 		return ExecOutput{ExitCode: 0, Stdout: "/content\n"}
 	case lower == "uname -a" || lower == "uname":
 		return ExecOutput{ExitCode: 0, Stdout: "Linux colab-nexus-sim 6.8.0 x86_64 GNU/Linux\n"}
-	case strings.HasPrefix(lower, "cd "):
+	case lower == "cd" || strings.HasPrefix(lower, "cd "):
 		cwd := "/content"
 		for {
 			part, rest, more := strings.Cut(trimmed, "&&")
-			dir := strings.Trim(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "cd")), "'\"")
+			tokens := tokenizePureCDArgs(strings.TrimSpace(part))
+			var operands []pureCDToken
+			endOfOpts := false
+			isPrevDash := false
+			for _, tok := range tokens {
+				if !endOfOpts {
+					if tok.val == "--" {
+						endOfOpts = true
+						continue
+					}
+					if tok.val == "-" {
+						isPrevDash = true
+						operands = append(operands, tok)
+						continue
+					}
+					if strings.HasPrefix(tok.val, "-") && isValidCDFlag(tok.val) {
+						continue
+					}
+				}
+				operands = append(operands, tok)
+			}
 			switch {
-			case dir == "", dir == "~":
+			case len(operands) == 0:
 				cwd = "/content"
-			case path.IsAbs(dir):
-				cwd = path.Clean(dir)
+			case len(operands) > 1:
+				return ExecOutput{ExitCode: 1, Stderr: "cd: 参数过多\n"}
+			case isPrevDash:
+				return ExecOutput{ExitCode: 1, Stderr: "尚无上一个工作目录，请先切换到有效目录\n"}
 			default:
-				cwd = path.Join(cwd, dir)
+				target := operands[0]
+				dir := target.val
+				switch {
+				case dir == "", !target.prefixQuoted && dir == "~":
+					cwd = "/content"
+				case !target.prefixQuoted && strings.HasPrefix(dir, "~/"):
+					cwd = path.Clean(path.Join("/content", dir[2:]))
+				case path.IsAbs(dir):
+					cwd = path.Clean(dir)
+				default:
+					cwd = path.Clean(path.Join(cwd, dir))
+				}
 			}
 			if !more {
 				return ExecOutput{}
@@ -604,7 +659,8 @@ func simulateExec(node NodeTarget, lang, code string) ExecOutput {
 			if strings.EqualFold(trimmed, "pwd") {
 				return ExecOutput{Stdout: cwd + "\n"}
 			}
-			if !strings.HasPrefix(trimmed, "cd ") {
+			trimmedLower := strings.ToLower(trimmed)
+			if trimmedLower != "cd" && !strings.HasPrefix(trimmedLower, "cd ") {
 				return simulateExec(node, lang, trimmed)
 			}
 		}
@@ -711,4 +767,88 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 		items = append(items, r)
 	}
 	return items, rows.Err()
+}
+
+var workbenchSensitiveHeaderRe = regexp.MustCompile(`(?i)\b(X-Goog-Colab-Token|Set-Cookie|Cookie|Proxy-Authorization)([ \t]*:[ \t]*)([^\r\n;]+)`)
+
+// redactWorkbenchLogError 对写入服务端日志的底层错误做全量凭据脱敏（覆盖核心脱敏及 Colab/Cookie/代理鉴权头）。
+func redactWorkbenchLogError(raw string) string {
+	masked := core.RedactSecrets(raw)
+	return workbenchSensitiveHeaderRe.ReplaceAllString(masked, "${1}${2}[已脱敏]")
+}
+
+// classifyExecUnavailableReason 将底层执行器故障归类为纯中文原因，严禁向客户端透出本机路径、数据库原文或敏感协议头。
+func classifyExecUnavailableReason(err error, timeoutSec int) string {
+	if err == nil {
+		return "远端连接中断"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("命令超过 %d 秒未返回", timeoutSec)
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "超时"):
+		return fmt.Sprintf("命令超过 %d 秒未返回", timeoutSec)
+	case strings.Contains(lower, "not_found") || strings.Contains(lower, "活跃运行时"):
+		return "云端运行时实例已失联或被回收"
+	case strings.Contains(lower, "401") || strings.Contains(lower, "403") ||
+		strings.Contains(lower, "auth") || strings.Contains(lower, "token") ||
+		strings.Contains(lower, "令牌") || strings.Contains(lower, "鉴权") ||
+		strings.Contains(lower, "凭据") || strings.Contains(lower, "官方 cli 会话"):
+		return "远端隧道鉴权或运行令牌异常"
+	case strings.Contains(lower, "sql:") || strings.Contains(lower, "sqlite") ||
+		strings.Contains(lower, "pq:") || strings.Contains(lower, "pgconn") ||
+		strings.Contains(lower, "database") || strings.Contains(lower, "no such table"):
+		return "控制面存储暂不可用"
+	case strings.Contains(lower, "lstat ") || strings.Contains(lower, "stat ") ||
+		strings.Contains(lower, "open ") || strings.Contains(lower, "no such file") ||
+		strings.Contains(lower, "permission denied"):
+		return "本地执行通道环境异常"
+	default:
+		return "远端连接中断"
+	}
+}
+
+const (
+	orphanExecPruneBatchSize  = 500
+	orphanExecPruneMaxBatches = 20
+	// pruneOrphanExecutionsBatchSQL 分批删除已从 pool_nodes 物理清除的孤儿节点执行历史（SQLite 与 PostgreSQL 双库标准兼容）。
+	pruneOrphanExecutionsBatchSQL = `DELETE FROM workbench_executions
+WHERE id IN (
+	SELECT e.id FROM workbench_executions e
+	WHERE NOT EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id = e.node_id)
+	LIMIT ?
+)`
+)
+
+// PruneOrphanExecutions 分批小事务回收已物理删除算力节点的孤儿工作台执行历史，供后台存储维护周期任务或启动清理调用。
+func (s *Service) PruneOrphanExecutions(ctx context.Context) (int64, error) {
+	if s == nil || s.store == nil || s.store.SQL == nil {
+		return 0, nil
+	}
+	var total int64
+	for batch := 0; batch < orphanExecPruneMaxBatches; batch++ {
+		if ctx != nil && ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		var affected int64
+		err := db.RunWithRetry(ctx, 3, func() error {
+			res, e := s.store.SQL.ExecContext(ctx, pruneOrphanExecutionsBatchSQL, orphanExecPruneBatchSize)
+			if e != nil {
+				return e
+			}
+			n, _ := res.RowsAffected()
+			affected = n
+			return nil
+		})
+		if err != nil {
+			return total, fmt.Errorf("清理孤儿工作台执行历史失败: %w", err)
+		}
+		total += affected
+		if affected < orphanExecPruneBatchSize {
+			break
+		}
+	}
+	return total, nil
 }

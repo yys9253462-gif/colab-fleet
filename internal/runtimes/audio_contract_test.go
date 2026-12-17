@@ -7,10 +7,7 @@ import (
 )
 
 func TestSpeechFormatAndPerModelControls(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	py := requirePythonForTest(t)
 	// Run actual adapters on recording CPU fixtures without CUDA or network.
 	check := `
 import ast, re, sys
@@ -21,6 +18,7 @@ class HTTPException(Exception):
         self.status_code = status_code
         self.detail = detail
 scope = dict(Path=__import__("pathlib").Path, HTTPException=HTTPException, _AudReq=object, Any=object, Optional=__import__('typing').Optional,
+             Dict=__import__('typing').Dict, List=__import__('typing').List,
              MODALITY="audio", _gen_audio_impl=object(), _run_on_gpu_thread=lambda fn, req: "dispatched",
              _DEFAULT_VOICE_ALIASES={"", "alloy", "default"}, _VOXCPM_LORA_READY=False, _VOXCPM_LORA_CURRENT="", VOICE_LORA_DIR="/nonexistent", _OMNI_PEFT=None, _OMNI_ADAPTERS=[], _QWEN_TRAINED={}, MODEL_DIR="/nonexistent", _LYRICS_TAG_RE=re.compile(r"\[verse\]", re.I),
              _pcm_to_wav_bytes=lambda a, sr: b"wav", _build_torch_generator=lambda seed: None)

@@ -42,6 +42,12 @@ type publicOperation struct {
 	} `json:"error"`
 }
 
+// hasValidError 判断后台操作是否携带有效的非空错误（Code 非零或 Message 含非空白说明），
+// 防止空封套 error:{} 被当作明确失败放行闭合线索或跳过补删核验。
+func (op publicOperation) hasValidError() bool {
+	return op.Error != nil && (op.Error.Code != 0 || strings.TrimSpace(op.Error.Message) != "")
+}
+
 var publicResourceSegment = regexp.MustCompile(`^[[:alnum:]_][[:alnum:]_.-]*$`)
 
 // ErrRuntimeCleanupUnconfirmed stops additional allocations until the exact
@@ -84,31 +90,42 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusPartialContent {
 		var response struct {
-			Error struct {
+			Error *struct {
 				Code            int
 				Status, Message string
 			}
 		}
-		// 非 2xx 时先读取完整原始正文，确认结构化 JSON 有效后再标记 HTTPComplete，避免代理/网关 HTML 错误误标为完整业务拒绝。
+		// 非 2xx 时先读取完整原始正文，确认包含非空谷歌标准 {"error":{...}} 封套后再标记 HTTPComplete，
+		// 避免代理/网关 HTML、空对象 {} 或非标 JSON 误标为完整业务拒绝。
 		var nilReceipt *AllocationReceipt
 		raw, readErr := nilReceipt.readReply(resp, 64<<10)
 		if readErr != nil {
 			return wrapSanitizedReadErr(ctx, fmt.Sprintf("读取 Colab REST %s 错误响应", path), readErr)
 		}
 		decodeErr := json.Unmarshal(raw, &response)
-		errText := strings.TrimSpace(response.Error.Status + " " + response.Error.Message)
-		if decodeErr != nil || errText == "" {
+		structured := decodeErr == nil && response.Error != nil &&
+			(response.Error.Code != 0 || strings.TrimSpace(response.Error.Status) != "" || strings.TrimSpace(response.Error.Message) != "")
+		errText := ""
+		if response.Error != nil {
+			errText = strings.TrimSpace(response.Error.Status + " " + response.Error.Message)
+		}
+		if !structured || errText == "" {
 			errText = string(raw)
 		}
 		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, errText)
-		if decodeErr == nil {
+		if structured {
 			if receipt != nil {
 				receipt.HTTPComplete = true
 			}
+			status := strings.TrimSpace(response.Error.Status)
+			code := response.Error.Code
 			if resp.StatusCode == http.StatusNotFound {
-				status, code := response.Error.Status, response.Error.Code
 				apiErr.publicNotFound = (status == "NOT_FOUND" && (code == 0 || code == http.StatusNotFound)) ||
 					(status == "" && code == http.StatusNotFound)
+			}
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				apiErr.publicUnavailable = (status == "UNAVAILABLE" && (code == 0 || code == http.StatusServiceUnavailable)) ||
+					(status == "" && code == http.StatusServiceUnavailable)
 			}
 			return apiErr
 		}
@@ -143,9 +160,18 @@ func (r publicRuntime) assignment() (ListedAssignment, error) {
 	if !ok || !publicResourceSegment.MatchString(id) || r.Spec.Variant == "" {
 		return ListedAssignment{}, errors.New("Colab REST 返回无效运行时标识或规格")
 	}
-	proxy := RuntimeProxyInfo{URL: r.Connection.URL, Token: r.Connection.Token, TokenExpiresInSeconds: int(time.Until(r.Connection.Expires).Seconds())}
-	if proxy.TokenExpiresInSeconds < 0 {
-		proxy.TokenExpiresInSeconds = 0
+	proxy := RuntimeProxyInfo{URL: r.Connection.URL, Token: r.Connection.Token}
+	if r.Connection.Expires.IsZero() {
+		// 公开接口缺失绝对过期时间时禁止落回旧网页 3600 秒兜底，明确标记为已失效。
+		proxy.TokenExpiresInSeconds = -1
+	} else {
+		proxy.ExpireAt = r.Connection.Expires.UTC()
+		remaining := time.Until(r.Connection.Expires)
+		sec := int(remaining.Seconds())
+		if remaining <= 0 && sec >= 0 {
+			sec = -1
+		}
+		proxy.TokenExpiresInSeconds = sec
 	}
 	accelerator := r.Spec.Accelerator
 	switch r.Spec.Variant {
@@ -315,7 +341,7 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && !apiErr.unstructuredBody && !errors.Is(err, ErrInvalidAllocationReply) &&
 			((apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
-				(options.Receipt.canReview() && errors.Is(err, ErrNoCapacity))) {
+				(options.Receipt.canReview() && apiErr.publicUnavailable && errors.Is(err, ErrNoCapacity))) {
 			return nil, err
 		}
 		if options.Receipt.canReview() {
@@ -323,7 +349,9 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		}
 		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
-	if op.Name != "" && !op.Done && options.Receipt.canReview() {
+	// 只要非明确失败的回执且携带后台操作名（含同步 done=true 完成路径），均须落盘操作名，
+	// 防止紧随其后的取消、最终一致性 404 或连接属性不全转入复核时缺失 claim.Operation 而跳过 PublicOperationPending 防护。
+	if op.Name != "" && !(op.Done && op.hasValidError()) && options.Receipt.canReview() {
 		if !validPublicOperation(op.Name) {
 			return nil, ErrRuntimeCleanupUnconfirmed
 		}
@@ -331,7 +359,7 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 			return nil, err
 		}
 	}
-	if err := ctx.Err(); err != nil && !(op.Done && op.Error != nil) {
+	if err := ctx.Err(); err != nil && !(op.Done && op.hasValidError()) {
 		// 回执已收完但任务已停止：不限轮带着操作名交给复核，有限轮等操作落定后删除并确认。
 		if options.Receipt.canReview() {
 			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
@@ -346,6 +374,12 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
 	if op.Error != nil {
+		if !op.hasValidError() {
+			if options.Receipt.canReview() {
+				return nil, errors.Join(ErrInvalidAllocationReply, ErrRuntimeCleanupUnconfirmed)
+			}
+			return nil, c.abandonPublicCreate(token, id, op, ErrInvalidAllocationReply)
+		}
 		return nil, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
 	}
 	var runtime publicRuntime
@@ -398,7 +432,7 @@ func (c *Client) waitPublicOperation(ctx context.Context, token string, op publi
 
 func structuredNoCapacity(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && !apiErr.unstructuredBody && !errors.Is(err, ErrInvalidAllocationReply) && errors.Is(err, ErrNoCapacity)
+	return errors.As(err, &apiErr) && !apiErr.unstructuredBody && apiErr.publicUnavailable && !errors.Is(err, ErrInvalidAllocationReply) && errors.Is(err, ErrNoCapacity)
 }
 
 // A canceled HTTP client may have already created a billable runtime. Its unique
@@ -412,7 +446,7 @@ func (c *Client) abandonPublicCreate(token, id string, op publicOperation, cause
 		if err != nil {
 			cause = errors.Join(cause, err)
 		}
-		if settled.Done && settled.Error != nil {
+		if settled.Done && settled.hasValidError() {
 			return cause
 		}
 	}

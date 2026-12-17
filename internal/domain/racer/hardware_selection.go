@@ -31,32 +31,41 @@ func allocationRejection(priorities []string, minGB float64, result *AllocateRes
 	if minGB > 0 && capacity < minGB {
 		return fmt.Sprintf("分配到 %s，显存 %g GB 低于下限 %g GB", result.GPUType, capacity, minGB)
 	}
-	for _, tier := range priorities {
-		upper := strings.ToUpper(tier)
-		if !known {
-			if device != "" && upper == device {
+	deviceTPU := ""
+	if !known {
+		deviceTPU = tpuAccelerator(device)
+	}
+	for _, rawTier := range priorities {
+		for _, tier := range expandTierTokens(rawTier) {
+			upper := strings.ToUpper(strings.TrimSpace(tier))
+			if !known {
+				if device != "" && upper == device {
+					return ""
+				}
+				if deviceTPU != "" && tpuAccelerator(upper) == deviceTPU {
+					return ""
+				}
+				continue
+			}
+			if !strings.Contains(upper, spec.Accelerator) && !(spec.Accelerator == "G4" && strings.Contains(upper, "BLACKWELL")) {
+				continue
+			}
+			if spec.Accelerator != "A100" {
 				return ""
 			}
-			continue
-		}
-		if !strings.Contains(upper, spec.Accelerator) && !(spec.Accelerator == "G4" && strings.Contains(upper, "BLACKWELL")) {
-			continue
-		}
-		if spec.Accelerator != "A100" {
-			return ""
-		}
-		switch {
-		case strings.Contains(upper, "80"):
-			if strings.Contains(device, "80") {
+			switch {
+			case strings.Contains(upper, "80"):
+				if strings.Contains(device, "80") {
+					return ""
+				}
+			case strings.Contains(upper, "40"):
+				if strings.Contains(device, "40") {
+					return ""
+				}
+			default:
+				// 历史优先级「A100」和「A100/H100」均未限定容量。
 				return ""
 			}
-		case strings.Contains(upper, "40"):
-			if strings.Contains(device, "40") {
-				return ""
-			}
-		default:
-			// 历史优先级「A100」和「A100/H100」均未限定容量。
-			return ""
 		}
 	}
 	return fmt.Sprintf("实测为 %s（%.1f GB），不在所选档位 %s 中", result.GPUType, result.VerifiedVRAMGB, strings.Join(priorities, " / "))

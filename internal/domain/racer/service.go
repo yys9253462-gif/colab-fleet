@@ -27,11 +27,13 @@ const (
 	// ActiveTaskStatusesSQL 表示可继续派发或接收停止指令的状态，包含旧版 queued。
 	ActiveTaskStatusesSQL = "('pending', 'running', 'queued')"
 	// UnsettledTaskSQL 取消只停止派发，带执行者心跳的任务、挂起后被手停的待登记胜卡任务，
-	// 以及胜卡已入池但尚在进行首胜后延迟补查的活跃收尾任务，均须等待终态落盘后才释放名额与清理保护。
+	// 以及所有含未闭合创建线索或人工核对端点的未结清已胜出/已取消任务（含同模式超时留置与写库失败留置），
+	// 均须等待终态落盘后才释放名额与清理保护；跨模式已交权无心跳留置任务由面板升级门禁按当前激活模式豁免。
 	// 兼容旧版没有心跳和结束时间的历史记录，不能把它们当成收尾任务。
 	UnsettledTaskSQL = "(status IN " + ActiveTaskStatusesSQL +
 		" OR (status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'')" +
 		" OR (status='cancelled' AND " + PendingWinnerSQL + ")" +
+		" OR (status IN ('cancelled','succeeded') AND " + PendingReviewClaimsSQL + ")" +
 		" OR (status='succeeded' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>''))"
 	// defaultSSEHeartbeatInterval SSE 实时事件流心跳与周期会话复核默认间隔。
 	defaultSSEHeartbeatInterval = 15 * time.Second
@@ -92,6 +94,9 @@ type Service struct {
 
 	// startMu 串行保护 StartTask 的并发上限核验、同参/同账号防重窗口与原子插库，彻底根治多路并发穿透刷卡竞态。
 	startMu sync.Mutex
+	// reviewRecheckMu 单飞保护未闭合线索的重启与周期补查，防止启动恢复、后台巡检与停止唤醒并发重复核对。
+	reviewRecheckMu sync.Mutex
+	reviewWakeCh    chan struct{}
 
 	mu                   sync.RWMutex
 	eventSource          string
@@ -136,6 +141,8 @@ type Service struct {
 	nowFunc func() time.Time
 	// encryptTokenFn 允许单元测试注入加密故障以验证胜出落库拒绝静默吞错。
 	encryptTokenFn func(string) (string, error)
+	// startupRecheckBudget 允许单元测试覆盖单机启动期重启补查总超时预算（默认 15 秒）。
+	startupRecheckBudget time.Duration
 
 	// tasksWG 跟踪后台执行中的抢卡协程，停机时等待其释放运行时并落库终态后再关闭存储与隧道。
 	tasksWG sync.WaitGroup
@@ -579,6 +586,7 @@ func NewService(
 		shutdownCancel:       shutdownCancel,
 		shutdownBaseWait:     shutdownTaskWait,
 		shutdownReleaseGrace: shutdownCLIReleaseGrace,
+		reviewWakeCh:         make(chan struct{}, 1),
 	}
 	if eventBus != nil {
 		ch, unsub := eventBus.Subscribe(shutdownCtx, TopicRacerHistoryCleared)
@@ -629,6 +637,16 @@ func NewService(
 	return svc
 }
 
+func (s *Service) wakeReviewRecovery() {
+	if s == nil || s.reviewWakeCh == nil {
+		return
+	}
+	select {
+	case s.reviewWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // StopTask 立即取消指定抢卡任务；若 taskID 为空则取消当前模式下的全部在途任务。
 // 无论是否指定 taskID，均严格校验当前运行模式隔离，避免跨标签页切换模式后误停另一模式的在途抢卡任务。
 func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacerResult, error) {
@@ -640,34 +658,68 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 	activeMode := string(mode)
 	var stopped []string
 	var pending bool
+	var recheckPending bool
 	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		stopNow := core.UTCNowISO()
+		const openHintSQL = `(max_attempts=0 AND zero_cu_t4=0 AND (review_json LIKE '%"Claims"%' OR review_json LIKE '%"ManualEndpoint"%' OR review_json LIKE '%"PostCreateReview":true%' OR review_json LIKE '%"ReleasedAt":"%' OR review_json LIKE '%"release-grace"%'))`
+		const setClause = `SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (` + PendingWinnerSQL + `) AND NOT ` + openHintSQL + ` THEN ? ELSE NULL END`
+		const retClause = ` RETURNING id, CASE WHEN ` + PendingWinnerSQL + ` THEN 1 ELSE 0 END, COALESCE(owner_heartbeat_at,''), COALESCE(review_json,''), finished_at IS NULL`
 		var (
 			rows *sql.Rows
 			qErr error
 		)
 		if cleanID == "" {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+PendingWinnerSQL+`) THEN ? ELSE NULL END
-				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), activeMode)
+			rows, qErr = tx.QueryContext(ctx, `UPDATE racer_tasks `+setClause+` WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+retClause, stopNow, activeMode)
 		} else {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+PendingWinnerSQL+`) THEN ? ELSE NULL END
-				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), cleanID, activeMode)
+			rows, qErr = tx.QueryContext(ctx, `UPDATE racer_tasks `+setClause+` WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+retClause, stopNow, cleanID, activeMode)
 		}
 		if qErr != nil {
 			return qErr
 		}
-		defer rows.Close()
 		stopped = make([]string, 0)
 		pending = false
+		recheckPending = false
+		var falsePositiveIDs []string
 		for rows.Next() {
-			var id string
-			var hasWinner bool
-			if scanErr := rows.Scan(&id, &hasWinner); scanErr != nil {
+			var (
+				id        string
+				hasWinner bool
+				hb        string
+				reviewRaw string
+				finNull   bool
+			)
+			if scanErr := rows.Scan(&id, &hasWinner, &hb, &reviewRaw, &finNull); scanErr != nil {
+				rows.Close()
 				return scanErr
 			}
 			stopped = append(stopped, id)
 			pending = pending || hasWinner
+			if finNull && hb == "" && !hasWinner {
+				// 反序列化 review_json 精确核实是否存在真实未闭合线索或人工核对端点；
+				// 全已闭合的假阳性记录在同一事务内立即补写 finished_at，不误留未结清态。
+				if hasOpenReviewState(reviewRaw) {
+					recheckPending = true
+				} else {
+					falsePositiveIDs = append(falsePositiveIDs, id)
+				}
+			}
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, id := range falsePositiveIDs {
+			if _, execErr := tx.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=? WHERE id=? AND status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')='' AND NOT (`+PendingWinnerSQL+`)`, stopNow, id); execErr != nil {
+				return execErr
+			}
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return StopRacerResult{}, err
@@ -683,10 +735,16 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 	if len(stopped) > 0 && onStopped != nil {
 		onStopped(append([]string(nil), stopped...))
 	}
+	if recheckPending {
+		s.wakeReviewRecovery()
+	}
 
 	msg := fmt.Sprintf("已向 %d 个任务下发停止指令。", len(stopped))
 	if pending {
 		msg += "停止前已抢到的卡会入池。保活优先沿用显卡池的手动设置，未手动调整时按任务设置执行。如不需要请到显卡池释放。"
+	}
+	if recheckPending {
+		msg += "部分挂起任务仍有待核对的云端创建线索，后台将自动核对并释放迟到实例后再结清。"
 	}
 	if len(stopped) == 0 {
 		msg = "当前没有正在运行中的抢卡任务"
@@ -918,14 +976,23 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 		if resumable && s.suspendIfNeeded(snap.id, logs) {
 			continue
 		}
-		var curStatus string
-		if err := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM racer_tasks WHERE id=?", snap.id).Scan(&curStatus); err == nil && curStatus == "succeeded" {
-			// 胜卡已入池、仍在首胜后延迟补查：只追加停机告警日志，保留胜卡字段、统计计数和空的结束时间，
-			// 由新进程启动时的重启补查继续核对并释放其余账号的迟到卡。
-			if err := s.persistSucceededLogs(ctx, snap.id, logs); err != nil {
-				log.Printf("[星穹二代] 停机超时写入已胜出任务 %s 告警日志失败：%v", snap.id, err)
+		var curStatus, reviewRaw string
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT COALESCE(status,''), COALESCE(review_json,'') FROM racer_tasks WHERE id=?", snap.id).Scan(&curStatus, &reviewRaw); err == nil {
+			if curStatus == "succeeded" {
+				// 胜卡已入池、仍在首胜后延迟补查：只追加停机告警日志，保留胜卡字段、统计计数和空的结束时间，
+				// 由新进程启动时的重启补查继续核对并释放其余账号的迟到卡。
+				if err := s.persistSucceededLogs(ctx, snap.id, logs); err != nil {
+					log.Printf("[星穹二代] 停机超时写入已胜出任务 %s 告警日志失败：%v", snap.id, err)
+				}
+				continue
 			}
-			continue
+			if curStatus == "cancelled" && hasOpenReviewState(reviewRaw) {
+				// 停机排水超时打断已停止且仍有未闭合线索任务的自动核对/释卡：保留 finished_at IS NULL 交由重启补查结清。
+				if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, ""); err != nil {
+					log.Printf("[星穹二代] 停机超时保存未结清已停止任务 %s 告警日志失败：%v", snap.id, err)
+				}
+				continue
+			}
 		}
 		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)

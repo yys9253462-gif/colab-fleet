@@ -231,6 +231,7 @@ func NewService(store *db.Store, opts ...Option) *Service {
 }
 
 // RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。
+// 注意：写/删类路径严禁依赖此方法的静默回退语义，须在写事务内调用 core.ReadRuntimeMode 核验读库错误。
 func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
 	if binding, ok := ctx.Value(fixedBindingContextKey{}).(fixedBinding); ok {
 		return core.RuntimeMode(binding.mode)

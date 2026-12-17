@@ -296,9 +296,18 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 		return nil, diag.handshakeError()
 	}
 	if p := opts.CLIProfile; p != nil {
-		rows, err := p.sessionsVia(handshake, opts.DialContext)
+		// 握手后的二次归属复查须使用受外层 ctx 约束的独立有界子上下文，避免被已耗尽预算的握手上下文饿死；
+		// 仅在清单查询成功且真实归属失配时返回会话不匹配，超时/取消/鉴权/限流/代理故障必须原样透传。
+		verifyCtx, endVerify := context.WithTimeout(ctx, timeout)
+		defer endVerify()
+		rows, err := p.sessionsVia(verifyCtx, opts.DialContext)
+		if err != nil {
+			_ = conn.Close()
+			stop()
+			return nil, err
+		}
 		owned, ownerErr := cliOwner(rows, opts.CLISessionName, opts.RuntimeID)
-		if err != nil || ownerErr != nil || !owned {
+		if ownerErr != nil || !owned {
 			_ = conn.Close()
 			stop()
 			return nil, errCLIWrongSession
@@ -354,6 +363,9 @@ func validatePublicCLITokenExpiry(expiresAt time.Time, timeout time.Duration, no
 	if expiresAt.IsZero() {
 		return fmt.Errorf("%w：缺少公开接口运行时代理令牌过期时间（ProxyTokenExpiresAt 为零值），请先刷新运行时代理令牌", ErrTunnelAuth)
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	reserve := timeout
 	if reserve < 0 {
 		reserve = 0
@@ -366,6 +378,9 @@ func validatePublicCLITokenExpiry(expiresAt time.Time, timeout time.Duration, no
 		remaining := expiresAt.Sub(now)
 		if remaining <= 0 {
 			return fmt.Errorf("%w：公开接口运行时代理令牌已过期，请刷新令牌后重试", ErrTunnelAuth)
+		}
+		if remaining < time.Second {
+			return fmt.Errorf("%w：公开接口运行时代理令牌即将过期（剩余不足 1 秒，低于 5 分钟安全余量与握手预留），请先触发 6 分钟提前刷新", ErrTunnelAuth)
 		}
 		return fmt.Errorf("%w：公开接口运行时代理令牌即将进入刷新边界（剩余 %d 秒，低于 5 分钟安全余量与握手预留），请先触发 6 分钟提前刷新", ErrTunnelAuth, int(remaining.Seconds()))
 	}

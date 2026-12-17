@@ -59,14 +59,14 @@ func TestPhase2CascadeStopDisablesDeploymentKeysOnly(t *testing.T) {
 		`INSERT INTO pool_nodes (id, name, source_type, gpu_type, vram_total_gb, status, mode, last_heartbeat_at, created_at, updated_at)
 		 VALUES ('node-c1', '主卡1', 'colab', 'L4-24GB', 24, 'running', 'simulation', '` + now + `', '` + now + `', '` + now + `'),
 		        ('node-c2', '主卡2', 'colab', 'L4-24GB', 24, 'running', 'simulation', '` + now + `', '` + now + `', '` + now + `')`,
-		`INSERT INTO gateway_keys (id, name, key_prefix, key_hash, scopes_json, rate_limit_rpm, enabled, created_at)
-		 VALUES ('gwk-only', '部署专属密钥', 'sk-only', 'hash-only', '["chat"]', 60, 1, '` + now + `'),
-		        ('gwk-shared', '跨部署共享密钥', 'sk-shd', 'hash-shd', '["chat"]', 60, 1, '` + now + `'),
-		        ('gwk-manual', '手工通用密钥', 'sk-man', 'hash-man', '["*"]', 60, 1, '` + now + `')`,
-		`INSERT INTO recipe_deployments (id, recipe_id, recipe_name, node_id, node_name, status, api_key_id, logs_json, mode, created_at)
-		 VALUES ('dep-only', 'r1', '模型A', 'node-c1', '主卡1', 'running', 'gwk-only', '[]', 'simulation', '` + now + `'),
-		        ('dep-shd-1', 'r1', '模型B', 'node-c1', '主卡1', 'running', 'gwk-shared', '[]', 'simulation', '` + now + `'),
-		        ('dep-shd-2', 'r1', '模型C', 'node-c2', '主卡2', 'running', 'gwk-shared', '[]', 'simulation', '` + now + `')`,
+		`INSERT INTO gateway_keys (id, name, key_prefix, key_hash, allowed_models_json, scopes_json, rate_limit_rpm, enabled, created_at)
+		 VALUES ('gwk-only', '部署专属密钥', 'sk-only', 'hash-only', '["model-a"]', '["chat"]', 60, 1, '` + now + `'),
+		        ('gwk-shared', '跨部署共享密钥', 'sk-shd', 'hash-shd', '["model-b"]', '["chat"]', 60, 1, '` + now + `'),
+		        ('gwk-manual', '手工通用密钥', 'sk-man', 'hash-man', '[]', '["*"]', 60, 1, '` + now + `')`,
+		`INSERT INTO recipe_deployments (id, recipe_id, recipe_name, model_name, node_id, node_name, status, api_key_id, logs_json, mode, created_at)
+		 VALUES ('dep-only', 'r1', '模型A', 'model-a', 'node-c1', '主卡1', 'running', 'gwk-only', '[]', 'simulation', '` + now + `'),
+		        ('dep-shd-1', 'r1', '模型B', 'model-b', 'node-c1', '主卡1', 'running', 'gwk-shared', '[]', 'simulation', '` + now + `'),
+		        ('dep-shd-2', 'r1', '模型C', 'model-b', 'node-c2', '主卡2', 'running', 'gwk-shared', '[]', 'simulation', '` + now + `')`,
 	}
 	for _, s := range stmts {
 		if _, err := store.SQL.ExecContext(ctx, s); err != nil {

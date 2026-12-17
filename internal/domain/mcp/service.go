@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,6 +177,27 @@ func WithDefaultMode(mode core.RuntimeMode) Option {
 	}
 }
 
+// normalizeMCPLimitSource 将限流来源键规范化：IPv6 地址统一归并至 /64 子网前缀（与登录限流口径一致），
+// IPv4-mapped IPv6 还原为纯 IPv4，环回地址、IPv4 与非地址键（如密钥 ID）原样返回。
+func normalizeMCPLimitSource(raw string) string {
+	clean := strings.Trim(strings.TrimSpace(raw), "[]")
+	if clean == "" {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(clean)
+	if err != nil {
+		return clean
+	}
+	addr = addr.Unmap()
+	if addr.Is4() || addr.IsLoopback() {
+		return addr.String()
+	}
+	if pfx, pErr := addr.WithZone("").Prefix(64); pErr == nil {
+		return pfx.Addr().String()
+	}
+	return addr.String()
+}
+
 type unauthAuditBucket struct {
 	windowStart time.Time
 	count       int
@@ -246,10 +268,7 @@ func (l *unauthAuditLimiter) allow(source string) bool {
 		return false
 	}
 
-	key := strings.TrimSpace(source)
-	if key == "" {
-		key = "unknown"
-	}
+	key := normalizeMCPLimitSource(source)
 	b, exists := l.perIP[key]
 	if !exists {
 		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
@@ -309,6 +328,67 @@ func (l *anonAuthRateLimiter) now() time.Time {
 	return time.Now()
 }
 
+// evictOneUnblockedLocked 在匿名鉴权限流表达到上限时先回收已过期空闲桶，
+// 仍满时仅淘汰未达封禁阈值的空闲桶（按最低失败次数优先、最早窗口其次），严禁驱逐仍在封禁期内的攻击源。
+func (l *anonAuthRateLimiter) evictOneUnblockedLocked(now time.Time) bool {
+	if len(l.perIP) < maxUnauthAuditTrackedIPs {
+		return true
+	}
+	for k, item := range l.perIP {
+		if item.inflight == 0 && now.Sub(item.windowStart) >= unauthAuditWindow {
+			delete(l.perIP, k)
+		}
+	}
+	if len(l.perIP) < maxUnauthAuditTrackedIPs {
+		return true
+	}
+	var evictKey string
+	var evictCount int
+	var evictTime time.Time
+	for k, item := range l.perIP {
+		if item.inflight > 0 || item.count >= l.maxPerIP {
+			continue
+		}
+		if evictKey == "" ||
+			item.count < evictCount ||
+			(item.count == evictCount && item.windowStart.Before(evictTime)) ||
+			(item.count == evictCount && item.windowStart.Equal(evictTime) && k < evictKey) {
+			evictKey = k
+			evictCount = item.count
+			evictTime = item.windowStart
+		}
+	}
+	if evictKey == "" {
+		return false
+	}
+	delete(l.perIP, evictKey)
+	return true
+}
+
+func (l *anonAuthRateLimiter) earliestBlockedBackoffLocked(now time.Time) int {
+	var earliest time.Time
+	for _, item := range l.perIP {
+		if item.count < l.maxPerIP {
+			continue
+		}
+		until := item.windowStart.Add(unauthAuditWindow)
+		if until.After(now) && (earliest.IsZero() || until.Before(earliest)) {
+			earliest = until
+		}
+	}
+	if earliest.IsZero() {
+		return 1
+	}
+	rem := int((earliest.Sub(now) + time.Second - 1) / time.Second)
+	if rem < 1 {
+		rem = 1
+	}
+	if rem > 15 {
+		rem = 15
+	}
+	return rem
+}
+
 // acquire 在进入数据库密钥核验前检查来源 IP 失败配额并申请一个在途并发查库槽位。
 // 放行时返回必须调用的 release(failed) 回调：鉴权通过传 false 释放槽位并清理空桶；鉴权返回 401/403 传 true 原子记失败并释放槽位。
 func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed bool)) {
@@ -316,10 +396,7 @@ func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed boo
 	if l == nil || l.maxPerIP <= 0 {
 		return true, 0, noop
 	}
-	key := strings.TrimSpace(source)
-	if key == "" {
-		key = "unknown"
-	}
+	key := normalizeMCPLimitSource(source)
 	inflightCap := l.maxInflight
 	if inflightCap <= 0 {
 		inflightCap = maxAnonAuthInflightPerIP
@@ -346,29 +423,8 @@ func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed boo
 			return false, 1, noop
 		}
 	} else {
-		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
-			for k, item := range l.perIP {
-				if item.inflight == 0 && now.Sub(item.windowStart) >= unauthAuditWindow {
-					delete(l.perIP, k)
-				}
-			}
-			if len(l.perIP) >= maxUnauthAuditTrackedIPs {
-				// 表满仍优先驱逐无在途请求的最旧窗口条目，避免新攻击源逃逸前置限流。
-				var oldestKey string
-				var oldestTime time.Time
-				for k, item := range l.perIP {
-					if item.inflight > 0 {
-						continue
-					}
-					if oldestKey == "" || item.windowStart.Before(oldestTime) {
-						oldestKey, oldestTime = k, item.windowStart
-					}
-				}
-				if oldestKey == "" {
-					return false, 1, noop
-				}
-				delete(l.perIP, oldestKey)
-			}
+		if !l.evictOneUnblockedLocked(now) {
+			return false, l.earliestBlockedBackoffLocked(now), noop
 		}
 		b = anonAuthBucket{windowStart: now}
 	}
@@ -384,6 +440,9 @@ func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed boo
 			cur, ok := l.perIP[key]
 			if !ok {
 				if !failed {
+					return
+				}
+				if !l.evictOneUnblockedLocked(doneNow) {
 					return
 				}
 				cur = anonAuthBucket{windowStart: doneNow}
@@ -414,10 +473,7 @@ func (l *anonAuthRateLimiter) allow(source string) (bool, int) {
 	if l == nil || l.maxPerIP <= 0 {
 		return true, 0
 	}
-	key := strings.TrimSpace(source)
-	if key == "" {
-		key = "unknown"
-	}
+	key := normalizeMCPLimitSource(source)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -451,36 +507,14 @@ func (l *anonAuthRateLimiter) recordFailure(source string) {
 	if l == nil || l.maxPerIP <= 0 {
 		return
 	}
-	key := strings.TrimSpace(source)
-	if key == "" {
-		key = "unknown"
-	}
+	key := normalizeMCPLimitSource(source)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b, exists := l.perIP[key]
 	if !exists {
-		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
-			for k, item := range l.perIP {
-				if item.inflight == 0 && now.Sub(item.windowStart) >= unauthAuditWindow {
-					delete(l.perIP, k)
-				}
-			}
-			if len(l.perIP) >= maxUnauthAuditTrackedIPs {
-				var oldestKey string
-				var oldestTime time.Time
-				for k, item := range l.perIP {
-					if item.inflight > 0 {
-						continue
-					}
-					if oldestKey == "" || item.windowStart.Before(oldestTime) {
-						oldestKey, oldestTime = k, item.windowStart
-					}
-				}
-				if oldestKey != "" {
-					delete(l.perIP, oldestKey)
-				}
-			}
+		if !l.evictOneUnblockedLocked(now) {
+			return
 		}
 		b = anonAuthBucket{windowStart: now}
 	} else if now.Sub(b.windowStart) >= unauthAuditWindow {
@@ -698,7 +732,7 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"min_vram_gb":  map[string]any{"type": "number", "default": 16, "description": "所需最低显存（GB）"},
+					"min_vram_gb": map[string]any{"type": "number", "default": 16, "description": "所需最低显存（GB）"},
 					"gpu_priority": map[string]any{
 						"type":     "array",
 						"maxItems": maxClaimGPUPriorityItems,
@@ -709,7 +743,7 @@ func ToolsSchema() []ToolDefinition {
 						},
 						"description": "优先显卡型号顺序（最多 16 项，单项不超过 64 字符，自动去重），如 [\"G4-Blackwell-96GB\",\"A100-80GB\",\"L4\"]",
 					},
-					"holder":       map[string]any{"type": "string", "description": "可选独占锁持有人标识（留空则不加独占锁）"},
+					"holder": map[string]any{"type": "string", "description": "可选独占锁持有人标识（留空则不加独占锁）"},
 				},
 				"additionalProperties": false,
 			},
@@ -747,14 +781,15 @@ func ToolsSchema() []ToolDefinition {
 		},
 		{
 			Name:        "deploy_recipe",
-			Description: "按模型配方编号一键部署至空闲优先显卡节点（支持指定节点、可调参数与强行覆盖显存拦截）。",
+			Description: "按模型配方编号一键部署至空闲优先显卡节点（支持指定节点、可调参数、确认覆盖独占锁与强行覆盖显存拦截）。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"recipe_id":      map[string]any{"type": "string", "description": "模型配方编号（可先通过 list_recipes 获取）"},
-					"node_id":        map[string]any{"type": "string", "description": "可选指定目标节点编号（留空自动优选空闲显卡）"},
-					"params":         map[string]any{"type": "object", "description": "可选部署参数覆盖（如 quantization/max_model_len/port）"},
-					"force_override": map[string]any{"type": "boolean", "default": false, "description": "是否强制忽略显存与磁盘安全防爆上限"},
+					"recipe_id":           map[string]any{"type": "string", "description": "模型配方编号（可先通过 list_recipes 获取）"},
+					"node_id":             map[string]any{"type": "string", "description": "可选指定目标节点编号（留空自动优选空闲显卡）"},
+					"params":              map[string]any{"type": "object", "description": "可选部署参数覆盖（如 quantization/max_model_len/port）"},
+					"force_override":      map[string]any{"type": "boolean", "default": false, "description": "是否强制忽略显存与磁盘安全防爆上限（省略 confirm_locked_node 时兼容旧版覆锁；严禁与 confirm_locked_node=false 同时传入）"},
+					"confirm_locked_node": map[string]any{"type": "boolean", "default": false, "description": "是否显式确认在已被独占认领的指定节点上继续部署（无需关闭显存防爆检查；严禁与 force_override=true 反向冲突传入 false）"},
 				},
 				"required":             []string{"recipe_id"},
 				"additionalProperties": false,
@@ -1148,4 +1183,20 @@ type originKey struct{}
 func RequestOrigin(ctx context.Context) string {
 	origin, _ := ctx.Value(originKey{}).(string)
 	return origin
+}
+
+type confirmLockedNodeKey struct{}
+
+// WithConfirmLockedNode 在上下文中透传 deploy_recipe 的独占锁覆盖确认标记（保持 RecipeDeployer 签名向后兼容）。
+func WithConfirmLockedNode(ctx context.Context, confirm bool) context.Context {
+	return context.WithValue(ctx, confirmLockedNodeKey{}, confirm)
+}
+
+// ConfirmLockedNode 读取 deploy_recipe 是否显式确认在已锁定指定节点上部署。
+func ConfirmLockedNode(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(confirmLockedNodeKey{}).(bool)
+	return v
 }

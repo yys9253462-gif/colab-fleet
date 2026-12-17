@@ -891,11 +891,12 @@ access_hint() {
   printf '若电脑提示本地端口已占用，可将 -L 后第一个 %s 换成其他空闲端口，浏览器也打开新端口。\n' "$port"
 }
 ensure_admin() {
-  python3 -I - "$port" "$data/nexus_v2.db" <<'PY'
+  python3 -I - "$port" "$data/nexus_v2.db" "${user:-}" <<'PY'
 import getpass, json, os, pathlib, sqlite3, stat, sys, urllib.request
 from contextlib import closing
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 base = "http://127.0.0.1:" + sys.argv[1] + "/api/auth/"
+svc_user = sys.argv[3] if len(sys.argv) > 3 else ""
 def inspect_safe_db(path):
     parent = path.parent
     if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
@@ -915,20 +916,80 @@ def inspect_safe_db(path):
             sys.exit("无法核实本机管理员初始化状态，已停止开放公网。")
         if stat.S_ISLNK(main_info.st_mode) or not stat.S_ISREG(main_info.st_mode) or main_info.st_nlink != 1:
             sys.exit("无法核实本机管理员初始化状态（数据库文件异常或为符号链接），已停止开放公网。")
-        for suffix in ("-wal", "-shm", "-journal"):
+        def scan_sidecars():
+            wal_or_shm = False
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    side_info = os.lstat(path.name + suffix, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    sys.exit("无法核实本机管理员初始化状态（数据库伴生文件异常），已停止开放公网。")
+                if stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode) or side_info.st_nlink != 1:
+                    sys.exit("无法核实本机管理员初始化状态（数据库伴生文件为符号链接或硬链接），已停止开放公网。")
+                if suffix in ("-wal", "-shm"):
+                    wal_or_shm = True
+            return wal_or_shm
+        has_wal_or_shm = scan_sidecars()
+        def query_uri(uri):
+            with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
+                return db.execute("SELECT using_default_password FROM admin_auth WHERE id=1").fetchone()
+        def read_admin_state(uri):
+            if os.geteuid() == 0 and bool(svc_user):
+                import pwd
+                try:
+                    pw = pwd.getpwnam(svc_user)
+                except KeyError:
+                    sys.exit("无法核实本机管理员初始化状态（服务账号不存在），已停止开放公网。")
+                if pw.pw_uid != main_info.st_uid or not pw.pw_uid:
+                    sys.exit("无法核实本机管理员初始化状态（数据库属主与服务账号不一致），已停止开放公网。")
+                r_fd, w_fd = os.pipe()
+                sys.stdout.flush()
+                sys.stderr.flush()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(r_fd)
+                        os.close(dir_fd)
+                        os.setgroups([])
+                        os.setgid(pw.pw_gid)
+                        os.setuid(pw.pw_uid)
+                        row = query_uri(uri)
+                        payload = json.dumps({"row": list(row) if row is not None else None}).encode("utf-8")
+                        with os.fdopen(w_fd, "wb") as pipe_out:
+                            pipe_out.write(payload)
+                        os._exit(0)
+                    except BaseException:
+                        try:
+                            os.close(w_fd)
+                        except OSError:
+                            pass
+                        os._exit(1)
+                os.close(w_fd)
+                chunks = []
+                with os.fdopen(r_fd, "rb") as pipe_in:
+                    while True:
+                        buf = pipe_in.read(4096)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                _, wait_status = os.waitpid(pid, 0)
+                if not os.WIFEXITED(wait_status) or os.WEXITSTATUS(wait_status) != 0:
+                    sys.exit("无法读取本机管理员初始化状态，已停止开放公网。")
+                parsed = json.loads(b"".join(chunks).decode("utf-8"))
+                return tuple(parsed["row"]) if parsed["row"] is not None else None
             try:
-                side_info = os.lstat(path.name + suffix, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                sys.exit("无法核实本机管理员初始化状态（数据库伴生文件异常），已停止开放公网。")
-            if stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode) or side_info.st_nlink != 1:
-                sys.exit("无法核实本机管理员初始化状态（数据库伴生文件为符号链接或硬链接），已停止开放公网。")
-        try:
-            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
-                state = db.execute("SELECT using_default_password FROM admin_auth WHERE id=1").fetchone()
-        except sqlite3.Error:
-            sys.exit("无法读取本机管理员初始化状态，已停止开放公网。")
+                return query_uri(uri)
+            except sqlite3.Error:
+                sys.exit("无法读取本机管理员初始化状态，已停止开放公网。")
+        base_uri = path.absolute().as_uri()
+        if not has_wal_or_shm:
+            # 缺失 -wal/-shm 窗口下先用 immutable=1 只读打开，严防 SQLite 在数据目录创建遗留 -shm/-wal。
+            state = read_admin_state(base_uri + "?mode=ro&immutable=1")
+            if scan_sidecars():
+                state = read_admin_state(base_uri + "?mode=ro")
+        else:
+            state = read_admin_state(base_uri + "?mode=ro")
         after_info = os.lstat(path.name, dir_fd=dir_fd)
         if (after_info.st_dev, after_info.st_ino) != (main_info.st_dev, main_info.st_ino) or after_info.st_nlink != 1:
             sys.exit("无法核实本机管理员初始化状态（数据库文件在读取期间发生变化），已停止开放公网。")
@@ -1457,6 +1518,352 @@ renew_ip_certificate() {
   fi
   openssl x509 -in "$ip_dir/cert.pem" -noout -enddate
 }
+restore_ip_validation() {
+  local backup=$1 stage=''
+  [[ -f $backup ]] || return 1
+  stage=$(mktemp "$conf/.ip-validation-restore-XXXXXXXX") || return 1
+  if ! cp -p -- "$backup" "$stage" || ! mv -fT -- "$stage" "$conf/ip-validation"; then
+    rm -f -- "$stage" || true
+    return 1
+  fi
+}
+preflight_caddy_admin_http() {
+  python3 -I - "${1:-127.0.0.1:2019}" <<'PY' || return 1
+import http.client, json, sys
+host_port = sys.argv[1]
+host, port_str = host_port.rsplit(":", 1)
+conn = None
+try:
+    conn = http.client.HTTPConnection(host, int(port_str), timeout=2)
+    conn.request("GET", "/config/apps/http/servers", headers={"Connection": "close"})
+    resp = conn.getresponse()
+    raw = resp.read((2 << 20) + 1)
+    if resp.status != 200 or len(raw) > (2 << 20):
+        sys.exit(1)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or len(data) == 0:
+        sys.exit(1)
+    sys.exit(0)
+except (OSError, ValueError, http.client.HTTPException):
+    sys.exit(1)
+finally:
+    if conn is not None:
+        conn.close()
+PY
+}
+# 在独立子进程中切入容器网络命名空间并只读探测容器内 127.0.0.1:2019/config/apps/http/servers，绝不影响主进程命名空间。
+preflight_caddy_admin_in_netns() {
+  local pid=${1:-}
+  [[ $pid =~ ^[1-9][0-9]*$ && $pid -gt 1 ]] || return 1
+  python3 -I - "$pid" <<'PY' || return 1
+import ctypes, http.client, json, os, sys
+
+pid = sys.argv[1]
+ns_path = f"/proc/{pid}/ns/net"
+try:
+    target_st = os.stat(ns_path)
+    self_st = os.stat("/proc/self/ns/net")
+except OSError:
+    sys.exit(1)
+# 与宿主机共享网络命名空间的容器已由宿主机 127.0.0.1:2019 探针覆盖，无需重复切入。
+if (target_st.st_dev, target_st.st_ino) == (self_st.st_dev, self_st.st_ino):
+    sys.exit(1)
+
+child = os.fork()
+if child == 0:
+    ns_fd = -1
+    try:
+        ns_fd = os.open(ns_path, os.O_RDONLY)
+        cur_st = os.fstat(ns_fd)
+        if (cur_st.st_dev, cur_st.st_ino) != (target_st.st_dev, target_st.st_ino):
+            os._exit(1)
+        clone_newnet = getattr(os, "CLONE_NEWNET", 0x40000000)
+        if hasattr(os, "setns"):
+            os.setns(ns_fd, clone_newnet)
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.setns(ns_fd, clone_newnet) != 0:
+                os._exit(1)
+        os.close(ns_fd)
+        ns_fd = -1
+        conn = http.client.HTTPConnection("127.0.0.1", 2019, timeout=2)
+        try:
+            conn.request("GET", "/config/apps/http/servers", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read((2 << 20) + 1)
+        finally:
+            conn.close()
+        if resp.status != 200 or len(raw) > (2 << 20):
+            os._exit(1)
+        data = json.loads(raw.decode("utf-8"))
+        os._exit(0 if isinstance(data, dict) and len(data) > 0 else 1)
+    except BaseException:
+        if ns_fd >= 0:
+            try:
+                os.close(ns_fd)
+            except OSError:
+                pass
+        os._exit(1)
+_, status = os.waitpid(child, 0)
+sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 1)
+PY
+}
+preflight_caddy_docker_containers() {
+  local sock=${docker_sock:-/run/docker.sock} cid='' pid=''
+  local -a cids=()
+  command -v docker >/dev/null 2>&1 && [[ -S $sock && ! -L $sock ]] || return 1
+  if [[ $sock == /run/docker.sock && $(stat -c %u "$sock" 2>/dev/null || echo -1) != 0 ]]; then
+    return 1
+  fi
+  mapfile -t cids < <(
+    env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+      DOCKER_HOST="unix://$sock" DOCKER_CONFIG=/proc/self \
+      docker ps --no-trunc --format '{{.ID}} {{.Ports}}' 2>/dev/null |
+    awk -v ip="${public_ip:-}" '
+      {
+        id = $1
+        sub(/^[^[:space:]]+[[:space:]]*/, "")
+        n = split($0, items, /[[:space:],]+/)
+        for (i = 1; i <= n; i++) {
+          if (items[i] ~ /\/tcp$/ && (index(items[i], "0.0.0.0:80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1))) {
+            if (!seen[id]++ && count < 8) {
+              print id
+              count++
+            }
+            break
+          }
+        }
+      }
+    ' || true
+  )
+  ((${#cids[@]})) || return 1
+  for cid in "${cids[@]}"; do
+    [[ -n $cid ]] || continue
+    pid=$(env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+      DOCKER_HOST="unix://$sock" DOCKER_CONFIG=/proc/self \
+      docker inspect --format '{{.State.Pid}}' -- "$cid" 2>/dev/null || true)
+    [[ $pid =~ ^[1-9][0-9]*$ && $pid -gt 1 ]] || continue
+    if preflight_caddy_admin_in_netns "$pid"; then
+      return 0
+    fi
+  done
+  return 1
+}
+preflight_ip_validation() {
+  # 证书剩余有效期超 60 小时切换验证方式时，执行不耗上游额度的本地通道预检，避免无效配置潜伏至续期窗口爆发。
+  case $ip_validation in
+    http)
+      if occupied 80; then
+        die '预检未通过：本机 TCP 80 端口已被占用，无法切换为仅使用 HTTP-01 验证，原验证策略未更改。'
+      fi;;
+    alpn)
+      if occupied 443; then
+        die '预检未通过：本机 TCP 443 端口已被占用，无法切换为仅使用 TLS-ALPN-01 验证，原验证策略未更改。'
+      fi;;
+    reuse)
+      if ! occupied 80; then
+        die '预检未通过：本机 TCP 80 未发现运行中的网站监听，无法切换为自动复用网站验证，原验证策略未更改。'
+      fi;;
+    caddy)
+      if ! preflight_caddy_admin_http "${COLAB_FLEET_PREFLIGHT_CADDY_ADMIN:-127.0.0.1:2019}" &&
+         ! preflight_caddy_docker_containers; then
+        die '预检未通过：未检测到可达且已启用 HTTP 服务的宿主机或 Docker 容器 Caddy 管理接口（127.0.0.1:2019/config/apps/http/servers），请确认 Caddy 已启用本地管理接口，原验证策略未更改。'
+      fi;;
+    relay)
+      python3 -I - "$public_ip" "${ip_relay_listen:-}" "${COLAB_FLEET_PREFLIGHT_HTTP_ADDR:-}" <<'PY' || exit 1
+import http.client, http.server, secrets, socket, sys, threading
+
+public_ip, listen_addr, probe_override = sys.argv[1:4]
+host, port_str = listen_addr.rsplit(":", 1)
+port = int(port_str)
+token = secrets.token_urlsafe(24)
+proof = secrets.token_urlsafe(24).encode("ascii")
+expected_path = "/.well-known/acme-challenge/" + token
+
+class RelayPreflightHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == expected_path:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(proof)))
+            self.end_headers()
+            self.wfile.write(proof)
+            return
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+
+class ReusableThreadingServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+try:
+    srv = ReusableThreadingServer((host, port), RelayPreflightHandler)
+except OSError as exc:
+    sys.exit(f"安装器：反代协作监听地址 {listen_addr} 无法在本机绑定（{exc}），请检查网卡地址与端口占用，原验证策略未更改。")
+
+thread = threading.Thread(target=srv.serve_forever, daemon=True)
+thread.start()
+
+targets = []
+if probe_override:
+    for item in probe_override.split(","):
+        item = item.strip()
+        if item:
+            ph, pp = item.rsplit(":", 1)
+            targets.append((ph, int(pp)))
+else:
+    targets.append(("127.0.0.1", 80))
+    # 仅在公网 IP 实际绑定于本机网卡时补充本机探针，绝不发起外网请求。
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind((public_ip, 0))
+        targets.append((public_ip, 80))
+    except OSError:
+        pass
+
+ok = False
+try:
+    for probe_host, probe_port in targets:
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(probe_host, probe_port, timeout=2.5)
+            conn.request("GET", expected_path, headers={"Host": public_ip, "Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read(len(proof) + 64)
+            if resp.status == 200 and body == proof:
+                ok = True
+                break
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+finally:
+    srv.shutdown()
+    srv.server_close()
+
+if not ok:
+    sys.exit(
+        f"安装器：反代转发预检未通过：访问本机 80 端口（Host: {public_ip}）未能到达 {listen_addr}。"
+        "请确认现有反代已配置 /.well-known/acme-challenge/ 转发并完成重载，原验证策略未更改。"
+    )
+PY
+      ;;
+    webroot)
+      python3 -I - "$public_ip" "$ip_webroot" "${COLAB_FLEET_PREFLIGHT_HTTP_ADDR:-}" <<'PY' || exit 1
+import http.client, os, secrets, socket, stat, sys
+
+public_ip, root_path, probe_override = sys.argv[1:4]
+token = "fleet-preflight-" + secrets.token_urlsafe(18)
+proof = secrets.token_urlsafe(24).encode("ascii")
+expected_path = "/.well-known/acme-challenge/" + token
+
+def open_dir_nofollow(parent_fd, name, *, create=False):
+    created = False
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if create:
+        try:
+            os.mkdir(name, 0o755, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError("非目录对象")
+        if created:
+            # 全局 umask 077 会将 mkdir 权限掩成 0700，仅对本次新建验证目录显式放开 0755 供非 root 网站服务穿越读取。
+            os.fchmod(fd, 0o755)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, created
+
+root_fd = wk_fd = acme_fd = -1
+wk_created = acme_created = False
+probe_created = False
+try:
+    try:
+        root_fd = os.open(root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        wk_fd, wk_created = open_dir_nofollow(root_fd, ".well-known", create=True)
+        acme_fd, acme_created = open_dir_nofollow(wk_fd, "acme-challenge", create=True)
+        file_fd = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=acme_fd)
+        try:
+            os.write(file_fd, proof)
+            os.fchmod(file_fd, 0o644)
+            os.fsync(file_fd)
+            probe_created = True
+        finally:
+            os.close(file_fd)
+    except OSError as exc:
+        sys.exit(f"安装器：网站目录预检失败，无法在 {root_path} 下安全写入验证探针（{exc}），原验证策略未更改。")
+
+    targets = []
+    if probe_override:
+        for item in probe_override.split(","):
+            item = item.strip()
+            if item:
+                ph, pp = item.rsplit(":", 1)
+                targets.append((ph, int(pp)))
+    else:
+        targets.append(("127.0.0.1", 80))
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+                probe_sock.bind((public_ip, 0))
+            targets.append((public_ip, 80))
+        except OSError:
+            pass
+
+    ok = False
+    for probe_host, probe_port in targets:
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(probe_host, probe_port, timeout=2.5)
+            conn.request("GET", expected_path, headers={"Host": public_ip, "Connection": "close"})
+            resp = conn.getresponse()
+            body = resp.read(len(proof) + 64)
+            if resp.status == 200 and body == proof:
+                ok = True
+                break
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    if not ok:
+        sys.exit(
+            f"安装器：网站目录预检未通过：访问本机 80 端口（Host: {public_ip}）未能读回 {root_path} 下的临时探针。"
+            "请确认公网 IP 默认站点指向该目录，原验证策略未更改。"
+        )
+finally:
+    if probe_created and acme_fd >= 0:
+        try:
+            os.unlink(token, dir_fd=acme_fd)
+        except OSError:
+            pass
+    if acme_fd >= 0:
+        os.close(acme_fd)
+    if acme_created and wk_fd >= 0:
+        try:
+            os.rmdir("acme-challenge", dir_fd=wk_fd)
+        except OSError:
+            pass
+    if wk_fd >= 0:
+        os.close(wk_fd)
+    if wk_created and root_fd >= 0:
+        try:
+            os.rmdir(".well-known", dir_fd=root_fd)
+        except OSError:
+            pass
+    if root_fd >= 0:
+        os.close(root_fd)
+PY
+      ;;
+    auto) :;;
+  esac
+}
 activate_ip_certificate() {
   require_managed
   check_ip_files
@@ -1468,15 +1875,31 @@ activate_ip_certificate() {
     [[ -d $ip_webroot && ! -L $ip_webroot && $(realpath -e -- "$ip_webroot") == "${ip_webroot%/}" ]] ||
       die '网站目录必须存在，且不能经过符号链接。请填写宿主机上的实际目录。'
   fi
-  local had_auto_renew=0 had_validation=0 validation_backup=''
+  local had_auto_renew=0 had_validation=0 had_missing_validation=0 validation_backup='' old_validation='' old_target=''
   if [[ -e $ip_dir/auto-renew ]]; then had_auto_renew=1; fi
-  if [[ -f $conf/ip-validation && ! -L $conf/ip-validation ]]; then
+  if [[ ! -e $conf/ip-validation && ! -L $conf/ip-validation ]]; then
+    # 旧版已启自动续期但尚未创建 ip-validation 时等价于合法隐式 auto，失败回滚须清除新写入的失效配置。
+    had_missing_validation=1
+  elif [[ -f $conf/ip-validation && ! -L $conf/ip-validation ]] && (read_ip_validation) 2>/dev/null; then
     had_validation=1
     validation_backup="$tmp/ip-validation.before"
     cp -p -- "$conf/ip-validation" "$validation_backup"
+    old_validation=$(sed -n '1p' "$validation_backup")
+    old_target=$(sed -n '2p' "$validation_backup")
   fi
   local setup_ok=1 renewfile='' choicefile='' target_value=$ip_webroot
   if [[ $ip_validation == relay ]]; then target_value=${ip_relay_listen:-}; fi
+  local method_changed=0 cert_fresh=0
+  if ((!had_validation)) || [[ $ip_validation != "$old_validation" || $target_value != "$old_target" ]]; then
+    method_changed=1
+  fi
+  if ip_cert_trusted "$ip_dir/cert.pem" && openssl x509 -in "$ip_dir/cert.pem" -noout -checkend 216000 >/dev/null 2>&1; then
+    cert_fresh=1
+  fi
+  # 证书剩余超 60 小时时不会联机向 Let's Encrypt 下单，落盘新验证方式前先完成本地通道预检，失败不改动既有配置。
+  if ((cert_fresh)) && ((method_changed || ${ip_method_given:-0})); then
+    preflight_ip_validation
+  fi
   if ! install -d -m 0700 "$ip_acme_dir" ||
      ! ip_renew_service > "$tmp/ip.service" ||
      ! ip_renew_timer > "$tmp/ip.timer" ||
@@ -1517,12 +1940,53 @@ activate_ip_certificate() {
       if [[ -d $ip_acme_dir && ! -e $ip_acme_dir/account.pem ]]; then rmdir -- "$ip_acme_dir" 2>/dev/null || true; fi
       systemctl daemon-reload || true
     elif ((had_validation)) && [[ -f $validation_backup ]]; then
-      cp -p -- "$validation_backup" "$conf/ip-validation" || true
+      restore_ip_validation "$validation_backup" || true
+    elif ((had_missing_validation)); then
+      rm -f -- "$conf/ip-validation" || true
     fi
     die '写入自动续期配置或启动定时器失败，已回滚本次半截变更。请检查磁盘空间与 systemd 后重试。'
   fi
   say '已开启自动续期，每 6 小时检查一次，剩余有效期不超过 60 小时时自动申请。'
-  renew_ip_certificate
+  if ((cert_fresh)); then
+    read_ip_validation
+    ip_method_hint
+    if ! ip_cert_loaded; then
+      if ((had_auto_renew && had_validation)) && [[ -f $validation_backup ]]; then
+        restore_ip_validation "$validation_backup" || true
+      elif ((had_auto_renew && had_missing_validation)); then
+        rm -f -- "$conf/ip-validation" || true
+      fi
+      die '证书有效但面板未加载，请检查面板服务和证书权限。'
+    fi
+    if ((method_changed || ${ip_method_given:-0})); then
+      say "新验证方式已通过本地通道预检并保存；现有公网 IP 正式证书剩余有效期超过 60 小时，本次未向 Let's Encrypt 发起联机续期，将在剩余不超过 60 小时时按新策略自动续期。"
+    else
+      say '公网 IP 正式证书剩余有效期超过 60 小时，无需续期。'
+    fi
+    return 0
+  fi
+  # 将首次新策略签发纳入回滚保护：若原本已启用自动续期且存在合法旧策略，新策略签发失败时恢复原策略。
+  local renew_rc=0
+  set +e
+  (
+    set -e
+    trap 'if declare -F ip_nginx_cleanup >/dev/null; then ip_nginx_cleanup || true; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    renew_ip_certificate
+  )
+  renew_rc=$?
+  set -e
+  if ((renew_rc != 0)); then
+    if ((had_auto_renew && had_validation)) && [[ -f $validation_backup ]]; then
+      restore_ip_validation "$validation_backup" || true
+      say '新验证方式签发失败，已自动回滚保留原有的自动续期验证策略。' >&2
+    elif ((had_auto_renew && had_missing_validation)); then
+      rm -f -- "$conf/ip-validation" || true
+      say '新验证方式签发失败，已自动回滚恢复原有的默认自动验证策略。' >&2
+    fi
+    exit "$renew_rc"
+  fi
 }
 ip_ready() {
   read_ip_settings || return 1
@@ -2180,7 +2644,12 @@ fresh_install() {
     say "已安装且运行正常，沿用原端口 $port。"; return
   fi
   local target
-  for target in "$app" "$unit" "$conf" "$menu_cmd"; do [[ ! -e $target && ! -L $target ]] || die "检测到原有 $target，请沿用其维护方式"; done
+  for target in "$unit" "$conf" "$menu_cmd"; do [[ ! -e $target && ! -L $target ]] || die "检测到原有 $target，请沿用其维护方式"; done
+  if [[ -e $app || -L $app ]]; then
+    if ((!retained)) || ! purge_retained_app check; then
+      die "检测到原有 $app，请沿用其维护方式"
+    fi
+  fi
   [[ "$(systemctl show -p LoadState --value "$service")" == not-found ]] || die '检测到同名 systemd 服务，拒绝接管'
   if [[ -e $data || -L $data ]] || id "$user" >/dev/null 2>&1; then
     [[ $retained == 1 && ! -L $data ]] &&
@@ -2216,9 +2685,16 @@ fresh_install() {
 }
 
 check_database() {
-  python3 -I - "$data/nexus_v2.db" "${1:-}" "${pause_races:-}" "${user:-}" "${pause_lease:-}" <<'PY'
+  local fallback_mode=''
+  if declare -F saved >/dev/null 2>&1 && [[ -n ${conf:-} ]]; then
+    fallback_mode=$(saved mode 2>/dev/null || true)
+  fi
+  if [[ -z $fallback_mode ]]; then
+    fallback_mode=${mode:-}
+  fi
+  python3 -I - "$data/nexus_v2.db" "${1:-}" "${pause_races:-}" "${user:-}" "${pause_lease:-}" "$fallback_mode" "${check_all_modes:-0}" <<'PY'
 from contextlib import closing
-import os, pathlib, shutil, sqlite3, stat, sys, tempfile, time
+import json, os, pathlib, shutil, sqlite3, stat, sys, tempfile, time
 
 def check_db_and_sidecars(path, *, allow_missing_main=False, label="数据库路径"):
     parent = path.parent
@@ -2263,6 +2739,95 @@ dst_raw = sys.argv[2]
 phase = sys.argv[3]
 svc_user = sys.argv[4]
 lease_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5].isdigit() else 0
+fallback_mode_arg = sys.argv[6] if len(sys.argv) > 6 else ""
+check_all_modes = (sys.argv[7] == "1") if len(sys.argv) > 7 else False
+
+def parse_runtime_mode_json(raw):
+    if raw is None:
+        return None
+    trimmed = str(raw).strip()
+    if not trimmed:
+        return None
+    for candidate in (trimmed,):
+        try:
+            decoded = json.loads(candidate)
+            if isinstance(decoded, str):
+                norm = decoded.strip().lower()
+                if norm in ("live", "simulation"):
+                    return norm
+            elif isinstance(decoded, dict) and isinstance(decoded.get("mode"), str):
+                norm = decoded["mode"].strip().lower()
+                if norm in ("live", "simulation"):
+                    return norm
+        except ValueError:
+            pass
+    norm = trimmed.lower()
+    return norm if norm in ("live", "simulation") else None
+
+def resolve_runtime_mode(conn, fallback):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'").fetchone():
+        row = conn.execute(
+            "SELECT (SELECT value_json FROM system_settings WHERE key='runtime_mode'),"
+            " (SELECT value_json FROM system_settings WHERE key='mode')"
+        ).fetchone()
+        if row:
+            for item in row:
+                parsed = parse_runtime_mode_json(item)
+                if parsed:
+                    return parsed
+    return "simulation" if str(fallback or "").strip().lower() == "simulation" else "live"
+
+def inspect_review_json(raw):
+    if raw is None:
+        return False, False, False
+    text = str(raw).strip()
+    if not text:
+        return False, False, False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False, False, True
+    if not isinstance(data, dict):
+        return False, False, True
+    owned = data.get("Owned")
+    has_owned = owned is not None and (isinstance(owned, dict) or bool(owned))
+
+    def record_has_open(rec):
+        if rec is None:
+            return False, False
+        if not isinstance(rec, dict):
+            return False, True
+        manual = rec.get("ManualEndpoint")
+        if manual is not None:
+            if not isinstance(manual, str):
+                return False, True
+            if manual.strip():
+                return True, False
+        claims = rec.get("Claims")
+        if claims is not None:
+            if not isinstance(claims, list):
+                return False, True
+            for cl in claims:
+                if not isinstance(cl, dict):
+                    return False, True
+                if cl.get("Resolved") is not True:
+                    return True, False
+        return False, False
+
+    has_open, malformed = record_has_open(data)
+    if malformed:
+        return has_owned, has_open, True
+    accounts = data.get("Accounts")
+    if accounts is not None:
+        if not isinstance(accounts, dict):
+            return has_owned, has_open, True
+        for rec in accounts.values():
+            rec_open, rec_bad = record_has_open(rec)
+            if rec_bad:
+                return has_owned, has_open, True
+            if rec_open:
+                has_open = True
+    return has_owned, has_open, False
 
 def run_db_operations(backup_target):
     src_uri = src.absolute().as_uri()
@@ -2288,10 +2853,29 @@ def run_db_operations(backup_target):
                 "SELECT 1 FROM racer_tasks WHERE status IN ('cancelled','succeeded') AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1"
             ).fetchone()
         if not busy and {"review_json", "finished_at"} <= fields:
-            # 与应用层升级门禁及卸载门禁对齐：拦截任何未写终态且含待补登记胜卡的抢卡任务。
-            busy = conn.execute(
-                """SELECT 1 FROM racer_tasks WHERE review_json LIKE '%"Owned":{%' AND finished_at IS NULL LIMIT 1"""
-            ).fetchone()
+            # 与应用层升级门禁对齐：精确解析 review_json，跨全模式拦截待补登记胜卡与畸形存档，
+            # 并拦截当前运行模式下（降级路径或未交权时跨全模式）含未闭合 Claims 或非空 ManualEndpoint 的留置任务。
+            has_mode_col = "mode" in fields
+            has_owner_col = "owner_id" in fields
+            mode_expr = "COALESCE(mode,'')" if has_mode_col else "''"
+            owner_expr = "COALESCE(owner_id,'')" if has_owner_col else "''"
+            active_mode = resolve_runtime_mode(conn, fallback_mode_arg)
+            rows = conn.execute(
+                f"SELECT COALESCE(status,''), review_json, {mode_expr}, {owner_expr} FROM racer_tasks WHERE finished_at IS NULL"
+            ).fetchall()
+            for row_status, review_raw, row_mode_raw, row_owner in rows:
+                has_owned, has_open, malformed = inspect_review_json(review_raw)
+                if has_owned or malformed:
+                    busy = (1,)
+                    break
+                if has_open and row_status in ("cancelled", "succeeded"):
+                    if check_all_modes or (has_owner_col and str(row_owner).strip() != "") or not has_mode_col:
+                        busy = (1,)
+                        break
+                    row_mode = str(row_mode_raw).strip().lower() or "live"
+                    if row_mode == active_mode:
+                        busy = (1,)
+                        break
         if busy:
             sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and conn.execute(
@@ -2346,29 +2930,44 @@ def run_db_operations(backup_target):
     lease_until = 0
     if need_write and phase in ("renew", "stopped") and lease_arg <= 0:
         sys.exit("安装器：缺少抢卡挂起租约，未切换程序。")
+    if phase == "renew" and lease_arg <= int(time.time()):
+        sys.exit("安装器：抢卡挂起续期租约无效，未切换程序。")
     if need_write:
         if phase == "request":
             print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
             lease_until = lease_arg if lease_arg > 0 else int(time.time()) + 300
         try:
-            with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5)) as writer:
-                if phase == "approved":
-                    writer.execute("UPDATE racer_tasks SET suspend_requested=-1 WHERE " + eligible + " AND " + paused, (0,))
-                elif phase == "renew":
-                    # 收尾等待与预检可能耗去大半租约，只续期仍在租约内的挂起任务；已到期的交由停服后的最终检查处理。
-                    writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND suspend_requested>?", (lease_arg, int(time.time())))
-                elif phase == "stopped":
-                    # 旧服务已停妥：已交权的任务（含停机时挂起为 -1 的新任务）统一改挂当前租约，验证通过或回退时按同一租约放行。
-                    writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND status='queued' AND owner_id='' AND suspend_requested<>0", (lease_arg,))
-                else:
-                    writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible, (lease_until,))
-                writer.commit()
+            with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5, isolation_level=None)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                try:
+                    if phase == "approved":
+                        writer.execute("UPDATE racer_tasks SET suspend_requested=-1 WHERE " + eligible + " AND " + paused, (0,))
+                    elif phase == "renew":
+                        # 对齐桌面端续租条件：在 BEGIN IMMEDIATE 写锁内仅续期已交权的正租约（含刚跨过当前秒的租约），
+                        # 提交前在同一写事务内复检挂起态与阻塞项，不通过则原子回滚避免弄脏原租约。
+                        writer.execute(
+                            "UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND status='queued' AND owner_id='' AND suspend_requested>0",
+                            (lease_arg,),
+                        )
+                        if writer.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (" + paused + ") LIMIT 1", (int(time.time()),)).fetchone():
+                            sys.exit("安装器：抢卡尚未完成收尾，未切换程序。")
+                        check_blockers(writer, fields, modern)
+                    elif phase == "stopped":
+                        # 旧服务已停妥：已交权的任务（含停机时挂起为 -1 的新任务）统一改挂当前租约，验证通过或回退时按同一租约放行。
+                        writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND status='queued' AND owner_id='' AND suspend_requested<>0", (lease_arg,))
+                    else:
+                        writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible, (lease_until,))
+                    writer.execute("COMMIT")
+                except BaseException:
+                    if writer.in_transaction:
+                        writer.execute("ROLLBACK")
+                    raise
         except (sqlite3.Error, OSError):
             if phase == "approved":
                 sys.exit("安装器：未能提前解除挂起，任务将在租约到期后恢复。")
             sys.exit("安装器：无法通知抢卡任务挂起，未切换程序。")
 
-    if phase in ("approved", "renew"):
+    if phase == "approved" or (phase == "renew" and need_write and backup_target is None):
         return
 
     until = time.monotonic() + (240 if phase == "request" else 0)
@@ -2624,6 +3223,23 @@ upgrade() {
     if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
     say "当前已是 $tag"; return
   fi
+  local check_all_modes=0 current_tag=''
+  current_tag=$(saved tag)
+  if [[ -n $current_tag && -n $tag && $current_tag != "$tag" ]]; then
+    if python3 -I - "$current_tag" "$tag" <<'PY'
+import re, sys
+def version(raw):
+    parts = (raw[1:] if raw.startswith("v") else raw).split(".")
+    if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]*", part) for part in parts):
+        raise SystemExit(1)
+    return tuple(map(int, parts))
+sys.exit(0 if version(sys.argv[2]) < version(sys.argv[1]) else 1)
+PY
+    then
+      # 版本降级路径必须跨全模式拦截无心跳留置任务，防止旧版漏补查并长期阻断删号。
+      check_all_modes=1
+    fi
+  fi
   local pause_lease pause_races=request
   # 续期挂起租约：成功时 pause_lease 改为新租约，失败时保持原值，供调用方按原租约解除挂起。
   renew_pause_lease() {
@@ -2762,8 +3378,7 @@ UNIT
       pause_races=release check_database || say '原程序已恢复，抢卡将在原租约到期后自动恢复。'
       die "${switch_error}，未切换程序，原程序已重新启动并通过健康检查。备份 $dest"
     fi
-    pause_races=release check_database || true
-    die "${switch_error}，未切换程序，原程序重新启动后健康检查异常，请检查 systemctl status $service。备份 $dest"
+    die "${switch_error}，未切换程序，原程序重新启动后健康检查异常（抢卡租约保持挂起），请检查 systemctl status $service。备份 $dest"
   fi
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
     local database_result
@@ -2775,9 +3390,23 @@ UNIT
         systemctl daemon-reload ||
         die "升级失败，$database_result。主服务单元还原失败，服务保持停止。备份 $dest"
     fi
-    install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery" &&
-      mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus" ||
+    install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery" ||
       die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
+    # 锁定回滚产生的旧程序新索引节点，避免旧程序通过健康检查前因租约到期抢跑恢复。
+    local recovery_fd=''
+    if ! exec {recovery_fd}<"$app/colab-nexus.recovery" || ! flock -xn "$recovery_fd"; then
+      if [[ -n $recovery_fd ]]; then exec {recovery_fd}<&-; fi
+      rm -f -- "$app/colab-nexus.recovery" || true
+      exec {validation_fd}<&-
+      die "升级失败，$database_result。无法锁定旧程序恢复验证窗口，服务保持停止。备份 $dest"
+    fi
+    exec {validation_fd}<&-
+    validation_fd=$recovery_fd
+    if ! mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus"; then
+      exec {validation_fd}<&-
+      rm -f -- "$app/colab-nexus.recovery" || true
+      die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
+    fi
     if systemctl start "$service" && wait_health "$(saved tag)"; then
       exec {validation_fd}<&-
       pause_races=release check_database || say '旧程序已恢复，抢卡将在原租约到期后自动恢复。'
@@ -2997,24 +3626,66 @@ PY
     detail=$(python3 -I - "$tmp/progress" <<'PY'
 import re, sys
 from pathlib import Path
+# 优先保留真实任务阻塞与数据库/证书校验根因，防止回滚阶段泛化尾行覆盖前文根因。
+root_pat = re.compile(
+    r"^(?:存在进行中的抢卡或训练任务|存在进行中的模型部署或停止任务|安装器：抢卡尚未完成收尾|SQLite 备份未通过完整性校验|数据库(?:备份)?路径|请核对 .*中自定义的续签钩子|Certbot 正在运行)"
+)
 pat = re.compile(
     r"^(?:安装器：|存在进行中的抢卡或训练任务|存在进行中的模型部署或停止任务|SQLite 备份未通过完整性校验|数据库(?:备份)?路径|请核对 .*中自定义的续签钩子|Certbot 正在运行)"
 )
+primary = ""
 last = ""
 try:
     text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 except OSError:
     text = ""
 for line in text.splitlines():
+    if not primary and root_pat.search(line):
+        primary = line
     if pat.search(line):
         last = line
-if last:
+if primary:
+    summary = primary if (not last or last == primary) else f"{primary}（{last}）"
+    print(summary[:350])
+elif last:
     print(last[:350])
 PY
     ) || detail=''
     update_result failed "$requested" "${detail:-更新未完成。请运行 sudo journalctl -u colab-fleet-update.service -n 40 查看原因。}"
   fi
   consume_update_request
+}
+
+# 仅允许卸载保留态的工作目录为空，或只含常规单链接非符号链接的 .env 与历史回滚程序 colab-nexus.bak-*。
+purge_retained_app() {
+  local op=${1:-check}
+  [[ ! -L $app && -d $app && $(stat -c %u "$app") == 0 ]] || return 1
+  python3 -I - "$app" "$op" <<'PY' || return 1
+import os, re, stat, sys
+app_dir, op = sys.argv[1:3]
+try:
+    dir_fd = os.open(app_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    names = os.listdir(dir_fd)
+    for name in names:
+        if name != ".env" and not re.fullmatch(r"colab-nexus\.bak-[A-Za-z0-9._-]+", name):
+            sys.exit(1)
+        st = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.exit(1)
+    if op == "clean":
+        for name in names:
+            os.unlink(name, dir_fd=dir_fd)
+except OSError:
+    sys.exit(1)
+finally:
+    os.close(dir_fd)
+PY
+  if [[ $op == clean ]]; then
+    rmdir -- "$app" || return 1
+  fi
 }
 
 # 彻底卸载只识别本安装器创建的目录和账号。普通卸载后也能从短命令再次进入。
@@ -3034,7 +3705,7 @@ purge_layout() {
   done
   # --one-file-system 无法单独防止同一文件系统内的绑定挂载，先核对整棵目录。
   python3 -I - "$data" "$backup_dir" "$app" "$conf" "$update_run" "$update_state" <<'PY'
-import os,re,sys
+import os,re,stat,sys
 data, backups, app, conf, run, updater = sys.argv[1:]
 for folder, known in [
     (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python", "ip-https"}),
@@ -3043,6 +3714,13 @@ for folder, known in [
     (os.path.join(app, "ip-https"), {"cert.pem", "key.pem", "auto-renew"}),
     (run, {"inbox", "enabled"}), (os.path.join(run, "inbox"), set()), (updater, {"status.json"}),
 ]:
+    if folder == app and os.path.isdir(folder):
+        for entry in os.scandir(folder):
+            if entry.name == ".env" or re.fullmatch(r"colab-nexus\.bak-[A-Za-z0-9._-]+", entry.name):
+                st = os.lstat(entry.path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    sys.exit(f"{folder} 中的保留文件 {entry.name} 类型异常或为符号链接，请先核对并移出。")
+                known.add(entry.name)
     if folder == os.path.join(run, "inbox") and os.path.isdir(folder):
         for entry in os.scandir(folder):
             if not re.fullmatch(r"rejected-[0-9]+", entry.name) or not entry.is_dir(follow_symlinks=False):
@@ -3093,8 +3771,60 @@ purge_check_tasks() {
   [[ -e $data/nexus_v2.db || -L $data/nexus_v2.db ]] || return 0
   python3 -I - "$data/nexus_v2.db" <<'PY'
 from contextlib import closing
-import os, shutil, sqlite3, stat, sys, tempfile
+import json, os, shutil, sqlite3, stat, sys, tempfile
 from pathlib import Path
+
+def inspect_review_json(raw):
+    if raw is None:
+        return False, False, False
+    text = str(raw).strip()
+    if not text:
+        return False, False, False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False, False, True
+    if not isinstance(data, dict):
+        return False, False, True
+    owned = data.get("Owned")
+    has_owned = owned is not None and (isinstance(owned, dict) or bool(owned))
+
+    def record_has_open(rec):
+        if rec is None:
+            return False, False
+        if not isinstance(rec, dict):
+            return False, True
+        manual = rec.get("ManualEndpoint")
+        if manual is not None:
+            if not isinstance(manual, str):
+                return False, True
+            if manual.strip():
+                return True, False
+        claims = rec.get("Claims")
+        if claims is not None:
+            if not isinstance(claims, list):
+                return False, True
+            for cl in claims:
+                if not isinstance(cl, dict):
+                    return False, True
+                if cl.get("Resolved") is not True:
+                    return True, False
+        return False, False
+
+    has_open, malformed = record_has_open(data)
+    if malformed:
+        return has_owned, has_open, True
+    accounts = data.get("Accounts")
+    if accounts is not None:
+        if not isinstance(accounts, dict):
+            return has_owned, has_open, True
+        for rec in accounts.values():
+            rec_open, rec_bad = record_has_open(rec)
+            if rec_bad:
+                return has_owned, has_open, True
+            if rec_open:
+                has_open = True
+    return has_owned, has_open, False
 
 src = Path(sys.argv[1])
 parent = src.parent
@@ -3163,14 +3893,18 @@ try:
                 racer_fields = {row[1] for row in db.execute("PRAGMA table_info(racer_tasks)")}
                 if {"owner_heartbeat_at", "finished_at"} <= racer_fields:
                     if db.execute(
-                        "SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1"
+                        "SELECT 1 FROM racer_tasks WHERE status IN ('cancelled','succeeded') AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1"
                     ).fetchone():
-                        sys.exit("存在正在退卡收尾的抢卡任务，未清除数据。")
+                        sys.exit("存在正在退卡收尾或延迟补查的抢卡任务，未清除数据。")
                 if {"review_json", "finished_at"} <= racer_fields:
-                    if db.execute(
-                        """SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND review_json LIKE '%"Owned":{%' LIMIT 1"""
-                    ).fetchone():
-                        sys.exit("存在待补登记胜卡的抢卡任务，清除账号后可能无法管理计费云卡，未清除数据。")
+                    for (review_raw,) in db.execute(
+                        "SELECT review_json FROM racer_tasks WHERE finished_at IS NULL"
+                    ).fetchall():
+                        has_owned, has_open, malformed = inspect_review_json(review_raw)
+                        if has_owned:
+                            sys.exit("存在待补登记胜卡的抢卡任务，清除账号后可能无法管理计费云卡，未清除数据。")
+                        if has_open or malformed:
+                            sys.exit("存在含未闭合云端线索或待人工核对端点的抢卡任务，清除账号后可能无法管理计费云卡，未清除数据。")
                 if db.execute("""SELECT 1 FROM pool_nodes WHERE mode='live' AND source_type='colab'
                     AND (status IN ('running','warm','orphan') OR (status='stopped' AND COALESCE(verified_stopped,0)=0)) LIMIT 1""").fetchone():
                     sys.exit("仍有在线或待核对的云卡，清除账号后可能无法管理计费。请先在显卡池核对。若已卸载，请选 1 恢复面板。")
@@ -3193,8 +3927,9 @@ purge_preflight() {
       grep -Fxq "User=$user" "$unit" && grep -Fxq "ExecStart=$app/colab-nexus serve" "$unit" ||
       die '无法确认服务归属，拒绝卸载。'
   else
-    [[ ! -e $conf && ! -e $app && ! -e $unit && ! -L $unit && ! -e $menu_cmd && ! -L $menu_cmd &&
-       $(systemctl show -p LoadState --value "$service") == not-found ]] ||
+    [[ ! -e $conf && ! -e $unit && ! -L $unit && ! -e $menu_cmd && ! -L $menu_cmd &&
+       $(systemctl show -p LoadState --value "$service") == not-found ]] &&
+      { [[ ! -e $app && ! -L $app ]] || purge_retained_app check; } ||
       die '发现非本安装器管理的程序、配置或服务，拒绝清理。'
   fi
   purge_check_tasks
@@ -3209,6 +3944,9 @@ purge_install() {
   purge_preflight
   if managed; then remove_install; fi
   purge_preflight
+  if [[ -d $app ]]; then
+    purge_retained_app clean || die "目录 $app 仍有未知文件，已保留数据。"
+  fi
   [[ ! -e $update_run && ! -e $update_state && ! -e $update_unit.service &&
      ! -e $update_unit.path && ! -e $update_tmpfiles ]] || die '更新服务仍有遗留文件，请先核对，数据未清除。'
   # 不用 userdel -r，避免跟随用户家目录或一并删除其它位置的文件。
@@ -3246,7 +3984,11 @@ remove_install() {
   local dir
   for dir in "$app/cli" "$app/cli-bootstrap" "$app/python"; do rm -rf -- "$dir"; done
   rm -f "$app/colab-nexus" "$app/colab-nexus.new" "$app/colab-nexus.recovery" "$app/install.sh" "$app/install.sh.new"
-  rmdir "$app" || say "目录 $app 含其他文件，已保留。"
+  if [[ $action == purge && -d $app ]]; then
+    purge_retained_app clean || say "目录 $app 含其他文件，已保留。"
+  else
+    rmdir "$app" 2>/dev/null || say "目录 $app 含其他文件，已保留。"
+  fi
   rm -f "$conf"/{managed,port,mode,repo,tag,domain}
   rmdir "$conf" || say "目录 $conf 含其他文件，已保留。"
   if [[ $action != purge ]]; then

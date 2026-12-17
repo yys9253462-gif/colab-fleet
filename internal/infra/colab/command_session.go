@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,12 +51,13 @@ func openCommandSession(ctx context.Context, client *ssh.Client) (*ssh.Session, 
 	}
 }
 
-// 写入器中断后不再消耗远端输出。若不及时关闭本会话，发送端可能永远在等
-// 传输窗口，Session.Wait 也就无法收到退出状态。保留最初的本地错误。
+// 写入器中断后不再消耗远端输出。统一经由 abortOnce 先发强杀信号再关闭本会话，
+// 既避免发送端永远等待传输窗口，也防止与上下文取消并发时裸 Close 抢跑压掉 SIGKILL。保留最初的本地错误。
 type commandOutput struct {
-	dst     io.Writer
-	session *ssh.Session
-	err     error
+	dst   io.Writer
+	abort func()
+	mu    sync.Mutex
+	err   error
 }
 
 func (w *commandOutput) Write(data []byte) (int, error) {
@@ -64,10 +66,59 @@ func (w *commandOutput) Write(data []byte) (int, error) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		w.err = err
-		_ = w.session.Close()
+		w.mu.Lock()
+		if w.err == nil {
+			w.err = err
+		}
+		w.mu.Unlock()
+		if w.abort != nil {
+			w.abort()
+		}
 	}
 	return n, err
+}
+
+func (w *commandOutput) loadErr() error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
+
+// 读取器中断后立即发送强杀信号并关闭本会话，阻止底层通道继续发送正常 EOF 导致远端落盘残缺数据，
+// 同时保留最初的本地读取错误，不被远端退出状态覆盖。
+type commandInput struct {
+	src   io.Reader
+	abort func()
+	mu    sync.Mutex
+	err   error
+}
+
+func (r *commandInput) Read(p []byte) (int, error) {
+	n, err := r.src.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.mu.Lock()
+		if r.err == nil {
+			r.err = err
+		}
+		r.mu.Unlock()
+		if r.abort != nil {
+			r.abort()
+		}
+		return 0, err
+	}
+	return n, err
+}
+
+func (r *commandInput) loadErr() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
 }
 
 type tunnelOpener func(rebuild bool) (*nodeTunnel, error)
@@ -119,39 +170,63 @@ func launcherTransport(command string, stdin io.Reader) (string, io.Reader) {
 	return "exec bash -s", io.MultiReader(strings.NewReader("{\n"), strings.NewReader(command), strings.NewReader("\n} </dev/null\n"))
 }
 
+// afterCommandSessionRun 仅供包内单测在 sess.Run 返回与输出拷贝之间注入确定性时序，生产路径恒为 nil。
+var afterCommandSessionRun func()
+
 func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, label, command string, stdin io.Reader, stdout io.Writer) (*ExecResult, error) {
 	defer tun.adjustActiveChannels(-1)
 	defer sess.Close()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// 统一经由 abortOnce 串行执行先发强杀信号再关闭会话，使输出写错、输入读错与上下文取消三条中止路径绝不抢跑压掉 SIGKILL。
+	var abortOnce sync.Once
+	abortSession := func() {
+		abortOnce.Do(func() {
+			_ = sess.Signal(ssh.SIGKILL)
+			_ = sess.Close()
+		})
+	}
 	stdoutBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
 	stderrBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
 	sess.Stdout = stdoutBuf
-	stream := &commandOutput{dst: stdout, session: sess}
+	var stream *commandOutput
 	if stdout != nil {
+		stream = &commandOutput{dst: stdout, abort: abortSession}
 		sess.Stdout = stream
 	}
 	sess.Stderr = stderrBuf
-	command, sess.Stdin = launcherTransport(command, stdin)
+	var inStream *commandInput
+	command, stdin = launcherTransport(command, stdin)
+	if stdin != nil {
+		inStream = &commandInput{src: stdin, abort: abortSession}
+		sess.Stdin = inStream
+	}
 	var killed atomic.Bool
 	stop := context.AfterFunc(ctx, func() {
 		killed.Store(true)
-		_ = sess.Signal(ssh.SIGKILL)
-		_ = sess.Close()
+		abortSession()
 	})
 	defer stop()
 
 	start := time.Now()
 	runErr := sess.Run(command)
+	// 命令结束后立即摘除取消回调，防止拷贝大输出跨越截止时间时误触发强杀并篡改原非零退出码。
+	stop()
+	if afterCommandSessionRun != nil {
+		afterCommandSessionRun()
+	}
 	result := &ExecResult{
 		DurationMS: time.Since(start).Milliseconds(),
 		Stdout:     stdoutBuf.String(),
 		Stderr:     stderrBuf.String(),
 	}
-	// Run 已等待标准输出复制结束，关闭通道产生的退出错误不能覆盖写入错误。
-	if stream.err != nil {
-		return nil, fmt.Errorf("%s输出写入失败: %w", label, stream.err)
+	// 优先保留本地输入读取与输出写入的原始错误，不能被关闭通道或远端退出状态覆盖。
+	if inErr := inStream.loadErr(); inErr != nil {
+		return nil, fmt.Errorf("%s输入读取失败: %w", label, inErr)
+	}
+	if outErr := stream.loadErr(); outErr != nil {
+		return nil, fmt.Errorf("%s输出写入失败: %w", label, outErr)
 	}
 	if runErr != nil {
 		var exitErr *ssh.ExitError

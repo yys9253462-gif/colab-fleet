@@ -93,12 +93,26 @@ const preflightQuery = useQuery({
 const scanOrphansMutation = useMutation({
   mutationFn: () => apiFetch<OrphanScanResult>("/api/pool/scan-orphans", { method: "POST" }),
   onSuccess: (res) => {
-    ui.notify(
-      res.orphans_found > 0 ? "info" : "success",
-      `游离卡巡检完成（检查 ${res.scanned_accounts} 个账号）`,
-      res.orphans_found > 0 ? `发现 ${res.orphans_found} 台游离实例，建议前往显卡池核查释放` : "未发现游离计费实例"
-    );
+    const errorCount = res.errors?.length ?? 0;
+    const warningCount = res.warnings?.length ?? 0;
+    const busyCount = res.busy_accounts ?? 0;
+    const tone = errorCount > 0 ? "error" : busyCount > 0 || warningCount > 0 || res.orphans_found > 0 ? "info" : "success";
+    const title = errorCount > 0
+      ? "游离卡巡检存在错误"
+      : warningCount > 0
+      ? "游离卡巡检存在待人工核对警告"
+      : busyCount > 0
+      ? "部分账号暂缓巡检"
+      : `游离卡巡检完成（检查 ${res.scanned_accounts} 个账号）`;
+    const parts: string[] = [];
+    if (res.orphans_found > 0) parts.push(`发现 ${res.orphans_found} 台游离实例，建议前往显卡池核查释放`);
+    if (busyCount > 0) parts.push(`${busyCount} 个账号正在抢卡复核，请稍后重试`);
+    if (warningCount > 0) parts.push(`另有 ${warningCount} 条未知显卡型号或人工核对警告，请前往显卡池查看`);
+    if (errorCount > 0) parts.push(`共 ${errorCount} 条扫描异常，请前往显卡池查看明细`);
+    const detail = parts.length > 0 ? parts.join("；") : "未发现游离计费实例";
+    ui.notify(tone, title, detail);
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
+    void queryClient.invalidateQueries({ queryKey: ["accounts-summary"] });
   },
   onError: (err) => {
     if (err?.name === "AbortError") return;

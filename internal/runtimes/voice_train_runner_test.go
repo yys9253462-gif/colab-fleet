@@ -21,13 +21,7 @@ func TestTrainingNodeExportReceipts(t *testing.T) {
 
 func runTrainingNodeFixture(t *testing.T, fixture string) {
 	t.Helper()
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		python, err = exec.LookPath("python")
-	}
-	if err != nil {
-		t.Skip("未找到 Python，跳过训练节点脚本测试")
-	}
+	python := requirePythonForTest(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	t.Setenv("PYTHONIOENCODING", "utf-8")
@@ -38,14 +32,9 @@ func runTrainingNodeFixture(t *testing.T, fixture string) {
 }
 
 func TestTrainingRunnerPreservesStageExitStatus(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		python, err = exec.LookPath("python")
-	}
-	if err != nil {
-		t.Skip("未找到 Python，跳过训练运行器实测")
-	}
+	python := requirePythonForTest(t)
 	var bash string
+	var err error
 	for _, candidate := range []string{`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`, "bash"} {
 		if bash, err = exec.LookPath(candidate); err == nil {
 			break

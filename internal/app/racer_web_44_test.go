@@ -21,7 +21,7 @@ import (
 )
 
 func web44Reply(code int) *http.Response {
-	v := replyReceipt(`{"error":{"message":"fixture"}}`)
+	v := replyReceipt(fmt.Sprintf(`{"error":{"code":%d,"message":"fixture"}}`, code))
 	v.StatusCode = code
 	return v
 }

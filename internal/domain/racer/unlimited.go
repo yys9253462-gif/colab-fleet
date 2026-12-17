@@ -37,33 +37,35 @@ func cannotIdentify(card *AllocateResult) bool {
 
 // 仅持久化判断申请归属所需的线索。实例连接参数、令牌和原始响应不得写进任务。
 type reviewRecord struct {
-	ManualEndpoint string            `json:",omitempty"`
-	Inventory      inventoryFailures `json:",omitzero"`
-	ReleasedAt     time.Time         `json:",omitzero"`
-	Baseline       *ReviewSnapshot
-	Claims         []ReviewClaim
-	Isolated       bool
-	Until          time.Time
-	AccessGate     string `json:",omitempty"`
-	Unknown        int
-	Hardware       map[string]hardwareFailure `json:",omitempty"`
-	A100Wait       map[string]measurementWait `json:",omitempty"`
-	Deferred       []string                   `json:",omitempty"`
-	Measuring      map[string]bool            `json:",omitempty"`
+	ManualEndpoint   string            `json:",omitempty"`
+	Inventory        inventoryFailures `json:",omitzero"`
+	ReleasedAt       time.Time         `json:",omitzero"`
+	Baseline         *ReviewSnapshot
+	Claims           []ReviewClaim
+	Isolated         bool
+	PostCreateReview bool `json:",omitempty"` // 已发起创建或退卡后尚待三次基线复核，严禁误判为纯预检库存隔离
+	Until            time.Time
+	AccessGate       string `json:",omitempty"`
+	Unknown          int
+	Hardware         map[string]hardwareFailure `json:",omitempty"`
+	A100Wait         map[string]measurementWait `json:",omitempty"`
+	Deferred         []string                   `json:",omitempty"`
+	Measuring        map[string]bool            `json:",omitempty"`
 }
 
 type reviewOutcome struct {
-	stable    int
-	gate      error
-	inventory inventoryFailures
-	id        string
-	cards     []*AllocateResult
-	bound     []ReviewClaim
-	uncertain bool
-	clear     bool
-	covered   []ReviewClaim
-	reason    string
-	expected  int // 停止收尾时该账号未闭合线索数，释放的端点数不足时不得闭合全部线索。
+	stable      int
+	gate        error
+	inventory   inventoryFailures
+	id          string
+	cards       []*AllocateResult
+	bound       []ReviewClaim
+	uncertain   bool
+	usageLagged bool
+	clear       bool
+	covered     []ReviewClaim
+	reason      string
+	expected    int // 停止收尾时该账号未闭合线索数，释放的端点数不足时不得闭合全部线索。
 }
 
 // 只有派发器修改调度状态。不同出口的申请线索在发出创建请求前串行写入，跨进程接管时仍然可核对。
@@ -295,7 +297,15 @@ func (c *continuousRun) restore(req StartRacerRequest) error {
 				continue
 			}
 			rec.Claims = slices.DeleteFunc(rec.Claims, func(claim ReviewClaim) bool { return claim.Resolved })
-			rec.Isolated = rec.ManualEndpoint != "" || len(rec.Claims) > 0 || rec.Inventory.isolated()
+			hasNonWinnerClaim := slices.ContainsFunc(rec.Claims, func(claim ReviewClaim) bool {
+				return c.owned == nil || id != c.owned.AccountID || claim.Endpoint == "" || claim.Endpoint != c.owned.Claim.Endpoint
+			})
+			isOwnedWinnerOnly := c.owned != nil && id == c.owned.AccountID && !hasNonWinnerClaim && rec.ManualEndpoint == ""
+			keepPostCreate := !isOwnedWinnerOnly && hasPostCreateIsolation(rec)
+			rec.Isolated = rec.ManualEndpoint != "" || hasNonWinnerClaim || rec.Inventory.isolated() || keepPostCreate
+			if keepPostCreate {
+				rec.PostCreateReview = true
+			}
 			if !rec.Isolated && (c.owned == nil || c.owned.AccountID != id) {
 				rec.Baseline = nil
 				rec.Measuring = nil
@@ -324,20 +334,20 @@ func sameReviewClaim(a, b ReviewClaim) bool {
 	return a.Endpoint != "" && a.Endpoint == b.Endpoint
 }
 
-// hasClaim 判断这是已登记线索的更新（同一次申请补写端点或闭合），还是一次新的创建。
-func (c *continuousRun) hasClaim(id string, x ReviewClaim) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	r := c.records[id]
-	return r != nil && slices.ContainsFunc(r.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, x) })
+func (c *continuousRun) claim(id string, x ReviewClaim) error {
+	return c.claimForRound(id, x, false)
 }
 
-func (c *continuousRun) claim(id string, x ReviewClaim) error {
+// claimForRound 在单把 c.mu 锁内原子完成同轮阻断/账号隔离判定、线索查重与写入，
+// 消除 isIsolated + hasClaim + claim 分锁 TOCTOU 窗口；尚未发出新申请遇到隔离时返回 ErrAccountRechecking，
+// 避免将未发出的同伴申请误报为待核对回执（ErrRuntimeCleanupUnconfirmed）。
+func (c *continuousRun) claimForRound(id string, x ReviewClaim, roundBlocked bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
 	i := slices.IndexFunc(r.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, x) })
 	prior := slices.Clone(r.Claims)
+	priorPostCreate := r.PostCreateReview
 	if i >= 0 {
 		x.ObservedAt = r.Claims[i].ObservedAt
 		if x.ExitID == "" {
@@ -360,14 +370,20 @@ func (c *continuousRun) claim(id string, x ReviewClaim) error {
 			x.Operation = r.Claims[i].Operation
 		}
 		r.Claims[i] = x
+		r.PostCreateReview = true
 	} else {
-		if r.Isolated || len(r.Claims) >= 512 {
+		if roundBlocked || r.Isolated {
+			return ErrAccountRechecking
+		}
+		if len(r.Claims) >= 512 {
 			return fmt.Errorf("%w，暂缓同账号后续申请", colab.ErrRuntimeCleanupUnconfirmed)
 		}
 		r.Claims = append(r.Claims, x)
+		r.PostCreateReview = true
 	}
 	if err := c.writeCheckpoint(c.ctx, i < 0); err != nil {
 		r.Claims = prior
+		r.PostCreateReview = priorPostCreate
 		if i < 0 {
 			if errors.Is(err, colab.ErrAllocationSuspended) || errors.Is(err, context.Canceled) {
 				return colab.ErrAllocationSuspended
@@ -441,7 +457,7 @@ func (c *continuousRun) clearManual(accountID, endpoint string) {
 }
 
 func matchesBaseline(s ReviewSnapshot, base *ReviewSnapshot) bool {
-	if s.Uncertain || len(s.Owned) != 0 || s.Rate < 0 || math.IsInf(s.Rate, 0) || math.IsNaN(s.Rate) {
+	if s.Uncertain || s.UsageLagged || len(s.Owned) != 0 || s.Rate < 0 || math.IsInf(s.Rate, 0) || math.IsNaN(s.Rate) {
 		return false
 	}
 	if base == nil {
@@ -487,9 +503,12 @@ func (c *continuousRun) expireCooldowns() []string {
 	now := c.svc.nowUTC()
 	var resumed []string
 	for id, rec := range c.records {
-		if !rec.Isolated && !rec.Until.IsZero() && !rec.Until.After(now) {
-			rec.Until = time.Time{}
-			rec.AccessGate = ""
+		if rec == nil || rec.Until.IsZero() || rec.Until.After(now) {
+			continue
+		}
+		rec.Until = time.Time{}
+		rec.AccessGate = ""
+		if !rec.Isolated {
 			resumed = append(resumed, id)
 		}
 	}
@@ -500,7 +519,14 @@ func (c *continuousRun) expireCooldowns() []string {
 func (c *continuousRun) delayAccount(id string, d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.record(id).Until = c.svc.nowUTC().Add(d)
+	now := c.svc.nowUTC()
+	r := c.record(id)
+	if !r.Until.After(now) {
+		r.AccessGate = ""
+	}
+	if until := now.Add(d); until.After(r.Until) {
+		r.Until = until
+	}
 }
 
 func (c *continuousRun) clearChecking(id string) {
@@ -532,12 +558,15 @@ func (c *continuousRun) prepare(ctx context.Context, id string) error {
 			return gate
 		}
 		if len(q.Claims) == 0 {
+			if changed := vacancyPrepareIdentityError(ctx, c, id, err); changed != nil {
+				return changed
+			}
 			return colab.ErrAllocationPreflight
 		}
 		return fmt.Errorf("%w，申请前暂时无法核对实例与计费", colab.ErrRuntimeCleanupUnconfirmed)
 	}
-	// 首次观测只描述已有资源，允许非空，但不能把无法核实的变化并入已有基线。
-	if snapshot.Uncertain || len(snapshot.Owned) > 0 || snapshot.Rate < 0 || math.IsNaN(snapshot.Rate) || math.IsInf(snapshot.Rate, 0) ||
+	// 首次观测只描述已有资源，允许非空，但不能把无法核实或用量滞后的快照并入已有基线。
+	if snapshot.Uncertain || snapshot.UsageLagged || len(snapshot.Owned) > 0 || snapshot.Rate < 0 || math.IsNaN(snapshot.Rate) || math.IsInf(snapshot.Rate, 0) ||
 		(len(snapshot.Endpoints) == 0 && snapshot.Rate > 0) || (len(q.Claims) > 0 && !matchesBaseline(snapshot, q.Baseline)) {
 		if len(q.Claims) == 0 {
 			return colab.ErrAllocationPreflight
@@ -558,20 +587,13 @@ func (c *continuousRun) isolate(id string, until time.Time) {
 	defer c.mu.Unlock()
 	r := c.record(id)
 	r.Isolated = true
+	r.PostCreateReview = true
 	if until.After(r.Until) {
 		r.Until = until
 	}
 	if err := c.saveLocked(c.ctx); err != nil {
 		log.Printf("[抢卡] 任务 %s 暂未能写入隔离状态，继续保留原申请线索", c.id)
 	}
-}
-
-// isIsolated 判断账号是否已隔离复查。隔离期间 claim 会拒绝新线索，派发侧据此提前跳过而非报待核对。
-func (c *continuousRun) isIsolated(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	r := c.records[id]
-	return r != nil && r.Isolated
 }
 
 func (c *continuousRun) blocked(id string) bool {
@@ -657,7 +679,7 @@ func (c *continuousRun) startReviews() {
 	c.mu.Lock()
 	now := c.svc.nowUTC()
 	for id, r := range c.records {
-		if r.ManualEndpoint == "" && r.Inventory.Kind != "" && len(r.Claims) == 0 && !c.checking[id] {
+		if isPurePreflightInventoryIsolated(r) && !c.checking[id] {
 			if !r.Until.After(now) {
 				r.Isolated = false
 				r.Until = time.Time{}
@@ -704,6 +726,7 @@ func (c *continuousRun) review(q ReviewRequest) {
 			out.cards = snap.Owned
 			out.bound = snap.BoundClaims
 			out.uncertain = snap.Uncertain
+			out.usageLagged = snap.UsageLagged
 			if matchesBaseline(snap, q.Baseline) {
 				// 即使新增端点都已纳管，三次连续读数之间也必须相同。
 				if stable > 0 && (!slices.Equal(prior.Endpoints, snap.Endpoints) || math.Abs(prior.Rate-snap.Rate) >= 1e-6 || prior.Owner != snap.Owner || prior.Kind != snap.Kind) {
@@ -777,9 +800,42 @@ func (c *continuousRun) finishEndpoint(id, ep string, confirmed bool) {
 	r.Deferred = slices.DeleteFunc(r.Deferred, func(k string) bool { return k == ep })
 	prior := len(r.Claims)
 	r.Claims = slices.DeleteFunc(r.Claims, func(x ReviewClaim) bool { return x.Endpoint == ep && ep != "" })
+	if confirmed || len(r.Claims) != prior {
+		r.PostCreateReview = true
+	}
 	if (confirmed || len(r.Claims) != prior) && c.saveLocked(c.ctx) != nil {
 		r.Isolated = true
 	}
+}
+
+// clearSettledIsolation 在已知端点双查确认释放且快照确定无计费冲突后，
+// 若检查点中已无剩余未闭合线索、人工待核对端点与库存冲突，且账号确处于隔离态或待核对态（r.Isolated || wasUnconfirmed），
+// 则对称清理账号隔离标记并落盘返回 true；非隔离且非待核对的普通账号返回 false，避免误发恢复事件。
+func (c *continuousRun) clearSettledIsolation(id string, wasUnconfirmed bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.records[id]
+	if r == nil || openClaimCount(r.Claims) > 0 || r.ManualEndpoint != "" || r.Inventory.Kind != "" || r.Until.After(c.svc.nowUTC()) {
+		return false
+	}
+	if !r.Isolated && !wasUnconfirmed {
+		return false
+	}
+	if !r.Isolated {
+		return true
+	}
+	original := *r
+	r.Isolated = false
+	r.PostCreateReview = false
+	r.Baseline = nil
+	r.Measuring = nil
+	r.Deferred = nil
+	r.A100Wait = nil
+	if err := c.saveLocked(c.ctx); err != nil {
+		*r = original
+		return false
+	}
+	return true
 }
 func (c *continuousRun) accountLabel(id string) string {
 	var label string
@@ -881,10 +937,70 @@ func (c *continuousRun) bind(item reviewOutcome) bool {
 	return true
 }
 
+// mergeOutcomeCardsAndBound 按账号聚合去重多批复核结果中的实例与绑定线索，
+// 防止同账号先后两批结果拆分交付时前一批删线索导致后一批 bind 失败并跳过释卡。
+func mergeOutcomeCardsAndBound(dst *reviewOutcome, cards []*AllocateResult, bound []ReviewClaim, uncertain bool) {
+	if dst == nil {
+		return
+	}
+	dst.uncertain = dst.uncertain || uncertain
+	for _, card := range cards {
+		if card == nil || card.AccountID != dst.id || card.ColabEndpoint == "" {
+			continue
+		}
+		idx := slices.IndexFunc(dst.cards, func(existing *AllocateResult) bool {
+			return existing != nil && existing.ColabEndpoint == card.ColabEndpoint
+		})
+		if idx >= 0 {
+			dst.cards[idx] = card
+		} else {
+			dst.cards = append(dst.cards, card)
+		}
+	}
+	for _, cl := range bound {
+		idx := slices.IndexFunc(dst.bound, func(existing ReviewClaim) bool {
+			return sameReviewClaim(existing, cl)
+		})
+		if idx >= 0 {
+			if cl.Endpoint == "" {
+				cl.Endpoint = dst.bound[idx].Endpoint
+			}
+			if cl.Operation == "" {
+				cl.Operation = dst.bound[idx].Operation
+			}
+			if cl.ExitID == "" {
+				cl.ExitID = dst.bound[idx].ExitID
+			}
+			if cl.ObservedAt.IsZero() {
+				cl.ObservedAt = dst.bound[idx].ObservedAt
+			}
+			cl.PostIntent = cl.PostIntent || dst.bound[idx].PostIntent
+			dst.bound[idx] = cl
+		} else {
+			dst.bound = append(dst.bound, cl)
+		}
+	}
+}
+
+func sortedMergedOutcomes(merged map[string]*reviewOutcome) []reviewOutcome {
+	if len(merged) == 0 {
+		return nil
+	}
+	ids := slices.Sorted(maps.Keys(merged))
+	out := make([]reviewOutcome, 0, len(ids))
+	for _, id := range ids {
+		if item := merged[id]; item != nil && len(item.cards) > 0 {
+			out = append(out, *item)
+		}
+	}
+	return out
+}
+
 // 另一账号抢先胜出时，收齐已有的复核结果，补查同轮刚被隔离、尚未来得及启动轮询的账号。
-// 每个账号只读一次；对于仍持有除胜卡外未闭合线索且查询报错、为空、不确定或匹配不足的隔离账号，
-// 统一列入 unresolved 返回给调用方触发告警，绝不静默吞掉。
-func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntry, delayedWeb map[string]bool) ([]reviewOutcome, []string) {
+// 每个账号只读一次并按账号聚合去重全部实例与绑定线索；对于仍持有除胜卡外未闭合线索且查询报错、为空、
+// 不确定或匹配不足的隔离账号，统一列入 unresolved 返回给调用方触发告警，绝不静默吞掉；
+// 第三个返回值 cleared 为在消费队列 it.clear 事件时已通过 closeReview 闭合的账号列表，供引擎核销待核对状态并补发恢复事件。
+func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntry, delayedWeb map[string]bool) ([]reviewOutcome, []string, []string) {
 	c.stop()
 	c.wg.Wait()
 	c.ctx, c.stop = context.WithCancel(parent)
@@ -902,11 +1018,25 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 		uncertain bool
 	}
 	got := map[string]*collected{}
+	merged := map[string]*reviewOutcome{}
+	var cleared []string
 	for _, it := range items {
 		g := got[it.id]
 		if g == nil {
 			g = &collected{matched: map[string]bool{}}
 			got[it.id] = g
+		}
+		if len(it.cards) > 0 {
+			accOut := merged[it.id]
+			if accOut == nil {
+				accOut = &reviewOutcome{id: it.id}
+				merged[it.id] = accOut
+			}
+			mergeOutcomeCardsAndBound(accOut, it.cards, it.bound, it.uncertain)
+			accOut.usageLagged = accOut.usageLagged || it.usageLagged
+			if it.inventory.Kind != "" {
+				accOut.inventory = it.inventory
+			}
 		}
 		for _, card := range it.cards {
 			if card == nil || card.AccountID != it.id || card.ColabEndpoint == "" || isWinner(it.id, card.ColabEndpoint) {
@@ -915,10 +1045,18 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 			g.matched[card.ColabEndpoint] = true
 		}
 		if it.clear {
-			g.covered = append(g.covered, it.covered...)
+			// 队列中已三次稳定核清的事件必须立即通过 closeReview 闭合原线索与隔离态并落盘，
+			// 避免入池回退重跑或延迟补查中断重启后残留未闭合线索；写库失败时留待后续补查或未决列表兜底。
+			if c.closeReview(it) {
+				g.covered = append(g.covered, it.covered...)
+				if it.id != "" && !slices.Contains(cleared, it.id) {
+					cleared = append(cleared, it.id)
+				}
+			}
 		}
-		g.uncertain = g.uncertain || it.uncertain
+		g.uncertain = g.uncertain || it.uncertain || it.inventory.Kind != ""
 	}
+	slices.Sort(cleared)
 	type pendingTarget struct {
 		req            ReviewRequest
 		expectedClaims int
@@ -954,7 +1092,10 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 			}
 			maps.Copy(known, g.matched)
 		}
-		targets = append(targets, pendingTarget{req: c.requestLocked(id), expectedClaims: expected, known: known})
+		req := c.requestLocked(id)
+		req.SkipMeasure = true
+		req.MeasureFirst = nil
+		targets = append(targets, pendingTarget{req: req, expectedClaims: expected, known: known})
 	}
 	c.mu.Unlock()
 
@@ -974,7 +1115,7 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 			}
 		}
 		slices.Sort(unresolved)
-		return items, unresolved
+		return sortedMergedOutcomes(merged), unresolved, cleared
 	}
 	ctx, cancel := context.WithTimeout(c.svc.shutdownContext(), 55*time.Second)
 	defer cancel()
@@ -1006,19 +1147,34 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 				}
 				matched[card.ColabEndpoint] = true
 			}
+			invErr := inventoryError(snap, nil)
+			rest := withoutCards(snap, snap.Owned)
+			// 仅用非滞后语义核对扣除本任务卡后其余端点是否匹配基线，避免单纯用量延迟在首胜收尾引入误告警；
+			// 滞后标记本身通过 accOut.usageLagged 透传给引擎禁止提前解除隔离。
+			rest.UsageLagged = false
+			extraUncertain := snap.Uncertain || invErr != nil || !matchesBaseline(rest, t.req.Baseline)
 			if len(snap.Owned) > 0 {
 				mu.Lock()
-				items = append(items, reviewOutcome{id: t.req.AccountID, cards: snap.Owned, bound: snap.BoundClaims, uncertain: snap.Uncertain})
+				accOut := merged[t.req.AccountID]
+				if accOut == nil {
+					accOut = &reviewOutcome{id: t.req.AccountID}
+					merged[t.req.AccountID] = accOut
+				}
+				mergeOutcomeCardsAndBound(accOut, snap.Owned, snap.BoundClaims, extraUncertain)
+				accOut.usageLagged = accOut.usageLagged || snap.UsageLagged
+				if invErr != nil && accOut.inventory.Kind == "" {
+					accOut.inventory = inventoryFailures{Kind: inventoryIssue(invErr), Count: 1}
+				}
 				mu.Unlock()
 			}
-			if snap.Uncertain || len(matched) < t.expectedClaims {
+			if extraUncertain || len(matched) < t.expectedClaims {
 				addUnresolved(t.req.AccountID)
 			}
 		})
 	}
 	wg.Wait()
 	slices.Sort(unresolved)
-	return items, unresolved
+	return sortedMergedOutcomes(merged), unresolved, cleared
 }
 
 // recheckDelayed 在胜卡入池后，对首胜时被中断或回执不完整的账号按原线索再读一次。
@@ -1050,8 +1206,11 @@ func (c *continuousRun) recheckDelayed(delayed map[string]bool, winner *winnerEn
 			left = append(left, id)
 			continue
 		}
+		q := c.request(id)
+		q.SkipMeasure = true
+		q.MeasureFirst = nil
 		ctx, cancel := context.WithTimeout(c.svc.shutdownContext(), 25*time.Second)
-		snap, err := c.query(ctx, c.request(id))
+		snap, err := c.query(ctx, q)
 		cancel()
 		if err != nil {
 			left = append(left, id)
@@ -1100,9 +1259,7 @@ func (c *continuousRun) settleOpenReviews() (clean []string, found []reviewOutco
 				q = &reviewOutcome{id: it.id}
 				queued[it.id] = q
 			}
-			q.cards = append(q.cards, it.cards...)
-			q.bound = append(q.bound, it.bound...)
-			q.uncertain = q.uncertain || it.uncertain
+			mergeOutcomeCardsAndBound(q, it.cards, it.bound, it.uncertain)
 			continue
 		}
 		if it.clear && c.closeReview(it) {
@@ -1112,7 +1269,7 @@ func (c *continuousRun) settleOpenReviews() (clean []string, found []reviewOutco
 	c.mu.Lock()
 	var ids []string
 	for id, r := range c.records {
-		if r.Isolated || openClaimCount(r.Claims) > 0 || queued[id] != nil {
+		if (r != nil && (openClaimCount(r.Claims) > 0 || r.ManualEndpoint != "" || (r.Isolated && !isPurePreflightInventoryIsolated(r)))) || queued[id] != nil {
 			ids = append(ids, id)
 		}
 	}
@@ -1120,12 +1277,15 @@ func (c *continuousRun) settleOpenReviews() (clean []string, found []reviewOutco
 	slices.Sort(ids)
 	for _, id := range ids {
 		q := c.request(id)
+		q.SkipMeasure = true
+		q.MeasureFirst = nil
 		item := reviewOutcome{id: id, expected: openClaimCount(q.Claims)}
 		if p := queued[id]; p != nil {
 			item.cards, item.bound, item.uncertain = p.cards, p.bound, p.uncertain
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, 25*time.Second)
 		snap, err := c.query(ctx, q)
+		manualPending := err == nil && q.manualEndpoint != "" && !c.manualResolved(ctx, id, q.manualEndpoint, snap)
 		cancel()
 		if err != nil {
 			if len(item.cards) > 0 {
@@ -1135,27 +1295,45 @@ func (c *continuousRun) settleOpenReviews() (clean []string, found []reviewOutco
 			continue
 		}
 		if len(snap.Owned) == 0 && len(item.cards) == 0 {
-			if matchesBaseline(snap, q.Baseline) && c.closeReview(reviewOutcome{id: id, clear: true, covered: q.Claims}) {
+			if !manualPending && matchesBaseline(snap, q.Baseline) && c.closeReview(reviewOutcome{id: id, clear: true, covered: q.Claims}) {
 				clean = append(clean, id)
 			}
 			continue
 		}
-		item.cards = append(item.cards, snap.Owned...)
-		item.bound = append(item.bound, snap.BoundClaims...)
-		item.uncertain = item.uncertain || snap.Uncertain || !matchesBaseline(withoutCards(snap, item.cards), q.Baseline)
+		mergeOutcomeCardsAndBound(&item, snap.Owned, snap.BoundClaims, manualPending || snap.Uncertain)
+		if !matchesBaseline(withoutCards(snap, item.cards), q.Baseline) {
+			item.uncertain = true
+		}
 		found = append(found, item)
 	}
 	return clean, found
 }
 
-// openClaimAccounts 返回仍持有未闭合创建线索的账号。它以恢复后的检查点为准，
-// 覆盖代理中断、网页不完整回执与升级恢复等未计入本进程待核对计数的线索。
+// isPurePreflightInventoryIsolated 判断记录是否仅因申请前预检库存/用量失败被隔离（未发起过待核对创建）。
+func isPurePreflightInventoryIsolated(r *reviewRecord) bool {
+	if r == nil || !r.Isolated || r.PostCreateReview || r.ManualEndpoint != "" || openClaimCount(r.Claims) > 0 {
+		return false
+	}
+	return r.Inventory.Kind != "" && r.Inventory.Kind != releaseGrace && r.Inventory.isolated()
+}
+
+// hasPostCreateIsolation 判断记录是否处于已发起创建或退卡后的未结清隔离态（含显式 PostCreateReview
+// 及兼容旧检查点中退卡落盘的 ReleasedAt/releaseGrace 隔离态），严格排除历史无退卡痕迹孤立脏隔离与纯预检库存冷却。
+func hasPostCreateIsolation(r *reviewRecord) bool {
+	if r == nil || !r.Isolated || isPurePreflightInventoryIsolated(r) {
+		return false
+	}
+	return r.PostCreateReview || !r.ReleasedAt.IsZero() || r.Inventory.Kind == releaseGrace
+}
+
+// openClaimAccounts 返回仍持有未闭合创建线索、未定位胜卡人工端点或仍处创建后隔离态（非纯预检库存冷却）的账号。
+// 与停止自动核对门禁及残余判定共用同一口径，覆盖代理中断、网页不完整回执、退卡后计费冲突隔离与升级恢复。
 func (c *continuousRun) openClaimAccounts() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var ids []string
 	for id, r := range c.records {
-		if r != nil && (openClaimCount(r.Claims) > 0 || r.ManualEndpoint != "") {
+		if r != nil && (openClaimCount(r.Claims) > 0 || r.ManualEndpoint != "" || (r.Isolated && !isPurePreflightInventoryIsolated(r))) {
 			ids = append(ids, id)
 		}
 	}
@@ -1203,8 +1381,10 @@ func (c *continuousRun) closeReview(item reviewOutcome) bool {
 	})
 	r.Isolated = len(r.Claims) > 0
 	if !r.Isolated {
+		r.PostCreateReview = false
 		r.Baseline = nil
 		r.ManualEndpoint = ""
+		r.Inventory = inventoryFailures{}
 		r.Measuring = nil
 		r.Deferred = nil
 		r.A100Wait = nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -58,10 +59,10 @@ func TestDeploymentCleanupBatch(t *testing.T) {
 			const size = 60
 			for i := 0; i < size; i++ {
 				id := fmt.Sprintf("batch-%03d", i)
-				if _, err := conn.Exec(`INSERT INTO gateway_keys (id,name,key_hash,key_prefix,created_at) VALUES (?, 'test', ?, '', '')`, id, id); err != nil {
+				if _, err := conn.Exec(`INSERT INTO gateway_keys (id,name,key_hash,key_prefix,scopes_json,allowed_models_json,created_at) VALUES (?, 'test', ?, '', '["chat"]', '["Qwen/Qwen3-8B"]', '')`, id, id); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := conn.Exec(`INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,status,api_key_id,mode,created_at) VALUES (?, 'r', 'test', 'batch', ?, ?, 'simulation', '')`, id, core.ActiveDeploymentStatuses[i%6], id); err != nil {
+				if _, err := conn.Exec(`INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,model_name,status,api_key_id,mode,created_at) VALUES (?, 'r', 'test', 'batch', 'Qwen/Qwen3-8B', ?, ?, 'simulation', '')`, id, core.ActiveDeploymentStatuses[i%6], id); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -103,14 +104,18 @@ func TestDeploymentCleanupBatch(t *testing.T) {
 }
 
 func TestReplacementCleanupUsesCommittedBindings(t *testing.T) {
-	svc, store, _ := runningStopFixture(t, 9111, 9112)
+	svc, store, deployed := runningStopFixture(t, 9111, 9112)
 	ctx := context.Background()
 	deps, err := svc.listNodeActiveDeployments(ctx, "node-stop-receipt", "live")
 	if err != nil || len(deps) != 2 {
 		t.Fatalf("部署数=%d, err=%v", len(deps), err)
 	}
-	// 远端回执晚到：第一条已换绑，第二条已经失败。旧绑定和已结束的记录都不应被本次回执修改。
-	if _, err := store.SQL.Exec(`INSERT INTO gateway_keys (id,name,key_hash,key_prefix,created_at) VALUES ('new-binding','test','fake','','')`); err != nil {
+	// 远端回执晚到：第一条已换绑新的同模型部署专属密钥，第二条已经失败。旧绑定和已结束的记录都不应被本次回执修改。
+	allowedJSON, err := json.Marshal([]string{deployed[0].ModelName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SQL.Exec(`INSERT INTO gateway_keys (id,name,key_hash,key_prefix,scopes_json,allowed_models_json,created_at) VALUES ('new-binding','test','fake','','["chat"]',?,'')`, string(allowedJSON)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.SQL.Exec(`UPDATE recipe_deployments SET api_key_id='new-binding' WHERE id=?`, deps[0].ID); err != nil {

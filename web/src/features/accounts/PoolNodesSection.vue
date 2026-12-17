@@ -34,6 +34,12 @@ const PROTOCOL_LABELS: Record<string, string> = {
   "openai-image": "图像",
   "openai-video": "视频",
   "openai-audio": "语音",
+  "audio-speech": "语音",
+  "openai-audio-speech": "语音",
+  "audio-transcriptions": "转写",
+  "openai-audio-transcriptions": "转写",
+  "openai-transcription": "转写",
+  "openai-audio-transcription": "转写",
   "openai-embeddings": "向量"
 };
 

@@ -179,15 +179,21 @@ func NormalizeVLLMQuantFlags(quantMode string) (flags string, requireBNB bool, n
 		return "--quantization awq", false, "awq"
 	case "gptq":
 		return "--quantization gptq", false, "gptq"
-	case "bf16", "fp16":
-		return "", false, q
+	case "bf16", "bfloat16":
+		return "", false, "bf16"
+	case "fp16", "float16":
+		return "", false, "fp16"
 	default:
 		return "", false, ""
 	}
 }
 
 // ResolveMultimodalEnvProfile 根据多模态家族分配独立虚拟环境目录名与核心导入核验模块列表。
-func ResolveMultimodalEnvProfile(modality, repoID string, packages []string) (profile, verifyImports string) {
+func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pipelineKind ...string) (profile, verifyImports string) {
+	pipeKind := ""
+	if len(pipelineKind) > 0 {
+		pipeKind = strings.ToLower(strings.TrimSpace(pipelineKind[0]))
+	}
 	sig := strings.ToLower(strings.TrimSpace(repoID) + " " + strings.Join(packages, " "))
 	switch modality {
 	case "video":
@@ -196,7 +202,7 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string) (pr
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, PIL, einops, torchvision"
 	}
 	switch {
-	case strings.Contains(sig, "minimax-music"):
+	case pipeKind == "modular_minimax_music3", strings.Contains(sig, "minimax-music"):
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, soundfile, einops"
 	case strings.Contains(sig, "qwen-tts"), strings.Contains(sig, "qwen3-tts"), strings.Contains(sig, "qwen_tts"):
 		return "qwen-tts", "qwen_tts, fastapi, uvicorn, soundfile"
@@ -475,7 +481,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 
 	basePkgs := defaultMultimodalPackages(modality, pipeKind, modelID)
 	allPkgs := sanitizePipList(append(basePkgs, p.Packages...))
-	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs)
+	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs, pipeKind)
 	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
 	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {

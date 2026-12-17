@@ -281,9 +281,9 @@ export interface PrivacyMaskTarget {
 
 const PRIVACY_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PRIVACY_COLAB_ENDPOINT_RE = /\bm-(?:s|hm|tpu|gpu)-[A-Za-z0-9_-]{4,}\b/g;
-const PRIVACY_URL_RE = /\b(?:https?|socks5h?|ssh):\/\/[^\s'"<>）)」】]+/gi;
+const PRIVACY_URL_RE = /\b(?:https?|wss?|socks5h?|socks4|ssh):\/\/[^\s'"<>（）()「」【】，。；]+/gi;
 const PRIVACY_IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-const PRIVACY_QUOTED_ENTITY_RE = /(账号|节点|订阅|主机|自有主机|显卡)「([^」]{1,120})」/g;
+const PRIVACY_QUOTED_ENTITY_RE = /(账号|节点|订阅|主机|自有主机|显卡|独立代理|代理)「([^」]{1,120})」/g;
 
 function maskUrlForPrivacy(rawUrl: string): string {
   try {

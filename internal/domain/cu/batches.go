@@ -179,12 +179,82 @@ func (bs Batches) Deduct(amount float64) float64 {
 	return applied
 }
 
+// DeductIDs 仅从指定编号集合内的未过期批次扣减最多 amount，返回实际扣减额。
+// 用于官方余额同步未印证手工追加批次时优先撤回未印证手工批，避免误扣原官方临期批次或残留短效手工批。
+func (bs Batches) DeductIDs(amount float64, ids map[string]bool) float64 {
+	left := Round(amount)
+	if left <= 0 || len(ids) == 0 {
+		return 0
+	}
+	var applied float64
+	for i := range bs {
+		if left <= 0 {
+			break
+		}
+		b := &bs[i]
+		if !ids[b.ID] || b.RemainingCU <= 0 {
+			continue
+		}
+		take := min(left, b.RemainingCU)
+		b.RemainingCU = Round(b.RemainingCU - take)
+		b.amountChanged = true
+		left = Round(left - take)
+		applied = Round(applied + take)
+	}
+	return applied
+}
+
+// RemainingByIDs 汇总指定编号集合内未过期批次的当前剩余额度。
+func (bs Batches) RemainingByIDs(ids map[string]bool) float64 {
+	if len(ids) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, b := range bs {
+		if !b.expired && ids[b.ID] && b.RemainingCU > 0 {
+			sum += b.RemainingCU
+		}
+	}
+	return Round(sum)
+}
+
+// RestoreIDs 按扣款逆序仅向指定编号集合内的未过期原批次最多回补 amount，返回实际回补额。
+// 用于手工批次获部分官方增额印证时，将手工批的回补额严格封顶在已获印证额度内。
+func (bs Batches) RestoreIDs(amount float64, ids map[string]bool) float64 {
+	left := Round(amount)
+	if left <= 0 || len(ids) == 0 {
+		return 0
+	}
+	var applied float64
+	for i := len(bs) - 1; i >= 0 && left > 0; i-- {
+		b := &bs[i]
+		if b.expired || !ids[b.ID] {
+			continue
+		}
+		add := min(left, Round(b.GrantedCU-b.RemainingCU))
+		if add <= 0 {
+			continue
+		}
+		b.RemainingCU = Round(min(b.GrantedCU, b.RemainingCU+add))
+		b.amountChanged = true
+		left = Round(left - add)
+		applied = Round(applied + add)
+	}
+	return applied
+}
+
 // Restore 按扣款的严格逆序回补未过期原批次，仅返回超出原授信的增额。
 func (bs Batches) Restore(amount float64) float64 {
+	return bs.RestoreExcluding(amount, nil)
+}
+
+// RestoreExcluding 按扣款逆序回补未过期原批次，但跳过 exclude 集合内的批次编号，
+// 防止冲回官方停机估算时重新灌入刚被撤回的未印证手工批次。
+func (bs Batches) RestoreExcluding(amount float64, exclude map[string]bool) float64 {
 	left := Round(amount)
 	for i := len(bs) - 1; i >= 0 && left > 0; i-- {
 		b := &bs[i]
-		if b.expired {
+		if b.expired || exclude[b.ID] {
 			continue
 		}
 		add := min(left, Round(b.GrantedCU-b.RemainingCU))

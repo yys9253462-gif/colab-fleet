@@ -34,8 +34,11 @@ WITH targets AS (
 )
 UPDATE gateway_keys
 SET enabled=CASE WHEN targets.model IS NULL THEN 0 ELSE gateway_keys.enabled END,
-    allowed_models_json=CASE WHEN targets.model IS NULL THEN gateway_keys.allowed_models_json
-                             ELSE CAST(json_array(targets.model) AS TEXT) END
+    allowed_models_json=CASE
+        WHEN targets.model IS NOT NULL THEN CAST(json_array(targets.model) AS TEXT)
+        WHEN TRIM(gateway_keys.fixed_model)<>'' THEN CAST(json_array(TRIM(gateway_keys.fixed_model)) AS TEXT)
+        ELSE gateway_keys.allowed_models_json
+    END
 FROM targets WHERE gateway_keys.id=targets.id;
 DROP INDEX idx_gateway_fixed_model;
 ALTER TABLE gateway_keys DROP COLUMN fixed_mode;

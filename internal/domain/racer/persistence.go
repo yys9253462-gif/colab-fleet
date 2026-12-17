@@ -154,7 +154,9 @@ func (s *Service) persistWinnerNode(
 					    gpu_type=COALESCE(?, gpu_type),
 					    vram_total_gb=COALESCE(?, vram_total_gb),
 					    status='running',
-					    keep_alive_enabled=COALESCE(keep_alive_manual,CASE WHEN ?=0 THEN 0 ELSE keep_alive_enabled END),
+					    keep_alive_enabled=COALESCE(keep_alive_manual, ?),
+					    keep_alive_interval_seconds=CASE WHEN keep_alive_manual IS NULL AND ? > 0 THEN ? ELSE keep_alive_interval_seconds END,
+					    last_keep_alive_at=CASE WHEN keep_alive_manual IS NULL AND ? = 1 AND COALESCE(last_keep_alive_at, '') = '' THEN ? ELSE last_keep_alive_at END,
 					    lock_holder=COALESCE(?, lock_holder),
 					    locked_at=COALESCE(?, locked_at),
 					    allocated_region=COALESCE(?, allocated_region),
@@ -169,7 +171,7 @@ func (s *Service) persistWinnerNode(
 					    updated_at=?
 					WHERE id=? AND status!='stopped'`,
 					nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB,
-					kaFlag, holderArg, lockedAtArg, regionArg,
+					kaFlag, kaInterval, kaInterval, kaFlag, nowISO, holderArg, lockedAtArg, regionArg,
 					w.res.EndpointURL, w.res.ProxyURL,
 					encToken, encToken, encToken, tokenExpiresAt,
 					w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
@@ -228,16 +230,37 @@ func (s *Service) persistWinnerNode(
 	return nodeID, err
 }
 
-// persistSucceededLogs 只刷新已胜出且尚未结束任务的日志，不触碰胜卡字段、计数与结束时间。
+// persistSucceededLogs 只刷新已胜出且尚未结束任务的日志，不触碰胜卡字段、计数与结束时间；
+// 严格校验当前执行权归属并防止较早快照并发覆写抹掉“服务停机排水超时”留痕。
 func (s *Service) persistSucceededLogs(ctx context.Context, taskID string, logs []RacerLogEntry) error {
 	if s.store == nil || s.store.SQL == nil {
 		return nil
 	}
+	s.mu.RLock()
+	run := s.activeLogs[taskID]
+	s.mu.RUnlock()
+	if run != nil {
+		run.flushMu.Lock()
+		defer run.flushMu.Unlock()
+		s.mu.RLock()
+		if cur := s.activeLogs[taskID]; cur == run && len(cur.entries) >= len(logs) {
+			logs = append([]RacerLogEntry(nil), cur.entries...)
+		}
+		s.mu.RUnlock()
+	}
 	rawLogs, _ := json.Marshal(logs)
 	rawTail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
+	hasTimeoutMarker := slices.ContainsFunc(logs, func(e RacerLogEntry) bool {
+		return e.Type == "release_unconfirmed" && strings.Contains(e.Message, "服务停机排水超时")
+	})
+	query := `UPDATE racer_tasks SET logs_json=?, logs_tail_json=?
+		WHERE id=? AND status='succeeded' AND finished_at IS NULL
+		  AND (owner_id=? OR (owner_id='' AND suspend_requested=0))`
+	if !hasTimeoutMarker {
+		query += ` AND logs_json NOT LIKE '%服务停机排水超时%'`
+	}
 	return db.RunWithRetry(ctx, 5, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=?
-			WHERE id=? AND status='succeeded' AND finished_at IS NULL`, string(rawLogs), string(rawTail), taskID)
+		_, err := s.store.SQL.ExecContext(ctx, query, string(rawLogs), string(rawTail), taskID, s.eventSource)
 		return err
 	})
 }
@@ -281,10 +304,10 @@ func (s *Service) persistTaskState(
 				     winner_node_id = CASE WHEN ?=1 AND status='succeeded' THEN winner_node_id ELSE ? END,
 				     winner_gpu_type = CASE WHEN ?=1 AND status='succeeded' THEN winner_gpu_type ELSE ? END,
 				     winner_vram_gb = CASE WHEN ?=1 AND status='succeeded' THEN winner_vram_gb ELSE ? END,
-				     cancelled_peers_count = CASE WHEN ?=1 AND status='succeeded' THEN MAX(cancelled_peers_count, ?) ELSE ? END,
-				     released_duplicates_count = CASE WHEN ?=1 AND status='succeeded' THEN MAX(released_duplicates_count, ?) ELSE ? END,
-				     downgrade_rejections = CASE WHEN ?=1 AND status='succeeded' THEN MAX(downgrade_rejections, ?) ELSE ? END,
-				     cooldown_skips = CASE WHEN ?=1 AND status='succeeded' THEN MAX(cooldown_skips, ?) ELSE ? END,
+				     cancelled_peers_count = CASE WHEN ?=1 AND status='succeeded' AND cancelled_peers_count > ? THEN cancelled_peers_count ELSE ? END,
+				     released_duplicates_count = CASE WHEN ?=1 AND status='succeeded' AND released_duplicates_count > ? THEN released_duplicates_count ELSE ? END,
+				     downgrade_rejections = CASE WHEN ?=1 AND status='succeeded' AND downgrade_rejections > ? THEN downgrade_rejections ELSE ? END,
+				     cooldown_skips = CASE WHEN ?=1 AND status='succeeded' AND cooldown_skips > ? THEN cooldown_skips ELSE ? END,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
 				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
                     AND NOT (status='cancelled' AND `+PendingWinnerSQL+`)
@@ -510,30 +533,6 @@ func (s *Service) loadEligibleAccountsWithReader(
 				continue
 			}
 		}
-		// 在占用预检前过滤无权档位，避免无效的云端查询。
-		a.gpuPriority = requested
-		if mode == string(core.ModeLive) && len(requested) > 0 && a.status == "active" && a.role != "storage" {
-			a.gpuPriority = accounts.FilterAllowedGPUs(entitlements, requested, now)
-		}
-		if len(a.gpuPriority) > 0 {
-			a.accelerators = AcceleratorPriority(a.gpuPriority)
-		}
-		if !slices.Equal(a.gpuPriority, requested) {
-			if skipped.permissionSkips == nil {
-				skipped.permissionSkips = make(map[string]string)
-			}
-			dropped := slices.DeleteFunc(AcceleratorPriority(requested), func(card string) bool {
-				return slices.Contains(a.accelerators, card)
-			})
-			skipped.permissionSkips[a.id] = fmt.Sprintf("账号「%s」没有 %s 申请权限，已跳过这些档位", a.alias, strings.Join(dropped, "、"))
-			if len(a.gpuPriority) == 0 {
-				skipped.skip(a.alias, "没有 "+strings.Join(dropped, "、")+" 申请权限")
-				if occupiedGPUs == 0 && a.cooldownUntil <= nowISO {
-					skipped.deniedIDs = append(skipped.deniedIDs, a.id)
-				}
-				continue
-			}
-		}
 		if occupiedGPUs > 0 {
 			if len(filterSet) == 0 || vacancy == nil || !managedCLI || publicGrant {
 				skipped.occupied = true
@@ -579,6 +578,31 @@ func (s *Service) loadEligibleAccountsWithReader(
 		if !balanceReported && !managedCLI && !publicGrant && (mode != string(core.ModeSimulation) || a.cuBalance <= 0) {
 			skipped.skip(a.alias, "尚未同步余额")
 			continue
+		}
+		// 在角色、状态与余额资格检查通过之后、云端空置预检之前过滤无权档位，
+		// 避免 0 CU 等无资格账号混入权限补查队列、污染 gpu_skipped 日志或吞掉零余额引导。
+		a.gpuPriority = requested
+		if mode == string(core.ModeLive) && len(requested) > 0 {
+			a.gpuPriority = accounts.FilterAllowedGPUs(entitlements, requested, now)
+		}
+		if len(a.gpuPriority) > 0 {
+			a.accelerators = AcceleratorPriority(a.gpuPriority)
+		}
+		if !slices.Equal(a.gpuPriority, requested) {
+			if skipped.permissionSkips == nil {
+				skipped.permissionSkips = make(map[string]string)
+			}
+			dropped := slices.DeleteFunc(AcceleratorPriority(requested), func(card string) bool {
+				return slices.Contains(a.accelerators, card)
+			})
+			skipped.permissionSkips[a.id] = fmt.Sprintf("账号「%s」没有 %s 申请权限，已跳过这些档位", a.alias, strings.Join(dropped, "、"))
+			if len(a.gpuPriority) == 0 {
+				skipped.skip(a.alias, "没有 "+strings.Join(dropped, "、")+" 申请权限")
+				if occupiedGPUs == 0 && a.cooldownUntil <= nowISO {
+					skipped.deniedIDs = append(skipped.deniedIDs, a.id)
+				}
+				continue
+			}
 		}
 		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
 			skipped.cooling++

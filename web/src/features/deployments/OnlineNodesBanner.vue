@@ -8,6 +8,7 @@ import { formatNodeLabel, formatShortTime } from "@/shared/utils/format";
 import { useUiStore } from "@/shared/stores/uiStore";
 import {
   formatSshEndpoint,
+  isExclusivelyLocked,
   isSshNode,
   nodeSourceShortLabel
 } from "../recipes/nodeSource";
@@ -110,8 +111,12 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
                 <template v-if="item.busyModels.length">
                   <span class="load-state">{{ item.busyModels.length > 1 ? `${item.busyModels.length} 个模型` : "承载中" }}</span>
                   <span class="truncate" :title="item.busyModels.join('、')">{{ item.busyModels.join(" + ") }}</span>
+                  <span v-if="isExclusivelyLocked(item.node)" class="load-state load-locked" :title="`由「${item.node.lock_holder?.trim()}」独占使用`">已独占</span>
                 </template>
                 <span v-else-if="deploymentsLoading" class="load-state">正在核对模型占用…</span>
+                <template v-else-if="isExclusivelyLocked(item.node)">
+                  <span class="load-state load-locked" :title="`当前由「${item.node.lock_holder?.trim()}」独占使用`">已独占（{{ item.node.lock_holder?.trim() }}）</span>
+                </template>
                 <template v-else-if="isSshNode(item.node)">
                   <span class="load-state">空闲常驻</span>
                   <span class="truncate">{{ formatSshEndpoint(item.node, ui.privacyMask) || "零计算单元托管" }}</span>
@@ -148,7 +153,7 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
               工作台
             </button>
             <button
-              v-if="!item.busyModels.length && item.remote === undefined && !deploymentsLoading"
+              v-if="!item.busyModels.length && item.remote === undefined && !deploymentsLoading && !isExclusivelyLocked(item.node)"
               type="button"
               class="node-pick"
               @click="emit('pick-model', item.node)"
@@ -255,6 +260,8 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
   box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);
 }
 .pinnable .load-state { color: var(--nexus-positive); }
+.load-state.load-locked { color: #b45309; }
+html.dark .load-state.load-locked { color: #fcd34d; }
 .node-vram {
   --tone: var(--nexus-accent);
   --bar: linear-gradient(90deg, var(--nexus-primary), #369dff);

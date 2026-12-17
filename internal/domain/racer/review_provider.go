@@ -13,6 +13,7 @@ type ReviewProvider interface {
 type ReviewRequest struct {
 	manualEndpoint string
 	MeasureFirst   []string // 前轮排队未实测的端点，按等待顺序先测。
+	SkipMeasure    bool     // 仅用于收尾或停止释卡的复核，跳过多余的远端显存隧道实测。
 	AccountID      string
 	Mode           string
 	Claims         []ReviewClaim
@@ -45,5 +46,6 @@ type ReviewSnapshot struct {
 	Endpoints   []string
 	Rate        float64
 	Uncertain   bool
+	UsageLagged bool              `json:"-"` // 官方命令行用量滞后于会话清单时为真，禁止据此直接解除待核对隔离或充当稳定基线证据。
 	Owned       []*AllocateResult `json:"-"`
 }

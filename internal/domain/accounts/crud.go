@@ -189,6 +189,21 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 				if err != nil {
 					return err
 				}
+				auditActor := strings.TrimSpace(actor)
+				if auditActor == "" {
+					auditActor = "admin"
+				}
+				// 与邮箱变更审计一致：在重授权事务提交前原子写入截断边界，采用固定 9 位小数 UTC 保证字典序单调。
+				if _, err := tx.ExecContext(
+					ctx,
+					`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+					 VALUES (?, ?, 'account.reauthorize', ?, 'ok', ?, '{}', ?)`,
+					"aud-"+uuid.NewString(), auditActor, binding.targetID,
+					fmt.Sprintf("原账号「%s」重新授权", item.Alias),
+					s.now().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+				); err != nil {
+					return err
+				}
 				if err := tx.Commit(); err != nil {
 					return err
 				}
@@ -256,7 +271,6 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 
 	if binding != nil && binding.targetID != "" {
 		s.notifyAccountMutated(created.ID)
-		s.writeAuditLog(ctx, actor, "account.reauthorize", created.ID, "ok", fmt.Sprintf("原账号「%s」重新授权", created.Alias), nil)
 	} else if created.ID == accID {
 		if initCU > 0 {
 			s.notifyBatchesChanged()
@@ -380,6 +394,18 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 					return fmt.Errorf("%w：请先解除其他账号对此存储号的绑定", ErrConflict)
 				}
 			}
+			if v == "storage" && role != "storage" {
+				if err := checkActiveCloudCardsTx(ctx, tx, accountID, alias, "改为纯存储角色"); err != nil {
+					return err
+				}
+				mode, modeErr := core.ReadRuntimeMode(ctx, tx, s.settings.Mode)
+				if modeErr != nil {
+					return modeErr
+				}
+				if err := checkComputeReferencesTx(ctx, tx, accountID, mode, status == "active", "改为纯存储角色"); err != nil {
+					return err
+				}
+			}
 			role = v
 		}
 		if input.Status != nil {
@@ -388,6 +414,10 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 				return err
 			}
 			status = v
+			// 手工将账号状态恢复为活跃时同步清除未到期的限流冷却截止时间，避免库中留下 active + 未来冷却的矛盾状态。
+			if status == "active" {
+				cooldownUntil = sql.NullString{}
+			}
 		}
 		if input.Note != nil {
 			v, err := sanitizeNote(*input.Note)

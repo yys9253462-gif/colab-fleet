@@ -80,7 +80,8 @@ func (p *CLIProfile) usageWithEntitlementsLocked(ctx context.Context) (*CCUInfo,
 		}
 		old, err := p.usage(ctx)
 		if err == nil {
-			old.SubscriptionStatus = "unavailable"
+			// 与第 58-60 行及第 138 行对齐：仅在显式请求订阅探测时标记 unavailable，常规同步保持空串不抹除已有订阅缓存。
+			old.SubscriptionStatus = info.SubscriptionStatus
 		}
 		return old, err
 	}

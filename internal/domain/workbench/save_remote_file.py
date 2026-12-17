@@ -20,6 +20,15 @@ def _emit(length, etag, mtime):
   print(json.dumps({"size": length, "etag": etag, "modified_at": mtime}))
 
 
+def _write_all(dst, block):
+  mv = memoryview(block)
+  while mv:
+    n = dst.write(mv)
+    if n is None or n <= 0:
+      raise OSError("文件未完整写入")
+    mv = mv[n:]
+
+
 def copy_complete(src, dst, max_bytes=None):
   src.seek(0)
   dst.seek(0)
@@ -37,8 +46,7 @@ def copy_complete(src, dst, max_bytes=None):
     copied += len(block)
     if max_bytes is not None and copied > max_bytes:
       raise SystemExit(_TL)
-    if dst.write(block) != len(block):
-      raise OSError("文件未完整写入")
+    _write_all(dst, block)
   dst.truncate()
   dst.flush()
   os.fsync(dst.fileno())
@@ -50,8 +58,9 @@ def _write_staged_fd(fd, length):
     rem = length
     while rem:
       block = sys.stdin.buffer.read(min(rem, 262144))
-      if not block or staged.write(block) != len(block):
+      if not block:
         raise OSError("文件未完整写入")
+      _write_all(staged, block)
       h.update(block)
       rem -= len(block)
     staged.flush()

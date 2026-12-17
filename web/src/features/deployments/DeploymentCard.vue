@@ -629,8 +629,10 @@ onBeforeUnmount(() => {
             <FixedKeySwitch
               v-if="active"
               :checked="Boolean(deployment.fixed_model_key)"
-              :disabled="rotating"
-              :title="deployment.fixed_model_key
+              :disabled="rotating || Boolean(deployment.gateway_access && !deployment.gateway_access.key_version && !deployment.gateway_access.api_key && !deployment.gateway_access.api_key_id && !deployment.gateway_access.api_key_prefix && !deployment.gateway_access.key_unavailable_reason)"
+              :title="deployment.gateway_access && !deployment.gateway_access.key_version && !deployment.gateway_access.api_key && !deployment.gateway_access.api_key_id && !deployment.gateway_access.api_key_prefix && !deployment.gateway_access.key_unavailable_reason
+                ? '正在同步该卡最新密钥版本，请稍候列表刷新后再操作。'
+                : deployment.fixed_model_key
                 ? '同一模式下，该模型跨卡共用密钥，停服仍保留。点击可恢复每张卡独立使用密钥。'
                 : '开启后，同一模式下该模型的所有显卡将共用这把密钥，停服后也会保留。'"
               @toggle="emit('request-fixed-key', deployment)"
@@ -647,8 +649,10 @@ onBeforeUnmount(() => {
               <button
                 v-if="active"
                 type="button"
-                :disabled="rotating"
-                :title="deployment.fixed_model_key
+                :disabled="rotating || Boolean(deployment.gateway_access && !deployment.gateway_access.key_version && !deployment.gateway_access.api_key && !deployment.gateway_access.api_key_id && !deployment.gateway_access.api_key_prefix && !deployment.gateway_access.key_unavailable_reason)"
+                :title="deployment.gateway_access && !deployment.gateway_access.key_version && !deployment.gateway_access.api_key && !deployment.gateway_access.api_key_id && !deployment.gateway_access.api_key_prefix && !deployment.gateway_access.key_unavailable_reason
+                  ? '正在同步该卡最新密钥版本，请稍候列表刷新后再重签。'
+                  : deployment.fixed_model_key
                   ? '重签将同步更新该模型所有显卡的固定密钥，旧密钥立即失效。'
                   : '重签后旧密钥立即失效，使用该密钥的客户端也需要更新。'"
                 class="inline-flex items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
@@ -748,7 +752,7 @@ onBeforeUnmount(() => {
         :deployment="deployment"
         :default-base-url="defaultBaseUrl"
         :fresh-key="freshKey"
-        :can-rotate-key="active && !rotating"
+        :can-rotate-key="active && !rotating && !(deployment.gateway_access && !deployment.gateway_access.key_version && !deployment.gateway_access.api_key && !deployment.gateway_access.api_key_id && !deployment.gateway_access.api_key_prefix && !deployment.gateway_access.key_unavailable_reason)"
         @request-rotate-key="emit('request-rotate-key', deployment)"
       />
 

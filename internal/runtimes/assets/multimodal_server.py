@@ -127,7 +127,9 @@ def _resolve_qwen_tts_speaker(pipe: Any, requested: str) -> str:
 def gen_audio(req: _AudReq) -> Any:
     if MODALITY != "audio":
         raise HTTPException(status_code=400, detail=f"当前服务模态为 {MODALITY}，不支持语音合成")
-    if req.response_format.strip().lower() != "wav":
+    raw_fmt = req.response_format
+    norm_fmt = "wav" if raw_fmt is None or raw_fmt == "" else raw_fmt.strip().lower()
+    if norm_fmt != "wav":
         raise HTTPException(status_code=422, detail="该内置音频运行时仅支持 response_format=wav")
     try:
         return _run_on_gpu_thread(_gen_audio_impl, req)

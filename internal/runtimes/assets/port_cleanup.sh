@@ -35,11 +35,65 @@ if command -v ss >/dev/null 2>&1; then
   _nexus_ss_out=$(ss -H -ltnp "sport = :${NEXUS_CLEAN_PORT}" 2>/dev/null | awk '{ while (match($0, /pid=[0-9]+/)) { print substr($0, RSTART+4, RLENGTH-4); $0 = substr($0, RSTART+RLENGTH) } }' | tr '\n' ' ' || true)
   _nexus_listen_pids="$_nexus_listen_pids $_nexus_ss_out"
 fi
-# 安全读取四大启动器写入的端口进程号文件，覆盖尚未绑定端口的自定义 exec 启动进程。
+# 以 O_NOFOLLOW 安全读取四大启动器写入的端口进程号文件，并经 /proc/<pid>/stat 启动时刻与非僵尸态防复用，覆盖尚未绑定端口的自定义 exec 启动进程。
 _nexus_file_pid=""
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   _nexus_pid_file="${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid"
-  if [ ! -L "$_nexus_pid_file" ] && [ -f "$_nexus_pid_file" ] && [ -O "$_nexus_pid_file" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    _nexus_file_pid=$(python3 - "$_nexus_pid_file" <<'__NEXUS_PID_CHK__' 2>/dev/null || true
+import os, stat, sys
+path = sys.argv[1]
+uid = os.getuid() if hasattr(os, "getuid") else None
+try:
+    lst = os.lstat(path)
+    if not stat.S_ISREG(lst.st_mode) or (uid is not None and lst.st_uid != uid):
+        sys.exit(0)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except OSError:
+    sys.exit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 64 or (uid is not None and st.st_uid != uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+        sys.exit(0)
+    raw = os.read(fd, 32)
+except OSError:
+    sys.exit(0)
+finally:
+    os.close(fd)
+try:
+    s = raw.decode("ascii").strip()
+except UnicodeDecodeError:
+    sys.exit(0)
+if not (s.isascii() and s.isdigit()) or len(s) > 7:
+    sys.exit(0)
+pid = int(s)
+if pid <= 1 or pid > 4194304:
+    sys.exit(0)
+proc_stat = "/proc/stat"
+if os.path.isfile(proc_stat):
+    btime = 0
+    try:
+        with open(proc_stat, encoding="ascii", errors="ignore") as f:
+            for ln in f:
+                if ln.startswith("btime "):
+                    btime = int(ln.split()[1]); break
+        pdir = f"/proc/{pid}"
+        pst = os.lstat(pdir)
+        if not stat.S_ISDIR(pst.st_mode) or (uid is not None and pst.st_uid != uid):
+            sys.exit(0)
+        with open(f"{pdir}/stat", "rb") as sf:
+            fields = sf.read().rsplit(b")", 1)[1].split()
+        if not fields or fields[0] in (b"Z", b"X", b"x"):
+            sys.exit(0)
+        clk = max(1, os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+        if btime > 0 and len(fields) > 19 and btime + int(fields[19]) / clk > st.st_mtime + 2.0:
+            sys.exit(0)
+    except (OSError, ValueError, IndexError):
+        sys.exit(0)
+print(pid)
+__NEXUS_PID_CHK__
+)
+  elif [ "$(uname -s 2>/dev/null || true)" != "Linux" ] && [ ! -L "$_nexus_pid_file" ] && [ -f "$_nexus_pid_file" ] && [ -O "$_nexus_pid_file" ]; then
     IFS= read -r _nexus_raw_pid < "$_nexus_pid_file" 2>/dev/null || true
     _nexus_raw_pid=$(printf '%s' "${_nexus_raw_pid:-}" | tr -d ' \t\r\n')
     case "$_nexus_raw_pid" in
@@ -65,12 +119,13 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
     if (index(anc, " " pid " ")) next
     cmd = $0
     sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", cmd)
+    lcmd = tolower(cmd)
     matched = 0
     if (index(lpids, " " pid " ")) {
       matched = 1
     } else if (fpid != "" && pid == fpid) {
-      # 防止极端进程号复用误伤系统守护进程。
-      if (cmd !~ /(^|[\/[:space:]])(sshd|jupyter|ipykernel)([[:space:]]|$)/) {
+      # 与 node_reset.sh 完整守护进程黑名单完全对齐，且不误伤训练进程，防止极端进程号复用误杀。
+      if (lcmd !~ /(nexus_train_job|voice_train[.]py)/ && lcmd !~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
         matched = 1
       }
     } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|uvicorn)/) {

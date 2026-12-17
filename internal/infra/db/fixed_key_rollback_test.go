@@ -45,7 +45,7 @@ func TestFixedModeRollbackNarrowsBeforeDroppingColumns(t *testing.T) {
 	if _, err = provider.DownTo(ctx, 42); err != nil {
 		t.Fatal(err)
 	}
-	for id, want := range map[string]string{"pinned": tableModel, "retained": "org/other", "offline": "", "mismatch": "org/original", "ordinary": ""} {
+	for id, want := range map[string]string{"pinned": tableModel, "retained": "org/other", "offline": "retired", "mismatch": "org/original", "ordinary": ""} {
 		var raw string
 		var enabled int
 		if err = st.Reader().QueryRow("SELECT enabled,allowed_models_json FROM gateway_keys WHERE id=?", id).Scan(&enabled, &raw); err != nil {

@@ -16,6 +16,12 @@ import (
 
 // 仅在 CLI 子进程替身中运行，返回 handled=false 时交还给通用替身。
 func runS53CLIFixture(dir, mode string, args []string) (int, bool) {
+	if strings.HasPrefix(mode, "s55-") {
+		return runS55CLIFixture(dir, mode, args)
+	}
+	if strings.HasPrefix(mode, "s54-") {
+		return runS54CLIFixture(dir, mode, args)
+	}
 	verb := args[2]
 	switch mode {
 	case "badfirst":
@@ -105,8 +111,10 @@ func TestS53P1_06PreflightProxyFailureNotBroadcastToPeers(t *testing.T) {
 				t.Errorf("首路坏代理应报告代理失败，实际 %v", r.err)
 			}
 		default:
-			if errors.Is(r.err, ErrCLIProxyFailed) || errors.Is(r.err, context.DeadlineExceeded) || !errors.Is(r.err, ErrAllocationPreflight) {
-				t.Errorf("%s 未拨号却收到首路出口错误：%v", r.name, r.err)
+			var ps interface{ PeerPreflightSkipped() bool }
+			if errors.Is(r.err, ErrCLIProxyFailed) || errors.Is(r.err, context.DeadlineExceeded) ||
+				errors.Is(r.err, ErrAllocationPreflight) || !errors.As(r.err, &ps) || !ps.PeerPreflightSkipped() {
+				t.Errorf("%s 未拨号同伴应返回 PeerPreflightSkipped() 且不得包装代理错或账号级预检错：%v", r.name, r.err)
 			}
 		}
 	}
@@ -200,6 +208,8 @@ func TestS53P1_20PrunedStaleAliasDoesNotBlockIdleRecheck(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(p.home, "sessions.json"), []byte(`{"old-card":{"name":"old-card","endpoint":"old-ep","accelerator":"G4"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// 补齐超过 10 分钟的创建历史记录以符合“已到期旧别名”前提（S54 P2-28 要求有限轮同样校验 10 分钟创建历史）。
+	writeS54SessionCreatedHistory(t, p, "old-card", "old-ep", time.Now().Add(-15*time.Minute))
 	var receipt AllocationReceipt
 	_, err := p.AllocateConcurrentWithReceipt(t.Context(), "parallel-broken-proxy", "G4", false, s53BrokenPipeDial, &receipt)
 	if !errors.Is(err, ErrCLIProxyIdle) || errors.Is(err, ErrRuntimeCleanupUnconfirmed) {

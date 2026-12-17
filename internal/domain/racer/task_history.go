@@ -208,12 +208,15 @@ func (t *RacerTaskOut) isRunning() bool {
 
 // ListTasks 按创建时间倒序查询当前运行模式下的抢卡历史任务。
 func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, error) {
+	// 先预拍活跃并发快照再查库，消除“先读旧库行、后见已注销 activeLogs”的 TOCTOU 峰值回退归零竞态。
+	snaps := s.snapshotActiveConcurrency()
 	reader := s.store.Reader()
 	mode, err := core.ReadRuntimeMode(ctx, reader, s.mode)
 	if err != nil {
 		return nil, err
 	}
 	items, err := listTasksForMode(ctx, reader, mode, limit)
+	applyConcurrencySnapshots(items, snaps)
 	s.fillConcurrency(items)
 	return items, err
 }
@@ -326,6 +329,8 @@ func countTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.
 
 // 列表、尾部日志和汇总须对应同一份已提交的模式与任务记录。
 func (s *Service) taskPage(ctx context.Context, limit int) ([]RacerTaskOut, RacerTaskCounts, error) {
+	// 先预拍活跃并发快照再开只读事务，避免与退出注销 activeLogs 交叉造成峰值瞬态归零。
+	snaps := s.snapshotActiveConcurrency()
 	opts := &sql.TxOptions{ReadOnly: true}
 	if s.store.Dialect == db.DialectPostgres {
 		opts.Isolation = sql.LevelRepeatableRead
@@ -350,12 +355,16 @@ func (s *Service) taskPage(ctx context.Context, limit int) ([]RacerTaskOut, Race
 	if err := tx.Commit(); err != nil {
 		return nil, RacerTaskCounts{}, err
 	}
+	applyConcurrencySnapshots(items, snaps)
 	s.fillConcurrency(items)
 	return items, counts, nil
 }
 
 // GetTask 查询单条抢卡任务详情。
 func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, error) {
+	id := strings.TrimSpace(taskID)
+	// 先预拍该任务活跃并发快照再读库，杜绝收尾瞬间 TOCTOU 导致峰值回退归零。
+	snap, hasSnap := s.snapshotTaskConcurrency(id)
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, name, status, account_ids_json, gpu_priority_json,
@@ -366,7 +375,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
 		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, logs_tail_json, mode, created_at, finished_at, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END
 		 FROM racer_tasks WHERE id = ? LIMIT 1`,
-		strings.TrimSpace(taskID),
+		id,
 	)
 	if err != nil {
 		return RacerTaskOut{}, err
@@ -378,6 +387,9 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 	item, err := scanRacerTask(rows)
 	if err != nil {
 		return RacerTaskOut{}, err
+	}
+	if hasSnap && snap.mode == item.Mode {
+		item.applyConcurrency(snap.latest)
 	}
 	s.mu.RLock()
 	if run := s.activeLogs[item.ID]; run != nil && run.mode == item.Mode {

@@ -29,7 +29,8 @@ const activeKeyReferenceSQL = `EXISTS (SELECT 1 FROM recipe_deployments d WHERE 
 const gatewayKeyColumns = `id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
 	COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''), rate_limit_rpm, enabled,
 	COALESCE(last_used_at, ''), created_at, fixed_model, fixed_mode,
-	CASE WHEN fixed_model<>'' THEN ` + activeFixedDeploymentSQL + ` END`
+	CASE WHEN fixed_model<>'' THEN ` + activeFixedDeploymentSQL + ` END,
+	` + activeKeyReferenceSQL
 
 // 管理员读取与更新返回同一套字段，确保所有入口保留固定标识。
 func (s *Service) scanAdminKey(row interface{ Scan(...any) error }, now time.Time) (GatewayKey, error) {
@@ -39,7 +40,8 @@ func (s *Service) scanAdminKey(row interface{ Scan(...any) error }, now time.Tim
 	err := row.Scan(
 		&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON,
 		&allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled,
-		&item.LastUsedAt, &item.CreatedAt, &item.FixedModel, &item.FixedMode, &item.HasActiveDeployments,
+		&item.LastUsedAt, &item.CreatedAt, &item.FixedModel, &item.FixedMode,
+		&item.HasActiveDeployments, &item.ReferencedByActiveDeployment,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GatewayKey{}, ErrKeyNotFound
@@ -297,12 +299,24 @@ func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatc
 			if addsMCP {
 				return fmt.Errorf("%w: 固定密钥仅用于模型调用，不能授权智能体工具", ErrInvalidRequest)
 			}
-		} else if updated.FixedMode != "" && (addsMCP || patch.AllowedModels != nil && !slices.Equal(updated.AllowedModels, parseAllowedModelsJSON(before.allowedJSON))) {
-			// 编辑器保存备注时也会原样带回白名单。只在实际改变授权范围时解除旧密钥的限制。
-			if _, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET fixed_mode='' WHERE id=?`, cleanID); err != nil {
-				return err
+			if patch.Scopes != nil {
+				if err := checkActiveDeploymentRequiredScopes(ctx, tx, updated); err != nil {
+					return err
+				}
 			}
-			updated.FixedMode = ""
+		} else if updated.FixedMode != "" {
+			if patch.Scopes != nil {
+				if err := checkActiveDeploymentRequiredScopes(ctx, tx, updated); err != nil {
+					return err
+				}
+			}
+			if addsMCP || patch.AllowedModels != nil && !slices.Equal(updated.AllowedModels, parseAllowedModelsJSON(before.allowedJSON)) {
+				// 编辑器保存备注时也会原样带回白名单。只在实际改变授权范围时解除旧密钥的限制。
+				if _, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET fixed_mode='' WHERE id=?`, cleanID); err != nil {
+					return err
+				}
+				updated.FixedMode = ""
+			}
 		}
 		item = updated
 		return nil
@@ -311,6 +325,72 @@ func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatc
 		return GatewayKey{}, fmt.Errorf("更新网关密钥失败: %w", err)
 	}
 	return item, nil
+}
+
+// primaryScopeForProtocol 返回部署协议对应的必选主作用域，与模型部署侧 scopesForProtocol[0] 保持一致。
+func primaryScopeForProtocol(protocol string) string {
+	switch protocolToModality(protocol) {
+	case "image":
+		return "images"
+	case "video":
+		return "videos"
+	case "audio":
+		return "audio"
+	default:
+		return "chat"
+	}
+}
+
+// checkActiveDeploymentRequiredScopes 核验固定密钥或已解绑受限密钥修改作用域后仍保留所有关联活跃部署的主作用域，
+// 防止收窄后导致同模型原地重载或扩容报 409 冲突。
+func checkActiveDeploymentRequiredScopes(ctx context.Context, tx *sql.Tx, key GatewayKey) error {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if key.FixedModel != "" {
+		rows, err = tx.QueryContext(
+			ctx,
+			`SELECT DISTINCT gateway_protocol FROM recipe_deployments
+			 WHERE status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+			   AND ((mode = ? AND model_name = ?) OR api_key_id = ?)`,
+			key.FixedMode, key.FixedModel, key.ID,
+		)
+	} else {
+		rows, err = tx.QueryContext(
+			ctx,
+			`SELECT DISTINCT gateway_protocol FROM recipe_deployments
+			 WHERE status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+			   AND api_key_id = ?`,
+			key.ID,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	protocols := make([]string, 0, 2)
+	for rows.Next() {
+		var proto string
+		if scanErr := rows.Scan(&proto); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		protocols = append(protocols, proto)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return rowsErr
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return closeErr
+	}
+	for _, proto := range protocols {
+		required := primaryScopeForProtocol(proto)
+		if !slices.Contains(key.Scopes, required) {
+			return fmt.Errorf("%w: 当前密钥存在活跃部署依赖 %s 权限，不能移除该作用域", ErrInvalidRequest, required)
+		}
+	}
+	return nil
 }
 
 // DeleteKey 永久删除指定密钥。固定密钥可随时停用，无活跃部署后方可单独删除并解除绑定；普通密钥仍被活跃部署引用时同样拒绝删除。
@@ -380,14 +460,14 @@ func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirma
 		if updated.IsExpired && (updated.FixedModel != "" || updated.FixedMode != "") {
 			return fmt.Errorf("%w: 密钥已过期，请先续期再轮换", ErrInvalidRequest)
 		}
-		query := "UPDATE recipe_deployments SET api_key_prefix = ? WHERE api_key_id = ?"
-		if updated.FixedModel != "" {
-			// 固定密钥必须能被下一次部署解密复用。静态加密缺失或回读校验失败时保留原密钥。
+		if updated.FixedModel != "" || updated.FixedMode != "" {
+			// 固定密钥与受限密钥必须能被后续部署及重配解密复用。静态加密缺失或回读校验失败时回滚保留原密钥。
 			if updated.RawKey == "" {
-				return fmt.Errorf("%w: 无法加密保存新的固定密钥，请检查密钥加密配置", ErrInvalidRequest)
+				return fmt.Errorf("%w: 无法加密保存新的固定或受限密钥，请检查密钥加密配置", ErrInvalidRequest)
 			}
-			query += " AND status IN (" + core.ActiveDeploymentStatusSQLIn + ")"
 		}
+		// 统一仅同步活跃部署的密钥前缀，绝不篡改已停服历史部署的前缀快照。
+		query := "UPDATE recipe_deployments SET api_key_prefix = ? WHERE api_key_id = ? AND status IN (" + core.ActiveDeploymentStatusSQLIn + ")"
 		if _, err := tx.ExecContext(ctx, query, keyPrefix, updated.ID); err != nil {
 			return err
 		}
@@ -397,12 +477,7 @@ func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirma
 	if err != nil {
 		return GatewayKeyCreateResult{}, fmt.Errorf("持久化轮换网关密钥失败: %w", err)
 	}
-	// 固定密钥轮换前后沿用同一份限额，与部署侧重签及共享计数器保持一致。
-	if cur.FixedModel == "" {
-		s.rpmMu.Lock()
-		delete(s.rpmWindows, cur.ID)
-		s.rpmMu.Unlock()
-	}
+	// 原地轮换保持同一密钥 ID，统一沿用本分钟限流配额，与共享限流器口径保持一致。
 	cur.RawKey = rawKey
 	return GatewayKeyCreateResult{
 		Key:    cur,
@@ -412,7 +487,15 @@ func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirma
 
 // PurgeDisabledKeys 通过单条原子 DELETE ... RETURNING id 物理清理已停用、且没有活跃部署引用的非固定密钥，精准清理对应限流桶与活跃时间缓存。
 func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
+	deleted, _, err := s.PurgeDisabledKeysDetailed(ctx)
+	return deleted, err
+}
+
+// PurgeDisabledKeysDetailed 在同一写事务内原子清理无活跃部署引用的已停用非固定密钥，
+// 并返回本次因仍被活跃部署（含跨运行模式）引用而跳过保留的已停用非固定密钥数量。
+func (s *Service) PurgeDisabledKeysDetailed(ctx context.Context) (int, int, error) {
 	var deletedIDs []string
+	var skippedActive int
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
@@ -442,14 +525,22 @@ func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
 		if err := rows.Close(); err != nil {
 			return err
 		}
+		var skipped int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM gateway_keys WHERE enabled = 0 AND fixed_model = '' AND `+activeKeyReferenceSQL,
+		).Scan(&skipped); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
 		deletedIDs = ids
+		skippedActive = skipped
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("清理已停用网关密钥失败: %w", err)
+		return 0, 0, fmt.Errorf("清理已停用网关密钥失败: %w", err)
 	}
 	if len(deletedIDs) > 0 {
 		s.rpmMu.Lock()
@@ -463,5 +554,5 @@ func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
 		}
 		s.lastUsedMu.Unlock()
 	}
-	return len(deletedIDs), nil
+	return len(deletedIDs), skippedActive, nil
 }

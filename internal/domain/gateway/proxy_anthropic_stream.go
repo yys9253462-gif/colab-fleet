@@ -21,23 +21,82 @@ import (
 const (
 	maxAnthropicQueuedToolArgBytes = 8 << 20
 	maxZeroParamToolBufferBytes    = 16 << 10
+	maxAnthropicPendingTextBytes   = 1 << 20
+	maxAnthropicPendingTextChunks  = 1024
 )
+
+type anthropicPendingTextChunk struct {
+	kind string
+	body strings.Builder
+}
+
+// anthropicPendingTextQueue 暂存在未闭合工具块期间交错到达的思考/正文文本，防超 1 MiB 或 1024 段内存膨胀。
+type anthropicPendingTextQueue struct {
+	chunks      []*anthropicPendingTextChunk
+	queuedBytes int
+}
+
+func (q *anthropicPendingTextQueue) queue(kind, text string) bool {
+	if text == "" {
+		return true
+	}
+	if q.queuedBytes+len(text) > maxAnthropicPendingTextBytes {
+		return false
+	}
+	if len(q.chunks) == 0 || q.chunks[len(q.chunks)-1].kind != kind {
+		if len(q.chunks) >= maxAnthropicPendingTextChunks {
+			return false
+		}
+		q.chunks = append(q.chunks, &anthropicPendingTextChunk{kind: kind})
+	}
+	q.queuedBytes += len(text)
+	q.chunks[len(q.chunks)-1].body.WriteString(text)
+	return true
+}
+
+func (q *anthropicPendingTextQueue) flush(emitText func(kind, value string)) {
+	for _, p := range q.chunks {
+		emitText(p.kind, p.body.String())
+	}
+	q.chunks = nil
+	q.queuedBytes = 0
+}
+
+// flushAnthropicStreamTail 负责克劳德流尾的标签扫描残余排空、工具块闭合与单活块收尾。
+// 先闭合所有活跃及排队工具块并刷出暂存队列，再直接 emitText 输出扫描器残余并闭合末块：
+// 既保持事件顺序不变、无工具时不拆碎已打开的文本块，又彻底绕开 1 MiB / 1024 段队列上限杜绝高水位静默丢字。
+func flushAnthropicStreamTail(
+	closeToolBlocks func(),
+	closeSingleBlock func(),
+	pending *anthropicPendingTextQueue,
+	emitText func(kind, value string),
+	remThink, remText string,
+) {
+	closeToolBlocks()
+	pending.flush(emitText)
+	emitText("thinking", remThink)
+	emitText("text", remText)
+	closeSingleBlock()
+}
 
 // anthropicStreamToolSlot 追踪流式阶段单个工具调用槽位的完整生命周期，支撑延迟开块、单活块串行闭合、白名单拦截与无参清洗。
 type anthropicStreamToolSlot struct {
-	slotKey    int
-	rawOAIIdx  int
-	hasOAIIdx  bool
-	rawID      string
-	cleanID    string
-	name       string
-	started    bool
-	closed     bool
-	dropped    bool
-	blkIdx     int
-	emittedArg bool
-	pendingArg strings.Builder
-	progress   toolArgumentState
+	slotKey                 int
+	rawOAIIdx               int
+	hasOAIIdx               bool
+	rawID                   string
+	cleanID                 string
+	name                    string
+	started                 bool
+	closed                  bool
+	dropped                 bool
+	droppedForWhitelist     bool
+	sealed                  bool
+	strictZeroParamOverflow bool
+	blkIdx                  int
+	emittedArg              bool
+	pendingArg              strings.Builder
+	progress                toolArgumentState
 }
 
 func extractAnthropicStreamToolIndex(tcm map[string]any) (int, bool) {
@@ -193,10 +252,11 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	toolSlots := make([]*anthropicStreamToolSlot, 0)
 	oaiIdxToSlot := make(map[int]*anthropicStreamToolSlot)
 	rawIDToSlot := make(map[string]*anthropicStreamToolSlot)
-	closedToolIDs := make(map[string]struct{})
+	closedToolIDs := make(map[string]*anthropicStreamToolSlot)
 	usedCleanIDs := make(map[string]struct{})
 	var activeToolSlot *anthropicStreamToolSlot
 	var lastToolSlot *anthropicStreamToolSlot
+	var droppedWhitelistSlots []*anthropicStreamToolSlot
 	nextSlotKey := 0
 	queuedToolArgBytes := 0
 	emittedToolUse := false
@@ -214,12 +274,35 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		return allowed
 	}
 
+	isCompleteAllowedToolName := func(name string) bool {
+		return name != "" && len(meta.allowedToolNames) > 0 && isToolNameAllowed(name)
+	}
+
+	hasAllowedToolNamePrefix := func(prefix string) bool {
+		if prefix == "" || len(meta.allowedToolNames) == 0 {
+			return false
+		}
+		for allowed := range meta.allowedToolNames {
+			if strings.HasPrefix(allowed, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
 	isZeroParamTool := func(name string) bool {
 		if len(meta.zeroParamTools) == 0 {
 			return false
 		}
 		_, ok := meta.zeroParamTools[name]
 		return ok
+	}
+
+	isStrictZeroParamTool := func(name string) bool {
+		if !isZeroParamTool(name) || meta.toolSchemas == nil {
+			return false
+		}
+		return schemaForbidsAdditionalProperties(meta.toolSchemas[name])
 	}
 
 	discardToolSlot := func(slot *anthropicStreamToolSlot) {
@@ -233,11 +316,24 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			slot.pendingArg.Reset()
 		}
 		if slot.rawID != "" {
-			closedToolIDs[slot.rawID] = struct{}{}
+			closedToolIDs[slot.rawID] = slot
 		}
 		if activeToolSlot == slot {
 			activeToolSlot = nil
 		}
+	}
+
+	// discardWhitelistToolSlot 在白名单过滤提前丢弃槽位时留存追踪句柄，
+	// 以便继续观察其后续参数分片并在流尾遇 length 截断时准确决定是否置 hasTruncatedToolUse。
+	discardWhitelistToolSlot := func(slot *anthropicStreamToolSlot) {
+		if slot == nil || slot.closed {
+			return
+		}
+		if !meta.forbidAllTools && !(meta.disableParallel && emittedToolUse && !slot.started) {
+			slot.droppedForWhitelist = true
+			droppedWhitelistSlots = append(droppedWhitelistSlots, slot)
+		}
+		discardToolSlot(slot)
 	}
 
 	closeSingleBlock := func() {
@@ -274,7 +370,11 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			return
 		}
 		if !isToolNameAllowed(slot.name) || (meta.disableParallel && emittedToolUse) {
-			discardToolSlot(slot)
+			if !isToolNameAllowed(slot.name) && !(meta.disableParallel && emittedToolUse) {
+				discardWhitelistToolSlot(slot)
+			} else {
+				discardToolSlot(slot)
+			}
 			return
 		}
 		closeSingleBlock()
@@ -317,7 +417,17 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			return
 		}
 		if slot.name == "" || !isToolNameAllowed(slot.name) || (meta.disableParallel && emittedToolUse && !slot.started) {
-			discardToolSlot(slot)
+			if truncatedByLength && !meta.forbidAllTools && !(meta.disableParallel && emittedToolUse && !slot.started) {
+				// length 截断时，后续工具在函数名阶段（空名或未完整闭合/空参的半截名）被截断必须置截断标记保留 stop_reason="max_tokens"。
+				if slot.name == "" || (!slot.progress.complete() && !isToolNameAllowed(slot.name)) {
+					hasTruncatedToolUse = true
+				}
+			}
+			if !meta.forbidAllTools && !(meta.disableParallel && emittedToolUse && !slot.started) && (slot.name == "" || !isToolNameAllowed(slot.name)) {
+				discardWhitelistToolSlot(slot)
+			} else {
+				discardToolSlot(slot)
+			}
 			return
 		}
 		slotComplete := slot.progress.complete()
@@ -334,11 +444,14 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 					queuedToolArgBytes = max(0, queuedToolArgBytes-len(rawArgs))
 					slot.pendingArg.Reset()
 				}
-				var schema map[string]any
-				if meta.toolSchemas != nil {
-					schema = meta.toolSchemas[slot.name]
+				cleanJSON := "{}"
+				if !slot.strictZeroParamOverflow {
+					var schema map[string]any
+					if meta.toolSchemas != nil {
+						schema = meta.toolSchemas[slot.name]
+					}
+					cleanJSON = cleanZeroParamStreamArgs(slot.name, rawArgs, schema)
 				}
-				cleanJSON := cleanZeroParamStreamArgs(slot.name, rawArgs, schema)
 				startToolSlot(slot)
 				if !slot.started {
 					return
@@ -371,7 +484,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": slot.blkIdx})
 		slot.closed = true
 		if slot.rawID != "" {
-			closedToolIDs[slot.rawID] = struct{}{}
+			closedToolIDs[slot.rawID] = slot
 		}
 		if activeToolSlot == slot {
 			activeToolSlot = nil
@@ -391,18 +504,35 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		return firstUnclosedToolSlot() != nil
 	}
 
-	allOpenToolsComplete := func() bool {
+	allOpenToolsReadyForText := func() bool {
 		seen := false
 		for _, sl := range toolSlots {
 			if sl.closed {
 				continue
 			}
 			seen = true
+			if sl.sealed {
+				continue
+			}
+			if sl.name != "" && !sl.started && isZeroParamTool(sl.name) && !sl.progress.hasContent {
+				continue
+			}
 			if sl.name == "" || !sl.progress.complete() {
 				return false
 			}
 		}
 		return seen
+	}
+
+	prunePendingInvalidToolSlots := func(exclude *anthropicStreamToolSlot) {
+		for _, sl := range toolSlots {
+			if sl == exclude || sl.closed || sl.started {
+				continue
+			}
+			if sl.name != "" && !isToolNameAllowed(sl.name) {
+				discardWhitelistToolSlot(sl)
+			}
+		}
 	}
 
 	closeToolBlocksWithLength := func(truncatedByLength bool) {
@@ -412,6 +542,14 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		for _, sl := range toolSlots {
 			if !sl.closed {
 				finishToolSlot(sl, truncatedByLength)
+			}
+		}
+		if truncatedByLength {
+			for _, sl := range droppedWhitelistSlots {
+				if !sl.progress.complete() {
+					hasTruncatedToolUse = true
+					break
+				}
 			}
 		}
 		toolSlots = toolSlots[:0]
@@ -454,35 +592,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": openSingleIdx, "delta": map[string]any{"type": kind + "_delta", kind: value}})
 	}
 
-	type pendingText struct {
-		kind string
-		body strings.Builder
-	}
-	var pending []*pendingText
-	queuedBytes := 0
-	queueText := func(kind, text string) bool {
-		if text == "" {
-			return true
-		}
-		queuedBytes += len(text)
-		if queuedBytes > 1<<20 {
-			return false
-		}
-		if len(pending) == 0 || pending[len(pending)-1].kind != kind {
-			if len(pending) >= 1024 {
-				return false
-			}
-			pending = append(pending, &pendingText{kind: kind})
-		}
-		pending[len(pending)-1].body.WriteString(text)
-		return true
-	}
+	var pendingQueue anthropicPendingTextQueue
+	queueText := pendingQueue.queue
 	flushPending := func() {
-		for _, p := range pending {
-			emitText(p.kind, p.body.String())
-		}
-		pending = nil
-		queuedBytes = 0
+		pendingQueue.flush(emitText)
 	}
 
 	handleToolDelta := func(tcm map[string]any) bool {
@@ -498,48 +611,102 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		if tcID == "" && trimmedName == "" && argChunk == "" {
 			return true
 		}
-		// 已闭合的工具编号若被上游在尾帧重发空参数头信息，直接忽略，杜绝生成同编号幽灵重复块。
+		// 已闭合的工具编号若被上游在尾帧重发同槽空参数头信息，直接忽略，杜绝生成同编号幽灵重复块；
+		// 若携带了不同原始索引或不同函数名则属于重复静态编号的新工具，放行拆新槽。
+		rawIdx, hasIdx := extractAnthropicStreamToolIndex(tcm)
 		if tcID != "" {
-			if _, alreadyClosed := closedToolIDs[tcID]; alreadyClosed && argChunk == "" {
-				return true
+			if closedSlot := closedToolIDs[tcID]; closedSlot != nil && argChunk == "" {
+				sameIdx := !hasIdx || !closedSlot.hasOAIIdx || closedSlot.rawOAIIdx == rawIdx
+				sameName := trimmedName == "" || closedSlot.name == "" || trimmedName == closedSlot.name
+				if sameIdx && sameName {
+					return true
+				}
 			}
 		}
 
-		rawIdx, hasIdx := extractAnthropicStreamToolIndex(tcm)
+		conflictsWithExisting := func(existing *anthropicStreamToolSlot, checkIdx bool) bool {
+			if existing == nil {
+				return false
+			}
+			if checkIdx && hasIdx && existing.hasOAIIdx && existing.rawOAIIdx != rawIdx {
+				return true
+			}
+			canConcat := !existing.started && !existing.closed && !existing.dropped &&
+				existing.name != "" && trimmedName != "" && trimmedName != existing.name &&
+				!existing.progress.hasContent &&
+				(tcID == "" || existing.rawID == "" || tcID == existing.rawID) &&
+				len(meta.allowedToolNames) > 0 && !isCompleteAllowedToolName(existing.name) &&
+				hasAllowedToolNamePrefix(strings.TrimSpace(existing.name+tcName))
+			if trimmedName != "" && existing.name != "" && trimmedName != existing.name && !canConcat {
+				return true
+			}
+			if existing.progress.complete() && strings.TrimSpace(argChunk) != "" {
+				return true
+			}
+			return false
+		}
+
 		var slot *anthropicStreamToolSlot
 		if tcID != "" {
 			if existing := rawIDToSlot[tcID]; existing != nil {
-				if existing.dropped {
-					return true
-				}
-				if !existing.closed {
-					slot = existing
-				}
-			}
-		}
-		if slot == nil && hasIdx {
-			if existing := oaiIdxToSlot[rawIdx]; existing != nil {
-				// 识别常见开源后端「新工具复用 index: 0 但换新 id、无 id 换新 name 或无 id 同名续调带新参数」，自动拆新槽位。
-				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
-				reusedByNewName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName != existing.name && (existing.progress.complete() || existing.dropped)
-				reusedBySameName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName == existing.name && existing.progress.complete() && strings.TrimSpace(argChunk) != ""
-				if !reusedByNewID && !reusedByNewName && !reusedBySameName {
+				if !conflictsWithExisting(existing, true) {
 					if existing.dropped {
+						if existing.droppedForWhitelist && argChunk != "" {
+							existing.progress.add(argChunk)
+						}
 						return true
 					}
 					if !existing.closed {
 						slot = existing
 					}
+				} else if !hasIdx && !existing.closed && !existing.dropped {
+					existing.sealed = true
+				}
+			}
+		}
+		if slot == nil && hasIdx {
+			if existing := oaiIdxToSlot[rawIdx]; existing != nil {
+				// 识别常见开源后端「新工具复用 index: 0 但换新 id、无 id/重复静态 id 换新 name 或旧参闭合后带新参」，自动拆新槽位。
+				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
+				if !reusedByNewID && !conflictsWithExisting(existing, false) {
+					if existing.dropped {
+						if existing.droppedForWhitelist && argChunk != "" {
+							existing.progress.add(argChunk)
+						}
+						return true
+					}
+					if !existing.closed {
+						slot = existing
+					}
+				} else if !existing.closed && !existing.dropped && (existing.rawID == "" || existing.rawID == tcID) {
+					// 同索引被新工具覆写，旧槽不再接收后续分片，标记封口以立即闭合补 "{}" 并释放单活块队列。
+					existing.sealed = true
 				}
 			}
 		}
 		if slot == nil && !hasIdx && tcID == "" {
 			if lastToolSlot != nil {
-				if lastToolSlot.dropped {
-					return true
-				}
-				if !lastToolSlot.closed {
-					slot = lastToolSlot
+				canConcatFragment := !lastToolSlot.started && !lastToolSlot.closed && !lastToolSlot.dropped &&
+					lastToolSlot.name != "" && trimmedName != "" && trimmedName != lastToolSlot.name &&
+					!lastToolSlot.progress.hasContent &&
+					len(meta.allowedToolNames) > 0 && !isCompleteAllowedToolName(lastToolSlot.name) &&
+					hasAllowedToolNamePrefix(strings.TrimSpace(lastToolSlot.name+tcName))
+				belongsToLast := trimmedName == "" ||
+					lastToolSlot.name == "" ||
+					(trimmedName == lastToolSlot.name && (!lastToolSlot.progress.complete() || strings.TrimSpace(argChunk) == "")) ||
+					canConcatFragment
+				if belongsToLast {
+					if lastToolSlot.dropped {
+						if lastToolSlot.droppedForWhitelist && argChunk != "" {
+							lastToolSlot.progress.add(argChunk)
+						}
+						return true
+					}
+					if !lastToolSlot.closed {
+						slot = lastToolSlot
+					}
+				} else if !lastToolSlot.closed && !lastToolSlot.dropped && lastToolSlot.rawID == "" {
+					lastToolSlot.sealed = true
 				}
 			} else if trimmedName == "" {
 				// 缺少槽位归属且无函数名的孤立残片直接忽略，避免开出空名工具块。
@@ -562,21 +729,37 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 
 		if tcID != "" && slot.rawID == "" {
 			slot.rawID = tcID
-			rawIDToSlot[tcID] = slot
+			if prev := rawIDToSlot[tcID]; prev == nil || prev.closed || prev.dropped || prev.sealed || !hasIdx || (prev.hasOAIIdx && prev.rawOAIIdx == rawIdx) {
+				rawIDToSlot[tcID] = slot
+			}
 		}
 		if trimmedName != "" && !slot.started {
 			if slot.name == "" {
 				slot.name = trimmedName
-			} else if trimmedName != slot.name && tcID == "" && argChunk == "" {
-				// 兼容极少数流式解析器把函数名拆成多帧透出，同时忽略重复重发的完整函数名。
-				slot.name += tcName
+			} else if trimmedName != slot.name && !slot.progress.hasContent &&
+				(tcID == "" || slot.rawID == "" || tcID == slot.rawID) &&
+				len(meta.allowedToolNames) > 0 && !isCompleteAllowedToolName(slot.name) &&
+				hasAllowedToolNamePrefix(strings.TrimSpace(slot.name+tcName)) {
+				// 兼容流式解析器把函数名拆成多帧透出（含尾片同帧带参或重复同编号），同时禁止向已完整命中白名单的旧名或非前缀异名误拼接。
+				slot.name = strings.TrimSpace(slot.name + tcName)
 			}
 		}
 		lastToolSlot = slot
 
-		// 切到非队首槽位前，若队首为已收齐参数的零参工具，立刻清洗并闭合队首，
-		// 既在禁用并行时及时置真 emittedToolUse 拦截后续槽位，又在允许并行时释放单活块推进后续大工具直推。
-		if head := firstUnclosedToolSlot(); head != nil && head != slot && head.name != "" && isZeroParamTool(head.name) && head.progress.complete() {
+		// 切换到其他槽位时，清理此前遗留的未开块白名单外头帧（含半截前缀）防后续卡队。
+		prunePendingInvalidToolSlots(slot)
+
+		// 切到非队首槽位前，若队首已封口或为已收齐参数的零参工具，立刻闭合队首释放单活块队列。
+		for {
+			head := firstUnclosedToolSlot()
+			if head == nil || head == slot {
+				break
+			}
+			canCloseHead := (head.sealed && (activeToolSlot == nil || activeToolSlot == head)) ||
+				(head.name != "" && isZeroParamTool(head.name) && head.progress.complete() && (activeToolSlot == nil || activeToolSlot == head))
+			if !canCloseHead {
+				break
+			}
 			finishToolSlot(head, false)
 			if slot.dropped {
 				return true
@@ -589,10 +772,16 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			return true
 		}
 
-		// 函数名已稳定且收到参数分片时，立刻校验工具白名单；未声明的幽灵/截断工具静默丢弃且不阻塞后续内容。
-		if slot.name != "" && !slot.started && argChunk != "" && !isToolNameAllowed(slot.name) {
-			discardToolSlot(slot)
-			return true
+		// 函数名已定型（收到参数分片，或非任何白名单工具的前缀）时立刻校验白名单；未声明的幽灵/截断工具静默丢弃不阻塞后续文本，
+		// 但留存白名单丢弃句柄并持续追踪参数闭合度，以便流尾遇 length 截断时保留 max_tokens。
+		if slot.name != "" && !slot.started && !isToolNameAllowed(slot.name) {
+			if argChunk != "" || !hasAllowedToolNamePrefix(slot.name) {
+				if argChunk != "" {
+					slot.progress.add(argChunk)
+				}
+				discardWhitelistToolSlot(slot)
+				return true
+			}
 		}
 
 		if argChunk != "" {
@@ -604,15 +793,29 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			finishToolSlot(activeToolSlot, false)
 		}
 
-		// 仅当当前无其他活跃块、队首未闭合槽位已定名且收到非空白参数（且超出零参 16KiB 延迟清洗缓冲或非零参工具）时立即开块直推。
+		// 判断未开块零参槽是否必须锁定清洗（显式禁止额外属性或已见含跨帧边界的 DSML 内部标记），超 16KiB 时严禁突破缓冲锁直推未清洗内容。
+		shouldLockZeroParam := func(sl *anthropicStreamToolSlot, incoming string) bool {
+			if sl == nil || sl.started || !isZeroParamTool(sl.name) {
+				return false
+			}
+			return sl.strictZeroParamOverflow ||
+				isStrictZeroParamTool(sl.name) ||
+				containsDSMLAcrossBoundary(sl.pendingArg.String(), incoming)
+		}
+
+		// 仅当当前无其他活跃块、队首未闭合槽位已定名且收到非空白参数（且非锁定的零参工具、且超出 16KiB 延迟清洗缓冲或非零参工具）时立即开块直推。
 		if activeToolSlot == nil {
 			head := firstUnclosedToolSlot()
 			if head != nil && head.name != "" && head.progress.hasContent {
+				incomingForHead := ""
 				headNextBytes := head.pendingArg.Len()
 				if head == slot {
+					incomingForHead = argChunk
 					headNextBytes += len(argChunk)
 				}
-				headHoldZeroParam := !head.started && isZeroParamTool(head.name) && headNextBytes <= maxZeroParamToolBufferBytes
+				headInDSMLGrace := headNextBytes <= maxZeroParamToolBufferBytes+maxZeroParamDSMLGraceBytes &&
+					hasTrailingDSMLPrefix(head.pendingArg.String(), incomingForHead)
+				headHoldZeroParam := !head.started && isZeroParamTool(head.name) && (headNextBytes <= maxZeroParamToolBufferBytes || headInDSMLGrace || shouldLockZeroParam(head, incomingForHead))
 				if !headHoldZeroParam {
 					startToolSlot(head)
 				}
@@ -623,6 +826,12 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		if argChunk != "" && (slot.started || slot.progress.hasContent) {
 			if slot == activeToolSlot {
 				emitToolArgDelta(slot, argChunk)
+			} else if shouldLockZeroParam(slot, argChunk) && (slot.strictZeroParamOverflow || slot.pendingArg.Len()+len(argChunk) > maxZeroParamToolBufferBytes) {
+				slot.strictZeroParamOverflow = true
+				if slot.pendingArg.Len() > 0 {
+					queuedToolArgBytes = max(0, queuedToolArgBytes-slot.pendingArg.Len())
+					slot.pendingArg.Reset()
+				}
 			} else {
 				queuedToolArgBytes += len(argChunk)
 				if queuedToolArgBytes > maxAnthropicQueuedToolArgBytes {
@@ -640,8 +849,70 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	streamErrMsg := ""
 	streamErrCode := ""
 	sawChoices := false
+	sawNativeToolCalls := false
+	allowFallbackTagParse := !meta.forbidAllTools && len(meta.allowedToolNames) > 0
+	thinkingFallbackDisabled := false
+	var thinkingTagScanner streamToolCallTagScanner
+	var contentTagScanner streamToolCallTagScanner
+	var thinkingHeldRaw strings.Builder
+	var thinkingDeferredBlankContent strings.Builder
 	var timings nativeTimings
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
+
+	buildFallbackToolCalls := func(calls []parsedFallbackCall) []any {
+		out := make([]any, 0, len(calls))
+		for _, fc := range calls {
+			// 与非流式对齐：先将兜底参数严格规范为非空 JSON 对象，再按模式解包字符串化字段并清洗零参工具，
+			// 杜绝数组或标量参数破坏 Anthropic 协议契约或令 toolArgumentState.invalid 永久阻塞单活块队列。
+			inputObj := normalizeAnthropicToolInputObject(fc.args)
+			var schema map[string]any
+			if meta.toolSchemas != nil {
+				schema = meta.toolSchemas[fc.name]
+			}
+			if schema != nil {
+				if unwrapped, mod := unwrapStringifiedSchemaFieldsChanged(inputObj, schema); mod && unwrapped != nil {
+					inputObj = unwrapped
+				}
+			}
+			if isZeroParamTool(fc.name) {
+				inputObj = sanitizeZeroParamToolInput(fc.name, inputObj, schema)
+			}
+			argsStr := "{}"
+			if encoded, encErr := marshalJSONNoEscape(inputObj); encErr == nil && len(encoded) > 0 && string(encoded) != "null" {
+				argsStr = string(encoded)
+			}
+			out = append(out, map[string]any{
+				"id": newToolCallID(),
+				"function": map[string]any{
+					"name":      fc.name,
+					"arguments": argsStr,
+				},
+			})
+		}
+		return out
+	}
+
+	// discardThinkingFallback 在收到原生工具调用或非空白正文后立即作废思考阶段暂存的候选调用，
+	// 并按原序将暂存思考原文与纯空白正文放回当前帧，杜绝思考草稿误触发或顶掉原生调用。
+	discardThinkingFallback := func(rDelta, cDelta string) (string, string) {
+		thinkingFallbackDisabled = true
+		var thinkPrefix strings.Builder
+		if thinkingHeldRaw.Len() > 0 {
+			thinkPrefix.WriteString(thinkingHeldRaw.String())
+			thinkingHeldRaw.Reset()
+		}
+		if remThink := thinkingTagScanner.drain(); remThink != "" {
+			thinkPrefix.WriteString(remThink)
+		}
+		if thinkPrefix.Len() > 0 {
+			rDelta = thinkPrefix.String() + rDelta
+		}
+		if thinkingDeferredBlankContent.Len() > 0 {
+			cDelta = thinkingDeferredBlankContent.String() + cDelta
+			thinkingDeferredBlankContent.Reset()
+		}
+		return rDelta, cDelta
+	}
 
 	for !writeFailed {
 		line, readErr := readStreamLine(reader)
@@ -705,21 +976,6 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 							rDelta, _ = delta["reasoning"].(string)
 						}
 						cDelta := extractAnthropicTextFromOpenAI(delta["content"])
-						if hasOpenTools() && (rDelta != "" || cDelta != "") && allOpenToolsComplete() {
-							closeToolBlocks()
-							flushPending()
-						}
-						if hasOpenTools() && (rDelta != "" || cDelta != "") {
-							// 同一工具的参数 JSON 可能跨帧夹杂文本，先暂存待工具闭合后按序刷出。
-							if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
-								localLimit = true
-								streamStatus, streamErrMsg = http.StatusBadGateway, "工具交错文本超出限制"
-								break
-							}
-						} else {
-							emitText("thinking", rDelta)
-							emitText("text", cDelta)
-						}
 
 						var tcList []any
 						if rawTCs, ok := delta["tool_calls"].([]any); ok && len(rawTCs) > 0 {
@@ -727,6 +983,83 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 						} else if legacyFn, ok := delta["function_call"].(map[string]any); ok && len(legacyFn) > 0 {
 							tcList = []any{map[string]any{"index": 0, "function": legacyFn}}
 						}
+
+						var fallbackCalls []parsedFallbackCall
+						if len(tcList) > 0 {
+							sawNativeToolCalls = true
+							rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
+							if remText := contentTagScanner.drain(); remText != "" {
+								cDelta = remText + cDelta
+							}
+						} else if allowFallbackTagParse && !sawNativeToolCalls {
+							if strings.TrimSpace(cDelta) != "" {
+								// 一旦出现任何非空白正文增量，立即作废思考候选调用并原样输出思考，与非流式语义严格对齐。
+								rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
+							}
+							if rDelta != "" && !thinkingFallbackDisabled {
+								if thinkingHeldRaw.Len() > 0 {
+									thinkingHeldRaw.WriteString(rDelta)
+									rDelta = ""
+									if thinkingHeldRaw.Len() > maxStreamToolTagBufferBytes {
+										// 超出单标签安全缓冲上限时按普通思考原样释放，防止超长思考草稿造成内存膨胀。
+										rDelta = thinkingHeldRaw.String()
+										thinkingHeldRaw.Reset()
+									}
+								} else {
+									emitThink, heldRaw, matched := thinkingTagScanner.feedCaptureFirstCall(rDelta, meta.allowedToolNames, meta.toolSchemas)
+									rDelta = emitThink
+									if matched {
+										thinkingHeldRaw.WriteString(heldRaw)
+									}
+								}
+							}
+							thinkingHasBuffered := thinkingHeldRaw.Len() > 0 || thinkingTagScanner.inTag || thinkingTagScanner.tagBuf.Len() > 0
+							if cDelta != "" {
+								if strings.TrimSpace(cDelta) == "" && !thinkingFallbackDisabled && thinkingHasBuffered {
+									if thinkingDeferredBlankContent.Len()+len(cDelta) <= 1<<20 {
+										thinkingDeferredBlankContent.WriteString(cDelta)
+										cDelta = ""
+									} else {
+										rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
+									}
+								}
+							} else if !thinkingHasBuffered && thinkingDeferredBlankContent.Len() > 0 {
+								cDelta = thinkingDeferredBlankContent.String()
+								thinkingDeferredBlankContent.Reset()
+							}
+							if cDelta != "" {
+								emitContent, cCalls, _ := contentTagScanner.feed(cDelta, meta.allowedToolNames, meta.toolSchemas)
+								cDelta = emitContent
+								if len(cCalls) > 0 {
+									fallbackCalls = append(fallbackCalls, cCalls...)
+								}
+							}
+						}
+
+						if hasOpenTools() && (rDelta != "" || cDelta != "") {
+							// 收到非空思考或正文增量前，先丢弃白名单外的零参/半截头帧，再闭合已完成或零字节无参工具块释放实时流式刷出。
+							prunePendingInvalidToolSlots(nil)
+							if hasOpenTools() && allOpenToolsReadyForText() {
+								closeToolBlocks()
+								flushPending()
+							}
+						}
+						if hasOpenTools() && (rDelta != "" || cDelta != "") {
+							// 同一工具的参数 JSON 可能跨帧夹杂文本，先暂存待工具闭合后按序刷出；超限时返回 422 且不计入熔断。
+							if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
+								localLimit = true
+								streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "工具交错文本超出限制", "tool_arguments_too_large"
+								break
+							}
+						} else {
+							emitText("thinking", rDelta)
+							emitText("text", cDelta)
+						}
+
+						if len(tcList) == 0 && len(fallbackCalls) > 0 {
+							tcList = buildFallbackToolCalls(fallbackCalls)
+						}
+
 						if len(tcList) > 0 {
 							argLimitExceeded := false
 							for _, tcItem := range tcList {
@@ -741,7 +1074,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 							}
 							if argLimitExceeded {
 								localLimit = true
-								streamStatus, streamErrMsg = http.StatusBadGateway, "并发工具调用暂存参数超出限制"
+								streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "并发工具调用暂存参数超出限制", "tool_arguments_too_large"
 								break
 							}
 						}
@@ -756,6 +1089,37 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 				streamStatus, streamErrMsg = http.StatusBadGateway, "上游流式响应在结束标记之前中断"
 			}
 			break
+		}
+	}
+
+	if !writeFailed && r.Context().Err() == nil && streamStatus == http.StatusOK && (thinkingHeldRaw.Len() > 0 || thinkingDeferredBlankContent.Len() > 0) {
+		rawHeld := thinkingHeldRaw.String() + thinkingTagScanner.drain()
+		thinkingHeldRaw.Reset()
+		blankContent := thinkingDeferredBlankContent.String()
+		thinkingDeferredBlankContent.Reset()
+		if rawHeld != "" && !thinkingFallbackDisabled && !sawNativeToolCalls && !emittedToolUse && !hasOpenTools() {
+			remThink, rCalls := extractToolCallTagsFromText(rawHeld, meta.allowedToolNames, meta.toolSchemas)
+			if len(rCalls) > 0 {
+				emitText("thinking", remThink)
+				emitText("text", blankContent)
+				for _, tcItem := range buildFallbackToolCalls(rCalls) {
+					tcm, ok := tcItem.(map[string]any)
+					if !ok {
+						continue
+					}
+					if !handleToolDelta(tcm) {
+						localLimit = true
+						streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "并发工具调用暂存参数超出限制", "tool_arguments_too_large"
+						break
+					}
+				}
+			} else {
+				emitText("thinking", rawHeld)
+				emitText("text", blankContent)
+			}
+		} else {
+			emitText("thinking", rawHeld)
+			emitText("text", blankContent)
 		}
 	}
 
@@ -776,10 +1140,15 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		})
 	} else {
 		isLengthTruncated := strings.EqualFold(rawFinishReason, "length")
-		// 先闭合所有活跃及排队中的工具块，再刷出暂存文本并闭合末块，确保严格单活块生命周期。
-		closeOpenBlockWithLength(isLengthTruncated)
-		flushPending()
-		closeSingleBlock()
+		// 流尾收口：闭合所有活跃及排队工具块，按序刷出暂存文本与未闭合标签扫描残余，最后闭合末块。
+		flushAnthropicStreamTail(
+			func() { closeToolBlocksWithLength(isLengthTruncated) },
+			closeSingleBlock,
+			&pendingQueue,
+			emitText,
+			thinkingTagScanner.drain(),
+			contentTagScanner.drain(),
+		)
 		if !hasResolvedComp {
 			compTok = (accRunes + 2) / 3
 		}
@@ -794,7 +1163,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			"usage": map[string]any{"input_tokens": promptTok, "output_tokens": compTok},
 		})
 		emit("message_stop", map[string]any{"type": "message_stop"})
-		if writeFailed || r.Context().Err() != nil {
+		if writeFailed {
 			streamStatus, streamErrMsg = 499, "客户端在 Anthropic 流式输出途中断开连接"
 		}
 	}

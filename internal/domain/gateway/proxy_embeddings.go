@@ -35,6 +35,10 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "缺少必填字段 input", "invalid_request_error", "missing_input")
 		return
 	}
+	if err := validateEmbeddingInput(payload["input"]); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", "invalid_input")
+		return
+	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-embeddings", started) {
 		return
 	}
@@ -58,12 +62,12 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		target := targets[0]
 		inputs, tokenCounts := extractEmbeddingInputEntries(payload["input"])
-		promptTok := 0
-		dataItems := make([]map[string]any, 0, max(1, len(inputs)))
 		if len(inputs) == 0 {
-			inputs = []string{""}
-			tokenCounts = []int{1}
+			writeOpenAIError(w, http.StatusBadRequest, "字段 input 必须为字符串、非空字符串数组或非空非负整数词元数组", "invalid_request_error", "invalid_input")
+			return
 		}
+		promptTok := 0
+		dataItems := make([]map[string]any, 0, len(inputs))
 		for idx, txt := range inputs {
 			tok := 0
 			if idx < len(tokenCounts) && tokenCounts[idx] > 0 {
@@ -231,6 +235,80 @@ func extractEmbeddingInputEntries(raw any) (texts []string, tokenCounts []int) {
 	}
 }
 
+const maxSafeEmbeddingTokenID = 9007199254740991 // IEEE-754 双精度浮点数最大精确整数（2^53 - 1）
+
+// validateEmbeddingInput 严格校验 OpenAI /v1/embeddings 合法 input 形态：
+// 仅允许单段字符串、非空字符串数组、非空非负安全整数一维或二维词元数组，其余一律拒绝为 400 invalid_input。
+func validateEmbeddingInput(raw any) error {
+	const errMsg = "字段 input 必须为字符串、非空字符串数组或非空非负安全整数词元数组"
+	switch v := raw.(type) {
+	case string:
+		return nil
+	case []string:
+		if len(v) == 0 {
+			return errors.New("字段 input 数组不能为空")
+		}
+		return nil
+	case []int:
+		if len(v) == 0 {
+			return errors.New("字段 input 词元数组不能为空")
+		}
+		for _, n := range v {
+			if n < 0 || int64(n) > maxSafeEmbeddingTokenID {
+				return errors.New(errMsg)
+			}
+		}
+		return nil
+	case [][]int:
+		if len(v) == 0 {
+			return errors.New("字段 input 词元二维数组不能为空")
+		}
+		for _, row := range v {
+			if len(row) == 0 {
+				return errors.New("字段 input 词元二维数组不能包含空子数组")
+			}
+			for _, n := range row {
+				if n < 0 || int64(n) > maxSafeEmbeddingTokenID {
+					return errors.New(errMsg)
+				}
+			}
+		}
+		return nil
+	case []any:
+		if len(v) == 0 {
+			return errors.New("字段 input 数组不能为空")
+		}
+		// 1) 一维非负安全整数词元数组
+		if _, ok := parseIntTokenSlice(v); ok {
+			return nil
+		}
+		// 2) 非空字符串数组（全部元素必须为 string）
+		allStrings := true
+		for _, item := range v {
+			if _, ok := item.(string); !ok {
+				allStrings = false
+				break
+			}
+		}
+		if allStrings {
+			return nil
+		}
+		// 3) 二维非负安全整数词元数组（全部元素必须为非空合法词元子数组）
+		for _, item := range v {
+			sub, ok := item.([]any)
+			if !ok {
+				return errors.New(errMsg)
+			}
+			if _, ok := parseIntTokenSlice(sub); !ok {
+				return errors.New(errMsg)
+			}
+		}
+		return nil
+	default:
+		return errors.New(errMsg)
+	}
+}
+
 func parseIntTokenSlice(items []any) ([]string, bool) {
 	if len(items) == 0 {
 		return nil, false
@@ -239,17 +317,17 @@ func parseIntTokenSlice(items []any) ([]string, bool) {
 	for _, item := range items {
 		switch n := item.(type) {
 		case float64:
-			if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < 0 {
+			if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < 0 || n > maxSafeEmbeddingTokenID {
 				return nil, false
 			}
 			parts = append(parts, strconv.FormatInt(int64(n), 10))
 		case int:
-			if n < 0 {
+			if n < 0 || int64(n) > maxSafeEmbeddingTokenID {
 				return nil, false
 			}
 			parts = append(parts, strconv.Itoa(n))
 		case int64:
-			if n < 0 {
+			if n < 0 || n > maxSafeEmbeddingTokenID {
 				return nil, false
 			}
 			parts = append(parts, strconv.FormatInt(n, 10))

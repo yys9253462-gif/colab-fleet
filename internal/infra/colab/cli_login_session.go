@@ -71,16 +71,32 @@ func (o *lockedCLIOutput) String() string {
 	return o.buf.String()
 }
 
-// ExtractOfficialCLIAuthURL 从官方命令行输出中提取并白名单校验谷歌官方开放授权链接。
+// ExtractOfficialCLIAuthURL 从完整的官方命令行输出中提取并白名单校验谷歌官方开放授权链接。
 func ExtractOfficialCLIAuthURL(raw string) (string, bool) {
-	matches := officialCLIAuthURLRe.FindAllString(raw, -1)
-	for _, candidate := range matches {
-		cleaned := strings.TrimRight(candidate, ".,;:!?)】）」》")
+	return extractCompleteOfficialCLIAuthURL(raw, true)
+}
+
+// extractCompleteOfficialCLIAuthURL 仅在授权链接后已出现空白/引号等结束边界（或子进程已退出）时提取并校验链接，
+// 防止管道分块写入在链接尚未完整送达时提前截断关键授权参数。
+func extractCompleteOfficialCLIAuthURL(raw string, exited bool) (string, bool) {
+	locs := officialCLIAuthURLRe.FindAllStringIndex(raw, -1)
+	for _, loc := range locs {
+		if !exited && loc[1] >= len(raw) {
+			continue
+		}
+		cleaned := strings.TrimRight(raw[loc[0]:loc[1]], ".,;:!?)】）」》")
 		if validated, ok := ValidateOfficialCLIAuthURL(cleaned); ok {
 			return validated, true
 		}
 	}
 	return "", false
+}
+
+func findOfficialCLIAuthURL(stderr, stdout *lockedCLIOutput, exited bool) (string, bool) {
+	if link, ok := extractCompleteOfficialCLIAuthURL(stderr.String(), exited); ok {
+		return link, true
+	}
+	return extractCompleteOfficialCLIAuthURL(stdout.String(), exited)
 }
 
 // ValidateOfficialCLIAuthURL 严格校验链接是否为谷歌官方授权页地址，防止非受信任外链注入。
@@ -185,6 +201,7 @@ type CLILoginSession struct {
 	mu        sync.Mutex
 	submitted bool
 	closed    bool
+	closeDone chan struct{}
 }
 
 // StartWebLogin 在隔离环境中以无终端管道方式启动官方命令行登录，捕获官方谷歌授权链接并保持进程存活等待提交授权码。
@@ -209,26 +226,26 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 		return nil, fmt.Errorf("建立官方命令行输入管道失败: %w", err)
 	}
 	session := &CLILoginSession{
-		cmd:      cmd.Cmd,
-		cancel:   cancel,
-		stdin:    stdinPipe,
-		unlock:   unlock,
-		waitDone: make(chan struct{}),
+		cmd:       cmd.Cmd,
+		cancel:    cancel,
+		stdin:     stdinPipe,
+		unlock:    unlock,
+		waitDone:  make(chan struct{}),
+		closeDone: make(chan struct{}),
 	}
 
 	urlCh := make(chan string, 1)
 	var urlOnce sync.Once
-	scanOutput := func() {
-		combined := session.stderr.String() + "\n" + session.stdout.String()
-		if link, ok := ExtractOfficialCLIAuthURL(combined); ok {
+	scanOutput := func(exited bool) {
+		if link, ok := findOfficialCLIAuthURL(&session.stderr, &session.stdout, exited); ok {
 			urlOnce.Do(func() {
 				urlCh <- link
 			})
 		}
 	}
 
-	session.stdout.afterWrite = scanOutput
-	session.stderr.afterWrite = scanOutput
+	session.stdout.afterWrite = func() { scanOutput(false) }
+	session.stderr.afterWrite = func() { scanOutput(false) }
 	cmd.Stdout, cmd.Stderr = &session.stdout, &session.stderr
 	if err := cmd.Start(); err != nil {
 		_ = stdinPipe.Close()
@@ -245,6 +262,7 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 			err = nil
 		}
 		session.waitErr = err
+		scanOutput(true)
 		close(session.waitDone)
 	}()
 
@@ -439,11 +457,20 @@ func mapCLILoginCodeError(diag string) error {
 	}
 }
 
-// Close 幂等终止托管的官方命令行子进程并释放环境操作锁。
+// Close 幂等终止托管的官方命令行子进程并释放环境操作锁；
+// 并发进入的调用方均阻塞等待首次 Close 完成子进程回收与操作锁释放后再返回。
 func (s *CLILoginSession) Close() error {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
+	if s.closeDone == nil {
+		s.closeDone = make(chan struct{})
+	}
+	done := s.closeDone
 	if s.closed {
 		s.mu.Unlock()
+		<-done
 		return nil
 	}
 	s.closed = true
@@ -453,6 +480,8 @@ func (s *CLILoginSession) Close() error {
 	unlock := s.unlock
 	s.unlock = nil
 	s.mu.Unlock()
+
+	defer close(done)
 
 	if stdin != nil {
 		_ = stdin.Close()

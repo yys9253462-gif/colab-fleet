@@ -149,14 +149,88 @@ __NEXUS_PY_OWNER_CHK__
   return 0
 }
 
-if [ ! -x "$NEXUS_ENV_ROOT/bin/python" ]; then
-  if [ "$NEXUS_MM_ENV_PROFILE" = "chatterbox" ]; then
-    python3 -m venv "$NEXUS_ENV_ROOT" || echo "[星穹多模态] 警告：创建独立虚拟环境失败，将按兼容性检查继续" >&2
+_nexus_venv_ready() {
+  [ -d "$NEXUS_ENV_ROOT" ] && [ ! -L "$NEXUS_ENV_ROOT" ] && [ -O "$NEXUS_ENV_ROOT" ] \
+    && [ -x "$NEXUS_ENV_ROOT/bin/python" ] && [ -f "$NEXUS_ENV_ROOT/pyvenv.cfg" ] || return 1
+  if [ -f "$NEXUS_ENV_ROOT/.nexus_venv_ready" ] && [ ! -L "$NEXUS_ENV_ROOT/.nexus_venv_ready" ]; then
+    return 0
+  fi
+  NEXUS_USE_ISOLATED_VENV=1 _nexus_verify_mm_py "$NEXUS_ENV_ROOT/bin/python" || return 1
+  if "$NEXUS_ENV_ROOT/bin/python" -m pip --version >/dev/null 2>&1; then
+    : > "$NEXUS_ENV_ROOT/.nexus_venv_ready" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+_nexus_clean_broken_venv() {
+  if [ -d "$NEXUS_ENV_ROOT" ] && [ ! -L "$NEXUS_ENV_ROOT" ] && [ -O "$NEXUS_ENV_ROOT" ]; then
+    rm -rf -- "$NEXUS_ENV_ROOT" 2>/dev/null || true
+  fi
+}
+
+NEXUS_ENV_LOCK="${_NEXUS_ENV_BASE}/.${NEXUS_MM_ENV_PROFILE}.lock"
+_NEXUS_LOCK_MODE=""
+_nexus_env_lock_acquire() {
+  if [ -L "$NEXUS_ENV_LOCK" ] || { [ -e "$NEXUS_ENV_LOCK" ] && { [ ! -f "$NEXUS_ENV_LOCK" ] || [ ! -O "$NEXUS_ENV_LOCK" ]; }; }; then
+    echo "[安全拦截] 多模态环境锁文件非法（符号链接、非常规文件或属主异常）：$NEXUS_ENV_LOCK" >&2
+    exit 1
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import os,stat,sys;fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600);st=os.fstat(fd);os.close(fd);uid=os.getuid() if hasattr(os,"getuid") else None;sys.exit(0 if stat.S_ISREG(st.st_mode) and (uid is None or st.st_uid==uid) else 1)' "$NEXUS_ENV_LOCK" || { echo "[安全拦截] 多模态环境锁文件防软链与属主校验失败：$NEXUS_ENV_LOCK" >&2; exit 1; }
+    fi
+    exec 9>>"$NEXUS_ENV_LOCK"
+    flock -x 9
+    _NEXUS_LOCK_MODE="flock"
+  elif command -v python3 >/dev/null 2>&1; then
+    _nexus_lock_ok=""
+    coproc _NEXUS_LOCK_CO { python3 -c 'import fcntl,os,stat,sys;fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600);st=os.fstat(fd);uid=os.getuid() if hasattr(os,"getuid") else None;assert stat.S_ISREG(st.st_mode) and (uid is None or st.st_uid==uid);fcntl.flock(fd,fcntl.LOCK_EX);print("OK",flush=True);sys.stdin.read()' "$NEXUS_ENV_LOCK"; }
+    _NEXUS_LOCK_MODE="py"
+    [ -n "${_NEXUS_LOCK_CO[0]:-}" ] && IFS= read -r _nexus_lock_ok <&"${_NEXUS_LOCK_CO[0]}" || true
+    _nexus_lock_ok="${_nexus_lock_ok%$'\r'}"
+    if [ "${_nexus_lock_ok:-}" != "OK" ]; then
+      _nexus_env_lock_release
+      echo "[安全拦截] 无法获取多模态环境排他锁，已中止避免并发破坏虚拟环境：$NEXUS_ENV_LOCK" >&2
+      exit 1
+    fi
   else
-    python3 -m venv --system-site-packages "$NEXUS_ENV_ROOT" || echo "[星穹多模态] 警告：创建隔离虚拟环境失败，将按兼容性检查继续" >&2
+    echo "[安全拦截] 缺少 flock 与 python3，无法获取多模态环境排他锁：$NEXUS_ENV_LOCK" >&2
+    exit 1
+  fi
+}
+_nexus_env_lock_release() {
+  if [ "$_NEXUS_LOCK_MODE" = "flock" ]; then
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+  elif [ "$_NEXUS_LOCK_MODE" = "py" ]; then
+    [ -n "${_NEXUS_LOCK_CO[1]:-}" ] && eval "exec ${_NEXUS_LOCK_CO[1]}>&-" 2>/dev/null || true
+    [ -n "${_NEXUS_LOCK_CO[0]:-}" ] && eval "exec ${_NEXUS_LOCK_CO[0]}<&-" 2>/dev/null || true
+    [ -n "${_NEXUS_LOCK_CO_PID:-}" ] && wait "${_NEXUS_LOCK_CO_PID}" 2>/dev/null || true
+    unset _NEXUS_LOCK_CO _NEXUS_LOCK_CO_PID 2>/dev/null || true
+  fi
+  _NEXUS_LOCK_MODE=""
+}
+
+_nexus_env_lock_acquire
+if ! _nexus_venv_ready; then
+  if [ -e "$NEXUS_ENV_ROOT" ]; then
+    echo "[星穹多模态] 检测到残缺虚拟环境目录，正在清理重建：$NEXUS_ENV_ROOT" >&2
+    _nexus_clean_broken_venv
+  fi
+  _nexus_venv_rc=0
+  if [ "$NEXUS_MM_ENV_PROFILE" = "chatterbox" ]; then
+    python3 -m venv "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
+  else
+    python3 -m venv --system-site-packages "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
+  fi
+  if [ "$_nexus_venv_rc" -ne 0 ] || [ ! -x "$NEXUS_ENV_ROOT/bin/python" ] || ! NEXUS_USE_ISOLATED_VENV=1 _nexus_verify_mm_py "$NEXUS_ENV_ROOT/bin/python" || ! "$NEXUS_ENV_ROOT/bin/python" -m pip --version >/dev/null 2>&1; then
+    echo "[星穹多模态] 警告：创建隔离虚拟环境未完成（退出码=${_nexus_venv_rc}），已清理残缺目录并回退宿主机环境" >&2
+    _nexus_clean_broken_venv
+  else
+    : > "$NEXUS_ENV_ROOT/.nexus_venv_ready" 2>/dev/null || true
   fi
 fi
-if [ -x "$NEXUS_ENV_ROOT/bin/python" ]; then
+if _nexus_venv_ready; then
   NEXUS_MM_PY="$NEXUS_ENV_ROOT/bin/python"
   NEXUS_USE_ISOLATED_VENV="1"
   _nexus_verify_mm_py "$NEXUS_MM_PY" || { echo "[安全拦截] 隔离虚拟环境解释器或父目录属主/权限异常，已拒绝执行" >&2; exit 1; }
@@ -294,8 +368,10 @@ fi
 if ! "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >/dev/null 2>&1; then
   echo "[星穹多模态] 错误：核心依赖导入失败（需要 {{VERIFY_IMPORTS}}）" >&2
   "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >&2
+  _nexus_env_lock_release
   exit 1
 fi
+_nexus_env_lock_release
 
 export NEXUS_MM_PATH_FILE="${NEXUS_RUN_DIR}/nexus_mm_path_${NEXUS_MM_PORT}.txt"
 rm -f "$NEXUS_MM_PATH_FILE"
@@ -309,9 +385,8 @@ if [ -z "$NEXUS_MM_LOCAL_DIR" ] || [ ! -d "$NEXUS_MM_LOCAL_DIR" ]; then
 fi
 
 # 阶段 B.5：前沿 Diffusers 模块化管线专属组件自检（含 MiniMaxMusic3ConditionEncoder）
-if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ] || [ "$NEXUS_MM_ENV_PROFILE" = "diffusers" ]; then
-  NEXUS_DF_RC=0
-  "$NEXUS_MM_PY" - <<'__NEXUS_DIFFUSERS_PREFLIGHT__' || NEXUS_DF_RC=$?
+_nexus_diffusers_preflight() {
+  "$NEXUS_MM_PY" - <<'__NEXUS_DIFFUSERS_PREFLIGHT__'
 import json, os, sys
 from pathlib import Path
 hint = (os.environ.get("NEXUS_MM_PIPELINE_KIND") or "").strip().lower()
@@ -348,13 +423,23 @@ elif cls_name and not hasattr(diffusers, cls_name):
     sys.exit(15)
 sys.exit(0)
 __NEXUS_DIFFUSERS_PREFLIGHT__
+}
+if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ] || [ "$NEXUS_MM_ENV_PROFILE" = "diffusers" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "modular_minimax_music3" ]; then
+  NEXUS_DF_RC=0
+  _nexus_diffusers_preflight || NEXUS_DF_RC=$?
   if [ "$NEXUS_DF_RC" -eq 15 ]; then
-    echo "[星穹多模态] 正在隔离环境按需安装已固定修订版的官方 diffusers（--no-deps 保护 torch）..."
-    if command -v uv >/dev/null 2>&1; then
-      uv pip install --python "$NEXUS_MM_PY" --no-deps -U "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || true
-    else
-      "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || true
+    _nexus_env_lock_acquire
+    NEXUS_DF_RC=0
+    _nexus_diffusers_preflight || NEXUS_DF_RC=$?
+    if [ "$NEXUS_DF_RC" -eq 15 ]; then
+      echo "[星穹多模态] 正在隔离环境按需安装已固定修订版的官方 diffusers（--no-deps 保护 torch）..."
+      if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "$NEXUS_MM_PY" --no-deps -U "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || true
+      else
+        "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || true
+      fi
     fi
+    _nexus_env_lock_release
   fi
 fi
 

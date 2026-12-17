@@ -252,8 +252,8 @@ func TestS53ShutdownTimeoutKeepsSucceededWinner(t *testing.T) {
 	}
 }
 
-// S53 P1-15：重启补查查不清时，告警须符合显卡池未定位提示契约（单个 account_id 与非空 endpoint），
-// 并写入任务日志的 review_alert。
+// S53 P1-15（经 S54 P1-49 校准）：重启补查查不清且无真实云端端点时，严禁把中文占位标签写进 endpoint，
+// 必须留空 endpoint、显式标记 endpoint_is_label=true 并写 claim_label，同时写入任务日志 review_alert。
 func TestS53RestartWarnMatchesUnlocatedContract(t *testing.T) {
 	a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}, read: func(ReviewRequest) (ReviewSnapshot, error) {
 		return ReviewSnapshot{}, errors.New("清单读取失败")
@@ -278,14 +278,16 @@ func TestS53RestartWarnMatchesUnlocatedContract(t *testing.T) {
 		_ = json.Unmarshal([]byte(raw), &m)
 		acc, _ := m["account_id"].(string)
 		ep, _ := m["endpoint"].(string)
-		if acc == "acc-r1" && ep != "" && m["mode"] == "live" {
+		isLabel, _ := m["endpoint_is_label"].(bool)
+		label, _ := m["claim_label"].(string)
+		if acc == "acc-r1" && ep == "" && isLabel && label != "" && m["mode"] == "live" {
 			ok = true
 		} else {
-			t.Errorf("告警元数据不符合显卡池未定位提示契约：%s", raw)
+			t.Errorf("告警元数据不符合 S54 P1-49 未定位提示契约：%s", raw)
 		}
 	}
 	if !ok {
-		t.Error("缺少可被显卡池读取的未定位告警")
+		t.Error("缺少符合结构化契约的未定位告警")
 	}
 	var logs string
 	_ = e.store.SQL.QueryRow("SELECT logs_json FROM racer_tasks WHERE id='crashed'").Scan(&logs)

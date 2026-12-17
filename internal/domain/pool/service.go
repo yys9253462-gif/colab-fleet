@@ -731,6 +731,79 @@ func (s *Service) UnlockNodeByHolder(ctx context.Context, id, expectedHolder str
 	return s.unlockNodeAtomic(ctx, id, expectedHolder, "admin")
 }
 
+// UnlockNodeByHolderInMode 仅供已知节点原运行模式与明确锁持有者的补偿回滚调用（例如领卡后复核期间全局运行模式并发切换）：
+//   - nodeMode 与 expectedHolder 均必须非空，否则返回 ErrNodeStateConflict；
+//   - 按指定原模式与精确持有者执行原子 CAS 解锁（WHERE id=? AND mode=? AND TRIM(COALESCE(lock_holder,”))=?），
+//     不受全局 runtime_mode 并发切换阻断，同时不放宽外部 UnlockNodeByHolder 的跨模式拦截契约；
+//   - 节点不存在返回 ErrNodeNotFound；模式或持有者失配返回 ErrNodeStateConflict；已无锁则幂等返回 nil。
+func (s *Service) UnlockNodeByHolderInMode(ctx context.Context, id, nodeMode, expectedHolder string) error {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return ErrNodeNotFound
+	}
+	wantMode := strings.TrimSpace(nodeMode)
+	if wantMode == "" {
+		return fmt.Errorf("%w: 按原模式补偿解锁必须指定节点所属运行模式", ErrNodeStateConflict)
+	}
+	wantHolder := strings.TrimSpace(expectedHolder)
+	if wantHolder == "" {
+		return fmt.Errorf("%w: 按原模式补偿解锁必须指定锁持有者", ErrNodeStateConflict)
+	}
+	nowISO := s.nowISO()
+	return db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		nodeQuery := `SELECT name, mode, COALESCE(lock_holder, '') FROM pool_nodes WHERE id = ?`
+		if s.store.Dialect == db.DialectPostgres {
+			nodeQuery += ` FOR UPDATE`
+		}
+		var nodeName, dbMode, rawHolder string
+		if err := tx.QueryRowContext(ctx, nodeQuery, cleanID).Scan(&nodeName, &dbMode, &rawHolder); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNodeNotFound
+			}
+			return err
+		}
+		if dbMode != wantMode {
+			return fmt.Errorf("%w: 节点属于 %s 模式，与指定补偿模式（%s）不一致，已拒绝解锁", ErrNodeStateConflict, dbMode, wantMode)
+		}
+		curHolder := strings.TrimSpace(rawHolder)
+		if curHolder == "" {
+			return nil
+		}
+		if curHolder != wantHolder {
+			return fmt.Errorf("%w: 节点当前由「%s」独占，与传入的持有者「%s」不一致，已拒绝误解锁", ErrNodeStateConflict, curHolder, wantHolder)
+		}
+
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE pool_nodes SET lock_holder = NULL, locked_at = NULL, updated_at = ?
+			 WHERE id = ? AND mode = ? AND TRIM(COALESCE(lock_holder, '')) = ?`,
+			nowISO, cleanID, wantMode, wantHolder,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		if affected == 0 {
+			return fmt.Errorf("%w: 独占锁持有状态已变更，请刷新后重试", ErrNodeStateConflict)
+		}
+		if err := writeAuditInTx(ctx, tx, "admin", "pool.node_unlocked", cleanID, "ok",
+			fmt.Sprintf("释放算力节点「%s」独占锁（原持有者：%s，模式：%s）", nodeName, curHolder, wantMode),
+			map[string]any{"previous_holder": curHolder, "mode": wantMode}, nowISO); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
 // UnlockNode 仅释放指定节点的独占锁，绝不停止云端实例或下线已部署的模型服务。
 func (s *Service) UnlockNode(ctx context.Context, nodeID, actor string) (NodeOut, error) {
 	if _, err := s.unlockNodeAtomic(ctx, nodeID, "", actor); err != nil {
@@ -1141,34 +1214,34 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		}
 	}
 	nowISO := s.nowISO()
+	nodeAccountID := strings.TrimSpace(derefStr(node.AccountID))
 	if err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
-		var deleted sql.Result
-		if force {
-			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) {
-				if err := lockSettlementAccount(ctx, tx, s.store.Dialect, strings.TrimSpace(derefStr(node.AccountID))); err != nil {
-					return err
-				}
+		if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && nodeAccountID != "" {
+			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, nodeAccountID); err != nil {
+				return err
 			}
-			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?`, node.ID, activeMode)
+		}
+		var delStoppedAt, delEp string
+		var delVerified bool
+		var delErr error
+		if force {
+			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?
+				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped`,
+				node.ID, activeMode).Scan(&delStoppedAt, &delEp, &delVerified)
 		} else {
-			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?
+			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?
 				AND (lock_holder IS NULL OR TRIM(lock_holder) = '')
 				AND NOT EXISTS (SELECT 1 FROM training_jobs WHERE node_id = pool_nodes.id AND status IN ('preparing', 'training', 'saving') AND finished_at = '')
-				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID, activeMode)
+				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))
+				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped`,
+				node.ID, activeMode).Scan(&delStoppedAt, &delEp, &delVerified)
 		}
-		if err != nil {
-			return err
-		}
-		count, err := deleted.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if count == 0 {
+		if errors.Is(delErr, sql.ErrNoRows) {
 			if force {
 				return ErrNodeNotFound
 			}
@@ -1178,13 +1251,21 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			}
 			return fmt.Errorf("%w: 节点当前仍被占用或云端节点尚未完成释放复核，无法移除记录", ErrNodeStateConflict)
 		}
+		if delErr != nil {
+			return delErr
+		}
+		if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && nodeAccountID != "" {
+			if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, nodeAccountID); err != nil {
+				return err
+			}
+		}
 		if force {
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, node.ID, "节点本地记录已被强制移除", nowISO); err != nil {
 				return err
 			}
 			// 仅实机模式重算共享账号表的实时燃烧率，防止演练模式强制移除云卡覆写实机燃烧率（P0-01 双重保险）。
-			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && node.AccountID != nil && strings.TrimSpace(*node.AccountID) != "" {
-				if err := RecalculateAccountBurnRateInTx(ctx, tx, strings.TrimSpace(*node.AccountID), node.Mode, nowISO); err != nil {
+			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && nodeAccountID != "" {
+				if err := RecalculateAccountBurnRateInTx(ctx, tx, nodeAccountID, node.Mode, nowISO); err != nil {
 					return err
 				}
 			}
@@ -1192,15 +1273,39 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 				"force":            true,
 				"source_type":      node.SourceType,
 				"status":           node.Status,
-				"verified_stopped": node.VerifiedStopped,
+				"verified_stopped": delVerified,
 				"account_missing":  node.AccountMissing,
+				"mode":             node.Mode,
+			}
+			if nodeAccountID != "" {
+				meta["account_id"] = nodeAccountID
+			}
+			if delEp != "" {
+				meta["colab_endpoint"] = delEp
+			}
+			if delVerified && strings.TrimSpace(delStoppedAt) != "" {
+				meta["stopped_at"] = strings.TrimSpace(delStoppedAt)
 			}
 			if err := writeAuditInTx(ctx, tx, actor, "pool.node_deleted", node.ID, "ok",
 				fmt.Sprintf("强制移除本地算力节点记录「%s」（来源：%s，未向云端发送停卡请求）", node.Name, node.SourceType), meta, nowISO); err != nil {
 				return err
 			}
 		} else {
-			if err := recordNodeRemovalInTx(ctx, tx, actor, node.ID, node.Name, node.SourceType, nowISO); err != nil {
+			var meta map[string]any
+			if node.SourceType == "colab" {
+				meta = map[string]any{
+					"mode":             node.Mode,
+					"verified_stopped": delVerified,
+					"stopped_at":       strings.TrimSpace(delStoppedAt),
+				}
+				if nodeAccountID != "" {
+					meta["account_id"] = nodeAccountID
+				}
+				if delEp != "" {
+					meta["colab_endpoint"] = delEp
+				}
+			}
+			if err := recordNodeRemovalWithMetaInTx(ctx, tx, actor, node.ID, node.Name, node.SourceType, meta, nowISO); err != nil {
 				return err
 			}
 		}
@@ -1216,12 +1321,12 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 	return nil
 }
 
-func recordNodeRemovalInTx(ctx context.Context, tx *sql.Tx, actor, nodeID, name, sourceType, nowISO string) error {
+func recordNodeRemovalWithMetaInTx(ctx context.Context, tx *sql.Tx, actor, nodeID, name, sourceType string, meta map[string]any, nowISO string) error {
 	if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, nodeID, "节点已被移除", nowISO); err != nil {
 		return err
 	}
 	return writeAuditInTx(ctx, tx, actor, "pool.node_deleted", nodeID, "ok",
-		fmt.Sprintf("删除算力节点记录「%s」（来源：%s）", name, sourceType), nil, nowISO)
+		fmt.Sprintf("删除算力节点记录「%s」（来源：%s）", name, sourceType), meta, nowISO)
 }
 
 // ClearStoppedNodes 批量清除当前运行模式下已确认停止（verified_stopped=1）的云端记录（涵盖 CPU/TPU/新型号显卡）。
@@ -1243,22 +1348,71 @@ func (s *Service) clearStoppedNodesInMode(ctx context.Context, mode string, node
 			return err
 		}
 		defer tx.Rollback()
-		const eligible = "id = ? AND mode = ? AND source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1"
+		const staticScope = "id = ? AND mode = ? AND source_type = 'colab'"
+		const eligible = staticScope + " AND status = 'stopped' AND verified_stopped = 1"
+		// PostgreSQL 实机模式下严格遵循先 accounts 后 pool_nodes 锁序：预读仅按静态标识过滤，
+		// 避免 READ COMMITTED 下并发停机提交后触发先删 pool_nodes 再更新未预锁 accounts 的逆序加锁；
+		// SQLite 写事务已由全局单写锁串行化且 lockSettlementAccount 直接返回 nil，跳过该 N 次冗余点查。
+		if s.store.Dialect == db.DialectPostgres && mode == string(core.ModeLive) && len(ids) > 0 {
+			var lockAccounts []string
+			for _, id := range ids {
+				var accID string
+				if qErr := tx.QueryRowContext(ctx, "SELECT COALESCE(account_id,'') FROM pool_nodes WHERE "+staticScope, id, mode).Scan(&accID); qErr == nil {
+					if accID = strings.TrimSpace(accID); accID != "" {
+						lockAccounts = append(lockAccounts, accID)
+					}
+				} else if !errors.Is(qErr, sql.ErrNoRows) {
+					return qErr
+				}
+			}
+			slices.Sort(lockAccounts)
+			lockAccounts = slices.Compact(lockAccounts)
+			for _, accID := range lockAccounts {
+				if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accID); err != nil {
+					return err
+				}
+			}
+		}
 		removed := 0
+		var affectedAccounts []string
 		for _, id := range ids {
-			var name string
-			err := tx.QueryRowContext(ctx, "DELETE FROM pool_nodes WHERE "+eligible+" RETURNING name", id, mode).Scan(&name)
+			var name, accID, ep, stoppedAt string
+			err := tx.QueryRowContext(ctx, "DELETE FROM pool_nodes WHERE "+eligible+
+				" RETURNING name, COALESCE(account_id,''), TRIM(COALESCE(colab_endpoint,'')), COALESCE(NULLIF(stopped_at,''), updated_at)",
+				id, mode).Scan(&name, &accID, &ep, &stoppedAt)
 			if err == sql.ErrNoRows {
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			if err := recordNodeRemovalInTx(ctx, tx, actor, id, name, "colab", nowISO); err != nil {
+			accID = strings.TrimSpace(accID)
+			meta := map[string]any{
+				"mode":             mode,
+				"verified_stopped": true,
+				"stopped_at":       strings.TrimSpace(stoppedAt),
+			}
+			if accID != "" {
+				meta["account_id"] = accID
+				if mode == string(core.ModeLive) {
+					affectedAccounts = append(affectedAccounts, accID)
+				}
+			}
+			if ep != "" {
+				meta["colab_endpoint"] = ep
+			}
+			if err := recordNodeRemovalWithMetaInTx(ctx, tx, actor, id, name, "colab", meta, nowISO); err != nil {
 				return err
 			}
 			removed++
 			retired = append(retired, id)
+		}
+		slices.Sort(affectedAccounts)
+		affectedAccounts = slices.Compact(affectedAccounts)
+		for _, accID := range affectedAccounts {
+			if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, accID); err != nil {
+				return err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return err

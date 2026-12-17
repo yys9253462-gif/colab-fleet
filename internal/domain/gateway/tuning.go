@@ -492,8 +492,37 @@ func parseResolutionWH(res string) (int, int, bool) {
 	return w, h, true
 }
 
+// disabledReasoningEffortForModel 按模型家族返回关闭思考时安全的 reasoning_effort 取值。
+// gpt-oss 系列严格限定为 low/medium/high，传 none/off 会触发模板渲染崩溃；其余模型采用标准 none。
+func disabledReasoningEffortForModel(model string) string {
+	if strings.Contains(strings.ToLower(strings.TrimSpace(model)), "gpt-oss") {
+		return "low"
+	}
+	return "none"
+}
+
+// normalizeChatThinkingEffortForModel 在最终确定上游目标模型名后矫正关闭思考的 reasoning_effort，
+// 防止客户端通过别名/短名传入 thinking.disabled 后落到 gpt-oss 部署时携带不兼容的 none。
+func normalizeChatThinkingEffortForModel(payload map[string]any) {
+	ctk, ok := payload["chat_template_kwargs"].(map[string]any)
+	if !ok || ctk == nil {
+		return
+	}
+	enabled, hasEnabled := ctk["enable_thinking"].(bool)
+	if !hasEnabled || enabled {
+		return
+	}
+	effort, _ := ctk["reasoning_effort"].(string)
+	if strings.EqualFold(strings.TrimSpace(effort), "none") {
+		if safe := disabledReasoningEffortForModel(asString(payload["model"])); safe != "none" {
+			ctk["reasoning_effort"] = safe
+		}
+	}
+}
+
 // ApplyTuningToChatPayload 将对话运行期热调配置注入 OpenAI 载荷（全中性态零干预，严禁强塞 max_tokens/temperature）。
 func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
+	normalizeChatThinkingEffortForModel(payload)
 	if isNeutralTuning(tuning) {
 		return
 	}
@@ -538,13 +567,7 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 		effort := "high"
 		enabled := true
 		if tm == "off" {
-			// gpt-oss 系列严格限定 reasoning_effort 为 low/medium/high，传 off 会触发模板渲染崩溃；其余模型采用标准 none。
-			modelLower := strings.ToLower(strings.TrimSpace(asString(payload["model"])))
-			if strings.Contains(modelLower, "gpt-oss") {
-				effort = "low"
-			} else {
-				effort = "none"
-			}
+			effort = disabledReasoningEffortForModel(asString(payload["model"]))
 			enabled = false
 		}
 		if ov || ctk["reasoning_effort"] == nil {

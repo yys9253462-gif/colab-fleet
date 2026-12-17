@@ -8,10 +8,7 @@ import (
 
 // 训练音色：缺权重返回 409 lora_missing；同一音色不重复加载；不带 lora_id 时关闭 LoRA；非 VoxCPM 拒绝。
 func TestR19VoxCPMLoraHotSwap(t *testing.T) {
-	py, err := exec.LookPath("python")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	py := requirePythonForTest(t)
 	check := `
 import ast, re, sys, tempfile, os
 from pathlib import Path

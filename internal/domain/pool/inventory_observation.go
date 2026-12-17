@@ -139,3 +139,15 @@ func RecordInventoryCheck(ctx context.Context, store *db.Store, publisher bus.Ev
 type inventoryScanner interface {
 	ScanRemoteInventory(context.Context, string) ([]RemoteAssignment, *colab.CCUInfo, error)
 }
+
+// isCompleteRemoteInventory 判断远端扫描在有可用官方用量背书时是否构成完整清单：
+// 要求无空白或重复端点、无未定位计费冲突，且官方报告实例数与可见端点数严格相等。
+func isCompleteRemoteInventory(remotes []RemoteAssignment, visible map[string]bool, info *colab.CCUInfo) bool {
+	if info == nil || info.BalanceUnavailable {
+		return false
+	}
+	if len(visible) != len(remotes) {
+		return false
+	}
+	return colab.UnlocatedBilling(info, len(visible)) == nil && info.AssignmentsCount == len(visible)
+}

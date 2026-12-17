@@ -28,6 +28,8 @@ interface Draft {
   commandStyle: "service" | "path";
   // 托管布局命令含服务用户与路径，需原样保存；通用命令可按编号重建。
   terminal_command?: string;
+  // 定向重新授权时绑定目标账号编号，与新建账号草稿严格隔离。
+  reauthorize_account_id?: string;
 }
 
 const props = defineProps<{ open: boolean; autoResume: boolean; reauthorizeAccount?: AccountOut | null }>();
@@ -163,7 +165,12 @@ function reportCompletion(id: string, status: string, message?: string): void {
   ]);
   ui.notify(
     status === "registered" ? "success" : "info",
-    safeMsg || (status === "registered" ? "原生命令行授权账号已添加" : "该谷歌账号已在账号池中")
+    safeMsg ||
+      (status === "registered"
+        ? props.reauthorizeAccount
+          ? "原生命令行账号已原地重新授权"
+          : "原生命令行授权账号已添加"
+        : "该谷歌账号已在账号池中")
   );
   emit("completed");
   emit("update:open", false);
@@ -201,9 +208,10 @@ function restore(): void {
   showTerminalFallback.value = false;
   window.clearTimeout(expiryTimer);
 
+  const currentTargetId = props.reauthorizeAccount?.id?.trim() ?? "";
   if (props.reauthorizeAccount) {
     alias.value = props.reauthorizeAccount.alias;
-    return;
+    if (!currentTargetId) return;
   }
   const stored = safeLocal.getItem(draftKey);
   if (!stored) return;
@@ -221,7 +229,10 @@ function restore(): void {
     clearEnvironment();
     return;
   }
-  alias.value = draft.alias;
+  // 严格按目标账号归属匹配草稿：归属不同时忽略且不清除，避免污染新建弹窗或丢失其他账号重授权进度。
+  const draftTargetId = typeof draft.reauthorize_account_id === "string" ? draft.reauthorize_account_id.trim() : "";
+  if (draftTargetId !== currentTargetId) return;
+  alias.value = props.reauthorizeAccount ? props.reauthorizeAccount.alias : draft.alias;
   if (Date.parse(draft.expires_at) <= Date.now()) {
     clearEnvironment();
     setMessage("上次的授权环境已过期，请重新获取官方授权链接。");
@@ -273,12 +284,52 @@ function closeForLoginChange(): void {
 }
 
 function syncPending(event: StorageEvent): void {
-  if (!props.open || props.reauthorizeAccount || busy.value || restarting.value) return;
+  if (!props.open || busy.value || restarting.value) return;
   if (event.key !== draftKey && event.key !== null) return;
   try {
     if (event.storageArea !== window.localStorage) return;
   } catch { return; }
   safeLocal.invalidateMemoryKey(draftKey);
+
+  const currentTargetId = props.reauthorizeAccount?.id?.trim() ?? "";
+  if (props.reauthorizeAccount && !currentTargetId) return;
+
+  const stored = safeLocal.getItem(draftKey);
+  if (stored) {
+    // 跨标签写入草稿前先校验归属与会话标记：仅归属一致时同步覆盖，绝不清空本页正在进行的异归属授权状态。
+    try {
+      const incoming = JSON.parse(stored) as Partial<Draft> | null;
+      if (!incoming || typeof incoming !== "object" || incoming.login !== currentLoginMarker()) return;
+      const draftTargetId = typeof incoming.reauthorize_account_id === "string"
+        ? incoming.reauthorize_account_id.trim()
+        : "";
+      if (draftTargetId !== currentTargetId) return;
+    } catch {
+      return;
+    }
+    restore();
+    return;
+  }
+
+  // 跨标签清空草稿时，核验被清草稿的归属与环境编号：他号/他目标草稿被清时不得误清本页活跃环境与输入。
+  if (event.oldValue) {
+    try {
+      const previous = JSON.parse(event.oldValue) as Partial<Draft> | null;
+      if (previous && typeof previous === "object") {
+        const oldTargetId = typeof previous.reauthorize_account_id === "string"
+          ? previous.reauthorize_account_id.trim()
+          : "";
+        if (oldTargetId !== currentTargetId) return;
+        if (environment.value && previous.environment_id && previous.environment_id !== environment.value.environment_id) {
+          return;
+        }
+      }
+    } catch {
+      if (environment.value) return;
+    }
+  } else if (!environment.value) {
+    return;
+  }
   restore();
 }
 
@@ -401,7 +452,10 @@ async function submit(): Promise<void> {
     if (!pending) {
       const started = await apiFetch<Environment>(endpoint, {
         method: "POST",
-        body: { alias: cleanAlias },
+        body: {
+          alias: cleanAlias,
+          ...(props.reauthorizeAccount?.id ? { reauthorize_account_id: props.reauthorizeAccount.id } : {})
+        },
         signal: controller.signal
       });
       if (controller.signal.aborted || currentLoginMarker() !== login) return;
@@ -417,7 +471,8 @@ async function submit(): Promise<void> {
         environment_id: started.environment_id,
         expires_at: started.expires_at,
         commandStyle,
-        ...(commandStyle === "service" ? { terminal_command: started.terminal_command } : {})
+        ...(commandStyle === "service" ? { terminal_command: started.terminal_command } : {}),
+        ...(props.reauthorizeAccount?.id ? { reauthorize_account_id: props.reauthorizeAccount.id } : {})
       };
       safeLocal.setItem(draftKey, JSON.stringify(draft));
       setEnvironment(started);
@@ -573,7 +628,7 @@ onBeforeUnmount(() => {
               重新授权原生命令行账号「{{ maskAccountAlias(reauthorizeAccount.alias, ui.privacyMask) }}」（{{ maskEmail(reauthorizeAccount.email, ui.privacyMask) }}）
             </p>
             <p class="leading-relaxed opacity-90">
-              请在下方获取新官方授权链接；若提示该谷歌邮箱已在账号池中，请先确认名下无活跃显卡后删除旧条目再完成重新绑定，或在服务器终端刷新对应命令行登录态。
+              请在下方获取新官方授权链接，使用同一谷歌邮箱完成登录后即可原地刷新命令行凭据，保留现有余额、账本与在线显卡；若登录了不同邮箱，系统会拦截并提示重新创建环境。
             </p>
           </div>
         </div>
@@ -614,7 +669,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap items-center gap-2">
               <span class="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-nexus-text">
                 <UserRound class="h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
-                正在绑定：{{ alias ? maskAccountAlias(alias, ui.privacyMask) : "" }}
+                {{ reauthorizeAccount ? "正在重新授权：" : "正在绑定：" }}{{ alias ? maskAccountAlias(alias, ui.privacyMask) : "" }}
               </span>
               <span
                 v-if="safeAuthUrl"

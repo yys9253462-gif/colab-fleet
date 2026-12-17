@@ -10,6 +10,7 @@ import (
 	"html"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -69,14 +70,15 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	type cliStartInput struct {
 		Authorization string `header:"Authorization"`
 		Body          struct {
-			Alias string `json:"alias" minLength:"1" maxLength:"60"`
+			Alias                string `json:"alias" minLength:"1" maxLength:"60"`
+			ReauthorizeAccountID string `json:"reauthorize_account_id,omitempty" maxLength:"128" doc:"可选：定向重新授权的原原生命令行账号标识，验证邮箱一致后原地切换凭据目录"`
 		}
 	}
 	huma.Register(api, huma.Operation{OperationID: "create-cli-environment", Method: http.MethodPost, Path: "/api/accounts/cli/environments", Summary: "创建独立官方 CLI 登录环境", Tags: []string{"账号保险库"}}, func(ctx context.Context, input *cliStartInput) (*struct{ Body CLIEnvironmentStart }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		out, err := svc.startCLIEnvironment(ctx, input.Body.Alias)
+		out, err := svc.startCLIEnvironmentForAccount(ctx, input.Body.Alias, input.Body.ReauthorizeAccountID)
 		if err != nil {
 			return nil, mapAccountError(err)
 		}
@@ -333,7 +335,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Path:        "/api/accounts/{id}/sync",
 		Summary:     "同步单个账号的官方余额、实时燃速与云端实例",
 		Description: "同一账号每 30 秒可手动同步一次。冷却期间返回 429，Retry-After 响应头为剩余秒数。",
-		Errors:      []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusBadGateway},
+		Errors:      []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusTooManyRequests, http.StatusBadGateway},
 		Tags:        []string{"账号保险库"},
 	}, func(ctx context.Context, input *accountIDInput) (*struct{ Body SyncAccountResult }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -536,8 +538,75 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	})
 }
 
+func isIncompleteInventoryConflict(message string) bool {
+	return strings.Contains(message, "无法自动定位，请人工终止不需要的会话") ||
+		strings.Contains(message, "暂时无法确认实例已释放") ||
+		strings.Contains(message, "无法核实实例清单")
+}
+
+const inventoryRecordErrPrefix = "记录实例复核结果失败:"
+
+// stripInventoryRecordErr 统一剥离同步复核阶段拼接的底层写库失败尾注（无论是否带前导换行或位于首行），
+// 防止单号错误响应、批量同步明细与持久化 last_error 向前端泄露数据库原始报错细节。
+func stripInventoryRecordErr(message string) string {
+	if idx := strings.Index(message, inventoryRecordErrPrefix); idx >= 0 {
+		return strings.TrimSpace(message[:idx])
+	}
+	return strings.TrimSpace(message)
+}
+
+// formatAccountSyncError 将单号/批量同步及持久化 last_error 的对外报错统一清洗与脱敏：
+// 已知业务与上游可诊断错误先剥离写库尾注并脱敏凭据后保留；纯内部数据库或未知错误统一经 core.HumanizeInternalError 收口。
+func formatAccountSyncError(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := stripInventoryRecordErr(colab.RedactSecrets(err.Error()))
+	var apiErr *colab.APIError
+	var cool manualSyncCooldown
+	switch {
+	case errors.Is(err, colab.ErrOAuthExchangeFailed):
+		return "谷歌授权刷新失败，请重新授权"
+	case errors.As(err, &cool):
+		if message != "" {
+			return message
+		}
+	case errors.Is(err, colab.ErrCLILoginNetwork),
+		errors.Is(err, ErrNotFound),
+		errors.Is(err, ErrInvalidInput),
+		errors.Is(err, ErrPKCEInvalid),
+		errors.Is(err, ErrOAuthConfigMissing),
+		errors.Is(err, colab.ErrInvalidTokenURI),
+		errors.Is(err, ErrAccountFrozen),
+		errors.Is(err, colab.ErrGeoRestricted),
+		errors.Is(err, colab.ErrBillingRestricted),
+		errors.Is(err, ErrConflict),
+		errors.Is(err, colab.ErrUnlocatedCount),
+		errors.Is(err, colab.ErrUnlocatedRate),
+		errors.Is(err, colab.ErrAuth),
+		errors.Is(err, colab.ErrRateLimit),
+		errors.Is(err, colab.ErrTooManyAssignments),
+		errors.Is(err, colab.ErrCLIUsageRead),
+		errors.Is(err, colab.ErrNoCapacity),
+		errors.Is(err, colab.ErrInvalidAllocationReply),
+		isIncompleteInventoryConflict(message):
+		if message != "" {
+			return message
+		}
+	case errors.As(err, &apiErr):
+		if message != "" {
+			return message
+		}
+		if fallback := stripInventoryRecordErr(colab.RedactSecrets(apiErr.Error())); fallback != "" {
+			return fallback
+		}
+	}
+	return core.HumanizeInternalError("同步账号时发生内部异常，请稍后重试", err)
+}
+
 func mapAccountError(err error) error {
-	message := colab.RedactSecrets(err.Error())
+	message := stripInventoryRecordErr(colab.RedactSecrets(err.Error()))
+	var apiErr *colab.APIError
 	switch {
 	case errors.Is(err, colab.ErrOAuthExchangeFailed):
 		return huma.Error401Unauthorized("谷歌授权刷新失败，请重新授权")
@@ -547,14 +616,23 @@ func mapAccountError(err error) error {
 		return huma.Error404NotFound(message)
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrPKCEInvalid), errors.Is(err, ErrOAuthConfigMissing), errors.Is(err, colab.ErrInvalidTokenURI):
 		return huma.Error400BadRequest(message)
-	case errors.Is(err, ErrAccountFrozen):
+	case errors.Is(err, ErrAccountFrozen), errors.Is(err, colab.ErrGeoRestricted), errors.Is(err, colab.ErrBillingRestricted):
 		return huma.Error403Forbidden(message)
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrConflict), errors.Is(err, colab.ErrUnlocatedCount), errors.Is(err, colab.ErrUnlocatedRate):
 		return huma.Error409Conflict(message)
 	case errors.Is(err, colab.ErrAuth):
 		return huma.Error401Unauthorized(message)
 	case errors.Is(err, colab.ErrRateLimit), errors.Is(err, colab.ErrTooManyAssignments):
 		return huma.NewError(http.StatusTooManyRequests, message)
+	case isIncompleteInventoryConflict(message):
+		return huma.Error409Conflict(message)
+	case errors.As(err, &apiErr):
+		if message == "" {
+			message = stripInventoryRecordErr(colab.RedactSecrets(apiErr.Error()))
+		}
+		return huma.Error502BadGateway(message)
+	case errors.Is(err, colab.ErrCLIUsageRead), errors.Is(err, colab.ErrNoCapacity), errors.Is(err, colab.ErrInvalidAllocationReply):
+		return huma.Error502BadGateway(message)
 	default:
 		return huma.Error500InternalServerError(core.HumanizeInternalError("处理账号业务时发生内部异常，请稍后重试", err))
 	}

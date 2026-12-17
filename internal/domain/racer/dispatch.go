@@ -389,15 +389,29 @@ func pickCandidateFromSlot(slot RegionExitSlot, tripped map[string]struct{}, use
 	return nil
 }
 
+// resolveRegionSlotsChecked 解析多区域代理槽位；若底层 MultiSlotRegionProvider 查询报错，直接向上透传错误，
+// 供运行期周期刷新保留原槽位与健康拨号器池，严禁因瞬时读库失败静默回退单节点或销毁活跃连接。
+func (s *Service) resolveRegionSlotsChecked(ctx context.Context, enabled bool, regionCodes []string, includeDirect bool) ([]RegionExitSlot, error) {
+	if !enabled {
+		return nil, nil
+	}
+	if multi, ok := s.regionProvider.(MultiSlotRegionProvider); ok {
+		return multi.ResolveRegionSlots(ctx, regionCodes, includeDirect)
+	}
+	return s.resolveRegionSlotsFallback(ctx, regionCodes, includeDirect), nil
+}
+
 func (s *Service) resolveRegionSlots(ctx context.Context, enabled bool, regionCodes []string, includeDirect bool) []RegionExitSlot {
 	if !enabled {
 		return nil
 	}
-	if multi, ok := s.regionProvider.(MultiSlotRegionProvider); ok {
-		if slots, err := multi.ResolveRegionSlots(ctx, regionCodes, includeDirect); err == nil && len(slots) > 0 {
-			return slots
-		}
+	if slots, err := s.resolveRegionSlotsChecked(ctx, enabled, regionCodes, includeDirect); err == nil {
+		return slots
 	}
+	return s.resolveRegionSlotsFallback(ctx, regionCodes, includeDirect)
+}
+
+func (s *Service) resolveRegionSlotsFallback(ctx context.Context, regionCodes []string, includeDirect bool) []RegionExitSlot {
 	slots := make([]RegionExitSlot, 0, len(regionCodes)+1)
 	if s.regionProvider != nil {
 		for _, code := range regionCodes {

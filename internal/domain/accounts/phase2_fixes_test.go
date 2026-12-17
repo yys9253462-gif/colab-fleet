@@ -79,15 +79,17 @@ func TestPhase2FixesCascadeAllStatusesReadOnlyListAndRestoreOriginalBatch(t *tes
 	}
 	for idx, st := range core.ActiveDeploymentStatuses {
 		keyID := "key-vanish-" + string(rune('a'+idx))
-		if _, err = store.SQL.ExecContext(ctx, `INSERT INTO gateway_keys (id, name, key_hash, key_prefix, enabled, created_at) VALUES (?, '部署专属', ?, 'nx', 1, ?)`,
-			keyID, "hash-"+keyID, nowISO); err != nil {
+		modelName := "model-vanish-" + string(rune('a'+idx))
+		allowedJSON := `["` + modelName + `"]`
+		if _, err = store.SQL.ExecContext(ctx, `INSERT INTO gateway_keys (id, name, key_hash, key_prefix, allowed_models_json, scopes_json, enabled, created_at) VALUES (?, '部署专属', ?, 'nx', ?, '["chat"]', 1, ?)`,
+			keyID, "hash-"+keyID, allowedJSON, nowISO); err != nil {
 			t.Fatalf("插入专属密钥失败: %v", err)
 		}
 		_, err = store.SQL.ExecContext(
 			ctx,
-			`INSERT INTO recipe_deployments (id, recipe_id, recipe_name, node_id, status, mode, api_key_id, created_at)
-			 VALUES (?, 'rec-1', '测试模型', 'node-vanish-1', ?, 'live', ?, ?)`,
-			"dep-st-"+string(rune('a'+idx)), st, keyID, nowISO,
+			`INSERT INTO recipe_deployments (id, recipe_id, recipe_name, model_name, node_id, status, mode, api_key_id, created_at)
+			 VALUES (?, 'rec-1', '测试模型', ?, 'node-vanish-1', ?, 'live', ?, ?)`,
+			"dep-st-"+string(rune('a'+idx)), modelName, st, keyID, nowISO,
 		)
 		if err != nil {
 			t.Fatalf("插入活跃部署 %s 失败: %v", st, err)
