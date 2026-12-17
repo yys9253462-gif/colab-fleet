@@ -1000,7 +1000,8 @@ func TestA45_1649_P1_2_PublicErrorUnstructuredFallbackAndIncompleteReceipt(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = c.GetCCUInfo(t.Context(), "fake-tok")
+			// 订阅档位已改为可选探测（S53 P1-22），地区与账单拒绝由必经的实例清单请求暴露。
+			_, err = c.ListAssignments(t.Context(), "fake-tok")
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("公开接口非结构化 403 未回退正文准确分类：want=%v got=%v", tc.want, err)
 			}
@@ -1103,13 +1104,14 @@ func TestA45_1649_P1_4_ProxyURLParseNoCredLeakPublicNetRedactAndRedactSecrets(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.GetCCUInfo(t.Context(), "fake-tok")
+	// 订阅档位已改为可选探测（S53 P1-22），这里用必经的实例清单请求核对公开接口错误脱敏。
+	_, err = c.ListAssignments(t.Context(), "fake-tok")
 	if err == nil || strings.Contains(err.Error(), "FAKEPASS99") || strings.Contains(err.Error(), "FAKE_BEARER_888") {
 		t.Fatalf("公开接口网络错未脱敏：%v", err)
 	}
 	cancelCtx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.GetCCUInfo(cancelCtx, "fake-tok"); !errors.Is(err, context.Canceled) {
+	if _, err := c.ListAssignments(cancelCtx, "fake-tok"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("公开接口网络取消未保留 context.Canceled：%v", err)
 	}
 

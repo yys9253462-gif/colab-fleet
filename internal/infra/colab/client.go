@@ -180,17 +180,13 @@ func NewClient(opts ClientOptions) (*Client, error) {
 // GetCCUInfo 调用 GET /tun/m/ccu-info 查询谷歌账号官方实时计算单元余额与小时燃速。
 func (c *Client) GetCCUInfo(ctx context.Context, accessToken string) (*CCUInfo, error) {
 	if c.publicV1Beta {
-		var subscription struct {
-			Tier string `json:"tier"`
-		}
-		if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/subscription", nil, accessToken, nil, &subscription); err != nil {
-			return nil, err
-		}
-		if subscription.Tier == "" {
-			return nil, errors.New("Colab subscription 响应缺少订阅档位")
-		}
+		// 公开接口不提供余额。订阅档位与旧网页、命令行通道一样是可选探测：只在调用方要求时查询，
+		// 子接口未启用、无权限或网络失败只记录状态，不阻断随后的实例清单同步。
 		info := &CCUInfo{BalanceUnavailable: true}
-		info.subscription(subscription.Tier)
+		if subscriptionRequested(ctx) {
+			info.SubscriptionStatus = "unavailable"
+			c.fetchSubscription(ctx, c.baseURL, accessToken, info)
+		}
 		return info, nil
 	}
 	raw, err := c.doTunnelRequest(ctx, http.MethodGet, "/tun/m/ccu-info", nil, nil, accessToken)

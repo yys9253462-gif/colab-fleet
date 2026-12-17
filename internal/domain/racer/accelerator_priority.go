@@ -29,6 +29,30 @@ func dispatchableGPUChoices(priority []string) []string {
 	return out
 }
 
+// legacyDefaultGPUPriority 是未指定档位时的原默认三档（40 GB 以内按此顺序，避免无故改抢更贵的大卡）。
+var legacyDefaultGPUPriority = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
+
+// largeDefaultGPUPriority 在显存下限超过原默认三档时补充的大显存档位，按显存从小到大。
+var largeDefaultGPUPriority = []string{"A100-80GB", "H100-80GB", "G4-Blackwell-96GB"}
+
+// defaultGPUPriority 返回未指定档位时的默认候选：原默认三档里有达标的就只用它们，
+// 否则改用达到下限的大显存档位。下限超过全部档位时返回空。
+func defaultGPUPriority(minGB float64) []string {
+	if choices := acceptableGPUChoices(legacyDefaultGPUPriority, minGB); len(choices) > 0 {
+		return slices.Clone(legacyDefaultGPUPriority)
+	}
+	return acceptableGPUChoices(largeDefaultGPUPriority, minGB)
+}
+
+// maxDefaultTierVRAMGB 返回默认档位里最大的标称显存，用于下限超出时的提示。
+func maxDefaultTierVRAMGB() float64 {
+	largest := 0.0
+	for _, tier := range largeDefaultGPUPriority {
+		largest = max(largest, tierCapacityGB(tier))
+	}
+	return largest
+}
+
 // acceptableGPUChoices 返回派发与验收共用的档位：按 dispatchableGPUChoices 的规则改写，
 // 再去掉标称显存上限达不到下限的档位。不做 G4 回退，结果为空表示没有能通过验收的组合。
 // 未限定容量的 A100 可能分到 80 GB 档，按 80 GB 计；TPU 等未知显存的档位不按显存剔除。

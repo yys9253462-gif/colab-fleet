@@ -22,6 +22,10 @@ const activeFixedDeploymentSQL = `(EXISTS (
 	SELECT 1 FROM recipe_deployments d WHERE d.api_key_id=gateway_keys.id
 	AND d.status IN (` + core.ActiveDeploymentStatusSQLIn + `)))`
 
+// 普通独立部署的密钥按编号引用。仍有活跃部署时不能物理删除，否则重载、重签和开启固定密钥都会因引用悬空失败。
+const activeKeyReferenceSQL = `EXISTS (SELECT 1 FROM recipe_deployments d WHERE d.api_key_id=gateway_keys.id
+	AND d.status IN (` + core.ActiveDeploymentStatusSQLIn + `))`
+
 const gatewayKeyColumns = `id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
 	COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''), rate_limit_rpm, enabled,
 	COALESCE(last_used_at, ''), created_at, fixed_model, fixed_mode,
@@ -309,7 +313,7 @@ func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatc
 	return item, nil
 }
 
-// DeleteKey 永久删除指定密钥。固定密钥可随时停用，无活跃部署后方可单独删除并解除绑定。
+// DeleteKey 永久删除指定密钥。固定密钥可随时停用，无活跃部署后方可单独删除并解除绑定；普通密钥仍被活跃部署引用时同样拒绝删除。
 func (s *Service) DeleteKey(ctx context.Context, id string) error {
 	return s.deleteKey(ctx, id, keyConfirmation{})
 }
@@ -318,12 +322,19 @@ func (s *Service) deleteKey(ctx context.Context, id string, expected keyConfirma
 	cleanID := strings.TrimSpace(id)
 	err := s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, _ keyBeforeEdit) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM gateway_keys WHERE id = ? AND (
-			fixed_model = '' OR (enabled = 0 AND NOT `+activeFixedDeploymentSQL+`))`, cleanID)
+			(fixed_model = '' AND NOT `+activeKeyReferenceSQL+`) OR (enabled = 0 AND NOT `+activeFixedDeploymentSQL+`))`, cleanID)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil || n > 0 {
 			return err
+		}
+		var fixedModel string
+		if err := tx.QueryRowContext(ctx, `SELECT fixed_model FROM gateway_keys WHERE id = ?`, cleanID).Scan(&fixedModel); err != nil {
+			return err
+		}
+		if fixedModel == "" {
+			return fmt.Errorf("%w: 该密钥仍被在线部署使用。请先停用以撤销访问，或在「在线模型」中重签替换或停止部署后再删除", ErrInvalidRequest)
 		}
 		return fmt.Errorf("%w: 请先停用固定密钥以立即撤销访问。有活跃部署时，请先在「在线模型」中关闭「固定密钥」", ErrInvalidRequest)
 	})
@@ -399,11 +410,20 @@ func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirma
 	}, nil
 }
 
-// PurgeDisabledKeys 通过单条原子 DELETE ... RETURNING id 物理清理已停用的非固定密钥，精准清理对应限流桶与活跃时间缓存。
+// PurgeDisabledKeys 通过单条原子 DELETE ... RETURNING id 物理清理已停用、且没有活跃部署引用的非固定密钥，精准清理对应限流桶与活跃时间缓存。
 func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
 	var deletedIDs []string
 	err := db.RunWithRetry(ctx, 5, func() error {
-		rows, execErr := s.store.SQL.QueryContext(ctx, `DELETE FROM gateway_keys WHERE enabled = 0 AND fixed_model = '' RETURNING id`)
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
+		rows, execErr := tx.QueryContext(ctx, `DELETE FROM gateway_keys WHERE enabled = 0 AND fixed_model = ''
+			AND NOT `+activeKeyReferenceSQL+` RETURNING id`)
 		if execErr != nil {
 			return execErr
 		}
@@ -418,6 +438,12 @@ func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			return rowsErr
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
 		}
 		deletedIDs = ids
 		return nil

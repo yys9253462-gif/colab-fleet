@@ -218,6 +218,11 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			}
 		}
 
+		if verifiedStopped && (changed == 1 || confirmed == 1) && node.SourceType == "colab" {
+			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, node.Mode, derefStr(node.AccountID), derefStr(node.ColabEndpoint), "显卡池已确认该端点停机，自动关闭提示", now); err != nil {
+				return err
+			}
+		}
 		auditName := node.Name
 		if changed == 1 && strings.TrimSpace(liveName) != "" {
 			auditName = liveName
@@ -553,6 +558,11 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		var remotes []RemoteAssignment
 		var info *colab.CCUInfo
 		var scanErr error
+		// 与账号同步一致：云端请求前冻结本轮可核实的未定位胜卡提示，完整清单返回后关闭已不在清单里的端点。
+		notices, noticeErr := WinnerNoticesForSync(ctx, s.store.Reader(), acc.id, acc.email, s.nowUTC())
+		if noticeErr != nil {
+			notices = nil
+		}
 		// 记录云端读取开始时刻（截到秒，与 stopped_at 精度一致并偏保守），入库时据此拒绝期间已确认停机的端点。
 		scanStarted := s.nowUTC().Truncate(time.Second)
 		if scanner, ok := s.operator.(inventoryScanner); ok {
@@ -580,6 +590,22 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		if checkErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」复核邮箱归属失败：%s", acc.alias, SanitizeLogError(checkErr.Error(), 120)))
 			continue
+		}
+		if scanErr == nil && len(notices) > 0 {
+			visible := endpointSet(remotes)
+			if err := db.RunWithRetry(ctx, 3, func() error {
+				tx, err := s.store.SQL.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback()
+				if err := CloseMissingWinnerNotices(ctx, tx, acc.id, acc.email, notices, visible, s.nowUTC()); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}); err != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」未定位胜卡提示核对结果保存失败", acc.alias))
+			}
 		}
 		if info != nil {
 			listed := make([]string, 0, len(remotes))
@@ -625,8 +651,9 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				regionArg = region
 			}
 			gpuType := strings.TrimSpace(rem.GPUType)
-			// CPU 会话没有显卡，不纳管进显卡池。
+			// CPU 会话没有显卡，不纳管进显卡池；端点已计入官方分配核对，本条清单项视为核对完成。
 			if gpuType != "" && colab.IsCPUAccelerator(gpuType) {
+				successfulChecks++
 				continue
 			}
 			// 未知型号不再回退成 16 GB T4：按上报显存（缺失为 0）登记，并提示人工核对。
@@ -710,6 +737,9 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 							return err
 						}
 					}
+					if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", itemNow); err != nil {
+						return err
+					}
 					_ = writeAuditInTx(ctx, tx, actor, "pool.node_revived", registeredID, "ok",
 						fmt.Sprintf("云端巡检确认待复核节点「%s」仍在运行，已复活并恢复自动保活", before.name),
 						map[string]any{"account_id": acc.id, "colab_endpoint": ep}, itemNowISO)
@@ -734,6 +764,11 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				if before.id != "" && upgradedID == "" {
 					if activeMode == string(core.ModeLive) {
 						if err := BindNodeOwner(ctx, tx, acc.id, ep, acc.email); err != nil {
+							return err
+						}
+					}
+					if before.status != "stopped" {
+						if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", itemNow); err != nil {
 							return err
 						}
 					}
@@ -774,6 +809,9 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				}
 				if count == 0 && upgradedID == "" {
 					return tx.Commit()
+				}
+				if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描已将该端点纳管入显卡池，自动关闭提示", itemNow); err != nil {
+					return err
 				}
 				if activeMode == string(core.ModeLive) {
 					if err := BindNodeOwner(ctx, tx, acc.id, ep, acc.email); err != nil {

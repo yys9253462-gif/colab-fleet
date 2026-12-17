@@ -884,6 +884,16 @@ function showTasks() {
             :disabled="actionJobs.has(job.id)"
             @click="cancelJob"
           >{{ pendingAction === "cancel" ? "再点一次取消" : "取消整理" }}</button>
+          <!-- 归档中只有节点已在显卡池确认停机或被删除时才能停止，否则后端返回 409 并说明原因。 -->
+          <button
+            v-if="job.status === 'saving'"
+            type="button"
+            class="nexus-btn-secondary ml-auto shrink-0 py-1.5"
+            :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''"
+            :disabled="actionJobs.has(job.id)"
+            title="节点在显卡池确认停机或已删除后才能停止归档"
+            @click="cancelJob"
+          >{{ pendingAction === "cancel" ? "再点一次停止" : "停止归档" }}</button>
         </div>
 
         <p v-if="job.status === 'review' && listedJob?.status === 'review' && !review" class="text-xs text-nexus-muted">

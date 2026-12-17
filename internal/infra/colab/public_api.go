@@ -167,6 +167,10 @@ func (a ListedAssignment) PublicHardwareSpec() GPUSpec {
 	if known, ok := OfficialGPUSpecs[a.Accelerator]; ok {
 		return known
 	}
+	// 命令行清单的无卡会话写作 None；统一成 CPU，与已持卡判定和游离扫描的过滤口径一致。
+	if strings.TrimSpace(a.Accelerator) != "" && IsCPUAccelerator(a.Accelerator) {
+		return GPUSpec{Label: "CPU", Accelerator: "CPU"}
+	}
 	return GPUSpec{Label: a.Accelerator, Accelerator: a.Accelerator}
 }
 
@@ -299,7 +303,15 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		return nil, err
 	}
 	var op publicOperation
-	if err := c.publicRequestWithReceipt(ctx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op, options.Receipt); err != nil {
+	// 与旧网页接口一致：创建一经发出就要收完回执拿到后台操作名，停止任务或首胜取消不能中断在途请求。
+	timeout := c.httpClient.Timeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	postCtx, cancelPost := allocationReceiptContext(ctx, timeout)
+	postErr := c.publicRequestWithReceipt(postCtx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op, options.Receipt)
+	cancelPost()
+	if err := postErr; err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && !apiErr.unstructuredBody && !errors.Is(err, ErrInvalidAllocationReply) &&
 			((apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
@@ -318,6 +330,13 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		if err := options.Receipt.record(id, op.Name); err != nil {
 			return nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil && !(op.Done && op.Error != nil) {
+		// 回执已收完但任务已停止：不限轮带着操作名交给复核，有限轮等操作落定后删除并确认。
+		if options.Receipt.canReview() {
+			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
+		}
+		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
 	op, err := c.waitPublicOperation(ctx, token, op)
 	if err != nil {

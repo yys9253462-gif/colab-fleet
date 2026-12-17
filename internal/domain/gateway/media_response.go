@@ -34,7 +34,7 @@ func simulationMediaItem(modality, model string) map[string]any {
 }
 
 // Validate the protocol envelope before returning success or recording successful inference.
-// Binary audio can legitimately be raw PCM, and silent recordings can produce an empty text transcription.
+// Binary audio can legitimately be raw PCM, and silent recordings can produce an empty text or srt transcription.
 func validateModelResponse(path, mediaType, format string, body []byte) error {
 	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
 	format = strings.ToLower(strings.TrimSpace(format))
@@ -48,7 +48,9 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		ShouldTripCircuit: true,
 	}
 	if len(raw) == 0 {
-		if path == "/v1/audio/transcriptions" && format == "text" && mediaType == "text/plain" {
+		// 静音录音的合法空结果：text 为空串，srt 只有一个换行（无字幕条目），都不是上游故障。
+		if path == "/v1/audio/transcriptions" && (format == "text" && mediaType == "text/plain" ||
+			format == "srt" && isSafeTranscriptionTextMIME(mediaType)) {
 			return nil
 		}
 		return bad

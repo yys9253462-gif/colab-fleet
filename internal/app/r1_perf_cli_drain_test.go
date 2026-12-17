@@ -364,8 +364,8 @@ func TestR1CLIRuntimeFullCoverageCacheAndEviction(t *testing.T) {
 	if canOpenColabTunnel(colab.TunnelConnectOptions{}) {
 		t.Fatal("空隧道参数 canOpenColabTunnel 应返 false")
 	}
-	if !canOpenColabTunnel(colab.TunnelConnectOptions{CLIProfile: cli1}) {
-		t.Fatal("带 CLIProfile 的参数 canOpenColabTunnel 应返 true")
+	if !canOpenColabTunnel(colab.TunnelConnectOptions{CLIProfile: cli1, CLISessionName: "nexus-r1"}) {
+		t.Fatal("带 CLIProfile 与会话名的参数 canOpenColabTunnel 应返 true")
 	}
 }
 

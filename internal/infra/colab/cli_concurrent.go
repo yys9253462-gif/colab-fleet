@@ -27,6 +27,9 @@ const (
 	cliRecheckBudget = 9*cliReadWindow + 8*time.Second
 )
 
+// 批组预检中每段只读命令（初始清单、计费基线）各自的时限。迟到卡回收另有独立预算。
+var cliPreflightWindow = 20 * time.Second
+
 func cliLifetime(ctx context.Context) context.Context {
 	if shutdown, ok := ctx.Value(cliShutdownKey{}).(context.Context); ok {
 		return shutdown
@@ -61,10 +64,13 @@ type cliAllocationGroup struct {
 	unlock                     func()
 	err                        error
 	profile                    *CLIProfile
-	priorNames, priorEndpoints map[string]bool
-	before                     *cliBillingBaseline
-	reviewedSnapshot           bool
-	snapshotLocal              map[string]CLIListedSession
+	priorNames, priorEndpoints map[string]bool // 批组启动时见过的全部别名与端点，仅用于防旧实例冒充新卡
+	// 预检清理后仍在云端或仍保留在本地的先验别名与端点。已到期并被官方清单剪除的旧别名不再计入，
+	// 供基线读取与代理中断、同伴取消核对判断“申请前是否已有实例”。
+	livePriorNames, livePriorEndpoints map[string]bool
+	before                             *cliBillingBaseline
+	reviewedSnapshot                   bool
+	snapshotLocal                      map[string]CLIListedSession
 
 	active        int
 	sealed        bool
@@ -79,7 +85,7 @@ type cliAllocationGroup struct {
 	pending          []string
 	outstanding      map[string]bool // 仅记录实际进入 new 且未获确切成功或拒绝回执的申请
 	retryBlocked     bool
-	proxyLost        bool
+	proxyLostPending int // 发出 new 后代理中断的出口数，每路只归入代理中断或取消之一
 	healthy          []cliReadRoute
 	pendingRoutes    []cliReadRoute
 	cancelledPending int
@@ -178,13 +184,11 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 			g.err = errors.New("等待上一批 CLI 账号操作结束超时，尚未发起申请")
 		}
 		if g.err == nil {
-			preflight, cancel := context.WithTimeout(preflightCtx, 20*time.Second)
 			runner := p
 			if dial == nil {
 				runner = p.directRunner()
 			}
-			g.err = g.snapshot(preflight, runner, dial, receipt)
-			cancel()
+			g.err = g.snapshot(preflightCtx, runner, dial, receipt)
 		}
 		close(g.ready)
 	} else {
@@ -208,6 +212,10 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 	}
 	if g.err != nil {
 		leave()
+		// 预检只经首路自身出口执行。代理失败或超时只归咎首路，未拨号的同批出口按未发出申请处理，避免连坐熔断。
+		if !first && (errors.Is(g.err, ErrCLIProxyFailed) || errors.Is(g.err, context.DeadlineExceeded)) {
+			return nil, nil, fmt.Errorf("%w：同批首个出口未能完成申请前清单核对", ErrAllocationPreflight)
+		}
 		return nil, nil, g.err
 	}
 	// 非首路若启用了持久复核，必须确认本批已完成完整复核预检且自身基线快照匹配，严禁跳过校验。
@@ -239,7 +247,10 @@ func (g *cliAllocationGroup) releaseLocked(home string) {
 	close(g.released)
 }
 
-func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial DialContextFunc, receipt *AllocationReceipt) error {
+// 初始清单与计费基线各有一段只读时限。迟到卡回收按自身预算可能耗时更久，不能耗尽基线读取的时限。
+func (g *cliAllocationGroup) snapshot(base context.Context, p *CLIProfile, dial DialContextFunc, receipt *AllocationReceipt) error {
+	ctx, cancel := context.WithTimeout(base, cliPreflightWindow)
+	defer cancel()
 	g.priorNames, g.priorEndpoints = map[string]bool{}, map[string]bool{}
 	local, err := p.localSessionIndex()
 	if err != nil {
@@ -265,11 +276,27 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	for _, s := range rows {
 		g.priorNames[s.Name], g.priorEndpoints[s.Endpoint] = true, true
 	}
+	// sessions 已剪除云端不存在的别名；复核模式还按创建时间剔除了超过十分钟的旧别名。两者都保留的才算仍在。
+	pruned, err := p.localSessionIndex()
+	if err != nil {
+		return err
+	}
+	g.livePriorNames, g.livePriorEndpoints = map[string]bool{}, map[string]bool{}
+	for name, s := range local {
+		if kept, ok := pruned[name]; ok && kept.Endpoint == s.Endpoint {
+			g.livePriorNames[name], g.livePriorEndpoints[s.Endpoint] = true, true
+		}
+	}
+	for _, s := range rows {
+		g.livePriorNames[s.Name], g.livePriorEndpoints[s.Endpoint] = true, true
+	}
 	// 一个账号整批只读一次用量。基线不可用时仍可接收明确回执，但绝不凭空清单继续。
 	// 旧本地别名仍保护未决申请的归属，但不参与官方用量和可见端点的比较。
-	if p.initialIdentity.Load() != nil && (receipt.canReview() || len(g.priorEndpoints) == len(rows)) {
+	if p.initialIdentity.Load() != nil && (receipt.canReview() || len(g.livePriorEndpoints) == len(rows)) {
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
-		g.before, err = reader.readBaseline(ctx, rows, receipt.canReview())
+		baseline, done := context.WithTimeout(base, cliPreflightWindow)
+		g.before, err = reader.readBaseline(baseline, rows, receipt.canReview())
+		done()
 		if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
 			return err
 		}
@@ -389,8 +416,10 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	cliAllocations.Lock()
 	g.pending = append(g.pending, name)
 	g.pendingRoutes = append(g.pendingRoutes, cliReadRoute{name, dialFn})
-	if errors.Is(cause, ErrCLIProxyFailed) && dialFn != nil && ctx.Err() == nil {
-		g.proxyLost = true
+	// 他号首胜取消本轮不影响核对；只有服务停机才跳过三次核对。
+	proxyLost := errors.Is(cause, ErrCLIProxyFailed) && dialFn != nil && cliLifetime(ctx).Err() == nil
+	if proxyLost {
+		g.proxyLostPending++
 	}
 	// 持久化复核由引擎按账号执行，不得在库内再次进入迟到自动退卡路径。
 	if !receipt.canReview() && cliNewTimedOut(cause) {
@@ -406,7 +435,7 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	// 首胜不会再强杀已发出的 new。远端分配超时与 502/504 等网关异常不得计入 cancelledPeers，
 	// 避免绕过 60 秒核对或吞掉网关待核对告警。
 	var gateway *APIError
-	if errors.Is(ctx.Err(), context.Canceled) &&
+	if !proxyLost && errors.Is(ctx.Err(), context.Canceled) &&
 		!errors.Is(cause, context.DeadlineExceeded) &&
 		!errors.Is(cause, ErrCLIAllocationTimeout) &&
 		!errors.As(cause, &gateway) {
@@ -434,7 +463,8 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		return nil, ErrCLITimeoutNoAllocation
 	}
 	if g.verifiedNoExtra && !cliNewTimedOut(cause) {
-		if g.cancelledPending > 0 {
+		// 按本路自身结果返回：本轮已取消或同批已有胜卡时按取消处理，仅本路代理中断时才返回 ErrCLIProxyIdle。
+		if ctx.Err() != nil || len(g.claimed) > 0 || !proxyLost {
 			return nil, context.Canceled
 		}
 		return nil, ErrCLIProxyIdle
@@ -506,8 +536,10 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 		}
 		// 没有历史实例时，只允许两类情况解除告警。失败线路需有明确的无库存回执，
 		// 胜出后的取消则必须逐一匹配本批唯一的已知端点和会话名。
-		proxyLost := g.proxyLost && ctx.Err() == nil && len(g.pending) == 1 && len(g.claimed) == 0
-		cancelledPeers := g.cancelledPending == len(g.pending) && len(g.claimed) == 1
+		// 每条未决线路都必须是代理中断或首胜后的取消。允许多路代理同时中断，也允许他号首胜取消本轮。
+		accounted := g.proxyLostPending+g.cancelledPending == len(g.pending)
+		proxyLost := g.proxyLostPending > 0 && accounted && len(g.claimed) == 0 && cliLifetime(ctx).Err() == nil
+		cancelledPeers := accounted && len(g.claimed) == 1
 		allAccounted := len(g.outstanding) == len(g.pending)
 		// 清单命令可能删除未出现在云端的别名，必须同时核对查询之前的本地快照。
 		if onlyTimeouts && allAccounted && g.before != nil && len(g.claimed) == 0 && onlyKnownLocal(g.recovered, g.before.known) {
@@ -517,7 +549,7 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 				p.lateGuard(g.leader).rememberSent(p, g.before, g.timeoutPending, g.timeoutSent)
 			}
 		} else if (proxyLost || cancelledPeers) && allAccounted &&
-			len(g.priorEndpoints) == 0 && len(g.priorNames) == 0 &&
+			len(g.livePriorEndpoints) == 0 && len(g.livePriorNames) == 0 &&
 			onlyKnownLocal(g.recovered, g.claimed) && matchesKnownSessions(rows, g.claimed) {
 			rows, g.verifiedNoExtra, g.checkErr = reader.checkNoExtraSessions(check, rows, g.claimed)
 		}

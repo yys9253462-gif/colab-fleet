@@ -2279,7 +2279,7 @@ def run_db_operations(backup_target):
     def check_blockers(conn, fields, modern):
         busy = conn.execute("SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving') LIMIT 1").fetchone()
         elig = eligible_sql(fields)
-        guard = active if not modern or phase not in ("preflight", "request", "verify") else active + " AND NOT (" + elig + ")"
+        guard = active if not modern or phase not in ("preflight", "request", "verify", "renew", "stopped") else active + " AND NOT (" + elig + ")"
         if not busy:
             busy = conn.execute("SELECT 1 FROM racer_tasks WHERE " + guard + " LIMIT 1").fetchone()
         if not busy and {"owner_heartbeat_at", "finished_at"} <= fields:
@@ -2330,10 +2330,10 @@ def run_db_operations(backup_target):
             need_release = False
             if phase != "approved":
                 check_blockers(db, fields, modern)
-            need_write = modern and phase in ("request", "approved") and bool(
+            need_write = modern and phase in ("request", "approved", "renew", "stopped") and bool(
                 db.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " LIMIT 1").fetchone()
             )
-            if not modern or phase not in ("request", "verify", "approved"):
+            if not modern or phase not in ("request", "verify", "approved", "renew", "stopped"):
                 if backup_target is not None:
                     write_backup(db, backup_target)
                 return
@@ -2344,6 +2344,8 @@ def run_db_operations(backup_target):
         return
 
     lease_until = 0
+    if need_write and phase in ("renew", "stopped") and lease_arg <= 0:
+        sys.exit("安装器：缺少抢卡挂起租约，未切换程序。")
     if need_write:
         if phase == "request":
             print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
@@ -2352,6 +2354,12 @@ def run_db_operations(backup_target):
             with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5)) as writer:
                 if phase == "approved":
                     writer.execute("UPDATE racer_tasks SET suspend_requested=-1 WHERE " + eligible + " AND " + paused, (0,))
+                elif phase == "renew":
+                    # 收尾等待与预检可能耗去大半租约，只续期仍在租约内的挂起任务；已到期的交由停服后的最终检查处理。
+                    writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND suspend_requested>?", (lease_arg, int(time.time())))
+                elif phase == "stopped":
+                    # 旧服务已停妥：已交权的任务（含停机时挂起为 -1 的新任务）统一改挂当前租约，验证通过或回退时按同一租约放行。
+                    writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND status='queued' AND owner_id='' AND suspend_requested<>0", (lease_arg,))
                 else:
                     writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible, (lease_until,))
                 writer.commit()
@@ -2360,14 +2368,16 @@ def run_db_operations(backup_target):
                 sys.exit("安装器：未能提前解除挂起，任务将在租约到期后恢复。")
             sys.exit("安装器：无法通知抢卡任务挂起，未切换程序。")
 
-    if phase == "approved":
+    if phase in ("approved", "renew"):
         return
 
     until = time.monotonic() + (240 if phase == "request" else 0)
     timed_out = False
     blocked_exc = None
     with closing(sqlite3.connect(src_uri + "?mode=ro", uri=True, timeout=5)) as db:
-        while db.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (" + paused + ") LIMIT 1", (int(time.time()),)).fetchone():
+        # 停服后只要求任务已交权；运行期仍按租约判断，避免旧服务在租约到期后抢跑。
+        handed, args = ("status='queued' AND owner_id=''", ()) if phase == "stopped" else (paused, (int(time.time()),))
+        while db.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (" + handed + ") LIMIT 1", args).fetchone():
             if time.monotonic() >= until:
                 timed_out = True
                 break
@@ -2615,8 +2625,18 @@ upgrade() {
     say "当前已是 $tag"; return
   fi
   local pause_lease pause_races=request
+  # 续期挂起租约：成功时 pause_lease 改为新租约，失败时保持原值，供调用方按原租约解除挂起。
+  renew_pause_lease() {
+    local prior=$pause_lease
+    pause_lease=$(python3 -I -c 'import time; print(int(time.time()) + 300)') &&
+      pause_races=renew check_database && return 0
+    pause_lease=$prior
+    return 1
+  }
   pause_lease=$(python3 -I -c 'import time; print(int(time.time()) + 300)')
   check_database
+  # 收尾等待可能耗去大半租约，按当前时间续期，避免后续预检与停服期间旧服务抢跑恢复。
+  renew_pause_lease || { pause_races=release check_database || true; exit 1; }
   pause_races=verify
   local dest='' unit_refreshed=0
   if ! install -d -m 0700 /var/backups/colab-nexus-v2 ||
@@ -2722,9 +2742,11 @@ UNIT
   # 前置快照只作完整性预检：旧服务那时仍可写。停止旧服务后再生成最终快照覆盖同一路径，回滚只用最终快照。
   # 停服务、最终快照或替换程序任一步失败时，原程序文件未被替换，重新启动旧服务并解除挂起。
   local switch_error=''
-  if ! systemctl stop "$service"; then
+  if ! renew_pause_lease; then
+    switch_error='无法续期抢卡挂起租约'
+  elif ! systemctl stop "$service"; then
     switch_error='无法停止旧服务'
-  elif ! check_database "$dest/nexus_v2.db"; then
+  elif ! pause_races=stopped check_database "$dest/nexus_v2.db"; then
     switch_error='停止旧服务后的最终数据库快照未通过检查'
   elif ! mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; then
     switch_error='无法替换程序文件'

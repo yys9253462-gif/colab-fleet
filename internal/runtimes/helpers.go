@@ -2,13 +2,17 @@
 package runtimes
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 )
 
-func isNativeFP8ModelRepo(modelID string) bool {
-	low := strings.ToLower(strings.TrimSpace(modelID))
-	return strings.Contains(low, "-fp8") || strings.Contains(low, "_fp8") || strings.HasSuffix(low, "fp8")
+var nativeFP8RepoRe = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(?:FP8|NVFP4)(?:$|[^A-Z0-9])`)
+
+// IsNativeFP8ModelRepo 判断仓库名是否为自带量化配置的原生 FP8 / NVFP4 权重仓（FP8 或 NVFP4 前后为非字母数字边界）。
+// 配方层与脚本渲染层共用此判定，避免一侧隐藏量化选项、另一侧仍注入动态 --quantization fp8。
+func IsNativeFP8ModelRepo(modelID string) bool {
+	return nativeFP8RepoRe.MatchString(strings.TrimSpace(modelID))
 }
 
 func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {

@@ -67,10 +67,14 @@ type officialBalanceSnapshot struct {
 	// ManualBatchDeltaCU 是本次官方观测之后手工入批、删批造成的本地余额净变动。下次同步计算官方变化时剔除，
 	// 同步写入新观测时清零。到期与停机估算扣减仍留在本地余额里，与官方余额同向变化。
 	ManualBatchDeltaCU float64 `json:"manual_batch_delta_cu,omitempty"`
+	// ManualBatchIDs 是本周期手工追加的批次。它们到期清零时由 cu.Batches.ReleaseManualExpiry
+	// 从 ManualBatchDeltaCU 抵减到期额，避免到期与手工入批重复扣减本地余额起点。同步写入新观测时清空。
+	ManualBatchIDs []string `json:"manual_batch_ids,omitempty"`
 }
 
 // addManualBatchDeltaTx 把手工批次操作造成的本地余额变动累加到当前官方观测快照。没有快照时无需记录。
-func addManualBatchDeltaTx(ctx context.Context, tx *sql.Tx, accountID string, delta float64) error {
+// addedBatchID 非空时登记为本周期手工批次，供其到期时抵减。
+func addManualBatchDeltaTx(ctx context.Context, tx *sql.Tx, accountID string, delta float64, addedBatchID string) error {
 	if round4(delta) == 0 {
 		return nil
 	}
@@ -86,6 +90,9 @@ func addManualBatchDeltaTx(ctx context.Context, tx *sql.Tx, accountID string, de
 		return nil
 	}
 	snap.ManualBatchDeltaCU = round4(snap.ManualBatchDeltaCU + delta)
+	if addedBatchID != "" {
+		snap.ManualBatchIDs = append(snap.ManualBatchIDs, addedBatchID)
+	}
 	out, err := json.Marshal(snap)
 	if err != nil {
 		return err
@@ -146,6 +153,10 @@ func reconcileSampledCUBalanceTx(
 	if err != nil {
 		return 0, err
 	}
+	// 本轮才发现到期的手工批次先抵减手工净变动，再计算官方变化起点。
+	if err := batches.ReleaseManualExpiry(ctx, tx); err != nil {
+		return 0, err
+	}
 	observedStops, err := readObservedStopIDs(ctx, tx, accountID, nowISO)
 	if err != nil {
 		return 0, err
@@ -161,7 +172,9 @@ func reconcileSampledCUBalanceTx(
 		if err != nil {
 			return 0, err
 		}
-		return round4(math.Max(0, local-manual)), nil
+		// 手工入批后停机估算可能超出原官方余额，起点为负才能让下次同步冲回全部未出账估算；
+		// 下跌分支仍要求起点为正，冲回额以真实待冲回估算为上限。
+		return round4(local - manual), nil
 	}
 
 	if len(batches) > 0 {
@@ -230,15 +243,16 @@ func reconcileSampledCUBalanceTx(
 				return 0, err
 			}
 		}
-		if target > 0 {
-			newGrant = round4(math.Max(0, target-oldBal))
-			if ledgerDiff := round4(target - start); recordLedger && newGrant > 0 && ledgerDiff > 0 {
-				offset, err := offsetUnbilledSettlementsTx(ctx, tx, accountID, ledgerDiff, nowISO)
-				if err != nil {
-					return 0, err
-				}
-				newGrant = round4(math.Max(0, newGrant-offset))
+		// 先冲回未出账估算：官方余额为 0 或未高于本地裸余额时，估算同样可能尚未出账。
+		var offset float64
+		if ledgerDiff := round4(target - start); recordLedger && ledgerDiff > 0 {
+			offset, err = offsetUnbilledSettlementsTx(ctx, tx, accountID, ledgerDiff, nowISO)
+			if err != nil {
+				return 0, err
 			}
+		}
+		if target > 0 {
+			newGrant = round4(math.Max(0, target-oldBal-offset))
 			batchNote := "谷歌官方首次同步余额"
 			if oldTotalGranted > 0 && newGrant == 0 {
 				batchNote = "谷歌官方余额回补同步"
@@ -674,6 +688,16 @@ func writeBalanceSyncLedgerTx(
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, err
+	}
+	// 与燃速校准一致：同时有计费卡时，无卡会话不分摊官方实扣。
+	billable := activeNodes[:0:0]
+	for _, n := range activeNodes {
+		if !colab.IsCPUAccelerator(n.GPUType) {
+			billable = append(billable, n)
+		}
+	}
+	if len(billable) > 0 {
+		activeNodes = billable
 	}
 
 	type allocItem struct {

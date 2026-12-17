@@ -25,8 +25,10 @@ test("不把下载、启动、混部、独占和正在训练的显卡标为可�
   }
   assert.match(page,/trainingAvailability\(/);
 });
-test("整理录音可取消，保存归档不提供误导入口",()=>{
+test("整理录音可取消，归档中的停止入口写明前提条件",()=>{
  const block=page.slice(page.indexOf('v-if="job.status === \'preparing\''), page.indexOf('v-if="job.status === \'review\''));
  assert.ok(block.includes('v-if="job.status === \'preparing\'"')&&block.includes('@click="cancelJob"'),"未提供取消整理按钮");
  assert.ok(block.includes("actionJobs.has(job.id)"));
+ // 节点已停或已删时归档可以收回（P1-33），入口必须说明前提，避免用户误以为随时可停。
+ assert.ok(block.includes('v-if="job.status === \'saving\'"')&&block.includes("确认停机或已删除后才能停止归档"),"归档中停止入口缺少前提说明");
 });

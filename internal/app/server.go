@@ -289,6 +289,14 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 			var chosen *pool.NodeOut
 			tried := map[string]bool{}
 			busyNodes := poolSvc.NodesWithActiveDeployments(cCtx)
+			// 节点上报过真实显存后，列表里的已用显存不再叠加启动中、下载中部署的预估，须按部署容量核算另取占用。
+			occupiedVRAM, occErr := recipesSvc.NodeOccupiedVRAM(cCtx, "")
+			if occErr != nil {
+				return nil, occErr
+			}
+			hasRoom := func(id string, total, used float64, occupied map[string]float64) bool {
+				return minVRAMGB <= 0 || total-max(used, occupied[id]) >= minVRAMGB
+			}
 			// 优先按指定显卡顺序匹配在线且未加锁的空闲节点；requireIdle 为真时排除承载活跃部署的节点。
 			matchCandidate := func(wantGPU string, requireIdle bool) *pool.NodeOut {
 				wantLower := strings.ToLower(strings.TrimSpace(wantGPU))
@@ -303,8 +311,8 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 					if n.LockHolder != nil && strings.TrimSpace(*n.LockHolder) != "" {
 						continue
 					}
-					// 按剩余显存过滤：已用显存（含部署估算）占掉的部分不能再分给智能体。
-					if minVRAMGB > 0 && n.VRAMTotalGB-n.VRAMUsedGB < minVRAMGB {
+					// 按剩余显存过滤：实测已用与活跃部署预估取大，占掉的部分不能再分给智能体。
+					if !hasRoom(n.ID, n.VRAMTotalGB, n.VRAMUsedGB, occupiedVRAM) {
 						continue
 					}
 					if requireIdle && busyNodes[n.ID] {
@@ -349,9 +357,20 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				if lockErr != nil {
 					return nil, lockErr
 				}
-				if ok {
+				if !ok {
+					continue
+				}
+				// 加锁后复核：快照之后新开的部署可能已占掉余量，超额则释放自己的锁换下一个候选。
+				recheck, recheckErr := recipesSvc.NodeOccupiedVRAM(cCtx, chosen.ID)
+				if recheckErr == nil && hasRoom(chosen.ID, updated.VRAMTotalGB, updated.VRAMUsedGB, recheck) {
 					claimedNode = &updated
 					break
+				}
+				if _, unlockErr := poolSvc.UnlockNodeByHolder(cCtx, chosen.ID, lockHolder); unlockErr != nil {
+					return nil, unlockErr
+				}
+				if recheckErr != nil {
+					return nil, recheckErr
 				}
 			}
 			if claimedNode != nil {

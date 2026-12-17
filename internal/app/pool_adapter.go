@@ -298,11 +298,15 @@ func (b *colabRuntimeBridge) ScanRemoteAssignments(ctx context.Context, accountI
 	return list, err
 }
 
-// remoteAssignmentFromListed 把云端清单项转换为扫描结果。CPU 会话没有显卡，返回 false 不纳管；
-// 未知型号保留原始标签并按 0 显存、0 费率上报，由扫描结果提示核对，不再回退成 16 GB T4。
+// remoteAssignmentFromListed 把云端清单项转换为扫描结果。CPU（NONE/CPU/空）会话统一标为 CPU、零显存零费率保留，
+// 由扫描计入已知端点以对齐官方分配数，再跳过纳管；未知型号保留原始标签并按 0 显存、0 费率上报，
+// 由扫描结果提示核对，不再回退成 16 GB T4。返回 false 仅表示清单项缺少端点。
 func remoteAssignmentFromListed(item colab.ListedAssignment, public bool) (pool.RemoteAssignment, bool) {
-	if colab.IsCPUAccelerator(item.Accelerator) {
+	if strings.TrimSpace(item.Endpoint) == "" {
 		return pool.RemoteAssignment{}, false
+	}
+	if colab.IsCPUAccelerator(item.Accelerator) {
+		return pool.RemoteAssignment{ColabEndpoint: item.Endpoint, GPUType: "CPU", EndpointURL: item.RuntimeProxyInfo.URL}, true
 	}
 	spec, ok := colab.LookupGPUSpec(colab.NormalizeGPULabel(item.Accelerator, 0))
 	if public || !ok {

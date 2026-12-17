@@ -583,8 +583,13 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		rec.EstimatedDiskGB = *req.EstimatedDiskGB
 		changed = true
 	}
+	oldRepo, oldQuant := rec.ModelRepo, rec.DefaultQuant
 	if req.ModelRepo != nil {
-		rec.ModelRepo = strings.TrimSpace(*req.ModelRepo)
+		v := strings.TrimSpace(*req.ModelRepo)
+		if len(v) > 200 || hasDisallowedControl(v, false) {
+			return RecipeOut{}, fmt.Errorf("%w: 模型仓库标识非法", ErrBadRequest)
+		}
+		rec.ModelRepo = v
 		changed = true
 	}
 	if req.LicenseName != nil {
@@ -599,7 +604,11 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		changed = true
 	}
 	if req.DefaultQuant != nil {
-		rec.DefaultQuant = strings.TrimSpace(*req.DefaultQuant)
+		v := strings.TrimSpace(*req.DefaultQuant)
+		if len(v) > 64 || hasDisallowedControl(v, false) {
+			return RecipeOut{}, fmt.Errorf("%w: 默认精度非法", ErrBadRequest)
+		}
+		rec.DefaultQuant = v
 		changed = true
 	}
 	if req.ReleaseLabel != nil {
@@ -624,6 +633,9 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		rec.WorkflowJSON = nextWF
 		rec.ExtractedParams = extractTunableParams(rec.WorkflowJSON)
 		changed = true
+	} else {
+		// 编辑表单未改高级工作流时，部署与显存预检仍优先读工作流和可调参数，需同步表列的实际改动。
+		syncRecipeRepoAndQuant(&rec, oldRepo, oldQuant)
 	}
 	if req.StartCommand != nil {
 		cleanCmd := strings.ReplaceAll(strings.ReplaceAll(*req.StartCommand, "\r\n", "\n"), "\r", "\n")
@@ -785,4 +797,76 @@ func validatePorts(nextWF map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// 引擎量化参数与表列精度标签词汇不同（如 int4 对应 bitsandbytes），按可选项映射，无法映射时保留原值。
+var quantLabelAliases = map[string][]string{
+	"int4": {"bitsandbytes"}, "bnb": {"bitsandbytes"}, "nf4": {"bitsandbytes"},
+	"fp16": {"fp16", "bf16"}, "bf16": {"bf16"},
+}
+
+func syncRecipeRepoAndQuant(rec *RecipeOut, oldRepo, oldQuant string) {
+	if rec.WorkflowJSON == nil {
+		rec.WorkflowJSON = map[string]any{}
+	}
+	if repo := rec.ModelRepo; repo != "" && repo != oldRepo {
+		if _, ok := rec.WorkflowJSON["model_id"]; ok {
+			rec.WorkflowJSON["model_id"] = repo
+		}
+		for _, p := range rec.ExtractedParams {
+			if p["key"] == "model_id" {
+				p["default"] = repo
+			}
+		}
+	}
+	quant := rec.DefaultQuant
+	if quant == "" || strings.EqualFold(quant, oldQuant) {
+		return
+	}
+	_, quantKey := memoryParamKeys(*rec)
+	var param map[string]any
+	for _, p := range rec.ExtractedParams {
+		if p["key"] == quantKey {
+			param = p
+		}
+	}
+	_, inWorkflow := rec.WorkflowJSON[quantKey]
+	if param == nil && !inWorkflow {
+		return
+	}
+	candidates := append([]string{strings.ToLower(quant)}, quantLabelAliases[strings.ToLower(quant)]...)
+	value := ""
+	var options []any
+	switch v := param["options"].(type) {
+	case []any:
+		options = v
+	case []string:
+		for _, o := range v {
+			options = append(options, o)
+		}
+	}
+	if len(options) > 0 {
+		for _, c := range candidates {
+			for _, o := range options {
+				if strings.EqualFold(toString(o), c) {
+					value = toString(o)
+					break
+				}
+			}
+			if value != "" {
+				break
+			}
+		}
+	} else if quantKey == "quantization" {
+		value = candidates[len(candidates)-1]
+	}
+	if value == "" {
+		return
+	}
+	if inWorkflow {
+		rec.WorkflowJSON[quantKey] = value
+	}
+	if param != nil {
+		param["default"] = value
+	}
 }

@@ -1646,8 +1646,10 @@ test("1645-P2-3：返回调参重部署重置替换旧模型确认，布尔高�
           "./nodeSource": {
             evaluateDiskBudget: () => ({ exceeds: false, message: "磁盘安全" }),
             formatSshEndpoint: () => "",
+            isExclusivelyLocked: () => false,
             isSshNode: () => false,
             nodeBillingHint: () => "云端计费",
+            pickDefaultDeployNode: (nodes, usable) => nodes.find(usable),
             nodeSourceBadgeClass: () => "",
             nodeSourcePrefix: () => "",
             nodeSourceShortLabel: () => "云端卡"

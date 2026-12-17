@@ -138,7 +138,11 @@ if [ ! -L "$_nexus_meta" ] && [ -O "$_nexus_meta" ]; then
 elif [ -e "$_nexus_meta" ] || [ -L "$_nexus_meta" ]; then
   echo "[提示] 已跳过其他用户的模型清单或符号链接" >&2
 fi
+for _nexus_old in "/tmp/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt"; do
+  if [ ! -L "$_nexus_old" ] && [ -O "$_nexus_old" ]; then rm -f -- "$_nexus_old" || true; fi
+done
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  rm -f -- "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" "${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_CLEAN_PORT}.args" 2>/dev/null || true
+  # 模型路径登记随端口一并删除，否则已停模型的缓存会被低磁盘回收一直当作在用而跳过。
+  rm -f -- "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" "${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_CLEAN_PORT}.args" "${NEXUS_RUN_DIR}/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" 2>/dev/null || true
 fi
 echo "__NEXUS_PORT_GUARD_DONE__"

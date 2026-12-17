@@ -354,6 +354,8 @@ func (s *Service) watch(id string, lease ownerLease) {
 		return
 	}
 	s.watching[id] = watchToken
+	watchCtx, watchCancel := context.WithCancel(s.baseCtx)
+	s.watchStops[id] = watchStop{token: watchToken, cancel: watchCancel}
 	s.bg.Add(1)
 	s.mu.Unlock()
 	go func() {
@@ -363,10 +365,30 @@ func (s *Service) watch(id string, lease ownerLease) {
 			if s.watching[id] == watchToken {
 				delete(s.watching, id)
 			}
+			if s.watchStops[id].token == watchToken {
+				delete(s.watchStops, id)
+			}
 			s.mu.Unlock()
+			watchCancel()
 		}()
-		s.monitor(id, lease)
+		s.monitor(watchCtx, id, lease)
 	}()
+}
+
+// watchStop 保存本地监控协程的取消入口，供节点确认停机或删除后打断挂起的归档传输与退避睡眠。
+type watchStop struct {
+	token  string
+	cancel context.CancelFunc
+}
+
+// interruptWatch 取消该任务当前的本地监控协程。只应在任务已按租约落为终态后调用。
+func (s *Service) interruptWatch(id string) {
+	s.mu.Lock()
+	stop := s.watchStops[id]
+	s.mu.Unlock()
+	if stop.cancel != nil {
+		stop.cancel()
+	}
 }
 
 // lostTransportThreshold 连续查询失败次数达到此值（约 3 分钟）后进入失联待核。
@@ -384,8 +406,8 @@ func monitorBackoff(failures int) time.Duration {
 	return pollInterval * time.Duration(min(failures-lostTransportThreshold+2, 15))
 }
 
-func (s *Service) monitor(id string, lease ownerLease) {
-	monCtx, monCancel := context.WithCancel(lease.bind(s.baseCtx))
+func (s *Service) monitor(parent context.Context, id string, lease ownerLease) {
+	monCtx, monCancel := context.WithCancel(lease.bind(parent))
 	defer monCancel()
 	stopHB := s.runOwnerHeartbeat(monCtx, id, []string{StatusTraining, StatusSaving}, monCancel)
 	defer stopHB()
@@ -419,15 +441,13 @@ func (s *Service) monitor(id string, lease ownerLease) {
 		var failure string
 		if err != nil {
 			failures++
-			if failures >= lostTransportThreshold {
-				// 连不上不等于远端已停：只有节点已删除或在显卡池确认停机时才结束任务、释放占用；
-				// 否则保留节点占用，标为失联待核并退避继续巡检，用户仍可从停止入口人工终止。
-				missing, verifiedStopped, stateErr := s.nodeReclaimState(monCtx, j.NodeID)
-				if stateErr == nil && (missing || verifiedStopped) {
-					failure = "连续 3 分钟连不上显卡，且节点已确认停机或已删除，训练中断：" + core.RedactSecrets(err.Error())
-				} else if j.Message != lostTransportMessage {
-					writeErr = s.updateTraining(monCtx, id, "message = ?", lostTransportMessage)
-				}
+			// 连不上不等于远端已停：节点已删除或在显卡池确认停机时立即结束任务、释放占用，不必等满失联阈值；
+			// 否则满阈值后保留节点占用，标为失联待核并退避继续巡检，用户仍可从停止入口人工终止。
+			missing, verifiedStopped, stateErr := s.nodeReclaimState(monCtx, j.NodeID)
+			if stateErr == nil && (missing || verifiedStopped) {
+				failure = "连不上显卡，且节点已确认停机或已删除，训练中断：" + core.RedactSecrets(err.Error())
+			} else if failures >= lostTransportThreshold && j.Message != lostTransportMessage {
+				writeErr = s.updateTraining(monCtx, id, "message = ?", lostTransportMessage)
 			}
 		} else {
 			failures = 0

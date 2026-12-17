@@ -32,7 +32,7 @@ func TestParallelExitsReportIndependentAttempts(t *testing.T) {
 			if req.RegionCode == "KR" && card == "L4" {
 				step.Outcome, step.HTTPStatus, step.Remaining = "allocated", 200, cards[i+1:]
 				req.OnAttempt(step)
-				return &AllocateResult{AccountID: req.AccountID, ColabEndpoint: "ep", GPUType: "L4-24GB", Mode: "live", ManagedCLI: true, VerifiedVRAMGB: 24}, nil
+				return &AllocateResult{AccountID: req.AccountID, ColabEndpoint: "ep", GPUType: "L4-24GB", Mode: "live", ManagedCLI: true, CLISessionName: "nexus-kr", VerifiedVRAMGB: 24}, nil
 			}
 			step.Outcome, step.HTTPStatus = "no_capacity", 503
 			if i+1 < len(cards) {
@@ -168,7 +168,7 @@ func TestAttemptLogsExplainFallbackAndUnstartedExit(t *testing.T) {
 			}
 		}
 		return &AllocateResult{AccountID: r.AccountID, RuntimeID: "node-l4", ColabEndpoint: "upstream-l4",
-			Mode: "live", ManagedCLI: true, GPUType: "L4-24GB", VerifiedVRAMGB: 24, VRAMTotalGB: 24}, nil
+			Mode: "live", ManagedCLI: true, CLISessionName: "nexus-l4", GPUType: "L4-24GB", VerifiedVRAMGB: 24, VRAMTotalGB: 24}, nil
 	}}
 	env := newRacerTestEnv(t, alloc, regions)
 	registerTestCLIAccount(t, env, "acc-r1")

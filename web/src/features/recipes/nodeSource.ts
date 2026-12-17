@@ -34,6 +34,20 @@ export function isSshNode(node?: NodeSourceLike | null): boolean {
   return isSshSourceType(node?.source_type);
 }
 
+export interface LockableNode {
+  lock_holder?: string | null;
+}
+
+/** 节点是否已被智能体或自动化作业独占认领（lock_holder 非空） */
+export function isExclusivelyLocked(node?: LockableNode | null): boolean {
+  return Boolean(node?.lock_holder?.trim());
+}
+
+/** 部署向导默认自动预选：跳过独占锁节点，与后端自动选卡规则一致；没有可用卡时返回 undefined 保持未选中 */
+export function pickDefaultDeployNode<T extends LockableNode>(nodes: readonly T[], usable: (node: T) => boolean): T | undefined {
+  return nodes.find(node => !isExclusivelyLocked(node) && usable(node));
+}
+
 /** 下拉选项与列表前缀标识 */
 export function nodeSourcePrefix(node?: NodeSourceLike | null): string {
   return isSshNode(node) ? "[自有主机]" : "[云端卡]";

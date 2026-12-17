@@ -264,7 +264,7 @@ func TestUnlimitedOtherWinnerReapsVerifiedPeer(t *testing.T) {
 				c := q.Claims[0]
 				c.Endpoint = "late-ep"
 				card := autoCard(q.AccountID, c.Endpoint)
-				card.ManagedCLI = true
+				card.ManagedCLI, card.CLISessionName = true, c.Name
 				snapshot.Endpoints = []string{c.Endpoint}
 				snapshot.Owned = []*AllocateResult{card}
 				snapshot.BoundClaims = []ReviewClaim{c}

@@ -240,11 +240,17 @@ for asset_path, prefix, default_sub, glob_pat in [
         pf_spoof = run_dir / glob_pat.replace("*", "8091")
         pf_mine.write_text(str(m_mine), encoding="utf-8")
         pf_spoof.write_text(str(m_spoof), encoding="utf-8")
+        # 启动器总会先写同端口进程号文件；按 P1-32，只有端口在监听或该进程存活时路径文件才算在用。
+        pid_mine = run_dir / "nexus_port_8090.pid"
+        pid_mine.write_text(str(os.getpid()), encoding="ascii")
+        proc_self = pathlib.Path("/proc", str(os.getpid()))
 
         def fake_lstat(self):
             if self == pf_spoof:
                 return SimpleNamespace(st_uid=9999, st_mode=stat.S_IFREG | 0o644)
-            if self in (pf_mine, run_dir, cache_dir, m_mine, m_spoof):
+            if self == proc_self:
+                return SimpleNamespace(st_uid=1007, st_mode=stat.S_IFDIR | 0o555)
+            if self in (pf_mine, pid_mine, run_dir, cache_dir, m_mine, m_spoof):
                 return SimpleNamespace(st_uid=1007, st_mode=(stat.S_IFDIR | 0o700) if self.is_dir() else (stat.S_IFREG | 0o600))
             return os.lstat(self)
 

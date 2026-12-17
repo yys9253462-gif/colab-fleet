@@ -918,12 +918,16 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 		if resumable && s.suspendIfNeeded(snap.id, logs) {
 			continue
 		}
-		targetStatus := "cancelled"
 		var curStatus string
 		if err := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM racer_tasks WHERE id=?", snap.id).Scan(&curStatus); err == nil && curStatus == "succeeded" {
-			targetStatus = "succeeded"
+			// 胜卡已入池、仍在首胜后延迟补查：只追加停机告警日志，保留胜卡字段、统计计数和空的结束时间，
+			// 由新进程启动时的重启补查继续核对并释放其余账号的迟到卡。
+			if err := s.persistSucceededLogs(ctx, snap.id, logs); err != nil {
+				log.Printf("[星穹二代] 停机超时写入已胜出任务 %s 告警日志失败：%v", snap.id, err)
+			}
+			continue
 		}
-		if err := s.persistTaskState(ctx, snap.id, targetStatus, logs, nil, 0, 0, 0, 0, nowISO); err != nil {
+		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
 		}
 	}

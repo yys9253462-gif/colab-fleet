@@ -103,7 +103,7 @@ func TestFixedAuditUnavailableCredentials(t *testing.T) {
 			if a == nil || a.APIKey != nil || strings.Contains(string(raw), key) || !strings.Contains(string(raw), tc.reason) {
 				t.Error("在线模型及接入示例不应继续展示不可用的密钥")
 			}
-			if _, err := s.checkModelKey(t.Context(), "simulation", d.ModelName, "openai-video", false, ""); !errors.Is(err, ErrConflict) {
+			if _, err := s.checkModelKey(t.Context(), "simulation", d.ModelName, "openai-video", false, "", nil); !errors.Is(err, ErrConflict) {
 				t.Error("预检与网关鉴权不一致")
 			}
 			if tc.name == "密文缺失" {

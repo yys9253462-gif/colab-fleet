@@ -228,6 +228,20 @@ func (s *Service) persistWinnerNode(
 	return nodeID, err
 }
 
+// persistSucceededLogs 只刷新已胜出且尚未结束任务的日志，不触碰胜卡字段、计数与结束时间。
+func (s *Service) persistSucceededLogs(ctx context.Context, taskID string, logs []RacerLogEntry) error {
+	if s.store == nil || s.store.SQL == nil {
+		return nil
+	}
+	rawLogs, _ := json.Marshal(logs)
+	rawTail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
+	return db.RunWithRetry(ctx, 5, func() error {
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=?
+			WHERE id=? AND status='succeeded' AND finished_at IS NULL`, string(rawLogs), string(rawTail), taskID)
+		return err
+	})
+}
+
 func (s *Service) persistTaskState(
 	ctx context.Context,
 	taskID, status string,
@@ -252,21 +266,32 @@ func (s *Service) persistTaskState(
 	if finishedAt != "" {
 		finArg = finishedAt
 	}
+	// 已入池胜卡的关联字段与统计不可被缺少胜卡信息的写入倒退覆盖（例如停机收尾或恢复补写）。
+	keepWinner := 0
+	if winner == nil && status == "succeeded" {
+		keepWinner = 1
+	}
 	execUpdate := func(runCtx context.Context) error {
 		return db.RunWithRetry(runCtx, 5, func() error {
 			result, err := s.store.SQL.ExecContext(
 				runCtx,
 				`UPDATE racer_tasks
-				 SET status = CASE WHEN status='cancelled' THEN status ELSE ? END, winner_account_id = ?, winner_node_id = ?,
-				     winner_gpu_type = ?, winner_vram_gb = ?,
-				     cancelled_peers_count = ?, released_duplicates_count = ?,
-				     downgrade_rejections = ?, cooldown_skips = ?,
+				 SET status = CASE WHEN status='cancelled' THEN status ELSE ? END,
+				     winner_account_id = CASE WHEN ?=1 AND status='succeeded' THEN winner_account_id ELSE ? END,
+				     winner_node_id = CASE WHEN ?=1 AND status='succeeded' THEN winner_node_id ELSE ? END,
+				     winner_gpu_type = CASE WHEN ?=1 AND status='succeeded' THEN winner_gpu_type ELSE ? END,
+				     winner_vram_gb = CASE WHEN ?=1 AND status='succeeded' THEN winner_vram_gb ELSE ? END,
+				     cancelled_peers_count = CASE WHEN ?=1 AND status='succeeded' THEN MAX(cancelled_peers_count, ?) ELSE ? END,
+				     released_duplicates_count = CASE WHEN ?=1 AND status='succeeded' THEN MAX(released_duplicates_count, ?) ELSE ? END,
+				     downgrade_rejections = CASE WHEN ?=1 AND status='succeeded' THEN MAX(downgrade_rejections, ?) ELSE ? END,
+				     cooldown_skips = CASE WHEN ?=1 AND status='succeeded' THEN MAX(cooldown_skips, ?) ELSE ? END,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
 				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
                     AND NOT (status='cancelled' AND `+PendingWinnerSQL+`)
                     AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
-				status, winAcc, winNode, winGPU, winVRAM,
-				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
+				status, keepWinner, winAcc, keepWinner, winNode, keepWinner, winGPU, keepWinner, winVRAM,
+				keepWinner, cancelledPeers, cancelledPeers, keepWinner, releasedDuplicates, releasedDuplicates,
+				keepWinner, downgradeRejects, downgradeRejects, keepWinner, cooldownSkips, cooldownSkips,
 				string(rawLogs), string(rawTail), finArg, taskID, s.eventSource, status, status,
 			)
 			if err != nil {

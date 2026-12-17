@@ -288,7 +288,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		normQuant = Qwen4NativeKVProfile
 		quantFlags = "--kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8"
 	}
-	isNativeFP8 := isNativeFP8ModelRepo(modelID)
+	isNativeFP8 := IsNativeFP8ModelRepo(modelID)
 	if normQuant == "" && isNativeFP8 {
 		normQuant = "fp8"
 	}

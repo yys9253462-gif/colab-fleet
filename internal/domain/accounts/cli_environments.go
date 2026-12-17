@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -159,7 +160,8 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 	if err != nil {
 		return out, err
 	}
-	if _, err := cliExecutable(); err != nil {
+	cliBin, err := cliExecutable()
+	if err != nil {
 		return out, err
 	}
 	root, err := cliProfilesRoot(s.settings.DataDir, true)
@@ -191,11 +193,48 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 	if err != nil {
 		return out, err
 	}
-	command := "colab-nexus cli-login --environment " + saved
-	if wd, err := os.Getwd(); runtime.GOOS == "linux" && err == nil && wd == "/opt/colab-nexus-v2" {
-		command = "cd /opt/colab-nexus-v2 && sudo -u colab-nexus ./colab-nexus cli-login --environment " + saved
+	host := cliCommandHost{GOOS: runtime.GOOS, CLIBin: cliBin, Home: os.Getenv("HOME")}
+	host.WorkDir, _ = os.Getwd()
+	host.DataDir, _ = filepath.Abs(s.settings.DataDir)
+	if current, err := user.Current(); err == nil {
+		host.User = current.Username
 	}
-	return CLIEnvironmentStart{saved, command, expires}, nil
+	return CLIEnvironmentStart{saved, cliTerminalCommand(saved, host), expires}, nil
+}
+
+// cliCommandHost 是生成终端备用登录命令所需的服务进程信息。
+type cliCommandHost struct {
+	GOOS, WorkDir, User, DataDir, CLIBin, Home string
+}
+
+// 托管安装（install.sh）布局下，服务以专用系统用户运行，数据目录与官方 CLI 路径只由 systemd 单元注入。
+// 管理员从 root 终端执行时要切到同一用户并显式带上这些变量，否则 cli-login 会回退到相对 ./data、
+// 找不到 CLI，或被跨用户写盘护栏拦下。值不满足安全字符集时不拼接，退回通用命令。
+var (
+	cliCommandUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	cliCommandPath = regexp.MustCompile(`^/[A-Za-z0-9._/+-]{1,255}$`)
+)
+
+func cliTerminalCommand(id string, host cliCommandHost) string {
+	command := "colab-nexus cli-login --environment " + id
+	if host.GOOS != "linux" || host.WorkDir != "/opt/colab-nexus-v2" {
+		return command
+	}
+	home := host.Home
+	if home == "" {
+		home = host.DataDir
+	}
+	if !cliCommandUser.MatchString(host.User) {
+		return command
+	}
+	for _, p := range []string{host.DataDir, host.CLIBin, home} {
+		if !cliCommandPath.MatchString(p) || strings.Contains(p, "..") {
+			return command
+		}
+	}
+	return "cd /opt/colab-nexus-v2 && sudo -u " + host.User +
+		" env COLAB_NEXUS_DATA_DIR=" + host.DataDir + " COLAB_NEXUS_CLI_BIN=" + host.CLIBin + " HOME=" + home +
+		" ./colab-nexus cli-login --environment " + id
 }
 
 // BeginCLIProfileLogin leases a pending environment exclusively to the interactive terminal.

@@ -89,6 +89,11 @@ func runProfileCLIFixture(args []string) int {
 			return 0
 		}
 	}
+	if mode, err := os.ReadFile(filepath.Join(dir, "fixture-s53")); err == nil {
+		if rc, handled := runS53CLIFixture(dir, strings.TrimSpace(string(mode)), args); handled {
+			return rc
+		}
+	}
 	if mode, err := os.ReadFile(filepath.Join(dir, "fixture-a45")); err == nil {
 		if rc, handled := runA45CLIFixture(dir, path, strings.TrimSpace(string(mode)), args); handled {
 			return rc

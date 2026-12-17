@@ -26,6 +26,8 @@ interface Draft {
   alias: string;
   login: string;
   commandStyle: "service" | "path";
+  // 托管布局命令含服务用户与路径，需原样保存；通用命令可按编号重建。
+  terminal_command?: string;
 }
 
 const props = defineProps<{ open: boolean; autoResume: boolean; reauthorizeAccount?: AccountOut | null }>();
@@ -104,9 +106,21 @@ function officialCLIAuthLink(raw: unknown): string | undefined {
 
 const safeAuthUrl = computed(() => officialCLIAuthLink(authUrl.value) ?? "");
 
-function loginCommand(id: string, style: Draft["commandStyle"]): string {
-  const binary = style === "service" ? "cd /opt/colab-nexus-v2 && sudo -u colab-nexus ./colab-nexus" : "colab-nexus";
-  return `${binary} cli-login --environment ${id}`;
+function loginCommand(id: string): string {
+  return `colab-nexus cli-login --environment ${id}`;
+}
+
+// 与后端 cliTerminalCommand 的安全字符集一致：切到真实服务用户，并带上服务单元注入的数据目录、CLI 路径与 HOME。
+const servicePath = "/[A-Za-z0-9._/+-]{1,255}";
+const serviceCommandPattern = new RegExp(
+  `^cd /opt/colab-nexus-v2 && sudo -u [a-z_][a-z0-9_-]{0,31} env COLAB_NEXUS_DATA_DIR=${servicePath} COLAB_NEXUS_CLI_BIN=${servicePath} HOME=${servicePath} \\./colab-nexus cli-login --environment (cli-[a-f0-9]{32})$`
+);
+
+function commandStyleOf(id: string, command: unknown): Draft["commandStyle"] | undefined {
+  if (typeof command !== "string") return undefined;
+  if (command === loginCommand(id)) return "path";
+  const match = serviceCommandPattern.exec(command);
+  return match && match[1] === id && !command.includes("..") ? "service" : undefined;
 }
 
 function setMessage(text: string, tone: "info" | "warn" = "warn"): void {
@@ -202,6 +216,7 @@ function restore(): void {
   }
   if (!draft || draft.login !== currentLoginMarker() || !environmentPattern.test(draft.environment_id)
     || typeof draft.alias !== "string" || !["service", "path"].includes(draft.commandStyle)
+    || (draft.commandStyle === "service" && commandStyleOf(draft.environment_id, draft.terminal_command) !== "service")
     || !Number.isFinite(Date.parse(draft.expires_at))) {
     clearEnvironment();
     return;
@@ -215,7 +230,7 @@ function restore(): void {
   setEnvironment({
     environment_id: draft.environment_id,
     expires_at: draft.expires_at,
-    terminal_command: loginCommand(draft.environment_id, draft.commandStyle)
+    terminal_command: draft.commandStyle === "service" && draft.terminal_command ? draft.terminal_command : loginCommand(draft.environment_id)
   });
   void resumeActiveLink(draft.environment_id);
 }
@@ -390,9 +405,8 @@ async function submit(): Promise<void> {
         signal: controller.signal
       });
       if (controller.signal.aborted || currentLoginMarker() !== login) return;
-      const commandStyle = started.terminal_command === loginCommand(started.environment_id, "service") ? "service" : "path";
-      if (!environmentPattern.test(started.environment_id)
-        || started.terminal_command !== loginCommand(started.environment_id, commandStyle)
+      const commandStyle = commandStyleOf(started.environment_id, started.terminal_command);
+      if (!environmentPattern.test(started.environment_id) || !commandStyle
         || !(Date.parse(started.expires_at) > Date.now())) {
         throw new Error("服务器返回了无效的独立授权环境，请刷新重试。");
       }
@@ -402,7 +416,8 @@ async function submit(): Promise<void> {
         alias: cleanAlias,
         environment_id: started.environment_id,
         expires_at: started.expires_at,
-        commandStyle
+        commandStyle,
+        ...(commandStyle === "service" ? { terminal_command: started.terminal_command } : {})
       };
       safeLocal.setItem(draftKey, JSON.stringify(draft));
       setEnvironment(started);

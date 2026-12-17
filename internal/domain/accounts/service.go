@@ -197,7 +197,7 @@ func (s *Service) ResolveRuntimeMode(ctx context.Context) core.RuntimeMode {
 const OccupiedGPUCountSQL = `(SELECT COUNT(*) FROM pool_nodes AS n
 	WHERE n.account_id = accounts.id AND n.mode = ? AND n.source_type = 'colab'
 	AND n.status IN ('running', 'warm', 'orphan')
-	AND UPPER(TRIM(n.gpu_type)) NOT IN ('CPU', 'V5E1', 'V6E1')
+	AND UPPER(TRIM(n.gpu_type)) NOT IN ('', 'NONE', 'CPU', 'VARIANT_CPU', 'V5E1', 'V6E1')
 	AND UPPER(TRIM(n.gpu_type)) NOT LIKE '%TPU%')`
 
 // ListAccounts 列出所有脱敏账号并汇总当前模式全池燃速；默认纯只读零事务查询，仅在检测到已过期批次或余额偏差时按需落库。

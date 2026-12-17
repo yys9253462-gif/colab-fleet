@@ -172,6 +172,9 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode st
 					return err
 				}
 			}
+			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, accountID, c.ep, "扫描二次确认该端点已不在云端，自动关闭提示", now); err != nil {
+				return err
+			}
 			if err := writeAuditInTx(ctx, tx, actor, "pool.node_vanished", c.id, "ok",
 				fmt.Sprintf("节点「%s」在谷歌侧已不存在（两次扫描确认），已标记停止", c.name), nil, nowISO); err != nil {
 				return err

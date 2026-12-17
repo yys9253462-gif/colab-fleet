@@ -427,6 +427,10 @@ func remoteAssignmentsFromSessions(ctx context.Context, cli *colab.CLIProfile, s
 	out := make([]pool.RemoteAssignment, 0, len(sessions))
 	for _, session := range sessions {
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
+		// 与旧网页清单一致：CPU（NONE/CPU/空）会话统一标为 CPU、零显存零费率，扫描只计入已知端点不纳管。
+		if colab.IsCPUAccelerator(session.Accelerator) {
+			spec = colab.GPUSpec{Label: "CPU"}
+		}
 		createdAt := ""
 		if t, ok := cli.SessionCreatedAt(ctx, session.Name, session.Endpoint); ok {
 			createdAt = t.Format("2006-01-02T15:04:05Z")
@@ -446,6 +450,7 @@ func remoteAssignmentsFromSessions(ctx context.Context, cli *colab.CLIProfile, s
 	return out, nil
 }
 
+// 官方 CLI 只能按会话名打开隧道。复核认领的无名迟到实例没有会话名，不能据此开隧道或实测显存。
 func canOpenColabTunnel(opts colab.TunnelConnectOptions) bool {
-	return opts.CLIProfile != nil || (opts.ProxyURL != "" && opts.ProxyToken != "")
+	return (opts.CLIProfile != nil && strings.TrimSpace(opts.CLISessionName) != "") || (opts.ProxyURL != "" && opts.ProxyToken != "")
 }

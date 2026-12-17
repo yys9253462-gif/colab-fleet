@@ -39,9 +39,11 @@ import {
   formatSshEndpoint,
   isSshNode,
   nodeBillingHint,
+  isExclusivelyLocked,
   nodeSourceBadgeClass,
   nodeSourcePrefix,
-  nodeSourceShortLabel
+  nodeSourceShortLabel,
+  pickDefaultDeployNode
 } from "./nodeSource";
 
 type RecipeOut = components["schemas"]["RecipeOut"];
@@ -83,6 +85,7 @@ const forceOverride = ref(false);
 // 忙碌显卡部署策略：coexist（同卡混部保留旧模型）vs replace（替换停用旧模型腾显存）
 const busyStrategy = ref<"coexist" | "replace">("replace");
 const confirmReplaceBusy = ref(false);
+const confirmLockedNode = ref(false);
 const advancedOpen = ref(false);
 const deploying = ref(false);
 const deployError = ref("");
@@ -173,6 +176,8 @@ function needsOccupancyCheck(node: PoolNodeOut) {
 
 const onlineNodes = computed(() => props.nodes.filter(n => n.status === "running" || n.status === "warm")
   .sort((a, b) => {
+    const locked = Number(isExclusivelyLocked(a)) - Number(isExclusivelyLocked(b));
+    if (locked) return locked;
     const incompatible = Number(Boolean(budgetFor(a).block)) - Number(Boolean(budgetFor(b).block));
     if (incompatible) return incompatible;
     const unknown = Number(needsOccupancyCheck(a)) - Number(needsOccupancyCheck(b));
@@ -188,7 +193,7 @@ const capacity = computed(() => chosenNode.value && capacityById.value.get(chose
 const chosenNodeBusyModel = computed(() =>
   capacity.value?.active_deployments ? activeModelByNode.value.get(selectedNodeId.value) || `${capacity.value.active_deployments} 个已有部署` : ""
 );
-const idleFitNode = computed(() => onlineNodes.value.find(n =>
+const idleFitNode = computed(() => onlineNodes.value.find(n => !isExclusivelyLocked(n) &&
   !capacityById.value.get(n.id)?.active_deployments && !activeModelByNode.value.has(n.id) &&
   !needsOccupancyCheck(n) && fitsWithExisting(n.id)
 ));
@@ -239,6 +244,9 @@ const vramStatus = computed(() => {
 });
 
 const blockedByVram = computed(() => Boolean(hardwareBlocked.value) || vramStatus.value?.level === "blocked" && !forceOverride.value);
+// 手动选择被独占认领的显卡时，后端按显式指定放行，需管理员确认会与独占作业争抢显存。
+const chosenNodeLocked = computed(() => isExclusivelyLocked(chosenNode.value));
+const needsLockedConfirm = computed(() => chosenNodeLocked.value && !confirmLockedNode.value);
 const needsReplaceConfirm = computed(
   () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace" && !confirmReplaceBusy.value
 );
@@ -267,6 +275,7 @@ watch([selectedNodeId, estimate], ([nodeId], prev) => {
 function chooseNode(id: string) {
   hasExplicitTarget = true;
   mustReselectNode.value = false;
+  if (id !== selectedNodeId.value) confirmLockedNode.value = false;
   selectedNodeId.value = id;
 }
 
@@ -280,7 +289,7 @@ watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
     }
     return;
   }
-  if (budget) selectedNodeId.value = (idleFitNode.value || nodes.find(n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || "";
+  if (budget) selectedNodeId.value = (idleFitNode.value || pickDefaultDeployNode(nodes, n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || "";
 });
 
 watch(
@@ -291,6 +300,7 @@ watch(
     deployError.value = "";
     forceOverride.value = false;
     confirmReplaceBusy.value = false;
+    confirmLockedNode.value = false;
     advancedOpen.value = false;
     for (const k of Object.keys(formParams)) delete formParams[k];
     for (const p of extractedParams.value) {
@@ -358,13 +368,17 @@ function formatNodeOption(n: PoolNodeOut): string {
   const srcTag = nodeSourcePrefix(n);
   const cap = capacityById.value.get(n.id);
   const busy = activeModelByNode.value.get(n.id);
-  const statusTag = needsOccupancyCheck(n) ? "[占用待核实]"
+  const statusTag = isExclusivelyLocked(n) ? "[已独占]" : needsOccupancyCheck(n) ? "[占用待核实]"
     : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
   return `${srcTag}${statusTag} ${formatNodeLabel(n, ui.privacyMask)} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
 }
 
 async function handleSubmit(): Promise<void> {
   if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value || blockedByKey.value) return;
+  if (needsLockedConfirm.value) {
+    deployError.value = "所选显卡已被独占认领，请先勾选确认或改选其他显卡";
+    return;
+  }
   if (needsReplaceConfirm.value) {
     deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
     return;
@@ -649,6 +663,10 @@ function goRacer(): void {
             <option v-for="node in onlineNodes" :key="node.id" :value="node.id">{{ formatNodeOption(node) }}</option>
           </select>
         </label>
+        <label v-if="chosenNodeLocked" class="flex cursor-pointer items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+          <input v-model="confirmLockedNode" type="checkbox" class="h-4 w-4 accent-amber-600" />
+          <span>该显卡正被智能体或自动化作业独占使用，我确认仍要部署（可能与其争抢显存）</span>
+        </label>
 
         <!-- 承载节点来源与磁盘预算提示条（自有主机取消 195 GB 云盘红线误判与计费焦虑） -->
         <div
@@ -823,7 +841,7 @@ function goRacer(): void {
       <button
         v-if="onlineNodes.length > 0"
         type="button"
-        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm || blockedByKey"
+        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm || needsLockedConfirm || blockedByKey"
         class="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
         :class="chosenNodeBusyModel && busyStrategy === 'replace' ? 'bg-amber-600 hover:bg-amber-500' : 'nexus-btn-primary'"
         @click="void handleSubmit()"

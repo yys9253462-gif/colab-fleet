@@ -54,7 +54,15 @@ func (info *CCUInfo) subscription(tier string) {
 // 仅额外探测，不影响原本可读取的余额。自定义上游不得把其认证发送给另一台主机。
 func (c *Client) probeSubscription(ctx context.Context, accessToken string, info *CCUInfo) {
 	info.SubscriptionStatus = "unavailable"
-	if c.baseURL != DefaultColabBaseURL || ctx.Err() != nil {
+	if c.baseURL != DefaultColabBaseURL {
+		return
+	}
+	c.fetchSubscription(ctx, publicColabBaseURL, accessToken, info)
+}
+
+// fetchSubscription 查询 base 主机上的订阅接口，结果只写入 info 的订阅字段。
+func (c *Client) fetchSubscription(ctx context.Context, base, accessToken string, info *CCUInfo) {
+	if ctx.Err() != nil {
 		return
 	}
 	if until, ok := ctx.Deadline(); ok && time.Until(until) < 5*time.Second {
@@ -62,7 +70,7 @@ func (c *Client) probeSubscription(ctx context.Context, accessToken string, info
 	}
 	check, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(check, http.MethodGet, publicColabBaseURL+"/v1beta/subscription", nil)
+	req, err := http.NewRequestWithContext(check, http.MethodGet, base+"/v1beta/subscription", nil)
 	if err != nil {
 		return
 	}

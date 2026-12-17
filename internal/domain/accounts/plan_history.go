@@ -24,6 +24,9 @@ type planPosting struct {
 	uncertain bool
 	// 仅用于识别 v2.2.48 的延迟落账，来自带采样时间和实扣额的同步审计。
 	auditEnd time.Time
+	// reconcile 表示同步对账写入的「停机估算冲回」或「账号余额调整」。它们按清单返回时刻落账，
+	// 可能晚于余额采样秒，但反映的是该采样本身。
+	reconcile bool
 }
 
 func (s *Service) planPostings(ctx context.Context, id string, from, to time.Time) ([]planPosting, error) {
@@ -49,7 +52,8 @@ func (s *Service) planPostings(ctx context.Context, id string, from, to time.Tim
 		// 同步实扣只在两次证据中间出现独立扣款时使用。停机估算、冲回、
 		// 原因未明的余额调整及其他账务修正均不当作实际使用量或官方过期。
 		clean := adjust == 0 && paid > 0 && strings.HasPrefix(note, LiveBalanceSyncLedgerNotePrefix)
-		out = append(out, planPosting{at: at, paid: paid, uncertain: !clean})
+		reconcile := adjust != 0 || strings.HasPrefix(note, settlementOffsetNotePrefix)
+		out = append(out, planPosting{at: at, paid: paid, uncertain: !clean, reconcile: reconcile})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -67,7 +71,7 @@ func previousDebit(from time.Time, events []planPosting) time.Time {
 		var at time.Time
 		var amount float64
 		for _, post := range events {
-			if !post.auditEnd.IsZero() || !post.at.After(from) || post.at.After(audit.auditEnd) {
+			if !post.auditEnd.IsZero() || post.reconcile || !post.at.After(from) || post.at.After(audit.auditEnd) {
 				continue
 			}
 			if post.uncertain || (!at.IsZero() && !post.at.Equal(at)) {
@@ -85,9 +89,19 @@ func previousDebit(from time.Time, events []planPosting) time.Time {
 
 func intervalCost(from, to time.Time, events []planPosting) grantInterval {
 	previous := previousDebit(from, events)
+	// 起点采样所属那次同步的完成时刻。其间落账的冲回与调整归回起点采样。
+	var sameSync time.Time
+	for _, audit := range events {
+		if !audit.auditEnd.IsZero() && audit.at.Equal(from) && audit.auditEnd.After(sameSync) {
+			sameSync = audit.auditEnd
+		}
+	}
 	var r grantInterval
 	for _, e := range events {
 		if !e.auditEnd.IsZero() || !e.at.After(from) || e.at.After(to) {
+			continue
+		}
+		if e.reconcile && !e.at.After(sameSync) {
 			continue
 		}
 		if e.uncertain {
@@ -145,7 +159,8 @@ func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, 
 				continue
 			}
 			if observed, valid := parseISOUTC(obs.At); valid && !observed.After(at) {
-				if obs.Paid > 0 && observed.Before(at) && (history || observed.Equal(from)) {
+				// 无论本次是否实扣都记录同步边界，供 intervalCost 识别同轮冲回与调整。
+				if observed.Before(at) && (history || observed.Equal(from)) {
 					markers = append(markers, planPosting{at: observed, paid: obs.Paid, auditEnd: at})
 				}
 				at = observed

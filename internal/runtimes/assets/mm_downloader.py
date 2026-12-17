@@ -126,6 +126,19 @@ def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
             raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
     return root
 
+def _stale_path_file(pf, my_uid, proc_root="/proc"):
+    """端口未监听且同目录同端口启动器进程已退出的路径文件为停服残留；读不到 /proc 监听表或出错时保守视为在用。"""
+    try:
+        m, tables = re.match(r"nexus_(?:mm|gguf)_path_(\d+)\.txt$", pf.name), [Path(proc_root, "net", n) for n in ("tcp", "tcp6")]
+        rows = [r.split() for t in tables if t.is_file() for r in t.read_text(encoding="ascii", errors="ignore").splitlines()[1:]]
+        if not m or not any(t.is_file() for t in tables) or any(len(r) > 3 and r[3] == "0A" and r[1].upper().endswith(":%04X" % int(m.group(1))) for r in rows):
+            return False
+        pid = pidf.read_text(encoding="ascii").strip() if (pidf := pf.parent / f"nexus_port_{m.group(1)}.pid").is_file() and not pidf.is_symlink() and (my_uid is None or pidf.lstat().st_uid == my_uid) else ""
+        return not (pid.isdigit() and int(pid) > 1 and Path(proc_root, pid).is_dir() and (my_uid is None or Path(proc_root, pid).lstat().st_uid == my_uid))
+    except (OSError, ValueError):
+        return False
+
+
 def active_protected_dirs(cache_root, path_glob):
     """扫描当前用户私有运行目录与历史 /tmp 中归属当前用户的活跃模型路径文件，避免误删在跑模型且防他人伪造。"""
     protected = set()
@@ -153,7 +166,7 @@ def active_protected_dirs(cache_root, path_glob):
             for pf in sdir.glob(path_glob):
                 if pf.is_symlink() or not pf.is_file():
                     continue
-                if my_uid is not None and pf.lstat().st_uid != my_uid:
+                if (my_uid is not None and pf.lstat().st_uid != my_uid) or _stale_path_file(pf, my_uid):
                     continue
                 raw = pf.read_text(encoding="utf-8", errors="ignore").strip()
                 if not raw:

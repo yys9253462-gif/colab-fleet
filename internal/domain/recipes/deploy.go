@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -21,15 +20,13 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
-var nativeFP8RepoRe = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(?:FP8|NVFP4)(?:$|[^A-Z0-9])`)
-
 var prequantRepoMarkers = []string{
 	"-fp8", "_fp8", ".fp8", "nvfp4", "-awq", "_awq", "-gptq", "_gptq",
 	"-int4", "_int4", "-int8", "_int8", "bnb-4bit", "bnb_4bit", "4bit",
 }
 
 func isNativeFP8Repo(modelID string) bool {
-	return nativeFP8RepoRe.MatchString(strings.TrimSpace(modelID))
+	return runtimes.IsNativeFP8ModelRepo(modelID)
 }
 
 func isPrequantizedRepo(modelID, defaultQuant string) bool {
@@ -179,7 +176,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, protocol)
 
 	// 密钥生成和加密必须早于旧服务的清理。
-	initialFixedVersion, err := s.checkModelKey(ctx, mode, modelName, protocol, req.FixedModelKey, req.ExpectedBinding)
+	replacedIDs := make([]string, len(replacedDeps))
+	for i, d := range replacedDeps {
+		replacedIDs[i] = d.ID
+	}
+	initialFixedVersion, err := s.checkModelKey(ctx, mode, modelName, protocol, req.FixedModelKey, req.ExpectedBinding, replacedIDs)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
@@ -293,6 +294,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		if _, err := advanceGPURevision(ctx, tx, node.ID, mode); err != nil {
 			return err
 		}
+		// 先下线被替换的旧部署并回收其孤立密钥，再按剩余活跃成员决定固定密钥，
+		// 避免把即将销毁的卡当作首成员，或停用仍在服务的其它卡的密钥。
+		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
+			return err
+		}
 		k, err := s.readModelKey(ctx, tx, mode, modelName, "")
 		if err != nil {
 			return err
@@ -316,9 +322,6 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 					return err
 				}
 			}
-		}
-		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
-			return err
 		}
 		issued = nil
 		if k.id == "" {

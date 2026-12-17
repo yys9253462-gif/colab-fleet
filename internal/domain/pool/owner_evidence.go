@@ -211,3 +211,30 @@ func CloseMissingWinnerNotices(ctx context.Context, tx *sql.Tx, id, email string
 	}
 	return nil
 }
+
+// ResolveWinnerNoticesForEndpoint 在显卡池已定位（纳管、复活或清单确认在池）或已确认停机该端点时，
+// 持久关闭同账号同端点、不晚于本次核实时刻的未定位胜卡提示。只靠在池活跃卡做内存过滤时，
+// 节点一旦停机或被清除，旧提示会重新弹出，不限轮数抢卡也无法据此解除隔离。
+func ResolveWinnerNoticesForEndpoint(ctx context.Context, tx *sql.Tx, mode, account, endpoint, reason string, at time.Time) error {
+	account, endpoint = strings.TrimSpace(account), strings.TrimSpace(endpoint)
+	if mode == "" || account == "" || endpoint == "" {
+		return nil
+	}
+	notices, err := pendingWinnerNotices(ctx, tx, mode, account, at)
+	if err != nil {
+		return err
+	}
+	for _, n := range notices {
+		if strings.TrimSpace(n.Endpoint) != endpoint {
+			continue
+		}
+		stamp, err := time.Parse(time.RFC3339Nano, n.CreatedAt)
+		if err != nil || stamp.After(at) {
+			continue
+		}
+		if err := acknowledgeNotice(ctx, tx, n.UnlocatedWinner, "system", reason, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}

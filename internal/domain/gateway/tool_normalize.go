@@ -2502,7 +2502,8 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 				}
 			}
 		}
-		if slot == nil && tcID == "" && tcName == "" && !hasRawIdx && st.lastSlot != nil {
+		// 无索引无 id 的后续帧归入上一槽位；带函数名时仅在上一槽位尚未定名时归入（函数名晚到），否则按新调用拆槽。
+		if slot == nil && tcID == "" && !hasRawIdx && st.lastSlot != nil && (tcName == "" || st.lastSlot.name == "") {
 			slot = st.lastSlot
 		}
 		if slot == nil {
@@ -2564,7 +2565,8 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			}
 			st.idToSlot[slot.id] = slot
 			slot.emittedID = true
-			if tcType == "" {
+			// 首次发射的内容来自槽位累积状态：编号、类型或函数名任一与本帧原文不同（如编号在被扣留的开槽帧里），都必须改写本帧。
+			if tcType != "function" || tcID != slot.id || slot.name != "" && tcName != slot.name {
 				changed = true
 			}
 			slot.emittedType = true

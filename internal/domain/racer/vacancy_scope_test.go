@@ -120,7 +120,7 @@ func TestR43VacancyReboundSinceWinning(t *testing.T) {
 	}
 	a.fn = func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		v := autoCard(r.AccountID, "old")
-		v.ManagedCLI = true
+		v.ManagedCLI, v.CLISessionName = true, "nexus-old"
 		return v, nil
 	}
 	if got := autoRun(t, e, StartRacerRequest{AccountIDs: []string{"acc-r1"}}); got.Status != "succeeded" {

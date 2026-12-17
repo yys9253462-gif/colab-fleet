@@ -68,6 +68,9 @@ type Batch struct {
 
 	expires, granted                    time.Time
 	expired, timeChanged, amountChanged bool
+	// account 由 Load 填入；expiredCU 是本次核算因到期清零的剩余额，落库后用于抵减手工净变动。
+	account   string
+	expiredCU float64
 }
 
 // Batches 是单个账号在同一时刻的批次快照，按到期、授信、编号排序。
@@ -100,6 +103,7 @@ func (b *Batch) prepare(now time.Time) {
 	if b.expired {
 		if b.RemainingCU > 0 {
 			b.amountChanged = true
+			b.expiredCU += b.RemainingCU
 		}
 		b.RemainingCU = 0
 		return

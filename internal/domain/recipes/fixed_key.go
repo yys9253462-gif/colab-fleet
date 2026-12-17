@@ -114,7 +114,8 @@ func (s *Service) validateModelKey(k modelCredential, model string, protocols ..
 }
 
 // 返回预检时的固定密钥版本。真正绑定在下发成功后的事务里按最新状态决定。
-func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol string, want bool, expected string) (string, error) {
+// replaced 为本次将被替换下线的部署，它们不参与选取首个活跃成员。
+func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol string, want bool, expected string, replaced []string) (string, error) {
 	if err := validateFixedModelName(model); err != nil {
 		return "", err
 	}
@@ -136,8 +137,12 @@ func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol strin
 		return "", nil
 	}
 	members, err := s.modelMembers(ctx, q, mode, model)
-	if err != nil || len(members) == 0 {
+	if err != nil {
 		return "", err
+	}
+	members = slices.DeleteFunc(members, func(m modelMember) bool { return slices.Contains(replaced, m.id) })
+	if len(members) == 0 {
+		return "", nil
 	}
 	_, err = s.checkSharedKey(ctx, q, mode, model, members, members[0], protocol)
 	return "", err

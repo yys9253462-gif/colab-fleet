@@ -466,12 +466,16 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 	} else if s.executor != nil {
 		out, err = s.executor.Exec(ctx, node, lang, code, time.Duration(timeoutSec)*time.Second)
 		if err != nil {
-			if out.ExitCode == 0 {
-				out.ExitCode = 1
+			// 执行器报错表示未拿到远端确认的退出码（超时、隧道断连、令牌刷新失败等）。
+			// 不伪造退出码、不写执行历史，按基础设施暂时不可用返回；正常非零退出由执行器以 err == nil 返回。
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ExecutionRecord{}, ctxErr
 			}
-			if out.Stderr == "" {
-				out.Stderr = err.Error()
+			reason := "远端连接中断"
+			if errors.Is(err, context.DeadlineExceeded) {
+				reason = fmt.Sprintf("命令超过 %d 秒未返回", timeoutSec)
 			}
+			return ExecutionRecord{}, fmt.Errorf("%w（%s，未确认远端退出码：%s）", ErrRemoteUnavailable, reason, core.RedactSecrets(err.Error()))
 		}
 	} else {
 		return ExecutionRecord{}, ErrExecutorUnavailable
@@ -490,15 +494,9 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 		CreatedAt:  core.UTCNowISO(),
 	}
 
-	saveCtx := ctx
-	if err == nil {
-		// 进程正常返回了退出码（包括非零退出）；只让结果落库独立于浏览器连接。
-		var cancelSave context.CancelFunc
-		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancelSave()
-	} else if ctx.Err() != nil {
-		return rec, ctx.Err()
-	}
+	// 进程正常返回了退出码（包括非零退出）；只让结果落库独立于浏览器连接。
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelSave()
 	saveErr := db.RunWithRetry(saveCtx, 5, func() error {
 		tx, e := s.store.SQL.BeginTx(saveCtx, nil)
 		if e != nil {

@@ -54,7 +54,7 @@ func TestSubscriptionEntitlements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := client.GetCCUInfo(t.Context(), "fixture")
+	info, err := client.GetCCUInfo(WithSubscriptionProbe(t.Context()), "fixture")
 	if err != nil || !info.BalanceUnavailable {
 		t.Fatal("权益查询不能将未公开的余额当作零")
 	}

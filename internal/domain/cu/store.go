@@ -3,9 +3,12 @@ package cu
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -23,7 +26,7 @@ func Load(ctx context.Context, exec executor, accountID string, now time.Time) (
 	defer rows.Close()
 	var bs Batches
 	for rows.Next() {
-		var b Batch
+		b := Batch{account: accountID}
 		if err := rows.Scan(&b.ID, &b.GrantedCU, &b.RemainingCU, &b.GrantedAt, &b.ExpiresAt, &b.Note); err != nil {
 			return nil, err
 		}
@@ -38,6 +41,9 @@ func Load(ctx context.Context, exec executor, accountID string, now time.Time) (
 
 // SaveChanges 由持有账号锁的调用方在当前事务内保存。只规范日期时不重写余额。
 func (bs Batches) SaveChanges(ctx context.Context, exec executor) error {
+	if err := bs.ReleaseManualExpiry(ctx, exec); err != nil {
+		return err
+	}
 	for _, b := range bs {
 		var err error
 		switch {
@@ -53,6 +59,88 @@ func (bs Batches) SaveChanges(ctx context.Context, exec executor) error {
 		}
 	}
 	return nil
+}
+
+// ReleaseManualExpiry 把本周期手工追加、随后到期清零的剩余额从官方观测快照的手工净变动中抵减。
+// 手工批次从未进入官方余额，它的到期不对应官方下降；不抵减时下次同步会把这笔到期与手工入批
+// 重复扣减，吞掉等额的真实官方扣费。每笔到期额只抵减一次，调用后即清空。
+func (bs Batches) ReleaseManualExpiry(ctx context.Context, exec executor) error {
+	expired := map[string]map[string]float64{}
+	for i := range bs {
+		if bs[i].expiredCU > 0 && bs[i].account != "" {
+			if expired[bs[i].account] == nil {
+				expired[bs[i].account] = map[string]float64{}
+			}
+			expired[bs[i].account][bs[i].ID] += bs[i].expiredCU
+		}
+		bs[i].expiredCU = 0
+	}
+	for account, amounts := range expired {
+		if err := releaseManualExpiry(ctx, exec, account, amounts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 快照字段与 accounts.officialBalanceSnapshot 对应；按原始 JSON 修改，保留其余字段不变。
+const (
+	manualDeltaKey = "manual_batch_delta_cu"
+	manualIDsKey   = "manual_batch_ids"
+)
+
+func releaseManualExpiry(ctx context.Context, exec executor, accountID string, amounts map[string]float64) error {
+	var raw sql.NullString
+	err := exec.QueryRowContext(ctx, `SELECT last_cu_official_snapshot FROM accounts WHERE id = ?`, accountID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return nil
+	}
+	var snap map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw.String), &snap) != nil || snap == nil {
+		return nil
+	}
+	var ids []string
+	if v, ok := snap[manualIDsKey]; !ok || json.Unmarshal(v, &ids) != nil || len(ids) == 0 {
+		return nil
+	}
+	var delta float64
+	if v, ok := snap[manualDeltaKey]; ok {
+		_ = json.Unmarshal(v, &delta)
+	}
+	released := 0.0
+	ids = slices.DeleteFunc(ids, func(id string) bool {
+		if amount, ok := amounts[id]; ok {
+			released += amount
+			return true
+		}
+		return false
+	})
+	if released == 0 {
+		return nil
+	}
+	delta = Round(delta - released)
+	if delta == 0 {
+		delete(snap, manualDeltaKey)
+	} else if snap[manualDeltaKey], err = json.Marshal(delta); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		delete(snap, manualIDsKey)
+	} else if snap[manualIDsKey], err = json.Marshal(ids); err != nil {
+		return err
+	}
+	out, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	_, err = exec.ExecContext(ctx, `UPDATE accounts SET last_cu_official_snapshot = ? WHERE id = ?`, string(out), accountID)
+	return err
 }
 
 // Settle 在现有事务内清理过期批次、扣款和校准账号余额。金额为零时仅做校准。

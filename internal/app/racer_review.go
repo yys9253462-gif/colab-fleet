@@ -183,6 +183,22 @@ func recoveredCard(req racer.ReviewRequest, c racer.ReviewClaim, item colab.List
 	}
 }
 
+func incompleteListedAssignment(row colab.ListedAssignment) bool {
+	return strings.TrimSpace(row.RuntimeProxyInfo.URL) == "" || strings.TrimSpace(row.RuntimeProxyInfo.Token) == "" || strings.TrimSpace(row.Accelerator) == ""
+}
+
+// 清单项缺地址或令牌时整组换用笔记本查询结果，地址与令牌必须来自同一回执，不能拼接。
+func fillListedAssignment(row, linked colab.ListedAssignment) colab.ListedAssignment {
+	if (strings.TrimSpace(row.RuntimeProxyInfo.URL) == "" || strings.TrimSpace(row.RuntimeProxyInfo.Token) == "") && strings.TrimSpace(linked.RuntimeProxyInfo.URL) != "" &&
+		(strings.TrimSpace(linked.RuntimeProxyInfo.Token) != "" || strings.TrimSpace(row.RuntimeProxyInfo.URL) == "") {
+		row.RuntimeProxyInfo = linked.RuntimeProxyInfo
+	}
+	if strings.TrimSpace(row.Accelerator) == "" {
+		row.Accelerator = linked.Accelerator
+	}
+	return row
+}
+
 func bindRecovered(out *racer.ReviewSnapshot, req racer.ReviewRequest, c racer.ReviewClaim, item colab.ListedAssignment) {
 	c.Endpoint = item.Endpoint
 	out.BoundClaims = append(out.BoundClaims, c)
@@ -350,6 +366,12 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 			}
 		} else {
 			if row, ok := pending[claim.Endpoint]; ok && claim.Endpoint != "" {
+				// 端点已写回线索（如上轮延期实测）时清单项可能缺地址、令牌或卡型，按笔记本补齐；查不到时沿用清单项。
+				if claim.NotebookHash != "" && incompleteListedAssignment(row) {
+					if linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator); e == nil && linked != nil && linked.Endpoint == claim.Endpoint {
+						row = fillListedAssignment(row, *linked)
+					}
+				}
 				item = &row
 			} else if claim.NotebookHash != "" {
 				linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator)
@@ -389,12 +411,7 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 					continue
 				}
 				if row, ok := pending[linked.Endpoint]; ok {
-					if row.RuntimeProxyInfo.URL == "" {
-						row.RuntimeProxyInfo = linked.RuntimeProxyInfo
-					}
-					if row.Accelerator == "" {
-						row.Accelerator = linked.Accelerator
-					}
+					row = fillListedAssignment(row, *linked)
 					item = &row
 				} else if !seen[linked.Endpoint] && info != nil && info.AssignmentsCount > len(rows) {
 					if _, duplicate := omitted[linked.Endpoint]; duplicate {

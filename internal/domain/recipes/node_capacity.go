@@ -225,6 +225,21 @@ func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 	node.OccupiedVRAMGB = maxFloat(acc.remainingKnown, maxFloat(0, measured-acc.excludedKnown))
 }
 
+// NodeOccupiedVRAM 返回当前模式下节点在多模型共存口径下不可再分配的显存（GB）：
+// 取实测已用与全部活跃部署动态预估之和的较大值，含无法估算的未知部署时视为整卡占满。
+// nodeID 为空时返回全部在线节点。
+func (s *Service) NodeOccupiedVRAM(ctx context.Context, nodeID string) (map[string]float64, error) {
+	nodes, err := s.capacityNodes(ctx, s.currentMode(ctx), strings.TrimSpace(nodeID), "")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]float64, len(nodes))
+	for _, n := range nodes {
+		out[n.ID] = n.OccupiedVRAMGB
+	}
+	return out, nil
+}
+
 func (s *Service) loadNodeForReconfigureGuard(ctx context.Context, nodeID, mode, excludeID string) (candidateNode, error) {
 	nodes, err := s.capacityNodes(ctx, mode, nodeID, excludeID)
 	if err != nil {

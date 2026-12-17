@@ -63,7 +63,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	req.Name = name
 
 	if len(req.GPUPriority) == 0 {
-		req.GPUPriority = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
+		// 未指定档位时按显存下限选默认档位；下限超过最大显卡时给出明确提示，不套用所选档位的报错。
+		req.GPUPriority = defaultGPUPriority(req.MinVRAMGB)
+		if len(req.GPUPriority) == 0 {
+			return RacerTaskOut{}, fmt.Errorf("%w: 显存下限 %g GB 超过可申请显卡的最大显存 %g GB，请调低显存下限", ErrInvalidRacerInput, req.MinVRAMGB, maxDefaultTierVRAMGB())
+		}
 	}
 	// 派发与验收共用同一份档位：先按实际会发出的型号改写，再去掉显存必不达标的档位。
 	choices := acceptableGPUChoices(req.GPUPriority, req.MinVRAMGB)

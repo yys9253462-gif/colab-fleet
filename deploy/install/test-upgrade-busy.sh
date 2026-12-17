@@ -256,3 +256,45 @@ with sqlite3.connect(sys.argv[1]) as db:
 PY
 pause_races=preflight check_database
 echo '通过：首胜后延迟收尾与待补登记胜卡均严格拦截升级，写入终态后放行。'
+
+# S53 P1-10：收尾等待后续期租约；停旧服务后的最终快照认可已交权（含 -1）的挂起任务并统一刷新为当前租约。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys, time
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE training_jobs SET status='completed'")
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('queued',NULL,NULL,0,0,?,'')", (int(time.time()) + 5,))
+    db.commit()
+PY
+renewed=$(( $(date +%s) + 300 ))
+pause_races=renew pause_lease=$renewed check_database
+python3 -I - "$data/nexus_v2.db" "$renewed" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    got = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()[0]
+    assert got == int(sys.argv[2]), f"S53 收尾后未续期挂起租约：{got}"
+    # 升级开始后才新建、被旧服务停机挂起为 -1 的任务。
+    db.execute("UPDATE racer_tasks SET suspend_requested=-1")
+    db.commit()
+PY
+rm -f -- "$work/stopped.db"
+if ! pause_races=stopped pause_lease=$renewed check_database "$work/stopped.db" >"$work/result" 2>&1; then
+  cat "$work/result" >&2; echo 'S53 停服后的最终快照误判已交权的挂起任务' >&2; exit 1
+fi
+[[ -s $work/stopped.db ]] || { echo 'S53 停服后未生成最终快照' >&2; exit 1; }
+python3 -I - "$data/nexus_v2.db" "$work/stopped.db" "$renewed" <<'PY'
+import sqlite3, sys
+for path in sys.argv[1:3]:
+    with sqlite3.connect(path) as db:
+        got = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()[0]
+        assert got == int(sys.argv[3]), f"S53 停服后未把已交权任务刷新为当前租约：{path} {got}"
+    with sqlite3.connect(sys.argv[1]) as db:
+        db.execute("UPDATE racer_tasks SET status='running',owner_id='worker-3',suspend_requested=0")
+        db.commit()
+PY
+if pause_races=stopped pause_lease=$renewed check_database "$work/stopped2.db" >"$work/result" 2>&1; then
+  echo 'S53 停服后仍有未交权任务时不能放行' >&2; exit 1
+fi
+grep -q '^  elif ! pause_races=stopped check_database "$dest/nexus_v2.db"; then$' "$script" ||
+  { echo 'S53 停旧服务后的最终快照必须使用 stopped 阶段' >&2; exit 1; }
+echo '通过：S53 收尾后续期租约，停服后最终快照认可已交权任务并刷新租约。'

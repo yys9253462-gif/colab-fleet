@@ -29,6 +29,9 @@ var (
 )
 
 func cannotIdentify(card *AllocateResult) bool {
+	if anonymousCLICard(card) {
+		return false
+	}
 	return strings.TrimSpace(card.GPUType) == "" || (card.GPUType == "A100" && card.VerifiedVRAMGB <= 0)
 }
 
@@ -60,6 +63,7 @@ type reviewOutcome struct {
 	clear     bool
 	covered   []ReviewClaim
 	reason    string
+	expected  int // 停止收尾时该账号未闭合线索数，释放的端点数不足时不得闭合全部线索。
 }
 
 // 只有派发器修改调度状态。不同出口的申请线索在发出创建请求前串行写入，跨进程接管时仍然可核对。
@@ -561,6 +565,15 @@ func (c *continuousRun) isolate(id string, until time.Time) {
 		log.Printf("[抢卡] 任务 %s 暂未能写入隔离状态，继续保留原申请线索", c.id)
 	}
 }
+
+// isIsolated 判断账号是否已隔离复查。隔离期间 claim 会拒绝新线索，派发侧据此提前跳过而非报待核对。
+func (c *continuousRun) isIsolated(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.records[id]
+	return r != nil && r.Isolated
+}
+
 func (c *continuousRun) blocked(id string) bool {
 	return c.blockReason(id) != ""
 }
@@ -1062,6 +1075,117 @@ func (c *continuousRun) recheckDelayed(delayed map[string]bool, winner *winnerEn
 		}
 	}
 	return found, left
+}
+
+// settleOpenReviews 在用户停止任务时，对仍在隔离或留有未闭合线索的账号再自动核对一次。
+// 先收下后台复核已排队的结果：带卡结果即使重查失败也要交给调用方释放，已三次稳定的结果直接闭合。
+// 清单与费率符合申请前基线就闭合线索并返回 clean；查到本任务的实例返回 found（附未闭合线索数），
+// 由调用方绑定、双查释放，并只在释放端点数覆盖全部未闭合线索且其余端点符合基线时闭合。
+// 读取失败或结果不确定的账号保持原状，调用方据此保留人工核对提示。
+func (c *continuousRun) settleOpenReviews() (clean []string, found []reviewOutcome) {
+	if c.provider == nil {
+		return nil, nil
+	}
+	c.stop()
+	c.wg.Wait()
+	c.ctx, c.stop = context.WithCancel(c.svc.shutdownContext())
+	c.mu.Lock()
+	clear(c.checking)
+	c.mu.Unlock()
+	queued := map[string]*reviewOutcome{}
+	for _, it := range c.collect() {
+		if len(it.cards) > 0 {
+			q := queued[it.id]
+			if q == nil {
+				q = &reviewOutcome{id: it.id}
+				queued[it.id] = q
+			}
+			q.cards = append(q.cards, it.cards...)
+			q.bound = append(q.bound, it.bound...)
+			q.uncertain = q.uncertain || it.uncertain
+			continue
+		}
+		if it.clear && c.closeReview(it) {
+			clean = append(clean, it.id)
+		}
+	}
+	c.mu.Lock()
+	var ids []string
+	for id, r := range c.records {
+		if r.Isolated || openClaimCount(r.Claims) > 0 || queued[id] != nil {
+			ids = append(ids, id)
+		}
+	}
+	c.mu.Unlock()
+	slices.Sort(ids)
+	for _, id := range ids {
+		q := c.request(id)
+		item := reviewOutcome{id: id, expected: openClaimCount(q.Claims)}
+		if p := queued[id]; p != nil {
+			item.cards, item.bound, item.uncertain = p.cards, p.bound, p.uncertain
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, 25*time.Second)
+		snap, err := c.query(ctx, q)
+		cancel()
+		if err != nil {
+			if len(item.cards) > 0 {
+				item.uncertain = true
+				found = append(found, item)
+			}
+			continue
+		}
+		if len(snap.Owned) == 0 && len(item.cards) == 0 {
+			if matchesBaseline(snap, q.Baseline) && c.closeReview(reviewOutcome{id: id, clear: true, covered: q.Claims}) {
+				clean = append(clean, id)
+			}
+			continue
+		}
+		item.cards = append(item.cards, snap.Owned...)
+		item.bound = append(item.bound, snap.BoundClaims...)
+		item.uncertain = item.uncertain || snap.Uncertain || !matchesBaseline(withoutCards(snap, item.cards), q.Baseline)
+		found = append(found, item)
+	}
+	return clean, found
+}
+
+// openClaimAccounts 返回仍持有未闭合创建线索的账号。它以恢复后的检查点为准，
+// 覆盖代理中断、网页不完整回执与升级恢复等未计入本进程待核对计数的线索。
+func (c *continuousRun) openClaimAccounts() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ids []string
+	for id, r := range c.records {
+		if r != nil && (openClaimCount(r.Claims) > 0 || r.ManualEndpoint != "") {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func openClaimCount(claims []ReviewClaim) int {
+	n := 0
+	for _, cl := range claims {
+		if !cl.Resolved {
+			n++
+		}
+	}
+	return n
+}
+
+// withoutCards 去掉本任务已查到的实例，用于核对其余端点是否仍符合申请前基线。
+func withoutCards(snap ReviewSnapshot, cards []*AllocateResult) ReviewSnapshot {
+	rest := snap
+	rest.Owned = nil
+	rest.BoundClaims = nil
+	rest.Endpoints = slices.DeleteFunc(slices.Clone(snap.Endpoints), func(ep string) bool {
+		return slices.ContainsFunc(cards, func(card *AllocateResult) bool { return card != nil && card.ColabEndpoint == ep })
+	})
+	if len(rest.Endpoints) == 0 {
+		// 剩余用量来自刚查到的实例，释放后由下一次同步核对。
+		rest.Rate = 0
+	}
+	return rest
 }
 
 func hardwareBackoff(n int) time.Duration {

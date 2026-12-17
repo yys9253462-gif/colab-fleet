@@ -6,10 +6,10 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-// 旧网页清单里加速器为 NONE 的实例不应映射成 16 GB T4。
+// 旧网页清单里加速器为 NONE 的实例不应映射成 16 GB T4（S53：改为标记 CPU 保留，由扫描跳过纳管）。
 func TestP1A03LegacyScanMappingSkipsCPU(t *testing.T) {
-	if _, ok := remoteAssignmentFromListed(colab.ListedAssignment{Endpoint: "ep-none", Accelerator: "NONE"}, false); ok {
-		t.Fatal("NONE 实例不应进入扫描结果")
+	if got, ok := remoteAssignmentFromListed(colab.ListedAssignment{Endpoint: "ep-none", Accelerator: "NONE"}, false); !ok || got.GPUType != "CPU" || got.VRAMTotalGB != 0 {
+		t.Fatalf("NONE 实例应标记为 CPU 保留：%+v %v", got, ok)
 	}
 	got, ok := remoteAssignmentFromListed(colab.ListedAssignment{Endpoint: "ep-x", Accelerator: "V100"}, false)
 	if !ok || got.VRAMTotalGB != 0 || got.GPUType == "T4-16GB" {

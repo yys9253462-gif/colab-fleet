@@ -188,7 +188,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 				return nil, huma.Error400BadRequest(err.Error())
 			case errors.Is(err, ErrNodeExecBusy):
 				return nil, huma.NewError(http.StatusTooManyRequests, err.Error())
-			case errors.Is(err, ErrExecutorUnavailable):
+			case errors.Is(err, ErrExecutorUnavailable), errors.Is(err, ErrRemoteUnavailable):
 				return nil, huma.Error503ServiceUnavailable(err.Error())
 			default:
 				return nil, huma.Error500InternalServerError("执行远程命令失败")

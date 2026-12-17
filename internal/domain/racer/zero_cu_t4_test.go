@@ -156,7 +156,7 @@ func TestZeroCUT4AdoptsDiscoveredNodeWithObservedRate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	win := winnerEntry{account: candidateAccount{id: "acc-r1", alias: "测试号"}, res: &AllocateResult{GPUType: "T4-16GB", ColabEndpoint: "ep-test", CUPerHour: .12, ManagedCLI: true, Mode: "live"}}
+	win := winnerEntry{account: candidateAccount{id: "acc-r1", alias: "测试号"}, res: &AllocateResult{GPUType: "T4-16GB", ColabEndpoint: "ep-test", CUPerHour: .12, ManagedCLI: true, CLISessionName: "nexus-zero", Mode: "live"}}
 	id, err := env.svc.persistWinnerNode(t.Context(), "task-t4", &win, StartRacerRequest{ZeroCUT4: true}, false, 300, "2026-01-01")
 	if err != nil || id != "found" {
 		t.Fatalf("未复用原节点: %s %v", id, err)

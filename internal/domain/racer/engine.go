@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -93,7 +94,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 	priorities := req.GPUPriority
 	if len(priorities) == 0 {
-		priorities = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
+		priorities = defaultGPUPriority(req.MinVRAMGB)
 	}
 	// 恢复的旧任务可能保存了未改写的档位，派发与验收按同一份映射核对。
 	priorities = acceptableGPUChoices(priorities, req.MinVRAMGB)
@@ -296,8 +297,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		return true
 	}
 	var cancelPending context.CancelFunc
+	unconfirmedAccounts := map[string]bool{}
 	recordUnconfirmed := func(detail, accID, endpoint, region string) {
 		unconfirmed++
+		unconfirmedAccounts[accID] = true
 		if continuous != nil {
 			continuous.isolate(accID, time.Time{})
 			cleanupWarning = fmt.Sprintf("本次有 %d 条分配或释放回执需要核对，请查看账号和显卡池。", unconfirmed)
@@ -314,10 +317,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		emitFinal("release_unconfirmed", detail, accID, endpoint, region, attempt)
 	}
 	var roundStarted time.Time
-	releaseAllocated := func(result *AllocateResult, reviewed bool) (bool, error, error) {
+	// releaseAllocatedIn 统一登记活跃释放、双查停卡并推进账号同步版本；started 为本地清理时的时间下界。
+	releaseAllocatedIn := func(relCtx context.Context, started time.Time, result *AllocateResult, reviewed bool) (bool, error, error) {
 		if continuous != nil && s.clustered {
 			// 远端停卡无法随事务回滚。先用同一条件更新续租，失权或写库异常时交给接管者核对。
-			check, done := context.WithTimeout(context.WithoutCancel(taskCtx), 4*time.Second)
+			check, done := context.WithTimeout(context.WithoutCancel(relCtx), 4*time.Second)
 			n, err := s.touchOwnerHeartbeat(check, taskID)
 			done()
 			if err != nil || n != 1 {
@@ -325,7 +329,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 		if continuous != nil {
-			held, err := continuous.registered(taskCtx, result)
+			held, err := continuous.registered(relCtx, result)
 			if err != nil {
 				return false, nil, err
 			}
@@ -336,7 +340,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		isCLI := (result.CLISessionName != "" || result.ManagedCLI) && mode == string(core.ModeLive)
 		relID := s.trackActiveRelease(taskID, result.AccountID, result.ColabEndpoint, result.AllocatedRegion, isCLI)
 		defer s.untrackActiveRelease(relID)
-		verified, err := s.releaseWithGuard(taskCtx, ReleaseRequest{
+		verified, err := s.releaseWithGuard(relCtx, ReleaseRequest{
 			Reviewed: reviewed || (continuous != nil && result.ManagedCLI && result.CLISessionName == ""), AccountID: result.AccountID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
 			EndpointURL: result.EndpointURL, CLISessionName: result.CLISessionName, EnforceDoubleCheck: true, Mode: mode,
 			ManagedCLI: result.ManagedCLI,
@@ -344,7 +348,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		if !verified || err != nil {
 			return false, nil, err
 		}
-		return true, s.reconcileReleasedPeer(taskCtx, roundStarted, result), nil
+		return true, s.reconcileReleasedPeer(relCtx, started, result), nil
+	}
+	releaseAllocated := func(result *AllocateResult, reviewed bool) (bool, error, error) {
+		return releaseAllocatedIn(taskCtx, roundStarted, result, reviewed)
 	}
 	reportRelease := func(done releaseOutcome) {
 		card := done.card
@@ -794,6 +801,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					if !continuous.closeReview(item) {
 						continue
 					}
+					// 运行期已三次核清，同步移出待核对集合，避免停止或胜出时残留未确认警告。
+					delete(unconfirmedAccounts, id)
+					if len(unconfirmedAccounts) == 0 {
+						cleanupWarning = ""
+					}
 					emit("account_resumed", "已连续三次确认实例与计费无新增，恢复该账号申请。", id, "", "", attempt)
 				} else if item.stable > 0 {
 					// 正常累积的稳定读数只展示进度，不能据此断言有未定位扣费。
@@ -1197,8 +1209,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						if !allocReq.IsDirect {
 							x.ExitID = allocReq.CandidateID
 						}
-						// 同账号本轮已有不完整回执时，只允许已发出申请补写或闭合自己的线索，不再发出新的创建。
-						if !x.Resolved && webRound.Blocked(id) && !continuous.hasClaim(id, x) {
+						// 同账号本轮已有不完整回执，或账号已进入隔离复查（例如同伴出口代理中断）时，
+						// 只允许已发出申请补写或闭合自己的线索；新的创建尚未发出，直接跳过，不当作待核对回执。
+						if !x.Resolved && (webRound.Blocked(id) || continuous.isIsolated(id)) && !continuous.hasClaim(id, x) {
 							return ErrAccountRechecking
 						}
 						return continuous.claim(id, x)
@@ -1387,6 +1400,21 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if continuous != nil && errors.Is(out.err, colab.ErrAllocationClaimBusy) {
 					continuous.cooldown(out.target.Account.id, continuous.pause("db"))
 					emit("round_waiting", "等待数据库恢复，创建许可尚未保存，本次未申请。", out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				if continuous != nil && errors.Is(out.err, colab.ErrCLIProxyIdle) {
+					// 代理中断，但库内已连续三次核对清单与用量都无新增。保留线索并在后台复查一轮以防迟到实例，
+					// 不计入待核对回执，也不要求用户人工核对；复查干净后自动恢复该账号。
+					continuous.isolate(out.target.Account.id, time.Time{})
+					// 断流的代理出口进入熔断冷却并驱逐坏拨号器，后续轮次改用同国备胎。
+					if c := out.target.Candidate; c != nil && !c.IsDirect && !roundCancelled && roundCtx.Err() == nil && taskCtx.Err() == nil {
+						_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, attempt, out.dialerGen, s.nowUTC())
+						if newlyTripped || out.dialerGen > 0 {
+							dPool.evict(c.NodeID, out.dialerGen)
+						}
+					}
+					emit("account_isolated", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，后台再复查一轮后自动恢复。", out.target.Account.alias),
+						out.target.Account.id, "", regionLabel, attempt)
 					continue
 				}
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
@@ -1721,6 +1749,69 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				winner.account.id, nodeID, regionDisplay, attempt)
 		}
 	} else if finalStatus == "cancelled" {
+		openBefore := []string(nil)
+		if continuous != nil {
+			openBefore = continuous.openClaimAccounts()
+		}
+		// 门禁以检查点中的真实未闭合线索为准，不能只看本进程的待核对计数：代理中断、网页不完整回执、
+		// 升级恢复的线索以及暂存待实测的实例都不计入 unconfirmed，却同样可能已在云端计费。
+		if continuous != nil && (unconfirmed > 0 || len(openBefore) > 0 || len(measurementPeers) > 0) {
+			// 停止后后台复查也随之结束。在写入终态前对仍待核对的账号再自动核对一次，核对干净就关闭提示，
+			// 查到本任务的实例就双查释放，只有确实读不清的账号才保留人工核对提示。
+			clean, found := continuous.settleOpenReviews()
+			for _, id := range clean {
+				delete(unconfirmedAccounts, id)
+				emitFinal("account_resumed", "任务停止后已自动核对：没有新增实例或计费。", id, "", "", attempt)
+			}
+			// 迟到卡可能来自较早轮次，本地清理以任务开始时间为下界；统一走 releaseAllocatedIn
+			// 登记活跃释放并推进账号同步版本，防止在途旧扫描把已停的卡重新纳管。
+			for id, cards := range measurementPeers {
+				// 待实测实例已绑定线索，停止后不再测量，与查到的迟到卡一并双查释放；单独不作闭合依据。
+				found = append(found, reviewOutcome{id: id, cards: cards, uncertain: true})
+			}
+			clear(measurementPeers)
+			seen := map[[2]string]bool{}
+			for _, item := range found {
+				settled := continuous.bind(item)
+				released := map[string]bool{}
+				for _, card := range item.cards {
+					if card == nil || card.AccountID != item.id || card.ColabEndpoint == "" {
+						continue
+					}
+					key := [2]string{item.id, card.ColabEndpoint}
+					if seen[key] {
+						released[card.ColabEndpoint] = true
+						continue
+					}
+					seen[key] = true
+					relCtx, cancel := context.WithTimeout(s.shutdownContext(), 3*time.Minute)
+					ok, localErr, relErr := releaseAllocatedIn(relCtx, taskStarted, card, true)
+					cancel()
+					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "任务停止后自动核对发现本任务的迟到实例，已双重核对并释放。", verified: ok, localErr: localErr, releaseErr: relErr})
+					if ok || errors.Is(relErr, ErrInPool) {
+						released[card.ColabEndpoint] = true
+					} else {
+						settled = false
+					}
+				}
+				// 只有释放（或已入池）的端点数覆盖全部未闭合线索、且其余端点符合基线时才闭合，
+				// 否则同账号尚未建出的线索必须保留，交由人工核对或下次恢复继续核对。
+				if settled && !item.uncertain && len(released) >= item.expected &&
+					continuous.closeReview(reviewOutcome{id: item.id, clear: true, covered: continuous.request(item.id).Claims}) {
+					delete(unconfirmedAccounts, item.id)
+					emitFinal("account_resumed", "任务停止后已自动核对：迟到实例已释放，没有其他新增计费。", item.id, "", "", attempt)
+				}
+			}
+			left := maps.Clone(unconfirmedAccounts)
+			for _, id := range continuous.openClaimAccounts() {
+				left[id] = true
+			}
+			if len(left) > 0 {
+				cleanupWarning = fmt.Sprintf("仍有 %d 个账号的回执自动核对未能确认，请查看账号和显卡池。", len(left))
+			} else if unconfirmed > 0 || len(openBefore) > 0 {
+				cleanupWarning = "已自动核对全部待核对回执，没有新增计费。"
+			}
+		}
 		emitFinal("task_cancelled", fmt.Sprintf("抢卡任务「%s」已停止。%s", req.Name, cleanupWarning), "", "", "", attempt)
 	} else if cleanupWarning != "" {
 		emitFinal("task_failed", cleanupWarning, "", "", "", attempt)

@@ -448,6 +448,8 @@ with tempfile.TemporaryDirectory() as td:
     if "." in target_path.name:
         target_path.write_bytes(b"gguf")
     (run_dir / sys.argv[1].replace("*", "8090")).write_text(str(target_path), encoding="utf-8")
+    # 启动器总会先写同端口进程号文件；按 P1-32，只有端口在监听或该进程存活时路径文件才算在用。
+    (run_dir / "nexus_port_8090.pid").write_text(str(os.getpid()), encoding="ascii")
     os.environ["NEXUS_RUN_DIR"] = str(run_dir)
     protected = ns["active_protected_dirs"](str(root), sys.argv[1])
     assert (root / "model_active").resolve() in protected, f"在跑目录未受保护: {protected}"

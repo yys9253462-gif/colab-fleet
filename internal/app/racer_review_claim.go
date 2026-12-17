@@ -80,7 +80,7 @@ func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, tok
 	}
 	if ctx.Err() != nil {
 		req.WebRound.Recheck(req.AccountID)
-		return ctx.Err()
+		return cancelledWebClaim(ctx, err)
 	}
 	// 后台操作和读取连接信息也可能直接返回限流或授权失败。
 	if gate := racer.WebAccountError(err); gate != nil && receipt.HTTPStatus >= 200 && receipt.HTTPStatus < 300 {
@@ -110,6 +110,15 @@ func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, tok
 	// 立即挡住同账号本轮后续出口，避免在核实之前再发出一次创建。
 	req.WebRound.Incomplete(req.AccountID)
 	return errors.New("创建回执不完整，等待按原线索复核")
+}
+
+// 分配器自身因取消而无法确认创建结果（公开接口停止任务时已登记后台操作名）时，不能抹成纯取消，
+// 否则停止任务后连自动核对都不会执行。已收到 5xx 等回执、仅补查被首胜打断的仍交给胜出后补查。
+func cancelledWebClaim(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+		return errors.Join(ctx.Err(), colab.ErrRuntimeCleanupUnconfirmed)
+	}
+	return ctx.Err()
 }
 
 // 只有能确认没有分配的回执才可删除申请线索。超时、断流和进程未正常返回都留给复核。

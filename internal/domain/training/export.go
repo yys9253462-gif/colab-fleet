@@ -110,6 +110,13 @@ func (s *Service) save(ctx context.Context, j Job) {
 	}
 	out, err := s.runScript(exportCtx, j.NodeID, "export", j.ID, spec, args, 40*time.Minute)
 	if err != nil {
+		// 节点已删除或已确认停机时远端不可能再停止确认，直接结束，不进入待确认停止态继续占用。
+		if errors.Is(err, errStageStopUnconfirmed) && ctx.Err() == nil && !s.isShuttingDown() {
+			if missing, stopped, stateErr := s.nodeReclaimState(ctx, j.NodeID); stateErr == nil && (missing || stopped) {
+				s.failUnlessShuttingDown(ctx, j.ID, "节点已确认停机或已删除，导出训练结果中断："+err.Error())
+				return
+			}
+		}
 		if errors.Is(err, errStageStopUnconfirmed) {
 			if lease, hasLease := leaseFrom(ctx); hasLease && lease.token != "" {
 				dbCtx, cancelDB := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

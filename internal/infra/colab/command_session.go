@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -133,7 +134,9 @@ func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, 
 	}
 	sess.Stderr = stderrBuf
 	command, sess.Stdin = launcherTransport(command, stdin)
+	var killed atomic.Bool
 	stop := context.AfterFunc(ctx, func() {
+		killed.Store(true)
 		_ = sess.Signal(ssh.SIGKILL)
 		_ = sess.Close()
 	})
@@ -153,6 +156,10 @@ func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, 
 	if runErr != nil {
 		var exitErr *ssh.ExitError
 		switch {
+		// 本地已强杀时远端可能先回传 137 等退出码，仍按超时或取消上报，不能当作远端进程自行退出。
+		case killed.Load() && ctx.Err() != nil:
+			result.ExitCode = -1
+			return result, fmt.Errorf("%s执行超时或已取消: %w", label, ctx.Err())
 		case errors.As(runErr, &exitErr):
 			result.ExitCode = exitErr.ExitStatus()
 		case ctx.Err() != nil:

@@ -252,7 +252,7 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 			return err
 		}
 		// 手工入批只改本地余额，记入观测快照，下次同步计算官方变化时剔除。
-		if err := addManualBatchDeltaTx(ctx, tx, accountID, granted); err != nil {
+		if err := addManualBatchDeltaTx(ctx, tx, accountID, granted, batchID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -343,7 +343,7 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 			activeBal = round4(bal)
 		}
 		// 删批造成的本地余额减少记入观测快照，下次同步不会因此吞掉一次真实下降。
-		if err := addManualBatchDeltaTx(ctx, tx, cleanAcc, activeBal-round4(balBefore)); err != nil {
+		if err := addManualBatchDeltaTx(ctx, tx, cleanAcc, activeBal-round4(balBefore), ""); err != nil {
 			return err
 		}
 
@@ -386,6 +386,10 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 		}
 		defer tx.Rollback()
 		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
+			return err
+		}
+		// 先按当前时刻落库到期清零，本周期手工批次的到期额随之抵减手工净变动，再删除。
+		if _, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now); err != nil {
 			return err
 		}
 

@@ -488,6 +488,13 @@ func declaredGatewayProtocol(workflow map[string]any) catalog.Protocol {
 	return catalog.NormalizeDeclaredProtocol(extractStringParam(nil, workflow, "gateway_protocol", ""))
 }
 
+// tts-server 引擎由 multimodal_server.py 承载，只提供语音合成。克隆或社区导入的配方未显式声明协议时，
+// 与内置配方一样按语音合成登记，避免网关把语音转写请求路由过去。
+func isUndeclaredTTSServer(recipe RecipeOut) bool {
+	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
+	return eng == string(catalog.EngineTTSServer) && declaredGatewayProtocol(recipe.WorkflowJSON) == ""
+}
+
 func validateAudioStartCommand(workflow map[string]any) error {
 	if declaredGatewayProtocol(workflow) == catalog.ProtocolAudioTranscriptions {
 		if _, _, managed := resolveManagedASREngine(RecipeOut{WorkflowJSON: workflow}); managed {
@@ -551,7 +558,7 @@ func resolveProtocolAndScopes(recipe RecipeOut) (protocol string, scopes []strin
 	}
 	eng := extractStringParam(nil, recipe.WorkflowJSON, "engine", "")
 	proto := catalog.ResolveProtocol(recipe.Category, eng)
-	if recipe.Builtin && proto == catalog.ProtocolAudio {
+	if proto == catalog.ProtocolAudio && (recipe.Builtin || isUndeclaredTTSServer(recipe)) {
 		proto = catalog.ProtocolAudioSpeech
 	} else if !recipe.Builtin {
 		switch declared := declaredGatewayProtocol(recipe.WorkflowJSON); declared {

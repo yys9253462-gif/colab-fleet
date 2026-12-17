@@ -44,6 +44,7 @@ import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";
 import RecipeFilterBar from "./RecipeFilterBar.vue";
 import {
   isSshNode,
+  isExclusivelyLocked,
   nodeSourceBadgeClass,
   nodeSourcePrefix,
   nodeSourceShortLabel
@@ -157,6 +158,7 @@ function openRunningRecipe(rec: RecipeOut): void {
 }
 
 function guidePriority(node: PoolNodeOut) {
+  if (isExclusivelyLocked(node)) return 3;
   if (busyNodeMap.value.has(node.id)) return 1;
   return isDiscoveredCloud(node) ? 2 : 0;
 }
@@ -309,7 +311,7 @@ function openMatrixFor(rec?: RecipeOut): void {
 function formatNodeTag(node: PoolNodeOut): string {
   const srcTag = nodeSourcePrefix(node);
   const models = busyNodeMap.value.get(node.id);
-  const tag = models?.length
+  const tag = isExclusivelyLocked(node) ? "[已独占]" : models?.length
     ? models.length > 1
       ? `[忙·${models.length}模型]`
       : `[忙·${models[0].split("/").pop()?.slice(0, 10)}]`

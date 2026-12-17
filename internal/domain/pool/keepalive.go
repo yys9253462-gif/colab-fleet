@@ -401,6 +401,11 @@ func (s *Service) executeKeepAliveForNode(
 			if err := RecalculateAccountBurnRateInTx(ctx, tx, accountID, mode, nowISO); err != nil {
 				return err
 			}
+			if sourceType == "colab" {
+				if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, accountID, colabEp, "保活确认该端点云端会话已回收，自动关闭提示", now); err != nil {
+					return err
+				}
+			}
 			writeAuditInTx(ctx, tx, actor, "pool.keep_alive_session_gone", nodeID, "warning",
 				fmt.Sprintf("保活心跳发现节点「%s」云端会话已回收，已自动停机并级联下线关联模型", nodeName), nil, nowISO)
 			return tx.Commit()

@@ -377,20 +377,29 @@ func MaskProxyURL(rawProxy string) string {
 // 规则：
 //  1. 官方燃速 <= 0 或无活跃节点时返回空映射（回退静态参考费率）；
 //  2. 单张活跃卡时 100% 直写谷歌官方实时费率；
-//  3. 多张活跃卡时按静态参考费率权重比例分摊，并通过末项余数修正保证各节点之和精确等于官方总燃速。
+//  3. 多张活跃卡时按静态参考费率权重比例分摊，并通过末项余数修正保证各节点之和精确等于官方总燃速；
+//  4. 同时存在无卡（CPU/None）会话与计费卡时，无卡会话记 0，官方燃速只分给计费卡。
 func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[string]float64 {
 	targetTotal := round2(math.Max(0, officialRate))
 	if targetTotal <= 0 || len(nodes) == 0 {
 		return map[string]float64{}
 	}
-	ordered := make([]rateNode, len(nodes))
-	copy(ordered, nodes)
+	billable, cpu := splitCPURateNodes(nodes)
+	if len(billable) == 0 {
+		billable, cpu = nodes, nil
+	}
+	ordered := make([]rateNode, len(billable))
+	copy(ordered, billable)
 	sort.Slice(ordered, func(i, j int) bool {
 		return ordered[i].ID < ordered[j].ID
 	})
 
 	if len(ordered) == 1 {
-		return map[string]float64{ordered[0].ID: targetTotal}
+		allocated := map[string]float64{ordered[0].ID: targetTotal}
+		for _, n := range cpu {
+			allocated[n.ID] = 0
+		}
+		return allocated
 	}
 
 	type weighted struct {
@@ -443,7 +452,22 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 			allocated[item.id] = remainder
 		}
 	}
+	for _, n := range cpu {
+		allocated[n.ID] = 0
+	}
 	return allocated
+}
+
+// splitCPURateNodes 把无卡（CPU/None/空型号）会话与计费卡分开，张量处理器仍按计费卡处理。
+func splitCPURateNodes(nodes []rateNode) (billable, cpu []rateNode) {
+	for _, n := range nodes {
+		if colab.IsCPUAccelerator(n.GPUType) {
+			cpu = append(cpu, n)
+		} else {
+			billable = append(billable, n)
+		}
+	}
+	return billable, cpu
 }
 
 // ComputeRunwayMetrics 根据账号余额、订阅档位与角色计算各档显卡预计续航小时数及推荐档位。

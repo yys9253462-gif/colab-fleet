@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -350,8 +351,10 @@ func (s *Service) rollbackShutdownResume(taskID string, logs []RacerLogEntry) {
 // 只按原线索读取云端清单，不发新申请：查到未入池的实例就双查释放，查不清就写持久告警，最后写结束时间。
 // held 为告警写入失败、需保留未结束状态的任务。
 func (s *Service) settleRestartedReviews(ctx context.Context) (n int64, held []string, err error) {
-	type pendingTask struct{ id, mode, raw string }
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id,COALESCE(mode,''),COALESCE(review_json,'') FROM racer_tasks
+	type pendingTask struct{ id, mode, raw, created string }
+	// 只处理当前激活模式的任务；其他模式的任务保持未结束，切回原模式重启后再核对，避免演练模式越界操作实机账号。
+	active, modeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id,COALESCE(mode,''),COALESCE(review_json,''),COALESCE(created_at,'') FROM racer_tasks
 	    WHERE status='succeeded' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' AND NOT (`+recoverySQL+`)`)
 	if err != nil {
 		return 0, nil, err
@@ -359,7 +362,7 @@ func (s *Service) settleRestartedReviews(ctx context.Context) (n int64, held []s
 	var tasks []pendingTask
 	for rows.Next() {
 		var t pendingTask
-		if err := rows.Scan(&t.id, &t.mode, &t.raw); err != nil {
+		if err := rows.Scan(&t.id, &t.mode, &t.raw, &t.created); err != nil {
 			rows.Close()
 			return 0, nil, err
 		}
@@ -383,9 +386,14 @@ func (s *Service) settleRestartedReviews(ctx context.Context) (n int64, held []s
 		if len(open) == 0 {
 			continue
 		}
-		left := s.recheckRestartedClaims(ctx, t.id, t.mode, cp, open)
+		if modeErr != nil || t.mode != string(active) {
+			held = append(held, t.id)
+			continue
+		}
+		started, _ := time.Parse(time.RFC3339, t.created)
+		left := s.recheckRestartedClaims(ctx, t.id, t.mode, cp, open, started)
 		if len(left) > 0 {
-			if err := s.warnRestartedClaims(ctx, t.id, t.mode, left); err != nil {
+			if err := s.warnRestartedClaims(ctx, t.id, t.mode, cp, left); err != nil {
 				log.Printf("[星穹二代] 抢卡任务 %s 重启补查告警写入失败: %v", t.id, err)
 				held = append(held, t.id)
 				continue
@@ -409,7 +417,7 @@ func (s *Service) settleRestartedReviews(ctx context.Context) (n int64, held []s
 }
 
 // recheckRestartedClaims 返回仍无法确认的账号。已入池的实例不释放，读数报错、不确定或匹配不足均列入返回值。
-func (s *Service) recheckRestartedClaims(ctx context.Context, taskID, mode string, cp reviewCheckpoint, open map[string]bool) []string {
+func (s *Service) recheckRestartedClaims(ctx context.Context, taskID, mode string, cp reviewCheckpoint, open map[string]bool, started time.Time) []string {
 	c := newContinuousRun(ctx, s, taskID, mode, s.eventSource)
 	defer c.close()
 	c.records = cp.Accounts
@@ -447,6 +455,11 @@ func (s *Service) recheckRestartedClaims(ctx context.Context, taskID, mode strin
 				EndpointURL: card.EndpointURL, CLISessionName: card.CLISessionName, EnforceDoubleCheck: true, Mode: mode, ManagedCLI: card.ManagedCLI})
 			if !ok || err != nil {
 				failed = true
+				continue
+			}
+			// 与运行期退卡一致：推进账号同步版本，防止启动时在途的旧扫描把已停的卡重新纳管。
+			if err := s.reconcileReleasedPeer(ctx, started, card); err != nil {
+				log.Printf("[星穹二代] 抢卡任务 %s 重启补查释放后本地核对失败：%v", taskID, err)
 			}
 		}
 		if failed || snap.Uncertain || matched < expected {
@@ -456,12 +469,81 @@ func (s *Service) recheckRestartedClaims(ctx context.Context, taskID, mode strin
 	return left
 }
 
-func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode string, left []string) error {
+// warnRestartedClaims 按显卡池未定位提示的契约逐条登记告警（单个 account_id 与非空 endpoint），
+// 同时把 review_alert 追加进任务日志并推送事件流，抢卡页与显卡池都能看到。
+func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode string, cp reviewCheckpoint, left []string) error {
 	msg := fmt.Sprintf("抢卡任务在胜卡入池后、补查其他创建请求前中断。重启后仍有 %d 个账号的创建请求无法确认是否建出实例，可能仍在计费。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", len(left))
-	meta, _ := json.Marshal(map[string]any{"account_ids": left, "mode": mode, "phase": "restart_peer_recheck"})
+	type notice struct{ account, endpoint, owner string }
+	var notices []notice
+	for _, id := range left {
+		r := cp.Accounts[id]
+		owner := ""
+		if r != nil && r.Baseline != nil {
+			owner = r.Baseline.Owner
+		}
+		seen := map[string]bool{}
+		if r != nil {
+			for _, cl := range r.Claims {
+				if cl.Resolved {
+					continue
+				}
+				if ep := restartClaimLabel(cl); !seen[ep] {
+					seen[ep] = true
+					notices = append(notices, notice{id, ep, owner})
+				}
+			}
+		}
+		if len(seen) == 0 {
+			notices = append(notices, notice{id, "未定位的创建请求", owner})
+		}
+	}
+	ev := s.publishTaskEvent(ctx, RacerLogEntry{Type: "review_alert", TaskID: taskID, Mode: mode, Message: msg}, false)
 	return db.RunWithRetry(ctx, 5, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,?,'racer.winner_unlocated',?,'warning',?,?,?)`,
-			"aud-"+uuid.NewString(), "system", taskID, msg, string(meta), core.UTCNowISO())
-		return err
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		stamp := core.UTCNowISO()
+		for _, n := range notices {
+			meta := map[string]string{"account_id": n.account, "endpoint": n.endpoint, "mode": mode, "phase": "restart_peer_recheck"}
+			if n.owner != "" {
+				meta["owner"] = n.owner
+			}
+			raw, _ := json.Marshal(meta)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,?,'racer.winner_unlocated',?,'warning',?,?,?)`,
+				"aud-"+uuid.NewString(), "system", taskID, msg, string(raw), stamp); err != nil {
+				return err
+			}
+		}
+		var rawLogs string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(logs_json,'') FROM racer_tasks WHERE id=?`, taskID).Scan(&rawLogs); err != nil {
+			return err
+		}
+		var logs []RacerLogEntry
+		if rawLogs != "" {
+			_ = json.Unmarshal([]byte(rawLogs), &logs)
+		}
+		logs = append(logs, ev)
+		data, _ := json.Marshal(logs)
+		tail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
+		if _, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND status='succeeded' AND finished_at IS NULL`, string(data), string(tail), taskID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
+}
+
+// restartClaimLabel 为未闭合线索给出可核对的标识：已知端点优先，其次 CLI 会话名，均不含凭据。
+func restartClaimLabel(cl ReviewClaim) string {
+	if ep := strings.TrimSpace(cl.Endpoint); ep != "" {
+		return ep
+	}
+	if name := strings.TrimSpace(cl.Name); name != "" {
+		return "CLI 会话 " + name
+	}
+	if cl.Accelerator != "" {
+		return "未定位的 " + cl.Accelerator + " 创建请求"
+	}
+	return "未定位的创建请求"
 }

@@ -832,6 +832,17 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 					return fmt.Errorf("%w: 无法加密保存新密钥", ErrConflict)
 				}
 				inheritedScopes = previousScopes
+			} else if err == nil {
+				// 普通独立密钥停用后重签是泄露止损的常规做法，允许签出新密钥；
+				// 但有效期会原样继承，旧密钥已过期时新密钥也会立即失效，需先续期。
+				if reason := modelKeyBlockReason(1, expires.String, s.nowUTC()); reason != "" {
+					return fmt.Errorf("%w: %s请先在网关密钥管理中续期后再重签", ErrConflict, reason)
+				}
+			}
+			// 管理员收窄过的权限范围随重签保留，不能静默扩回默认全集。
+			var parsedScopes []string
+			if err == nil && json.Unmarshal([]byte(previousScopes), &parsedScopes) == nil && len(parsedScopes) > 0 {
+				inheritedScopes = previousScopes
 			}
 			if strings.TrimSpace(allowed) != "" {
 				inheritedAllowedJSON = allowed

@@ -138,6 +138,9 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 					return err
 				}
 			}
+			if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, account, endpoint, "单卡核对确认该端点已停机，自动关闭提示", now); err != nil {
+				return err
+			}
 			if err := writeAuditInTx(ctx, tx, actor, "pool.node_reconciled", id, "ok",
 				fmt.Sprintf("核对确认云端节点「%s」已消失，已转入 72 小时停机护账窗（补记 %.4f CU，级联下线部署 %d 个）",
 					name, plan.SettledCU, cascaded),
@@ -166,6 +169,9 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 			return err
 		}
 		if err := recordNodeRemovalInTx(ctx, tx, actor, id, name, source, nowISO); err != nil {
+			return err
+		}
+		if err := ResolveWinnerNoticesForEndpoint(ctx, tx, mode, account, endpoint, "单卡核对确认该端点已停机，自动关闭提示", now); err != nil {
 			return err
 		}
 		if mode == string(core.ModeLive) && account != "" {

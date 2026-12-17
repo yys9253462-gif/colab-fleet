@@ -28,7 +28,8 @@ func (s *Service) assembleDeploymentOut(raw deploymentRawRecord, rec *RecipeOut,
 	if rec != nil {
 		out.EngineType = ResolveAdapter(*rec).EngineKind()
 		// 历史内置音频合成部署兼容：旧版 openai-audio 自动识别为 audio-speech，但不影响内置语音转写 ASR。
-		if rec.Builtin && rec.Category == string(catalog.CategoryAudio) && protocol == string(catalog.ProtocolAudio) {
+		// 克隆或社区导入且未声明协议的 tts-server 历史部署同样只提供语音合成。
+		if protocol == string(catalog.ProtocolAudio) && (rec.Builtin && rec.Category == string(catalog.CategoryAudio) || isUndeclaredTTSServer(*rec)) {
 			if declaredGatewayProtocol(rec.WorkflowJSON) == catalog.ProtocolAudioTranscriptions {
 				protocol = string(catalog.ProtocolAudioTranscriptions)
 			} else {
