@@ -90,7 +90,7 @@ func TestPhase2RoutingStrategyNormalizationTransportAndPingStrict2xx(t *testing.
 		t.Fatalf("网关专用连接池参数未达标: %+v", svc.httpClient.Transport)
 	}
 
-	// 2. 线上库遗留策略 health_first 读出自动平滑归一化为 lowest_latency
+	// 2. 线上库遗留策略 health_first 读出自动平滑归一化为默认最优策略 cache_aware
 	_, err := store.SQL.Exec(`
 INSERT INTO system_settings (key, value_json, updated_at)
 VALUES ('gateway_config', '{"routing_strategy":"health_first","timeout_seconds":90,"max_retries":2}', ?)
@@ -99,15 +99,15 @@ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, core.UTCNowISO
 		t.Fatalf("写入遗留网关配置失败: %v", err)
 	}
 	cfg, err := svc.GetConfig(ctx)
-	if err != nil || cfg.RoutingStrategy != "lowest_latency" {
-		t.Fatalf("遗留 health_first 读取未归一化为 lowest_latency: cfg=%+v err=%v", cfg, err)
+	if err != nil || cfg.RoutingStrategy != "cache_aware" {
+		t.Fatalf("遗留 health_first 读取未归一化为 cache_aware: cfg=%+v err=%v", cfg, err)
 	}
 
-	// 3. 写入 health_first 平滑落库为 lowest_latency；写入非法策略严拒 ErrInvalidConfig
+	// 3. 写入 health_first 平滑落库为 cache_aware；写入非法策略严拒 ErrInvalidConfig
 	legacy := "health_first"
 	updated, err := svc.UpdateConfig(ctx, GatewayConfigPatchInput{RoutingStrategy: &legacy})
-	if err != nil || updated.RoutingStrategy != "lowest_latency" {
-		t.Fatalf("写入 health_first 应归一化落库为 lowest_latency: cfg=%+v err=%v", updated, err)
+	if err != nil || updated.RoutingStrategy != "cache_aware" {
+		t.Fatalf("写入 health_first 应归一化落库为 cache_aware: cfg=%+v err=%v", updated, err)
 	}
 	bad := "not_a_real_strategy"
 	if _, err := svc.UpdateConfig(ctx, GatewayConfigPatchInput{RoutingStrategy: &bad}); !errors.Is(err, ErrInvalidConfig) {

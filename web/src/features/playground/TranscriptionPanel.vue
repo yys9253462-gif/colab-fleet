@@ -178,7 +178,7 @@ async function transcribe(): Promise<void> {
     error.value = "请先在顶部选定或手动输入兼容语音转写的模型标识（如 whisper）。";
     errorGuide.value = {
       kind: "no_model",
-      hint: "模型广场已内置 Whisper-Large-v3-Turbo 与 SenseVoice 语音识别配方，点击右侧直达部署。",
+      hint: "模型广场已内置 Qwen3-ASR、Whisper-Large-v3-Turbo 与 SenseVoice 语音识别配方，点击右侧直达部署。",
       action: "deploy_model",
       actionLabel: "去广场部署模型"
     };

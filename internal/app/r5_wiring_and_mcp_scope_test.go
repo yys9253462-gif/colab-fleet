@@ -43,8 +43,8 @@ func TestR5AppWiringBackupGatewayCacheInvalidateAndMCPReadOnlyEndToEnd(t *testin
 	if err != nil {
 		t.Fatalf("读取初始网关配置失败: %v", err)
 	}
-	if cfgBefore.RoutingStrategy != "lowest_latency" || cfgBefore.TimeoutSeconds != 300 {
-		t.Fatalf("期望初始路由策略 lowest_latency（300s），实际 %+v", cfgBefore)
+	if cfgBefore.RoutingStrategy != "cache_aware" || cfgBefore.TimeoutSeconds != 300 {
+		t.Fatalf("期望初始路由策略 cache_aware（300s），实际 %+v", cfgBefore)
 	}
 	if _, err := application.Ledger.RestoreBackup(ctx, ledger.RedactedBackupSnapshot{
 		SchemaVersion: "v2",

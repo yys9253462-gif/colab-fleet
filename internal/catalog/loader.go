@@ -15,8 +15,8 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（含 17 款生图旗舰与 2 款开源语音转写 ASR 配方）。
-const ExpectedBuiltinCount = 62
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（含 17 款生图旗舰与 18 款语音/方言/音乐/ASR 配方）。
+const ExpectedBuiltinCount = 71
 
 var manifestOrder = []string{
 	"models/llm.yaml",
@@ -169,6 +169,26 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		spec, ok := cat.Get(imgID)
 		if !ok || spec.Protocol() != ProtocolImage {
 			return fmt.Errorf("缺少核心 2026 生图旗舰 %s 或协议异常", imgID)
+		}
+	}
+	for _, audID := range []string{
+		"model-qwen3-tts-base",
+		"model-cosyvoice3-0.5b",
+		"model-indextts-2.5",
+		"model-moss-tts-v1.5",
+		"model-acestep-1.5",
+		"model-yue2-3b",
+		"model-drama-3-int4",
+	} {
+		spec, ok := cat.Get(audID)
+		if !ok || spec.Protocol() != ProtocolAudio {
+			return fmt.Errorf("缺少核心 2026 语音/音乐旗舰 %s 或协议异常", audID)
+		}
+	}
+	for _, asrID := range []string{"model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b"} {
+		spec, ok := cat.Get(asrID)
+		if !ok || spec.Protocol() != ProtocolAudioTranscriptions {
+			return fmt.Errorf("缺少核心 2026 语音转写旗舰 %s 或协议异常", asrID)
 		}
 	}
 	return nil

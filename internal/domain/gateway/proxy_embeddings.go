@@ -110,7 +110,11 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
 		}
-		body, respHdr, callErr := s.postJSONToTarget(r.Context(), target, "/v1/embeddings", "向量嵌入引擎", forward, timeout)
+		body, respHdr, callErr := func() ([]byte, http.Header, error) {
+			release := s.beginNodeInFlight(target.NodeID)
+			defer release()
+			return s.postJSONToTarget(r.Context(), target, "/v1/embeddings", "向量嵌入引擎", forward, timeout)
+		}()
 		if callErr == nil {
 			s.RecordNodeSuccess(target.NodeID)
 			var parsed map[string]any

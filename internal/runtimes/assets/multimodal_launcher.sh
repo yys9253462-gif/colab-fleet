@@ -218,10 +218,18 @@ if ! _nexus_venv_ready; then
     _nexus_clean_broken_venv
   fi
   _nexus_venv_rc=0
+  _nexus_venv_py_bin="python3"
+  if [ "$NEXUS_MM_ENV_PROFILE" = "indextts25" ]; then
+    for _cand_py in python3.11 python3.10; do
+      command -v "$_cand_py" >/dev/null 2>&1 && { _nexus_venv_py_bin="$_cand_py"; break; }
+    done
+  fi
   if [ "$NEXUS_MM_ENV_PROFILE" = "chatterbox" ]; then
-    python3 -m venv "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
+    "$_nexus_venv_py_bin" -m venv "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
+  elif [ "$NEXUS_MM_ENV_PROFILE" = "indextts25" ] && [ "$_nexus_venv_py_bin" != "python3" ]; then
+    "$_nexus_venv_py_bin" -m venv "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
   else
-    python3 -m venv --system-site-packages "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
+    "$_nexus_venv_py_bin" -m venv --system-site-packages "$NEXUS_ENV_ROOT" || _nexus_venv_rc=$?
   fi
   if [ "$_nexus_venv_rc" -ne 0 ] || [ ! -x "$NEXUS_ENV_ROOT/bin/python" ] || ! NEXUS_USE_ISOLATED_VENV=1 _nexus_verify_mm_py "$NEXUS_ENV_ROOT/bin/python" || ! "$NEXUS_ENV_ROOT/bin/python" -m pip --version >/dev/null 2>&1; then
     echo "[星穹多模态] 警告：创建隔离虚拟环境未完成（退出码=${_nexus_venv_rc}），已清理残缺目录并回退宿主机环境" >&2
@@ -365,6 +373,7 @@ if "$NEXUS_MM_PY" -c "import hf_transfer" >/dev/null 2>&1; then
 else
   export HF_HUB_ENABLE_HF_TRANSFER="0"
 fi
+{{AUDIO_ENV_SETUP}}
 if ! "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >/dev/null 2>&1; then
   echo "[星穹多模态] 错误：核心依赖导入失败（需要 {{VERIFY_IMPORTS}}）" >&2
   "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >&2
@@ -448,6 +457,12 @@ if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ] || [
 fi
 
 _nexus_verify_mm_py "$NEXUS_MM_PY" || { echo "[安全拦截] 执行前复核多模态解释器属主与父目录链异常，已中止启动" >&2; exit 1; }
+if [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
+  SGL_OMNI_BIN="$(command -v sgl-omni || true)"
+  [ -n "$SGL_OMNI_BIN" ] || { echo "[星穹音频] 错误：未找到 sgl-omni 可执行文件" >&2; exit 1; }
+  echo "[星穹音频] 权重已就绪，正在拉起 SGLang Omni（127.0.0.1:${NEXUS_MM_PORT}）..."
+  exec "$SGL_OMNI_BIN" serve --model-path "$NEXUS_MM_LOCAL_DIR" --host 127.0.0.1 --port "$NEXUS_MM_PORT" --tts_engine.gpu_memory_fraction 0.62 --vocoder.gpu_memory_fraction 0.2
+fi
 echo "[星穹多模态] 权重已就绪，正在拉起并预加载 HTTP 服务（端口 ${NEXUS_MM_PORT}）..."
 exec "$NEXUS_MM_PY" "${NEXUS_RUN_DIR}/nexus_mm_server_${NEXUS_MM_PORT}.py"
 __NEXUS_MM_RUNNER__

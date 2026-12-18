@@ -197,6 +197,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 		return "whisper", "huggingface_hub transformers accelerate", true
 	case "sensevoice_asr":
 		return "sensevoice", "funasr modelscope huggingface_hub", true
+	case "qwen3_asr":
+		return "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate", true
 	}
 	sourceID := strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "source_recipe_id", ""))
 	for _, id := range []string{recipe.ID, sourceID} {
@@ -205,6 +207,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 			return "whisper", "huggingface_hub transformers accelerate", true
 		case "model-funasr-sensevoice-small":
 			return "sensevoice", "funasr modelscope huggingface_hub", true
+		case "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
+			return "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate", true
 		}
 	}
 	if !recipe.Builtin && strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"])) != "" {
@@ -214,6 +218,9 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
 	if (proto == catalog.ProtocolAudioTranscriptions || proto == catalog.ProtocolAudio) && eng == "transformers-audio" {
 		modelLow := strings.ToLower(resolveModelName(recipe, nil))
+		if strings.Contains(modelLow, "qwen3-asr") || strings.Contains(modelLow, "qwen3_asr") {
+			return "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate", true
+		}
 		if strings.Contains(modelLow, "sensevoice") || strings.Contains(modelLow, "funasr") {
 			return "sensevoice", "funasr modelscope huggingface_hub", true
 		}
@@ -261,8 +268,11 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 		}
 		asrDelim := randomHeredocDelimiter("NEXUS_ASR_CODE_", pySrc)
 		verifyMods := "fastapi, uvicorn, numpy, soundfile, huggingface_hub, transformers, accelerate"
+		extraVerCheck := ""
 		if asrEngine == "sensevoice" {
 			verifyMods = "fastapi, uvicorn, numpy, soundfile, funasr, modelscope, huggingface_hub"
+		} else if asrEngine == "qwen3_asr" {
+			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
 		}
 		renderedCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
 			"NEXUS_ASR_ENV_ROOT=\"/opt/nexus-envs/asr-" + asrEngine + "\"\n" +
@@ -278,7 +288,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			"  export PATH=\"$NEXUS_ASR_ENV_ROOT/bin:$PATH\"\n" +
 			"fi\n" +
 			"NEXUS_ASR_CUDA_BEFORE=$(\"$NEXUS_ASR_PY\" -c \"import torch; print(1 if torch.cuda.is_available() else 0)\" 2>/dev/null || echo 0)\n" +
-			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "; from fastapi.dependencies.utils import ensure_multipart_is_installed; ensure_multipart_is_installed()\" >/dev/null 2>&1; then\n" +
+			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "; from fastapi.dependencies.utils import ensure_multipart_is_installed; ensure_multipart_is_installed()" + extraVerCheck + "\" >/dev/null 2>&1; then\n" +
 			"  \"$NEXUS_ASR_PY\" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
 			"fi\n" +
 			"if [ \"$NEXUS_ASR_CUDA_BEFORE\" = \"1\" ]; then\n" +

@@ -22,13 +22,13 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 		t.Fatalf("预期加载 %d 款内置模型，实际为 %d 款", ExpectedBuiltinCount, cat.Len())
 	}
 
-	// 验证五大分类精确分布（音频分类包含 8 款语音合成/音乐 + 2 款开源语音转写 ASR）
+	// 验证五大分类精确分布（音频分类包含 14 款语音合成/克隆/音乐 + 4 款开源语音转写 ASR）
 	wantCounts := map[string]int{
 		"llm":        16,
 		"uncensored": 12,
 		"image":      17,
 		"video":      8,
-		"audio":      9,
+		"audio":      18,
 	}
 	for catName, want := range wantCounts {
 		got := len(cat.ByCategory(catName))
@@ -91,6 +91,29 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 	flux24b, ok := cat.Get("model-flux2-dev-4bit")
 	if !ok || flux24b.Protocol() != ProtocolImage || flux24b.Workflow.GatedAccess {
 		t.Fatalf("FLUX.2-dev 4-bit 免门禁声明异常: ok=%v spec=%+v", ok, flux24b)
+	}
+	for _, audID := range []string{
+		"model-qwen3-tts-base",
+		"model-cosyvoice3-0.5b",
+		"model-indextts-2.5",
+		"model-moss-tts-v1.5",
+		"model-acestep-1.5",
+		"model-yue2-3b",
+		"model-drama-3-int4",
+	} {
+		spec, ok := cat.Get(audID)
+		if !ok || spec.Protocol() != ProtocolAudio || spec.Category != CategoryAudio {
+			t.Fatalf("2026 语音/音乐旗舰 %s 声明异常: ok=%v proto=%s cat=%s", audID, ok, spec.Protocol(), spec.Category)
+		}
+	}
+	for _, asrID := range []string{"model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b"} {
+		spec, ok := cat.Get(asrID)
+		if !ok || spec.Protocol() != ProtocolAudioTranscriptions || spec.DefaultGPU != "T4-16GB" {
+			t.Fatalf("Qwen3-ASR 声明异常: id=%s ok=%v proto=%s gpu=%s", asrID, ok, spec.Protocol(), spec.DefaultGPU)
+		}
+	}
+	if drama, ok := cat.Get("model-drama-3-int4"); !ok || drama.DefaultGPU != "A100-80GB" {
+		t.Fatalf("Drama 3 INT4 默认显卡须为 A100-80GB（GPTQ-Marlin 实测约 57.9 GB），实际 %+v", drama)
 	}
 }
 

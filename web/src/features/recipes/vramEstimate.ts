@@ -131,14 +131,14 @@ export function isTranscriptionRecipe(recipe: {
   const gwProto = typeof wf?.gateway_protocol === "string" ? wf.gateway_protocol.toLowerCase() : "";
   const pipeKind = typeof wf?.pipeline_kind === "string" ? wf.pipeline_kind.toLowerCase() : "";
   const engine = typeof wf?.engine === "string" ? wf.engine.toLowerCase() : "";
-  if (gwProto.includes("transcription") || pipeKind.includes("asr") || pipeKind.includes("whisper") || pipeKind.includes("sensevoice")) {
+  if (gwProto.includes("transcription") || pipeKind.includes("asr") || pipeKind.includes("whisper") || pipeKind.includes("sensevoice") || pipeKind.includes("qwen3_asr")) {
     return true;
   }
   if (engine === "transformers-audio" && (recipe.category || "").toLowerCase() === "audio") {
     return true;
   }
   const sig = `${recipe.id || ""} ${recipe.name || ""} ${recipe.model_repo || ""}`;
-  return /(whisper|sensevoice|paraformer|\basr\b|语音转写|自动语音识别)/i.test(sig);
+  return /(whisper|qwen3[-_]?asr|sensevoice|paraformer|\basr\b|语音转写|自动语音识别)/i.test(sig);
 }
 
 /** 将「模型英文主名 (中文亮点卖点)」优雅拆分为主标题与副亮点行，避免 1440px 卡片截断中文卖点 */
@@ -177,7 +177,7 @@ export function resolveModalityUiMeta(
   if (
     proto.includes("transcription") ||
     proto === "audio-transcriptions" ||
-    /(whisper|sensevoice|paraformer|\basr\b|语音转写|自动语音识别)/i.test(name)
+    /(whisper|qwen3[-_]?asr|sensevoice|paraformer|\basr\b|语音转写|自动语音识别)/i.test(name)
   ) {
     return {
       kind: "transcription",
@@ -194,7 +194,7 @@ export function resolveModalityUiMeta(
   }
 
   if (proto.includes("audio") || cat === "audio") {
-    const isMusic = /music|歌曲|音乐/.test(name);
+    const isMusic = /music|ace[-_]?step|yue2|歌曲|作曲|音乐/.test(name);
     return {
       kind: "audio",
       label: isMusic ? "AI 音乐" : "语音合成",
@@ -366,7 +366,9 @@ export function extractRecipeCapabilityBadges(recipe: {
   if (cat === "audio") {
     if (isTranscriptionRecipe(recipe)) {
       pushBadge("语音转写", "emerald");
-      if (/(99|srt|vtt|字幕|whisper)/.test(haystack)) {
+      if (/(qwen3[-_]?asr|52 语|22 中文方言)/.test(haystack)) {
+        pushBadge("多语种方言", "sky");
+      } else if (/(99|srt|vtt|字幕|whisper)/.test(haystack)) {
         pushBadge("多语种字幕", "sky");
       } else if (/(sensevoice|方言|粤|15 倍|中文转写)/.test(haystack)) {
         pushBadge("中文方言极速", "sky");
@@ -375,20 +377,23 @@ export function extractRecipeCapabilityBadges(recipe: {
       }
       return badges;
     }
-    if (/(minimax[-_]?music|歌曲|唱腔|音乐)/.test(haystack)) {
+    if (/(minimax[-_]?music|ace[-_]?step|yue2|歌曲|作曲|唱腔|音乐)/.test(haystack)) {
       pushBadge("音乐生成", "indigo");
-      pushBadge("带唱腔歌曲", "amber");
+      pushBadge(/(ace[-_]?step|yue2)/.test(haystack) ? "全曲立体声" : "带唱腔歌曲", "amber");
     }
     if (/(voicedesign|voice-design|声音设计|音色设计)/.test(haystack)) {
       pushBadge("声音设计", "indigo");
     }
-    if (/(零样本|语音克隆|声纹克隆|clone|zero-shot|voxcpm|omnivoice|cosyvoice|indextts|f5-tts|chatterbox)/.test(haystack)) {
+    if (/(drama[-_]?3|多角色|广播剧)/.test(haystack)) {
+      pushBadge("多角色剧场", "indigo");
+    }
+    if (/(零样本|语音克隆|声纹克隆|clone|zero-shot|voxcpm|qwen3-tts-12hz-1\.7b-base|omnivoice|cosyvoice|indextts|moss-tts|f5-tts|chatterbox)/.test(haystack)) {
       pushBadge("零样本克隆", "emerald");
     }
     if (/(kokoro|82m|0\.6b|极速|超轻量|轻量)/.test(haystack)) {
       pushBadge("极速轻量", "sky");
     }
-    if (/(customvoice|情感|多角色|多语种|情绪|自然配音|播报)/.test(haystack)) {
+    if (/(customvoice|情感|多角色|多语种|情绪|自然配音|播报|长篇)/.test(haystack)) {
       pushBadge("情感配音", "amber");
     }
     return badges;
@@ -484,9 +489,17 @@ const FLAGSHIP_PRIORITY_PATTERNS: readonly RegExp[] = [
   /qwen[-_]?image/i,
   /wan2\.?2/i,
   /ltx[-_]?2/i,
+  /qwen3[-_]?asr[-_]?1\.7b/i,
   /whisper[-_]?large[-_]?v3[-_]?turbo/i,
   /sensevoice[-_]?small/i,
+  /qwen3[-_]?tts[-_]?12hz[-_]?1\.7b[-_]?base/i,
   /voxcpm2/i,
+  /cosyvoice3/i,
+  /indextts[-_]?2\.5/i,
+  /moss[-_]?tts[-_]?v1\.5/i,
+  /drama[-_]?3/i,
+  /ace[-_]?step/i,
+  /yue2/i,
   /minimax[-_]?music/i
 ];
 
@@ -504,7 +517,12 @@ const FLAGSHIP_BADGE_PATTERNS: readonly RegExp[] = [
   /wan2\.?2.*a14b/i,
   /minimax[-_]?h3/i,
   /ltx[-_]?2/i,
+  /qwen3[-_]?asr[-_]?1\.7b/i,
   /whisper[-_]?large[-_]?v3[-_]?turbo/i,
+  /qwen3[-_]?tts[-_]?12hz[-_]?1\.7b[-_]?base/i,
+  /ace[-_]?step/i,
+  /yue2/i,
+  /drama[-_]?3/i,
   /minimax[-_]?music/i,
   /voxcpm2/i
 ];

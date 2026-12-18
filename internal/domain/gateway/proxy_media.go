@@ -133,7 +133,11 @@ func (s *Service) handleJSONMediaForward(
 			}
 		}
 
-		body, respHeaders, callErr := s.postJSONToTarget(r.Context(), target, upstreamPath, label, forward, timeout)
+		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
+			release := s.beginNodeInFlight(target.NodeID)
+			defer release()
+			return s.postJSONToTarget(r.Context(), target, upstreamPath, label, forward, timeout)
+		}()
 		if callErr == nil {
 			if modality == "image" && expandedPrompt != "" {
 				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
@@ -417,6 +421,14 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			forward["voice"] = "default"
 			if cloneVoice.kind == "lora" {
 				forward["lora_id"] = cloneVoice.id
+			} else if strings.Contains(strings.ToLower(target.ModelName), "drama-3") {
+				refEntry := map[string]any{
+					"audio_path": "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(cloneVoice.audio),
+				}
+				if cloneVoice.refText != "" {
+					refEntry["text"] = cloneVoice.refText
+				}
+				forward["references"] = []map[string]any{refEntry}
 			} else {
 				forward["reference_audio_b64"] = base64.StdEncoding.EncodeToString(cloneVoice.audio)
 				if cloneVoice.refText != "" {
@@ -424,14 +436,19 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		body, respHeaders, callErr := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, timeout)
-		if pushErr, retried := s.retryAfterLoraPush(r.Context(), callErr, cloneVoice, target); retried {
-			if pushErr != nil {
-				callErr = pushErr
-			} else {
-				body, respHeaders, callErr = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, timeout)
+		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
+			release := s.beginNodeInFlight(target.NodeID)
+			defer release()
+			b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, timeout)
+			if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
+				if pushErr != nil {
+					err = pushErr
+				} else {
+					b, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, timeout)
+				}
 			}
-		}
+			return b, h, err
+		}()
 		if callErr == nil {
 			s.RecordNodeSuccess(target.NodeID)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
@@ -511,7 +528,7 @@ func targetSupportsCustomVoice(t RouteTarget, v *resolvedVoice, modelName string
 	if isLora {
 		return false, fmt.Sprintf("「%s」是用 %s 训练的音色，只能用 %s 合成，当前模型是 %s", v.name, catalog.TrainModelLabel(v.trainModel), catalog.TrainModelLabel(v.trainModel), modelName)
 	}
-	return false, fmt.Sprintf("模型 %s 不支持克隆音色「%s」，请改用 VoxCPM2、OmniVoice 或 Chatterbox 部署", modelName, v.name)
+	return false, fmt.Sprintf("模型 %s 不支持克隆音色「%s」，请改用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、Drama-3、OmniVoice 或 Chatterbox 部署", modelName, v.name)
 }
 
 func (s *Service) postJSONToTarget(

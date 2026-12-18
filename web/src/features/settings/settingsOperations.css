@@ -111,7 +111,7 @@
   gap: .875rem;
   min-width: 0;
 }
-.routing-panel .policy-options { grid-template-columns: repeat(5,minmax(0,1fr)); gap: .625rem; }
+.routing-panel .policy-options { grid-template-columns: repeat(4,minmax(0,1fr)); gap: .625rem; }
 .policy-options .policy-choice {
   display: flex;
   flex-direction: column;

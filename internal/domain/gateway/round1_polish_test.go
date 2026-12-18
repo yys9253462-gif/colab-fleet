@@ -342,7 +342,11 @@ func TestHotPathLastUsedThrottleConfigLatencyCacheAndRPMEviction(t *testing.T) {
 		t.Fatalf("UpdateConfig 后配置缓存未即刻刷新，实际 %d", cfgAfterUpdate.TimeoutSeconds)
 	}
 
-	// 4. 验证节点平均延迟 20s 短时缓存与手工失效
+	// 4. 验证节点平均延迟 20s 短时缓存与手工失效（显式切至 lowest_latency 策略以独立验证延迟微缓存）
+	latStrategy := "lowest_latency"
+	if _, err := svc.UpdateConfig(ctx, gateway.GatewayConfigPatchInput{RoutingStrategy: &latStrategy}); err != nil {
+		t.Fatalf("切换 lowest_latency 策略失败: %v", err)
+	}
 	seedGatewayTestNodeAndDeployment(t, store, "n-lat-a", "http://127.0.0.1:9001", "org/CacheModel", "openai-chat")
 	seedGatewayTestNodeAndDeployment(t, store, "n-lat-b", "http://127.0.0.1:9002", "org/CacheModel", "openai-chat")
 	now := core.UTCNowISO()

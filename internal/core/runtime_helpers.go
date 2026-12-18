@@ -117,11 +117,15 @@ func normalizeRuntimeModeLiteral(val string) (RuntimeMode, bool) {
 }
 
 // NormalizeRoutingStrategy 统一校验并平滑归一化统一网关路由策略：
-// 认可五种标准策略 round_robin、lowest_latency、lowest_cost、highest_balance、failover；
-// 对一代遗留值 health_first、least_loaded、priority 及空值平滑映射为 lowest_latency 并返回 (mapped, true)；
+// 认可七种标准策略 least_inflight、cache_aware、round_robin、lowest_latency、lowest_cost、highest_balance、failover；
+// 对一代遗留值 health_first、least_loaded、priority 及空值平滑映射为默认最优策略 cache_aware 并返回 (mapped, true)；
 // 其余非法策略返回 ("", false)。
 func NormalizeRoutingStrategy(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "least_inflight":
+		return "least_inflight", true
+	case "cache_aware":
+		return "cache_aware", true
 	case "round_robin":
 		return "round_robin", true
 	case "lowest_latency":
@@ -133,7 +137,7 @@ func NormalizeRoutingStrategy(raw string) (string, bool) {
 	case "failover":
 		return "failover", true
 	case "", "health_first", "least_loaded", "priority":
-		return "lowest_latency", true
+		return "cache_aware", true
 	default:
 		return "", false
 	}

@@ -217,7 +217,7 @@ func TestExportBackupEmptySectionsKeepDefaultGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap, err := env.svc.ExportBackup(context.Background(), "tester")
-	if err != nil || snap.GatewayConfig == nil || snap.GatewayConfig.RoutingStrategy != "lowest_latency" || !snap.Redacted {
+	if err != nil || snap.GatewayConfig == nil || snap.GatewayConfig.RoutingStrategy != "cache_aware" || !snap.Redacted {
 		t.Fatalf("空站应成功导出默认网关策略与脱敏标记，错误 %v", err)
 	}
 	if snap.RacerPresets == nil || snap.WorkbenchSnippets == nil || snap.CustomRecipes == nil || snap.AccountsSummary == nil {

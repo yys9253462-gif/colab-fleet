@@ -88,7 +88,11 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
+	affinityKey := extractChatAffinityKey(r.Header, payload)
+	if affinityKey == "" {
+		affinityKey = extractChatAffinityKey(r.Header, translated.payload)
+	}
+	targets, strategy, rErr := s.resolveModelTargetsWithAffinity(r.Context(), cfg, modelName, "chat", key.AllowedModels, affinityKey)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, "anthropic", started)
 		return
@@ -135,15 +139,20 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		target := targets[i]
 		lastNodeID = target.NodeID
 		if isStream {
-			sentHeader, sErr := s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, oaiPayload, translated, streamHeaderTimeout, streamIdleTimeout, started)
-			if sErr != nil && !sentHeader && translated.hasToolResultImages {
-				var upErr *UpstreamStatusError
-				if errors.As(sErr, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
-					if fbPayload := getFallbackPayload(); fbPayload != nil {
-						sentHeader, sErr = s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, streamHeaderTimeout, streamIdleTimeout, started)
+			sentHeader, sErr := func() (bool, error) {
+				release := s.beginNodeInFlight(target.NodeID)
+				defer release()
+				sh, err := s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, oaiPayload, translated, streamHeaderTimeout, streamIdleTimeout, started)
+				if err != nil && !sh && translated.hasToolResultImages {
+					var upErr *UpstreamStatusError
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
+						if fbPayload := getFallbackPayload(); fbPayload != nil {
+							sh, err = s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, streamHeaderTimeout, streamIdleTimeout, started)
+						}
 					}
 				}
-			}
+				return sh, err
+			}()
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -160,17 +169,22 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		} else {
 			activePayload := oaiPayload
 			activeMeta := translated
-			oaiResp, callErr := s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
-			if callErr != nil && translated.hasToolResultImages {
-				var upErr *UpstreamStatusError
-				if errors.As(callErr, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
-					if fbPayload := getFallbackPayload(); fbPayload != nil {
-						activePayload = fbPayload
-						activeMeta = *fallbackTranslated
-						oaiResp, callErr = s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+			oaiResp, callErr := func() (map[string]any, error) {
+				release := s.beginNodeInFlight(target.NodeID)
+				defer release()
+				resp, err := s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+				if err != nil && translated.hasToolResultImages {
+					var upErr *UpstreamStatusError
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
+						if fbPayload := getFallbackPayload(); fbPayload != nil {
+							activePayload = fbPayload
+							activeMeta = *fallbackTranslated
+							resp, err = s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+						}
 					}
 				}
-			}
+				return resp, err
+			}()
 			if callErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				thinking, text, toolUses, stopReason := extractOpenAIAssistantPartsWithMeta(oaiResp, activeMeta)

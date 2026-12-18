@@ -133,6 +133,7 @@ func MultimodalServerSource() string {
 	parts := []string{
 		mustReadAsset("multimodal_core.py"),
 		mustReadAsset("multimodal_image_flagships.py"),
+		mustReadAsset("multimodal_audio_flagships.py"),
 		mustReadAsset("multimodal_pipelines.py"),
 		mustReadAsset("multimodal_video_image.py"),
 		mustReadAsset("multimodal_voices.py"),
@@ -205,6 +206,18 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 	switch {
 	case pipeKind == "modular_minimax_music3", strings.Contains(sig, "minimax-music"):
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, soundfile, einops"
+	case pipeKind == "cosyvoice3", strings.Contains(sig, "cosyvoice3"), strings.Contains(sig, "fun-cosyvoice"):
+		return "cosyvoice3", "cosyvoice.cli.cosyvoice, fastapi, uvicorn, soundfile"
+	case pipeKind == "indextts25", strings.Contains(sig, "indextts-2.5"), strings.Contains(sig, "indextts2.5"), strings.Contains(sig, "indextts-2_5"):
+		return "indextts25", "indextts.infer_v2_5, fastapi, uvicorn, soundfile"
+	case pipeKind == "moss_tts", strings.Contains(sig, "moss-tts"):
+		return "moss-tts", "transformers, accelerate, fastapi, uvicorn, soundfile"
+	case pipeKind == "acestep15", strings.Contains(sig, "ace-step"), strings.Contains(sig, "acestep"):
+		return "acestep15", "acestep.inference, fastapi, uvicorn, soundfile"
+	case pipeKind == "yue2", strings.Contains(sig, "yue2"):
+		return "yue2", "yue2, fastapi, uvicorn, soundfile"
+	case pipeKind == "drama3_sglang_omni", strings.Contains(sig, "drama-3"):
+		return "sglang-omni", "huggingface_hub, torch"
 	case strings.Contains(sig, "qwen-tts"), strings.Contains(sig, "qwen3-tts"), strings.Contains(sig, "qwen_tts"):
 		return "qwen-tts", "qwen_tts, fastapi, uvicorn, soundfile"
 	case strings.Contains(sig, "voxcpm"):
@@ -480,6 +493,18 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 			pipeKind = "modular_flux3"
 		case strings.Contains(low, "minimax-music"):
 			pipeKind = "modular_minimax_music3"
+		case strings.Contains(low, "cosyvoice3"), strings.Contains(low, "fun-cosyvoice"):
+			pipeKind = "cosyvoice3"
+		case strings.Contains(low, "indextts-2.5"), strings.Contains(low, "indextts2.5"), strings.Contains(low, "indextts-2_5"):
+			pipeKind = "indextts25"
+		case strings.Contains(low, "moss-tts"):
+			pipeKind = "moss_tts"
+		case strings.Contains(low, "ace-step"), strings.Contains(low, "acestep"):
+			pipeKind = "acestep15"
+		case strings.Contains(low, "yue2"):
+			pipeKind = "yue2"
+		case strings.Contains(low, "drama-3"):
+			pipeKind = "drama3_sglang_omni"
 		}
 	}
 	preferFP16 := "0"
@@ -514,6 +539,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{VERIFY_IMPORTS}}", verifyImports,
 		"{{MULTIMODAL_SERVER_PY}}", strings.TrimRight(MultimodalServerSource(), "\n"),
 		"{{MM_DOWNLOADER_PY}}", mustReadAsset("mm_downloader.py"),
+		"{{AUDIO_ENV_SETUP}}", mustReadAsset("multimodal_audio_setup.sh"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
 	)
@@ -570,8 +596,10 @@ func VoiceTrainScript() string {
 	return mustReadAsset("voice_train_core.py") + "\n" + mustReadAsset("voice_train.py") + "\n"
 }
 
-// TranscriptionServer 返回两种内置语音识别引擎共用的字幕服务。
-func TranscriptionServer() string { return mustReadAsset("transcription_server.py") }
+// TranscriptionServer 返回全部内置语音识别引擎（Whisper / SenseVoice / Qwen3-ASR）共用的字幕服务。
+func TranscriptionServer() string {
+	return mustReadAsset("transcription_qwen3.py") + "\n" + mustReadAsset("transcription_server.py") + "\n"
+}
 
 func normalizeHFEndpoint(endpoint string) string {
 	if strings.EqualFold(strings.TrimRight(endpoint, "/"), "https://huggingface.co") {

@@ -2,7 +2,7 @@
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { CheckCircle2, Coins, Gauge, GitBranch, Network, RefreshCw, Save, Wallet } from "lucide-vue-next";
+import { Activity, CheckCircle2, Coins, Gauge, GitBranch, Layers, Network, RefreshCw, Save, Wallet } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime } from "@/shared/utils/format";
@@ -11,6 +11,16 @@ import type { components } from "@/shared/api/schema.generated";
 type GatewayConfig = components["schemas"]["GatewayConfig"];
 
 const ROUTING_OPTIONS = [
+  {
+    key: "cache_aware", icon: Layers,
+    name: "缓存亲和 · 忙时溢出（默认最优）",
+    desc: "同对话/智能体优先复用同卡前缀缓存，拥堵差 ≥2 并发自动溢流到闲卡"
+  },
+  {
+    key: "least_inflight", icon: Activity,
+    name: "最少实时并发",
+    desc: "优先分发至此刻正在处理请求最少的健康显卡，长短请求自动错开"
+  },
   {
     key: "lowest_latency", icon: Gauge,
     name: "最低延迟优先",
@@ -42,7 +52,7 @@ const VALID_STRATEGY_SET = new Set(ROUTING_OPTIONS.map((o) => o.key));
 const ui = useUiStore();
 const queryClient = useQueryClient();
 
-const routingStrategy = ref("lowest_latency");
+const routingStrategy = ref("cache_aware");
 const normalizedLegacyStrategy = ref("");
 const threshold = ref(3);
 const cooldownSec = ref(60);
@@ -76,7 +86,7 @@ watch(
       routingStrategy.value = raw;
       normalizedLegacyStrategy.value = "";
     } else {
-      routingStrategy.value = "lowest_latency";
+      routingStrategy.value = "cache_aware";
       normalizedLegacyStrategy.value = raw || "（空配置）";
     }
     threshold.value = cfg.circuit_breaker_threshold;
@@ -138,13 +148,13 @@ const saveGatewayMutation = useMutation({
       v-if="normalizedLegacyStrategy"
       class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-700 dark:text-amber-300"
     >
-      检测到一代遗留路由策略 <code class="font-mono">{{ normalizedLegacyStrategy }}</code>，已自动为您对齐高亮为「最低延迟优先」，点击下方保存即可持久化更新。
+      检测到一代遗留路由策略 <code class="font-mono">{{ normalizedLegacyStrategy }}</code>，已自动为您对齐高亮为「缓存亲和 · 忙时溢出」，点击下方保存即可持久化更新。
     </div>
 
-    <!-- 首次加载骨架占位（与五选一路由卡片及四格参数等高，杜绝切入网关子页签闪现默认值跳动） -->
+    <!-- 首次加载骨架占位（与七选一路由卡片及四格参数等高，杜绝切入网关子页签闪现默认值跳动） -->
     <div v-if="gwConfigQuery.isLoading.value && !gwConfigQuery.data.value" class="space-y-4">
       <div class="policy-options">
-        <div v-for="i in 5" :key="i" class="nexus-skeleton h-20 w-full rounded-xl" />
+        <div v-for="i in 7" :key="i" class="nexus-skeleton h-20 w-full rounded-xl" />
       </div>
       <div class="routing-fields">
         <div v-for="i in 4" :key="i" class="nexus-skeleton h-14 w-full rounded-xl" />
@@ -154,7 +164,7 @@ const saveGatewayMutation = useMutation({
     <QueryErrorBanner v-else-if="gwConfigQuery.isError.value || !gwConfigQuery.data.value"
       title="无法读取网关配置，已暂停编辑" :retrying="gwConfigQuery.isFetching.value" @retry="gwConfigQuery.refetch()" />
     <template v-else>
-    <!-- 五选一路由策略卡片 -->
+    <!-- 七选一路由策略卡片 -->
     <div class="policy-options" role="group" aria-label="网关路由策略">
       <button
         v-for="opt in ROUTING_OPTIONS"

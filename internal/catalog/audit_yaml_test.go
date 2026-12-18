@@ -106,15 +106,22 @@ func TestAuditAllModelsYAMLSecurityBaseline(t *testing.T) {
 func TestAudioControlsCustomVoiceValidation(t *testing.T) {
 	// 1. SupportsCustomVoice 能力声明核验
 	wantCustom := map[string]bool{
-		"openbmb/VoxCPM2":                       true,
-		"ResembleAI/chatterbox":                 true,
-		"Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice":  true,
-		"Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign":  true,
-		"k2-fsa/OmniVoice":                      true,
-		"hexgrad/Kokoro-82M":                    false,
-		"MiniMaxAI/MiniMax-Music3":              false,
-		"SWivid/F5-TTS":                         false,
-		"unknown/custom-model":                  false,
+		"openbmb/VoxCPM2":                      true,
+		"ResembleAI/chatterbox":                true,
+		"Qwen/Qwen3-TTS-12Hz-1.7B-Base":        true,
+		"Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice": true,
+		"Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign": true,
+		"FunAudioLLM/Fun-CosyVoice3-0.5B-2512": true,
+		"IndexTeam/IndexTTS-2.5":               true,
+		"OpenMOSS-Team/MOSS-TTS-v1.5":          true,
+		"fishaudio/drama-3-int4":               true,
+		"ACE-Step/Ace-Step1.5":                 false,
+		"m-a-p/YuE2-3B":                        false,
+		"k2-fsa/OmniVoice":                     true,
+		"hexgrad/Kokoro-82M":                   false,
+		"MiniMaxAI/MiniMax-Music3":             false,
+		"SWivid/F5-TTS":                        false,
+		"unknown/custom-model":                 false,
 	}
 	for model, want := range wantCustom {
 		if got := BuiltinAudioControls(model).SupportsCustomVoice(); got != want {

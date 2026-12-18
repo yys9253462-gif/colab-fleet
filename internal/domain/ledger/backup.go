@@ -65,7 +65,7 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 
 	// 尚未设置网关策略时沿用与推理网关相同的默认值。
 	gw := BackupGatewayConfigSection{
-		RoutingStrategy:               "lowest_latency",
+		RoutingStrategy:               "cache_aware",
 		CircuitBreakerThreshold:       3,
 		CircuitBreakerCooldownSeconds: 60,
 		MaxRetries:                    2,

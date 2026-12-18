@@ -19,8 +19,8 @@ const (
 	MaxAudioVoiceChars = 512
 	// MaxRequestModelBytes 全部 /v1/* 请求中 model 字段最大允许字节数，防超大模型名灌爆审计队列与数据库。
 	MaxRequestModelBytes = 256
-	// DefaultRoutingStrategy 默认智能路由策略。
-	DefaultRoutingStrategy = "lowest_latency"
+	// DefaultRoutingStrategy 默认智能路由策略（缓存亲和 + 忙时自动溢出）。
+	DefaultRoutingStrategy = "cache_aware"
 	// PlaygroundArtifactTrimBytes 试验场列表默认裁剪内联 data: URI 的字节阈值（4096 字节）。
 	PlaygroundArtifactTrimBytes = 4096
 )

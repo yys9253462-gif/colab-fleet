@@ -147,6 +147,7 @@ type Service struct {
 	lastUsedInterval    time.Duration
 
 	rrCursor atomic.Uint64
+	inflight sync.Map // map[string]*atomic.Int64：热路径无锁记录各节点实时在途请求数
 
 	circuitMu sync.RWMutex
 	circuits  map[string]*circuitState

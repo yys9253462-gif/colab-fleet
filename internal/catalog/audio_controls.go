@@ -58,7 +58,7 @@ func (c AudioControls) ValidateCustomVoice(custom CustomVoiceSpec) error {
 		return nil
 	}
 	if !c.Clone {
-		return fmt.Errorf("当前模型不支持克隆音色「%s」，请改用 VoxCPM2、OmniVoice 或 Chatterbox 部署", name)
+		return fmt.Errorf("当前模型不支持克隆音色「%s」，请改用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、Drama-3、OmniVoice 或 Chatterbox 部署", name)
 	}
 	return nil
 }
@@ -138,6 +138,20 @@ func BuiltinAudioControls(model string) AudioControls {
 		return AudioControls{voice: "qwen", TrainFamily: "qwen3tts"}
 	case "qwen/qwen3-tts-12hz-1.7b-voicedesign", "qwen3-tts-12hz-1.7b-voicedesign":
 		return AudioControls{voice: "description", TrainFamily: "qwen3tts"}
+	case "qwen/qwen3-tts-12hz-1.7b-base", "qwen3-tts-12hz-1.7b-base":
+		return AudioControls{Clone: true}
+	case "funaudiollm/fun-cosyvoice3-0.5b-2512", "fun-cosyvoice3-0.5b-2512":
+		return AudioControls{Clone: true, voice: "description"}
+	case "indexteam/indextts-2.5", "indextts-2.5":
+		return AudioControls{Speed: true, Clone: true}
+	case "openmoss-team/moss-tts-v1.5", "moss-tts-v1.5":
+		return AudioControls{Clone: true, voice: "description"}
+	case "ace-step/ace-step1.5", "ace-step1.5":
+		return AudioControls{Steps: true, Seed: true, voice: "description"}
+	case "m-a-p/yue2-3b", "yue2-3b":
+		return AudioControls{Seed: true, voice: "description"}
+	case "fishaudio/drama-3-int4", "drama-3-int4":
+		return AudioControls{Clone: true}
 	case "k2-fsa/omnivoice", "omnivoice":
 		return AudioControls{Speed: true, Clone: true, voice: "description", TrainFamily: "omnivoice"}
 	case "minimaxai/minimax-music3", "minimax-music3":

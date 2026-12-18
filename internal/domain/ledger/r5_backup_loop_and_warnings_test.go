@@ -17,7 +17,7 @@ func TestR5BackupExportImportDedupeSnippetsWarningsAndGatewayCacheHook(t *testin
 	if err != nil {
 		t.Fatalf("空站导出脱敏备份失败: %v", err)
 	}
-	if emptySnap.GatewayConfig == nil || emptySnap.GatewayConfig.RoutingStrategy != "lowest_latency" || emptySnap.GatewayConfig.TimeoutSeconds != 300 {
+	if emptySnap.GatewayConfig == nil || emptySnap.GatewayConfig.RoutingStrategy != "cache_aware" || emptySnap.GatewayConfig.TimeoutSeconds != 300 {
 		t.Fatalf("空站导出备份必须带出与推理网关同源的默认 gateway_config，实际: %+v", emptySnap.GatewayConfig)
 	}
 

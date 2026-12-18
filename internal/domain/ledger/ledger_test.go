@@ -274,7 +274,7 @@ func TestRoutingStrategyNormalizationKeepAliveRangeAndWebhookEncryption(t *testi
 	ctx := context.Background()
 	nowISO := core.UTCNowISO()
 
-	// 1. API-P0-01：线上遗留 health_first 策略导出后平滑归一化为 lowest_latency，还原标准策略 failover 与遗留 health_first 均成功，非法策略严返 400。
+	// 1. API-P0-01：线上遗留 health_first 策略导出后平滑归一化为 cache_aware，还原标准策略 failover 与遗留 health_first 均成功，非法策略严返 400。
 	_, _ = env.store.SQL.ExecContext(ctx, `
 		INSERT INTO gateway_config (id, routing_strategy, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, max_retries, timeout_seconds, updated_at)
 		VALUES (1, 'health_first', 3, 60, 2, 300, ?)
@@ -286,8 +286,8 @@ func TestRoutingStrategyNormalizationKeepAliveRangeAndWebhookEncryption(t *testi
 	}
 	var snap RedactedBackupSnapshot
 	_ = json.Unmarshal(expRec.Body.Bytes(), &snap)
-	if snap.GatewayConfig == nil || snap.GatewayConfig.RoutingStrategy != "lowest_latency" {
-		t.Fatalf("导出时应平滑归一化 health_first 为 lowest_latency，实际 %+v", snap.GatewayConfig)
+	if snap.GatewayConfig == nil || snap.GatewayConfig.RoutingStrategy != "cache_aware" {
+		t.Fatalf("导出时应平滑归一化 health_first 为 cache_aware，实际 %+v", snap.GatewayConfig)
 	}
 
 	// 直接带遗留 health_first 快照提交恢复亦必须平滑归一化入库。
@@ -297,8 +297,8 @@ func TestRoutingStrategyNormalizationKeepAliveRangeAndWebhookEncryption(t *testi
 	}
 	var savedStrategy string
 	_ = env.store.SQL.QueryRowContext(ctx, `SELECT routing_strategy FROM gateway_config WHERE id = 1`).Scan(&savedStrategy)
-	if savedStrategy != "lowest_latency" {
-		t.Fatalf("还原后库内路由策略应归一化为 lowest_latency，实际 %q", savedStrategy)
+	if savedStrategy != "cache_aware" {
+		t.Fatalf("还原后库内路由策略应归一化为 cache_aware，实际 %q", savedStrategy)
 	}
 
 	// 标准五策略之一 failover 恢复通过，非法策略严返 400。

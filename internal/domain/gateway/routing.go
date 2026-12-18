@@ -473,6 +473,10 @@ func (s *Service) ResolveModelTargets(ctx context.Context, modelName, requestedM
 }
 
 func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg GatewayConfig, modelName, requestedModality string, allowed []string) ([]RouteTarget, string, error) {
+	return s.resolveModelTargetsWithAffinity(ctx, cfg, modelName, requestedModality, allowed, "")
+}
+
+func (s *Service) resolveModelTargetsWithAffinity(ctx context.Context, cfg GatewayConfig, modelName, requestedModality string, allowed []string, affinityKey string) ([]RouteTarget, string, error) {
 	all, err := s.loadActiveDeployments(ctx)
 	if err != nil {
 		return nil, cfg.RoutingStrategy, err
@@ -574,48 +578,13 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 		return nil, cfg.RoutingStrategy, ErrNoHealthyNodes
 	}
 
-	ordered := s.orderTargets(healthy, cfg.RoutingStrategy)
+	ordered := s.orderTargetsWithAffinity(healthy, cfg.RoutingStrategy, affinityKey)
 	return ordered, cfg.RoutingStrategy, nil
 }
 
-// orderTargets 按五种智能路由策略对健康候选节点列表进行排序。
+// orderTargets 按给定策略对健康候选节点列表进行排序（无亲和键时 cache_aware 自动退化为最少实时并发）。
 func (s *Service) orderTargets(targets []RouteTarget, strategy string) []RouteTarget {
-	out := append([]RouteTarget(nil), targets...)
-	if len(out) <= 1 {
-		return out
-	}
-	switch strategy {
-	case "round_robin":
-		sort.SliceStable(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
-		offset := int((s.rrCursor.Add(1) - 1) % uint64(len(out)))
-		rotated := append(out[offset:], out[:offset]...)
-		return rotated
-	case "lowest_cost":
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].CUPerHour != out[j].CUPerHour {
-				return out[i].CUPerHour < out[j].CUPerHour
-			}
-			return out[i].AvgLatencyMS < out[j].AvgLatencyMS
-		})
-	case "highest_balance":
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].AccountBalance != out[j].AccountBalance {
-				return out[i].AccountBalance > out[j].AccountBalance
-			}
-			return out[i].AvgLatencyMS < out[j].AvgLatencyMS
-		})
-	case "failover":
-		// 保持按最新部署先后顺序作为主备队列。
-		return out
-	default: // lowest_latency
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].AvgLatencyMS != out[j].AvgLatencyMS {
-				return out[i].AvgLatencyMS < out[j].AvgLatencyMS
-			}
-			return out[i].CUPerHour < out[j].CUPerHour
-		})
-	}
-	return out
+	return s.orderTargetsWithAffinity(targets, strategy, "")
 }
 
 // ListAvailableModels 返回当前运行模式下全池可用模型的去重清单（绝不编造离线假模型）。

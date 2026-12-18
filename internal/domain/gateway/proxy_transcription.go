@@ -115,7 +115,11 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	for i := 0; i < maxAttempts; i++ {
 		target := targets[i]
 		lastNodeID = target.NodeID
-		respBody, respCT, respHdr, callErr := s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, timeout)
+		respBody, respCT, respHdr, callErr := func() ([]byte, string, http.Header, error) {
+			release := s.beginNodeInFlight(target.NodeID)
+			defer release()
+			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, timeout)
+		}()
 		if callErr == nil {
 			s.RecordNodeSuccess(target.NodeID)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{

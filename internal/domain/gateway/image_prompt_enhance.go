@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -149,7 +150,11 @@ func (s *Service) maybeEnhanceImagePrompt(
 			"reasoning_effort": disabledReasoningEffortForModel(chatTarget.ModelName),
 		},
 	}
-	respBody, _, err := s.postJSONToTarget(enhCtx, chatTarget, "/v1/chat/completions", "提示词扩写引擎", chatReq, imagePromptEnhanceTimeout)
+	respBody, _, err := func() ([]byte, http.Header, error) {
+		release := s.beginNodeInFlight(chatTarget.NodeID)
+		defer release()
+		return s.postJSONToTarget(enhCtx, chatTarget, "/v1/chat/completions", "提示词扩写引擎", chatReq, imagePromptEnhanceTimeout)
+	}()
 	if err != nil {
 		slog.Warn("网关生图提示词扩写失败，已优雅回退原始提示词", "chat_model", chatTarget.ModelName, "err", RedactSecretText(err.Error()))
 		return orig, "", ""

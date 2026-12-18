@@ -188,15 +188,20 @@ def _run_audio_forward_locked(pipe: Any, kind: str, req: _AudReq, req_steps: Opt
         except TypeError:
             wavs, sr = tp.generate_custom_voice(text=req.input, speaker=speakers[0])
         return _pcm_to_wav_bytes(wavs[0] if isinstance(wavs, list) else wavs, int(sr))
-    if has_ref and kind not in {"voxcpm", "omnivoice", "chatterbox"}:
-        raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、OmniVoice 或 Chatterbox")
-    if kind not in {"kokoro", "f5_tts", "omnivoice"} and req.speed != 1:
+    clone_kinds = globals().get("_AUDIO_CLONE_KINDS") or {"voxcpm", "omnivoice", "chatterbox", "qwen_tts_base", "cosyvoice3", "indextts25", "moss_tts"}
+    speed_kinds = globals().get("_AUDIO_SPEED_KINDS") or {"kokoro", "f5_tts", "omnivoice", "indextts25"}
+    default_voice_kinds = globals().get("_AUDIO_DEFAULT_VOICE_KINDS") or {"voxcpm", "f5_tts", "chatterbox", "transformers_tts", "qwen_tts_base", "indextts25"}
+    steps_kinds = globals().get("_AUDIO_STEPS_KINDS") or {"voxcpm", "modular_minimax_music3", "acestep15"}
+    seed_kinds = globals().get("_AUDIO_SEED_KINDS") or {"modular_minimax_music3", "acestep15", "yue2"}
+    if has_ref and kind not in clone_kinds:
+        raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、OmniVoice 或 Chatterbox")
+    if kind not in speed_kinds and req.speed != 1:
         raise HTTPException(status_code=422, detail="该模型不支持调整语速，请省略 speed 或设为 1")
-    if kind in {"voxcpm", "f5_tts", "chatterbox", "transformers_tts"} and has_custom_voice:
+    if kind in default_voice_kinds and has_custom_voice:
         raise HTTPException(status_code=422, detail="该模型使用默认音色，请省略 voice")
-    if req_steps is not None and kind not in {"voxcpm", "modular_minimax_music3"}:
+    if req_steps is not None and kind not in steps_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持设置推理步数")
-    if req.seed is not None and kind != "modular_minimax_music3":
+    if req.seed is not None and kind not in seed_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持设置随机种子")
     ref_path = _reference_wav_path(req) if has_ref else None
     if kind == "voxcpm":
@@ -212,16 +217,26 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
     if ref_path is None:
         ref_path = _reference_wav_path(req)
     ref_text = (req.reference_text or "").strip()
-    if ref_path and kind not in {"voxcpm", "omnivoice", "chatterbox"}:
-        raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、OmniVoice 或 Chatterbox")
-    if kind not in {"kokoro", "f5_tts", "omnivoice"} and req.speed != 1:
+    clone_kinds = globals().get("_AUDIO_CLONE_KINDS") or {"voxcpm", "omnivoice", "chatterbox", "qwen_tts_base", "cosyvoice3", "indextts25", "moss_tts"}
+    speed_kinds = globals().get("_AUDIO_SPEED_KINDS") or {"kokoro", "f5_tts", "omnivoice", "indextts25"}
+    default_voice_kinds = globals().get("_AUDIO_DEFAULT_VOICE_KINDS") or {"voxcpm", "f5_tts", "chatterbox", "transformers_tts", "qwen_tts_base", "indextts25"}
+    steps_kinds = globals().get("_AUDIO_STEPS_KINDS") or {"voxcpm", "modular_minimax_music3", "acestep15"}
+    seed_kinds = globals().get("_AUDIO_SEED_KINDS") or {"modular_minimax_music3", "acestep15", "yue2"}
+    if ref_path and kind not in clone_kinds:
+        raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、OmniVoice 或 Chatterbox")
+    if kind not in speed_kinds and req.speed != 1:
         raise HTTPException(status_code=422, detail="该模型不支持调整语速，请省略 speed 或设为 1")
-    if kind in {"voxcpm", "f5_tts", "chatterbox", "transformers_tts"} and req.voice.strip().lower() not in _DEFAULT_VOICE_ALIASES:
+    if kind in default_voice_kinds and req.voice.strip().lower() not in _DEFAULT_VOICE_ALIASES:
         raise HTTPException(status_code=422, detail="该模型使用默认音色，请省略 voice")
-    if req_steps is not None and kind not in {"voxcpm", "modular_minimax_music3"}:
+    if req_steps is not None and kind not in steps_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持设置推理步数")
-    if req.seed is not None and kind != "modular_minimax_music3":
+    if req.seed is not None and kind not in seed_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持设置随机种子")
+    flagship_fn = globals().get("_run_audio_flagship_inner")
+    if callable(flagship_fn):
+        flagship_out = flagship_fn(pipe, kind, req, req_steps, ref_path, ref_text)
+        if flagship_out is not None:
+            return flagship_out
     if kind == "voxcpm":
         if ref_path:
             vkw: Dict[str, Any] = {

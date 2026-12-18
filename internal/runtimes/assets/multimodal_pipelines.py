@@ -131,6 +131,8 @@ def _load_pipeline_locked():
                 or idx_cls == "MiniMaxMusic3ModularPipeline"
                 or "minimax-music" in low_id
             )
+            detect_flagship = globals().get("_detect_audio_flagship_kind")
+            flagship_audio_kind = "" if is_minimax_music else (detect_flagship(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_flagship) else "")
             if is_minimax_music:
                 import torch
                 from diffusers import ComponentsManager, ModularPipeline
@@ -164,6 +166,8 @@ def _load_pipeline_locked():
                 _assert_pipeline_components_ready(pipe, "modular_minimax_music3", MODEL_DIR)
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "modular_minimax_music3"
+            elif flagship_audio_kind:
+                _PIPELINE, _PIPELINE_KIND = _load_audio_flagship_locked(flagship_audio_kind)
             elif "voxcpm" in low_id:
                 from voxcpm import VoxCPM
 
@@ -203,7 +207,8 @@ def _load_pipeline_locked():
                         device_map=dev_map,
                         dtype=_pick_torch_dtype(),
                     )
-                _PIPELINE_KIND = "qwen_tts"
+                is_qwen_base = globals().get("_is_qwen_tts_base_repo")
+                _PIPELINE_KIND = "qwen_tts_base" if (callable(is_qwen_base) and is_qwen_base(MODEL_ID)) else "qwen_tts"
             elif "omnivoice" in low_id:
                 import torch
                 from omnivoice import OmniVoice

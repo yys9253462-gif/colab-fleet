@@ -23,8 +23,20 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 	case "video":
 		pkgs = append(pkgs, "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg")
 	default:
+		lowID := strings.ToLower(modelID)
+		if pipeKind == "drama3_sglang_omni" || strings.Contains(lowID, "drama-3") {
+			return []string{"huggingface_hub"}
+		}
+		if pipeKind == "moss_tts" || strings.Contains(lowID, "moss-tts") {
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "accelerate", "safetensors", "soundfile"}
+		}
+		if pipeKind == "cosyvoice3" || pipeKind == "indextts25" || pipeKind == "acestep15" || pipeKind == "yue2" ||
+			strings.Contains(lowID, "cosyvoice3") || strings.Contains(lowID, "indextts-2.5") ||
+			strings.Contains(lowID, "ace-step") || strings.Contains(lowID, "yue2") {
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
+		}
 		pkgs = append(pkgs, "transformers", "accelerate", "soundfile")
-		if pipeKind == "modular_minimax_music3" || strings.Contains(strings.ToLower(modelID), "minimax-music") {
+		if pipeKind == "modular_minimax_music3" || strings.Contains(lowID, "minimax-music") {
 			pkgs = append(pkgs, "diffusers", "safetensors", "einops", "sentencepiece", "protobuf")
 		}
 	}

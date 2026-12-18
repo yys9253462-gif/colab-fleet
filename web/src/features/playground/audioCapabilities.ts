@@ -12,12 +12,19 @@ interface AudioControls {
 
 const builtin: Record<string, AudioControls> = {
   "openbmb/voxcpm2": { voice: "none", speed: false, clone: true, trainFamily: "voxcpm2" },
+  "qwen/qwen3-tts-12hz-1.7b-base": { voice: "none", speed: false, clone: true },
   "qwen/qwen3-tts-12hz-1.7b-customvoice": { voice: "qwen", speed: false, trainFamily: "qwen3tts" },
   "k2-fsa/omnivoice": { voice: "description", speed: true, clone: true, trainFamily: "omnivoice" },
   "qwen/qwen3-tts-12hz-1.7b-voicedesign": { voice: "description", speed: false, trainFamily: "qwen3tts" },
+  "funaudiollm/fun-cosyvoice3-0.5b-2512": { voice: "description", speed: false, clone: true },
+  "indexteam/indextts-2.5": { voice: "none", speed: true, clone: true },
+  "openmoss-team/moss-tts-v1.5": { voice: "description", speed: false, clone: true },
+  "fishaudio/drama-3-int4": { voice: "none", speed: false, clone: true },
   "resembleai/chatterbox": { voice: "none", speed: false, clone: true },
   "swivid/f5-tts": { voice: "none", speed: true },
   "minimaxai/minimax-music3": { voice: "style", speed: false },
+  "ace-step/ace-step1.5": { voice: "style", speed: false },
+  "m-a-p/yue2-3b": { voice: "style", speed: false },
   "hexgrad/kokoro-82m": { voice: "kokoro", speed: true }
 };
 
@@ -32,7 +39,7 @@ const TRANSCRIPTION_PROTOCOLS = new Set([
 
 const SPEECH_PROTOCOLS = new Set(["audio-speech", "openai-audio-speech"]);
 
-const TRANSCRIPTION_MODEL_PATTERN = /(whisper|paraformer|sensevoice|\basr\b|语音转写|自动语音识别)/i;
+const TRANSCRIPTION_MODEL_PATTERN = /(whisper|qwen3[-_]?asr|paraformer|sensevoice|\basr\b|语音转写|自动语音识别)/i;
 
 /** 判断网关协议是否属于语音识别转写（ASR，兼容单复数命名） */
 export function isTranscriptionProtocol(protocol?: string | null): boolean {
@@ -58,7 +65,7 @@ export function audioCapabilities(model: string, protocol: string, recipeId?: st
     speech: !onlyTranscription,
     transcription: onlyTranscription || (!controls && !onlySpeech && Boolean(name)),
     music,
-    steps: !controls || music || controls === builtin["openbmb/voxcpm2"],
+    steps: !controls || (music && controls !== builtin["m-a-p/yue2-3b"]) || controls === builtin["openbmb/voxcpm2"],
     seed: !controls || music,
     voice: controls?.voice ?? "description",
     speed: controls?.speed ?? true,

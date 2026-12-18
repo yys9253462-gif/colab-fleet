@@ -49,15 +49,17 @@ func TestResolveRuntimeModePriorityAndFallback(t *testing.T) {
 
 func TestNormalizeRoutingStrategy(t *testing.T) {
 	validCases := map[string]string{
+		"least_inflight":  "least_inflight",
+		"cache_aware":     "cache_aware",
 		"round_robin":     "round_robin",
 		"lowest_latency":  "lowest_latency",
 		"lowest_cost":     "lowest_cost",
 		"highest_balance": "highest_balance",
 		"failover":        "failover",
-		"HEALTH_FIRST":    "lowest_latency",
-		"least_loaded":    "lowest_latency",
-		"priority":        "lowest_latency",
-		"   ":             "lowest_latency",
+		"HEALTH_FIRST":    "cache_aware",
+		"least_loaded":    "cache_aware",
+		"priority":        "cache_aware",
+		"   ":             "cache_aware",
 	}
 	for raw, want := range validCases {
 		got, ok := NormalizeRoutingStrategy(raw)

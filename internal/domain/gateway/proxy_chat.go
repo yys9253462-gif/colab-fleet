@@ -153,7 +153,8 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
+	affinityKey := extractChatAffinityKey(r.Header, normPayload)
+	targets, strategy, rErr := s.resolveModelTargetsWithAffinity(r.Context(), cfg, modelName, "chat", key.AllowedModels, affinityKey)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, "openai-chat", started)
 		return
@@ -184,7 +185,11 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		target := targets[i]
 		lastNodeID = target.NodeID
 		if isStream {
-			sentHeader, sErr := s.forwardChatStreamWithPolicy(w, r, key, target, strategy, normPayload, policy, streamHeaderTimeout, streamIdleTimeout, started)
+			sentHeader, sErr := func() (bool, error) {
+				release := s.beginNodeInFlight(target.NodeID)
+				defer release()
+				return s.forwardChatStreamWithPolicy(w, r, key, target, strategy, normPayload, policy, streamHeaderTimeout, streamIdleTimeout, started)
+			}()
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -199,7 +204,11 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		} else {
-			sErr := s.forwardChatUnaryWithPolicy(w, r, key, target, strategy, normPayload, policy, timeout, started)
+			sErr := func() error {
+				release := s.beginNodeInFlight(target.NodeID)
+				defer release()
+				return s.forwardChatUnaryWithPolicy(w, r, key, target, strategy, normPayload, policy, timeout, started)
+			}()
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return

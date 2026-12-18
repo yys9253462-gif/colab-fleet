@@ -399,7 +399,7 @@ test("网关遗留策略允许保存、账本演练模式保留钻取、部署�
         "@/shared/utils/format": formatUtil
       }
     ));
-    assert.equal(gw.routingStrategy.value, "lowest_latency");
+    assert.equal(gw.routingStrategy.value, "cache_aware");
     assert.equal(gw.normalizedLegacyStrategy.value, "（空配置）");
     assert.equal(gw.canSave.value, true);
   } finally {

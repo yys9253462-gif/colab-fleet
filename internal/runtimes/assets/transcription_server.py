@@ -154,9 +154,12 @@ def resolve_sensevoice_hub(env=None):
 
 
 def load_asr_engine(mid, whisper, cuda, env=None):
-    """按引擎类型加载语音转写模型；SenseVoice 显式传入 hub，缺包时输出清晰中文启动日志。"""
+    """按引擎类型加载语音转写模型；支持 whisper / sensevoice / qwen3_asr 三路分发。"""
+    mode = resolve_asr_mode(whisper, env)
+    if mode == "qwen3_asr":
+        return load_qwen3_asr_engine(mid, cuda)
     device = "cuda:0" if cuda else "cpu"
-    if whisper:
+    if mode == "whisper":
         try:
             import torch
             from transformers import pipeline
@@ -415,8 +418,11 @@ def transcribe_upload(stream, response_format, mid, whisper, engine, postprocess
             raw = read_upload_limited(stream, max_bytes=max_upload_bytes, exc_cls=err_type)
             data = decode_fn(raw)
         timed = fmt in ("srt", "vtt", "verbose_json")
+        mode = resolve_asr_mode(whisper)
         with guard:
-            if whisper:
+            if mode == "qwen3_asr":
+                text, chunks = run_qwen3_asr_infer(engine, data, SAMPLE_RATE)
+            elif mode == "whisper":
                 result = engine({"array": data, "sampling_rate": SAMPLE_RATE}, return_timestamps=timed or len(data) > 480000)
                 text = (result.get("text") or "").strip()
                 chunks = result.get("chunks")
@@ -437,7 +443,7 @@ def serve():
     from fastapi.responses import PlainTextResponse
     from threading import Lock
     mid = os.environ["MODEL_ID"]
-    whisper = os.environ["NEXUS_ASR"] == "whisper"
+    whisper = resolve_asr_mode()
     max_upload_bytes = resolve_max_upload_bytes()
     max_concurrent = resolve_max_concurrent()
     cuda = torch.cuda.is_available()
