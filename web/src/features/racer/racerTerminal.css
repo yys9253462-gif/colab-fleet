@@ -147,6 +147,29 @@ html.dark .racer-terminal { background: #081222; border-color: #293c58; }
 .log-time { display: inline-flex; align-items: center; gap: .55rem; user-select: none; }
 .line-dot { width: .4rem; height: .4rem; border-radius: 50%; }
 .log-region { color: #b8d8ff; border-radius: .33rem; padding: 0 .36rem; background: #5893fa28; }
+.log-channel {
+  flex: none;
+  white-space: nowrap;
+  border-radius: .33rem;
+  padding: 0 .38rem;
+  font-weight: 550;
+  border: 1px solid transparent;
+}
+.log-channel[data-channel="async"] {
+  color: #7ef2cd;
+  background: rgb(16 185 129 / .14);
+  border-color: rgb(52 211 153 / .28);
+}
+.log-channel[data-channel="fallback"] {
+  color: #ffd98a;
+  background: rgb(245 158 11 / .14);
+  border-color: rgb(251 191 36 / .28);
+}
+.log-channel[data-channel="sync"] {
+  color: #c2d6f0;
+  background: rgb(148 163 184 / .13);
+  border-color: rgb(148 163 184 / .24);
+}
 .log-kind { font-weight: 650; }
 .log-kind span { font-weight: 400; }
 .log-message { flex: 1 1 12rem; min-width: 0; }

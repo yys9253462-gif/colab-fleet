@@ -24,9 +24,10 @@ func (p *CLIProfile) nativeColabClient(dial DialContextFunc, timeout time.Durati
 		return nil, nil, err
 	}
 	client, err := NewClient(ClientOptions{
-		BaseURL:    nativeColabBaseURL,
-		HTTPClient: hc,
-		Timeout:    timeout,
+		BaseURL:      nativeColabBaseURL,
+		QuotaProject: p.QuotaProject(),
+		HTTPClient:   hc,
+		Timeout:      timeout,
 	})
 	if err != nil {
 		cleanup()
@@ -285,9 +286,10 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 	defer cleanup()
 
 	client, err := NewClient(ClientOptions{
-		BaseURL:    nativeColabBaseURL,
-		HTTPClient: hc,
-		Timeout:    25 * time.Second,
+		BaseURL:      nativeColabBaseURL,
+		QuotaProject: p.QuotaProject(),
+		HTTPClient:   hc,
+		Timeout:      25 * time.Second,
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -398,4 +400,200 @@ func (p *CLIProfile) nativeUsageWithEntitlementsLocked(ctx context.Context) (*CC
 		info.SubscriptionStatus = "unavailable"
 	}
 	return info, nil
+}
+
+// DeletePublicRuntime 使用当前账号的访问令牌与配额项目请求头，在账号操作锁内调用谷歌公开接口
+// DELETE /v1beta/runtimes/{runtimeID}?allowMissing=true 执行释放兜底。
+func (p *CLIProfile) DeletePublicRuntime(ctx context.Context, runtimeID string) error {
+	return p.DeletePublicRuntimeWithEndpoint(ctx, runtimeID, "")
+}
+
+// DeletePublicRuntimeWithEndpoint 在 .nexus-operation.lock 账号锁内调用公开接口删除指定运行时，
+// 并同步按 runtimeID 与真实隧道端点 endpoint 清理本地 sessions.json，彻底消除按隧道端点漏释或残留别名问题。
+func (p *CLIProfile) DeletePublicRuntimeWithEndpoint(ctx context.Context, runtimeID, endpoint string) error {
+	if p == nil {
+		return errors.New("未初始化命令行环境")
+	}
+	cleanID := strings.TrimSpace(runtimeID)
+	if !publicResourceSegment.MatchString(cleanID) {
+		return errors.New("无效的公开接口运行时标识")
+	}
+	cleanEP := strings.TrimSpace(endpoint)
+
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	hc, cleanup, err := p.buildNativeHTTPClient(nil, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	pubClient, err := NewClient(ClientOptions{
+		PublicV1Beta: true,
+		BaseURL:      gcpColabPublicBaseURL,
+		QuotaProject: p.QuotaProject(),
+		HTTPClient:   hc,
+		Timeout:      20 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	token, err := p.nativeAccessToken(ctx, nil, false)
+	if err != nil {
+		return err
+	}
+	err = pubClient.Unassign(ctx, token, cleanID)
+	if err != nil && isNativeHTTP401(err) {
+		refreshed, rErr := p.nativeAccessToken(ctx, nil, true)
+		if rErr != nil {
+			return rErr
+		}
+		err = pubClient.Unassign(ctx, refreshed, cleanID)
+	}
+	if err != nil {
+		var apiErr *APIError
+		if !(errors.As(err, &apiErr) && (apiErr.publicNotFound || apiErr.StatusCode == http.StatusNotFound)) {
+			return classifyNativeTransportErr(ctx, nil, err)
+		}
+	}
+	p.removeNativeSessionState("", cleanID)
+	if cleanEP != "" && cleanEP != cleanID {
+		p.removeNativeSessionState("", cleanEP)
+	}
+	return nil
+}
+
+// ConfirmPublicRuntimeAbsent 在账号操作锁内携带配额项目请求头调用 GET /v1beta/runtimes/{runtimeID}，
+// 仅在谷歌返回结构化 404（NOT_FOUND）时返回 (true, nil)；实例仍在线返回 (false, nil)；
+// 非结构化 404、网关异常或鉴权失败返回 (false, err)，杜绝凭旧清单缺项误判已停机。
+func (p *CLIProfile) ConfirmPublicRuntimeAbsent(ctx context.Context, runtimeID string) (bool, error) {
+	if p == nil {
+		return false, errors.New("未初始化命令行环境")
+	}
+	cleanID := strings.TrimSpace(runtimeID)
+	if !publicResourceSegment.MatchString(cleanID) {
+		return false, errors.New("无效的公开接口运行时标识")
+	}
+
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
+	hc, cleanup, err := p.buildNativeHTTPClient(nil, 20*time.Second)
+	if err != nil {
+		return false, err
+	}
+	defer cleanup()
+
+	pubClient, err := NewClient(ClientOptions{
+		PublicV1Beta: true,
+		BaseURL:      gcpColabPublicBaseURL,
+		QuotaProject: p.QuotaProject(),
+		HTTPClient:   hc,
+		Timeout:      20 * time.Second,
+	})
+	if err != nil {
+		return false, err
+	}
+	token, err := p.nativeAccessToken(ctx, nil, false)
+	if err != nil {
+		return false, err
+	}
+	item, err := pubClient.GetAssignment(ctx, token, cleanID)
+	if err != nil && isNativeHTTP401(err) {
+		refreshed, rErr := p.nativeAccessToken(ctx, nil, true)
+		if rErr != nil {
+			return false, rErr
+		}
+		item, err = pubClient.GetAssignment(ctx, refreshed, cleanID)
+	}
+	if err != nil {
+		return false, classifyNativeTransportErr(ctx, nil, err)
+	}
+	return item == nil, nil
+}
+
+// CheckPublicOperation 只读查询公开异步后台创建操作的三态结果（排队中/明确失败/已成功）；
+// 当操作已成功且提供非空 runtimeID 时，顺带查询 GET /v1beta/runtimes/{runtimeID} 提取最新连接信息与真实隧道端点
+// （若谷歌返回结构化 404 则 assignment 为 nil 且 err 为 nil）。遇 HTTP 401 自动刷新令牌重试一次。
+func (p *CLIProfile) CheckPublicOperation(ctx context.Context, opName, runtimeID string) (PublicOperationStatus, *ListedAssignment, error) {
+	if p == nil {
+		return PublicOperationStatusPending, nil, errors.New("未初始化命令行环境")
+	}
+	cleanOp := strings.TrimSpace(opName)
+	if !validPublicOperation(cleanOp) {
+		return PublicOperationStatusPending, nil, ErrInvalidAllocationReply
+	}
+	cleanID := strings.TrimSpace(runtimeID)
+	if cleanID != "" && !publicResourceSegment.MatchString(cleanID) {
+		return PublicOperationStatusPending, nil, ErrInvalidAllocationReply
+	}
+
+	hc, cleanup, err := p.buildNativeHTTPClient(nil, 20*time.Second)
+	if err != nil {
+		return PublicOperationStatusPending, nil, err
+	}
+	defer cleanup()
+
+	pubClient, err := NewClient(ClientOptions{
+		PublicV1Beta: true,
+		BaseURL:      gcpColabPublicBaseURL,
+		QuotaProject: p.QuotaProject(),
+		HTTPClient:   hc,
+		Timeout:      20 * time.Second,
+	})
+	if err != nil {
+		return PublicOperationStatusPending, nil, err
+	}
+	token, err := p.nativeAccessToken(ctx, nil, false)
+	if err != nil {
+		return PublicOperationStatusPending, nil, err
+	}
+	state, err := pubClient.PublicOperationState(ctx, token, cleanOp)
+	if err != nil && isNativeHTTP401(err) {
+		refreshed, rErr := p.nativeAccessToken(ctx, nil, true)
+		if rErr != nil {
+			return PublicOperationStatusPending, nil, rErr
+		}
+		token = refreshed
+		state, err = pubClient.PublicOperationState(ctx, token, cleanOp)
+	}
+	if err != nil {
+		return PublicOperationStatusPending, nil, classifyNativeTransportErr(ctx, nil, err)
+	}
+	if state != PublicOperationStatusSucceeded || cleanID == "" {
+		return state, nil, nil
+	}
+
+	var runtime publicRuntime
+	getErr := pubClient.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+cleanID, nil, token, nil, &runtime)
+	if getErr != nil && isNativeHTTP401(getErr) {
+		refreshed, rErr := p.nativeAccessToken(ctx, nil, true)
+		if rErr != nil {
+			return PublicOperationStatusSucceeded, nil, rErr
+		}
+		token = refreshed
+		getErr = pubClient.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+cleanID, nil, token, nil, &runtime)
+	}
+	if getErr != nil {
+		var apiErr *APIError
+		if errors.As(getErr, &apiErr) && apiErr.publicNotFound {
+			return PublicOperationStatusSucceeded, nil, nil
+		}
+		return PublicOperationStatusSucceeded, nil, classifyNativeTransportErr(ctx, nil, getErr)
+	}
+	item, parseErr := runtime.assignmentWithRuntimeID()
+	if parseErr != nil {
+		return PublicOperationStatusSucceeded, nil, parseErr
+	}
+	if item.PublicRuntimeID != cleanID {
+		return PublicOperationStatusSucceeded, nil, errors.New("Colab 查询运行时标识不匹配")
+	}
+	return PublicOperationStatusSucceeded, &item, nil
 }

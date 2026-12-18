@@ -244,6 +244,8 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	accSvc := accounts.NewService(store, vault, evBus, settings)
 	proxySvc := proxies.NewService(store, vault)
 	bridge := newColabRuntimeBridge(store, vault, accSvc, tunnels)
+	// 注册官方命令行异步抢卡谷歌云配额项目自动引导桥接器（账号同步与管理接口共用）。
+	accSvc.SetAsyncQuotaBootstrapper(bridge)
 	poolSvc := pool.NewService(store, vault, evBus, evBus, settings.Mode, bridge)
 	poolSvc.SetSSHReachabilityProbe(tunnels.ProbeSSHReachable)
 	proxyAdapter := NewProxyRegionAdapter(proxySvc)

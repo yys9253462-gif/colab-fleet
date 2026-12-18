@@ -10,13 +10,13 @@
 }
 .race-header, .race-meta, .race-modes, .race-modes a, .request-badge,
 .draft-alert, .race-scenarios h2, .preset, .preset button, .race-config-header,
-.active-race, .race-submit, .direct-keep, .history-error, .race-jump button {
+.active-race, .race-submit, .history-error, .race-jump button {
   display: flex;
   align-items: center;
   gap: .5rem;
 }
 .race-header, .active-race { justify-content: space-between; flex-wrap: wrap; }
-.race-modes, .race-meta, .race-scenarios, .direct-keep { font-size: var(--race-label); }
+.race-modes, .race-meta, .race-scenarios { font-size: var(--race-label); }
 .race-modes {
   display: grid;
   grid-template-columns: repeat(3, auto);
@@ -193,9 +193,6 @@
   font: 650 var(--race-small)/1 var(--nexus-display);
   border-radius: .5rem;
 }
-.direct-channel { padding: .875rem; border: 1px solid var(--nexus-border); background: var(--nexus-bg); border-radius: .75rem; }
-.direct-keep { padding-top: .625rem; border-top: 1px solid var(--nexus-border); margin-top: .625rem; cursor: pointer; }
-.direct-keep input { width: 1rem; height: 1rem; }
 .race-submit { gap: .75rem; border-top: 1px solid var(--nexus-border); padding-top: var(--race-space); }
 .race-submit > button:first-child { flex: 1; }
 .race-submit button { min-height: 2.75rem; }

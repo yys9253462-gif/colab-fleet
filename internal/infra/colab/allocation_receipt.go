@@ -28,18 +28,22 @@ type CLIPreflightSnapshot struct {
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
 	// 仅不限轮数的抢卡任务启用。创建前落盘身份线索，失败必须阻断创建。
-	ReviewEndpoints []string                               `json:"-"`
-	ReviewRate      float64                                `json:"-"`
-	Preflight       *CLIPreflightSnapshot                  `json:"-"`
-	RouteLatencyMs  int                                    `json:"-"`
-	RecordClaim     func(endpoint, operation string) error `json:"-"`
-	LateReleases    []CLIListedSession                     `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
-	CleanupWarning  string                                 // 归属确认之外的额外风险，不包含实例标识
-	StopRetry       bool                                   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
-	TimedOut        bool                                   // 已发出的 CLI 分配超时，核对结果另行判定
-	Started         bool
-	HTTPStatus      int
-	HTTPComplete    bool // 创建回执状态码和响应体均读取完整；仅看到响应头不能确定拒绝。
+	ReviewEndpoints     []string                               `json:"-"`
+	ReviewRate          float64                                `json:"-"`
+	Preflight           *CLIPreflightSnapshot                  `json:"-"`
+	RouteLatencyMs      int                                    `json:"-"`
+	RecordClaim         func(endpoint, operation string) error `json:"-"`
+	LateReleases        []CLIListedSession                     `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
+	CleanupWarning      string                                 // 归属确认之外的额外风险，不包含实例标识
+	StopRetry           bool                                   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
+	TimedOut            bool                                   // 已发出的 CLI 分配超时，核对结果另行判定
+	Started             bool
+	HTTPStatus          int
+	HTTPComplete        bool   // 创建回执状态码和响应体均读取完整；仅看到响应头不能确定拒绝。
+	AllocChannel        string `json:"-"` // 实际执行的分配通道（async_v1beta 或 sync_tunnel）
+	PublicRuntimeID     string `json:"-"` // 异步公开接口分配时的运行时编号（供释放兜底）
+	QuotaProjectStale   bool   `json:"-"` // 异步分配期间检测到配额项目失效（403/404）并已触发降级
+	AsyncFallbackReason string `json:"-"` // 异步接口降级回退旧同步通道的简短中文原因
 }
 
 // readReply 读取到 EOF 后才确认完整性。限流或无库存的错误 JSON 之后也可能断流。

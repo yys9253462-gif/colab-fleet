@@ -35,6 +35,11 @@ type AccountEntitlements struct {
 	MonthlyCU             int            `json:"monthly_cu,omitempty" doc:"符合条件的套餐每月参考额度，不计入余额"`
 	SuggestedPlan         string         `json:"suggested_plan,omitempty" doc:"推测的套餐，仅供核对"`
 	SuggestionReason      string         `json:"suggestion_reason,omitempty" doc:"套餐推测的依据与限制"`
+	AsyncQuotaProject     string         `json:"async_quota_project,omitempty" doc:"异步抢卡使用的谷歌云配额项目编号"`
+	AsyncQuotaSource      string         `json:"async_quota_source,omitempty" doc:"配额项目来源，auto、manual 或 global"`
+	AsyncAPIStatus        string         `json:"async_api_status,omitempty" doc:"异步抢卡通道状态：ready、tos_required、unavailable、disabled"`
+	AsyncAPIMessage       string         `json:"async_api_message,omitempty" doc:"异步抢卡通道最近一次检测或引导说明"`
+	AsyncCheckedAt        string         `json:"async_checked_at,omitempty" doc:"上次检查异步抢卡通道的时间，UTC"`
 }
 
 type entitlementCache struct {
@@ -58,6 +63,14 @@ type entitlementCache struct {
 	SubscriptionStatus      string `json:"subscription_status,omitempty"`
 	SubscriptionCheckedAt   string `json:"subscription_checked_at,omitempty"`
 	SubscriptionAttemptedAt string `json:"subscription_attempted_at,omitempty"`
+	AsyncQuotaProject       string `json:"async_quota_project,omitempty"`
+	AsyncQuotaSource        string `json:"async_quota_source,omitempty"`
+	AsyncAPIStatus          string `json:"async_api_status,omitempty"`
+	AsyncAPIMessage         string `json:"async_api_message,omitempty"`
+	AsyncCheckedAt          string `json:"async_checked_at,omitempty"`
+	AsyncAttemptedAt        string `json:"async_attempted_at,omitempty"`
+	AsyncBackoffUntil       string `json:"async_backoff_until,omitempty"`
+	ManualQuotaProject      string `json:"manual_quota_project,omitempty"`
 }
 
 var planQuota = map[string]int{"none": 0, "plus": 50, "pro": 200, "ultra_5x": 1000, "ultra_20x": 2000}
@@ -170,6 +183,18 @@ func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {
 	}
 	if v.SubscriptionStatus == "ok" && !recentObservation(c.SubscriptionCheckedAt, now, 24*time.Hour) {
 		v.SubscriptionStatus = "unavailable"
+	}
+	v.AsyncQuotaProject = strings.TrimSpace(c.AsyncQuotaProject)
+	v.AsyncQuotaSource = strings.TrimSpace(c.AsyncQuotaSource)
+	v.AsyncAPIStatus = strings.TrimSpace(c.AsyncAPIStatus)
+	v.AsyncAPIMessage = strings.TrimSpace(c.AsyncAPIMessage)
+	v.AsyncCheckedAt = strings.TrimSpace(c.AsyncCheckedAt)
+	if pid, src, st := resolveAsyncQuotaEffective(c, ""); pid != "" {
+		v.AsyncQuotaProject = pid
+		v.AsyncQuotaSource = src
+		v.AsyncAPIStatus = st
+	} else if v.AsyncQuotaProject == "" {
+		v.AsyncQuotaSource = ""
 	}
 	c.projectPlan(v, now)
 	if !v.HardwareFresh || v.EligibleGPUs == nil && v.IneligibleGPUs == nil {

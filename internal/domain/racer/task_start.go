@@ -20,12 +20,9 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	return s.startTask(ctx, req, actor, false)
 }
 
-// 事务前后使用相同的拒绝条件与逐账号说明。公开授权和占用冲突仍优先返回原错误类型。
+// 事务前后使用相同的拒绝条件与逐账号说明。占用冲突仍优先返回原错误类型。
 func (a accountAvailability) startError(req StartRacerRequest, eligible int) error {
 	selected := len(req.AccountIDs)
-	if (req.MultiRegionEnabled || selected > 1) && selected > 0 && len(a.publicOnly) > 0 {
-		return fmt.Errorf("%w: %s", ErrInvalidRacerInput, a.reason(req.ZeroCUT4))
-	}
 	if a.occupied && (selected > 0 || eligible == 0 && a.cooling == 0) {
 		return fmt.Errorf("%w: %s。请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, a.reason(req.ZeroCUT4))
 	}
@@ -144,14 +141,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		}
 	}
 	if len(preRunningSets) > 0 {
-		var prePublicOnly map[string]bool
-		if needsPublicOnlyCheck(preRunningSets, reqAccSet) {
-			prePublicOnly, err = s.loadPublicOnlyAccounts(ctx, s.store.Reader(), preModeStr)
-			if err != nil {
-				return RacerTaskOut{}, fmt.Errorf("检查公开授权账号失败: %w", err)
-			}
-		}
-		if conflictAcc, conflict := findRunningAccountConflict(preRunningSets, reqAccSet, prePublicOnly); conflict {
+		if conflictAcc, conflict := findRunningAccountConflict(preRunningSets, reqAccSet); conflict {
 			if conflictAcc != "" {
 				return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict, conflictAcc)
 			}
@@ -224,7 +214,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if err := skipped.startError(req, len(eligible)); err != nil {
 		return RacerTaskOut{}, err
 	}
-	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet, skipped.publicOnly); conflict {
+	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet); conflict {
 		if conflictAcc != "" {
 			return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict, conflictAcc)
 		}
@@ -304,7 +294,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		if err := txSkipped.startError(req, len(txEligible)); err != nil {
 			return err
 		}
-		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet, txSkipped.publicOnly); conflict {
+		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet); conflict {
 			if conflictAcc != "" {
 				return fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict, conflictAcc)
 			}
@@ -597,49 +587,18 @@ func (s *Service) pruneRecentStarts(now time.Time) {
 	}
 }
 
-func needsPublicOnlyCheck(running []map[string]struct{}, requested map[string]struct{}) bool {
-	if len(requested) == 0 {
-		return true
-	}
-	for _, active := range running {
-		if len(active) == 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Service) loadPublicOnlyAccounts(ctx context.Context, reader taskHistoryReader, mode string) (map[string]bool, error) {
-	rows, err := reader.QueryContext(ctx, `SELECT account_id FROM google_account_bindings WHERE mode = ?`, mode)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		if clean := strings.TrimSpace(id); clean != "" {
-			out[clean] = true
-		}
-	}
-	return out, rows.Err()
-}
-
-func findRunningAccountConflict(running []map[string]struct{}, requested map[string]struct{}, publicOnly map[string]bool) (string, bool) {
+func findRunningAccountConflict(running []map[string]struct{}, requested map[string]struct{}) (string, bool) {
 	for _, active := range running {
 		if len(requested) == 0 && len(active) == 0 {
 			return "", true
 		}
-		// 全池会在每轮重新收集账号。只有单选才可申请的公开授权账号始终排除在全池之外。
+		// 公开授权账号现已纳入全池与多账号并发调度，全池任务与任意显式指定账号均存在重叠风险，必须严格互斥防双扣。
 		explicit, other := requested, active
 		if len(explicit) == 0 {
 			explicit, other = active, requested
 		}
 		for id := range explicit {
-			if _, listed := other[id]; listed || (len(other) == 0 && !publicOnly[id]) {
+			if _, listed := other[id]; listed || len(other) == 0 {
 				return id, true
 			}
 		}

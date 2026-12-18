@@ -636,6 +636,9 @@ func (s *Service) NativeCLIProfile(ctx context.Context, accountID string) (strin
 }
 
 func (s *Service) managedCLIProfile(ctx context.Context, accountID string, nativeOnly bool) (string, error) {
+	if s == nil || s.store == nil || s.store.SQL == nil {
+		return "", nil
+	}
 	var id string
 	query := `SELECT cli_profile_dir FROM accounts WHERE id=? AND ` + ManagedCLIAccountSQL
 	if nativeOnly {
@@ -654,6 +657,10 @@ func (s *Service) managedCLIProfile(ctx context.Context, accountID string, nativ
 type cliSyncAPI struct{ profile *colab.CLIAccountReader }
 
 func (s *Service) cliSyncProvider(ctx context.Context, dir, email, egressProxy string) (ColabAPI, error) {
+	return s.cliSyncProviderWithQuota(ctx, dir, email, egressProxy, "")
+}
+
+func (s *Service) cliSyncProviderWithQuota(ctx context.Context, dir, email, egressProxy, quotaProject string) (ColabAPI, error) {
 	bin, err := cliExecutable()
 	if err != nil {
 		return nil, err
@@ -665,6 +672,10 @@ func (s *Service) cliSyncProvider(ctx context.Context, dir, email, egressProxy s
 	// 身份核验与后续用量/会话同步都走账号的有效出口，与运行期调用一致。
 	if e := profile.SetDefaultProxy(egressProxy); e != nil {
 		return nil, e
+	}
+	// 同步官方命令行账号时透传已就绪的配额项目编号，使 /v1beta/subscription 订阅档位探测一并恢复正常。
+	if cleanQP := strings.TrimSpace(quotaProject); cleanQP != "" {
+		profile.SetQuotaProject(cleanQP)
 	}
 	// 安装站点网页授权时只构造客户端，不读取用量，必须立即验证。
 	// 原生账号在实际读取用量和清单的同一把锁里核对一次身份。

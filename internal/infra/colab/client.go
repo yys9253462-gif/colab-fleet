@@ -31,7 +31,29 @@ const (
 	HeaderColabClientAgent = "X-Colab-Client-Agent"
 	// HeaderColabXSRFToken 谷歌分配与释放两步握手跨站防护令牌头名。
 	HeaderColabXSRFToken = "X-Goog-Colab-Token"
+	// HeaderGoogleUserProject 谷歌云公开接口配额计费项目请求头名。
+	HeaderGoogleUserProject = "X-Goog-User-Project"
+	// AllocChannelAsyncV1Beta 标识经由谷歌公开异步接口（v1beta/runtimes）完成的分配通道。
+	AllocChannelAsyncV1Beta = "async_v1beta"
+	// AllocChannelSyncTunnel 标识经由传统同步隧道接口（/tun/m/assign）完成的分配通道。
+	AllocChannelSyncTunnel = "sync_tunnel"
 )
+
+var quotaProjectIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+
+// ValidateQuotaProjectID 严格校验谷歌云配额项目编号（仅允许合法 GCP 项目标识，严禁空白、换行与特殊字符防请求头注入）。
+func ValidateQuotaProjectID(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("谷歌云配额项目编号不能为空")
+	}
+	if strings.ContainsAny(raw, " \t\r\n\v\f\x00") {
+		return "", errors.New("谷歌云配额项目编号禁止包含空白或换行字符")
+	}
+	if !quotaProjectIDRe.MatchString(raw) {
+		return "", errors.New("谷歌云配额项目编号格式无效（须为 6~30 位小写字母、数字或连字符，以小写字母开头且不能以连字符结尾）")
+	}
+	return raw, nil
+}
 
 var (
 	// ErrAuth 表示访问令牌失效、未授权或账号受限（HTTP 401/403）。
@@ -54,14 +76,15 @@ var (
 
 // APIError 表示谷歌协作笔记本隧道接口返回的结构化协议错误。
 type APIError struct {
-	publicNotFound    bool
-	publicUnavailable bool
-	unstructuredBody  bool
-	StatusCode        int
-	Method            string
-	Endpoint          string
-	Message           string
-	Err               error
+	publicNotFound     bool
+	publicUnavailable  bool
+	unstructuredBody   bool
+	publicErrorReasons []string
+	StatusCode         int
+	Method             string
+	Endpoint           string
+	Message            string
+	Err                error
 }
 
 // Error 返回已脱敏的中文错误描述。
@@ -116,6 +139,8 @@ func (p RuntimeProxyInfo) ExpiresAt(now time.Time) time.Time {
 // ListedAssignment 表示 /tun/m/assignments 返回的单条云端活跃运行时记录。
 type ListedAssignment struct {
 	CLISessionName   string           `json:"-"`
+	PublicRuntimeID  string           `json:"-"`
+	AllocChannel     string           `json:"-"`
 	Accelerator      string           `json:"accelerator"`
 	Endpoint         string           `json:"endpoint"`
 	Variant          int              `json:"variant"`
@@ -135,6 +160,8 @@ type AssignOptions struct {
 // AssignResult 表示一次显卡分配完成后的运行时元信息。
 type AssignResult struct {
 	NotebookHash     string           `json:"notebook_hash"`
+	PublicRuntimeID  string           `json:"-"`
+	AllocChannel     string           `json:"-"`
 	Accelerator      string           `json:"accelerator"`
 	Endpoint         string           `json:"endpoint"`
 	Variant          int              `json:"variant"`
@@ -146,6 +173,7 @@ type AssignResult struct {
 type ClientOptions struct {
 	PublicV1Beta bool
 	BaseURL      string
+	QuotaProject string
 	HTTPClient   *http.Client
 	DialContext  DialContextFunc
 	ProxyURL     string
@@ -156,11 +184,20 @@ type ClientOptions struct {
 type Client struct {
 	publicV1Beta bool
 	baseURL      string
+	quotaProject string
 	httpClient   *http.Client
 }
 
 // NewClient 构造谷歌 Colab 隧道控制面客户端，支持自定义 BaseURL、代理与拨号器。
 func NewClient(opts ClientOptions) (*Client, error) {
+	quotaProject := ""
+	if opts.QuotaProject != "" {
+		validated, err := ValidateQuotaProjectID(opts.QuotaProject)
+		if err != nil {
+			return nil, err
+		}
+		quotaProject = validated
+	}
 	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
 	if baseURL == "" {
 		baseURL = DefaultColabBaseURL
@@ -183,6 +220,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	return &Client{
 		publicV1Beta: opts.PublicV1Beta,
 		baseURL:      baseURL,
+		quotaProject: quotaProject,
 		httpClient:   hc,
 	}, nil
 }
@@ -291,6 +329,7 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	if strings.TrimSpace(step1.Endpoint) != "" && strings.TrimSpace(step1.RuntimeProxyInfo.URL) != "" {
 		return &AssignResult{
 			NotebookHash:     nbh,
+			AllocChannel:     AllocChannelSyncTunnel,
 			Accelerator:      accel,
 			Endpoint:         strings.TrimSpace(step1.Endpoint),
 			RuntimeProxyInfo: step1.RuntimeProxyInfo,
@@ -346,6 +385,7 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	}
 	return &AssignResult{
 		NotebookHash:     nbh,
+		AllocChannel:     AllocChannelSyncTunnel,
 		Accelerator:      strings.TrimSpace(step2.Accelerator),
 		Endpoint:         strings.TrimSpace(step2.Endpoint),
 		Variant:          step2.Variant,

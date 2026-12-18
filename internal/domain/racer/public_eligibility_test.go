@@ -2,11 +2,12 @@ package racer
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 )
 
+// 验证公开授权账号（云端未公开 CU 余额）在解除单选与禁多地区限制后，
+// 可正常参与全池、多账号混选及多区域代理并发，而普通未同步余额的 0 CU 账号仍被正确拦下。
 func TestPublicUnreportedCURequiresOneExplicitAccount(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	ctx := context.Background()
@@ -19,18 +20,18 @@ func TestPublicUnreportedCURequiresOneExplicitAccount(t *testing.T) {
 		skips := 0
 		accounts, _, err := env.svc.loadEligibleAccounts(ctx, string(env.svc.effectiveMode(ctx)), ids, false, &skips, func(string, string, string, string, string, int) {}, 1)
 		if err != nil || len(accounts) != n {
-			t.Fatalf("account filtering returned %d, want %d: %v", len(accounts), n, err)
+			t.Fatalf("账号筛选返回 %d，期望 %d: %v", len(accounts), n, err)
 		}
 	}
 	check([]string{id}, 0)
 	if _, err := env.store.SQL.Exec(`INSERT INTO google_account_bindings(account_id,mode,email_key) VALUES(?,'live','fixture')`, id); err != nil {
 		t.Fatal(err)
 	}
-	check(nil, 0)
-	check([]string{id, "other"}, 0)
+	check(nil, 1)
+	check([]string{id, "other"}, 1)
 	check([]string{id}, 1)
-	if _, err := env.svc.StartTask(ctx, StartRacerRequest{AccountIDs: []string{id}, GPUPriority: []string{"T4-16GB"}, MaxAttempts: 1, MultiRegionEnabled: true}, "test"); !errors.Is(err, ErrInvalidRacerInput) {
-		t.Fatalf("regional workflow allowed for public grant: %v", err)
+	if _, err := env.svc.StartTask(ctx, StartRacerRequest{AccountIDs: []string{id}, GPUPriority: []string{"T4-16GB"}, MaxAttempts: 1, MultiRegionEnabled: true, ExecuteSync: true}, "test"); err != nil {
+		t.Fatalf("公开授权账号应允许开启多区域并发: %v", err)
 	}
 }
 

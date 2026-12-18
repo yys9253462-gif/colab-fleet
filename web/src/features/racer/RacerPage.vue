@@ -6,7 +6,7 @@ import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   ArrowUpRight, Bookmark, BookmarkPlus, Check, Cpu, Feather, Flame, Globe,
-  Layers, ListChecks, Play, ShieldCheck, SlidersHorizontal, Square, Terminal,
+  Layers, ListChecks, Play, SlidersHorizontal, Square, Terminal,
   Ticket, Trash2, UserRound, Zap
 } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
@@ -25,7 +25,7 @@ import HardwareRecheck from "../accounts/HardwareRecheck.vue";
 import { deniedFamilies, gpuEligibility } from "../accounts/gpuEligibility";
 import { useAccountSync } from "../accounts/poolQueries";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
-import { accountRestrictions, balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
+import { accountRestrictions, balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, filterAcceptableGpuTiers, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
@@ -219,16 +219,15 @@ function buildRequest(): StartRacerRequest {
   }
   if (!participating.value.length) throw new Error("没有可参与抢卡的账号");
   if (!permitted.value.length) throw new Error(permissionNote.value);
-  if (mixedPublicAccounts.value) throw new Error("请单独选择一个通过云端公开接口申请的账号");
   if (numericInputError.value) throw new Error(numericInputError.value);
   if (regionInputError.value) throw new Error(regionInputError.value);
   // 校验与提交严格复用同一份已清洗有效地区集；显式关闭本机直连且无有效地区时严禁静默退化为直连。
   const effectiveRegions = [...validRegionCodes.value];
-  if (!directOnly.value && form.multiRegionEnabled && !form.includeDirectRegion && effectiveRegions.length === 0) {
+  if (form.multiRegionEnabled && !form.includeDirectRegion && effectiveRegions.length === 0) {
     throw new Error("当前没有可用的已选代理地区，且已关闭本机直连；请先选择可用地区或显式允许本机直连。");
   }
-  const useRegions = !directOnly.value && form.multiRegionEnabled && effectiveRegions.length > 0;
-  const includeDirect = directOnly.value || !form.multiRegionEnabled ? true : form.includeDirectRegion;
+  const useRegions = form.multiRegionEnabled && effectiveRegions.length > 0;
+  const includeDirect = !form.multiRegionEnabled ? true : form.includeDirectRegion;
   return {
     name: form.name.trim() || "多区域并发抢卡",
     gpu_priority: [...form.gpuPriority],
@@ -433,28 +432,12 @@ const healthyAccounts = computed(() => {
   const checkedAt = accountsCheckedAt.value;
   return freeAccounts.value.filter(acc => canRaceNormally(acc, checkedAt));
 });
-// 仅显式选择时允许用官方 CLI 核实旧占用记录，单轮和零余额申请保持原限制。
+// 仅显式选择时允许用官方命令行核实旧占用记录，单轮和零余额申请保持原限制。
 const recheckIds = computed(() => new Set(
   accounts.value
     .filter((acc) => canRecheckOccupiedCLI(acc, requestMode.value, form.maxAttempts, false, accountsCheckedAt.value))
     .map((acc) => acc.id)
 ));
-// 与后端 persistence.go 单选限制保持同源：公开网页授权账号不可参与默认全池，仅支持显式单选直连。
-const poolEligibleAccounts = computed(() => healthyAccounts.value.filter((acc) => !isPublicGrantAccount(acc)));
-const publicOnlyAccounts = computed(() => healthyAccounts.value.filter(isPublicGrantAccount));
-const solePublicAccount = computed(() =>
-  poolEligibleAccounts.value.length === 0 && publicOnlyAccounts.value.length === 1 ? publicOnlyAccounts.value[0] : null
-);
-const userResetPool = ref(false);
-watch(
-  [solePublicAccount, () => form.accountIds],
-  ([sole, ids]) => {
-    if (sole && ids === null && !userResetPool.value) {
-      form.accountIds = [sole.id];
-    }
-  },
-  { immediate: true }
-);
 function denied(account: Account, tier: string) {
   if (requestMode.value !== "live") return false;
   return gpuEligibility(account, tier) === "denied";
@@ -481,7 +464,7 @@ const canStartSingle = computed(() => requestMode.value && singleSelected.value 
 
 const participating = computed(() => {
   const ids = form.accountIds;
-  return ids === null ? poolEligibleAccounts.value : accounts.value.filter((acc) =>
+  return ids === null ? healthyAccounts.value : accounts.value.filter((acc) =>
     ids.includes(acc.id) && (canRaceNormally(acc, accountsCheckedAt.value) || recheckIds.value.has(acc.id))
   );
 });
@@ -528,11 +511,8 @@ const validRegionCodes = computed(() =>
 );
 const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy_nodes > 0).length);
 
-const selectedPublicAccount = computed(() => form.accountIds !== null && participating.value.some(isPublicGrantAccount));
-const directOnly = computed(() => selectedPublicAccount.value);
-const mixedPublicAccounts = computed(() => selectedPublicAccount.value && participating.value.length > 1);
 const regionInputError = computed(() => {
-  if (directOnly.value || !form.multiRegionEnabled) return "";
+  if (!form.multiRegionEnabled) return "";
   if (proxiesQuery.isError.value) {
     return "代理池地区列表加载失败，暂无法校验已选代理地区，请重试加载或先关闭多国家区域并发。";
   }
@@ -550,7 +530,7 @@ const regionInputError = computed(() => {
   return "";
 });
 const canStartRace = computed(() =>
-  Boolean(requestMode.value) && permitted.value.length > 0 && !mixedPublicAccounts.value && effectiveGpuPriority.value.length > 0 &&
+  Boolean(requestMode.value) && permitted.value.length > 0 && effectiveGpuPriority.value.length > 0 &&
   !numericInputError.value && !regionInputError.value
 );
 
@@ -771,8 +751,8 @@ const retryBlocks = computed(() => {
     const specified = !!ids?.length;
     const matched = specified ? ids.map(id => allById.get(id)).filter(
       (acc): acc is Account => !!acc && acc.role !== "storage"
-    ) : accounts.value.filter(acc => !isPublicGrantAccount(acc));
-    const candidates = specified ? matched : poolEligibleAccounts.value;
+    ) : accounts.value;
+    const candidates = specified ? matched : healthyAccounts.value;
     const rawTiers = task.gpu_priority ?? [];
     const tiers = task.zero_cu_t4 ? ["T4"] : filterAcceptableGpuTiers(rawTiers, task.min_vram_gb ?? 0);
     const blocks: string[] = [];
@@ -784,11 +764,8 @@ const retryBlocks = computed(() => {
     }
     if (specified) {
       if (matched.length !== ids.length) blocks.push("原任务指定账号已删除或已改为纯存储号");
-      if (!task.zero_cu_t4 && matched.some(isPublicGrantAccount) && (matched.length > 1 || task.region_codes?.length)) {
-        blocks.push("云端公开接口账号仅支持单账号直连");
-      }
     } else if (!candidates.length) {
-      blocks.push(publicOnlyAccounts.value.length ? "公开接口直连账号需单独选择" : "当前全池没有空闲账号");
+      blocks.push("当前全池没有空闲账号");
     }
     const allDenied = tiers.length && candidates.length && !candidates.some(acc => hasTarget(acc, tiers));
     if (!specified && !blocks.length && !allDenied) continue;
@@ -829,20 +806,13 @@ function toggleSelection(list: string[], id: string): void {
 
 function toggleAccount(acc: Account): void {
   if (!canRaceNormally(acc, accountsCheckedAt.value) && !recheckIds.value.has(acc.id)) return;
-  userResetPool.value = false;
   const ids = [...(selectedAccountIds.value ?? [])];
   toggleSelection(ids, acc.id);
   form.accountIds = ids;
 }
 
 function resetAccountPool(): void {
-  userResetPool.value = true;
   form.accountIds = null;
-}
-
-function selectSingleAccount(accountId: string): void {
-  userResetPool.value = false;
-  form.accountIds = [accountId];
 }
 
 function selectRecommendedRegions(): void {
@@ -1010,7 +980,7 @@ function deployWonTask(task: RacerTaskOut): void {
       :has-tasks="hasTaskList" :running="runningTasksCount" :active-summary="overviewSummary"
       :wins="totalWonCount" :winner="latestWonTask?.winner_gpu_type"
       :accounts="healthyAccounts.length" :participating="participatingHealthy.length" :balance="totalComputeCu"
-      :direct-only="directOnly" :multi-region="form.multiRegionEnabled" :selected-regions="validRegionCodes.length"
+      :multi-region="form.multiRegionEnabled" :selected-regions="validRegionCodes.length"
       :healthy-regions="healthyRegionsCount" :regions="regions.length"
       :tasks-loading="tasksQuery.isLoading.value" :accounts-loading="accountsQuery.isLoading.value"
       :regions-loading="proxiesQuery.isLoading.value" :accounts-failed="accountsQuery.isError.value"
@@ -1159,19 +1129,14 @@ function deployWonTask(task: RacerTaskOut): void {
               :accounts="accounts"
               :selected-account-ids="selectedAccountIds"
               :healthy-count="healthyAccounts.length"
-              :pool-eligible-count="poolEligibleAccounts.length"
-              :public-only-count="publicOnlyAccounts.length"
-              :sole-public-account-id="solePublicAccount?.id ?? null"
               :has-zero-balance="zeroCUAccounts.length > 0"
               :participating-count="participating.length"
               :checked-at="accountsCheckedAt"
               :gpu-targets="requestMode === 'live' ? form.gpuPriority : []"
               :skipped-account-count="skippedAccountCount"
-              :mixed-public-accounts="mixedPublicAccounts"
               :is-zero-accounts="isZeroAccounts"
               @toggle="toggleAccount"
               @reset="resetAccountPool"
-              @select-single="selectSingleAccount"
             />
             <p v-if="permissionNote" role="status" data-testid="gpu-permission-note"
               class="rounded-lg px-3 py-2 text-xs leading-relaxed"
@@ -1183,30 +1148,7 @@ function deployWonTask(task: RacerTaskOut): void {
 
             <div class="space-y-3">
               <h3 class="race-step"><span>03</span>调度通道与保活策略</h3>
-              <div
-                v-if="directOnly"
-                class="direct-channel"
-              >
-                <div class="flex items-start gap-2.5">
-                  <div class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
-                    <Terminal class="h-3.5 w-3.5" />
-                  </div>
-                  <div class="space-y-0.5 leading-relaxed">
-                    <div class="font-semibold text-nexus-text">云端公开接口直连通道</div>
-                    <p class="text-xs text-nexus-muted">
-                      通过云端公开接口直接查询显卡资格并申请，由平台自动分配运行区域。
-                    </p>
-                  </div>
-                </div>
-                <label class="direct-keep">
-                  <input v-model="form.autoKeepAlive" type="checkbox" class="h-3.5 w-3.5 rounded accent-emerald-600" />
-                  <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
-                  胜出自动开启保活守护
-                </label>
-              </div>
-
               <RacerRegionPicker
-                v-else
                 :regions="regions"
                 :input-error="regionInputError"
                 :loading="proxiesQuery.isLoading.value"

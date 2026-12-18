@@ -355,6 +355,30 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return &struct{ Body SyncAccountResult }{Body: *res}, nil
 	})
 
+	type setupAsyncQuotaReq struct {
+		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+		ID            string `path:"id" minLength:"1" doc:"目标账号唯一标识"`
+		Body          AsyncQuotaSetupInputBody
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "setup-account-async-quota",
+		Method:      http.MethodPost,
+		Path:        "/api/accounts/{id}/async-quota",
+		Summary:     "检测、自动启用或手动配置官方命令行账号的异步抢卡配额项目",
+		Description: "支持 action=auto（自动探测并启用）、set（手动指定配额项目并校验启用）、clear（清除手动覆盖并恢复自动）。非法项目编号返回 400。",
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusConflict, http.StatusBadGateway},
+		Tags:        []string{"账号保险库"},
+	}, func(ctx context.Context, input *setupAsyncQuotaReq) (*struct{ Body AsyncQuotaSetupOutputBody }, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		res, err := svc.SetupAccountAsyncQuota(ctx, input.ID, input.Body, "admin")
+		if err != nil {
+			return nil, mapAccountError(err)
+		}
+		return &struct{ Body AsyncQuotaSetupOutputBody }{Body: *res}, nil
+	})
+
 	type syncAllReq struct {
 		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Body          SyncAllInputBody

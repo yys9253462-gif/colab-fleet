@@ -122,6 +122,26 @@
       "AccountEntitlements": {
         "additionalProperties": false,
         "properties": {
+          "async_api_message": {
+            "description": "异步抢卡通道最近一次检测或引导说明",
+            "type": "string"
+          },
+          "async_api_status": {
+            "description": "异步抢卡通道状态：ready、tos_required、unavailable、disabled",
+            "type": "string"
+          },
+          "async_checked_at": {
+            "description": "上次检查异步抢卡通道的时间，UTC",
+            "type": "string"
+          },
+          "async_quota_project": {
+            "description": "异步抢卡使用的谷歌云配额项目编号",
+            "type": "string"
+          },
+          "async_quota_source": {
+            "description": "配额项目来源，auto、manual 或 global",
+            "type": "string"
+          },
           "eligible_gpus": {
             "description": "官方已列明可用的 GPU 系列，未列明的系列按未知处理",
             "items": {
@@ -615,6 +635,57 @@
         },
         "required": [
           "granted_cu"
+        ],
+        "type": "object"
+      },
+      "AsyncQuotaSetupInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "操作类型：auto（自动探测并启用，默认）、set（手动指定配额项目）或 clear（清除手动覆盖并恢复自动）",
+            "type": "string"
+          },
+          "quota_project_id": {
+            "description": "当 action 为 set 时必填的谷歌云配额项目编号",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AsyncQuotaSetupOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "description": "目标账号唯一标识",
+            "type": "string"
+          },
+          "async_api_message": {
+            "description": "异步抢卡通道最近一次检测或引导说明",
+            "type": "string"
+          },
+          "async_api_status": {
+            "description": "异步抢卡通道状态：ready、tos_required、unavailable、disabled",
+            "type": "string"
+          },
+          "async_checked_at": {
+            "description": "上次检查异步抢卡通道的时间，UTC",
+            "type": "string"
+          },
+          "async_quota_project": {
+            "description": "当前生效或已配置的谷歌云配额项目编号",
+            "type": "string"
+          },
+          "async_quota_source": {
+            "description": "配额项目来源：auto、manual 或 global",
+            "type": "string"
+          },
+          "console_url": {
+            "description": "谷歌云控制台地址，用于同意服务条款或管理配额项目",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id"
         ],
         "type": "object"
       },
@@ -10847,6 +10918,130 @@
           }
         },
         "summary": "局部更新账号配置、状态、代理或凭据",
+        "tags": [
+          "账号保险库"
+        ]
+      }
+    },
+    "/api/accounts/{id}/async-quota": {
+      "post": {
+        "description": "支持 action=auto（自动探测并启用）、set（手动指定配额项目并校验启用）、clear（清除手动覆盖并恢复自动）。非法项目编号返回 400。",
+        "operationId": "setup-account-async-quota",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "目标账号唯一标识",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "目标账号唯一标识",
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AsyncQuotaSetupInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AsyncQuotaSetupOutputBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          }
+        },
+        "summary": "检测、自动启用或手动配置官方命令行账号的异步抢卡配额项目",
         "tags": [
           "账号保险库"
         ]

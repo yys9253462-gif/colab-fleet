@@ -51,7 +51,7 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 		if mailErr != nil {
 			return false, mailErr
 		}
-		verified, relErr := releaseCLIVerified(ctx, profile, email, req)
+		verified, relErr := b.releaseCLIVerifiedWithFallback(ctx, profile, email, req)
 		if errors.Is(relErr, colab.ErrCLIIdentityMismatch) {
 			b.EvictAccountCLICache(req.AccountID)
 		}
@@ -62,6 +62,70 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 		return false, err
 	}
 	return releaseAssignedRuntime(ctx, cli, tok, req.ColabEndpoint, req.EnforceDoubleCheck)
+}
+
+// deleteAndConfirmPublicRuntime 持账号锁经公开接口按 runtimeID 删卡并同步清理 sessions.json，
+// 在要求二次核验时同时验证公开接口返回谷歌结构化 404 与单锁双清单离线，全部确认后才清理旁路映射。
+func (b *colabRuntimeBridge) deleteAndConfirmPublicRuntime(
+	ctx context.Context,
+	profile *colab.CLIProfile,
+	accountID, endpoint, pubID string,
+	enforceDoubleCheck bool,
+	priorErr error,
+) (bool, error) {
+	if delErr := profile.DeletePublicRuntimeWithEndpoint(ctx, pubID, endpoint); delErr != nil {
+		if priorErr != nil {
+			return false, fmt.Errorf("%w（公开接口兜底停机失败：%v）", priorErr, delErr)
+		}
+		return false, fmt.Errorf("%w：公开接口兜底停机失败：%w", pool.ErrStopNotVerified, delErr)
+	}
+	if !enforceDoubleCheck {
+		b.forgetPublicRuntimeID(ctx, accountID, endpoint)
+		return false, nil
+	}
+	pubAbsent, pubCheckErr := profile.ConfirmPublicRuntimeAbsent(ctx, pubID)
+	if pubCheckErr != nil {
+		return false, fmt.Errorf("%w：公开接口离线核验失败：%w", pool.ErrStopNotVerified, pubCheckErr)
+	}
+	if !pubAbsent {
+		return false, fmt.Errorf("%w：公开接口核验显示该运行时仍在线", pool.ErrStopNotVerified)
+	}
+	absent, checkErr := b.ConfirmRuntimeAbsent(ctx, accountID, endpoint)
+	if checkErr != nil {
+		return false, fmt.Errorf("%w：公开接口停机后双清单核验失败：%w", pool.ErrStopNotVerified, checkErr)
+	}
+	if !absent {
+		return false, fmt.Errorf("%w：公开接口停机后云端清单仍可见该实例", pool.ErrStopNotVerified)
+	}
+	b.forgetPublicRuntimeID(ctx, accountID, endpoint)
+	return true, nil
+}
+
+// releaseCLIVerifiedWithFallback 在常规单锁按隧道端点停机后，若该实例关联有公开异步接口运行时编号（旁路映射或 nexus- 前缀），
+// 绝不凭旧清单未见而直接假停机，必须经 DeletePublicRuntimeWithEndpoint 与 ConfirmPublicRuntimeAbsent 结构化 404 核验通过后方才清理映射。
+func (b *colabRuntimeBridge) releaseCLIVerifiedWithFallback(ctx context.Context, profile *colab.CLIProfile, registeredEmail string, req pool.ReleaseRuntimeRequest) (bool, error) {
+	verified, relErr := releaseCLIVerified(ctx, profile, registeredEmail, req)
+	if errors.Is(relErr, colab.ErrCLIIdentityMismatch) {
+		return verified, relErr
+	}
+	pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+	if pubID == "" {
+		return verified, relErr
+	}
+	isNexusEP := strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-")
+	if profile == nil {
+		if relErr != nil {
+			return verified, relErr
+		}
+		return false, fmt.Errorf("%w: 缺少官方 CLI 环境句柄", pool.ErrStopNotVerified)
+	}
+	if profile.QuotaProject() == "" && !isNexusEP {
+		if relErr == nil {
+			b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+		}
+		return verified, relErr
+	}
+	return b.deleteAndConfirmPublicRuntime(ctx, profile, req.AccountID, req.ColabEndpoint, pubID, req.EnforceDoubleCheck, relErr)
 }
 
 func releaseAssignedRuntime(ctx context.Context, cli *colab.Client, tok, endpoint string, doubleCheck bool) (bool, error) {

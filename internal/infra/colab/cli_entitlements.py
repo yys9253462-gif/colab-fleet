@@ -8,10 +8,21 @@ import re
 import sys
 
 
+_QUOTA_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+
+
 def subscription(session):
     try:
-        with session.get("https://colaboratory.googleapis.com/v1beta/subscription",
-                         timeout=2, max_allowed_time=3, allow_redirects=False, stream=True) as response:
+        kwargs = {
+            "timeout": 2,
+            "max_allowed_time": 3,
+            "allow_redirects": False,
+            "stream": True,
+        }
+        quota_project = os.getenv("COLAB_NEXUS_QUOTA_PROJECT", "")
+        if quota_project and _QUOTA_PROJECT_RE.fullmatch(quota_project):
+            kwargs["headers"] = {"X-Goog-User-Project": quota_project}
+        with session.get("https://colaboratory.googleapis.com/v1beta/subscription", **kwargs) as response:
             if response.status_code not in (200, 401, 403):
                 return "unavailable"
             raw = response.raw.read(32769, decode_content=True)

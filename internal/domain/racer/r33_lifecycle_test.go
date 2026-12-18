@@ -9,6 +9,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,15 +66,27 @@ func TestR33RetryRespectsNoDirect(t *testing.T) {
 	}
 }
 
+// 公开异步接口已实测畅通多账号与多区域代理并发，混选公开授权账号与普通账号必须正常放行并派发。
 func TestR33PublicMixed(t *testing.T) {
-	e := newRacerTestEnv(t, nil, nil)
+	var seen sync.Map
+	alloc := &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
+		seen.Store(r.AccountID, true)
+		return nil, colab.ErrNoCapacity
+	}}
+	e := newRacerTestEnv(t, alloc, nil)
 	_, err := e.store.SQL.Exec("INSERT INTO accounts(id,alias,email,tier,role,status,cu_balance,created_at,updated_at) VALUES('public','public','pub@example.invalid','pro','compute','active',100,'','');INSERT INTO google_account_bindings(account_id,mode,email_key) VALUES('public','live','public')")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = e.svc.StartTask(t.Context(), StartRacerRequest{AccountIDs: []string{"public", "acc-r1"}, MaxAttempts: 1, ExecuteSync: true}, "test")
-	if !errors.Is(err, ErrInvalidRacerInput) {
-		t.Errorf("公开授权与其他账号混用未拦截 %v", err)
+	if err != nil {
+		t.Fatalf("公开授权与其他账号混选并发应放行，实际报错 %v", err)
+	}
+	if _, ok := seen.Load("public"); !ok {
+		t.Error("混选任务未派发公开授权账号")
+	}
+	if _, ok := seen.Load("acc-r1"); !ok {
+		t.Error("混选任务未派发普通账号")
 	}
 }
 

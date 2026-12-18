@@ -24,6 +24,90 @@ type CLIProfile struct {
 	proxyMu         sync.RWMutex
 	defaultProxy    string
 	defaultProxyErr error
+	// quotaMu 保护异步公开接口配额项目编号及失效回调，确保同号多区域并发探测无数据竞态。
+	quotaMu      sync.RWMutex
+	quotaProject string
+	onQuotaStale func(projectID, reason string)
+	quotaParent  *CLIProfile
+}
+
+// SetQuotaProject 线程安全地设置官方命令行账号调用谷歌公开异步接口使用的配额项目编号。
+// 传入空串时清空配置；传入非法格式时自动拒绝并清空，杜绝请求头注入风险。
+func (p *CLIProfile) SetQuotaProject(projectID string) {
+	if p == nil {
+		return
+	}
+	clean := ""
+	if projectID != "" {
+		validated, err := ValidateQuotaProjectID(projectID)
+		if err == nil {
+			clean = validated
+		}
+	}
+	p.quotaMu.Lock()
+	p.quotaProject = clean
+	p.quotaMu.Unlock()
+}
+
+// QuotaProject 线程安全地读取当前已配置的谷歌云配额项目编号。
+func (p *CLIProfile) QuotaProject() string {
+	if p == nil {
+		return ""
+	}
+	p.quotaMu.RLock()
+	defer p.quotaMu.RUnlock()
+	return p.quotaProject
+}
+
+// SetOnQuotaProjectStale 注册配额项目运行时失效（HTTP 403/404 触发降级）时的可选回调。
+func (p *CLIProfile) SetOnQuotaProjectStale(fn func(projectID, reason string)) {
+	if p == nil {
+		return
+	}
+	p.quotaMu.Lock()
+	p.onQuotaStale = fn
+	p.quotaMu.Unlock()
+}
+
+func (p *CLIProfile) invalidateQuotaProject(staleProjectID, reason string) {
+	if p == nil {
+		return
+	}
+	p.quotaMu.Lock()
+	if p.quotaProject == staleProjectID {
+		p.quotaProject = ""
+	}
+	cb := p.onQuotaStale
+	parent := p.quotaParent
+	p.quotaMu.Unlock()
+	if parent != nil {
+		parent.quotaMu.Lock()
+		if parent.quotaProject == staleProjectID {
+			parent.quotaProject = ""
+		}
+		if cb == nil {
+			cb = parent.onQuotaStale
+		}
+		parent.quotaMu.Unlock()
+	}
+	if cb != nil {
+		cb(staleProjectID, reason)
+	}
+}
+
+func (p *CLIProfile) copyQuotaConfigTo(dst *CLIProfile) {
+	if p == nil || dst == nil {
+		return
+	}
+	p.quotaMu.RLock()
+	qp := p.quotaProject
+	cb := p.onQuotaStale
+	p.quotaMu.RUnlock()
+	dst.quotaMu.Lock()
+	dst.quotaProject = qp
+	dst.onQuotaStale = cb
+	dst.quotaParent = p
+	dst.quotaMu.Unlock()
 }
 
 func (p *CLIProfile) defaultProxyConfig() (string, error) {

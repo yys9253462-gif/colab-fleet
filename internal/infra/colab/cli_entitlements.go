@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const cliQuotaProjectEnv = "COLAB_NEXUS_QUOTA_PROJECT"
+
 //go:embed cli_entitlements.py
 var cliEntitlementsScript string
 
@@ -109,7 +111,11 @@ func (p *CLIProfile) usageWithEntitlementsLocked(ctx context.Context) (*CCUInfo,
 	}
 	check, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := p.profileCommand(check, python, []string{"-I", "-B", "-", auth, action}, nil)
+	var extraEnv []string
+	if qp := p.QuotaProject(); qp != "" {
+		extraEnv = append(extraEnv, cliQuotaProjectEnv+"="+qp)
+	}
+	cmd := p.profileCommand(check, python, []string{"-I", "-B", "-", auth, action}, extraEnv)
 	cmd.Stdin = strings.NewReader(cliEntitlementsScript)
 	var out cliOutput
 	cmd.Stdout = &out

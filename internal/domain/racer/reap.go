@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// defaultEvictCloseTimeout 被驱逐的共享拨号器若仍有在途请求未返回，超过此兜底宽限后强制关闭底层连接，避免极端挂死导致资源泄漏。
-const defaultEvictCloseTimeout = 90 * time.Second
+// defaultEvictCloseTimeout 被驱逐的共享拨号器若仍有在途请求未返回，超过此兜底宽限后强制关闭底层连接，
+// 宽限须高于异步分配等待周期（常见 35~75 秒、异步等待上限 95~120 秒），避免同节点他路故障误断健康异步开机请求。
+const defaultEvictCloseTimeout = 150 * time.Second
 
 type pooledDialer struct {
 	nodeID     string

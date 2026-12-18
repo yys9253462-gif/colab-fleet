@@ -12,7 +12,6 @@ const props = defineProps<{
   accounts: number;
   participating: number;
   balance: number;
-  directOnly: boolean;
   multiRegion: boolean;
   selectedRegions: number;
   healthyRegions: number;
@@ -26,7 +25,7 @@ const props = defineProps<{
 
 const formatBalance = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const metrics = computed(() => {
-  const regional = !props.directOnly && props.multiRegion;
+  const regional = props.multiRegion;
   return [
     {
       id: "activity", icon: Activity, label: "当前竞速状态",
@@ -43,8 +42,8 @@ const metrics = computed(() => {
     },
     {
       id: "routes", icon: Globe2, label: "申请出口设置",
-      value: regional ? props.selectedRegions : "直连", unit: props.directOnly ? "公开接口" : regional ? "个区域" : "本机",
-      note: props.directOnly ? "平台自动分配运行区域" : props.regionsFailed ? "区域信息暂不可用" :
+      value: regional ? props.selectedRegions : "直连", unit: regional ? "个区域" : "本机",
+      note: props.regionsFailed ? "区域信息暂不可用" :
         `代理池健康区域 ${props.healthyRegions} / ${props.regions} 个`,
       loading: props.regionsLoading, to: "/proxies"
     },

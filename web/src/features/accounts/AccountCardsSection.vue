@@ -7,6 +7,7 @@ import {
 } from "lucide-vue-next";
 import AccountOrbit from "./AccountOrbit.vue";
 import AccountEntitlements from "./AccountEntitlements.vue";
+import AccountAsyncQuotaBar from "./AccountAsyncQuotaBar.vue";
 import HardwareRecheck from "./HardwareRecheck.vue";
 import { syncWaitSeconds } from "./manualSync";
 import { accountPlan, googlePlans, matchesPlanFilter } from "./accountPlans";
@@ -54,6 +55,7 @@ const emit = defineEmits<{
   (e: "open-create"): void;
   (e: "view-nodes", acc: AccountOut): void;
   (e: "race-account", payload: { account: AccountOut; gpuTier?: string }): void;
+  (e: "async-quota-updated", res: unknown): void;
 }>();
 
 const ui = useUiStore();
@@ -534,6 +536,11 @@ function formatRunwayHours(cu: number, rate: number): string {
               @sync="emit('sync', acc.id)">
               <span v-if="!acc.cu_balance_reported || acc.cu_balance <= 0">{{ denied.join("、") }} 无权限 · </span>
             </HardwareRecheck>
+            <AccountAsyncQuotaBar
+              :account="acc"
+              :simulation-mode="simulationMode"
+              @updated="emit('async-quota-updated', $event)"
+            />
           </div>
 
           <footer class="action-group">

@@ -53,7 +53,7 @@ export function publicBalanceUnreported(acc: Account): boolean {
   return acc.cu_balance_reported === false && (!acc.cli_managed || acc.cli_web_oauth);
 }
 
-/** 公开网页授权账号受后端单选限制（persistence.go），不能参与默认全池或多号混跑。 */
+/** 判断账号是否通过云端公开异步接口申请（网页授权或未公开计算单元余额），现已支持默认全池、多账号并发与多区域代理。 */
 export function isPublicGrantAccount(acc: Account): boolean {
   return Boolean(acc.cli_web_oauth) || publicBalanceUnreported(acc);
 }

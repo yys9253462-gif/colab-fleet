@@ -93,7 +93,13 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			// 同批有尚未可见的本地别名，保留未决线索，仅核实明确同名的会话。
 			out.Uncertain = true
 		}
-		if err = reviewCLI(req, &out, rows, info); err != nil {
+		if err = reviewCLIWithOpChecker(ctx, req, &out, rows, info, cliPublicOpChecker{
+			checkOp:       profile.CheckPublicOperation,
+			confirmAbsent: profile.ConfirmPublicRuntimeAbsent,
+			rememberPubID: func(ep, rtID string) {
+				b.rememberPublicRuntimeID(ctx, req.AccountID, ep, rtID)
+			},
+		}); err != nil {
 			return out, err
 		}
 		if !out.Uncertain && !out.UsageLagged && info != nil && !info.BalanceUnavailable {
@@ -237,7 +243,17 @@ func cliUsageLagged(info *colab.CCUInfo, rowCount int) bool {
 	return info != nil && info.AssignmentsCount < rowCount
 }
 
+type cliPublicOpChecker struct {
+	checkOp       func(ctx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error)
+	confirmAbsent func(ctx context.Context, runtimeID string) (bool, error)
+	rememberPubID func(endpoint, runtimeID string)
+}
+
 func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.CLIListedSession, info *colab.CCUInfo) error {
+	return reviewCLIWithOpChecker(context.Background(), req, out, rows, info, cliPublicOpChecker{})
+}
+
+func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.CLIListedSession, info *colab.CCUInfo, checker cliPublicOpChecker) error {
 	if info == nil || info.BalanceUnavailable {
 		return errors.New("CLI 未返回可核对的用量")
 	}
@@ -269,7 +285,12 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 				return false
 			}
 			if c.Endpoint != "" {
-				return c.Endpoint == row.Endpoint && (row.Name == "" || row.Name == c.Name)
+				if c.Endpoint == row.Endpoint && (row.Name == "" || row.Name == c.Name) {
+					return true
+				}
+				// 异步公开接口创建中途若线索曾暂记 nexus- 运行时编号，而云端实际返回真实隧道端点，
+				// 唯一 UUID 会话名精确命中时允许认领并更新绑定为真实隧道端点，防止误判待核对。
+				return row.Name != "" && row.Name == c.Name && strings.HasPrefix(c.Endpoint, "nexus-")
 			}
 			return row.Name != "" && row.Name == c.Name
 		})
@@ -283,6 +304,67 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 		}
 		used[i] = true
 		bindRecovered(out, req, req.Claims[i], row.Assignment())
+	}
+	// 若存在未认领且仍携带公开异步后台操作标识（Operation）的官方命令行线索，
+	// 经 CheckPublicOperation 只读核对三态结果：
+	// 明确失败或超窗严格 404 安全收敛；成功且云端存活则立即纳入 Owned 并记录 PublicRuntimeID 防双扣；
+	// 排队中、一致性窗口内或查询异常则保持 Uncertain 禁止放行二次申请。
+	for i, c := range req.Claims {
+		if used[i] || c.Resolved || c.Kind != "cli" || strings.TrimSpace(c.Operation) == "" {
+			continue
+		}
+		if checker.checkOp == nil {
+			out.Uncertain = true
+			break
+		}
+		runtimeID := strings.TrimSpace(c.Endpoint)
+		state, item, opErr := checker.checkOp(ctx, c.Operation, runtimeID)
+		if opErr != nil {
+			if isPublicOperationNotFoundErr(opErr) && !withinPublicOpConsistencyWindow(c, time.Now().UTC()) &&
+				runtimeID != "" && !inOriginal(req, runtimeID) && checker.confirmAbsent != nil {
+				absent, absErr := checker.confirmAbsent(ctx, runtimeID)
+				if absErr == nil && absent && !slices.Contains(out.Endpoints, runtimeID) {
+					continue
+				}
+			}
+			out.Uncertain = true
+			continue
+		}
+		switch state {
+		case colab.PublicOperationStatusFailed:
+			continue
+		case colab.PublicOperationStatusPending:
+			out.Uncertain = true
+		case colab.PublicOperationStatusSucceeded:
+			if item != nil {
+				if inOriginal(req, item.Endpoint) {
+					continue
+				}
+				pubID := strings.TrimSpace(item.PublicRuntimeID)
+				if pubID == "" {
+					pubID = runtimeID
+				}
+				if pubID != "" && checker.rememberPubID != nil {
+					checker.rememberPubID(item.Endpoint, pubID)
+				}
+				if !slices.Contains(out.Endpoints, item.Endpoint) {
+					out.Endpoints = append(out.Endpoints, item.Endpoint)
+				}
+				unidentified = slices.DeleteFunc(unidentified, func(row colab.CLIListedSession) bool {
+					return strings.EqualFold(strings.TrimSpace(row.Endpoint), strings.TrimSpace(item.Endpoint))
+				})
+				used[i] = true
+				bindRecovered(out, req, c, *item)
+				continue
+			}
+			// 操作成功但 GET /v1beta/runtimes/{id} 返回结构化 404（或无 runtimeID）：
+			// 窗口内或清单仍可见时保持 Uncertain，超窗且结构化 404 时安全收敛防止永久卡死。
+			if runtimeID == "" || withinPublicOpConsistencyWindow(c, time.Now().UTC()) || slices.Contains(out.Endpoints, runtimeID) {
+				out.Uncertain = true
+			}
+		default:
+			out.Uncertain = true
+		}
 	}
 	if namedOnly && len(out.Owned) == 0 {
 		// 不能用滞后快照放行新申请、按型号推断无名卡，或作为稳定的未分配证据。

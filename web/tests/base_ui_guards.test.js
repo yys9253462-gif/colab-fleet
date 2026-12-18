@@ -250,7 +250,7 @@ test("显卡池完整处理 error 异常态的徽章、高亮与筛选",()=>{
     scope.stop();
   }
 });
-test("抢卡自动清洗脏地区码并对齐公开网页授权账号单选限制",()=>{
+test("抢卡自动清洗脏地区码并解除公开异步接口账号单选与强制直连限制",()=>{
   assert.equal(isPublicGrantAccount({ cli_managed: true, cli_web_oauth: true, cu_balance_reported: false }), true);
   assert.equal(isPublicGrantAccount({ cli_managed: false, cli_web_oauth: false, cu_balance_reported: false }), true);
   assert.equal(isPublicGrantAccount({ cli_managed: true, cli_web_oauth: false, cu_balance_reported: true }), false);
@@ -272,8 +272,10 @@ test("抢卡自动清洗脏地区码并对齐公开网页授权账号单选限�
   assert.deepEqual([...exportsObj.pruneUnavailableRegions(["JP", "KR"], [])], []);
   const racer = feature("racer/RacerPage");
   match(racer, /pruneUnavailableRegions/);
-  match(racer, /poolEligibleAccounts/);
-  match(racer, /solePublicAccount/);
+  assert.equal(racer.includes("mixedPublicAccounts"), false, "已放行公开异步接口多账号并发，不得残留混选拦截");
+  assert.equal(racer.includes("directOnly"), false, "已放行公开异步接口多区域代理，不得残留强制直连锁定");
+  assert.equal(racer.includes("poolEligibleAccounts"), false, "公开异步接口账号应纳入默认全池");
+  assert.equal(racer.includes("solePublicAccount"), false, "不应再强制单选唯一公开接口账号");
 });
 test("五大核心页面录屏隐私打码覆盖齐全",()=>{
   assert.ok(!formatUtil.maskPrivacyText("节点「美西A100」通过 m-s-abcd1234 失败", true, [{ value: "美西A100", kind: "alias" }]).includes("美西A100"));

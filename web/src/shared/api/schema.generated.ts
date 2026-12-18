@@ -298,6 +298,26 @@ export interface paths {
         patch: operations["update-account"];
         trace?: never;
     };
+    "/api/accounts/{id}/async-quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 检测、自动启用或手动配置官方命令行账号的异步抢卡配额项目
+         * @description 支持 action=auto（自动探测并启用）、set（手动指定配额项目并校验启用）、clear（清除手动覆盖并恢复自动）。非法项目编号返回 400。
+         */
+        post: operations["setup-account-async-quota"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/{id}/batches": {
         parameters: {
             query?: never;
@@ -2414,6 +2434,16 @@ export interface components {
             tier?: string;
         };
         AccountEntitlements: {
+            /** @description 异步抢卡通道最近一次检测或引导说明 */
+            async_api_message?: string;
+            /** @description 异步抢卡通道状态：ready、tos_required、unavailable、disabled */
+            async_api_status?: string;
+            /** @description 上次检查异步抢卡通道的时间，UTC */
+            async_checked_at?: string;
+            /** @description 异步抢卡使用的谷歌云配额项目编号 */
+            async_quota_project?: string;
+            /** @description 配额项目来源，auto、manual 或 global */
+            async_quota_source?: string;
             /** @description 官方已列明可用的 GPU 系列，未列明的系列按未知处理 */
             eligible_gpus: string[] | null;
             /** @description 官方允许的 TPU 系列 */
@@ -2653,6 +2683,28 @@ export interface components {
              * @description 有效天数（1~365，默认 90 天）
              */
             valid_days?: number;
+        };
+        AsyncQuotaSetupInputBody: {
+            /** @description 操作类型：auto（自动探测并启用，默认）、set（手动指定配额项目）或 clear（清除手动覆盖并恢复自动） */
+            action?: string;
+            /** @description 当 action 为 set 时必填的谷歌云配额项目编号 */
+            quota_project_id?: string;
+        };
+        AsyncQuotaSetupOutputBody: {
+            /** @description 目标账号唯一标识 */
+            account_id: string;
+            /** @description 异步抢卡通道最近一次检测或引导说明 */
+            async_api_message?: string;
+            /** @description 异步抢卡通道状态：ready、tos_required、unavailable、disabled */
+            async_api_status?: string;
+            /** @description 上次检查异步抢卡通道的时间，UTC */
+            async_checked_at?: string;
+            /** @description 当前生效或已配置的谷歌云配额项目编号 */
+            async_quota_project?: string;
+            /** @description 配额项目来源：auto、manual 或 global */
+            async_quota_source?: string;
+            /** @description 谷歌云控制台地址，用于同意服务条款或管理配额项目 */
+            console_url?: string;
         };
         AudioOutBody: {
             audio_b64: string;
@@ -7305,6 +7357,99 @@ export interface operations {
             };
             /** @description Error */
             default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "setup-account-async-quota": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 目标账号唯一标识 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AsyncQuotaSetupInputBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AsyncQuotaSetupOutputBody"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

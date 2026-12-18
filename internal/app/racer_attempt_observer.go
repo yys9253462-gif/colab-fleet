@@ -20,8 +20,12 @@ type cardAttempt struct {
 }
 
 func beginCardAttempt(req racer.AllocateRequest, cards []string, index int) cardAttempt {
+	return beginCardAttemptWithChannel(req, cards, index, "")
+}
+
+func beginCardAttemptWithChannel(req racer.AllocateRequest, cards []string, index int, detail string) cardAttempt {
 	a := cardAttempt{emit: req.OnAttempt, cards: cards, index: index}
-	a.report("started", "", false)
+	a.report("started", detail, false)
 	return a
 }
 
@@ -103,6 +107,11 @@ func (a *cardAttempt) failed(err error, retry bool) {
 		detail = "尝试超时"
 	case !a.receipt.Started:
 		detail = "申请准备失败，未取得创建回执"
+	}
+	if a.receipt.QuotaProjectStale && outcome != "skipped" {
+		detail = "异步通道配额失效已回退同步通道 · " + detail
+	} else if a.receipt.AllocChannel == colab.AllocChannelAsyncV1Beta && outcome != "skipped" && !strings.Contains(detail, "异步通道") {
+		detail = "异步通道 · " + detail
 	}
 	a.report(outcome, detail, retry)
 }

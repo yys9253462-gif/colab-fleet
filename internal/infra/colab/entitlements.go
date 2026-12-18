@@ -56,9 +56,12 @@ func (info *CCUInfo) subscription(tier string) {
 func (c *Client) probeSubscription(ctx context.Context, accessToken string, info *CCUInfo) {
 	info.SubscriptionStatus = "unavailable"
 	if c.baseURL != DefaultColabBaseURL {
-		return
+		// 仅当测试覆写了原生隧道与公开接口本地测试服地址时允许联动探测，普通自定义上游严禁外发凭据。
+		if gcpColabPublicBaseURL == publicColabBaseURL || c.baseURL != nativeColabBaseURL {
+			return
+		}
 	}
-	c.fetchSubscription(ctx, publicColabBaseURL, accessToken, info)
+	c.fetchSubscription(ctx, gcpColabPublicBaseURL, accessToken, info)
 }
 
 // fetchSubscription 查询 base 主机上的订阅接口，结果只写入 info 的订阅字段。
@@ -77,6 +80,9 @@ func (c *Client) fetchSubscription(ctx context.Context, base, accessToken string
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
+	if c.quotaProject != "" {
+		req.Header.Set(HeaderGoogleUserProject, c.quotaProject)
+	}
 	hc := *c.httpClient
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)

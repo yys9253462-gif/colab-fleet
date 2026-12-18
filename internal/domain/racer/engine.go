@@ -1891,8 +1891,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						out.target.Account.id, "", regionLabel, outAttempt)
 					return
 				}
-				if isVerifiedNoExtra(out.err) {
-					// 他路胜出取消且已三次核清无新增实例（跨组契约 P1-01）：不计入 interrupted，不误报待核对或探测中断。
+				if isVerifiedNoExtra(out.err) && errors.Is(out.err, context.Canceled) {
+					// 仅对他路胜出取消且已连续三次核清无新增实例（跨组契约 P1-01）静默返回：
+					// 不计入 interrupted、不误报待核对或探测中断；非取消错误（超时/畸形回复等）必须继续流转熔断与告警。
 					return
 				}
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {

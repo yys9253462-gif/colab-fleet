@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AlertTriangle, Check, Info, LockKeyhole, RotateCcw, UserPlus } from "lucide-vue-next";
+import { Check, Info, LockKeyhole, RotateCcw, UserPlus } from "lucide-vue-next";
 import { computed } from "vue";
 import { deniedFamilies } from "../accounts/gpuEligibility";
 import HardwareRecheck from "../accounts/HardwareRecheck.vue";
@@ -21,16 +21,12 @@ const props = defineProps<{
   syncingAccountIds: ReadonlySet<string>;
   selectedAccountIds: string[] | null;
   healthyCount: number;
-  poolEligibleCount: number;
-  publicOnlyCount: number;
-  solePublicAccountId?: string | null;
   hasZeroBalance: boolean;
   participatingCount: number;
   skippedAccountCount: number;
-  mixedPublicAccounts: boolean;
   isZeroAccounts: boolean;
 }>();
-const emit = defineEmits<{ toggle: [account: Account]; reset: []; "select-single": [accountId: string]; sync: [id: string] }>();
+const emit = defineEmits<{ toggle: [account: Account]; reset: []; sync: [id: string] }>();
 const router = useRouter();
 const ui = useUiStore();
 
@@ -43,15 +39,22 @@ const choices = computed(() => props.accounts.map(acc => {
 
 const showSingleAccountPoolHint = computed(() => {
   if (props.selectedAccountIds === null || props.selectedAccountIds.length !== 1) return false;
-  if (props.poolEligibleCount <= 1 || props.mixedPublicAccounts) return false;
-  const only = props.accounts.find((a) => a.id === props.selectedAccountIds?.[0]);
-  return Boolean(only && !isPublicGrantAccount(only));
+  return props.healthyCount > 1;
 });
 
 function accountChannelTag(acc: Account): string {
-  if (isPublicGrantAccount(acc)) return "公开直连";
-  if (acc.cli_managed) return "CLI多区域";
+  if (isPublicGrantAccount(acc)) return "公开异步";
+  if (acc.cli_managed) {
+    const status = (acc.entitlements as { async_api_status?: string } | undefined)?.async_api_status?.trim();
+    return status === "ready" ? "命令行·异步" : "命令行多区域";
+  }
   return "多区域";
+}
+
+function isAsyncChannelAccount(acc: Account): boolean {
+  if (isPublicGrantAccount(acc)) return true;
+  const status = (acc.entitlements as { async_api_status?: string } | undefined)?.async_api_status?.trim();
+  return Boolean(acc.cli_managed && status === "ready");
 }
 </script>
 
@@ -61,7 +64,7 @@ function accountChannelTag(acc: Account): string {
       <h3 class="race-step"><span>02</span>参与算力账号</h3>
       <div class="picker-actions">
         <span class="picker-total" role="status">
-          {{ selectedAccountIds === null ? `默认全池 ${poolEligibleCount} 个` : `已指定 ${selectedAccountIds.length} 个` }}
+          {{ selectedAccountIds === null ? `默认全池 ${healthyCount} 个` : `已指定 ${selectedAccountIds.length} 个` }}
         </span>
         <button v-if="selectedAccountIds !== null" type="button" class="picker-link" @click="emit('reset')">
           <RotateCcw aria-hidden="true" />恢复全池
@@ -97,7 +100,7 @@ function accountChannelTag(acc: Account): string {
               <span v-if="denied.length" class="occupied"> · {{ denied.join("、") }} 无权限</span>
             </span>
           </span>
-          <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth }">
+          <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth, async: isAsyncChannelAccount(acc) }">
             {{ accountChannelTag(acc) }}
           </span>
           <span v-if="selectable" class="picker-mark" aria-hidden="true">
@@ -113,24 +116,15 @@ function accountChannelTag(acc: Account): string {
     <div v-if="showSingleAccountPoolHint" role="status" class="picker-notice">
       <Info aria-hidden="true" />
       <div class="picker-row">
-        <span>当前仅指定 1 个账号抢卡，算力池还有其余 {{ poolEligibleCount - 1 }} 个可用多区域账号未参与，启用全池并发可显著提高抢卡命中率。</span>
-        <button type="button" class="picker-link" @click="emit('reset')">一键全选全池（{{ poolEligibleCount }} 个）</button>
+        <span>当前仅指定 1 个账号抢卡，算力池还有其余 {{ healthyCount - 1 }} 个可用多区域账号未参与，启用全池并发可显著提高抢卡命中率。</span>
+        <button type="button" class="picker-link" @click="emit('reset')">一键全选全池（{{ healthyCount }} 个）</button>
       </div>
     </div>
     <p v-if="recheckIds.size > 0" class="picker-notice">
       <Info aria-hidden="true" />
       <span>如显卡已释放，可选中「核对占用」账号。启动时先查官方清单，云端仍有实例或消费时不会申请。<strong v-if="selectedAccountIds?.some(id => recheckIds.has(id))">核对通过后会再申请一张新卡，原池记录会保留。</strong></span>
     </p>
-    <p v-if="selectedAccountIds === null && poolEligibleCount === 0 && publicOnlyCount > 0" role="status" class="picker-notice warning">
-      <Info aria-hidden="true" />
-      <span>
-        当前仅剩 {{ publicOnlyCount }} 个通过云端公开接口直连的账号，不可用于全池模式；请点击上方单个账号直连启动，或使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。
-        <button v-if="solePublicAccountId" type="button" class="picker-link ml-1 inline" @click="emit('select-single', solePublicAccountId)">
-          选中该直连账号
-        </button>
-      </span>
-    </p>
-    <p v-else-if="hasZeroBalance && !participatingCount" role="status" class="picker-notice">
+    <p v-if="hasZeroBalance && !participatingCount" role="status" class="picker-notice">
       <Info aria-hidden="true" />
       <span>已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1">零余额档位</RouterLink>单次申请标准 T4。</span>
     </p>
@@ -144,17 +138,6 @@ function accountChannelTag(acc: Account): string {
     <p v-else-if="skippedAccountCount" role="status" class="picker-notice">
       <Info aria-hidden="true" />
       <span>已跳过 {{ skippedAccountCount }} 个已占用或不可用的指定账号。</span>
-    </p>
-    <p v-if="mixedPublicAccounts" role="alert" class="picker-notice warning">
-      <AlertTriangle aria-hidden="true" /><span>请单独选择一个通过云端公开接口申请的账号。</span>
-    </p>
-    <p v-else-if="selectedAccountIds === null && poolEligibleCount > 0 && publicOnlyCount > 0" class="picker-notice">
-      <Info aria-hidden="true" />
-      <span>当前默认全池仅调度 {{ poolEligibleCount }} 个多区域账号；另有 {{ publicOnlyCount }} 个云端公开接口直连账号需单独点选，也可使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。</span>
-    </p>
-    <p v-else-if="accounts.some(isPublicGrantAccount) && !(selectedAccountIds === null && poolEligibleCount === 0 && publicOnlyCount > 0)" class="picker-notice">
-      <Info aria-hidden="true" />
-      <span>通过云端公开接口直接申请的账号需单独选择，也可使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。</span>
     </p>
   </div>
 </template>
@@ -209,6 +192,10 @@ function accountChannelTag(acc: Account): string {
   font-weight: 550;
 }
 .channel.native { background: var(--nexus-accent-soft); color: var(--nexus-accent); }
+.channel.async {
+  background: color-mix(in srgb, var(--nexus-positive) 12%, var(--nexus-surface));
+  color: var(--nexus-positive);
+}
 .account-choice[aria-pressed="true"] .channel { background: var(--nexus-surface); }
 .account-choice:disabled { background: var(--nexus-bg); color: var(--nexus-secondary); cursor: not-allowed; }
 .account-choice:disabled .account-symbol { filter: saturate(.45); }

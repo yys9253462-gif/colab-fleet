@@ -34,7 +34,8 @@ func (s *Service) accountSource(ctx context.Context, accountID, email string, ve
 		// CLI 账号的身份核验、用量与会话同步与运行期调用保持同一出口，避免同一谷歌账号在服务器真实 IP 与代理 IP 间来回切换。
 		var egress string
 		if egress, err = s.accountEgressProxy(ctx, accountID); err == nil {
-			colabClient, err = s.cliSyncProvider(ctx, profileDir, email, egress)
+			quotaProject, _, _ := s.ResolveAccountQuotaProject(ctx, accountID)
+			colabClient, err = s.cliSyncProviderWithQuota(ctx, profileDir, email, egress, quotaProject)
 		}
 	} else {
 		accessToken, proxyPlain, publicV1Beta, err = s.EnsureAccountAccess(ctx, accountID)
@@ -187,8 +188,15 @@ func (s *Service) refreshAccountRights(ctx context.Context, id string, waiting b
 	value := s.observeEntitlements(ctx, id, cache, info, s.now(), probe)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
-	return db.RunWithRetry(writeCtx, 3, func() error {
+	err = db.RunWithRetry(writeCtx, 3, func() error {
 		_, err := s.store.SQL.ExecContext(writeCtx, `UPDATE accounts SET colab_entitlements=? WHERE id=? AND sync_revision=? AND colab_entitlements=? AND status='active' AND email=?`, value, id, revision, raw, email)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	if !waiting && info != nil && source.profileDir != "" {
+		s.maybeSilentEnsureAsyncQuota(ctx, id)
+	}
+	return nil
 }

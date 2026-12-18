@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { Check, Clock3, Crown, LockKeyhole, Pencil, ShieldCheck } from "lucide-vue-next";
+import { formatAsyncQuotaSource, isOfficialCliAccount, readAccountAsyncQuota } from "@/shared/api/asyncQuota";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDateTime, maskPrivacyText } from "@/shared/utils/format";
+import { formatDateTime, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { accountPlan, monthlyLabel } from "./accountPlans";
 import { deniedFamilies, gpuEligibility, gpuFamilies } from "./gpuEligibility";
 import HardwareRecheck from "./HardwareRecheck.vue";
@@ -49,6 +50,19 @@ const colabNames: Record<string, string> = {
   pro_plus: "Colab Pro+"
 };
 const colab = computed(() => colabNames[rights.value?.subscription_tier || ""]);
+const asyncQuota = computed(() => readAccountAsyncQuota(props.account));
+const showAsyncQuota = computed(() => isOfficialCliAccount(props.account) && Boolean(asyncQuota.value.status || asyncQuota.value.projectId));
+const asyncStatusLabel = computed(() => {
+  switch (asyncQuota.value.status) {
+    case "ready": return "异步抢卡已就绪";
+    case "tos_required": return "需同意谷歌云服务条款";
+    case "unavailable": return "暂不可用（自动走同步接口）";
+    case "disabled": return "未启用";
+    default: return "待检测";
+  }
+});
+const asyncSourceLabel = computed(() => formatAsyncQuotaSource(asyncQuota.value.source));
+const asyncProjectDisplay = computed(() => asyncQuota.value.projectId ? maskSensitive(asyncQuota.value.projectId, ui.privacyMask) : "");
 const subscriptionHint = computed(() => {
   switch (rights.value?.subscription_status) {
     case "ok": return "Google 官方查询";
@@ -135,6 +149,15 @@ const hardware = computed(() => [
           <span>{{ subscriptionHint }}</span>
           <time v-if="rights?.subscription_checked_at" class="num-tabular">{{ formatDateTime(rights.subscription_checked_at) }}</time>
         </dd>
+        <template v-if="showAsyncQuota">
+          <dt>异步抢卡</dt>
+          <dd>
+            <strong>{{ asyncStatusLabel }}</strong>
+            <span v-if="asyncSourceLabel">{{ asyncSourceLabel }}</span>
+            <span v-if="asyncProjectDisplay" class="font-mono">{{ asyncProjectDisplay }}</span>
+            <time v-if="asyncQuota.checkedAt" class="num-tabular">{{ formatDateTime(asyncQuota.checkedAt) }}</time>
+          </dd>
+        </template>
       </dl>
       <section aria-label="硬件申请资格" :class="{ current: fresh }">
         <div class="hardware-heading">

@@ -89,10 +89,11 @@ func TestQAClaudeTransferEligibility(t *testing.T) {
 					t.Errorf("迁移前后 %s 入选账号数 %d→%d", label, before, after)
 				}
 			}
+			// 公开授权账号解除单选限制后同样参与普通全池，0 CU T4 仍严格限制为已同步 0 CU 的官方 CLI 账号。
 			expect := map[string][3]int{
 				"known-zero":      {0, 0, 1},
-				"public-cli":      {0, 1, 0},
-				"public":          {0, 1, 0},
+				"public-cli":      {1, 1, 0},
+				"public":          {1, 1, 0},
 				"native-positive": {1, 1, 0},
 			}[name]
 			check("普通全池", true, false, expect[0])

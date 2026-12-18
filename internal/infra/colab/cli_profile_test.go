@@ -407,7 +407,7 @@ func TestCLIProfileOwnershipAndLifecycle(t *testing.T) {
 		t.Fatalf("sessions: %+v %v", rows, err)
 	}
 	newCard, err := p.Allocate(ctx, "owned", "T4", false)
-	if err != nil || *newCard != (CLIListedSession{"owned", "endpoint-owned", "T4"}) {
+	if err != nil || *newCard != (CLIListedSession{Name: "owned", Endpoint: "endpoint-owned", Accelerator: "T4"}) {
 		t.Fatalf("new: %+v %v", newCard, err)
 	}
 	if _, err = p.Allocate(ctx, "owned", "T4", false); !errors.Is(err, ErrRuntimeCleanupUnconfirmed) {

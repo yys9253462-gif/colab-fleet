@@ -162,6 +162,7 @@ func TestOccupiedAccountOverlapWhileOtherTaskAllocating(t *testing.T) {
 	}
 }
 
+// 公开授权账号纳入全池调度后，全池任务与显式指定该公开账号的任务会重叠抢同一账号，必须返回冲突拦截以防双扣。
 func TestFullPoolAndExplicitPublicAccountCanRaceIndependently(t *testing.T) {
 	for _, fullFirst := range []bool{true, false} {
 		first, second := []string(nil), []string{"acc-r1"}
@@ -171,19 +172,16 @@ func TestFullPoolAndExplicitPublicAccountCanRaceIndependently(t *testing.T) {
 			name = "公开账号先启动"
 		}
 		t.Run(name, func(t *testing.T) {
-			firstAccount := make(chan string, 1)
-			secondAccount := make(chan string, 1)
+			entered := make(chan struct{}, 2)
 			release := make(chan struct{})
-			var calls atomic.Int32
 			alloc := &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
-				if calls.Add(1) == 1 {
-					firstAccount <- r.AccountID
-					select {
-					case <-release:
-					case <-ctx.Done():
-					}
-				} else {
-					secondAccount <- r.AccountID
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-ctx.Done():
 				}
 				return nil, errors.New("no capacity")
 			}}
@@ -200,22 +198,13 @@ func TestFullPoolAndExplicitPublicAccountCanRaceIndependently(t *testing.T) {
 			if _, err := env.svc.StartTask(ctx, StartRacerRequest{AccountIDs: first, MaxAttempts: 1}, "admin"); err != nil {
 				t.Fatal(err)
 			}
-			var active string
 			select {
-			case active = <-firstAccount:
+			case <-entered:
 			case <-time.After(5 * time.Second):
 				t.Fatal("先发请求未调用分配器")
 			}
-			if _, err := env.svc.StartTask(ctx, StartRacerRequest{AccountIDs: second, MaxAttempts: 1, ExecuteSync: true}, "admin"); err != nil {
-				t.Fatalf("全池不含公开授权账号，两种请求应可独立执行：%v", err)
-			}
-			select {
-			case next := <-secondAccount:
-				if next == active {
-					t.Fatalf("两个任务派给了相同账号 %s", active)
-				}
-			default:
-				t.Fatal("独立任务未向分配器发送请求")
+			if _, err := env.svc.StartTask(ctx, StartRacerRequest{AccountIDs: second, MaxAttempts: 1, ExecuteSync: true}, "admin"); !errors.Is(err, ErrTaskConflict) {
+				t.Fatalf("全池已包含公开授权账号，重叠请求应返回冲突防双扣，实际：%v", err)
 			}
 		})
 	}

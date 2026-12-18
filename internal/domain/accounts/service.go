@@ -97,6 +97,10 @@ type Service struct {
 	onNodeInvalidated        func(nodeID string)
 	onRuntimeSync            func(accountID string)
 	onBatchesChanged         func()
+	asyncQuotaMu             sync.RWMutex
+	asyncQuotaBootstrapper   AsyncQuotaBootstrapper
+	asyncQuotaFlightMu       sync.Mutex
+	asyncQuotaFlights        map[string]*asyncQuotaFlight
 }
 
 // SetOnRuntimeSync 在 CLI 账号同步完成后通知已纳管节点的观察器。
@@ -167,6 +171,7 @@ func NewService(store *db.Store, vault *core.Vault, lock bus.DistLock, settings 
 		perAccountTimeout: 45 * time.Second,
 		clock:             func() time.Time { return time.Now().UTC() },
 		cliWebSessions:    make(map[string]*managedCLIWebLogin),
+		asyncQuotaFlights: make(map[string]*asyncQuotaFlight),
 		colabFactory: func(proxyURL string, publicV1Beta bool) (ColabAPI, error) {
 			return colab.NewClient(colab.ClientOptions{ProxyURL: proxyURL, PublicV1Beta: publicV1Beta})
 		},
@@ -257,6 +262,10 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 	}
 
 	items := make([]AccountOut, 0, len(raws))
+	globalAsyncQuota := ""
+	if mode == string(core.ModeLive) && len(raws) > 0 {
+		globalAsyncQuota = s.resolveGlobalAsyncQuotaProject(ctx, reader)
+	}
 	dirtyAccountIDs := make([]string, 0)
 	totalCU := 0.0
 	usableCU := 0.0
@@ -297,6 +306,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		item.setBalanceObservation(mode, r.observedAt, r.officialSnapshot)
 		item.InventoryWarning = inventoryWarning(mode, r.inventory)
 		item.applyEntitlements(mode, r.rightsJSON, r.plan, now)
+		item.applyGlobalAsyncQuotaFallback(mode, globalAsyncQuota)
 		items = append(items, item)
 		// 全池剩余与可调度余额统一口径：排除冻结/暂停/禁用/过期与未公开余额账号，与 /api/ledger/summary 保持 100% 同源一致。
 		isDisabled := r.status == "frozen" || r.status == "paused" || r.status == "disabled" || r.status == "expired"
@@ -421,6 +431,9 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 	item.setBalanceObservation(mode, observedAt, officialSnapshot)
 	item.InventoryWarning = inventoryWarning(mode, inventory)
 	item.applyEntitlements(mode, rightsJSON, plan, now)
+	if mode == string(core.ModeLive) {
+		item.applyGlobalAsyncQuotaFallback(mode, s.resolveGlobalAsyncQuotaProject(ctx, reader))
+	}
 	return item, nil
 }
 
@@ -522,6 +535,9 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 	item.setBalanceObservation(mode, observedAt, officialSnapshot)
 	item.InventoryWarning = inventoryWarning(mode, inventory)
 	item.applyEntitlements(mode, rightsJSON, plan, now)
+	if mode == string(core.ModeLive) {
+		item.applyGlobalAsyncQuotaFallback(mode, s.resolveGlobalAsyncQuotaProject(ctx, exec))
+	}
 	return item, nil
 }
 

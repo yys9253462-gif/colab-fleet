@@ -533,6 +533,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       @open-create="openCreateAccount"
       @view-nodes="viewNodesForAccount"
       @race-account="raceWithAccount"
+      @async-quota-updated="invalidateAll"
     />
 
     <AccountFormModal v-if="accountFormOpen" v-model:open="accountFormOpen" :editing="editingAccount"

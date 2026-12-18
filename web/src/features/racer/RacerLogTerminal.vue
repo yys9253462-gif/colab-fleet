@@ -48,6 +48,11 @@ const emit = defineEmits<{
   (e: "show-all"): void;
 }>();
 
+interface DisplayLogChannelBadge {
+  kind: "async" | "fallback" | "sync";
+  label: string;
+}
+
 interface DisplayLogLine {
   repeatCount: number;
   uid: string;
@@ -60,6 +65,21 @@ interface DisplayLogLine {
   taskId?: string;
   attempt?: number;
   timestamp: string;
+  channelBadge?: DisplayLogChannelBadge;
+}
+
+function detectChannelBadge(message: string): DisplayLogChannelBadge | undefined {
+  if (!message) return undefined;
+  if (/(?:降级|回退)[^\n，。；]{0,12}(?:同步通道|同步接口)/.test(message)) {
+    return { kind: "fallback", label: "同步回退" };
+  }
+  if (/异步通道|异步公开接口|async_v1beta/i.test(message)) {
+    return { kind: "async", label: "异步通道" };
+  }
+  if (/同步通道|sync_tunnel/i.test(message)) {
+    return { kind: "sync", label: "同步通道" };
+  }
+  return undefined;
 }
 
 const liveLines = ref<DisplayLogLine[]>([]);
@@ -142,7 +162,8 @@ function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType
     region: entry.region || undefined,
     taskId: entry.task_id || undefined,
     attempt: typeof entry.attempt === "number" ? entry.attempt : undefined,
-    timestamp: ts
+    timestamp: ts,
+    channelBadge: detectChannelBadge(msg)
   };
 }
 
@@ -265,7 +286,7 @@ const visibleLines = computed(() => {
   const terms = search.split(/\s+/);
   return scoped.filter(line => {
     const renderedMsg = renderLogMessage(line, !props.taskId);
-    const text = [line.region, renderedMsg, line.type, cardEventLabels[line.type]].join(" ").toLowerCase();
+    const text = [line.region, line.channelBadge?.label, renderedMsg, line.type, cardEventLabels[line.type]].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
   });
 });
@@ -367,7 +388,7 @@ function cleanLogMessage(raw: string): string {
 }
 
 // 针对后端 `账号别名·通道` 复合前缀在原账号已删除场景下的兜底脱敏
-const ALIAS_CHANNEL_PREFIX_RE = /(^|[\s[（(【])([^\s[（(【「」:：·]{1,40})·(CLI|公开|多区域|直连|网页|原生|代理)/g;
+const ALIAS_CHANNEL_PREFIX_RE = /(^|[\s[（(【])([^\s[（(【「」:：·]{1,40})·(CLI|公开|多区域|直连|网页|原生|代理|异步通道|同步通道|异步|同步)/g;
 
 function maskLogBody(raw: string): string {
   const cleaned = cleanLogMessage(raw);
@@ -485,6 +506,9 @@ watch(
           [{{ shortClock(line.timestamp) }}]
         </span>
         <span v-if="line.region" class="log-region">{{ line.region }}</span>
+        <span v-if="line.channelBadge" class="log-channel" :data-channel="line.channelBadge.kind">
+          {{ line.channelBadge.label }}
+        </span>
         <span v-if="cardEventLabels[line.type]" class="log-kind" :class="lineMeta(line.type).textClass">
           <span v-if="line.attempt">第 {{ line.attempt }} 轮 · </span>{{ cardEventLabels[line.type] }}
         </span>

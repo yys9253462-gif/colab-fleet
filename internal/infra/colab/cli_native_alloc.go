@@ -15,7 +15,167 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 )
+
+const (
+	// cliAsyncAllocEnv 允许通过环境变量一键关闭官方命令行异步公开接口抢卡通道，立即切回纯同步 /tun/m/assign。
+	// 默认开启（空串 / auto / on / true）；设为 off / 0 / false / no / disabled 时强制关闭。
+	cliAsyncAllocEnv = "COLAB_NEXUS_CLI_ASYNC_ALLOC"
+)
+
+// 异步公开接口长轮询与防双扣清理预算（生产默认覆盖 G4 35~75 秒冷启动，供单测覆写缩短）。
+var (
+	cliAsyncMinWaitBudget        = 95 * time.Second
+	cliAsyncPostTimeout          = 45 * time.Second
+	cliAsyncOpPollTimeout        = 15 * time.Second
+	cliAsyncAbandonWaitBudget    = 90 * time.Second
+	cliAsyncAbandonDeleteTimeout = 15 * time.Second
+)
+
+// CLIAsyncAllocDisabled 判断环境变量是否已显式关闭官方命令行异步公开接口抢卡通道。
+// 默认开启（空串 / auto / on / true）；设为 off / 0 / false / no / disabled 时强制关闭。
+func CLIAsyncAllocDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(cliAsyncAllocEnv))) {
+	case "off", "0", "false", "no", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
+// cliAsyncUnconfirmedError 表示异步公开接口创建在取消、代理断流或异常后未能通过 DELETE + GET 404 确认云端无残留。
+// 严禁在 Unwrap() 链中直接暴露 ErrCLIProxyFailed（避免被应用层代理路由分类吞掉待核对哨兵），
+// 而是通过 ProxyFailed() 鸭子类型通知引擎同步熔断坏代理，并通过 HasUnconfirmed()/UnconfirmedPeer() 隔离账号防双计费。
+type cliAsyncUnconfirmedError struct {
+	msg         string
+	proxyFailed bool
+	canceled    bool
+}
+
+func (e *cliAsyncUnconfirmedError) Error() string         { return e.msg }
+func (e *cliAsyncUnconfirmedError) ProxyFailed() bool     { return e.proxyFailed }
+func (e *cliAsyncUnconfirmedError) HasUnconfirmed() bool  { return true }
+func (e *cliAsyncUnconfirmedError) UnconfirmedPeer() bool { return true }
+func (e *cliAsyncUnconfirmedError) Unwrap() []error {
+	if e.canceled {
+		return []error{ErrRuntimeCleanupUnconfirmed, context.Canceled}
+	}
+	return []error{ErrRuntimeCleanupUnconfirmed}
+}
+
+var (
+	_ ProxyFailedError    = (*cliAsyncUnconfirmedError)(nil)
+	_ HasUnconfirmedError = (*cliAsyncUnconfirmedError)(nil)
+)
+
+func hasProxyFailedSignal(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCLIProxyFailed) {
+		return true
+	}
+	var pf ProxyFailedError
+	return errors.As(err, &pf) && pf.ProxyFailed()
+}
+
+func buildAsyncUnconfirmedError(runtimeID string, cause, delErr error) error {
+	proxyFailed := hasProxyFailedSignal(cause) || hasProxyFailedSignal(delErr)
+	canceled := errors.Is(cause, context.Canceled)
+	parts := make([]string, 0, 3)
+	parts = append(parts, ErrRuntimeCleanupUnconfirmed.Error())
+	if cause != nil {
+		if detail := strings.TrimSpace(RedactSecrets(truncateText(cause.Error(), 180))); detail != "" {
+			parts = append(parts, detail)
+		}
+	}
+	if delErr != nil && delErr != cause {
+		if detail := strings.TrimSpace(RedactSecrets(truncateText(delErr.Error(), 180))); detail != "" {
+			parts = append(parts, "补删核验失败："+detail)
+		}
+	}
+	parts = append(parts, fmt.Sprintf("请检查 runtimes/%s", runtimeID))
+	return &cliAsyncUnconfirmedError{
+		msg:         strings.Join(parts, "；"),
+		proxyFailed: proxyFailed,
+		canceled:    canceled,
+	}
+}
+
+// isPublicQuotaProjectFallbackErr 判断公开异步接口返回的结构化 403/404 是否属于谷歌云配额项目级故障
+// （如 SERVICE_DISABLED、CONSUMER_INVALID、BILLING_DISABLED、USER_PROJECT_DENIED 或项目被删），
+// 应失效配额缓存并当场无缝降级旧同步通道；严禁因项目级错误正文含 "billing" 误判整个账号账单冻结。
+func isPublicQuotaProjectFallbackErr(apiErr *APIError) bool {
+	if apiErr == nil || apiErr.unstructuredBody {
+		return false
+	}
+	if apiErr.StatusCode != http.StatusForbidden && apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	for _, reason := range apiErr.publicErrorReasons {
+		switch reason {
+		case "SERVICE_DISABLED",
+			"CONSUMER_INVALID",
+			"BILLING_DISABLED",
+			"USER_PROJECT_DENIED",
+			"SERVICE_NOT_ACTIVATED",
+			"PROJECT_DELETED",
+			"RESOURCE_NOT_FOUND",
+			"ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+			"IAM_PERMISSION_DENIED",
+			"API_KEY_SERVICE_BLOCKED":
+			return true
+		}
+	}
+	lowerMsg := strings.ToLower(apiErr.Message)
+	if apiErr.StatusCode == http.StatusForbidden &&
+		(strings.Contains(lowerMsg, "enable billing on project") ||
+			strings.Contains(lowerMsg, "billing to be enabled") ||
+			strings.Contains(lowerMsg, "billing_disabled") ||
+			strings.Contains(lowerMsg, "consumer_invalid") ||
+			strings.Contains(lowerMsg, "service_disabled")) {
+		return true
+	}
+	if errors.Is(apiErr, ErrGeoRestricted) || errors.Is(apiErr, ErrBillingRestricted) {
+		return false
+	}
+	return true
+}
+
+func shouldFallbackAbandonToDefaultRoute(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if hasProxyFailedSignal(err) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		// 代理网关返回非结构化正文或 502/503/504 视为通道故障可切默认出口重试；
+		// 谷歌明确结构化 4xx 业务错误不因通道切换改变。
+		return apiErr.unstructuredBody || apiErr.StatusCode >= 502
+	}
+	return true
+}
+
+// cliVerifiedCleanupError 标识异步分配在中断/超时后已通过 DELETE + GET 404（或操作明确失败）
+// 铁证确认云端无残留实例，保留底层原始原因供上层熔断代理或按无库存继续，绝不误报待核对。
+type cliVerifiedCleanupError struct {
+	cause error
+}
+
+func (e *cliVerifiedCleanupError) Error() string         { return e.cause.Error() }
+func (e *cliVerifiedCleanupError) Unwrap() error         { return e.cause }
+func (e *cliVerifiedCleanupError) VerifiedNoExtra() bool { return true }
+
+var _ VerifiedNoExtraError = (*cliVerifiedCleanupError)(nil)
+
+func isVerifiedNoExtraError(err error) bool {
+	var verified VerifiedNoExtraError
+	return errors.As(err, &verified) && verified.VerifiedNoExtra()
+}
 
 // cliSessionStateFileEntry 与官方 colab_cli 0.8.1 的 SessionState 字段逐一对齐，
 // 确保原生 Go 引擎写入的 sessions.json 可被官方 colab ssh / colab stop 无缝接管。
@@ -200,11 +360,11 @@ func (p *CLIProfile) appendCLIHistoryLocked(name string, ev cliHistoryEventRecor
 	return f.Sync()
 }
 
-// nativeAssignSession 直接经原生 Go HTTP/2 执行官方 Colab 两步握手分配（GET XSRF -> POST /tun/m/assign），
-// 彻底消除每次探测拉起 Python 子进程与本地回环代理桥的开销：
-// - sentPost=false 表示确凿未发出 POST 分配字节（如令牌刷新、代理拨号、GET 阶段失败），上层可零核对秒切备胎；
-// - sentPost=true 表示 POST 字节已发出，断流或超时交回既有 3/3 或 60 秒核对闭环；
-// - 胜出（200 OK）后原子落盘 sessions.json 与 history/<name>.jsonl，与官方 colab ssh/stop 100% 兼容。
+// nativeAssignSession 优先在账号配置了谷歌云配额项目且未关闭异步开关时走公开异步接口（POST /v1beta/runtimes + 长轮询），
+// 彻底跨过旧同步 /tun/m/assign 约 30 秒 503 截断线；遇 403/404 配额失效时当场无缝降级回退旧同步通道。
+// - sentPost=false 表示确凿未在云端创建任何实例（如 0 字节拨号失败、GET 失败或已明确业务拒绝），上层可零核对秒切备胎；
+// - sentPost=true 表示已提交分配字节且结果未明（同步断流/超时或异步清理未确认），进入既有核对闭环防双计费；
+// - 胜出后原子落盘 sessions.json 与 history/<name>.jsonl，与官方 colab ssh/stop 100% 兼容。
 func (p *CLIProfile) nativeAssignSession(
 	ctx context.Context,
 	name string,
@@ -217,6 +377,41 @@ func (p *CLIProfile) nativeAssignSession(
 	if reqTimeout <= 0 {
 		reqTimeout = 120 * time.Second
 	}
+
+	token, err := p.nativeAccessToken(ctx, dialFn, false)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if quotaProject := p.QuotaProject(); quotaProject != "" && !CLIAsyncAllocDisabled() {
+		sess, sentPost, fallback, asyncErr := p.nativeAssignSessionAsync(
+			ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout,
+		)
+		if !fallback {
+			return sess, sentPost, asyncErr
+		}
+		// 异步通道因配额项目 403/404 明确未建卡并已标记缓存失效：当场无缝降级走旧同步 /tun/m/assign，本轮绝不白白失败。
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+
+	return p.nativeAssignSessionSync(ctx, name, accelerator, highMem, dialFn, receipt, token, reqTimeout)
+}
+
+func (p *CLIProfile) nativeAssignSessionSync(
+	ctx context.Context,
+	name string,
+	accelerator string,
+	highMem bool,
+	dialFn DialContextFunc,
+	receipt *AllocationReceipt,
+	token string,
+	reqTimeout time.Duration,
+) (*CLIListedSession, bool, error) {
+	if receipt != nil {
+		receipt.AllocChannel = AllocChannelSyncTunnel
+	}
 	hc, cleanup, err := p.buildNativeHTTPClient(dialFn, reqTimeout+15*time.Second)
 	if err != nil {
 		if dialFn != nil {
@@ -226,15 +421,12 @@ func (p *CLIProfile) nativeAssignSession(
 	}
 	defer cleanup()
 
-	token, err := p.nativeAccessToken(ctx, dialFn, false)
-	if err != nil {
-		return nil, false, err
-	}
-
 	accel := ToAccelerator(accelerator)
 	variant := "GPU"
 	if accel == "NONE" {
 		variant = "DEFAULT"
+	} else if accel == "V5E1" || accel == "V6E1" {
+		variant = "TPU"
 	}
 	machineShape := "STANDARD"
 	if highMem && SupportsHighMem(accel) {
@@ -253,9 +445,10 @@ func (p *CLIProfile) nativeAssignSession(
 	}
 
 	client, err := NewClient(ClientOptions{
-		BaseURL:    nativeColabBaseURL,
-		HTTPClient: hc,
-		Timeout:    reqTimeout + 15*time.Second,
+		BaseURL:      nativeColabBaseURL,
+		QuotaProject: p.QuotaProject(),
+		HTTPClient:   hc,
+		Timeout:      reqTimeout + 15*time.Second,
 	})
 	if err != nil {
 		return nil, false, err
@@ -293,7 +486,7 @@ func (p *CLIProfile) nativeAssignSession(
 		return nil, false, fmt.Errorf("%w：解析谷歌分配预检响应失败: %w", ErrInvalidAllocationReply, err)
 	}
 	if ep := strings.TrimSpace(step1.Endpoint); ep != "" && strings.TrimSpace(step1.RuntimeProxyInfo.URL) != "" {
-		return p.finalizeNativeAssignedSession(name, ep, accel, step1.Accelerator, variant, machineShape, step1.RuntimeProxyInfo)
+		return p.finalizeNativeAssignedSession(name, ep, accel, step1.Accelerator, variant, machineShape, step1.RuntimeProxyInfo, AllocChannelSyncTunnel, "")
 	}
 	xsrfToken := strings.TrimSpace(step1.Token)
 	if xsrfToken == "" {
@@ -304,8 +497,9 @@ func (p *CLIProfile) nativeAssignSession(
 		return nil, false, err
 	}
 
-	// 第 2 步：POST /tun/m/assign 提交分配；通过 httptrace 精确区分「0 字节建连前失败」与「已发字节后断流/超时」。
-	postCtx, postCancel := context.WithTimeout(ctx, reqTimeout)
+	// 第 2 步：POST /tun/m/assign 提交分配；使用 allocationReceiptContext 确保已发出的同步 POST 收完回执不被首胜强杀，
+	// 并通过 httptrace 精确区分「0 字节建连前失败」与「已发字节后断流/超时」。
+	postCtx, postCancel := allocationReceiptContext(ctx, reqTimeout)
 	defer postCancel()
 
 	var postWireSent atomic.Bool
@@ -352,7 +546,534 @@ func (p *CLIProfile) nativeAssignSession(
 	if ep == "" {
 		return nil, true, errors.New("谷歌分配提交响应缺少有效 endpoint")
 	}
-	return p.finalizeNativeAssignedSession(name, ep, accel, step2.Accelerator, variant, machineShape, step2.RuntimeProxyInfo)
+	return p.finalizeNativeAssignedSession(name, ep, accel, step2.Accelerator, variant, machineShape, step2.RuntimeProxyInfo, AllocChannelSyncTunnel, "")
+}
+
+// nativeAssignSessionAsync 经由谷歌公开异步接口（POST /v1beta/runtimes + GET /v1/operations/... 长轮询）申请运行时：
+// 1）复用官方命令行访问令牌与 X-Goog-User-Project 请求头，经由 dialFn 多区域代理直拨；
+// 2）跳过多余 GET /v1beta/runtimespecs 预检以节省往返，异步等待预算不少于 95 秒，跨过旧同步 30 秒 503 截断线；
+// 3）POST 返回结构化 403/404（非地区/账单限制）时立即失效配额项目缓存并返回 fallback=true，当场无缝回退旧同步接口；
+// 4）POST 受理进入后台操作后若发生取消或中断，强制等待操作落定并在成功时 DELETE + GET 404 核验防双计费。
+func (p *CLIProfile) nativeAssignSessionAsync(
+	ctx context.Context,
+	name string,
+	accelerator string,
+	highMem bool,
+	dialFn DialContextFunc,
+	receipt *AllocationReceipt,
+	quotaProject string,
+	token string,
+	reqTimeout time.Duration,
+) (session *CLIListedSession, sentPost bool, fallback bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
+	}
+	if receipt != nil {
+		receipt.AllocChannel = AllocChannelAsyncV1Beta
+	}
+
+	postTimeout := cliAsyncPostTimeout
+	if postTimeout <= 0 {
+		postTimeout = 45 * time.Second
+	}
+	pollStepTimeout := cliAsyncOpPollTimeout
+	if pollStepTimeout <= 0 {
+		pollStepTimeout = 15 * time.Second
+	}
+	clientTimeout := max(postTimeout, pollStepTimeout) + 15*time.Second
+	hc, cleanup, err := p.buildNativeHTTPClient(dialFn, clientTimeout)
+	if err != nil {
+		if dialFn != nil {
+			return nil, false, false, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
+		}
+		return nil, false, false, err
+	}
+	defer cleanup()
+
+	pubClient, err := NewClient(ClientOptions{
+		PublicV1Beta: true,
+		BaseURL:      gcpColabPublicBaseURL,
+		QuotaProject: quotaProject,
+		HTTPClient:   hc,
+		Timeout:      postTimeout,
+	})
+	if err != nil {
+		return nil, false, false, err
+	}
+
+	accel := ToAccelerator(accelerator)
+	spec := publicRuntimeSpecFor(accel, highMem)
+	sessionVariant := "GPU"
+	switch spec.Variant {
+	case "VARIANT_CPU":
+		sessionVariant = "DEFAULT"
+	case "VARIANT_TPU":
+		sessionVariant = "TPU"
+	}
+	machineShape := "STANDARD"
+	if spec.Shape == "SHAPE_HIGHMEM" {
+		machineShape = "HIGH_RAM"
+	}
+
+	runtimeID := "nexus-" + uuid.NewString()
+	sendCreate := func(tok string) (publicOperation, bool, error) {
+		var op publicOperation
+		var wireSent atomic.Bool
+		query := url.Values{"runtimeId": {runtimeID}, "requestId": {uuid.NewString()}}
+		postCtx, cancelPost := allocationReceiptContext(ctx, postTimeout)
+		defer cancelPost()
+		tracedCtx := httptrace.WithClientTrace(postCtx, &httptrace.ClientTrace{
+			WroteHeaders: func() { wireSent.Store(true) },
+			WroteRequest: func(httptrace.WroteRequestInfo) { wireSent.Store(true) },
+		})
+		postErr := pubClient.publicRequestWithReceipt(
+			tracedCtx,
+			http.MethodPost,
+			"/v1beta/runtimes",
+			query,
+			tok,
+			map[string]any{"runtimeSpec": spec},
+			&op,
+			receipt,
+		)
+		return op, wireSent.Load(), postErr
+	}
+
+	if err := receipt.record(runtimeID, ""); err != nil {
+		return nil, false, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
+	}
+
+	op, postWireSent, postErr := sendCreate(token)
+	if postErr != nil && isNativeHTTP401(postErr) {
+		refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true)
+		if rErr != nil {
+			if receipt != nil {
+				receipt.Started = false
+				receipt.HTTPStatus = 0
+				receipt.HTTPComplete = false
+			}
+			return nil, false, false, rErr
+		}
+		token = refreshed
+		runtimeID = "nexus-" + uuid.NewString()
+		if err := receipt.record(runtimeID, ""); err != nil {
+			return nil, false, false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, err
+		}
+		op, postWireSent, postErr = sendCreate(token)
+	}
+
+	if postErr != nil {
+		if !postWireSent {
+			if receipt != nil {
+				receipt.Started = false
+			}
+			if errors.Is(postErr, context.DeadlineExceeded) && ctx.Err() == nil && dialFn != nil {
+				return nil, false, false, fmt.Errorf("%w：异步接口建立代理连接超时", ErrCLIProxyFailed)
+			}
+			return nil, false, false, classifyNativeTransportErr(ctx, dialFn, postErr)
+		}
+
+		var apiErr *APIError
+		if errors.As(postErr, &apiErr) && !apiErr.unstructuredBody && !errors.Is(postErr, ErrInvalidAllocationReply) {
+			// 配额项目级 403（含 SERVICE_DISABLED/CONSUMER_INVALID/BILLING_DISABLED）或 404（项目被删）：
+			// 立即失效配额项目缓存、清空异步线索并无缝降级回退旧同步接口，绝不白白失败本轮抢卡。
+			if isPublicQuotaProjectFallbackErr(apiErr) {
+				reason := fmt.Sprintf("配额项目 %s 调用异步公开接口返回 HTTP %d，已失效缓存并无缝回退同步通道", quotaProject, apiErr.StatusCode)
+				p.invalidateQuotaProject(quotaProject, reason)
+				if receipt != nil {
+					receipt.QuotaProjectStale = true
+					receipt.AsyncFallbackReason = reason
+					receipt.Started = false
+					receipt.HTTPStatus = 0
+					receipt.HTTPComplete = false
+				}
+				if err := receipt.record("", ""); err != nil {
+					return nil, false, false, err
+				}
+				return nil, false, true, nil
+			}
+			// 明确业务拒绝（400/401/412/429、结构化 503 无库存、地区受限、账号级账单风控）：云端确凿未建实例。
+			if (apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
+				(apiErr.publicUnavailable && errors.Is(postErr, ErrNoCapacity)) {
+				return nil, false, false, postErr
+			}
+		}
+
+		// POST 已发出字节但回执不明（超时/中途断流/非结构化响应）：尝试清理并保留待核对防双计费。
+		abandonCause := classifyNativeTransportErr(ctx, dialFn, postErr)
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, abandonCause)
+		if cleaned {
+			return nil, false, false, wrapCleanedAsyncError(ctx, abandonCause)
+		}
+		return nil, true, false, cleanupErr
+	}
+
+	// 已收到 200 OK 操作封套：先检查是否同步返回明确错误或无效封套。
+	if op.Done && op.Error != nil {
+		if op.hasValidError() {
+			return nil, false, false, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
+		}
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, ErrInvalidAllocationReply)
+		if cleaned {
+			return nil, false, false, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
+		}
+		return nil, true, false, cleanupErr
+	}
+	if !op.Done && !validPublicOperation(op.Name) {
+		invalidErr := errors.New("Colab 异步创建返回无效的后台操作标识")
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, invalidErr)
+		if cleaned {
+			return nil, false, false, wrapCleanedAsyncError(ctx, invalidErr)
+		}
+		return nil, true, false, cleanupErr
+	}
+	// 非明确失败的回执且携带后台操作名时必须落盘 (runtimeID, op.Name)，确保进程停机或复核时 reviewCLI 可追踪操作态防双扣。
+	if op.Name != "" && receipt.canReview() {
+		if !validPublicOperation(op.Name) {
+			invalidErr := errors.New("Colab 异步创建返回无效的后台操作标识")
+			cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, invalidErr)
+			if cleaned {
+				return nil, false, false, wrapCleanedAsyncError(ctx, invalidErr)
+			}
+			return nil, true, false, cleanupErr
+		}
+		if err := receipt.record(runtimeID, op.Name); err != nil {
+			cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, err)
+			if cleaned {
+				return nil, false, false, wrapCleanedAsyncError(ctx, err)
+			}
+			return nil, true, false, cleanupErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, err)
+		if cleaned {
+			return nil, false, false, errCLIVerifiedCancel
+		}
+		return nil, true, false, cleanupErr
+	}
+
+	// 第 2 步：异步长轮询 GET /v1/operations/...（等待预算至少 95s，单次轮询超时 15s，间隔 1s）。
+	asyncBudget := max(reqTimeout, cliAsyncMinWaitBudget)
+	pollCtx, pollCancel := context.WithTimeout(ctx, asyncBudget)
+	var pollErr error
+	op, token, pollErr = p.waitNativePublicOperation(pollCtx, pubClient, dialFn, token, op, pollStepTimeout)
+	pollTimedOut := pollCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	pollCancel()
+	if pollErr != nil {
+		var cause error
+		switch {
+		case ctx.Err() != nil:
+			cause = ctx.Err()
+		case pollTimedOut:
+			if receipt != nil {
+				receipt.TimedOut = true
+			}
+			cause = ErrCLITimeoutNoAllocation
+		default:
+			cause = classifyNativeTransportErr(ctx, dialFn, pollErr)
+		}
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, cause)
+		if cleaned {
+			return nil, false, false, wrapCleanedAsyncError(ctx, cause)
+		}
+		return nil, true, false, cleanupErr
+	}
+
+	if op.Error != nil {
+		if !op.hasValidError() {
+			cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, ErrInvalidAllocationReply)
+			if cleaned {
+				return nil, false, false, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
+			}
+			return nil, true, false, cleanupErr
+		}
+		return nil, false, false, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
+	}
+
+	// 若操作落定瞬间外层任务恰好被首胜取消或停止，立即执行 DELETE + GET 404 防双开。
+	if err := ctx.Err(); err != nil {
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, err)
+		if cleaned {
+			return nil, false, false, errCLIVerifiedCancel
+		}
+		return nil, true, false, cleanupErr
+	}
+
+	// 第 3 步：GET /v1beta/runtimes/{runtimeId} 获取连接信息与真实隧道端点并校验落盘。
+	var runtime publicRuntime
+	getRuntime := func(tok string) error {
+		getCtx, cancelGet := context.WithTimeout(ctx, pollStepTimeout)
+		defer cancelGet()
+		return pubClient.publicRequest(getCtx, http.MethodGet, "/v1beta/runtimes/"+runtimeID, nil, tok, nil, &runtime)
+	}
+	getErr := getRuntime(token)
+	if getErr != nil && isNativeHTTP401(getErr) {
+		if refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true); rErr == nil {
+			token = refreshed
+			getErr = getRuntime(token)
+		}
+	}
+	if getErr != nil {
+		cause := classifyNativeTransportErr(ctx, dialFn, getErr)
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, cause)
+		if cleaned {
+			return nil, false, false, wrapCleanedAsyncError(ctx, cause)
+		}
+		return nil, true, false, cleanupErr
+	}
+
+	assignment, assignErr := runtime.assignmentWithRuntimeID()
+	ep := strings.TrimSpace(assignment.Endpoint)
+	invalidRuntime := assignErr != nil ||
+		assignment.PublicRuntimeID != runtimeID ||
+		ep == "" ||
+		!cliEndpointValue.MatchString(ep) ||
+		(spec.Accelerator != "" && !strings.EqualFold(assignment.Accelerator, spec.Accelerator)) ||
+		strings.TrimSpace(assignment.RuntimeProxyInfo.URL) == "" ||
+		strings.TrimSpace(assignment.RuntimeProxyInfo.Token) == "" ||
+		assignment.RuntimeProxyInfo.TokenExpiresInSeconds <= 0
+	if invalidRuntime {
+		badErr := errors.New("Colab 异步新运行时的标识、加速器或连接信息无效")
+		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, badErr)
+		if cleaned {
+			return nil, false, false, wrapCleanedAsyncError(ctx, badErr)
+		}
+		return nil, true, false, cleanupErr
+	}
+
+	if receipt != nil {
+		receipt.PublicRuntimeID = runtimeID
+		receipt.AllocChannel = AllocChannelAsyncV1Beta
+	}
+	sess, sent, finErr := p.finalizeNativeAssignedSession(
+		name, ep, accel, assignment.Accelerator, sessionVariant, machineShape, assignment.RuntimeProxyInfo,
+		AllocChannelAsyncV1Beta, runtimeID,
+	)
+	return sess, sent, false, finErr
+}
+
+func wrapCleanedAsyncError(ctx context.Context, cause error) error {
+	if errors.Is(cause, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return errCLIVerifiedCancel
+	}
+	if cause == nil {
+		return errCLIVerifiedCancel
+	}
+	if isVerifiedNoExtraError(cause) {
+		return cause
+	}
+	return &cliVerifiedCleanupError{cause: cause}
+}
+
+// waitNativePublicOperation 按固定节拍轮询后台操作直至完成，每次请求独立限时（默认 15 秒），
+// 长轮询跨过令牌过期边界遇 HTTP 401 时自动刷新令牌续轮询。
+func (p *CLIProfile) waitNativePublicOperation(
+	ctx context.Context,
+	pubClient *Client,
+	dialFn DialContextFunc,
+	token string,
+	op publicOperation,
+	stepTimeout time.Duration,
+) (publicOperation, string, error) {
+	if op.Done {
+		return op, token, nil
+	}
+	if !validPublicOperation(op.Name) {
+		return op, token, errors.New("Colab 返回无效的后台操作标识")
+	}
+	if stepTimeout <= 0 {
+		stepTimeout = 15 * time.Second
+	}
+	path := "/v1/" + op.Name
+	for !op.Done {
+		if err := ctx.Err(); err != nil {
+			return op, token, err
+		}
+		var next publicOperation
+		stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
+		err := pubClient.publicRequest(stepCtx, http.MethodGet, path, nil, token, nil, &next)
+		stepCancel()
+		if err != nil && isNativeHTTP401(err) && ctx.Err() == nil {
+			refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true)
+			if rErr != nil {
+				return op, token, rErr
+			}
+			token = refreshed
+			stepCtx2, stepCancel2 := context.WithTimeout(ctx, stepTimeout)
+			err = pubClient.publicRequest(stepCtx2, http.MethodGet, path, nil, token, nil, &next)
+			stepCancel2()
+		}
+		if err != nil {
+			return op, token, err
+		}
+		if next.Name != op.Name {
+			return op, token, errors.New("Colab 后台操作标识不匹配")
+		}
+		op = next
+		if op.Done {
+			break
+		}
+		interval := publicOpPollInterval
+		if interval <= 0 {
+			interval = 10 * time.Millisecond
+		}
+		wait := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return op, token, ctx.Err()
+		case <-wait.C:
+		}
+	}
+	return op, token, nil
+}
+
+// abandonNativePublicCreate 在异步开机请求中途取消、超时或异常时执行有上限的防双扣收尾：
+// 1）若已有未完成后台操作，脱离单路首胜取消等待操作落定（默认上限 90 秒）；
+// 2）若操作落定且带有效业务错误，确认云端未创建实例（cleaned=true）；
+// 3）否则立即 DELETE /v1beta/runtimes/{runtimeID}?allowMissing=true 并 GET 确认结构化 404 不存在；
+// 4）当 dialFn != nil 且轮询/删除/核验遇代理或传输故障时，立即回退构造直连或账号默认出口的临时客户端（dial=nil）完成止损删卡；
+// 5）任一环节未能确凿证明无残留时返回实现 ProxyFailed()/HasUnconfirmed() 且不包装 ErrCLIProxyFailed 的待核对错误。
+func (p *CLIProfile) abandonNativePublicCreate(
+	ctx context.Context,
+	pubClient *Client,
+	dialFn DialContextFunc,
+	token string,
+	runtimeID string,
+	op publicOperation,
+	cause error,
+) (bool, error) {
+	waitBudget := cliAsyncAbandonWaitBudget
+	if waitBudget <= 0 {
+		waitBudget = 90 * time.Second
+	}
+	delTimeout := cliAsyncAbandonDeleteTimeout
+	if delTimeout <= 0 {
+		delTimeout = 15 * time.Second
+	}
+	stepTimeout := cliAsyncOpPollTimeout
+	if stepTimeout <= 0 {
+		stepTimeout = 15 * time.Second
+	}
+
+	lifeCtx := cliLifetime(ctx)
+	activeClient := pubClient
+	activeDial := dialFn
+	var fallbackCleanup func()
+	defer func() {
+		if fallbackCleanup != nil {
+			fallbackCleanup()
+		}
+	}()
+
+	switchToDefaultRoute := func() bool {
+		if activeDial == nil || lifeCtx.Err() != nil {
+			return false
+		}
+		fbHC, fbCleanup, fbErr := p.buildNativeHTTPClient(nil, max(delTimeout, stepTimeout)+10*time.Second)
+		if fbErr != nil {
+			return false
+		}
+		fbClient, cErr := NewClient(ClientOptions{
+			PublicV1Beta: true,
+			BaseURL:      gcpColabPublicBaseURL,
+			QuotaProject: pubClient.quotaProject,
+			HTTPClient:   fbHC,
+			Timeout:      max(delTimeout, stepTimeout),
+		})
+		if cErr != nil {
+			fbCleanup()
+			return false
+		}
+		fallbackCleanup = fbCleanup
+		activeClient = fbClient
+		activeDial = nil
+		return true
+	}
+
+	// 若触发清理的根因本身已是区域代理故障，直接切回直连/账号默认出口止损，避免死磕已失效代理。
+	if activeDial != nil && hasProxyFailedSignal(cause) {
+		switchToDefaultRoute()
+	}
+
+	if op.Name != "" && !op.Done {
+		cleanupCtx, cancel := context.WithTimeout(lifeCtx, waitBudget)
+		settled, newTok, waitErr := p.waitNativePublicOperation(cleanupCtx, activeClient, activeDial, token, op, stepTimeout)
+		op = settled
+		if newTok != "" {
+			token = newTok
+		}
+		if waitErr != nil && !op.Done && shouldFallbackAbandonToDefaultRoute(waitErr) && switchToDefaultRoute() {
+			settled2, newTok2, waitErr2 := p.waitNativePublicOperation(cleanupCtx, activeClient, activeDial, token, op, stepTimeout)
+			op = settled2
+			if newTok2 != "" {
+				token = newTok2
+			}
+			waitErr = waitErr2
+		}
+		cancel()
+		if waitErr != nil {
+			cause = errors.Join(cause, waitErr)
+		}
+		if op.Done && op.hasValidError() {
+			return true, cause
+		}
+	}
+
+	tryDelete := func(removeCtx context.Context) error {
+		dErr := activeClient.publicDelete(removeCtx, token, runtimeID)
+		if dErr != nil && isNativeHTTP401(dErr) {
+			refreshed, rErr := p.nativeAccessToken(removeCtx, activeDial, true)
+			if rErr != nil {
+				return rErr
+			}
+			token = refreshed
+			dErr = activeClient.publicDelete(removeCtx, token, runtimeID)
+		}
+		return dErr
+	}
+
+	removeCtx, stop := context.WithTimeout(lifeCtx, delTimeout)
+	defer stop()
+	delErr := tryDelete(removeCtx)
+	if delErr != nil && shouldFallbackAbandonToDefaultRoute(delErr) && switchToDefaultRoute() {
+		fbRemoveCtx, fbStop := context.WithTimeout(lifeCtx, delTimeout)
+		delErr = tryDelete(fbRemoveCtx)
+		fbStop()
+	}
+
+	if delErr == nil && (op.Done || (op.Name == "" && structuredNoCapacity(cause))) {
+		tryConfirmAbsent := func(checkCtx context.Context) (*ListedAssignment, error) {
+			rem, gErr := activeClient.GetAssignment(checkCtx, token, runtimeID)
+			if gErr != nil && isNativeHTTP401(gErr) {
+				refreshed, rErr := p.nativeAccessToken(checkCtx, activeDial, true)
+				if rErr != nil {
+					return nil, rErr
+				}
+				token = refreshed
+				rem, gErr = activeClient.GetAssignment(checkCtx, token, runtimeID)
+			}
+			return rem, gErr
+		}
+		remaining, getErr := tryConfirmAbsent(removeCtx)
+		if getErr != nil && shouldFallbackAbandonToDefaultRoute(getErr) && switchToDefaultRoute() {
+			fbCheckCtx, fbStop := context.WithTimeout(lifeCtx, delTimeout)
+			remaining, getErr = tryConfirmAbsent(fbCheckCtx)
+			fbStop()
+		}
+		if getErr == nil && remaining == nil {
+			return true, cause
+		}
+		delErr = getErr
+	}
+	return false, buildAsyncUnconfirmedError(runtimeID, cause, delErr)
 }
 
 func (p *CLIProfile) finalizeNativeAssignedSession(
@@ -363,6 +1084,8 @@ func (p *CLIProfile) finalizeNativeAssignedSession(
 	variant string,
 	machineShape string,
 	proxyInfo RuntimeProxyInfo,
+	allocChannel string,
+	publicRuntimeID string,
 ) (*CLIListedSession, bool, error) {
 	gotAccel := strings.TrimSpace(returnedAccel)
 	if gotAccel == "" {
@@ -388,9 +1111,11 @@ func (p *CLIProfile) finalizeNativeAssignedSession(
 		return nil, true, fmt.Errorf("云端已分配但写入本地会话状态失败: %w", err)
 	}
 	return &CLIListedSession{
-		Name:        name,
-		Endpoint:    endpoint,
-		Accelerator: gotAccel,
+		Name:            name,
+		Endpoint:        endpoint,
+		Accelerator:     gotAccel,
+		PublicRuntimeID: publicRuntimeID,
+		AllocChannel:    allocChannel,
 	}, true, nil
 }
 

@@ -21,10 +21,22 @@ type CLIIdentity struct {
 }
 
 // Name is empty for a cloud assignment without a session owned by this profile.
-type CLIListedSession struct{ Name, Endpoint, Accelerator string }
+type CLIListedSession struct {
+	Name            string
+	Endpoint        string
+	Accelerator     string
+	PublicRuntimeID string `json:"-"`
+	AllocChannel    string `json:"-"`
+}
 
 func (s CLIListedSession) Assignment() ListedAssignment {
-	return ListedAssignment{CLISessionName: s.Name, Endpoint: s.Endpoint, Accelerator: s.Accelerator}
+	return ListedAssignment{
+		CLISessionName:  s.Name,
+		PublicRuntimeID: s.PublicRuntimeID,
+		AllocChannel:    s.AllocChannel,
+		Endpoint:        s.Endpoint,
+		Accelerator:     s.Accelerator,
+	}
 }
 
 func CLIAssignments(sessions []CLIListedSession) []ListedAssignment {
@@ -360,7 +372,7 @@ func parseCLISessions(output string) ([]CLIListedSession, error) {
 			return nil, errCLISessionReply
 		}
 		names[name], endpoints[match[2]] = true, true
-		rows = append(rows, CLIListedSession{name, match[2], strings.TrimSpace(match[3])})
+		rows = append(rows, CLIListedSession{Name: name, Endpoint: match[2], Accelerator: strings.TrimSpace(match[3])})
 	}
 	return rows, nil
 }

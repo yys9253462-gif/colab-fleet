@@ -2,21 +2,377 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/accounts"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
+
+var _ accounts.AsyncQuotaBootstrapper = (*colabRuntimeBridge)(nil)
+
+const (
+	asyncQuotaBgBootstrapTimeout = 35 * time.Second
+	cliPublicRuntimesSidecarName = ".nexus-public-runtimes.json"
+	cliPublicRuntimesMaxEntries  = 64
+	cliPublicRuntimesMaxBytes    = 64 * 1024
+)
+
+// BootstrapCLIQuotaProject 实现 accounts.AsyncQuotaBootstrapper：
+// 为官方命令行账号复用原生访问令牌自动或手动引导、启用并验证谷歌云配额项目，零 Python 子进程开销。
+func (b *colabRuntimeBridge) BootstrapCLIQuotaProject(ctx context.Context, accountID, preferredProjectID string) (*accounts.AsyncQuotaBootstrapResult, error) {
+	if b == nil || b.accounts == nil || strings.TrimSpace(accountID) == "" {
+		return &accounts.AsyncQuotaBootstrapResult{
+			Status:  accounts.AsyncQuotaStatusDisabled,
+			Message: "未初始化账号服务，暂不支持异步配额项目引导",
+		}, nil
+	}
+	profile, err := b.loadCLIProfileRaw(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if profile == nil {
+		return &accounts.AsyncQuotaBootstrapResult{
+			Status:  accounts.AsyncQuotaStatusDisabled,
+			Message: "非官方命令行账号，无需配置异步抢卡配额项目",
+		}, nil
+	}
+	var res *colab.QuotaProjectBootstrapResult
+	if b.quotaBootstrapFn != nil {
+		res, err = b.quotaBootstrapFn(ctx, profile, preferredProjectID)
+	} else {
+		res, err = profile.BootstrapQuotaProject(ctx, nil, preferredProjectID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return &accounts.AsyncQuotaBootstrapResult{
+			Status:  accounts.AsyncQuotaStatusUnavailable,
+			Message: "配额项目引导未返回有效结果，将自动回退同步通道",
+		}, nil
+	}
+	if res.Status == colab.QuotaStatusReady && res.ProjectID != "" {
+		b.updateCachedCLIQuotaProject(accountID, res.ProjectID)
+	}
+	return &accounts.AsyncQuotaBootstrapResult{
+		ProjectID: res.ProjectID,
+		Source:    res.Source,
+		Status:    res.Status,
+		Message:   res.Message,
+	}, nil
+}
+
+func (b *colabRuntimeBridge) updateCachedCLIQuotaProject(accountID, projectID string) {
+	if b == nil || strings.TrimSpace(accountID) == "" {
+		return
+	}
+	b.cliVerifyMu.Lock()
+	if cached, ok := b.cliVerifyCache[strings.TrimSpace(accountID)]; ok && cached.profile != nil {
+		cached.profile.SetQuotaProject(projectID)
+	}
+	b.cliVerifyMu.Unlock()
+}
+
+func (b *colabRuntimeBridge) clearCachedCLIQuotaProject(accountID, staleProjectID string) {
+	cleanID := strings.TrimSpace(accountID)
+	cleanStale := strings.TrimSpace(staleProjectID)
+	if b == nil || cleanID == "" || cleanStale == "" {
+		return
+	}
+	b.cliVerifyMu.Lock()
+	if cached, ok := b.cliVerifyCache[cleanID]; ok && cached.profile != nil {
+		if cached.profile.QuotaProject() == cleanStale {
+			cached.profile.SetQuotaProject("")
+		}
+	}
+	b.cliVerifyMu.Unlock()
+}
+
+// triggerAsyncQuotaBootstrapBackground 在后台异步触发单账号首次配额项目引导（脱离单轮抢卡上下文），
+// 同账号去重并发只跑 1 条受控协程，绑定服务停机取消与等待组回收，确保首轮零阻塞发车、停机零泄漏。
+func (b *colabRuntimeBridge) triggerAsyncQuotaBootstrapBackground(accountID string) {
+	cleanID := strings.TrimSpace(accountID)
+	if b == nil || b.accounts == nil || cleanID == "" {
+		return
+	}
+	b.cliVerifyMu.Lock()
+	if b.cliVerifyClosed {
+		b.cliVerifyMu.Unlock()
+		return
+	}
+	if b.asyncQuotaInflight == nil {
+		b.asyncQuotaInflight = make(map[string]context.CancelFunc)
+	}
+	if _, running := b.asyncQuotaInflight[cleanID]; running {
+		b.cliVerifyMu.Unlock()
+		return
+	}
+	bootCtx, cancel := context.WithTimeout(context.Background(), asyncQuotaBgBootstrapTimeout)
+	b.asyncQuotaInflight[cleanID] = cancel
+	b.cliVerifyWG.Go(func() {
+		defer func() {
+			cancel()
+			b.cliVerifyMu.Lock()
+			delete(b.asyncQuotaInflight, cleanID)
+			b.cliVerifyMu.Unlock()
+		}()
+		_, _ = b.accounts.EnsureAccountAsyncQuota(bootCtx, cleanID, false)
+		if bootCtx.Err() == nil {
+			if proj, _, st := b.accounts.ResolveAccountQuotaProject(bootCtx, cleanID); proj != "" && st == accounts.AsyncQuotaStatusReady {
+				b.updateCachedCLIQuotaProject(cleanID, proj)
+			}
+		}
+	})
+	b.cliVerifyMu.Unlock()
+}
+
+// attachCLIQuotaProject 为已构造的原生 CLIProfile 注入最新谷歌云配额项目编号及运行时失效回调；
+// 首次未引导（projectID 与 status 均为空）且允许懒引导时，以非阻塞后台任务触发自动引导，首轮零阻塞发车，落库后下轮自动切异步通道。
+func (b *colabRuntimeBridge) attachCLIQuotaProject(ctx context.Context, accountID string, profile *colab.CLIProfile, allowLazyBootstrap bool) {
+	if b == nil || b.accounts == nil || profile == nil || strings.TrimSpace(accountID) == "" {
+		return
+	}
+	cleanID := strings.TrimSpace(accountID)
+	profile.SetOnQuotaProjectStale(func(projectID, reason string) {
+		staleCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		b.accounts.MarkAccountQuotaProjectStale(staleCtx, cleanID, reason)
+		b.clearCachedCLIQuotaProject(cleanID, projectID)
+	})
+	projectID, _, status := b.accounts.ResolveAccountQuotaProject(ctx, cleanID)
+	profile.SetQuotaProject(projectID)
+	if projectID == "" && status == "" && allowLazyBootstrap && ctx.Err() == nil && !colab.CLIAsyncAllocDisabled() {
+		b.triggerAsyncQuotaBootstrapBackground(cleanID)
+	}
+}
+
+func publicRuntimeCacheKey(accountID, endpoint string) string {
+	return strings.TrimSpace(accountID) + "\x00" + strings.TrimSpace(endpoint)
+}
+
+func (b *colabRuntimeBridge) rememberPublicRuntimeID(ctx context.Context, accountID, endpoint, publicRuntimeID string) {
+	if b == nil {
+		return
+	}
+	acc := strings.TrimSpace(accountID)
+	ep := strings.TrimSpace(endpoint)
+	rtID := strings.TrimSpace(publicRuntimeID)
+	if acc == "" || ep == "" || rtID == "" {
+		return
+	}
+	var dir string
+	if b.accounts != nil {
+		if d, err := b.accounts.NativeCLIProfile(ctx, acc); err == nil {
+			dir = strings.TrimSpace(d)
+		}
+	}
+	b.publicRuntimeMu.Lock()
+	defer b.publicRuntimeMu.Unlock()
+	if b.publicRuntimeIDs == nil {
+		b.publicRuntimeIDs = make(map[string]string)
+	}
+	b.publicRuntimeIDs[publicRuntimeCacheKey(acc, ep)] = rtID
+	// 持锁同步写入账号私有 CLI 目录旁路文件（0600 权限，防符号链接，不污染官方 sessions.json），确保跨重启仍可兜底释放。
+	if dir != "" {
+		b.updatePublicRuntimeSidecarLocked(dir, ep, rtID, false)
+	}
+}
+
+func (b *colabRuntimeBridge) lookupPublicRuntimeID(ctx context.Context, accountID, endpoint string) string {
+	if b == nil {
+		return ""
+	}
+	acc := strings.TrimSpace(accountID)
+	ep := strings.TrimSpace(endpoint)
+	if acc == "" || ep == "" {
+		return ""
+	}
+	key := publicRuntimeCacheKey(acc, ep)
+	b.publicRuntimeMu.Lock()
+	rtID := b.publicRuntimeIDs[key]
+	b.publicRuntimeMu.Unlock()
+	if rtID != "" {
+		return rtID
+	}
+	var dir string
+	if b.accounts != nil {
+		if d, err := b.accounts.NativeCLIProfile(ctx, acc); err == nil {
+			dir = strings.TrimSpace(d)
+		}
+	}
+	if dir != "" {
+		b.publicRuntimeMu.Lock()
+		if cached := b.publicRuntimeIDs[key]; cached != "" {
+			b.publicRuntimeMu.Unlock()
+			return cached
+		}
+		if fromDisk := b.readPublicRuntimeSidecarLocked(dir, ep); fromDisk != "" {
+			if b.publicRuntimeIDs == nil {
+				b.publicRuntimeIDs = make(map[string]string)
+			}
+			b.publicRuntimeIDs[key] = fromDisk
+			b.publicRuntimeMu.Unlock()
+			return fromDisk
+		}
+		b.publicRuntimeMu.Unlock()
+	}
+	// 当公开异步接口未返回独立隧道端点而直接以 nexus- 运行时编号作为端点时，其本身即为公开运行时编号。
+	if strings.HasPrefix(ep, "nexus-") {
+		return ep
+	}
+	return ""
+}
+
+func (b *colabRuntimeBridge) forgetPublicRuntimeID(ctx context.Context, accountID, endpoint string) {
+	if b == nil {
+		return
+	}
+	acc := strings.TrimSpace(accountID)
+	ep := strings.TrimSpace(endpoint)
+	if acc == "" || ep == "" {
+		return
+	}
+	var dir string
+	if b.accounts != nil {
+		if d, err := b.accounts.NativeCLIProfile(ctx, acc); err == nil {
+			dir = strings.TrimSpace(d)
+		}
+	}
+	b.publicRuntimeMu.Lock()
+	defer b.publicRuntimeMu.Unlock()
+	delete(b.publicRuntimeIDs, publicRuntimeCacheKey(acc, ep))
+	if dir != "" {
+		b.updatePublicRuntimeSidecarLocked(dir, ep, "", true)
+	}
+}
+
+func (b *colabRuntimeBridge) readPublicRuntimeSidecar(dir, endpoint string) string {
+	b.publicRuntimeMu.Lock()
+	defer b.publicRuntimeMu.Unlock()
+	return b.readPublicRuntimeSidecarLocked(dir, endpoint)
+}
+
+func readPublicRuntimeSidecarMapLocked(sidecar string) (map[string]string, bool) {
+	info, err := os.Lstat(sidecar)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return make(map[string]string), true
+		}
+		return nil, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	if info.Size() > cliPublicRuntimesMaxBytes {
+		return nil, false
+	}
+	f, err := os.Open(sidecar)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || fInfo.Size() > cliPublicRuntimesMaxBytes {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, cliPublicRuntimesMaxBytes+1))
+	if err != nil || len(raw) > cliPublicRuntimesMaxBytes {
+		return nil, false
+	}
+	if len(raw) == 0 {
+		return make(map[string]string), true
+	}
+	var doc map[string]string
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return nil, false
+	}
+	return doc, true
+}
+
+func (b *colabRuntimeBridge) readPublicRuntimeSidecarLocked(dir, endpoint string) string {
+	doc, ok := readPublicRuntimeSidecarMapLocked(filepath.Join(dir, cliPublicRuntimesSidecarName))
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(doc[endpoint])
+}
+
+func (b *colabRuntimeBridge) updatePublicRuntimeSidecar(dir, endpoint, runtimeID string, remove bool) {
+	b.publicRuntimeMu.Lock()
+	defer b.publicRuntimeMu.Unlock()
+	b.updatePublicRuntimeSidecarLocked(dir, endpoint, runtimeID, remove)
+}
+
+func (b *colabRuntimeBridge) updatePublicRuntimeSidecarLocked(dir, endpoint, runtimeID string, remove bool) {
+	sidecar := filepath.Join(dir, cliPublicRuntimesSidecarName)
+	// 先校验目标路径不是符号链接或非普通文件，防止写入覆盖外部任意文件。
+	if info, err := os.Lstat(sidecar); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	doc, ok := readPublicRuntimeSidecarMapLocked(sidecar)
+	if !ok {
+		// 既有普通文件若为损坏或超大脏文件，移除场景直接退出，写入场景以干净映射重建。
+		if remove {
+			return
+		}
+		doc = make(map[string]string)
+	}
+	if remove {
+		if _, exists := doc[endpoint]; !exists {
+			return
+		}
+		delete(doc, endpoint)
+	} else {
+		if len(doc) >= cliPublicRuntimesMaxEntries {
+			for k := range doc {
+				if k != endpoint {
+					delete(doc, k)
+					break
+				}
+			}
+		}
+		doc[endpoint] = runtimeID
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil || len(encoded) > cliPublicRuntimesMaxBytes {
+		return
+	}
+	tmp := sidecar + ".tmp-" + uuid.NewString()[:8]
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	if _, wErr := f.Write(encoded); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, sidecar); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
 
 // EvictAccountCLICache 在账号删除、变更代理或重新绑定 CLI 时主动驱逐其短期核验缓存，防止内存慢漏与陈旧凭据复用。
 func (b *colabRuntimeBridge) EvictAccountCLICache(accountID string) {
@@ -31,6 +387,10 @@ func (b *colabRuntimeBridge) EvictAccountCLICache(accountID string) {
 			flight.cancel()
 		}
 		delete(b.cliVerifyInflight, id)
+	}
+	if bootCancel := b.asyncQuotaInflight[id]; bootCancel != nil {
+		bootCancel()
+		delete(b.asyncQuotaInflight, id)
 	}
 	b.cliVerifyMu.Unlock()
 }
@@ -69,6 +429,7 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 				b.EvictAccountCLICache(accountID)
 				return nil, e
 			}
+			b.attachCLIQuotaProject(ctx, accountID, cached.profile, false)
 		}
 		return cached.profile, nil
 	}
@@ -126,6 +487,12 @@ func (b *colabRuntimeBridge) cancelCLIVerification() {
 		}
 	}
 	clear(b.cliVerifyInflight)
+	for _, cancel := range b.asyncQuotaInflight {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	clear(b.asyncQuotaInflight)
 	b.cliVerifyMu.Unlock()
 }
 
@@ -158,8 +525,9 @@ func (b *colabRuntimeBridge) accountCLIForVerifiedOp(ctx context.Context, accoun
 	return b.accountCLIUnverifiedFast(ctx, accountID)
 }
 
-// accountCLIUnverifiedFast 供已有存活复用隧道的热路径快速加载原生 CLIProfile，跳过外部 WhoAmI 联网往返。
-func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
+// loadCLIProfileRaw 加载原生 CLIProfile 并设置账号有效出口代理，但不触发配额项目注入或懒引导，
+// 专供配额项目引导器（避免递归）及 0 CU 免费 T4 严格直连同步通道使用。
+func (b *colabRuntimeBridge) loadCLIProfileRaw(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
 	if b.accounts == nil || accountID == "" {
 		return nil, nil
 	}
@@ -181,6 +549,16 @@ func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accou
 	if e := profile.SetDefaultProxy(proxyURL); e != nil {
 		return nil, e
 	}
+	return profile, nil
+}
+
+// accountCLIUnverifiedFast 供已有存活复用隧道的热路径快速加载原生 CLIProfile，跳过外部 WhoAmI 联网往返，并注入最新配额项目。
+func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
+	profile, err := b.loadCLIProfileRaw(ctx, accountID)
+	if err != nil || profile == nil {
+		return profile, err
+	}
+	b.attachCLIQuotaProject(ctx, accountID, profile, false)
 	return profile, nil
 }
 
@@ -215,6 +593,7 @@ func (b *colabRuntimeBridge) resolveVerifiedAccountCLI(ctx context.Context, acco
 	if !strings.EqualFold(identity.Email, email) {
 		return nil, "", "", "", errors.New("CLI 环境当前登录的账号与登记邮箱不同")
 	}
+	b.attachCLIQuotaProject(ctx, accountID, profile, false)
 	return profile, dir, email, proxyURL, nil
 }
 
@@ -226,6 +605,19 @@ func (b *colabRuntimeBridge) registeredCLIEmail(ctx context.Context, accountID s
 
 func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest) (*racer.AllocateResult, error) {
 	return allocateCLIForIdentity(ctx, cli, req, "")
+}
+
+type cliAllocateHooks struct {
+	onPublicRuntime func(endpoint, publicRuntimeID string)
+}
+
+func (b *colabRuntimeBridge) allocateCLIWithBridge(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string) (*racer.AllocateResult, error) {
+	hooks := cliAllocateHooks{
+		onPublicRuntime: func(endpoint, publicRuntimeID string) {
+			b.rememberPublicRuntimeID(ctx, req.AccountID, endpoint, publicRuntimeID)
+		},
+	}
+	return allocateCLIForIdentityWithHooks(ctx, cli, req, registeredEmail, hooks)
 }
 
 // isStopRetryOnly 识别批组因同批胜卡、降级卡、限流、配额、鉴权或代理核清而仅抑制本路换档的信号。
@@ -299,6 +691,12 @@ var (
 
 // classifyCLIProxyRouteFailure 对官方命令行代理路由失败（ErrCLIProxyFailed 或代理侧区域受限）执行停止换档精细分流（REV1-03）。
 func classifyCLIProxyRouteFailure(req racer.AllocateRequest, stopRetry bool, err error) error {
+	if errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+		if req.OnReviewClaim != nil {
+			req.WebRound.Incomplete(req.AccountID)
+		}
+		return err
+	}
 	if errors.Is(err, colab.ErrCLIProxyIdle) {
 		if !stopRetry {
 			return err
@@ -320,6 +718,10 @@ func classifyCLIProxyRouteFailure(req racer.AllocateRequest, stopRetry bool, err
 }
 
 func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string) (*racer.AllocateResult, error) {
+	return allocateCLIForIdentityWithHooks(ctx, cli, req, registeredEmail, cliAllocateHooks{})
+}
+
+func allocateCLIForIdentityWithHooks(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string, hooks cliAllocateHooks) (*racer.AllocateResult, error) {
 	ctx = colab.WithCLIAllocationShutdown(ctx, req.Shutdown)
 	var dialFn colab.DialContextFunc
 	if req.DialContext != nil && !req.IsDirect {
@@ -337,7 +739,11 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
 			return nil, err
 		}
-		attempt := beginCardAttempt(req, accels, i)
+		startDetail := "同步通道开始申请"
+		if !req.ZeroCUT4 && cli != nil && cli.QuotaProject() != "" && !colab.CLIAsyncAllocDisabled() {
+			startDetail = "异步通道开始申请"
+		}
+		attempt := beginCardAttemptWithChannel(req, accels, i, startDetail)
 		attempt.receipt.RouteLatencyMs = req.RouteLatencyMs
 		name := "nexus-" + uuid.NewString()
 		claim := attempt.trackClaim(req, racer.ReviewClaim{Kind: "cli", Name: name, Accelerator: accel})
@@ -365,9 +771,17 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 				attempt.failed(resolveErr, false)
 				return nil, resolveErr
 			}
-			canFallbackTier := !req.ZeroCUT4 && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAcceleratorRejected))
+			isUnconfirmed := errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed)
+			canFallbackTier := !req.ZeroCUT4 && !isUnconfirmed && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAcceleratorRejected))
 			stopRetry = attempt.receipt.StopRetry || isStopRetryOnly(err)
 			attempt.failed(err, !stopRetry && canFallbackTier)
+			if isUnconfirmed {
+				// 待核对哨兵错误优先级最高：绝不允许被下方的代理路由/限流/换档分类吞掉，确保上层隔离账号防双扣。
+				if req.OnReviewClaim != nil {
+					req.WebRound.Incomplete(req.AccountID)
+				}
+				return nil, err
+			}
 			if stopRetry && canFallbackTier {
 				// 仅在批组显式携带同批待核对同伴信号且非纯停止换档时，向不限轮上层传递待核对错误；
 				// 正常胜卡、降级卡、限流、配额、鉴权或代理核清引起的 StopRetry 只终止本路换档，原样返回业务错误。
@@ -399,18 +813,30 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 		if err != nil {
 			return nil, err
 		}
+		if pubID := strings.TrimSpace(session.PublicRuntimeID); pubID != "" && hooks.onPublicRuntime != nil {
+			hooks.onPublicRuntime(session.Endpoint, pubID)
+		} else if pubID := strings.TrimSpace(attempt.receipt.PublicRuntimeID); pubID != "" && hooks.onPublicRuntime != nil {
+			hooks.onPublicRuntime(session.Endpoint, pubID)
+		}
 		if err := claim.confirm(req, session.Endpoint); err != nil {
 			attempt.failed(err, false)
 			return nil, err
 		}
-		attempt.allocated(session.Accelerator, "官方 CLI 会话")
+		sourceLabel := "同步通道 · 官方 CLI 会话"
+		if attempt.receipt.QuotaProjectStale {
+			sourceLabel = "异步通道配额失效已回退同步通道 · 官方 CLI 会话"
+		} else if session.AllocChannel == colab.AllocChannelAsyncV1Beta || attempt.receipt.AllocChannel == colab.AllocChannelAsyncV1Beta {
+			sourceLabel = "异步通道 · 官方 CLI 会话"
+		}
+		attempt.allocated(session.Accelerator, sourceLabel)
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
 		spec = allocationHardwareSpec(spec)
 		if req.ZeroCUT4 {
 			spec.CUPerHour = officialRate
 		}
+		// 严守互斥不变量：官方命令行经异步通道建出的会话仍保持 ManagedCLI=true 且 PublicV1Beta=false。
 		return &racer.AllocateResult{
-			CleanupWarning: attempt.receipt.CleanupWarning, ManagedCLI: true, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
+			CleanupWarning: attempt.receipt.CleanupWarning, ManagedCLI: true, PublicV1Beta: false, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
 			GPUType: spec.Label, VRAMTotalGB: spec.VRAMGB, VerifiedVRAMGB: spec.VRAMGB,
 			DiskTotalGB: spec.DiskGB, CUPerHour: spec.CUPerHour, Mode: string(core.ModeLive),
 			CLISessionName: session.Name, ColabEndpoint: session.Endpoint, AllocatedRegion: req.RegionLabel,
@@ -485,12 +911,23 @@ func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.C
 	if err != nil {
 		return false, fmt.Errorf("%w: 无法核对显卡所属账号与端点，请先同步账号", pool.ErrStopNotVerified)
 	}
-	if err := cli.StopAdopted(ctx, req.ColabEndpoint, email); err != nil {
-		if isCLIIdentityMismatchErr(err) {
-			b.EvictAccountCLICache(req.AccountID)
-		}
-		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, err)
+	stopErr := cli.StopAdopted(ctx, req.ColabEndpoint, email)
+	if isCLIIdentityMismatchErr(stopErr) {
+		b.EvictAccountCLICache(req.AccountID)
+		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
 	}
+	pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+	if pubID != "" && (cli.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-")) {
+		var priorErr error
+		if stopErr != nil {
+			priorErr = fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
+		}
+		return b.deleteAndConfirmPublicRuntime(ctx, cli, req.AccountID, req.ColabEndpoint, pubID, true, priorErr)
+	}
+	if stopErr != nil {
+		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
+	}
+	b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 	return true, nil
 }
 

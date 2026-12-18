@@ -113,10 +113,11 @@ func cliSharedContext(ctx context.Context) context.Context {
 	return base
 }
 
-// 显式直连出口不继承账号默认代理，也不更改其他协程正在复用的 profile。
+// 显式直连出口不继承账号默认代理，也不更改其他协程正在复用的 profile；须完整保留配额项目配置。
 func (p *CLIProfile) directRunner() *CLIProfile {
 	r := &CLIProfile{bin: p.bin, home: p.home, directOnly: true}
 	r.initialIdentity.Store(p.initialIdentity.Load())
+	p.copyQuotaConfigTo(r)
 	return r
 }
 
@@ -533,8 +534,8 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		}
 		return nil, err
 	}
-	// 启动前仍响应本轮取消。发出后等待自身回执，不能因同轮另一出口先胜而强杀 new。
-	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
+	// 启动前仍响应本轮取消。原生引擎内部自行对 POST 阶段做回执上下文保护并让异步轮询响应取消与 95 秒预算；
+	// 子进程模式保持原有外层回执超时，避免首胜强杀正在落盘的官方 CLI 进程。
 	cliAllocations.Lock()
 	g.outstanding[name] = true
 	cliAllocations.Unlock()
@@ -545,11 +546,12 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		cause          error
 	)
 	if nativeMode {
-		nativeSession, nativeSentPost, cause = runner.nativeAssignSession(runCtx, name, accelerator, highMem, dialFn, receipt)
+		nativeSession, nativeSentPost, cause = runner.nativeAssignSession(ctx, name, accelerator, highMem, dialFn, receipt)
 	} else {
+		runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 		cause = runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
+		stop()
 	}
-	stop()
 	if !nativeMode {
 		receipt.observeCLI(cause)
 	}
@@ -566,6 +568,23 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 			}
 		}
 		return session, err
+	}
+	if nativeMode && errors.Is(cause, ErrRuntimeCleanupUnconfirmed) {
+		// 异步公开接口底层防双扣清理未能确认 404：立即标记本批待核对并保留原始 runtimes/{id} 线索，
+		// 严禁落入传统同步清单复核被瞬时空读洗白。
+		cliAllocations.Lock()
+		delete(g.outstanding, name)
+		g.retryBlocked = true
+		g.hasUnconfirmed = true
+		cliAllocations.Unlock()
+		if receipt != nil {
+			receipt.StopRetry = true
+		}
+		return nil, cause
+	}
+	if nativeMode && isVerifiedNoExtraError(cause) {
+		// 异步公开接口中断或超时后已通过操作明确失败或 DELETE+GET 404 确认云端无残留，直接安全收口。
+		return nil, g.confirmNoAllocation(name, cause, nil, leave, receipt)
 	}
 	if errors.Is(cause, errCLINotStarted) || cliAllocationRejected(cause) {
 		return nil, g.confirmNoAllocation(name, cause, dialFn, leave, receipt)

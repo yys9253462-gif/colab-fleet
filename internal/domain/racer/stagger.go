@@ -18,8 +18,8 @@ const (
 	staggerLiveMinEMA = time.Second
 	// staggerSimMinEMA 演练模式下自适应单波耗时滑动平均下界。
 	staggerSimMinEMA = 50 * time.Millisecond
-	// staggerMaxEMA 自适应单波耗时滑动平均上界。
-	staggerMaxEMA = 60 * time.Second
+	// staggerMaxEMA 自适应单波耗时滑动平均上界（覆盖异步分配 35~95 秒长耗时排队与开机周期）。
+	staggerMaxEMA = 120 * time.Second
 	// staggerHeavyInitialEMA 旗舰稀缺卡（G4/H100/A100-80GB）首波默认耗时估计，贴合实测约 30.5 秒排队加开销。
 	staggerHeavyInitialEMA = 32 * time.Second
 	// staggerStandardInitialEMA 常规显卡（A100-40GB/L4/T4）首波默认耗时估计，避免首轮过度拉宽。

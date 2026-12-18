@@ -118,13 +118,16 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		if req.Mode != string(core.ModeLive) || b.accounts == nil || req.AccountID == "" {
 			return nil, errors.New("0 CU 档位需要真实模式下的一个原生 CLI 账号")
 		}
-		profile, err := b.accountCLIUnverifiedFast(ctx, req.AccountID)
+		// 0 CU T4 严格保持原直连同步通道，不注入异步配额项目亦不触发懒引导。
+		profile, err := b.loadCLIProfileRaw(ctx, req.AccountID)
 		if err != nil {
 			return nil, err
 		}
 		if profile == nil {
 			return nil, errors.New("无法确认原生 CLI 账号绑定，未提交 T4 申请")
 		}
+		profile.SetQuotaProject("")
+		profile.SetOnQuotaProjectStale(nil)
 		email, err := b.registeredCLIEmail(ctx, req.AccountID)
 		if err != nil {
 			return nil, err
@@ -154,7 +157,9 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 	}
 	var allocated *racer.AllocateResult
 	if profile != nil {
-		allocated, err = allocateCLI(ctx, profile, req)
+		// 抢卡主路径在首次未引导且未关闭异步开关时允许非阻塞后台懒引导，随后注入最新配额项目与失效回调。
+		b.attachCLIQuotaProject(ctx, req.AccountID, profile, !colab.CLIAsyncAllocDisabled())
+		allocated, err = b.allocateCLIWithBridge(ctx, profile, req, "")
 		if err != nil && isCLIIdentityMismatchErr(err) {
 			b.EvictAccountCLICache(req.AccountID)
 		}
@@ -224,7 +229,11 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
 			return nil, ctx.Err()
 		}
-		attempt := beginCardAttempt(req, accels, i)
+		startDetail := "同步通道开始申请"
+		if cli.UsesPublicAPI() {
+			startDetail = "公开异步通道开始申请"
+		}
+		attempt := beginCardAttemptWithChannel(req, accels, i, startDetail)
 		nbh := colab.GenerateNotebookHash()
 		kind := "legacy"
 		if cli.UsesPublicAPI() {
@@ -249,7 +258,11 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 				attempt.failed(err, false)
 				return nil, err
 			}
-			attempt.allocated(assignRes.Accelerator, "官方创建回执")
+			sourceLabel := "同步通道 · 官方创建回执"
+			if cli.UsesPublicAPI() {
+				sourceLabel = "公开异步通道 · 官方创建回执"
+			}
+			attempt.allocated(assignRes.Accelerator, sourceLabel)
 			res, chosenNBH, lastErr = assignRes, nbh, nil
 			break
 		}
@@ -373,12 +386,19 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 			if err != nil {
 				return false, err
 			}
-			if err = profile.StopAdopted(ctx, req.ColabEndpoint, email); err != nil {
-				if isCLIIdentityMismatchErr(err) {
-					b.EvictAccountCLICache(req.AccountID)
-				}
-				return false, err
+			stopErr := profile.StopAdopted(ctx, req.ColabEndpoint, email)
+			if isCLIIdentityMismatchErr(stopErr) {
+				b.EvictAccountCLICache(req.AccountID)
+				return false, stopErr
 			}
+			pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+			if pubID != "" && (profile.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-")) {
+				return b.deleteAndConfirmPublicRuntime(ctx, profile, req.AccountID, req.ColabEndpoint, pubID, true, stopErr)
+			}
+			if stopErr != nil {
+				return false, stopErr
+			}
+			b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 			return true, nil
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,22 +90,38 @@ func TestRoundCancelsDiallingPeer(t *testing.T) {
 	}
 }
 
+// 公开授权账号放行多区域代理并发后，验证 live 与 simulation 均允许走多区域并发，
+// 且未同步余额的公开授权账号严格按任务运行模式匹配 google_account_bindings，不跨模式串用。
 func TestRegionalBindingAdmissionUsesTaskMode(t *testing.T) {
 	for _, mode := range []string{"simulation", "live"} {
 		regions, req := cliRegionFixture()
-		env := newRacerTestEnv(t, &scriptedAllocator{fn: func(context.Context, AllocateRequest) (*AllocateResult, error) { return nil, colab.ErrNoCapacity }}, regions)
+		var proxyRegionCalls atomic.Int32
+		env := newRacerTestEnv(t, &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
+			if !r.IsDirect && r.RegionCode != "" {
+				proxyRegionCalls.Add(1)
+			}
+			return nil, colab.ErrNoCapacity
+		}}, regions)
+		if _, err := env.store.SQL.Exec("UPDATE accounts SET cu_balance=0 WHERE id='acc-r1'"); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := env.store.SQL.Exec("INSERT INTO google_account_bindings(account_id,mode,email_key) VALUES('acc-r1','live','fixture')"); err != nil {
 			t.Fatal(err)
 		}
-		req.AccountIDs = []string{"acc-r1"}
+		req.AccountIDs = []string{"acc-r1", " acc-r1 "}
 		if mode == "simulation" {
 			env.svc.mode = "simulation"
-		} else {
-			req.AccountIDs = append(req.AccountIDs, " acc-r1 ")
 		}
 		_, err := env.svc.StartTask(t.Context(), req, "test")
-		if mode == "simulation" && err != nil || mode == "live" && !errors.Is(err, ErrInvalidRacerInput) {
-			t.Errorf("模式 %s 未按实际绑定校验：%v", mode, err)
+		if mode == "live" {
+			if err != nil {
+				t.Errorf("真实模式公开授权账号应允许开启多区域并发：%v", err)
+			}
+			if proxyRegionCalls.Load() < 2 {
+				t.Errorf("真实模式公开授权账号未向多个代理区域并发派发，实得=%d", proxyRegionCalls.Load())
+			}
+		} else if !errors.Is(err, ErrInvalidRacerInput) {
+			t.Errorf("演练模式不应复用真实模式的公开绑定跳过余额校验：%v", err)
 		}
 	}
 }

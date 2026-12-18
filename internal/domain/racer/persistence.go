@@ -456,7 +456,6 @@ type accountAvailability struct {
 	zeroBalance     int
 	cooling         int
 	occupied        bool
-	publicOnly      map[string]bool
 }
 
 func (a *accountAvailability) skip(alias, cause string) {
@@ -485,7 +484,7 @@ func (s *Service) loadEligibleAccountsWithReader(
 	attempt int,
 	vacancy *cliVacancyCheck,
 ) ([]candidateAccount, accountAvailability, error) {
-	skipped := accountAvailability{publicOnly: make(map[string]bool)}
+	skipped := accountAvailability{}
 	rows, err := reader.QueryContext(
 		ctx,
 		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
@@ -524,13 +523,6 @@ func (s *Service) loadEligibleAccountsWithReader(
 		}
 		if len(filterSet) > 0 {
 			if _, ok := filterSet[a.id]; !ok {
-				continue
-			}
-		}
-		if publicGrant {
-			skipped.publicOnly[a.id] = true
-			if len(filterSet) != 1 || req.MultiRegionEnabled {
-				skipped.skip(a.alias, "为公开授权账号，需关闭多地区并发并单独选择")
 				continue
 			}
 		}

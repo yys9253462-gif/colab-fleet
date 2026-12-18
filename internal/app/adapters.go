@@ -32,11 +32,16 @@ type colabRuntimeBridge struct {
 	accounts *accounts.Service
 	tunnels  *colab.TunnelManager
 
-	cliVerifyMu       sync.Mutex
-	cliVerifyClosed   bool
-	cliVerifyWG       sync.WaitGroup
-	cliVerifyInflight map[string]*cliVerifyFlight
-	cliVerifyCache    map[string]cliVerifyCacheEntry
+	cliVerifyMu        sync.Mutex
+	cliVerifyClosed    bool
+	cliVerifyWG        sync.WaitGroup
+	cliVerifyInflight  map[string]*cliVerifyFlight
+	cliVerifyCache     map[string]cliVerifyCacheEntry
+	asyncQuotaInflight map[string]context.CancelFunc
+
+	publicRuntimeMu  sync.Mutex
+	publicRuntimeIDs map[string]string
+	quotaBootstrapFn func(ctx context.Context, profile *colab.CLIProfile, preferredProjectID string) (*colab.QuotaProjectBootstrapResult, error)
 
 	routeCache  routeCache
 	driveMounts driveMounts
@@ -61,12 +66,14 @@ type cliVerifyFlight struct {
 
 func newColabRuntimeBridge(store *db.Store, vault *core.Vault, accSvc *accounts.Service, tunnels *colab.TunnelManager) *colabRuntimeBridge {
 	return &colabRuntimeBridge{
-		store:             store,
-		vault:             vault,
-		accounts:          accSvc,
-		tunnels:           tunnels,
-		cliVerifyInflight: make(map[string]*cliVerifyFlight),
-		cliVerifyCache:    make(map[string]cliVerifyCacheEntry),
+		store:              store,
+		vault:              vault,
+		accounts:           accSvc,
+		tunnels:            tunnels,
+		cliVerifyInflight:  make(map[string]*cliVerifyFlight),
+		cliVerifyCache:     make(map[string]cliVerifyCacheEntry),
+		asyncQuotaInflight: make(map[string]context.CancelFunc),
+		publicRuntimeIDs:   make(map[string]string),
 	}
 }
 
@@ -313,9 +320,12 @@ func (b *colabRuntimeBridge) newColabClientForAccount(ctx context.Context, accou
 		proxyPlain = resolved
 	}
 	opts := colab.ClientOptions{ProxyURL: proxyPlain, Timeout: 45 * time.Second, PublicV1Beta: publicV1Beta}
-	if dial != nil && publicV1Beta {
-		return nil, "", errors.New("请选择单个账号、关闭多地区并发，再通过 Colab 官方 API 申请运行时")
+	if publicV1Beta && b.accounts != nil {
+		if qp, _, _ := b.accounts.ResolveAccountQuotaProject(ctx, accountID); qp != "" {
+			opts.QuotaProject = qp
+		}
 	}
+	// 公开异步接口（colaboratory.googleapis.com/v1beta/*）与传统隧道均支持经由多区域代理拨号器并发请求。
 	if dial != nil {
 		opts.DialContext = colab.DialContextFunc(dial)
 		opts.ProxyURL = ""

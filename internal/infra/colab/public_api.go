@@ -27,9 +27,10 @@ type publicRuntime struct {
 	Name       string            `json:"name"`
 	Spec       publicRuntimeSpec `json:"runtimeSpec"`
 	Connection struct {
-		URL     string    `json:"url"`
-		Token   string    `json:"token"`
-		Expires time.Time `json:"expireTime"`
+		URL      string    `json:"url"`
+		Token    string    `json:"token"`
+		Expires  time.Time `json:"expireTime"`
+		Endpoint string    `json:"endpoint"`
 	} `json:"connectionInfo"`
 }
 
@@ -49,6 +50,9 @@ func (op publicOperation) hasValidError() bool {
 }
 
 var publicResourceSegment = regexp.MustCompile(`^[[:alnum:]_][[:alnum:]_.-]*$`)
+
+// publicOpPollInterval 控制公开异步接口轮询后台操作的间隔（生产默认 1 秒，测试可覆写缩短）。
+var publicOpPollInterval = time.Second
 
 // ErrRuntimeCleanupUnconfirmed stops additional allocations until the exact
 // previous runtime has been checked with the public API.
@@ -80,6 +84,9 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	if c.quotaProject != "" {
+		req.Header.Set(HeaderGoogleUserProject, c.quotaProject)
+	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -93,6 +100,10 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 			Error *struct {
 				Code            int
 				Status, Message string
+				Details         []struct {
+					Reason string `json:"reason"`
+					Domain string `json:"domain"`
+				} `json:"details"`
 			}
 		}
 		// 非 2xx 时先读取完整原始正文，确认包含非空谷歌标准 {"error":{...}} 封套后再标记 HTTPComplete，
@@ -116,6 +127,11 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 		if structured {
 			if receipt != nil {
 				receipt.HTTPComplete = true
+			}
+			for _, d := range response.Error.Details {
+				if reason := strings.ToUpper(strings.TrimSpace(d.Reason)); reason != "" {
+					apiErr.publicErrorReasons = append(apiErr.publicErrorReasons, reason)
+				}
 			}
 			status := strings.TrimSpace(response.Error.Status)
 			code := response.Error.Code
@@ -184,7 +200,27 @@ func (r publicRuntime) assignment() (ListedAssignment, error) {
 	default:
 		return ListedAssignment{}, errors.New("Colab REST 返回不支持的运行时规格")
 	}
-	return ListedAssignment{Endpoint: id, Accelerator: accelerator, RuntimeProxyInfo: proxy}, nil
+	return ListedAssignment{
+		Endpoint:         id,
+		PublicRuntimeID:  id,
+		AllocChannel:     AllocChannelAsyncV1Beta,
+		Accelerator:      accelerator,
+		RuntimeProxyInfo: proxy,
+	}, nil
+}
+
+// assignmentWithRuntimeID 在兼容 publicRuntime.assignment() 全部字段校验的前提下，
+// 当连接信息中携带真实隧道端点（如 gpu-g4-s-...）时将其作为 Endpoint 返回，同时保留 PublicRuntimeID 供删除与复查兜底；
+// 若未返回 connectionInfo.endpoint，则自然回退使用运行时标识 id。
+func (r publicRuntime) assignmentWithRuntimeID() (ListedAssignment, error) {
+	item, err := r.assignment()
+	if err != nil {
+		return ListedAssignment{}, err
+	}
+	if connEP := strings.TrimSpace(r.Connection.Endpoint); connEP != "" {
+		item.Endpoint = connEP
+	}
+	return item, nil
 }
 
 // Public runtimes include ordinary CPU notebooks and new accelerator SKUs. A
@@ -287,20 +323,68 @@ type RuntimeOperationError struct {
 	Message string
 }
 
-// 只有后台操作明确返回 RESOURCE_EXHAUSTED 或 UNAVAILABLE 才允许按无库存换档。
+// isPublicTooManyAssignmentsMsg 判断谷歌后台操作 FAILED_PRECONDITION（RPC 9）是否明确指向活跃实例数量上限。
+func isPublicTooManyAssignmentsMsg(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"too many",
+		"maximum number of",
+		"active runtime",
+		"active assignment",
+		"assignment limit",
+		"runtime limit",
+		"concurrent runtime",
+		"max runtime",
+		"max assignment",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// 后台操作明确返回 RESOURCE_EXHAUSTED(8) 或 UNAVAILABLE(14) 映射为无库存（ErrNoCapacity）；
+// 返回 FAILED_PRECONDITION(9) 且消息提示活跃实例数量上限时映射为并发上限（ErrTooManyAssignments）。
 func (e *RuntimeOperationError) Is(target error) bool {
-	return target == ErrNoCapacity && (e.Code == 8 || e.Code == 14)
+	if target == ErrNoCapacity {
+		return e.Code == 8 || e.Code == 14
+	}
+	if target == ErrTooManyAssignments {
+		return e.Code == 9 && isPublicTooManyAssignmentsMsg(e.Message)
+	}
+	return false
 }
 
 func (e *RuntimeOperationError) Error() string {
 	return fmt.Sprintf("Colab 创建失败 (Google RPC %d): %s", e.Code, e.Message)
 }
 
-func (c *Client) publicAssign(ctx context.Context, token string, options AssignOptions) (*AssignResult, error) {
-	spec := publicRuntimeSpec{Variant: "VARIANT_GPU", Accelerator: ToAccelerator(options.Accelerator), Shape: "SHAPE_STANDARD"}
-	if options.HighMem {
+func publicRuntimeSpecFor(accelerator string, highMem bool) publicRuntimeSpec {
+	accel := ToAccelerator(accelerator)
+	spec := publicRuntimeSpec{
+		Variant:     "VARIANT_GPU",
+		Accelerator: accel,
+		Shape:       "SHAPE_STANDARD",
+	}
+	switch accel {
+	case "NONE", "":
+		spec.Variant = "VARIANT_CPU"
+		spec.Accelerator = ""
+	case "V5E1", "V6E1":
+		spec.Variant = "VARIANT_TPU"
+	}
+	if highMem && SupportsHighMem(accel) {
 		spec.Shape = "SHAPE_HIGHMEM"
 	}
+	return spec
+}
+
+func (c *Client) publicAssign(ctx context.Context, token string, options AssignOptions) (*AssignResult, error) {
+	spec := publicRuntimeSpecFor(options.Accelerator, options.HighMem)
 	var catalog struct {
 		Specs []struct {
 			Key      publicRuntimeSpec
@@ -396,7 +480,14 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		}
 		return nil, c.abandonPublicCreate(token, id, op, errors.New("Colab 新运行时的标识、加速器或连接信息与请求不符"))
 	}
-	return &AssignResult{Endpoint: id, NotebookHash: options.NotebookHash, Accelerator: assignment.Accelerator, RuntimeProxyInfo: assignment.RuntimeProxyInfo}, nil
+	return &AssignResult{
+		Endpoint:         id,
+		PublicRuntimeID:  id,
+		AllocChannel:     AllocChannelAsyncV1Beta,
+		NotebookHash:     options.NotebookHash,
+		Accelerator:      assignment.Accelerator,
+		RuntimeProxyInfo: assignment.RuntimeProxyInfo,
+	}, nil
 }
 
 func (c *Client) waitPublicOperation(ctx context.Context, token string, op publicOperation) (publicOperation, error) {
@@ -419,7 +510,11 @@ func (c *Client) waitPublicOperation(ctx context.Context, token string, op publi
 		if op.Done {
 			break
 		}
-		wait := time.NewTimer(time.Second)
+		interval := publicOpPollInterval
+		if interval <= 0 {
+			interval = 10 * time.Millisecond
+		}
+		wait := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			wait.Stop()

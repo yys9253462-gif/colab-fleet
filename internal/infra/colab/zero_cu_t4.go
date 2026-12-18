@@ -52,6 +52,7 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 	if p.UsesWebADC() || !cliName.MatchString(name) || strings.TrimSpace(registeredEmail) == "" {
 		return nil, 0, errors.New("0 CU 档位需要原生 CLI 账号和有效会话名")
 	}
+	// 0 CU T4 档位严格仅走传统直连同步通道，绝不继承配额项目，防止误入公开异步接口。
 	direct := &CLIProfile{bin: p.bin, home: p.home, directOnly: true}
 	unlock, err := direct.lock(ctx)
 	if err != nil {

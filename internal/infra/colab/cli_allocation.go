@@ -71,6 +71,10 @@ func cliInventoryOutcome(err error) string {
 }
 
 func cliAllocationRejected(err error) bool {
+	var opErr *RuntimeOperationError
+	if errors.As(err, &opErr) {
+		return true
+	}
 	return errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrRateLimit) || errors.Is(err, ErrAuth) ||
 		errors.Is(err, ErrAcceleratorRejected) || errors.Is(err, ErrTooManyAssignments) ||
 		errors.Is(err, ErrGeoRestricted) || errors.Is(err, ErrBillingRestricted)
@@ -237,7 +241,6 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 	sentAt := time.Now()
 	nativeMode := p.nativeTransportEnabled()
 	var (
@@ -246,11 +249,13 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		attemptErr     error
 	)
 	if nativeMode {
-		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSession(runCtx, name, accelerator, highMem, nil, receipt)
+		// 原生引擎内部自行对 POST 阶段做 allocationReceiptContext 保护，并使异步长轮询实时响应外层取消与 95 秒等待预算。
+		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSession(ctx, name, accelerator, highMem, nil, receipt)
 	} else {
+		runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 		attemptErr = p.runCLINew(runCtx, name, accelerator, highMem, nil)
+		stop()
 	}
-	stop()
 	if !nativeMode {
 		receipt.observeCLI(attemptErr)
 	}
@@ -262,6 +267,12 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		owned := *nativeSession
 		p.lateGuard(ctx).recordAccepted(p, owned)
 		return &owned, nil
+	}
+	if nativeMode && errors.Is(attemptErr, ErrRuntimeCleanupUnconfirmed) {
+		return nil, attemptErr
+	}
+	if nativeMode && isVerifiedNoExtraError(attemptErr) {
+		return nil, attemptErr
 	}
 	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
 		return nil, attemptErr

@@ -617,6 +617,9 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			return nil, err
 		}
 	}
+	if !superseded && profileDir != "" {
+		s.maybeSilentEnsureAsyncQuota(ctx, accountID)
+	}
 	accOut, err := s.GetAccount(ctx, accountID)
 	if err != nil {
 		return nil, err

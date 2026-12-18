@@ -40,6 +40,8 @@ func (b *colabRuntimeBridge) observationCLI(ctx context.Context, accountID strin
 	if e := profile.SetDefaultProxy(proxyURL); e != nil {
 		return nil, e
 	}
+	// 只读观测路径注入已有配额项目编号，不触发首次懒引导网络请求。
+	b.attachCLIQuotaProject(ctx, accountID, profile, false)
 	identity, err := profile.WhoAmI(ctx)
 	if err != nil {
 		return nil, err
