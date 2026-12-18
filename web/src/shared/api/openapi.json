@@ -6581,6 +6581,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "stagger_accounts": {
+            "description": "是否开启多账号错峰分波发车",
+            "type": "boolean"
+          },
           "status": {
             "description": "任务状态：pending/running/succeeded/failed/cancelled",
             "type": "string"
@@ -8364,6 +8368,10 @@
             "maximum": 6,
             "minimum": 1,
             "type": "integer"
+          },
+          "stagger_accounts": {
+            "description": "多账号持续抢卡时自动错峰分波发车，消除谷歌长排队空窗（默认 false，网页端持续抢卡默认开启）",
+            "type": "boolean"
           },
           "zero_cu_t4": {
             "description": "对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额",

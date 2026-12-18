@@ -210,4 +210,35 @@ func TestR35ToolParserAndChatTemplateFailureDiagnostics(t *testing.T) {
 	if reason := deploymentFailureReason(parsed); !strings.Contains(reason, "工具或思考解析器参数") {
 		t.Fatalf("探针解析结果未命中解析器失败诊断: %q", reason)
 	}
+
+	// 回归防护：vLLM 正常启动 INFO 的 non-default args 参数字典（即使后续其他字段包含 invalid/unsupported）
+	// 与平台脚本参数回显，既不得被后端归档误判为解析器不兼容，也不得被远端探针 ERR_HITS 当成关键报错挤占窗口。
+	benignLines := []string{
+		"(APIServer pid=1599) INFO 12-18 05:10:15 [startup.py:96] non-default args: {'chat_template': '/root/.cache/colab-nexus/run/qwen4/chat_template.jinja', 'reasoning_parser': 'qwen3', 'tool_call_parser': 'qwen3_coder', 'other': 'invalid', 'extra': 'unsupported'}",
+		"{'tool_call_parser': 'qwen3_coder', 'other_option': 'invalid'}",
+		"[解析器探测] 最终生效附加参数：--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3",
+	}
+	for _, benign := range benignLines {
+		got := deploymentFailureReason(ParseLiveProbeOutput(exitedProbe(benign)))
+		if strings.Contains(got, "工具或思考解析器") || strings.Contains(got, "聊天模板") {
+			t.Fatalf("正常启动参数回显被误判为解析器/模板故障：line=%q got=%q", benign, got)
+		}
+	}
+	rawMixed := benignLines[0] + "\nCUDA out of memory\n" + strings.Repeat("cleanup line\n", 50)
+	if err := os.WriteFile(filepath.Join(dir, "probe_benign.log"), []byte(rawMixed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(bash, "--noprofile", "--norc", "-s")
+	cmd2.Dir = dir
+	cmd2.Stdin = strings.NewReader("LOG_FILE=probe_benign.log\nPROC_ALIVE=0\nHTTP_CODE=000\n" + section)
+	out2, err := cmd2.Output()
+	if err != nil {
+		t.Fatalf("执行探针混合日志提取失败: %v", err)
+	}
+	if strings.Contains(string(out2), "non-default args") {
+		t.Fatalf("探针 ERR_HITS 不应抓取 INFO non-default args 行: %s", string(out2))
+	}
+	if !strings.Contains(string(out2), "CUDA out of memory") {
+		t.Fatalf("探针 ERR_HITS 应保留真实 CUDA out of memory 报错: %s", string(out2))
+	}
 }

@@ -18,6 +18,7 @@ interface RacerRegionPrefs {
   regionCodes?: string[];
   includeDirectRegion?: boolean;
   regionProbeConcurrency?: number;
+  staggerAccounts?: boolean;
   autoKeepAlive?: boolean;
 }
 
@@ -183,6 +184,7 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
       initialPrefs.regionProbeConcurrency <= 6
         ? Math.round(initialPrefs.regionProbeConcurrency)
         : 3,
+    staggerAccounts: initialPrefs?.staggerAccounts ?? true,
     autoKeepAlive: initialPrefs?.autoKeepAlive ?? true
   });
 
@@ -192,6 +194,7 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
       [...form.regionCodes],
       form.includeDirectRegion,
       form.regionProbeConcurrency,
+      form.staggerAccounts,
       form.autoKeepAlive
     ],
     () => {
@@ -200,6 +203,7 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
         regionCodes: [...form.regionCodes],
         includeDirectRegion: form.includeDirectRegion,
         regionProbeConcurrency: form.regionProbeConcurrency,
+        staggerAccounts: form.staggerAccounts,
         autoKeepAlive: form.autoKeepAlive
       });
     },

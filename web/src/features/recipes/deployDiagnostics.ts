@@ -52,7 +52,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "oom",
     pattern:
-      /(cuda\s+out\s+of\s+memory|torch\.outofmemoryerror|outofmemoryerror|not\s+enough\s+(?:gpu\s+)?memory|kv\s*cache.*(?:insufficient|no\s+available|cannot\s+allocate)|free\s+memory.*less\s+than|hip\s+out\s+of\s+memory|显存不足|显存溢出|可用显存低于引擎配置)/i,
+      /(cuda\s+out\s+of\s+memory|torch\.outofmemoryerror|outofmemoryerror|not\s+enough\s+(?:gpu\s+)?memory|kv\s*cache[^,\n{};]{0,100}\b(?:insufficient|no\s+available|cannot\s+allocate)\b|free\s+memory[^,\n{};]{0,100}\bless\s+than\b|hip\s+out\s+of\s+memory|显存不足|显存溢出|可用显存低于引擎配置)/i,
     title: "显卡显存不足（CUDA OOM）",
     summary: "模型权重与上下文缓存合计超出了当前显卡可用显存上限，推理进程启动中断。",
     suggestions: [
@@ -77,7 +77,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "hf_auth",
     pattern:
-      /(模型仓库拒绝访问|gatedrepoerror|401\s+client\s+error|403\s+client\s+error|access\s+to\s+model.*restricted|cannot\s+access\s+gated\s+repo|repositorynotfounderror|invalid\s+user\s+token|unauthorized.*huggingface)/i,
+      /(模型仓库拒绝访问|gatedrepoerror|401\s+client\s+error|403\s+client\s+error|access\s+to\s+model[^,\n{};]{0,100}\brestricted\b|cannot\s+access\s+gated\s+repo|repositorynotfounderror|invalid\s+user\s+token|unauthorized[^,\n{};]{0,80}\bhuggingface\b)/i,
     title: "模型仓库受限或访问令牌无效（401/403）",
     summary: "该模型属于开源社区受限仓库，需要先同意协议并配置有效只读访问令牌（HF Token）。",
     suggestions: [
@@ -102,7 +102,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "cuda_arch",
     pattern:
-      /(显卡架构或驱动不兼容|(?:unsupported|insufficient|requires?)[^\n]*compute\s+capability|compute\s+capability[^\n]*(?:not\s+supported|too\s+low|insufficient)|fp8\s+is\s+not\s+supported|requires?\s+sm_?(?:80|86|89|90|100)|cuda\s+driver\s+version\s+is\s+insufficient|no\s+kernel\s+image\s+is\s+available|flash_?attn.*not\s+supported|bfloat16\s+is\s+only\s+supported\s+on\s+gpus)/i,
+      /(显卡架构或驱动不兼容|\b(?:unsupported|insufficient|requires?)\b[^,\n{};]{0,80}\bcompute\s+capability\b|\bcompute\s+capability\b[^,\n{};]{0,80}\b(?:not\s+supported|too\s+low|insufficient)\b|fp8\s+is\s+not\s+supported|requires?\s+sm_?(?:80|86|89|90|100)|cuda\s+driver\s+version\s+is\s+insufficient|no\s+kernel\s+image\s+is\s+available|flash_?attn[^,\n{};]{0,60}\bnot\s+supported\b|bfloat16\s+is\s+only\s+supported\s+on\s+gpus)/i,
     title: "显卡计算架构与当前精度不兼容",
     summary: "所选精度（如原生 FP8 / BF16 / FlashAttention）需要较新的 L4 / A100 / G4 架构显卡支持。",
     suggestions: [
@@ -127,7 +127,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "dep_missing",
-    pattern: /(引擎依赖安装或导入失败|\b(?:modulenotfounderror|importerror)\s*:|no\s+module\s+named|\bpip3?\s+(?:install(?:ation)?\s+)?(?:failed|error)\b|command\s+not\s+found.*(?:vllm|sglang|llama))/i,
+    pattern: /(引擎依赖安装或导入失败|\b(?:modulenotfounderror|importerror)\s*:|no\s+module\s+named|\bpip3?\s+(?:install(?:ation)?\s+)?(?:failed|error)\b|command\s+not\s+found[^,\n{};]{0,80}\b(?:vllm|sglang|llama)\b)/i,
     title: "推理引擎依赖缺失或安装中断",
     summary: "承载节点初始化阶段部分 Python 依赖包或推理引擎未能安装完整。",
     suggestions: [
@@ -140,9 +140,9 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "tool_parser",
     pattern:
-      /(工具或思考解析器参数与当前推理引擎版本不兼容|invalid choice[^\n]*(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^\n]*invalid choice|(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)[^\n]*(?:not registered|not found|unsupported|invalid)|unrecognized arguments:[^\n]*(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))/i,
+      /(工具或思考解析器参数与当前推理引擎版本不兼容|invalid\s+choice[^,\n{};]{0,80}(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^,\n{};]{0,80}invalid\s+choice|\b(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)\b[^,\n{};]{0,80}\b(?:not\s+registered|not\s+found|unsupported|invalid)\b|\b(?:invalid|unsupported|unknown)\s+(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)\b|unrecognized\s+arguments:[^,\n{};]{0,120}(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))/i,
     title: "工具或思考解析器参数与当前引擎不兼容",
-    summary: "启动命令指定的工具调用解析器或思考解析器未被当前推理引擎版本识别，进程已退出。",
+    summary: "启动命令指定的工具调用解析器或思考解析器未被当前推理引擎版本识别，引擎无法完成启动。",
     suggestions: [
       "优先使用平台托管配方自动探测已注册解析器，或在自定义配方工作流中将 tool_call_parser 调整为当前引擎支持的解析器（如 hermes）。",
       "若仅需纯文本对话，可在自定义工作流中设置 tool_call_parser 为 none 后重新部署。"
@@ -153,7 +153,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "chat_template",
     pattern:
-      /(聊天模板或\s*Jinja\s*工具调用配置异常|requires\s+--jinja|failed to parse chat template|error rendering chat template|chat template[^\n]*(?:does not support|not supported|invalid|syntax error))/i,
+      /(聊天模板或\s*Jinja\s*工具调用配置异常|requires\s+--jinja|failed\s+to\s+parse\s+chat\s+template|error\s+rendering\s+chat\s+template|\bchat[_ ]template\b[^,\n{};]{0,80}\b(?:does\s+not\s+support|not\s+supported|invalid|syntax\s+error)\b)/i,
     title: "聊天模板或 Jinja 工具调用配置异常",
     summary: "推理引擎未能正常解析该模型的 Jinja 对话模板，或当前自定义命令未启用 --jinja。",
     suggestions: [
@@ -203,11 +203,47 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
 const PACKAGE_CHANGE = /^\s*[+~-]\s+[\w.-]+(?:==\S+|\s+@\s+\S+)/;
 const PYTHON_STACK_FRAME = /\bFile "[^"]+", line \d+(?:, in .*)?\s*$/;
 const NON_BLOCKING_PREFLIGHT = /\[自检警告\].*不阻塞启动|\[自检提示\].*按默认启动/;
+// 引擎常规 INFO/DEBUG 日志、启动参数字典回显（如 vLLM startup.py 的 non-default args: {...}）
+// 以及平台托管脚本的正向阶段播报绝不构成报错，必须前置排除杜绝误报。
+const INFO_OR_DEBUG_LOG = /^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b/;
+const STARTUP_CONFIG_DUMP = /\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+\/\d+)\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang)\b|^\s*(?:Collecting|Using cached|Downloading|Successfully installed|Requirement already satisfied)\b/;
+const ENGINE_ARGS_OBJECT_DUMP = /\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(/;
+const EXPLICIT_EXCEPTION_PREFIX = /(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:/;
+const HEALTHY_ENGINE_PROGRESS = /^\s*(?:\([^)]+\)\s+)?INFO\b.*(?:\[(?:vllm|kernel|model_runner|gpu_model_runner|weight_utils|core|engine|multiproc_executor|worker|loader|api_server|launcher|startup)\.py:\d+\]|Loading\s+(?:model|weights|checkpoint)|Model\s+loading\s+took|Capturing\s+CUDA|Application\s+startup\s+complete|Uvicorn\s+running|Started\s+server\s+process)|^\s*\[(?:阶段\s*[234]\/4|自检通过)\]|正在启动\s+(?:vLLM|SGLang|llama-server)/i;
 const TOKENIZER_PREFLIGHT = /\[分词器(?:预检|检查)失败\]|^\[部署诊断\] 分词器初始化失败/;
 const TOKENIZER_ROOT = /(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer/i;
 const TOKENIZER_CONVERSION = /you need to have sentencepiece or tiktoken installed to convert/i;
 
+function isBenignDiagnosticLine(line: string): boolean {
+  const trimmed = String(line || "").trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("[部署诊断]") || TOKENIZER_PREFLIGHT.test(trimmed)) {
+    return false;
+  }
+  if (
+    PACKAGE_CHANGE.test(trimmed) ||
+    PYTHON_STACK_FRAME.test(trimmed) ||
+    NON_BLOCKING_PREFLIGHT.test(trimmed) ||
+    INFO_OR_DEBUG_LOG.test(trimmed) ||
+    STARTUP_CONFIG_DUMP.test(trimmed)
+  ) {
+    return true;
+  }
+  return ENGINE_ARGS_OBJECT_DUMP.test(trimmed) && !EXPLICIT_EXCEPTION_PREFIX.test(trimmed);
+}
+
+function hasHealthyProgressAfter(lines: readonly string[], matchedIndex: number): boolean {
+  for (let j = matchedIndex + 1; j < lines.length; j += 1) {
+    const next = String(lines[j] || "").trim();
+    if (next && HEALTHY_ENGINE_PROGRESS.test(next)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isErrorMessage(line: string): boolean {
+  if (isBenignDiagnosticLine(line)) return false;
   return TOKENIZER_PREFLIGHT.test(line) || TOKENIZER_ROOT.test(line) ||
     /(?:^|\s|\[)(?:ERROR|FATAL)(?:\s|[:\]]|$)/.test(line) ||
     /\b(?:[\w.]+(?:Error|Exception)\s*:|traceback\s*\(|(?:error|fatal|exception)\s*[:\]]|failed\s+to\b|(?:startup|install(?:ation)?|command|worker|process)\s+failed\b)/i.test(line);
@@ -287,24 +323,38 @@ export function diagnoseDeploymentLogs(
   status?: string,
   presets: ContextPresets = []
 ): DeploymentDiagnosis | null {
-  const safeLines = Array.isArray(logs)
-    ? logs.slice(-120).filter((line) =>
-      !PACKAGE_CHANGE.test(line) && !PYTHON_STACK_FRAME.test(line) && !NON_BLOCKING_PREFLIGHT.test(line))
-    : [];
+  const rawLines = Array.isArray(logs) ? logs.slice(-120) : [];
   const lowerStatus = (status || "").toLowerCase();
   const statusFailed = lowerStatus === "failed" || lowerStatus === "error";
+  const candidateEntries = rawLines
+    .map((line, index) => ({ line: String(line || ""), index }))
+    .filter(({ line }) => !isBenignDiagnosticLine(line));
+  const safeLines = candidateEntries.map((entry) => entry.line);
 
   // 引擎末尾的通用退出信息不能覆盖具体的缓存需求。
-  for (let i = safeLines.length - 1; i >= 0; i--) {
-    const capacity = kvCapacityDiagnosis(safeLines[i], presets);
+  for (let i = candidateEntries.length - 1; i >= 0; i--) {
+    const entry = candidateEntries[i];
+    if (!statusFailed && hasHealthyProgressAfter(rawLines, entry.index)) continue;
+    const capacity = kvCapacityDiagnosis(entry.line, presets);
     if (capacity) return capacity;
   }
   const tokenizer = tokenizerDiagnosis(safeLines);
-  if (tokenizer) return tokenizer;
+  if (tokenizer) {
+    const latestTokIdx = [...candidateEntries].reverse().find(({ line }) =>
+      TOKENIZER_PREFLIGHT.test(line) || TOKENIZER_ROOT.test(line) || TOKENIZER_CONVERSION.test(line)
+    )?.index ?? -1;
+    if (statusFailed || latestTokIdx < 0 || !hasHealthyProgressAfter(rawLines, latestTokIdx)) {
+      return tokenizer;
+    }
+  }
   for (const rule of DIAGNOSIS_RULES) {
-    for (let i = safeLines.length - 1; i >= 0; i -= 1) {
-      const line = String(safeLines[i] || "").trim();
+    // 进程仍存活（未退出）时，绝不把「进程被强制终止」类退出信号误判为当前故障。
+    if (!statusFailed && rule.code === "terminated") continue;
+    for (let i = candidateEntries.length - 1; i >= 0; i -= 1) {
+      const entry = candidateEntries[i];
+      const line = entry.line.trim();
       if (!line) continue;
+      if (!statusFailed && hasHealthyProgressAfter(rawLines, entry.index)) continue;
       if (rule.pattern.test(line) && (!rule.errorContext || rule.errorContext.test(line))) {
         return {
           code: rule.code,
@@ -348,6 +398,12 @@ export function classifyLogLineTone(line: string): string {
   if (PACKAGE_CHANGE.test(line) || PYTHON_STACK_FRAME.test(line)) return "text-slate-300";
   if (NON_BLOCKING_PREFLIGHT.test(line)) return "text-amber-300";
   const lower = (line || "").toLowerCase();
+  if (INFO_OR_DEBUG_LOG.test(line) || STARTUP_CONFIG_DUMP.test(line)) {
+    if (/(ready|uvicorn running|listening on|server is listening|started|loaded)/.test(lower)) {
+      return "text-emerald-300";
+    }
+    return "text-slate-300";
+  }
   if (isErrorMessage(line) || /\b(oom|oomkilled|out of memory|killed|sigkill|exit code 137|address already in use|no space left)\b/.test(lower)) {
     return "text-rose-300";
   }

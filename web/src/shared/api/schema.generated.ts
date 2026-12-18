@@ -5261,6 +5261,8 @@ export interface components {
              * @description 自动释放的同轮多余重复卡数
              */
             released_duplicates_count: number;
+            /** @description 是否开启多账号错峰分波发车 */
+            stagger_accounts?: boolean;
             /** @description 任务状态：pending/running/succeeded/failed/cancelled */
             status: string;
             /** @description 当前返回的任务日志是否省略较早记录 */
@@ -5960,6 +5962,8 @@ export interface components {
              * @description 单号每轮并发区域数（1~6，默认 3）
              */
             region_probe_concurrency?: number;
+            /** @description 多账号持续抢卡时自动错峰分波发车，消除谷歌长排队空窗（默认 false，网页端持续抢卡默认开启） */
+            stagger_accounts?: boolean;
             /** @description 对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额 */
             zero_cu_t4?: boolean;
         };

@@ -227,11 +227,16 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
   if [ "$PROC_ALIVE" = "0" ] && [ "$HTTP_CODE" != "200" ]; then
     # vLLM 的分词器原因位于多行异常中间。保留一条内层原因，避免被后续各进程的退出报错挤出十行窗口。
     ERR_HITS=$(awk '
+      /^[[:space:]]*(\([^)]+\)[[:space:]]+)?(INFO|DEBUG)([[:space:]:]|$)|non-default args:[[:space:]]*\{|^[[:space:]]*\[(自检通过|分词器检查通过|解析器探测)\]|^[[:space:]]*\[自检警告\].*不阻塞启动|^[[:space:]]*\[自检提示\].*按默认启动/ { next }
       /instantiate the backend tokenizer|分词器(预检|检查)失败/ { root = $0; next }
       /sentencepiece or tiktoken installed to convert/ { hint = $0; next }
       /Engine core initialization failed/ { next }
-      /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|invalid choice|unrecognized arguments|tool-call-parser|reasoning-parser|requires --jinja|chat template|chat_template|显卡不兼容|磁盘空间不足拦截|FAILED/ {
-        lines[n % 10] = $0; n++
+      {
+        low = tolower($0)
+        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED/ ||
+            low ~ /cuda out of memory|hip out of memory|invalid choice|unrecognized arguments:|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
+          lines[n % 10] = $0; n++
+        }
       }
       END {
         if (!root) root = hint

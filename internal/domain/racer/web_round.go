@@ -127,6 +127,36 @@ func (w *WebRound) finish(c *continuousRun) {
 	}
 }
 
+// finishAccount 在错峰流水线中单个账号本波全部出口返回后收尾该账号：
+// 若本波无不完整回执与待核对标记，清理其本波已知端点以便安全进入下一波并返回 true；
+// 若存在待核对标记，保留全部现场并立即按 finish 规则隔离该账号，返回 false。
+func (w *WebRound) finishAccount(account string, c *continuousRun) bool {
+	if w == nil || account == "" {
+		return true
+	}
+	w.mu.Lock()
+	hasRecheck := w.recheck[account]
+	isIncomplete := w.incomplete[account]
+	if !hasRecheck && !isIncomplete {
+		for key := range w.endpoints {
+			if key[0] == account {
+				delete(w.endpoints, key)
+			}
+		}
+		w.mu.Unlock()
+		return true
+	}
+	w.mu.Unlock()
+	if hasRecheck && c != nil {
+		c.mu.Lock()
+		if rec := c.records[account]; rec != nil && len(rec.Claims) > 0 {
+			rec.Isolated = true
+		}
+		c.mu.Unlock()
+	}
+	return false
+}
+
 // 预检、错误补查和正式回执共用同一冷却策略。
 func WebAccountError(err error) error {
 	var api *colab.APIError

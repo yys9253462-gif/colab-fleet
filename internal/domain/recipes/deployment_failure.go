@@ -15,6 +15,10 @@ var (
 	kvAvailable      = regexp.MustCompile(`(?i)available KV cache memory\s*\(([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*GiB\)`)
 	kvUpperBound     = regexp.MustCompile(`(?i)(?:estimated maximum model length is\s+|maximum number of tokens that can be stored in KV cache\s*\()([0-9]{1,9})\b`)
 	tokenizerFailure = regexp.MustCompile(`(?i)\[分词器(?:预检|检查)失败\]|(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer|you need to have sentencepiece or tiktoken installed to convert`)
+	// 常规 INFO/DEBUG 引擎日志与参数字典回显（例如 vLLM startup.py 的 non-default args: {...}）严禁参与故障归档匹配。
+	benignDiagnosticLine  = regexp.MustCompile(`(?i)^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b|\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+/\d+)\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang)\b`)
+	engineArgsObjectDump  = regexp.MustCompile(`\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(`)
+	explicitExceptionLine = regexp.MustCompile(`(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:`)
 )
 
 func kvFailureSummary(line string) string {
@@ -43,14 +47,14 @@ var probeFailureRules = []struct {
 	reason  string
 }{
 	{regexp.MustCompile(`(?i)cuda out of memory|torch\.outofmemoryerror|cuda error:\s*oom\b|hip out of memory`), "显存不足，推理引擎无法分配显存。"},
-	{regexp.MustCompile(`(?i)free memory on device.*less than.*gpu memory utilization`), "可用显存低于引擎配置的显存占用目标。"},
+	{regexp.MustCompile(`(?i)free memory on device[^,\n{};]{0,100}less than[^,\n{};]{0,100}gpu memory utilization`), "可用显存低于引擎配置的显存占用目标。"},
 	{regexp.MustCompile(`(?i)no space left on device|disk quota exceeded|磁盘空间不足拦截`), "磁盘空间不足。"},
 	{regexp.MustCompile(`(?i)address already in use|eaddrinuse|errno 98\b`), "端口已被占用。"},
 	{regexp.MustCompile(`(?i)gatedrepoerror|cannot access gated repo|401 client error|403 client error`), "模型仓库拒绝访问。"},
 	{regexp.MustCompile(`(?i)modulenotfounderror:|no module named|importerror:|no matching distribution found`), "引擎依赖安装或导入失败。"},
 	{regexp.MustCompile(`(?i)no kernel image is available|cuda driver version is insufficient|unsupported gpu compute capability`), "显卡架构或驱动不兼容。"},
-	{regexp.MustCompile(`(?i)(?:invalid choice[^\n]*(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^\n]*invalid choice|(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)[^\n]*(?:not registered|not found|unsupported|invalid)|unrecognized arguments:[^\n]*(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))`), "工具或思考解析器参数与当前推理引擎版本不兼容，请更新引擎或调整配方中的解析器配置。"},
-	{regexp.MustCompile(`(?i)(?:requires\s+--jinja|failed to parse chat template|error rendering chat template|chat template[^\n]*(?:does not support|not supported|invalid|syntax error))`), "聊天模板或 Jinja 工具调用配置异常，请检查模型内嵌模板或切换兼容模板后重试。"},
+	{regexp.MustCompile(`(?i)(?:invalid\s+choice[^,\n{};]{0,80}(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^,\n{};]{0,80}invalid\s+choice|\b(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)\b[^,\n{};]{0,80}\b(?:not\s+registered|not\s+found|unsupported|invalid)\b|\b(?:invalid|unsupported|unknown)\s+(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)\b|unrecognized\s+arguments:[^,\n{};]{0,120}(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))`), "工具或思考解析器参数与当前推理引擎版本不兼容，请更新引擎或调整配方中的解析器配置。"},
+	{regexp.MustCompile(`(?i)(?:requires\s+--jinja|failed\s+to\s+parse\s+chat\s+template|error\s+rendering\s+chat\s+template|\bchat[_ ]template\b[^,\n{};]{0,80}\b(?:does\s+not\s+support|not\s+supported|invalid|syntax\s+error)\b)`), "聊天模板或 Jinja 工具调用配置异常，请检查模型内嵌模板或切换兼容模板后重试。"},
 	{regexp.MustCompile(`(?i)oomkilled|out of memory: killed process`), "系统内存不足，进程被系统终止。"},
 }
 
@@ -71,8 +75,12 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 	bestSecondary := len(secondaryFailureRules)
 	for i := len(p.Logs) - 1; i >= 0; i-- {
 		line := p.Logs[i]
-		if strings.HasPrefix(line, "[自检警告]") || strings.HasPrefix(line, "[自检提示]") ||
-			strings.HasPrefix(line, "+ ") || strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "~ ") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "[自检警告]") || strings.HasPrefix(trimmed, "[自检提示]") ||
+			strings.HasPrefix(trimmed, "+ ") || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "~ ") ||
+			benignDiagnosticLine.MatchString(trimmed) ||
+			(engineArgsObjectDump.MatchString(trimmed) && !explicitExceptionLine.MatchString(trimmed)) {
 			continue
 		}
 		if kvCapacityError.MatchString(line) {

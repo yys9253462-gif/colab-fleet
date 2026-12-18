@@ -245,6 +245,10 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if req.ZeroCUT4 {
 		zeroCUFlag = 1
 	}
+	initialReviewJSON := "{}"
+	if req.MaxAttempts == 0 && !req.ZeroCUT4 && req.StaggerAccounts != nil && *req.StaggerAccounts {
+		initialReviewJSON = `{"StaggerAccounts":true}`
+	}
 	autoKeepAliveFlag := 1
 	if req.AutoKeepAlive != nil && !*req.AutoKeepAlive {
 		autoKeepAliveFlag = 0
@@ -312,11 +316,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 				id, name, status, account_ids_json, gpu_priority_json,
 				min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
 				region_codes_json, region_probe_concurrency, include_direct_region,
-				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at,owner_heartbeat_at,owner_id,auto_lock_holder,multi_region_enabled
-			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)`,
+				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, review_json, mode, created_at,owner_heartbeat_at,owner_id,auto_lock_holder,multi_region_enabled
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?)`,
 			taskID, name, string(accJSON), string(gpuJSON),
 			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
-			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO, nowISO, req.OwnerID, req.AutoLockHolder, multiFlag,
+			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, initialReviewJSON, activeMode, nowISO, nowISO, req.OwnerID, req.AutoLockHolder, multiFlag,
 		)
 		if err != nil {
 			return err
@@ -453,6 +457,10 @@ func previousRequest(orig RacerTaskOut) StartRacerRequest {
 		AutoKeepAlive:          &orig.autoKeepAlive,
 		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
 	}
+	if orig.StaggerAccounts && orig.MaxAttempts == 0 && !orig.ZeroCUT4 {
+		stagger := true
+		req.StaggerAccounts = &stagger
+	}
 	req.ExpectedMode = orig.Mode
 	return req
 }
@@ -466,7 +474,8 @@ func buildRacerStartFingerprint(mode string, req StartRacerRequest, normRegions 
 	sort.Strings(accs)
 	regs := append([]string(nil), normRegions...)
 	sort.Strings(regs)
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%.1f|%d|%d|%d|%t",
+	staggerFlag := req.MaxAttempts == 0 && !req.ZeroCUT4 && req.StaggerAccounts != nil && *req.StaggerAccounts
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%.1f|%d|%d|%d|%t|%t",
 		mode,
 		strings.TrimSpace(req.Name),
 		strings.Join(accs, ","),
@@ -477,6 +486,7 @@ func buildRacerStartFingerprint(mode string, req StartRacerRequest, normRegions 
 		req.RegionProbeConcurrency,
 		includeDirectFlag,
 		req.ZeroCUT4,
+		staggerFlag,
 	)
 }
 

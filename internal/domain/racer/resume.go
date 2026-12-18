@@ -664,8 +664,9 @@ func cardClaimKind(card *AllocateResult) string {
 // 防止释放失败或快照不确定分支原地修改 Claims.Resolved 后随阶段回写污染数据库。
 func cloneReviewCheckpoint(cp reviewCheckpoint) reviewCheckpoint {
 	out := reviewCheckpoint{
-		VaultBlocked: cp.VaultBlocked,
-		PoolRejects:  cp.PoolRejects,
+		VaultBlocked:    cp.VaultBlocked,
+		PoolRejects:     cp.PoolRejects,
+		StaggerAccounts: cp.StaggerAccounts,
 	}
 	if cp.Owned != nil {
 		ownedCopy := *cp.Owned

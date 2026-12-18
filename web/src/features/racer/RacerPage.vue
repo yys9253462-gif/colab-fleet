@@ -240,6 +240,7 @@ function buildRequest(): StartRacerRequest {
     region_codes: useRegions ? effectiveRegions : undefined,
     include_direct_region: includeDirect,
     region_probe_concurrency: !useRegions ? 1 : Math.max(1, Math.min(6, Math.round(form.regionProbeConcurrency || 3))),
+    stagger_accounts: form.maxAttempts === 0 ? form.staggerAccounts : false,
     auto_keep_alive: form.autoKeepAlive
   };
 }
@@ -1214,12 +1215,16 @@ function deployWonTask(task: RacerTaskOut): void {
                 :region-codes="validRegionCodes"
                 :include-direct-region="form.includeDirectRegion"
                 :region-probe-concurrency="form.regionProbeConcurrency"
+                :stagger-accounts="form.staggerAccounts"
+                :stagger-eligible-count="participating.length"
+                :continuous-mode="form.maxAttempts === 0"
                 :auto-keep-alive="form.autoKeepAlive"
                 @update:multi-region-enabled="(v) => (form.multiRegionEnabled = v)"
                 @toggle-region="(code) => toggleSelection(form.regionCodes, code)"
                 @select-recommended="selectRecommendedRegions"
                 @update:include-direct-region="(v) => (form.includeDirectRegion = v)"
                 @update:region-probe-concurrency="(v) => (form.regionProbeConcurrency = v)"
+                @update:stagger-accounts="(v) => (form.staggerAccounts = v)"
                 @update:auto-keep-alive="(v) => (form.autoKeepAlive = v)"
                 @manage-proxies="router.push('/proxies')"
                 @retry-proxies="proxiesQuery.refetch()"

@@ -35,6 +35,7 @@ type candidateAccount struct {
 }
 
 type probeOutcome struct {
+	attempt            int
 	entered            bool
 	invoked            bool
 	dialStageErr       bool
@@ -104,9 +105,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	cards := AcceleratorPriority(priorities)
 	var permissionSkips map[string]string
 	untilSuccess := req.MaxAttempts == 0 && !req.ZeroCUT4
+	staggerEnabled := untilSuccess && req.StaggerAccounts != nil && *req.StaggerAccounts
 	var continuous *continuousRun
 	if untilSuccess {
 		continuous = newContinuousRun(taskCtx, s, taskID, mode, req.OwnerID)
+		continuous.staggerAccounts = staggerEnabled
 		defer continuous.close()
 	}
 	interval := time.Duration(req.IntervalSeconds * float64(time.Second))
@@ -145,6 +148,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		cooldownSkips      int
 		breaker            = newProxyCircuitBreaker()
 		regionCursor       = 0
+		staggerCursor      = 0
+		staggerEMA         time.Duration
+		staggerEMASamples  = 0
 	)
 
 	inFlight, peak := 0, 0
@@ -213,14 +219,18 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		s.mu.RUnlock()
 		return cp
 	}
+	staggerText := ""
+	if staggerEnabled {
+		staggerText = "，多账号错峰：开启"
+	}
 	if req.ResumeFrom != nil && req.ResumeFrom.Status == "cancelled" {
 		emitFinal("winner_pending", "恢复已停止任务的胜卡登记，不再发起申请。", "", "", "", attempt)
 	} else if req.ResumeFrom != nil {
 		emit("task_resumed", "原任务已恢复，先核对重启前的云端申请和计费。", "", "", "", attempt)
 	} else {
 		emit("task_started",
-			fmt.Sprintf("启动多账号并发抢卡任务「%s」（模式：%s，显卡优先级：%s%s，多区域：%s）",
-				req.Name, modeText, strings.Join(priorities, " > "), minVRAMPart, multiRegionText),
+			fmt.Sprintf("启动多账号并发抢卡任务「%s」（模式：%s，显卡优先级：%s%s，多区域：%s%s）",
+				req.Name, modeText, strings.Join(priorities, " > "), minVRAMPart, multiRegionText, staggerText),
 			"", "", "", 0)
 	}
 	for _, lbl := range selfLoopSkipped {
@@ -272,7 +282,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 	}
 	// 后台补查、派发前清单和正式申请按同一账号粒度处理上游限流及授权失败。
-	handleAccountGate := func(err error, target DispatchTarget, slow, allowHealthy bool, dialerGen uint64, region string, roundBlocked map[string]bool) bool {
+	handleAccountGate := func(err error, target DispatchTarget, slow, allowHealthy bool, dialerGen uint64, region string, roundBlocked map[string]bool, round int) bool {
+		if round <= 0 {
+			round = attempt
+		}
 		id := target.Account.id
 		if continuous != nil && (errors.Is(err, colab.ErrAuth) || errors.Is(err, colab.ErrBillingRestricted)) {
 			if roundBlocked != nil {
@@ -285,9 +298,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				reason = "账号存在账单限制，请检查订阅和余额，暂停该账号 10 分钟。"
 			}
 			continuous.cooldownFor(id, 10*time.Minute, gate)
-			emit("account_isolated", reason, id, "", region, attempt)
+			emit("account_isolated", reason, id, "", region, round)
 			if continuous.dueAlert("auth:" + id) {
-				emit("racer_wait_alert", fmt.Sprintf("账号「%s」%s", target.Account.alias, reason), id, "", region, attempt)
+				emit("racer_wait_alert", fmt.Sprintf("账号「%s」%s", target.Account.alias, reason), id, "", region, round)
 			}
 			return true
 		}
@@ -299,14 +312,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			roundBlocked[id] = true
 		}
 		if allowHealthy && !slow && target.Candidate != nil && !target.Candidate.IsDirect {
-			breaker.recordHealthy(target.Candidate.NodeID, attempt, dialerGen, s.nowUTC())
+			breaker.recordHealthy(target.Candidate.NodeID, round, dialerGen, s.nowUTC())
 		}
 		cooldownSkips++
 		s.markAccountCooldown(context.Background(), id, rl.CooldownSeconds)
 		if continuous != nil {
 			continuous.cooldown(id, time.Duration(rl.CooldownSeconds)*time.Second)
 		}
-		emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却 %d 秒", target.Account.alias, rl.StatusCode, rl.CooldownSeconds), id, "", region, attempt)
+		emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却 %d 秒", target.Account.alias, rl.StatusCode, rl.CooldownSeconds), id, "", region, round)
 		return true
 	}
 	var cancelPending context.CancelFunc
@@ -539,6 +552,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		for retries := 0; ; retries++ {
 			rErr := continuous.restore(req)
 			if rErr == nil {
+				if continuous.staggerAccounts {
+					staggerEnabled = true
+				}
 				break
 			}
 			if errors.Is(rErr, errRestoreOwnerLost) {
@@ -871,6 +887,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			stopped, err := continuous.checkStatus()
 			if err == nil && !stopped {
 				err = continuous.restore(req)
+				if err == nil && continuous.staggerAccounts {
+					staggerEnabled = true
+				}
 			}
 			if errors.Is(err, errRestoreOwnerLost) {
 				return
@@ -909,7 +928,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				continuous.trackReviewInventory(item)
 				if item.gate != nil {
-					handleAccountGate(item.gate, DispatchTarget{Account: candidateAccount{id: id, alias: continuous.accountLabel(id)}}, false, false, 0, "", nil)
+					handleAccountGate(item.gate, DispatchTarget{Account: candidateAccount{id: id, alias: continuous.accountLabel(id)}}, false, false, 0, "", nil, attempt)
 					continue
 				}
 				if item.clear {
@@ -1163,8 +1182,30 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 
-		var targets []DispatchTarget
-		if multiRegionActive {
+		staggerActive := continuous != nil && staggerEnabled && len(eligible) >= 2
+		pipelineStart := s.nowUTC()
+		var (
+			stagger    *staggerScheduler
+			initialDec staggerWaveDecision
+			targets    []DispatchTarget
+		)
+		if staggerActive {
+			stagger = newStaggerScheduler(
+				eligible,
+				interval,
+				mode,
+				priorities,
+				pipelineStart,
+				s.staggerPipelineWindow,
+				staggerCursor,
+				staggerEMA,
+				staggerEMASamples,
+			)
+			initialDec = stagger.nextWave(pipelineStart, func(string) bool { return true })
+			if multiRegionActive && len(initialDec.picked) > 0 {
+				targets, regionCursor = planRegionDispatchWithBreakerForRound(initialDec.picked, slots, concurrency, regionCursor, breaker, attempt, pipelineStart)
+			}
+		} else if multiRegionActive {
 			targets, regionCursor = planRegionDispatchWithBreakerForRound(eligible, slots, concurrency, regionCursor, breaker, attempt, s.nowUTC())
 		}
 		if len(targets) == 0 && includeDirect && continuous != nil && breaker.isTripped(hardwareDirect, s.nowUTC()) {
@@ -1228,7 +1269,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			break
 		}
 		if len(targets) == 0 {
-			for _, acc := range eligible {
+			directAccounts := eligible
+			if stagger != nil {
+				directAccounts = initialDec.picked
+			}
+			for _, acc := range directAccounts {
 				targets = append(targets, DispatchTarget{Account: acc})
 			}
 		}
@@ -1237,29 +1282,40 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			continuous.lastWait = ""
 		}
 		roundStarted = time.Now().UTC()
-		byAccount := make(map[string]int, len(eligible))
-		for _, tg := range targets {
-			byAccount[tg.Account.id]++
-		}
-		routeSummaries := make([]string, 0, min(len(targets), 4))
-		for i, tg := range targets {
-			if i >= 4 {
-				routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(targets)))
-				break
+		formatRouteSummary := func(waveTargets []DispatchTarget) string {
+			routeSummaries := make([]string, 0, min(len(waveTargets), 4))
+			for i, tg := range waveTargets {
+				if i >= 4 {
+					routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(waveTargets)))
+					break
+				}
+				channel := "服务器直连"
+				if tg.Slot != nil && !tg.Slot.IsDirect {
+					channel = tg.Slot.DisplayLabel()
+				}
+				routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s → %s", tg.Account.alias, channel, tg.Account.gpuPriority[0]))
 			}
-			channel := "服务器直连"
-			if tg.Slot != nil && !tg.Slot.IsDirect {
-				channel = tg.Slot.DisplayLabel()
-			}
-			routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s → %s", tg.Account.alias, channel, tg.Account.gpuPriority[0]))
+			return strings.Join(routeSummaries, " / ")
 		}
-		emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s）", attempt, len(targets), strings.Join(routeSummaries, " / ")), "", "", "", attempt)
+		if stagger != nil {
+			emit("probe", fmt.Sprintf("第 %d 轮（错峰第 %d/%d 波，波距约 %s）：派发 %d 路申请（%s）",
+				attempt, initialDec.waveSlot, initialDec.totalWaves, formatWaveStepCN(initialDec.step), len(targets), formatRouteSummary(targets)),
+				"", "", "", attempt)
+		} else {
+			emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s）", attempt, len(targets), formatRouteSummary(targets)), "", "", "", attempt)
+		}
 
 		roundCtx, roundCancel := context.WithCancel(taskCtx)
 		cancelPending = roundCancel
-		outcomeCh := make(chan probeOutcome, len(targets)*(3+2*len(cards))+4)
+		chanTargets := len(targets)
+		if stagger != nil {
+			chanTargets = max(chanTargets, len(eligible)*max(1, concurrency))
+		}
+		outcomeCh := make(chan probeOutcome, chanTargets*(3+2*len(cards))+16)
 		var wg sync.WaitGroup
 		usedBySlotAcc := make(map[string]map[string]struct{})
+		accWaveConcurrent := make(map[string]bool, len(eligible))
+		dispatchedTargets := make([]DispatchTarget, 0, chanTargets)
 		remaining, pendingReleases := 0, 0
 		roundCancelledPeers := 0
 		roundCancelled := false
@@ -1278,6 +1334,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		// 退卡不能阻塞首胜取消或其他出口的回执。所有释放结束后才保存任务终态。
 		reap := func(card *AllocateResult, kind, reason string) {
 			pendingReleases++
+			if stagger != nil && card != nil && card.AccountID != "" {
+				stagger.noteReleaseStart(card.AccountID)
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -1285,7 +1344,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: ok, localErr: localErr, releaseErr: relErr}}
 			}()
 		}
-		launchTarget := func(target DispatchTarget) bool {
+		launchTarget := func(target DispatchTarget, waveAttempt int, concurrentCLI bool) bool {
 			// 本轮一旦由首胜协程取消、出现待核对告警、同伴刚报断流/不完整回执或该账号已在本轮触发限流冷却，
 			// 前置严禁再派发任何备胎协程，避免冗余拨号与日志自相矛盾。
 			_, peerRechecking := roundRecheckBlocked.Load(target.Account.id)
@@ -1297,6 +1356,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			remaining++
 			inFlightWorkers.Add(1)
 			probedAccounts[target.Account.id] = true
+			dispatchedTargets = append(dispatchedTargets, target)
+			if stagger != nil {
+				stagger.noteTargetStart(target.Account.id, s.nowUTC())
+			}
 			if target.Slot != nil && target.Candidate != nil {
 				key := target.Account.id + "|" + target.Slot.RegionCode
 				if usedBySlotAcc[key] == nil {
@@ -1305,7 +1368,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				usedBySlotAcc[key][target.Candidate.NodeID] = struct{}{}
 			}
 			wg.Add(1)
-			go func(tg DispatchTarget) {
+			go func(tg DispatchTarget, waveAttempt int, concurrentCLI bool) {
 				defer wg.Done()
 				cards := tg.Account.accelerators
 				workerDone := false
@@ -1334,15 +1397,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						reason = "出口连接时本轮已取消，尚未发起申请"
 					}
 					finishWorker()
-					outcomeCh <- probeOutcome{target: tg, step: &AllocationAttempt{
+					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, step: &AllocationAttempt{
 						Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: reason,
 					}}
-					outcomeCh <- probeOutcome{target: tg, err: dialErr, dialStageErr: true, dialerGen: dialerGen, reportedAttempts: true}
+					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, err: dialErr, dialStageErr: true, dialerGen: dialerGen, reportedAttempts: true}
 					return
 				}
 				allocReq := AllocateRequest{
 					Shutdown:       s.shutdownContext(),
-					ConcurrentCLI:  tg.Account.nativeCLI && byAccount[tg.Account.id] > 1 && !req.ZeroCUT4,
+					ConcurrentCLI:  concurrentCLI,
 					ZeroCUT4:       req.ZeroCUT4,
 					IsDirect:       req.ZeroCUT4,
 					AccountID:      tg.Account.id,
@@ -1350,7 +1413,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					AccountTier:    tg.Account.tier,
 					GPUPriority:    slices.Clone(tg.Account.gpuPriority),
 					MinVRAMGB:      req.MinVRAMGB,
-					AttemptIndex:   attempt,
+					AttemptIndex:   waveAttempt,
 					CLIBackoffMode: req.CLIBackoffMode,
 					Mode:           mode,
 				}
@@ -1367,7 +1430,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					if step.Outcome == "no_capacity" {
 						capacityReceipts++
 					}
-					outcomeCh <- probeOutcome{target: tg, step: &step}
+					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, step: &step}
 				}
 				if tg.Slot != nil {
 					allocReq.RegionCode = tg.Slot.RegionCode
@@ -1381,11 +1444,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if err := roundCtx.Err(); err != nil {
 					finishWorker()
-					outcomeCh <- probeOutcome{target: tg, err: err, dialerGen: dialerGen, step: &AllocationAttempt{Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: "已有其他出口完成或本轮已取消"}}
-					outcomeCh <- probeOutcome{target: tg, err: err, dialerGen: dialerGen, reportedAttempts: true}
+					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, err: err, dialerGen: dialerGen, step: &AllocationAttempt{Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: "已有其他出口完成或本轮已取消"}}
+					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, err: err, dialerGen: dialerGen, reportedAttempts: true}
 					return
 				}
-				outcomeCh <- probeOutcome{entered: true}
+				outcomeCh <- probeOutcome{attempt: waveAttempt, entered: true}
 				var res *AllocateResult
 				var err error
 				prepareStageErr := false
@@ -1433,6 +1496,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 				}
 				out := probeOutcome{
+					attempt:            waveAttempt,
 					target:             tg,
 					res:                res,
 					err:                err,
@@ -1462,80 +1526,200 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if owned && out.rejection == "" {
 					roundCancel()
 				}
-			}(target)
+			}(target, waveAttempt, concurrentCLI)
 			return true
 		}
 
-		// 同轮并发起飞时优先启动直连与低延迟出口，使有限轮模式批组预检天然由最快健康路承担而非随机抽签。
-		launchOrder := slices.Clone(targets)
-		slices.SortStableFunc(launchOrder, func(a, b DispatchTarget) int {
-			aDirect := a.Candidate == nil || a.Candidate.IsDirect
-			bDirect := b.Candidate == nil || b.Candidate.IsDirect
-			if aDirect != bDirect {
-				if aDirect {
-					return -1
+		launchOrderedTargets := func(waveTargets []DispatchTarget, waveAttempt int) {
+			waveByAcc := make(map[string]int, len(waveTargets))
+			for _, tg := range waveTargets {
+				waveByAcc[tg.Account.id]++
+			}
+			for _, tg := range waveTargets {
+				accWaveConcurrent[tg.Account.id] = tg.Account.nativeCLI && waveByAcc[tg.Account.id] > 1 && !req.ZeroCUT4
+			}
+			// 同轮并发起飞时优先启动直连与低延迟出口，使有限轮模式批组预检天然由最快健康路承担而非随机抽签。
+			launchOrder := slices.Clone(waveTargets)
+			slices.SortStableFunc(launchOrder, func(a, b DispatchTarget) int {
+				aDirect := a.Candidate == nil || a.Candidate.IsDirect
+				bDirect := b.Candidate == nil || b.Candidate.IsDirect
+				if aDirect != bDirect {
+					if aDirect {
+						return -1
+					}
+					return 1
 				}
-				return 1
-			}
-			la, lb := 1<<30, 1<<30
-			if a.Candidate != nil && a.Candidate.LatencyMs > 0 {
-				la = a.Candidate.LatencyMs
-			}
-			if b.Candidate != nil && b.Candidate.LatencyMs > 0 {
-				lb = b.Candidate.LatencyMs
-			}
-			if la != lb {
-				if la < lb {
-					return -1
+				la, lb := 1<<30, 1<<30
+				if a.Candidate != nil && a.Candidate.LatencyMs > 0 {
+					la = a.Candidate.LatencyMs
 				}
-				return 1
+				if b.Candidate != nil && b.Candidate.LatencyMs > 0 {
+					lb = b.Candidate.LatencyMs
+				}
+				if la != lb {
+					if la < lb {
+						return -1
+					}
+					return 1
+				}
+				return 0
+			})
+			for _, tg := range launchOrder {
+				launchTarget(tg, waveAttempt, accWaveConcurrent[tg.Account.id])
 			}
-			return 0
-		})
-		for _, tg := range launchOrder {
-			launchTarget(tg)
 		}
+		launchOrderedTargets(targets, attempt)
 
 		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否均已确认无卡
 		type allocationKey struct{ accountID, endpoint string }
 		acknowledged := make(map[allocationKey]bool)
 
-		for remaining > 0 || pendingReleases > 0 {
-			out := <-outcomeCh
-			if out.released != nil {
-				pendingReleases--
-				reportRelease(*out.released)
-				continue
+		staggerDraining := stagger == nil
+		var waveTimer *time.Timer
+		var waveTimerC <-chan time.Time
+		stopWaveTimer := func() {
+			if waveTimer != nil {
+				waveTimer.Stop()
+				waveTimer = nil
 			}
-			if out.entered || out.invoked {
-				if out.entered {
-					inFlight++
-					peak = max(peak, inFlight)
-				} else {
-					inFlight--
+			waveTimerC = nil
+		}
+		armWaveTimer := func(d time.Duration) {
+			if d < 0 {
+				d = 0
+			}
+			if waveTimer != nil {
+				waveTimer.Stop()
+			}
+			waveTimer = time.NewTimer(d)
+			waveTimerC = waveTimer.C
+		}
+		defer stopWaveTimer()
+
+		canStaggerDispatch := func(accID string) bool {
+			if roundBlockedAccounts[accID] {
+				return false
+			}
+			if _, peerRechecking := roundRecheckBlocked.Load(accID); peerRechecking {
+				return false
+			}
+			if webRound != nil && webRound.Blocked(accID) {
+				return false
+			}
+			if continuous != nil && continuous.blocked(accID) {
+				return false
+			}
+			return true
+		}
+		planWaveTargets := func(waveAccounts []candidateAccount, waveAttempt int, now time.Time) []DispatchTarget {
+			var planned []DispatchTarget
+			if multiRegionActive {
+				planned, regionCursor = planRegionDispatchWithBreakerForRound(waveAccounts, slots, concurrency, regionCursor, breaker, waveAttempt, now)
+			}
+			if len(planned) == 0 && !includeDirect {
+				return nil
+			}
+			if len(planned) == 0 && includeDirect && continuous != nil && breaker.isTripped(hardwareDirect, now) {
+				return nil
+			}
+			if len(planned) == 0 {
+				for _, acc := range waveAccounts {
+					planned = append(planned, DispatchTarget{Account: acc})
 				}
-				emit("concurrency", "", "", "", "", attempt)
-				if out.entered {
+			}
+			return planned
+		}
+		onStaggerAccountIdle := func(accID string) {
+			if stagger == nil || accID == "" {
+				return
+			}
+			if noCap, seen := roundNoCapacity[accID]; seen {
+				if acc, ok := stagger.accountByID(accID); ok {
+					capacity.update([]candidateAccount{acc}, map[string]bool{accID: noCap}, func(account candidateAccount, rounds int) {
+						emit("no_capacity_hint", fmt.Sprintf(
+							"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
+								"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
+								"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
+							account.alias, rounds, account.gpuPriority[0]), account.id, "", "", attempt)
+					})
+				}
+				delete(roundNoCapacity, accID)
+			}
+			if roundWon.Load() || roundCancelled {
+				return
+			}
+			cleanWeb := webRound.finishAccount(accID, continuous)
+			if !cleanWeb || !canStaggerDispatch(accID) {
+				continuous.startReviews()
+				return
+			}
+			preparations.Delete(accID)
+			delete(prepareHandled, accID)
+			prefix := accID + "|"
+			for k := range usedBySlotAcc {
+				if strings.HasPrefix(k, prefix) {
+					delete(usedBySlotAcc, k)
+				}
+			}
+		}
+		stepStaggerWave := func() {
+			if stagger == nil || staggerDraining {
+				return
+			}
+			now := s.nowUTC()
+			if roundWon.Load() || roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil || s.IsShuttingDown() || !now.Before(stagger.deadline()) {
+				staggerDraining = true
+				stopWaveTimer()
+				return
+			}
+			for {
+				dec := stagger.nextWave(now, canStaggerDispatch)
+				if dec.noUsable {
+					staggerDraining = true
+					stopWaveTimer()
+					return
+				}
+				if len(dec.picked) > 0 {
+					attempt++
+					waveAttempt := attempt
+					waveTargets := planWaveTargets(dec.picked, waveAttempt, now)
+					if len(waveTargets) == 0 {
+						attempt--
+						staggerDraining = true
+						stopWaveTimer()
+						return
+					}
+					emit("probe", fmt.Sprintf("第 %d 轮（错峰第 %d/%d 波，波距约 %s）：派发 %d 路申请（%s）",
+						waveAttempt, dec.waveSlot, dec.totalWaves, formatWaveStepCN(dec.step), len(waveTargets), formatRouteSummary(waveTargets)),
+						"", "", "", waveAttempt)
+					launchOrderedTargets(waveTargets, waveAttempt)
+					now = s.nowUTC()
+					if !now.Before(stagger.deadline()) {
+						staggerDraining = true
+						stopWaveTimer()
+						return
+					}
 					continue
 				}
-			}
-			if out.step != nil && out.step.LateRelease != nil {
-				// 申请前快照已核实并释放同一任务较早轮次的迟到卡，不再二次请求停机。
-				card := out.step.LateRelease
-				localErr := s.reconcileReleasedPeer(taskCtx, taskStarted, card)
-				// 仅在本地复核使用端点，不向事件流暴露真实标识。
-				reportRelease(releaseOutcome{card: &AllocateResult{AccountID: card.AccountID, AllocatedRegion: card.AllocatedRegion}, kind: "duplicate_released", reason: "已核实并释放前次超时后迟到的多余显卡", verified: true, localErr: localErr})
-				continue
-			}
-			if out.step != nil {
-				if c := out.target.Candidate; out.step.SlowRoute && c != nil && !c.IsDirect {
-					breaker.advanceCandidate(c.NodeID, out.target.Slot, attempt)
+				if dec.wait > 0 {
+					remToDeadline := stagger.deadline().Sub(now)
+					if remToDeadline <= 0 {
+						staggerDraining = true
+						stopWaveTimer()
+						return
+					}
+					armWaveTimer(min(dec.wait, remToDeadline))
+					return
 				}
-				logAllocationAttempt(emit, out.target, attempt, *out.step)
-				continue
+				stopWaveTimer()
+				if remaining == 0 && pendingReleases == 0 {
+					staggerDraining = true
+				}
+				return
 			}
-			remaining--
+		}
 
+		processTargetOutcome := func(out probeOutcome, outAttempt int) {
 			regionLabel := ""
 			if out.target.Slot != nil {
 				regionLabel = out.target.Slot.DisplayLabel()
@@ -1562,15 +1746,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					failures, first := continuous.deferInventory(id, issue)
 					if first {
 						reason := fmt.Sprintf("账号「%s」%s", out.target.Account.alias, failures.message())
-						emit("round_waiting", fmt.Sprintf("%s，%d 秒后复查。", reason, int(failures.delay().Seconds())), id, "", regionLabel, attempt)
+						emit("round_waiting", fmt.Sprintf("%s，%d 秒后复查。", reason, int(failures.delay().Seconds())), id, "", regionLabel, outAttempt)
 						notifyInventory(id, out.target.Account.alias, failures)
 					}
-					continue
+					return
 				}
 				// 只有本轮 prepare 预检真正成功读通清单与用量（且非申请前预检失败、非同伴未拨号跳过、非核清取消），
 				// 才允许清除此前的库存/用量隔离并广播恢复事件。
 				if !out.prepareStageErr && !errors.Is(out.err, context.Canceled) && !errors.Is(out.err, colab.ErrAllocationPreflight) && !isPeerPreflightSkipped(out.err) && !isVerifiedNoExtra(out.err) && continuous.clearInventory(id) {
-					emit("account_resumed", "已恢复读取账号清单与用量。", id, "", regionLabel, attempt)
+					emit("account_resumed", "已恢复读取账号清单与用量。", id, "", regionLabel, outAttempt)
 				}
 			}
 			if out.err != nil {
@@ -1579,15 +1763,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					// 不累加限流统计、不熔断也不标代理健康，保障首路故障后的同国备胎热切；
 					// 若尝试观测器已通过 OnAttempt 输出 skipped 明细，则不再重复补发第二条 gpu_skipped。
 					if !out.reportedAttempts {
-						emit("gpu_skipped", "同批首个出口预检未通过，本出口未拨号跳过。", out.target.Account.id, "", regionLabel, attempt)
+						emit("gpu_skipped", "同批首个出口预检未通过，本出口未拨号跳过。", out.target.Account.id, "", regionLabel, outAttempt)
 					}
-					continue
+					return
 				}
 				if out.prepareStageErr && !errors.Is(out.err, context.Canceled) {
 					// 同一账号多路并发共享一次 continuous.prepare 或空置预检失败，每账号每轮只处理一次，
 					// 防止 cooldownSkips/unconfirmed/告警按并发路数虚增 N 倍，且严禁洗白未拨号的代理节点。
 					if prepareHandled[out.target.Account.id] {
-						continue
+						return
 					}
 					prepareHandled[out.target.Account.id] = true
 				}
@@ -1599,27 +1783,27 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					roundBlockedAccounts[id] = true
 					continuous.cooldown(id, 30*time.Minute)
 					reason := fmt.Sprintf("账号「%s」%s，已暂停该账号申请，请使用旧账号在 Colab 管理会话核对。", out.target.Account.alias, changedOwner)
-					emit("account_isolated", reason, id, "", regionLabel, attempt)
+					emit("account_isolated", reason, id, "", regionLabel, outAttempt)
 					if continuous.dueAlert("vacancy-owner:" + id) {
-						emit("review_alert", reason, id, "", regionLabel, attempt)
+						emit("review_alert", reason, id, "", regionLabel, outAttempt)
 					}
-					continue
+					return
 				}
 				if continuous != nil && errors.Is(out.err, errVacancyOccupied) {
 					id := out.target.Account.id
 					roundBlockedAccounts[id] = true
 					delay := continuous.nextVacancyBackoff(id)
 					continuous.cooldown(id, delay)
-					emit("round_waiting", fmt.Sprintf("账号「%s」%s，%d 秒后复查。", out.target.Account.alias, errVacancyOccupied.Error(), int(delay.Seconds())), id, "", regionLabel, attempt)
-					continue
+					emit("round_waiting", fmt.Sprintf("账号「%s」%s，%d 秒后复查。", out.target.Account.alias, errVacancyOccupied.Error(), int(delay.Seconds())), id, "", regionLabel, outAttempt)
+					return
 				}
 				if continuous != nil && errors.Is(out.err, ErrAccountRechecking) {
-					emitFinal("gpu_skipped", "同账号本轮有创建回执不完整，等待核对，本次申请未发出。", out.target.Account.id, "", regionLabel, attempt)
-					continue
+					emitFinal("gpu_skipped", "同账号本轮有创建回执不完整，等待核对，本次申请未发出。", out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				if continuous != nil && errors.Is(out.err, colab.ErrAllocationSuspended) {
-					emitFinal("gpu_skipped", "任务挂起中，本次申请未发出。", out.target.Account.id, "", regionLabel, attempt)
-					continue
+					emitFinal("gpu_skipped", "任务挂起中，本次申请未发出。", out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				if continuous != nil && errors.Is(out.err, colab.ErrAllocationPreflight) {
 					id := out.target.Account.id
@@ -1627,17 +1811,17 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					if !continuous.blocked(id) {
 						continuous.cooldown(id, 30*time.Second)
 						reason := fmt.Sprintf("账号「%s」暂时无法确认派发前的清单或用量，本次未申请，30 秒后重新核对。", out.target.Account.alias)
-						emit("round_waiting", reason, id, "", regionLabel, attempt)
+						emit("round_waiting", reason, id, "", regionLabel, outAttempt)
 						if continuous.dueAlert("preflight:" + id) {
-							emit("racer_wait_alert", reason, id, "", regionLabel, attempt)
+							emit("racer_wait_alert", reason, id, "", regionLabel, outAttempt)
 						}
 					}
-					continue
+					return
 				}
 				if continuous != nil && errors.Is(out.err, colab.ErrAllocationClaimBusy) {
 					continuous.cooldown(out.target.Account.id, continuous.pause("db"))
-					emit("round_waiting", "等待数据库恢复，创建许可尚未保存，本次未申请。", out.target.Account.id, "", regionLabel, attempt)
-					continue
+					emit("round_waiting", "等待数据库恢复，创建许可尚未保存，本次未申请。", out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				if errors.Is(out.err, colab.ErrCLIProxyIdle) {
 					if continuous != nil {
@@ -1646,7 +1830,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						// 断流的代理出口立即进入时间 + 轮数双门槛熔断冷却并驱逐坏拨号器，后续轮次真实跳过坏节点。
 						skipRounds := 0
 						if c := out.target.Candidate; c != nil && !c.IsDirect && !roundCancelled && roundCtx.Err() == nil && taskCtx.Err() == nil {
-							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, attempt, out.dialerGen, s.nowUTC())
+							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, outAttempt, out.dialerGen, s.nowUTC())
 							skipRounds = breaker.skipRoundsFor(c.NodeID)
 							if newlyTripped || out.dialerGen > 0 {
 								dPool.evict(c.NodeID, out.dialerGen)
@@ -1659,29 +1843,29 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							if c := out.target.Candidate; c != nil && !c.IsDirect {
 								if skipRounds > 0 {
 									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却（至少跳过 %d 轮），账号不冻结继续探测。",
-										regionLabel, c.NodeName, skipRounds), id, "", regionLabel, attempt)
+										regionLabel, c.NodeName, skipRounds), id, "", regionLabel, outAttempt)
 								} else {
 									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却，账号不冻结继续探测。",
-										regionLabel, c.NodeName), id, "", regionLabel, attempt)
+										regionLabel, c.NodeName), id, "", regionLabel, outAttempt)
 								}
 							} else {
 								emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，账号不冻结继续下轮。", out.target.Account.alias),
-									id, "", regionLabel, attempt)
+									id, "", regionLabel, outAttempt)
 							}
-							continue
+							return
 						}
 						continuous.isolate(id, time.Time{})
 						emit("account_isolated", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，后台再复查一轮后自动恢复。", out.target.Account.alias),
-							id, "", regionLabel, attempt)
-						continue
+							id, "", regionLabel, outAttempt)
+						return
 					}
 					// 有限轮数模式下代理断流且已三次核清无新增：按坏代理熔断驱逐并尝试热切同国备胎，不误报「探测被提前中断」。
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
-						continue
+						return
 					}
 					if c := out.target.Candidate; c != nil && !c.IsDirect {
 						now := s.nowUTC()
-						_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, attempt, out.dialerGen, now)
+						_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, outAttempt, out.dialerGen, now)
 						if newlyTripped || out.dialerGen > 0 {
 							dPool.evict(c.NodeID, out.dialerGen)
 						}
@@ -1689,27 +1873,27 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
 							if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
 								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-								if launchTarget(nextTarget) {
+								if launchTarget(nextTarget, outAttempt, accWaveConcurrent[out.target.Account.id]) {
 									emit("region_failover",
 										fmt.Sprintf("区域 %s 代理「%s」断流且已核清无新增，已熔断并立即热切同国备胎「%s」",
 											regionLabel, c.NodeName, backup.NodeName),
-										out.target.Account.id, "", regionLabel, attempt)
+										out.target.Account.id, "", regionLabel, outAttempt)
 								}
-								continue
+								return
 							}
 						}
 						emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已核清无新增，已熔断冷却",
 							regionLabel, c.NodeName),
-							out.target.Account.id, "", regionLabel, attempt)
-						continue
+							out.target.Account.id, "", regionLabel, outAttempt)
+						return
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费", out.target.Account.alias),
-						out.target.Account.id, "", regionLabel, attempt)
-					continue
+						out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				if isVerifiedNoExtra(out.err) {
 					// 他路胜出取消且已三次核清无新增实例（跨组契约 P1-01）：不计入 interrupted，不误报待核对或探测中断。
-					continue
+					return
 				}
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
 					roundBlockedAccounts[out.target.Account.id] = true
@@ -1717,7 +1901,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					// 避免后续轮次其他健康账号继续踩中同一坏节点。
 					if isProxyFailedErr(out.err) {
 						if c := out.target.Candidate; c != nil && !c.IsDirect && !roundCancelled && roundCtx.Err() == nil && taskCtx.Err() == nil {
-							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, attempt, out.dialerGen, s.nowUTC())
+							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, outAttempt, out.dialerGen, s.nowUTC())
 							if newlyTripped || out.dialerGen > 0 {
 								dPool.evict(c.NodeID, out.dialerGen)
 							}
@@ -1726,14 +1910,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					// The provider may still be provisioning a billable runtime. Do not
 					// start another attempt until the original ID has been reconciled.
 					recordUnconfirmed(fmt.Sprintf("账号「%s」：%s", out.target.Account.alias, out.err), out.target.Account.id, "", regionLabel)
-					continue
+					return
 				}
-				if handleAccountGate(out.err, out.target, out.slowRoute, !out.prepareStageErr, out.dialerGen, regionLabel, roundBlockedAccounts) {
-					continue
+				if handleAccountGate(out.err, out.target, out.slowRoute, !out.prepareStageErr, out.dialerGen, regionLabel, roundBlockedAccounts, outAttempt) {
+					return
 				}
 				if continuous == nil && cleanupWarning != "" {
 					// 其余已发出的申请仍需收取结果，但本轮不可再派发替补。
-					continue
+					return
 				}
 				if errors.Is(out.err, context.Canceled) {
 					if out.invoked {
@@ -1743,44 +1927,44 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						interrupted[out.target.Account.id] = true
 					}
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
-						continue
+						return
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」探测被提前中断：%s",
 						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
-						out.target.Account.id, "", regionLabel, attempt)
-					continue
+						out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				// 上游等待超时不直接熔断，已标记慢出口的线路也不能清除之前的退避记录。
 				if errors.Is(out.err, colab.ErrCLIAllocationTimeout) {
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
-						continue
+						return
 					}
 					if !out.prepareStageErr && !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
-						breaker.recordHealthy(out.target.Candidate.NodeID, attempt, out.dialerGen, s.nowUTC())
+						breaker.recordHealthy(out.target.Candidate.NodeID, outAttempt, out.dialerGen, s.nowUTC())
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
 						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
-						out.target.Account.id, "", regionLabel, attempt)
-					continue
+						out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				if errors.Is(out.err, context.DeadlineExceeded) {
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
-						continue
+						return
 					}
 					// 仅当收到真实谷歌上游 HTTP 尝试回执（HTTPStatus>0 / no_capacity / allocated）且非拨号/预检阶段超时，
 					// 才说明代理通道健康、超时源自谷歌上游响应缓慢，绝不将 started/skipped 误判为代理正常。
 					if !out.prepareStageErr && !out.dialStageErr && out.upstreamReceipt {
 						if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
-							breaker.recordHealthy(out.target.Candidate.NodeID, attempt, out.dialerGen, s.nowUTC())
+							breaker.recordHealthy(out.target.Candidate.NodeID, outAttempt, out.dialerGen, s.nowUTC())
 						}
 						emit("probe_error", fmt.Sprintf("账号「%s」谷歌上游响应超时（代理通道正常）",
 							out.target.Account.alias),
-							out.target.Account.id, "", regionLabel, attempt)
-						continue
+							out.target.Account.id, "", regionLabel, outAttempt)
+						return
 					}
 					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 						now := s.nowUTC()
-						_, newlyTripped := breaker.trip(out.target.Candidate.NodeID, out.target.Slot, attempt, out.dialerGen, now)
+						_, newlyTripped := breaker.trip(out.target.Candidate.NodeID, out.target.Slot, outAttempt, out.dialerGen, now)
 						if newlyTripped || out.dialerGen > 0 {
 							dPool.evict(out.target.Candidate.NodeID, out.dialerGen)
 						}
@@ -1788,32 +1972,32 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
 							if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
 								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-								if launchTarget(nextTarget) {
+								if launchTarget(nextTarget, outAttempt, accWaveConcurrent[out.target.Account.id]) {
 									emit("region_failover",
 										fmt.Sprintf("区域 %s 代理「%s」请求超时，已熔断并立即热切同国备胎「%s」",
 											regionLabel, out.target.Candidate.NodeName, backup.NodeName),
-										out.target.Account.id, "", regionLabel, attempt)
+										out.target.Account.id, "", regionLabel, outAttempt)
 								}
-								continue
+								return
 							}
 						}
 						emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」探测超时已熔断冷却",
 							regionLabel, out.target.Candidate.NodeName),
-							out.target.Account.id, "", regionLabel, attempt)
-						continue
+							out.target.Account.id, "", regionLabel, outAttempt)
+						return
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」单路探测超时",
 						out.target.Account.alias),
-						out.target.Account.id, "", regionLabel, attempt)
-					continue
+						out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				var proxyErr *ProxyRouteError
 				if errors.As(out.err, &proxyErr) && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
-						continue
+						return
 					}
 					now := s.nowUTC()
-					_, newlyTripped := breaker.trip(out.target.Candidate.NodeID, out.target.Slot, attempt, out.dialerGen, now)
+					_, newlyTripped := breaker.trip(out.target.Candidate.NodeID, out.target.Slot, outAttempt, out.dialerGen, now)
 					if newlyTripped || out.dialerGen > 0 {
 						dPool.evict(out.target.Candidate.NodeID, out.dialerGen)
 					}
@@ -1821,13 +2005,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
 						if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
 							nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-							if launchTarget(nextTarget) {
+							if launchTarget(nextTarget, outAttempt, accWaveConcurrent[out.target.Account.id]) {
 								emit("region_failover",
 									fmt.Sprintf("区域 %s 代理「%s」异常（%s），已熔断并立即热切同国备胎「%s」",
 										regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN("代理出口："+proxyErr.Error()), backup.NodeName),
-									out.target.Account.id, "", regionLabel, attempt)
+									out.target.Account.id, "", regionLabel, outAttempt)
 							}
-							continue
+							return
 						}
 					}
 					// 无备用节点时只记录本轮结果，该节点已进入冷却期并延迟驱逐坏拨号器。
@@ -1837,38 +2021,38 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 					emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」本轮连接失败（%s）：%s",
 						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN("代理出口："+proxyErr.Error())),
-						out.target.Account.id, "", regionLabel, attempt)
-					continue
+						out.target.Account.id, "", regionLabel, outAttempt)
+					return
 				}
 				if !out.prepareStageErr && !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect && isUpstreamBusinessResponseErr(out.err, !out.dialStageErr && out.upstreamReceipt) {
-					breaker.recordHealthy(out.target.Candidate.NodeID, attempt, out.dialerGen, s.nowUTC())
+					breaker.recordHealthy(out.target.Candidate.NodeID, outAttempt, out.dialerGen, s.nowUTC())
 				}
 				if !out.reportedAttempts || !isNoCapacityErr(out.err) {
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
 						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
-						out.target.Account.id, "", regionLabel, attempt)
+						out.target.Account.id, "", regionLabel, outAttempt)
 				}
-				continue
+				return
 			}
 
 			if out.res == nil {
-				continue
+				return
 			}
 			if !out.prepareStageErr && !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
-				breaker.recordHealthy(out.target.Candidate.NodeID, attempt, out.dialerGen, s.nowUTC())
+				breaker.recordHealthy(out.target.Candidate.NodeID, outAttempt, out.dialerGen, s.nowUTC())
 			}
 			// Only the account and endpoint acknowledged by this allocation can
 			// be claimed or released. Parallel probes can report the same handle.
 			key := allocationKey{out.res.AccountID, strings.TrimSpace(out.res.ColabEndpoint)}
 			if key.accountID != out.target.Account.id || key.endpoint == "" {
 				recordUnconfirmed("Google 返回的分配结果缺少可核对的账号或运行时标识。", out.target.Account.id, "", regionLabel)
-				continue
+				return
 			}
 			if out.res.CleanupWarning != "" {
 				recordUnconfirmed(out.res.CleanupWarning, key.accountID, "", regionLabel)
 			}
 			if acknowledged[key] {
-				continue
+				return
 			}
 			acknowledged[key] = true
 			if regionLabel != "" && out.res.AllocatedRegion == "" {
@@ -1876,17 +2060,17 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			if taskCtx.Err() != nil && (continuous == nil || out.rejection != "") {
 				reap(out.res, "cancelled_runtime_released", "已确认释放取消时刚创建的运行时。")
-				continue
+				return
 			}
 
 			// 首胜后的回执只按重复卡回收，不能让迟到卡的型号或显存验证结果改变本轮终态。
 			if roundCancelled {
 				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」迟到的多余显卡已自动释放并复核", out.target.Account.alias))
-				continue
+				return
 			}
 			if unconfirmed > 0 && roundCtx.Err() != nil && out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0 {
 				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」的迟到 A100 已自动释放并复核", out.target.Account.alias))
-				continue
+				return
 			}
 			if continuous != nil && !cannotIdentify(out.res) {
 				route := hardwareDirect
@@ -1912,7 +2096,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 				}
 				reap(out.res, "downgrade_rejected", fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason))
-				continue
+				return
 			}
 
 			winner = &winnerEntry{account: out.target.Account, res: out.res}
@@ -1931,7 +2115,104 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 
+		for remaining > 0 || pendingReleases > 0 || (stagger != nil && !staggerDraining) {
+			if stagger != nil && !staggerDraining {
+				stepStaggerWave()
+				if staggerDraining && remaining == 0 && pendingReleases == 0 {
+					break
+				}
+			}
+			var (
+				selWaveC  <-chan time.Time
+				selEventC <-chan reviewOutcome
+				selDoneC  <-chan struct{}
+			)
+			if stagger != nil && !staggerDraining {
+				selWaveC = waveTimerC
+				selEventC = continuous.events
+				selDoneC = taskCtx.Done()
+			}
+			var out probeOutcome
+			select {
+			case out = <-outcomeCh:
+			case <-selWaveC:
+				waveTimer = nil
+				waveTimerC = nil
+				continue
+			case ev := <-selEventC:
+				continuous.ready = append(continuous.ready, ev)
+				staggerDraining = true
+				stopWaveTimer()
+				continue
+			case <-selDoneC:
+				staggerDraining = true
+				stopWaveTimer()
+				continue
+			}
+
+			if out.released != nil {
+				pendingReleases--
+				reportRelease(*out.released)
+				if stagger != nil && out.released.card != nil && out.released.card.AccountID != "" {
+					if stagger.noteReleaseDone(out.released.card.AccountID, s.nowUTC(), !roundCancelled && !roundWon.Load()) {
+						onStaggerAccountIdle(out.released.card.AccountID)
+					}
+				}
+				continue
+			}
+			outAttempt := out.attempt
+			if outAttempt <= 0 {
+				outAttempt = attempt
+			}
+			if out.entered || out.invoked {
+				if out.entered {
+					inFlight++
+					peak = max(peak, inFlight)
+				} else {
+					inFlight--
+				}
+				emit("concurrency", "", "", "", "", outAttempt)
+				if out.entered {
+					continue
+				}
+			}
+			if out.step != nil && out.step.LateRelease != nil {
+				// 申请前快照已核实并释放同一任务较早轮次的迟到卡，不再二次请求停机。
+				card := out.step.LateRelease
+				localErr := s.reconcileReleasedPeer(taskCtx, taskStarted, card)
+				// 仅在本地复核使用端点，不向事件流暴露真实标识。
+				reportRelease(releaseOutcome{card: &AllocateResult{AccountID: card.AccountID, AllocatedRegion: card.AllocatedRegion}, kind: "duplicate_released", reason: "已核实并释放前次超时后迟到的多余显卡", verified: true, localErr: localErr})
+				continue
+			}
+			if out.step != nil {
+				if c := out.target.Candidate; out.step.SlowRoute && c != nil && !c.IsDirect {
+					breaker.advanceCandidate(c.NodeID, out.target.Slot, outAttempt)
+				}
+				logAllocationAttempt(emit, out.target, outAttempt, *out.step)
+				continue
+			}
+			remaining--
+			processTargetOutcome(out, outAttempt)
+			if roundCancelled || roundWon.Load() {
+				staggerDraining = true
+				stopWaveTimer()
+			}
+			if stagger != nil && out.target.Account.id != "" {
+				countEMA := !roundCancelled && !roundWon.Load() && !errors.Is(out.err, context.Canceled)
+				if stagger.noteTargetDone(out.target.Account.id, s.nowUTC(), countEMA) {
+					onStaggerAccountIdle(out.target.Account.id)
+				}
+			}
+		}
+
+		stopWaveTimer()
 		wg.Wait()
+		var staggerNextDelay *time.Duration
+		if stagger != nil {
+			staggerCursor, staggerEMA, staggerEMASamples = stagger.snapshotState()
+			d := stagger.remainingReadyDelay(s.nowUTC(), canStaggerDispatch)
+			staggerNextDelay = &d
+		}
 		if winner != nil && continuous != nil {
 			winner.delayedWeb = continuous.pendingWebReceipts(webRound, winner, interrupted)
 		}
@@ -1940,7 +2221,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		cancelPending = nil
 
 		if winner != nil && multiRegionActive {
-			logUnscheduledWinnerExits(emitFinal, attempt, eligible, slots, targets, cards, regionCodes)
+			logUnscheduledWinnerExits(emitFinal, attempt, eligible, slots, dispatchedTargets, cards, regionCodes)
 		}
 
 		capacity.update(eligible, roundNoCapacity, func(account candidateAccount, rounds int) {
@@ -1969,7 +2250,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		if untilSuccess || attempt < req.MaxAttempts {
 			if continuous != nil {
 				continuous.startReviews()
-				if !continuous.wait(continuous.limitDelay(interval)) {
+				waitDur := interval
+				if staggerNextDelay != nil {
+					waitDur = *staggerNextDelay
+				}
+				if waitDur > 0 && !continuous.wait(continuous.limitDelay(waitDur)) {
 					finalStatus = "cancelled"
 					break
 				}

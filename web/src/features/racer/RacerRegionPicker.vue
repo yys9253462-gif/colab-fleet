@@ -19,9 +19,12 @@ const props = withDefaults(
     regionCodes: string[];
     includeDirectRegion: boolean;
     regionProbeConcurrency?: number;
+    staggerAccounts?: boolean;
+    staggerEligibleCount?: number;
+    continuousMode?: boolean;
     autoKeepAlive: boolean;
   }>(),
-  { regionProbeConcurrency: 3, loading: false, loadError: false }
+  { regionProbeConcurrency: 3, staggerAccounts: true, staggerEligibleCount: 0, continuousMode: true, loading: false, loadError: false }
 );
 
 const emit = defineEmits<{
@@ -30,6 +33,7 @@ const emit = defineEmits<{
   (e: "select-recommended"): void;
   (e: "update:includeDirectRegion", val: boolean): void;
   (e: "update:regionProbeConcurrency", val: number): void;
+  (e: "update:staggerAccounts", val: boolean): void;
   (e: "update:autoKeepAlive", val: boolean): void;
   (e: "manage-proxies"): void;
   (e: "retry-proxies"): void;
@@ -70,6 +74,15 @@ const selfLoopSelectedLabels = computed(() =>
 const staleSelectedLabels = computed(() =>
   selectedRegionItems.value.filter((r) => r.has_stale_test).map((r) => r.region_label)
 );
+
+const staggerWaveHint = computed(() => {
+  const n = props.staggerEligibleCount ?? 0;
+  if (n <= 1) return 1;
+  if (n === 2) return 2;
+  if (n === 3) return 3;
+  if (n <= 8) return 4;
+  return 5;
+});
 </script>
 
 <template>
@@ -178,12 +191,23 @@ const staleSelectedLabels = computed(() =>
       </label>
       <span v-else class="direct-note"><Globe aria-hidden="true" />当前使用本机直连探测</span>
 
+      <label v-if="props.continuousMode" class="switch-label"
+        title="多账号持续抢卡时自动错峰分波滚动发车，消除谷歌约 30 秒长排队空窗">
+        <input :checked="props.staggerAccounts" type="checkbox" class="picker-switch"
+          @change="emit('update:staggerAccounts', ($event.target as HTMLInputElement).checked)" />
+        多账号错峰发车
+      </label>
+
       <label class="switch-label">
         <input :checked="props.autoKeepAlive" type="checkbox" class="picker-switch keep-alive"
           @change="emit('update:autoKeepAlive', ($event.target as HTMLInputElement).checked)" />
         胜出自动保活
       </label>
     </div>
+
+    <p v-if="props.continuousMode && props.staggerAccounts && (props.staggerEligibleCount ?? 0) >= 2" class="region-help">
+      已开启多账号错峰发车：当前 {{ props.staggerEligibleCount }} 个参与号将自动分为 {{ staggerWaveHint }} 波滚动探测，消除约 30 秒排队空窗；首张达标卡胜出后立即取消其余各波在途申请。
+    </p>
   </div>
 </template>
 

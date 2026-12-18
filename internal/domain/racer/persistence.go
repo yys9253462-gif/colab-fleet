@@ -375,7 +375,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	var (
 		t                                                 RacerTaskOut
 		accJSON, gpuJSON, regJSON, logsJSON, logsTailJSON string
-		probeConcurrency, includeDirectInt                int
+		probeConcurrency, includeDirectInt, staggerInt    int
 		winAcc, winNode, winGPU, finAt                    sql.NullString
 		winVRAM                                           sql.NullFloat64
 	)
@@ -386,11 +386,12 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		&winAcc, &winNode, &winGPU, &winVRAM,
 		&t.CancelledPeersCount, &t.ReleasedDuplicatesCount,
 		&t.DowngradeRejections, &t.CooldownSkips,
-		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &logsTailJSON, &t.Mode, &t.CreatedAt, &finAt, &t.PendingWinner,
+		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &logsTailJSON, &t.Mode, &t.CreatedAt, &finAt, &t.PendingWinner, &staggerInt,
 	)
 	if err != nil {
 		return RacerTaskOut{}, err
 	}
+	t.StaggerAccounts = staggerInt != 0
 	if probeConcurrency <= 0 {
 		probeConcurrency = 3
 	}

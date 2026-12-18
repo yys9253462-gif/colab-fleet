@@ -251,6 +251,7 @@ type StartRacerRequest struct {
 	RegionCodes            []string      `json:"region_codes,omitempty" doc:"勾选国家/地区代码列表（如 US/JP/SG）"`
 	RegionProbeConcurrency int           `json:"region_probe_concurrency,omitempty" minimum:"1" maximum:"6" doc:"单号每轮并发区域数（1~6，默认 3）"`
 	IncludeDirectRegion    *bool         `json:"include_direct_region,omitempty" doc:"并发槽位富余时是否补充本机直连（默认 true，绝不挤占已选国家）"`
+	StaggerAccounts        *bool         `json:"stagger_accounts,omitempty" doc:"多账号持续抢卡时自动错峰分波发车，消除谷歌长排队空窗（默认 false，网页端持续抢卡默认开启）"`
 	AutoKeepAlive          *bool         `json:"auto_keep_alive,omitempty" doc:"抢到卡后是否默认开启自动保活（默认 true）"`
 	KeepAliveIntervalSec   int           `json:"keep_alive_interval_seconds,omitempty" minimum:"60" maximum:"1800" doc:"自动保活周期秒数（默认 300）"`
 	AutoLockHolder         string        `json:"auto_lock_holder,omitempty" maxLength:"64" doc:"抢到卡后的默认归属锁标识"`
@@ -308,6 +309,7 @@ type RacerTaskOut struct {
 	RegionCodes             []string        `json:"region_codes" doc:"参与多区域竞速的国家代码列表"`
 	RegionProbeConcurrency  int             `json:"region_probe_concurrency,omitempty" doc:"单号每轮并发区域数（1~6）"`
 	IncludeDirectRegion     *bool           `json:"include_direct_region,omitempty" doc:"并发槽位富余时是否补充本机直连"`
+	StaggerAccounts         bool            `json:"stagger_accounts,omitempty" doc:"是否开启多账号错峰分波发车"`
 	WinnerAccountID         *string         `json:"winner_account_id,omitempty" doc:"胜出账号编号"`
 	WinnerNodeID            *string         `json:"winner_node_id,omitempty" doc:"胜出节点编号"`
 	WinnerGPUType           *string         `json:"winner_gpu_type,omitempty" doc:"胜出显卡型号"`

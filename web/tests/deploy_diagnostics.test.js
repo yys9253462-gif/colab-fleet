@@ -156,3 +156,54 @@ test("真实处理器方法缺失或架构不受支持保留原报错", () => {
     assert.equal(diagnosis.matchedLine, line);
   }
 });
+
+test("vLLM 正常启动 INFO 参数字典回显（含 tool_call_parser/reasoning_parser 与其他字段）绝不误判为解析器不兼容", () => {
+  const startupArgsLine =
+    "(APIServer pid=1599) INFO 12-18 05:10:15 [startup.py:96] non-default args: " +
+    "{'chat_template': '/root/.cache/colab-nexus/run/qwen4-tokenizer-0b86787a/chat_template.jinja', " +
+    "'enable_auto_tool_choice': True, 'reasoning_parser': 'qwen3', 'tool_call_parser': 'qwen3_coder', " +
+    "'trust_remote_code': True, 'other_option': 'ignore_invalid_token', 'note': 'unsupported_extra'}";
+  const healthyFollowUp = [
+    startupArgsLine,
+    "(APIServer pid=1599) INFO 12-18 05:10:27 [vllm.py:992] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1.",
+    "(APIServer pid=1599) INFO 12-18 05:10:27 [kernel.py:766] Final IR op priority after setting platform defaults"
+  ];
+  assert.equal(diagnoseDeploymentLogs(healthyFollowUp, "starting"), null);
+  assert.equal(diagnoseDeploymentLogs(healthyFollowUp, "failed").code, "generic_fail");
+  assert.equal(diagnoseDeploymentLogs(healthyFollowUp, "failed").matchedLine, "");
+  assert.equal(classifyLogLineTone(startupArgsLine), "text-slate-300");
+
+  // 即使去掉 INFO 前缀，跨字典逗号字段也不得把 tool_call_parser 误拼接到无关字段的 invalid/unsupported 上。
+  const bareDictLine = "{'tool_call_parser': 'qwen3_coder', 'other_option': 'invalid', 'chat_template': '/tmp/a.jinja', 'x': 'not supported'}";
+  assert.equal(diagnoseDeploymentLogs([bareDictLine], "starting"), null);
+  assert.equal(diagnoseDeploymentLogs([bareDictLine], "failed").code, "generic_fail");
+
+  // 平台脚本探测附加参数回显与正在存活进程的既往已自愈报错也不得染红当前启动进度。
+  assert.equal(
+    diagnoseDeploymentLogs([
+      "[解析器探测] 最终生效附加参数：--enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3"
+    ], "starting"),
+    null
+  );
+  assert.equal(
+    diagnoseDeploymentLogs([
+      "ValueError: Tool call parser 'old_bad' is not registered",
+      "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，正在启动 vLLM 服务...",
+      "(APIServer pid=1599) INFO 12-18 05:10:27 [vllm.py:992] Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1."
+    ], "starting"),
+    null
+  );
+
+  // 真实解析器/模板报错仍必须精准命中。
+  for (const [line, code] of [
+    ["api_server.py: error: argument --tool-call-parser: invalid choice: 'bad_parser' (choose from 'hermes')", "tool_parser"],
+    ["api_server.py: error: unrecognized arguments: --enable-auto-tool-choice --tool-call-parser hermes", "tool_parser"],
+    ["ValueError: Tool call parser 'foo' is not registered", "tool_parser"],
+    ["ValueError: Invalid reasoning parser: 'bar'", "tool_parser"],
+    ["Failed to parse chat template: unexpected token", "chat_template"]
+  ]) {
+    const d = diagnoseDeploymentLogs([line], "failed");
+    assert.equal(d.code, code, line);
+    assert.equal(d.matchedLine, line, line);
+  }
+});

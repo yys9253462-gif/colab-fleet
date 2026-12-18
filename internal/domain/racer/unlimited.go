@@ -90,6 +90,7 @@ type continuousRun struct {
 	owned           *pendingWinner
 	vaultBlocked    bool
 	poolRejects     int
+	staggerAccounts bool
 	vacancyBackoff  map[string]time.Duration
 	permissionDue   map[string]time.Time
 	permissionReady chan struct{}
@@ -165,11 +166,12 @@ func (c *continuousRun) record(id string) *reviewRecord {
 }
 
 type reviewCheckpoint struct {
-	Owned        *pendingWinner `json:",omitempty"`
-	Accounts     map[string]*reviewRecord
-	Alerts       map[string]time.Time
-	VaultBlocked bool `json:",omitempty"`
-	PoolRejects  int  `json:",omitempty"`
+	Owned           *pendingWinner `json:",omitempty"`
+	Accounts        map[string]*reviewRecord
+	Alerts          map[string]time.Time
+	VaultBlocked    bool `json:",omitempty"`
+	PoolRejects     int  `json:",omitempty"`
+	StaggerAccounts bool `json:",omitempty"`
 }
 
 func (c *continuousRun) isVaultBlocked() bool {
@@ -225,11 +227,12 @@ func (c *continuousRun) writeCheckpoint(ctx context.Context, beforeCreate bool) 
 		ctx = context.WithoutCancel(ctx)
 	}
 	raw, err := json.Marshal(reviewCheckpoint{
-		Owned:        c.owned,
-		Accounts:     c.records,
-		Alerts:       c.alerts,
-		VaultBlocked: c.vaultBlocked,
-		PoolRejects:  c.poolRejects,
+		Owned:           c.owned,
+		Accounts:        c.records,
+		Alerts:          c.alerts,
+		VaultBlocked:    c.vaultBlocked,
+		PoolRejects:     c.poolRejects,
+		StaggerAccounts: c.staggerAccounts,
 	})
 	if err != nil {
 		return err
@@ -284,6 +287,7 @@ func (c *continuousRun) restore(req StartRacerRequest) error {
 		c.owned = restored.Owned
 		c.vaultBlocked = restored.VaultBlocked
 		c.poolRejects = restored.PoolRejects
+		c.staggerAccounts = c.staggerAccounts || restored.StaggerAccounts
 		if restored.Accounts != nil {
 			c.records = restored.Accounts
 		}

@@ -79,7 +79,7 @@ func (c *continuousRun) afterWinnerCommit(delayedWeb map[string]bool) string {
 			records[id] = &item
 		}
 	}
-	raw, _ := json.Marshal(reviewCheckpoint{Accounts: records, Alerts: c.alerts})
+	raw, _ := json.Marshal(reviewCheckpoint{Accounts: records, Alerts: c.alerts, StaggerAccounts: c.staggerAccounts})
 	return string(raw)
 }
 

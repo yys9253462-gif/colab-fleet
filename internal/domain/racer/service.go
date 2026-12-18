@@ -143,6 +143,8 @@ type Service struct {
 	encryptTokenFn func(string) (string, error)
 	// startupRecheckBudget 允许单元测试覆盖单机启动期重启补查总超时预算（默认 15 秒）。
 	startupRecheckBudget time.Duration
+	// staggerPipelineWindow 允许单元测试覆盖错峰流水线每段排空刷新窗口时长。
+	staggerPipelineWindow time.Duration
 
 	// tasksWG 跟踪后台执行中的抢卡协程，停机时等待其释放运行时并落库终态后再关闭存储与隧道。
 	tasksWG sync.WaitGroup

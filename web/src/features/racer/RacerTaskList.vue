@@ -238,6 +238,7 @@ function taskRounds(task: RacerTaskOut): number {
           <StatusBadge :label="taskStatusMeta(task).label" :tone="taskStatusMeta(task).tone"
             :pulse="taskStatusMeta(task).pulse" dot size="sm" />
           <span v-if="task.progress?.resumed" class="replaying">已自动续跑</span>
+          <span v-if="task.stagger_accounts" class="replaying" title="该任务已开启多账号错峰分波发车">多号错峰</span>
           <span v-if="selectedTaskId === task.id" class="replaying">
             <Eye aria-hidden="true" /> 日志回看中
           </span>
