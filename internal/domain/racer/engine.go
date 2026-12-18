@@ -148,6 +148,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		cooldownSkips      int
 		breaker            = newProxyCircuitBreaker()
 		regionCursor       = 0
+		accRegionRotation  = make(map[string]int)
 		staggerCursor      = 0
 		staggerEMA         time.Duration
 		staggerEMASamples  = 0
@@ -436,7 +437,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		if !done.verified {
 			detail := fmt.Sprintf("Google 尚未确认释放运行时 %s。", card.ColabEndpoint)
 			if done.releaseErr != nil {
-				detail = fmt.Sprintf("Google 尚未确认释放运行时 %s（原因：%s）。", card.ColabEndpoint, FormatProbeErrorCN(done.releaseErr.Error()))
+				detail = fmt.Sprintf("Google 尚未确认释放运行时 %s（原因：%s）。", card.ColabEndpoint, formatProbeError(done.releaseErr))
 			}
 			if done.postWinner {
 				// 胜出后延迟补查阶段任务已进入 succeeded，跳过写回 review_json，直接落盘告警。
@@ -1070,7 +1071,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if taskCtx.Err() != nil {
 				finalStatus = "cancelled"
 			} else {
-				failureReason = "加载候选算力账号异常：" + FormatProbeErrorCN(loadErr.Error())
+				failureReason = "加载候选算力账号异常：" + formatProbeError(loadErr)
 			}
 			break
 		}
@@ -1538,32 +1539,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			for _, tg := range waveTargets {
 				accWaveConcurrent[tg.Account.id] = tg.Account.nativeCLI && waveByAcc[tg.Account.id] > 1 && !req.ZeroCUT4
 			}
-			// 同轮并发起飞时优先启动直连与低延迟出口，使有限轮模式批组预检天然由最快健康路承担而非随机抽签。
-			launchOrder := slices.Clone(waveTargets)
-			slices.SortStableFunc(launchOrder, func(a, b DispatchTarget) int {
-				aDirect := a.Candidate == nil || a.Candidate.IsDirect
-				bDirect := b.Candidate == nil || b.Candidate.IsDirect
-				if aDirect != bDirect {
-					if aDirect {
-						return -1
-					}
-					return 1
-				}
-				la, lb := 1<<30, 1<<30
-				if a.Candidate != nil && a.Candidate.LatencyMs > 0 {
-					la = a.Candidate.LatencyMs
-				}
-				if b.Candidate != nil && b.Candidate.LatencyMs > 0 {
-					lb = b.Candidate.LatencyMs
-				}
-				if la != lb {
-					if la < lb {
-						return -1
-					}
-					return 1
-				}
-				return 0
-			})
+			// 同轮并发起飞时第 1 轮优先启动直连与低延迟出口，后续轮次按账号轻量旋转多区域顺序，
+			// 使同号在异步限流配额下轮流覆盖各出口区域而不死磕首区域。
+			launchOrder := orderTargetsForLaunch(waveTargets, accRegionRotation)
 			for _, tg := range launchOrder {
 				launchTarget(tg, waveAttempt, accWaveConcurrent[tg.Account.id])
 			}
@@ -1931,8 +1909,25 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						return
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」探测被提前中断：%s",
-						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
+						out.target.Account.alias, formatProbeError(out.err)),
 						out.target.Account.id, "", regionLabel, outAttempt)
+					return
+				}
+				// 已收到真实谷歌云端操作业务回执（*colab.RuntimeOperationError）时，代理通道本身完整连通：
+				// 绝不因错误链或原文夹带 context deadline exceeded 而误判为代理拨号超时或熔断健康代理。
+				var opErr *colab.RuntimeOperationError
+				if errors.As(out.err, &opErr) {
+					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
+						return
+					}
+					if !out.prepareStageErr && !out.dialStageErr && !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+						breaker.recordHealthy(out.target.Candidate.NodeID, outAttempt, out.dialerGen, s.nowUTC())
+					}
+					if !out.reportedAttempts || !isNoCapacityErr(out.err) {
+						emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
+							out.target.Account.alias, formatProbeError(out.err)),
+							out.target.Account.id, "", regionLabel, outAttempt)
+					}
 					return
 				}
 				// 上游等待超时不直接熔断，已标记慢出口的线路也不能清除之前的退避记录。
@@ -1944,7 +1939,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						breaker.recordHealthy(out.target.Candidate.NodeID, outAttempt, out.dialerGen, s.nowUTC())
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
-						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
+						out.target.Account.alias, formatProbeError(out.err)),
 						out.target.Account.id, "", regionLabel, outAttempt)
 					return
 				}
@@ -2030,7 +2025,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if !out.reportedAttempts || !isNoCapacityErr(out.err) {
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
-						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
+						out.target.Account.alias, formatProbeError(out.err)),
 						out.target.Account.id, "", regionLabel, outAttempt)
 				}
 				return
@@ -2342,7 +2337,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if errors.Is(saveErr, context.Canceled) || saveCtx.Err() != nil {
 				finalStatus = "cancelled"
 			}
-			message := "显卡未入池，已释放云端运行时。" + FormatProbeErrorCN(saveErr.Error())
+			message := "显卡未入池，已释放云端运行时。" + formatProbeError(saveErr)
 			ok, localErr, relErr := releaseAllocated(winner.res, false)
 			reportRelease(releaseOutcome{card: winner.res, verified: ok, localErr: localErr, releaseErr: relErr})
 			if !ok {
@@ -2652,12 +2647,15 @@ func isUpstreamBusinessResponseErr(err error, hasAttemptReceipt bool) bool {
 	if err == nil {
 		return false
 	}
-	var proxyErr *ProxyRouteError
-	if errors.As(err, &proxyErr) || errors.Is(err, colab.ErrGeoRestricted) {
+	if errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) || isProxyFailedErr(err) || errors.Is(err, colab.ErrGeoRestricted) {
 		return false
 	}
 	var rlErr *RateLimitError
 	if errors.As(err, &rlErr) {
+		return true
+	}
+	var opErr *colab.RuntimeOperationError
+	if errors.As(err, &opErr) {
 		return true
 	}
 	if isNoCapacityErr(err) ||

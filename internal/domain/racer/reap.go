@@ -4,10 +4,14 @@ package racer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 // defaultEvictCloseTimeout 被驱逐的共享拨号器若仍有在途请求未返回，超过此兜底宽限后强制关闭底层连接，
@@ -506,11 +510,120 @@ func (s *Service) releaseWithGuard(parentCtx context.Context, req ReleaseRequest
 	return s.allocator.Release(relCtx, req)
 }
 
+// parseGoogleRPCOperationError 从已脱敏错误文本中识别谷歌后台异步创建操作错误（如「Colab 创建失败 (Google RPC 9): ...」），
+// 返回 RPC 状态码与冒号后原始说明，避免原文夹带 context deadline exceeded 时被误判为本地或出口代理超时。
+func parseGoogleRPCOperationError(text string) (int, string, bool) {
+	lower := strings.ToLower(text)
+	const marker = "colab 创建失败 (google rpc "
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return 0, "", false
+	}
+	rest := text[idx+len(marker):]
+	closeParen := strings.IndexByte(rest, ')')
+	if closeParen <= 0 {
+		return 0, "", false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(rest[:closeParen]))
+	if err != nil {
+		return 0, "", false
+	}
+	msg := strings.TrimSpace(rest[closeParen+1:])
+	msg = strings.TrimPrefix(msg, ":")
+	msg = strings.TrimPrefix(msg, "：")
+	return code, strings.TrimSpace(msg), true
+}
+
+// formatGoogleRPCOperationErrorCN 将谷歌云端异步创建操作返回的 RPC 状态码与说明转换为清晰简体中文语义，
+// 绝不因云端内部重试文案包含 context deadline exceeded 而误翻为本地或出口代理超时。
+func formatGoogleRPCOperationErrorCN(code int, msg string, isNoCapacity, isTooManyHint bool) string {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	isTooMany := isTooManyHint ||
+		strings.Contains(lower, "too many") ||
+		strings.Contains(lower, "maximum number of") ||
+		strings.Contains(lower, "maximum runtime") ||
+		strings.Contains(lower, "maximum assignment") ||
+		strings.Contains(lower, "active runtime") ||
+		strings.Contains(lower, "active assignment") ||
+		strings.Contains(lower, "assignment limit") ||
+		strings.Contains(lower, "runtime limit") ||
+		strings.Contains(lower, "concurrent runtime") ||
+		strings.Contains(lower, "max runtime") ||
+		strings.Contains(lower, "max assignment")
+	isNoCap := isNoCapacity || code == 8 || code == 14 ||
+		(!isTooMany && (strings.Contains(lower, "resource_exhausted") ||
+			strings.Contains(lower, "no_runtimes") ||
+			strings.Contains(lower, "no runtimes") ||
+			strings.Contains(lower, "no available") ||
+			strings.Contains(lower, "no capacity") ||
+			strings.Contains(lower, "out of capacity")))
+	switch {
+	case isNoCap:
+		if code > 0 {
+			return fmt.Sprintf("谷歌云端返回无库存（Google RPC %d）", code)
+		}
+		return "谷歌云端返回无库存"
+	case isTooMany:
+		if code > 0 {
+			return fmt.Sprintf("谷歌云端报告账号活跃实例数量已达上限（Google RPC %d）", code)
+		}
+		return "谷歌云端报告账号活跃实例数量已达上限"
+	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timed out"):
+		if code > 0 {
+			return fmt.Sprintf("谷歌云端创建操作超时未完成（Google RPC %d，代理通道正常）", code)
+		}
+		return "谷歌云端创建操作超时未完成（代理通道正常）"
+	default:
+		if code > 0 {
+			return fmt.Sprintf("谷歌云端创建操作失败（Google RPC %d）", code)
+		}
+		return "谷歌云端创建操作失败"
+	}
+}
+
+// formatProbeError 优先按结构化谷歌云端操作错误（*colab.RuntimeOperationError）生成准确中文提示，
+// 入口前置排除待核对哨兵与代理断流错误避免组合错误被覆写语义，其余错误回落到基于文本的 FormatProbeErrorCN 清洗。
+func formatProbeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+		return SanitizeErrorText(err.Error(), 220)
+	}
+	if isProxyFailedErr(err) {
+		var proxyErr *ProxyRouteError
+		if errors.As(err, &proxyErr) {
+			return FormatProbeErrorCN("代理出口：" + proxyErr.Error())
+		}
+		return FormatProbeErrorCN("代理出口：" + colab.ErrCLIProxyFailed.Error())
+	}
+	var opErr *colab.RuntimeOperationError
+	if errors.As(err, &opErr) {
+		if errors.Is(err, colab.ErrNoCapacity) && opErr.HasReason("NO_RUNTIMES") {
+			if opErr.Code > 0 {
+				return fmt.Sprintf("谷歌云端返回无库存（Google RPC %d / NO_RUNTIMES）", opErr.Code)
+			}
+			return "谷歌云端返回无库存（NO_RUNTIMES）"
+		}
+		if errors.Is(err, colab.ErrTooManyAssignments) {
+			if opErr.Code > 0 {
+				return fmt.Sprintf("谷歌云端报告账号活跃实例数量已达上限（Google RPC %d）", opErr.Code)
+			}
+			return "谷歌云端报告账号活跃实例数量已达上限"
+		}
+		return formatGoogleRPCOperationErrorCN(opErr.Code, opErr.Message, errors.Is(err, colab.ErrNoCapacity), false)
+	}
+	return FormatProbeErrorCN(err.Error())
+}
+
 // FormatProbeErrorCN 将谷歌机房 503/400/403/429 等冗长英文报错清洗为简洁清晰的简体中文提示，同时执行敏感信息脱敏。
 func FormatProbeErrorCN(raw string) string {
 	sanitized := SanitizeErrorText(raw, 220)
 	if strings.Contains(sanitized, "谷歌机房分配") && strings.Contains(sanitized, "等待超时") {
 		return sanitized
+	}
+	if code, msg, ok := parseGoogleRPCOperationError(sanitized); ok {
+		return formatGoogleRPCOperationErrorCN(code, msg, false, false)
 	}
 	lower := strings.ToLower(sanitized)
 	switch {

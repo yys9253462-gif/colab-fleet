@@ -29,6 +29,7 @@ type ReviewClaim struct {
 	ObservedAt time.Time // 本轮首次登记申请的时间，复核不能刷新这个时间戳。
 
 	Resolved     bool   // 已收到明确的未分配回执，可删除此线索。
+	ResetBinding bool   `json:"-"` // 异步通道降级回退同步前显式清空历史 Endpoint 与 Operation 绑定，不落盘
 	Kind         string // cli、legacy 或 public
 	Name         string // CLI 会话名
 	Endpoint     string // 已知实例 ID 或端点

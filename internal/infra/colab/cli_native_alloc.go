@@ -23,16 +23,220 @@ const (
 	// cliAsyncAllocEnv 允许通过环境变量一键关闭官方命令行异步公开接口抢卡通道，立即切回纯同步 /tun/m/assign。
 	// 默认开启（空串 / auto / on / true）；设为 off / 0 / false / no / disabled 时强制关闭。
 	cliAsyncAllocEnv = "COLAB_NEXUS_CLI_ASYNC_ALLOC"
+	// cliAsyncRateLimitFallbackReason 谷歌异步通道触发每分钟配额限流后独立退避并回退同步通道时的中文说明。
+	cliAsyncRateLimitFallbackReason = "谷歌异步通道触发每分钟配额限流，已退避 65 秒并自动切回同步通道"
 )
 
-// 异步公开接口长轮询与防双扣清理预算（生产默认覆盖 G4 35~75 秒冷启动，供单测覆写缩短）。
+// 异步公开接口长轮询、配额节流与防双扣清理预算（生产默认覆盖 G4 35~75 秒冷启动与 1/min 硬配额，供单测覆写缩短）。
 var (
 	cliAsyncMinWaitBudget        = 95 * time.Second
 	cliAsyncPostTimeout          = 45 * time.Second
 	cliAsyncOpPollTimeout        = 15 * time.Second
 	cliAsyncAbandonWaitBudget    = 90 * time.Second
 	cliAsyncAbandonDeleteTimeout = 15 * time.Second
+	cliAsyncCooldownInterval     = 62 * time.Second
+	cliAsyncRateLimitBackoff     = 65 * time.Second
+	cliAsyncMaxInFlight          = 1
+	cliAsyncQuotaNow             = time.Now
 )
+
+type cliAsyncQuotaState struct {
+	mu            sync.Mutex
+	inFlight      int
+	nextAllowedAt time.Time
+}
+
+// cliAsyncQuotaLimiter 按账号目录（filepath.Clean(home)）索引，保证同账号多区域并发及 directRunner() 克隆
+// 共享同一把异步创建配额锁，严格踩稳谷歌 1/min/{project}/{user} 官方硬限流。
+type cliAsyncQuotaLimiter struct {
+	byHome sync.Map // cleanHome -> *cliAsyncQuotaState
+}
+
+var defaultCLIAsyncQuotaLimiter cliAsyncQuotaLimiter
+
+type cliAsyncSlotLease struct {
+	state *cliAsyncQuotaState
+	once  sync.Once
+}
+
+func normalizeAsyncQuotaHome(home string) string {
+	clean := strings.TrimSpace(home)
+	if clean == "" {
+		return ""
+	}
+	return filepath.Clean(clean)
+}
+
+func (l *cliAsyncQuotaLimiter) stateFor(home string) *cliAsyncQuotaState {
+	key := normalizeAsyncQuotaHome(home)
+	if key == "" {
+		return nil
+	}
+	if v, ok := l.byHome.Load(key); ok {
+		return v.(*cliAsyncQuotaState)
+	}
+	st := &cliAsyncQuotaState{}
+	actual, _ := l.byHome.LoadOrStore(key, st)
+	return actual.(*cliAsyncQuotaState)
+}
+
+func (l *cliAsyncQuotaLimiter) tryAcquireAsyncSlot(home string, now time.Time) (*cliAsyncSlotLease, bool) {
+	st := l.stateFor(home)
+	if st == nil {
+		return &cliAsyncSlotLease{}, true
+	}
+	maxInFlight := cliAsyncMaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = 1
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.inFlight >= maxInFlight || now.Before(st.nextAllowedAt) {
+		return nil, false
+	}
+	st.inFlight++
+	return &cliAsyncSlotLease{state: st}, true
+}
+
+func (l *cliAsyncQuotaLimiter) canAttempt(home string, now time.Time) bool {
+	key := normalizeAsyncQuotaHome(home)
+	if key == "" {
+		return true
+	}
+	v, ok := l.byHome.Load(key)
+	if !ok {
+		return true
+	}
+	st := v.(*cliAsyncQuotaState)
+	maxInFlight := cliAsyncMaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = 1
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.inFlight < maxInFlight && !now.Before(st.nextAllowedAt)
+}
+
+func (l *cliAsyncQuotaLimiter) reset() {
+	l.byHome.Range(func(key, val any) bool {
+		if st, ok := val.(*cliAsyncQuotaState); ok {
+			st.mu.Lock()
+			st.inFlight = 0
+			st.nextAllowedAt = time.Time{}
+			st.mu.Unlock()
+		}
+		l.byHome.Delete(key)
+		return true
+	})
+}
+
+func (s *cliAsyncSlotLease) release() {
+	if s == nil || s.state == nil {
+		return
+	}
+	s.once.Do(func() {
+		s.state.mu.Lock()
+		if s.state.inFlight > 0 {
+			s.state.inFlight--
+		}
+		s.state.mu.Unlock()
+	})
+}
+
+func (s *cliAsyncSlotLease) markConsumed(postSentAt time.Time) {
+	if s == nil || s.state == nil {
+		return
+	}
+	interval := cliAsyncCooldownInterval
+	if interval <= 0 {
+		return
+	}
+	until := postSentAt.Add(interval)
+	s.state.mu.Lock()
+	if until.After(s.state.nextAllowedAt) {
+		s.state.nextAllowedAt = until
+	}
+	s.state.mu.Unlock()
+}
+
+func (s *cliAsyncSlotLease) markRateLimited(now time.Time) {
+	if s == nil || s.state == nil {
+		return
+	}
+	backoff := cliAsyncRateLimitBackoff
+	if backoff <= 0 {
+		backoff = 65 * time.Second
+	}
+	until := now.Add(backoff)
+	s.state.mu.Lock()
+	if until.After(s.state.nextAllowedAt) {
+		s.state.nextAllowedAt = until
+	}
+	s.state.mu.Unlock()
+}
+
+// isPublicAsyncRateLimitAPIError 判断公开异步创建 POST 返回的结构化 HTTP 错误是否属于每分钟配额限流，
+// 严格排除 HTTP 412（活跃实例数量满），避免把并发实例上限误判为瞬时频率限流。
+func isPublicAsyncRateLimitAPIError(apiErr *APIError) bool {
+	if apiErr == nil || apiErr.unstructuredBody {
+		return false
+	}
+	if apiErr.StatusCode == http.StatusPreconditionFailed || errors.Is(apiErr, ErrTooManyAssignments) {
+		return false
+	}
+	if apiErr.StatusCode == http.StatusTooManyRequests || errors.Is(apiErr, ErrRateLimit) {
+		return true
+	}
+	for _, reason := range apiErr.publicErrorReasons {
+		if reason == "RATE_LIMIT_EXCEEDED" {
+			return true
+		}
+	}
+	return false
+}
+
+// isPublicAsyncRateLimitOpError 判断后台操作错误封套是否明确表示谷歌每分钟创建请求限流，
+// 绝不将无库存（NO_RUNTIMES / 普通无卡）或活跃实例上限误判为限流。
+func isPublicAsyncRateLimitOpError(opErr *RuntimeOperationError) bool {
+	if opErr == nil || opErr.HasReason("NO_RUNTIMES") || errors.Is(opErr, ErrTooManyAssignments) {
+		return false
+	}
+	if opErr.HasReason("RATE_LIMIT_EXCEEDED") {
+		return true
+	}
+	if opErr.Code != 8 {
+		return false
+	}
+	lower := strings.ToLower(opErr.Message)
+	for _, needle := range []string{
+		"create_runtime_requests",
+		"rate_limit_exceeded",
+		"rate limit",
+		"quota exceeded for quota metric",
+		"requests per minute",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func fallbackSyncOnAsyncRateLimit(receipt *AllocationReceipt, lease *cliAsyncSlotLease) (bool, error) {
+	lease.markRateLimited(cliAsyncQuotaNow())
+	if receipt != nil {
+		receipt.Started = false
+		receipt.HTTPStatus = 0
+		receipt.HTTPComplete = false
+		receipt.AllocChannel = ""
+		receipt.AsyncRateLimited = true
+		receipt.AsyncFallbackReason = cliAsyncRateLimitFallbackReason
+	}
+	if err := receipt.record("", ""); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // CLIAsyncAllocDisabled 判断环境变量是否已显式关闭官方命令行异步公开接口抢卡通道。
 // 默认开启（空串 / auto / on / true）；设为 off / 0 / false / no / disabled 时强制关闭。
@@ -384,15 +588,21 @@ func (p *CLIProfile) nativeAssignSession(
 	}
 
 	if quotaProject := p.QuotaProject(); quotaProject != "" && !CLIAsyncAllocDisabled() {
-		sess, sentPost, fallback, asyncErr := p.nativeAssignSessionAsync(
-			ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout,
-		)
-		if !fallback {
-			return sess, sentPost, asyncErr
-		}
-		// 异步通道因配额项目 403/404 明确未建卡并已标记缓存失效：当场无缝降级走旧同步 /tun/m/assign，本轮绝不白白失败。
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
+		if lease, ok := defaultCLIAsyncQuotaLimiter.tryAcquireAsyncSlot(p.home, cliAsyncQuotaNow()); ok {
+			sess, sentPost, fallback, asyncErr := p.nativeAssignSessionAsync(
+				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease,
+			)
+			if !fallback {
+				return sess, sentPost, asyncErr
+			}
+			// 异步通道因配额项目 403/404 失效或 HTTP 429 限流退避明确未建卡：当场无缝降级走旧同步 /tun/m/assign，本轮绝不白白失败。
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		} else if receipt != nil {
+			// 同账号已有异步创建在途或处于 62 秒节流 / 65 秒 429 退避窗：零阻塞直接双轨分流走同步通道。
+			receipt.AllocChannel = AllocChannelSyncTunnel
+			receipt.AsyncThrottled = true
 		}
 	}
 
@@ -564,7 +774,9 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	quotaProject string,
 	token string,
 	reqTimeout time.Duration,
+	lease *cliAsyncSlotLease,
 ) (session *CLIListedSession, sentPost bool, fallback bool, err error) {
+	defer lease.release()
 	if err := ctx.Err(); err != nil {
 		return nil, false, false, err
 	}
@@ -616,15 +828,26 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	}
 
 	runtimeID := "nexus-" + uuid.NewString()
-	sendCreate := func(tok string) (publicOperation, bool, error) {
+	sendCreate := func(tok string) (publicOperation, bool, time.Time, error) {
 		var op publicOperation
 		var wireSent atomic.Bool
+		var wireAtMu sync.Mutex
+		var wireAt time.Time
+		markWireSent := func() {
+			wireSent.Store(true)
+			wireAtMu.Lock()
+			if wireAt.IsZero() {
+				wireAt = cliAsyncQuotaNow()
+			}
+			wireAtMu.Unlock()
+		}
+		attemptStart := cliAsyncQuotaNow()
 		query := url.Values{"runtimeId": {runtimeID}, "requestId": {uuid.NewString()}}
 		postCtx, cancelPost := allocationReceiptContext(ctx, postTimeout)
 		defer cancelPost()
 		tracedCtx := httptrace.WithClientTrace(postCtx, &httptrace.ClientTrace{
-			WroteHeaders: func() { wireSent.Store(true) },
-			WroteRequest: func(httptrace.WroteRequestInfo) { wireSent.Store(true) },
+			WroteHeaders: markWireSent,
+			WroteRequest: func(httptrace.WroteRequestInfo) { markWireSent() },
 		})
 		postErr := pubClient.publicRequestWithReceipt(
 			tracedCtx,
@@ -636,7 +859,14 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			&op,
 			receipt,
 		)
-		return op, wireSent.Load(), postErr
+		sent := wireSent.Load()
+		wireAtMu.Lock()
+		sentAt := wireAt
+		wireAtMu.Unlock()
+		if sent && sentAt.IsZero() {
+			sentAt = attemptStart
+		}
+		return op, sent, sentAt, postErr
 	}
 
 	if err := receipt.record(runtimeID, ""); err != nil {
@@ -646,7 +876,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		return nil, false, false, err
 	}
 
-	op, postWireSent, postErr := sendCreate(token)
+	op, postWireSent, postSentAt, postErr := sendCreate(token)
 	if postErr != nil && isNativeHTTP401(postErr) {
 		refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true)
 		if rErr != nil {
@@ -665,11 +895,12 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		if err := ctx.Err(); err != nil {
 			return nil, false, false, err
 		}
-		op, postWireSent, postErr = sendCreate(token)
+		op, postWireSent, postSentAt, postErr = sendCreate(token)
 	}
 
 	if postErr != nil {
 		if !postWireSent {
+			// 情况 A：0 字节建连前代理拨号失败，未消耗谷歌异步配额，不推进冷却窗。
 			if receipt != nil {
 				receipt.Started = false
 			}
@@ -681,7 +912,13 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 
 		var apiErr *APIError
 		if errors.As(postErr, &apiErr) && !apiErr.unstructuredBody && !errors.Is(postErr, ErrInvalidAllocationReply) {
-			// 配额项目级 403（含 SERVICE_DISABLED/CONSUMER_INVALID/BILLING_DISABLED）或 404（项目被删）：
+			// 情况 B：异步 POST 返回 HTTP 429 或谷歌速率限流错误（非 412 活跃实例满）：
+			// 仅让该号异步通道独立退避 65 秒并当场无缝降级走同步通道，绝不锁整号冷却 90 秒。
+			if isPublicAsyncRateLimitAPIError(apiErr) {
+				fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease)
+				return nil, false, fb, recErr
+			}
+			// 情况 D：配额项目级 403（含 SERVICE_DISABLED/CONSUMER_INVALID/BILLING_DISABLED）或 404（项目被删）：
 			// 立即失效配额项目缓存、清空异步线索并无缝降级回退旧同步接口，绝不白白失败本轮抢卡。
 			if isPublicQuotaProjectFallbackErr(apiErr) {
 				reason := fmt.Sprintf("配额项目 %s 调用异步公开接口返回 HTTP %d，已失效缓存并无缝回退同步通道", quotaProject, apiErr.StatusCode)
@@ -692,20 +929,23 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 					receipt.Started = false
 					receipt.HTTPStatus = 0
 					receipt.HTTPComplete = false
+					receipt.AllocChannel = ""
 				}
 				if err := receipt.record("", ""); err != nil {
 					return nil, false, false, err
 				}
 				return nil, false, true, nil
 			}
-			// 明确业务拒绝（400/401/412/429、结构化 503 无库存、地区受限、账号级账单风控）：云端确凿未建实例。
+			// 情况 C（明确业务拒绝 400/401/412、结构化 503 无库存、地区受限、账号级账单风控）：推进 62 秒冷却，云端确凿未建实例。
 			if (apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
 				(apiErr.publicUnavailable && errors.Is(postErr, ErrNoCapacity)) {
+				lease.markConsumed(postSentAt)
 				return nil, false, false, postErr
 			}
 		}
 
-		// POST 已发出字节但回执不明（超时/中途断流/非结构化响应）：尝试清理并保留待核对防双计费。
+		// 情况 C（POST 已发出字节但回执不明：超时/中途断流/非结构化响应）：按发出时刻推进 62 秒冷却并清理防双计费。
+		lease.markConsumed(postSentAt)
 		abandonCause := classifyNativeTransportErr(ctx, dialFn, postErr)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, abandonCause)
 		if cleaned {
@@ -717,14 +957,23 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	// 已收到 200 OK 操作封套：先检查是否同步返回明确错误或无效封套。
 	if op.Done && op.Error != nil {
 		if op.hasValidError() {
-			return nil, false, false, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
+			opErr := op.operationError()
+			if isPublicAsyncRateLimitOpError(opErr) {
+				fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease)
+				return nil, false, fb, recErr
+			}
+			lease.markConsumed(postSentAt)
+			return nil, false, false, opErr
 		}
+		lease.markConsumed(postSentAt)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, ErrInvalidAllocationReply)
 		if cleaned {
 			return nil, false, false, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
 		}
 		return nil, true, false, cleanupErr
 	}
+	// 情况 C：POST 已受理，立刻以发出时刻 postSentAt + 62s 推进冷却窗口，后续长轮询期间保持 inFlight 独占。
+	lease.markConsumed(postSentAt)
 	if !op.Done && !validPublicOperation(op.Name) {
 		invalidErr := errors.New("Colab 异步创建返回无效的后台操作标识")
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, invalidErr)
@@ -794,7 +1043,12 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			}
 			return nil, true, false, cleanupErr
 		}
-		return nil, false, false, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
+		opErr := op.operationError()
+		if isPublicAsyncRateLimitOpError(opErr) {
+			fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease)
+			return nil, false, fb, recErr
+		}
+		return nil, false, false, opErr
 	}
 
 	// 若操作落定瞬间外层任务恰好被首胜取消或停止，立即执行 DELETE + GET 404 防双开。

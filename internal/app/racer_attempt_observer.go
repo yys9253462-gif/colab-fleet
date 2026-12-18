@@ -63,6 +63,33 @@ func (a *cardAttempt) allocated(model, source string) {
 	a.report("allocated", detail, false)
 }
 
+// formatReceiptChannelPrefix 根据实际分配回执生成清晰的通道标识前缀，
+// 供成功与失败事件流统一展示异步通道、同步双轨或配额失效/限流退避回退语义。
+func formatReceiptChannelPrefix(receipt colab.AllocationReceipt, sessionChannel string) string {
+	if receipt.QuotaProjectStale {
+		return "异步通道配额失效已回退同步通道"
+	}
+	if receipt.AsyncRateLimited {
+		return "异步通道限流退避已切回同步通道"
+	}
+	if receipt.AsyncThrottled {
+		return "同步通道（异步节流双轨）"
+	}
+	if sessionChannel == colab.AllocChannelAsyncV1Beta || receipt.AllocChannel == colab.AllocChannelAsyncV1Beta {
+		return "异步通道"
+	}
+	if reason := strings.TrimSpace(receipt.AsyncFallbackReason); reason != "" {
+		if strings.Contains(reason, "同步通道") {
+			return reason
+		}
+		return reason + "（已切回同步通道）"
+	}
+	if sessionChannel == colab.AllocChannelSyncTunnel || receipt.AllocChannel == colab.AllocChannelSyncTunnel {
+		return "同步通道"
+	}
+	return ""
+}
+
 func (a *cardAttempt) failed(err error, retry bool) {
 	var apiErr *colab.APIError
 	var opErr *colab.RuntimeOperationError
@@ -85,8 +112,16 @@ func (a *cardAttempt) failed(err error, retry bool) {
 	case errors.As(err, &opErr):
 		if errors.Is(err, colab.ErrNoCapacity) {
 			outcome = "no_capacity"
+			if opErr.HasReason("NO_RUNTIMES") {
+				detail = fmt.Sprintf("官方返回无库存（Google RPC %d / NO_RUNTIMES）", opErr.Code)
+			} else {
+				detail = fmt.Sprintf("官方返回无库存（Google RPC %d）", opErr.Code)
+			}
+		} else if errors.Is(err, colab.ErrTooManyAssignments) {
+			detail = fmt.Sprintf("官方报告账号活跃实例配额已满（Google RPC %d）", opErr.Code)
+		} else {
+			detail = fmt.Sprintf("官方创建操作失败（Google RPC %d）", opErr.Code)
 		}
-		detail = fmt.Sprintf("官方创建操作失败（Google RPC %d）", opErr.Code)
 	case errors.Is(err, colab.ErrCLITimeoutNoAllocation):
 		outcome, detail = "no_capacity", "分配超时，连续复核实例与用量，已确认未分配"
 	case errors.Is(err, colab.ErrNoCapacity) && a.receipt.HTTPStatus == 503:
@@ -108,10 +143,10 @@ func (a *cardAttempt) failed(err error, retry bool) {
 	case !a.receipt.Started:
 		detail = "申请准备失败，未取得创建回执"
 	}
-	if a.receipt.QuotaProjectStale && outcome != "skipped" {
-		detail = "异步通道配额失效已回退同步通道 · " + detail
-	} else if a.receipt.AllocChannel == colab.AllocChannelAsyncV1Beta && outcome != "skipped" && !strings.Contains(detail, "异步通道") {
-		detail = "异步通道 · " + detail
+	if outcome != "skipped" {
+		if prefix := formatReceiptChannelPrefix(a.receipt, ""); prefix != "" && !strings.Contains(detail, prefix) {
+			detail = prefix + " · " + detail
+		}
 	}
 	a.report(outcome, detail, retry)
 }

@@ -59,6 +59,15 @@ func (p *CLIProfile) QuotaProject() string {
 	return p.quotaProject
 }
 
+// CanAttemptAsyncNow 只读探测当前账号此刻是否可直接尝试谷歌公开异步分配通道
+// （未通过环境变量禁用、已配置有效配额项目，且同账号当前无异步请求在途、未处于 62 秒冷却或 65 秒 429 退避窗内）。
+func (p *CLIProfile) CanAttemptAsyncNow() bool {
+	if p == nil || p.UsesWebADC() || CLIAsyncAllocDisabled() || p.QuotaProject() == "" {
+		return false
+	}
+	return defaultCLIAsyncQuotaLimiter.canAttempt(p.home, cliAsyncQuotaNow())
+}
+
 // SetOnQuotaProjectStale 注册配额项目运行时失效（HTTP 403/404 触发降级）时的可选回调。
 func (p *CLIProfile) SetOnQuotaProjectStale(fn func(projectID, reason string)) {
 	if p == nil {

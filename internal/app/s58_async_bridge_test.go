@@ -386,6 +386,8 @@ func TestS58EndToEndAsyncBridgeLifecycle(t *testing.T) {
 	}
 
 	// 4. 验证异步接口 403 SERVICE_DISABLED 时当场无缝降级回退同步通道，事件流标明「同步回退」且自动将账号配额标为失效。
+	// 同账号刚刚完成一次异步申请，测试内显式重置 62 秒单号节流窗以覆盖 403 失效回退分支。
+	colab.ResetAsyncQuotaLimiterForTest(t)
 	unassignFailMode.Store(false)
 	async403Mode.Store(true)
 	var fallbackEvents []racer.AllocationAttempt

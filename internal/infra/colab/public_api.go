@@ -40,13 +40,53 @@ type publicOperation struct {
 	Error *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
+		Details []struct {
+			Reason string `json:"reason"`
+			Domain string `json:"domain"`
+		} `json:"details"`
 	} `json:"error"`
 }
 
-// hasValidError 判断后台操作是否携带有效的非空错误（Code 非零或 Message 含非空白说明），
+// extractErrorReasons 从后台操作错误明细中提取并去重规范化为大写原因码列表（如 NO_RUNTIMES）。
+func (op publicOperation) extractErrorReasons() []string {
+	if op.Error == nil || len(op.Error.Details) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(op.Error.Details))
+	out := make([]string, 0, len(op.Error.Details))
+	for _, d := range op.Error.Details {
+		reason := strings.ToUpper(strings.TrimSpace(d.Reason))
+		if reason == "" {
+			continue
+		}
+		if _, dup := seen[reason]; dup {
+			continue
+		}
+		seen[reason] = struct{}{}
+		out = append(out, reason)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// hasValidError 判断后台操作是否携带有效的非空错误（Code 非零、Message 非空白或 Details 含有效原因码），
 // 防止空封套 error:{} 被当作明确失败放行闭合线索或跳过补删核验。
 func (op publicOperation) hasValidError() bool {
-	return op.Error != nil && (op.Error.Code != 0 || strings.TrimSpace(op.Error.Message) != "")
+	return op.Error != nil && (op.Error.Code != 0 || strings.TrimSpace(op.Error.Message) != "" || len(op.extractErrorReasons()) > 0)
+}
+
+// operationError 构造包含脱敏消息与去重原因码的后台操作错误。
+func (op publicOperation) operationError() *RuntimeOperationError {
+	if op.Error == nil {
+		return nil
+	}
+	return &RuntimeOperationError{
+		Code:    op.Error.Code,
+		Message: RedactSecrets(op.Error.Message),
+		Reasons: op.extractErrorReasons(),
+	}
 }
 
 var publicResourceSegment = regexp.MustCompile(`^[[:alnum:]_][[:alnum:]_.-]*$`)
@@ -317,10 +357,28 @@ func (c *Client) GetAssignment(ctx context.Context, token, id string) (*ListedAs
 
 func (c *Client) UsesPublicAPI() bool { return c.publicV1Beta }
 
-// RuntimeOperationError 保留后台操作的 RPC 状态码，与创建请求的 HTTP 响应分开记录。
+// RuntimeOperationError 保留后台操作的 RPC 状态码与错误明细原因码，与创建请求的 HTTP 响应分开记录。
 type RuntimeOperationError struct {
 	Code    int
 	Message string
+	Reasons []string
+}
+
+// HasReason 不区分大小写判断后台操作错误明细中是否包含指定原因码（如 NO_RUNTIMES）。
+func (e *RuntimeOperationError) HasReason(reason string) bool {
+	if e == nil {
+		return false
+	}
+	want := strings.ToUpper(strings.TrimSpace(reason))
+	if want == "" {
+		return false
+	}
+	for _, r := range e.Reasons {
+		if strings.ToUpper(strings.TrimSpace(r)) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // isPublicTooManyAssignmentsMsg 判断谷歌后台操作 FAILED_PRECONDITION（RPC 9）是否明确指向活跃实例数量上限。
@@ -332,6 +390,8 @@ func isPublicTooManyAssignmentsMsg(msg string) bool {
 	for _, needle := range []string{
 		"too many",
 		"maximum number of",
+		"maximum runtime",
+		"maximum assignment",
 		"active runtime",
 		"active assignment",
 		"assignment limit",
@@ -347,13 +407,30 @@ func isPublicTooManyAssignmentsMsg(msg string) bool {
 	return false
 }
 
-// 后台操作明确返回 RESOURCE_EXHAUSTED(8) 或 UNAVAILABLE(14) 映射为无库存（ErrNoCapacity）；
-// 返回 FAILED_PRECONDITION(9) 且消息提示活跃实例数量上限时映射为并发上限（ErrTooManyAssignments）。
+func (e *RuntimeOperationError) isNoCapacity() bool {
+	if e == nil {
+		return false
+	}
+	if e.Code == 8 || e.Code == 14 || e.HasReason("NO_RUNTIMES") {
+		return true
+	}
+	return e.Code == 9 && strings.Contains(strings.ToLower(e.Message), "generic::resource_exhausted")
+}
+
+// 后台操作明确返回 RESOURCE_EXHAUSTED(8)、UNAVAILABLE(14)、NO_RUNTIMES 或 RPC 9 且正文含 generic::resource_exhausted
+// 时映射为无库存（ErrNoCapacity）；命中无库存特征时绝不判为并发上限（ErrTooManyAssignments）；
+// 仅在 RPC 9 且消息明确提示活跃实例数量上限时映射为 ErrTooManyAssignments。
 func (e *RuntimeOperationError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
 	if target == ErrNoCapacity {
-		return e.Code == 8 || e.Code == 14
+		return e.isNoCapacity()
 	}
 	if target == ErrTooManyAssignments {
+		if e.isNoCapacity() {
+			return false
+		}
 		return e.Code == 9 && isPublicTooManyAssignmentsMsg(e.Message)
 	}
 	return false
@@ -464,7 +541,7 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 			}
 			return nil, c.abandonPublicCreate(token, id, op, ErrInvalidAllocationReply)
 		}
-		return nil, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
+		return nil, op.operationError()
 	}
 	var runtime publicRuntime
 	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+id, nil, token, nil, &runtime); err != nil {

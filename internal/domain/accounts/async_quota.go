@@ -302,6 +302,25 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
+// resetStaleSubscriptionCooldownOnAsyncReady 仅在账号异步配额项目由非就绪态切换为就绪态，
+// 或就绪态的配额项目编号发生变更（且新项目编号非空）时，若历史订阅探测状态非 ok，
+// 清空订阅探测冷却时间戳以立即刷新真实官方订阅档位；已持续就绪且项目号未变时保留 24 小时冷却。
+func resetStaleSubscriptionCooldownOnAsyncReady(c *entitlementCache, prevStatus, prevProject string) {
+	if c == nil || c.AsyncAPIStatus != AsyncQuotaStatusReady {
+		return
+	}
+	nextProject := strings.TrimSpace(c.AsyncQuotaProject)
+	if nextProject == "" {
+		return
+	}
+	if strings.TrimSpace(prevStatus) == AsyncQuotaStatusReady && strings.TrimSpace(prevProject) == nextProject {
+		return
+	}
+	if strings.TrimSpace(c.SubscriptionStatus) != "ok" {
+		c.SubscriptionAttemptedAt = ""
+	}
+}
+
 func cloneAsyncQuotaOutput(in *AsyncQuotaSetupOutputBody) *AsyncQuotaSetupOutputBody {
 	if in == nil {
 		return nil
@@ -450,6 +469,8 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 		bootstrapper := s.getAsyncQuotaBootstrapper()
 		if bootstrapper == nil {
 			updated, err := s.mutateAccountAsyncQuotaCache(ctx, accountID, func(c *entitlementCache) {
+				prevStatus := strings.TrimSpace(c.AsyncAPIStatus)
+				prevProject := strings.TrimSpace(c.AsyncQuotaProject)
 				c.ManualQuotaProject = manualProject
 				c.AsyncQuotaProject = manualProject
 				c.AsyncQuotaSource = AsyncQuotaSourceManual
@@ -458,6 +479,7 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 				c.AsyncCheckedAt = ""
 				c.AsyncAttemptedAt = ""
 				c.AsyncBackoffUntil = ""
+				resetStaleSubscriptionCooldownOnAsyncReady(c, prevStatus, prevProject)
 			})
 			if err != nil {
 				return nil, err
@@ -848,6 +870,8 @@ func (s *Service) executeAsyncQuotaBootstrap(
 	}
 
 	updated, dbErr := s.mutateAccountAsyncQuotaCache(writeCtx, accountID, func(c *entitlementCache) {
+		prevStatus := strings.TrimSpace(c.AsyncAPIStatus)
+		prevProject := strings.TrimSpace(c.AsyncQuotaProject)
 		if clearManual {
 			c.ManualQuotaProject = ""
 		}
@@ -861,6 +885,7 @@ func (s *Service) executeAsyncQuotaBootstrap(
 		c.AsyncCheckedAt = stamp
 		c.AsyncAttemptedAt = stamp
 		c.AsyncBackoffUntil = ""
+		resetStaleSubscriptionCooldownOnAsyncReady(c, prevStatus, prevProject)
 	})
 	if dbErr != nil {
 		return nil, dbErr

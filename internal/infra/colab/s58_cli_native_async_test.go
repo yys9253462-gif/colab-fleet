@@ -683,6 +683,18 @@ func TestS58CLIAsyncOperationErrorsMapToCapacityAndTooManyAssignments(t *testing
 }
 
 func TestS58CLIAsyncConcurrentWinnerCancelsLoserNoDoubleBilling(t *testing.T) {
+	// 本用例专项回归「两路并发异步竞速时，败者被首胜取消后自动补删防双扣」的底层纵深防线；
+	// 生产默认 cliAsyncMaxInFlight=1 与 62 秒单号节流由 s59_async_rate_limit_test.go 专项覆盖。
+	ResetAsyncQuotaLimiterForTest(t)
+	origMaxInFlight := cliAsyncMaxInFlight
+	origCooldown := cliAsyncCooldownInterval
+	cliAsyncMaxInFlight = 2
+	cliAsyncCooldownInterval = 0
+	t.Cleanup(func() {
+		cliAsyncMaxInFlight = origMaxInFlight
+		cliAsyncCooldownInterval = origCooldown
+	})
+
 	home := makePrivateCLIHome(t)
 	marker := filepath.Join(t.TempDir(), "poison.log")
 	bin := makePoisonCLIBin(t, marker)

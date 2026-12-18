@@ -367,15 +367,23 @@ func (c *continuousRun) claimForRound(id string, x ReviewClaim, roundBlocked boo
 		}
 		r.Claims = slices.Delete(r.Claims, i, i+1)
 	} else if i >= 0 {
-		if x.Endpoint == "" {
-			x.Endpoint = r.Claims[i].Endpoint
-		}
-		if x.Operation == "" {
-			x.Operation = r.Claims[i].Operation
+		if x.ResetBinding {
+			// 显式清空异步通道降级前绑定的临时 Endpoint 与后台 Operation，保留其余普通增量补写的防空保护。
+			x.Endpoint = ""
+			x.Operation = ""
+			x.ResetBinding = false
+		} else {
+			if x.Endpoint == "" {
+				x.Endpoint = r.Claims[i].Endpoint
+			}
+			if x.Operation == "" {
+				x.Operation = r.Claims[i].Operation
+			}
 		}
 		r.Claims[i] = x
 		r.PostCreateReview = true
 	} else {
+		x.ResetBinding = false
 		if roundBlocked || r.Isolated {
 			return ErrAccountRechecking
 		}

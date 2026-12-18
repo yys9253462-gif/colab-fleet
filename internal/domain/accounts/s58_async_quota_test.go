@@ -832,7 +832,8 @@ func TestS58SyncSilentBootstrapAndTransferCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir, finish, err := BeginCLIProfileLogin(ctx, store, svc.settings.DataDir, start.EnvironmentID)
+	// 使用与测试注入时钟一致的登录校验时刻，避免系统墙钟越过固定测试日期后误判登录环境过期。
+	dir, finish, err := beginCLIProfileLoginAt(ctx, store, svc.settings.DataDir, start.EnvironmentID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -991,7 +992,8 @@ func TestS58EntitlementRefreshAndNoBootstrapperAndCLIWebOAuthDisabled(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir, finish, err := BeginCLIProfileLogin(ctx, store, svc.settings.DataDir, start.EnvironmentID)
+	// 使用与测试注入时钟一致的登录校验时刻，避免系统墙钟越过固定测试日期后误判登录环境过期。
+	dir, finish, err := beginCLIProfileLoginAt(ctx, store, svc.settings.DataDir, start.EnvironmentID, now)
 	if err != nil {
 		t.Fatal(err)
 	}

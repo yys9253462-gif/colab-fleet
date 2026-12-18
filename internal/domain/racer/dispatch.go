@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -654,6 +655,100 @@ func (s *Service) resolveRegionSlotsFallback(ctx context.Context, regionCodes []
 		})
 	}
 	return slots
+}
+
+func compareLaunchTargetSpeed(a, b DispatchTarget) int {
+	aDirect := a.Candidate == nil || a.Candidate.IsDirect
+	bDirect := b.Candidate == nil || b.Candidate.IsDirect
+	if aDirect != bDirect {
+		if aDirect {
+			return -1
+		}
+		return 1
+	}
+	la, lb := 1<<30, 1<<30
+	if a.Candidate != nil && a.Candidate.LatencyMs > 0 {
+		la = a.Candidate.LatencyMs
+	}
+	if b.Candidate != nil && b.Candidate.LatencyMs > 0 {
+		lb = b.Candidate.LatencyMs
+	}
+	if la != lb {
+		if la < lb {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+// orderTargetsForLaunch 规划同波多区域目标的并发起飞顺序：
+//  1. 每个账号首次遇到该出口组合时（第 1 轮），严格按「直连优先、低延迟升序」排列，保留最快健康路优先承担预检的特性；
+//  2. 同一账号在后续轮次再次派发同一组多区域出口时，按轮次轻量左旋其出口列表，
+//     让单号受异步每分钟配额约束时轮流由美国、日本、新加坡等不同区域抢占异步通道，避免固定死磕首区域；
+//  3. 多账号同波时按槽位交错合并，保证每个账号当轮首选区域都在排头起飞。
+func orderTargetsForLaunch(waveTargets []DispatchTarget, accountRotations map[string]int) []DispatchTarget {
+	if len(waveTargets) <= 1 {
+		return slices.Clone(waveTargets)
+	}
+	accOrder := make([]string, 0, len(waveTargets))
+	byAcc := make(map[string][]DispatchTarget, len(waveTargets))
+	maxPerAcc := 0
+	for _, tg := range waveTargets {
+		id := tg.Account.id
+		if _, exists := byAcc[id]; !exists {
+			accOrder = append(accOrder, id)
+		}
+		byAcc[id] = append(byAcc[id], tg)
+		if len(byAcc[id]) > maxPerAcc {
+			maxPerAcc = len(byAcc[id])
+		}
+	}
+	if maxPerAcc <= 1 {
+		ordered := slices.Clone(waveTargets)
+		slices.SortStableFunc(ordered, compareLaunchTargetSpeed)
+		return ordered
+	}
+
+	rotated := make([][]DispatchTarget, 0, len(accOrder))
+	for _, id := range accOrder {
+		list := slices.Clone(byAcc[id])
+		slices.SortStableFunc(list, compareLaunchTargetSpeed)
+		if len(list) > 1 && accountRotations != nil {
+			var keyBuilder strings.Builder
+			keyBuilder.WriteString(id)
+			for _, tg := range list {
+				keyBuilder.WriteByte('|')
+				if tg.Slot != nil && strings.TrimSpace(tg.Slot.RegionCode) != "" {
+					keyBuilder.WriteString(strings.ToUpper(strings.TrimSpace(tg.Slot.RegionCode)))
+				} else {
+					keyBuilder.WriteString("DIRECT")
+				}
+			}
+			rotKey := keyBuilder.String()
+			rot := accountRotations[rotKey]
+			accountRotations[rotKey] = rot + 1
+			if shift := rot % len(list); shift > 0 {
+				shifted := make([]DispatchTarget, 0, len(list))
+				shifted = append(shifted, list[shift:]...)
+				shifted = append(shifted, list[:shift]...)
+				list = shifted
+			}
+		}
+		rotated = append(rotated, list)
+	}
+	if len(rotated) == 1 {
+		return rotated[0]
+	}
+	launchOrder := make([]DispatchTarget, 0, len(waveTargets))
+	for rank := 0; rank < maxPerAcc; rank++ {
+		for _, list := range rotated {
+			if rank < len(list) {
+				launchOrder = append(launchOrder, list[rank])
+			}
+		}
+	}
+	return launchOrder
 }
 
 func rankAllocation(res *AllocateResult, priorities []string) int {

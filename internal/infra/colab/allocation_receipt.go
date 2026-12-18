@@ -43,6 +43,8 @@ type AllocationReceipt struct {
 	AllocChannel        string `json:"-"` // 实际执行的分配通道（async_v1beta 或 sync_tunnel）
 	PublicRuntimeID     string `json:"-"` // 异步公开接口分配时的运行时编号（供释放兜底）
 	QuotaProjectStale   bool   `json:"-"` // 异步分配期间检测到配额项目失效（403/404）并已触发降级
+	AsyncThrottled      bool   `json:"-"` // 同账号异步通道在途或处于每分钟配额冷却窗，本路自动双轨分流走同步通道
+	AsyncRateLimited    bool   `json:"-"` // 异步通道触发谷歌每分钟配额限流（HTTP 429），已独立退避 65 秒并自动切回同步通道
 	AsyncFallbackReason string `json:"-"` // 异步接口降级回退旧同步通道的简短中文原因
 }
 

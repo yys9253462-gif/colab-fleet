@@ -44,9 +44,14 @@ func (a *cardAttempt) trackClaim(req racer.AllocateRequest, c racer.ReviewClaim)
 		if mark.claim.ObservedAt.IsZero() {
 			mark.claim.ObservedAt = time.Now().UTC()
 		}
+		// 仅在已有已登记线索且本次显式传入空端点与空操作（例如异步 429/403 降级回退同步通道前重置绑定）
+		// 时设置 ResetBinding=true，通知引擎清除旧异步 Endpoint/Operation，避免残留阻断同步无名卡认领。
+		mark.claim.ResetBinding = mark.recorded && endpoint == "" && op == ""
 		mark.claim.Endpoint = endpoint
 		mark.claim.Operation = op
-		if err := req.OnReviewClaim(mark.claim); err != nil {
+		err := req.OnReviewClaim(mark.claim)
+		mark.claim.ResetBinding = false
+		if err != nil {
 			return err
 		}
 		mark.recorded = true

@@ -71,3 +71,16 @@ func OverrideNativeEndpointsForTest(tb TestEndpointCleanup, baseURL string) {
 		gcpQuotaVerifyRetryDelay = origQuotaVerifyDelay
 	})
 }
+
+// ResetAsyncQuotaLimiterForTest 清空单账号异步配额节流器全部在途与冷却状态，并在测试结束时自动再次清理，
+// 供单测与跨包集成测试在同一测试账号连续发起多次异步申请时重置 62 秒冷却窗口并防止跨用例串扰。
+func ResetAsyncQuotaLimiterForTest(tb TestEndpointCleanup) {
+	if tb == nil {
+		panic("ResetAsyncQuotaLimiterForTest 必须传入有效的测试清理句柄")
+	}
+	tb.Helper()
+	defaultCLIAsyncQuotaLimiter.reset()
+	tb.Cleanup(func() {
+		defaultCLIAsyncQuotaLimiter.reset()
+	})
+}

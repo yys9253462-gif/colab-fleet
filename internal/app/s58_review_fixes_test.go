@@ -117,6 +117,8 @@ func TestS58UnconfirmedCleanupNeverSwallowedByProxyRouteFailure(t *testing.T) {
 		}
 
 		// 不限轮模式同样必须保留 ErrRuntimeCleanupUnconfirmed 并同步标记 WebRound.Incomplete。
+		// 同账号刚完成有限轮异步断流用例，重置 62 秒单号节流窗以继续验证不限轮异步路径。
+		colab.ResetAsyncQuotaLimiterForTest(t)
 		postSent.Store(false)
 		webRound := &racer.WebRound{}
 		_, allocErr := allocateCLIForIdentityWithHooks(ctx, profile, racer.AllocateRequest{

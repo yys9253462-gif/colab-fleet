@@ -741,7 +741,13 @@ func allocateCLIForIdentityWithHooks(ctx context.Context, cli *colab.CLIProfile,
 		}
 		startDetail := "同步通道开始申请"
 		if !req.ZeroCUT4 && cli != nil && cli.QuotaProject() != "" && !colab.CLIAsyncAllocDisabled() {
-			startDetail = "异步通道开始申请"
+			if req.ConcurrentCLI {
+				startDetail = "多区域双轨开始申请（通道以实际回执为准）"
+			} else if cli.CanAttemptAsyncNow() {
+				startDetail = "异步通道开始申请"
+			} else {
+				startDetail = "同步通道开始申请（异步配额节流窗内）"
+			}
 		}
 		attempt := beginCardAttemptWithChannel(req, accels, i, startDetail)
 		attempt.receipt.RouteLatencyMs = req.RouteLatencyMs
@@ -822,12 +828,11 @@ func allocateCLIForIdentityWithHooks(ctx context.Context, cli *colab.CLIProfile,
 			attempt.failed(err, false)
 			return nil, err
 		}
-		sourceLabel := "同步通道 · 官方 CLI 会话"
-		if attempt.receipt.QuotaProjectStale {
-			sourceLabel = "异步通道配额失效已回退同步通道 · 官方 CLI 会话"
-		} else if session.AllocChannel == colab.AllocChannelAsyncV1Beta || attempt.receipt.AllocChannel == colab.AllocChannelAsyncV1Beta {
-			sourceLabel = "异步通道 · 官方 CLI 会话"
+		channelPrefix := formatReceiptChannelPrefix(attempt.receipt, session.AllocChannel)
+		if channelPrefix == "" {
+			channelPrefix = "同步通道"
 		}
+		sourceLabel := channelPrefix + " · 官方 CLI 会话"
 		attempt.allocated(session.Accelerator, sourceLabel)
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
 		spec = allocationHardwareSpec(spec)
