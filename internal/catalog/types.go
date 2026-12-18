@@ -62,27 +62,28 @@ type ParamSpec struct {
 
 // WorkflowSpec 描述单个模型的远端引擎启动与依赖配置。
 type WorkflowSpec struct {
-	Engine         string   `json:"engine"`
-	ModelID        string   `json:"model_id"`
-	Port           int      `json:"port"`
-	ServicePort    int      `json:"service_port,omitempty"`
-	HealthPath     string   `json:"health_path"`
-	Quantization   string   `json:"quantization,omitempty"`
-	QuantTag       string   `json:"quant_tag,omitempty"`
-	MaxModelLen    int      `json:"max_model_len,omitempty"`
-	CtxSize        int      `json:"ctx_size,omitempty"`
-	GPULayers      int      `json:"gpu_layers,omitempty"`
-	Steps          int      `json:"steps,omitempty"`
-	Frames         int      `json:"frames,omitempty"`
-	FPS            int      `json:"fps,omitempty"`
-	Resolution     string   `json:"resolution,omitempty"`
+	Engine          string   `json:"engine"`
+	ModelID         string   `json:"model_id"`
+	Port            int      `json:"port"`
+	ServicePort     int      `json:"service_port,omitempty"`
+	HealthPath      string   `json:"health_path"`
+	Quantization    string   `json:"quantization,omitempty"`
+	QuantTag        string   `json:"quant_tag,omitempty"`
+	MaxModelLen     int      `json:"max_model_len,omitempty"`
+	CtxSize         int      `json:"ctx_size,omitempty"`
+	GPULayers       int      `json:"gpu_layers,omitempty"`
+	Steps           int      `json:"steps,omitempty"`
+	Frames          int      `json:"frames,omitempty"`
+	FPS             int      `json:"fps,omitempty"`
+	Resolution      string   `json:"resolution,omitempty"`
 	PipelineKind    string   `json:"pipeline_kind,omitempty"`
 	GatewayProtocol string   `json:"gateway_protocol,omitempty"`
 	ToolCallParser  string   `json:"tool_call_parser,omitempty"`
 	ReasoningParser string   `json:"reasoning_parser,omitempty"`
 	Packages        []string `json:"packages,omitempty"`
-	IgnorePatterns []string `json:"ignore_patterns,omitempty"`
-	StartCommand   string   `json:"start_command,omitempty"`
+	IgnorePatterns  []string `json:"ignore_patterns,omitempty"`
+	GatedAccess     bool     `json:"gated_access,omitempty"`
+	StartCommand    string   `json:"start_command,omitempty"`
 }
 
 // ToMap 将工作流结构转换为兼容一代数据库与前端的通用映射对象。
@@ -138,6 +139,9 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if len(w.IgnorePatterns) > 0 {
 		m["ignore_patterns"] = append([]string(nil), w.IgnorePatterns...)
+	}
+	if w.GatedAccess {
+		m["gated_access"] = true
 	}
 	if w.StartCommand != "" {
 		m["start_command"] = w.StartCommand

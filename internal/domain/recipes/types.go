@@ -90,6 +90,7 @@ type RecipeOut struct {
 	DefaultQuant    string           `json:"default_quant"`
 	ReleaseLabel    string           `json:"release_label"`
 	SourceURL       string           `json:"source_url"`
+	RequiresHFToken bool             `json:"requires_hf_token,omitempty" doc:"该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议"`
 	WorkflowJSON    map[string]any   `json:"workflow_json"`
 	ExtractedParams []map[string]any `json:"extracted_params"`
 	CreatedAt       string           `json:"created_at"`
@@ -200,6 +201,7 @@ type RecipeExportResponse struct {
 	DefaultQuant    string           `json:"default_quant"`
 	ReleaseLabel    string           `json:"release_label"`
 	SourceURL       string           `json:"source_url"`
+	RequiresHFToken bool             `json:"requires_hf_token,omitempty" doc:"该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议"`
 	WorkflowJSON    map[string]any   `json:"workflow_json"`
 	ExtractedParams []map[string]any `json:"extracted_params"`
 }
@@ -239,7 +241,9 @@ type RuntimeTuningConfig struct {
 	Frames *int `json:"frames,omitempty"`
 	FPS    *int `json:"fps,omitempty"`
 	// 图像专属参数
-	N *int `json:"n,omitempty"`
+	N              *int    `json:"n,omitempty"`
+	NegativePrompt *string `json:"negative_prompt,omitempty"`
+	EnhancePrompt  *bool   `json:"enhance_prompt,omitempty"`
 	// 音频/音乐专属参数（voice 放宽至 512 字符支持长曲风描述）
 	Voice          *string  `json:"voice,omitempty"`
 	Speed          *float64 `json:"speed,omitempty"`
@@ -273,6 +277,8 @@ type RecipeDeployRequest struct {
 	ForceOverride     bool           `json:"force_override,omitempty" doc:"是否强制忽略显存与磁盘安全防爆拦截"`
 	ReplaceExisting   bool           `json:"replace_existing,omitempty" doc:"是否自动替换目标节点上已运行的旧活跃部署并释放显存与旧专属密钥"`
 	ConfirmLockedNode bool           `json:"confirm_locked_node,omitempty" doc:"是否已明确确认覆盖目标节点的独占认领锁"`
+	HFToken           string         `json:"hf_token,omitempty" maxLength:"512" doc:"可选 HuggingFace 门禁访问令牌（仅用于本次渲染启动脚本，不落入部署参数或日志明文）"`
+	SaveHFToken       bool           `json:"save_hf_token,omitempty" doc:"是否将本次填写的 HuggingFace 令牌加密保存至系统设置以便后续复用"`
 }
 
 // RecipeDeploymentOut 表示单个已部署模型的完整运行态与接入信息。

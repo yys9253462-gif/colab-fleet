@@ -5375,6 +5375,8 @@ export interface components {
             fixed_model_key?: boolean;
             /** @description 是否强制忽略显存与磁盘安全防爆拦截 */
             force_override?: boolean;
+            /** @description 可选 HuggingFace 门禁访问令牌（仅用于本次渲染启动脚本，不落入部署参数或日志明文） */
+            hf_token?: string;
             /** @description 指定目标显卡节点编号（留空则优先自动选择空闲够用显卡） */
             node_id?: string;
             /** @description 部署可调参数覆盖映射 */
@@ -5385,6 +5387,8 @@ export interface components {
             recipe_id: string;
             /** @description 是否自动替换目标节点上已运行的旧活跃部署并释放显存与旧专属密钥 */
             replace_existing?: boolean;
+            /** @description 是否将本次填写的 HuggingFace 令牌加密保存至系统设置以便后续复用 */
+            save_hf_token?: boolean;
         };
         RecipeDeploymentOut: {
             access_url?: string;
@@ -5436,6 +5440,8 @@ export interface components {
             params_b: number;
             redacted: boolean;
             release_label: string;
+            /** @description 该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议 */
+            requires_hf_token?: boolean;
             schema_version: string;
             source_recipe_id: string;
             source_url: string;
@@ -5526,6 +5532,8 @@ export interface components {
             /** Format: double */
             params_b: number;
             release_label: string;
+            /** @description 该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议 */
+            requires_hf_token?: boolean;
             source_url: string;
             updated_at: string;
             workflow_json: {
@@ -5770,6 +5778,7 @@ export interface components {
             revoke_previous?: boolean;
         };
         RuntimeTuningConfig: {
+            enhance_prompt?: boolean;
             /** Format: int64 */
             fps?: number;
             /** Format: int64 */
@@ -5780,6 +5789,7 @@ export interface components {
             max_tokens?: number;
             /** Format: int64 */
             n?: number;
+            negative_prompt?: string;
             override_client?: boolean;
             /** Format: double */
             presence_penalty?: number;
@@ -6267,6 +6277,12 @@ export interface components {
             default_proxy_masked: string;
             /** @description 是否已配置全局默认出口代理 */
             has_default_proxy: boolean;
+            /** @description 控制面宿主环境变量中是否已配置 HF_TOKEN */
+            has_env_hf_token?: boolean;
+            /** @description 是否已在系统设置中配置 HuggingFace 门禁令牌 */
+            has_hf_token: boolean;
+            /** @description 脱敏后的 HuggingFace 门禁令牌掩码 */
+            hf_token_masked: string;
             /**
              * Format: int64
              * @description 新卡默认自动保活周期（秒）
@@ -6453,6 +6469,8 @@ export interface components {
             default_proxy_url?: string;
             /** @description 编辑这份告警通道列表时读取的修订号。已被其他请求更新时返回 409。 */
             expected_webhooks_revision?: string;
+            /** @description HuggingFace 门禁模型访问令牌（空串清空，非空加密存储） */
+            hf_token?: string;
             /**
              * Format: int64
              * @description 默认保活周期（60~1800 秒）

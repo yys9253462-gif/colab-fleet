@@ -133,6 +133,11 @@ const vramBarClass = computed(() => {
       <span v-if="isFlagship" title="同类模型中的旗舰推荐" class="flagship">
         <Sparkles class="h-3 w-3" />旗舰
       </span>
+      <span
+        v-if="recipe.requires_hf_token"
+        title="该仓库为 HuggingFace 门禁模型，部署前需在官网模型页同意协议并配置访问令牌"
+        class="inline-flex items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+      >需 HF 令牌</span>
       <span v-if="!recipe.builtin" class="text-nexus-accent">自定义</span>
       <button
         v-for="cap in capabilityBadges"

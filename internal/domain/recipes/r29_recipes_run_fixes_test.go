@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
@@ -445,8 +446,8 @@ func TestR29All54BuiltinDefaultsFitDefaultGPU92Percent(t *testing.T) {
 			t.Errorf("内置模型 %s 默认动态显存 %.2f GiB 超出推荐显卡 %s 的 92%% 红线 %.2f GiB", rec.ID, need, rec.DefaultGPU, limit)
 		}
 	}
-	if checked != 54 {
-		t.Fatalf("期望校验 54 款内置模型，实际 %d", checked)
+	if checked != catalog.ExpectedBuiltinCount {
+		t.Fatalf("期望校验 %d 款内置模型，实际 %d", catalog.ExpectedBuiltinCount, checked)
 	}
 }
 

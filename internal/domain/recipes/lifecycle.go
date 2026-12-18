@@ -353,7 +353,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		return DeploymentReconfigureResponse{}, err
 	}
 
-	hfEndpoint, hfToken := resolveHFEnvFromOS()
+	hfEndpoint, hfToken := s.resolveHFEnv(ctx, "")
 	started, err := s.cloudStartForDeployment(ctx, dep.NodeID, dep.Mode)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("核对开卡时间失败: %w", err)

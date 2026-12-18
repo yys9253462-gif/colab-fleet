@@ -295,10 +295,8 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 		return nil, nil, nil, err
 	}
 
-	var local map[string]CLIListedSession
 	if review {
-		local, err = p.localSessionIndex()
-		if err != nil {
+		if _, err = p.localSessionIndex(); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -364,7 +362,7 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 		return nil, nil, nil, mapErr
 	}
 
-	aliasErr := p.checkLocalAliases(ctx, local, sessions)
+	aliasErr := p.checkLocalAliases(ctx, postLocal, sessions)
 	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
 		return nil, nil, nil, aliasErr
 	}
@@ -594,6 +592,9 @@ func (p *CLIProfile) CheckPublicOperation(ctx context.Context, opName, runtimeID
 	}
 	if item.PublicRuntimeID != cleanID {
 		return PublicOperationStatusSucceeded, nil, errors.New("Colab 查询运行时标识不匹配")
+	}
+	if item.Endpoint == cleanID {
+		item.Endpoint, item.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, nil, token, cleanID, item, nil, nil)
 	}
 	return PublicOperationStatusSucceeded, &item, nil
 }

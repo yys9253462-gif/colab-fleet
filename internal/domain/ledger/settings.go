@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 const (
@@ -88,6 +90,20 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 					}
 				}
 			}
+		case "hf_token_encrypted":
+			var enc string
+			if json.Unmarshal([]byte(raw), &enc) == nil && strings.TrimSpace(enc) != "" {
+				out.HasHFToken = true
+				if s.vault != nil {
+					if plain, decErr := s.vault.Decrypt(enc); decErr == nil && plain != "" {
+						out.HFTokenMasked = MaskHFToken(plain)
+					} else {
+						out.HFTokenMasked = "***"
+					}
+				} else {
+					out.HFTokenMasked = "***"
+				}
+			}
 		case "billing_reconcile_interval_seconds":
 			var v int
 			if json.Unmarshal([]byte(raw), &v) == nil && v >= 60 && v <= 86400 {
@@ -113,6 +129,7 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 	if err := rows.Err(); err != nil {
 		return SystemSettingsOut{}, err
 	}
+	out.HasEnvHFToken = strings.TrimSpace(os.Getenv("HF_TOKEN")) != "" || strings.TrimSpace(os.Getenv("HUGGING_FACE_HUB_TOKEN")) != ""
 	out.Mode = string(core.RuntimeModeFromSettings(runtimeMode, legacyMode, s.settings.Mode))
 	if latestUpdated != "" {
 		out.UpdatedAt = latestUpdated
@@ -157,6 +174,25 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 				return SystemSettingsOut{}, fmt.Errorf("加密默认出口代理失败: %w", err)
 			}
 			updates["default_proxy_encrypted"] = enc
+		}
+	}
+	if req.HFToken != nil {
+		rawTok := strings.TrimSpace(*req.HFToken)
+		if rawTok == "" {
+			updates["hf_token_encrypted"] = ""
+		} else {
+			safeTok, err := runtimes.SanitizeShellValue(rawTok, "hf_token")
+			if err != nil {
+				return SystemSettingsOut{}, fmt.Errorf("%w: %v", ErrInvalidLedgerInput, err)
+			}
+			if s.vault == nil {
+				return SystemSettingsOut{}, errors.New("加密保险箱未就绪，无法安全保存 HuggingFace 令牌")
+			}
+			enc, err := s.vault.Encrypt(safeTok)
+			if err != nil {
+				return SystemSettingsOut{}, fmt.Errorf("加密保存 HuggingFace 令牌失败: %w", err)
+			}
+			updates["hf_token_encrypted"] = enc
 		}
 	}
 	if req.BillingReconcileIntervalSeconds != nil {
@@ -635,4 +671,20 @@ func isDisallowedProxyIP(addr netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// MaskHFToken 返回 HuggingFace 令牌的不可逆脱敏掩码（仅保留前缀与末 4 位，绝不回显明文）。
+func MaskHFToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return "****"
+	}
+	prefix := s[:3]
+	if strings.HasPrefix(strings.ToLower(s), "hf_") {
+		prefix = s[:3]
+	}
+	return prefix + "****" + s[len(s)-4:]
 }

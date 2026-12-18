@@ -15,8 +15,8 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（含 2 款开源语音转写 ASR 配方）。
-const ExpectedBuiltinCount = 54
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（含 17 款生图旗舰与 2 款开源语音转写 ASR 配方）。
+const ExpectedBuiltinCount = 62
 
 var manifestOrder = []string{
 	"models/llm.yaml",
@@ -155,6 +155,21 @@ func validateBuiltinInvariants(cat *Catalog) error {
 	}
 	if whisperASR.Protocol() != ProtocolAudioTranscriptions {
 		return fmt.Errorf("model-whisper-large-v3-turbo 协议必须为 %s，实际 %s", ProtocolAudioTranscriptions, whisperASR.Protocol())
+	}
+	for _, imgID := range []string{
+		"model-minimax-h3-image",
+		"model-flux3-image-klein",
+		"model-flux2-dev",
+		"model-flux2-dev-4bit",
+		"model-krea2-raw",
+		"model-ideogram-46-dev",
+		"model-ernie-image",
+		"model-qwen-image-2512",
+	} {
+		spec, ok := cat.Get(imgID)
+		if !ok || spec.Protocol() != ProtocolImage {
+			return fmt.Errorf("缺少核心 2026 生图旗舰 %s 或协议异常", imgID)
+		}
 	}
 	return nil
 }

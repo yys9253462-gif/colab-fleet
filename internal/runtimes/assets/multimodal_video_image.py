@@ -40,68 +40,77 @@ def _build_image_call_kwargs(
     req_steps: Optional[int] = None,
     req_guidance_scale: Optional[float] = None,
     req_seed: Optional[int] = None,
+    req_negative_prompt: Optional[str] = None,
+    req_true_cfg_scale: Optional[float] = None,
+    req_enhance_prompt: Optional[bool] = None,
+    pipe_kind: str = "",
 ) -> Dict[str, Any]:
     low_id = MODEL_ID.lower()
     cls_name = _PIPELINE_CLS_NAME or type(pipe).__name__
     kw: Dict[str, Any] = {"prompt": prompt, "width": w, "height": h}
+    neg = (req_negative_prompt or "").strip() if req_negative_prompt is not None else ""
 
-    if cls_name == "ZImagePipeline" or "z-image" in low_id:
+    flagship_kw = _build_flagship_image_kwargs(
+        cls_name, low_id, w, h, req_steps, req_guidance_scale, req_true_cfg_scale, req_negative_prompt, req_enhance_prompt, pipe_kind
+    )
+    if flagship_kw is not None:
+        kw.update(flagship_kw)
+    elif cls_name == "ZImagePipeline" or "z-image" in low_id:
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
         if "turbo" in low_id:
             # Z-Image-Turbo 蒸馏模型官方明确要求 guidance_scale=0.0
             kw["guidance_scale"] = 0.0
         else:
-            # Z-Image 非蒸馏原版默认 CFG=4.0，支持热调覆盖
+            # Z-Image 非蒸馏原版默认 CFG=4.0，支持热调与反向提示词覆盖
             kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 4.0
             kw["cfg_normalization"] = False
+            if neg:
+                kw["negative_prompt"] = neg
     elif "sdxl-turbo" in low_id or "sdxl_turbo" in low_id:
         # SDXL-Turbo 蒸馏模型官方要求 guidance_scale=0.0，默认 4 步并兼容用户显式指定 1~8 步小步数
         raw_steps = req_steps if req_steps is not None else (DEFAULT_STEPS if DEFAULT_STEPS <= 8 else 4)
         kw["num_inference_steps"] = max(1, min(8, int(raw_steps)))
         kw["guidance_scale"] = 0.0
     elif cls_name == "Flux2KleinPipeline" or "flux.2-klein" in low_id:
-        # FLUX.2-klein 蒸馏模型官方要求 guidance_scale=1.0
+        # FLUX.2-klein 蒸馏模型官方要求 guidance_scale=1.0；非蒸馏 base 版默认 CFG=4.0
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
-        if _MODEL_INDEX_META.get("is_distilled") is not False:
+        if _MODEL_INDEX_META.get("is_distilled") is not False and "base" not in low_id:
             kw["guidance_scale"] = 1.0
-        elif req_guidance_scale is not None:
-            kw["guidance_scale"] = float(req_guidance_scale)
-    elif cls_name == "QwenImage21Pipeline" or "qwen-image-2.1" in low_id:
-        if "turbo" in low_id:
-            kw["true_cfg_scale"] = 1.0
-            kw["use_kv_cache"] = True
-            sigmas = _MODEL_INDEX_META.get("sample_sigmas")
-            if req_steps is not None:
-                kw["num_inference_steps"] = max(1, int(req_steps))
-            elif not (isinstance(sigmas, list) and len(sigmas) == DEFAULT_STEPS):
-                kw["num_inference_steps"] = max(1, DEFAULT_STEPS)
         else:
-            # 非蒸馏完整版 Qwen-Image-2.1 默认按 40 步原版参数跑
-            kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
-            if req_guidance_scale is not None:
-                kw["guidance_scale"] = float(req_guidance_scale)
+            kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 4.0
     elif cls_name == "GlmImagePipeline" or "glm-image" in low_id:
         kw["width"] = _align_multiple(w, 32, lo=512, hi=2048)
         kw["height"] = _align_multiple(h, 32, lo=512, hi=2048)
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
         kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 1.5
+        if neg:
+            kw["negative_prompt"] = neg
     elif cls_name == "LongCatImagePipeline" or "longcat-image" in low_id:
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
         kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 4.0
         kw["enable_cfg_renorm"] = True
+        if neg:
+            kw["negative_prompt"] = neg
     elif cls_name == "ChromaPipeline" or "chroma1" in low_id:
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
         kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 3.0
+        if neg:
+            kw["negative_prompt"] = neg
     else:
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
         if "turbo" in low_id or "schnell" in low_id:
             kw["guidance_scale"] = 0.0
         elif req_guidance_scale is not None:
             kw["guidance_scale"] = float(req_guidance_scale)
+        if neg and "turbo" not in low_id and "schnell" not in low_id:
+            kw["negative_prompt"] = neg
 
     gen = _build_torch_generator(req_seed)
     if gen is not None:
         kw["generator"] = gen
+    # ModularPipeline.__call__ 通过 **kwargs 透传各块输入，直接保留已验证字典；标准 Diffusers 管线按签名安全过滤
+    if pipe_kind.startswith("modular_"):
+        return kw
     return _filter_kwargs_for_callable(pipe.__call__, kw)
 
 
@@ -127,7 +136,7 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
         h = _align_multiple(req.height, 16, lo=256, hi=2048)
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
     with _LOCK:
-        pipe, _ = _load_pipeline_locked()
+        pipe, pipe_kind = _load_pipeline_locked()
         items = []
         call_kw = _build_image_call_kwargs(
             pipe,
@@ -137,6 +146,10 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
             req_steps=req_steps,
             req_guidance_scale=req.guidance_scale,
             req_seed=req.seed,
+            req_negative_prompt=req.negative_prompt,
+            req_true_cfg_scale=req.true_cfg_scale,
+            req_enhance_prompt=req.enhance_prompt,
+            pipe_kind=pipe_kind,
         )
         try:
             import torch as _infer_torch
@@ -146,11 +159,11 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
         for _i in range(req.n):
             with (infer_ctx_fn() if callable(infer_ctx_fn) else nullcontext()):
                 out = pipe(**call_kw)
-            img = out.images[0]
+            img, revised_prompt = _extract_image_and_revised_prompt(out, req.prompt)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            entry: Dict[str, Any] = {"b64_json": b64, "revised_prompt": req.prompt}
+            entry: Dict[str, Any] = {"b64_json": b64, "revised_prompt": revised_prompt}
             if req.response_format == "url":
                 entry["url"] = f"data:image/png;base64,{b64}"
             items.append(entry)

@@ -569,6 +569,228 @@ func (p *CLIProfile) appendCLIHistoryLocked(name string, ev cliHistoryEventRecor
 // - sentPost=false 表示确凿未在云端创建任何实例（如 0 字节拨号失败、GET 失败或已明确业务拒绝），上层可零核对秒切备胎；
 // - sentPost=true 表示已提交分配字节且结果未明（同步断流/超时或异步清理未确认），进入既有核对闭环防双计费；
 // - 胜出后原子落盘 sessions.json 与 history/<name>.jsonl，与官方 colab ssh/stop 100% 兼容。
+// pruneExpiredPublicRuntimeSidecar 在账号持锁清理过期本地会话后，同步移除旁路映射中对应死端点键。
+// 严格防符号链接、0600 原子写入；未命中任何键时零磁盘副作用。
+func pruneExpiredPublicRuntimeSidecar(home string, endpoints map[string]bool) {
+	if strings.TrimSpace(home) == "" || len(endpoints) == 0 {
+		return
+	}
+	sidecar := filepath.Join(home, ".nexus-public-runtimes.json")
+	info, err := os.Lstat(sidecar)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	raw, err := os.ReadFile(sidecar)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var doc map[string]string
+	if json.Unmarshal(raw, &doc) != nil || len(doc) == 0 {
+		return
+	}
+	changed := false
+	for ep := range endpoints {
+		if _, ok := doc[ep]; ok {
+			delete(doc, ep)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if len(doc) == 0 {
+		_ = os.Remove(sidecar)
+		return
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	_ = atomicWritePrivateFile(sidecar, out)
+}
+
+// pruneNativeExpiredLocalAliases 在进程内互斥锁 + sessions.json.lock 双锁保护下复读磁盘 sessions.json，
+// 仅删除 name 与 endpoint 均与先前持锁核验的过期死别名精确匹配的条目，并同步清理旁路运行时映射。
+func (p *CLIProfile) pruneNativeExpiredLocalAliases(expired map[string]string) {
+	if p == nil || len(expired) == 0 {
+		return
+	}
+	mu := cliSessionsMutex(p.home)
+	mu.Lock()
+	defer mu.Unlock()
+
+	unlock, err := acquireCLISessionsFileLock(p.home)
+	if err != nil {
+		return
+	}
+	defer unlock()
+
+	sessionsPath := filepath.Join(p.home, "sessions.json")
+	raw, rErr := os.ReadFile(sessionsPath)
+	if rErr != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return
+	}
+	prunedEndpoints := make(map[string]bool, len(expired))
+	changed := false
+	for name, expectEP := range expired {
+		entryRaw, ok := doc[name]
+		if !ok {
+			continue
+		}
+		var item struct {
+			Endpoint string `json:"endpoint"`
+		}
+		if json.Unmarshal(entryRaw, &item) != nil {
+			continue
+		}
+		if strings.TrimSpace(item.Endpoint) != strings.TrimSpace(expectEP) {
+			// 磁盘条目已变更（如刚复用同名建出新实例），严禁误删。
+			continue
+		}
+		delete(doc, name)
+		if ep := strings.TrimSpace(expectEP); ep != "" {
+			prunedEndpoints[ep] = true
+		}
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	if out, mErr := json.MarshalIndent(doc, "", "  "); mErr == nil {
+		out = append(out, '\n')
+		if atomicWritePrivateFile(sessionsPath, out) == nil {
+			pruneExpiredPublicRuntimeSidecar(p.home, prunedEndpoints)
+		}
+	}
+}
+
+func normalizeRuntimeProxyURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+}
+
+// resolveTunnelEndpointForPublicRuntime 在谷歌公开异步接口未返回 connectionInfo.endpoint
+// （导致 Endpoint 暂为 runtimeID）时，反查 /tun/m/assignments 解析真实隧道端点（如 gpu-g4-s-...）。
+// 优先按代理地址或令牌精确匹配；其次在排除先验与已认领端点后仅当同型号新增唯一时认领；
+// 未命中则保留原回退值，绝不误删刚刚抢到的运行中实例。
+func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
+	ctx context.Context,
+	dialFn DialContextFunc,
+	token string,
+	runtimeID string,
+	item ListedAssignment,
+	priorEndpoints map[string]bool,
+	claimedEndpoints map[string]string,
+) (string, RuntimeProxyInfo) {
+	if p == nil || item.Endpoint != runtimeID || strings.TrimSpace(runtimeID) == "" {
+		return item.Endpoint, item.RuntimeProxyInfo
+	}
+	wantURL := normalizeRuntimeProxyURL(item.RuntimeProxyInfo.URL)
+	wantTok := strings.TrimSpace(item.RuntimeProxyInfo.Token)
+	activeDial := dialFn
+	lifeCtx := cliLifetime(ctx)
+	waits := []time.Duration{0, 350 * time.Millisecond, 700 * time.Millisecond, 1100 * time.Millisecond}
+
+	queryOnce := func(dial DialContextFunc, tok string) ([]ListedAssignment, string, error) {
+		qCtx, cancel := context.WithTimeout(lifeCtx, 10*time.Second)
+		defer cancel()
+		client, cleanup, err := p.nativeColabClient(dial, 10*time.Second)
+		if err != nil {
+			return nil, tok, err
+		}
+		defer cleanup()
+		rows, err := client.ListAssignments(qCtx, tok)
+		if err != nil && isNativeHTTP401(err) {
+			if refreshed, rErr := p.nativeAccessToken(qCtx, dial, true); rErr == nil {
+				tok = refreshed
+				rows, err = client.ListAssignments(qCtx, tok)
+			}
+		}
+		return rows, tok, err
+	}
+
+	for _, wait := range waits {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-lifeCtx.Done():
+				timer.Stop()
+				return item.Endpoint, item.RuntimeProxyInfo
+			}
+		}
+		if lifeCtx.Err() != nil {
+			return item.Endpoint, item.RuntimeProxyInfo
+		}
+		rows, nextTok, err := queryOnce(activeDial, token)
+		if nextTok != "" {
+			token = nextTok
+		}
+		if err != nil && activeDial != nil {
+			activeDial = nil
+			rows, nextTok, err = queryOnce(nil, token)
+			if nextTok != "" {
+				token = nextTok
+			}
+		}
+		if err != nil || len(rows) == 0 {
+			continue
+		}
+		var (
+			exactMatch *ListedAssignment
+			uniqueNew  []ListedAssignment
+		)
+		for i := range rows {
+			a := rows[i]
+			ep := strings.TrimSpace(a.Endpoint)
+			if ep == "" || ep == runtimeID || !cliEndpointValue.MatchString(ep) {
+				continue
+			}
+			if item.Accelerator != "" && a.Accelerator != "" && !strings.EqualFold(a.Accelerator, item.Accelerator) {
+				continue
+			}
+			candURL := normalizeRuntimeProxyURL(a.RuntimeProxyInfo.URL)
+			candTok := strings.TrimSpace(a.RuntimeProxyInfo.Token)
+			if (wantURL != "" && candURL != "" && candURL == wantURL) || (wantTok != "" && candTok != "" && candTok == wantTok) {
+				cp := a
+				cp.Endpoint = ep
+				exactMatch = &cp
+				break
+			}
+			if !priorEndpoints[ep] && claimedEndpoints[ep] == "" {
+				cp := a
+				cp.Endpoint = ep
+				uniqueNew = append(uniqueNew, cp)
+			}
+		}
+		chosen := exactMatch
+		if chosen == nil && len(uniqueNew) == 1 {
+			chosen = &uniqueNew[0]
+		}
+		if chosen != nil {
+			proxy := item.RuntimeProxyInfo
+			if strings.TrimSpace(proxy.URL) == "" {
+				proxy.URL = chosen.RuntimeProxyInfo.URL
+			}
+			if strings.TrimSpace(proxy.Token) == "" {
+				proxy.Token = chosen.RuntimeProxyInfo.Token
+				if proxy.TokenExpiresInSeconds <= 0 {
+					proxy.TokenExpiresInSeconds = chosen.RuntimeProxyInfo.TokenExpiresInSeconds
+				}
+			}
+			return chosen.Endpoint, proxy
+		}
+	}
+	return item.Endpoint, item.RuntimeProxyInfo
+}
+
 func (p *CLIProfile) nativeAssignSession(
 	ctx context.Context,
 	name string,
@@ -576,6 +798,19 @@ func (p *CLIProfile) nativeAssignSession(
 	highMem bool,
 	dialFn DialContextFunc,
 	receipt *AllocationReceipt,
+) (*CLIListedSession, bool, error) {
+	return p.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, dialFn, receipt, nil, nil)
+}
+
+func (p *CLIProfile) nativeAssignSessionWithBatch(
+	ctx context.Context,
+	name string,
+	accelerator string,
+	highMem bool,
+	dialFn DialContextFunc,
+	receipt *AllocationReceipt,
+	priorEndpoints map[string]bool,
+	claimedEndpoints map[string]string,
 ) (*CLIListedSession, bool, error) {
 	reqTimeout := time.Duration(cliRequestTimeoutSeconds()) * time.Second
 	if reqTimeout <= 0 {
@@ -590,7 +825,7 @@ func (p *CLIProfile) nativeAssignSession(
 	if quotaProject := p.QuotaProject(); quotaProject != "" && !CLIAsyncAllocDisabled() {
 		if lease, ok := defaultCLIAsyncQuotaLimiter.tryAcquireAsyncSlot(p.home, cliAsyncQuotaNow()); ok {
 			sess, sentPost, fallback, asyncErr := p.nativeAssignSessionAsync(
-				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease,
+				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease, priorEndpoints, claimedEndpoints,
 			)
 			if !fallback {
 				return sess, sentPost, asyncErr
@@ -775,6 +1010,8 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	token string,
 	reqTimeout time.Duration,
 	lease *cliAsyncSlotLease,
+	priorEndpoints map[string]bool,
+	claimedEndpoints map[string]string,
 ) (session *CLIListedSession, sentPost bool, fallback bool, err error) {
 	defer lease.release()
 	if err := ctx.Err(); err != nil {
@@ -1102,6 +1339,10 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		return nil, true, false, cleanupErr
 	}
 
+	if ep == runtimeID {
+		ep, assignment.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, dialFn, token, runtimeID, assignment, priorEndpoints, claimedEndpoints)
+		assignment.Endpoint = ep
+	}
 	if receipt != nil {
 		receipt.PublicRuntimeID = runtimeID
 		receipt.AllocChannel = AllocChannelAsyncV1Beta

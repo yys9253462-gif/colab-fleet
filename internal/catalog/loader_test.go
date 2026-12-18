@@ -26,7 +26,7 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 	wantCounts := map[string]int{
 		"llm":        16,
 		"uncensored": 12,
-		"image":      9,
+		"image":      17,
 		"video":      8,
 		"audio":      9,
 	}
@@ -79,6 +79,18 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 	senseVoice, ok := cat.Get("model-funasr-sensevoice-small")
 	if !ok || senseVoice.Protocol() != ProtocolAudioTranscriptions || senseVoice.DefaultGPU != "T4-16GB" {
 		t.Fatalf("SenseVoice-Small 语音转写声明异常: ok=%v proto=%s spec=%+v", ok, senseVoice.Protocol(), senseVoice)
+	}
+	h3Img, ok := cat.Get("model-minimax-h3-image")
+	if !ok || h3Img.Protocol() != ProtocolImage || h3Img.Workflow.PipelineKind != "modular_minimax_h3_image" || h3Img.Workflow.GatedAccess {
+		t.Fatalf("MiniMax-H3-Image 声明异常: ok=%v spec=%+v", ok, h3Img)
+	}
+	flux3, ok := cat.Get("model-flux3-image-klein")
+	if !ok || flux3.Protocol() != ProtocolImage || flux3.Workflow.PipelineKind != "modular_flux3_distilled" || !flux3.Workflow.GatedAccess {
+		t.Fatalf("FLUX.3 Image Klein 声明异常: ok=%v spec=%+v", ok, flux3)
+	}
+	flux24b, ok := cat.Get("model-flux2-dev-4bit")
+	if !ok || flux24b.Protocol() != ProtocolImage || flux24b.Workflow.GatedAccess {
+		t.Fatalf("FLUX.2-dev 4-bit 免门禁声明异常: ok=%v spec=%+v", ok, flux24b)
 	}
 }
 

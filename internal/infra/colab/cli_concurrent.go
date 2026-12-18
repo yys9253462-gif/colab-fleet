@@ -145,26 +145,27 @@ type cliAllocationGroup struct {
 	claimed       map[string]string // 端点对应本批已确认的会话别名
 	preclaimed    map[string]string // reconcile 提前核验并预占的端点->别名，待原协程在 accept 中一次性认领
 
-	drained          chan struct{}
-	released         chan struct{}
-	unattributed     bool
-	pending          []string
-	outstanding      map[string]bool // 仅记录实际进入 new 且未获确切成功或拒绝回执的申请
-	retryBlocked     bool
-	hasUnconfirmed   bool // 本批确实存在尚未确认归属或释放的待核对不确定路
-	proxyLostPending int  // 发出 new 后代理中断的出口数，每路只归入代理中断或取消之一
-	proxyLostNames   map[string]bool
-	healthy          []cliReadRoute
-	pendingRoutes    []cliReadRoute
-	cancelledPending int
-	cancelledNames   map[string]bool
-	timeoutPending   map[string]string
-	timeoutSent      map[string]time.Time // 超时申请的发出时间
-	verifiedNoExtra  bool
-	verifiedTimeout  bool // 仅当真正完成 60 秒 checkTimeout 核对并确认无新增时置真
-	once             sync.Once
-	recovered        map[string]CLIListedSession
-	checkErr         error
+	drained             chan struct{}
+	released            chan struct{}
+	unattributed        bool
+	pending             []string
+	outstanding         map[string]bool // 仅记录实际进入 new 且未获确切成功或拒绝回执的申请
+	retryBlocked        bool
+	preflightSharedFail bool // 首路共享预检出现账号/基线级失败（非单代理故障），拦截晚到兄弟路重开新批
+	hasUnconfirmed      bool // 本批确实存在尚未确认归属或释放的待核对不确定路
+	proxyLostPending    int  // 发出 new 后代理中断的出口数，每路只归入代理中断或取消之一
+	proxyLostNames      map[string]bool
+	healthy             []cliReadRoute
+	pendingRoutes       []cliReadRoute
+	cancelledPending    int
+	cancelledNames      map[string]bool
+	timeoutPending      map[string]string
+	timeoutSent         map[string]time.Time // 超时申请的发出时间
+	verifiedNoExtra     bool
+	verifiedTimeout     bool // 仅当真正完成 60 秒 checkTimeout 核对并确认无新增时置真
+	once                sync.Once
+	recovered           map[string]CLIListedSession
+	checkErr            error
 }
 
 var cliAllocations = struct {
@@ -192,6 +193,9 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 		case <-cliLifetime(ctx).Done():
 			return nil, nil, context.Canceled
 		case <-g.released:
+			if g.sharedPreflightFailed() {
+				return nil, nil, ErrAllocationPeerPreflightSkipped
+			}
 			if stopRetry, _ := g.retryStatus(); stopRetry {
 				return nil, nil, context.Canceled
 			}
@@ -261,6 +265,11 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 				runner = p.directRunner()
 			}
 			g.err = g.snapshot(preflightCtx, runner, dial, receipt)
+		}
+		if isSharedPreflightFail(g.err) {
+			cliAllocations.Lock()
+			g.preflightSharedFail = true
+			cliAllocations.Unlock()
 		}
 		close(g.ready)
 	} else {
@@ -332,10 +341,31 @@ func (g *cliAllocationGroup) releaseLocked(home string) {
 	close(g.released)
 }
 
+func isSharedPreflightFail(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrCLIProxyFailed) {
+		return false
+	}
+	return errors.Is(err, ErrAllocationPreflight) ||
+		errors.Is(err, ErrAuth) ||
+		errors.Is(err, ErrBillingRestricted) ||
+		errors.Is(err, ErrRateLimit) ||
+		errors.Is(err, ErrTooManyAssignments) ||
+		errors.Is(err, ErrCLIUsageRead) ||
+		errors.Is(err, ErrUnlocatedCount) ||
+		errors.Is(err, ErrUnlocatedRate) ||
+		errors.Is(err, ErrRuntimeCleanupUnconfirmed)
+}
+
 func (g *cliAllocationGroup) retryStatus() (stopRetry, hasUnconfirmed bool) {
 	cliAllocations.Lock()
 	defer cliAllocations.Unlock()
 	return g.retryBlocked, g.hasUnconfirmed
+}
+
+func (g *cliAllocationGroup) sharedPreflightFailed() bool {
+	cliAllocations.Lock()
+	defer cliAllocations.Unlock()
+	return g.preflightSharedFail
 }
 
 func (g *cliAllocationGroup) hasUnconfirmedPendingLocked() bool {
@@ -423,6 +453,13 @@ func (g *cliAllocationGroup) snapshot(base context.Context, p *CLIProfile, dial 
 	if err != nil {
 		return err
 	}
+	if receipt.canReview() && len(pruned) > 0 {
+		// 与准备阶段一致，在持账号锁核清云端清单后原子剪除创建超 10 分钟的死别名，
+		// 避免原生只读清单与 checkDispatchBaseline 长期失配陷入永久 ErrAllocationPreflight 死循环。
+		if aliasErr := p.checkLocalAliases(ctx, pruned, rows); aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
+			return aliasErr
+		}
+	}
 	inRows := make(map[string]bool, len(rows))
 	for _, s := range rows {
 		inRows[s.Endpoint] = true
@@ -455,8 +492,8 @@ func (g *cliAllocationGroup) snapshot(base context.Context, p *CLIProfile, dial 
 		}
 	}
 	g.reviewedSnapshot = receipt.canReview()
-	g.snapshotLocal = maps.Clone(local)
-	return receipt.checkDispatchBaseline(g.before, local)
+	g.snapshotLocal = maps.Clone(pruned)
+	return receipt.checkDispatchBaseline(g.before, pruned)
 }
 
 func (g *cliAllocationGroup) accept(name string, s CLIListedSession, cause error) (*CLIListedSession, error) {
@@ -546,7 +583,11 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		cause          error
 	)
 	if nativeMode {
-		nativeSession, nativeSentPost, cause = runner.nativeAssignSession(ctx, name, accelerator, highMem, dialFn, receipt)
+		cliAllocations.Lock()
+		priorSnap := maps.Clone(g.priorEndpoints)
+		claimedSnap := maps.Clone(g.claimed)
+		cliAllocations.Unlock()
+		nativeSession, nativeSentPost, cause = runner.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, dialFn, receipt, priorSnap, claimedSnap)
 	} else {
 		runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 		cause = runner.runCLINew(runCtx, name, accelerator, highMem, bridge)

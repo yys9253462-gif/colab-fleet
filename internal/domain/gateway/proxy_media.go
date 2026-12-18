@@ -119,8 +119,10 @@ func (s *Service) handleJSONMediaForward(
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
 		}
+		var origPrompt, expandedPrompt, enhancerModel string
 		if modality == "image" {
 			ApplyTuningToImagePayload(forward, target.Tuning)
+			origPrompt, expandedPrompt, enhancerModel = s.maybeEnhanceImagePrompt(r.Context(), cfg, key, target, forward)
 		} else {
 			ApplyTuningToVideoPayload(forward, target.Tuning)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
@@ -133,6 +135,9 @@ func (s *Service) handleJSONMediaForward(
 
 		body, respHeaders, callErr := s.postJSONToTarget(r.Context(), target, upstreamPath, label, forward, timeout)
 		if callErr == nil {
+			if modality == "image" && expandedPrompt != "" {
+				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
+			}
 			s.RecordNodeSuccess(target.NodeID)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,

@@ -229,6 +229,8 @@ type RuntimeTuning struct {
 	Frames          *int     `json:"frames,omitempty"`
 	FPS             *int     `json:"fps,omitempty"`
 	N               *int     `json:"n,omitempty"`
+	NegativePrompt  string   `json:"negative_prompt,omitempty"`
+	EnhancePrompt   *bool    `json:"enhance_prompt,omitempty"`
 	Voice           string   `json:"voice,omitempty"`
 	Speed           *float64 `json:"speed,omitempty"`
 	ResponseFormat  string   `json:"response_format,omitempty"`

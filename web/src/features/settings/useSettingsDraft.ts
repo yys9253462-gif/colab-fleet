@@ -42,6 +42,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   });
   const form = reactive(editableFields());
   const proxyInput = ref("");
+  const hfTokenInput = ref("");
 
   // 告警或备份也会刷新配置。保留用户正在编辑的字段，其余字段跟随最新服务端值。
   watch(query.data, (saved, previous) => {
@@ -59,19 +60,23 @@ function createSettingsDraft(enabled: Ref<boolean>) {
     if (!query.data.value) return;
     Object.assign(form, editableFields(query.data.value));
     proxyInput.value = "";
+    hfTokenInput.value = "";
   }
 
   const changes = computed(() => {
     if (!query.data.value) return {};
     const saved = normalizedFields(editableFields(query.data.value));
     const draft = normalizedFields(form);
-    const patch: Partial<Fields> = {};
+    const patch: Record<string, unknown> = {};
     function includeChanged<K extends keyof Fields>(key: K) {
       if (draft[key] !== saved[key]) patch[key] = draft[key];
     }
     keys.forEach(includeChanged);
     const proxy = proxyInput.value.trim();
-    return proxy ? { ...patch, default_proxy_url: proxy } : patch;
+    if (proxy) patch.default_proxy_url = proxy;
+    const hfTok = hfTokenInput.value.trim();
+    if (hfTok) patch.hf_token = hfTok;
+    return patch;
   });
   const dirty = computed(() => Object.keys(changes.value).length > 0);
 
@@ -86,6 +91,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
       const modeChanged = saved.mode !== previousMode;
       Object.assign(form, editableFields(saved));
       proxyInput.value = "";
+      hfTokenInput.value = "";
       queryClient.setQueryData(queryKey, saved);
       auth.syncRuntimeMode(saved.mode);
       ui.applySystemSettings({ siteTitle: saved.site_title, privacyMaskDefault: saved.privacy_mask_default });
@@ -112,8 +118,19 @@ function createSettingsDraft(enabled: Ref<boolean>) {
     onError: error => ui.notify("error", "清空默认代理失败", error.message)
   });
 
-  const busy = computed(() => save.isPending.value || clearProxy.isPending.value);
-  return { query, form, dirty, proxyInput, save, reset, clearProxy, busy };
+  const clearHFToken = useMutation({
+    mutationFn: () => apiFetch<Settings>("/api/settings", { method: "PATCH", body: { hf_token: "" } }),
+    onSuccess: saved => {
+      hfTokenInput.value = "";
+      queryClient.setQueryData(queryKey, saved);
+      void queryClient.invalidateQueries({ queryKey });
+      ui.notify("success", "已清空 HuggingFace 门禁访问令牌");
+    },
+    onError: error => ui.notify("error", "清空 HuggingFace 令牌失败", error.message)
+  });
+
+  const busy = computed(() => save.isPending.value || clearProxy.isPending.value || clearHFToken.isPending.value);
+  return { query, form, dirty, proxyInput, hfTokenInput, save, reset, clearProxy, clearHFToken, busy };
 }
 
 const draftKey: InjectionKey<ReturnType<typeof createSettingsDraft>> = Symbol("设置草稿");

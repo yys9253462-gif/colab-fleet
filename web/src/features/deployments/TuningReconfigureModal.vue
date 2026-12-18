@@ -63,6 +63,8 @@ const EMPTY_TUNING = {
   guidance_scale: "",
   seed: "",
   n: null as number | null,
+  negative_prompt: "",
+  enhance_prompt: "" as "" | "on" | "off",
   voice: "",
   speed: "",
   response_format: ""
@@ -190,6 +192,8 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
     tuning.guidance_scale = rt.guidance_scale != null ? String(rt.guidance_scale) : "";
     tuning.seed = rt.seed != null ? String(rt.seed) : "";
     tuning.n = rt.n ?? null;
+    tuning.negative_prompt = rt.negative_prompt || "";
+    tuning.enhance_prompt = rt.enhance_prompt === true ? "on" : rt.enhance_prompt === false ? "off" : "";
     const caps = audioCaps.value;
     tuning.voice = persistedVoice(caps, rt.voice) ?? "";
     tuning.speed = caps.speed && rt.speed != null ? String(rt.speed) : "";
@@ -312,12 +316,18 @@ async function handleSave(): Promise<void> {
         payload.resolution = tuning.resolution || undefined;
         payload.guidance_scale = numOrUndef(tuning.guidance_scale);
         payload.seed = numOrUndef(tuning.seed);
+        if (tuning.negative_prompt.trim()) payload.negative_prompt = tuning.negative_prompt.trim();
+        if (tuning.enhance_prompt === "on") payload.enhance_prompt = true;
+        else if (tuning.enhance_prompt === "off") payload.enhance_prompt = false;
       } else if (protocol.value === "openai-image") {
         payload.resolution = tuning.resolution || undefined;
         payload.steps = numOrUndef(tuning.steps);
         payload.n = tuning.n ?? undefined;
         payload.guidance_scale = numOrUndef(tuning.guidance_scale);
         payload.seed = numOrUndef(tuning.seed);
+        if (tuning.negative_prompt.trim()) payload.negative_prompt = tuning.negative_prompt.trim();
+        if (tuning.enhance_prompt === "on") payload.enhance_prompt = true;
+        else if (tuning.enhance_prompt === "off") payload.enhance_prompt = false;
       } else {
         const caps = audioCaps.value;
         if (!caps.speech) throw new Error("转写服务的语言与输出格式在上传录音时设置。");

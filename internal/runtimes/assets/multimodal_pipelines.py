@@ -16,6 +16,7 @@ def _load_pipeline_locked():
                 or idx_cls == "MiniMaxH3ModularPipeline"
                 or MODEL_ID.lower() == "minimaxai/minimax-h3"
             )
+            modular_img_kind = _detect_modular_image_kind(PIPELINE_KIND_HINT, idx_cls, MODEL_ID) if MODALITY == "image" else ""
             if is_minimax_modular:
                 from diffusers import ComponentsManager, ModularPipeline
 
@@ -32,6 +33,17 @@ def _load_pipeline_locked():
                     manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "modular_minimax_h3"
+            elif modular_img_kind:
+                pipe, mod_kind = _load_modular_image_pipeline(modular_img_kind, MODEL_DIR, dtype, torch)
+                _PIPELINE = pipe
+                _PIPELINE_KIND = mod_kind
+            elif MODALITY == "image" and _is_bnb_quantized_diffusers(MODEL_DIR, MODEL_ID):
+                from diffusers import DiffusionPipeline
+
+                pipe = _load_bnb_diffusers_pipeline(DiffusionPipeline, MODEL_DIR, dtype, torch)
+                _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
+                _PIPELINE = pipe
+                _PIPELINE_KIND = "diffusers"
             else:
                 from diffusers import DiffusionPipeline
 
@@ -94,8 +106,9 @@ def _load_pipeline_locked():
                     if load_opts["is_sdxl"] or free_gb < 24.0 or (0.0 < load_opts["sys_ram_gb"] <= 20.0):
                         if hasattr(pipe, "enable_attention_slicing"):
                             pipe.enable_attention_slicing()
+                    # 大显存旗舰卡（>=32GB）生图关闭强制分块解码，保留单次整帧无接缝高保真画质；视频与中小显存卡继续启用防 OOM
                     vae = getattr(pipe, "vae", None)
-                    if vae is not None:
+                    if vae is not None and (MODALITY == "video" or load_opts["is_sdxl"] or free_gb < 32.0):
                         if hasattr(vae, "enable_slicing"):
                             vae.enable_slicing()
                         if hasattr(vae, "enable_tiling"):
@@ -321,6 +334,9 @@ class _ImgReq(BaseModel):
     num_inference_steps: Optional[int] = Field(default=None, ge=1, le=200)
     steps: Optional[int] = Field(default=None, ge=1, le=200)
     guidance_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
+    true_cfg_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
+    negative_prompt: Optional[str] = Field(default=None, max_length=4000)
+    enhance_prompt: Optional[bool] = Field(default=None)
     seed: Optional[int] = Field(default=None, ge=0, le=2147483647)
 
 
@@ -336,6 +352,9 @@ class _VidReq(BaseModel):
     num_inference_steps: Optional[int] = Field(default=None, ge=1, le=200)
     steps: Optional[int] = Field(default=None, ge=1, le=200)
     guidance_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
+    true_cfg_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
+    negative_prompt: Optional[str] = Field(default=None, max_length=4000)
+    enhance_prompt: Optional[bool] = Field(default=None)
     seed: Optional[int] = Field(default=None, ge=0, le=2147483647)
     image_url: Optional[str] = None
 

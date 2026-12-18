@@ -417,7 +417,7 @@ def _assert_pipeline_components_ready(pipe: Any, kind: str, model_dir: str) -> N
     # 通用防假就绪硬校验（BUG-91）：核验模块化管线与扩散管线所有索引声明的非空关键组件绝不为 None，杜绝静默缺包报假绿灯
     if pipe is None:
         raise RuntimeError("模型管线对象为空（None），加载未成功")
-    if kind not in {"modular_minimax_h3", "modular_minimax_music3", "diffusers"}:
+    if kind not in {"modular_minimax_h3", "modular_minimax_h3_image", "modular_flux3_distilled", "modular_flux3", "modular_minimax_music3", "diffusers"}:
         return
 
     declared_non_null: List[str] = []
@@ -464,6 +464,12 @@ def _assert_pipeline_components_ready(pipe: Any, kind: str, model_dir: str) -> N
 
     if kind == "modular_minimax_h3":
         for req_ck in ("processor", "text_encoder", "transformer", "vae"):
+            has_slot = (isinstance(comps_dict, dict) and req_ck in comps_dict) or hasattr(pipe, req_ck)
+            val = comps_dict.get(req_ck) if (isinstance(comps_dict, dict) and req_ck in comps_dict) else getattr(pipe, req_ck, None)
+            if has_slot and val is None and req_ck not in missing:
+                missing.append(req_ck)
+    elif kind in {"modular_minimax_h3_image", "modular_flux3_distilled", "modular_flux3"}:
+        for req_ck in ("text_encoder", "transformer", "vae"):
             has_slot = (isinstance(comps_dict, dict) and req_ck in comps_dict) or hasattr(pipe, req_ck)
             val = comps_dict.get(req_ck) if (isinstance(comps_dict, dict) and req_ck in comps_dict) else getattr(pipe, req_ck, None)
             if has_slot and val is None and req_ck not in missing:

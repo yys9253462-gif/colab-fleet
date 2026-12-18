@@ -407,7 +407,7 @@ try:
     import diffusers
 except Exception:
     sys.exit(15)
-is_mod = hint in {"modular_minimax_h3", "modular_minimax_music3"} or cls_name in {"MiniMaxH3ModularPipeline", "MiniMaxMusic3ModularPipeline"}
+is_mod = hint in {"modular_minimax_h3", "modular_minimax_h3_image", "modular_flux3_distilled", "modular_flux3", "modular_minimax_music3"} or cls_name in {"MiniMaxH3ModularPipeline", "MiniMaxH3ImageModularPipeline", "Flux3DistilledModularPipeline", "Flux3ModularPipeline", "MiniMaxMusic3ModularPipeline"}
 if is_mod:
     if not (hasattr(diffusers, "ModularPipeline") and hasattr(diffusers, "ComponentsManager")):
         sys.exit(15)
@@ -418,6 +418,10 @@ if is_mod:
                 if cc and not hasattr(diffusers, cc):
                     sys.exit(15)
     if ("minimax-music" in repo_low or hint == "modular_minimax_music3") and not hasattr(diffusers, "MiniMaxMusic3ConditionEncoder"):
+        sys.exit(15)
+    if ("minimax-h3-image" in repo_low or hint == "modular_minimax_h3_image") and not hasattr(diffusers, "MiniMaxH3ImageTransformer2DModel"):
+        sys.exit(15)
+    if ("flux-3-image" in repo_low or hint in {"modular_flux3_distilled", "modular_flux3"}) and not hasattr(diffusers, "Flux3Transformer2DModel"):
         sys.exit(15)
 elif cls_name and not hasattr(diffusers, cls_name):
     sys.exit(15)

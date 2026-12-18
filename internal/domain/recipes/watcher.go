@@ -3,6 +3,7 @@ package recipes
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -12,6 +13,8 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 const (
@@ -138,6 +141,56 @@ func resolveHFEnvFromOS() (hfEndpoint, hfToken string) {
 		}
 	}
 	return hfEndpoint, hfToken
+}
+
+// resolveHFEnv 按「当次显式传入 > 系统加密设置 > 宿主机环境变量」优先级解析 HuggingFace 镜像地址与访问令牌。
+func (s *Service) resolveHFEnv(ctx context.Context, overrideToken string) (hfEndpoint, hfToken string) {
+	hfEndpoint, envToken := resolveHFEnvFromOS()
+	if tok := strings.TrimSpace(overrideToken); tok != "" {
+		return hfEndpoint, tok
+	}
+	if s.store != nil && s.vault != nil {
+		var raw string
+		if err := s.store.Reader().QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'hf_token_encrypted'`).Scan(&raw); err == nil {
+			var enc string
+			if json.Unmarshal([]byte(raw), &enc) == nil && strings.TrimSpace(enc) != "" {
+				if plain, decErr := s.vault.Decrypt(enc); decErr == nil && strings.TrimSpace(plain) != "" {
+					return hfEndpoint, strings.TrimSpace(plain)
+				}
+			}
+		}
+	}
+	return hfEndpoint, envToken
+}
+
+// saveEncryptedHFToken 将用户确认保存的 HuggingFace 令牌经主密钥加密后写入系统设置表（绝不明文落库）。
+func (s *Service) saveEncryptedHFToken(ctx context.Context, rawToken string) error {
+	clean, err := runtimes.SanitizeShellValue(rawToken, "hf_token")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrBadRequest, err)
+	}
+	if clean == "" {
+		return nil
+	}
+	if s.vault == nil {
+		return fmt.Errorf("%w: 加密保险箱未就绪，无法保存 HuggingFace 令牌", ErrConflict)
+	}
+	enc, err := s.vault.Encrypt(clean)
+	if err != nil {
+		return fmt.Errorf("加密保存 HuggingFace 令牌失败: %w", err)
+	}
+	valJSON, err := json.Marshal(enc)
+	if err != nil {
+		return err
+	}
+	nowISO := s.nowISO()
+	return db.RunWithRetry(ctx, 5, func() error {
+		_, execErr := s.store.SQL.ExecContext(ctx, `
+INSERT INTO system_settings (key, value_json, updated_at) VALUES ('hf_token_encrypted', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+			string(valJSON), nowISO)
+		return execErr
+	})
 }
 
 // expectedLogFileForDeployment 根据部署所使用的引擎类型与端口推导唯一对应的远端日志文件名（由探针在当前用户私有 0700 目录解析），严防串读旧部署日志。

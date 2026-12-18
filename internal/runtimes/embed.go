@@ -128,10 +128,11 @@ func AllAssets() (map[string][]byte, error) {
 	return out, nil
 }
 
-// MultimodalServerSource 将四段 <=500 行内嵌 Python 模块无缝拼装为完整的远端多模态服务端源码。
+// MultimodalServerSource 将分段 <=500 行内嵌 Python 模块无缝拼装为完整的远端多模态服务端源码。
 func MultimodalServerSource() string {
 	parts := []string{
 		mustReadAsset("multimodal_core.py"),
+		mustReadAsset("multimodal_image_flagships.py"),
 		mustReadAsset("multimodal_pipelines.py"),
 		mustReadAsset("multimodal_video_image.py"),
 		mustReadAsset("multimodal_voices.py"),
@@ -468,9 +469,16 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	}
 	if pipeKind == "" {
 		low := strings.ToLower(modelID)
-		if low == "minimaxai/minimax-h3" {
+		switch {
+		case low == "minimaxai/minimax-h3":
 			pipeKind = "modular_minimax_h3"
-		} else if strings.Contains(low, "minimax-music") {
+		case low == "minimaxai/minimax-h3-image":
+			pipeKind = "modular_minimax_h3_image"
+		case low == "black-forest-labs/flux-3-image-klein":
+			pipeKind = "modular_flux3_distilled"
+		case low == "black-forest-labs/flux-3-image-klein-base":
+			pipeKind = "modular_flux3"
+		case strings.Contains(low, "minimax-music"):
 			pipeKind = "modular_minimax_music3"
 		}
 	}

@@ -229,6 +229,12 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
 		return nil, nil, nil, aliasErr
 	}
+	if review && len(postLocal) > 0 {
+		// 保持返回给预检快照的 postLocal 与磁盘剪除后的 sessions.json 一致，避免紧随其后的批组复用误失效。
+		if refreshed, rErr := p.localSessionIndex(); rErr == nil {
+			postLocal = refreshed
+		}
+	}
 	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	info, err := p.usage(usageCtx)
@@ -244,9 +250,10 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 }
 
 // 仅在名称和端点都不在官方清单中、且同一会话的创建记录证明已超过十分钟时，
-// 才能忽略本地别名。仅修改本次持锁快照，不改写 CLI 的 sessions.json。
+// 才能安全忽略并在 sessions.json.lock 双锁复读后原子剪除死别名（及旁路映射中的对应死端点）。
 func (p *CLIProfile) checkLocalAliases(ctx context.Context, local map[string]CLIListedSession, rows []CLIListedSession) error {
 	var recent bool
+	var expired map[string]string
 	for name, item := range local {
 		found, err := cliOwner(rows, name, item.Endpoint)
 		if err != nil {
@@ -260,7 +267,14 @@ func (p *CLIProfile) checkLocalAliases(ctx context.Context, local map[string]CLI
 			recent = true
 			continue
 		}
+		if expired == nil {
+			expired = make(map[string]string)
+		}
+		expired[name] = item.Endpoint
 		delete(local, name)
+	}
+	if len(expired) > 0 {
+		p.pruneNativeExpiredLocalAliases(expired)
 	}
 	if recent {
 		return ErrAllocationPreflight

@@ -203,6 +203,10 @@ const onlineModelOptions = computed(() => {
   return Array.from(grouped.values());
 });
 
+const onlineChatModels = computed(() =>
+  onlineModelOptions.value.filter((item) => item.tab === "chat").map((item) => item.modelName)
+);
+
 const currentTabOnlineDeps = computed(() =>
   onlineDeployments.value.filter((d) => {
     const tab = getDepTab(d);
@@ -921,6 +925,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-prompt="prefillPrompt"
+      :online-chat-models="onlineChatModels"
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"

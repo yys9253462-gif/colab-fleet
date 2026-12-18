@@ -107,6 +107,10 @@ func (a *cardAttempt) failed(err error, retry bool) {
 		outcome, detail = "skipped", "任务挂起中，本次申请未发出"
 	case errors.Is(err, colab.ErrAllocationPeerPreflightSkipped):
 		outcome, detail = "skipped", "同批首个出口预检未通过，本出口未拨号跳过"
+	case errors.Is(err, colab.ErrAllocationPreflight):
+		outcome, detail = "skipped", "申请前清单或用量校验未通过，未发出创建请求"
+	case errors.Is(err, colab.ErrCLIUsageRead):
+		outcome, detail = "skipped", "暂时无法读取官方 CLI 用量，未发出创建请求"
 	case !a.receipt.Started && errors.As(err, &apiErr):
 		detail = fmt.Sprintf("准备申请时官方接口返回 HTTP %d，未发出创建请求", apiErr.StatusCode)
 	case errors.As(err, &opErr):

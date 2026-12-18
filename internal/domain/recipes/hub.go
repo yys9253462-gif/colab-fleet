@@ -213,7 +213,7 @@ func (s *Service) SearchHubModels(ctx context.Context, query, category, sortBy s
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("User-Agent", "colab-nexus-v2/1.0")
-	if _, tok := resolveHFEnvFromOS(); tok != "" && httpReq.URL.Scheme == "https" && strings.EqualFold(httpReq.URL.Host, "huggingface.co") {
+	if _, tok := s.resolveHFEnv(ctx, ""); tok != "" && httpReq.URL.Scheme == "https" && strings.EqualFold(httpReq.URL.Host, "huggingface.co") {
 		httpReq.Header.Set("Authorization", "Bearer "+tok)
 	}
 
@@ -355,7 +355,7 @@ func (s *Service) fetchSingleHubModel(ctx context.Context, base, repoID string) 
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("User-Agent", "colab-nexus-v2/1.0")
-	if _, tok := resolveHFEnvFromOS(); tok != "" && httpReq.URL.Scheme == "https" && strings.EqualFold(httpReq.URL.Host, "huggingface.co") {
+	if _, tok := s.resolveHFEnv(ctx, ""); tok != "" && httpReq.URL.Scheme == "https" && strings.EqualFold(httpReq.URL.Host, "huggingface.co") {
 		httpReq.Header.Set("Authorization", "Bearer "+tok)
 	}
 	client := s.hubClient

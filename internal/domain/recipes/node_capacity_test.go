@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
@@ -249,7 +250,7 @@ func TestBuiltinCatalogDefaultsMatchDeploymentMatrix(t *testing.T) {
 			t.Errorf("%s 广场 %.2f GiB / 矩阵 %.2f GiB / 部署 %.2f GiB，显卡档 %d", rec.ID, rec.DefaultVRAMGB, result.RequiredVRAMGB, expected, len(result.Tiers))
 		}
 	}
-	if checked != 54 {
-		t.Errorf("校验了 %d 款内置模型，期望 54", checked)
+	if checked != catalog.ExpectedBuiltinCount {
+		t.Errorf("校验了 %d 款内置模型，期望 %d", checked, catalog.ExpectedBuiltinCount)
 	}
 }

@@ -399,15 +399,15 @@ export function extractRecipeCapabilityBadges(recipe: {
     if (/(edit|修图|编辑|改图|kontext|inpaint)/.test(cleaned)) {
       pushBadge("图像编辑", "indigo");
     }
-    if (/(中文|汉字|海报|排版|qwen-image|glm-image)/.test(cleaned)) {
+    if (/(中文|汉字|海报|排版|qwen-image|glm-image|ernie-image|ideogram)/.test(cleaned)) {
       pushBadge("中文海报", "amber");
     }
     if (/(turbo|klein|schnell|极速|4步|8步|蒸馏)/.test(cleaned)) {
       pushBadge("极速出图", "emerald");
-    } else if (/(非蒸馏|精细采样|2048)/.test(haystack)) {
+    } else if (/(非蒸馏|精细采样|2048|33\.1b|32b|旗舰)/.test(haystack)) {
       pushBadge("旗舰画质", "indigo");
     }
-    if (/(flux|chroma|写实|摄影|人像|电影质感|hidream)/.test(cleaned)) {
+    if (/(flux|chroma|写实|摄影|人像|电影质感|hidream|krea|minimax-h3)/.test(cleaned)) {
       pushBadge("写实画质", "sky");
     }
     return badges;
@@ -474,6 +474,12 @@ const FLAGSHIP_PRIORITY_PATTERNS: readonly RegExp[] = [
   /gpt[-_]?oss[-_]?120b/i,
   /gpt[-_]?oss[-_]?20b/i,
   /minimax[-_]?h3/i,
+  /flux[-_.]?3/i,
+  /flux\.?2[-_]?dev/i,
+  /krea[-_]?2/i,
+  /ideogram[-_]?4\.?6/i,
+  /ernie[-_]?image/i,
+  /qwen[-_]?image[-_]?2512/i,
   /flux\.?2/i,
   /qwen[-_]?image/i,
   /wan2\.?2/i,
@@ -491,7 +497,9 @@ const FLAGSHIP_BADGE_PATTERNS: readonly RegExp[] = [
   /gemma[-_]?4[-_]?31b/i,
   /qwen3[-_]?coder[-_]?next/i,
   /deepseek[-_]?v4/i,
+  /flux[-_.]?3[-_]?image/i,
   /flux\.?2[-_]?dev/i,
+  /ernie[-_]?image/i,
   /qwen[-_]?image/i,
   /wan2\.?2.*a14b/i,
   /minimax[-_]?h3/i,

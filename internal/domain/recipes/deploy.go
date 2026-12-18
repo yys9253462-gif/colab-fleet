@@ -193,7 +193,23 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		}
 	}
 
-	hfEndpoint, hfToken := resolveHFEnvFromOS()
+	reqHFToken := strings.TrimSpace(req.HFToken)
+	if reqHFToken != "" {
+		safeTok, tokErr := runtimes.SanitizeShellValue(reqHFToken, "hf_token")
+		if tokErr != nil {
+			return RecipeDeploymentOut{}, fmt.Errorf("%w: %v", ErrBadRequest, tokErr)
+		}
+		reqHFToken = safeTok
+	}
+	hfEndpoint, hfToken := s.resolveHFEnv(ctx, reqHFToken)
+	if rec.RequiresHFToken && mode == string(core.ModeLive) && hfToken == "" {
+		return RecipeDeploymentOut{}, fmt.Errorf("%w: 该模型属于 HuggingFace 门禁旗舰，请先在部署向导或系统设置中填写 HuggingFace 访问令牌，并确认已在模型主页同意使用协议", ErrBadRequest)
+	}
+	if req.SaveHFToken && reqHFToken != "" {
+		if saveErr := s.saveEncryptedHFToken(ctx, reqHFToken); saveErr != nil {
+			return RecipeDeploymentOut{}, saveErr
+		}
+	}
 	started, err := s.cloudStartForDeployment(ctx, node.ID, mode)
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("核对开卡时间失败: %w", err)

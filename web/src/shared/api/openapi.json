@@ -6827,6 +6827,11 @@
             "description": "是否强制忽略显存与磁盘安全防爆拦截",
             "type": "boolean"
           },
+          "hf_token": {
+            "description": "可选 HuggingFace 门禁访问令牌（仅用于本次渲染启动脚本，不落入部署参数或日志明文）",
+            "maxLength": 512,
+            "type": "string"
+          },
           "node_id": {
             "description": "指定目标显卡节点编号（留空则优先自动选择空闲够用显卡）",
             "type": "string"
@@ -6843,6 +6848,10 @@
           },
           "replace_existing": {
             "description": "是否自动替换目标节点上已运行的旧活跃部署并释放显存与旧专属密钥",
+            "type": "boolean"
+          },
+          "save_hf_token": {
+            "description": "是否将本次填写的 HuggingFace 令牌加密保存至系统设置以便后续复用",
             "type": "boolean"
           }
         },
@@ -7018,6 +7027,10 @@
           },
           "release_label": {
             "type": "string"
+          },
+          "requires_hf_token": {
+            "description": "该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议",
+            "type": "boolean"
           },
           "schema_version": {
             "type": "string"
@@ -7223,6 +7236,10 @@
           },
           "release_label": {
             "type": "string"
+          },
+          "requires_hf_token": {
+            "description": "该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议",
+            "type": "boolean"
           },
           "source_url": {
             "type": "string"
@@ -7816,6 +7833,9 @@
       "RuntimeTuningConfig": {
         "additionalProperties": false,
         "properties": {
+          "enhance_prompt": {
+            "type": "boolean"
+          },
           "fps": {
             "format": "int64",
             "type": "integer"
@@ -7835,6 +7855,9 @@
           "n": {
             "format": "int64",
             "type": "integer"
+          },
+          "negative_prompt": {
+            "type": "string"
           },
           "override_client": {
             "type": "boolean"
@@ -8971,6 +8994,18 @@
             "description": "是否已配置全局默认出口代理",
             "type": "boolean"
           },
+          "has_env_hf_token": {
+            "description": "控制面宿主环境变量中是否已配置 HF_TOKEN",
+            "type": "boolean"
+          },
+          "has_hf_token": {
+            "description": "是否已在系统设置中配置 HuggingFace 门禁令牌",
+            "type": "boolean"
+          },
+          "hf_token_masked": {
+            "description": "脱敏后的 HuggingFace 门禁令牌掩码",
+            "type": "string"
+          },
           "keep_alive_default_interval_seconds": {
             "description": "新卡默认自动保活周期（秒）",
             "format": "int64",
@@ -9013,6 +9048,8 @@
           "privacy_mask_default",
           "has_default_proxy",
           "default_proxy_masked",
+          "has_hf_token",
+          "hf_token_masked",
           "billing_reconcile_interval_seconds",
           "keep_alive_default_interval_seconds",
           "webhooks",
@@ -9383,6 +9420,11 @@
           "expected_webhooks_revision": {
             "description": "编辑这份告警通道列表时读取的修订号。已被其他请求更新时返回 409。",
             "maxLength": 64,
+            "type": "string"
+          },
+          "hf_token": {
+            "description": "HuggingFace 门禁模型访问令牌（空串清空，非空加密存储）",
+            "maxLength": 512,
             "type": "string"
           },
           "keep_alive_default_interval_seconds": {

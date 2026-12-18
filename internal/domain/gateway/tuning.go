@@ -474,6 +474,7 @@ func isNeutralTuning(t *RuntimeTuning) bool {
 		t.Steps == nil && t.GuidanceScale == nil && t.Seed == nil &&
 		strings.TrimSpace(t.Resolution) == "" &&
 		t.Frames == nil && t.FPS == nil && t.N == nil &&
+		strings.TrimSpace(t.NegativePrompt) == "" && t.EnhancePrompt == nil &&
 		strings.TrimSpace(t.Voice) == "" && t.Speed == nil &&
 		strings.TrimSpace(t.ResponseFormat) == ""
 }
@@ -607,6 +608,16 @@ func ApplyTuningToImagePayload(payload map[string]any, tuning *RuntimeTuning) {
 	if tuning.N != nil {
 		if ov || payload["n"] == nil {
 			payload["n"] = *tuning.N
+		}
+	}
+	if cleanNeg := strings.TrimSpace(tuning.NegativePrompt); cleanNeg != "" {
+		if ov || strings.TrimSpace(asString(payload["negative_prompt"])) == "" {
+			payload["negative_prompt"] = cleanNeg
+		}
+	}
+	if tuning.EnhancePrompt != nil {
+		if ov || payload["enhance_prompt"] == nil {
+			payload["enhance_prompt"] = *tuning.EnhancePrompt
 		}
 	}
 	if w, h, ok := parseResolutionWH(tuning.Resolution); ok {

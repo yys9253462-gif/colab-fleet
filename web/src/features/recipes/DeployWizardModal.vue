@@ -97,6 +97,17 @@ const deploying = ref(false);
 const deployError = ref("");
 const deployResult = ref<RecipeDeploymentOut | null>(null);
 const formParams = reactive<Record<string, unknown>>({});
+const hfTokenInput = ref("");
+const saveHfToken = ref(true);
+const savedHfTokenInfo = ref<{ hasToken: boolean; masked: string; hasEnv: boolean }>({
+  hasToken: false,
+  masked: "",
+  hasEnv: false
+});
+const needsHfToken = computed(() => Boolean(props.recipe?.requires_hf_token));
+const hasEffectiveHfToken = computed(() =>
+  Boolean(hfTokenInput.value.trim() || savedHfTokenInfo.value.hasToken || savedHfTokenInfo.value.hasEnv)
+);
 
 // 确认弹窗可能跨过另一个标签页的重签或停服。只跟随同一次部署的列表快照。
 watch(() => props.activeDeployments, (active, previous) => {
@@ -396,6 +407,23 @@ watch(
     confirmReplaceBusy.value = false;
     confirmLockedNode.value = false;
     advancedOpen.value = false;
+    hfTokenInput.value = "";
+    saveHfToken.value = true;
+    if (props.recipe.requires_hf_token) {
+      void apiFetch<components["schemas"]["SystemSettingsOut"]>("/api/settings")
+        .then((st) => {
+          savedHfTokenInfo.value = {
+            hasToken: Boolean(st?.has_hf_token),
+            masked: st?.hf_token_masked || "",
+            hasEnv: Boolean(st?.has_env_hf_token)
+          };
+        })
+        .catch(() => {
+          savedHfTokenInfo.value = { hasToken: false, masked: "", hasEnv: false };
+        });
+    } else {
+      savedHfTokenInfo.value = { hasToken: false, masked: "", hasEnv: false };
+    }
     for (const k of Object.keys(formParams)) delete formParams[k];
     for (const p of extractedParams.value) {
       if (p.type === "boolean") {
@@ -494,10 +522,12 @@ async function handleSubmit(): Promise<void> {
         expected_binding: fixedState.value,
         ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
         ...(chosenNodeLocked.value && confirmLockedNode.value ? { confirm_locked_node: true } : {}),
+        ...(hfTokenInput.value.trim() ? { hf_token: hfTokenInput.value.trim(), save_hf_token: saveHfToken.value } : {}),
         force_override: forceOverride.value,
         replace_existing: shouldReplace
       }
     });
+    hfTokenInput.value = "";
     deployResult.value = dep;
     const notice = dep.gateway_access?.key_notice?.startsWith("已改用该模型的固定密钥") ? "已改用该模型的固定密钥。" : "";
     ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `${notice}承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
@@ -832,6 +862,55 @@ function goRacer(): void {
               <span>我确认共用密钥，其他在线部署的旧密钥将立即失效。</span>
             </label>
           </div>
+        </div>
+
+        <div
+          v-if="needsHfToken"
+          class="space-y-2 rounded-xl border px-3.5 py-2.5 text-[11px]"
+          :class="hasEffectiveHfToken ? 'border-emerald-500/35 bg-emerald-500/8 text-nexus-text' : 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold">
+              <ShieldCheck v-if="hasEffectiveHfToken" class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <AlertTriangle v-else class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              HuggingFace 门禁旗舰授权
+            </span>
+            <div class="flex flex-wrap items-center gap-2.5">
+              <a
+                v-if="recipe?.source_url"
+                :href="recipe.source_url"
+                target="_blank"
+                rel="noreferrer"
+                class="font-medium text-nexus-accent underline hover:opacity-80"
+              >1. 去模型主页同意协议 ↗</a>
+              <a
+                href="https://huggingface.co/settings/tokens"
+                target="_blank"
+                rel="noreferrer"
+                class="font-medium text-nexus-accent underline hover:opacity-80"
+              >2. 获取读取令牌 ↗</a>
+            </div>
+          </div>
+          <p v-if="savedHfTokenInfo.hasToken" class="leading-relaxed text-nexus-secondary">
+            已检测到系统加密托管的令牌 <code class="font-mono">{{ ui.privacyMask ? '已隐藏' : savedHfTokenInfo.masked }}</code>，可直接部署；如需本次更换可在下方输入。
+          </p>
+          <p v-else-if="savedHfTokenInfo.hasEnv" class="leading-relaxed text-nexus-secondary">
+            已检测到宿主机环境变量 <code class="font-mono">HF_TOKEN</code> 生效，可直接部署。
+          </p>
+          <p v-else class="leading-relaxed">
+            该模型受官方门禁保护：请先在上方模型主页点击同意协议，再粘贴您的 HuggingFace 读取令牌（<code class="font-mono">hf_...</code>）。
+          </p>
+          <input
+            v-model="hfTokenInput"
+            type="password"
+            autocomplete="off"
+            :placeholder="savedHfTokenInfo.hasToken || savedHfTokenInfo.hasEnv ? '留空自动沿用已存令牌，或输入新令牌覆盖' : '粘贴您的 HuggingFace 读取令牌（hf_...）'"
+            class="nexus-input bg-nexus-bg py-1.5 font-mono"
+          />
+          <label v-if="hfTokenInput.trim()" class="flex cursor-pointer items-center gap-2 text-nexus-secondary">
+            <input v-model="saveHfToken" type="checkbox" class="h-3.5 w-3.5 accent-sky-600" />
+            <span>加密保存到「系统设置」，后续部署其他门禁旗舰免重复填写</span>
+          </label>
         </div>
 
         <div v-if="quantParam || contextParam" class="inference-options grid grid-cols-1 gap-3 sm:grid-cols-2">

@@ -36,6 +36,8 @@ interface GeneratedImageItem {
   src: string;
   isBlob: boolean;
   prompt: string;
+  revisedPrompt?: string;
+  enhancerModel?: string;
   size: string;
   latencySec: string;
   simulated: boolean;
@@ -47,20 +49,32 @@ const SIZE_OPTIONS = [
   { value: "", label: "跟随热调/默认" },
   { value: "512x512", label: "512×512 · 极速" },
   { value: "1024x1024", label: "1024×1024 · 方形" },
+  { value: "1344x768", label: "1344×768 · 16:9" },
+  { value: "768x1344", label: "768×1344 · 9:16" },
   { value: "1024x576", label: "1024×576 · 横屏" },
-  { value: "768x1024", label: "768×1024 · 竖屏" }
+  { value: "768x1024", label: "768×1024 · 竖屏" },
+  { value: "2048x2048", label: "2048×2048 · 2K" }
 ];
 
 const BASE_STEP_OPTIONS: ReadonlyArray<{ v: number | null; l: string }> = [
   { v: null, l: "模型最优" },
   { v: 4, l: "4步" },
-  { v: 20, l: "20步" }
+  { v: 6, l: "6步" },
+  { v: 12, l: "12步" },
+  { v: 16, l: "16步" },
+  { v: 20, l: "20步" },
+  { v: 28, l: "28步" },
+  { v: 40, l: "40步" },
+  { v: 50, l: "50步" }
 ];
+
+const DEFAULT_NEGATIVE_PRESET = "模糊, 低分辨率, 畸形手指, 多余肢体, 变形人脸, 塑料质感, 水印, 乱码文字, 过曝, 噪点";
 
 const BASE_COUNT_OPTIONS: ReadonlyArray<number> = [1, 2, 4];
 
 const SAMPLE_PROMPTS = [
   { label: "霓虹古镇海报", text: "雨夜赛博古镇，青石板倒映温暖灯光，清晰招牌汉字「星穹算力」，电影级写实光影" },
+  { label: "电影人像原片", text: "35mm 胶片街头自然光人像，黄昏逆光下的亚洲年轻女摄影师手持复古相机，发丝透光、真实皮肤纹理、柔和浅景深" },
   { label: "水墨山水国风", text: "晨雾江南山水画卷，古亭与一叶扁舟，宣纸淡雅墨韵，高美学留白构图" }
 ];
 
@@ -69,6 +83,7 @@ const props = defineProps<{
   apiKey: string;
   issuingKey?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
+  onlineChatModels?: string[];
 }>();
 
 const emit = defineEmits<{
@@ -84,6 +99,12 @@ const promptText = ref("");
 const size = ref("");
 const steps = ref<number | null>(null);
 const count = ref<number | null>(null);
+const negativePrompt = ref("");
+const guidanceScale = ref("");
+const seed = ref("");
+const enhancePrompt = ref(false);
+const enhancerModel = ref("");
+const advancedOpen = ref(false);
 const loading = ref(false);
 const elapsedSec = ref(0);
 const errorText = ref("");
@@ -96,7 +117,10 @@ let ticker: number | null = null;
 let isUnmounted = false;
 
 const isSdxlTurbo = computed(() => /sdxl[-_]?turbo/i.test(props.model || ""));
-const hasOverride = computed(() => Boolean(size.value || steps.value !== null || count.value !== null));
+const hasOverride = computed(() => Boolean(
+  size.value || steps.value !== null || count.value !== null ||
+  negativePrompt.value.trim() || guidanceScale.value.trim() || seed.value.trim() || enhancePrompt.value
+));
 
 const stepOptions = computed(() => {
   if (steps.value !== null && !BASE_STEP_OPTIONS.some((o) => o.v === steps.value)) {
@@ -129,6 +153,12 @@ watch(
       steps.value = Number.isFinite(st) && st >= 1 && st <= 200 ? Math.round(st) : null;
       const n = Number(p.params.n);
       count.value = Number.isFinite(n) && n >= 1 && n <= 4 ? Math.round(n) : null;
+      negativePrompt.value = typeof p.params.negative_prompt === "string" ? p.params.negative_prompt : "";
+      const gs = Number(p.params.guidance_scale);
+      guidanceScale.value = Number.isFinite(gs) && gs >= 0 && gs <= 30 ? String(gs) : "";
+      const sd = Number(p.params.seed);
+      seed.value = Number.isFinite(sd) && sd >= 0 ? String(Math.round(sd)) : "";
+      enhancePrompt.value = p.params.enhance_prompt === true;
     }
   },
   { immediate: true }
@@ -191,6 +221,11 @@ function resetNeutral(): void {
   size.value = "";
   steps.value = null;
   count.value = null;
+  negativePrompt.value = "";
+  guidanceScale.value = "";
+  seed.value = "";
+  enhancePrompt.value = false;
+  enhancerModel.value = "";
 }
 
 function reusePrompt(text: string): void {
@@ -241,10 +276,18 @@ async function generateImage(): Promise<void> {
   let lastHttpStatus = 0;
 
   try {
-    const params = {
+    const cleanNeg = negativePrompt.value.trim();
+    const gsNum = guidanceScale.value.trim() ? Number(guidanceScale.value.trim()) : NaN;
+    const seedNum = seed.value.trim() ? Number(seed.value.trim()) : NaN;
+    const params: Record<string, unknown> = {
       ...(size.value ? { size: size.value } : {}),
       ...(count.value !== null && count.value > 0 ? { n: count.value } : {}),
-      ...(steps.value !== null && steps.value > 0 ? { steps: steps.value } : {})
+      ...(steps.value !== null && steps.value > 0 ? { steps: steps.value } : {}),
+      ...(cleanNeg ? { negative_prompt: cleanNeg } : {}),
+      ...(Number.isFinite(gsNum) && gsNum >= 0 && gsNum <= 30 ? { guidance_scale: gsNum } : {}),
+      ...(Number.isFinite(seedNum) && seedNum >= 0 ? { seed: Math.round(seedNum) } : {}),
+      ...(enhancePrompt.value ? { enhance_prompt: true } : {}),
+      ...(enhancePrompt.value && enhancerModel.value.trim() ? { prompt_enhancer_model: enhancerModel.value.trim() } : {})
     };
 
     const res = await modelFetch(resolveApiUrl("/v1/images/generations"), {
@@ -270,10 +313,14 @@ async function generateImage(): Promise<void> {
       throw new Error(translateHttpError(res.status, parsedErr, raw));
     }
 
-    const parsed = JSON.parse(raw) as { data?: Array<{ b64_json?: string; url?: string }> };
+    const parsed = JSON.parse(raw) as {
+      data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
+      x_nexus_prompt_enhancer?: { original_prompt?: string; revised_prompt?: string; enhancer_model?: string };
+    };
     const simulated = res.headers.get("X-Nexus-Mode") === "simulation";
     const elapsed = ((performance.now() - started) / 1000).toFixed(2);
-    const displaySize = params.size || "模型最优画幅";
+    const displaySize = (typeof params.size === "string" && params.size) || "模型最优画幅";
+    const enhMeta = parsed.x_nexus_prompt_enhancer;
     const items: GeneratedImageItem[] = [];
     try {
       for (let idx = 0; idx < (parsed.data || []).length; idx += 1) {
@@ -290,11 +337,14 @@ async function generateImage(): Promise<void> {
           src = entry.url;
         }
         if (src) {
+          const rev = (entry.revised_prompt || enhMeta?.revised_prompt || "").trim();
           items.push({
             id: `img-${Date.now()}-${idx}`,
             src,
             isBlob,
             prompt,
+            ...(rev && rev !== prompt ? { revisedPrompt: rev } : {}),
+            ...(enhMeta?.enhancer_model ? { enhancerModel: enhMeta.enhancer_model } : {}),
             size: displaySize,
             latencySec: elapsed,
             simulated
@@ -406,7 +456,7 @@ onBeforeUnmount(() => {
             :aria-pressed="size === opt.value"
             @click="size = opt.value"
           >
-            <span aria-hidden="true" class="aspect" :class="{ landscape: opt.value === '1024x576', portrait: opt.value === '768x1024' }" />
+            <span aria-hidden="true" class="aspect" :class="{ landscape: opt.value === '1024x576' || opt.value === '1344x768', portrait: opt.value === '768x1024' || opt.value === '768x1344' }" />
             {{ opt.label }}
           </button>
         </div>
@@ -459,6 +509,75 @@ onBeforeUnmount(() => {
           @keydown.ctrl.enter.prevent="void generateImage()"
           @keydown.meta.enter.prevent="void generateImage()"
         />
+      </div>
+
+      <!-- AI 提示词大师扩写开关（自动借用站内在线对话大模型或原厂扩写器） -->
+      <div class="space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 p-2.5 text-[11px]">
+        <label class="flex cursor-pointer items-center justify-between gap-2">
+          <span class="flex items-center gap-1.5 font-medium text-nexus-text">
+            <Sparkles class="h-3.5 w-3.5 text-violet-500" />
+            AI 提示词大师扩写
+          </span>
+          <input v-model="enhancePrompt" type="checkbox" class="h-4 w-4 accent-violet-600" />
+        </label>
+        <p class="leading-relaxed text-nexus-muted">
+          {{
+            enhancePrompt
+              ? "将自动把简短中文扩写为构图、光影、镜头质感完整的专业生图提示词（优先原厂扩写器或站内在线对话模型）。"
+              : "开启后随手输入十几个字也能自动扩写出大片级画面描述。"
+          }}
+        </p>
+        <label v-if="enhancePrompt && (onlineChatModels?.length || 0) > 0" class="block space-y-1">
+          <span class="text-nexus-muted">指定扩写对话模型（可选）</span>
+          <select v-model="enhancerModel" class="nexus-select py-1">
+            <option value="">自动选用原厂扩写器或最快的在线对话模型</option>
+            <option v-for="cm in onlineChatModels" :key="cm" :value="cm">{{ cm }}</option>
+          </select>
+        </label>
+      </div>
+
+      <!-- 折叠高阶采样控制（反向提示词 / 引导强度 CFG / 随机种子） -->
+      <div class="rounded-xl border border-nexus-border bg-nexus-elevated/60 text-[11px]">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-medium text-nexus-secondary hover:text-nexus-text"
+          :aria-expanded="advancedOpen"
+          @click="advancedOpen = !advancedOpen"
+        >
+          <span>高阶画质控制（反向提示词 / CFG 引导 / 种子）</span>
+          <span class="text-[10px] text-nexus-muted">{{ advancedOpen ? "收起" : "展开" }}</span>
+        </button>
+        <div v-if="advancedOpen" class="space-y-2.5 border-t border-nexus-border p-3">
+          <div class="space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-nexus-muted">反向提示词（过滤画面瑕疵）</span>
+              <button
+                type="button"
+                class="rounded border border-nexus-border bg-nexus-surface px-1.5 py-0.5 text-[10px] text-nexus-muted hover:text-sky-500"
+                @click="negativePrompt = DEFAULT_NEGATIVE_PRESET"
+              >
+                一键填入通用防畸形词
+              </button>
+            </div>
+            <textarea
+              v-model="negativePrompt"
+              rows="2"
+              maxlength="4000"
+              placeholder="例如：模糊, 畸形手指, 塑料感, 水印..."
+              class="nexus-input resize-none py-1.5"
+            />
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="space-y-1">
+              <span class="text-nexus-muted">引导系数 CFG（留空最优）</span>
+              <input v-model="guidanceScale" type="number" step="0.5" min="0" max="30" placeholder="例如 4.0" class="nexus-input py-1 font-mono" />
+            </label>
+            <label class="space-y-1">
+              <span class="text-nexus-muted">随机种子 Seed（留空随机）</span>
+              <input v-model="seed" type="number" min="0" max="2147483647" placeholder="固定复现构图" class="nexus-input py-1 font-mono" />
+            </label>
+          </div>
+        </div>
       </div>
 
       <div v-if="loading" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 dark:text-sky-300">
@@ -576,6 +695,9 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <p class="line-clamp-2 text-[11px] text-nexus-muted dark:text-slate-400" :title="item.prompt">{{ item.prompt }}</p>
+          <p v-if="item.revisedPrompt" class="line-clamp-2 rounded-md bg-violet-500/8 px-2 py-1 text-[10px] text-violet-700 dark:text-violet-300" :title="item.revisedPrompt">
+            扩写：{{ item.revisedPrompt }}
+          </p>
           <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-nexus-muted dark:text-slate-400">
             <span class="font-mono tabular-nums">{{ item.simulated ? "演练样图（未调真机）" : item.size }} · {{ item.latencySec }} 秒</span>
             <div class="flex items-center gap-1.5">
@@ -615,6 +737,12 @@ onBeforeUnmount(() => {
         </div>
         <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3 text-nexus-text">
           <span class="font-semibold text-nexus-muted">画面提示词：</span>{{ previewItem.prompt }}
+        </div>
+        <div v-if="previewItem.revisedPrompt" class="rounded-xl border border-violet-500/30 bg-violet-500/8 p-3 text-nexus-text">
+          <span class="font-semibold text-violet-700 dark:text-violet-300">
+            AI 扩写后的实际生图提示词{{ previewItem.enhancerModel ? `（${previewItem.enhancerModel}）` : "" }}：
+          </span>
+          {{ previewItem.revisedPrompt }}
         </div>
       </div>
       <template #footer>

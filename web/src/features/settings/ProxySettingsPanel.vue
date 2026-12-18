@@ -9,11 +9,16 @@ import { useSettingsDraft } from "./useSettingsDraft";
 import { useUiStore } from "@/shared/stores/uiStore";
 
 const ui = useUiStore();
-const { query, proxyInput, clearProxy, busy } = useSettingsDraft();
+const { query, proxyInput, hfTokenInput, clearProxy, clearHFToken, busy } = useSettingsDraft();
 const confirmClear = ref(false);
+const confirmClearHF = ref(false);
 function clearDefault() {
   if (busy.value) return;
   clearProxy.mutate(undefined, { onSuccess: () => { confirmClear.value = false; } });
+}
+function clearDefaultHF() {
+  if (busy.value) return;
+  clearHFToken.mutate(undefined, { onSuccess: () => { confirmClearHF.value = false; } });
 }
 </script>
 
@@ -46,10 +51,50 @@ function clearDefault() {
           <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ ui.privacyMask ? '已隐藏' : query.data.value.default_proxy_masked }}</code></span>
         </div>
       </div>
+
+      <div class="proxy-field mt-4 border-t border-nexus-border pt-4">
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <label for="settings-hf-token">HuggingFace 门禁访问令牌（用于部署 FLUX 3 / FLUX.2-dev / Krea-2 等门禁旗舰，留空不变）</label>
+          <div class="flex items-center gap-2">
+            <a
+              href="https://huggingface.co/settings/tokens"
+              target="_blank"
+              rel="noreferrer"
+              class="text-nexus-accent underline hover:opacity-80"
+            >获取读取令牌 ↗</a>
+            <button
+              v-if="query.data.value?.has_hf_token"
+              type="button"
+              class="proxy-clear"
+              :disabled="busy"
+              @click="confirmClearHF = true"
+            >
+              <Trash2 aria-hidden="true" />清空已存令牌
+            </button>
+          </div>
+        </div>
+        <input
+          id="settings-hf-token"
+          v-model="hfTokenInput"
+          type="password"
+          autocomplete="off"
+          placeholder="例如：hf_xxxxxxxxxxxxxxxxxxxxxxxxx（仅加密保存，界面永不回显明文）"
+          class="nexus-input font-mono"
+        />
+        <div v-if="query.data.value?.has_hf_token" class="proxy-current">
+          <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ ui.privacyMask ? '已隐藏' : query.data.value.hf_token_masked }}</code></span>
+        </div>
+        <div v-else-if="query.data.value?.has_env_hf_token" class="proxy-current">
+          <LockKeyhole aria-hidden="true" /><span>当前已检测到宿主机环境变量 <code>HF_TOKEN</code> 生效</span>
+        </div>
+      </div>
     </SettingsDraftForm>
     <ConfirmActionModal v-model:open="confirmClear" title="清空默认出口代理"
       description="清空后，依赖默认代理的账号会改用直连。确定继续吗？"
       confirm-label="确认清空" :loading="clearProxy.isPending.value" @confirm="clearDefault" />
+    <ConfirmActionModal v-model:open="confirmClearHF" title="清空 HuggingFace 门禁令牌"
+      description="清空后，部署 FLUX 3 / FLUX.2-dev 等门禁旗舰时需重新填写令牌。确定继续吗？"
+      confirm-label="确认清空" :loading="clearHFToken.isPending.value" @confirm="clearDefaultHF" />
     <VpsReverseProxyBuilder />
   </div>
 </template>

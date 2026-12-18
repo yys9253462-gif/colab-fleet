@@ -1,5 +1,240 @@
-# 星穹算力台二代内置模型清单：图像生成模型（9 款，全系支持运行期参数热调）
+# 星穹算力台二代内置模型清单：图像生成模型（17 款，覆盖 2026 顶级开源旗舰，全系支持运行期参数热调）
 models:
+  - id: "model-minimax-h3-image"
+    name: "MiniMax-H3-Image（2026-11 免门禁 33B+32B 顶级生图王）"
+    category: "image"
+    description: "MiniMax 93.5 万下载完全免门禁超大型图像旗舰（33.1B DiT + 32B Qwen3-VL，最高原生 4K 直出），已跳过 63.9 GB 原版冗余目录仅拉取 126.1 GB，6 步原生高质量出图，适配 G4 Blackwell 96GB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 74
+    estimated_disk_gb: 132
+    model_repo: "MiniMaxAI/MiniMax-H3-Image"
+    license_name: "MiniMax-H3-Community"
+    params_b: 33.1
+    default_quant: "bf16"
+    release_label: "2026-11 顶配旗舰"
+    source_url: "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "MiniMaxAI/MiniMax-H3-Image"
+      port: 8188
+      health_path: "/health"
+      pipeline_kind: "modular_minimax_h3_image"
+      resolution: "1024x1024"
+      steps: 6
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["transformer/*", "vae/*", "assets/*", "examples/*"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "MiniMaxAI/MiniMax-H3-Image"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 6}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-flux3-image-klein"
+    name: "FLUX 3 Image Klein（2026 黑森林三代开源旗舰）"
+    category: "image"
+    description: "黑森林最新一代 FLUX 3 开源图像旗舰（5.6B 新架构 + 4B Qwen3-VL，G4/A100 大卡自动挂接官方 9B 提示词扩写器），已跳过 21.4 GB 重复单文件与变体仅拉取 18.9 GB，16 步直出，需 HF 门禁令牌。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18
+    estimated_disk_gb: 24
+    model_repo: "black-forest-labs/flux-3-image-klein"
+    license_name: "FLUX-Kommunity"
+    params_b: 5.6
+    default_quant: "bf16"
+    release_label: "2026 三代旗舰"
+    source_url: "https://huggingface.co/black-forest-labs/flux-3-image-klein"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "black-forest-labs/flux-3-image-klein"
+      port: 8188
+      health_path: "/health"
+      pipeline_kind: "modular_flux3_distilled"
+      resolution: "1024x1024"
+      steps: 16
+      gated_access: true
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["model.safetensors", "ae.safetensors", "variants/*", "assets/*"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/flux-3-image-klein"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 16}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-flux2-dev"
+    name: "FLUX.2 [dev] 32B（黑森林原版写实光影天花板）"
+    category: "image"
+    description: "黑森林 31.1 万下载 32B 扩散主干 + 24B Mistral-3 完整旗舰，写实人像、皮肤纹理与自然光影天花板，已跳过 60.4 GB 重复根文件仅拉取 105.1 GB，G4 96GB 单卡无损直跑，需 HF 门禁令牌。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 64
+    estimated_disk_gb: 112
+    model_repo: "black-forest-labs/FLUX.2-dev"
+    license_name: "FLUX-Non-Commercial"
+    params_b: 32
+    default_quant: "bf16"
+    release_label: "32B 写实旗舰"
+    source_url: "https://huggingface.co/black-forest-labs/FLUX.2-dev"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "black-forest-labs/FLUX.2-dev"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 28
+      gated_access: true
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["flux2-dev.safetensors", "ae.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/FLUX.2-dev"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 28}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-flux2-dev-4bit"
+    name: "FLUX.2 [dev] 32B NF4（免门禁 4-bit 轻量旗舰）"
+    category: "image"
+    description: "HuggingFace 官方量化免门禁 32B FLUX.2-dev NF4 4-bit 旗舰（实测仅 31.6 GB，无需 HF 令牌），A100 40GB / G4 96GB / L4 24GB 均可开箱体验 32B 写实质感。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 22
+    estimated_disk_gb: 36
+    model_repo: "diffusers/FLUX.2-dev-bnb-4bit"
+    license_name: "FLUX-Non-Commercial"
+    params_b: 32
+    default_quant: "int4"
+    release_label: "免门禁 32B"
+    source_url: "https://huggingface.co/diffusers/FLUX.2-dev-bnb-4bit"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "diffusers/FLUX.2-dev-bnb-4bit"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 28
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "bitsandbytes", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "diffusers/FLUX.2-dev-bnb-4bit"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 28}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-krea2-raw"
+    name: "Krea-2 Raw（2026 爆款去塑料感原片摄影旗舰）"
+    category: "image"
+    description: "Krea 9.6 万下载 2026 高热度原片摄影写实旗舰，皮肤肌理与自然景深极具真实相机感，已跳过 24.5 GB 重复单文件仅拉取 33.2 GB，28 步高精直出，需 HF 门禁令牌。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 24
+    estimated_disk_gb: 38
+    model_repo: "krea/Krea-2-Raw"
+    license_name: "Krea-Non-Commercial"
+    params_b: 12
+    default_quant: "bf16"
+    release_label: "2026 摄影写实"
+    source_url: "https://huggingface.co/krea/Krea-2-Raw"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "krea/Krea-2-Raw"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 28
+      gated_access: true
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["raw.safetensors", "images/*"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "krea/Krea-2-Raw"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 28}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-ideogram-46-dev"
+    name: "Ideogram 4.6 dev（2026 平面设计与文字排版标杆）"
+    category: "image"
+    description: "Ideogram 开源 4.6 商业平面设计、标识字效与海报排版标杆（实测 35.4 GB），12 步极速出图且支持反向提示词与高清高美感构图，需 HF 门禁令牌。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 24
+    estimated_disk_gb: 40
+    model_repo: "ideogram-ai/Ideogram-4.6-dev"
+    license_name: "Ideogram-Non-Commercial"
+    params_b: 12
+    default_quant: "bf16"
+    release_label: "2026 排版标杆"
+    source_url: "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "ideogram-ai/Ideogram-4.6-dev"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 12
+      gated_access: true
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["assets/*"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ideogram-ai/Ideogram-4.6-dev"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 12}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-ernie-image"
+    name: "ERNIE-Image（文心开源自带中文扩写大师）"
+    category: "image"
+    description: "百度 Apache-2.0 免门禁旗舰生图模型（实测 29.5 GB），内置 7B 提示词增强模型自动把简短中文扩写为精细摄影与构图描述并回传改写词，L4 24GB 即可稳跑。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19
+    estimated_disk_gb: 34
+    model_repo: "baidu/ERNIE-Image"
+    license_name: "Apache-2.0"
+    params_b: 8
+    default_quant: "bf16"
+    release_label: "自带提示词扩写"
+    source_url: "https://huggingface.co/baidu/ERNIE-Image"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "baidu/ERNIE-Image"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 50
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "baidu/ERNIE-Image"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 50}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-qwen-image-2512"
+    name: "Qwen-Image 2512（20B Apache-2.0 重型中文旗舰）"
+    category: "image"
+    description: "通义 Apache-2.0 免门禁 20B 重型文生图旗舰（实测 53.7 GB，参数量接近 2.1 三倍），50 步原版搭配真实 CFG=4.0 与反向提示词呈现细腻中文海报与高精场景，适配 A100 80GB / G4 96GB。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 42
+    estimated_disk_gb: 58
+    model_repo: "Qwen/Qwen-Image-2512"
+    license_name: "Apache-2.0"
+    params_b: 20
+    default_quant: "bf16"
+    release_label: "20B 免门禁"
+    source_url: "https://huggingface.co/Qwen/Qwen-Image-2512"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Qwen/Qwen-Image-2512"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 50
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2512"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 50}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
   - id: "model-qwen-image-21-turbo"
     name: "Qwen-Image 2.1 Turbo（中文排版极速出图）"
     category: "image"

@@ -1487,6 +1487,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 					}
 					if err == nil && continuous.blocked(id) {
+						prepareStageErr = true
 						err = context.Canceled
 					}
 				}
@@ -1899,6 +1900,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				if errors.Is(out.err, context.Canceled) {
+					if out.prepareStageErr {
+						// 账号在派发前准备阶段已被同轮冷却/隔离拦截，尚未调用 Allocate，不计入 interrupted 也不误报探测中断。
+						return
+					}
 					if out.invoked {
 						if interrupted == nil {
 							interrupted = make(map[string]bool)

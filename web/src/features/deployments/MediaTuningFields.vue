@@ -14,6 +14,8 @@ export interface MediaTuningDraft {
   steps: string;
   resolution: string;
   n: number | null;
+  negative_prompt: string;
+  enhance_prompt: "" | "on" | "off";
   voice: string;
   speed: string;
   response_format: string;
@@ -29,8 +31,11 @@ const VIDEO_RESOLUTIONS = [
 const IMAGE_RESOLUTIONS = [
   { value: "512x512", label: "512×512 · 方形草图 1:1" },
   { value: "1024x1024", label: "1024×1024 · 高清方图 1:1" },
-  { value: "1024x576", label: "1024×576 · 横屏 16:9" },
-  { value: "768x1024", label: "768×1024 · 竖屏 3:4" }
+  { value: "1344x768", label: "1344×768 · 高清横屏 16:9" },
+  { value: "768x1344", label: "768×1344 · 高清竖屏 9:16" },
+  { value: "1024x576", label: "1024×576 · 轻快横屏 16:9" },
+  { value: "768x1024", label: "768×1024 · 人像竖屏 3:4" },
+  { value: "2048x2048", label: "2048×2048 · 2K 超清方图" }
 ];
 
 const props = defineProps<{
@@ -55,6 +60,8 @@ const fpsField = field("fps");
 const resolutionField = field("resolution");
 const stepsField = field("steps");
 const nField = field("n");
+const negativePromptField = field("negative_prompt");
+const enhancePromptField = field("enhance_prompt");
 const voiceField = field("voice");
 const speedField = field("speed");
 const formatField = field("response_format");
@@ -237,6 +244,27 @@ const unlistedVoice = computed(() => voiceField.value && !speakers.value.include
           <option :value="3">3 张</option>
           <option :value="4">4 张</option>
         </select>
+      </label>
+    </div>
+
+    <div class="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
+      <label class="space-y-1">
+        <span class="tuning-label">AI 提示词自动扩写</span>
+        <select v-model="enhancePromptField" class="nexus-select">
+          <option value="">跟随客户端请求</option>
+          <option value="on">默认开启（自动润色短句）</option>
+          <option value="off">默认关闭（严格按原文出图）</option>
+        </select>
+      </label>
+      <label class="space-y-1">
+        <span class="tuning-label">默认反向提示词（过滤模糊/畸形/水印）</span>
+        <input
+          v-model="negativePromptField"
+          type="text"
+          maxlength="4000"
+          placeholder="留空不设，例如：模糊, 低画质, 畸形手指, 水印"
+          class="nexus-input"
+        />
       </label>
     </div>
   </template>

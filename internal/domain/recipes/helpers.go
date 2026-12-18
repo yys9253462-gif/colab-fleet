@@ -36,6 +36,7 @@ func scanRecipeRow(sc rowScanner) (RecipeOut, error) {
 	out.Builtin = builtin == 1
 	out.WorkflowJSON = map[string]any{}
 	_ = json.Unmarshal([]byte(wfRaw), &out.WorkflowJSON)
+	out.RequiresHFToken = extractBoolParam(out.WorkflowJSON, "gated_access")
 	out.ExtractedParams = []map[string]any{}
 	_ = json.Unmarshal([]byte(epRaw), &out.ExtractedParams)
 	out.DefaultVRAMGB = EstimateDynamicVRAMGB(out, nil)
@@ -46,6 +47,7 @@ var nonFormWorkflowKeys = map[string]bool{
 	"install_script": true, "start_command": true, "health_path": true,
 	"service_port": true, "packages": true, "pipeline_kind": true,
 	"ignore_patterns": true, "engine": true, "gateway_protocol": true,
+	"gated_access": true,
 }
 
 var paramLabelMap = map[string]string{
@@ -236,6 +238,13 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 	}
 	if cfg.N != nil && (*cfg.N < 1 || *cfg.N > 4) {
 		return fmt.Errorf("%w: n 必须在 1~4 之间", ErrBadRequest)
+	}
+	if cfg.NegativePrompt != nil {
+		neg := strings.TrimSpace(*cfg.NegativePrompt)
+		if utf8.RuneCountInString(neg) > 4000 {
+			return fmt.Errorf("%w: negative_prompt 反向提示词最长允许 4000 字符", ErrBadRequest)
+		}
+		cfg.NegativePrompt = &neg
 	}
 	if cfg.Voice != nil && utf8.RuneCountInString(*cfg.Voice) > 512 {
 		return fmt.Errorf("%w: voice 曲风/音色描述最长允许 512 字符", ErrBadRequest)
