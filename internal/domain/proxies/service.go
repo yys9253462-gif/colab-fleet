@@ -37,6 +37,10 @@ type Service struct {
 	// 服务级测活并发信号量，防止多次并发批量测活无界叠加拖垮资源。
 	probeSemOnce sync.Once
 	probeSem     chan struct{}
+
+	// 宿主机同出口自环代理识别器（热路径纯内存查表，零阻塞）。
+	selfLoopOnce sync.Once
+	selfLoop     *selfLoopDetector
 }
 
 // serviceProbeSem 返回全服务共享的并发测活槽位，至少预留默认并发两倍空间以支持批测与定向测活并行。
@@ -94,6 +98,7 @@ func (s *Service) Overview(ctx context.Context) (*OverviewOut, error) {
 		return nil, err
 	}
 
+	s.annotateNodesSelfLoop(nodes)
 	regions, enabledTotal, healthyTotal := aggregateRegions(nodes)
 	build := proxycore.CurrentBuildInfo()
 	return &OverviewOut{

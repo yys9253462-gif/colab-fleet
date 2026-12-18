@@ -184,11 +184,16 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		emitWithCtx(pubCtx, evType, msg, accID, nodeID, region, attempt)
 	}
 
-	slots := s.resolveRegionSlots(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect)
+	rawSlots := s.resolveRegionSlots(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect)
+	slots, selfLoopSkipped, selfLoopClosers := filterSelfLoopSlots(rawSlots, includeDirect)
+	for _, cl := range selfLoopClosers {
+		_ = cl()
+	}
 	dPool.registerSlotClosers(slots)
 	multiRegionActive := req.MultiRegionEnabled && len(slots) > 0
 	lastSlotsRefresh := s.nowUTC()
 	slotsSig := regionSlotsSignature(slots)
+	selfLoopNotified := make(map[string]bool)
 
 	modeText := "实机"
 	if strings.EqualFold(mode, string(core.ModeSimulation)) {
@@ -217,6 +222,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			fmt.Sprintf("启动多账号并发抢卡任务「%s」（模式：%s，显卡优先级：%s%s，多区域：%s）",
 				req.Name, modeText, strings.Join(priorities, " > "), minVRAMPart, multiRegionText),
 			"", "", "", 0)
+	}
+	for _, lbl := range selfLoopSkipped {
+		selfLoopNotified[lbl] = true
+		emit("info", fmt.Sprintf("区域 %s 代理出口与服务器本机直连地址一致，已自动去重避免同出口重复探测。", lbl), "", "", lbl, attempt)
 	}
 	if req.ResumeFrom == nil || req.ResumeFrom.Status != "cancelled" {
 		if err := s.persistTaskState(context.Background(), taskID, "running", snapshotRunLogs(), nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, ""); err != nil {
@@ -1119,23 +1128,35 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			// 仅当查询成功且槽位结构或候选集合发生真实变化时才按单调递增代际号无缝换代拨号器池，
 			// 读库报错时保留现有槽位与健康拨号器池，下个周期再重试。
 			lastSlotsRefresh = s.nowUTC()
-			freshSlots, refreshErr := s.resolveRegionSlotsChecked(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect)
+			freshRawSlots, refreshErr := s.resolveRegionSlotsChecked(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect)
 			if refreshErr != nil {
 				log.Printf("[星穹二代] 抢卡任务 %s 周期刷新代理槽位失败，保留现有健康槽位与拨号器池：%v", taskID, refreshErr)
-			} else if freshSig := regionSlotsSignature(freshSlots); freshSig != slotsSig {
-				nextPool := dPool.cloneNextGenPool()
-				dPool.closeAll()
-				dPool = nextPool
-				slots = freshSlots
-				slotsSig = freshSig
-				dPool.registerSlotClosers(slots)
-				multiRegionActive = req.MultiRegionEnabled && len(slots) > 0
 			} else {
-				// 槽位指纹未变时不采纳新快照，但必须回收回退路径 PickRegionDialer 预建的拨号器句柄防泄漏。
-				for _, sl := range freshSlots {
-					for _, c := range sl.Candidates {
-						if c.Close != nil {
-							_ = c.Close()
+				freshSlots, skippedLoop, loopClosers := filterSelfLoopSlots(freshRawSlots, includeDirect)
+				for _, cl := range loopClosers {
+					_ = cl()
+				}
+				for _, lbl := range skippedLoop {
+					if !selfLoopNotified[lbl] {
+						selfLoopNotified[lbl] = true
+						emit("info", fmt.Sprintf("区域 %s 代理出口与服务器本机直连地址一致，已自动去重避免同出口重复探测。", lbl), "", "", lbl, attempt)
+					}
+				}
+				if freshSig := regionSlotsSignature(freshSlots); freshSig != slotsSig {
+					nextPool := dPool.cloneNextGenPool()
+					dPool.closeAll()
+					dPool = nextPool
+					slots = freshSlots
+					slotsSig = freshSig
+					dPool.registerSlotClosers(slots)
+					multiRegionActive = req.MultiRegionEnabled && len(slots) > 0
+				} else {
+					// 槽位指纹未变时不采纳新快照，但必须回收回退路径 PickRegionDialer 预建的拨号器句柄防泄漏。
+					for _, sl := range freshSlots {
+						for _, c := range sl.Candidates {
+							if c.Close != nil {
+								_ = c.Close()
+							}
 						}
 					}
 				}
@@ -1144,7 +1165,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 		var targets []DispatchTarget
 		if multiRegionActive {
-			targets, regionCursor = planRegionDispatchWithBreaker(eligible, slots, concurrency, regionCursor, breaker, s.nowUTC())
+			targets, regionCursor = planRegionDispatchWithBreakerForRound(eligible, slots, concurrency, regionCursor, breaker, attempt, s.nowUTC())
 		}
 		if len(targets) == 0 && includeDirect && continuous != nil && breaker.isTripped(hardwareDirect, s.nowUTC()) {
 			attempt--
@@ -1168,21 +1189,33 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				finalStatus = "cancelled"
 				break
 			}
-			if freshSlots, refreshErr := s.resolveRegionSlotsChecked(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect); refreshErr != nil {
+			if freshRawSlots, refreshErr := s.resolveRegionSlotsChecked(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect); refreshErr != nil {
 				log.Printf("[星穹二代] 抢卡任务 %s 代理等待后刷新槽位失败，保留现有槽位等待重试：%v", taskID, refreshErr)
-			} else if freshSig := regionSlotsSignature(freshSlots); freshSig != slotsSig {
-				nextPool := dPool.cloneNextGenPool()
-				dPool.closeAll()
-				dPool = nextPool
-				slots = freshSlots
-				dPool.registerSlotClosers(slots)
-				multiRegionActive = req.MultiRegionEnabled && len(slots) > 0
-				slotsSig = freshSig
 			} else {
-				for _, sl := range freshSlots {
-					for _, c := range sl.Candidates {
-						if c.Close != nil {
-							_ = c.Close()
+				freshSlots, skippedLoop, loopClosers := filterSelfLoopSlots(freshRawSlots, includeDirect)
+				for _, cl := range loopClosers {
+					_ = cl()
+				}
+				for _, lbl := range skippedLoop {
+					if !selfLoopNotified[lbl] {
+						selfLoopNotified[lbl] = true
+						emit("info", fmt.Sprintf("区域 %s 代理出口与服务器本机直连地址一致，已自动去重避免同出口重复探测。", lbl), "", "", lbl, attempt)
+					}
+				}
+				if freshSig := regionSlotsSignature(freshSlots); freshSig != slotsSig {
+					nextPool := dPool.cloneNextGenPool()
+					dPool.closeAll()
+					dPool = nextPool
+					slots = freshSlots
+					dPool.registerSlotClosers(slots)
+					multiRegionActive = req.MultiRegionEnabled && len(slots) > 0
+					slotsSig = freshSig
+				} else {
+					for _, sl := range freshSlots {
+						for _, c := range sl.Candidates {
+							if c.Close != nil {
+								_ = c.Close()
+							}
 						}
 					}
 				}
@@ -1343,6 +1376,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if tg.Candidate != nil {
 					allocReq.CandidateID = tg.Candidate.NodeID
+					allocReq.RouteLatencyMs = tg.Candidate.LatencyMs
 					allocReq.DialContext = dial
 				}
 				if err := roundCtx.Err(); err != nil {
@@ -1432,7 +1466,33 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			return true
 		}
 
-		for _, tg := range targets {
+		// 同轮并发起飞时优先启动直连与低延迟出口，使有限轮模式批组预检天然由最快健康路承担而非随机抽签。
+		launchOrder := slices.Clone(targets)
+		slices.SortStableFunc(launchOrder, func(a, b DispatchTarget) int {
+			aDirect := a.Candidate == nil || a.Candidate.IsDirect
+			bDirect := b.Candidate == nil || b.Candidate.IsDirect
+			if aDirect != bDirect {
+				if aDirect {
+					return -1
+				}
+				return 1
+			}
+			la, lb := 1<<30, 1<<30
+			if a.Candidate != nil && a.Candidate.LatencyMs > 0 {
+				la = a.Candidate.LatencyMs
+			}
+			if b.Candidate != nil && b.Candidate.LatencyMs > 0 {
+				lb = b.Candidate.LatencyMs
+			}
+			if la != lb {
+				if la < lb {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+		for _, tg := range launchOrder {
 			launchTarget(tg)
 		}
 
@@ -1581,19 +1641,38 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if errors.Is(out.err, colab.ErrCLIProxyIdle) {
 					if continuous != nil {
-						// 代理中断，但库内已连续三次核对清单与用量都无新增。保留线索并在后台复查一轮以防迟到实例，
-						// 不计入待核对回执，也不要求用户人工核对；复查干净后自动恢复该账号。
-						roundBlockedAccounts[out.target.Account.id] = true
-						continuous.isolate(out.target.Account.id, time.Time{})
-						// 断流的代理出口进入熔断冷却并驱逐坏拨号器，后续轮次改用同国备胎。
+						id := out.target.Account.id
+						roundBlockedAccounts[id] = true
+						// 断流的代理出口立即进入时间 + 轮数双门槛熔断冷却并驱逐坏拨号器，后续轮次真实跳过坏节点。
+						skipRounds := 0
 						if c := out.target.Candidate; c != nil && !c.IsDirect && !roundCancelled && roundCtx.Err() == nil && taskCtx.Err() == nil {
 							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, attempt, out.dialerGen, s.nowUTC())
+							skipRounds = breaker.skipRoundsFor(c.NodeID)
 							if newlyTripped || out.dialerGen > 0 {
 								dPool.evict(c.NodeID, out.dialerGen)
 							}
 						}
+						// 若该账号已无未闭合线索（官方命令行批组已连续三次核清且应用层已闭合线索）：
+						// 按方案 B（极致提速）跳过冗余二次 94 秒隔离，直接继续下轮并由下轮开场预检兜底；
+						// 若同账号仍有未闭合线索（如同批他路未决或需回收迟到卡），保留隔离复核不放松安全边界。
+						if !continuous.hasOpenClaims(id) {
+							if c := out.target.Candidate; c != nil && !c.IsDirect {
+								if skipRounds > 0 {
+									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却（至少跳过 %d 轮），账号不冻结继续探测。",
+										regionLabel, c.NodeName, skipRounds), id, "", regionLabel, attempt)
+								} else {
+									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却，账号不冻结继续探测。",
+										regionLabel, c.NodeName), id, "", regionLabel, attempt)
+								}
+							} else {
+								emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，账号不冻结继续下轮。", out.target.Account.alias),
+									id, "", regionLabel, attempt)
+							}
+							continue
+						}
+						continuous.isolate(id, time.Time{})
 						emit("account_isolated", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，后台再复查一轮后自动恢复。", out.target.Account.alias),
-							out.target.Account.id, "", regionLabel, attempt)
+							id, "", regionLabel, attempt)
 						continue
 					}
 					// 有限轮数模式下代理断流且已三次核清无新增：按坏代理熔断驱逐并尝试热切同国备胎，不误报「探测被提前中断」。

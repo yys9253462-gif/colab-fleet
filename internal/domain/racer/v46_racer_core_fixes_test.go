@@ -207,24 +207,28 @@ func TestV46P1SameRoundPeer503DoesNotUnblockTrippedProxy(t *testing.T) {
 			Candidates: []RegionCandidate{{NodeID: "jp-1"}, {NodeID: "jp-2"}},
 		}
 		t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-		if cd, newly := b.trip("jp-1", slot, 1, 1, t0); !newly || cd != 30*time.Second {
+		if cd, newly := b.trip("jp-1", slot, 1, 1, t0); !newly || cd != proxyTripBaseCooldown {
 			t.Fatalf("首次熔断异常：newly=%v cd=%v", newly, cd)
 		}
 		b.recordHealthy("jp-1", 1, 1, t0.Add(10*time.Millisecond))
 		if !b.isTripped("jp-1", t0.Add(10*time.Second)) {
 			t.Fatal("冷却期内不得解封代理")
 		}
-		b.recordHealthy("jp-1", 1, 2, t0.Add(40*time.Second))
+		after := t0.Add(proxyTripBaseCooldown + 10*time.Second)
+		b.recordHealthy("jp-1", 1, 2, after)
 		if _, ok := b.entries["jp-1"]; !ok {
 			t.Fatal("旧轮次回执不得清除退避计数")
 		}
-		b.recordHealthy("jp-1", 2, 1, t0.Add(40*time.Second))
+		b.recordHealthy("jp-1", 3, 1, after)
 		if _, ok := b.entries["jp-1"]; !ok {
 			t.Fatal("旧代际回执不得清除退避计数")
 		}
-		b.recordHealthy("jp-1", 2, 2, t0.Add(40*time.Second))
+		// 升级后需连续健康 proxyHealthyDecayStreak（3 轮）才递减并清除 1 次熔断记录，防单次 503 洗白。
+		for r := 3; r < 3+proxyHealthyDecayStreak; r++ {
+			b.recordHealthy("jp-1", r, 2, after)
+		}
 		if _, ok := b.entries["jp-1"]; ok {
-			t.Fatal("冷却满且更新轮次与更新代际应允许重置熔断记录")
+			t.Fatal("冷却满、跨过跳过轮数且连续健康达标后应允许重置熔断记录")
 		}
 	})
 }
@@ -453,9 +457,11 @@ type blockingReadConn struct {
 	blockCh chan struct{}
 }
 
-func (c *blockingReadConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
-func (c *blockingReadConn) Close() error                        { return nil }
-func (c *blockingReadConn) Begin() (driver.Tx, error)           { return nil, errors.New("unsupported") }
+func (c *blockingReadConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unsupported")
+}
+func (c *blockingReadConn) Close() error              { return nil }
+func (c *blockingReadConn) Begin() (driver.Tx, error) { return nil, errors.New("unsupported") }
 func (c *blockingReadConn) QueryContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
 	select {
 	case <-ctx.Done():

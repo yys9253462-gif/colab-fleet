@@ -44,6 +44,24 @@ func isCLIUsagePassthroughErr(err error) bool {
 }
 
 func (r *cliRecheckReader) readUsage(ctx context.Context) (*CCUInfo, error) {
+	if r.profile.nativeTransportEnabled() {
+		var info *CCUInfo
+		err := r.runNative(ctx, func(c context.Context, dial DialContextFunc) error {
+			var e error
+			info, e = r.profile.nativeUsage(c, dial)
+			return e
+		})
+		if err != nil {
+			if isCLIUsagePassthroughErr(err) {
+				return nil, err
+			}
+			return nil, errCLIUsageUnavailable
+		}
+		if info == nil {
+			return nil, errCLIUsageUnavailable
+		}
+		return info, nil
+	}
 	out, err := r.run(ctx, "usage")
 	if err != nil {
 		if isCLIUsagePassthroughErr(err) {

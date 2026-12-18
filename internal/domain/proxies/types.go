@@ -2,7 +2,9 @@
 package proxies
 
 import (
+	"context"
 	"errors"
+	"net/netip"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
@@ -39,6 +41,20 @@ type serviceConfig struct {
 	fetchOpts     proxycore.FetchOptions
 	dialerOpts    []proxycore.DialerOption
 	concurrency   int
+	hostPublicIPs []string
+	hostResolver  func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+// WithHostPublicIPs 注入服务器自身公网出口地址（供离线单测验证本机同出口自环代理识别与去重）。
+func WithHostPublicIPs(ips ...string) ServiceOption {
+	return func(c *serviceConfig) {
+		c.hostPublicIPs = append([]string(nil), ips...)
+	}
+}
+
+// WithHostResolver 注入代理域名解析器（供离线单测验证域名代理指向宿主机自身公网地址的自环识别）。
+func WithHostResolver(fn func(ctx context.Context, host string) ([]netip.Addr, error)) ServiceOption {
+	return func(c *serviceConfig) { c.hostResolver = fn }
 }
 
 // WithTestTargetURL 覆盖默认谷歌测活地址（供离线单元测试指向本地 httptest 服务）。
@@ -83,17 +99,19 @@ type SubscriptionOut struct {
 
 // NodeOut 为对外脱敏展示的单个代理节点信息（严禁回传密码/UUID/明文主机）。
 type NodeOut struct {
-	ID               string  `json:"id" doc:"代理节点唯一标识"`
-	SubscriptionID   string  `json:"subscription_id" doc:"所属订阅源标识"`
-	Name             string  `json:"name" doc:"节点展示名称"`
-	Protocol         string  `json:"protocol" doc:"代理协议类型"`
-	RegionCode       string  `json:"region_code" doc:"国家或地区代码"`
-	RegionLabel      string  `json:"region_label" doc:"国家或地区中文名称"`
-	RegionFlag       string  `json:"region_flag" doc:"国旗图标"`
-	ColabRecommended bool    `json:"colab_recommended" doc:"是否为谷歌 Colab 推荐出口地区"`
-	ServerMasked     string  `json:"server_masked" doc:"脱敏后的服务器地址"`
+	ID               string `json:"id" doc:"代理节点唯一标识"`
+	SubscriptionID   string `json:"subscription_id" doc:"所属订阅源标识"`
+	Name             string `json:"name" doc:"节点展示名称"`
+	Protocol         string `json:"protocol" doc:"代理协议类型"`
+	RegionCode       string `json:"region_code" doc:"国家或地区代码"`
+	RegionLabel      string `json:"region_label" doc:"国家或地区中文名称"`
+	RegionFlag       string `json:"region_flag" doc:"国旗图标"`
+	ColabRecommended bool   `json:"colab_recommended" doc:"是否为谷歌 Colab 推荐出口地区"`
+	ServerMasked     string `json:"server_masked" doc:"脱敏后的服务器地址"`
+	serverRaw        string
 	Port             int     `json:"port" doc:"节点主端口"`
 	Enabled          bool    `json:"enabled" doc:"是否启用"`
+	SelfLoop         bool    `json:"self_loop,omitempty" doc:"该代理出口是否指向服务器本机相同公网地址（开启直连时会与本机直连重复）"`
 	LatencyMs        *int    `json:"latency_ms,omitempty" doc:"最近一次测活延迟（毫秒）"`
 	LastTestOK       *bool   `json:"last_test_ok,omitempty" doc:"最近一次测活是否连通"`
 	LastTestedAt     *string `json:"last_tested_at,omitempty" doc:"最近测活时间（UTC）"`
@@ -104,14 +122,17 @@ type NodeOut struct {
 
 // RegionSummaryOut 为按国家/地区聚合的出口健康概览。
 type RegionSummaryOut struct {
-	RegionCode       string `json:"region_code" doc:"国家或地区代码"`
-	RegionLabel      string `json:"region_label" doc:"国家或地区中文名称"`
-	RegionFlag       string `json:"region_flag" doc:"国旗图标"`
-	ColabRecommended bool   `json:"colab_recommended" doc:"是否为谷歌 Colab 推荐出口地区"`
-	TotalNodes       int    `json:"total_nodes" doc:"该地区节点总数"`
-	EnabledNodes     int    `json:"enabled_nodes" doc:"该地区已启用节点数"`
-	HealthyNodes     int    `json:"healthy_nodes" doc:"该地区最近测活可用节点数"`
-	BestLatencyMs    *int   `json:"best_latency_ms,omitempty" doc:"该地区最优健康节点延迟（毫秒）"`
+	RegionCode       string  `json:"region_code" doc:"国家或地区代码"`
+	RegionLabel      string  `json:"region_label" doc:"国家或地区中文名称"`
+	RegionFlag       string  `json:"region_flag" doc:"国旗图标"`
+	ColabRecommended bool    `json:"colab_recommended" doc:"是否为谷歌 Colab 推荐出口地区"`
+	TotalNodes       int     `json:"total_nodes" doc:"该地区节点总数"`
+	EnabledNodes     int     `json:"enabled_nodes" doc:"该地区已启用节点数"`
+	HealthyNodes     int     `json:"healthy_nodes" doc:"该地区最近测活可用节点数"`
+	BestLatencyMs    *int    `json:"best_latency_ms,omitempty" doc:"该地区最优健康节点延迟（毫秒）"`
+	SelfLoopOnly     bool    `json:"self_loop_only,omitempty" doc:"该地区可用节点是否全部指向服务器本机出口（开启本机直连时将自动去重）"`
+	HasStaleTest     bool    `json:"has_stale_test,omitempty" doc:"该地区可用节点最近测速是否超过 24 小时或尚未测速"`
+	LatestTestedAt   *string `json:"latest_tested_at,omitempty" doc:"该地区可用节点最近一次测活时间（UTC）"`
 }
 
 // OverviewOut 为代理池全景概览响应结构。

@@ -230,8 +230,8 @@ func TestS55M0104UnproxiedPrepareDeduplicatesAndProtectsBreaker(t *testing.T) {
 		}
 		e2 := newRacerTestEnv(t, alloc2, prov2)
 		registerTestCLIAccount(t, e2, "acc-r1")
-		// 跑 4 轮（间隔 45s，大于 1 阶 30s 且小于 2 阶 60s）：
-		// 第 1 轮代理失败 1 阶熔断(30s) -> 45s 后第 2 轮未拨号 429(冷却 10s，严禁洗白 us-1) -> 45s 后第 3 轮再失败升至 2 阶熔断(60s) -> 45s 后第 4 轮被 2 阶熔断拦下！
+		// 跑 4 轮（间隔 120s，大于 1 阶 90s 且小于 2 阶 180s）：
+		// 第 1 轮代理失败 1 阶熔断(90s) -> 120s 后第 2 轮未拨号 429(冷却 10s，严禁洗白 us-1) -> 120s 后第 3 轮再失败升至 2 阶熔断(180s) -> 120s 后第 4 轮被 2 阶熔断拦下！
 		t2, err := e2.svc.StartTask(t.Context(), StartRacerRequest{
 			Name:                "未拨号准备错不洗白代理",
 			AccountIDs:          []string{"acc-r1"},
@@ -240,7 +240,7 @@ func TestS55M0104UnproxiedPrepareDeduplicatesAndProtectsBreaker(t *testing.T) {
 			RegionCodes:         []string{"US"},
 			IncludeDirectRegion: &direct,
 			MaxAttempts:         4,
-			IntervalSeconds:     45,
+			IntervalSeconds:     120,
 			ExecuteSync:         true,
 		}, "test")
 		if err != nil {

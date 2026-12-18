@@ -82,7 +82,7 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 		req.Baseline = &prior
 	}
 	if profile != nil {
-		rows, info, err := profile.TryReviewInventory(ctx, email)
+		rows, localSnap, info, err := profile.TryReviewInventorySnapshot(ctx, email)
 		if err != nil {
 			if errors.Is(err, colab.ErrCLIIdentityMismatch) {
 				b.EvictAccountCLICache(req.AccountID)
@@ -95,6 +95,13 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 		}
 		if err = reviewCLI(req, &out, rows, info); err != nil {
 			return out, err
+		}
+		if !out.Uncertain && !out.UsageLagged && info != nil && !info.BalanceUnavailable {
+			out.VerifiedAt = time.Now().UTC()
+			out.VerifiedEmail = email
+			out.CLISessions = slices.Clone(rows)
+			out.CLILocal = localSnap
+			out.CLIInfo = info
 		}
 	} else if err = reviewWeb(ctx, cli, token, req, &out); err != nil {
 		return out, err

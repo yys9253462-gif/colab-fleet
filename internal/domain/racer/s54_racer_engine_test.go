@@ -734,12 +734,13 @@ func TestS54P121DialerPoolReloadPreservesMonotonicGen(t *testing.T) {
 			}
 			defer func() { _, _ = env.svc.StopTask(t.Context(), task.ID, "test"); env.svc.tasksWG.Wait() }()
 
-			// 第 1 次故障触发 30 秒冷却，30 秒后重载拨号器池并第 2 次重试仍故障；
-			// 若代际被清零为 1，则会命中 sameGen 跳过 60 秒二次冷却并在 30s~50s 内疯狂死磕空打 ~20 次。
-			time.Sleep(50 * time.Second)
+			// 随第一档熔断器基线冷却升级为 90s/180s：
+			// 第 1 次故障触发 90 秒冷却，90 秒后重载拨号器池并第 2 次重试仍故障进入 180 秒冷却；
+			// 若代际被清零为 1，则会命中 sameGen 跳过 180 秒二次冷却并在 90s~150s 内疯狂死磕空打 ~60 次。
+			time.Sleep(150 * time.Second)
 			synctest.Wait()
 			if calls := us1Calls.Load(); calls != 2 {
-				t.Fatalf("P1-21 复现：全代理冷却重载后坏节点跳过二次熔断持续死磕，50 秒内调用次数=%d（应为 2）", calls)
+				t.Fatalf("P1-21 复现：全代理冷却重载后坏节点跳过二次熔断持续死磕，150 秒内调用次数=%d（应为 2）", calls)
 			}
 		})
 	})
@@ -753,13 +754,13 @@ func TestS54P121DialerPoolReloadPreservesMonotonicGen(t *testing.T) {
 				n := us1Calls.Add(1)
 				switch n {
 				case 1:
-					// 第 1 次故障：首击 30 秒冷却，触发全代理冷却与拨号器池重载。
+					// 第 1 次故障：首击 90 秒冷却，触发全代理冷却与拨号器池重载。
 					return nil, &ProxyRouteError{Message: "测试代理首次抖动"}
-				case 2:
-					// 重载后冷却到期第 2 次探测恢复健康（明确 503 无货）。若 dialerGen<=trippedGen，则退避次数永不清零。
+				case 2, 3, 4:
+					// 重载后冷却到期连续 3 轮健康（明确 503 无货），将 1 阶熔断衰减归零。若 dialerGen<=trippedGen，则退避次数永不衰减。
 					return nil, colab.ErrNoCapacity
-				case 3:
-					// 恢复健康后再遇一次新故障：若已清零则应只冷却 30 秒（而非 60 秒）。
+				case 5:
+					// 恢复健康后再遇一次新故障：若已衰减归零则只冷却 90 秒（而非 2 阶 180 秒）。
 					return nil, &ProxyRouteError{Message: "测试代理再次抖动"}
 				default:
 					return nil, colab.ErrNoCapacity
@@ -795,12 +796,12 @@ func TestS54P121DialerPoolReloadPreservesMonotonicGen(t *testing.T) {
 			}
 			defer func() { _, _ = env.svc.StopTask(t.Context(), task.ID, "test"); env.svc.tasksWG.Wait() }()
 
-			// 时间线：t=0 第 1 次失败(30s冷却) -> t=30s 第 2 次健康 -> t=31s 第 3 次失败(应仅 30s 冷却至 t=61s；若未清零会冷却 60s 至 t=91s)。
-			// 推进至 t=70s 验证第 4 次已恢复探测。
-			time.Sleep(70 * time.Second)
+			// 时间线：t=0 第 1 次失败(90s冷却) -> t=90/91/92s 连续 3 轮健康衰减归零 -> t=93s 第 5 次失败(应仅 90s 冷却至 t=183s；若未衰减会冷却 180s 至 t=273s)。
+			// 推进至 t=200s 验证第 6 次已恢复探测。
+			time.Sleep(200 * time.Second)
 			synctest.Wait()
-			if calls := us1Calls.Load(); calls < 4 {
-				t.Fatalf("P1-21 复现：重建后节点恢复健康未清零熔断退避计数，第 3 次故障仍按 60s 冷却导致 70s 内仅调用 %d 次（应 >=4）", calls)
+			if calls := us1Calls.Load(); calls < 6 {
+				t.Fatalf("P1-21 复现：重建后节点恢复健康未衰减清零熔断退避计数，第 5 次故障仍按 180s 冷却导致 200s 内仅调用 %d 次（应 >=6）", calls)
 			}
 		})
 	})
@@ -842,11 +843,13 @@ func TestS54P121DialerPoolReloadPreservesMonotonicGen(t *testing.T) {
 		if gen2 <= gen1 {
 			t.Fatalf("重载后代际未严格递增：gen1=%d gen2=%d", gen1, gen2)
 		}
-		// 冷却到期后：若仍故障必须触发二次熔断（60s）；若健康回执必须彻底清除熔断表项。
+		// 冷却时间与最少跳过轮数到期后，连续健康达标应彻底清除熔断表项。
 		afterCooldown := now.Add(proxyTripBaseCooldown + time.Second)
-		breaker.recordHealthy("us-1", 2, gen2, afterCooldown)
+		for r := 3; r < 3+proxyHealthyDecayStreak; r++ {
+			breaker.recordHealthy("us-1", r, gen2, afterCooldown)
+		}
 		if _, exists := breaker.entries["us-1"]; exists {
-			t.Fatalf("健康回执后熔断表项仍滞留：%+v", breaker.entries["us-1"])
+			t.Fatalf("连续健康回执后熔断表项仍滞留：%+v", breaker.entries["us-1"])
 		}
 	})
 }

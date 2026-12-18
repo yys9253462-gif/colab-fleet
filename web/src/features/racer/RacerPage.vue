@@ -846,8 +846,10 @@ function selectSingleAccount(accountId: string): void {
 
 function selectRecommendedRegions(): void {
   const enabled = regions.value.filter(r => r.enabled_nodes > 0);
-  const rec = enabled.filter(r => r.colab_recommended);
-  form.regionCodes = (rec.length ? rec : enabled)
+  const nonLoop = form.includeDirectRegion ? enabled.filter(r => !r.self_loop_only) : enabled;
+  const pool = nonLoop.length ? nonLoop : enabled;
+  const rec = pool.filter(r => r.colab_recommended);
+  form.regionCodes = (rec.length ? rec : pool)
     .sort((a, b) => b.healthy_nodes - a.healthy_nodes ||
       (a.best_latency_ms || Infinity) - (b.best_latency_ms || Infinity))
     .slice(0, 20).map(r => r.region_code);

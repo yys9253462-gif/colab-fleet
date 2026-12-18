@@ -63,8 +63,9 @@ func TestNoCapacityRPCWithoutHTTP503CountsTowardHint(t *testing.T) {
 	t.Fatal("RPC 库存不足未计入连续无卡提示")
 }
 
-// 首轮故障冷却 30 秒，第三轮已核对无卡但出口仍然慢。
-// 若清掉故障计数，第四轮再失败 31 秒后会在第六轮错误恢复。
+// 首轮故障按 1 阶熔断（90 秒 + 跳过 2 轮），第 4~6 轮连续核对无卡但慢出口不计健康；
+// 正常无库存连续 3 轮衰减归零，第 7 轮再失败仅按 1 阶冷却（90 秒 + 跳 2 轮，第 10 轮恢复），
+// 慢出口则升为 2 阶（180 秒 + 跳 4 轮），第 10 轮不会错误恢复。
 func TestSlowRouteKeepsPriorBackoff(t *testing.T) {
 	for _, slow := range []bool{true, false} {
 		name := "慢出口"
@@ -73,7 +74,7 @@ func TestSlowRouteKeepsPriorBackoff(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			regions, req := cliRegionFixture()
-			req.MaxAttempts = 6
+			req.MaxAttempts = 10
 			req.GPUPriority = []string{"G4-Blackwell-96GB"}
 			req.IntervalSeconds = 0.05
 			now := time.Now()
@@ -81,15 +82,15 @@ func TestSlowRouteKeepsPriorBackoff(t *testing.T) {
 			var used []int
 			env := newRacerTestEnv(t, &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
 				i := r.AttemptIndex
-				if r.RegionCode == "JP" && (i == 2 || i == 5) {
-					offset.Add(31)
+				if r.RegionCode == "JP" && (i == 2 || i == 8) {
+					offset.Add(95)
 				}
 				if r.RegionCode == "US" {
 					used = append(used, i)
-					if i == 1 || i == 4 {
+					if i == 1 || i == 7 {
 						return nil, &ProxyRouteError{Message: "拨号异常"}
 					}
-					if i == 3 {
+					if i >= 4 && i <= 6 {
 						r.OnAttempt(AllocationAttempt{Accelerator: "G4", Outcome: "no_capacity", Position: 1, Total: 1, SlowRoute: slow})
 						if slow {
 							return nil, colab.ErrCLITimeoutNoAllocation
@@ -104,9 +105,9 @@ func TestSlowRouteKeepsPriorBackoff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []int{1, 3, 4}
+			want := []int{1, 4, 5, 6, 7}
 			if !slow {
-				want = append(want, 6)
+				want = append(want, 10)
 			}
 			if !slices.Equal(used, want) {
 				t.Fatalf("预期美国出口在 %v 轮使用，实际 %v", want, used)

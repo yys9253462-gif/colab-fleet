@@ -24,7 +24,12 @@ const (
 
 // ListNodes 按条件筛选查询全量脱敏代理节点列表。
 func (s *Service) ListNodes(ctx context.Context, filter NodeFilter) ([]NodeOut, error) {
-	return listNodes(ctx, s.store.Reader(), filter)
+	nodes, err := listNodes(ctx, s.store.Reader(), filter)
+	if err != nil {
+		return nil, err
+	}
+	s.annotateNodesSelfLoop(nodes)
+	return nodes, nil
 }
 
 func listNodes(ctx context.Context, reader subscriptionReader, filter NodeFilter) ([]NodeOut, error) {
@@ -428,6 +433,7 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 
 	// 写后即读走主写库，避免读写分离主从延迟导致当次测活汇总回显陈旧健康态。
 	allNodes, _ := listNodes(saveCtx, s.store.SQL, NodeFilter{})
+	s.annotateNodesSelfLoop(allNodes)
 	regions, _, _ := aggregateRegions(allNodes)
 	return &TestNodesResult{
 		Tested:    len(items),
@@ -495,6 +501,9 @@ func (s *Service) ToggleRegionNodes(ctx context.Context, regionCode string, enab
 
 func aggregateRegions(nodes []NodeOut) ([]RegionSummaryOut, int, int) {
 	buckets := make(map[string]*RegionSummaryOut)
+	nonSelfLoopCount := make(map[string]int)
+	selfLoopCount := make(map[string]int)
+	staleCutoff := time.Now().UTC().Add(-staleProxyTestThreshold)
 	enabledTotal, healthyTotal := 0, 0
 	for _, n := range nodes {
 		isHealthyEnabled := n.Enabled && n.LastTestOK != nil && *n.LastTestOK
@@ -517,6 +526,19 @@ func aggregateRegions(nodes []NodeOut) ([]RegionSummaryOut, int, int) {
 		rb.TotalNodes++
 		if n.Enabled {
 			rb.EnabledNodes++
+			if n.LastTestOK == nil || *n.LastTestOK {
+				if n.SelfLoop {
+					selfLoopCount[n.RegionCode]++
+				} else {
+					nonSelfLoopCount[n.RegionCode]++
+				}
+				if n.LastTestedAt != nil && strings.TrimSpace(*n.LastTestedAt) != "" {
+					if rb.LatestTestedAt == nil || *n.LastTestedAt > *rb.LatestTestedAt {
+						v := *n.LastTestedAt
+						rb.LatestTestedAt = &v
+					}
+				}
+			}
 		}
 		if isHealthyEnabled {
 			rb.HealthyNodes++
@@ -530,6 +552,16 @@ func aggregateRegions(nodes []NodeOut) ([]RegionSummaryOut, int, int) {
 	}
 	out := make([]RegionSummaryOut, 0, len(buckets))
 	for _, rb := range buckets {
+		if selfLoopCount[rb.RegionCode] > 0 && nonSelfLoopCount[rb.RegionCode] == 0 {
+			rb.SelfLoopOnly = true
+		}
+		if rb.EnabledNodes > 0 {
+			if rb.LatestTestedAt == nil {
+				rb.HasStaleTest = true
+			} else if t, err := time.Parse(time.RFC3339, *rb.LatestTestedAt); err != nil || t.Before(staleCutoff) {
+				rb.HasStaleTest = true
+			}
+		}
 		out = append(out, *rb)
 	}
 	sort.Slice(out, func(i, j int) bool {

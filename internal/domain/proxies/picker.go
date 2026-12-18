@@ -489,6 +489,7 @@ func scanNodeOut(sc rowScanner) (NodeOut, error) {
 		return NodeOut{}, err
 	}
 	n.ColabRecommended = recInt == 1
+	n.serverRaw = strings.TrimSpace(serverRaw)
 	n.ServerMasked = proxycore.MaskServer(serverRaw)
 	n.Enabled = enabledInt == 1
 	n.CreatedAt = createdAt

@@ -56,6 +56,7 @@ type RegionCandidate struct {
 	RegionLabel string                                                    `json:"region_label"`
 	RegionFlag  string                                                    `json:"region_flag"`
 	IsDirect    bool                                                      `json:"is_direct"`
+	SelfLoop    bool                                                      `json:"self_loop,omitempty"`
 	LatencyMs   int                                                       `json:"latency_ms"`
 	Dial        DialFunc                                                  `json:"-"`
 	Close       func() error                                              `json:"-"`
@@ -120,6 +121,7 @@ type AllocateRequest struct {
 	RegionLabel    string
 	IsDirect       bool
 	CandidateID    string
+	RouteLatencyMs int `json:"-"`
 	DialContext    DialFunc
 	CLIBackoffMode string
 	Mode           string

@@ -5076,6 +5076,8 @@ export interface components {
             region_flag: string;
             /** @description 国家或地区中文名称 */
             region_label: string;
+            /** @description 该代理出口是否指向服务器本机相同公网地址（开启直连时会与本机直连重复） */
+            self_loop?: boolean;
             /** @description 脱敏后的服务器地址 */
             server_masked: string;
             /** @description 所属订阅源标识 */
@@ -5557,17 +5559,23 @@ export interface components {
              * @description 该地区已启用节点数
              */
             enabled_nodes: number;
+            /** @description 该地区可用节点最近测速是否超过 24 小时或尚未测速 */
+            has_stale_test?: boolean;
             /**
              * Format: int64
              * @description 该地区最近测活可用节点数
              */
             healthy_nodes: number;
+            /** @description 该地区可用节点最近一次测活时间（UTC） */
+            latest_tested_at?: string;
             /** @description 国家或地区代码 */
             region_code: string;
             /** @description 国旗图标 */
             region_flag: string;
             /** @description 国家或地区中文名称 */
             region_label: string;
+            /** @description 该地区可用节点是否全部指向服务器本机出口（开启本机直连时将自动去重） */
+            self_loop_only?: boolean;
             /**
              * Format: int64
              * @description 该地区节点总数

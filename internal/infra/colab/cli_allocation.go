@@ -72,7 +72,8 @@ func cliInventoryOutcome(err error) string {
 
 func cliAllocationRejected(err error) bool {
 	return errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrRateLimit) || errors.Is(err, ErrAuth) ||
-		errors.Is(err, ErrAcceleratorRejected) || errors.Is(err, ErrTooManyAssignments)
+		errors.Is(err, ErrAcceleratorRejected) || errors.Is(err, ErrTooManyAssignments) ||
+		errors.Is(err, ErrGeoRestricted) || errors.Is(err, ErrBillingRestricted)
 }
 
 // AllocateViaProxy 通过官方命令行申请显卡；当传入区域代理拨号函数 dialFn 时，自动拉起短命本机回环代理桥
@@ -107,20 +108,30 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 			}
 			return nil, err
 		}
-		before, err := p.sessions(ctx)
-		if err != nil {
-			return nil, err
-		}
-		before, err = p.checkLateBeforeBaseline(ctx, nil, before, local, receipt)
-		if err != nil {
-			return nil, err
-		}
+		var before []CLIListedSession
 		var baseline *cliBillingBaseline
-		if p.initialIdentity.Load() != nil {
-			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
-			baseline, err = reader.readBaseline(ctx, before, receipt.canReview())
-			if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
+		if pre := receipt.usablePreflight(local, p.lateGuard(ctx).hasPending()); pre != nil {
+			before = slices.Clone(pre.Rows)
+			known := make(map[string]string, len(before))
+			for _, s := range before {
+				known[s.Endpoint] = s.Name
+			}
+			baseline = &cliBillingBaseline{known: known, rate: pre.Info.ConsumptionRateHourly}
+		} else {
+			before, err = p.sessions(ctx)
+			if err != nil {
 				return nil, err
+			}
+			before, err = p.checkLateBeforeBaseline(ctx, nil, before, local, receipt)
+			if err != nil {
+				return nil, err
+			}
+			if p.initialIdentity.Load() != nil {
+				reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
+				baseline, err = reader.readBaseline(ctx, before, receipt.canReview())
+				if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
+					return nil, err
+				}
 			}
 		}
 		if err := receipt.checkDispatchBaseline(baseline, local); err != nil {
@@ -228,10 +239,37 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	}
 	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 	sentAt := time.Now()
-	attemptErr := p.runCLINew(runCtx, name, accelerator, highMem, nil)
+	nativeMode := p.nativeTransportEnabled()
+	var (
+		nativeSession  *CLIListedSession
+		nativeSentPost bool
+		attemptErr     error
+	)
+	if nativeMode {
+		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSession(runCtx, name, accelerator, highMem, nil, receipt)
+	} else {
+		attemptErr = p.runCLINew(runCtx, name, accelerator, highMem, nil)
+	}
 	stop()
-	receipt.observeCLI(attemptErr)
+	if !nativeMode {
+		receipt.observeCLI(attemptErr)
+	}
+	if nativeMode && attemptErr == nil && nativeSession != nil {
+		ep := strings.TrimSpace(nativeSession.Endpoint)
+		if !cliEndpointValue.MatchString(ep) || known[ep] {
+			return nil, unconfirmedCLIAllocation(name, nil, "实例归属冲突，不能将已有实例视为本次新卡")
+		}
+		owned := *nativeSession
+		p.lateGuard(ctx).recordAccepted(p, owned)
+		return &owned, nil
+	}
 	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
+		return nil, attemptErr
+	}
+	if nativeMode && !nativeSentPost && attemptErr != nil {
+		if receipt != nil {
+			receipt.Started = false
+		}
 		return nil, attemptErr
 	}
 	// 先于 sessions 读取本地 sessions.json 快照，避免云端清单短暂滞后时被官方 sessions 剪除新建别名或销毁本地建卡证据。
@@ -498,6 +536,12 @@ func resolveVerifiedStopSession(rows []CLIListedSession, wantEndpoint, wantName 
 }
 
 func (p *CLIProfile) stopMatchedDirectLocked(ctx context.Context, name, endpoint string) error {
+	if p.nativeTransportEnabled() && endpoint != "" {
+		if err := p.nativeStopEndpoint(ctx, name, endpoint, nil); err != nil {
+			return err
+		}
+		return p.verifyStoppedOnRouteLocked(ctx, name, endpoint, nil)
+	}
 	if _, err := p.runWithEnv(ctx, nil, "stop", "-s", name); err != nil {
 		return err
 	}
@@ -660,8 +704,14 @@ func (p *CLIProfile) stopOnRouteLocked(ctx context.Context, name, endpoint strin
 			}
 			target = endpoint
 		}
-		if _, err = p.runViaRoute(ctx, dial, "stop", "-s", target); err != nil {
-			return err
+		if p.nativeTransportEnabled() && endpoint != "" {
+			if err = p.nativeStopEndpoint(ctx, name, endpoint, dial); err != nil {
+				return err
+			}
+		} else {
+			if _, err = p.runViaRoute(ctx, dial, "stop", "-s", target); err != nil {
+				return err
+			}
 		}
 	}
 	return p.verifyStoppedOnRouteLocked(ctx, name, endpoint, dial)
@@ -681,13 +731,21 @@ func (p *CLIProfile) verifyStoppedOnRouteLocked(ctx context.Context, name, endpo
 		if found {
 			return errors.New("官方 Colab CLI 仍列有目标实例，释放尚未确认")
 		}
-		output, err := p.runViaRoute(ctx, dial, "usage")
-		if err != nil {
-			return err
-		}
-		usage, err := parseCLIUsage(output)
-		if err != nil {
-			return err
+		var usage *CCUInfo
+		if p.nativeTransportEnabled() {
+			usage, err = p.nativeUsage(ctx, dial)
+			if err != nil {
+				return err
+			}
+		} else {
+			output, err := p.runViaRoute(ctx, dial, "usage")
+			if err != nil {
+				return err
+			}
+			usage, err = parseCLIUsage(output)
+			if err != nil {
+				return err
+			}
 		}
 		endpoints, err := LegacyInventoryEndpoints(usage, CLIAssignments(after))
 		if err != nil {

@@ -27,8 +27,9 @@ func matchesKnownSessions(rows []CLIListedSession, known map[string]string) bool
 }
 
 type cliReadRoute struct {
-	name string
-	dial DialContextFunc
+	name      string
+	dial      DialContextFunc
+	latencyMs int
 }
 
 type cliRecheckReader struct {
@@ -37,10 +38,28 @@ type cliRecheckReader struct {
 	switches int
 }
 
-// 只借用仍在本批持有租约的出口。代理核对不得切到直连，直连独立核对也不继承默认代理。
+func compareCLIReadRoute(a, b cliReadRoute) int {
+	la, lb := a.latencyMs, b.latencyMs
+	if la <= 0 {
+		la = 1 << 30
+	}
+	if lb <= 0 {
+		lb = 1 << 30
+	}
+	if la != lb {
+		if la < lb {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.name, b.name)
+}
+
+// 只借用仍在本批持有租约的出口。代理核对不得切到直连，直连独立核对也不继承默认代理；
+// 健康代理优先按已知延迟从低到高排序，避免随机抽中跨洲高延迟出口拖慢三次核清。
 func (g *cliAllocationGroup) recheckReader(p *CLIProfile) *cliRecheckReader {
 	ordered := func(routes []cliReadRoute) {
-		slices.SortFunc(routes, func(a, b cliReadRoute) int { return strings.Compare(a.name, b.name) })
+		slices.SortFunc(routes, compareCLIReadRoute)
 	}
 	ordered(g.healthy)
 	ordered(g.pendingRoutes)
@@ -120,7 +139,37 @@ func (r *cliRecheckReader) readOne(ctx context.Context, verb string) (string, er
 	return out, err
 }
 
+func (r *cliRecheckReader) runNative(ctx context.Context, fn func(context.Context, DialContextFunc) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		check, done := context.WithTimeout(ctx, cliReadWindow)
+		err := fn(check, r.routes[0].dial)
+		done()
+		if err == nil || ctx.Err() != nil || len(r.routes) == 1 || r.switches >= 2 ||
+			!(errors.Is(err, ErrCLIProxyFailed) || errors.Is(err, context.DeadlineExceeded)) {
+			return err
+		}
+		// 只重试未取到结果的只读请求，不重新开始整轮，保留先前发现的冲突证据。
+		r.switches++
+		r.routes = r.routes[1:]
+	}
+}
+
 func (r *cliRecheckReader) sessions(ctx context.Context) ([]CLIListedSession, error) {
+	if r.profile.nativeTransportEnabled() {
+		var rows []CLIListedSession
+		err := r.runNative(ctx, func(c context.Context, dial DialContextFunc) error {
+			var e error
+			rows, e = r.profile.nativeSessions(c, dial)
+			return e
+		})
+		if errors.Is(err, errCLIReply) {
+			return nil, errCLISessionReply
+		}
+		return rows, err
+	}
 	out, err := r.run(ctx, "sessions")
 	if errors.Is(err, errCLIReply) {
 		return nil, errCLISessionReply
@@ -135,6 +184,21 @@ func (r *cliRecheckReader) verifyIdentity(ctx context.Context) error {
 	owner := r.profile.initialIdentity.Load()
 	if owner == nil || *owner == "" {
 		return ErrAuth
+	}
+	if r.profile.nativeTransportEnabled() {
+		var id CLIIdentity
+		err := r.runNative(ctx, func(c context.Context, dial DialContextFunc) error {
+			var e error
+			id, e = r.profile.nativeWhoAmI(c, dial)
+			return e
+		})
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(id.Email, *owner) {
+			return ErrAuth
+		}
+		return nil
 	}
 	output, err := r.run(ctx, "whoami")
 	if err != nil {

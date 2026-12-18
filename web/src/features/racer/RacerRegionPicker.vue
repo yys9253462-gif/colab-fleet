@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 多国家区域并发抢卡选择器子组件（延迟色点、单号并发区域数调节与未选国家防退化提醒）
-import { AlertTriangle, Check, CheckCheck, Gauge, Globe } from "lucide-vue-next";
+import { AlertTriangle, Check, CheckCheck, Gauge, Globe, Info } from "lucide-vue-next";
+import { computed } from "vue";
 import type { components } from "@/shared/api/schema.generated";
 import RegionFlag from "@/shared/components/RegionFlag.vue";
 import { formatLatencyMs } from "@/shared/utils/format";
@@ -43,6 +44,32 @@ function latencyDotClass(r: RegionItem): string {
   if (ms > 0 && ms < 1500) return "bg-amber-400";
   return "bg-rose-500";
 }
+
+function isSingleSlowRegion(r: RegionItem): boolean {
+  return !r.self_loop_only && r.enabled_nodes === 1 && (r.best_latency_ms ?? 0) >= 1000;
+}
+
+function regionChoiceTitle(r: RegionItem): string | undefined {
+  if (r.enabled_nodes <= 0) return "该地区当前无已启用代理节点";
+  if (r.self_loop_only) return "该地区已启用节点与当前服务器同出口地址，开启本机直连时抢卡将自动去重";
+  if (isSingleSlowRegion(r)) return "该地区仅 1 个已启用节点且延迟不低于 1 秒，断流时无同国备胎";
+  if (r.has_stale_test) return "该地区测活记录超过 6 小时未更新，建议先在代理节点池刷新延迟";
+  return undefined;
+}
+
+const selectedRegionItems = computed(() =>
+  props.regions.filter((r) => r.enabled_nodes > 0 && props.regionCodes.includes(r.region_code))
+);
+
+const selfLoopSelectedLabels = computed(() =>
+  props.includeDirectRegion
+    ? selectedRegionItems.value.filter((r) => r.self_loop_only).map((r) => r.region_label)
+    : []
+);
+
+const staleSelectedLabels = computed(() =>
+  selectedRegionItems.value.filter((r) => r.has_stale_test).map((r) => r.region_label)
+);
 </script>
 
 <template>
@@ -81,11 +108,15 @@ function latencyDotClass(r: RegionItem): string {
           <button v-for="r in props.regions" :key="r.region_code" type="button"
             class="picker-option region-choice"
             :disabled="r.enabled_nodes <= 0 || (props.regionCodes.length >= 20 && !props.regionCodes.includes(r.region_code))"
-            :title="r.enabled_nodes <= 0 ? '该地区当前无已启用代理节点' : undefined"
+            :title="regionChoiceTitle(r)"
             :aria-pressed="r.enabled_nodes > 0 && props.regionCodes.includes(r.region_code)"
             @click="emit('toggle-region', r.region_code)">
             <RegionFlag :code="r.region_code" size="sm" class="region-flag" />
-            <span class="region-label">{{ r.region_label }}</span>
+            <span class="region-label">
+              <span>{{ r.region_label }}</span>
+              <span v-if="r.self_loop_only" class="region-tag loop">同本机</span>
+              <span v-else-if="isSingleSlowRegion(r)" class="region-tag slow">单点慢</span>
+            </span>
             <span class="region-latency num-tabular">
               <i aria-hidden="true" :class="latencyDotClass(r)" />
               {{ r.enabled_nodes <= 0 ? "已停用" : r.healthy_nodes > 0 ? formatLatencyMs(r.best_latency_ms) : `${r.enabled_nodes}点` }}
@@ -94,6 +125,21 @@ function latencyDotClass(r: RegionItem): string {
               <Check v-if="r.enabled_nodes > 0 && props.regionCodes.includes(r.region_code)" />
             </span>
           </button>
+        </div>
+
+        <div v-if="selfLoopSelectedLabels.length > 0" role="status" class="picker-notice">
+          <Info aria-hidden="true" />
+          <span>
+            已选中的「{{ selfLoopSelectedLabels.join("、") }}」仅含同本机出口节点；当前已开启本机直连，抢卡将自动去重跳过以避免重复请求同机房。
+          </span>
+        </div>
+
+        <div v-if="staleSelectedLabels.length > 0" role="status" class="picker-notice warning">
+          <AlertTriangle aria-hidden="true" />
+          <div class="picker-row">
+            <span>「{{ staleSelectedLabels.slice(0, 4).join("、") }}{{ staleSelectedLabels.length > 4 ? ` 等 ${staleSelectedLabels.length} 区` : "" }}」测活记录已超过 6 小时未更新，建议刷新延迟以剔除死节点。</span>
+            <button type="button" class="picker-link" @click="emit('manage-proxies')">前往刷新测活 →</button>
+          </div>
         </div>
 
         <div v-if="props.regionCodes.length === 0 && props.includeDirectRegion" class="picker-notice warning">
@@ -202,7 +248,18 @@ function latencyDotClass(r: RegionItem): string {
   text-align: left;
 }
 .region-flag { grid-row: span 2; }
-.region-label { font-size: 1.08em; font-weight: 600; }
+.region-label { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; font-size: 1.08em; font-weight: 600; }
+.region-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: .06rem .32rem;
+  border-radius: .35rem;
+  font-size: .72em;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.region-tag.loop { @apply bg-sky-500/12 text-sky-700 dark:text-sky-300; }
+.region-tag.slow { @apply bg-amber-500/15 text-amber-800 dark:text-amber-300; }
 .region-latency { display: flex; align-items: center; gap: .375rem; color: var(--nexus-secondary); grid-area: 2 / 2; }
 .region-latency i { display: block; width: .375rem; height: .375rem; flex: none; border-radius: 50%; }
 .region-choice .picker-mark { grid-area: 1 / 3 / 3; }

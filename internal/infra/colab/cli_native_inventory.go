@@ -1,0 +1,401 @@
+package colab
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+func (p *CLIProfile) nativeColabClient(dial DialContextFunc, timeout time.Duration) (*Client, func(), error) {
+	hc, cleanup, err := p.buildNativeHTTPClient(dial, timeout)
+	if err != nil {
+		if dial != nil {
+			return nil, nil, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
+		}
+		return nil, nil, err
+	}
+	client, err := NewClient(ClientOptions{
+		BaseURL:    nativeColabBaseURL,
+		HTTPClient: hc,
+		Timeout:    timeout,
+	})
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return client, cleanup, nil
+}
+
+// isNativeHTTP401 判断错误是否为谷歌接口返回 HTTP 401（访问令牌刚过期可强制刷新重试一次）。
+func isNativeHTTP401(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized
+}
+
+// classifyNativeTransportErr 区分上下文取消/超时、业务 API 错误与经代理发生的底层网络断流。
+func classifyNativeTransportErr(ctx context.Context, dial DialContextFunc, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) ||
+		errors.Is(err, ErrAuth) ||
+		errors.Is(err, ErrRateLimit) ||
+		errors.Is(err, ErrTooManyAssignments) ||
+		errors.Is(err, ErrNoCapacity) ||
+		errors.Is(err, ErrAcceleratorRejected) ||
+		errors.Is(err, ErrGeoRestricted) ||
+		errors.Is(err, ErrBillingRestricted) ||
+		errors.Is(err, ErrCLIProxyFailed) ||
+		errors.Is(err, errCLIReply) ||
+		errors.Is(err, errCLISessionReply) {
+		return err
+	}
+	if dial != nil {
+		return fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
+	}
+	return err
+}
+
+// nativeWhoAmI 通过 POST 表单调用谷歌 tokeninfo 接口核验邮箱与必需权限范围，
+// 令牌置于表单正文中绝不进 URL 查询串；遇 400/401 自动强制刷新令牌重试一次。
+func (p *CLIProfile) nativeWhoAmI(ctx context.Context, dial DialContextFunc) (CLIIdentity, error) {
+	hc, cleanup, err := p.buildNativeHTTPClient(dial, 20*time.Second)
+	if err != nil {
+		if dial != nil {
+			return CLIIdentity{}, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
+		}
+		return CLIIdentity{}, err
+	}
+	defer cleanup()
+
+	token, err := p.nativeAccessToken(ctx, dial, false)
+	if err != nil {
+		return CLIIdentity{}, err
+	}
+	id, needRefresh, err := nativeWhoAmIWithToken(ctx, hc, token)
+	if err == nil {
+		return id, nil
+	}
+	if needRefresh {
+		token, refreshErr := p.nativeAccessToken(ctx, dial, true)
+		if refreshErr != nil {
+			return CLIIdentity{}, refreshErr
+		}
+		id, _, err = nativeWhoAmIWithToken(ctx, hc, token)
+		if err == nil {
+			return id, nil
+		}
+	}
+	return CLIIdentity{}, classifyNativeTransportErr(ctx, dial, err)
+}
+
+func nativeWhoAmIWithToken(ctx context.Context, hc *http.Client, accessToken string) (CLIIdentity, bool, error) {
+	form := url.Values{}
+	form.Set("access_token", strings.TrimSpace(accessToken))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, nativeTokenInfoURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return CLIIdentity{}, false, fmt.Errorf("构造令牌核验请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return CLIIdentity{}, false, wrapSanitizedNetErr(ctx, "核验官方命令行令牌", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return CLIIdentity{}, false, wrapSanitizedReadErr(ctx, "读取官方命令行令牌核验响应", err)
+	}
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized {
+		return CLIIdentity{}, true, ErrAuth
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		return CLIIdentity{}, false, ErrAuth
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return CLIIdentity{}, false, ErrRateLimit
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return CLIIdentity{}, false, &APIError{
+			StatusCode: resp.StatusCode,
+			Method:     http.MethodPost,
+			Endpoint:   "/tokeninfo",
+			Message:    fmt.Sprintf("令牌核验接口返回 HTTP %d", resp.StatusCode),
+		}
+	}
+
+	var parsed struct {
+		Email string `json:"email"`
+		Scope string `json:"scope"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return CLIIdentity{}, false, errCLIReply
+	}
+	email := strings.TrimSpace(parsed.Email)
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email {
+		return CLIIdentity{}, false, errCLIReply
+	}
+	scopes := strings.Fields(parsed.Scope)
+	if !slices.Contains(scopes, GoogleColabScope) || !slices.Contains(scopes, "https://www.googleapis.com/auth/userinfo.email") {
+		return CLIIdentity{}, false, ErrAuth
+	}
+	return CLIIdentity{Email: email, Scopes: scopes}, false, nil
+}
+
+// nativeUsage 原生查询 /tun/m/ccu-info（自动携带 Hardware 权限列表，遇 401 自动刷新重试一次）。
+func (p *CLIProfile) nativeUsage(ctx context.Context, dial DialContextFunc) (*CCUInfo, error) {
+	timeout := time.Duration(cliRequestTimeoutSeconds()) * time.Second
+	if until, ok := ctx.Deadline(); ok {
+		if rem := time.Until(until); rem > 0 && rem < timeout {
+			timeout = rem
+		}
+	}
+	client, cleanup, err := p.nativeColabClient(dial, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	token, err := p.nativeAccessToken(ctx, dial, false)
+	if err != nil {
+		return nil, err
+	}
+	info, err := client.GetCCUInfo(ctx, token)
+	if err != nil && isNativeHTTP401(err) {
+		token, refreshErr := p.nativeAccessToken(ctx, dial, true)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		info, err = client.GetCCUInfo(ctx, token)
+	}
+	if err != nil {
+		return nil, classifyNativeTransportErr(ctx, dial, err)
+	}
+	return info, nil
+}
+
+// nativeSessions 原生查询 /tun/m/assignments 并结合本地 sessions.json 映射会话名称（只读不剪枝）。
+func (p *CLIProfile) nativeSessions(ctx context.Context, dial DialContextFunc) ([]CLIListedSession, error) {
+	timeout := time.Duration(cliRequestTimeoutSeconds()) * time.Second
+	if until, ok := ctx.Deadline(); ok {
+		if rem := time.Until(until); rem > 0 && rem < timeout {
+			timeout = rem
+		}
+	}
+	client, cleanup, err := p.nativeColabClient(dial, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	token, err := p.nativeAccessToken(ctx, dial, false)
+	if err != nil {
+		return nil, err
+	}
+	assignments, err := client.ListAssignments(ctx, token)
+	if err != nil && isNativeHTTP401(err) {
+		token, refreshErr := p.nativeAccessToken(ctx, dial, true)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		assignments, err = client.ListAssignments(ctx, token)
+	}
+	if err != nil {
+		return nil, classifyNativeTransportErr(ctx, dial, err)
+	}
+	return p.mapAssignmentsToCLISessions(assignments)
+}
+
+func (p *CLIProfile) mapAssignmentsToCLISessions(assignments []ListedAssignment) ([]CLIListedSession, error) {
+	local, err := p.localSessionIndex()
+	if err != nil {
+		return nil, err
+	}
+	return mapAssignmentsWithLocalIndex(assignments, local)
+}
+
+func mapAssignmentsWithLocalIndex(assignments []ListedAssignment, local map[string]CLIListedSession) ([]CLIListedSession, error) {
+	byEndpoint := make(map[string]string, len(local))
+	dupEndpoint := make(map[string]bool)
+	for name, row := range local {
+		ep := strings.TrimSpace(row.Endpoint)
+		if name == "" || ep == "" {
+			continue
+		}
+		if prev, exists := byEndpoint[ep]; exists && prev != name {
+			dupEndpoint[ep] = true
+			continue
+		}
+		byEndpoint[ep] = name
+	}
+
+	rows := make([]CLIListedSession, 0, len(assignments))
+	seenEP := make(map[string]bool, len(assignments))
+	for _, a := range assignments {
+		ep := strings.TrimSpace(a.Endpoint)
+		if ep == "" || seenEP[ep] {
+			return nil, errCLISessionReply
+		}
+		seenEP[ep] = true
+		name := ""
+		if !dupEndpoint[ep] {
+			name = byEndpoint[ep]
+		}
+		rows = append(rows, CLIListedSession{
+			Name:        name,
+			Endpoint:    ep,
+			Accelerator: strings.TrimSpace(a.Accelerator),
+		})
+	}
+	return rows, nil
+}
+
+// nativeTryInventory 在已持有 .nexus-operation.lock 时，通过共享 HTTP/2 连接池并行执行
+// tokeninfo（身份）、assignments（云端实例清单）与 ccu-info（官方计费与用量）三次只读查询，
+// 将原本 3 次串行 Python 冷启（~7.5s）压缩至单次往返（~0.2-0.3s），同时严格保持所有冲突与预检语义不变。
+func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, review bool) ([]CLIListedSession, map[string]CLIListedSession, *CCUInfo, error) {
+	token, err := p.nativeAccessToken(ctx, nil, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	hc, cleanup, err := p.buildNativeHTTPClient(nil, 25*time.Second)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer cleanup()
+
+	client, err := NewClient(ClientOptions{
+		BaseURL:    nativeColabBaseURL,
+		HTTPClient: hc,
+		Timeout:    25 * time.Second,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	var local map[string]CLIListedSession
+	if review {
+		local, err = p.localSessionIndex()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+
+	runBundle := func(tok string) (CLIIdentity, bool, error, []ListedAssignment, error, *CCUInfo, error) {
+		var (
+			id          CLIIdentity
+			idRefresh   bool
+			idErr       error
+			assignments []ListedAssignment
+			listErr     error
+			info        *CCUInfo
+			usageErr    error
+			wg          sync.WaitGroup
+		)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			idCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			id, idRefresh, idErr = nativeWhoAmIWithToken(idCtx, hc, tok)
+		}()
+		go func() {
+			defer wg.Done()
+			assignments, listErr = client.ListAssignments(ctx, tok)
+		}()
+		go func() {
+			defer wg.Done()
+			usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			info, usageErr = client.GetCCUInfo(usageCtx, tok)
+		}()
+		wg.Wait()
+		return id, idRefresh, idErr, assignments, listErr, info, usageErr
+	}
+
+	id, idRefresh, idErr, assignments, listErr, info, usageErr := runBundle(token)
+	if idRefresh || isNativeHTTP401(listErr) || isNativeHTTP401(usageErr) {
+		refreshedTok, refreshErr := p.nativeAccessToken(ctx, nil, true)
+		if refreshErr != nil {
+			return nil, nil, nil, refreshErr
+		}
+		id, _, idErr, assignments, listErr, info, usageErr = runBundle(refreshedTok)
+	}
+
+	if idErr != nil {
+		return nil, nil, nil, classifyNativeTransportErr(ctx, nil, idErr)
+	}
+	if !strings.EqualFold(id.Email, email) {
+		return nil, nil, nil, ErrCLIIdentityMismatch
+	}
+	p.SetVerifiedIdentity(id.Email)
+
+	if listErr != nil {
+		return nil, nil, nil, classifyNativeTransportErr(ctx, nil, listErr)
+	}
+	postLocal, postErr := p.localSessionIndex()
+	if postErr != nil {
+		return nil, nil, nil, postErr
+	}
+	sessions, mapErr := mapAssignmentsWithLocalIndex(assignments, postLocal)
+	if mapErr != nil {
+		return nil, nil, nil, mapErr
+	}
+
+	aliasErr := p.checkLocalAliases(ctx, local, sessions)
+	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
+		return nil, nil, nil, aliasErr
+	}
+	if usageErr != nil {
+		usageErr = classifyNativeTransportErr(ctx, nil, usageErr)
+		if review && !errors.Is(usageErr, ErrAuth) && !errors.Is(usageErr, ErrBillingRestricted) {
+			return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, usageErr)
+		}
+		return nil, nil, nil, usageErr
+	}
+	if aliasErr != nil {
+		return sessions, postLocal, info, aliasErr
+	}
+	return sessions, postLocal, info, nil
+}
+
+// nativeUsageWithEntitlementsLocked 替代 cli_entitlements.py 子进程，直接经原生 HTTP/2 读取余额、燃速与硬件资格；
+// 若调用方要求订阅探测且剩余时间充足（>= 6 秒），沿用 Client.GetCCUInfo 内置的订阅探测逻辑。
+func (p *CLIProfile) nativeUsageWithEntitlementsLocked(ctx context.Context) (*CCUInfo, error) {
+	probe := subscriptionRequested(ctx)
+	reqCtx := ctx
+	if probe {
+		if until, ok := ctx.Deadline(); ok && time.Until(until) < 6*time.Second {
+			// 时间紧张时仅查用量不追加订阅探测。
+			reqCtx = context.WithValue(ctx, subscriptionProbeKey{}, false)
+		}
+	}
+	info, err := p.nativeUsage(reqCtx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if probe && info != nil && info.SubscriptionStatus == "" {
+		info.SubscriptionStatus = "unavailable"
+	}
+	return info, nil
+}

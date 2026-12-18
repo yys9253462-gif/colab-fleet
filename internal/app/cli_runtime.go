@@ -338,6 +338,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			return nil, err
 		}
 		attempt := beginCardAttempt(req, accels, i)
+		attempt.receipt.RouteLatencyMs = req.RouteLatencyMs
 		name := "nexus-" + uuid.NewString()
 		claim := attempt.trackClaim(req, racer.ReviewClaim{Kind: "cli", Name: name, Accelerator: accel})
 		var session *colab.CLIListedSession

@@ -25,6 +25,7 @@ type RegionCandidateMeta struct {
 	RegionFlag  string
 	LatencyMs   int
 	IsDirect    bool
+	SelfLoop    bool
 }
 
 // RegionSlotMeta 描述单个国家/地区槽位及其按健康度与延迟排序的多备胎候选节点列表。
@@ -65,7 +66,7 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 	err := db.RunWithRetry(ctx, 5, func() error {
 		rows, queryErr := s.store.SQL.QueryContext(ctx, `
 			SELECT n.id, n.name, n.protocol, n.region_code, n.region_label, n.region_flag,
-			       n.colab_recommended, n.latency_ms
+			       n.colab_recommended, n.latency_ms, n.server
 			FROM proxy_nodes n
 			LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
 			WHERE n.enabled = 1
@@ -86,13 +87,15 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 		localRecFlag := make(map[string]bool)
 		for rows.Next() {
 			var (
-				c   RegionCandidateMeta
-				rec int
-				lat sql.NullInt64
+				c         RegionCandidateMeta
+				rec       int
+				lat       sql.NullInt64
+				serverRaw string
 			)
-			if scanErr := rows.Scan(&c.NodeID, &c.NodeName, &c.Protocol, &c.RegionCode, &c.RegionLabel, &c.RegionFlag, &rec, &lat); scanErr != nil {
+			if scanErr := rows.Scan(&c.NodeID, &c.NodeName, &c.Protocol, &c.RegionCode, &c.RegionLabel, &c.RegionFlag, &rec, &lat, &serverRaw); scanErr != nil {
 				return scanErr
 			}
+			c.SelfLoop = s.isSelfLoopServer(serverRaw)
 			rc := strings.ToUpper(strings.TrimSpace(c.RegionCode))
 			if rc == "" {
 				rc = "UN"

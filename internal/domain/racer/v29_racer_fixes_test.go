@@ -533,7 +533,7 @@ func TestV29DialerPoolSingleflightRefCountDeferredEvictAndBreakerDedup(t *testin
 		t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 
 		cd1, newly1 := b.trip("jp-1", slot, 1, 1, t0)
-		if !newly1 || cd1 != 30*time.Second || b.slotCursors["JP"].index != 1 {
+		if !newly1 || cd1 != 90*time.Second || b.slotCursors["JP"].index != 1 {
 			t.Fatalf("首次熔断异常：newly=%v cd=%v cursor=%+v", newly1, cd1, b.slotCursors["JP"])
 		}
 		// 同一轮/同一代共享拨号器的 3 个连带账号报错，绝不累加 strikes 飙至 180 秒。
@@ -553,7 +553,7 @@ func TestV29DialerPoolSingleflightRefCountDeferredEvictAndBreakerDedup(t *testin
 			t.Fatalf("jp-2 熔断后游标应推进到 2，实际 %+v", b.slotCursors["JP"])
 		}
 		// 即使冷却到期后晚到的旧轮次（round=1）jp-1 报错到达，或新轮中游标已不在 idx=0，绝不把游标倒退回 1（jp-2）！
-		_, _ = b.trip("jp-1", slot, 1, 2, t0.Add(40*time.Second))
+		_, _ = b.trip("jp-1", slot, 1, 2, t0.Add(100*time.Second))
 		if b.slotCursors["JP"].index != 2 {
 			t.Fatalf("晚到旧错倒退了槽位游标！期望 2，实际 %d", b.slotCursors["JP"].index)
 		}
@@ -1175,7 +1175,8 @@ func TestV29RacerP2FixesSuite(t *testing.T) {
 			}
 			if req.AttemptIndex == 2 && req.CandidateID == "fb-US" {
 				nowMu.Lock()
-				now = now.Add(35 * time.Second)
+				// 随第一档熔断器基线冷却升级为 90 秒 + 至少跳过 2 轮，推进 95 秒以验证恢复重建。
+				now = now.Add(95 * time.Second)
 				nowMu.Unlock()
 			}
 			return nil, colab.ErrNoCapacity
@@ -1192,11 +1193,11 @@ func TestV29RacerP2FixesSuite(t *testing.T) {
 		if _, err := env2.svc.StartTask(t.Context(), StartRacerRequest{
 			Name: "静态回退驱逐重建", AccountIDs: []string{"acc-r1"},
 			MultiRegionEnabled: true, RegionCodes: []string{"JP", "US"}, IncludeDirectRegion: &direct,
-			RegionProbeConcurrency: 2, MaxAttempts: 3, IntervalSeconds: 0.05, ExecuteSync: true,
+			RegionProbeConcurrency: 2, MaxAttempts: 4, IntervalSeconds: 0.05, ExecuteSync: true,
 		}, "tester"); err != nil {
 			t.Fatal(err)
 		}
-		// 初始解析 JP+US 各调 1 次（共 2 次），JP 熔断驱逐冷却到期后第 3 轮重新调 PickRegionDialer（共 >= 3 次），且全部关闭零泄漏。
+		// 初始解析 JP+US 各调 1 次（共 2 次），JP 第 1 轮熔断驱逐后跳过第 2/3 轮且冷却 90 秒到期，第 4 轮重新调 PickRegionDialer（共 >= 3 次），且全部关闭零泄漏。
 		if pickCount.Load() < 3 {
 			t.Fatalf("回退路径代理驱逐后冷却恢复应重新拉取拨号器，pickCount=%d", pickCount.Load())
 		}

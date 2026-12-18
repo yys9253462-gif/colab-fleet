@@ -41,6 +41,13 @@ const choices = computed(() => props.accounts.map(acc => {
   return { acc, denied, summary: reasons.join(" · "), selectable: recheck || canRaceNormally(acc, props.checkedAt) };
 }));
 
+const showSingleAccountPoolHint = computed(() => {
+  if (props.selectedAccountIds === null || props.selectedAccountIds.length !== 1) return false;
+  if (props.poolEligibleCount <= 1 || props.mixedPublicAccounts) return false;
+  const only = props.accounts.find((a) => a.id === props.selectedAccountIds?.[0]);
+  return Boolean(only && !isPublicGrantAccount(only));
+});
+
 function accountChannelTag(acc: Account): string {
   if (isPublicGrantAccount(acc)) return "公开直连";
   if (acc.cli_managed) return "CLI多区域";
@@ -103,6 +110,13 @@ function accountChannelTag(acc: Account): string {
       </div>
     </div>
 
+    <div v-if="showSingleAccountPoolHint" role="status" class="picker-notice">
+      <Info aria-hidden="true" />
+      <div class="picker-row">
+        <span>当前仅指定 1 个账号抢卡，算力池还有其余 {{ poolEligibleCount - 1 }} 个可用多区域账号未参与，启用全池并发可显著提高抢卡命中率。</span>
+        <button type="button" class="picker-link" @click="emit('reset')">一键全选全池（{{ poolEligibleCount }} 个）</button>
+      </div>
+    </div>
     <p v-if="recheckIds.size > 0" class="picker-notice">
       <Info aria-hidden="true" />
       <span>如显卡已释放，可选中「核对占用」账号。启动时先查官方清单，云端仍有实例或消费时不会申请。<strong v-if="selectedAccountIds?.some(id => recheckIds.has(id))">核对通过后会再申请一张新卡，原池记录会保留。</strong></span>

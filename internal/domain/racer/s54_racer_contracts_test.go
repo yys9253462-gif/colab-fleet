@@ -173,9 +173,10 @@ func TestS54P106AndP216PeerPreflightSkipped(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// t=0 第 1 次 jp-1 故障(30s冷却) -> t=31s 第 2 次 jp-1 收到 PeerPreflightSkipped -> t=32s 第 3 次 jp-1 再故障(应冷却 60s 至 t=92s)。
-			// 推进到 t=75s，若被误洗白则 t=62s 就会发起第 4 次探测；未洗白则 jpRound 仍为 3 且 cooldownSkips 为 0。
-			time.Sleep(75 * time.Second)
+			// 随第一档熔断器基线冷却升级为 90s/180s：
+			// t=0 第 1 次 jp-1 故障(90s冷却) -> t=91s 第 2 次 jp-1 收到 PeerPreflightSkipped -> t=92s 第 3 次 jp-1 再故障(应冷却 180s 至 t=272s)。
+			// 推进到 t=210s，若被误洗白则 t=182s 就会发起第 4 次探测；未洗白则 jpRound 仍为 3 且 cooldownSkips 为 0。
+			time.Sleep(210 * time.Second)
 			synctest.Wait()
 			if _, err := env.svc.StopTask(t.Context(), task.ID, "test"); err != nil {
 				t.Fatal(err)
@@ -226,15 +227,16 @@ func TestS54P106AndP216PeerPreflightSkipped(t *testing.T) {
 				IncludeDirectRegion:    &direct,
 				RegionCodes:            []string{"JP", "US"},
 				RegionProbeConcurrency: 2,
-				MaxAttempts:            4,
-				IntervalSeconds:        31,
+				MaxAttempts:            6,
+				IntervalSeconds:        95,
 				ExecuteSync:            true,
 			}, "test")
 			if err != nil {
 				t.Fatal(err)
 			}
-			// 第 1 轮(t=0) jp-1 故障(30s冷却)；第 2 轮(t=31s) jp-1 返 PeerPreflightSkipped(ErrAuth)；
-			// 第 3 轮(t=62s) jp-1 再故障(应冷却 60s 到 t=122s)；第 4 轮(t=93s) jp-1 仍在冷却内不应被派发，总调用次数应为 3。
+			// 随第一档熔断器基线冷却升级为 90s + 跳过 2 轮、二次 180s + 跳过 4 轮：
+			// 第 1 轮(t=0) jp-1 故障(90s+跳2/3轮)；第 4 轮(t=285s) jp-1 返 PeerPreflightSkipped(ErrAuth)；
+			// 第 5 轮(t=380s) jp-1 再故障(升 2 阶 180s+跳4轮)；第 6 轮(t=475s) jp-1 仍在冷却内不应被派发，总调用次数应为 3。
 			if got := calls.Load(); got != 3 {
 				t.Fatalf("P2-16 复现：有限轮未拨号同伴携带 ErrAuth 洗白了 jp-1 熔断退避，总调用=%d（应为 3）日志=%d", got, len(task.Logs))
 			}

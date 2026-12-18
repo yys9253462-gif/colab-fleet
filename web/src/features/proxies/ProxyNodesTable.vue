@@ -314,6 +314,13 @@ function protocolBadgeMeta(raw: string) {
                         推荐
                       </span>
                       <span v-else class="text-nexus-muted">常规</span>
+                      <span
+                        v-if="r.self_loop_only"
+                        class="inline-flex items-center rounded bg-sky-500/12 px-1 py-[1px] text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                        title="该地区启用节点全部与当前服务器同出口地址，开启本机直连时抢卡将自动去重"
+                      >
+                        同本机
+                      </span>
                       <span class="region-status text-nexus-muted">{{ r.enabled_nodes > 0 ? "已启用" : "已停用" }}</span>
                     </div>
                   </div>
@@ -523,6 +530,13 @@ function protocolBadgeMeta(raw: string) {
                     </span>
                     <span class="text-xs text-nexus-muted">{{ node.region_label }}</span>
                     <span
+                      v-if="node.self_loop"
+                      class="inline-flex items-center rounded-md bg-sky-500/12 px-1.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300"
+                      title="出口地址与本面板服务器公网地址一致，抢卡开启本机直连时将自动去重"
+                    >
+                      同本机出口
+                    </span>
+                    <span
                       v-if="subNameById[node.subscription_id] && subscriptions.length > 1"
                       class="max-w-[120px] truncate rounded bg-nexus-surface px-1.5 py-[1px] text-xs text-nexus-muted"
                     >
@@ -625,6 +639,13 @@ function protocolBadgeMeta(raw: string) {
                       :title="protocolBadgeMeta(node.protocol).title"
                     >
                       {{ protocolBadgeMeta(node.protocol).label }}
+                    </span>
+                    <span
+                      v-if="node.self_loop"
+                      class="inline-flex shrink-0 items-center rounded-md bg-sky-500/12 px-1.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300"
+                      title="出口地址与本面板服务器公网地址一致，抢卡开启本机直连时将自动去重"
+                    >
+                      同本机出口
                     </span>
                   </div>
                 </td>

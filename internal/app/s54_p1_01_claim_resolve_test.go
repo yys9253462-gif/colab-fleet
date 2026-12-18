@@ -58,8 +58,10 @@ func TestS54P101ClaimResolvePreservesProxyIdleAndVerifiedNoExtra(t *testing.T) {
 				if errors.Is(got, context.Canceled) != tc.wantCanceled {
 					t.Fatalf("取消标记不匹配：期望 %t，实际 %t（err=%v）", tc.wantCanceled, errors.Is(got, context.Canceled), got)
 				}
-				if resolvedCalls != 0 {
-					t.Fatalf("代理中断核清应保留未闭合线索交后台复查，不应提前闭合，实际闭合 %d 次", resolvedCalls)
+				// 方案 B（极致提速）：cli_concurrent.go 已完成 3/3 连续核对并确认零新增零计费，
+				// 同轮通过 req.WebRound.Incomplete 阻断热切、下轮准备核对兜底，此处直接闭合线索免去 94 秒二次隔离。
+				if resolvedCalls != 1 {
+					t.Fatalf("代理中断三次核清后应直接闭合线索 1 次，实际闭合 %d 次", resolvedCalls)
 				}
 				var observed racer.AllocationAttempt
 				attempt := cardAttempt{emit: func(a racer.AllocationAttempt) { observed = a }, cards: []string{"A100"}, index: 0}

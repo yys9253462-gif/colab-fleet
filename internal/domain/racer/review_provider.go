@@ -3,6 +3,8 @@ package racer
 import (
 	"context"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 // ReviewProvider 只读核对账号。仅向引擎返回经申请线索核实的新实例，由引擎统一决定入池或释放。
@@ -48,4 +50,11 @@ type ReviewSnapshot struct {
 	Uncertain   bool
 	UsageLagged bool              `json:"-"` // 官方命令行用量滞后于会话清单时为真，禁止据此直接解除待核对隔离或充当稳定基线证据。
 	Owned       []*AllocateResult `json:"-"`
+
+	// 仅进程内存传递的新鲜预检快照（严禁序列化进 review_json），供同轮并发批组 10 秒内免重复冷启复用。
+	VerifiedAt    time.Time                         `json:"-"`
+	VerifiedEmail string                            `json:"-"`
+	CLISessions   []colab.CLIListedSession          `json:"-"`
+	CLILocal      map[string]colab.CLIListedSession `json:"-"`
+	CLIInfo       *colab.CCUInfo                    `json:"-"`
 }

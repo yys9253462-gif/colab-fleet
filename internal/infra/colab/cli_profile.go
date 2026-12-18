@@ -105,7 +105,23 @@ func NewCLIProfile(bin, dir string) (*CLIProfile, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &CLIProfile{bin: filepath.Clean(bin), home: filepath.Clean(dir), webADC: adc}, nil
+	cleanDir := filepath.Clean(dir)
+	// 仅在目录可写时幂等关闭官方命令行同步更新检测；测试桩只读目录不阻断加载。
+	_ = EnsureCLIUpdateCheckDisabled(cleanDir)
+	return &CLIProfile{bin: filepath.Clean(bin), home: cleanDir, webADC: adc}, nil
+}
+
+// SetVerifiedIdentity 在上层刚完成同轮身份核验（如不限轮准备阶段）后写入已核验邮箱，
+// 避免并发批组在 60 秒缓存到期时重复冷启官方命令行再查一次 whoami。
+func (p *CLIProfile) SetVerifiedIdentity(email string) {
+	if p == nil {
+		return
+	}
+	clean := strings.TrimSpace(email)
+	if clean == "" {
+		return
+	}
+	p.initialIdentity.Store(&clean)
 }
 
 func (p *CLIProfile) lock(ctx context.Context) (func(), error) {

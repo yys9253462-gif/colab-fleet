@@ -27,7 +27,17 @@ func (a *cardAttempt) trackClaim(req racer.AllocateRequest, c racer.ReviewClaim)
 	if b := req.ReviewBaseline; b != nil {
 		a.receipt.ReviewEndpoints = b.Endpoints
 		a.receipt.ReviewRate = b.Rate
+		if b.Kind == "cli" && !b.VerifiedAt.IsZero() && time.Since(b.VerifiedAt) <= 10*time.Second &&
+			!b.Uncertain && !b.UsageLagged && b.CLIInfo != nil && !b.CLIInfo.BalanceUnavailable {
+			a.receipt.Preflight = &colab.CLIPreflightSnapshot{
+				VerifiedAt: b.VerifiedAt,
+				Rows:       b.CLISessions,
+				Local:      b.CLILocal,
+				Info:       b.CLIInfo,
+			}
+		}
 	}
+	a.receipt.RouteLatencyMs = req.RouteLatencyMs
 	mark := &allocationClaim{claim: c}
 	a.receipt.RecordClaim = func(endpoint, op string) error {
 		mark.claim.PostIntent = mark.claim.Kind == "legacy"
@@ -145,10 +155,14 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 		req.WebRound.Incomplete(req.AccountID)
 		return colab.ErrRuntimeCleanupUnconfirmed
 	}
-	// 官方命令行代理中断但已连续三次核清无新增：保留未闭合线索交由引擎后台复查一轮后自动恢复，
-	// 绝不再覆写或包装为待核对错误，同时立即同步阻断同账号本轮其余出口避免抢跑下档。
+	// 官方命令行代理中断但已连续三次核清无新增：按方案 B（极致提速）同步阻断同账号本轮其余出口防抢跑下档，
+	// 并安全闭合已核清的线索，使上层可直接熔断坏代理继续下轮而不强拖 94 秒二次隔离（落盘失败时退回待核对）。
 	if c.claim.Kind == "cli" && errors.Is(err, colab.ErrCLIProxyIdle) {
 		req.WebRound.Incomplete(req.AccountID)
+		c.claim.Resolved = true
+		if saveErr := req.OnReviewClaim(c.claim); saveErr != nil {
+			return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, saveErr)
+		}
 		return err
 	}
 	// 非代理断流且经批组三次核清无新增（如他路胜出或同批已认领引起的取消）：不再覆写为待核对，直接安全闭合线索。

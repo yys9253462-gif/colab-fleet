@@ -16,11 +16,22 @@ var ErrAllocationClaimBusy = errors.New("暂时无法写入申请线索，未发
 // ErrAllocationPreflight 表示尚未创建实例，需重新读取账号清单后再申请。
 var ErrAllocationPreflight = errors.New("申请前的清单或用量暂时无法确认，未发出申请")
 
+// CLIPreflightSnapshot 保存同轮准备阶段刚核实过的云端清单、本地会话文件快照与用量基线，
+// 供并发批组在 10 秒新鲜窗口且本地文件未变动时零重复冷启直接复用。
+type CLIPreflightSnapshot struct {
+	VerifiedAt time.Time
+	Rows       []CLIListedSession
+	Local      map[string]CLIListedSession
+	Info       *CCUInfo
+}
+
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
 	// 仅不限轮数的抢卡任务启用。创建前落盘身份线索，失败必须阻断创建。
 	ReviewEndpoints []string                               `json:"-"`
 	ReviewRate      float64                                `json:"-"`
+	Preflight       *CLIPreflightSnapshot                  `json:"-"`
+	RouteLatencyMs  int                                    `json:"-"`
 	RecordClaim     func(endpoint, operation string) error `json:"-"`
 	LateReleases    []CLIListedSession                     `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
 	CleanupWarning  string                                 // 归属确认之外的额外风险，不包含实例标识
@@ -50,6 +61,38 @@ func (r *AllocationReceipt) readReply(resp *http.Response, limit int64) ([]byte,
 }
 
 func (r *AllocationReceipt) canReview() bool { return r != nil && r.RecordClaim != nil }
+
+// cliPreflightReuseWindow 限定准备阶段快照复用的最大有效期，避免复用陈旧清单。
+const cliPreflightReuseWindow = 10 * time.Second
+
+// usablePreflight 校验同轮准备阶段基线是否在新鲜窗口内、本地 sessions.json 逐条未变化、
+// 无待回收迟到卡且云端清单与用量严格一致；任一不满足返回 nil，自动回退全量远程预检。
+func (r *AllocationReceipt) usablePreflight(local map[string]CLIListedSession, hasLatePending bool) *CLIPreflightSnapshot {
+	if !r.canReview() || r.Preflight == nil || hasLatePending {
+		return nil
+	}
+	pre := r.Preflight
+	if pre.Info == nil || pre.Info.BalanceUnavailable || pre.VerifiedAt.IsZero() {
+		return nil
+	}
+	age := time.Since(pre.VerifiedAt)
+	if age < 0 || age > cliPreflightReuseWindow {
+		return nil
+	}
+	if len(local) != len(pre.Local) {
+		return nil
+	}
+	for name, cur := range local {
+		prev, ok := pre.Local[name]
+		if !ok || cur != prev {
+			return nil
+		}
+	}
+	if _, err := LegacyInventoryEndpoints(pre.Info, CLIAssignments(pre.Rows)); err != nil {
+		return nil
+	}
+	return pre
+}
 
 func (r *AllocationReceipt) record(endpoint, operation string) error {
 	if !r.canReview() {

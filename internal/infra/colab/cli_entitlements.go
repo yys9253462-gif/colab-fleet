@@ -68,6 +68,8 @@ func (p *CLIProfile) usageWithEntitlementsLocked(ctx context.Context) (*CCUInfo,
 		if err != nil || path != p.webADC {
 			return info, nil
 		}
+	} else if p.nativeTransportEnabled() {
+		return p.nativeUsageWithEntitlementsLocked(ctx)
 	}
 	bin, err := filepath.EvalSymlinks(p.bin)
 	if err != nil {

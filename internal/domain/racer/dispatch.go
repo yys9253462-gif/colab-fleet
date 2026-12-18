@@ -18,17 +18,35 @@ type DispatchTarget struct {
 }
 
 const (
-	// proxyTripBaseCooldown 代理节点首次熔断后的基础冷却时长。
-	proxyTripBaseCooldown = 30 * time.Second
+	// proxyTripBaseCooldown 代理节点首次熔断后的基础冷却时长（必须大于单轮 G4 31 秒等待，防未跨轮即过期）。
+	proxyTripBaseCooldown = 90 * time.Second
 	// proxyTripMaxCooldown 代理节点连续熔断后的指数退避冷却上限。
-	proxyTripMaxCooldown = 180 * time.Second
+	proxyTripMaxCooldown = 900 * time.Second
+	// proxyHealthyDecayStreak 代理节点连续健康轮数达到该门槛才递减一次惩罚计数，防单次 503 洗白高频断流节点。
+	proxyHealthyDecayStreak = 3
 )
 
+func proxyTripMinSkipRounds(strikes int) int {
+	switch {
+	case strikes <= 1:
+		return 2
+	case strikes == 2:
+		return 4
+	case strikes == 3:
+		return 8
+	default:
+		return 12
+	}
+}
+
 type proxyTripEntry struct {
-	strikes      int
-	until        time.Time
-	trippedRound int
-	trippedGen   uint64
+	strikes          int
+	until            time.Time
+	trippedRound     int
+	resumeRound      int
+	trippedGen       uint64
+	healthyStreak    int
+	lastHealthyRound int
 }
 
 type slotCursorState struct {
@@ -73,6 +91,7 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round in
 		}
 	}
 	entry.strikes++
+	entry.healthyStreak = 0
 	cooldown := proxyTripBaseCooldown
 	for i := 1; i < entry.strikes && cooldown < proxyTripMaxCooldown; i++ {
 		cooldown *= 2
@@ -82,11 +101,27 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round in
 	}
 	entry.until = now.Add(cooldown)
 	entry.trippedRound = round
+	if round > 0 {
+		// 跳过完整 skipRounds 个后续轮次（例如第 1 轮熔断跳 2 轮 -> 跳过第 2、3 轮，第 4 轮恢复）。
+		entry.resumeRound = round + proxyTripMinSkipRounds(entry.strikes) + 1
+	}
 	entry.trippedGen = dialerGen
 	b.entries[nodeID] = entry
 
 	b.advanceCandidate(nodeID, slot, round)
 	return cooldown, true
+}
+
+// skipRoundsFor 返回指定代理节点当前对应的最少跳过轮数，用于清晰输出熔断日志。
+func (b *proxyCircuitBreaker) skipRoundsFor(nodeID string) int {
+	if b == nil {
+		return 0
+	}
+	entry, ok := b.entries[nodeID]
+	if !ok {
+		return 0
+	}
+	return proxyTripMinSkipRounds(entry.strikes)
 }
 
 // 慢分配只轮换同国候选，不等同网络故障，不熔断唯一可用的出口。
@@ -116,11 +151,24 @@ func (b *proxyCircuitBreaker) advanceCandidate(nodeID string, slot *RegionExitSl
 
 // isTripped 判断指定代理节点在 now 时刻是否仍处于熔断冷却期内。
 func (b *proxyCircuitBreaker) isTripped(nodeID string, now time.Time) bool {
+	return b.isTrippedForRound(nodeID, 0, now)
+}
+
+// isTrippedForRound 联合校验时间冷却与最少跳过轮数门槛，避免单轮长耗时或账号隔离熬过纯时间冷却。
+func (b *proxyCircuitBreaker) isTrippedForRound(nodeID string, round int, now time.Time) bool {
 	if b == nil {
 		return false
 	}
 	entry, ok := b.entries[nodeID]
-	return (ok && now.Before(entry.until)) || now.Before(b.hardware[nodeID].until)
+	if ok {
+		if now.Before(entry.until) {
+			return true
+		}
+		if round > 0 && entry.resumeRound > 0 && round < entry.resumeRound {
+			return true
+		}
+	}
+	return now.Before(b.hardware[nodeID].until)
 }
 
 func (b *proxyCircuitBreaker) penalizeHardware(id string, slot *RegionExitSlot, round int, now time.Time) {
@@ -145,9 +193,10 @@ func (b *proxyCircuitBreaker) penalizeHardware(id string, slot *RegionExitSlot, 
 	b.advanceCandidate(id, slot, round)
 }
 
-// recordHealthy 在代理节点恢复正常通信后重置其连续故障次数。
-// 仅当冷却期已结束、且回执来自更新轮次与更新拨号器代际时才允许解除退避，
-// 防止同轮或旧代业务回执（429/503）当场解封刚熔断的坏节点并击穿指数退避。
+// recordHealthy 在代理节点恢复正常通信后渐进衰减其连续故障次数：
+// 1. 时间冷却未满、或回执来自同轮/旧代际时绝不解封（若单区域禁直连靠时间兜底放行了新代际真实探测，允许正常计入健康）；
+// 2. 同一轮内多账号共享成功只计 1 次连续健康；
+// 3. 连续健康达到 proxyHealthyDecayStreak（3 轮）才递减 1 次惩罚计数，归零后清除记录，防止单次 503 洗白高频坏节点。
 func (b *proxyCircuitBreaker) recordHealthy(nodeID string, round int, dialerGen uint64, now time.Time) {
 	if b == nil || strings.TrimSpace(nodeID) == "" {
 		return
@@ -165,13 +214,30 @@ func (b *proxyCircuitBreaker) recordHealthy(nodeID string, round int, dialerGen 
 	if dialerGen != 0 && dialerGen <= entry.trippedGen {
 		return
 	}
-	delete(b.entries, nodeID)
+	if round > 0 && round <= entry.lastHealthyRound {
+		return
+	}
+	entry.lastHealthyRound = round
+	entry.healthyStreak++
+	if entry.healthyStreak >= proxyHealthyDecayStreak {
+		entry.healthyStreak = 0
+		entry.strikes--
+		if entry.strikes <= 0 {
+			delete(b.entries, nodeID)
+			return
+		}
+	}
+	b.entries[nodeID] = entry
 }
 
 // pickCandidate 从槽位轮换指针起挑选首个未处于冷却期且本轮未使用的候选节点；
 // 正常未熔断时始终优先沿用当前健康主节点，仅在熔断触发 trip 时推进指针；
 // 若槽位内全部节点均处于冷却或已用尽则返回 nil，绝不重置熔断死磕首节点。
 func (b *proxyCircuitBreaker) pickCandidate(slot RegionExitSlot, used map[string]struct{}, now time.Time) *RegionCandidate {
+	return b.pickCandidateForRound(slot, used, 0, now)
+}
+
+func (b *proxyCircuitBreaker) pickCandidateForRound(slot RegionExitSlot, used map[string]struct{}, round int, now time.Time) *RegionCandidate {
 	n := len(slot.Candidates)
 	if n == 0 {
 		return nil
@@ -183,7 +249,7 @@ func (b *proxyCircuitBreaker) pickCandidate(slot RegionExitSlot, used map[string
 	for offset := 0; offset < n; offset++ {
 		idx := (start + offset) % n
 		c := slot.Candidates[idx]
-		if !slot.IsDirect && b.isTripped(c.NodeID, now) {
+		if !slot.IsDirect && b.isTrippedForRound(c.NodeID, round, now) {
 			continue
 		}
 		if used != nil {
@@ -197,6 +263,54 @@ func (b *proxyCircuitBreaker) pickCandidate(slot RegionExitSlot, used map[string
 	return nil
 }
 
+// filterSelfLoopSlots 当开启本机直连时剔除与服务器本机公网出口完全一致的自环代理候选，避免同一公网 IP 重复并发打谷歌。
+// 返回过滤后的槽位、被整槽去重的地区展示标签，以及需要立即释放的自环候选清理函数。
+func filterSelfLoopSlots(slots []RegionExitSlot, includeDirect bool) ([]RegionExitSlot, []string, []func() error) {
+	if !includeDirect || len(slots) == 0 {
+		return slots, nil, nil
+	}
+	hasDirect := false
+	for _, sl := range slots {
+		if sl.IsDirect || strings.EqualFold(sl.RegionCode, "DIRECT") {
+			hasDirect = true
+			break
+		}
+	}
+	if !hasDirect {
+		return slots, nil, nil
+	}
+	filtered := make([]RegionExitSlot, 0, len(slots))
+	var skippedLabels []string
+	var closers []func() error
+	for _, sl := range slots {
+		if sl.IsDirect || strings.EqualFold(sl.RegionCode, "DIRECT") {
+			filtered = append(filtered, sl)
+			continue
+		}
+		kept := make([]RegionCandidate, 0, len(sl.Candidates))
+		removedAny := false
+		for _, c := range sl.Candidates {
+			if c.SelfLoop {
+				removedAny = true
+				if c.Close != nil {
+					closers = append(closers, c.Close)
+				}
+				continue
+			}
+			kept = append(kept, c)
+		}
+		if len(kept) == 0 {
+			if removedAny {
+				skippedLabels = append(skippedLabels, sl.DisplayLabel())
+			}
+			continue
+		}
+		sl.Candidates = kept
+		filtered = append(filtered, sl)
+	}
+	return filtered, skippedLabels, closers
+}
+
 // planRegionDispatchWithBreaker 结合真实冷却熔断器与槽位轮换指针规划本轮多区域并发目标；
 // 全挂地区在冷却期内会让出并发槽位，全部所选地区均无可用代理且禁用直连时返回空切片以触发止损。
 func planRegionDispatchWithBreaker(
@@ -205,6 +319,35 @@ func planRegionDispatchWithBreaker(
 	perAccConcurrency int,
 	regionCursor int,
 	breaker *proxyCircuitBreaker,
+	now time.Time,
+) ([]DispatchTarget, int) {
+	return planRegionDispatchWithBreakerForRound(accounts, slots, perAccConcurrency, regionCursor, breaker, 0, now)
+}
+
+func planRegionDispatchWithBreakerForRound(
+	accounts []candidateAccount,
+	slots []RegionExitSlot,
+	perAccConcurrency int,
+	regionCursor int,
+	breaker *proxyCircuitBreaker,
+	round int,
+	now time.Time,
+) ([]DispatchTarget, int) {
+	targets, nextCursor := planRegionDispatchInner(accounts, slots, perAccConcurrency, regionCursor, breaker, round, now)
+	// 若全部代理仅因轮次门槛被跳过但时间冷却已满且无其他出口（避免单区域禁直连配置轮次不递增死锁），退回纯时间冷却放行。
+	if len(targets) == 0 && round > 0 {
+		return planRegionDispatchInner(accounts, slots, perAccConcurrency, regionCursor, breaker, 0, now)
+	}
+	return targets, nextCursor
+}
+
+func planRegionDispatchInner(
+	accounts []candidateAccount,
+	slots []RegionExitSlot,
+	perAccConcurrency int,
+	regionCursor int,
+	breaker *proxyCircuitBreaker,
+	round int,
 	now time.Time,
 ) ([]DispatchTarget, int) {
 	if len(accounts) == 0 || len(slots) == 0 {
@@ -238,7 +381,7 @@ func planRegionDispatchWithBreaker(
 		if len(proxySlots) > 0 {
 			for offset := 0; offset < len(proxySlots) && chosen < perAccConcurrency; offset++ {
 				slotCopy := proxySlots[(regionCursor+accIdx+offset)%len(proxySlots)]
-				cand := breaker.pickCandidate(slotCopy, nil, now)
+				cand := breaker.pickCandidateForRound(slotCopy, nil, round, now)
 				if cand == nil {
 					continue
 				}
@@ -259,7 +402,7 @@ func planRegionDispatchWithBreaker(
 				break
 			}
 			slotCopy := dSlot
-			cand := breaker.pickCandidate(slotCopy, nil, now)
+			cand := breaker.pickCandidateForRound(slotCopy, nil, round, now)
 			if cand == nil {
 				cand = &RegionCandidate{
 					NodeID:      "direct",

@@ -136,7 +136,18 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		return allocated, err
 	}
 
-	profile, err := b.accountCLI(ctx, req.AccountID)
+	var profile *colab.CLIProfile
+	var err error
+	// 不限轮模式准备阶段（continuous.prepare）10 秒内刚完成单锁身份核验时，跳过 60 秒缓存过期后的重复 whoami 子进程。
+	if base := req.ReviewBaseline; base != nil && base.Kind == "cli" && base.VerifiedEmail != "" && !base.VerifiedAt.IsZero() &&
+		time.Since(base.VerifiedAt) <= 10*time.Second && !base.Uncertain && !base.UsageLagged {
+		profile, err = b.accountCLIUnverifiedFast(ctx, req.AccountID)
+		if err == nil && profile != nil {
+			profile.SetVerifiedIdentity(base.VerifiedEmail)
+		}
+	} else {
+		profile, err = b.accountCLI(ctx, req.AccountID)
+	}
 	if err != nil {
 		skipCardAttempts(req, racer.AcceleratorPriority(req.GPUPriority), 0, "账号授权准备未完成，未发出显卡申请")
 		return nil, normalizeAccountPrepareErr(ctx, err)
@@ -799,7 +810,7 @@ func (a *proxyRegionAdapter) ResolveRegionSlots(ctx context.Context, regionCodes
 			cand := racer.RegionCandidate{
 				NodeID: cm.NodeID, NodeName: cm.NodeName, RegionCode: cm.RegionCode,
 				RegionLabel: cm.RegionLabel, RegionFlag: cm.RegionFlag,
-				IsDirect: isDirect, LatencyMs: cm.LatencyMs,
+				IsDirect: isDirect, SelfLoop: cm.SelfLoop, LatencyMs: cm.LatencyMs,
 			}
 			if !isDirect {
 				cand.OpenDialer = func(openCtx context.Context) (racer.DialFunc, func() error, error) {

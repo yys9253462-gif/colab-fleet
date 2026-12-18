@@ -68,6 +68,9 @@ func (p *CLIProfile) WhoAmI(ctx context.Context) (CLIIdentity, error) {
 }
 
 func (p *CLIProfile) whoAmI(ctx context.Context) (CLIIdentity, error) {
+	if p.nativeTransportEnabled() {
+		return p.nativeWhoAmI(ctx, nil)
+	}
 	output, err := p.run(ctx, "whoami")
 	if err != nil {
 		return CLIIdentity{}, err
@@ -123,6 +126,9 @@ func (p *CLIProfile) Usage(ctx context.Context) (*CCUInfo, error) {
 }
 
 func (p *CLIProfile) usage(ctx context.Context) (*CCUInfo, error) {
+	if p.nativeTransportEnabled() {
+		return p.nativeUsage(ctx, nil)
+	}
 	output, err := p.run(ctx, "usage")
 	if err != nil {
 		return nil, err
@@ -151,62 +157,78 @@ func parseCLIUsage(output string) (*CCUInfo, error) {
 // TryScanInventory 使用同一把账号锁核对身份、清单和用量。抢卡复核占锁时跳过本次扫描，
 // 既不把等待锁算作命令超时，也不允许另一条申请在清单和用量之间插队。
 func (p *CLIProfile) TryScanInventory(ctx context.Context, email string) ([]CLIListedSession, *CCUInfo, error) {
-	return p.tryInventory(ctx, email, false)
+	rows, _, info, err := p.tryInventory(ctx, email, false)
+	return rows, info, err
 }
 
 // TryReviewInventory 核对活跃云端会话与本地别名是否冲突，不把消失的旧别名当作云端实例。
 func (p *CLIProfile) TryReviewInventory(ctx context.Context, email string) ([]CLIListedSession, *CCUInfo, error) {
+	rows, _, info, err := p.tryInventory(ctx, email, true)
+	return rows, info, err
+}
+
+// TryReviewInventorySnapshot 在单次账号锁内返回云端会话、同时刻本地 sessions.json 快照与用量，
+// 供抢卡引擎透传给同轮并发批组复用，省去重复冷启命令行拉快照。
+func (p *CLIProfile) TryReviewInventorySnapshot(ctx context.Context, email string) ([]CLIListedSession, map[string]CLIListedSession, *CCUInfo, error) {
 	return p.tryInventory(ctx, email, true)
 }
 
-func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool) ([]CLIListedSession, *CCUInfo, error) {
+func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool) ([]CLIListedSession, map[string]CLIListedSession, *CCUInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	lease, ok, err := TryCLIEnvironmentLease(filepath.Join(p.home, ".nexus-operation.lock"))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !ok {
-		return nil, nil, ErrCLIProfileBusy
+		return nil, nil, nil, ErrCLIProfileBusy
 	}
 	defer lease.Close()
+	if p.nativeTransportEnabled() {
+		return p.nativeTryInventory(ctx, email, review)
+	}
 	idCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	id, err := p.whoAmI(idCtx)
 	cancel()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !strings.EqualFold(id.Email, email) {
-		return nil, nil, ErrCLIIdentityMismatch
+		return nil, nil, nil, ErrCLIIdentityMismatch
 	}
+	p.SetVerifiedIdentity(id.Email)
 	var local map[string]CLIListedSession
 	if review {
 		local, err = p.localSessionIndex()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	sessions, err := p.sessions(ctx)
 	if err != nil || p.UsesWebADC() {
-		return sessions, nil, err
+		return sessions, local, nil, err
+	}
+	var postLocal map[string]CLIListedSession
+	if review {
+		postLocal, _ = p.localSessionIndex()
 	}
 	aliasErr := p.checkLocalAliases(ctx, local, sessions)
 	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
-		return nil, nil, aliasErr
+		return nil, nil, nil, aliasErr
 	}
 	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	info, err := p.usage(usageCtx)
 	if review && err != nil && !errors.Is(err, ErrAuth) && !errors.Is(err, ErrBillingRestricted) {
-		return nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, err)
+		return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, err)
 	}
 	// 用量或同批其他会话可能晚于当前清单。新别名仍阻止派发，
 	// 但不能丢弃另一条已可核实的精确回执。
 	if err == nil && aliasErr != nil {
-		return sessions, info, aliasErr
+		return sessions, postLocal, info, aliasErr
 	}
-	return sessions, info, err
+	return sessions, postLocal, info, err
 }
 
 // 仅在名称和端点都不在官方清单中、且同一会话的创建记录证明已超过十分钟时，
@@ -248,6 +270,9 @@ func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
 	return p.sessionsVia(ctx, nil)
 }
 func (p *CLIProfile) sessionsVia(ctx context.Context, dial DialContextFunc) ([]CLIListedSession, error) {
+	if p.nativeTransportEnabled() {
+		return p.nativeSessions(ctx, dial)
+	}
 	var env []string
 	var bridge *cliProxyBridge
 	if dial != nil {

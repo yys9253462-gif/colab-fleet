@@ -333,8 +333,8 @@ func TestV27MultiRegionTrippedSlotCooldownEvictsDialerAndStopsWithoutDirect(t *t
 				return nil, &ProxyRouteError{Message: "日本线路暂时故障"}
 			}
 			if req.AttemptIndex == 2 && req.CandidateID == "us-1" {
-				// 第 2 轮探测健康美国线路完成后推进时钟 31 秒，使第 3 轮 JP 冷却到期解封。
-				advance(31 * time.Second)
+				// 随第一档熔断器基线升级为 90 秒 + 跳过 2 轮，推进 95 秒，使第 4 轮 JP 冷却到期解封。
+				advance(95 * time.Second)
 			}
 			return nil, errors.New("本轮仅测试调度")
 		}}
@@ -376,26 +376,29 @@ func TestV27MultiRegionTrippedSlotCooldownEvictsDialerAndStopsWithoutDirect(t *t
 			RegionCodes:            []string{"JP", "US"},
 			IncludeDirectRegion:    &direct,
 			RegionProbeConcurrency: 2,
-			MaxAttempts:            3,
+			MaxAttempts:            4,
 			IntervalSeconds:        0.05,
 			ExecuteSync:            true,
 		}, "tester"); err != nil {
 			t.Fatal(err)
 		}
 
-		// 第 2 轮 JP 仍在冷却期，只应探测健康的 us-1。
+		// 第 2、3 轮 JP 仍在冷却期（最小跳过 2 轮），只应探测健康的 us-1。
 		if len(roundSeen[2]) != 1 || roundSeen[2][0] != "us-1" {
 			t.Fatalf("冷却期内第 2 轮应跳过全挂 JP 仅探测 us-1，实际=%v", roundSeen[2])
 		}
-		// 第 3 轮冷却到期后 JP 恢复参与，且至少有 1 个 JP 节点重新调用了 OpenDialer（证明旧损坏拨号器已被驱逐）。
-		hasJPInRound3 := false
-		for _, cid := range roundSeen[3] {
+		if len(roundSeen[3]) != 1 || roundSeen[3][0] != "us-1" {
+			t.Fatalf("冷却期内第 3 轮应跳过全挂 JP 仅探测 us-1，实际=%v", roundSeen[3])
+		}
+		// 第 4 轮冷却到期后 JP 恢复参与，且至少有 1 个 JP 节点重新调用了 OpenDialer（证明旧损坏拨号器已被驱逐）。
+		hasJPInRound4 := false
+		for _, cid := range roundSeen[4] {
 			if cid == "jp-1" || cid == "jp-2" {
-				hasJPInRound3 = true
+				hasJPInRound4 = true
 			}
 		}
-		if !hasJPInRound3 {
-			t.Fatalf("冷却到期后第 3 轮 JP 应恢复探测，实际=%v", roundSeen[3])
+		if !hasJPInRound4 {
+			t.Fatalf("冷却到期后第 4 轮 JP 应恢复探测，实际=%v", roundSeen[4])
 		}
 		if jp1Opens.Load()+jp2Opens.Load() < 3 {
 			t.Fatalf("熔断驱逐后冷却恢复必须重建新拨号器，实际 jp1Opens=%d jp2Opens=%d", jp1Opens.Load(), jp2Opens.Load())

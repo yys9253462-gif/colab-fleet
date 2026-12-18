@@ -380,6 +380,24 @@ func (g *cliAllocationGroup) snapshot(base context.Context, p *CLIProfile, dial 
 	for name, s := range local {
 		g.priorNames[name], g.priorEndpoints[s.Endpoint] = true, true
 	}
+	// 同轮准备阶段（continuous.prepare）刚在 10 秒内持锁核清云端清单与用量，且本地 sessions.json 逐条未变动、
+	// 无待回收超时迟到卡时，直接复用新鲜基线，消除每轮经随机远程代理再跑一遍 sessions + usage 的重复冷启。
+	if pre := receipt.usablePreflight(local, p.lateGuard(base).hasPending()); pre != nil {
+		g.livePriorNames, g.livePriorEndpoints = map[string]bool{}, map[string]bool{}
+		for name, s := range local {
+			g.livePriorNames[name], g.livePriorEndpoints[s.Endpoint] = true, true
+		}
+		known := make(map[string]string, len(pre.Rows))
+		for _, s := range pre.Rows {
+			g.priorNames[s.Name], g.priorEndpoints[s.Endpoint] = true, true
+			g.livePriorNames[s.Name], g.livePriorEndpoints[s.Endpoint] = true, true
+			known[s.Endpoint] = s.Name
+		}
+		g.before = &cliBillingBaseline{known: known, rate: pre.Info.ConsumptionRateHourly}
+		g.reviewedSnapshot = true
+		g.snapshotLocal = maps.Clone(local)
+		return receipt.checkDispatchBaseline(g.before, local)
+	}
 	rows, err := p.sessionsVia(ctx, dial)
 	if err != nil {
 		return err
@@ -481,13 +499,15 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	defer leave()
 	var bridge *cliProxyBridge
 	runner := p
-	if dialFn != nil {
+	if dialFn == nil {
+		runner = p.directRunner()
+	}
+	nativeMode := runner.nativeTransportEnabled()
+	if dialFn != nil && !nativeMode {
 		bridge, err = startCLIProxyBridge(dialFn)
 		if err != nil {
 			return nil, g.confirmNoAllocation(name, fmt.Errorf("%w：%s", ErrCLIProxyFailed, err.Error()), nil, leave, receipt)
 		}
-	} else {
-		runner = p.directRunner()
 	}
 	if err := ctx.Err(); err != nil {
 		if bridge != nil {
@@ -519,14 +539,44 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	g.outstanding[name] = true
 	cliAllocations.Unlock()
 	sentAt := time.Now()
-	cause := runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
+	var (
+		nativeSession  *CLIListedSession
+		nativeSentPost bool
+		cause          error
+	)
+	if nativeMode {
+		nativeSession, nativeSentPost, cause = runner.nativeAssignSession(runCtx, name, accelerator, highMem, dialFn, receipt)
+	} else {
+		cause = runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
+	}
 	stop()
-	receipt.observeCLI(cause)
+	if !nativeMode {
+		receipt.observeCLI(cause)
+	}
 	if bridge != nil {
 		_ = bridge.Close()
 	}
+	if nativeMode && cause == nil && nativeSession != nil {
+		session, err := g.accept(name, *nativeSession, nil)
+		if err == nil && (accelerator == "A100" || session.Assignment().PublicHardwareSpec().Accelerator == "A100") {
+			leave()
+			select {
+			case <-g.released:
+			case <-ctx.Done():
+			}
+		}
+		return session, err
+	}
 	if errors.Is(cause, errCLINotStarted) || cliAllocationRejected(cause) {
 		return nil, g.confirmNoAllocation(name, cause, dialFn, leave, receipt)
+	}
+	if nativeMode && !nativeSentPost && cause != nil {
+		// 原生引擎在令牌、代理拨号或 GET 预检阶段即返回失败，确凿 0 字节发往 POST 上游，
+		// 复位 Started 标记并零核对放行上层毫秒级切换备胎。
+		if receipt != nil {
+			receipt.Started = false
+		}
+		return nil, g.confirmNoAllocation(name, cause, nil, leave, receipt)
 	}
 
 	// 本地同名回执已落盘时直接返回，不等待其他线路。恰逢官方 CLI 重写文件，
@@ -560,7 +610,11 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	}
 	cliAllocations.Lock()
 	g.pending = append(g.pending, name)
-	g.pendingRoutes = append(g.pendingRoutes, cliReadRoute{name, dialFn})
+	routeLat := 0
+	if receipt != nil {
+		routeLat = receipt.RouteLatencyMs
+	}
+	g.pendingRoutes = append(g.pendingRoutes, cliReadRoute{name: name, dial: dialFn, latencyMs: routeLat})
 	// 他号首胜取消本轮不影响核对；只有服务停机才跳过三次核对。
 	proxyLost := errors.Is(cause, ErrCLIProxyFailed) && dialFn != nil && cliLifetime(ctx).Err() == nil
 	if proxyLost {
@@ -638,12 +692,16 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 func (g *cliAllocationGroup) confirmNoAllocation(name string, cause error, dial DialContextFunc, leave func(), receipt *AllocationReceipt) error {
 	cliAllocations.Lock()
 	delete(g.outstanding, name)
-	stop := errors.Is(cause, ErrRateLimit) || errors.Is(cause, ErrTooManyAssignments) || errors.Is(cause, ErrAuth)
+	stop := errors.Is(cause, ErrRateLimit) || errors.Is(cause, ErrTooManyAssignments) || errors.Is(cause, ErrAuth) || errors.Is(cause, ErrBillingRestricted)
 	if stop {
 		g.retryBlocked = true
 	}
 	if dial != nil && errors.Is(cause, ErrNoCapacity) {
-		g.healthy = append(g.healthy, cliReadRoute{name, dial})
+		routeLat := 0
+		if receipt != nil {
+			routeLat = receipt.RouteLatencyMs
+		}
+		g.healthy = append(g.healthy, cliReadRoute{name: name, dial: dial, latencyMs: routeLat})
 	}
 	cliAllocations.Unlock()
 	leave()

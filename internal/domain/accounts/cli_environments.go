@@ -223,6 +223,10 @@ func (s *Service) startCLIEnvironmentForAccount(ctx context.Context, alias, reau
 	if savedAccountID != targetID {
 		return out, fmt.Errorf("%w：已有同名待完成登录环境，请先取消原环境或更换别名后再重试", ErrConflict)
 	}
+	if saved == id {
+		// 新建官方 CLI 环境时预置禁用同步更新/公告联网检查，防止首次与后续命令行调用阻塞或撞代理桥白名单。
+		_ = colab.EnsureCLIUpdateCheckDisabled(path)
+	}
 	host := cliCommandHost{GOOS: runtime.GOOS, CLIBin: cliBin, Home: os.Getenv("HOME")}
 	host.WorkDir, _ = os.Getwd()
 	host.DataDir, _ = filepath.Abs(s.settings.DataDir)

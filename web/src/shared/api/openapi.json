@@ -6232,6 +6232,10 @@
             "description": "国家或地区中文名称",
             "type": "string"
           },
+          "self_loop": {
+            "description": "该代理出口是否指向服务器本机相同公网地址（开启直连时会与本机直连重复）",
+            "type": "boolean"
+          },
           "server_masked": {
             "description": "脱敏后的服务器地址",
             "type": "string"
@@ -7393,10 +7397,18 @@
             "format": "int64",
             "type": "integer"
           },
+          "has_stale_test": {
+            "description": "该地区可用节点最近测速是否超过 24 小时或尚未测速",
+            "type": "boolean"
+          },
           "healthy_nodes": {
             "description": "该地区最近测活可用节点数",
             "format": "int64",
             "type": "integer"
+          },
+          "latest_tested_at": {
+            "description": "该地区可用节点最近一次测活时间（UTC）",
+            "type": "string"
           },
           "region_code": {
             "description": "国家或地区代码",
@@ -7409,6 +7421,10 @@
           "region_label": {
             "description": "国家或地区中文名称",
             "type": "string"
+          },
+          "self_loop_only": {
+            "description": "该地区可用节点是否全部指向服务器本机出口（开启本机直连时将自动去重）",
+            "type": "boolean"
           },
           "total_nodes": {
             "description": "该地区节点总数",

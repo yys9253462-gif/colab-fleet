@@ -600,6 +600,30 @@ func (c *continuousRun) blocked(id string) bool {
 	return c.blockReason(id) != ""
 }
 
+// hasOpenClaims 判断指定账号当前是否仍有未闭合的申请线索或待人工确认端点。
+// 当官方命令行代理中断已连续三次核清且本轮线索已安全闭合时返回 false，
+// 允许方案 B（极致提速）跳过冗余二次 94 秒隔离，直接熔断坏节点并由下轮预检兜底。
+func (c *continuousRun) hasOpenClaims(id string) bool {
+	if c == nil || id == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.records[id]
+	if r == nil {
+		return false
+	}
+	if r.ManualEndpoint != "" {
+		return true
+	}
+	for _, claim := range r.Claims {
+		if !claim.Resolved {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *continuousRun) blockReason(id string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
