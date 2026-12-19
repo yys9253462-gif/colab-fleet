@@ -12,6 +12,8 @@ export interface DeploymentDiagnosis {
     | "hf_network"
     | "port_conflict"
     | "disk_full"
+    | "python_version"
+    | "dep_conflict"
     | "dep_missing"
     | "tool_parser"
     | "chat_template"
@@ -124,6 +126,32 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
     ],
     actionKind: "redeploy",
     actionLabel: "断点续传重新部署"
+  },
+  {
+    code: "python_version",
+    pattern:
+      /(Python\s*版本与推理引擎要求不兼容|requires\s+a\s+different\s+python:\s*[^\n]+|unsupported\s+python\s+version)/i,
+    title: "节点 Python 版本与推理引擎要求不兼容",
+    summary: "承载节点默认 Python 版本超出该推理引擎允许的版本区间，需使用面板内置隔离虚拟环境。",
+    suggestions: [
+      "请升级面板至最新版本（已内置按引擎自动创建 Python 3.11/3.12 隔离环境）后直接点击重新部署。",
+      "若旧隔离环境残缺，可先前往「远端工作台」清理 /opt/nexus-envs/ 对应目录后重试。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "使用兼容隔离环境重部署"
+  },
+  {
+    code: "dep_conflict",
+    pattern:
+      /(推理引擎\s*Python\s*依赖版本存在冲突|resolutionimpossible|dealing-with-dependency-conflicts|no\s+solution\s+found\s+when\s+resolving\s+dependencies|conflicting\s+dependencies)/i,
+    title: "推理引擎依赖版本冲突（依赖解析失败）",
+    summary: "部分音频或推理依赖包之间存在版本范围冲突（如 protobuf 等基础库版本锁冲突），导致隔离环境安装中断。",
+    suggestions: [
+      "请确认面板已升级到最新版本（已内置 uv 依赖覆写与防冲突隔离安装流程），然后直接点击重新部署。",
+      "若仍复现，可前往「远端工作台」清理对应隔离环境目录（/opt/nexus-envs/）后重新拉起。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "重新部署修复依赖"
   },
   {
     code: "dep_missing",

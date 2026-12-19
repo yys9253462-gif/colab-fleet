@@ -123,6 +123,27 @@ if sys.argv[1] == "1":
 ' "$has_gpu" $pkgs || { echo "[星穹音频] 错误：补装 ${pkgs} 后导入或 CUDA 校验未通过" >&2; return 1; }
 }
 
+_nexus_write_uv_override() {
+  local pyproject="$1" out_file="$2" default_pb="${3:-protobuf>=5.26.1,<7.0.0}"
+  "$NEXUS_MM_PY" - "$pyproject" "$out_file" "$default_pb" <<'__NEXUS_UV_OV__' 2>/dev/null || printf '%s\n' "$default_pb" > "$out_file"
+import sys
+from pathlib import Path
+lines = []
+p = Path(sys.argv[1])
+if p.is_file():
+    try:
+        import tomllib
+        data = tomllib.loads(p.read_text(encoding="utf-8"))
+        ovs = ((data.get("tool") or {}).get("uv") or {}).get("override-dependencies") or []
+        lines = [str(x).strip() for x in ovs if str(x).strip()]
+    except Exception:
+        pass
+if not any(x.lower().startswith("protobuf") for x in lines):
+    lines.append(sys.argv[3])
+Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+__NEXUS_UV_OV__
+}
+
 _nexus_audio_pip_install() {
   local snap_before="" cuda_before="0" ver_before="" cfile="" rc=0 snap_after="" cuda_after="0" ver_after=""
   snap_before="$(_nexus_audio_torch_snapshot)"
@@ -150,7 +171,7 @@ __NEXUS_AUDIO_CONSTRAINTS__
     fi
   fi
   if [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ "$NEXUS_USE_SYS_SITE_PKGS" = "0" ] && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
-    NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install ${cfile:+-c "$cfile"} "$@" || rc=$?
+    NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install ${cfile:+-c "$cfile"} ${NEXUS_AUDIO_UV_OVERRIDE:+--override "$NEXUS_AUDIO_UV_OVERRIDE"} "$@" || rc=$?
     if [ "$rc" -ne 0 ]; then
       rc=0
       _nexus_run_timeout 600 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 --retries 2 --progress-bar off --upgrade-strategy only-if-needed ${cfile:+-c "$cfile"} "$@" || rc=$?
@@ -212,12 +233,15 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "indextts25" ]; then
   export NEXUS_INDEXTTS_DIR="${_NEXUS_REPOS_BASE}/index-tts"
   _nexus_clone_repo_safe "https://github.com/index-tts/index-tts.git" "$NEXUS_INDEXTTS_DIR" "0" "" "${NEXUS_AUDIO_REF_INDEXTTS:-}"
   if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import indextts.infer_v2_5' "$NEXUS_INDEXTTS_DIR" >/dev/null 2>&1; then
-    echo "[星穹音频] 正在安装 IndexTTS-2.5 源码与轻量依赖（带 CUDA torch 约束保护）..."
+    echo "[星穹音频] 正在安装 IndexTTS-2.5 源码与轻量依赖（带 CUDA torch 约束与 protobuf 冲突隔离）..."
     _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --progress-bar off --no-deps -e "$NEXUS_INDEXTTS_DIR"
     _nexus_audio_pip_install \
-      accelerate cn2an descript-audiotools einops ffmpeg-python fugashi unidic-lite \
+      accelerate cn2an einops ffmpeg-python fugashi unidic-lite \
       g2p-en jieba json5 librosa matplotlib modelscope munch numba omegaconf \
-      pandas safetensors sentencepiece textstat requests tqdm transformers soundfile
+      pandas safetensors sentencepiece textstat requests tqdm transformers soundfile \
+      argbind pyloudnorm julius ffmpy pystoi torch-stoi flatten-dict markdown2 randomname
+    # descript-audiotools 硬锁 protobuf<3.20，隔离 --no-deps 安装以防与现代 transformers/modelscope 死锁。
+    _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 --retries 2 --progress-bar off --no-deps descript-audiotools
   fi
   export PYTHONPATH="${NEXUS_INDEXTTS_DIR}:${PYTHONPATH:-}"
 elif [ "$NEXUS_MM_ENV_PROFILE" = "acestep15" ]; then
@@ -275,13 +299,35 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
       exit 1
     }
   fi
-  if [ "$NEXUS_USE_SYS_SITE_PKGS" = "0" ]; then
-    _nexus_ensure_isolated_cuda_torch "torch"
-  fi
   export NEXUS_SGLANG_OMNI_DIR="${_NEXUS_REPOS_BASE}/sglang-omni"
   _nexus_clone_repo_safe "https://github.com/sgl-project/sglang-omni.git" "$NEXUS_SGLANG_OMNI_DIR" "0" "" "${NEXUS_AUDIO_REF_SGLANG_OMNI:-}"
-  if ! { [ -x "${NEXUS_ENV_ROOT:-}/bin/sgl-omni" ] || "$NEXUS_MM_PY" -c "import shutil,sys; sys.exit(0 if shutil.which('sgl-omni') else 1)" >/dev/null 2>&1; }; then
-    echo "[星穹音频] 正在安装 SGLang Omni（含 Fish Audio Drama 3 支持，带 CUDA torch 约束保护）..."
-    _nexus_audio_pip_install -e "${NEXUS_SGLANG_OMNI_DIR}[fishaudio]"
+  if ! { { [ -x "${NEXUS_ENV_ROOT:-}/bin/sgl-omni" ] || "$NEXUS_MM_PY" -c "import shutil,sys; sys.exit(0 if shutil.which('sgl-omni') else 1)" >/dev/null 2>&1; } && "$NEXUS_MM_PY" -c "import sglang_omni, dac, audiotools, torch" >/dev/null 2>&1; }; then
+    echo "[星穹音频] 正在安装 SGLang Omni（含 Fish Audio Drama 3 支持，采用官方 uv 覆写避免 protobuf 冲突）..."
+    # sglang-omni 硬锁自有 CUDA 13 栈（如 torch==2.14.1），严禁提前预装 cu128 torch 或套用 -c 锁死版本；
+    # 同时 descript-audiotools 硬锁 protobuf<3.20，必须按官方 pyproject.toml [tool.uv].override-dependencies 传 --override。
+    command -v uv >/dev/null 2>&1 || _nexus_run_timeout 120 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q uv >/dev/null 2>&1 || true
+    _sgl_rc=1
+    if command -v uv >/dev/null 2>&1 && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
+      _sgl_ov="$(mktemp "${NEXUS_RUN_DIR:-/tmp}/.sgl_ov.XXXXXX")" || exit 1
+      _nexus_write_uv_override "${NEXUS_SGLANG_OMNI_DIR}/pyproject.toml" "$_sgl_ov" "protobuf>=6.33.5,<7.0.0"
+      _sgl_rc=0
+      (cd "$NEXUS_SGLANG_OMNI_DIR" && NEXUS_PIP_TIMEOUT=900 _nexus_uv_pip_install --prerelease=allow --override "$_sgl_ov" -e ".[fishaudio]") || _sgl_rc=$?
+      rm -f -- "$_sgl_ov" 2>/dev/null || true
+    fi
+    if [ "$_sgl_rc" -ne 0 ]; then
+      echo "[星穹音频] uv 安装未完成（退出码=${_sgl_rc}），正在切换两阶段防冲突 pip 安装..." >&2
+      _nexus_run_timeout 900 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off -e "$NEXUS_SGLANG_OMNI_DIR"
+      _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off \
+        argbind pyloudnorm julius ffmpy pystoi torch-stoi flatten-dict markdown2 randomname einops
+      _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off --no-deps \
+        "descript-audiotools==0.7.2" "descript-audio-codec==1.0.0"
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      _sgl_snap="$(_nexus_audio_torch_snapshot)"
+      if [ "${_sgl_snap%%|*}" != "1" ]; then
+        echo "[星穹音频] 错误：SGLang Omni 安装后 torch CUDA 异常（${_sgl_snap}）" >&2
+        exit 1
+      fi
+    fi
   fi
 fi
