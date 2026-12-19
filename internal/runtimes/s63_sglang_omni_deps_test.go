@@ -68,6 +68,7 @@ if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
   exit 0
 fi
 if [ "$1" = "-c" ]; then
+  python3 -c 'import ast, sys; ast.parse(sys.argv[1])' "$2" || exit 2
   case "$2" in
     *"shutil.which('sgl-omni')"*|*"import sglang_omni"*|*"import indextts"*)
       [ -f %q ] && exit 0 || exit 1 ;;

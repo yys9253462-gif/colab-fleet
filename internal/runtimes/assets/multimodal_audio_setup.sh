@@ -88,7 +88,7 @@ _nexus_detect_cuda_whl_tag() {
 }
 
 _nexus_audio_torch_snapshot() {
-  "$NEXUS_MM_PY" -c 'import torch; print(f"{1 if torch.cuda.is_available() else 0}|{torch.__version__}|{torch.version.cuda or \"\"}")' 2>/dev/null || echo "0||"
+  "$NEXUS_MM_PY" -c 'import torch; print("{}|{}|{}".format(1 if torch.cuda.is_available() else 0, torch.__version__, torch.version.cuda or ""))' 2>/dev/null || echo "0||"
 }
 
 _nexus_ensure_isolated_cuda_torch() {
@@ -322,12 +322,14 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
       _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off --no-deps \
         "descript-audiotools==0.7.2" "descript-audio-codec==1.0.0"
     fi
-    if command -v nvidia-smi >/dev/null 2>&1; then
-      _sgl_snap="$(_nexus_audio_torch_snapshot)"
-      if [ "${_sgl_snap%%|*}" != "1" ]; then
-        echo "[星穹音频] 错误：SGLang Omni 安装后 torch CUDA 异常（${_sgl_snap}）" >&2
-        exit 1
-      fi
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    _sgl_snap="$(_nexus_audio_torch_snapshot)"
+    if [ "${_sgl_snap%%|*}" != "1" ]; then
+      echo "[星穹音频] 错误：SGLang Omni 安装后 torch CUDA 异常（${_sgl_snap}）" >&2
+      "$NEXUS_MM_PY" -c 'import torch; print("torch=", torch.__version__, "cuda=", torch.version.cuda, "avail=", torch.cuda.is_available())' >&2 || true
+      exit 1
     fi
+    echo "[星穹音频] SGLang Omni CUDA 自检通过（${_sgl_snap}）"
   fi
 fi

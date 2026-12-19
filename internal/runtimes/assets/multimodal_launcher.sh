@@ -465,7 +465,7 @@ if [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
   [ -n "$SGL_OMNI_BIN" ] || { echo "[星穹音频] 错误：未找到 sgl-omni 可执行文件" >&2; exit 1; }
   unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
   echo "[星穹音频] 权重已就绪，正在拉起 SGLang Omni（127.0.0.1:${NEXUS_MM_PORT}）..."
-  exec "$SGL_OMNI_BIN" serve --model-path "$NEXUS_MM_LOCAL_DIR" --host 127.0.0.1 --port "$NEXUS_MM_PORT" --tts_engine.gpu_memory_fraction 0.62 --vocoder.gpu_memory_fraction 0.2
+  exec "$SGL_OMNI_BIN" serve --model-path "$NEXUS_MM_LOCAL_DIR" --model-name "$NEXUS_MM_REPO" --host 127.0.0.1 --port "$NEXUS_MM_PORT" --tts_engine.gpu_memory_fraction 0.62 --vocoder.gpu_memory_fraction 0.2
 fi
 echo "[星穹多模态] 权重已就绪，正在拉起并预加载 HTTP 服务（端口 ${NEXUS_MM_PORT}）..."
 exec "$NEXUS_MM_PY" "${NEXUS_RUN_DIR}/nexus_mm_server_${NEXUS_MM_PORT}.py"
