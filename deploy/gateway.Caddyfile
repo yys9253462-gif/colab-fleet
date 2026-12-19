@@ -3,28 +3,32 @@
 # 若修改了 docker-compose.scaled.yml 的网桥网关或存在独立外层代理，请同步设置 NEXUS_FRONT_PROXY 为该精确来源地址（如 172.28.0.1/32），
 # 切勿放宽为整段私网 CIDR，避免同网桥其他容器伪造转发头。
 {
-    servers {
-        trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}
-        trusted_proxies_strict
-    }
+	servers {
+		trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}
+		trusted_proxies_strict
+	}
 }
 
 :8765 {
-    @gateway path /v1/* /mcp /api/health /api/ready
-    route {
-        reverse_proxy @gateway {
-            header_up -X-Real-IP
-            flush_interval -1
-            dynamic a gateway 8765 {
-                refresh 5s
-            }
-            lb_policy round_robin
-            lb_try_duration 3s
-            fail_duration 10s
-            transport http {
-                dial_timeout 1s
-            }
-        }
-        respond 404
-    }
+	@gateway path /v1/* /mcp /api/health /api/ready
+	route {
+		reverse_proxy @gateway {
+			header_up -X-Real-IP
+			flush_interval -1
+			dynamic a gateway 8765 {
+				refresh 5s
+			}
+			health_uri /api/ready
+			health_interval 10s
+			health_timeout 2s
+			lb_policy round_robin
+			lb_try_duration 3s
+			fail_duration 10s
+			transport http {
+				dial_timeout 1s
+			}
+		}
+		header Content-Type "application/json; charset=utf-8"
+		respond `{"detail":"接口不存在"}` 404
+	}
 }

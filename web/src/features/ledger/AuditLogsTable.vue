@@ -399,7 +399,7 @@ function buildCopyAudit(row: AuditLogOut): string {
     </template>
 
     <!-- 分页器（支持 15/30/50 每页条数切换、首末页与直达跳页） -->
-    <div v-if="total > 15" class="table-pager">
+    <div v-if="total > 15 || pageSize !== 15" class="table-pager">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-mono tabular-nums">第 {{ page }} / {{ totalPages }} 页（共 {{ total }} 条）</span>
         <select

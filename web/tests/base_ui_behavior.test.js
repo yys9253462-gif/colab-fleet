@@ -47,7 +47,8 @@ test("真实表单只回填有效的最低显存，保留显卡档位", () => {
     const pending = { minVramGb: value, gpuTiers: ["A100-80GB"] };
     const { useRacerDraft } = isolated("features/racer/useRacerDraft.ts", {
       "vue-router": {useRoute: () => ({query:{}}),useRouter: () => ({})},
-      "@/shared/stores/draftStore": {useDraftStore: () => ({racerDraft:pending,consumeRacerDraft:()=>pending})}
+      "@/shared/stores/draftStore": {useDraftStore: () => ({racerDraft:pending,consumeRacerDraft:()=>pending})},
+      "@/shared/utils/safeStorage": { safeLocal: { getItem: () => null, setItem: () => true, removeItem() {} } }
     });
     const scope = vue.effectScope();
     try {

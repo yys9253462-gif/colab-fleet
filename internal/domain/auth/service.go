@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,13 +22,16 @@ import (
 )
 
 const (
-	loginMaxFailures      = 10
-	loginWindowDuration   = 5 * time.Minute
-	loginMaxTrackedKeys   = 2048
-	streamTicketTTL       = 30 * time.Second
-	streamTicketMaxItems  = 2048
-	minAdminPasswordChars = 8
-	maxAdminPasswordChars = 128
+	loginMaxFailures         = 10
+	loginWindowDuration      = 5 * time.Minute
+	loginMaxTrackedKeys      = 2048
+	privilegedMaxTrackedKeys = 256
+	defaultPBKDF2WaitTimeout = 5 * time.Second
+	streamTicketTTL          = 30 * time.Second
+	streamTicketMaxItems     = 2048
+	maxStreamTicketBytes     = 128
+	minAdminPasswordChars    = 8
+	maxAdminPasswordChars    = 128
 )
 
 var (
@@ -103,14 +107,22 @@ type Service struct {
 	store            *db.Store
 	sessionTTL       time.Duration
 
-	revisionMu   sync.Mutex
-	limitMu      sync.Mutex
-	failures     map[string][]time.Time
-	lockedUntil  map[string]time.Time
-	lastAdminRev string
+	revisionMu      sync.Mutex
+	limitMu         sync.Mutex
+	failures        map[string][]time.Time
+	lockedUntil     map[string]time.Time
+	privFailures    map[string][]time.Time
+	privLockedUntil map[string]time.Time
+	lastAdminRev    string
 
-	ticketMu sync.Mutex
-	tickets  map[string]streamTicketEntry
+	setupMu              sync.Mutex
+	setupSem             chan struct{}
+	pbkdf2Sem            chan struct{}
+	pbkdf2AcquireTimeout time.Duration
+
+	ticketMu          sync.Mutex
+	tickets           map[string]streamTicketEntry
+	ticketRevokeEpoch uint64
 
 	defaultMode core.RuntimeMode
 	distLock    bus.DistLock
@@ -150,17 +162,77 @@ func (s *Service) PublicMeta(ctx context.Context) (mode string, siteTitle string
 	return mode, siteTitle
 }
 
+func defaultPBKDF2Concurrency() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 2 {
+		return 2
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
+func (s *Service) acquireSetupSlot(ctx context.Context) (func(), error) {
+	s.setupMu.Lock()
+	if s.setupSem == nil {
+		s.setupSem = make(chan struct{}, 1)
+	}
+	sem := s.setupSem
+	s.setupMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Service) acquirePBKDF2Slot(ctx context.Context) (func(), error) {
+	s.setupMu.Lock()
+	if s.pbkdf2Sem == nil {
+		s.pbkdf2Sem = make(chan struct{}, defaultPBKDF2Concurrency())
+	}
+	sem := s.pbkdf2Sem
+	timeout := s.pbkdf2AcquireTimeout
+	s.setupMu.Unlock()
+	if timeout <= 0 {
+		timeout = defaultPBKDF2WaitTimeout
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, fmt.Errorf("%w: 口令校验并发队列繁忙", ErrRateLimitUnavailable)
+	}
+}
+
 // NewService 创建认证领域服务。
 func NewService(store *db.Store, sessionTTLHours int) *Service {
 	if sessionTTLHours <= 0 {
 		sessionTTLHours = 168
 	}
 	return &Service{
-		store:       store,
-		sessionTTL:  time.Duration(sessionTTLHours) * time.Hour,
-		failures:    make(map[string][]time.Time),
-		lockedUntil: make(map[string]time.Time),
-		tickets:     make(map[string]streamTicketEntry),
+		store:                store,
+		sessionTTL:           time.Duration(sessionTTLHours) * time.Hour,
+		failures:             make(map[string][]time.Time),
+		lockedUntil:          make(map[string]time.Time),
+		privFailures:         make(map[string][]time.Time),
+		privLockedUntil:      make(map[string]time.Time),
+		setupSem:             make(chan struct{}, 1),
+		pbkdf2Sem:            make(chan struct{}, defaultPBKDF2Concurrency()),
+		pbkdf2AcquireTimeout: defaultPBKDF2WaitTimeout,
+		tickets:              make(map[string]streamTicketEntry),
 	}
 }
 
@@ -227,6 +299,19 @@ func (s *Service) SetupAdmin(ctx context.Context, password string) (token string
 
 	// 预检改走只读连接池，防止已初始化系统遭遇匿名 /api/auth/setup 洪泛抢占 SQLite 唯一写连接。
 	var existing int
+	if scanErr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(1) FROM admin_auth WHERE id = 1`).Scan(&existing); scanErr != nil {
+		return "", "", scanErr
+	}
+	if existing > 0 {
+		return "", "", ErrAlreadyInitialized
+	}
+
+	// 未初始化窗口内串行化首次设密，防止并发匿名请求同时进入高成本 PBKDF2 耗尽 CPU。
+	releaseSetup, slotErr := s.acquireSetupSlot(ctx)
+	if slotErr != nil {
+		return "", "", slotErr
+	}
+	defer releaseSetup()
 	if scanErr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(1) FROM admin_auth WHERE id = 1`).Scan(&existing); scanErr != nil {
 		return "", "", scanErr
 	}
@@ -303,7 +388,18 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 		return "", "", 0, fmt.Errorf("读取管理员口令记录失败: %w", scanErr)
 	}
 
-	if !core.VerifyPassword(password, storedHash, storedSalt) {
+	// 预检非法控制字符、无效 UTF-8 或超长口令，直接跳过高成本 PBKDF2 并保留失败计次防绕过。
+	verified := false
+	if validateCurrentPasswordInput(password) == nil {
+		releaseHash, slotErr := s.acquirePBKDF2Slot(ctx)
+		if slotErr != nil {
+			s.releaseLoginReservationCtx(ctx, clientKey)
+			return "", "", 0, slotErr
+		}
+		verified = core.VerifyPassword(password, storedHash, storedSalt)
+		releaseHash()
+	}
+	if !verified {
 		// 失败名额已在 reserveLoginAttemptCtx 中预占，这里不再重复记账。
 		s.writeAuthAudit(ctx, "auth.login_failed", MaskClientSource(clientKey), "failed", "管理员口令校验未通过")
 		retry, chkErr := s.checkRateLimitCtx(ctx, clientKey)
@@ -339,26 +435,77 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	}
 
 	// 先完成防爆破限流预占，再经只读连接查库，避免已锁定来源继续冲击主写连接。
+	// 若 2048 主表全被公网攻击源占满、但本来源自身未被锁定且调用方持有有效活跃管理员会话，
+	// 切入已认证改密独立预留防爆破池（同样执行 10 次/5 分钟锁定），避免匿名洪泛锁死在会话中的管理员改密。
 	source := normalizeLimitKey(clientSourceFromCtx(ctx))
+	keepToken := strings.TrimSpace(keepRawToken)
+	privKey := ""
 	retry, limitErr := s.reserveLoginAttemptCtx(ctx, source)
 	if limitErr != nil {
 		return limitErr
 	}
 	if retry > 0 {
-		return &RateLimitError{RetryAfterSeconds: retry}
+		selfRetry, selfErr := s.checkRateLimitCtx(ctx, source)
+		if selfErr != nil {
+			return selfErr
+		}
+		if selfRetry > 0 || keepToken == "" {
+			if selfRetry > 0 {
+				retry = selfRetry
+			}
+			return &RateLimitError{RetryAfterSeconds: retry}
+		}
+		sessionOK, verifyErr := s.VerifySession(ctx, keepToken)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		if !sessionOK {
+			return ErrUnauthorized
+		}
+		privKey = "chgpwd:" + core.HashToken(keepToken)
+		if privRetry := s.reservePrivilegedAttempt(privKey); privRetry > 0 {
+			return &RateLimitError{RetryAfterSeconds: privRetry}
+		}
+	}
+	releaseLimit := func(c context.Context) {
+		if privKey != "" {
+			s.releasePrivilegedReservation(privKey)
+			return
+		}
+		s.releaseLoginReservationCtx(c, source)
+	}
+	checkLimit := func(c context.Context) (int, error) {
+		if privKey != "" {
+			return s.checkPrivilegedRateLimit(privKey), nil
+		}
+		return s.checkRateLimitCtx(c, source)
+	}
+	clearLimit := func(c context.Context) {
+		if privKey != "" {
+			s.clearPrivilegedFailures(privKey)
+			return
+		}
+		s.ClearLoginFailuresCtx(c, source)
 	}
 
 	var storedHash, storedSalt string
 	if err := s.store.Reader().QueryRowContext(ctx, `SELECT password_hash, password_salt FROM admin_auth WHERE id = 1`).Scan(&storedHash, &storedSalt); err != nil {
-		s.releaseLoginReservationCtx(ctx, source)
+		releaseLimit(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotInitialized
 		}
 		return err
 	}
-	if !core.VerifyPassword(currentPassword, storedHash, storedSalt) {
+	releaseHash, slotErr := s.acquirePBKDF2Slot(ctx)
+	if slotErr != nil {
+		releaseLimit(ctx)
+		return slotErr
+	}
+	pwdMatched := core.VerifyPassword(currentPassword, storedHash, storedSalt)
+	releaseHash()
+	if !pwdMatched {
 		s.writeAuthAudit(ctx, "auth.password_failed", MaskClientSource(source), "failed", "当前口令校验失败")
-		retry, chkErr := s.checkRateLimitCtx(ctx, source)
+		retry, chkErr := checkLimit(ctx)
 		if chkErr != nil {
 			return chkErr
 		}
@@ -370,10 +517,9 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 
 	nextHash, nextSalt, err := core.HashPassword(newPassword, "")
 	if err != nil {
-		s.releaseLoginReservationCtx(ctx, source)
+		releaseLimit(ctx)
 		return err
 	}
-	keepToken := strings.TrimSpace(keepRawToken)
 	keepHash := ""
 	if keepToken != "" {
 		keepHash = core.HashToken(keepToken)
@@ -444,13 +590,13 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	}()
 	if err != nil {
 		if !errors.Is(err, ErrInvalidCredentials) {
-			s.releaseLoginReservationCtx(ctx, source)
+			releaseLimit(ctx)
 		}
 		return err
 	}
 
 	// 仅在改密事务成功提交后再清空失败计数；且不再重复执行 PG 全表删票据，防止误杀提交瞬间新签发的合法流票据。
-	s.ClearLoginFailuresCtx(ctx, source)
+	clearLimit(ctx)
 	s.clearMemoryStreamTickets()
 	s.signalRevoked(keepHash, true)
 	maskedSource := MaskClientSource(source)

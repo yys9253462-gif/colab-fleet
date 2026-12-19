@@ -7,6 +7,11 @@ services:
     image: colab-nexus-v2:latest
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     container_name: colab-nexus-v2
     restart: unless-stopped
     ports:

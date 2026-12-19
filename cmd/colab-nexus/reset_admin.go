@@ -29,40 +29,67 @@ var (
 	enforceOwnerGuard = runtime.GOOS != "windows"
 )
 
+func extractFileInfoUID(info os.FileInfo) int {
+	sys := info.Sys()
+	if sys == nil {
+		return -1
+	}
+	v := reflect.ValueOf(sys)
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return -1
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return -1
+	}
+	uidField := v.FieldByName("Uid")
+	if !uidField.IsValid() {
+		return -1
+	}
+	switch uidField.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return int(uidField.Uint())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return int(uidField.Int())
+	default:
+		return -1
+	}
+}
+
 func lookupPathOwnerUID(path string) (int, bool, error) {
-	info, err := os.Lstat(path)
+	linfo, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, false, nil
 		}
 		return 0, false, err
 	}
-	sys := info.Sys()
-	if sys == nil {
-		return -1, true, nil
+	luid := extractFileInfoUID(linfo)
+	if luid > 0 {
+		return luid, true, nil
 	}
-	v := reflect.ValueOf(sys)
-	for v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return -1, true, nil
+	// 遇符号链接必须进一步解析最终目标属主，防止 root 属主软链指向非 root 服务账号目录/数据库绕过跨用户护栏。
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		tinfo, statErr := os.Stat(path)
+		if statErr == nil {
+			return extractFileInfoUID(tinfo), true, nil
 		}
-		v = v.Elem()
+		if !os.IsNotExist(statErr) {
+			return 0, false, statErr
+		}
+		// 悬空软链：顺查解析目标所在父目录属主。
+		if target, readErr := os.Readlink(path); readErr == nil && strings.TrimSpace(target) != "" {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(path), target)
+			}
+			if pinfo, pErr := os.Stat(filepath.Dir(target)); pErr == nil {
+				return extractFileInfoUID(pinfo), true, nil
+			}
+		}
 	}
-	if v.Kind() != reflect.Struct {
-		return -1, true, nil
-	}
-	uidField := v.FieldByName("Uid")
-	if !uidField.IsValid() {
-		return -1, true, nil
-	}
-	switch uidField.Kind() {
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return int(uidField.Uint()), true, nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return int(uidField.Int()), true, nil
-	default:
-		return -1, true, nil
-	}
+	return luid, true, nil
 }
 
 func lookupUnixUsername(uid int) string {
@@ -93,7 +120,13 @@ func guardCrossUserWriteOwnership(cmdName string, paths ...string) error {
 		}
 		seen[clean] = struct{}{}
 		uid, exists, err := pathOwnerUIDFunc(clean)
-		if err != nil || !exists || uid <= 0 {
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("安全拦截：无法确认 %s 目标路径 %q 的文件属主（已按 fail-closed 策略中止）: %w", cmdName, clean, err)
+		}
+		if !exists || uid <= 0 {
 			continue
 		}
 		owner := lookupUserNameFn(uid)
@@ -123,12 +156,13 @@ func runResetAdmin(args []string, in io.Reader, out io.Writer) error {
 	}
 	databaseURL := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATABASE_URL"))
 	path := strings.TrimSpace(*explicitPath)
-	if path != "" && databaseURL != "" {
+	envDBPath := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DB_PATH"))
+	if (path != "" || envDBPath != "") && databaseURL != "" {
 		return errors.New("同时指定了 SQLite 文件和 PostgreSQL 配置，请只选一个目标数据库")
 	}
 	if databaseURL == "" {
 		if path == "" {
-			path = strings.TrimSpace(os.Getenv("COLAB_NEXUS_DB_PATH"))
+			path = envDBPath
 		}
 		if path == "" {
 			if dataDir := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATA_DIR")); dataDir != "" {

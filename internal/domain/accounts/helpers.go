@@ -37,6 +37,7 @@ type rateNode struct {
 	ID        string
 	GPUType   string
 	CUPerHour float64
+	ZeroCUT4  bool
 }
 
 // StoredCredentials 兼容二代与一代迁移来的谷歌 OAuth 加密凭据 JSON 格式。
@@ -384,9 +385,18 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 	if targetTotal <= 0 || len(nodes) == 0 {
 		return map[string]float64{}
 	}
-	billable, cpu := splitCPURateNodes(nodes)
-	if len(billable) == 0 {
-		billable, cpu = nodes, nil
+	billable, zeroT4, cpu := splitBillableRateNodes(nodes)
+	var zeroRateNodes []rateNode
+	switch {
+	case len(billable) > 0:
+		zeroRateNodes = append(zeroRateNodes, zeroT4...)
+		zeroRateNodes = append(zeroRateNodes, cpu...)
+	case len(zeroT4) > 0:
+		// 仅当账号全部非无卡活跃节点均为 0 CU T4 且官方仍返正燃速时，说明免费资格已失效并允许覆盖。
+		billable = zeroT4
+		zeroRateNodes = cpu
+	default:
+		billable = nodes
 	}
 	ordered := make([]rateNode, len(billable))
 	copy(ordered, billable)
@@ -396,7 +406,7 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 
 	if len(ordered) == 1 {
 		allocated := map[string]float64{ordered[0].ID: targetTotal}
-		for _, n := range cpu {
+		for _, n := range zeroRateNodes {
 			allocated[n.ID] = 0
 		}
 		return allocated
@@ -455,22 +465,25 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 			allocated[item.id] = remainder
 		}
 	}
-	for _, n := range cpu {
+	for _, n := range zeroRateNodes {
 		allocated[n.ID] = 0
 	}
 	return allocated
 }
 
-// splitCPURateNodes 把无卡（CPU/None/空型号）会话与计费卡分开，张量处理器仍按计费卡处理。
-func splitCPURateNodes(nodes []rateNode) (billable, cpu []rateNode) {
+// splitBillableRateNodes 将常规计费卡（含 GPU 与张量处理器 TPU）、0 CU 免费 T4 与无卡（CPU/None）会话分层拆分。
+func splitBillableRateNodes(nodes []rateNode) (billable, zeroT4, cpu []rateNode) {
 	for _, n := range nodes {
-		if colab.IsCPUAccelerator(n.GPUType) {
+		switch {
+		case colab.IsCPUAccelerator(n.GPUType):
 			cpu = append(cpu, n)
-		} else {
+		case n.ZeroCUT4:
+			zeroT4 = append(zeroT4, n)
+		default:
 			billable = append(billable, n)
 		}
 	}
-	return billable, cpu
+	return billable, zeroT4, cpu
 }
 
 // ComputeRunwayMetrics 根据账号余额、订阅档位与角色计算各档显卡预计续航小时数及推荐档位。

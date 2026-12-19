@@ -9,7 +9,9 @@ import sys
 import tempfile
 import time
 import unittest
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
+
+OPENER = build_opener(ProxyHandler({}))
 
 
 BINARY = Path(sys.argv.pop(1)).resolve()
@@ -44,7 +46,7 @@ class WindowsFirstInstallTest(unittest.TestCase):
                 self.fail(f"桌面服务提前退出（退出码 {process.returncode}）")
             try:
                 port = int((self.data / "desktop.port").read_text("ascii"))
-                with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as reply:
+                with OPENER.open(f"http://127.0.0.1:{port}/api/health", timeout=1) as reply:
                     return json.load(reply), port
             except (OSError, ValueError):
                 time.sleep(0.08)

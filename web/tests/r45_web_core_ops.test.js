@@ -1262,7 +1262,8 @@ test("1642-7: GatewayMcpPanel 浏览器端接入地址经 resolveApiUrl 兼容�
             apiFetch: async () => ({}),
             resolveApiUrl: (p) => `./${p.startsWith("/") ? p.slice(1) : p}`
           },
-          "@/shared/stores/uiStore": { useUiStore: () => ({ privacyMask: false, notify() {} }) }
+          "@/shared/stores/uiStore": { useUiStore: () => ({ privacyMask: false, notify() {} }) },
+          "@/shared/utils/safeStorage": { safeLocal: { getItem: () => null, setItem: () => true, removeItem() {} }, safeSession: { getItem: () => null, setItem: () => true, removeItem() {} } }
         },
         {
           window: {
@@ -1305,6 +1306,9 @@ test("1642-8: 改密与吊销会话均失效 system-preflight 缓存，且体检
       currentPassword: vue.ref("old"),
       newPassword: vue.ref("newpass123"),
       confirmPassword: vue.ref("newpass123"),
+      showCurrentPwd: vue.ref(true),
+      showNewPwd: vue.ref(true),
+      showConfirmPwd: vue.ref(true),
       formError: vue.ref(""),
       queryClient: { invalidateQueries: ({ queryKey }) => pwdInvalidated.push(queryKey[0]) }
     },

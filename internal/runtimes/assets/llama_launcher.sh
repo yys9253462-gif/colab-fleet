@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 星穹算力台二代：平台级 GGUF / llama-server 自动安装、智能选片与 --reasoning-format 自动识别启动脚本
+# 星穹算力台二代：平台级 GGUF / llama-server 自动安装、排他锁保护、智能选片与推理格式自动识别启动脚本
 set -e
+set -f
 umask 077
 
 export NEXUS_GGUF_REPO="{{MODEL_ID}}"
@@ -11,74 +12,139 @@ export NEXUS_GGUF_PORT="{{PORT}}"
 export NEXUS_GGUF_CHAT_TEMPLATE="{{CHAT_TEMPLATE}}"
 export NEXUS_GGUF_DISABLE_JINJA="{{DISABLE_JINJA}}"
 export HF_XET_HIGH_PERFORMANCE="1"
-if "${NEXUS_MM_PY:-python3}" -c "import hf_transfer" >/dev/null 2>&1; then
-  export HF_HUB_ENABLE_HF_TRANSFER="1"
-else
-  export HF_HUB_ENABLE_HF_TRANSFER="0"
-fi
-export HF_HUB_DOWNLOAD_TIMEOUT="60"
+export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 {{HF_ENV}}
 {{RUN_DIR}}
+{{PORT_GUARD_BLOCK}}
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_gguf_runner_${NEXUS_GGUF_PORT}.sh"
 LOG_FILE="${NEXUS_RUN_DIR}/nexus_gguf_${NEXUS_GGUF_PORT}.log"
-rm -f "$RUNNER_SCRIPT"
-cat <<'__NEXUS_GGUF_RUNNER__' > "$RUNNER_SCRIPT"
+RUNNER_TMP="$(mktemp "${NEXUS_RUN_DIR}/.gguf_run_${NEXUS_GGUF_PORT}.XXXXXX")"
+trap 'rm -f -- "${RUNNER_TMP:-}" 2>/dev/null || true' EXIT
+cat <<'__NEXUS_GGUF_RUNNER__' > "$RUNNER_TMP"
 #!/usr/bin/env bash
 set -e
+set -f
 umask 077
 echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_GGUF_PORT}.pid" 2>/dev/null || true
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
-if "${NEXUS_MM_PY:-python3}" -c "import hf_transfer" >/dev/null 2>&1; then
-  export HF_HUB_ENABLE_HF_TRANSFER="1"
-else
-  export HF_HUB_ENABLE_HF_TRANSFER="0"
-fi
-export HF_HUB_DOWNLOAD_TIMEOUT="60"
+export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
 
-# 注入 Colab CUDA 12/13 驱动与共享库路径，保障 libggml-cuda.so 在 --version 自检与真卡卸载阶段均生效
+# 注入 Colab CUDA 12/13 驱动与共享库路径，局部允许通配符展开并立即恢复 set -f
 __nexus_export_cuda_libs() {
+  set +f
   for _ndir in /usr/lib64-nvidia /usr/local/lib/python*/dist-packages/nvidia/*/lib /usr/lib/python*/dist-packages/nvidia/*/lib /usr/local/cuda/lib64; do
     if [ -d "$_ndir" ]; then
       case ":${LD_LIBRARY_PATH:-}:" in *":${_ndir}:"*) ;; *) export LD_LIBRARY_PATH="${_ndir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ;; esac
     fi
   done
+  set -f
 }
+_NEXUS_LLAMA_USABLE=""
 __nexus_llama_server_usable() {
-  command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1
+  if [ -z "$_NEXUS_LLAMA_USABLE" ]; then
+    if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1; then
+      _NEXUS_LLAMA_USABLE="1"
+    else
+      _NEXUS_LLAMA_USABLE="0"
+    fi
+  fi
+  [ "$_NEXUS_LLAMA_USABLE" = "1" ]
+}
+__nexus_llama_lock_path() {
+  local _base="${NEXUS_RUN_DIR}"
+  if [ -d "/opt/nexus-llama" ] && [ ! -L "/opt/nexus-llama" ] && [ -O "/opt/nexus-llama" ] && [ -w "/opt/nexus-llama" ]; then
+    _base="/opt/nexus-llama"
+  elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.local/opt/nexus-llama" ] && [ ! -L "${HOME}/.local/opt/nexus-llama" ] && [ -O "${HOME}/.local/opt/nexus-llama" ]; then
+    _base="${HOME}/.local/opt/nexus-llama"
+  fi
+  # 使用独立启动器阶段锁文件，与 gguf_installer.py 内部锁文件隔离，杜绝父子进程自死锁。
+  printf '%s/.nexus_llama_launcher.lock' "$_base"
 }
 __nexus_export_cuda_libs
 
-# 阶段 A：按需自动安装原生 CUDA 加速 llama-server（已有且 --version 与 --jinja 均通过则 0 秒跳过，旧版或损坏则自动重装）
+# 阶段 A：按需自动安装原生 CUDA 加速 llama-server（并发受排他锁保护，拿到锁后双重检查避免重复拉取）
 if __nexus_llama_server_usable && llama-server --help 2>&1 | grep -q -- "--jinja"; then
   echo "[自检通过] 已检测到支持 Jinja 工具调用的原生 llama-server，跳过重复安装"
 else
-  if command -v llama-server >/dev/null 2>&1; then
-    if ! llama-server --version >/dev/null 2>&1; then
-      echo "[引擎修复] 检测到节点现有 llama-server 无法正常执行（疑似动态库不兼容），正在重新拉取..."
-    else
-      echo "[引擎升级] 检测到节点现有 llama-server 版本偏旧（未支持 --jinja 工具调用），正在拉取新版..."
-    fi
+  _ll_lock="$(__nexus_llama_lock_path)"
+  if [ -L "$_ll_lock" ] || { [ -e "$_ll_lock" ] && { [ ! -f "$_ll_lock" ] || [ ! -O "$_ll_lock" ]; }; }; then
+    echo "[安全拦截] llama 安装锁文件非法：$_ll_lock" >&2
+    exit 1
   fi
-  python3 - <<'__NEXUS_GGUF_INSTALLER__'
+  _ll_lock_mode=""
+  _nexus_ll_unlock() {
+    if [ "$_ll_lock_mode" = "flock" ]; then
+      flock -u 8 2>/dev/null || true
+      exec 8>&- 2>/dev/null || true
+    elif [ "$_ll_lock_mode" = "py" ]; then
+      [ -n "${_LL_LOCK_CO[1]:-}" ] && eval "exec ${_LL_LOCK_CO[1]}>&-" 2>/dev/null || true
+      [ -n "${_LL_LOCK_CO[0]:-}" ] && eval "exec ${_LL_LOCK_CO[0]}<&-" 2>/dev/null || true
+      [ -n "${_LL_LOCK_CO_PID:-}" ] && { kill -TERM "$_LL_LOCK_CO_PID" 2>/dev/null || true; wait "$_LL_LOCK_CO_PID" 2>/dev/null || true; }
+      unset _LL_LOCK_CO _LL_LOCK_CO_PID 2>/dev/null || true
+    fi
+    _ll_lock_mode=""
+    trap - EXIT 2>/dev/null || true
+  }
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>>"$_ll_lock"
+    if ! flock -x -w "${NEXUS_LOCK_TIMEOUT:-300}" 8; then
+      exec 8>&- 2>/dev/null || true
+      echo "[安全拦截] 等待 llama-server 安装排他锁超时：$_ll_lock" >&2
+      exit 1
+    fi
+    _ll_lock_mode="flock"
+    trap _nexus_ll_unlock EXIT
+  elif command -v python3 >/dev/null 2>&1; then
+    _ll_ok=""
+    coproc _LL_LOCK_CO { python3 -c 'import fcntl,os,stat,sys,time;fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600);st=os.fstat(fd);uid=os.getuid() if hasattr(os,"getuid") else None;assert stat.S_ISREG(st.st_mode) and (uid is None or st.st_uid==uid);end=time.monotonic()+float(sys.argv[2]);
+while True:
+ try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); break
+ except BlockingIOError:
+  if time.monotonic()>=end: sys.exit(2)
+  time.sleep(0.1)
+print("OK",flush=True);sys.stdin.read()' "$_ll_lock" "${NEXUS_LOCK_TIMEOUT:-300}"; }
+    _ll_lock_mode="py"
+    [ -n "${_LL_LOCK_CO[0]:-}" ] && IFS= read -r -t "${NEXUS_LOCK_TIMEOUT:-300}" _ll_ok <&"${_LL_LOCK_CO[0]}" || true
+    [ "${_ll_ok%$'\r'}" = "OK" ] || { _nexus_ll_unlock; echo "[安全拦截] 获取 llama-server 安装排他锁失败：$_ll_lock" >&2; exit 1; }
+    trap _nexus_ll_unlock EXIT
+  fi
+  _NEXUS_LLAMA_USABLE=""
+  if __nexus_llama_server_usable && llama-server --help 2>&1 | grep -q -- "--jinja"; then
+    echo "[自检通过] 并发前置部署已完成 llama-server 安装，跳过重复拉取"
+  else
+    if command -v llama-server >/dev/null 2>&1; then
+      if ! __nexus_llama_server_usable; then
+        echo "[引擎修复] 检测到节点现有 llama-server 无法正常执行（疑似动态库不兼容），正在重新拉取..."
+      else
+        echo "[引擎升级] 检测到节点现有 llama-server 版本偏旧（未支持 --jinja 工具调用），正在拉取新版..."
+      fi
+    fi
+    python3 - <<'__NEXUS_GGUF_INSTALLER__'
 {{GGUF_INSTALLER_PY}}
 __NEXUS_GGUF_INSTALLER__
+  fi
+  _nexus_ll_unlock
 fi
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 __nexus_export_cuda_libs
+_NEXUS_LLAMA_USABLE=""
 if ! __nexus_llama_server_usable; then
   echo "[兼容兜底] 原生 llama-server 暂不可用或 --version 自检未通过，确保 llama-cpp-python[server] 可用..."
   if command -v nvidia-smi >/dev/null 2>&1; then
     echo "[性能告警] __NEXUS_CPU_FALLBACK__ 检测到 GPU 但原生 CUDA llama-server 不可用，pip 版 llama-cpp-python 默认为 CPU 构建，推理会显著变慢；请查看上方安装日志后重新部署"
   fi
-  python3 -c "import llama_cpp" >/dev/null 2>&1 || python3 -m pip install -q -U "llama-cpp-python[server]" || true
+  if ! python3 -c "import llama_cpp" >/dev/null 2>&1; then
+    python3 -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 --retries 2 -q "llama-cpp-python[server]" \
+      || echo "[星穹GGUF] 警告：安装兜底 llama-cpp-python[server] 失败" >&2
+  fi
 fi
-python3 -c "import huggingface_hub" >/dev/null 2>&1 || python3 -m pip install -q -U huggingface_hub || true
+python3 -c "import huggingface_hub" >/dev/null 2>&1 || python3 -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 -q huggingface_hub || true
 if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then
-  (command -v uv >/dev/null 2>&1 && uv pip install --system hf_transfer) || python3 -m pip install -q hf_transfer || true
+  (command -v uv >/dev/null 2>&1 && uv pip install --system hf_transfer) || python3 -m pip install --prefer-binary --timeout 60 -q hf_transfer || true
 fi
 export HF_XET_HIGH_PERFORMANCE="1"
 if python3 -c "import hf_transfer" >/dev/null 2>&1; then
@@ -115,19 +181,19 @@ if __nexus_llama_server_usable; then
       echo "[星穹GGUF] 警告：当前 llama-server 未提供 --jinja 参数，函数与工具调用可能受限"
     fi
   fi
-  if [ -n "${NEXUS_GGUF_CHAT_TEMPLATE:-}" ] && printf "%s" "$LLAMA_HELP" | grep -q -- "--chat-template"; then
-    LLAMA_EXTRA_FLAGS+=("--chat-template" "$NEXUS_GGUF_CHAT_TEMPLATE")
+  if [ -n "${NEXUS_GGUF_CHAT_TEMPLATE:-}" ] && printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])--chat-template([[:space:]=,]|$)'; then
+    LLAMA_EXTRA_FLAGS+=("--chat-template=${NEXUS_GGUF_CHAT_TEMPLATE}")
   fi
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--reasoning-format"; then
-    if printf "%s" "$LLAMA_HELP" | grep -A 4 -- "--reasoning-format" | grep -qi "auto"; then
+    _rf_help="$(printf "%s" "$LLAMA_HELP" | grep -A 4 -- "--reasoning-format" || true)"
+    if printf "%s" "$_rf_help" | grep -qiE '(^|[^a-z0-9_-])auto([^a-z0-9_-]|$)'; then
       LLAMA_EXTRA_FLAGS+=("--reasoning-format" "auto")
-    elif printf "%s" "$LLAMA_HELP" | grep -A 4 -- "--reasoning-format" | grep -qi "deepseek"; then
+    elif printf "%s" "$_rf_help" | grep -qiE '(^|[^a-z0-9_-])deepseek([^a-z0-9_-]|$)'; then
       LLAMA_EXTRA_FLAGS+=("--reasoning-format" "deepseek")
-    else
-      LLAMA_EXTRA_FLAGS+=("--reasoning-format" "auto")
     fi
   fi
   echo "[星穹GGUF] 启动附加参数：${LLAMA_EXTRA_FLAGS[*]}"
+  unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
   exec llama-server -m "$LOCAL_GGUF" --alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" -c "$NEXUS_GGUF_CTX" -ngl "$NEXUS_GGUF_NGL" "${LLAMA_EXTRA_FLAGS[@]}"
 else
   echo "[功能告警] 已回退至 llama-cpp-python 服务端，原生 Jinja 工具模板解析不可用；已尝试启用 chatml-function-calling 兼容模式"
@@ -135,11 +201,12 @@ else
   if python3 -m llama_cpp.server --help 2>&1 | grep -q -- "--chat_format"; then
     PY_LLAMA_FLAGS+=("--chat_format" "chatml-function-calling")
   fi
+  unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
   exec python3 -m llama_cpp.server --model "$LOCAL_GGUF" --model_alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" --n_ctx "$NEXUS_GGUF_CTX" --n_gpu_layers "$NEXUS_GGUF_NGL" "${PY_LLAMA_FLAGS[@]}"
 fi
 __NEXUS_GGUF_RUNNER__
-chmod 700 "$RUNNER_SCRIPT"
-{{PORT_GUARD_BLOCK}}
+chmod 700 "$RUNNER_TMP" && mv -f "$RUNNER_TMP" "$RUNNER_SCRIPT" && RUNNER_TMP=""
+trap - EXIT
 [ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 nohup bash "$RUNNER_SCRIPT" > "$LOG_FILE" 2>&1 &
 sleep 2

@@ -38,6 +38,13 @@ var (
 	cliAsyncRateLimitBackoff     = 65 * time.Second
 	cliAsyncMaxInFlight          = 1
 	cliAsyncQuotaNow             = time.Now
+	cliAsyncEndpointResolveWaits = []time.Duration{
+		0,
+		400 * time.Millisecond,
+		800 * time.Millisecond,
+		1200 * time.Millisecond,
+		1700 * time.Millisecond,
+	}
 )
 
 type cliAsyncQuotaState struct {
@@ -117,6 +124,30 @@ func (l *cliAsyncQuotaLimiter) canAttempt(home string, now time.Time) bool {
 	return st.inFlight < maxInFlight && !now.Before(st.nextAllowedAt)
 }
 
+func (l *cliAsyncQuotaLimiter) remaining(home string, now time.Time) time.Duration {
+	key := normalizeAsyncQuotaHome(home)
+	if key == "" {
+		return 0
+	}
+	v, ok := l.byHome.Load(key)
+	if !ok {
+		return 0
+	}
+	st := v.(*cliAsyncQuotaState)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !now.Before(st.nextAllowedAt) {
+		return 0
+	}
+	return st.nextAllowedAt.Sub(now)
+}
+
+// AsyncQuotaRemaining 返回指定账号目录异步公开通道的精确剩余冷却/退避时长（未冷却则返回 0），
+// 供上层调度器在 62 秒冷却或 65 秒限流退避期间展示准确倒计时与分流决策。
+func AsyncQuotaRemaining(home string) time.Duration {
+	return defaultCLIAsyncQuotaLimiter.remaining(home, cliAsyncQuotaNow())
+}
+
 func (l *cliAsyncQuotaLimiter) reset() {
 	l.byHome.Range(func(key, val any) bool {
 		if st, ok := val.(*cliAsyncQuotaState); ok {
@@ -188,7 +219,7 @@ func isPublicAsyncRateLimitAPIError(apiErr *APIError) bool {
 		return true
 	}
 	for _, reason := range apiErr.publicErrorReasons {
-		if reason == "RATE_LIMIT_EXCEEDED" {
+		if reason == "RATE_LIMIT_EXCEEDED" || reason == "USER_RATE_LIMIT_EXCEEDED" {
 			return true
 		}
 	}
@@ -196,12 +227,12 @@ func isPublicAsyncRateLimitAPIError(apiErr *APIError) bool {
 }
 
 // isPublicAsyncRateLimitOpError 判断后台操作错误封套是否明确表示谷歌每分钟创建请求限流，
-// 绝不将无库存（NO_RUNTIMES / 普通无卡）或活跃实例上限误判为限流。
+// 绝不将无库存（NO_RUNTIMES / 普通无卡）、区域 GPU 静态配额或活跃实例上限误判为瞬时频率限流。
 func isPublicAsyncRateLimitOpError(opErr *RuntimeOperationError) bool {
 	if opErr == nil || opErr.HasReason("NO_RUNTIMES") || errors.Is(opErr, ErrTooManyAssignments) {
 		return false
 	}
-	if opErr.HasReason("RATE_LIMIT_EXCEEDED") {
+	if opErr.HasReason("RATE_LIMIT_EXCEEDED") || opErr.HasReason("USER_RATE_LIMIT_EXCEEDED") {
 		return true
 	}
 	if opErr.Code != 8 {
@@ -211,19 +242,28 @@ func isPublicAsyncRateLimitOpError(opErr *RuntimeOperationError) bool {
 	for _, needle := range []string{
 		"create_runtime_requests",
 		"rate_limit_exceeded",
+		"user_rate_limit_exceeded",
 		"rate limit",
-		"quota exceeded for quota metric",
 		"requests per minute",
+		"per minute per user",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
 		}
 	}
+	if strings.Contains(lower, "quota exceeded for quota metric") &&
+		(strings.Contains(lower, "per minute") || strings.Contains(lower, "rate") || strings.Contains(lower, "requests")) {
+		return true
+	}
 	return false
 }
 
-func fallbackSyncOnAsyncRateLimit(receipt *AllocationReceipt, lease *cliAsyncSlotLease) (bool, error) {
-	lease.markRateLimited(cliAsyncQuotaNow())
+func fallbackSyncOnAsyncRateLimit(receipt *AllocationReceipt, lease *cliAsyncSlotLease, anchor time.Time) (bool, error) {
+	now := cliAsyncQuotaNow()
+	if anchor.IsZero() || anchor.After(now) {
+		anchor = now
+	}
+	lease.markRateLimited(anchor)
 	if receipt != nil {
 		receipt.Started = false
 		receipt.HTTPStatus = 0
@@ -291,12 +331,12 @@ func buildAsyncUnconfirmedError(runtimeID string, cause, delErr error) error {
 	parts := make([]string, 0, 3)
 	parts = append(parts, ErrRuntimeCleanupUnconfirmed.Error())
 	if cause != nil {
-		if detail := strings.TrimSpace(RedactSecrets(truncateText(cause.Error(), 180))); detail != "" {
+		if detail := strings.TrimSpace(redactAndTruncate(cause.Error(), 180)); detail != "" {
 			parts = append(parts, detail)
 		}
 	}
 	if delErr != nil && delErr != cause {
-		if detail := strings.TrimSpace(RedactSecrets(truncateText(delErr.Error(), 180))); detail != "" {
+		if detail := strings.TrimSpace(redactAndTruncate(delErr.Error(), 180)); detail != "" {
 			parts = append(parts, "补删核验失败："+detail)
 		}
 	}
@@ -310,12 +350,15 @@ func buildAsyncUnconfirmedError(runtimeID string, cause, delErr error) error {
 
 // isPublicQuotaProjectFallbackErr 判断公开异步接口返回的结构化 403/404 是否属于谷歌云配额项目级故障
 // （如 SERVICE_DISABLED、CONSUMER_INVALID、BILLING_DISABLED、USER_PROJECT_DENIED 或项目被删），
-// 应失效配额缓存并当场无缝降级旧同步通道；严禁因项目级错误正文含 "billing" 误判整个账号账单冻结。
+// 应失效配额缓存并当场无缝降级旧同步通道；严禁因未知 403/404、权限范围不足、限流或地区限制误清空健康项目。
 func isPublicQuotaProjectFallbackErr(apiErr *APIError) bool {
 	if apiErr == nil || apiErr.unstructuredBody {
 		return false
 	}
 	if apiErr.StatusCode != http.StatusForbidden && apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	if errors.Is(apiErr, ErrGeoRestricted) || errors.Is(apiErr, ErrBillingRestricted) {
 		return false
 	}
 	for _, reason := range apiErr.publicErrorReasons {
@@ -327,10 +370,16 @@ func isPublicQuotaProjectFallbackErr(apiErr *APIError) bool {
 			"SERVICE_NOT_ACTIVATED",
 			"PROJECT_DELETED",
 			"RESOURCE_NOT_FOUND",
-			"ACCESS_TOKEN_SCOPE_INSUFFICIENT",
 			"IAM_PERMISSION_DENIED",
 			"API_KEY_SERVICE_BLOCKED":
 			return true
+		case "RATE_LIMIT_EXCEEDED",
+			"USER_RATE_LIMIT_EXCEEDED",
+			"DAILY_LIMIT_EXCEEDED",
+			"QUOTA_EXCEEDED",
+			"ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+			"LOCATION_POLICY_VIOLATED":
+			return false
 		}
 	}
 	lowerMsg := strings.ToLower(apiErr.Message)
@@ -339,13 +388,18 @@ func isPublicQuotaProjectFallbackErr(apiErr *APIError) bool {
 			strings.Contains(lowerMsg, "billing to be enabled") ||
 			strings.Contains(lowerMsg, "billing_disabled") ||
 			strings.Contains(lowerMsg, "consumer_invalid") ||
-			strings.Contains(lowerMsg, "service_disabled")) {
+			strings.Contains(lowerMsg, "service_disabled") ||
+			strings.Contains(lowerMsg, "has not been used in project")) {
 		return true
 	}
-	if errors.Is(apiErr, ErrGeoRestricted) || errors.Is(apiErr, ErrBillingRestricted) {
-		return false
+	if apiErr.StatusCode == http.StatusNotFound &&
+		(strings.Contains(lowerMsg, "project does not exist") ||
+			strings.Contains(lowerMsg, "project not found") ||
+			strings.Contains(lowerMsg, "project has been deleted") ||
+			(strings.Contains(lowerMsg, "project") && strings.Contains(lowerMsg, "deleted"))) {
+		return true
 	}
-	return true
+	return false
 }
 
 func shouldFallbackAbandonToDefaultRoute(err error) bool {
@@ -408,7 +462,10 @@ type cliHistoryEventRecord struct {
 	MachineShape string `json:"machine_shape,omitempty"`
 }
 
-var cliSessionsFileLocks sync.Map // cleanHome -> *sync.Mutex
+var (
+	cliSessionsFileLocks sync.Map // cleanHome -> *sync.Mutex
+	cliSidecarFileLocks  sync.Map // cleanHome -> *sync.Mutex
+)
 
 func cliSessionsMutex(home string) *sync.Mutex {
 	clean := filepath.Clean(home)
@@ -420,9 +477,58 @@ func cliSessionsMutex(home string) *sync.Mutex {
 	return actual.(*sync.Mutex)
 }
 
+func cliSidecarMutex(home string) *sync.Mutex {
+	clean := filepath.Clean(home)
+	if v, ok := cliSidecarFileLocks.Load(clean); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := cliSidecarFileLocks.LoadOrStore(clean, mu)
+	return actual.(*sync.Mutex)
+}
+
+// WithPublicRuntimeSidecarLock 在进程内按账号目录互斥锁 + 跨进程 .nexus-public-runtimes.json.lock 文件锁下执行 fn，
+// 供 colab 与上层 app 统一串行访问 .nexus-public-runtimes.json 旁路映射文件（绝不嵌套在 sessions.json.lock 内）。
+func WithPublicRuntimeSidecarLock(home string, fn func() error) error {
+	clean := strings.TrimSpace(home)
+	if clean == "" {
+		return errors.New("账号目录为空，无法获取旁路映射文件锁")
+	}
+	clean = filepath.Clean(clean)
+	if fn == nil {
+		return nil
+	}
+	mu := cliSidecarMutex(clean)
+	mu.Lock()
+	defer mu.Unlock()
+
+	lockPath := filepath.Join(clean, ".nexus-public-runtimes.json.lock")
+	lf, err := openCLILockFile(lockPath)
+	if err != nil {
+		return fmt.Errorf("打开旁路映射锁文件失败: %w", err)
+	}
+	defer lf.Close()
+	acquired := false
+	for range 100 {
+		ok, lErr := tryCLIFileLock(lf)
+		if lErr != nil {
+			return fmt.Errorf("获取旁路映射文件锁失败: %w", lErr)
+		}
+		if ok {
+			acquired = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !acquired {
+		return errors.New("获取旁路映射文件锁超时")
+	}
+	return fn()
+}
+
 func acquireCLISessionsFileLock(home string) (func(), error) {
 	lockPath := filepath.Join(home, "sessions.json.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lf, err := openCLILockFile(lockPath)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +548,8 @@ func acquireCLISessionsFileLock(home string) (func(), error) {
 }
 
 // persistNativeSessionState 原子写入新胜出会话到 sessions.json 并追加 session_created 历史事件，
-// 持进程内互斥锁 + sessions.json.lock 跨进程文件锁，避免同号并发多区域同时胜出写盘竞争。
+// 持进程内互斥锁 + sessions.json.lock 跨进程文件锁，避免同号并发多区域同时胜出写盘竞争；
+// 若已有 sessions.json 读取失败或 JSON 损坏，严禁静默清空覆写。
 func (p *CLIProfile) persistNativeSessionState(entry cliSessionStateFileEntry) error {
 	mu := cliSessionsMutex(p.home)
 	mu.Lock()
@@ -456,9 +563,14 @@ func (p *CLIProfile) persistNativeSessionState(entry cliSessionStateFileEntry) e
 
 	sessionsPath := filepath.Join(p.home, "sessions.json")
 	doc := make(map[string]json.RawMessage)
-	if raw, rErr := os.ReadFile(sessionsPath); rErr == nil && len(bytes.TrimSpace(raw)) > 0 {
+	raw, rErr := os.ReadFile(sessionsPath)
+	if rErr != nil {
+		if !errors.Is(rErr, os.ErrNotExist) {
+			return fmt.Errorf("读取本地 sessions.json 失败，拒绝覆盖: %w", rErr)
+		}
+	} else if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
-			doc = make(map[string]json.RawMessage)
+			return errors.New("本地 sessions.json 格式损坏，拒绝清空覆写以免丢失活跃会话映射")
 		}
 	}
 	encodedEntry, err := json.Marshal(entry)
@@ -500,6 +612,7 @@ func (p *CLIProfile) removeNativeSessionState(name, endpoint string) {
 	defer unlock()
 
 	sessionsPath := filepath.Join(p.home, "sessions.json")
+	removedNames := make([]string, 0, 2)
 	raw, rErr := os.ReadFile(sessionsPath)
 	if rErr == nil && len(bytes.TrimSpace(raw)) > 0 {
 		var doc map[string]json.RawMessage
@@ -508,6 +621,7 @@ func (p *CLIProfile) removeNativeSessionState(name, endpoint string) {
 			if name != "" {
 				if _, ok := doc[name]; ok {
 					delete(doc, name)
+					removedNames = append(removedNames, name)
 					changed = true
 				}
 			}
@@ -518,6 +632,9 @@ func (p *CLIProfile) removeNativeSessionState(name, endpoint string) {
 					}
 					if json.Unmarshal(v, &item) == nil && strings.TrimSpace(item.Endpoint) == endpoint {
 						delete(doc, k)
+						if k != name {
+							removedNames = append(removedNames, k)
+						}
 						changed = true
 					}
 				}
@@ -531,12 +648,20 @@ func (p *CLIProfile) removeNativeSessionState(name, endpoint string) {
 		}
 	}
 
-	if name != "" && endpoint != "" {
-		_ = p.appendCLIHistoryLocked(name, cliHistoryEventRecord{
-			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-			EventType: "session_terminated",
-			Endpoint:  endpoint,
-		})
+	if endpoint != "" {
+		if name != "" && len(removedNames) == 0 {
+			removedNames = append(removedNames, name)
+		}
+		for _, histName := range removedNames {
+			if histName == "" {
+				continue
+			}
+			_ = p.appendCLIHistoryLocked(histName, cliHistoryEventRecord{
+				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+				EventType: "session_terminated",
+				Endpoint:  endpoint,
+			})
+		}
 	}
 }
 
@@ -569,104 +694,138 @@ func (p *CLIProfile) appendCLIHistoryLocked(name string, ev cliHistoryEventRecor
 // - sentPost=false 表示确凿未在云端创建任何实例（如 0 字节拨号失败、GET 失败或已明确业务拒绝），上层可零核对秒切备胎；
 // - sentPost=true 表示已提交分配字节且结果未明（同步断流/超时或异步清理未确认），进入既有核对闭环防双计费；
 // - 胜出后原子落盘 sessions.json 与 history/<name>.jsonl，与官方 colab ssh/stop 100% 兼容。
-// pruneExpiredPublicRuntimeSidecar 在账号持锁清理过期本地会话后，同步移除旁路映射中对应死端点键。
-// 严格防符号链接、0600 原子写入；未命中任何键时零磁盘副作用。
+// pruneExpiredPublicRuntimeSidecar 在旁路映射文件锁保护下同步移除旁路映射中对应死端点键。
+// 严格校验普通文件与大小上限、0600 原子写入（含 fsync）；未命中任何键时零磁盘副作用。
 func pruneExpiredPublicRuntimeSidecar(home string, endpoints map[string]bool) {
 	if strings.TrimSpace(home) == "" || len(endpoints) == 0 {
 		return
 	}
-	sidecar := filepath.Join(home, ".nexus-public-runtimes.json")
-	info, err := os.Lstat(sidecar)
-	if err != nil || !info.Mode().IsRegular() {
-		return
-	}
-	raw, err := os.ReadFile(sidecar)
-	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return
-	}
-	var doc map[string]string
-	if json.Unmarshal(raw, &doc) != nil || len(doc) == 0 {
-		return
-	}
-	changed := false
-	for ep := range endpoints {
-		if _, ok := doc[ep]; ok {
-			delete(doc, ep)
-			changed = true
+	_ = WithPublicRuntimeSidecarLock(home, func() error {
+		sidecar := filepath.Join(home, ".nexus-public-runtimes.json")
+		linfo, err := os.Lstat(sidecar)
+		if err != nil || !linfo.Mode().IsRegular() || linfo.Size() > (1<<20) {
+			return nil
 		}
-	}
-	if !changed {
-		return
-	}
-	if len(doc) == 0 {
-		_ = os.Remove(sidecar)
-		return
-	}
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return
-	}
-	_ = atomicWritePrivateFile(sidecar, out)
+		f, err := os.Open(sidecar)
+		if err != nil {
+			return nil
+		}
+		st, stErr := f.Stat()
+		if stErr != nil || !st.Mode().IsRegular() || st.Size() > (1<<20) {
+			_ = f.Close()
+			return nil
+		}
+		raw, err := os.ReadFile(sidecar)
+		_ = f.Close()
+		if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+			return nil
+		}
+		var doc map[string]string
+		if json.Unmarshal(raw, &doc) != nil || len(doc) == 0 {
+			return nil
+		}
+		changed := false
+		for ep := range endpoints {
+			if _, ok := doc[ep]; ok {
+				delete(doc, ep)
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		if len(doc) == 0 {
+			_ = os.Remove(sidecar)
+			syncParentDir(sidecar)
+			return nil
+		}
+		out, err := json.Marshal(doc)
+		if err != nil {
+			return err
+		}
+		return atomicWritePrivateFile(sidecar, out)
+	})
 }
 
 // pruneNativeExpiredLocalAliases 在进程内互斥锁 + sessions.json.lock 双锁保护下复读磁盘 sessions.json，
-// 仅删除 name 与 endpoint 均与先前持锁核验的过期死别名精确匹配的条目，并同步清理旁路运行时映射。
-func (p *CLIProfile) pruneNativeExpiredLocalAliases(expired map[string]string) {
+// 仅删除 name 与 endpoint 均与先前核验的过期死别名精确匹配的条目；
+// 释放 sessions 锁后再获取旁路映射锁清理死端点（杜绝嵌套锁顺序风险），返回实际落盘删掉的会话名集合。
+func (p *CLIProfile) pruneNativeExpiredLocalAliases(expired map[string]string) map[string]bool {
 	if p == nil || len(expired) == 0 {
-		return
+		return nil
 	}
-	mu := cliSessionsMutex(p.home)
-	mu.Lock()
-	defer mu.Unlock()
+	var (
+		prunedNames     map[string]bool
+		prunedEndpoints map[string]bool
+	)
+	func() {
+		mu := cliSessionsMutex(p.home)
+		mu.Lock()
+		defer mu.Unlock()
 
-	unlock, err := acquireCLISessionsFileLock(p.home)
-	if err != nil {
-		return
-	}
-	defer unlock()
+		unlock, err := acquireCLISessionsFileLock(p.home)
+		if err != nil {
+			return
+		}
+		defer unlock()
 
-	sessionsPath := filepath.Join(p.home, "sessions.json")
-	raw, rErr := os.ReadFile(sessionsPath)
-	if rErr != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return
+		sessionsPath := filepath.Join(p.home, "sessions.json")
+		raw, rErr := os.ReadFile(sessionsPath)
+		if rErr != nil || len(bytes.TrimSpace(raw)) == 0 {
+			return
+		}
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(raw, &doc) != nil || doc == nil {
+			return
+		}
+		candNames := make(map[string]bool, len(expired))
+		candEndpoints := make(map[string]bool, len(expired))
+		changed := false
+		for name, expectEP := range expired {
+			entryRaw, ok := doc[name]
+			if !ok {
+				continue
+			}
+			var item struct {
+				Endpoint string `json:"endpoint"`
+			}
+			if json.Unmarshal(entryRaw, &item) != nil {
+				continue
+			}
+			if strings.TrimSpace(item.Endpoint) != strings.TrimSpace(expectEP) {
+				// 磁盘条目已变更（如刚复用同名建出新实例），严禁误删。
+				continue
+			}
+			delete(doc, name)
+			candNames[name] = true
+			if ep := strings.TrimSpace(expectEP); ep != "" {
+				candEndpoints[ep] = true
+			}
+			changed = true
+		}
+		if !changed {
+			return
+		}
+		if out, mErr := json.MarshalIndent(doc, "", "  "); mErr == nil {
+			out = append(out, '\n')
+			if atomicWritePrivateFile(sessionsPath, out) == nil {
+				prunedNames = candNames
+				prunedEndpoints = candEndpoints
+			}
+		}
+	}()
+
+	if len(prunedEndpoints) > 0 {
+		pruneExpiredPublicRuntimeSidecar(p.home, prunedEndpoints)
 	}
-	var doc map[string]json.RawMessage
-	if json.Unmarshal(raw, &doc) != nil || doc == nil {
-		return
-	}
-	prunedEndpoints := make(map[string]bool, len(expired))
-	changed := false
-	for name, expectEP := range expired {
-		entryRaw, ok := doc[name]
-		if !ok {
-			continue
-		}
-		var item struct {
-			Endpoint string `json:"endpoint"`
-		}
-		if json.Unmarshal(entryRaw, &item) != nil {
-			continue
-		}
-		if strings.TrimSpace(item.Endpoint) != strings.TrimSpace(expectEP) {
-			// 磁盘条目已变更（如刚复用同名建出新实例），严禁误删。
-			continue
-		}
-		delete(doc, name)
-		if ep := strings.TrimSpace(expectEP); ep != "" {
-			prunedEndpoints[ep] = true
-		}
-		changed = true
-	}
-	if !changed {
-		return
-	}
-	if out, mErr := json.MarshalIndent(doc, "", "  "); mErr == nil {
-		out = append(out, '\n')
-		if atomicWritePrivateFile(sessionsPath, out) == nil {
-			pruneExpiredPublicRuntimeSidecar(p.home, prunedEndpoints)
-		}
-	}
+	return prunedNames
 }
+
+// endpointKnownFunc 动态判断候选端点是否属于先验已有或已被本批兄弟路认领的端点。
+type endpointKnownFunc func(endpoint string) bool
+
+// sessionBeforePersistFunc 在将新胜出端点持久化写入 sessions.json 之前执行冲突校验。
+type sessionBeforePersistFunc func(endpoint string) error
 
 func normalizeRuntimeProxyURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -678,16 +837,20 @@ func normalizeRuntimeProxyURL(raw string) string {
 
 // resolveTunnelEndpointForPublicRuntime 在谷歌公开异步接口未返回 connectionInfo.endpoint
 // （导致 Endpoint 暂为 runtimeID）时，反查 /tun/m/assignments 解析真实隧道端点（如 gpu-g4-s-...）。
-// 优先按代理地址或令牌精确匹配；其次在排除先验与已认领端点后仅当同型号新增唯一时认领；
-// 未命中则保留原回退值，绝不误删刚刚抢到的运行中实例。
+// 1）优先按代理地址或令牌精确匹配（同时排除先验/已认领端点）；
+// 2）仅当调用方显式提供完整先验/已认领查询回调且 allowUniqueNew=true 时，才允许同型号唯一新增兜底；
+//
+//	无先验集合（如 CheckPublicOperation）时严禁启用 len(uniqueNew)==1 弱启发式，杜绝将老卡误认领为新卡；
+//
+// 3）未命中则保留原回退值，绝不误删刚刚抢到的运行中实例。
 func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 	ctx context.Context,
 	dialFn DialContextFunc,
 	token string,
 	runtimeID string,
 	item ListedAssignment,
-	priorEndpoints map[string]bool,
-	claimedEndpoints map[string]string,
+	allowUniqueNew bool,
+	isKnown endpointKnownFunc,
 ) (string, RuntimeProxyInfo) {
 	if p == nil || item.Endpoint != runtimeID || strings.TrimSpace(runtimeID) == "" {
 		return item.Endpoint, item.RuntimeProxyInfo
@@ -696,7 +859,10 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 	wantTok := strings.TrimSpace(item.RuntimeProxyInfo.Token)
 	activeDial := dialFn
 	lifeCtx := cliLifetime(ctx)
-	waits := []time.Duration{0, 350 * time.Millisecond, 700 * time.Millisecond, 1100 * time.Millisecond}
+	waits := cliAsyncEndpointResolveWaits
+	if len(waits) == 0 {
+		waits = []time.Duration{0}
+	}
 
 	queryOnce := func(dial DialContextFunc, tok string) ([]ListedAssignment, string, error) {
 		qCtx, cancel := context.WithTimeout(lifeCtx, 10*time.Second)
@@ -753,6 +919,9 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 			if ep == "" || ep == runtimeID || !cliEndpointValue.MatchString(ep) {
 				continue
 			}
+			if isKnown != nil && isKnown(ep) {
+				continue
+			}
 			if item.Accelerator != "" && a.Accelerator != "" && !strings.EqualFold(a.Accelerator, item.Accelerator) {
 				continue
 			}
@@ -764,14 +933,14 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 				exactMatch = &cp
 				break
 			}
-			if !priorEndpoints[ep] && claimedEndpoints[ep] == "" {
+			if allowUniqueNew && isKnown != nil {
 				cp := a
 				cp.Endpoint = ep
 				uniqueNew = append(uniqueNew, cp)
 			}
 		}
 		chosen := exactMatch
-		if chosen == nil && len(uniqueNew) == 1 {
+		if chosen == nil && allowUniqueNew && isKnown != nil && len(uniqueNew) == 1 {
 			chosen = &uniqueNew[0]
 		}
 		if chosen != nil {
@@ -809,8 +978,8 @@ func (p *CLIProfile) nativeAssignSessionWithBatch(
 	highMem bool,
 	dialFn DialContextFunc,
 	receipt *AllocationReceipt,
-	priorEndpoints map[string]bool,
-	claimedEndpoints map[string]string,
+	isKnown endpointKnownFunc,
+	beforePersist sessionBeforePersistFunc,
 ) (*CLIListedSession, bool, error) {
 	reqTimeout := time.Duration(cliRequestTimeoutSeconds()) * time.Second
 	if reqTimeout <= 0 {
@@ -824,9 +993,12 @@ func (p *CLIProfile) nativeAssignSessionWithBatch(
 
 	if quotaProject := p.QuotaProject(); quotaProject != "" && !CLIAsyncAllocDisabled() {
 		if lease, ok := defaultCLIAsyncQuotaLimiter.tryAcquireAsyncSlot(p.home, cliAsyncQuotaNow()); ok {
-			sess, sentPost, fallback, asyncErr := p.nativeAssignSessionAsync(
-				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease, priorEndpoints, claimedEndpoints,
+			sess, sentPost, fallback, nextTok, asyncErr := p.nativeAssignSessionAsync(
+				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease, isKnown, beforePersist,
 			)
+			if nextTok != "" {
+				token = nextTok
+			}
 			if !fallback {
 				return sess, sentPost, asyncErr
 			}
@@ -841,7 +1013,7 @@ func (p *CLIProfile) nativeAssignSessionWithBatch(
 		}
 	}
 
-	return p.nativeAssignSessionSync(ctx, name, accelerator, highMem, dialFn, receipt, token, reqTimeout)
+	return p.nativeAssignSessionSync(ctx, name, accelerator, highMem, dialFn, receipt, token, reqTimeout, beforePersist)
 }
 
 func (p *CLIProfile) nativeAssignSessionSync(
@@ -853,6 +1025,7 @@ func (p *CLIProfile) nativeAssignSessionSync(
 	receipt *AllocationReceipt,
 	token string,
 	reqTimeout time.Duration,
+	beforePersist sessionBeforePersistFunc,
 ) (*CLIListedSession, bool, error) {
 	if receipt != nil {
 		receipt.AllocChannel = AllocChannelSyncTunnel
@@ -931,7 +1104,7 @@ func (p *CLIProfile) nativeAssignSessionSync(
 		return nil, false, fmt.Errorf("%w：解析谷歌分配预检响应失败: %w", ErrInvalidAllocationReply, err)
 	}
 	if ep := strings.TrimSpace(step1.Endpoint); ep != "" && strings.TrimSpace(step1.RuntimeProxyInfo.URL) != "" {
-		return p.finalizeNativeAssignedSession(name, ep, accel, step1.Accelerator, variant, machineShape, step1.RuntimeProxyInfo, AllocChannelSyncTunnel, "")
+		return p.finalizeNativeAssignedSession(name, ep, accel, step1.Accelerator, variant, machineShape, step1.RuntimeProxyInfo, AllocChannelSyncTunnel, "", beforePersist)
 	}
 	xsrfToken := strings.TrimSpace(step1.Token)
 	if xsrfToken == "" {
@@ -991,13 +1164,13 @@ func (p *CLIProfile) nativeAssignSessionSync(
 	if ep == "" {
 		return nil, true, errors.New("谷歌分配提交响应缺少有效 endpoint")
 	}
-	return p.finalizeNativeAssignedSession(name, ep, accel, step2.Accelerator, variant, machineShape, step2.RuntimeProxyInfo, AllocChannelSyncTunnel, "")
+	return p.finalizeNativeAssignedSession(name, ep, accel, step2.Accelerator, variant, machineShape, step2.RuntimeProxyInfo, AllocChannelSyncTunnel, "", beforePersist)
 }
 
 // nativeAssignSessionAsync 经由谷歌公开异步接口（POST /v1beta/runtimes + GET /v1/operations/... 长轮询）申请运行时：
 // 1）复用官方命令行访问令牌与 X-Goog-User-Project 请求头，经由 dialFn 多区域代理直拨；
 // 2）跳过多余 GET /v1beta/runtimespecs 预检以节省往返，异步等待预算不少于 95 秒，跨过旧同步 30 秒 503 截断线；
-// 3）POST 返回结构化 403/404（非地区/账单限制）时立即失效配额项目缓存并返回 fallback=true，当场无缝回退旧同步接口；
+// 3）POST 返回明确项目级结构化 403/404 时立即失效配额项目缓存并返回 fallback=true，当场无缝回退旧同步接口；
 // 4）POST 受理进入后台操作后若发生取消或中断，强制等待操作落定并在成功时 DELETE + GET 404 核验防双计费。
 func (p *CLIProfile) nativeAssignSessionAsync(
 	ctx context.Context,
@@ -1010,12 +1183,12 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	token string,
 	reqTimeout time.Duration,
 	lease *cliAsyncSlotLease,
-	priorEndpoints map[string]bool,
-	claimedEndpoints map[string]string,
-) (session *CLIListedSession, sentPost bool, fallback bool, err error) {
+	isKnown endpointKnownFunc,
+	beforePersist sessionBeforePersistFunc,
+) (session *CLIListedSession, sentPost bool, fallback bool, outToken string, err error) {
 	defer lease.release()
 	if err := ctx.Err(); err != nil {
-		return nil, false, false, err
+		return nil, false, false, token, err
 	}
 	if receipt != nil {
 		receipt.AllocChannel = AllocChannelAsyncV1Beta
@@ -1033,9 +1206,9 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	hc, cleanup, err := p.buildNativeHTTPClient(dialFn, clientTimeout)
 	if err != nil {
 		if dialFn != nil {
-			return nil, false, false, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
+			return nil, false, false, token, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
 		}
-		return nil, false, false, err
+		return nil, false, false, token, err
 	}
 	defer cleanup()
 
@@ -1047,7 +1220,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		Timeout:      postTimeout,
 	})
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, token, err
 	}
 
 	accel := ToAccelerator(accelerator)
@@ -1107,30 +1280,31 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	}
 
 	if err := receipt.record(runtimeID, ""); err != nil {
-		return nil, false, false, err
+		return nil, false, false, token, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, false, err
+		return nil, false, false, token, err
 	}
 
 	op, postWireSent, postSentAt, postErr := sendCreate(token)
 	if postErr != nil && isNativeHTTP401(postErr) {
+		// 401 重试前必须先复位回执状态，防止首次 401 的 HTTPStatus/HTTPComplete 污染二次重试或降级路径。
+		if receipt != nil {
+			receipt.Started = false
+			receipt.HTTPStatus = 0
+			receipt.HTTPComplete = false
+		}
 		refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true)
 		if rErr != nil {
-			if receipt != nil {
-				receipt.Started = false
-				receipt.HTTPStatus = 0
-				receipt.HTTPComplete = false
-			}
-			return nil, false, false, rErr
+			return nil, false, false, token, rErr
 		}
 		token = refreshed
 		runtimeID = "nexus-" + uuid.NewString()
 		if err := receipt.record(runtimeID, ""); err != nil {
-			return nil, false, false, err
+			return nil, false, false, token, err
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, false, false, err
+			return nil, false, false, token, err
 		}
 		op, postWireSent, postSentAt, postErr = sendCreate(token)
 	}
@@ -1142,9 +1316,9 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 				receipt.Started = false
 			}
 			if errors.Is(postErr, context.DeadlineExceeded) && ctx.Err() == nil && dialFn != nil {
-				return nil, false, false, fmt.Errorf("%w：异步接口建立代理连接超时", ErrCLIProxyFailed)
+				return nil, false, false, token, fmt.Errorf("%w：异步接口建立代理连接超时", ErrCLIProxyFailed)
 			}
-			return nil, false, false, classifyNativeTransportErr(ctx, dialFn, postErr)
+			return nil, false, false, token, classifyNativeTransportErr(ctx, dialFn, postErr)
 		}
 
 		var apiErr *APIError
@@ -1152,8 +1326,8 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			// 情况 B：异步 POST 返回 HTTP 429 或谷歌速率限流错误（非 412 活跃实例满）：
 			// 仅让该号异步通道独立退避 65 秒并当场无缝降级走同步通道，绝不锁整号冷却 90 秒。
 			if isPublicAsyncRateLimitAPIError(apiErr) {
-				fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease)
-				return nil, false, fb, recErr
+				fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease, postSentAt)
+				return nil, false, fb, token, recErr
 			}
 			// 情况 D：配额项目级 403（含 SERVICE_DISABLED/CONSUMER_INVALID/BILLING_DISABLED）或 404（项目被删）：
 			// 立即失效配额项目缓存、清空异步线索并无缝降级回退旧同步接口，绝不白白失败本轮抢卡。
@@ -1169,15 +1343,15 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 					receipt.AllocChannel = ""
 				}
 				if err := receipt.record("", ""); err != nil {
-					return nil, false, false, err
+					return nil, false, false, token, err
 				}
-				return nil, false, true, nil
+				return nil, false, true, token, nil
 			}
 			// 情况 C（明确业务拒绝 400/401/412、结构化 503 无库存、地区受限、账号级账单风控）：推进 62 秒冷却，云端确凿未建实例。
 			if (apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
 				(apiErr.publicUnavailable && errors.Is(postErr, ErrNoCapacity)) {
 				lease.markConsumed(postSentAt)
-				return nil, false, false, postErr
+				return nil, false, false, token, postErr
 			}
 		}
 
@@ -1186,9 +1360,9 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		abandonCause := classifyNativeTransportErr(ctx, dialFn, postErr)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, abandonCause)
 		if cleaned {
-			return nil, false, false, wrapCleanedAsyncError(ctx, abandonCause)
+			return nil, false, false, token, wrapCleanedAsyncError(ctx, abandonCause)
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 
 	// 已收到 200 OK 操作封套：先检查是否同步返回明确错误或无效封套。
@@ -1196,18 +1370,18 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		if op.hasValidError() {
 			opErr := op.operationError()
 			if isPublicAsyncRateLimitOpError(opErr) {
-				fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease)
-				return nil, false, fb, recErr
+				fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease, postSentAt)
+				return nil, false, fb, token, recErr
 			}
 			lease.markConsumed(postSentAt)
-			return nil, false, false, opErr
+			return nil, false, false, token, opErr
 		}
 		lease.markConsumed(postSentAt)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, ErrInvalidAllocationReply)
 		if cleaned {
-			return nil, false, false, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
+			return nil, false, false, token, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 	// 情况 C：POST 已受理，立刻以发出时刻 postSentAt + 62s 推进冷却窗口，后续长轮询期间保持 inFlight 独占。
 	lease.markConsumed(postSentAt)
@@ -1215,9 +1389,9 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		invalidErr := errors.New("Colab 异步创建返回无效的后台操作标识")
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, invalidErr)
 		if cleaned {
-			return nil, false, false, wrapCleanedAsyncError(ctx, invalidErr)
+			return nil, false, false, token, wrapCleanedAsyncError(ctx, invalidErr)
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 	// 非明确失败的回执且携带后台操作名时必须落盘 (runtimeID, op.Name)，确保进程停机或复核时 reviewCLI 可追踪操作态防双扣。
 	if op.Name != "" && receipt.canReview() {
@@ -1225,24 +1399,24 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			invalidErr := errors.New("Colab 异步创建返回无效的后台操作标识")
 			cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, invalidErr)
 			if cleaned {
-				return nil, false, false, wrapCleanedAsyncError(ctx, invalidErr)
+				return nil, false, false, token, wrapCleanedAsyncError(ctx, invalidErr)
 			}
-			return nil, true, false, cleanupErr
+			return nil, true, false, token, cleanupErr
 		}
 		if err := receipt.record(runtimeID, op.Name); err != nil {
 			cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, err)
 			if cleaned {
-				return nil, false, false, wrapCleanedAsyncError(ctx, err)
+				return nil, false, false, token, wrapCleanedAsyncError(ctx, err)
 			}
-			return nil, true, false, cleanupErr
+			return nil, true, false, token, cleanupErr
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, err)
 		if cleaned {
-			return nil, false, false, errCLIVerifiedCancel
+			return nil, false, false, token, errCLIVerifiedCancel
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 
 	// 第 2 步：异步长轮询 GET /v1/operations/...（等待预算至少 95s，单次轮询超时 15s，间隔 1s）。
@@ -1267,34 +1441,34 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		}
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, cause)
 		if cleaned {
-			return nil, false, false, wrapCleanedAsyncError(ctx, cause)
+			return nil, false, false, token, wrapCleanedAsyncError(ctx, cause)
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 
 	if op.Error != nil {
 		if !op.hasValidError() {
 			cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, ErrInvalidAllocationReply)
 			if cleaned {
-				return nil, false, false, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
+				return nil, false, false, token, wrapCleanedAsyncError(ctx, ErrInvalidAllocationReply)
 			}
-			return nil, true, false, cleanupErr
+			return nil, true, false, token, cleanupErr
 		}
 		opErr := op.operationError()
 		if isPublicAsyncRateLimitOpError(opErr) {
-			fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease)
-			return nil, false, fb, recErr
+			fb, recErr := fallbackSyncOnAsyncRateLimit(receipt, lease, postSentAt)
+			return nil, false, fb, token, recErr
 		}
-		return nil, false, false, opErr
+		return nil, false, false, token, opErr
 	}
 
 	// 若操作落定瞬间外层任务恰好被首胜取消或停止，立即执行 DELETE + GET 404 防双开。
 	if err := ctx.Err(); err != nil {
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, err)
 		if cleaned {
-			return nil, false, false, errCLIVerifiedCancel
+			return nil, false, false, token, errCLIVerifiedCancel
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 
 	// 第 3 步：GET /v1beta/runtimes/{runtimeId} 获取连接信息与真实隧道端点并校验落盘。
@@ -1304,20 +1478,40 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		defer cancelGet()
 		return pubClient.publicRequest(getCtx, http.MethodGet, "/v1beta/runtimes/"+runtimeID, nil, tok, nil, &runtime)
 	}
-	getErr := getRuntime(token)
-	if getErr != nil && isNativeHTTP401(getErr) {
-		if refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true); rErr == nil {
-			token = refreshed
-			getErr = getRuntime(token)
+	var getErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			wait := time.Duration(attempt) * 250 * time.Millisecond
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				getErr = ctx.Err()
+				break
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		getErr = getRuntime(token)
+		if getErr != nil && isNativeHTTP401(getErr) && ctx.Err() == nil {
+			if refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true); rErr == nil {
+				token = refreshed
+				getErr = getRuntime(token)
+			}
+		}
+		if getErr == nil || !isTransientPublicPollErr(getErr) || ctx.Err() != nil {
+			break
 		}
 	}
 	if getErr != nil {
 		cause := classifyNativeTransportErr(ctx, dialFn, getErr)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, cause)
 		if cleaned {
-			return nil, false, false, wrapCleanedAsyncError(ctx, cause)
+			return nil, false, false, token, wrapCleanedAsyncError(ctx, cause)
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 
 	assignment, assignErr := runtime.assignmentWithRuntimeID()
@@ -1334,13 +1528,13 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		badErr := errors.New("Colab 异步新运行时的标识、加速器或连接信息无效")
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, badErr)
 		if cleaned {
-			return nil, false, false, wrapCleanedAsyncError(ctx, badErr)
+			return nil, false, false, token, wrapCleanedAsyncError(ctx, badErr)
 		}
-		return nil, true, false, cleanupErr
+		return nil, true, false, token, cleanupErr
 	}
 
 	if ep == runtimeID {
-		ep, assignment.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, dialFn, token, runtimeID, assignment, priorEndpoints, claimedEndpoints)
+		ep, assignment.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, dialFn, token, runtimeID, assignment, isKnown != nil, isKnown)
 		assignment.Endpoint = ep
 	}
 	if receipt != nil {
@@ -1349,26 +1543,48 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	}
 	sess, sent, finErr := p.finalizeNativeAssignedSession(
 		name, ep, accel, assignment.Accelerator, sessionVariant, machineShape, assignment.RuntimeProxyInfo,
-		AllocChannelAsyncV1Beta, runtimeID,
+		AllocChannelAsyncV1Beta, runtimeID, beforePersist,
 	)
-	return sess, sent, false, finErr
+	return sess, sent, false, token, finErr
+}
+
+func isTransientPublicPollErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusBadGateway ||
+			apiErr.StatusCode == http.StatusGatewayTimeout ||
+			(apiErr.StatusCode == http.StatusServiceUnavailable && !apiErr.publicUnavailable)
+	}
+	return false
 }
 
 func wrapCleanedAsyncError(ctx context.Context, cause error) error {
-	if errors.Is(cause, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+	if cause == nil {
 		return errCLIVerifiedCancel
 	}
-	if cause == nil {
+	if errors.Is(cause, context.Canceled) {
 		return errCLIVerifiedCancel
 	}
 	if isVerifiedNoExtraError(cause) {
 		return cause
 	}
+	// 外层上下文已取消但失败根因为具体可行动错误（如代理故障、鉴权或超时）时保留根因，避免吞错。
+	if errors.Is(ctx.Err(), context.Canceled) &&
+		!errors.Is(cause, ErrCLIProxyFailed) &&
+		!errors.Is(cause, ErrAuth) &&
+		!errors.Is(cause, ErrBillingRestricted) &&
+		!errors.Is(cause, ErrGeoRestricted) &&
+		!errors.Is(cause, ErrCLITimeoutNoAllocation) {
+		return errCLIVerifiedCancel
+	}
 	return &cliVerifiedCleanupError{cause: cause}
 }
 
 // waitNativePublicOperation 按固定节拍轮询后台操作直至完成，每次请求独立限时（默认 15 秒），
-// 长轮询跨过令牌过期边界遇 HTTP 401 时自动刷新令牌续轮询。
+// 长轮询跨过令牌过期边界遇 HTTP 401 时自动刷新令牌续轮询，遇 502/504 等瞬时网关抖动执行有界短退避重试。
 func (p *CLIProfile) waitNativePublicOperation(
 	ctx context.Context,
 	pubClient *Client,
@@ -1387,6 +1603,7 @@ func (p *CLIProfile) waitNativePublicOperation(
 		stepTimeout = 15 * time.Second
 	}
 	path := "/v1/" + op.Name
+	transientRetries := 0
 	for !op.Done {
 		if err := ctx.Err(); err != nil {
 			return op, token, err
@@ -1406,8 +1623,21 @@ func (p *CLIProfile) waitNativePublicOperation(
 			stepCancel2()
 		}
 		if err != nil {
+			if isTransientPublicPollErr(err) && transientRetries < 2 && ctx.Err() == nil {
+				transientRetries++
+				retryWait := time.Duration(transientRetries) * 250 * time.Millisecond
+				t := time.NewTimer(retryWait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return op, token, ctx.Err()
+				case <-t.C:
+				}
+				continue
+			}
 			return op, token, err
 		}
+		transientRetries = 0
 		if next.Name != op.Name {
 			return op, token, errors.New("Colab 后台操作标识不匹配")
 		}
@@ -1532,12 +1762,18 @@ func (p *CLIProfile) abandonNativePublicCreate(
 			token = refreshed
 			dErr = activeClient.publicDelete(removeCtx, token, runtimeID)
 		}
+		if dErr != nil {
+			var apiErr *APIError
+			if errors.As(dErr, &apiErr) && apiErr.publicNotFound {
+				return nil
+			}
+		}
 		return dErr
 	}
 
 	removeCtx, stop := context.WithTimeout(lifeCtx, delTimeout)
-	defer stop()
 	delErr := tryDelete(removeCtx)
+	stop()
 	if delErr != nil && shouldFallbackAbandonToDefaultRoute(delErr) && switchToDefaultRoute() {
 		fbRemoveCtx, fbStop := context.WithTimeout(lifeCtx, delTimeout)
 		delErr = tryDelete(fbRemoveCtx)
@@ -1557,7 +1793,9 @@ func (p *CLIProfile) abandonNativePublicCreate(
 			}
 			return rem, gErr
 		}
-		remaining, getErr := tryConfirmAbsent(removeCtx)
+		verifyCtx, verifyStop := context.WithTimeout(lifeCtx, delTimeout)
+		remaining, getErr := tryConfirmAbsent(verifyCtx)
+		verifyStop()
 		if getErr != nil && shouldFallbackAbandonToDefaultRoute(getErr) && switchToDefaultRoute() {
 			fbCheckCtx, fbStop := context.WithTimeout(lifeCtx, delTimeout)
 			remaining, getErr = tryConfirmAbsent(fbCheckCtx)
@@ -1581,7 +1819,13 @@ func (p *CLIProfile) finalizeNativeAssignedSession(
 	proxyInfo RuntimeProxyInfo,
 	allocChannel string,
 	publicRuntimeID string,
+	beforePersist sessionBeforePersistFunc,
 ) (*CLIListedSession, bool, error) {
+	if beforePersist != nil {
+		if err := beforePersist(endpoint); err != nil {
+			return nil, true, err
+		}
+	}
 	gotAccel := strings.TrimSpace(returnedAccel)
 	if gotAccel == "" {
 		gotAccel = requestedAccel
@@ -1614,7 +1858,8 @@ func (p *CLIProfile) finalizeNativeAssignedSession(
 	}, true, nil
 }
 
-// nativeStopEndpoint 原生经 HTTP/2 调用 /tun/m/unassign/{endpoint} 停卡，并同步清理本地 sessions.json 与追加历史记录。
+// nativeStopEndpoint 原生经 HTTP/2 调用 /tun/m/unassign/{endpoint} 停卡；
+// 本地 sessions.json 清理推迟至后续 verifyStoppedOnRouteLocked 双查确认离线后再执行，防未停先删别名导致无名孤儿卡。
 func (p *CLIProfile) nativeStopEndpoint(ctx context.Context, name, endpoint string, dialFn DialContextFunc) error {
 	client, cleanup, err := p.nativeColabClient(dialFn, 30*time.Second)
 	if err != nil {
@@ -1636,11 +1881,10 @@ func (p *CLIProfile) nativeStopEndpoint(ctx context.Context, name, endpoint stri
 	}
 	if err != nil {
 		var apiErr *APIError
-		// 404 表示云端已释放不存在，继续移除本地别名并交由后续两次强确认核验。
-		if !(errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound) {
+		// 仅结构化 404（非代理/网关非结构化 HTML 404）视作云端已释放不存在，交由后续两次强确认核验。
+		if !(errors.As(err, &apiErr) && (apiErr.publicNotFound || (apiErr.StatusCode == http.StatusNotFound && !apiErr.unstructuredBody))) {
 			return classifyNativeTransportErr(ctx, dialFn, err)
 		}
 	}
-	p.removeNativeSessionState(name, endpoint)
 	return nil
 }

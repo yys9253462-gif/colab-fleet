@@ -11,13 +11,15 @@ ALTER TABLE training_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE training_jobs ADD COLUMN owner_heartbeat_at TEXT NOT NULL DEFAULT '';
 
 -- +goose Down
+-- 防静默截断守卫：存在超过 32 位有符号整型范围（>2 GiB）的权重归档时显式报错中止并回滚事务，绝不静默钳位损坏归档校验。
+CREATE TABLE _m0029_down_int32_guard (
+    lora_bytes_check INTEGER NOT NULL CHECK (lora_bytes_check BETWEEN -2147483648 AND 2147483647)
+);
+INSERT INTO _m0029_down_int32_guard (lora_bytes_check) SELECT lora_bytes FROM training_jobs;
+DROP TABLE _m0029_down_int32_guard;
 ALTER TABLE training_jobs DROP COLUMN owner_heartbeat_at;
 ALTER TABLE training_jobs DROP COLUMN owner_id;
 ALTER TABLE training_jobs ADD COLUMN lora_bytes_int INTEGER NOT NULL DEFAULT 0;
-UPDATE training_jobs SET lora_bytes_int = CASE
-    WHEN lora_bytes > 2147483647 THEN 2147483647
-    WHEN lora_bytes < -2147483648 THEN -2147483648
-    ELSE lora_bytes
-END;
+UPDATE training_jobs SET lora_bytes_int = lora_bytes;
 ALTER TABLE training_jobs DROP COLUMN lora_bytes;
 ALTER TABLE training_jobs RENAME COLUMN lora_bytes_int TO lora_bytes;

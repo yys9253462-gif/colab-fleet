@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,19 +47,19 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	if r == nil {
 		return
 	}
-	payload, err := readJSONMap(w, r)
+	payload, err := readJSONMapUseNumber(w, r)
 	if err != nil {
 		writeJSONBodyReadError(w, "anthropic", err)
 		return
 	}
-	modelName, _, modelErrMsg := validateRequestModelName(payload["model"])
+	modelName, modelErrCode, modelErrMsg := validateRequestModelName(payload["model"])
 	if modelErrMsg != "" {
-		writeAnthropicError(w, http.StatusBadRequest, modelErrMsg)
+		writeAnthropicErrorWithCode(w, http.StatusBadRequest, modelErrMsg, modelErrCode)
 		return
 	}
 	rawMsgs, okMsgs := payload["messages"].([]any)
 	if !okMsgs || len(rawMsgs) == 0 {
-		writeAnthropicError(w, http.StatusBadRequest, "缺少必填字段 messages 或消息列表为空")
+		writeAnthropicErrorWithCode(w, http.StatusBadRequest, "缺少必填字段 messages 或消息列表为空", "missing_messages")
 		return
 	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "anthropic", started) {
@@ -87,6 +89,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	mode := string(s.RuntimeMode(r.Context()))
 	cfg, _ := s.GetConfig(r.Context())
 	affinityKey := extractChatAffinityKey(r.Header, payload)
 	if affinityKey == "" {
@@ -98,17 +101,17 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if rErr != nil {
-		code, _, _ := classifyRouteError(rErr)
-		writeAnthropicError(w, code, rErr.Error())
+		code, _, errCode := classifyRouteError(rErr)
+		writeAnthropicErrorWithCode(w, code, rErr.Error(), errCode)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "anthropic", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code,
+			RoutingStrategy: strategy, StatusCode: code, Mode: mode,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
 		return
 	}
 
-	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
+	if mode == string(core.ModeSimulation) {
 		text := fmt.Sprintf("【星穹 Anthropic 演练回显】模型 %s 已由节点 %s 完成回答。", modelName, targets[0].NodeID)
 		thinking := "正在基于 Anthropic 消息协议分析上下文。"
 		s.writeAnthropicUnary(w, r, key, targets[0], strategy, modelName, thinking, text, nil, "end_turn", 12, estimateTokens(text), isStream, started, nativeTimings{})
@@ -132,29 +135,63 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "chat")
 	streamHeaderTimeout := s.effectiveStreamHeaderTimeout(cfg.TimeoutSeconds)
 	streamIdleTimeout := s.effectiveStreamIdleTimeout(cfg.TimeoutSeconds)
+	failoverBase := timeout
+	if isStream {
+		failoverBase = streamHeaderTimeout
+	}
+	failoverDeadline := started.Add(computeFailoverBudget(failoverBase, maxAttempts))
 
 	var lastErr error
 	var lastNodeID string
+	attempted := 0
+	skippedByCircuit := 0
 	for i := 0; i < maxAttempts; i++ {
+		if i > 0 && time.Until(failoverDeadline) <= 0 {
+			break
+		}
 		target := targets[i]
+		attemptTimeout := timeout
+		attemptHeaderTimeout := streamHeaderTimeout
+		if maxAttempts > 1 {
+			if rem := time.Until(failoverDeadline); rem > 0 {
+				if rem < attemptTimeout {
+					attemptTimeout = rem
+				}
+				if rem < attemptHeaderTimeout {
+					attemptHeaderTimeout = rem
+				}
+			}
+		}
+		probeTTL := attemptTimeout
+		if isStream {
+			probeTTL = max(attemptHeaderTimeout, streamIdleTimeout)
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, probeTTL)
+		if !cbOK {
+			skippedByCircuit++
+			continue
+		}
+		attempted++
 		lastNodeID = target.NodeID
 		if isStream {
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
-				defer release()
-				sh, err := s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, oaiPayload, translated, streamHeaderTimeout, streamIdleTimeout, started)
+				var releaseOnce sync.Once
+				releaseInFlight := func() { releaseOnce.Do(release) }
+				defer releaseInFlight()
+				sh, err := s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, oaiPayload, translated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
 				if err != nil && !sh && translated.hasToolResultImages {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
 						if fbPayload := getFallbackPayload(); fbPayload != nil {
-							sh, err = s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, streamHeaderTimeout, streamIdleTimeout, started)
+							sh, err = s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
 						}
 					}
 				}
 				return sh, err
 			}()
 			if sErr == nil {
-				s.RecordNodeSuccess(target.NodeID)
+				s.recordNodeSuccessWithToken(cbTok)
 				return
 			}
 			lastErr = sErr
@@ -162,7 +199,9 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				// 响应头已发出，绝不重发响应；但上游流中 502 断流/坏帧或 504 空闲超时需计入熔断计数，防坏节点成为流式黑洞。
 				var upErr *UpstreamStatusError
 				if errors.As(sErr, &upErr) && upErr.ShouldTripCircuit {
-					s.RecordNodeFailure(r.Context(), target.NodeID, upErr.Message)
+					s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+				} else {
+					s.releaseCircuitProbe(cbTok)
 				}
 				return
 			}
@@ -172,21 +211,21 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			oaiResp, callErr := func() (map[string]any, error) {
 				release := s.beginNodeInFlight(target.NodeID)
 				defer release()
-				resp, err := s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+				resp, err := s.callOpenAIForAnthropic(r.Context(), target, activePayload, attemptTimeout)
 				if err != nil && translated.hasToolResultImages {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
 						if fbPayload := getFallbackPayload(); fbPayload != nil {
 							activePayload = fbPayload
 							activeMeta = *fallbackTranslated
-							resp, err = s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+							resp, err = s.callOpenAIForAnthropic(r.Context(), target, activePayload, attemptTimeout)
 						}
 					}
 				}
 				return resp, err
 			}()
 			if callErr == nil {
-				s.RecordNodeSuccess(target.NodeID)
+				s.recordNodeSuccessWithToken(cbTok)
 				thinking, text, toolUses, stopReason := extractOpenAIAssistantPartsWithMeta(oaiResp, activeMeta)
 				pTok, cTok := unaryChatUsage(activePayload, oaiResp)
 				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
@@ -196,21 +235,34 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: mode,
 		}) {
+			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			s.releaseCircuitProbe(cbTok)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: mode,
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeAnthropicErrorWithCode(w, upErr.StatusCode, upErr.Message, upErr.ErrorCode)
 			return
 		}
-		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
+		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if attempted == 0 && skippedByCircuit > 0 {
+		code, _, errCode := classifyRouteError(ErrNoHealthyNodes)
+		writeAnthropicErrorWithCode(w, code, ErrNoHealthyNodes.Error(), errCode)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "anthropic", Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: code, Mode: mode,
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
+		})
+		return
 	}
 
 	errMsg := "Anthropic 转译上游全部候选节点不可用"
@@ -219,10 +271,10 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
-	writeAnthropicError(w, http.StatusBadGateway, errMsg)
+	writeAnthropicErrorWithCode(w, http.StatusBadGateway, errMsg, "upstream_unavailable")
 }
 
 func writeAnthropicError(w http.ResponseWriter, statusCode int, message string) {
@@ -251,12 +303,16 @@ func anthropicErrorType(statusCode int) string {
 func writeAnthropicErrorWithCode(w http.ResponseWriter, statusCode int, message, code string) {
 	errObj := map[string]string{
 		"type":    anthropicErrorType(statusCode),
-		"message": RedactSecretText(message),
+		"message": redactSecretTextWithLimit(message, 600),
 	}
 	if strings.TrimSpace(code) != "" {
 		errObj["code"] = strings.TrimSpace(code)
 	}
-	writeJSON(w, statusCode, map[string]any{"type": "error", "error": errObj})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{"type": "error", "error": errObj})
 }
 
 // translateAnthropicToOpenAI 将克劳德协议请求体（含 system、tools、tool_choice、tool_use、tool_result、thinking）转为开放接口对话协议。
@@ -484,27 +540,42 @@ func builtinAnthropicToolSpec(toolType string) (defaultName string, defaultSchem
 }
 
 func normalizeAnthropicToolParametersSchema(raw any) map[string]any {
+	norm, _ := normalizeAnthropicToolParametersSchemaWithZeroFlag(raw)
+	return norm
+}
+
+// normalizeAnthropicToolParametersSchemaWithZeroFlag 归一化 Anthropic 工具输入模式并返回是否为严格零参工具：
+// 1）顶层含 $ref / anyOf / oneOf / allOf 时与 OpenAI 路径对齐，绝不强行写入 type:"object" 或 properties:{} 破坏组合模式；
+// 2）在补默认空 properties 之前基于原始声明判定零参，防止将自由对象 {"type":"object"} 误归类为零参工具。
+func normalizeAnthropicToolParametersSchemaWithZeroFlag(raw any) (map[string]any, bool) {
 	src, ok := raw.(map[string]any)
 	if !ok || src == nil {
-		return map[string]any{"type": "object", "properties": map[string]any{}}
+		return map[string]any{"type": "object", "properties": map[string]any{}}, true
 	}
 	cloned := make(map[string]any, len(src)+2)
 	maps.Copy(cloned, src)
 	if inlined := inlineLocalSchemaRefs(cloned); inlined != nil {
 		cloned = inlined
 	}
-	typ, _ := cloned["type"].(string)
-	typ = strings.TrimSpace(typ)
-	if typ == "" {
-		typ = "object"
-		cloned["type"] = typ
-	}
-	if strings.EqualFold(typ, "object") {
-		if props, ok := cloned["properties"].(map[string]any); !ok || props == nil {
-			cloned["properties"] = map[string]any{}
+	isZero := isZeroParamToolSchema(cloned)
+	_, hasRef := cloned["$ref"]
+	_, hasAnyOf := cloned["anyOf"]
+	_, hasOneOf := cloned["oneOf"]
+	_, hasAllOf := cloned["allOf"]
+	if !hasRef && !hasAnyOf && !hasOneOf && !hasAllOf {
+		typ, _ := cloned["type"].(string)
+		typ = strings.TrimSpace(typ)
+		if typ == "" {
+			typ = "object"
+			cloned["type"] = typ
+		}
+		if strings.EqualFold(typ, "object") {
+			if props, ok := cloned["properties"].(map[string]any); !ok || props == nil {
+				cloned["properties"] = map[string]any{}
+			}
 		}
 	}
-	return cloned
+	return cloned, isZero
 }
 
 func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[string]map[string]any, map[string]struct{}) {
@@ -538,7 +609,7 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 			continue
 		}
 		desc, _ := tm["description"].(string)
-		normSchema := normalizeAnthropicToolParametersSchema(schema)
+		normSchema, isZero := normalizeAnthropicToolParametersSchemaWithZeroFlag(schema)
 		fn := map[string]any{
 			"name":        name,
 			"description": desc,
@@ -554,7 +625,7 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 		}
 		validNames[name] = struct{}{}
 		toolSchemas[name] = normSchema
-		if isZeroParamToolSchema(normSchema) {
+		if isZero {
 			zeroParamTools[name] = struct{}{}
 		} else {
 			delete(zeroParamTools, name)
@@ -624,13 +695,7 @@ func anthropicStringField(m map[string]any, key string) string {
 }
 
 func hasDSMLTagText(s string) bool {
-	if s == "" {
-		return false
-	}
-	return strings.Contains(s, "<｜DSML｜") ||
-		strings.Contains(s, "｜DSML｜") ||
-		strings.Contains(s, "<|DSML|") ||
-		strings.Contains(s, "|DSML|")
+	return containsDSMLInternalTag(s)
 }
 
 func containsDSMLArtifact(v any) bool {
@@ -667,10 +732,24 @@ func sanitizeZeroParamToolInput(toolName string, inputObj map[string]any, schema
 		}
 	}
 	trimmedTool := strings.TrimSpace(toolName)
-	for k := range inputObj {
+	allEmptyOrNull := true
+	for k, v := range inputObj {
 		if trimmedTool != "" && strings.EqualFold(strings.TrimSpace(k), trimmedTool) {
 			return map[string]any{}
 		}
+		if s, ok := v.(string); ok {
+			if strings.Contains(s, "<tool_call>") {
+				return map[string]any{}
+			}
+			if strings.TrimSpace(s) != "" {
+				allEmptyOrNull = false
+			}
+		} else if v != nil {
+			allEmptyOrNull = false
+		}
+	}
+	if allEmptyOrNull {
+		return map[string]any{}
 	}
 	return inputObj
 }
@@ -801,11 +880,29 @@ func normalizeAnthropicToolInputObject(raw any) map[string]any {
 
 func marshalAnthropicToolInputJSON(raw any) string {
 	obj := normalizeAnthropicToolInputObject(raw)
-	b, err := json.Marshal(obj)
+	b, err := marshalJSONNoEscape(obj)
 	if err != nil || len(b) == 0 || string(b) == "null" {
 		return "{}"
 	}
 	return string(b)
+}
+
+// isSafeAnthropicImageMediaType 严格校验 Anthropic base64 图片的 media_type 仅允许合法 image/<subtype> 形态，
+// 防止注入分号、空白、控制字符或非图片 MIME 前缀污染 data: URI。
+func isSafeAnthropicImageMediaType(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "image/") || len(s) <= len("image/") || len(s) > 64 {
+		return false
+	}
+	sub := s[len("image/"):]
+	for i := 0; i < len(sub); i++ {
+		c := sub[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // translateAnthropicImageBlock 将 Anthropic image 内容块（支持 base64 与 url 两种 source）转译为 OpenAI image_url 内容块。
@@ -826,11 +923,13 @@ func translateAnthropicImageBlock(bm map[string]any) (map[string]any, bool) {
 		mediaType = strings.TrimSpace(mediaType)
 		if mediaType == "" {
 			mediaType = "image/png"
+		} else if !isSafeAnthropicImageMediaType(mediaType) {
+			return nil, false
 		}
 		return map[string]any{
 			"type": "image_url",
 			"image_url": map[string]any{
-				"url": fmt.Sprintf("data:%s;base64,%s", mediaType, data),
+				"url": fmt.Sprintf("data:%s;base64,%s", strings.ToLower(mediaType), data),
 			},
 		}, true
 	case "url":
@@ -949,7 +1048,7 @@ func translateAnthropicMessage(role string, rawContent any, stripToolResultImage
 		out = append(out, toolResults...)
 	}
 	hasThinking := len(thinkingChunks) > 0
-	if hasImage || len(textChunks) > 0 || len(toolCalls) > 0 || hasThinking || len(toolResults) == 0 {
+	if hasImage || len(textChunks) > 0 || len(toolCalls) > 0 || (role == "assistant" && hasThinking) || len(toolResults) == 0 {
 		var contentVal any = strings.Join(textChunks, "\n")
 		if hasImage {
 			contentVal = multimodalParts
@@ -967,25 +1066,63 @@ func translateAnthropicMessage(role string, rawContent any, stripToolResultImage
 }
 
 // repairAnthropicOpenAIToolMessages 校验并兜底修复跨消息的 tool_calls 与 role:"tool" 配对，
-// 防止缺失工具结果或孤儿工具结果触发上游推理引擎 HTTP 400。
+// 对乱序到达的连续 tool 回执按前序 tool_calls 顺序对齐重排，防止缺失、错序或孤儿回执触发上游推理引擎 HTTP 400。
 func repairAnthropicOpenAIToolMessages(msgs []any) []any {
 	out := make([]any, 0, len(msgs))
 	var pendingOrder []string
 	pendingSet := make(map[string]struct{})
+	matchedByID := make(map[string]map[string]any)
+	var anonymousTools []map[string]any
 	var deferredOrphanTexts []string
 
-	flushMissingTools := func() {
+	appendOrphanText := func(tid, bodyText string) {
+		label := "[历史工具结果]"
+		if tid != "" {
+			label = fmt.Sprintf("[历史工具结果 %s]", tid)
+		}
+		if strings.TrimSpace(bodyText) == "" {
+			deferredOrphanTexts = append(deferredOrphanTexts, label)
+		} else {
+			deferredOrphanTexts = append(deferredOrphanTexts, label+" "+bodyText)
+		}
+	}
+
+	flushPendingTools := func() {
+		if len(pendingOrder) == 0 && len(anonymousTools) == 0 {
+			return
+		}
+		anonIdx := 0
 		for _, id := range pendingOrder {
+			if mm, ok := matchedByID[id]; ok {
+				out = append(out, mm)
+				delete(matchedByID, id)
+				delete(pendingSet, id)
+				continue
+			}
 			if _, stillPending := pendingSet[id]; stillPending {
-				out = append(out, map[string]any{
-					"role":         "tool",
-					"tool_call_id": id,
-					"content":      "[工具调用未返回结果或已取消]",
-				})
+				if anonIdx < len(anonymousTools) {
+					mm := anonymousTools[anonIdx]
+					anonIdx++
+					mm["tool_call_id"] = id
+					out = append(out, mm)
+				} else {
+					out = append(out, map[string]any{
+						"role":         "tool",
+						"tool_call_id": id,
+						"content":      "[工具调用未返回结果或已取消]",
+					})
+				}
 				delete(pendingSet, id)
 			}
 		}
+		for ; anonIdx < len(anonymousTools); anonIdx++ {
+			mm := anonymousTools[anonIdx]
+			appendOrphanText("", anthropicStringField(mm, "content"))
+		}
 		pendingOrder = pendingOrder[:0]
+		clear(pendingSet)
+		clear(matchedByID)
+		anonymousTools = anonymousTools[:0]
 	}
 
 	prependOrphansToUser := func(userMsg map[string]any) {
@@ -1022,15 +1159,6 @@ func repairAnthropicOpenAIToolMessages(msgs []any) []any {
 		deferredOrphanTexts = deferredOrphanTexts[:0]
 	}
 
-	nextUnmatchedID := func() string {
-		for _, id := range pendingOrder {
-			if _, ok := pendingSet[id]; ok {
-				return id
-			}
-		}
-		return ""
-	}
-
 	for _, item := range msgs {
 		mm, ok := item.(map[string]any)
 		if !ok {
@@ -1040,36 +1168,27 @@ func repairAnthropicOpenAIToolMessages(msgs []any) []any {
 		if role == "tool" {
 			tid := strings.TrimSpace(anthropicStringField(mm, "tool_call_id"))
 			if tid == "" {
-				if fallbackID := nextUnmatchedID(); fallbackID != "" {
-					tid = fallbackID
-					mm["tool_call_id"] = tid
+				if len(pendingOrder) > 0 {
+					anonymousTools = append(anonymousTools, mm)
+					continue
 				}
+				appendOrphanText("", anthropicStringField(mm, "content"))
+				continue
 			}
-			if tid != "" {
-				if _, expected := pendingSet[tid]; expected {
-					delete(pendingSet, tid)
-					out = append(out, mm)
+			if _, expected := pendingSet[tid]; expected {
+				if _, dup := matchedByID[tid]; !dup {
+					mm["tool_call_id"] = tid
+					matchedByID[tid] = mm
 					continue
 				}
 			}
 			// 孤儿或重复的 tool_result 降级为上下文说明，避免上游模板因未匹配 tool_call_id 直接拒收。
-			bodyText := anthropicStringField(mm, "content")
-			label := "[历史工具结果]"
-			if tid != "" {
-				label = fmt.Sprintf("[历史工具结果 %s]", tid)
-			}
-			if strings.TrimSpace(bodyText) == "" {
-				deferredOrphanTexts = append(deferredOrphanTexts, label)
-			} else {
-				deferredOrphanTexts = append(deferredOrphanTexts, label+" "+bodyText)
-			}
+			appendOrphanText(tid, anthropicStringField(mm, "content"))
 			continue
 		}
 
-		// 遇到新的非 tool 消息前，先补齐前一条助手消息遗漏的 tool_result。
-		if len(pendingSet) > 0 {
-			flushMissingTools()
-		}
+		// 遇到新的非 tool 消息前，按前序 tool_calls 顺序刷出已匹配回执并补齐遗漏项。
+		flushPendingTools()
 		if role == "user" {
 			prependOrphansToUser(mm)
 		} else {
@@ -1095,9 +1214,7 @@ func repairAnthropicOpenAIToolMessages(msgs []any) []any {
 		}
 	}
 
-	if len(pendingSet) > 0 {
-		flushMissingTools()
-	}
+	flushPendingTools()
 	if len(deferredOrphanTexts) > 0 {
 		flushOrphansAsUser()
 	}
@@ -1115,7 +1232,7 @@ func extractAnthropicToolResultContent(raw any) (string, []map[string]any) {
 			bm, ok := b.(map[string]any)
 			if !ok {
 				if b != nil {
-					if serialized, err := json.Marshal(b); err == nil && len(serialized) > 0 {
+					if serialized, err := marshalJSONNoEscape(b); err == nil && len(serialized) > 0 {
 						textParts = append(textParts, string(serialized))
 					}
 				}
@@ -1134,7 +1251,7 @@ func extractAnthropicToolResultContent(raw any) (string, []map[string]any) {
 				}
 				continue
 			}
-			if serialized, err := json.Marshal(bm); err == nil && len(serialized) > 0 {
+			if serialized, err := marshalJSONNoEscape(bm); err == nil && len(serialized) > 0 {
 				textParts = append(textParts, string(serialized))
 			}
 		}
@@ -1143,7 +1260,7 @@ func extractAnthropicToolResultContent(raw any) (string, []map[string]any) {
 		if raw == nil {
 			return "", nil
 		}
-		b, _ := json.Marshal(raw)
+		b, _ := marshalJSONNoEscape(raw)
 		return string(b), nil
 	}
 }
@@ -1167,16 +1284,17 @@ func (s *Service) callOpenAIForAnthropic(
 	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("上游推理节点连接异常：%s", RedactSecretText(err.Error()))
+		return nil, errors.New(formatUpstreamConnError("上游推理节点", err))
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		return nil, ClassifyUpstreamHTTPStatus("Anthropic 转译上游", resp.StatusCode, errBody)
+	}
 	rawBody, err := readBodyWithLimit(resp.Body, 16*1024*1024)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		return nil, ClassifyUpstreamHTTPStatus("Anthropic 转译上游", resp.StatusCode, rawBody)
 	}
 	return decodeChatCompletion(rawBody)
 }
@@ -1233,8 +1351,10 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 	}
 	text = extractAnthropicTextFromOpenAI(msg["content"])
 	thinking, _ = msg["reasoning_content"].(string)
-	if thinking == "" {
-		thinking, _ = msg["reasoning"].(string)
+	if strings.TrimSpace(thinking) == "" {
+		if rVal, _ := msg["reasoning"].(string); strings.TrimSpace(rVal) != "" || thinking == "" {
+			thinking = rVal
+		}
 	}
 
 	isLengthTruncated := strings.EqualFold(strings.TrimSpace(rawFinishReason), "length")
@@ -1309,6 +1429,9 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 	} else if !meta.forbidAllTools && len(meta.allowedToolNames) > 0 {
 		// 上游未返回结构化工具调用时，复用同源 <tool_call> 标签兜底提取器扫描正文及空正文时的思考尾部。
 		remText, calls := extractToolCallTagsFromText(text, meta.allowedToolNames, meta.toolSchemas)
+		if isLengthTruncated && hasUnclosedToolCallTag(remText) {
+			hasTruncatedTool = true
+		}
 		if len(calls) > 0 {
 			text = remText
 			for _, c := range calls {
@@ -1316,6 +1439,9 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 			}
 		} else if strings.TrimSpace(text) == "" && thinking != "" {
 			remThinking, rCalls := extractToolCallTagsFromText(thinking, meta.allowedToolNames, meta.toolSchemas)
+			if isLengthTruncated && hasUnclosedToolCallTag(remThinking) {
+				hasTruncatedTool = true
+			}
 			if len(rCalls) > 0 {
 				thinking = remThinking
 				for _, c := range rCalls {

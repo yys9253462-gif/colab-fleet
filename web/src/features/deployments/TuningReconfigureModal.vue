@@ -316,9 +316,6 @@ async function handleSave(): Promise<void> {
         payload.resolution = tuning.resolution || undefined;
         payload.guidance_scale = numOrUndef(tuning.guidance_scale);
         payload.seed = numOrUndef(tuning.seed);
-        if (tuning.negative_prompt.trim()) payload.negative_prompt = tuning.negative_prompt.trim();
-        if (tuning.enhance_prompt === "on") payload.enhance_prompt = true;
-        else if (tuning.enhance_prompt === "off") payload.enhance_prompt = false;
       } else if (protocol.value === "openai-image") {
         payload.resolution = tuning.resolution || undefined;
         payload.steps = numOrUndef(tuning.steps);

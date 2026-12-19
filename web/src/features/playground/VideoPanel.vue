@@ -357,7 +357,8 @@ async function generateVideo(): Promise<void> {
 
     if (!hasMedia) {
       const asyncState = (parsed.status || "").toLowerCase();
-      if (["queued", "pending", "processing", "running", "in_progress", "submitted"].includes(asyncState) || parsed.task_id || parsed.id) {
+      const hasAsyncState = ["queued", "pending", "processing", "running", "in_progress", "submitted"].includes(asyncState);
+      if (hasAsyncState || Boolean(parsed.task_id)) {
         const taskId = parsed.task_id || parsed.id || "未知编号";
         const meta = `异步视频任务已受理（状态：${parsed.status || "处理中"} · 耗时 ${elapsedSec.value} 秒）`;
         pushVideoWithCap({

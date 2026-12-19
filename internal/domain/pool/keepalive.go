@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,13 @@ import (
 )
 
 const keepAliveMaxConcurrency = 4
+
+var (
+	// keepAliveNodeTimeout 单节点保活探测硬超时兜底，防止上游或 CLI 文件锁挂死拖垮整轮并发槽。
+	keepAliveNodeTimeout = 90 * time.Second
+	// keepAliveTickTimeout 整轮后台保活硬上限，避免单机场景下单轮长期占用后台保活协程。
+	keepAliveTickTimeout = 10 * time.Minute
+)
 
 // ToggleKeepAlive 开启或关闭指定节点的自动保活心跳，并可同步调整保活周期（60~1800 秒）。
 func (s *Service) ToggleKeepAlive(
@@ -104,9 +112,11 @@ func (s *Service) ToggleKeepAlive(
 		if req.Enabled {
 			actionMsg = fmt.Sprintf("开启（周期 %d 秒）", appliedInterval)
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.keep_alive_updated", node.ID, "ok",
+		if err := writeAuditInTx(ctx, tx, actor, "pool.keep_alive_updated", node.ID, "ok",
 			fmt.Sprintf("已为节点「%s」%s自动保活心跳", node.Name, actionMsg),
-			map[string]any{"enabled": req.Enabled, "interval_seconds": appliedInterval}, nowISO)
+			map[string]any{"enabled": req.Enabled, "interval_seconds": appliedInterval}, nowISO); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -156,37 +166,56 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 		defer release()
 	}
 
-	activeMode := string(s.effectiveMode(ctx))
+	tickCtx := ctx
+	var tickCancel context.CancelFunc
+	if keepAliveTickTimeout > 0 {
+		tickCtx, tickCancel = context.WithTimeout(ctx, keepAliveTickTimeout)
+		defer tickCancel()
+	}
+
+	activeMode := string(s.effectiveMode(tickCtx))
 	now := s.nowUTC()
 	rows, err := s.store.Reader().QueryContext(
-		ctx,
-		`SELECT id, name, account_id, colab_endpoint, cli_session_name,
-		        keep_alive_interval_seconds, keep_alive_count,
-		        COALESCE(last_keep_alive_at, CASE WHEN zero_cu_t4=1 THEN created_at ELSE last_heartbeat_at END, created_at), mode,
-		        COALESCE(heartbeat_failed_at,'')
-		 FROM pool_nodes
-		 WHERE mode = ? AND source_type IN ('colab', 'ssh')
-		   AND status IN ('running', 'warm') AND keep_alive_enabled = 1`,
+		tickCtx,
+		`SELECT n.id, n.name, n.source_type, n.account_id, (a.id IS NOT NULL), n.colab_endpoint, n.cli_session_name,
+		        n.keep_alive_interval_seconds, n.keep_alive_count,
+		        COALESCE(NULLIF(n.last_keep_alive_at, ''), CASE WHEN n.zero_cu_t4=1 THEN n.created_at ELSE NULLIF(n.last_heartbeat_at, '') END, n.created_at), n.mode,
+		        COALESCE(n.heartbeat_failed_at,''), COALESCE(n.last_keep_alive_error,'')
+		 FROM pool_nodes n
+		 LEFT JOIN accounts a ON a.id = n.account_id
+		 WHERE n.mode = ? AND n.source_type IN ('colab', 'ssh')
+		   AND n.status IN ('running', 'warm') AND n.keep_alive_enabled = 1`,
 		activeMode,
 	)
 	if err != nil {
 		return 0, err
 	}
 	type dueCandidate struct {
-		id, name, accountID, colabEp, cliSess, lastAt, mode, failedAt string
-		intervalSec, count                                            int
+		id, name, sourceType, accountID, colabEp, cliSess, lastAt, mode, failedAt, lastErr string
+		accountExists                                                                      bool
+		intervalSec, count                                                                 int
 	}
+	const danglingAccountHint = "所属账号已不存在，已跳过自动保活重试，请人工核对或强制移除"
 	var due []dueCandidate
+	var dangling []dueCandidate
 	for rows.Next() {
 		var c dueCandidate
 		var accID, ep, sess *string
-		if scanErr := rows.Scan(&c.id, &c.name, &accID, &ep, &sess, &c.intervalSec, &c.count, &c.lastAt, &c.mode, &c.failedAt); scanErr != nil {
+		if scanErr := rows.Scan(&c.id, &c.name, &c.sourceType, &accID, &c.accountExists, &ep, &sess, &c.intervalSec, &c.count, &c.lastAt, &c.mode, &c.failedAt, &c.lastErr); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
-		c.accountID = derefStr(accID)
+		c.accountID = strings.TrimSpace(derefStr(accID))
 		c.colabEp = derefStr(ep)
 		c.cliSess = derefStr(sess)
+		// 实机模式下无主或所属账号已删除的悬空云卡不再反复进并发槽死循环重试，仅保留一次性脱敏提示；
+		// 演练模式不依赖真实谷歌账号记录，照常放行保活模拟。
+		if c.mode == string(core.ModeLive) && c.sourceType == "colab" && (c.accountID == "" || !c.accountExists) {
+			if c.lastErr != danglingAccountHint {
+				dangling = append(dangling, c)
+			}
+			continue
+		}
 		if c.intervalSec < MinKeepAliveIntervalSec {
 			c.intervalSec = DefaultKeepAliveIntervalSec
 		}
@@ -206,22 +235,38 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 	}
 	_ = rows.Close()
 
+	if len(dangling) > 0 {
+		hintNow := now.Format(time.RFC3339)
+		for _, d := range dangling {
+			if tickCtx.Err() != nil {
+				break
+			}
+			_ = db.RunWithRetry(tickCtx, 2, func() error {
+				_, execErr := s.store.SQL.ExecContext(tickCtx,
+					`UPDATE pool_nodes SET last_keep_alive_error=?, heartbeat_failed_at=?, updated_at=?
+					 WHERE id=? AND mode=? AND source_type='colab' AND status IN ('running','warm') AND COALESCE(last_keep_alive_error,'')<>?`,
+					danglingAccountHint, hintNow, hintNow, d.id, d.mode, danglingAccountHint)
+				return execErr
+			})
+		}
+	}
+
 	// 受控并发（并发度 4）执行多卡保活心跳，避免原生 CLI 冷启 25 秒×多卡串行击穿 90 秒分布式锁租约。
 	var processed atomic.Int64
 	sem := make(chan struct{}, keepAliveMaxConcurrency)
 	var wg sync.WaitGroup
 dispatch:
 	for _, item := range due {
-		if ctx.Err() != nil {
+		if tickCtx.Err() != nil {
 			break
 		}
 		// 只有真正拿到名额才继续；取消分支不得从 sem 取走正在运行协程的名额，否则其 defer 归还会永久阻塞。
 		select {
 		case sem <- struct{}{}:
-		case <-ctx.Done():
+		case <-tickCtx.Done():
 			break dispatch
 		}
-		if ctx.Err() != nil {
+		if tickCtx.Err() != nil {
 			<-sem
 			break
 		}
@@ -231,7 +276,7 @@ dispatch:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, _ = s.executeKeepAliveForNode(ctx, cand.id, cand.name, cand.accountID, cand.colabEp, cand.cliSess, cand.mode, cand.count, true, "keepalive-worker")
+			_, _ = s.executeKeepAliveForNode(tickCtx, cand.id, cand.name, cand.accountID, cand.colabEp, cand.cliSess, cand.mode, cand.count, true, "keepalive-worker")
 		}()
 	}
 	wg.Wait()
@@ -272,13 +317,15 @@ func (s *Service) HeartbeatNode(ctx context.Context, nodeID, actor string) (Hear
 	if !res.OK {
 		statusText = "warning"
 	}
-	writeAuditInTx(ctx, s.store.SQL, actor, "pool.node_heartbeat", node.ID, statusText, res.Message,
+	if auditErr := writeAuditInTx(ctx, s.store.SQL, actor, "pool.node_heartbeat", node.ID, statusText, res.Message,
 		map[string]any{
 			"alive":           res.Alive,
 			"session_gone":    res.SessionGone,
 			"token_refreshed": res.TokenRefreshed,
 			"keep_alive_cnt":  res.KeepAliveCount,
-		}, s.nowISO())
+		}, s.nowISO()); auditErr != nil {
+		log.Printf("[星穹二代] 写入手动心跳审计失败（节点=%s）：%s", node.ID, SanitizeLogError(auditErr.Error(), 160))
+	}
 	return res, nil
 }
 
@@ -340,7 +387,12 @@ func (s *Service) executeKeepAliveForNode(
 	sessionOnly := automatic && zeroCUT4 && mode == string(core.ModeLive)
 	// 在发起远端保活探针前冻结告警核销截止时刻，避免探针耗时期间复用同端点产生的新未定位告警被滞后 now 误关。
 	probeStarted := s.nowUTC()
-	res, err := s.operator.PingKeepAlive(ctx, KeepAliveRequest{
+	pingCtx := ctx
+	var pingCancel context.CancelFunc
+	if keepAliveNodeTimeout > 0 {
+		pingCtx, pingCancel = context.WithTimeout(ctx, keepAliveNodeTimeout)
+	}
+	res, err := s.operator.PingKeepAlive(pingCtx, KeepAliveRequest{
 		CheckCLISessionOnly: sessionOnly,
 		NodeID:              nodeID,
 		AccountID:           accountID,
@@ -348,6 +400,9 @@ func (s *Service) executeKeepAliveForNode(
 		CLISessionName:      cliSess,
 		Mode:                mode,
 	})
+	if pingCancel != nil {
+		pingCancel()
+	}
 	now = s.nowUTC()
 	nowISO = now.Format(time.RFC3339)
 	if err != nil {
@@ -363,6 +418,9 @@ func (s *Service) executeKeepAliveForNode(
 				return txErr
 			}
 			defer tx.Rollback()
+			if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+				return err
+			}
 			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accountID); err != nil {
 				return err
 			}
@@ -534,10 +592,11 @@ func (s *Service) executeKeepAliveForNode(
 		err = tx.QueryRowContext(ctx, `UPDATE pool_nodes
 			SET keep_alive_count=keep_alive_count+1, colab_presence_revision=colab_presence_revision+1
 			WHERE id=? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
+			  AND created_at=? AND COALESCE(cli_session_name,'')=?
 			RETURNING keep_alive_count,colab_presence_revision-keep_alive_count,heartbeat_sample_revision,
 				COALESCE(last_keep_alive_at,''), last_heartbeat_at, updated_at,
 				created_at,COALESCE(cli_session_name,''),COALESCE(proxy_url,''),COALESCE(proxy_token_encrypted,'')`,
-			nodeID, mode, accountID, colabEp).Scan(&hb.KeepAliveCount, &externalPresence, &applied, &times.keepAlive, &times.heartbeat, &times.updated, &after.created, &after.alias, &after.url, &after.token)
+			nodeID, mode, accountID, colabEp, before.created, before.alias).Scan(&hb.KeepAliveCount, &externalPresence, &applied, &times.keepAlive, &times.heartbeat, &times.updated, &after.created, &after.alias, &after.url, &after.token)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errHeartbeatNotApplied
 		}

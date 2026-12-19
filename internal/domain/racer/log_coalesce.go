@@ -36,9 +36,20 @@ func (run *activeTaskLog) appendReadable(ev RacerLogEntry) RacerLogEntry {
 			if ev.Type == "account_isolated" && old.Type == "account_resumed" && old.AccountID == ev.AccountID {
 				break
 			}
-			if ev.Type == "round_waiting" && (old.Type == "probe" || old.Type == "winner_pending") {
+			if ev.Type == "round_waiting" {
+				// 仅在真正进入新一轮动作、胜出、终态、账号恢复或出现新的未确认/限流/探测报错时截断合并，
+				// 保留长时间等待期与重复 account_isolated / 周期 review_alert / racer_wait_alert 共存时的合并降噪能力。
+				switch old.Type {
+				case "probe", "winner_pending", "account_resumed",
+					"release_unconfirmed", "rate_limited", "probe_error",
+					"winner_locked", "task_failed", "task_cancelled":
+					break
+				default:
+					goto checkMatch
+				}
 				break
 			}
+		checkMatch:
 			if old.Type != ev.Type || ev.AccountID != old.AccountID || ev.Region != old.Region {
 				continue
 			}
@@ -62,12 +73,13 @@ func (run *activeTaskLog) appendReadable(ev RacerLogEntry) RacerLogEntry {
 	run.entries = append(run.entries, ev)
 	if len(run.entries) > MaxTaskLogEntries {
 		keep := retainedLogIndices(run.entries, MaxTaskLogEntries)
+		filtered := make([]RacerLogEntry, 0, MaxTaskLogEntries)
 		for i, ok := range keep {
-			if !ok {
-				run.entries = slices.Delete(run.entries, i, i+1)
-				break
+			if ok {
+				filtered = append(filtered, run.entries[i])
 			}
 		}
+		run.entries = filtered
 		hadGap = true
 	}
 	if hadGap {
@@ -186,17 +198,17 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 		}
 		return -1
 	}
-	pinReleaseOrPair := func(uIdx int) bool {
+	pinReleaseOrPair := func(uIdx int) (int, bool) {
 		rIdx := closingResumedIndex(uIdx)
 		if rIdx < 0 {
 			if keep[uIdx] {
-				return true
+				return 0, true
 			}
 			if limit < 1 {
-				return false
+				return 0, false
 			}
 			pin(uIdx)
-			return true
+			return 1, true
 		}
 		need := 0
 		if !keep[uIdx] {
@@ -206,14 +218,14 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 			need++
 		}
 		if limit < need {
-			return false
+			return 0, false
 		}
 		pin(uIdx)
 		pin(rIdx)
-		return true
+		return need, true
 	}
 
-	if !pinReleaseOrPair(len(logs) - 1) {
+	if _, ok := pinReleaseOrPair(len(logs) - 1); !ok {
 		pin(len(logs) - 1)
 	}
 
@@ -231,7 +243,7 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 			if latestUnresolvedRelease >= 0 {
 				pin(latestUnresolvedRelease)
 			} else if i, ok := latestGlobal[kind]; ok {
-				pinReleaseOrPair(i)
+				_, _ = pinReleaseOrPair(i)
 			}
 			continue
 		}
@@ -267,9 +279,9 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 					if isClosed != wantClosed {
 						continue
 					}
-					if pinReleaseOrPair(i) {
-						kindPinned[kind]++
-						totalPinned++
+					if added, ok := pinReleaseOrPair(i); ok && added > 0 {
+						kindPinned[kind] += added
+						totalPinned += added
 					}
 				}
 			}
@@ -303,7 +315,7 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 			continue
 		}
 		if logs[i].Type == "release_unconfirmed" {
-			pinReleaseOrPair(i)
+			_, _ = pinReleaseOrPair(i)
 			continue
 		}
 		pin(i)

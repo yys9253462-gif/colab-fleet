@@ -91,45 +91,53 @@ func TestR29TrainingStartLeaseLostSkipsDuplicateWatch(t *testing.T) {
 
 	baseNode := newV27NodeStub()
 	entered := make(chan struct{})
+	canceled := make(chan struct{})
 	node := &startLeaseLostNode{
 		v27NodeStub: baseNode,
 		onTrain: func(ctx context.Context) error {
 			close(entered)
 			<-ctx.Done()
+			close(canceled)
 			return ctx.Err()
 		},
 	}
 	svc, _, store, _ := setupV27TrainingFixture(t, node)
 	seedClaim(t, svc, StatusReview, "")
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true})
-		errCh <- err
-	}()
+	if _, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true}); err != nil {
+		t.Fatalf("异步受理 StartTraining 应立即成功，实际 %v", err)
+	}
 
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("StartTraining 未进入远端 train 启动阶段")
 	}
-	// 模拟副本 B 接管了归属，副本 A 心跳失租后必须返回 ErrConflict 且不得拉起重复 watch。
+	// 模拟副本 B 接管了归属，副本 A 心跳失租后必须立即取消后台启动协程且不得拉起重复 watch。
 	if _, err := store.SQL.Exec(`UPDATE training_jobs SET owner_id = 'B', owner_token = 'other-token' WHERE id = ?`, testClaimID); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-errCh:
-		if !errors.Is(err, ErrConflict) {
-			t.Fatalf("启动期失去租约应返回 ErrConflict，实际 %v", err)
-		}
+	case <-canceled:
 	case <-time.After(3 * time.Second):
-		t.Fatal("启动期失去租约后 StartTraining 未及时退出")
+		t.Fatal("启动期失去租约后后台启动协程未及时退出")
 	}
-	svc.mu.Lock()
-	watching := svc.watching[testClaimID] != ""
-	svc.mu.Unlock()
-	if watching {
-		t.Fatal("启动期已失租，不应再拉起本地 watch 监控协程")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		svc.mu.Lock()
+		launching := svc.launching[testClaimID]
+		watching := svc.watching[testClaimID] != ""
+		svc.mu.Unlock()
+		if !launching {
+			if watching {
+				t.Fatal("启动期已失租，不应再拉起本地 watch 监控协程")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("启动期失租后 launching 占位未及时释放")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

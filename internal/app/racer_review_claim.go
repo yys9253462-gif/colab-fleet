@@ -27,13 +27,15 @@ func (a *cardAttempt) trackClaim(req racer.AllocateRequest, c racer.ReviewClaim)
 	if b := req.ReviewBaseline; b != nil {
 		a.receipt.ReviewEndpoints = b.Endpoints
 		a.receipt.ReviewRate = b.Rate
-		if b.Kind == "cli" && !b.VerifiedAt.IsZero() && time.Since(b.VerifiedAt) <= 10*time.Second &&
+		if b.Kind == "cli" && !b.VerifiedAt.IsZero() &&
 			!b.Uncertain && !b.UsageLagged && b.CLIInfo != nil && !b.CLIInfo.BalanceUnavailable {
-			a.receipt.Preflight = &colab.CLIPreflightSnapshot{
-				VerifiedAt: b.VerifiedAt,
-				Rows:       b.CLISessions,
-				Local:      b.CLILocal,
-				Info:       b.CLIInfo,
+			if age := time.Since(b.VerifiedAt); age >= 0 && age <= 10*time.Second {
+				a.receipt.Preflight = &colab.CLIPreflightSnapshot{
+					VerifiedAt: b.VerifiedAt,
+					Rows:       b.CLISessions,
+					Local:      b.CLILocal,
+					Info:       b.CLIInfo,
+				}
 			}
 		}
 	}

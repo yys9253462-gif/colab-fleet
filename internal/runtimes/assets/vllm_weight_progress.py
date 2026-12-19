@@ -13,15 +13,20 @@ import time
 def manifest(info):
     """只接受单一且连续的根目录权重集，避免把备选精度、子模型和镜像副本加在一起。"""
     files = {f.rfilename: f for f in info.siblings if "/" not in f.rfilename}
-    for base, suffix in [("model", "safetensors"), ("pytorch_model", "bin")]:
-        names = [name for name in files if name.endswith("." + suffix)]
-        if names:
+    names = []
+    base = suffix = ""
+    pattern = None
+    for cand_base, cand_suffix in [("model", "safetensors"), ("pytorch_model", "bin")]:
+        cand_pat = re.compile(rf"{cand_base}-(\d+)-of-(\d+)\.{cand_suffix}")
+        single_name = f"{cand_base}.{cand_suffix}"
+        matched = [n for n in files if n == single_name or cand_pat.fullmatch(n)]
+        if matched:
+            base, suffix, pattern, names = cand_base, cand_suffix, cand_pat, matched
             break
-    if not names or len(names) > 4096:
+    if not names or len(names) > 4096 or pattern is None:
         return []
-    pattern = re.compile(rf"{base}-(\d+)-of-(\d+)\.{suffix}")
-    # 同一仓库可含 edit.safetensors 等辅助文件。只计完整的标准模型分片集；
-    # 如果同时提供同名整模型和分片，则不猜测引擎采用哪一个。
+    # 同一仓库可含 edit.safetensors 等辅助文件；仅保留标准模型分片或唯一整模型。
+    # 若同时提供同名整模型与分片，则不猜测引擎采用哪一个。
     shards = [name for name in names if pattern.fullmatch(name)]
     if shards:
         if base + "." + suffix in names:
@@ -64,7 +69,7 @@ def sample(snapshot, blobs, weights, since=0):
             if stat.S_ISREG(item.st_mode) and item.st_size == size:
                 complete += 1
                 continue
-        except OSError:
+        except (OSError, RuntimeError):
             pass
         if oid and not active:
             try:
@@ -76,24 +81,68 @@ def sample(snapshot, blobs, weights, since=0):
     return complete, active
 
 
-ADVANCED = re.compile(
+_ADVANCED_STATIC = re.compile(
     rb"\bloading (?:safetensors |model |sharded )?(?:checkpoint|weight) shards|"
-    rb"(?:loading weights|model loading) took|\bcompiling(?:\s+(?:gpu|cuda|graphs?|a graph|kernel)|[^\r\n]{0,160}\d%)|"
-    rb"capturing cuda|graph capturing|application startup complete|uvicorn running on", re.I)
-NATIVE = re.compile(rb"(?:download|\.safetensors|\.bin)[^\r\n]*?\d+(?:\.\d+)?%", re.I)
+    rb"(?:loading weights|model loading) took|"
+    rb"\bcompiling\s+(?:gpu|cuda|graphs?|a graph|kernel)|"
+    rb"capturing cuda|graph capturing|application startup complete|uvicorn running on",
+    re.I,
+)
+_COMPILING_WORD = re.compile(rb"\bcompiling", re.I)
+_DIGIT_PCT = re.compile(rb"\d%")
+_NATIVE_HEAD = re.compile(rb"(?:download|\.safetensors|\.bin)", re.I)
+_PCT_RE = re.compile(rb"\d+(?:\.\d+)?%")
+# 保留模块级无回溯别名，避免旧单测/外部引用报缺失。
+ADVANCED = _ADVANCED_STATIC
+NATIVE = _NATIVE_HEAD
+
+
+def match_advanced(data):
+    """线性按行扫描是否已进入权重加载/编译/启动阶段，消除重复 compiling 行的 798ms 扫描开销。"""
+    if not data:
+        return False
+    if _ADVANCED_STATIC.search(data):
+        return True
+    if b"%" not in data or b"compil" not in data.lower():
+        return False
+    for line in data.splitlines():
+        if b"%" not in line:
+            continue
+        m = _COMPILING_WORD.search(line)
+        if m is not None and _DIGIT_PCT.search(line, m.end(), m.end() + 162) is not None:
+            return True
+    return False
+
+
+def match_native(data):
+    """两段式线性扫描原生单文件下载进度，彻底杜绝无换行无 % 长块的 O(N^2) 回溯 ReDoS。"""
+    if not data or b"%" not in data:
+        return False
+    for line in data.splitlines():
+        if b"%" not in line:
+            continue
+        m = _NATIVE_HEAD.search(line)
+        if m is not None and _PCT_RE.search(line, m.end()) is not None:
+            return True
+    return False
 
 
 def observe(snapshot, blobs, weights, log, live, pause, emit, since=0):
     total = len(weights)
     previous = last_report = None
+    carry = b""
     while live():
         count, active = sample(snapshot, blobs, weights, since)
         # 已有完整缓存时，不能把引擎初始化阶段误报为刚下载完毕。
         if count == total and previous is None:
             return
         lines = log.read(262145)
-        if len(lines) > 262144 or ADVANCED.search(lines) or (total == 1 and NATIVE.search(lines)):
+        if len(lines) > 262144:
             return
+        window = carry + lines
+        if match_advanced(window) or (total == 1 and match_native(window)):
+            return
+        carry = window[-512:] if window else b""
         if count != last_report and (active or (previous is not None and count > previous)):
             if not live():
                 return

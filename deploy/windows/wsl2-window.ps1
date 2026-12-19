@@ -198,7 +198,7 @@ function Receive-Progress([string]$line) {
     try { $eventData = $line.Substring(12) | ConvertFrom-Json -ErrorAction Stop } catch { return }
     if ($eventData.stage -notin $phases.Keys -or $eventData.type -notin 'stage','activity','panel','ready','restart','error') { return }
     $summary = ([string]$eventData.message -replace '[\x00-\x1f\x7f]',' ').Trim()
-    if ($summary -match '(?i)://|\bbearer\s|(?:token|password|secret|密钥|令牌)\s*[:=]|sk-[a-z0-9]{8}') { $summary = '' }
+    if ($summary -match '(?i)://|\bbearer\s|(?:token|password|secret|api[_-]?key|cookie|authorization|密钥|令牌)\s*[:=]|(?:sk-|hf_|gh[pousr]_|github_pat_)[a-z0-9_-]{8}') { $summary = '' }
     if ($summary.Length -gt 240) { $summary = $summary.Substring(0,240) + '…' }
     $session.ReceivedProgress = $true
     $session.Stage = [string]$eventData.stage
@@ -468,12 +468,22 @@ function Update-Window {
     }
     if (-not $session.Worker) { return }
     if ($session.Clock.IsRunning) { Show-Elapsed }
-    # 每次调度限制读取行数，下载工具连续输出时也保持窗口响应。
+    # 每次调度限制读取行数，下载工具连续输出时也保持窗口响应；捕获管道读取异常防止穿透 DispatcherTimer 崩溃。
     for ($i=0; $i -lt 48 -and $session.NextLine -and $session.NextLine.IsCompleted; $i++) {
-        $line = $session.NextLine.GetAwaiter().GetResult()
+        try {
+            $line = $session.NextLine.GetAwaiter().GetResult()
+        } catch {
+            $session.NextLine = $null
+            break
+        }
         if ($null -eq $line) { $session.NextLine = $null; break }
         Receive-Progress $line
-        $session.NextLine = $session.Worker.StandardOutput.ReadLineAsync()
+        try {
+            $session.NextLine = $session.Worker.StandardOutput.ReadLineAsync()
+        } catch {
+            $session.NextLine = $null
+            break
+        }
     }
     if ($session.NextLine -or -not $session.Worker.HasExited) { return }
     $code = $session.Worker.ExitCode

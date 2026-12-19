@@ -285,14 +285,15 @@ func hasStoppedEndpointAtOrAfter(
 	_ = rows.Close()
 
 	// 兜底核查 audit_logs 中持久化的已确认停机与停机留痕清理证据（pool_nodes 留痕行被手动清除后依然生效）。
-	auditSince := startUTC.Add(-time.Minute).Format(time.RFC3339)
+	// 使用 10 位日期下界（提前 1 天）并转义 LIKE 通配符，避免空格/时区文本漏查、通配误命中及硬编码 LIMIT 50 截断。
+	auditSince := startUTC.Add(-24 * time.Hour).Format("2006-01-02")
 	auditRows, err := q.QueryContext(ctx, `SELECT COALESCE(metadata_json, ''), created_at FROM audit_logs
 		WHERE action IN ('pool.node_stopped', 'pool.node_reconciled', 'pool.node_vanished', 'pool.keep_alive_session_gone', 'pool.node_deleted')
 		  AND created_at >= ?
-		  AND metadata_json LIKE ?
-		  AND metadata_json LIKE ?
-		ORDER BY created_at DESC LIMIT 50`,
-		auditSince, `%"account_id":"`+cleanAcc+`"%`, `%"colab_endpoint":"`+cleanEp+`"%`)
+		  AND metadata_json LIKE ? ESCAPE '\'
+		  AND metadata_json LIKE ? ESCAPE '\'
+		ORDER BY created_at DESC LIMIT 1000`,
+		auditSince, `%"account_id":"`+escapeSQLLike(cleanAcc)+`"%`, `%"colab_endpoint":"`+escapeSQLLike(cleanEp)+`"%`)
 	if err != nil {
 		return false, err
 	}

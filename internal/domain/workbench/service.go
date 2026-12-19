@@ -46,6 +46,12 @@ const (
 	DefaultMaxTerminalsGlobal = 32
 	// DefaultMaxConcurrentExecPerNode 单个节点允许同时在途执行的命令上限，防止打满远端并发会话配额。
 	DefaultMaxConcurrentExecPerNode = 4
+	// MaxExecCodeBytes 单次工作台命令或脚本正文允许的最大字节数（128 KiB）。
+	MaxExecCodeBytes = 128 * 1024
+	// DefaultMaxLargePutConcurrency 控制面同时处理 >1 MiB 远端文本文件写入的并发上限，防止大 JSON 解码放大内存峰值。
+	DefaultMaxLargePutConcurrency = 4
+	// DefaultMaxLingeringExecPerSessionNode 单会话对单节点允许在终端断开/取消后尚未收敛的后台滞留执行上限。
+	DefaultMaxLingeringExecPerSessionNode = 2
 )
 
 var validSnippetCategories = map[string]bool{
@@ -251,6 +257,10 @@ type Service struct {
 	execByNode     map[string]int
 	maxExecPerNode int
 
+	largePutSem    chan struct{}
+	lingeringMu    sync.Mutex
+	lingeringByKey map[string]int
+
 	store       *db.Store
 	executor    NodeExecutor
 	defaultMode core.RuntimeMode
@@ -281,6 +291,8 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		maxTerminalsGlobal:  DefaultMaxTerminalsGlobal,
 		execByNode:          make(map[string]int),
 		maxExecPerNode:      DefaultMaxConcurrentExecPerNode,
+		largePutSem:         make(chan struct{}, DefaultMaxLargePutConcurrency),
+		lingeringByKey:      make(map[string]int),
 		store:               store,
 		defaultMode:         core.ModeLive,
 		shutdownCh:          make(chan struct{}),
@@ -421,6 +433,61 @@ func (s *Service) releaseNodeExecSlot(nodeID string) {
 	s.execMu.Unlock()
 }
 
+func (s *Service) acquireLargePutSlot() (bool, func()) {
+	if s == nil || s.largePutSem == nil {
+		return true, func() {}
+	}
+	select {
+	case s.largePutSem <- struct{}{}:
+		var once sync.Once
+		return true, func() {
+			once.Do(func() { <-s.largePutSem })
+		}
+	default:
+		return false, func() {}
+	}
+}
+
+func lingeringExecKey(sessionHash, nodeID string) string {
+	return sessionHash + "\x00" + nodeID
+}
+
+func (s *Service) canStartTerminalExec(sessionHash, nodeID string) bool {
+	if s == nil || nodeID == "" {
+		return true
+	}
+	s.lingeringMu.Lock()
+	defer s.lingeringMu.Unlock()
+	return s.lingeringByKey[lingeringExecKey(sessionHash, nodeID)] < DefaultMaxLingeringExecPerSessionNode
+}
+
+func (s *Service) incLingeringExec(sessionHash, nodeID string) {
+	if s == nil || nodeID == "" {
+		return
+	}
+	k := lingeringExecKey(sessionHash, nodeID)
+	s.lingeringMu.Lock()
+	if s.lingeringByKey == nil {
+		s.lingeringByKey = make(map[string]int)
+	}
+	s.lingeringByKey[k]++
+	s.lingeringMu.Unlock()
+}
+
+func (s *Service) decLingeringExec(sessionHash, nodeID string) {
+	if s == nil || nodeID == "" {
+		return
+	}
+	k := lingeringExecKey(sessionHash, nodeID)
+	s.lingeringMu.Lock()
+	if cur := s.lingeringByKey[k]; cur <= 1 {
+		delete(s.lingeringByKey, k)
+	} else {
+		s.lingeringByKey[k] = cur - 1
+	}
+	s.lingeringMu.Unlock()
+}
+
 // ExecCode 在指定节点执行命令或脚本，并将标准输出、错误与耗时持久化到 workbench_executions。
 func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) (ExecutionRecord, error) {
 	return s.execCodeWithRecord(ctx, nodeID, req, req.Language, req.Code)
@@ -438,6 +505,9 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 	code := req.Code
 	if strings.TrimSpace(code) == "" {
 		return ExecutionRecord{}, fmt.Errorf("%w: 执行命令内容不能为空", ErrInvalidInput)
+	}
+	if len(recordCode) > MaxExecCodeBytes || len(code) > MaxExecCodeBytes+4096 {
+		return ExecutionRecord{}, fmt.Errorf("%w: 执行命令或脚本长度不能超过 128 KiB", ErrInvalidInput)
 	}
 	lang := strings.ToLower(strings.TrimSpace(req.Language))
 	if lang == "" {
@@ -516,6 +586,11 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 		CreatedAt:  core.UTCNowISO(),
 	}
 
+	// 落盘历史前必须先全量脱敏再执行截断，防止截断边界切半敏感令牌或带密连接串导致明文残留。
+	persistedCode := historyCommand(redactWorkbenchHistoryText(rec.Code))
+	persistedStdout := historyExcerpt(redactWorkbenchHistoryText(rec.Stdout), 160<<10)
+	persistedStderr := historyExcerpt(redactWorkbenchHistoryText(rec.Stderr), 32<<10)
+
 	// 进程正常返回了退出码（包括非零退出）；只让结果落库独立于浏览器连接。
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelSave()
@@ -530,15 +605,15 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 			`INSERT INTO workbench_executions (
 				id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			rec.ID, rec.NodeID, rec.Language, historyCommand(rec.Code), rec.ExitCode,
-			historyExcerpt(rec.Stdout, 160<<10), historyExcerpt(rec.Stderr, 32<<10), rec.DurationMS, rec.Mode, rec.CreatedAt,
+			rec.ID, rec.NodeID, rec.Language, persistedCode, rec.ExitCode,
+			persistedStdout, persistedStderr, rec.DurationMS, rec.Mode, rec.CreatedAt,
 		)
 		if e != nil {
 			return e
 		}
-		// 每个节点仅保留最近 200 条，保留同一秒内本次新增的结果。
-		_, e = tx.ExecContext(saveCtx, `DELETE FROM workbench_executions WHERE node_id=? AND id NOT IN
-			(SELECT id FROM workbench_executions WHERE node_id=? ORDER BY created_at DESC, CASE WHEN id=? THEN 0 ELSE 1 END, id DESC LIMIT 200)`, node.ID, node.ID, rec.ID)
+		// 每个节点仅保留最近 200 条（本次刚写入记录 + 其余最新 199 条），避免 CASE 临时排序。
+		_, e = tx.ExecContext(saveCtx, `DELETE FROM workbench_executions WHERE node_id=? AND id<>? AND id NOT IN
+			(SELECT id FROM workbench_executions WHERE node_id=? AND id<>? ORDER BY created_at DESC, id DESC LIMIT 199)`, node.ID, rec.ID, node.ID, rec.ID)
 		if e != nil {
 			return e
 		}
@@ -744,7 +819,7 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, node_id, language, substr(code,1,65537), exit_code, substr(stdout,1,32769), substr(stderr,1,16385), duration_ms, mode, created_at
-		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC LIMIT ?`,
+		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
 		strings.TrimSpace(nodeID), limit,
 	)
 	if err != nil {
@@ -761,15 +836,42 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 		); scanErr != nil {
 			return nil, scanErr
 		}
-		r.Code = historyCommand(r.Code)
-		r.Stdout = historyExcerpt(r.Stdout, 32<<10)
-		r.Stderr = historyExcerpt(r.Stderr, 16<<10)
+		r.Code = historyCommand(redactWorkbenchHistoryText(r.Code))
+		r.Stdout = historyExcerpt(redactWorkbenchHistoryText(r.Stdout), 32<<10)
+		r.Stderr = historyExcerpt(redactWorkbenchHistoryText(r.Stderr), 16<<10)
 		items = append(items, r)
 	}
 	return items, rows.Err()
 }
 
-var workbenchSensitiveHeaderRe = regexp.MustCompile(`(?i)\b(X-Goog-Colab-Token|Set-Cookie|Cookie|Proxy-Authorization)([ \t]*:[ \t]*)([^\r\n;]+)`)
+var (
+	// 匹配整行多值敏感协议头（允许含分号的多段 Cookie 值，遇到换行或闭合引号边界停止以保留命令外围结构）。
+	workbenchSensitiveHeaderRe = regexp.MustCompile(`(?i)\b(X-Goog-Colab-Token|Set-Cookie|Cookie|Proxy-Authorization|X-API-Key|Authorization)([ \t]*:[ \t]*)([^\r\n"']+)`)
+	workbenchPrivateKeyRe      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	workbenchSensitiveEnvRe    = regexp.MustCompile(`(?i)(\b(?:HF_TOKEN|HUGGING_FACE_HUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|API_KEY|SECRET_KEY|AUTH_TOKEN|GATEWAY_KEY|PRIVATE_KEY)\b[ \t]*=[ \t]*)("(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+'|[^\s"'` + "`" + `;,|&]+)`)
+)
+
+// redactWorkbenchHistoryText 对落盘及回读的工作台执行命令与输出执行全量凭据脱敏。
+func redactWorkbenchHistoryText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	masked := workbenchPrivateKeyRe.ReplaceAllString(raw, "[已脱敏私钥]")
+	masked = core.RedactSecretsForBackup(masked)
+	masked = workbenchSensitiveHeaderRe.ReplaceAllString(masked, "${1}${2}[已脱敏]")
+	masked = workbenchSensitiveEnvRe.ReplaceAllStringFunc(masked, func(match string) string {
+		sub := workbenchSensitiveEnvRe.FindStringSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		val := strings.Trim(sub[2], `"'`)
+		if val == "" || strings.HasPrefix(val, "$") || val == "[已脱敏]" {
+			return match
+		}
+		return sub[1] + "[已脱敏]"
+	})
+	return masked
+}
 
 // redactWorkbenchLogError 对写入服务端日志的底层错误做全量凭据脱敏（覆盖核心脱敏及 Colab/Cookie/代理鉴权头）。
 func redactWorkbenchLogError(raw string) string {

@@ -174,7 +174,7 @@ const pingError = ref("");
 const currentMeta = computed(() => MODALITY_LIST.find((m) => m.key === modality.value) || MODALITY_LIST[0]);
 
 watch(
-  () => [props.open, props.initialModality, props.initialModel] as const,
+  () => [props.open, props.initialModality, props.initialModel, props.initialBaseUrl] as const,
   ([isOpen, initMod, initModel]) => {
     if (!isOpen) return;
     modality.value = initMod || "chat";
@@ -279,9 +279,9 @@ const generatedCode = computed(() => {
   const url = endpointUrl.value;
   const payload = payloadObj.value;
 
-  // 语音转写（ASR）专用 multipart/form-data 三语言模板（全链路严格防注入转义）
+  // 语音转写（ASR）专用 multipart/form-data 三语言模板（全链路严格防注入转义，并剥离 curl --form 语法特殊字符 @ < ,）
   if (mod === "transcription") {
-    const safeFileName = effectivePrompt.value.replace(/[\u0000-\u001f\u007f"'\\;$`]/g, "").trim() || "sample.wav";
+    const safeFileName = effectivePrompt.value.replace(/[\u0000-\u001f\u007f"'\\;$`@<,]/g, "").trim() || "sample.wav";
     const model = effectiveModel.value;
     if (lang === "powershell") return powerShellRequest(url, SAFE_API_KEY_PLACEHOLDER,
       { model, response_format: asrResponseFormat.value }, undefined, safeFileName);

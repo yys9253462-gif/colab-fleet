@@ -15,10 +15,8 @@ _VC, _PE, _NR, _TL = "VERSION_CONFLICT", "PATH_ESCAPE", "目标不是普通文�
 def format_mtime(ts):
   return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-
 def _emit(length, etag, mtime):
   print(json.dumps({"size": length, "etag": etag, "modified_at": mtime}))
-
 
 def _write_all(dst, block):
   mv = memoryview(block)
@@ -27,7 +25,6 @@ def _write_all(dst, block):
     if n is None or n <= 0:
       raise OSError("文件未完整写入")
     mv = mv[n:]
-
 
 def copy_complete(src, dst, max_bytes=None):
   src.seek(0)
@@ -72,12 +69,10 @@ def _write_staged_fd(fd, length):
 def _needs_in_place(old_st, new_st):
   return old_st.st_nlink > 1 or (old_st.st_uid, old_st.st_gid) != (new_st.st_uid, new_st.st_gid) or bool(old_st.st_mode & (stat.S_ISUID | stat.S_ISGID))
 
-
 def _may_need_in_place(st):
   if st.st_nlink > 1 or bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID)):
     return True
   return hasattr(os, "geteuid") and hasattr(os, "getegid") and (st.st_uid, st.st_gid) != (os.geteuid(), os.getegid())
-
 
 def _hash_fd(fd):
   os.lseek(fd, 0, os.SEEK_SET)
@@ -97,7 +92,6 @@ def _hash_path(path):
   with open(path, "rb") as f:
     return _hash_fd(f.fileno())
 
-
 def _check_ver(st, hash_fn, etag, mtime):
   if mtime and format_mtime(st.st_mtime) != mtime:
     raise SystemExit(_VC)
@@ -105,7 +99,6 @@ def _check_ver(st, hash_fn, etag, mtime):
     cur = hash_fn()
     if cur is None or cur.lower() != etag.lower():
       raise SystemExit(_VC)
-
 
 def _close_fds(fds):
   for fd in fds:
@@ -153,7 +146,7 @@ def resolve_in_root(root_real, rel, create_parents=False, follow_final=True):
           if not create_parents:
             raise
           try:
-            os.mkdir(seg, 0o777, dir_fd=stack[-1])
+            os.mkdir(seg, 0o750, dir_fd=stack[-1])
           except FileExistsError:
             pass
           try:
@@ -214,7 +207,7 @@ def _backup_replace(staged, cur, bak, bak_label):
     raise
 
 
-def update_inode_fd(parent_fd, cur_fd, tmp_name):
+def update_inode_fd(parent_fd, cur_fd, tmp_name, expected_st=None):
   bak_name = ".nexus-restore-" + uuid.uuid4().hex
   s_fd = b_fd = None
   keep = False
@@ -222,6 +215,8 @@ def update_inode_fd(parent_fd, cur_fd, tmp_name):
     if os.fstat(cur_fd).st_size > _MAX_BYTES:
       raise SystemExit(_TL)
     s_fd = os.open(tmp_name, os.O_RDONLY | _F_NF_NB, dir_fd=parent_fd)
+    if expected_st is not None and not os.path.samestat(expected_st, os.fstat(s_fd)):
+      raise SystemExit(_VC)
     b_fd = os.open(bak_name, os.O_CREAT | os.O_EXCL | os.O_RDWR | _F_NF, 0o600, dir_fd=parent_fd)
     sf, cf, bf = s_fd, cur_fd, b_fd
     s_fd = cur_fd = b_fd = None
@@ -338,7 +333,7 @@ def _save_with_dir_fd(root, rel, length, etag, mtime):
         raise SystemExit(_TL)
       had_old = True
 
-    tfd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _F_NF, 0o600 if had_old else 0o666, dir_fd=pfd)
+    tfd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _F_NF, 0o600 if had_old else 0o640, dir_fd=pfd)
     new_etag, new_st = _write_staged_fd(tfd, length)
     if etag == "new":
       _publish(tmp, leaf, True, pfd)
@@ -389,13 +384,15 @@ def _save_with_dir_fd(root, rel, length, etag, mtime):
               cur_fd = None
               continue
             hand, rw_fd = rw_fd, None
-            final_mt = update_inode_fd(pfd, hand, tmp)
+            final_mt = update_inode_fd(pfd, hand, tmp, new_st)
           finally:
             if rw_fd is not None:
               os.close(rw_fd)
         else:
           cfd = os.open(tmp, os.O_RDONLY | _F_NF, dir_fd=pfd)
           try:
+            if not os.path.samestat(new_st, os.fstat(cfd)):
+              raise SystemExit(_VC)
             os.fchmod(cfd, stat.S_IMODE(old.st_mode))
           finally:
             os.close(cfd)
@@ -454,7 +451,7 @@ def _save_fallback(root, rel, length, etag, mtime):
     os.makedirs(parent, exist_ok=True)
 
   tmp = os.path.join(parent, ".nexus-edit-" + uuid.uuid4().hex)
-  fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if old else 0o666)
+  fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if old else 0o640)
   try:
     new_etag, new_st = _write_staged_fd(fd, length)
     if etag == "new":

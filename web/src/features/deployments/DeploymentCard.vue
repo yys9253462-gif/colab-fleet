@@ -805,7 +805,7 @@ onBeforeUnmount(() => {
           >
             {{ line }}
           </div>
-          <div v-if="logLines.length === 0" class="text-slate-500">
+          <div v-if="logLines.length === 0" class="text-slate-400">
             {{ probing ? "正在从承载节点拉取最新进程日志..." : "暂无启动日志，点击右上角「刷新日志」拉取最新输出。" }}
           </div>
         </div>

@@ -45,6 +45,12 @@ class NodeRunner(unittest.TestCase):
         for suffix in ("10", "bad", "2"):
             (base / ("checkpoint-epoch-" + suffix)).mkdir(parents=True)
         self.assertEqual(self.scope["result_dir"](self.job, "qwen3tts", {}).name, "checkpoint-epoch-10")
+        # 最新轮次尚未落盘完整权重时，prune_qwen_epochs 必须保护既有旧轮次目录不误删。
+        self.scope["prune_qwen_epochs"](self.job)
+        self.assertTrue((base / "checkpoint-epoch-2").is_dir())
+        # 最新轮次具备完整主权重与配置后，再清理更早轮次并保留非数字目录。
+        (base / "checkpoint-epoch-10" / "model.safetensors").write_bytes(b"weights")
+        (base / "checkpoint-epoch-10" / "config.json").write_text("{}", encoding="utf-8")
         self.scope["prune_qwen_epochs"](self.job)
         self.assertTrue((base / "checkpoint-epoch-bad").is_dir())
         self.assertFalse((base / "checkpoint-epoch-2").exists())

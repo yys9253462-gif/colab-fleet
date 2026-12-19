@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -48,6 +49,14 @@ const (
 	maxIdentifiedRejectAuditPerKeyPerWindow = 10
 	// maxIdentifiedRejectAuditGlobalPerWindow 已识别过期密钥 401 或已认证 403/429 拒绝审计独立全局上限（与匿名桶完全隔离防饿死）。
 	maxIdentifiedRejectAuditGlobalPerWindow = 120
+	// maxMCPResponseBytes 单次 MCP JSON-RPC 响应体硬体积上限（2 MiB），防止超长输出经文本与结构化双份序列化触发 OOM。
+	maxMCPResponseBytes = 2 * 1024 * 1024
+	// maxMCPToolFieldBytes exec_code 等工具单文本输出字段（stdout/stderr）安全上限（256 KiB）。
+	maxMCPToolFieldBytes = 256 * 1024
+	// maxAnonAuthOverflowInflight 1024 封禁表全满时为新来源合法格式 sk-nexus- 密钥预留的有界应急并发槽位。
+	maxAnonAuthOverflowInflight = 4
+	// maxAnonAuthOverflowFailsPerWindow 应急保护通道每分钟允许的失败上限，防攻击者伪造 sk-nexus- 前缀穿透查库。
+	maxAnonAuthOverflowFailsPerWindow = 16
 )
 
 // ErrWriteScopeRequired 表示当前密钥仅拥有只读权限（mcp_read），被禁止调用写操作或远端触达工具。
@@ -303,11 +312,14 @@ type anonAuthBucket struct {
 // anonAuthRateLimiter 在 POST /mcp 鉴权查库前按来源 IP 对高频匿名/无效密钥探测实施前置限流，
 // 并限制单来源同时在途查库的并发槽位，阻断突发高并发扫描同时穿透查库。
 type anonAuthRateLimiter struct {
-	mu          sync.Mutex
-	nowFn       func() time.Time
-	maxPerIP    int
-	maxInflight int
-	perIP       map[string]anonAuthBucket
+	mu               sync.Mutex
+	nowFn            func() time.Time
+	maxPerIP         int
+	maxInflight      int
+	perIP            map[string]anonAuthBucket
+	overflowStart    time.Time
+	overflowFails    int
+	overflowInflight int
 }
 
 func newAnonAuthRateLimiter(maxPerIP int) *anonAuthRateLimiter {
@@ -389,9 +401,28 @@ func (l *anonAuthRateLimiter) earliestBlockedBackoffLocked(now time.Time) int {
 	return rem
 }
 
+// hasPlausibleGatewayKey 判断原始凭证是否具备本系统网关密钥的最小格式特征（sk-nexus- 前缀且长度 >= 16），
+// 仅用于在 1024 封禁表全满时保护全新合法来源不被匿名扫描饿死，绝不替代真实数据库鉴权。
+func hasPlausibleGatewayKey(rawKey string) bool {
+	trimmed := strings.TrimSpace(rawKey)
+	if len(trimmed) < 16 || !strings.HasPrefix(trimmed, "sk-nexus-") {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // acquire 在进入数据库密钥核验前检查来源 IP 失败配额并申请一个在途并发查库槽位。
 // 放行时返回必须调用的 release(failed) 回调：鉴权通过传 false 释放槽位并清理空桶；鉴权返回 401/403 传 true 原子记失败并释放槽位。
 func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed bool)) {
+	return l.acquireWithKeyHint(source, false)
+}
+
+func (l *anonAuthRateLimiter) acquireWithKeyHint(source string, hasPlausibleKey bool) (bool, int, func(failed bool)) {
 	noop := func(bool) {}
 	if l == nil || l.maxPerIP <= 0 {
 		return true, 0, noop
@@ -424,7 +455,37 @@ func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed boo
 		}
 	} else {
 		if !l.evictOneUnblockedLocked(now) {
-			return false, l.earliestBlockedBackoffLocked(now), noop
+			// 全表 1024 槽均被活跃封禁源占满时，对不在封禁表中且携带合法格式 sk-nexus- 密钥的新来源开放有界应急槽位，
+			// 防止公网分布式扫描导致合法智能体被全局饿死；匿名探测或已封禁来源一律继续 429 拦截。
+			if !hasPlausibleKey {
+				return false, l.earliestBlockedBackoffLocked(now), noop
+			}
+			if l.overflowStart.IsZero() || now.Sub(l.overflowStart) >= unauthAuditWindow {
+				l.overflowStart = now
+				l.overflowFails = 0
+			}
+			if l.overflowInflight >= maxAnonAuthOverflowInflight || l.overflowFails >= maxAnonAuthOverflowFailsPerWindow {
+				return false, l.earliestBlockedBackoffLocked(now), noop
+			}
+			l.overflowInflight++
+			var overflowOnce sync.Once
+			return true, 0, func(failed bool) {
+				overflowOnce.Do(func() {
+					doneNow := l.now()
+					l.mu.Lock()
+					defer l.mu.Unlock()
+					if l.overflowInflight > 0 {
+						l.overflowInflight--
+					}
+					if l.overflowStart.IsZero() || doneNow.Sub(l.overflowStart) >= unauthAuditWindow {
+						l.overflowStart = doneNow
+						l.overflowFails = 0
+					}
+					if failed {
+						l.overflowFails++
+					}
+				})
+			}
 		}
 		b = anonAuthBucket{windowStart: now}
 	}
@@ -583,6 +644,13 @@ func (s *Service) acquireAnonAuthAttempt(source string) (bool, int, func(failed 
 	return s.anonAuthLimiter.acquire(source)
 }
 
+func (s *Service) acquireAnonAuthAttemptForKey(source, rawKey string) (bool, int, func(failed bool)) {
+	if s == nil || s.anonAuthLimiter == nil {
+		return true, 0, func(bool) {}
+	}
+	return s.anonAuthLimiter.acquireWithKeyHint(source, hasPlausibleGatewayKey(rawKey))
+}
+
 func (s *Service) allowAnonAuthAttempt(source string) (bool, int) {
 	if s == nil || s.anonAuthLimiter == nil {
 		return true, 0
@@ -652,8 +720,71 @@ func paginatedListSchema(filters map[string]any) map[string]any {
 	return map[string]any{"type": "object", "properties": filters, "additionalProperties": false}
 }
 
-// ToolsSchema 返回全部内置 MCP 工具声明列表。
+var (
+	staticToolsSchemaOnce   sync.Once
+	staticToolsSchemaList   []ToolDefinition
+	staticToolsSchemaByName map[string]ToolDefinition
+)
+
+func initStaticToolsSchema() {
+	staticToolsSchemaOnce.Do(func() {
+		staticToolsSchemaList = buildStaticToolsSchema()
+		staticToolsSchemaByName = make(map[string]ToolDefinition, len(staticToolsSchemaList))
+		for _, tool := range staticToolsSchemaList {
+			staticToolsSchemaByName[tool.Name] = tool
+		}
+	})
+}
+
+func lookupStaticToolSchema(name string) (ToolDefinition, bool) {
+	initStaticToolsSchema()
+	t, ok := staticToolsSchemaByName[name]
+	return t, ok
+}
+
+func cloneSchemaValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(x))
+		for k, val := range x {
+			cp[k] = cloneSchemaValue(val)
+		}
+		return cp
+	case []string:
+		cp := make([]string, len(x))
+		copy(cp, x)
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, val := range x {
+			cp[i] = cloneSchemaValue(val)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func cloneToolDefinitions(src []ToolDefinition) []ToolDefinition {
+	out := make([]ToolDefinition, len(src))
+	for i, item := range src {
+		schemaCopy, _ := cloneSchemaValue(item.InputSchema).(map[string]any)
+		out[i] = ToolDefinition{
+			Name:        item.Name,
+			Description: item.Description,
+			InputSchema: schemaCopy,
+		}
+	}
+	return out
+}
+
+// ToolsSchema 返回全部内置 MCP 工具声明列表（每次返回独立深拷贝，防止调用方修改污染内部静态校验缓存）。
 func ToolsSchema() []ToolDefinition {
+	initStaticToolsSchema()
+	return cloneToolDefinitions(staticToolsSchemaList)
+}
+
+func buildStaticToolsSchema() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "pool_overview",
@@ -662,29 +793,30 @@ func ToolsSchema() []ToolDefinition {
 		},
 		{
 			Name:        "list_accounts",
-			Description: "列出最多 200 个账号的状态、有效批次余额和每小时消耗。已上报余额按从高到低排序，cu_balance_reported 为 false 表示当前没有官方确认的余额。",
+			Description: "列出最多 200 个账号的状态、有效批次余额和每小时消耗。已上报余额按从高到低排序，cu_balance_reported 为 false 表示当前没有官方确认的余额；total 为本页返回数，total_accounts 为截断前真实总数，truncated 标识是否截断。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"status": map[string]any{"type": "string", "description": "可选状态过滤：active/frozen/paused/expired"},
+					"status": map[string]any{"type": "string", "maxLength": 32, "description": "可选状态过滤：active/frozen/paused/expired"},
 				},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "list_nodes",
-			Description: "分页列出显卡节点的显存、负载、状态与独占锁。默认最多返回 200 条，total 是筛选后的总数。按更新时间及节点编号倒序排列。",
+			Description: "分页列出显卡节点的显存、负载、状态与独占锁（默认排除 72 小时对账留痕的已确认停机云卡，与 pool_overview 口径一致）。默认最多返回 200 条，total 是筛选后的总数。按更新时间及节点编号倒序排列。",
 			InputSchema: paginatedListSchema(map[string]any{
-				"status":      map[string]any{"type": "string", "description": "可选状态过滤：running/warm/stopped/orphan"},
-				"source_type": map[string]any{"type": "string", "description": "可选来源过滤：colab/ssh"},
-				"gpu_type":    map[string]any{"type": "string", "description": "可选显卡型号过滤，如 G4-Blackwell-96GB、L4-24GB、T4-16GB"},
+				"status":                   map[string]any{"type": "string", "maxLength": 32, "description": "可选状态过滤：running/warm/stopped/orphan"},
+				"source_type":              map[string]any{"type": "string", "maxLength": 32, "description": "可选来源过滤：colab/ssh"},
+				"gpu_type":                 map[string]any{"type": "string", "maxLength": 64, "description": "可选显卡型号过滤，如 G4-Blackwell-96GB、L4-24GB、T4-16GB"},
+				"include_retained_stopped": map[string]any{"type": "boolean", "description": "是否包含 72 小时对账留痕的已确认停机云卡（默认 false；当显式筛选 status=stopped 时自动包含）"},
 			}),
 		},
 		{
 			Name:        "list_models",
 			Description: "分页查询在线模型部署的节点、协议和接入地址。默认最多返回 200 条，total 是筛选后的总数。按创建时间及部署编号倒序排列。",
 			InputSchema: paginatedListSchema(map[string]any{
-				"protocol": map[string]any{"type": "string", "description": "可选协议过滤：openai-chat/openai-image/openai-video/openai-audio"},
+				"protocol": map[string]any{"type": "string", "maxLength": 64, "description": "可选协议过滤：openai-chat/openai-image/openai-video/openai-audio"},
 			}),
 		},
 		{
@@ -693,7 +825,7 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"category": map[string]any{"type": "string", "description": "分类不区分大小写，如 llm/uncensored/image/video/audio/custom，省略或填 all 查询全部"},
+					"category": map[string]any{"type": "string", "maxLength": 64, "description": "分类不区分大小写，如 llm/uncensored/image/video/audio/custom，省略或填 all 查询全部"},
 					"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": maxListPageSize, "default": defaultRecipePageSize, "description": "本页最多返回的条数，total 是筛选后的总数"},
 					"offset":   map[string]any{"type": "integer", "minimum": 0, "maximum": maxListPageOffset, "default": 0, "description": "按分类、名称和编号升序排列，跳过前多少条符合条件的配方"},
 				},
@@ -717,9 +849,9 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"node_id":         map[string]any{"type": "string", "description": "目标节点编号"},
+					"node_id":         map[string]any{"type": "string", "maxLength": 128, "description": "目标节点编号"},
 					"language":        map[string]any{"type": "string", "enum": []string{"bash", "python"}, "default": "bash"},
-					"code":            map[string]any{"type": "string", "description": "待执行命令或代码"},
+					"code":            map[string]any{"type": "string", "maxLength": 131072, "description": "待执行命令或代码（上限 128 KiB）"},
 					"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
 				},
 				"required":             []string{"node_id", "code"},
@@ -732,7 +864,7 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"min_vram_gb": map[string]any{"type": "number", "default": 16, "description": "所需最低显存（GB）"},
+					"min_vram_gb": map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 2048, "default": 16, "description": "所需最低显存（GB，大于 0 且不超过 2048）"},
 					"gpu_priority": map[string]any{
 						"type":     "array",
 						"maxItems": maxClaimGPUPriorityItems,
@@ -743,7 +875,7 @@ func ToolsSchema() []ToolDefinition {
 						},
 						"description": "优先显卡型号顺序（最多 16 项，单项不超过 64 字符，自动去重），如 [\"G4-Blackwell-96GB\",\"A100-80GB\",\"L4\"]",
 					},
-					"holder": map[string]any{"type": "string", "description": "可选独占锁持有人标识（留空则不加独占锁）"},
+					"holder": map[string]any{"type": "string", "maxLength": 128, "description": "可选独占锁持有人标识（留空则不加独占锁）"},
 				},
 				"additionalProperties": false,
 			},
@@ -754,9 +886,9 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"node_id": map[string]any{"type": "string", "description": "目标算力节点编号"},
-					"holder":  map[string]any{"type": "string", "description": "必填锁持有人标识（仅在当前持有人匹配时解除，严禁省略持有人强解他人独占锁）"},
-					"reason":  map[string]any{"type": "string", "description": "解除独占锁原因说明"},
+					"node_id": map[string]any{"type": "string", "maxLength": 128, "description": "目标算力节点编号"},
+					"holder":  map[string]any{"type": "string", "maxLength": 128, "description": "必填锁持有人标识（仅在当前持有人匹配时解除，严禁省略持有人强解他人独占锁）"},
+					"reason":  map[string]any{"type": "string", "maxLength": 512, "description": "解除独占锁原因说明"},
 				},
 				"required":             []string{"node_id", "holder"},
 				"additionalProperties": false,
@@ -768,12 +900,12 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"node_id":      map[string]any{"type": "string", "description": "目标算力节点编号"},
+					"node_id":      map[string]any{"type": "string", "maxLength": 128, "description": "目标算力节点编号"},
 					"action":       map[string]any{"type": "string", "enum": []string{"unlock", "stop"}, "description": "动作类型：unlock=仅解除独占锁并保留节点与模型（须传 holder）；stop=停机回收节点并级联下线全部模型"},
 					"confirm_stop": map[string]any{"type": "boolean", "default": false, "description": "高危停机二次确认开关：设为 true（或 action=\"stop\" 且未传 confirm_stop=false）才允许真正停机回收并下线全部模型"},
 					"force":        map[string]any{"type": "boolean", "default": false, "description": "停机时是否强制忽略独占锁回收释放（仅停机动作生效，禁止与 action=\"unlock\" 混用）"},
-					"holder":       map[string]any{"type": "string", "description": "锁持有人标识（仅在 action=\"unlock\" 时必填，禁止与停机动作混用）"},
-					"reason":       map[string]any{"type": "string", "description": "停机回收或解除独占锁说明"},
+					"holder":       map[string]any{"type": "string", "maxLength": 128, "description": "锁持有人标识（仅在 action=\"unlock\" 时必填，禁止与停机动作混用）"},
+					"reason":       map[string]any{"type": "string", "maxLength": 512, "description": "停机回收或解除独占锁说明"},
 				},
 				"required":             []string{"node_id"},
 				"additionalProperties": false,
@@ -785,8 +917,8 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"recipe_id":           map[string]any{"type": "string", "description": "模型配方编号（可先通过 list_recipes 获取）"},
-					"node_id":             map[string]any{"type": "string", "description": "可选指定目标节点编号（留空自动优选空闲显卡）"},
+					"recipe_id":           map[string]any{"type": "string", "maxLength": 128, "description": "模型配方编号（可先通过 list_recipes 获取）"},
+					"node_id":             map[string]any{"type": "string", "maxLength": 128, "description": "可选指定目标节点编号（留空自动优选空闲显卡）"},
 					"params":              map[string]any{"type": "object", "description": "可选部署参数覆盖（如 quantization/max_model_len/port）"},
 					"force_override":      map[string]any{"type": "boolean", "default": false, "description": "是否强制忽略显存与磁盘安全防爆上限（省略 confirm_locked_node 时兼容旧版覆锁；严禁与 confirm_locked_node=false 同时传入）"},
 					"confirm_locked_node": map[string]any{"type": "boolean", "default": false, "description": "是否显式确认在已被独占认领的指定节点上继续部署（无需关闭显存防爆检查；严禁与 force_override=true 反向冲突传入 false）"},
@@ -801,8 +933,8 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"node_id": map[string]any{"type": "string", "description": "目标算力节点编号"},
-					"path":    map[string]any{"type": "string", "default": "", "description": "相对工作目录路径（留空为默认根目录）"},
+					"node_id": map[string]any{"type": "string", "maxLength": 128, "description": "目标算力节点编号"},
+					"path":    map[string]any{"type": "string", "maxLength": 512, "default": "", "description": "相对工作目录路径（留空为默认根目录）"},
 				},
 				"required":             []string{"node_id"},
 				"additionalProperties": false,
@@ -916,32 +1048,66 @@ func validateJSONRPCID(raw json.RawMessage) (any, error) {
 	}
 }
 
+type rpcDispatchMeta struct {
+	methodTag string
+	auditCode int
+	auditErr  string
+}
+
 // HandleJSONRPC 解析并执行单条 JSON-RPC 2.0 MCP 请求，返回响应字节流及是否为无需回包的通知。
 // 严格遵循 JSON-RPC 2.0：仅当请求对象中完全缺少 "id" 字段时视为通知（返 202 空体）；显式 "id": null 仍视为请求并回显 "id": null。
 func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) ([]byte, bool) {
+	resp, isNotif, _ := s.handleJSONRPCWithMeta(ctx, rawBody)
+	return resp, isNotif
+}
+
+// handleJSONRPCWithMeta 单次解析 JSON-RPC 请求并同步返回审计所需方法标签与状态摘要，消除 HTTP 层重复解析与反序列化开销。
+func (s *Service) handleJSONRPCWithMeta(ctx context.Context, rawBody []byte) ([]byte, bool, rpcDispatchMeta) {
 	if s == nil {
-		return rpcErr(nil, -32000, "MCP 服务尚未初始化，请稍后重试"), false
+		msg := "MCP 服务尚未初始化，请稍后重试"
+		return rpcErr(nil, -32000, msg), false, rpcDispatchMeta{methodTag: "mcp.invalid", auditCode: http.StatusBadRequest, auditErr: msg}
 	}
 	var req rpcRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
-		return rpcErr(nil, -32700, "JSON-RPC 报文解析失败，请检查请求体格式"), false
+		msg := "JSON-RPC 报文解析失败，请检查请求体格式"
+		return rpcErr(nil, -32700, msg), false, rpcDispatchMeta{methodTag: "mcp.invalid", auditCode: http.StatusBadRequest, auditErr: msg}
 	}
+	rawMethod := strings.TrimSpace(req.Method)
+	methodTag := "mcp.invalid"
+	if rawMethod != "" {
+		methodTag = sanitizeAuditMethod(rawMethod)
+	}
+	var parsedToolName string
+	if rawMethod == "tools/call" && len(req.Params) > 0 {
+		var tp struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(req.Params, &tp) == nil && strings.TrimSpace(tp.Name) != "" {
+			parsedToolName = strings.TrimSpace(tp.Name)
+			methodTag = sanitizeAuditMethod("tools/call:" + parsedToolName)
+		}
+	}
+
 	hasID := len(req.ID) > 0
 	var idVal any
 	if hasID {
 		var idErr error
 		idVal, idErr = validateJSONRPCID(req.ID)
 		if idErr != nil {
-			return rpcErr(nil, -32600, "无效的 JSON-RPC 2.0 请求编号 id（仅允许 null、数字或不超过 256 字节的字符串）"), false
+			msg := "无效的 JSON-RPC 2.0 请求编号 id（仅允许 null、数字或不超过 256 字节的字符串）"
+			return rpcErr(nil, -32600, msg), false, rpcDispatchMeta{methodTag: methodTag, auditCode: http.StatusBadRequest, auditErr: msg}
 		}
 	}
-	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
-		return rpcErr(idVal, -32600, "无效的 JSON-RPC 2.0 请求（缺少 jsonrpc=2.0 或 method）"), false
+	if req.JSONRPC != "2.0" || rawMethod == "" {
+		msg := "无效的 JSON-RPC 2.0 请求（缺少 jsonrpc=2.0 或 method）"
+		return rpcErr(idVal, -32600, msg), false, rpcDispatchMeta{methodTag: methodTag, auditCode: http.StatusBadRequest, auditErr: msg}
 	}
 
-	// JSON-RPC 2.0 通知帧：请求对象中完全未提供 "id" 成员，服务端不得返回响应体（HTTP 202 Accepted）。
+	// JSON-RPC 2.0 通知帧：请求对象中完全未提供 "id" 成员，服务端不得返回响应体（HTTP 202 Accepted），
+	// 审计方法标签显式加 notification: 前缀，避免未执行工具调用的通知帧在审计流水中伪装成已执行调用。
 	if !hasID {
-		return nil, true
+		notifTag := sanitizeAuditMethod("notification:" + methodTag)
+		return nil, true, rpcDispatchMeta{methodTag: notifTag, auditCode: http.StatusAccepted}
 	}
 
 	switch req.Method {
@@ -955,27 +1121,35 @@ func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) ([]byte, bo
 				"name":    "colab-nexus-v2",
 				"version": core.Version,
 			},
-		}), false
+		}), false, rpcDispatchMeta{methodTag: methodTag, auditCode: http.StatusOK}
 	case "ping":
-		return rpcOK(idVal, map[string]any{}), false
+		return rpcOK(idVal, map[string]any{}), false, rpcDispatchMeta{methodTag: methodTag, auditCode: http.StatusOK}
 	case "tools/list":
 		return rpcOK(idVal, map[string]any{
 			"tools": ToolsSchemaForScope(isReadOnlyScope(ctx)),
-		}), false
+		}), false, rpcDispatchMeta{methodTag: methodTag, auditCode: http.StatusOK}
 	case "tools/call":
-		return s.handleToolCall(ctx, idVal, req.Params), false
+		resp, auditCode, auditErr := s.handleToolCallWithMeta(ctx, idVal, req.Params)
+		return resp, false, rpcDispatchMeta{methodTag: methodTag, auditCode: auditCode, auditErr: auditErr}
 	default:
-		return rpcErr(idVal, -32601, fmt.Sprintf("不支持的 MCP 方法：%s", sanitizeAuditMethod(req.Method))), false
+		msg := fmt.Sprintf("不支持的 MCP 方法：%s", sanitizeAuditMethod(req.Method))
+		return rpcErr(idVal, -32601, msg), false, rpcDispatchMeta{methodTag: methodTag, auditCode: http.StatusBadRequest, auditErr: msg}
 	}
 }
 
 func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.RawMessage) []byte {
+	resp, _, _ := s.handleToolCallWithMeta(ctx, id, rawParams)
+	return resp
+}
+
+func (s *Service) handleToolCallWithMeta(ctx context.Context, id any, rawParams json.RawMessage) ([]byte, int, string) {
 	var params struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
 	}
 	if len(rawParams) == 0 || json.Unmarshal(rawParams, &params) != nil || strings.TrimSpace(params.Name) == "" {
-		return rpcErr(id, -32602, "tools/call 必须提供非空工具名称 name")
+		msg := "tools/call 必须提供非空工具名称 name"
+		return rpcErr(id, -32602, msg), http.StatusBadRequest, msg
 	}
 	if params.Arguments == nil {
 		params.Arguments = map[string]any{}
@@ -983,11 +1157,13 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 
 	toolName := strings.TrimSpace(params.Name)
 	if isReadOnlyScope(ctx) && IsWriteTool(toolName) {
-		return rpcErr(id, ErrCodeForbidden, fmt.Sprintf("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具「%s」，请更换包含完整 mcp 作用域的密钥", sanitizeAuditMethod(toolName)))
+		msg := fmt.Sprintf("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具「%s」，请更换包含完整 mcp 作用域的密钥", sanitizeAuditMethod(toolName))
+		return rpcErr(id, ErrCodeForbidden, msg), http.StatusForbidden, msg
 	}
 
 	if err := validateToolArguments(toolName, params.Arguments); err != nil {
-		return rpcOK(id, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": err.Error()}}})
+		msg := err.Error()
+		return rpcOK(id, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": msg}}}), http.StatusBadRequest, msg
 	}
 	var data map[string]any
 	var err error
@@ -1017,7 +1193,8 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 	case "list_remote_files":
 		data, err = s.toolListRemoteFiles(ctx, params.Arguments)
 	default:
-		return rpcErr(id, -32602, fmt.Sprintf("未注册的 MCP 工具：%s", sanitizeAuditMethod(params.Name)))
+		msg := fmt.Sprintf("未注册的 MCP 工具：%s", sanitizeAuditMethod(params.Name))
+		return rpcErr(id, -32602, msg), http.StatusBadRequest, msg
 	}
 
 	if err != nil {
@@ -1025,14 +1202,73 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 		return rpcOK(id, map[string]any{
 			"isError": true,
 			"content": []map[string]any{{"type": "text", "text": safeMsg}},
+		}), http.StatusBadRequest, safeMsg
+	}
+	return marshalBoundedToolOK(id, toolName, data), http.StatusOK, ""
+}
+
+// truncateUTF8Bytes 按最大字节数安全截断 UTF-8 文本，绝不在多字节字符中间切分。
+func truncateUTF8Bytes(raw string, maxBytes int, suffix string) (string, bool) {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw, false
+	}
+	cut := maxBytes - len(suffix)
+	if cut < 0 {
+		cut = 0
+	}
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return raw[:cut] + suffix, true
+}
+
+// marshalBoundedToolOK 对 MCP 工具结果施加 2 MiB 响应体硬上限，避免超大载荷在 content.text 与 structuredContent 双份序列化下放大触发 OOM。
+func marshalBoundedToolOK(id any, toolName string, data map[string]any) []byte {
+	encode := func(payload map[string]any, indent bool) []byte {
+		var textBytes []byte
+		if indent {
+			textBytes, _ = json.MarshalIndent(payload, "", "  ")
+		} else {
+			textBytes, _ = json.Marshal(payload)
+		}
+		return rpcOK(id, map[string]any{
+			"isError":           false,
+			"content":           []map[string]any{{"type": "text", "text": string(textBytes)}},
+			"structuredContent": payload,
 		})
 	}
-	pretty, _ := json.MarshalIndent(data, "", "  ")
-	return rpcOK(id, map[string]any{
-		"isError":           false,
-		"content":           []map[string]any{{"type": "text", "text": string(pretty)}},
-		"structuredContent": data,
-	})
+	compactRaw, _ := json.Marshal(data)
+	// 小载荷（<= 64 KiB）保留美观缩进，大载荷自动切换紧凑 JSON 避免空白翻倍。
+	if len(compactRaw) <= 64*1024 {
+		if resp := encode(data, true); len(resp) <= maxMCPResponseBytes {
+			return resp
+		}
+	}
+	if resp := encode(data, false); len(resp) <= maxMCPResponseBytes {
+		return resp
+	}
+	// 超出 2 MiB 硬上限时，优先对顶层超长字符串字段按 UTF-8 边界安全截断并标注 truncated=true。
+	trimmed := make(map[string]any, len(data)+1)
+	const suffix = "\n…（MCP 响应超限已截断）"
+	for k, v := range data {
+		if s, ok := v.(string); ok && len(s) > maxMCPToolFieldBytes {
+			s, _ = truncateUTF8Bytes(s, maxMCPToolFieldBytes, suffix)
+			trimmed[k] = s
+			continue
+		}
+		trimmed[k] = v
+	}
+	trimmed["truncated"] = true
+	if resp := encode(trimmed, false); len(resp) <= maxMCPResponseBytes {
+		return resp
+	}
+	// 兜底硬顶：若非字符串结构仍超 2 MiB，返回精简可解析的截断摘要对象。
+	fallback := map[string]any{
+		"truncated": true,
+		"tool":      toolName,
+		"message":   "工具返回内容超过 2 MiB 响应体安全上限，已自动截断，请缩小查询范围或分页获取",
+	}
+	return encode(fallback, false)
 }
 
 // sanitizeAuditMethod 清洗并截断方法名/工具名至 128 个安全有效字符，防止只读密钥向审计列写入近 1 MiB 垃圾文本。
@@ -1080,9 +1316,9 @@ func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, ke
 	cleanKeyID := strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(keyID), ""), "\x00", "")
 	cleanSource := strings.TrimSpace(clientSource)
 
-	// 所有未识别身份的匿名拒绝与前置限流（401/403/429 且 cleanKeyID == ""）统一归入匿名限流桶，
-	// 确保 s.deniedAudit 仅服务于已识别密钥（cleanKeyID != ""）的 403/429 审计，杜绝无凭证洪峰饿死已认证安全审计。
-	isAnonUnauth := cleanKeyID == "" && (statusCode == http.StatusUnauthorized || statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden)
+	// 所有未识别身份的匿名拒绝、前置限流与存储故障（401/403/429/503 且 cleanKeyID == ""）统一归入匿名限流桶，
+	// 确保 s.deniedAudit 仅服务于已识别密钥（cleanKeyID != ""）的 403/429 审计，并阻断存储抖动时 503 审计反噬数据库。
+	isAnonUnauth := cleanKeyID == "" && (statusCode == http.StatusUnauthorized || statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden || statusCode == http.StatusServiceUnavailable)
 	isExpiredKey := statusCode == http.StatusUnauthorized && cleanKeyID != ""
 	isDeniedOrLimited := cleanKeyID != "" && (statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests)
 	isSampledReject := isAnonUnauth || isExpiredKey || isDeniedOrLimited

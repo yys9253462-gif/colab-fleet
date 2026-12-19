@@ -113,6 +113,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
       proxyInput.value = "";
       queryClient.setQueryData(queryKey, saved);
       void queryClient.invalidateQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
       ui.notify("success", "已清空全局默认出口代理");
     },
     onError: error => ui.notify("error", "清空默认代理失败", error.message)
@@ -124,6 +125,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
       hfTokenInput.value = "";
       queryClient.setQueryData(queryKey, saved);
       void queryClient.invalidateQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
       ui.notify("success", "已清空 HuggingFace 门禁访问令牌");
     },
     onError: error => ui.notify("error", "清空 HuggingFace 令牌失败", error.message)

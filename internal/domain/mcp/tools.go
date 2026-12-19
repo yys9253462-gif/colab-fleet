@@ -243,7 +243,9 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 		}
 		return balances[i].CUBalance > balances[j].CUBalance
 	})
-	if len(balances) > 200 {
+	totalAccounts := len(balances)
+	truncated := totalAccounts > 200
+	if truncated {
 		balances = balances[:200]
 	}
 	items := make([]map[string]any, 0, len(balances))
@@ -254,7 +256,13 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 			"burn_rate_per_hour": math.Round(a.BurnRatePerHour*100) / 100, "updated_at": a.UpdatedAt,
 		})
 	}
-	return map[string]any{"items": items, "total": len(items)}, nil
+	// 保留 total=len(items) 兼容既有契约，同时返回 total_accounts（截断前真实总数）与 truncated 标记。
+	return map[string]any{
+		"items":          items,
+		"total":          len(items),
+		"total_accounts": totalAccounts,
+		"truncated":      truncated,
+	}, nil
 }
 
 const (
@@ -345,12 +353,18 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 	statusFilter, _ := args["status"].(string)
 	sourceFilter, _ := args["source_type"].(string)
 	gpuFilter, _ := args["gpu_type"].(string)
+	includeRetained, _ := args["include_retained_stopped"].(bool)
 	return s.readModeScopedListPage(ctx, args, func(mode string) listQuery {
 		clauses := []string{"mode = ?"}
 		qArgs := []any{mode}
-		if v := strings.TrimSpace(statusFilter); v != "" {
+		cleanStatus := strings.TrimSpace(statusFilter)
+		if cleanStatus != "" {
 			clauses = append(clauses, "status = ?")
-			qArgs = append(qArgs, v)
+			qArgs = append(qArgs, cleanStatus)
+		}
+		// 与 pool_overview / PoolStats 同口径：默认排除 72 小时对账留痕的已确认停机云卡，除非显式查询 stopped 或传 include_retained_stopped=true。
+		if cleanStatus != "stopped" && !includeRetained {
+			clauses = append(clauses, "NOT (LOWER(COALESCE(source_type, 'colab')) = 'colab' AND status = 'stopped' AND COALESCE(verified_stopped, 0) = 1)")
 		}
 		if v := strings.TrimSpace(sourceFilter); v != "" {
 			clauses = append(clauses, "source_type = ?")
@@ -363,15 +377,16 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 		return listQuery{
 			columns: `id, name, source_type, COALESCE(account_id, ''), gpu_type,
 	             vram_total_gb, vram_used_gb, gpu_util_percent, cu_per_hour,
-	             status, COALESCE(lock_holder, ''), updated_at`,
+	             status, COALESCE(verified_stopped, 0), COALESCE(lock_holder, ''), updated_at`,
 			from:    " FROM pool_nodes WHERE " + strings.Join(clauses, " AND "),
 			orderBy: "updated_at DESC, id DESC",
 			args:    qArgs,
 		}
 	}, func(rows *sql.Rows) (map[string]any, error) {
 		var id, name, src, accID, gpu, st, holder, updatedAt string
+		var verifiedInt int
 		var vt, vu, util, rate float64
-		if scanErr := rows.Scan(&id, &name, &src, &accID, &gpu, &vt, &vu, &util, &rate, &st, &holder, &updatedAt); scanErr != nil {
+		if scanErr := rows.Scan(&id, &name, &src, &accID, &gpu, &vt, &vu, &util, &rate, &st, &verifiedInt, &holder, &updatedAt); scanErr != nil {
 			return nil, scanErr
 		}
 		return map[string]any{
@@ -385,6 +400,7 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 			"gpu_util_percent": util,
 			"cu_per_hour":      rate,
 			"status":           st,
+			"verified_stopped": verifiedInt == 1,
 			"lock_holder":      holder,
 			"updated_at":       updatedAt,
 		}, nil
@@ -539,7 +555,30 @@ func (s *Service) toolExecCode(ctx context.Context, args map[string]any) (map[st
 	if s.runCode == nil {
 		return nil, fmt.Errorf("当前未挂载远程命令执行器，请联系管理员启用工作台执行通道")
 	}
-	return s.runCode(ctx, strings.TrimSpace(nodeID), lang, code, timeoutSec)
+	res, err := s.runCode(ctx, strings.TrimSpace(nodeID), lang, code, timeoutSec)
+	if err != nil || res == nil {
+		return res, err
+	}
+	// 对远端命令超长输出按 UTF-8 边界安全截断至 256 KiB，避免在 MCP JSON-RPC 层双份序列化膨胀。
+	const truncSuffix = "\n…（输出过长，MCP 响应已截断）"
+	out := make(map[string]any, len(res)+1)
+	truncated := false
+	for k, v := range res {
+		if (k == "stdout" || k == "stderr") && v != nil {
+			if s, ok := v.(string); ok {
+				if cut, did := truncateUTF8Bytes(s, maxMCPToolFieldBytes, truncSuffix); did {
+					out[k] = cut
+					truncated = true
+					continue
+				}
+			}
+		}
+		out[k] = v
+	}
+	if truncated {
+		out["truncated"] = true
+	}
+	return out, nil
 }
 
 func (s *Service) toolClaimOrRaceGPU(ctx context.Context, args map[string]any) (map[string]any, error) {

@@ -341,6 +341,7 @@ const pruneMutation = useMutation({
       "系统操作审计与账号余额批次不受影响"
     );
     void queryClient.invalidateQueries({ queryKey: ["ledger-summary"] });
+    void queryClient.invalidateQueries({ queryKey: ["ledger-summary-30d"] });
     void queryClient.invalidateQueries({ queryKey: ["ledger-records"] });
   },
   onError: (err) => ui.notify("error", "清理历史流水失败", err instanceof Error ? err.message : "")

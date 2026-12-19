@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	_ "modernc.org/sqlite"
@@ -86,16 +88,19 @@ func Open(ctx context.Context, dbPath, databaseURL string) (*Store, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	// 迁移完成后再开只读池（只读连接无法建表）。打开失败不影响启动，读查询回退到主连接。
+	// 迁移完成后再开只读池（只读连接无法建表）。打开或探针失败时输出告警并降级回退到主连接，避免静默退化无从定位。
 	if ro, roErr := sql.Open("sqlite", buildSQLiteDSN(dbPath, true)); roErr == nil {
 		ro.SetMaxOpenConns(3)
 		ro.SetMaxIdleConns(3)
 		ro.SetConnMaxIdleTime(10 * time.Minute)
-		if ro.PingContext(ctx) == nil {
+		if pingErr := ro.PingContext(ctx); pingErr == nil {
 			store.ReadSQL = ro
 		} else {
+			slog.Warn("SQLite 只读连接池连通探针失败，已降级回退至主写连接池", "path", dbPath, "error", pingErr)
 			_ = ro.Close()
 		}
+	} else {
+		slog.Warn("SQLite 只读连接池初始化失败，已降级回退至主写连接池", "path", dbPath, "error", roErr)
 	}
 	return store, nil
 }
@@ -158,6 +163,8 @@ var postgresFinancialRealColumns = []postgresColumnSpec{
 
 const (
 	postgresFinancialAlterLockTimeoutSQL = "SET LOCAL lock_timeout = '5s'"
+	postgresAdvisoryLockWaitTimeout      = 60 * time.Second
+	postgresAdvisoryUnlockTimeout        = 5 * time.Second
 	maxRetryBackoffDelay                 = 5 * time.Second
 )
 
@@ -234,13 +241,12 @@ func (s *Store) upgradePostgresTableFinancialColumns(ctx context.Context, table 
 	}
 	defer tx.Rollback()
 
-	// 先设置事务级锁等待超时，避免持锁/等锁阻塞线上查询形成连接池雪崩。
-	if _, err := tx.ExecContext(ctx, postgresFinancialAlterLockTimeoutSQL); err != nil {
-		return fmt.Errorf("设置表 %s 财务列升级 lock_timeout 失败: %w", table, err)
-	}
-	// Goose 在 Up 返回后已释放迁移锁，后置精度校准跨副本串行互斥。
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1852143733, 24)"); err != nil {
-		return fmt.Errorf("获取表 %s 财务列升级锁失败: %w", table, err)
+	// 先在独立 60 秒上下文下获取跨副本串行咨询锁（与 Goose 会话锁超时对齐），避免被后续 5 秒表级 DDL lock_timeout 误杀副副本启动。
+	lockCtx, lockCancel := context.WithTimeout(ctx, postgresAdvisoryLockWaitTimeout)
+	_, lockErr := tx.ExecContext(lockCtx, "SELECT pg_advisory_xact_lock(1852143733, 24)")
+	lockCancel()
+	if lockErr != nil {
+		return fmt.Errorf("获取表 %s 财务列升级锁失败: %w", table, lockErr)
 	}
 	// 持锁后二次复核列类型，保证并发滚动升级严格幂等。
 	pending, err := findPostgresRealColumns(ctx, tx, table, cols)
@@ -251,6 +257,10 @@ func (s *Store) upgradePostgresTableFinancialColumns(ctx context.Context, table 
 		return tx.Commit()
 	}
 
+	// 仅在真正执行表级 ALTER TABLE 前收紧事务级锁等待超时至 5 秒，避免 DDL 排队阻塞线上查询形成连接池雪崩。
+	if _, err := tx.ExecContext(ctx, postgresFinancialAlterLockTimeoutSQL); err != nil {
+		return fmt.Errorf("设置表 %s 财务列升级 lock_timeout 失败: %w", table, err)
+	}
 	clauses := make([]string, 0, len(pending))
 	for _, col := range pending {
 		clauses = append(clauses, fmt.Sprintf("ALTER COLUMN %s TYPE DOUBLE PRECISION USING %s::double precision", col, col))
@@ -284,20 +294,23 @@ const postgresUTCTimelineKeySQL = `CASE WHEN length(created_at) >= 19
 
 type postgresTimelineIndexSpec struct {
 	Name            string
+	TempName        string
 	SkipLeadingCols int
-	CreateSQL       string
+	CreateConcSQL   string
 }
 
 var postgresTimelineCollateCSpecs = []postgresTimelineIndexSpec{
 	{
 		Name:            "idx_ledger_mode_timeline",
+		TempName:        "idx_ledger_mode_timeline_s62_c",
 		SkipLeadingCols: 1,
-		CreateSQL:       `CREATE INDEX idx_ledger_mode_timeline ON ledger_records(mode, (` + postgresUTCTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC)`,
+		CreateConcSQL:   `CREATE INDEX CONCURRENTLY idx_ledger_mode_timeline_s62_c ON ledger_records(mode, (` + postgresUTCTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC)`,
 	},
 	{
 		Name:            "idx_audit_timeline",
+		TempName:        "idx_audit_timeline_s62_c",
 		SkipLeadingCols: 0,
-		CreateSQL:       `CREATE INDEX idx_audit_timeline ON audit_logs((` + postgresUTCTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC)`,
+		CreateConcSQL:   `CREATE INDEX CONCURRENTLY idx_audit_timeline_s62_c ON audit_logs((` + postgresUTCTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC)`,
 	},
 }
 
@@ -309,7 +322,7 @@ func isPostgresTimelineIndexCollateC(ctx context.Context, q columnTypeQuerier, s
 		JOIN pg_index ix ON ix.indexrelid = c.oid
 		JOIN unnest(ix.indcollation) WITH ORDINALITY AS ic(colloid, ord) ON ic.ord > $2
 		JOIN pg_collation coll ON coll.oid = ic.colloid
-		WHERE n.nspname = current_schema() AND c.relname = $1
+		WHERE n.nspname = current_schema() AND c.relname = $1 AND ix.indisvalid AND ix.indisready
 	), FALSE)`
 	var aligned bool
 	err := q.QueryRowContext(ctx, checkQuery, spec.Name, spec.SkipLeadingCols).Scan(&aligned)
@@ -343,31 +356,62 @@ func (s *Store) ensurePostgresUTCTimelineCollateCIndexes(ctx context.Context) er
 	return nil
 }
 
+// rebuildPostgresTimelineIndexCollateC 采用零阻塞在线协议重建 COLLATE "C" 时间线索引：
+// 1. 在独立物理连接上以 60 秒超时获取会话级咨询锁（不受 5 秒表锁超时误杀）；
+// 2. 事务外执行 DROP/CREATE INDEX CONCURRENTLY 构建临时新索引，再非阻塞移除旧索引（全程零 ACCESS EXCLUSIVE 长锁与零无索引空窗）；
+// 3. 仅用短事务（SET LOCAL lock_timeout = '5s'）执行毫秒级 ALTER INDEX RENAME 完成原子切换。
 func (s *Store) rebuildPostgresTimelineIndexCollateC(ctx context.Context, spec postgresTimelineIndexSpec) error {
-	tx, err := s.SQL.BeginTx(ctx, nil)
+	conn, err := s.SQL.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("启动时间线索引 %s 对齐事务失败: %w", spec.Name, err)
+		return fmt.Errorf("获取时间线索引 %s 对齐专用连接失败: %w", spec.Name, err)
 	}
-	defer tx.Rollback()
+	defer conn.Close()
 
-	if _, err := tx.ExecContext(ctx, postgresFinancialAlterLockTimeoutSQL); err != nil {
-		return fmt.Errorf("设置时间线索引 %s 对齐 lock_timeout 失败: %w", spec.Name, err)
+	lockCtx, lockCancel := context.WithTimeout(ctx, postgresAdvisoryLockWaitTimeout)
+	_, lockErr := conn.ExecContext(lockCtx, "SELECT pg_advisory_lock(1852143733, 25)")
+	lockCancel()
+	if lockErr != nil {
+		return fmt.Errorf("获取时间线索引 %s 对齐会话咨询锁失败: %w", spec.Name, lockErr)
 	}
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1852143733, 25)"); err != nil {
-		return fmt.Errorf("获取时间线索引 %s 对齐咨询锁失败: %w", spec.Name, err)
-	}
-	aligned, err := isPostgresTimelineIndexCollateC(ctx, tx, spec)
+	defer func() {
+		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), postgresAdvisoryUnlockTimeout)
+		defer unlockCancel()
+		if _, unlockErr := conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(1852143733, 25)"); unlockErr != nil {
+			slog.Warn("释放时间线索引对齐会话咨询锁失败", "index", spec.Name, "error", unlockErr)
+		}
+	}()
+
+	aligned, err := isPostgresTimelineIndexCollateC(ctx, conn, spec)
 	if err != nil {
 		return err
 	}
 	if aligned {
-		return tx.Commit()
+		return nil
 	}
-	if _, err := tx.ExecContext(ctx, "DROP INDEX IF EXISTS "+spec.Name); err != nil {
-		return fmt.Errorf("移除旧版时间线索引 %s 失败: %w", spec.Name, err)
+
+	// 先在事务外清理上次中断可能残留的无效临时索引，再非阻塞并发构建新的 COLLATE "C" 索引。
+	if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+spec.TempName); err != nil {
+		return fmt.Errorf("清理旧临时时间线索引 %s 失败: %w", spec.TempName, err)
 	}
-	if _, err := tx.ExecContext(ctx, spec.CreateSQL); err != nil {
-		return fmt.Errorf("重建 COLLATE \"C\" 时间线索引 %s 失败: %w", spec.Name, err)
+	if _, err := conn.ExecContext(ctx, spec.CreateConcSQL); err != nil {
+		return fmt.Errorf("并发构建 COLLATE \"C\" 时间线索引 %s 失败: %w", spec.TempName, err)
+	}
+	// 新索引已在线可用，此时再非阻塞移除旧非 C 索引，避免无索引空窗。
+	if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+spec.Name); err != nil {
+		return fmt.Errorf("并发移除旧版时间线索引 %s 失败: %w", spec.Name, err)
+	}
+
+	// 短事务仅执行毫秒级目录重命名，以 5 秒 lock_timeout 保护线上查询。
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("启动时间线索引 %s 重命名短事务失败: %w", spec.Name, err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, postgresFinancialAlterLockTimeoutSQL); err != nil {
+		return fmt.Errorf("设置时间线索引 %s 重命名 lock_timeout 失败: %w", spec.Name, err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("ALTER INDEX %s RENAME TO %s", spec.TempName, spec.Name)); err != nil {
+		return fmt.Errorf("重命名时间线索引 %s -> %s 失败: %w", spec.TempName, spec.Name, err)
 	}
 	return tx.Commit()
 }
@@ -392,13 +436,21 @@ func (s *Store) Close() error {
 	return errors.Join(readErr, writeErr)
 }
 
-// CheckpointWALPassive 对 SQLite 执行非阻塞 WAL 被动检查点，控制 WAL 文件体积膨胀且绝不阻塞并发读写。
+// CheckpointWALPassive 对 SQLite 执行非阻塞 WAL 被动检查点，控制 WAL 文件体积膨胀且绝不阻塞并发读写；
+// 当检查点受忙锁阻塞或仍有未回收帧时输出结构化告警，避免 WAL 持续膨胀无从观测。
 func (s *Store) CheckpointWALPassive(ctx context.Context) error {
 	if s == nil || s.SQL == nil || s.Dialect != DialectSQLite {
 		return nil
 	}
-	_, err := s.SQL.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
-	return err
+	var busy, logFrames, checkpointed int
+	if err := s.SQL.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 || checkpointed < logFrames {
+		slog.Warn("SQLite 被动 WAL 检查点未能回收全部帧，可能存在长耗时只读查询或未关闭游标",
+			"busy", busy, "log_frames", logFrames, "checkpointed_frames", checkpointed, "unreclaimed_frames", max(0, logFrames-checkpointed))
+	}
+	return nil
 }
 
 // buildSQLiteDSN 使用 url.URL 安全编码路径，启用 _txlock=immediate 与 WAL/页缓存调优，防范特殊路径字符及跨进程升级事务锁冲突。
@@ -422,6 +474,7 @@ func buildSQLiteDSN(dbPath string, readOnly bool) string {
 		q.Set("_txlock", "immediate")
 		q.Add("_pragma", "busy_timeout(15000)")
 		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "journal_size_limit(67108864)")
 		q.Add("_pragma", "foreign_keys(ON)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Add("_pragma", "cache_size(-16000)")
@@ -462,9 +515,14 @@ func RunWithRetry(ctx context.Context, maxRetries int, fn func() error) error {
 }
 
 // IsRetryableDBError 判断数据库临时锁冲突、死锁及事务序列化冲突，避免将暂时写入失败误判为业务失败。
+// 优先按 PostgreSQL 标准 SQLSTATE（40P01/40001）精确判定，不受服务端 lc_messages 语言设置影响。
 func IsRetryableDBError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && (pgErr.Code == "40P01" || pgErr.Code == "40001") {
+		return true
 	}
 	lower := strings.ToLower(err.Error())
 	for _, msg := range []string{"database is locked", "database table is locked", "database schema is locked", "database is busy", "sqlite_busy", "sqlite_locked", "sqlstate 40p01", "sqlstate 40001", "deadlock detected", "could not serialize access"} {

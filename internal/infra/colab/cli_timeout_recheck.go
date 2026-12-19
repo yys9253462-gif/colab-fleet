@@ -31,6 +31,7 @@ func cliNewTimedOut(err error) bool {
 type cliBillingBaseline struct {
 	known map[string]string // 申请前的端点与会话名
 	rate  float64
+	info  *CCUInfo // 刚核验通过的官方用量快照，供剪除过期本地别名复用
 }
 
 // isCLIUsagePassthroughErr 判断用量读取错误是否属于认证失效、账单受限、代理中断或上下文终止，
@@ -97,7 +98,7 @@ func (r *cliRecheckReader) readBaseline(ctx context.Context, rows []CLIListedSes
 		// 快照，不要拿旧基线把用户会话永久当作本任务无法归属的卡。
 		return nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead)
 	}
-	b := &cliBillingBaseline{known: make(map[string]string, len(rows)), rate: info.ConsumptionRateHourly}
+	b := &cliBillingBaseline{known: make(map[string]string, len(rows)), rate: info.ConsumptionRateHourly, info: info}
 	for _, s := range rows {
 		if s.Name == "" && !knownAnonymous {
 			return nil, errCLIUsageConflict

@@ -522,7 +522,7 @@ func (s *Service) sharedClearAllLockouts(ctx context.Context) (int, error) {
 	}
 
 	// 顺带有序清理残留的已过期行，但不计入活跃清除条数；若失败仅告警不影响已完成的活跃清理。
-	_ = db.RunWithRetry(opCtx, 2, func() error {
+	if cleanErr := db.RunWithRetry(opCtx, 2, func() error {
 		tx, txErr := s.store.SQL.BeginTx(opCtx, nil)
 		if txErr != nil {
 			return txErr
@@ -532,7 +532,9 @@ func (s *Service) sharedClearAllLockouts(ctx context.Context) (int, error) {
 			return err
 		}
 		return tx.Commit()
-	})
+	}); cleanErr != nil {
+		log.Printf("[星穹二代] 清理已过期共享防爆破记录告警（不影响已完成活跃清理）：%v", cleanErr)
+	}
 	return int(cleared), nil
 }
 

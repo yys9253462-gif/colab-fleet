@@ -134,31 +134,31 @@ func ApplyDesktopUpdate(args []string) error {
 	}
 	helper, data, target, stage, trustedHelper, pathErr := validateDesktopUpdatePaths(helper, data, target, stage, want)
 	if pathErr != nil {
-		// 若已确认当前进程为合法数据目录下的更新助手，记录失败状态并清理位于目标同目录的合法暂存文件，
-		// 避免原面板已关闭后状态卡死在 running 或磁盘残留大体积 .new 文件。
+		// 若已确认当前进程为合法数据目录下的更新助手，记录失败状态、清理暂存与未使用的整库快照，并解除抢卡挂起租约，
+		// 避免原面板已关闭后状态卡死在 running、抢卡任务被迫干等租约超时或磁盘残留大体积文件。
 		if trustedHelper {
 			cleanupTrustedDesktopStage(target, stage)
-			_ = setDesktopProgress(data, tag, "failed", "更新文件位置不匹配，已取消替换。请重新打开桌面版。", 0)
+			abortDesktopUpdateBeforeReplace(data, helper, tag, "更新文件位置不匹配，已取消替换。请重新打开桌面版。")
 		}
 		return pathErr
 	}
 	state := func(status, msg string) error { return setDesktopProgress(data, tag, status, msg, 0) }
 	wait, err := windows.WaitForSingleObject(parent, 60000)
 	if err != nil || wait != windows.WAIT_OBJECT_0 {
-		_ = state("failed", "原桌面进程尚未退出，已停止更换程序。")
 		_ = os.Remove(stage)
+		abortDesktopUpdateBeforeReplace(data, helper, tag, "原桌面进程尚未退出，已停止更换程序。")
 		return errors.New("等待原进程退出失败")
 	}
 	defer os.Remove(stage)
 	if !desktopHandoffConfirmed(gate) {
-		_ = state("failed", "未收到更新移交确认，已取消替换。")
+		abortDesktopUpdateBeforeReplace(data, helper, tag, "未收到更新移交确认，已取消替换。")
 		return errors.New("桌面更新未确认，已取消")
 	}
 	// 原进程退出后立刻独占持有 desktop.lock，全程保护摘要校验与程序替换，杜绝并发双击抢锁启动旧版。
 	releaseLock, lockErr := acquireDesktopUpdateLock(data, 5*time.Second)
 	if lockErr != nil {
 		msg := "更新未能锁定数据目录：" + lockErr.Error()
-		_ = state("failed", msg)
+		abortDesktopUpdateBeforeReplace(data, helper, tag, msg)
 		return errors.New(msg)
 	}
 	defer releaseLock()
@@ -166,16 +166,18 @@ func ApplyDesktopUpdate(args []string) error {
 	// 替换完成或失败准备拉起目标进程前显式释放实例锁，让被拉起的桌面进程正常持锁启动。
 	releaseLock()
 	if err != nil {
-		old, restartErr := startUpdatedDesktop(target, data, port)
+		// 程序尚未发生替换，不再需要保留整库备份快照。
+		cleanupDesktopBackupDatabase(helper)
+		old, restartErr := startManagedDesktop(target, data, port)
 		if restartErr == nil {
-			restartErr = waitDesktopReady(data, port, core.Version, old)
+			restartErr = waitDesktopReady(data, port, core.Version, old.proc)
 			if restartErr != nil {
-				terminateDesktopProcess(old)
+				old.terminate()
 			} else {
-				_ = old.Release()
-				approveDesktopSuspendedRaces(data)
+				old.release()
 			}
 		}
+		approveDesktopSuspendedRaces(data)
 		msg := "更新未能替换程序：" + err.Error()
 		if restartErr != nil {
 			msg += "。请重新打开桌面版。"
@@ -183,30 +185,31 @@ func ApplyDesktopUpdate(args []string) error {
 		_ = state("failed", msg)
 		return errors.New(msg)
 	}
-	proc, err := startUpdatedDesktop(target, data, port)
+	managed, err := startManagedDesktop(target, data, port)
 	if err == nil {
-		err = waitDesktopReady(data, port, tag, proc)
+		err = waitDesktopReady(data, port, tag, managed.proc)
 	}
 	if err == nil {
-		_ = proc.Release()
+		managed.release()
 		approveDesktopSuspendedRaces(data)
 		return state("succeeded", "桌面版已更新并通过就绪检查。")
 	}
-	terminateDesktopProcess(proc)
+	managed.terminate()
 	rollbackErr := restorePreviousDesktop(target, helper, data)
 	if rollbackErr == nil {
-		var old *os.Process
-		old, rollbackErr = startUpdatedDesktop(target, data, port)
+		var old *desktopManagedProcess
+		old, rollbackErr = startManagedDesktop(target, data, port)
 		if rollbackErr == nil {
-			rollbackErr = waitDesktopReady(data, port, core.Version, old)
+			rollbackErr = waitDesktopReady(data, port, core.Version, old.proc)
 			if rollbackErr != nil {
-				terminateDesktopProcess(old)
+				old.terminate()
 			} else {
-				_ = old.Release()
-				approveDesktopSuspendedRaces(data)
+				old.release()
 			}
 		}
 	}
+	// 无论回滚或重启是否成功，均立即释放抢卡挂起租约，避免用户重新打开旧版后仍被锁死长达 5 分钟。
+	approveDesktopSuspendedRaces(data)
 	msg := fmt.Sprintf("新版启动校验失败，旧程序和数据库备份在 %s。", filepath.Dir(helper))
 	if rollbackErr != nil {
 		msg += "旧版恢复未完成：" + rollbackErr.Error()
@@ -217,10 +220,44 @@ func ApplyDesktopUpdate(args []string) error {
 	return errors.New(msg)
 }
 
+// cleanupDesktopBackupDatabase 在程序未发生替换的早退/中止路径清理临时整库快照，避免备份目录残留数百 MB 副本。
+func cleanupDesktopBackupDatabase(helper string) {
+	if strings.TrimSpace(helper) == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(filepath.Dir(helper), "nexus_v2.db"))
+}
+
+// abortDesktopUpdateBeforeReplace 统一处理程序尚未替换时的早退收口：解除抢卡挂起租约、清理临时整库快照并记录失败态。
+func abortDesktopUpdateBeforeReplace(data, helper, tag, msg string) {
+	approveDesktopSuspendedRaces(data)
+	cleanupDesktopBackupDatabase(helper)
+	_ = setDesktopProgress(data, tag, "failed", msg, 0)
+}
+
 func applyDesktopCandidate(target, stage, want string) error {
-	f, err := os.Open(stage)
+	stagePtr, err := windows.UTF16PtrFromString(stage)
 	if err != nil {
 		return err
+	}
+	// 仅授予 FILE_SHARE_READ 共享位打开暂存文件，阻止校验期间他方并发改写。
+	h, err := windows.CreateFile(
+		stagePtr,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(h), stage)
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return errors.New("待安装文件类型异常")
 	}
 	sum := sha256.New()
 	_, err = io.Copy(sum, f)
@@ -242,6 +279,66 @@ func updatedDesktopCommand(exe, data string, port int) *exec.Cmd {
 	cmd.Env = append(cmd.Environ(), "COLAB_NEXUS_DATA_DIR="+data, "COLAB_NEXUS_PORT="+strconv.Itoa(port), "COLAB_NEXUS_NATIVE_RESUME=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	return cmd
+}
+
+// desktopManagedProcess 跟踪待校验的桌面进程及可选 Win32 作业对象（不启用关闭即杀，
+// 从而在就绪成功时仅释放作业句柄不误杀健康进程，在启动失败时可一键回收整棵子进程树）。
+type desktopManagedProcess struct {
+	proc *os.Process
+	job  windows.Handle
+}
+
+func (m *desktopManagedProcess) release() {
+	if m == nil {
+		return
+	}
+	if m.job != 0 {
+		_ = windows.CloseHandle(m.job)
+		m.job = 0
+	}
+	if m.proc != nil {
+		_ = m.proc.Release()
+		m.proc = nil
+	}
+}
+
+func (m *desktopManagedProcess) terminate() {
+	if m == nil {
+		return
+	}
+	if m.job != 0 {
+		_ = windows.TerminateJobObject(m.job, 1)
+		_ = windows.CloseHandle(m.job)
+		m.job = 0
+	}
+	if m.proc != nil {
+		terminateDesktopProcess(m.proc)
+		m.proc = nil
+	}
+}
+
+func startManagedDesktop(exe, data string, port int) (*desktopManagedProcess, error) {
+	proc, err := startUpdatedDesktop(exe, data, port)
+	if err != nil {
+		return nil, err
+	}
+	managed := &desktopManagedProcess{proc: proc}
+	job, jobErr := windows.CreateJobObject(nil, nil)
+	if jobErr == nil && job != 0 {
+		hProc, openErr := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(proc.Pid))
+		if openErr == nil {
+			assignErr := windows.AssignProcessToJobObject(job, hProc)
+			_ = windows.CloseHandle(hProc)
+			if assignErr == nil {
+				managed.job = job
+			} else {
+				_ = windows.CloseHandle(job)
+			}
+		} else {
+			_ = windows.CloseHandle(job)
+		}
+	}
+	return managed, nil
 }
 
 func startUpdatedDesktop(exe, data string, port int) (*os.Process, error) {
@@ -410,10 +507,20 @@ func cleanupTrustedDesktopStage(target, stage string) {
 	}
 }
 
-// terminateDesktopProcess 强制终止超时或校验失败的子进程并回收句柄，杜绝遗留失控幽灵实例。
+// terminateDesktopProcess 强制终止超时或校验失败的子进程及其整棵子进程树并回收句柄，杜绝遗留失控幽灵实例或孤儿窗口。
 func terminateDesktopProcess(proc *os.Process) {
 	if proc == nil {
 		return
+	}
+	// 先通过系统自带 taskkill /T /F 在父进程消失前按整棵进程树清理子孙进程，再兜底 Kill + Wait 回收句柄。
+	if proc.Pid > 0 {
+		if sysDir, err := windows.GetSystemDirectory(); err == nil && strings.TrimSpace(sysDir) != "" {
+			tkCtx, tkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			tk := exec.CommandContext(tkCtx, filepath.Join(sysDir, "taskkill.exe"), "/PID", strconv.Itoa(proc.Pid), "/T", "/F")
+			tk.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+			_ = tk.Run()
+			tkCancel()
+		}
 	}
 	_ = proc.Kill()
 	_, _ = proc.Wait()
@@ -505,11 +612,26 @@ func waitDesktopReadyWithTimeout(data string, preferredPort int, version string,
 		defer resp.Body.Close()
 		return resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(dest) == nil
 	}
+	pollTimer := time.NewTimer(250 * time.Millisecond)
+	if !pollTimer.Stop() {
+		select {
+		case <-pollTimer.C:
+		default:
+		}
+	}
+	defer pollTimer.Stop()
 	sleep := func() bool {
+		pollTimer.Reset(250 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			if !pollTimer.Stop() {
+				select {
+				case <-pollTimer.C:
+				default:
+				}
+			}
 			return false
-		case <-time.After(250 * time.Millisecond):
+		case <-pollTimer.C:
 			return true
 		}
 	}

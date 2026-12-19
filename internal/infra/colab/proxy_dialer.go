@@ -6,6 +6,7 @@ package colab
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -29,9 +30,11 @@ import (
 var ErrProxyAddressBlocked = errors.New("安全拦截：代理或目标地址命中云元数据、链路本地或受阻网段")
 
 const (
-	maxPinnedProxyDialAddrs  = 6
-	defaultProxyAttemptLimit = 5 * time.Second
-	minProxyAttemptBudget    = 2 * time.Second
+	maxPinnedProxyDialAddrs      = 6
+	defaultProxyAttemptLimit     = 5 * time.Second
+	minProxyAttemptBudget        = 2 * time.Second
+	defaultProxyTotalDialBudget  = 20 * time.Second
+	maxProxyConnectResponseBytes = 64 << 10
 )
 
 type proxyHostResolver interface {
@@ -46,15 +49,18 @@ var (
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("169.254.0.0/16"),
 		netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
+		netip.MustParsePrefix("192.88.99.0/24"),
 		netip.MustParsePrefix("224.0.0.0/4"),
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
 		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("::ffff:0:0:0/96"),
 		netip.MustParsePrefix("2001::/32"),
 		netip.MustParsePrefix("64:ff9b::/96"),
 		netip.MustParsePrefix("64:ff9b:1::/48"),
 		netip.MustParsePrefix("2002::/16"),
 		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fec0::/10"),
 		netip.MustParsePrefix("ff00::/8"),
 		netip.MustParsePrefix("fd00:ec2::254/128"),
 	}
@@ -193,8 +199,44 @@ func parseAndValidateOutboundProxyURL(raw string) (*url.URL, string, bool, error
 	return &normURL, clean, false, nil
 }
 
+// wrapProxyHandshakeErr 在代理 DNS/TLS/CONNECT/SOCKS5 握手阶段优先保留上下文取消与超时哨兵，其余错误脱敏返回。
+func wrapProxyHandshakeErr(ctx context.Context, action string, err error) error {
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return fmt.Errorf("%s已取消：%w", action, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%s超时：%w", action, context.DeadlineExceeded)
+	}
+	return fmt.Errorf("%s：%s", action, RedactSecrets(err.Error()))
+}
+
+// mergeDualStackAddrs 将已校验的 IPv4 与 IPv6 候选按 IPv4 优先合并，并在双栈均存在时至少为 IPv6 保留一个席位。
+func mergeDualStackAddrs(v4, v6 []string, limit int) []string {
+	if limit <= 0 {
+		return append(v4, v6...)
+	}
+	if len(v4)+len(v6) <= limit {
+		return append(v4, v6...)
+	}
+	if len(v6) == 0 {
+		return v4[:min(len(v4), limit)]
+	}
+	if len(v4) == 0 {
+		return v6[:min(len(v6), limit)]
+	}
+	maxV4 := limit - 1
+	if len(v4) < maxV4 {
+		maxV4 = len(v4)
+	}
+	remV6 := limit - maxV4
+	out := make([]string, 0, limit)
+	out = append(out, v4[:maxV4]...)
+	out = append(out, v6[:min(len(v6), remV6)]...)
+	return out
+}
+
 // resolveAndPinSafeProxyAddrs 对主机执行 DNS 实解析并逐一校验全部返回 IP（阻断云元数据/链路本地/未指定/组播），
-// 返回按 IPv4 优先排序去重后的安全地址列表，用于拨号锁址彻底阻断 DNS 重绑定绕过。
+// 返回按 IPv4 优先并保留 IPv6 席位的安全地址列表，用于拨号锁址彻底阻断 DNS 重绑定绕过。
 func resolveAndPinSafeProxyAddrs(ctx context.Context, host string) ([]string, error) {
 	if err := validateOutboundProxyHostStatic(host); err != nil {
 		return nil, err
@@ -213,7 +255,7 @@ func resolveAndPinSafeProxyAddrs(ctx context.Context, host string) ([]string, er
 	defer cancel()
 	addrs, err := currentProxyResolver().LookupNetIP(lookupCtx, "ip", clean)
 	if err != nil {
-		return nil, fmt.Errorf("解析主机地址失败：%s", RedactSecrets(err.Error()))
+		return nil, wrapProxyHandshakeErr(ctx, "解析主机地址失败", err)
 	}
 	if len(addrs) == 0 {
 		return nil, errors.New("域名未解析到有效网络地址")
@@ -235,11 +277,30 @@ func resolveAndPinSafeProxyAddrs(ctx context.Context, host string) ([]string, er
 			}
 		}
 	}
-	ordered := append(v4, v6...)
-	if len(ordered) > maxPinnedProxyDialAddrs {
-		ordered = ordered[:maxPinnedProxyDialAddrs]
+	return mergeDualStackAddrs(v4, v6, maxPinnedProxyDialAddrs), nil
+}
+
+func filterPinnedIPsForNetwork(network string, ips []string) []string {
+	switch strings.ToLower(strings.TrimSpace(network)) {
+	case "tcp4", "udp4", "ip4":
+		out := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			if a, err := netip.ParseAddr(ip); err == nil && a.Unmap().Is4() {
+				out = append(out, ip)
+			}
+		}
+		return out
+	case "tcp6", "udp6", "ip6":
+		out := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			if a, err := netip.ParseAddr(ip); err == nil && a.Unmap().Is6() {
+				out = append(out, ip)
+			}
+		}
+		return out
+	default:
+		return ips
 	}
-	return ordered, nil
 }
 
 // ValidateServiceHost 用于允许本机隧道或内网的受管目标，禁止云服务保留地址。
@@ -265,21 +326,34 @@ func newPinnedSafeDialContext(base *net.Dialer) DialContextFunc {
 		if err != nil {
 			return nil, err
 		}
-		return dialPinnedIPList(ctx, base.DialContext, network, pinnedIPs, port)
+		filtered := filterPinnedIPsForNetwork(network, pinnedIPs)
+		if len(filtered) == 0 {
+			return nil, fmt.Errorf("无匹配网络协议族（%s）的安全解析地址", network)
+		}
+		return dialPinnedIPList(ctx, base.DialContext, network, filtered, port)
 	}
 }
 
 func dialPinnedIPList(ctx context.Context, dialFn DialContextFunc, network string, ips []string, port string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	totalCtx := ctx
+	var totalCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		totalCtx, totalCancel = context.WithTimeout(ctx, defaultProxyTotalDialBudget)
+		defer totalCancel()
+	}
 	var lastErr error
 	for i, ip := range ips {
-		if err := ctx.Err(); err != nil {
+		if err := totalCtx.Err(); err != nil {
 			return nil, err
 		}
-		attemptCtx := ctx
+		attemptCtx := totalCtx
 		var cancel context.CancelFunc
 		if left := len(ips) - 1 - i; left > 0 {
 			budget := defaultProxyAttemptLimit
-			if dl, ok := ctx.Deadline(); ok {
+			if dl, ok := totalCtx.Deadline(); ok {
 				remaining := time.Until(dl)
 				if remaining <= 0 {
 					return nil, context.DeadlineExceeded
@@ -296,7 +370,7 @@ func dialPinnedIPList(ctx context.Context, dialFn DialContextFunc, network strin
 				}
 				budget = b
 			}
-			attemptCtx, cancel = context.WithTimeout(ctx, budget)
+			attemptCtx, cancel = context.WithTimeout(totalCtx, budget)
 		}
 		conn, dErr := dialFn(attemptCtx, network, net.JoinHostPort(ip, port))
 		if cancel != nil {
@@ -327,7 +401,7 @@ func defaultPortForProxyScheme(scheme string) string {
 
 type bufferedProxyConn struct {
 	net.Conn
-	r *bufio.Reader
+	r io.Reader
 }
 
 func (c *bufferedProxyConn) Read(p []byte) (int, error) {
@@ -379,15 +453,20 @@ func newPinnedUpstreamProxyDialer(parsedProxy *url.URL) (DialContextFunc, error)
 
 		switch scheme {
 		case "http", "https":
+			if strings.ContainsAny(targetAddr, " \t\r\n\x00") {
+				_ = rawConn.Close()
+				return nil, errors.New("代理 CONNECT 目标地址包含非法空白或控制字符")
+			}
 			conn := rawConn
 			if scheme == "https" {
 				tlsConn := tls.Client(rawConn, &tls.Config{
 					ServerName: proxyHost,
 					MinVersion: tls.VersionTLS12,
+					NextProtos: []string{"http/1.1"},
 				})
 				if err := tlsConn.HandshakeContext(ctx); err != nil {
 					_ = rawConn.Close()
-					return nil, fmt.Errorf("HTTPS 代理握手失败：%s", RedactSecrets(err.Error()))
+					return nil, wrapProxyHandshakeErr(ctx, "HTTPS 代理握手失败", err)
 				}
 				conn = tlsConn
 			}
@@ -406,13 +485,15 @@ func newPinnedUpstreamProxyDialer(parsedProxy *url.URL) (DialContextFunc, error)
 			reqBuf.WriteString("\r\n")
 			if _, err := io.WriteString(conn, reqBuf.String()); err != nil {
 				_ = conn.Close()
-				return nil, fmt.Errorf("发送代理 CONNECT 请求失败：%s", RedactSecrets(err.Error()))
+				return nil, wrapProxyHandshakeErr(ctx, "发送代理 CONNECT 请求失败", err)
 			}
-			br := bufio.NewReader(conn)
+			// 限制代理 CONNECT 响应头读取不超过 64 KiB 防恶意超长响应头 OOM；
+			// 若响应头后已有提前到达的隧道首包字节，无损接回未限流的原始连接。
+			br := bufio.NewReader(io.LimitReader(conn, maxProxyConnectResponseBytes))
 			resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 			if err != nil {
 				_ = conn.Close()
-				return nil, fmt.Errorf("读取代理 CONNECT 响应失败：%s", RedactSecrets(err.Error()))
+				return nil, wrapProxyHandshakeErr(ctx, "读取代理 CONNECT 响应失败", err)
 			}
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
@@ -421,22 +502,33 @@ func newPinnedUpstreamProxyDialer(parsedProxy *url.URL) (DialContextFunc, error)
 			}
 			if !stop() || ctx.Err() != nil {
 				_ = rawConn.Close()
-				return nil, ctx.Err()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, context.Canceled
 			}
 			_ = conn.SetDeadline(time.Time{})
-			if br.Buffered() > 0 {
-				return &bufferedProxyConn{Conn: conn, r: br}, nil
+			if n := br.Buffered(); n > 0 {
+				tail, _ := br.Peek(n)
+				copied := append([]byte(nil), tail...)
+				return &bufferedProxyConn{Conn: conn, r: io.MultiReader(bytes.NewReader(copied), conn)}, nil
 			}
 			return conn, nil
 
 		case "socks5", "socks5h":
 			if err := performSOCKS5Handshake(rawConn, targetAddr, hasAuth, username, password); err != nil {
 				_ = rawConn.Close()
+				if ctx.Err() != nil {
+					return nil, wrapProxyHandshakeErr(ctx, "SOCKS5 代理握手失败", err)
+				}
 				return nil, err
 			}
 			if !stop() || ctx.Err() != nil {
 				_ = rawConn.Close()
-				return nil, ctx.Err()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, context.Canceled
 			}
 			_ = rawConn.SetDeadline(time.Time{})
 			return rawConn, nil
@@ -459,9 +551,12 @@ func performSOCKS5Handshake(conn net.Conn, targetAddr string, hasAuth bool, user
 		return fmt.Errorf("SOCKS5 目标端口无效：%s", portStr)
 	}
 
-	// 1. 认证方法协商
+	// 1. 认证方法协商：RFC 1929 用户名与密码各自上限 255 字节，超限时立即报错，严禁静默降级无认证。
+	if hasAuth && (len(username) > 255 || len(password) > 255) {
+		return errors.New("SOCKS5 代理用户名或密码超过 RFC 1929 允许的 255 字节上限")
+	}
 	var greet []byte
-	if hasAuth && len(username) <= 255 && len(password) <= 255 {
+	if hasAuth {
 		greet = []byte{0x05, 0x02, 0x00, 0x02}
 	} else {
 		greet = []byte{0x05, 0x01, 0x00}

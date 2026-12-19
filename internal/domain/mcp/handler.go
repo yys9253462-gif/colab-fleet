@@ -74,8 +74,9 @@ func MountMCP(r chi.Router, svc *Service) {
 		var keyID string
 		readOnly := false
 		if svc.verifyScopedKey != nil || svc.verifyKey != nil {
-			// VER-P2-06：在调用鉴权查库前按来源 IP 校验失败配额并申请在途并发查库槽位，阻断公网并发扫描穿透数据库。
-			allowed, retrySec, releaseAuth := svc.acquireAnonAuthAttempt(clientSource)
+			rawKey := extractAPIKey(req)
+			// VER-P2-06 + S62 P2-11：查库前按来源 IP 校验失败配额并申请在途槽位；满封禁表时对新来源合法格式 sk-nexus- 密钥开放有界保护槽防饿死。
+			allowed, retrySec, releaseAuth := svc.acquireAnonAuthAttemptForKey(clientSource, rawKey)
 			if !allowed {
 				errMsg := "来源地址鉴权失败过于频繁，请稍后重试"
 				svc.recordMCPAuditWithSource(req.Context(), clientSource, "", "mcp.auth", http.StatusTooManyRequests, time.Since(started).Milliseconds(), errMsg)
@@ -92,7 +93,6 @@ func MountMCP(r chi.Router, svc *Service) {
 				})
 				return
 			}
-			rawKey := extractAPIKey(req)
 			var statusCode int
 			var err error
 			// 槽位仅覆盖鉴权查库阶段，查库结束立即释放或原子转为失败计数，不影响长耗时工具调用。
@@ -163,20 +163,19 @@ func MountMCP(r chi.Router, svc *Service) {
 			return
 		}
 
-		methodTag := extractRPCMethodTag(body)
 		reqCtx := WithReadOnlyScope(req.Context(), readOnly)
-		origin := recipes.RequestOrigin(svc.originSettings, req.Host, req.RemoteAddr, req.Header.Get("X-Forwarded-Proto"), req.TLS != nil)
+		forwardedProto := extractRightmostForwardedProto(req.Header.Values("X-Forwarded-Proto"))
+		origin := recipes.RequestOrigin(svc.originSettings, req.Host, req.RemoteAddr, forwardedProto, req.TLS != nil)
 		reqCtx = context.WithValue(reqCtx, originKey{}, origin)
-		respBody, isNotification := svc.HandleJSONRPC(reqCtx, body)
+		respBody, isNotification, meta := svc.handleJSONRPCWithMeta(reqCtx, body)
 		if isNotification {
-			svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, methodTag, http.StatusAccepted, time.Since(started).Milliseconds(), "")
+			svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, meta.methodTag, http.StatusAccepted, time.Since(started).Milliseconds(), "")
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
-		auditCode, auditErr := inspectRPCResponseStatus(respBody)
-		svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, methodTag, auditCode, time.Since(started).Milliseconds(), auditErr)
+		svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, meta.methodTag, meta.auditCode, time.Since(started).Milliseconds(), meta.auditErr)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if auditCode == http.StatusForbidden {
+		if meta.auditCode == http.StatusForbidden {
 			w.WriteHeader(http.StatusForbidden)
 		} else {
 			w.WriteHeader(http.StatusOK)
@@ -191,16 +190,67 @@ func sanitizePublicAuthError(statusCode int, raw string) string {
 	if statusCode >= http.StatusInternalServerError {
 		return "网关鉴权存储暂不可用，请稍后重试"
 	}
-	low := strings.ToLower(clean)
-	for _, needle := range []string{"sql:", "sqlite", "pq:", "pgconn", "database is locked", "no such table", "syntax error at or near"} {
-		if strings.Contains(low, needle) {
-			return "网关鉴权存储暂不可用，请稍后重试"
-		}
+	if clean != "" && isDatabaseOrDriverError(errors.New(clean), clean) {
+		return "网关鉴权存储暂不可用，请稍后重试"
 	}
 	if clean == "" {
 		return "网关接口密钥无效或已禁用"
 	}
 	return clean
+}
+
+// parseMCPForwardedIP 解析代理转发头中的单段地址，兼容裸 IPv4/IPv6、IPv4:port 与 [IPv6]:port。
+func parseMCPForwardedIP(raw string) (string, bool) {
+	cand := strings.TrimSpace(raw)
+	if cand == "" {
+		return "", false
+	}
+	if host, _, err := net.SplitHostPort(cand); err == nil {
+		cand = host
+	}
+	cand = strings.Trim(strings.TrimSpace(cand), "[]")
+	parsed := net.ParseIP(cand)
+	if parsed == nil {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
+// extractRightmostUntrustedIP 从多行或逗号分隔的转发头中自右向左跳过空段与可信代理，提取最靠近客户端的合法 IP；
+// 若遇到无法解析的非法段则标 sawInvalid=true 立即中止，防止伪造头回退绕过。
+func extractRightmostUntrustedIP(values []string, settings core.Settings) (ip string, sawInvalid bool) {
+	for i := len(values) - 1; i >= 0; i-- {
+		parts := strings.Split(values[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			seg := strings.TrimSpace(parts[j])
+			if seg == "" {
+				continue
+			}
+			norm, ok := parseMCPForwardedIP(seg)
+			if !ok {
+				return "", true
+			}
+			if settings.IsTrustedProxyAddr(norm) {
+				continue
+			}
+			return norm, false
+		}
+	}
+	return "", false
+}
+
+// extractRightmostForwardedProto 从多行或逗号分隔的 X-Forwarded-Proto 头自右向左提取最右非空协议段，
+// 与全站 http_middleware.go 口径一致，防客户端伪造前置明文协议覆盖后端可信反代。
+func extractRightmostForwardedProto(values []string) string {
+	for i := len(values) - 1; i >= 0; i-- {
+		parts := strings.Split(values[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if p := strings.TrimSpace(parts[j]); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 func extractMCPClientSource(r *http.Request, settings core.Settings) string {
@@ -219,30 +269,20 @@ func extractMCPClientSource(r *http.Request, settings core.Settings) string {
 		return peer
 	}
 	if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
-		parts := strings.Split(strings.Join(lines, ","), ",")
-		for i := len(parts) - 1; i >= 0; i-- {
-			cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
-			if cand == "" {
-				return peer
-			}
-			parsed := net.ParseIP(cand)
-			if parsed == nil {
-				return peer
-			}
-			norm := parsed.String()
-			if settings.IsTrustedProxyAddr(norm) {
-				continue
-			}
-			return norm
+		ip, sawInvalid := extractRightmostUntrustedIP(lines, settings)
+		if ip != "" {
+			return ip
 		}
-		return peer
-	}
-	if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
-		if parsed := net.ParseIP(xri); parsed != nil {
-			norm := parsed.String()
-			if !settings.IsTrustedProxyAddr(norm) {
-				return norm
+		if sawInvalid {
+			if peer == "" {
+				return "unknown"
 			}
+			return peer
+		}
+	}
+	if xriLines := r.Header.Values("X-Real-IP"); len(xriLines) > 0 {
+		if ip, sawInvalid := extractRightmostUntrustedIP(xriLines, settings); ip != "" && !sawInvalid {
+			return ip
 		}
 	}
 	if peer == "" {
@@ -304,13 +344,14 @@ func inspectRPCResponseStatus(respBody []byte) (int, string) {
 }
 
 type snippetReq struct {
-	Authorization  string `header:"Authorization" doc:"管理员会话令牌"`
-	Host           string `header:"Host" doc:"请求主机头（反代自动推导公网接入地址）"`
-	ForwardedHost  string `header:"X-Forwarded-Host" doc:"反向代理透传的公网主机头"`
-	ForwardedProto string `header:"X-Forwarded-Proto" doc:"反向代理透传的协议头（http/https）"`
-	directHost     string
-	directProto    string
-	peer           string
+	Authorization   string `header:"Authorization" doc:"管理员会话令牌"`
+	Host            string `header:"Host" doc:"请求主机头（反代自动推导公网接入地址）"`
+	ForwardedHost   string `header:"X-Forwarded-Host" doc:"反向代理透传的公网主机头"`
+	ForwardedProto  string `header:"X-Forwarded-Proto" doc:"反向代理透传的协议头（http/https）"`
+	forwardedProtos []string
+	directHost      string
+	directProto     string
+	peer            string
 }
 
 func (in *snippetReq) Resolve(ctx huma.Context) []error {
@@ -320,6 +361,11 @@ func (in *snippetReq) Resolve(ctx huma.Context) []error {
 	if ctx.TLS() != nil {
 		in.directProto = "https"
 	}
+	ctx.EachHeader(func(name, value string) {
+		if strings.EqualFold(name, "X-Forwarded-Proto") {
+			in.forwardedProtos = append(in.forwardedProtos, value)
+		}
+	})
 	return nil
 }
 
@@ -350,7 +396,8 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service, publicBas
 		if publicBaseURL != "" {
 			settings.PublicBaseURL = publicBaseURL
 		}
-		base := recipes.RequestOrigin(settings, input.directHost, input.peer, input.ForwardedProto, input.directProto == "https")
+		proto := extractRightmostForwardedProto(inValuesOrFallback(input.forwardedProtos, input.ForwardedProto))
+		base := recipes.RequestOrigin(settings, input.directHost, input.peer, proto, input.directProto == "https")
 		if base == "" {
 			base = "http://127.0.0.1:8765"
 		}
@@ -372,4 +419,14 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service, publicBas
 		}
 		return out, nil
 	})
+}
+
+func inValuesOrFallback(values []string, fallback string) []string {
+	if len(values) > 0 {
+		return values
+	}
+	if strings.TrimSpace(fallback) != "" {
+		return []string{fallback}
+	}
+	return nil
 }

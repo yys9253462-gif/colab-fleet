@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -22,6 +23,15 @@ import (
 )
 
 const cliLoginUsage = "用法：colab-nexus cli-login --environment <网页创建的 Colab CLI 环境编号>"
+
+var cliLoginEnvIDPattern = regexp.MustCompile(`^cli-[a-f0-9]{32}$`)
+
+func validateCLILoginEnvID(envID string) error {
+	if !cliLoginEnvIDPattern.MatchString(strings.TrimSpace(envID)) {
+		return errors.New("CLI 环境编号格式无效，请复制账号页提供的 cli-login --environment 命令")
+	}
+	return nil
+}
 
 // resolveCLILoginExecutable 统一按 exec.LookPath 解析 COLAB_NEXUS_CLI_BIN（留空回退 colab），
 // 确保相对命令名（如 COLAB_NEXUS_CLI_BIN=colab）与网页侧口径一致并产出绝对路径。
@@ -65,6 +75,9 @@ func runCLILogin(args []string) (result error) {
 	if envID == "" || fs.NArg() != 0 {
 		return errors.New("请复制账号页提供的 cli-login --environment 命令")
 	}
+	if err := validateCLILoginEnvID(envID); err != nil {
+		return err
+	}
 	info, err := os.Stdin.Stat()
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		return errors.New("请在服务器的交互终端或 ssh -t 会话中运行 CLI 登录")
@@ -72,6 +85,9 @@ func runCLILogin(args []string) (result error) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	settings := core.LoadSettings()
+	if err := settings.ValidateRuntime(); err != nil {
+		return err
+	}
 
 	// 类 Unix 跨用户写盘属主护栏：阻断 root 直接操作非 root 拥有的数据库、保险箱或 CLI 凭据目录导致服务失写。
 	ownerTargets := []string{
@@ -96,7 +112,7 @@ func runCLILogin(args []string) (result error) {
 
 	store, err := db.OpenExisting(ctx, settings.DBPath, settings.DatabaseURL, false)
 	if err != nil {
-		return errors.New("无法读取控制台数据库，请从服务的安装目录运行本命令")
+		return fmt.Errorf("无法读取控制台数据库，请从服务的安装目录运行本命令（原因：%s）", core.RedactSecrets(err.Error()))
 	}
 	defer store.Close()
 

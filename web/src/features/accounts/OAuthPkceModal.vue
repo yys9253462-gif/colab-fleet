@@ -122,10 +122,12 @@ watch(
 
 watch(() => step.value === 2 ? startResult.value?.expires_at : undefined, (expiry, _, onCleanup) => {
   if (!expiry) return;
+  const expiresAtMs = Date.parse(expiry);
+  if (!Number.isFinite(expiresAtMs)) return;
   const timer = window.setTimeout(() => {
     backToStepOne();
     stepError.value = "授权会话已过期，请重新生成授权链接。";
-  }, Math.max(0, Date.parse(expiry) - Date.now()));
+  }, Math.max(0, expiresAtMs - Date.now()));
   onCleanup(() => window.clearTimeout(timer));
 }, { immediate: true });
 
@@ -412,7 +414,7 @@ function backToStepOne(): void {
               v-if="startResult.mode !== 'simulation'"
               :href="safeHref(startResult.auth_url)"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               class="nexus-btn-primary"
             >
               <ExternalLink class="h-4 w-4" aria-hidden="true" />

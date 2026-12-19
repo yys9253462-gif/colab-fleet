@@ -244,8 +244,9 @@ type RuntimeTuningConfig struct {
 	N              *int    `json:"n,omitempty"`
 	NegativePrompt *string `json:"negative_prompt,omitempty"`
 	EnhancePrompt  *bool   `json:"enhance_prompt,omitempty"`
-	// 音频/音乐专属参数（voice 放宽至 512 字符支持长曲风描述）
+	// 音频/音乐专属参数（voice 与 instructions 均支持最长 512 字符描述）
 	Voice          *string  `json:"voice,omitempty"`
+	Instructions   *string  `json:"instructions,omitempty"`
 	Speed          *float64 `json:"speed,omitempty"`
 	ResponseFormat *string  `json:"response_format,omitempty"`
 }
@@ -395,7 +396,7 @@ type DeploymentHealthResponse struct {
 	ModelName    string `json:"model_name"`
 	Mode         string `json:"mode"`
 	Healthy      bool   `json:"healthy"`
-	Status       string `json:"status"` // healthy | node_offline | no_endpoint | unreachable
+	Status       string `json:"status"` // healthy | stopped | failed | node_offline | no_endpoint | unreachable
 	HTTPStatus   *int   `json:"http_status,omitempty"`
 	LatencyMS    int    `json:"latency_ms"`
 	Diagnostic   string `json:"diagnostic"`

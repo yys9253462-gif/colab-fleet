@@ -103,15 +103,24 @@ export const router = createRouter({
 });
 
 /**
- * 校验登录回跳目标，严格仅允许站内相对路径且排除登录页与双斜杠协议路径（防开放重定向）
+ * 校验登录回跳目标，严格仅允许站内相对路径且排除登录页变体、双斜杠协议路径与控制字符（防开放重定向）
  */
 export function sanitizeRedirectPath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
   if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
     return null;
   }
-  if (trimmed === "/login" || trimmed.startsWith("/login?")) {
+  if (/^\/login(?:[/?#]|$)/i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed, "http://local.invalid");
+    if (parsed.origin !== "http://local.invalid" || /^\/login(?:\/|$)/i.test(parsed.pathname)) {
+      return null;
+    }
+  } catch {
     return null;
   }
   return trimmed;

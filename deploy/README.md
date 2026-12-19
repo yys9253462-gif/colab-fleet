@@ -95,7 +95,7 @@ VPS 回环端口默认为 8765，遇到占用会尝试附近端口，再由系�
 
 - **Caddy**。安装器可复用标准 Caddyfile。证书尚在签发时，核对 DNS、防火墙和 `sudo journalctl -u caddy -n 50`，然后重新运行绑定命令。
 - **Nginx**。安装器可复用 Debian 或 Ubuntu 的标准 `nginx.service`，使用 Certbot 签发，再运行 `nginx -t` 并平滑重载。签发失败先看 `/var/log/letsencrypt/letsencrypt.log`。若提示续期定时器未启用，且本机没有其他 Certbot 续期任务，可运行 `sudo systemctl enable --now certbot.timer`。
-- **共享站点或自定义反代**。用 `sudo ss -lntp` 核对 80/443 的监听者。若已有站点占用该域名，换用空闲域名，或在现有反代中添加独立站点。上游填写状态中显示的回环地址。独立容器中的反代需要通过可达的宿主机入口转发。
+- **共享站点或自定义反代**。用 `sudo ss -lntp` 核对 80/443 的监听者。若已有站点占用该域名，换用空闲域名，或在现有反代中添加独立站点。上游填写状态中显示的回环地址。独立容器中的反代需要通过可达的宿主机入口转发。若手工按 [colab-nexus-v2.service.template](colab-nexus-v2.service.template) 部署并接入本机反向代理，须在 `/opt/colab-nexus-v2/.env` 中显式设置 `COLAB_NEXUS_TRUST_PROXY_HEADERS=true` 与 `COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1`（与 `install.sh` 对齐），避免外网来源地址塌缩为 `127.0.0.1`。
 
 Nginx 签发或重载失败时，安装器会尝试撤回本次站点改动。用 `sudo nginx -t` 和 `sudo journalctl -u nginx -n 50` 定位问题。若续签时其他站点还有待发布的配置，先处理这些改动，再运行 `sudo colab-fleet --reload-certificate`。用 `sudo colab-fleet --status` 查看证书加载状态。
 

@@ -4,6 +4,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { formatNodeLabel } from "@/shared/utils/format";
+import { safeLocal } from "@/shared/utils/safeStorage";
 import {
   computeRecipeRecommendRank,
   extractRecipeCapabilityBadges,
@@ -37,7 +38,7 @@ export const CATEGORY_LABEL_MAP: Record<string, string> = {
 
 function readStarredIds(): string[] {
   try {
-    const raw = localStorage.getItem(STARRED_STORAGE_KEY);
+    const raw = safeLocal.getItem(STARRED_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
@@ -130,11 +131,7 @@ export function useRecipeFilters(
   watch(
     starredIds,
     (ids) => {
-      try {
-        localStorage.setItem(STARRED_STORAGE_KEY, JSON.stringify(ids));
-      } catch {
-        // 忽略浏览器本地存储受限
-      }
+      safeLocal.setItem(STARRED_STORAGE_KEY, JSON.stringify(ids));
     },
     { deep: true }
   );

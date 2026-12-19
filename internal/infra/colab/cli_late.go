@@ -133,6 +133,10 @@ func (g *cliLateGuard) rememberSent(p *CLIProfile, b *cliBillingBaseline, names 
 		g.remaining = map[string]int{}
 		g.unnamedClaimed = map[string][]time.Time{}
 		g.poolMutated = false
+	} else if !strings.EqualFold(*owner, g.owner) {
+		// 账号目录复用于不同身份时严禁混写超时记录，立刻置溢出阻断后续盲发并强制人工核对。
+		g.overflow = true
+		return
 	}
 	for name, accel := range names {
 		if _, seen := g.pending[name]; seen {
@@ -365,7 +369,8 @@ func (g *cliLateGuard) clean(ctx context.Context, p *CLIProfile, dial DialContex
 
 func (p *CLIProfile) checkLateBeforeBaseline(ctx context.Context, dial DialContextFunc, rows []CLIListedSession, local map[string]CLIListedSession, receipt *AllocationReceipt) ([]CLIListedSession, error) {
 	if receipt.canReview() {
-		if err := p.checkLocalAliases(ctx, local, rows); err != nil {
+		// 此阶段尚未核对用量实例数一致性，仅执行只读冲突与年轻别名检查；超 10 分钟死别名留待 readBaseline 后安全剪除。
+		if err := p.checkLocalAliasesReadOnly(ctx, local, rows); err != nil {
 			return nil, err
 		}
 	}
@@ -376,7 +381,7 @@ func (p *CLIProfile) checkLateBeforeBaseline(ctx context.Context, dial DialConte
 				msg: fmt.Sprintf("%s；超时后出现新会话，经代理核对或释放时代理连接中断（%s），请先核对显卡池", ErrRuntimeCleanupUnconfirmed, RedactSecrets(err.Error())),
 			}
 		}
-		return nil, fmt.Errorf("%w；超时后出现新会话，未能安全确认归属或释放，请先核对显卡池", ErrRuntimeCleanupUnconfirmed)
+		return nil, fmt.Errorf("%w；超时后出现新会话，未能安全确认归属或释放，请先核对显卡池（%w）", ErrRuntimeCleanupUnconfirmed, err)
 	}
 	// 同一把账号锁内已双查释放的迟到卡，不再属于下一次快照。
 	if receipt != nil {

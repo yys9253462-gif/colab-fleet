@@ -253,6 +253,17 @@ func buildNormalizedNode(name, protocol, server string, port int, cfg NodeConfig
 			return nil, skipUnsupported
 		}
 	}
+	if protocol == "socks5" && cfg.TLS {
+		return nil, skipUnsupported
+	}
+	if err := validateNodeConfigStrings(cfg); err != nil {
+		return nil, skipUnsupported
+	}
+	if err := validateRealityOptions(cfg.RealityPublicKey, cfg.RealityShortID); err != nil {
+		return nil, skipUnsupported
+	}
+	cfg.RealityPublicKey = strings.TrimSpace(cfg.RealityPublicKey)
+	cfg.RealityShortID = strings.TrimSpace(cfg.RealityShortID)
 	region := DetectRegion(cleanName)
 	cfg.Protocol = protocol
 	cfg.Server = cleanServer

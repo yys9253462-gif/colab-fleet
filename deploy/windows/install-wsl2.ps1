@@ -185,9 +185,9 @@ function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
             # 全新系统的 wsl.exe 存根可能等待按键。只允许安装能力探测回退，
             # 查询现有发行版或客体时超时必须中止，不能因此另装一套系统。
             if ($probe) { return [pscustomobject]@{ExitCode=1460; Text=''} }
-            throw '等待 Windows 报告 WSL 状态超时，请稍后重新打开云卡安装入口。'
+            throw [System.TimeoutException]::new('等待 Windows 报告 WSL 状态超时，请稍后重新打开云卡安装入口。')
         }
-        if (-not $out.Wait(3000) -or -not $err.Wait(3000)) { throw '读取 WSL 检查结果超时，请稍后重试。' }
+        if (-not $out.Wait(3000) -or -not $err.Wait(3000)) { throw [System.TimeoutException]::new('读取 WSL 检查结果超时，请稍后重试。') }
         $raw = $buffer.ToArray()
         # 不同版本的 WSL 可能返回无 BOM 的 UTF-16LE 或 UTF-8。
         $encoding = [Text.Encoding]::UTF8
@@ -487,17 +487,23 @@ function Install-NexusGuest([int]$preferredPort) {
         $writeClock = [Diagnostics.Stopwatch]::StartNew()
         $write = $process.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
         $first = $process.StandardOutput.ReadLineAsync()
+        $earlyEof = $false
+        $writeError = $null
         while (-not $write.IsCompleted) {
             if (Test-NexusParentCancelled) { throw '用户已取消当前安装操作。' }
-            if ($writeClock.Elapsed.TotalSeconds -ge 60) { throw '向 Linux 发行版发送安装脚本超时，请检查 WSL 状态。' }
+            if ($writeClock.Elapsed.TotalSeconds -ge 60) { throw [System.TimeoutException]::new('向 Linux 发行版发送安装脚本超时，请检查 WSL 状态。') }
             if ($first.IsCompleted) {
                 $line = $first.GetAwaiter().GetResult()
-                if ($null -eq $line) { throw '准备安装时 Linux 发行版意外退出。' }
+                if ($null -eq $line) { $earlyEof = $true; $first = $null; break }
                 if ($line -match '^NEXUS_WSL_' -and $pending.Count -lt 1024) { $pending.Enqueue($line) }
                 $first = $process.StandardOutput.ReadLineAsync()
-            } else { [void]$write.Wait(10) }
+            } else {
+                try { [void]$write.Wait(10) } catch { $writeError = $_.Exception; break }
+            }
         }
-        [void]$write.GetAwaiter().GetResult()
+        if (-not $earlyEof -and $null -eq $writeError) {
+            try { [void]$write.GetAwaiter().GetResult() } catch { $writeError = $_.Exception }
+        }
         Close-NexusStandardInput $process
         $port = 0
         $published = $false
@@ -514,12 +520,13 @@ function Install-NexusGuest([int]$preferredPort) {
                 $line = $pending.Dequeue()
                 $idleClock.Restart()
             } else {
+                if ($earlyEof) { break }
                 if (-not $nextLine) { $nextLine = $process.StandardOutput.ReadLineAsync() }
                 while (-not $nextLine.Wait(250)) {
                     if (Test-NexusParentCancelled) { throw '用户已取消当前安装操作。' }
                     if ($idleClock.Elapsed.TotalSeconds -ge $script:NexusGuestIdleTimeoutSec -or
                         $totalClock.Elapsed.TotalSeconds -ge $script:NexusGuestTotalTimeoutSec) {
-                        throw "等待「$script:NexusDistro」安装进度超时，请检查网络和 WSL 状态后重试。"
+                        throw [System.TimeoutException]::new("等待「$script:NexusDistro」安装进度超时，请检查网络和 WSL 状态后重试。")
                     }
                 }
                 $line = $nextLine.GetAwaiter().GetResult()
@@ -561,9 +568,16 @@ function Install-NexusGuest([int]$preferredPort) {
                 '^NEXUS_WSL_ACTION=cli-unpack$' { Write-NexusEvent activity cli '下载已完成，正在安装 Python 依赖。' }
                 '^NEXUS_WSL_HINT=space$' { $hintText = '请先为 Linux 发行版释放磁盘空间，再重试。' }
                 '^NEXUS_WSL_HINT=lock$' { $hintText = '另一个安装进程正在运行，请等待它结束再重试。' }
-                '^NEXUS_WSL_ERROR=(.{1,320})$' { $failure = $Matches[1] }
+                '^NEXUS_WSL_ERROR=(.+)$' {
+                    $errRaw = $Matches[1].Trim()
+                    if ($errRaw.Length -gt 320) { $errRaw = $errRaw.Substring(0, 320) + '…' }
+                    $failure = $errRaw
+                }
                 '^NEXUS_WSL_READY=([1-9][0-9]{0,4})$' { $complete = $port -gt 0 -and $port -eq [int]$Matches[1] }
             }
+        }
+        if (($earlyEof -or $null -ne $writeError) -and -not $hintText -and -not $failure) {
+            throw '准备安装时 Linux 发行版意外退出。'
         }
         if (-not $process.WaitForExit(15000)) {
             throw "等待「$script:NexusDistro」安装进程收尾超时，请检查 WSL 状态后重试。"
@@ -604,6 +618,7 @@ function Test-NexusSamePanel($guest, $hostPanel) {
 }
 
 function Read-NexusLoopbackJson([string]$url) {
+    $maxBytes = 1048576
     $request = [Net.HttpWebRequest]::Create($url)
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
@@ -612,8 +627,20 @@ function Read-NexusLoopbackJson([string]$url) {
     $response = $request.GetResponse()
     try {
         if ([int]$response.StatusCode -ne 200) { throw '面板未返回 200' }
-        $reader = [IO.StreamReader]::new($response.GetResponseStream())
-        try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+        if ($response.ContentLength -gt $maxBytes) { throw '回环接口响应体超过 1 MiB 上限' }
+        $stream = $response.GetResponseStream()
+        $mem = [IO.MemoryStream]::new()
+        try {
+            $buf = New-Object byte[] 8192
+            $total = 0
+            while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $n
+                if ($total -gt $maxBytes) { throw '回环接口响应体超过 1 MiB 上限' }
+                $mem.Write($buf, 0, $n)
+            }
+            $text = [Text.Encoding]::UTF8.GetString($mem.ToArray()).TrimStart([char]0xFEFF)
+            return ($text | ConvertFrom-Json)
+        } finally { $mem.Dispose(); $stream.Dispose() }
     } finally { $response.Dispose() }
 }
 
@@ -697,8 +724,9 @@ function Confirm-NexusGuest([int]$port) {
                 if (Test-NexusSamePanel $guest $hostPanel) { return }
                 $lastMismatch = $hostPanel
             } catch {
-                # 客体探活命令发生超时时立即收敛退出，禁止被吞错后继续空转 15 轮形成 7.5 分钟挂死。
-                if ($guestUnavailable -and $_.Exception.Message -match '超时') {
+                # 客体探活命令发生超时（优先结构化 TimeoutException，兼顾旧文案兼容）时立即收敛退出，禁止空转 15 轮形成 7.5 分钟挂死。
+                $baseEx = $_.Exception.GetBaseException()
+                if ($guestUnavailable -and ($_.Exception -is [System.TimeoutException] -or $baseEx -is [System.TimeoutException] -or $_.Exception.Message -match '超时')) {
                     $guestTimedOut = $true
                     break
                 }
@@ -767,7 +795,8 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($script:NexusParentCancel) { exit 0 }
             # 手动抛出的安装提示已限定来源。框架异常可能包含远程响应正文或文件内容。
             $reason = 'Windows 未能完成这个步骤。请检查系统权限和网络后重试。'
-            if ($_.Exception -is [Management.Automation.RuntimeException] -and $_.Exception.WasThrownFromThrowStatement) {
+            $isStructuredTimeout = $_.Exception -is [System.TimeoutException] -or $_.Exception.GetBaseException() -is [System.TimeoutException]
+            if (($_.Exception -is [Management.Automation.RuntimeException] -and $_.Exception.WasThrownFromThrowStatement) -or $isStructuredTimeout) {
                 $reason = $_.Exception.Message -replace '[\r\n\x00-\x1f]+',' '
                 $reason = $reason -replace '(?i)https?://[^\s]+','（网络地址）'
             }

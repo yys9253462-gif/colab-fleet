@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { useQuery } from "@tanstack/vue-query";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
@@ -78,8 +78,65 @@ const compatibleVoices = computed(() =>
   (voices.data.value?.items ?? []).filter(profile => supportsLibraryVoice(props.audioCaps, profile))
 );
 const speakers = computed(() => props.audioCaps.voice === "qwen" ? speakerOptions.qwen : []);
-const unlistedVoice = computed(() => voiceField.value && !speakers.value.includes(voiceField.value)
-  && !compatibleVoices.value.some(profile => profile.name === voiceField.value));
+const hasDescriptionInput = computed(() => props.audioCaps.voice === "description" || props.audioCaps.voice === "style");
+const hasVoiceSelect = computed(() => libraryEnabled.value || speakers.value.length > 0);
+const isDualVoiceControl = computed(() => hasVoiceSelect.value && hasDescriptionInput.value);
+const CUSTOM_VOICE_SENTINEL = "__custom_instruction__";
+const customInstructionSelected = ref(false);
+
+const isKnownSelectOption = computed(() => {
+  const cur = voiceField.value;
+  if (!cur) return true;
+  return speakers.value.includes(cur) || compatibleVoices.value.some(profile => profile.name === cur);
+});
+
+watch(
+  [voiceField, isDualVoiceControl, isKnownSelectOption],
+  ([val, dual, known]) => {
+    if (!dual) {
+      customInstructionSelected.value = false;
+      return;
+    }
+    if (val && !known) {
+      customInstructionSelected.value = true;
+    } else if (val && known) {
+      customInstructionSelected.value = false;
+    }
+  },
+  { immediate: true }
+);
+
+const unlistedVoice = computed(() => !isDualVoiceControl.value && Boolean(voiceField.value) && !isKnownSelectOption.value);
+
+const selectVoiceModel = computed<string>({
+  get() {
+    if (isDualVoiceControl.value && (customInstructionSelected.value || (Boolean(voiceField.value) && !isKnownSelectOption.value))) {
+      return CUSTOM_VOICE_SENTINEL;
+    }
+    return voiceField.value;
+  },
+  set(next: string) {
+    if (next === CUSTOM_VOICE_SENTINEL) {
+      customInstructionSelected.value = true;
+      if (isKnownSelectOption.value) voiceField.value = "";
+      return;
+    }
+    customInstructionSelected.value = false;
+    voiceField.value = next;
+  }
+});
+
+const showDescriptionTextarea = computed(() =>
+  hasDescriptionInput.value && (!hasVoiceSelect.value || customInstructionSelected.value || (Boolean(voiceField.value) && !isKnownSelectOption.value))
+);
+
+const descriptionInputModel = computed<string>({
+  get: () => voiceField.value,
+  set: (next: string) => {
+    if (isDualVoiceControl.value) customInstructionSelected.value = true;
+    voiceField.value = next;
+  }
+});
 </script>
 
 <template>
@@ -321,10 +378,10 @@ const unlistedVoice = computed(() => voiceField.value && !speakers.value.include
           <option v-for="name in speakerOptions.kokoro" :key="name" :value="name" />
         </datalist>
       </template>
-      <select v-else-if="libraryEnabled || speakers.length" v-model="voiceField" class="nexus-select" aria-label="默认音色">
+      <select v-else-if="hasVoiceSelect" v-model="selectVoiceModel" class="nexus-select" aria-label="默认音色">
         <option value="">模型默认音色</option>
         <option v-if="unlistedVoice" :value="voiceField" disabled>
-          {{ audioCaps.voice === "description" ? "当前音色指令" : "当前设置 · " + voiceField }}
+          当前设置 · {{ voiceField }}
         </option>
         <optgroup v-if="speakers.length" label="内置说话人">
           <option v-for="name in speakers" :key="name" :value="name">{{ name }}</option>
@@ -334,6 +391,7 @@ const unlistedVoice = computed(() => voiceField.value && !speakers.value.include
             {{ profile.name }}（{{ profile.kind === "lora" ? "训练" : "克隆" }}）
           </option>
         </optgroup>
+        <option v-if="isDualVoiceControl" :value="CUSTOM_VOICE_SENTINEL">自定义音色指令（手写描述）</option>
       </select>
       <p v-if="libraryEnabled && voices.isFetching.value" role="status" class="text-xs text-nexus-muted">
         正在读取我的音色…
@@ -345,9 +403,12 @@ const unlistedVoice = computed(() => voiceField.value && !speakers.value.include
       <p v-else-if="libraryEnabled && !compatibleVoices.length" class="text-xs text-nexus-muted">
         我的音色中暂无适用于该模型的音色。
       </p>
+      <p v-if="audioCaps.instructions === 'dialect'" class="text-xs text-nexus-muted">
+        方言与情绪风格指令可在试验场或调用接口时通过 <code class="font-mono">instructions</code> 字段与参考录音同时传入。
+      </p>
       <textarea
-        v-if="audioCaps.voice === 'description' || audioCaps.voice === 'style'"
-        v-model="voiceField"
+        v-if="showDescriptionTextarea"
+        v-model="descriptionInputModel"
         :aria-label="audioCaps.music ? '默认曲风、乐器与人声' : '默认音色指令'"
         rows="3"
         maxlength="512"

@@ -101,31 +101,43 @@ func (f inventoryFailures) message() string {
 // 预检阶段没有发出申请，到期后必须重新经过准备清单及账号锁内的核对。
 func (c *continuousRun) deferInventory(id, kind string) (inventoryFailures, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r := c.record(id)
 	if r.Isolated || r.Until.After(c.svc.nowUTC()) {
-		return r.Inventory, false
+		inv := r.Inventory
+		c.mu.Unlock()
+		return inv, false
 	}
 	r.Inventory.observe(kind, r.ReleasedAt, c.svc.nowUTC())
 	r.Until = c.svc.nowUTC().Add(r.Inventory.delay())
 	r.Isolated = r.Inventory.isolated()
-	if c.saveLocked(c.ctx) != nil {
-		r.Isolated = true
+	inv := r.Inventory
+	c.rev++
+	targetRev := c.rev
+	c.mu.Unlock()
+	if c.flushCheckpoint(c.ctx, targetRev) != nil {
+		c.mu.Lock()
+		c.record(id).Isolated = true
+		c.mu.Unlock()
 	}
-	return r.Inventory, true
+	return inv, true
 }
 
 func (c *continuousRun) clearInventory(id string) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r := c.records[id]
 	if r == nil || r.Inventory.Kind == "" || r.Isolated || r.Until.After(c.svc.nowUTC()) {
+		c.mu.Unlock()
 		return false
 	}
 	isolated := r.Inventory.isolated()
 	r.Inventory = inventoryFailures{}
-	if c.saveLocked(c.ctx) != nil {
-		r.Isolated = true
+	c.rev++
+	targetRev := c.rev
+	c.mu.Unlock()
+	if c.flushCheckpoint(c.ctx, targetRev) != nil {
+		c.mu.Lock()
+		c.record(id).Isolated = true
+		c.mu.Unlock()
 	}
 	return isolated
 }
@@ -161,13 +173,18 @@ func (c *continuousRun) waitingInventory(eligible []candidateAccount) (string, t
 // 未决申请仍由原复核协程处理，不能因为预检计数到期而跳过三次稳定读数。
 func (c *continuousRun) trackReviewInventory(item reviewOutcome) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r := c.record(item.id)
 	if r.Inventory == item.inventory {
+		c.mu.Unlock()
 		return
 	}
 	r.Inventory = item.inventory
-	if c.saveLocked(c.ctx) != nil {
-		r.Isolated = true
+	c.rev++
+	targetRev := c.rev
+	c.mu.Unlock()
+	if c.flushCheckpoint(c.ctx, targetRev) != nil {
+		c.mu.Lock()
+		c.record(item.id).Isolated = true
+		c.mu.Unlock()
 	}
 }

@@ -1086,7 +1086,7 @@ async function confirmDelete(): Promise<void> {
       @update:open="(v) => { if (!v) conflict = null; }"
     >
       <p class="break-all text-sm">文件「{{ conflict?.path }}」已有其他内容。覆盖会替换远端版本，重读新版会放弃本地草稿。</p>
-      <p v-if="!canAccess" class="mt-2 text-xs text-amber-600" role="status">节点已离线，恢复连接后才能覆盖。</p>
+      <p v-if="!canAccess" class="mt-2 text-xs text-amber-600 dark:text-amber-400" role="status">节点已离线，恢复连接后才能覆盖。</p>
       <template #footer>
         <div class="flex flex-wrap justify-end gap-2">
           <button type="button" class="nexus-btn-secondary" @click="conflict = null">取消并保留草稿</button>

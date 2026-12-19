@@ -101,6 +101,13 @@ type Service struct {
 	asyncQuotaBootstrapper   AsyncQuotaBootstrapper
 	asyncQuotaFlightMu       sync.Mutex
 	asyncQuotaFlights        map[string]*asyncQuotaFlight
+	asyncQuotaBgMu           sync.Mutex
+	asyncQuotaBgWG           sync.WaitGroup
+	asyncQuotaBgCtx          context.Context
+	asyncQuotaBgCancel       context.CancelFunc
+	asyncQuotaBgClosed       bool
+	asyncQuotaBgDone         map[string]chan struct{}
+	asyncQuotaSilentWait     time.Duration
 }
 
 // SetOnRuntimeSync 在 CLI 账号同步完成后通知已纳管节点的观察器。
@@ -162,16 +169,21 @@ func NewService(store *db.Store, vault *core.Vault, lock bus.DistLock, settings 
 		}
 		interval = d
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	svc := &Service{
-		store:             store,
-		vault:             vault,
-		lock:              lock,
-		settings:          settings,
-		reconcileInterval: interval,
-		perAccountTimeout: 45 * time.Second,
-		clock:             func() time.Time { return time.Now().UTC() },
-		cliWebSessions:    make(map[string]*managedCLIWebLogin),
-		asyncQuotaFlights: make(map[string]*asyncQuotaFlight),
+		store:                store,
+		vault:                vault,
+		lock:                 lock,
+		settings:             settings,
+		reconcileInterval:    interval,
+		perAccountTimeout:    45 * time.Second,
+		clock:                func() time.Time { return time.Now().UTC() },
+		cliWebSessions:       make(map[string]*managedCLIWebLogin),
+		asyncQuotaFlights:    make(map[string]*asyncQuotaFlight),
+		asyncQuotaBgCtx:      bgCtx,
+		asyncQuotaBgCancel:   bgCancel,
+		asyncQuotaBgDone:     make(map[string]chan struct{}),
+		asyncQuotaSilentWait: asyncQuotaDefaultSilentWait,
 		colabFactory: func(proxyURL string, publicV1Beta bool) (ColabAPI, error) {
 			return colab.NewClient(colab.ClientOptions{ProxyURL: proxyURL, PublicV1Beta: publicV1Beta})
 		},

@@ -180,7 +180,8 @@ type CustomAdapter struct{}
 // EngineKind 返回自定义命令适配器标识。
 func (CustomAdapter) EngineKind() string { return "custom" }
 
-// RenderScript 安全渲染自定义配方的启动命令脚本（默认不注入 HuggingFace 令牌）。
+// RenderScript 安全渲染自定义配方的启动命令脚本（仅 RenderScript 入口不注入令牌；
+// 经 DeployRecipe 调用 renderScriptWithEnv 时会在官方 HuggingFace 域名下按安全策略透传令牌）。
 func (CustomAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
 	return (CustomAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
@@ -217,14 +218,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 	proto := declaredGatewayProtocol(recipe.WorkflowJSON)
 	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
 	if (proto == catalog.ProtocolAudioTranscriptions || proto == catalog.ProtocolAudio) && eng == "transformers-audio" {
-		modelLow := strings.ToLower(resolveModelName(recipe, nil))
-		if strings.Contains(modelLow, "qwen3-asr") || strings.Contains(modelLow, "qwen3_asr") {
-			return "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate", true
-		}
-		if strings.Contains(modelLow, "sensevoice") || strings.Contains(modelLow, "funasr") {
-			return "sensevoice", "funasr modelscope huggingface_hub", true
-		}
-		return "whisper", "huggingface_hub transformers accelerate", true
+		_, asrEngine, asrDeps, _ := managedASRSpecForRepo(resolveModelName(recipe, nil))
+		return asrEngine, asrDeps, true
 	}
 	return "", "", false
 }
@@ -275,18 +270,64 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
 		}
 		renderedCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
-			"NEXUS_ASR_ENV_ROOT=\"/opt/nexus-envs/asr-" + asrEngine + "\"\n" +
-			"mkdir -p \"/opt/nexus-envs\" 2>/dev/null || NEXUS_ASR_ENV_ROOT=\"$HOME/.local/opt/nexus-envs/asr-" + asrEngine + "\"\n" +
-			"mkdir -p \"$(dirname \"$NEXUS_ASR_ENV_ROOT\")\" 2>/dev/null || true\n" +
-			"NEXUS_ASR_PY=\"python3\"\n" +
-			"if [ ! -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ]; then\n" +
-			"  python3 -m venv --system-site-packages \"$NEXUS_ASR_ENV_ROOT\" 2>/dev/null || true\n" +
+			"_nexus_asr_dir_usable() {\n" +
+			"  local d=\"$1\"\n" +
+			"  [ -n \"$d\" ] && [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ -O \"$d\" ] && [ -w \"$d\" ]\n" +
+			"}\n" +
+			"_nexus_asr_pick_base() {\n" +
+			"  if [ ! -L \"/opt/nexus-envs\" ]; then\n" +
+			"    if [ ! -e \"/opt/nexus-envs\" ]; then\n" +
+			"      mkdir -p \"/opt/nexus-envs\" 2>/dev/null || true\n" +
+			"    fi\n" +
+			"    if _nexus_asr_dir_usable \"/opt/nexus-envs\"; then\n" +
+			"      printf '%s' \"/opt/nexus-envs\"\n" +
+			"      return 0\n" +
+			"    fi\n" +
+			"  fi\n" +
+			"  local fb=\"$HOME/.local/opt/nexus-envs\"\n" +
+			"  if [ -L \"$fb\" ]; then echo '[语音转写] 严重拦截：回退环境目录为符号链接' >&2; exit 1; fi\n" +
+			"  mkdir -p \"$fb\" 2>/dev/null || true\n" +
+			"  if ! _nexus_asr_dir_usable \"$fb\"; then echo '[语音转写] 严重拦截：无法创建可写的独立虚拟环境目录' >&2; exit 1; fi\n" +
+			"  printf '%s' \"$fb\"\n" +
+			"}\n" +
+			"NEXUS_ASR_ENV_BASE=\"$(_nexus_asr_pick_base)\"\n" +
+			"NEXUS_ASR_ENV_ROOT=\"${NEXUS_ASR_ENV_BASE}/asr-" + asrEngine + "\"\n" +
+			"NEXUS_ASR_LOCK=\"${NEXUS_ASR_ENV_BASE}/.asr-" + asrEngine + ".lock\"\n" +
+			"NEXUS_ASR_LOCK_DIR=\"${NEXUS_ASR_ENV_BASE}/.asr-" + asrEngine + ".lockdir\"\n" +
+			"_nexus_asr_unlock() {\n" +
+			"  if [ -n \"${NEXUS_ASR_LOCK_FD_OPEN:-}\" ]; then exec 9>&- 2>/dev/null || true; NEXUS_ASR_LOCK_FD_OPEN=\"\"; fi\n" +
+			"  if [ -n \"${NEXUS_ASR_LOCK_DIR_OWNED:-}\" ]; then rmdir \"$NEXUS_ASR_LOCK_DIR\" 2>/dev/null || true; NEXUS_ASR_LOCK_DIR_OWNED=\"\"; fi\n" +
+			"}\n" +
+			"trap '_nexus_asr_unlock' EXIT INT TERM\n" +
+			"if command -v flock >/dev/null 2>&1; then\n" +
+			"  if [ -L \"$NEXUS_ASR_LOCK\" ]; then echo '[语音转写] 严重拦截：锁文件为符号链接' >&2; exit 1; fi\n" +
+			"  exec 9>\"$NEXUS_ASR_LOCK\"\n" +
+			"  NEXUS_ASR_LOCK_FD_OPEN=1\n" +
+			"  flock -w 300 9 || { echo '[语音转写] 等待虚拟环境排他锁超时' >&2; exit 1; }\n" +
+			"else\n" +
+			"  _asr_wait=0\n" +
+			"  while ! mkdir \"$NEXUS_ASR_LOCK_DIR\" 2>/dev/null; do\n" +
+			"    _asr_wait=$((_asr_wait + 1))\n" +
+			"    if [ \"$_asr_wait\" -ge 300 ]; then echo '[语音转写] 等待虚拟环境目录锁超时' >&2; exit 1; fi\n" +
+			"    sleep 1\n" +
+			"  done\n" +
+			"  NEXUS_ASR_LOCK_DIR_OWNED=1\n" +
 			"fi\n" +
-			"if [ -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ]; then\n" +
-			"  NEXUS_ASR_PY=\"$NEXUS_ASR_ENV_ROOT/bin/python\"\n" +
-			"  export VIRTUAL_ENV=\"$NEXUS_ASR_ENV_ROOT\"\n" +
-			"  export PATH=\"$NEXUS_ASR_ENV_ROOT/bin:$PATH\"\n" +
+			"if [ -L \"$NEXUS_ASR_ENV_ROOT\" ] || { [ -e \"$NEXUS_ASR_ENV_ROOT\" ] && { [ ! -d \"$NEXUS_ASR_ENV_ROOT\" ] || [ ! -O \"$NEXUS_ASR_ENV_ROOT\" ]; }; }; then\n" +
+			"  echo '[语音转写] 严重拦截：虚拟环境目录存在符号链接或属主异常' >&2\n" +
+			"  exit 1\n" +
 			"fi\n" +
+			"if [ ! -f \"$NEXUS_ASR_ENV_ROOT/.nexus_venv_ready\" ] || [ ! -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || [ -L \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || ! \"$NEXUS_ASR_ENV_ROOT/bin/python\" -c \"import sys, pip\" >/dev/null 2>&1; then\n" +
+			"  rm -rf \"$NEXUS_ASR_ENV_ROOT\"\n" +
+			"  python3 -m venv --system-site-packages \"$NEXUS_ASR_ENV_ROOT\" || { echo '[语音转写] 创建独立隔离虚拟环境失败（拒绝污染宿主机环境）' >&2; exit 1; }\n" +
+			"  if [ ! -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || [ -L \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || [ ! -O \"$NEXUS_ASR_ENV_ROOT\" ]; then\n" +
+			"    echo '[语音转写] 虚拟环境可执行文件校验失败' >&2; exit 1\n" +
+			"  fi\n" +
+			"  touch \"$NEXUS_ASR_ENV_ROOT/.nexus_venv_ready\"\n" +
+			"fi\n" +
+			"NEXUS_ASR_PY=\"$NEXUS_ASR_ENV_ROOT/bin/python\"\n" +
+			"export VIRTUAL_ENV=\"$NEXUS_ASR_ENV_ROOT\"\n" +
+			"export PATH=\"$NEXUS_ASR_ENV_ROOT/bin:$PATH\"\n" +
 			"NEXUS_ASR_CUDA_BEFORE=$(\"$NEXUS_ASR_PY\" -c \"import torch; print(1 if torch.cuda.is_available() else 0)\" 2>/dev/null || echo 0)\n" +
 			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "; from fastapi.dependencies.utils import ensure_multipart_is_installed; ensure_multipart_is_installed()" + extraVerCheck + "\" >/dev/null 2>&1; then\n" +
 			"  \"$NEXUS_ASR_PY\" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
@@ -294,6 +335,8 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			"if [ \"$NEXUS_ASR_CUDA_BEFORE\" = \"1\" ]; then\n" +
 			"  \"$NEXUS_ASR_PY\" -c \"import torch; assert torch.cuda.is_available()\" || { echo '[语音转写] 严重拦截：依赖安装后 torch CUDA 异常' >&2; exit 1; }\n" +
 			"fi\n" +
+			"_nexus_asr_unlock\n" +
+			"trap - EXIT INT TERM\n" +
 			"ASR_SERVER_SCRIPT=\"${NEXUS_RUN_DIR}/nexus_asr_server_${PORT}.py\"\n" +
 			"rm -f \"$ASR_SERVER_SCRIPT\"\n" +
 			"cat <<'" + asrDelim + "' > \"$ASR_SERVER_SCRIPT\"\n" +
@@ -451,8 +494,9 @@ func shouldUseCustomStartCommand(recipe RecipeOut) bool {
 		string(catalog.EngineTTSServer), "audio":
 		return false
 	case string(catalog.EngineAudioServer):
-		// 旧版转写配方使用通用音频协议。保留已有命令，避免回落到语音合成适配器。
-		return declaredGatewayProtocol(recipe.WorkflowJSON) == catalog.ProtocolAudio
+		// 旧版转写配方使用通用音频协议或省略协议。保留已有自定义启动命令，避免回落到语音合成适配器。
+		proto := declaredGatewayProtocol(recipe.WorkflowJSON)
+		return proto == catalog.ProtocolAudio || proto == ""
 	default:
 		return true
 	}
@@ -643,11 +687,26 @@ func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlacehol
 		payload := map[string]string{"model": modelName, "input": "The audio test is complete.", "response_format": "wav"}
 		outFile := "output.wav"
 		presetTip := "填写网关地址与密钥，将要朗读的文本放在 input 字段。"
-		if strings.EqualFold(modelName, "MiniMaxAI/MiniMax-Music3") || strings.EqualFold(modelName, "MiniMax-Music3") {
+		lowModel := strings.ToLower(strings.TrimSpace(modelName))
+		switch {
+		case strings.Contains(lowModel, "minimax-music3") || strings.Contains(lowModel, "ace-step1.5") || strings.Contains(lowModel, "yue2-3b"):
 			payload["input"] = "[Verse]\n夜风轻拂霓虹海岸线\n[Chorus]\n迎接清晨第一束曙光"
 			payload["voice"] = "pop ballad, warm female vocal, acoustic guitar, 95 BPM"
 			outFile = "music.wav"
 			presetTip = "在 voice 字段填入曲风/乐器/人声描述，在 input 传入分段歌词即可生成整曲 WAV"
+		case strings.Contains(lowModel, "cosyvoice3"):
+			payload["input"] = "你好，欢迎体验多方言语音克隆服务。"
+			payload["voice"] = "<在「我的音色」保存的克隆音色名>"
+			payload["instructions"] = "用轻松自然的粤语播报"
+			presetTip = "请先在「我的音色」上传 3～15 秒 WAV 参考录音并在 voice 填入该音色名（缺参考录音返回 422），可通过 instructions 传入方言或风格指令。"
+		case strings.Contains(lowModel, "qwen3-tts-12hz-1.7b-base") || strings.Contains(lowModel, "indextts-2.5"):
+			payload["input"] = "你好，这是一段基于参考录音克隆生成的语音测试。"
+			payload["voice"] = "<在「我的音色」保存的克隆音色名>"
+			presetTip = "该克隆模型必须绑定参考录音：请先在「我的音色」上传 3～15 秒 WAV 录音，并将保存的音色名填入 voice 字段（缺少参考录音将返回 422）。"
+		case strings.Contains(lowModel, "moss-tts-v1.5"):
+			payload["input"] = "欢迎收听今天的有声书节目。[pause 1.2s] 我们马上进入正题。"
+			payload["instructions"] = "沉稳磁性的播客男声，节奏舒缓自然"
+			presetTip = "可通过 instructions 传入音色与韵律描述，或在 voice 填入「我的音色」克隆音色名，并在 input 使用 [pause 1.2s] 控制停顿。"
 		}
 		body, _ := json.Marshal(payload)
 		curlEx = fmt.Sprintf("curl -fsS %s -H %s -H 'Content-Type: application/json' -d %s --output %s", quote(endpointURL), quote("Authorization: Bearer "+keyPlaceholder), quote(string(body)), outFile)

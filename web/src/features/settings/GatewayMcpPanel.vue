@@ -5,6 +5,7 @@ import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 import { ArrowRight, Bot, KeyRound, Lock, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Terminal } from "lucide-vue-next";
 import { apiFetch, resolveApiUrl } from "@/shared/api/client";
+import { safeSession } from "@/shared/utils/safeStorage";
 import { useUiStore } from "@/shared/stores/uiStore";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -125,13 +126,7 @@ const effectiveEndpoint = computed(() =>
     ? serverReportedEndpoint.value : browserOriginEndpoint.value || serverReportedEndpoint.value
 );
 
-const sessionStoredKey = computed(() => {
-  try {
-    return sessionStorage.getItem(SESSION_KEY_STORAGE)?.trim() || "";
-  } catch {
-    return "";
-  }
-});
+const sessionStoredKey = computed(() => safeSession.getItem(SESSION_KEY_STORAGE)?.trim() || "");
 
 function fillFromSessionKey(): void {
   const key = sessionStoredKey.value;

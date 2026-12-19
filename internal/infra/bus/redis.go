@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -43,6 +45,9 @@ var (
 	_ ReadySubscriber   = (*MemoryBus)(nil)
 	_ ReadySubscriber   = (*RedisBus)(nil)
 	_ SharedRateCounter = (*RedisBus)(nil)
+	_ DiscardedCounter  = (*MemoryBus)(nil)
+	_ DiscardedCounter  = (*RedisBus)(nil)
+	_ ReconnectNotifier = (*RedisBus)(nil)
 )
 
 // ErrInvalidRedisURL 表示传入的 Redis 连接地址格式或协议非法。
@@ -112,6 +117,15 @@ type RedisBus struct {
 	reconnectBase time.Duration
 	reconnectMax  time.Duration
 
+	discarded             atomic.Uint64
+	reconnects            atomic.Uint64
+	lastDiscardWarnUnix   atomic.Int64
+	lastReconnectWarnUnix atomic.Int64
+
+	reconnectMu    sync.RWMutex
+	reconnectHooks map[uint64]func(topic string)
+	nextHookID     uint64
+
 	lifecycleMu sync.RWMutex
 	closed      bool
 	closeOnce   sync.Once
@@ -148,7 +162,7 @@ func NewBusFromURL(ctx context.Context, redisURL string) (Bus, error) {
 	defer cancel()
 	if err := client.Ping(pingCtx).Err(); err != nil {
 		_ = client.Close()
-		return nil, fmt.Errorf("连接 Redis 分布式总线失败（%s）：%v", MaskRedisURL(cleaned), err)
+		return nil, fmt.Errorf("连接 Redis 分布式总线失败（%s）：%w", MaskRedisURL(cleaned), err)
 	}
 	rb := NewRedisBusWithClient(client, defaultRedisPrefix)
 	rb.ownsClient = true
@@ -367,9 +381,64 @@ func (b *RedisBus) SubscribeReady(ctx context.Context, topic string) (<-chan Eve
 	return b.subscribeInternal(ctx, topic, true)
 }
 
+// DiscardedEvents 返回 Redis 订阅慢消费者累计淘汰的事件总数。
+func (b *RedisBus) DiscardedEvents() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.discarded.Load()
+}
+
+// ReconnectCount 返回 Redis 订阅经历断线后成功重建的累计次数。
+func (b *RedisBus) ReconnectCount() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.reconnects.Load()
+}
+
+// OnReconnect 注册 Redis 订阅断线重连成功后的补偿回调钩子（返回幂等注销函数）。
+func (b *RedisBus) OnReconnect(fn func(topic string)) func() {
+	if b == nil || fn == nil {
+		return func() {}
+	}
+	b.reconnectMu.Lock()
+	if b.reconnectHooks == nil {
+		b.reconnectHooks = make(map[uint64]func(topic string))
+	}
+	b.nextHookID++
+	id := b.nextHookID
+	b.reconnectHooks[id] = fn
+	b.reconnectMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.reconnectMu.Lock()
+			delete(b.reconnectHooks, id)
+			b.reconnectMu.Unlock()
+		})
+	}
+}
+
+func (b *RedisBus) notifyReconnectHooks(topic string) {
+	if b == nil {
+		return
+	}
+	b.reconnectMu.RLock()
+	hooks := make([]func(string), 0, len(b.reconnectHooks))
+	for _, fn := range b.reconnectHooks {
+		hooks = append(hooks, fn)
+	}
+	b.reconnectMu.RUnlock()
+	for _, fn := range hooks {
+		fn(topic)
+	}
+}
+
 func (b *RedisBus) subscribeInternal(ctx context.Context, topic string, waitReady bool) (<-chan Event, func(), error) {
-	ch := make(chan Event, defaultRedisChannelBufSize)
 	cleanTopic := strings.TrimSpace(topic)
+	ch := make(chan Event, channelBufSizeForTopic(cleanTopic))
 	if cleanTopic == "" {
 		close(ch)
 		return ch, func() {}, errors.New("订阅事件的主题名称不能为空")
@@ -464,6 +533,7 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 		maxBackoff = defaultRedisReconnectMax
 	}
 
+	hadConnected := false
 	for {
 		if ctx.Err() != nil || b.isClosed() {
 			if b.isClosed() {
@@ -501,6 +571,9 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 				}
 				return
 			}
+			if !b.isClosed() && ctx.Err() == nil && shouldLogThrottled(&b.lastReconnectWarnUnix, 10) {
+				slog.Warn("Redis 订阅握手失败，正在退避重连", "topic", topic, "backoff", backoff.String(), "error", subErr)
+			}
 			if !b.waitReconnect(ctx, backoff) {
 				return
 			}
@@ -508,13 +581,19 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 			continue
 		}
 
-		// 订阅握手成功后重置退避计时，先启动消息消费通道再发出就绪信号，确保零漏消息窗口。
+		// 订阅握手成功后重置退避计时，先启动含重订通知的消息消费通道再发出就绪信号，确保零漏消息窗口，
+		// 并能捕获 go-redis 内部自动重连后服务端发回的 *redis.Subscription（kind=subscribe）事件。
 		backoff = b.reconnectBase
 		if backoff <= 0 {
 			backoff = defaultRedisReconnectBase
 		}
-		msgCh := pubsub.Channel(redis.WithChannelSize(64))
+		allCh := pubsub.ChannelWithSubscriptions(redis.WithChannelSize(redisPubSubBufSizeForTopic(topic)))
 		reportFirst(nil)
+
+		if hadConnected {
+			b.handleSubscriptionReconnected(topic, out)
+		}
+		hadConnected = true
 
 		disconnected := false
 		for !disconnected {
@@ -527,27 +606,54 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 				stopClose()
 				_ = pubsub.Close()
 				return
-			case msg, ok := <-msgCh:
+			case rawMsg, ok := <-allCh:
 				if !ok {
 					disconnected = true
 					break
 				}
-				if msg == nil {
-					continue
+				switch msg := rawMsg.(type) {
+				case *redis.Message:
+					if msg == nil {
+						continue
+					}
+					b.deliverToSubscriber(out, Event{
+						Topic:     topic,
+						Payload:   []byte(msg.Payload),
+						Timestamp: time.Now().UTC(),
+					})
+				case *redis.Subscription:
+					if msg != nil && strings.EqualFold(msg.Kind, "subscribe") {
+						b.handleSubscriptionReconnected(topic, out)
+					}
 				}
-				deliverNonBlocking(out, Event{
-					Topic:     topic,
-					Payload:   []byte(msg.Payload),
-					Timestamp: time.Now().UTC(),
-				})
 			}
 		}
 		stopClose()
 		_ = pubsub.Close()
+		if !b.isClosed() && ctx.Err() == nil && shouldLogThrottled(&b.lastReconnectWarnUnix, 10) {
+			slog.Warn("Redis 订阅连接已断开，准备退避重连", "topic", topic, "backoff", backoff.String())
+		}
 		if !b.waitReconnect(ctx, backoff) {
 			return
 		}
 		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+func (b *RedisBus) handleSubscriptionReconnected(topic string, out chan Event) {
+	cnt := b.reconnects.Add(1)
+	if shouldLogThrottled(&b.lastReconnectWarnUnix, 5) {
+		slog.Warn("Redis 事件总线断线后已重新建立订阅，期间可能漏收事件，已触发重连补偿信号", "topic", topic, "reconnects", cnt)
+	}
+	b.notifyReconnectHooks(topic)
+	if topic == TopicClusterControl {
+		if raw, mErr := marshalClusterControl("", ControlClusterReconnected, topic); mErr == nil {
+			b.deliverToSubscriber(out, Event{
+				Topic:     topic,
+				Payload:   raw,
+				Timestamp: time.Now().UTC(),
+			})
+		}
 	}
 }
 
@@ -564,20 +670,13 @@ func (b *RedisBus) waitReconnect(ctx context.Context, delay time.Duration) bool 
 	}
 }
 
-func deliverNonBlocking(out chan Event, ev Event) {
-	select {
-	case out <- ev:
-	default:
-		// 慢消费者场景丢弃最旧一帧再投递，严防反向阻塞订阅重连协程。
-		select {
-		case <-out:
-		default:
+func (b *RedisBus) deliverToSubscriber(out chan Event, ev Event) {
+	deliverEventPriority(out, ev, func(dropped Event, protected bool) {
+		total := b.discarded.Add(1)
+		if shouldLogThrottled(&b.lastDiscardWarnUnix, 10) {
+			slog.Warn("Redis 事件总线慢消费者积压，已淘汰事件", "topic", dropped.Topic, "protected", protected, "discarded_total", total)
 		}
-		select {
-		case out <- ev:
-		default:
-		}
-	}
+	})
 }
 
 // TryLock 使用原子 SET NX PX 获取跨实例分布式互斥锁，返回的释放函数采用 Lua 脚本校验令牌防误删他人锁。

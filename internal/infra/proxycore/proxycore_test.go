@@ -212,7 +212,7 @@ port: 7890
 proxies:
   - {name: "剩余流量：128 GB", type: trojan, server: 93.184.216.34, port: 443, password: FAKE-PASS-TEST-ONLY}
   - {name: "内网测试", type: trojan, server: 127.0.0.1, port: 443, password: FAKE-PASS-TEST-ONLY}
-  - {name: "🇺🇸 Columbus Ohio 01", type: vless, server: 93.184.216.34, port: 443, uuid: "11111111-2222-3333-4444-555555555555", tls: true, servername: edge.example.org, flow: xtls-rprx-vision, reality-opts: {public-key: FAKE-PBK-TEST-ONLY, short-id: abcd}}
+  - {name: "🇺🇸 Columbus Ohio 01", type: vless, server: 93.184.216.34, port: 443, uuid: "11111111-2222-3333-4444-555555555555", tls: true, servername: edge.example.org, flow: xtls-rprx-vision, reality-opts: {public-key: RkFLRS1QQkstVEVTVC1PTkxZLTAwMDAwMDAwMDAwMDA, short-id: abcd}}
   - name: "香港专线 01"
     type: ss
     server: 93.184.216.35

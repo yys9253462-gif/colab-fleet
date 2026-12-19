@@ -3,11 +3,13 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -19,6 +21,8 @@ const (
 	maxStreamToolTagBufferBytes   = 256 * 1024
 	maxZeroParamArgBufferBytes    = 4 * 1024
 	maxDeferredNameArgBufferBytes = 64 * 1024
+	maxStreamChoices              = 32
+	maxStreamToolSlots            = 256
 	maxSchemaRecursionDepth       = 16
 	maxSchemaRefExpansions        = 256
 	maxSchemaExpandedNodes        = 4096
@@ -241,7 +245,9 @@ func isZeroParamToolSchema(schema map[string]any) bool {
 		if !ok || len(props) > 0 {
 			return false
 		}
-	} else if typ == "" {
+	} else if !schemaForbidsAdditionalProperties(schema) {
+		// 省略 properties 且未显式声明 additionalProperties: false 时（例如 {"type":"object"}），
+		// 按 JSON Schema 规范代表允许任意键值对的自由动态对象，严禁误判为零参数工具。
 		return false
 	}
 	if reqRaw, exists := schema["required"]; exists && reqRaw != nil {
@@ -380,6 +386,13 @@ func unwrapValueBySchema(val any, propSchema map[string]any, depth int) (any, bo
 		return val, false
 	}
 	wantObj, wantArr := schemaExpectsObjectOrArray(propSchema, 0)
+	return unwrapValueBySchemaPrecomputed(val, propSchema, depth, wantObj, wantArr)
+}
+
+func unwrapValueBySchemaPrecomputed(val any, propSchema map[string]any, depth int, wantObj, wantArr bool) (any, bool) {
+	if propSchema == nil || depth >= maxSchemaRecursionDepth {
+		return val, false
+	}
 	switch v := val.(type) {
 	case string:
 		if !wantObj && !wantArr {
@@ -415,10 +428,11 @@ func unwrapSliceBySchema(arr []any, arraySchema map[string]any, depth int) ([]an
 	if itemSchema == nil || depth >= maxSchemaRecursionDepth {
 		return arr, false
 	}
+	wantObj, wantArr := schemaExpectsObjectOrArray(itemSchema, 0)
 	var out []any
 	changed := false
 	for i, elem := range arr {
-		nextElem, mod := unwrapValueBySchema(elem, itemSchema, depth+1)
+		nextElem, mod := unwrapValueBySchemaPrecomputed(elem, itemSchema, depth+1, wantObj, wantArr)
 		if mod {
 			if !changed {
 				out = make([]any, len(arr))
@@ -819,7 +833,7 @@ func prepareChatRequestPayload(orig map[string]any) (map[string]any, chatToolPol
 			if !ok {
 				return nil, policy, "invalid_tools", fmt.Sprintf("tools[%d] 必须为 JSON 对象", i)
 			}
-			normTool, fnName, fnSchema, errCode, errMsg := normalizeToolDefinition(tm, i)
+			normTool, fnName, fnSchema, isZeroParam, errCode, errMsg := normalizeToolDefinition(tm, i)
 			if errMsg != "" {
 				return nil, policy, errCode, errMsg
 			}
@@ -827,7 +841,7 @@ func prepareChatRequestPayload(orig map[string]any) (map[string]any, chatToolPol
 				policy.allowedNames[fnName] = struct{}{}
 				if fnSchema != nil {
 					policy.toolSchemas[fnName] = fnSchema
-					if isZeroParamToolSchema(fnSchema) {
+					if isZeroParam {
 						policy.zeroParamTools[fnName] = struct{}{}
 					} else {
 						delete(policy.zeroParamTools, fnName)
@@ -976,7 +990,8 @@ func appendSystemConstraintMessage(msgs []any, constraint string) []any {
 }
 
 // normalizeToolDefinition 归一化单条工具声明：补齐 type:"function"、展开局部 $ref、补齐空 parameters 及校验 strict。
-func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, string, map[string]any, string, string) {
+// 是否为零参数工具在补齐默认空 properties 之前基于原始声明判定，避免将省略 properties 的自由对象 {"type":"object"} 误判为零参。
+func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, string, map[string]any, bool, string, string) {
 	tool := cloneMapShallow(raw)
 	typ := strings.ToLower(strings.TrimSpace(asString(tool["type"])))
 
@@ -1001,7 +1016,7 @@ func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, strin
 			typ = "function"
 			tool["type"] = "function"
 		} else {
-			return nil, "", nil, "invalid_tools", fmt.Sprintf("tools[%d] 缺少必填字段 type 或 function", idx)
+			return nil, "", nil, false, "invalid_tools", fmt.Sprintf("tools[%d] 缺少必填字段 type 或 function", idx)
 		}
 	} else {
 		tool["type"] = typ
@@ -1009,17 +1024,17 @@ func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, strin
 
 	// 非 function 扩展工具（如自定义内置工具）保持透传。
 	if typ != "function" {
-		return tool, "", nil, "", ""
+		return tool, "", nil, false, "", ""
 	}
 
 	rawFn, ok := tool["function"].(map[string]any)
 	if !ok || rawFn == nil {
-		return nil, "", nil, "invalid_tools", fmt.Sprintf("tools[%d].function 必须为 JSON 对象", idx)
+		return nil, "", nil, false, "invalid_tools", fmt.Sprintf("tools[%d].function 必须为 JSON 对象", idx)
 	}
 	fn := cloneMapShallow(rawFn)
 	name := strings.TrimSpace(asString(fn["name"]))
 	if name == "" {
-		return nil, "", nil, "invalid_tools", fmt.Sprintf("tools[%d].function.name 不能为空", idx)
+		return nil, "", nil, false, "invalid_tools", fmt.Sprintf("tools[%d].function.name 不能为空", idx)
 	}
 	fn["name"] = name
 
@@ -1027,20 +1042,23 @@ func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, strin
 		if strictVal == nil {
 			delete(fn, "strict")
 		} else if _, ok := strictVal.(bool); !ok {
-			return nil, "", nil, "invalid_tools", fmt.Sprintf("tools[%d].function.strict 必须为布尔类型", idx)
+			return nil, "", nil, false, "invalid_tools", fmt.Sprintf("tools[%d].function.strict 必须为布尔类型", idx)
 		}
 	}
 
 	var normParams map[string]any
+	isZeroParam := false
 	params, exists := fn["parameters"]
 	if !exists || params == nil {
 		normParams = map[string]any{"type": "object", "properties": map[string]any{}}
+		isZeroParam = true
 	} else {
 		pm, ok := params.(map[string]any)
 		if !ok {
-			return nil, "", nil, "invalid_tools", fmt.Sprintf("tools[%d].function.parameters 必须为 JSON 对象", idx)
+			return nil, "", nil, false, "invalid_tools", fmt.Sprintf("tools[%d].function.parameters 必须为 JSON 对象", idx)
 		}
 		normParams = inlineLocalSchemaRefs(pm)
+		isZeroParam = isZeroParamToolSchema(normParams)
 		_, hasRef := normParams["$ref"]
 		_, hasAnyOf := normParams["anyOf"]
 		_, hasOneOf := normParams["oneOf"]
@@ -1059,7 +1077,7 @@ func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, strin
 	fn["parameters"] = normParams
 
 	tool["function"] = fn
-	return tool, name, normParams, "", ""
+	return tool, name, normParams, isZeroParam, "", ""
 }
 
 // normalizeToolChoiceValue 校验并归一化字符串、标准对象及扁平/Anthropic 风格 tool_choice。
@@ -1293,8 +1311,7 @@ func normalizeAssistantHistoryMessage(msg map[string]any, msgIdx int) {
 // normalizeHistoryToolArguments 确保历史 tool_calls.function.arguments 恒为合法顶层 JSON 对象字符串，防上游 Jinja fromjson.items() 崩溃。
 func normalizeHistoryToolArguments(raw any) string {
 	norm := normalizeToolArgumentsJSON(raw)
-	var obj map[string]any
-	if strings.HasPrefix(strings.TrimSpace(norm), "{") && json.Unmarshal([]byte(norm), &obj) == nil && obj != nil {
+	if strings.HasPrefix(strings.TrimSpace(norm), "{") && json.Valid([]byte(norm)) {
 		return norm
 	}
 	wrapped, err := marshalJSONNoEscape(map[string]any{"_raw": norm})
@@ -1752,6 +1769,23 @@ func parseFallbackToolCallFromMap(obj map[string]any, allowedNames map[string]st
 	}, true, true
 }
 
+// trimSingleXMLBoundaryNewline 仅剥离 Qwen XML <parameter=k>\n...\n</parameter> 排版引入的首尾各最多一个换行，
+// 严格保留字符串前导缩进空格、制表符与多行空行，避免静默破坏代码或补丁入参。
+func trimSingleXMLBoundaryNewline(raw string) string {
+	s := raw
+	if strings.HasPrefix(s, "\r\n") {
+		s = s[2:]
+	} else if strings.HasPrefix(s, "\n") {
+		s = s[1:]
+	}
+	if strings.HasSuffix(s, "\r\n") {
+		s = s[:len(s)-2]
+	} else if strings.HasSuffix(s, "\n") {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
 func parseQwenXMLToolCallMatch(nameRaw, bodyRaw string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) (parsedFallbackCall, bool) {
 	name := strings.TrimSpace(nameRaw)
 	if _, allowed := allowedNames[name]; !allowed {
@@ -1769,7 +1803,8 @@ func parseQwenXMLToolCallMatch(nameRaw, bodyRaw string, allowedNames map[string]
 	paramsObj := make(map[string]any)
 	for _, pm := range qwenXMLParamRe.FindAllStringSubmatch(bodyRaw, -1) {
 		key := strings.TrimSpace(pm[1])
-		valRaw := strings.TrimSpace(pm[2])
+		rawBody := pm[2]
+		valTrimmed := strings.TrimSpace(rawBody)
 		if key == "" {
 			continue
 		}
@@ -1780,18 +1815,18 @@ func parseQwenXMLToolCallMatch(nameRaw, bodyRaw string, allowedNames map[string]
 			propSchema = addPropSchema
 		}
 		if wantStr, allowNull := schemaExpectsStringType(propSchema, 0); wantStr {
-			if allowNull && valRaw == "null" {
+			if allowNull && valTrimmed == "null" {
 				paramsObj[key] = nil
 			} else {
-				paramsObj[key] = valRaw
+				paramsObj[key] = trimSingleXMLBoundaryNewline(rawBody)
 			}
 			continue
 		}
 		var decoded any
-		if valRaw != "" && decodeJSONUseNumber(valRaw, &decoded) == nil {
+		if valTrimmed != "" && decodeJSONUseNumber(valTrimmed, &decoded) == nil {
 			paramsObj[key] = decoded
 		} else {
-			paramsObj[key] = valRaw
+			paramsObj[key] = valTrimmed
 		}
 	}
 	return parsedFallbackCall{
@@ -1834,6 +1869,87 @@ func parseSingleToolCallBody(body string, allowedNames map[string]struct{}, tool
 	return parsedFallbackCall{}, false
 }
 
+// parseToolCallBodyJSON 仅解析以 '{' 开头的单条/多条相邻 JSON 工具调用；未以 '{' 开头时 O(1) 立即返回。
+func parseToolCallBodyJSON(trimmed string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) ([]parsedFallbackCall, bool) {
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, false
+	}
+	remaining := trimmed
+	var calls []parsedFallbackCall
+	streamOK := true
+	decodedCount := 0
+	for {
+		remaining = strings.TrimSpace(remaining)
+		if remaining == "" {
+			break
+		}
+		if decodedCount > 0 && strings.HasPrefix(remaining, ",") {
+			remaining = strings.TrimSpace(remaining[1:])
+			if remaining == "" {
+				streamOK = false
+				break
+			}
+		}
+		dec := json.NewDecoder(strings.NewReader(remaining))
+		dec.UseNumber()
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil || obj == nil {
+			streamOK = false
+			break
+		}
+		consumed := int(dec.InputOffset())
+		if consumed <= 0 || consumed > len(remaining) {
+			streamOK = false
+			break
+		}
+		remaining = remaining[consumed:]
+		decodedCount++
+		call, hasName, allowed := parseFallbackToolCallFromMap(obj, allowedNames)
+		if !hasName {
+			streamOK = false
+			break
+		}
+		if allowed {
+			calls = append(calls, call)
+		}
+	}
+	if streamOK && decodedCount > 0 {
+		if len(calls) > 0 {
+			return calls, true
+		}
+		return nil, false
+	}
+	// 若并非多对象粘连（extractBalancedJSONObject 会拒绝后随 '{' 或逗号+'{' 的粘连或截断串），允许剥离单对象尾噪。
+	if single, ok := parseSingleToolCallBody(trimmed, allowedNames, toolSchemas); ok {
+		return []parsedFallbackCall{single}, true
+	}
+	return nil, false
+}
+
+// parseToolCallBodyXML 解析 Qwen3/Qwen4 XML 形态（前置 O(N) 字面快筛避免无标签时进入正则引擎）。
+func parseToolCallBodyXML(trimmed string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) ([]parsedFallbackCall, bool) {
+	if !strings.Contains(trimmed, "<function=") || !strings.Contains(trimmed, "</function>") {
+		return nil, false
+	}
+	matches := qwenXMLFuncRe.FindAllStringSubmatch(trimmed, -1)
+	if len(matches) == 0 {
+		return nil, false
+	}
+	var calls []parsedFallbackCall
+	for _, fm := range matches {
+		if len(fm) != 3 {
+			continue
+		}
+		if call, ok := parseQwenXMLToolCallMatch(fm[1], fm[2], allowedNames, toolSchemas); ok {
+			calls = append(calls, call)
+		}
+	}
+	if len(calls) > 0 {
+		return calls, true
+	}
+	return nil, false
+}
+
 // parseToolCallBody 解析单个 <tool_call> 标签体，支持单条调用以及同标签内连续相邻的多条顶层 JSON 或 Qwen XML 调用；
 // 若遇到双对象粘连后半截断则整体拒绝，不静默丢弃后半段调用。
 func parseToolCallBody(body string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) ([]parsedFallbackCall, bool) {
@@ -1841,89 +1957,116 @@ func parseToolCallBody(body string, allowedNames map[string]struct{}, toolSchema
 	if trimmed == "" {
 		return nil, false
 	}
-
-	// 1. JSON 形态：按顶层对象流循环解码全部相邻或可选单逗号分隔的调用，确保整段耗尽且保留大整数精度。
 	if strings.HasPrefix(trimmed, "{") {
-		remaining := trimmed
-		var calls []parsedFallbackCall
-		streamOK := true
-		decodedCount := 0
-		for {
-			remaining = strings.TrimSpace(remaining)
-			if remaining == "" {
-				break
+		return parseToolCallBodyJSON(trimmed, allowedNames, toolSchemas)
+	}
+	return parseToolCallBodyXML(trimmed, allowedNames, toolSchemas)
+}
+
+// looksLikeToolCallBodyPrefix 快速判定某未闭合标签残余去掉空白与围栏后是否呈工具调用体特征（用于 length 截断判定）。
+func looksLikeToolCallBodyPrefix(rawBody string) bool {
+	trimmed := strings.TrimSpace(rawBody)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "```") {
+		if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+			trimmed = strings.TrimSpace(trimmed[nl+1:])
+		} else {
+			return true
+		}
+	}
+	if trimmed == "" {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "<function=") || strings.HasPrefix(trimmed, "<function")
+}
+
+// hasUnclosedToolCallTag 检测文本中是否存在未闭合的 <tool_call> 且其尾部呈工具调用体特征（用于 finish_reason="length" 保留截断标记）。
+func hasUnclosedToolCallTag(text string) bool {
+	idx := strings.LastIndex(text, toolCallOpenTag)
+	if idx < 0 {
+		return false
+	}
+	tail := text[idx+len(toolCallOpenTag):]
+	if strings.Contains(tail, toolCallCloseTag) {
+		return false
+	}
+	return looksLikeToolCallBodyPrefix(tail)
+}
+
+// resolveClosedToolCallSegment 在单个已闭合的 <tool_call>...body...</tool_call> 区间内安全线性推进内层嵌套 <tool_call>：
+// 1）同一闭合段内 XML 形态只需最多扫描 1 次（更短后缀不可能比全段多出合法白名单 <function=...>），彻底根治 O(N^2) 正则 CPU DoS；
+// 2）JSON 形态先做 O(1) 前缀快筛并受累计扫描字节预算保护，遇海量病态嵌套 <tool_call>{" 时直跳最内层，确保最坏复杂度严格线性。
+func resolveClosedToolCallSegment(
+	ctx context.Context,
+	body string,
+	allowedNames map[string]struct{},
+	toolSchemas map[string]map[string]any,
+) (prefixPlain string, calls []parsedFallbackCall, matched bool) {
+	xmlExhausted := !strings.Contains(body, "<function=") || !strings.Contains(body, "</function>")
+	jsonBudget := max(len(body)*2, 64<<10)
+	curOffset := 0
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return "", nil, false
+		}
+		sub := body[curOffset:]
+		trimmed := stripToolArgWrappers(sub)
+		if strings.HasPrefix(trimmed, "{") {
+			if parsed, ok := parseToolCallBodyJSON(trimmed, allowedNames, toolSchemas); ok {
+				return body[:curOffset], parsed, true
 			}
-			if decodedCount > 0 && strings.HasPrefix(remaining, ",") {
-				remaining = strings.TrimSpace(remaining[1:])
-				if remaining == "" {
-					streamOK = false
-					break
+			jsonBudget -= len(sub)
+		} else if !xmlExhausted {
+			// Qwen XML 全段扫描一次若无任何白名单合法调用，其所有更短后缀必不可能多出合法调用，永久关闭该段 XML 扫描。
+			if parsed, ok := parseToolCallBodyXML(trimmed, allowedNames, toolSchemas); ok {
+				return body[:curOffset], parsed, true
+			}
+			xmlExhausted = true
+		}
+
+		innerRel := strings.Index(sub, toolCallOpenTag)
+		if innerRel < 0 {
+			return "", nil, false
+		}
+		if jsonBudget <= 0 {
+			// 病态重复 `<tool_call>{"` 嵌套耗尽预算时，直接跳转至最内层 `<tool_call>` 仅再试最后一次，确保 O(N) 上界。
+			lastRel := strings.LastIndex(sub, toolCallOpenTag)
+			if lastRel > innerRel {
+				curOffset += lastRel + len(toolCallOpenTag)
+				lastSub := body[curOffset:]
+				lastTrim := stripToolArgWrappers(lastSub)
+				if strings.HasPrefix(lastTrim, "{") {
+					if parsed, ok := parseToolCallBodyJSON(lastTrim, allowedNames, toolSchemas); ok {
+						return body[:curOffset], parsed, true
+					}
 				}
 			}
-			dec := json.NewDecoder(strings.NewReader(remaining))
-			dec.UseNumber()
-			var obj map[string]any
-			if err := dec.Decode(&obj); err != nil || obj == nil {
-				streamOK = false
-				break
-			}
-			consumed := int(dec.InputOffset())
-			if consumed <= 0 || consumed > len(remaining) {
-				streamOK = false
-				break
-			}
-			remaining = remaining[consumed:]
-			decodedCount++
-			call, hasName, allowed := parseFallbackToolCallFromMap(obj, allowedNames)
-			if !hasName {
-				streamOK = false
-				break
-			}
-			if allowed {
-				calls = append(calls, call)
-			}
+			return "", nil, false
 		}
-		if streamOK && decodedCount > 0 {
-			if len(calls) > 0 {
-				return calls, true
-			}
-			return nil, false
-		}
-		// 若并非多对象粘连（extractBalancedJSONObject 会拒绝后随 '{' 或逗号+'{' 的粘连或截断串），允许剥离单对象尾噪。
-		if single, ok := parseSingleToolCallBody(trimmed, allowedNames, toolSchemas); ok {
-			return []parsedFallbackCall{single}, true
-		}
-		return nil, false
+		curOffset += innerRel + len(toolCallOpenTag)
 	}
-
-	// 2. Qwen3/Qwen4 XML 形态：支持同标签内并列多段 <function=...>...</function>。
-	if matches := qwenXMLFuncRe.FindAllStringSubmatch(trimmed, -1); len(matches) > 0 {
-		var calls []parsedFallbackCall
-		for _, fm := range matches {
-			if len(fm) != 3 {
-				continue
-			}
-			if call, ok := parseQwenXMLToolCallMatch(fm[1], fm[2], allowedNames, toolSchemas); ok {
-				calls = append(calls, call)
-			}
-		}
-		if len(calls) > 0 {
-			return calls, true
-		}
-	}
-
-	return nil, false
 }
 
 // extractToolCallTagsFromText 提取文本中命中白名单的 <tool_call> 块，返回剩余文本与调用列表；
 // 若正文前置了未闭合字面 <tool_call> 说明并后跟真实调用，吐出前段说明文本并从内层 <tool_call> 恢复解析。
 func extractToolCallTagsFromText(text string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) (remaining string, calls []parsedFallbackCall) {
+	return extractToolCallTagsFromTextCtx(context.Background(), text, allowedNames, toolSchemas)
+}
+
+func extractToolCallTagsFromTextCtx(ctx context.Context, text string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) (remaining string, calls []parsedFallbackCall) {
 	if !strings.Contains(text, toolCallOpenTag) {
 		return text, nil
 	}
 	var sb strings.Builder
 	pos := 0
 	for pos < len(text) {
+		if ctx != nil && ctx.Err() != nil {
+			sb.WriteString(text[pos:])
+			break
+		}
 		openRel := strings.Index(text[pos:], toolCallOpenTag)
 		if openRel < 0 {
 			sb.WriteString(text[pos:])
@@ -1938,17 +2081,20 @@ func extractToolCallTagsFromText(text string, allowedNames map[string]struct{}, 
 		}
 		closeAbs := bodyStart + closeRel
 		body := text[bodyStart:closeAbs]
-		if parsed, ok := parseToolCallBody(body, allowedNames, toolSchemas); ok {
-			sb.WriteString(text[pos:openAbs])
+		if prefixPlain, parsed, ok := resolveClosedToolCallSegment(ctx, body, allowedNames, toolSchemas); ok {
+			if prefixPlain == "" {
+				sb.WriteString(text[pos:openAbs])
+			} else {
+				// 前置字面 <tool_call> 与说明文本须完整保留（不含触发成功解析的最内层 <tool_call>）。
+				prefixEnd := len(prefixPlain) - len(toolCallOpenTag)
+				if prefixEnd < 0 {
+					prefixEnd = 0
+				}
+				sb.WriteString(text[pos:bodyStart])
+				sb.WriteString(prefixPlain[:prefixEnd])
+			}
 			calls = append(calls, parsed...)
 			pos = closeAbs + len(toolCallCloseTag)
-			continue
-		}
-		// 标签体解析失败且内部嵌有新的 <tool_call> 时，将前段普通文本保留并从内层 <tool_call> 重试。
-		if innerRel := strings.Index(body, toolCallOpenTag); innerRel >= 0 {
-			nextOpenAbs := bodyStart + innerRel
-			sb.WriteString(text[pos:nextOpenAbs])
-			pos = nextOpenAbs
 			continue
 		}
 		endAbs := closeAbs + len(toolCallCloseTag)
@@ -2039,7 +2185,7 @@ func buildNormalizedToolCallSlice(calls []parsedFallbackCall) []any {
 	return out
 }
 
-// containsDSMLInternalTag 检测上游解析器泄漏的内部 DSML 标签片段。
+// containsDSMLInternalTag 检测上游解析器泄漏的内部 DSML 标签片段（双协议与 4KiB/16KiB 阈值前后统一口径，仅匹配带尖括号的内部标记）。
 func containsDSMLInternalTag(s string) bool {
 	return strings.Contains(s, "<｜DSML｜") ||
 		strings.Contains(s, "</｜DSML｜") ||
@@ -2052,19 +2198,20 @@ const maxZeroParamDSMLGraceBytes = 16
 var dsmlTagMarkers = []string{
 	"<｜DSML｜",
 	"</｜DSML｜",
-	"｜DSML｜",
 	"<|DSML|",
 	"</|DSML|",
-	"|DSML|",
 }
 
-// containsDSMLAcrossBoundary 检测 prev、next 及其衔接边界（最多 32+32 字节窗口）是否含 DSML 内部标签，
-// 防止标记恰好在溢出边界被跨帧拆断时漏检。
-func containsDSMLAcrossBoundary(prev, next string) bool {
-	if containsDSMLInternalTag(prev) || hasDSMLTagText(prev) || containsDSMLInternalTag(next) || hasDSMLTagText(next) {
+// containsDSMLIncremental 仅检查新到达分片 next 以及 prev 尾部最多 32 字节与 next 头部 32 字节的衔接缝隙，
+// 配合槽位 seenDSML 布尔状态将零参流式 DSML 扫描复杂度从 O(N^2) 降至严格 O(N)。
+func containsDSMLIncremental(prev, next string) bool {
+	if next == "" {
+		return false
+	}
+	if containsDSMLInternalTag(next) {
 		return true
 	}
-	if prev == "" || next == "" {
+	if prev == "" {
 		return false
 	}
 	const seamHalfBytes = 32
@@ -2076,8 +2223,16 @@ func containsDSMLAcrossBoundary(prev, next string) bool {
 	if len(head) > seamHalfBytes {
 		head = head[:seamHalfBytes]
 	}
-	seam := tail + head
-	return containsDSMLInternalTag(seam) || hasDSMLTagText(seam)
+	return containsDSMLInternalTag(tail + head)
+}
+
+// containsDSMLAcrossBoundary 检测 prev、next 及其衔接边界（最多 32+32 字节窗口）是否含 DSML 内部标签，
+// 防止标记恰好在溢出边界被跨帧拆断时漏检；口径严格对齐 containsDSMLInternalTag，不误伤普通文本 "|DSML|"。
+func containsDSMLAcrossBoundary(prev, next string) bool {
+	if containsDSMLInternalTag(prev) || containsDSMLInternalTag(next) {
+		return true
+	}
+	return containsDSMLIncremental(prev, next)
 }
 
 // hasTrailingDSMLPrefix 检测 prev 与 next 拼接尾部是否命中任一 DSML 内部标记的真前缀，
@@ -2340,6 +2495,7 @@ type streamToolSlot struct {
 	progress             toolArgumentState
 	zeroParam            bool
 	strictZeroParam      bool
+	seenDSML             bool
 	zeroParamPassthrough bool
 	flushedZeroParamArgs bool
 	zeroParamOverflow    bool
@@ -2347,18 +2503,21 @@ type streamToolSlot struct {
 }
 
 type streamChoiceToolState struct {
-	sawToolCalls         bool
-	sawNativeToolCalls   bool
-	nativeLegacyFunction bool
-	sentFinishReason     bool
-	nextEmitIdx          int
-	slots                []*streamToolSlot
-	rawIdxToSlot         map[int]*streamToolSlot
-	idToSlot             map[string]*streamToolSlot
-	usedIDs              map[string]struct{}
-	lastSlot             *streamToolSlot
-
-	tagScanner streamToolCallTagScanner
+	sawToolCalls                 bool
+	sawNativeToolCalls           bool
+	nativeLegacyFunction         bool
+	sentFinishReason             bool
+	nextEmitIdx                  int
+	slots                        []*streamToolSlot
+	rawIdxToSlot                 map[int]*streamToolSlot
+	idToSlot                     map[string]*streamToolSlot
+	usedIDs                      map[string]struct{}
+	lastSlot                     *streamToolSlot
+	tagScanner                   streamToolCallTagScanner
+	thinkingFallbackDisabled     bool
+	thinkingTagScanner           streamToolCallTagScanner
+	thinkingHeldRaw              strings.Builder
+	thinkingDeferredBlankContent strings.Builder
 }
 
 type openAIStreamToolNormalizer struct {
@@ -2367,12 +2526,13 @@ type openAIStreamToolNormalizer struct {
 	lastID    string
 	lastModel string
 	lastCreat any
-	// fatalErr 记录无法安全继续转发的流内错误（如函数名晚到且缓存参数超限），调用方须终止流并向客户端报错。
+	// fatalErr 记录无法安全继续转发的流内错误（如函数名晚到且缓存参数超限、槽位超限），调用方须终止流并向客户端报错。
 	fatalErr error
 }
 
 // errDeferredToolArgsTooLarge 表示函数名晚到期间缓存的工具参数超过上限，继续转发只会下发残缺参数。
 var errDeferredToolArgsTooLarge = fmt.Errorf("上游流式工具调用在函数名到达前的参数超过 %d 字节缓存上限，已终止本次输出", maxDeferredNameArgBufferBytes)
+var errStreamToolSlotsTooMany = fmt.Errorf("单次流式响应中的并发/累计工具调用槽位超过 %d 个上限，已终止本次输出", maxStreamToolSlots)
 
 // streamError 返回规范化过程中出现的致命错误；非空时调用方不得继续转发当前帧。
 func (n *openAIStreamToolNormalizer) streamError() error {
@@ -2389,6 +2549,10 @@ func newOpenAIStreamToolNormalizer(policy chatToolPolicy) *openAIStreamToolNorma
 func (n *openAIStreamToolNormalizer) choiceState(idx int) *streamChoiceToolState {
 	st, ok := n.choices[idx]
 	if !ok {
+		if len(n.choices) >= maxStreamChoices {
+			n.fatalErr = errStreamToolSlotsTooMany
+			return nil
+		}
 		st = &streamChoiceToolState{
 			rawIdxToSlot: make(map[int]*streamToolSlot),
 			idToSlot:     make(map[string]*streamToolSlot),
@@ -2397,6 +2561,25 @@ func (n *openAIStreamToolNormalizer) choiceState(idx int) *streamChoiceToolState
 		n.choices[idx] = st
 	}
 	return st
+}
+
+// discardThinkingFallback 在收到原生工具调用、非空白正文或思考暂存超 256 KiB 时立即作废思考兜底，
+// 按原序返回暂存的思考原文与纯空白正文以防丢字。
+func (st *streamChoiceToolState) discardThinkingFallback() (thinkPrefix, blankContent string) {
+	st.thinkingFallbackDisabled = true
+	var tb strings.Builder
+	if st.thinkingHeldRaw.Len() > 0 {
+		tb.WriteString(st.thinkingHeldRaw.String())
+		st.thinkingHeldRaw.Reset()
+	}
+	if rem := st.thinkingTagScanner.drain(); rem != "" {
+		tb.WriteString(rem)
+	}
+	if st.thinkingDeferredBlankContent.Len() > 0 {
+		blankContent = st.thinkingDeferredBlankContent.String()
+		st.thinkingDeferredBlankContent.Reset()
+	}
+	return tb.String(), blankContent
 }
 
 // processChunk 规范化单个流式响应帧，返回需要前置补发帧、当前帧是否被改写、以及是否应跳过输出当前帧。
@@ -2425,11 +2608,22 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 		}
 		chIdx, _ := toIntIndex(ch["index"])
 		st := n.choiceState(chIdx)
+		if st == nil {
+			return preChunks, changed, false
+		}
 		delta, _ := ch["delta"].(map[string]any)
 
 		if delta != nil {
 			// 1. 规范化原生 delta.tool_calls 与 delta.function_call（含 L2 禁工具拦截、L3 旧版回写、L4 白名单过滤、L6 零参缓冲清洗与 L8 首帧补 arguments:""）。
 			if rawTCs, ok := delta["tool_calls"].([]any); ok && len(rawTCs) > 0 {
+				if thinkPref, blankCont := st.discardThinkingFallback(); thinkPref != "" || blankCont != "" {
+					if thinkPref != "" {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": thinkPref}, nil))
+					}
+					if blankCont != "" {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+					}
+				}
 				if pendingText := st.drainPendingTagText(); pendingText != "" {
 					preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": pendingText}, nil))
 				}
@@ -2443,6 +2637,14 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 					changed = true
 				}
 			} else if legacyFC, ok := delta["function_call"].(map[string]any); ok && len(legacyFC) > 0 {
+				if thinkPref, blankCont := st.discardThinkingFallback(); thinkPref != "" || blankCont != "" {
+					if thinkPref != "" {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": thinkPref}, nil))
+					}
+					if blankCont != "" {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+					}
+				}
 				if pendingText := st.drainPendingTagText(); pendingText != "" {
 					preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": pendingText}, nil))
 				}
@@ -2460,17 +2662,111 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 				}
 			}
 
-			// 2. 仅在启用兜底解析且上游尚未给出原生 tool_calls/function_call 时扫描正文 <tool_call> 标签（支持连续多块并行调用）。
+			// 2. 仅在启用兜底解析且上游尚未给出原生 tool_calls/function_call 时扫描思考流与正文 <tool_call> 标签。
 			if n.policy.allowFallbackTextParse && !st.sawNativeToolCalls {
-				if content, ok := delta["content"].(string); ok && content != "" {
-					emitText, extractedCalls, modified := n.feedFallbackContent(st, content)
-					if modified {
-						changed = true
-						if emitText != "" {
-							delta["content"] = emitText
-						} else {
-							delete(delta, "content")
+				rcVal, hasRC := delta["reasoning_content"].(string)
+				rVal, hasR := delta["reasoning"].(string)
+				rDelta := rcVal
+				if strings.TrimSpace(rDelta) == "" && strings.TrimSpace(rVal) != "" {
+					rDelta = rVal
+				} else if rDelta == "" && hasR {
+					rDelta = rVal
+				}
+				cDelta, hasContent := delta["content"].(string)
+
+				setReasoningDelta := func(next string) {
+					changed = true
+					if next == "" {
+						delete(delta, "reasoning_content")
+						delete(delta, "reasoning")
+						return
+					}
+					if hasRC || !hasR {
+						delta["reasoning_content"] = next
+					}
+					if hasR {
+						delta["reasoning"] = next
+					}
+				}
+				setContentDelta := func(next string) {
+					changed = true
+					if next == "" {
+						delete(delta, "content")
+					} else {
+						delta["content"] = next
+					}
+				}
+
+				if hasContent && strings.TrimSpace(cDelta) != "" && !st.thinkingFallbackDisabled {
+					// 一旦出现任何非空白正文增量，立即作废思考候选调用并按原序还原，与非流式与 Anthropic 语义严格对齐。
+					thinkPref, blankCont := st.discardThinkingFallback()
+					if thinkPref != "" {
+						rDelta = thinkPref + rDelta
+						setReasoningDelta(rDelta)
+					}
+					if blankCont != "" {
+						cDelta = blankCont + cDelta
+						setContentDelta(cDelta)
+					}
+				}
+
+				if rDelta != "" && !st.thinkingFallbackDisabled {
+					if st.thinkingHeldRaw.Len() > 0 {
+						st.thinkingHeldRaw.WriteString(rDelta)
+						rDelta = ""
+						if st.thinkingHeldRaw.Len() > maxStreamToolTagBufferBytes {
+							// 超 256 KiB 释放并永久禁用本轮思考兜底，同时刷出暂存空白正文。
+							thinkPref, blankCont := st.discardThinkingFallback()
+							rDelta = thinkPref
+							if blankCont != "" {
+								cDelta = blankCont + cDelta
+								hasContent = true
+								setContentDelta(cDelta)
+							}
 						}
+						setReasoningDelta(rDelta)
+					} else {
+						emitThink, heldRaw, matched := st.thinkingTagScanner.feedCaptureFirstCall(rDelta, n.policy.allowedNames, n.policy.toolSchemas)
+						if matched || emitThink != rDelta {
+							rDelta = emitThink
+							setReasoningDelta(rDelta)
+						}
+						if matched {
+							st.thinkingHeldRaw.WriteString(heldRaw)
+						}
+					}
+				}
+
+				thinkingHasBuffered := st.thinkingHeldRaw.Len() > 0 || st.thinkingTagScanner.inTag || st.thinkingTagScanner.tagBuf.Len() > 0
+				if hasContent && cDelta != "" {
+					if strings.TrimSpace(cDelta) == "" && !st.thinkingFallbackDisabled && thinkingHasBuffered {
+						if st.thinkingDeferredBlankContent.Len()+len(cDelta) <= 1<<20 {
+							st.thinkingDeferredBlankContent.WriteString(cDelta)
+							cDelta = ""
+							setContentDelta("")
+						} else {
+							thinkPref, blankCont := st.discardThinkingFallback()
+							if thinkPref != "" {
+								rDelta = thinkPref + rDelta
+								setReasoningDelta(rDelta)
+							}
+							if blankCont != "" {
+								cDelta = blankCont + cDelta
+								setContentDelta(cDelta)
+							}
+						}
+					}
+				} else if !thinkingHasBuffered && st.thinkingDeferredBlankContent.Len() > 0 {
+					cDelta = st.thinkingDeferredBlankContent.String()
+					st.thinkingDeferredBlankContent.Reset()
+					hasContent = true
+					setContentDelta(cDelta)
+				}
+
+				if cDelta != "" {
+					emitText, extractedCalls, modified := n.feedFallbackContent(st, cDelta)
+					if modified {
+						setContentDelta(emitText)
 						if len(extractedCalls) > 0 {
 							n.applyExtractedStreamToolCalls(st, delta, extractedCalls)
 						}
@@ -2479,10 +2775,63 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 			}
 		}
 
-		// 3. 终结帧处理：刷出未闭合文本、清洗零参缓存、非 length 截断补 "{}" 并按白名单修正 finish_reason。
+		// 3. 终结帧处理：刷出未闭合文本、结算思考兜底提取、清洗零参缓存、非 length 截断补 "{}" 并按白名单修正 finish_reason。
 		fr := strings.TrimSpace(asString(ch["finish_reason"]))
 		if fr != "" {
 			st.sentFinishReason = true
+			isLengthTrunc := strings.EqualFold(fr, "length")
+			hasUnclosedTag := false
+			if isLengthTrunc {
+				if st.tagScanner.hasUnclosedPendingToolTag() || st.thinkingTagScanner.hasUnclosedPendingToolTag() {
+					hasUnclosedTag = true
+				}
+			}
+			// 结算思考流暂存兜底调用（仅当未出现非空正文与原生工具时尝试提取）。
+			if st.thinkingHeldRaw.Len() > 0 || st.thinkingTagScanner.inTag || st.thinkingTagScanner.tagBuf.Len() > 0 || st.thinkingDeferredBlankContent.Len() > 0 {
+				rawHeld := st.thinkingHeldRaw.String() + st.thinkingTagScanner.drain()
+				st.thinkingHeldRaw.Reset()
+				blankCont := st.thinkingDeferredBlankContent.String()
+				st.thinkingDeferredBlankContent.Reset()
+				if rawHeld != "" && !st.thinkingFallbackDisabled && !st.sawNativeToolCalls && st.nextEmitIdx == 0 {
+					remThink, rCalls := extractToolCallTagsFromText(rawHeld, n.policy.allowedNames, n.policy.toolSchemas)
+					if isLengthTrunc && hasUnclosedToolCallTag(remThink) {
+						hasUnclosedTag = true
+					}
+					if len(rCalls) > 0 {
+						if remThink != "" {
+							preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": remThink}, nil))
+						}
+						if blankCont != "" {
+							preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+						}
+						tcDelta := map[string]any{}
+						n.applyExtractedStreamToolCalls(st, tcDelta, rCalls)
+						if len(tcDelta) > 0 {
+							preChunks = append(preChunks, n.makeDeltaChunk(chIdx, tcDelta, nil))
+						}
+						changed = true
+					} else {
+						if rawHeld != "" {
+							preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": rawHeld}, nil))
+							changed = true
+						}
+						if blankCont != "" {
+							preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+							changed = true
+						}
+					}
+				} else {
+					if rawHeld != "" {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": rawHeld}, nil))
+						changed = true
+					}
+					if blankCont != "" {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+						changed = true
+					}
+				}
+			}
+
 			if pendingText := st.drainPendingTagText(); pendingText != "" {
 				if delta == nil {
 					delta = make(map[string]any)
@@ -2491,7 +2840,6 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 				delta["content"] = asString(delta["content"]) + pendingText
 				changed = true
 			}
-			isLengthTrunc := fr == "length"
 			emitLegacy := n.policy.legacyFunctionMode || st.nativeLegacyFunction
 			if st.nextEmitIdx > 0 {
 				if argFrames := n.buildClosingArgsChunks(st, chIdx, isLengthTrunc); len(argFrames) > 0 {
@@ -2504,7 +2852,7 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 					}
 					preChunks = append(preChunks, argFrames...)
 				}
-				if !isLengthTrunc {
+				if !isLengthTrunc && !hasUnclosedTag {
 					wantReason := "tool_calls"
 					if emitLegacy {
 						wantReason = "function_call"
@@ -2532,7 +2880,7 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 	return preChunks, changed, suppressCurrent
 }
 
-// flushBeforeDone 在写出 data: [DONE] 前刷出未闭合缓冲、零参/无参补参帧及缺失的 finish_reason 终结帧。
+// flushBeforeDone 在写出 data: [DONE] 前刷出思考暂存兜底、未闭合缓冲、零参/无参补参帧及缺失的 finish_reason 终结帧。
 func (n *openAIStreamToolNormalizer) flushBeforeDone() []map[string]any {
 	if len(n.choices) == 0 {
 		return nil
@@ -2546,6 +2894,42 @@ func (n *openAIStreamToolNormalizer) flushBeforeDone() []map[string]any {
 	var extra []map[string]any
 	for _, chIdx := range indices {
 		st := n.choices[chIdx]
+		if st.thinkingHeldRaw.Len() > 0 || st.thinkingTagScanner.inTag || st.thinkingTagScanner.tagBuf.Len() > 0 || st.thinkingDeferredBlankContent.Len() > 0 {
+			rawHeld := st.thinkingHeldRaw.String() + st.thinkingTagScanner.drain()
+			st.thinkingHeldRaw.Reset()
+			blankCont := st.thinkingDeferredBlankContent.String()
+			st.thinkingDeferredBlankContent.Reset()
+			if rawHeld != "" && !st.thinkingFallbackDisabled && !st.sawNativeToolCalls && st.nextEmitIdx == 0 {
+				remThink, rCalls := extractToolCallTagsFromText(rawHeld, n.policy.allowedNames, n.policy.toolSchemas)
+				if len(rCalls) > 0 {
+					if remThink != "" {
+						extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": remThink}, nil))
+					}
+					if blankCont != "" {
+						extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+					}
+					tcDelta := map[string]any{}
+					n.applyExtractedStreamToolCalls(st, tcDelta, rCalls)
+					if len(tcDelta) > 0 {
+						extra = append(extra, n.makeDeltaChunk(chIdx, tcDelta, nil))
+					}
+				} else {
+					if rawHeld != "" {
+						extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": rawHeld}, nil))
+					}
+					if blankCont != "" {
+						extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+					}
+				}
+			} else {
+				if rawHeld != "" {
+					extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": rawHeld}, nil))
+				}
+				if blankCont != "" {
+					extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"content": blankCont}, nil))
+				}
+			}
+		}
 		if pendingText := st.drainPendingTagText(); pendingText != "" {
 			extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"content": pendingText}, nil))
 		}
@@ -2785,6 +3169,10 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			}
 		}
 		if slot == nil {
+			if len(st.slots) >= maxStreamToolSlots {
+				n.fatalErr = errStreamToolSlotsTooMany
+				return changed
+			}
 			slot = &streamToolSlot{
 				emitIdx:   -1,
 				rawIdx:    rawIdx,
@@ -2904,10 +3292,13 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 				// L6：零参数工具在 4KiB 缓冲期内延迟清洗；超限时仅 additionalProperties:false 或命中 DSML 锁定清洗为 "{}"，
 				// 若刚越界且尾部命中 DSML 真前缀则额外宽限最多 16 字节等待后续小词元确认，其余自由动态对象切换直通透传。
 				if combinedArg != "" {
+					if !slot.seenDSML && containsDSMLInternalTag(combinedArg) {
+						slot.seenDSML = true
+					}
 					if len(combinedArg) <= maxZeroParamArgBufferBytes {
 						slot.pendingArgs.WriteString(combinedArg)
 						combinedArg = ""
-					} else if slot.strictZeroParam || containsDSMLAcrossBoundary("", combinedArg) {
+					} else if slot.strictZeroParam || slot.seenDSML {
 						slot.zeroParamOverflow = true
 						combinedArg = ""
 					} else if len(combinedArg) <= maxZeroParamArgBufferBytes+maxZeroParamDSMLGraceBytes && hasTrailingDSMLPrefix("", combinedArg) {
@@ -2980,19 +3371,23 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 		if slot.zeroParam && !slot.zeroParamPassthrough {
 			switchedPassthrough := false
 			if argChunk != "" {
-				nextLen := slot.pendingArgs.Len() + len(argChunk)
+				prevBuf := slot.pendingArgs.String()
+				if !slot.seenDSML && containsDSMLIncremental(prevBuf, argChunk) {
+					slot.seenDSML = true
+				}
+				nextLen := len(prevBuf) + len(argChunk)
 				if !slot.zeroParamOverflow && nextLen <= maxZeroParamArgBufferBytes {
 					slot.pendingArgs.WriteString(argChunk)
-				} else if slot.zeroParamOverflow || slot.strictZeroParam || containsDSMLAcrossBoundary(slot.pendingArgs.String(), argChunk) {
+				} else if slot.zeroParamOverflow || slot.strictZeroParam || slot.seenDSML {
 					slot.zeroParamOverflow = true
 					slot.pendingArgs.Reset()
-				} else if nextLen <= maxZeroParamArgBufferBytes+maxZeroParamDSMLGraceBytes && hasTrailingDSMLPrefix(slot.pendingArgs.String(), argChunk) {
+				} else if nextLen <= maxZeroParamArgBufferBytes+maxZeroParamDSMLGraceBytes && hasTrailingDSMLPrefix(prevBuf, argChunk) {
 					// 刚越过 4KiB 阈值且尾部命中 DSML 内部标记真前缀：最多宽限 16 字节等待后续小词元确认是否拼齐完整标记。
 					slot.pendingArgs.WriteString(argChunk)
 				} else {
 					// 自由动态对象工具触顶 4KiB：一次性刷出已缓冲参数与当前分片并切换直通透传。
 					slot.zeroParamPassthrough = true
-					argChunk = slot.pendingArgs.String() + argChunk
+					argChunk = prevBuf + argChunk
 					slot.pendingArgs.Reset()
 					slot.hasArgs = true
 					switchedPassthrough = true
@@ -3099,6 +3494,7 @@ func (n *openAIStreamToolNormalizer) applyExtractedStreamToolCalls(st *streamCho
 		st.nextEmitIdx++
 		st.slots = append(st.slots, slot)
 		st.idToSlot[slot.id] = slot
+		st.usedIDs[slot.id] = struct{}{}
 		st.lastSlot = slot
 
 		if n.policy.legacyFunctionMode {
@@ -3132,6 +3528,13 @@ type streamToolCallTagScanner struct {
 	tagBuf strings.Builder
 }
 
+func (sc *streamToolCallTagScanner) hasUnclosedPendingToolTag() bool {
+	if !sc.inTag {
+		return false
+	}
+	return looksLikeToolCallBodyPrefix(sc.tagBuf.String())
+}
+
 func (sc *streamToolCallTagScanner) drain() string {
 	if !sc.inTag && sc.tagBuf.Len() == 0 {
 		return ""
@@ -3148,14 +3551,42 @@ func (sc *streamToolCallTagScanner) drain() string {
 }
 
 func (sc *streamToolCallTagScanner) feed(delta string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) (emitText string, calls []parsedFallbackCall, modified bool) {
-	// 快速路径：不在标签态且增量不含 '<'，零分配零修改直接透传。
+	// 快速路径 1：不在标签态且增量不含 '<'，零分配零修改直接透传。
 	if !sc.inTag && sc.tagBuf.Len() == 0 && !strings.ContainsRune(delta, '<') {
 		return delta, nil, false
 	}
 
 	modified = true
-	data := sc.tagBuf.String() + delta
-	sc.tagBuf.Reset()
+	// 快速路径 2：已处于标签态（inTag）时，直接向 sc.tagBuf 追加 delta 并仅扫描「旧尾 len(closeTag)-1 字节 + delta」衔接窗口；
+	// 未闭合且未超 256 KiB 时 O(|delta|) 直接返回，彻底消除每帧整段拷贝与从头扫描的 O(N^2) 退化。
+	var data string
+	if sc.inTag {
+		oldLen := sc.tagBuf.Len()
+		sc.tagBuf.WriteString(delta)
+		full := sc.tagBuf.String()
+		searchStart := max(0, oldLen-(len(toolCallCloseTag)-1))
+		relClose := strings.Index(full[searchStart:], toolCallCloseTag)
+		if relClose < 0 {
+			if len(full) <= maxStreamToolTagBufferBytes {
+				return "", nil, true
+			}
+			// 超过缓冲安全上限，还原为普通正文输出防内存膨胀。
+			out := toolCallOpenTag + full
+			sc.tagBuf.Reset()
+			sc.inTag = false
+			return out, nil, true
+		}
+		// 命中闭合标记：取出整段数据交由下方统一状态机处理并重置缓冲。
+		data = strings.Clone(full)
+		sc.tagBuf.Reset()
+	} else {
+		if sc.tagBuf.Len() > 0 {
+			data = sc.tagBuf.String() + delta
+			sc.tagBuf.Reset()
+		} else {
+			data = delta
+		}
+	}
 
 	var textOut strings.Builder
 	for len(data) > 0 {
@@ -3182,7 +3613,6 @@ func (sc *streamToolCallTagScanner) feed(delta string, allowedNames map[string]s
 		endIdx := strings.Index(data, toolCallCloseTag)
 		if endIdx < 0 {
 			if len(data) > maxStreamToolTagBufferBytes {
-				// 超过缓冲安全上限，还原为普通正文输出防内存膨胀。
 				textOut.WriteString(toolCallOpenTag)
 				textOut.WriteString(data)
 				sc.inTag = false
@@ -3194,23 +3624,25 @@ func (sc *streamToolCallTagScanner) feed(delta string, allowedNames map[string]s
 
 		body := data[:endIdx]
 		afterClose := data[endIdx+len(toolCallCloseTag):]
-		if parsed, ok := parseToolCallBody(body, allowedNames, toolSchemas); ok {
+		if prefixPlain, parsed, ok := resolveClosedToolCallSegment(nil, body, allowedNames, toolSchemas); ok {
+			if prefixPlain != "" {
+				prefixEnd := len(prefixPlain) - len(toolCallOpenTag)
+				if prefixEnd < 0 {
+					prefixEnd = 0
+				}
+				textOut.WriteString(toolCallOpenTag)
+				textOut.WriteString(prefixPlain[:prefixEnd])
+			}
 			calls = append(calls, parsed...)
 			data = afterClose
 			sc.inTag = false
-		} else if innerRel := strings.Index(body, toolCallOpenTag); innerRel >= 0 {
-			// 标签体解析失败且内部嵌有新的 <tool_call>：吐出前段普通文本并从内层 <tool_call> 复用同一闭合段重试解析。
-			textOut.WriteString(toolCallOpenTag)
-			textOut.WriteString(body[:innerRel])
-			data = data[innerRel+len(toolCallOpenTag):]
-			sc.inTag = true
-		} else {
-			textOut.WriteString(toolCallOpenTag)
-			textOut.WriteString(body)
-			textOut.WriteString(toolCallCloseTag)
-			data = afterClose
-			sc.inTag = false
+			continue
 		}
+		textOut.WriteString(toolCallOpenTag)
+		textOut.WriteString(body)
+		textOut.WriteString(toolCallCloseTag)
+		data = afterClose
+		sc.inTag = false
 	}
 	return textOut.String(), calls, true
 }
@@ -3223,8 +3655,32 @@ func (sc *streamToolCallTagScanner) feedCaptureFirstCall(delta string, allowedNa
 		return delta, "", false
 	}
 
-	data := sc.tagBuf.String() + delta
-	sc.tagBuf.Reset()
+	var data string
+	if sc.inTag {
+		oldLen := sc.tagBuf.Len()
+		sc.tagBuf.WriteString(delta)
+		full := sc.tagBuf.String()
+		searchStart := max(0, oldLen-(len(toolCallCloseTag)-1))
+		relClose := strings.Index(full[searchStart:], toolCallCloseTag)
+		if relClose < 0 {
+			if len(full) <= maxStreamToolTagBufferBytes {
+				return "", "", false
+			}
+			out := toolCallOpenTag + full
+			sc.tagBuf.Reset()
+			sc.inTag = false
+			return out, "", false
+		}
+		data = strings.Clone(full)
+		sc.tagBuf.Reset()
+	} else {
+		if sc.tagBuf.Len() > 0 {
+			data = sc.tagBuf.String() + delta
+			sc.tagBuf.Reset()
+		} else {
+			data = delta
+		}
+	}
 
 	var textOut strings.Builder
 	for len(data) > 0 {
@@ -3260,16 +3716,18 @@ func (sc *streamToolCallTagScanner) feedCaptureFirstCall(delta string, allowedNa
 
 		body := data[:endIdx]
 		afterClose := data[endIdx+len(toolCallCloseTag):]
-		if _, ok := parseToolCallBody(body, allowedNames, toolSchemas); ok {
+		if prefixPlain, _, ok := resolveClosedToolCallSegment(nil, body, allowedNames, toolSchemas); ok {
+			if prefixPlain != "" {
+				prefixEnd := len(prefixPlain) - len(toolCallOpenTag)
+				if prefixEnd < 0 {
+					prefixEnd = 0
+				}
+				textOut.WriteString(toolCallOpenTag)
+				textOut.WriteString(prefixPlain[:prefixEnd])
+			}
+			matchedBody := body[len(prefixPlain):]
 			sc.inTag = false
-			return textOut.String(), toolCallOpenTag + body + toolCallCloseTag + afterClose, true
-		}
-		if innerRel := strings.Index(body, toolCallOpenTag); innerRel >= 0 {
-			textOut.WriteString(toolCallOpenTag)
-			textOut.WriteString(body[:innerRel])
-			data = data[innerRel+len(toolCallOpenTag):]
-			sc.inTag = true
-			continue
+			return textOut.String(), toolCallOpenTag + matchedBody + toolCallCloseTag + afterClose, true
 		}
 		textOut.WriteString(toolCallOpenTag)
 		textOut.WriteString(body)
@@ -3298,16 +3756,32 @@ func trailingTagPrefixLen(s, tag string) int {
 func toIntIndex(raw any) (int, bool) {
 	switch v := raw.(type) {
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > float64(math.MaxInt) {
+			return 0, false
+		}
 		n := int(v)
 		if float64(n) == v && n >= 0 {
 			return n, true
+		}
+	case json.Number:
+		if i64, err := v.Int64(); err == nil {
+			if i64 >= 0 && i64 <= math.MaxInt {
+				return int(i64), true
+			}
+			return 0, false
+		}
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f <= float64(math.MaxInt) {
+			n := int(f)
+			if float64(n) == f {
+				return n, true
+			}
 		}
 	case int:
 		if v >= 0 {
 			return v, true
 		}
 	case int64:
-		if v >= 0 {
+		if v >= 0 && v <= math.MaxInt {
 			return int(v), true
 		}
 	}

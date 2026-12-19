@@ -223,37 +223,42 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 	}
 	var postLocal map[string]CLIListedSession
 	if review {
-		postLocal, _ = p.localSessionIndex()
+		postLocal, err = p.localSessionIndex()
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	aliasErr := p.checkLocalAliases(ctx, local, sessions)
+	usageCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	info, usageErr := p.usage(usageCtx)
+	// 先核对用量实例数一致性再决定是否剪除超 10 分钟死别名，杜绝云端清单瞬时漏项误删在跑活卡。
+	pruned, aliasErr := p.checkLocalAliasesWithUsage(ctx, local, sessions, info, usageErr)
 	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
 		return nil, nil, nil, aliasErr
 	}
-	if review && len(postLocal) > 0 {
+	if review && pruned {
 		// 保持返回给预检快照的 postLocal 与磁盘剪除后的 sessions.json 一致，避免紧随其后的批组复用误失效。
-		if refreshed, rErr := p.localSessionIndex(); rErr == nil {
-			postLocal = refreshed
+		refreshed, rErr := p.localSessionIndex()
+		if rErr != nil {
+			return nil, nil, nil, rErr
 		}
+		postLocal = refreshed
 	}
-	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	info, err := p.usage(usageCtx)
-	if review && err != nil && !errors.Is(err, ErrAuth) && !errors.Is(err, ErrBillingRestricted) {
-		return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, err)
+	if review && usageErr != nil && !errors.Is(usageErr, ErrAuth) && !errors.Is(usageErr, ErrBillingRestricted) {
+		return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, usageErr)
 	}
 	// 用量或同批其他会话可能晚于当前清单。新别名仍阻止派发，
 	// 但不能丢弃另一条已可核实的精确回执。
-	if err == nil && aliasErr != nil {
+	if usageErr == nil && aliasErr != nil {
 		return sessions, postLocal, info, aliasErr
 	}
-	return sessions, postLocal, info, err
+	return sessions, postLocal, info, usageErr
 }
 
-// 仅在名称和端点都不在官方清单中、且同一会话的创建记录证明已超过十分钟时，
-// 才能安全忽略并在 sessions.json.lock 双锁复读后原子剪除死别名（及旁路映射中的对应死端点）。
-func (p *CLIProfile) checkLocalAliases(ctx context.Context, local map[string]CLIListedSession, rows []CLIListedSession) error {
+// checkLocalAliasesReadOnly 仅执行只读冲突与年轻别名检查（不剪除超 10 分钟死别名），
+// 供尚未读取用量基线的前置步骤使用，避免在确认云端实例数一致前误删在跑活卡。
+func (p *CLIProfile) checkLocalAliasesReadOnly(ctx context.Context, local map[string]CLIListedSession, rows []CLIListedSession) error {
 	var recent bool
-	var expired map[string]string
 	for name, item := range local {
 		found, err := cliOwner(rows, name, item.Endpoint)
 		if err != nil {
@@ -265,21 +270,115 @@ func (p *CLIProfile) checkLocalAliases(ctx context.Context, local map[string]CLI
 		created, ok := p.SessionCreatedAt(ctx, name, item.Endpoint)
 		if !ok || time.Since(created) <= 10*time.Minute {
 			recent = true
-			continue
 		}
-		if expired == nil {
-			expired = make(map[string]string)
-		}
-		expired[name] = item.Endpoint
-		delete(local, name)
-	}
-	if len(expired) > 0 {
-		p.pruneNativeExpiredLocalAliases(expired)
 	}
 	if recent {
 		return ErrAllocationPreflight
 	}
 	return nil
+}
+
+// checkLocalAliases 保留保守兜底入口：无用量核验时严禁剪除磁盘别名。
+func (p *CLIProfile) checkLocalAliases(ctx context.Context, local map[string]CLIListedSession, rows []CLIListedSession) error {
+	_, err := p.checkLocalAliasesWithUsage(ctx, local, rows, nil, errCLIUsageUnavailable)
+	return err
+}
+
+// checkLocalAliasesWithUsage 仅在满足全部安全前提时才在 sessions.json.lock 双锁复读后原子剪除死别名：
+// 1）云端用量查询成功且 LegacyInventoryEndpoints 核验实例数/燃速与云端清单完全一致（杜绝瞬时漏项误删活卡）；
+// 2）名称与端点均不在官方清单中且历史记录证明创建已超过 10 分钟；
+// 3）暂落盘 nexus- 运行时编号在云端存在无名活卡或有计费实例时，必须先经 GET /v1beta/runtimes/{id} 确认结构化 404 才可剪除；
+// 4）仅在磁盘原子写回成功后才同步移除内存 local 条目，绝不制造内存与磁盘分叉。
+func (p *CLIProfile) checkLocalAliasesWithUsage(
+	ctx context.Context,
+	local map[string]CLIListedSession,
+	rows []CLIListedSession,
+	usage *CCUInfo,
+	usageErr error,
+) (bool, error) {
+	var recent bool
+	var candidates map[string]string
+	for name, item := range local {
+		found, err := cliOwner(rows, name, item.Endpoint)
+		if err != nil {
+			return false, errCLIUsageConflict
+		}
+		if found {
+			continue
+		}
+		created, ok := p.SessionCreatedAt(ctx, name, item.Endpoint)
+		if !ok || time.Since(created) <= 10*time.Minute {
+			recent = true
+			continue
+		}
+		if candidates == nil {
+			candidates = make(map[string]string)
+		}
+		candidates[name] = item.Endpoint
+	}
+	if len(candidates) == 0 {
+		if recent {
+			return false, ErrAllocationPreflight
+		}
+		return false, nil
+	}
+
+	// 硬前提 1：必须先拿齐用量并确认云端清单与用量计数/燃速完全一致，否则严禁剪除。
+	usageConsistent := false
+	if usageErr == nil && usage != nil {
+		if _, invErr := LegacyInventoryEndpoints(usage, CLIAssignments(rows)); invErr == nil {
+			usageConsistent = true
+		}
+	}
+	if !usageConsistent {
+		return false, ErrAllocationPreflight
+	}
+
+	hasUnnamedLive := false
+	for _, r := range rows {
+		if r.Name == "" {
+			hasUnnamedLive = true
+			break
+		}
+	}
+
+	expired := make(map[string]string, len(candidates))
+	for name, ep := range candidates {
+		cleanEP := strings.TrimSpace(ep)
+		if strings.HasPrefix(cleanEP, "nexus-") {
+			// 硬前提 2：暂落盘 nexus- 运行时编号在云端仍有无名活卡或活跃计费实例时，严禁盲删。
+			needConfirm404 := hasUnnamedLive || (usage.AssignmentsCount > 0 && p.QuotaProject() != "")
+			if needConfirm404 {
+				if p.QuotaProject() == "" || !p.nativeTransportEnabled() || !publicResourceSegment.MatchString(cleanEP) {
+					recent = true
+					continue
+				}
+				absent, cErr := p.confirmPublicRuntimeAbsentUnlocked(ctx, cleanEP)
+				if cErr != nil || !absent {
+					recent = true
+					continue
+				}
+			}
+		}
+		expired[name] = ep
+	}
+
+	pruned := false
+	if len(expired) > 0 {
+		prunedNames := p.pruneNativeExpiredLocalAliases(expired)
+		for name := range expired {
+			if prunedNames[name] {
+				delete(local, name)
+				pruned = true
+			} else {
+				recent = true
+			}
+		}
+	}
+	if recent {
+		return pruned, ErrAllocationPreflight
+	}
+	return pruned, nil
 }
 
 // sessions may prune stale alias records, so serialize it with state-changing commands across workers.

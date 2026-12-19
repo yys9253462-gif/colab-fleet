@@ -2,12 +2,91 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 )
 
+const (
+	// maxAudioInputRunes 与内置音频运行时 _AudReq.input 字符上限保持单一事实源对齐。
+	maxAudioInputRunes = 8000
+	// maxAudioInstructionsRunes 音频方言/风格/音色指令 instructions 的最大允许字符数。
+	maxAudioInstructionsRunes = 1000
+	minAudioSteps             = 1
+	maxAudioSteps             = 200
+	minAudioSeed              = 0
+	maxAudioSeed              = math.MaxInt32
+)
+
+// extractStrictInt64 严格提取 JSON 整数值，拒绝字符串数字、小数、布尔、非有限浮点与越界大数。
+func extractStrictInt64(raw any) (int64, bool) {
+	switch n := raw.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		if n < float64(math.MinInt64) || n >= float64(math.MaxInt64) {
+			return 0, false
+		}
+		return int64(n), true
+	default:
+		return 0, false
+	}
+}
+
+// isPrivateAudioReferenceField 识别仅允许由网关按已登记音色安全写入的私有参考音频字段。
+func isPrivateAudioReferenceField(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "references", "ref_audio", "spk_audio_prompt":
+		return true
+	default:
+		return false
+	}
+}
+
+// stripPrivateAudioReferenceFields 剥离客户端传入的私有训练/克隆参考音频字段（含大小写变体），防止伪造直达上游。
+func stripPrivateAudioReferenceFields(payload map[string]any) {
+	for k := range payload {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "lora_id", "reference_audio_b64", "reference_text", "references", "ref_audio", "spk_audio_prompt":
+			delete(payload, k)
+		}
+	}
+}
+
 func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
+	// 纵深防御：拒绝未经剥离直接传入的私有参考音频字段（含 Drama-3 references、ref_audio、spk_audio_prompt）。
+	for k, v := range payload {
+		if v != nil && isPrivateAudioReferenceField(k) {
+			return errors.New("禁止直接传入私有参考音频字段，请先在「我的音色」登记后通过 voice 指定")
+		}
+	}
+	if rawInput, exists := payload["input"]; exists && rawInput != nil {
+		inputStr, ok := rawInput.(string)
+		if !ok {
+			return errors.New("合成文本 input 必须为字符串类型")
+		}
+		if utf8.RuneCountInString(inputStr) > maxAudioInputRunes {
+			return fmt.Errorf("合成文本 input 长度超出 %d 字符上限", maxAudioInputRunes)
+		}
+	}
+	// 合法放行 CosyVoice3 / MOSS-TTS 等模型的方言与风格指令 instructions 字段，并校验类型与长度上限。
+	if rawInst, exists := payload["instructions"]; exists && rawInst != nil {
+		instStr, ok := rawInst.(string)
+		if !ok {
+			return errors.New("音频指令参数 instructions 必须为字符串类型")
+		}
+		if utf8.RuneCountInString(instStr) > maxAudioInstructionsRunes {
+			return fmt.Errorf("音频指令参数 instructions 长度超出 %d 字符上限", maxAudioInstructionsRunes)
+		}
+	}
 	var voice string
 	if rawVoice, exists := payload["voice"]; exists && rawVoice != nil {
 		v, ok := rawVoice.(string)
@@ -26,19 +105,30 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 		}
 	}
 	if v := payload["speed"]; v != nil {
-		if _, ok := v.(float64); !ok {
-			return errors.New("语速必须是数字")
+		sp, ok := v.(float64)
+		if !ok || math.IsNaN(sp) || math.IsInf(sp, 0) {
+			return errors.New("语速必须是有效数字")
 		}
 	}
-	for _, key := range []string{"steps", "seed", "num_inference_steps"} {
-		switch n := payload[key].(type) {
-		case nil, int, int64:
-		case float64:
-			if n != float64(int64(n)) {
-				return errors.New("步数与种子必须为整数")
-			}
-		default:
+	for _, key := range []string{"steps", "num_inference_steps"} {
+		if payload[key] == nil {
+			continue
+		}
+		n, ok := extractStrictInt64(payload[key])
+		if !ok {
 			return errors.New("步数与种子必须为整数")
+		}
+		if n < minAudioSteps || n > maxAudioSteps {
+			return fmt.Errorf("音频推理步数必须是 %d 至 %d 的整数", minAudioSteps, maxAudioSteps)
+		}
+	}
+	if payload["seed"] != nil {
+		n, ok := extractStrictInt64(payload[keySeed])
+		if !ok {
+			return errors.New("步数与种子必须为整数")
+		}
+		if n < minAudioSeed || n > maxAudioSeed {
+			return fmt.Errorf("随机种子 seed 必须是 %d 至 %d 的整数", minAudioSeed, maxAudioSeed)
 		}
 	}
 	if !t.builtinAudio {
@@ -52,6 +142,8 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 	controls := catalog.BuiltinAudioControls(t.ModelName)
 	return controls.Validate(voice, format, speed, payload["steps"] != nil || payload["num_inference_steps"] != nil, payload["seed"] != nil)
 }
+
+const keySeed = "seed"
 
 func compatibleSpeechTargets(targets []RouteTarget, payload map[string]any) ([]RouteTarget, error) {
 	var unsupported error

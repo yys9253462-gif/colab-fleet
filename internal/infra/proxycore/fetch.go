@@ -66,8 +66,8 @@ func FetchSubscription(ctx context.Context, rawURL string, opts FetchOptions) (s
 		}
 	}
 
-	lowerRaw := strings.ToLower(currentURL.String())
-	stickySingbox := strings.Contains(lowerRaw, "singbox") || strings.Contains(lowerRaw, "sing-box")
+	stickySingbox := isSingboxTargetURL(currentURL)
+	wasHTTPS := strings.EqualFold(currentURL.Scheme, "https")
 
 	// 对整个重定向链路施加总超时预算（默认 25 秒；若显式传入更短超时则取其值），杜绝按跳乘法放大拖死请求。
 	totalBudget := 25 * time.Second
@@ -117,6 +117,11 @@ func FetchSubscription(ctx context.Context, rawURL string, opts FetchOptions) (s
 				return "", "", errors.New("订阅重定向目标格式不合法，已中止拉取")
 			}
 			resolved := currentURL.ResolveReference(nextRef)
+			if wasHTTPS {
+				if err := validateRedirectSchemeTransition("https", resolved.Scheme); err != nil {
+					return "", "", err
+				}
+			}
 			if opts.AllowPrivateForTest {
 				if resolved.Scheme != "http" && resolved.Scheme != "https" {
 					return "", "", errors.New("订阅重定向目标协议不合法")
@@ -129,8 +134,10 @@ func FetchSubscription(ctx context.Context, rawURL string, opts FetchOptions) (s
 				}
 				currentURL = validated
 			}
-			lowerNext := strings.ToLower(currentURL.String())
-			if strings.Contains(lowerNext, "singbox") || strings.Contains(lowerNext, "sing-box") {
+			if strings.EqualFold(currentURL.Scheme, "https") {
+				wasHTTPS = true
+			}
+			if isSingboxTargetURL(currentURL) {
 				stickySingbox = true
 			}
 			continue
@@ -139,6 +146,23 @@ func FetchSubscription(ctx context.Context, rawURL string, opts FetchOptions) (s
 	}
 
 	return "", "", errors.New("订阅拉取未获有效响应")
+}
+
+// validateRedirectSchemeTransition 禁止已使用 HTTPS 的远程订阅重定向降级为明文 HTTP，防止路径与查询串令牌在公网裸奔。
+func validateRedirectSchemeTransition(prevScheme, nextScheme string) error {
+	if strings.EqualFold(prevScheme, "https") && !strings.EqualFold(nextScheme, "https") {
+		return errors.New("安全拦截：HTTPS 订阅链接禁止重定向降级至明文 HTTP 地址")
+	}
+	return nil
+}
+
+// isSingboxTargetURL 仅检查订阅路径与查询串是否显式指向 sing-box 格式，避免因域名偶然包含关键字误切请求头。
+func isSingboxTargetURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	target := strings.ToLower(u.Path + "?" + u.RawQuery)
+	return strings.Contains(target, "singbox") || strings.Contains(target, "sing-box")
 }
 
 func fetchSingleHop(

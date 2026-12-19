@@ -16,6 +16,13 @@ func publishAccount(root *os.Root, stage string) error {
 	defer d.Close()
 	fd := int(d.Fd())
 	if err = unix.Renameat2(fd, stage, fd, accountFile, unix.RENAME_NOREPLACE); err != nil {
+		// 极少数老内核或特殊文件系统不支持 RENAME_NOREPLACE 时，安全回退到原子硬链接发布。
+		if err == unix.ENOSYS || err == unix.EINVAL {
+			if linkErr := root.Link(stage, accountFile); linkErr != nil {
+				return linkErr
+			}
+			return d.Sync()
+		}
 		return err
 	}
 	return d.Sync()

@@ -142,14 +142,59 @@ func recipeMemory(rec RecipeOut, params map[string]any, batch int, extra float64
 }
 
 func isRecognizedQuantValue(q string) bool {
-	if _, ok := quantBytesPerParam[q]; ok {
+	clean := strings.ToLower(strings.TrimSpace(q))
+	if _, ok := quantBytesPerParam[clean]; ok {
 		return true
 	}
-	switch q {
-	case "q8_0", "q6_k", "q5_k_m", "q3_k_m", "q2_k", "iq1_s", "mxfp4", "nvfp4":
+	switch clean {
+	case "bf16_nvfp4_kv",
+		"q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_k",
+		"q4_k_m", "q4_k_s", "q4_k_xl", "ud-q4_k_xl", "iq4_xs",
+		"q3_k_m", "q3_k_s", "q3_k_xl", "iq3_s", "iq3_xxs",
+		"q2_k", "q2_k_xl", "iq2_xxs",
+		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m",
+		"f16", "mxfp4", "nvfp4":
 		return true
 	}
 	return false
+}
+
+// estimateRequiredDiskGB 结合配方静态磁盘估算与选中 GGUF 量化档位的真实分片字节体积（含 1.05 冗余，对齐远端 gguf_resolver.py），
+// 防止切换高档位（如 Q8_0）时控制面仍沿用低档位静态值误放行小盘主机。
+func estimateRequiredDiskGB(rec RecipeOut, params map[string]any) float64 {
+	base := rec.EstimatedDiskGB
+	if ResolveAdapter(rec).EngineKind() != "llama-server" {
+		return base
+	}
+	merged := mergeRecipeParams(rec, params)
+	_, defaultQuant := recipeMemoryDefaults(rec)
+	quant := extractStringParam(merged, rec.WorkflowJSON, "quant_tag", defaultQuant)
+	if strings.EqualFold(quant, "gguf_q4") && strings.Contains(strings.ToLower(defaultQuant), "q4") {
+		quant = defaultQuant
+	}
+	weightGiB, ok := modelGGUFWeightGiB(rec, merged, quant)
+	if !ok || weightGiB <= 0 {
+		return base
+	}
+	// 与远端 gguf_resolver.py 下载前检查（remain_needed * 1.05，以 GiB 折算）保持一致。
+	dynamicDisk := roundTo(weightGiB*1.05, 1)
+	if dynamicDisk > base {
+		return dynamicDisk
+	}
+	return base
+}
+
+func isDrama3ModelName(model string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "drama-3")
+}
+
+// isDrama3SM80Only 判断当前配方或目标模型是否为依赖 GPTQ-Marlin（Compute Capability >= 8.0）的 Fish Audio Drama 3 INT4。
+func isDrama3SM80Only(rec RecipeOut, params map[string]any) bool {
+	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "pipeline_kind", "")))
+	if pk == "drama3_sglang_omni" {
+		return true
+	}
+	return isDrama3ModelName(resolveModelName(rec, params))
 }
 
 func genericMemory(paramsB, factor float64, window, batch int, extra float64) VRAMBreakdown {

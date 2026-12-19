@@ -2,20 +2,25 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const maxV1JSONBodyBytes = 4 * 1024 * 1024 // 4 MiB 单次推理请求体保护上限
@@ -328,6 +333,68 @@ func (w *streamIdleWatchdog) TimedOut() bool {
 	return w != nil && w.timedOut.Load()
 }
 
+// formatUpstreamConnError 将底层网络连接/解析/隧道错误归类为不含节点 IP、端口、临时隧道域名或本地路径的安全中文摘要，
+// 同时将脱敏凭据后的完整底层错误写入服务端警告日志供排障。
+func formatUpstreamConnError(label string, err error) string {
+	if err == nil {
+		return label + "连接异常"
+	}
+	if errors.Is(err, ErrUpstreamRedirectBlocked) {
+		return fmt.Sprintf("%s连接异常：%s", label, ErrUpstreamRedirectBlocked.Error())
+	}
+	slog.Warn("网关上游连接失败", "service", label, "detail", RedactSecretText(err.Error()))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("%s请求超时，节点未在限定时间内响应", label)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Sprintf("%s连接已取消", label)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return fmt.Sprintf("%s网络通信超时", label)
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return fmt.Sprintf("%s节点域名解析失败", label)
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "connection refused") || strings.Contains(low, "actively refused"):
+		return fmt.Sprintf("%s连接被拒绝，上游推理服务尚未就绪或已退出", label)
+	case strings.Contains(low, "connection reset") || strings.Contains(low, "broken pipe") || strings.Contains(low, "unexpected eof") || strings.Contains(low, "eof"):
+		return fmt.Sprintf("%s连接被对端意外中断", label)
+	case strings.Contains(low, "tls") || strings.Contains(low, "x509") || strings.Contains(low, "certificate"):
+		return fmt.Sprintf("%s TLS 握手或证书校验异常", label)
+	case strings.Contains(low, "tunnel") || strings.Contains(low, "ssh") || strings.Contains(low, "proxy"):
+		return fmt.Sprintf("%s节点隧道建连异常", label)
+	}
+	// 若是本域已结构化的无 URL/路径中文错误（如端点格式无效、保留地址、节点未就绪），安全保留；否则统一归类摘要。
+	var urlErr *url.Error
+	var opErr *net.OpError
+	if !errors.As(err, &urlErr) && !errors.As(err, &opErr) {
+		msg := RedactSecretText(err.Error())
+		if !strings.Contains(msg, "://") && !strings.Contains(msg, "dial tcp") && !strings.Contains(msg, "/") {
+			return fmt.Sprintf("%s：%s", label, msg)
+		}
+	}
+	return fmt.Sprintf("%s连接异常，请检查节点状态或稍后重试", label)
+}
+
+// computeFailoverBudget 计算多候选节点故障转移的请求级总超时预算，
+// 避免 MaxRetries=2..10 时按单节点 300s 线性乘算成 15~55 分钟长阻塞。
+func computeFailoverBudget(perAttemptTimeout time.Duration, maxAttempts int) time.Duration {
+	if maxAttempts <= 1 || perAttemptTimeout <= 0 {
+		return perAttemptTimeout
+	}
+	extra := min(perAttemptTimeout, 60*time.Second)
+	total := perAttemptTimeout + extra
+	linear := perAttemptTimeout * time.Duration(maxAttempts)
+	if linear < total {
+		return linear
+	}
+	return total
+}
+
 // openUpstreamStream 仅对建连与等待上游响应头阶段施加 headerTimeout；
 // 拿到响应头后立刻解除首响头定时器，后续读流由逐帧空闲看门狗接管，彻底消除长思考总时长硬杀 BUG。
 func (s *Service) openUpstreamStream(
@@ -357,12 +424,17 @@ func (s *Service) openUpstreamStream(
 	if headerTimer != nil {
 		headerTimer.Stop()
 	}
+	// 防首响头超时竞态：若 headerTimer 在 Do 成功返回瞬间已触发并取消 streamCtx，绝不放行已取消响应以免发头后误报 502。
+	if headerTimedOut.Load() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancelStream()
+		return nil, nil, fmt.Errorf("上游流式推理首响头超时（超过 %s 未返回响应头）", headerTimeout)
+	}
 	if err != nil {
 		cancelStream()
-		if headerTimedOut.Load() {
-			return nil, nil, fmt.Errorf("上游流式推理首响头超时（超过 %s 未返回响应头）", headerTimeout)
-		}
-		return nil, nil, fmt.Errorf("上游流式推理连接异常：%s", RedactSecretText(err.Error()))
+		return nil, nil, errors.New(formatUpstreamConnError("上游流式推理", err))
 	}
 	return resp, cancelStream, nil
 }
@@ -379,9 +451,11 @@ func readStreamUpstreamError(label string, resp *http.Response, cancelStream con
 func writeOpenAIError(w http.ResponseWriter, statusCode int, message, errType, code string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
 		"error": map[string]any{
-			"message": RedactSecretText(message),
+			"message": redactSecretTextWithLimit(message, 600),
 			"type":    errType,
 			"code":    code,
 		},
@@ -420,7 +494,17 @@ func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
 }
 
 // readJSONMap 通过标准 http.MaxBytesReader 限制单次 JSON 请求体 <= 4 MiB，超限时显式返回 ErrPayloadTooLarge 以输出 413。
+// 保持 float64 默认解码行为以兼容媒体/音频参数校验调用方。
 func readJSONMap(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
+	return readJSONMapInternal(w, r, false)
+}
+
+// readJSONMapUseNumber 在对话与 Anthropic 入口使用 json.Decoder.UseNumber() 解码，避免超过 53 位的 64 位整数（如雪花 ID）经 float64 舍入丢精度。
+func readJSONMapUseNumber(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
+	return readJSONMapInternal(w, r, true)
+}
+
+func readJSONMapInternal(w http.ResponseWriter, r *http.Request, useNumber bool) (map[string]any, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxV1JSONBodyBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -431,8 +515,23 @@ func readJSONMap(w http.ResponseWriter, r *http.Request) (map[string]any, error)
 		return nil, fmt.Errorf("读取请求体失败: %w", err)
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
-		return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
+	if useNumber {
+		if !json.Valid(raw) {
+			return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&payload); err != nil || payload == nil {
+			return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
+		}
+	} else {
+		if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+			return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
+		}
 	}
 	if !inlineMediaOnly(payload) {
 		return nil, fmt.Errorf("多模态媒体仅支持内联 data: 数据，请勿传入远端地址")
@@ -449,7 +548,7 @@ func writeJSONBodyReadError(w http.ResponseWriter, protocol string, err error) {
 		code = "payload_too_large"
 	}
 	if strings.EqualFold(strings.TrimSpace(protocol), "anthropic") {
-		writeAnthropicError(w, status, err.Error())
+		writeAnthropicErrorWithCode(w, status, err.Error(), code)
 		return
 	}
 	writeOpenAIError(w, status, err.Error(), "invalid_request_error", code)
@@ -470,7 +569,7 @@ func readBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 // decodeChatCompletion checks the common upstream contract before either client protocol reports success.
 func decodeChatCompletion(body []byte) (map[string]any, error) {
 	var completion map[string]any
-	if err := json.Unmarshal(body, &completion); err != nil {
+	if err := decodeJSONBytesUseNumber(body, &completion); err != nil || completion == nil {
 		return nil, errors.New("上游返回了无效的对话 JSON")
 	}
 	if completion["error"] != nil {
@@ -494,17 +593,45 @@ func decodeChatCompletion(body []byte) (map[string]any, error) {
 	return completion, nil
 }
 
-func validateStreamType(resp *http.Response) error {
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || mediaType != "text/event-stream" {
-		return errors.New("上游未返回 SSE 事件流")
+func decodeJSONBytesUseNumber(raw []byte, dst any) error {
+	if !json.Valid(raw) {
+		return errors.New("非法 JSON 文本")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("JSON 存在多余尾随内容")
 	}
 	return nil
 }
 
+func validateStreamType(resp *http.Response) error {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err == nil && mediaType == "text/event-stream" {
+		return nil
+	}
+	// 某些兼容反代/引擎在流式请求遇 4xx/500 业务错时返回 HTTP 200 application/json 内嵌 {"error":...}：
+	// 若能明确识别为客户端/单模型业务错，直接按免熔断 UpstreamStatusError 透传，避免误熔断健康节点。
+	if err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) && resp.Body != nil {
+		if body, rErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024)); rErr == nil && len(body) > 0 {
+			var obj map[string]any
+			if decodeJSONBytesUseNumber(body, &obj) == nil && obj != nil && obj["error"] != nil {
+				if clientErr := classifyEmbeddedUpstreamClientError("流式对话推理引擎", obj["error"]); clientErr != nil {
+					return clientErr
+				}
+			}
+		}
+	}
+	return errors.New("上游未返回 SSE 事件流")
+}
+
 func decodeChatChunk(raw string) (map[string]any, error) {
 	var chunk map[string]any
-	if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
+	if err := decodeJSONBytesUseNumber([]byte(raw), &chunk); err != nil || chunk == nil {
 		return nil, errors.New("上游发送了无效的 SSE 对话事件")
 	}
 	if chunk["error"] != nil {
@@ -547,19 +674,55 @@ func extractUsageInts(payload map[string]any) (promptTokens, completionTokens in
 	return max(0, prompt), max(0, output)
 }
 
+// estimateChatPromptTokens 零大缓冲直算提示词估算词元数（补算历史思考字段与多模态媒体块，避免整段拼接后转 []rune 放大内存）。
 func estimateChatPromptTokens(payload map[string]any) int {
-	var sb strings.Builder
-	writeField := func(v any) {
-		switch s := v.(type) {
+	if payload == nil {
+		return 0
+	}
+	totalRunes := 0
+	mediaTokens := 0
+	addText := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return
+		}
+		if totalRunes > 0 {
+			totalRunes++
+		}
+		totalRunes += utf8.RuneCountInString(trimmed)
+	}
+	var addJSONValue func(v any, depth int)
+	addJSONValue = func(v any, depth int) {
+		if v == nil || depth > 24 {
+			return
+		}
+		switch x := v.(type) {
 		case string:
-			if strings.TrimSpace(s) != "" {
-				sb.WriteString(s)
-				sb.WriteByte(' ')
+			addText(x)
+		case json.Number:
+			totalRunes += len(x) + 1
+		case float64, int, int64, bool:
+			totalRunes += 4
+		case map[string]any:
+			for k, val := range x {
+				totalRunes += utf8.RuneCountInString(k) + 3
+				addJSONValue(val, depth+1)
 			}
-		case map[string]any, []any:
-			if b, err := marshalJSONNoEscape(s); err == nil && len(b) > 0 {
-				sb.Write(b)
-				sb.WriteByte(' ')
+		case []any:
+			for _, elem := range x {
+				addJSONValue(elem, depth+1)
+			}
+		}
+	}
+	// 兼容 Anthropic 顶层 system 文本或块数组。
+	if sysStr, ok := payload["system"].(string); ok {
+		addText(sysStr)
+	} else if sysBlocks, ok := payload["system"].([]any); ok {
+		for _, sb := range sysBlocks {
+			if bm, ok := sb.(map[string]any); ok {
+				if txt, ok := bm["text"].(string); ok {
+					addText(txt)
+				}
 			}
 		}
 	}
@@ -569,29 +732,44 @@ func estimateChatPromptTokens(payload map[string]any) int {
 			if !ok {
 				continue
 			}
+			// 补算历史思考内容（优先 reasoning_content，为空再回退 reasoning，避免镜像双算）。
+			if rc, _ := mm["reasoning_content"].(string); strings.TrimSpace(rc) != "" {
+				addText(rc)
+			} else if r, _ := mm["reasoning"].(string); strings.TrimSpace(r) != "" {
+				addText(r)
+			}
 			if c, ok := mm["content"].(string); ok {
-				sb.WriteString(c)
-				sb.WriteByte(' ')
+				addText(c)
 			} else if parts, ok := mm["content"].([]any); ok {
 				for _, p := range parts {
-					if pm, ok := p.(map[string]any); ok {
-						if txt, ok := pm["text"].(string); ok {
-							sb.WriteString(txt)
-							sb.WriteByte(' ')
-						}
+					pm, ok := p.(map[string]any)
+					if !ok {
+						continue
+					}
+					if txt, ok := pm["text"].(string); ok {
+						addText(txt)
+					}
+					typ := strings.ToLower(strings.TrimSpace(asString(pm["type"])))
+					switch {
+					case typ == "image_url" || typ == "image" || pm["image_url"] != nil:
+						mediaTokens += 85
+					case typ == "audio_url" || typ == "input_audio" || typ == "audio" || pm["audio_url"] != nil:
+						mediaTokens += 64
+					case typ == "video_url" || typ == "video" || pm["video_url"] != nil:
+						mediaTokens += 256
 					}
 				}
 			}
 			if fc, ok := mm["function_call"].(map[string]any); ok {
-				writeField(fc["name"])
-				writeField(fc["arguments"])
+				addJSONValue(fc["name"], 0)
+				addJSONValue(fc["arguments"], 0)
 			}
 			if tcs, ok := mm["tool_calls"].([]any); ok {
 				for _, tcItem := range tcs {
 					if tc, ok := tcItem.(map[string]any); ok {
 						if fn, ok := tc["function"].(map[string]any); ok {
-							writeField(fn["name"])
-							writeField(fn["arguments"])
+							addJSONValue(fn["name"], 0)
+							addJSONValue(fn["arguments"], 0)
 						}
 					}
 				}
@@ -599,12 +777,16 @@ func estimateChatPromptTokens(payload map[string]any) int {
 		}
 	}
 	if tools, ok := payload["tools"].([]any); ok && len(tools) > 0 {
-		writeField(tools)
+		addJSONValue(tools, 0)
 	}
 	if fns, ok := payload["functions"].([]any); ok && len(fns) > 0 {
-		writeField(fns)
+		addJSONValue(fns, 0)
 	}
-	return estimateTokens(sb.String())
+	textTokens := 0
+	if totalRunes > 0 {
+		textTokens = max(1, (totalRunes+2)/3)
+	}
+	return textTokens + mediaTokens
 }
 
 func (s *Service) upstreamTimeout(ctx context.Context) int {
@@ -699,6 +881,60 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 				}
 				if s, ok := url.(string); !ok || !isInlineMediaURL(s) {
 					return false
+				}
+			case "audio_path", "ref_audio", "spk_audio_prompt":
+				// 封堵语音合成/克隆参考音频路径类字段绕过内联数据防线（拦截 http/https/file/本地绝对或相对路径及畸形非字符串值）。
+				if elem == nil {
+					continue
+				}
+				switch ev := elem.(type) {
+				case string:
+					if strings.TrimSpace(ev) != "" && !isInlineMediaURL(ev) {
+						return false
+					}
+				case map[string]any:
+					for _, subKey := range []string{"url", "audio_path", "path"} {
+						if sv, exists := ev[subKey]; exists && sv != nil {
+							s, ok := sv.(string)
+							if !ok || (strings.TrimSpace(s) != "" && !isInlineMediaURL(s)) {
+								return false
+							}
+						}
+					}
+				case []any:
+					for _, item := range ev {
+						s, ok := item.(string)
+						if !ok || (strings.TrimSpace(s) != "" && !isInlineMediaURL(s)) {
+							return false
+						}
+					}
+				default:
+					return false
+				}
+			case "references":
+				// 顶层 references（如 Drama-3 / SGLang Omni 参考音色列表）必须为合法数组，且内部所有音频路径/链接均严格限定为 data: 内联数据。
+				if ctx == mediaCtxRoot {
+					if elem == nil {
+						continue
+					}
+					refList, ok := elem.([]any)
+					if !ok || len(refList) > 32 {
+						return false
+					}
+					for _, item := range refList {
+						refObj, ok := item.(map[string]any)
+						if !ok || refObj == nil {
+							return false
+						}
+						for _, rk := range []string{"audio_path", "audio", "audio_url", "url", "path", "ref_audio"} {
+							if rv, exists := refObj[rk]; exists && rv != nil {
+								s, ok := rv.(string)
+								if !ok || (strings.TrimSpace(s) != "" && !isInlineMediaURL(s)) {
+									return false
+								}
+							}
+						}
+					}
 				}
 			case "source":
 				if source, ok := elem.(map[string]any); ok {

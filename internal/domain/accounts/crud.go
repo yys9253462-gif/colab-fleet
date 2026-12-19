@@ -172,16 +172,21 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 				if err := binding.register(ctx, tx, binding.targetID, email); err != nil {
 					return err
 				}
+				var curRights string
+				if err := tx.QueryRowContext(ctx, `SELECT colab_entitlements FROM accounts WHERE id=?`+s.accountWriteLock(), binding.targetID).Scan(&curRights); err != nil {
+					return err
+				}
+				retainedRights := preserveAsyncQuotaOnReauthorize(curRights)
 				if _, err := tx.ExecContext(
 					ctx,
 					`UPDATE accounts
-					 SET credentials_encrypted=?,colab_entitlements='{}',
+					 SET credentials_encrypted=?,colab_entitlements=?,
 					     sync_revision=sync_revision+1,sync_applied_revision=sync_revision+1,
 					     last_error=NULL,
 					     status=CASE WHEN status='expired' THEN 'active' ELSE status END,
 					     updated_at=?
 					 WHERE id=?`,
-					credsEnc, nowISO, binding.targetID,
+					credsEnc, retainedRights, nowISO, binding.targetID,
 				); err != nil {
 					return err
 				}

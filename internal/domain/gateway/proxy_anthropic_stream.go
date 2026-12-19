@@ -5,7 +5,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 const (
@@ -92,6 +90,7 @@ type anthropicStreamToolSlot struct {
 	dropped                 bool
 	droppedForWhitelist     bool
 	sealed                  bool
+	seenDSML                bool
 	strictZeroParamOverflow bool
 	blkIdx                  int
 	emittedArg              bool
@@ -100,20 +99,7 @@ type anthropicStreamToolSlot struct {
 }
 
 func extractAnthropicStreamToolIndex(tcm map[string]any) (int, bool) {
-	rawIdx, exists := tcm["index"]
-	if !exists || rawIdx == nil {
-		return 0, false
-	}
-	switch v := rawIdx.(type) {
-	case float64:
-		return int(v), true
-	case int:
-		return v, true
-	case int64:
-		return int(v), true
-	default:
-		return 0, false
-	}
+	return toIntIndex(tcm["index"])
 }
 
 func extractAnthropicStreamArgChunk(raw any) string {
@@ -123,7 +109,7 @@ func extractAnthropicStreamArgChunk(raw any) string {
 	if s, ok := raw.(string); ok {
 		return s
 	}
-	b, err := json.Marshal(raw)
+	b, err := marshalJSONNoEscape(raw)
 	if err != nil {
 		return ""
 	}
@@ -140,7 +126,7 @@ func cleanZeroParamStreamArgs(toolName, rawArgs string, schema map[string]any) s
 	if len(cleaned) == 0 {
 		return "{}"
 	}
-	b, err := json.Marshal(cleaned)
+	b, err := marshalJSONNoEscape(cleaned)
 	if err != nil || len(b) == 0 || string(b) == "null" {
 		return "{}"
 	}
@@ -159,11 +145,10 @@ func (s *Service) forwardAnthropicStream(
 	idleTimeout time.Duration,
 	started time.Time,
 ) (bool, error) {
-	return s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, oaiPayload, anthropicTranslationResult{}, headerTimeout, idleTimeout, started)
+	return s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, oaiPayload, anthropicTranslationResult{}, headerTimeout, idleTimeout, started, nil)
 }
 
-// forwardAnthropicStreamWithMeta 真流式读取上游 OpenAI SSE 并实时边收边转译刷出 Anthropic 事件流。
-// 仅建连与响应头受 headerTimeout 约束，流式读阶段改由逐帧空闲超时 watchdog 护航，避免长思考被总超时误杀。
+// forwardAnthropicStreamWithMeta 保留既有 11 参数签名兼容调用方，内部委派至带钩子版本。
 func (s *Service) forwardAnthropicStreamWithMeta(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -175,6 +160,24 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	headerTimeout time.Duration,
 	idleTimeout time.Duration,
 	started time.Time,
+) (bool, error) {
+	return s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, oaiPayload, meta, headerTimeout, idleTimeout, started, nil)
+}
+
+// forwardAnthropicStreamWithHooks 真流式读取上游 OpenAI SSE 并实时边收边转译刷出 Anthropic 事件流。
+// 仅建连与响应头受 headerTimeout 约束，流式读阶段改由逐帧空闲超时 watchdog 护航，避免长思考被总超时误杀。
+func (s *Service) forwardAnthropicStreamWithHooks(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy, modelName string,
+	oaiPayload map[string]any,
+	meta anthropicTranslationResult,
+	headerTimeout time.Duration,
+	idleTimeout time.Duration,
+	started time.Time,
+	onBeforeLog func(),
 ) (bool, error) {
 	resp, cancelStream, err := s.openUpstreamStream(r.Context(), headerTimeout, func(upCtx context.Context) (*http.Request, error) {
 		return s.buildChatUpstreamRequest(upCtx, target, oaiPayload)
@@ -192,11 +195,12 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		return false, err
 	}
 
+	mode := string(s.RuntimeMode(r.Context()))
 	setSSEHeaders(w)
 	refreshStreamDeadline(w)
 	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
+	w.Header().Set("X-Nexus-Mode", mode)
 	w.WriteHeader(http.StatusOK)
 
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
@@ -205,10 +209,8 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	promptTok := estimateChatPromptTokens(oaiPayload)
 	compTok := 0
-	hasDirectPrompt := false
-	hasDirectComp := false
-	hasResolvedPrompt := false
-	hasResolvedComp := false
+	frameSeq := 0
+	usageTracker := newStreamUsageTracker(promptTok)
 	accRunes := 0
 
 	writeFailed := false
@@ -216,7 +218,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		if writeFailed {
 			return false
 		}
-		b, _ := json.Marshal(data)
+		b, _ := marshalJSONNoEscape(data)
 		var buf bytes.Buffer
 		buf.WriteString("event: " + eventName + "\n")
 		buf.WriteString("data: " + string(b) + "\n\n")
@@ -257,6 +259,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	var activeToolSlot *anthropicStreamToolSlot
 	var lastToolSlot *anthropicStreamToolSlot
 	var droppedWhitelistSlots []*anthropicStreamToolSlot
+	firstUnclosedIdx := 0
 	nextSlotKey := 0
 	queuedToolArgBytes := 0
 	emittedToolUse := false
@@ -324,14 +327,27 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	}
 
 	// discardWhitelistToolSlot 在白名单过滤提前丢弃槽位时留存追踪句柄，
-	// 以便继续观察其后续参数分片并在流尾遇 length 截断时准确决定是否置 hasTruncatedToolUse。
+	// 以便继续观察其后续参数分片并在流尾遇 length 截断时准确决定是否置 hasTruncatedToolUse；同时周期压缩已完成项防切片膨胀。
 	discardWhitelistToolSlot := func(slot *anthropicStreamToolSlot) {
 		if slot == nil || slot.closed {
 			return
 		}
 		if !meta.forbidAllTools && !(meta.disableParallel && emittedToolUse && !slot.started) {
 			slot.droppedForWhitelist = true
-			droppedWhitelistSlots = append(droppedWhitelistSlots, slot)
+			if !slot.progress.complete() {
+				if len(droppedWhitelistSlots) >= 64 {
+					kept := droppedWhitelistSlots[:0]
+					for _, prev := range droppedWhitelistSlots {
+						if !prev.progress.complete() {
+							kept = append(kept, prev)
+						}
+					}
+					droppedWhitelistSlots = kept
+				}
+				if len(droppedWhitelistSlots) < maxStreamToolSlots {
+					droppedWhitelistSlots = append(droppedWhitelistSlots, slot)
+				}
+			}
 		}
 		discardToolSlot(slot)
 	}
@@ -357,7 +373,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			return
 		}
 		slot.emittedArg = true
-		accRunes += utf8.RuneCountInString(chunk)
+		if nRunes := utf8.RuneCountInString(chunk); nRunes > 0 {
+			accRunes += nRunes
+			usageTracker.markOutput(frameSeq)
+		}
 		emit("content_block_delta", map[string]any{
 			"type":  "content_block_delta",
 			"index": slot.blkIdx,
@@ -392,7 +411,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 				}
 			}
 		}
-		accRunes += utf8.RuneCountInString(slot.name)
+		if nRunes := utf8.RuneCountInString(slot.name); nRunes > 0 {
+			accRunes += nRunes
+			usageTracker.markOutput(frameSeq)
+		}
 		emit("content_block_start", map[string]any{
 			"type":  "content_block_start",
 			"index": slot.blkIdx,
@@ -492,10 +514,11 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	}
 
 	firstUnclosedToolSlot := func() *anthropicStreamToolSlot {
-		for _, sl := range toolSlots {
-			if !sl.closed {
-				return sl
-			}
+		for firstUnclosedIdx < len(toolSlots) && toolSlots[firstUnclosedIdx].closed {
+			firstUnclosedIdx++
+		}
+		if firstUnclosedIdx < len(toolSlots) {
+			return toolSlots[firstUnclosedIdx]
 		}
 		return nil
 	}
@@ -506,7 +529,8 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 
 	allOpenToolsReadyForText := func() bool {
 		seen := false
-		for _, sl := range toolSlots {
+		for i := firstUnclosedIdx; i < len(toolSlots); i++ {
+			sl := toolSlots[i]
 			if sl.closed {
 				continue
 			}
@@ -525,7 +549,8 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	}
 
 	prunePendingInvalidToolSlots := func(exclude *anthropicStreamToolSlot) {
-		for _, sl := range toolSlots {
+		for i := firstUnclosedIdx; i < len(toolSlots); i++ {
+			sl := toolSlots[i]
 			if sl == exclude || sl.closed || sl.started {
 				continue
 			}
@@ -539,7 +564,8 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		if activeToolSlot != nil {
 			finishToolSlot(activeToolSlot, truncatedByLength)
 		}
-		for _, sl := range toolSlots {
+		for i := firstUnclosedIdx; i < len(toolSlots); i++ {
+			sl := toolSlots[i]
 			if !sl.closed {
 				finishToolSlot(sl, truncatedByLength)
 			}
@@ -553,6 +579,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			}
 		}
 		toolSlots = toolSlots[:0]
+		firstUnclosedIdx = 0
 		clear(oaiIdxToSlot)
 		clear(rawIDToSlot)
 		activeToolSlot = nil
@@ -588,7 +615,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			}
 			emit("content_block_start", map[string]any{"type": "content_block_start", "index": openSingleIdx, "content_block": blockObj})
 		}
-		accRunes += utf8.RuneCountInString(value)
+		if nRunes := utf8.RuneCountInString(value); nRunes > 0 {
+			accRunes += nRunes
+			usageTracker.markOutput(frameSeq)
+		}
 		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": openSingleIdx, "delta": map[string]any{"type": kind + "_delta", kind: value}})
 	}
 
@@ -714,6 +744,9 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			}
 		}
 		if slot == nil {
+			if nextSlotKey >= maxStreamToolSlots {
+				return false
+			}
 			slot = &anthropicStreamToolSlot{
 				slotKey:   nextSlotKey,
 				rawOAIIdx: rawIdx,
@@ -772,25 +805,29 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			return true
 		}
 
-		// 函数名已定型（收到参数分片，或非任何白名单工具的前缀）时立刻校验白名单；未声明的幽灵/截断工具静默丢弃不阻塞后续文本，
-		// 但留存白名单丢弃句柄并持续追踪参数闭合度，以便流尾遇 length 截断时保留 max_tokens。
+		if argChunk != "" {
+			slot.progress.add(argChunk)
+		}
+
+		// 函数名已定型（收到非空白参数分片，或非任何白名单工具的前缀）时立刻校验白名单；未声明的幽灵/截断工具静默丢弃不阻塞后续文本，
+		// 但留存白名单丢弃句柄并持续追踪参数闭合度，以便流尾遇 length 截断时保留 max_tokens；纯空白分片不提前误杀前缀分片函数名。
 		if slot.name != "" && !slot.started && !isToolNameAllowed(slot.name) {
-			if argChunk != "" || !hasAllowedToolNamePrefix(slot.name) {
-				if argChunk != "" {
-					slot.progress.add(argChunk)
-				}
+			if slot.progress.hasContent || !hasAllowedToolNamePrefix(slot.name) {
 				discardWhitelistToolSlot(slot)
 				return true
 			}
 		}
 
-		if argChunk != "" {
-			slot.progress.add(argChunk)
-		}
-
 		// 若当前活跃工具块已收齐完整 JSON 对象且此刻切换到其他槽位，立刻闭合旧活块以推进单活块队列。
 		if activeToolSlot != nil && activeToolSlot != slot && activeToolSlot.progress.complete() {
 			finishToolSlot(activeToolSlot, false)
+		}
+
+		// 增量检测零参槽是否出现 DSML 内部标记（仅扫新分片与 32+32 字节接缝，将复杂度由 O(N^2) 降至 O(N)）。
+		if !slot.started && argChunk != "" && isZeroParamTool(slot.name) && !slot.seenDSML {
+			if containsDSMLIncremental(slot.pendingArg.String(), argChunk) {
+				slot.seenDSML = true
+			}
 		}
 
 		// 判断未开块零参槽是否必须锁定清洗（显式禁止额外属性或已见含跨帧边界的 DSML 内部标记），超 16KiB 时严禁突破缓冲锁直推未清洗内容。
@@ -799,8 +836,9 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 				return false
 			}
 			return sl.strictZeroParamOverflow ||
+				sl.seenDSML ||
 				isStrictZeroParamTool(sl.name) ||
-				containsDSMLAcrossBoundary(sl.pendingArg.String(), incoming)
+				containsDSMLIncremental(sl.pendingArg.String(), incoming)
 		}
 
 		// 仅当当前无其他活跃块、队首未闭合槽位已定名且收到非空白参数（且非锁定的零参工具、且超出 16KiB 延迟清洗缓冲或非零参工具）时立即开块直推。
@@ -915,9 +953,9 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	}
 
 	for !writeFailed {
-		line, readErr := readStreamLine(reader)
+		line, readErr := readStreamLineWithProgress(reader, watchdog.Reset)
 		if errors.Is(readErr, errStreamLineTooLong) {
-			streamStatus, streamErrMsg = http.StatusBadGateway, readErr.Error()
+			streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, readErr.Error(), "stream_interrupted"
 			break
 		}
 		if len(line) > 0 {
@@ -927,41 +965,24 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 				raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if raw == "[DONE]" {
 					if !sawChoices {
-						streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回对话前结束了推理流"
+						streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游在返回对话前结束了推理流", "stream_interrupted"
 					}
 					break
 				}
+				frameSeq++
 				chunk, err := decodeChatChunk(raw)
 				if err != nil {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
 						streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, upErr.Message, upErr.ErrorCode
 					} else {
-						streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
+						streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, err.Error(), "stream_interrupted"
 					}
 					break
 				}
 				timings.observeChunk(target.DeploymentID, chunk, sawChoices)
 				if usage, ok := chunk["usage"].(map[string]any); ok {
-					pt, ct := reportedChatCounts(usage)
-					total := reportedTokenCount(usage, "total_tokens")
-					if pt >= 0 {
-						promptTok = pt
-						hasDirectPrompt = true
-						hasResolvedPrompt = true
-					}
-					if ct >= 0 {
-						compTok = ct
-						hasDirectComp = true
-						hasResolvedComp = true
-					}
-					if !hasDirectComp && hasResolvedPrompt && total >= promptTok {
-						compTok = total - promptTok
-						hasResolvedComp = true
-					} else if !hasDirectPrompt && hasResolvedComp && total >= compTok {
-						promptTok = total - compTok
-						hasResolvedPrompt = true
-					}
+					usageTracker.observe(usage, frameSeq)
 				}
 				if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
 					sawChoices = true
@@ -972,8 +993,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 					delta, _ := ch["delta"].(map[string]any)
 					if delta != nil {
 						rDelta, _ := delta["reasoning_content"].(string)
-						if rDelta == "" {
-							rDelta, _ = delta["reasoning"].(string)
+						if strings.TrimSpace(rDelta) == "" {
+							if rAlt, _ := delta["reasoning"].(string); strings.TrimSpace(rAlt) != "" || rDelta == "" {
+								rDelta = rAlt
+							}
 						}
 						cDelta := extractAnthropicTextFromOpenAI(delta["content"])
 
@@ -1001,9 +1024,8 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 									thinkingHeldRaw.WriteString(rDelta)
 									rDelta = ""
 									if thinkingHeldRaw.Len() > maxStreamToolTagBufferBytes {
-										// 超出单标签安全缓冲上限时按普通思考原样释放，防止超长思考草稿造成内存膨胀。
-										rDelta = thinkingHeldRaw.String()
-										thinkingHeldRaw.Reset()
+										// 超出单标签安全缓冲上限时禁用本轮思考兜底并按原序刷出思考与暂存空白正文，防止超长草稿误触发 tool_use。
+										rDelta, cDelta = discardThinkingFallback("", cDelta)
 									}
 								} else {
 									emitThink, heldRaw, matched := thinkingTagScanner.feedCaptureFirstCall(rDelta, meta.allowedToolNames, meta.toolSchemas)
@@ -1049,6 +1071,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 							if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
 								localLimit = true
 								streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "工具交错文本超出限制", "tool_arguments_too_large"
+								cancelStream()
 								break
 							}
 						} else {
@@ -1075,6 +1098,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 							if argLimitExceeded {
 								localLimit = true
 								streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "并发工具调用暂存参数超出限制", "tool_arguments_too_large"
+								cancelStream()
 								break
 							}
 						}
@@ -1084,12 +1108,17 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		}
 		if readErr != nil {
 			if watchdog.TimedOut() {
-				streamStatus, streamErrMsg = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出单帧空闲超时（超过 %s 未收到新数据）", idleTimeout)
+				streamStatus, streamErrMsg, streamErrCode = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出单帧空闲超时（超过 %s 未收到新数据）", idleTimeout), "stream_idle_timeout"
 			} else {
-				streamStatus, streamErrMsg = http.StatusBadGateway, "上游流式响应在结束标记之前中断"
+				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游流式响应在结束标记之前中断", "stream_interrupted"
 			}
 			break
 		}
+	}
+
+	isLengthTruncated := strings.EqualFold(rawFinishReason, "length")
+	if isLengthTruncated && (thinkingTagScanner.hasUnclosedPendingToolTag() || contentTagScanner.hasUnclosedPendingToolTag()) {
+		hasTruncatedToolUse = true
 	}
 
 	if !writeFailed && r.Context().Err() == nil && streamStatus == http.StatusOK && (thinkingHeldRaw.Len() > 0 || thinkingDeferredBlankContent.Len() > 0) {
@@ -1099,6 +1128,9 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		thinkingDeferredBlankContent.Reset()
 		if rawHeld != "" && !thinkingFallbackDisabled && !sawNativeToolCalls && !emittedToolUse && !hasOpenTools() {
 			remThink, rCalls := extractToolCallTagsFromText(rawHeld, meta.allowedToolNames, meta.toolSchemas)
+			if isLengthTruncated && hasUnclosedToolCallTag(remThink) {
+				hasTruncatedToolUse = true
+			}
 			if len(rCalls) > 0 {
 				emitText("thinking", remThink)
 				emitText("text", blankContent)
@@ -1110,6 +1142,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 					if !handleToolDelta(tcm) {
 						localLimit = true
 						streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "并发工具调用暂存参数超出限制", "tool_arguments_too_large"
+						cancelStream()
 						break
 					}
 				}
@@ -1126,10 +1159,11 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	if writeFailed || r.Context().Err() != nil {
 		streamStatus = 499
 		streamErrMsg = "客户端在 Anthropic 流式输出途中断开连接"
+		streamErrCode = ""
 	} else if streamStatus != http.StatusOK {
 		errObj := map[string]string{
 			"type":    anthropicErrorType(streamStatus),
-			"message": RedactSecretText(streamErrMsg),
+			"message": redactSecretTextWithLimit(streamErrMsg, 600),
 		}
 		if strings.TrimSpace(streamErrCode) != "" {
 			errObj["code"] = strings.TrimSpace(streamErrCode)
@@ -1138,8 +1172,12 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			"type":  "error",
 			"error": errObj,
 		})
+		if writeFailed {
+			streamStatus = 499
+			streamErrMsg = "客户端在 Anthropic 流式输出途中断开连接"
+			streamErrCode = ""
+		}
 	} else {
-		isLengthTruncated := strings.EqualFold(rawFinishReason, "length")
 		// 流尾收口：闭合所有活跃及排队工具块，按序刷出暂存文本与未闭合标签扫描残余，最后闭合末块。
 		flushAnthropicStreamTail(
 			func() { closeToolBlocksWithLength(isLengthTruncated) },
@@ -1149,9 +1187,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			thinkingTagScanner.drain(),
 			contentTagScanner.drain(),
 		)
-		if !hasResolvedComp {
-			compTok = (accRunes + 2) / 3
-		}
+		promptTok, compTok = usageTracker.resolve(oaiPayload, accRunes)
 		hasExecutableToolUse := emittedToolUse
 		if isLengthTruncated {
 			hasExecutableToolUse = completedToolUseCount > 0 && !hasTruncatedToolUse
@@ -1164,13 +1200,19 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		})
 		emit("message_stop", map[string]any{"type": "message_stop"})
 		if writeFailed {
-			streamStatus, streamErrMsg = 499, "客户端在 Anthropic 流式输出途中断开连接"
+			streamStatus, streamErrMsg, streamErrCode = 499, "客户端在 Anthropic 流式输出途中断开连接", ""
 		}
 	}
 
+	if streamStatus != http.StatusOK {
+		promptTok, compTok = usageTracker.resolve(oaiPayload, accRunes)
+	}
+	if onBeforeLog != nil {
+		onBeforeLog()
+	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: string(core.ModeLive),
+		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: mode,
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		timings:   timings,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
@@ -1178,7 +1220,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	if streamStatus != http.StatusOK {
 		return true, &UpstreamStatusError{
 			StatusCode:        streamStatus,
-			Message:           RedactSecretText(streamErrMsg),
+			Message:           redactSecretTextWithLimit(streamErrMsg, 600),
 			ErrorCode:         strings.TrimSpace(streamErrCode),
 			ShouldTripCircuit: !localLimit && (streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout),
 		}
@@ -1201,17 +1243,12 @@ func (s *Service) writeAnthropicUnary(
 ) {
 	mode := string(s.RuntimeMode(r.Context()))
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: mode,
-		PromptTokens: inTok, CompletionTokens: outTok,
-		timings:   timings,
-		LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
-	})
 
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", mode)
 
+	statusCode := http.StatusOK
+	errMsg := ""
 	if !isStream {
 		blocks := make([]map[string]any, 0, 2+len(toolUses))
 		if thinking != "" {
@@ -1226,6 +1263,16 @@ func (s *Service) writeAnthropicUnary(
 			"content": blocks, "stop_reason": stopReason, "stop_sequence": nil,
 			"usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok},
 		})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: statusCode, Mode: mode,
+			PromptTokens: inTok, CompletionTokens: outTok,
+			timings:   timings,
+			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
+		})
 		return
 	}
 
@@ -1234,12 +1281,15 @@ func (s *Service) writeAnthropicUnary(
 	refreshStreamDeadline(w)
 	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.WriteHeader(http.StatusOK)
-	flusher, canFlush := w.(http.Flusher)
+	writeFailed := false
 	emit := func(eventName string, data map[string]any) {
-		b, _ := json.Marshal(data)
-		_, _ = io.WriteString(w, "event: "+eventName+"\ndata: "+string(b)+"\n\n")
-		if canFlush {
-			flusher.Flush()
+		if writeFailed {
+			return
+		}
+		b, _ := marshalJSONNoEscape(data)
+		refreshStreamDeadline(w)
+		if _, wErr := io.WriteString(w, "event: "+eventName+"\ndata: "+string(b)+"\n\n"); wErr != nil || flushStream(w) != nil {
+			writeFailed = true
 		}
 	}
 	emit("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": msgID, "type": "message", "role": "assistant", "model": modelName, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": map[string]any{"input_tokens": inTok, "output_tokens": 0}}})
@@ -1256,4 +1306,14 @@ func (s *Service) writeAnthropicUnary(
 	emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 	emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil}, "usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok}})
 	emit("message_stop", map[string]any{"type": "message_stop"})
+	if writeFailed {
+		statusCode, errMsg = 499, "客户端在 Anthropic 演练流式输出途中断开连接"
+	}
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		RoutingStrategy: strategy, StatusCode: statusCode, Mode: mode,
+		PromptTokens: inTok, CompletionTokens: outTok,
+		timings:   timings,
+		LatencyMS: max(int64(1), time.Since(started).Milliseconds()), ErrorMessage: errMsg,
+	})
 }

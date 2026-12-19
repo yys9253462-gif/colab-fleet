@@ -18,10 +18,11 @@ type streamTicketEntry struct {
 	sessionHash string
 }
 
-// evictMemoryTicketsBySessionHash 仅清理本进程内存中的短时流票据：
+// evictMemoryTicketsBySessionHash 仅清理本进程内存中的短时流票据，并推进吊销代际版本号防瞬时库错回填旧票据：
 // keepOnly=false 仅清目标会话票据；keepOnly=true 清除除目标外其余全部会话票据。
 func (s *Service) evictMemoryTicketsBySessionHash(targetHash string, keepOnly bool) {
 	s.ticketMu.Lock()
+	s.ticketRevokeEpoch++
 	for k, entry := range s.tickets {
 		if keepOnly {
 			if entry.sessionHash != targetHash {
@@ -36,9 +37,10 @@ func (s *Service) evictMemoryTicketsBySessionHash(targetHash string, keepOnly bo
 	s.ticketMu.Unlock()
 }
 
-// clearMemoryStreamTickets 仅清空当前进程内存流票据表（用于改密事务已清共享表后或单机检测到外部恢复）。
+// clearMemoryStreamTickets 仅清空当前进程内存流票据表（用于改密事务已清共享表后或单机检测到外部恢复），并推进吊销代际版本号。
 func (s *Service) clearMemoryStreamTickets() {
 	s.ticketMu.Lock()
+	s.ticketRevokeEpoch++
 	clear(s.tickets)
 	s.ticketMu.Unlock()
 }
@@ -68,7 +70,7 @@ func (s *Service) IssueStreamTicketContext(ctx context.Context, purpose, session
 		if e := s.storeTicket(ctx, raw, clean, sessionToken, now, exp); e != nil {
 			return "", "", 0, e
 		}
-		return raw, exp.Format(time.RFC3339), int(streamTicketTTL.Seconds()), nil
+		return raw, exp.UTC().Format(time.RFC3339), int(streamTicketTTL.Seconds()), nil
 	}
 
 	s.ticketMu.Lock()
@@ -84,7 +86,7 @@ func (s *Service) IssueStreamTicketContext(ctx context.Context, purpose, session
 	}
 	s.ticketMu.Unlock()
 
-	return raw, exp.Format("2006-01-02T15:04:05Z"), int(streamTicketTTL.Seconds()), nil
+	return raw, exp.UTC().Format(time.RFC3339), int(streamTicketTTL.Seconds()), nil
 }
 
 // ConsumeStreamTicket 原子校验并单次销毁短时流票据。
@@ -111,7 +113,7 @@ func (s *Service) ConsumeStreamTicketSessionWithError(ctx context.Context, rawTi
 		return "", false, nil
 	}
 	clean := strings.TrimSpace(rawTicket)
-	if !strings.HasPrefix(clean, "nxt_") {
+	if !strings.HasPrefix(clean, "nxt_") || len(clean) > maxStreamTicketBytes {
 		return "", false, nil
 	}
 	hash := core.HashToken(clean)
@@ -122,6 +124,7 @@ func (s *Service) ConsumeStreamTicketSessionWithError(ctx context.Context, rawTi
 
 	s.ticketMu.Lock()
 	entry, exists := s.tickets[hash]
+	revokeEpoch := s.ticketRevokeEpoch
 	if exists {
 		delete(s.tickets, hash)
 	}
@@ -135,11 +138,13 @@ func (s *Service) ConsumeStreamTicketSessionWithError(ctx context.Context, rawTi
 	}
 	valid, err := s.verifySessionHash(ctx, entry.sessionHash)
 	if err != nil {
-		// 数据库瞬时故障时若票据尚未过期则放回内存，避免读错误毁合法票据。
+		// 数据库瞬时故障时仅在会话吊销代际未变化且票据尚未过期时放回内存，避免已注销会话旧票据占槽。
 		if entry.expiresAt.After(time.Now()) {
 			s.ticketMu.Lock()
-			if _, occupied := s.tickets[hash]; !occupied && len(s.tickets) < streamTicketMaxItems {
-				s.tickets[hash] = entry
+			if s.ticketRevokeEpoch == revokeEpoch {
+				if _, occupied := s.tickets[hash]; !occupied && len(s.tickets) < streamTicketMaxItems {
+					s.tickets[hash] = entry
+				}
 			}
 			s.ticketMu.Unlock()
 		}

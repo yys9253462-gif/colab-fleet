@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ChevronLeft, ChevronRight, History, RotateCcw, Search, Star, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { formatShortTime } from "@/shared/utils/format";
+import { safeLocal } from "@/shared/utils/safeStorage";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -25,13 +26,7 @@ const MODALITY_FILTERS = [
 ] as const;
 
 function readStarredTaskIds(): string[] | null {
-  let raw: string | null;
-  try {
-    raw = localStorage.getItem(STARRED_TASKS_KEY);
-  } catch {
-    // 无权读取时不能用空列表覆盖已经保存的收藏。
-    return null;
-  }
+  const raw = safeLocal.getItem(STARRED_TASKS_KEY);
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
@@ -137,11 +132,8 @@ async function setStar(id: string, selected: boolean): Promise<void> {
     const saved = readStarredTaskIds();
     starredIds.value = mergeStars(saved ?? starredIds.value);
     if (saved === null) return;
-    try {
-      localStorage.setItem(STARRED_TASKS_KEY, JSON.stringify(starredIds.value));
+    if (safeLocal.setItem(STARRED_TASKS_KEY, JSON.stringify(starredIds.value))) {
       unsavedStars.clear();
-    } catch {
-      // 本标签仍可收藏和撤销，下次操作时再尝试合并保存。
     }
   };
   try {

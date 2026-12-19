@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -326,8 +327,13 @@ func (s *Service) revokeSessionByPrefix(ctx context.Context, callerHash, prefix 
 		}
 
 		if s.shared() && len(revokedHashes) > 0 {
-			for _, h := range revokedHashes {
-				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash = ?`, h); delErr != nil {
+			for batch := range slices.Chunk(revokedHashes, 128) {
+				placeholders := strings.Repeat("?,", len(batch)-1) + "?"
+				args := make([]any, len(batch))
+				for i, h := range batch {
+					args[i] = h
+				}
+				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash IN (`+placeholders+`)`, args...); delErr != nil {
 					return delErr
 				}
 			}

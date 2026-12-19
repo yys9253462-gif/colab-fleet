@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"time"
@@ -40,16 +41,18 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		return StopNodeResult{}, err
 	}
 	defer unguard()
-	// 保护登记前可能已有其他请求认领。主库复查后再执行远端操作。
-	var holder, mode, created string
-	if err := s.store.SQL.QueryRowContext(ctx, "SELECT COALESCE(lock_holder,''),mode,created_at FROM pool_nodes WHERE id=?", node.ID).Scan(&holder, &mode, &created); err != nil {
+	// 保护登记前可能已有其他请求认领。主库复查后再执行远端操作，并核对归属账号与端点一致防漂移。
+	snapAccountID := strings.TrimSpace(derefStr(node.AccountID))
+	snapColabEp := strings.TrimSpace(derefStr(node.ColabEndpoint))
+	var holder, mode, created, curAccID, curEp string
+	if err := s.store.SQL.QueryRowContext(ctx, "SELECT COALESCE(lock_holder,''),mode,created_at,COALESCE(account_id,''),TRIM(COALESCE(colab_endpoint,'')) FROM pool_nodes WHERE id=?", node.ID).Scan(&holder, &mode, &created, &curAccID, &curEp); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return StopNodeResult{}, ErrNodeNotFound
 		}
 		return StopNodeResult{}, err
 	}
-	if mode != activeMode || created != node.CreatedAt {
-		return StopNodeResult{}, fmt.Errorf("%w: 节点已重新登记或运行模式已变化，请刷新后重试", ErrNodeStateConflict)
+	if mode != activeMode || created != node.CreatedAt || strings.TrimSpace(curAccID) != snapAccountID || curEp != snapColabEp {
+		return StopNodeResult{}, fmt.Errorf("%w: 节点已重新登记、归属已变更或运行模式已变化，请刷新后重试", ErrNodeStateConflict)
 	}
 	if !req.Force {
 		if strings.TrimSpace(holder) != "" {
@@ -118,14 +121,17 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		defer tx.Rollback()
 
 		alreadyRecorded = false
-		if err := lockSettlementAccount(ctx, tx, s.store.Dialect, derefStr(node.AccountID)); err != nil {
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
+		if err := lockSettlementAccount(ctx, tx, s.store.Dialect, snapAccountID); err != nil {
 			return err
 		}
 		verifiedFlag := 0
 		if verifiedStopped {
 			verifiedFlag = 1
 		}
-		const stopGuard = ` AND created_at=? AND (? OR (TRIM(COALESCE(lock_holder,''))='' AND NOT EXISTS(
+		const stopGuard = ` AND created_at=? AND COALESCE(account_id,'')=? AND TRIM(COALESCE(colab_endpoint,''))=? AND (? OR (TRIM(COALESCE(lock_holder,''))='' AND NOT EXISTS(
  SELECT 1 FROM training_jobs WHERE node_id=pool_nodes.id AND status IN ('preparing','training','saving') AND finished_at='')))`
 		var liveName, liveGPUType, stoppedAtISO string
 		var liveCUPerHour float64
@@ -145,7 +151,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			     updated_at = ?
 			 WHERE id = ? AND mode = ? AND status <> 'stopped'`+stopGuard+`
 			 RETURNING name, gpu_type, cu_per_hour, COALESCE(NULLIF(stopped_at, ''), updated_at)`,
-			nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode, node.CreatedAt, req.Force,
+			nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode, node.CreatedAt, snapAccountID, snapColabEp, req.Force,
 		).Scan(&liveName, &liveGPUType, &liveCUPerHour, &stoppedAtISO)
 		if scanErr == nil {
 			changed = 1
@@ -157,7 +163,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		var confirmed int64
 		if changed == 0 {
 			var conflict bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id=? AND NOT (mode=? `+stopGuard+`))`, node.ID, activeMode, node.CreatedAt, req.Force).Scan(&conflict); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id=? AND NOT (mode=? `+stopGuard+`))`, node.ID, activeMode, node.CreatedAt, snapAccountID, snapColabEp, req.Force).Scan(&conflict); err != nil {
 				return err
 			}
 			if conflict {
@@ -172,7 +178,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 					    gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 					    updated_at = ?
 					WHERE id = ? AND mode = ? AND status = 'stopped' AND verified_stopped = 0`+stopGuard+`
-					RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at)`, nowISO, nowISO, node.ID, activeMode, node.CreatedAt, req.Force).Scan(&stoppedAtISO)
+					RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at)`, nowISO, nowISO, node.ID, activeMode, node.CreatedAt, snapAccountID, snapColabEp, req.Force).Scan(&stoppedAtISO)
 				if upErr == nil {
 					confirmed = 1
 				} else if !errors.Is(upErr, sql.ErrNoRows) {
@@ -386,7 +392,7 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 			}
 			failNowISO := s.nowISO()
 			// 写回探活失败报错时同步校验五列连接配置快照，避免探活窗口内用户修正配置后仍被旧超时报错覆写。
-			_ = db.RunWithRetry(ctx, 3, func() error {
+			if persistErr := db.RunWithRetry(ctx, 3, func() error {
 				_, execErr := s.store.SQL.ExecContext(
 					ctx,
 					`UPDATE pool_nodes SET last_keep_alive_error = ?, updated_at = ?
@@ -397,7 +403,9 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 					safeErr, failNowISO, node.ID, activeMode, host, port, user, authType, credEnc,
 				)
 				return execErr
-			})
+			}); persistErr != nil {
+				log.Printf("[星穹二代] 写回自有节点探活失败报错受阻（节点=%s）：%s", node.ID, SanitizeLogError(persistErr.Error(), 160))
+			}
 			return NodeOut{}, fmt.Errorf("%w: 自有主机当前不可连通，无法重新启用：%s", ErrInvalidInput, safeErr)
 		}
 	}
@@ -462,8 +470,10 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 			}
 			return fmt.Errorf("%w: 启用探活期间节点状态或连接配置已变更，请刷新后重试", ErrNodeStateConflict)
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.ssh_node_started", node.ID, "ok",
-			fmt.Sprintf("重新启用自有安全外壳节点「%s」", node.Name), nil, nowISO)
+		if err := writeAuditInTx(ctx, tx, actor, "pool.ssh_node_started", node.ID, "ok",
+			fmt.Sprintf("重新启用自有安全外壳节点「%s」", node.Name), nil, nowISO); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}); err != nil {
 		if errors.Is(err, ErrNodeNotFound) || errors.Is(err, ErrNodeStateConflict) {
@@ -680,10 +690,32 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				}
 			}
 		}
-		if len(remotes) == 0 {
+		// 若离线二次复核取得了更新的清单，将首轮未列且本地尚未登记的新游离在线卡一并纳入本轮纳管；
+		// 首轮漏列但本地已有记录的老卡保持不触发陈旧冻结告警核销，恪守 S55-M1602 防误关契约。
+		adoptRemotes := remotes
+		if vanishOut.hasSecondInventory && len(vanishOut.secondRemotes) > 0 {
+			seenAdopt := make(map[string]bool, len(remotes))
+			for _, rem := range remotes {
+				if ep := strings.TrimSpace(rem.ColabEndpoint); ep != "" {
+					seenAdopt[ep] = true
+				}
+			}
+			for _, rem := range vanishOut.secondRemotes {
+				ep := strings.TrimSpace(rem.ColabEndpoint)
+				if ep == "" || seenAdopt[ep] {
+					continue
+				}
+				if _, existsLocally := known[ep]; existsLocally {
+					continue
+				}
+				seenAdopt[ep] = true
+				adoptRemotes = append(adoptRemotes, rem)
+			}
+		}
+		if len(adoptRemotes) == 0 {
 			successfulChecks++
 		}
-		for _, rem := range remotes {
+		for _, rem := range adoptRemotes {
 			ep := strings.TrimSpace(rem.ColabEndpoint)
 			if ep == "" {
 				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」返回的云端实例缺少端点，无法登记", acc.alias))
@@ -803,9 +835,11 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					} else if err := ResolveWinnerNoticesForEndpoint(ctx, tx, activeMode, acc.id, ep, "游离扫描确认该端点已在显卡池登记，自动关闭提示", scanObservedAt); err != nil {
 						return err
 					}
-					_ = writeAuditInTx(ctx, tx, actor, "pool.node_revived", registeredID, "ok",
+					if err := writeAuditInTx(ctx, tx, actor, "pool.node_revived", registeredID, "ok",
 						fmt.Sprintf("云端巡检确认待复核节点「%s」仍在运行，已复活并恢复自动保活", before.name),
-						map[string]any{"account_id": acc.id, "colab_endpoint": ep}, itemNowISO)
+						map[string]any{"account_id": acc.id, "colab_endpoint": ep}, itemNowISO); err != nil {
+						return err
+					}
 					return tx.Commit()
 				}
 				// 历史遗留的游离卡仍采用原有升级逻辑，回执引用其已登记的节点，不伪刷最近保活时间。
@@ -816,7 +850,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					    allocated_region = COALESCE(NULLIF(allocated_region, ''), ?),
 					    cli_session_name = COALESCE(NULLIF(cli_session_name, ''), NULLIF(?, '')),
 					    created_at = CASE WHEN ? < created_at THEN ? ELSE created_at END, updated_at = ?
-					WHERE account_id = ? AND colab_endpoint = ? AND mode = ? AND source_type='colab' AND status = 'orphan'
+					WHERE account_id = ? AND TRIM(COALESCE(colab_endpoint, '')) = ? AND mode = ? AND source_type='colab' AND status = 'orphan'
 					RETURNING id`,
 					nodeName, regionArg, strings.TrimSpace(rem.CLISessionName), effCreatedISO, effCreatedISO, itemNowISO,
 					acc.id, ep, activeMode).Scan(&upgradedID)
@@ -875,7 +909,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						mode, verified_stopped, last_heartbeat_at, created_at, updated_at, runtime_started_at
 					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
 					  FROM accounts WHERE id=? AND status='active' AND (? OR sync_applied_revision=?) AND NOT EXISTS (
-						SELECT 1 FROM pool_nodes WHERE account_id = ? AND colab_endpoint = ? AND mode = ?
+						SELECT 1 FROM pool_nodes WHERE account_id = ? AND TRIM(COALESCE(colab_endpoint, '')) = ? AND mode = ?
 						AND source_type='colab' AND status IN ('running', 'warm', 'orphan')
 					  )`,
 					effNewID, nodeName, acc.id, gpuType, vram, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
@@ -967,14 +1001,18 @@ func RecordRuntimeStart(ctx context.Context, tx *sql.Tx, account, mode, endpoint
 	if err != nil || polluted {
 		return err
 	}
-	const matches = `source_type='colab' AND account_id=? AND mode=? AND colab_endpoint=?
+	cleanEndpoint := strings.TrimSpace(endpoint)
+	if cleanEndpoint == "" {
+		return nil
+	}
+	const matches = `source_type='colab' AND account_id=? AND mode=? AND TRIM(COALESCE(colab_endpoint,''))=?
 		AND status IN ('running','warm','orphan') AND runtime_started_at IS NULL`
 	rows, err := tx.QueryContext(ctx, "SELECT id,created_at FROM pool_nodes AS n WHERE "+matches+`
 		AND NOT EXISTS (SELECT 1 FROM pool_nodes AS old
 			WHERE old.account_id=n.account_id AND old.mode=n.mode AND old.source_type='colab'
-			  AND old.colab_endpoint=n.colab_endpoint AND old.status='stopped' AND old.verified_stopped=1
+			  AND TRIM(COALESCE(old.colab_endpoint,''))=TRIM(COALESCE(n.colab_endpoint,'')) AND old.status='stopped' AND old.verified_stopped=1
 			  AND COALESCE(NULLIF(old.stopped_at,''), old.updated_at)>=?)`,
-		account, mode, endpoint, start.UTC().Format(time.RFC3339))
+		account, mode, cleanEndpoint, start.UTC().Format(time.RFC3339))
 	if err != nil {
 		return err
 	}
@@ -995,7 +1033,7 @@ func RecordRuntimeStart(ctx context.Context, tx *sql.Tx, account, mode, endpoint
 		return err
 	}
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND "+matches, start.UTC().Format(time.RFC3339), id, account, mode, endpoint); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND "+matches, start.UTC().Format(time.RFC3339), id, account, mode, cleanEndpoint); err != nil {
 			return err
 		}
 	}

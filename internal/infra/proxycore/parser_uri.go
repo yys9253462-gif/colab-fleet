@@ -43,9 +43,15 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 		}
 		return nil, skipUnsupported
 	}
-	name := safePathUnescape(u.Fragment)
-	name = strings.TrimSpace(name)
-	qs := u.Query()
+	// url.Parse 已对 Fragment 执行过一次百分号解码，直接去空白即可，避免对含 %2520 的节点名发生二次解码。
+	name := strings.TrimSpace(u.Fragment)
+	qs, qErr := url.ParseQuery(u.RawQuery)
+	if qErr != nil {
+		if scheme == "vless" && rawQueryHasUnsupportedVLESSEncryption(u.RawQuery) {
+			return nil, skipVLESSEncryption
+		}
+		return nil, skipUnsupported
+	}
 	user, pass := "", ""
 	if u.User != nil {
 		rawUser := u.User.Username()
@@ -62,14 +68,19 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 
 	switch scheme {
 	case "vless":
-		if IsUnsupportedVLESSEncryption(firstQS(qs, "encryption")) {
-			return nil, skipVLESSEncryption
+		for _, encVal := range qs["encryption"] {
+			if IsUnsupportedVLESSEncryption(encVal) {
+				return nil, skipVLESSEncryption
+			}
 		}
 		if user == "" {
 			return nil, skipUnsupported
 		}
 		sec := strings.ToLower(firstQS(qs, "security"))
 		pbk := firstQS(qs, "pbk")
+		if sec == "reality" && strings.TrimSpace(pbk) == "" {
+			return nil, skipUnsupported
+		}
 		netType := strings.ToLower(firstNonEmpty(firstQS(qs, "type"), "tcp"))
 		cfg := NodeConfig{
 			Protocol:         "vless",
@@ -207,18 +218,51 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 		if scheme == "socks" || scheme == "socks5" {
 			proto = "socks5"
 		}
+		tlsEnabled := scheme == "https" || anyBool(firstQS(qs, "tls"), false) || strings.EqualFold(firstQS(qs, "security"), "tls")
+		if proto == "socks5" && tlsEnabled {
+			return nil, skipUnsupported
+		}
 		cfg := NodeConfig{
 			Protocol: proto,
 			Server:   server,
 			Port:     port,
 			Username: user,
 			Password: pass,
-			TLS:      scheme == "https",
+			TLS:      tlsEnabled,
 			SNI:      firstQS(qs, "sni"),
 			Insecure: anyBool(firstQS(qs, "insecure", "allowInsecure"), false),
 		}
 		return buildNormalizedNode(name, proto, server, port, cfg)
 	}
+}
+
+// rawQueryHasUnsupportedVLESSEncryption 在 url.ParseQuery 因裸分号等畸形报错时，
+// 按 '&' 粗拆原始查询串核查是否藏有非 none 的 encryption 参数，防止裸分号绕过后量子加密专项拦截统计。
+func rawQueryHasUnsupportedVLESSEncryption(rawQuery string) bool {
+	for _, seg := range strings.Split(rawQuery, "&") {
+		if seg == "" {
+			continue
+		}
+		kRaw, vRaw, ok := strings.Cut(seg, "=")
+		if !ok {
+			continue
+		}
+		k, err := url.QueryUnescape(kRaw)
+		if err != nil {
+			k = safePathUnescape(kRaw)
+		}
+		if !strings.EqualFold(strings.TrimSpace(k), "encryption") {
+			continue
+		}
+		v, err := url.QueryUnescape(vRaw)
+		if err != nil {
+			v = safePathUnescape(vRaw)
+		}
+		if IsUnsupportedVLESSEncryption(v) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseVMessURI(body string) (*NormalizedNode, string) {
@@ -260,9 +304,13 @@ func parseVMessURI(body string) (*NormalizedNode, string) {
 		ALPN:        anyStringSlice(obj["alpn"]),
 		Insecure:    anyBool(obj["allowInsecure"], anyBool(obj["insecure"], anyBool(obj["skip-cert-verify"], false))),
 	}
-	// 非加密连接严禁误填 SNI，防止明文传输错误触发主机名指示。
+	// 非加密连接严禁误填 SNI，防止明文传输错误触发主机名指示；多域名 host 仅回填首个域名。
 	if tlsEnabled {
-		cfg.SNI = firstNonEmpty(anyString(obj["sni"]), anyString(obj["host"]))
+		fallbackHost := ""
+		if hosts := splitCommaList(anyString(obj["host"])); len(hosts) > 0 {
+			fallbackHost = hosts[0]
+		}
+		cfg.SNI = firstNonEmpty(anyString(obj["sni"]), fallbackHost)
 	}
 	switch netType {
 	case "ws":

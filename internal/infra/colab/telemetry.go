@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// TelemetryProbeCommand 为 8 秒短超时单次采集 nvidia-smi 显存/利用率/温度与磁盘占用的极简命令。
-const TelemetryProbeCommand = `nvidia-smi --query-gpu=memory.total,memory.used,utilization.gpu,temperature.gpu,name --format=csv,noheader,nounits 2>/dev/null | head -n 1; echo "__NEXUS_DISK__"; df -BG /content 2>/dev/null || df -BG / 2>/dev/null`
+// TelemetryProbeCommand 为 8 秒短超时单次采集 nvidia-smi 显存/利用率/温度与磁盘占用的极简命令（df -P 禁止超长设备名折行）。
+const TelemetryProbeCommand = `nvidia-smi --query-gpu=memory.total,memory.used,utilization.gpu,temperature.gpu,name --format=csv,noheader,nounits 2>/dev/null | head -n 1; echo "__NEXUS_DISK__"; df -P -BG /content 2>/dev/null || df -P -BG / 2>/dev/null`
 
 // NodeTelemetry 表示一次远端轻探针解析出的显卡与磁盘实时遥测数据。
 type NodeTelemetry struct {
@@ -75,10 +75,23 @@ func ParseTelemetryProbeOutput(stdout string) *NodeTelemetry {
 		break
 	}
 
-	// 解析 df -BG 输出的数据行（例如：/dev/sda1 236G 38G 198G 17% /content）
+	// 解析 df -P -BG 输出的数据行，同时兼容传统折行格式（首行仅设备名、次行接容量列）。
+	var pendingDevice string
 	for _, line := range strings.Split(diskPart, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 || strings.EqualFold(fields[0], "Filesystem") {
+		if len(fields) == 0 || strings.EqualFold(fields[0], "Filesystem") {
+			pendingDevice = ""
+			continue
+		}
+		if len(fields) == 1 {
+			pendingDevice = fields[0]
+			continue
+		}
+		if pendingDevice != "" && len(fields) >= 3 {
+			fields = append([]string{pendingDevice}, fields...)
+		}
+		pendingDevice = ""
+		if len(fields) < 4 {
 			continue
 		}
 		totGB, err1 := parseGBToken(fields[1])

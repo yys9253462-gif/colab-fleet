@@ -329,15 +329,70 @@ func ResetSSHHostPin(ctx context.Context, store *db.Store, host string, port int
 	return totalDeleted > 0, nil
 }
 
-// DeleteSSHHostPinForHost 在删除或修改自有 SSH 节点地址后按需清理旧主机指纹：
-// 若算力池中仍有其他自有 SSH 节点指向同一规范化主机与端口，则保留共享指纹并安全返回 (false, nil)；否则执行清理。
+// DeleteSSHHostPinForHost 在删除或修改自有 SSH 节点地址后于单事务内按需原子清理旧主机指纹：
+// 若算力池中仍有其他自有 SSH 节点指向同一规范化主机与端口，则保留共享指纹并安全返回 (false, nil)；否则同事务执行清理，消除先查后删竞态。
 func DeleteSSHHostPinForHost(ctx context.Context, store *db.Store, host string, port int) (bool, error) {
-	ids, err := ListSSHNodeIDsForHost(ctx, store, host, port)
+	if store == nil || store.SQL == nil {
+		return false, errors.New("未初始化数据库存储，无法清理 SSH 主机指纹")
+	}
+	target, err := colab.NormalizeSSHHostTarget(host, port)
 	if err != nil {
 		return false, err
 	}
-	if len(ids) > 0 {
-		return false, nil
+	keys := []string{sshHostPinSettingKey(target)}
+	if legacy := legacyRawSSHHostPinKey(host, port, target); legacy != "" {
+		keys = append(keys, legacy)
 	}
-	return ResetSSHHostPin(ctx, store, host, port)
+	var totalDeleted int64
+	err = db.RunWithRetry(ctx, 3, func() error {
+		totalDeleted = 0
+		tx, txErr := store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		rows, qErr := tx.QueryContext(
+			ctx,
+			`SELECT COALESCE(ssh_host, ''), COALESCE(ssh_port, 22) FROM pool_nodes WHERE LOWER(COALESCE(source_type, '')) = 'ssh'`,
+		)
+		if qErr != nil {
+			return fmt.Errorf("查询关联自有 SSH 节点失败: %w", qErr)
+		}
+		referenced := false
+		for rows.Next() {
+			var h string
+			var p int
+			if sErr := rows.Scan(&h, &p); sErr != nil {
+				_ = rows.Close()
+				return fmt.Errorf("读取关联自有 SSH 节点失败: %w", sErr)
+			}
+			if norm, nErr := colab.NormalizeSSHHostTarget(h, p); nErr == nil && norm == target {
+				referenced = true
+				break
+			}
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("遍历关联自有 SSH 节点失败: %w", rErr)
+		}
+		_ = rows.Close()
+		if referenced {
+			return tx.Commit()
+		}
+		for _, k := range keys {
+			res, e := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE key=?", k)
+			if e != nil {
+				return e
+			}
+			if n, aErr := res.RowsAffected(); aErr == nil {
+				totalDeleted += n
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return false, fmt.Errorf("清理 SSH 主机指纹失败: %w", err)
+	}
+	return totalDeleted > 0, nil
 }

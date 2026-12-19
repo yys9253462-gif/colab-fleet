@@ -594,11 +594,9 @@ func TestS54P209LaunchingStuckOnStoppedNodeReclaimAndInterrupt(t *testing.T) {
 			svc, _, store, _ := setupV27TrainingFixture(t, node)
 			seedClaim(t, svc, StatusReview, "")
 
-			startErrCh := make(chan error, 1)
-			go func() {
-				_, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true})
-				startErrCh <- err
-			}()
+			if _, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true}); err != nil {
+				t.Fatalf("异步受理 StartTraining 应成功，实际：%v", err)
+			}
 
 			select {
 			case <-entered:
@@ -638,20 +636,22 @@ func TestS54P209LaunchingStuckOnStoppedNodeReclaimAndInterrupt(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("未能立即打断半开阻塞的 StartTraining 本地启动协程")
 			}
-			select {
-			case startErr := <-startErrCh:
-				if !errors.Is(startErr, ErrConflict) {
-					t.Fatalf("被打断的 StartTraining 应返回失租冲突 ErrConflict，实际：%v", startErr)
+			deadline := time.Now().Add(time.Second)
+			for {
+				svc.mu.Lock()
+				watching := svc.watching[testClaimID]
+				launchStopPresent := svc.launching[testClaimID]
+				svc.mu.Unlock()
+				if !launchStopPresent {
+					if watching != "" {
+						t.Fatalf("启动被打断后不应残留 watch：watching=%q", watching)
+					}
+					break
 				}
-			case <-time.After(time.Second):
-				t.Fatal("StartTraining 协程未及时退出")
-			}
-			svc.mu.Lock()
-			watching := svc.watching[testClaimID]
-			launchStopPresent := svc.launching[testClaimID]
-			svc.mu.Unlock()
-			if watching != "" || launchStopPresent {
-				t.Fatalf("启动被打断后不应残留 watch 或 launching 占位：watching=%q launching=%v", watching, launchStopPresent)
+				if time.Now().After(deadline) {
+					t.Fatalf("启动被打断后 launching 占位未及时释放：watching=%q launching=%v", watching, launchStopPresent)
+				}
+				time.Sleep(5 * time.Millisecond)
 			}
 		})
 	}
@@ -1422,9 +1422,9 @@ func TestS54REV402ClusterFastRecoveryIdleAllowsCancelWithoutUpdatedAtDrift(t *te
 			return reservedAt.Add(time.Duration(clockOffsetSec.Load()) * time.Second), nil
 		}
 
-		// StartTraining 丢回执退出并转交 monitor（未经历 9 次断连，从未写入 lostTransportMessage）。
-		if _, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true}); err == nil {
-			t.Fatal("预期 StartTraining 报告启动回执丢失错误")
+		// StartTraining 立即异步受理，后台启动协程遇到丢回执后转交 monitor（未经历 9 次断连，从未写入 lostTransportMessage）。
+		if _, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true}); err != nil {
+			t.Fatalf("预期异步 StartTraining 受理成功，实际：%v", err)
 		}
 		reservedISO := reservedAt.Format(time.RFC3339Nano)
 		// 推进 1 分钟模拟轮询（远小于 15 分钟 launchTimeout）。

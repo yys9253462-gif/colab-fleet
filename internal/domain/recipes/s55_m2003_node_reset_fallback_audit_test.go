@@ -26,6 +26,9 @@ func TestS55M2003ResetNodeRollbackWritesFailedAuditAndJoinsSettleErr(t *testing.
 		if err != nil {
 			t.Fatalf("前置部署失败: %v", err)
 		}
+		if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = 74, vram_used_observed = 1 WHERE id = ?`, nodeID); err != nil {
+			t.Fatalf("预置显存占用失败: %v", err)
+		}
 		// 仅拦截带 vram_used_observed=1 的单笔重置更新；兜底 settleGPUChange 只更新 gpu_revision，可正常提交。
 		if _, err := store.SQL.ExecContext(ctx, `
 CREATE TRIGGER s55_m2003_fail_telemetry_only
@@ -54,8 +57,16 @@ END`); err != nil {
 		if err := store.Reader().QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id=?`, dep.ID).Scan(&depStatus); err != nil || depStatus != "stopped" {
 			t.Fatalf("兜底停服后部署应为 stopped，实际 status=%q err=%v", depStatus, err)
 		}
+		var vramUsed float64
+		var vramObserved bool
+		if err := store.Reader().QueryRowContext(ctx, `SELECT vram_used_gb, vram_used_observed FROM pool_nodes WHERE id=?`, nodeID).Scan(&vramUsed, &vramObserved); err != nil {
+			t.Fatalf("查询兜底后显存字段失败: %v", err)
+		}
+		if vramUsed != 0 || vramObserved {
+			t.Errorf("兜底停服成功后应清零陈旧显存占用，实际 vram_used_gb=%.2f observed=%v", vramUsed, vramObserved)
+		}
 		var detail string
-		if err := store.Reader().QueryRowContext(ctx, `SELECT detail FROM audit_logs WHERE action='pool.node_reset' AND resource=? AND status='failed' ORDER BY id DESC LIMIT 1`, nodeID).Scan(&detail); err != nil {
+		if err := store.Reader().QueryRowContext(ctx, `SELECT detail FROM audit_logs WHERE action='pool.node_reset' AND resource=? AND status='failed' ORDER BY created_at DESC LIMIT 1`, nodeID).Scan(&detail); err != nil {
 			t.Fatalf("兜底结算成功出口缺少 status='failed' 的 pool.node_reset 审计日志: %v", err)
 		}
 		if !strings.Contains(detail, "primary telemetry write failed") {

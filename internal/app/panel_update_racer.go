@@ -25,15 +25,17 @@ func verifyPanelRacesSuspendedWithUnsettled(ctx context.Context, store *db.Store
 	if store == nil {
 		return errors.New("无法核对抢卡任务挂起状态，请稍后重试")
 	}
-	activeMode, err := core.ReadRuntimeMode(ctx, store.Reader(), fallbackMode)
-	if err != nil {
-		return err
-	}
 	var pending bool
-	err = store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+unsettledSQL+`
+	err := db.RunWithRetry(ctx, 3, func() error {
+		activeMode, modeErr := core.ReadRuntimeMode(ctx, store.Reader(), fallbackMode)
+		if modeErr != nil {
+			return modeErr
+		}
+		return store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+unsettledSQL+`
  AND NOT (status='queued' AND max_attempts=0 AND zero_cu_t4=0 AND owner_id='' AND suspend_requested>? AND NOT (`+racer.PendingWinnerSQL+`))
  AND NOT (`+crossModeHandedOffRecheckSQL+`))
  OR (`+racer.PendingWinnerSQL+`))`, time.Now().Unix(), string(activeMode)).Scan(&pending)
+	})
 	if err != nil {
 		return err
 	}
@@ -118,8 +120,11 @@ func suspendPanelRacesInMode(ctx context.Context, store *db.Store, fallbackMode 
 		return nil, err
 	}
 	until := time.Now().Add(panelRaceSuspendLeaseTTL).Unix()
-	_, err := store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET suspend_requested=? WHERE status IN `+racer.ActiveTaskStatusesSQL+`
+	err := db.RunWithRetry(ctx, 5, func() error {
+		_, execErr := store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET suspend_requested=? WHERE status IN `+racer.ActiveTaskStatusesSQL+`
  AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL AND NOT (`+racer.PendingWinnerSQL+`)`, until)
+		return execErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +133,14 @@ func suspendPanelRacesInMode(ctx context.Context, store *db.Store, fallbackMode 
 	}
 	wait, done := context.WithTimeout(ctx, 4*time.Minute)
 	defer done()
+	pollTimer := time.NewTimer(250 * time.Millisecond)
+	if !pollTimer.Stop() {
+		select {
+		case <-pollTimer.C:
+		default:
+		}
+	}
+	defer pollTimer.Stop()
 	for {
 		if err := panelUpdateTasksIdleInMode(wait, store, fallbackMode); err != nil {
 			release()
@@ -139,9 +152,16 @@ func suspendPanelRacesInMode(ctx context.Context, store *db.Store, fallbackMode 
 			release()
 			return nil, err
 		}
+		pollTimer.Reset(250 * time.Millisecond)
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-pollTimer.C:
 		case <-wait.Done():
+			if !pollTimer.Stop() {
+				select {
+				case <-pollTimer.C:
+				default:
+				}
+			}
 			release()
 			return nil, errors.New("等待抢卡收尾超时，已取消本次升级")
 		}

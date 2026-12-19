@@ -6,11 +6,19 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+const (
+	// autoTestSyncNodeLimit 控制导入开启 auto_test 时同步测活的最大节点数；超过阈值自动转入后台协程避免 HTTP 请求 504 超时。
+	autoTestSyncNodeLimit = 24
+	// asyncAutoTestBudget 限制后台异步测活单次总超时预算，避免僵尸任务长驻。
+	asyncAutoTestBudget = 90 * time.Second
 )
 
 // CreateSubscription 导入远程订阅链接或直接粘贴文本，全加密落库并记录审计日志。
@@ -78,9 +86,35 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		regionSet[n.RegionCode] = struct{}{}
 	}
 
+	// 事务外预先生成节点编号并完成全部配置加密，避免在 PostgreSQL LOCK TABLE / SQLite 写锁内执行数百次 AES-GCM 加密。
+	type preparedImportNode struct {
+		id     string
+		node   proxycore.NormalizedNode
+		cfgEnc string
+		recInt int
+	}
+	preparedNodes := make([]preparedImportNode, 0, len(parseRes.Nodes))
 	insertedNodeIDs := make([]string, 0, len(parseRes.Nodes))
+	for _, n := range parseRes.Nodes {
+		nid := "pnode-" + uuid.NewString()[:10]
+		cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
+		if encErr != nil {
+			return nil, fmt.Errorf("加密代理节点配置失败: %w", encErr)
+		}
+		recInt := 0
+		if n.ColabRecommended {
+			recInt = 1
+		}
+		preparedNodes = append(preparedNodes, preparedImportNode{
+			id:     nid,
+			node:   n,
+			cfgEnc: cfgEnc,
+			recInt: recInt,
+		})
+		insertedNodeIDs = append(insertedNodeIDs, nid)
+	}
+
 	err := db.RunWithRetry(ctx, 5, func() error {
-		insertedNodeIDs = insertedNodeIDs[:0]
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -88,7 +122,7 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		defer func() { _ = tx.Rollback() }()
 
 		// SQLite 写事务使用 BEGIN IMMEDIATE。PostgreSQL 显式串行化订阅导入；
-		// 在取得锁后的新快照里核对名额和重复项，远端下载此前已完成。
+		// 在取得锁后的新快照里核对名额和重复项，远端下载与加密此前已完成。
 		if s.store.Dialect == db.DialectPostgres {
 			if _, err := tx.ExecContext(ctx, "LOCK TABLE proxy_subscriptions IN SHARE ROW EXCLUSIVE MODE"); err != nil {
 				return err
@@ -105,17 +139,7 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		`, subID, subName, sourceType, urlEncrypted, len(parseRes.Nodes), len(regionSet), nowISO, nowISO, nowISO); err != nil {
 			return err
 		}
-		for _, n := range parseRes.Nodes {
-			nid := "pnode-" + uuid.NewString()[:10]
-			insertedNodeIDs = append(insertedNodeIDs, nid)
-			cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
-			if encErr != nil {
-				return encErr
-			}
-			recInt := 0
-			if n.ColabRecommended {
-				recInt = 1
-			}
+		for _, pn := range preparedNodes {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO proxy_nodes (
 					id, subscription_id, name, protocol, region_code, region_label,
@@ -123,8 +147,8 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 					enabled, local_port, latency_ms, last_test_ok, last_tested_at,
 					last_error, created_at, updated_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)
-			`, nid, subID, n.Name, n.Protocol, n.RegionCode, n.RegionLabel, n.RegionFlag,
-				recInt, n.Server, n.Port, cfgEnc, nowISO, nowISO); err != nil {
+			`, pn.id, subID, pn.node.Name, pn.node.Protocol, pn.node.RegionCode, pn.node.RegionLabel, pn.node.RegionFlag,
+				pn.recInt, pn.node.Server, pn.node.Port, pn.cfgEnc, nowISO, nowISO); err != nil {
 				return err
 			}
 		}
@@ -150,15 +174,41 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 			"skipped_vless_encryption": parseRes.SkippedVLESSEncryption,
 		})
 
+	asyncAutoTestStarted := false
 	if input.AutoTest && len(insertedNodeIDs) > 0 {
-		// 仅并发测活本次新导入的节点，避免全库重测阻塞或拖垮导入响应。
-		_, _ = s.TestNodes(ctx, TestNodesInput{NodeIDs: insertedNodeIDs, TimeoutSeconds: 6}, actor)
+		if len(insertedNodeIDs) <= autoTestSyncNodeLimit {
+			// 小批量新导入节点保持同步测活，兼顾即时结果回显与短耗时。
+			_, _ = s.TestNodes(ctx, TestNodesInput{NodeIDs: insertedNodeIDs, TimeoutSeconds: 6}, actor)
+		} else {
+			// 大批量节点转入受控异步后台协程测活，彻底避免导入 HTTP 请求超时返回 504。
+			asyncAutoTestStarted = true
+			nodeIDsCopy := append([]string(nil), insertedNodeIDs...)
+			limiter := s.bgAutoTestLimiter()
+			s.bgAutoTestWG.Add(1)
+			go func() {
+				defer s.bgAutoTestWG.Done()
+				defer func() { _ = recover() }()
+				bgCtx, cancel := context.WithTimeout(context.Background(), asyncAutoTestBudget)
+				defer cancel()
+				select {
+				case limiter <- struct{}{}:
+					defer func() { <-limiter }()
+				case <-bgCtx.Done():
+					return
+				}
+				_, _ = s.TestNodes(bgCtx, TestNodesInput{NodeIDs: nodeIDsCopy, TimeoutSeconds: 6}, actor)
+			}()
+		}
 	}
 
 	// 写后即读走主写库，避免读写分离主从延迟导致刚创建的订阅返回 404。
 	subOut, err := s.getSubscriptionByIDFrom(ctx, s.store.SQL, subID)
 	if err != nil {
 		return nil, err
+	}
+	msg := fmt.Sprintf("成功导入订阅「%s」：新增 %d 个节点（覆盖 %d 个地区，自动过滤 %d 条）", subName, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal)
+	if asyncAutoTestStarted {
+		msg += "，节点较多已转入后台并发测活"
 	}
 	return &CreateSubscriptionResult{
 		Subscription:           *subOut,
@@ -167,7 +217,7 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		ImportedNodes:          len(parseRes.Nodes),
 		SkippedTotal:           parseRes.SkippedTotal,
 		SkippedVLESSEncryption: parseRes.SkippedVLESSEncryption,
-		Message:                fmt.Sprintf("成功导入订阅「%s」：新增 %d 个节点（覆盖 %d 个地区，自动过滤 %d 条）", subName, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
+		Message:                msg,
 	}, nil
 }
 
@@ -230,9 +280,9 @@ func (s *Service) findDuplicateContentSubscription(ctx context.Context, reader s
 		return "", nil
 	}
 
-	// 单次查询全量节点，避免在单连接池下嵌套查询或 N+1 循环
+	// 单次查询全量节点及密文配置，将核心凭据纳入粘贴指纹避免同地址同名换凭据被误拦 409。
 	nodeRows, err := reader.QueryContext(ctx, `
-		SELECT n.subscription_id, n.protocol, n.server, n.port, n.name
+		SELECT n.subscription_id, n.protocol, n.server, n.port, n.name, n.config_encrypted
 		FROM proxy_nodes n
 		INNER JOIN proxy_subscriptions s ON s.id = n.subscription_id
 		WHERE s.source_type = 'content'
@@ -244,12 +294,19 @@ func (s *Service) findDuplicateContentSubscription(ctx context.Context, reader s
 
 	bySub := make(map[string][]string, len(subs))
 	for nodeRows.Next() {
-		var subID, proto, server, name string
+		var subID, proto, server, name, cfgEnc string
 		var port int
-		if scanErr := nodeRows.Scan(&subID, &proto, &server, &port, &name); scanErr != nil {
+		if scanErr := nodeRows.Scan(&subID, &proto, &server, &port, &name, &cfgEnc); scanErr != nil {
 			return "", scanErr
 		}
-		bySub[subID] = append(bySub[subID], nodeIdentityKey(proto, server, port, strings.TrimSpace(name)))
+		cfgHash := ""
+		if strings.TrimSpace(cfgEnc) != "" && s.vault != nil {
+			var cfg proxycore.NodeConfig
+			if s.vault.DecryptJSON(cfgEnc, &cfg) == nil {
+				cfgHash = nodeConfigFingerprint(cfg)
+			}
+		}
+		bySub[subID] = append(bySub[subID], nodeDedupKey(proto, server, port, strings.TrimSpace(name), cfgHash))
 	}
 	if err := nodeRows.Err(); err != nil {
 		return "", err
@@ -266,11 +323,59 @@ func (s *Service) findDuplicateContentSubscription(ctx context.Context, reader s
 	return "", nil
 }
 
+// normalizeSubscriptionURLForDedup 对远端订阅链接执行标准规范化（协议/主机小写、去默认端口、去尾斜杠、排序查询参数），
+// 消除大小写与参数顺序差异导致的重复订阅绕过。
+func normalizeSubscriptionURLForDedup(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	cleanPath := strings.TrimRight(u.EscapedPath(), "/")
+	cleanQuery := ""
+	if u.RawQuery != "" {
+		if qs, qErr := url.ParseQuery(u.RawQuery); qErr == nil {
+			cleanQuery = qs.Encode()
+		} else {
+			cleanQuery = u.RawQuery
+		}
+	}
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	if u.User != nil {
+		b.WriteString(u.User.String())
+		b.WriteByte('@')
+	}
+	b.WriteString(host)
+	b.WriteString(cleanPath)
+	if cleanQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(cleanQuery)
+	}
+	return b.String()
+}
+
 func (s *Service) findDuplicateSubscriptionURL(ctx context.Context, reader subscriptionReader, candidateURL string) (string, error) {
 	if s.vault == nil {
 		return "", nil
 	}
-	want := strings.TrimRight(strings.TrimSpace(candidateURL), "/")
+	want := normalizeSubscriptionURLForDedup(candidateURL)
 	if want == "" {
 		return "", nil
 	}
@@ -288,7 +393,7 @@ func (s *Service) findDuplicateSubscriptionURL(ctx context.Context, reader subsc
 		if decErr != nil {
 			continue
 		}
-		if strings.TrimRight(strings.TrimSpace(plain), "/") == want {
+		if normalizeSubscriptionURLForDedup(plain) == want {
 			return name, nil
 		}
 	}

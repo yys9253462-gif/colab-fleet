@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -50,10 +51,11 @@ var (
 )
 
 var (
-	secretTokenRedactRe  = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'"]+|\bBasic\s+[A-Za-z0-9+/=_-]{4,}|ya29\.[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)*|1//[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)*|GOCSPX-[A-Za-z0-9\-_]+|eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|sk-nexus-[A-Za-z0-9\-_]+|\bhf_[A-Za-z0-9\-_]+|\bnxs_[A-Za-z0-9\-_]+|\bnxt_[A-Za-z0-9\-_]+)`)
+	secretTokenRedactRe  = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'"]+|\bBasic\s+[A-Za-z0-9+/=_-]{4,}|ya29\.[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)*|1//[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)*|GOCSPX-[A-Za-z0-9\-_]+|\bAIza[0-9A-Za-z\-_]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|sk-nexus-[A-Za-z0-9\-_]+|\bhf_[A-Za-z0-9\-_]+|\bnxs_[A-Za-z0-9\-_]+|\bnxt_[A-Za-z0-9\-_]+)`)
 	headerSecretRedactRe = regexp.MustCompile(`(?i)(X-Goog-Colab-Token\s*:\s*)[^\s,'"<>]+`)
 	proxyCredRedactRe    = regexp.MustCompile(`(?i)(https?|socks5h?)://[^\s/]+@`)
-	querySecretRedactRe  = regexp.MustCompile(`(?i)((?:^|[?&|,\s"'(;])(?:colab-runtime-proxy-token|access_token|refresh_token|client_secret|code|token|key|secret|password)=)[^&\s"'<>]+`)
+	querySecretRedactRe  = regexp.MustCompile(`(?i)((?:^|[?&|,\s"'(;])(?:colab-runtime-proxy-token|access_token|refresh_token|id_token|client_secret|client_assertion|api_key|proxy_token|code|token|key|secret|password)=)[^&\s"'<>]+`)
+	jsonSecretRedactRe   = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token|client_secret|client_assertion|api_key|proxy_token|token|secret|password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)"`)
 )
 
 // wrapSanitizedNetErr 统一脱敏底层网络传输错误，仅对上下文取消与超时保留哨兵错误链。
@@ -169,6 +171,13 @@ type OAuthClient struct {
 	cfg            OAuthConfig
 	httpClient     *http.Client
 	customTokenURL bool
+}
+
+// CloseIdleConnections 主动关闭底层空闲连接，防止短生命周期客户端泄漏空闲连接句柄。
+func (c *OAuthClient) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 // NewOAuthClient 构造谷歌开放授权客户端（支持自定义端点、代理地址与自定义拨号器）。
@@ -332,7 +341,7 @@ func (c *OAuthClient) FetchUserInfo(ctx context.Context, accessToken string) (*U
 		return nil, wrapSanitizedReadErr(ctx, "读取谷歌用户信息响应", err)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("%w: 用户信息接口返回状态码 %d（%s）", ErrAuth, resp.StatusCode, RedactSecrets(truncateText(string(body), 200)))
+		return nil, fmt.Errorf("%w: 用户信息接口返回状态码 %d（%s）", ErrAuth, resp.StatusCode, redactAndTruncate(string(body), 200))
 	}
 	var info UserInfo
 	if err := json.Unmarshal(body, &info); err != nil {
@@ -360,7 +369,7 @@ func (c *OAuthClient) postTokenForm(ctx context.Context, endpoint string, form u
 		return nil, wrapSanitizedReadErr(ctx, "读取谷歌令牌响应", err)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("%w（状态码 %d）：%s", ErrOAuthExchangeFailed, resp.StatusCode, RedactSecrets(truncateText(string(body), 240)))
+		return nil, fmt.Errorf("%w（状态码 %d）：%s", ErrOAuthExchangeFailed, resp.StatusCode, redactAndTruncate(string(body), 240))
 	}
 
 	var raw struct {
@@ -508,18 +517,28 @@ func BuildHTTPClient(dialer DialContextFunc, proxyURL string, timeout time.Durat
 	}, nil
 }
 
-// RedactSecrets 对错误日志中的谷歌访问令牌、刷新令牌、基础认证、Colab 跨站令牌头、查询/表单参数及代理账密执行彻底脱敏。
+// RedactSecrets 对错误日志中的谷歌访问令牌、刷新令牌、基础认证、JSON 键值、Colab 跨站令牌头、查询/表单参数及代理账密执行彻底脱敏。
 func RedactSecrets(raw string) string {
-	clean := querySecretRedactRe.ReplaceAllString(raw, "${1}***REDACTED***")
+	clean := jsonSecretRedactRe.ReplaceAllString(raw, `${1}***REDACTED***"`)
+	clean = querySecretRedactRe.ReplaceAllString(clean, "${1}***REDACTED***")
 	clean = headerSecretRedactRe.ReplaceAllString(clean, "${1}***REDACTED***")
 	clean = secretTokenRedactRe.ReplaceAllString(clean, "***REDACTED***")
 	clean = proxyCredRedactRe.ReplaceAllString(clean, "$1://***:***@")
 	return strings.TrimSpace(clean)
 }
 
+// redactAndTruncate 先全量脱敏再按 UTF-8 字符边界安全截断，杜绝跨截断边界切碎凭据而逃逸脱敏正则。
+func redactAndTruncate(raw string, maxBytes int) string {
+	return truncateText(RedactSecrets(raw), maxBytes)
+}
+
 func truncateText(s string, maxLen int) string {
 	if maxLen <= 0 || len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

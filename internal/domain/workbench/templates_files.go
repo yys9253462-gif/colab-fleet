@@ -171,12 +171,14 @@ func (s *Service) ListTemplates() []OpsTemplate {
 
 func sanitizeRemoteRelPath(raw string, allowEmpty bool) (string, error) {
 	p := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-	p = strings.TrimLeft(p, "/")
-	if p == "" || p == "." {
+	if p == "" || p == "." || p == "/" {
 		if allowEmpty {
 			return "", nil
 		}
 		return "", fmt.Errorf("%w: 文件或目录路径不能为空", ErrInvalidInput)
+	}
+	if strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("%w: 禁止使用绝对路径，请提供相对工作区路径", ErrInvalidInput)
 	}
 	if strings.ContainsRune(p, '\x00') || strings.ContainsAny(p, "\r\n") {
 		return "", fmt.Errorf("%w: 路径包含非法控制字符", ErrInvalidInput)
@@ -255,7 +257,7 @@ def _resolve_parent(root_real, rel, create_parents=False, follow_final=True):
                     if not create_parents:
                         raise
                     try:
-                        os.mkdir(seg, 0o777, dir_fd=stack[-1])
+                        os.mkdir(seg, 0o750, dir_fd=stack[-1])
                     except FileExistsError:
                         pass
                     try:
@@ -321,7 +323,7 @@ def _open_dir_in_root(root_real, rel, create=False):
                 if not create:
                     raise SystemExit('FILE_NOT_FOUND')
                 try:
-                    os.mkdir(seg, 0o777, dir_fd=stack[-1])
+                    os.mkdir(seg, 0o750, dir_fd=stack[-1])
                 except FileExistsError:
                     pass
                 try:
@@ -682,7 +684,7 @@ func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (Remote
 	defer s.releaseNodeExecSlot(node.ID)
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
-	py := "import os, json, base64, datetime\n" + remoteDirFDHelperPy + fmt.Sprintf(`
+	py := "import os, json, base64, datetime, heapq\n" + remoteDirFDHelperPy + fmt.Sprintf(`
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
 max_entries = %d
@@ -692,6 +694,37 @@ def _valid_utf8_name(name):
         return True
     except UnicodeEncodeError:
         return False
+class _RevName:
+    __slots__ = ('s',)
+    def __init__(self, s):
+        self.s = s
+    def __lt__(self, other):
+        return self.s > other.s
+    def __eq__(self, other):
+        return self.s == other.s
+def _iter_names(handle):
+    if isinstance(handle, int) and hasattr(os, 'scandir') and os.scandir in getattr(os, 'supports_fd', set()):
+        with os.scandir(handle) as it:
+            for ent in it:
+                yield ent.name
+    else:
+        for name in os.listdir(handle):
+            yield name
+def _pick_bounded_names(handle):
+    heap = []
+    skipped = 0
+    total = 0
+    for name in _iter_names(handle):
+        if not _valid_utf8_name(name):
+            skipped += 1
+            continue
+        total += 1
+        item = _RevName(name)
+        if len(heap) < max_entries:
+            heapq.heappush(heap, item)
+        elif name < heap[0].s:
+            heapq.heapreplace(heap, item)
+    return sorted(x.s for x in heap), total, skipped, total > max_entries
 items = []
 skipped_invalid = 0
 truncated = False
@@ -699,18 +732,7 @@ total_entries = 0
 if _USE_DIR_FD:
     dir_fd = _open_dir_in_root(root, rel, create=False)
     try:
-        raw_names = os.listdir(dir_fd)
-        valid_names = []
-        for name in raw_names:
-            if _valid_utf8_name(name):
-                valid_names.append(name)
-            else:
-                skipped_invalid += 1
-        valid_names.sort()
-        total_entries = len(valid_names)
-        if total_entries > max_entries:
-            truncated = True
-            valid_names = valid_names[:max_entries]
+        valid_names, total_entries, skipped_invalid, truncated = _pick_bounded_names(dir_fd)
         for name in valid_names:
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
@@ -739,18 +761,7 @@ else:
                 break
             cur = nxt
         raise SystemExit('FILE_NOT_FOUND')
-    raw_names = os.listdir(target)
-    valid_names = []
-    for name in raw_names:
-        if _valid_utf8_name(name):
-            valid_names.append(name)
-        else:
-            skipped_invalid += 1
-    valid_names.sort()
-    total_entries = len(valid_names)
-    if total_entries > max_entries:
-        truncated = True
-        valid_names = valid_names[:max_entries]
+    valid_names, total_entries, skipped_invalid, truncated = _pick_bounded_names(target)
     for name in valid_names:
         full = os.path.join(target, name)
         try:
@@ -1186,18 +1197,93 @@ func (s *Service) DeletePath(ctx context.Context, nodeID, relPath string) (Remot
 	py := "import os, shutil, base64\n" + remoteDirFDHelperPy + fmt.Sprintf(`
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
-def _rmtree_at(parent_fd, name):
-    dir_fd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
+def _reopen_top_window(start_parent_fd, stack, window):
+    top_idx = len(stack) - 1
+    keep_from = max(0, top_idx - window + 1)
+    cur = start_parent_fd
+    start_idx = 0
+    for idx in range(top_idx, -1, -1):
+        if stack[idx][1] is not None:
+            cur = stack[idx][1]
+            start_idx = idx + 1
+            break
+    opened = 0
+    temp_fd = None
     try:
-        for child in os.listdir(dir_fd):
-            cst = os.lstat(child, dir_fd=dir_fd)
-            if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
-                _rmtree_at(dir_fd, child)
+        for idx in range(start_idx, top_idx + 1):
+            seg = stack[idx][0]
+            nxt = os.open(seg, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur)
+            if temp_fd is not None:
+                os.close(temp_fd)
+                temp_fd = None
+            if idx >= keep_from:
+                stack[idx][1] = nxt
+                opened += 1
+                cur = nxt
             else:
-                os.unlink(child, dir_fd=dir_fd)
+                temp_fd = nxt
+                cur = nxt
+        return opened
+    except BaseException:
+        if temp_fd is not None:
+            try:
+                os.close(temp_fd)
+            except OSError:
+                pass
+        raise
+def _rmtree_at(start_parent_fd, root_name):
+    max_open = 128
+    reopen_window = 64
+    first_fd = os.open(root_name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=start_parent_fd)
+    # 栈项：[当前层目录名, 打开的dir_fd或None, 未遍历子项列表或None]
+    stack = [[root_name, first_fd, None]]
+    open_count = 1
+    try:
+        while stack:
+            frame = stack[-1]
+            if frame[1] is None:
+                open_count += _reopen_top_window(start_parent_fd, stack, reopen_window)
+            dir_fd = frame[1]
+            if frame[2] is None:
+                frame[2] = list(os.listdir(dir_fd))
+            children = frame[2]
+            if children:
+                child = children.pop()
+                cst = os.lstat(child, dir_fd=dir_fd)
+                if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+                    if open_count >= max_open:
+                        to_close = reopen_window
+                        for anc in stack[:-1]:
+                            if anc[1] is not None:
+                                os.close(anc[1])
+                                anc[1] = None
+                                open_count -= 1
+                                to_close -= 1
+                                if to_close <= 0:
+                                    break
+                    child_fd = os.open(child, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+                    open_count += 1
+                    stack.append([child, child_fd, None])
+                else:
+                    os.unlink(child, dir_fd=dir_fd)
+            else:
+                os.close(dir_fd)
+                frame[1] = None
+                open_count -= 1
+                done_name = stack.pop()[0]
+                if stack:
+                    if stack[-1][1] is None:
+                        open_count += _reopen_top_window(start_parent_fd, stack, reopen_window)
+                    os.rmdir(done_name, dir_fd=stack[-1][1])
+                else:
+                    os.rmdir(done_name, dir_fd=start_parent_fd)
     finally:
-        os.close(dir_fd)
-    os.rmdir(name, dir_fd=parent_fd)
+        for frame in stack:
+            if frame[1] is not None:
+                try:
+                    os.close(frame[1])
+                except OSError:
+                    pass
 if _USE_DIR_FD:
     try:
         parent_fd, leaf = _resolve_parent(root, rel, create_parents=False, follow_final=False)

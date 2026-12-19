@@ -65,7 +65,7 @@ func TestS60AsyncResolveRealTunnelEndpointWhenConnEndpointMissing(t *testing.T) 
 				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/tun/m/ccu-info":
-			_, _ = w.Write([]byte(`{"currentBalance":2500,"consumptionRateHourly":0,"assignmentsCount":0}`))
+			_, _ = w.Write([]byte(")]}'\n" + `{"currentBalance":2500,"consumptionRateHourly":0,"assignmentsCount":0}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes":
 			mu.Lock()
 			createdID = r.URL.Query().Get("runtimeId")
@@ -349,8 +349,8 @@ func TestS60SnapshotFallbackAlsoPrunesExpiredLocalAlias(t *testing.T) {
 		RecordClaim:     func(string, string) error { return nil },
 	}
 	_, err = p.AllocateConcurrentWithReceipt(t.Context(), "nexus-s60-a2-next", "G4", false, nil, rec)
-	if errors.Is(err, ErrAllocationPreflight) {
-		t.Fatalf("g.snapshot() 回退路径未能剪除 10 天前的死别名，仍报死锁错误：%v", err)
+	if !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("g.snapshot() 回退路径剪除 10 天前死别名后应到达无库存 503，实际：%v", err)
 	}
 	afterLocal, lErr := p.localSessionIndex()
 	if lErr != nil || len(afterLocal) != 0 {

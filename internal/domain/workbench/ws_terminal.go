@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -25,8 +26,6 @@ import (
 )
 
 const (
-	// terminalIdleTimeout 终端无交互空闲自动断连超时，防止反向代理下僵尸连接长期占内存。
-	terminalIdleTimeout = 30 * time.Minute
 	// terminalMaxMessageBytes 单帧命令最大允许字节数（64 KB）。
 	terminalMaxMessageBytes = 64 * 1024
 	// terminalMaxPendingCommands 单条命令执行期间允许排队等待的后续有效命令上限。
@@ -35,7 +34,16 @@ const (
 	terminalSessionVerifyTimeout = 5 * time.Second
 	// terminalMaxTransientSessionErrors 数据库瞬时繁忙或锁竞争时最多连续宽容的复核次数。
 	terminalMaxTransientSessionErrors = 3
+	// terminalMaxConsecutiveNonTextFrames 连续忽略非文本帧的最大上限，防止对端洪泛二进制帧空转消耗 CPU。
+	terminalMaxConsecutiveNonTextFrames = 32
+	// terminalPingVerifyWindow 高频 ping 查库节流统计窗口。
+	terminalPingVerifyWindow = 5 * time.Second
+	// terminalPingVerifyMaxPerWindow 单个节流窗口内 ping 触发真实查库的最大次数（保即时吊销同时防洪泛放大查库）。
+	terminalPingVerifyMaxPerWindow = 3
 )
+
+// terminalIdleTimeout 终端无有效文本交互时的空闲自动断连超时，防止反向代理下僵尸连接长期占内存（单测可安全缩窄）。
+var terminalIdleTimeout = 30 * time.Minute
 
 // terminalExecHeartbeatInterval 长耗时命令执行期间向客户端下发应用层保活心跳帧的周期（单测可安全缩窄）。
 var terminalExecHeartbeatInterval = 15 * time.Second
@@ -50,10 +58,11 @@ var terminalExecDrainTimeout = 3 * time.Second
 var terminalCloseTimeout = 500 * time.Millisecond
 
 type wsClientFrame struct {
-	Type     string `json:"type"`
-	Command  string `json:"command"`
-	Data     string `json:"data"`
-	Language string `json:"language"`
+	Type           string          `json:"type"`
+	Command        string          `json:"command"`
+	Data           string          `json:"data"`
+	Language       string          `json:"language"`
+	TimeoutSeconds json.RawMessage `json:"timeout_seconds"`
 }
 
 type wsServerFrame struct {
@@ -395,11 +404,14 @@ func authenticateWSRequest(ctx context.Context, authSvc *auth.Service, r *http.R
 	return "", false, nil
 }
 
-// terminalSessionChecker 封装长连接周期会话复核：明确失效立即强断，瞬时数据库繁忙按上限宽容。
+// terminalSessionChecker 封装长连接周期会话复核：明确失效立即强断，瞬时数据库繁忙按上限宽容，并对高频 ping 查库限频。
 type terminalSessionChecker struct {
 	verify          func(context.Context) (bool, error)
 	maxTransient    int
 	consecutiveErrs int
+	pingWindowStart time.Time
+	pingChecksInWin int
+	pingLastOK      bool
 }
 
 func newTerminalSessionChecker(verify func(context.Context) (bool, error)) *terminalSessionChecker {
@@ -421,6 +433,7 @@ func (c *terminalSessionChecker) check(ctx context.Context) bool {
 	cancel()
 	if err == nil {
 		c.consecutiveErrs = 0
+		c.pingLastOK = ok
 		return ok
 	}
 	if ctx.Err() != nil {
@@ -434,6 +447,24 @@ func (c *terminalSessionChecker) check(ctx context.Context) bool {
 		}
 	}
 	return false
+}
+
+// checkPing 对客户端主动发送的 ping 心跳帧做节流会话复核：
+// 同一 5 秒窗口内前 3 次直查库（保障登出/吊销后立即可感知），超出窗口突发的高频 ping 若上次校验有效则直接放行回 pong，防止放大数据库查询。
+func (c *terminalSessionChecker) checkPing(ctx context.Context) bool {
+	if c == nil || c.verify == nil {
+		return true
+	}
+	now := time.Now()
+	if c.pingWindowStart.IsZero() || now.Sub(c.pingWindowStart) >= terminalPingVerifyWindow {
+		c.pingWindowStart = now
+		c.pingChecksInWin = 0
+	}
+	if c.pingChecksInWin >= terminalPingVerifyMaxPerWindow && c.pingLastOK && c.consecutiveErrs == 0 {
+		return true
+	}
+	c.pingChecksInWin++
+	return c.check(ctx)
 }
 
 // checkBeforeExec 发起新命令前的会话复核：对超时失效关闭（不放行吊销会话继续下发新命令），仅对明确锁忙短重试一次。
@@ -500,10 +531,10 @@ func isExecutableWSFrame(cmd, frameType string) bool {
 }
 
 func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error)) {
-	serveTerminalSession(ctx, conn, svc, node, verifySession, nil)
+	serveTerminalSession(ctx, conn, svc, node, "", verifySession, nil)
 }
 
-func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error), revoked <-chan struct{}) {
+func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, sessionHash string, verifySession func(context.Context) (bool, error), revoked <-chan struct{}) {
 	if !svc.acquireBgTask() {
 		closeWSWithTimeout(conn, websocket.StatusGoingAway, "服务正在优雅停机", terminalCloseTimeout, nil)
 		return
@@ -559,21 +590,34 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 	}
 
 	// 只有一个读取协程。执行中仍接收取消、断开和心跳，有效命令有界排队并按接收顺序返回。
+	// 仅在收到有效文本帧时刷新空闲截止时间，严禁非文本（空二进制）帧无限重置空闲超时或空转刷 CPU。
 	incoming := make(chan []byte, 1)
+	idleTimeout := terminalIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 30 * time.Minute
+	}
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
 		defer loopCancel()
+		idleDeadline := time.Now().Add(idleTimeout)
+		nonTextStreak := 0
 		for {
-			readCtx, cancel := context.WithTimeout(loopCtx, terminalIdleTimeout)
+			readCtx, cancel := context.WithDeadline(loopCtx, idleDeadline)
 			typ, data, err := conn.Read(readCtx)
 			cancel()
 			if err != nil {
 				return
 			}
 			if typ != websocket.MessageText {
+				nonTextStreak++
+				if nonTextStreak > terminalMaxConsecutiveNonTextFrames {
+					return
+				}
 				continue
 			}
+			nonTextStreak = 0
+			idleDeadline = time.Now().Add(idleTimeout)
 			select {
 			case incoming <- data:
 			case <-loopCtx.Done():
@@ -613,7 +657,7 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 		if loopCtx.Err() != nil {
 			return
 		}
-		cmd, lang, frameType := parseWSInput(data)
+		cmd, lang, frameType, timeoutSec, parseErr := parseWSFrame(data)
 		if frameType == "cancel" {
 			// 空闲态或迟到取消帧同样清空待执行队列，避免残留命令意外触发。
 			pending = nil
@@ -626,7 +670,7 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 			continue
 		}
 		if frameType == "ping" {
-			if sessionChecker != nil && !sessionChecker.check(loopCtx) {
+			if sessionChecker != nil && !sessionChecker.checkPing(loopCtx) {
 				_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），终端已断开，请重新登录"})
 				closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
 				return
@@ -636,36 +680,45 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 			}
 			continue
 		}
+		if parseErr != "" {
+			if sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: parseErr}) != nil {
+				return
+			}
+			continue
+		}
 		if !isExecutableWSFrame(cmd, frameType) {
 			continue
 		}
 
-		lower := strings.ToLower(cmd)
-		switch lower {
-		case "clear", "cls":
-			if sendFrame(wsServerFrame{Type: "clear", NodeID: node.ID, Message: "屏幕已清空", Done: true}) != nil {
+		// 内置快捷指令仅在 Bash 模式下生效，严禁在 Python 模式下截胡 help() / exit() 等合法解释器语句。
+		if lang == "bash" {
+			lower := strings.ToLower(cmd)
+			switch lower {
+			case "clear", "cls":
+				if sendFrame(wsServerFrame{Type: "clear", NodeID: node.ID, Message: "屏幕已清空", Done: true}) != nil {
+					return
+				}
+				continue
+			case "help":
+				// 补发明确输出与完成回执帧，确保前端收到内置帮助后立即解除命令运行锁定态。
+				helpText := "内置快捷指令：help（帮助）、clear（清屏）、exit（安全断开）；cd 命令会自动保持当前会话工作目录。"
+				exitZero := 0
+				if sendFrame(wsServerFrame{
+					Type:     "output",
+					NodeID:   node.ID,
+					ExitCode: &exitZero,
+					Stdout:   helpText + "\n",
+					Message:  helpText,
+					Done:     true,
+				}) != nil {
+					return
+				}
+				continue
+			case "exit", "quit":
+				_ = sendFrame(wsServerFrame{Type: "system", NodeID: node.ID, Message: "正在断开交互终端会话，再见", Done: true})
+				closeWSWithTimeout(conn, websocket.StatusNormalClosure, "用户主动退出终端", terminalCloseTimeout, loopCancel)
 				return
 			}
-			continue
-		case "help":
-			// 补发明确输出与完成回执帧，确保前端收到内置帮助后立即解除命令运行锁定态。
-			helpText := "内置快捷指令：help（帮助）、clear（清屏）、exit（安全断开）；cd 命令会自动保持当前会话工作目录。"
-			exitZero := 0
-			if sendFrame(wsServerFrame{
-				Type:     "output",
-				NodeID:   node.ID,
-				ExitCode: &exitZero,
-				Stdout:   helpText + "\n",
-				Message:  helpText,
-				Done:     true,
-			}) != nil {
-				return
-			}
-			continue
-		case "exit", "quit":
-			_ = sendFrame(wsServerFrame{Type: "system", NodeID: node.ID, Message: "正在断开交互终端会话，再见", Done: true})
-			closeWSWithTimeout(conn, websocket.StatusNormalClosure, "用户主动退出终端", terminalCloseTimeout, loopCancel)
-			return
 		}
 
 		if sessionChecker != nil && !sessionChecker.checkBeforeExec(loopCtx) {
@@ -712,14 +765,8 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 			execCode = buildShellCwdPythonCommand(cwd, cmd)
 		}
 
-		var options struct {
-			Timeout int `json:"timeout_seconds"`
-		}
-		if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
-			_ = json.Unmarshal(data, &options)
-		}
-		if options.Timeout < 0 || options.Timeout > MaxExecTimeoutSec {
-			if sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "执行时限须为 1 至 600 秒"}) != nil {
+		if !svc.canStartTerminalExec(sessionHash, node.ID) {
+			if sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "当前节点已有过多取消后尚未退出的后台命令，请等待其收敛后再重试"}) != nil {
 				return
 			}
 			continue
@@ -736,11 +783,19 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 		}
 		finished := make(chan result, 1)
 		runCtx, stop := context.WithCancel(loopCtx)
+		var lingeringTracked atomic.Bool
+		var execDone atomic.Bool
 		go func(req ExecRequest, histLang, histCode string) {
-			defer svc.releaseBgTask()
+			defer func() {
+				execDone.Store(true)
+				if lingeringTracked.Swap(false) {
+					svc.decLingeringExec(sessionHash, node.ID)
+				}
+				svc.releaseBgTask()
+			}()
 			rec, err := svc.execCodeWithRecord(runCtx, node.ID, req, histLang, histCode)
 			finished <- result{rec, err}
-		}(ExecRequest{Language: execLang, Code: execCode, TimeoutSeconds: options.Timeout}, rawLang, rawCmd)
+		}(ExecRequest{Language: execLang, Code: execCode, TimeoutSeconds: timeoutSec}, rawLang, rawCmd)
 		var rec ExecutionRecord
 		var execErr error
 		interval := terminalExecHeartbeatInterval
@@ -760,6 +815,13 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 			select {
 			case <-finished:
 			case <-timer.C:
+				// 后台执行协程超过 3 秒收尾窗口仍滞留：登记单会话单节点滞留计数，防反复断连打满节点并发配额。
+				if !execDone.Load() && lingeringTracked.CompareAndSwap(false, true) {
+					svc.incLingeringExec(sessionHash, node.ID)
+					if execDone.Load() && lingeringTracked.Swap(false) {
+						svc.decLingeringExec(sessionHash, node.ID)
+					}
+				}
 			}
 		}
 		cancelled := false
@@ -797,7 +859,7 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 					pending = nil
 					stop()
 				case "ping":
-					if sessionChecker != nil && !sessionChecker.check(loopCtx) {
+					if sessionChecker != nil && !sessionChecker.checkPing(loopCtx) {
 						stop()
 						ticker.Stop()
 						_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），运行中命令已停止，终端已断开"})
@@ -1207,16 +1269,22 @@ func preparePureCDExec(cleanCD, cwd, prevCwd string) (execCode string, localErr 
 }
 
 func parseWSInput(raw []byte) (cmd, lang, frameType string) {
+	cmd, lang, frameType, _, _ = parseWSFrame(raw)
+	return cmd, lang, frameType
+}
+
+// parseWSFrame 一次性解析终端控制帧并严格校验 timeout_seconds 类型与取值范围（1~600 精确整数，允许缺省或 null）。
+func parseWSFrame(raw []byte) (cmd, lang, frameType string, timeoutSec int, errMsg string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return "", "bash", ""
+		return "", "bash", "", 0, ""
 	}
 	if strings.HasPrefix(trimmed, "{") {
 		var f wsClientFrame
 		if json.Unmarshal([]byte(trimmed), &f) == nil {
 			ft := strings.ToLower(strings.TrimSpace(f.Type))
 			if ft == "ping" {
-				return "", "bash", "ping"
+				return "", "bash", "ping", 0, ""
 			}
 			c := strings.TrimSpace(f.Command)
 			if c == "" {
@@ -1226,15 +1294,37 @@ func parseWSInput(raw []byte) (cmd, lang, frameType string) {
 			if l == "" {
 				l = "bash"
 			}
-			return c, l, ft
+			tSec := 0
+			if len(f.TimeoutSeconds) > 0 {
+				rawT := strings.TrimSpace(string(f.TimeoutSeconds))
+				if rawT != "" && rawT != "null" {
+					parsed, ok := parseStrictPositiveIntJSON(rawT)
+					if !ok || parsed < 1 || parsed > MaxExecTimeoutSec {
+						return c, l, ft, 0, "执行时限 timeout_seconds 须为 1 至 600 的整数"
+					}
+					tSec = parsed
+				}
+			}
+			return c, l, ft, tSec, ""
 		}
 		// 明显以 JSON 对象键形式开头但语法损坏的控制帧（如被截断的 resize/ping），绝不降级当作 bash 命令执行。
 		rest := strings.TrimLeft(trimmed[1:], " \t\r\n")
 		if strings.HasPrefix(rest, "\"") {
-			return "", "bash", "invalid_json"
+			return "", "bash", "invalid_json", 0, ""
 		}
 	}
-	return trimmed, "bash", "exec"
+	return trimmed, "bash", "exec", 0, ""
+}
+
+func parseStrictPositiveIntJSON(raw string) (int, bool) {
+	if raw == "" || strings.ContainsAny(raw, `".eE+-`) {
+		return 0, false
+	}
+	var v int
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func writeWSError(w http.ResponseWriter, statusCode int, message string) {
@@ -1272,8 +1362,9 @@ func sanitizeTerminalExecError(nodeID string, err error) string {
 }
 
 type terminalRegistration struct {
-	once    sync.Once
-	revoked chan struct{}
+	once        sync.Once
+	revoked     chan struct{}
+	sessionHash string
 }
 
 func (s *Service) acquireTerminalSlot(sessionHash, nodeID string) (*terminalRegistration, bool, string) {
@@ -1309,7 +1400,7 @@ func (s *Service) acquireTerminalSlot(sessionHash, nodeID string) (*terminalRegi
 	if nodeID != "" && s.termByNode[nodeID] >= maxNode {
 		return nil, false, fmt.Sprintf("目标节点的交互终端并发连接已达上限（%d 条），请关闭同节点多余终端后重试", maxNode)
 	}
-	reg := &terminalRegistration{revoked: make(chan struct{})}
+	reg := &terminalRegistration{revoked: make(chan struct{}), sessionHash: sessionHash}
 	s.termRegs[reg] = terminalRegMeta{sessionHash: sessionHash, nodeID: nodeID}
 	if sessionHash != "" {
 		s.termBySession[sessionHash]++
@@ -1332,7 +1423,7 @@ func (s *Service) registerTerminalUnbounded(sessionHash, nodeID string) *termina
 	if s.termByNode == nil {
 		s.termByNode = make(map[string]int)
 	}
-	reg := &terminalRegistration{revoked: make(chan struct{})}
+	reg := &terminalRegistration{revoked: make(chan struct{}), sessionHash: sessionHash}
 	s.termRegs[reg] = terminalRegMeta{sessionHash: sessionHash, nodeID: nodeID}
 	if sessionHash != "" {
 		s.termBySession[sessionHash]++
@@ -1417,5 +1508,5 @@ func (svc *Service) serveAcquiredTerminal(ctx context.Context, conn *websocket.C
 		closeWSWithTimeout(conn, code, message, terminalCloseTimeout, nil)
 		return
 	}
-	serveTerminalSession(ctx, conn, svc, node, verifySession, reg.revoked)
+	serveTerminalSession(ctx, conn, svc, node, reg.sessionHash, verifySession, reg.revoked)
 }

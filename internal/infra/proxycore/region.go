@@ -81,7 +81,7 @@ func init() {
 				"santa clara", "honolulu", "salt lake", "denver", "boston", "houston",
 			},
 			[]string{"usa", "us", "lax", "sjc", "sea", "nyc", "ord", "dfw", "cmh", "iad", "slc", "pdx"},
-			nil,
+			[]string{"LA"},
 		},
 		{
 			"JP", "日本", "🇯🇵", true,
@@ -237,7 +237,7 @@ func init() {
 		{
 			"HK", "香港", "🇭🇰", false,
 			[]string{"中国香港", "中國香港", "香港", "港线", "港铁", "hong kong", "hongkong"},
-			[]string{"hkg", "hk"},
+			[]string{"hkg", "hk", "hkt", "hkbn", "hgc"},
 			nil,
 		},
 		{

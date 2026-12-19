@@ -274,10 +274,9 @@ func TestS58StaggerLongAsyncAllocationNoDeadlockAndAdaptiveEMA(t *testing.T) {
 	// 2. 端到端 synctest 验证：1 号卡在 55 秒异步开机，2/3/4 号在 55 秒内顺畅发车且第 4 号成功拿卡并立即取消 1 号。
 	synctest.Test(t, func(t *testing.T) {
 		var (
-			mu          sync.Mutex
-			startedAt   = make(map[string]time.Time)
-			acc1Blocked = make(chan struct{}, 1)
-			acc1Done    = make(chan error, 1)
+			mu        sync.Mutex
+			startedAt = make(map[string]time.Time)
+			acc1Done  = make(chan error, 1)
 		)
 
 		a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
@@ -296,10 +295,6 @@ func TestS58StaggerLongAsyncAllocationNoDeadlockAndAdaptiveEMA(t *testing.T) {
 
 			switch r.AccountID {
 			case "acc-s1":
-				select {
-				case acc1Blocked <- struct{}{}:
-				default:
-				}
 				timer := time.NewTimer(55 * time.Second)
 				defer timer.Stop()
 				select {

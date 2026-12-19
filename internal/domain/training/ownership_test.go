@@ -57,6 +57,7 @@ func TestLaunchHeartbeatAndLocalRecovery(t *testing.T) {
 	node := newV27NodeStub()
 	svc, _, store, _ := setupV27TrainingFixture(t, node)
 	seedClaim(t, svc, StatusReview, "")
+	uploadRes := make(chan error, 1)
 	node.onUpload = func(ctx context.Context, _ string) error {
 		svc.RecoverStaleJobs(ctx)
 		svc.mu.Lock()
@@ -66,21 +67,34 @@ func TestLaunchHeartbeatAndLocalRecovery(t *testing.T) {
 			t.Error("清单尚未上传，巡检已经拉起训练监控")
 		}
 		if _, err := store.SQL.Exec("UPDATE training_jobs SET owner_heartbeat_at='' WHERE id=?", testClaimID); err != nil {
+			uploadRes <- err
 			return err
 		}
 		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 			var beat string
 			if err := store.Reader().QueryRow("SELECT owner_heartbeat_at FROM training_jobs WHERE id=?", testClaimID).Scan(&beat); err != nil {
+				uploadRes <- err
 				return err
 			}
 			if beat != "" {
+				uploadRes <- nil
 				return nil
 			}
 		}
-		return errors.New("清单上传期间没有续租")
+		err := errors.New("清单上传期间没有续租")
+		uploadRes <- err
+		return err
 	}
 	if _, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true}); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case err := <-uploadRes:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("异步启动未进入清单上传与心跳续租流程")
 	}
 }
 

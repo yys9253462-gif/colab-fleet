@@ -133,6 +133,36 @@ function Read-SourceArchiveEntryBytes {
     }
 }
 
+function Assert-Python311 {
+    Assert-CommandExists -CommandName "python" -Hint "公开发行需 Python 3.11+ 生成第三方许可及源码归档"
+    if ($DryRun) { return }
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 0
+        & python -I -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw "公开发行需要 Python 3.11 或更高版本（依赖 hashlib.file_digest 等标准库接口）。"
+        }
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+}
+
+function Write-FileAtomicBytes {
+    param([string]$TargetPath, [byte[]]$Bytes)
+    $dir = Split-Path -Parent $TargetPath
+    $tmpPath = Join-Path $dir (".atomic-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        [System.IO.File]::WriteAllBytes($tmpPath, $Bytes)
+        Move-Item -LiteralPath $tmpPath -Destination $TargetPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Assert-PureLfNoBom {
     param([byte[]]$Bytes, [string]$FileName)
     if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
@@ -255,6 +285,21 @@ function Write-WindowsPackage {
 if ($PublicRelease -and $SkipWeb) {
     throw "公开发行（-PublicRelease）禁止使用 -SkipWeb，避免将本地过期的 web/dist 编入正式发行包。"
 }
+if ($PublicRelease -and $SkipOpenAPI) {
+    throw "公开发行（-PublicRelease）禁止使用 -SkipOpenAPI，避免将过期的 OpenAPI 契约与前端类型编入正式发行包。"
+}
+$repoRootNorm = $RepoRoot.TrimEnd('\', '/')
+if ($DistPath.Equals($repoRootNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "输出目录（-OutputDir）禁止指向仓库根目录，请指定独立目录（如 dist 或仓库外路径）。"
+}
+$repoPrefix = $repoRootNorm + '\'
+if ($DistPath.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $relOut = $DistPath.Substring($repoPrefix.Length)
+    $topDir = ($relOut -split '[\\/]')[0].ToLowerInvariant()
+    if ($topDir -in @("cmd", "internal", "web", "deploy", "scripts", "docs", ".git")) {
+        throw "输出目录（-OutputDir）禁止落入源码树目录「$topDir」内，请改用独立目录（如 dist 或仓库外路径）。"
+    }
+}
 if (-not $DryRun -and (Test-Path -LiteralPath (Join-Path $DistPath "colab-nexus-v2-windows-wsl2-amd64.exe"))) {
     throw "输出目录还保留旧版独立云卡安装器，请用 -OutputDir 指定新的发行目录。"
 }
@@ -294,7 +339,7 @@ if ($PublicRelease -and -not $DryRun) {
 Assert-CommandExists -CommandName "go" -Hint "需要 Go 1.26+"
 if (-not $SkipOpenAPI -or -not $SkipWeb) {
     Assert-CommandExists -CommandName "pnpm" -Hint "需要 pnpm 10/11 与 Node 22+"
-    if (-not (Test-Path -LiteralPath (Join-Path $WebDir "node_modules"))) {
+    if ($PublicRelease -or -not (Test-Path -LiteralPath (Join-Path $WebDir "node_modules"))) {
         Invoke-Checked -WorkDir $WebDir -FilePath "pnpm" -Arguments @("install", "--frozen-lockfile", "--ignore-scripts", "--prefer-offline")
     }
 }
@@ -319,6 +364,9 @@ if (-not $SkipWeb) {
     Write-Stage "步骤 2/4：执行 Vue 3 强类型检查与生产资源打包"
     Invoke-Checked -WorkDir $WebDir -FilePath "pnpm" -Arguments @("run", "typecheck")
     Invoke-Checked -WorkDir $WebDir -FilePath "pnpm" -Arguments @("run", "build")
+    if ($PublicRelease -and -not $DryRun -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
+        Assert-CleanGitWorkTree -FailureMessage '步骤 2 前端构建后工作树产生意外变更，请先核对并保持工作树干净后再执行公开发行构建。'
+    }
 } else {
     Write-Stage "步骤 2/4：已按参数跳过前端构建（沿用现有 web/dist）"
 }
@@ -334,9 +382,9 @@ $projectSource = "colab-fleet-source.zip"
 $sourceZipPath = Join-Path $DistPath $projectSource
 $sourceZipPrefix = "colab-fleet-" + $ResolvedVersion.TrimStart('v') + "/"
 if ($PublicRelease) {
-    Assert-CommandExists -CommandName "python" -Hint "公开发行需生成第三方许可及对应源码归档"
+    Assert-Python311
     Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @(
-        "-B", "-X", "utf8", "scripts/export-public-source.py", $sourceZipPath,
+        "-I", "-B", "-X", "utf8", "scripts/export-public-source.py", $sourceZipPath,
         "--ref", $sourceRef, "--release-zip", $ResolvedVersion
     ) -ExtraEnv @{
         "PYTHONUTF8"       = "1"
@@ -378,10 +426,22 @@ Write-Stage "步骤 4/4：打包 Windows 统一图形启动器并计算发布产
 if ($PublicRelease) {
     $builtFiles.Add($projectSource)
     Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @(
-        "-B", "-X", "utf8", "scripts/package-third-party.py", $DistPath
+        "-I", "-B", "-X", "utf8", "scripts/package-third-party.py", $DistPath
     ) -ExtraEnv @{
         "PYTHONUTF8"       = "1"
         "PYTHONIOENCODING" = "utf-8"
+    }
+    if (-not $DryRun) {
+        foreach ($entrySh in @("install.sh", "i", "scripts/start.sh", "deploy/windows/install-wsl2-guest.sh")) {
+            $shBytes = Read-SourceArchiveEntryBytes -ZipPath $sourceZipPath -EntryPath ($sourceZipPrefix + $entrySh)
+            Assert-PureLfNoBom -Bytes $shBytes -FileName $entrySh
+        }
+        foreach ($entryPs in @("deploy/windows/install-wsl2.ps1", "deploy/windows/wsl2-window.ps1", "scripts/build-release.ps1", "scripts/start.ps1")) {
+            $psBytes = Read-SourceArchiveEntryBytes -ZipPath $sourceZipPath -EntryPath ($sourceZipPrefix + $entryPs)
+            if ($psBytes.Length -lt 3 -or $psBytes[0] -ne 0xEF -or $psBytes[1] -ne 0xBB -or $psBytes[2] -ne 0xBF) {
+                throw "PowerShell 脚本缺少 UTF-8 BOM：$entryPs"
+            }
+        }
     }
     foreach ($name in @("LICENSE", "install.sh")) {
         if (-not $DryRun) {
@@ -389,7 +449,7 @@ if ($PublicRelease) {
             if ($name -eq "install.sh") {
                 Assert-PureLfNoBom -Bytes $entryBytes -FileName $name
             }
-            [System.IO.File]::WriteAllBytes((Join-Path $DistPath $name), $entryBytes)
+            Write-FileAtomicBytes -TargetPath (Join-Path $DistPath $name) -Bytes $entryBytes
         }
         $builtFiles.Add($name)
     }

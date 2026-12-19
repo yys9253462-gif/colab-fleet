@@ -27,7 +27,7 @@ const (
 	missingWPFExitCode        = 41
 	nativeExitCode            = 42
 	desktopUpdatingLockMarker = "updating-0000-0000-0000-000000000000"
-	runtimeStaleGrace         = 10 * time.Second
+	runtimeStaleGrace         = 60 * time.Second
 )
 
 func showDialog(message string, flags uint32) (int32, error) {
@@ -134,6 +134,28 @@ func cleanupStaleRuntimeDirs(runtimeBase string) {
 	}
 }
 
+// createExclusiveRuntimeLock 使用 Win32 CreateFile 零共享模式（dwShareMode=0）原子创建并独占锁定 runtime.lock，
+// 消除 OpenFile 与 LockFileEx 之间的无锁间隙，防止并发实例启动清理误删正在初始化的运行目录。
+func createExclusiveRuntimeLock(lockPath string) (*os.File, error) {
+	p, err := windows.UTF16PtrFromString(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0, // 零共享：创建句柄瞬间即阻止其他进程打开该锁文件
+		nil,
+		windows.CREATE_NEW,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(handle), lockPath), nil
+}
+
 func prepareRuntimeDir(local, prefix string) (string, func(), error) {
 	runtimeBase := filepath.Join(local, "ColabNexus", "runtime")
 	if err := os.MkdirAll(runtimeBase, 0700); err != nil {
@@ -144,10 +166,10 @@ func prepareRuntimeDir(local, prefix string) (string, func(), error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("创建安装临时目录失败：%w", err)
 	}
-	lockFile, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lockFile, err := createExclusiveRuntimeLock(filepath.Join(dir, "runtime.lock"))
 	if err != nil {
 		_ = os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("创建运行时临时锁文件失败：%w", err)
+		return "", nil, fmt.Errorf("创建并独占锁定运行时临时锁文件失败：%w", err)
 	}
 	if err := windows.LockFileEx(
 		windows.Handle(lockFile.Fd()),

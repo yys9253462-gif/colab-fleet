@@ -122,7 +122,8 @@ func TestStreamLongThinkingOutlivesTotalTimeoutAndIdleTimeoutCutsHang(t *testing
 		t.Fatalf("Anthropic 长思考流不应被总时长误杀: code=%d body=%s", recAnth.Code, recAnth.Body.String())
 	}
 
-	// 反向：真正僵死上游在 ~150ms 空闲超时后立即中止并记录 504，不误熔断节点且不拖满 500ms
+	// 反向：真正僵死上游在 ~150ms 空闲超时后立即中止并记录 504，不拖满 500ms；
+	// 默认熔断阈值为 3，单次 504 计入失败计数但不立即熔断，达阈值（第 3 次）后必须正确打开熔断防止坏节点成为流式黑洞。
 	t0 := time.Now()
 	reqHang := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"org/HangModel-7B","stream":true,"messages":[{"role":"user","content":"hang"}]}`))
 	reqHang.Header.Set("Authorization", "Bearer "+keyRes.RawKey)
@@ -130,18 +131,35 @@ func TestStreamLongThinkingOutlivesTotalTimeoutAndIdleTimeoutCutsHang(t *testing
 	r.ServeHTTP(recHang, reqHang)
 	elapsed := time.Since(t0)
 	if elapsed > 400*time.Millisecond {
-		t.Fatalf("逐帧空闲看门狗未在 150ms 及时熔断僵死流，实际耗时 %v", elapsed)
+		t.Fatalf("逐帧空闲看门狗未在 150ms 及时中止僵死流，实际耗时 %v", elapsed)
 	}
 	if !strings.Contains(recHang.Body.String(), "stream_idle_timeout") {
 		t.Fatalf("僵死流应写出 stream_idle_timeout 错误帧，实际 %s", recHang.Body.String())
 	}
 	if svc.IsCircuitOpen("n-hang") {
-		t.Fatal("已发响应头的流式单帧超时不应误熔断健康节点")
+		t.Fatal("默认熔断阈值 3 下，首次流中空闲超时不应提前误熔断")
 	}
 	var lastStatus int
 	_ = store.SQL.QueryRow(`SELECT status_code FROM gateway_requests WHERE model = 'org/HangModel-7B' ORDER BY rowid DESC LIMIT 1`).Scan(&lastStatus)
 	if lastStatus != http.StatusGatewayTimeout {
 		t.Fatalf("僵死流空闲超时应记录 504，实际 %d", lastStatus)
+	}
+
+	// 第 2 次通过 Anthropic 流式路径验证同样及时中止、写出 stream_idle_timeout 错误码并记录 504；
+	// 第 3 次达到阈值后必须真实触发熔断。
+	reqHangAnth := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"org/HangModel-7B","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hang"}]}`))
+	reqHangAnth.Header.Set("x-api-key", keyRes.RawKey)
+	recHangAnth := httptest.NewRecorder()
+	r.ServeHTTP(recHangAnth, reqHangAnth)
+	if !strings.Contains(recHangAnth.Body.String(), `"code":"stream_idle_timeout"`) {
+		t.Fatalf("Anthropic 僵死流应写出 stream_idle_timeout 错误码，实际 %s", recHangAnth.Body.String())
+	}
+	reqHang3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"org/HangModel-7B","stream":true,"messages":[{"role":"user","content":"hang"}]}`))
+	reqHang3.Header.Set("Authorization", "Bearer "+keyRes.RawKey)
+	recHang3 := httptest.NewRecorder()
+	r.ServeHTTP(recHang3, reqHang3)
+	if !svc.IsCircuitOpen("n-hang") {
+		t.Fatal("连续 3 次流中 504 空闲超时达阈值后必须触发节点熔断")
 	}
 }
 

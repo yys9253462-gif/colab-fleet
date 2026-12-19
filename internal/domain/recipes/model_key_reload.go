@@ -95,6 +95,9 @@ func (s *Service) planReloadKeyWithLock(ctx context.Context, q keyReader, dep Re
 		return plan, err
 	}
 	if previous.id != "" && previous.id == oldID {
+		if model != dep.ModelName && strings.EqualFold(strings.TrimSpace(model), strings.TrimSpace(dep.ModelName)) {
+			return plan, fmt.Errorf("%w: 新模型标识与当前固定密钥绑定的模型「%s」仅大小写不同，请保持大小写一致或先关闭固定密钥后再切换", ErrBadRequest, dep.ModelName)
+		}
 		plan, err = s.planFixedReloadKey(previous, dep.ModelName, dep.TuningProtocol, allowFallback)
 		plan.issueIndependent = plan.issueIndependent || model != dep.ModelName
 		return plan, err

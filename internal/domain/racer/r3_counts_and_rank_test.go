@@ -36,7 +36,7 @@ func TestR3ListTasksFullSummaryCountsNotTruncatedByLimitAndRankAllocation(t *tes
 				id, name, status, account_ids_json, gpu_priority_json, min_vram_gb,
 				max_attempts, interval_seconds, cli_backoff_mode, region_codes_json,
 				region_probe_concurrency, include_direct_region, logs_json, mode, created_at
-			) VALUES (?, ?, ?, '[]', '["G4-Blackwell-96GB"]', 0, 5, 1, 'auto', '[]', 2, 1, '[]', ?, ?)`,
+			) VALUES (?, ?, ?, '[]', '["G4-Blackwell-96GB"]', 0, 5, 1, 'fast', '[]', 2, 1, '[]', ?, ?)`,
 			fmt.Sprintf("race-r3-%02d", i), fmt.Sprintf("压测抢卡-%02d", i), status, activeMode, ts)
 		if err != nil {
 			t.Fatalf("写入第 %d 条测试抢卡任务失败: %v", i, err)

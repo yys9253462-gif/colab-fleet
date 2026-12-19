@@ -95,26 +95,46 @@ func truncateCLIDiag(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-// CLI 的短命代理桥随子进程退出同步回收；即使启动失败也不依赖调用方取消。
+// CLI 的短命代理桥与跨平台进程树句柄随子进程退出同步回收；即使启动失败也不依赖调用方取消。
 type cliCommand struct {
 	*exec.Cmd
-	finish   func()
-	viaProxy bool
-	bridge   *cliProxyBridge
+	finish      func()
+	cleanupTree func()
+	viaProxy    bool
+	bridge      *cliProxyBridge
 }
 
 func (c *cliCommand) closeBridge() {
+	if c.cleanupTree != nil {
+		c.cleanupTree()
+	}
 	if c.finish != nil {
 		c.finish()
 	}
 }
-func (c *cliCommand) Run() error { defer c.closeBridge(); return c.Cmd.Run() }
+func (c *cliCommand) killTree() error {
+	if c == nil {
+		return nil
+	}
+	if c.Cmd != nil && c.Cmd.Cancel != nil {
+		return c.Cmd.Cancel()
+	}
+	return killCLIProcessTree(c.Cmd)
+}
+func (c *cliCommand) Run() error {
+	if err := c.Start(); err != nil {
+		return err
+	}
+	return c.Wait()
+}
 func (c *cliCommand) Start() error {
-	err := c.Cmd.Start()
+	cleanup, err := startCLICmd(c.Cmd)
 	if err != nil {
 		c.closeBridge()
+		return err
 	}
-	return err
+	c.cleanupTree = cleanup
+	return nil
 }
 func (c *cliCommand) Wait() error { defer c.closeBridge(); return c.Cmd.Wait() }
 
@@ -151,16 +171,23 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 		}
 	}
 	hasExplicitProxy := false
+	hasBypassAllProxy := false
 	for _, kv := range extraEnv {
-		upper := strings.ToUpper(kv)
-		if strings.HasPrefix(upper, "HTTPS_PROXY=") || strings.HasPrefix(upper, "HTTP_PROXY=") || strings.HasPrefix(upper, "ALL_PROXY=") {
-			if _, val, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(val) != "" {
-				hasExplicitProxy = true
-				break
-			}
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		upperKey := strings.ToUpper(strings.TrimSpace(key))
+		cleanVal := strings.TrimSpace(val)
+		if (upperKey == "HTTPS_PROXY" || upperKey == "HTTP_PROXY" || upperKey == "ALL_PROXY") && cleanVal != "" {
+			hasExplicitProxy = true
+			break
+		}
+		if upperKey == "NO_PROXY" && cleanVal == "*" {
+			hasBypassAllProxy = true
 		}
 	}
-	if p.directOnly {
+	if p.directOnly || (hasBypassAllProxy && !hasExplicitProxy) {
 		cmd.Env = append(cmd.Env, "NO_PROXY=*", "no_proxy=*")
 	} else if hasExplicitProxy {
 		cmd.viaProxy = true

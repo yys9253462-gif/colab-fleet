@@ -879,6 +879,19 @@ const jobCols = `j.id, j.kind, j.model, j.language, j.name, j.node_id, COALESCE(
 	j.save_server, j.save_drive, j.drive_dataset, j.progress_step, j.progress_total, j.loss, j.error, j.voice_id, j.drive_path,
 	j.lora_bytes, j.started_at, j.finished_at, j.created_at, j.updated_at, j.sample_available,j.owner_id,j.owner_token`
 
+// countJSONArrayElements 轻量统计 JSON 数组顶层元素个数，避免列表接口反序列化大量 Segment 结构体。
+func countJSONArrayElements(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return 0
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawItems); err != nil {
+		return 0
+	}
+	return len(rawItems)
+}
+
 func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool) (Job, error) {
 	var j Job
 	var segs string
@@ -890,11 +903,13 @@ func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool
 		return j, err
 	}
 	j.SaveServer, j.SaveDrive, j.DriveDataset = ss == 1, sd == 1, dd == 1
-	var list []Segment
-	_ = json.Unmarshal([]byte(segs), &list)
-	j.SegmentCount = len(list)
 	if withSegments {
+		var list []Segment
+		_ = json.Unmarshal([]byte(segs), &list)
+		j.SegmentCount = len(list)
 		j.Segments = list
+	} else {
+		j.SegmentCount = countJSONArrayElements(segs)
 	}
 	j.HasSample = j.Status == StatusDone && s.hasSavedSample(j)
 	return j, nil
@@ -1046,7 +1061,7 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 		return err
 	}
 	if j.Status == StatusSaving {
-		return fmt.Errorf("%w: 训练结果正在归档，节点在显卡池确认停机后可以停止", ErrConflict)
+		return s.cancelOnlineSaving(ctx, j)
 	}
 	if j.StartedAt == "" {
 		// 只有启动流程仍在进行时才拒绝；启动回执丢失后已转交巡检的任务允许下发幂等的远端取消。
@@ -1210,6 +1225,64 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 		return fmt.Errorf("记录取消录音整理状态失败：%w", err)
 	}
 	return nil
+}
+
+// cancelOnlineSaving 在节点在线且尚未完成本地登记/云盘回执的前提下，通过 export 阶段令牌安全中止挂起的导出并释放节点占用。
+func (s *Service) cancelOnlineSaving(ctx context.Context, j Job) error {
+	if s.hasCompletedArchive(ctx, j) {
+		return fmt.Errorf("%w: 训练结果已完成归档，正在完成最终记录，无需停止，请稍后刷新查看", ErrConflict)
+	}
+	exportToken := strings.TrimPrefix(strings.TrimPrefix(j.lease.token, pendingExportFailPrefix), pendingExportResumePrefix)
+	if exportToken == "" || exportToken == "released" {
+		return fmt.Errorf("%w: 训练结果正在归档，缺少原导出阶段标识，节点在显卡池确认停机后可以停止", ErrConflict)
+	}
+	stopCtx, cancelStop := context.WithTimeout(ctx, 20*time.Second)
+	if s.shouldCleanupRemoteVoiceCache(ctx, j.ID, j.VoiceID, j.SaveServer) {
+		stopCtx = withCleanupVoiceCache(stopCtx, j.VoiceID)
+	}
+	err := s.confirmStageStop(stopCtx, j.NodeID, "export", j.ID, specOf(j.Model), exportToken)
+	cancelStop()
+	if err != nil {
+		return err
+	}
+	dbCtx, cancelDB := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelDB()
+	var changed int64
+	err = db.RunWithRetry(dbCtx, 3, func() error {
+		now, clockErr := s.sharedNow(dbCtx)
+		if clockErr != nil {
+			return clockErr
+		}
+		nowISO := now.Format(time.RFC3339Nano)
+		res, execErr := s.store.SQL.ExecContext(dbCtx, `UPDATE training_jobs
+ SET status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = '',
+     voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END, updated_at = ?
+ WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ? AND node_id = ?
+   AND finished_at = ''
+   AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
+   AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
+			StatusCancelled, nowISO, nowISO, j.ID, StatusSaving, j.lease.owner, j.lease.token, j.NodeID)
+		if execErr != nil {
+			return execErr
+		}
+		changed, execErr = res.RowsAffected()
+		return execErr
+	})
+	if err != nil {
+		return fmt.Errorf("显卡已确认停止导出，记录停止状态失败：%w", err)
+	}
+	if changed == 1 {
+		s.interruptWatch(j.ID)
+		return nil
+	}
+	latest, readErr := s.Get(dbCtx, j.ID)
+	if readErr != nil {
+		return readErr
+	}
+	if latest.Status == StatusCancelled {
+		return nil
+	}
+	return fmt.Errorf("%w: 训练结果归档状态已变化，请刷新查看", ErrConflict)
 }
 
 func (s *Service) recordStopped(ctx context.Context, id string) error {

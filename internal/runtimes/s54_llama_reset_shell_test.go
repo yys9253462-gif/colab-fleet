@@ -12,11 +12,16 @@ import (
 
 func extractLlamaRunnerBody(t *testing.T, script string) string {
 	t.Helper()
-	const startMarker = "cat <<'__NEXUS_GGUF_RUNNER__' > \"$RUNNER_SCRIPT\"\n"
-	_, rest, ok := strings.Cut(script, startMarker)
-	if !ok {
+	const tag = "cat <<'__NEXUS_GGUF_RUNNER__'"
+	idx := strings.Index(script, tag)
+	if idx < 0 {
 		t.Fatal("未找到 llama 内层运行脚本起始标记")
 	}
+	nl := strings.IndexByte(script[idx:], '\n')
+	if nl < 0 {
+		t.Fatal("llama 内层运行脚本起始行缺少换行")
+	}
+	rest := script[idx+nl+1:]
 	body, _, ok := strings.Cut(rest, "\n__NEXUS_GGUF_RUNNER__\n")
 	if !ok {
 		t.Fatal("未找到 llama 内层运行脚本结束标记")
@@ -98,6 +103,7 @@ python3() {
     -c)
       case "$2" in
         *"import llama_cpp"*) return 1 ;;
+        *"fcntl.flock"*) echo "OK"; cat >/dev/null; return 0 ;;
         *) return 0 ;;
       esac ;;
     -m)
@@ -169,6 +175,7 @@ CALL_LOG="` + toPOSIXPathForBash(callLog) + `"
 python3() {
   case "$1" in
     -) cat >/dev/null; printf '%s\n' "` + toPOSIXPathForBash(ggufFile) + `" > "$NEXUS_GGUF_PATH_FILE"; return 0 ;;
+    -c) case "$2" in *"fcntl.flock"*) echo "OK"; cat >/dev/null; return 0 ;; esac; return 0 ;;
     -m) printf 'PY_MOD:%s\n' "$*" >> "$CALL_LOG"; return 0 ;;
   esac
   return 0
@@ -469,6 +476,7 @@ python3() {
     -c)
       case "$2" in
         *"import llama_cpp"*) return 1 ;;
+        *"fcntl.flock"*) echo "OK"; cat >/dev/null; return 0 ;;
         *) return 0 ;;
       esac ;;
     -m)

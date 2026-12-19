@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,7 +22,7 @@ func runS54ColabNetFixture(dir, mode string, args []string) (int, bool) {
 	switch {
 	case strings.HasPrefix(mode, "s53-p2-19-") && verb == "drivemount":
 		if os.Getenv(s54DrivePipeChildEnv) == "1" {
-			_ = os.WriteFile(filepath.Join(dir, "s54-drive-child-ready"), []byte("1"), 0600)
+			_ = os.WriteFile(filepath.Join(dir, "s54-drive-child-ready"), []byte(strconv.Itoa(os.Getpid())), 0600)
 			waitLoginFixtureFile(dir, "s54-release-drive-child", 12*time.Second)
 			_ = os.Stdout.Close()
 			_ = os.Stderr.Close()

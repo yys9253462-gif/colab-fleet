@@ -45,10 +45,12 @@ type (
 )
 
 const (
-	// maxDirectSSHDialAddrs 限制自有 SSH 域名单次握手最多尝试的解析地址数（IPv4 优先），防多 IP 域名切碎预算。
+	// maxDirectSSHDialAddrs 限制自有 SSH 域名单次握手最多尝试的解析地址数（IPv4 优先并保留 IPv6 席位），防多 IP 域名切碎预算。
 	maxDirectSSHDialAddrs = 5
 	// minDirectSSHAttemptBudget 为自有 SSH 多地址回退时单次 TCP 拨号的保底超时下限。
 	minDirectSSHAttemptBudget = 1500 * time.Millisecond
+	// maxDirectSSHAttemptBudget 为自有 SSH 多地址回退时单次 TCP 拨号的上限，防首黑洞地址吞尽总预算。
+	maxDirectSSHAttemptBudget = 5 * time.Second
 )
 
 // WithSSHHostKeyType 将当前 SSH 握手协商得到的服务端公钥算法类型写入上下文，供上层指纹校验器持久化。
@@ -230,9 +232,11 @@ func (m *TunnelManager) ProbeSSHReachable(ctx context.Context, opts SSHDirectOpt
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = 3 * time.Second
 	}
+	m.mu.Lock()
 	opts.verifyHost = m.VerifyHost
 	opts.preferredKeyAlgo = m.PreferredHostKeyAlgorithm
-	tun, err := openDirectSSHTunnel(probeCtx, opts, "probe")
+	m.mu.Unlock()
+	tun, err := openDirectSSHTunnelWithWatchers(probeCtx, opts, "probe", false)
 	if err != nil {
 		return err
 	}
@@ -333,10 +337,20 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 	authKind := strings.ToLower(strings.TrimSpace(opts.AuthType))
 	if authKind == "" {
 		authKind = "password"
+	} else if authKind == "private_key" {
+		authKind = "key"
 	}
-	credDigest := sha256.Sum256([]byte(strings.TrimSpace(opts.Credential)))
-	key := fmt.Sprintf("ssh:%s@%s:%d|%s|%x",
-		strings.TrimSpace(opts.User), strings.TrimSpace(opts.Host), port, authKind, credDigest[:8])
+	credRaw := opts.Credential
+	if authKind == "key" {
+		credRaw = strings.TrimSpace(credRaw)
+	}
+	credDigest := sha256.Sum256([]byte(credRaw))
+	normTarget, normErr := NormalizeSSHHostTarget(opts.Host, port)
+	if normErr != nil {
+		normTarget = fmt.Sprintf("%s:%d", strings.TrimSpace(opts.Host), port)
+	}
+	key := fmt.Sprintf("ssh:%s@%s|%s|%x|%s",
+		strings.TrimSpace(opts.User), normTarget, authKind, credDigest[:8], strings.Join(opts.HostKeyAlgorithms, ","))
 
 	m.mu.Lock()
 	if m.closed {
@@ -344,6 +358,8 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 		return nil, net.ErrClosed
 	}
 	existing := m.tunnels[opts.NodeID]
+	verifyHost := m.VerifyHost
+	preferredKeyAlgo := m.PreferredHostKeyAlgorithm
 	m.mu.Unlock()
 
 	if existing != nil {
@@ -358,9 +374,9 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 		existing.close()
 	}
 
-	opts.verifyHost = m.VerifyHost
-	opts.preferredKeyAlgo = m.PreferredHostKeyAlgorithm
-	tun, err := openDirectSSHTunnel(ctx, opts, key)
+	opts.verifyHost = verifyHost
+	opts.preferredKeyAlgo = preferredKeyAlgo
+	tun, err := openDirectSSHTunnelWithWatchers(ctx, opts, key, true)
 	if err != nil {
 		return nil, err
 	}
@@ -376,6 +392,10 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 }
 
 func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey string) (*nodeTunnel, error) {
+	return openDirectSSHTunnelWithWatchers(ctx, opts, targetKey, true)
+}
+
+func openDirectSSHTunnelWithWatchers(ctx context.Context, opts SSHDirectOptions, targetKey string, startWatchers bool) (*nodeTunnel, error) {
 	authMethod, err := buildDirectSSHAuthMethod(opts.AuthType, opts.Credential)
 	if err != nil {
 		return nil, err
@@ -489,7 +509,9 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 		forwards:  make(map[int]*forwardEntry),
 		lastUsed:  time.Now(),
 	}
-	startTunnelWatchers(tun, opts.KeepAliveInterval, opts.KeepAliveTimeout, opts.KeepAliveMaxFailures)
+	if startWatchers {
+		startTunnelWatchers(tun, opts.KeepAliveInterval, opts.KeepAliveTimeout, opts.KeepAliveMaxFailures)
+	}
 	return tun, nil
 }
 
@@ -511,12 +533,12 @@ func ValidateSSHPrivateKey(rawKey string) error {
 
 func buildDirectSSHAuthMethod(authType, credential string) (ssh.AuthMethod, error) {
 	kind := strings.ToLower(strings.TrimSpace(authType))
-	cred := strings.TrimSpace(credential)
-	if cred == "" {
+	if strings.TrimSpace(credential) == "" {
 		return nil, errors.New("自有 SSH 节点缺少认证凭据（口令或私钥）")
 	}
 	switch kind {
 	case "key", "private_key":
+		cred := strings.TrimSpace(credential)
 		signer, err := ssh.ParsePrivateKey([]byte(cred))
 		if err != nil {
 			var passMissing *ssh.PassphraseMissingError
@@ -527,7 +549,8 @@ func buildDirectSSHAuthMethod(authType, credential string) (ssh.AuthMethod, erro
 		}
 		return ssh.PublicKeys(signer), nil
 	case "password", "":
-		return ssh.Password(cred), nil
+		// 严格保留合法口令中的首尾空格，禁止 TrimSpace 破坏真实密码。
+		return ssh.Password(credential), nil
 	default:
 		return nil, fmt.Errorf("不支持的自有 SSH 认证方式：%s", kind)
 	}
@@ -549,8 +572,10 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
 		netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
-		netip.MustParsePrefix("::/96"), netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("::/96"), netip.MustParsePrefix("::ffff:0:0:0/96"), netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2002::/16"),
 		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fec0::/10"),
 		netip.MustParsePrefix("ff00::/8"),
 		netip.MustParsePrefix("fd00:ec2::254/128"),
 	}
@@ -566,6 +591,9 @@ func ValidateSSHUserStatic(user string) error {
 		if r < 0x20 || r == 0x7f {
 			return errors.New("SSH 用户名包含非法控制字符")
 		}
+	}
+	if strings.HasPrefix(clean, "-") {
+		return errors.New("SSH 用户名不能以连字符（-）开头")
 	}
 	if strings.ContainsAny(clean, sshUnsafeMetaChars+"/@:") {
 		return errors.New("SSH 用户名包含非法空白或命令注入字符")
@@ -646,7 +674,13 @@ func resolveAndAssertSSHHost(ctx context.Context, host string, allowLoopbackForT
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", clean)
 	if err != nil {
-		return nil, wrapTunnelContextErr(lookupCtx, "解析自有 SSH 主机域名超时或已取消", "解析自有 SSH 主机域名失败", err)
+		if ctx != nil && ctx.Err() != nil {
+			return nil, wrapTunnelContextErr(ctx, "解析自有 SSH 主机域名超时或已取消", "解析自有 SSH 主机域名失败", err)
+		}
+		if errors.Is(lookupCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("解析自有 SSH 主机域名超时（5 秒）：%w", context.DeadlineExceeded)
+		}
+		return nil, wrapTunnelContextErr(ctx, "解析自有 SSH 主机域名超时或已取消", "解析自有 SSH 主机域名失败", err)
 	}
 	if len(addrs) == 0 {
 		return nil, errors.New("自有 SSH 主机域名未解析到有效网络地址")
@@ -665,15 +699,11 @@ func resolveAndAssertSSHHost(ctx context.Context, host string, allowLoopbackForT
 			*dst = append(*dst, u.String())
 		}
 	}
-	ordered := append(v4, v6...)
-	if len(ordered) > maxDirectSSHDialAddrs {
-		ordered = ordered[:maxDirectSSHDialAddrs]
-	}
-	return ordered, nil
+	return mergeDualStackAddrs(v4, v6, maxDirectSSHDialAddrs), nil
 }
 
 // computeSSHAttemptBudget 为多 IP 自有 SSH 域名计算单次 TCP 拨号超时预算，
-// 在剩余预算充裕时保障首地址至少获得 1.5 秒（防止 3 秒探活超时遇 8~16 地址域名被切碎误杀）。
+// 在剩余预算充裕时保障首地址至少 1.5 秒、上限 5 秒（防止首黑洞地址吞尽全部时间或 3 秒探活被切碎）。
 func computeSSHAttemptBudget(remaining time.Duration, fallbacksLeft int) time.Duration {
 	if remaining <= 0 {
 		return 0
@@ -684,6 +714,9 @@ func computeSSHAttemptBudget(remaining time.Duration, fallbacksLeft int) time.Du
 	budget := remaining / 2
 	if remaining > minDirectSSHAttemptBudget && budget < minDirectSSHAttemptBudget {
 		budget = minDirectSSHAttemptBudget
+	}
+	if budget > maxDirectSSHAttemptBudget {
+		budget = maxDirectSSHAttemptBudget
 	}
 	if budget > remaining {
 		budget = remaining

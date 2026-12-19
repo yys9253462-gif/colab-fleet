@@ -1,4 +1,4 @@
-// 包 proxies 注册多国家节点订阅代理池全部 9 条强类型 OpenAPI 3.1 管理员治理路由。
+// 包 proxies 注册多国家节点订阅代理池全部 12 条强类型 OpenAPI 3.1 管理员治理路由。
 package proxies
 
 import (
@@ -119,7 +119,7 @@ type deleteNodeHTTPInput struct {
 	ID            string `path:"id" minLength:"1" maxLength:"64" doc:"代理节点唯一标识"`
 }
 
-// RegisterRoutes 向 Huma 注册多国家代理池 9 条管理员鉴权路由。
+// RegisterRoutes 向 Huma 注册多国家代理池 12 条管理员鉴权路由。
 func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	tags := []string{"多国家节点订阅代理池"}
 

@@ -58,6 +58,8 @@ export const QUANT_LABELS: Record<string, string> = {
   Q4_K_M: "Q4_K_M 均衡档（性价比最佳推荐）",
   Q4_K_S: "Q4_K_S 轻省四比特档（更省显存）",
   Q4_K_XL: "Q4_K_XL 动态高精度四比特档",
+  "UD-Q4_K_XL": "UD-Q4_K_XL 动态高精度四比特档",
+  Q5_K: "Q5_K 高质量五比特均衡档",
   Q5_K_M: "Q5_K_M 高质量五比特档",
   Q5_K_S: "Q5_K_S 轻省五比特档",
   Q6_K: "Q6_K 近无损六比特高保真档",
@@ -66,6 +68,9 @@ export const QUANT_LABELS: Record<string, string> = {
   Q3_K_XL: "Q3_K_XL 动态三比特高省显存档",
   Q3_K_M: "Q3_K_M 三比特极致压缩档",
   Q3_K_S: "Q3_K_S 三比特超低显存档",
+  IQ3_S: "IQ3_S 极限三比特压缩档",
+  IQ3_XXS: "IQ3_XXS 超极限三比特压缩档",
+  Q2_K_XL: "Q2_K_XL 动态二比特极限压缩档",
   IQ2_XXS: "IQ2_XXS 极限二比特实验档",
   Q2_K: "Q2_K 二比特实验压缩档"
 };

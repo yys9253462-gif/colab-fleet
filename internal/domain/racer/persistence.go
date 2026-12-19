@@ -78,10 +78,21 @@ func (s *Service) persistWinnerNode(
 		}
 		defer tx.Rollback()
 		mode := w.res.Mode
-		if mode == "" {
-			// 旧分配器不返回模式。胜卡属于已经登记的任务，面板可在等待分配期间切换。
-			if err := tx.QueryRowContext(ctx, "SELECT mode FROM racer_tasks WHERE id=?", taskID).Scan(&mode); err != nil {
+		var taskCreatedAt string
+		if mode == "" || w.allocatedAt.IsZero() {
+			// 旧分配器不返回模式或测试未显式填 allocatedAt 时，同步查任务模式与创建时间作为历史 72 小时停机留痕分界下界。
+			var dbMode string
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(mode,''), COALESCE(created_at,'') FROM racer_tasks WHERE id=?", taskID).Scan(&dbMode, &taskCreatedAt); err != nil {
 				return err
+			}
+			if mode == "" {
+				mode = dbMode
+			}
+		}
+		winnerSince := w.allocatedAt
+		if winnerSince.IsZero() {
+			if ts, ok := core.ParseUTCTimestamp(taskCreatedAt); ok {
+				winnerSince = ts
 			}
 		}
 		// 不限轮数任务的停止只禁止继续派发。已经获得的胜卡允许在收尾期原子入池；
@@ -120,43 +131,91 @@ func (s *Service) persistWinnerNode(
 			return tx.Commit()
 		}
 		// 任何分配路径在等待多余卡释放期间都可能已被账号同步纳管。空端点不具备查重依据。
-		if strings.TrimSpace(w.res.ColabEndpoint) != "" {
+		if trimmedEP := strings.TrimSpace(w.res.ColabEndpoint); trimmedEP != "" {
 			if s.store.Dialect == db.DialectPostgres {
 				var lockedID string
 				if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=? FOR UPDATE", w.account.id).Scan(&lockedID); err != nil {
 					return err
 				}
 			}
-			var existing, status string
-			find := `SELECT id,status FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode=? AND source_type='colab' ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END LIMIT 1`
+			find := `SELECT id, status, COALESCE(verified_stopped,0), COALESCE(stopped_at,'')
+				FROM pool_nodes
+				WHERE account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND mode=? AND source_type='colab'
+				ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END, COALESCE(stopped_at,'') DESC`
 			if s.store.Dialect == db.DialectPostgres {
 				find += " FOR UPDATE"
 			}
-			err := tx.QueryRowContext(ctx, find, w.account.id, w.res.ColabEndpoint, mode).Scan(&existing, &status)
-			if err == nil {
-				// 已由用户释放的端点不能因迟到的分配回执再生成节点。
-				if status == "stopped" {
-					return errWinnerStopped
+			rows, qErr := tx.QueryContext(ctx, find, w.account.id, trimmedEP, mode)
+			if qErr != nil {
+				return qErr
+			}
+			var activeExisting string
+			hasCurrentStopped := false
+			for rows.Next() {
+				var rowID, rowStatus, rowStoppedAt string
+				var rowVerified int
+				if scanErr := rows.Scan(&rowID, &rowStatus, &rowVerified, &rowStoppedAt); scanErr != nil {
+					rows.Close()
+					return scanErr
 				}
-				// 同步可能已按 A100 的目录默认规格登记，胜出入池必须采用本轮核对的实测档位。
+				if rowStatus != "stopped" {
+					if activeExisting == "" {
+						activeExisting = rowID
+					}
+					continue
+				}
+				// 严格区分 72 小时历史已确认停机留痕（stopped_at 早于本轮分配/任务创建时间）与本轮释放：
+				// 仅当存在未确认停机或停机时刻不早于本轮起点的记录时才拒绝重复登记。
+				if !isHistoricVerifiedStoppedRetention(rowVerified, rowStoppedAt, winnerSince) {
+					hasCurrentStopped = true
+				}
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				rows.Close()
+				return rowsErr
+			}
+			rows.Close()
+
+			if activeExisting == "" && hasCurrentStopped {
+				return errWinnerStopped
+			}
+			if activeExisting != "" {
+				// 同步可能已按 A100 的目录默认规格登记，胜出入池必须采用本轮核对的实测档位；
+				// 对游离扫描抢先纳管的非 A100 未知规格/零显存/零费率/默认磁盘行同样自动补齐。
 				var measuredLabel, measuredGB any
 				if strings.HasPrefix(w.res.GPUType, "A100-") && w.res.VerifiedVRAMGB > 0 {
 					measuredLabel, measuredGB = w.res.GPUType, w.res.VerifiedVRAMGB
 				}
+				fallbackGPU := strings.TrimSpace(w.res.GPUType)
+				fallbackVRAM := w.res.VerifiedVRAMGB
+				fallbackRate := 0.0
+				if !req.ZeroCUT4 && w.res.CUPerHour > 0 {
+					fallbackRate = w.res.CUPerHour
+				}
+				fallbackDisk := 0.0
+				if w.res.DiskTotalGB > 0 {
+					fallbackDisk = math.Max(100, w.res.DiskTotalGB)
+				}
 				// 合并已扫描节点时：
 				// 1. 仅当本次携带新令牌（encToken != ""）时才同步覆盖密文与过期时间（新令牌无过期时间时清空旧过期时间，防止错配）；
 				// 2. 无新令牌时保留既有密文与过期时间；
-				// 3. 绝不以空备注、空归属锁或空区域覆写既有有效元数据。
+				// 3. 绝不以空备注、空归属锁或空区域覆写既有有效元数据；
+				// 4. 自动保活关闭且未人工锁定（keep_alive_manual IS NULL && kaFlag==0）时清空 last_keep_alive_at。
 				result, err := tx.ExecContext(ctx, `UPDATE pool_nodes
 					SET name=?,
 					    zero_cu_t4=?,
-					    cu_per_hour=COALESCE(?, cu_per_hour),
-					    gpu_type=COALESCE(?, gpu_type),
-					    vram_total_gb=COALESCE(?, vram_total_gb),
+					    cu_per_hour=CASE WHEN ? IS NOT NULL THEN ? WHEN COALESCE(cu_per_hour, 0) <= 0 AND ? > 0 THEN ? ELSE cu_per_hour END,
+					    gpu_type=CASE WHEN ? IS NOT NULL THEN ? WHEN LOWER(COALESCE(NULLIF(TRIM(gpu_type), ''), '未知型号')) IN ('未知型号', 'unknown') AND ? <> '' THEN ? ELSE gpu_type END,
+					    vram_total_gb=CASE WHEN ? IS NOT NULL THEN ? WHEN COALESCE(vram_total_gb, 0) <= 0 AND ? > 0 THEN ? ELSE vram_total_gb END,
+					    disk_total_gb=CASE WHEN (COALESCE(disk_total_gb, 0) <= 0 OR disk_total_gb = 195.0) AND ? > 0 THEN ? ELSE disk_total_gb END,
 					    status='running',
 					    keep_alive_enabled=COALESCE(keep_alive_manual, ?),
 					    keep_alive_interval_seconds=CASE WHEN keep_alive_manual IS NULL AND ? > 0 THEN ? ELSE keep_alive_interval_seconds END,
-					    last_keep_alive_at=CASE WHEN keep_alive_manual IS NULL AND ? = 1 AND COALESCE(last_keep_alive_at, '') = '' THEN ? ELSE last_keep_alive_at END,
+					    last_keep_alive_at=CASE
+					        WHEN keep_alive_manual IS NULL AND ? = 0 THEN NULL
+					        WHEN keep_alive_manual IS NULL AND ? = 1 AND COALESCE(last_keep_alive_at, '') = '' THEN ?
+					        ELSE last_keep_alive_at
+					    END,
 					    lock_holder=COALESCE(?, lock_holder),
 					    locked_at=COALESCE(?, locked_at),
 					    allocated_region=COALESCE(?, allocated_region),
@@ -170,12 +229,18 @@ func (s *Service) persistWinnerNode(
 					    verified_stopped=0,
 					    updated_at=?
 					WHERE id=? AND status!='stopped'`,
-					nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB,
-					kaFlag, kaInterval, kaInterval, kaFlag, nowISO, holderArg, lockedAtArg, regionArg,
+					nodeName, zeroCUFlag,
+					refreshedRate, refreshedRate, fallbackRate, fallbackRate,
+					measuredLabel, measuredLabel, fallbackGPU, fallbackGPU,
+					measuredGB, measuredGB, fallbackVRAM, fallbackVRAM,
+					fallbackDisk, fallbackDisk,
+					kaFlag, kaInterval, kaInterval,
+					kaFlag, kaFlag, nowISO,
+					holderArg, lockedAtArg, regionArg,
 					w.res.EndpointURL, w.res.ProxyURL,
 					encToken, encToken, encToken, tokenExpiresAt,
 					w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
-					nowISO, existing,
+					nowISO, activeExisting,
 				)
 				if err != nil {
 					return err
@@ -185,11 +250,8 @@ func (s *Service) persistWinnerNode(
 				} else if n != 1 {
 					return errWinnerStopped
 				}
-				nodeID = existing
+				nodeID = activeExisting
 				return commitWinner(nodeID)
-			}
-			if err != sql.ErrNoRows {
-				return err
 			}
 		}
 		if encErr != nil {
@@ -276,8 +338,20 @@ func (s *Service) persistTaskState(
 	if s.store == nil || s.store.SQL == nil {
 		return nil
 	}
+	// 与 flushRunningLog / persistSucceededLogs 保持完全一致的锁序（先读 s.mu 再持 run.flushMu），
+	// 防止活跃运行期日志刷盘与终态持久化并发交错覆盖告警留痕。
+	s.mu.RLock()
+	run := s.activeLogs[taskID]
+	s.mu.RUnlock()
+	if run != nil {
+		run.flushMu.Lock()
+		defer run.flushMu.Unlock()
+	}
 	rawLogs, _ := json.Marshal(logs)
 	rawTail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
+	hasTimeoutMarker := slices.ContainsFunc(logs, func(e RacerLogEntry) bool {
+		return e.Type == "release_unconfirmed" && strings.Contains(e.Message, "服务停机排水超时")
+	})
 	var winAcc, winNode, winGPU, finArg any
 	var winVRAM any
 	if winner != nil && winner.res != nil {
@@ -293,6 +367,10 @@ func (s *Service) persistTaskState(
 	keepWinner := 0
 	if winner == nil && status == "succeeded" {
 		keepWinner = 1
+	}
+	timeoutGuard := ""
+	if !hasTimeoutMarker {
+		timeoutGuard = ` AND logs_json NOT LIKE '%服务停机排水超时%'`
 	}
 	execUpdate := func(runCtx context.Context) error {
 		return db.RunWithRetry(runCtx, 5, func() error {
@@ -311,7 +389,7 @@ func (s *Service) persistTaskState(
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
 				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
                     AND NOT (status='cancelled' AND `+PendingWinnerSQL+`)
-                    AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
+                    AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`+timeoutGuard,
 				status, keepWinner, winAcc, keepWinner, winNode, keepWinner, winGPU, keepWinner, winVRAM,
 				keepWinner, cancelledPeers, cancelledPeers, keepWinner, releasedDuplicates, releasedDuplicates,
 				keepWinner, downgradeRejects, downgradeRejects, keepWinner, cooldownSkips, cooldownSkips,
@@ -346,16 +424,20 @@ func (s *Service) persistTaskState(
 	if isCritical {
 		backoffs := []time.Duration{80 * time.Millisecond, 160 * time.Millisecond, 320 * time.Millisecond}
 		for _, delay := range backoffs {
-			retryCtx := ctx
-			var cancel context.CancelFunc
-			if retryCtx == nil || retryCtx.Err() != nil {
-				retryCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			waitCtx := ctx
+			if waitCtx == nil {
+				waitCtx = context.Background()
 			}
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
-			case <-retryCtx.Done():
+			case <-waitCtx.Done():
 				timer.Stop()
+			}
+			retryCtx := ctx
+			var cancel context.CancelFunc
+			if retryCtx == nil || retryCtx.Err() != nil {
+				retryCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 			}
 			err = execUpdate(retryCtx)
 			if cancel != nil {
@@ -392,6 +474,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		return RacerTaskOut{}, err
 	}
 	t.StaggerAccounts = staggerInt != 0
+	t.CLIBackoffMode = normalizeCLIBackoffMode(t.CLIBackoffMode)
 	if probeConcurrency <= 0 {
 		probeConcurrency = 3
 	}
@@ -399,11 +482,19 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	incDirect := includeDirectInt != 0
 	t.IncludeDirectRegion = &incDirect
 	t.UntilSuccess = t.MaxAttempts == 0
-	_ = json.Unmarshal([]byte(accJSON), &t.AccountIDs)
-	_ = json.Unmarshal([]byte(gpuJSON), &t.GPUPriority)
-	_ = json.Unmarshal([]byte(regJSON), &t.RegionCodes)
+	if err := json.Unmarshal([]byte(accJSON), &t.AccountIDs); err != nil && strings.TrimSpace(accJSON) != "" {
+		log.Printf("[星穹二代] 抢卡任务 %s 的账号列表字段解析失败：%v", t.ID, err)
+	}
+	if err := json.Unmarshal([]byte(gpuJSON), &t.GPUPriority); err != nil && strings.TrimSpace(gpuJSON) != "" {
+		log.Printf("[星穹二代] 抢卡任务 %s 的显卡优先级字段解析失败：%v", t.ID, err)
+	}
+	if err := json.Unmarshal([]byte(regJSON), &t.RegionCodes); err != nil && strings.TrimSpace(regJSON) != "" {
+		log.Printf("[星穹二代] 抢卡任务 %s 的区域列表字段解析失败：%v", t.ID, err)
+	}
+	logsCorrupt := false
 	if err := json.Unmarshal([]byte(logsJSON), &t.Logs); err != nil {
-		// 主日志损坏时回退读取 logs_tail_json，防止重启恢复丢失最后时间戳与尾部日志并在刷库时覆盖销毁。
+		// 主日志损坏时回退读取 logs_tail_json，并显式标记 Truncated 提示前端历史日志存在截断。
+		logsCorrupt = true
 		t.Logs = nil
 		if strings.TrimSpace(logsTailJSON) != "" {
 			_ = json.Unmarshal([]byte(logsTailJSON), &t.Logs)
@@ -418,7 +509,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	if t.RegionCodes == nil {
 		t.RegionCodes = []string{}
 	}
-	t.Truncated = logsTruncated(t.Logs, MaxTaskLogEntries)
+	t.Truncated = logsCorrupt || logsTruncated(t.Logs, MaxTaskLogEntries)
 	if t.Logs == nil {
 		t.Logs = []RacerLogEntry{}
 	}
@@ -505,8 +596,8 @@ func (s *Service) loadEligibleAccountsWithReader(
 		}
 	}
 
-	nowISO := core.UTCNowISO()
 	now := s.nowUTC()
+	nowISO := now.Format("2006-01-02T15:04:05Z")
 	requested := req.GPUPriority
 	if mode == string(core.ModeLive) && len(requested) > 0 {
 		requested = dispatchableGPUChoices(requested)
@@ -597,19 +688,26 @@ func (s *Service) loadEligibleAccountsWithReader(
 				continue
 			}
 		}
-		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
-			skipped.cooling++
-			skipped.skip(a.alias, "处于限流冷却期")
-			if until, err := time.Parse(time.RFC3339, a.cooldownUntil); err == nil {
-				if d := time.Until(until); d > 0 && (skipped.nextReady == 0 || d < skipped.nextReady) {
+		if a.cooldownUntil != "" {
+			if until, ok := core.ParseUTCTimestamp(a.cooldownUntil); ok && until.After(now) {
+				skipped.cooling++
+				skipped.skip(a.alias, "处于限流冷却期")
+				if d := until.Sub(now); d > 0 && (skipped.nextReady == 0 || d < skipped.nextReady) {
 					skipped.nextReady = d
 				}
+				*cooldownSkips++
+				emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
+				continue
+			} else if !ok && a.cooldownUntil > nowISO {
+				skipped.cooling++
+				skipped.skip(a.alias, "处于限流冷却期")
+				*cooldownSkips++
+				emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
+				continue
 			}
-			*cooldownSkips++
-			emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
-			continue
 		}
 		a.nativeCLI = managedCLI && !publicGrant
+		a.proG4Risk = isProTierG4Risk(a.tier, entitlements)
 		eligible = append(eligible, a)
 	}
 	if err := rows.Err(); err != nil {
@@ -636,15 +734,59 @@ func (s *Service) loadEligibleAccountsWithReader(
 	return kept, skipped, nil
 }
 
+// isProTierG4Risk 判断账号是否属于 Pro 档（或无 H100 权限且非 Pro+/Ultra），
+// 供单选 G4-Blackwell-96GB 时发射清晰的非阻断风险提示，帮助用户识别潜在长期无货。
+func isProTierG4Risk(accountTier, entitlementsRaw string) bool {
+	tier := strings.ToLower(strings.TrimSpace(accountTier))
+	if tier == "pro_plus" || tier == "pro+" || tier == "ultra" {
+		return false
+	}
+	if strings.TrimSpace(entitlementsRaw) != "" {
+		var ent struct {
+			SubscriptionTier string   `json:"subscription_tier"`
+			IneligibleGPUs   []string `json:"ineligible_gpus"`
+		}
+		if json.Unmarshal([]byte(entitlementsRaw), &ent) == nil {
+			subTier := strings.ToLower(strings.TrimSpace(ent.SubscriptionTier))
+			if subTier == "pro_plus" || subTier == "pro+" || subTier == "ultra" {
+				return false
+			}
+			if subTier == "pro" {
+				return true
+			}
+			for _, g := range ent.IneligibleGPUs {
+				if strings.EqualFold(strings.TrimSpace(g), "H100") {
+					return true
+				}
+			}
+		}
+	}
+	return tier == "pro"
+}
+
 func (s *Service) markAccountCooldown(ctx context.Context, accountID string, cooldownSec int) {
 	if cooldownSec < 5 {
 		cooldownSec = 30
 	}
-	until := time.Now().UTC().Add(time.Duration(cooldownSec) * time.Second).Format("2006-01-02T15:04:05Z")
-	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ?`, until, core.UTCNowISO(), accountID)
+	now := s.nowUTC()
+	targetUntil := now.Add(time.Duration(cooldownSec) * time.Second)
+	untilISO := targetUntil.Format("2006-01-02T15:04:05Z")
+	nowISO := now.Format("2006-01-02T15:04:05Z")
+	if err := db.RunWithRetry(ctx, 3, func() error {
+		var curRaw string
+		if qErr := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(cooldown_until,'') FROM accounts WHERE id = ?`, accountID).Scan(&curRaw); qErr == nil {
+			if curTS, ok := core.ParseUTCTimestamp(curRaw); ok && curTS.After(targetUntil) {
+				// 已有更长冷却期时绝不覆写缩短。
+				return nil
+			}
+		}
+		_, err := s.store.SQL.ExecContext(ctx,
+			`UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ? AND (COALESCE(cooldown_until,'') = '' OR cooldown_until < ?)`,
+			untilISO, nowISO, accountID, untilISO)
 		return err
-	})
+	}); err != nil {
+		log.Printf("[星穹二代] 写入账号 %s 冷却截止时间失败：%s", accountID, SanitizeErrorText(err.Error(), 160))
+	}
 }
 
 func (s *Service) writeAudit(ctx context.Context, actor, action, resource, status, detail, nowISO string) {

@@ -25,11 +25,10 @@ func pythonCmd(sub string, spec ModelSpec) string {
 	if sub == "prep" {
 		return `E=/opt/nexus-envs/nexus-asr; [ -w /opt/nexus-envs ] || E="$HOME/.local/opt/nexus-envs/nexus-asr"; PY="$E/bin/python"
 if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
-  mkdir -p "$(dirname "$E")" >/dev/null 2>&1 || true
+  mkdir -p "$(dirname "$E")" >"$call/asr.log" 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境父目录失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
   _install_asr() {
     if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
-      command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >/dev/null 2>&1
-      uv venv -q --python 3.11 "$E" >/dev/null 2>&1; uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >"$call/asr.log" 2>&1
+      (command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >>"$call/asr.log" 2>&1) && uv venv -q --python 3.11 "$E" >>"$call/asr.log" 2>&1 && uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >>"$call/asr.log" 2>&1
     fi
   }
   if command -v flock >/dev/null 2>&1; then
@@ -71,12 +70,35 @@ func cleanupVoiceCacheFrom(ctx context.Context) string {
 }
 
 // remoteVoiceCacheCleanupSnippet 生成逐级校验非符号链接与属主的远端私有音色缓存清理函数，
-// 在 save_server=0 场景试听生成完毕后立即回收 1~8 GiB 临时硬链接/权重副本。
+// 与 Python 侧 voice_train_core.py 严格对齐 $HOME 全祖先路径非软链校验，避免软链家目录导致读写/清理目录分裂。
 func remoteVoiceCacheCleanupSnippet(voiceID string) string {
 	return `_cleanup_tmp_voice_cache() {
   H="${HOME:-}"
+  while [ "${H%/}" != "$H" ] && [ "$H" != "/" ]; do H="${H%/}"; done
+  USE_HOME=0
+  case "$H" in
+    /*)
+      case "$H" in
+        //*) ;;
+        "/"|"/tmp") ;;
+        */..|*/../*) ;;
+        *)
+          if [ -d "$H" ]; then
+            USE_HOME=1
+            _chk="$H"
+            while [ -n "$_chk" ] && [ "$_chk" != "/" ]; do
+              if [ -L "$_chk" ]; then USE_HOME=0; break; fi
+              _next="${_chk%/*}"
+              [ "$_next" = "$_chk" ] && break
+              _chk="$_next"
+            done
+          fi
+          ;;
+      esac
+      ;;
+  esac
   OK=0
-  if [ -n "$H" ] && [ "$H" != "/" ] && [ "$H" != "/tmp" ] && [ ! -L "$H" ] && [ -d "$H" ]; then
+  if [ "$USE_HOME" = "1" ]; then
     BASE="$H/.cache/colab-nexus/voice_loras"
     OK=1
     for d in "$H/.cache" "$H/.cache/colab-nexus" "$BASE"; do
@@ -94,6 +116,104 @@ func remoteVoiceCacheCleanupSnippet(voiceID string) string {
   fi
 }
 `
+}
+
+// remoteTrainDirSafetyPrelude 校验 /content/nexus_train、bin、任务目录及 ensure_repo 源码缓存目录，
+// 强制非符号链接、属主为当前用户且禁止组/他人可写权限，阻断多用户共享主机本地提权。
+func remoteTrainDirSafetyPrelude(jobID, sub string, spec ModelSpec) string {
+	var b strings.Builder
+	b.WriteString(`umask 077
+_nexus_check_safe_dir() {
+  _d="$1"
+  _create="$2"
+  if [ -L "$_d" ]; then echo "` + resultMark + `{\"ok\":false,\"error\":\"训练目录存在非法符号链接\"}"; exit 0; fi
+  if [ "$_create" = "1" ] && [ ! -e "$_d" ]; then mkdir -p -m 0700 "$_d" || exit 1; fi
+  if [ ! -e "$_d" ]; then return 0; fi
+  if [ -L "$_d" ] || [ ! -d "$_d" ] || [ ! -O "$_d" ]; then echo "` + resultMark + `{\"ok\":false,\"error\":\"训练目录属主或类型异常\"}"; exit 0; fi
+  _perm=$(ls -ld -- "$_d" 2>/dev/null | awk '{print $1}')
+  case "$_perm" in ?????w*|????????w*) echo "` + resultMark + `{\"ok\":false,\"error\":\"训练目录权限过宽，禁止组或他人写入\"}"; exit 0;; esac
+}
+_nexus_check_safe_dir ` + shellQuote(remoteRoot) + ` 1
+_nexus_check_safe_dir ` + shellQuote(remoteRoot+"/bin") + ` 1
+_nexus_check_safe_dir ` + shellQuote(remoteJobDir(jobID)) + ` 0
+`)
+	if sub == "train" && spec.RepoDir != "" {
+		repoPath := remoteRoot + "/" + spec.RepoDir
+		b.WriteString(`_nexus_check_safe_dir ` + shellQuote(repoPath) + ` 0
+_nexus_check_safe_dir ` + shellQuote(repoPath+".tmp") + ` 0
+if [ -L ` + shellQuote(repoPath+"/.nexus_commit") + ` ]; then echo "` + resultMark + `{\"ok\":false,\"error\":\"训练代码标记存在非法符号链接\"}"; exit 0; fi
+if [ -e ` + shellQuote(repoPath+"/.nexus_commit") + ` ]; then
+  if [ ! -f ` + shellQuote(repoPath+"/.nexus_commit") + ` ] || [ ! -O ` + shellQuote(repoPath+"/.nexus_commit") + ` ]; then echo "` + resultMark + `{\"ok\":false,\"error\":\"训练代码标记属主异常\"}"; exit 0; fi
+  _mperm=$(ls -ld -- ` + shellQuote(repoPath+"/.nexus_commit") + ` 2>/dev/null | awk '{print $1}')
+  case "$_mperm" in ?????w*|????????w*) echo "` + resultMark + `{\"ok\":false,\"error\":\"训练代码标记权限过宽，禁止组或他人写入\"}"; exit 0;; esac
+fi
+`)
+	}
+	return b.String()
+}
+
+// remoteTrainClearCancelPrelude 在发起新一轮草稿训练启动前，在文件锁保护下安全清理残留的 .train.cancel 与 stop_requested，
+// 仅在确认任务目录属主合法、标记非符号链接且无活跃训练进程时清理，根治重试死循环。
+func remoteTrainClearCancelPrelude(jobID string) string {
+	return `python3 - ` + shellQuote(remoteJobDir(jobID)) + ` <<'__NEXUS_CLR_CANCEL__'
+import os, sys, stat
+from pathlib import Path
+job = Path(sys.argv[1])
+if not job.exists():
+    sys.exit(0)
+if job.is_symlink() or not job.is_dir():
+    print('` + resultMark + `{"ok":false,"error":"训练任务目录存在非法符号链接或类型异常"}', flush=True)
+    sys.exit(42)
+uid = os.getuid() if hasattr(os, "getuid") else None
+st = job.lstat()
+if uid is not None and (st.st_uid != uid or (st.st_mode & 0o022) != 0):
+    print('` + resultMark + `{"ok":false,"error":"训练任务目录属主或权限异常"}', flush=True)
+    sys.exit(42)
+lock_fd = None
+try:
+    flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(str(job / ".train.lock"), flags, 0o600)
+    try:
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except ImportError:
+        pass
+    alive = False
+    pid_file = job / "train.pid"
+    if pid_file.is_file() and not pid_file.is_symlink():
+        try:
+            pid = int(pid_file.read_text().strip())
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+            if "nexus_train_job" in cmdline and str(job / "runner.sh") in cmdline:
+                alive = True
+        except Exception:
+            pass
+    if not alive:
+        for name in (".train.cancel", "stop_requested"):
+            p = job / name
+            if p.is_symlink():
+                print('` + resultMark + `{"ok":false,"error":"取消标记存在非法符号链接"}', flush=True)
+                sys.exit(42)
+            if p.exists():
+                pst = p.lstat()
+                if not stat.S_ISREG(pst.st_mode) or (uid is not None and pst.st_uid != uid):
+                    print('` + resultMark + `{"ok":false,"error":"取消标记属主或类型异常"}', flush=True)
+                    sys.exit(42)
+                p.unlink(missing_ok=True)
+finally:
+    if lock_fd is not None:
+        os.close(lock_fd)
+__NEXUS_CLR_CANCEL__
+_clr_rc=$?; if [ $_clr_rc -eq 42 ]; then exit 0; elif [ $_clr_rc -ne 0 ]; then exit $_clr_rc; fi
+`
+}
+
+func isRemoteTrainCancelledErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "该训练任务已取消") || strings.Contains(msg, "任务已取消")
 }
 
 // runScript 推送最新的节点脚本并执行一个子命令，返回脚本输出的 JSON。
@@ -119,15 +239,16 @@ func (s *Service) runScript(ctx context.Context, nodeID, sub, jobID string, spec
 		}
 		stageSuffix = "_cleanup_tmp_voice_cache; "
 	}
+	if sub == "train" {
+		stagePrefix += remoteTrainClearCancelPrelude(jobID)
+	}
 	stageCmd := stagePrefix + pythonCmd(sub, spec) + "\n" + `"$PY" "$call"/voice_train.py ` + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + ` 2>"$call/stderr"
 rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 "$call/stderr" >&2; }; ` + stageSuffix + `exit 0`
 	if wrappedStage {
 		opts, _ := json.Marshal(map[string]string{"stage": sub, "token": lease.token})
 		stageCmd = `export call; python3 "$call"/voice_train.py stage ` + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(opts)) + " " + shellQuote(stageCmd)
 	}
-	cmd := `umask 077
-mkdir -p ` + remoteRoot + `/bin || exit 1
-call=$(mktemp -d ` + remoteRoot + `/bin/call.XXXXXXXX) || exit 1
+	cmd := remoteTrainDirSafetyPrelude(jobID, sub, spec) + `call=$(mktemp -d ` + remoteRoot + `/bin/call.XXXXXXXX) || exit 1
 trap 'rm -f -- "$call/voice_train.py" "$call/stderr" "$call/asr.log"; rmdir -- "$call" 2>/dev/null || true' EXIT
 cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
 		stageCmd
@@ -261,7 +382,7 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 	}
 	now := at.Format(time.RFC3339Nano)
 	lease := s.newLease()
-	ctx, cancelLaunch := context.WithCancel(lease.bind(ctx))
+	launchCtx, cancelLaunch := context.WithCancel(lease.bind(s.baseCtx))
 	var leaseLost atomic.Bool
 	onLeaseLost := func() {
 		leaseLost.Store(true)
@@ -274,11 +395,11 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		return Job{}, ErrConflict
 	}
 	s.bg.Add(1)
-	defer s.bg.Done()
 	s.launching[id] = true
 	s.launchStops[id] = watchStop{token: lease.token, cancel: onLeaseLost}
 	s.mu.Unlock()
-	defer func() {
+
+	cleanupLaunch := func() {
 		cancelLaunch()
 		s.mu.Lock()
 		delete(s.launching, id)
@@ -286,7 +407,9 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 			delete(s.launchStops, id)
 		}
 		s.mu.Unlock()
-	}()
+		s.bg.Done()
+	}
+
 	checkVoiceName := ""
 	if in.SaveServer {
 		checkVoiceName = j.Name
@@ -295,44 +418,95 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', owner_id = ?, owner_token = ?, owner_heartbeat_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
 		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, lease.owner, lease.token, now, now, id, StatusReview)
 	if err != nil {
+		cleanupLaunch()
 		return Job{}, err
 	}
-	stopShutdown := context.AfterFunc(s.baseCtx, cancelLaunch)
-	defer stopShutdown()
+
+	// 事务已原子占位节点并落盘 training 受理态：改为后台协程基于服务根上下文完成清单上传与远端 train 启动，
+	// 彻底消除最长 17 分钟的 HTTP 同步阻塞与反代超时假 502。
+	manifestData := append([]byte(nil), manifest.Bytes()...)
+	go func() {
+		defer cleanupLaunch()
+		s.launchTraining(launchCtx, id, j.NodeID, j.Language, spec, manifestData, steps, used, lease, &leaseLost, onLeaseLost)
+	}()
+
+	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer done()
+	return s.Get(dbCtx, id)
+}
+
+func (s *Service) launchTraining(
+	ctx context.Context,
+	id, nodeID, language string,
+	spec ModelSpec,
+	manifestData []byte,
+	steps, used int,
+	lease ownerLease,
+	leaseLost *atomic.Bool,
+	onLeaseLost func(),
+) {
 	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusTraining}, onLeaseLost)
 	defer stopHB()
+
 	upCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	err = s.nodes.UploadToNode(upCtx, j.NodeID, remoteJobDir(id)+"/train_manifest.jsonl", bytes.NewReader(manifest.Bytes()))
+	err := s.nodes.UploadToNode(upCtx, nodeID, remoteJobDir(id)+"/train_manifest.jsonl", bytes.NewReader(manifestData))
 	cancel()
 	if err != nil {
 		if leaseLost.Load() {
-			return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+			return
 		}
-		return s.rejectLaunch(ctx, id, fmt.Errorf("写入训练清单失败：%w", err))
+		if s.isShuttingDown() {
+			s.releaseOwnerLease(ctx, id, []string{StatusTraining})
+			return
+		}
+		_, _ = s.rejectLaunch(ctx, id, fmt.Errorf("写入训练清单失败：%w", err))
+		return
 	}
 	if leaseLost.Load() {
-		return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+		return
+	}
+	if s.isShuttingDown() {
+		s.releaseOwnerLease(ctx, id, []string{StatusTraining})
+		return
 	}
 	if err := ctx.Err(); err != nil {
-		return s.rejectLaunch(ctx, id, err)
+		_, _ = s.rejectLaunch(ctx, id, err)
+		return
 	}
 	if err := s.renewLease(ctx, id, StatusTraining); err != nil {
-		if errors.Is(err, ErrConflict) {
-			return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+		if errors.Is(err, ErrConflict) || leaseLost.Load() {
+			return
 		}
-		return s.rejectLaunch(ctx, id, err)
+		if s.isShuttingDown() {
+			s.releaseOwnerLease(ctx, id, []string{StatusTraining})
+			return
+		}
+		_, _ = s.rejectLaunch(ctx, id, err)
+		return
 	}
-	out, err := s.runScript(ctx, j.NodeID, "train", id, spec, map[string]any{"model": spec.ID, "steps": steps, "language": j.Language}, launchTimeout)
+	out, err := s.runScript(ctx, nodeID, "train", id, spec, map[string]any{"model": spec.ID, "steps": steps, "language": language}, launchTimeout)
 	if err != nil {
 		if leaseLost.Load() {
-			return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+			return
+		}
+		if s.isShuttingDown() {
+			s.releaseOwnerLease(ctx, id, []string{StatusTraining})
+			return
 		}
 		if out != nil {
-			return s.rejectLaunch(ctx, id, fmt.Errorf("%w: %s", ErrInvalid, err.Error()))
+			// 若远端明确回报“该训练任务已取消”，直接落为终态 cancelled，严禁退回草稿引发重试死循环。
+			if isRemoteTrainCancelledErr(err) {
+				dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				_ = s.recordStopped(dbCtx, id)
+				done()
+				return
+			}
+			_, _ = s.rejectLaunch(ctx, id, fmt.Errorf("%w: %s", ErrInvalid, err.Error()))
+			return
 		}
 		stopHB()
 		s.watch(id, lease)
-		return Job{}, fmt.Errorf("未收到训练启动回执，正在核实显卡状态：%w", err)
+		return
 	}
 	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
@@ -342,10 +516,6 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		stopHB()
 		s.watch(id, lease)
 	}
-	if err != nil {
-		return Job{}, fmt.Errorf("显卡已启动训练，记录启动时间失败：%w", err)
-	}
-	return s.Get(dbCtx, id)
 }
 
 func b2i(b bool) int {

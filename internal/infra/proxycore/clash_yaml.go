@@ -250,9 +250,28 @@ func (scan *flowCollector) parseYAMLBlockSequence(lines []yamlLine, start int, b
 			continue
 		}
 		if strings.HasPrefix(after, "{") || strings.HasPrefix(after, "[") {
-			flowText, nextIdx, _ := scan.collectFlow(after, lines, i+1, func(l yamlLine) bool { return l.indent >= baseIndent })
-			arr = append(arr, parseYAMLValue(flowText))
-			i = nextIdx
+			if !isBalancedFlow(after) {
+				flowText, nextIdx, complete := scan.collectFlow(after, lines, i+1, func(l yamlLine) bool {
+					if l.indent > baseIndent {
+						return true
+					}
+					return l.indent == baseIndent && !isYAMLListMarker(l.text)
+				})
+				if complete {
+					arr = append(arr, parseYAMLValue(flowText))
+					i = nextIdx
+					continue
+				}
+				if scan.exhausted {
+					return nil, len(lines)
+				}
+				// 未闭合单边括号标量按原文本保底，绝不吞噬后续同缩进列表项。
+				arr = append(arr, after)
+				i++
+				continue
+			}
+			arr = append(arr, parseYAMLValue(after))
+			i++
 			continue
 		}
 		arr = append(arr, parseYAMLValue(after))
@@ -295,10 +314,36 @@ func (f *flowParser) value(raw string, depth int) any {
 	case "false":
 		return false
 	}
-	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return int(iv)
+	if isCanonicalYAMLDecimalInt(s) {
+		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return int(iv)
+		}
 	}
 	return s
+}
+
+// isCanonicalYAMLDecimalInt 仅放行不含前导零与前导加号的纯十进制整数（如 0、443、-1），
+// 让未加引号的前导零 Reality short-id（如 00112233、00000000）及纯数字密码（如 001234、+009876）原样保留字符串词面量。
+func isCanonicalYAMLDecimalInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	digits := s
+	if digits[0] == '-' {
+		digits = digits[1:]
+		if digits == "" {
+			return false
+		}
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // 在递归解析前线性检查流式集合的深度和分隔符数量。单引号和双引号中的标点是普通数据。

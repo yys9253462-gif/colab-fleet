@@ -1,12 +1,13 @@
 <script setup lang="ts">
 // 「我的音色」：上传或现场录制 3～30 秒参考录音，保存为克隆音色；合成时在 voice 参数里填音色名即可使用。
 // 浏览器端把任意常见格式（mp3/m4a/wav/ogg/webm）统一转成 24kHz 单声道 16 位 WAV 再上传，后端只需校验 WAV。
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { Mic, Pause, Play, Square, Trash2, Upload } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch } from "@/shared/api/client";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { AudioPrepError, blobToMonoWav } from "../training/audioPrep";
 
 type VoiceProfile = components["schemas"]["VoiceProfile"];
 
@@ -34,6 +35,7 @@ const decoding = ref(false);
 const recording = ref(false);
 const playingId = ref("");
 const pendingDeleteId = ref("");
+const deletingIds = reactive(new Set<string>());
 let sourceVersion = 0;
 let recorder: MediaRecorder | null = null;
 let player: HTMLAudioElement | null = null;
@@ -66,29 +68,6 @@ watch(
   { immediate: true }
 );
 
-function encodeWav(samples: Float32Array, rate: number): Uint8Array<ArrayBuffer> {
-  const buf = new ArrayBuffer(44 + samples.length * 2);
-  const view = new DataView(buf);
-  const writeStr = (off: number, str: string) => [...str].forEach((c, i) => view.setUint8(off + i, c.charCodeAt(0)));
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + samples.length * 2, true);
-  writeStr(8, "WAVEfmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, rate, true);
-  view.setUint32(28, rate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, samples.length * 2, true);
-  for (let i = 0; i < samples.length; i++) {
-    const v = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
-  }
-  return new Uint8Array(buf);
-}
-
 function toBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -120,37 +99,25 @@ async function loadAudioBlob(blob: Blob, version: number): Promise<void> {
     return;
   }
   decoding.value = true;
-  let ctx: AudioContext | undefined;
   try {
-    const bytes = await blob.arrayBuffer();
+    // 复用带压缩体积/时长与扩展头 WAV 流式防 OOM 守卫的音频转换器，最多截取前 30 秒参考人声。
+    const prepared = await blobToMonoWav(blob, TARGET_RATE, MAX_SEC);
     if (version !== sourceVersion) return;
-    ctx = new AudioContext();
-    const decoded = await ctx.decodeAudioData(bytes);
-    if (version !== sourceVersion) return;
-    if (decoded.duration < MIN_SEC) {
+    if (prepared.seconds < MIN_SEC) {
       ui.notify("error", "录音太短", `至少需要 ${MIN_SEC} 秒，建议 10～30 秒清晰人声`);
       return;
     }
-    const useSec = Math.min(decoded.duration, MAX_SEC);
-    const offline = new OfflineAudioContext(1, Math.ceil(useSec * TARGET_RATE), TARGET_RATE);
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start(0);
-    const rendered = await offline.startRendering();
-    if (version !== sourceVersion) return;
-    const wav = encodeWav(rendered.getChannelData(0), TARGET_RATE);
-    const encoded = toBase64(wav);
-    wavUrl.value = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+    const encoded = toBase64(prepared.wav);
+    wavUrl.value = URL.createObjectURL(new Blob([prepared.wav], { type: "audio/wav" }));
     wavB64.value = encoded;
-    wavSeconds.value = Math.round(useSec * 10) / 10;
-    trimmed.value = decoded.duration > MAX_SEC;
-  } catch {
+    wavSeconds.value = Math.round(prepared.seconds * 10) / 10;
+    trimmed.value = prepared.trimmed;
+  } catch (err) {
     if (version !== sourceVersion) return;
-    ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式的人声录音");
+    const detail = err instanceof AudioPrepError ? err.message : "请换成 mp3、m4a、wav 或 ogg 格式的人声录音";
+    ui.notify("error", "无法读取该录音", detail);
   } finally {
     if (version === sourceVersion) decoding.value = false;
-    void ctx?.close();
   }
 }
 
@@ -179,7 +146,18 @@ async function toggleRecord(): Promise<void> {
     }
     const current = new MediaRecorder(stream);
     const chunks: Blob[] = [];
+    let timer = 0;
     current.ondataavailable = (ev) => ev.data.size > 0 && chunks.push(ev.data);
+    current.onerror = () => {
+      window.clearTimeout(timer);
+      current.onstop = null;
+      current.stream.getTracks().forEach((track) => track.stop());
+      if (recorder === current) {
+        recorder = null;
+        recording.value = false;
+      }
+      if (version === sourceVersion) ui.notify("error", "录音意外中断", "请检查麦克风设备后重新录制");
+    };
     current.onstop = () => {
       window.clearTimeout(timer);
       current.stream.getTracks().forEach((track) => track.stop());
@@ -191,7 +169,7 @@ async function toggleRecord(): Promise<void> {
     current.start();
     recorder = current;
     recording.value = true;
-    const timer = window.setTimeout(() => {
+    timer = window.setTimeout(() => {
       if (current.state === "recording") current.stop();
     }, MAX_SEC * 1000);
   } catch {
@@ -265,6 +243,7 @@ async function preview(v: VoiceProfile): Promise<void> {
 }
 
 async function remove(v: VoiceProfile): Promise<void> {
+  if (deletingIds.has(v.id)) return;
   if (pendingDeleteId.value !== v.id) {
     pendingDeleteId.value = v.id;
     window.clearTimeout(deleteTimer);
@@ -275,18 +254,22 @@ async function remove(v: VoiceProfile): Promise<void> {
   }
   window.clearTimeout(deleteTimer);
   pendingDeleteId.value = "";
+  deletingIds.add(v.id);
   if (playingId.value === v.id) stopPreview();
   try {
     await apiFetch(`/api/gateway/voices/${encodeURIComponent(v.id)}`, { method: "DELETE" });
     await loadVoices(true);
   } catch (err) {
     ui.notify("error", "删除失败", err instanceof Error ? err.message : "");
+  } finally {
+    deletingIds.delete(v.id);
   }
 }
 
 function stopAll(): void {
   stopPreview();
   window.clearTimeout(deleteTimer);
+  pendingDeleteId.value = "";
   clearAudio();
 }
 
@@ -305,7 +288,7 @@ onBeforeUnmount(stopAll);
             <Upload class="h-3.5 w-3.5" />选择录音文件
             <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" class="sr-only" :disabled="busy" @change="onFile" />
           </label>
-          <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" :disabled="busy" @click="toggleRecord">
+          <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600 dark:text-rose-400' : ''" :disabled="busy" @click="toggleRecord">
             <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ recording ? "停止录音" : "现场录音" }}
           </button>
           <span v-if="decoding" role="status" class="text-nexus-muted">正在处理录音…</span>
@@ -316,7 +299,7 @@ onBeforeUnmount(stopAll);
           <label class="space-y-1">
             <span class="text-nexus-muted">音色名（调用时填入 voice）</span>
             <input v-model="name" :disabled="busy" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
-            <span v-if="name && !nameValid" class="text-rose-600">只能用中英文、数字、下划线或短横线</span>
+            <span v-if="name && !nameValid" class="text-rose-600 dark:text-rose-400">只能用中英文、数字、下划线或短横线</span>
           </label>
           <label class="space-y-1">
             <span class="text-nexus-muted">录音里说的文字（选填，填了克隆更像）</span>
@@ -343,7 +326,7 @@ onBeforeUnmount(stopAll);
             <button v-if="v.kind !== 'lora' || v.duration_sec" type="button" class="nexus-btn-secondary px-2 py-1" :title="playingId === v.id ? '停止' : '试听'" @click="preview(v)">
               <component :is="playingId === v.id ? Pause : Play" class="h-3.5 w-3.5" />
             </button>
-            <button type="button" class="nexus-btn-secondary px-2 py-1" :class="pendingDeleteId === v.id ? 'border-rose-500/50 text-rose-600' : ''" :aria-label="pendingDeleteId === v.id ? '再点一次删除' : '删除音色 ' + v.name" @click="remove(v)">
+            <button type="button" class="nexus-btn-secondary px-2 py-1" :disabled="deletingIds.has(v.id)" :class="pendingDeleteId === v.id ? 'border-rose-500/50 text-rose-600 dark:text-rose-400' : ''" :aria-label="pendingDeleteId === v.id ? '再点一次删除' : '删除音色 ' + v.name" @click="remove(v)">
               <Trash2 class="h-3.5 w-3.5" />{{ pendingDeleteId === v.id ? "再点一次删除" : "" }}
             </button>
           </div>

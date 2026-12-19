@@ -83,20 +83,21 @@ func (s *Service) touchOwnerHeartbeat(ctx context.Context, id string) (int64, er
 }
 
 // RunSuspendedRecovery 在更新中断或未完成交接时恢复已确认停派的任务，并周期补查挂起手停/留置任务的未闭合创建线索。
+// 优先完成轻量本地收尾与挂起恢复，再执行可能涉及外部云端查询的未闭合线索补查，避免慢网络阻塞快速恢复。
 // 服务仍活跃的实例不得抢占。
 func (s *Service) RunSuspendedRecovery(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	wakeCh := s.reviewWakeCh
 	for ctx.Err() == nil {
-		if _, _, err := s.settleRestartedReviews(ctx, false); err != nil && ctx.Err() == nil {
-			log.Print("补查未结清任务的云端创建线索失败，稍后重试")
-		}
 		if err := s.settleOrphanedStops(ctx); err != nil && ctx.Err() == nil {
 			log.Print("结束已退出执行者的停止记录失败，稍后重试")
 		}
 		if _, err := s.resumeAvailable(ctx, false); err != nil && ctx.Err() == nil {
 			log.Print("恢复已挂起任务失败，稍后重试")
+		}
+		if _, _, err := s.settleRestartedReviews(ctx, false); err != nil && ctx.Err() == nil {
+			log.Print("补查未结清任务的云端创建线索失败，稍后重试")
 		}
 		select {
 		case <-ctx.Done():
@@ -206,19 +207,26 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		return err
 	}
 
-	finishedAt := nowUTC.Format(time.RFC3339)
+	loopStart := time.Now()
 	var firstErr error
 	for _, c := range pending {
+		var curNow time.Time
+		if s.nowFunc != nil {
+			curNow = s.nowUTC()
+		} else {
+			curNow = nowUTC.Add(time.Since(loopStart))
+		}
+		finishedAt := curNow.Format(time.RFC3339)
 		if c.resume {
-			if c.lease <= nowUTC.Unix() {
+			if c.lease <= curNow.Unix() {
 				if _, err := s.resumeTask(ctx, c.id, c.owner, c.stamp, c.lease); err != nil && firstErr == nil {
 					firstErr = err
 				}
 			}
 			continue
 		}
-		if (c.status == "succeeded" || c.status == "cancelled") && hasOpenReviewState(c.reviewJSON) {
-			settled, recErr := s.recoverStaleOpenClaims(ctx, c.id, c.status, c.mode, c.owner, c.stamp, c.createdAt, c.reviewJSON, nowUTC, finishedAt)
+		if (c.status == "succeeded" || c.status == "cancelled") && hasOpenReviewStateAt(c.reviewJSON, curNow) {
+			settled, recErr := s.recoverStaleOpenClaims(ctx, c.id, c.status, c.mode, c.owner, c.stamp, c.createdAt, c.reviewJSON, curNow, finishedAt)
 			if recErr != nil && firstErr == nil {
 				firstErr = recErr
 			}
@@ -232,7 +240,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 				onStopped([]string{c.id})
 			}
 			auditDetail := "抢卡执行者心跳已超时，已完成未闭合云端线索核对与告警收尾"
-			s.writeAudit(ctx, "system", "racer.owner_expired", c.id, "warning", auditDetail, nowUTC.Format("2006-01-02T15:04:05Z"))
+			s.writeAudit(ctx, "system", "racer.owner_expired", c.id, "warning", auditDetail, curNow.Format("2006-01-02T15:04:05Z"))
 			continue
 		}
 		var affected int64
@@ -267,7 +275,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		}
 		// 只收回任务名额，不能推测云端是否建卡或代替用户停卡。
 		auditDetail := "抢卡执行者心跳已超时，请同步账号并在显卡池核对在途申请"
-		s.writeAudit(ctx, "system", "racer.owner_expired", c.id, "warning", auditDetail, nowUTC.Format("2006-01-02T15:04:05Z"))
+		s.writeAudit(ctx, "system", "racer.owner_expired", c.id, "warning", auditDetail, curNow.Format("2006-01-02T15:04:05Z"))
 	}
 	return firstErr
 }
@@ -298,12 +306,15 @@ func (s *Service) recoverStaleOpenClaims(ctx context.Context, taskID, status, mo
 	if json.Unmarshal([]byte(reviewRaw), &cp) != nil {
 		return false, nil
 	}
-	open := openReviewAccounts(cp)
+	if nowUTC.IsZero() {
+		nowUTC = s.nowUTC()
+	}
+	open := openReviewAccountsAt(cp, nowUTC)
 	if len(open) == 0 {
 		return false, nil
 	}
 
-	// 原子抢占失联任务的补查收尾权，防止集群多副本同时重复查询、释放或双写告警。
+	// 每次抢占使用实时时钟作为 claimBeat，避免多任务顺序补查时复用循环开始前的过期时间戳。
 	claimBeat := nowUTC.Format("2006-01-02T15:04:05Z")
 	var claimed int64
 	if err := db.RunWithRetry(ctx, 5, func() error {
@@ -325,22 +336,17 @@ func (s *Service) recoverStaleOpenClaims(ctx context.Context, taskID, status, mo
 
 	budgetCtx, cancelBudget := s.recheckBudgetContext(ctx, defaultBackgroundRecheckBudget)
 	defer cancelBudget()
+	// 占锁期间启动心跳续租，防止慢核对期间被集群其他副本误判失联并发重复查卡/双写告警。
+	stopHB := s.startRecheckHeartbeat(budgetCtx, taskID, s.eventSource, claimBeat)
 	started, _ := core.ParseUTCTimestamp(createdAt)
 	persistCP, alertCP, left, partialUpdated, deferred := s.recheckRestartedClaims(budgetCtx, false, taskID, mode, cp, open, started)
+	curReviewRaw := reviewRaw
 	if deferred {
 		if partialUpdated {
-			if nextRaw, mErr := json.Marshal(persistCP); mErr == nil {
-				writeCtx, stopWrite := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				_ = db.RunWithRetry(writeCtx, 3, func() error {
-					_, execErr := s.store.SQL.ExecContext(writeCtx,
-						`UPDATE racer_tasks SET review_json=? WHERE id=? AND owner_id=? AND status=? AND finished_at IS NULL AND review_json=?`,
-						string(nextRaw), taskID, s.eventSource, status, reviewRaw)
-					return execErr
-				})
-				stopWrite()
-			}
+			s.persistPartialRecheckCheckpoint(ctx, taskID, s.eventSource, curReviewRaw, true, persistCP)
 		}
-		s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, claimBeat)
+		finalBeat := stopHB()
+		s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, finalBeat)
 		return false, nil
 	}
 	if len(left) > 0 {
@@ -350,26 +356,38 @@ func (s *Service) recoverStaleOpenClaims(ctx context.Context, taskID, status, mo
 		}
 		if err := s.warnRestartedClaims(ctx, taskID, mode, sourceType, alertCP, left); err != nil {
 			log.Printf("[星穹二代] 集群失联任务 %s 核对告警写入失败，保留未结清状态：%v", taskID, err)
-			s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, claimBeat)
+			if partialUpdated {
+				s.persistPartialRecheckCheckpoint(ctx, taskID, s.eventSource, curReviewRaw, true, persistCP)
+			}
+			finalBeat := stopHB()
+			s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, finalBeat)
 			return false, err
 		}
+	}
+	if finishedAt == "" {
+		finishedAt = s.nowUTC().Format(time.RFC3339)
 	}
 	var done int64
 	if err := db.RunWithRetry(ctx, 5, func() error {
 		res, execErr := s.store.SQL.ExecContext(ctx,
 			`UPDATE racer_tasks SET finished_at=? WHERE id=? AND owner_id=? AND status=? AND finished_at IS NULL AND review_json=?`,
-			finishedAt, taskID, s.eventSource, status, reviewRaw)
+			finishedAt, taskID, s.eventSource, status, curReviewRaw)
 		if execErr != nil {
 			return execErr
 		}
 		done, execErr = res.RowsAffected()
 		return execErr
 	}); err != nil || done == 0 {
-		s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, claimBeat)
+		if partialUpdated {
+			s.persistPartialRecheckCheckpoint(ctx, taskID, s.eventSource, curReviewRaw, true, persistCP)
+		}
+		finalBeat := stopHB()
+		s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, finalBeat)
 		if err != nil {
 			return false, err
 		}
 		return false, nil
 	}
+	_ = stopHB()
 	return true, nil
 }

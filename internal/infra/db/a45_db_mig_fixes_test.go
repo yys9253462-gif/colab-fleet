@@ -536,6 +536,7 @@ type fakePGTimelineState struct {
 	mu               sync.Mutex
 	aligned          map[string]bool
 	ddls             []string
+	inTx             bool
 	locked           bool
 	lockTimeoutCount int
 }
@@ -556,10 +557,25 @@ func (fc fakePGTimelineConnector) Driver() driver.Driver {
 func (c *fakePGTimelineConn) Prepare(_ string) (driver.Stmt, error) {
 	return nil, errors.New("not used")
 }
-func (c *fakePGTimelineConn) Close() error              { return nil }
-func (c *fakePGTimelineConn) Begin() (driver.Tx, error) { return c, nil }
-func (c *fakePGTimelineConn) Commit() error             { c.state.locked = false; return nil }
-func (c *fakePGTimelineConn) Rollback() error           { c.state.locked = false; return nil }
+func (c *fakePGTimelineConn) Close() error { return nil }
+func (c *fakePGTimelineConn) Begin() (driver.Tx, error) {
+	c.state.mu.Lock()
+	c.state.inTx = true
+	c.state.mu.Unlock()
+	return c, nil
+}
+func (c *fakePGTimelineConn) Commit() error {
+	c.state.mu.Lock()
+	c.state.inTx = false
+	c.state.mu.Unlock()
+	return nil
+}
+func (c *fakePGTimelineConn) Rollback() error {
+	c.state.mu.Lock()
+	c.state.inTx = false
+	c.state.mu.Unlock()
+	return nil
+}
 
 func (c *fakePGTimelineConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if !strings.Contains(query, "indcollation") || len(args) != 2 {
@@ -576,21 +592,28 @@ func (c *fakePGTimelineConn) ExecContext(_ context.Context, query string, _ []dr
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
 	upper := strings.ToUpper(strings.TrimSpace(query))
+	if c.state.inTx && strings.Contains(upper, "CONCURRENTLY") {
+		return nil, errors.New("CREATE/DROP INDEX CONCURRENTLY 不能在事务块内执行")
+	}
 	if strings.HasPrefix(upper, "SET LOCAL LOCK_TIMEOUT") {
 		c.state.lockTimeoutCount++
 		return driver.RowsAffected(0), nil
 	}
-	if strings.Contains(query, "pg_advisory_xact_lock") {
+	if strings.Contains(query, "pg_advisory_lock(") {
 		c.state.locked = true
 		return driver.RowsAffected(0), nil
 	}
+	if strings.Contains(query, "pg_advisory_unlock(") {
+		c.state.locked = false
+		return driver.RowsAffected(0), nil
+	}
 	if !c.state.locked {
-		return nil, errors.New("时间线索引重建未持有事务咨询锁")
+		return nil, errors.New("时间线索引重建未持有会话咨询锁")
 	}
 	c.state.ddls = append(c.state.ddls, query)
-	if strings.HasPrefix(upper, "CREATE INDEX ") && strings.Contains(query, `COLLATE "C" DESC, id COLLATE "C" DESC`) {
+	if strings.HasPrefix(upper, "ALTER INDEX ") && strings.Contains(upper, " RENAME TO ") {
 		for _, spec := range postgresTimelineCollateCSpecs {
-			if strings.Contains(query, " "+spec.Name+" ") {
+			if strings.HasSuffix(strings.TrimSpace(query), " RENAME TO "+spec.Name) {
 				c.state.aligned[spec.Name] = true
 			}
 		}
@@ -614,7 +637,7 @@ func (r *fakePGBoolRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// TestA45PostgresTimelineIndexesCollateCIdempotent 验证 #1656-5 [P2]：
+// TestA45PostgresTimelineIndexesCollateCIdempotent 验证 #1656-5 [P2] 与 S62 零阻塞并发重建：
 // PostgreSQL 模式下将 0025 时间线表达式索引幂等对齐为 COLLATE "C"，并与 0025 原始表达式保持一致，SQLite 零触碰。
 func TestA45PostgresTimelineIndexesCollateCIdempotent(t *testing.T) {
 	ctx := context.Background()
@@ -646,16 +669,19 @@ func TestA45PostgresTimelineIndexesCollateCIdempotent(t *testing.T) {
 		t.Fatalf("SQLite 方言绝不能触发 PostgreSQL 索引重建: %v", state.ddls)
 	}
 
-	// 2. PostgreSQL 首次执行：为 2 条未对齐索引设置 lock_timeout、持咨询锁并 DROP+CREATE 带 COLLATE "C" 索引。
+	// 2. PostgreSQL 首次执行：为 2 条未对齐索引采用会话咨询锁 + 非事务 CONCURRENTLY 构建 + 短事务 RENAME 对齐。
 	pgStore := &Store{SQL: pgDB, Dialect: DialectPostgres}
 	if err := pgStore.ensurePostgresUTCTimelineCollateCIndexes(ctx); err != nil {
 		t.Fatalf("PostgreSQL 时间线索引 COLLATE \"C\" 对齐失败: %v", err)
 	}
 	if state.lockTimeoutCount != 2 {
-		t.Fatalf("期望 2 条索引各设 1 次 lock_timeout，实际 %d", state.lockTimeoutCount)
+		t.Fatalf("期望 2 条索引重命名短事务各设 1 次 lock_timeout，实际 %d", state.lockTimeoutCount)
 	}
-	if len(state.ddls) != 4 {
-		t.Fatalf("期望执行 2 组 DROP+CREATE 共 4 条 DDL，实际 %d 条: %v", len(state.ddls), state.ddls)
+	if state.locked {
+		t.Fatal("重建结束后会话咨询锁必须已释放")
+	}
+	if len(state.ddls) != 8 {
+		t.Fatalf("期望每条索引执行 4 条零阻塞 DDL（清临时+并发建+并发删旧+短事务重命名），共 8 条，实际 %d 条: %v", len(state.ddls), state.ddls)
 	}
 	for _, spec := range postgresTimelineCollateCSpecs {
 		if !state.aligned[spec.Name] {

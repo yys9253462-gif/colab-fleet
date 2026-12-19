@@ -579,11 +579,16 @@ html .text-\[15px\] {
   transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* 浅色工作区内的小号彩色链接需要在白色卡片和淡色背景上都保持清晰。 */
-html:where(:not(.dark)) :where(#main-content) .text-sky-600 { color: #075f9e; }
-html:where(:not(.dark)) :where(#main-content) .text-emerald-600 { color: #067257; }
-html:where(:not(.dark)) :where(#main-content) .text-amber-600 { color: #975007; }
-html:where(:not(.dark)) :where(#main-content) .text-rose-600 { color: #be123c; }
+/* 浅色全站（含登录页与 Teleport 顶层弹窗、吐司）小号彩色文案在白卡与浅底均保持 WCAG AA 清晰度。 */
+html:where(:not(.dark)) .text-sky-600 { color: #075f9e; }
+html:where(:not(.dark)) .text-emerald-600 { color: #067257; }
+html:where(:not(.dark)) .text-amber-600 { color: #975007; }
+html:where(:not(.dark)) .text-rose-600 { color: #be123c; }
+/* 暗黑模式下对任意未写 dark:text-* 的裸 600 色阶做低权重提亮兜底（权重 0,1,1 低于显式 dark:text-* 的 0,2,0）。 */
+html.dark :where(.text-sky-600) { color: #38bdf8; }
+html.dark :where(.text-emerald-600) { color: #34d399; }
+html.dark :where(.text-amber-600) { color: #fbbf24; }
+html.dark :where(.text-rose-600) { color: #fb7185; }
 
 /* 触控模式允许表单和危险按钮保持完整触控面积。 */
 @media (forced-colors: active) {

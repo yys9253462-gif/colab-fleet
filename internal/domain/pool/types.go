@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 )
 
@@ -146,11 +147,11 @@ type UpdateNodeRequest struct {
 	SSHAuthType     *string  `json:"ssh_auth_type,omitempty" doc:"更新安全外壳认证方式"`
 	SSHCredential   *string  `json:"ssh_credential,omitempty" maxLength:"16384" doc:"更新安全外壳凭据（入库即加密）"`
 	LockHolder      *string  `json:"lock_holder,omitempty" maxLength:"64" doc:"已禁止通过局部更新修改独占锁，请改用专用认领/解锁接口"`
-	Status          *string  `json:"status,omitempty" doc:"更新节点状态（仅允许 SSH 节点在 running/warm/stopped 间切换）"`
+	Status          *string  `json:"status,omitempty" doc:"更新节点状态（仅允许在线自有安全外壳节点在 running 与 warm 之间切换，停机请改用 /stop 接口）"`
 }
 
 type ClearStoppedNodesRequest struct {
-	NodeIDs []string `json:"node_ids" doc:"本次选中的节点编号"`
+	NodeIDs []string `json:"node_ids" maxItems:"500" doc:"本次选中的节点编号（单批最多 500 个）"`
 }
 
 type ClearStoppedNodesResult struct {
@@ -278,16 +279,22 @@ type RemoteAssignment struct {
 	CreatedAt string
 }
 
+var (
+	regionUSSegRe   = regexp.MustCompile(`^us(?:[ewcns]\d|\d|east|west|central|north|south)`)
+	regionEUSegRe   = regexp.MustCompile(`^eu(?:[wcns]\d|\d|west|central|north|south)`)
+	regionAsiaSegRe = regexp.MustCompile(`^(?:asia|as[ewns]\d|asne|asse|ap(?:ne|se|south|east|north|\d)|jp\d|sg\d|tw\d|hk\d|kr\d|in\d)`)
+)
+
 // RegionLabelFromEndpoint 按运行时端点里的机房代号（如 gpu-g4-s-use5a3-…）推导所在国家标签，未知返回空。
 func RegionLabelFromEndpoint(endpoint string) string {
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(endpoint)), "-")
 	for _, p := range parts {
 		switch {
-		case strings.HasPrefix(p, "us") && len(p) >= 3:
+		case p == "us" || regionUSSegRe.MatchString(p):
 			return "🇺🇸 美国"
-		case strings.HasPrefix(p, "eu") && len(p) >= 3:
+		case p == "eu" || regionEUSegRe.MatchString(p):
 			return "🇪🇺 欧洲"
-		case strings.HasPrefix(p, "asia") || strings.HasPrefix(p, "ase") || strings.HasPrefix(p, "asne"):
+		case p == "jp" || p == "sg" || p == "tw" || p == "hk" || regionAsiaSegRe.MatchString(p):
 			return "🌏 亚洲"
 		}
 	}
@@ -323,29 +330,32 @@ func CalcVRAMPercent(usedGB, totalGB float64) float64 {
 }
 
 var (
-	redactURLCredRe    = regexp.MustCompile(`(?i)(https?|socks5h?|socks5|vless|vmess|trojan|ss|hysteria2|hy2|tuic)://[^\s/@]+@`)
-	redactHeaderAuthRe = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-colab-runtime-proxy-token|x-goog-colab-token)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;"']+`)
-	redactTokenRe      = regexp.MustCompile(`\b(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{10,})\b`)
-	redactQuerySecRe   = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|auth|access_token)=)[^&\s"']+`)
-	redactWinPathRe    = regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'<>|]+`)
-	redactPosixPathRe  = regexp.MustCompile(`/(?:opt|home|root|etc|var|srv|tmp|Users)/[^\s"'<>|]+`)
+	redactProxySchemeCredRe = regexp.MustCompile(`(?i)\b((?:vless|vmess|trojan|ss|hysteria2|hy2|tuic)://)((?:\[已脱敏\]|[^\s"'<>` + "`" + `)\]}])+)@`)
+	redactHeaderAuthRe      = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-colab-runtime-proxy-token|x-goog-colab-token)\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:(?:bearer|basic|token)\s+)?[^\s,;"']+)`)
+	redactGoogleAPIKeyRe    = regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{20,}\b`)
+	redactWinPathRe         = regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'<>|]+`)
+	redactPosixPathRe       = regexp.MustCompile(`/(?:opt|home|root|etc|var|srv|tmp|Users)/[^\s"'<>|]+`)
 )
 
-// SanitizeLogError 对保活或释放异常文案执行强脱敏，严防凭据、令牌与宿主机路径泄露。
+// SanitizeLogError 对保活、释放或远端观测异常文案执行统一强脱敏：
+// 先复用 core.RedactSecrets 统一脱敏引擎覆盖主流令牌/JWT/带密连接串/查询参/Cookie/鉴权头，
+// 再叠加 Google 接口密钥、代理专用协议带密串、引号鉴权头与宿主机路径脱敏，最后按字符（rune）截断。
 func SanitizeLogError(raw string, maxLen int) string {
 	clean := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " "))
 	if clean == "" {
 		return ""
 	}
-	clean = redactURLCredRe.ReplaceAllString(clean, "$1://***@")
-	clean = redactHeaderAuthRe.ReplaceAllString(clean, "$1: ***")
-	clean = redactQuerySecRe.ReplaceAllString(clean, "${1}***")
-	clean = redactTokenRe.ReplaceAllString(clean, "***")
+	clean = core.RedactSecrets(clean)
+	clean = redactProxySchemeCredRe.ReplaceAllString(clean, "${1}[已脱敏]@")
+	clean = redactHeaderAuthRe.ReplaceAllString(clean, "$1: [已脱敏]")
+	clean = redactGoogleAPIKeyRe.ReplaceAllString(clean, "[已脱敏]")
 	clean = redactWinPathRe.ReplaceAllString(clean, "<本地路径已隐藏>")
 	clean = redactPosixPathRe.ReplaceAllString(clean, "<本地路径已隐藏>")
-	if maxLen > 0 && len([]rune(clean)) > maxLen {
+	if maxLen > 0 {
 		r := []rune(clean)
-		return strings.TrimSpace(string(r[:maxLen])) + "…"
+		if len(r) > maxLen {
+			return strings.TrimSpace(string(r[:maxLen])) + "…"
+		}
 	}
 	return clean
 }

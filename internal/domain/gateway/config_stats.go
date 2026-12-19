@@ -16,7 +16,8 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// GetConfig 读取全局网关路由与超时配置（带 15 秒并发安全微缓存，缺失时自动返回默认 300s 超时配置）。
+// GetConfig 读取全局网关路由与超时配置（带 15 秒并发安全微缓存与版本号校验，防慢读回填覆盖新配置；
+// 遇瞬态读库错误时回退返回最近一次成功缓存快照，同时如实返回 error 供控制面感知）。
 func (s *Service) GetConfig(ctx context.Context) (GatewayConfig, error) {
 	now := time.Now()
 	s.cfgMu.RLock()
@@ -25,17 +26,12 @@ func (s *Service) GetConfig(ctx context.Context) (GatewayConfig, error) {
 		s.cfgMu.RUnlock()
 		return cfg, nil
 	}
+	ver := s.cfgVersion
+	lastGood := s.cachedCfg
+	hasLastGood := s.hasCachedCfg
 	s.cfgMu.RUnlock()
 
-	cfg := GatewayConfig{
-		RoutingStrategy:               DefaultRoutingStrategy,
-		CircuitBreakerThreshold:       3,
-		CircuitBreakerCooldownSeconds: 60,
-		MaxRetries:                    2,
-		TimeoutSeconds:                DefaultTimeoutSeconds,
-		VideoMinTimeoutSeconds:        MinVideoTimeoutSeconds,
-		UpdatedAt:                     core.UTCNowISO(),
-	}
+	cfg := defaultGatewayConfig()
 	err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT routing_strategy, circuit_breaker_threshold, circuit_breaker_cooldown_seconds,
@@ -47,12 +43,33 @@ func (s *Service) GetConfig(ctx context.Context) (GatewayConfig, error) {
 		&cfg.TimeoutSeconds, &cfg.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		s.storeConfigCache(cfg, now)
+		s.storeConfigCacheIfVersion(cfg, time.Now(), ver)
 		return cfg, nil
 	}
 	if err != nil {
+		if hasLastGood {
+			return lastGood, fmt.Errorf("读取网关配置失败: %w", err)
+		}
 		return cfg, fmt.Errorf("读取网关配置失败: %w", err)
 	}
+	cfg = normalizeLoadedGatewayConfig(cfg)
+	s.storeConfigCacheIfVersion(cfg, time.Now(), ver)
+	return cfg, nil
+}
+
+func defaultGatewayConfig() GatewayConfig {
+	return GatewayConfig{
+		RoutingStrategy:               DefaultRoutingStrategy,
+		CircuitBreakerThreshold:       3,
+		CircuitBreakerCooldownSeconds: 60,
+		MaxRetries:                    2,
+		TimeoutSeconds:                DefaultTimeoutSeconds,
+		VideoMinTimeoutSeconds:        MinVideoTimeoutSeconds,
+		UpdatedAt:                     core.UTCNowISO(),
+	}
+}
+
+func normalizeLoadedGatewayConfig(cfg GatewayConfig) GatewayConfig {
 	if norm, ok := core.NormalizeRoutingStrategy(cfg.RoutingStrategy); ok {
 		cfg.RoutingStrategy = norm
 	} else {
@@ -62,66 +79,108 @@ func (s *Service) GetConfig(ctx context.Context) (GatewayConfig, error) {
 		cfg.TimeoutSeconds = DefaultTimeoutSeconds
 	}
 	cfg.VideoMinTimeoutSeconds = max(MinVideoTimeoutSeconds, cfg.TimeoutSeconds)
-	s.storeConfigCache(cfg, now)
-	return cfg, nil
+	return cfg
 }
 
 func (s *Service) storeConfigCache(cfg GatewayConfig, at time.Time) {
 	s.cfgMu.Lock()
+	s.cfgVersion++
 	s.cachedCfg = cfg
 	s.cachedCfgAt = at
+	s.hasCachedCfg = true
 	s.cfgMu.Unlock()
 }
 
-// InvalidateConfigCache 主动清除内存中的网关配置缓存，强制下次读取回源数据库。
+func (s *Service) storeConfigCacheIfVersion(cfg GatewayConfig, at time.Time, expectedVersion uint64) {
+	s.cfgMu.Lock()
+	if s.cfgVersion == expectedVersion {
+		s.cachedCfg = cfg
+		s.cachedCfgAt = at
+		s.hasCachedCfg = true
+	}
+	s.cfgMu.Unlock()
+}
+
+// InvalidateConfigCache 主动清除内存中的网关配置缓存并推进版本号，强制下次读取回源数据库且阻止旧慢读回填覆盖。
 func (s *Service) InvalidateConfigCache() {
 	s.cfgMu.Lock()
+	s.cfgVersion++
 	s.cachedCfgAt = time.Time{}
 	s.cfgMu.Unlock()
 }
 
-// UpdateConfig 校验并持久化网关路由策略、熔断阈值与超时秒数（平滑兼容一代遗留策略 health_first 等）。
+// UpdateConfig 校验并在写事务内回源读取最新行后合并持久化网关配置，杜绝基于 15 秒微缓存的并发丢失更新与旧快照回写。
 func (s *Service) UpdateConfig(ctx context.Context, patch GatewayConfigPatchInput) (GatewayConfig, error) {
-	cfg, err := s.GetConfig(ctx)
-	if err != nil {
-		return cfg, err
-	}
+	var normStrategy string
 	if patch.RoutingStrategy != nil {
 		norm, ok := core.NormalizeRoutingStrategy(*patch.RoutingStrategy)
 		if !ok {
-			return cfg, fmt.Errorf("%w: 不支持的路由策略「%s」", ErrInvalidConfig, strings.TrimSpace(*patch.RoutingStrategy))
+			return GatewayConfig{}, fmt.Errorf("%w: 不支持的路由策略「%s」", ErrInvalidConfig, strings.TrimSpace(*patch.RoutingStrategy))
 		}
-		cfg.RoutingStrategy = norm
+		normStrategy = norm
 	}
-	if patch.CircuitBreakerThreshold != nil {
-		if *patch.CircuitBreakerThreshold < 1 || *patch.CircuitBreakerThreshold > 50 {
-			return cfg, fmt.Errorf("%w: 熔断阈值需在 1~50 之间", ErrInvalidConfig)
-		}
-		cfg.CircuitBreakerThreshold = *patch.CircuitBreakerThreshold
+	if patch.CircuitBreakerThreshold != nil && (*patch.CircuitBreakerThreshold < 1 || *patch.CircuitBreakerThreshold > 50) {
+		return GatewayConfig{}, fmt.Errorf("%w: 熔断阈值需在 1~50 之间", ErrInvalidConfig)
 	}
-	if patch.CircuitBreakerCooldownSeconds != nil {
-		if *patch.CircuitBreakerCooldownSeconds < 5 || *patch.CircuitBreakerCooldownSeconds > 3600 {
-			return cfg, fmt.Errorf("%w: 熔断冷却秒数需在 5~3600 之间", ErrInvalidConfig)
-		}
-		cfg.CircuitBreakerCooldownSeconds = *patch.CircuitBreakerCooldownSeconds
+	if patch.CircuitBreakerCooldownSeconds != nil && (*patch.CircuitBreakerCooldownSeconds < 5 || *patch.CircuitBreakerCooldownSeconds > 3600) {
+		return GatewayConfig{}, fmt.Errorf("%w: 熔断冷却秒数需在 5~3600 之间", ErrInvalidConfig)
 	}
-	if patch.MaxRetries != nil {
-		if *patch.MaxRetries < 0 || *patch.MaxRetries > 10 {
-			return cfg, fmt.Errorf("%w: 最大重试次数需在 0~10 之间", ErrInvalidConfig)
-		}
-		cfg.MaxRetries = *patch.MaxRetries
+	if patch.MaxRetries != nil && (*patch.MaxRetries < 0 || *patch.MaxRetries > 10) {
+		return GatewayConfig{}, fmt.Errorf("%w: 最大重试次数需在 0~10 之间", ErrInvalidConfig)
 	}
-	if patch.TimeoutSeconds != nil {
-		if *patch.TimeoutSeconds < 5 || *patch.TimeoutSeconds > MaxTimeoutSeconds {
-			return cfg, fmt.Errorf("%w: 超时秒数需在 5~%d 之间", ErrInvalidConfig, MaxTimeoutSeconds)
-		}
-		cfg.TimeoutSeconds = *patch.TimeoutSeconds
+	if patch.TimeoutSeconds != nil && (*patch.TimeoutSeconds < 5 || *patch.TimeoutSeconds > MaxTimeoutSeconds) {
+		return GatewayConfig{}, fmt.Errorf("%w: 超时秒数需在 5~%d 之间", ErrInvalidConfig, MaxTimeoutSeconds)
 	}
-	cfg.VideoMinTimeoutSeconds = max(MinVideoTimeoutSeconds, cfg.TimeoutSeconds)
-	cfg.UpdatedAt = core.UTCNowISO()
 
-	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(
+	s.cfgUpdateMu.Lock()
+	defer s.cfgUpdateMu.Unlock()
+
+	var saved GatewayConfig
+	err := db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		cfg := defaultGatewayConfig()
+		query := `SELECT routing_strategy, circuit_breaker_threshold, circuit_breaker_cooldown_seconds,
+		                 max_retries, timeout_seconds, updated_at
+		          FROM gateway_config WHERE id = 1`
+		if s.store.Dialect == db.DialectPostgres {
+			query += " FOR UPDATE"
+		}
+		scanErr := tx.QueryRowContext(ctx, query).Scan(
+			&cfg.RoutingStrategy, &cfg.CircuitBreakerThreshold,
+			&cfg.CircuitBreakerCooldownSeconds, &cfg.MaxRetries,
+			&cfg.TimeoutSeconds, &cfg.UpdatedAt,
+		)
+		if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+			return scanErr
+		}
+		if scanErr == nil {
+			cfg = normalizeLoadedGatewayConfig(cfg)
+		}
+
+		if patch.RoutingStrategy != nil {
+			cfg.RoutingStrategy = normStrategy
+		}
+		if patch.CircuitBreakerThreshold != nil {
+			cfg.CircuitBreakerThreshold = *patch.CircuitBreakerThreshold
+		}
+		if patch.CircuitBreakerCooldownSeconds != nil {
+			cfg.CircuitBreakerCooldownSeconds = *patch.CircuitBreakerCooldownSeconds
+		}
+		if patch.MaxRetries != nil {
+			cfg.MaxRetries = *patch.MaxRetries
+		}
+		if patch.TimeoutSeconds != nil {
+			cfg.TimeoutSeconds = *patch.TimeoutSeconds
+		}
+		cfg.VideoMinTimeoutSeconds = max(MinVideoTimeoutSeconds, cfg.TimeoutSeconds)
+		cfg.UpdatedAt = core.UTCNowISO()
+
+		_, execErr := tx.ExecContext(
 			ctx,
 			`INSERT INTO gateway_config (
 				id, routing_strategy, circuit_breaker_threshold,
@@ -138,19 +197,26 @@ func (s *Service) UpdateConfig(ctx context.Context, patch GatewayConfigPatchInpu
 			cfg.CircuitBreakerCooldownSeconds, cfg.MaxRetries,
 			cfg.TimeoutSeconds, cfg.UpdatedAt,
 		)
-		return execErr
+		if execErr != nil {
+			return execErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+		saved = cfg
+		return nil
 	})
 	if err != nil {
-		return cfg, fmt.Errorf("保存网关配置失败: %w", err)
+		return GatewayConfig{}, fmt.Errorf("保存网关配置失败: %w", err)
 	}
-	s.storeConfigCache(cfg, time.Now())
+	s.storeConfigCache(saved, time.Now())
 	s.callbackMu.RLock()
 	onUpdated := s.onConfigUpdated
 	s.callbackMu.RUnlock()
 	if onUpdated != nil {
 		onUpdated()
 	}
-	return cfg, nil
+	return saved, nil
 }
 
 // LogRequest 记录单次统一网关调用计量与状态日志。
@@ -209,6 +275,7 @@ func (s *Service) GetUsageStats(ctx context.Context, windowHours int) (GatewayUs
 		WindowHours:        windowHours,
 		ProtocolCounts:     make(map[string]int64),
 		OpenCircuitNodeIDs: s.OpenCircuitNodes(),
+		DroppedRequestLogs: s.DroppedRequestLogs(),
 	}
 	var avgLatency sql.NullFloat64
 	err := s.store.Reader().QueryRowContext(
@@ -346,42 +413,59 @@ func (s *Service) ListRequestsFiltered(ctx context.Context, q GatewayRequestQuer
 	return items, totalMatched, rows.Err()
 }
 
-// PruneRequests 按天数清理当前运行模式下超期的网关调用流水记录。
-// 在短写事务内通过 core.ReadRuntimeMode 严格读取生效模式，读库出错立即中止，严禁静默回退默认生产模式跨模式误删。
+// PruneRequests 按天数分批清理当前运行模式下超期的网关调用流水记录（每批独立短事务，避免大表删除长时间独占写连接）。
+// 在每批短写事务内通过 core.ReadRuntimeMode 严格读取生效模式，读库出错立即中止，严禁静默回退默认生产模式跨模式误删。
 func (s *Service) PruneRequests(ctx context.Context, olderThanDays int) (int, error) {
 	if olderThanDays < 1 || olderThanDays > 3650 {
 		return 0, fmt.Errorf("%w: older_than_days 必须在 1~3650 天之间", ErrInvalidRequest)
 	}
+	const pruneBatchSize = 1000
 	cutoff := time.Now().UTC().Add(-time.Duration(olderThanDays) * 24 * time.Hour).Format("2006-01-02T15:04:05Z")
-	var deleted int64
-	err := db.RunWithRetry(ctx, 5, func() error {
-		tx, err := s.store.SQL.BeginTx(ctx, nil)
+	var totalDeleted int64
+	for {
+		if ctx.Err() != nil {
+			return int(totalDeleted), fmt.Errorf("清理网关历史流水已取消: %w", ctx.Err())
+		}
+		var batchDeleted int64
+		err := db.RunWithRetry(ctx, 5, func() error {
+			tx, err := s.store.SQL.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			mode, err := core.ReadRuntimeMode(ctx, tx, s.defaultMode)
+			if err != nil {
+				return fmt.Errorf("读取清理流水的运行模式失败: %w", err)
+			}
+			res, execErr := tx.ExecContext(
+				ctx,
+				`DELETE FROM gateway_requests WHERE id IN (
+					SELECT id FROM gateway_requests WHERE mode = ? AND created_at < ? LIMIT ?
+				)`,
+				string(mode), cutoff, pruneBatchSize,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			batchDeleted = affected
+			return nil
+		})
 		if err != nil {
-			return err
+			return int(totalDeleted), fmt.Errorf("清理网关历史流水失败: %w", err)
 		}
-		defer tx.Rollback()
-		mode, err := core.ReadRuntimeMode(ctx, tx, s.defaultMode)
-		if err != nil {
-			return fmt.Errorf("读取清理流水的运行模式失败: %w", err)
+		totalDeleted += batchDeleted
+		if batchDeleted < pruneBatchSize {
+			break
 		}
-		res, execErr := tx.ExecContext(ctx, `DELETE FROM gateway_requests WHERE mode = ? AND created_at < ?`, string(mode), cutoff)
-		if execErr != nil {
-			return execErr
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		deleted = affected
-		return nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("清理网关历史流水失败: %w", err)
 	}
-	return int(deleted), nil
+	return int(totalDeleted), nil
 }
 
 // GetModelMetrics 按模型与协议聚合指定时间窗口内的调用量、成功率、平均耗时与词元消耗。
@@ -474,10 +558,27 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 	if err != nil {
 		return nil, fmt.Errorf("读取试验场归档运行模式失败: %w", err)
 	}
-	query := `SELECT id, task_type, model, prompt, params_json, status, output_text,
-	                 artifact_meta_json, COALESCE(node_id, ''), mode, created_at
-	          FROM playground_tasks WHERE mode = ?`
-	args := []any{string(mode)}
+	var query string
+	var args []any
+	if keepFull {
+		query = `SELECT id, task_type, model, prompt, params_json, status, output_text, 0,
+		                artifact_meta_json, COALESCE(node_id, ''), mode, created_at
+		         FROM playground_tasks WHERE mode = ?`
+		args = []any{string(mode)}
+	} else {
+		// 非详情列表模式在 SQL 层直接拦截超大内联 data: URI，避免将数 MB~十余 MB base64 整段读入 Go 内存再丢弃。
+		byteLenExpr := `LENGTH(CAST(output_text AS BLOB))`
+		if s.store.Dialect == db.DialectPostgres {
+			byteLenExpr = `OCTET_LENGTH(output_text)`
+		}
+		cond := byteLenExpr + ` > ? AND LOWER(SUBSTR(LTRIM(output_text), 1, 5)) = 'data:'`
+		query = `SELECT id, task_type, model, prompt, params_json, status,
+		                CASE WHEN ` + cond + ` THEN '' ELSE output_text END,
+		                CASE WHEN ` + cond + ` THEN ` + byteLenExpr + ` ELSE 0 END,
+		                artifact_meta_json, COALESCE(node_id, ''), mode, created_at
+		         FROM playground_tasks WHERE mode = ?`
+		args = []any{PlaygroundArtifactTrimBytes, PlaygroundArtifactTrimBytes, string(mode)}
+	}
 	if cleanType := strings.ToLower(strings.TrimSpace(taskType)); cleanType != "" && cleanType != "all" {
 		query += ` AND task_type = ?`
 		args = append(args, cleanType)
@@ -495,9 +596,10 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 	for rows.Next() {
 		var t PlaygroundTask
 		var paramsJSON, metaJSON string
+		var sqlTrimmedBytes int
 		if scanErr := rows.Scan(
 			&t.ID, &t.TaskType, &t.Model, &t.Prompt, &paramsJSON, &t.Status,
-			&t.OutputText, &metaJSON, &t.NodeID, &t.Mode, &t.CreatedAt,
+			&t.OutputText, &sqlTrimmedBytes, &metaJSON, &t.NodeID, &t.Mode, &t.CreatedAt,
 		); scanErr != nil {
 			return nil, scanErr
 		}
@@ -513,6 +615,11 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 			t.ArtifactMeta = map[string]any{}
 		}
 		if !keepFull {
+			if sqlTrimmedBytes > 0 {
+				t.OutputText = fmt.Sprintf("[已省略 %d 字节内联媒体数据，传 include_artifacts=true 获取完整体]", sqlTrimmedBytes)
+				t.ArtifactMeta["output_original_bytes"] = sqlTrimmedBytes
+				t.ArtifactMeta["artifact_truncated"] = true
+			}
 			trimPlaygroundTaskArtifacts(&t)
 		}
 		items = append(items, t)
@@ -543,7 +650,11 @@ func trimPlaygroundTaskArtifacts(t *PlaygroundTask) {
 }
 
 func isLargeDataURI(s string) bool {
-	return len(s) > PlaygroundArtifactTrimBytes && strings.HasPrefix(strings.TrimSpace(s), "data:")
+	if len(s) <= PlaygroundArtifactTrimBytes {
+		return false
+	}
+	trimmed := strings.TrimSpace(s)
+	return len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:")
 }
 
 func trimLargeDataURIsInValue(v any) (any, bool) {

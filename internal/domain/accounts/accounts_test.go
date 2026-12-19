@@ -39,6 +39,8 @@ func newTestEnv(t *testing.T, mode core.RuntimeMode, opts ...ServiceOption) (*Se
 		BillingReconcileIntervalSec: 900,
 	}
 	svc := NewService(store, vault, memBus, settings, opts...)
+	// LIFO 清理顺序：先优雅退出后台静默配额协程，再关闭数据库连接与临时目录。
+	t.Cleanup(svc.Shutdown)
 	return svc, store, vault, memBus
 }
 

@@ -219,7 +219,7 @@ func ToAccelerator(gpuType string) string {
 		return "V5E1"
 	case strings.Contains(upper, "V6E1"):
 		return "V6E1"
-	case strings.Contains(upper, "NONE") || upper == "":
+	case IsCPUAccelerator(upper) || strings.Contains(upper, "NONE"):
 		return "NONE"
 	default:
 		return "T4"

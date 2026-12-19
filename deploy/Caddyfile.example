@@ -2,19 +2,19 @@
 # 单机全能模式直接转发 127.0.0.1:8765；高并发分离模式可将 /v1/* 与 /mcp 分流至独立推理网关集群
 # 若前方还有 CDN 或外层负载均衡，请在全局 servers 块配置 trusted_proxies，勿手工覆写 X-Forwarded-Proto/X-Real-IP
 your-domain.example.com {
-    # 大体积视频与音频推理接口、实时事件流及交互终端不启用压缩缓冲，并清除客户端伪造的 X-Real-IP
-    @streaming path /v1/* /api/racer/stream /api/workbench/ws/* /api/workbench/*/terminal /mcp
-    handle @streaming {
-        reverse_proxy 127.0.0.1:8765 {
-            flush_interval -1
-            header_up -X-Real-IP
-        }
-    }
+	# 大体积视频与音频推理接口、实时事件流及交互终端不启用压缩缓冲，并清除客户端伪造的 X-Real-IP
+	@streaming path /v1/* /api/racer/stream /api/workbench/ws/* /api/workbench/*/terminal /mcp
+	handle @streaming {
+		reverse_proxy 127.0.0.1:8765 {
+			flush_interval -1
+			header_up -X-Real-IP
+		}
+	}
 
-    handle {
-        encode zstd gzip
-        reverse_proxy 127.0.0.1:8765 {
-            header_up -X-Real-IP
-        }
-    }
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:8765 {
+			header_up -X-Real-IP
+		}
+	}
 }

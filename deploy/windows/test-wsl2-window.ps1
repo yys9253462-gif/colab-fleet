@@ -255,6 +255,40 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
         if ($session.Worker -or $session.Lock) { throw 'working 阶段用户确认关窗后未清理工作进程或安装锁' }
         if (Get-Process -Id $workerId -ErrorAction SilentlyContinue) { throw 'working 阶段确认关窗后工作进程仍残留' }
 
+        # S62：Receive-Progress 扩展凭据脱敏必须拦截 api_key / cookie / hf_ / ghp_ 等敏感字样。
+        foreach ($secretMsg in @(
+            '请求失败 api_key=my_secret_value_1234',
+            '鉴权失败 cookie=sessionid_abc123',
+            ('令牌泄漏 ' + 'hf_' + '1234567890abcdef1234'),
+            ('仓库令牌 ' + 'ghp_' + '1234567890abcdef1234')
+        )) {
+            $evtLine = 'NEXUS_EVENT ' + (@{type='error'; stage='panel'; message=$secretMsg} | ConvertTo-Json -Compress)
+            Receive-Progress $evtLine
+            if ($controls.Message.Text -match 'my_secret_value|sessionid_abc123|1234567890abcdef') {
+                throw "S62 窗口进度脱敏遗漏敏感凭据：$($controls.Message.Text)"
+            }
+        }
+
+        # S62：Update-Window 管道读取抛出 IOException 时不得穿透 DispatcherTimer 导致未处理崩溃。
+        $faultSource = [Threading.Tasks.TaskCompletionSource[string]]::new()
+        $faultSource.SetException([IO.IOException]::new('模拟管道中断'))
+        $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -Command exit 0')
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $dummyProc = [Diagnostics.Process]::Start($psi)
+        [void]$dummyProc.WaitForExit(5000)
+        $session.Worker = $dummyProc
+        $session.NextLine = $faultSource.Task
+        $session.ReceivedProgress = $true
+        $session.Mode = 'working'
+        try {
+            Update-Window
+        } catch {
+            throw "S62 Update-Window 吞错保护缺失，管道 IOException 穿透崩溃：$($_.Exception.Message)"
+        }
+        if ($null -ne $session.NextLine) {
+            throw 'S62 管道异常后未清空 NextLine'
+        }
+
         # 验证 Start-WindowWorkerProcess 绑定 Win32 Job Object：强制回收父工作进程时同步终止孙进程树无孤儿残留。
         $grandChildPidFile = Join-Path $directory 'grandchild.pid'
         $treeScript = @"

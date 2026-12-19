@@ -76,6 +76,7 @@ type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PlaygroundTask = components["schemas"]["PlaygroundTask"];
 type GatewayPingResult = components["schemas"]["GatewayPingResult"];
 type GatewayKeyCreateResult = components["schemas"]["GatewayKeyCreateResult"];
+type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
 
 type ActiveTab = PlaygroundTabKey;
 
@@ -129,6 +130,11 @@ const tasksQuery = useQuery({
   queryKey: ["playground-tasks"],
   queryFn: () =>
     apiFetch<{ items: PlaygroundTask[] | null; total: number }>("/api/gateway/playground/tasks?limit=100")
+});
+const poolNodesQuery = useQuery({
+  queryKey: ["pool-nodes"],
+  queryFn: ({ signal }) => apiFetch<ListNodesOutputBody>("/api/pool/nodes", { signal }),
+  enabled: computed(() => activeTab.value === "image")
 });
 
 // 严格仅保留当前活跃（运行中/就绪/拉起中）的模型，杜绝停服死模型混排误导
@@ -253,6 +259,28 @@ const modalityMismatchDep = computed(() => {
   const depTab = getDepTab(selectedDep.value);
   if (activeTab.value === "transcription" && (depTab === "transcription" || (depTab === "audio" && supportsTranscription(selectedDep.value)))) return null;
   return depTab !== activeTab.value ? selectedDep.value : null;
+});
+
+function inferVramFromGpuLabel(label?: string | null): number | null {
+  const m = String(label || "").match(/(?:^|[^0-9])(16|24|40|48|80|96)\s*GB\b/i);
+  if (m) return Number(m[1]);
+  if (/\bL4\b/i.test(String(label || ""))) return 24;
+  if (/\bT4\b/i.test(String(label || ""))) return 16;
+  return null;
+}
+
+const selectedImageNodeInfo = computed<{ vramGb: number | null; gpuType: string | null }>(() => {
+  const dep = selectedDep.value;
+  if (!dep || activeTab.value !== "image") return { vramGb: null, gpuType: null };
+  const rawNodes = (poolNodesQuery.data.value as { items?: Array<Record<string, unknown>> } | undefined)?.items ?? [];
+  const matched = rawNodes.find((item) => item?.id === dep.node_id && typeof item?.vram_total_gb === "number");
+  if (matched) {
+    return {
+      vramGb: Number(matched.vram_total_gb) || null,
+      gpuType: typeof matched.gpu_type === "string" ? matched.gpu_type : null
+    };
+  }
+  return { vramGb: inferVramFromGpuLabel(dep.node_name), gpuType: null };
 });
 
 const { apiKeyInput, invalidateKey, receiveDeploymentKey, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
@@ -448,9 +476,14 @@ const quickIssueKeyMutation = useMutation({
       }
     }),
   onSuccess: (res) => {
-    apiKeyInput.value = res.raw_key;
-    keyEditorOpen.value = false;
-    ui.notify("success", "已签发试验场会话密钥并自动保活", "当前标签页切页与刷新均保留，避免重复签发");
+    // 若请求飞行期间用户已手动填写或选中其他密钥，不静默覆盖当前选中密钥。
+    if (!apiKeyInput.value.trim()) {
+      apiKeyInput.value = res.raw_key;
+      keyEditorOpen.value = false;
+      ui.notify("success", "已签发试验场会话密钥并自动保活", "当前标签页切页与刷新均保留，避免重复签发");
+    } else {
+      ui.notify("info", "新临时密钥已签发并存入密钥库", "已保留您当前手选的密钥，可随时在密钥抽屉切换");
+    }
     void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
   },
   onError: (err) => {
@@ -926,6 +959,8 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-prompt="prefillPrompt"
       :online-chat-models="onlineChatModels"
+      :node-vram-gb="selectedImageNodeInfo.vramGb"
+      :node-gpu-type="selectedImageNodeInfo.gpuType"
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"
@@ -951,6 +986,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       :protocol="deploymentAudioProtocol(audioDeployment?.gateway_access?.protocol, audioDeployment?.tuning_protocol)"
       :deployment-pending="depsQuery.isLoading.value && !depsQuery.data.value"
       :prefill-prompt="prefillPrompt"
+      :prefill-language="prefillLang"
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"
@@ -958,6 +994,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     />
     <TranscriptionPanel
       v-else-if="!unavailableModel && activeTab === 'transcription'"
+      :key="selectedModel"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
@@ -1012,11 +1049,18 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
   grid-template-columns: minmax(0,1fr);
 }
 .playground-page[data-mode="image"] { --studio-tint: 127 78 234; --studio-color: #6b37cb; }
+/* 全端（含 1440px 桌面端与移动端）均在有通知且存在历史操作区时保留页尾留白与滚动避让边距，避免末条记录操作按钮被吐司压住。 */
+.playground-page.has-notices:has(.history-actions) {
+  padding-bottom: calc(11.5rem * var(--nexus-font-scale));
+}
+.playground-page :deep(.history-actions button) {
+  scroll-margin-block: 5.5rem 2.5rem;
+}
+.playground-page.has-notices :deep(.history-actions button) {
+  scroll-margin-bottom: calc(12.5rem * var(--nexus-font-scale));
+}
 @media (max-width: 1023px) {
-  /* 手机底栏上方最多叠两条通知，保留末条记录操作区可滚入的空间。 */
-  .playground-page.has-notices:has(.history-actions) {
-    padding-bottom: calc(11.5rem * var(--nexus-font-scale));
-  }
+  /* 手机底栏上方最多叠两条通知，额外叠加上底栏与安全区高度。 */
   .playground-page :deep(.history-actions button) {
     scroll-margin-block: 5.5rem calc(6.5rem + env(safe-area-inset-bottom, 0px));
   }

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -34,10 +35,36 @@ def is_legal_file(relative):
 
 
 def go(*args, **env):
+    # GONOSUMDB="none" 与 GONOPROXY="none" 显式阻断回落 GOPRIVATE，确保走官方代理与校验和库。
     build_env = dict(os.environ, GOPROXY="https://proxy.golang.org", GONOSUMDB="none",
                      GONOPROXY="none", GOSUMDB="sum.golang.org", GOWORK="off")
     return subprocess.check_output(["go", *args], cwd=ROOT, env={**build_env, **env},
                                    encoding="utf-8")
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+        return True
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return bool(getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def compute_go_zip_dirhash(zip_path: Path) -> str:
+    """按 Go 官方 dirhash.Hash1 规范重算模块 ZIP 目录哈希，跳过 '/' 结尾的目录条目。"""
+    hashes = hashlib.sha256()
+    with zipfile.ZipFile(zip_path) as module:
+        for member in sorted(module.namelist()):
+            if member.endswith("/"):
+                continue
+            with module.open(member) as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            hashes.update(f"{digest}  {member}\n".encode())
+    return "h1:" + base64.b64encode(hashes.digest()).decode()
 
 
 def add(archive, name, data, compressed=True):
@@ -106,17 +133,15 @@ def collect_go(archive, buf, build_dir):
         src = Path(item["Zip"])
         buf.append(f"\nGo 模块 {name} {version}\nhttps://pkg.go.dev/{name}@{version}\n{expected}\n")
         with zipfile.ZipFile(src) as module:
-            # 重算 Go 官方 h1 目录哈希，保证附件复制的实际字节对应 go.sum。
-            hashes = hashlib.sha256()
+            # 重算 Go 官方 h1 目录哈希，保证附件复制的实际字节对应 go.sum，并跳过目录条目。
+            if compute_go_zip_dirhash(src) != expected:
+                raise RuntimeError(f"模块缓存校验失败 {name}@{version}")
             for member in sorted(module.namelist()):
-                with module.open(member) as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                hashes.update(f"{digest}  {member}\n".encode())
+                if member.endswith("/"):
+                    continue
                 parts = member.split(f"@{version}/", 1)
                 if len(parts) == 2 and is_legal_file(parts[1]):
                     notice(buf, parts[1], module.read(member))
-            if "h1:" + base64.b64encode(hashes.digest()).decode() != expected:
-                raise RuntimeError(f"模块缓存校验失败 {name}@{version}")
         add(archive, f"go-modules/{name}@{version}.zip", src, compressed=False)
     return len(modules)
 
@@ -152,7 +177,11 @@ def production_packages():
         deps.update(optional)
         deps.update(manifest.get("peerDependencies", {}))
         if parent != WEB:
-            found[(manifest["name"], manifest["version"])] = (parent, manifest)
+            key = (manifest["name"], manifest["version"])
+            prev = found.get(key)
+            if prev is not None and prev[0] != parent:
+                raise RuntimeError(f"检测到同名同版依赖的多份物理路径冲突：{key[0]}@{key[1]}")
+            found[key] = (parent, manifest)
         for name in sorted(deps):
             resolved = installed_package(parent, name)
             if resolved:
@@ -180,13 +209,23 @@ def collect_web(archive, buf):
         prefix = f"npm/{name}@{version}"
         buf.append(f"\n前端组件 {name} {version}\n{url}\n{manifest.get('license', '')}\n")
         notices = []
-        for path, subdirs, files in os.walk(directory):
-            subdirs[:] = sorted(d for d in subdirs if d not in {"node_modules", ".git", ".bin"})
+        root_real = directory.resolve()
+        for path, subdirs, files in os.walk(directory, followlinks=False):
+            kept_subdirs = []
+            for d in sorted(subdirs):
+                if d in {"node_modules", ".git", ".bin"}:
+                    continue
+                sub = Path(path) / d
+                sub_rel = sub.relative_to(directory).as_posix()
+                if _is_reparse_or_link(sub) or not sub.resolve().is_relative_to(root_real):
+                    raise RuntimeError(f"依赖中发现目录符号链接、联接点或越界路径 {name}/{sub_rel}")
+                kept_subdirs.append(d)
+            subdirs[:] = kept_subdirs
             for file in sorted(files):
                 source = Path(path) / file
                 relative = source.relative_to(directory).as_posix()
-                if source.is_symlink():
-                    raise RuntimeError(f"依赖中发现意外文件链接 {name}/{relative}")
+                if _is_reparse_or_link(source) or not source.resolve().is_relative_to(root_real):
+                    raise RuntimeError(f"依赖中发现意外文件链接或越界路径 {name}/{relative}")
                 add(archive, f"{prefix}/{relative}", source)
                 if is_legal_file(relative):
                     notices.append((relative, source.read_bytes()))

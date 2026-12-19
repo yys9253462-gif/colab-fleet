@@ -96,17 +96,21 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 			return NodeResetResponse{}, fmt.Errorf("实时模式未挂载远端执行器，无法重置节点")
 		}
 		script := runtimes.RenderNodeReset(sourceType != "ssh", req.ClearCache, req.Force)
-		stdout, stderr, code, execErr := s.executor.ExecNodeCommand(ctx, cleanID, script, 90*time.Second)
+		resetTimeout := 90 * time.Second
+		if req.ClearCache {
+			resetTimeout = 180 * time.Second
+		}
+		stdout, stderr, code, execErr := s.executor.ExecNodeCommand(ctx, cleanID, script, resetTimeout)
 		parsed := parseNodeResetOutput(stdout)
 		parsed.Logs = append(parsed.Logs, nonEmptyLines(stderr)...)
 		if execErr != nil || code != 0 || !strings.Contains(stdout, runtimes.NodeResetDoneMarker) {
 			reason := strings.TrimSpace(fmt.Sprintf("%s %s", redactSecrets(fmt.Sprint(execErr)), trimSnippet(stderr, 200)))
-			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口，
+			// 进程可能已被部分结束：部署记录按"已下线"回写并同步清除陈旧显存遥测，避免空卡被残留高显存锁死，
 			// 同时立即清除节点观测与隧道缓存并落盘失败审计，确保真实清杀与下线有迹可循。
-			if parsed.KilledProcesses > 0 {
+			if parsed.KilledProcesses > 0 || parsed.KillingStarted {
 				auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 				defer auditCancel()
-				if _, writeErr := s.settleGPUChange(auditCtx, cleanID, mode, deps); writeErr != nil {
+				if _, writeErr := s.settleResetTelemetryOnFailure(auditCtx, cleanID, mode, deps, parsed); writeErr != nil {
 					s.writeAudit(auditCtx, actor, "pool.node_reset", cleanID, "failed",
 						fmt.Sprintf("重置中途失败（退出码 %d）：已杀 %d 个推理进程，但回写停服 %d 个部署失败（%v）；原因：%s", code, parsed.KilledProcesses, len(deps), writeErr, reason))
 					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
@@ -115,7 +119,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 					s.onNodeReset(cleanID)
 				}
 				s.writeAudit(auditCtx, actor, "pool.node_reset", cleanID, "failed",
-					fmt.Sprintf("重置中途失败（退出码 %d）：已杀 %d 个推理进程并下线 %d 个部署，已清节点缓存；原因：%s", code, parsed.KilledProcesses, len(deps), reason))
+					fmt.Sprintf("重置中途失败（退出码 %d）：已杀 %d 个推理进程并下线 %d 个部署，已清节点缓存并重置旧显存遥测；原因：%s", code, parsed.KilledProcesses, len(deps), reason))
 			}
 			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%s", code, reason)
 		}
@@ -178,11 +182,24 @@ WHERE id = ? AND mode = ? AND status IN ('running', 'warm')`,
 		// 仍须兜底独立提交停服与密钥回收，严禁让远端已杀死的模型恢复为活跃路由。
 		if !errors.Is(err, ErrConflict) {
 			if _, settleErr := s.settleGPUChange(fallbackCtx, cleanID, mode, deps); settleErr == nil {
+				// 兜底停服成功后尽力将陈旧显存标记为未观测（无残留进程时清零），防止空卡被旧高显存锁死。
+				vramCleared := false
+				if out.RemainingGPUProcess == 0 {
+					if _, clrErr := s.store.SQL.ExecContext(fallbackCtx, `UPDATE pool_nodes
+SET vram_used_gb = 0, vram_used_observed = FALSE, gpu_util_percent = 0, gpu_util_observed = FALSE, gpu_temperature_c = NULL, updated_at = ?
+WHERE id = ? AND mode = ? AND status IN ('running', 'warm')`, core.UTCNowISO(), cleanID, mode); clrErr == nil {
+						vramCleared = true
+					}
+				}
 				if s.onNodeReset != nil {
 					s.onNodeReset(cleanID)
 				}
+				vramNote := "库内显存待下次心跳刷新"
+				if vramCleared {
+					vramNote = "已清除陈旧显存占用待刷新"
+				}
 				s.writeAudit(fallbackCtx, actor, "pool.node_reset", cleanID, "failed",
-					fmt.Sprintf("节点已重置（已杀 %d 个推理进程并下线 %d 个部署，已清节点缓存），但显存回写失败：%v", out.KilledProcesses, len(deps), err))
+					fmt.Sprintf("节点已重置（已杀 %d 个推理进程并下线 %d 个部署，已清服务端观测缓存，%s），但原显存回写失败：%v", out.KilledProcesses, len(deps), vramNote, err))
 				return NodeResetResponse{}, fmt.Errorf("节点已重置并下线旧部署，但显存回写失败，请刷新显卡信息：%w", err)
 			} else {
 				s.writeAudit(fallbackCtx, actor, "pool.node_reset", cleanID, "failed",
@@ -214,11 +231,60 @@ WHERE id = ? AND mode = ? AND status IN ('running', 'warm')`,
 }
 
 type nodeResetParsed struct {
+	KillingStarted      bool
 	KilledProcesses     int
 	RemainingGPUProcess int
 	VRAMUsedGB          *float64
 	VRAMTotalGB         *float64
 	Logs                []string
+}
+
+// settleResetTelemetryOnFailure 在远端重置中途失败但已触发进程清理时，同事务推进显卡版本号、下线活跃部署并清除陈旧显存占用。
+func (s *Service) settleResetTelemetryOnFailure(ctx context.Context, nodeID, mode string, deps []activeNodeDeployment, parsed nodeResetParsed) (int64, error) {
+	s.bumpNodeEpoch(nodeID)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	var resetUsed any = parsed.VRAMUsedGB
+	if parsed.VRAMUsedGB == nil && parsed.RemainingGPUProcess == 0 {
+		resetUsed = 0
+	}
+	var revision int64
+	err := db.RunWithRetry(wctx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(wctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		err = tx.QueryRowContext(wctx, `UPDATE pool_nodes
+SET gpu_revision = gpu_revision + 1,
+    gpu_sample_revision = gpu_revision + 1,
+    vram_used_gb = COALESCE(?, vram_used_gb),
+    vram_total_gb = COALESCE(?, vram_total_gb),
+    vram_used_observed = ?,
+    gpu_util_percent = 0,
+    gpu_util_observed = FALSE,
+    gpu_temperature_c = NULL,
+    updated_at = ?
+WHERE id = ? AND mode = ? AND status IN ('running', 'warm') RETURNING gpu_revision`,
+			resetUsed, parsed.VRAMTotalGB, parsed.VRAMUsedGB != nil, core.UTCNowISO(), nodeID, mode).Scan(&revision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: 显卡已下线或运行模式已变化", ErrConflict)
+		}
+		if err != nil {
+			return err
+		}
+		if err = stopReplacedInTx(wctx, tx, deps); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return 0, fmt.Errorf("旧模型进程已清理，但节点或部署状态回写失败，请核对在线模型：%w", err)
+	}
+	for _, d := range deps {
+		s.resetProbeFailure(d.ID)
+	}
+	return revision, nil
 }
 
 func parseNodeResetOutput(stdout string) nodeResetParsed {
@@ -227,6 +293,8 @@ func parseNodeResetOutput(stdout string) nodeResetParsed {
 		line := strings.TrimSpace(raw)
 		switch {
 		case line == "" || line == runtimes.NodeResetDoneMarker:
+		case line == "__NEXUS_RESET_KILLING__" || strings.HasPrefix(line, "__NEXUS_RESET_KILLING__:"):
+			p.KillingStarted = true
 		case strings.HasPrefix(line, "__NEXUS_RESET_KILLED__:"):
 			p.KilledProcesses, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_RESET_KILLED__:")))
 		case strings.HasPrefix(line, "__NEXUS_RESET_REMAINING__:"):
@@ -235,11 +303,11 @@ func parseNodeResetOutput(stdout string) nodeResetParsed {
 			parts := strings.Split(strings.TrimPrefix(line, "__NEXUS_RESET_GPU__:"), ",")
 			if len(parts) >= 2 {
 				if used, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil && used >= 0 && used < 1<<40 {
-					v := float64(int(used/1024*10+0.5)) / 10
+					v := roundTo(used/1024.0, 2)
 					p.VRAMUsedGB = &v
 				}
 				if tot, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && tot > 0 && tot < 1<<40 {
-					v := float64(int(tot/1024*10+0.5)) / 10
+					v := roundTo(tot/1024.0, 2)
 					p.VRAMTotalGB = &v
 				}
 			}

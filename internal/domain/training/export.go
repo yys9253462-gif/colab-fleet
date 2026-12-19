@@ -197,7 +197,7 @@ func (s *Service) save(ctx context.Context, j Job) (keepLease bool) {
 		case registered:
 			warning = "重启前的云盘保存结果未能确认，请到云盘核对"
 		case strings.TrimSpace(problem) != "":
-			warning = "云盘保存失败：" + strings.TrimSpace(problem)
+			warning = "云盘保存失败：" + sanitizeTrainingPublicText(problem, 200)
 		case strings.TrimSpace(path) == "":
 			warning = "未确认谷歌云盘保存位置，请到云盘核对"
 		default:
@@ -223,7 +223,8 @@ func (s *Service) save(ctx context.Context, j Job) (keepLease bool) {
 	if s.isShuttingDown() || ctx.Err() != nil {
 		return
 	}
-	sample, sampleErr := s.publishTrainingSample(ctx, j, out)
+	_, sampleErr := s.publishTrainingSample(ctx, j, out)
+	hasSample := sampleErr == nil
 	if sampleErr != nil {
 		if s.isShuttingDown() || ctx.Err() != nil {
 			return
@@ -326,7 +327,13 @@ func (s *Service) save(ctx context.Context, j Job) (keepLease bool) {
 				}
 				return
 			}
-			if _, err := s.voices.RegisterTrainedVoice(finish, j.VoiceID, j.Name, spec.Label+" 训练任务 "+j.ID, spec.ID, sample); err != nil {
+			var sampleBytes []byte
+			if hasSample {
+				if b, readErr := readRegularFileNoFollow(filepath.Join(s.jobDir(j.ID), "sample.wav"), maxSampleBytes); readErr == nil {
+					sampleBytes = b
+				}
+			}
+			if _, err := s.voices.RegisterTrainedVoice(finish, j.VoiceID, j.Name, spec.Label+" 训练任务 "+j.ID, spec.ID, sampleBytes); err != nil {
 				if newDirectory != nil {
 					// 使用独立短超时上下文而非已可能耗尽的 finish，确保停机取消或登记超时后可靠清理 4~8 GiB 未登记目录。
 					cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -444,11 +451,12 @@ func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, driv
 		slog.Warn("记录训练归档完成状态失败，准备退避重试", "job", j.ID, "attempt", attempt+1, "error", err)
 	}
 
-	// 最终登记结果已可独立恢复。用 finished_at 标记无需显卡的收尾任务，不误判为失败。
+	// 最终登记结果已可独立恢复。用 finished_at 标记无需显卡的收尾任务，不误判为失败；落库错误须脱敏屏蔽底层 SQL。
 	pendingCtx, cancelPending := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelPending()
+	safeLastErr := sanitizeTrainingPersistedError(lastErr)
 	if err := s.updateSaving(pendingCtx, j.ID, "message=?, error=?, drive_path=?, lora_bytes=?, finished_at=?",
-		"归档已保存，等待重试写入完成状态", lastErr.Error(), drivePath, loraBytes, s.sharedNowISO(pendingCtx)); err != nil {
+		"归档已保存，等待重试写入完成状态", safeLastErr, drivePath, loraBytes, s.sharedNowISO(pendingCtx)); err != nil {
 		return errors.Join(lastErr, err)
 	}
 	return lastErr
@@ -525,7 +533,7 @@ func (s *Service) SegmentAudio(ctx context.Context, id string, idx int) ([]byte,
 	return buf.Bytes(), nil
 }
 
-// Sample 返回训练完成后的试听录音。
+// Sample 返回训练完成后的试听录音（使用防符号链接、防管道阻塞限长读取）。
 func (s *Service) Sample(ctx context.Context, id string) ([]byte, error) {
 	job, err := s.Get(ctx, id)
 	if err != nil {
@@ -534,7 +542,7 @@ func (s *Service) Sample(ctx context.Context, id string) ([]byte, error) {
 	if !job.HasSample {
 		return nil, ErrNotFound
 	}
-	b, err := os.ReadFile(filepath.Join(s.jobDir(id), "sample.wav"))
+	b, err := readRegularFileNoFollow(filepath.Join(s.jobDir(id), "sample.wav"), maxSampleBytes)
 	if err != nil || len(b) == 0 {
 		return nil, ErrNotFound
 	}

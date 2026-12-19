@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
@@ -20,6 +21,32 @@ func matchesModelDeployLike(modelName, deployLike string) bool {
 		return true
 	}
 	return strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), needle)
+}
+
+// matchesModelSpec 依据模型目录内置契约与精确候选用例判定某部署是否支持目标训练模型，
+// 防止 Qwen3-TTS-12Hz-1.7B-Base 等仅支持克隆、不支持 LoRA 试听的变体被误命中。
+func matchesModelSpec(modelName string, spec ModelSpec) bool {
+	trimmed := strings.TrimSpace(modelName)
+	if trimmed == "" {
+		return false
+	}
+	if ctrl := catalog.BuiltinAudioControls(trimmed); ctrl.IsKnown() {
+		return ctrl.TrainFamily != "" && strings.EqualFold(ctrl.TrainFamily, spec.ID)
+	}
+	low := strings.ToLower(trimmed)
+	if spec.ID == "qwen3tts" && strings.Contains(low, "base") {
+		return false
+	}
+	patterns := spec.DeployLikes
+	if len(patterns) == 0 && spec.DeployLike != "" {
+		patterns = []string{spec.DeployLike}
+	}
+	for _, pat := range patterns {
+		if matchesModelDeployLike(trimmed, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 func isTransitionalDeploymentStatus(status string) bool {
@@ -156,7 +183,7 @@ func (s *Service) reserveNodeWithVoiceCheck(ctx context.Context, nodeID string, 
 			if isTransitionalDeploymentStatus(d.status) {
 				return fmt.Errorf("%w: 这张卡上正有模型部署进行中（%s），请等部署完成或停止后再训练", ErrConflict, label)
 			}
-			if !matchesModelDeployLike(d.modelName, spec.DeployLike) {
+			if !matchesModelSpec(d.modelName, spec) {
 				return fmt.Errorf("%w: 这张卡上还运行着其他活跃模型（%s），继续训练会引发显存冲突，请先停服或更换其他卡", ErrConflict, label)
 			}
 		}
@@ -196,7 +223,13 @@ func (s *Service) finishPendingLaunch(ctx context.Context, id, status, message, 
 func (s *Service) rejectLaunch(ctx context.Context, id string, cause error) (Job, error) {
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := s.finishPendingLaunch(dbCtx, id, StatusReview, "启动未完成，可检查后重试", ""); err != nil {
+	msg := "启动未完成，可检查后重试"
+	if cause != nil {
+		if reason := sanitizeTrainingPublicText(cause.Error(), 240); reason != "" {
+			msg = "启动未完成：" + reason
+		}
+	}
+	if err := s.finishPendingLaunch(dbCtx, id, StatusReview, msg, ""); err != nil {
 		if !errors.Is(err, ErrConflict) {
 			lease, _ := leaseFrom(ctx)
 			s.watch(id, lease)

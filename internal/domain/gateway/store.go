@@ -20,6 +20,26 @@ type circuitState struct {
 	openUntil     time.Time
 	lastFailureAt time.Time
 	lastErrText   string
+	openEpoch     uint64
+	halfOpen      bool
+	probeInFlight bool
+	probeDeadline time.Time
+	probeEpoch    uint64
+}
+
+const rpmShardCount = 32
+
+// rpmRingBuffer 为单把密钥维护 O(1) 零分配的 1 分钟滑动窗口环形缓冲区（存 UnixNano）。
+type rpmRingBuffer struct {
+	buf   []int64
+	head  int
+	count int
+}
+
+type rpmShard struct {
+	mu        sync.Mutex
+	windows   map[string]*rpmRingBuffer
+	lastSweep time.Time
 }
 
 type nodeLatencyCacheEntry struct {
@@ -146,13 +166,18 @@ type Service struct {
 	streamIdleTimeout   time.Duration
 	lastUsedInterval    time.Duration
 
-	rrCursor atomic.Uint64
-	inflight sync.Map // map[string]*atomic.Int64：热路径无锁记录各节点实时在途请求数
+	rrCursor           atomic.Uint64
+	inflight           sync.Map // map[string]*inFlightCounterEntry：热路径无锁记录各节点实时在途请求数
+	lastStalePruneUnix atomic.Int64
 
-	circuitMu sync.RWMutex
-	circuits  map[string]*circuitState
+	circuitMu             sync.RWMutex
+	circuits              map[string]*circuitState
+	circuitGlobalEpoch    uint64
+	circuitNodeResetEpoch map[string]uint64
+	circuitOpenEpoch      map[string]uint64
 
 	rpmMu           sync.Mutex
+	rpmShards       [rpmShardCount]rpmShard
 	voiceCache      voiceCache
 	voiceLoraDir    string
 	loraPusher      LoraPusher
@@ -164,18 +189,26 @@ type Service struct {
 	sharedRate      bus.SharedRateCounter
 	// sharedRateDownUntil 共享计数失败后的冷却截止时间（UnixNano），冷却期内直接走进程内计数，避免每个请求都等满超时。
 	sharedRateDownUntil atomic.Int64
+	sharedRateProbing   atomic.Bool
+	sharedRateLastWarn  atomic.Int64
 	rpmWindows          map[string][]time.Time
 	rpmLastSweep        time.Time
 
-	lastUsedMu sync.Mutex
-	lastUsedAt map[string]time.Time
+	lastUsedMu    sync.Mutex
+	lastUsedAt    map[string]time.Time
+	lastUsedDirty map[string]string
 
-	cfgMu       sync.RWMutex
-	cachedCfg   GatewayConfig
-	cachedCfgAt time.Time
+	cfgUpdateMu  sync.Mutex
+	cfgMu        sync.RWMutex
+	cachedCfg    GatewayConfig
+	cachedCfgAt  time.Time
+	hasCachedCfg bool
+	cfgVersion   uint64
 
-	latencyMu    sync.RWMutex
-	latencyCache map[string]nodeLatencyCacheEntry
+	latencyMu      sync.RWMutex
+	latencyCache   map[string]nodeLatencyCacheEntry
+	latencyVersion uint64
+	latencyFlights singleflight.Group
 
 	callbackMu      sync.RWMutex
 	onConfigUpdated func()
@@ -204,7 +237,7 @@ func rejectUpstreamRedirect(_ *http.Request, _ []*http.Request) error {
 // NewService 初始化网关领域服务，内置高并发连接池（MaxIdleConns=128, MaxIdleConnsPerHost=32）并禁用环境代理与出站重定向防 SSRF。
 func NewService(store *db.Store, opts ...Option) *Service {
 	transport := &http.Transport{
-		DialContext:         colab.NewServiceDialer(30 * time.Second),
+		DialContext:         colab.NewServiceDialer(10 * time.Second),
 		Proxy:               nil,
 		MaxIdleConns:        128,
 		MaxIdleConnsPerHost: 32,
@@ -216,12 +249,18 @@ func NewService(store *db.Store, opts ...Option) *Service {
 			Transport:     transport,
 			CheckRedirect: rejectUpstreamRedirect,
 		},
-		defaultMode:      core.ModeLive,
-		lastUsedInterval: defaultLastUsedWriteInterval,
-		circuits:         make(map[string]*circuitState),
-		rpmWindows:       make(map[string][]time.Time),
-		lastUsedAt:       make(map[string]time.Time),
-		latencyCache:     make(map[string]nodeLatencyCacheEntry),
+		defaultMode:           core.ModeLive,
+		lastUsedInterval:      defaultLastUsedWriteInterval,
+		circuits:              make(map[string]*circuitState),
+		circuitNodeResetEpoch: make(map[string]uint64),
+		circuitOpenEpoch:      make(map[string]uint64),
+		rpmWindows:            make(map[string][]time.Time),
+		lastUsedAt:            make(map[string]time.Time),
+		lastUsedDirty:         make(map[string]string),
+		latencyCache:          make(map[string]nodeLatencyCacheEntry),
+	}
+	for i := range s.rpmShards {
+		s.rpmShards[i].windows = make(map[string]*rpmRingBuffer)
 	}
 	for _, opt := range opts {
 		if opt != nil {

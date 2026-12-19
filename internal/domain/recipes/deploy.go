@@ -148,7 +148,17 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		return RecipeDeploymentOut{}, err
 	}
 	mode := s.currentMode(ctx)
+	if err := validateNoSensitiveParams(req.Params); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	if err := validatePorts(req.Params); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	if err := validateMediaNumericParams(req.Params); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
 	mergedParams := mergeRecipeParams(rec, req.Params)
+	syncExplicitServicePort(req.Params, mergedParams)
 	protocol, scopes := resolveProtocolAndScopes(rec)
 	if err := validatePorts(mergedParams); err != nil {
 		return RecipeDeploymentOut{}, err
@@ -170,9 +180,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			return RecipeDeploymentOut{}, err
 		}
 		defer releaseRecipe()
-		if err := s.checkDeploymentRecipe(ctx, nil, rec.ID); err != nil {
-			return RecipeDeploymentOut{}, err
+		freshRec, rErr := s.GetRecipe(ctx, rec.ID)
+		if rErr != nil {
+			return RecipeDeploymentOut{}, rErr
 		}
+		rec = freshRec
 	}
 
 	modelName := resolveModelName(rec, mergedParams)
@@ -202,12 +214,12 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		reqHFToken = safeTok
 	}
 	hfEndpoint, hfToken := s.resolveHFEnv(ctx, reqHFToken)
-	if rec.RequiresHFToken && mode == string(core.ModeLive) && hfToken == "" {
-		return RecipeDeploymentOut{}, fmt.Errorf("%w: 该模型属于 HuggingFace 门禁旗舰，请先在部署向导或系统设置中填写 HuggingFace 访问令牌，并确认已在模型主页同意使用协议", ErrBadRequest)
-	}
-	if req.SaveHFToken && reqHFToken != "" {
-		if saveErr := s.saveEncryptedHFToken(ctx, reqHFToken); saveErr != nil {
-			return RecipeDeploymentOut{}, saveErr
+	if rec.RequiresHFToken && mode == string(core.ModeLive) {
+		if hfToken == "" {
+			return RecipeDeploymentOut{}, fmt.Errorf("%w: 该模型属于 HuggingFace 门禁旗舰，请先在部署向导或系统设置中填写 HuggingFace 访问令牌，并确认已在模型主页同意使用协议", ErrBadRequest)
+		}
+		if runtimes.TokenForEndpoint(hfEndpoint, hfToken) == "" {
+			return RecipeDeploymentOut{}, fmt.Errorf("%w: 当前配置了非官方 HuggingFace 镜像站（HF_ENDPOINT），为防止凭据泄漏启动器会自动剥离访问令牌；部署门禁模型请改用官方 https://huggingface.co 或清空镜像地址后重试", ErrBadRequest)
 		}
 	}
 	started, err := s.cloudStartForDeployment(ctx, node.ID, mode)
@@ -236,12 +248,39 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 	var issued *string
 	depID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	intent := deployIntentRecord{
+		DepID:          depID,
+		Kind:           "deploy",
+		Mode:           mode,
+		NodeID:         node.ID,
+		NodeName:       node.Name,
+		RecipeID:       rec.ID,
+		RecipeName:     rec.Name,
+		ModelName:      modelName,
+		Port:           port,
+		ReplacedDepIDs: replacedIDs,
+		Params:         mergedParams,
+		Protocol:       protocol,
+		AccessURL:      accessURL,
+		PublicOrigin:   publicOrigin,
+		FixedModelKey:  req.FixedModelKey,
+		CreatedAt:      now,
+	}
 
 	status := "running"
 	if mode == string(core.ModeLive) {
 		if s.executor == nil {
 			return RecipeDeploymentOut{}, fmt.Errorf("实时云端模式未挂载远端执行器，无法下发部署脚本")
 		}
+	}
+	// 所有本地预检（门禁、脚本渲染、固定密钥、执行器）均通过后再落盘全局令牌，避免失败请求覆盖旧有效令牌。
+	if req.SaveHFToken && reqHFToken != "" {
+		if saveErr := s.saveEncryptedHFToken(ctx, reqHFToken); saveErr != nil {
+			return RecipeDeploymentOut{}, saveErr
+		}
+	}
+	if mode == string(core.ModeLive) {
 		if len(replacedDeps) > 0 {
 			cleanedPorts := map[int]bool{}
 			for _, oldDep := range replacedDeps {
@@ -263,6 +302,10 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			}
 			logs = append(logs, fmt.Sprintf("[%s] 替换模式已先清理目标节点 %d 个旧活跃部署进程释放显存", core.UTCNowISO(), len(replacedDeps)))
 		}
+		// 远端下发前预登记意图（不含任何令牌），防止下发窗口内控制面崩溃重启导致远端成为无主孤儿进程。
+		if intentErr := s.recordDeployIntent(ctx, intent); intentErr != nil {
+			return RecipeDeploymentOut{}, fmt.Errorf("预登记部署意图失败: %w", intentErr)
+		}
 		stdout, stderr, exitCode, execErr := s.executor.ExecNodeCommand(ctx, node.ID, script, 180*time.Second)
 		if execErr != nil || exitCode != 0 {
 			// 旧部署进程已在上面被清理，须先回写停服避免网关继续路由到已死端口，也避免同端口 checkNodePort 误拦自身旧部署。
@@ -281,6 +324,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 				cleanupErr = fmt.Errorf("下发失败后未能回收进程: %w", cleanErr)
 			} else {
 				orphanCleaned = true
+			}
+			if orphanCleaned {
+				s.deleteDeployIntent(cleanCtx, depID)
+			} else {
+				s.markDeployIntentCleanupFailed(cleanCtx, intent)
 			}
 			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
 			if orphanCleaned || (len(replacedDeps) == 0 && strings.Contains(stdout, runtimes.PortGuardDoneMarker)) {
@@ -319,7 +367,6 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		initTuning.ThinkingMode = "auto"
 	}
 	tuningBytes, _ := json.Marshal(initTuning)
-	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 
 	var adoptedFixedKey bool
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -398,6 +445,11 @@ INSERT INTO recipe_deployments (
 		); execErr != nil {
 			return fmt.Errorf("保存部署记录失败: %w", execErr)
 		}
+		if mode == string(core.ModeLive) {
+			if delErr := deleteDeployIntentInTx(ctx, tx, depID); delErr != nil {
+				return fmt.Errorf("清除部署预登记意图失败: %w", delErr)
+			}
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -423,8 +475,13 @@ INSERT INTO recipe_deployments (
 				orphanCleaned = true
 				s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "ok", fmt.Sprintf("写库失败后已自动清理节点 %s 端口 %d 孤儿进程", node.ID, port))
 			}
-			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
-			if orphanCleaned || len(replacedDeps) == 0 {
+			if orphanCleaned {
+				s.deleteDeployIntent(cleanCtx, depID)
+			} else {
+				s.markDeployIntentCleanupFailed(cleanCtx, intent)
+			}
+			// 仅在确认已清理孤儿端口后再原子推进显卡版本，防止孤儿进程仍存活却作废真实显存占用心跳样本。
+			if orphanCleaned {
 				if _, writeErr := s.settleGPUChange(cleanCtx, node.ID, mode, nil); writeErr != nil {
 					extraErrs = append(extraErrs, writeErr)
 				}

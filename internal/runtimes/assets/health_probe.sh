@@ -8,7 +8,7 @@ EXPECTED_LOG='{{EXPECTED_LOG}}'
 {{RUN_PATH}}
 _nexus_home_ok=0
 if [ -z "${NEXUS_RUN_DIR:-}" ]; then
-  if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
+  if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ] && [ -O "$_nh" ]; then
     NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
     _nexus_home_ok=1
   else
@@ -130,8 +130,8 @@ else
       if (st ~ /^Z/) next
       cmd = $0
       sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", cmd)
-      # 排除同行并发健康探针（含新旧版本探针命令行特征）。
-      if (index(cmd, ptag) || index(cmd, "EXPECTED_LOG=") || index(cmd, "__NEXUS_ALIVE__") || index(cmd, "health_probe")) next
+      # 排除同行并发健康探针（含新旧版本探针命令行特征，避免误跳过模型路径中偶然含 health_probe 的推理进程）。
+      if (index(cmd, ptag) || index(cmd, "EXPECTED_LOG=") || index(cmd, "__NEXUS_ALIVE__") || cmd ~ /(^|[\/[:space:]])health_probe([.]sh)?([[:space:]]|$)/) next
       # 排除只读日志查看与文本过滤命令，防止 tail -f 日志触发假存活。
       first = cmd
       sub(/[[:space:]].*$/, "", first)
@@ -139,11 +139,11 @@ else
       if (first ~ /^(tail|cat|head|less|more|grep|egrep|fgrep|awk|gawk|mawk|sed|ps|ss|curl|wc|ls|stat|journalctl)$/) next
       lcmd = tolower(cmd)
       if (fpid != "" && pid == fpid) {
-        if (lcmd !~ /(nexus_train_job|voice_train[.]py)/ && lcmd !~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
+        if (lcmd !~ /(nexus_train_job|voice_train[.]py)/ && lcmd !~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd|nginx|caddy|apache2|httpd|dockerd|containerd|systemd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
           print 1; exit
         }
       }
-      if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|uvicorn|sglang|ollama)/) {
+      if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
         if (cmd ~ pat) {
           print 1; exit
         }
@@ -161,14 +161,14 @@ _nexus_nl=$(printf '\n_')
 _nexus_nl="${_nexus_nl%_}"
 HTTP_CODE="000"
 RESP_BODY=""
-_nexus_raw=$(curl --noproxy '*' -sS -w "${_nexus_nl}%{http_code}" --max-time 5 "http://127.0.0.1:${PORT}${HPATH}" 2>/dev/null) && {
+_nexus_raw=$(curl --noproxy '*' --max-filesize 1048576 -sS -w "${_nexus_nl}%{http_code}" --max-time 5 "http://127.0.0.1:${PORT}${HPATH}" 2>/dev/null) && {
   HTTP_CODE="${_nexus_raw##*"$_nexus_nl"}"
   [ "$_nexus_raw" != "$HTTP_CODE" ] && RESP_BODY="${_nexus_raw%"$_nexus_nl"*}"
 } || HTTP_CODE="000"
 case "${HTTP_CODE:-}" in [0-9][0-9][0-9]) ;; *) HTTP_CODE="000"; RESP_BODY="" ;; esac
 if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "405" ]; then
   ALT_CODE="000"
-  _nexus_alt=$(curl --noproxy '*' -sS -w "${_nexus_nl}%{http_code}" --max-time 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null) && {
+  _nexus_alt=$(curl --noproxy '*' --max-filesize 1048576 -sS -w "${_nexus_nl}%{http_code}" --max-time 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null) && {
     ALT_CODE="${_nexus_alt##*"$_nexus_nl"}"
     if [ "$ALT_CODE" = "200" ]; then
       HTTP_CODE="200"
@@ -188,9 +188,11 @@ if [ "$HTTP_CODE" = "200" ] && [ -n "$RESP_BODY" ]; then
   else
     _nexus_tmp=$(mktemp -d 2>/dev/null || true)
     if [ -n "$_nexus_tmp" ] && [ -d "$_nexus_tmp" ]; then
+      trap 'rm -rf -- "$_nexus_tmp" 2>/dev/null || true' EXIT INT TERM
       printf '%s' "$RESP_BODY" | head -c 65536 > "${_nexus_tmp}/resp.tmp" 2>/dev/null || true
       _nexus_run_model_probe "${_nexus_tmp}/resp.tmp"
       rm -rf -- "$_nexus_tmp" 2>/dev/null || true
+      trap - EXIT INT TERM
     fi
   fi
 fi
@@ -249,9 +251,9 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
       printf '%s\n' "$ERR_HITS"
       echo "--- 日志末尾 ---"
     fi
-    tail -n 40 "$LOG_FILE" 2>/dev/null | tr '\r' '\n' | tail -n 18 || true
+    tail -c 32768 "$LOG_FILE" 2>/dev/null | tail -n 40 | tr '\r' '\n' | tail -n 18 || true
   else
-    tail -n 60 "$LOG_FILE" 2>/dev/null | tr '\r' '\n' | tail -n 30 || true
+    tail -c 32768 "$LOG_FILE" 2>/dev/null | tail -n 60 | tr '\r' '\n' | tail -n 30 || true
   fi
   printf '\n'
 fi

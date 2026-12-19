@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -111,9 +114,9 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		}
 		var res struct {
 			Data []struct {
-				URL      string
-				Base64   string `json:"b64_json"`
-				MimeType string `json:"mime_type"`
+				URL      string          `json:"url"`
+				Base64   base64MediaHead `json:"b64_json"`
+				MimeType string          `json:"mime_type"`
 			}
 			ID, Status, Object string
 			MimeType           string `json:"mime_type"`
@@ -137,10 +140,10 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			if item.MimeType != "" && !isSafeMediaMIME(item.MimeType, kind) {
 				return bad
 			}
-			if item.Base64 == "" && item.URL == "" {
+			if !item.Base64.present && item.URL == "" {
 				return bad
 			}
-			if item.Base64 != "" && !validBase64Media(item.Base64, kind) {
+			if item.Base64.present && !validBase64Media(item.Base64.prefix, kind) {
 				return bad
 			}
 			if item.URL != "" && !validMediaReference(item.URL, kind) {
@@ -151,8 +154,10 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		if strings.Contains(mediaType, "json") || (mediaType == "text/plain" && format != "pcm") || json.Valid(raw) || looksLikeExecutableMarkup(raw) {
 			return bad
 		}
-		// 即使客户端请求原始 PCM，也严禁上游透传非音频/非二进制流类型（如 SVG、XML、脚本等）。
-		if mediaType != "" && !strings.HasPrefix(mediaType, "audio/") && mediaType != "application/octet-stream" {
+		validOgg := isValidOggBOSHeader(raw)
+		// 即使客户端请求原始 PCM，也严禁上游透传非音频/非二进制流类型（如 SVG、XML、脚本等）；
+		// 对标准 OGG/Opus（Go 与上游常标为 application/ogg）在严格通过 RFC 3533 起始页头校验后放行。
+		if mediaType != "" && !strings.HasPrefix(mediaType, "audio/") && mediaType != "application/octet-stream" && !(mediaType == "application/ogg" && validOgg) {
 			return bad
 		}
 		isWAV := hasWAVHeader(body)
@@ -163,12 +168,18 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		if isWAV && format != "" && format != "wav" {
 			return bad
 		}
-		if !strings.HasPrefix(mediaType, "audio/") && mediaType != "application/octet-stream" && format != "pcm" &&
-			!strings.HasPrefix(sniffed, "audio/") && !bytes.HasPrefix(raw, []byte("ID3")) && !bytes.HasPrefix(raw, []byte("fLaC")) {
+		if !strings.HasPrefix(mediaType, "audio/") && mediaType != "application/octet-stream" && !(mediaType == "application/ogg" && validOgg) && format != "pcm" &&
+			!strings.HasPrefix(sniffed, "audio/") && !bytes.HasPrefix(raw, []byte("ID3")) && !bytes.HasPrefix(raw, []byte("fLaC")) && !validOgg {
 			return bad
 		}
 	case "/v1/audio/transcriptions":
-		isJSON := strings.Contains(mediaType, "json") || raw[0] == '{' && (format != "text" || json.Valid(raw))
+		// 当请求 format=text 且上游显式返回 text/plain 时，豁免纯文本正文恰好为合法 JSON 的误判，避免误熔断健康节点。
+		isJSON := strings.Contains(mediaType, "json")
+		if !isJSON && raw[0] == '{' {
+			if format != "text" || (mediaType != "text/plain" && json.Valid(raw)) {
+				isJSON = true
+			}
+		}
 		switch format {
 		case "json", "verbose_json":
 			if !isJSON {
@@ -204,42 +215,177 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		}
 	case "/v1/embeddings":
 		var res struct {
-			Data  []struct{ Embedding json.RawMessage }
-			Error json.RawMessage
+			Data []struct {
+				Embedding embeddingVectorValidator `json:"embedding"`
+			} `json:"data"`
+			Error json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal(raw, &res) != nil || hasResponseError(res.Error) || len(res.Data) == 0 {
 			return bad
 		}
 		for _, item := range res.Data {
-			e := item.Embedding
-			if len(e) == 0 {
-				return bad
-			}
-			switch e[0] {
-			case '[':
-				var values []*float64
-				if json.Unmarshal(e, &values) != nil || len(values) == 0 {
-					return bad
-				}
-				for _, v := range values {
-					if v == nil {
-						return bad
-					}
-				}
-			case '"':
-				var value string
-				if json.Unmarshal(e, &value) != nil {
-					return bad
-				}
-				decoded, err := base64.StdEncoding.DecodeString(value)
-				if err != nil || len(decoded) == 0 || len(decoded)%4 != 0 {
-					return bad
-				}
-			default:
+			if !item.Embedding.valid {
 				return bad
 			}
 		}
 	}
+	return nil
+}
+
+var errInvalidEmbeddingVector = errors.New("无效的向量嵌入数组")
+
+// embeddingVectorValidator 原位流式校验单条向量字段，消除 []*float64 逐元素指针与 json.RawMessage 拷贝造成的内存放大。
+type embeddingVectorValidator struct {
+	valid bool
+}
+
+func (v *embeddingVectorValidator) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errInvalidEmbeddingVector
+	}
+	switch trimmed[0] {
+	case '[':
+		if !validateJSONFiniteFloatArray(trimmed) {
+			return errInvalidEmbeddingVector
+		}
+		v.valid = true
+		return nil
+	case '"':
+		if !validateJSONBase64Float32String(trimmed) {
+			return errInvalidEmbeddingVector
+		}
+		v.valid = true
+		return nil
+	default:
+		return errInvalidEmbeddingVector
+	}
+}
+
+// validateJSONFiniteFloatArray 零分配原位扫描 JSON 数字数组，确保非空、全为有限浮点数且无 null/字符串/嵌套。
+func validateJSONFiniteFloatArray(b []byte) bool {
+	if len(b) < 2 || b[0] != '[' || b[len(b)-1] != ']' {
+		return false
+	}
+	i := 1
+	end := len(b) - 1
+	skipWS := func() {
+		for i < end {
+			switch b[i] {
+			case ' ', '\t', '\r', '\n':
+				i++
+			default:
+				return
+			}
+		}
+	}
+	skipWS()
+	if i >= end {
+		return false // 拒绝空向量 []
+	}
+	count := 0
+	for {
+		skipWS()
+		if i >= end {
+			return false
+		}
+		start := i
+		c := b[i]
+		if c != '-' && (c < '0' || c > '9') {
+			return false // 立即拒绝 null、true、false、字符串、嵌套对象/数组
+		}
+		for i < end {
+			ch := b[i]
+			if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+				i++
+				continue
+			}
+			break
+		}
+		val, err := strconv.ParseFloat(string(b[start:i]), 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+			return false
+		}
+		count++
+		skipWS()
+		if i >= end {
+			return count > 0
+		}
+		if b[i] != ',' {
+			return false
+		}
+		i++
+	}
+}
+
+// validateJSONBase64Float32String 校验 base64 编码浮点向量字符串：流式解码确认合法且字节长度非零、按 4 字节 float32 对齐。
+func validateJSONBase64Float32String(b []byte) bool {
+	var encoded string
+	if json.Unmarshal(b, &encoded) != nil || encoded == "" {
+		return false
+	}
+	n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+	return err == nil && n > 0 && n%4 == 0
+}
+
+// base64MediaHead 仅提取 b64_json 字段用于前 512 字节魔数嗅探的头部前缀，避免将 64~128 MiB 大图/视频整串拷贝进堆内存。
+type base64MediaHead struct {
+	present bool
+	prefix  string
+}
+
+func (h *base64MediaHead) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return errors.New("b64_json 必须是字符串")
+	}
+	if len(trimmed) == 2 {
+		return nil
+	}
+	// 短字符串直接走标准解码确保完全兼容转义语义；大媒体仅提取前 768 个有效 Base64 字符（可解码 576B > 512B）。
+	if len(trimmed) <= 2048 {
+		var full string
+		if err := json.Unmarshal(trimmed, &full); err != nil {
+			return err
+		}
+		if full != "" {
+			h.present = true
+			h.prefix = full
+		}
+		return nil
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	const maxHeadChars = 768
+	buf := make([]byte, 0, maxHeadChars)
+	for i := 0; i < len(inner) && len(buf) < maxHeadChars; i++ {
+		if inner[i] == '\\' {
+			if i+1 >= len(inner) {
+				return errors.New("b64_json 包含非法转义")
+			}
+			next := inner[i+1]
+			if next == '/' {
+				buf = append(buf, '/')
+				i++
+				continue
+			}
+			// 遇到非常规转义（如 \u002b）时回退标准解码小段。
+			var full string
+			if err := json.Unmarshal(trimmed, &full); err != nil {
+				return err
+			}
+			if full != "" {
+				h.present = true
+				h.prefix = full
+			}
+			return nil
+		}
+		buf = append(buf, inner[i])
+	}
+	h.present = len(buf) > 0
+	h.prefix = string(buf)
 	return nil
 }
 

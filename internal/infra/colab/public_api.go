@@ -407,8 +407,32 @@ func isPublicTooManyAssignmentsMsg(msg string) bool {
 	return false
 }
 
+func (e *RuntimeOperationError) isRateLimit() bool {
+	if e == nil {
+		return false
+	}
+	if e.HasReason("RATE_LIMIT_EXCEEDED") || e.HasReason("USER_RATE_LIMIT_EXCEEDED") {
+		return true
+	}
+	if e.Code != 8 {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(e.Message))
+	if strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "requests per minute") ||
+		strings.Contains(lower, "per minute per user") {
+		return true
+	}
+	return strings.Contains(lower, "quota exceeded for quota metric") &&
+		(strings.Contains(lower, "per minute") || strings.Contains(lower, "rate") || strings.Contains(lower, "requests"))
+}
+
 func (e *RuntimeOperationError) isNoCapacity() bool {
 	if e == nil {
+		return false
+	}
+	if e.isRateLimit() {
 		return false
 	}
 	if e.Code == 8 || e.Code == 14 || e.HasReason("NO_RUNTIMES") {
@@ -417,18 +441,21 @@ func (e *RuntimeOperationError) isNoCapacity() bool {
 	return e.Code == 9 && strings.Contains(strings.ToLower(e.Message), "generic::resource_exhausted")
 }
 
-// 后台操作明确返回 RESOURCE_EXHAUSTED(8)、UNAVAILABLE(14)、NO_RUNTIMES 或 RPC 9 且正文含 generic::resource_exhausted
-// 时映射为无库存（ErrNoCapacity）；命中无库存特征时绝不判为并发上限（ErrTooManyAssignments）；
+// 后台操作明确返回 RESOURCE_EXHAUSTED(8)（非速率限流）、UNAVAILABLE(14)、NO_RUNTIMES 或 RPC 9 且正文含 generic::resource_exhausted
+// 时映射为无库存（ErrNoCapacity）；速率限流映射为 ErrRateLimit；命中无库存特征时绝不判为并发上限（ErrTooManyAssignments）；
 // 仅在 RPC 9 且消息明确提示活跃实例数量上限时映射为 ErrTooManyAssignments。
 func (e *RuntimeOperationError) Is(target error) bool {
 	if e == nil {
 		return false
 	}
+	if target == ErrRateLimit {
+		return e.isRateLimit()
+	}
 	if target == ErrNoCapacity {
 		return e.isNoCapacity()
 	}
 	if target == ErrTooManyAssignments {
-		if e.isNoCapacity() {
+		if e.isNoCapacity() || e.isRateLimit() {
 			return false
 		}
 		return e.Code == 9 && isPublicTooManyAssignmentsMsg(e.Message)
@@ -628,7 +655,9 @@ func (c *Client) abandonPublicCreate(token, id string, op publicOperation, cause
 	// 结构化的无库存拒绝没有建立后台操作，同样按运行时 ID 确认不存在，不能直接判为待核对。
 	// 超时等含义不明的回复仍保留待核对，后台可能仍在创建。
 	if err == nil && (op.Done || op.Name == "" && structuredNoCapacity(cause)) {
-		remaining, getErr := c.GetAssignment(removeCtx, token, id)
+		verifyCtx, cancelVerify := context.WithTimeout(context.Background(), 15*time.Second)
+		remaining, getErr := c.GetAssignment(verifyCtx, token, id)
+		cancelVerify()
 		if getErr == nil && remaining == nil {
 			return cause
 		}

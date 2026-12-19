@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -157,7 +158,9 @@ func parseCCUInfo(raw []byte) (*CCUInfo, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, fmt.Errorf("解析谷歌计算单元余额响应失败: %w", err)
 	}
-	if fields.Balance == nil || fields.Rate == nil || fields.Count == nil || *fields.Count < 0 {
+	if fields.Balance == nil || fields.Rate == nil || fields.Count == nil || *fields.Count < 0 ||
+		math.IsNaN(*fields.Balance) || math.IsInf(*fields.Balance, 0) || *fields.Balance < 0 ||
+		math.IsNaN(*fields.Rate) || math.IsInf(*fields.Rate, 0) || *fields.Rate < 0 {
 		return nil, errors.New("Colab 未返回完整有效的余额、消耗率和实例数，本次对账未更新")
 	}
 	info := &CCUInfo{CurrentBalance: *fields.Balance, ConsumptionRateHourly: *fields.Rate, AssignmentsCount: *fields.Count}

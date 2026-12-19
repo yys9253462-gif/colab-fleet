@@ -31,7 +31,7 @@ func TestVideoSchedulerMinimumBeforeForward(t *testing.T) {
 		status       int
 	}{
 		{"MiniMax-H3", `"steps":1`, 422}, {"MiniMaxAI/MiniMax-H3", `"num_inference_steps":1`, 422},
-		{"MiniMax-H3", `"steps":2`, 200}, {"MiniMax-H3", `"steps":1,"num_inference_steps":2`, 200},
+		{"MiniMax-H3", `"steps":2`, 200}, {"MiniMax-H3", `"steps":1,"num_inference_steps":2`, 422},
 		{"other-video", `"steps":1`, 200},
 	} {
 		body := fmt.Sprintf(`{"model":%q,"prompt":"a blue ball",%s}`, tc.model, tc.steps)

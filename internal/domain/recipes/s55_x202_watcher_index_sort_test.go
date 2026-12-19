@@ -18,7 +18,7 @@ import (
 //     startingDeploymentsQuerySQL 必须精准命中 idx_recipe_deployments_mode_status(mode, status)，
 //     绝不退化走 0044 的 idx_deployments_mode_created_id(mode, created_at DESC, id DESC) 回表全扫，且无临时排序树；
 //  2. 当存在超过 20 条启动态部署时，ProbeStartingDeploymentsOnce 在 Go 内存严格按
-//     created_at DESC, id DESC 排序并截断前 20 条执行远端探活。
+//     最久未探测优先（同序按 created_at DESC, id DESC）排序并全量探测，取消 20 条硬截断彻底消除尾部饿死。
 func TestS55X202WatcherUsesModeStatusIndexAndSortsTop20InMemory(t *testing.T) {
 	ctx := t.Context()
 
@@ -168,8 +168,8 @@ INSERT INTO recipe_deployments (
 			}
 			return 0
 		})
-		wantOrder := make([]string, 0, 20)
-		for _, sp := range activeSpecs[:20] {
+		wantOrder := make([]string, 0, len(activeSpecs))
+		for _, sp := range activeSpecs {
 			wantOrder = append(wantOrder, sp.id)
 		}
 
@@ -185,11 +185,11 @@ INSERT INTO recipe_deployments (
 		})
 
 		probed := svc.ProbeStartingDeploymentsOnce(ctx)
-		if probed != 20 {
-			t.Fatalf("25 条启动中部署应截断探测前 20 条，实际探测=%d", probed)
+		if probed != 25 {
+			t.Fatalf("S62 已取消 20 条硬截断，25 条启动中部署应全部探测防止尾部饿死，实际探测=%d", probed)
 		}
 		if !slices.Equal(probedOrder, wantOrder) {
-			t.Fatalf("内存排序与截断顺序不符：\n期望: %v\n实际: %v", wantOrder, probedOrder)
+			t.Fatalf("内存排序与全量探测顺序不符：\n期望: %v\n实际: %v", wantOrder, probedOrder)
 		}
 	})
 }

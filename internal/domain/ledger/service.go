@@ -1068,8 +1068,13 @@ func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam
 		}
 		rows.Close()
 
-		for _, id := range toDelete {
-			dRes, dErr := tx.ExecContext(ctx, `DELETE FROM ledger_records WHERE id = ?`, id)
+		for batch := range slices.Chunk(toDelete, 256) {
+			placeholders := strings.Repeat("?,", len(batch)-1) + "?"
+			args := make([]any, len(batch))
+			for i, id := range batch {
+				args[i] = id
+			}
+			dRes, dErr := tx.ExecContext(ctx, `DELETE FROM ledger_records WHERE id IN (`+placeholders+`)`, args...)
 			if dErr != nil {
 				return dErr
 			}

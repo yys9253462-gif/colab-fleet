@@ -12,17 +12,21 @@ const FOCUSABLE_SELECTOR = [
 ].join(", ");
 
 const overlayStack: symbol[] = [];
+const scrollLockIds = new Set<symbol>();
 let savedBodyOverflow = "";
 
-/** 将弹层压入全局顶层栈，并按需锁住文档背景滚动 */
-export function pushOverlay(id: symbol): void {
+/** 将弹层压入全局顶层栈，并按需锁住文档背景滚动（轻量非模态气泡可传 lockScroll: false） */
+export function pushOverlay(id: symbol, options: { lockScroll?: boolean } = {}): void {
   const existingIdx = overlayStack.indexOf(id);
   if (existingIdx !== -1) {
     overlayStack.splice(existingIdx, 1);
   }
-  if (overlayStack.length === 0 && typeof document !== "undefined") {
-    savedBodyOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+  if (options.lockScroll !== false) {
+    if (scrollLockIds.size === 0 && typeof document !== "undefined") {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    scrollLockIds.add(id);
   }
   overlayStack.push(id);
 }
@@ -33,7 +37,7 @@ export function removeOverlay(id: symbol): boolean {
   if (idx === -1) return false;
   const wasTop = idx === overlayStack.length - 1;
   overlayStack.splice(idx, 1);
-  if (overlayStack.length === 0 && typeof document !== "undefined") {
+  if (scrollLockIds.delete(id) && scrollLockIds.size === 0 && typeof document !== "undefined") {
     document.body.style.overflow = savedBodyOverflow;
   }
   return wasTop;

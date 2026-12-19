@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,12 +50,21 @@ func (p *CLIProfile) ObserveRuntime(ctx context.Context, endpoint string) (Remot
 	check, cancel := context.WithTimeout(ctx, 24*time.Second)
 	defer cancel()
 	cmd := p.profileCommand(check, siblingPython(bin), []string{"-I", "-B", "-", endpoint}, nil)
+	if cmd.Err != nil {
+		cmd.closeBridge()
+		return RemoteRuntimeInfo{}, cmd.Err
+	}
 	cmd.Stdin = strings.NewReader(observeRuntimeScript)
 	var out cliOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil || out.overflow {
 		if check.Err() != nil {
 			return RemoteRuntimeInfo{}, check.Err()
+		}
+		if err != nil && cmd.bridge != nil {
+			if dialErr := cmd.bridge.LastDialError(); dialErr != nil {
+				return RemoteRuntimeInfo{}, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
+			}
 		}
 		return RemoteRuntimeInfo{}, invalidObservation
 	}

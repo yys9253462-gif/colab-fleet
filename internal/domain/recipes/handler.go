@@ -54,10 +54,11 @@ func mapServiceError(err error) error {
 	var launch *deploymentLaunchError
 	switch {
 	case errors.As(err, &launch):
-		// 只展示固定的诊断文案。连带的清理及数据库错误也不能原样下发。
-		log.Printf("[recipes] %s", launch.Error())
+		// 对外只展示固定的诊断文案；服务端内部日志须记录经脱敏后的完整错误链（含被合并的清理/回写失败明细），严禁吞错。
+		log.Printf("[recipes] 启动下发失败详情（已脱敏）: %s", redactSecrets(err.Error()))
 		return huma.Error500InternalServerError(launch.Error())
 	case errors.Is(err, errReloadWriteFailed):
+		log.Printf("[recipes] 重载状态回写失败详情（已脱敏）: %s", redactSecrets(err.Error()))
 		return huma.Error500InternalServerError(errReloadWriteFailed.Error())
 	case errors.Is(err, ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		return huma.Error404NotFound("请求的模型配方或部署记录不存在")
@@ -198,7 +199,7 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		OperationID: "get-recipes",
 		Method:      http.MethodGet,
 		Path:        "/api/recipes",
-		Summary:     "获取 54 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+		Summary:     "获取 71 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
 		Tags:        []string{"配方广场"},
 	}, func(ctx context.Context, input *listRecipesInput) (*listRecipesOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -541,7 +542,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		OperationID: "get-recipe-deployments",
 		Method:      http.MethodGet,
 		Path:        "/api/recipes/deployments",
-		Summary:     "查询当前模式模型部署列表与库内全量状态统计（支持分页与状态筛选，零明文密钥）",
+		Summary:     "查询当前模式模型部署列表与库内全量状态统计（支持分页与状态筛选，活跃部署按保险库安全解密展示专属密钥）",
 		Tags:        []string{"模型部署"},
 	}, func(ctx context.Context, input *listDepsInput) (*listDepsOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {

@@ -64,8 +64,9 @@ func (m *managedCLIWebLogin) release() {
 	<-m.released
 }
 
-// Shutdown 优雅回收本服务托管的全部官方命令行授权子进程与环境锁。
+// Shutdown 优雅回收本服务托管的全部官方命令行授权子进程、环境锁与后台静默配额引导协程。
 func (s *Service) Shutdown() {
+	s.shutdownAsyncQuotaBackground()
 	s.ShutdownCLIWebLogins()
 }
 

@@ -52,7 +52,12 @@ func (s *Service) PurgeStoppedCloudNodes(ctx context.Context, actor string) int 
 		if len(ids) == 0 {
 			continue
 		}
-		res, clearErr := s.clearStoppedNodesInMode(ctx, mode, ids, actor)
+		var before *time.Time
+		if mode == string(core.ModeLive) {
+			c := cutoff
+			before = &c
+		}
+		res, clearErr := s.clearStoppedNodesInModeBefore(ctx, mode, ids, actor, before)
 		if clearErr == nil {
 			totalRemoved += res.Removed
 		}
@@ -260,6 +265,9 @@ func (s *Service) markVanishedCloudNodesForScan(ctx context.Context, accountID, 
 				return txErr
 			}
 			defer tx.Rollback()
+			if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+				return err
+			}
 			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accountID); err != nil {
 				return err
 			}

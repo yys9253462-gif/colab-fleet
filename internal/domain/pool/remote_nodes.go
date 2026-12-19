@@ -297,10 +297,11 @@ func (s *Service) refreshObservation(c *remoteNodeCache, item pendingRemoteProbe
 			if created, ok := parseISOUTC(k.created); ok && !started.After(created.Add(time.Minute)) {
 				stamp := started.UTC().Format(time.RFC3339)
 				_ = db.RunWithRetry(ctx, 3, func() error {
-					_, execErr := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND account_id=? AND colab_endpoint=? AND created_at=?
+					cleanEp := strings.TrimSpace(k.Endpoint)
+					_, execErr := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND created_at=?
 						AND COALESCE(cli_session_name,'')=? AND runtime_started_at IS NULL AND source_type='colab' AND mode='live' AND status IN ('running','warm')
-						AND NOT EXISTS(SELECT 1 FROM pool_nodes old WHERE old.source_type='colab' AND old.mode='live' AND old.account_id=? AND old.colab_endpoint=?
-						AND old.status='stopped' AND old.verified_stopped=1 AND COALESCE(NULLIF(old.stopped_at,''), old.updated_at)>=?)`, stamp, k.NodeID, k.AccountID, k.Endpoint, k.created, k.SessionName, k.AccountID, k.Endpoint, stamp)
+						AND NOT EXISTS(SELECT 1 FROM pool_nodes old WHERE old.source_type='colab' AND old.mode='live' AND old.account_id=? AND TRIM(COALESCE(old.colab_endpoint,''))=?
+						AND old.status='stopped' AND old.verified_stopped=1 AND COALESCE(NULLIF(old.stopped_at,''), old.updated_at)>=?)`, stamp, k.NodeID, k.AccountID, cleanEp, k.created, k.SessionName, k.AccountID, cleanEp, stamp)
 					return execErr
 				})
 			}

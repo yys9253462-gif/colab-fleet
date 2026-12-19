@@ -78,10 +78,10 @@ func (c *continuousRun) coolUnknown(card *AllocateResult, target *DispatchTarget
 		return hardwarePenaltyResult{}
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r := c.record(card.AccountID)
 	ep := card.ColabEndpoint
 	if r.Measuring[ep] {
+		c.mu.Unlock()
 		return hardwarePenaltyResult{}
 	}
 	if r.Measuring == nil {
@@ -124,8 +124,13 @@ func (c *continuousRun) coolUnknown(card *AllocateResult, target *DispatchTarget
 	if result.count > 0 && r.Until.Before(now.Add(result.delay)) {
 		r.Until = now.Add(result.delay)
 	}
-	if c.saveLocked(c.ctx) != nil {
-		r.Isolated = true
+	c.rev++
+	targetRev := c.rev
+	c.mu.Unlock()
+	if c.flushCheckpoint(c.ctx, targetRev) != nil {
+		c.mu.Lock()
+		c.record(card.AccountID).Isolated = true
+		c.mu.Unlock()
 	}
 	return result
 }
@@ -139,7 +144,6 @@ type measurementWait struct {
 // 超时前未轮到的端点排在下轮前面。保留原等待次序，新延迟的放队尾。
 func (c *continuousRun) queueMeasurements(id string, cards []*AllocateResult) map[string]bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r := c.record(id)
 	now := c.svc.nowUTC()
 	pending := make(map[string]bool)
@@ -201,8 +205,16 @@ func (c *continuousRun) queueMeasurements(id string, cards []*AllocateResult) ma
 		r.Deferred = next
 		changed = true
 	}
-	if changed && c.saveLocked(c.ctx) != nil {
-		r.Isolated = true
+	var targetRev uint64
+	if changed {
+		c.rev++
+		targetRev = c.rev
+	}
+	c.mu.Unlock()
+	if changed && c.flushCheckpoint(c.ctx, targetRev) != nil {
+		c.mu.Lock()
+		c.record(id).Isolated = true
+		c.mu.Unlock()
 	}
 	return expired
 }

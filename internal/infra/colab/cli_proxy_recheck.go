@@ -58,13 +58,12 @@ func compareCLIReadRoute(a, b cliReadRoute) int {
 // 只借用仍在本批持有租约的出口。代理核对不得切到直连，直连独立核对也不继承默认代理；
 // 健康代理优先按已知延迟从低到高排序，避免随机抽中跨洲高延迟出口拖慢三次核清。
 func (g *cliAllocationGroup) recheckReader(p *CLIProfile) *cliRecheckReader {
-	ordered := func(routes []cliReadRoute) {
-		slices.SortFunc(routes, compareCLIReadRoute)
-	}
-	ordered(g.healthy)
-	ordered(g.pendingRoutes)
+	healthy := slices.Clone(g.healthy)
+	pending := slices.Clone(g.pendingRoutes)
+	slices.SortFunc(healthy, compareCLIReadRoute)
+	slices.SortFunc(pending, compareCLIReadRoute)
 	var routes []cliReadRoute
-	for _, r := range g.pendingRoutes {
+	for _, r := range pending {
 		if r.dial != nil {
 			routes = append(routes, r)
 		}
@@ -72,7 +71,7 @@ func (g *cliAllocationGroup) recheckReader(p *CLIProfile) *cliRecheckReader {
 	if len(routes) == 0 {
 		return &cliRecheckReader{profile: p.directRunner(), routes: []cliReadRoute{{}}}
 	}
-	return &cliRecheckReader{profile: p, routes: append(slices.Clone(g.healthy), routes...)}
+	return &cliRecheckReader{profile: p, routes: append(healthy, routes...)}
 }
 
 func (r *cliRecheckReader) run(ctx context.Context, verb string) (string, error) {
@@ -93,8 +92,8 @@ func (r *cliRecheckReader) run(ctx context.Context, verb string) (string, error)
 
 // wrapCLIProxyBridgeError 在临时代理桥关闭后回读底层拨号或懒握手错误：
 // 1）context.Canceled、context.DeadlineExceeded、ErrCLIAllocationTimeout、ErrCLILoginRequired 始终无条件放行；
-// 2）ErrAuth、ErrRateLimit 与 *APIError 仅在已向白名单上游转发过字节（forwardedUpstream=true）时放行；
-// 3）确凿 0 字节发往上游且存在桥错时，包装返回 ErrCLIProxyFailed 与脱敏桥错，防止本地代理桥 403/502 被误判为上游业务错。
+// 2）明确业务与回复哨兵仅在已向白名单上游转发过字节（forwardedUpstream=true）时放行；
+// 3）存在桥错时包装返回 ErrCLIProxyFailed 与脱敏桥错，并在已转发上游后保留原始错误链防吞错。
 func wrapCLIProxyBridgeError(bridge *cliProxyBridge, err error) error {
 	if bridge == nil || err == nil {
 		return err
@@ -103,8 +102,13 @@ func wrapCLIProxyBridgeError(bridge *cliProxyBridge, err error) error {
 		errors.Is(err, ErrCLIAllocationTimeout) || errors.Is(err, ErrCLILoginRequired) {
 		return err
 	}
-	if bridge.forwardedUpstream.Load() {
-		if errors.Is(err, ErrAuth) || errors.Is(err, ErrRateLimit) {
+	forwarded := bridge.forwardedUpstream.Load()
+	if forwarded {
+		if errors.Is(err, ErrAuth) || errors.Is(err, ErrRateLimit) ||
+			errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrTooManyAssignments) ||
+			errors.Is(err, ErrAcceleratorRejected) || errors.Is(err, ErrGeoRestricted) ||
+			errors.Is(err, ErrBillingRestricted) || errors.Is(err, errCLINotStarted) ||
+			errors.Is(err, errCLIReply) || errors.Is(err, errCLISessionReply) {
 			return err
 		}
 		var gateway *APIError
@@ -113,6 +117,9 @@ func wrapCLIProxyBridgeError(bridge *cliProxyBridge, err error) error {
 		}
 	}
 	if dialErr := bridge.LastDialError(); dialErr != nil {
+		if forwarded {
+			return fmt.Errorf("%w：%s（原始错误：%w）", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()), err)
+		}
 		return fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
 	}
 	return err

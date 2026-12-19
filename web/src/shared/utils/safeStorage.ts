@@ -15,13 +15,13 @@ function safeStorage(kind: "localStorage" | "sessionStorage") {
       if (memory.has(key)) return memory.get(key) ?? null;
       try { return window[kind].getItem(key); } catch { return null; }
     },
-    setItem(key: string, value: string) {
-      try { window[kind].setItem(key, value); memory.delete(key); }
-      catch { memory.set(key, value); }
+    setItem(key: string, value: string): boolean {
+      try { window[kind].setItem(key, value); memory.delete(key); return true; }
+      catch { memory.set(key, value); return false; }
     },
-    removeItem(key: string) {
-      try { window[kind].removeItem(key); memory.delete(key); }
-      catch { memory.set(key, null); }
+    removeItem(key: string): boolean {
+      try { window[kind].removeItem(key); memory.delete(key); return true; }
+      catch { memory.set(key, null); return false; }
     },
     invalidateMemoryKey(key: string) {
       memory.delete(key);

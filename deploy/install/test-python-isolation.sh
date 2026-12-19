@@ -12,11 +12,11 @@ python3 -I - "$script" "$guest" <<'PY'
 from pathlib import Path
 import re, sys
 
-# 命令后不要求出现横线选项，直接运行脚本、标准输入和裸解释器同样需要隔离。
+# 命令后不要求出现横线选项，直接运行脚本、标准输入和裸解释器（含版本化 python3.x 与裸 python）同样需要隔离。
 command = re.compile(
-    r"""(?:^|[;&|(\s`])(?:python3|[^\s;&|()]*?/bin/python3?|"[^"]*?/bin/python3?"|'[^']*?/bin/python3?')(?=\s|[;&|)<>]|$)"""
+    r"""(?:^|[;&|(\s`])(?:python(?:3(?:\.\d+)?)?|[^\s;&|()]*?/bin/python(?:3(?:\.\d+)?)?|"[^"]*?/bin/python(?:3(?:\.\d+)?)?"|'[^']*?/bin/python(?:3(?:\.\d+)?)?')(?=\s|[;&|)<>]|$)"""
 )
-argument = re.compile(r"(?:\bcommand\s+-v|\becho|--python|-x)\s*$")
+argument = re.compile(r"(?:\bcommand\s+-v|\becho|--python|-x|\buv[\"']?|/uv[\"']?)\s*$")
 
 def violations(text):
     for number, line in enumerate(text.replace("\\\n", "").splitlines(), 1):
@@ -28,10 +28,10 @@ def violations(text):
             if not re.match(r"\s+-I(?=\s|$)", line[m.end():]):
                 yield number
 
-# 直接运行脚本时不带选项也必须命中，包检测和注释不能误报。
-for bad in ('python3 script.py', '"$app/cli/bin/python" "$tmp/script.py"', 'x=$(python3 "$path")', '/usr/bin/python3 -Ifoo'):
+# 直接运行脚本时不带选项也必须命中（含 python3.12 与裸 python），包检测和注释不能误报。
+for bad in ('python3 script.py', 'python3.12 script.py', 'python script.py', '"$app/cli/bin/python" "$tmp/script.py"', 'x=$(python3 "$path")', '/usr/bin/python3 -Ifoo'):
     if not list(violations(bad)):
-        sys.exit("隔离守卫未识别测试调用")
+        sys.exit(f"隔离守卫未识别测试调用：{bad}")
 for good in ('command -v python3 >/dev/null || echo python3', '  # python3 -u old.py', 'python3 -I -c "pass"'):
     if list(violations(good)):
         sys.exit("隔离守卫误拦包检测、注释或隔离调用")
@@ -185,33 +185,55 @@ for prev_en in 0 1; do
 done
 echo '通过 Caddy 首次启用失败回滚按原开机自启状态精准撤销 enable'
 
-# 7) enable_ip 子壳在信号中断（SIGTERM）时必须触发 ip_nginx_cleanup 清理宿主机 Nginx 临时配置与目录。
+# 7) enable_ip 子壳在信号中断（SIGTERM）时必须触发 ip_nginx_cleanup 清理宿主机 Nginx 临时配置与目录（直接提取并运行真实 enable_ip）。
 (
   flag="$work/subshell-cleaned"
-  rm -f "$flag"
-  sub_pid=''
-  python3 -I - "$script" <<'PY'
-from pathlib import Path
-import sys
-body = Path(sys.argv[1]).read_text(encoding="utf-8").split("\nenable_ip() {\n", 1)[1].split("\n}\n", 1)[0]
-assert "ip_nginx_cleanup" in body and "EXIT" in body and "INT" in body and "TERM" in body, "enable_ip 子壳缺少清理与信号陷阱"
-PY
+  ready_file="$work/subshell-entered"
+  rm -f "$flag" "$ready_file"
+  mkdir -p "$work/eip/app" "$work/eip/conf" "$work/eip/tmp" "$work/eip/unit.d"
+  printf 'enable_ip() { :; }\n' >"$work/eip/app/install.sh"
   (
     set -euo pipefail
+    app="$work/eip/app" conf="$work/eip/conf" tmp="$work/eip/tmp"
+    unit="$work/eip/panel.service" ip_unit="$work/eip/unit.d/60-ip.conf" ip_dir="$work/eip/ip-https"
+    service=panel.service user=$(id -un) action=ip-enable port=8765 public_port=8443 public_ip=198.51.100.10 ip_agree=1
+    ip_rollback=0
+    source <(sed -n '/^say() /p; /^die() /p; /^enable_ip() {$/,/^}$/p' "$script")
+    require_managed() { :; }
+    base_tools() { :; }
+    saved() { case "$1" in domain) echo '';; port) echo "$port";; tag) echo v2.2.61;; esac; }
+    save() { printf '%s\n' "$2" >"$conf/$1"; }
+    health() { return 0; }
+    occupied() { return 1; }
+    check_database() { :; }
+    ensure_admin() { return 0; }
+    openssl() { printf 'cert\n' >"$tmp/cert.pem"; printf 'key\n' >"$tmp/key.pem"; }
+    install() {
+      local args=()
+      while (($#)); do
+        if [[ $1 == -g ]]; then shift 2; continue; fi
+        args+=("$1"); shift
+      done
+      command install "${args[@]}"
+    }
+    ip_settings() { echo '[Service]'; }
+    systemctl() { return 0; }
+    wait_health() { return 0; }
+    ip_ready() { return 0; }
     ip_nginx_cleanup() { printf 'cleaned\n' >"$flag"; }
-    activate_ip_certificate() { sleep 20; }
-    trap 'if declare -F ip_nginx_cleanup >/dev/null; then ip_nginx_cleanup || true; fi' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    activate_ip_certificate
+    activate_ip_certificate() { touch "$ready_file"; sleep 20; }
+    enable_ip
   ) &
   sub_pid=$!
-  sleep 0.2
-  kill -TERM "$sub_pid"
+  for _ in $(seq 1 80); do [[ -f $ready_file ]] && break; sleep 0.05; done
+  [[ -f $ready_file ]] || { kill "$sub_pid" 2>/dev/null || true; echo '失败：真实 enable_ip 未进入 activate_ip_certificate' >&2; exit 1; }
+  # 向子进程组内正在运行 activate_ip_certificate 的子壳发送 SIGTERM
+  child_pid=$(pgrep -P "$sub_pid" | head -n 1 || true)
+  kill -TERM "${child_pid:-$sub_pid}" 2>/dev/null || true
   wait "$sub_pid" || true
-  [[ -f $flag ]] || { echo '失败：子壳收到 SIGTERM 未触发 ip_nginx_cleanup' >&2; exit 1; }
+  [[ -f $flag ]] || { echo '失败：真实 enable_ip 子壳收到 SIGTERM 未触发 ip_nginx_cleanup' >&2; exit 1; }
 )
-echo '通过 enable_ip 子壳注册退出与信号陷阱，中断时触发宿主机 Nginx 临时校验清理'
+echo '通过 enable_ip 真实子壳注册退出与信号陷阱，中断时触发宿主机 Nginx 临时校验清理'
 
 # 8) sync_panel_updates 委托已落盘新版 $app/install.sh --sync-panel-updates 执行单元同步。
 (

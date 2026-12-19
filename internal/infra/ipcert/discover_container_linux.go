@@ -25,6 +25,15 @@ func discoverContainerRoots(ctx context.Context, ip string) dockerPublication {
 			cmd.Env = []string{"HOME=/proc/self", "PATH=/nonexistent", "LANG=C"}
 			cmd.Dir = "/"
 			cmd.WaitDelay = 250 * time.Millisecond
+			// 对 container ls 启用流式端口行过滤，避免百余无关容器撑爆 64 KiB 缓冲导致宿主机发现失明。
+			if len(args) > 5 && args[5] == "ls" {
+				var filter dockerListFilter
+				cmd.Stdout = &filter
+				if err := cmd.Run(); err != nil {
+					return nil, err
+				}
+				return filter.bytes()
+			}
 			var out dockerOutput
 			cmd.Stdout = &out
 			err := cmd.Run()

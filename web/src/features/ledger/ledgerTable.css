@@ -50,7 +50,7 @@
   font-size: var(--ledger-font);
 }
 .ledger-table .loading-rows { display: grid; gap: .5rem; }
-.ledger-table .table-wrap { min-width: 0; }
+.ledger-table .table-wrap { min-width: 0; max-width: 100%; overflow-x: auto; }
 .ledger-table table { color: var(--nexus-secondary); font-size: var(--ledger-small); }
 .ledger-table th {
   color: var(--nexus-secondary);

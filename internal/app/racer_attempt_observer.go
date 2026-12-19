@@ -95,10 +95,10 @@ func (a *cardAttempt) failed(err error, retry bool) {
 	var opErr *colab.RuntimeOperationError
 	outcome, detail := "error", "未取得可确认的分配结果"
 	switch {
-	case errors.Is(err, colab.ErrCLIProxyIdle):
-		outcome, detail = "checked_idle", "代理中断，已连续三次核对，未发现运行实例或计费。本轮停用该出口"
 	case errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed):
 		outcome, detail = "unconfirmed", "云端分配或释放未确认，需核对实例"
+	case errors.Is(err, colab.ErrCLIProxyIdle):
+		outcome, detail = "checked_idle", "代理中断，已连续三次核对，未发现运行实例或计费。本轮停用该出口"
 	case errors.Is(err, context.Canceled):
 		outcome, detail = "cancelled", "尝试已取消"
 	case errors.Is(err, racer.ErrAccountRechecking):
@@ -111,24 +111,24 @@ func (a *cardAttempt) failed(err error, retry bool) {
 		outcome, detail = "skipped", "申请前清单或用量校验未通过，未发出创建请求"
 	case errors.Is(err, colab.ErrCLIUsageRead):
 		outcome, detail = "skipped", "暂时无法读取官方 CLI 用量，未发出创建请求"
-	case !a.receipt.Started && errors.As(err, &apiErr):
-		detail = fmt.Sprintf("准备申请时官方接口返回 HTTP %d，未发出创建请求", apiErr.StatusCode)
 	case errors.As(err, &opErr):
-		if errors.Is(err, colab.ErrNoCapacity) {
+		if errors.Is(err, colab.ErrTooManyAssignments) {
+			detail = fmt.Sprintf("官方报告账号活跃实例配额已满（Google RPC %d）", opErr.Code)
+		} else if errors.Is(err, colab.ErrRateLimit) {
+			detail = fmt.Sprintf("官方报告请求限流（Google RPC %d）", opErr.Code)
+		} else if errors.Is(err, colab.ErrNoCapacity) {
 			outcome = "no_capacity"
 			if opErr.HasReason("NO_RUNTIMES") {
 				detail = fmt.Sprintf("官方返回无库存（Google RPC %d / NO_RUNTIMES）", opErr.Code)
 			} else {
 				detail = fmt.Sprintf("官方返回无库存（Google RPC %d）", opErr.Code)
 			}
-		} else if errors.Is(err, colab.ErrTooManyAssignments) {
-			detail = fmt.Sprintf("官方报告账号活跃实例配额已满（Google RPC %d）", opErr.Code)
 		} else {
 			detail = fmt.Sprintf("官方创建操作失败（Google RPC %d）", opErr.Code)
 		}
 	case errors.Is(err, colab.ErrCLITimeoutNoAllocation):
 		outcome, detail = "no_capacity", "分配超时，连续复核实例与用量，已确认未分配"
-	case errors.Is(err, colab.ErrNoCapacity) && a.receipt.HTTPStatus == 503:
+	case errors.Is(err, colab.ErrNoCapacity):
 		outcome, detail = "no_capacity", "官方返回无库存"
 	case errors.Is(err, colab.ErrRateLimit), errors.Is(err, colab.ErrTooManyAssignments):
 		detail = "官方报告限流或账号实例配额已满"
@@ -144,6 +144,8 @@ func (a *cardAttempt) failed(err error, retry bool) {
 		detail = "代理连接失败"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, colab.ErrCLIAllocationTimeout):
 		detail = "尝试超时"
+	case !a.receipt.Started && errors.As(err, &apiErr):
+		detail = fmt.Sprintf("准备申请时官方接口返回 HTTP %d，未发出创建请求", apiErr.StatusCode)
 	case !a.receipt.Started:
 		detail = "申请准备失败，未取得创建回执"
 	}

@@ -21,6 +21,7 @@ const (
 	// tunnelInvalidateTimeout 单节点隧道失效异步执行的超时观察上限，彻底消除慢握手队头阻塞。
 	tunnelInvalidateTimeout    = 5 * time.Second
 	tunnelInvalidateMaxWorkers = 8
+	tunnelInvalidateMaxQueue   = 1024
 )
 
 // wireClusterControl 挂载跨副本控制广播，包括配置与配方目录失效、熔断复位、节点重置与隧道失效、代理拨号器失效及抢卡取消。
@@ -116,50 +117,78 @@ func (a *Application) invalidateNodeTunnelBounded(nodeID string) {
 	}
 }
 
-// invalidateNodeTunnelAsync 按节点去重并经有界并发槽位异步执行节点隧道失效，彻底消除集群控制循环队头阻塞。
+// invalidateNodeTunnelAsync 按节点去重并经固定有界工作池异步执行节点隧道失效，
+// 既消除集群控制循环队头阻塞，也杜绝慢关闭风暴下无上限派生协程和等待组积压。
 func (a *Application) invalidateNodeTunnelAsync(nodeID string) {
 	cleanID := strings.TrimSpace(nodeID)
-	if a == nil || a.Tunnels == nil || cleanID == "" {
+	if a == nil || a.Tunnels == nil || cleanID == "" || a.shuttingDown.Load() {
 		return
 	}
 	a.tunnelInvMu.Lock()
 	if a.tunnelInvState == nil {
 		a.tunnelInvState = make(map[string]int)
 	}
-	if a.tunnelInvSem == nil {
-		a.tunnelInvSem = make(chan struct{}, tunnelInvalidateMaxWorkers)
-	}
 	if a.tunnelInvState[cleanID] > 0 {
-		// 已有失效任务在途，标记为 2 以便本轮结束后补做一次失效，避免遗漏后续更新。
+		// 已有失效任务在途或排队中，标记为 2 以便本轮结束后补做一次失效，避免遗漏后续更新。
 		a.tunnelInvState[cleanID] = 2
 		a.tunnelInvMu.Unlock()
 		return
 	}
+	if len(a.tunnelInvPending) >= tunnelInvalidateMaxQueue {
+		a.tunnelInvMu.Unlock()
+		log.Printf("[星穹二代] 异步隧道失效待处理队列已满（上限=%d），丢弃节点 %s 冗余失效请求", tunnelInvalidateMaxQueue, cleanID)
+		return
+	}
 	a.tunnelInvState[cleanID] = 1
-	sem := a.tunnelInvSem
+	a.tunnelInvPending = append(a.tunnelInvPending, cleanID)
+	needWorker := a.tunnelInvWorkers < tunnelInvalidateMaxWorkers
+	if needWorker {
+		a.tunnelInvWorkers++
+	}
 	a.tunnelInvMu.Unlock()
 
-	if !a.launchWorker(func() {
-		sem <- struct{}{}
-		defer func() { <-sem }()
-		for {
-			if !a.shuttingDown.Load() {
-				a.Tunnels.InvalidateNode(cleanID)
+	if !needWorker {
+		return
+	}
+	if !a.launchWorker(a.runTunnelInvalidateWorker) {
+		a.tunnelInvMu.Lock()
+		a.tunnelInvWorkers--
+		if a.tunnelInvWorkers == 0 {
+			for _, pendingID := range a.tunnelInvPending {
+				delete(a.tunnelInvState, pendingID)
 			}
-			a.tunnelInvMu.Lock()
-			if a.tunnelInvState[cleanID] == 2 {
-				a.tunnelInvState[cleanID] = 1
-				a.tunnelInvMu.Unlock()
-				continue
-			}
-			delete(a.tunnelInvState, cleanID)
+			a.tunnelInvPending = nil
+		}
+		a.tunnelInvMu.Unlock()
+	}
+}
+
+func (a *Application) runTunnelInvalidateWorker() {
+	for {
+		a.tunnelInvMu.Lock()
+		if len(a.tunnelInvPending) == 0 {
+			a.tunnelInvWorkers--
 			a.tunnelInvMu.Unlock()
 			return
 		}
-	}) {
-		a.tunnelInvMu.Lock()
-		delete(a.tunnelInvState, cleanID)
+		targetID := a.tunnelInvPending[0]
+		a.tunnelInvPending = a.tunnelInvPending[1:]
 		a.tunnelInvMu.Unlock()
+
+		for {
+			if !a.shuttingDown.Load() {
+				a.Tunnels.InvalidateNode(targetID)
+			}
+			a.tunnelInvMu.Lock()
+			if a.tunnelInvState[targetID] == 2 && !a.shuttingDown.Load() {
+				a.tunnelInvState[targetID] = 1
+				a.tunnelInvMu.Unlock()
+				continue
+			}
+			delete(a.tunnelInvState, targetID)
+			a.tunnelInvMu.Unlock()
+			break
+		}
 	}
 }
 
@@ -359,25 +388,31 @@ func (a *Application) startClusterControlLoop() {
 	controlCtx, cancel := context.WithCancel(context.Background())
 	ch, unsub := a.Bus.Subscribe(controlCtx, bus.TopicClusterControl)
 	done := make(chan struct{})
+	a.workerMu.Lock()
 	a.controlCancel = cancel
 	a.controlDone = done
+	a.workerMu.Unlock()
 	go func() {
 		defer close(done)
 		defer unsub()
-		for {
-			select {
-			case <-controlCtx.Done():
-				return
-			case ev, ok := <-ch:
-				if !ok {
+		runSafeBackground("cluster-control-loop", func() {
+			for {
+				select {
+				case <-controlCtx.Done():
 					return
+				case ev, ok := <-ch:
+					if !ok {
+						return
+					}
+					msg, err := bus.ParseClusterControl(ev.Payload)
+					if err != nil {
+						continue
+					}
+					runSafeBackground("cluster-control-msg", func() {
+						a.handleClusterControl(msg)
+					})
 				}
-				msg, err := bus.ParseClusterControl(ev.Payload)
-				if err != nil {
-					continue
-				}
-				a.handleClusterControl(msg)
 			}
-		}
+		})
 	}()
 }

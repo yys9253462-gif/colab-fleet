@@ -13,14 +13,24 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// defaultOpenCommandSessionTimeout 防止调用方传入无截止上下文时 client.NewSession() 在半开死链上永久阻塞。
+var defaultOpenCommandSessionTimeout = 10 * time.Second
+
 // NewSession 没有上下文参数。使用无缓冲通道转移会话所有权，调用方取消后由
 // 打开会话的协程回收迟到的通道，不能为了取消一条命令而关闭整条共享连接。
 func openCommandSession(ctx context.Context, client *ssh.Client) (*ssh.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if ctx.Done() == nil {
-		return client.NewSession()
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		t := defaultOpenCommandSessionTimeout
+		if t <= 0 {
+			t = 10 * time.Second
+		}
+		waitCtx, cancel = context.WithTimeout(ctx, t)
+		defer cancel()
 	}
 	type result struct {
 		session *ssh.Session
@@ -31,7 +41,7 @@ func openCommandSession(ctx context.Context, client *ssh.Client) (*ssh.Session, 
 		session, err := client.NewSession()
 		select {
 		case opened <- result{session, err}:
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			if session != nil {
 				_ = session.Close()
 			}
@@ -39,15 +49,15 @@ func openCommandSession(ctx context.Context, client *ssh.Client) (*ssh.Session, 
 	}()
 	select {
 	case r := <-opened:
-		if err := ctx.Err(); err != nil {
+		if err := waitCtx.Err(); err != nil {
 			if r.session != nil {
 				_ = r.session.Close()
 			}
 			return nil, err
 		}
 		return r.session, r.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-waitCtx.Done():
+		return nil, waitCtx.Err()
 	}
 }
 
@@ -187,14 +197,16 @@ func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, 
 			_ = sess.Close()
 		})
 	}
-	stdoutBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
-	stderrBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
-	sess.Stdout = stdoutBuf
+	var stdoutBuf *limitedOutputBuffer
 	var stream *commandOutput
 	if stdout != nil {
 		stream = &commandOutput{dst: stdout, abort: abortSession}
 		sess.Stdout = stream
+	} else {
+		stdoutBuf = newLimitedOutputBuffer(maxTunnelExecOutputBytes)
+		sess.Stdout = stdoutBuf
 	}
+	stderrBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
 	sess.Stderr = stderrBuf
 	var inStream *commandInput
 	command, stdin = launcherTransport(command, stdin)
@@ -216,9 +228,13 @@ func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, 
 	if afterCommandSessionRun != nil {
 		afterCommandSessionRun()
 	}
+	stdoutStr := ""
+	if stdoutBuf != nil {
+		stdoutStr = stdoutBuf.String()
+	}
 	result := &ExecResult{
 		DurationMS: time.Since(start).Milliseconds(),
-		Stdout:     stdoutBuf.String(),
+		Stdout:     stdoutStr,
 		Stderr:     stderrBuf.String(),
 	}
 	// 优先保留本地输入读取与输出写入的原始错误，不能被关闭通道或远端退出状态覆盖。

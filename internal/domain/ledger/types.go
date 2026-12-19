@@ -135,8 +135,10 @@ type SystemSettingsOut struct {
 	PrivacyMaskDefault              bool          `json:"privacy_mask_default" doc:"是否默认开启录屏隐私打码模式"`
 	HasDefaultProxy                 bool          `json:"has_default_proxy" doc:"是否已配置全局默认出口代理"`
 	DefaultProxyMasked              string        `json:"default_proxy_masked" doc:"脱敏后的全局默认出口代理"`
+	DefaultProxyDecryptFailed       bool          `json:"default_proxy_decrypt_failed,omitempty" doc:"默认出口代理密文是否因主密钥变更或损坏而无法解密"`
 	HasHFToken                      bool          `json:"has_hf_token" doc:"是否已在系统设置中配置 HuggingFace 门禁令牌"`
 	HFTokenMasked                   string        `json:"hf_token_masked" doc:"脱敏后的 HuggingFace 门禁令牌掩码"`
+	HFTokenDecryptFailed            bool          `json:"hf_token_decrypt_failed,omitempty" doc:"HuggingFace 门禁令牌密文是否因主密钥变更或损坏而无法解密"`
 	HasEnvHFToken                   bool          `json:"has_env_hf_token,omitempty" doc:"控制面宿主环境变量中是否已配置 HF_TOKEN"`
 	BillingReconcileIntervalSeconds int           `json:"billing_reconcile_interval_seconds" doc:"后台官方账单对账周期（秒）"`
 	KeepAliveDefaultIntervalSeconds int           `json:"keep_alive_default_interval_seconds" doc:"新卡默认自动保活周期（秒）"`
@@ -182,6 +184,8 @@ type BackupSettingsSection struct {
 	SiteTitle                       string        `json:"site_title,omitempty"`
 	PrivacyMaskDefault              *bool         `json:"privacy_mask_default,omitempty"`
 	DefaultProxyMasked              string        `json:"default_proxy_masked,omitempty"`
+	HasHFToken                      bool          `json:"has_hf_token,omitempty"`
+	HFTokenMasked                   string        `json:"hf_token_masked,omitempty"`
 	BillingReconcileIntervalSeconds int           `json:"billing_reconcile_interval_seconds,omitempty"`
 	KeepAliveDefaultIntervalSeconds int           `json:"keep_alive_default_interval_seconds,omitempty"`
 	Webhooks                        []WebhookItem `json:"webhooks,omitempty"`

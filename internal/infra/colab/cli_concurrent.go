@@ -193,10 +193,14 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 		case <-cliLifetime(ctx).Done():
 			return nil, nil, context.Canceled
 		case <-g.released:
+			stopRetry, hasUnconfirmed := g.retryStatus()
+			if hasUnconfirmed && errors.Is(g.err, ErrRuntimeCleanupUnconfirmed) {
+				return nil, nil, stripProxyFailedMarker(g.err)
+			}
 			if g.sharedPreflightFailed() {
 				return nil, nil, ErrAllocationPeerPreflightSkipped
 			}
-			if stopRetry, _ := g.retryStatus(); stopRetry {
+			if stopRetry {
 				return nil, nil, context.Canceled
 			}
 		}
@@ -446,18 +450,38 @@ func (g *cliAllocationGroup) snapshot(base context.Context, p *CLIProfile, dial 
 	for _, s := range rows {
 		g.priorNames[s.Name], g.priorEndpoints[s.Endpoint] = true, true
 	}
-	// sessions 已剪除云端不存在的别名；复核模式已通过 checkLocalAliases 校验创建时间，
-	// 有限轮模式下对被官方 sessions 剪除且不在云端清单的条目同样按 10 分钟创建历史核验，
-	// 仅明确查得创建超过 10 分钟的旧别名才剔除，否则保守保留在活跃先验集合中防列表滞后。
 	pruned, err := p.localSessionIndex()
 	if err != nil {
 		return err
 	}
-	if receipt.canReview() && len(pruned) > 0 {
-		// 与准备阶段一致，在持账号锁核清云端清单后原子剪除创建超 10 分钟的死别名，
-		// 避免原生只读清单与 checkDispatchBaseline 长期失配陷入永久 ErrAllocationPreflight 死循环。
-		if aliasErr := p.checkLocalAliases(ctx, pruned, rows); aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
-			return aliasErr
+	// 复核模式：先读取用量基线核实云端清单一致性，再原子剪除超 10 分钟死别名，杜绝清单瞬时漏项误删在跑活卡。
+	if receipt.canReview() {
+		var usageInfo *CCUInfo
+		var usageErr error
+		if p.initialIdentity.Load() != nil {
+			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
+			baselineCtx, done := context.WithTimeout(base, cliPreflightWindow)
+			g.before, usageErr = reader.readBaseline(baselineCtx, rows, true)
+			done()
+			if usageErr != nil {
+				return usageErr
+			}
+			if g.before != nil {
+				usageInfo = g.before.info
+			}
+		} else {
+			usageErr = errCLIUsageUnavailable
+		}
+		if len(pruned) > 0 {
+			prunedAny, aliasErr := p.checkLocalAliasesWithUsage(ctx, pruned, rows, usageInfo, usageErr)
+			if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
+				return aliasErr
+			}
+			if prunedAny {
+				if refreshed, rErr := p.localSessionIndex(); rErr == nil {
+					pruned = refreshed
+				}
+			}
 		}
 	}
 	inRows := make(map[string]bool, len(rows))
@@ -480,14 +504,13 @@ func (g *cliAllocationGroup) snapshot(base context.Context, p *CLIProfile, dial 
 	for _, s := range rows {
 		g.livePriorNames[s.Name], g.livePriorEndpoints[s.Endpoint] = true, true
 	}
-	// 一个账号整批只读一次用量。基线不可用时仍可接收明确回执，但绝不凭空清单继续。
-	// 旧本地别名仍保护未决申请的归属，但不参与官方用量和可见端点的比较。
-	if p.initialIdentity.Load() != nil && (receipt.canReview() || len(g.livePriorEndpoints) == len(rows)) {
+	// 有限轮模式：仅在所有活跃先验均在位且已核验身份时读取用量基线。
+	if !receipt.canReview() && p.initialIdentity.Load() != nil && len(g.livePriorEndpoints) == len(rows) {
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
-		baseline, done := context.WithTimeout(base, cliPreflightWindow)
-		g.before, err = reader.readBaseline(baseline, rows, receipt.canReview())
+		baselineCtx, done := context.WithTimeout(base, cliPreflightWindow)
+		g.before, err = reader.readBaseline(baselineCtx, rows, false)
 		done()
-		if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
+		if err != nil && isCLIUsagePassthroughErr(err) {
 			return err
 		}
 	}
@@ -583,11 +606,24 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		cause          error
 	)
 	if nativeMode {
-		cliAllocations.Lock()
-		priorSnap := maps.Clone(g.priorEndpoints)
-		claimedSnap := maps.Clone(g.claimed)
-		cliAllocations.Unlock()
-		nativeSession, nativeSentPost, cause = runner.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, dialFn, receipt, priorSnap, claimedSnap)
+		// 并发批组反查动态读取最新 g.priorEndpoints / g.claimed / g.preclaimed，
+		// 并在写入 sessions.json 之前先执行冲突校验，彻底避免误认领兄弟路胜出卡并写脏本地状态。
+		isKnown := func(ep string) bool {
+			cliAllocations.Lock()
+			defer cliAllocations.Unlock()
+			return g.priorEndpoints[ep] || g.claimed[ep] != "" || g.preclaimed[ep] != ""
+		}
+		beforePersist := func(ep string) error {
+			cleanEP := strings.TrimSpace(ep)
+			cliAllocations.Lock()
+			conflict := !cliEndpointValue.MatchString(cleanEP) || g.priorEndpoints[cleanEP] || g.claimed[cleanEP] != "" || g.preclaimed[cleanEP] != ""
+			cliAllocations.Unlock()
+			if conflict {
+				return unconfirmedCLIAllocation(name, nil, "实例归属冲突，不能将已有实例视为本次新卡")
+			}
+			return nil
+		}
+		nativeSession, nativeSentPost, cause = runner.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, dialFn, receipt, isKnown, beforePersist)
 	} else {
 		runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 		cause = runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
@@ -756,7 +792,7 @@ func (g *cliAllocationGroup) confirmNoAllocation(name string, cause error, dial 
 	if stop {
 		g.retryBlocked = true
 	}
-	if dial != nil && errors.Is(cause, ErrNoCapacity) {
+	if dial != nil && (errors.Is(cause, ErrNoCapacity) || errors.Is(cause, ErrAcceleratorRejected)) {
 		routeLat := 0
 		if receipt != nil {
 			routeLat = receipt.RouteLatencyMs

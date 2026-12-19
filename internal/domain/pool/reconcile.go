@@ -85,6 +85,9 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		}
 		defer tx.Rollback()
 		plan = SettlementPlan{}
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
 		if mode == string(core.ModeLive) {
 			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, account); err != nil {
 				return err

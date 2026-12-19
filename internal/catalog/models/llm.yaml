@@ -173,7 +173,7 @@ models:
   - id: "model-gemma4-26b-a4b-gguf"
     name: "Gemma 4 26B-A4B MoE（谷歌混合专家 24G 高速版）"
     category: "llm"
-    description: "谷歌 548 万下载人气混合专家模型 GGUF 版（总参 25.8B / 激活 4B，实测 Q4_K_M 单片仅 15.78 GB，Apache-2.0），单张 L4 24GB 极速推理兼顾视觉理解与长文。"
+    description: "谷歌 548 万下载人气混合专家模型 GGUF 版（总参 25.8B / 激活 4B，实测 Q4_K_M 单片仅 15.78 GB，Apache-2.0），单张 L4 24GB 极速推理长文对话（当前 GGUF 仅加载纯文本权重，不含视觉投影）。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 19
     estimated_disk_gb: 20

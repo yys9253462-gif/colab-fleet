@@ -36,10 +36,11 @@ func (p *CLIProfile) nativeColabClient(dial DialContextFunc, timeout time.Durati
 	return client, cleanup, nil
 }
 
-// isNativeHTTP401 判断错误是否为谷歌接口返回 HTTP 401（访问令牌刚过期可强制刷新重试一次）。
+// isNativeHTTP401 判断错误是否为谷歌接口返回的结构化 HTTP 401（访问令牌刚过期可强制刷新重试一次），
+// 排除代理/中间网关返回的非结构化 HTML 401，避免无谓刷新 OAuth 令牌。
 func isNativeHTTP401(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized && !apiErr.unstructuredBody
 }
 
 // classifyNativeTransportErr 区分上下文取消/超时、业务 API 错误与经代理发生的底层网络断流。
@@ -50,7 +51,13 @@ func classifyNativeTransportErr(ctx context.Context, dial DialContextFunc, err e
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return context.Canceled
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		if ctx != nil && ctx.Err() == nil && dial != nil {
+			return fmt.Errorf("%w：经代理请求超时", ErrCLIProxyFailed)
+		}
+		return context.DeadlineExceeded
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
 	var apiErr *APIError
@@ -362,16 +369,25 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 		return nil, nil, nil, mapErr
 	}
 
-	aliasErr := p.checkLocalAliases(ctx, postLocal, sessions)
+	// 必须先拿用量并核对一致性，再决定能否剪除超 10 分钟死别名，防止云端清单瞬时漏项时误删活卡。
+	var normUsageErr error
+	if usageErr != nil {
+		normUsageErr = classifyNativeTransportErr(ctx, nil, usageErr)
+	}
+	pruned, aliasErr := p.checkLocalAliasesWithUsage(ctx, postLocal, sessions, info, normUsageErr)
 	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
 		return nil, nil, nil, aliasErr
 	}
-	if usageErr != nil {
-		usageErr = classifyNativeTransportErr(ctx, nil, usageErr)
-		if review && !errors.Is(usageErr, ErrAuth) && !errors.Is(usageErr, ErrBillingRestricted) {
-			return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, usageErr)
+	if pruned {
+		if refreshed, rErr := p.localSessionIndex(); rErr == nil {
+			postLocal = refreshed
 		}
-		return nil, nil, nil, usageErr
+	}
+	if normUsageErr != nil {
+		if review && !errors.Is(normUsageErr, ErrAuth) && !errors.Is(normUsageErr, ErrBillingRestricted) {
+			return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, normUsageErr)
+		}
+		return nil, nil, nil, normUsageErr
 	}
 	if aliasErr != nil {
 		return sessions, postLocal, info, aliasErr
@@ -454,7 +470,7 @@ func (p *CLIProfile) DeletePublicRuntimeWithEndpoint(ctx context.Context, runtim
 	}
 	if err != nil {
 		var apiErr *APIError
-		if !(errors.As(err, &apiErr) && (apiErr.publicNotFound || apiErr.StatusCode == http.StatusNotFound)) {
+		if !(errors.As(err, &apiErr) && apiErr.publicNotFound) {
 			return classifyNativeTransportErr(ctx, nil, err)
 		}
 	}
@@ -483,6 +499,10 @@ func (p *CLIProfile) ConfirmPublicRuntimeAbsent(ctx context.Context, runtimeID s
 	}
 	defer unlock()
 
+	return p.confirmPublicRuntimeAbsentUnlocked(ctx, cleanID)
+}
+
+func (p *CLIProfile) confirmPublicRuntimeAbsentUnlocked(ctx context.Context, cleanID string) (bool, error) {
 	hc, cleanup, err := p.buildNativeHTTPClient(nil, 20*time.Second)
 	if err != nil {
 		return false, err
@@ -519,8 +539,30 @@ func (p *CLIProfile) ConfirmPublicRuntimeAbsent(ctx context.Context, runtimeID s
 
 // CheckPublicOperation 只读查询公开异步后台创建操作的三态结果（排队中/明确失败/已成功）；
 // 当操作已成功且提供非空 runtimeID 时，顺带查询 GET /v1beta/runtimes/{runtimeID} 提取最新连接信息与真实隧道端点
-// （若谷歌返回结构化 404 则 assignment 为 nil 且 err 为 nil）。遇 HTTP 401 自动刷新令牌重试一次。
+// （若谷歌返回结构化 404 则 assignment 为 nil 且 err 为 nil）。
+// 无先验端点集合时仅允许 URL/Token 精确匹配，严禁启用唯一新增弱启发式以防误认领老卡。
 func (p *CLIProfile) CheckPublicOperation(ctx context.Context, opName, runtimeID string) (PublicOperationStatus, *ListedAssignment, error) {
+	return p.checkPublicOperationWithKnown(ctx, opName, runtimeID, nil, nil)
+}
+
+// CheckPublicOperationWithKnown 在 CheckPublicOperation 基础上接受调用方传入的先验端点集合与已认领端点映射：
+// 仅当 priorEndpoints != nil 时允许在排除先验与已认领端点后启用同型号唯一新增兜底；
+// 当 priorEndpoints == nil 时仅执行 URL/Token 精确匹配（同时排除 claimedEndpoints），杜绝老卡被误认领。
+func (p *CLIProfile) CheckPublicOperationWithKnown(
+	ctx context.Context,
+	opName, runtimeID string,
+	priorEndpoints map[string]bool,
+	claimedEndpoints map[string]string,
+) (PublicOperationStatus, *ListedAssignment, error) {
+	return p.checkPublicOperationWithKnown(ctx, opName, runtimeID, priorEndpoints, claimedEndpoints)
+}
+
+func (p *CLIProfile) checkPublicOperationWithKnown(
+	ctx context.Context,
+	opName, runtimeID string,
+	priorEndpoints map[string]bool,
+	claimedEndpoints map[string]string,
+) (PublicOperationStatus, *ListedAssignment, error) {
 	if p == nil {
 		return PublicOperationStatusPending, nil, errors.New("未初始化命令行环境")
 	}
@@ -593,8 +635,18 @@ func (p *CLIProfile) CheckPublicOperation(ctx context.Context, opName, runtimeID
 	if item.PublicRuntimeID != cleanID {
 		return PublicOperationStatusSucceeded, nil, errors.New("Colab 查询运行时标识不匹配")
 	}
+	if !cliEndpointValue.MatchString(item.Endpoint) {
+		item.Endpoint = cleanID
+	}
 	if item.Endpoint == cleanID {
-		item.Endpoint, item.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, nil, token, cleanID, item, nil, nil)
+		allowUniqueNew := priorEndpoints != nil
+		var isKnown endpointKnownFunc
+		if priorEndpoints != nil || claimedEndpoints != nil {
+			isKnown = func(ep string) bool {
+				return priorEndpoints[ep] || claimedEndpoints[ep] != ""
+			}
+		}
+		item.Endpoint, item.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, nil, token, cleanID, item, allowUniqueNew, isKnown)
 	}
 	return PublicOperationStatusSucceeded, &item, nil
 }

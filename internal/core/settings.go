@@ -65,6 +65,9 @@ type Settings struct {
 func LoadDotEnv(path string) {
 	f, err := os.Open(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("打开 .env 配置文件失败", "path", path, "error", err)
+		}
 		return
 	}
 	defer f.Close()

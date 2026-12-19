@@ -113,89 +113,95 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 
 	for i := 0; i < alertDispatchWorkers; i++ {
 		a.alertWG.Go(func() {
-			for j := range jobs {
-				dctx, cancel := context.WithTimeout(alertCtx, alertDispatchDeadline)
-				if a.claimAlertDedup(dctx, j) {
-					a.Ledger.DispatchAlert(dctx, j.event, j.title, j.body)
+			runSafeBackground("alert-dispatch-worker", func() {
+				for j := range jobs {
+					runSafeBackground("alert-dispatch-item", func() {
+						dctx, cancel := context.WithTimeout(alertCtx, alertDispatchDeadline)
+						defer cancel()
+						if a.claimAlertDedup(dctx, j) {
+							a.Ledger.DispatchAlert(dctx, j.event, j.title, j.body)
+						}
+					})
 				}
-				cancel()
-			}
+			})
 		})
 	}
 
 	a.alertWG.Go(func() {
-		defer close(jobs)
-		defer racerStop()
-		defer poolStop()
-		drainBuffered := func() {
-			racerStop()
-			poolStop()
+		runSafeBackground("alert-dispatcher-loop", func() {
+			defer close(jobs)
+			defer racerStop()
+			defer poolStop()
+			drainBuffered := func() {
+				racerStop()
+				poolStop()
+				for {
+					progressed := false
+					if racerCh != nil {
+						select {
+						case ev, ok := <-racerCh:
+							if !ok {
+								racerCh = nil
+							} else {
+								if j, match := racerAlert(ev.Payload); match {
+									enqueue(j)
+								}
+								progressed = true
+							}
+						default:
+						}
+					}
+					if poolCh != nil {
+						select {
+						case ev, ok := <-poolCh:
+							if !ok {
+								poolCh = nil
+							} else {
+								if j, match := poolAlert(ev.Payload); match {
+									enqueue(j)
+								}
+								progressed = true
+							}
+						default:
+						}
+					}
+					if !progressed {
+						return
+					}
+				}
+			}
 			for {
-				progressed := false
-				if racerCh != nil {
-					select {
-					case ev, ok := <-racerCh:
-						if !ok {
-							racerCh = nil
-						} else {
-							if j, match := racerAlert(ev.Payload); match {
-								enqueue(j)
-							}
-							progressed = true
-						}
-					default:
-					}
-				}
-				if poolCh != nil {
-					select {
-					case ev, ok := <-poolCh:
-						if !ok {
-							poolCh = nil
-						} else {
-							if j, match := poolAlert(ev.Payload); match {
-								enqueue(j)
-							}
-							progressed = true
-						}
-					default:
-					}
-				}
-				if !progressed {
+				select {
+				case <-alertCtx.Done():
 					return
+				case <-drainCh:
+					drainBuffered()
+					return
+				case ev, ok := <-racerCh:
+					if !ok {
+						racerCh = nil
+						if poolCh == nil {
+							return
+						}
+						continue
+					}
+					if j, match := racerAlert(ev.Payload); match {
+						enqueue(j)
+					}
+				case ev, ok := <-poolCh:
+					if !ok {
+						poolCh = nil
+						if racerCh == nil {
+							return
+						}
+						continue
+					}
+					if j, match := poolAlert(ev.Payload); match {
+						enqueue(j)
+					}
 				}
 			}
-		}
-		for {
-			select {
-			case <-alertCtx.Done():
-				return
-			case <-drainCh:
-				drainBuffered()
-				return
-			case ev, ok := <-racerCh:
-				if !ok {
-					racerCh = nil
-					if poolCh == nil {
-						return
-					}
-					continue
-				}
-				if j, match := racerAlert(ev.Payload); match {
-					enqueue(j)
-				}
-			case ev, ok := <-poolCh:
-				if !ok {
-					poolCh = nil
-					if racerCh == nil {
-						return
-					}
-					continue
-				}
-				if j, match := poolAlert(ev.Payload); match {
-					enqueue(j)
-				}
-			}
-		}
+		})
 	})
 }
 
@@ -418,7 +424,14 @@ func classifyReviewAlert(msg string) (kind string, scope string) {
 		ep := extractEndpointAfterPrefix(msg, "原胜卡端点 ")
 		return "winner_terminal_ended", ep
 	case strings.Contains(msg, "首胜后补查"):
-		ep := extractEndpointAfterPrefix(msg, "（")
+		ep := ""
+		if idx := strings.Index(msg, "首胜后补查"); idx >= 0 {
+			after := msg[idx+len("首胜后补查"):]
+			ep = extractEndpointAfterPrefix(after, "（")
+			if ep == "" {
+				ep = extractEndpointAfterPrefix(after, "(")
+			}
+		}
 		return "post_winner_release", ep
 	case strings.Contains(msg, "首胜时被中断") || strings.Contains(msg, "胜出收尾核对") || strings.Contains(msg, "未闭合的创建回执"):
 		return "post_winner_recheck", ""
@@ -447,7 +460,8 @@ func racerAlert(raw []byte) (alertJob, bool) {
 			// 一次性终态扣费告警、重启补查告警与首胜中断补查告警独立去重，不与普通账号级核对/隔离提醒互斥。
 			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, kind, taskID, account, scope)
 		case account != "":
-			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, account)
+			// 未命中固定文案分类时纳入任务编号与文案摘要，避免同账号不同任务或不同异常被单账号桶静默吞没。
+			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, "task_review", taskID, account, core.HashToken(msg))
 		default:
 			// 无账号且未命中固定分类时按任务与文案摘要兜底去重放行，避免文案漂移导致告警被静默丢弃。
 			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, "task_review", taskID, core.HashToken(msg))
@@ -503,17 +517,31 @@ func racerAlert(raw []byte) (alertJob, bool) {
 
 func poolAlert(raw []byte) (alertJob, bool) {
 	var ev struct {
-		Type      string `json:"type"`
-		NodeID    string `json:"node_id"`
-		AccountID string `json:"account_id"`
-		NodeName  string `json:"node_name"`
-		Message   string `json:"message"`
+		Type         string `json:"type"`
+		NodeID       string `json:"node_id"`
+		AccountID    string `json:"account_id"`
+		NodeName     string `json:"node_name"`
+		Endpoint     string `json:"endpoint"`
+		AssignmentID string `json:"assignment_id"`
+		Message      string `json:"message"`
 	}
 	if json.Unmarshal(raw, &ev) != nil {
 		return alertJob{}, false
 	}
-	if ev.Type == "unlocated_assignment" && ev.AccountID != "" {
-		return alertJob{event: AlertUnlocatedAssignment, title: "云端实例未定位，可能仍在扣费", body: ev.Message, dedupKey: alertDedupKeyFromParts(AlertUnlocatedAssignment, ev.AccountID)}, true
+	if ev.Type == "unlocated_assignment" && strings.TrimSpace(ev.AccountID) != "" {
+		acc := strings.TrimSpace(ev.AccountID)
+		instanceKey := strings.TrimSpace(ev.NodeID)
+		if instanceKey == "" {
+			instanceKey = strings.TrimSpace(ev.Endpoint)
+		}
+		if instanceKey == "" {
+			instanceKey = strings.TrimSpace(ev.AssignmentID)
+		}
+		dedupKey := alertDedupKeyFromParts(AlertUnlocatedAssignment, acc)
+		if instanceKey != "" {
+			dedupKey = alertDedupKeyFromParts(AlertUnlocatedAssignment, acc, "instance:"+instanceKey)
+		}
+		return alertJob{event: AlertUnlocatedAssignment, title: "云端实例未定位，可能仍在扣费", body: ev.Message, dedupKey: dedupKey}, true
 	}
 	if ev.Type == "keep_alive_session_gone" {
 		msg := strings.TrimSpace(ev.Message)

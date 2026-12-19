@@ -87,6 +87,7 @@ func discoverCaddyBridge(ctx context.Context, ip string, containers []dockerCont
 
 func defaultCaddyTargets(containers []dockerContainerInfo) []caddyTarget {
 	targets := make([]caddyTarget, 0, len(containers)+1)
+	var containerTargets []caddyTarget
 	seenHost := false
 	for _, c := range containers {
 		if c.PID <= 1 {
@@ -112,7 +113,7 @@ func defaultCaddyTargets(containers []dockerContainerInfo) []caddyTarget {
 			})
 			continue
 		}
-		targets = append(targets, caddyTarget{
+		containerTargets = append(containerTargets, caddyTarget{
 			label:     "Docker 容器 " + c.displayName(),
 			httpPort:  port,
 			adminBase: "http://" + caddyAdminAddr,
@@ -120,43 +121,61 @@ func defaultCaddyTargets(containers []dockerContainerInfo) []caddyTarget {
 		})
 	}
 	if !seenHost {
+		// 将宿主机 Caddy 置于跨命名空间容器探测之前，避免多个慢容器在轮询到宿主机前拖垮探测预算。
 		targets = append(targets, caddyTarget{
 			label:     "宿主机 Caddy",
 			httpPort:  "80",
 			adminBase: "http://" + caddyAdminAddr,
 		})
 	}
+	targets = append(targets, containerTargets...)
 	return targets
 }
 
 func discoverCaddyWithTargets(ctx context.Context, ip string, targets []caddyTarget, sites []localSite) (*caddyBridge, error) {
-	check, cancel := context.WithTimeout(ctx, 12*time.Second)
+	totalBudget := 12 * time.Second
+	if n := len(targets); n > 2 {
+		if expanded := time.Duration(n) * 5 * time.Second; expanded > totalBudget {
+			totalBudget = min(expanded, 24*time.Second)
+		}
+	}
+	check, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 	for _, target := range targets {
 		if check.Err() != nil {
 			return nil, check.Err()
 		}
-		if _, err := target.inspectServers(check); err != nil {
+		// 给单个候选目标施加独立探测预算（最多 5 秒），避免单个慢目标耗尽全部候选预算。
+		targetCtx, cancelTarget := context.WithTimeout(check, 5*time.Second)
+		if _, err := target.inspectServers(targetCtx); err != nil {
+			cancelTarget()
 			continue
 		}
 		nonce := make([]byte, 48)
 		if _, err := rand.Read(nonce); err != nil {
+			cancelTarget()
 			return nil, errors.New("无法生成 Caddy 验证预检内容")
 		}
 		token := base64.RawURLEncoding.EncodeToString(nonce[:24])
 		proof := base64.RawURLEncoding.EncodeToString(nonce[24:])
-		cleanup, err := target.inject(check, ip, token, proof)
+		cleanup, err := target.injectWithCleanupErr(targetCtx, ip, token, proof)
 		if err != nil {
+			cancelTarget()
 			continue
 		}
 		matched := localSite{}
 		for _, site := range sites {
-			if site.serves(check, ip, token, proof) {
+			if site.serves(targetCtx, ip, token, proof) {
 				matched = site
 				break
 			}
 		}
-		cleanup()
+		cleanErr := cleanup()
+		cancelTarget()
+		if cleanErr != nil {
+			// 探测阶段撤回失败说明共享 Caddy 处于异常态，绝不继续选用该目标。
+			continue
+		}
 		if matched.httpAddr != "" {
 			return &caddyBridge{target: target, site: matched}, nil
 		}
@@ -168,15 +187,60 @@ func discoverCaddyWithTargets(ctx context.Context, ip string, targets []caddyTar
 }
 
 func (b *caddyBridge) present(ctx context.Context, ip, token, proof string) (func(), error) {
-	cleanup, err := b.target.inject(ctx, ip, token, proof)
+	cleanupErrFn, err := b.presentWithCleanupErr(ctx, ip, token, proof)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = cleanupErrFn() }, nil
+}
+
+func (b *caddyBridge) presentWithCleanupErr(ctx context.Context, ip, token, proof string) (func() error, error) {
+	cleanup, err := b.target.injectWithCleanupErr(ctx, ip, token, proof)
 	if err != nil {
 		return nil, err
 	}
 	if !b.site.serves(ctx, ip, token, proof) {
-		cleanup()
+		if cleanErr := cleanup(); cleanErr != nil {
+			return nil, fmt.Errorf("Caddy 临时验证路由未能从公网 80 端口读回，且撤回配置失败（%v），请核对配置并手动执行 sudo systemctl reload caddy", cleanErr)
+		}
 		return nil, errors.New("Caddy 临时验证路由未能从公网 80 端口读回，已撤回配置")
 	}
 	return cleanup, nil
+}
+
+// caddySession 在一次 inject/present/cleanup 协作会话内复用单个带 Keep-Alive 且禁用重定向的客户端，
+// 既阻断 302/307 误转发配置 JSON，又避免对容器网络命名空间每次请求重建并销毁独立 OS 线程。
+type caddySession struct {
+	target caddyTarget
+	tr     *http.Transport
+	client *http.Client
+}
+
+func newCaddySession(t caddyTarget) *caddySession {
+	tr := &http.Transport{
+		DisableKeepAlives:      false,
+		DisableCompression:     true,
+		MaxIdleConns:           2,
+		MaxIdleConnsPerHost:    2,
+		IdleConnTimeout:        15 * time.Second,
+		MaxResponseHeaderBytes: 16384,
+	}
+	if t.dial != nil {
+		tr.DialContext = t.dial
+	}
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return &caddySession{target: t, tr: tr, client: client}
+}
+
+func (s *caddySession) close() {
+	if s != nil && s.tr != nil {
+		s.tr.CloseIdleConnections()
+	}
 }
 
 func (t caddyTarget) httpClient(timeout time.Duration) *http.Client {
@@ -188,7 +252,13 @@ func (t caddyTarget) httpClient(timeout time.Duration) *http.Client {
 	if t.dial != nil {
 		tr.DialContext = t.dial
 	}
-	return &http.Client{Timeout: timeout, Transport: tr}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func (t caddyTarget) adminURL(suffix string) string {
@@ -200,18 +270,25 @@ func (t caddyTarget) adminURL(suffix string) string {
 }
 
 func (t caddyTarget) inspectServers(ctx context.Context) (map[string]caddyServerMeta, error) {
+	sess := newCaddySession(t)
+	defer sess.close()
+	return sess.inspectServers(ctx)
+}
+
+func (s *caddySession) inspectServers(ctx context.Context) (map[string]caddyServerMeta, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, t.adminURL("/config/apps/http/servers"), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.target.adminURL("/config/apps/http/servers"), nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.httpClient(2 * time.Second).Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("Caddy 管理接口返回状态 %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCaddyConfigBytes+1))
@@ -230,14 +307,30 @@ func (t caddyTarget) inspectServers(ctx context.Context) (map[string]caddyServer
 }
 
 func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(), error) {
-	servers, err := t.inspectServers(ctx)
+	cleanupErrFn, err := t.injectWithCleanupErr(ctx, ip, token, proof)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = cleanupErrFn() }, nil
+}
+
+func (t caddyTarget) injectWithCleanupErr(ctx context.Context, ip, token, proof string) (func() error, error) {
+	sess := newCaddySession(t)
+	keepSession := false
+	defer func() {
+		if !keepSession {
+			sess.close()
+		}
+	}()
+
+	servers, err := sess.inspectServers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	// 若上次运行被强杀残留了本工具专属临时项，先清理自身标识再重新挂载，绝不碰用户配置。
 	staleCleaned := false
 	if _, exists := servers[caddyTempServerID]; exists {
-		if err := t.deletePathWithRetry("/config/apps/http/servers/" + caddyTempServerID); err != nil {
+		if err := sess.deletePathWithRetry(ctx, "/config/apps/http/servers/"+caddyTempServerID); err != nil {
 			return nil, fmt.Errorf("清理 %s 残留临时验证服务失败：%w", t.label, err)
 		}
 		staleCleaned = true
@@ -261,19 +354,19 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 		if !hasTemp {
 			continue
 		}
-		if err := t.deletePathWithRetry(caddyTempRouteURL()); err != nil {
+		if err := sess.deletePathWithRetry(ctx, caddyTempRouteURL()); err != nil {
 			return nil, fmt.Errorf("清理 %s 残留临时验证路由失败：%w", t.label, err)
 		}
 		staleCleaned = true
 		if len(meta.Routes) == 1 {
 			// 删后先复核当前服务列表，仅当确认路由数组已为空时再删除 routes 字段，避免误删并发新增的用户业务路由。
-			current, inspectErr := t.inspectServers(ctx)
+			current, inspectErr := sess.inspectServers(ctx)
 			if inspectErr != nil {
 				return nil, fmt.Errorf("复核 %s 残留空路由字段失败：%w", t.label, inspectErr)
 			}
 			if srv, ok := current[name]; ok && srv.Routes != nil && len(srv.Routes) == 0 {
 				routesPath := "/config/apps/http/servers/" + url.PathEscape(name) + "/routes"
-				if err := t.deletePathWithRetry(routesPath); err != nil {
+				if err := sess.deletePathWithRetry(ctx, routesPath); err != nil {
 					return nil, fmt.Errorf("清理 %s 残留空路由字段失败：%w", t.label, err)
 				}
 			}
@@ -281,7 +374,7 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 		break
 	}
 	if staleCleaned {
-		servers, err = t.inspectServers(ctx)
+		servers, err = sess.inspectServers(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -306,27 +399,47 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 		"terminal": true,
 	}
 
+	wrapCleanupOnce := func(fn func() error) func() error {
+		var (
+			once sync.Once
+			cerr error
+		)
+		return func() error {
+			once.Do(func() {
+				defer sess.close()
+				cerr = fn()
+			})
+			return cerr
+		}
+	}
+
 	serverName, hasRoutes := findCaddyHTTPServer(servers, ip, port)
 	if serverName == "" {
-		// 仅配了 HTTPS 域名（例如 :443）时，临时挂接最小 HTTP 服务；Caddy 会自动保留所有域名的 HTTPS 跳转。
+		// 仅配了 HTTPS 域名（例如 :443）时，临时挂接最小 HTTP 服务；非 80 非同号端口映射时禁用 automatic_https 防干扰同端口域名。
 		serverBody := map[string]any{
 			"listen": []string{":" + port},
 			"routes": []any{route},
 		}
+		if port != "80" {
+			serverBody["automatic_https"] = map[string]any{"disable": true}
+		}
 		targetPath := "/config/apps/http/servers/" + caddyTempServerID
-		if err := t.sendJSON(ctx, http.MethodPut, targetPath, serverBody); err != nil {
+		if err := sess.sendJSON(ctx, http.MethodPut, targetPath, serverBody); err != nil {
 			if shouldRollbackCaddyWrite(err) {
-				// 写入超时、取消或网络断开时服务端可能已完成生效，使用独立短超时尽力撤回，防止临时服务永久残留。
-				if rbErr := t.deletePathWithRetry(targetPath); rbErr != nil {
+				// 写入超时、取消或网络断开时服务端可能已完成生效，使用可控收尾预算尽力撤回，防止临时服务永久残留。
+				if rbErr := sess.deletePathWithRetry(ctx, targetPath); rbErr != nil {
 					caddyWarnf("警告：向 %s 临时挂接 80 验证服务失败后回滚撤回失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, rbErr)
 				}
 			}
 			return nil, fmt.Errorf("向 %s 临时挂接 80 验证服务失败：%w", t.label, err)
 		}
-		return sync.OnceFunc(func() {
-			if err := t.deletePathWithRetry(targetPath); err != nil {
+		keepSession = true
+		return wrapCleanupOnce(func() error {
+			if err := sess.deletePathWithRetry(ctx, targetPath); err != nil {
 				caddyWarnf("警告：撤回 %s 临时 80 验证服务失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, err)
+				return fmt.Errorf("撤回 %s 临时 80 验证服务失败（%w），请核对配置并手动执行 sudo systemctl reload caddy", t.label, err)
 			}
+			return nil
 		}), nil
 	}
 
@@ -334,50 +447,60 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 	routesPath := "/config/apps/http/servers/" + escaped + "/routes"
 	if hasRoutes {
 		// PUT 到 routes/0 在 Caddy 管理接口中表示在首位插入，不覆盖用户原有任何路由。
-		if err := t.sendJSON(ctx, http.MethodPut, routesPath+"/0", route); err != nil {
+		if err := sess.sendJSON(ctx, http.MethodPut, routesPath+"/0", route); err != nil {
 			if shouldRollbackCaddyWrite(err) {
-				if rbErr := t.deletePathWithRetry(caddyTempRouteURL()); rbErr != nil {
+				if rbErr := sess.deletePathWithRetry(ctx, caddyTempRouteURL()); rbErr != nil {
 					caddyWarnf("警告：向 %s 首位插入临时验证路由失败后回滚撤回失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, rbErr)
 				}
 			}
 			return nil, fmt.Errorf("向 %s 首位插入临时验证路由失败：%w", t.label, err)
 		}
-		return sync.OnceFunc(func() {
-			if err := t.deletePathWithRetry(caddyTempRouteURL()); err != nil {
+		keepSession = true
+		return wrapCleanupOnce(func() error {
+			if err := sess.deletePathWithRetry(ctx, caddyTempRouteURL()); err != nil {
 				caddyWarnf("警告：撤回 %s 临时验证路由失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, err)
+				return fmt.Errorf("撤回 %s 临时验证路由失败（%w），请核对配置并手动执行 sudo systemctl reload caddy", t.label, err)
 			}
+			return nil
 		}), nil
 	}
 
-	if err := t.sendJSON(ctx, http.MethodPut, routesPath, []any{route}); err != nil {
+	if err := sess.sendJSON(ctx, http.MethodPut, routesPath, []any{route}); err != nil {
 		if shouldRollbackCaddyWrite(err) {
-			t.cleanupEmptyServerTempRoute(serverName, routesPath)
+			_ = sess.cleanupEmptyServerTempRoute(ctx, serverName, routesPath)
 		}
 		return nil, fmt.Errorf("向 %s 写入临时验证路由失败：%w", t.label, err)
 	}
-	return sync.OnceFunc(func() {
-		t.cleanupEmptyServerTempRoute(serverName, routesPath)
+	keepSession = true
+	return wrapCleanupOnce(func() error {
+		return sess.cleanupEmptyServerTempRoute(ctx, serverName, routesPath)
 	}), nil
 }
 
 // cleanupEmptyServerTempRoute 撤回挂在空路由服务上的临时验证路由，并在删后复核确认路由为空时移除空 routes 字段。
-func (t caddyTarget) cleanupEmptyServerTempRoute(serverName, routesPath string) {
-	if err := t.deletePathWithRetry(caddyTempRouteURL()); err != nil {
-		caddyWarnf("警告：撤回 %s 临时验证路由失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, err)
-		return
+func (s *caddySession) cleanupEmptyServerTempRoute(ctx context.Context, serverName, routesPath string) error {
+	if err := s.deletePathWithRetry(ctx, caddyTempRouteURL()); err != nil {
+		caddyWarnf("警告：撤回 %s 临时验证路由失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", s.target.label, err)
+		return fmt.Errorf("撤回 %s 临时验证路由失败（%w），请核对配置并手动执行 sudo systemctl reload caddy", s.target.label, err)
 	}
-	checkCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	inspectTimeout := 4 * time.Second
+	if ctx != nil && ctx.Err() != nil {
+		inspectTimeout = 1500 * time.Millisecond
+	}
+	checkCtx, cancel := context.WithTimeout(context.Background(), inspectTimeout)
 	defer cancel()
-	current, err := t.inspectServers(checkCtx)
+	current, err := s.inspectServers(checkCtx)
 	if err != nil {
-		caddyWarnf("警告：已删除 %s 临时验证路由，但复核空路由字段失败（%v）；如遇域名绑定提示配置漂移，请执行 sudo systemctl reload caddy。", t.label, err)
-		return
+		caddyWarnf("警告：已删除 %s 临时验证路由，但复核空路由字段失败（%v）；如遇域名绑定提示配置漂移，请执行 sudo systemctl reload caddy。", s.target.label, err)
+		return fmt.Errorf("复核 %s 空路由字段失败（%w），请核对配置并手动执行 sudo systemctl reload caddy", s.target.label, err)
 	}
 	if srv, ok := current[serverName]; ok && srv.Routes != nil && len(srv.Routes) == 0 {
-		if err := t.deletePathWithRetry(routesPath); err != nil {
-			caddyWarnf("警告：已删除 %s 临时验证路由，但清理空 routes 字段失败（%v），可能与磁盘配置产生漂移；请手动执行 sudo systemctl reload caddy。", t.label, err)
+		if err := s.deletePathWithRetry(ctx, routesPath); err != nil {
+			caddyWarnf("警告：已删除 %s 临时验证路由，但清理空 routes 字段失败（%v），可能与磁盘配置产生漂移；请手动执行 sudo systemctl reload caddy。", s.target.label, err)
+			return fmt.Errorf("清理 %s 空 routes 字段失败（%w），请手动执行 sudo systemctl reload caddy", s.target.label, err)
 		}
 	}
+	return nil
 }
 
 type caddyHTTPStatusError struct {
@@ -411,19 +534,19 @@ func caddyTempRouteURL() string {
 	return "/id/" + caddyTempRouteID
 }
 
-func (t caddyTarget) sendJSON(ctx context.Context, method, path string, body any) error {
+func (s *caddySession) sendJSON(ctx context.Context, method, path string, body any) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, method, t.adminURL(path), bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, method, s.target.adminURL(path), bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := t.httpClient(3 * time.Second).Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -435,14 +558,14 @@ func (t caddyTarget) sendJSON(ctx context.Context, method, path string, body any
 	return nil
 }
 
-func (t caddyTarget) deletePath(path string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+func (s *caddySession) deletePath(path string, reqTimeout time.Duration) error {
+	reqCtx, cancel := context.WithTimeout(context.Background(), reqTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.adminURL(path), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, s.target.adminURL(path), nil)
 	if err != nil {
 		return err
 	}
-	resp, err := t.httpClient(4 * time.Second).Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -454,13 +577,25 @@ func (t caddyTarget) deletePath(path string) error {
 	return fmt.Errorf("状态码 %d", resp.StatusCode)
 }
 
-func (t caddyTarget) deletePathWithRetry(path string) error {
+func (s *caddySession) deletePathWithRetry(outerCtx context.Context, path string) error {
+	// 当外层上下文已触发取消（如 SIGTERM 优雅停机）时，缩短单次超时与重试次数，
+	// 既保留最小回滚窗口又不无视取消拖死进程退出超过 12 秒。
+	attempts := 3
+	reqTimeout := 4 * time.Second
+	if outerCtx != nil && outerCtx.Err() != nil {
+		attempts = 2
+		reqTimeout = 1500 * time.Millisecond
+	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 && caddyCleanupRetryDelay > 0 {
-			time.Sleep(caddyCleanupRetryDelay * time.Duration(attempt))
+			delay := caddyCleanupRetryDelay * time.Duration(attempt)
+			if outerCtx != nil && outerCtx.Err() != nil && delay > 150*time.Millisecond {
+				delay = 150 * time.Millisecond
+			}
+			time.Sleep(delay)
 		}
-		if err := t.deletePath(path); err == nil {
+		if err := s.deletePath(path, reqTimeout); err == nil {
 			return nil
 		} else {
 			lastErr = err

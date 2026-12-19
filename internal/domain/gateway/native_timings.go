@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"math"
 	"time"
 )
@@ -10,6 +11,25 @@ type nativeTimings struct {
 	deploymentID             string
 	promptTPS, generationTPS *float64
 	observedAt               string
+}
+
+func jsonFloat64(raw any) (float64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return 0, false
+		}
+		return f, true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	default:
+		return 0, false
+	}
 }
 
 func engineTimings(deploymentID string, response map[string]any) nativeTimings {
@@ -26,14 +46,20 @@ func engineTimings(deploymentID string, response map[string]any) nativeTimings {
 }
 
 func phaseTPS(fields map[string]any, phase string) *float64 {
-	count, _ := fields[phase+"_n"].(float64)
-	ms, _ := fields[phase+"_ms"].(float64)
+	count, _ := jsonFloat64(fields[phase+"_n"])
+	ms, _ := jsonFloat64(fields[phase+"_ms"])
 	if !(count >= 1 && count == math.Trunc(count) && ms > 0) || math.IsInf(count, 0) || math.IsInf(ms, 0) {
 		return nil
 	}
 	rate := count / ms * 1000
-	if value, present := fields[phase+"_per_second"]; present {
-		rate, _ = value.(float64)
+	// 若上游显式给出非 null 的 *_per_second，必须为合法正数，否则判为无效样本拒绝；
+	// 仅当字段缺失或为 JSON null 时保留由 count/ms 推导的有效速率，防止 null 覆盖有效样本。
+	if raw, exists := fields[phase+"_per_second"]; exists && raw != nil {
+		v, ok := jsonFloat64(raw)
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return nil
+		}
+		rate = v
 	}
 	if !(rate > 0) || math.IsInf(rate, 0) {
 		return nil

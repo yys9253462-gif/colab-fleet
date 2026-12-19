@@ -1,7 +1,8 @@
 // 本文件验证第 6 轮远端工作台 DeletePath 软链接安全防误删：
 // 1）静态核验脚本先校验父目录边界再在 realpath 目标之前判定 os.path.islink；
 // 2）在任意操作系统（含无符号链接特权的 Windows）上均使用真实 Python 解释器运行 DeletePath 生成的脚本，
-//    动态验证「删除指向工作区内目录的软链接」仅调用 os.unlink 绝不调用 shutil.rmtree，以及「经父级软链接穿透工作区外」触发 PATH_ESCAPE。
+//
+//	动态验证「删除指向工作区内目录的软链接」仅调用 os.unlink 绝不调用 shutil.rmtree，以及「经父级软链接穿透工作区外」触发 PATH_ESCAPE。
 package workbench
 
 import (

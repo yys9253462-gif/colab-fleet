@@ -8,19 +8,17 @@ _AUDIO_STEPS_KINDS = frozenset({"voxcpm", "modular_minimax_music3", "acestep15"}
 _AUDIO_SEED_KINDS = frozenset({"modular_minimax_music3", "acestep15", "yue2"})
 _AUDIO_MUSIC_KINDS = frozenset({"modular_minimax_music3", "acestep15", "yue2"})
 _AUDIO_REQUIRED_REF_KINDS = frozenset({"qwen_tts_base", "cosyvoice3", "indextts25"})
-
-_ACESTEP_LLM_HANDLER: Any = None
-_ACESTEP_META: Dict[str, Any] = {}
-
+_MOSS_LANG_CODES = frozenset({
+    "auto", "zh", "zh-cn", "zh-tw", "zh-hk", "en", "en-us", "en-gb", "ja", "ko", "fr", "de", "es", "it",
+    "pt", "ru", "ar", "yue", "vi", "th", "id", "chinese", "english", "japanese", "korean", "cantonese", "french", "german", "spanish",
+})
 
 def _is_qwen_tts_base_repo(model_id: str) -> bool:
-    low = (model_id or "").lower()
-    return ("qwen3-tts" in low or "qwen_tts" in low or "qwen-tts" in low) and "base" in low
-
+    repo = (model_id or "").lower().rsplit("/", 1)[-1]
+    return bool(("qwen3-tts" in repo or "qwen_tts" in repo or "qwen-tts" in repo) and re.search(r"(?:^|[-_.])base(?:$|[-_.])", repo))
 
 def _detect_audio_flagship_kind(pipeline_hint: str, model_id: str) -> str:
-    hint = (pipeline_hint or "").strip().lower()
-    low = (model_id or "").strip().lower()
+    hint, low = (pipeline_hint or "").strip().lower(), (model_id or "").strip().lower()
     if hint in {"cosyvoice3", "indextts25", "moss_tts", "acestep15", "yue2", "drama3_sglang_omni"}:
         return hint
     if "cosyvoice3" in low or "fun-cosyvoice" in low:
@@ -37,21 +35,16 @@ def _detect_audio_flagship_kind(pipeline_hint: str, model_id: str) -> str:
         return "drama3_sglang_omni"
     return ""
 
-
 def _resolve_repo_root(env_key: str, default_name: str) -> Optional[Path]:
-    candidates = []
     env_val = (os.environ.get(env_key) or "").strip()
-    if env_val:
-        candidates.append(Path(env_val))
-    candidates.extend([
+    candidates = ([Path(env_val)] if env_val else []) + [
         Path("/opt/nexus-repos") / default_name,
         Path.home() / ".local" / "opt" / "nexus-repos" / default_name,
-    ])
+    ]
     for cand in candidates:
         if cand.is_dir():
             return cand
     return None
-
 
 def _ensure_sys_path(paths: List[Path]) -> None:
     for p in paths:
@@ -59,14 +52,11 @@ def _ensure_sys_path(paths: List[Path]) -> None:
         if p.is_dir() and s not in sys.path:
             sys.path.insert(0, s)
 
-
 def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
-    global _ACESTEP_LLM_HANDLER, _ACESTEP_META
     import torch
 
     cuda = bool(torch.cuda.is_available())
-    device = "cuda" if cuda else "cpu"
-    dtype = _pick_torch_dtype()
+    device, dtype = ("cuda" if cuda else "cpu"), _pick_torch_dtype()
 
     if flagship_kind == "drama3_sglang_omni":
         raise RuntimeError("Fish Audio Drama 3 须由启动器经 SGLang Omni（sgl-omni serve）直接拉起，不支持回退至内置 Python 服务端")
@@ -76,35 +66,30 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
         if repo_root is not None:
             _ensure_sys_path([repo_root / "third_party" / "Matcha-TTS", repo_root])
         from cosyvoice.cli.cosyvoice import AutoModel as CosyAutoModel
-
-        pipe = CosyAutoModel(model_dir=MODEL_DIR)
-        return pipe, "cosyvoice3"
+        return CosyAutoModel(model_dir=MODEL_DIR), "cosyvoice3"
 
     if flagship_kind == "indextts25":
         repo_root = _resolve_repo_root("NEXUS_INDEXTTS_DIR", "index-tts")
         if repo_root is not None:
             _ensure_sys_path([repo_root])
         from indextts.infer_v2_5 import IndexTTS2
-
         cfg_path = Path(MODEL_DIR) / "config.yaml"
         if not cfg_path.is_file():
             raise RuntimeError(f"未在 {MODEL_DIR} 找到 IndexTTS-2.5 配置文件 config.yaml")
         use_bf16 = bool(cuda and dtype == torch.bfloat16)
         try:
             pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR, use_bf16=use_bf16)
-        except TypeError:
-            pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR)
+        except TypeError as exc:
+            if "use_bf16" in str(exc) or "unexpected keyword" in str(exc).lower():
+                pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR)
+            else:
+                raise
         return pipe, "indextts25"
 
     if flagship_kind == "moss_tts":
         # 按 OpenMOSS 官方 README 关闭异常的 cuDNN SDPA 后端，保留 Flash/MemEfficient/Math 回退。
         if cuda and hasattr(torch.backends, "cuda"):
-            for fn_name, flag in (
-                ("enable_cudnn_sdp", False),
-                ("enable_flash_sdp", True),
-                ("enable_mem_efficient_sdp", True),
-                ("enable_math_sdp", True),
-            ):
+            for fn_name, flag in (("enable_cudnn_sdp", False), ("enable_flash_sdp", True), ("enable_mem_efficient_sdp", True), ("enable_math_sdp", True)):
                 fn = getattr(torch.backends.cuda, fn_name, None)
                 if callable(fn):
                     try:
@@ -112,7 +97,6 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
                     except Exception:
                         pass
         from transformers import AutoModel, AutoProcessor
-
         attn_impl = "sdpa" if cuda else "eager"
         if cuda:
             try:
@@ -126,19 +110,16 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
         processor = AutoProcessor.from_pretrained(MODEL_DIR, trust_remote_code=TRUST_REMOTE_CODE)
         if hasattr(processor, "audio_tokenizer") and processor.audio_tokenizer is not None:
             processor.audio_tokenizer = processor.audio_tokenizer.to(device)
+            if callable(getattr(processor.audio_tokenizer, "eval", None)):
+                processor.audio_tokenizer.eval()
         try:
-            model = AutoModel.from_pretrained(
-                MODEL_DIR,
-                trust_remote_code=TRUST_REMOTE_CODE,
-                attn_implementation=attn_impl,
-                dtype=dtype,
-            )
-        except TypeError:
-            model = AutoModel.from_pretrained(
-                MODEL_DIR,
-                trust_remote_code=TRUST_REMOTE_CODE,
-                torch_dtype=dtype,
-            )
+            model = AutoModel.from_pretrained(MODEL_DIR, trust_remote_code=TRUST_REMOTE_CODE, attn_implementation=attn_impl, dtype=dtype)
+        except TypeError as exc:
+            err_l = str(exc).lower()
+            if "dtype" in err_l or "attn_implementation" in err_l or "unexpected keyword" in err_l:
+                model = AutoModel.from_pretrained(MODEL_DIR, trust_remote_code=TRUST_REMOTE_CODE, torch_dtype=dtype)
+            else:
+                raise
         model = model.to(device)
         model.eval()
         return {"model": model, "processor": processor, "device": device}, "moss_tts"
@@ -149,33 +130,17 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
             _ensure_sys_path([repo_root])
         from acestep.handler import AceStepHandler
         from acestep.llm_inference import LLMHandler
-
-        dit_dir_name = "acestep-v15-turbo"
-        if not (Path(MODEL_DIR) / dit_dir_name).is_dir():
-            dit_dir_name = ""
+        dit_cfg = "acestep-v15-turbo"
         dit_handler = AceStepHandler()
-        dit_handler.initialize_service(
-            project_root=MODEL_DIR,
-            config_path=dit_dir_name or MODEL_DIR,
-            device=device,
-        )
+        dit_handler.initialize_service(project_root=MODEL_DIR, config_path=dit_cfg, device=device)
         llm_handler = None
-        lm_path = Path(MODEL_DIR) / "acestep-5Hz-lm-1.7B"
-        if lm_path.is_dir():
+        if (Path(MODEL_DIR) / "acestep-5Hz-lm-1.7B").is_dir():
             try:
                 cand_lm = LLMHandler()
-                cand_lm.initialize(
-                    checkpoint_dir=MODEL_DIR,
-                    lm_model_path="acestep-5Hz-lm-1.7B",
-                    backend="pt",
-                    device=device,
-                )
+                cand_lm.initialize(checkpoint_dir=MODEL_DIR, lm_model_path="acestep-5Hz-lm-1.7B", backend="pt", device=device)
                 llm_handler = cand_lm
             except Exception as lm_exc:
                 print(f"[星穹多模态] 警告：ACE-Step 1.5 5Hz 规划语言模型初始化失败，降级为纯 DiT 生成：{type(lm_exc).__name__}: {lm_exc}", flush=True)
-                llm_handler = None
-        _ACESTEP_LLM_HANDLER = llm_handler
-        _ACESTEP_META = {"device": device, "model_dir": MODEL_DIR}
         return {"dit": dit_handler, "llm": llm_handler}, "acestep15"
 
     if flagship_kind == "yue2":
@@ -183,73 +148,91 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
         if repo_root is not None:
             _ensure_sys_path([repo_root / "src", repo_root])
         from yue2 import YuE2Pipeline
-
-        pipe = YuE2Pipeline.from_pretrained(MODEL_DIR, device=device)
-        return pipe, "yue2"
+        return YuE2Pipeline.from_pretrained(MODEL_DIR, device=device), "yue2"
 
     raise RuntimeError(f"未知的前沿音频模型类型：{flagship_kind}")
 
-
 def _extract_music_prompt_and_lyrics(req: Any, default_prompt: str) -> Tuple[str, str]:
     raw_voice = (getattr(req, "voice", "") or "").strip()
-    music_prompt = (
-        raw_voice
-        if raw_voice and raw_voice.lower() not in _DEFAULT_VOICE_ALIASES
-        else default_prompt
-    )
+    music_prompt = raw_voice if raw_voice and raw_voice.lower() not in _DEFAULT_VOICE_ALIASES else default_prompt
     raw_text = (getattr(req, "input", "") or "").strip()
-    if _LYRICS_TAG_RE.search(raw_text):
-        lyrics_text = raw_text
-    else:
-        lyrics_text = f"[verse]\n{raw_text}"
-    return music_prompt, lyrics_text
-
+    return music_prompt, (raw_text if _LYRICS_TAG_RE.search(raw_text) else f"[verse]\n{raw_text}")
 
 def _concat_wav_chunks(chunks: List[Any], np_mod: Any) -> Any:
-    flat_chunks = []
+    """安全拼接多段音频分片：先压平 (1,T)/(T,1) 单声道避免逻辑遮蔽，再整组对齐声道布局消除跨块维度冲突与方阵轴混淆。"""
+    raw_arrs = []
     for seg in chunks:
         if seg is None:
             continue
         if hasattr(seg, "detach"):
             seg = seg.detach().float().cpu().numpy()
         arr = np_mod.asarray(seg, dtype=np_mod.float32)
-        if hasattr(arr, "ndim") and arr.ndim == 2 and arr.shape[0] <= 4 and arr.shape[1] > arr.shape[0]:
-            arr = arr.T
-        elif hasattr(arr, "ndim") and arr.ndim == 2 and arr.shape[0] == 1:
+        if getattr(arr, "size", 0) <= 0:
+            continue
+        while hasattr(arr, "ndim") and hasattr(arr, "shape") and arr.ndim > 2:
             arr = arr[0]
+        if hasattr(arr, "ndim") and hasattr(arr, "shape") and arr.ndim == 2:
+            if arr.shape[0] == 1:
+                arr = arr[0]
+            elif arr.shape[1] == 1:
+                try:
+                    arr = arr[:, 0]
+                except Exception:
+                    arr = arr.reshape(-1)
         if getattr(arr, "size", 0) > 0:
-            flat_chunks.append(arr)
-    if not flat_chunks:
+            raw_arrs.append(arr)
+    if not raw_arrs:
         return None
+    # 整组推断通道前置 (C, T) 的声道数，确保立体声尾块方阵 (2, 2) 随前序 (2, 100) 一同转置为 (T, C)。
+    ch_first_c = 0
+    for arr in raw_arrs:
+        if hasattr(arr, "ndim") and hasattr(arr, "shape") and arr.ndim == 2:
+            r, c = arr.shape[0], arr.shape[1]
+            if 2 <= r <= 4 and c > r:
+                ch_first_c = r
+                break
+    flat_chunks, max_ch = [], 1
+    for arr in raw_arrs:
+        if hasattr(arr, "ndim") and hasattr(arr, "shape") and arr.ndim == 2:
+            r, c = arr.shape[0], arr.shape[1]
+            if 2 <= r <= 4 and (c > r or (ch_first_c == r and c == r)):
+                arr = arr.T
+            if hasattr(arr, "shape") and arr.ndim == 2:
+                max_ch = max(max_ch, int(arr.shape[1]))
+        flat_chunks.append(arr)
     if len(flat_chunks) == 1:
         return flat_chunks[0]
+    # 若混拼 1D 单声道与 2D 多声道，统一对齐声道数防止 concatenate 抛 ValueError。
+    if any(getattr(a, "ndim", 1) == 2 for a in flat_chunks) and max_ch > 1:
+        aligned = []
+        for arr in flat_chunks:
+            ndim = getattr(arr, "ndim", 1)
+            if ndim == 1 and hasattr(np_mod, "stack"):
+                aligned.append(np_mod.stack([arr] * max_ch, axis=1))
+            elif ndim == 1 and hasattr(arr, "reshape") and hasattr(np_mod, "repeat"):
+                aligned.append(np_mod.repeat(arr.reshape(-1, 1), max_ch, axis=1))
+            elif ndim == 2 and hasattr(arr, "shape") and arr.shape[1] == max_ch:
+                aligned.append(arr)
+            elif hasattr(arr, "reshape"):
+                aligned.append(arr.reshape(-1))
+            else:
+                aligned.append(arr)
+        if len({getattr(a, "ndim", 1) for a in aligned}) > 1:
+            aligned = [a.reshape(-1) if hasattr(a, "reshape") else a for a in aligned]
+        flat_chunks = aligned
     return np_mod.concatenate(flat_chunks, axis=0)
-
 
 def _run_qwen_tts_base_clone(pipe: Any, req: Any, ref_path: Optional[str], ref_text: str) -> bytes:
     if not ref_path:
         raise HTTPException(status_code=422, detail="Qwen3-TTS Base 克隆模型需要参考录音，请先在「我的音色」上传 3～15 秒 WAV 录音")
-    clone_kw: Dict[str, Any] = {
-        "text": req.input,
-        "language": "Auto",
-        "ref_audio": ref_path,
-    }
-    if ref_text:
-        clone_kw["ref_text"] = ref_text
-    else:
-        clone_kw["x_vector_only_mode"] = True
+    clone_kw: Dict[str, Any] = {"text": req.input, "language": "Auto", "ref_audio": ref_path}
+    clone_kw["ref_text" if ref_text else "x_vector_only_mode"] = ref_text if ref_text else True
     filtered = _require_clone_kwargs(pipe.generate_voice_clone, clone_kw, ["ref_audio"], "Qwen3-TTS Base")
     wavs, sr = pipe.generate_voice_clone(**filtered)
     return _pcm_to_wav_bytes(wavs[0] if isinstance(wavs, (list, tuple)) else wavs, int(sr))
 
-
 def _run_audio_flagship_inner(
-    pipe: Any,
-    kind: str,
-    req: Any,
-    req_steps: Optional[int],
-    ref_path: Optional[str],
-    ref_text: str,
+    pipe: Any, kind: str, req: Any, req_steps: Optional[int], ref_path: Optional[str], ref_text: str,
 ) -> Optional[bytes]:
     if kind == "qwen_tts_base":
         return _run_qwen_tts_base_clone(pipe, req, ref_path, ref_text)
@@ -258,47 +241,44 @@ def _run_audio_flagship_inner(
         if not ref_path:
             raise HTTPException(status_code=422, detail="CosyVoice3 需要参考录音，请先在「我的音色」上传 3～15 秒 WAV 录音")
         import numpy as np
-
+        raw_ins = (getattr(req, "instructions", None) or "").strip()
         raw_voice = (getattr(req, "voice", "") or "").strip()
-        has_instruct = bool(raw_voice and raw_voice.lower() not in _DEFAULT_VOICE_ALIASES)
-        if has_instruct and hasattr(pipe, "inference_instruct2"):
-            prompt_ins = f"You are a helpful assistant. {raw_voice}<|endofprompt|>"
-            gen = pipe.inference_instruct2(req.input, prompt_ins, ref_path, stream=False)
+        fallback_ins = raw_voice if (raw_voice and raw_voice.lower() not in _DEFAULT_VOICE_ALIASES) else ""
+        # 优先消费独立 instructions 字段（与参考录音解耦），剥离控制标记防提示词注入。
+        instruct_text = (raw_ins or fallback_ins).replace("<|endofprompt|>", "").strip()
+        if instruct_text and hasattr(pipe, "inference_instruct2"):
+            gen = pipe.inference_instruct2(req.input, f"You are a helpful assistant. {instruct_text}<|endofprompt|>", ref_path, stream=False)
         elif ref_text:
-            prompt_txt = f"You are a helpful assistant.<|endofprompt|>{ref_text}"
-            gen = pipe.inference_zero_shot(req.input, prompt_txt, ref_path, stream=False)
+            gen = pipe.inference_zero_shot(req.input, f"You are a helpful assistant.<|endofprompt|>{ref_text}", ref_path, stream=False)
         else:
-            cross_txt = f"You are a helpful assistant.<|endofprompt|>{req.input}"
-            gen = pipe.inference_cross_lingual(cross_txt, ref_path, stream=False)
-        segments = []
-        for item in gen:
-            speech = item.get("tts_speech") if isinstance(item, dict) else item
-            if speech is not None:
-                segments.append(speech)
+            gen = pipe.inference_cross_lingual(f"You are a helpful assistant.<|endofprompt|>{req.input}", ref_path, stream=False)
+        gen_iter = [] if gen is None else ([gen] if (isinstance(gen, dict) or hasattr(gen, "detach") or hasattr(gen, "ndim")) else gen)
+        segments = [speech for item in gen_iter for speech in (item.get("tts_speech") if isinstance(item, dict) else item,) if speech is not None]
         merged = _concat_wav_chunks(segments, np)
         if merged is None:
             raise HTTPException(status_code=502, detail="CosyVoice3 未生成任何有效音频采样，请检查参考录音和输入文本")
-        sr = int(getattr(pipe, "sample_rate", None) or 24000)
-        return _pcm_to_wav_bytes(merged, sr)
+        return _pcm_to_wav_bytes(merged, int(getattr(pipe, "sample_rate", None) or 24000))
 
     if kind == "indextts25":
         if not ref_path:
             raise HTTPException(status_code=422, detail="IndexTTS-2.5 需要参考录音，请先在「我的音色」上传 3～15 秒 WAV 录音")
         lang = "ZH" if _CJK_RE.search(req.input) else "EN"
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        run_d = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+        tmp_dir = run_d if (run_d and Path(run_d).is_dir() and not Path(run_d).is_symlink()) else None
+        with tempfile.NamedTemporaryFile(dir=tmp_dir, prefix="idx25_", suffix=".wav", delete=False) as tf:
             out_wav = tf.name
+        if os.name == "posix":
+            try:
+                os.chmod(out_wav, 0o600)
+            except OSError:
+                pass
         try:
-            infer_kw: Dict[str, Any] = {
-                "spk_audio_prompt": ref_path,
-                "text": req.input,
-                "lang": lang,
-                "output_path": out_wav,
-            }
+            infer_kw: Dict[str, Any] = {"spk_audio_prompt": ref_path, "text": req.input, "lang": lang, "output_path": out_wav}
             if req.speed != 1.0:
                 infer_kw["duration_factor"] = round(max(0.25, min(4.0, 1.0 / float(req.speed))), 3)
             pipe.infer(**_filter_kwargs_for_callable(pipe.infer, infer_kw))
             data = Path(out_wav).read_bytes()
-            if len(data) < 44:
+            if len(data) < 44 or data[:4] not in (b"RIFF", b"RIFX", b"RF64", b"BW64"):
                 raise HTTPException(status_code=502, detail="IndexTTS-2.5 未写出有效 WAV 文件")
             return data
         finally:
@@ -306,25 +286,55 @@ def _run_audio_flagship_inner(
 
     if kind == "moss_tts":
         import torch
-
-        model = pipe["model"]
-        processor = pipe["processor"]
-        device = pipe["device"]
+        model, processor, device = pipe["model"], pipe["processor"], pipe["device"]
+        lang_codes = globals().get("_MOSS_LANG_CODES") or {
+            "auto", "zh", "zh-cn", "zh-tw", "zh-hk", "en", "en-us", "en-gb", "ja", "ko",
+            "fr", "de", "es", "it", "pt", "ru", "ar", "yue", "chinese", "english", "japanese", "korean", "cantonese",
+        }
         msg_kw: Dict[str, Any] = {"text": req.input}
         if ref_path:
             msg_kw["reference"] = [ref_path]
-        raw_voice = (getattr(req, "voice", "") or "").strip()
-        if raw_voice and raw_voice.lower() not in _DEFAULT_VOICE_ALIASES and len(raw_voice) <= 32:
+        req_lang = (getattr(req, "language", None) or "").strip()
+        raw_ins, raw_voice = (getattr(req, "instructions", None) or "").strip(), (getattr(req, "voice", "") or "").strip()
+        voice_is_custom = bool(raw_voice and raw_voice.lower() not in _DEFAULT_VOICE_ALIASES)
+        if req_lang and req_lang.lower() in lang_codes:
+            msg_kw["language"] = req_lang
+        elif voice_is_custom and raw_voice.lower() in lang_codes:
             msg_kw["language"] = raw_voice
+        # 音色描述与 language 解耦：优先读 instructions，兼容非 ISO 语言码的长 voice（不静默丢弃）。
+        voice_desc = raw_ins or (raw_voice if (voice_is_custom and raw_voice.lower() not in lang_codes) else "")
+        if voice_desc:
+            desc_key = "instruction"
+            try:
+                params = inspect.signature(processor.build_user_message).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                for cand in ("instruction", "instructions", "voice_description", "style", "prompt", "description"):
+                    if cand in params:
+                        desc_key = cand
+                        break
+                else:
+                    if not has_var_kw:
+                        desc_key = ""
+            except (TypeError, ValueError):
+                pass
+            if desc_key:
+                msg_kw[desc_key] = voice_desc
         conv = [[processor.build_user_message(**_filter_kwargs_for_callable(processor.build_user_message, msg_kw))]]
         batch = processor(conv, mode="generation")
-        gen_kw = {
-            "input_ids": batch["input_ids"].to(device),
-            "attention_mask": batch["attention_mask"].to(device),
-            "max_new_tokens": 4096,
-        }
+        if batch is None or not hasattr(batch, "items"):
+            raise HTTPException(status_code=502, detail="MOSS-TTS 处理器返回了无效批次张量")
+        gen_kw: Dict[str, Any] = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in batch.items() if v is not None}
+        if "input_ids" not in gen_kw:
+            raise HTTPException(status_code=502, detail="MOSS-TTS 处理器未返回有效 input_ids")
+        if "attention_mask" not in gen_kw and callable(getattr(torch, "ones_like", None)):
+            try:
+                gen_kw["attention_mask"] = torch.ones_like(gen_kw["input_ids"])
+            except Exception:
+                pass
+        gen_kw["max_new_tokens"] = 4096
+        call_kw = _filter_kwargs_for_callable(model.generate, gen_kw)
         with torch.no_grad():
-            outputs = model.generate(**gen_kw)
+            outputs = model.generate(**call_kw)
         decoded = list(processor.decode(outputs))
         if not decoded or not getattr(decoded[0], "audio_codes_list", None):
             raise HTTPException(status_code=502, detail="MOSS-TTS 未返回有效音频采样")
@@ -336,52 +346,44 @@ def _run_audio_flagship_inner(
 
     if kind == "acestep15":
         from acestep.inference import GenerationConfig, GenerationParams, generate_music
-
-        music_prompt, lyrics_text = _extract_music_prompt_and_lyrics(
-            req, "warm modern pop arrangement, clear vocals, clean stereo master"
-        )
+        music_prompt, lyrics_text = _extract_music_prompt_and_lyrics(req, "warm modern pop arrangement, clear vocals, clean stereo master")
         p_kw: Dict[str, Any] = {
-            "caption": music_prompt,
-            "lyrics": lyrics_text,
-            "duration": 30.0,
+            "caption": music_prompt, "lyrics": lyrics_text, "duration": 30.0,
             "inference_steps": max(1, int(req_steps)) if req_steps is not None else 8,
             "seed": int(req.seed) if req.seed is not None else -1,
         }
-        cfg_kw: Dict[str, Any] = {
-            "batch_size": 1,
-            "audio_format": "wav",
-            "use_random_seed": req.seed is None,
-        }
+        cfg_kw: Dict[str, Any] = {"batch_size": 1, "audio_format": "wav", "use_random_seed": req.seed is None}
         if req.seed is not None:
             cfg_kw["seeds"] = [int(req.seed)]
         params = GenerationParams(**_filter_kwargs_for_callable(GenerationParams, p_kw))
         cfg = GenerationConfig(**_filter_kwargs_for_callable(GenerationConfig, cfg_kw))
-        dit_h = pipe["dit"]
-        llm_h = pipe.get("llm")
         with tempfile.TemporaryDirectory(prefix="nexus_ace_") as tmpdir:
-            res = generate_music(dit_h, llm_h, params, cfg, save_dir=tmpdir)
+            res = generate_music(pipe["dit"], pipe.get("llm"), params, cfg, save_dir=tmpdir)
             if not getattr(res, "success", False) or not getattr(res, "audios", None):
-                err_detail = getattr(res, "error", None) or "ACE-Step 1.5 生成失败"
-                raise HTTPException(status_code=502, detail=str(err_detail)[:300])
+                raise HTTPException(status_code=502, detail=str(getattr(res, "error", None) or "ACE-Step 1.5 生成失败")[:300])
             first_path = res.audios[0].get("path") if isinstance(res.audios[0], dict) else None
-            if not first_path or not Path(first_path).is_file():
+            if not first_path:
                 raise HTTPException(status_code=502, detail="ACE-Step 1.5 未输出音频文件")
-            return Path(first_path).read_bytes()
+            fp, tmp_root = Path(first_path), Path(tmpdir).resolve()
+            try:
+                fp_res = fp.resolve()
+                inside = os.path.commonpath([str(tmp_root), str(fp_res)]) == str(tmp_root)
+            except (OSError, RuntimeError, ValueError):
+                inside, fp_res = False, fp
+            if fp.is_symlink() or not inside or not fp_res.is_file():
+                raise HTTPException(status_code=502, detail="ACE-Step 1.5 音频输出路径异常")
+            data = fp_res.read_bytes()
+            if len(data) < 44 or data[:4] not in (b"RIFF", b"RIFX", b"RF64", b"BW64"):
+                raise HTTPException(status_code=502, detail="ACE-Step 1.5 未输出有效 WAV 文件")
+            return data
 
     if kind == "yue2":
-        music_prompt, lyrics_text = _extract_music_prompt_and_lyrics(
-            req, "Mandarin or English warm pop ballad, expressive vocals, piano and strings, 92 BPM"
-        )
-        yue_kw: Dict[str, Any] = {
-            "style": music_prompt,
-            "lyrics": lyrics_text,
-            "cot": "full",
-        }
+        music_prompt, lyrics_text = _extract_music_prompt_and_lyrics(req, "Mandarin or English warm pop ballad, expressive vocals, piano and strings, 92 BPM")
+        yue_kw: Dict[str, Any] = {"style": music_prompt, "lyrics": lyrics_text, "cot": "full"}
         if req.seed is not None:
             yue_kw["seed"] = int(req.seed)
-        song = pipe(**yue_kw)
-        audio = getattr(song, "audio", None)
-        sr = int(getattr(song, "sample_rate", None) or 48000)
+        song = pipe(**_filter_kwargs_for_callable(pipe, yue_kw))
+        audio, sr = getattr(song, "audio", None), int(getattr(song, "sample_rate", None) or 48000)
         if audio is None:
             raise HTTPException(status_code=502, detail="YuE2 未生成任何音频采样")
         return _pcm_to_wav_bytes(audio, sr)

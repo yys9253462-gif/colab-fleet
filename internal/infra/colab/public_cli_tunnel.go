@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -49,20 +50,34 @@ type cliSession struct {
 	TokenExpiresAt time.Time `json:"token_expires_at"`
 }
 
-// Only fixed upstream status messages may leave the subprocess.
-type cliDiagnostic struct{ text strings.Builder }
+// cliDiagnostic 并发安全地保留子进程标准错误的末尾 4096 字节，防止前置海量警告裁掉末尾关键的 HTTP 401/403/404/429 诊断行。
+type cliDiagnostic struct {
+	mu  sync.Mutex
+	buf []byte
+}
 
 func (d *cliDiagnostic) Write(p []byte) (int, error) {
-	available := 4096 - d.text.Len()
-	if available > 0 {
-		d.text.Write(p[:min(available, len(p))])
+	const maxKeep = 4096
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(p) >= maxKeep {
+		d.buf = append(d.buf[:0], p[len(p)-maxKeep:]...)
+		return len(p), nil
 	}
+	if overflow := len(d.buf) + len(p) - maxKeep; overflow > 0 {
+		copy(d.buf, d.buf[overflow:])
+		d.buf = d.buf[:len(d.buf)-overflow]
+	}
+	d.buf = append(d.buf, p...)
 	return len(p), nil
 }
 
 func (d *cliDiagnostic) handshakeError() error {
+	d.mu.Lock()
+	snapshot := string(d.buf)
+	d.mu.Unlock()
 	lastDetail := ""
-	for _, rawLine := range strings.Split(d.text.String(), "\n") {
+	for _, rawLine := range strings.Split(snapshot, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
@@ -289,6 +304,9 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 		User: user, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)}, HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	})
 	if !stopOnCancel() || err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
 		stop()
 		if handshake.Err() != nil {
 			return nil, handshake.Err()
@@ -337,7 +355,8 @@ func startCLIProxy(cmd *exec.Cmd, directory string) (net.Conn, <-chan struct{}, 
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = time.Second
 	}
-	if err := cmd.Start(); err != nil {
+	cleanupTree, err := startCLICmd(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = socket.Close()
 		_ = bridge.Close()
@@ -350,6 +369,7 @@ func startCLIProxy(cmd *exec.Cmd, directory string) (net.Conn, <-chan struct{}, 
 	}()
 	go func() {
 		_ = cmd.Wait()
+		cleanupTree()
 		_ = bridge.Close()
 		_ = os.RemoveAll(directory)
 		close(done)

@@ -34,10 +34,14 @@ func TestRaceWaitingAlertDedupAndReasons(t *testing.T) {
 			t.Fatal("不同任务、账号或原因不应互相吞掉告警")
 		}
 	}
-	inv, _ := poolAlert([]byte(`{"type":"unlocated_assignment","account_id":"a","message":"实例待核对"}`))
+	inv, invOK := poolAlert([]byte(`{"type":"unlocated_assignment","account_id":"a","message":"实例待核对"}`))
 	job, ok := racerAlert([]byte(`{"type":"review_alert","task_id":"t","account_id":"a","message":"实例待核对"}`))
-	if !ok || job.dedupKey != inv.dedupKey || job.event != AlertUnlocatedAssignment {
-		t.Fatal("任务和自动对账应对同一账号复用未定位实例告警")
+	jobDup, okDup := racerAlert([]byte(`{"type":"review_alert","task_id":"t","account_id":"a","message":"实例待核对"}`))
+	if !invOK || !ok || !okDup || inv.event != AlertUnlocatedAssignment || job.event != AlertUnlocatedAssignment {
+		t.Fatal("任务和自动对账应均进入未定位实例重要告警通道")
+	}
+	if job.dedupKey != jobDup.dedupKey || job.dedupKey == inv.dedupKey {
+		t.Fatal("任务待核对告警应按任务维度独立去重避免跨任务/跨来源互吞，同任务重复事件保持折叠")
 	}
 	for _, event := range []string{"round_waiting", "account_isolated", "account_resumed", "probe"} {
 		raw, _ := json.Marshal(racer.RacerLogEntry{Type: event, TaskID: "example", Message: "未达到提醒时间"})

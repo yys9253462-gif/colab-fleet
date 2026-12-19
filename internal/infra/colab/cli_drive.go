@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-var driveAuthURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?[^\s"']+`)
-var driveDiagnosticURL = regexp.MustCompile(`https?://[^\s"']+`)
+var driveAuthURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?[^\s"'<>]+`)
+var driveDiagnosticURL = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
 var ErrDriveMountPending = errors.New("挂载仍在进行，请稍后再点「我已授权」查看结果")
 
@@ -65,7 +65,15 @@ func findDriveAuthURL(stdout, stderr *syncBuffer, exited bool) (string, bool) {
 
 func validateDriveAuthURL(u string) bool {
 	parsed, err := url.Parse(u)
-	return err == nil && parsed.Host == "accounts.google.com" && parsed.Fragment == "" && len(parsed.Query()) > 0
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, "https") &&
+		strings.EqualFold(parsed.Host, "accounts.google.com") &&
+		parsed.User == nil &&
+		(parsed.Path == "/o/oauth2/auth" || parsed.Path == "/o/oauth2/v2/auth") &&
+		parsed.Fragment == "" &&
+		len(parsed.Query()) > 0
 }
 
 // DriveMount 一次进行中的 `colab drivemount`：官方 CLI 打印谷歌授权链接后等待回车。

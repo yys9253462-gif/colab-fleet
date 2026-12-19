@@ -127,18 +127,18 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 			if rec.ID != "" && json.Unmarshal([]byte(paramsJSON), &params) == nil && json.Unmarshal([]byte(workflowJSON), &rec.WorkflowJSON) == nil &&
 				json.Unmarshal([]byte(defaultsJSON), &rec.ExtractedParams) == nil {
 				gb := EstimateDynamicVRAMGB(rec, params)
-				isVLLM := ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM)
-				if isVLLM {
+				isPoolReserve := isPoolReservingEngine(rec)
+				if isPoolReserve {
 					acc.anyVLLM = true
 				}
 				acc.knownTotal += gb
 				if depID == excludeID {
 					acc.excludedFound = true
 					acc.excludedKnown += gb
-					acc.excludedIsVLLM = isVLLM
+					acc.excludedIsVLLM = isPoolReserve
 				} else {
 					acc.remainingKnown += gb
-					if isVLLM {
+					if isPoolReserve {
 						acc.remainingHasVLLM = true
 					}
 				}
@@ -160,6 +160,15 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 		finalizeNodeCapacity(&nodes[len(nodes)-1], acc)
 	}
 	return nodes, rows.Err()
+}
+
+// isPoolReservingEngine 识别按整卡比例预留显存缓存池的引擎（vLLM 默认预留 ~90%、drama3_sglang_omni 预留 62%+20%=82%）。
+// 这类引擎实测显存常高于静态 estimated_vram_gb，全量替换或唯一部署重配时不得将预留池差额误判为自有主机外部占用。
+func isPoolReservingEngine(rec RecipeOut) bool {
+	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM) {
+		return true
+	}
+	return isDrama3SM80Only(rec, nil)
 }
 
 type nodeCapAccum struct {

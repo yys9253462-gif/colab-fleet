@@ -394,7 +394,7 @@ class PlaygroundVoiceChoicesTest(unittest.TestCase):
         with page.expect_response(lambda r: r.url.endswith("/v1/audio/speech")) as attempted:
             page.get_by_role("button", name="立即合成并试听音频").click()
         self.assertEqual(attempted.value.request.post_data_json, {"model": "SWivid/F5-TTS", "input": text})
-        self.assertGreaterEqual(attempted.value.status, 400)  # 该兼容模型不在 54 款预置配方内，本轮未部署。
+        self.assertGreaterEqual(attempted.value.status, 400)  # 该兼容模型不在 71 款预置配方内，本轮未部署。
 
 
 if __name__ == "__main__":

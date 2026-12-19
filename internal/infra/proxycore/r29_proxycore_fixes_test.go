@@ -153,9 +153,9 @@ func TestR29SSV2RayPluginWhitelistAndAllEntrypointsNormalization(t *testing.T) {
 
 type closingInFlightOutbound struct {
 	adapter.Outbound
-	onDial   func()
-	retErr   error
-	dialCnt  atomic.Int32
+	onDial  func()
+	retErr  error
+	dialCnt atomic.Int32
 }
 
 func (m *closingInFlightOutbound) DialContext(_ context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {

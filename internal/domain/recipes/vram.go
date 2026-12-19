@@ -116,6 +116,7 @@ func EvaluateVRAMMatrix(req VRAMMatrixRequest) VRAMMatrixResponse {
 }
 
 func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixResponse {
+	userSpecifiedDisk := req.EstimatedDiskGB > 0
 	if rec != nil {
 		defaultCtx, defaultQuant := recipeMemoryDefaults(*rec)
 		if req.ContextLength <= 0 {
@@ -124,7 +125,7 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		if strings.TrimSpace(req.Quantization) == "" {
 			req.Quantization = defaultQuant
 		}
-		if req.EstimatedDiskGB <= 0 {
+		if !userSpecifiedDisk {
 			req.EstimatedDiskGB = rec.EstimatedDiskGB
 		}
 		if req.ModelParamsB <= 0 {
@@ -154,6 +155,7 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	var recipeParams map[string]any
 	var targetModel string
 	var isVLLMEngine bool
+	var t4Drama3Blocked bool
 	// 显式改为完全不同的参数量时，矩阵是手工假设，不应复用该配方的已测基线。
 	if useRecipeBaseline {
 		contextKey, quantKey := memoryParamKeys(*rec)
@@ -162,13 +164,20 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			recipeParams["model_id"] = strings.TrimSpace(req.ModelID)
 		}
 		breakdown, basis = recipeMemory(*rec, recipeParams, req.BatchSize, req.ExtraOverheadGB)
+		if !userSpecifiedDisk {
+			req.EstimatedDiskGB = estimateRequiredDiskGB(*rec, recipeParams)
+		}
 		targetModel = resolveModelName(*rec, recipeParams)
 		isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
+		t4Drama3Blocked = isDrama3SM80Only(*rec, recipeParams)
 		if nativeKV {
 			supportedModel = strings.EqualFold(memoryProfileRepo(*rec, recipeParams), runtimes.Qwen4NativeKVModel)
 		}
 	} else {
 		bytesFactor, quantKey := resolveQuantBytesFactor(req.Quantization)
+		if nativeKV {
+			quantKey = runtimes.Qwen4NativeKVProfile
+		}
 		if !isRecognizedQuantValue(quantKey) {
 			quantKey = "int8"
 		}
@@ -180,8 +189,10 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 				targetModel = resolveModelName(*rec, nil)
 			}
 			isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
+			t4Drama3Blocked = isDrama3SM80Only(*rec, map[string]any{"model_id": targetModel})
 		} else {
 			isVLLMEngine = !strings.Contains(strings.ToLower(targetModel), "gguf")
+			t4Drama3Blocked = isDrama3ModelName(targetModel)
 		}
 	}
 	requiredVRAMGB := breakdown.totalGB()
@@ -221,6 +232,8 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		switch {
 		case nativeKV && (!supportedModel || !supportsQwen4NativeKVGPU(tier.GPUType)):
 			status, reason = "blocked", "NVFP4 缓存档仅支持本款 Qwen4 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡"
+		case isT4 && t4Drama3Blocked:
+			status, reason = "blocked", "显卡架构不兼容拦截：T4（16GB，Turing sm_75）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请改用 A100-80GB 或 G4-Blackwell-96GB 显卡"
 		case isT4 && t4NativeFP8Blocked:
 			status, reason = "blocked", "显卡架构不兼容拦截：T4（16GB，Turing sm_75）硬件不支持原生 FP8 模型，建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡"
 		case diskExceeded:

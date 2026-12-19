@@ -51,7 +51,7 @@ models:
   - id: "model-omnivoice"
     name: "OmniVoice（2026-11 423万下多语种指令语音爆款）"
     category: "audio"
-    description: "k2-fsa 开源 0.6B 多语种语音合成与零样本克隆模型（410 万+下载，覆盖 600+ 语种）。代码为 Apache-2.0，但模型权重为 CC-BY-NC（不可商用）。支持语速与音色指令控制，可在「我的音色」上传 3～10 秒录音直接克隆，T4 16GB 秒级合成。"
+    description: "k2-fsa 开源 0.6B 多语种语音合成与零样本克隆模型（423 万下载，覆盖 600+ 语种）。代码为 Apache-2.0，但模型权重为 CC-BY-NC（不可商用）。支持语速与音色指令控制，可在「我的音色」上传 3～10 秒录音直接克隆，T4 16GB 秒级合成。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 5
     estimated_disk_gb: 5.5
@@ -276,7 +276,7 @@ models:
   - id: "model-cosyvoice3-0.5b"
     name: "Fun-CosyVoice3 0.5B（18+ 中文方言与跨语种声音克隆）"
     category: "audio"
-    description: "阿里通义 Apache-2.0 开源 0.5B 多方言语音克隆模型（支持粤语/四川话等 18+ 中文方言与自然指令控制，已跳过 2.79 GB 冗余 llm.rl.pt 与批处理分词器仅拉取约 6.3 GB）。需在「我的音色」上传参考录音克隆。"
+    description: "阿里通义 Apache-2.0 开源 0.5B 多方言语音克隆模型（支持粤语/四川话等 18+ 中文方言与自然指令控制，已跳过 2.79 GB 冗余 llm.rl.pt 与批处理分词器仅拉取约 6.3 GB）。需在「我的音色」上传参考录音并在 voice 绑定克隆音色，可通过 instructions 字段传入方言或风格指令。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 6
     estimated_disk_gb: 9.5
@@ -327,7 +327,7 @@ models:
   - id: "model-moss-tts-v1.5"
     name: "MOSS-TTS v1.5（31 语种长篇有声书韵律与精准停顿）"
     category: "audio"
-    description: "OpenMOSS Apache-2.0 开源长篇朗读旗舰（15.83 GB，支持 31 语种、拼音/音标及 `[pause 3.2s]` 显式停顿控制，并支持参考录音克隆），适合播客与有声书配音。"
+    description: "OpenMOSS Apache-2.0 开源长篇朗读旗舰（15.83 GB，支持 31 语种、拼音/音标及 `[pause 3.2s]` 显式停顿控制，支持通过 instructions 字段传入音色/韵律描述，也支持参考录音克隆），适合播客与有声书配音。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 22
     estimated_disk_gb: 18

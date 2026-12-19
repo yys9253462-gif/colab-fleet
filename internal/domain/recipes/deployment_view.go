@@ -57,11 +57,12 @@ func (s *Service) assembleDeploymentOut(raw deploymentRawRecord, rec *RecipeOut,
 		version = core.GatewayKeyVersion(raw.apiKeyID.String, raw.apiKeyHash)
 		out.FixedModelKey = raw.apiKeyModel != "" && raw.apiKeyMode == out.Mode && raw.apiKeyModel == out.ModelName
 		restricted := raw.apiKeyMode != "" || raw.apiKeyModel != ""
-		if restricted {
+		hasKey := raw.apiKeyID.Valid && strings.TrimSpace(raw.apiKeyID.String) != ""
+		if hasKey {
 			unavailable = modelKeyBlockReason(raw.apiKeyEnabled, raw.apiKeyExpires, s.nowUTC())
-			if raw.apiKeyMode != out.Mode || raw.apiKeyModel != "" && !out.FixedModelKey {
-				unavailable = "密钥与当前部署不匹配，请在网关密钥管理中核对"
-			}
+		}
+		if restricted && (raw.apiKeyMode != out.Mode || raw.apiKeyModel != "" && !out.FixedModelKey) {
+			unavailable = "密钥与当前部署不匹配，请在网关密钥管理中核对"
 		}
 		if unavailable == "" && raw.apiKeyEnabled == 1 {
 			if oneTimeRawKey != nil && core.HashToken(*oneTimeRawKey) == raw.apiKeyHash {

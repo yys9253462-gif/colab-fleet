@@ -187,7 +187,8 @@ LEFT JOIN gateway_keys k ON k.id = d.api_key_id`
 	return out, sqlCount, nil
 }
 
-// ListDeployments 按恒定 <=3 条批量 SQL 查询当前模式（或全模式）部署列表，彻底消除 1+2N 串行查询瓶颈，绝不返回明文密钥。
+// ListDeployments 按恒定 <=3 条批量 SQL 查询当前模式（或全模式）部署列表，彻底消除 1+2N 串行查询瓶颈；
+// 管理态会对活跃部署已加密落盘的专属密钥安全解密以供直接复制（历史空密文或停用/失败部署仅返回前缀）。
 func (s *Service) ListDeployments(ctx context.Context, limit int, allModes bool, publicOrigin string) ([]RecipeDeploymentOut, error) {
 	if limit <= 0 {
 		limit = 50
@@ -304,35 +305,50 @@ FROM recipe_deployments`, core.ActiveDeploymentStatusSQLIn, core.ActiveDeploymen
 	}, nil
 }
 
-// PruneDeployments 按正向白名单清理超期已停用或失败的历史部署，铁血保护全部活跃状态。
+// PruneDeployments 按正向白名单在单事务内原子清理超期已停用或失败的历史部署，铁血保护全部活跃状态并回收过期内存状态。
 func (s *Service) PruneDeployments(ctx context.Context, olderThanDays int, actor string) (DeploymentsPruneResponse, error) {
 	if olderThanDays < 1 || olderThanDays > 3650 {
 		return DeploymentsPruneResponse{}, fmt.Errorf("%w: older_than_days 必须在 1~3650 之间", ErrBadRequest)
 	}
 	mode := s.currentMode(ctx)
-	cutoff := time.Now().UTC().Add(-time.Duration(olderThanDays) * 24 * time.Hour).Format("2006-01-02T15:04:05Z")
+	cutoff := s.nowUTC().Add(-time.Duration(olderThanDays) * 24 * time.Hour).Format("2006-01-02T15:04:05Z")
 
 	var protectedActive, remaining int
 	var deleted int64
 	err := db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
 		activeSQL := fmt.Sprintf(`
 SELECT COUNT(*) FROM recipe_deployments
 WHERE mode = ? AND status IN (%s)`, core.ActiveDeploymentStatusSQLIn)
-		_ = s.store.SQL.QueryRowContext(ctx, activeSQL, mode).Scan(&protectedActive)
+		if scanErr := tx.QueryRowContext(ctx, activeSQL, mode).Scan(&protectedActive); scanErr != nil {
+			return scanErr
+		}
 
-		res, execErr := s.store.SQL.ExecContext(ctx, `
+		res, execErr := tx.ExecContext(ctx, `
 DELETE FROM recipe_deployments
 WHERE mode = ? AND status IN ('stopped', 'failed') AND created_at < ?`, mode, cutoff)
 		if execErr != nil {
 			return execErr
 		}
-		deleted, _ = res.RowsAffected()
-		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM recipe_deployments WHERE mode = ?`, mode).Scan(&remaining)
-		return nil
+		aff, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		deleted = aff
+		if scanErr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM recipe_deployments WHERE mode = ?`, mode).Scan(&remaining); scanErr != nil {
+			return scanErr
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return DeploymentsPruneResponse{}, fmt.Errorf("清理历史部署记录失败: %w", err)
 	}
+	s.pruneStaleMemoryMaps(ctx)
 	s.writeAudit(ctx, actor, "deployment.prune", mode, "ok", fmt.Sprintf("清理 %d 条超期停用/失败部署，保护 %d 条活跃部署", deleted, protectedActive))
 	return DeploymentsPruneResponse{
 		OK:                   true,
@@ -343,6 +359,53 @@ WHERE mode = ? AND status IN ('stopped', 'failed') AND created_at < ?`, mode, cu
 		RemainingCount:       remaining,
 		Message:              fmt.Sprintf("已清理 %d 条早于 %d 天的历史停用记录（已保护 %d 条活跃部署）", deleted, olderThanDays, protectedActive),
 	}, nil
+}
+
+// pruneStaleMemoryMaps 清理已非活跃部署残留的 probeFails/watcherLastProbed 及已删除节点的 nodeEpochs，消除长驻进程内存慢泄漏。
+func (s *Service) pruneStaleMemoryMaps(ctx context.Context) {
+	if s.store == nil || s.store.Reader() == nil {
+		return
+	}
+	activeDeps := make(map[string]struct{})
+	if rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM recipe_deployments WHERE status IN (`+core.ActiveDeploymentStatusSQLIn+`)`); err == nil {
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				activeDeps[id] = struct{}{}
+			}
+		}
+		_ = rows.Close()
+		s.probeMu.Lock()
+		for depID := range s.probeFails {
+			if _, ok := activeDeps[depID]; !ok {
+				delete(s.probeFails, depID)
+			}
+		}
+		for depID := range s.watcherLastProbed {
+			if _, ok := activeDeps[depID]; !ok {
+				delete(s.watcherLastProbed, depID)
+			}
+		}
+		s.probeMu.Unlock()
+	}
+
+	liveNodes := make(map[string]struct{})
+	if rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM pool_nodes`); err == nil {
+		for rows.Next() {
+			var nid string
+			if rows.Scan(&nid) == nil {
+				liveNodes[nid] = struct{}{}
+			}
+		}
+		_ = rows.Close()
+		s.nodeEpochMu.Lock()
+		for nid := range s.nodeEpochs {
+			if _, ok := liveNodes[nid]; !ok {
+				delete(s.nodeEpochs, nid)
+			}
+		}
+		s.nodeEpochMu.Unlock()
+	}
 }
 
 func (s *Service) getDeploymentOut(ctx context.Context, depID, publicOrigin string, oneTimeRawKey *string) (RecipeDeploymentOut, error) {

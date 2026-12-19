@@ -676,3 +676,67 @@ PY
   echo '通过：S55 X2-01 升级门禁精确解析 review_json，按运行模式/降级路径拦截无心跳未闭合留置且无全闭合假阳性。'
 }
 test_s55_x2_01_upgrade_blocks_unhearted_review_claims
+
+# S62-3（P1-04 & P2-02）：stopped 阶段命中阻塞原子回滚不泄新租约、含空格 "Owned": { 与 inspect_review_json 100% 对齐、renew 提交后 after_info 失败退出码 42。
+test_s62_lease_safety_and_spaced_owned() {
+  # 1) 含空格 {"Owned": {"ep": "m-s-1"}} 在 phase=approved（跳过前置 check_blockers）下必须被 eligible_sql 排除，绝不得被改写为 -1！
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE training_jobs SET status='completed'")
+    db.execute("DELETE FROM racer_tasks")
+    db.execute(
+        """INSERT INTO racer_tasks(status,mode,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id,review_json)
+           VALUES ('queued','live',NULL,NULL,0,0,9999999999,'','{"Owned": {"ep": "m-s-spaced"}}')"""
+    )
+    db.commit()
+PY
+  pause_races=approved check_database || { echo 'S62-3 失败：approved 执行异常' >&2; exit 1; }
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert val == 9999999999, f"S62-3 失败：含空格 Owned 在 approved 阶段被 eligible_sql 误纳入 UPDATE，suspend_requested={val}"
+PY
+  if pause_races=request pause_lease=$(( $(date +%s) + 300 )) check_database >"$work/s62_owned.log" 2>&1; then
+    echo 'S62-3 失败：含空格 {"Owned": { 的待补登记胜卡未被拦截' >&2
+    exit 1
+  fi
+
+  # 2) stopped 阶段：库内仅有已交权 -1 的可挂起任务，同时存在 training_jobs='training' 阻塞项时，
+  #    必须原子回滚，绝不把 -1 泄漏成正租约！
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("DELETE FROM training_jobs")
+    db.execute(
+        """INSERT INTO racer_tasks(status,mode,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id,review_json)
+           VALUES ('queued','live',NULL,NULL,0,0,-1,'','')"""
+    )
+    db.execute("INSERT INTO training_jobs(status) VALUES ('training')")
+    db.commit()
+PY
+  local new_lease=$(( $(date +%s) + 300 ))
+  if pause_races=stopped pause_lease=$new_lease check_database >"$work/s62_stopped.log" 2>&1; then
+    echo 'S62-3 失败：stopped 阶段命中训练阻塞未被拦截' >&2
+    exit 1
+  fi
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert val == -1, f"S62-3 失败：stopped 阶段遇阻塞未原子回滚，泄漏新正租约 suspend_requested={val}"
+PY
+
+  # 3) 源码级检查 renew_pause_lease 对退出码 42（已提交新租约但 after_info 失败）不再盲目回退旧租约。
+  python3 -I - "$script" <<'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+assert "sys.exit(42)" in text or "os._exit(42)" in text, "S62-3 失败：check_database 未对提交后 after_info 失败区分退出码 42"
+block = text.split("renew_pause_lease() {", 1)[1].split("pause_lease=$(python3", 1)[0]
+assert "42" in block, "S62-3 失败：renew_pause_lease 未根据退出码 42 保护已提交新租约"
+PY
+  echo '通过：S62-3 含空格 Owned 精准排除、stopped 阻塞原子回滚防泄漏租约、renew_pause_lease 退出码 42 防脱钩。'
+}
+test_s62_lease_safety_and_spaced_owned

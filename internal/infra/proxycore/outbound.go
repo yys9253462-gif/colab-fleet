@@ -2,6 +2,7 @@
 package proxycore
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,6 +45,162 @@ type OutboundBuildOptions struct {
 	EnableHysteria2PortHopping bool
 }
 
+// isValidRealityPublicKey 校验 Reality 公钥是否为合法的 32 字节 RawURL Base64 编码且不含控制字符。
+func isValidRealityPublicKey(raw string) bool {
+	pbk := strings.TrimSpace(raw)
+	if pbk == "" || hasControlChars(pbk) {
+		return false
+	}
+	dec, err := base64.RawURLEncoding.DecodeString(pbk)
+	return err == nil && len(dec) == 32
+}
+
+// isValidRealityShortID 校验 Reality 短标识：空串允许，非空时仅允许偶数位十六进制字符且不超过 16 字符（8 字节），
+// 防止传入上游 sing-box 的 hex.Decode([8]byte) 发生越界崩溃。
+func isValidRealityShortID(raw string) bool {
+	sid := strings.TrimSpace(raw)
+	if sid == "" {
+		return true
+	}
+	if len(sid) > 16 || len(sid)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(sid); i++ {
+		ch := sid[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRealityOptions 统一校验 Reality 公钥与短标识组合合法性。
+func validateRealityOptions(pbkRaw, sidRaw string) error {
+	pbk := strings.TrimSpace(pbkRaw)
+	sid := strings.TrimSpace(sidRaw)
+	if pbk != "" && !isValidRealityPublicKey(pbk) {
+		return fmt.Errorf("%w：Reality 公钥格式非法（须为 32 字节 Base64URL）", ErrUnsupportedProtocol)
+	}
+	if sid != "" {
+		if pbk == "" {
+			return fmt.Errorf("%w：配置了 Reality 短标识但缺少公钥", ErrUnsupportedProtocol)
+		}
+		if !isValidRealityShortID(sid) {
+			return fmt.Errorf("%w：Reality 短标识格式非法（仅允许不超过 16 位偶数十六进制字符）", ErrUnsupportedProtocol)
+		}
+	}
+	return nil
+}
+
+// isValidHTTPHeaderName 按 RFC 9110 tchar 字符集校验 HTTP 请求头键名合法性，拦截冒号、空格与控制字符。
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			continue
+		}
+		switch ch {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateHeadersMap 严格校验传输层请求头字典键名符合 RFC 9110 且值不含控制字符。
+func validateHeadersMap(label string, headers map[string]string) error {
+	for k, v := range headers {
+		if !isValidHTTPHeaderName(k) {
+			return fmt.Errorf("%w：%s 包含非法请求头名称", ErrUnsupportedProtocol, label)
+		}
+		if hasControlChars(v) {
+			return fmt.Errorf("%w：%s 包含非法控制字符", ErrUnsupportedProtocol, label)
+		}
+	}
+	return nil
+}
+
+// validateNodeConfigStrings 对节点全部文本配置与切片/字典字段执行统一控制字符与请求头名防线校验。
+func validateNodeConfigStrings(cfg NodeConfig) error {
+	fields := []struct {
+		name string
+		val  string
+	}{
+		{"server", cfg.Server},
+		{"uuid", cfg.UUID},
+		{"flow", cfg.Flow},
+		{"encryption", cfg.Encryption},
+		{"packet_encoding", cfg.PacketEncoding},
+		{"username", cfg.Username},
+		{"password", cfg.Password},
+		{"method", cfg.Method},
+		{"plugin", cfg.Plugin},
+		{"plugin_opts", cfg.PluginOpts},
+		{"security", cfg.Security},
+		{"sni", cfg.SNI},
+		{"fingerprint", cfg.Fingerprint},
+		{"reality_public_key", cfg.RealityPublicKey},
+		{"reality_short_id", cfg.RealityShortID},
+		{"network", cfg.Network},
+		{"ws_path", cfg.WSPath},
+		{"ws_host", cfg.WSHost},
+		{"ws_early_data_header_name", cfg.WSEarlyDataHeaderName},
+		{"grpc_service_name", cfg.GRPCServiceName},
+		{"httpupgrade_path", cfg.HTTPUpgradePath},
+		{"httpupgrade_host", cfg.HTTPUpgradeHost},
+		{"http_path", cfg.HTTPPath},
+		{"http_method", cfg.HTTPMethod},
+		{"obfs", cfg.Obfs},
+		{"obfs_password", cfg.ObfsPassword},
+		{"hop_interval", cfg.HopInterval},
+		{"congestion_control", cfg.CongestionControl},
+		{"udp_relay_mode", cfg.UDPRelayMode},
+	}
+	for _, f := range fields {
+		if hasControlChars(f.val) {
+			return fmt.Errorf("%w：字段 %s 包含非法控制字符", ErrUnsupportedProtocol, f.name)
+		}
+	}
+	for _, s := range cfg.ALPN {
+		if hasControlChars(s) {
+			return fmt.Errorf("%w：ALPN 配置包含非法控制字符", ErrUnsupportedProtocol)
+		}
+	}
+	for _, s := range cfg.HTTPHosts {
+		if hasControlChars(s) {
+			return fmt.Errorf("%w：HTTP 主机配置包含非法控制字符", ErrUnsupportedProtocol)
+		}
+	}
+	for _, s := range cfg.ServerPorts {
+		if hasControlChars(s) {
+			return fmt.Errorf("%w：端口区间配置包含非法控制字符", ErrUnsupportedProtocol)
+		}
+	}
+	for _, s := range cfg.HopPorts {
+		if hasControlChars(s) {
+			return fmt.Errorf("%w：备用端口区间配置包含非法控制字符", ErrUnsupportedProtocol)
+		}
+	}
+	if cfg.WSEarlyDataHeaderName != "" && !isValidHTTPHeaderName(strings.TrimSpace(cfg.WSEarlyDataHeaderName)) {
+		return fmt.Errorf("%w：WebSocket 早期数据请求头名称非法", ErrUnsupportedProtocol)
+	}
+	if err := validateHeadersMap("ws_headers", cfg.WSHeaders); err != nil {
+		return err
+	}
+	if err := validateHeadersMap("httpupgrade_headers", cfg.HTTPUpgradeHeaders); err != nil {
+		return err
+	}
+	if err := validateHeadersMap("http_headers", cfg.HTTPHeaders); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ValidateAndNormalizeConfig 对单个节点配置执行规范化校验，严守 SSRF、VLESS 后量子加密、白名单与端口回退红线。
 func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (NodeConfig, error) {
 	norm := cfg
@@ -52,11 +209,19 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 	if norm.Server == "" {
 		return NodeConfig{}, fmt.Errorf("%w：缺少代理服务器地址", ErrUnsupportedProtocol)
 	}
+	if err := validateNodeConfigStrings(norm); err != nil {
+		return NodeConfig{}, err
+	}
 	if !opts.AllowPrivateServerForTest {
 		if err := ValidateServerSafe(norm.Server); err != nil {
 			return NodeConfig{}, err
 		}
 	}
+	if err := validateRealityOptions(norm.RealityPublicKey, norm.RealityShortID); err != nil {
+		return NodeConfig{}, err
+	}
+	norm.RealityPublicKey = strings.TrimSpace(norm.RealityPublicKey)
+	norm.RealityShortID = strings.TrimSpace(norm.RealityShortID)
 
 	// Hysteria2 若仅提供了 server_ports/hop_ports 而无主端口，自动提取首个合法端口作为主 server_port。
 	if norm.Protocol == "hysteria2" || norm.Protocol == "hy2" {
@@ -123,6 +288,10 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		if strings.TrimSpace(norm.Password) == "" {
 			return NodeConfig{}, fmt.Errorf("%w：Hysteria2 缺少认证密码", ErrUnsupportedProtocol)
 		}
+		if norm.UpMbps < 0 || norm.UpMbps > maxHysteria2Mbps || norm.DownMbps < 0 || norm.DownMbps > maxHysteria2Mbps {
+			return NodeConfig{}, fmt.Errorf("%w：Hysteria2 带宽配置超出安全范围（0~%d Mbps）", ErrUnsupportedProtocol, maxHysteria2Mbps)
+		}
+		norm.HopInterval = sanitizeHopInterval(norm.HopInterval)
 		norm.TLS = true
 		// 严格执行主端口默认回退红线：把历史 server_ports 转移到备用 hop_ports，清空 server_ports 防盲目跳跃。
 		if !opts.EnableHysteria2PortHopping && len(norm.ServerPorts) > 0 {
@@ -148,6 +317,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		norm.TLS = true
 	case "socks5", "socks":
 		norm.Protocol = "socks5"
+		if norm.TLS {
+			return NodeConfig{}, fmt.Errorf("%w：SOCKS5 代理不支持 TLS 加密传输，已拒绝以防降级明文传输", ErrUnsupportedProtocol)
+		}
 	case "http", "https":
 		if norm.Protocol == "https" {
 			norm.TLS = true
@@ -244,7 +416,7 @@ func BuildSingboxOutbound(tag string, cfg NodeConfig, opts OutboundBuildOptions)
 			if len(ranges) > 0 {
 				hOpts.ServerPort = 0
 				hOpts.ServerPorts = badoption.Listable[string](ranges)
-				if d, dErr := time.ParseDuration(norm.HopInterval); dErr == nil && d > 0 {
+				if d, dErr := time.ParseDuration(norm.HopInterval); dErr == nil && d >= minHy2HopInterval && d <= maxHy2HopInterval {
 					hOpts.HopInterval = badoption.Duration(d)
 				}
 			}

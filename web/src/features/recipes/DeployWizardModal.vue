@@ -23,6 +23,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { formatDeploymentNode, formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
+import { safeHref } from "@/shared/utils/safeUrl";
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useVramMatrix, describeEstimate } from "./useVramMatrix";
@@ -399,7 +400,7 @@ watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
 
 watch(
   () => [props.open, props.recipe?.id] as const,
-  ([isOpen]) => {
+  ([isOpen], _prev, onCleanup) => {
     if (!isOpen || !props.recipe) return;
     deployResult.value = null;
     deployError.value = "";
@@ -410,8 +411,11 @@ watch(
     hfTokenInput.value = "";
     saveHfToken.value = true;
     if (props.recipe.requires_hf_token) {
-      void apiFetch<components["schemas"]["SystemSettingsOut"]>("/api/settings")
+      const settingsCtrl = new AbortController();
+      onCleanup(() => settingsCtrl.abort());
+      void apiFetch<components["schemas"]["SystemSettingsOut"]>("/api/settings", { signal: settingsCtrl.signal })
         .then((st) => {
+          if (settingsCtrl.signal.aborted) return;
           savedHfTokenInfo.value = {
             hasToken: Boolean(st?.has_hf_token),
             masked: st?.hf_token_masked || "",
@@ -419,6 +423,7 @@ watch(
           };
         })
         .catch(() => {
+          if (settingsCtrl.signal.aborted) return;
           savedHfTokenInfo.value = { hasToken: false, masked: "", hasEnv: false };
         });
     } else {
@@ -513,6 +518,7 @@ async function handleSubmit(): Promise<void> {
     const replaced = shouldReplace ? props.activeDeployments
       .filter(dep => dep.node_id === submittedNode.id && dep.mode === submittedNode.mode)
       .map(dep => dep.id) : [];
+    const submittedHfToken = hfTokenInput.value.trim();
     const dep = await apiFetch<RecipeDeploymentOut>("/api/recipes/deploy", {
       method: "POST",
       body: {
@@ -522,11 +528,21 @@ async function handleSubmit(): Promise<void> {
         expected_binding: fixedState.value,
         ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
         ...(chosenNodeLocked.value && confirmLockedNode.value ? { confirm_locked_node: true } : {}),
-        ...(hfTokenInput.value.trim() ? { hf_token: hfTokenInput.value.trim(), save_hf_token: saveHfToken.value } : {}),
+        ...(submittedHfToken ? { hf_token: submittedHfToken, save_hf_token: saveHfToken.value } : {}),
         force_override: forceOverride.value,
         replace_existing: shouldReplace
       }
     });
+    if (submittedHfToken && saveHfToken.value) {
+      const masked = submittedHfToken.length > 8
+        ? `${submittedHfToken.slice(0, 4)}****${submittedHfToken.slice(-4)}`
+        : "hf_****";
+      savedHfTokenInfo.value = {
+        ...savedHfTokenInfo.value,
+        hasToken: true,
+        masked
+      };
+    }
     hfTokenInput.value = "";
     deployResult.value = dep;
     const notice = dep.gateway_access?.key_notice?.startsWith("已改用该模型的固定密钥") ? "已改用该模型的固定密钥。" : "";
@@ -583,7 +599,7 @@ function goRacer(): void {
       gpuTiers:
         targetVram > 40
           ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
-          : [props.recipe.default_gpu || "G4-Blackwell-96GB"],
+          : [props.recipe.default_gpu || "L4-24GB", "A100-40GB"],
       minVramGb: targetVram,
       sourceLabel: `模型「${props.recipe.name}」`
     });
@@ -877,16 +893,16 @@ function goRacer(): void {
             </span>
             <div class="flex flex-wrap items-center gap-2.5">
               <a
-                v-if="recipe?.source_url"
-                :href="recipe.source_url"
+                v-if="safeHref(recipe?.source_url)"
+                :href="safeHref(recipe?.source_url)"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 class="font-medium text-nexus-accent underline hover:opacity-80"
               >1. 去模型主页同意协议 ↗</a>
               <a
                 href="https://huggingface.co/settings/tokens"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 class="font-medium text-nexus-accent underline hover:opacity-80"
               >2. 获取读取令牌 ↗</a>
             </div>

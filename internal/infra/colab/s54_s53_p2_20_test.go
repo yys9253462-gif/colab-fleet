@@ -70,17 +70,18 @@ func TestS54S53P220CLIEntitlementsStreamWriteDoesNotCrashOrDropHardware(t *testi
 	}{
 		{
 			name: "get_credentials直接写stdout与stderr不崩溃",
-			authPy: `import sys
+			authPy: `import io, sys
 class AuthProvider:
     OAUTH2 = 1
     ADC = 2
 class Response:
     status_code = 200
+    def __init__(self): self._buf = io.BytesIO(b'{"tier":"SUBSCRIPTION_TIER_PRO_PLUS"}')
     def __enter__(self): return self
     def __exit__(self, *args): pass
     @property
     def raw(self): return self
-    def read(self, n, **kwargs): return b'{"tier":"SUBSCRIPTION_TIER_PRO_PLUS"}'
+    def read(self, n, **kwargs): return self._buf.read(n)
 class Session:
     def get(self, url, **kwargs):
         sys.stderr.write("must-not-leak-sub\n")
@@ -101,16 +102,18 @@ class Client:
 		},
 		{
 			name: "usage直接写stdout与stderr不回退且保留硬件清单",
-			authPy: `class AuthProvider:
+			authPy: `import io
+class AuthProvider:
     OAUTH2 = 1
     ADC = 2
 class Response:
     status_code = 200
+    def __init__(self): self._buf = io.BytesIO(b'{"tier":"SUBSCRIPTION_TIER_PRO"}')
     def __enter__(self): return self
     def __exit__(self, *args): pass
     @property
     def raw(self): return self
-    def read(self, n, **kwargs): return b'{"tier":"SUBSCRIPTION_TIER_PRO"}'
+    def read(self, n, **kwargs): return self._buf.read(n)
 class Session:
     def get(self, url, **kwargs): return Response()
 def get_credentials(provider):

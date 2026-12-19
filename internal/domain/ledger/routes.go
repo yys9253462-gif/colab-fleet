@@ -259,11 +259,12 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Body BackupRestoreResult
 	}
 	huma.Register(api, huma.Operation{
-		OperationID: "post-system-backup",
-		Method:      http.MethodPost,
-		Path:        "/api/system/backup",
-		Summary:     "全量预校验并单事务原子恢复脱敏配置快照",
-		Tags:        []string{"账单与系统治理"},
+		OperationID:  "post-system-backup",
+		Method:       http.MethodPost,
+		Path:         "/api/system/backup",
+		Summary:      "全量预校验并单事务原子恢复脱敏配置快照",
+		Tags:         []string{"账单与系统治理"},
+		MaxBodyBytes: maxBackupRestoreBodyBytes,
 	}, func(ctx context.Context, input *restoreBackupInput) (*restoreBackupOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err

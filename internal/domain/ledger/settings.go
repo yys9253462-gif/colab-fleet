@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -87,7 +88,13 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 						out.DefaultProxyMasked = MaskProxyURL(plain)
 					} else {
 						out.DefaultProxyMasked = "***"
+						out.DefaultProxyDecryptFailed = true
+						slog.Warn("解密系统默认出口代理失败，可能主密钥已变更或密文损坏")
 					}
+				} else {
+					out.DefaultProxyMasked = "***"
+					out.DefaultProxyDecryptFailed = true
+					slog.Warn("加密保险箱未就绪，无法解密系统默认出口代理")
 				}
 			}
 		case "hf_token_encrypted":
@@ -99,9 +106,13 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 						out.HFTokenMasked = MaskHFToken(plain)
 					} else {
 						out.HFTokenMasked = "***"
+						out.HFTokenDecryptFailed = true
+						slog.Warn("解密系统 HuggingFace 门禁令牌失败，可能主密钥已变更或密文损坏")
 					}
 				} else {
 					out.HFTokenMasked = "***"
+					out.HFTokenDecryptFailed = true
+					slog.Warn("加密保险箱未就绪，无法解密系统 HuggingFace 门禁令牌")
 				}
 			}
 		case "billing_reconcile_interval_seconds":
@@ -117,8 +128,9 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 		case "webhooks":
 			stored, err := s.decodeStoredWebhooks(raw)
 			if err != nil {
-				// 通道配置损坏时，其余设置仍可使用；null 区别于合法空列表 []。
+				// 通道配置损坏时，其余设置仍可使用；null 区别于合法空列表 []，并记录脱敏告警日志。
 				out.Webhooks = nil
+				slog.Warn("解析系统外部告警通道配置失败，已存 JSON 不可读")
 				continue
 			}
 			out.Webhooks = s.toWebhookViews(stored)
@@ -163,7 +175,7 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 		if rawProxy == "" {
 			updates["default_proxy_encrypted"] = ""
 		} else {
-			if err := validateProxyURL(rawProxy); err != nil {
+			if err := validateProxyURLContext(ctx, rawProxy); err != nil {
 				return SystemSettingsOut{}, err
 			}
 			if s.vault == nil {
@@ -181,6 +193,12 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 		if rawTok == "" {
 			updates["hf_token_encrypted"] = ""
 		} else {
+			if len(rawTok) > 512 {
+				return SystemSettingsOut{}, fmt.Errorf("%w: HuggingFace 令牌长度不能超过 512 字节", ErrInvalidLedgerInput)
+			}
+			if isMaskedHFTokenPlaceholder(rawTok) {
+				return SystemSettingsOut{}, fmt.Errorf("%w: 禁止将脱敏掩码或占位符回传保存为 HuggingFace 令牌，如需保留原令牌请省略该字段", ErrInvalidLedgerInput)
+			}
 			safeTok, err := runtimes.SanitizeShellValue(rawTok, "hf_token")
 			if err != nil {
 				return SystemSettingsOut{}, fmt.Errorf("%w: %v", ErrInvalidLedgerInput, err)
@@ -478,6 +496,16 @@ func isReservedProxyTestDomain(host string) bool {
 }
 
 func validateProxyURL(raw string) error {
+	return validateProxyURLContext(context.Background(), raw)
+}
+
+// validateProxyURLContext 校验默认出口代理地址并透传请求上下文至短超时 DNS 预检。
+// 注：为兼容管理员自建局域网代理（如 Clash/Mihomo），此处放行 RFC1918 私网地址，
+// 实际拨号侧仍执行云元数据地址拦截与 DNS 重绑定复核。
+func validateProxyURLContext(ctx context.Context, raw string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("%w: 代理地址包含非法空白或控制字符", ErrInvalidLedgerInput)
 	}
@@ -539,8 +567,12 @@ func validateProxyURL(raw string) error {
 		if !proxyValidDomainRE.MatchString(host) {
 			return fmt.Errorf("%w: 代理主机名包含非法字符", ErrInvalidLedgerInput)
 		}
-		// 对普通域名执行短超时解析预检：若当前解析结果命中云元数据、保留网段或本机回环地址，直接拦截。
-		if addrs, err := lookupDefaultProxyHostIPs(context.Background(), host); err == nil {
+		// 对普通域名执行短超时解析预检：透传请求 ctx，若当前解析结果命中云元数据、保留网段或本机回环地址，直接拦截。
+		addrs, err := lookupDefaultProxyHostIPs(ctx, host)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
 			for _, addr := range addrs {
 				a := addr.Unmap()
 				if isDisallowedProxyIP(a) || a.IsLoopback() {
@@ -673,18 +705,23 @@ func isDisallowedProxyIP(addr netip.Addr) bool {
 	return false
 }
 
-// MaskHFToken 返回 HuggingFace 令牌的不可逆脱敏掩码（仅保留前缀与末 4 位，绝不回显明文）。
+func isMaskedHFTokenPlaceholder(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	return s == "***" || s == "****" || strings.Contains(s, "****") || strings.Contains(s, "[已脱敏]")
+}
+
+// MaskHFToken 返回 HuggingFace 令牌的不可逆脱敏掩码（按 Unicode 字符切片保留前 3 位与末 4 位，绝不回显明文与半截 UTF-8）。
 func MaskHFToken(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if len(s) <= 8 {
+	runes := []rune(s)
+	if len(runes) <= 8 {
 		return "****"
 	}
-	prefix := s[:3]
-	if strings.HasPrefix(strings.ToLower(s), "hf_") {
-		prefix = s[:3]
-	}
-	return prefix + "****" + s[len(s)-4:]
+	return string(runes[:3]) + "****" + string(runes[len(runes)-4:])
 }

@@ -26,22 +26,27 @@ export function onStoredSessionChange(notify: (hasSession: boolean) => void) {
     clearPendingOAuth();
     window.dispatchEvent(new Event(loginChangedEvent));
     // 连续退出、重新登录时，早到的事件可能已经过时。
-    notify(Boolean(getStoredToken()));
+    const hasToken = Boolean(getStoredToken());
+    if (hasToken) emptyTokenUnauthorizedNotified = false;
+    notify(hasToken);
   };
   window.addEventListener("storage", handleStorage);
   return () => window.removeEventListener("storage", handleStorage);
 }
 
 let unauthorizedHook: (() => void) | null = null;
+let emptyTokenUnauthorizedNotified = false;
 
 export function getStoredToken(): string {
   return safeLocal.getItem(TOKEN_STORAGE_KEY) || "";
 }
 
 export function setStoredToken(token: string): void {
-  if (!token || token !== getStoredToken()) changeLoginMarker();
+  const current = getStoredToken();
+  if (token !== current) changeLoginMarker();
   if (token) {
     safeLocal.setItem(TOKEN_STORAGE_KEY, token);
+    emptyTokenUnauthorizedNotified = false;
   } else {
     safeLocal.removeItem(TOKEN_STORAGE_KEY);
   }
@@ -49,10 +54,16 @@ export function setStoredToken(token: string): void {
 
 export function onUnauthorized(cb: () => void): void {
   unauthorizedHook = cb;
+  emptyTokenUnauthorizedNotified = false;
 }
 
 export function handleUnauthorizedResponse(status: number, requestToken: string): void {
-  if (status === 401 && requestToken === getStoredToken()) unauthorizedHook?.();
+  if (status !== 401 || requestToken !== getStoredToken()) return;
+  if (!requestToken) {
+    if (emptyTokenUnauthorizedNotified) return;
+    emptyTokenUnauthorizedNotified = true;
+  }
+  unauthorizedHook?.();
 }
 
 export class ApiError extends Error {
@@ -117,13 +128,38 @@ const sharedReads = new Set([
   "/api/settings", "/api/settings/onboarding", "/api/system/updates", "/api/accounts",
   "/api/pool/nodes", "/api/recipes/deployments", "/api/proxies/overview"
 ]);
-const waitingReads = new Set<() => void>();
+interface WaitingReadEntry {
+  signal?: AbortSignal;
+  resume: () => void;
+  cancel: () => void;
+}
+const waitingReads = new Set<WaitingReadEntry>();
 let reading = 0;
 
-function releaseRead() {
-  const next = waitingReads.values().next().value;
-  if (next) next();
-  else reading--;
+function releaseReadNow() {
+  while (waitingReads.size > 0) {
+    const next = waitingReads.values().next().value as WaitingReadEntry;
+    if (next.signal?.aborted) {
+      next.cancel();
+      continue;
+    }
+    next.resume();
+    return;
+  }
+  reading = Math.max(0, reading - 1);
+}
+
+function releaseRead(deferWake = false) {
+  if (waitingReads.size === 0) {
+    reading = Math.max(0, reading - 1);
+    return;
+  }
+  if (deferWake) {
+    // 当前请求因超时退出时，让同批次已到期的超时定时器先触发中止出队，避免向已到期等待者发放无用 fetch。
+    setTimeout(releaseReadNow, 0);
+    return;
+  }
+  releaseReadNow();
 }
 
 function reserveRead(signal?: AbortSignal) {
@@ -132,18 +168,22 @@ function reserveRead(signal?: AbortSignal) {
     return Promise.resolve(releaseRead);
   }
   return new Promise<typeof releaseRead>((resolve, reject) => {
-    function cancel() {
-      waitingReads.delete(resume);
-      reject(signal?.reason);
-    }
-    function resume() {
-      waitingReads.delete(resume);
-      signal?.removeEventListener("abort", cancel);
-      resolve(releaseRead);
-    }
-    if (signal?.aborted) return cancel();
-    waitingReads.add(resume);
-    signal?.addEventListener("abort", cancel, { once: true });
+    const entry: WaitingReadEntry = {
+      signal,
+      cancel() {
+        waitingReads.delete(entry);
+        signal?.removeEventListener("abort", entry.cancel);
+        reject(signal?.reason ?? createAbortError("请求已取消"));
+      },
+      resume() {
+        waitingReads.delete(entry);
+        signal?.removeEventListener("abort", entry.cancel);
+        resolve(releaseRead);
+      }
+    };
+    if (signal?.aborted) return entry.cancel();
+    waitingReads.add(entry);
+    signal?.addEventListener("abort", entry.cancel, { once: true });
   });
 }
 
@@ -189,6 +229,7 @@ export async function apiFetch<T>(
   // 默认超时：后端或网络挂起时，弹窗的 busy 状态会让关闭按钮失效，没有超时用户只能刷新页面。
   const timeoutMs =
     options.timeoutMs ?? (LONG_REQUEST_PATH_RE.test(path) ? LONG_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS);
+  const deadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
   const externalSignal = options.signal;
   let signal: AbortSignal | undefined = externalSignal;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -218,10 +259,17 @@ export async function apiFetch<T>(
 
   let res: Response;
   let rawText: string;
-  let release: (() => void) | undefined;
+  let release: ((deferWake?: boolean) => void) | undefined;
   try {
     if ((!options.method || options.method.toUpperCase() === "GET") && sharedReads.has(path.split("?", 1)[0])) {
       release = await reserveRead(signal);
+      if (signal?.aborted) {
+        throw signal.reason ?? createAbortError("请求已取消");
+      }
+      if (deadlineAt > 0 && Date.now() >= deadlineAt) {
+        timedOut = true;
+        throw new Error("Request timeout");
+      }
       if (!options.skipAuth && requestToken !== getStoredToken()) {
         throw createAbortError("会话已切换");
       }
@@ -260,7 +308,7 @@ export async function apiFetch<T>(
   } finally {
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     detachExternalAbort?.();
-    release?.();
+    release?.(timedOut);
   }
 
   let parsed: Record<string, unknown> | null = null;

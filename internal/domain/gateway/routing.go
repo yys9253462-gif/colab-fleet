@@ -92,20 +92,107 @@ func modelNameMatchLevel(deployed, requested string) int {
 	return 0
 }
 
-// IsCircuitOpen 判断目标节点当前是否处于熔断冷却期（在读锁保护下栈拷贝 openUntil，彻底杜绝锁外竞态与结构体撕裂读）。
+// circuitAttemptToken 记录数据面单次请求发起时的熔断代际与半开探针租约信息，
+// 防止晚到慢请求抹除新熔断、旧超时跨周期锁死节点或撤销管理员手动复位。
+type circuitAttemptToken struct {
+	nodeID           string
+	globalResetEpoch uint64
+	nodeResetEpoch   uint64
+	openEpoch        uint64
+	probeEpoch       uint64
+	isHalfOpenProbe  bool
+}
+
+// IsCircuitOpen 判断目标节点当前是否处于熔断冷却期或半开单探针占满期（在读锁保护下读取，杜绝锁外竞态与结构体撕裂读）。
 func (s *Service) IsCircuitOpen(nodeID string) bool {
 	if nodeID == "" {
 		return false
 	}
+	now := time.Now()
 	s.circuitMu.RLock()
+	defer s.circuitMu.RUnlock()
 	st, ok := s.circuits[nodeID]
 	if !ok || st == nil {
-		s.circuitMu.RUnlock()
 		return false
 	}
-	openUntil := st.openUntil
-	s.circuitMu.RUnlock()
-	return time.Now().Before(openUntil)
+	if !st.openUntil.IsZero() && now.Before(st.openUntil) {
+		return true
+	}
+	if st.halfOpen && st.probeInFlight && now.Before(st.probeDeadline) {
+		return true
+	}
+	return false
+}
+
+// tryAcquireCircuitAttempt 在数据面发起上游调用前校验熔断状态并原子认领半开态唯一探针租约：
+// 1）处于 Open 冷却期直接拒绝；
+// 2）冷却到期进入 Half-Open 时仅放行 1 个探针请求，其余并发直接拦截杜绝惊群；
+// 3）健康节点直接返回当前代际快照令牌。
+func (s *Service) tryAcquireCircuitAttempt(nodeID string, probeTTL time.Duration) (circuitAttemptToken, bool) {
+	if nodeID == "" {
+		return circuitAttemptToken{}, true
+	}
+	if probeTTL <= 0 {
+		probeTTL = 30 * time.Second
+	}
+	now := time.Now()
+	s.circuitMu.Lock()
+	defer s.circuitMu.Unlock()
+
+	tok := circuitAttemptToken{
+		nodeID:           nodeID,
+		globalResetEpoch: s.circuitGlobalEpoch,
+		nodeResetEpoch:   s.circuitNodeResetEpoch[nodeID],
+		openEpoch:        s.circuitOpenEpoch[nodeID],
+	}
+	st, ok := s.circuits[nodeID]
+	if !ok || st == nil {
+		return tok, true
+	}
+	if !st.openUntil.IsZero() {
+		if now.Before(st.openUntil) {
+			return circuitAttemptToken{}, false
+		}
+		// 冷却期满进入半开态（Half-Open）：若已有未过期探针在途则拒绝其余并发，防惊群击穿故障节点。
+		if st.halfOpen && st.probeInFlight && now.Before(st.probeDeadline) {
+			return circuitAttemptToken{}, false
+		}
+		st.halfOpen = true
+		st.probeInFlight = true
+		st.probeDeadline = now.Add(probeTTL)
+		st.probeEpoch++
+		tok.openEpoch = st.openEpoch
+		tok.probeEpoch = st.probeEpoch
+		tok.isHalfOpenProbe = true
+		return tok, true
+	}
+	if st.halfOpen {
+		if st.probeInFlight && now.Before(st.probeDeadline) {
+			return circuitAttemptToken{}, false
+		}
+		st.probeInFlight = true
+		st.probeDeadline = now.Add(probeTTL)
+		st.probeEpoch++
+		tok.openEpoch = st.openEpoch
+		tok.probeEpoch = st.probeEpoch
+		tok.isHalfOpenProbe = true
+		return tok, true
+	}
+	tok.openEpoch = st.openEpoch
+	return tok, true
+}
+
+// releaseCircuitProbe 在半开探针因客户端取消（499）或非节点故障（4xx）提前退出时释放探针占位，允许后续请求继续探测。
+func (s *Service) releaseCircuitProbe(tok circuitAttemptToken) {
+	if !tok.isHalfOpenProbe || tok.nodeID == "" {
+		return
+	}
+	s.circuitMu.Lock()
+	if st := s.circuits[tok.nodeID]; st != nil && st.halfOpen && st.probeInFlight && st.probeEpoch == tok.probeEpoch {
+		st.probeInFlight = false
+		st.probeDeadline = time.Time{}
+	}
+	s.circuitMu.Unlock()
 }
 
 // OpenCircuitNodes 返回当前全部处于熔断冷却中的节点编号清单。
@@ -115,7 +202,7 @@ func (s *Service) OpenCircuitNodes() []string {
 	defer s.circuitMu.RUnlock()
 	out := make([]string, 0)
 	for nid, st := range s.circuits {
-		if st != nil && now.Before(st.openUntil) {
+		if st != nil && !st.openUntil.IsZero() && now.Before(st.openUntil) {
 			out = append(out, nid)
 		}
 	}
@@ -124,17 +211,24 @@ func (s *Service) OpenCircuitNodes() []string {
 }
 
 // ResetCircuitBreakersLocal 仅复位当前进程内存中的指定节点或全池熔断状态（不触发集群广播，供远端广播接收侧使用）。
+// 每次复位均递增代际号，彻底阻止飞行中旧失败撤销本次手动复位。
 func (s *Service) ResetCircuitBreakersLocal(nodeID string) (int, []string) {
 	cleanID := strings.TrimSpace(nodeID)
 	s.circuitMu.Lock()
 	cleared := 0
 	if cleanID != "" {
+		s.circuitNodeResetEpoch[cleanID]++
+		s.circuitOpenEpoch[cleanID]++
 		if _, ok := s.circuits[cleanID]; ok {
 			delete(s.circuits, cleanID)
 			cleared = 1
 		}
 	} else {
+		s.circuitGlobalEpoch++
 		cleared = len(s.circuits)
+		for nid := range s.circuits {
+			s.circuitOpenEpoch[nid]++
+		}
 		clear(s.circuits)
 	}
 	s.circuitMu.Unlock()
@@ -154,6 +248,34 @@ func (s *Service) ResetCircuitBreakers(nodeID string) (int, []string) {
 	return cleared, remaining
 }
 
+// PruneStaleNodeStates 回收已销毁/下线节点的归零在途计数与超期熔断驻留记录，防长期换卡内存慢漏。
+func (s *Service) PruneStaleNodeStates(activeNodeIDs map[string]struct{}, now time.Time) (prunedInFlight, prunedCircuits int) {
+	prunedInFlight = s.pruneInactiveInFlight(activeNodeIDs, now, 10*time.Minute)
+	circuitCutoff := now.Add(-time.Hour)
+	s.circuitMu.Lock()
+	for nid, st := range s.circuits {
+		if _, active := activeNodeIDs[nid]; active {
+			continue
+		}
+		if st == nil {
+			delete(s.circuits, nid)
+			prunedCircuits++
+			continue
+		}
+		if (!st.openUntil.IsZero() && now.Before(st.openUntil)) || (st.halfOpen && st.probeInFlight && now.Before(st.probeDeadline)) {
+			continue
+		}
+		if st.lastFailureAt.IsZero() || st.lastFailureAt.Before(circuitCutoff) {
+			delete(s.circuits, nid)
+			delete(s.circuitNodeResetEpoch, nid)
+			delete(s.circuitOpenEpoch, nid)
+			prunedCircuits++
+		}
+	}
+	s.circuitMu.Unlock()
+	return prunedInFlight, prunedCircuits
+}
+
 // escapeSQLLikePattern 对 SQL LIKE 模式中的反斜杠、百分号与下划线进行安全转义，防止通配符滥用。
 func escapeSQLLikePattern(raw string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
@@ -162,6 +284,68 @@ func escapeSQLLikePattern(raw string) string {
 
 // RecordNodeFailure 仅在网关级/断连/超时故障时累加节点失败次数，达阈值触发自动熔断冷却（BUG-87 严禁单模型 4xx/500 调用）。
 func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) {
+	if nodeID == "" {
+		return
+	}
+	// 在锁外读取配置前先拍摄复位代际快照，防止读取配置期间管理员执行 ResetCircuitBreakers 被本次旧失败撤销。
+	s.circuitMu.RLock()
+	snapGlobal := s.circuitGlobalEpoch
+	snapNodeReset := s.circuitNodeResetEpoch[nodeID]
+	s.circuitMu.RUnlock()
+
+	cfgCtx := context.Background()
+	if ctx != nil {
+		cfgCtx = context.WithoutCancel(ctx)
+	}
+	cfg, _ := s.GetConfig(cfgCtx)
+	threshold := max(1, cfg.CircuitBreakerThreshold)
+	cooldown := time.Duration(max(5, cfg.CircuitBreakerCooldownSeconds)) * time.Second
+
+	now := time.Now()
+	s.circuitMu.Lock()
+	defer s.circuitMu.Unlock()
+	if s.circuitGlobalEpoch != snapGlobal || s.circuitNodeResetEpoch[nodeID] != snapNodeReset {
+		return
+	}
+	st, ok := s.circuits[nodeID]
+	if !ok {
+		st = &circuitState{openEpoch: s.circuitOpenEpoch[nodeID]}
+		s.circuits[nodeID] = st
+	}
+	// 节点已处于有效熔断打开期时，仅刷新最新故障记录与时间，绝不顺延既有 openUntil，防止在途旧长任务超时连环锁死节点。
+	if !st.openUntil.IsZero() && now.Before(st.openUntil) {
+		st.lastFailureAt = now
+		st.lastErrText = RedactSecretText(reason)
+		return
+	}
+	// 熔断冷却期满自动恢复或连续失败间隔超出冷却窗口时复位失败计数，杜绝恢复后单次抖动秒熔断与慢累积误伤。
+	if (!st.openUntil.IsZero() && !now.Before(st.openUntil)) ||
+		(!st.lastFailureAt.IsZero() && now.Sub(st.lastFailureAt) >= cooldown) {
+		st.failures = 0
+		st.openUntil = time.Time{}
+		st.halfOpen = false
+		st.probeInFlight = false
+		st.probeDeadline = time.Time{}
+	}
+	st.failures++
+	st.lastFailureAt = now
+	st.lastErrText = RedactSecretText(reason)
+	if st.failures >= threshold {
+		st.openUntil = now.Add(cooldown)
+		st.halfOpen = false
+		st.probeInFlight = false
+		st.probeDeadline = time.Time{}
+		s.circuitOpenEpoch[nodeID]++
+		st.openEpoch = s.circuitOpenEpoch[nodeID]
+	}
+}
+
+// recordNodeFailureWithToken 按请求发起时的熔断代际与半开探针令牌记录节点故障：
+// 1）若发起后经历过 ResetCircuitBreakers，直接丢弃旧失败；
+// 2）若为半开态唯一探针失败，立即重新打开熔断冷却；
+// 3）若为旧周期慢请求跨越熔断冷却期后才超时失败，直接丢弃避免污染/锁死新周期。
+func (s *Service) recordNodeFailureWithToken(ctx context.Context, tok circuitAttemptToken, reason string) {
+	nodeID := tok.nodeID
 	if nodeID == "" {
 		return
 	}
@@ -176,20 +360,41 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 	now := time.Now()
 	s.circuitMu.Lock()
 	defer s.circuitMu.Unlock()
+	if s.circuitGlobalEpoch != tok.globalResetEpoch || s.circuitNodeResetEpoch[nodeID] != tok.nodeResetEpoch {
+		return
+	}
+	curOpenEpoch := s.circuitOpenEpoch[nodeID]
 	st, ok := s.circuits[nodeID]
-	if !ok {
-		st = &circuitState{}
+	if tok.isHalfOpenProbe {
+		// 仅匹配当前半开探针代际的失败才立刻重新打开熔断。
+		if !ok || st == nil || !st.halfOpen || st.probeEpoch != tok.probeEpoch {
+			return
+		}
+		st.failures = threshold
+		st.lastFailureAt = now
+		st.lastErrText = RedactSecretText(reason)
+		st.openUntil = now.Add(cooldown)
+		st.halfOpen = false
+		st.probeInFlight = false
+		st.probeDeadline = time.Time{}
+		s.circuitOpenEpoch[nodeID]++
+		st.openEpoch = s.circuitOpenEpoch[nodeID]
+		return
+	}
+	if curOpenEpoch != tok.openEpoch {
+		// 请求发起于更早的熔断周期（例如熔断前发出的慢任务在熔断打开或冷却期满后才超时），忽略防锁死新周期。
+		return
+	}
+	if !ok || st == nil {
+		st = &circuitState{openEpoch: curOpenEpoch}
 		s.circuits[nodeID] = st
 	}
-	// 节点已处于有效熔断打开期时，仅刷新最新故障记录与时间，绝不顺延既有 openUntil，防止在途旧长任务超时连环锁死节点。
 	if !st.openUntil.IsZero() && now.Before(st.openUntil) {
 		st.lastFailureAt = now
 		st.lastErrText = RedactSecretText(reason)
 		return
 	}
-	// 熔断冷却期满自动恢复或连续失败间隔超出冷却窗口时复位失败计数，杜绝恢复后单次抖动秒熔断与慢累积误伤。
-	if (!st.openUntil.IsZero() && !now.Before(st.openUntil)) ||
-		(!st.lastFailureAt.IsZero() && now.Sub(st.lastFailureAt) >= cooldown) {
+	if !st.lastFailureAt.IsZero() && now.Sub(st.lastFailureAt) >= cooldown {
 		st.failures = 0
 		st.openUntil = time.Time{}
 	}
@@ -198,25 +403,82 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 	st.lastErrText = RedactSecretText(reason)
 	if st.failures >= threshold {
 		st.openUntil = now.Add(cooldown)
+		st.halfOpen = false
+		st.probeInFlight = false
+		st.probeDeadline = time.Time{}
+		s.circuitOpenEpoch[nodeID]++
+		st.openEpoch = s.circuitOpenEpoch[nodeID]
 	}
 }
 
-// RecordNodeSuccess 上游成功响应后清空对应节点的连续失败计数与熔断态。
+// RecordNodeSuccess 上游成功响应后清空对应节点的连续失败计数与熔断态（保留旧签名供管理与兼容调用）。
 func (s *Service) RecordNodeSuccess(nodeID string) {
 	if nodeID == "" {
 		return
 	}
 	s.circuitMu.Lock()
-	delete(s.circuits, nodeID)
+	if _, existed := s.circuits[nodeID]; existed {
+		delete(s.circuits, nodeID)
+		s.circuitOpenEpoch[nodeID]++
+	}
 	s.circuitMu.Unlock()
 }
 
-// loadActiveDeployments 查询当前模式下全部在线运行中且绑定健康节点的部署记录。
+// recordNodeSuccessWithToken 按请求发起时的熔断代际与半开探针令牌记录成功：
+// 熔断前发出的晚到慢请求绝不抹除已打开的新熔断冷却期；半开态唯一探针成功则立即恢复健康。
+func (s *Service) recordNodeSuccessWithToken(tok circuitAttemptToken) {
+	nodeID := tok.nodeID
+	if nodeID == "" {
+		return
+	}
+	now := time.Now()
+	s.circuitMu.Lock()
+	defer s.circuitMu.Unlock()
+	if s.circuitGlobalEpoch != tok.globalResetEpoch || s.circuitNodeResetEpoch[nodeID] != tok.nodeResetEpoch {
+		return
+	}
+	st, ok := s.circuits[nodeID]
+	if !ok || st == nil {
+		return
+	}
+	if tok.isHalfOpenProbe {
+		if st.halfOpen && st.probeEpoch == tok.probeEpoch {
+			delete(s.circuits, nodeID)
+			s.circuitOpenEpoch[nodeID]++
+		}
+		return
+	}
+	// 非探针请求：若节点当前已处于有效打开期、半开态或已进入更新的熔断周期，则忽略晚到成功。
+	if (!st.openUntil.IsZero() && now.Before(st.openUntil)) || st.halfOpen || s.circuitOpenEpoch[nodeID] != tok.openEpoch {
+		return
+	}
+	delete(s.circuits, nodeID)
+	s.circuitOpenEpoch[nodeID]++
+}
+
+// strategyNeedsAvgLatency 判断指定路由策略是否依赖节点近 24 小时平均延迟。
+func strategyNeedsAvgLatency(strategy string) bool {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "cache_aware", "least_inflight", "round_robin", "failover":
+		return false
+	default:
+		return true
+	}
+}
+
+// loadActiveDeployments 查询当前模式下全部在线运行中且绑定健康节点的部署记录（保持旧签名，加载平均延迟供外部调用方使用）。
 func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, error) {
+	return s.loadActiveDeploymentsWithLatency(ctx, true)
+}
+
+func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLatency bool) ([]RouteTarget, error) {
 	mode := string(s.RuntimeMode(ctx))
 	binding, fixed := ctx.Value(fixedBindingContextKey{}).(fixedBinding)
 	// 先独立读取近 24 小时节点平均延迟并关闭结果集，严禁在单连接池（SetMaxOpenConns=1）下嵌套查询造成死锁。
-	avgMap := s.loadNodeAvgLatencyMap(ctx, mode)
+	var avgMap map[string]float64
+	if needLatency {
+		avgMap = s.loadNodeAvgLatencyMap(ctx, mode)
+	}
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
@@ -225,7 +487,10 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		        COALESCE(NULLIF(n.endpoint_url, ''), NULLIF(n.proxy_url, ''), NULLIF(d.access_url, ''), ''),
 		        COALESCE(n.cu_per_hour, 0.0), COALESCE(a.cu_balance, 0.0),
 		        COALESCE(d.runtime_tuning_json, '{}'),
-		        COALESCE(r.id, ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''), COALESCE(r.workflow_json, '{}')
+		        COALESCE(r.id, ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''),
+		        CASE WHEN LOWER(COALESCE(d.gateway_protocol, '')) IN ('openai-audio','audio','audio-speech','audio-transcriptions','openai-transcription','openai-audio-transcriptions')
+		             THEN COALESCE(r.workflow_json, '{}')
+		             ELSE '{}' END
 		 FROM recipe_deployments d
 		 INNER JOIN pool_nodes n ON n.id = d.node_id
 		 LEFT JOIN accounts a ON a.id = n.account_id
@@ -240,6 +505,12 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 	defer rows.Close()
 
 	targets := make([]RouteTarget, 0)
+	var activeNodeIDs map[string]struct{}
+	now := time.Now()
+	shouldPrune := !fixed && now.Unix()-s.lastStalePruneUnix.Load() >= 300
+	if shouldPrune {
+		activeNodeIDs = make(map[string]struct{})
+	}
 	for rows.Next() {
 		var t RouteTarget
 		var tuningRaw, recipeID, recipeCategory, workflowRaw string
@@ -252,14 +523,25 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		); scanErr != nil {
 			return nil, scanErr
 		}
+		if shouldPrune && t.NodeID != "" {
+			activeNodeIDs[t.NodeID] = struct{}{}
+		}
 		// 在模型发现去重和推理候选匹配之前排除同短名或仅大小写不同的部署。
 		if fixed && t.ModelName != binding.model {
 			continue
 		}
 		t.Modality = protocolToModality(t.GatewayProtocol)
-		t.builtinAudio = isManagedSpeechTarget(t, recipeID, recipeBuiltin, recipeCategory, workflowRaw)
-		t.builtinSpeechOnly = isBuiltinLegacySpeechTarget(t, recipeID, recipeBuiltin, recipeCategory, workflowRaw)
-		t.AvgLatencyMS = avgMap[t.NodeID]
+		if t.Modality == "audio" {
+			var wf map[string]any
+			if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+				_ = json.Unmarshal([]byte(trimmed), &wf)
+			}
+			t.builtinAudio = isManagedSpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
+			t.builtinSpeechOnly = isBuiltinLegacySpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
+		}
+		if avgMap != nil {
+			t.AvgLatencyMS = avgMap[t.NodeID]
+		}
 		if t.AvgLatencyMS <= 0 {
 			t.AvgLatencyMS = 100.0
 		}
@@ -271,7 +553,13 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		}
 		targets = append(targets, t)
 	}
-	return targets, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if shouldPrune && s.lastStalePruneUnix.CompareAndSwap(s.lastStalePruneUnix.Load(), now.Unix()) {
+		s.PruneStaleNodeStates(activeNodeIDs, now)
+	}
+	return targets, nil
 }
 
 // isManagedSpeechTarget 判断在线部署是否由平台内置语音合成运行时托管且命中已知内置音频模型家族，
@@ -279,6 +567,14 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 // 先校验音频模态与已知内置音频控制项，再区分内置音频配方与无自定义启动命令的托管 tts-server 克隆/导入部署，
 // 防止内置配方覆写未知 model_id 时误用空 AudioControls{} 清空热调或前置 422 拦截。
 func isManagedSpeechTarget(t RouteTarget, recipeID string, recipeBuiltin int, recipeCategory, workflowRaw string) bool {
+	var wf map[string]any
+	if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+		_ = json.Unmarshal([]byte(trimmed), &wf)
+	}
+	return isManagedSpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
+}
+
+func isManagedSpeechTargetWithWF(t RouteTarget, recipeID string, recipeBuiltin int, recipeCategory string, wf map[string]any) bool {
 	if protocolToModality(t.GatewayProtocol) != "audio" {
 		return false
 	}
@@ -287,10 +583,6 @@ func isManagedSpeechTarget(t RouteTarget, recipeID string, recipeBuiltin int, re
 	}
 	if !catalog.BuiltinAudioControls(t.ModelName).IsKnown() {
 		return false
-	}
-	var wf map[string]any
-	if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
-		_ = json.Unmarshal([]byte(trimmed), &wf)
 	}
 	declaredProto := catalog.NormalizeDeclaredProtocol(workflowString(wf, "gateway_protocol"))
 	if declaredProto == catalog.ProtocolAudioTranscriptions {
@@ -333,15 +625,19 @@ func isManagedSpeechTarget(t RouteTarget, recipeID string, recipeBuiltin int, re
 // isBuiltinLegacySpeechTarget 识别内置语音合成配方（含覆写未知模型名并以旧协议 openai-audio 登记的场景），
 // 仅用于 effectiveTargetModality 保持语音合成与语音转写子模态隔离，不影响已知内置音频参数护栏判定。
 func isBuiltinLegacySpeechTarget(t RouteTarget, recipeID string, recipeBuiltin int, recipeCategory, workflowRaw string) bool {
+	var wf map[string]any
+	if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+		_ = json.Unmarshal([]byte(trimmed), &wf)
+	}
+	return isBuiltinLegacySpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
+}
+
+func isBuiltinLegacySpeechTargetWithWF(t RouteTarget, recipeID string, recipeBuiltin int, recipeCategory string, wf map[string]any) bool {
 	if recipeBuiltin == 0 || protocolToModality(t.GatewayProtocol) != "audio" {
 		return false
 	}
 	if requestedProtocolModality(t.GatewayProtocol) == "audio-transcriptions" {
 		return false
-	}
-	var wf map[string]any
-	if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
-		_ = json.Unmarshal([]byte(trimmed), &wf)
 	}
 	if catalog.NormalizeDeclaredProtocol(workflowString(wf, "gateway_protocol")) == catalog.ProtocolAudioTranscriptions {
 		return false
@@ -411,55 +707,67 @@ func workflowBool(wf map[string]any, key string) bool {
 	}
 }
 
-// InvalidateLatencyCache 清除节点平均延迟短时缓存。
+// InvalidateLatencyCache 清除节点平均延迟短时缓存并推进版本号，防止在途慢聚合回填覆盖新状态。
 func (s *Service) InvalidateLatencyCache() {
 	s.latencyMu.Lock()
+	s.latencyVersion++
 	clear(s.latencyCache)
 	s.latencyMu.Unlock()
 }
 
+// loadNodeAvgLatencyMap 返回只读不可变的节点近 24 小时平均延迟映射（调用方严禁修改返回 map），
+// 命中缓存零深拷贝、过期经 singleflight 合并回源且以版本号阻止慢查回填覆盖失效操作。
 func (s *Service) loadNodeAvgLatencyMap(ctx context.Context, mode string) map[string]float64 {
 	now := time.Now()
 	s.latencyMu.RLock()
 	if entry, ok := s.latencyCache[mode]; ok && now.Sub(entry.fetchedAt) < defaultLatencyCacheTTL {
-		cp := make(map[string]float64, len(entry.values))
-		for k, v := range entry.values {
-			cp[k] = v
-		}
+		vals := entry.values
 		s.latencyMu.RUnlock()
-		return cp
+		return vals
 	}
+	ver := s.latencyVersion
 	s.latencyMu.RUnlock()
 
-	res := make(map[string]float64)
-	cutoff := now.UTC().Add(-24 * time.Hour).Format("2006-01-02T15:04:05Z")
-	rows, err := s.store.Reader().QueryContext(
-		ctx,
-		`SELECT node_id, AVG(latency_ms)
-		 FROM gateway_requests
-		 WHERE mode = ? AND status_code >= 200 AND status_code < 400 AND node_id IS NOT NULL AND created_at >= ?
-		 GROUP BY node_id`,
-		mode, cutoff,
-	)
-	if err != nil {
-		return res
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var nid string
-		var avg float64
-		if rows.Scan(&nid, &avg) == nil {
-			res[nid] = avg
+	val, _, _ := s.latencyFlights.Do(fmt.Sprintf("%s:%d", mode, ver), func() (any, error) {
+		queryCtx := context.Background()
+		if ctx != nil {
+			queryCtx = context.WithoutCancel(ctx)
 		}
+		queryCtx, cancel := context.WithTimeout(queryCtx, 5*time.Second)
+		defer cancel()
+
+		res := make(map[string]float64)
+		cutoff := time.Now().UTC().Add(-24 * time.Hour).Format("2006-01-02T15:04:05Z")
+		rows, err := s.store.Reader().QueryContext(
+			queryCtx,
+			`SELECT node_id, AVG(latency_ms)
+			 FROM gateway_requests
+			 WHERE mode = ? AND status_code >= 200 AND status_code < 400 AND node_id IS NOT NULL AND created_at >= ?
+			 GROUP BY node_id`,
+			mode, cutoff,
+		)
+		if err != nil {
+			return res, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var nid string
+			var avg float64
+			if rows.Scan(&nid, &avg) == nil {
+				res[nid] = avg
+			}
+		}
+		s.latencyMu.Lock()
+		if s.latencyVersion == ver {
+			s.latencyCache[mode] = nodeLatencyCacheEntry{values: res, fetchedAt: time.Now()}
+		}
+		s.latencyMu.Unlock()
+		return res, nil
+	})
+	if m, ok := val.(map[string]float64); ok {
+		return m
 	}
-	s.latencyMu.Lock()
-	cp := make(map[string]float64, len(res))
-	for k, v := range res {
-		cp[k] = v
-	}
-	s.latencyCache[mode] = nodeLatencyCacheEntry{values: cp, fetchedAt: now}
-	s.latencyMu.Unlock()
-	return res
+	return map[string]float64{}
 }
 
 // ResolveModelTargets 严格按模型名与模态筛选健康上游候选节点，并按当前路由策略排序。
@@ -477,7 +785,7 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 }
 
 func (s *Service) resolveModelTargetsWithAffinity(ctx context.Context, cfg GatewayConfig, modelName, requestedModality string, allowed []string, affinityKey string) ([]RouteTarget, string, error) {
-	all, err := s.loadActiveDeployments(ctx)
+	all, err := s.loadActiveDeploymentsWithLatency(ctx, strategyNeedsAvgLatency(cfg.RoutingStrategy))
 	if err != nil {
 		return nil, cfg.RoutingStrategy, err
 	}
@@ -587,18 +895,14 @@ func (s *Service) orderTargets(targets []RouteTarget, strategy string) []RouteTa
 	return s.orderTargetsWithAffinity(targets, strategy, "")
 }
 
-// ListAvailableModels 返回当前运行模式下全池可用模型的去重清单（绝不编造离线假模型）。
-func (s *Service) ListAvailableModels(ctx context.Context) ([]OpenAIModelObject, error) {
-	all, err := s.loadActiveDeployments(ctx)
-	if err != nil {
-		return nil, err
-	}
+// buildAvailableModelsFromTargets 从已加载的部署清单构建去重模型列表，避免重复查库。
+func buildAvailableModelsFromTargets(all []RouteTarget) []OpenAIModelObject {
 	nowUnix := time.Now().Unix()
 	type modelModalityKey struct {
 		model    string
 		modality string
 	}
-	seen := make(map[modelModalityKey]bool)
+	seen := make(map[modelModalityKey]bool, len(all))
 	out := make([]OpenAIModelObject, 0, len(all))
 	for _, t := range all {
 		// 按 (模型名小写, 模态) 组合去重，避免同名异模态部署被静默吞掉导致对应作用域密钥不可见。
@@ -619,7 +923,16 @@ func (s *Service) ListAvailableModels(ctx context.Context) ([]OpenAIModelObject,
 			NodeID:   t.NodeID,
 		})
 	}
-	return out, nil
+	return out
+}
+
+// ListAvailableModels 返回当前运行模式下全池可用模型的去重清单（绝不编造离线假模型）。
+func (s *Service) ListAvailableModels(ctx context.Context) ([]OpenAIModelObject, error) {
+	all, err := s.loadActiveDeploymentsWithLatency(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	return buildAvailableModelsFromTargets(all), nil
 }
 
 // resolveEndpoint 构造发往目标节点的最终上游根地址（优先按精确部署编号解析，防同卡多部署撞端口）。
@@ -663,10 +976,11 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 		cleanProto = "auto"
 	}
 
-	models, err := s.ListAvailableModels(ctx)
+	all, err := s.loadActiveDeploymentsWithLatency(ctx, false)
 	if err != nil {
 		return GatewayPingResult{}, err
 	}
+	models := buildAvailableModelsFromTargets(all)
 	modelIDs := make([]string, 0, len(models))
 	for _, m := range models {
 		modelIDs = append(modelIDs, m.ID)
@@ -680,10 +994,6 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 		CheckedAt:            core.UTCNowISO(),
 	}
 
-	all, err := s.loadActiveDeployments(ctx)
-	if err != nil {
-		return res, err
-	}
 	if len(all) == 0 {
 		res.Status = "no_online_nodes"
 		res.LatencyMS = time.Since(started).Milliseconds()
@@ -691,7 +1001,8 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 		return res, nil
 	}
 
-	// BUG-88 核心铁律：若指定了模型且已匹配到部署，只定向探测这 1 个节点，绝不扫描全池其他无关节点。
+	// BUG-88 核心铁律：若指定了模型且已匹配到部署，只定向探测这 1 个节点，绝不扫描全池其他无关节点；
+	// 在同最高匹配等级中优先挑选未熔断健康节点，全部熔断时再回退首个候选如实暴露故障。
 	var probeTargets []RouteTarget
 	if cleanModel != "" {
 		wantMod := ""
@@ -699,16 +1010,34 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 			wantMod = requestedProtocolModality(cleanProto)
 		}
 		best := 0
+		var matched []RouteTarget
 		for _, t := range all {
 			if wantMod != "" && effectiveTargetModality(t, wantMod) != wantMod {
 				continue
 			}
-			if lvl := modelNameMatchLevel(t.ModelName, cleanModel); lvl > best && (lvl == 3 || !strings.Contains(cleanModel, "/")) {
-				best = lvl
-				probeTargets = []RouteTarget{t}
-				res.MatchedModel = t.ModelName
-				res.Protocol = t.GatewayProtocol
+			lvl := modelNameMatchLevel(t.ModelName, cleanModel)
+			if lvl == 0 || (lvl < 3 && strings.Contains(cleanModel, "/")) {
+				continue
 			}
+			if lvl > best {
+				best = lvl
+				matched = matched[:0]
+			}
+			if lvl == best {
+				matched = append(matched, t)
+			}
+		}
+		if len(matched) > 0 {
+			chosen := matched[0]
+			for _, cand := range matched {
+				if !s.IsCircuitOpen(cand.NodeID) {
+					chosen = cand
+					break
+				}
+			}
+			probeTargets = []RouteTarget{chosen}
+			res.MatchedModel = chosen.ModelName
+			res.Protocol = chosen.GatewayProtocol
 		}
 		if len(probeTargets) == 0 {
 			res.Status = "model_not_found"

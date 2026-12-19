@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
@@ -73,7 +75,7 @@ func (s *Service) handleJSONMediaForward(
 	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: protocol, Model: modelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
@@ -87,15 +89,21 @@ func (s *Service) handleJSONMediaForward(
 			forward := cloneShallowMap(payload)
 			ApplyTuningToVideoPayload(forward, target.Tuning)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+					Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeSimulation),
+					LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error(),
+				})
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
 				return
 			}
 		}
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -110,6 +118,19 @@ func (s *Service) handleJSONMediaForward(
 	// 视频模态通过 EffectiveUpstreamTimeout 强制保底 >=600s（防 412s 长视频冷推撞死在 300s 报 502）
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, modality)
 
+	// 请求级生图扩词记忆：客户端请求开启扩词时提前在多卡重试循环之外执行一次，并在取消后立即短路跳过生图节点调用。
+	var enhanceMemo imagePromptEnhanceMemo
+	if modality == "image" && len(targets) > 0 {
+		preForward := cloneShallowMap(payload)
+		ApplyTuningToImagePayload(preForward, targets[0].Tuning)
+		_, _, _ = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, targets[0], preForward, &enhanceMemo)
+		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
+			Protocol: protocol, Model: modelName, NodeID: targets[0].NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+		}) {
+			return
+		}
+	}
+
 	var lastErr error
 	var lastNodeID string
 	for i := 0; i < maxAttempts; i++ {
@@ -122,11 +143,16 @@ func (s *Service) handleJSONMediaForward(
 		var origPrompt, expandedPrompt, enhancerModel string
 		if modality == "image" {
 			ApplyTuningToImagePayload(forward, target.Tuning)
-			origPrompt, expandedPrompt, enhancerModel = s.maybeEnhanceImagePrompt(r.Context(), cfg, key, target, forward)
+			origPrompt, expandedPrompt, enhancerModel = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, target, forward, &enhanceMemo)
+			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
+				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			}) {
+				return
+			}
 		} else {
 			ApplyTuningToVideoPayload(forward, target.Tuning)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
-				s.LogRequest(r.Context(), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,
 					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeLive), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
 				return
@@ -169,7 +195,7 @@ func (s *Service) handleJSONMediaForward(
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
-			s.LogRequest(r.Context(), GatewayRequestLog{
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
@@ -184,7 +210,7 @@ func (s *Service) handleJSONMediaForward(
 	if lastErr != nil {
 		errMsg = lastErr.Error()
 	}
-	s.LogRequest(r.Context(), GatewayRequestLog{
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: protocol, Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
@@ -193,18 +219,31 @@ func (s *Service) handleJSONMediaForward(
 }
 
 func validateVideoSteps(model string, payload map[string]any) error {
-	steps := payload["num_inference_steps"]
-	if steps == nil {
-		steps = payload["steps"]
+	// 对 num_inference_steps 与 steps 逐一校验严格整数类型与范围，杜绝双字段并存漏检后者或放行字符串数字。
+	for _, field := range []string{"num_inference_steps", "steps"} {
+		raw, exists := payload[field]
+		if !exists || raw == nil {
+			continue
+		}
+		n, ok := extractStrictInt64(raw)
+		if !ok || n < 1 || n > 200 {
+			return errors.New("视频推理步数必须是 1 至 200 的整数")
+		}
+		if err := catalog.ValidateInferenceSteps(model, int(n)); err != nil {
+			return err
+		}
+		// 兼容自定义导入未带组织前缀的 MiniMax-H3 短名，保持与完整名同口径护栏。
+		short := strings.TrimSpace(model)
+		if idx := strings.LastIndex(short, "/"); idx >= 0 && idx+1 < len(short) {
+			short = short[idx+1:]
+		}
+		if strings.EqualFold(short, "MiniMax-H3") {
+			if err := catalog.ValidateInferenceSteps("MiniMaxAI/MiniMax-H3", int(n)); err != nil {
+				return err
+			}
+		}
 	}
-	if steps == nil {
-		return nil
-	}
-	n, err := strconv.Atoi(fmt.Sprint(steps))
-	if err != nil || n < 1 || n > 200 {
-		return errors.New("视频推理步数必须是 1 至 200 的整数")
-	}
-	return catalog.ValidateInferenceSteps(model, n)
+	return nil
 }
 
 func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
@@ -226,6 +265,16 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	inputText, _ := payload["input"].(string)
 	if modelName == "" || strings.TrimSpace(inputText) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "语音合成请求必须提供非空 model 与 input 字段", "invalid_request_error", "invalid_audio_request")
+		return
+	}
+	if utf8.RuneCountInString(inputText) > maxAudioInputRunes {
+		writeOpenAIError(
+			w,
+			http.StatusUnprocessableEntity,
+			fmt.Sprintf("合成文本 input 长度超出 %d 字符上限", maxAudioInputRunes),
+			"invalid_request_error",
+			"input_too_long",
+		)
 		return
 	}
 	// G-07：非字符串类型 voice 显式拒收 422（杜绝数组/对象绕过 512 字符限制直达上游），字符串严格校验 512 字符上限。
@@ -266,7 +315,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
@@ -336,9 +385,9 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		checkPayload := cloneShallowMap(payload)
-		delete(checkPayload, "lora_id")
-		delete(checkPayload, "reference_audio_b64")
-		delete(checkPayload, "reference_text")
+		// 统一剥离客户端传入的全部私有参考音频/训练音色字段（含 Drama-3 references、ref_audio、spk_audio_prompt），
+		// 仅允许后续由网关按已登记克隆/训练音色安全写入。
+		stripPrivateAudioReferenceFields(checkPayload)
 		// 显式空字符串 response_format 视作未指定：在注入热调前删键，既不阻断热调默认格式注入，
 		// 也避免保留空串键透传内置引擎触发 422（非空纯空白串仍保留由 validateSpeechTarget 报错拦截）。
 		if rawFmt, ok := checkPayload["response_format"].(string); ok && rawFmt == "" {
@@ -350,8 +399,6 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if rawFmt, ok := checkPayload["response_format"].(string); ok {
 			if normFmt := strings.ToLower(strings.TrimSpace(rawFmt)); normFmt != "" {
 				checkPayload["response_format"] = normFmt
-			} else if rawFmt == "" {
-				delete(checkPayload, "response_format")
 			}
 		}
 		if cloneVoice != nil {
@@ -369,7 +416,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(prepared) == 0 {
 		if cloneUnsupportedMsg != "" {
-			s.LogRequest(r.Context(), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cloneUnsupportedMsg})
 			writeOpenAIError(w, http.StatusUnprocessableEntity, cloneUnsupportedMsg, "invalid_request_error", "voice_clone_unsupported")
 			return
@@ -378,7 +425,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if paramUnsupportedErr != nil {
 			errMsg = paramUnsupportedErr.Error()
 		}
-		s.LogRequest(r.Context(), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg})
 		writeOpenAIError(w, http.StatusUnprocessableEntity, errMsg, "invalid_request_error", "unsupported_audio_parameter")
 		return
@@ -386,10 +433,16 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		target := prepared[0].target
 		if f, _ := prepared[0].payload["response_format"].(string); strings.TrimSpace(f) != "" && !strings.EqualFold(strings.TrimSpace(f), "wav") {
-			writeOpenAIError(w, http.StatusUnprocessableEntity, "演练音频仅提供 WAV，请使用 response_format=wav", "invalid_request_error", "unsupported_audio_format")
+			errMsg := "演练音频仅提供 WAV，请使用 response_format=wav"
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeSimulation),
+				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
+			})
+			writeOpenAIError(w, http.StatusUnprocessableEntity, errMsg, "invalid_request_error", "unsupported_audio_format")
 			return
 		}
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
@@ -408,6 +461,16 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 
 	var lastErr error
 	var lastNodeID string
+	// 请求级缓存已编码的克隆录音 Base64，避免多卡故障切换时重复编码高达 3 MiB 的音频数据。
+	encodedCloneB64 := make(map[string]string)
+	getCloneAudioB64 := func(v *resolvedVoice) string {
+		if b64, ok := encodedCloneB64[v.id]; ok {
+			return b64
+		}
+		b64 := base64.StdEncoding.EncodeToString(v.audio)
+		encodedCloneB64[v.id] = b64
+		return b64
+	}
 	for i := 0; i < maxAttempts; i++ {
 		cand := prepared[i]
 		target := cand.target
@@ -423,14 +486,14 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				forward["lora_id"] = cloneVoice.id
 			} else if strings.Contains(strings.ToLower(target.ModelName), "drama-3") {
 				refEntry := map[string]any{
-					"audio_path": "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(cloneVoice.audio),
+					"audio_path": "data:audio/wav;base64," + getCloneAudioB64(cloneVoice),
 				}
 				if cloneVoice.refText != "" {
 					refEntry["text"] = cloneVoice.refText
 				}
 				forward["references"] = []map[string]any{refEntry}
 			} else {
-				forward["reference_audio_b64"] = base64.StdEncoding.EncodeToString(cloneVoice.audio)
+				forward["reference_audio_b64"] = getCloneAudioB64(cloneVoice)
 				if cloneVoice.refText != "" {
 					forward["reference_text"] = cloneVoice.refText
 				}
@@ -477,11 +540,12 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
-			// 大权重触发后台上传返回 503 voice_uploading 且仍有备节点时，跳过熔断继续尝试已缓存权重的备节点。
-			if upErr.ErrorCode == "voice_uploading" && i+1 < maxAttempts {
+			// 大权重触发后台上传（voice_uploading）或单卡同步权重推送失败（voice_push_failed）且仍有备节点时，
+			// 跳过熔断继续尝试池内已缓存权重的备节点。
+			if (upErr.ErrorCode == "voice_uploading" || upErr.ErrorCode == "voice_push_failed") && i+1 < maxAttempts {
 				continue
 			}
-			s.LogRequest(r.Context(), GatewayRequestLog{
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
@@ -496,7 +560,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	if lastErr != nil {
 		errMsg = lastErr.Error()
 	}
-	s.LogRequest(r.Context(), GatewayRequestLog{
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
@@ -538,6 +602,22 @@ func (s *Service) postJSONToTarget(
 	payload map[string]any,
 	timeout time.Duration,
 ) ([]byte, http.Header, error) {
+	// 视频生成响应体（含高帧率 MP4 的 Base64 编码）体积较大，放宽至 128 MiB；其他 JSON/音频响应维持 64 MiB 安全上限。
+	var maxRespBytes int64 = 64 * 1024 * 1024
+	if path == "/v1/videos/generations" {
+		maxRespBytes = 128 * 1024 * 1024
+	}
+	return s.postJSONToTargetWithLimit(ctx, target, path, label, payload, timeout, maxRespBytes)
+}
+
+func (s *Service) postJSONToTargetWithLimit(
+	ctx context.Context,
+	target RouteTarget,
+	path, label string,
+	payload map[string]any,
+	timeout time.Duration,
+	maxRespBytes int64,
+) ([]byte, http.Header, error) {
 	upCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	baseURL, err := s.resolveEndpoint(upCtx, target)
@@ -559,10 +639,8 @@ func (s *Service) postJSONToTarget(
 	}
 	defer resp.Body.Close()
 
-	// 视频生成响应体（含高帧率 MP4 的 Base64 编码）体积较大，放宽至 128 MiB；其他 JSON/音频响应维持 64 MiB 安全上限。
-	var maxRespBytes int64 = 64 * 1024 * 1024
-	if path == "/v1/videos/generations" {
-		maxRespBytes = 128 * 1024 * 1024
+	if maxRespBytes <= 0 {
+		maxRespBytes = 64 * 1024 * 1024
 	}
 	raw, err := readBodyWithLimit(resp.Body, maxRespBytes)
 	if err != nil {
@@ -594,6 +672,15 @@ func copyPassthroughHeaders(dst, src http.Header) {
 	}
 }
 
+// serviceLifecycleContext 返回与服务停机生命周期绑定的后台上下文；
+// 若已启用异步计量写手（生产标准模式），继承其可取消上下文以便 FlushRequestLogs 停机时优雅中止长时后台任务。
+func (s *Service) serviceLifecycleContext() context.Context {
+	if s != nil && s.logWriter != nil && s.logWriter.ctx != nil {
+		return s.logWriter.ctx
+	}
+	return context.Background()
+}
+
 // retryAfterLoraPush 节点上缺少训练音色权重（409 lora_missing）时，把服务器保存的训练结果推送过去；返回是否需要重试。
 // 超过 300 MB（Qwen3-TTS 完整模型约 4 GB）时转为后台推送，本次请求返回 503 并提示稍后重试。
 func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *resolvedVoice, target RouteTarget) (error, bool) {
@@ -619,16 +706,22 @@ func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *
 		}
 		s.pushMu.Unlock()
 		if !running {
+			baseCtx := s.serviceLifecycleContext()
 			go func() {
 				defer func() {
 					s.pushMu.Lock()
 					delete(s.pushing, key)
 					s.pushMu.Unlock()
 				}()
-				pctx, cancel := context.WithTimeout(context.Background(), 90*time.Minute)
+				defer func() {
+					if rv := recover(); rv != nil {
+						slog.Error("后台推送训练音色发生未预期异常并已安全恢复", "node", target.NodeID, "voice", voice.id, "panic", rv)
+					}
+				}()
+				pctx, cancel := context.WithTimeout(baseCtx, 90*time.Minute)
 				defer cancel()
 				if err := s.loraPusher(pctx, target.NodeID, voice.id, dir); err != nil {
-					slog.Warn("后台推送训练音色失败", "node", target.NodeID, "voice", voice.id, "error", err)
+					slog.Warn("后台推送训练音色失败", "node", target.NodeID, "voice", voice.id, "error", RedactSecretText(err.Error()))
 				}
 			}()
 		}
@@ -636,9 +729,10 @@ func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *
 		return &UpstreamStatusError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "voice_uploading",
 			Message: fmt.Sprintf("正在把训练音色「%s」（%.1f GB）传到这张卡，约需 %d 分钟，请稍后重试", voice.name, float64(size)/(1<<30), mins)}, true
 	}
-	// 改用非阻塞通道等待共享推送：客户端取消时立即释放请求协程，后台共享推送仍以脱离取消的上下文完成。
+	// 改用非阻塞通道等待共享推送：客户端取消时立即释放请求协程，后台共享推送仍脱离请求取消并绑定服务关闭生命周期。
+	baseCtx := s.serviceLifecycleContext()
 	ch := s.voiceFlights.DoChan(target.NodeID+"|"+voice.id, func() (any, error) {
-		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		pushCtx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
 		defer cancel()
 		return nil, s.loraPusher(pushCtx, target.NodeID, voice.id, dir)
 	})
@@ -647,26 +741,45 @@ func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *
 		return ctx.Err(), true
 	case res := <-ch:
 		if res.Err != nil {
-			return fmt.Errorf("把训练音色推送到节点失败：%w", res.Err), true
+			// 单音色权重同步推送失败属于业务/传输异常，明确置 ShouldTripCircuit=false 避免误熔断健康显卡节点。
+			return &UpstreamStatusError{
+				StatusCode:        http.StatusBadGateway,
+				ErrorType:         "upstream_error",
+				ErrorCode:         "voice_push_failed",
+				Message:           fmt.Sprintf("把训练音色推送到节点失败：%s", RedactSecretText(res.Err.Error())),
+				ShouldTripCircuit: false,
+			}, true
 		}
 		// 推送完成时调用方可能已经断开，此时跳过同一节点上的第二次推理。
 		return ctx.Err(), true
 	}
 }
 
+// dirSize 递归统计本地权重目录内全部常规文件总字节数，跳过符号链接防止循环引用或目录逃逸。
 func dirSize(dir string) (int64, error) {
 	if dir == "" {
 		return 0, errors.New("empty")
 	}
-	entries, err := os.ReadDir(dir)
+	var total int64
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		total += info.Size()
+		return nil
+	})
 	if err != nil {
 		return 0, err
-	}
-	var total int64
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
-			total += info.Size()
-		}
 	}
 	return total, nil
 }

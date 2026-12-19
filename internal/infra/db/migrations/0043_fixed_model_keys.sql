@@ -6,10 +6,11 @@ CREATE UNIQUE INDEX idx_gateway_fixed_model ON gateway_keys(fixed_mode, fixed_mo
 
 -- +goose Down
 -- 旧库不再识别模式限制。删列前只保留当前模型的权限，并提醒管理员人工复核。
+-- 兼容 SQLite 与 PostgreSQL 12~17 全版本：不使用 PG 16+ 专有 json_array，且生成规范 UTC 时间戳避免污染 0044 审计快路径。
 INSERT INTO audit_logs (id,actor,action,resource,status,detail,created_at)
-SELECT 'audit-0043-' || CAST(random() AS TEXT), 'system', 'gateway.fixed_mode_rollback',
+SELECT 'audit-0043-' || replace(replace(CAST(random() AS TEXT), '-', ''), '.', ''), 'system', 'gateway.fixed_mode_rollback',
        'gateway_keys', 'ok', '数据库回退后不再支持运行模式隔离。请人工核对活跃部署的密钥权限和模型白名单。',
-       CAST(CURRENT_TIMESTAMP AS TEXT)
+       replace(substr(CAST(CURRENT_TIMESTAMP AS TEXT), 1, 19), ' ', 'T') || 'Z'
 WHERE EXISTS (
     SELECT 1 FROM gateway_keys k JOIN recipe_deployments d ON d.api_key_id=k.id
     WHERE k.fixed_mode<>'' AND d.status IN ('running','deployed','deploying','starting','loading','downloading')
@@ -24,7 +25,7 @@ WITH targets AS (
          AND (k.fixed_model='' OR k.fixed_model=MIN(d.model_name))
          -- 已解绑时不能把旧白名单之外的模型授权给原来的调用方。
          AND (k.fixed_model<>'' OR TRIM(k.allowed_models_json)='[]'
-              OR TRIM(k.allowed_models_json)=CAST(json_array(MIN(d.model_name)) AS TEXT))
+              OR TRIM(k.allowed_models_json)=('["' || replace(replace(MIN(d.model_name), '\', '\\'), '"', '\"') || '"]'))
         THEN COALESCE(NULLIF(k.fixed_model,''),MIN(d.model_name))
     END AS model
     FROM gateway_keys k LEFT JOIN recipe_deployments d ON d.api_key_id=k.id
@@ -35,8 +36,8 @@ WITH targets AS (
 UPDATE gateway_keys
 SET enabled=CASE WHEN targets.model IS NULL THEN 0 ELSE gateway_keys.enabled END,
     allowed_models_json=CASE
-        WHEN targets.model IS NOT NULL THEN CAST(json_array(targets.model) AS TEXT)
-        WHEN TRIM(gateway_keys.fixed_model)<>'' THEN CAST(json_array(TRIM(gateway_keys.fixed_model)) AS TEXT)
+        WHEN targets.model IS NOT NULL THEN '["' || replace(replace(targets.model, '\', '\\'), '"', '\"') || '"]'
+        WHEN TRIM(gateway_keys.fixed_model)<>'' THEN '["' || replace(replace(TRIM(gateway_keys.fixed_model), '\', '\\'), '"', '\"') || '"]'
         ELSE gateway_keys.allowed_models_json
     END
 FROM targets WHERE gateway_keys.id=targets.id;

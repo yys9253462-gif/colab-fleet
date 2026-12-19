@@ -30,6 +30,8 @@ ip_nginx_recovery_pending=0 ip_nginx_webroot_id=''
 ip_nginx_marker="# $marker · IP 证书临时校验"
 ip_nginx_stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
 tmp='' rollback_proxy=0 previously_active=0 previously_enabled=0 had_site=0
+caddy_stage='' site_stage='' caddy_validate_tmp=''
+upgrade_phase=none upgrade_dest='' upgrade_unit_refreshed=0 upgrade_validation_fd='' pause_lease=''
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
 official_repo=yys9253462-gif/colab-fleet
@@ -603,6 +605,93 @@ tmp=$(mktemp -d)
 cleanup() {
   local code=$?
   trap - EXIT INT TERM
+  if [[ ${upgrade_phase:-none} != none ]]; then
+    local saved_tag_val=''
+    if declare -F saved >/dev/null 2>&1; then saved_tag_val=$(saved tag 2>/dev/null || true); fi
+    if [[ -n ${upgrade_validation_fd:-} ]]; then
+      exec {upgrade_validation_fd}<&- 2>/dev/null || true
+      upgrade_validation_fd=''
+    fi
+    rm -f -- "${app:-}/colab-nexus.new" "${app:-}/install.sh.new" "${unit:-}.new" "${unit:-}.recovery" 2>/dev/null || true
+    case "${upgrade_phase}" in
+      requesting|leased)
+        if ((${upgrade_unit_refreshed:-0})) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus-v2.service && -n ${unit:-} ]]; then
+          install -m 0644 "$upgrade_dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
+          systemctl daemon-reload 2>/dev/null || true
+        fi
+        if [[ -n ${pause_lease:-} ]] && declare -F check_database >/dev/null 2>&1; then
+          pause_races=release check_database >/dev/null 2>&1 || say '升级已中断，抢卡任务将在原租约到期后自动恢复。' >&2
+        fi
+        ;;
+      stopping|stopped)
+        if ((${upgrade_unit_refreshed:-0})) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus-v2.service && -n ${unit:-} ]]; then
+          install -m 0644 "$upgrade_dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
+          systemctl daemon-reload 2>/dev/null || true
+        fi
+        if [[ -n ${service:-} ]] && systemctl start "$service" 2>/dev/null &&
+           declare -F wait_health >/dev/null 2>&1 && wait_health "$saved_tag_val"; then
+          if [[ -n ${pause_lease:-} ]] && declare -F check_database >/dev/null 2>&1; then
+            pause_races=release check_database >/dev/null 2>&1 || true
+          fi
+          say '升级在停服阶段被中断，已拉回原服务并解除抢卡挂起租约。' >&2
+        else
+          say "升级在停服阶段被中断，自动拉回原服务未通过（抢卡租约保持挂起），请检查 systemctl status ${service:-colab-nexus-v2.service}。" >&2
+        fi
+        ;;
+      switching)
+        # 替换二进制期间（新版尚未启动，数据库未被新版触碰）被中断：安全还原旧程序与单元，拉回旧服并释放租约。
+        if [[ -n ${service:-} ]]; then
+          local sw_ok=1
+          if ((${upgrade_unit_refreshed:-0})) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus-v2.service && -n ${unit:-} ]]; then
+            install -m 0644 "$upgrade_dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" && systemctl daemon-reload 2>/dev/null || sw_ok=0
+          fi
+          if ((sw_ok)) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus && -n ${app:-} ]] && ! cmp -s -- "$upgrade_dest/colab-nexus" "$app/colab-nexus" 2>/dev/null; then
+            install -m 0755 "$upgrade_dest/colab-nexus" "$app/colab-nexus.recovery" && mv -fT -- "$app/colab-nexus.recovery" "$app/colab-nexus" || sw_ok=0
+          fi
+          if ((sw_ok)) && systemctl start "$service" 2>/dev/null && declare -F wait_health >/dev/null 2>&1 && wait_health "$saved_tag_val"; then
+            if [[ -n ${pause_lease:-} ]] && declare -F check_database >/dev/null 2>&1; then
+              pause_races=release check_database >/dev/null 2>&1 || true
+            fi
+            say '升级在替换程序阶段被中断，已拉回原服务并解除抢卡挂起租约。' >&2
+          else
+            say "升级在替换程序阶段被中断，自动拉回原服务未通过（抢卡租约保持挂起），请核对备份 ${upgrade_dest:-无} 与 systemctl status ${service:-colab-nexus-v2.service}。" >&2
+          fi
+        fi
+        ;;
+      switched)
+        # 新版已启动但尚未通过健康验收即被中断：停服、核验/恢复数据库、还原单元与旧程序，再拉回旧服并释放租约。
+        if [[ -n ${service:-} ]]; then
+          local rb_ok=1
+          systemctl stop "$service" 2>/dev/null || rb_ok=0
+          if ((rb_ok)) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/nexus_v2.db ]] && declare -F rollback_database >/dev/null 2>&1; then
+            rollback_database "$upgrade_dest" >/dev/null 2>&1 || rb_ok=0
+          fi
+          if ((rb_ok && ${upgrade_unit_refreshed:-0})) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus-v2.service && -n ${unit:-} ]]; then
+            install -m 0644 "$upgrade_dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" && systemctl daemon-reload 2>/dev/null || rb_ok=0
+          fi
+          if ((rb_ok)) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus && -n ${app:-} ]]; then
+            install -m 0755 "$upgrade_dest/colab-nexus" "$app/colab-nexus.recovery" && mv -fT -- "$app/colab-nexus.recovery" "$app/colab-nexus" || rb_ok=0
+          fi
+          if ((rb_ok)) && systemctl start "$service" 2>/dev/null && declare -F wait_health >/dev/null 2>&1 && wait_health "$saved_tag_val"; then
+            if [[ -n ${pause_lease:-} ]] && declare -F check_database >/dev/null 2>&1; then
+              pause_races=release check_database >/dev/null 2>&1 || true
+            fi
+            say '升级在切换验证阶段被中断，已回滚恢复原服务并解除抢卡挂起租约。' >&2
+          else
+            say "升级在切换验证阶段被中断，请核对备份 ${upgrade_dest:-无} 与 systemctl status ${service:-colab-nexus-v2.service}。" >&2
+          fi
+        fi
+        ;;
+      post-health)
+        if declare -F check_database >/dev/null 2>&1; then
+          pause_races=approved check_database >/dev/null 2>&1 || true
+        fi
+        say "新版已通过健康检查，但升级收尾被中断，请检查 ${app:-/opt/colab-nexus-v2}/install.sh 与 ${conf:-/etc/colab-nexus-v2}/tag 状态。" >&2
+        ;;
+    esac
+    upgrade_phase=none
+  fi
+  rm -f -- "${caddy_validate_tmp:-}" "${caddy_stage:-}" "${site_stage:-}" 2>/dev/null || true
   if ((ip_rollback)); then
     say '公网 IP 入口未通过验证，正在恢复原监听配置。'
     if ! (set -e; remove_ip_files && systemctl daemon-reload && systemctl restart "$service" && wait_health "$(saved tag)"); then
@@ -616,10 +705,28 @@ cleanup() {
   fi
   if ((rollback_nginx)); then nginx_restore; fi
   if ((rollback_proxy)); then
-    local caddy_restored=1
-    cp -p -- "$tmp/Caddyfile.before" "$caddyfile" || caddy_restored=0
+    local caddy_restored=1 restore_tmp=''
+    if restore_tmp=$(mktemp "$(dirname "$caddyfile")/.Caddyfile.restore-XXXXXXXX" 2>/dev/null); then
+      if cp -p -- "$tmp/Caddyfile.before" "$restore_tmp" && mv -fT -- "$restore_tmp" "$caddyfile"; then
+        restore_tmp=''
+      else
+        rm -f -- "$restore_tmp" 2>/dev/null || true
+        caddy_restored=0
+      fi
+    else
+      caddy_restored=0
+    fi
     if ((had_site)); then
-      cp -p -- "$tmp/site.before" "$site" || caddy_restored=0
+      if restore_tmp=$(mktemp "$(dirname "$site")/.site.restore-XXXXXXXX" 2>/dev/null); then
+        if cp -p -- "$tmp/site.before" "$restore_tmp" && mv -fT -- "$restore_tmp" "$site"; then
+          restore_tmp=''
+        else
+          rm -f -- "$restore_tmp" 2>/dev/null || true
+          caddy_restored=0
+        fi
+      else
+        caddy_restored=0
+      fi
     else
       rm -f -- "$site" || caddy_restored=0
     fi
@@ -789,7 +896,9 @@ fetch_binary() {
     fetch_release_file "$base" SHA256SUMS.txt
     : > "$tmp/check"
     for name in "$asset" install.sh; do
-      awk -v name="$name" '
+      awk -v name="$name" -v bom="$(printf '\357\273\277')" '
+        NR==1 && index($0, bom)==1 { $0 = substr($0, length(bom)+1) }
+        { sub(/\r$/, "") }
         $2==name || $2=="*"name {
           n++
           if (NF!=2 || length($1)!=64 || $1!~/^[[:xdigit:]]+$/) invalid=1
@@ -843,10 +952,21 @@ install_cli() {
     if [[ ! -x $env_dir/bin/uv ]] || ! "$env_dir/bin/uv" --version 2>/dev/null | grep -Eq '^uv 0\.12\.3( |$)'; then
       "$env_dir/bin/python" -I -u -m pip --disable-pip-version-check install --force-reinstall 'uv==0.12.3'
     fi
-    export UV_PYTHON_INSTALL_DIR="$app/python" UV_CACHE_DIR="$tmp/uv-cache"
+    local uv_cache="$tmp/uv-cache" uv_fallback_cache=0 tmp_avail_kb=0
+    tmp_avail_kb=$(df -Pk "$tmp" 2>/dev/null | awk 'NR==2 { print $4 }') || tmp_avail_kb=0
+    if [[ $tmp_avail_kb =~ ^[0-9]+$ ]] && ((tmp_avail_kb > 0 && tmp_avail_kb < 512000)); then
+      uv_cache=/var/cache/colab-nexus-v2/uv
+      install -d -m 0700 "$uv_cache"
+      uv_fallback_cache=1
+    fi
+    if [[ -d $app/cli && ! -L $app/cli && ! -x $app/cli/bin/python ]]; then
+      rm -rf --one-file-system -- "$app/cli"
+    fi
+    export UV_PYTHON_INSTALL_DIR="$app/python" UV_CACHE_DIR="$uv_cache"
     "$env_dir/bin/uv" python install --no-bin 3.12
     "$env_dir/bin/uv" venv --allow-existing --python 3.12 "$app/cli"
     "$env_dir/bin/uv" pip install --python "$app/cli/bin/python" "${uv_options[@]}" 'google-colab-cli==0.8.1' 'keyrings.alt==5.0.2'
+    if ((uv_fallback_cache)); then rm -rf -- "$uv_cache" || true; fi
   fi
   chmod -R a+rX "$app/cli"
   if [[ -d $app/python ]]; then chmod -R a+rX "$app/python"; fi
@@ -2253,9 +2373,18 @@ nginx_reload() {
 }
 
 nginx_restore() {
-  local restored=1 key
+  local restored=1 key stage_file=''
   if [[ -f $tmp/nginx.before ]]; then
-    install -m 0644 "$tmp/nginx.before" "$nginx_site" || restored=0
+    if stage_file=$(mktemp "$(dirname "$nginx_site")/.nginx.restore-XXXXXXXX" 2>/dev/null); then
+      if install -m 0644 "$tmp/nginx.before" "$stage_file" && mv -fT -- "$stage_file" "$nginx_site"; then
+        stage_file=''
+      else
+        rm -f -- "$stage_file" 2>/dev/null || true
+        restored=0
+      fi
+    else
+      restored=0
+    fi
   else
     rm -f -- "$nginx_site" || restored=0
   fi
@@ -2265,7 +2394,16 @@ nginx_restore() {
   fi
   for key in domain nginx-site nginx-sha nginx-layout-sha; do
     if [[ -f $tmp/nginx-records/$key ]]; then
-      cp -p -- "$tmp/nginx-records/$key" "$conf/$key" || restored=0
+      if stage_file=$(mktemp "$conf/.$key.restore-XXXXXXXX" 2>/dev/null); then
+        if cp -p -- "$tmp/nginx-records/$key" "$stage_file" && mv -fT -- "$stage_file" "$conf/$key"; then
+          stage_file=''
+        else
+          rm -f -- "$stage_file" 2>/dev/null || true
+          restored=0
+        fi
+      else
+        restored=0
+      fi
     else
       rm -f -- "$conf/$key" || restored=0
     fi
@@ -2478,7 +2616,12 @@ nginx_transaction() {
       nginx_http_site redirect; nginx_tls_site
     } > "$tmp/nginx.next"
     rm -f -- "$nginx_challenge"
-    install -m 0644 "$tmp/nginx.next" "$nginx_site"
+    local nginx_stage=''
+    nginx_stage=$(mktemp "$(dirname "$nginx_site")/.nginx.next-XXXXXXXX") || die '无法在 Nginx 目录创建站点暂存文件'
+    if ! install -m 0644 "$tmp/nginx.next" "$nginx_stage" || ! mv -fT -- "$nginx_stage" "$nginx_site"; then
+      rm -f -- "$nginx_stage" 2>/dev/null || true
+      die '原子写入 Nginx 站点配置失败'
+    fi
     nginx_reload || die 'HTTPS 站点重载失败。请核对 sudo nginx -t 与 sudo journalctl -u nginx 后重试'
     curl -q --noproxy '*' -fsS --retry 4 --retry-all-errors --max-time 4 --resolve "$domain:443:127.0.0.1" "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
       python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json" ||
@@ -2566,16 +2709,38 @@ if any(fnmatch.fnmatchcase(sys.argv[2], pat.lower()) for pat in hosts(json.load(
 PY
   fi
   cp -p "$caddyfile" "$tmp/Caddyfile.before"
-  rollback_proxy=1
+  local caddy_dir site_dir
+  caddy_dir=$(dirname "$caddyfile")
+  site_dir=$(dirname "$site")
+  caddy_stage=$(mktemp "$caddy_dir/.Caddyfile.fleet-XXXXXXXX")
+  cp -p -- "$caddyfile" "$caddy_stage"
   if [[ $operation == remove ]]; then
-    awk -v line="$include" '$0!=line' "$caddyfile" > "$tmp/Caddyfile.next"
-    cat "$tmp/Caddyfile.next" > "$caddyfile"; rm -f "$site"
+    awk -v line="$include" '$0!=line' "$caddyfile" > "$caddy_stage"
+    if ! caddy validate --config "$caddy_stage" --adapter caddyfile > "$tmp/validation.log" 2>&1; then
+      rm -f -- "$caddy_stage"; caddy_stage=''
+      die '移除站点后未通过 Caddy 配置验证'
+    fi
+    rollback_proxy=1
+    mv -fT -- "$caddy_stage" "$caddyfile"; caddy_stage=''
+    rm -f -- "$site"
   else
-    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t\tflush_interval -1\n\t}\n}\n' "$marker" "$domain" "$port" > "$tmp/site.next"
-    install -m 0644 "$tmp/site.next" "$site"
-    if ! grep -Fxq "$include" "$caddyfile"; then printf '\n%s\n' "$include" >> "$caddyfile"; fi
+    site_stage=$(mktemp "$site_dir/.colab-nexus-v2.caddy.fleet-XXXXXXXX")
+    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t\tflush_interval -1\n\t}\n}\n' "$marker" "$domain" "$port" > "$site_stage"
+    chmod 0644 "$site_stage"
+    if ! grep -Fxq "$include" "$caddy_stage"; then printf '\n%s\n' "$include" >> "$caddy_stage"; fi
+    # 在不触碰线上 Caddyfile 和站点文件的前提下，用指向临时站点副本的验证配置先跑 caddy validate。
+    caddy_validate_tmp=$(mktemp "$caddy_dir/.Caddyfile.validate-XXXXXXXX")
+    awk -v old="$include" -v rep="import $site_stage" '$0==old { print rep; next } { print }' "$caddy_stage" > "$caddy_validate_tmp"
+    if ! caddy validate --config "$caddy_validate_tmp" --adapter caddyfile > "$tmp/validation.log" 2>&1; then
+      rm -f -- "$caddy_validate_tmp" "$caddy_stage" "$site_stage"
+      caddy_validate_tmp=''; caddy_stage=''; site_stage=''
+      die '新站点未通过 Caddy 配置验证'
+    fi
+    rm -f -- "$caddy_validate_tmp"; caddy_validate_tmp=''
+    rollback_proxy=1
+    mv -fT -- "$site_stage" "$site"; site_stage=''
+    mv -fT -- "$caddy_stage" "$caddyfile"; caddy_stage=''
   fi
-  caddy validate --config "$caddyfile" --adapter caddyfile > "$tmp/validation.log" 2>&1 || die '新站点未通过 Caddy 配置验证'
   if ((previously_active)); then systemctl reload caddy; else systemctl enable --now caddy; fi
   if [[ $operation == add ]]; then save domain "$domain"; else save domain ''; fi
   rollback_proxy=0
@@ -2656,16 +2821,30 @@ fresh_install() {
       [[ $(stat -c %U "$data") == "$user" && $(id -gn "$user") == "$user" ]] || die '已有同名数据目录或系统用户，拒绝接管'
   fi
   base_tools; select_port; fetch_binary
+  local fresh_created_user=0
   if ((!retained)); then
     useradd --system --user-group --home-dir "$data" --no-create-home --shell /usr/sbin/nologin "$user"
+    fresh_created_user=1
   fi
-  install -d -m 0700 -o "$user" -g "$user" "$data"
-  install -d -m 0755 "$app"; install -d -m 0700 "$conf"
-  printf '%s\n' "$marker" > "$retained_marker"
-  install -m 0755 "$tmp/binary" "$app/colab-nexus"
-  install -m 0755 "$tmp/install.sh" "$app/install.sh"
-  install -d -m 0755 /usr/local/bin; ln -s "$app/install.sh" "$menu_cmd"
-  save mode "$mode"; save repo "$repo"; save tag "$tag"; save managed "$marker"
+  if ! install -d -m 0700 -o "$user" -g "$user" "$data" ||
+     ! install -d -m 0755 "$app" || ! install -d -m 0700 "$conf" ||
+     ! printf '%s\n' "$marker" > "$retained_marker" ||
+     ! install -m 0755 "$tmp/binary" "$app/colab-nexus" ||
+     ! install -m 0755 "$tmp/install.sh" "$app/install.sh" ||
+     ! install -d -m 0755 /usr/local/bin || ! ln -s "$app/install.sh" "$menu_cmd" ||
+     ! save mode "$mode" || ! save repo "$repo" || ! save tag "$tag" || ! save managed "$marker"; then
+    # 在 managed 落盘前失败时自动撤回本次半装残留，防止后续 --install/--remove/--purge 全部拒绝。
+    if [[ -L $menu_cmd && $(readlink "$menu_cmd" 2>/dev/null || true) == "$app/install.sh" ]]; then rm -f -- "$menu_cmd" || true; fi
+    rm -f -- "$app/colab-nexus" "$app/install.sh" || true
+    rmdir -- "$app" 2>/dev/null || true
+    rm -rf --one-file-system -- "$conf" 2>/dev/null || true
+    if ((!retained)); then
+      rm -f -- "$retained_marker" || true
+      rmdir -- "$data" 2>/dev/null || true
+    fi
+    if ((fresh_created_user)); then userdel "$user" 2>/dev/null || true; fi
+    die '首次安装写入程序或配置失败，已自动撤回半装残留。请检查磁盘空间与文件系统权限后重试。'
+  fi
   local attempt previous
   for attempt in 1 2 3; do
     save port "$port"; write_unit
@@ -2829,6 +3008,20 @@ def inspect_review_json(raw):
                 has_open = True
     return has_owned, has_open, False
 
+def fsync_dir(path):
+    dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+def _review_blocks_eligible(raw):
+    has_owned, _, malformed = inspect_review_json(raw)
+    return 1 if (has_owned or malformed) else 0
+
+def register_sql_helpers(conn):
+    conn.create_function("nexus_review_has_owned", 1, _review_blocks_eligible)
+
 def run_db_operations(backup_target):
     src_uri = src.absolute().as_uri()
     active = "status IN ('pending','queued','running')"
@@ -2836,9 +3029,9 @@ def run_db_operations(backup_target):
     paused = "status='queued' AND owner_id='' AND suspend_requested>?"
 
     def eligible_sql(fields):
-        # 存在 review_json 列时，含待补登记胜卡的任务不得视为可挂起/可恢复任务。
+        # 存在 review_json 列时，通过与 inspect_review_json 同源的 SQLite UDF 精确排除待补登记胜卡与畸形存档（兼容含空格 JSON）。
         if "review_json" in fields:
-            return eligible_base + """ AND COALESCE(review_json,'') NOT LIKE '%"Owned":{%'"""
+            return eligible_base + " AND nexus_review_has_owned(review_json)=0"
         return eligible_base
 
     def check_blockers(conn, fields, modern):
@@ -2887,23 +3080,46 @@ def run_db_operations(backup_target):
         if target_lease <= 0:
             return False
         try:
-            with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5)) as writer:
-                writer.execute(
-                    "UPDATE racer_tasks SET suspend_requested=CASE WHEN status='queued' AND owner_id='' THEN -1 ELSE 0 END WHERE suspend_requested=?",
-                    (target_lease,),
-                )
-                writer.commit()
+            with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5, isolation_level=None)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                try:
+                    writer.execute(
+                        "UPDATE racer_tasks SET suspend_requested=CASE WHEN status='queued' AND owner_id='' THEN -1 ELSE 0 END WHERE suspend_requested=?",
+                        (target_lease,),
+                    )
+                    writer.execute("COMMIT")
+                except BaseException:
+                    if writer.in_transaction:
+                        writer.execute("ROLLBACK")
+                    raise
             return True
-        except BaseException:
+        except BaseException as exc:
+            print(f"释放抢卡挂起租约失败（{type(exc).__name__}）。", file=sys.stderr, flush=True)
             return False
 
     def write_backup(conn, target):
-        with closing(sqlite3.connect(str(target))) as dest:
-            conn.backup(dest)
-            if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                sys.exit("SQLite 备份未通过完整性校验。")
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".backup-", dir=target.parent)
+        os.close(tmp_fd)
+        tmp_target = pathlib.Path(tmp_name)
+        try:
+            with closing(sqlite3.connect(str(tmp_target))) as dest:
+                conn.backup(dest)
+                if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    sys.exit("SQLite 备份未通过完整性校验。")
+            os.chmod(tmp_target, 0o600)
+            sync_fd = os.open(tmp_target, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(sync_fd)
+            finally:
+                os.close(sync_fd)
+            os.replace(tmp_target, target)
+            fsync_dir(target.parent)
+        except BaseException:
+            tmp_target.unlink(missing_ok=True)
+            raise
 
     with closing(sqlite3.connect(src_uri + "?mode=ro", uri=True, timeout=5)) as db:
+        register_sql_helpers(db)
         fields = {row[1] for row in db.execute("PRAGMA table_info(racer_tasks)")}
         modern = {"owner_id", "owner_heartbeat_at", "finished_at", "suspend_requested", "zero_cu_t4", "max_attempts"} <= fields
         eligible = eligible_sql(fields)
@@ -2938,6 +3154,7 @@ def run_db_operations(backup_target):
             lease_until = lease_arg if lease_arg > 0 else int(time.time()) + 300
         try:
             with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5, isolation_level=None)) as writer:
+                register_sql_helpers(writer)
                 writer.execute("BEGIN IMMEDIATE")
                 try:
                     if phase == "approved":
@@ -2952,9 +3169,15 @@ def run_db_operations(backup_target):
                         if writer.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (" + paused + ") LIMIT 1", (int(time.time()),)).fetchone():
                             sys.exit("安装器：抢卡尚未完成收尾，未切换程序。")
                         check_blockers(writer, fields, modern)
+                        lease_until = lease_arg
                     elif phase == "stopped":
-                        # 旧服务已停妥：已交权的任务（含停机时挂起为 -1 的新任务）统一改挂当前租约，验证通过或回退时按同一租约放行。
+                        # 旧服务已停妥：在同一写事务内原子完成改挂当前租约、未交权复核与阻塞复核，
+                        # 任一不通过即原子回滚，绝不把 -1 泄漏成悬空正租约。
                         writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible + " AND status='queued' AND owner_id='' AND suspend_requested<>0", (lease_arg,))
+                        if writer.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (status='queued' AND owner_id='') LIMIT 1").fetchone():
+                            sys.exit("安装器：抢卡尚未完成收尾，未切换程序，挂起任务将在租约到期后自动恢复。")
+                        check_blockers(writer, fields, modern)
+                        lease_until = lease_arg
                     else:
                         writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible, (lease_until,))
                     writer.execute("COMMIT")
@@ -2974,6 +3197,7 @@ def run_db_operations(backup_target):
     timed_out = False
     blocked_exc = None
     with closing(sqlite3.connect(src_uri + "?mode=ro", uri=True, timeout=5)) as db:
+        register_sql_helpers(db)
         # 停服后只要求任务已交权；运行期仍按租约判断，避免旧服务在租约到期后抢跑。
         handed, args = ("status='queued' AND owner_id=''", ()) if phase == "stopped" else (paused, (int(time.time()),))
         while db.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (" + handed + ") LIMIT 1", args).fetchone():
@@ -3063,6 +3287,7 @@ try:
                             os.fchmod(out_f.fileno(), 0o600)
                             os.fsync(out_f.fileno())
                             os.replace(tmp_dst, dst)
+                            fsync_dir(dst.parent)
                         except BaseException:
                             tmp_dst.unlink(missing_ok=True)
                             raise
@@ -3073,7 +3298,11 @@ try:
         run_db_operations(dst)
     after_info = os.lstat(src.name, dir_fd=src_fd)
     if (after_info.st_dev, after_info.st_ino) != (main_info.st_dev, main_info.st_ino) or after_info.st_nlink != 1:
-        sys.exit("数据库路径在检查期间发生变化或为符号链接，本次操作已停止。")
+        print("数据库路径在检查期间发生变化或为符号链接，本次操作已停止。", file=sys.stderr, flush=True)
+        # 若写事务已提交新租约，返回专用退出码 42 告知 renew_pause_lease 切勿回退旧租约号造成释放脱钩。
+        if phase in ("request", "renew", "stopped") and lease_arg > 0:
+            sys.exit(42)
+        sys.exit(1)
 finally:
     if stage_dir is not None:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -3125,7 +3354,15 @@ def copy_fsync(src_path, dst_path):
         os.fchmod(dst_f.fileno(), 0o600)
         os.fsync(dst_f.fileno())
 
+def fsync_dir(path):
+    dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
 def restore():
+    global failed
     if live.parent.resolve(strict=True) != live.parent or backup.resolve(strict=True) != backup:
         sys.exit("数据库或备份父目录异常。")
     checked(snapshot)
@@ -3163,22 +3400,26 @@ def restore():
             os.fsync(stage.fileno())
             if schema(staged) != old:
                 sys.exit("恢复文件的迁移版本校验失败。")
-            # 先完整复制失败现场落盘至 failed-database，再原子替换主库并清理伴生文件，避免跨分区逆向搬移破坏属主。
-            failed.mkdir(mode=0o700)
+            # 先完整复制失败现场落盘至 failed-database（重入已存在时另建带随机后缀目录），并 fsync 落盘目录。
+            try:
+                failed.mkdir(mode=0o700)
+            except FileExistsError:
+                failed = Path(tempfile.mkdtemp(prefix="failed-database-", dir=backup))
+                os.chmod(failed, 0o700)
             try:
                 for path in [live, *sidecars]:
                     copy_fsync(path, failed / path.name)
+                fsync_dir(failed)
+                fsync_dir(backup)
             except BaseException:
                 shutil.rmtree(failed, ignore_errors=True)
                 raise
-            os.replace(staged, live)
+            # 严格先清理所有 -wal/-shm/-journal 伴生文件并 fsync 父目录，再原子替换主库并再次 fsync，杜绝热日志错配损库。
             for side in sidecars:
                 side.unlink(missing_ok=True)
-            dir_fd = os.open(live.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            fsync_dir(live.parent)
+            os.replace(staged, live)
+            fsync_dir(live.parent)
         finally:
             staged.unlink(missing_ok=True)
     if not live_ok:
@@ -3240,30 +3481,52 @@ PY
       check_all_modes=1
     fi
   fi
-  local pause_lease pause_races=request
-  # 续期挂起租约：成功时 pause_lease 改为新租约，失败时保持原值，供调用方按原租约解除挂起。
+  upgrade_phase=none
+  upgrade_dest=''
+  upgrade_unit_refreshed=0
+  upgrade_validation_fd=''
+  pause_lease=''
+  local pause_races=request
+  # 续期挂起租约：成功时 pause_lease 改为新租约；若返回 42 表示写事务已提交新租约后遇路径校验失败，保留新租约号防释放脱钩；其余失败回退原值。
   renew_pause_lease() {
-    local prior=$pause_lease
-    pause_lease=$(python3 -I -c 'import time; print(int(time.time()) + 300)') &&
-      pause_races=renew check_database && return 0
-    pause_lease=$prior
+    local prior=$pause_lease next_lease rc=0
+    next_lease=$(python3 -I -c 'import time; print(int(time.time()) + 300)') || return 1
+    pause_lease=$next_lease
+    if pause_races=renew check_database; then
+      return 0
+    else
+      rc=$?
+    fi
+    if ((rc != 42)); then
+      pause_lease=$prior
+    fi
     return 1
   }
   pause_lease=$(python3 -I -c 'import time; print(int(time.time()) + 300)')
-  check_database
+  upgrade_phase=requesting
+  if ! check_database; then
+    upgrade_phase=none
+    exit 1
+  fi
+  upgrade_phase=leased
   # 收尾等待可能耗去大半租约，按当前时间续期，避免后续预检与停服期间旧服务抢跑恢复。
-  renew_pause_lease || { pause_races=release check_database || true; exit 1; }
+  if ! renew_pause_lease; then
+    pause_races=release check_database || true
+    upgrade_phase=none
+    exit 1
+  fi
   pause_races=verify
   local dest='' unit_refreshed=0
   if ! install -d -m 0700 /var/backups/colab-nexus-v2 ||
      ! dest=$(mktemp -d "/var/backups/colab-nexus-v2/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") ||
-     ! cp -- "$app/colab-nexus" "$dest/colab-nexus" ||
+     ! { upgrade_dest=$dest; cp -- "$app/colab-nexus" "$dest/colab-nexus"; } ||
      ! cp -a -- "$conf" "$dest/config" ||
      ! check_database "$dest/nexus_v2.db" ||
      ! install -m 0755 "$tmp/binary" "$app/colab-nexus.new" ||
      ! check_database; then
     rm -f -- "$app/colab-nexus.new" || true
     pause_races=release check_database || true
+    upgrade_phase=none
     exit 1
   fi
   # 若现有主服务单元匹配官方历史模板且未被手工改写，则随升级原子刷新安全加固与文件句柄上限。
@@ -3338,9 +3601,11 @@ UNIT
           systemctl daemon-reload || true
         fi
         pause_races=release check_database || true
+        upgrade_phase=none
         die '无法刷新主服务单元配置，保留原程序。'
       fi
       unit_refreshed=1
+      upgrade_unit_refreshed=1
     fi
   fi
   # 验证期间阻止候选程序续跑和新派发，即使旧租约在慢探针期间到期。
@@ -3353,22 +3618,25 @@ UNIT
       systemctl daemon-reload || true
     fi
     pause_races=release check_database || true
+    upgrade_phase=none
     die '无法锁定升级验证窗口，保留原程序。'
   fi
+  upgrade_validation_fd=$validation_fd
   # 前置快照只作完整性预检：旧服务那时仍可写。停止旧服务后再生成最终快照覆盖同一路径，回滚只用最终快照。
   # 停服务、最终快照或替换程序任一步失败时，原程序文件未被替换，重新启动旧服务并解除挂起。
   local switch_error=''
   if ! renew_pause_lease; then
     switch_error='无法续期抢卡挂起租约'
-  elif ! systemctl stop "$service"; then
+  elif ! { upgrade_phase=stopped; systemctl stop "$service"; }; then
     switch_error='无法停止旧服务'
   elif ! pause_races=stopped check_database "$dest/nexus_v2.db"; then
     switch_error='停止旧服务后的最终数据库快照未通过检查'
-  elif ! mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; then
+  elif ! { upgrade_phase=switching; mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; }; then
     switch_error='无法替换程序文件'
   fi
   if [[ -n $switch_error ]]; then
     exec {validation_fd}<&-
+    upgrade_validation_fd=''
     rm -f -- "$app/colab-nexus.new" || true
     if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
       install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
@@ -3376,49 +3644,73 @@ UNIT
     fi
     if systemctl start "$service" && wait_health "$(saved tag)"; then
       pause_races=release check_database || say '原程序已恢复，抢卡将在原租约到期后自动恢复。'
+      upgrade_phase=none
       die "${switch_error}，未切换程序，原程序已重新启动并通过健康检查。备份 $dest"
     fi
+    upgrade_phase=none
     die "${switch_error}，未切换程序，原程序重新启动后健康检查异常（抢卡租约保持挂起），请检查 systemctl status $service。备份 $dest"
   fi
+  upgrade_phase=switched
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
     local database_result
-    systemctl stop "$service" || die "升级失败，无法停止新版服务，未恢复数据库，未启动旧程序。备份 $dest"
-    database_result=$(rollback_database "$dest") || die "升级失败，数据库恢复未完成，服务保持停止，未启动旧程序。请核对备份 $dest"
+    systemctl stop "$service" || { upgrade_phase=none; die "升级失败，无法停止新版服务，未恢复数据库，未启动旧程序。备份 $dest"; }
+    database_result=$(rollback_database "$dest") || { upgrade_phase=none; die "升级失败，数据库恢复未完成，服务保持停止，未启动旧程序。请核对备份 $dest"; }
     if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
       install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" &&
         mv -fT -- "$unit.recovery" "$unit" &&
         systemctl daemon-reload ||
-        die "升级失败，$database_result。主服务单元还原失败，服务保持停止。备份 $dest"
+        { upgrade_phase=none; die "升级失败，$database_result。主服务单元还原失败，服务保持停止。备份 $dest"; }
     fi
     install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery" ||
-      die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
+      { upgrade_phase=none; die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"; }
     # 锁定回滚产生的旧程序新索引节点，避免旧程序通过健康检查前因租约到期抢跑恢复。
     local recovery_fd=''
     if ! exec {recovery_fd}<"$app/colab-nexus.recovery" || ! flock -xn "$recovery_fd"; then
       if [[ -n $recovery_fd ]]; then exec {recovery_fd}<&-; fi
       rm -f -- "$app/colab-nexus.recovery" || true
       exec {validation_fd}<&-
+      upgrade_validation_fd=''
+      upgrade_phase=none
       die "升级失败，$database_result。无法锁定旧程序恢复验证窗口，服务保持停止。备份 $dest"
     fi
     exec {validation_fd}<&-
     validation_fd=$recovery_fd
+    upgrade_validation_fd=$validation_fd
     if ! mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus"; then
       exec {validation_fd}<&-
+      upgrade_validation_fd=''
       rm -f -- "$app/colab-nexus.recovery" || true
+      upgrade_phase=none
       die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
     fi
     if systemctl start "$service" && wait_health "$(saved tag)"; then
       exec {validation_fd}<&-
+      upgrade_validation_fd=''
       pause_races=release check_database || say '旧程序已恢复，抢卡将在原租约到期后自动恢复。'
+      upgrade_phase=none
       die "升级失败，旧程序已恢复并通过健康检查。$database_result。备份 $dest"
     fi
     exec {validation_fd}<&-
+    upgrade_validation_fd=''
+    upgrade_phase=none
     die "升级失败，旧程序已还原但健康检查仍异常。$database_result。备份 $dest"
   fi
-  install -m 0755 "$tmp/install.sh" "$app/install.sh.new"; mv -fT "$app/install.sh.new" "$app/install.sh"
-  save tag "$tag"
+  upgrade_phase=post-health
+  local finalize_failed=0
+  if ! install -m 0755 "$tmp/install.sh" "$app/install.sh.new" || ! mv -fT "$app/install.sh.new" "$app/install.sh"; then
+    rm -f -- "$app/install.sh.new" || true
+    finalize_failed=1
+  fi
+  if ! save tag "$tag"; then
+    finalize_failed=1
+  fi
   exec {validation_fd}<&-
+  upgrade_validation_fd=''
   pause_races=approved check_database || say '已通过升级验证，抢卡将按原租约恢复。'
+  upgrade_phase=none
+  if ((finalize_failed)); then
+    die "新版 $tag 已启动并通过健康检查且抢卡已放行，但落盘 $app/install.sh 或 $conf/tag 失败，请检查磁盘空间后核对版本号与维护脚本。备份 $dest"
+  fi
   say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
   if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
 }
@@ -3621,7 +3913,10 @@ PY
   set -e
   cat -- "$tmp/progress"
   if ((result == 0)); then
+    # 先消费请求再发布 succeeded，避免两者之间遇进程终止触发 finish-panel-update 误覆写为 failed。
+    consume_update_request
     update_result succeeded "$requested" "已更新至 $requested，服务健康检查通过。"
+    return
   else
     detail=$(python3 -I - "$tmp/progress" <<'PY'
 import re, sys
@@ -3970,19 +4265,42 @@ remove_install() {
   require_managed
   if [[ -e $conf/ip-https ]]; then check_ip_files; fi
   if [[ -f $data/nexus_v2.db ]]; then check_database; fi
-  if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
-  printf '%s\n' "$(saved mode)" > "$retained_mode"
+  local dir
+  # 卸载前核验子目录无符号链接且不含绑定挂载点，避免 rm -rf 误删外部目录。
+  python3 -I - "$app" <<'PY' || die '检测到应用子目录为符号链接或包含挂载点，已中止卸载。'
+import os, pathlib, sys
+app_root = pathlib.Path(sys.argv[1])
+targets = [app_root / name for name in ("cli", "cli-bootstrap", "python")]
+mounts = set()
+try:
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 5:
+                mounts.add(parts[4].replace("\\040", " "))
+except OSError:
+    pass
+for target in targets:
+    if os.path.islink(target):
+        sys.exit(1)
+    if target.exists():
+        real = os.path.realpath(target)
+        for m in mounts:
+            if m == real or m.startswith(real.rstrip("/") + "/"):
+                sys.exit(1)
+PY
   systemctl disable --now "$service"
   disable_panel_updates
   if [[ $action == purge ]]; then
     [[ $(systemctl show -p ActiveState --value "$service") == inactive ]] || die '服务没有完全停止，已保留数据。'
     purge_check_tasks
   fi
+  if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
+  printf '%s\n' "$(saved mode)" > "$retained_mode"
   if [[ -e $conf/ip-https ]]; then remove_ip_files; fi
   rm -f "$unit"; systemctl daemon-reload
   if [[ -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]]; then rm -f "$menu_cmd"; fi
-  local dir
-  for dir in "$app/cli" "$app/cli-bootstrap" "$app/python"; do rm -rf -- "$dir"; done
+  for dir in "$app/cli" "$app/cli-bootstrap" "$app/python"; do rm -rf --one-file-system -- "$dir"; done
   rm -f "$app/colab-nexus" "$app/colab-nexus.new" "$app/colab-nexus.recovery" "$app/install.sh" "$app/install.sh.new"
   if [[ $action == purge && -d $app ]]; then
     purge_retained_app clean || say "目录 $app 含其他文件，已保留。"
@@ -4056,7 +4374,19 @@ case "$action" in
   process-panel-update) process_panel_update;;
   finish-panel-update)
     if [[ ${SERVICE_RESULT:-success} != success && -d $update_state && ( -e $update_run/inbox/request || -L $update_run/inbox/request ) ]]; then
-      update_result failed "$(read_update_request || true)" '更新进程已中断。请检查服务状态及更新日志后重试。'
+      finish_req=$(read_update_request || true)
+      if ! python3 -I - "$update_state/status.json" "$finish_req" <<'PY'
+import json, pathlib, sys
+status_file, req_tag = pathlib.Path(sys.argv[1]), sys.argv[2]
+try:
+    rec = json.loads(status_file.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if rec.get("status") == "succeeded" and (not req_tag or rec.get("tag") == req_tag) else 1)
+PY
+      then
+        update_result failed "$finish_req" '更新进程已中断。请检查服务状态及更新日志后重试。'
+      fi
       consume_update_request
     fi;;
   reload-certificate) reload_certificate;;

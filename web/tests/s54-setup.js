@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as vue from "vue";
+import * as safeStorageUtil from "../src/shared/utils/safeStorage.ts";
 import { parse as parseSfc, compileTemplate } from "vue/compiler-sfc";
 import { renderToString } from "vue/server-renderer";
 
@@ -103,6 +104,7 @@ export function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/utils/safeStorage") return safeStorageUtil;
       if (name === "lucide-vue-next") return iconProxy;
       if (name.endsWith(".css")) return {};
       if (name.endsWith(".vue")) return passthroughComponent(name.split("/").pop());

@@ -1,4 +1,5 @@
 """使用同一账号的官方 CLI 查询运行时文件。仅 GET，不创建内核、会话或远端进程。"""
+import contextlib
 import datetime
 import json
 import logging
@@ -6,6 +7,18 @@ import os
 import re
 import sys
 from urllib.parse import urlsplit
+
+
+def _read_bounded(raw, limit):
+    chunks = []
+    total = 0
+    while total <= limit:
+        part = raw.read(min(65536, limit + 1 - total), decode_content=True)
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+    return b"".join(chunks)
 
 
 def observe(endpoint):
@@ -37,7 +50,7 @@ def observe(endpoint):
                     return None
                 if r.status_code != 200:
                     raise ValueError()
-                body = r.raw.read(limit+1, decode_content=True)
+                body = _read_bounded(r.raw, limit)
                 if len(body) > limit:
                     raise ValueError()
                 data = json.loads(body)
@@ -110,7 +123,10 @@ def discover(get):
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
-    try:
-        print(json.dumps(observe(sys.argv[1]), allow_nan=False))
-    except Exception:
-        sys.exit(1)
+    output = sys.stdout
+    with open(os.devnull, "w", encoding="utf-8") as devnull, contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+        try:
+            payload = json.dumps(observe(sys.argv[1]), allow_nan=False)
+        except Exception:
+            sys.exit(1)
+    print(payload, file=output, flush=True)

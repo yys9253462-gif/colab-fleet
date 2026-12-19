@@ -15,6 +15,42 @@ func IsNativeFP8ModelRepo(modelID string) bool {
 	return nativeFP8RepoRe.MatchString(strings.TrimSpace(modelID))
 }
 
+// inferAudioPipelineKind 在调用方未显式指定工作流类型时，根据仓库名与依赖包统一推断音频家族标识。
+// 全包仅维护此一处权威词表，避免 RenderMultimodalLauncher、ResolveMultimodalEnvProfile 与 defaultMultimodalPackages 漂移。
+func inferAudioPipelineKind(repoID string, packages []string) string {
+	sig := strings.ToLower(strings.TrimSpace(repoID) + " " + strings.Join(packages, " "))
+	switch {
+	case strings.Contains(sig, "minimax-music"):
+		return "modular_minimax_music3"
+	case strings.Contains(sig, "cosyvoice3"), strings.Contains(sig, "fun-cosyvoice"):
+		return "cosyvoice3"
+	case strings.Contains(sig, "indextts-2.5"), strings.Contains(sig, "indextts2.5"), strings.Contains(sig, "indextts-2_5"):
+		return "indextts25"
+	case strings.Contains(sig, "moss-tts"):
+		return "moss_tts"
+	case strings.Contains(sig, "ace-step"), strings.Contains(sig, "acestep"):
+		return "acestep15"
+	case strings.Contains(sig, "yue2"):
+		return "yue2"
+	case strings.Contains(sig, "drama-3"):
+		return "drama3_sglang_omni"
+	case strings.Contains(sig, "qwen-tts"), strings.Contains(sig, "qwen3-tts"), strings.Contains(sig, "qwen_tts"):
+		return "qwen_tts"
+	case strings.Contains(sig, "voxcpm"):
+		return "voxcpm"
+	case strings.Contains(sig, "omnivoice"):
+		return "omnivoice"
+	case strings.Contains(sig, "chatterbox"):
+		return "chatterbox"
+	case strings.Contains(sig, "f5-tts"), strings.Contains(sig, "f5_tts"):
+		return "f5_tts"
+	case strings.Contains(sig, "kokoro"):
+		return "kokoro"
+	default:
+		return ""
+	}
+}
+
 func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 	pkgs := []string{"fastapi", "uvicorn", "huggingface_hub"}
 	switch modality {
@@ -23,24 +59,39 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 	case "video":
 		pkgs = append(pkgs, "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg")
 	default:
-		lowID := strings.ToLower(modelID)
-		if pipeKind == "drama3_sglang_omni" || strings.Contains(lowID, "drama-3") {
+		effKind := strings.ToLower(strings.TrimSpace(pipeKind))
+		if effKind == "" {
+			effKind = inferAudioPipelineKind(modelID, nil)
+		}
+		switch effKind {
+		case "drama3_sglang_omni":
 			return []string{"huggingface_hub"}
-		}
-		if pipeKind == "moss_tts" || strings.Contains(lowID, "moss-tts") {
+		case "moss_tts":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "accelerate", "safetensors", "soundfile"}
-		}
-		if pipeKind == "cosyvoice3" || pipeKind == "indextts25" || pipeKind == "acestep15" || pipeKind == "yue2" ||
-			strings.Contains(lowID, "cosyvoice3") || strings.Contains(lowID, "indextts-2.5") ||
-			strings.Contains(lowID, "ace-step") || strings.Contains(lowID, "yue2") {
+		case "cosyvoice3", "indextts25", "acestep15", "yue2":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
-		}
-		pkgs = append(pkgs, "transformers", "accelerate", "soundfile")
-		if pipeKind == "modular_minimax_music3" || strings.Contains(lowID, "minimax-music") {
-			pkgs = append(pkgs, "diffusers", "safetensors", "einops", "sentencepiece", "protobuf")
+		case "modular_minimax_music3":
+			return append(pkgs, "transformers", "accelerate", "soundfile", "diffusers", "safetensors", "einops", "sentencepiece", "protobuf")
+		default:
+			return append(pkgs, "transformers", "accelerate", "soundfile")
 		}
 	}
 	return pkgs
+}
+
+func isProtectedTorchExtPkg(low string) bool {
+	for _, base := range []string{"torchvision", "torchaudio"} {
+		if low == base {
+			return true
+		}
+		if strings.HasPrefix(low, base) && len(low) > len(base) {
+			switch low[len(base)] {
+			case '=', '>', '<', '!', '~', '[':
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sanitizePipList(raw []string) []string {
@@ -51,9 +102,8 @@ func sanitizePipList(raw []string) []string {
 		if s == "" || !safePipPkgRe.MatchString(s) {
 			continue
 		}
-		// 严禁把 torchvision/torchaudio 放进无保护普通安装列表（由阶段 A.5 防毒锁版本补装）
-		low := strings.ToLower(s)
-		if low == "torchvision" || low == "torchaudio" || strings.HasPrefix(low, "torchvision==") || strings.HasPrefix(low, "torchaudio==") {
+		// 严禁把 torchvision/torchaudio（含任意 PEP 440 版本符或可选扩展）放进无保护普通安装列表（由阶段 A.5 防毒锁版本补装）
+		if isProtectedTorchExtPkg(strings.ToLower(s)) {
 			continue
 		}
 		if !seen[s] {

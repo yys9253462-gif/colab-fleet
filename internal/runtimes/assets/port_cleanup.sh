@@ -2,7 +2,7 @@
 NEXUS_CLEAN_PORT={{PORT}}
 {{RUN_PATH}}
 if [ -z "${NEXUS_RUN_DIR:-}" ]; then
-  if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
+  if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ] && [ -O "$_nh" ]; then
     NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
   else
     NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
@@ -120,15 +120,16 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
     cmd = $0
     sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", cmd)
     lcmd = tolower(cmd)
+    # 全部路径（含监听 PID、PID 文件与进程正则）统一优先执行训练与守护进程黑名单校验，绝不误杀系统或训练进程。
+    if (lcmd ~ /(nexus_train_job|voice_train[.]py)/ || lcmd ~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd|nginx|caddy|apache2|httpd|dockerd|containerd|systemd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
+      next
+    }
     matched = 0
     if (index(lpids, " " pid " ")) {
       matched = 1
     } else if (fpid != "" && pid == fpid) {
-      # 与 node_reset.sh 完整守护进程黑名单完全对齐，且不误伤训练进程，防止极端进程号复用误杀。
-      if (lcmd !~ /(nexus_train_job|voice_train[.]py)/ && lcmd !~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
-        matched = 1
-      }
-    } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|uvicorn)/) {
+      matched = 1
+    } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
       pat = "(--port[= ]*" port "|-p[= ]*" port "|:" port "|_" port "\\.sh|_" port "\\.py)([^0-9]|$)"
       if (cmd ~ pat) {
         matched = 1
@@ -159,22 +160,42 @@ if [ -n "${PIDS:-}" ]; then
   NEXUS_ALL_PIDS=$(echo "${NEXUS_ALL_PIDS:-}")
   if [ -n "${NEXUS_ALL_PIDS:-}" ]; then
     kill -TERM $NEXUS_ALL_PIDS 2>/dev/null || true
-    sleep 2
-    kill -KILL $NEXUS_ALL_PIDS 2>/dev/null || true
+    _nexus_alive=""
+    for _nexus_w in 1 2 3 4 5 6 7 8; do
+      sleep 0.25
+      _nexus_alive=""
+      for _nexus_ap in $NEXUS_ALL_PIDS; do
+        kill -0 "$_nexus_ap" 2>/dev/null && _nexus_alive="$_nexus_alive $_nexus_ap"
+      done
+      [ -z "$_nexus_alive" ] && break
+    done
+    if [ -n "$_nexus_alive" ]; then
+      kill -KILL $_nexus_alive 2>/dev/null || true
+    fi
   fi
 fi
+_nexus_port_checked=0
 if command -v ss >/dev/null 2>&1; then
-  for attempt in 1 2 3 4; do
-    listeners=$(ss -H -ltn "sport = :$NEXUS_CLEAN_PORT") || exit 1
+  _nexus_ss_ok=1
+  listeners=""
+  for _attempt in 1 2 3 4; do
+    if ! listeners=$(ss -H -ltn "sport = :$NEXUS_CLEAN_PORT" 2>/dev/null); then
+      _nexus_ss_ok=0
+      break
+    fi
     [ -z "$listeners" ] && break
     sleep 0.25
   done
-  [ -z "$listeners" ] || { echo "目标端口仍在监听" >&2; exit 1; }
-else
+  if [ "$_nexus_ss_ok" = "1" ]; then
+    _nexus_port_checked=1
+    [ -z "$listeners" ] || { echo "目标端口仍在监听" >&2; exit 1; }
+  fi
+fi
+if [ "$_nexus_port_checked" != "1" ]; then
   python3 - "$NEXUS_CLEAN_PORT" <<'__NEXUS_CHECK_PORT__' || exit 1
 import socket, sys, time
 port = int(sys.argv[1])
-for attempt in range(4):
+for _attempt in range(4):
     for address in ("127.0.0.1", "::1"):
         try:
             with socket.create_connection((address, port), timeout=0.5):
@@ -189,7 +210,7 @@ __NEXUS_CHECK_PORT__
 fi
 _nexus_meta="/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json"
 if [ ! -L "$_nexus_meta" ] && [ -O "$_nexus_meta" ]; then
-  rm -f -- "$_nexus_meta" || exit 1
+  rm -f -- "$_nexus_meta" || echo "[提示] 删除旧模型清单失败，已继续清理私有目录" >&2
 elif [ -e "$_nexus_meta" ] || [ -L "$_nexus_meta" ]; then
   echo "[提示] 已跳过其他用户的模型清单或符号链接" >&2
 fi

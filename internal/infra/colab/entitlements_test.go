@@ -179,14 +179,16 @@ if sys.argv[1]=="adc":
 else:
     os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS",None)
 class Response:
+    def __init__(self):
+        payload = b'{"error":{"details":[{"reason":"SERVICE_DISABLED"}]}}' if case=="denied" else b'{"tier":"SUBSCRIPTION_TIER_PRO_PLUS","ignored":"must-not-be-forwarded"}'
+        self._buf = io.BytesIO(payload)
     def __enter__(self):return self
     def __exit__(self,*args):pass
     status_code=403 if case=="denied" else 200
     @property
     def raw(self):return self
     def read(self,n,**kwargs):
-        if case=="denied":return b'{"error":{"details":[{"reason":"SERVICE_DISABLED"}]}}'
-        return b'{"tier":"SUBSCRIPTION_TIER_PRO_PLUS","ignored":"must-not-be-forwarded"}'
+        return self._buf.read(n)
 class Session:
     def get(self,url,**kwargs):
         calls.append("subscription")

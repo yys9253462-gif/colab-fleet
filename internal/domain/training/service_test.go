@@ -208,12 +208,12 @@ func TestVoiceTrainingFullFlow(t *testing.T) {
 	if _, err := svc.StartTraining(ctx, j.ID, training.StartInput{Segments: edits, Steps: 200, SaveServer: true}); err != nil {
 		t.Fatal(err)
 	}
+	_ = dir
+	done := waitStatusSlow(t, svc, j.ID, training.StatusDone)
 	manifest := string(node.files["/content/nexus_train/"+j.ID+"/train_manifest.jsonl"])
 	if strings.Count(manifest, "\n") != 11 || !strings.Contains(manifest, "改过的文字") {
 		t.Fatalf("训练清单异常: %s", manifest)
 	}
-	_ = dir
-	done := waitStatusSlow(t, svc, j.ID, training.StatusDone)
 	if done.VoiceID == "" || !done.HasSample || done.LoraBytes != 4 {
 		t.Fatalf("完成后的结果异常: %+v", done)
 	}

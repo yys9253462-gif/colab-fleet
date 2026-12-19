@@ -11,6 +11,8 @@ import (
 	"log"
 	"regexp"
 	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // errToolStorageFailure 标记由 MCP 工具直接访问底层数据库产生的存储错误，便于统一转安全中文提示。
@@ -27,27 +29,36 @@ func wrapToolStorageError(op string, err error) error {
 }
 
 var (
-	// 匹配带认证信息的常见数据库、缓存、代理与网络协议连接串（user:pass@ 或 pass@）。
-	mcpConnURLCredRe = regexp.MustCompile(`(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|socks5h?|ssh|ftp|ftps|mssql|sqlserver|clickhouse|unix)://[^\s'"<>/@]+@`)
+	// 匹配数据库、缓存与代理连接串（允许口令内含字面 @ 或 /，贪婪匹配至最后一个 @ 防漏后半段）。
+	mcpConnDBURLCredRe = regexp.MustCompile(`(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|socks4a?|socks5h?|mssql|sqlserver|clickhouse|unix)://(?:\[已脱敏\]|[^\s"'<>` + "`" + `)\]}])+@`)
+	// 匹配常规网络协议连接串（仅脱敏主机段之前的用户信息段，避免误伤路径中邮箱）。
+	mcpConnGenericURLCredRe = regexp.MustCompile(`(?i)\b(https?|wss?|ssh|ftps?)://(?:\[已脱敏\]|[^/\s"'<>` + "`" + `)\]}])+@`)
 	// 匹配常见令牌、JWT、网关密钥及云厂商凭据格式。
 	mcpSecretTokenRe = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'";]+|Basic\s+[A-Za-z0-9+/=]{6,}|ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-nexus-[A-Za-z0-9._-]{4,}|sk-[A-Za-z0-9._-]{8,}|\bhf_[A-Za-z0-9_-]{8,}|\bgh[pous]_[A-Za-z0-9]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bnxs_[A-Za-z0-9_-]{6,}|\bnxt_[A-Za-z0-9_-]{6,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\bLTAI[0-9A-Za-z_-]{8,}\b)`)
 	// 匹配 URL 查询串中的敏感令牌与口令参数。
 	mcpQuerySecretRe = regexp.MustCompile(`(?i)([?&](?:colab-runtime-proxy-token|access_token|refresh_token|id_token|token|api_key|apikey|key|secret|password|passwd|pwd|client_secret|authorization)=)[^&\s"'<>]+`)
-	// 匹配连接串或日志键值对中的口令/密钥字段。
-	mcpKVSecretRe = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|client_secret|access_token|refresh_token|auth_token|api_key|apikey|secret_key|private_key|access_key|gateway_key|session_token|cookie)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"']+)`)
+	// 匹配连接串、JSON（含转义引号 \"）或日志键值对中的口令、令牌与鉴权字段。
+	mcpKVSecretRe = regexp.MustCompile(`(?i)((?:"|')?\b(?:password|passwd|pwd|client_secret|access_token|refresh_token|id_token|auth_token|api_key|apikey|x-api-key|x-goog-colab-token|secret_key|private_key|access_key|gateway_key|session_token|hf_token|proxy-authorization|set-cookie|cookie)\b(?:"|')?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;&"']+)`)
+	// 匹配多值 HTTP 敏感头（Set-Cookie / Cookie / Proxy-Authorization / X-API-Key / X-Goog-Colab-Token）至行尾。
+	mcpHeaderLineSecretRe = regexp.MustCompile(`(?i)(\b(?:x-api-key|x-goog-colab-token|proxy-authorization|set-cookie|cookie)\b[ \t]*:[ \t]*)([^\r\n"']+)`)
 	// 匹配 PEM 私钥块，避免远端 SSH/TLS 异常透出私钥片段。
 	mcpPrivateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 )
 
-// redactSensitiveErrorText 对任意错误或审计文本执行空字节剥离、UTF-8 修复及凭据/带密连接串脱敏。
+// redactSensitiveErrorText 对任意错误或审计文本执行空字节剥离、UTF-8 修复及凭据/带密连接串全量脱敏。
 func redactSensitiveErrorText(raw string) string {
 	clean := strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(raw), ""), "\x00", "")
 	if clean == "" {
 		return ""
 	}
 	clean = mcpPrivateKeyRe.ReplaceAllString(clean, "[已脱敏私钥]")
-	clean = mcpConnURLCredRe.ReplaceAllString(clean, "$1://***:***@")
+	// 优先经全局 core.RedactSecrets 处理 JSON 转义引号、多值 Cookie/Set-Cookie/Proxy-Authorization、连接串与主流令牌，
+	// 再叠加 MCP 专属规则做双重兜底。
+	clean = core.RedactSecrets(clean)
+	clean = mcpConnDBURLCredRe.ReplaceAllString(clean, "$1://***:***@")
+	clean = mcpConnGenericURLCredRe.ReplaceAllString(clean, "$1://***:***@")
 	clean = mcpQuerySecretRe.ReplaceAllString(clean, "${1}[已脱敏]")
+	clean = mcpHeaderLineSecretRe.ReplaceAllString(clean, "${1}[已脱敏]")
 	clean = mcpSecretTokenRe.ReplaceAllString(clean, "[已脱敏]")
 	clean = mcpKVSecretRe.ReplaceAllString(clean, "${1}[已脱敏]")
 	return strings.TrimSpace(clean)

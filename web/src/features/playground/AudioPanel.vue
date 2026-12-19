@@ -47,6 +47,7 @@ const props = defineProps<{
   recipeId?: string | null;
   deploymentPending?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
+  prefillLanguage?: { id: number; language: string } | null;
 }>();
 
 const emit = defineEmits<{
@@ -66,6 +67,14 @@ const { selection, editorText, speakerGroups, designs, customAllowed, customLabe
 // 默认中性留空，不覆盖在线模型热调设置的默认语速和音频格式
 const speedInput = ref<number | "">("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
+const instructionsInput = ref("");
+const DIALECT_PRESETS = [
+  { label: "四川话", text: "请用四川话自然流畅地朗读" },
+  { label: "粤语", text: "请用粤语自然亲切地朗读" },
+  { label: "东北话", text: "请用东北话风趣幽默地朗读" },
+  { label: "温柔舒缓", text: "请用温柔舒缓的语气轻声朗读" },
+  { label: "情绪饱满", text: "请用开心欢快、富有感染力的语气朗读" }
+] as const;
 const loading = ref(false);
 const elapsedSec = ref(0);
 const errorText = ref("");
@@ -81,6 +90,7 @@ let pendingHydrationPrefill: { id: number; text: string; params?: Record<string,
 const hasOverride = computed(() =>
   Boolean(
     selection.value ||
+    (capabilities.value.instructions === "dialect" && instructionsInput.value.trim()) ||
     (capabilities.value.speed && speedInput.value !== "") ||
     (!capabilities.value.builtin && responseFormat.value)
   )
@@ -106,6 +116,10 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
           ? p.params.response_format.toLowerCase()
           : "";
       responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
+      instructionsInput.value =
+        capabilities.value.instructions === "dialect" && typeof p.params.instructions === "string"
+          ? p.params.instructions
+          : "";
     }
   } finally {
     applyingPrefill = false;
@@ -114,7 +128,7 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
 
 // 用户一旦主动编辑台词、音色或音频参数，立刻放弃尚未消费的异步水合预填，避免后台刷新覆写草稿
 watch(
-  [inputText, selection, editorText, speedInput, responseFormat],
+  [inputText, selection, editorText, instructionsInput, speedInput, responseFormat],
   () => {
     if (!applyingPrefill && pendingHydrationPrefill) {
       pendingHydrationPrefill = null;
@@ -152,6 +166,7 @@ watch(
 
     pendingHydrationPrefill = null;
     select("");
+    instructionsInput.value = "";
     speedInput.value = "";
     responseFormat.value = "";
   },
@@ -251,6 +266,7 @@ function cancelGenerate(): void {
 
 function resetNeutral(): void {
   select("");
+  instructionsInput.value = "";
   speedInput.value = "";
   responseFormat.value = "";
 }
@@ -344,9 +360,14 @@ async function generateAudio(): Promise<void> {
       model,
       input: speech.input
     };
+    const resolvedInstructions =
+      capabilities.value.instructions === "dialect"
+        ? instructionsInput.value.trim()
+        : String((speech as { instructions?: string }).instructions || "").trim();
     if (requestedFormat) body.response_format = requestedFormat;
     if (parsedSpeed !== undefined) body.speed = parsedSpeed;
     if (speech.voice) body.voice = speech.voice;
+    if (resolvedInstructions) body.instructions = resolvedInstructions;
 
     const res = await modelFetch(resolveApiUrl("/v1/audio/speech"), {
       method: "POST",
@@ -399,6 +420,7 @@ async function generateAudio(): Promise<void> {
       outputText: simulated ? meta : `${resultLabel}（${meta}）`,
       params: {
         ...speech.params,
+        ...(resolvedInstructions ? { instructions: resolvedInstructions } : {}),
         ...(parsedSpeed !== undefined ? { speed: parsedSpeed } : {}),
         ...(requestedFormat ? { response_format: requestedFormat } : {}),
         ...(simulated ? { mode: "simulation" } : {})
@@ -461,6 +483,7 @@ onDeactivated(() => {
     :model="model"
     :api-key="apiKey"
     :issuing-key="issuingKey"
+    :prefill-language="prefillLanguage"
     @request-quick-key="emit('request-quick-key')"
     @open-key-editor="emit('open-key-editor')"
     @go-deploy="emit('go-deploy')"
@@ -536,6 +559,32 @@ onDeactivated(() => {
         <p v-else-if="libraryEnabled && libraryState === 'ready' && !compatible.length" class="text-[11px] text-nexus-muted">
           {{ capabilities.clone ? "点「管理音色」上传参考录音，即可选用自己的声音。" : "训练完成的兼容音色会出现在这里。" }}
         </p>
+      </div>
+
+      <div v-if="capabilities.instructions === 'dialect'" class="space-y-1.5">
+        <div class="prompt-title">
+          <label for="playground-audio-instructions" class="font-medium text-nexus-text">方言 / 风格指令（可选，随参考录音一起生效）</label>
+          <div class="flex flex-wrap gap-1">
+            <button
+              v-for="preset in DIALECT_PRESETS"
+              :key="preset.label"
+              type="button"
+              class="rounded-md border border-nexus-border bg-nexus-elevated px-2 py-0.5 text-[10px] text-nexus-muted hover:text-sky-500"
+              @click="instructionsInput = preset.text"
+            >
+              {{ preset.label }}
+            </button>
+          </div>
+        </div>
+        <textarea
+          id="playground-audio-instructions"
+          v-model="instructionsInput"
+          aria-label="方言与风格指令"
+          rows="2"
+          maxlength="512"
+          placeholder="例如：请用四川话自然流畅地朗读，或填写情绪、语调、方言控制指令（透传至 instructions 字段）"
+          class="nexus-input resize-none bg-nexus-bg"
+        />
       </div>
       <VoiceLibraryModal v-if="voiceLibraryOpen" v-model:open="voiceLibraryOpen" @changed="updateVoices" />
 

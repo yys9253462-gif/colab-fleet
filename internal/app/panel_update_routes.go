@@ -36,6 +36,7 @@ func evaluateLinuxPanelUpdateState(
 	now time.Time,
 ) panelUpdatePlatform {
 	p := panelUpdatePlatform{Supported: true, State: "idle"}
+	convergedTag := ""
 	if statusErr == nil {
 		var record struct {
 			State        string `json:"status"`
@@ -51,6 +52,7 @@ func evaluateLinuxPanelUpdateState(
 			p.Message = record.Message
 			if p.State == "running" {
 				if record.BootID != "" && currentBootID != "" && strings.TrimSpace(currentBootID) != strings.TrimSpace(record.BootID) {
+					convergedTag = p.Tag
 					if canonicalPanelVersion(currentVersion) == p.Tag {
 						p.State = "succeeded"
 						p.Message = "主机重启后已运行目标版本。"
@@ -66,6 +68,7 @@ func evaluateLinuxPanelUpdateState(
 						updatedAt = statusModTime.UTC()
 					}
 					if !updatedAt.IsZero() && now.UTC().Sub(updatedAt) > linuxPanelUpdateStaleTimeout {
+						convergedTag = p.Tag
 						if canonicalPanelVersion(currentVersion) == p.Tag && os.IsNotExist(reqErr) {
 							p.State = "succeeded"
 							p.Message = "已运行目标版本，超时的旧更新状态已自动收敛。"
@@ -97,7 +100,7 @@ func evaluateLinuxPanelUpdateState(
 		if !officialPanelTag(tag) {
 			p.Supported = false
 			p.Hint = "更新队列中的版本无效，请检查更新服务日志。"
-		} else if p.State != "running" || p.Tag != tag {
+		} else if (p.State != "running" || p.Tag != tag) && convergedTag != tag {
 			p.State = "queued"
 			p.Tag = tag
 			p.Message = "更新请求已提交，等待系统服务处理。"
@@ -277,6 +280,12 @@ func (a *Application) requestPanelInstall(ctx context.Context, tag string) (Pane
 		return empty, huma.Error503ServiceUnavailable("无法确认 GitHub 正式发行版本，请稍后重试")
 	}
 	out := a.panelUpdateStatus()
+	if !out.InstallSupported {
+		return empty, huma.Error409Conflict(out.InstallHint)
+	}
+	if out.InstallState == "running" || out.InstallState == "queued" {
+		return empty, huma.Error409Conflict("已有更新已提交，请查看安装进度")
+	}
 	if out.Latest == nil || out.Latest.Tag != tag || out.Comparison != "available" {
 		return empty, huma.Error409Conflict("可用版本已变化，请重新查看发行说明")
 	}

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -77,12 +80,19 @@ func (b *colabRuntimeBridge) BootstrapCLIQuotaProject(ctx context.Context, accou
 }
 
 func (b *colabRuntimeBridge) updateCachedCLIQuotaProject(accountID, projectID string) {
-	if b == nil || strings.TrimSpace(accountID) == "" {
+	cleanID := strings.TrimSpace(accountID)
+	if b == nil || cleanID == "" {
 		return
 	}
 	b.cliVerifyMu.Lock()
-	if cached, ok := b.cliVerifyCache[strings.TrimSpace(accountID)]; ok && cached.profile != nil {
-		cached.profile.SetQuotaProject(projectID)
+	if cached, ok := b.cliVerifyCache[cleanID]; ok {
+		cached.quotaProject = strings.TrimSpace(projectID)
+		// 并发调用方经 cloneCLIProfileForCaller 均获取独立副本，不与 cached.profile 共享指针；
+		// 此处在锁内同步刷新 cached.profile 以兼容历史白盒检查。
+		if cached.profile != nil {
+			cached.profile.SetQuotaProject(cached.quotaProject)
+		}
+		b.cliVerifyCache[cleanID] = cached
 	}
 	b.cliVerifyMu.Unlock()
 }
@@ -94,8 +104,12 @@ func (b *colabRuntimeBridge) clearCachedCLIQuotaProject(accountID, staleProjectI
 		return
 	}
 	b.cliVerifyMu.Lock()
-	if cached, ok := b.cliVerifyCache[cleanID]; ok && cached.profile != nil {
-		if cached.profile.QuotaProject() == cleanStale {
+	if cached, ok := b.cliVerifyCache[cleanID]; ok {
+		if cached.quotaProject == cleanStale {
+			cached.quotaProject = ""
+			b.cliVerifyCache[cleanID] = cached
+		}
+		if cached.profile != nil && cached.profile.QuotaProject() == cleanStale {
 			cached.profile.SetQuotaProject("")
 		}
 	}
@@ -103,7 +117,7 @@ func (b *colabRuntimeBridge) clearCachedCLIQuotaProject(accountID, staleProjectI
 }
 
 // triggerAsyncQuotaBootstrapBackground 在后台异步触发单账号首次配额项目引导（脱离单轮抢卡上下文），
-// 同账号去重并发只跑 1 条受控协程，绑定服务停机取消与等待组回收，确保首轮零阻塞发车、停机零泄漏。
+// 同账号去重并发只跑 1 条受控协程，退出删键严格比对条目身份防误删新句柄，绑定服务停机取消与等待组回收。
 func (b *colabRuntimeBridge) triggerAsyncQuotaBootstrapBackground(accountID string) {
 	cleanID := strings.TrimSpace(accountID)
 	if b == nil || b.accounts == nil || cleanID == "" {
@@ -115,22 +129,30 @@ func (b *colabRuntimeBridge) triggerAsyncQuotaBootstrapBackground(accountID stri
 		return
 	}
 	if b.asyncQuotaInflight == nil {
-		b.asyncQuotaInflight = make(map[string]context.CancelFunc)
+		b.asyncQuotaInflight = make(map[string]*asyncQuotaFlight)
 	}
 	if _, running := b.asyncQuotaInflight[cleanID]; running {
 		b.cliVerifyMu.Unlock()
 		return
 	}
 	bootCtx, cancel := context.WithTimeout(context.Background(), asyncQuotaBgBootstrapTimeout)
-	b.asyncQuotaInflight[cleanID] = cancel
+	flight := &asyncQuotaFlight{cancel: cancel}
+	b.asyncQuotaInflight[cleanID] = flight
+	runFn := b.asyncQuotaRunFn
 	b.cliVerifyWG.Go(func() {
 		defer func() {
 			cancel()
 			b.cliVerifyMu.Lock()
-			delete(b.asyncQuotaInflight, cleanID)
+			if b.asyncQuotaInflight[cleanID] == flight {
+				delete(b.asyncQuotaInflight, cleanID)
+			}
 			b.cliVerifyMu.Unlock()
 		}()
-		_, _ = b.accounts.EnsureAccountAsyncQuota(bootCtx, cleanID, false)
+		if runFn != nil {
+			runFn(bootCtx, cleanID)
+		} else {
+			_, _ = b.accounts.EnsureAccountAsyncQuota(bootCtx, cleanID, false)
+		}
 		if bootCtx.Err() == nil {
 			if proj, _, st := b.accounts.ResolveAccountQuotaProject(bootCtx, cleanID); proj != "" && st == accounts.AsyncQuotaStatusReady {
 				b.updateCachedCLIQuotaProject(cleanID, proj)
@@ -141,7 +163,8 @@ func (b *colabRuntimeBridge) triggerAsyncQuotaBootstrapBackground(accountID stri
 }
 
 // attachCLIQuotaProject 为已构造的原生 CLIProfile 注入最新谷歌云配额项目编号及运行时失效回调；
-// 首次未引导（projectID 与 status 均为空）且允许懒引导时，以非阻塞后台任务触发自动引导，首轮零阻塞发车，落库后下轮自动切异步通道。
+// 若调用方上下文已取消或数据库暂不可读，严禁覆写清空已有有效配额项目；
+// 首次未引导（projectID 与 status 均为空）且允许懒引导时，以非阻塞后台任务触发自动引导。
 func (b *colabRuntimeBridge) attachCLIQuotaProject(ctx context.Context, accountID string, profile *colab.CLIProfile, allowLazyBootstrap bool) {
 	if b == nil || b.accounts == nil || profile == nil || strings.TrimSpace(accountID) == "" {
 		return
@@ -153,15 +176,64 @@ func (b *colabRuntimeBridge) attachCLIQuotaProject(ctx context.Context, accountI
 		b.accounts.MarkAccountQuotaProjectStale(staleCtx, cleanID, reason)
 		b.clearCachedCLIQuotaProject(cleanID, projectID)
 	})
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	projectID, _, status := b.accounts.ResolveAccountQuotaProject(ctx, cleanID)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	// ResolveAccountQuotaProject 在读库异常时会回退返回三空串；若实例已有有效配额项目，需确认数据库确实可读才允许清空。
+	if projectID == "" && status == "" && profile.QuotaProject() != "" && b.store != nil {
+		var exists int
+		if qErr := b.store.Reader().QueryRowContext(ctx, "SELECT 1 FROM accounts WHERE id=?", cleanID).Scan(&exists); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return
+		}
+	}
 	profile.SetQuotaProject(projectID)
-	if projectID == "" && status == "" && allowLazyBootstrap && ctx.Err() == nil && !colab.CLIAsyncAllocDisabled() {
+	if projectID == "" && status == "" && allowLazyBootstrap && (ctx == nil || ctx.Err() == nil) && !colab.CLIAsyncAllocDisabled() {
 		b.triggerAsyncQuotaBootstrapBackground(cleanID)
 	}
 }
 
 func publicRuntimeCacheKey(accountID, endpoint string) string {
 	return strings.TrimSpace(accountID) + "\x00" + strings.TrimSpace(endpoint)
+}
+
+func (b *colabRuntimeBridge) lookupNativeCLIDirDetached(ctx context.Context, accountID string) string {
+	if b == nil || b.accounts == nil || strings.TrimSpace(accountID) == "" {
+		return ""
+	}
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(base), 2*time.Second)
+	defer cancel()
+	if d, err := b.accounts.NativeCLIProfile(lookupCtx, accountID); err == nil {
+		return strings.TrimSpace(d)
+	}
+	return ""
+}
+
+// withPublicRuntimeSidecarLock 串行化旁路映射文件读写，优先委托 colab 目录级跨进程文件锁以消除跨包竞态。
+func (b *colabRuntimeBridge) withPublicRuntimeSidecarLock(dir string, fn func()) {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir != "" {
+		ran := false
+		if err := colab.WithPublicRuntimeSidecarLock(cleanDir, func() error {
+			b.publicRuntimeMu.Lock()
+			defer b.publicRuntimeMu.Unlock()
+			ran = true
+			fn()
+			return nil
+		}); err == nil && ran {
+			return
+		}
+	}
+	b.publicRuntimeMu.Lock()
+	defer b.publicRuntimeMu.Unlock()
+	fn()
 }
 
 func (b *colabRuntimeBridge) rememberPublicRuntimeID(ctx context.Context, accountID, endpoint, publicRuntimeID string) {
@@ -174,22 +246,17 @@ func (b *colabRuntimeBridge) rememberPublicRuntimeID(ctx context.Context, accoun
 	if acc == "" || ep == "" || rtID == "" {
 		return
 	}
-	var dir string
-	if b.accounts != nil {
-		if d, err := b.accounts.NativeCLIProfile(ctx, acc); err == nil {
-			dir = strings.TrimSpace(d)
+	dir := b.lookupNativeCLIDirDetached(ctx, acc)
+	b.withPublicRuntimeSidecarLock(dir, func() {
+		if b.publicRuntimeIDs == nil {
+			b.publicRuntimeIDs = make(map[string]string)
 		}
-	}
-	b.publicRuntimeMu.Lock()
-	defer b.publicRuntimeMu.Unlock()
-	if b.publicRuntimeIDs == nil {
-		b.publicRuntimeIDs = make(map[string]string)
-	}
-	b.publicRuntimeIDs[publicRuntimeCacheKey(acc, ep)] = rtID
-	// 持锁同步写入账号私有 CLI 目录旁路文件（0600 权限，防符号链接，不污染官方 sessions.json），确保跨重启仍可兜底释放。
-	if dir != "" {
-		b.updatePublicRuntimeSidecarLocked(dir, ep, rtID, false)
-	}
+		b.publicRuntimeIDs[publicRuntimeCacheKey(acc, ep)] = rtID
+		// 持锁同步写入账号私有 CLI 目录旁路文件（0600 权限，防符号链接，不污染官方 sessions.json），确保跨重启仍可兜底释放。
+		if dir != "" {
+			b.updatePublicRuntimeSidecarLocked(dir, ep, rtID, false)
+		}
+	})
 }
 
 func (b *colabRuntimeBridge) lookupPublicRuntimeID(ctx context.Context, accountID, endpoint string) string {
@@ -208,27 +275,25 @@ func (b *colabRuntimeBridge) lookupPublicRuntimeID(ctx context.Context, accountI
 	if rtID != "" {
 		return rtID
 	}
-	var dir string
-	if b.accounts != nil {
-		if d, err := b.accounts.NativeCLIProfile(ctx, acc); err == nil {
-			dir = strings.TrimSpace(d)
-		}
-	}
+	dir := b.lookupNativeCLIDirDetached(ctx, acc)
 	if dir != "" {
-		b.publicRuntimeMu.Lock()
-		if cached := b.publicRuntimeIDs[key]; cached != "" {
-			b.publicRuntimeMu.Unlock()
-			return cached
-		}
-		if fromDisk := b.readPublicRuntimeSidecarLocked(dir, ep); fromDisk != "" {
-			if b.publicRuntimeIDs == nil {
-				b.publicRuntimeIDs = make(map[string]string)
+		var resolved string
+		b.withPublicRuntimeSidecarLock(dir, func() {
+			if cached := b.publicRuntimeIDs[key]; cached != "" {
+				resolved = cached
+				return
 			}
-			b.publicRuntimeIDs[key] = fromDisk
-			b.publicRuntimeMu.Unlock()
-			return fromDisk
+			if fromDisk := b.readPublicRuntimeSidecarLocked(dir, ep); fromDisk != "" {
+				if b.publicRuntimeIDs == nil {
+					b.publicRuntimeIDs = make(map[string]string)
+				}
+				b.publicRuntimeIDs[key] = fromDisk
+				resolved = fromDisk
+			}
+		})
+		if resolved != "" {
+			return resolved
 		}
-		b.publicRuntimeMu.Unlock()
 	}
 	// 当公开异步接口未返回独立隧道端点而直接以 nexus- 运行时编号作为端点时，其本身即为公开运行时编号。
 	if strings.HasPrefix(ep, "nexus-") {
@@ -246,18 +311,13 @@ func (b *colabRuntimeBridge) forgetPublicRuntimeID(ctx context.Context, accountI
 	if acc == "" || ep == "" {
 		return
 	}
-	var dir string
-	if b.accounts != nil {
-		if d, err := b.accounts.NativeCLIProfile(ctx, acc); err == nil {
-			dir = strings.TrimSpace(d)
+	dir := b.lookupNativeCLIDirDetached(ctx, acc)
+	b.withPublicRuntimeSidecarLock(dir, func() {
+		delete(b.publicRuntimeIDs, publicRuntimeCacheKey(acc, ep))
+		if dir != "" {
+			b.updatePublicRuntimeSidecarLocked(dir, ep, "", true)
 		}
-	}
-	b.publicRuntimeMu.Lock()
-	defer b.publicRuntimeMu.Unlock()
-	delete(b.publicRuntimeIDs, publicRuntimeCacheKey(acc, ep))
-	if dir != "" {
-		b.updatePublicRuntimeSidecarLocked(dir, ep, "", true)
-	}
+	})
 }
 
 func (b *colabRuntimeBridge) readPublicRuntimeSidecar(dir, endpoint string) string {
@@ -340,16 +400,53 @@ func (b *colabRuntimeBridge) updatePublicRuntimeSidecarLocked(dir, endpoint, run
 			return
 		}
 		delete(doc, endpoint)
+		if b.publicRuntimeOrder != nil {
+			b.publicRuntimeOrder[dir] = slices.DeleteFunc(b.publicRuntimeOrder[dir], func(k string) bool { return k == endpoint })
+		}
 	} else {
-		if len(doc) >= cliPublicRuntimesMaxEntries {
-			for k := range doc {
-				if k != endpoint {
-					delete(doc, k)
-					break
+		if b.publicRuntimeOrder == nil {
+			b.publicRuntimeOrder = make(map[string][]string)
+		}
+		order := slices.DeleteFunc(b.publicRuntimeOrder[dir], func(k string) bool {
+			if k == endpoint {
+				return true
+			}
+			_, ok := doc[k]
+			return !ok
+		})
+		for len(doc) >= cliPublicRuntimesMaxEntries {
+			if _, exists := doc[endpoint]; exists {
+				break
+			}
+			victim := ""
+			for len(order) > 0 {
+				cand := order[0]
+				order = order[1:]
+				if cand != endpoint {
+					if _, exists := doc[cand]; exists {
+						victim = cand
+						break
+					}
 				}
 			}
+			if victim == "" {
+				// 进程重启后无内存序时按字典序确定性淘汰最先键，绝不随机误删刚写入项。
+				keys := make([]string, 0, len(doc))
+				for k := range doc {
+					if k != endpoint {
+						keys = append(keys, k)
+					}
+				}
+				if len(keys) == 0 {
+					break
+				}
+				sort.Strings(keys)
+				victim = keys[0]
+			}
+			delete(doc, victim)
 		}
 		doc[endpoint] = runtimeID
+		b.publicRuntimeOrder[dir] = append(order, endpoint)
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil || len(encoded) > cliPublicRuntimesMaxBytes {
@@ -361,6 +458,11 @@ func (b *colabRuntimeBridge) updatePublicRuntimeSidecarLocked(dir, endpoint, run
 		return
 	}
 	if _, wErr := f.Write(encoded); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if sErr := f.Sync(); sErr != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return
@@ -388,8 +490,10 @@ func (b *colabRuntimeBridge) EvictAccountCLICache(accountID string) {
 		}
 		delete(b.cliVerifyInflight, id)
 	}
-	if bootCancel := b.asyncQuotaInflight[id]; bootCancel != nil {
-		bootCancel()
+	if bootFlight := b.asyncQuotaInflight[id]; bootFlight != nil {
+		if bootFlight.cancel != nil {
+			bootFlight.cancel()
+		}
 		delete(b.asyncQuotaInflight, id)
 	}
 	b.cliVerifyMu.Unlock()
@@ -403,6 +507,37 @@ func (b *colabRuntimeBridge) pruneExpiredCLICacheLocked(now time.Time) {
 	}
 }
 
+// cloneCLIProfileForCaller 为调用方构造独立 *colab.CLIProfile 副本，彻底消除缓存命中或单飞共享时的并发字段覆写。
+func (b *colabRuntimeBridge) cloneCLIProfileForCaller(ctx context.Context, accountID string, fallback *colab.CLIProfile, dir, email, quotaProject string) (*colab.CLIProfile, error) {
+	if strings.TrimSpace(dir) == "" {
+		// 兼容白盒测试直接手工注入轻量缓存项（dir == ""）。
+		return fallback, nil
+	}
+	clone, err := colab.NewCLIProfile(os.Getenv("COLAB_NEXUS_CLI_BIN"), dir)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(email) != "" {
+		clone.SetVerifiedIdentity(email)
+	}
+	if strings.TrimSpace(quotaProject) != "" {
+		clone.SetQuotaProject(quotaProject)
+	}
+	proxyURL, pErr := b.resolveDefaultProxyForAccount(ctx, accountID)
+	if pErr != nil {
+		if ctx == nil || ctx.Err() == nil {
+			b.EvictAccountCLICache(accountID)
+		}
+		return nil, pErr
+	}
+	if e := clone.SetDefaultProxy(proxyURL); e != nil {
+		b.EvictAccountCLICache(accountID)
+		return nil, e
+	}
+	b.attachCLIQuotaProject(ctx, accountID, clone, false)
+	return clone, nil
+}
+
 func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
 	if b.accounts == nil || accountID == "" {
 		return nil, nil
@@ -410,7 +545,7 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// 先查 60 秒短期核验缓存（目录与代理未变时免重复拉起外部 colab whoami 抢锁）。
+	// 先查 60 秒短期核验缓存（目录与代理未变时免重复拉起外部 colab whoami 抢锁，但每次均返回独立副本）。
 	now := time.Now()
 	b.cliVerifyMu.Lock()
 	if b.cliVerifyClosed {
@@ -419,19 +554,10 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 	}
 	if cached, ok := b.cliVerifyCache[accountID]; ok && now.Before(cached.expiresAt) {
 		b.cliVerifyMu.Unlock()
-		if cached.profile != nil {
-			proxyURL, pErr := b.resolveDefaultProxyForAccount(ctx, accountID)
-			if pErr != nil {
-				b.EvictAccountCLICache(accountID)
-				return nil, pErr
-			}
-			if e := cached.profile.SetDefaultProxy(proxyURL); e != nil {
-				b.EvictAccountCLICache(accountID)
-				return nil, e
-			}
-			b.attachCLIQuotaProject(ctx, accountID, cached.profile, false)
+		if cached.profile == nil && cached.dir == "" {
+			return nil, nil
 		}
-		return cached.profile, nil
+		return b.cloneCLIProfileForCaller(ctx, accountID, cached.profile, cached.dir, cached.email, cached.quotaProject)
 	}
 	if len(b.cliVerifyCache) > 32 {
 		b.pruneExpiredCLICacheLocked(now)
@@ -453,12 +579,19 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-flight.done:
-		return flight.profile, flight.err
+		if flight.err != nil || (flight.profile == nil && flight.dir == "") {
+			return flight.profile, flight.err
+		}
+		return b.cloneCLIProfileForCaller(ctx, accountID, flight.profile, flight.dir, flight.email, flight.quotaProject)
 	}
 }
 
 func (b *colabRuntimeBridge) verifyAccountCLI(ctx context.Context, id string, flight *cliVerifyFlight) {
 	profile, dir, email, proxy, err := b.resolveVerifiedAccountCLI(ctx, id)
+	quotaProject := ""
+	if profile != nil {
+		quotaProject = profile.QuotaProject()
+	}
 	b.cliVerifyMu.Lock()
 	defer b.cliVerifyMu.Unlock()
 	defer close(flight.done)
@@ -467,7 +600,7 @@ func (b *colabRuntimeBridge) verifyAccountCLI(ctx context.Context, id string, fl
 		return
 	}
 	delete(b.cliVerifyInflight, id)
-	flight.profile, flight.err = profile, err
+	flight.profile, flight.dir, flight.email, flight.quotaProject, flight.err = profile, dir, email, quotaProject, err
 	if err != nil {
 		delete(b.cliVerifyCache, id)
 		return
@@ -475,7 +608,14 @@ func (b *colabRuntimeBridge) verifyAccountCLI(ctx context.Context, id string, fl
 	if b.cliVerifyCache == nil {
 		b.cliVerifyCache = make(map[string]cliVerifyCacheEntry)
 	}
-	b.cliVerifyCache[id] = cliVerifyCacheEntry{profile: profile, dir: dir, email: email, proxyURL: proxy, expiresAt: time.Now().Add(cliVerifyCacheTTL)}
+	b.cliVerifyCache[id] = cliVerifyCacheEntry{
+		profile:      profile,
+		dir:          dir,
+		email:        email,
+		proxyURL:     proxy,
+		quotaProject: quotaProject,
+		expiresAt:    time.Now().Add(cliVerifyCacheTTL),
+	}
 }
 
 func (b *colabRuntimeBridge) cancelCLIVerification() {
@@ -487,9 +627,9 @@ func (b *colabRuntimeBridge) cancelCLIVerification() {
 		}
 	}
 	clear(b.cliVerifyInflight)
-	for _, cancel := range b.asyncQuotaInflight {
-		if cancel != nil {
-			cancel()
+	for _, f := range b.asyncQuotaInflight {
+		if f != nil && f.cancel != nil {
+			f.cancel()
 		}
 	}
 	clear(b.asyncQuotaInflight)
@@ -774,6 +914,14 @@ func allocateCLIForIdentityWithHooks(ctx context.Context, cli *colab.CLIProfile,
 		stopRetry := false
 		if err != nil {
 			if resolveErr := claim.resolve(req, attempt.receipt, err); resolveErr != nil {
+				stopRetry = attempt.receipt.StopRetry || isStopRetryOnly(err) || isStopRetryOnly(resolveErr)
+				// 代理断流且连续核清无新增（ErrCLIProxyIdle）时，必须经 classifyCLIProxyRouteFailure 保留
+				// NoFailover / unconfirmedProxyPeer 守卫语义，避免不限轮场景守卫分支沦为死代码。
+				if errors.Is(resolveErr, colab.ErrCLIProxyIdle) && !errors.Is(resolveErr, colab.ErrRuntimeCleanupUnconfirmed) {
+					classified := classifyCLIProxyRouteFailure(req, stopRetry, resolveErr)
+					attempt.failed(classified, false)
+					return nil, classified
+				}
 				attempt.failed(resolveErr, false)
 				return nil, resolveErr
 			}

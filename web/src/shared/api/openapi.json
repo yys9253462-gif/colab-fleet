@@ -1168,6 +1168,12 @@
           "default_proxy_masked": {
             "type": "string"
           },
+          "has_hf_token": {
+            "type": "boolean"
+          },
+          "hf_token_masked": {
+            "type": "string"
+          },
           "keep_alive_default_interval_seconds": {
             "format": "int64",
             "type": "integer"
@@ -1675,10 +1681,11 @@
         "additionalProperties": false,
         "properties": {
           "node_ids": {
-            "description": "本次选中的节点编号",
+            "description": "本次选中的节点编号（单批最多 500 个）",
             "items": {
               "type": "string"
             },
+            "maxItems": 500,
             "type": [
               "array",
               "null"
@@ -2955,6 +2962,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 2000,
             "minItems": 1,
             "type": [
               "array",
@@ -3408,6 +3416,8 @@
           },
           "name": {
             "description": "新备注名称",
+            "maxLength": 80,
+            "minLength": 1,
             "type": "string"
           },
           "rate_limit_rpm": {
@@ -3703,6 +3713,11 @@
             "description": "平均端到端延迟毫秒",
             "format": "double",
             "type": "number"
+          },
+          "dropped_request_logs": {
+            "description": "异步队列满或写库异常累计丢弃的计量日志条数",
+            "format": "int64",
+            "type": "integer"
           },
           "error_requests": {
             "description": "失败请求次数",
@@ -6541,7 +6556,7 @@
             "type": "integer"
           },
           "cli_backoff_mode": {
-            "description": "退避模式",
+            "description": "退避模式兼容字段（规范化为 fast 或 official）",
             "type": "string"
           },
           "concurrency_seq": {
@@ -7848,6 +7863,9 @@
             "format": "double",
             "type": "number"
           },
+          "instructions": {
+            "type": "string"
+          },
           "max_tokens": {
             "format": "int64",
             "type": "integer"
@@ -8380,7 +8398,7 @@
             "type": "string"
           },
           "cli_backoff_mode": {
-            "description": "退避模式：fast 或 official",
+            "description": "退避模式兼容字段（仅支持 fast 或 official，其他值统一规范为 fast）",
             "type": "string"
           },
           "execute_sync": {
@@ -8605,13 +8623,10 @@
         "properties": {
           "purpose": {
             "default": "racer_sse",
-            "description": "流票据用途（racer_sse 或 workbench_ws）",
+            "description": "流票据用途（racer_sse 或 workbench_ws，省略时默认 racer_sse）",
             "type": "string"
           }
         },
-        "required": [
-          "purpose"
-        ],
         "type": "object"
       },
       "StreamTicketOutputBody": {
@@ -8986,6 +9001,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "default_proxy_decrypt_failed": {
+            "description": "默认出口代理密文是否因主密钥变更或损坏而无法解密",
+            "type": "boolean"
+          },
           "default_proxy_masked": {
             "description": "脱敏后的全局默认出口代理",
             "type": "string"
@@ -9000,6 +9019,10 @@
           },
           "has_hf_token": {
             "description": "是否已在系统设置中配置 HuggingFace 门禁令牌",
+            "type": "boolean"
+          },
+          "hf_token_decrypt_failed": {
+            "description": "HuggingFace 门禁令牌密文是否因主密钥变更或损坏而无法解密",
             "type": "boolean"
           },
           "hf_token_masked": {
@@ -9362,7 +9385,7 @@
             "type": "string"
           },
           "status": {
-            "description": "更新节点状态（仅允许 SSH 节点在 running/warm/stopped 间切换）",
+            "description": "更新节点状态（仅允许在线自有安全外壳节点在 running 与 warm 之间切换，停机请改用 /stop 接口）",
             "type": "string"
           },
           "vram_total_gb": {
@@ -16200,7 +16223,7 @@
             "description": "Error"
           }
         },
-        "summary": "获取 54 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+        "summary": "获取 71 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
         "tags": [
           "配方广场"
         ]
@@ -16365,7 +16388,7 @@
             "description": "Error"
           }
         },
-        "summary": "查询当前模式模型部署列表与库内全量状态统计（支持分页与状态筛选，零明文密钥）",
+        "summary": "查询当前模式模型部署列表与库内全量状态统计（支持分页与状态筛选，活跃部署按保险库安全解密展示专属密钥）",
         "tags": [
           "模型部署"
         ]

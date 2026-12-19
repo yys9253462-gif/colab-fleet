@@ -495,6 +495,12 @@ func acquireCLIOperationLease(ctx context.Context, dir string) (*os.File, error)
 	}
 }
 
+var (
+	// 包内目录替换与清理钩子，默认指向真实文件系统实现，供跨平台单元测试确定性覆写验证回滚容错。
+	clearCLIProfileTreeExceptLocksFn = clearCLIProfileTreeExceptLocks
+	copyCLIProfileTreeFn             = copyCLIProfileTree
+)
+
 // FinalizeRegisteredCLIRefresh 在已注册原生 CLI 环境终端登录完成后执行邮箱核验、
 // 凭据目录安全替换（带操作锁与失败回滚）、账号状态与同步版本号恢复以及 account.reauthorize 审计落盘。
 func FinalizeRegisteredCLIRefresh(ctx context.Context, store *db.Store, dir, stagingDir, envID, identityEmail string) (string, error) {
@@ -527,27 +533,48 @@ func finalizeRegisteredCLIRefreshAt(ctx context.Context, store *db.Store, dir, s
 	}
 	defer func() { _ = opLease.Close() }()
 
-	// 备份原凭据目录（跳过锁文件），若后续目录替换或数据库事务失败立即完整回滚。
+	// 备份原凭据目录（跳过锁文件），若后续目录替换或数据库事务失败立即完整回滚；
+	// 回滚本身失败时保留 backupDir 不删除并在日志与错误中给出路径，避免静默销毁原凭据。
 	backupDir, err := os.MkdirTemp(filepath.Dir(dir), "."+filepath.Base(dir)+".refresh-bak-*")
 	if err != nil {
 		return "", err
 	}
 	_ = os.Chmod(backupDir, 0o700)
-	defer func() { _ = os.RemoveAll(backupDir) }()
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			_ = os.RemoveAll(backupDir)
+		}
+	}()
 
-	if err := copyCLIProfileTree(dir, backupDir); err != nil {
+	if err := copyCLIProfileTreeFn(dir, backupDir); err != nil {
 		return "", fmt.Errorf("备份原 CLI 凭据目录失败: %w", err)
 	}
-	restoreBackup := func() {
-		_ = clearCLIProfileTreeExceptLocks(dir)
-		_ = copyCLIProfileTree(backupDir, dir)
+	restoreBackup := func() error {
+		clearErr := clearCLIProfileTreeExceptLocksFn(dir)
+		copyErr := copyCLIProfileTreeFn(backupDir, dir)
+		if clearErr != nil || copyErr != nil {
+			keepBackup = true
+			rbErr := errors.Join(clearErr, copyErr)
+			slog.Error("终端原地刷新回滚原 CLI 凭据目录失败，已保留备份目录供人工恢复",
+				"environment_id", cleanEnv,
+				"backup_dir", backupDir,
+				"error", colab.RedactSecrets(rbErr.Error()),
+			)
+			return rbErr
+		}
+		return nil
 	}
-	if err := clearCLIProfileTreeExceptLocks(dir); err != nil {
-		restoreBackup()
+	if err := clearCLIProfileTreeExceptLocksFn(dir); err != nil {
+		if rbErr := restoreBackup(); rbErr != nil {
+			return "", fmt.Errorf("清理旧 CLI 凭据文件失败（且回滚失败，原备份已保留于 %s：%v）: %w", backupDir, colab.RedactSecrets(rbErr.Error()), err)
+		}
 		return "", fmt.Errorf("清理旧 CLI 凭据文件失败: %w", err)
 	}
-	if err := copyCLIProfileTree(stagingDir, dir); err != nil {
-		restoreBackup()
+	if err := copyCLIProfileTreeFn(stagingDir, dir); err != nil {
+		if rbErr := restoreBackup(); rbErr != nil {
+			return "", fmt.Errorf("写入新 CLI 凭据文件失败（且回滚失败，原备份已保留于 %s：%v）: %w", backupDir, colab.RedactSecrets(rbErr.Error()), err)
+		}
 		return "", fmt.Errorf("写入新 CLI 凭据文件失败，已自动回滚原凭据: %w", err)
 	}
 
@@ -561,18 +588,18 @@ func finalizeRegisteredCLIRefreshAt(ctx context.Context, store *db.Store, dir, s
 		}
 		defer tx.Rollback()
 
-		var accID, alias, email string
+		var accID, alias, email, curRights string
 		var cliManaged, publicBinding bool
 		lockClause := ""
 		if store.Dialect == db.DialectPostgres {
 			lockClause = " FOR UPDATE"
 		}
 		scanErr := tx.QueryRowContext(ctx, `
-			SELECT accounts.id, accounts.alias, accounts.email, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+			SELECT accounts.id, accounts.alias, accounts.email, accounts.colab_entitlements, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
 			FROM accounts
 			JOIN cli_account_environments e ON e.account_id = accounts.id AND e.id = accounts.cli_profile_dir
 			WHERE e.id = ? AND e.result_status = 'registered'`+lockClause, cleanEnv,
-		).Scan(&accID, &alias, &email, &cliManaged, &publicBinding)
+		).Scan(&accID, &alias, &email, &curRights, &cliManaged, &publicBinding)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return fmt.Errorf("%w：目标原生 CLI 账号已不存在或环境状态已变更", ErrNotFound)
 		}
@@ -585,15 +612,16 @@ func finalizeRegisteredCLIRefreshAt(ctx context.Context, store *db.Store, dir, s
 		if !strings.EqualFold(strings.TrimSpace(email), cleanIdentity) {
 			return fmt.Errorf("%w：终端刷新登录的谷歌账号邮箱（%s）与原账号登记邮箱不一致，已保留原凭据目录不受影响", ErrConflict, MaskEmail(cleanIdentity))
 		}
+		retainedRights := preserveAsyncQuotaOnReauthorize(curRights)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE accounts
-			SET colab_entitlements = '{}',
+			SET colab_entitlements = ?,
 			    sync_revision = sync_revision + 1,
 			    sync_applied_revision = sync_revision + 1,
 			    last_error = NULL,
 			    status = CASE WHEN status = 'expired' THEN 'active' ELSE status END,
 			    updated_at = ?
-			WHERE id = ?`, nowISO, accID,
+			WHERE id = ?`, retainedRights, nowISO, accID,
 		); err != nil {
 			return err
 		}
@@ -613,7 +641,9 @@ func finalizeRegisteredCLIRefreshAt(ctx context.Context, store *db.Store, dir, s
 		return nil
 	})
 	if txErr != nil {
-		restoreBackup()
+		if rbErr := restoreBackup(); rbErr != nil {
+			return "", fmt.Errorf("终端刷新提交失败且回滚原凭据失败，原备份已保留于 %s（回滚原因：%v）: %w", backupDir, colab.RedactSecrets(rbErr.Error()), txErr)
+		}
 		return "", txErr
 	}
 	return accAlias, nil
@@ -1149,14 +1179,14 @@ func (s *Service) completeCLIReauthorization(ctx context.Context, id string, rev
 			return fmt.Errorf("%w：登录环境已更新或过期，请重新创建", ErrConflict)
 		}
 
-		var accAlias, accEmail, oldProfile string
+		var accAlias, accEmail, oldProfile, curRights string
 		var cliManaged, publicBinding bool
 		scanErr := tx.QueryRowContext(
 			ctx,
-			`SELECT alias, email, COALESCE(cli_profile_dir,''), `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+			`SELECT alias, email, COALESCE(cli_profile_dir,''), colab_entitlements, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
 			 FROM accounts WHERE id=?`+s.accountWriteLock(),
 			targetAccountID,
-		).Scan(&accAlias, &accEmail, &oldProfile, &cliManaged, &publicBinding)
+		).Scan(&accAlias, &accEmail, &oldProfile, &curRights, &cliManaged, &publicBinding)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			if _, e := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status='pending'`, id); e != nil {
 				return e
@@ -1193,23 +1223,26 @@ func (s *Service) completeCLIReauthorization(ctx context.Context, id string, rev
 
 		var oldBalanceSynced int
 		if oldProfile != "" {
-			_ = tx.QueryRowContext(ctx, `SELECT COALESCE(balance_synced, 0) FROM cli_account_environments WHERE id=? AND account_id=? AND result_status='registered'`, oldProfile, targetAccountID).Scan(&oldBalanceSynced)
+			if bErr := tx.QueryRowContext(ctx, `SELECT COALESCE(balance_synced, 0) FROM cli_account_environments WHERE id=? AND account_id=? AND result_status='registered'`, oldProfile, targetAccountID).Scan(&oldBalanceSynced); bErr != nil && !errors.Is(bErr, sql.ErrNoRows) {
+				return bErr
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='registered', account_id=?, balance_synced=? WHERE id=?`, targetAccountID, oldBalanceSynced, id); err != nil {
 			return err
 		}
+		retainedRights := preserveAsyncQuotaOnReauthorize(curRights)
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE accounts
 			 SET cli_profile_dir=?,
-			     colab_entitlements='{}',
+			     colab_entitlements=?,
 			     sync_revision=sync_revision+1,
 			     sync_applied_revision=sync_revision+1,
 			     last_error=NULL,
 			     status=CASE WHEN status='expired' THEN 'active' ELSE status END,
 			     updated_at=?
 			 WHERE id=?`,
-			id, nowISO, targetAccountID,
+			id, retainedRights, nowISO, targetAccountID,
 		); err != nil {
 			return err
 		}

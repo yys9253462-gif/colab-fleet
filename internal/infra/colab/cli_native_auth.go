@@ -475,7 +475,7 @@ func (p *CLIProfile) buildNativeHTTPClient(dial DialContextFunc, timeout time.Du
 	if err != nil {
 		return nil, nil, err
 	}
-	cacheKey := fmt.Sprintf("direct=%t|proxy=%s|test=%t", p.directOnly, proxyURL, nativeDisablePinnedDialForTest)
+	cacheKey := fmt.Sprintf("direct=%t|proxy=%s|test=%t", p.directOnly, tunnelProxyDigest(proxyURL), nativeDisablePinnedDialForTest)
 	var tr *http.Transport
 	if cached, ok := sharedNativeTransports.Load(cacheKey); ok {
 		tr = cached.(*http.Transport)
@@ -611,7 +611,7 @@ func writeCLICredsAtomic(credPath string, isLegacyJSON bool, creds *cliOAuthCred
 		return nil, err
 	}
 	lockPath := credPath + ".lock"
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lf, err := openCLILockFile(lockPath)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +636,10 @@ func writeCLICredsAtomic(credPath string, isLegacyJSON bool, creds *cliOAuthCred
 	if isLegacyJSON {
 		payload = append(jsonBytes, '\n')
 	} else {
-		existing, _ := os.ReadFile(credPath)
+		existing, readErr := os.ReadFile(credPath)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("读取官方命令行钥匙串原文件失败: %w", readErr)
+		}
 		payload, err = updateKeyringINIBytes(existing, jsonBytes)
 		if err != nil {
 			return nil, err
@@ -676,7 +679,7 @@ func atomicWritePrivateFile(target string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := renameCLIFileAtomic(tmpName, target); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

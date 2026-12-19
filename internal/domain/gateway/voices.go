@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,10 +22,13 @@ import (
 )
 
 const (
-	voiceMinSeconds = 3.0
-	voiceMaxSeconds = 30.0
-	voiceMaxBytes   = 3 << 20 // 30 秒 48kHz 单声道 16 位约 2.8 MB
-	voiceMaxRefText = 600
+	voiceMinSeconds       = 3.0
+	voiceMaxSeconds       = 30.0
+	voiceMaxBytes         = 3 << 20 // 30 秒 48kHz 单声道 16 位约 2.8 MB
+	voiceMaxAudioB64Bytes = 4_300_000
+	voiceMaxRefText       = 600
+	voiceMaxNoteRunes     = 120
+	voiceCacheMaxEntries  = 32
 )
 
 var (
@@ -65,44 +69,76 @@ type wavInfo struct {
 	duration   float64
 }
 
-// parseWAV 校验 RIFF/WAVE、PCM 16 位编码并计算时长。
+// parseWAV 严格校验 RIFF/WAVE 容器头、PCM 16 位编码、字节率/块对齐与采样帧对齐并计算时长。
 func parseWAV(b []byte) (wavInfo, error) {
 	if len(b) < 44 || string(b[0:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
 		return wavInfo{}, errors.New("录音必须是 WAV 文件")
 	}
+	totalLen := uint64(len(b))
+	riffSize := uint64(binary.LittleEndian.Uint32(b[4:8]))
+	if riffSize < 36 || riffSize == math.MaxUint32 || riffSize > totalLen-8 {
+		return wavInfo{}, errors.New("WAV 文件头长度无效或已损坏")
+	}
+	end := riffSize + 8
+	if totalLen > end && (totalLen-end > 1 || b[end] != 0) {
+		return wavInfo{}, errors.New("WAV 文件包含未声明的尾随数据")
+	}
+
 	var info wavInfo
-	var bits, format int
-	dataLen := -1
-	for off := 12; off+8 <= len(b); {
+	var bits, format, blockAlign uint16
+	var byteRate uint32
+	var gotFmt, gotData bool
+	var dataLen uint64
+	for off := uint64(12); off < end; {
+		if end-off < 8 {
+			return wavInfo{}, errors.New("WAV 文件已损坏")
+		}
 		id := string(b[off : off+4])
-		size := int(binary.LittleEndian.Uint32(b[off+4 : off+8]))
+		size := uint64(binary.LittleEndian.Uint32(b[off+4 : off+8]))
 		body := off + 8
-		if size < 0 || body+size > len(b) {
-			if id == "data" {
-				size = len(b) - body // 部分录音工具不回填 data 长度
-			} else {
-				return wavInfo{}, errors.New("WAV 文件已损坏")
-			}
+		if size > end-body {
+			return wavInfo{}, errors.New("WAV 文件已损坏")
 		}
 		switch id {
 		case "fmt ":
+			if gotFmt {
+				return wavInfo{}, errors.New("WAV 包含重复的格式块")
+			}
 			if size < 16 {
 				return wavInfo{}, errors.New("WAV 格式块无效")
 			}
-			format = int(binary.LittleEndian.Uint16(b[body:]))
-			info.channels = int(binary.LittleEndian.Uint16(b[body+2:]))
-			info.sampleRate = int(binary.LittleEndian.Uint32(b[body+4:]))
-			bits = int(binary.LittleEndian.Uint16(b[body+14:]))
+			format = binary.LittleEndian.Uint16(b[body : body+2])
+			info.channels = int(binary.LittleEndian.Uint16(b[body+2 : body+4]))
+			info.sampleRate = int(binary.LittleEndian.Uint32(b[body+4 : body+8]))
+			byteRate = binary.LittleEndian.Uint32(b[body+8 : body+12])
+			blockAlign = binary.LittleEndian.Uint16(b[body+12 : body+14])
+			bits = binary.LittleEndian.Uint16(b[body+14 : body+16])
+			gotFmt = true
 		case "data":
+			if gotData {
+				return wavInfo{}, errors.New("WAV 包含重复的数据块")
+			}
 			dataLen = size
+			gotData = true
 		}
-		off = body + size + size%2
+		off = body + size
+		if size%2 != 0 && off < end {
+			off++
+		}
 	}
-	if format != 1 || bits != 16 {
+	if !gotFmt || format != 1 || bits != 16 {
 		return wavInfo{}, errors.New("仅支持 16 位 PCM WAV（网页上传会自动转换）")
 	}
-	if info.channels < 1 || info.channels > 2 || info.sampleRate < 16000 || info.sampleRate > 48000 || dataLen <= 0 {
+	if info.channels < 1 || info.channels > 2 || info.sampleRate < 16000 || info.sampleRate > 48000 || !gotData || dataLen == 0 {
 		return wavInfo{}, errors.New("WAV 需为单声道或双声道、采样率 16k～48kHz")
+	}
+	expectedAlign := uint16(info.channels * 2)
+	expectedByteRate := uint32(info.sampleRate * int(expectedAlign))
+	if blockAlign != expectedAlign || byteRate != expectedByteRate {
+		return wavInfo{}, errors.New("WAV 格式块对齐参数或字节率不合法")
+	}
+	if dataLen%uint64(expectedAlign) != 0 {
+		return wavInfo{}, errors.New("WAV 音频数据未按采样帧对齐")
 	}
 	info.duration = float64(dataLen) / float64(info.sampleRate*info.channels*2)
 	return info, nil
@@ -143,7 +179,11 @@ func (s *Service) CreateVoice(ctx context.Context, in VoiceCreateInput) (VoicePr
 	if err != nil {
 		return VoiceProfile{}, fmt.Errorf("%w: %s", ErrInvalidRequest, err.Error())
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.AudioB64))
+	b64 := strings.TrimSpace(in.AudioB64)
+	if b64 == "" || len(b64) > voiceMaxAudioB64Bytes {
+		return VoiceProfile{}, fmt.Errorf("%w: 录音数据为空或超出上限", ErrInvalidRequest)
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		return VoiceProfile{}, fmt.Errorf("%w: 录音数据不是有效的 base64", ErrInvalidRequest)
 	}
@@ -161,9 +201,13 @@ func (s *Service) CreateVoice(ctx context.Context, in VoiceCreateInput) (VoicePr
 	if len([]rune(refText)) > voiceMaxRefText {
 		return VoiceProfile{}, fmt.Errorf("%w: 录音文字过长", ErrInvalidRequest)
 	}
+	note := strings.TrimSpace(in.Note)
+	if len([]rune(note)) > voiceMaxNoteRunes {
+		return VoiceProfile{}, fmt.Errorf("%w: 音色备注长度不能超过 %d 字符", ErrInvalidRequest, voiceMaxNoteRunes)
+	}
 	now := core.UTCNowISO()
 	v := VoiceProfile{ID: NewVoiceID(), Name: name, Kind: "clone", RefText: refText,
-		SampleRate: info.sampleRate, DurationSec: float64(int(info.duration*10+0.5)) / 10, SizeBytes: len(raw), Note: strings.TrimSpace(in.Note),
+		SampleRate: info.sampleRate, DurationSec: float64(int(info.duration*10+0.5)) / 10, SizeBytes: len(raw), Note: note,
 		CreatedAt: now, UpdatedAt: now}
 	err = db.RunWithRetry(ctx, 3, func() error {
 		_, e := s.store.SQL.ExecContext(ctx, `INSERT INTO voice_profiles (id, name, name_key, kind, ref_text, ref_audio, sample_rate, duration_sec, size_bytes, note, created_at, updated_at)
@@ -267,6 +311,13 @@ func (s *Service) RegisterTrainedVoice(ctx context.Context, id, rawName, note, t
 	if !voiceIDRe.MatchString(id) {
 		return VoiceProfile{}, fmt.Errorf("%w: 音色编号无效", ErrInvalidRequest)
 	}
+	cleanNote := strings.TrimSpace(note)
+	if len([]rune(cleanNote)) > voiceMaxNoteRunes {
+		return VoiceProfile{}, fmt.Errorf("%w: 音色备注长度不能超过 %d 字符", ErrInvalidRequest, voiceMaxNoteRunes)
+	}
+	if len(sample) > voiceMaxBytes {
+		return VoiceProfile{}, fmt.Errorf("%w: 试听录音过大（上限 3 MB）", ErrInvalidRequest)
+	}
 	var rate int
 	var dur float64
 	if info, perr := parseWAV(sample); perr == nil {
@@ -275,10 +326,10 @@ func (s *Service) RegisterTrainedVoice(ctx context.Context, id, rawName, note, t
 		sample = nil
 	}
 	now := core.UTCNowISO()
-	v := VoiceProfile{ID: id, Name: name, Kind: "lora", TrainModel: trainModel, SampleRate: rate, DurationSec: dur, SizeBytes: len(sample), Note: note, CreatedAt: now, UpdatedAt: now}
+	v := VoiceProfile{ID: id, Name: name, Kind: "lora", TrainModel: trainModel, SampleRate: rate, DurationSec: dur, SizeBytes: len(sample), Note: cleanNote, CreatedAt: now, UpdatedAt: now}
 	err = db.RunWithRetry(ctx, 3, func() error {
 		_, e := s.store.SQL.ExecContext(ctx, `INSERT INTO voice_profiles (id, name, name_key, kind, train_model, ref_text, ref_audio, sample_rate, duration_sec, size_bytes, note, created_at, updated_at)
-		VALUES (?, ?, ?, 'lora', ?, '', ?, ?, ?, ?, ?, ?, ?)`, id, name, key, trainModel, sample, rate, dur, len(sample), note, now, now)
+		VALUES (?, ?, ?, 'lora', ?, '', ?, ?, ?, ?, ?, ?, ?)`, id, name, key, trainModel, sample, rate, dur, len(sample), cleanNote, now, now)
 		return e
 	})
 	if err != nil {
@@ -328,10 +379,29 @@ func (c *voiceCache) put(key string, v *resolvedVoice) {
 		delete(c.entries, key)
 		return
 	}
-	if c.entries == nil || len(c.entries) >= 32 {
-		c.entries = map[string]voiceCacheEntry{}
+	now := time.Now()
+	if c.entries == nil {
+		c.entries = make(map[string]voiceCacheEntry, voiceCacheMaxEntries)
 	}
-	c.entries[key] = voiceCacheEntry{id: v.id, audio: v.audio, expires: time.Now().Add(time.Minute)}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= voiceCacheMaxEntries {
+		// 优先回收已过期条目；若仍满则仅逐出最早过期单条，防止满额时全量清空引发读库雪崩。
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range c.entries {
+			if !now.Before(e.expires) {
+				delete(c.entries, k)
+				continue
+			}
+			if oldestKey == "" || e.expires.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expires
+			}
+		}
+		if len(c.entries) >= voiceCacheMaxEntries && oldestKey != "" {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = voiceCacheEntry{id: v.id, audio: v.audio, expires: now.Add(time.Minute)}
 }
 
 // lookupVoice 按音色名（不区分大小写）查找克隆或训练音色；不存在返回 nil。

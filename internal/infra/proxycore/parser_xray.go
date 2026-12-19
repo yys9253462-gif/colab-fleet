@@ -14,7 +14,9 @@ func parseXrayOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 	name := firstNonEmpty(anyString(entry["tag"]), anyString(entry["name"]))
 	settings, _ := entry["settings"].(map[string]any)
 	cfg := NodeConfig{Network: "tcp"}
-	extractXrayStreamSettings(&cfg, entry)
+	if !extractXrayStreamSettings(&cfg, entry) {
+		return nil, skipUnsupported
+	}
 
 	switch rawProto {
 	case "vless", "vmess":
@@ -94,6 +96,13 @@ func parseXrayOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 			cfg.Username = firstNonEmpty(anyString(u0["user"]), anyString(u0["username"]))
 			cfg.Password = firstNonEmpty(anyString(u0["pass"]), anyString(u0["password"]))
 			if rawProto == "socks" || rawProto == "socks5" {
+				if cfg.TLS {
+					return nil, skipUnsupported
+				}
+				ver := strings.ToLower(firstNonEmpty(anyString(settings["version"]), anyString(first["version"])))
+				if ver != "" && ver != "5" {
+					return nil, skipUnsupported
+				}
 				cfg.Protocol = "socks5"
 				return buildNormalizedNode(name, "socks5", server, port, cfg)
 			}
@@ -110,10 +119,10 @@ func parseXrayOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 	return nil, skipUnsupported
 }
 
-func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) {
+func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) bool {
 	ss, ok := entry["streamSettings"].(map[string]any)
 	if !ok {
-		return
+		return true
 	}
 	switch strings.ToLower(anyString(ss["security"])) {
 	case "tls":
@@ -125,13 +134,19 @@ func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) {
 			cfg.Fingerprint = anyString(ts["fingerprint"])
 		}
 	case "reality":
-		cfg.TLS = true
-		if rs, ok := ss["realitySettings"].(map[string]any); ok {
-			cfg.SNI = firstNonEmpty(anyString(rs["serverName"]), anyString(rs["sni"]))
-			cfg.RealityPublicKey = firstNonEmpty(anyString(rs["publicKey"]), anyString(rs["password"]))
-			cfg.RealityShortID = anyString(rs["shortId"])
-			cfg.Fingerprint = anyString(rs["fingerprint"])
+		rs, ok := ss["realitySettings"].(map[string]any)
+		if !ok {
+			return false
 		}
+		pbk := firstNonEmpty(anyString(rs["publicKey"]), anyString(rs["password"]))
+		if pbk == "" {
+			return false
+		}
+		cfg.TLS = true
+		cfg.SNI = firstNonEmpty(anyString(rs["serverName"]), anyString(rs["sni"]))
+		cfg.RealityPublicKey = pbk
+		cfg.RealityShortID = anyString(rs["shortId"])
+		cfg.Fingerprint = anyString(rs["fingerprint"])
 	}
 	netType := strings.ToLower(firstNonEmpty(anyString(ss["network"]), "tcp"))
 	switch netType {
@@ -171,4 +186,5 @@ func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) {
 		// 保留未实现传输层名称（如 xhttp/splithttp/kcp/quic），交由统一校验层拦截。
 		cfg.Network = netType
 	}
+	return true
 }

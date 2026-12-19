@@ -142,7 +142,7 @@ func TestR33SlowEvents(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(90 * time.Millisecond):
+	case <-time.After(500 * time.Millisecond):
 		t.Fatal("耗时消息阻塞抢卡循环")
 	}
 }

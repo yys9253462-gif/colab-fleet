@@ -10,11 +10,16 @@ import (
 
 func extractVLLMRunnerBody(t *testing.T, script string) string {
 	t.Helper()
-	const startMarker = "cat <<'__NEXUS_VLLM_RUNNER__' > \"$RUNNER_SCRIPT\"\n"
-	_, rest, ok := strings.Cut(script, startMarker)
-	if !ok {
+	const tag = "cat <<'__NEXUS_VLLM_RUNNER__'"
+	idx := strings.Index(script, tag)
+	if idx < 0 {
 		t.Fatal("未找到 vLLM 内层运行脚本起始标记")
 	}
+	nl := strings.IndexByte(script[idx:], '\n')
+	if nl < 0 {
+		t.Fatal("vLLM 内层运行脚本起始行缺少换行")
+	}
+	rest := script[idx+nl+1:]
 	body, _, ok := strings.Cut(rest, "\n__NEXUS_VLLM_RUNNER__\n")
 	if !ok {
 		t.Fatal("未找到 vLLM 内层运行脚本结束标记")

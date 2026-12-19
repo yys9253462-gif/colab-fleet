@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,10 +86,11 @@ type MemoryBus struct {
 	locks       map[string]memoryLockEntry
 	closed      bool
 
-	discarded atomic.Uint64
-	closeOnce sync.Once
-	closeCh   chan struct{}
-	wg        sync.WaitGroup
+	discarded            atomic.Uint64
+	lastProtectedWarnSec atomic.Int64
+	closeOnce            sync.Once
+	closeCh              chan struct{}
+	wg                   sync.WaitGroup
 }
 
 // NewMemoryBus 创建内存版事件总线与互斥锁实例。
@@ -140,19 +142,14 @@ func (b *MemoryBus) Publish(_ context.Context, topic string, payload []byte) err
 	}
 	subs := b.subscribers[cleanTopic]
 	for ch, sub := range subs {
-		// 同一订阅的淘汰与入队为一个操作，其他订阅仍可并发发布。
+		// 同一订阅的保底优先级淘汰与入队为一个原子操作，绝不让普通高频日志顶掉已排队的终态/高危/控制事件。
 		sub.sendMu.Lock()
-		select {
-		case ch <- ev:
-		default:
-			select {
-			case <-ch:
-				b.discarded.Add(1)
-			default:
+		deliverEventPriority(ch, ev, func(dropped Event, protected bool) {
+			b.discarded.Add(1)
+			if protected && shouldLogThrottled(&b.lastProtectedWarnSec, 10) {
+				slog.Warn("内存事件总线慢消费者积压严重，被迫淘汰受保护事件", "topic", dropped.Topic, "discarded_total", b.discarded.Load())
 			}
-			// 订阅通道带缓冲且仅当前发布者可写，消费者只能腾出更多位置。
-			ch <- ev
-		}
+		})
 		sub.sendMu.Unlock()
 	}
 	return nil
@@ -174,19 +171,22 @@ func (b *MemoryBus) SubscribeReady(ctx context.Context, topic string) (<-chan Ev
 }
 
 func (b *MemoryBus) subscribeInternal(ctx context.Context, topic string, failOnCancelledCtx bool) (<-chan Event, func(), error) {
-	ch := make(chan Event, 128)
+	cleanTopic := strings.TrimSpace(topic)
+	ch := make(chan Event, channelBufSizeForTopic(cleanTopic))
 	if b == nil {
 		close(ch)
 		return ch, func() {}, fmt.Errorf("内存%w", ErrBusClosed)
 	}
-	cleanTopic := strings.TrimSpace(topic)
 	if cleanTopic == "" {
 		close(ch)
 		return ch, func() {}, errors.New("订阅事件的主题名称不能为空")
 	}
-	if failOnCancelledCtx && ctx != nil && ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil {
 		close(ch)
-		return ch, func() {}, ctx.Err()
+		if failOnCancelledCtx {
+			return ch, func() {}, ctx.Err()
+		}
+		return ch, func() {}, nil
 	}
 
 	entry := &memorySubEntry{}

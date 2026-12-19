@@ -9,7 +9,7 @@ import sys
 
 # 保存原始标准输出流供单测捕获；探测阶段全部库导入日志强制导向标准错误，避免污染参数输出。
 _OUT = sys.stdout
-SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 DISABLE_VALS = {"none", "off", "false", "disabled", "0"}
 
 
@@ -93,57 +93,59 @@ def _infer_tool_from_template(tpl):
 
 
 def _family_candidates(low):
+    repo = (low or "").rsplit("/", 1)[-1]
+    has_r1 = bool(re.search(r"(?:^|[^a-z0-9])r1(?:$|[^a-z0-9])", repo))
     r_cands, t_cands, want_prefix = (), (), False
-    if "deepseek" in low:
-        is_distill = ("r1" in low) and any(k in low for k in ("qwen", "llama", "distill"))
+    if "deepseek" in repo:
+        is_distill = has_r1 and any(k in repo for k in ("qwen", "llama", "distill"))
         if is_distill:
             r_cands = ("deepseek_r1", "qwen3", "deepseek_v41", "deepseek_v4")
             t_cands = ("hermes", "deepseek_v3", "deepseek_v31")
         else:
-            r_cands = ("deepseek_r1", "deepseek_v41", "deepseek_v4") if "r1" in low else ("deepseek_v41", "deepseek_v4", "deepseek_r1")
+            r_cands = ("deepseek_r1", "deepseek_v41", "deepseek_v4") if has_r1 else ("deepseek_v41", "deepseek_v4", "deepseek_r1")
             t_cands = ("deepseek_v41", "deepseek_v4", "deepseek_v31", "deepseek_v3", "hermes")
         want_prefix = True
-    elif re.search(r"qwen[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+    elif re.search(r"qwen[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
         r_cands = ("qwen4", "qwen3")
-        t_cands = ("qwen4", "qwen3_coder", "hermes") if "coder" in low else ("qwen4", "hermes", "qwen3_xml", "qwen3_coder")
+        t_cands = ("qwen4", "qwen3_coder", "hermes") if "coder" in repo else ("qwen4", "hermes", "qwen3_xml", "qwen3_coder")
         want_prefix = True
-    elif re.search(r"qwen[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", low) or "qwq" in low:
+    elif re.search(r"qwen[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", repo) or "qwq" in repo:
         r_cands = ("qwen3", "deepseek_r1")
-        t_cands = ("qwen3_coder", "hermes") if "coder" in low else ("hermes", "qwen3_xml", "qwen3_coder")
+        t_cands = ("qwen3_coder", "hermes") if "coder" in repo else ("hermes", "qwen3_xml", "qwen3_coder")
         want_prefix = True
-    elif re.search(r"qwen[-_]?2(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+    elif re.search(r"qwen[-_]?2(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
         t_cands, want_prefix = ("hermes",), True
-    elif re.search(r"gemma[-_]?4(?:\b|[^0-9])", low):
+    elif re.search(r"gemma[-_]?4(?:\b|[^0-9])", repo):
         r_cands, t_cands, want_prefix = ("gemma4",), ("gemma4", "hermes"), True
-    elif re.search(r"glm[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+    elif re.search(r"glm[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
         r_cands = ("glm45", "glm4", "deepseek_r1")
-        if "4.7" in low or "47" in low:
+        if re.search(r"glm[-_]?4(?:\.7|7)(?:\b|[^0-9])", repo):
             t_cands = ("glm47", "glm45", "glm4", "hermes")
         else:
             t_cands = ("glm45", "glm47", "glm4", "hermes")
         want_prefix = True
-    elif "minimax" in low:
+    elif "minimax" in repo:
         r_cands, t_cands, want_prefix = ("minimax_m3", "minimax_m2", "deepseek_r1"), ("minimax_m3", "minimax_m2", "hermes"), True
-    elif "kimi" in low:
+    elif "kimi" in repo:
         r_cands, t_cands, want_prefix = ("kimi_k3", "kimi_k2", "deepseek_r1"), ("kimi_k3", "kimi_k2", "hermes"), True
-    elif "nemotron" in low:
+    elif "nemotron" in repo:
         r_cands, t_cands, want_prefix = ("deepseek_r1", "qwen3"), ("qwen3_coder", "nemotron_json", "hermes"), True
-    elif "dolphin" in low:
+    elif "dolphin" in repo:
         t_cands, want_prefix = ("hermes", "mistral"), True
-    elif any(k in low for k in ("mistral", "mixtral", "ministral", "devstral", "pixtral", "magistral")):
-        r_cands = ("mistral",) if ("reasoning" in low or "magistral" in low) else ()
+    elif any(k in repo for k in ("mistral", "mixtral", "ministral", "devstral", "pixtral", "magistral")):
+        r_cands = ("mistral",) if ("reasoning" in repo or "magistral" in repo) else ()
         t_cands, want_prefix = ("mistral", "hermes"), True
-    elif re.search(r"llama[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+    elif re.search(r"llama[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
         t_cands, want_prefix = ("llama4_pythonic", "llama3_json", "hermes"), True
-    elif re.search(r"llama[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+    elif re.search(r"llama[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
         t_cands, want_prefix = ("llama3_json", "hermes"), True
-    elif "gpt-oss" in low or "gpt_oss" in low or "gptoss" in low:
+    elif "gpt-oss" in repo or "gpt_oss" in repo or "gptoss" in repo:
         r_cands, t_cands, want_prefix = ("openai_gptoss", "gptoss", "deepseek_r1"), ("openai", "hermes"), True
-    elif "hermes" in low:
+    elif "hermes" in repo:
         t_cands, want_prefix = ("hermes",), True
-    elif "internlm" in low:
+    elif "internlm" in repo:
         t_cands, want_prefix = ("internlm", "hermes"), True
-    elif "granite" in low:
+    elif "granite" in repo:
         t_cands, want_prefix = ("granite", "granite-20b-fc", "hermes"), True
     return r_cands, t_cands, want_prefix
 
@@ -276,6 +278,8 @@ def _probe_main():
             "--reasoning-parser",
         )
         pr = pick_verified(r_cands, r_reg, r_mgrs, "get_reasoning_parser")
+        if explicit_reason and pr.lower() != explicit_reason.lower():
+            print(f"[解析器探测] 显式指定的思考解析器 {explicit_reason} 不可用，已回退至 {pr or '无'}", file=sys.stderr)
         if pr:
             flags.extend(["--reasoning-parser", pr])
 
@@ -292,6 +296,8 @@ def _probe_main():
             "--tool-call-parser",
         )
         pt = pick_verified(t_cands, t_reg, t_mgrs, "get_tool_parser")
+        if explicit_tool and pt.lower() != explicit_tool.lower():
+            print(f"[解析器探测] 显式指定的工具解析器 {explicit_tool} 不可用，已回退至 {pt or '无'}", file=sys.stderr)
         if pt:
             flags.extend(["--enable-auto-tool-choice", "--tool-call-parser", pt])
 
@@ -345,17 +351,20 @@ _OUT_FILE = (os.environ.get("NEXUS_VLLM_PARSER_OUT") or "").strip()
 if _OUT_FILE:
     try:
         _p = Path(_OUT_FILE)
-        if not _p.is_symlink() and not any(par.is_symlink() for par in _p.parents):
+        _uid = os.getuid() if hasattr(os, "getuid") else None
+        _parent_ok = _p.is_absolute() and not _p.is_symlink() and not any(par.is_symlink() for par in _p.parents)
+        if _parent_ok and _uid is not None and _p.parent.exists():
+            _pst = _p.parent.lstat()
+            if _pst.st_uid != _uid or (_pst.st_mode & 0o022) != 0:
+                _parent_ok = False
+        if _parent_ok:
             _flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
             _fd = os.open(str(_p), _flags, 0o600)
-            try:
-                _st = os.fstat(_fd)
-                _uid = os.getuid() if hasattr(os, "getuid") else None
+            with os.fdopen(_fd, "wb") as _fh:
+                _st = os.fstat(_fh.fileno())
                 if not stat.S_ISREG(_st.st_mode) or (_uid is not None and _st.st_uid != _uid):
                     raise OSError("结果文件非当前用户普通文件")
-                os.write(_fd, ((_RESULT + "\n") if _RESULT else "").encode("utf-8"))
-            finally:
-                os.close(_fd)
+                _fh.write(((_RESULT + "\n") if _RESULT else "").encode("utf-8"))
     except Exception as _exc:
         print(f"[解析器探测] 写入结果文件失败（{type(_exc).__name__}）", file=sys.stderr)
 elif _RESULT:

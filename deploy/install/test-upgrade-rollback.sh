@@ -407,3 +407,205 @@ PY
   )
   echo '通过 S54 S53-P2-67 (3/3)：process_panel_update 保留真实任务阻塞原因不被尾行覆盖'
 )
+
+# S62-1（P1-02）：rollback_database 必须先删除伴生文件并 fsync 目录再原子替换主库、支持真实 -journal 热日志与 failed-database 重入。
+(
+  state=$work/s62-rollback-order
+  data=$state/data backup=$state/backup
+  mkdir -p "$data" "$backup"
+  python3 -I - "$data/nexus_v2.db" "$backup/nexus_v2.db" <<'PY'
+import sqlite3, sys
+for p, ver, val in ((sys.argv[1], 35, "new"), (sys.argv[2], 34, "old")):
+    with sqlite3.connect(p) as db:
+        db.execute("CREATE TABLE goose_db_version(version_id INTEGER, is_applied INTEGER)")
+        db.execute("INSERT INTO goose_db_version VALUES(?, 1)", (ver,))
+        db.execute("CREATE TABLE records(value TEXT)")
+        db.execute("INSERT INTO records VALUES(?)", (val,))
+        db.commit()
+PY
+  # 写入常规 -journal 热日志与预置已存在的 failed-database 模拟半截回滚重入。
+  printf 'fake-hot-journal-bytes' >"$data/nexus_v2.db-journal"
+  mkdir -p "$backup/failed-database"
+  printf 'prior-attempt\n' >"$backup/failed-database/marker"
+
+  # 1) 源码序断言：rollback_database 中 side.unlink 必须严格早于 os.replace(staged, live)，且 failed 目录执行 fsync。
+  python3 -I - "$script" <<'PY'
+import pathlib, sys
+body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").split("\nrollback_database() {\n", 1)[1].split("\n}\n", 1)[0]
+idx_unlink = body.index("side.unlink(")
+idx_replace = body.index("os.replace(staged, live)")
+assert idx_unlink < idx_replace, f"S62-1 失败：os.replace({idx_replace}) 仍早于 side.unlink({idx_unlink})"
+PY
+
+  # 2) 动态实跑：存在常规 -journal 与已存在 failed-database 时仍成功回滚并清除 -journal。
+  out=$(rollback_database "$backup" 2>&1) || { echo "S62-1 失败：failed-database 重入回滚报错：$out" >&2; exit 1; }
+  [[ ! -e $data/nexus_v2.db-journal ]] || { echo 'S62-1 失败：常规 -journal 未清理' >&2; exit 1; }
+  [[ -f $backup/failed-database/marker ]] || { echo 'S62-1 失败：覆写了既有的 failed-database 目录' >&2; exit 1; }
+  reentry_dirs=("$backup"/failed-database-*)
+  [[ -d ${reentry_dirs[0]} && -f ${reentry_dirs[0]}/nexus_v2.db-journal ]] ||
+    { echo 'S62-1 失败：重入回滚未将新失败现场与 -journal 落盘至独立目录' >&2; exit 1; }
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    assert db.execute("SELECT max(version_id) FROM goose_db_version").fetchone() == (34,)
+    assert db.execute("SELECT value FROM records").fetchone() == ("old",)
+PY
+  echo '通过 S62-1：rollback_database 先清理 -wal/-shm/-journal 伴生文件并 fsync 再原子替换主库，支持 failed-database 重入'
+)
+
+# S62-2（P1-01）：upgrade() 挂起排水或停服阶段遇 SIGTERM，cleanup() 必须释放租约并拉回已停服务；健康通过后落盘 tag 失败仍放行抢卡。
+(
+  # 场景甲：在已拿到租约后的备份阶段收到 SIGTERM -> cleanup() 清理 .new 并解除挂起租约。
+  state=$work/s62-sigterm-leased
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  mkdir -p "$app" "$data" "$conf" "$tmp"
+  for key in repo port mode; do printf '%s\n' "${!key}" >"$conf/$key"; done
+  printf 'v1.0.0\n' >"$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  printf '%s\n' "$tag" >"$tmp/binary"
+  printf '#!/usr/bin/env bash\n' >"$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        INSERT INTO racer_tasks(status, owner_id, finished_at, suspend_requested, zero_cu_t4, max_attempts)
+            VALUES('queued', '', NULL, 0, 0, 0);
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+  set +e
+  (
+    set -euo pipefail
+    ip_rollback=0 ip_nginx_challenge='' rollback_nginx=0 rollback_proxy=0 preserve_tmp=0
+    upgrade_phase=none upgrade_dest='' upgrade_unit_refreshed=0 upgrade_validation_fd='' pause_lease=''
+    source <(sed -n '/^say() /p; /^cleanup() {$/,/^}$/p' "$script")
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp() {
+      if [[ $* == *"$app/colab-nexus"* ]]; then
+        touch "$app/colab-nexus.new"
+        kill -TERM "$BASHPID"
+      fi
+      command cp "$@"
+    }
+    upgrade
+  ) >"$state/out" 2>&1
+  rc=$?
+  set -e
+  [[ $rc == 143 ]] || { echo "S62-2 甲失败：预期 SIGTERM 退出码 143，实际 $rc" >&2; cat "$state/out" >&2; exit 1; }
+  [[ ! -e $app/colab-nexus.new ]] || { echo 'S62-2 甲失败：中断后残留 colab-nexus.new' >&2; exit 1; }
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert val == -1, f"S62-2 甲失败：leased 阶段 SIGTERM 后未释放挂起租约，suspend_requested={val}"
+PY
+
+  # 场景乙：systemctl stop 已停服后收到 SIGTERM -> cleanup() 拉回原服务通过健康检查并解除租约。
+  state=$work/s62-sigterm-stopped
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  mkdir -p "$app" "$data" "$conf" "$tmp"
+  for key in repo port mode; do printf '%s\n' "${!key}" >"$conf/$key"; done
+  printf 'v1.0.0\n' >"$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  cp "$app/colab-nexus" "$state/running"
+  printf '%s\n' "$tag" >"$tmp/binary"
+  printf '#!/usr/bin/env bash\n' >"$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        INSERT INTO racer_tasks(status, owner_id, finished_at, suspend_requested, zero_cu_t4, max_attempts)
+            VALUES('queued', '', NULL, 0, 0, 0);
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+  set +e
+  (
+    set -euo pipefail
+    ip_rollback=0 ip_nginx_challenge='' rollback_nginx=0 rollback_proxy=0 preserve_tmp=0
+    upgrade_phase=none upgrade_dest='' upgrade_unit_refreshed=0 upgrade_validation_fd='' pause_lease=''
+    source <(sed -n '/^say() /p; /^cleanup() {$/,/^}$/p' "$script")
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    systemctl() {
+      printf '%s\n' "$1" >>"$state/events"
+      case "$1" in
+        stop) rm -f "$state/running"; return 0 ;;
+        start) cp "$app/colab-nexus" "$state/running"; return 0 ;;
+        *) return 0 ;;
+      esac
+    }
+    wait_health() { [[ -f $state/running && $(cat "$state/running") == "$1" ]]; }
+    mv() {
+      if [[ $* == *"$app/colab-nexus.new"* ]]; then
+        kill -TERM "$BASHPID"
+      fi
+      command mv "$@"
+    }
+    upgrade
+  ) >"$state/out" 2>&1
+  rc=$?
+  set -e
+  [[ $rc == 143 ]] || { echo "S62-2 乙失败：预期 SIGTERM 退出码 143，实际 $rc" >&2; cat "$state/out" >&2; exit 1; }
+  [[ -f $state/running && $(cat "$state/running") == v1.0.0 ]] ||
+    { echo 'S62-2 乙失败：停服中断后 cleanup() 未拉回原服务' >&2; cat "$state/out" >&2; exit 1; }
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert val == -1, f"S62-2 乙失败：停服中断拉回旧服后未释放租约，suspend_requested={val}"
+PY
+
+  # 场景丙：新版已通过 wait_health，随后 save tag 失败 -> 仍须释放验证锁并执行 approved 放行抢卡。
+  state=$work/s62-posthealth-savefail
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  mkdir -p "$app" "$data" "$conf" "$tmp"
+  for key in repo port mode; do printf '%s\n' "${!key}" >"$conf/$key"; done
+  printf 'v1.0.0\n' >"$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  printf '%s\n' "$tag" >"$tmp/binary"
+  printf '#!/usr/bin/env bash\n' >"$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        INSERT INTO racer_tasks(status, owner_id, finished_at, suspend_requested, zero_cu_t4, max_attempts)
+            VALUES('queued', '', NULL, 0, 0, 0);
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+  set +e
+  (
+    set -euo pipefail
+    say() { printf '%s\n' "$*"; }
+    save() { return 1; }
+    systemctl() { return 0; }
+    wait_health() { return 0; }
+    upgrade
+  ) >"$state/out" 2>&1
+  rc=$?
+  set -e
+  [[ $rc != 0 ]] || { echo 'S62-2 丙失败：save tag 失败时应报错退出' >&2; exit 1; }
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert val == -1, f"S62-2 丙失败：健康通过后 save tag 失败未放行抢卡，suspend_requested={val}"
+PY
+  echo '通过 S62-2：挂起排水与停服中断 cleanup() 释放租约并拉回旧服，健康后落盘失败仍放行抢卡'
+)

@@ -68,6 +68,14 @@ func (p *CLIProfile) CanAttemptAsyncNow() bool {
 	return defaultCLIAsyncQuotaLimiter.canAttempt(p.home, cliAsyncQuotaNow())
 }
 
+// AsyncQuotaRemaining 只读返回当前账号异步公开通道距离下次允许发请求的剩余冷却/退避时长（未冷却则返回 0）。
+func (p *CLIProfile) AsyncQuotaRemaining() time.Duration {
+	if p == nil || p.UsesWebADC() || CLIAsyncAllocDisabled() || p.QuotaProject() == "" {
+		return 0
+	}
+	return AsyncQuotaRemaining(p.home)
+}
+
 // SetOnQuotaProjectStale 注册配额项目运行时失效（HTTP 403/404 触发降级）时的可选回调。
 func (p *CLIProfile) SetOnQuotaProjectStale(fn func(projectID, reason string)) {
 	if p == nil {
@@ -218,7 +226,7 @@ func (p *CLIProfile) SetVerifiedIdentity(email string) {
 }
 
 func (p *CLIProfile) lock(ctx context.Context) (func(), error) {
-	f, err := os.OpenFile(filepath.Join(p.home, ".nexus-operation.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := openCLILockFile(filepath.Join(p.home, ".nexus-operation.lock"))
 	if err != nil {
 		return nil, errors.New("无法锁定 Colab CLI 环境")
 	}

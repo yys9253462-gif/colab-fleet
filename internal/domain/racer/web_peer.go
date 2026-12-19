@@ -19,8 +19,9 @@ func (c *continuousRun) pendingWebReceipts(round *WebRound, winner *winnerEntry,
 			}
 			missingLegacy := claim.Kind == "legacy" && claim.PostIntent && claim.Endpoint == ""
 			missingPublic := claim.Kind == "public" && claim.Endpoint != "" && !round.Known(id, claim.Endpoint)
+			missingCLI := claim.Kind == "cli" && (claim.Endpoint == "" || !round.Known(id, claim.Endpoint))
 			missingIncomplete := isIncomplete && (claim.Endpoint == "" || !round.Known(id, claim.Endpoint))
-			if missingLegacy || missingPublic || missingIncomplete {
+			if missingLegacy || missingPublic || missingCLI || missingIncomplete {
 				if deferred == nil {
 					deferred = make(map[string]bool)
 				}

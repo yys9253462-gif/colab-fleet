@@ -230,16 +230,9 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 	scrubHosts := collectScrubHosts(normCfg.Server, rawScrubHosts...)
 	// 采用独立根上下文托管 sing-box 生命周期，避免单次调用 ctx 取消拖死复用的拨号器实例。
 	boxCtx := buildBoxContext(context.Background())
-	inst, err := box.New(box.Options{
-		Context: boxCtx,
-		Options: boxOpts,
-	})
+	inst, err := startSingboxInstance(boxCtx, boxOpts, normCfg, scrubHosts)
 	if err != nil {
-		return nil, translateSingboxError(err, normCfg, scrubHosts...)
-	}
-	if err := inst.Start(); err != nil {
-		_ = inst.Close()
-		return nil, translateSingboxError(err, normCfg, scrubHosts...)
+		return nil, err
 	}
 
 	out, loaded := inst.Outbound().Outbound("proxy")
@@ -271,7 +264,7 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 // isTrustedGoogleProxyTarget 判断经代理访问的目标域名是否属于谷歌官方域名白名单。
 // 在本地 DNS 缺失或受污染的环境下，对白名单域名跳过本地 DNS 阻断，由远端代理出口直接解析。
 func isTrustedGoogleProxyTarget(host string) bool {
-	clean := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	clean := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 	for _, suffix := range []string{
 		"google.com",
 		"googleapis.com",
@@ -292,7 +285,7 @@ func validateProxyTargetHost(ctx context.Context, host string, resolver DNSResol
 	if err := ValidateServerSafe(host); err != nil {
 		return fmt.Errorf("%w：禁止经代理探测内网或云元数据目标地址", err)
 	}
-	clean := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	clean := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 	if _, isIP := ParseObfuscatedIP(clean); isIP {
 		return nil
 	}
@@ -399,7 +392,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if d.IsClosed() {
 			return nil, fmt.Errorf("%w：%s", ErrDialerClosed, scrubErrorWithHosts(err.Error(), cfg, scrubHosts...))
 		}
-		if index == len(fallbacks) {
+		if index == len(fallbacks) || isNonRetryableProxyDialError(err) {
 			if errors.Is(err, ErrDialerClosed) {
 				return nil, fmt.Errorf("%w：%s", ErrDialerClosed, scrubErrorWithHosts(err.Error(), cfg, scrubHosts...))
 			}
@@ -434,6 +427,12 @@ func (d *Dialer) HTTPTransport(base *http.Transport) *http.Transport {
 
 // ProbeHTTP 经由本原生拨号器探测目标网址连通性，返回毫秒延迟、HTTP 状态码与脱敏错误。
 func (d *Dialer) ProbeHTTP(ctx context.Context, targetURL string, timeout time.Duration) (int, int, error) {
+	latMs, statusCode, _, err := d.ProbeHTTPWithLocation(ctx, targetURL, timeout)
+	return latMs, statusCode, err
+}
+
+// ProbeHTTPWithLocation 经由本原生拨号器探测目标网址连通性，并额外返回重定向响应头 Location 供上层判别风控或劫持跳转。
+func (d *Dialer) ProbeHTTPWithLocation(ctx context.Context, targetURL string, timeout time.Duration) (int, int, string, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -457,7 +456,7 @@ func (d *Dialer) ProbeHTTP(ctx context.Context, targetURL string, timeout time.D
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
 	if err != nil {
-		return 0, 0, fmt.Errorf("构造测活请求失败：%s", SanitizeError(err.Error(), 120))
+		return 0, 0, "", fmt.Errorf("构造测活请求失败：%s", SanitizeError(err.Error(), 120))
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; colab-nexus-v2-probe/2.0)")
 
@@ -469,14 +468,14 @@ func (d *Dialer) ProbeHTTP(ctx context.Context, targetURL string, timeout time.D
 	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || osTimeout(err) {
-			return 0, 0, fmt.Errorf("经代理探测超时（超过 %.0f 秒）", timeout.Seconds())
+			return 0, 0, "", fmt.Errorf("经代理探测超时（超过 %.0f 秒）", timeout.Seconds())
 		}
-		return 0, 0, fmt.Errorf("代理连通失败：%s", d.scrubError(err.Error()))
+		return 0, 0, "", fmt.Errorf("代理连通失败：%s", d.scrubError(err.Error()))
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
-	return elapsedMs, resp.StatusCode, nil
+	return elapsedMs, resp.StatusCode, strings.TrimSpace(resp.Header.Get("Location")), nil
 }
 
 func (d *Dialer) scrubError(raw string) string {
@@ -600,4 +599,57 @@ func translateSingboxError(err error, cfg NodeConfig, extraHosts ...string) erro
 		return errors.New("当前二进制未启用 with_utls 构建标签，暂不支持 uTLS/Reality 指纹伪装（请使用 -tags \"with_quic,with_utls\" 编译）")
 	}
 	return fmt.Errorf("初始化原生代理拨号器失败：%s", scrubErrorWithHosts(err.Error(), cfg, extraHosts...))
+}
+
+// isNonRetryableProxyDialError 判定是否为确定性的代理协议鉴权失败或证书校验错误，
+// 命中时不再无谓遍历剩余候补 IP，避免将同一坏凭据请求放大至 5 倍。
+func isNonRetryableProxyDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"incorrect user name or password",
+		"authentication failed",
+		"authentication required",
+		"proxy authentication",
+		"invalid user",
+		"bad password",
+		"x509:",
+		"unknown authority",
+		"certificate has expired",
+		"certificate is not valid",
+		"tls: bad certificate",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// startSingboxInstance 创建并启动内嵌 sing-box 实例，并兜底拦截上游内核可能抛出的任意异常崩溃，
+// 避免畸形节点配置在初始化阶段击穿调用进程。
+func startSingboxInstance(boxCtx context.Context, boxOpts option.Options, cfg NodeConfig, scrubHosts []string) (inst *box.Box, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if inst != nil {
+				_ = inst.Close()
+				inst = nil
+			}
+			err = fmt.Errorf("初始化原生代理拨号器发生异常，已安全拦截：%s", scrubErrorWithHosts(fmt.Sprint(r), cfg, scrubHosts...))
+		}
+	}()
+	inst, err = box.New(box.Options{
+		Context: boxCtx,
+		Options: boxOpts,
+	})
+	if err != nil {
+		return nil, translateSingboxError(err, cfg, scrubHosts...)
+	}
+	if err = inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, translateSingboxError(err, cfg, scrubHosts...)
+	}
+	return inst, nil
 }

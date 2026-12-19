@@ -430,12 +430,19 @@ func TestV27TrainingNodeLockActiveDeployMutexAndHasActive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 启动训练后 HasActiveTrainingOnNode 必须立即返回 true；取消后立即返回 false。
+	// 启动训练后 HasActiveTrainingOnNode 必须立即返回 true；等待远端启动确认后取消立即返回 false。
 	if _, err := svc.StartTraining(ctx, job.ID, StartInput{SaveServer: true}); err != nil {
 		t.Fatalf("解锁后 StartTraining 失败: %v", err)
 	}
 	if active, err := svc.HasActiveTrainingOnNode(ctx, "node-v27"); err != nil || !active {
 		t.Fatalf("训练中 HasActiveTrainingOnNode 应返回 true，实际 active=%v err=%v", active, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, gErr := svc.Get(ctx, job.ID); gErr == nil && cur.StartedAt != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if err := svc.Cancel(ctx, job.ID); err != nil {
 		t.Fatalf("取消训练失败: %v", err)

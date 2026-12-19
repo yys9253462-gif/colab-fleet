@@ -216,9 +216,10 @@ func stopAndDrainTimer(t *time.Timer) {
 // 在锁易主、持续断连耗尽租期、达到 maxHold 上限、总线关闭、ctx 取消或主动停止时，
 // 均立即关闭 Lost() 通道并退出协程（通过 onDone 归还 WaitGroup）。
 func startRenewal(cfg renewalConfig) (*renewingLease, func()) {
+	// 将最小续租下限设为 10ms，兼顾 30ms~150ms 短租期可按 ttl/3 正常续租，同时保持极短已过期锁（如 1ms）自然过期不复活。
 	interval := cfg.ttl / 3
-	if interval < 50*time.Millisecond {
-		interval = 50 * time.Millisecond
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
 	}
 	renewCtx, renewCancel, cleanupBusCtx := deriveBusContext(cfg.ctx, cfg.busCloseCh)
 	lease := &renewingLease{

@@ -1,10 +1,11 @@
 # 纯文本配方使用作者发布的标准分词数据，不导入模型仓库的 Python 代码。
 echo "[分词器预检] 正在检查 Qwen4 兼容词表和对话模板..."
-NEXUS_QWEN4_DIR=$(HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'__NEXUS_QWEN4_COMPAT__'
+NEXUS_QWEN4_DIR=$(HF_HUB_DISABLE_PROGRESS_BARS=1 HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-15}" python3 - <<'__NEXUS_QWEN4_COMPAT__'
 import hashlib
 import contextlib
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -47,39 +48,80 @@ def verified_files(folder, private=False):
         return None
 
 
+def _acquire_lock(root):
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    lock_path = root / ".qwen4_tokenizer.lock"
+    if lock_path.is_symlink():
+        raise InvalidSnapshot
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _release_lock(fd):
+    if fd is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def prepare():
-    # 启动器已验证目录属主和权限。每个版本只复用完整副本，损坏的目录和共享缓存均不改写。
+    # 启动器已验证目录属主和权限。按修订号串行复用完整副本，自动清理同修订残缺副本，共享缓存绝不改写。
     root = Path(os.environ["NEXUS_RUN_DIR"])
     if root.is_symlink() or not root.is_dir():
         raise InvalidSnapshot
-    prefix = "qwen4-tokenizer-" + REVISION + "-"
-    for folder in root.glob(prefix + "*"):
-        if verified_files(folder, private=True):
-            return folder
-
-    from huggingface_hub import snapshot_download
-    opts = dict(repo_id=REPO, revision=REVISION, allow_patterns=list(FILES))
+    lock_fd = _acquire_lock(root)
     try:
-        cached = Path(snapshot_download(**opts, token=False, local_files_only=True))
-        files = verified_files(cached / "tokenizer-compat")
-    except Exception:
-        files = None
-    with tempfile.TemporaryDirectory(dir=root, prefix='.qwen4-stage-') as tmp:
-        stage = Path(tmp)
-        if files is None:
-            # 单独下载，防止强制刷新影响正在使用共享快照的其他模型。
-            snapshot = hf_fetch(lambda **auth: snapshot_download(**opts, cache_dir=str(stage / "hub"), **auth))
-            files = verified_files(Path(snapshot) / "tokenizer-compat")
+        prefix = "qwen4-tokenizer-" + REVISION + "-"
+        good = None
+        for folder in root.glob(prefix + "*"):
+            if verified_files(folder, private=True):
+                if good is None:
+                    good = folder
+            elif not folder.is_symlink() and folder.is_dir():
+                shutil.rmtree(folder, ignore_errors=True)
+        if good is not None:
+            return good
+
+        from huggingface_hub import snapshot_download
+        opts = dict(repo_id=REPO, revision=REVISION, allow_patterns=list(FILES))
+        try:
+            cached = Path(snapshot_download(**opts, token=False, local_files_only=True))
+            files = verified_files(cached / "tokenizer-compat")
+        except Exception:
+            files = None
+        with tempfile.TemporaryDirectory(dir=root, prefix='.qwen4-stage-') as tmp:
+            stage = Path(tmp)
             if files is None:
-                raise InvalidSnapshot
-        copy = stage / "files"
-        copy.mkdir(mode=0o700)
-        for name, data in files.items():
-            (copy / name).write_bytes(data)
-        # 仅发布校验过的字节，其他并发启动不会看到半成品。
-        target = root / (prefix + stage.name)
-        copy.rename(target)
-        return target
+                # 单独下载，防止强制刷新影响正在使用共享快照的其他模型。
+                snapshot = hf_fetch(lambda **auth: snapshot_download(**opts, cache_dir=str(stage / "hub"), **auth))
+                files = verified_files(Path(snapshot) / "tokenizer-compat")
+                if files is None:
+                    raise InvalidSnapshot
+            copy = stage / "files"
+            copy.mkdir(mode=0o700)
+            for name, data in files.items():
+                (copy / name).write_bytes(data)
+            # 仅发布校验过的字节，其他并发启动不会看到半成品。
+            target = root / (prefix + stage.name)
+            copy.rename(target)
+            return target
+    finally:
+        _release_lock(lock_fd)
 
 
 def preflight(folder):
@@ -116,8 +158,12 @@ def main():
                 folder = prepare()
         except InvalidSnapshot:
             sys.exit("[分词器预检失败] 兼容分词器文件校验失败，请检查模型镜像或缓存。")
-        except Exception:
-            sys.exit("[分词器预检失败] 无法下载兼容分词器，请检查模型仓库连接。")
+        except Exception as exc:
+            resp = getattr(exc, "response", None)
+            code = getattr(resp, "status_code", None)
+            eno = getattr(exc, "errno", None)
+            detail = f"HTTP {code}" if code else (f"errno={eno}" if eno else type(exc).__name__)
+            sys.exit(f"[分词器预检失败] 无法下载兼容分词器（{detail}），请检查模型仓库连接或磁盘空间。")
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 preflight(folder)

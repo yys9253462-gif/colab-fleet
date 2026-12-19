@@ -9,10 +9,12 @@ python -I -c 'import keyrings.alt.file'
 colab version
 [ "$(id -u)" = 10001 ]
 [ -w "$COLAB_NEXUS_DATA_DIR" ]
-export COLAB_NEXUS_DATA_DIR="$(mktemp -d)"
+unset COLAB_NEXUS_MODE COLAB_NEXUS_PORT COLAB_NEXUS_HOST COLAB_NEXUS_ROLE
+tmp_data="$(mktemp -d)"
+export COLAB_NEXUS_DATA_DIR="$tmp_data"
 colab-nexus serve >/dev/null 2>&1 &
 panel_pid=$!
-trap 'kill "$panel_pid" 2>/dev/null || true; wait "$panel_pid" 2>/dev/null || true' EXIT
+trap 'kill "$panel_pid" 2>/dev/null || true; wait "$panel_pid" 2>/dev/null || true; rm -rf -- "$tmp_data"' EXIT
 python -I - <<'PY'
 import json
 import time

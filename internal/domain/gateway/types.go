@@ -184,7 +184,7 @@ type GatewayKeyCreateResult struct {
 
 // GatewayKeyPatchInput 局部更新网关密钥参数的入参。
 type GatewayKeyPatchInput struct {
-	Name          *string   `json:"name,omitempty" doc:"新备注名称"`
+	Name          *string   `json:"name,omitempty" minLength:"1" maxLength:"80" doc:"新备注名称"`
 	Scopes        []string  `json:"scopes,omitempty" doc:"新授权作用域列表"`
 	AllowedModels *[]string `json:"allowed_models,omitempty" doc:"可选模型白名单（不传保持原值、传空数组清空放开、非空去重覆写）"`
 	ExpiresAt     *string   `json:"expires_at,omitempty" doc:"可选过期时间（不传保持原值、传空串清空永不过期、非空需为 RFC3339）"`
@@ -257,6 +257,7 @@ type RouteTarget struct {
 // GatewayRequestLog 表示单条网关请求计量流水。
 type GatewayRequestLog struct {
 	timings          nativeTimings
+	sanitized        bool
 	ID               string `json:"id" doc:"请求流水编号"`
 	Protocol         string `json:"protocol" doc:"请求协议"`
 	Model            string `json:"model" doc:"目标模型标识"`
@@ -285,6 +286,7 @@ type GatewayUsageStats struct {
 	AvgLatencyMS          float64          `json:"avg_latency_ms" doc:"平均端到端延迟毫秒"`
 	ProtocolCounts        map[string]int64 `json:"protocol_counts" doc:"按协议统计调用次数"`
 	OpenCircuitNodeIDs    []string         `json:"open_circuit_node_ids" doc:"当前处于熔断冷却中的节点列表"`
+	DroppedRequestLogs    int64            `json:"dropped_request_logs,omitempty" doc:"异步队列满或写库异常累计丢弃的计量日志条数"`
 }
 
 // GatewayRequestQuery 表示请求流水多维筛选与分页查询参数。

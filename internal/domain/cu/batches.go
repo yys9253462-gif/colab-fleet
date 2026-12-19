@@ -66,8 +66,8 @@ type Batch struct {
 	GrantedCU, RemainingCU         float64
 	DaysLeft                       int
 
-	expires, granted                    time.Time
-	expired, timeChanged, amountChanged bool
+	expires, granted                                    time.Time
+	expired, timeChanged, amountChanged, grantedChanged bool
 	// account 由 Load 填入；expiredCU 是本次核算因到期清零的剩余额，落库后用于抵减手工净变动。
 	account   string
 	expiredCU float64
@@ -202,6 +202,35 @@ func (bs Batches) DeductIDs(amount float64, ids map[string]bool) float64 {
 		applied = Round(applied + take)
 	}
 	return applied
+}
+
+// ShrinkGrantedIDs 仅缩减指定编号集合内未过期手工批次的已授信额度（不超过已消耗或已扣回的差额 GrantedCU-RemainingCU），
+// 与账号 cu_total_granted 撤回保持严格一致，防止后续手工删除该批时发生累计授信双减。
+func (bs Batches) ShrinkGrantedIDs(amount float64, ids map[string]bool) float64 {
+	left := Round(amount)
+	if left <= 0 || len(ids) == 0 {
+		return 0
+	}
+	var shrunk float64
+	for i := range bs {
+		if left <= 0 {
+			break
+		}
+		b := &bs[i]
+		if b.expired || !ids[b.ID] {
+			continue
+		}
+		reducible := Round(b.GrantedCU - b.RemainingCU)
+		if reducible <= 0 {
+			continue
+		}
+		take := min(left, reducible)
+		b.GrantedCU = Round(max(b.RemainingCU, b.GrantedCU-take))
+		b.grantedChanged = true
+		left = Round(left - take)
+		shrunk = Round(shrunk + take)
+	}
+	return shrunk
 }
 
 // RemainingByIDs 汇总指定编号集合内未过期批次的当前剩余额度。

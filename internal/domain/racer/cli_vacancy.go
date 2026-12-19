@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
@@ -15,6 +17,7 @@ import (
 
 // 池对账可能比 CLI 清单慢。只有显式选中的账号才能核对占用，不能改变池或账本。
 type cliVacancyCheck struct {
+	svc      *Service
 	provider ReviewProvider
 	run      *continuousRun
 	verified map[string][]poolIdentity
@@ -38,6 +41,7 @@ func (s *Service) cliVacancyCheck(mode string, req StartRacerRequest, run *conti
 		return nil
 	}
 	return &cliVacancyCheck{
+		svc:      s,
 		provider: provider,
 		run:      run,
 		verified: make(map[string][]poolIdentity),
@@ -45,11 +49,24 @@ func (s *Service) cliVacancyCheck(mode string, req StartRacerRequest, run *conti
 	}
 }
 func (s *Service) warnVacancyOwner(ctx context.Context, id string) {
-	if s.bus == nil {
-		return
+	detail := changedOwner + "，请使用旧账号在 Colab 管理会话中核对。"
+	if s.bus != nil {
+		raw, _ := json.Marshal(map[string]string{"type": "unlocated_assignment", "account_id": id, "message": detail})
+		if err := s.bus.Publish(ctx, pool.TopicPoolEvents, raw); err != nil {
+			log.Printf("[星穹二代] 账号 %s 换绑告警广播失败，将写入持久化审计：%s", id, SanitizeErrorText(err.Error(), 160))
+		}
 	}
-	raw, _ := json.Marshal(map[string]string{"type": "unlocated_assignment", "account_id": id, "message": changedOwner + "，请使用旧账号在 Colab 管理会话中核对。"})
-	_ = s.bus.Publish(ctx, pool.TopicPoolEvents, raw)
+	if s.store != nil && s.store.SQL != nil {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		metaRaw, _ := json.Marshal(map[string]string{"account_id": id, "reason": "vacancy_owner_changed"})
+		if _, err := s.store.SQL.ExecContext(writeCtx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, 'system', 'racer.vacancy_owner_changed', ?, 'warning', ?, ?, ?)`,
+			"aud-"+uuid.NewString()[:12], id, detail, string(metaRaw), s.nowUTC().Format(time.RFC3339Nano)); err != nil {
+			log.Printf("[星穹二代] 账号 %s 换绑告警写入审计失败：%s", id, SanitizeErrorText(err.Error(), 160))
+		}
+	}
 }
 
 func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, account string) (string, string) {
@@ -61,7 +78,24 @@ func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, 
 	}
 	defer rows.Close()
 	var current []poolIdentity
-	cutoff := time.Now().UTC().Add(-90 * time.Second).Format(time.RFC3339)
+	now := time.Now().UTC()
+	if v.svc != nil {
+		now = v.svc.nowUTC()
+	} else if v.run != nil && v.run.svc != nil {
+		now = v.run.svc.nowUTC()
+	}
+	cutoffTime := now.Add(-90 * time.Second)
+	cutoffISO := cutoffTime.Format(time.RFC3339)
+	isRecent := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return false
+		}
+		if ts, ok := core.ParseUTCTimestamp(raw); ok {
+			return !ts.Before(cutoffTime)
+		}
+		return raw >= cutoffISO
+	}
 	var owner string
 	for rows.Next() {
 		var row poolIdentity
@@ -73,7 +107,7 @@ func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, 
 		if row.owner != "" && row.owner != owner {
 			return "", changedOwner
 		}
-		if created >= cutoff || heartbeat >= cutoff {
+		if isRecent(created) || isRecent(heartbeat) {
 			return "", "节点在 90 秒内刚创建或收到过心跳，请稍后再核对"
 		}
 		current = append(current, row)

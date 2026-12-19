@@ -20,7 +20,29 @@ import (
 const (
 	// probeSaveBatchSize 为测活结果分批落库的单事务最大更新条数，避免大池单事务长锁或超时回滚。
 	probeSaveBatchSize = 100
+	// maxTestTimeoutSeconds 限制服务层单节点测活超时上限，防止内部调用误传超大值拖死并发槽。
+	maxTestTimeoutSeconds = 60
+	// fastProbeMaxCandidates 定义允许借用独立快槽的小批量定向测活节点上限，避免全池批测饿死交互单点测活。
+	fastProbeMaxCandidates = 4
 )
+
+// utcNowProbeISO 生成固定 27 字符微秒精度 UTC 时间戳，严格满足跨副本字典序比较且兼容 RFC3339 解析。
+func utcNowProbeISO() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+}
+
+// isTimestampAfter 按 RFC3339 真实时刻比较时间字符串（同时兼容 20 字符整秒与 27 字符微秒混合历史记录）。
+func isTimestampAfter(candidate, current string) bool {
+	if current == "" {
+		return candidate != ""
+	}
+	tc, errC := time.Parse(time.RFC3339, candidate)
+	tu, errU := time.Parse(time.RFC3339, current)
+	if errC == nil && errU == nil {
+		return tc.After(tu)
+	}
+	return candidate > current
+}
 
 // ListNodes 按条件筛选查询全量脱敏代理节点列表。
 func (s *Service) ListNodes(ctx context.Context, filter NodeFilter) ([]NodeOut, error) {
@@ -188,6 +210,8 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID, actor string) error {
 		return fmt.Errorf("删除代理节点失败: %w", err)
 	}
 	s.closeLiveDialers(id)
+	s.pruneProbeCommitted(id)
+	s.pruneDeletedDialerGenerations(id)
 	s.writeAudit(ctx, actor, "proxies.node_deleted", "proxy_node:"+id,
 		fmt.Sprintf("已删除代理节点「%s」", node.Name), nil)
 	return nil
@@ -242,7 +266,11 @@ func calcProbeSaveTimeout(total int) time.Duration {
 func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor string) (*TestNodesResult, error) {
 	timeout := DefaultTestTimeout
 	if input.TimeoutSeconds > 0 {
-		timeout = time.Duration(input.TimeoutSeconds) * time.Second
+		secs := input.TimeoutSeconds
+		if secs > maxTestTimeoutSeconds {
+			secs = maxTestTimeoutSeconds
+		}
+		timeout = time.Duration(secs) * time.Second
 	}
 
 	candidates, err := s.loadProbeTargets(ctx, input.NodeIDs, input.RegionCodes)
@@ -250,7 +278,10 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 		return nil, err
 	}
 	if len(candidates) == 0 {
-		nodes, _ := s.ListNodes(ctx, NodeFilter{})
+		nodes, listErr := s.ListNodes(ctx, NodeFilter{})
+		if listErr != nil {
+			return nil, listErr
+		}
 		regions, _, _ := aggregateRegions(nodes)
 		return &TestNodesResult{
 			Message: "没有符合筛选条件的已启用代理节点可供测活。",
@@ -266,10 +297,13 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 		workerCount = len(candidates)
 	}
 	serviceSem := s.serviceProbeSem()
+	useFastLane := len(input.NodeIDs) > 0 && len(candidates) <= fastProbeMaxCandidates
+	fastSem := s.fastProbeLane()
 	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 
-	// 采用固定数量工作协程池并叠加服务级并发上限，避免大池瞬时拉起海量协程。
+	// 采用固定数量工作协程池并叠加服务级并发上限，避免大池瞬时拉起海量协程；
+	// 小批量定向测活在主池满载时可走独立快槽，防止被全池批测饿死。
 	for w := 0; w < workerCount; w++ {
 		wg.Add(1)
 		go func() {
@@ -284,18 +318,55 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 					outcomes[i] = cancelledProbeOutcome(target)
 					continue
 				}
-				select {
-				case serviceSem <- struct{}{}:
-				case <-ctx.Done():
-					outcomes[i] = cancelledProbeOutcome(target)
-					continue
+				acquiredSem := serviceSem
+				if useFastLane {
+					select {
+					case serviceSem <- struct{}{}:
+						acquiredSem = serviceSem
+					default:
+						select {
+						case fastSem <- struct{}{}:
+							acquiredSem = fastSem
+						case serviceSem <- struct{}{}:
+							acquiredSem = serviceSem
+						case <-ctx.Done():
+							outcomes[i] = cancelledProbeOutcome(target)
+							continue
+						}
+					}
+				} else {
+					select {
+					case serviceSem <- struct{}{}:
+					case <-ctx.Done():
+						outcomes[i] = cancelledProbeOutcome(target)
+						continue
+					}
 				}
-				// 仅在真正取得执行槽位、即将开测前按节点分配真实单调代际与起测时间戳，
-				// 既防止先起后回的慢测活反杀新结果，也防止排队期间被定向测活插队后新鲜实测被误判为旧结果丢弃。
+				// 仅在真正取得执行槽位、即将开测前按节点分配真实单调代际与微秒级起测时间戳，
+				// 既防止先起后回的慢测活反杀新结果，也防止跨副本同秒逆序覆写。
 				func() {
-					defer func() { <-serviceSem }()
+					defer func() { <-acquiredSem }()
 					probeEpoch := s.probeSeq.Add(1)
-					startedAt := core.UTCNowISO()
+					startedAt := utcNowProbeISO()
+					// 兜底捕获第三方代理内核或解析器可能抛出的意外崩溃，按单节点失败脱敏记录，严防击穿主进程。
+					defer func() {
+						if r := recover(); r != nil {
+							msg := fmt.Sprintf("代理测活触发异常，已安全拦截：%s", proxycore.SanitizeError(fmt.Sprint(r), 120))
+							outcomes[i] = singleProbeOutcome{
+								item: NodeProbeItem{
+									NodeID:     target.id,
+									NodeName:   target.name,
+									RegionCode: target.regionCode,
+									OK:         false,
+									Error:      &msg,
+								},
+								sanitizedErrMsg: msg,
+								cfgEnc:          target.cfgEnc,
+								startedAt:       startedAt,
+								probeEpoch:      probeEpoch,
+							}
+						}
+					}()
 					oc := s.probeSingleNode(ctx, target, timeout)
 					oc.cfgEnc = target.cfgEnc
 					oc.startedAt = startedAt
@@ -312,15 +383,15 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 	writeTargets := make([]singleProbeOutcome, 0, len(outcomes))
 	for _, oc := range outcomes {
 		items = append(items, oc.item)
+		if oc.cancelled {
+			cancelledCount++
+			// 尚未开跑或中途被取消的节点不计入失败，也不覆盖数据库中原有测活记录。
+			continue
+		}
 		if oc.item.OK {
 			healthy++
 		} else {
 			failed++
-		}
-		if oc.cancelled {
-			cancelledCount++
-			// 尚未开跑就被取消的节点不覆盖数据库中原有测活记录。
-			continue
 		}
 		writeTargets = append(writeTargets, oc)
 	}
@@ -339,26 +410,34 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 
 	var disabledIDs []string
 	for batch := range slices.Chunk(writeTargets, probeSaveBatchSize) {
-		var batchDisabled []string
-		// 按批次串行化本进程内测活结果回写决策，兼顾防乱序覆写与短事务快速释锁。
+		// 仅在内存态短暂读取已提交代际过滤明显过期的结果，严禁持有全局互斥锁跨数据库重试与 IO 等待。
 		s.probeCommitMu.Lock()
-		if s.probeCommitted == nil {
-			s.probeCommitted = make(map[string]uint64)
+		filtered := make([]singleProbeOutcome, 0, len(batch))
+		for _, oc := range batch {
+			if prevEpoch := s.probeCommitted[oc.item.NodeID]; oc.probeEpoch > 0 && prevEpoch > oc.probeEpoch {
+				continue
+			}
+			filtered = append(filtered, oc)
 		}
+		s.probeCommitMu.Unlock()
+		if len(filtered) == 0 {
+			continue
+		}
+
+		var (
+			batchDisabled []string
+			committedNow  map[string]uint64
+		)
 		batchErr := db.RunWithRetry(saveCtx, 5, func() error {
 			batchDisabled = batchDisabled[:0]
-			committedNow := make(map[string]uint64, len(batch))
+			localCommitted := make(map[string]uint64, len(filtered))
 
 			tx, err := s.store.SQL.BeginTx(saveCtx, nil)
 			if err != nil {
 				return err
 			}
 			defer func() { _ = tx.Rollback() }()
-			for _, oc := range batch {
-				// 若本进程内已有更晚发起的并发测活结果提交，直接跳过避免旧超时结果反杀新健康状态。
-				if prevEpoch := s.probeCommitted[oc.item.NodeID]; oc.probeEpoch > 0 && prevEpoch > oc.probeEpoch {
-					continue
-				}
+			for _, oc := range filtered {
 				okInt := 0
 				if oc.item.OK {
 					okInt = 1
@@ -373,53 +452,63 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 				}
 				nodeTestedAt := oc.startedAt
 				if nodeTestedAt == "" {
-					nodeTestedAt = core.UTCNowISO()
+					nodeTestedAt = utcNowProbeISO()
 				}
+				// 同时兼容微秒高精度时间戳字典序比较与历史 20 字符整秒老记录平滑升级。
 				if oc.disableNode {
 					res, err := tx.ExecContext(saveCtx, `
 						UPDATE proxy_nodes
 						SET enabled = 0, latency_ms = ?, last_test_ok = 0, last_tested_at = ?, last_error = ?, updated_at = ?
 						WHERE id = ? AND config_encrypted = ?
-						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?)
-					`, latVal, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt)
+						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?
+						       OR (LENGTH(last_tested_at) = 20 AND SUBSTR(last_tested_at, 1, 19) <= SUBSTR(?, 1, 19)))
+					`, latVal, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt, nodeTestedAt)
 					if err != nil {
 						return err
 					}
 					if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
 						batchDisabled = append(batchDisabled, oc.item.NodeID)
-						committedNow[oc.item.NodeID] = oc.probeEpoch
+						localCommitted[oc.item.NodeID] = oc.probeEpoch
 					}
 				} else {
 					res, err := tx.ExecContext(saveCtx, `
 						UPDATE proxy_nodes
 						SET latency_ms = ?, last_test_ok = ?, last_tested_at = ?, last_error = ?, updated_at = ?
 						WHERE id = ? AND config_encrypted = ?
-						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?)
-					`, latVal, okInt, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt)
+						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?
+						       OR (LENGTH(last_tested_at) = 20 AND SUBSTR(last_tested_at, 1, 19) <= SUBSTR(?, 1, 19)))
+					`, latVal, okInt, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt, nodeTestedAt)
 					if err != nil {
 						return err
 					}
 					if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
-						committedNow[oc.item.NodeID] = oc.probeEpoch
+						localCommitted[oc.item.NodeID] = oc.probeEpoch
 					}
 				}
 			}
 			if err := tx.Commit(); err != nil {
 				return err
 			}
-			for nid, ep := range committedNow {
-				if ep > s.probeCommitted[nid] {
-					s.probeCommitted[nid] = ep
-				}
-			}
+			committedNow = localCommitted
 			return nil
 		})
-		s.probeCommitMu.Unlock()
 		if batchErr != nil {
 			if len(disabledIDs) > 0 {
 				s.closeLiveDialers(disabledIDs...)
 			}
 			return nil, fmt.Errorf("写回代理节点测活结果失败: %w", batchErr)
+		}
+		if len(committedNow) > 0 {
+			s.probeCommitMu.Lock()
+			if s.probeCommitted == nil {
+				s.probeCommitted = make(map[string]uint64, len(committedNow))
+			}
+			for nid, ep := range committedNow {
+				if ep > s.probeCommitted[nid] {
+					s.probeCommitted[nid] = ep
+				}
+			}
+			s.probeCommitMu.Unlock()
 		}
 		disabledIDs = append(disabledIDs, batchDisabled...)
 	}
@@ -427,12 +516,20 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 		s.closeLiveDialers(disabledIDs...)
 	}
 
-	s.writeAudit(saveCtx, actor, "proxies.nodes_tested", "proxy_pool",
-		fmt.Sprintf("完成 %d 个代理节点并发测活：可用 %d 个，失败 %d 个", len(items), healthy, failed),
+	auditSummary := fmt.Sprintf("完成 %d 个代理节点并发测活：可用 %d 个，失败 %d 个", len(items), healthy, failed)
+	resultMsg := fmt.Sprintf("已完成 %d 个节点连通性测活：%d 个可用、%d 个失败。", len(items), healthy, failed)
+	if cancelledCount > 0 {
+		auditSummary = fmt.Sprintf("完成 %d 个代理节点并发测活：可用 %d 个，失败 %d 个，取消 %d 个", len(items), healthy, failed, cancelledCount)
+		resultMsg = fmt.Sprintf("已完成 %d 个节点连通性测活：%d 个可用、%d 个失败、%d 个已取消。", len(items), healthy, failed, cancelledCount)
+	}
+	s.writeAudit(saveCtx, actor, "proxies.nodes_tested", "proxy_pool", auditSummary,
 		map[string]any{"tested": len(items), "healthy": healthy, "failed": failed, "cancelled": cancelledCount})
 
 	// 写后即读走主写库，避免读写分离主从延迟导致当次测活汇总回显陈旧健康态。
-	allNodes, _ := listNodes(saveCtx, s.store.SQL, NodeFilter{})
+	allNodes, listErr := listNodes(saveCtx, s.store.SQL, NodeFilter{})
+	if listErr != nil {
+		return nil, fmt.Errorf("刷新代理节点汇总状态失败: %w", listErr)
+	}
 	s.annotateNodesSelfLoop(allNodes)
 	regions, _, _ := aggregateRegions(allNodes)
 	return &TestNodesResult{
@@ -440,7 +537,7 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 		Healthy:   healthy,
 		Failed:    failed,
 		Cancelled: cancelledCount,
-		Message:   fmt.Sprintf("已完成 %d 个节点连通性测活：%d 个可用、%d 个失败。", len(items), healthy, failed),
+		Message:   resultMsg,
 		Results:   items,
 		Regions:   regions,
 	}, nil
@@ -461,7 +558,75 @@ func (s *Service) ToggleRegionNodes(ctx context.Context, regionCode string, enab
 	var affected int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		regionNodeIDs = nil
-		rows, execErr := s.store.SQL.QueryContext(
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		// 在 PostgreSQL 上先按排序锁定受影响父订阅行，再按节点 id 升序锁定节点，
+		// 与单条更新、删除及订阅同步保持全局统一锁序，避免高并发反向行锁死锁。
+		if s.store.Dialect == db.DialectPostgres {
+			subRows, qErr := tx.QueryContext(ctx, `SELECT DISTINCT subscription_id FROM proxy_nodes WHERE UPPER(region_code) = ?`, rc)
+			if qErr != nil {
+				return qErr
+			}
+			var subIDs []string
+			for subRows.Next() {
+				var sid string
+				if sErr := subRows.Scan(&sid); sErr != nil {
+					_ = subRows.Close()
+					return sErr
+				}
+				subIDs = append(subIDs, sid)
+			}
+			if closeErr := subRows.Close(); closeErr != nil {
+				return closeErr
+			}
+			if rErr := subRows.Err(); rErr != nil {
+				return rErr
+			}
+			slices.Sort(subIDs)
+			for _, sid := range slices.Compact(subIDs) {
+				var locked string
+				if lErr := tx.QueryRowContext(ctx, `SELECT id FROM proxy_subscriptions WHERE id = ? FOR UPDATE`, sid).Scan(&locked); lErr != nil && lErr != sql.ErrNoRows {
+					return lErr
+				}
+			}
+			idRows, idErr := tx.QueryContext(ctx, `SELECT id FROM proxy_nodes WHERE UPPER(region_code) = ? ORDER BY id ASC FOR UPDATE`, rc)
+			if idErr != nil {
+				return idErr
+			}
+			for idRows.Next() {
+				var nid string
+				if sErr := idRows.Scan(&nid); sErr != nil {
+					_ = idRows.Close()
+					return sErr
+				}
+				regionNodeIDs = append(regionNodeIDs, nid)
+			}
+			if closeErr := idRows.Close(); closeErr != nil {
+				return closeErr
+			}
+			if rErr := idRows.Err(); rErr != nil {
+				return rErr
+			}
+			if len(regionNodeIDs) == 0 {
+				affected = 0
+				return tx.Commit()
+			}
+			for group := range slices.Chunk(regionNodeIDs, 256) {
+				placeholders, args := batchArgs(group)
+				args = append([]any{enVal, nowISO}, args...)
+				if _, uErr := tx.ExecContext(ctx, `UPDATE proxy_nodes SET enabled = ?, updated_at = ? WHERE id IN (`+placeholders+`)`, args...); uErr != nil {
+					return uErr
+				}
+			}
+			affected = int64(len(regionNodeIDs))
+			return tx.Commit()
+		}
+
+		rows, execErr := tx.QueryContext(
 			ctx,
 			`UPDATE proxy_nodes SET enabled = ?, updated_at = ? WHERE UPPER(region_code) = ? RETURNING id`,
 			enVal, nowISO, rc,
@@ -469,16 +634,22 @@ func (s *Service) ToggleRegionNodes(ctx context.Context, regionCode string, enab
 		if execErr != nil {
 			return execErr
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
 				return err
 			}
 			regionNodeIDs = append(regionNodeIDs, id)
 		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return closeErr
+		}
+		if rErr := rows.Err(); rErr != nil {
+			return rErr
+		}
 		affected = int64(len(regionNodeIDs))
-		return rows.Err()
+		return tx.Commit()
 	})
 	if err != nil {
 		return 0, fmt.Errorf("按地区批量切换代理节点状态失败: %w", err)
@@ -533,7 +704,7 @@ func aggregateRegions(nodes []NodeOut) ([]RegionSummaryOut, int, int) {
 					nonSelfLoopCount[n.RegionCode]++
 				}
 				if n.LastTestedAt != nil && strings.TrimSpace(*n.LastTestedAt) != "" {
-					if rb.LatestTestedAt == nil || *n.LastTestedAt > *rb.LatestTestedAt {
+					if rb.LatestTestedAt == nil || isTimestampAfter(*n.LastTestedAt, *rb.LatestTestedAt) {
 						v := *n.LastTestedAt
 						rb.LatestTestedAt = &v
 					}

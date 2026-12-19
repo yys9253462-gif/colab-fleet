@@ -123,6 +123,11 @@ if [[ -n "${RUN_MODE}" ]]; then
   esac
 fi
 
+if [[ -z "${BIND_HOST}" || "${BIND_HOST}" =~ [[:space:]/\\[:cntrl:]] ]]; then
+  log_err "监听主机地址不合法：${BIND_HOST}"
+  exit 2
+fi
+
 if ! [[ "${BIND_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( BIND_PORT > 65535 )); then
   log_err "监听端口不合法：${BIND_PORT}（范围须为 1~65535）"
   exit 2
@@ -136,6 +141,9 @@ build_binary() {
       require_cmd pnpm "请先安装 pnpm（或追加 --skip-web 复用已有 web/dist）"
       log_info "正在构建 Vue 3 前端静态资源..."
       if (( DRY_RUN == 1 )); then
+        if [[ ! -d "${WEB_DIR}/node_modules" ]]; then
+          log_info "[演练模式] (cd ${WEB_DIR} && pnpm install --frozen-lockfile --ignore-scripts --prefer-offline)"
+        fi
         log_info "[演练模式] (cd ${WEB_DIR} && pnpm run build)"
       else
         (
@@ -156,14 +164,21 @@ build_binary() {
   fi
 
   mkdir -p "${BIN_DIR}"
+  local tmp_bin="${BIN_PATH}.tmp.$$"
   (
     cd "${REPO_ROOT}"
-    CGO_ENABLED=0 go build -trimpath -tags "${BUILD_TAGS}" -ldflags "-s -w" -o "${BIN_PATH}" ./cmd/colab-nexus
+    CGO_ENABLED=0 go build -trimpath -tags "${BUILD_TAGS}" -ldflags "-s -w" -o "${tmp_bin}" ./cmd/colab-nexus
   )
-  chmod 0755 "${BIN_PATH}"
+  chmod 0755 "${tmp_bin}"
+  mv -f "${tmp_bin}" "${BIN_PATH}"
 }
 
-if (( REBUILD == 1 )) || [[ ! -x "${BIN_PATH}" ]]; then
+if [[ -d "${BIN_PATH}" ]]; then
+  log_err "检测到同名目录占用了二进制路径，请先清理目录：${BIN_PATH}"
+  exit 2
+fi
+
+if (( REBUILD == 1 )) || [[ ! -f "${BIN_PATH}" || ! -x "${BIN_PATH}" ]]; then
   build_binary
 else
   log_info "复用现有单二进制：${BIN_PATH}（如需重编请追加 --rebuild）"
@@ -172,7 +187,7 @@ fi
 DISPLAY_HOST="${BIND_HOST}"
 if [[ "${DISPLAY_HOST}" == "0.0.0.0" || "${DISPLAY_HOST}" == "::" ]]; then
   DISPLAY_HOST="127.0.0.1"
-elif [[ $DISPLAY_HOST == *:* ]]; then
+elif [[ $DISPLAY_HOST == *:* && ! ( $DISPLAY_HOST == \[*\] ) ]]; then
   DISPLAY_HOST="[$DISPLAY_HOST]"
 fi
 

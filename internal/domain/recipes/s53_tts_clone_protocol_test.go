@@ -17,7 +17,7 @@ func TestS53ClonedAndHubTTSRecipesDeployAsAudioSpeech(t *testing.T) {
 	if p, _ := resolveProtocolAndScopes(cloned.Recipe); p != string(catalog.ProtocolAudioSpeech) {
 		t.Errorf("克隆内置语音合成配方协议应为 audio-speech，实际 %s", p)
 	}
-	hub := RecipeOut{Category: "audio", WorkflowJSON: buildHubWorkflow("org/tts-demo", "audio", "", false)}
+	hub := RecipeOut{Category: "audio", WorkflowJSON: buildHubWorkflowWithMeta("org/tts-demo", "audio", "", false, "", nil)}
 	if p, _ := resolveProtocolAndScopes(hub); p != string(catalog.ProtocolAudioSpeech) {
 		t.Errorf("社区导入语音合成配方协议应为 audio-speech，实际 %s", p)
 	}

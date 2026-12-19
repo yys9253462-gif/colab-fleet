@@ -13,15 +13,34 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	_ "modernc.org/sqlite"
 )
+
+type sqlQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func quoteSQLIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func quoteSQLIdentList(cols []string) string {
+	quoted := make([]string, len(cols))
+	for i, c := range cols {
+		quoted[i] = quoteSQLIdent(c)
+	}
+	return strings.Join(quoted, ", ")
+}
 
 // AllV1Tables 按外键依赖顺序列出一代全部 22 张业务表。
 var AllV1Tables = []string{
@@ -110,8 +129,8 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		return nil, fmt.Errorf("解析一代数据目录路径失败: %w", err)
 	}
 	srcDBPath := filepath.Join(srcDir, "nexus.db")
-	if _, statErr := os.Stat(srcDBPath); statErr != nil {
-		return nil, fmt.Errorf("未找到一代数据库文件 %s: %w", srcDBPath, statErr)
+	if statErr := ensureRegularFileWithinRootNoSymlink(srcDir, srcDBPath); statErr != nil {
+		return nil, fmt.Errorf("一代数据库文件 %s 不可用: %w", srcDBPath, statErr)
 	}
 
 	v1Secret, err := resolveV1MasterKey(srcDir, opts.V1MasterKey)
@@ -141,6 +160,12 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 	if pingErr := srcDB.PingContext(ctx); pingErr != nil {
 		return nil, fmt.Errorf("只读探测一代数据库失败（若源库处于 WAL 模式且目录不可写，请先复制源目录或执行检查点后重试）: %w", pingErr)
 	}
+	// 开启共享只读事务快照，确保整次迁移读取全部 22 张源表时处于同一一致性视图。
+	srcTx, err := srcDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("开启一代源库只读快照事务失败: %w", err)
+	}
+	defer srcTx.Rollback()
 
 	report := &Report{
 		SourceDir:   srcDir,
@@ -149,15 +174,19 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		Tables:      make([]TableReport, 0, len(AllV1Tables)),
 	}
 
-	// 提前在开启写事务前探测目标库各表列清单；纯只读干跑（dry-run 且 dstStore == nil）时完全不触碰二代目标库。
+	// 提前在开启写事务前探测目标库各表列清单及布尔列集合；纯只读干跑（dry-run 且 dstStore == nil）时完全不触碰二代目标库。
 	dstColsByTable := make(map[string][]string, len(AllV1Tables))
+	dstBoolColsByTable := make(map[string]map[string]bool, len(AllV1Tables))
+	var dstDialect db.Dialect
 	if dstStore != nil && dstStore.SQL != nil {
+		dstDialect = dstStore.Dialect
 		for _, table := range AllV1Tables {
-			dstCols, err := targetColumns(ctx, dstStore.SQL, table)
+			dstCols, boolCols, err := targetTableSchema(ctx, dstStore, table)
 			if err != nil {
 				return nil, fmt.Errorf("检查二代目标表 %s 失败: %w", table, err)
 			}
 			dstColsByTable[table] = dstCols
+			dstBoolColsByTable[table] = boolCols
 		}
 	} else if !opts.DryRun {
 		return nil, errors.New("正式迁移模式必须提供已初始化的二代数据库连接")
@@ -176,7 +205,7 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 	}
 
 	for _, table := range AllV1Tables {
-		srcCols, exists, err := inspectTableColumns(ctx, srcDB, table)
+		srcCols, exists, err := inspectTableColumns(ctx, srcTx, table)
 		if err != nil {
 			return nil, fmt.Errorf("探测一代数据表 %s 结构失败: %w", table, err)
 		}
@@ -195,7 +224,9 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		}
 		if len(commonCols) == 0 {
 			var srcRowCnt int
-			_ = srcDB.QueryRowContext(ctx, "SELECT COUNT(1) FROM "+table).Scan(&srcRowCnt)
+			if cntErr := srcTx.QueryRowContext(ctx, "SELECT COUNT(1) FROM "+quoteSQLIdent(table)).Scan(&srcRowCnt); cntErr != nil {
+				return nil, fmt.Errorf("统计一代源表 %s 行数失败: %w", table, cntErr)
+			}
 			warnMsg := fmt.Sprintf("一代源表 %s 与二代目标表无公共列，已跳过迁移（源表行数 %d）", table, srcRowCnt)
 			slog.Warn(warnMsg, "table", table, "source_rows", srcRowCnt, "source_columns", srcCols)
 			report.Tables = append(report.Tables, TableReport{
@@ -208,8 +239,8 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 			continue
 		}
 
-		tr, recoveredTokens, recoveredVaults, err := migrateTable(
-			ctx, srcDB, tx, table, commonCols, srcDir, srcVault, dstVault, opts.DryRun,
+		tr, recoveredTokens, recoveredVaults, err := migrateTableWithSchema(
+			ctx, srcTx, tx, table, commonCols, srcDir, srcVault, dstVault, opts.DryRun, dstDialect, dstBoolColsByTable[table],
 		)
 		if err != nil {
 			return nil, fmt.Errorf("迁移数据表 %s 失败: %w", table, err)
@@ -267,7 +298,7 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 
 func migrateTable(
 	ctx context.Context,
-	srcDB *sql.DB,
+	srcDB sqlQuerier,
 	dstTx *sql.Tx,
 	table string,
 	cols []string,
@@ -276,8 +307,72 @@ func migrateTable(
 	dstVault *core.Vault,
 	dryRun bool,
 ) (TableReport, int, int, error) {
+	return migrateTableWithSchema(ctx, srcDB, dstTx, table, cols, srcDir, srcVault, dstVault, dryRun, db.DialectSQLite, nil)
+}
+
+func buildConflictStrategy(table string, cols []string, primaryKey string) (conflictAction string, preserveCheckSQL string, allowPreserve bool) {
+	qTable := quoteSQLIdent(table)
+	qPK := quoteSQLIdent(primaryKey)
+	baseCheck := "SELECT 1 FROM " + qTable + " WHERE " + qPK + " = ?"
+
+	updates := make([]string, 0, len(cols))
+	for _, column := range cols {
+		if column != primaryKey {
+			qCol := quoteSQLIdent(column)
+			updates = append(updates, qCol+" = excluded."+qCol)
+		}
+	}
+
+	switch table {
+	case "recipes":
+		// 铁血保护二代内置模型配方：迁移一代旧 recipes 表时严禁覆写 builtin=1 官方配方。
+		if len(updates) > 0 {
+			return "DO UPDATE SET " + strings.Join(updates, ", ") + " WHERE " + qTable + "." + quoteSQLIdent("builtin") + " = 0",
+				baseCheck + " AND " + quoteSQLIdent("builtin") + " = 1", true
+		}
+		return "DO NOTHING", baseCheck, true
+	case "pool_nodes":
+		// 保留既有停机快照重导更新语义（支持按源库会话修正 stopped_at）。
+		if len(updates) > 0 {
+			return "DO UPDATE SET " + strings.Join(updates, ", "), baseCheck, false
+		}
+		return "DO NOTHING", baseCheck, true
+	case "admin_sessions":
+		// 单调吊销保护：已吊销会话绝不复活；仅当目标未吊销而源库已吊销时单调置 revoked=1。
+		if slices.Contains(cols, "revoked") {
+			return fmt.Sprintf("DO UPDATE SET %s = 1 WHERE %s.%s = 0 AND excluded.%s = 1",
+				quoteSQLIdent("revoked"), qTable, quoteSQLIdent("revoked"), quoteSQLIdent("revoked")), baseCheck, true
+		}
+		return "DO NOTHING", baseCheck, true
+	case "oauth_pkce_sessions":
+		// 单调消费保护：已消费 PKCE 会话绝不复活；仅当目标未消费而源库已消费时单调置 consumed=1。
+		if slices.Contains(cols, "consumed") {
+			return fmt.Sprintf("DO UPDATE SET %s = 1 WHERE %s.%s = 0 AND excluded.%s = 1",
+				quoteSQLIdent("consumed"), qTable, quoteSQLIdent("consumed"), quoteSQLIdent("consumed")), baseCheck, true
+		}
+		return "DO NOTHING", baseCheck, true
+	default:
+		// 其余表（含 admin_auth、gateway_keys、accounts、system_settings 等高敏与运行状态表）：
+		// 重复迁移采用安全幂等 DO NOTHING，绝不回退目标库新口令、新令牌、禁用态或新配置。
+		return "DO NOTHING", baseCheck, true
+	}
+}
+
+func migrateTableWithSchema(
+	ctx context.Context,
+	srcDB sqlQuerier,
+	dstTx *sql.Tx,
+	table string,
+	cols []string,
+	srcDir string,
+	srcVault *core.Vault,
+	dstVault *core.Vault,
+	dryRun bool,
+	dstDialect db.Dialect,
+	boolCols map[string]bool,
+) (TableReport, int, int, error) {
 	tr := TableReport{Table: table, SourcePresent: true}
-	selectSQL := fmt.Sprintf("SELECT %s FROM %s", strings.Join(cols, ", "), table)
+	selectSQL := fmt.Sprintf("SELECT %s FROM %s", quoteSQLIdentList(cols), quoteSQLIdent(table))
 	if table == "pool_nodes" && slices.Contains(cols, "id") && slices.Contains(cols, "status") {
 		var err error
 		selectSQL, cols, err = legacyPoolNodeSelect(ctx, srcDB, cols)
@@ -298,7 +393,7 @@ func migrateTable(
 		}
 	}
 
-	colList := strings.Join(cols, ", ")
+	colList := quoteSQLIdentList(cols)
 	rows, err := srcDB.QueryContext(ctx, selectSQL)
 	if err != nil {
 		return tr, 0, 0, err
@@ -324,22 +419,9 @@ func migrateTable(
 	case "oauth_pkce_sessions":
 		primaryKey = "session_id"
 	}
-	updates := make([]string, 0, len(cols))
-	for _, column := range cols {
-		if column != primaryKey {
-			updates = append(updates, column+" = excluded."+column)
-		}
-	}
-	conflictAction := "DO NOTHING"
-	if len(updates) > 0 {
-		conflictAction = "DO UPDATE SET " + strings.Join(updates, ", ")
-		// 铁血保护二代 54 款官方内置模型配方：迁移一代旧 recipes 表时严禁覆写 builtin=1 官方配方。
-		if table == "recipes" {
-			conflictAction += " WHERE recipes.builtin = 0"
-		}
-	}
-	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) %s", table, colList,
-		strings.Join(placeholders, ", "), primaryKey, conflictAction)
+	conflictAction, preserveCheckSQL, allowPreserve := buildConflictStrategy(table, cols, primaryKey)
+	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) %s",
+		quoteSQLIdent(table), colList, strings.Join(placeholders, ", "), quoteSQLIdent(primaryKey), conflictAction)
 
 	recoveredTokens := 0
 	recoveredVaults := 0
@@ -353,6 +435,25 @@ func migrateTable(
 		}
 		if err := rows.Scan(ptrs...); err != nil {
 			return tr, recoveredTokens, recoveredVaults, err
+		}
+
+		// 拦截 SQLite 源表中主键为 NULL 的损坏记录，避免破坏幂等或在 PostgreSQL 写入时崩溃。
+		if pkIdx, hasPK := colIndex[primaryKey]; hasPK && vals[pkIdx] == nil {
+			return tr, recoveredTokens, recoveredVaults, fmt.Errorf("一代源表 %s 第 %d 行主键 %s 为 NULL，已中止迁移以保护数据一致性", table, tr.SourceRows, primaryKey)
+		}
+
+		// PostgreSQL 目标库布尔列归一化：将 SQLite 扫描得到的 0/1 整数安全转换为 Go bool，防止 42804 类型失配回滚。
+		if dstDialect == db.DialectPostgres && len(boolCols) > 0 {
+			for i, colName := range cols {
+				if !boolCols[colName] {
+					continue
+				}
+				converted, convErr := normalizePostgresBoolValue(table, colName, vals[i])
+				if convErr != nil {
+					return tr, recoveredTokens, recoveredVaults, convErr
+				}
+				vals[i] = converted
+			}
 		}
 
 		// 将密文字段从一代 Fernet 解密并转存为二代 AES-256-GCM。
@@ -382,7 +483,7 @@ func migrateTable(
 			tr.SecretsReencrypted++
 		}
 
-		// 针对 system_settings 递归解密并重加密嵌套密文（default_proxy_encrypted 与 webhooks[].url_encrypted）。
+		// 针对 system_settings 递归解密并重加密嵌套密文（default_proxy_encrypted、hf_token_encrypted、google_oauth_client 与 webhooks）。
 		if table == "system_settings" {
 			keyIdx, hasKey := colIndex["key"]
 			valIdx, hasVal := colIndex["value_json"]
@@ -396,6 +497,27 @@ func migrateTable(
 				if reencCnt > 0 {
 					if !dryRun {
 						vals[valIdx] = nextJSON
+					}
+					tr.SecretsReencrypted += reencCnt
+				}
+			}
+		}
+
+		// 针对在途或存量 oauth_pkce_sessions 同步重加密 payload_json.proxy_encrypted。
+		if table == "oauth_pkce_sessions" {
+			if payloadIdx, hasPayload := colIndex["payload_json"]; hasPayload {
+				consumed := false
+				if cIdx, hasConsumed := colIndex["consumed"]; hasConsumed {
+					consumed = isTruthySQLVal(vals[cIdx])
+				}
+				rawPayload := anyToString(vals[payloadIdx])
+				nextPayload, reencCnt, pkceErr := reencryptOAuthPKCEPayload(rawPayload, consumed, srcVault, dstVault, dryRun)
+				if pkceErr != nil {
+					return tr, recoveredTokens, recoveredVaults, pkceErr
+				}
+				if reencCnt > 0 {
+					if !dryRun {
+						vals[payloadIdx] = nextPayload
 					}
 					tr.SecretsReencrypted += reencCnt
 				}
@@ -438,6 +560,10 @@ func migrateTable(
 		if !dryRun && dstTx != nil {
 			result, execErr := dstTx.ExecContext(ctx, insertSQL, vals...)
 			if execErr != nil {
+				lowerErr := strings.ToLower(execErr.Error())
+				if strings.Contains(lowerErr, "unique constraint") || strings.Contains(lowerErr, "duplicate key") {
+					return tr, recoveredTokens, recoveredVaults, fmt.Errorf("表 %s 写入触发非主键唯一约束冲突（可能目标库已存在同值但不同主键 %s 的记录，如 gateway_keys.key_hash 或 oauth_pkce_sessions.state），请排查冲突后重试: %w", table, primaryKey, execErr)
+				}
 				return tr, recoveredTokens, recoveredVaults, execErr
 			}
 			affected, countErr := result.RowsAffected()
@@ -446,13 +572,9 @@ func migrateTable(
 			}
 			if affected == 0 {
 				// 对已有主键或受保护的内置配方，确实保留了目标行才计作跳过。
-				if index, ok := colIndex[primaryKey]; ok {
+				if index, ok := colIndex[primaryKey]; ok && allowPreserve {
 					var found int
-					query := "SELECT 1 FROM " + table + " WHERE " + primaryKey + " = ?"
-					if table == "recipes" && len(updates) > 0 {
-						query += " AND builtin=1"
-					}
-					if checkErr := dstTx.QueryRowContext(ctx, query, vals[index]).Scan(&found); checkErr == nil && (table == "recipes" || len(updates) == 0) {
+					if checkErr := dstTx.QueryRowContext(ctx, preserveCheckSQL, vals[index]).Scan(&found); checkErr == nil {
 						tr.PreservedRows++
 					} else if checkErr != nil && !errors.Is(checkErr, sql.ErrNoRows) {
 						return tr, recoveredTokens, recoveredVaults, checkErr
@@ -487,10 +609,10 @@ func appendPhysicalOwner(groups *[]physicalOwnerGroup, path string, info os.File
 	})
 }
 
-func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, hasProfileCol bool, srcDir string) error {
-	query := "SELECT id, '' FROM accounts"
+func detectAccountExternalPathCollisions(ctx context.Context, srcDB sqlQuerier, hasProfileCol bool, srcDir string) error {
+	query := `SELECT "id", '' FROM "accounts" ORDER BY "id"`
 	if hasProfileCol {
-		query = "SELECT id, COALESCE(cli_profile_dir, '') FROM accounts"
+		query = `SELECT "id", COALESCE("cli_profile_dir", '') FROM "accounts" ORDER BY "id"`
 	}
 	rows, err := srcDB.QueryContext(ctx, query)
 	if err != nil {
@@ -508,17 +630,30 @@ func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, has
 		safeID := sanitizeIdent(accID)
 		if safeID != "" {
 			vaultFile := filepath.Clean(filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", safeID)))
-			if info, statErr := os.Stat(vaultFile); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-				appendPhysicalOwner(&vaultGroups, vaultFile, info, accID)
+			if info, statErr := os.Lstat(vaultFile); statErr == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("检测到账号 %s 的保险箱文件 %s 为符号链接，已安全拦截", accID, filepath.Base(vaultFile))
+				}
+				if info.Mode().IsRegular() && info.Size() > 0 {
+					appendPhysicalOwner(&vaultGroups, vaultFile, info, accID)
+				}
 			}
 		}
 		resolvedProfileDir, resErr := resolveAccountProfileDir(srcDir, accID, profDir)
 		if resErr != nil {
-			continue
+			return resErr
 		}
 		cleanProfileDir := filepath.Clean(resolvedProfileDir)
-		if info, statErr := os.Stat(cleanProfileDir); statErr == nil && info.IsDir() {
-			appendPhysicalOwner(&profileGroups, cleanProfileDir, info, accID)
+		if info, statErr := os.Lstat(cleanProfileDir); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("检测到账号 %s 的隔离目录 %s 为符号链接，已安全拦截", accID, filepath.Base(cleanProfileDir))
+			}
+			if info.IsDir() {
+				if err := ensurePathWithinRootNoSymlink(srcDir, cleanProfileDir); err != nil {
+					return fmt.Errorf("账号 %s 的隔离目录校验失败: %w", accID, err)
+				}
+				appendPhysicalOwner(&profileGroups, cleanProfileDir, info, accID)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -538,9 +673,16 @@ func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, has
 	return nil
 }
 
-// resolveAccountProfileDir 优先根据 accounts.cli_profile_dir 定位隔离目录（严格防范路径穿越），
+func containsControlChar(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
+// resolveAccountProfileDir 优先根据 accounts.cli_profile_dir 定位隔离目录（严格防范路径穿越与控制字符），
 // 仅在 cli_profile_dir 为空时回退至 cli_profiles/<sanitizeIdent(accID)>。
 func resolveAccountProfileDir(srcDir, accID, cliProfileDir string) (string, error) {
+	if containsControlChar(accID) || containsControlChar(cliProfileDir) {
+		return "", fmt.Errorf("账号 %q 或其 cli_profile_dir 包含非法控制字符", accID)
+	}
 	profilesRoot := filepath.Join(srcDir, "cli_profiles")
 	raw := strings.TrimSpace(cliProfileDir)
 	if raw != "" {
@@ -559,7 +701,10 @@ func resolveAccountProfileDir(srcDir, accID, cliProfileDir string) (string, erro
 			if base == "" || base == "." || base == ".." || strings.Contains(base, ":") || strings.ContainsAny(base, `/\`) {
 				return "", fmt.Errorf("账号 %s 的 cli_profile_dir 路径非法: %q", accID, raw)
 			}
-			return filepath.Join(profilesRoot, base), nil
+			folded := filepath.Join(profilesRoot, base)
+			slog.Warn("账号 cli_profile_dir 为源目录外绝对路径，已按隔离兼容规则折叠至源目录 cli_profiles 子目录",
+				"account_id", accID, "original_base", base, "folded_dir", folded)
+			return folded, nil
 		}
 		cleanedRel := filepath.Clean(filepath.FromSlash(slashed))
 		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
@@ -653,9 +798,9 @@ func recoverAccountExternalCredentialsEx(
 
 	mergedChanged := false
 
-	// 1. 尝试恢复一代 data/vault/account_<id>.enc（仅补缺，严禁覆写库内较新凭据；非不存在类读写故障必须报错中止）
+	// 1. 尝试恢复一代 data/vault/account_<id>.enc（仅补缺，严禁覆写库内较新凭据；非不存在类读写故障与符号链接必须报错中止）
 	vaultFile := filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", safeID))
-	rawBytes, readErr := os.ReadFile(vaultFile)
+	rawBytes, readErr := readRegularFileWithinRoot(srcDir, vaultFile)
 	if readErr != nil {
 		if !errors.Is(readErr, os.ErrNotExist) {
 			return "", false, false, fmt.Errorf("读取一代保险箱文件 %s 失败: %w", vaultFile, readErr)
@@ -678,7 +823,7 @@ func recoverAccountExternalCredentialsEx(
 	}
 
 	// 2. 尝试恢复一代隔离目录 keyring.enc 与原生 keyring_pass.cfg 中的 OAuth 令牌（优先 cli_profile_dir，仅补缺严禁以旧覆新）
-	if tokJSON, ok, kErr := readV1ProfileOAuthToken(profileDir, srcVault); kErr != nil {
+	if tokJSON, ok, kErr := readV1ProfileOAuthToken(srcDir, profileDir, srcVault); kErr != nil {
 		return "", fromVault, false, kErr
 	} else if ok && tokJSON != "" {
 		var parsed map[string]any
@@ -723,7 +868,8 @@ func recoverAccountExternalCredentialsEx(
 	return enc, fromVault, fromKeyring, nil
 }
 
-// reencryptSystemSettingValue 递归解密并重加密 system_settings 中的嵌套密文（默认出口代理与外部告警通道回调地址）。
+// reencryptSystemSettingValue 递归解密并重加密 system_settings 中的嵌套密文
+// （default_proxy_encrypted、hf_token_encrypted、google_oauth_client.client_secret_encrypted 与 webhooks）。
 // 当已知密文配置键 JSON 结构损坏或格式不符时必须返回错误，严禁静默透传旧密文与误报 IntegrityOK。
 func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.Vault, dryRun bool) (string, int, error) {
 	trimmed := strings.TrimSpace(rawJSON)
@@ -731,21 +877,21 @@ func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.V
 		return rawJSON, 0, nil
 	}
 	switch key {
-	case "default_proxy_encrypted":
+	case "default_proxy_encrypted", "hf_token_encrypted":
 		var encVal string
 		if err := json.Unmarshal([]byte(trimmed), &encVal); err != nil {
-			return "", 0, fmt.Errorf("解析 system_settings.default_proxy_encrypted JSON 字符串失败，拒绝静默透传旧密文: %w", err)
+			return "", 0, fmt.Errorf("解析 system_settings.%s JSON 字符串失败，拒绝静默透传旧密文: %w", key, err)
 		}
 		encVal = strings.TrimSpace(encVal)
 		if encVal == "" {
 			return rawJSON, 0, nil
 		}
 		if srcVault == nil {
-			return "", 0, errors.New("检测到一代加密默认出口代理（default_proxy_encrypted），但未找到一代主密钥")
+			return "", 0, fmt.Errorf("检测到一代加密配置项（%s），但未找到一代主密钥", key)
 		}
 		plain, err := srcVault.Decrypt(encVal)
 		if err != nil {
-			return "", 0, fmt.Errorf("解密 system_settings.default_proxy_encrypted 失败: %w", err)
+			return "", 0, fmt.Errorf("解密 system_settings.%s 失败: %w", key, err)
 		}
 		if dryRun || dstVault == nil {
 			return rawJSON, 1, nil
@@ -755,6 +901,47 @@ func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.V
 			return "", 0, err
 		}
 		outBytes, err := json.Marshal(reEnc)
+		if err != nil {
+			return "", 0, err
+		}
+		return string(outBytes), 1, nil
+
+	case "google_oauth_client":
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return "", 0, fmt.Errorf("解析 system_settings.google_oauth_client JSON 对象失败，拒绝静默透传旧密文: %w", err)
+		}
+		if len(obj) == 0 {
+			return rawJSON, 0, nil
+		}
+		rawVal, exists := obj["client_secret_encrypted"]
+		if !exists || rawVal == nil {
+			return rawJSON, 0, nil
+		}
+		rawEnc, ok := rawVal.(string)
+		if !ok {
+			return "", 0, errors.New("system_settings.google_oauth_client.client_secret_encrypted 密文字段类型异常，拒绝静默透传")
+		}
+		rawEnc = strings.TrimSpace(rawEnc)
+		if rawEnc == "" {
+			return rawJSON, 0, nil
+		}
+		if srcVault == nil {
+			return "", 0, errors.New("检测到一代加密谷歌 OAuth 客户端密钥（google_oauth_client.client_secret_encrypted），但未找到一代主密钥")
+		}
+		plain, err := srcVault.Decrypt(rawEnc)
+		if err != nil {
+			return "", 0, fmt.Errorf("解密 system_settings.google_oauth_client.client_secret_encrypted 失败: %w", err)
+		}
+		if dryRun || dstVault == nil {
+			return rawJSON, 1, nil
+		}
+		reEnc, err := dstVault.Encrypt(plain)
+		if err != nil {
+			return "", 0, err
+		}
+		obj["client_secret_encrypted"] = reEnc
+		outBytes, err := json.Marshal(obj)
 		if err != nil {
 			return "", 0, err
 		}
@@ -816,10 +1003,57 @@ func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.V
 	}
 }
 
-func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, bool, error) {
-	// 2a. Fernet 加密版 keyring.enc（键名 google-colab-cli\x1foauth_token；非不存在类读写故障必须中止）
+// reencryptOAuthPKCEPayload 对 oauth_pkce_sessions.payload_json 中的 proxy_encrypted 执行重加密。
+func reencryptOAuthPKCEPayload(rawJSON string, consumed bool, srcVault, dstVault *core.Vault, dryRun bool) (string, int, error) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return rawJSON, 0, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		if consumed {
+			return rawJSON, 0, nil
+		}
+		return "", 0, fmt.Errorf("解析在途 oauth_pkce_sessions.payload_json 失败，拒绝静默透传: %w", err)
+	}
+	rawVal, exists := obj["proxy_encrypted"]
+	if !exists || rawVal == nil {
+		return rawJSON, 0, nil
+	}
+	rawEnc, ok := rawVal.(string)
+	if !ok {
+		return "", 0, errors.New("oauth_pkce_sessions.payload_json.proxy_encrypted 密文字段类型异常，拒绝静默透传")
+	}
+	rawEnc = strings.TrimSpace(rawEnc)
+	if rawEnc == "" {
+		return rawJSON, 0, nil
+	}
+	if srcVault == nil {
+		return "", 0, errors.New("检测到加密的 oauth_pkce_sessions.payload_json.proxy_encrypted，但未找到一代主密钥")
+	}
+	plain, err := srcVault.Decrypt(rawEnc)
+	if err != nil {
+		return "", 0, fmt.Errorf("解密 oauth_pkce_sessions.payload_json.proxy_encrypted 失败: %w", err)
+	}
+	if dryRun || dstVault == nil {
+		return rawJSON, 1, nil
+	}
+	reEnc, err := dstVault.Encrypt(plain)
+	if err != nil {
+		return "", 0, err
+	}
+	obj["proxy_encrypted"] = reEnc
+	outBytes, err := json.Marshal(obj)
+	if err != nil {
+		return "", 0, err
+	}
+	return string(outBytes), 1, nil
+}
+
+func readV1ProfileOAuthToken(srcDir, profileDir string, srcVault *core.Vault) (string, bool, error) {
+	// 2a. Fernet 加密版 keyring.enc（键名 google-colab-cli\x1foauth_token；非不存在类读写故障与符号链接必须中止）
 	encPath := filepath.Join(profileDir, "keyring.enc")
-	rawBytes, err := os.ReadFile(encPath)
+	rawBytes, err := readRegularFileWithinRoot(srcDir, encPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", false, fmt.Errorf("读取加密隔离钥匙串 %s 失败: %w", encPath, err)
@@ -843,6 +1077,12 @@ func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, b
 		filepath.Join(profileDir, "AppData", "Local", "Python Keyring", "keyring_pass.cfg"),
 	}
 	for _, p := range candidates {
+		if chkErr := ensureRegularFileWithinRootNoSymlink(srcDir, p); chkErr != nil {
+			if errors.Is(chkErr, os.ErrNotExist) {
+				continue
+			}
+			return "", false, fmt.Errorf("校验隔离钥匙串配置文件 %s 失败: %w", p, chkErr)
+		}
 		val, ok, parseErr := parseKeyringPassINI(p, "google-colab-cli", "oauth_token")
 		if parseErr != nil {
 			return "", false, parseErr
@@ -854,9 +1094,20 @@ func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, b
 	return "", false, nil
 }
 
-// parseKeyringPassINI 解析 Python keyrings.alt PlaintextKeyring 的 INI 键值对，完整兼容多行折行续写与十六进制转义（如 _2D / _5F）。
+// parseKeyringPassINI 解析 Python keyrings.alt PlaintextKeyring 的 INI 键值对，
+// 完整兼容 UTF-8 BOM、等号与冒号分隔符、多行折行续写（含中间注释行）与十六进制转义（如 _2D / _5F）。
 // 仅在文件不存在时放行返回 ( "", false, nil )，其余打开、读取或扫描超限故障一律包装路径报错。
 func parseKeyringPassINI(path, section, key string) (string, bool, error) {
+	if info, lErr := os.Lstat(path); lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("检查隔离钥匙串配置文件 %s 失败: %w", path, lErr)
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("拒绝跟随符号链接隔离钥匙串配置文件 %s", path)
+	} else if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("隔离钥匙串配置路径 %s 不是常规文件", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -868,17 +1119,22 @@ func parseKeyringPassINI(path, section, key string) (string, bool, error) {
 
 	inSection := false
 	capturing := false
+	firstLine := true
 	var valBuilder strings.Builder
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		rawLine := scanner.Text()
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\ufeff")
+			firstLine = false
+		}
 		trimmed := strings.TrimSpace(rawLine)
 
-		// Python configparser 续行以空格或制表符缩进开头，且多行块内部允许出现空行。
+		// Python configparser 续行以空格或制表符缩进开头，且多行块内部允许出现空行与 # / ; 注释行。
 		if capturing {
-			if trimmed == "" {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
 				continue
 			}
 			if len(rawLine) > 0 && (rawLine[0] == ' ' || rawLine[0] == '\t') {
@@ -900,7 +1156,17 @@ func parseKeyringPassINI(path, section, key string) (string, bool, error) {
 		if !inSection {
 			continue
 		}
-		idx := strings.IndexByte(trimmed, '=')
+		eqIdx := strings.IndexByte(trimmed, '=')
+		colonIdx := strings.IndexByte(trimmed, ':')
+		idx := -1
+		switch {
+		case eqIdx > 0 && colonIdx > 0:
+			idx = min(eqIdx, colonIdx)
+		case eqIdx > 0:
+			idx = eqIdx
+		case colonIdx > 0:
+			idx = colonIdx
+		}
 		if idx <= 0 {
 			continue
 		}
@@ -972,7 +1238,7 @@ func resolveV1MasterKey(srcDir, explicitKey string) (string, error) {
 		return clean, nil
 	}
 	keyPath := filepath.Join(srcDir, "vault", "master.key")
-	b, err := os.ReadFile(keyPath)
+	b, err := readRegularFileWithinRoot(srcDir, keyPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
@@ -985,19 +1251,140 @@ func resolveV1MasterKey(srcDir, explicitKey string) (string, error) {
 	return "", nil
 }
 
-func targetColumns(ctx context.Context, conn *sql.DB, table string) ([]string, error) {
-	// table comes from AllV1Tables. Both PostgreSQL and SQLite return column
-	// metadata for an empty result without reading application rows.
-	rows, err := conn.QueryContext(ctx, "SELECT * FROM "+table+" LIMIT 0")
+func ensurePathWithinRootNoSymlink(srcRoot, targetPath string) error {
+	cleanRoot, err := filepath.EvalSymlinks(srcRoot)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("解析源目录真实路径失败: %w", err)
 	}
-	defer rows.Close()
-	return rows.Columns()
+	resolvedTarget, err := filepath.EvalSymlinks(targetPath)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(cleanRoot, resolvedTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("路径 %s 经符号链接逃逸源数据目录边界，已安全拦截", targetPath)
+	}
+	return nil
 }
 
-func inspectTableColumns(ctx context.Context, conn *sql.DB, table string) ([]string, bool, error) {
-	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+func ensureRegularFileWithinRootNoSymlink(srcRoot, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("拒绝跟随符号链接文件 %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("路径 %s 不是常规文件", path)
+	}
+	return ensurePathWithinRootNoSymlink(srcRoot, path)
+}
+
+func readRegularFileWithinRoot(srcRoot, path string) ([]byte, error) {
+	if err := ensureRegularFileWithinRootNoSymlink(srcRoot, path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+func targetTableSchema(ctx context.Context, dstStore *db.Store, table string) ([]string, map[string]bool, error) {
+	// table 仅来自 AllV1Tables 白名单；SQLite 与 PostgreSQL 对 LIMIT 0 查询均返回完整列元数据且零表扫描。
+	rows, err := dstStore.SQL.QueryContext(ctx, "SELECT * FROM "+quoteSQLIdent(table)+" LIMIT 0")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, nil, err
+	}
+	boolCols := make(map[string]bool)
+	if colTypes, ctErr := rows.ColumnTypes(); ctErr == nil {
+		for _, ct := range colTypes {
+			dbType := strings.ToUpper(strings.TrimSpace(ct.DatabaseTypeName()))
+			if dbType == "BOOL" || dbType == "BOOLEAN" || ct.ScanType() == reflect.TypeOf(true) {
+				boolCols[ct.Name()] = true
+			}
+		}
+	}
+	if dstStore.Dialect == db.DialectPostgres {
+		if infoRows, infoErr := dstStore.SQL.QueryContext(
+			ctx,
+			`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND data_type = 'boolean'`,
+			table,
+		); infoErr == nil {
+			for infoRows.Next() {
+				var colName string
+				if infoRows.Scan(&colName) == nil && colName != "" {
+					boolCols[colName] = true
+				}
+			}
+			_ = infoRows.Close()
+		}
+	}
+	return cols, boolCols, nil
+}
+
+func normalizePostgresBoolValue(table, col string, val any) (any, error) {
+	switch v := val.(type) {
+	case nil:
+		return nil, nil
+	case bool:
+		return v, nil
+	case int64:
+		return v != 0, nil
+	case int32:
+		return v != 0, nil
+	case int:
+		return v != 0, nil
+	case uint64:
+		return v != 0, nil
+	case uint32:
+		return v != 0, nil
+	case uint:
+		return v != 0, nil
+	case []byte:
+		return parsePostgresBoolString(table, col, string(v))
+	case string:
+		return parsePostgresBoolString(table, col, v)
+	default:
+		return nil, fmt.Errorf("表 %s 布尔列 %s 存在无法转换的值类型 %T", table, col, val)
+	}
+}
+
+func parsePostgresBoolString(table, col, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "t", "yes", "on":
+		return true, nil
+	case "0", "false", "f", "no", "off", "":
+		return false, nil
+	default:
+		return false, fmt.Errorf("表 %s 布尔列 %s 存在非法布尔文本值 %q", table, col, raw)
+	}
+}
+
+func isTruthySQLVal(val any) bool {
+	switch v := val.(type) {
+	case bool:
+		return v
+	case int64:
+		return v != 0
+	case int:
+		return v != 0
+	case []byte:
+		s := strings.ToLower(strings.TrimSpace(string(v)))
+		return s == "1" || s == "true" || s == "t"
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s == "1" || s == "true" || s == "t"
+	default:
+		return false
+	}
+}
+
+func inspectTableColumns(ctx context.Context, conn sqlQuerier, table string) ([]string, bool, error) {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", quoteSQLIdent(table)))
 	if err != nil {
 		return nil, false, err
 	}

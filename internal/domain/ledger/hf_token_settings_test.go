@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -47,8 +48,16 @@ func TestHFTokenEncryptedSettingsMaskAndBackupExclusion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("导出脱敏备份失败: %v", err)
 	}
-	if strings.Contains(snap.Settings.DefaultProxyMasked, fakeTok) || strings.Contains(snap.Settings.SiteTitle, fakeTok) {
-		t.Fatal("备份快照意外包含令牌明文")
+	rawSnapBytes, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("序列化备份快照失败: %v", err)
+	}
+	rawSnap := string(rawSnapBytes)
+	if strings.Contains(rawSnap, fakeTok) || strings.Contains(rawSnap, rawDB) {
+		t.Fatalf("脱敏备份快照意外泄露令牌明文或密文: %s", rawSnap)
+	}
+	if snap.Settings == nil || !snap.Settings.HasHFToken || snap.Settings.HFTokenMasked != "hf_****ABCD" {
+		t.Fatalf("脱敏备份应记录不可逆掩码以便跨机恢复提醒: %+v", snap.Settings)
 	}
 
 	// 4. 传空串清空令牌

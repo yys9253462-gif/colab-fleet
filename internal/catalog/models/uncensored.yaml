@@ -115,7 +115,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 8192}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-deepseek-v41-flash-abliterated-gguf"
-    name: "DeepSeek-R1 70B 去审查旗舰版（GGUF 满血直跑）"
+    name: "DeepSeek-R1-Distill 70B 去审查旗舰版（GGUF 满血直跑）"
     category: "uncensored"
     description: "Apache-2.0 开源 70B DeepSeek-R1 去审查 GGUF 旗舰版（实测 Q4_K_M 单片仅 39.60 GB，6 分钟极速落盘彻底告别 233GB 超大仓爆盘），A100 80GB / G4 Blackwell 96GB 全层满血流畅运行。"
     default_gpu: "G4-Blackwell-96GB"

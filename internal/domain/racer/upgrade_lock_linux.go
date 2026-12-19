@@ -2,6 +2,7 @@ package racer
 
 import (
 	"errors"
+	"log"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -12,9 +13,16 @@ import (
 func detectValidatingUpgrade() bool {
 	f, err := os.Open("/proc/self/exe")
 	if err != nil {
+		log.Printf("[星穹二代] 打开 /proc/self/exe 检测升级验证锁失败：%v", err)
 		return false
 	}
 	defer f.Close()
 	err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
-	return errors.Is(err, unix.EWOULDBLOCK)
+	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+		return true
+	}
+	if err != nil {
+		log.Printf("[星穹二代] 检测升级验证锁（flock）返回非预期错误：%v", err)
+	}
+	return false
 }

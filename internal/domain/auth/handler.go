@@ -387,7 +387,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 	type streamTicketInput struct {
 		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Body          struct {
-			Purpose string `json:"purpose" default:"racer_sse" doc:"流票据用途（racer_sse 或 workbench_ws）"`
+			Purpose string `json:"purpose,omitempty" default:"racer_sse" required:"false" doc:"流票据用途（racer_sse 或 workbench_ws，省略时默认 racer_sse）"`
 		}
 	}
 	type streamTicketOutput struct {

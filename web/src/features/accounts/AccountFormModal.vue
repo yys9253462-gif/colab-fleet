@@ -17,6 +17,7 @@ type AccountUpdateInput = components["schemas"]["AccountUpdateInput"];
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PROXY_URL_RE = /^(https?|socks5h?):\/\/\S+$/i;
+const MAX_INITIAL_CU = 1_000_000;
 
 const props = defineProps<{
   open: boolean;
@@ -91,19 +92,23 @@ function validateForm(): boolean {
   if (!isEdit.value) {
     if (!Number.isFinite(form.cu_balance) || form.cu_balance < 0) {
       fieldErrors.cu_balance = "初始余额必须为大于或等于 0 的有效数字";
+    } else if (form.cu_balance > MAX_INITIAL_CU) {
+      fieldErrors.cu_balance = `初始余额不能超过 ${MAX_INITIAL_CU.toLocaleString("zh-CN")} 计算单元`;
     }
   }
 
   if (!form.clear_proxy && cleanProxy && !PROXY_URL_RE.test(cleanProxy)) {
-    fieldErrors.proxy_url = "代理地址须以 http://、https:// 或 socks5:// 开头";
+    fieldErrors.proxy_url = "代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头";
   }
 
   return !fieldErrors.alias && !fieldErrors.email && !fieldErrors.cu_balance && !fieldErrors.proxy_url;
 }
 
+const dialogGeneration = ref(0);
 watch(
   () => [props.open, props.editing] as const,
   ([isOpen, acc]) => {
+    dialogGeneration.value += 1;
     if (!isOpen) return;
     clearFieldErrors();
     form.googleAI = acc ? manualPlan(acc) : "auto";
@@ -135,7 +140,7 @@ watch(
 );
 
 const saveMutation = useMutation({
-  mutationFn: async () => {
+  mutationFn: async (_submittedGen?: number) => {
     const cleanAlias = form.alias.trim();
     const cleanEmail = form.email.trim();
     const original = props.editing;
@@ -146,7 +151,7 @@ const saveMutation = useMutation({
       const payload: AccountUpdateInput = {};
       const isEmailLocked = Boolean(original.cli_managed || original.cli_web_oauth || original.has_credentials);
       if (cleanAlias !== original.alias.trim()) payload.alias = cleanAlias;
-      if (!isEmailLocked && cleanEmail !== original.email.trim()) {
+      if (!isEmailLocked && cleanEmail.toLowerCase() !== original.email.trim().toLowerCase()) {
         payload.email = cleanEmail;
         if (changingEmail.value && confirmOwnerChange.value) payload.confirm_node_owner_change = true;
       }
@@ -188,10 +193,12 @@ const saveMutation = useMutation({
       body: payload
     });
   },
-  onSuccess: (saved) => {
+  onSuccess: (saved, submittedGen?: number) => {
     if (saved) ui.notify("success", isEdit.value ? "账号信息已更新" : "账号已添加至保险库");
     else ui.notify("info", "账号信息没有变化");
-    emit("update:open", false);
+    if (submittedGen === undefined || (typeof dialogGeneration !== "undefined" && submittedGen === dialogGeneration.value)) {
+      emit("update:open", false);
+    }
     emit("saved");
   },
   onError: (err) => {
@@ -208,7 +215,7 @@ const saveMutation = useMutation({
 function handleSubmit(): void {
   if (saveMutation.isPending.value) return;
   if (!validateForm() || (changingEmail.value && !confirmOwnerChange.value)) return;
-  saveMutation.mutate();
+  saveMutation.mutate(dialogGeneration.value);
 }
 </script>
 
@@ -333,6 +340,7 @@ function handleSubmit(): void {
             type="number"
             inputmode="decimal"
             min="0"
+            max="1000000"
             step="0.5"
             class="nexus-input font-mono num-tabular"
             :aria-invalid="Boolean(fieldErrors.cu_balance)"

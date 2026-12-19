@@ -176,7 +176,14 @@ quarantined=(lab/run.rejected-*/rejected-1234567890123456790/keep)
 [[ -L ${quarantined[0]} && $(readlink "${quarantined[0]}") == "$work/outside" ]]
 grep -Fxq 'stop colab-fleet-update.service' events
 [[ $(grep -n 'disable --now colab-nexus-v2.service' events | cut -d: -f1) -lt $(grep -n 'disable --now colab-fleet-update.path' events | cut -d: -f1) ]]
-echo '通过：先停面板，后停更新监视和执行单元，清理拒收目录且不跟随链接'
+[[ $(grep -n 'disable --now colab-nexus-v2.service' events | cut -d: -f1) -lt $(grep -n 'proxy removed' events | cut -d: -f1) ]] || { echo 'S62 失败：停服必须先于移除域名反代' >&2; exit 1; }
+echo '通过：先停面板，后停更新监视和执行单元，再移除域名反代，清理拒收目录且不跟随链接'
+fresh
+rmdir lab/app/cli
+ln -s "$work/outside" lab/app/cli
+if run remove; then echo 'S62 失败：remove_install 未拦截 $app/cli 符号链接' >&2; exit 1; fi
+[[ -f outside/keep ]] || { echo 'S62 失败：remove_install 跟随 $app/cli 符号链接删了外部目标' >&2; exit 1; }
+echo '通过 S62：普通卸载拦截 $app/cli 符号链接且不伤外部文件'
 fresh
 mkdir lab/run/inbox/rejected-1234567890123456789
 run purge

@@ -80,6 +80,9 @@ func (a *Application) mountRoutes() {
 	r.Use(a.requestIDAndSecurityHeadersMiddleware)
 	r.Use(a.recoverPanicMiddleware)
 	r.Use(a.clientSourceMiddleware)
+	r.Use(a.authLockoutGuardMiddleware)
+	r.Use(a.v1InvalidKeyRateLimitMiddleware)
+	r.Use(a.highRiskAuditMiddleware)
 	r.Use(a.apiGzipMiddleware)
 
 	cfg := huma.DefaultConfig("星穹算力台二代接口契约", core.Version)
@@ -326,7 +329,8 @@ func (a *Application) registerSSHHostPinRoutes(api huma.API) {
 		prevCorrupted := errors.Is(prevErr, ErrSSHHostPinCorrupted)
 		sharedIDs, listErr := ListSSHNodeIDsForHost(ctx, a.Store, host, port)
 		if listErr != nil {
-			log.Printf("[星穹二代] 查询共享主机 %s 的关联自有 SSH 节点失败（回退当前节点）：%v", target, listErr)
+			log.Printf("[星穹二代] 查询共享主机 %s 的关联自有 SSH 节点失败，拒绝重置指纹以防漏断旧隧道：%v", target, listErr)
+			return nil, huma.Error500InternalServerError("查询共享主机关联节点失败，请稍后重试")
 		}
 		affectedIDs := make([]string, 0, len(sharedIDs)+1)
 		affectedIDs = append(affectedIDs, node.ID)

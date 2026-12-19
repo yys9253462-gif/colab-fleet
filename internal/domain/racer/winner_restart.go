@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -25,8 +26,10 @@ type pendingWinner struct {
 
 // 在等待同轮回执前保存，避免停机时只留下「已胜出」的日志却找不到实例。
 func (c *continuousRun) pinWinner(w *winnerEntry) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	card := w.res
 	rec := c.record(w.account.id)
 	claim := ReviewClaim{Kind: "legacy", PostIntent: true, ObservedAt: c.svc.nowUTC(), Endpoint: card.ColabEndpoint,
@@ -53,10 +56,23 @@ func (c *continuousRun) pinWinner(w *winnerEntry) error {
 		wonAt = c.owned.WonAt
 	}
 	c.owned = &pendingWinner{WonAt: wonAt, AccountID: w.account.id, Claim: claim, GPUType: card.GPUType, VRAMGB: card.VerifiedVRAMGB, DiskGB: card.DiskTotalGB, CUPerHour: card.CUPerHour}
-	return c.saveLocked(c.ctx)
+	c.rev++
+	snapRev := c.rev
+	cp := c.cloneReviewCheckpointLocked()
+	c.mu.Unlock()
+
+	if err := c.writeCheckpointSnapshot(c.ctx, cp, false); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if snapRev > c.flushedRev {
+		c.flushedRev = snapRev
+	}
+	c.mu.Unlock()
+	return nil
 }
 
-// 入池事务同时移除这张卡的标记，保留同轮其他仍要核对的回执。
+// 入池事务同时移除这张卡的标记，保留同轮其他仍要核对的回执与任务级全局等待计数。
 func (c *continuousRun) afterWinnerCommit(delayedWeb map[string]bool) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -79,20 +95,42 @@ func (c *continuousRun) afterWinnerCommit(delayedWeb map[string]bool) string {
 			records[id] = &item
 		}
 	}
-	raw, _ := json.Marshal(reviewCheckpoint{Accounts: records, Alerts: c.alerts, StaggerAccounts: c.staggerAccounts})
+	raw, _ := json.Marshal(reviewCheckpoint{
+		Accounts:        records,
+		Alerts:          c.alerts,
+		VaultBlocked:    c.vaultBlocked,
+		PoolRejects:     c.poolRejects,
+		StaggerAccounts: c.staggerAccounts,
+	})
 	return string(raw)
 }
 
 // 已核实释放或三次确认消失。写入失败时继续阻止派发，重启后仍可按原端点核对。
 func (c *continuousRun) clearWinner() error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	old := c.owned
 	c.owned = nil
-	if err := c.saveLocked(c.ctx); err != nil {
-		c.owned = old
+	c.rev++
+	snapRev := c.rev
+	cp := c.cloneReviewCheckpointLocked()
+	c.mu.Unlock()
+
+	if err := c.writeCheckpointSnapshot(c.ctx, cp, false); err != nil {
+		c.mu.Lock()
+		if c.owned == nil {
+			c.owned = old
+		}
+		c.mu.Unlock()
 		return err
 	}
+	c.mu.Lock()
+	if snapRev > c.flushedRev {
+		c.flushedRev = snapRev
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -127,11 +165,16 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 		// v2.2.42 还未记录补登记起点，为其留一次完整的复核窗口。
 		c.mu.Lock()
 		p.WonAt = c.svc.nowUTC()
-		err := c.saveLocked(ctx)
+		c.rev++
+		targetRev := c.rev
 		c.mu.Unlock()
-		if err != nil {
+		if err := c.flushCheckpoint(ctx, targetRev); err != nil {
 			return nil, false
 		}
+	}
+	winnerSince := p.WonAt
+	if !p.Claim.ObservedAt.IsZero() && (winnerSince.IsZero() || p.Claim.ObservedAt.Before(winnerSince)) {
+		winnerSince = p.Claim.ObservedAt
 	}
 	missing := 0
 	started := time.Now()
@@ -146,11 +189,14 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 		var alias string
 		var stopped bool
 		if err == nil {
-			err = c.svc.store.Reader().QueryRowContext(ctx, `SELECT alias,EXISTS(SELECT 1 FROM pool_nodes WHERE mode=? AND source_type='colab' AND account_id=? AND colab_endpoint=? AND status='stopped') FROM accounts WHERE id=?`, c.mode, p.AccountID, p.Claim.Endpoint, p.AccountID).Scan(&alias, &stopped)
+			err = c.svc.store.Reader().QueryRowContext(ctx, `SELECT alias FROM accounts WHERE id=?`, p.AccountID).Scan(&alias)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, c.finishUnlocated("原账号已删除")
 			}
-			if stopped {
+			if err == nil {
+				stopped, err = hasCurrentWinnerStoppedInPool(ctx, c.svc.store.Reader(), c.mode, p.AccountID, p.Claim.Endpoint, winnerSince)
+			}
+			if err == nil && stopped {
 				c.released(p.AccountID, p.Claim.Endpoint)
 				if c.clearWinner() == nil {
 					alert(p.AccountID, errWinnerStopped.Error())
@@ -200,6 +246,7 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 									}
 									continue
 								}
+								relID := c.svc.trackActiveRelease(c.id, item.AccountID, item.ColabEndpoint, item.AllocatedRegion, true)
 								ok, relErr := c.svc.releaseWithGuard(ctx, ReleaseRequest{
 									Reviewed:           true,
 									AccountID:          item.AccountID,
@@ -211,6 +258,7 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 									Mode:               c.mode,
 									ManagedCLI:         true,
 								})
+								c.svc.untrackActiveRelease(relID)
 								for {
 									if clearErr := c.setWinnerReleasing(false); clearErr == nil {
 										break
@@ -223,7 +271,7 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 								}
 								if ok && relErr == nil {
 									item.Mode = c.mode
-									_ = c.svc.reconcileReleasedPeer(ctx, p.WonAt, &item)
+									_ = c.svc.reconcileReleasedPeer(ctx, winnerSince, &item)
 									c.finishEndpoint(p.AccountID, p.Claim.Endpoint, true)
 									if c.clearWinner() == nil {
 										alert(p.AccountID, "恢复胜卡端点 "+p.Claim.Endpoint+" 时官方 CLI 本地会话名已丢失，已拒绝入池并完成双重核对释放。")
@@ -243,7 +291,7 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 			}
 		}
 		if card != nil {
-			return &winnerEntry{account: candidateAccount{id: p.AccountID, alias: alias}, res: card, rechecked: true, checkpointed: true}, true
+			return &winnerEntry{account: candidateAccount{id: p.AccountID, alias: alias}, res: card, rechecked: true, checkpointed: true, allocatedAt: winnerSince}, true
 		}
 		if absent && time.Since(started) >= 30*time.Second {
 			missing++
@@ -267,9 +315,53 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 	return nil, false
 }
 
+// isHistoricVerifiedStoppedRetention 判断 pool_nodes 中一条 status='stopped' 行
+// 是否属于严格早于本轮分配/任务起点的 72 小时历史已确认停机留痕（可安全允许端点复用）；
+// 若未确认停机（verified_stopped != 1）、缺少有效时间戳、或停机时刻不早于起点，一律保守视为本轮已被释放。
+func isHistoricVerifiedStoppedRetention(verifiedStopped int, stoppedAt string, since time.Time) bool {
+	if verifiedStopped != 1 || since.IsZero() {
+		return false
+	}
+	ts, ok := core.ParseUTCTimestamp(strings.TrimSpace(stoppedAt))
+	if !ok {
+		return false
+	}
+	return ts.Before(since)
+}
+
+func hasCurrentWinnerStoppedInPool(ctx context.Context, reader taskHistoryReader, mode, accountID, endpoint string, since time.Time) (bool, error) {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return false, nil
+	}
+	rows, err := reader.QueryContext(ctx,
+		`SELECT COALESCE(verified_stopped,0), COALESCE(stopped_at,'')
+		 FROM pool_nodes
+		 WHERE mode=? AND source_type='colab' AND account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND status='stopped'`,
+		mode, accountID, ep)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var verified int
+		var stoppedAt string
+		if err := rows.Scan(&verified, &stoppedAt); err != nil {
+			return false, err
+		}
+		if !isHistoricVerifiedStoppedRetention(verified, stoppedAt, since) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 // 在获得所有权的同一事务中扣除旧执行者最后活动到此次接管之间的空档。
 // 优雅挂起会清空心跳，改用挂起日志。仲裁和匿名归属线索仍按真实时间过期。
 func resumeRecoveryWindow(raw, beat string, logs []RacerLogEntry, now time.Time) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return raw, nil
+	}
 	var cp reviewCheckpoint
 	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
 		return "", errors.New("原任务核对记录不可用")

@@ -45,16 +45,11 @@ func probePort80Symptom(ctx context.Context, ip string, sites []localSite) strin
 	const probePath = "/.well-known/acme-challenge/colab-fleet-probe"
 	var chosen localSite
 	var res *http.Response
-	var probeCtx context.Context
-	var cancel context.CancelFunc
 	for _, site := range sites {
 		if site.httpAddr == "" {
 			continue
 		}
-		if cancel != nil {
-			cancel()
-		}
-		probeCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://"+ip+probePath, nil)
 		if err != nil {
 			cancel()
@@ -74,11 +69,10 @@ func probePort80Symptom(ctx context.Context, ip string, sites []localSite) strin
 		if err == nil {
 			chosen = site
 			res = resp
+			cancel()
 			break
 		}
-	}
-	if cancel != nil {
-		defer cancel()
+		cancel()
 	}
 	if res == nil {
 		if len(sites) == 0 {
@@ -102,15 +96,30 @@ func probePort80Symptom(ctx context.Context, ip string, sites []localSite) strin
 			target = loc.Scheme + "://" + loc.Host
 		}
 		if loc != nil && loc.Scheme == "https" && loc.Hostname() == ip && site.httpsAddr != "" {
-			httpsErr := probeHTTPSHandshake(probeCtx, ip, site.httpsAddr, probePath)
+			// 为 443 端口探测分配独立 2 秒子上下文，避免复用已近耗尽的 80 探测上下文导致误诊。
+			httpsCtx, httpsCancel := context.WithTimeout(ctx, 2*time.Second)
+			httpsErr := probeHTTPSHandshake(httpsCtx, ip, site.httpsAddr, probePath)
+			httpsCancel()
 			if httpsErr != nil {
-				return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s，但 443 端口加密握手失败（当前反代未给该公网 IP 配置证书或放行明文验证路径）", srvNote, status, target)
+				return classifyHTTPSProbeSymptom(srvNote, status, target, httpsErr)
 			}
 			return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s，但未提供静态验证文件", srvNote, status, target)
 		}
 		return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s（公网 IP 未保留明文验证路径）", srvNote, status, target)
 	}
 	return fmt.Sprintf("80 端口%s返回 HTTP %d（未提供 /.well-known/acme-challenge/ 静态验证文件）", srvNote, status)
+}
+
+func classifyHTTPSProbeSymptom(srvNote string, status int, target string, httpsErr error) string {
+	var netErr net.Error
+	if errors.Is(httpsErr, context.DeadlineExceeded) || (errors.As(httpsErr, &netErr) && netErr.Timeout()) {
+		return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s，但 443 端口连接或握手超时（可能未放行 443 防火墙或安全组）", srvNote, status, target)
+	}
+	lower := strings.ToLower(httpsErr.Error())
+	if strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused") {
+		return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s，但 443 端口拒绝连接（当前未监听 443 服务）", srvNote, status, target)
+	}
+	return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s，但 443 端口加密握手失败（当前反代未给该公网 IP 配置证书或放行明文验证路径）", srvNote, status, target)
 }
 
 func probeHTTPSHandshake(ctx context.Context, ip, httpsAddr, probePath string) error {

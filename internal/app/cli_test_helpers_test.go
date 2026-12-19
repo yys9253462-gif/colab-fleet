@@ -6,6 +6,10 @@ import (
 	"testing"
 )
 
+func init() {
+	allowLoopbackStubForTest = true
+}
+
 // privateCLITempDir 创建权限严格为 0700 的私有临时目录供官方命令行测试使用，
 // 避免标准 Linux umask 0022 下裸 t.TempDir() 默认 0755 权限触发 NewCLIProfile 私有目录校验失败。
 func privateCLITempDir(t *testing.T) string {

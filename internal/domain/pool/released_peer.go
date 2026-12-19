@@ -20,12 +20,14 @@ func RemoveReleasedPeerInTx(ctx context.Context, tx *sql.Tx, account, endpoint, 
 // 供调用方在事务提交后联动广播跨副本隧道与缓存失效。
 func RemoveReleasedPeerInTxWithIDs(ctx context.Context, tx *sql.Tx, account, endpoint, session string, roundStarted time.Time) ([]string, error) {
 	now := core.UTCNowISO()
+	cleanAccount := strings.TrimSpace(account)
+	cleanEndpoint := strings.TrimSpace(endpoint)
 	rows, err := tx.QueryContext(ctx, `DELETE FROM pool_nodes
-		WHERE source_type='colab' AND mode='live' AND account_id=? AND colab_endpoint=? AND COALESCE(cli_session_name,'')=?
+		WHERE source_type='colab' AND mode='live' AND account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND COALESCE(cli_session_name,'')=?
 		  AND (id LIKE 'node-colab-%' OR id LIKE 'node-orphan-%' OR id LIKE 'node-adopt-%')
 		  AND status IN ('running','warm','orphan') AND created_at>=? AND created_at<=?
 		  AND NOT EXISTS (SELECT 1 FROM racer_tasks t WHERE t.winner_node_id=pool_nodes.id)
-		RETURNING id,name`, account, endpoint, session, roundStarted.UTC().Format(time.RFC3339), now)
+		RETURNING id,name`, cleanAccount, cleanEndpoint, session, roundStarted.UTC().Format(time.RFC3339), now)
 	if err != nil {
 		return nil, err
 	}
@@ -42,8 +44,6 @@ func RemoveReleasedPeerInTxWithIDs(ctx context.Context, tx *sql.Tx, account, end
 	if err := rows.Err(); err != nil || len(nodes) == 0 {
 		return nil, err
 	}
-	cleanAccount := strings.TrimSpace(account)
-	cleanEndpoint := strings.TrimSpace(endpoint)
 	meta := map[string]any{
 		"mode":             string(core.ModeLive),
 		"verified_stopped": true,

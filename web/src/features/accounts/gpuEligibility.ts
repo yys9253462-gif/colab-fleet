@@ -39,3 +39,23 @@ export function preferredRaceTier(acc: AccountOut): string | undefined {
   return fallbackTiers.find(tier => gpuEligibility(acc, tier) === "allowed")
     ?? fallbackTiers.find(tier => gpuEligibility(acc, tier) === "unknown");
 }
+
+/**
+ * 判断账号是否属于 Pro 档或 H100 受限档位（Google 当前对 G4 优先放卡给 Pro+/Ultra，此类账号单选 G4 易排队或返回无库存）。
+ */
+export function isProG4RiskAccount(acc: AccountOut | null | undefined): boolean {
+  if (!acc || gpuEligibility(acc, "G4") === "denied") return false;
+  const subTier = (acc.entitlements?.subscription_tier || "").trim().toLowerCase();
+  const h100Denied = gpuEligibility(acc, "H100") === "denied";
+  if (h100Denied) return true;
+  if (subTier === "pro") return true;
+  return false;
+}
+
+/**
+ * 在仅单选 G4 目标档位时，找出参与账号中属于 Pro 档或无 H100 权限的高排队风险账号（仅用于非阻断提示）。
+ */
+export function findProG4RiskAccounts(accounts: readonly AccountOut[], gpuTargets: readonly string[]): AccountOut[] {
+  if (!gpuTargets.length || !gpuTargets.every((tier) => family(tier) === "G4")) return [];
+  return accounts.filter((acc) => isProG4RiskAccount(acc));
+}

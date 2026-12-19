@@ -95,7 +95,7 @@ const strength = computed<PasswordStrength>(() => {
     };
   }
   if (setupLengthError.value) {
-    return { score: 1, label: "长度不符", barColor: "bg-rose-500", textColor: "text-rose-500 dark:text-rose-400", tip: setupLengthError.value };
+    return { score: 1, label: "长度不符", barColor: "bg-rose-500", textColor: "text-rose-700 dark:text-rose-400", tip: setupLengthError.value };
   }
   const len = Array.from(pwd).length;
   let score = 0;
@@ -107,7 +107,7 @@ const strength = computed<PasswordStrength>(() => {
 
   const clamped = Math.max(1, Math.min(4, score)) as 1 | 2 | 3 | 4;
   if (clamped === 1) {
-    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-500 dark:text-rose-400", tip: "建议混用字母与数字" };
+    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-700 dark:text-rose-400", tip: "建议混用字母与数字" };
   }
   if (clamped === 2) {
     return { score: 2, label: "尚可", barColor: "bg-amber-500", textColor: "text-amber-600 dark:text-amber-300", tip: "满足基础安全要求" };
@@ -244,7 +244,7 @@ async function handleSubmit() {
           <p class="mb-4 text-lg font-semibold">混合显卡与多模态模型工作台</p>
           <div class="brand-capabilities text-xs text-blue-100">
             <span><Zap />六档显卡</span>
-            <span><Blocks />54 款配方</span>
+            <span><Blocks />71 款配方</span>
             <span><Network />统一网关</span>
           </div>
         </div>
@@ -333,11 +333,11 @@ async function handleSubmit() {
               <label for="confirm-password" class="block text-xs font-medium text-nexus-secondary">
                 确认口令
               </label>
-              <span v-if="confirmMatched" class="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-500">
+              <span v-if="confirmMatched" class="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2 class="h-3 w-3" />
                 一致
               </span>
-              <span v-else-if="confirmMismatch" class="text-[11px] font-medium text-rose-500">
+              <span v-else-if="confirmMismatch" class="text-[11px] font-medium text-rose-700 dark:text-rose-400">
                 不一致
               </span>
             </div>
@@ -449,7 +449,7 @@ async function handleSubmit() {
   background-size: 22px 22px;
   mask-image: radial-gradient(ellipse at center, #000, transparent 87%);
 }
-.theme-switch { position: absolute; right: 24px; top: 20px; }
+.theme-switch { position: absolute; right: max(24px, env(safe-area-inset-right)); top: max(20px, env(safe-area-inset-top)); }
 .login-panel {
   display: grid;
   width: min(100%, 1024px);
@@ -573,7 +573,7 @@ async function handleSubmit() {
   .globe { width: 244px; top: 48%; left: 94%; }
   .entry-form { padding: 30px 26px; }
   .auth-stage { padding-inline: 16px; }
-  .theme-switch { right: 16px; top: 15px; }
+  .theme-switch { right: max(16px, env(safe-area-inset-right)); top: max(15px, env(safe-area-inset-top)); }
 }
 @media (max-width: 359px), (max-height: 760px) and (max-width: 840px) {
   .entry-symbol { display: none; }
@@ -587,7 +587,7 @@ async function handleSubmit() {
   .entry-form { padding-block: 23px; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .entry-form > div, .entry-form form, .entry-form > p { animation: nexus-page-enter 320ms var(--nexus-ease) both; }
+  .entry-form > div, .entry-form form, .entry-form > p { animation: nexus-page-enter 320ms var(--nexus-ease) backwards; }
   .entry-form form { animation-delay: 75ms; }
   .entry-form > p { animation-delay: 150ms; }
 }

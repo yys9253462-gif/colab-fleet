@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -100,11 +102,18 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 	}
 	var best *OpenAIModelObject
 	bestLevel := 0
+	shortCandidates := make(map[string]string)
 	for _, m := range filterModelsForKey(models, key) {
 		if strings.Contains(modelID, "/") && !strings.EqualFold(m.ID, modelID) {
 			continue
 		}
 		lvl := modelNameMatchLevel(m.ID, modelID)
+		if lvl == 2 {
+			normKey := strings.ToLower(strings.TrimSpace(m.ID))
+			if _, exists := shortCandidates[normKey]; !exists {
+				shortCandidates[normKey] = m.ID
+			}
+		}
 		if lvl > bestLevel {
 			cp := m
 			best = &cp
@@ -113,6 +122,15 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+	}
+	if bestLevel == 2 && len(shortCandidates) > 1 {
+		names := make([]string, 0, len(shortCandidates))
+		for _, n := range shortCandidates {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		_ = writeRouteError(w, &AmbiguousModelError{Model: modelID, Candidates: names})
+		return
 	}
 	if best != nil {
 		writeJSON(w, http.StatusOK, *best)
@@ -127,7 +145,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if r == nil {
 		return
 	}
-	payload, err := readJSONMap(w, r)
+	payload, err := readJSONMapUseNumber(w, r)
 	if err != nil {
 		writeJSONBodyReadError(w, "openai", err)
 		return
@@ -152,6 +170,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	mode := string(s.RuntimeMode(r.Context()))
 	cfg, _ := s.GetConfig(r.Context())
 	affinityKey := extractChatAffinityKey(r.Header, normPayload)
 	targets, strategy, rErr := s.resolveModelTargetsWithAffinity(r.Context(), cfg, modelName, "chat", key.AllowedModels, affinityKey)
@@ -161,15 +180,15 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-chat", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code,
+			RoutingStrategy: strategy, StatusCode: code, Mode: mode,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
 		return
 	}
 
-	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
+	if mode == string(core.ModeSimulation) {
 		s.serveSimulationChat(w, r, key, targets[0], strategy, normPayload, isStream, started)
 		return
 	}
@@ -178,20 +197,54 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "chat")
 	streamHeaderTimeout := s.effectiveStreamHeaderTimeout(cfg.TimeoutSeconds)
 	streamIdleTimeout := s.effectiveStreamIdleTimeout(cfg.TimeoutSeconds)
+	failoverBase := timeout
+	if isStream {
+		failoverBase = streamHeaderTimeout
+	}
+	failoverDeadline := started.Add(computeFailoverBudget(failoverBase, maxAttempts))
 
 	var lastErr error
 	var lastNodeID string
+	attempted := 0
+	skippedByCircuit := 0
 	for i := 0; i < maxAttempts; i++ {
+		if i > 0 && time.Until(failoverDeadline) <= 0 {
+			break
+		}
 		target := targets[i]
+		attemptTimeout := timeout
+		attemptHeaderTimeout := streamHeaderTimeout
+		if maxAttempts > 1 {
+			if rem := time.Until(failoverDeadline); rem > 0 {
+				if rem < attemptTimeout {
+					attemptTimeout = rem
+				}
+				if rem < attemptHeaderTimeout {
+					attemptHeaderTimeout = rem
+				}
+			}
+		}
+		probeTTL := attemptTimeout
+		if isStream {
+			probeTTL = max(attemptHeaderTimeout, streamIdleTimeout)
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, probeTTL)
+		if !cbOK {
+			skippedByCircuit++
+			continue
+		}
+		attempted++
 		lastNodeID = target.NodeID
 		if isStream {
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
-				defer release()
-				return s.forwardChatStreamWithPolicy(w, r, key, target, strategy, normPayload, policy, streamHeaderTimeout, streamIdleTimeout, started)
+				var releaseOnce sync.Once
+				releaseInFlight := func() { releaseOnce.Do(release) }
+				defer releaseInFlight()
+				return s.forwardChatStreamWithHooks(w, r, key, target, strategy, normPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
 			}()
 			if sErr == nil {
-				s.RecordNodeSuccess(target.NodeID)
+				s.recordNodeSuccessWithToken(cbTok)
 				return
 			}
 			lastErr = sErr
@@ -199,50 +252,66 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				// 响应头已发往客户端，绝不重发响应；但上游流中 502 断流/坏帧或 504 空闲超时需计入熔断计数，防坏节点成为流式黑洞。
 				var upErr *UpstreamStatusError
 				if errors.As(sErr, &upErr) && upErr.ShouldTripCircuit {
-					s.RecordNodeFailure(r.Context(), target.NodeID, upErr.Message)
+					s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+				} else {
+					s.releaseCircuitProbe(cbTok)
 				}
 				return
 			}
 		} else {
 			sErr := func() error {
 				release := s.beginNodeInFlight(target.NodeID)
-				defer release()
-				return s.forwardChatUnaryWithPolicy(w, r, key, target, strategy, normPayload, policy, timeout, started)
+				var releaseOnce sync.Once
+				releaseInFlight := func() { releaseOnce.Do(release) }
+				defer releaseInFlight()
+				return s.forwardChatUnaryWithHooks(w, r, key, target, strategy, normPayload, policy, attemptTimeout, started, releaseInFlight)
 			}()
 			if sErr == nil {
-				s.RecordNodeSuccess(target.NodeID)
+				s.recordNodeSuccessWithToken(cbTok)
 				return
 			}
 			lastErr = sErr
 		}
 
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: mode,
 		}) {
+			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		// BUG-87 核心铁律：单模型 HTTP 4xx/500 直接透传原状态码与可读中文提示，严禁包装为 502 或熔断整张显卡节点。
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
-			s.LogRequest(r.Context(), GatewayRequestLog{
+			s.releaseCircuitProbe(cbTok)
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: mode,
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
 		// 仅断连/超时/502/503/504 网关级故障计入节点熔断，并尝试切换下一健康候选节点。
-		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
+		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if attempted == 0 && skippedByCircuit > 0 {
+		code := writeRouteError(w, ErrNoHealthyNodes)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-chat", Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: code, Mode: mode,
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
+		})
+		return
 	}
 
 	errMsg := "全部候选节点上游调用失败"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
 	}
-	s.LogRequest(r.Context(), GatewayRequestLog{
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-chat", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
@@ -299,6 +368,21 @@ func (s *Service) forwardChatUnaryWithPolicy(
 	timeout time.Duration,
 	started time.Time,
 ) error {
+	return s.forwardChatUnaryWithHooks(w, r, key, target, strategy, origPayload, policy, timeout, started, nil)
+}
+
+func (s *Service) forwardChatUnaryWithHooks(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy string,
+	origPayload map[string]any,
+	policy chatToolPolicy,
+	timeout time.Duration,
+	started time.Time,
+	onBeforeLog func(),
+) error {
 	upCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
@@ -308,16 +392,17 @@ func (s *Service) forwardChatUnaryWithPolicy(
 	}
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("上游推理节点连接异常：%s", RedactSecretText(err.Error()))
+		return errors.New(formatUpstreamConnError("上游推理节点", err))
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		return ClassifyUpstreamHTTPStatus("对话推理引擎", resp.StatusCode, errBody)
+	}
 	rawBody, err := readBodyWithLimit(resp.Body, 16*1024*1024)
 	if err != nil {
 		return fmt.Errorf("读取上游对话响应失败：%w", err)
-	}
-	if resp.StatusCode >= 400 {
-		return ClassifyUpstreamHTTPStatus("对话推理引擎", resp.StatusCode, rawBody)
 	}
 
 	respObj, err := decodeChatCompletion(rawBody)
@@ -330,17 +415,21 @@ func (s *Service) forwardChatUnaryWithPolicy(
 	promptTok, compTok := unaryChatUsage(origPayload, respObj)
 	modelName, _ := origPayload["model"].(string)
 	latency := time.Since(started).Milliseconds()
+	mode := string(s.RuntimeMode(r.Context()))
 
-	// 先把结果返回给客户端，再写计量日志：写库需要等唯一写连接，不应计入客户端耗时。
+	// 先把结果返回给客户端并释放在途并发计数，再写计量日志：写库排队不应计入客户端耗时与节点并发压力。
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
+	w.Header().Set("X-Nexus-Mode", mode)
 	writeJSON(w, http.StatusOK, respObj)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush() // 不刷出的话响应要等处理函数返回（即日志写完）才真正发出
 	}
+	if onBeforeLog != nil {
+		onBeforeLog()
+	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
+		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: mode,
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		LatencyMS: latency,
 		timings:   engineTimings(target.DeploymentID, respObj),
@@ -359,7 +448,7 @@ func (s *Service) forwardChatStream(
 	idleTimeout time.Duration,
 	started time.Time,
 ) (bool, error) {
-	return s.forwardChatStreamWithPolicy(w, r, key, target, strategy, origPayload, extractChatToolPolicy(origPayload), headerTimeout, idleTimeout, started)
+	return s.forwardChatStreamWithHooks(w, r, key, target, strategy, origPayload, extractChatToolPolicy(origPayload), headerTimeout, idleTimeout, started, nil)
 }
 
 func (s *Service) forwardChatStreamWithPolicy(
@@ -373,6 +462,22 @@ func (s *Service) forwardChatStreamWithPolicy(
 	headerTimeout time.Duration,
 	idleTimeout time.Duration,
 	started time.Time,
+) (bool, error) {
+	return s.forwardChatStreamWithHooks(w, r, key, target, strategy, origPayload, policy, headerTimeout, idleTimeout, started, nil)
+}
+
+func (s *Service) forwardChatStreamWithHooks(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy string,
+	origPayload map[string]any,
+	policy chatToolPolicy,
+	headerTimeout time.Duration,
+	idleTimeout time.Duration,
+	started time.Time,
+	onBeforeLog func(),
 ) (bool, error) {
 	resp, cancelStream, err := s.openUpstreamStream(r.Context(), headerTimeout, func(upCtx context.Context) (*http.Request, error) {
 		return s.buildChatUpstreamRequest(upCtx, target, origPayload)
@@ -390,11 +495,12 @@ func (s *Service) forwardChatStreamWithPolicy(
 		return false, err
 	}
 
+	mode := string(s.RuntimeMode(r.Context()))
 	setSSEHeaders(w)
 	refreshStreamDeadline(w)
 	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
+	w.Header().Set("X-Nexus-Mode", mode)
 	w.WriteHeader(http.StatusOK)
 	flushErr := flushStream(w)
 
@@ -404,8 +510,8 @@ func (s *Service) forwardChatStreamWithPolicy(
 
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	accRunes := 0
-	usagePrompt, usageComp := -1, -1
-	hasDirectPrompt, hasDirectComp := false, false
+	frameSeq := 0
+	usageTracker := newStreamUsageTracker(-1)
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
 	streamErrType := ""
@@ -417,7 +523,10 @@ func (s *Service) forwardChatStreamWithPolicy(
 
 	writeExtraChunk := func(extra map[string]any) error {
 		_, chunkTxt := mirrorChatChunk(extra)
-		accRunes += utf8.RuneCountInString(chunkTxt)
+		if nRunes := utf8.RuneCountInString(chunkTxt); nRunes > 0 {
+			accRunes += nRunes
+			usageTracker.markOutput(frameSeq)
+		}
 		encoded, encErr := marshalJSONNoEscape(extra)
 		if encErr != nil {
 			return encErr
@@ -434,7 +543,7 @@ func (s *Service) forwardChatStreamWithPolicy(
 		cancelStream()
 	}
 	for streamStatus == http.StatusOK {
-		line, readErr := readStreamLine(reader)
+		line, readErr := readStreamLineWithProgress(reader, watchdog.Reset)
 		if errors.Is(readErr, errStreamLineTooLong) {
 			streamStatus, streamErrMsg = http.StatusBadGateway, readErr.Error()
 			break
@@ -474,6 +583,7 @@ func (s *Service) forwardChatStreamWithPolicy(
 					sawDone = true
 					trimmed += "\n"
 				} else {
+					frameSeq++
 					chunk, err := decodeChatChunk(raw)
 					chunkObj = chunk
 					if err != nil {
@@ -492,21 +602,7 @@ func (s *Service) forwardChatStreamWithPolicy(
 					sawChoices = sawChoices || len(choices) > 0
 					timings.observeChunk(target.DeploymentID, chunk, sawChoices)
 					if usage, ok := chunk["usage"].(map[string]any); ok {
-						pt, ct := reportedChatCounts(usage)
-						total := reportedTokenCount(usage, "total_tokens")
-						if pt >= 0 {
-							usagePrompt = pt
-							hasDirectPrompt = true
-						}
-						if ct >= 0 {
-							usageComp = ct
-							hasDirectComp = true
-						}
-						if !hasDirectComp && usagePrompt >= 0 && total >= usagePrompt {
-							usageComp = total - usagePrompt
-						} else if !hasDirectPrompt && usageComp >= 0 && total >= usageComp {
-							usagePrompt = total - usageComp
-						}
+						usageTracker.observe(usage, frameSeq)
 					}
 					var preChunks []map[string]any
 					preChunks, normChanged, suppressCurrent = toolNorm.processChunk(chunkObj)
@@ -538,7 +634,10 @@ func (s *Service) forwardChatStreamWithPolicy(
 					mirrored := trimmed
 					if chunkObj != nil {
 						mirrorChanged, chunkTxt := mirrorChatChunk(chunkObj)
-						accRunes += utf8.RuneCountInString(chunkTxt)
+						if nRunes := utf8.RuneCountInString(chunkTxt); nRunes > 0 {
+							accRunes += nRunes
+							usageTracker.markOutput(frameSeq)
+						}
 						if normChanged || mirrorChanged {
 							if encoded, encErr := marshalJSONNoEscape(chunkObj); encErr == nil {
 								mirrored = "data: " + string(encoded)
@@ -597,8 +696,8 @@ func (s *Service) forwardChatStreamWithPolicy(
 				errCode = fallbackCode
 			}
 		}
-		safeErrMsg := RedactSecretText(streamErrMsg)
-		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": safeErrMsg, "type": errType, "code": errCode}})
+		safeErrMsg := redactSecretTextWithLimit(streamErrMsg, 600)
+		b, _ := marshalJSONNoEscape(map[string]any{"error": map[string]string{"message": safeErrMsg, "type": errType, "code": errCode}})
 		refreshStreamDeadline(w)
 		if _, err := fmt.Fprintf(w, "\ndata: %s\n\n", b); err != nil || flushStream(w) != nil {
 			streamStatus, streamErrMsg = 499, "客户端在流式输出途中断开连接"
@@ -606,21 +705,14 @@ func (s *Service) forwardChatStreamWithPolicy(
 		}
 	}
 
-	if usagePrompt < 0 {
-		usagePrompt = estimateChatPromptTokens(origPayload)
-	}
-	if usageComp < 0 {
-		// 与 estimateTokens 同口径（约 3 字符一个词元），但不再为估算保留整段输出。
-		if accRunes > 0 {
-			usageComp = max(1, (accRunes+2)/3)
-		} else {
-			usageComp = 0
-		}
+	usagePrompt, usageComp := usageTracker.resolve(origPayload, accRunes)
+	if onBeforeLog != nil {
+		onBeforeLog()
 	}
 	modelName, _ := origPayload["model"].(string)
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: string(core.ModeLive),
+		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: mode,
 		PromptTokens: usagePrompt, CompletionTokens: usageComp,
 		timings:   timings,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
@@ -628,7 +720,7 @@ func (s *Service) forwardChatStreamWithPolicy(
 	if streamStatus != http.StatusOK {
 		return true, &UpstreamStatusError{
 			StatusCode:        streamStatus,
-			Message:           RedactSecretText(streamErrMsg),
+			Message:           redactSecretTextWithLimit(streamErrMsg, 600),
 			ShouldTripCircuit: streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout,
 		}
 	}
@@ -666,13 +758,8 @@ func (s *Service) serveSimulationChat(
 	}
 	chatID := "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 
-	s.LogRequest(r.Context(), GatewayRequestLog{
-		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
-		PromptTokens: promptTok, CompletionTokens: compTok,
-		LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
-	})
-
+	statusCode := http.StatusOK
+	errMsg := ""
 	if !isStream {
 		msg := map[string]any{
 			"role":      "assistant",
@@ -716,6 +803,15 @@ func (s *Service) serveSimulationChat(
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 		writeJSON(w, http.StatusOK, resp)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: statusCode, Mode: string(core.ModeSimulation),
+			PromptTokens: promptTok, CompletionTokens: compTok,
+			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
+		})
 		return
 	}
 
@@ -725,7 +821,6 @@ func (s *Service) serveSimulationChat(
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 	w.WriteHeader(http.StatusOK)
-	flusher, canFlush := w.(http.Flusher)
 
 	var chunks []map[string]any
 	if simToolName != "" {
@@ -766,15 +861,24 @@ func (s *Service) serveSimulationChat(
 		}
 	}
 	for _, ch := range chunks {
-		b, _ := json.Marshal(ch)
+		b, _ := marshalJSONNoEscape(ch)
 		mirrored, _ := MirrorChatSSEReasoningLine("data: " + string(b))
-		_, _ = io.WriteString(w, mirrored+"\n\n")
-		if canFlush {
-			flusher.Flush()
+		refreshStreamDeadline(w)
+		if _, wErr := io.WriteString(w, mirrored+"\n\n"); wErr != nil || flushStream(w) != nil {
+			statusCode, errMsg = 499, "客户端在演练流式输出途中断开连接"
+			break
 		}
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	if canFlush {
-		flusher.Flush()
+	if statusCode == http.StatusOK {
+		refreshStreamDeadline(w)
+		if _, wErr := io.WriteString(w, "data: [DONE]\n\n"); wErr != nil || flushStream(w) != nil {
+			statusCode, errMsg = 499, "客户端在演练流式输出途中断开连接"
+		}
 	}
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		RoutingStrategy: strategy, StatusCode: statusCode, Mode: string(core.ModeSimulation),
+		PromptTokens: promptTok, CompletionTokens: compTok,
+		LatencyMS: max(int64(1), time.Since(started).Milliseconds()), ErrorMessage: errMsg,
+	})
 }

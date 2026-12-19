@@ -22,7 +22,7 @@ import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerAccountPicker from "./RacerAccountPicker.vue";
 import HardwareRecheck from "../accounts/HardwareRecheck.vue";
-import { deniedFamilies, gpuEligibility } from "../accounts/gpuEligibility";
+import { deniedFamilies, findProG4RiskAccounts, gpuEligibility, isProG4RiskAccount } from "../accounts/gpuEligibility";
 import { useAccountSync } from "../accounts/poolQueries";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { accountRestrictions, balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, publicBalanceUnreported } from "./racerAccounts";
@@ -167,7 +167,7 @@ function isAfterTerminalClear(entry: RacerLogEntry): boolean {
   const ts = Date.parse(entry.last_timestamp || entry.timestamp || "");
   if (Number.isFinite(ts)) {
     const cutoff = clearedMaxSeenTimeMs.value > 0
-      ? Math.min(terminalClearedAt.value || Infinity, clearedMaxSeenTimeMs.value + 1)
+      ? Math.max(terminalClearedAt.value || 0, clearedMaxSeenTimeMs.value + 1)
       : terminalClearedAt.value;
     if (cutoff > 0) return ts >= cutoff;
   }
@@ -460,6 +460,12 @@ const singleSelected = computed(() => accounts.value.find((acc) => acc.id === si
 const singleDenied = computed(() => !!singleSelected.value && denied(singleSelected.value, singleGpu.value));
 const singleExcluded = computed(() => singleSelected.value && requestMode.value === "live"
   ? deniedFamilies(singleSelected.value) : []);
+const singleProG4Risk = computed(() =>
+  requestMode.value === "live" &&
+  Boolean(singleSelected.value) &&
+  /^G4(?:-|\s|$)/i.test(singleGpu.value.trim()) &&
+  isProG4RiskAccount(singleSelected.value)
+);
 const canStartSingle = computed(() => requestMode.value && singleSelected.value && !singleDenied.value && canRaceNormally(singleSelected.value, accountsCheckedAt.value));
 
 const participating = computed(() => {
@@ -478,6 +484,17 @@ const skippedAccountCount = computed(() =>
 const effectiveGpuPriority = computed(() => filterAcceptableGpuTiers(form.gpuPriority, minVramGB.value));
 // 不修改保存的优先级或全池范围，后端每轮按最新清单重新判断。
 const permitted = computed(() => participating.value.filter(acc => hasTarget(acc, effectiveGpuPriority.value)));
+const proG4RiskAccounts = computed(() =>
+  requestMode.value === "live" ? findProG4RiskAccounts(permitted.value, effectiveGpuPriority.value) : []
+);
+function appendFallbackTiersForG4(): void {
+  const next = [...form.gpuPriority];
+  for (const tier of ["A100-40GB", "L4-24GB"]) {
+    if (!next.includes(tier)) next.push(tier);
+  }
+  form.gpuPriority = next;
+  if (minVramGB.value > 24) form.minVramGB = 0;
+}
 const participatingHealthy = computed(() =>
   permitted.value.filter((acc) => acc.status === "active" && !isAccountCooling(acc, accountsCheckedAt.value))
 );
@@ -1090,6 +1107,32 @@ function deployWonTask(task: RacerTaskOut): void {
             </HardwareRecheck>
             <p v-if="singleSelected && requestMode === 'live' && gpuEligibility(singleSelected, singleGpu) === 'unknown'"
               role="status" class="text-xs text-nexus-muted">所选型号权限待核对，仍可尝试申请。</p>
+            <div
+              v-if="singleProG4Risk"
+              role="status"
+              data-testid="pro-g4-risk-banner"
+              class="space-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-900 dark:text-amber-200"
+            >
+              <p class="font-medium">
+                风险提示：当前账号属 Pro 档或无 H100 权限，Google 目前对 G4 优先放卡给 Pro+ / Ultra 订阅，单选 G4 易持续排队或返回无库存（不阻断本次尝试）。
+              </p>
+              <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  class="rounded-md border border-amber-600/35 bg-amber-500/15 px-2 py-0.5 font-medium hover:bg-amber-500/25"
+                  @click="singleGpu = 'L4-24GB'"
+                >
+                  改选 L4-24GB
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md border border-amber-600/35 bg-amber-500/15 px-2 py-0.5 font-medium hover:bg-amber-500/25"
+                  @click="singleGpu = 'A100-40GB'"
+                >
+                  改选 A100-40GB
+                </button>
+              </div>
+            </div>
             <button type="button" class="nexus-btn-primary min-h-11 w-full" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
               <Play aria-hidden="true" class="h-4 w-4" />{{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
             </button>
@@ -1143,6 +1186,23 @@ function deployWonTask(task: RacerTaskOut): void {
               :class="permitted.length ? 'bg-nexus-surface-secondary text-nexus-muted' : 'bg-amber-500/10 text-amber-800 dark:text-amber-200'">
               {{ permissionNote }}
             </p>
+            <div
+              v-if="proG4RiskAccounts.length > 0"
+              role="status"
+              data-testid="pro-g4-risk-banner"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-900 dark:text-amber-200"
+            >
+              <span>
+                风险提示：当前仅单选 G4，参与账号中有 <strong>{{ proG4RiskAccounts.length }}</strong> 个属 Pro 档或无 H100 权限，Google 当前对 G4 优先放卡给 Pro+ / Ultra，易持续排队返回无库存（不阻断启动，建议改用 Pro+ 账号或追加备选显卡）。
+              </span>
+              <button
+                type="button"
+                class="shrink-0 rounded-md border border-amber-600/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium hover:bg-amber-500/25"
+                @click="appendFallbackTiersForG4"
+              >
+                一键追加 A100 / L4 备选
+              </button>
+            </div>
 
             <hr class="border-nexus-border/60" />
 

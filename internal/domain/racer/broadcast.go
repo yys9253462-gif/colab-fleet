@@ -43,9 +43,11 @@ func (s *Service) finishBroadcasts() {
 	case <-timer.C:
 		cancel()
 	}
+	stopTimer := time.NewTimer(500 * time.Millisecond)
+	defer stopTimer.Stop()
 	select {
 	case <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-stopTimer.C:
 		log.Print("抢卡事件广播未按时停止，请检查消息总线")
 	}
 }
@@ -77,6 +79,10 @@ func (s *Service) enqueueBroadcastLocked(ev RacerLogEntry) {
 				}
 			}
 		}
+		evicted := q[drop]
+		if terminalBroadcast(evicted.Type) {
+			log.Printf("[星穹二代] 抢卡广播队列满载，淘汰较早高优事件（任务=%s，类型=%s），请核对任务记录", evicted.TaskID, evicted.Type)
+		}
 		q = append(q[:drop], q[drop+1:]...)
 	}
 	s.broadcastPending = append(q, ev)
@@ -90,6 +96,14 @@ func (s *Service) enqueueBroadcastLocked(ev RacerLogEntry) {
 }
 
 func (s *Service) drainBroadcasts(ctx context.Context, target bus.EventBus) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.mu.Lock()
+			s.broadcasting = false
+			s.mu.Unlock()
+			log.Printf("[星穹二代] 抢卡事件广播协程异常已恢复：%v", rec)
+		}
+	}()
 	for {
 		s.mu.Lock()
 		if len(s.broadcastPending) == 0 || ctx.Err() != nil {

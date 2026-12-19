@@ -38,21 +38,31 @@ const strength = computed<PasswordStrength>(() => {
       label: "待输入",
       barColor: "bg-nexus-elevated",
       textColor: "text-nexus-muted",
-      tip: "建议 12 位以上字母、数字与符号组合"
+      tip: "建议 12 位以上字母、数字与符号组合（8～128 位）"
     };
   }
+  const hasControl = /[\u0000-\u001f\u007f]/.test(pwd);
+  const trimmedLen = Array.from(pwd.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")).length;
   const len = Array.from(pwd).length;
+  if (hasControl) {
+    return { score: 1, label: "含非法字符", barColor: "bg-rose-500", textColor: "text-rose-600 dark:text-rose-400", tip: "管理员口令不能包含控制字符" };
+  }
+  if (len > 128) {
+    return { score: 1, label: "超过上限", barColor: "bg-rose-500", textColor: "text-rose-600 dark:text-rose-400", tip: "管理员口令最多可输入 128 个字符" };
+  }
+  if (trimmedLen < 8) {
+    return { score: 1, label: "长度不足", barColor: "bg-rose-500", textColor: "text-rose-600 dark:text-rose-400", tip: "去除首尾空白后至少 8 位字符" };
+  }
   let score = 0;
   if (len >= 8) score += 1;
   if (len >= 12) score += 1;
   const kinds = [/[a-z]/.test(pwd), /[A-Z]/.test(pwd), /\d/.test(pwd), /[^a-zA-Z0-9]/.test(pwd)].filter(Boolean).length;
   if (kinds >= 2) score += 1;
   if (kinds >= 3) score += 1;
-  if (len < 8) score = Math.min(score, 1);
 
   const clamped = Math.max(1, Math.min(4, score)) as 1 | 2 | 3 | 4;
   if (clamped === 1) {
-    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-600 dark:text-rose-400", tip: len < 8 ? "至少 8 位字符" : "建议混用大小写与数字" };
+    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-600 dark:text-rose-400", tip: "建议混用大小写与数字" };
   }
   if (clamped === 2) {
     return { score: 2, label: "尚可", barColor: "bg-amber-500", textColor: "text-amber-600 dark:text-amber-300", tip: "满足基础安全要求" };
@@ -84,6 +94,9 @@ const changePwdMutation = useMutation({
     currentPassword.value = "";
     newPassword.value = "";
     confirmPassword.value = "";
+    showCurrentPwd.value = false;
+    showNewPwd.value = false;
+    showConfirmPwd.value = false;
     formError.value = "";
     void auth.refreshStatus();
     void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
@@ -103,8 +116,17 @@ function handleChangePassword(): void {
     formError.value = "请输入当前管理员口令";
     return;
   }
-  if (Array.from(newPassword.value).length < 8) {
-    formError.value = "新口令长度至少需 8 位字符";
+  if (/[\u0000-\u001f\u007f]/.test(newPassword.value)) {
+    formError.value = "新口令不能包含控制字符";
+    return;
+  }
+  const trimmedNew = newPassword.value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  if (Array.from(trimmedNew).length < 8) {
+    formError.value = "新口令去除首尾空白后至少需 8 位字符";
+    return;
+  }
+  if (Array.from(newPassword.value).length > 128) {
+    formError.value = "新口令长度最多不能超过 128 个字符";
     return;
   }
   if (newPassword.value !== confirmPassword.value) {
@@ -149,12 +171,13 @@ function handleChangePassword(): void {
         </div>
 
         <div>
-          <label class="ops-label" for="settings-newPassword">新管理员口令（至少 8 位）</label>
+          <label class="ops-label" for="settings-newPassword">新管理员口令（8～128 位）</label>
           <div class="password-control">
             <input
               :disabled="changePwdMutation.isPending.value"
               id="settings-newPassword"
               v-model="newPassword"
+              maxlength="128"
               :type="showNewPwd ? 'text' : 'password'"
               autocomplete="new-password"
               placeholder="建议字母、数字与符号组合"
@@ -203,6 +226,7 @@ function handleChangePassword(): void {
               :disabled="changePwdMutation.isPending.value"
               id="settings-confirmPassword"
               v-model="confirmPassword"
+              maxlength="128"
               :aria-invalid="confirmMismatch"
               :type="showConfirmPwd ? 'text' : 'password'"
               autocomplete="new-password"

@@ -47,5 +47,13 @@ func RenderPortGuardAfterPrelude(port int, modelID string, started time.Time) (s
 	if err != nil {
 		return "", err
 	}
-	return strings.Replace(guard, mustReadAsset("run_path.sh"), "", 1), nil
+	runPath := mustReadAsset("run_path.sh")
+	if strings.Contains(guard, runPath) {
+		return strings.Replace(guard, runPath, "", 1), nil
+	}
+	trimmed := strings.TrimSpace(runPath)
+	if trimmed != "" && strings.Contains(guard, trimmed) {
+		return strings.Replace(guard, trimmed, "", 1), nil
+	}
+	return guard, nil
 }

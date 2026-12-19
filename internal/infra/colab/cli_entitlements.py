@@ -11,6 +11,18 @@ import sys
 _QUOTA_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 
 
+def _read_bounded(raw, limit):
+    chunks = []
+    total = 0
+    while total <= limit:
+        part = raw.read(min(8192, limit + 1 - total), decode_content=True)
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+    return b"".join(chunks)
+
+
 def subscription(session):
     try:
         kwargs = {
@@ -25,7 +37,7 @@ def subscription(session):
         with session.get("https://colaboratory.googleapis.com/v1beta/subscription", **kwargs) as response:
             if response.status_code not in (200, 401, 403):
                 return "unavailable"
-            raw = response.raw.read(32769, decode_content=True)
+            raw = _read_bounded(response.raw, 32768)
             if len(raw) > 32768:
                 return "unavailable"
             doc = json.loads(raw)

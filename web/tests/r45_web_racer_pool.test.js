@@ -11,6 +11,7 @@ import * as formatUtil from "../src/shared/utils/format.ts";
 import * as manualSync from "../src/features/accounts/manualSync.ts";
 import * as accountPlans from "../src/features/accounts/accountPlans.ts";
 import * as gpuEligibility from "../src/features/accounts/gpuEligibility.ts";
+import * as safeStorageUtil from "../src/shared/utils/safeStorage.ts";
 import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
 import * as taskStatus from "../src/features/racer/taskStatus.ts";
 import * as deployProgress from "../src/features/recipes/deployProgress.ts";
@@ -105,6 +106,7 @@ function runTranspiled(code, imports = {}, globals = {}) {
       if (name === "./manualSync") return manualSync;
       if (name === "./accountPlans") return accountPlans;
       if (name === "./gpuEligibility" || name === "../accounts/gpuEligibility") return gpuEligibility;
+      if (name === "@/shared/utils/safeStorage") return safeStorageUtil;
       if (name === "lucide-vue-next") return iconProxy;
       if (name.endsWith(".css")) return {};
       if (name.endsWith(".vue")) return passthroughComponent(name.split("/").pop());

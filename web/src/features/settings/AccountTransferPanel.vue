@@ -256,7 +256,7 @@ const oauthLabel: Record<string, string> = {
               <div class="truncate font-medium text-nexus-text">{{ maskAccountAlias(item.alias, ui.privacyMask) }} <span class="font-normal text-nexus-muted">{{ maskEmail(item.email, ui.privacyMask) }}</span></div>
               <div class="text-[11px] text-nexus-muted">{{ displayDetail(item.message, item) }}</div>
             </div>
-            <span class="shrink-0" :class="item.result === 'created' ? 'text-emerald-600' : item.result === 'failed' ? 'text-rose-600' : 'text-nexus-muted'">{{ resultLabel[item.result] || item.result }}</span>
+            <span class="shrink-0" :class="item.result === 'created' ? 'text-emerald-600 dark:text-emerald-400' : item.result === 'failed' ? 'text-rose-600 dark:text-rose-400' : 'text-nexus-muted'">{{ resultLabel[item.result] || item.result }}</span>
           </div>
         </div>
         <p class="text-[11px] text-nexus-muted">{{ oauthLabel[importResult.oauth_client] || importResult.oauth_client }}</p>

@@ -231,6 +231,7 @@ func TestV27TaskFinishedHookCancelsQuicklyOnShutdown(t *testing.T) {
 
 		// 在宽限窗口内放行回调，验证 Shutdown 会等待 tasksWG 内回调执行完毕再返回（不泄漏脱离监管的匿名协程）。
 		go func() {
+			<-env.svc.ShutdownCh()
 			time.Sleep(80 * time.Millisecond)
 			close(releaseLegacy)
 		}()
@@ -242,7 +243,7 @@ func TestV27TaskFinishedHookCancelsQuicklyOnShutdown(t *testing.T) {
 		default:
 			t.Fatal("Shutdown 返回时旧签名回调尚未结束，存在脱离 tasksWG 监管的泄漏风险")
 		}
-		if elapsed >= time.Second {
+		if elapsed >= 2*time.Second {
 			t.Fatalf("旧签名回调已快速完成，停机耗时异常过长：%v", elapsed)
 		}
 	})

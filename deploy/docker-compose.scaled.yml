@@ -15,6 +15,12 @@ x-runtime-env: &runtime-env
   COLAB_NEXUS_MASTER_KEY: "${COLAB_NEXUS_MASTER_KEY:?请设置共享加密主密钥}"
   COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1}"
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 x-panel: &panel
   build:
     context: ..
@@ -22,12 +28,15 @@ x-panel: &panel
   image: colab-nexus-v2:latest
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  logging: *default-logging
   restart: unless-stopped
   depends_on: *ready-dependencies
 
 services:
   postgres:
     image: postgres:17-alpine
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
     restart: unless-stopped
     environment:
       POSTGRES_DB: colab_nexus
@@ -43,6 +52,8 @@ services:
 
   redis:
     image: redis:7-alpine
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
     restart: unless-stopped
     environment:
       REDISCLI_AUTH: "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"
@@ -50,7 +61,7 @@ services:
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "test \"$(redis-cli -e ping)\" = PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -96,6 +107,7 @@ services:
     # 若与本机路由冲突，请同步调整 NEXUS_BRIDGE_SUBNET、NEXUS_BRIDGE_GATEWAY、NEXUS_FRONT_PROXY 与 NEXUS_GATEWAY_PROXY_IP。
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
     environment:
       NEXUS_FRONT_PROXY: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"
     image: caddy:2-alpine

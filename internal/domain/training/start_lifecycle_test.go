@@ -94,10 +94,24 @@ func TestTrainingStartKeepsConfirmedLaunchAfterDisconnect(t *testing.T) {
 		status <- struct{}{}
 		return `{"ok":true,"state":"running","step":7,"total":201}`
 	}
-	_, _ = service.StartTraining(ctx, job.ID, training.StartInput{Steps: 201, SaveServer: true})
-	got, err := service.Get(context.Background(), job.ID)
-	if err != nil || got.Status != training.StatusTraining || got.StartedAt == "" || got.Steps != 201 || !got.SaveServer {
-		t.Fatalf("远端确认后的本地状态=%s，步数=%d，保存到服务器=%t，开始时间=%q，错误=%v", got.Status, got.Steps, got.SaveServer, got.StartedAt, err)
+	if _, err := service.StartTraining(ctx, job.ID, training.StartInput{Steps: 201, SaveServer: true}); err != nil {
+		t.Fatalf("异步受理 StartTraining 应成功，实际错误=%v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var got training.Job
+	for {
+		var err error
+		got, err = service.Get(context.Background(), job.ID)
+		if err == nil && got.Status == training.StatusTraining && got.StartedAt != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("远端确认后的本地状态=%s，步数=%d，保存到服务器=%t，开始时间=%q，错误=%v", got.Status, got.Steps, got.SaveServer, got.StartedAt, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got.Status != training.StatusTraining || got.StartedAt == "" || got.Steps != 201 || !got.SaveServer {
+		t.Fatalf("远端确认后的本地状态=%s，步数=%d，保存到服务器=%t，开始时间=%q", got.Status, got.Steps, got.SaveServer, got.StartedAt)
 	}
 	for round := 0; round < 2; round++ {
 		if round == 1 {
@@ -163,10 +177,13 @@ func TestTrainingStartCanRetryExplicitRejection(t *testing.T) {
 	ctx := context.Background()
 	in := training.StartInput{Steps: 200, SaveServer: true}
 	node.failSub = "train"
-	if _, err := service.StartTraining(ctx, job.ID, in); !errors.Is(err, training.ErrInvalid) {
-		t.Fatalf("显卡明确拒绝应返回启动错误，实际 %v", err)
+	if _, err := service.StartTraining(ctx, job.ID, in); err != nil {
+		t.Fatalf("异步受理 StartTraining 应成功，实际 %v", err)
 	}
-	waitStatus(t, service, job.ID, training.StatusReview)
+	rejected := waitStatus(t, service, job.ID, training.StatusReview)
+	if rejected.Message == "" {
+		t.Fatalf("显卡明确拒绝后应写入原因并退回草稿：%#v", rejected)
+	}
 	node.failSub = ""
 	if _, err := service.StartTraining(ctx, job.ID, in); err != nil {
 		t.Fatalf("显卡恢复后草稿应可重试：%v", err)
@@ -188,11 +205,9 @@ func TestTrainingStartReservesDuringManifestUpload(t *testing.T) {
 	}
 	ctx := context.Background()
 	input := training.StartInput{SaveServer: true}
-	done := make(chan error, 1)
-	go func() {
-		_, err := service.StartTraining(ctx, job.ID, input)
-		done <- err
-	}()
+	if _, err := service.StartTraining(ctx, job.ID, input); err != nil {
+		t.Fatalf("异步受理 StartTraining 应成功，实际 %v", err)
+	}
 	select {
 	case <-uploading:
 	case <-time.After(3 * time.Second):
@@ -209,13 +224,13 @@ func TestTrainingStartReservesDuringManifestUpload(t *testing.T) {
 		t.Errorf("上传期间同卡上不能新建整理任务，实际 %v", err)
 	}
 	close(release)
-	if err := <-done; err == nil {
-		t.Fatal("应报告上传失败")
+	reverted := waitStatus(t, service, job.ID, training.StatusReview)
+	if !strings.Contains(reverted.Message, "上传中断") && !strings.Contains(reverted.Message, "清单") {
+		t.Fatalf("上传失败退回草稿后应保留错误提示，实际 message=%q", reverted.Message)
 	}
 	if node.launches.Load() != 0 {
 		t.Fatal("上传失败后仍向远端提交了训练")
 	}
-	waitStatus(t, service, job.ID, training.StatusReview)
 	node.onManifest = nil
 	if _, err := service.StartTraining(ctx, other.ID, input); err != nil {
 		t.Fatalf("上传失败后未释放显卡：%v", err)
@@ -253,8 +268,8 @@ func TestTrainingStartRecoversLostAcknowledgement(t *testing.T) {
 	node.onStatus = func() string { return `{"ok":true,"state":"running","step":7,"total":201}` }
 	ctx := context.Background()
 	input := training.StartInput{Steps: 201, SaveServer: true}
-	if _, err := service.StartTraining(ctx, job.ID, input); err == nil {
-		t.Fatal("应向用户报告回执丢失")
+	if _, err := service.StartTraining(ctx, job.ID, input); err != nil {
+		t.Fatalf("异步受理 StartTraining 应成功，实际 %v", err)
 	}
 	if _, err := service.StartTraining(ctx, job.ID, input); !errors.Is(err, training.ErrConflict) {
 		t.Fatalf("应保留占用并核实远端，而不是再次启动，实际 %v", err)

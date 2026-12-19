@@ -3,6 +3,8 @@ package colab
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,10 +18,26 @@ func TestS54S53P219DriveMountExemptsWaitDelayOnZeroExit(t *testing.T) {
 		t.Helper()
 		t.Cleanup(func() {
 			_ = os.WriteFile(filepath.Join(p.home, "s54-release-drive-child"), []byte("1"), 0600)
-			if _, err := os.Stat(filepath.Join(p.home, "s54-drive-child-ready")); err == nil {
-				if !waitLoginFixtureFile(p.home, "s54-drive-child-finished", 5*time.Second) {
-					t.Error("云盘挂载测试派生助手未正常退出")
+			raw, err := os.ReadFile(filepath.Join(p.home, "s54-drive-child-ready"))
+			if err != nil {
+				return
+			}
+			// Windows Job Object 与 Linux Setpgid 会在父进程结束时主动回收孙进程树；
+			// 若孙进程已被进程树回收终止则无需再等待其主动落盘 s54-drive-child-finished。
+			if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+				end := time.Now().Add(time.Second)
+				for time.Now().Before(end) {
+					if !isTestPIDAlive(pid) {
+						return
+					}
+					if _, fErr := os.Stat(filepath.Join(p.home, "s54-drive-child-finished")); fErr == nil {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
 				}
+			}
+			if !waitLoginFixtureFile(p.home, "s54-drive-child-finished", 5*time.Second) {
+				t.Error("云盘挂载测试派生助手未正常退出")
 			}
 		})
 	}

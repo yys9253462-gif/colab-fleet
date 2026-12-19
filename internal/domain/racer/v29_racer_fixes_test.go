@@ -403,7 +403,17 @@ func TestV29DialerPoolSingleflightRefCountDeferredEvictAndBreakerDedup(t *testin
 			}(i)
 		}
 		<-openEntered
-		time.Sleep(25 * time.Millisecond)
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			pool.mu.Lock()
+			c := pool.inflight["jp-shared"]
+			joined := c != nil && c.waiters == 4
+			pool.mu.Unlock()
+			if joined {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 		close(allowOpen)
 		wg.Wait()
 
@@ -641,6 +651,7 @@ func TestV29DialerPoolSingleflightRefCountDeferredEvictAndBreakerDedup(t *testin
 // 3) persistTaskState 关键终态遇到持续短时写锁做额外短重试，彻底失败时返回错误不吞错。
 func TestV29ShutdownReleaseGraceUnconfirmedPersistAndRetry(t *testing.T) {
 	t.Run("停机宽限内完成释放不留告警，超宽限明确落盘 release_unconfirmed", func(t *testing.T) {
+		allocEntered := make(chan struct{})
 		releaseStarted := make(chan struct{})
 		releaseGate := make(chan struct{})
 		t.Cleanup(func() {
@@ -652,6 +663,11 @@ func TestV29ShutdownReleaseGraceUnconfirmedPersistAndRetry(t *testing.T) {
 		})
 		alloc := &blockingReleaseAllocator{
 			allocFn: func(ctx context.Context, req AllocateRequest) (*AllocateResult, error) {
+				select {
+				case <-allocEntered:
+				default:
+					close(allocEntered)
+				}
 				<-ctx.Done()
 				// 取消瞬间刚拿到云端运行时，触发 releaseAllocated。
 				return &AllocateResult{
@@ -679,14 +695,19 @@ func TestV29ShutdownReleaseGraceUnconfirmedPersistAndRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 等待任务启动进入 Allocate，然后触发 Shutdown（同时记录总耗时确认走满了基础+宽限窗口）。
-		time.Sleep(50 * time.Millisecond)
+		// 等待任务确定进入 Allocate 后触发 Shutdown（同时记录总耗时确认走满了基础+宽限窗口）。
+		select {
+		case <-allocEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("任务未按预期进入 Allocate")
+		}
 		t0 := time.Now()
-		go func() {
-			// 确保进入释放阶段后仍保持阻塞。
-			<-releaseStarted
-		}()
 		env.svc.Shutdown()
+		select {
+		case <-releaseStarted:
+		case <-time.After(time.Second):
+			t.Fatal("停机取消后未进入释放阶段")
+		}
 		elapsed := time.Since(t0)
 		if elapsed < 120*time.Millisecond {
 			t.Fatalf("存在在途实机释放时应走完 baseWait+releaseGrace 宽限期，实际仅等 %v", elapsed)

@@ -148,6 +148,8 @@ type Service struct {
 
 	// tasksWG 跟踪后台执行中的抢卡协程，停机时等待其释放运行时并落库终态后再关闭存储与隧道。
 	tasksWG sync.WaitGroup
+	// subWG 跟踪 NewService 派生的总线订阅协程，停机时有限等待其安全退出并防协程泄漏。
+	subWG sync.WaitGroup
 }
 
 // shutdownTaskWait 停机时等待在途抢卡协程收尾的基础上限（与 7 秒 HTTP 排水合计需小于 systemd TimeoutStopSec=15）。
@@ -333,18 +335,63 @@ func (s *Service) sseHeartbeatPeriod() time.Duration {
 
 // ClearLocalEventBuffer 仅清空本副本指定运行模式的事件回放缓冲（不触发二次广播防回环），返回清除的事件条数。
 func (s *Service) ClearLocalEventBuffer(mode string) int {
+	return s.clearLocalEventBufferBefore(mode, time.Time{})
+}
+
+// clearLocalEventBufferBefore 按指定截断时间清理本副本对应模式的旧事件缓冲；cutoff 为零值时清空整段缓冲。
+func (s *Service) clearLocalEventBufferBefore(mode string, cutoff time.Time) int {
 	modeKey := normalizeEventMode(mode, s.mode)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.recentEventsByMode == nil {
 		return 0
 	}
-	cleared := len(s.recentEventsByMode[modeKey])
-	delete(s.recentEventsByMode, modeKey)
+	buf := s.recentEventsByMode[modeKey]
+	if len(buf) == 0 {
+		if s.lastClearedSeqByMode == nil {
+			s.lastClearedSeqByMode = make(map[string]int64)
+		}
+		if cutoff.IsZero() && s.eventSeq > s.lastClearedSeqByMode[modeKey] {
+			s.lastClearedSeqByMode[modeKey] = s.eventSeq
+		}
+		return 0
+	}
+	if cutoff.IsZero() {
+		cleared := len(buf)
+		delete(s.recentEventsByMode, modeKey)
+		if s.lastClearedSeqByMode == nil {
+			s.lastClearedSeqByMode = make(map[string]int64)
+		}
+		if s.eventSeq > s.lastClearedSeqByMode[modeKey] {
+			s.lastClearedSeqByMode[modeKey] = s.eventSeq
+		}
+		return cleared
+	}
+	kept := make([]RacerLogEntry, 0, len(buf))
+	var maxClearedSeq int64
+	cleared := 0
+	for _, ev := range buf {
+		ts, ok := core.ParseUTCTimestamp(ev.Timestamp)
+		if !ok || !ts.After(cutoff) {
+			cleared++
+			if ev.Seq > maxClearedSeq {
+				maxClearedSeq = ev.Seq
+			}
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	if len(kept) == 0 {
+		delete(s.recentEventsByMode, modeKey)
+	} else {
+		s.recentEventsByMode[modeKey] = kept
+	}
 	if s.lastClearedSeqByMode == nil {
 		s.lastClearedSeqByMode = make(map[string]int64)
 	}
-	s.lastClearedSeqByMode[modeKey] = s.eventSeq
+	if maxClearedSeq > s.lastClearedSeqByMode[modeKey] {
+		s.lastClearedSeqByMode[modeKey] = maxClearedSeq
+	}
 	return cleared
 }
 
@@ -361,7 +408,9 @@ func (s *Service) publishHistoryCleared(ctx context.Context, modeKey string) {
 		})
 		if err == nil {
 			pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			_ = s.bus.Publish(pubCtx, TopicRacerHistoryCleared, payload)
+			if pubErr := s.bus.Publish(pubCtx, TopicRacerHistoryCleared, payload); pubErr != nil {
+				log.Printf("[星穹二代] 广播清空抢卡历史回放缓冲失败（模式=%s）：%s", modeKey, SanitizeErrorText(pubErr.Error(), 160))
+			}
 			cancel()
 		}
 	}
@@ -501,7 +550,9 @@ func (s *Service) publishWinnerSettled(ctx context.Context, taskID string) {
 		return
 	}
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	_ = s.bus.Publish(pubCtx, TopicRacerWinnerSettled, payload)
+	if pubErr := s.bus.Publish(pubCtx, TopicRacerWinnerSettled, payload); pubErr != nil {
+		log.Printf("[星穹二代] 广播待登记胜卡已结清通知失败（任务=%s）：%s", cleanID, SanitizeErrorText(pubErr.Error(), 160))
+	}
 	cancel()
 }
 
@@ -592,8 +643,15 @@ func NewService(
 	}
 	if eventBus != nil {
 		ch, unsub := eventBus.Subscribe(shutdownCtx, TopicRacerHistoryCleared)
+		svc.subWG.Add(1)
 		go func() {
+			defer svc.subWG.Done()
 			defer unsub()
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[星穹二代] 抢卡历史清空广播监听协程异常已恢复：%v", rec)
+				}
+			}()
 			for {
 				select {
 				case <-shutdownCtx.Done():
@@ -609,13 +667,21 @@ func NewService(
 					if msg.EventSource != "" && msg.EventSource == svc.eventSource {
 						continue
 					}
-					svc.ClearLocalEventBuffer(msg.Mode)
+					cutoff, _ := core.ParseUTCTimestamp(msg.ClearedAt)
+					svc.clearLocalEventBufferBefore(msg.Mode, cutoff)
 				}
 			}
 		}()
 		settledCh, unsubSettled := eventBus.Subscribe(shutdownCtx, TopicRacerWinnerSettled)
+		svc.subWG.Add(1)
 		go func() {
+			defer svc.subWG.Done()
 			defer unsubSettled()
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[星穹二代] 待登记胜卡结清广播监听协程异常已恢复：%v", rec)
+				}
+			}()
 			for {
 				select {
 				case <-shutdownCtx.Done():
@@ -668,7 +734,7 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 		}
 		defer tx.Rollback()
 		stopNow := core.UTCNowISO()
-		const openHintSQL = `(max_attempts=0 AND zero_cu_t4=0 AND (review_json LIKE '%"Claims"%' OR review_json LIKE '%"ManualEndpoint"%' OR review_json LIKE '%"PostCreateReview":true%' OR review_json LIKE '%"ReleasedAt":"%' OR review_json LIKE '%"release-grace"%'))`
+		const openHintSQL = `(max_attempts=0 AND zero_cu_t4=0 AND (review_json LIKE '%"Claims":[{%' OR review_json LIKE '%"ManualEndpoint":"%' OR review_json LIKE '%"PostCreateReview":true%' OR review_json LIKE '%"ReleasedAt":"%' OR review_json LIKE '%"release-grace"%'))`
 		const setClause = `SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (` + PendingWinnerSQL + `) AND NOT ` + openHintSQL + ` THEN ? ELSE NULL END`
 		const retClause = ` RETURNING id, CASE WHEN ` + PendingWinnerSQL + ` THEN 1 ELSE 0 END, COALESCE(owner_heartbeat_at,''), COALESCE(review_json,''), finished_at IS NULL`
 		var (
@@ -812,6 +878,7 @@ func (s *Service) CloseStreams() {
 // 若基础等待窗口到期时仍有实机 CLI 释放收尾，自动追加宽限时间；若宽限到期仍未完成，明确落盘 release_unconfirmed 告警。
 func (s *Service) Shutdown() {
 	s.CloseStreams()
+	defer s.waitSubscribersShutdown()
 	defer s.finishBroadcasts()
 	s.mu.Lock()
 	activeIDs := make([]string, 0, len(s.activeCancels))
@@ -859,6 +926,20 @@ func (s *Service) Shutdown() {
 	}
 
 	s.finalizeTimedOutTasksOnShutdown(activeIDs)
+}
+
+func (s *Service) waitSubscribersShutdown() {
+	subDone := make(chan struct{})
+	go func() {
+		s.subWG.Wait()
+		close(subDone)
+	}()
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-subDone:
+	case <-timer.C:
+	}
 }
 
 func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
@@ -925,13 +1006,22 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	for _, snap := range snapshots {
+	totalDeadline := time.Now().Add(3 * time.Second)
+	for i, snap := range snapshots {
+		// 按剩余任务均摊总预算并保证每任务至少 400ms 独立写库窗口，避免首个慢任务耗尽公共上下文拖死其余任务。
+		rem := time.Until(totalDeadline)
+		if rem < 400*time.Millisecond {
+			rem = 400 * time.Millisecond
+		}
+		perTask := rem / time.Duration(len(snapshots)-i)
+		if perTask < 400*time.Millisecond {
+			perTask = 400 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), perTask)
 		// 已确认的胜卡由执行者继续登记或重启后按端点恢复，不得抢先盖上结束时间。
 		var pending bool
 		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+PendingWinnerSQL+")", snap.id).Scan(&pending); err != nil || pending {
+			cancel()
 			continue
 		}
 		logs := snap.logs
@@ -962,8 +1052,8 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			s.writeAudit(ctx, "system", "racer.shutdown_timeout", snap.id, "warning", detail, nowISO)
 		}
 		// 仍更新活动日志、回放缓冲和跨实例告警。紧接着保存完整终态，不再额外同步写检查点。
-		for i := len(snap.logs); i < len(logs); i++ {
-			logs[i] = s.publishTaskEvent(ctx, logs[i], false)
+		for j := len(snap.logs); j < len(logs); j++ {
+			logs[j] = s.publishTaskEvent(ctx, logs[j], false)
 		}
 		s.mu.RLock()
 		if run := s.activeLogs[snap.id]; run != nil {
@@ -973,9 +1063,11 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 		var resumable bool
 		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+resumableSQL+")", snap.id).Scan(&resumable); err != nil {
 			log.Printf("[星穹二代] 暂无法核对任务 %s 是否可续跑，保留现场", snap.id)
+			cancel()
 			continue
 		}
 		if resumable && s.suspendIfNeeded(snap.id, logs) {
+			cancel()
 			continue
 		}
 		var curStatus, reviewRaw string
@@ -986,6 +1078,7 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 				if err := s.persistSucceededLogs(ctx, snap.id, logs); err != nil {
 					log.Printf("[星穹二代] 停机超时写入已胜出任务 %s 告警日志失败：%v", snap.id, err)
 				}
+				cancel()
 				continue
 			}
 			if curStatus == "cancelled" && hasOpenReviewState(reviewRaw) {
@@ -993,12 +1086,14 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 				if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, ""); err != nil {
 					log.Printf("[星穹二代] 停机超时保存未结清已停止任务 %s 告警日志失败：%v", snap.id, err)
 				}
+				cancel()
 				continue
 			}
 		}
 		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
 		}
+		cancel()
 	}
 }
 

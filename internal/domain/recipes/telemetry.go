@@ -42,6 +42,9 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if err != nil {
 		return DeploymentLiveStatusResponse{}, err
 	}
+	if dep.Mode != s.currentMode(ctx) {
+		return DeploymentLiveStatusResponse{}, ErrNotFound
+	}
 	port := resolveDeploymentPort(dep.Params, nil, derefString(dep.AccessURL), dep.TuningProtocol)
 	nowTime := s.nowUTC()
 	now := nowTime.Format("2006-01-02T15:04:05Z")
@@ -103,7 +106,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	}
 
 	healthPath := "/v1/models"
-	if dep.TuningProtocol != string(catalog.ProtocolChat) {
+	if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3ModelName(dep.ModelName) {
 		healthPath = "/health"
 	}
 	var speedEngine string
@@ -152,21 +155,25 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if readyAt != "" || dep.Status == "running" || dep.Status == "deployed" {
 		parsed.StartupProgress = nil
 	}
-	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, strings.EqualFold(dep.EngineType, "custom"))
+	allowUnidentifiedHTTP200 := strings.EqualFold(dep.EngineType, "custom") || isDrama3ModelName(dep.ModelName)
+	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, allowUnidentifiedHTTP200)
 	nextStatus := dep.Status
+	shouldResetFails := false
+	shouldIncrementFails := false
 	if core.IsActiveDeploymentStatus(dep.Status) {
 		switch {
 		case ready:
-			s.resetProbeFailure(dep.ID)
+			shouldResetFails = true
 			nextStatus = "running"
 		case stage == "failed":
-			s.resetProbeFailure(dep.ID)
+			shouldResetFails = true
 			nextStatus = "failed"
 		case (dep.Status == "running" || dep.Status == "deployed") && stage != "unknown":
 			// 满载推流/长推理时端口探活可能偶发超时（HTTP 000）或繁忙（非 200）；只要远端进程仍存活，连续未响应满 3 次前绝不降级路由状态
 			// 若端口已返回 HTTP 200 但未报告目标模型身份（unidentified service），仍按安全防线切回 starting 等待身份确认
 			if parsed.ProcessAlive && parsed.HTTPCode != 200 {
-				fails := s.recordProbeFailure(dep.ID)
+				fails := s.peekProbeFailure(dep.ID) + 1
+				shouldIncrementFails = true
 				if fails < 3 {
 					nextStatus = dep.Status
 					hint = fmt.Sprintf("远端推理进程存活（可能处于高负载推流排队，HTTP %03d），保持在线状态（连续探针未就绪 %d/3 次）。", parsed.HTTPCode, fails)
@@ -175,7 +182,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 					hint = fmt.Sprintf("远端进程存活但已连续 %d 次探针未就绪（HTTP %03d），已临时切回启动观测态。", fails, parsed.HTTPCode)
 				}
 			} else {
-				s.resetProbeFailure(dep.ID)
+				shouldResetFails = true
 				nextStatus = "starting"
 			}
 		}
@@ -220,6 +227,12 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			dep.Logs = nil // 迟到的探针不能把旧日志与旧显存归给当前部署。
 			return currentDeploymentStatus(dep, port, s.nowUTC(), errors.Is(err, ErrConflict)), nil
 		}
+	}
+	// 仅在票据与当前状态均核验有效后才提交连续探针计数变更，防止迟到探针污染活跃部署计数。
+	if shouldResetFails {
+		s.resetProbeFailure(dep.ID)
+	} else if shouldIncrementFails {
+		s.recordProbeFailure(dep.ID)
 	}
 	expectedActiveAfter := activeBefore
 	if transitionedToFailed {
@@ -376,7 +389,7 @@ WHERE id = ? AND COALESCE(ready_at, '') = ''`, nowISO, depID)
 	return saved, nil
 }
 
-// CheckDeploymentHealth 提供轻量的单部署存活健康状态接口。
+// CheckDeploymentHealth 提供轻量的单部署存活健康状态接口，准确区分停服、失败、节点离线与不可达。
 func (s *Service) CheckDeploymentHealth(ctx context.Context, depID string) (DeploymentHealthResponse, error) {
 	live, err := s.GetDeploymentLiveStatus(ctx, depID)
 	if err != nil {
@@ -384,12 +397,22 @@ func (s *Service) CheckDeploymentHealth(ctx context.Context, depID string) (Depl
 	}
 	status := "unreachable"
 	var httpCode *int
-	if live.Ready {
+	switch {
+	case live.Ready:
 		status = "healthy"
 		c := 200
 		httpCode = &c
-	} else if live.Stage == "stopped" {
-		status = "node_offline"
+	case live.Stage == "stopped":
+		status = "stopped"
+	case live.Stage == "failed":
+		status = "failed"
+	case live.Stage == "unknown":
+		if live.NodeID != "" && s.store != nil && s.store.Reader() != nil {
+			var nodeStatus string
+			if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT status FROM pool_nodes WHERE id = ?`, live.NodeID).Scan(&nodeStatus); qErr != nil || (nodeStatus != "running" && nodeStatus != "warm") {
+				status = "node_offline"
+			}
+		}
 	}
 	return DeploymentHealthResponse{
 		DeploymentID: live.DeploymentID,
@@ -547,6 +570,12 @@ func classifyLiveStage(p LiveProbeParsed, expectedModel string, customEngine boo
 	return "starting", "启动中", false, "远端服务进程存活，正在完成初始化监听。"
 }
 
+func (s *Service) peekProbeFailure(depID string) int {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	return s.probeFails[depID]
+}
+
 func (s *Service) recordProbeFailure(depID string) int {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
@@ -561,6 +590,7 @@ func (s *Service) resetProbeFailure(depID string) {
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 	delete(s.probeFails, depID)
+	delete(s.watcherLastProbed, depID)
 }
 
 func (s *Service) nodeActiveDeploymentIDs(ctx context.Context, nodeID, mode string) ([]string, error) {
@@ -645,11 +675,6 @@ func (s *Service) issueGPUProbe(ctx context.Context, nodeID string) (gpuProbeTic
 		return s.store.SQL.QueryRowContext(ctx, "UPDATE pool_nodes SET gpu_revision=gpu_revision+1 "+nodeGPUWhere+" RETURNING gpu_revision,created_at", nodeID).Scan(&ticket.seq, &ticket.created)
 	})
 	return ticket, err
-}
-func (s *Service) writeBackNodeGPU(ctx context.Context, nodeID string, usedGB, totalGB, utilPct *float64) {
-	if ticket, err := s.issueGPUProbe(ctx, nodeID); err == nil {
-		s.updateNodeGPU(ctx, ticket, usedGB, totalGB, utilPct, nil, nodeGPUWhere, nodeID)
-	}
 }
 
 func (s *Service) updateNodeGPU(ctx context.Context, ticket gpuProbeTicket, usedGB, totalGB, utilPct, temp *float64, where string, keys ...any) bool {

@@ -55,14 +55,8 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		onceOnly := strings.EqualFold(strings.TrimSpace(req.URL.Query().Get("once")), "true") ||
 			strings.TrimSpace(req.URL.Query().Get("once")) == "1"
 
-		flusher, canFlush := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-
-		// 先注册事件总线订阅，再读取历史回放并按来源进行去重，彻底消除回放与订阅窗口间的漏消息竞态。
+		// 先注册事件总线订阅并确认就绪，再写入 200 SSE 响应头与读取历史回放，
+		// 既避免订阅失败时已经写出 200 响应头，又彻底消除回放与订阅窗口间的漏消息竞态。
 		var (
 			ch    <-chan bus.Event
 			unsub func()
@@ -79,10 +73,20 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			var subErr error
 			ch, unsub, subErr = bus.SubscribeReady(ctx, svc.bus, TopicRacerEvents)
 			if subErr != nil {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"detail":"实时事件流订阅失败，请稍后重试"}`))
 				return
 			}
 			defer unsub()
 		}
+
+		flusher, canFlush := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
 
 		// 发送就绪帧通知前端已接入实时事件通道（附带当前实例来源纪元标识）。
 		readyPayload, _ := json.Marshal(map[string]any{
@@ -92,7 +96,9 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			"message":      "已建立星穹算力台并发抢卡实时事件流",
 			"timestamp":    core.UTCNowISO(),
 		})
-		writeSSEEventFrame(w, "ready", 0, readyPayload)
+		if err := writeSSEEventFrame(w, "ready", 0, readyPayload); err != nil {
+			return
+		}
 		if canFlush {
 			flusher.Flush()
 		}
@@ -126,6 +132,9 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 				if replayCount == 0 {
 					delta = nil
 					cursor = beforeSubscribe
+					if len(history) > 0 && history[len(history)-1].Seq > cursor {
+						cursor = history[len(history)-1].Seq
+					}
 				} else if len(delta) > replayCount {
 					emitGap = true
 					gapOldestSeq = delta[len(delta)-replayCount].Seq
@@ -175,7 +184,7 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 					replaySlice = newer
 				}
 			default:
-				if replayCount > 0 && len(history) > 0 && !(lastEventID == lastModeSeq && len(history) == 0) {
+				if replayCount > 0 && len(history) > 0 && lastEventID != lastModeSeq {
 					start := max(0, len(history)-replayCount)
 					replaySlice = history[start:]
 				}
@@ -185,6 +194,8 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			if replayCount > 0 && len(history) > 0 {
 				start := max(0, len(history)-replayCount)
 				replaySlice = history[start:]
+			} else if replayCount == 0 && len(history) > 0 && history[len(history)-1].Seq > cursor {
+				cursor = history[len(history)-1].Seq
 			}
 		}
 
@@ -198,19 +209,28 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 				"resync_required": true,
 				"timestamp":       core.UTCNowISO(),
 			})
-			writeSSEEventFrame(w, "gap", 0, gapPayload)
-		}
-
-		sendLocal := func(ev RacerLogEntry) {
-			if raw, err := json.Marshal(ev); err == nil {
-				writeSSEEventFrame(w, "racer", ev.Seq, raw)
-				if ev.Seq > cursor {
-					cursor = ev.Seq
-				}
+			if err := writeSSEEventFrame(w, "gap", 0, gapPayload); err != nil {
+				return
 			}
 		}
+
+		sendLocal := func(ev RacerLogEntry) error {
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				return nil
+			}
+			if err := writeSSEEventFrame(w, "racer", ev.Seq, raw); err != nil {
+				return err
+			}
+			if ev.Seq > cursor {
+				cursor = ev.Seq
+			}
+			return nil
+		}
 		for _, ev := range replaySlice {
-			sendLocal(ev)
+			if err := sendLocal(ev); err != nil {
+				return
+			}
 		}
 		var peers peerEventWindow
 		if canFlush {
@@ -272,22 +292,57 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 						continue
 					}
 					// 本机先登记到回放区再发布。若并发发布乱序，先补齐本机
-					// 游标后的较早事件，防止游标提前越过尚未下发的消息。
+					// 游标后的较早事件，防止游标提前越过尚未下发的消息；若缓冲已被挤出造成断档，补发 gap 提醒刷新。
 					if cursor > 0 && parsed.Seq > cursor+1 {
-						for _, earlier := range svc.RecentEventsSince(streamMode, cursor, DefaultReplayBufferSize) {
+						earlierList := svc.RecentEventsSince(streamMode, cursor, DefaultReplayBufferSize)
+						svc.mu.RLock()
+						curEvicted := svc.evictedSeqByMode[streamMode]
+						svc.mu.RUnlock()
+						if curEvicted > cursor && (len(earlierList) == 0 || earlierList[0].Seq > cursor+1) {
+							oldest := parsed.Seq
+							if len(earlierList) > 0 && earlierList[0].Seq < oldest {
+								oldest = earlierList[0].Seq
+							}
+							gapPayload, _ := json.Marshal(map[string]any{
+								"type":            "resync_required",
+								"mode":            streamMode,
+								"last_event_id":   cursor,
+								"oldest_seq":      oldest,
+								"message":         "高并发期间部分中间事件已滚出回放缓冲，请刷新任务详情补拉完整日志",
+								"resync_required": true,
+								"timestamp":       core.UTCNowISO(),
+							})
+							if err := writeSSEEventFrame(w, "gap", 0, gapPayload); err != nil {
+								return
+							}
+						}
+						for _, earlier := range earlierList {
 							if earlier.Seq >= parsed.Seq {
 								break
 							}
-							sendLocal(earlier)
+							if err := sendLocal(earlier); err != nil {
+								return
+							}
 						}
 					}
-					sendLocal(parsed)
+					if err := sendLocal(parsed); err != nil {
+						return
+					}
 				} else {
 					if peers.duplicate(parsed) {
 						continue
 					}
-					// 外部副本或旧版无来源事件不与本机 cursor 比较，也不推进本机 id，防止异副本低序号事件被吞掉。
-					writeSSEEventFrame(w, "racer", 0, ev.Payload)
+					// 外部副本或旧版无来源事件不与本机 cursor 比较，也不推进本机 id，防止异副本低序号事件被吞掉；
+					// 若原始载荷含换行字符则用紧凑 JSON 重新编码，避免破坏 SSE 帧边界。
+					payload := ev.Payload
+					if strings.ContainsAny(string(payload), "\r\n") {
+						if compact, mErr := json.Marshal(parsed); mErr == nil {
+							payload = compact
+						}
+					}
+					if err := writeSSEEventFrame(w, "racer", 0, payload); err != nil {
+						return
+					}
 				}
 				if canFlush {
 					flusher.Flush()
@@ -308,7 +363,9 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 						return
 					}
 				}
-				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+					return
+				}
 				if canFlush {
 					flusher.Flush()
 				}
@@ -442,14 +499,19 @@ func verifyStreamAuth(req *http.Request, authSvc *auth.Service) (string, bool) {
 	return "", false
 }
 
-func writeSSEEventFrame(w http.ResponseWriter, eventName string, eventID int64, data []byte) {
+func writeSSEEventFrame(w http.ResponseWriter, eventName string, eventID int64, data []byte) error {
 	if eventID > 0 {
-		_, _ = fmt.Fprintf(w, "id: %d\n", eventID)
+		if _, err := fmt.Fprintf(w, "id: %d\n", eventID); err != nil {
+			return err
+		}
 	}
 	if eventName != "" {
-		_, _ = fmt.Fprintf(w, "event: %s\n", eventName)
+		if _, err := fmt.Fprintf(w, "event: %s\n", eventName); err != nil {
+			return err
+		}
 	}
-	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+	_, err := fmt.Fprintf(w, "data: %s\n\n", data)
+	return err
 }
 
 func parseQueryInt(raw string, fallback, minVal, maxVal int) int {

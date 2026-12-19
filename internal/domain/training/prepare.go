@@ -56,29 +56,39 @@ func wavSeconds(b []byte) (float64, error) {
 
 // modelPort 返回该节点上运行中的所选模型部署端口；没有时返回 0。
 func (s *Service) modelPort(ctx context.Context, nodeID string, spec ModelSpec) int {
-	var params string
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(params_json, '{}') FROM recipe_deployments
-		WHERE node_id = ? AND mode = 'live' AND LOWER(model_name) LIKE ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
-		ORDER BY created_at DESC LIMIT 1`, nodeID, spec.DeployLike).Scan(&params)
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT COALESCE(model_name, ''), COALESCE(params_json, '{}') FROM recipe_deployments
+		WHERE node_id = ? AND mode = 'live' AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+		ORDER BY created_at DESC`, nodeID)
 	if err != nil {
 		return 0
 	}
-	var p struct {
-		Port any `json:"port"`
-	}
-	_ = json.Unmarshal([]byte(params), &p)
-	switch v := p.Port.(type) {
-	case float64:
-		if v > 0 && v < 65536 {
-			return int(v)
+	defer rows.Close()
+	for rows.Next() {
+		var modelName, params string
+		if scanErr := rows.Scan(&modelName, &params); scanErr != nil {
+			continue
 		}
-	case string:
-		var n int
-		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 && n < 65536 {
-			return n
+		if !matchesModelSpec(modelName, spec) {
+			continue
 		}
+		var p struct {
+			Port any `json:"port"`
+		}
+		_ = json.Unmarshal([]byte(params), &p)
+		switch v := p.Port.(type) {
+		case float64:
+			if v > 0 && v < 65536 {
+				return int(v)
+			}
+		case string:
+			var n int
+			if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 && n < 65536 {
+				return n
+			}
+		}
+		return 8090
 	}
-	return 8090
+	return 0
 }
 
 func (s *Service) nodeName(ctx context.Context, nodeID string) (string, string, error) {

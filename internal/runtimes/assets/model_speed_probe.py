@@ -42,7 +42,10 @@ def parse_labels(raw):
         match = LABEL.match(raw, pos)
         if match is None or match[1] in labels:
             return None
-        labels[match[1]] = json.loads(match[2])
+        try:
+            labels[match[1]] = json.loads(match[2])
+        except json.JSONDecodeError:
+            return None
         pos = match.end()
         if pos < len(raw):
             if raw[pos] != ",":
@@ -109,6 +112,8 @@ def vllm_totals(values, stage):
             or total is None or not total.is_integer() or elapsed is None):
         return None
     if stage == "decode":
+        if "at_most_0" in values and values["at_most_0"] is None:
+            return None
         empty = values.get("at_most_0")
         if empty is None:
             # 普通 stop / length 结束的文本生成会产出首 token。存在无法判断的取消或异常时留空。
@@ -151,6 +156,10 @@ def read_metrics(port):
         body = proc.stdout.read(LIMIT + 1)
         if len(body) > LIMIT:
             proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             return ""
         if proc.wait() != 0:
             return ""
@@ -182,5 +191,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, KeyError):
         pass

@@ -16,9 +16,9 @@ import (
 )
 
 type accountSource struct {
-	client             ColabAPI
-	access, profileDir string
-	publicV1Beta       bool
+	client                           ColabAPI
+	access, profileDir, quotaProject string
+	publicV1Beta                     bool
 }
 
 // 余额同步和权益更新共用原有的身份校验、账号环境及代理选择。
@@ -28,13 +28,13 @@ func (s *Service) accountSource(ctx context.Context, accountID, email string, ve
 		return accountSource{}, err
 	}
 	var colabClient ColabAPI
-	var accessToken, proxyPlain string
+	var accessToken, proxyPlain, quotaProject string
 	var publicV1Beta bool
 	if profileDir != "" {
 		// CLI 账号的身份核验、用量与会话同步与运行期调用保持同一出口，避免同一谷歌账号在服务器真实 IP 与代理 IP 间来回切换。
 		var egress string
 		if egress, err = s.accountEgressProxy(ctx, accountID); err == nil {
-			quotaProject, _, _ := s.ResolveAccountQuotaProject(ctx, accountID)
+			quotaProject, _, _ = s.ResolveAccountQuotaProject(ctx, accountID)
 			colabClient, err = s.cliSyncProviderWithQuota(ctx, profileDir, email, egress, quotaProject)
 		}
 	} else {
@@ -65,7 +65,7 @@ func (s *Service) accountSource(ctx context.Context, accountID, email string, ve
 		return accountSource{}, err
 	}
 
-	return accountSource{client: colabClient, access: accessToken, profileDir: profileDir, publicV1Beta: publicV1Beta}, nil
+	return accountSource{client: colabClient, access: accessToken, profileDir: profileDir, quotaProject: quotaProject, publicV1Beta: publicV1Beta}, nil
 }
 
 // 闲置账号不做常规账单对账，也需要在升级后获得首份资格。这里不扫描实例、不改余额、不触发计费。
@@ -98,7 +98,8 @@ func (s *Service) refreshDueEntitlements(ctx context.Context) error {
 		}
 		defer release()
 	}
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id,colab_entitlements FROM accounts WHERE status='active' AND role IN ('compute','hybrid')
+	globalQuota := s.resolveGlobalAsyncQuotaProject(ctx, s.store.Reader())
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id,colab_entitlements,COALESCE(cli_profile_dir,''),`+publicAccountBindingSQL+` FROM accounts WHERE status='active' AND role IN ('compute','hybrid')
  AND (COALESCE(credentials_encrypted,'')<>'' OR `+ManagedCLIAccountSQL+`)
  ORDER BY created_at,id`)
 	if err != nil {
@@ -107,12 +108,18 @@ func (s *Service) refreshDueEntitlements(ctx context.Context) error {
 	var ids []string
 	now := s.now()
 	for rows.Next() {
-		var id, raw string
-		if err := rows.Scan(&id, &raw); err != nil {
+		var id, raw, cliDir string
+		var publicBinding bool
+		if err := rows.Scan(&id, &raw, &cliDir, &publicBinding); err != nil {
 			rows.Close()
 			return err
 		}
-		if decodeEntitlements(raw).refreshDue(now) {
+		c := decodeEntitlements(raw)
+		activeQuota := ""
+		if strings.TrimSpace(cliDir) != "" && !publicBinding {
+			activeQuota, _, _ = resolveAsyncQuotaEffective(c, globalQuota)
+		}
+		if c.refreshDueForProject(now, activeQuota) {
 			ids = append(ids, id)
 		}
 	}
@@ -164,10 +171,11 @@ func (s *Service) refreshAccountRights(ctx context.Context, id string, waiting b
 		return err
 	}
 	cache := decodeEntitlements(raw)
-	if !waiting && !cache.refreshDue(s.now()) {
+	activeQuota, _, _ := s.ResolveAccountQuotaProject(ctx, id)
+	if !waiting && !cache.refreshDueForProject(s.now(), activeQuota) {
 		return nil
 	}
-	probe := !waiting && cache.subscriptionDue(s.now())
+	probe := !waiting && cache.subscriptionDueForProject(s.now(), activeQuota)
 	source, err := s.accountSource(ctx, id, email, cache.VerifyOwner)
 	var info *colab.CCUInfo
 	if err == nil {
@@ -185,12 +193,60 @@ func (s *Service) refreshAccountRights(ctx context.Context, id string, waiting b
 		}
 		info = nil
 	}
-	value := s.observeEntitlements(ctx, id, cache, info, s.now(), probe)
+	usedQuota := source.quotaProject
+	if usedQuota == "" {
+		usedQuota = activeQuota
+	}
+	value := s.observeEntitlementsWithQuotaProject(ctx, id, cache, info, s.now(), probe, usedQuota)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
 	err = db.RunWithRetry(writeCtx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(writeCtx, `UPDATE accounts SET colab_entitlements=? WHERE id=? AND sync_revision=? AND colab_entitlements=? AND status='active' AND email=?`, value, id, revision, raw, email)
-		return err
+		for attempt := 0; attempt < 5; attempt++ {
+			tx, txErr := s.store.SQL.BeginTx(writeCtx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			var curRaw, curStatus, curEmail string
+			var curRev int64
+			q := `SELECT colab_entitlements, sync_revision, status, email FROM accounts WHERE id=?`
+			if s.store.Dialect == db.DialectPostgres {
+				q += ` FOR UPDATE`
+			}
+			scanErr := tx.QueryRowContext(writeCtx, q, id).Scan(&curRaw, &curRev, &curStatus, &curEmail)
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				_ = tx.Rollback()
+				return nil
+			}
+			if scanErr != nil {
+				_ = tx.Rollback()
+				return scanErr
+			}
+			if curRev != revision || curStatus != "active" || curEmail != email {
+				_ = tx.Rollback()
+				return nil
+			}
+			merged, ok := mergeObservedEntitlements(raw, curRaw, value, probe)
+			if !ok {
+				_ = tx.Rollback()
+				return nil
+			}
+			res, execErr := tx.ExecContext(writeCtx, `UPDATE accounts SET colab_entitlements=? WHERE id=? AND sync_revision=? AND colab_entitlements=? AND status='active' AND email=?`, merged, id, revision, curRaw, email)
+			if execErr != nil {
+				_ = tx.Rollback()
+				return execErr
+			}
+			affected, affErr := res.RowsAffected()
+			if affErr != nil {
+				_ = tx.Rollback()
+				return affErr
+			}
+			if affected == 0 {
+				_ = tx.Rollback()
+				continue
+			}
+			return tx.Commit()
+		}
+		return nil
 	})
 	if err != nil {
 		return err

@@ -26,10 +26,11 @@ MODALITY = (os.environ.get("NEXUS_MM_MODALITY") or "image").strip().lower()
 MODEL_ID = (os.environ.get("NEXUS_MM_REPO") or "nexus-multimodal").strip()
 MODEL_DIR = (os.environ.get("NEXUS_MM_LOCAL_DIR") or MODEL_ID).strip()
 PIPELINE_KIND_HINT = (os.environ.get("NEXUS_MM_PIPELINE_KIND") or "").strip().lower()
-SERVER_PORT = int(os.environ.get("NEXUS_MM_PORT") or "8188")
-DEFAULT_STEPS = max(1, min(100, int(os.environ.get("NEXUS_MM_STEPS") or "8")))
+_DEFAULT_PORTS = {"image": 8188, "video": 8200, "audio": 8090}
+SERVER_PORT = int(os.environ.get("NEXUS_MM_PORT") or str(_DEFAULT_PORTS.get(MODALITY, 8188)))
+DEFAULT_STEPS = max(1, min(200, int(os.environ.get("NEXUS_MM_STEPS") or "8")))
 DEFAULT_FRAMES = max(8, min(362, int(os.environ.get("NEXUS_MM_FRAMES") or "49")))
-DEFAULT_FPS = max(8, min(60, int(os.environ.get("NEXUS_MM_FPS") or "24")))
+DEFAULT_FPS = max(4, min(60, int(os.environ.get("NEXUS_MM_FPS") or "24")))
 _RAW_ENV_RESOLUTION = (os.environ.get("NEXUS_MM_RESOLUTION") or "").strip()
 DEFAULT_RESOLUTION = _RAW_ENV_RESOLUTION or "1024x1024"
 EAGER_LOAD = (os.environ.get("NEXUS_MM_EAGER_LOAD") or "0").strip().lower() in {"1", "true", "yes"}
@@ -58,6 +59,12 @@ _GPU_THREAD_ID: Optional[int] = None
 _MAX_PENDING = max(1, int(os.environ.get("NEXUS_MM_MAX_PENDING", "6") or "6"))
 _PENDING = 0
 _PENDING_LOCK = threading.Lock()
+_CURRENT_TASK_STARTED_AT: Optional[float] = None
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg or "outofmemoryerror" in msg
 
 
 def _release_gpu_memory() -> None:
@@ -73,14 +80,17 @@ def _release_gpu_memory() -> None:
 def _run_on_gpu_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
     global _PENDING
     def _task() -> Any:
-        global _GPU_THREAD_ID
+        global _GPU_THREAD_ID, _CURRENT_TASK_STARTED_AT
         _GPU_THREAD_ID = threading.get_ident()
+        _CURRENT_TASK_STARTED_AT = time.monotonic()
         try:
             return fn(*args, **kwargs)
         except Exception:
             # 推理失败（尤其 OOM）后释放缓存显存，避免后续正常请求连环 OOM。
             _release_gpu_memory()
             raise
+        finally:
+            _CURRENT_TASK_STARTED_AT = None
     if _GPU_THREAD_ID is not None and threading.get_ident() == _GPU_THREAD_ID:
         return fn(*args, **kwargs)
     with _PENDING_LOCK:
@@ -104,20 +114,25 @@ _QWEN_TRAINED: Dict[str, Any] = {}
 def _default_voice_lora_dir(env: Optional[Dict[str, str]] = None, uid: Optional[int] = None) -> str:
     """解析当前用户私有训练音色目录（与控制面 node_access.go 保持完全一致，绝不使用公用固定路径）。"""
     src = os.environ if env is None else env
+    my_uid = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
     h = src.get("HOME") or ""
     h_norm = h.rstrip("/")
-    if Path(h_norm).is_absolute() and ".." not in Path(h_norm).parts and not h_norm.startswith("//") and Path(h_norm) not in (Path("/"), Path("/tmp")) and not any(os.path.islink(str(p)) for p in (Path(h_norm), *Path(h_norm).parents)) and os.path.isdir(h_norm):
-        return str(Path(h_norm) / ".cache" / "colab-nexus" / "voice_loras")
-    u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
+    hp = Path(h_norm) if h_norm else None
+    if hp is not None and hp.is_absolute() and ".." not in hp.parts and not h_norm.startswith("//") and hp not in (Path("/"), Path("/tmp")) and not any(os.path.islink(str(p)) for p in (hp, *hp.parents)) and os.path.isdir(h_norm):
+        if uid is not None or my_uid is None or hp.lstat().st_uid == my_uid:
+            return str(hp / ".cache" / "colab-nexus" / "voice_loras")
+    u = my_uid if my_uid is not None else 0
     return f"/tmp/colab-nexus-voice-loras-{u}"
 
 
 VOICE_LORA_DIR = _default_voice_lora_dir()
 # 加载过程中发生的降级回退说明（会在 /health 中如实上报，便于控制台识别"看似就绪实则降级"）。
 _FALLBACK_NOTE: str = ""
+_BUILTIN_PE_ENABLED: Optional[bool] = None
 _PIPELINE_CLS_NAME: str = ""
 _MODEL_INDEX_META: Dict[str, Any] = {}
 _KOKORO_ZH_PIPELINE: Any = None
+_KOKORO_ZH_FAIL_AT: float = 0.0
 _LOAD_ERROR: Optional[str] = None
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _DEFAULT_VOICE_ALIASES = {"", "default", "alloy", "nova", "shimmer", "echo", "onyx", "fable"}
@@ -135,13 +150,8 @@ def _pick_torch_dtype():
 
 
 def _is_sdxl_family(model_id: str, idx_cls: str = "") -> bool:
-    low_id = (model_id or "").lower()
-    low_cls = (idx_cls or "").lower()
-    return (
-        "sdxl" in low_id
-        or "xl-turbo" in low_id
-        or "stablediffusionxl" in low_cls
-    )
+    low_id, low_cls = (model_id or "").lower(), (idx_cls or "").lower()
+    return "sdxl" in low_id or "xl-turbo" in low_id or "stablediffusionxl" in low_cls
 
 
 def _get_system_ram_gb() -> float:
@@ -155,8 +165,7 @@ def _get_system_ram_gb() -> float:
         pass
     try:
         if hasattr(os, "sysconf"):
-            pages = os.sysconf("SC_PHYS_PAGES")
-            page_size = os.sysconf("SC_PAGE_SIZE")
+            pages, page_size = os.sysconf("SC_PHYS_PAGES"), os.sysconf("SC_PAGE_SIZE")
             if pages > 0 and page_size > 0:
                 return (pages * page_size) / float(1024 ** 3)
     except Exception:
@@ -202,51 +211,29 @@ def _effective_weight_size_gb(model_dir: str, prefer_fp16: bool = False) -> floa
     return total / (1024 ** 3)
 
 
-def _resolve_diffusers_load_options(
-    model_id: str,
-    idx_cls: str,
-    dtype: Any,
-    torch_mod: Any,
-    model_dir: str,
-) -> Dict[str, Any]:
+def _resolve_diffusers_load_options(model_id: str, idx_cls: str, dtype: Any, torch_mod: Any, model_dir: str) -> Dict[str, Any]:
     sys_ram_gb = _get_system_ram_gb()
     is_sdxl = MODALITY == "image" and _is_sdxl_family(model_id, idx_cls)
     has_local_fp16 = _has_fp16_variant_files(model_dir)
     env_prefer_fp16 = (os.environ.get("NEXUS_MM_PREFER_FP16_VARIANT") or "").strip().lower() in {"1", "true", "yes"}
     fp16_dtype = getattr(torch_mod, "float16", dtype)
-    non_bf16_gpu = bool(dtype == fp16_dtype)
-    low_ram_host = bool(0.0 < sys_ram_gb <= 20.0)
-    prefer_fp16_variant = bool(
-        is_sdxl and (non_bf16_gpu or low_ram_host or has_local_fp16 or env_prefer_fp16)
-    )
     cuda_ok = bool(hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available())
-    load_dtype = fp16_dtype if (prefer_fp16_variant and cuda_ok) else dtype
+    prefer_fp16_variant = bool(cuda_ok and is_sdxl and (dtype == fp16_dtype or 0.0 < sys_ram_gb <= 20.0 or has_local_fp16 or env_prefer_fp16))
     return {
-        "is_sdxl": is_sdxl,
-        "dtype": load_dtype,
-        "prefer_fp16_variant": prefer_fp16_variant,
-        "use_safetensors": is_sdxl,
-        "low_cpu_mem_usage": is_sdxl,
-        "sys_ram_gb": sys_ram_gb,
-        "has_local_fp16": has_local_fp16,
+        "is_sdxl": is_sdxl, "dtype": fp16_dtype if (prefer_fp16_variant and cuda_ok) else dtype,
+        "prefer_fp16_variant": prefer_fp16_variant, "use_safetensors": is_sdxl,
+        "low_cpu_mem_usage": is_sdxl, "sys_ram_gb": sys_ram_gb, "has_local_fp16": has_local_fp16,
     }
 
 
 def _invoke_diffusers_from_pretrained(diff_cls: Any, model_dir: str, load_dtype: Any, base_kw: Dict[str, Any]) -> Any:
     try:
-        return diff_cls.from_pretrained(
-            model_dir,
-            torch_dtype=load_dtype,
-            trust_remote_code=TRUST_REMOTE_CODE,
-            **base_kw,
-        )
-    except TypeError:
-        return diff_cls.from_pretrained(
-            model_dir,
-            dtype=load_dtype,
-            trust_remote_code=TRUST_REMOTE_CODE,
-            **base_kw,
-        )
+        return diff_cls.from_pretrained(model_dir, torch_dtype=load_dtype, trust_remote_code=TRUST_REMOTE_CODE, **base_kw)
+    except TypeError as exc:
+        err_l = str(exc).lower()
+        if "torch_dtype" in err_l or "unexpected keyword" in err_l:
+            return diff_cls.from_pretrained(model_dir, dtype=load_dtype, trust_remote_code=TRUST_REMOTE_CODE, **base_kw)
+        raise
 
 
 def _load_diffusers_pipeline_with_fallback(
@@ -265,30 +252,27 @@ def _load_diffusers_pipeline_with_fallback(
     if load_opts.get("prefer_fp16_variant"):
         fp16_kw = dict(common_kw, variant="fp16")
         try:
-            print(
-                f"[星穹多模态] 为 SDXL 家族启用低内存半精度变体加载：dtype={load_dtype}, variant=fp16, use_safetensors=True, low_cpu_mem_usage=True",
-                flush=True,
-            )
+            print(f"[星穹多模态] 为 SDXL 家族启用低内存半精度变体加载：dtype={load_dtype}, variant=fp16, use_safetensors=True, low_cpu_mem_usage=True", flush=True)
             return _invoke_diffusers_from_pretrained(diff_cls, model_dir, load_dtype, fp16_kw)
         except Exception as fp16_exc:
-            err_msg = str(fp16_exc).lower()
-            if "out of memory" in err_msg:
+            if _is_oom_error(fp16_exc):
+                _release_gpu_memory()
                 raise
-            print(
-                f"[星穹多模态] 目标仓库未提供完整 fp16 变体（{type(fp16_exc).__name__}: {fp16_exc}），优雅回退无 variant 加载...",
-                flush=True,
-            )
+            print(f"[星穹多模态] 目标仓库未提供完整 fp16 变体（{type(fp16_exc).__name__}: {fp16_exc}），优雅回退无 variant 加载...", flush=True)
+            del fp16_exc
+            _release_gpu_memory()
 
     try:
         return _invoke_diffusers_from_pretrained(diff_cls, model_dir, load_dtype, common_kw)
     except Exception as sf_exc:
-        if common_kw.get("use_safetensors") and "out of memory" not in str(sf_exc).lower():
-            print(
-                f"[星穹多模态] safetensors 优先加载未命中（{type(sf_exc).__name__}），回退标准权重加载...",
-                flush=True,
-            )
+        if common_kw.get("use_safetensors") and not _is_oom_error(sf_exc):
+            print(f"[星穹多模态] safetensors 优先加载未命中（{type(sf_exc).__name__}），回退标准权重加载...", flush=True)
+            del sf_exc
+            _release_gpu_memory()
             fallback_kw = {k: v for k, v in common_kw.items() if k != "use_safetensors"}
             return _invoke_diffusers_from_pretrained(diff_cls, model_dir, load_dtype, fallback_kw)
+        if _is_oom_error(sf_exc):
+            _release_gpu_memory()
         raise
 
 
@@ -314,30 +298,50 @@ def _localize_modular_model_index(model_dir: str) -> None:
     try:
         root = Path(model_dir).resolve()
         root_str = str(root)
+        def _safe_sub_dir(sub_name: str) -> bool:
+            if not sub_name or sub_name.startswith(("/", "\\")) or ".." in Path(sub_name).parts:
+                return False
+            sub_p = root / sub_name
+            if sub_p.is_symlink() or not sub_p.is_dir():
+                return False
+            try:
+                sub_res = sub_p.resolve()
+                return os.path.commonpath([root_str, str(sub_res)]) == root_str and sub_res != root
+            except (OSError, RuntimeError, ValueError):
+                return False
         for fname in ("model_index.json", "modular_model_index.json"):
             idx_path = root / fname
-            if not idx_path.is_file():
+            if idx_path.is_symlink() or not idx_path.is_file():
                 continue
             data = json.loads(idx_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 continue
             changed = False
             for _k, spec in data.items():
-                if isinstance(spec, list) and len(spec) >= 3 and isinstance(spec[2], dict):
-                    cfg = spec[2]
-                    sub = str(cfg.get("subfolder") or "").strip()
-                    src = str(cfg.get("pretrained_model_name_or_path") or "").strip()
-                    if sub and src and src != root_str and (root / sub).is_dir():
-                        cfg["pretrained_model_name_or_path"] = root_str
-                        changed = True
-                elif isinstance(spec, dict):
-                    sub = str(spec.get("subfolder") or "").strip()
-                    src = str(spec.get("pretrained_model_name_or_path") or "").strip()
-                    if sub and src and src != root_str and (root / sub).is_dir():
-                        spec["pretrained_model_name_or_path"] = root_str
-                        changed = True
+                cfg = spec[2] if (isinstance(spec, list) and len(spec) >= 3 and isinstance(spec[2], dict)) else (spec if isinstance(spec, dict) else None)
+                if cfg is None:
+                    continue
+                sub = str(cfg.get("subfolder") or "").strip()
+                src = str(cfg.get("pretrained_model_name_or_path") or "").strip()
+                if sub and src and src != root_str and _safe_sub_dir(sub):
+                    cfg["pretrained_model_name_or_path"] = root_str
+                    changed = True
             if changed:
-                idx_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root_str, prefix=f".{fname}.", suffix=".tmp", delete=False) as tf:
+                        tmp_path = tf.name
+                        tf.write(json.dumps(data, ensure_ascii=False, indent=2))
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(tmp_path, idx_path)
+                    tmp_path = None
+                finally:
+                    if tmp_path:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
                 print(f"[星穹多模态] 已将 {fname} 组件路径本地化至 {root_str}，避免重复下载", flush=True)
     except Exception as exc:
         print(f"[星穹多模态] 本地化模块化索引文件遇可忽略警告：{type(exc).__name__}: {exc}", flush=True)
@@ -397,19 +401,8 @@ def _dir_size_gb(root_path: str) -> float:
 
 
 _CRITICAL_PIPELINE_COMPONENTS = (
-    "processor",
-    "tokenizer",
-    "text_encoder",
-    "text_encoder_2",
-    "text_encoder_3",
-    "transformer",
-    "unet",
-    "vae",
-    "audio_vae",
-    "language_model",
-    "vocoder",
-    "condition_encoder",
-    "rvq_depth_decoder",
+    "processor", "tokenizer", "text_encoder", "text_encoder_2", "text_encoder_3",
+    "transformer", "unet", "vae", "audio_vae", "language_model", "vocoder", "condition_encoder", "rvq_depth_decoder",
 )
 
 

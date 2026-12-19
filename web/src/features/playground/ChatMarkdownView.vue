@@ -65,7 +65,7 @@ function toggleCodeExpand(idx: number): void {
             <span class="font-mono text-[10px] font-semibold tracking-wide text-sky-300">
               {{ normalizeCodeLang(blk.lang).label }}
             </span>
-            <span class="font-mono text-[10px] tabular-nums text-slate-500">
+            <span class="font-mono text-[10px] tabular-nums text-slate-400">
               {{ blk.lineCount }} 行
             </span>
           </div>

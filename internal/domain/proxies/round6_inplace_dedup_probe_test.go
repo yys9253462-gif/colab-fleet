@@ -314,8 +314,8 @@ func TestR6ExplicitProbeDisabledNodeAndCancelPreservesResults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("外层取消后保存已测活结果不应失败：%v", err)
 	}
-	if resCancel.Healthy != 1 || resCancel.Failed != 1 {
-		t.Fatalf("并发=1 且首个完成后取消应得到 1 成功 1 取消，实际=%+v", resCancel)
+	if resCancel.Healthy != 1 || resCancel.Cancelled != 1 || resCancel.Failed != 0 {
+		t.Fatalf("并发=1 且首个完成后取消应得到 1 成功 0 失败 1 取消，实际=%+v", resCancel)
 	}
 	var doneID, cancelledID string
 	for _, it := range resCancel.Results {

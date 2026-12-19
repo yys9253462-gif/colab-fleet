@@ -48,6 +48,7 @@ var (
 		"172.16.0.0/12",
 		"192.0.0.0/24",
 		"192.0.2.0/24",
+		"192.88.99.0/24", // 6to4 中继任播段
 		"192.168.0.0/16",
 		"198.18.0.0/15",
 		"198.51.100.0/24",
@@ -57,6 +58,7 @@ var (
 		"255.255.255.255/32",
 		"::/96", "2001::/32",
 		"::1/128",
+		"::ffff:0:0:0/96", // RFC 2765 IPv4 翻译地址（Unmap 不会还原）
 		"64:ff9b::/96",
 		"64:ff9b:1::/48", // 本地 NAT64，可映射到内网 IPv4
 		"2002::/16",      // 6to4，可内嵌回环或私网 IPv4
@@ -64,6 +66,7 @@ var (
 		"2001:db8::/32",
 		"fc00::/7",
 		"fe80::/10",
+		"fec0::/10", // 已弃用 IPv6 站点本地段
 		"ff00::/8",
 	)
 
@@ -195,7 +198,7 @@ func IsPublicSafeIP(addr netip.Addr) bool {
 
 // ValidateServerSafe 静态校验代理节点或订阅地址主机名是否符合公网安全边界。
 func ValidateServerSafe(server string) error {
-	host := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(server), "[]")), ".")
+	host := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(server), "[]")), ".")
 	if host == "" || len(host) > 255 {
 		return fmt.Errorf("%w：主机地址为空或超长", ErrSSRFBlocked)
 	}
@@ -252,7 +255,7 @@ func ValidateSubscriptionURLStatic(rawURL string) (*url.URL, error) {
 
 // AssertHostDNSSSRFSafe 对主机名执行 DNS 实解析复核，确保全部解析 IP 均属于安全公网段（防 DNS 重绑定）。
 func AssertHostDNSSSRFSafe(ctx context.Context, host string, resolver DNSResolver) ([]netip.Addr, error) {
-	clean := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	clean := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
 	if addr, ok := ParseObfuscatedIP(clean); ok {
 		if !IsPublicSafeIP(addr) {
 			return nil, fmt.Errorf("%w：禁止向非公网或云元数据地址发起连接（%s）", ErrSSRFBlocked, MaskServer(clean))

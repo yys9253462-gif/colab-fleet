@@ -11,6 +11,7 @@ import { renderToString } from "vue/server-renderer";
 import * as formatUtil from "../src/shared/utils/format.ts";
 import * as errorGuidance from "../src/features/playground/errorGuidance.ts";
 import * as gpuEligibility from "../src/features/accounts/gpuEligibility.ts";
+import * as safeStorageUtil from "../src/shared/utils/safeStorage.ts";
 import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
 import * as taskStatus from "../src/features/racer/taskStatus.ts";
 import * as tuningVoice from "../src/features/deployments/tuningVoice.ts";
@@ -66,6 +67,17 @@ function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/utils/safeStorage") {
+        if (globals.localStorage || globals.sessionStorage || globals.window) {
+          const sandboxWin = globals.window ?? {
+            localStorage: globals.localStorage,
+            sessionStorage: globals.sessionStorage,
+            addEventListener() {}
+          };
+          return loadTs("shared/utils/safeStorage.ts", {}, { window: sandboxWin });
+        }
+        return safeStorageUtil;
+      }
       if (name === "lucide-vue-next") return iconProxy;
       if (name.endsWith(".css")) return {};
       if (name.endsWith(".vue")) return passthroughComponent(name.split("/").pop());

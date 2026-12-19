@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,6 +45,76 @@ func desktopSchema(ctx context.Context, name string) ([]int64, error) {
 	return versions, rows.Err()
 }
 
+// isValidZeroFrameWAL 依据 SQLite 官方预写日志（WAL）文件格式校验 32 字节头魔数、版本、页大小与累加校验和，
+// 仅在 WAL 头完全合法且确实不存在有效新帧（纯 32 字节 0 帧，或 RESTART 检查点后首帧 salt 已切换的旧空间）时返回 true。
+func isValidZeroFrameWAL(walPath string) bool {
+	f, err := os.Open(walPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 32 {
+		return false
+	}
+	var hdr [32]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	magic := binary.BigEndian.Uint32(hdr[0:4])
+	var bigEndianChecksum bool
+	switch magic {
+	case 0x377f0682:
+		bigEndianChecksum = false
+	case 0x377f0683:
+		bigEndianChecksum = true
+	default:
+		return false
+	}
+	// SQLite WAL 格式版本号固定为 3007000。
+	if binary.BigEndian.Uint32(hdr[4:8]) != 3007000 {
+		return false
+	}
+	pageSize := binary.BigEndian.Uint32(hdr[8:12])
+	if pageSize < 512 || pageSize > 65536 || (pageSize&(pageSize-1)) != 0 {
+		return false
+	}
+	var s0, s1 uint32
+	for off := 0; off < 24; off += 8 {
+		var x0, x1 uint32
+		if bigEndianChecksum {
+			x0 = binary.BigEndian.Uint32(hdr[off : off+4])
+			x1 = binary.BigEndian.Uint32(hdr[off+4 : off+8])
+		} else {
+			x0 = binary.LittleEndian.Uint32(hdr[off : off+4])
+			x1 = binary.LittleEndian.Uint32(hdr[off+4 : off+8])
+		}
+		s0 += x0 + s1
+		s1 += x1 + s0
+	}
+	if s0 != binary.BigEndian.Uint32(hdr[24:28]) || s1 != binary.BigEndian.Uint32(hdr[28:32]) {
+		return false
+	}
+	// 纯 32 字节头即标准 0 帧 WAL。
+	if info.Size() == 32 {
+		return true
+	}
+	// 大于 32 字节时，仅当存在完整首帧且首帧 salt 与头 salt 不同（RESTART 检查点遗留旧空间）才视为合法 0 帧。
+	frameSize := int64(24) + int64(pageSize)
+	if info.Size() < 32+frameSize {
+		return false
+	}
+	var frameHdr [24]byte
+	if _, err := io.ReadFull(f, frameHdr[:]); err != nil {
+		return false
+	}
+	headerSalt1 := binary.BigEndian.Uint32(hdr[16:20])
+	headerSalt2 := binary.BigEndian.Uint32(hdr[20:24])
+	frameSalt1 := binary.BigEndian.Uint32(frameHdr[8:12])
+	frameSalt2 := binary.BigEndian.Uint32(frameHdr[12:16])
+	return frameSalt1 != headerSalt1 || frameSalt2 != headerSalt2
+}
+
 // 崩溃后已提交的写入或迁移可能只在 WAL 中。让 SQLite 在副本上重建共享索引、
 // 恢复事务并检查日志，绝不在活动库或隔离现场上执行检查点或迁移。
 func desktopDatabaseCompatible(ctx context.Context, file, backup string, old []int64, wal, journal bool) (bool, error) {
@@ -61,15 +133,21 @@ func desktopDatabaseCompatible(ctx context.Context, file, backup string, old []i
 				return false, fmt.Errorf("无法创建数据库检查副本：%w", err)
 			}
 		}
+		validZeroFrame := false
+		if wal {
+			// 在打开副本执行检查点前核验原始 WAL 头与帧盐，区分合法 0 帧 WAL 与损坏 WAL 头。
+			validZeroFrame = isValidZeroFrameWAL(probe + "-wal")
+		}
 		s, err := db.OpenExisting(ctx, probe, "", false)
 		if err != nil {
 			return false, ctx.Err()
 		}
 		if wal {
-			// SQLite 会忽略损坏的 WAL 头，不能仅凭主库可读就判定日志有效。
+			// SQLite 会忽略损坏的 WAL 头，不能仅凭主库可读就判定日志有效；
+			// 仅当 WAL 头经独立校验确认合法 0 帧时，才允许 busy=0, frames=0, saved=0 通过检查。
 			var busy, frames, saved int
 			err = s.SQL.QueryRowContext(ctx, "PRAGMA wal_checkpoint(FULL)").Scan(&busy, &frames, &saved)
-			if err != nil || busy != 0 || frames <= 0 || frames != saved {
+			if err != nil || busy != 0 || frames != saved || (frames <= 0 && !validZeroFrame) {
 				_ = s.Close()
 				return false, ctx.Err()
 			}
@@ -207,10 +285,13 @@ func prepareDesktopDatabaseRestore(data, backup string) (*desktopDatabaseRestore
 	}
 	stage := filepath.Join(dir, "restore.db")
 	if err = copyDesktopFile(snapshot, stage); err != nil {
+		_ = os.Remove(stage)
+		_ = os.Remove(dir)
 		return nil, err
 	}
 	if versions, verifyErr := desktopSchema(ctx, stage); verifyErr != nil || !slices.Equal(versions, old) {
 		_ = os.Remove(stage)
+		_ = os.Remove(dir)
 		return nil, errors.New("恢复文件校验未通过")
 	}
 	return &desktopDatabaseRestorePlan{

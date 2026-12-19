@@ -93,8 +93,28 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			// 同批有尚未可见的本地别名，保留未决线索，仅核实明确同名的会话。
 			out.Uncertain = true
 		}
+		priorEndpoints, baseClaimed := buildPublicOpKnownSets(req, &out)
+		checkOp := func(opCtx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error) {
+			claimed := make(map[string]string, len(baseClaimed)+len(out.Owned))
+			for ep, tag := range baseClaimed {
+				claimed[ep] = tag
+			}
+			for _, card := range out.Owned {
+				if card == nil {
+					continue
+				}
+				if ep := strings.TrimSpace(card.ColabEndpoint); ep != "" {
+					tag := strings.TrimSpace(card.CLISessionName)
+					if tag == "" {
+						tag = "owned"
+					}
+					claimed[ep] = tag
+				}
+			}
+			return profile.CheckPublicOperationWithKnown(opCtx, opName, runtimeID, priorEndpoints, claimed)
+		}
 		if err = reviewCLIWithOpChecker(ctx, req, &out, rows, info, cliPublicOpChecker{
-			checkOp:       profile.CheckPublicOperation,
+			checkOp:       checkOp,
 			confirmAbsent: profile.ConfirmPublicRuntimeAbsent,
 			rememberPubID: func(ep, rtID string) {
 				b.rememberPublicRuntimeID(ctx, req.AccountID, ep, rtID)
@@ -224,6 +244,15 @@ func fillListedAssignment(row, linked colab.ListedAssignment) colab.ListedAssign
 }
 
 func bindRecovered(out *racer.ReviewSnapshot, req racer.ReviewRequest, c racer.ReviewClaim, item colab.ListedAssignment) {
+	epKey := strings.ToLower(strings.TrimSpace(item.Endpoint))
+	if epKey != "" {
+		for _, existing := range out.Owned {
+			if existing != nil && strings.ToLower(strings.TrimSpace(existing.ColabEndpoint)) == epKey {
+				out.Uncertain = true
+				return
+			}
+		}
+	}
 	c.Endpoint = item.Endpoint
 	out.BoundClaims = append(out.BoundClaims, c)
 	out.Owned = append(out.Owned, recoveredCard(req, c, item))
@@ -231,6 +260,30 @@ func bindRecovered(out *racer.ReviewSnapshot, req racer.ReviewRequest, c racer.R
 
 func inOriginal(req racer.ReviewRequest, ep string) bool {
 	return req.Baseline != nil && slices.Contains(req.Baseline.Endpoints, ep)
+}
+
+// buildPublicOpKnownSets 为 CheckPublicOperationWithKnown 构造已知老卡与已占端点集合。
+// 当 req.Baseline == nil（缺少发起前基线快照）时必须返回 prior == nil，使下游关闭唯一新卡推断、
+// 严格回退到 URL/Token 精确匹配，同时仍把面板已登记端点写入 baseClaimed 以防老卡被误认领。
+func buildPublicOpKnownSets(req racer.ReviewRequest, out *racer.ReviewSnapshot) (prior map[string]bool, baseClaimed map[string]string) {
+	baseClaimed = make(map[string]string, len(out.Registered))
+	if req.Baseline != nil {
+		prior = make(map[string]bool, len(req.Baseline.Endpoints)+len(out.Registered))
+		for _, ep := range req.Baseline.Endpoints {
+			if clean := strings.TrimSpace(ep); clean != "" {
+				prior[clean] = true
+			}
+		}
+	}
+	for _, ep := range out.Registered {
+		if clean := strings.TrimSpace(ep); clean != "" {
+			if prior != nil {
+				prior[clean] = true
+			}
+			baseClaimed[clean] = "registered"
+		}
+	}
+	return prior, baseClaimed
 }
 
 func recentAnonymousClaim(c racer.ReviewClaim) bool {
@@ -269,6 +322,13 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 	out.Rate = info.ConsumptionRateHourly
 	var unidentified []colab.CLIListedSession
 	used := make([]bool, len(req.Claims))
+	ownedEndpoints := make(map[string]struct{}, len(rows)+len(req.Claims))
+	rowByEndpoint := make(map[string]colab.CLIListedSession, len(rows))
+	for _, row := range rows {
+		if epKey := strings.ToLower(strings.TrimSpace(row.Endpoint)); epKey != "" {
+			rowByEndpoint[epKey] = row
+		}
+	}
 	// 先识别已知会话名或确定的端点。明确名称不能被另一个同型号的新实例取代。
 	for _, row := range rows {
 		out.Endpoints = append(out.Endpoints, row.Endpoint)
@@ -302,7 +362,16 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			}
 			continue
 		}
+		// 若线索此前暂记了公开异步运行时编号（nexus-*），在清单经会话名认领到真实隧道端点时，
+		// 必须同步回填端点→公开运行时编号映射，确保后续释放与兜底回收不丢失公开运行时身份。
+		origEP := strings.TrimSpace(req.Claims[i].Endpoint)
+		if strings.HasPrefix(origEP, "nexus-") && !strings.EqualFold(origEP, strings.TrimSpace(row.Endpoint)) && checker.rememberPubID != nil {
+			checker.rememberPubID(row.Endpoint, origEP)
+		}
 		used[i] = true
+		if epKey := strings.ToLower(strings.TrimSpace(row.Endpoint)); epKey != "" {
+			ownedEndpoints[epKey] = struct{}{}
+		}
 		bindRecovered(out, req, req.Claims[i], row.Assignment())
 	}
 	// 若存在未认领且仍携带公开异步后台操作标识（Operation）的官方命令行线索，
@@ -337,7 +406,19 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			out.Uncertain = true
 		case colab.PublicOperationStatusSucceeded:
 			if item != nil {
+				epKey := strings.ToLower(strings.TrimSpace(item.Endpoint))
+				if epKey == "" {
+					out.Uncertain = true
+					continue
+				}
+				// 反查结果若撞上基线老卡，说明存在同名/端点归属模糊，必须置 Uncertain 防止静默漏释双扣。
 				if inOriginal(req, item.Endpoint) {
+					out.Uncertain = true
+					continue
+				}
+				// 同一端点严禁重复 bindRecovered 或覆写兄弟卡的公开运行时编号映射。
+				if _, dup := ownedEndpoints[epKey]; dup {
+					out.Uncertain = true
 					continue
 				}
 				pubID := strings.TrimSpace(item.PublicRuntimeID)
@@ -353,8 +434,21 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 				unidentified = slices.DeleteFunc(unidentified, func(row colab.CLIListedSession) bool {
 					return strings.EqualFold(strings.TrimSpace(row.Endpoint), strings.TrimSpace(item.Endpoint))
 				})
+				recoveredItem := *item
+				// 公开异步操作响应不携带本地 CLI 会话名；若线索为官方 CLI 且清单未显式证明其为无名卡，
+				// 优先复用清单中的真实会话名或保留线索原会话名 c.Name，使复核找回的 A100 仍可正常实测显存与管理。
+				if strings.TrimSpace(recoveredItem.CLISessionName) == "" && c.Kind == "cli" {
+					if row, inRows := rowByEndpoint[epKey]; inRows {
+						if strings.TrimSpace(row.Name) != "" {
+							recoveredItem.CLISessionName = strings.TrimSpace(row.Name)
+						}
+					} else if strings.TrimSpace(c.Name) != "" {
+						recoveredItem.CLISessionName = strings.TrimSpace(c.Name)
+					}
+				}
+				ownedEndpoints[epKey] = struct{}{}
 				used[i] = true
-				bindRecovered(out, req, c, *item)
+				bindRecovered(out, req, c, recoveredItem)
 				continue
 			}
 			// 操作成功但 GET /v1beta/runtimes/{id} 返回结构化 404（或无 runtimeID）：
@@ -374,8 +468,14 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 	if len(unidentified) == 0 {
 		return nil
 	}
-	// 无名端点只能在申请前基线完整、仅有匹配数量的本任务同型号未决申请时认领。
-	if req.Baseline == nil || req.Baseline.Uncertain || out.Uncertain || len(unidentified) > len(req.Claims)-len(out.Owned) {
+	// 无名端点只能在申请前基线完整、仅有匹配数量的本任务未闭合未占用 CLI 线索时认领。
+	remainingCLI := 0
+	for i, c := range req.Claims {
+		if !used[i] && !c.Resolved && c.Kind == "cli" {
+			remainingCLI++
+		}
+	}
+	if req.Baseline == nil || req.Baseline.Uncertain || out.Uncertain || len(unidentified) > remainingCLI {
 		out.Uncertain = true
 		return nil
 	}
@@ -416,13 +516,47 @@ func withinPublicOpConsistencyWindow(claim racer.ReviewClaim, now time.Time) boo
 }
 
 // isPublicOperationNotFoundErr 判定公开接口后台操作查询返回谷歌标准结构化 NOT_FOUND 404，
-// 避免将代理网关非标 HTML 404 误当成历史操作过期。
+// 优先衔接底层结构化 IsPublicNotFound 契约，并兼容谷歌省略 status 字段仅返回 code=404 + 标准消息的响应，
+// 同时拒绝代理网关或反代伪造的非标文本/HTML 404。
 func isPublicOperationNotFoundErr(err error) bool {
-	var apiErr *colab.APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || errors.Is(err, colab.ErrInvalidAllocationReply) {
+	if err == nil || errors.Is(err, colab.ErrInvalidAllocationReply) {
 		return false
 	}
-	return strings.Contains(apiErr.Message, "NOT_FOUND")
+	var apiErr *colab.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.IsPublicNotFound() {
+		return true
+	}
+	if apiErr.IsUnstructuredBody() || apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	// 仅解析错误消息中上游正文部分（剥离 "谷歌接口 GET /v1/operations/... 返回异常状态码 404：" 前缀），
+	// 避免请求路径中的 "operations" 子串干扰非标网关 404 正文判定。
+	body := strings.TrimSpace(apiErr.Message)
+	if idx := strings.Index(body, "404："); idx >= 0 {
+		body = strings.TrimSpace(body[idx+len("404："):])
+	} else if idx := strings.Index(body, "404:"); idx >= 0 {
+		body = strings.TrimSpace(body[idx+len("404:"):])
+	}
+	if body == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	for _, blocked := range []string{"<html", "<!doctype", "<body", "proxy", "nginx", "cloudflare", "gateway", "route"} {
+		if strings.Contains(lower, blocked) {
+			return false
+		}
+	}
+	if body == "NOT_FOUND" || strings.HasPrefix(body, "NOT_FOUND ") || strings.HasPrefix(body, "NOT_FOUND:") {
+		return true
+	}
+	if strings.Contains(lower, "not found") &&
+		(strings.Contains(lower, "operation") || strings.Contains(lower, "runtime") || strings.Contains(lower, "requested entity")) {
+		return true
+	}
+	return false
 }
 
 // isIgnorableNotebookLookupErr 判定旧网页笔记本查询的确定性可忽略错误：仅 404（无对应笔记本）与 412（配额已满）可沿用原清单项继续核对。

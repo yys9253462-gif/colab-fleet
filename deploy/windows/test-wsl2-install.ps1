@@ -265,6 +265,19 @@ Assert-Equal (Test-NexusForeignListener 8765) $false
         throw "WSL 客体探活超时未立即收敛中止：calls=$($script:timeoutProbeCalls) err=$timeoutErr"
     }
 
+    # S62：结构化超时判断不依赖中文文案（即使抛出纯英文 TimeoutException 也必须立即收敛，不空转 15 次）。
+    function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
+        if ($arguments -eq '--help') { return [pscustomobject]@{ExitCode=0; Text='--distribution-id'} }
+        $script:timeoutProbeCalls++
+        throw [System.TimeoutException]::new('wsl guest probe timed out')
+    }
+    $script:timeoutProbeCalls = 0
+    $structTimeoutErr = ''
+    try { Confirm-NexusGuest 18765 } catch { $structTimeoutErr = $_.Exception.Message }
+    if ($script:timeoutProbeCalls -ne 1 -or $structTimeoutErr -notmatch '超时') {
+        throw "S62 结构化超时判断未生效：calls=$($script:timeoutProbeCalls) err=$structTimeoutErr"
+    }
+
     # 验证 Confirm-NexusGuest 整体截止时间生效，不会无限拖延。
     $savedConfirmSec = $script:NexusConfirmTimeoutSec
     $script:NexusConfirmTimeoutSec = 0.05
@@ -312,6 +325,21 @@ public class WslFixture {
             }
             System.Threading.Thread.Sleep(20000);
             return 0;
+        }
+        if (Environment.GetEnvironmentVariable("NEXUS_WSL_TEST_LONG_ERR") == "1") {
+            Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+            using (var sr = Console.OpenStandardInput()) {
+                byte[] buf = new byte[4096];
+                while (sr.Read(buf, 0, buf.Length) > 0) {}
+            }
+            Console.WriteLine("NEXUS_WSL_ERROR=超长真实错误详情：" + new string('错', 360));
+            return 1;
+        }
+        if (Environment.GetEnvironmentVariable("NEXUS_WSL_TEST_EARLY_ERR") == "1") {
+            Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+            Console.WriteLine("NEXUS_WSL_ERROR=客体早退真实根因：缺少 systemd 支持");
+            Console.Out.Flush();
+            return 1;
         }
         if (args.Length != 11 || args[0] != "--distribution-id" || args[1] != "{62eba968-439b-42e5-9d53-9b01d7633276}" ||
             String.Join(" ", args, 2, 9) != "--user root --cd / --exec /bin/bash -s -- 18765") return 2;
@@ -398,6 +426,59 @@ public class WslFixture {
         if ($_.Exception.Message -notmatch '退出码 4') { throw }
     }
     $env:NEXUS_WSL_TEST_FAIL = $null
+    # S62：超 320 字符 NEXUS_WSL_ERROR= 不得被静默丢弃；客体在写入期早退不得吞掉已入队错误。
+    $env:NEXUS_WSL_TEST_LONG_ERR = '1'
+    try {
+        $longErr = ''
+        try { $null = Install-NexusGuest 18765 } catch { $longErr = $_.Exception.Message }
+        if ($longErr -notmatch '超长真实错误详情') {
+            throw "S62 超 320 字符 NEXUS_WSL_ERROR 被静默吞掉：$longErr"
+        }
+    } finally { $env:NEXUS_WSL_TEST_LONG_ERR = $null }
+
+    $env:NEXUS_WSL_TEST_EARLY_ERR = '1'
+    try {
+        $earlyErr = ''
+        try { $null = Install-NexusGuest 18765 } catch { $earlyErr = $_.Exception.Message }
+        if ($earlyErr -notmatch '客体早退真实根因') {
+            throw "S62 客体早退吞掉了已入队的 NEXUS_WSL_ERROR：$earlyErr"
+        }
+    } finally { $env:NEXUS_WSL_TEST_EARLY_ERR = $null }
+
+    # S62：Read-NexusLoopbackJson 拒绝超 1 MiB 恶意响应体。
+    $bigSrv = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $bigSrv.Start()
+    $bigPort = ([Net.IPEndPoint]$bigSrv.LocalEndpoint).Port
+    try {
+        $rs = [RunspaceFactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript({
+            param($srv)
+            $client = $srv.AcceptTcpClient()
+            try {
+                $stream = $client.GetStream()
+                $buf = New-Object byte[] 1024
+                [void]$stream.Read($buf, 0, $buf.Length)
+                $body = '{"pad":"' + ('A' * 1200000) + '"}'
+                $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+                $stream.Write($hdr, 0, $hdr.Length)
+                $payload = [Text.Encoding]::ASCII.GetBytes($body)
+                $stream.Write($payload, 0, $payload.Length)
+                $stream.Flush()
+            } catch {} finally { $client.Close() }
+        }).AddArgument($bigSrv)
+        $srvAsync = $ps.BeginInvoke()
+        $bigErr = ''
+        try { $null = Read-NexusLoopbackJson "http://127.0.0.1:$bigPort/api/health" } catch { $bigErr = $_.Exception.Message }
+        try { [void]$ps.EndInvoke($srvAsync) } catch {}
+        $ps.Dispose(); $rs.Dispose()
+        if ($bigErr -notmatch '上限|过大|超过') {
+            throw "S62 Read-NexusLoopbackJson 未限制超 1 MiB 响应体：$bigErr"
+        }
+    } finally { $bigSrv.Stop() }
+
     # 验证客体脚本长期无输出时触发空闲超时保护并中止子进程（16-WQA-08）。
     $savedIdleSec = $script:NexusGuestIdleTimeoutSec
     $script:NexusGuestIdleTimeoutSec = 1

@@ -2,22 +2,121 @@ package training
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
 )
 
+var (
+	trainWinPathRe   = regexp.MustCompile(`(?i)\b[a-z]:\\[^\s"'<>]+`)
+	trainPosixPathRe = regexp.MustCompile(`/(?:var|home|root|etc|opt|usr|tmp|mnt|Users)/[^\s"'<>]+`)
+)
+
+var trainDBErrIndicators = []string{
+	"sql:",
+	"sql logic error",
+	"sqlite",
+	"sqlite_busy",
+	"sqlite_locked",
+	"sqlite_corrupt",
+	"sqlite_constraint",
+	"pq:",
+	"pgconn",
+	"pgx",
+	"sqlstate",
+	"database is locked",
+	"database table is locked",
+	"database is closed",
+	"no such table",
+	"no such column",
+	"syntax error at or near",
+	"duplicate key value violates",
+	"unique constraint failed",
+	"foreign key constraint",
+	"not null constraint failed",
+	"deadlock detected",
+	"could not serialize access",
+	"too many connections",
+	"remaining connection slots",
+}
+
+func isTrainingInternalStorageOrFSErr(err error, redacted string) bool {
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) ||
+			errors.Is(err, sql.ErrConnDone) ||
+			errors.Is(err, sql.ErrTxDone) ||
+			errors.Is(err, driver.ErrBadConn) {
+			return true
+		}
+		var pathErr *os.PathError
+		var linkErr *os.LinkError
+		var sysErr *os.SyscallError
+		if errors.As(err, &pathErr) || errors.As(err, &linkErr) || errors.As(err, &sysErr) {
+			return true
+		}
+	}
+	low := strings.ToLower(redacted)
+	for _, needle := range trainDBErrIndicators {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return trainWinPathRe.MatchString(redacted) || trainPosixPathRe.MatchString(redacted)
+}
+
+func sanitizeTrainingPublicText(raw string, maxRunes int) string {
+	clean := strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(raw), ""), "\x00", "")
+	if clean == "" {
+		return ""
+	}
+	clean = core.RedactSecrets(clean)
+	clean = trainWinPathRe.ReplaceAllString(clean, "[已隐藏路径]")
+	clean = trainPosixPathRe.ReplaceAllString(clean, "[已隐藏路径]")
+	if isTrainingInternalStorageOrFSErr(nil, clean) {
+		return "内部存储或文件处理异常，请稍后重试"
+	}
+	if maxRunes > 0 {
+		r := []rune(clean)
+		if len(r) > maxRunes {
+			clean = string(r[:maxRunes])
+		}
+	}
+	return strings.TrimSpace(clean)
+}
+
+func sanitizeTrainingPersistedError(err error) string {
+	if err == nil {
+		return ""
+	}
+	redacted := core.RedactSecrets(strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(err.Error()), ""), "\x00", ""))
+	if isTrainingInternalStorageOrFSErr(err, redacted) {
+		slog.Warn("训练任务内部存储异常（已脱敏）", "error", redacted)
+		return "数据库写入暂时不可用，请稍后重试"
+	}
+	return sanitizeTrainingPublicText(redacted, 400)
+}
+
 func mapErr(err error) error {
-	msg := err.Error()
+	if err == nil {
+		return nil
+	}
+	rawMsg := err.Error()
+	msg := rawMsg
 	for _, p := range []string{ErrInvalid.Error() + ": ", ErrConflict.Error() + ": "} {
 		msg = strings.TrimPrefix(msg, p)
 	}
@@ -25,11 +124,28 @@ func mapErr(err error) error {
 	case errors.Is(err, ErrNotFound):
 		return huma.Error404NotFound("训练任务不存在")
 	case errors.Is(err, ErrConflict):
-		return huma.Error409Conflict(msg)
+		safe := sanitizeTrainingPublicText(msg, 300)
+		if safe == "" {
+			safe = ErrConflict.Error()
+		}
+		return huma.Error409Conflict(safe)
 	case errors.Is(err, ErrInvalid):
-		return huma.Error400BadRequest(msg)
+		safe := sanitizeTrainingPublicText(msg, 300)
+		if safe == "" {
+			safe = ErrInvalid.Error()
+		}
+		return huma.Error400BadRequest(safe)
 	default:
-		return huma.Error502BadGateway(msg)
+		redacted := core.RedactSecrets(strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(rawMsg), ""), "\x00", ""))
+		slog.Warn("训练接口返回未分类异常（已脱敏）", "error", redacted)
+		if isTrainingInternalStorageOrFSErr(err, redacted) {
+			return huma.Error500InternalServerError("训练服务内部存储或文件处理异常，请稍后重试")
+		}
+		safe := sanitizeTrainingPublicText(redacted, 300)
+		if safe == "" {
+			safe = "连接或调用训练显卡失败，请稍后重试"
+		}
+		return huma.Error502BadGateway(safe)
 	}
 }
 
@@ -84,6 +200,9 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 			return out, nil
 		})
 
+	// 限制大体积录音上传并发数，避免多路 64 MiB 请求同时解码引发低配容器内存峰值抖动。
+	largeUploadSem := make(chan struct{}, 2)
+
 	type createIn struct {
 		Authorization string      `header:"Authorization" doc:"管理员会话令牌"`
 		Body          CreateInput `json:"body"`
@@ -93,6 +212,17 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		func(ctx context.Context, in *createIn) (*struct{ Body Job }, error) {
 			if err := must(ctx, in.Authorization); err != nil {
 				return nil, err
+			}
+			if len(in.Body.AudioB64) > 1<<20 {
+				select {
+				case largeUploadSem <- struct{}{}:
+					defer func() { <-largeUploadSem }()
+				default:
+					return nil, huma.ErrorWithHeaders(
+						huma.NewError(http.StatusTooManyRequests, "当前大体积录音上传并发已满，请稍后重试"),
+						http.Header{"Retry-After": []string{"5"}},
+					)
+				}
 			}
 			j, err := svc.Create(ctx, in.Body)
 			if err != nil {
@@ -231,8 +361,17 @@ func MountDownloads(r chi.Router, svc *Service, authSvc *auth.Service) {
 			w.WriteHeader(code)
 			_ = json.NewEncoder(w).Encode(map[string]string{"detail": detail})
 		}
+		if authSvc == nil {
+			fail(http.StatusInternalServerError, "认证服务未初始化")
+			return
+		}
 		ok, err := authSvc.VerifySession(req.Context(), auth.ExtractBearerToken(req.Header.Get("Authorization")))
-		if err != nil || !ok {
+		if err != nil {
+			slog.Warn("训练权重下载核验管理员会话失败", "error", core.RedactSecrets(err.Error()))
+			fail(http.StatusInternalServerError, "核验管理员会话失败，请稍后重试")
+			return
+		}
+		if !ok {
 			fail(http.StatusUnauthorized, "会话无效或已过期，请重新登录")
 			return
 		}

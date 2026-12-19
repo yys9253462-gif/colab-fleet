@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,11 +24,11 @@ const Qwen4NativeKVModel = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
 var (
 	safePipelineKind = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
-	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
+	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:(?:===|==|>=|<=|!=|~=|(?:\<|\>))[A-Za-z0-9.*+_-]{1,32}(?:,(?:===|==|>=|<=|!=|~=|(?:\<|\>))[A-Za-z0-9.*+_-]{1,32})*)?$`)
 	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
 	safeLogFileRe    = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|custom)_([1-9][0-9]{0,4})\.log$`)
 	safeIgnoreRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
-	safeParserNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	safeParserNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
 )
 
 // VLLMParams 描述渲染 vLLM 启动脚本所需的强类型参数。
@@ -94,6 +95,15 @@ type HealthProbeParams struct {
 }
 
 func mustReadAsset(name string) string {
+	return mustReadAssetGuard(name, make(map[string]bool, 4))
+}
+
+func mustReadAssetGuard(name string, stack map[string]bool) string {
+	if stack[name] {
+		panic(fmt.Sprintf("内嵌运行时资产存在循环引用: assets/%s", name))
+	}
+	stack[name] = true
+	defer delete(stack, name)
 	raw, err := fs.ReadFile(embeddedAssetsFS, "assets/"+name)
 	if err != nil {
 		panic(fmt.Sprintf("读取内嵌运行时资产 assets/%s 失败: %v", name, err))
@@ -102,7 +112,7 @@ func mustReadAsset(name string) string {
 	for _, key := range []string{"RUN_DIR", "RUN_PATH", "HF_ENV"} {
 		marker := "{{" + key + "}}"
 		if strings.Contains(text, marker) {
-			text = strings.ReplaceAll(text, marker, mustReadAsset(strings.ToLower(key)+".sh"))
+			text = strings.ReplaceAll(text, marker, mustReadAssetGuard(strings.ToLower(key)+".sh", stack))
 		}
 	}
 	return text
@@ -156,7 +166,7 @@ func SanitizeShellValue(val, fieldName string) (string, error) {
 	return s, nil
 }
 
-// SanitizeHTTPSURL 仅放行安全 https 镜像地址，拦截非加密或含注入字符的链接。
+// SanitizeHTTPSURL 仅放行安全 https 镜像地址，拦截非加密、越界端口或含注入字符的链接。
 func SanitizeHTTPSURL(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -165,6 +175,34 @@ func SanitizeHTTPSURL(raw string) (string, error) {
 	s = normalizeHFEndpoint(s)
 	if strings.ContainsAny(s, shellForbiddenChars) || !safeHTTPSURLRe.MatchString(s) {
 		return "", fmt.Errorf("镜像地址仅允许合法 https 链接且不得含注入元字符")
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return "", fmt.Errorf("镜像地址解析失败，仅允许合法 https 链接")
+	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, pErr := strconv.Atoi(portStr)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("镜像地址端口号越界（允许 1..65535）: %s", portStr)
+		}
+	}
+	return s, nil
+}
+
+// sanitizeArgToken 校验命令行参数值（如模型标识、量化标签、分辨率），在壳层安全基础上额外禁止前导短横线与空白字符。
+func sanitizeArgToken(val, fieldName string) (string, error) {
+	s, err := SanitizeShellValue(val, fieldName)
+	if err != nil {
+		return "", err
+	}
+	if s == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", fmt.Errorf("参数 %s 不得以短横线开头，已拦截选项注入", fieldName)
+	}
+	if strings.ContainsAny(s, " \t") {
+		return "", fmt.Errorf("参数 %s 不得包含空白字符，已安全拦截", fieldName)
 	}
 	return s, nil
 }
@@ -196,39 +234,43 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 	if len(pipelineKind) > 0 {
 		pipeKind = strings.ToLower(strings.TrimSpace(pipelineKind[0]))
 	}
-	sig := strings.ToLower(strings.TrimSpace(repoID) + " " + strings.Join(packages, " "))
 	switch modality {
 	case "video":
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, PIL, einops, torchvision, torchaudio"
 	case "image":
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, PIL, einops, torchvision"
 	}
-	switch {
-	case pipeKind == "modular_minimax_music3", strings.Contains(sig, "minimax-music"):
+	// 当调用方显式指定了非空工作流类型时尊重其选择，仅在留空时才按仓库名与依赖包自动推断，防宽泛子串误劫持。
+	effKind := pipeKind
+	if effKind == "" {
+		effKind = inferAudioPipelineKind(repoID, packages)
+	}
+	switch effKind {
+	case "modular_minimax_music3":
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, soundfile, einops"
-	case pipeKind == "cosyvoice3", strings.Contains(sig, "cosyvoice3"), strings.Contains(sig, "fun-cosyvoice"):
+	case "cosyvoice3":
 		return "cosyvoice3", "cosyvoice.cli.cosyvoice, fastapi, uvicorn, soundfile"
-	case pipeKind == "indextts25", strings.Contains(sig, "indextts-2.5"), strings.Contains(sig, "indextts2.5"), strings.Contains(sig, "indextts-2_5"):
+	case "indextts25":
 		return "indextts25", "indextts.infer_v2_5, fastapi, uvicorn, soundfile"
-	case pipeKind == "moss_tts", strings.Contains(sig, "moss-tts"):
+	case "moss_tts":
 		return "moss-tts", "transformers, accelerate, fastapi, uvicorn, soundfile"
-	case pipeKind == "acestep15", strings.Contains(sig, "ace-step"), strings.Contains(sig, "acestep"):
+	case "acestep15":
 		return "acestep15", "acestep.inference, fastapi, uvicorn, soundfile"
-	case pipeKind == "yue2", strings.Contains(sig, "yue2"):
+	case "yue2":
 		return "yue2", "yue2, fastapi, uvicorn, soundfile"
-	case pipeKind == "drama3_sglang_omni", strings.Contains(sig, "drama-3"):
+	case "drama3_sglang_omni":
 		return "sglang-omni", "huggingface_hub, torch"
-	case strings.Contains(sig, "qwen-tts"), strings.Contains(sig, "qwen3-tts"), strings.Contains(sig, "qwen_tts"):
+	case "qwen_tts", "qwen3_tts", "qwen_tts_base":
 		return "qwen-tts", "qwen_tts, fastapi, uvicorn, soundfile"
-	case strings.Contains(sig, "voxcpm"):
+	case "voxcpm":
 		return "voxcpm", "voxcpm, fastapi, uvicorn, soundfile"
-	case strings.Contains(sig, "omnivoice"):
+	case "omnivoice":
 		return "omnivoice", "omnivoice, fastapi, uvicorn, soundfile"
-	case strings.Contains(sig, "chatterbox"):
+	case "chatterbox":
 		return "chatterbox", "chatterbox, fastapi, uvicorn, soundfile"
-	case strings.Contains(sig, "f5-tts"), strings.Contains(sig, "f5_tts"):
+	case "f5_tts":
 		return "f5-tts", "f5_tts, fastapi, uvicorn, soundfile"
-	case strings.Contains(sig, "kokoro"):
+	case "kokoro":
 		return "kokoro", "kokoro, fastapi, uvicorn, soundfile"
 	default:
 		return "audio", "transformers, accelerate, fastapi, uvicorn, soundfile"
@@ -266,7 +308,7 @@ func RenderNodeReset(killAllGPU, clearCache bool, killTraining ...bool) string {
 
 // RenderVLLMLauncher 渲染平台级 vLLM 安全部署启动脚本。
 func RenderVLLMLauncher(p VLLMParams) (string, error) {
-	modelID, err := SanitizeShellValue(p.ModelID, "model_id")
+	modelID, err := sanitizeArgToken(p.ModelID, "model_id")
 	if err != nil || modelID == "" {
 		return "", fmt.Errorf("model_id 非法或为空: %v", err)
 	}
@@ -359,16 +401,16 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{INSTALL_PKGS}}", quoteShellArgs(pkgs),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 	)
-	return r.Replace(mustReadAsset("vllm_launcher.sh")) + "\n", nil
+	return r.Replace(withHFRetry.Replace(mustReadAsset("vllm_launcher.sh"))) + "\n", nil
 }
 
 // RenderLlamaLauncher 渲染平台级 GGUF / llama-server 安全部署启动脚本。
 func RenderLlamaLauncher(p LlamaParams) (string, error) {
-	modelID, err := SanitizeShellValue(p.ModelID, "model_id")
+	modelID, err := sanitizeArgToken(p.ModelID, "model_id")
 	if err != nil || modelID == "" {
 		return "", fmt.Errorf("model_id 非法或为空: %v", err)
 	}
-	quantTag, err := SanitizeShellValue(p.QuantTag, "quant_tag")
+	quantTag, err := sanitizeArgToken(p.QuantTag, "quant_tag")
 	if err != nil {
 		return "", err
 	}
@@ -383,9 +425,15 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	if ctxSize <= 0 {
 		ctxSize = 16384
 	}
+	if ctxSize > 4194304 {
+		return "", fmt.Errorf("ctx_size 越界（上限 4194304）: %d", ctxSize)
+	}
 	ngl := p.NGL
 	if ngl <= 0 {
 		ngl = 99
+	}
+	if ngl > 1024 {
+		return "", fmt.Errorf("ngl 越界（上限 1024）: %d", ngl)
 	}
 	hfEndpoint, err := SanitizeHTTPSURL(p.HFEndpoint)
 	if err != nil {
@@ -427,7 +475,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	if modality != "image" && modality != "video" && modality != "audio" {
 		return "", fmt.Errorf("不支持的多模态类型: %q", p.Modality)
 	}
-	modelID, err := SanitizeShellValue(p.ModelID, "model_id")
+	modelID, err := sanitizeArgToken(p.ModelID, "model_id")
 	if err != nil || modelID == "" {
 		return "", fmt.Errorf("model_id 非法或为空: %v", err)
 	}
@@ -449,6 +497,9 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	if steps <= 0 {
 		steps = 8
 	}
+	if steps > 500 {
+		return "", fmt.Errorf("steps 越界（上限 500）: %d", steps)
+	}
 	frames := p.Frames
 	if frames <= 0 {
 		frames = 49
@@ -456,11 +507,17 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	if strings.EqualFold(modelID, "MiniMaxAI/MiniMax-H3") && frames < 124 {
 		frames = 124
 	}
+	if frames > 4096 {
+		return "", fmt.Errorf("frames 越界（上限 4096）: %d", frames)
+	}
 	fps := p.FPS
 	if fps <= 0 {
 		fps = 24
 	}
-	res, err := SanitizeShellValue(p.Resolution, "resolution")
+	if fps > 240 {
+		return "", fmt.Errorf("fps 越界（上限 240）: %d", fps)
+	}
+	res, err := sanitizeArgToken(p.Resolution, "resolution")
 	if err != nil {
 		return "", err
 	}
@@ -491,20 +548,13 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 			pipeKind = "modular_flux3_distilled"
 		case low == "black-forest-labs/flux-3-image-klein-base":
 			pipeKind = "modular_flux3"
-		case strings.Contains(low, "minimax-music"):
-			pipeKind = "modular_minimax_music3"
-		case strings.Contains(low, "cosyvoice3"), strings.Contains(low, "fun-cosyvoice"):
-			pipeKind = "cosyvoice3"
-		case strings.Contains(low, "indextts-2.5"), strings.Contains(low, "indextts2.5"), strings.Contains(low, "indextts-2_5"):
-			pipeKind = "indextts25"
-		case strings.Contains(low, "moss-tts"):
-			pipeKind = "moss_tts"
-		case strings.Contains(low, "ace-step"), strings.Contains(low, "acestep"):
-			pipeKind = "acestep15"
-		case strings.Contains(low, "yue2"):
-			pipeKind = "yue2"
-		case strings.Contains(low, "drama-3"):
-			pipeKind = "drama3_sglang_omni"
+		default:
+			if modality == "audio" {
+				switch inferred := inferAudioPipelineKind(modelID, nil); inferred {
+				case "modular_minimax_music3", "cosyvoice3", "indextts25", "moss_tts", "acestep15", "yue2", "drama3_sglang_omni":
+					pipeKind = inferred
+				}
+			}
 		}
 	}
 	preferFP16 := "0"
@@ -539,6 +589,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{VERIFY_IMPORTS}}", verifyImports,
 		"{{MULTIMODAL_SERVER_PY}}", strings.TrimRight(MultimodalServerSource(), "\n"),
 		"{{MM_DOWNLOADER_PY}}", mustReadAsset("mm_downloader.py"),
+		"{{MM_EXT_SETUP}}", mustReadAsset("multimodal_ext_setup.sh"),
 		"{{AUDIO_ENV_SETUP}}", mustReadAsset("multimodal_audio_setup.sh"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
@@ -555,7 +606,7 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 	if hpath == "" {
 		hpath = "/v1/models"
 	}
-	if !safeHealthRe.MatchString(hpath) {
+	if !safeHealthRe.MatchString(hpath) || strings.Contains(hpath, "//") || hasDotDotSegment(hpath) {
 		return "", fmt.Errorf("健康检查路径含非法字符: %q", hpath)
 	}
 	expLog := strings.TrimSpace(p.ExpectedLogFile)
@@ -582,6 +633,15 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 		"{{MODEL_SPEED_PROBE_PY}}", mustReadAsset("model_speed_probe.py"),
 	)
 	return r.Replace(mustReadAsset("health_probe.sh")) + "\n", nil
+}
+
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func boolFlag(v bool) string {

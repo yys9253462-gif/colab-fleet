@@ -8,6 +8,8 @@ interface AudioControls {
   clone?: boolean;
   /** 可使用哪一类「模型训练」得到的专属音色 */
   trainFamily?: "voxcpm2" | "omnivoice" | "qwen3tts";
+  /** 是否通过独立 instructions 字段传递音色描述（voice）或方言/风格指令（dialect） */
+  instructions?: "voice" | "dialect";
 }
 
 const builtin: Record<string, AudioControls> = {
@@ -16,9 +18,9 @@ const builtin: Record<string, AudioControls> = {
   "qwen/qwen3-tts-12hz-1.7b-customvoice": { voice: "qwen", speed: false, trainFamily: "qwen3tts" },
   "k2-fsa/omnivoice": { voice: "description", speed: true, clone: true, trainFamily: "omnivoice" },
   "qwen/qwen3-tts-12hz-1.7b-voicedesign": { voice: "description", speed: false, trainFamily: "qwen3tts" },
-  "funaudiollm/fun-cosyvoice3-0.5b-2512": { voice: "description", speed: false, clone: true },
+  "funaudiollm/fun-cosyvoice3-0.5b-2512": { voice: "none", speed: false, clone: true, instructions: "dialect" },
   "indexteam/indextts-2.5": { voice: "none", speed: true, clone: true },
-  "openmoss-team/moss-tts-v1.5": { voice: "description", speed: false, clone: true },
+  "openmoss-team/moss-tts-v1.5": { voice: "description", speed: false, clone: true, instructions: "voice" },
   "fishaudio/drama-3-int4": { voice: "none", speed: false, clone: true },
   "resembleai/chatterbox": { voice: "none", speed: false, clone: true },
   "swivid/f5-tts": { voice: "none", speed: true },
@@ -70,7 +72,8 @@ export function audioCapabilities(model: string, protocol: string, recipeId?: st
     voice: controls?.voice ?? "description",
     speed: controls?.speed ?? true,
     clone: Boolean(controls?.clone),
-    trainFamily: controls?.trainFamily ?? ""
+    trainFamily: controls?.trainFamily ?? "",
+    instructions: (controls?.instructions ?? "") as "" | "voice" | "dialect"
   };
 }
 

@@ -6,23 +6,32 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // RedactSecretText 复用全局 core.RedactSecrets 清洗错误日志中的各类凭据与令牌片段，并剥离 NUL（\x00）与非法 UTF-8 后限长 400 字符。
 func RedactSecretText(raw string) string {
+	return redactSecretTextWithLimit(raw, 400)
+}
+
+// redactSecretTextWithLimit 与 RedactSecretText 同源清洗，但允许面向客户端的组合引导文案放宽字符上限，防止二次截断丢失尾部根因。
+func redactSecretTextWithLimit(raw string, maxRunes int) string {
 	cleaned := strings.ReplaceAll(strings.ToValidUTF8(raw, ""), "\x00", "")
 	cleaned = strings.TrimSpace(cleaned)
 	if cleaned == "" {
 		return ""
 	}
 	cleaned = core.RedactSecrets(cleaned)
-	runes := []rune(cleaned)
-	if len(runes) > 400 {
-		return string(runes[:400])
+	if maxRunes <= 0 {
+		return cleaned
 	}
-	return cleaned
+	if utf8.RuneCountInString(cleaned) <= maxRunes {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	return string(runes[:maxRunes])
 }
 
 // ExtractUpstreamErrorMessage 从上游 JSON 或纯文本错误体中提取可读中文/原文根因并脱敏。
@@ -194,7 +203,14 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 	case statusCode == 422:
 		errType = "invalid_request_error"
 		errCode = "unprocessable_entity"
-		if isUpstreamImageUnsupportedError(statusCode, reason) {
+		if strings.Contains(low, "maximum context length") ||
+			strings.Contains(low, "exceeds the maximum") ||
+			strings.Contains(low, "exceeds context") ||
+			strings.Contains(low, "context_length_exceeded") ||
+			strings.Contains(low, "too many tokens") {
+			errCode = "context_length_exceeded"
+			friendlyHint = "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+		} else if isUpstreamImageUnsupportedError(statusCode, reason) {
 			errCode = "image_not_supported"
 			friendlyHint = "（当前在线模型以纯文本模式运行，不支持图片或多模态视觉输入，请移除图片内容或切换至视觉多模态模型）"
 		} else if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
@@ -426,11 +442,13 @@ func mirrorChatChunk(obj map[string]any) (changed bool, text string) {
 func mirrorReasoningMap(m map[string]any) bool {
 	rVal, _ := m["reasoning"].(string)
 	rcVal, _ := m["reasoning_content"].(string)
-	if rVal != "" && rcVal == "" {
+	rNonBlank := strings.TrimSpace(rVal) != ""
+	rcNonBlank := strings.TrimSpace(rcVal) != ""
+	if rVal != "" && (rcVal == "" || (rNonBlank && !rcNonBlank)) {
 		m["reasoning_content"] = rVal
 		return true
 	}
-	if rcVal != "" && rVal == "" {
+	if rcVal != "" && (rVal == "" || (rcNonBlank && !rNonBlank)) {
 		m["reasoning"] = rcVal
 		return true
 	}
@@ -722,6 +740,6 @@ func estimateTokens(text string) int {
 	if trimmed == "" {
 		return 0
 	}
-	runes := len([]rune(trimmed))
+	runes := utf8.RuneCountInString(trimmed)
 	return max(1, (runes+2)/3)
 }

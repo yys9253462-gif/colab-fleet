@@ -45,9 +45,11 @@ func TestP107ASRCloneSenseVoiceDepsAndPythonSourceIntegrity(t *testing.T) {
 				t.Fatalf("克隆副本不应标记为 builtin=true")
 			}
 
-			// 刻意传入与 transcription_server.py 源码中花括号片段（如 {sep}）撞名的参数，验证不会破坏嵌入 Python 代码
+			// 刻意传入与 transcription_server.py 源码中花括号片段（如 {mid}、{device}）撞名的参数，验证不会破坏嵌入 Python 代码
 			params := mergeRecipeParams(cloned.Recipe, map[string]any{
-				"sep":    "BROKEN_BRACE_INJECTION",
+				"mid":    "BROKEN_BRACE_INJECTION",
+				"device": "BROKEN_DEVICE_INJECTION",
+				"sep":    "BROKEN_SEP_INJECTION",
 				"status": "BROKEN_STATUS",
 				"model":  "BROKEN_MODEL",
 				"text":   "BROKEN_TEXT",
@@ -67,7 +69,7 @@ func TestP107ASRCloneSenseVoiceDepsAndPythonSourceIntegrity(t *testing.T) {
 					t.Fatalf("转写配方 %s 缺少必需依赖包 %q", tc.builtinID, dep)
 				}
 			}
-			if strings.Contains(script, "BROKEN_BRACE_INJECTION") || !strings.Contains(script, "{sep}") {
+			if strings.Contains(script, "BROKEN_BRACE_INJECTION") || strings.Contains(script, "BROKEN_DEVICE_INJECTION") || strings.Contains(script, "BROKEN_SEP_INJECTION") || !strings.Contains(script, "{mid}") || !strings.Contains(script, "{device}") {
 				t.Fatalf("嵌入 Python 源码被盲目 {key} 模板替换破坏")
 			}
 			if strings.Contains(script, "trust_remote_code=True") {

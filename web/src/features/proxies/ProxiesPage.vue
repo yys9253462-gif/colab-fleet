@@ -330,16 +330,23 @@ function toggleSubFilter(subId: string): void {
 }
 
 function runTestAll(): void {
-  if (!hasEnabledNodes.value) return;
+  if (!hasEnabledNodes.value || testingScope.value !== null || testMutation.isPending.value) return;
+  testingScope.value = "all";
   testMutation.mutate({ scope: "all", payload: { timeout_seconds: 6 } });
 }
 
 function runTestRegion(code: string): void {
-  testMutation.mutate({ scope: `region:${code}`, payload: { region_codes: [code], timeout_seconds: 6 } });
+  if (testingScope.value !== null || testMutation.isPending.value) return;
+  const scope = `region:${code}`;
+  testingScope.value = scope;
+  testMutation.mutate({ scope, payload: { region_codes: [code], timeout_seconds: 6 } });
 }
 
 function runTestNode(node: ProxyNodeOut): void {
-  testMutation.mutate({ scope: `node:${node.id}`, payload: { node_ids: [node.id], timeout_seconds: 6 } });
+  if (testingScope.value !== null || testMutation.isPending.value) return;
+  const scope = `node:${node.id}`;
+  testingScope.value = scope;
+  testMutation.mutate({ scope, payload: { node_ids: [node.id], timeout_seconds: 6 } });
 }
 </script>
 

@@ -136,6 +136,17 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 				if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
 					return nil, err
 				}
+				if receipt.canReview() && baseline != nil && len(local) > 0 {
+					pruned, aliasErr := p.checkLocalAliasesWithUsage(ctx, local, before, baseline.info, nil)
+					if aliasErr != nil {
+						return nil, aliasErr
+					}
+					if pruned {
+						if refreshed, rErr := p.localSessionIndex(); rErr == nil {
+							local = refreshed
+						}
+					}
+				}
 			}
 		}
 		if err := receipt.checkDispatchBaseline(baseline, local); err != nil {
@@ -249,8 +260,19 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		attemptErr     error
 	)
 	if nativeMode {
-		// 原生引擎内部自行对 POST 阶段做 allocationReceiptContext 保护，并使异步长轮询实时响应外层取消与 95 秒等待预算。
-		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSession(ctx, name, accelerator, highMem, nil, receipt)
+		// 原生引擎内部自行对 POST 阶段做 allocationReceiptContext 保护，并使异步长轮询实时响应外层取消与 95 秒等待预算；
+		// 传入先验端点集合与落盘前冲突预检，严防反查误认领老卡或写脏 sessions.json。
+		isKnown := func(ep string) bool {
+			return known[ep]
+		}
+		beforePersist := func(ep string) error {
+			cleanEP := strings.TrimSpace(ep)
+			if !cliEndpointValue.MatchString(cleanEP) || known[cleanEP] {
+				return unconfirmedCLIAllocation(name, nil, "实例归属冲突，不能将已有实例视为本次新卡")
+			}
+			return nil
+		}
+		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, nil, receipt, isKnown, beforePersist)
 	} else {
 		runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 		attemptErr = p.runCLINew(runCtx, name, accelerator, highMem, nil)
@@ -766,6 +788,9 @@ func (p *CLIProfile) verifyStoppedOnRouteLocked(ctx context.Context, name, endpo
 			return errors.New("官方 Colab CLI 两次实例清单不同，释放尚未确认")
 		}
 		prior = endpoints
+	}
+	if p.nativeTransportEnabled() {
+		p.removeNativeSessionState(name, endpoint)
 	}
 	return nil
 }

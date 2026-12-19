@@ -10,8 +10,14 @@ func prepareZeroCUT4(req *StartRacerRequest) error {
 	if len(req.AccountIDs) != 1 || strings.TrimSpace(req.AccountIDs[0]) == "" {
 		return fmt.Errorf("%w: 0 CU 档位需要指定一个算力账号", ErrInvalidRacerInput)
 	}
-	if len(req.GPUPriority) != 0 && (len(req.GPUPriority) != 1 || req.GPUPriority[0] != "T4-16GB") {
-		return fmt.Errorf("%w: 0 CU 档位只支持标准 T4", ErrInvalidRacerInput)
+	if len(req.GPUPriority) != 0 {
+		if len(req.GPUPriority) != 1 {
+			return fmt.Errorf("%w: 0 CU 档位只支持标准 T4", ErrInvalidRacerInput)
+		}
+		g := strings.ToUpper(strings.TrimSpace(req.GPUPriority[0]))
+		if g != "T4" && g != "T4-16GB" {
+			return fmt.Errorf("%w: 0 CU 档位只支持标准 T4", ErrInvalidRacerInput)
+		}
 	}
 	if req.MultiRegionEnabled || len(req.RegionCodes) != 0 || (req.IncludeDirectRegion != nil && !*req.IncludeDirectRegion) {
 		return fmt.Errorf("%w: 0 CU 档位仅支持本机直连", ErrInvalidRacerInput)

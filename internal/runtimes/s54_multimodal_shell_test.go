@@ -11,11 +11,16 @@ import (
 
 func extractMultimodalRunnerBody(t *testing.T, script string) string {
 	t.Helper()
-	const startMarker = "cat <<'__NEXUS_MM_RUNNER__' > \"$RUNNER_SCRIPT\"\n"
-	_, rest, ok := strings.Cut(script, startMarker)
-	if !ok {
+	const tag = "cat <<'__NEXUS_MM_RUNNER__'"
+	idx := strings.Index(script, tag)
+	if idx < 0 {
 		t.Fatal("未找到多模态内层运行脚本起始标记")
 	}
+	nl := strings.IndexByte(script[idx:], '\n')
+	if nl < 0 {
+		t.Fatal("多模态内层运行脚本起始行缺少换行")
+	}
+	rest := script[idx+nl+1:]
 	body, _, ok := strings.Cut(rest, "\n__NEXUS_MM_RUNNER__\n")
 	if !ok {
 		t.Fatal("未找到多模态内层运行脚本结束标记")
@@ -443,6 +448,7 @@ func TestS54P256ModularMiniMaxMusic3RenamedRepoUsesDiffusersAndStageB5(t *testin
 	pyStub := `#!/usr/bin/env bash
 if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pip" ]; then
   printf 'PIP:%s\n' "$*" >> "` + toPOSIXPathForBash(pipLog) + `"
+  printf 'class MiniMaxMusic3ConditionEncoder: pass\n' >> "` + toPOSIXPathForBash(filepath.Join(fakeSite, "diffusers.py")) + `"
   exit 0
 fi
 exec "` + toPOSIXPathForBash(realPy) + `" "$@"
@@ -460,7 +466,12 @@ export NEXUS_MM_PY="` + toPOSIXPathForBash(fakePy) + `"
 export PYTHONPATH="` + toPOSIXPathForBash(fakeSite) + `"
 _nexus_env_lock_acquire() { :; }
 _nexus_env_lock_release() { :; }
-uv() { printf 'UV:%s\n' "$*" >> "` + toPOSIXPathForBash(pipLog) + `"; return 0; }
+_nexus_uv_pip_install() { uv pip install --python "$NEXUS_MM_PY" "$@"; }
+uv() {
+  printf 'UV:%s\n' "$*" >> "` + toPOSIXPathForBash(pipLog) + `"
+  printf 'class MiniMaxMusic3ConditionEncoder: pass\n' >> "` + toPOSIXPathForBash(filepath.Join(fakeSite, "diffusers.py")) + `"
+  return 0
+}
 ` + stageB5 + "\n"
 	cmd := exec.Command(bashBin, "--noprofile", "--norc", "-s")
 	cmd.Dir = tmpDir

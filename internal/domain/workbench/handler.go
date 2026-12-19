@@ -291,6 +291,16 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
+		if len(input.Body.Content) > 1<<20 {
+			ok, release := svc.acquireLargePutSlot()
+			if !ok {
+				return nil, huma.ErrorWithHeaders(
+					huma.NewError(http.StatusTooManyRequests, "当前大体积文件写入并发已达上限，请稍后重试"),
+					http.Header{"Retry-After": []string{"5"}},
+				)
+			}
+			defer release()
+		}
 		res, err := svc.WriteFileContent(ctx, input.NodeID, input.Body)
 		if err != nil {
 			return nil, mapWorkbenchError(err, "写入远端文件失败")

@@ -53,14 +53,34 @@ const grantedInputRef = ref<HTMLInputElement | null>(null);
 const formError = ref("");
 let confirmResetTimer: number | undefined;
 
+const form = reactive({
+  granted_cu: 100,
+  valid_days: 90,
+  note: ""
+});
+
+const accountId = computed(() => props.account?.id || "");
+const maskedAccountAlias = computed(() =>
+  props.account?.alias ? maskAccountAlias(props.account.alias, ui.privacyMask) : ""
+);
+
 watch(
-  () => props.open,
-  (isOpen) => {
-    if (!isOpen) {
+  [() => props.open, accountId],
+  ([isOpen, nextId], prev) => {
+    const accountChanged = prev !== undefined && nextId !== prev[1];
+    if (!isOpen || accountChanged) {
       confirmDeleteBatchId.value = null;
       cleanExpiredConfirmOpen.value = false;
       formError.value = "";
       window.clearTimeout(confirmResetTimer);
+      if (accountChanged) {
+        form.granted_cu = 100;
+        form.valid_days = 90;
+        form.note = "";
+        if (isOpen && nextId) {
+          void queryClient.invalidateQueries({ queryKey: ["account-batches", nextId] });
+        }
+      }
     }
   }
 );
@@ -92,22 +112,11 @@ function focusGrantForm(): void {
   grantedInputRef.value?.select();
 }
 
-const form = reactive({
-  granted_cu: 100,
-  valid_days: 90,
-  note: ""
-});
-
 watch(
   () => [form.granted_cu, form.valid_days, form.note],
   () => {
     if (formError.value) formError.value = "";
   }
-);
-
-const accountId = computed(() => props.account?.id || "");
-const maskedAccountAlias = computed(() =>
-  props.account?.alias ? maskAccountAlias(props.account.alias, ui.privacyMask) : ""
 );
 
 const batchesQuery = useQuery({
@@ -129,8 +138,9 @@ function invalidateBatchRelatedQueries(account = accountId.value): void {
 }
 
 const addBatchMutation = useMutation({
-  mutationFn: async () => {
-    if (!accountId.value) throw new Error("未选定账号");
+  mutationFn: async (vars?: { account?: string }) => {
+    const targetAccount = (vars?.account || accountId.value).trim();
+    if (!targetAccount) throw new Error("未选定账号");
     const granted = Number(form.granted_cu);
     if (!Number.isFinite(granted) || granted <= 0) {
       throw new Error("请输入大于 0 的有效补录额度");
@@ -147,25 +157,31 @@ const addBatchMutation = useMutation({
       throw new Error("有效天数需在 1 至 365 天之间");
     }
     const payload: AddBatchInput = {
-      granted_cu: granted,
+      granted_cu: rounded,
       valid_days: validDays,
       note: form.note.trim() || undefined
     };
     return apiFetch<CUBatchOut>(
-      `/api/accounts/${encodeURIComponent(accountId.value)}/batches`,
+      `/api/accounts/${encodeURIComponent(targetAccount)}/batches`,
       { method: "POST", body: payload }
     );
   },
-  onSuccess: () => {
-    form.note = "";
-    formError.value = "";
+  onSuccess: (_res, vars) => {
+    const targetAccount = (vars?.account || accountId.value).trim();
+    if (targetAccount === accountId.value) {
+      form.note = "";
+      formError.value = "";
+    }
     ui.notify("success", "计算单元批次已补录");
-    invalidateBatchRelatedQueries();
+    invalidateBatchRelatedQueries(targetAccount);
     emit("changed");
   },
-  onError: (err) => {
+  onError: (err, vars) => {
     const msg = err instanceof Error ? err.message : "请检查额度与有效天数";
-    formError.value = msg;
+    const targetAccount = (vars?.account || accountId.value).trim();
+    if (targetAccount === accountId.value) {
+      formError.value = msg;
+    }
     ui.notify("error", "补录批次失败", msg);
   }
 });
@@ -191,15 +207,19 @@ const deleteBatchMutation = useMutation({
 });
 
 const cleanExpiredMutation = useMutation({
-  mutationFn: () => {
-    if (!accountId.value) throw new Error("未选定账号");
+  mutationFn: (vars?: { account?: string }) => {
+    const targetAccount = (vars?.account || accountId.value).trim();
+    if (!targetAccount) throw new Error("未选定账号");
     return apiFetch<DeleteExpiredBatchesOutputBody>(
-      `/api/accounts/${encodeURIComponent(accountId.value)}/batches/expired`,
+      `/api/accounts/${encodeURIComponent(targetAccount)}/batches/expired`,
       { method: "DELETE" }
     );
   },
-  onSuccess: (res) => {
-    cleanExpiredConfirmOpen.value = false;
+  onSuccess: (res, vars) => {
+    const targetAccount = (vars?.account || accountId.value).trim();
+    if (targetAccount === accountId.value) {
+      cleanExpiredConfirmOpen.value = false;
+    }
     if (res.deleted > 0) {
       ui.notify(
         "success",
@@ -209,7 +229,7 @@ const cleanExpiredMutation = useMutation({
     } else {
       ui.notify("info", "当前无需清理的历史批次", "所有批次均在有效期内且仍有余量");
     }
-    invalidateBatchRelatedQueries();
+    invalidateBatchRelatedQueries(targetAccount);
     emit("changed");
   },
   onError: (err) => {
@@ -480,7 +500,7 @@ function goConsumeInRacer(): void {
     <form
       v-if="summary"
       class="batch-form mb-4 space-y-3 rounded-xl border border-nexus-border bg-nexus-elevated/60 p-3 text-xs sm:p-3.5"
-      @submit.prevent="addBatchMutation.mutate()"
+      @submit.prevent="addBatchMutation.mutate({ account: accountId })"
     >
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-[.9fr_1.1fr]">
         <div class="min-w-0">
@@ -678,7 +698,7 @@ function goConsumeInRacer(): void {
     confirm-label="确认清理"
     :loading="cleanExpiredMutation.isPending.value"
     @update:open="(v) => (cleanExpiredConfirmOpen = v)"
-    @confirm="cleanExpiredMutation.mutate()"
+    @confirm="cleanExpiredMutation.mutate({ account: accountId })"
   />
 </template>
 

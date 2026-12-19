@@ -207,6 +207,12 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 	if err := ctx.Err(); err != nil {
 		return nil, orderError("证书申请", err)
 	}
+	// 纵深防并发互斥：即使绕过 install.sh 直接并发调用签发/续期，也按账号目录执行非阻塞互斥锁防止共享反代冲突。
+	unlockAccount, lockErr := lockAccountDir(dir)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlockAccount()
 	ln, err := i.prepare(ctx, ip)
 	if err != nil {
 		return nil, err
@@ -286,7 +292,7 @@ func reservedAddress(ip netip.Addr) bool {
 	return false
 }
 
-func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Listener, id acme.AuthzID, url string) error {
+func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Listener, id acme.AuthzID, url string) (retErr error) {
 	auth, err := client.GetAuthorization(ctx, url)
 	if err != nil {
 		return orderError("获取 IP 验证任务", err)
@@ -321,7 +327,15 @@ func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Liste
 		if err != nil {
 			return err
 		}
-		defer cleanup()
+		defer func() {
+			if cleanErr := cleanup(); cleanErr != nil {
+				if retErr == nil {
+					retErr = cleanErr
+				} else {
+					retErr = fmt.Errorf("%w；同时清理临时验证配置失败：%v", retErr, cleanErr)
+				}
+			}
+		}()
 		if _, err := client.Accept(ctx, ch); err != nil {
 			return orderError("开始 "+channel+" 验证", err)
 		}
@@ -333,7 +347,7 @@ func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Liste
 	return fmt.Errorf("证书机构未提供 %s 验证", kind)
 }
 
-func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listener, ip, token string) (func(), error) {
+func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listener, ip, token string) (func() error, error) {
 	server := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
 		ErrorLog: log.New(io.Discard, "", 0),
@@ -351,10 +365,14 @@ func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listene
 			return nil, errors.New("无法生成 HTTP-01 验证响应")
 		}
 		if i.opts.Method == "caddy" {
-			return i.caddy.present(ctx, ip, token, proof)
+			return i.caddy.presentWithCleanupErr(ctx, ip, token, proof)
 		}
 		if i.opts.Method == "relay" {
-			return i.relay.activate(ctx, ip, token, proof)
+			remove, err := i.relay.activate(ctx, ip, token, proof)
+			if err != nil {
+				return nil, err
+			}
+			return func() error { remove(); return nil }, nil
 		}
 		if i.opts.Method == "webroot" {
 			remove, err := presentWebroot(i.opts.Webroot, token, proof)
@@ -366,7 +384,7 @@ func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listene
 				remove()
 				return nil, errors.New("验证文件未能从原站点读回，请检查网站或容器映射后重试")
 			}
-			return remove, nil
+			return func() error { remove(); return nil }, nil
 		}
 		path := client.HTTP01ChallengePath(token)
 		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -379,7 +397,7 @@ func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listene
 		})
 	}
 	go server.Serve(ln)
-	return func() { _ = server.Close() }, nil
+	return func() error { _ = server.Close(); return nil }, nil
 }
 
 func orderError(stage string, err error) error {
@@ -437,6 +455,10 @@ func verifyChain(chain [][]byte, ip string, pub crypto.PublicKey, roots *x509.Ce
 	}
 	if _, err := leaf.Verify(opts); err != nil {
 		return nil, errors.New("签发证书的 IP、有效期或信任链校验失败")
+	}
+	const minCertRemainingValidity = 24 * time.Hour
+	if time.Until(leaf.NotAfter) < minCertRemainingValidity {
+		return nil, errors.New("签发证书剩余有效期不足 24 小时，已拒绝覆盖现有证书")
 	}
 	return out.Bytes(), nil
 }

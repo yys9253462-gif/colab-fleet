@@ -239,6 +239,7 @@ func TestFixedModelKeyHTTPRestartAndModes(t *testing.T) {
 	if json.Unmarshal(history, &stopped) != nil || len(stopped.Items) != 2 || bytes.Contains(history, []byte(rotated.key(t))) {
 		t.Fatal("停服历史不完整或仍回显固定密钥")
 	}
+	svc.SetNowFuncForTest(nil)
 	var pruned DeploymentsPruneResponse
 	c.call(t, "DELETE", "/api/recipes/deployments/prune?older_than_days=1", nil, 200, &pruned)
 	if pruned.DeletedCount != 2 || pruned.RemainingCount != 0 {

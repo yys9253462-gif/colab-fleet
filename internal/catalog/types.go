@@ -1,4 +1,4 @@
-// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 54 款全模态模型声明式清单。
+// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 71 款全模态模型声明式清单。
 package catalog
 
 import (
@@ -149,13 +149,13 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	return m
 }
 
-// EffectivePort 返回生效的服务监听端口。
+// EffectivePort 返回生效的服务监听端口（与适配器 extractPort 保持一致：优先 port，缺失时回落 service_port）。
 func (w WorkflowSpec) EffectivePort() int {
-	if w.ServicePort > 0 {
-		return w.ServicePort
-	}
 	if w.Port > 0 {
 		return w.Port
+	}
+	if w.ServicePort > 0 {
+		return w.ServicePort
 	}
 	return 8000
 }
@@ -185,9 +185,9 @@ type ModelSpec struct {
 // NormalizeDeclaredProtocol 将声明式工作流中的协议别名归一化为标准网关协议常量。
 func NormalizeDeclaredProtocol(raw string) Protocol {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case string(ProtocolAudioTranscriptions), "openai-transcription", "openai-audio-transcriptions", "asr":
+	case string(ProtocolAudioTranscriptions), "audio-transcription", "openai-transcription", "openai-audio-transcription", "openai-audio-transcriptions", "asr":
 		return ProtocolAudioTranscriptions
-	case string(ProtocolAudioSpeech), "openai-tts":
+	case string(ProtocolAudioSpeech), "openai-audio-speech", "openai-tts":
 		return ProtocolAudioSpeech
 	case string(ProtocolAudio):
 		return ProtocolAudio

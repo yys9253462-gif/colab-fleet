@@ -9,12 +9,63 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
+
+const (
+	// maxTranscriptionFormFieldsBytes 限制非文件多段表单字段总字节数，防单次请求额外驻留并二次拷贝 10 MiB 冗余文本。
+	maxTranscriptionFormFieldsBytes = 256 << 10
+	maxTranscriptionFilenameBytes   = 255
+)
+
+var transcriptionLanguageRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+
+// allowedTranscriptionFormFields 允许向语音转写上游透传的 OpenAI 标准表单字段白名单（绝不透传同名 file 或未知冗余字段）。
+var allowedTranscriptionFormFields = map[string]bool{
+	"model":                     true,
+	"response_format":           true,
+	"language":                  true,
+	"prompt":                    true,
+	"temperature":               true,
+	"timestamp_granularities":   true,
+	"timestamp_granularities[]": true,
+	"chunking_strategy":         true,
+	"include[]":                 true,
+}
+
+// sanitizeUploadFilename 剥离上传文件名中的路径分隔符（含 / 与 \）、路径穿越及控制字符，空值或点名回退 audio.bin。
+func sanitizeUploadFilename(raw string) string {
+	s := strings.ReplaceAll(raw, "\\", "/")
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '"' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	if clean == "" || clean == "." || clean == ".." {
+		return "audio.bin"
+	}
+	if len(clean) > maxTranscriptionFilenameBytes {
+		clean = clean[:maxTranscriptionFilenameBytes]
+		clean = strings.TrimSpace(clean)
+		if clean == "" || clean == "." || clean == ".." {
+			return "audio.bin"
+		}
+	}
+	return clean
+}
 
 func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
@@ -35,6 +86,20 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
+
+	// 限制非文件表单字段总额，防止超大冗余文本字段放大内存缓冲拷贝。
+	var totalFormBytes int
+	for k, vals := range r.MultipartForm.Value {
+		totalFormBytes += len(k)
+		for _, v := range vals {
+			totalFormBytes += len(v)
+		}
+		if totalFormBytes > maxTranscriptionFormFieldsBytes {
+			writeOpenAIError(w, http.StatusBadRequest, "语音转写表单文本参数体积超出安全上限（256 KiB）", "invalid_request_error", "form_fields_too_large")
+			return
+		}
+	}
+
 	rawModelName := r.PostFormValue("model")
 	modelName, modelErrCode, modelErrMsg := validateRequestModelName(rawModelName)
 	if modelErrMsg != "" {
@@ -54,7 +119,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "待转写音频文件最多 32 MiB", "invalid_request_error", "audio_file_too_large")
 		return
 	}
-	if header.Size == 0 {
+	if header.Size <= 0 {
 		writeOpenAIError(w, http.StatusBadRequest, "待转写音频文件为空", "invalid_request_error", "empty_audio_file")
 		return
 	}
@@ -73,6 +138,27 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+	// 入口显式校验并规范化 language 字段，拒绝重复或非法语言标识，确保合法 language 完整透传至上游与演练回显。
+	var normalizedLang string
+	if langVals := r.MultipartForm.Value["language"]; len(langVals) > 0 {
+		if len(langVals) > 1 {
+			writeOpenAIError(w, http.StatusBadRequest, "语音转写请求只能提供单个 language 字段", "invalid_request_error", "duplicate_transcription_language")
+			return
+		}
+		rawLang := langVals[0]
+		cleanLang := strings.TrimSpace(rawLang)
+		if rawLang != "" && cleanLang == "" {
+			writeOpenAIError(w, http.StatusUnprocessableEntity, "语音转写 language 不能为空白字符串", "invalid_request_error", "invalid_transcription_language")
+			return
+		}
+		if cleanLang != "" {
+			if !transcriptionLanguageRe.MatchString(cleanLang) {
+				writeOpenAIError(w, http.StatusUnprocessableEntity, "语音转写 language 格式不合法（仅允许字母、数字、短横线与下划线，最长 32 字符）", "invalid_request_error", "invalid_transcription_language")
+				return
+			}
+			normalizedLang = cleanLang
+		}
+	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-audio-transcriptions", started) {
 		return
 	}
@@ -85,7 +171,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
@@ -95,7 +181,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		target := targets[0]
-		s.LogRequest(r.Context(), GatewayRequestLog{
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
@@ -103,7 +189,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
-		writeSimulatedTranscription(w, normalizedFormat, target.ModelName)
+		writeSimulatedTranscription(w, normalizedFormat, target.ModelName, normalizedLang)
 		return
 	}
 
@@ -118,7 +204,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		respBody, respCT, respHdr, callErr := func() ([]byte, string, http.Header, error) {
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, timeout)
+			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, normalizedFormat, normalizedLang, timeout)
 		}()
 		if callErr == nil {
 			s.RecordNodeSuccess(target.NodeID)
@@ -147,6 +233,10 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			// 上游转写节点因并发闸门满返 429 且仍有备节点时，跳过熔断自动切换池内其他空闲转写节点。
+			if upErr.StatusCode == http.StatusTooManyRequests && i+1 < maxAttempts {
+				continue
+			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
@@ -170,8 +260,11 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 
-func writeSimulatedTranscription(w http.ResponseWriter, format, modelName string) {
+func writeSimulatedTranscription(w http.ResponseWriter, format, modelName, language string) {
 	const sample = "【语音转写演练】这是一段示例字幕。"
+	if language == "" {
+		language = "zh"
+	}
 	switch format {
 	case "text":
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -184,7 +277,7 @@ func writeSimulatedTranscription(w http.ResponseWriter, format, modelName string
 		_, _ = io.WriteString(w, "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n"+sample+"\n")
 	case "verbose_json":
 		writeJSON(w, http.StatusOK, map[string]any{
-			"text": sample, "task": "transcribe", "language": "zh", "duration": 1, "model": modelName,
+			"text": sample, "task": "transcribe", "language": language, "duration": 1, "model": modelName,
 			"segments": []map[string]any{{"id": 0, "start": 0, "end": 1, "text": sample}},
 		})
 	default:
@@ -198,6 +291,7 @@ func (s *Service) forwardTranscriptionToTarget(
 	header *multipart.FileHeader,
 	file multipart.File,
 	formValues map[string][]string,
+	normalizedFormat, normalizedLang string,
 	timeout time.Duration,
 ) ([]byte, string, http.Header, error) {
 	upCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -207,25 +301,18 @@ func (s *Service) forwardTranscriptionToTarget(
 	if bErr != nil {
 		return nil, "", nil, bErr
 	}
-	// 仅透传归一化后的单个 response_format，杜绝重复字段或大小写空白偏差导致上游返回格式与校验口径不一致。
-	normalizedFormat := ""
-	if fmtVals := formValues["response_format"]; len(fmtVals) > 0 {
-		if len(fmtVals) > 1 {
-			return nil, "", nil, &UpstreamStatusError{
-				StatusCode:        http.StatusBadRequest,
-				Message:           "语音转写请求只能提供单个 response_format 字段",
-				ErrorType:         "invalid_request_error",
-				ErrorCode:         "duplicate_response_format",
-				ShouldTripCircuit: false,
-			}
-		}
-		normalizedFormat = strings.ToLower(strings.TrimSpace(fmtVals[0]))
-	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
+	wroteModel := false
 	for k, vals := range formValues {
-		if k == "model" && strings.TrimSpace(target.ModelName) != "" {
-			vals = []string{target.ModelName}
+		if !allowedTranscriptionFormFields[k] {
+			continue
+		}
+		if k == "model" {
+			wroteModel = true
+			if strings.TrimSpace(target.ModelName) != "" {
+				vals = []string{target.ModelName}
+			}
 		}
 		if k == "response_format" {
 			if normalizedFormat == "" {
@@ -233,18 +320,30 @@ func (s *Service) forwardTranscriptionToTarget(
 			}
 			vals = []string{normalizedFormat}
 		}
+		if k == "language" {
+			if normalizedLang == "" {
+				continue
+			}
+			vals = []string{normalizedLang}
+		}
 		for _, v := range vals {
 			if err := mw.WriteField(k, v); err != nil {
 				return nil, "", nil, err
 			}
 		}
 	}
+	if !wroteModel && strings.TrimSpace(target.ModelName) != "" {
+		if err := mw.WriteField("model", target.ModelName); err != nil {
+			return nil, "", nil, err
+		}
+	}
 	contentType := header.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	safeFilename := sanitizeUploadFilename(header.Filename)
 	if _, err := mw.CreatePart(textproto.MIMEHeader{
-		"Content-Disposition": {multipart.FileContentDisposition("file", header.Filename)},
+		"Content-Disposition": {multipart.FileContentDisposition("file", safeFilename)},
 		"Content-Type":        {contentType},
 	}); err != nil {
 		return nil, "", nil, err
@@ -253,7 +352,7 @@ func (s *Service) forwardTranscriptionToTarget(
 	if err := mw.Close(); err != nil {
 		return nil, "", nil, err
 	}
-	// Start a fresh reader per retry without copying the audio into another buffer.
+	// 每次重试都从文件起始偏移零拷贝分段流式读取音频，不把整个音频文件复制进内存缓冲。
 	envelope := buf.Bytes()
 	body := io.MultiReader(bytes.NewReader(envelope[:prefixSize]), io.NewSectionReader(file, 0, header.Size), bytes.NewReader(envelope[prefixSize:]))
 	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, baseURL+"/v1/audio/transcriptions", body)

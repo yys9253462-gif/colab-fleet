@@ -180,9 +180,9 @@ func startR45LocalHTTPProxy(t *testing.T) (string, func()) {
 }
 
 // TestR45TestNodesQueuedNodeUsesFreshEpochAndBatchWrite 验证 P2-1：
-// 1. 批量测活中仍在队列排队的节点尚未分配代际与时间戳；期间若定向测活先提交失败结果，
-//    随后排到队尾节点真正开测成功时必须获得更高代际并正常落库，不再被误判为旧结果静默丢弃；
-// 2. 超过单批写回阈值（100）时能够分批事务完整落库且动态放大超时预算。
+//  1. 批量测活中仍在队列排队的节点尚未分配代际与时间戳；期间若定向测活先提交失败结果，
+//     随后排到队尾节点真正开测成功时必须获得更高代际并正常落库，不再被误判为旧结果静默丢弃；
+//  2. 超过单批写回阈值（100）时能够分批事务完整落库且动态放大超时预算。
 func TestR45TestNodesQueuedNodeUsesFreshEpochAndBatchWrite(t *testing.T) {
 	// 先校验动态写回超时预算曲线。
 	if d := calcProbeSaveTimeout(0); d != 5*time.Second {

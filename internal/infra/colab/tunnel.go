@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
@@ -52,7 +53,11 @@ func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
 		if len(p) <= remain {
 			_, _ = b.buf.Write(p)
 		} else {
-			_, _ = b.buf.Write(p[:remain])
+			cut := remain
+			for cut > 0 && !utf8.RuneStart(p[cut]) {
+				cut--
+			}
+			_, _ = b.buf.Write(p[:cut])
 			b.truncated = true
 		}
 	} else if len(p) > 0 {
@@ -88,6 +93,7 @@ type TunnelConnectOptions struct {
 	ProxyTokenExpiresAt  time.Time
 	SSHUser              string
 	OutboundProxyURL     string
+	RouteKey             string
 	HTTPClient           *http.Client
 	DialContext          DialContextFunc
 	HandshakeTimeout     time.Duration
@@ -181,7 +187,7 @@ func (t *nodeTunnel) close() {
 			_ = t.sshClient.Close()
 		}
 		if t.wsConn != nil {
-			_ = t.wsConn.Close(websocket.StatusNormalClosure, "tunnel closed")
+			_ = t.wsConn.CloseNow()
 		}
 	})
 }
@@ -451,7 +457,7 @@ func (m *TunnelManager) InvalidateNode(nodeID string) {
 	}
 }
 
-// HasAliveTunnel 只读检查指定节点当前是否已有可复用的存活持久隧道（无锁竞争，避免冷热路径误判）。
+// HasAliveTunnel 检查指定节点当前是否已有可复用的存活持久隧道（持管理器短锁取指针后无锁检测存活态）。
 func (m *TunnelManager) HasAliveTunnel(nodeID string) bool {
 	if m == nil || strings.TrimSpace(nodeID) == "" {
 		return false
@@ -486,9 +492,15 @@ func (m *TunnelManager) CloseAll() int {
 	}
 	m.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, tun := range all {
-		tun.close()
+		wg.Add(1)
+		go func(t *nodeTunnel) {
+			defer wg.Done()
+			t.close()
+		}(tun)
 	}
+	wg.Wait()
 	return len(all)
 }
 
@@ -534,17 +546,24 @@ func tunnelTargetKey(opts TunnelConnectOptions) string {
 	if user == "" {
 		user = "root"
 	}
+	routeSuffix := ""
+	if rk := strings.TrimSpace(opts.RouteKey); rk != "" {
+		routeSuffix = "|route=" + rk
+	}
+	if opts.HTTPClient != nil {
+		routeSuffix += fmt.Sprintf("|hc=%p", opts.HTTPClient)
+	}
 	hasCustomDial := opts.DialContext != nil
 	if opts.CLIProfile != nil {
-		proxy, err := opts.CLIProfile.defaultProxyConfig()
-		proxyDigest := tunnelProxyDigest(proxy)
-		if err != nil {
-			proxyDigest = "invalid-proxy"
+		proxyDigest := "custom-dial"
+		if !hasCustomDial {
+			proxy, err := opts.CLIProfile.defaultProxyConfig()
+			proxyDigest = tunnelProxyDigest(proxy)
+			if err != nil {
+				proxyDigest = "invalid-proxy"
+			}
 		}
-		if hasCustomDial {
-			proxyDigest = "custom-dial"
-		}
-		return "profile-cli:" + opts.CLIProfile.home + "|" + opts.CLISessionName + "|" + opts.RuntimeID + "|" + user + "|" + proxyDigest
+		return "profile-cli:" + opts.CLIProfile.home + "|" + opts.CLISessionName + "|" + opts.RuntimeID + "|" + user + "|" + proxyDigest + routeSuffix
 	}
 	proxyURL := strings.TrimRight(strings.TrimSpace(opts.ProxyURL), "/")
 	outboundDigest := tunnelProxyDigest(opts.OutboundProxyURL)
@@ -552,9 +571,9 @@ func tunnelTargetKey(opts TunnelConnectOptions) string {
 		outboundDigest = "custom-dial"
 	}
 	if opts.PublicV1Beta {
-		return "official-cli:" + opts.RuntimeID + "|" + proxyURL + "|" + user + "|" + outboundDigest
+		return "official-cli:" + opts.RuntimeID + "|" + proxyURL + "|" + user + "|" + outboundDigest + routeSuffix
 	}
-	return "colab:" + proxyURL + "|" + user + "|" + outboundDigest
+	return "colab:" + proxyURL + "|" + user + "|" + outboundDigest + routeSuffix
 }
 
 // tunnelProxyDigest 将出口代理地址做脱敏短摘要纳入隧道复用键，确保更换代理后立即触发重建且内存中不留明文代理账密。

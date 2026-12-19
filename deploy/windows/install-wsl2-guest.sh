@@ -57,6 +57,11 @@ installer_progress() {
       info='NEXUS_WSL_HINT=space'
     elif [[ $line == *'已有安装菜单正在更改此服务'* ]]; then
       info='NEXUS_WSL_HINT=lock'
+    elif [[ $line == '安装器：'* ]]; then
+      # 透出脱敏后的安装器中文错误摘要（严禁带出 URL 或凭据类字段），方便 Windows 启动器展示真实失败原因。
+      if [[ $line != *'://'* && ! ${line,,} =~ (token|password|secret|cookie|api_key|apikey|bearer|sk-|hf_|ghp_) ]]; then
+        info="NEXUS_WSL_ERROR=${line:0:240}"
+      fi
     fi
     if [[ -n $info && $previous != "$info" ]]; then printf '%s\n' "$info"; previous=$info; fi
   done
@@ -205,7 +210,8 @@ PY
     fi
     "${fetch[@]}" "$release_root/download/$release/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>&1 | installer_progress ||
       die '无法下载该正式版本的 SHA-256 清单，请稍后重试。'
-    installer_sha=$(awk '
+    installer_sha=$(awk -v bom="$(printf '\357\273\277')" '
+      NR == 1 && index($0, bom) == 1 { $0 = substr($0, length(bom) + 1) }
       { sub(/\r$/, "") }
       $2 == "install.sh" || $2 == "*install.sh" {
         n++; if (NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/) bad=1

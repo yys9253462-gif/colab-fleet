@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -214,7 +215,7 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 			return nil, PoolStats{}, scanErr
 		}
 		applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], mode)
-		if depOverlay[node.ID].depCount == 0 {
+		if depOverlay[node.ID].depCount == 0 && node.SourceType == "colab" && node.Mode == string(core.ModeLive) && (node.Status == "running" || node.Status == "warm") {
 			s.observeRemoteNode(&node, true)
 		}
 		// 72 小时对账留痕的已确认停机云卡单独计入 RetainedStoppedNodes，不污染有效纳管总数 TotalNodes。
@@ -296,6 +297,9 @@ func (s *Service) loadActiveDeploymentOverlayByNode(ctx context.Context, mode st
 			out[nodeID] = ov
 		}
 	}
+	if rows.Err() != nil {
+		return make(map[string]nodeDeploymentOverlay)
+	}
 	return out
 }
 
@@ -351,7 +355,11 @@ func (s *Service) getNodeSnapshot(ctx context.Context, nodeID string) (NodeOut, 
 	}
 	defer rows.Close()
 	if !rows.Next() {
+		rowErr := rows.Err()
 		_ = rows.Close()
+		if rowErr != nil {
+			return NodeOut{}, "", rowErr
+		}
 		return NodeOut{}, "", ErrNodeNotFound
 	}
 	node, sshCredEnc, scanErr := s.scanNodeRowWithCred(rows)
@@ -523,9 +531,11 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 		if execErr != nil {
 			return execErr
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.ssh_node_created", nodeID, "ok",
+		if err := writeAuditInTx(ctx, tx, actor, "pool.ssh_node_created", nodeID, "ok",
 			fmt.Sprintf("纳管自有安全外壳显卡节点「%s」（%s，%s:%d，初始状态：%s）", name, gpu, host, port, initialStatus),
-			map[string]any{"gpu_type": gpu, "ssh_port": port, "auth_type": authType, "initial_status": initialStatus}, nowISO)
+			map[string]any{"gpu_type": gpu, "ssh_port": port, "auth_type": authType, "initial_status": initialStatus}, nowISO); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -867,9 +877,11 @@ func (s *Service) unlockNodeAtomic(ctx context.Context, nodeID, expectedHolder, 
 		if affected == 0 {
 			return fmt.Errorf("%w: 独占锁持有状态已变更，请刷新后重试", ErrNodeStateConflict)
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.node_unlocked", cleanID, "ok",
+		if err := writeAuditInTx(ctx, tx, actor, "pool.node_unlocked", cleanID, "ok",
 			fmt.Sprintf("释放算力节点「%s」独占锁（原持有者：%s）", nodeName, curHolder),
-			map[string]any{"previous_holder": curHolder}, nowISO)
+			map[string]any{"previous_holder": curHolder}, nowISO); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -926,36 +938,42 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 			args = append(args, cleanNote)
 		}
 	}
+	effectiveVRAMTotal := RoundFloat(existing.VRAMTotalGB, 2)
 	if req.VRAMTotalGB != nil {
-		if *req.VRAMTotalGB <= 0 || *req.VRAMTotalGB > 1024 {
+		if math.IsNaN(*req.VRAMTotalGB) || math.IsInf(*req.VRAMTotalGB, 0) || *req.VRAMTotalGB <= 0 || *req.VRAMTotalGB > 1024 {
 			return NodeOut{}, fmt.Errorf("%w: 总显存必须在 1~1024 GB 之间", ErrInvalidInput)
 		}
 		roundedVRAM := RoundFloat(*req.VRAMTotalGB, 2)
+		effectiveVRAMTotal = roundedVRAM
 		if roundedVRAM != RoundFloat(existing.VRAMTotalGB, 2) {
 			sets = append(sets, "vram_total_gb = ?")
 			args = append(args, roundedVRAM)
 		}
 	}
 	if req.VRAMUsedGB != nil {
-		if *req.VRAMUsedGB < 0 || *req.VRAMUsedGB > 1024 {
+		if math.IsNaN(*req.VRAMUsedGB) || math.IsInf(*req.VRAMUsedGB, 0) || *req.VRAMUsedGB < 0 || *req.VRAMUsedGB > 1024 {
 			return NodeOut{}, fmt.Errorf("%w: 已用显存超出合法范围", ErrInvalidInput)
 		}
+		roundedUsed := RoundFloat(*req.VRAMUsedGB, 2)
+		if effectiveVRAMTotal > 0 && roundedUsed > effectiveVRAMTotal {
+			return NodeOut{}, fmt.Errorf("%w: 已用显存不能大于总显存容量", ErrInvalidInput)
+		}
 		sets = append(sets, "vram_used_gb = ?", "vram_used_observed = TRUE")
-		args = append(args, RoundFloat(*req.VRAMUsedGB, 2))
+		args = append(args, roundedUsed)
 	}
 	if req.GPUUtilPercent != nil {
-		if *req.GPUUtilPercent < 0 || *req.GPUUtilPercent > 100 {
+		if math.IsNaN(*req.GPUUtilPercent) || math.IsInf(*req.GPUUtilPercent, 0) || *req.GPUUtilPercent < 0 || *req.GPUUtilPercent > 100 {
 			return NodeOut{}, fmt.Errorf("%w: 显卡利用率必须在 0~100 之间", ErrInvalidInput)
 		}
 		sets = append(sets, "gpu_util_percent = ?", "gpu_util_observed = TRUE")
 		args = append(args, RoundFloat(*req.GPUUtilPercent, 1))
 	}
 	if req.GPUTemperatureC != nil {
-		if *req.GPUTemperatureC < 0 || *req.GPUTemperatureC > 130 {
+		if math.IsNaN(*req.GPUTemperatureC) || math.IsInf(*req.GPUTemperatureC, 0) || *req.GPUTemperatureC < 0 || *req.GPUTemperatureC > 130 {
 			return NodeOut{}, fmt.Errorf("%w: 显卡温度数值超出合法范围", ErrInvalidInput)
 		}
 		sets = append(sets, "gpu_temperature_c = ?")
-		args = append(args, *req.GPUTemperatureC)
+		args = append(args, RoundFloat(*req.GPUTemperatureC, 1))
 	}
 	needInvalidateTunnel := false
 	statusUpdated := false
@@ -1045,8 +1063,10 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 			}
 			return fmt.Errorf("%w: 节点状态或运行模式已变更，本次更新未生效", ErrNodeStateConflict)
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.node_updated", existing.ID, "ok",
-			fmt.Sprintf("更新算力节点「%s」属性", existing.Name), nil, nowISO)
+		if err := writeAuditInTx(ctx, tx, actor, "pool.node_updated", existing.ID, "ok",
+			fmt.Sprintf("更新算力节点「%s」属性", existing.Name), nil, nowISO); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -1213,43 +1233,52 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			return trainErr
 		}
 	}
-	nowISO := s.nowISO()
+	now := s.nowUTC()
+	nowISO := now.Format("2006-01-02T15:04:05Z")
 	nodeAccountID := strings.TrimSpace(derefStr(node.AccountID))
+	unverifiedForceRisk := false
 	if err := db.RunWithRetry(ctx, 5, func() error {
+		unverifiedForceRisk = false
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
+		// 严格遵守全仓统一偏序：LockModelGatewayKeys -> accounts -> pool_nodes -> recipe_deployments -> gateway_keys。
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
 		if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && nodeAccountID != "" {
 			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, nodeAccountID); err != nil {
 				return err
 			}
 		}
-		var delStoppedAt, delEp string
+		var delStoppedAt, delEp, delStatus string
 		var delVerified bool
 		var delErr error
 		if force {
-			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?
-				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped`,
-				node.ID, activeMode).Scan(&delStoppedAt, &delEp, &delVerified)
+			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes
+				WHERE id = ? AND mode = ? AND source_type = ? AND COALESCE(account_id, '') = ?
+				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped, status`,
+				node.ID, activeMode, node.SourceType, nodeAccountID).Scan(&delStoppedAt, &delEp, &delVerified, &delStatus)
 		} else {
-			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?
+			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes
+				WHERE id = ? AND mode = ? AND source_type = ? AND COALESCE(account_id, '') = ?
 				AND (lock_holder IS NULL OR TRIM(lock_holder) = '')
 				AND NOT EXISTS (SELECT 1 FROM training_jobs WHERE node_id = pool_nodes.id AND status IN ('preparing', 'training', 'saving') AND finished_at = '')
 				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))
-				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped`,
-				node.ID, activeMode).Scan(&delStoppedAt, &delEp, &delVerified)
+				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped, status`,
+				node.ID, activeMode, node.SourceType, nodeAccountID).Scan(&delStoppedAt, &delEp, &delVerified, &delStatus)
 		}
 		if errors.Is(delErr, sql.ErrNoRows) {
-			if force {
-				return ErrNodeNotFound
-			}
 			var exists bool
 			if qErr := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id = ?)`, node.ID).Scan(&exists); qErr == nil && !exists {
 				return ErrNodeNotFound
 			}
-			return fmt.Errorf("%w: 节点当前仍被占用或云端节点尚未完成释放复核，无法移除记录", ErrNodeStateConflict)
+			if force {
+				return fmt.Errorf("%w: 节点归属或模式已变更，请刷新后重试强制移除", ErrNodeStateConflict)
+			}
+			return fmt.Errorf("%w: 节点当前仍被占用、归属已变更或云端节点尚未完成释放复核，无法移除记录", ErrNodeStateConflict)
 		}
 		if delErr != nil {
 			return delErr
@@ -1272,7 +1301,7 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			meta := map[string]any{
 				"force":            true,
 				"source_type":      node.SourceType,
-				"status":           node.Status,
+				"status":           delStatus,
 				"verified_stopped": delVerified,
 				"account_missing":  node.AccountMissing,
 				"mode":             node.Mode,
@@ -1286,11 +1315,52 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			if delVerified && strings.TrimSpace(delStoppedAt) != "" {
 				meta["stopped_at"] = strings.TrimSpace(delStoppedAt)
 			}
-			if err := writeAuditInTx(ctx, tx, actor, "pool.node_deleted", node.ID, "ok",
-				fmt.Sprintf("强制移除本地算力节点记录「%s」（来源：%s，未向云端发送停卡请求）", node.Name, node.SourceType), meta, nowISO); err != nil {
+			// 若强制移除了尚未确认停机且所属账号仍存在的实机云卡，写入可核销待核对提示防幽灵扣费假安全。
+			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && !delVerified && !node.AccountMissing && nodeAccountID != "" {
+				var accAlias, accEmail string
+				accErr := tx.QueryRowContext(ctx, `SELECT alias, email FROM accounts WHERE id = ?`, nodeAccountID).Scan(&accAlias, &accEmail)
+				if accErr == nil {
+					unverifiedForceRisk = true
+					meta["unverified_billing_risk"] = true
+					noticeMeta := map[string]any{
+						"mode":          node.Mode,
+						"account_id":    nodeAccountID,
+						"account_alias": accAlias,
+						"source_type":   "force_delete",
+						"phase":         "pool_force_delete",
+						"node_id":       node.ID,
+					}
+					if cleanEmail := strings.TrimSpace(accEmail); cleanEmail != "" {
+						noticeMeta["owner"] = core.HashToken(strings.ToLower(cleanEmail))
+					}
+					if isRealCloudEndpoint(delEp) {
+						noticeMeta["endpoint"] = delEp
+					} else {
+						noticeMeta["endpoint_is_label"] = true
+						noticeMeta["claim_label"] = fmt.Sprintf("强制移除未确认停机卡「%s」", node.Name)
+					}
+					noticeDetail := fmt.Sprintf("强制移除未确认停机云卡「%s」，云端可能仍在计费，请核对官方会话或同步确认", node.Name)
+					if err := writeAuditInTx(ctx, tx, actor, "racer.winner_unlocated", nodeAccountID, "warning",
+						noticeDetail, noticeMeta, now.Format(time.RFC3339Nano)); err != nil {
+						return err
+					}
+				} else if !errors.Is(accErr, sql.ErrNoRows) {
+					return accErr
+				}
+			}
+			detail := fmt.Sprintf("强制移除本地算力节点记录「%s」（来源：%s，未向云端发送停卡请求）", node.Name, node.SourceType)
+			if unverifiedForceRisk {
+				detail += "；云端可能仍在计费，已挂出待核对提示"
+			}
+			if err := writeAuditInTx(ctx, tx, actor, "pool.node_deleted", node.ID, "ok", detail, meta, nowISO); err != nil {
 				return err
 			}
 		} else {
+			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && nodeAccountID != "" {
+				if err := RecalculateAccountBurnRateInTx(ctx, tx, nodeAccountID, node.Mode, nowISO); err != nil {
+					return err
+				}
+			}
 			var meta map[string]any
 			if node.SourceType == "colab" {
 				meta = map[string]any{
@@ -1316,7 +1386,12 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 	s.invalidateNodeTunnel(node.ID)
 	s.notifyNodeDeleted(ctx, node)
 	if force {
-		s.publishPoolEvent(ctx, map[string]any{"node_id": node.ID, "status": "stopped", "removed": true, "forced": true})
+		ev := map[string]any{"node_id": node.ID, "status": "stopped", "removed": true, "forced": true}
+		if unverifiedForceRisk {
+			ev["unverified_billing_risk"] = true
+			ev["message"] = fmt.Sprintf("已强制移除未确认停机云卡「%s」，云端可能仍在计费，请核对官方会话", node.Name)
+		}
+		s.publishPoolEvent(ctx, ev)
 	}
 	return nil
 }
@@ -1329,12 +1404,21 @@ func recordNodeRemovalWithMetaInTx(ctx context.Context, tx *sql.Tx, actor, nodeI
 		fmt.Sprintf("删除算力节点记录「%s」（来源：%s）", name, sourceType), meta, nowISO)
 }
 
+const maxClearStoppedNodeIDs = 500
+
 // ClearStoppedNodes 批量清除当前运行模式下已确认停止（verified_stopped=1）的云端记录（涵盖 CPU/TPU/新型号显卡）。
 func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor string) (ClearStoppedNodesResult, error) {
-	return s.clearStoppedNodesInMode(ctx, string(s.effectiveMode(ctx)), nodeIDs, actor)
+	if len(nodeIDs) > maxClearStoppedNodeIDs {
+		return ClearStoppedNodesResult{}, fmt.Errorf("%w: 单次批量清除节点数量不能超过 %d 个", ErrInvalidInput, maxClearStoppedNodeIDs)
+	}
+	return s.clearStoppedNodesInModeBefore(ctx, string(s.effectiveMode(ctx)), nodeIDs, actor, nil)
 }
 
 func (s *Service) clearStoppedNodesInMode(ctx context.Context, mode string, nodeIDs []string, actor string) (ClearStoppedNodesResult, error) {
+	return s.clearStoppedNodesInModeBefore(ctx, mode, nodeIDs, actor, nil)
+}
+
+func (s *Service) clearStoppedNodesInModeBefore(ctx context.Context, mode string, nodeIDs []string, actor string, stoppedBefore *time.Time) (ClearStoppedNodesResult, error) {
 	ids := slices.Clone(nodeIDs)
 	slices.Sort(ids) // Acquire overlapping batches' row locks in the same order.
 	ids = slices.Compact(ids)
@@ -1348,6 +1432,9 @@ func (s *Service) clearStoppedNodesInMode(ctx context.Context, mode string, node
 			return err
 		}
 		defer tx.Rollback()
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
 		const staticScope = "id = ? AND mode = ? AND source_type = 'colab'"
 		const eligible = staticScope + " AND status = 'stopped' AND verified_stopped = 1"
 		// PostgreSQL 实机模式下严格遵循先 accounts 后 pool_nodes 锁序：预读仅按静态标识过滤，
@@ -1376,6 +1463,21 @@ func (s *Service) clearStoppedNodesInMode(ctx context.Context, mode string, node
 		removed := 0
 		var affectedAccounts []string
 		for _, id := range ids {
+			// 自动清理传入 stoppedBefore 时，在写事务内按行复核 stopped_at 仍早于 72 小时截止时刻，防读写间隙误删窗内留痕。
+			if stoppedBefore != nil && mode == string(core.ModeLive) {
+				var curStoppedRaw string
+				qErr := tx.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(stopped_at,''), updated_at) FROM pool_nodes WHERE "+eligible, id, mode).Scan(&curStoppedRaw)
+				if errors.Is(qErr, sql.ErrNoRows) {
+					continue
+				}
+				if qErr != nil {
+					return qErr
+				}
+				parsedStop, ok := parseISOUTC(strings.TrimSpace(curStoppedRaw))
+				if !ok || !parsedStop.Before(*stoppedBefore) {
+					continue
+				}
+			}
 			var name, accID, ep, stoppedAt string
 			err := tx.QueryRowContext(ctx, "DELETE FROM pool_nodes WHERE "+eligible+
 				" RETURNING name, COALESCE(account_id,''), TRIM(COALESCE(colab_endpoint,'')), COALESCE(NULLIF(stopped_at,''), updated_at)",

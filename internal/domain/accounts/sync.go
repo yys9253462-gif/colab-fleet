@@ -217,7 +217,8 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		return nil, err
 	}
 	prior := decodeEntitlements(previousRights)
-	probe := prior.subscriptionDue(s.now())
+	activeQuota, _, _ := s.ResolveAccountQuotaProject(ctx, accountID)
+	probe := prior.subscriptionDueForProject(s.now(), activeQuota)
 	var nextRights string
 	defer func() {
 		if resultErr == nil || errors.Is(ctx.Err(), context.Canceled) ||
@@ -232,9 +233,9 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			defer cancel()
 		}
 		if nextRights == "" {
-			nextRights = prior.observe(nil, s.now(), probe)
+			nextRights = prior.observeWithQuotaProject(nil, s.now(), probe, activeQuota)
 		}
-		s.recordAccountLastError(writeCtx, accountID, revision, resultErr, previousRights, nextRights)
+		s.recordAccountLastErrorWithProbe(writeCtx, accountID, revision, resultErr, previousRights, nextRights, probe)
 	}()
 	source, err := s.accountSource(ctx, accountID, email, prior.VerifyOwner)
 	if err != nil {
@@ -288,7 +289,11 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	// 用量与硬件是同一份官方回执，即使随后会话清单失败也保留新权限。
 	// 仍由原有版本条件保护写入，不能提前改变账本余额和节点状态。
 	receivedAt := s.now()
-	nextRights = s.observeEntitlements(ctx, accountID, prior, ccuInfo, receivedAt, probe)
+	usedQuota := source.quotaProject
+	if usedQuota == "" {
+		usedQuota = activeQuota
+	}
+	nextRights = s.observeEntitlementsWithQuotaProject(ctx, accountID, prior, ccuInfo, receivedAt, probe, usedQuota)
 	assignments, err := colabClient.ListAssignments(ctx, accessToken)
 	if err != nil {
 		return nil, s.recordIncompleteInventory(ctx, accountID, revision, ccuInfo, nil, err)
@@ -342,20 +347,16 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		}
 		defer tx.Rollback()
 		// 在触碰节点、余额、批次或账本前确认账号仍处于活跃态、登记邮箱未变更且这是最新的成功快照。
-		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断。
-		claim, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
-			colab_entitlements=CASE WHEN sync_revision=? AND colab_entitlements=? THEN ? ELSE colab_entitlements END,
+		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断；
+		// colab_entitlements 遇异步配额并发更新时执行字段级合并，避免丢弃本轮硬件/订阅/月度证据。
+		var curRev int64
+		var curRights string
+		claimErr := tx.QueryRowContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
 			inventory_observation=CASE WHEN sync_revision=? THEN ? ELSE inventory_observation END,
 			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
-			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))`, revision, unavailable, revision, previousRights, nextRights, revision, observation.JSON(), revision, nowISO, accountID, revision, email)
-		if err != nil {
-			return err
-		}
-		applied, err := claim.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if applied == 0 {
+			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))
+			RETURNING sync_revision, colab_entitlements`, revision, unavailable, revision, observation.JSON(), revision, nowISO, accountID, revision, email).Scan(&curRev, &curRights)
+		if errors.Is(claimErr, sql.ErrNoRows) {
 			var curStatus string
 			var appliedRev int64
 			checkErr := tx.QueryRowContext(ctx, `SELECT status, sync_applied_revision FROM accounts WHERE id=?`, accountID).Scan(&curStatus, &appliedRev)
@@ -370,6 +371,16 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			}
 			superseded = true
 			return nil
+		}
+		if claimErr != nil {
+			return claimErr
+		}
+		if curRev == revision {
+			if mergedRights, ok := mergeObservedEntitlements(previousRights, curRights, nextRights, probe); ok && mergedRights != curRights {
+				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET colab_entitlements=? WHERE id=?`, mergedRights, accountID); err != nil {
+					return err
+				}
+			}
 		}
 		hasStoppedAt := hasPoolStoppedAtCol(ctx, tx)
 
@@ -834,7 +845,7 @@ func markVanishedNodesStoppedWithSupersedeTx(ctx context.Context, tx *sql.Tx, ac
 func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID string, officialRate float64, remoteEndpoints map[string]bool, nowISO string) error {
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, gpu_type, cu_per_hour, COALESCE(colab_endpoint, '') FROM pool_nodes
+		`SELECT id, gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(colab_endpoint, '') FROM pool_nodes
 		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
 		 ORDER BY id ASC`,
 		accountID,
@@ -847,7 +858,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	for rows.Next() {
 		var n rateNode
 		var ep string
-		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &ep); scanErr != nil {
+		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &n.ZeroCUT4, &ep); scanErr != nil {
 			_ = rows.Close()
 			return scanErr
 		}
@@ -863,7 +874,8 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	}
 
 	if officialRate > 0 {
-		// 仅按本轮官方清单内活跃节点分摊官方燃速；未入清单的同秒/在途新卡保留既有费率并计入账号总燃速。
+		// 仅按本轮官方清单内活跃节点分摊官方燃速（混跑时自动排除 zero_cu_t4=1 免费 T4，TPU 仍按约定参与分摊）；
+		// 未入清单的同秒/在途新卡保留既有费率并计入账号总燃速。
 		if len(observed) > 0 {
 			allocated := DistributeOfficialBurnRate(observed, officialRate)
 			for nid, rate := range allocated {
@@ -879,7 +891,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 		_, err = tx.ExecContext(
 			ctx,
 			`UPDATE accounts SET burn_rate_per_hour = ?, updated_at = ? WHERE id = ?`,
-			round2(totalBurn), nowISO, accountID,
+			round4(totalBurn), nowISO, accountID,
 		)
 		return err
 	}
@@ -894,7 +906,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	_, err = tx.ExecContext(
 		ctx,
 		`UPDATE accounts SET burn_rate_per_hour = ?, updated_at = ? WHERE id = ?`,
-		round2(fallbackRate), nowISO, accountID,
+		round4(fallbackRate), nowISO, accountID,
 	)
 	return err
 }
@@ -985,15 +997,46 @@ func (s *Service) writeAuditLogDetached(ctx context.Context, actor, action, reso
 }
 
 func (s *Service) recordAccountLastError(ctx context.Context, accountID string, revision int64, syncErr error, previousRights, rights string) {
+	s.recordAccountLastErrorWithProbe(ctx, accountID, revision, syncErr, previousRights, rights, false)
+}
+
+func (s *Service) recordAccountLastErrorWithProbe(ctx context.Context, accountID string, revision int64, syncErr error, previousRights, rights string, probe bool) {
 	if syncErr == nil {
 		return
 	}
 	msg := formatAccountSyncError(syncErr)
 	msg = truncateRunes(msg, 280)
 	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error=?, updated_at=?,colab_entitlements=CASE WHEN colab_entitlements=? THEN ? ELSE colab_entitlements END
-			WHERE id=? AND status='active' AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), previousRights, rights, accountID, revision, revision)
-		return err
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		var curRights string
+		var curRev, curApplied int64
+		q := `SELECT sync_revision, sync_applied_revision, colab_entitlements FROM accounts WHERE id=? AND status='active'`
+		if s.store.Dialect == db.DialectPostgres {
+			q += ` FOR UPDATE`
+		}
+		if err := tx.QueryRowContext(ctx, q, accountID).Scan(&curRev, &curApplied, &curRights); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if curRev != revision || curApplied >= revision {
+			return nil
+		}
+		next := curRights
+		if merged, ok := mergeObservedEntitlements(previousRights, curRights, rights, probe); ok {
+			next = merged
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET last_error=?, updated_at=?, colab_entitlements=?
+			WHERE id=? AND status='active' AND sync_revision=? AND sync_applied_revision<?`,
+			msg, formatISOUTC(s.now()), next, accountID, revision, revision); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 }
 

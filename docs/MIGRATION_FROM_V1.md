@@ -14,11 +14,18 @@
 
 ## 第二步：执行正式原子无损迁移
 
+正式迁移默认写入当前二代配置指定的目标数据目录、数据库与保险箱，支持通过以下环境变量（或同目录 `.env`）指定目标位置与二代主密钥；执行 `--dry-run` 时不会初始化目标目录、数据库或主密钥：
+
+- `COLAB_NEXUS_DATA_DIR`：目标二代数据目录（默认 `./data`）
+- `COLAB_NEXUS_DB_PATH`：目标 SQLite 数据库路径（留空默认 `COLAB_NEXUS_DATA_DIR/nexus_v2.db`）
+- `COLAB_NEXUS_DATABASE_URL`：目标 PostgreSQL 连接串（留空则写入本地 SQLite）
+- `COLAB_NEXUS_MASTER_KEY`：目标二代保险箱主密钥（留空时首次迁移自动生成至 `vault/master.key`）
+
 ```bash
 ./colab-nexus migrate-v1 --from /path/to/colab-nexus/data
 ```
 
-若一代主密钥由环境变量提供，请在 Bash 中关闭命令跟踪，用隐藏输入和标准输入传递主密钥。先加上 `--dry-run` 核对，确认后删除该参数并再次执行。下列子 Shell 结束后自动释放临时变量。
+若一代主密钥由环境变量提供，请在 Bash 中关闭命令跟踪，用隐藏输入和标准输入（`--v1-master-key-stdin`）传递主密钥，避免明文主密钥进入命令行参数与进程表。先加上 `--dry-run` 核对，确认后删除该参数并再次执行。下列子 Shell 结束后自动释放临时变量。
 
 ```bash
 (

@@ -22,12 +22,18 @@ func (s *Service) cloudStartForDeployment(ctx context.Context, id, mode string) 
 	if err != nil {
 		return time.Time{}, err
 	}
-	found, err := time.Parse(time.RFC3339, created)
+	parseTS := func(raw string) (time.Time, error) {
+		if ts, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw)); parseErr == nil {
+			return ts, nil
+		}
+		return time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	}
+	found, err := parseTS(created)
 	if err != nil {
 		return time.Time{}, nil
 	}
-	started, err := time.Parse(time.RFC3339, reported)
-	if err == nil && started.Unix() > 0 && !started.After(found.Add(time.Minute)) && !started.After(time.Now()) {
+	started, err := parseTS(reported)
+	if err == nil && started.Unix() > 0 && !started.After(found.Add(time.Minute)) && !started.After(s.nowUTC()) {
 		return started, nil
 	}
 	if strings.HasPrefix(id, "node-race-") || strings.HasPrefix(id, "node-adopt-") {

@@ -3,7 +3,7 @@
 
 
 def _reference_wav_path(req: _AudReq) -> Optional[str]:
-    """把请求携带的参考录音写入私有缓存文件（按内容哈希复用），返回文件路径；无参考录音返回 None。"""
+    """把请求携带的参考录音写入私有缓存文件（按内容哈希真 LRU 复用），返回文件路径；无参考录音返回 None。"""
     raw_b64 = (req.reference_audio_b64 or "").strip()
     if not raw_b64:
         return None
@@ -16,7 +16,18 @@ def _reference_wav_path(req: _AudReq) -> Optional[str]:
     if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise HTTPException(status_code=422, detail="参考录音必须是 WAV")
     uid = os.getuid() if hasattr(os, "getuid") else None
-    root = Path(os.environ.get("NEXUS_RUN_DIR") or f"/tmp/colab-nexus-run-{uid}")
+    env_run = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+    if env_run:
+        root = Path(env_run)
+    else:
+        home = (os.environ.get("HOME") or "").strip().rstrip("/")
+        hp = Path(home) if home else None
+        if (hp is not None and hp.is_absolute() and ".." not in hp.parts and not home.startswith("//")
+                and hp not in (Path("/"), Path("/tmp")) and not any(p.is_symlink() for p in (hp, *hp.parents))
+                and hp.is_dir() and (uid is None or hp.lstat().st_uid == uid)):
+            root = hp / ".cache" / "colab-nexus" / "run"
+        else:
+            root = Path(f"/tmp/colab-nexus-run-{uid}")
     cache_dir = root / "voice_refs"
     if (str(root).startswith("//") or not root.is_absolute() or root in (Path("/"), Path("/tmp")) or ".." in root.parts
             or any(p.is_symlink() for p in root.parents)):
@@ -35,18 +46,38 @@ def _reference_wav_path(req: _AudReq) -> Optional[str]:
     path = cache_dir / (hashlib.sha256(raw).hexdigest()[:32] + ".wav")
     if path.is_symlink() or cache_dir.is_symlink():
         raise HTTPException(status_code=422, detail="参考音频缓存目录不可用")
-    if not path.is_file():
-        with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as tmp:
-            tmp.write(raw)
+    if path.is_file():
         try:
-            os.replace(tmp.name, path)
+            os.utime(path, None)
+        except OSError:
+            pass
+    else:
+        tmp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as tmp:
+                tmp_name = tmp.name
+                tmp.write(raw)
+            os.replace(tmp_name, path)
+            tmp_name = None
         finally:
-            Path(tmp.name).unlink(missing_ok=True)
-        # 只回收本服务命名的哈希缓存，不碰其他文件。
+            if tmp_name:
+                Path(tmp_name).unlink(missing_ok=True)
+        # 只回收本服务命名的哈希缓存，不碰其他文件；按 mtime 倒序保留最近 31 个旧文件（真 LRU）。
         import re
-        old = [p for p in cache_dir.iterdir() if p != path and re.fullmatch(r"[0-9a-f]{32}\.wav", p.name) and not p.is_symlink() and p.is_file()]
-        for stale in sorted(old, key=lambda p: p.stat().st_mtime, reverse=True)[31:]:
-            stale.unlink(missing_ok=True)
+        old_scored = []
+        for p in cache_dir.iterdir():
+            if p == path or not re.fullmatch(r"[0-9a-f]{32}\.wav", p.name):
+                continue
+            try:
+                if not p.is_symlink() and p.is_file():
+                    old_scored.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        for _mt, stale in sorted(old_scored, key=lambda x: x[0], reverse=True)[31:]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
     return str(path)
 
 
@@ -101,27 +132,33 @@ def _trained_dir(lora_id: str, weight_file: str) -> Path:
     for p in checks:
         if p.is_symlink():
             raise HTTPException(status_code=422, detail="训练音色目录异常")
-        if p.exists() and (not p.is_dir() or (my_uid is not None and p.lstat().st_uid != my_uid)):
-            raise HTTPException(status_code=422, detail="训练音色目录异常")
+        if p.exists():
+            st = p.lstat()
+            if not p.is_dir() or (my_uid is not None and (st.st_uid != my_uid or (st.st_mode & 0o022) != 0)):
+                raise HTTPException(status_code=422, detail="训练音色目录异常")
     if not base.exists():
         raise HTTPException(status_code=409, detail="lora_missing")
     d = base / lora_id
     if d.is_symlink():
         raise HTTPException(status_code=422, detail="训练音色目录异常")
-    if d.exists() and (not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid)):
-        raise HTTPException(status_code=422, detail="训练音色目录异常")
+    if d.exists():
+        st_d = d.lstat()
+        if not d.is_dir() or (my_uid is not None and (st_d.st_uid != my_uid or (st_d.st_mode & 0o022) != 0)):
+            raise HTTPException(status_code=422, detail="训练音色目录异常")
     w = d / weight_file
     if w.is_symlink() or d.resolve().parent != base.resolve():
         raise HTTPException(status_code=422, detail="训练音色目录异常")
-    if w.exists() and my_uid is not None and w.lstat().st_uid != my_uid:
-        raise HTTPException(status_code=422, detail="训练音色文件属主异常")
+    if w.exists() and my_uid is not None:
+        st_w = w.lstat()
+        if st_w.st_uid != my_uid or (st_w.st_mode & 0o022) != 0:
+            raise HTTPException(status_code=422, detail="训练音色文件属主异常")
     if not w.is_file():
         raise HTTPException(status_code=409, detail="lora_missing")
     return d
 
 
 def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
-    """返回包裹本次合成的上下文：指定训练音色时启用对应适配器，否则临时关闭全部适配器。"""
+    """返回包裹本次合成的上下文：指定训练音色时启用对应适配器，否则临时关闭全部适配器；失败绝不污染缓存表。"""
     global _OMNI_PEFT
     import contextlib
 
@@ -133,24 +170,49 @@ def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
         from peft import PeftModel
     except Exception:
         raise HTTPException(status_code=422, detail="这张卡的 OmniVoice 环境缺少 peft，请重新部署 OmniVoice 后再使用训练音色")
+    rel_gpu = globals().get("_release_gpu_memory")
+    newly_loaded = False
     if _OMNI_PEFT is None:
-        _OMNI_PEFT = PeftModel.from_pretrained(pipe, str(d), adapter_name=lid)
+        peft_inst = PeftModel.from_pretrained(pipe, str(d), adapter_name=lid)
+        try:
+            peft_inst.set_adapter(lid)
+        except Exception:
+            try:
+                peft_inst.delete_adapter(lid)
+            except Exception:
+                pass
+            raise
+        _OMNI_PEFT = peft_inst
         _OMNI_ADAPTERS.append(lid)
-    elif lid not in _OMNI_ADAPTERS:
+        return contextlib.nullcontext()
+    if lid not in _OMNI_ADAPTERS:
+        while len(_OMNI_ADAPTERS) >= 3:
+            old = _OMNI_ADAPTERS.pop(0)
+            try:
+                _OMNI_PEFT.delete_adapter(old)
+            except Exception:
+                pass
+            if callable(rel_gpu):
+                rel_gpu()
         _OMNI_PEFT.load_adapter(str(d), adapter_name=lid)
-        _OMNI_ADAPTERS.append(lid)
-    _OMNI_PEFT.set_adapter(lid)
-    while len(_OMNI_ADAPTERS) > 3:
-        old = _OMNI_ADAPTERS.pop(0)
-        if old != lid:
-            _OMNI_PEFT.delete_adapter(old)
-    _OMNI_ADAPTERS.remove(lid)
+        newly_loaded = True
+    try:
+        _OMNI_PEFT.set_adapter(lid)
+    except Exception:
+        if newly_loaded:
+            try:
+                _OMNI_PEFT.delete_adapter(lid)
+            except Exception:
+                pass
+        raise
+    if lid in _OMNI_ADAPTERS:
+        _OMNI_ADAPTERS.remove(lid)
     _OMNI_ADAPTERS.append(lid)
     return contextlib.nullcontext()
 
 
 def _qwen_trained_pipe(lora_id: str) -> Any:
-    """加载 Qwen3-TTS 训练出的完整模型（辅助文件复用当前部署的同系列模型）。"""
+    """加载 Qwen3-TTS 训练出的完整模型（辅助文件复用当前部署的同系列模型，换基座时自动更新失效软链）。"""
     if lora_id in _QWEN_TRAINED:
         pipe = _QWEN_TRAINED.pop(lora_id)
         _QWEN_TRAINED[lora_id] = pipe
@@ -163,38 +225,52 @@ def _qwen_trained_pipe(lora_id: str) -> Any:
         src, dst = base / name, d / name
         if not src.exists():
             continue
-        if dst.is_symlink() and not dst.exists():
-            dst.unlink(missing_ok=True)
+        if dst.is_symlink():
+            try:
+                if dst.resolve() != src.resolve():
+                    dst.unlink(missing_ok=True)
+            except (OSError, RuntimeError):
+                dst.unlink(missing_ok=True)
         if not dst.exists():
             try:
                 dst.symlink_to(src)
             except OSError:
                 import shutil
-
                 shutil.copytree(src, dst) if src.is_dir() else shutil.copy2(src, dst)
     import torch
     cuda = getattr(torch.cuda, "is_available", lambda: True)()
     device = "cuda:0" if cuda else "cpu"
     capacity = 2
-    if not cuda or (hasattr(torch.cuda, "get_device_properties") and torch.cuda.get_device_properties(0).total_memory < 20 * 1024**3):
+    if not cuda:
         capacity = 1
+    else:
+        try:
+            tot_mem = torch.cuda.get_device_properties(0).total_memory if hasattr(torch.cuda, "get_device_properties") else 0
+            free_mem = torch.cuda.mem_get_info(0)[0] if hasattr(torch.cuda, "mem_get_info") else tot_mem
+            if (tot_mem and tot_mem < 20 * 1024**3) or (free_mem and free_mem < 10 * 1024**3):
+                capacity = 1
+        except Exception:
+            capacity = 1
     while len(_QWEN_TRAINED) >= capacity:
         _QWEN_TRAINED.pop(next(iter(_QWEN_TRAINED)))
-        import gc
-
-        gc.collect()
-        try:
-            import torch
-
-            torch.cuda.empty_cache()
-        except Exception:
-            pass
-    import torch
+        rel_gpu = globals().get("_release_gpu_memory")
+        if callable(rel_gpu):
+            rel_gpu()
+        else:
+            import gc
+            gc.collect()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
     from qwen_tts import Qwen3TTSModel
 
     try:
         pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32, attn_implementation="sdpa")
-    except TypeError:
-        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32)
+    except TypeError as exc:
+        if "attn_implementation" in str(exc) or "unexpected keyword" in str(exc).lower():
+            pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32)
+        else:
+            raise
     _QWEN_TRAINED[lora_id] = pipe
     return pipe

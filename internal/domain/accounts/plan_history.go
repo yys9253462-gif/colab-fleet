@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // 仅在历史回填和余额增加时读取区间账单。列表与详情只使用已有权益缓存。
@@ -349,12 +351,16 @@ func (s *Service) readPlanInterval(ctx context.Context, id string, c *entitlemen
 }
 
 func (s *Service) observeEntitlements(ctx context.Context, id string, c entitlementCache, info *colab.CCUInfo, now time.Time, probe bool) string {
+	return s.observeEntitlementsWithQuotaProject(ctx, id, c, info, now, probe, "")
+}
+
+func (s *Service) observeEntitlementsWithQuotaProject(ctx context.Context, id string, c entitlementCache, info *colab.CCUInfo, now time.Time, probe bool, quotaProject string) string {
 	if info != nil && c.VerifyOwner {
 		c.PlanHistory = 1
 		c.DeferredBalance = nil
 	}
 	if info == nil || info.BalanceUnavailable {
-		return c.observe(info, now, probe)
+		return c.observeWithQuotaProject(info, now, probe, quotaProject)
 	}
 	deferReading := func() string {
 		// 连续异常也不能跨过中间读数合并增额。极端情况下只保留最近 64 条，
@@ -368,7 +374,7 @@ func (s *Service) observeEntitlements(ctx context.Context, id string, c entitlem
 		onlyRights := *info
 		onlyRights.BalanceUnavailable = true
 		slog.Warn("套餐证据暂时无法读取，保留原余额采样并在下次同步重试")
-		return c.observe(&onlyRights, now, probe)
+		return c.observeWithQuotaProject(&onlyRights, now, probe, quotaProject)
 	}
 	if c.PlanHistory == 0 {
 		read, done := context.WithTimeout(ctx, 3*time.Second)
@@ -397,7 +403,7 @@ func (s *Service) observeEntitlements(ctx context.Context, id string, c entitlem
 	if err := s.readPlanInterval(ctx, id, &c, info.CurrentBalance, now); err != nil {
 		return deferReading()
 	}
-	return c.observe(info, now, probe)
+	return c.observeWithQuotaProject(info, now, probe, quotaProject)
 }
 
 // 即使已有硬件快照尚未到刷新时间，升级后也对旧账号回填一次。仅改权益缓存，
@@ -460,6 +466,34 @@ func (s *Service) backfillOne(ctx context.Context, id string, revision int64, ra
 	if err != nil {
 		return err
 	}
-	_, err = s.store.SQL.ExecContext(ctx, `UPDATE accounts SET colab_entitlements=? WHERE id=? AND sync_revision=? AND sync_applied_revision=? AND colab_entitlements=? AND status='active'`, string(value), id, revision, revision, raw)
-	return err
+	return db.RunWithRetry(ctx, 3, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		var curRaw, curStatus string
+		var curRev, curApplied int64
+		q := `SELECT colab_entitlements, sync_revision, sync_applied_revision, status FROM accounts WHERE id=?`
+		if s.store.Dialect == db.DialectPostgres {
+			q += ` FOR UPDATE`
+		}
+		if err := tx.QueryRowContext(ctx, q, id).Scan(&curRaw, &curRev, &curApplied, &curStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if curStatus != "active" || curRev != revision || curApplied != revision {
+			return nil
+		}
+		merged, ok := mergeObservedEntitlements(raw, curRaw, string(value), false)
+		if !ok {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET colab_entitlements=? WHERE id=? AND sync_revision=? AND sync_applied_revision=? AND colab_entitlements=? AND status='active'`, merged, id, revision, revision, curRaw); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }

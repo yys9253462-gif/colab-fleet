@@ -228,14 +228,14 @@ INSERT INTO recipe_deployments (
 		t.Fatalf("PruneDeployments 清理计数不符预期: err=%v res=%+v", err, pruneRes)
 	}
 
-	// 3. CheckDeploymentHealth 全状态分支覆盖（演练态 healthy、停服 node_offline、实盘 healthy 与 unreachable、404）
+	// 3. CheckDeploymentHealth 全状态分支覆盖（演练态 healthy、停服 stopped、实盘 healthy 与 unreachable、404）
 	hSim, err := svcSim.CheckDeploymentHealth(ctx, "dep-old-running")
 	if err != nil || !hSim.Healthy || hSim.Status != "healthy" || hSim.HTTPStatus == nil || *hSim.HTTPStatus != 200 {
 		t.Fatalf("演练态活跃部署 CheckDeploymentHealth 异常: err=%v res=%+v", err, hSim)
 	}
 	hStopped, err := svcSim.CheckDeploymentHealth(ctx, "dep-recent-stopped")
-	if err != nil || hStopped.Healthy || hStopped.Status != "node_offline" {
-		t.Fatalf("停服部署 CheckDeploymentHealth 应返 node_offline: err=%v res=%+v", err, hStopped)
+	if err != nil || hStopped.Healthy || hStopped.Status != "stopped" {
+		t.Fatalf("停服部署 CheckDeploymentHealth 应返 stopped: err=%v res=%+v", err, hStopped)
 	}
 	if _, err := svcSim.CheckDeploymentHealth(ctx, "dep-ghost-404"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在部署 CheckDeploymentHealth 应返 ErrNotFound，实际 %v", err)

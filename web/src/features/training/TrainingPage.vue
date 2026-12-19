@@ -21,7 +21,7 @@ import { maskAccountAlias } from "@/shared/utils/format";
 import { trainingAvailability } from "./trainingAvailability";
 import TrainingOverview from "./TrainingOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
-import { base64ToBlobUrl, blobToMonoWav, wavToBase64 } from "./audioPrep";
+import { AudioPrepError, base64ToBlobUrl, blobToMonoWav, wavToBase64 } from "./audioPrep";
 
 type Job = components["schemas"]["Job"];
 type Segment = components["schemas"]["Segment"];
@@ -174,8 +174,13 @@ async function useBlob(blob: Blob, selection: number) {
     wavSeconds.value = Math.round(r.seconds);
     wavTrimmed.value = r.trimmed;
     previewUrl.value = URL.createObjectURL(wav);
-  } catch {
-    if (selection === audioSelection) ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式");
+  } catch (err) {
+    if (selection === audioSelection) {
+      const detail = err instanceof AudioPrepError
+        ? err.message
+        : "请换成 mp3、m4a、wav 或 ogg 格式（压缩音频建议 32 MB / 30 分钟以内，PCM WAV 最高支持 300 MB 流式切片）";
+      ui.notify("error", "无法读取该录音", detail);
+    }
   } finally {
     if (selection === audioSelection) converting.value = false;
   }
@@ -629,8 +634,13 @@ onBeforeUnmount(() => {
   downloadControllers.clear();
   stopPreview();
   clearAudio();
-  if (recorder?.state === "recording") recorder.stop();
-  recorder?.stream.getTracks().forEach((t) => t.stop());
+  if (recorder) {
+    recorder.onstop = null;
+    recorder.onerror = null;
+    if (recorder.state === "recording") recorder.stop();
+    recorder.stream.getTracks().forEach((t) => t.stop());
+    recorder = null;
+  }
   window.clearInterval(recTimer);
 });
 
@@ -740,7 +750,7 @@ function showTasks() {
           <label class="min-w-0 space-y-1.5">
             <span class="text-xs font-medium text-nexus-secondary">音色名</span>
             <input v-model="name" :disabled="creating" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
-            <span v-if="nameProblem" role="alert" class="block text-xs text-rose-600">{{ nameProblem }}</span>
+            <span v-if="nameProblem" role="alert" class="block text-xs text-rose-600 dark:text-rose-400">{{ nameProblem }}</span>
             <span v-else class="block text-xs text-nexus-muted">训练完成后用于语音接口的 voice 参数</span>
           </label>
           <div class="min-w-0 space-y-1.5">
@@ -789,7 +799,7 @@ function showTasks() {
               <Upload class="h-3.5 w-3.5" />选择录音文件
               <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording || converting || requestingMic" @change="onFile" />
             </label>
-            <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic || converting" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
+            <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic || converting" :class="recording ? 'border-rose-500/50 text-rose-600 dark:text-rose-400' : ''" @click="toggleRecord">
               <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ requestingMic ? "正在打开麦克风…" : recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
             </button>
           </div>
@@ -883,7 +893,7 @@ function showTasks() {
             v-if="job.status === 'preparing'"
             type="button"
             class="nexus-btn-secondary ml-auto shrink-0 py-1.5"
-            :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''"
+            :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600 dark:text-rose-400' : ''"
             :disabled="actionJobs.has(job.id)"
             @click="cancelJob"
           >{{ pendingAction === "cancel" ? "再点一次取消" : "取消整理" }}</button>
@@ -892,7 +902,7 @@ function showTasks() {
             v-if="job.status === 'saving'"
             type="button"
             class="nexus-btn-secondary ml-auto shrink-0 py-1.5"
-            :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''"
+            :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600 dark:text-rose-400' : ''"
             :disabled="actionJobs.has(job.id)"
             title="节点在显卡池确认停机或已删除后才能停止归档"
             @click="cancelJob"
@@ -978,7 +988,7 @@ function showTasks() {
           <p v-if="!job.progress_step" class="text-xs text-nexus-muted">首次训练需要下载官方训练代码{{ job.model === "qwen3tts" ? "和约 5 GB 基础模型" : job.model === "omnivoice" ? "和录音编码模型" : "" }}，进度会在几分钟后开始走。</p>
           <p class="text-xs text-nexus-muted">训练在显卡上独立运行，关掉页面或重启服务都不会中断。请保持这张卡在线。</p>
           <div class="training-actions">
-            <button type="button" class="nexus-btn-secondary py-1.5" :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''" :disabled="actionJobs.has(job.id)" @click="cancelJob">
+            <button type="button" class="nexus-btn-secondary py-1.5" :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600 dark:text-rose-400' : ''" :disabled="actionJobs.has(job.id)" @click="cancelJob">
               <XCircle class="h-3.5 w-3.5" />{{ pendingAction === "cancel" ? "再点一次停止" : "停止训练" }}
             </button>
           </div>

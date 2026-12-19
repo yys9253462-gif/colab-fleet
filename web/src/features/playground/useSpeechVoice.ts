@@ -116,7 +116,12 @@ export function useSpeechVoice(caps: ComputedRef<Capabilities>) {
       select(named.value);
       return;
     }
-    const text = typeof params.voice_design === "string" ? params.voice_design : old;
+    const text =
+      typeof params.voice_design === "string"
+        ? params.voice_design
+        : caps.value.instructions === "voice" && typeof params.instructions === "string"
+        ? params.instructions
+        : old;
     if (text && customAllowed.value) {
       select("custom");
       customText.value = text;
@@ -135,12 +140,21 @@ export function useSpeechVoice(caps: ComputedRef<Capabilities>) {
     const value = (savedVoice.value?.name ?? speaker.value?.value ?? designText.value ??
       (["custom", "attributes"].includes(selection.value) ? customText.value : "")).trim();
     const prefix = caps.value.trainFamily === "voxcpm2" && !savedVoice.value && Boolean(value);
+    // MOSS-TTS v1.5 的音色描述走独立 instructions 字段，避免超过 32 字符被运行时按 language 静默丢弃。
+    const asVoiceInstructions = caps.value.instructions === "voice" && !savedVoice.value && Boolean(value);
     return {
       input: prefix ? `(${value})${input}` : input,
-      voice: prefix ? "" : value,
+      voice: prefix || asVoiceInstructions ? "" : value,
+      instructions: asVoiceInstructions ? value : "",
       params: {
         ...(selection.value ? { voice_selection: selection.value } : {}),
-        ...(prefix ? { voice_design: value } : value ? { voice: value } : {})
+        ...(prefix
+          ? { voice_design: value }
+          : asVoiceInstructions
+          ? { instructions: value }
+          : value
+          ? { voice: value }
+          : {})
       }
     };
   }

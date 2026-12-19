@@ -1294,6 +1294,7 @@ func TestS55M0206BindFailedReviewsPreservedAcrossWinnerRetry(t *testing.T) {
 func TestS55M0203ShutdownDuringCancelledSettleKeepsFinishedAtNull(t *testing.T) {
 	t.Run("优雅停机打断停止自动核对分支保留finished_at为空并由重启补查释放迟到卡", func(t *testing.T) {
 		inStopReview := make(chan struct{})
+		isolatedReady := make(chan struct{})
 		var e *racerTestEnv
 		var phase atomic.Int32
 		phase.Store(1)
@@ -1303,9 +1304,12 @@ func TestS55M0203ShutdownDuringCancelledSettleKeepsFinishedAtNull(t *testing.T) 
 			if r.OnReviewClaim != nil {
 				_ = r.OnReviewClaim(ReviewClaim{Kind: "cli", Name: "peer-m0203"})
 			}
-			// 写完线索进入待核对后立刻触发用户手动停止。
+			// 等待主循环落盘待核对告警事件后再触发用户手动停止，消除短 sleep 竞态。
 			go func() {
-				time.Sleep(50 * time.Millisecond)
+				select {
+				case <-isolatedReady:
+				case <-time.After(2 * time.Second):
+				}
 				_, _ = e.svc.StopTask(context.Background(), "", "admin")
 			}()
 			return nil, colab.ErrRuntimeCleanupUnconfirmed
@@ -1340,6 +1344,20 @@ func TestS55M0203ShutdownDuringCancelledSettleKeepsFinishedAtNull(t *testing.T) 
 		}
 		e = newRacerTestEnv(t, ctxAlloc, nil)
 		registerTestCLIAccount(t, e, "acc-r1")
+		evCh, unsub := e.memBus.Subscribe(t.Context(), TopicRacerEvents)
+		defer unsub()
+		go func() {
+			for ev := range evCh {
+				if strings.Contains(string(ev.Payload), `"type":"release_unconfirmed"`) {
+					select {
+					case <-isolatedReady:
+					default:
+						close(isolatedReady)
+					}
+					return
+				}
+			}
+		}()
 
 		taskDone := make(chan RacerTaskOut, 1)
 		go func() {

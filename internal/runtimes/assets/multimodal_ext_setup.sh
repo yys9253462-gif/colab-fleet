@@ -1,0 +1,67 @@
+# 阶段 A.5：防毒视觉/音频扩展安全补装（BUG-90，锁定 NEXUS_TORCH_VER 配套版本并严禁覆盖降级 CUDA torch）
+if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ]; then
+  NEXUS_EXT_NEEDED="torchvision"
+  [ "$NEXUS_MM_MODALITY" = "video" ] && NEXUS_EXT_NEEDED="torchvision torchaudio"
+  NEXUS_TORCH_CUDA_BEFORE=$("$NEXUS_MM_PY" -c "import torch; print(1 if torch.cuda.is_available() else 0)" 2>/dev/null || echo "0")
+  NEXUS_TORCH_VER=$("$NEXUS_MM_PY" -c "import torch; print(torch.__version__)" 2>/dev/null || echo "")
+  NEXUS_TORCH_CU_TAG=$("$NEXUS_MM_PY" -c "import torch; c=(torch.version.cuda or '').replace('.', ''); print('cu'+c if c else '')" 2>/dev/null || echo "")
+  _nexus_chk_missing_ext() {
+    "$NEXUS_MM_PY" - $NEXUS_EXT_NEEDED <<'__NEXUS_EXT_CHK__'
+import importlib, sys
+miss = []
+for mod in sys.argv[1:]:
+    try: importlib.import_module(mod)
+    except Exception: miss.append(mod)
+print(" ".join(miss))
+__NEXUS_EXT_CHK__
+  }
+  NEXUS_MISSING_EXT="$(_nexus_chk_missing_ext)"
+  if [ -n "${NEXUS_MISSING_EXT:-}" ] && [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ -f "$NEXUS_ENV_ROOT/pyvenv.cfg" ]; then
+    NEXUS_VENV_PY_MM=$("$NEXUS_MM_PY" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
+    NEXUS_SYS_PY_MM=$("$NEXUS_SYS_PY" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
+    NEXUS_SYS_TORCH_VER=$("$NEXUS_SYS_PY" -c "import torch; print(torch.__version__)" 2>/dev/null || echo "")
+    if [ -n "$NEXUS_VENV_PY_MM" ] && [ "$NEXUS_VENV_PY_MM" = "$NEXUS_SYS_PY_MM" ] && [ -n "$NEXUS_TORCH_VER" ] && [ "$NEXUS_TORCH_VER" = "$NEXUS_SYS_TORCH_VER" ]; then
+      if "$NEXUS_SYS_PY" -c "import ${NEXUS_MISSING_EXT// /, }" >/dev/null 2>&1; then
+        "$NEXUS_MM_PY" - "$NEXUS_ENV_ROOT/pyvenv.cfg" <<'__NEXUS_FLIP_CFG__'
+import os, sys, tempfile
+from pathlib import Path
+cfg = Path(sys.argv[1])
+lines = [("include-system-site-packages = true" if l.strip().startswith("include-system-site-packages") else l) for l in cfg.read_text(encoding="utf-8").splitlines()]
+if not any(l.strip().startswith("include-system-site-packages") for l in lines):
+    lines.append("include-system-site-packages = true")
+fd, tmp = tempfile.mkstemp(dir=str(cfg.parent), prefix=".pyvenv.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f: f.write("\n".join(lines) + "\n")
+    os.replace(tmp, cfg)
+finally:
+    if os.path.exists(tmp): os.unlink(tmp)
+__NEXUS_FLIP_CFG__
+        NEXUS_USE_SYS_SITE_PKGS="1"
+        NEXUS_MISSING_EXT="$(_nexus_chk_missing_ext)"
+      fi
+    fi
+  fi
+  if [ -n "${NEXUS_MISSING_EXT:-}" ]; then
+    NEXUS_EXT_SPECS=$("$NEXUS_MM_PY" -c 'import re,sys; tv=sys.argv[1]; m=re.match(r"^(\d+)\.(\d+)",tv); maj,mn=(int(m.group(1)),int(m.group(2))) if m else (0,0); out=[]
+for p in sys.argv[2:]:
+ if p=="torchvision" and maj==2 and 0<=mn<=15: out.append(f"torchvision==0.{mn+15}.*")
+ elif p=="torchaudio" and maj>=2: out.append(f"torchaudio=={maj}.{mn}.*")
+ else: out.append(p)
+print(" ".join(out))' "${NEXUS_TORCH_VER:-}" $NEXUS_MISSING_EXT 2>/dev/null || echo "$NEXUS_MISSING_EXT")
+    if [ -n "${NEXUS_TORCH_CU_TAG:-}" ]; then
+      NEXUS_PT_IDX="https://download.pytorch.org/whl/${NEXUS_TORCH_CU_TAG}"
+      if command -v uv >/dev/null 2>&1; then
+        _nexus_uv_pip_install --no-deps --index-url "$NEXUS_PT_IDX" $NEXUS_EXT_SPECS || "$NEXUS_MM_PY" -m pip install -q --no-deps --index-url "$NEXUS_PT_IDX" $NEXUS_EXT_SPECS || true
+      else
+        "$NEXUS_MM_PY" -m pip install -q --no-deps --index-url "$NEXUS_PT_IDX" $NEXUS_EXT_SPECS || true
+      fi
+    else
+      "$NEXUS_MM_PY" -m pip install -q --no-deps $NEXUS_EXT_SPECS || true
+    fi
+    "$NEXUS_MM_PY" -c 'import importlib,sys
+for m in sys.argv[1:]: importlib.import_module(m)' $NEXUS_EXT_NEEDED >/dev/null 2>&1 || echo "[星穹多模态] 警告：补装视觉/音频扩展后 ABI 导入校验未通过（torch=${NEXUS_TORCH_VER:-unknown}）" >&2
+  fi
+  if [ "$NEXUS_TORCH_CUDA_BEFORE" = "1" ]; then
+    "$NEXUS_MM_PY" -c 'import sys,torch; assert torch.cuda.is_available() and (not sys.argv[1] or torch.__version__==sys.argv[1]), "torch CUDA 被覆盖降级"' "${NEXUS_TORCH_VER:-}" || { echo "[星穹多模态] 严重拦截：补装扩展后 torch CUDA 异常！" >&2; exit 1; }
+  fi
+fi

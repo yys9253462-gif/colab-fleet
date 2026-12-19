@@ -16,6 +16,7 @@ import {
 } from "lucide-vue-next";
 import { heartbeatExpired, canReconnect, commandLanguage, isOnline } from "./consoleState";
 import { ApiError, apiFetch, resolveApiUrl } from "@/shared/api/client";
+import { safeLocal } from "@/shared/utils/safeStorage";
 import { useUiStore } from "@/shared/stores/uiStore";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -54,7 +55,7 @@ const SENSITIVE_CMD_PATTERN =
 
 function loadPersistedHistory(): string[] {
   try {
-    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    const raw = safeLocal.getItem(HISTORY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
@@ -66,12 +67,8 @@ function loadPersistedHistory(): string[] {
 }
 
 function persistHistory(list: string[]): void {
-  try {
-    const safe = list.filter((c) => !SENSITIVE_CMD_PATTERN.test(c)).slice(0, MAX_HISTORY_ITEMS);
-    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(safe));
-  } catch {
-    // 忽略浏览器存储受限
-  }
+  const safe = list.filter((c) => !SENSITIVE_CMD_PATTERN.test(c)).slice(0, MAX_HISTORY_ITEMS);
+  safeLocal.setItem(HISTORY_STORAGE_KEY, JSON.stringify(safe));
 }
 
 const props = defineProps<{

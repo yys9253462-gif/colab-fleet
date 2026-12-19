@@ -426,6 +426,8 @@ API_STATUS=403 API_MESSAGE='API rate limit exceeded for 192.0.2.1.' check_limite
 API_STATUS=403 API_MESSAGE='You have exceeded a secondary rate limit.' check_limited '次级限流 403 回执' || failed=$((failed+1))
 printf '%s *install.sh\r\n' "$digest" > "$t/sums"
 API_STATUS=429 check_limited '429 回执' || failed=$((failed+1))
+printf '\357\273\277%s  install.sh\n' "$digest" > "$t/sums"
+API_STATUS=429 check_limited 'S62 带 UTF-8 BOM 清单容错' || failed=$((failed+1))
 ((failed == 0)) || exit 1
 API_STATUS=403 reject_limited '普通 403' "$api"
 API_STATUS=403 API_RETRY=invalid API_REMAINING=58 reject_limited '无有效限流依据' "$api"
@@ -450,4 +452,16 @@ echo '通过：限流与普通错误区分、第一跳锁定同仓标签、同�
 # 上一条拒绝用例刻意移除了归属标记，先用有效发行件还原已装状态。
 check_fresh_install
 check_guest_bootstrap
-echo '通过：端口缺失提示、基础依赖、标准输入保护、CLI 限时和 DNS 重试'
+# S62：install.sh 输出「安装器：<中文原因>」失败时，installer_progress 须透传脱敏后的错误原因，而非吞掉细节。
+(
+  source <(sed -n '/^installer_progress() {$/,/^}$/p' "$guest")
+  {
+    echo '安装器：系统内存不足，至少需要 512 MB 可用内存。'
+    echo '安装器：包含敏感地址 https://token@mirror.invalid/secret 应被丢弃'
+  } | installer_progress >"$t/err-progress"
+  grep -Fxq 'NEXUS_WSL_ERROR=安装器：系统内存不足，至少需要 512 MB 可用内存。' "$t/err-progress" ||
+    { echo "S62 失败：installer_progress 吞掉了安全的安装器错误摘要：$(cat "$t/err-progress")" >&2; exit 1; }
+  ! grep -q 'mirror.invalid' "$t/err-progress" ||
+    { echo 'S62 失败：含 URL 的错误行未被脱敏过滤' >&2; exit 1; }
+)
+echo '通过：端口缺失提示、基础依赖、标准输入保护、CLI 限时、DNS 重试及 S62 BOM/错误摘要透传'

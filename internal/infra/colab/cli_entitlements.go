@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -116,12 +117,21 @@ func (p *CLIProfile) usageWithEntitlementsLocked(ctx context.Context) (*CCUInfo,
 		extraEnv = append(extraEnv, cliQuotaProjectEnv+"="+qp)
 	}
 	cmd := p.profileCommand(check, python, []string{"-I", "-B", "-", auth, action}, extraEnv)
+	if cmd.Err != nil {
+		cmd.closeBridge()
+		return nil, cmd.Err
+	}
 	cmd.Stdin = strings.NewReader(cliEntitlementsScript)
 	var out cliOutput
 	cmd.Stdout = &out
 	runErr := cmd.Run()
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if runErr != nil && cmd.bridge != nil {
+		if dialErr := cmd.bridge.LastDialError(); dialErr != nil {
+			return nil, fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
+		}
 	}
 	var exit *exec.ExitError
 	if cmd.Process == nil || (errors.As(runErr, &exit) && exit.ExitCode() == 78) {

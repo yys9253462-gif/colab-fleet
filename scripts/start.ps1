@@ -76,13 +76,16 @@ function Build-LocalBinary {
     }
     $savedCgo = [System.Environment]::GetEnvironmentVariable("CGO_ENABLED", "Process")
     [System.Environment]::SetEnvironmentVariable("CGO_ENABLED", "0", "Process")
+    $tmpBin = "$BinPath.tmp"
     Push-Location $RepoRoot
     try {
-        & go build -trimpath -tags $BuildTags -ldflags "-s -w" -o $BinPath ./cmd/colab-nexus
+        & go build -trimpath -tags $BuildTags -ldflags "-s -w" -o $tmpBin ./cmd/colab-nexus
         if ($LASTEXITCODE -ne 0) {
             throw "单二进制编译失败（退出码 $LASTEXITCODE）"
         }
+        Move-Item -LiteralPath $tmpBin -Destination $BinPath -Force
     } finally {
+        if (Test-Path -LiteralPath $tmpBin) { Remove-Item -LiteralPath $tmpBin -Force -ErrorAction SilentlyContinue }
         Pop-Location
         [System.Environment]::SetEnvironmentVariable("CGO_ENABLED", $savedCgo, "Process")
     }
@@ -90,24 +93,52 @@ function Build-LocalBinary {
 
 # ==================== 主启动流程 ====================
 $effectiveHost = if ($BindHost) { $BindHost } elseif ($env:COLAB_NEXUS_HOST) { $env:COLAB_NEXUS_HOST } else { "127.0.0.1" }
-$effectivePort = if ($PSBoundParameters.ContainsKey('Port')) { $Port } elseif ($env:COLAB_NEXUS_PORT) { [int]$env:COLAB_NEXUS_PORT } else { 8765 }
+if ([string]::IsNullOrWhiteSpace($effectiveHost) -or $effectiveHost -match '[\s/\\\x00-\x1f\x7f]') {
+    throw "监听主机地址不合法：$effectiveHost"
+}
+if ($PSBoundParameters.ContainsKey('Port')) {
+    $effectivePort = $Port
+} elseif (-not [string]::IsNullOrEmpty($env:COLAB_NEXUS_PORT)) {
+    if ($env:COLAB_NEXUS_PORT -cnotmatch '^[1-9][0-9]{0,4}$') {
+        throw "环境变量 COLAB_NEXUS_PORT 不合法（须为 1 至 65535 的纯数字端口）：$($env:COLAB_NEXUS_PORT)"
+    }
+    $effectivePort = [int]$env:COLAB_NEXUS_PORT
+} else {
+    $effectivePort = 8765
+}
 if ($effectivePort -lt 1 -or $effectivePort -gt 65535) { throw '监听端口须为 1 至 65535。' }
-if ($Rebuild -or -not (Test-Path -LiteralPath $BinPath)) {
+if (Test-Path -LiteralPath $BinPath -PathType Container) {
+    throw "检测到同名目录占用了二进制路径，请先清理目录：$BinPath"
+}
+if ($Rebuild -or -not (Test-Path -LiteralPath $BinPath -PathType Leaf)) {
     Build-LocalBinary
 } else {
     Write-Info "复用现有单二进制：$BinPath（如需重编请追加 -Rebuild）"
 }
 
 $effectiveRole = if ($Role) { $Role } elseif ($env:COLAB_NEXUS_ROLE) { $env:COLAB_NEXUS_ROLE } else { "all" }
+if ($effectiveRole -notin @("all", "control", "gateway", "worker")) {
+    throw "不支持的进程角色「$effectiveRole」，仅允许 all / control / gateway / worker。"
+}
+
+$effectiveMode = if ($Mode) { $Mode } elseif ($env:COLAB_NEXUS_MODE) { $env:COLAB_NEXUS_MODE } else { "" }
+if ($effectiveMode -and $effectiveMode -notin @("live", "simulation")) {
+    throw "不支持的运行模式「$effectiveMode」，仅允许 live / simulation。"
+}
 
 $serveArgs = @("serve", "--host", $effectiveHost, "--port", "$effectivePort", "--role", $effectiveRole)
 
+$savedModeEnv = [System.Environment]::GetEnvironmentVariable("COLAB_NEXUS_MODE", "Process")
+$modeOverridden = $false
 if ($Mode) {
     [System.Environment]::SetEnvironmentVariable("COLAB_NEXUS_MODE", $Mode, "Process")
+    $modeOverridden = $true
 }
 
 $browseHost = if ($effectiveHost -eq "0.0.0.0" -or $effectiveHost -eq "::") { "127.0.0.1" } else { $effectiveHost }
-if ($browseHost.Contains(':')) { $browseHost = "[$browseHost]" }
+if ($browseHost.Contains(':') -and -not ($browseHost.StartsWith('[') -and $browseHost.EndsWith(']'))) {
+    $browseHost = "[$browseHost]"
+}
 $url = "http://${browseHost}:${effectivePort}"
 
 Write-Info "即将启动星穹算力台二代（角色=$effectiveRole，监听=${effectiveHost}:${effectivePort}）"
@@ -116,6 +147,9 @@ Write-Host "  健康探针：  $url/api/health" -ForegroundColor Green
 
 if ($DryRun) {
     Write-Host "  [演练模式] 将执行：$BinPath $($serveArgs -join ' ')" -ForegroundColor DarkGray
+    if ($modeOverridden) {
+        [System.Environment]::SetEnvironmentVariable("COLAB_NEXUS_MODE", $savedModeEnv, "Process")
+    }
     exit 0
 }
 
@@ -125,8 +159,19 @@ if ($OpenBrowser) {
         param([string]$base)
         for ($attempt=0; $attempt -lt 60; $attempt++) {
             try {
-                $state = Invoke-RestMethod "$base/api/ready" -TimeoutSec 1 -MaximumRedirection 0 -ErrorAction Stop
-                if ($state.ready -eq $true) { Start-Process -FilePath $base; return }
+                $req = [Net.HttpWebRequest]::Create("$base/api/ready")
+                $req.Proxy = $null
+                $req.AllowAutoRedirect = $false
+                $req.Timeout = 1000
+                $req.ReadWriteTimeout = 1000
+                $resp = $req.GetResponse()
+                try {
+                    if ([int]$resp.StatusCode -eq 200) {
+                        $reader = [IO.StreamReader]::new($resp.GetResponseStream())
+                        try { $state = ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+                        if ($state.ready -eq $true) { Start-Process -FilePath $base; return }
+                    }
+                } finally { $resp.Dispose() }
             } catch {}
             Start-Sleep -Milliseconds 500
         }
@@ -139,5 +184,8 @@ try {
     exit $LASTEXITCODE
 } finally {
     if ($opening) { Remove-Job -Job $opening -Force -ErrorAction SilentlyContinue }
+    if ($modeOverridden) {
+        [System.Environment]::SetEnvironmentVariable("COLAB_NEXUS_MODE", $savedModeEnv, "Process")
+    }
     Pop-Location
 }

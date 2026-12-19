@@ -129,6 +129,40 @@ func saveDesktopInstance(ctx context.Context, lock *os.File, base string) error 
 	return last
 }
 
+// startDesktopInstanceRetry 在首次记录桌面实例编号失败后启动受 ctx 控制的退避补写协程，
+// 防止 desktop.lock 偏移 1 永久滞留 desktopStarting 导致重复双击被永久拒收。
+func startDesktopInstanceRetry(ctx context.Context, lock *os.File, base string, initialDelay time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if initialDelay <= 0 {
+		initialDelay = 500 * time.Millisecond
+	}
+	go func() {
+		defer close(done)
+		client := desktopHTTPClient()
+		delay := initialDelay
+		const maxDelay = 5 * time.Second
+		for {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			h, err := readDesktopHealth(probeCtx, client, base)
+			cancel()
+			if err == nil {
+				if _, wErr := lock.WriteAt([]byte(h.InstanceID), 1); wErr == nil {
+					return
+				}
+			}
+			delay = min(delay*2, maxDelay)
+		}
+	}()
+	return done
+}
+
 func existingDesktopURL(ctx context.Context, client *http.Client, lock *os.File) (string, error) {
 	var stored [len(desktopStarting)]byte
 	n, err := lock.ReadAt(stored[:], 1)

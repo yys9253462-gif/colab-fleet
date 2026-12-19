@@ -75,12 +75,17 @@ func parseClashProxyEntry(entry map[string]any) (*NormalizedNode, string) {
 		cfg.ALPN = anyStringSlice(entry["alpn"])
 		hasRealityOrSNI := entry["reality-opts"] != nil || cfg.SNI != ""
 		cfg.TLS = anyBool(entry["tls"], hasRealityOrSNI)
-		if rOpts, ok := entry["reality-opts"].(map[string]any); ok {
+		if entry["reality-opts"] != nil {
+			rOpts, ok := entry["reality-opts"].(map[string]any)
+			if !ok {
+				return nil, skipUnsupported
+			}
 			cfg.RealityPublicKey = anyString(rOpts["public-key"])
 			cfg.RealityShortID = anyString(rOpts["short-id"])
-			if cfg.RealityPublicKey != "" {
-				cfg.TLS = true
+			if cfg.RealityPublicKey == "" {
+				return nil, skipUnsupported
 			}
+			cfg.TLS = true
 		}
 		applyClashTransport(&cfg, entry)
 
@@ -176,6 +181,9 @@ func parseClashProxyEntry(entry map[string]any) (*NormalizedNode, string) {
 		cfg.Username = anyString(entry["username"])
 		cfg.Password = anyString(entry["password"])
 		cfg.TLS = protocol == "https" || anyBool(entry["tls"], false)
+		if protocol == "socks5" && cfg.TLS {
+			return nil, skipUnsupported
+		}
 		if protocol == "http" && cfg.TLS {
 			protocol = "https"
 			cfg.Protocol = "https"

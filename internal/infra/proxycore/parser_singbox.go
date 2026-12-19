@@ -42,7 +42,9 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 	}
 
 	cfg := NodeConfig{Protocol: protocol, Server: server, Port: port}
-	extractSingboxTLSAndTransport(&cfg, entry)
+	if !extractSingboxTLSAndTransport(&cfg, entry) {
+		return nil, skipUnsupported
+	}
 
 	switch protocol {
 	case "vless":
@@ -123,6 +125,12 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 		}
 		cfg.TLS = true
 	case "socks5":
+		if cfg.TLS {
+			return nil, skipUnsupported
+		}
+		if ver := strings.ToLower(anyString(entry["version"])); ver != "" && ver != "5" {
+			return nil, skipUnsupported
+		}
 		cfg.Username = anyString(entry["username"])
 		cfg.Password = anyString(entry["password"])
 	case "http", "https":
@@ -140,7 +148,7 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 	return buildNormalizedNode(name, protocol, server, port, cfg)
 }
 
-func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) {
+func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) bool {
 	if tlsMap, ok := entry["tls"].(map[string]any); ok {
 		if _, hasEn := tlsMap["enabled"]; hasEn {
 			cfg.TLS = anyBool(tlsMap["enabled"], false)
@@ -154,8 +162,11 @@ func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) {
 			cfg.Fingerprint = anyString(utlsMap["fingerprint"])
 		}
 		if rMap, ok := tlsMap["reality"].(map[string]any); ok {
-			pbk := anyString(rMap["public_key"])
-			if pbk != "" && anyBool(rMap["enabled"], true) {
+			if anyBool(rMap["enabled"], true) {
+				pbk := anyString(rMap["public_key"])
+				if pbk == "" {
+					return false
+				}
 				cfg.RealityPublicKey = pbk
 				cfg.RealityShortID = anyString(rMap["short_id"])
 				cfg.TLS = true
@@ -166,7 +177,7 @@ func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) {
 	cfg.Network = "tcp"
 	trMap, ok := entry["transport"].(map[string]any)
 	if !ok {
-		return
+		return true
 	}
 	trType := strings.ToLower(anyString(trMap["type"]))
 	switch trType {
@@ -206,4 +217,5 @@ func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) {
 		// 保留未实现传输层名称（如 xhttp/quic），交由统一校验层明确拒绝而绝不静默退化裸 TCP。
 		cfg.Network = trType
 	}
+	return true
 }

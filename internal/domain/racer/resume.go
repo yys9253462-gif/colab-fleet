@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -59,14 +60,21 @@ func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
 	if until > 0 {
 		reason = "任务已挂起，升级完成后将核对云端申请并继续。"
 	}
-	s.publishTaskEvent(ctx, RacerLogEntry{Mode: taskMode, TaskID: taskID, Type: "task_suspended", Message: reason}, false)
+	suspendEvent := RacerLogEntry{
+		Mode:      taskMode,
+		TaskID:    taskID,
+		Type:      "task_suspended",
+		Message:   reason,
+		Timestamp: s.nowUTC().Format(time.RFC3339Nano),
+	}
 	s.mu.RLock()
 	if run := s.activeLogs[taskID]; run != nil {
 		logs = append([]RacerLogEntry(nil), run.entries...)
 	}
 	s.mu.RUnlock()
-	raw, _ := json.Marshal(logs)
-	tail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
+	logsToSave := taskLogTail(append(append([]RacerLogEntry(nil), logs...), suspendEvent), MaxTaskLogEntries)
+	raw, _ := json.Marshal(logsToSave)
+	tail, _ := json.Marshal(taskLogTail(logsToSave, listHistoryTaskMaxLogs))
 	var changed int64
 	err = db.RunWithRetry(ctx, 3, func() error {
 		r, e := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='queued',owner_id='',owner_heartbeat_at=NULL,
@@ -83,12 +91,13 @@ func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
 		return true
 	}
 	if changed == 0 {
-		// 与用户停止指令交错时，交给原终态分支结束收尾。
+		// 与用户停止指令交错时，交给原终态分支结束收尾，严禁提前广播 task_suspended。
 		if err := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM racer_tasks WHERE id=? AND owner_id=?", taskID, s.eventSource).Scan(&status); err != nil {
 			return s.settleStoppedAfterReadError(taskID, logs)
 		}
 		return status != "cancelled"
 	}
+	s.publishTaskEvent(ctx, suspendEvent, false)
 	return true
 }
 
@@ -121,8 +130,6 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	if validatingUpgrade() || lease > s.nowUTC().Unix() {
 		return false, nil
 	}
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
 	s.mu.RLock()
 	owned := s.activeCancels[id] != nil || s.activeLogs[id] != nil
 	s.mu.RUnlock()
@@ -170,6 +177,7 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 		return false, err
 	}
 	if json.Unmarshal([]byte(accounts), &req.AccountIDs) != nil || json.Unmarshal([]byte(regions), &req.RegionCodes) != nil || json.Unmarshal([]byte(priority), &req.GPUPriority) != nil {
+		s.recordCorruptResumeAudit(ctx, id, orig.Mode, "原任务参数 JSON 损坏，已阻止自动恢复派发，请人工核对云端会话。")
 		return false, errors.New("原任务参数损坏，已阻止自动派发")
 	}
 	req.MultiRegionEnabled = multi != 0 || len(req.RegionCodes) > 0 || (req.IncludeDirectRegion != nil && !*req.IncludeDirectRegion)
@@ -177,7 +185,17 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	req.ResumeFrom = &orig
 	adjusted, err := resumeRecoveryWindow(checkpoint, beat, orig.Logs, s.nowUTC())
 	if err != nil {
+		s.recordCorruptResumeAudit(ctx, id, orig.Mode, "原任务核对检查点 review_json 损坏，已阻止自动恢复，请人工核对云端会话。")
 		return false, err
+	}
+	// 仅在真正抢占数据库所有权与启动本地协程的窄窗口持有 startMu，降低对并发 StartTask 的阻塞。
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	s.mu.RLock()
+	owned = s.activeCancels[id] != nil || s.activeLogs[id] != nil
+	s.mu.RUnlock()
+	if owned || s.IsShuttingDown() || validatingUpgrade() {
+		return false, nil
 	}
 	var taken bool
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -206,6 +224,33 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	s.mu.Unlock()
 	go s.taskExecution(runCtx, cancel, id, req, req.RegionCodes, "system", orig.Mode)()
 	return true, nil
+}
+
+// recordCorruptResumeAudit 对因 JSON 损坏而无法自动恢复或补查的任务落盘一次性人工告警，防止静默丢线索或日志刷屏。
+func (s *Service) recordCorruptResumeAudit(ctx context.Context, taskID, mode, detail string) {
+	if s == nil || s.store == nil || s.store.SQL == nil || taskID == "" {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	var exists int
+	if err := s.store.Reader().QueryRowContext(writeCtx,
+		`SELECT COUNT(1) FROM audit_logs WHERE action='racer.winner_unlocated' AND resource=? AND detail=?`,
+		taskID, detail).Scan(&exists); err == nil && exists > 0 {
+		return
+	}
+	metaRaw, _ := json.Marshal(map[string]any{
+		"mode":              mode,
+		"endpoint":          "",
+		"endpoint_is_label": true,
+		"claim_label":       "损坏的任务恢复记录",
+		"phase":             "corrupt_resume_checkpoint",
+	})
+	if _, err := s.store.SQL.ExecContext(writeCtx,
+		`INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,'system','racer.winner_unlocated',?,'warning',?,?,?)`,
+		"aud-"+uuid.NewString(), taskID, detail, string(metaRaw), s.nowUTC().Format(time.RFC3339Nano)); err != nil {
+		log.Printf("[星穹二代] 任务 %s 损坏检查点兜底告警写入失败：%v", taskID, err)
+	}
 }
 
 // RecoverInterruptedTasks 仅供无 Redis 的单机启动，旧进程已退出。手动停止仅补办已确认胜卡的入池，绝不恢复申请。
@@ -293,6 +338,10 @@ func (s *Service) resumeAvailable(ctx context.Context, startup bool) (int64, err
 
 // openReviewAccounts 返回 review_json 检查点中仍含未闭合创建线索、未核清人工端点或退卡后未结清隔离态的账号集合。
 func openReviewAccounts(cp reviewCheckpoint) map[string]bool {
+	return openReviewAccountsAt(cp, time.Now().UTC())
+}
+
+func openReviewAccountsAt(cp reviewCheckpoint, now time.Time) map[string]bool {
 	open := map[string]bool{}
 	for id, r := range cp.Accounts {
 		if r == nil {
@@ -300,7 +349,7 @@ func openReviewAccounts(cp reviewCheckpoint) map[string]bool {
 		}
 		if strings.TrimSpace(r.ManualEndpoint) != "" ||
 			slices.ContainsFunc(r.Claims, func(c ReviewClaim) bool { return !c.Resolved }) ||
-			hasPostCreateIsolation(r) {
+			hasPostCreateIsolationAt(r, now) {
 			open[id] = true
 		}
 	}
@@ -309,6 +358,10 @@ func openReviewAccounts(cp reviewCheckpoint) map[string]bool {
 
 // hasOpenReviewState 反序列化 review_json 并精确判断是否存在未闭合创建线索或待人工核对端点。
 func hasOpenReviewState(raw string) bool {
+	return hasOpenReviewStateAt(raw, time.Now().UTC())
+}
+
+func hasOpenReviewStateAt(raw string, now time.Time) bool {
 	if strings.TrimSpace(raw) == "" {
 		return false
 	}
@@ -316,7 +369,7 @@ func hasOpenReviewState(raw string) bool {
 	if json.Unmarshal([]byte(raw), &cp) != nil {
 		return false
 	}
-	return len(openReviewAccounts(cp)) > 0
+	return len(openReviewAccountsAt(cp, now)) > 0
 }
 
 // 主写库在最终落盘窗口也不可用时，本实例仍在运行，不能等下次进程重启才释放名额。
@@ -410,6 +463,83 @@ func (s *Service) recheckBudgetContext(parent context.Context, budget time.Durat
 	}
 }
 
+const recheckHeartbeatInterval = 30 * time.Second
+
+// startRecheckHeartbeat 在重启/失联补查占锁期间每 30 秒续写 owner_heartbeat_at，
+// 避免多账号核对耗时超过心跳阈值时被集群其他副本抢占重复查卡或双写告警；
+// 返回的停止函数会等待续租协程完全退出并回传最新已落库的心跳时间戳，供 releaseDeadRecheckOwner 精准放锁。
+func (s *Service) startRecheckHeartbeat(parent context.Context, taskID, ownerID, initialBeat string) func() string {
+	if s == nil || s.store == nil || s.store.SQL == nil || taskID == "" || ownerID == "" {
+		return func() string { return initialBeat }
+	}
+	hbCtx, cancel := context.WithCancel(parent)
+	var (
+		mu      sync.Mutex
+		curBeat = initialBeat
+		wg      sync.WaitGroup
+		once    sync.Once
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(recheckHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				nextBeat := s.nowUTC().Format("2006-01-02T15:04:05Z")
+				writeCtx, stopWrite := context.WithTimeout(hbCtx, 3*time.Second)
+				err := db.RunWithRetry(writeCtx, 2, func() error {
+					_, execErr := s.store.SQL.ExecContext(writeCtx,
+						`UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND owner_id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL`,
+						nextBeat, taskID, ownerID)
+					return execErr
+				})
+				stopWrite()
+				if err == nil {
+					mu.Lock()
+					curBeat = nextBeat
+					mu.Unlock()
+				}
+			}
+		}
+	}()
+	return func() string {
+		once.Do(func() {
+			cancel()
+			wg.Wait()
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		return curBeat
+	}
+}
+
+func (s *Service) persistPartialRecheckCheckpoint(ctx context.Context, taskID, claimOwner, oldRaw string, claimedByUs bool, persistCP reviewCheckpoint) {
+	nextRaw, mErr := json.Marshal(persistCP)
+	if mErr != nil {
+		log.Printf("[星穹二代] 抢卡任务 %s 阶段补查检查点序列化失败：%v", taskID, mErr)
+		return
+	}
+	writeCtx, stopWrite := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer stopWrite()
+	err := db.RunWithRetry(writeCtx, 3, func() error {
+		if claimedByUs {
+			_, execErr := s.store.SQL.ExecContext(writeCtx, `UPDATE racer_tasks SET review_json=? WHERE id=? AND owner_id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
+				string(nextRaw), taskID, claimOwner, oldRaw)
+			return execErr
+		}
+		_, execErr := s.store.SQL.ExecContext(writeCtx, `UPDATE racer_tasks SET review_json=? WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
+			string(nextRaw), taskID, oldRaw)
+		return execErr
+	})
+	if err != nil {
+		log.Printf("[星穹二代] 抢卡任务 %s 回写阶段补查检查点失败：%v", taskID, err)
+	}
+}
+
 func (s *Service) releaseDeadRecheckOwner(ctx context.Context, taskID, ownerID, beat string) {
 	if ownerID == "" && beat == "" {
 		return
@@ -473,13 +603,23 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 	budgetCtx, cancelBudget := s.recheckBudgetContext(ctx, budget)
 	defer cancelBudget()
 
-	upgrading := validatingUpgrade()
 	for _, t := range tasks {
-		var cp reviewCheckpoint
-		if t.raw == "" || json.Unmarshal([]byte(t.raw), &cp) != nil {
+		if validatingUpgrade() {
+			// 面板升级验证锁持有期间绝不阻塞启动就绪或接触云端，留置待放锁后由 RunSuspendedRecovery 补查。
+			held = append(held, t.id)
 			continue
 		}
-		open := openReviewAccounts(cp)
+		var cp reviewCheckpoint
+		if t.raw == "" {
+			continue
+		}
+		if json.Unmarshal([]byte(t.raw), &cp) != nil {
+			log.Printf("[星穹二代] 抢卡任务 %s 的待核对检查点 review_json 已损坏，记录人工核对告警并留置", t.id)
+			s.recordCorruptResumeAudit(ctx, t.id, t.mode, "待核对任务的 review_json 损坏，无法自动完成云端释放核对，请人工检查 Colab 会话与显卡池游离卡。")
+			held = append(held, t.id)
+			continue
+		}
+		open := openReviewAccountsAt(cp, s.nowUTC())
 		if len(open) == 0 {
 			continue
 		}
@@ -499,11 +639,6 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 			if clustered && t.ownerID != "" && t.ownerID != selfOwner {
 				continue
 			}
-		}
-		if upgrading {
-			// 面板升级验证锁持有期间绝不阻塞启动就绪或接触云端，留置待放锁后由 RunSuspendedRecovery 补查。
-			held = append(held, t.id)
-			continue
 		}
 		if modeErr != nil {
 			// 当前运行模式读取异常时不贸然改动任务执行权，留置待下一轮巡检重试。
@@ -559,29 +694,21 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 			}
 			claimedByUs = true
 		}
+		stopHB := func() string { return claimBeat }
+		if claimedByUs {
+			stopHB = s.startRecheckHeartbeat(budgetCtx, t.id, claimOwner, claimBeat)
+		}
 		started, _ := core.ParseUTCTimestamp(t.created)
 		persistCP, alertCP, left, partialUpdated, deferred := s.recheckRestartedClaims(budgetCtx, startup, t.id, t.mode, cp, open, started)
 		if deferred {
 			// 启动超时预算耗尽或外部上下文取消：仅序列化未受失败/不确定污染的 persistCP 回写阶段成果，
 			// 并留置任务交由 RunSuspendedRecovery 后台接力完成，绝不阻塞启动也不提前写死终态。
 			if partialUpdated {
-				if nextRaw, mErr := json.Marshal(persistCP); mErr == nil {
-					writeCtx, stopWrite := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-					_ = db.RunWithRetry(writeCtx, 3, func() error {
-						if claimedByUs {
-							_, execErr := s.store.SQL.ExecContext(writeCtx, `UPDATE racer_tasks SET review_json=? WHERE id=? AND owner_id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
-								string(nextRaw), t.id, claimOwner, t.raw)
-							return execErr
-						}
-						_, execErr := s.store.SQL.ExecContext(writeCtx, `UPDATE racer_tasks SET review_json=? WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
-							string(nextRaw), t.id, t.raw)
-						return execErr
-					})
-					stopWrite()
-				}
+				s.persistPartialRecheckCheckpoint(ctx, t.id, claimOwner, t.raw, claimedByUs, persistCP)
 			}
+			finalBeat := stopHB()
 			if claimedByUs || startup {
-				s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, claimBeat)
+				s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, finalBeat)
 			}
 			held = append(held, t.id)
 			continue
@@ -593,8 +720,12 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 			}
 			if err := s.warnRestartedClaims(ctx, t.id, t.mode, sourceType, alertCP, left); err != nil {
 				log.Printf("[星穹二代] 抢卡任务 %s 重启补查告警写入失败: %v", t.id, err)
+				if partialUpdated {
+					s.persistPartialRecheckCheckpoint(ctx, t.id, claimOwner, t.raw, claimedByUs, persistCP)
+				}
+				finalBeat := stopHB()
 				if claimedByUs || startup {
-					s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, claimBeat)
+					s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, finalBeat)
 				}
 				held = append(held, t.id)
 				continue
@@ -620,15 +751,20 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 		n += done
 		if err != nil {
 			log.Printf("[星穹二代] 抢卡任务 %s 重启补查写入结束时间失败，保留未结清状态：%v", t.id, err)
+			if partialUpdated {
+				s.persistPartialRecheckCheckpoint(ctx, t.id, claimOwner, t.raw, claimedByUs, persistCP)
+			}
+			finalBeat := stopHB()
 			if claimedByUs || startup {
-				s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, claimBeat)
+				s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, finalBeat)
 			}
 			held = append(held, t.id)
 			continue
 		}
+		finalBeat := stopHB()
 		if done == 0 {
 			if claimedByUs || startup {
-				s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, claimBeat)
+				s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, finalBeat)
 			}
 		}
 	}
@@ -826,13 +962,13 @@ func (s *Service) recheckRestartedClaims(budgetCtx context.Context, startup bool
 				continue
 			}
 			if held {
-				matched++
 				usedPoolEndpoints[strings.TrimSpace(card.ColabEndpoint)] = true
-				if alertRec != nil {
-					markRestartClaimCovered(alertRec.Claims, card, snap.BoundClaims)
-				}
-				if !snap.Uncertain {
-					coveredCards = append(coveredCards, card)
+				claimCovered := expected == 0 || (alertRec != nil && markRestartClaimCovered(alertRec.Claims, card, snap.BoundClaims))
+				if claimCovered {
+					matched++
+					if !snap.Uncertain {
+						coveredCards = append(coveredCards, card)
+					}
 				}
 				continue
 			}
@@ -841,19 +977,20 @@ func (s *Service) recheckRestartedClaims(budgetCtx context.Context, startup bool
 			var ok bool
 			if startup {
 				// 启动阶段释放必须服从启动总超时预算与取消信号，严禁被 WithoutCancel 3 分钟超时卡死监听就绪；
-				// 若被预算截断，立即返回 deferred=true 交由后台 RunSuspendedRecovery 用完整 3 分钟窗口接力释放。
+				// 若被预算截断，立即返回 deferred=true 交由后台 RunSuspendedRecovery 接力释放。
 				ok, err = s.allocator.Release(budgetCtx, relReq)
 			} else {
-				ok, err = s.releaseWithGuard(budgetCtx, relReq)
+				// 后台补查阶段采用 releaseWithBudget 保留 90 秒总预算与停机取消感知，防止剥离取消阻塞占锁。
+				ok, err = s.releaseWithBudget(budgetCtx, relReq)
 			}
 			if errors.Is(err, ErrInPool) {
-				matched++
 				usedPoolEndpoints[strings.TrimSpace(card.ColabEndpoint)] = true
-				if alertRec != nil {
-					markRestartClaimCovered(alertRec.Claims, card, snap.BoundClaims)
-				}
-				if !snap.Uncertain {
-					coveredCards = append(coveredCards, card)
+				claimCovered := expected == 0 || (alertRec != nil && markRestartClaimCovered(alertRec.Claims, card, snap.BoundClaims))
+				if claimCovered {
+					matched++
+					if !snap.Uncertain {
+						coveredCards = append(coveredCards, card)
+					}
 				}
 				continue
 			}
@@ -871,12 +1008,12 @@ func (s *Service) recheckRestartedClaims(budgetCtx context.Context, startup bool
 				recordFailedCard(card)
 				continue
 			}
-			matched++
-			if alertRec != nil {
-				markRestartClaimCovered(alertRec.Claims, card, snap.BoundClaims)
-			}
-			if !snap.Uncertain {
-				coveredCards = append(coveredCards, card)
+			claimCovered := expected == 0 || (alertRec != nil && markRestartClaimCovered(alertRec.Claims, card, snap.BoundClaims))
+			if claimCovered {
+				matched++
+				if !snap.Uncertain {
+					coveredCards = append(coveredCards, card)
+				}
 			}
 			// 与运行期退卡一致：推进账号同步版本，防止启动时在途的旧扫描把已停的卡重新纳管。
 			if err := s.reconcileReleasedPeer(budgetCtx, started, card); err != nil {
@@ -969,18 +1106,22 @@ func (s *Service) recheckRestartedClaims(budgetCtx context.Context, startup bool
 			}
 		}
 		postCreateUnmatched := false
-		if expected == 0 && !manualPending && persistRec != nil && hasPostCreateIsolation(persistRec) {
+		if expected == 0 && !manualPending && persistRec != nil && hasPostCreateIsolationAt(persistRec, s.nowUTC()) {
 			if inventoryError(snap, nil) != nil || !matchesBaseline(withoutCards(snap, coveredCards), req.Baseline) {
 				postCreateUnmatched = true
 			}
 		}
-		if failed || snap.Uncertain || matched < expected || manualPending || postCreateUnmatched {
+		remainingAlertClaims := 0
+		if alertRec != nil {
+			remainingAlertClaims = openClaimCount(alertRec.Claims)
+		}
+		if failed || snap.Uncertain || matched < expected || remainingAlertClaims > 0 || manualPending || postCreateUnmatched {
 			left = append(left, restartUnresolvedAccount{accountID: id, failedCards: failedCards})
 			// 仅当快照确定且存在已确认释放/入池的卡片时，从 persistRec 精准剔除对应已完成线索，
 			// 同时保证至少保留与未解决/失败卡数量对应的未闭合线索，绝不写入 Resolved=true 僵尸条目。
 			if !snap.Uncertain && len(coveredCards) > 0 && persistRec != nil {
-				minOpen := max(len(failedCards), expected-matched)
-				if minOpen < 1 && (failed || matched < expected) {
+				minOpen := max(len(failedCards), max(expected-matched, remainingAlertClaims))
+				if minOpen < 1 && (failed || matched < expected || remainingAlertClaims > 0) {
 					minOpen = 1
 				}
 				if pruneCoveredPersistClaims(persistRec, coveredCards, snap.BoundClaims, minOpen) {
@@ -1067,7 +1208,9 @@ func (s *Service) findRegisteredPoolEndpointForClaim(ctx context.Context, accoun
 	return "", false, nil
 }
 
-// findMatchingRestartClaimIndex 返回 claims 中匹配指定卡片的未闭合线索下标，未命中返回 -1。
+// findMatchingRestartClaimIndex 返回 claims 中严格匹配指定卡片的未闭合线索下标，未命中返回 -1。
+// 绝不拿首条未闭合的强标识线索（已绑定 Endpoint/Name/NotebookHash）做无条件兜底错配，
+// 仅对没有任何强标识的纯通道/机型匿名线索在通道与加速器兼容时允许兜底匹配。
 func findMatchingRestartClaimIndex(claims []ReviewClaim, card *AllocateResult, bound []ReviewClaim) int {
 	if card == nil || len(claims) == 0 {
 		return -1
@@ -1103,10 +1246,27 @@ func findMatchingRestartClaimIndex(claims []ReviewClaim, card *AllocateResult, b
 			}
 		}
 	}
+	kind := cardClaimKind(card)
+	cardAcc := ""
+	if list := AcceleratorPriority([]string{card.GPUType}); len(list) > 0 {
+		cardAcc = list[0]
+	}
 	for i := range claims {
-		if !claims[i].Resolved {
-			return i
+		cl := claims[i]
+		if cl.Resolved {
+			continue
 		}
+		// 已绑定任何强标识（端点、会话名或笔记本哈希）的线索必须精确命中，严禁被无关卡片错配抵消。
+		if strings.TrimSpace(cl.Endpoint) != "" || strings.TrimSpace(cl.Name) != "" || strings.TrimSpace(cl.NotebookHash) != "" {
+			continue
+		}
+		if cl.Kind != "" && kind != "" && cl.Kind != kind {
+			continue
+		}
+		if cl.Accelerator != "" && cardAcc != "" && !strings.EqualFold(cl.Accelerator, cardAcc) {
+			continue
+		}
+		return i
 	}
 	return -1
 }
@@ -1281,8 +1441,8 @@ func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode, sourceT
 	if len(left) == 1 {
 		alertAccountID = left[0].accountID
 	}
-	ev := s.publishTaskEvent(ctx, RacerLogEntry{Type: "review_alert", TaskID: taskID, AccountID: alertAccountID, Mode: mode, Message: msg}, false)
-	return db.RunWithRetry(ctx, 5, func() error {
+	var committedEv RacerLogEntry
+	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -1290,38 +1450,53 @@ func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode, sourceT
 		defer tx.Rollback()
 		// 采用纳秒精度（与 winner_completion.go 对齐），防止同自然秒前半段冻结探针误关后半段新落库告警。
 		stamp := s.nowUTC().Format(time.RFC3339Nano)
-		// 事务开头一次性加载本任务尚未核销的未定位告警，按 (account_id, endpoint) 与空端点标签 (account_id, claim_label) 精确去重，
-		// 避免重试或异常恢复重跑时重复插入相同的审计记录（零 LIKE 通配符误判且双库通用）。
+		ev := RacerLogEntry{
+			Type:      "review_alert",
+			TaskID:    taskID,
+			AccountID: alertAccountID,
+			Mode:      mode,
+			Message:   msg,
+			Timestamp: stamp,
+		}
+		// 事务开头一次性加载本任务全部已落库（含已核销 wack-）的未定位告警，按 (account_id, endpoint) 与
+		// 空端点标签 (account_id, claim_label) 精确去重，防止重入重复插入或复活管理员已核销的告警；
+		// 任何查询或扫描错误必须直接返错回滚，绝不静默跳过。
 		existingEndpoints := make(map[string]bool)
 		existingLabels := make(map[string]bool)
-		if existRows, qErr := tx.QueryContext(ctx, `SELECT COALESCE(u.metadata_json,'') FROM audit_logs u
-			WHERE u.action='racer.winner_unlocated' AND u.resource=?
-			  AND NOT EXISTS (SELECT 1 FROM audit_logs r WHERE r.id = 'wack-' || u.id)`, taskID); qErr == nil {
-			for existRows.Next() {
-				var metaStr string
-				if scanErr := existRows.Scan(&metaStr); scanErr != nil {
-					continue
-				}
-				var existing struct {
-					AccountID  string `json:"account_id"`
-					Endpoint   string `json:"endpoint"`
-					ClaimLabel string `json:"claim_label"`
-				}
-				if json.Unmarshal([]byte(metaStr), &existing) != nil {
-					continue
-				}
-				acc := strings.TrimSpace(existing.AccountID)
-				if ep := strings.TrimSpace(existing.Endpoint); ep != "" {
-					existingEndpoints[acc+"\x00"+ep] = true
-					// 兼容旧版将中文线索标签直接写入 endpoint 且不含 claim_label 字段的存量告警，防原地升级重跑重复插库。
-					existingLabels[acc+"\x00"+ep] = true
-				}
-				if lbl := strings.TrimSpace(existing.ClaimLabel); lbl != "" {
-					existingLabels[acc+"\x00"+lbl] = true
-				}
-			}
-			existRows.Close()
+		existRows, qErr := tx.QueryContext(ctx, `SELECT COALESCE(u.metadata_json,'') FROM audit_logs u
+			WHERE u.action='racer.winner_unlocated' AND u.resource=?`, taskID)
+		if qErr != nil {
+			return qErr
 		}
+		for existRows.Next() {
+			var metaStr string
+			if scanErr := existRows.Scan(&metaStr); scanErr != nil {
+				existRows.Close()
+				return scanErr
+			}
+			var existing struct {
+				AccountID  string `json:"account_id"`
+				Endpoint   string `json:"endpoint"`
+				ClaimLabel string `json:"claim_label"`
+			}
+			if json.Unmarshal([]byte(metaStr), &existing) != nil {
+				continue
+			}
+			acc := strings.TrimSpace(existing.AccountID)
+			if ep := strings.TrimSpace(existing.Endpoint); ep != "" {
+				existingEndpoints[acc+"\x00"+ep] = true
+				// 兼容旧版将中文线索标签直接写入 endpoint 且不含 claim_label 字段的存量告警，防原地升级重跑重复插库。
+				existingLabels[acc+"\x00"+ep] = true
+			}
+			if lbl := strings.TrimSpace(existing.ClaimLabel); lbl != "" {
+				existingLabels[acc+"\x00"+lbl] = true
+			}
+		}
+		if rowsErr := existRows.Err(); rowsErr != nil {
+			existRows.Close()
+			return rowsErr
+		}
+		existRows.Close()
 		for _, n := range notices {
 			meta := map[string]any{
 				"account_id":  n.account,
@@ -1371,19 +1546,267 @@ func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode, sourceT
 				return err
 			}
 		}
-		var rawLogs string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(logs_json,'') FROM racer_tasks WHERE id=?`, taskID).Scan(&rawLogs); err != nil {
+		var rawLogs, rawTailLogs string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(logs_json,''), COALESCE(logs_tail_json,'') FROM racer_tasks WHERE id=?`, taskID).Scan(&rawLogs, &rawTailLogs); err != nil {
 			return err
 		}
 		var logs []RacerLogEntry
 		if rawLogs != "" {
-			_ = json.Unmarshal([]byte(rawLogs), &logs)
+			if json.Unmarshal([]byte(rawLogs), &logs) != nil {
+				logs = nil
+				if strings.TrimSpace(rawTailLogs) != "" {
+					_ = json.Unmarshal([]byte(rawTailLogs), &logs)
+				}
+			}
+		} else if strings.TrimSpace(rawTailLogs) != "" {
+			_ = json.Unmarshal([]byte(rawTailLogs), &logs)
 		}
-		logs = append(logs, ev)
+		// 合并相同文案的 review_alert 防重入膨胀，并严格截断在 MaxTaskLogEntries 内。
+		merged := false
+		for i := len(logs) - 1; i >= 0; i-- {
+			if logs[i].Type == "review_alert" && logs[i].AccountID == ev.AccountID && logs[i].Message == ev.Message {
+				if logs[i].RepeatCount <= 0 {
+					logs[i].RepeatCount = 1
+				}
+				logs[i].RepeatCount++
+				logs[i].LastTimestamp = stamp
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			logs = append(logs, ev)
+		}
+		logs = taskLogTail(logs, MaxTaskLogEntries)
 		data, _ := json.Marshal(logs)
 		tail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
 		if _, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL`, string(data), string(tail), taskID); err != nil {
 			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		committedEv = ev
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// 仅在数据库事务成功提交后向事件流广播 review_alert，避免事务失败回滚后发出幽灵告警。
+	s.publishTaskEvent(ctx, committedEv, false)
+	return nil
+}
+
+// writePostWinnerUnlocatedAudits 在胜出后非停机路径下，将 finishReviews 未决账号或 recheckDelayed 释卡失败/未确认账号
+// 按与 warnRestartedClaims 一致的显卡池未定位提示契约与去重口径原子落盘至 audit_logs，防止任务结清后静默漏卡。
+func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mode string, cp reviewCheckpoint, left []restartUnresolvedAccount) error {
+	if s == nil || s.store == nil || s.store.SQL == nil || taskID == "" || len(left) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("胜卡已入池，但仍有 %d 个账号的同伴创建或释放回执未能确认，云端可能存在计费实例。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", len(left))
+	aliasByID := make(map[string]string, len(left))
+	for _, item := range left {
+		var alias string
+		if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(alias,'') FROM accounts WHERE id=?`, item.accountID).Scan(&alias); err == nil {
+			aliasByID[item.accountID] = strings.TrimSpace(alias)
+		}
+	}
+	type notice struct {
+		account      string
+		accountAlias string
+		endpoint     string
+		isLabel      bool
+		claimLabel   string
+		kind         string
+		sessionName  string
+		accelerator  string
+		owner        string
+	}
+	var notices []notice
+	for _, item := range left {
+		id := item.accountID
+		alias := aliasByID[id]
+		r := cp.Accounts[id]
+		owner := ""
+		if r != nil && r.Baseline != nil {
+			owner = r.Baseline.Owner
+		}
+		seenEndpoint := map[string]bool{}
+		seenLabel := map[string]bool{}
+		added := 0
+		for _, fc := range item.failedCards {
+			if fc.endpoint == "" || seenEndpoint[fc.endpoint] {
+				continue
+			}
+			seenEndpoint[fc.endpoint] = true
+			added++
+			notices = append(notices, notice{
+				account:      id,
+				accountAlias: alias,
+				endpoint:     fc.endpoint,
+				isLabel:      false,
+				kind:         fc.kind,
+				sessionName:  fc.sessionName,
+				accelerator:  fc.accelerator,
+				owner:        owner,
+			})
+		}
+		if r != nil {
+			for _, cl := range r.Claims {
+				if cl.Resolved {
+					continue
+				}
+				if ep := strings.TrimSpace(cl.Endpoint); ep != "" {
+					if seenEndpoint[ep] {
+						continue
+					}
+					seenEndpoint[ep] = true
+					added++
+					notices = append(notices, notice{
+						account:      id,
+						accountAlias: alias,
+						endpoint:     ep,
+						isLabel:      false,
+						kind:         strings.TrimSpace(cl.Kind),
+						sessionName:  strings.TrimSpace(cl.Name),
+						accelerator:  strings.TrimSpace(cl.Accelerator),
+						owner:        owner,
+					})
+					continue
+				}
+				label := restartClaimLabel(cl)
+				if seenLabel[label] {
+					continue
+				}
+				seenLabel[label] = true
+				added++
+				notices = append(notices, notice{
+					account:      id,
+					accountAlias: alias,
+					endpoint:     "",
+					isLabel:      true,
+					claimLabel:   label,
+					kind:         strings.TrimSpace(cl.Kind),
+					sessionName:  strings.TrimSpace(cl.Name),
+					accelerator:  strings.TrimSpace(cl.Accelerator),
+					owner:        owner,
+				})
+			}
+			if ep := strings.TrimSpace(r.ManualEndpoint); ep != "" && !seenEndpoint[ep] {
+				seenEndpoint[ep] = true
+				added++
+				notices = append(notices, notice{
+					account:      id,
+					accountAlias: alias,
+					endpoint:     ep,
+					isLabel:      false,
+					owner:        owner,
+				})
+			}
+		}
+		if added == 0 {
+			notices = append(notices, notice{
+				account:      id,
+				accountAlias: alias,
+				endpoint:     "",
+				isLabel:      true,
+				claimLabel:   "未定位的创建请求",
+				owner:        owner,
+			})
+		}
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return db.RunWithRetry(writeCtx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(writeCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		stamp := s.nowUTC().Format(time.RFC3339Nano)
+		existingEndpoints := make(map[string]bool)
+		existingLabels := make(map[string]bool)
+		existRows, qErr := tx.QueryContext(writeCtx, `SELECT COALESCE(u.metadata_json,'') FROM audit_logs u
+			WHERE u.action='racer.winner_unlocated' AND u.resource=?`, taskID)
+		if qErr != nil {
+			return qErr
+		}
+		for existRows.Next() {
+			var metaStr string
+			if scanErr := existRows.Scan(&metaStr); scanErr != nil {
+				existRows.Close()
+				return scanErr
+			}
+			var existing struct {
+				AccountID  string `json:"account_id"`
+				Endpoint   string `json:"endpoint"`
+				ClaimLabel string `json:"claim_label"`
+			}
+			if json.Unmarshal([]byte(metaStr), &existing) != nil {
+				continue
+			}
+			acc := strings.TrimSpace(existing.AccountID)
+			if ep := strings.TrimSpace(existing.Endpoint); ep != "" {
+				existingEndpoints[acc+"\x00"+ep] = true
+				existingLabels[acc+"\x00"+ep] = true
+			}
+			if lbl := strings.TrimSpace(existing.ClaimLabel); lbl != "" {
+				existingLabels[acc+"\x00"+lbl] = true
+			}
+		}
+		if rowsErr := existRows.Err(); rowsErr != nil {
+			existRows.Close()
+			return rowsErr
+		}
+		existRows.Close()
+		for _, n := range notices {
+			meta := map[string]any{
+				"account_id":  n.account,
+				"endpoint":    n.endpoint,
+				"mode":        mode,
+				"phase":       "post_winner_recheck",
+				"source_type": "post_winner_recheck",
+			}
+			if n.accountAlias != "" {
+				meta["account_alias"] = n.accountAlias
+			}
+			if n.isLabel {
+				meta["endpoint_is_label"] = true
+			}
+			if n.claimLabel != "" {
+				meta["claim_label"] = n.claimLabel
+			}
+			if n.kind != "" {
+				meta["kind"] = n.kind
+			}
+			if n.sessionName != "" {
+				meta["cli_session_name"] = n.sessionName
+			}
+			if n.accelerator != "" {
+				meta["accelerator"] = n.accelerator
+			}
+			if n.owner != "" {
+				meta["owner"] = n.owner
+			}
+			accKey := strings.TrimSpace(n.account)
+			if ep := strings.TrimSpace(n.endpoint); ep != "" {
+				key := accKey + "\x00" + ep
+				if existingEndpoints[key] {
+					continue
+				}
+				existingEndpoints[key] = true
+			} else if lbl := strings.TrimSpace(n.claimLabel); lbl != "" {
+				key := accKey + "\x00" + lbl
+				if existingLabels[key] {
+					continue
+				}
+				existingLabels[key] = true
+			}
+			raw, _ := json.Marshal(meta)
+			if _, err := tx.ExecContext(writeCtx, `INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,?,'racer.winner_unlocated',?,'warning',?,?,?)`,
+				"aud-"+uuid.NewString(), "system", taskID, msg, string(raw), stamp); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	})

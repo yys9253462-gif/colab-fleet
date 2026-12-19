@@ -4,7 +4,9 @@ package ledger
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -135,6 +137,9 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 	sevenDaysAgo := now.AddDate(0, 0, -7)
 	sevenDaysAgoKey := formatUTCTimelineKey(sevenDaysAgo)
+	// 用提前 1 天的 10 位日期作索引范围下界，确保直击 idx_audit_action_time(action, created_at)
+	// 且兼容空格分隔（' ' < 'T'）与规范时区行；非规范行仍由紧随其后的慢路径全量兜底。
+	sevenDaysAgoDateFloor := sevenDaysAgo.UTC().AddDate(0, 0, -1).Format("2006-01-02")
 
 	tx, err := s.beginReadSnapshot(ctx)
 	if err != nil {
@@ -171,9 +176,9 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		   (SELECT COUNT(1) FROM admin_auth WHERE id = 1),
 		   (SELECT COALESCE(MAX(using_default_password), 0) FROM admin_auth WHERE id = 1),
 		   (SELECT COUNT(1) FROM admin_sessions WHERE revoked = 0 AND expires_at > ?),
-		   (SELECT COUNT(1) FROM audit_logs WHERE action = 'auth.login_failed' AND `+utcTimelineIsCanonicalSQL+` AND (`+utcTimelineKeySQL+`) >= ?),
+		   (SELECT COUNT(1) FROM audit_logs WHERE action = 'auth.login_failed' AND created_at >= ? AND `+utcTimelineIsCanonicalSQL+` AND (`+utcTimelineKeySQL+`) >= ?),
 		   (SELECT CASE WHEN EXISTS(SELECT 1 FROM audit_logs WHERE action = 'auth.login_failed' AND `+utcTimelineIsNonCanonicalSQL+`) THEN 1 ELSE 0 END)`,
-		nowISO, sevenDaysAgoKey,
+		nowISO, sevenDaysAgoDateFloor, sevenDaysAgoKey,
 	).Scan(
 		&cntAccounts, &cntPoolNodes, &cntDeployments, &cntLedger,
 		&cntAudits, &cntProxies, &cntGatewayKeys, &cntAdminSession,
@@ -214,11 +219,11 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	report.TableCounts["gateway_keys"] = cntGatewayKeys
 	report.TableCounts["admin_sessions"] = cntAdminSession
 
-	if s.store != nil && s.store.Dialect == db.DialectPostgres {
-		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(pg_database_size(current_database()), 0)`).Scan(&report.DBSizeBytes)
-	} else if s.settings.DBPath != "" {
-		if fi, err := os.Stat(s.settings.DBPath); err == nil {
-			report.DBSizeBytes = fi.Size()
+	if s.store == nil || s.store.Dialect != db.DialectPostgres {
+		if s.settings.DBPath != "" {
+			if fi, err := os.Stat(s.settings.DBPath); err == nil {
+				report.DBSizeBytes = fi.Size()
+			}
 		}
 	}
 
@@ -255,8 +260,15 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	if err != nil {
 		return report, fmt.Errorf("读取临期计算单元失败: %w", err)
 	}
+	settingsSnap, settingsSnapErr := s.readSettings(ctx, tx)
 	if err := tx.Commit(); err != nil {
 		return report, fmt.Errorf("提交系统体检只读快照失败: %w", err)
+	}
+	// PostgreSQL 库体积查询独立放在快照事务之外执行，彻底避免权限受限或超时报错引发 25P02 污染整组体检事务。
+	if s.store != nil && s.store.Dialect == db.DialectPostgres {
+		if sizeErr := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(pg_database_size(current_database()), 0)`).Scan(&report.DBSizeBytes); sizeErr != nil {
+			slog.Warn("查询 PostgreSQL 数据库体积失败（已降级为 0）", "error", core.RedactSecrets(sizeErr.Error()))
+		}
 	}
 	report.ExpiringSoonCU, report.ExpiringAccountsCount = amount, accounts
 
@@ -365,6 +377,29 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 			Key: "risk_guard", Label: "安全登录与临期守卫", Status: "warn",
 			Detail: detail, ActionRoute: route,
 		})
+	}
+
+	// 7. 加密配置与外部告警通道可读性诊断（仅异常时附带提示，不改变既有 6 项 100 分权重）。
+	if settingsSnapErr == nil {
+		var issues []string
+		if settingsSnap.DefaultProxyDecryptFailed {
+			issues = append(issues, "默认出口代理密文无法解密")
+		}
+		if settingsSnap.HFTokenDecryptFailed {
+			issues = append(issues, "HuggingFace 门禁令牌密文无法解密")
+		}
+		if settingsSnap.Webhooks == nil {
+			issues = append(issues, "外部告警通道配置 JSON 已损坏")
+		}
+		if len(issues) > 0 {
+			report.Checks = append(report.Checks, PreflightCheckItem{
+				Key:         "crypto_settings",
+				Label:       "加密配置与告警通道",
+				Status:      "warn",
+				Detail:      fmt.Sprintf("检测到 %s（可能主密钥已变更或存储异常），请前往系统设置重新填写保存", strings.Join(issues, "、")),
+				ActionRoute: "/settings",
+			})
+		}
 	}
 
 	if score > 100 {

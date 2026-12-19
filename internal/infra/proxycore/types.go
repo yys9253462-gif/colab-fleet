@@ -148,8 +148,7 @@ var (
 		re   *regexp.Regexp
 		repl string
 	}{
-		{regexp.MustCompile(`(?i)(https?://)[^\s"'<>()（）\[\]{}/?#，。；,;]+@`), `${1}***:***@`},
-		{regexp.MustCompile(`(?i)(socks5h?://)[^\s"'<>()（）\[\]{}/?#，。；,;]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`(?i)((?:https?|socks5h?|vless|vmess|trojan|ss|hysteria2|hy2|tuic|anytls)://)[^\s"'<>()（）\[\]{}/?#，。；,;]+@`), `${1}***:***@`},
 		// 通用 HTTP(S) 网络地址路径、查询串与片段脱敏兜底：保留协议与主机端口，隐去路径令牌与非标查询参数。
 		{regexp.MustCompile(`(?i)(https?://(?:[^\s"'<>()（）\[\]{}/?#，。；,;]+@)?(?:[^\s"'<>()（）\[\]{}/?#，。；,;]+|\[[0-9a-fA-F:]+\](?::\d+)?))(?:/[^\s"'<>()（）\[\]{}?#，。；]+(?:\?[^\s"'<>()（）\[\]{}，。；]*)?(?:#[^\s"'<>()（）\[\]{}，。；]*)?|/?\?[^\s"'<>()（）\[\]{}，。；]*|/?#[^\s"'<>()（）\[\]{}，。；]*)`), `${1}/***`},
 		{regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`), `***-uuid-***`},
@@ -532,7 +531,19 @@ func scrubErrorWithHosts(raw string, cfg NodeConfig, extraHosts ...string) strin
 		}
 	}
 
-	hosts := collectScrubHosts(cfg.Server, extraHosts...)
+	scrubHostCandidates := append([]string(nil), extraHosts...)
+	if strings.TrimSpace(cfg.PluginOpts) != "" {
+		for _, pair := range parseSIP003PluginOpts(cfg.PluginOpts) {
+			if !pair.hasVal {
+				continue
+			}
+			lk := strings.ToLower(strings.TrimSpace(pair.key))
+			if (lk == "host" || lk == "obfs-host") && strings.TrimSpace(pair.val) != "" {
+				scrubHostCandidates = append(scrubHostCandidates, pair.val)
+			}
+		}
+	}
+	hosts := collectScrubHosts(cfg.Server, scrubHostCandidates...)
 	for _, host := range hosts {
 		masked := MaskServer(host)
 		if masked != "" && masked != host {
@@ -693,15 +704,10 @@ func MaskSubscriptionURL(rawURL string) string {
 				segs = append(segs, s)
 			}
 		}
-		if len(segs) >= 2 {
+		if len(segs) >= 2 && isSafeSubscriptionPathPrefix(segs[0]) {
 			maskedPath = "/" + segs[0] + "/***"
-		} else if len(segs) == 1 {
-			first := []rune(segs[0])
-			if len(first) > 4 {
-				maskedPath = "/" + string(first[:4]) + "***"
-			} else {
-				maskedPath = "/***"
-			}
+		} else if len(segs) >= 1 {
+			maskedPath = "/***"
 		}
 	}
 	queryHint := ""
@@ -787,6 +793,16 @@ func BuildEmptySubscriptionDiagnostic(res ParseResult, isSync bool) string {
 		prefix,
 		res.DetectedFormatLabel,
 	)
+}
+
+// isSafeSubscriptionPathPrefix 仅放行不含私密令牌语义的固定公共路径前缀，防止首段令牌明文暴露。
+func isSafeSubscriptionPathPrefix(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "api", "v1", "v2", "sub", "subscribe", "client", "link", "clash", "singbox", "sing-box", "v2ray", "nodes", "config", "profile":
+		return true
+	default:
+		return false
+	}
 }
 
 func maskHead(s string) string {

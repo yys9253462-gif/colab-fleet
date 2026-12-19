@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -634,18 +635,19 @@ func TestV46P2FiniteRound429BlocksFailoverAndCancelledPeersAccumulates(t *testin
 	t.Run("有限轮429同轮热切拦截已冷却账号", func(t *testing.T) {
 		var mu sync.Mutex
 		var seen []string
-		rateLimited := make(chan struct{})
+		rateLimitedApplied := make(chan struct{})
 		alloc := &scriptedAllocator{fn: func(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
 			mu.Lock()
 			seen = append(seen, req.CandidateID)
 			mu.Unlock()
 			switch req.CandidateID {
 			case "jp-1":
-				defer close(rateLimited)
 				return nil, &RateLimitError{StatusCode: 429, CooldownSeconds: 60}
 			case "us-1":
-				<-rateLimited
-				time.Sleep(30 * time.Millisecond)
+				select {
+				case <-rateLimitedApplied:
+				case <-time.After(3 * time.Second):
+				}
 				return nil, &ProxyRouteError{Message: "代理连接断开"}
 			case "us-backup":
 				t.Errorf("账号已在同轮触发 429 冷却，热切备胎 us-backup 绝不该继续向该账号派发")
@@ -659,6 +661,20 @@ func TestV46P2FiniteRound429BlocksFailoverAndCancelledPeersAccumulates(t *testin
 			{RegionCode: "US", Candidates: []RegionCandidate{{NodeID: "us-1", NodeName: "US1"}, {NodeID: "us-backup", NodeName: "US备胎"}}},
 		}}
 		env := newRacerTestEnv(t, alloc, regions)
+		evCh, unsub := env.memBus.Subscribe(t.Context(), TopicRacerEvents)
+		defer unsub()
+		go func() {
+			for ev := range evCh {
+				if strings.Contains(string(ev.Payload), `"type":"rate_limited"`) {
+					select {
+					case <-rateLimitedApplied:
+					default:
+						close(rateLimitedApplied)
+					}
+					return
+				}
+			}
+		}()
 		if _, err := env.store.SQL.Exec(`INSERT OR REPLACE INTO system_settings(key,value_json,updated_at) VALUES('runtime_mode','"simulation"','')`); err != nil {
 			t.Fatal(err)
 		}

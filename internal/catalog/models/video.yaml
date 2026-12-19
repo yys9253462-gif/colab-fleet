@@ -3,7 +3,7 @@ models:
   - id: "model-minimax-h3"
     name: "MiniMax-H3（2026 音画同步视频旗舰）"
     category: "video"
-    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰（支持文生与首尾帧音画同生），已通过精准分支裁剪跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，适配 G4 Blackwell 96GB。"
+    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰（当前平台网关仅开放文生音画视频，暂不支持 image_url 参考图或首尾帧），已通过精准分支裁剪跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，适配 G4 Blackwell 96GB。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 74
     estimated_disk_gb: 145
@@ -119,9 +119,9 @@ models:
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan22-ti2v-5b"
-    name: "Wan2.2 TI2V-5B Diffusers（单卡 24G 文/图生视频）"
+    name: "Wan2.2 TI2V-5B Diffusers（单卡 24G 轻量文生视频）"
     category: "video"
-    description: "阿里通义万相 Apache-2.0 轻量级文生/图生视频双模引擎（5B，标准 Diffusers 管线，实测 31.85 GB），L4 24GB 启用 CPU 卸载无压力运行并暴露标准视频接口。"
+    description: "阿里通义万相 Apache-2.0 轻量级视频引擎（5B，标准 Diffusers 管线，实测 31.85 GB；当前平台网关仅开放文生视频，暂不支持 image_url 参考图），L4 24GB 启用 CPU 卸载无压力运行并暴露标准视频接口。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 18.5
     estimated_disk_gb: 36

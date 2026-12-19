@@ -100,8 +100,8 @@ onBeforeUnmount(() => {
     leave-from-class="opacity-100"
     leave-to-class="opacity-0"
   >
-    <div v-if="ui.mobileNavOpen" class="fixed inset-0 z-50 flex lg:hidden">
-      <div class="fixed inset-0 bg-slate-950/55 backdrop-blur-sm" @click="ui.mobileNavOpen = false" />
+    <div v-if="ui.mobileNavOpen" class="fixed inset-0 z-50 flex overscroll-contain lg:hidden">
+      <div class="fixed inset-0 touch-none bg-slate-950/55 backdrop-blur-sm" @click="ui.mobileNavOpen = false" />
       <aside
         id="mobile-navigation-drawer"
         ref="mobileDrawerRef"

@@ -20,6 +20,10 @@ func canAttachCommandConsole(files ...*os.File) bool {
 	return true
 }
 
+func isValidConsoleHandle(h windows.Handle) bool {
+	return h != 0 && h != windows.InvalidHandle
+}
+
 func attachCommandConsole() {
 	if !canAttachCommandConsole(os.Stdin, os.Stdout, os.Stderr) {
 		return
@@ -28,13 +32,13 @@ func attachCommandConsole() {
 	if ok, _, _ := attach.Call(uintptr(^uint32(0))); ok == 0 {
 		return
 	}
-	if h, err := windows.GetStdHandle(windows.STD_INPUT_HANDLE); err == nil && h != 0 {
+	if h, err := windows.GetStdHandle(windows.STD_INPUT_HANDLE); err == nil && isValidConsoleHandle(h) {
 		os.Stdin = os.NewFile(uintptr(h), "stdin")
 	}
-	if h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE); err == nil && h != 0 {
+	if h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE); err == nil && isValidConsoleHandle(h) {
 		os.Stdout = os.NewFile(uintptr(h), "stdout")
 	}
-	if h, err := windows.GetStdHandle(windows.STD_ERROR_HANDLE); err == nil && h != 0 {
+	if h, err := windows.GetStdHandle(windows.STD_ERROR_HANDLE); err == nil && isValidConsoleHandle(h) {
 		os.Stderr = os.NewFile(uintptr(h), "stderr")
 		log.SetOutput(os.Stderr)
 	}

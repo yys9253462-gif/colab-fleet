@@ -84,6 +84,9 @@ const props = defineProps<{
   issuingKey?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
   onlineChatModels?: string[];
+  /** 当前生图部署承载显卡总显存（GB），用于判定 FLUX.3 内置 9B 扩写器是否在 <34GB 卡上自动停用 */
+  nodeVramGb?: number | null;
+  nodeGpuType?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -116,7 +119,18 @@ let abortCtrl: AbortController | null = null;
 let ticker: number | null = null;
 let isUnmounted = false;
 
+const MAX_SEED_INT32 = 2147483647;
 const isSdxlTurbo = computed(() => /sdxl[-_]?turbo/i.test(props.model || ""));
+const isFlux3Model = computed(() => /flux[-_]?3[-_]?image/i.test(props.model || ""));
+// FLUX.3 运行时在显存低于 34 GB（如默认推荐卡 L4-24GB）时会摘除内置 9B 扩写器，自动模式需显式回退站内对话模型避免双向跳过。
+const flux3BuiltinEnhancerDisabled = computed(
+  () => isFlux3Model.value && typeof props.nodeVramGb === "number" && props.nodeVramGb > 0 && props.nodeVramGb < 34
+);
+const autoFallbackChatModel = computed(() =>
+  flux3BuiltinEnhancerDisabled.value && (props.onlineChatModels?.length || 0) > 0
+    ? props.onlineChatModels![0]
+    : ""
+);
 const hasOverride = computed(() => Boolean(
   size.value || steps.value !== null || count.value !== null ||
   negativePrompt.value.trim() || guidanceScale.value.trim() || seed.value.trim() || enhancePrompt.value
@@ -157,11 +171,24 @@ watch(
       const gs = Number(p.params.guidance_scale);
       guidanceScale.value = Number.isFinite(gs) && gs >= 0 && gs <= 30 ? String(gs) : "";
       const sd = Number(p.params.seed);
-      seed.value = Number.isFinite(sd) && sd >= 0 ? String(Math.round(sd)) : "";
+      seed.value = Number.isFinite(sd) && sd >= 0 && sd <= MAX_SEED_INT32 ? String(Math.round(sd)) : "";
       enhancePrompt.value = p.params.enhance_prompt === true;
+      enhancerModel.value = typeof p.params.prompt_enhancer_model === "string" ? p.params.prompt_enhancer_model.trim() : "";
+      if (negativePrompt.value || guidanceScale.value || seed.value) {
+        advancedOpen.value = true;
+      }
     }
   },
   { immediate: true }
+);
+
+watch(
+  () => props.model,
+  (next, prev) => {
+    if (prev && next !== prev) {
+      enhancerModel.value = "";
+    }
+  }
 );
 
 watch(
@@ -279,15 +306,19 @@ async function generateImage(): Promise<void> {
     const cleanNeg = negativePrompt.value.trim();
     const gsNum = guidanceScale.value.trim() ? Number(guidanceScale.value.trim()) : NaN;
     const seedNum = seed.value.trim() ? Number(seed.value.trim()) : NaN;
+    const effectiveEnhancerModel =
+      enhancePrompt.value
+        ? enhancerModel.value.trim() || autoFallbackChatModel.value
+        : "";
     const params: Record<string, unknown> = {
       ...(size.value ? { size: size.value } : {}),
       ...(count.value !== null && count.value > 0 ? { n: count.value } : {}),
       ...(steps.value !== null && steps.value > 0 ? { steps: steps.value } : {}),
       ...(cleanNeg ? { negative_prompt: cleanNeg } : {}),
       ...(Number.isFinite(gsNum) && gsNum >= 0 && gsNum <= 30 ? { guidance_scale: gsNum } : {}),
-      ...(Number.isFinite(seedNum) && seedNum >= 0 ? { seed: Math.round(seedNum) } : {}),
+      ...(Number.isFinite(seedNum) && seedNum >= 0 && seedNum <= MAX_SEED_INT32 ? { seed: Math.round(seedNum) } : {}),
       ...(enhancePrompt.value ? { enhance_prompt: true } : {}),
-      ...(enhancePrompt.value && enhancerModel.value.trim() ? { prompt_enhancer_model: enhancerModel.value.trim() } : {})
+      ...(effectiveEnhancerModel ? { prompt_enhancer_model: effectiveEnhancerModel } : {})
     };
 
     const res = await modelFetch(resolveApiUrl("/v1/images/generations"), {
@@ -527,10 +558,27 @@ onBeforeUnmount(() => {
               : "开启后随手输入十几个字也能自动扩写出大片级画面描述。"
           }}
         </p>
+        <p
+          v-if="enhancePrompt && flux3BuiltinEnhancerDisabled"
+          role="status"
+          class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 leading-relaxed text-amber-800 dark:text-amber-200"
+        >
+          {{
+            autoFallbackChatModel || enhancerModel.trim()
+              ? `当前承载节点（${nodeGpuType || `${nodeVramGb} GB 显存`}）低于 34 GB，FLUX.3 内置 9B 扩写器已自动停用；已改用站内在线对话模型「${enhancerModel.trim() || autoFallbackChatModel}」完成扩写。`
+              : `当前承载节点（${nodeGpuType || `${nodeVramGb} GB 显存`}）低于 34 GB，FLUX.3 内置 9B 扩写器已自动停用；站内暂无在线对话模型可代为扩写，本次将按原提示词直出（可先部署轻量对话模型或换用 ≥40 GB 显卡）。`
+          }}
+        </p>
         <label v-if="enhancePrompt && (onlineChatModels?.length || 0) > 0" class="block space-y-1">
           <span class="text-nexus-muted">指定扩写对话模型（可选）</span>
           <select v-model="enhancerModel" class="nexus-select py-1">
-            <option value="">自动选用原厂扩写器或最快的在线对话模型</option>
+            <option value="">
+              {{
+                flux3BuiltinEnhancerDisabled
+                  ? `自动改用站内对话模型（${autoFallbackChatModel}）`
+                  : "自动选用原厂扩写器或最快的在线对话模型"
+              }}
+            </option>
             <option v-for="cm in onlineChatModels" :key="cm" :value="cm">{{ cm }}</option>
           </select>
         </label>

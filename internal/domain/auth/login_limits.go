@@ -22,16 +22,44 @@ func (s *Service) CheckRateLimit(clientKey string) int {
 	return retry
 }
 
+func isLoopbackLimitKey(raw string) bool {
+	clean := strings.TrimSpace(raw)
+	if strings.EqualFold(clean, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(clean)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func loopbackPrivKey(clientKey string) string {
+	return "loopback:" + normalizeLimitKey(clientKey)
+}
+
 func (s *Service) checkRateLimitCtx(ctx context.Context, clientKey string) (int, error) {
 	clientKey = normalizeLimitKey(clientKey)
 	if s.shared() {
-		return s.sharedCheckRateLimit(ctx, clientKey)
+		retry, err := s.sharedCheckRateLimit(ctx, clientKey)
+		if err != nil {
+			return 0, err
+		}
+		if isLoopbackLimitKey(clientKey) {
+			if privRetry := s.checkPrivilegedRateLimit(loopbackPrivKey(clientKey)); privRetry > retry {
+				retry = privRetry
+			}
+		}
+		return retry, nil
 	}
 	s.syncLocalRecoveryState(ctx)
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
-	return s.lockedRetrySecondsLocked(clientKey, now), nil
+	retry := s.lockedRetrySecondsLocked(clientKey, now)
+	if isLoopbackLimitKey(clientKey) {
+		if privRetry := s.privilegedLockedRetrySecondsLocked(loopbackPrivKey(clientKey), now); privRetry > retry {
+			retry = privRetry
+		}
+	}
+	return retry, nil
 }
 
 // RecordLoginFailure 记录一次口令失败尝试（对跟踪表执行硬容量上限淘汰，严防随机源洪泛并保护已锁定条目）。
@@ -65,8 +93,28 @@ func (s *Service) reserveLoginAttempt(clientKey string) int {
 // 返回 (0, nil) 表示已可靠记账；返回 (>0, nil) 表示处于防爆破锁定或全表保护退避；返回 (0, err) 表示数据库存储故障。
 func (s *Service) reserveLoginAttemptCtx(ctx context.Context, clientKey string) (int, error) {
 	clientKey = normalizeLimitKey(clientKey)
+	isLoopback := isLoopbackLimitKey(clientKey)
 	if s.shared() {
-		return s.sharedReserveAttempt(ctx, clientKey)
+		if isLoopback {
+			if privRetry := s.checkPrivilegedRateLimit(loopbackPrivKey(clientKey)); privRetry > 0 {
+				return privRetry, nil
+			}
+		}
+		retry, err := s.sharedReserveAttempt(ctx, clientKey)
+		if err != nil {
+			return 0, err
+		}
+		if retry > 0 && isLoopback {
+			// 本机回环源自身若未在共享主表被锁（仅受 2048 公网全锁保护退避影响），切换至独立预留桶记账。
+			selfRetry, selfErr := s.sharedCheckRateLimit(ctx, clientKey)
+			if selfErr != nil {
+				return 0, selfErr
+			}
+			if selfRetry == 0 {
+				return s.reservePrivilegedAttempt(loopbackPrivKey(clientKey)), nil
+			}
+		}
+		return retry, nil
 	}
 	s.syncLocalRecoveryState(ctx)
 	now := time.Now()
@@ -75,8 +123,150 @@ func (s *Service) reserveLoginAttemptCtx(ctx context.Context, clientKey string) 
 	if retry := s.lockedRetrySecondsLocked(clientKey, now); retry > 0 {
 		return retry, nil
 	}
+	if isLoopback {
+		if privRetry := s.privilegedLockedRetrySecondsLocked(loopbackPrivKey(clientKey), now); privRetry > 0 {
+			return privRetry, nil
+		}
+	}
 	_, backoff := s.recordFailureLocked(clientKey, now)
+	if backoff > 0 && isLoopback {
+		// 主表 2048 槽均被公网已锁定来源占满时，本机回环源走独立预留桶（仍执行 10 次/5 分钟锁定且不淘汰主表锁定行）。
+		_, privBackoff := s.recordPrivilegedFailureLocked(loopbackPrivKey(clientKey), now)
+		return privBackoff, nil
+	}
 	return backoff, nil
+}
+
+func (s *Service) reservePrivilegedAttempt(key string) int {
+	now := time.Now()
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	if retry := s.privilegedLockedRetrySecondsLocked(key, now); retry > 0 {
+		return retry
+	}
+	_, backoff := s.recordPrivilegedFailureLocked(key, now)
+	return backoff
+}
+
+func (s *Service) checkPrivilegedRateLimit(key string) int {
+	now := time.Now()
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	return s.privilegedLockedRetrySecondsLocked(key, now)
+}
+
+func (s *Service) releasePrivilegedReservation(key string) {
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	bucket := s.privFailures[key]
+	if len(bucket) <= 1 {
+		delete(s.privFailures, key)
+		delete(s.privLockedUntil, key)
+		return
+	}
+	bucket = bucket[:len(bucket)-1]
+	s.privFailures[key] = bucket
+	if len(bucket) < loginMaxFailures {
+		delete(s.privLockedUntil, key)
+	}
+}
+
+func (s *Service) clearPrivilegedFailures(key string) {
+	s.limitMu.Lock()
+	delete(s.privFailures, key)
+	delete(s.privLockedUntil, key)
+	s.limitMu.Unlock()
+}
+
+func (s *Service) privilegedLockedRetrySecondsLocked(key string, now time.Time) int {
+	if until, ok := s.privLockedUntil[key]; ok {
+		if until.After(now) {
+			return ceilSeconds(until.Sub(now))
+		}
+		delete(s.privLockedUntil, key)
+		pruned := pruneFailureSlice(s.privFailures[key], now)
+		if len(pruned) == 0 || len(pruned) >= loginMaxFailures {
+			delete(s.privFailures, key)
+			return 0
+		}
+		s.privFailures[key] = pruned
+		return 0
+	}
+	bucket := pruneFailureSlice(s.privFailures[key], now)
+	if len(bucket) == 0 {
+		delete(s.privFailures, key)
+		return 0
+	}
+	s.privFailures[key] = bucket
+	if len(bucket) >= loginMaxFailures {
+		until := bucket[len(bucket)-1].Add(loginWindowDuration)
+		if until.After(now) {
+			s.privLockedUntil[key] = until
+			return ceilSeconds(until.Sub(now))
+		}
+		delete(s.privFailures, key)
+	}
+	return 0
+}
+
+func (s *Service) recordPrivilegedFailureLocked(key string, now time.Time) (int, int) {
+	if s.privFailures == nil {
+		s.privFailures = make(map[string][]time.Time)
+	}
+	if s.privLockedUntil == nil {
+		s.privLockedUntil = make(map[string]time.Time)
+	}
+	if _, exists := s.privFailures[key]; !exists && len(s.privFailures) >= privilegedMaxTrackedKeys {
+		for k, v := range s.privFailures {
+			if until, ok := s.privLockedUntil[k]; ok {
+				if until.After(now) {
+					continue
+				}
+				delete(s.privLockedUntil, k)
+			}
+			pruned := pruneFailureSlice(v, now)
+			if len(pruned) == 0 {
+				delete(s.privFailures, k)
+			} else {
+				s.privFailures[k] = pruned
+			}
+		}
+		for len(s.privFailures) >= privilegedMaxTrackedKeys {
+			evictKey := ""
+			evictAttempts := 0
+			var oldest time.Time
+			for k, v := range s.privFailures {
+				if u, ok := s.privLockedUntil[k]; ok && u.After(now) {
+					continue
+				}
+				if len(v) >= loginMaxFailures {
+					continue
+				}
+				if len(v) == 0 {
+					evictKey = k
+					break
+				}
+				attempts := len(v)
+				lastSeen := v[len(v)-1]
+				if evictKey == "" || attempts < evictAttempts || (attempts == evictAttempts && lastSeen.Before(oldest)) {
+					evictKey = k
+					evictAttempts = attempts
+					oldest = lastSeen
+				}
+			}
+			if evictKey == "" {
+				return 0, 3
+			}
+			delete(s.privFailures, evictKey)
+			delete(s.privLockedUntil, evictKey)
+		}
+	}
+	bucket := append(pruneFailureSlice(s.privFailures[key], now), now)
+	s.privFailures[key] = bucket
+	if len(bucket) >= loginMaxFailures {
+		s.privLockedUntil[key] = now.Add(loginWindowDuration)
+	}
+	return len(bucket), 0
 }
 
 func (s *Service) lockedRetrySecondsLocked(clientKey string, now time.Time) int {
@@ -223,6 +413,9 @@ func (s *Service) releaseLoginReservation(clientKey string) {
 
 func (s *Service) releaseLoginReservationCtx(ctx context.Context, clientKey string) {
 	clientKey = normalizeLimitKey(clientKey)
+	if isLoopbackLimitKey(clientKey) {
+		s.releasePrivilegedReservation(loopbackPrivKey(clientKey))
+	}
 	if s.shared() {
 		s.releaseSharedLimit(ctx, clientKey)
 		return
@@ -267,6 +460,9 @@ func (s *Service) ClearLoginFailures(clientKey string) {
 // ClearLoginFailuresCtx 在指定上下文中清空来源失败计数。
 func (s *Service) ClearLoginFailuresCtx(ctx context.Context, clientKey string) {
 	clientKey = normalizeLimitKey(clientKey)
+	if isLoopbackLimitKey(clientKey) {
+		s.clearPrivilegedFailures(loopbackPrivKey(clientKey))
+	}
 	if s.shared() {
 		if err := s.clearSharedLoginFailures(ctx, clientKey); err != nil {
 			log.Printf("[星穹二代] 清除共享防爆破失败计数出错（来源=%s）：%v", MaskClientSource(clientKey), err)
@@ -321,6 +517,8 @@ func (s *Service) syncLocalRecoveryState(ctx context.Context) {
 		s.lastAdminRev = rev
 		clear(s.failures)
 		clear(s.lockedUntil)
+		clear(s.privFailures)
+		clear(s.privLockedUntil)
 		changed = true
 	}
 	s.limitMu.Unlock()
@@ -405,10 +603,32 @@ func (s *Service) ClearAllLockouts() int {
 
 // ClearAllLockoutsContext 清空全部活跃防爆破计数并返回清理条数，数据库故障时显式返回错误。
 func (s *Service) ClearAllLockoutsContext(ctx context.Context) (int, error) {
-	if s.shared() {
-		return s.sharedClearAllLockouts(ctx)
-	}
 	now := time.Now()
+	clearPriv := func() int {
+		s.limitMu.Lock()
+		defer s.limitMu.Unlock()
+		cnt := 0
+		for k, v := range s.privFailures {
+			activeLock := false
+			if u, ok := s.privLockedUntil[k]; ok && u.After(now) {
+				activeLock = true
+			}
+			if activeLock || len(pruneFailureSlice(v, now)) > 0 {
+				cnt++
+			}
+			delete(s.privFailures, k)
+			delete(s.privLockedUntil, k)
+		}
+		clear(s.privLockedUntil)
+		return cnt
+	}
+	if s.shared() {
+		n, err := s.sharedClearAllLockouts(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return n + clearPriv(), nil
+	}
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
 	count := 0
@@ -424,6 +644,18 @@ func (s *Service) ClearAllLockoutsContext(ctx context.Context) (int, error) {
 		delete(s.lockedUntil, k)
 	}
 	clear(s.lockedUntil)
+	for k, v := range s.privFailures {
+		activeLock := false
+		if u, ok := s.privLockedUntil[k]; ok && u.After(now) {
+			activeLock = true
+		}
+		if activeLock || len(pruneFailureSlice(v, now)) > 0 {
+			count++
+		}
+		delete(s.privFailures, k)
+		delete(s.privLockedUntil, k)
+	}
+	clear(s.privLockedUntil)
 	return count, nil
 }
 

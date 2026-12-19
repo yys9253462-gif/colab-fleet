@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func waitLoginFixtureFile(dir, name string, limit time.Duration) bool {
 // 由测试程序以 whoami 夹具模式调用，所有路径都在独立的测试 profile 中。
 func runInheritedLoginFixture(dir, mode string) int {
 	if os.Getenv(loginPipeChildEnv) == "1" {
-		if err := os.WriteFile(filepath.Join(dir, "pipe-child-ready"), nil, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "pipe-child-ready"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
 			return 2
 		}
 		waitLoginFixtureFile(dir, "release-pipe-child", 12*time.Second)
@@ -99,7 +100,25 @@ func TestCLILoginReceiptWithInheritedOutput(t *testing.T) {
 			}
 			t.Cleanup(func() {
 				release()
-				if _, err := os.Stat(filepath.Join(p.home, "pipe-child-ready")); err == nil && !waitLoginFixtureFile(p.home, "pipe-child-finished", 4*time.Second) {
+				raw, err := os.ReadFile(filepath.Join(p.home, "pipe-child-ready"))
+				if err != nil {
+					return
+				}
+				// Windows Job Object 与 Linux Setpgid 会在父进程结束时主动回收孙进程树；
+				// 若孙进程已被进程树回收终止则无需再等待其主动落盘 pipe-child-finished。
+				if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+					end := time.Now().Add(time.Second)
+					for time.Now().Before(end) {
+						if !isTestPIDAlive(pid) {
+							return
+						}
+						if _, fErr := os.Stat(filepath.Join(p.home, "pipe-child-finished")); fErr == nil {
+							return
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+				}
+				if !waitLoginFixtureFile(p.home, "pipe-child-finished", 4*time.Second) {
 					t.Error("合成助手未确认关闭继承的输出并退出")
 				}
 			})

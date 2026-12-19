@@ -403,7 +403,7 @@ onBeforeUnmount(stopElapsedTimer);
         >
           {{ line }}
         </div>
-        <div v-if="logLines.length === 0" class="text-slate-500">
+        <div v-if="logLines.length === 0" class="text-slate-400">
           正在拉取远端容器初始化日志，请稍候...
         </div>
       </div>

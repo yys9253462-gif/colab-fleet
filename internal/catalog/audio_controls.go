@@ -14,6 +14,8 @@ type AudioControls struct {
 	Speed, Steps, Seed bool
 	// Clone 是否支持用「我的音色」里的参考录音克隆声音。
 	Clone bool
+	// Instructions 是否支持通过独立 instructions 控制字段传入方言、情绪或音色描述指令。
+	Instructions bool
 	// TrainFamily 可加载哪一类训练音色（voxcpm2 / omnivoice / qwen3tts），空表示不支持。
 	TrainFamily string
 	voice       string
@@ -34,9 +36,34 @@ func (c AudioControls) SupportsCustomVoice() bool {
 	return c.Clone || strings.TrimSpace(c.TrainFamily) != ""
 }
 
+// SupportsInstructions 返回当前内置音频模型是否开放独立 instructions（方言/风格/音色描述）控制字段。
+func (c AudioControls) SupportsInstructions() bool {
+	return c.Instructions
+}
+
+// ValidateInstructions 校验独立 instructions（方言/风格/音色描述）控制参数。
+func (c AudioControls) ValidateInstructions(instructions string) error {
+	trimmed := strings.TrimSpace(instructions)
+	if trimmed == "" {
+		return nil
+	}
+	if !c.Instructions {
+		return errors.New("该模型不支持通过 instructions 传入方言或音色指令，请省略 instructions")
+	}
+	for _, r := range trimmed {
+		if r == 0x7F || (r < 0x20 && r != '\n' && r != '\r' && r != '\t') {
+			return errors.New("instructions 包含非法控制字符")
+		}
+	}
+	if len([]rune(trimmed)) > 512 {
+		return errors.New("instructions 音色或方言指令最长允许 512 字符")
+	}
+	return nil
+}
+
 // IsKnown 返回当前控制对象是否对应已知内置语音/音乐合成模型家族。
 func (c AudioControls) IsKnown() bool {
-	return c.Speed || c.Steps || c.Seed || c.Clone || strings.TrimSpace(c.TrainFamily) != "" || strings.TrimSpace(c.voice) != ""
+	return c.Speed || c.Steps || c.Seed || c.Clone || c.Instructions || strings.TrimSpace(c.TrainFamily) != "" || strings.TrimSpace(c.voice) != ""
 }
 
 // ValidateCustomVoice 校验指定的自定义或训练音色是否与当前模型兼容，不兼容时返回明确中文说明。
@@ -141,11 +168,11 @@ func BuiltinAudioControls(model string) AudioControls {
 	case "qwen/qwen3-tts-12hz-1.7b-base", "qwen3-tts-12hz-1.7b-base":
 		return AudioControls{Clone: true}
 	case "funaudiollm/fun-cosyvoice3-0.5b-2512", "fun-cosyvoice3-0.5b-2512":
-		return AudioControls{Clone: true, voice: "description"}
+		return AudioControls{Clone: true, Instructions: true, voice: "description"}
 	case "indexteam/indextts-2.5", "indextts-2.5":
 		return AudioControls{Speed: true, Clone: true}
 	case "openmoss-team/moss-tts-v1.5", "moss-tts-v1.5":
-		return AudioControls{Clone: true, voice: "description"}
+		return AudioControls{Clone: true, Instructions: true, voice: "description"}
 	case "ace-step/ace-step1.5", "ace-step1.5":
 		return AudioControls{Steps: true, Seed: true, voice: "description"}
 	case "m-a-p/yue2-3b", "yue2-3b":

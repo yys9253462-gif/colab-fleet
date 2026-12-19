@@ -23,6 +23,11 @@ const (
 )
 
 var (
+	cliLoginCloseGraceTimeout = 3 * time.Second
+	cliLoginCloseKillTimeout  = 2 * time.Second
+)
+
+var (
 	// ErrCLILoginSessionClosed 表示托管的官方命令行授权进程已结束或已失效。
 	ErrCLILoginSessionClosed = errors.New("官方命令行授权会话已失效或已超时，请重新生成授权链接")
 	// ErrCLILoginInvalidCode 表示用户提交的授权码格式不合法或被谷歌拒绝。
@@ -186,6 +191,8 @@ func ExtractCLIAuthCode(rawInput string) (string, error) {
 // CLILoginSession 托管一个正在等待网页端输入一次性授权码的官方命令行子进程。
 type CLILoginSession struct {
 	cmd               *exec.Cmd
+	killTree          func() error
+	closeCmd          func()
 	cancel            context.CancelFunc
 	stdin             io.WriteCloser
 	unlock            func()
@@ -219,14 +226,24 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 
 	sessionCtx, cancel := context.WithTimeout(context.Background(), sessionTTL)
 	cmd := p.command(sessionCtx, "whoami")
+	if cmd.Err != nil {
+		cmdErr := cmd.Err
+		cmd.closeBridge()
+		cancel()
+		unlock()
+		return nil, cmdErr
+	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
+		cmd.closeBridge()
 		cancel()
 		unlock()
 		return nil, fmt.Errorf("建立官方命令行输入管道失败: %w", err)
 	}
 	session := &CLILoginSession{
 		cmd:       cmd.Cmd,
+		killTree:  cmd.killTree,
+		closeCmd:  cmd.closeBridge,
 		cancel:    cancel,
 		stdin:     stdinPipe,
 		unlock:    unlock,
@@ -249,6 +266,7 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 	cmd.Stdout, cmd.Stderr = &session.stdout, &session.stderr
 	if err := cmd.Start(); err != nil {
 		_ = stdinPipe.Close()
+		cmd.closeBridge()
 		cancel()
 		unlock()
 		return nil, fmt.Errorf("启动官方命令行登录进程失败: %w", err)
@@ -315,10 +333,16 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 func mapCLILoginStartError(diag string) error {
 	lower := strings.ToLower(diag)
 	switch {
-	case strings.Contains(lower, "http://") || strings.Contains(lower, "https://"):
-		return errors.New("官方命令行返回的授权链接未通过谷歌官方域名校验，已安全拦截")
-	case strings.Contains(lower, "timeout"), strings.Contains(lower, "connection"), strings.Contains(lower, "network"):
+	case strings.Contains(lower, "timeout"),
+		strings.Contains(lower, "timed out"),
+		strings.Contains(lower, "connection"),
+		strings.Contains(lower, "network"),
+		strings.Contains(lower, "proxyerror"),
+		strings.Contains(lower, "tunnel connection failed"):
 		return errors.New("服务器连接谷歌生成授权链接失败，请检查服务器网络后重试")
+	case (strings.Contains(lower, "http://") || strings.Contains(lower, "https://")) &&
+		!strings.Contains(lower, "traceback (most recent call last)"):
+		return errors.New("官方命令行返回的授权链接未通过谷歌官方域名校验，已安全拦截")
 	default:
 		return errors.New("官方命令行未能生成谷歌授权链接，请检查服务器上的官方工具配置后重试")
 	}
@@ -440,11 +464,14 @@ func mapCLILoginCodeError(diag string) error {
 		return ErrCLILoginInvalidCode
 	case strings.Contains(lower, "timeout"),
 		strings.Contains(lower, "timed out"),
-		strings.Contains(lower, "connection"),
-		strings.Contains(lower, "network"),
-		strings.Contains(lower, "ssl"),
-		strings.Contains(lower, "tls"),
-		strings.Contains(lower, "proxy"):
+		strings.Contains(lower, "connectionerror"),
+		strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "connection reset"),
+		strings.Contains(lower, "network is unreachable"),
+		strings.Contains(lower, "name or service not known"),
+		strings.Contains(lower, "sslerror"),
+		strings.Contains(lower, "tlsv1"),
+		strings.Contains(lower, "cannot connect to proxy"):
 		return ErrCLILoginNetwork
 	case strings.Contains(lower, "invalid_request"),
 		strings.Contains(lower, "unauthorized"),
@@ -458,7 +485,7 @@ func mapCLILoginCodeError(diag string) error {
 }
 
 // Close 幂等终止托管的官方命令行子进程并释放环境操作锁；
-// 并发进入的调用方均阻塞等待首次 Close 完成子进程回收与操作锁释放后再返回。
+// 并发进入的调用方均阻塞等待首次 Close 完成回收；若强杀超时仍未退出，严禁提前释放操作锁，交由后台等子进程真正退出后再放锁。
 func (s *CLILoginSession) Close() error {
 	if s == nil {
 		return nil
@@ -477,6 +504,9 @@ func (s *CLILoginSession) Close() error {
 	stdin := s.stdin
 	s.stdin = nil
 	cancel := s.cancel
+	killTree := s.killTree
+	closeCmd := s.closeCmd
+	s.closeCmd = nil
 	unlock := s.unlock
 	s.unlock = nil
 	s.mu.Unlock()
@@ -489,21 +519,49 @@ func (s *CLILoginSession) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	exited := true
 	if s.waitDone != nil {
+		exited = false
+		grace := cliLoginCloseGraceTimeout
+		if grace <= 0 {
+			grace = 3 * time.Second
+		}
+		killWait := cliLoginCloseKillTimeout
+		if killWait <= 0 {
+			killWait = 2 * time.Second
+		}
 		select {
 		case <-s.waitDone:
-		case <-time.After(3 * time.Second):
-			if s.cmd != nil && s.cmd.Process != nil {
+			exited = true
+		case <-time.After(grace):
+			if killTree != nil {
+				_ = killTree()
+			} else if s.cmd != nil && s.cmd.Process != nil {
 				_ = s.cmd.Process.Kill()
 			}
 			select {
 			case <-s.waitDone:
-			case <-time.After(2 * time.Second):
+				exited = true
+			case <-time.After(killWait):
 			}
 		}
 	}
-	if unlock != nil {
-		unlock()
+	releaseAll := func() {
+		if closeCmd != nil {
+			closeCmd()
+		}
+		if unlock != nil {
+			unlock()
+		}
 	}
+	if exited {
+		releaseAll()
+		return nil
+	}
+	// 子进程尚未真正退出：保持环境操作锁直至 waitDone 关闭再释放，杜绝并发进入写坏同一账号目录。
+	go func() {
+		<-s.waitDone
+		releaseAll()
+	}()
 	return nil
 }

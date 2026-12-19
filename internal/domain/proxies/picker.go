@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -133,7 +135,11 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 		return nil, ErrNoAvailableNode
 	}
 
-	var lastErr error
+	const singleCandidateInitTimeout = 5 * time.Second
+	var (
+		lastErr error
+		lastCfg proxycore.NodeConfig
+	)
 	for _, c := range cands {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -141,14 +147,18 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 		var nodeCfg proxycore.NodeConfig
 		if decErr := s.vault.DecryptJSON(c.cfgEnc, &nodeCfg); decErr != nil {
 			lastErr = errors.New("节点配置解密失败")
+			lastCfg = proxycore.NodeConfig{}
 			continue
 		}
-		dialer, dErr := proxycore.NewDialer(ctx, nodeCfg, s.cfg.dialerOpts...)
+		initCtx, cancelInit := context.WithTimeout(ctx, singleCandidateInitTimeout)
+		dialer, dErr := proxycore.NewDialer(initCtx, nodeCfg, s.cfg.dialerOpts...)
+		cancelInit()
 		if dErr != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			lastErr = dErr
+			lastCfg = nodeCfg
 			continue
 		}
 		var latPtr *int
@@ -162,7 +172,7 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 			NodeID:      c.id,
 			NodeName:    c.name,
 			Protocol:    c.protocol,
-			RegionCode:  c.regionCode,
+			RegionCode:  strings.ToUpper(strings.TrimSpace(c.regionCode)),
 			RegionLabel: c.regionLabel,
 			RegionFlag:  c.regionFlag,
 			LatencyMs:   latPtr,
@@ -175,13 +185,14 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 			return nil, err
 		}
 		lastErr = err
+		lastCfg = nodeCfg
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	if lastErr != nil {
-		return nil, fmt.Errorf("%w：%s", ErrNoAvailableNode, proxycore.SanitizeError(lastErr.Error(), 180))
+		return nil, fmt.Errorf("%w：%s", ErrNoAvailableNode, proxycore.ScrubSecrets(lastErr.Error(), lastCfg))
 	}
 	return nil, ErrNoAvailableNode
 }
@@ -268,7 +279,7 @@ func (s *Service) probeSingleNode(ctx context.Context, target probeTarget, timeo
 	}
 	defer func() { _ = dialer.Close() }()
 
-	latMs, statusCode, probeErr := dialer.ProbeHTTP(probeCtx, s.cfg.testTargetURL, timeout)
+	latMs, statusCode, location, probeErr := dialer.ProbeHTTPWithLocation(probeCtx, s.cfg.testTargetURL, timeout)
 	if probeErr != nil {
 		if ctx.Err() != nil {
 			msg := "测活任务已取消"
@@ -284,7 +295,15 @@ func (s *Service) probeSingleNode(ctx context.Context, target probeTarget, timeo
 	}
 	res.item.LatencyMs = &latMs
 	switch statusCode {
-	case 200, 204, 301, 302, 304:
+	case 200, 204, 304:
+		res.item.OK = true
+		return res
+	case 301, 302, 307, 308:
+		if reason := validateProbeRedirect(s.cfg.testTargetURL, location, statusCode); reason != "" {
+			res.item.Error = &reason
+			res.sanitizedErrMsg = reason
+			return res
+		}
 		res.item.OK = true
 		return res
 	case 403:
@@ -298,6 +317,45 @@ func (s *Service) probeSingleNode(ctx context.Context, target probeTarget, timeo
 		res.sanitizedErrMsg = msg
 		return res
 	}
+}
+
+// validateProbeRedirect 审查测活 301/302/307/308 重定向目标：
+// 拦截谷歌 /sorry 人机风控页与将谷歌目标劫持至非谷歌站点的中间人跳转，放行正常同源或受信任谷歌子域重定向。
+func validateProbeRedirect(targetURL, location string, statusCode int) string {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return ""
+	}
+	baseURL, baseErr := url.Parse(strings.TrimSpace(targetURL))
+	locURL, locErr := url.Parse(loc)
+	if locErr != nil {
+		return fmt.Sprintf("探测重定向地址格式异常（HTTP %d）", statusCode)
+	}
+	resolved := locURL
+	if baseErr == nil && baseURL != nil {
+		resolved = baseURL.ResolveReference(locURL)
+	}
+	lowerPath := strings.ToLower(resolved.Path)
+	if strings.HasPrefix(lowerPath, "/sorry") || strings.Contains(lowerPath, "/sorry/") {
+		return fmt.Sprintf("目标出口触发谷歌人机风控拦截（HTTP %d 跳转 /sorry）", statusCode)
+	}
+	if baseErr == nil && baseURL != nil && isGoogleProbeHost(baseURL.Hostname()) {
+		destHost := resolved.Hostname()
+		if destHost != "" && !isGoogleProbeHost(destHost) {
+			return fmt.Sprintf("探测请求被重定向至非谷歌目标站点（HTTP %d 疑似劫持或登录拦截）", statusCode)
+		}
+	}
+	return ""
+}
+
+func isGoogleProbeHost(host string) bool {
+	clean := strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	for _, suf := range []string{"google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "colab.dev", "google.dev"} {
+		if clean == suf || strings.HasSuffix(clean, "."+suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) loadProbeTargets(ctx context.Context, nodeIDs, regionCodes []string) ([]probeTarget, error) {
@@ -521,10 +579,38 @@ func nodeEndpointKey(proto, server string, port int) string {
 	return fmt.Sprintf("%s|%s|%d", strings.ToLower(strings.TrimSpace(proto)), strings.ToLower(strings.TrimSpace(server)), port)
 }
 
+// nodeConfigFingerprint 对节点规范化配置生成确定性哈希，用于粘贴订阅去重区分"同地址同名换凭据"。
+func nodeConfigFingerprint(cfg proxycore.NodeConfig) string {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return ""
+	}
+	var norm map[string]any
+	if json.Unmarshal(raw, &norm) == nil {
+		if canonical, mErr := json.Marshal(norm); mErr == nil {
+			raw = canonical
+		}
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// nodeDedupKey 使用 JSON 数组编码拼接节点身份与配置哈希，彻底消除 '|' 或 '\n' 分隔符碰撞。
+func nodeDedupKey(proto, server string, port int, name, cfgHash string) string {
+	b, _ := json.Marshal([]any{
+		strings.ToLower(strings.TrimSpace(proto)),
+		strings.ToLower(strings.TrimSpace(server)),
+		port,
+		strings.TrimSpace(name),
+		cfgHash,
+	})
+	return string(b)
+}
+
 func computeNormalizedNodesFingerprint(nodes []proxycore.NormalizedNode) string {
 	keys := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		keys = append(keys, nodeIdentityKey(n.Protocol, n.Server, n.Port, n.Name))
+		keys = append(keys, nodeDedupKey(n.Protocol, n.Server, n.Port, n.Name, nodeConfigFingerprint(n.Config)))
 	}
 	return computeNodeKeysFingerprint(keys)
 }
@@ -535,7 +621,8 @@ func computeNodeKeysFingerprint(keys []string) string {
 	}
 	cp := append([]string(nil), keys...)
 	sort.Strings(cp)
-	sum := sha256.Sum256([]byte(strings.Join(cp, "\n")))
+	encoded, _ := json.Marshal(cp)
+	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }
 

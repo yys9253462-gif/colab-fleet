@@ -8,6 +8,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
@@ -18,8 +20,8 @@ import (
 )
 
 const (
-	defaultStartingWatcherInterval = 15 * time.Second
-	startingWatcherBatchLimit      = 20
+	defaultStartingWatcherInterval    = 15 * time.Second
+	startingWatcherMaxNodeConcurrency = 4
 )
 
 // StartStartingWatcher 启动轻量后台定时巡检协程，默认每 15 秒扫描处于 starting/loading/downloading 的部署，
@@ -47,20 +49,21 @@ func (s *Service) RunStartingWatcher(ctx context.Context, interval ...time.Durat
 }
 
 // startingDeploymentsQuerySQL 不带 ORDER BY / LIMIT，确保 SQLite 与 PostgreSQL 精准命中
-// idx_recipe_deployments_mode_status(mode, status) 定位少量启动中部署，避免 0044 复合索引
-// (mode, created_at DESC, id DESC) 在常态无启动中部署时回表全扫全部历史记录；
-// 扫描结果在 Go 内存按 created_at DESC, id DESC 排序并截断前 20 条，并通过只读连接池执行避免抢占 SQLite 单写连接。
+// idx_recipe_deployments_mode_status(mode, status) 定位全部启动态部署（含 deploying），
+// 在 Go 内存按最久未探测优先排序并按节点分桶有界并发探活，彻底消除超 20 条永久饿死与单慢节点拖垮全局的问题。
 const startingDeploymentsQuerySQL = `
-SELECT id, created_at FROM recipe_deployments
-WHERE mode = ? AND status IN ('starting', 'loading', 'downloading')`
+SELECT id, node_id, created_at FROM recipe_deployments
+WHERE mode = ? AND status IN ('deploying', 'starting', 'loading', 'downloading')`
 
 type startingDeploymentCandidate struct {
-	id        string
-	createdAt string
+	id         string
+	nodeID     string
+	createdAt  string
+	lastProbed time.Time
 }
 
-// ProbeStartingDeploymentsOnce 单轮巡检当前模式下处于启动中/下载中/加载中的部署，返回实际探测数量。
-// 通过分布式互斥锁防止多 worker 副本并发重复探针轰炸远端节点；扫描查询走只读连接池 s.store.Reader()，先完整读出候选切片并关闭 rows。
+// ProbeStartingDeploymentsOnce 单轮巡检当前模式下处于部署中/启动中/下载中/加载中的全部部署，返回实际探测数量。
+// 巡检开头先收编控制面崩溃遗留的预登记意图，随后按节点分桶有界并发探活，同一节点串行避免 SSH 通道拥堵。
 func (s *Service) ProbeStartingDeploymentsOnce(ctx context.Context) int {
 	if s.store == nil || s.store.Reader() == nil || s.executor == nil {
 		return 0
@@ -70,7 +73,6 @@ func (s *Service) ProbeStartingDeploymentsOnce(ctx context.Context) int {
 		return 0
 	}
 	if s.nodeLocks != nil {
-		// 单轮最多探测 20 个部署，耗时可远超 30 秒租期，持有期间自动续租（最长 15 分钟）。
 		release, acquired, lockErr := bus.TryLockRenewing(ctx, s.nodeLocks, "recipes:starting_watcher", 30*time.Second, 15*time.Minute)
 		if lockErr != nil || !acquired {
 			return 0
@@ -78,52 +80,108 @@ func (s *Service) ProbeStartingDeploymentsOnce(ctx context.Context) int {
 		defer release()
 	}
 
+	// 优先收编可能因控制面重启遗留的预登记部署意图。
+	s.RecoverDeployingIntents(ctx)
+
 	rows, err := s.store.Reader().QueryContext(ctx, startingDeploymentsQuerySQL, mode)
 	if err != nil {
 		return 0
 	}
 	var candidates []startingDeploymentCandidate
 	for rows.Next() {
-		var id, createdAt string
-		if scanErr := rows.Scan(&id, &createdAt); scanErr == nil && strings.TrimSpace(id) != "" {
+		var id, nodeID, createdAt string
+		if scanErr := rows.Scan(&id, &nodeID, &createdAt); scanErr == nil && strings.TrimSpace(id) != "" {
 			candidates = append(candidates, startingDeploymentCandidate{
 				id:        strings.TrimSpace(id),
+				nodeID:    strings.TrimSpace(nodeID),
 				createdAt: createdAt,
 			})
 		}
 	}
 	_ = rows.Close()
+	if len(candidates) == 0 {
+		return 0
+	}
 
-	// 在 Go 内存严格按 created_at DESC, id DESC 排序并截断前 20 条，与原 SQL 排序语义完全一致。
+	s.probeMu.Lock()
+	for i := range candidates {
+		if s.watcherLastProbed != nil {
+			candidates[i].lastProbed = s.watcherLastProbed[candidates[i].id]
+		}
+	}
+	s.probeMu.Unlock()
+
+	// 按最久未探测优先（零值最先），同序时按 created_at DESC, id DESC 排序，消除永久饿死。
 	slices.SortFunc(candidates, func(a, b startingDeploymentCandidate) int {
+		if !a.lastProbed.Equal(b.lastProbed) {
+			if a.lastProbed.Before(b.lastProbed) {
+				return -1
+			}
+			return 1
+		}
 		if a.createdAt != b.createdAt {
 			if a.createdAt > b.createdAt {
 				return -1
 			}
 			return 1
 		}
-		if a.id > b.id {
-			return -1
-		}
-		if a.id < b.id {
-			return 1
-		}
-		return 0
+		return strings.Compare(b.id, a.id)
 	})
-	if len(candidates) > startingWatcherBatchLimit {
-		candidates = candidates[:startingWatcherBatchLimit]
+
+	// 按 node_id 分桶，保持桶内按公平优先级串行，跨节点有界并发探活。
+	buckets := make(map[string][]startingDeploymentCandidate)
+	nodeOrder := make([]string, 0)
+	for _, cand := range candidates {
+		if _, exists := buckets[cand.nodeID]; !exists {
+			nodeOrder = append(nodeOrder, cand.nodeID)
+		}
+		buckets[cand.nodeID] = append(buckets[cand.nodeID], cand)
 	}
 
-	probed := 0
-	for _, cand := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		if _, pErr := s.GetDeploymentLiveStatus(ctx, cand.id); pErr == nil {
-			probed++
-		}
+	workers := startingWatcherMaxNodeConcurrency
+	if len(nodeOrder) < workers {
+		workers = len(nodeOrder)
 	}
-	return probed
+	if workers < 1 {
+		workers = 1
+	}
+
+	jobs := make(chan []startingDeploymentCandidate, len(nodeOrder))
+	for _, nid := range nodeOrder {
+		jobs <- buckets[nid]
+	}
+	close(jobs)
+
+	var probed atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for list := range jobs {
+				for _, cand := range list {
+					if ctx.Err() != nil {
+						return
+					}
+					if res, pErr := s.GetDeploymentLiveStatus(ctx, cand.id); pErr == nil {
+						probed.Add(1)
+						s.probeMu.Lock()
+						if s.watcherLastProbed == nil {
+							s.watcherLastProbed = make(map[string]time.Time)
+						}
+						if res.Ready || res.Stage == "failed" || res.Stage == "stopped" {
+							delete(s.watcherLastProbed, cand.id)
+						} else {
+							s.watcherLastProbed[cand.id] = s.nowUTC()
+						}
+						s.probeMu.Unlock()
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return int(probed.Load())
 }
 
 // resolveHFEnvFromOS 读取控制面宿主机环境变量中的 HuggingFace 镜像站与访问令牌（用于私有/门控权重拉取）。
@@ -206,6 +264,9 @@ func expectedLogFileForDeployment(dep RecipeDeploymentOut, port int) string {
 		string(catalog.EngineTTSServer), string(catalog.EngineAudioServer):
 		return fmt.Sprintf("nexus_mm_%d.log", port)
 	default:
+		if dep.TuningProtocol == string(catalog.ProtocolAudioTranscriptions) {
+			return fmt.Sprintf("nexus_custom_%d.log", port)
+		}
 		if dep.TuningProtocol != "" && dep.TuningProtocol != string(catalog.ProtocolChat) {
 			return fmt.Sprintf("nexus_mm_%d.log", port)
 		}

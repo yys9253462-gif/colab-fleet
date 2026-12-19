@@ -37,6 +37,8 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 			SiteTitle:                       settingsView.SiteTitle,
 			PrivacyMaskDefault:              &privacyMask,
 			DefaultProxyMasked:              settingsView.DefaultProxyMasked,
+			HasHFToken:                      settingsView.HasHFToken,
+			HFTokenMasked:                   settingsView.HFTokenMasked,
 			BillingReconcileIntervalSeconds: settingsView.BillingReconcileIntervalSeconds,
 			KeepAliveDefaultIntervalSeconds: settingsView.KeepAliveDefaultIntervalSeconds,
 			Webhooks:                        settingsView.Webhooks,
@@ -196,6 +198,9 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		if err := rows.Scan(&item.ID, &item.Alias, &email, &item.Tier, &item.Role, &item.Status, &item.ProxyMasked, &hasCredentials); err != nil {
 			return "", err
 		}
+		if strings.TrimSpace(item.ProxyMasked) != "" {
+			item.ProxyMasked = MaskProxyURL(item.ProxyMasked)
+		}
 		item.EmailMasked = MaskEmail(email)
 		item.HasCredentials = hasCredentials == 1
 		return "", nil
@@ -242,6 +247,9 @@ func readBackupItems[T any](ctx context.Context, reader *sql.Tx, warnings *[]str
 func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot, actor string) (BackupRestoreResult, error) {
 	if !snap.Redacted {
 		return BackupRestoreResult{}, ErrUnredactedBackup
+	}
+	if rawCheck, marshalErr := json.Marshal(snap); marshalErr != nil || len(rawCheck) > maxBackupRestoreBodyBytes {
+		return BackupRestoreResult{}, fmt.Errorf("%w: 快照体积超过 16 MiB 安全上限", ErrInvalidLedgerInput)
 	}
 
 	// 阶段一：全量静态预校验（零写库，任何异常立即返回 400 杜绝半落库撕裂）。
@@ -555,10 +563,7 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 					cat = "custom"
 				}
 				wfVal := normalizeBackupWorkflow(r.Workflow)
-				epVal := r.ExtractedParams
-				if epVal == nil {
-					epVal = []any{}
-				}
+				epVal := normalizeBackupExtractedParams(r.ExtractedParams)
 				wfRaw, wfErr := json.Marshal(wfVal)
 				if wfErr != nil {
 					return fmt.Errorf("%w: 自定义配方工作流配置序列化失败", ErrInvalidLedgerInput)
@@ -703,6 +708,9 @@ func buildBackupRestoreWarnings(snap RedactedBackupSnapshot) []string {
 	}
 	if snap.Settings != nil && strings.TrimSpace(snap.Settings.DefaultProxyMasked) != "" {
 		warnings = append(warnings, "原快照记录过全局默认出口代理（已脱敏为掩码），请在「系统设置」重新填写完整代理地址。")
+	}
+	if snap.Settings != nil && (snap.Settings.HasHFToken || strings.TrimSpace(snap.Settings.HFTokenMasked) != "") {
+		warnings = append(warnings, "原快照记录过 HuggingFace 门禁模型访问令牌（已脱敏，未包含明文与密文），跨机恢复后请在「系统设置」重新填写。")
 	}
 	if len(snap.AccountsSummary) > 0 {
 		warnings = append(warnings, fmt.Sprintf("原快照含 %d 个算力账号只读摘要（不含 OAuth/CLI 凭据），请在「账号」重新授权绑定或使用 migrate-v1 迁移。", len(snap.AccountsSummary)))

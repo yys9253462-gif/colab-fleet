@@ -43,7 +43,8 @@ const (
 	asyncQuotaTOSCooldown         = 6 * time.Hour
 	asyncQuotaUnavailableCooldown = 1 * time.Hour
 	asyncQuotaTimeoutCooldown     = 5 * time.Minute
-	asyncQuotaSilentTimeout       = 8 * time.Second
+	asyncQuotaBackgroundTimeout   = 35 * time.Second
+	asyncQuotaDefaultSilentWait   = 1500 * time.Millisecond
 )
 
 // AsyncQuotaBootstrapResult 描述底层配额项目引导器返回的探测、建项或服务启用结果。
@@ -318,6 +319,7 @@ func resetStaleSubscriptionCooldownOnAsyncReady(c *entitlementCache, prevStatus,
 	}
 	if strings.TrimSpace(c.SubscriptionStatus) != "ok" {
 		c.SubscriptionAttemptedAt = ""
+		c.SubscriptionQuotaProject = ""
 	}
 }
 
@@ -421,10 +423,14 @@ func (s *Service) EnsureAccountAsyncQuota(ctx context.Context, accountID string,
 	}
 
 	preferred := ""
+	fromPendingAuto := false
 	if manualID, mErr := ValidateAsyncQuotaProjectID(cache.ManualQuotaProject); mErr == nil {
 		preferred = manualID
+	} else if pendingID, pErr := ValidateAsyncQuotaProjectID(cache.PendingAutoQuotaProject); pErr == nil {
+		preferred = pendingID
+		fromPendingAuto = true
 	}
-	return s.runAsyncQuotaBootstrap(ctx, accountID, preferred, force, false, false)
+	return s.runAsyncQuotaBootstrap(ctx, accountID, preferred, force, false, false, fromPendingAuto)
 }
 
 // SetupAccountAsyncQuota 供管理员界面执行自动探测（auto）、手动指定（set）或清除恢复自动（clear）。
@@ -479,6 +485,7 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 				c.AsyncCheckedAt = ""
 				c.AsyncAttemptedAt = ""
 				c.AsyncBackoffUntil = ""
+				c.PendingAutoQuotaProject = ""
 				resetStaleSubscriptionCooldownOnAsyncReady(c, prevStatus, prevProject)
 			})
 			if err != nil {
@@ -490,7 +497,7 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 				map[string]any{"action": action, "project_id": manualProject, "status": out.AsyncAPIStatus})
 			return out, nil
 		}
-		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, manualProject, true, false, true)
+		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, manualProject, true, false, true, false)
 		s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, err)
 		return out, err
 
@@ -504,6 +511,7 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 			c.AsyncCheckedAt = ""
 			c.AsyncAttemptedAt = ""
 			c.AsyncBackoffUntil = ""
+			c.PendingAutoQuotaProject = ""
 		}); err != nil {
 			return nil, err
 		}
@@ -522,16 +530,26 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 			s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, nil)
 			return out, nil
 		}
-		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, "", true, true, false)
+		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, "", true, true, false, false)
 		s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, err)
 		return out, err
 
 	default: // "auto"
 		if s.getAsyncQuotaBootstrapper() == nil {
-			if _, err := s.mutateAccountAsyncQuotaCache(ctx, accountID, func(c *entitlementCache) {
-				c.ManualQuotaProject = ""
-			}); err != nil {
-				return nil, err
+			// 引导器未就绪时不清空管理员已显式配置的 ManualQuotaProject，仅返回当前可用态或回退提示。
+			cache := decodeEntitlements(row.rightsJSON)
+			if manualID, mErr := ValidateAsyncQuotaProjectID(cache.ManualQuotaProject); mErr == nil {
+				out := &AsyncQuotaSetupOutputBody{
+					AccountID:         accountID,
+					AsyncQuotaProject: manualID,
+					AsyncQuotaSource:  AsyncQuotaSourceManual,
+					AsyncAPIStatus:    AsyncQuotaStatusReady,
+					AsyncAPIMessage:   "异步引导器尚未就绪，已保留当前手动配额项目",
+					AsyncCheckedAt:    strings.TrimSpace(cache.AsyncCheckedAt),
+					ConsoleURL:        GoogleCloudConsoleURL,
+				}
+				s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, nil)
+				return out, nil
 			}
 			out := &AsyncQuotaSetupOutputBody{
 				AccountID:       accountID,
@@ -548,7 +566,7 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 			s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, nil)
 			return out, nil
 		}
-		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, "", true, true, false)
+		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, "", true, true, false, false)
 		s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, err)
 		return out, err
 	}
@@ -580,9 +598,17 @@ func (s *Service) auditAsyncQuotaSetup(ctx context.Context, actor, accountID, al
 // MarkAccountQuotaProjectStale 在抢卡运行期遭遇配额项目 403/失效降级时标记缓存失效并清空退避时钟，
 // 保留手动覆盖项目编号但清空就绪标记，使下一次引导立即尝试重新验证或启用服务。
 func (s *Service) MarkAccountQuotaProjectStale(ctx context.Context, accountID, reason string) {
+	s.MarkAccountQuotaProjectStaleForProject(ctx, accountID, "", reason)
+}
+
+// MarkAccountQuotaProjectStaleForProject 按触发降级的具体配额项目编号精准标记失效：
+// 若管理员已显式指定与 staleProjectID 不同的 ManualQuotaProject、当前已切换至其他项目，
+// 或报错来源于全局兜底项目（非账号自身项目），则严禁覆盖或屏蔽管理员显式 ManualQuotaProject。
+func (s *Service) MarkAccountQuotaProjectStaleForProject(ctx context.Context, accountID, staleProjectID, reason string) {
 	if s == nil || s.store == nil || s.store.SQL == nil || strings.TrimSpace(accountID) == "" {
 		return
 	}
+	cleanStale := strings.TrimSpace(staleProjectID)
 	msg := strings.TrimSpace(colab.RedactSecrets(reason))
 	if msg == "" {
 		msg = "配额项目暂不可用（谷歌返回服务未启用或权限不足），已自动降级回退同步通道并等待下次重新引导"
@@ -594,8 +620,26 @@ func (s *Service) MarkAccountQuotaProjectStale(ctx context.Context, accountID, r
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	globalProj := ""
+	if cleanStale != "" {
+		globalProj = s.resolveGlobalAsyncQuotaProject(writeCtx, s.store.Reader())
+	}
 	stamp := formatISOUTC(s.now())
 	if _, err := s.mutateAccountAsyncQuotaCache(writeCtx, accountID, func(c *entitlementCache) {
+		if cleanStale != "" {
+			// 保护管理员显式手动配额项目：仅当报错项目确为当前手动项目本身时才允许标记失效。
+			if manualID, mErr := ValidateAsyncQuotaProjectID(c.ManualQuotaProject); mErr == nil && manualID != cleanStale {
+				return
+			}
+			effProj, effSrc, _ := resolveAsyncQuotaEffective(*c, globalProj)
+			if effProj != "" && effProj != cleanStale {
+				return
+			}
+			// 报错来自全局兜底项目时，不误伤账号自身条款阻塞状态或已有独立配置。
+			if effSrc == AsyncQuotaSourceGlobal {
+				return
+			}
+		}
 		// 保留 c.ManualQuotaProject，清空就绪项目编号、来源与退避时间戳，确保下次立即重新引导。
 		c.AsyncQuotaProject = ""
 		c.AsyncQuotaSource = ""
@@ -609,17 +653,101 @@ func (s *Service) MarkAccountQuotaProjectStale(ctx context.Context, accountID, r
 	}
 }
 
+func (s *Service) shutdownAsyncQuotaBackground() {
+	if s == nil {
+		return
+	}
+	s.asyncQuotaBgMu.Lock()
+	s.asyncQuotaBgClosed = true
+	cancel := s.asyncQuotaBgCancel
+	s.asyncQuotaBgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.asyncQuotaBgWG.Wait()
+}
+
+// maybeSilentEnsureAsyncQuota 在同步/权益刷新完成后以异步非阻塞方式触发配额项目引导：
+// 后台协程脱离单次同步请求上下文，使用与抢卡懒引导一致的 35 秒完整预算执行，
+// 前台仅温和等待极短窗口以便快路径即时呈现，慢路径立即放行且绝不取消后台任务、绝不写入 5 分钟退避阻塞抢卡懒引导。
 func (s *Service) maybeSilentEnsureAsyncQuota(ctx context.Context, accountID string) {
 	if s == nil || s.getAsyncQuotaBootstrapper() == nil || ctx.Err() != nil {
 		return
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, asyncQuotaSilentTimeout)
-	defer cancel()
-	if _, err := s.EnsureAccountAsyncQuota(probeCtx, accountID, false); err != nil && probeCtx.Err() == nil {
-		slog.Warn("官方命令行账号静默引导异步配额项目暂未完成，将在下次同步重试",
-			"account_id", accountID,
-			"error", colab.RedactSecrets(err.Error()),
-		)
+	cleanID := strings.TrimSpace(accountID)
+	if cleanID == "" {
+		return
+	}
+	// 快速预检禁用态与冷却态，已在冷却期内无需起后台协程。
+	if row, err := s.loadAsyncQuotaAccountRow(ctx, s.store.Reader(), cleanID); err != nil {
+		return
+	} else if disabled, _ := asyncQuotaDisabledReason(s.ResolveRuntimeMode(ctx), row); disabled {
+		return
+	} else if decodeEntitlements(row.rightsJSON).asyncQuotaWithinCooldown(s.now()) {
+		return
+	}
+
+	s.asyncQuotaBgMu.Lock()
+	if s.asyncQuotaBgClosed {
+		s.asyncQuotaBgMu.Unlock()
+		return
+	}
+	if s.asyncQuotaBgDone == nil {
+		s.asyncQuotaBgDone = make(map[string]chan struct{})
+	}
+	done, running := s.asyncQuotaBgDone[cleanID]
+	if !running {
+		done = make(chan struct{})
+		s.asyncQuotaBgDone[cleanID] = done
+		baseCtx := s.asyncQuotaBgCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		s.asyncQuotaBgWG.Add(1)
+		go func() {
+			defer func() {
+				s.asyncQuotaBgMu.Lock()
+				if s.asyncQuotaBgDone[cleanID] == done {
+					delete(s.asyncQuotaBgDone, cleanID)
+				}
+				s.asyncQuotaBgMu.Unlock()
+				close(done)
+				s.asyncQuotaBgWG.Done()
+			}()
+			bgCtx, cancel := context.WithTimeout(baseCtx, asyncQuotaBackgroundTimeout)
+			defer cancel()
+			if _, err := s.EnsureAccountAsyncQuota(bgCtx, cleanID, false); err != nil && bgCtx.Err() == nil {
+				slog.Warn("官方命令行账号后台静默引导异步配额项目暂未完成，将在下次同步重试",
+					"account_id", cleanID,
+					"error", colab.RedactSecrets(err.Error()),
+				)
+			}
+		}()
+	}
+	waitBudget := s.asyncQuotaSilentWait
+	if waitBudget <= 0 {
+		waitBudget = asyncQuotaDefaultSilentWait
+	}
+	s.asyncQuotaBgMu.Unlock()
+
+	// 若调用方上下文剩余时间不足，为后续收尾读库留出安全余量，直接 0 阻塞交由后台 35 秒协程完成。
+	if dl, ok := ctx.Deadline(); ok {
+		const tailReserve = 2 * time.Second
+		rem := time.Until(dl) - tailReserve
+		if rem <= 0 {
+			return
+		}
+		if rem < waitBudget {
+			waitBudget = rem
+		}
+	}
+
+	timer := time.NewTimer(waitBudget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
 	}
 }
 
@@ -630,6 +758,7 @@ func (s *Service) runAsyncQuotaBootstrap(
 	force bool,
 	clearManual bool,
 	saveManual bool,
+	fromPendingAuto bool,
 ) (*AsyncQuotaSetupOutputBody, error) {
 	bootstrapper := s.getAsyncQuotaBootstrapper()
 	if bootstrapper == nil {
@@ -712,7 +841,7 @@ func (s *Service) runAsyncQuotaBootstrap(
 				s.asyncQuotaFlightMu.Unlock()
 				close(flight.done)
 			}()
-			out, runErr = s.executeAsyncQuotaBootstrap(ctx, bootstrapper, accountID, preferred, force, clearManual, saveManual)
+			out, runErr = s.executeAsyncQuotaBootstrap(ctx, bootstrapper, accountID, preferred, force, clearManual, saveManual, fromPendingAuto)
 		}()
 		return cloneAsyncQuotaOutput(out), runErr
 	}
@@ -726,6 +855,7 @@ func (s *Service) executeAsyncQuotaBootstrap(
 	force bool,
 	clearManual bool,
 	saveManual bool,
+	fromPendingAuto bool,
 ) (*AsyncQuotaSetupOutputBody, error) {
 	// 拿到单飞槽位后再复核一次数据库状态，避免上一轮刚刚落库后重复打谷歌接口。
 	row, err := s.loadAsyncQuotaAccountRow(ctx, s.store.Reader(), accountID)
@@ -746,9 +876,15 @@ func (s *Service) executeAsyncQuotaBootstrap(
 	}
 
 	res, callErr := bootstrapper.BootstrapCLIQuotaProject(ctx, accountID, preferred)
+	returnedPID := ""
+	if res != nil {
+		if validPID, vErr := ValidateAsyncQuotaProjectID(res.ProjectID); vErr == nil {
+			returnedPID = validPID
+		}
+	}
 	if callErr != nil && (errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded)) && ctx.Err() != nil {
 		// 外部短超时或上下文取消放弃时，在不覆盖既有有效状态与项目的前提下写入短退避窗口，
-		// 避免并发等待者或紧接着的下一轮抢卡/同步高频重复触发建项请求。
+		// 若底层已回传新建项目编号则同步记入 PendingAutoQuotaProject，避免后续重复建出孤儿空项目。
 		backoffNow := s.now()
 		backoffStamp := formatISOUTC(backoffNow)
 		backoffUntil := formatISOUTC(backoffNow.Add(asyncQuotaTimeoutCooldown))
@@ -757,6 +893,9 @@ func (s *Service) executeAsyncQuotaBootstrap(
 			c.AsyncBackoffUntil = backoffUntil
 			if strings.TrimSpace(c.AsyncAPIStatus) == "" {
 				c.AsyncAttemptedAt = backoffStamp
+			}
+			if !saveManual && !clearManual && returnedPID != "" {
+				c.PendingAutoQuotaProject = returnedPID
 			}
 		})
 		backoffCancel()
@@ -788,17 +927,18 @@ func (s *Service) executeAsyncQuotaBootstrap(
 		updated, dbErr = s.mutateAccountAsyncQuotaCache(writeCtx, accountID, func(c *entitlementCache) {
 			if clearManual {
 				c.ManualQuotaProject = ""
+				c.PendingAutoQuotaProject = ""
 			}
 			if saveManual && preferred != "" {
 				c.ManualQuotaProject = preferred
 				c.AsyncQuotaProject = preferred
 				c.AsyncQuotaSource = AsyncQuotaSourceManual
+				c.PendingAutoQuotaProject = ""
 			} else {
 				c.AsyncQuotaProject = ""
-				if preferred != "" {
-					c.AsyncQuotaSource = AsyncQuotaSourceManual
-				} else {
-					c.AsyncQuotaSource = AsyncQuotaSourceAuto
+				c.AsyncQuotaSource = ""
+				if !clearManual && returnedPID != "" {
+					c.PendingAutoQuotaProject = returnedPID
 				}
 			}
 			c.AsyncAPIStatus = status
@@ -822,13 +962,13 @@ func (s *Service) executeAsyncQuotaBootstrap(
 
 	status := normalizeAsyncQuotaStatus(res.Status)
 	defaultSource := AsyncQuotaSourceAuto
-	if saveManual || preferred != "" {
+	if saveManual || (preferred != "" && !fromPendingAuto) {
 		defaultSource = AsyncQuotaSourceManual
 	}
 	source := normalizeAsyncQuotaSource(res.Source, defaultSource)
 	if saveManual {
 		source = AsyncQuotaSourceManual
-	} else if clearManual {
+	} else if clearManual || fromPendingAuto {
 		source = AsyncQuotaSourceAuto
 	}
 
@@ -878,8 +1018,21 @@ func (s *Service) executeAsyncQuotaBootstrap(
 		if saveManual && preferred != "" {
 			c.ManualQuotaProject = preferred
 		}
+		if status == AsyncQuotaStatusReady || saveManual || clearManual {
+			c.PendingAutoQuotaProject = ""
+		} else if fromPendingAuto && status == AsyncQuotaStatusUnavailable {
+			// 上次留存的自动建项复检仍不可用时清空，允许下轮重新扫描发现可用项目。
+			c.PendingAutoQuotaProject = ""
+		} else if !saveManual && !clearManual && returnedPID != "" {
+			// 自动建项成功但尚未启用/验证通过时留存项目编号，下轮优先复用而不再重复新建孤儿项目。
+			c.PendingAutoQuotaProject = returnedPID
+		}
 		c.AsyncQuotaProject = projectID
-		c.AsyncQuotaSource = source
+		if projectID == "" && !saveManual {
+			c.AsyncQuotaSource = ""
+		} else {
+			c.AsyncQuotaSource = source
+		}
 		c.AsyncAPIStatus = status
 		c.AsyncAPIMessage = msg
 		c.AsyncCheckedAt = stamp

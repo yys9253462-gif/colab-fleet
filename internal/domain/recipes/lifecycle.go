@@ -202,6 +202,11 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 		}
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
+	if cfg.Instructions != nil && strings.TrimSpace(*cfg.Instructions) != "" {
+		if insErr := controls.ValidateInstructions(*cfg.Instructions); insErr != nil {
+			return fmt.Errorf("%w: %w", ErrBadRequest, insErr)
+		}
+	}
 	return nil
 }
 
@@ -213,12 +218,18 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	}
 	defer release()
 	// 检测引擎启动级参数是否实际发生变化
-	mergedParams := make(map[string]any, len(dep.Params)+len(req.Params))
-	for k, v := range dep.Params {
-		mergedParams[k] = v
+	if err := validateNoSensitiveParams(req.Params); err != nil {
+		return DeploymentReconfigureResponse{}, err
 	}
 	if err := validatePorts(req.Params); err != nil {
 		return DeploymentReconfigureResponse{}, err
+	}
+	if err := validateMediaNumericParams(req.Params); err != nil {
+		return DeploymentReconfigureResponse{}, err
+	}
+	mergedParams := make(map[string]any, len(dep.Params)+len(req.Params))
+	for k, v := range dep.Params {
+		mergedParams[k] = v
 	}
 	engineChanged := false
 	for k, v := range req.Params {
@@ -229,6 +240,10 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			engineChanged = true
 		}
 		mergedParams[k] = v
+	}
+	syncExplicitServicePort(req.Params, mergedParams)
+	if err := validatePorts(mergedParams); err != nil {
+		return DeploymentReconfigureResponse{}, err
 	}
 
 	targetModel := dep.ModelName
@@ -310,13 +325,13 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		return DeploymentReconfigureResponse{}, err
 	}
 	guardNode, err := s.loadNodeForReconfigureGuard(ctx, dep.NodeID, dep.Mode, dep.ID)
+	if err != nil {
+		return DeploymentReconfigureResponse{}, err
+	}
 	if nextTuning.Steps != nil {
 		if err := catalog.ValidateInferenceSteps(resolveModelName(rec, mergedParams), *nextTuning.Steps); err != nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 		}
-	}
-	if err != nil {
-		return DeploymentReconfigureResponse{}, err
 	}
 	precisionNote, err := adaptT4Precision(guardNode.GPUType, rec, mergedParams, req.ForceOverride)
 	if err != nil {
@@ -368,6 +383,27 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		logs = append(logs, precisionNote)
 	}
 
+	newDepID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	now := core.UTCNowISO()
+	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	intent := deployIntentRecord{
+		DepID:        newDepID,
+		Kind:         "reconfigure",
+		Mode:         dep.Mode,
+		NodeID:       dep.NodeID,
+		NodeName:     dep.NodeName,
+		RecipeID:     dep.RecipeID,
+		RecipeName:   dep.RecipeName,
+		ModelName:    modelName,
+		Port:         port,
+		OldDepID:     dep.ID,
+		Params:       mergedParams,
+		Protocol:     dep.TuningProtocol,
+		AccessURL:    accessURL,
+		PublicOrigin: publicOrigin,
+		CreatedAt:    now,
+	}
+
 	if dep.Mode == string(core.ModeLive) {
 		if s.executor == nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("实时模式未挂载远端执行器，无法原地重建")
@@ -392,11 +428,47 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			}
 			return DeploymentReconfigureResponse{}, err
 		}
+		if intentErr := s.recordDeployIntent(ctx, intent); intentErr != nil {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("预登记重配意图失败: %w", intentErr)
+		}
 		if reloadOut, reloadErr, code, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, script, 180*time.Second); execErr != nil || code != 0 {
 			// 旧进程确定已不在时落为 failed；否则退回 starting，交给巡检按真实探活结果恢复或判失败，避免误杀健康部署。
 			// 只有端口变更时已主动清理旧端口，或脚本里的端口守卫确实执行完毕（输出完成标记）时，才能断定旧进程已不在；
-			// 脚本在守卫之前就失败时旧进程仍健康，不能落为 failed。
+			// 同端口换模且通道断流未收到完成标记时，追加一次轻量只读定向探活以识别“已悄然切为新模型”的孤儿进程。
 			oldKilled := port != oldPort || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
+			failLogReason := fmt.Sprintf("原地重载下发失败（退出码 %d）", code)
+			if !oldKilled && port == oldPort && !strings.EqualFold(strings.TrimSpace(modelName), strings.TrimSpace(dep.ModelName)) {
+				probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				hp := "/v1/models"
+				if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3ModelName(modelName) {
+					hp = "/health"
+				}
+				if pScript, pErr := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{Port: port, HealthPath: hp}); pErr == nil {
+					pOut, _, pCode, pExecErr := s.executor.ExecNodeCommand(probeCtx, dep.NodeID, pScript, 15*time.Second)
+					if pExecErr == nil && pCode == 0 {
+						parsed := ParseLiveProbeOutput(pOut)
+						switchedToNew := false
+						if parsed.HTTPCode == 200 {
+							for _, served := range parsed.ServedModels {
+								if strings.EqualFold(served, modelName) {
+									switchedToNew = true
+									break
+								}
+							}
+						}
+						if switchedToNew {
+							oldKilled = true
+							failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d），定向探活核实远端已切为新模型，已清理孤儿进程", code)
+						} else if !parsed.ProcessAlive {
+							oldKilled = true
+							failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d），定向探活核实旧进程已退出", code)
+						}
+					} else {
+						failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d）且定向探活失联，远端执行结果未知，待巡检核实", code)
+					}
+				}
+				probeCancel()
+			}
 			s.bumpNodeEpoch(dep.NodeID)
 			var cleanupErr error
 			if oldKilled {
@@ -407,8 +479,15 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 				} else if cleanErr := s.cleanDeploymentPort(cleanCtx, dep.NodeID, port); cleanErr != nil {
 					cleanupErr = fmt.Errorf("原地重载失败后未能回收端口 %d 进程: %w", port, cleanErr)
 				}
+				if cleanupErr == nil {
+					s.deleteDeployIntent(cleanCtx, newDepID)
+				} else {
+					s.markDeployIntentCleanupFailed(cleanCtx, intent)
+				}
+			} else {
+				s.deleteDeployIntent(ctx, newDepID)
 			}
-			markErr := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code))
+			markErr := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, failLogReason)
 			if oldKilled && cleanupErr == nil && errors.Is(markErr, errDeploymentNoLongerActive) {
 				// 原部署虽已并发失活，但节点可能仍在线；清理完孤儿端口后仍需推进显卡版本作废窗口内在途心跳。
 				if _, sErr := s.settleGPUChange(ctx, dep.NodeID, dep.Mode, nil); sErr != nil && !errors.Is(sErr, ErrConflict) {
@@ -431,12 +510,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		logs = append(logs, fmt.Sprintf("[%s] 离线演练原地重建成功", core.UTCNowISO()))
 	}
 
-	newDepID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	paramsBytes, _ := json.Marshal(mergedParams)
 	logsBytes, _ := json.Marshal(logs)
-	now := core.UTCNowISO()
 	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, dep.TuningProtocol)
-	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 
 	var fallbackReason string
 	var fallbackFromFixed bool
@@ -494,6 +570,11 @@ INSERT INTO recipe_deployments (
 		); execErr != nil {
 			return execErr
 		}
+		if dep.Mode == string(core.ModeLive) {
+			if delErr := deleteDeployIntentInTx(ctx, tx, newDepID); delErr != nil {
+				return delErr
+			}
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -510,10 +591,15 @@ INSERT INTO recipe_deployments (
 				cleanErr = s.cleanDeploymentPort(cleanCtx, dep.NodeID, port)
 				if cleanErr == nil {
 					orphanCleaned = true
+					s.deleteDeployIntent(cleanCtx, newDepID)
 					s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "ok", fmt.Sprintf("重载写库失败后已自动清理节点 %s 端口 %d 孤儿进程", dep.NodeID, port))
 				} else {
+					s.markDeployIntentCleanupFailed(cleanCtx, intent)
 					s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "failed", fmt.Sprintf("重载写库失败后清理节点 %s 端口 %d 失败：%v", dep.NodeID, port, cleanErr))
 				}
+			}
+			if !orphanCleaned && cleanErr != nil {
+				s.markDeployIntentCleanupFailed(cleanCtx, intent)
 			}
 			if errors.Is(err, errDeploymentNoLongerActive) {
 				var settleErr error
@@ -725,9 +811,23 @@ func (s *Service) cleanDeploymentPort(ctx context.Context, nodeID string, port i
 	if err != nil {
 		return err
 	}
-	_, _, code, err := s.executor.ExecNodeCommand(ctx, nodeID, cleanup, 30*time.Second)
+	_, stderr, code, err := s.executor.ExecNodeCommand(ctx, nodeID, cleanup, 30*time.Second)
 	if err != nil || code != 0 {
-		return fmt.Errorf("远端端口 %d 清理失败（退出码 %d）：%s", port, code, redactSecrets(fmt.Sprint(err)))
+		detail := ""
+		if err != nil {
+			detail = redactSecrets(err.Error())
+		}
+		if sErr := trimSnippet(stderr, 240); sErr != "" {
+			if detail != "" {
+				detail += "；" + sErr
+			} else {
+				detail = sErr
+			}
+		}
+		if detail == "" {
+			detail = "远端未返回详细错误输出"
+		}
+		return fmt.Errorf("远端端口 %d 清理失败（退出码 %d）：%s", port, code, detail)
 	}
 	return nil
 }
@@ -767,7 +867,9 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 	scopesBytes, _ := json.Marshal(scopes)
 	now := core.UTCNowISO()
 
+	rotatedShared := false
 	err = db.RunWithRetry(ctx, 5, func() error {
+		rotatedShared = false
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
@@ -816,6 +918,7 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 			if _, err = tx.ExecContext(ctx, `UPDATE recipe_deployments SET api_key_prefix=? WHERE api_key_id=? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, candidate.prefix, fixed.id); err != nil {
 				return err
 			}
+			rotatedShared = true
 			return tx.Commit()
 		}
 		inheritedAllowedJSON := string(allowedBytes)
@@ -880,18 +983,27 @@ UPDATE recipe_deployments SET api_key_id = ?, api_key_prefix = ? WHERE id = ? AN
 		if n, _ := res.RowsAffected(); n == 0 {
 			return fmt.Errorf("%w: 部署已下线，放弃重签", ErrConflict)
 		}
-		// 先切换本部署的引用。旧密钥只在全部模式下均无活跃部署引用时停用。
+		// 先切换本部署的引用。旧密钥只在全部模式下均无活跃部署引用且未被升级为全模型/多模型/MCP 密钥时才停用。
 		if revokePrevious && prevKeyID.Valid && prevKeyID.String != "" {
+			expectedAllowed := deployments.SingleModelAllowedNormalized(dep.ModelName)
 			if _, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET enabled = 0 WHERE id = ? AND fixed_model='' AND NOT EXISTS (
-       SELECT 1 FROM recipe_deployments d WHERE d.api_key_id=gateway_keys.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))`, prevKeyID.String); err != nil {
+       SELECT 1 FROM recipe_deployments d WHERE d.api_key_id=gateway_keys.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))
+       AND NOT `+deployments.UpgradedOrReboundKeyConditionSQL, prevKeyID.String, expectedAllowed); err != nil {
 				return err
 			}
 		}
 		return tx.Commit()
 	})
 	if err != nil {
+		if errors.Is(err, ErrConflict) || errors.Is(err, ErrBadRequest) || errors.Is(err, ErrNotFound) {
+			return RecipeDeploymentOut{}, err
+		}
 		return RecipeDeploymentOut{}, fmt.Errorf("重签专属密钥落库失败: %w", err)
 	}
-	s.writeAudit(ctx, actor, "deployment.rotate_key", dep.ID, "ok", "手动更换部署密钥，固定密钥同步更新全部同模型活跃部署")
+	auditSummary := "手动更换当前部署独立专属密钥（已升级为多模型或全局权限的旧密钥自动受保护）"
+	if rotatedShared {
+		auditSummary = "手动更换固定模型密钥，已同步更新全部同模型活跃部署"
+	}
+	s.writeAudit(ctx, actor, "deployment.rotate_key", dep.ID, "ok", auditSummary)
 	return s.getDeploymentOut(ctx, dep.ID, publicOrigin, &rawKey)
 }

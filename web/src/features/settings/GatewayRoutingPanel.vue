@@ -65,7 +65,7 @@ const validation = computed(() => {
   for (const [label, value, min, max] of [
     ["熔断阈值", threshold.value, 1, 50],
     ["冷却时间", cooldownSec.value, 5, 3600],
-    ["重试次数", maxRetries.value, 0, 5],
+    ["重试次数", maxRetries.value, 0, 10],
     ["超时时间", timeoutSec.value, 5, 3600]
   ] as const) {
     if (!Number.isFinite(value) || !Number.isInteger(value) || value < min || value > max) return `${label}应为 ${min} 至 ${max} 之间的整数`;
@@ -108,7 +108,7 @@ const saveGatewayMutation = useMutation({
         routing_strategy: routingStrategy.value,
         circuit_breaker_threshold: Math.max(1, Math.min(50, Math.round(threshold.value))),
         circuit_breaker_cooldown_seconds: Math.max(5, Math.min(3600, Math.round(cooldownSec.value))),
-        max_retries: Math.max(0, Math.min(5, Math.round(maxRetries.value))),
+        max_retries: Math.max(0, Math.min(10, Math.round(maxRetries.value))),
         timeout_seconds: Math.max(5, Math.min(3600, Math.round(timeoutSec.value)))
       }
     });
@@ -208,13 +208,13 @@ const saveGatewayMutation = useMutation({
         />
       </div>
       <div>
-        <label for="gateway-maxRetries">故障自动重试上限（0~5 次）</label>
+        <label for="gateway-maxRetries">故障自动重试上限（0~10 次）</label>
         <input
           id="gateway-maxRetries"
           v-model.number="maxRetries"
           :disabled="saveGatewayMutation.isPending.value" type="number"
           min="0"
-          max="5"
+          max="10"
           class="nexus-input font-mono num-tabular"
         />
       </div>
@@ -231,7 +231,7 @@ const saveGatewayMutation = useMutation({
       </div>
     </div>
 
-    <p v-if="validation" role="alert" class="text-xs text-rose-600">{{ validation }}</p>
+    <p v-if="validation" role="alert" class="text-xs text-rose-600 dark:text-rose-400">{{ validation }}</p>
     <p v-else-if="dirty" class="text-xs text-nexus-muted">配置已修改，尚未保存。</p>
     <div class="ops-footer">
       <span class="text-[11px] text-nexus-muted">

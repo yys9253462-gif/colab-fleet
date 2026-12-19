@@ -118,7 +118,7 @@ func (s *Service) trackCurrentDialer(ctx context.Context, rd *RegionDialer, snap
 	var valid bool
 	err := s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM proxy_nodes n LEFT JOIN proxy_subscriptions s ON s.id=n.subscription_id
 		WHERE n.id=? AND n.enabled=1 AND COALESCE(s.enabled,1)=1 AND n.config_encrypted=? AND (?='' OR UPPER(n.region_code)=?))`, rd.NodeID, snapshot, rd.RegionCode, strings.ToUpper(rd.RegionCode)).Scan(&valid)
-	if err != nil || !valid {
+	if err != nil || !valid || rd.IsClosed() {
 		_ = rd.Close()
 		if err != nil {
 			return nil, err
@@ -186,27 +186,55 @@ func normalizeInvalidatedNodeIDs(nodeIDs []string) []string {
 	return out
 }
 
+const maxTrackedDialerGenerations = 4096
+
+// pruneDeletedDialerGenerations 对已永久删除且无活跃句柄的节点执行代数表有界回收：
+// 当表规模超过上限时，将拟淘汰条目的最高代数安全折入全局 allGen 后删除，保证 DialerGeneration 严格单调永不倒退且内存有界。
+func (s *Service) pruneDeletedDialerGenerations(nodeIDs ...string) {
+	if s == nil || len(nodeIDs) == 0 {
+		return
+	}
+	reg := s.liveDialers()
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if len(reg.gen) <= maxTrackedDialerGenerations {
+		return
+	}
+	var maxEvicted uint64
+	evicted := make([]string, 0, len(nodeIDs))
+	for _, raw := range nodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || len(reg.byID[id]) > 0 {
+			continue
+		}
+		if g, ok := reg.gen[id]; ok {
+			if g > maxEvicted {
+				maxEvicted = g
+			}
+			evicted = append(evicted, id)
+		}
+	}
+	if len(evicted) == 0 {
+		return
+	}
+	// 将淘汰条目的最大增量并入全局代数并扣减其他保留条目，确保所有节点总代数只增不减。
+	reg.allGen += maxEvicted
+	for _, id := range evicted {
+		delete(reg.gen, id)
+	}
+	for id, g := range reg.gen {
+		if g > maxEvicted {
+			reg.gen[id] = g - maxEvicted
+		} else {
+			delete(reg.gen, id)
+		}
+	}
+}
+
 // LiveDialerCountForTest 返回指定节点当前登记的在用拨号器数量。
 func (s *Service) LiveDialerCountForTest(nodeID string) int {
 	reg := s.liveDialers()
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	return len(reg.byID[nodeID])
-}
-
-// nodeIDsWhere 在变更前查出受影响的节点编号，供变更后关闭其在用拨号器。
-func (s *Service) nodeIDsWhere(ctx context.Context, where string, args ...any) []string {
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id FROM proxy_nodes WHERE `+where, args...)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	return ids
 }

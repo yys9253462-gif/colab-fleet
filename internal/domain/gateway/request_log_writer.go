@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,15 +27,16 @@ const (
 // requestLogWriter 把网关计量日志攒批后用单个事务写入，请求路径只做一次非阻塞入队。
 // 每条 INSERT 要维护 7 棵 B 树并争用 SQLite 唯一写连接，逐条同步写会把写锁等待计入推理延迟。
 type requestLogWriter struct {
-	mu       sync.RWMutex
-	ch       chan GatewayRequestLog
-	dropped  atomic.Int64
-	stopped  atomic.Bool
-	done     chan struct{}
-	stopOnce sync.Once
-	stop     chan struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
+	mu               sync.RWMutex
+	ch               chan GatewayRequestLog
+	dropped          atomic.Int64
+	lastDropWarnUnix atomic.Int64
+	stopped          atomic.Bool
+	done             chan struct{}
+	stopOnce         sync.Once
+	stop             chan struct{}
+	ctx              context.Context
+	cancel           context.CancelFunc
 }
 
 // WithAsyncRequestLog 启用计量日志异步批量写入（生产服务启用；测试默认同步写入便于断言）。
@@ -61,8 +64,14 @@ func (w *requestLogWriter) enqueue(entry GatewayRequestLog) bool {
 	select {
 	case w.ch <- entry:
 	default:
-		// 队列满（写库长时间阻塞）时丢弃计量日志，绝不反压推理请求。
-		w.dropped.Add(1)
+		// 队列满（写库长时间阻塞）时丢弃计量日志，绝不反压推理请求，同时按 10 秒/每 100 条节流打印告警。
+		totalDropped := w.dropped.Add(1)
+		nowUnix := time.Now().Unix()
+		lastWarn := w.lastDropWarnUnix.Load()
+		if totalDropped == 1 || totalDropped%100 == 0 || (nowUnix-lastWarn >= 10 && w.lastDropWarnUnix.CompareAndSwap(lastWarn, nowUnix)) {
+			w.lastDropWarnUnix.Store(nowUnix)
+			slog.Warn("异步网关计量日志队列已满，已丢弃最新日志", "dropped_total", totalDropped, "queue_size", cap(w.ch))
+		}
 	}
 	w.mu.RUnlock()
 	return true
@@ -88,6 +97,14 @@ func (w *requestLogWriter) run(s *Service) {
 		writeCancel()
 		batch = batch[:0]
 	}
+	flushLastUsed := func() {
+		if w.ctx.Err() != nil {
+			return
+		}
+		luCtx, luCancel := context.WithTimeout(w.ctx, requestLogBatchWriteTimeout)
+		s.flushDirtyLastUsed(luCtx)
+		luCancel()
+	}
 	for {
 		select {
 		case e := <-w.ch:
@@ -97,6 +114,7 @@ func (w *requestLogWriter) run(s *Service) {
 			}
 		case <-ticker.C:
 			flush()
+			flushLastUsed()
 		case <-w.stop:
 			for {
 				if w.ctx.Err() != nil {
@@ -125,6 +143,7 @@ func (w *requestLogWriter) run(s *Service) {
 					}
 				default:
 					flush()
+					flushLastUsed()
 					return
 				}
 			}
@@ -184,13 +203,41 @@ func (s *Service) DroppedRequestLogs() int64 {
 	return s.syncDroppedLogs.Load()
 }
 
+// isBatchTransientDBError 判断批写失败是否由锁忙、死锁、超时或连接中断引起，
+// 此类错误拆分为 64 次逐条重试只会放大写锁雪崩，严禁走逐条降级。
+func isBatchTransientDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if db.IsRetryableDBError(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"connection refused", "connection reset", "broken pipe",
+		"bad connection", "unexpected eof", "driver: bad connection",
+		"database is closed", "server closed", "timeout",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayRequestLog) {
 	if len(entries) == 0 || s.store == nil || s.store.SQL == nil {
 		return
 	}
 	var fallbackMode string
 	for i := range entries {
-		entries[i] = sanitizeRequestLogEntry(entries[i])
+		if !entries[i].sanitized {
+			entries[i] = sanitizeRequestLogEntry(entries[i])
+		}
 		if entries[i].Mode == "" {
 			if fallbackMode == "" {
 				fallbackMode = string(s.RuntimeMode(ctx))
@@ -202,23 +249,41 @@ func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayReques
 		}
 	}
 
-	batchErr := db.RunWithRetry(ctx, 3, func() error {
-		tx, err := s.store.SQL.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback() }()
-		for _, entry := range entries {
-			if _, err := tx.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...); err != nil {
+	execBatch := func() error {
+		return db.RunWithRetry(ctx, 3, func() error {
+			tx, err := s.store.SQL.BeginTx(ctx, nil)
+			if err != nil {
 				return err
 			}
-		}
-		return tx.Commit()
-	})
+			defer func() { _ = tx.Rollback() }()
+			for _, entry := range entries {
+				if _, err := tx.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		})
+	}
+
+	batchErr := execBatch()
 	if batchErr == nil {
 		return
 	}
-	if len(entries) <= 1 || ctx.Err() != nil {
+	if len(entries) <= 1 || ctx.Err() != nil || isBatchTransientDBError(batchErr) {
+		// 锁忙/断连类故障最多退避 100ms 整批再试一次，严禁无差别拆成 64×3=192 次逐条抢锁制造写锁雪崩。
+		if ctx.Err() == nil && isBatchTransientDBError(batchErr) {
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+				if retryErr := execBatch(); retryErr == nil {
+					return
+				} else {
+					batchErr = retryErr
+				}
+			}
+		}
 		s.recordDroppedRequestLogs(int64(len(entries)))
 		slog.Warn("网关计量日志批写失败已丢弃",
 			"count", len(entries),
@@ -228,7 +293,7 @@ func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayReques
 		)
 		return
 	}
-	// G-03：批写事务因单条坏行报错（如 PG 编码/约束错误）整批回滚时，自动降级逐条独立写入跳过坏行，保留其余正常计量流水。
+	// G-03：仅当批写事务因单条坏行数据/编码/约束错误整批回滚时，才降级逐条独立写入跳过坏行，保留其余正常计量流水。
 	var failed int64
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -287,8 +352,12 @@ func sanitizeLogModel(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// sanitizeRequestLogEntry 统一清洗所有将进入内存队列及数据库的日志字符串，杜绝大字段撑爆队列或 NUL 字符投毒事务。
+// sanitizeRequestLogEntry 统一清洗所有将进入内存队列及数据库的日志字符串，杜绝大字段撑爆队列或 NUL 字符投毒事务；
+// 已清洗条目直接短路返回，消除 LogRequest -> insertRequestLogs -> insertArgs 三次重复正则脱敏开销。
 func sanitizeRequestLogEntry(entry GatewayRequestLog) GatewayRequestLog {
+	if entry.sanitized {
+		return entry
+	}
 	entry.ID = stripNULAndInvalidUTF8(strings.TrimSpace(entry.ID))
 	entry.Protocol = strings.ToLower(stripNULAndInvalidUTF8(strings.TrimSpace(entry.Protocol)))
 	entry.Model = sanitizeLogModel(entry.Model)
@@ -300,11 +369,15 @@ func sanitizeRequestLogEntry(entry GatewayRequestLog) GatewayRequestLog {
 	entry.CreatedAt = stripNULAndInvalidUTF8(strings.TrimSpace(entry.CreatedAt))
 	entry.timings.deploymentID = stripNULAndInvalidUTF8(strings.TrimSpace(entry.timings.deploymentID))
 	entry.timings.observedAt = stripNULAndInvalidUTF8(strings.TrimSpace(entry.timings.observedAt))
+	entry.sanitized = true
 	return entry
 }
 
 func (e GatewayRequestLog) insertArgs() []any {
-	clean := sanitizeRequestLogEntry(e)
+	clean := e
+	if !clean.sanitized {
+		clean = sanitizeRequestLogEntry(clean)
+	}
 	return []any{
 		clean.ID, clean.Protocol, clean.Model, clean.NodeID, clean.KeyID, clean.RoutingStrategy, clean.StatusCode,
 		clean.PromptTokens, clean.CompletionTokens, clean.LatencyMS, clean.Mode, clean.ErrorMessage,

@@ -28,8 +28,8 @@ WINDOWS_MEMBERS = {vr.WIN: vr.WIN, "使用说明.txt": "deploy/windows/使用说
 
 def write_manifest(folder, *, legacy=False):
     assets = ASSETS | {CLOUD} if legacy else ASSETS
-    (folder / vr.SUMS).write_text("".join(f"{vr.sha256(folder / name)}  {name}\n"
-                                         for name in sorted(assets)), encoding="utf-8")
+    manifest_text = "".join(f"{vr.sha256(folder / name)}  {name}\n" for name in sorted(assets))
+    (folder / vr.SUMS).write_bytes(manifest_text.encode("utf-8"))
     return vr.sha256(folder / vr.SUMS)
 
 
@@ -282,6 +282,48 @@ class Verification(unittest.TestCase):
                     vr.main(args)
                 self.assertEqual(stages, ["baseline", "candidate", "rollback"])
                 self.assertTrue(all(not root.exists() for root in roots))
+
+    def test_s62_manifest_rejects_bom_and_crlf(self):
+        base = (self.folder / vr.SUMS).read_bytes()
+        (self.folder / vr.SUMS).write_bytes(b"\xef\xbb\xbf" + base)
+        with self.assertRaisesRegex(ValueError, "BOM"):
+            vr.main(self.args)
+        (self.folder / vr.SUMS).write_bytes(base.replace(b"\n", b"\r\n"))
+        with self.assertRaisesRegex(ValueError, "CRLF|换行"):
+            vr.main(self.args)
+
+    def test_s62_zip_rejects_reserved_names_trailing_dot_dir_and_ctrl(self):
+        cases = [
+            ("reserved-con", "colab-fleet-2.0.1/scripts/CON.txt"),
+            ("reserved-nul", "colab-fleet-2.0.1/scripts/nul.py"),
+            ("trailing-dot-dir", "colab-fleet-2.0.1/scripts/dir./a.txt"),
+            ("trailing-space-dir", "colab-fleet-2.0.1/scripts/dir /a.txt"),
+            ("ctrl-char", "colab-fleet-2.0.1/scripts/bad\x01.txt"),
+        ]
+        for label, bad_entry in cases:
+            with self.subTest(label=label):
+                folder = self.root / label
+                release(folder, self.version, 2)
+                with zipfile.ZipFile(folder / vr.SOURCE, "a") as archive:
+                    archive.writestr(bad_entry, b"demo\n")
+                write_manifest(folder)
+                with self.assertRaisesRegex(ValueError, "不安全|保留|控制字符|不合法"):
+                    vr.verify(folder, self.version)
+
+    def test_s62_all_ps1_require_bom_and_crlf(self):
+        cases = [
+            ("noncore-no-bom", b"# no bom\r\n", "UTF-8 BOM"),
+            ("noncore-lf-only", b"\xef\xbb\xbf# lf only\n", "CRLF"),
+        ]
+        for label, payload, expected in cases:
+            with self.subTest(label=label):
+                folder = self.root / label
+                release(folder, self.version, 2)
+                with zipfile.ZipFile(folder / vr.SOURCE, "a") as archive:
+                    archive.writestr(f"colab-fleet-{self.version}/deploy/windows/test-wsl2-window.ps1", payload)
+                write_manifest(folder)
+                with self.assertRaisesRegex(ValueError, expected):
+                    vr.verify(folder, self.version)
 
 
 if __name__ == "__main__":

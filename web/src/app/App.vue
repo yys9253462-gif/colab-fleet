@@ -80,12 +80,17 @@ async function reconnect() {
 
 const visibleToasts = computed(() => ui.toasts.slice(-2));
 
-const toastContainerClass = computed(() =>
+const toastContainerClass = computed(() => {
   // 批次弹窗关闭后保持原提示位置，避免通知跳到下一张账号卡的操作栏上。
-  ui.hasTopModalOpen || (route.name === "accounts" && visibleToasts.value.some(item => item.fromDialog))
-    ? "pointer-events-none fixed left-1/2 top-3 z-[90] flex w-[calc(100vw-1.5rem)] max-w-md -translate-x-1/2 flex-col gap-2 sm:top-4"
-    : "pointer-events-none fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-[90] flex flex-col-reverse gap-2 sm:inset-x-auto sm:right-5 sm:w-[22rem] sm:max-w-sm md:bottom-[98px] lg:bottom-5"
-);
+  if (ui.hasTopModalOpen || (route.name === "accounts" && visibleToasts.value.some(item => item.fromDialog))) {
+    return "pointer-events-none fixed left-1/2 top-3 z-[90] flex w-[calc(100vw-1.5rem)] max-w-md -translate-x-1/2 flex-col gap-2 sm:top-4";
+  }
+  // 试验场桌面端归档历史操作按钮贴靠卡片右缘，吐司移至主画布左缘底部以彻底避让复用/删除点击。
+  if (route.name === "playground") {
+    return "pointer-events-none fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-[90] flex flex-col-reverse gap-2 sm:inset-x-auto sm:right-5 sm:w-[22rem] sm:max-w-sm md:bottom-[98px] lg:bottom-5 lg:left-[15.5rem] lg:right-auto";
+  }
+  return "pointer-events-none fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-[90] flex flex-col-reverse gap-2 sm:inset-x-auto sm:right-5 sm:w-[22rem] sm:max-w-sm md:bottom-[98px] lg:bottom-5";
+});
 
 function handleToastAction(item: ToastMessage) {
   if (item.action?.onClick) {
@@ -125,8 +130,8 @@ function handleToastAction(item: ToastMessage) {
 
     <Teleport to="body">
       <div v-if="moduleProblem" role="alert"
-        class="fixed inset-x-3 top-4 z-[100] mx-auto flex max-w-lg items-center gap-3 rounded-xl border border-nexus-border bg-nexus-surface px-4 py-3 text-sm text-nexus-text shadow-glow">
-        <AlertCircle aria-hidden="true" class="size-5 shrink-0 text-amber-600" />
+        class="fixed inset-x-3 top-4 z-[100] mx-auto flex max-w-lg items-center gap-3 rounded-xl border border-nexus-border bg-nexus-surface px-4 py-3 text-sm text-nexus-text shadow-glass">
+        <AlertCircle aria-hidden="true" class="size-5 shrink-0 text-amber-600 dark:text-amber-400" />
         <div class="min-w-0 flex-1">
           <strong>{{ moduleProblem.updated ? "控制台已更新" : "页面资源加载失败" }}</strong>
           <p class="mt-1 text-xs text-nexus-secondary">{{ moduleProblem.updated ? "请先保存当前内容，再加载新版。" : "请检查网络后重试。重新加载会丢失未保存的内容。" }}</p>
@@ -150,7 +155,7 @@ function handleToastAction(item: ToastMessage) {
           v-for="item in visibleToasts"
           :key="item.id"
           :data-feedback="item.type"
-          class="pointer-events-auto relative flex items-start justify-between gap-2.5 overflow-hidden rounded-2xl border border-nexus-border-strong bg-nexus-surface/95 py-3.5 pl-4 pr-3 shadow-glass backdrop-blur-xl"
+          class="pointer-events-none relative flex items-start justify-between gap-2.5 overflow-hidden rounded-2xl border border-nexus-border-strong bg-nexus-surface/95 py-3.5 pl-4 pr-3 shadow-glass backdrop-blur-xl"
         >
           <span
             aria-hidden="true"
@@ -182,7 +187,7 @@ function handleToastAction(item: ToastMessage) {
               <button
                 v-if="item.action"
                 type="button"
-                class="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                class="pointer-events-auto mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
                 @click="handleToastAction(item)"
               >
                 <span>{{ item.action.label }}</span>
@@ -193,7 +198,7 @@ function handleToastAction(item: ToastMessage) {
           <button
             type="button"
             aria-label="关闭通知"
-            class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text sm:h-6 sm:w-6"
+            class="pointer-events-auto inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text sm:h-6 sm:w-6"
             @click="ui.dismissToast(item.id)"
           >
             <X class="h-3.5 w-3.5" />

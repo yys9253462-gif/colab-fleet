@@ -4,11 +4,11 @@
 
 ## 第一步：按模态选择清单文件
 
-- 通用大语言模型：`internal/catalog/models/llm.yaml`
-- 无审查大语言模型：`internal/catalog/models/uncensored.yaml`
-- 图像生成模型：`internal/catalog/models/image.yaml`
-- 视频生成模型：`internal/catalog/models/video.yaml`
-- 语音与音乐模型：`internal/catalog/models/audio.yaml`
+- 通用大语言模型：`internal/catalog/models/llm.yaml`（当前 16 款）
+- 无审查大语言模型：`internal/catalog/models/uncensored.yaml`（当前 12 款）
+- 图像生成模型：`internal/catalog/models/image.yaml`（当前 17 款）
+- 视频生成模型：`internal/catalog/models/video.yaml`（当前 8 款）
+- 语音与音乐模型：`internal/catalog/models/audio.yaml`（当前 18 款）
 
 ## 第二步：追加一段模型声明
 
@@ -40,7 +40,7 @@ models:
 
 ## 第三步：校验目录及运行时
 
-当前内置清单受 `ExpectedBuiltinCount = 54` 校验。替换已有模型时保持数量不变。只想加入个人模型时，请使用配方广场的自定义导入功能。正式扩容需要同时评审总数约束及相关测试。
+当前内置清单受 `ExpectedBuiltinCount = 71` 校验（对应五类清单合计 71 款：`llm=16`、`uncensored=12`、`image=17`、`video=8`、`audio=18`）。替换已有模型时保持数量不变。只想加入个人模型时，请使用配方广场的自定义导入功能。正式扩容需要同时评审总数约束及相关测试。
 
 先完成前端构建，再运行以下检查。
 

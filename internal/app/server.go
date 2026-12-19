@@ -43,6 +43,10 @@ const (
 	closeAlertDrainTimeout     = 1500 * time.Millisecond
 	closeTunnelsDefaultTimeout = 3 * time.Second
 	closeControlLoopTimeout    = 500 * time.Millisecond
+	// closeRacerDefaultTimeout 为抢卡停机收尾施加有限硬超时上限（覆盖 5s 等待 + 4s 释放 + 2s 落库 + 余量），防永久死锁。
+	closeRacerDefaultTimeout = 13 * time.Second
+	// closeTrainingCoordWaitTimeout 并行排水超限后留给训练协调组响应取消并交还租约的有界收敛窗。
+	closeTrainingCoordWaitTimeout = 1 * time.Second
 )
 
 // Application 持有二代全量领域服务、底层基础设施与 HTTP 路由实例。
@@ -91,13 +95,16 @@ type Application struct {
 	trainingCoordWG           sync.WaitGroup
 	closeDrainTimeout         time.Duration
 	closeTunnelsTimeout       time.Duration
+	closeRacerTimeout         time.Duration
 	trainingCoordRetry        time.Duration
 	trainingCoordScanInterval time.Duration
 	trainingCoordTTL          time.Duration
 	tunnelInvMu               sync.Mutex
 	tunnelInvState            map[string]int
-	tunnelInvSem              chan struct{}
+	tunnelInvPending          []string
+	tunnelInvWorkers          int
 	lastPubWarnUnix           atomic.Int64
+	v1KeyLimiter              *v1InvalidKeyLimiter
 }
 
 // hasActiveExternalNodeGuard 核验节点当前是否存在未过期的外部维护保护（部署、停机、删卡或节点重置写入的非 claim: 令牌）。
@@ -682,6 +689,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		MCP:          mcpSvc,
 		startedAt:    time.Now(),
 		instanceID:   instanceID,
+		v1KeyLimiter: newV1InvalidKeyLimiter(),
 	}
 	authSvc.SetSessionRevokedHook(func(hash string, others bool) {
 		if others {
@@ -728,14 +736,16 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 // 3. 训练分布式协调锁保持持有直至 Close 阶段一训练协程收尾后释放，防止提前交锁引发状态竞争。
 func (a *Application) MarkShuttingDown() {
 	a.shuttingDown.Store(true)
-	if a.controlCancel != nil {
-		a.controlCancel()
-	}
 	a.workerMu.Lock()
-	if a.workerCancel != nil {
-		a.workerCancel()
-	}
+	controlCancel := a.controlCancel
+	workerCancel := a.workerCancel
 	a.workerMu.Unlock()
+	if controlCancel != nil {
+		controlCancel()
+	}
+	if workerCancel != nil {
+		workerCancel()
+	}
 	if a.remoteCancel != nil {
 		a.remoteCancel()
 	}
@@ -749,7 +759,10 @@ func (a *Application) MarkShuttingDown() {
 		a.Racer.CancelLocalTask("")
 		a.racerStopOnce.Do(func() {
 			a.racerDone = make(chan struct{})
-			go func() { defer close(a.racerDone); a.Racer.Shutdown() }()
+			go func() {
+				defer close(a.racerDone)
+				runSafeBackground("racer-shutdown", a.Racer.Shutdown)
+			}()
 		})
 	}
 	if a.Training != nil {
@@ -811,12 +824,25 @@ func (a *Application) Close() error {
 		drainTimer.Stop()
 	case <-drainTimer.C:
 		log.Printf("[星穹二代] 优雅停机并行收敛达到 %v 上限，继续刷盘计量日志并释放底层资源", drainTimeout)
-		// 即使并行排水已达上限，也确保训练协调锁上下文已被触发取消。
+		// 即使并行排水已达上限，也触发训练协调锁取消并短暂等待其退出，避免关库/关总线后产生并发写异常。
 		a.workerMu.Lock()
-		if a.trainingCoordCancel != nil {
-			a.trainingCoordCancel()
-		}
+		coordCancel := a.trainingCoordCancel
 		a.workerMu.Unlock()
+		if coordCancel != nil {
+			coordCancel()
+			coordDone := make(chan struct{})
+			go func() {
+				a.trainingCoordWG.Wait()
+				close(coordDone)
+			}()
+			coordTimer := time.NewTimer(closeTrainingCoordWaitTimeout)
+			select {
+			case <-coordDone:
+				coordTimer.Stop()
+			case <-coordTimer.C:
+				log.Printf("[星穹二代] 训练协调协程等待退出超过 %v，继续完成底层资源释放", closeTrainingCoordWaitTimeout)
+			}
+		}
 	}
 
 	// 阶段二：关库前刷盘排队中的网关与模型上下文协议异步计量日志。
@@ -824,18 +850,31 @@ func (a *Application) Close() error {
 		a.Gateway.FlushRequestLogs(closeLogFlushTimeout)
 	}
 	// 控制循环在进入停机时已取消。等待退出后再关隧道，禁止迟到的广播发起新任务。
-	if a.controlDone != nil {
+	a.workerMu.Lock()
+	controlDone := a.controlDone
+	a.workerMu.Unlock()
+	if controlDone != nil {
 		timer := time.NewTimer(closeControlLoopTimeout)
 		select {
-		case <-a.controlDone:
+		case <-controlDone:
 			timer.Stop()
 		case <-timer.C:
 			log.Print("集群控制循环仍在退出，已阻止新增失效任务")
 		}
 	}
-	// 不让一般后台任务的 5 秒上限截断抢卡释放回执与超时状态落库。
+	// 不让一般后台任务的 5 秒上限截断抢卡释放回执与超时状态落库，但仍施加有限硬超时上限防止永久死锁。
 	if a.racerDone != nil {
-		<-a.racerDone
+		racerTimeout := a.closeRacerTimeout
+		if racerTimeout <= 0 {
+			racerTimeout = closeRacerDefaultTimeout
+		}
+		racerTimer := time.NewTimer(racerTimeout)
+		select {
+		case <-a.racerDone:
+			racerTimer.Stop()
+		case <-racerTimer.C:
+			log.Printf("[星穹二代] 抢卡收尾等待达到 %v 上限，继续完成告警排水与资源关闭", racerTimeout)
+		}
 	}
 	// 等抢卡收尾与终态事件广播完成后，留出短排水窗将排队与停机期产出的终态告警送出，再退订并关闭总线。
 	a.drainAlertDispatcher(closeAlertDrainTimeout)

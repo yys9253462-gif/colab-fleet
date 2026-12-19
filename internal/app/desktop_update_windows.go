@@ -61,6 +61,7 @@ type desktopUpdateManager struct {
 	stopping            bool
 	active              map[string]*desktopUpdateTask
 	unpersistedFailures map[string]desktopProgress
+	approvedConverged   map[string]string
 }
 
 func newDesktopUpdateManager() *desktopUpdateManager {
@@ -68,7 +69,22 @@ func newDesktopUpdateManager() *desktopUpdateManager {
 		parentCtx:           context.Background(),
 		active:              make(map[string]*desktopUpdateTask),
 		unpersistedFailures: make(map[string]desktopProgress),
+		approvedConverged:   make(map[string]string),
 	}
+}
+
+// approveConvergedOnce 在更新助手被意外中断、但面板已启动目标版本并收敛为 succeeded 时，
+// 按 (数据目录, 版本标签) 去重解除抢卡挂起租约，避免轮询界面重复开库写盘。
+func (m *desktopUpdateManager) approveConvergedOnce(dataDir, tag string) {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	if m.approvedConverged[key] == tag {
+		m.mu.Unlock()
+		return
+	}
+	m.approvedConverged[key] = tag
+	m.mu.Unlock()
+	approveDesktopSuspendedRaces(dataDir)
 }
 
 func desktopUpdateKey(dataDir string) string {
@@ -343,6 +359,7 @@ func inspectPanelUpdate(s core.Settings) panelUpdatePlatform {
 			if !st.InProcess && officialPanelTag(st.Tag) && canonicalPanelVersion(core.Version) == st.Tag {
 				result.State = "succeeded"
 				result.Message = "目标版本已启动，更新助手未写入最终状态。"
+				desktopUpdates.approveConvergedOnce(s.DataDir, st.Tag)
 			}
 		} else if st.PID == os.Getpid() {
 			if fail, ok := desktopUpdates.unpersistedFailure(s.DataDir); ok {
@@ -437,7 +454,34 @@ func desktopGet(ctx context.Context, url string) (*http.Response, error) {
 		res.Body.Close()
 		return nil, fmt.Errorf("GitHub 下载源返回 HTTP %d，请稍后重试", res.StatusCode)
 	}
+	// 为响应体读取施加单次停滞超时，避免 CDN 半开连接卡死整段下载窗口。
+	res.Body = newDesktopIdleTimeoutReader(res.Body, 30*time.Second)
 	return res, nil
+}
+
+type desktopIdleTimeoutReader struct {
+	rc      io.ReadCloser
+	timeout time.Duration
+}
+
+func newDesktopIdleTimeoutReader(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if rc == nil || timeout <= 0 {
+		return rc
+	}
+	return &desktopIdleTimeoutReader{rc: rc, timeout: timeout}
+}
+
+func (r *desktopIdleTimeoutReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(r.timeout, func() { _ = r.rc.Close() })
+	n, err := r.rc.Read(p)
+	if !timer.Stop() && err != nil {
+		return n, errors.New("下载发行文件连接停滞超时，请检查网络后重试")
+	}
+	return n, err
+}
+
+func (r *desktopIdleTimeoutReader) Close() error {
+	return r.rc.Close()
 }
 
 func downloadDesktopRelease(ctx context.Context, tag string, dst *os.File) (string, error) {
@@ -572,6 +616,12 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	}
 	if err := verifyPanelRacesSuspendedInMode(ctx, store, s.Mode); err != nil {
 		return err
+	}
+	// 备份与完整性校验可能持续数分钟；移交助手前再次续期挂起租约，确保原进程退出与新版启动就绪窗口内绝不提前解冻。
+	if refreshedUntil, rErr := renewPanelRacesSuspension(ctx, store); rErr != nil {
+		return fmt.Errorf("移交前续期已挂起抢卡任务租约失败：%w", rErr)
+	} else if refreshedUntil > 0 {
+		renewedUntil = refreshedUntil
 	}
 	var parent windows.Handle
 	err = windows.DuplicateHandle(windows.CurrentProcess(), windows.CurrentProcess(), windows.CurrentProcess(), &parent, windows.SYNCHRONIZE, true, 0)

@@ -15,12 +15,12 @@ const ui = useUiStore();
 const open = ref(false);
 const overlayId = Symbol("font-scale");
 watch(open, visible => {
-  if (visible) pushOverlay(overlayId);
+  if (visible) pushOverlay(overlayId, { lockScroll: false });
   else removeOverlay(overlayId);
 }, { flush: "sync" });
 const rootRef = ref<HTMLElement | null>(null);
 
-function handleOutsideClick(ev: MouseEvent) {
+function handleOutsideClick(ev: Event) {
   if (!open.value) return;
   if (rootRef.value && !rootRef.value.contains(ev.target as Node)) {
     open.value = false;
@@ -36,13 +36,13 @@ function handleKeydown(ev: KeyboardEvent) {
 }
 
 onMounted(() => {
-  window.addEventListener("mousedown", handleOutsideClick);
+  window.addEventListener("pointerdown", handleOutsideClick);
   window.addEventListener("keydown", handleKeydown, true);
 });
 
 onBeforeUnmount(() => {
   removeOverlay(overlayId);
-  window.removeEventListener("mousedown", handleOutsideClick);
+  window.removeEventListener("pointerdown", handleOutsideClick);
   window.removeEventListener("keydown", handleKeydown, true);
 });
 

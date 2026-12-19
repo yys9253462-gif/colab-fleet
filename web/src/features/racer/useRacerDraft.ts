@@ -1,6 +1,7 @@
 import { computed, reactive, ref, watch, type Ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useDraftStore } from "@/shared/stores/draftStore";
+import { safeLocal } from "@/shared/utils/safeStorage";
 
 export const GPU_TIERS = [
   { id: "G4-Blackwell-96GB", shortName: "G4-Blackwell", vram: "96 GB", badge: "旗舰" },
@@ -108,7 +109,7 @@ export function pruneUnavailableRegions(selected: readonly string[], availableCo
 
 function readRegionPrefs(): RacerRegionPrefs | null {
   try {
-    const raw = localStorage.getItem(REGION_PREFS_KEY);
+    const raw = safeLocal.getItem(REGION_PREFS_KEY);
     if (!raw) return fallbackRegionPrefs;
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object") return fallbackRegionPrefs;
@@ -119,10 +120,9 @@ function readRegionPrefs(): RacerRegionPrefs | null {
 }
 
 function saveRegionPrefs(prefs: RacerRegionPrefs): void {
-  try {
-    localStorage.setItem(REGION_PREFS_KEY, JSON.stringify(prefs));
+  if (safeLocal.setItem(REGION_PREFS_KEY, JSON.stringify(prefs))) {
     fallbackRegionPrefs = null;
-  } catch {
+  } else {
     fallbackRegionPrefs = { ...prefs, regionCodes: prefs.regionCodes ? [...prefs.regionCodes] : undefined };
   }
 }

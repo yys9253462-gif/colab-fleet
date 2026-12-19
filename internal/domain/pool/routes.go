@@ -160,7 +160,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		out.Body.OK = true
 		out.Body.NodeID = input.ID
 		if input.Force {
-			out.Body.Message = "已强制移除本地算力节点记录（未向云端发送停卡请求）"
+			out.Body.Message = "已强制移除本地算力节点记录（未向云端发送停卡请求，如云端实例尚未确认停机可能仍在计费，请核对官方会话或待核对提示）"
 		} else {
 			out.Body.Message = "已安全移除算力节点记录"
 		}

@@ -4,6 +4,7 @@ package core
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const redactedPlaceholder = "[已脱敏]"
@@ -18,21 +19,21 @@ var (
 	// 查询串与表单敏感参数起始前缀（以 ? 或 & 引导）：配合扫描器处理含分号的口令尾部，避免提前截断漏尾。
 	urlQuerySecretPrefixRe = regexp.MustCompile(`(?i)[?&](?:colab-runtime-proxy-token|client_secret|code|access_token|refresh_token|id_token|api_key|apikey|sslpassword|password|passwd|pwd|token|key|secret)=`)
 
-	// 非查询串位置的独立键值或表单起始参数前缀（如表单体首项 client_secret=... 或独立日志 access_token=...），配合分号前瞻扫描防截断漏尾。
-	standaloneKVSecretPrefixRe = regexp.MustCompile(`(?i)(^|[\s"'(\[{,;，；])((?:colab-runtime-proxy-token|client_secret|access_token|refresh_token|id_token)=)`)
+	// 非查询串位置的独立键值或表单起始参数前缀（如表单体首项 client_secret=... 或独立日志 api_key=...），配合分号与引号扫描防截断漏尾。
+	standaloneKVSecretPrefixRe = regexp.MustCompile(`(?i)(^|[\s"'(\[{,;，；])((?:colab-runtime-proxy-token|client_secret|access_token|refresh_token|id_token|api_key|apikey|api-key|hf_token|secret|access_key)[ \t]*=[ \t]*)`)
 
 	// 独立位置的 code=... 参数前缀（需排除常见 1~3 位数字状态码/退出码，避免误伤错误日志）。
 	standaloneCodeSecretPrefixRe = regexp.MustCompile(`(?i)(^|[\s"'(\[{,;，；])(code=)`)
 	shortNumericCodeRe           = regexp.MustCompile(`^-?\d{1,3}$`)
 
 	// JSON 字符串形式的敏感字段（支持转义引号与尾部转义反斜杠，避免提前截断并保持 JSON 合法）。
-	jsonSecretFieldRe = regexp.MustCompile(`(?i)("(?:client_secret|x-api-key|x-goog-colab-token|proxy-authorization|set-cookie|cookie|sslpassword|password|passwd|refresh_token|access_token)"[ \t]*:[ \t]*")((?:\\.|[^"\\\r\n])+)(")`)
+	jsonSecretFieldRe = regexp.MustCompile(`(?i)("(?:client_secret|x-api-key|x-goog-colab-token|proxy-authorization|set-cookie|cookie|sslpassword|password|passwd|refresh_token|access_token|id_token|api_key|apikey|api-key|secret|hf_token|access_key)"[ \t]*:[ \t]*")((?:\\.|[^"\\\r\n])+)(")`)
 
 	// HTTP 鉴权头（Bearer / Basic），仅匹配水平空白，避免跨行误吞下一行日志。
 	authHeaderSecretRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)([ \t]+)(\[已脱敏\]|[^\s,'"` + "`" + `<>)\]},;，；。）】]+)`)
 
-	// x-api-key / x-goog-colab-token 请求头或键值对起始前缀（配合扫描器统一处理引号、切片与含方括号的无引号值）。
-	headerTokenPrefixRe = regexp.MustCompile(`(?i)\b(?:x-api-key|x-goog-colab-token)[ \t]*([:=])[ \t]*`)
+	// x-api-key / x-goog-colab-token / api_key / hf_token 请求头或冒号键值对起始前缀（配合扫描器统一处理引号、切片与含方括号的无引号值）。
+	headerTokenPrefixRe = regexp.MustCompile(`(?i)\b(?:x-api-key|x-goog-colab-token|api_key|apikey|api-key|hf_token)[ \t]*([:=])[ \t]*`)
 
 	// Cookie / Set-Cookie / Proxy-Authorization 协议头起始匹配（仅水平空白，严禁跨行）。
 	multiValHeaderStartRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_\-])(set-cookie|cookie|proxy-authorization)([ \t]*:[ \t]*)`)
@@ -51,6 +52,7 @@ var (
 			`|\bnxt_[A-Za-z0-9_\-]{6,})` +
 			// Hugging Face 令牌为小写 hf_ 加字母数字，区分大小写且不含下划线（也不会误伤 hf_hub_download 这类函数名），避免误伤 HF_HUB_OFFLINE 等环境变量名。
 			`|\bhf_[A-Za-z0-9]{8,}` +
+			`|\bAIza[0-9A-Za-z_\-]{20,}` +
 			`|\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b` +
 			`|\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,}`,
 	)
@@ -91,6 +93,47 @@ func RedactSecretsForBackup(s string) string {
 	return redactSecretsWithOptions(s, redactOptions{backupScriptMode: true})
 }
 
+// TruncateRunes 按 UTF-8 Unicode 字符（rune）安全截断文本，绝不切碎多字节中文字符导致非法 UTF-8 字节。
+// maxRunes <= 0 时返回空串；未超过上限时原样返回零额外分配。
+func TruncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// TruncateRunesWithSuffix 按 UTF-8 字符安全截断文本并在发生截断时追加后缀（如 "..."）；未超限时原样返回。
+func TruncateRunesWithSuffix(s string, maxRunes int, suffix string) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	return TruncateRunes(s, maxRunes) + suffix
+}
+
+// RedactAndTruncateRunes 先执行全量统一凭据脱敏，再按 UTF-8 字符上限安全截断，
+// 从根源杜绝「先截断砍掉 JWT 尾段或代理 @ 再脱敏」导致的半截凭据明文泄露与非法 UTF-8。
+// maxRunes <= 0 时仅脱敏不截断。
+func RedactAndTruncateRunes(s string, maxRunes int) string {
+	redacted := RedactSecrets(s)
+	if maxRunes <= 0 {
+		return redacted
+	}
+	return TruncateRunes(redacted, maxRunes)
+}
+
 func redactSecretsWithOptions(s string, opt redactOptions) string {
 	if s == "" {
 		return ""
@@ -110,7 +153,7 @@ func redactSecretsWithOptions(s string, opt redactOptions) string {
 		}
 		return sub[1] + sub[2] + redactedPlaceholder
 	})
-	out = redactHeaderTokenValues(out)
+	out = redactHeaderTokenValues(out, opt.backupScriptMode)
 	out = standaloneTokenRe.ReplaceAllString(out, redactedPlaceholder)
 	out = googleRefreshTokenRe.ReplaceAllString(out, "${1}"+redactedPlaceholder)
 	return out
@@ -201,9 +244,10 @@ func redactHTTPHeaderValue(headerName, val string) string {
 	return redactedPlaceholder
 }
 
-// redactHeaderTokenValues 统一脱敏 x-api-key 与 x-goog-colab-token 的带引号值、Go http.Header 切片（含截断未闭合切片）
-// 以及含普通方括号的无引号值，同时保留外层容器括号。
-func redactHeaderTokenValues(s string) string {
+// redactHeaderTokenValues 统一脱敏 x-api-key、x-goog-colab-token、api_key 与 hf_token 的带引号值、
+// Go http.Header 切片（含截断未闭合切片）以及含普通方括号的无引号值，同时保留外层容器括号。
+// 备份脚本模式下对等号赋值遵循 Shell 环境变量占位（$VAR/${VAR}/"$VAR"/"${VAR}"）与空引号豁免。
+func redactHeaderTokenValues(s string, backupScriptMode bool) string {
 	matches := headerTokenPrefixRe.FindAllStringSubmatchIndex(s, -1)
 	if len(matches) == 0 {
 		return s
@@ -224,6 +268,9 @@ func redactHeaderTokenValues(s string) string {
 		case '"', '\'':
 			quote := s[valStart]
 			end, closed := scanFreeTextQuotedEnd(s, valStart, quote, quote == '"')
+			if backupScriptMode && sep == "=" && closed && isBackupExemptQuotedValue(s, valStart, end, quote) {
+				continue
+			}
 			if closed {
 				if end <= valStart+2 {
 					continue
@@ -262,6 +309,11 @@ func redactHeaderTokenValues(s string) string {
 			out.WriteString(redactedPlaceholder)
 			last = valEnd
 		default:
+			if backupScriptMode && sep == "=" {
+				if _, ok := matchShellEnvVarPlaceholderAt(s, valStart); ok {
+					continue
+				}
+			}
 			valEnd := scanHeaderPlainTokenEnd(s, valStart)
 			if valEnd <= valStart {
 				continue
@@ -407,10 +459,10 @@ func redactStandaloneKVSecrets(s string, prefixRe *regexp.Regexp, skipShortNumer
 			continue
 		}
 		valStart := m[1]
+		if valStart >= len(s) {
+			continue
+		}
 		if backupScriptMode {
-			if valStart >= len(s) {
-				continue
-			}
 			// 备份脚本模式下，带引号值留给上层备份行内赋值扫描器按引号规则统一处理（含空引号与 "$VAR" 豁免），
 			// 无引号独立标准环境变量占位（$VAR/${VAR}）直接豁免不脱敏；含花括号或引号拼接的非标准值一并扫完防残留右花括号。
 			if s[valStart] == '"' || s[valStart] == '\'' {
@@ -419,6 +471,28 @@ func redactStandaloneKVSecrets(s string, prefixRe *regexp.Regexp, skipShortNumer
 			if _, ok := matchShellEnvVarPlaceholderAt(s, valStart); ok {
 				continue
 			}
+		} else if s[valStart] == '"' || s[valStart] == '\'' {
+			// 非备份模式下安全脱敏行内带引号赋值（如 hf_token="xxx"、secret='yyy'），保留空引号与引号包裹边界。
+			quote := s[valStart]
+			end, closed := scanFreeTextQuotedEnd(s, valStart, quote, quote == '"')
+			if closed {
+				if end <= valStart+2 {
+					continue
+				}
+				inner := s[valStart+1 : end-1]
+				if skipShortNumeric && shortNumericCodeRe.MatchString(inner) {
+					continue
+				}
+				out.WriteString(s[last : valStart+1])
+				out.WriteString(redactedPlaceholder)
+				out.WriteByte(quote)
+				last = end
+			} else if end > valStart+1 {
+				out.WriteString(s[last : valStart+1])
+				out.WriteString(redactedPlaceholder)
+				last = end
+			}
+			continue
 		}
 		var valEnd int
 		if backupScriptMode {

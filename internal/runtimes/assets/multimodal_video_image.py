@@ -1,5 +1,7 @@
 @app.get("/health")
 async def health():  # 异步：不占用推理请求所在的线程池，队列积压时探针仍能及时响应
+    started = globals().get("_CURRENT_TASK_STARTED_AT")
+    in_flight_s = round(max(0.0, time.monotonic() - started), 1) if isinstance(started, (int, float)) else 0.0
     payload = {
         "status": "ok" if (_PIPELINE is not None or not EAGER_LOAD) else ("error" if _LOAD_ERROR else "loading"),
         "model": MODEL_ID,
@@ -8,6 +10,8 @@ async def health():  # 异步：不占用推理请求所在的线程池，队列
         "backend": _PIPELINE_KIND or MODALITY,
         "load_error": _LOAD_ERROR,
         "fallback": _FALLBACK_NOTE or None,
+        "builtin_pe_enabled": globals().get("_BUILTIN_PE_ENABLED"),
+        "in_flight_seconds": in_flight_s,
     }
     if EAGER_LOAD:
         if _LOAD_ERROR:
@@ -21,14 +25,7 @@ async def health():  # 异步：不占用推理请求所在的线程池，队列
 async def list_models() -> Dict[str, Any]:
     return {
         "object": "list",
-        "data": [
-            {
-                "id": MODEL_ID,
-                "object": "model",
-                "created": int(time.time()),
-                "owned_by": "colab-nexus",
-            }
-        ],
+        "data": [{"id": MODEL_ID, "object": "model", "created": int(time.time()), "owned_by": "colab-nexus"}],
     }
 
 
@@ -46,6 +43,7 @@ def _build_image_call_kwargs(
     pipe_kind: str = "",
 ) -> Dict[str, Any]:
     low_id = MODEL_ID.lower()
+    repo_toks = _repo_name_tokens(low_id) if "_repo_name_tokens" in globals() else set(low_id.rsplit("/", 1)[-1].replace("_", "-").replace(".", "-").split("-"))
     cls_name = _PIPELINE_CLS_NAME or type(pipe).__name__
     kw: Dict[str, Any] = {"prompt": prompt, "width": w, "height": h}
     neg = (req_negative_prompt or "").strip() if req_negative_prompt is not None else ""
@@ -57,24 +55,20 @@ def _build_image_call_kwargs(
         kw.update(flagship_kw)
     elif cls_name == "ZImagePipeline" or "z-image" in low_id:
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
-        if "turbo" in low_id:
-            # Z-Image-Turbo 蒸馏模型官方明确要求 guidance_scale=0.0
+        if "turbo" in repo_toks:
             kw["guidance_scale"] = 0.0
         else:
-            # Z-Image 非蒸馏原版默认 CFG=4.0，支持热调与反向提示词覆盖
             kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 4.0
             kw["cfg_normalization"] = False
             if neg:
                 kw["negative_prompt"] = neg
     elif "sdxl-turbo" in low_id or "sdxl_turbo" in low_id:
-        # SDXL-Turbo 蒸馏模型官方要求 guidance_scale=0.0，默认 4 步并兼容用户显式指定 1~8 步小步数
         raw_steps = req_steps if req_steps is not None else (DEFAULT_STEPS if DEFAULT_STEPS <= 8 else 4)
         kw["num_inference_steps"] = max(1, min(8, int(raw_steps)))
         kw["guidance_scale"] = 0.0
     elif cls_name == "Flux2KleinPipeline" or "flux.2-klein" in low_id:
-        # FLUX.2-klein 蒸馏模型官方要求 guidance_scale=1.0；非蒸馏 base 版默认 CFG=4.0
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
-        if _MODEL_INDEX_META.get("is_distilled") is not False and "base" not in low_id:
+        if _MODEL_INDEX_META.get("is_distilled") is not False and "base" not in repo_toks:
             kw["guidance_scale"] = 1.0
         else:
             kw["guidance_scale"] = float(req_guidance_scale) if req_guidance_scale is not None else 4.0
@@ -98,17 +92,17 @@ def _build_image_call_kwargs(
             kw["negative_prompt"] = neg
     else:
         kw["num_inference_steps"] = max(1, req_steps if req_steps is not None else DEFAULT_STEPS)
-        if "turbo" in low_id or "schnell" in low_id:
+        is_fast = "turbo" in repo_toks or "schnell" in repo_toks
+        if is_fast:
             kw["guidance_scale"] = 0.0
         elif req_guidance_scale is not None:
             kw["guidance_scale"] = float(req_guidance_scale)
-        if neg and "turbo" not in low_id and "schnell" not in low_id:
+        if neg and not is_fast:
             kw["negative_prompt"] = neg
 
     gen = _build_torch_generator(req_seed)
     if gen is not None:
         kw["generator"] = gen
-    # ModularPipeline.__call__ 通过 **kwargs 透传各块输入，直接保留已验证字典；标准 Diffusers 管线按签名安全过滤
     if pipe_kind.startswith("modular_"):
         return kw
     return _filter_kwargs_for_callable(pipe.__call__, kw)
@@ -118,6 +112,9 @@ def _build_image_call_kwargs(
 def gen_images(req: _ImgReq) -> Any:
     if MODALITY != "image":
         raise HTTPException(status_code=400, detail=f"当前服务模态为 {MODALITY}，不支持图像生成")
+    norm_fmt = (req.response_format or "b64_json").strip().lower()
+    if norm_fmt not in {"b64_json", "url"}:
+        raise HTTPException(status_code=422, detail="不支持的 response_format（仅支持 b64_json 或 url）")
     try:
         return _run_on_gpu_thread(_gen_images_impl, req)
     except HTTPException:
@@ -135,39 +132,57 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
     if req.height is not None:
         h = _align_multiple(req.height, 16, lo=256, hi=2048)
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
+    norm_fmt = (req.response_format or "b64_json").strip().lower()
+    raw_imgs: List[Tuple[Any, str]] = []
+    pe_skipped = False
     with _LOCK:
         pipe, pipe_kind = _load_pipeline_locked()
-        items = []
         call_kw = _build_image_call_kwargs(
-            pipe,
-            req.prompt,
-            w,
-            h,
-            req_steps=req_steps,
-            req_guidance_scale=req.guidance_scale,
-            req_seed=req.seed,
-            req_negative_prompt=req.negative_prompt,
-            req_true_cfg_scale=req.true_cfg_scale,
-            req_enhance_prompt=req.enhance_prompt,
-            pipe_kind=pipe_kind,
+            pipe, req.prompt, w, h,
+            req_steps=req_steps, req_guidance_scale=req.guidance_scale, req_seed=req.seed,
+            req_negative_prompt=req.negative_prompt, req_true_cfg_scale=req.true_cfg_scale,
+            req_enhance_prompt=req.enhance_prompt, pipe_kind=pipe_kind,
         )
+        is_flux3 = pipe_kind in {"modular_flux3_distilled", "modular_flux3"}
+        # 对齐 FLUX.3 扩写：显式 enhance_prompt=False 时临时摘除 prompt_upsampler 防二次改写；
+        # 显式 enhance_prompt=True 但内置扩写器已关闭时打标回报，不再静默双向跳过。
+        saved_upsampler = None
+        sub_blocks = _flux3_sub_blocks(pipe) if (is_flux3 and callable(globals().get("_flux3_sub_blocks"))) else None
+        if is_flux3 and req.enhance_prompt is False and sub_blocks is not None and "prompt_upsampler" in sub_blocks:
+            saved_upsampler = sub_blocks.pop("prompt_upsampler", None)
+        if is_flux3 and req.enhance_prompt is True and globals().get("_BUILTIN_PE_ENABLED") is False:
+            pe_skipped = True
         try:
             import torch as _infer_torch
             infer_ctx_fn = getattr(_infer_torch, "inference_mode", None)
         except Exception:
             infer_ctx_fn = None
-        for _i in range(req.n):
-            with (infer_ctx_fn() if callable(infer_ctx_fn) else nullcontext()):
-                out = pipe(**call_kw)
-            img, revised_prompt = _extract_image_and_revised_prompt(out, req.prompt)
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            entry: Dict[str, Any] = {"b64_json": b64, "revised_prompt": revised_prompt}
-            if req.response_format == "url":
-                entry["url"] = f"data:image/png;base64,{b64}"
-            items.append(entry)
-    return {"created": int(time.time()), "model": req.model or MODEL_ID, "data": items}
+        try:
+            for _i in range(req.n):
+                with (infer_ctx_fn() if callable(infer_ctx_fn) else nullcontext()):
+                    out = pipe(**call_kw)
+                img, revised_prompt = _extract_image_and_revised_prompt(out, req.prompt)
+                if img is None or not hasattr(img, "save"):
+                    raise HTTPException(status_code=502, detail="生图模型未返回有效图像对象")
+                raw_imgs.append((img, revised_prompt))
+        finally:
+            if saved_upsampler is not None and sub_blocks is not None:
+                sub_blocks["prompt_upsampler"] = saved_upsampler
+
+    items = []
+    for img, revised_prompt in raw_imgs:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        entry: Dict[str, Any] = {"b64_json": b64, "revised_prompt": revised_prompt}
+        if norm_fmt == "url":
+            entry["url"] = f"data:image/png;base64,{b64}"
+        items.append(entry)
+    resp: Dict[str, Any] = {"created": int(time.time()), "model": req.model or MODEL_ID, "data": items}
+    if pe_skipped:
+        resp["builtin_pe_enabled"] = False
+        resp["x_nexus_pe_skipped"] = True
+    return resp
 
 
 def _normalize_video_audio_tensor(audio: Any) -> Any:
@@ -175,12 +190,10 @@ def _normalize_video_audio_tensor(audio: Any) -> Any:
     import torch
 
     aud_tensor = audio if hasattr(audio, "detach") else torch.as_tensor(audio)
-    if hasattr(aud_tensor, "detach"):
-        aud_tensor = aud_tensor.detach()
-    if hasattr(aud_tensor, "float"):
-        aud_tensor = aud_tensor.float()
-    if hasattr(aud_tensor, "cpu"):
-        aud_tensor = aud_tensor.cpu()
+    for attr in ("detach", "float", "cpu"):
+        fn = getattr(aud_tensor, attr, None)
+        if callable(fn):
+            aud_tensor = fn()
     while hasattr(aud_tensor, "ndim") and aud_tensor.ndim > 2:
         aud_tensor = aud_tensor[0]
     if hasattr(aud_tensor, "ndim") and aud_tensor.ndim == 1:
@@ -193,27 +206,30 @@ def _normalize_video_audio_tensor(audio: Any) -> Any:
     return aud_tensor
 
 
-def _export_video_bytes(frames: Any, fps: int, audio: Any = None, audio_sr: Optional[int] = None) -> bytes:
+def _export_video_bytes(frames: Any, fps: int, audio: Any = None, audio_sr: Optional[int] = None, drop_flag: Optional[List[bool]] = None) -> bytes:
     from diffusers import utils as dutils
 
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+    run_d = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+    tmp_dir = run_d if (run_d and Path(run_d).is_dir() and not Path(run_d).is_symlink()) else None
+    with tempfile.NamedTemporaryFile(dir=tmp_dir, prefix="vid_", suffix=".mp4", delete=False) as tf:
         tmp_mp4 = tf.name
+    if os.name == "posix":
+        try:
+            os.chmod(tmp_mp4, 0o600)
+        except OSError:
+            pass
     try:
         encoded = False
         if audio is not None and hasattr(dutils, "encode_video"):
             try:
                 aud_tensor = _normalize_video_audio_tensor(audio)
-                dutils.encode_video(
-                    frames,
-                    fps=int(fps),
-                    output_path=tmp_mp4,
-                    audio=aud_tensor,
-                    audio_sample_rate=int(audio_sr or 24000),
-                )
+                dutils.encode_video(frames, fps=int(fps), output_path=tmp_mp4, audio=aud_tensor, audio_sample_rate=int(audio_sr or 24000))
                 if Path(tmp_mp4).is_file() and Path(tmp_mp4).stat().st_size > 128:
                     encoded = True
             except Exception as enc_exc:
                 print(f"[星穹多模态] 音画合并编码回退纯视频导出：{type(enc_exc).__name__}: {enc_exc}", flush=True)
+                if drop_flag is not None:
+                    drop_flag.append(True)
         if not encoded:
             dutils.export_to_video(frames, tmp_mp4, fps=int(fps))
         return Path(tmp_mp4).read_bytes()
@@ -276,201 +292,177 @@ def _resolve_video_wh(
     return _align_multiple(raw_w, multiple, lo=lo, hi=hi), _align_multiple(raw_h, multiple, lo=lo, hi=hi)
 
 
+def _extract_video_frames(out: Any, vids: Any = None) -> Any:
+    cand = vids if vids is not None else (getattr(out, "frames", None) if hasattr(out, "frames") else out)
+    if isinstance(cand, (list, tuple)):
+        if not cand:
+            raise HTTPException(status_code=502, detail="视频模型未返回有效帧序列")
+        frames = cand[0]
+    else:
+        frames = cand
+    if frames is None or (hasattr(frames, "__len__") and len(frames) == 0):
+        raise HTTPException(status_code=502, detail="视频模型未返回有效帧序列")
+    return frames
+
+
+def _parse_audio_sr(sr_raw: Any, default: int = 24000) -> int:
+    if isinstance(sr_raw, (list, tuple)):
+        sr_raw = sr_raw[0] if sr_raw else None
+    if sr_raw is None or isinstance(sr_raw, bool):
+        return default
+    try:
+        val = int(sr_raw)
+        return val if 8000 <= val <= 192000 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _norm_audio_track(aud_raw: Any) -> Any:
+    if aud_raw is None:
+        return None
+    if isinstance(aud_raw, (list, tuple)):
+        return aud_raw[0] if aud_raw else None
+    return aud_raw
+
+
 def _gen_videos_impl(req: _VidReq) -> Dict[str, Any]:
-    fields_set = getattr(req, "model_fields_set", set()) or set()
-    req_frames = (
-        int(req.num_frames)
-        if (req.num_frames is not None and "frames" not in fields_set)
-        else int(req.frames)
-    )
+    fields_set = getattr(req, "model_fields_set", None)
+    if fields_set is None:
+        fields_set = getattr(req, "__fields_set__", set()) or set()
+    req_frames = int(req.num_frames) if (req.num_frames is not None and "frames" not in fields_set) else int(req.frames)
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
     eff_steps = max(1, int(req_steps)) if req_steps is not None else max(1, int(DEFAULT_STEPS))
-    eff_req_w = req.width
-    eff_req_h = req.height
+    eff_req_w, eff_req_h = req.width, req.height
     if (eff_req_w is None or eff_req_h is None) and req.resolution:
         res_w, res_h = _parse_optional_wh(req.resolution)
         if eff_req_w is None and res_w is not None:
             eff_req_w = res_w
         if eff_req_h is None and res_h is not None:
             eff_req_h = res_h
+    neg = (req.negative_prompt or "").strip() if getattr(req, "negative_prompt", None) else ""
     vid_gen = _build_torch_generator(req.seed)
     actual_frames = req_frames
+    w, h = 768, 512
+    audio_track, audio_sr = None, 24000
     with _LOCK:
         pipe, kind = _load_pipeline_locked()
         cls_name = _PIPELINE_CLS_NAME or type(pipe).__name__
         low_id = MODEL_ID.lower()
-        audio_track = None
-        audio_sr = 24000
-
         with _torch_inference_ctx():
             if kind == "modular_minimax_h3":
                 if req_steps is not None and req_steps < 2:
                     raise HTTPException(status_code=422, detail="MiniMax-H3 视频生成至少需要 2 个推理步数")
                 eff_steps = max(2, eff_steps)
-                # MiniMax-H3 为 CFG 蒸馏模型：严禁传 guidance_scale / negative_prompt，帧数须对齐 17*n + 5 且 >= 124，宽高 32 倍数
                 actual_frames = _align_minimax_frames(req_frames)
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 960, 544, 32, lo=256, hi=1920)
                 h3_kw: Dict[str, Any] = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "num_inference_steps": eff_steps,
-                    "output": ["videos", "audio", "sampling_rate"],
+                    "prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h,
+                    "num_inference_steps": eff_steps, "output": ["videos", "audio", "sampling_rate"],
                 }
                 if vid_gen is not None:
                     h3_kw["generator"] = vid_gen
                 out = pipe(**h3_kw)
                 vids = out["videos"] if isinstance(out, dict) else getattr(out, "videos", None)
-                frames = vids[0] if vids is not None else (out.frames[0] if hasattr(out, "frames") else out[0])
-                aud_raw = out.get("audio") if isinstance(out, dict) else getattr(out, "audio", None)
-                if aud_raw is not None:
-                    audio_track = aud_raw[0] if isinstance(aud_raw, (list, tuple)) and aud_raw else aud_raw
-                sr_raw = out.get("sampling_rate") if isinstance(out, dict) else getattr(out, "sampling_rate", None)
-                if sr_raw:
-                    audio_sr = int(sr_raw)
+                frames = _extract_video_frames(out, vids)
+                audio_track = _norm_audio_track(out.get("audio") if isinstance(out, dict) else getattr(out, "audio", None))
+                audio_sr = _parse_audio_sr(out.get("sampling_rate") if isinstance(out, dict) else getattr(out, "sampling_rate", None), 24000)
             elif cls_name == "LTX2Pipeline" or "ltx-2" in low_id:
-                # LTX-2.5 音画视频：vae_scale_factors=[8,32,32]，帧数严格 8*n+1，宽高 32 倍数
                 actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                raw_kw: Dict[str, Any] = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "frame_rate": float(req.fps),
-                }
-                if any(tok in low_id for tok in ("ltx-2.5", "distilled", "fp8")):
-                    raw_kw.update(
-                        {
-                            "guidance_scale": 1.0,
-                            "audio_guidance_scale": 1.0,
-                            "stg_scale": 0.0,
-                            "audio_stg_scale": 0.0,
-                            "modality_scale": 1.0,
-                            "audio_modality_scale": 1.0,
-                        }
-                    )
-                    if req_steps is not None or eff_steps != 8:
-                        raw_kw["num_inference_steps"] = eff_steps
-                    else:
+                raw_kw: Dict[str, Any] = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "frame_rate": float(req.fps)}
+                if any(tok in low_id for tok in ("ltx-2.5", "distilled")):
+                    raw_kw.update({"guidance_scale": 1.0, "audio_guidance_scale": 1.0, "stg_scale": 0.0, "audio_stg_scale": 0.0, "modality_scale": 1.0, "audio_modality_scale": 1.0})
+                    if eff_steps == 8:
                         try:
                             from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
-                            raw_kw["sigmas"] = list(DISTILLED_SIGMA_VALUES)
+                            if "sigmas" in _filter_kwargs_for_callable(pipe.__call__, {"sigmas": []}):
+                                raw_kw["sigmas"] = list(DISTILLED_SIGMA_VALUES)
+                            else:
+                                raw_kw["num_inference_steps"] = eff_steps
                         except Exception:
                             raw_kw["num_inference_steps"] = eff_steps
+                    else:
+                        raw_kw["num_inference_steps"] = eff_steps
                 else:
                     raw_kw["num_inference_steps"] = eff_steps
                     if req.guidance_scale is not None:
                         raw_kw["guidance_scale"] = float(req.guidance_scale)
+                    if neg:
+                        raw_kw["negative_prompt"] = neg
                 if vid_gen is not None:
                     raw_kw["generator"] = vid_gen
                 out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                frames = out.frames[0] if hasattr(out, "frames") else out[0]
-                aud_raw = getattr(out, "audio", None)
-                if aud_raw is not None:
-                    audio_track = aud_raw[0] if isinstance(aud_raw, (list, tuple)) and aud_raw else aud_raw
-                voc = getattr(pipe, "vocoder", None)
-                voc_cfg = getattr(voc, "config", None)
-                if voc_cfg is not None and getattr(voc_cfg, "output_sampling_rate", None):
-                    audio_sr = int(voc_cfg.output_sampling_rate)
+                frames = _extract_video_frames(out)
+                audio_track = _norm_audio_track(getattr(out, "audio", None))
+                voc_cfg = getattr(getattr(pipe, "vocoder", None), "config", None)
+                audio_sr = _parse_audio_sr(getattr(voc_cfg, "output_sampling_rate", None), 24000)
             elif cls_name == "LTXPipeline" or ("ltx-video" in low_id and "ltx-2" not in low_id):
-                # 经典 Lightricks/LTX-Video：帧数 8*n+1，宽高 32 倍数（尊重 DEFAULT_STEPS / DEFAULT_RESOLUTION）
                 actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                raw_kw = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "num_inference_steps": eff_steps,
-                }
+                raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
                 if req.guidance_scale is not None:
                     raw_kw["guidance_scale"] = float(req.guidance_scale)
+                if neg:
+                    raw_kw["negative_prompt"] = neg
                 if vid_gen is not None:
                     raw_kw["generator"] = vid_gen
                 out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                frames = out.frames[0] if hasattr(out, "frames") else out[0]
+                frames = _extract_video_frames(out)
             elif cls_name == "Kandinsky5T2VPipeline" or "kandinsky-5" in low_id:
-                # Kandinsky-5.0-T2V-Lite：帧数 4*n+1（支持至 121 帧），宽高 32 倍数，CFG=5.0
                 actual_frames = _align_mod_plus_one(req_frames, 4, 9, 121)
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                raw_kw = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "num_inference_steps": eff_steps,
-                    "guidance_scale": float(req.guidance_scale) if req.guidance_scale is not None else 5.0,
-                }
+                raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps,
+                          "guidance_scale": float(req.guidance_scale) if req.guidance_scale is not None else 5.0}
+                if neg:
+                    raw_kw["negative_prompt"] = neg
                 if vid_gen is not None:
                     raw_kw["generator"] = vid_gen
                 out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                frames = out.frames[0] if hasattr(out, "frames") else out[0]
+                frames = _extract_video_frames(out)
             elif cls_name == "HeliosPyramidPipeline" or "helios" in low_id:
-                # Helios-Distilled 14B 实时长视频：帧数 4*n+1，宽高 16 倍数
                 actual_frames = _align_mod_plus_one(req_frames, 4, 9, 241)
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 640, 384, 16, lo=256, hi=1280)
-                raw_kw = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "num_inference_steps": eff_steps,
-                }
+                raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
                 if vid_gen is not None:
                     raw_kw["generator"] = vid_gen
                 out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                frames = out.frames[0] if hasattr(out, "frames") else out[0]
+                frames = _extract_video_frames(out)
             elif cls_name == "WanPipeline" or "wan2." in low_id:
-                # Wan2.1 / Wan2.2：帧数严格 4*n+1，宽高 16 倍数，尊重 DEFAULT_STEPS / DEFAULT_RESOLUTION
                 actual_frames = _align_mod_plus_one(req_frames, 4, 9, 161)
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 832, 480, 16, lo=256, hi=1280)
-                raw_kw = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "num_inference_steps": eff_steps,
-                }
+                raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
                 if req.guidance_scale is not None:
                     raw_kw["guidance_scale"] = float(req.guidance_scale)
+                if neg:
+                    raw_kw["negative_prompt"] = neg
                 if vid_gen is not None:
                     raw_kw["generator"] = vid_gen
                 out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                frames = out.frames[0] if hasattr(out, "frames") else out[0]
+                frames = _extract_video_frames(out)
             else:
                 actual_frames = req_frames
                 w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 16, lo=256, hi=2048)
-                raw_kw = {
-                    "prompt": req.prompt,
-                    "num_frames": actual_frames,
-                    "width": w,
-                    "height": h,
-                    "num_inference_steps": eff_steps,
-                }
+                raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
                 if req.guidance_scale is not None:
                     raw_kw["guidance_scale"] = float(req.guidance_scale)
+                if neg:
+                    raw_kw["negative_prompt"] = neg
                 if vid_gen is not None:
                     raw_kw["generator"] = vid_gen
                 out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                frames = out.frames[0] if hasattr(out, "frames") else out[0]
+                frames = _extract_video_frames(out)
 
-        raw_mp4 = _export_video_bytes(frames, req.fps, audio=audio_track, audio_sr=audio_sr)
+    drop_flag: List[bool] = []
+    raw_mp4 = _export_video_bytes(frames, req.fps, audio=audio_track, audio_sr=audio_sr, drop_flag=drop_flag)
     b64 = base64.b64encode(raw_mp4).decode("ascii")
+    entry: Dict[str, Any] = {"b64_json": b64, "frames": actual_frames, "fps": req.fps, "width": w, "height": h, "mime_type": "video/mp4"}
+    if drop_flag:
+        entry["audio_dropped"] = True
     return {
         "id": f"vid-{uuid.uuid4().hex[:12]}",
         "object": "video.generation",
         "created": int(time.time()),
         "model": req.model or MODEL_ID,
         "status": "completed",
-        "data": [
-            {
-                "b64_json": b64,
-                "frames": actual_frames,
-                "fps": req.fps,
-                "mime_type": "video/mp4",
-            }
-        ],
+        "data": [entry],
     }
-

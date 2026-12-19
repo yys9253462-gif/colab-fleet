@@ -6,6 +6,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"math"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -43,7 +44,7 @@ var validEngines = map[Engine]bool{
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 54 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 71 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -105,11 +106,19 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 	if strings.TrimSpace(m.ModelRepo) == "" || !strings.Contains(m.ModelRepo, "/") {
 		return fmt.Errorf("%s 模型 %s 仓库标识非法: %q", sourceFile, m.ID, m.ModelRepo)
 	}
-	if m.EstimatedVRAMGB <= 0 || m.EstimatedDiskGB <= 0 {
-		return fmt.Errorf("%s 模型 %s 显存与磁盘预估必须大于 0", sourceFile, m.ID)
+	if math.IsNaN(m.EstimatedVRAMGB) || math.IsInf(m.EstimatedVRAMGB, 0) ||
+		math.IsNaN(m.EstimatedDiskGB) || math.IsInf(m.EstimatedDiskGB, 0) ||
+		m.EstimatedVRAMGB <= 0 || m.EstimatedDiskGB <= 0 {
+		return fmt.Errorf("%s 模型 %s 显存与磁盘预估必须为大于 0 的有限数值", sourceFile, m.ID)
+	}
+	if math.IsNaN(m.ParamsB) || math.IsInf(m.ParamsB, 0) || m.ParamsB < 0 {
+		return fmt.Errorf("%s 模型 %s 参数量 params_b 必须为非负有限数值", sourceFile, m.ID)
 	}
 	if !validEngines[Engine(m.Workflow.Engine)] {
 		return fmt.Errorf("%s 模型 %s 引擎标识非法: %q", sourceFile, m.ID, m.Workflow.Engine)
+	}
+	if m.Workflow.Port > 0 && m.Workflow.ServicePort > 0 && m.Workflow.Port != m.Workflow.ServicePort {
+		return fmt.Errorf("%s 模型 %s 监听端口冲突: port=%d service_port=%d", sourceFile, m.ID, m.Workflow.Port, m.Workflow.ServicePort)
 	}
 	port := m.Workflow.EffectivePort()
 	if port < 1 || port > 65535 {
@@ -124,7 +133,7 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 54 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 71 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
@@ -172,6 +181,12 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		}
 	}
 	for _, audID := range []string{
+		"model-voxcpm2",
+		"model-qwen3-tts-customvoice",
+		"model-omnivoice",
+		"model-qwen3-tts-voicedesign",
+		"model-chatterbox-mtl",
+		"model-kokoro-82m",
 		"model-qwen3-tts-base",
 		"model-cosyvoice3-0.5b",
 		"model-indextts-2.5",
@@ -185,7 +200,7 @@ func validateBuiltinInvariants(cat *Catalog) error {
 			return fmt.Errorf("缺少核心 2026 语音/音乐旗舰 %s 或协议异常", audID)
 		}
 	}
-	for _, asrID := range []string{"model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b"} {
+	for _, asrID := range []string{"model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b", "model-funasr-sensevoice-small"} {
 		spec, ok := cat.Get(asrID)
 		if !ok || spec.Protocol() != ProtocolAudioTranscriptions {
 			return fmt.Errorf("缺少核心 2026 语音转写旗舰 %s 或协议异常", asrID)

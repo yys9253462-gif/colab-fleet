@@ -30,7 +30,11 @@ var (
 func latestStartupProgress(lines []string) *DeploymentStartupProgress {
 	hasPipeline := false
 	for _, l := range lines {
-		if strings.Contains(strings.ToLower(l), "loading pipeline components") || strings.Contains(l, "[星穹多模态] 开始 loading model") {
+		clean := l
+		if strings.ContainsRune(clean, '\x1b') {
+			clean = progressANSI.ReplaceAllString(clean, "")
+		}
+		if strings.Contains(strings.ToLower(clean), "loading pipeline components") || strings.Contains(clean, "[星穹多模态] 开始 loading model") {
 			hasPipeline = true
 			break
 		}

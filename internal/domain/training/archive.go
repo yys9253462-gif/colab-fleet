@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -42,17 +41,15 @@ func (s *Service) openWeightDownload(ctx context.Context, id string) (weightDown
 		return weightDownload{}, ErrNotFound
 	}
 	weight := specOf(job.Model).WeightFile
-	// 即使路径已变成命名管道也不会等待写端；仅在打开后按同一文件句柄检查类型和长度。
-	f, err := os.OpenFile(filepath.Join(dir, weight), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	// 严禁跟随符号链接且以非阻塞方式打开，防止命名管道阻塞与同目录软链逃逸；打开后按同一句柄校验类型与长度。
+	f, info, err := openRegularReadOnlyNoFollow(filepath.Join(dir, weight))
 	if errors.Is(err, os.ErrNotExist) {
 		return weightDownload{}, ErrNotFound
 	}
-	if err != nil {
-		return weightDownload{}, err
+	if errors.Is(err, errNotRegularFile) {
+		return weightDownload{}, fmt.Errorf("%w：权重不是有效的非空文件", errIncompleteWeight)
 	}
-	info, err := f.Stat()
 	if err != nil {
-		f.Close()
 		return weightDownload{}, err
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 {
@@ -141,7 +138,7 @@ func publishArchive(stage, target string, registered bool) (os.FileInfo, error) 
 
 func archiveFileHash(path string) ([32]byte, error) {
 	var sum [32]byte
-	f, err := os.Open(path)
+	f, _, err := openRegularReadOnlyNoFollow(path)
 	if err != nil {
 		return sum, err
 	}

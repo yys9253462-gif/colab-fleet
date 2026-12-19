@@ -183,7 +183,8 @@ func configNames(dir *os.Root, cfg hostConfig, ip string) []string {
 		return nil
 	}
 	defer f.Close()
-	entries, _ := f.ReadDir(hostEntryLimit)
+	const maxHostDirScan = 2048
+	entries, _ := f.ReadDir(maxHostDirScan)
 	var names []string
 	for _, e := range entries {
 		if !e.IsDir() && hostConfigName(cfg, e.Name()) {
@@ -205,6 +206,9 @@ func configNames(dir *os.Root, cfg hostConfig, ip string) []string {
 		}
 		return strings.Compare(a, b)
 	})
+	if len(names) > hostEntryLimit {
+		names = names[:hostEntryLimit]
+	}
 	return names
 }
 

@@ -139,6 +139,7 @@ export function useEventStream<T = unknown>(
   let stableTimer: TimerHandle | null = null;
   let ticketController: AbortController | null = null;
   let manualClosed = false;
+  let authExpired = false;
   let generation = 0;
 
   function scheduleTimer(fn: () => void, ms: number): TimerHandle | null {
@@ -245,7 +246,7 @@ export function useEventStream<T = unknown>(
   }
 
   function handleWindowOnline(): void {
-    if (manualClosed || status.value !== "reconnecting") return;
+    if (manualClosed || authExpired || (status.value !== "reconnecting" && status.value !== "error")) return;
     clearRetryTimer();
     abortTicketRequest();
     retryCount.value = 0;
@@ -276,6 +277,7 @@ export function useEventStream<T = unknown>(
       if (ticketController === controller) ticketController = null;
       if (manualClosed || currentGen !== generation || controller?.signal.aborted) return;
       if (err instanceof ApiError && err.status === 401) {
+        authExpired = true;
         status.value = "error";
         errorMessage.value = "登录会话已失效，请重新登录后再连接实时流";
         options.onError?.(errorMessage.value);
@@ -347,6 +349,7 @@ export function useEventStream<T = unknown>(
 
   async function connect(): Promise<void> {
     manualClosed = false;
+    authExpired = false;
     clearRetryTimer();
     abortTicketRequest();
     generation += 1;

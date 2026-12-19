@@ -21,10 +21,10 @@ import (
 )
 
 type phase2ProxyEnv struct {
-	store   *db.Store
-	svc     *Service
-	router  chi.Router
-	token   string
+	store  *db.Store
+	svc    *Service
+	router chi.Router
+	token  string
 }
 
 func newPhase2ProxyEnv(t *testing.T, opts ...ServiceOption) *phase2ProxyEnv {
@@ -140,11 +140,11 @@ func TestPhase2DisabledNodesExcludedFromHealthyCountsAndRegionToggle(t *testing.
 func TestPhase2AutoTestOnlyNewImportedNodesAndErrorCN(t *testing.T) {
 	// 错误中文化覆盖常见英文网络异常
 	cases := map[string]string{
-		"context deadline exceeded":                   "超时",
+		"context deadline exceeded":                         "超时",
 		"dial tcp 1.2.3.4:443: connect: connection refused": "拒绝连接",
-		"tls: handshake failure":                      "安全传输握手",
-		"proxy authentication required (407)":         "鉴权失败",
-		"no such host":                                "域名解析",
+		"tls: handshake failure":                            "安全传输握手",
+		"proxy authentication required (407)":               "鉴权失败",
+		"no such host":                                      "域名解析",
 	}
 	for raw, want := range cases {
 		got := formatProxyProbeErrorCN(raw)

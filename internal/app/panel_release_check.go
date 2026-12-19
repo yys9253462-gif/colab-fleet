@@ -80,20 +80,31 @@ func newPanelUpdateChecker(version, build, dir string) *panelUpdateChecker {
 	}
 	if dir != "" {
 		c.cachePath = filepath.Join(dir, "github-release-cache.json")
-		file, err := os.Open(c.cachePath)
-		if err == nil {
-			defer file.Close()
-			var cached panelReleaseCache
-			if json.NewDecoder(io.LimitReader(file, 2<<20)).Decode(&cached) == nil && !cached.CheckedAt.IsZero() && !cached.CheckedAt.After(time.Now()) && len(cached.Releases) > 0 && len(cached.Releases) <= 10 {
-				valid := true
-				for _, r := range cached.Releases {
-					if !officialPanelTag(r.Tag) || r.URL != panelReleasesURL+"/tag/"+r.Tag {
-						valid = false
-						break
+		if info, statErr := os.Lstat(c.cachePath); statErr == nil && info.Mode().IsRegular() {
+			file, err := os.Open(c.cachePath)
+			if err == nil {
+				defer file.Close()
+				var cached panelReleaseCache
+				if json.NewDecoder(io.LimitReader(file, 2<<20)).Decode(&cached) == nil && !cached.CheckedAt.IsZero() && !cached.CheckedAt.After(time.Now()) && len(cached.Releases) > 0 && len(cached.Releases) <= 10 {
+					valid := true
+					seen := make(map[string]struct{}, len(cached.Releases))
+					deduped := make([]PanelReleaseInfo, 0, len(cached.Releases))
+					for _, r := range cached.Releases {
+						if !officialPanelTag(r.Tag) || r.URL != panelReleasesURL+"/tag/"+r.Tag {
+							valid = false
+							break
+						}
+						if _, dup := seen[r.Tag]; dup {
+							continue
+						}
+						seen[r.Tag] = struct{}{}
+						deduped = append(deduped, r)
 					}
-				}
-				if valid {
-					c.cache = cached
+					if valid && len(deduped) > 0 {
+						sort.Slice(deduped, func(i, j int) bool { return semver.Compare(deduped[i].Tag, deduped[j].Tag) > 0 })
+						cached.Releases = deduped
+						c.cache = cached
+					}
 				}
 			}
 		}

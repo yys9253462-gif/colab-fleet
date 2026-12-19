@@ -50,7 +50,7 @@ const lineNoWidthClass = computed(() => {
   ><span
       v-if="showLineNumbers"
       aria-hidden="true"
-      class="mr-3 shrink-0 select-none text-right font-mono text-[10px] tabular-nums text-slate-600"
+      class="mr-3 shrink-0 select-none text-right font-mono text-[10px] tabular-nums text-slate-400"
       :class="lineNoWidthClass"
     >{{ lineIdx + 1 }}</span><span class="min-w-0 flex-1"><template v-if="lineTokens.length > 0"><span
         v-for="(tok, tokIdx) in lineTokens"

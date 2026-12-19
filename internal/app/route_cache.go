@@ -7,7 +7,10 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-const routeCacheTTL = 15 * time.Second
+const (
+	routeCacheTTL        = 15 * time.Second
+	routeCacheMaxEntries = 512
+)
 
 type resolvedRoute struct {
 	sourceType string
@@ -74,16 +77,31 @@ func (c *routeCache) putLocked(key, nodeID string, r resolvedRoute) {
 	if c.entries == nil {
 		c.entries = make(map[string]resolvedRoute)
 	}
-	if len(c.entries) > 512 {
-		now := time.Now()
+	now := time.Now()
+	if len(c.entries) >= routeCacheMaxEntries {
 		for k, v := range c.entries {
 			if now.After(v.expiresAt) {
 				delete(c.entries, k)
 			}
 		}
+		// 清完过期条目仍达到上限时，按最早过期时间确定性淘汰最旧条目，确保严格有界内存。
+		for _, exists := c.entries[key]; !exists && len(c.entries) >= routeCacheMaxEntries; {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.entries {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) || (v.expiresAt.Equal(oldestExp) && k < oldestKey) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
 	}
 	r.nodeID = nodeID
-	r.expiresAt = time.Now().Add(routeCacheTTL)
+	r.expiresAt = now.Add(routeCacheTTL)
 	c.entries[key] = r
 }
 

@@ -12,11 +12,12 @@ import (
 	"time"
 )
 
-// 证书由安装器验证信任链并原子替换。只在文件变更时重新加载，握手期间不修改已发布的证书。
+// 证书由安装器验证信任链并原子替换。只在证书或私钥文件变更时重新加载，握手期间不修改已发布的证书。
 type ipCertificates struct {
 	mu      sync.Mutex
 	dir     string
 	seen    os.FileInfo
+	seenKey os.FileInfo
 	current *tls.Certificate
 	retry   time.Time
 }
@@ -46,6 +47,10 @@ func loadIPCertificates(dir string) (*ipCertificates, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("缺少有效的 IP 证书文件")
 	}
+	keyInfo, err := os.Lstat(filepath.Join(dir, "key.pem"))
+	if err != nil || !keyInfo.Mode().IsRegular() {
+		return nil, errors.New("缺少有效的 IP 私钥文件")
+	}
 	pair, err := readIPPair(dir)
 	if err != nil {
 		return nil, err
@@ -61,7 +66,7 @@ func loadIPCertificates(dir string) (*ipCertificates, error) {
 			return nil, errors.New("IP 证书已过期")
 		}
 	}
-	return &ipCertificates{dir: dir, seen: info, current: pair}, nil
+	return &ipCertificates{dir: dir, seen: info, seenKey: keyInfo, current: pair}, nil
 }
 
 func sameIPIdentity(old, next *x509.Certificate) bool {
@@ -82,16 +87,25 @@ func sameIPIdentity(old, next *x509.Certificate) bool {
 	return true
 }
 
+func fileInfoChanged(prev, cur os.FileInfo) bool {
+	if prev == nil || cur == nil {
+		return prev != cur
+	}
+	return !os.SameFile(cur, prev) || cur.Size() != prev.Size() || !cur.ModTime().Equal(prev.ModTime())
+}
+
 func (c *ipCertificates) get(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	info, err := os.Lstat(filepath.Join(c.dir, "cert.pem"))
+	keyInfo, keyErr := os.Lstat(filepath.Join(c.dir, "key.pem"))
 	now := time.Now()
-	if err == nil && info.Mode().IsRegular() {
-		// 回滚时原文件名不变，甚至可能保留时间戳，仍要核对文件身份。
-		changed := !os.SameFile(info, c.seen) || info.Size() != c.seen.Size() || !info.ModTime().Equal(c.seen.ModTime())
+	if err == nil && info.Mode().IsRegular() && keyErr == nil && keyInfo.Mode().IsRegular() {
+		// 回滚或单独轮换私钥时原文件名不变、甚至可能保留时间戳，需同时核对 cert.pem 与 key.pem 文件身份。
+		changed := fileInfoChanged(c.seen, info) || fileInfoChanged(c.seenKey, keyInfo)
 		if changed || (!c.retry.IsZero() && !now.Before(c.retry)) {
 			c.seen = info
+			c.seenKey = keyInfo
 			c.retry = time.Time{}
 			next, err := readIPPair(c.dir)
 			switch {

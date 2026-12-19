@@ -36,9 +36,15 @@ func scanRecipeRow(sc rowScanner) (RecipeOut, error) {
 	out.Builtin = builtin == 1
 	out.WorkflowJSON = map[string]any{}
 	_ = json.Unmarshal([]byte(wfRaw), &out.WorkflowJSON)
+	if out.WorkflowJSON == nil {
+		out.WorkflowJSON = map[string]any{}
+	}
 	out.RequiresHFToken = extractBoolParam(out.WorkflowJSON, "gated_access")
 	out.ExtractedParams = []map[string]any{}
 	_ = json.Unmarshal([]byte(epRaw), &out.ExtractedParams)
+	if out.ExtractedParams == nil {
+		out.ExtractedParams = []map[string]any{}
+	}
 	out.DefaultVRAMGB = EstimateDynamicVRAMGB(out, nil)
 	return out, nil
 }
@@ -88,8 +94,8 @@ func extractTunableParams(wf map[string]any) []map[string]any {
 	return out
 }
 
-// boundarySecretKVRe 补齐等号或冒号紧邻词边界形式的敏感键值对脱敏（如嵌套日志中的 xxx=client_secret=...）。
-var boundarySecretKVRe = regexp.MustCompile(`(?i)(\b(?:x-api-key|client_secret|access_token|refresh_token)[ \t]*[:=][ \t]*)(?:\[已脱敏\]|[^\s&,'";]+)`)
+// boundarySecretKVRe 补齐等号或冒号紧邻词边界形式的敏感键值对脱敏（如嵌套日志中的 xxx=client_secret=... 或 hf_token=...）。
+var boundarySecretKVRe = regexp.MustCompile(`(?i)(\b(?:x-api-key|client_secret|access_token|refresh_token|hf_token|huggingface_hub_token)[ \t]*[:=][ \t]*)(?:\[已脱敏\]|[^\s&,'";]+)`)
 
 // redactSecrets 复用全局统一的 core.RedactSecrets 对远端报错、日志及配方导出文本中的全类凭据执行脱敏，并清理空字节与非法 UTF-8。
 func redactSecrets(raw string) string {
@@ -249,6 +255,13 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 	if cfg.Voice != nil && utf8.RuneCountInString(*cfg.Voice) > 512 {
 		return fmt.Errorf("%w: voice 曲风/音色描述最长允许 512 字符", ErrBadRequest)
 	}
+	if cfg.Instructions != nil {
+		ins := strings.TrimSpace(*cfg.Instructions)
+		if utf8.RuneCountInString(ins) > 512 {
+			return fmt.Errorf("%w: instructions 音色/方言控制指令最长允许 512 字符", ErrBadRequest)
+		}
+		cfg.Instructions = &ins
+	}
 	if cfg.Speed != nil && (*cfg.Speed < 0.25 || *cfg.Speed > 4.0) {
 		return fmt.Errorf("%w: speed 必须在 0.25~4.0 之间", ErrBadRequest)
 	}
@@ -278,4 +291,39 @@ func maxFloat(a, b float64) float64 {
 		return a
 	}
 	return b
+}
+
+// validateNoSensitiveParams 拦截通过开放 params 映射误传的敏感凭据键，防止明文落库 params_json 并随列表回显。
+func validateNoSensitiveParams(params map[string]any) error {
+	for k := range params {
+		if isSensitiveKey(k) {
+			return fmt.Errorf("%w: 参数 %q 属于敏感凭据字段，严禁通过 params 传入；如需配置访问令牌请使用专用安全字段", ErrBadRequest, strings.TrimSpace(k))
+		}
+	}
+	return nil
+}
+
+// validateMediaNumericParams 校验用户显式传入的 steps/frames/fps 数值合法性与上下界，避免非法值被静默回退或截断。
+func validateMediaNumericParams(params map[string]any) error {
+	checkIntRange := func(key string, minVal, maxVal int) error {
+		raw, exists := params[key]
+		if !exists || raw == nil {
+			return nil
+		}
+		f, ok := toFloat(raw)
+		if !ok || f != float64(int(f)) || int(f) < minVal || int(f) > maxVal {
+			return fmt.Errorf("%w: %s 必须是 %d~%d 之间的整数", ErrBadRequest, key, minVal, maxVal)
+		}
+		return nil
+	}
+	if err := checkIntRange("steps", 1, 200); err != nil {
+		return err
+	}
+	if err := checkIntRange("frames", 9, 362); err != nil {
+		return err
+	}
+	if err := checkIntRange("fps", 4, 60); err != nil {
+		return err
+	}
+	return nil
 }

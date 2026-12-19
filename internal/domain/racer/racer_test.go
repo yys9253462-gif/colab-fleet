@@ -209,7 +209,9 @@ func TestRacerDowngradeRejectionAndConcurrentCancelDuplicateRelease(t *testing.T
 		t.Fatalf("启动防降级任务失败: %d %s", rec1.Code, rec1.Body.String())
 	}
 	var t1 RacerTaskOut
-	_ = json.Unmarshal(rec1.Body.Bytes(), &t1)
+	if err := json.Unmarshal(rec1.Body.Bytes(), &t1); err != nil {
+		t.Fatalf("解析防降级任务响应失败: %v", err)
+	}
 	if t1.Status != "succeeded" || t1.DowngradeRejections != 1 || t1.WinnerGPUType == nil || *t1.WinnerGPUType != "A100-80GB" {
 		t.Fatalf("防降级拦截结果不符预期: %+v", t1)
 	}
@@ -220,17 +222,30 @@ func TestRacerDowngradeRejectionAndConcurrentCancelDuplicateRelease(t *testing.T
 
 	// 子测试 2：多区域并发竞速 -> US 率先胜出 -> 立刻取消 SG 慢协程 + 自动释放 JP 取消边界重复卡 + 节点落库 allocated_region
 	var sgCancelled atomic.Bool
+	jpReady := make(chan struct{})
+	sgReady := make(chan struct{})
 	concAlloc := &scriptedAllocator{
 		fn: func(ctx context.Context, req AllocateRequest) (*AllocateResult, error) {
 			switch req.RegionCode {
 			case "US":
-				time.Sleep(25 * time.Millisecond)
+				// 等待 JP 与 SG 均就绪进入 Allocate 后再胜出，消除短 sleep 竞态。
+				for _, ch := range []chan struct{}{jpReady, sgReady} {
+					select {
+					case <-ch:
+					case <-time.After(2 * time.Second):
+					}
+				}
 				return &AllocateResult{
 					RuntimeID: "rt-us-win", AccountID: req.AccountID, GPUType: "A100-80GB",
 					VRAMTotalGB: 80.0, VerifiedVRAMGB: 80.0, CUPerHour: 13.08,
 					ColabEndpoint: "m-s-us-win", AllocatedRegion: req.RegionLabel, Mode: "live",
 				}, nil
 			case "JP":
+				select {
+				case <-jpReady:
+				default:
+					close(jpReady)
+				}
 				<-ctx.Done()
 				// 模拟在取消边界瞬间已分配出一张多余卡，引擎必须自动 Release 防双扣费！
 				return &AllocateResult{
@@ -239,6 +254,11 @@ func TestRacerDowngradeRejectionAndConcurrentCancelDuplicateRelease(t *testing.T
 					ColabEndpoint: "m-s-jp-dup", AllocatedRegion: req.RegionLabel, Mode: "live",
 				}, nil
 			default: // SG 慢通道：监听 ctx 取消，确保毫秒级中断绝不傻等 5 秒
+				select {
+				case <-sgReady:
+				default:
+					close(sgReady)
+				}
 				select {
 				case <-ctx.Done():
 					sgCancelled.Store(true)

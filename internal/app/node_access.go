@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"regexp"
 	"strings"
 	"time"
@@ -58,7 +59,10 @@ func (b *colabRuntimeBridge) loadSSHDirectOpts(ctx context.Context, nodeID strin
 		return colab.SSHDirectOptions{}, fmt.Errorf("未找到自有 SSH 节点 %s 连接配置: %w", nodeID, err)
 	}
 	credPlain := ""
-	if strings.TrimSpace(credEnc.String) != "" && b.vault != nil {
+	if strings.TrimSpace(credEnc.String) != "" {
+		if b.vault == nil {
+			return colab.SSHDirectOptions{}, errors.New("未初始化加密保险箱，无法解密自有 SSH 节点凭据")
+		}
 		dec, decErr := b.vault.Decrypt(credEnc.String)
 		if decErr != nil {
 			return colab.SSHDirectOptions{}, fmt.Errorf("解密自有 SSH 节点凭据失败: %w", decErr)
@@ -178,14 +182,18 @@ func (b *colabRuntimeBridge) refreshNodeProxyToken(ctx context.Context, nodeID, 
 			return "", "", "", errors.New("谷歌返回的运行时代理令牌为空")
 		}
 		expAt := item.RuntimeProxyInfo.ExpiresAt(time.Now().UTC()).Format("2006-01-02T15:04:05Z")
-		if encTok, encErr := b.vault.Encrypt(pTok); encErr == nil {
-			_ = db.RunWithRetry(ctx, 3, func() error {
-				// 仅允许更新未停机节点，严禁在途令牌刷新覆写已停机留痕卡或推进其 updated_at 击穿 72 小时护账窗。
-				_, uErr := b.store.SQL.ExecContext(ctx,
-					`UPDATE pool_nodes SET proxy_url = ?, proxy_token_encrypted = ?, proxy_token_expires_at = ?, updated_at = ? WHERE id = ? AND status != 'stopped'`,
-					pURL, encTok, expAt, core.UTCNowISO(), nodeID)
-				return uErr
-			})
+		if b.vault == nil {
+			log.Printf("[星穹二代] 刷新节点 %s 运行时代理令牌后因未初始化加密保险箱跳过落盘", nodeID)
+		} else if encTok, encErr := b.vault.Encrypt(pTok); encErr != nil {
+			log.Printf("[星穹二代] 加密节点 %s 刷新后的运行时代理令牌失败：%v", nodeID, encErr)
+		} else if saveErr := db.RunWithRetry(ctx, 3, func() error {
+			// 仅允许更新未停机节点，严禁在途令牌刷新覆写已停机留痕卡或推进其 updated_at 击穿 72 小时护账窗。
+			_, uErr := b.store.SQL.ExecContext(ctx,
+				`UPDATE pool_nodes SET proxy_url = ?, proxy_token_encrypted = ?, proxy_token_expires_at = ?, updated_at = ? WHERE id = ? AND status != 'stopped'`,
+				pURL, encTok, expAt, core.UTCNowISO(), nodeID)
+			return uErr
+		}); saveErr != nil {
+			log.Printf("[星穹二代] 回写节点 %s 刷新后的运行时代理令牌失败：%v", nodeID, saveErr)
 		}
 		return pURL, pTok, expAt, nil
 	}
@@ -363,7 +371,7 @@ func buildSafeRemoteDirPrelude(isPrivateVoiceDir bool, dirParts []string, create
 		if createMissing {
 			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -p -m 0700 "$BASE"; fi; `)
 		}
-		b.WriteString(`if [ ! -d "$BASE" ]; then echo "unsafe train dir" >&2; exit 1; fi; `)
+		b.WriteString(`if [ ! -d "$BASE" ] || [ ! -O "$BASE" ]; then echo "unsafe train dir" >&2; exit 1; fi; `)
 	}
 	b.WriteString(`CUR="$BASE"; `)
 	for _, seg := range dirParts {

@@ -462,8 +462,9 @@ func TestR29RemoteFilesPOSIXDirFDNoFollowFifoLockAndBoundedRead(t *testing.T) {
 	delTreeScript := captureScript(func() { _, _ = svc.DeletePath(ctx, "node-posix", "real_dir") })
 
 	// 统一在单个虚拟 POSIX dir_fd 内核模拟器中真跑所有脚本分支并断言安全不变量。
+	// 提前加载 uuid/platform/socket，避免在注入 fake_os 后 Python 3.12 延迟导入触发真实 os.uname/_get_exports_list 缺失。
 	harness := `
-import errno, io, json, os, posixpath, shutil, stat, sys, tempfile, types
+import errno, io, json, os, platform, posixpath, shutil, socket, stat, sys, tempfile, types, uuid
 
 O_RDONLY = 0
 O_WRONLY = 1
@@ -697,23 +698,34 @@ def run_script(fs, code, stdin_bytes=b''):
         LOCK_SH=1, LOCK_EX=2,
         flock=lambda fd, op: fs.locks.append((fs.fds[fd]['path'], op)),
     )
-    fake_os = types.SimpleNamespace(
-        name='posix', sep='/', SEEK_SET=0,
-        O_RDONLY=O_RDONLY, O_WRONLY=O_WRONLY, O_RDWR=O_RDWR,
-        O_CREAT=O_CREAT, O_EXCL=O_EXCL,
-        O_NOFOLLOW=O_NOFOLLOW, O_NONBLOCK=O_NONBLOCK, O_DIRECTORY=O_DIRECTORY, O_CLOEXEC=O_CLOEXEC,
-        open=fs.open, lstat=fs.lstat, fstat=fs.fstat, readlink=fs.readlink,
-        close=fs.close, listdir=fs.listdir, mkdir=fs.mkdir, unlink=fs.unlink,
-        rmdir=fs.rmdir, link=fs.link, replace=fs.replace, fchmod=fs.fchmod, fsync=fs.fsync,
-        lseek=fs.lseek, read=fs.read, fdopen=fs.fdopen, urandom=os.urandom,
-        path=types.SimpleNamespace(samestat=os.path.samestat,
-            realpath=fs.realpath, normpath=posixpath.normpath, join=posixpath.join,
-            isabs=posixpath.isabs, dirname=posixpath.dirname, basename=posixpath.basename,
-            isdir=lambda p: p in fs.dirs,
-        ),
-    )
-    fake_os.supports_dir_fd = {fake_os.open}
     old_os, old_fcntl, old_stdin, old_stdout = sys.modules['os'], sys.modules.get('fcntl'), sys.stdin, sys.stdout
+    fake_path = types.SimpleNamespace(
+        samestat=os.path.samestat,
+        realpath=fs.realpath, normpath=posixpath.normpath, join=posixpath.join,
+        isabs=posixpath.isabs, dirname=posixpath.dirname, basename=posixpath.basename,
+        isdir=lambda p: p in fs.dirs,
+    )
+    overrides = {
+        'name': 'posix', 'sep': '/', 'SEEK_SET': 0,
+        'O_RDONLY': O_RDONLY, 'O_WRONLY': O_WRONLY, 'O_RDWR': O_RDWR,
+        'O_CREAT': O_CREAT, 'O_EXCL': O_EXCL,
+        'O_NOFOLLOW': O_NOFOLLOW, 'O_NONBLOCK': O_NONBLOCK, 'O_DIRECTORY': O_DIRECTORY, 'O_CLOEXEC': O_CLOEXEC,
+        'open': fs.open, 'lstat': fs.lstat, 'fstat': fs.fstat, 'readlink': fs.readlink,
+        'close': fs.close, 'listdir': fs.listdir, 'mkdir': fs.mkdir, 'unlink': fs.unlink,
+        'rmdir': fs.rmdir, 'link': fs.link, 'replace': fs.replace, 'fchmod': fs.fchmod, 'fsync': fs.fsync,
+        'lseek': fs.lseek, 'read': fs.read, 'fdopen': fs.fdopen, 'urandom': old_os.urandom,
+        'path': fake_path,
+        'supports_dir_fd': {fs.open},
+        'supports_fd': set(),
+    }
+    class _FakeOSProxy:
+        def __getattr__(self, name):
+            if name in overrides:
+                return overrides[name]
+            if name == 'scandir':
+                raise AttributeError(name)
+            return getattr(old_os, name)
+    fake_os = _FakeOSProxy()
     buf_out = io.StringIO()
     sys.modules['os'] = fake_os
     sys.modules['fcntl'] = fake_fcntl

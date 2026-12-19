@@ -342,12 +342,12 @@ func TestPrepareRuntimeDirConvergesAndCleansStaleOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. 无锁文件但超过宽限期的陈旧目录应被回收。
+	// 2. 无锁文件但超过宽限期（60 秒）的陈旧目录应被回收。
 	staleOld := filepath.Join(runtimeBase, "ColabNexus-Desktop-old")
 	if err := os.MkdirAll(staleOld, 0700); err != nil {
 		t.Fatal(err)
 	}
-	oldTime := time.Now().Add(-time.Minute)
+	oldTime := time.Now().Add(-2 * time.Minute)
 	if err := os.Chtimes(staleOld, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
@@ -393,5 +393,38 @@ func TestPrepareRuntimeDirConvergesAndCleansStaleOnly(t *testing.T) {
 	secondCleanup()
 	if _, err := os.Stat(secondDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("正常退出清理未删除本次运行时目录：%v", err)
+	}
+}
+
+func TestS62RuntimeStaleGraceAndZeroShareLock(t *testing.T) {
+	if runtimeStaleGrace < 60*time.Second {
+		t.Fatalf("runtimeStaleGrace 应放宽至至少 60 秒以防杀软扫描误删，当前 %v", runtimeStaleGrace)
+	}
+	local := t.TempDir()
+	runtimeBase := filepath.Join(local, "ColabNexus", "runtime")
+	if err := os.MkdirAll(runtimeBase, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// 30 秒前创建的无锁目录在 60 秒宽限期内不得被误删。
+	recentNoLock := filepath.Join(runtimeBase, "ColabNexus-WSL2-recent")
+	if err := os.MkdirAll(recentNoLock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	recentTime := time.Now().Add(-30 * time.Second)
+	if err := os.Chtimes(recentNoLock, recentTime, recentTime); err != nil {
+		t.Fatal(err)
+	}
+	activeDir, cleanup, err := prepareRuntimeDir(local, "ColabNexus-WSL2-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(recentNoLock); err != nil {
+		t.Fatalf("30 秒内处于宽限期的无锁目录被误删：%v", err)
+	}
+	// 原子零共享锁：其他进程在持锁期间连 OpenFile 打开 runtime.lock 都必须失败（无 LockFileEx 前间隙）。
+	if f, openErr := os.OpenFile(filepath.Join(activeDir, "runtime.lock"), os.O_RDWR, 0600); openErr == nil {
+		_ = f.Close()
+		t.Fatal("runtime.lock 未使用零共享独占创建，并发实例仍可打开并触发竞态清理")
 	}
 }

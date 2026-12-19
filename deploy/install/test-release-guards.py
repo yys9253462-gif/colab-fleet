@@ -36,10 +36,14 @@ def encode_uvarint(value):
 
 def make_go_buildinfo(*, go_version="go1.26.5", main_path=vr.EXPECTED_MODULE + "/cmd/colab-nexus",
                       mod_path=vr.EXPECTED_MODULE, tags="with_quic,with_utls", version="2.2.29",
-                      cgo_enabled="0", trimpath="true", ldflags=None, extra_build=()):
+                      cgo_enabled="0", trimpath="true", ldflags=None, goos="linux", goarch="amd64", extra_build=()):
     lines = [f"path\t{main_path}", f"mod\t{mod_path}\t(devel)\t", "build\t-buildmode=exe"]
     if cgo_enabled is not None:
         lines.append(f"build\tCGO_ENABLED={cgo_enabled}")
+    if goos is not None:
+        lines.append(f"build\tGOOS={goos}")
+    if goarch is not None:
+        lines.append(f"build\tGOARCH={goarch}")
     if trimpath is not None:
         lines.append(f"build\t-trimpath={trimpath}")
     if tags is not None:
@@ -58,6 +62,7 @@ def make_go_buildinfo(*, go_version="go1.26.5", main_path=vr.EXPECTED_MODULE + "
 
 def make_binary(name, version, *, buildinfo=None, extra_body=None, real_sections=True):
     if name.endswith(".exe"):
+        expected_goos, expected_goarch = "windows", "amd64"
         head = bytearray(64 + 24 + 240)
         head[:2] = b"MZ"
         head[60:64] = (64).to_bytes(4, "little")
@@ -69,6 +74,8 @@ def make_binary(name, version, *, buildinfo=None, extra_body=None, real_sections
         head[64 + 24 + 68:64 + 24 + 70] = (2).to_bytes(2, "little")
         head = bytes(head)
     else:
+        expected_goos = "linux"
+        expected_goarch = "amd64" if name == vr.AMD64 else "arm64"
         machine = 62 if name == vr.AMD64 else 183
         head = bytearray(64)
         head[:6] = b"\x7fELF\x02\x01"
@@ -77,7 +84,7 @@ def make_binary(name, version, *, buildinfo=None, extra_body=None, real_sections
             head[56:58] = (1).to_bytes(2, "little")
         head = bytes(head)
     body = extra_body if extra_body is not None else (b"\0v" + version.encode("ascii") + b"\0")
-    bi = buildinfo if buildinfo is not None else make_go_buildinfo(version=version)
+    bi = buildinfo if buildinfo is not None else make_go_buildinfo(version=version, goos=expected_goos, goarch=expected_goarch)
     return head + name.encode("ascii") + body + bi
 
 
@@ -128,9 +135,8 @@ def build_synthetic_release(folder, version, *, binary_overrides=None, script_ov
         archive.writestr(vr.NOTICES, files[vr.NOTICES])
         for item in ("go-modules/example.zip", "go-toolchain/LICENSE", "npm/example/package.json"):
             archive.writestr(item, b"demo")
-    (folder / vr.SUMS).write_text(
-        "".join(f"{vr.sha256(folder / name)}  {name}\n" for name in sorted(vr.ASSETS)),
-        encoding="utf-8",
+    (folder / vr.SUMS).write_bytes(
+        "".join(f"{vr.sha256(folder / name)}  {name}\n" for name in sorted(vr.ASSETS)).encode("utf-8")
     )
 
 
@@ -301,6 +307,32 @@ class VerifyReleaseHardening(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"web/package\.json"):
             vr.verify(folder, "v2.2.29")
 
+    def test_s62_duplicate_ldflags_version_and_goos_goarch_enforced(self):
+        folder_dup = self.root / "dup-ldflags"
+        dup_ldflags = f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v2.2.29 -X {vr.EXPECTED_VERSION_SYMBOL}=v9.9.9"'
+        bad_dup = make_binary(
+            vr.AMD64, "2.2.29",
+            buildinfo=make_go_buildinfo(version="2.2.29", ldflags=dup_ldflags, goos="linux", goarch="amd64"),
+        )
+        build_synthetic_release(folder_dup, "2.2.29", binary_overrides={vr.AMD64: bad_dup})
+        with self.assertRaisesRegex(ValueError, "重复|唯一|内嵌版本符号"):
+            vr.verify(folder_dup, "v2.2.29")
+
+        for label, goos, goarch in [
+            ("wrong-goos", "windows", "amd64"),
+            ("wrong-goarch", "linux", "arm64"),
+            ("missing-goos", None, "amd64"),
+        ]:
+            with self.subTest(label=label):
+                folder_arch = self.root / label
+                bad_arch = make_binary(
+                    vr.AMD64, "2.2.29",
+                    buildinfo=make_go_buildinfo(version="2.2.29", goos=goos, goarch=goarch),
+                )
+                build_synthetic_release(folder_arch, "2.2.29", binary_overrides={vr.AMD64: bad_arch})
+                with self.assertRaisesRegex(ValueError, "GOOS|GOARCH|目标平台|架构"):
+                    vr.verify(folder_arch, "v2.2.29")
+
 
 class ComposeAndCaddyGuards(unittest.TestCase):
     def test_scaled_compose_and_gateway_caddyfile_bridge_alignment(self):
@@ -324,6 +356,12 @@ class ComposeAndCaddyGuards(unittest.TestCase):
         gw_caddy = (REPO_ROOT / "deploy/gateway.Caddyfile").read_text(encoding="utf-8")
         self.assertIn("trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}", gw_caddy)
         self.assertIn("header_up -X-Real-IP", gw_caddy)
+        self.assertIn("health_uri /api/ready", gw_caddy)
+        self.assertIn("redis-cli -e ping", compose)
+
+        svc_tpl = (REPO_ROOT / "deploy/colab-nexus-v2.service.template").read_text(encoding="utf-8")
+        self.assertIn("COLAB_NEXUS_TRUST_PROXY_HEADERS", svc_tpl)
+        self.assertIn("COLAB_NEXUS_TRUSTED_PROXIES", svc_tpl)
 
     def test_dockerfile_version_arg_and_proxy_bypass_healthcheck(self):
         dockerfile = (REPO_ROOT / "deploy/Dockerfile").read_text(encoding="utf-8")
@@ -374,6 +412,18 @@ class TestS54P278VerifyProjectInstallerCoverage(unittest.TestCase):
         )
         missing = [rel for rel in disk_scripts if rel not in set(all_listed)]
         self.assertEqual(missing, [], f"verify-project.py 遗漏安装/容器测试脚本：{missing}")
+
+        # 4) S62 扩展反向全覆盖：deploy/windows/test-* 全部脚本同样不得遗漏。
+        win_ps = {f"deploy/windows/test-wsl2-{s}.ps1" for s in vp.WINDOWS_OFFLINE_SCRIPTS}
+        win_env = {item.split("（", 1)[0].strip() for item in getattr(vp, "WINDOWS_ENVIRONMENT_ONLY", ())}
+        win_listed = win_ps | set(sh_entries.keys()) | win_env
+        disk_win = sorted(
+            p.relative_to(REPO_ROOT).as_posix()
+            for pattern in ("deploy/windows/test-*.ps1", "deploy/windows/test-*.sh", "deploy/windows/test-*.py")
+            for p in REPO_ROOT.glob(pattern)
+        )
+        missing_win = [rel for rel in disk_win if rel not in win_listed]
+        self.assertEqual(missing_win, [], f"verify-project.py 遗漏 Windows 测试脚本：{missing_win}")
 
 
 if __name__ == "__main__":

@@ -269,8 +269,14 @@ func TestPersistFailureReleasesCardLogRingCapCancelledEventAndDynamicMode(t *tes
 	}
 
 	// 3. 取消任务后终态 task_cancelled 事件不因 taskCtx 已取消而丢失（BUG-V2-12）
+	allocStarted := make(chan struct{})
 	blockAlloc := &scriptedAllocator{
 		fn: func(allocCtx context.Context, _ AllocateRequest) (*AllocateResult, error) {
+			select {
+			case <-allocStarted:
+			default:
+				close(allocStarted)
+			}
 			<-allocCtx.Done()
 			return nil, allocCtx.Err()
 		},
@@ -285,7 +291,11 @@ func TestPersistFailureReleasesCardLogRingCapCancelledEventAndDynamicMode(t *tes
 	if err != nil {
 		t.Fatalf("启动异步任务失败: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-allocStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("异步抢卡任务未按预期进入 Allocate")
+	}
 	if _, err := env3.svc.StopTask(ctx, t3.ID, "admin"); err != nil {
 		t.Fatalf("停止任务失败: %v", err)
 	}

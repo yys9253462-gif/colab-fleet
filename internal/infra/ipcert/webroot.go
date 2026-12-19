@@ -35,7 +35,7 @@ func webrootParts(path string) (string, []string, error) {
 	}
 	for _, base := range []string{
 		"etc", "proc", "sys", "dev", "run", "root", "boot", "bin", "sbin", "lib", "lib64",
-		"opt/colab-nexus-v2", "usr/bin", "usr/lib", "usr/sbin", "usr/local/bin", "usr/local/sbin",
+		"opt/colab-nexus", "opt/colab-nexus-v2", "usr/bin", "usr/lib", "usr/sbin", "usr/local/bin", "usr/local/sbin",
 		"var/log", "var/run", "var/lib", "var/backups", "var/cache", "var/spool",
 	} {
 		if relative == base || strings.HasPrefix(relative, base+"/") {

@@ -141,6 +141,11 @@ cat "$work/sums" "$work/sums" > "$work/release/SHA256SUMS.txt"
 expect_case 重复的有效摘要 failed 1
 sed 's/  / */' "$work/sums" > "$work/release/SHA256SUMS.txt"
 expect_case 标准二进制摘要 succeeded 1
+sed 's/$/\r/' "$work/sums" > "$work/release/SHA256SUMS.txt"
+expect_case S62_CRLF摘要清单 succeeded 1
+printf '\357\273\277' | cat - "$work/sums" > "$work/release/SHA256SUMS.txt"
+expect_case S62_BOM摘要清单 succeeded 1
+cp "$work/sums" "$work/release/SHA256SUMS.txt"
 repo=YYS9253462-GIF/COLAB-FLEET
 expect_case 同仓名称大小写 succeeded 1
 repo=example/project api_status=200 fixture_tag=2026.12
@@ -206,4 +211,31 @@ rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert rec["status"] == "failed" and "自定义的续签钩子" in rec["message"], rec
 PY
   echo '通过 面板更新完整透传 Certbot 占用与自定义续签钩子报错'
+)
+
+# S62：finish-panel-update 遇到 status.json 已为同版本 succeeded 时，仅消费请求绝不覆写为 failed。
+(
+  update_state="$work/finish-state"
+  update_run="$work/finish-run"
+  mkdir -p "$update_state" "$update_run/inbox"
+  source <(sed -n '/^update_result() {$/,/^}$/p; /^consume_update_request() {$/,/^}$/p' "$script")
+  read_update_request() { printf 'v2.2.61\n'; }
+  printf 'v2.2.61\n' >"$update_run/inbox/request"
+  update_result succeeded v2.2.61 '已更新至 v2.2.61，服务健康检查通过。'
+  # 提取主分发中 finish-panel-update 分支代码实际运行（SERVICE_RESULT=timeout）。
+  finish_snippet=$(python3 -I - "$script" <<'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+block = text.split("  finish-panel-update)\n", 1)[1].split("\n  reload-certificate)", 1)[0]
+print(block.rstrip().removesuffix(";;"))
+PY
+  )
+  SERVICE_RESULT=timeout eval "$finish_snippet"
+  [[ ! -e $update_run/inbox/request ]] || { echo 'S62 失败：finish-panel-update 未消费残余 request' >&2; exit 1; }
+  python3 -I - "$update_state/status.json" <<'PY'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert rec["status"] == "succeeded", f"S62 失败：finish-panel-update 将已成功的更新覆写为 {rec}"
+PY
+  echo '通过 S62：finish-panel-update 不覆写同版本 succeeded 状态并安全清理残余请求'
 )

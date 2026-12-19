@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -34,11 +35,11 @@ func linuxManagedPanel(settings core.Settings) bool {
 
 func linuxUpdateEnabled() bool {
 	marker, err := os.Lstat("/run/colab-fleet-update/enabled")
-	if err != nil || !marker.Mode().IsRegular() {
+	if err != nil || !marker.Mode().IsRegular() || marker.Mode().Perm()&0o002 != 0 {
 		return false
 	}
 	inbox, err := os.Lstat(panelUpdateInbox)
-	return err == nil && inbox.IsDir()
+	return err == nil && inbox.IsDir() && inbox.Mode().Perm()&0o002 == 0
 }
 
 func readUpdateFile(path string) ([]byte, time.Time, error) {
@@ -84,15 +85,18 @@ func enqueuePanelUpdate(ctx context.Context, settings core.Settings, _ *db.Store
 func queueLinuxPanelUpdate(ctx context.Context, inbox, tag string) error {
 	f, err := os.CreateTemp(inbox, ".request-*")
 	if err != nil {
-		return errors.New("无法写入更新队列，请检查更新目录权限")
+		return fmt.Errorf("无法写入更新队列，请检查更新目录权限：%w", err)
 	}
 	defer os.Remove(f.Name())
 	_, err = f.WriteString(tag + "\n")
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return errors.New("保存更新请求失败，请稍后重试")
+		return fmt.Errorf("保存更新请求失败，请稍后重试：%w", err)
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -103,7 +107,7 @@ func queueLinuxPanelUpdate(ctx context.Context, inbox, tag string) error {
 		return errors.New("已有更新在排队，请查看安装进度")
 	}
 	if err != nil {
-		return errors.New("提交更新失败，请检查更新目录权限")
+		return fmt.Errorf("提交更新失败，请检查更新目录权限：%w", err)
 	}
 	return nil
 }

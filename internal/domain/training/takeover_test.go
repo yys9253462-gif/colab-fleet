@@ -41,9 +41,15 @@ func TestTakeoverDuringRemoteCall(t *testing.T) {
 				}
 			}
 			if sub == "train" {
-				_, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true})
-				if !errors.Is(err, ErrConflict) {
-					t.Errorf("启动迟到回执未报告冲突：%v", err)
+				if _, err := svc.StartTraining(t.Context(), testClaimID, StartInput{SaveServer: true}); err != nil {
+					t.Errorf("异步受理启动应成功：%v", err)
+				}
+				svc.bg.Wait()
+				svc.mu.Lock()
+				watching := svc.watching[testClaimID]
+				svc.mu.Unlock()
+				if watching != "" {
+					t.Errorf("启动迟到回执失租后不应拉起本地监控：watching=%q", watching)
 				}
 				status = StatusTraining
 			} else {

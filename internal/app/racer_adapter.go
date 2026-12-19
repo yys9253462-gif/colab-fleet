@@ -143,10 +143,14 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 	var err error
 	// 不限轮模式准备阶段（continuous.prepare）10 秒内刚完成单锁身份核验时，跳过 60 秒缓存过期后的重复 whoami 子进程。
 	if base := req.ReviewBaseline; base != nil && base.Kind == "cli" && base.VerifiedEmail != "" && !base.VerifiedAt.IsZero() &&
-		time.Since(base.VerifiedAt) <= 10*time.Second && !base.Uncertain && !base.UsageLagged {
-		profile, err = b.accountCLIUnverifiedFast(ctx, req.AccountID)
-		if err == nil && profile != nil {
-			profile.SetVerifiedIdentity(base.VerifiedEmail)
+		!base.Uncertain && !base.UsageLagged {
+		if age := time.Since(base.VerifiedAt); age >= 0 && age <= 10*time.Second {
+			profile, err = b.accountCLIUnverifiedFast(ctx, req.AccountID)
+			if err == nil && profile != nil {
+				profile.SetVerifiedIdentity(base.VerifiedEmail)
+			}
+		} else {
+			profile, err = b.accountCLI(ctx, req.AccountID)
 		}
 	} else {
 		profile, err = b.accountCLI(ctx, req.AccountID)
@@ -619,7 +623,7 @@ func (m *managedProxyDialer) DialContext(ctx context.Context, network, addr stri
 		return nil, err
 	}
 	conn, err := rd.DialContext(ctx, network, addr)
-	if err == nil || ctx.Err() != nil || !isClosedDialerError(err) {
+	if err == nil || ctx.Err() != nil || (!isClosedDialerError(err) && !isRegionDialerClosed(rd)) {
 		return conn, err
 	}
 	// 底层拨号器已被订阅刷新关闭或失效，驱逐僵尸句柄并自动按最新数据库配置重建重试一次。
@@ -771,12 +775,13 @@ func isRegionDialerClosed(rd *proxies.RegionDialer) bool {
 	return rd.DialContext == nil
 }
 
-// isClosedDialerError 识别底层内嵌代理拨号器已关闭或失效的错误，触发抢卡适配层自动重建。
+// isClosedDialerError 识别底层内嵌代理拨号器已关闭或失效的错误，触发抢卡适配层自动重建；
+// 不直接把泛化 net.ErrClosed 视为拨号器关闭（底层确实关闭时由 isRegionDialerClosed(rd) 准确兜底）。
 func isClosedDialerError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, proxycore.ErrDialerClosed) || errors.Is(err, net.ErrClosed) {
+	if errors.Is(err, proxycore.ErrDialerClosed) {
 		return true
 	}
 	msg := err.Error()

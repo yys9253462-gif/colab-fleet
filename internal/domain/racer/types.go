@@ -7,6 +7,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
@@ -246,7 +247,7 @@ type StartRacerRequest struct {
 	MinVRAMGB              float64       `json:"min_vram_gb,omitempty" minimum:"0" maximum:"128" doc:"最低显存防降级门槛（GB，0 表示不限）"`
 	MaxAttempts            int           `json:"max_attempts,omitempty" minimum:"0" maximum:"100000" doc:"最大探测轮数（0 表示持续抢卡直到抢到）"`
 	IntervalSeconds        float64       `json:"interval_seconds,omitempty" minimum:"0.05" maximum:"3600" doc:"轮间等待秒数"`
-	CLIBackoffMode         string        `json:"cli_backoff_mode,omitempty" doc:"退避模式：fast 或 official"`
+	CLIBackoffMode         string        `json:"cli_backoff_mode,omitempty" doc:"退避模式兼容字段（仅支持 fast 或 official，其他值统一规范为 fast）"`
 	MultiRegionEnabled     bool          `json:"multi_region_enabled,omitempty" doc:"是否开启多国家节点并发抢卡"`
 	RegionCodes            []string      `json:"region_codes,omitempty" doc:"勾选国家/地区代码列表（如 US/JP/SG）"`
 	RegionProbeConcurrency int           `json:"region_probe_concurrency,omitempty" minimum:"1" maximum:"6" doc:"单号每轮并发区域数（1~6，默认 3）"`
@@ -305,7 +306,7 @@ type RacerTaskOut struct {
 	MaxAttempts             int             `json:"max_attempts" doc:"最大探测轮数（0=持续抢卡）"`
 	UntilSuccess            bool            `json:"until_success" doc:"是否持续抢卡模式"`
 	IntervalSeconds         float64         `json:"interval_seconds" doc:"轮间等待秒数"`
-	CLIBackoffMode          string          `json:"cli_backoff_mode" doc:"退避模式"`
+	CLIBackoffMode          string          `json:"cli_backoff_mode" doc:"退避模式兼容字段（规范化为 fast 或 official）"`
 	RegionCodes             []string        `json:"region_codes" doc:"参与多区域竞速的国家代码列表"`
 	RegionProbeConcurrency  int             `json:"region_probe_concurrency,omitempty" doc:"单号每轮并发区域数（1~6）"`
 	IncludeDirectRegion     *bool           `json:"include_direct_region,omitempty" doc:"并发槽位富余时是否补充本机直连"`
@@ -351,12 +352,20 @@ type CreatePresetRequest struct {
 	Continuous          bool     `json:"continuous,omitempty" doc:"是否持续抢卡直到成功"`
 }
 
+// normalizeCLIBackoffMode 统一规范化 CLI 退避模式枚举：保留 fast 与 official，其余空串或历史非法枚举统一回落为 fast。
+func normalizeCLIBackoffMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "official") {
+		return "official"
+	}
+	return "fast"
+}
+
 var (
 	regionCodeRe    = regexp.MustCompile(`^[A-Z0-9_-]{1,16}$`)
 	racerURLCredRe  = regexp.MustCompile(`(?i)(https?|socks5h?|socks5|vless|vmess|trojan|ss|hysteria2|hy2|tuic|anytls)://[^\s/@]+@`)
-	racerHeaderRe   = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-colab-runtime-proxy-token|x-goog-colab-token)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;"']+`)
-	racerQuerySecRe = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|auth|access_token)=)[^&\s"']+`)
-	racerTokenRe    = regexp.MustCompile(`\b(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{10,})\b`)
+	racerHeaderRe   = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|x-colab-runtime-proxy-token|x-goog-colab-token)\s*[:=]\s*["']?(?:(?:bearer|basic|token)\s+)?[^\s,;"']+["']?`)
+	racerQuerySecRe = regexp.MustCompile(`(?i)([?&](?:token|key|secret|password|auth|access_token|refresh_token|client_secret|api_key|id_token|sig|x-amz-signature|x-goog-api-key)=)[^&\s"']+`)
+	racerTokenRe    = regexp.MustCompile(`\b(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+|sk-[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|nxt_[A-Za-z0-9._-]{8,})\b`)
 	racerUUIDRe     = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 	racerWinPathRe  = regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'<>|]+`)
 	racerUnixPathRe = regexp.MustCompile(`/(?:opt|home|root|etc|var|srv|tmp|Users)/[^\s"'<>|]+`)
@@ -398,7 +407,7 @@ func SanitizeErrorText(raw string, maxLen int) string {
 	text = racerUUIDRe.ReplaceAllString(text, "***-uuid-***")
 	text = racerWinPathRe.ReplaceAllString(text, "<本地路径已隐藏>")
 	text = racerUnixPathRe.ReplaceAllString(text, "<本地路径已隐藏>")
-	if maxLen > 0 && len([]rune(text)) > maxLen {
+	if maxLen > 0 && utf8.RuneCountInString(text) > maxLen {
 		r := []rune(text)
 		return strings.TrimSpace(string(r[:maxLen])) + "…"
 	}

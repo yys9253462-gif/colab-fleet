@@ -91,8 +91,18 @@ func TestEntitlementFailureRetentionAndTTL(t *testing.T) {
 	}
 	raw = c.observe(nil, now.Add(time.Minute), true)
 	a.applyEntitlements("live", raw, "", now.Add(time.Minute))
-	if a.Entitlements.HardwareFresh || a.Entitlements.SubscriptionTier != "pro_plus" || a.Entitlements.SubscriptionStatus != "unavailable" || !slices.Equal(a.Entitlements.EligibleTPUs, []string{"V5E1"}) {
-		t.Error("查询失败丢失上次成功的证据或仍使用旧值裁剪")
+	// S62 契约：2 小时有效期内单次网络失败（info == nil）保留有效硬件快照与排除名单，仅记录失败标记以触发 1 小时快速重试。
+	if !a.Entitlements.HardwareFresh || a.Entitlements.HardwareStatus != "ok" || a.Entitlements.SubscriptionTier != "pro_plus" || a.Entitlements.SubscriptionStatus != "unavailable" || !slices.Equal(a.Entitlements.EligibleTPUs, []string{"V5E1"}) {
+		t.Error("2 小时内单次网络失败不应使既有硬件快照失活或丢失上次成功的证据")
+	}
+	if !decodeEntitlements(raw).refreshDue(now.Add(61 * time.Minute)) {
+		t.Error("2 小时内单次网络失败仍须维持 1 小时快速退避重试")
+	}
+	// 超过 2 小时有效期后再次失败，硬件状态才转为 unavailable 且不再新鲜。
+	rawAfterTTL := decodeEntitlements(raw).observe(nil, now.Add(2*time.Hour+time.Minute), true)
+	a.applyEntitlements("live", rawAfterTTL, "", now.Add(2*time.Hour+time.Minute))
+	if a.Entitlements.HardwareFresh || a.Entitlements.HardwareStatus != "unavailable" || !slices.Equal(a.Entitlements.EligibleTPUs, []string{"V5E1"}) {
+		t.Error("超过 2 小时有效期后失败应转为 unavailable 同时保留历史证据列表")
 	}
 	a.applyEntitlements("simulation", raw, "", now)
 	if a.Entitlements.HardwareCheckedAt != "" || a.Entitlements.SubscriptionTier != "" {
@@ -169,6 +179,8 @@ func TestEntitlementIdleBackfillAndConcurrentSync(t *testing.T) {
 	if !slices.Contains(latest.Entitlements.EligibleGPUs, "H100") {
 		t.Error("旧账单回执覆盖了并发保存的更新权限")
 	}
+	// 推进至超过 2 小时有效期后模拟失败，确认过期后单次失败转为 unavailable 且不再新鲜。
+	now = now.Add(2 * time.Hour)
 	p.get = func() (*colab.CCUInfo, error) { return nil, errors.New("账户读取暂时失败") }
 	if _, err = s.SyncAccount(t.Context(), acct.ID, "test"); err == nil {
 		t.Fatal("错误路径没有执行")
@@ -178,7 +190,7 @@ func TestEntitlementIdleBackfillAndConcurrentSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	if latest.Entitlements.HardwareFresh || latest.Entitlements.HardwareStatus != "unavailable" {
-		t.Error("失败后仍按旧权限拦截")
+		t.Error("超期失败后仍按旧权限拦截")
 	}
 	email := "changed@example.invalid"
 	changed, err := s.UpdateAccount(t.Context(), acct.ID, AccountUpdateInput{Email: &email}, "admin")

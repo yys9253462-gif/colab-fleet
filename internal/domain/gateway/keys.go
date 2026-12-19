@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -141,6 +142,9 @@ func (s *Service) CreateKey(ctx context.Context, in GatewayKeyCreateInput) (Gate
 	if name == "" {
 		return GatewayKeyCreateResult{}, fmt.Errorf("%w: 密钥名称不能为空", ErrInvalidRequest)
 	}
+	if utf8.RuneCountInString(name) > 80 {
+		return GatewayKeyCreateResult{}, fmt.Errorf("%w: 密钥名称长度不能超过 80 字符", ErrInvalidRequest)
+	}
 	scopes, err := normalizeScopes(in.Scopes, true)
 	if err != nil {
 		return GatewayKeyCreateResult{}, err
@@ -220,6 +224,9 @@ func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatc
 		nextName := strings.TrimSpace(*patch.Name)
 		if nextName == "" {
 			return GatewayKey{}, fmt.Errorf("%w: 密钥名称不能为空", ErrInvalidRequest)
+		}
+		if utf8.RuneCountInString(nextName) > 80 {
+			return GatewayKey{}, fmt.Errorf("%w: 密钥名称长度不能超过 80 字符", ErrInvalidRequest)
 		}
 		set("name", nextName)
 	}
@@ -421,11 +428,10 @@ func (s *Service) deleteKey(ctx context.Context, id string, expected keyConfirma
 	if err != nil {
 		return err
 	}
-	s.rpmMu.Lock()
-	delete(s.rpmWindows, cleanID)
-	s.rpmMu.Unlock()
+	s.deleteRPMKey(cleanID)
 	s.lastUsedMu.Lock()
 	delete(s.lastUsedAt, cleanID)
+	delete(s.lastUsedDirty, cleanID)
 	s.lastUsedMu.Unlock()
 	return nil
 }
@@ -543,14 +549,13 @@ func (s *Service) PurgeDisabledKeysDetailed(ctx context.Context) (int, int, erro
 		return 0, 0, fmt.Errorf("清理已停用网关密钥失败: %w", err)
 	}
 	if len(deletedIDs) > 0 {
-		s.rpmMu.Lock()
 		for _, kid := range deletedIDs {
-			delete(s.rpmWindows, kid)
+			s.deleteRPMKey(kid)
 		}
-		s.rpmMu.Unlock()
 		s.lastUsedMu.Lock()
 		for _, kid := range deletedIDs {
 			delete(s.lastUsedAt, kid)
+			delete(s.lastUsedDirty, kid)
 		}
 		s.lastUsedMu.Unlock()
 	}

@@ -101,7 +101,19 @@ func (s *Service) syncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 				return
 			}
 
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				bal := round4(row.bal)
+				items[i] = SyncAllItem{
+					AccountID: row.id,
+					Alias:     row.alias,
+					CUBalance: &bal,
+					Status:    row.status,
+					Error:     formatAccountSyncError(ctx.Err()),
+				}
+				return
+			}
 			defer func() { <-sem }()
 
 			callCtx, cancel := context.WithTimeout(ctx, s.perAccountTimeout)
@@ -265,32 +277,110 @@ func (s *Service) pendingUnlocatedWinnerAccounts(ctx context.Context, now time.T
 		ownerHash string
 		valid     bool
 	}
-	identities := make(map[string]accountIdentity)
-	emailChanges := make(map[string]time.Time)
-	lastSyncOKs := make(map[string]time.Time)
 	reader := s.store.Reader()
 	syncSince := cutoff.Add(-24 * time.Hour).Format("2006-01-02")
 
-	for _, n := range notices {
-		if out[n.accountID] {
-			continue
+	// 收集去重账号集合，使用分批 IN 查询彻底消除 N+1 查库，并在 Go 层精确解析 UTC 时刻排序，
+	// 避免 SQL 原文字典序（'.' < 'Z'）造成同自然秒整秒与纳秒换绑/同步记录错排。
+	const inChunkSize = 200
+	makePlaceholders := func(ids []string) (string, []any) {
+		ph := strings.Repeat("?,", len(ids))
+		ph = ph[:len(ph)-1]
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
 		}
-		ident, seen := identities[n.accountID]
-		if !seen {
-			var email string
-			scanErr := reader.QueryRowContext(ctx, `SELECT COALESCE(email, '') FROM accounts WHERE id = ?`, n.accountID).Scan(&email)
-			if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return ph, args
+	}
+
+	uniqueAccIDs := make([]string, 0, len(notices))
+	seenAcc := make(map[string]bool, len(notices))
+	for _, n := range notices {
+		if !seenAcc[n.accountID] {
+			seenAcc[n.accountID] = true
+			uniqueAccIDs = append(uniqueAccIDs, n.accountID)
+		}
+	}
+
+	// 批量查询 1：账号邮箱归属哈希。
+	identities := make(map[string]accountIdentity, len(uniqueAccIDs))
+	for start := 0; start < len(uniqueAccIDs); start += inChunkSize {
+		chunk := uniqueAccIDs[start:min(start+inChunkSize, len(uniqueAccIDs))]
+		ph, args := makePlaceholders(chunk)
+		aRows, qErr := reader.QueryContext(ctx, `SELECT id, COALESCE(email, '') FROM accounts WHERE id IN (`+ph+`)`, args...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for aRows.Next() {
+			var aid, email string
+			if scanErr := aRows.Scan(&aid, &email); scanErr != nil {
+				_ = aRows.Close()
 				return nil, scanErr
 			}
 			cleanEmail := strings.TrimSpace(email)
 			if cleanEmail != "" {
-				ident = accountIdentity{
+				identities[aid] = accountIdentity{
 					ownerHash: core.HashToken(strings.ToLower(cleanEmail)),
 					valid:     true,
 				}
 			}
-			identities[n.accountID] = ident
 		}
+		if err := aRows.Err(); err != nil {
+			_ = aRows.Close()
+			return nil, err
+		}
+		_ = aRows.Close()
+	}
+
+	// 批量查询 2：仅对存在无主告警（owner==""）的有效账号，一次性拉取全部邮箱换绑审计并按解析后的 UTC 时刻取最新值。
+	needEmailChange := make([]string, 0)
+	seenEmailChange := make(map[string]bool)
+	for _, n := range notices {
+		if n.owner == "" && identities[n.accountID].valid && !seenEmailChange[n.accountID] {
+			seenEmailChange[n.accountID] = true
+			needEmailChange = append(needEmailChange, n.accountID)
+		}
+	}
+	emailChanges := make(map[string]time.Time, len(needEmailChange))
+	for start := 0; start < len(needEmailChange); start += inChunkSize {
+		chunk := needEmailChange[start:min(start+inChunkSize, len(needEmailChange))]
+		ph, args := makePlaceholders(chunk)
+		cRows, qErr := reader.QueryContext(ctx, `
+			SELECT resource, created_at FROM audit_logs
+			WHERE action = 'account.registered_email_changed' AND status = 'ok' AND resource IN (`+ph+`)`, args...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for cRows.Next() {
+			var aid, rawChanged string
+			if scanErr := cRows.Scan(&aid, &rawChanged); scanErr != nil {
+				_ = cRows.Close()
+				return nil, scanErr
+			}
+			parsed, ok := parseISOUTC(rawChanged)
+			if !ok {
+				parsed = now
+			}
+			if prev, exists := emailChanges[aid]; !exists || parsed.After(prev) {
+				emailChanges[aid] = parsed
+			}
+		}
+		if err := cRows.Err(); err != nil {
+			_ = cRows.Close()
+			return nil, err
+		}
+		_ = cRows.Close()
+	}
+
+	// 第一轮过滤：确认有效归属的真实端点告警直接纳入，记录剩余需要核对最新同步时间的标签型/空端点告警。
+	var labelNotices []candidateNotice
+	needLastSync := make([]string, 0)
+	seenLastSync := make(map[string]bool)
+	for _, n := range notices {
+		if out[n.accountID] {
+			continue
+		}
+		ident := identities[n.accountID]
 		// 空邮箱账号在同步核销路径中会被严格跳过，不纳入后台自动对账。
 		if !ident.valid {
 			continue
@@ -300,27 +390,7 @@ func (s *Service) pendingUnlocatedWinnerAccounts(ctx context.Context, now time.T
 				continue
 			}
 		} else {
-			changed, hasChanged := emailChanges[n.accountID]
-			if !hasChanged {
-				var rawChanged string
-				cErr := reader.QueryRowContext(ctx, `
-					SELECT created_at FROM audit_logs
-					WHERE action = 'account.registered_email_changed' AND resource = ? AND status = 'ok'
-					ORDER BY created_at DESC LIMIT 1`, n.accountID,
-				).Scan(&rawChanged)
-				if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
-					return nil, cErr
-				}
-				if cErr == nil {
-					if parsed, ok := parseISOUTC(rawChanged); ok {
-						changed = parsed
-					} else {
-						changed = now
-					}
-				}
-				emailChanges[n.accountID] = changed
-			}
-			if !n.createdAt.After(changed) {
+			if changed := emailChanges[n.accountID]; !n.createdAt.After(changed) {
 				continue
 			}
 		}
@@ -329,25 +399,57 @@ func (s *Service) pendingUnlocatedWinnerAccounts(ctx context.Context, now time.T
 			out[n.accountID] = true
 			continue
 		}
-		// 无真实云端端点的标签型/空端点告警仅在尚无晚于告警时刻的成功同步记录时安排一次兜底核对。
-		lastOK, hasSync := lastSyncOKs[n.accountID]
-		if !hasSync {
-			var rawSync string
-			sErr := reader.QueryRowContext(ctx, `
-				SELECT created_at FROM audit_logs
-				WHERE action = 'account.sync_live' AND resource = ? AND status = 'ok' AND created_at >= ?
-				ORDER BY created_at DESC LIMIT 1`, n.accountID, syncSince,
-			).Scan(&rawSync)
-			if sErr != nil && !errors.Is(sErr, sql.ErrNoRows) {
-				return nil, sErr
+		labelNotices = append(labelNotices, n)
+		if !seenLastSync[n.accountID] {
+			seenLastSync[n.accountID] = true
+			needLastSync = append(needLastSync, n.accountID)
+		}
+	}
+
+	// 批量查询 3：仅对尚未纳入且存在标签型/空端点告警的账号，批量拉取近期成功同步时间并按解析后 UTC 时刻取最大值。
+	filteredSyncIDs := needLastSync[:0]
+	for _, aid := range needLastSync {
+		if !out[aid] {
+			filteredSyncIDs = append(filteredSyncIDs, aid)
+		}
+	}
+	lastSyncOKs := make(map[string]time.Time, len(filteredSyncIDs))
+	for start := 0; start < len(filteredSyncIDs); start += inChunkSize {
+		chunk := filteredSyncIDs[start:min(start+inChunkSize, len(filteredSyncIDs))]
+		ph, idArgs := makePlaceholders(chunk)
+		args := make([]any, 0, len(idArgs)+1)
+		args = append(args, syncSince)
+		args = append(args, idArgs...)
+		sRows, qErr := reader.QueryContext(ctx, `
+			SELECT resource, created_at FROM audit_logs
+			WHERE action = 'account.sync_live' AND status = 'ok' AND created_at >= ? AND resource IN (`+ph+`)`, args...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for sRows.Next() {
+			var aid, rawSync string
+			if scanErr := sRows.Scan(&aid, &rawSync); scanErr != nil {
+				_ = sRows.Close()
+				return nil, scanErr
 			}
-			if sErr == nil {
-				if parsed, ok := parseISOUTC(rawSync); ok {
-					lastOK = parsed
+			if parsed, ok := parseISOUTC(rawSync); ok {
+				if prev, exists := lastSyncOKs[aid]; !exists || parsed.After(prev) {
+					lastSyncOKs[aid] = parsed
 				}
 			}
-			lastSyncOKs[n.accountID] = lastOK
 		}
+		if err := sRows.Err(); err != nil {
+			_ = sRows.Close()
+			return nil, err
+		}
+		_ = sRows.Close()
+	}
+
+	for _, n := range labelNotices {
+		if out[n.accountID] {
+			continue
+		}
+		lastOK := lastSyncOKs[n.accountID]
 		if lastOK.IsZero() || !lastOK.After(n.createdAt) {
 			out[n.accountID] = true
 		}

@@ -57,11 +57,14 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 		}
 	}
 
-	var (
-		grouped map[string]*RegionSlotMeta
-		recFlag map[string]bool
-	)
+	type rawCandidateRow struct {
+		meta      RegionCandidateMeta
+		rec       bool
+		serverRaw string
+	}
+	var rawRows []rawCandidateRow
 	// 强一致读主写库以避开主从复制延迟，同时通过 db.RunWithRetry 吸收 SQLite 写锁繁忙及 PG 死锁/序列化瞬时冲突；
+	// 仅在游标内做纯内存行扫描并立即释放主写库连接，严禁在持有游标期间执行 DNS 查询；
 	// 最终失败一律向上透传原始错误链（返 nil 切片），绝不吞错伪造空槽位导致上层误拆健康拨号器池。
 	err := db.RunWithRetry(ctx, 5, func() error {
 		rows, queryErr := s.store.SQL.QueryContext(ctx, `
@@ -83,8 +86,7 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 		}
 		defer rows.Close()
 
-		localGrouped := make(map[string]*RegionSlotMeta)
-		localRecFlag := make(map[string]bool)
+		var localRows []rawCandidateRow
 		for rows.Next() {
 			var (
 				c         RegionCandidateMeta
@@ -95,7 +97,6 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 			if scanErr := rows.Scan(&c.NodeID, &c.NodeName, &c.Protocol, &c.RegionCode, &c.RegionLabel, &c.RegionFlag, &rec, &lat, &serverRaw); scanErr != nil {
 				return scanErr
 			}
-			c.SelfLoop = s.isSelfLoopServer(serverRaw)
 			rc := strings.ToUpper(strings.TrimSpace(c.RegionCode))
 			if rc == "" {
 				rc = "UN"
@@ -109,29 +110,44 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 			if lat.Valid {
 				c.LatencyMs = int(lat.Int64)
 			}
-			slot, exists := localGrouped[rc]
-			if !exists {
-				slot = &RegionSlotMeta{
-					RegionCode:  rc,
-					RegionLabel: c.RegionLabel,
-					RegionFlag:  c.RegionFlag,
-					IsDirect:    false,
-					Candidates:  make([]RegionCandidateMeta, 0, 4),
-				}
-				localGrouped[rc] = slot
-				localRecFlag[rc] = rec == 1
-			}
-			slot.Candidates = append(slot.Candidates, c)
+			localRows = append(localRows, rawCandidateRow{
+				meta:      c,
+				rec:       rec == 1,
+				serverRaw: serverRaw,
+			})
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			return rowsErr
 		}
-		grouped = localGrouped
-		recFlag = localRecFlag
+		rawRows = localRows
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("检索多区域候选代理槽位失败: %w", err)
+	}
+
+	// 数据库连接已完全释放后再单次预取宿主机公网 IP 集合并完成自环标注与按区聚合。
+	det := s.detector()
+	hostIPs := det.hostPublicIPSet()
+	grouped := make(map[string]*RegionSlotMeta)
+	recFlag := make(map[string]bool)
+	for _, row := range rawRows {
+		c := row.meta
+		c.SelfLoop = det.isSelfLoopWithHostIPs(row.serverRaw, hostIPs)
+		rc := c.RegionCode
+		slot, exists := grouped[rc]
+		if !exists {
+			slot = &RegionSlotMeta{
+				RegionCode:  rc,
+				RegionLabel: c.RegionLabel,
+				RegionFlag:  c.RegionFlag,
+				IsDirect:    false,
+				Candidates:  make([]RegionCandidateMeta, 0, 4),
+			}
+			grouped[rc] = slot
+			recFlag[rc] = row.rec
+		}
+		slot.Candidates = append(slot.Candidates, c)
 	}
 
 	order := make([]string, 0, len(grouped))

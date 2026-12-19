@@ -16,6 +16,12 @@ import (
 )
 
 const (
+	// maxBackupRecipeModelRepoBytes 自定义配方模型仓库标识最大字节长度（与配方服务 recipes/service.go 保持一致）。
+	maxBackupRecipeModelRepoBytes = 200
+	// maxBackupRecipeExtractedParamsCount 单条自定义配方最多允许的提取参数条目数。
+	maxBackupRecipeExtractedParamsCount = 128
+	// maxBackupRestoreBodyBytes 备份恢复单次请求与快照体积硬上限（16 MiB，兼容多条满载自定义配方并防止超大报文耗尽内存）。
+	maxBackupRestoreBodyBytes = 16 * 1024 * 1024
 	// maxBackupRecipeSourceURLLen 自定义配方来源链接最大允许字节长度。
 	maxBackupRecipeSourceURLLen = 2048
 	// maxBackupRecipeWorkflowBytes 自定义配方工作流 JSON 最大允许体积（与配方更新接口保持 256 KiB 一致）。
@@ -34,7 +40,7 @@ const (
 )
 
 var (
-	backupInlineAssignPrefixRe = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|apikey|credential|authorization))[ \t]*=[ \t]*`)
+	backupInlineAssignPrefixRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth[_-]?key|signing[_-]?key|master[_-]?key|credential|authorization|cookie))[ \t]*=[ \t]*`)
 	backupEnvVarPlaceholderRe  = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})$`)
 )
 
@@ -210,6 +216,9 @@ func (r BackupCustomRecipeItem) restoreIssue() string {
 	if r.EstimatedVRAMGB > maxBackupRecipeVRAMGB || r.EstimatedDiskGB > maxBackupRecipeDiskGB {
 		return "显存或磁盘用量超出合法上限"
 	}
+	if len(strings.TrimSpace(r.ModelRepo)) > maxBackupRecipeModelRepoBytes {
+		return "模型仓库标识长度不能超过 200 字节"
+	}
 	if issue := validateBackupRecipeSourceURL(r.SourceURL); issue != "" {
 		return issue
 	}
@@ -317,13 +326,38 @@ func validateBackupRecipeWorkflow(wf map[string]any) string {
 	return ""
 }
 
+var allowedBackupExtractedParamKeys = map[string]bool{
+	"key":         true,
+	"label":       true,
+	"type":        true,
+	"default":     true,
+	"description": true,
+	"min":         true,
+	"max":         true,
+	"step":        true,
+	"options":     true,
+	"required":    true,
+	"placeholder": true,
+	"unit":        true,
+	"group":       true,
+}
+
 func validateBackupRecipeExtractedParams(params []any) string {
 	if len(params) == 0 {
 		return ""
 	}
+	if len(params) > maxBackupRecipeExtractedParamsCount {
+		return "提取参数条目数超过 128 项上限"
+	}
 	for _, item := range params {
-		if _, ok := item.(map[string]any); !ok {
+		obj, ok := item.(map[string]any)
+		if !ok {
 			return "提取参数列表中每一项都必须为 JSON 对象"
+		}
+		for k := range obj {
+			if !allowedBackupExtractedParamKeys[k] {
+				return "提取参数包含不支持的字段：" + k
+			}
 		}
 	}
 	if containsNULAny(params) {
@@ -337,6 +371,41 @@ func validateBackupRecipeExtractedParams(params []any) string {
 		return "提取参数超过 64 KiB 大小限制"
 	}
 	return ""
+}
+
+// normalizeBackupExtractedParams 在恢复落库前按白名单键过滤并清洗敏感默认参数，严防原始凭据直存落库。
+func normalizeBackupExtractedParams(params []any) []any {
+	if len(params) == 0 {
+		return []any{}
+	}
+	out := make([]any, 0, len(params))
+	for _, rawItem := range params {
+		itemMap, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		cp := make(map[string]any, len(itemMap))
+		keyName, _ := itemMap["key"].(string)
+		sensitive := isSensitiveBackupKey(keyName)
+		for k, val := range itemMap {
+			if !allowedBackupExtractedParamKeys[k] {
+				continue
+			}
+			if sensitive && k == "default" {
+				if s, isStr := val.(string); isStr && (s == "" || s == "[已脱敏]") {
+					cp[k] = val
+				} else if val == nil {
+					cp[k] = nil
+				} else {
+					cp[k] = "[已脱敏]"
+				}
+				continue
+			}
+			cp[k] = val
+		}
+		out = append(out, cp)
+	}
+	return out
 }
 
 // isManagedBackupASRWorkflow 与 recipes/adapters.go 中的 resolveManagedASREngine 保持完全一致，
@@ -459,12 +528,14 @@ func isSensitiveBackupKey(keyHint string) bool {
 	if lk == "" {
 		return false
 	}
+	norm := strings.ReplaceAll(lk, "-", "_")
 	for _, kw := range []string{
 		"secret", "password", "passwd",
 		"api_key", "apikey", "credential", "cookie",
 		"authorization", "private_key", "access_key",
+		"auth_key", "signing_key", "master_key",
 	} {
-		if strings.Contains(lk, kw) {
+		if strings.Contains(norm, kw) {
 			return true
 		}
 	}
@@ -493,7 +564,8 @@ func isSensitiveBackupKey(keyHint string) bool {
 		switch w {
 		case "auth", "api", "access", "refresh", "bearer", "session", "oauth", "csrf",
 			"hf", "huggingface", "github", "gh", "bot", "webhook", "nexus", "colab",
-			"proxy", "client", "user", "admin", "login", "private", "personal", "pat", "jwt":
+			"proxy", "client", "user", "admin", "login", "private", "personal", "pat", "jwt",
+			"service", "deploy", "registry", "gateway":
 			return true
 		case "id":
 			if i+1 < len(rest) && (rest[i+1] == "token" || rest[i+1] == "tokens") {
@@ -501,15 +573,13 @@ func isSensitiveBackupKey(keyHint string) bool {
 			}
 		}
 	}
-	// 排除词元计数、上下文上限、吞吐速率与特殊词元编号等非凭据大语言模型配置键。
+	// 排除词元计数、上下文上限、吞吐速率与特殊词元编号等非凭据大语言模型配置键（单复数均按明确词元语境放行，默认保守脱敏）。
 	for i, w := range rest {
-		if w == "tokens" {
-			return false
-		}
-		if w == "token" {
+		if w == "token" || w == "tokens" {
 			if i > 0 {
 				switch rest[i-1] {
 				case "max", "min", "num", "n", "prompt", "completion", "input", "output", "total", "batch", "batched",
+					"context", "thinking", "cached", "new", "generated", "prefill", "decode", "target", "source", "seq", "sequence",
 					"eos", "bos", "pad", "unk", "sep", "cls", "mask", "stop", "special":
 					return false
 				}
@@ -517,7 +587,8 @@ func isSensitiveBackupKey(keyHint string) bool {
 			if i+1 < len(rest) {
 				switch rest[i+1] {
 				case "limit", "limits", "count", "counts", "budget", "len", "length", "size",
-					"window", "rate", "speed", "cost", "price", "id", "ids", "healing", "dropout", "merging":
+					"window", "rate", "speed", "cost", "price", "id", "ids", "per", "sec", "second",
+					"healing", "dropout", "merging":
 					return false
 				}
 			}
@@ -798,7 +869,8 @@ func sanitizeBackupExtractedParams(items []any) ([]any, bool) {
 		keyName, _ := itemMap["key"].(string)
 		sensitive := isSensitiveBackupKey(keyName)
 		for k, val := range itemMap {
-			if sensitive && k == "default" {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if sensitive && (lk == "default" || lk == "value" || lk == "sample" || lk == "example" || lk == "initial") {
 				if s, isStr := val.(string); isStr && (s == "" || s == "[已脱敏]") {
 					cp[k] = val
 				} else if val == nil {

@@ -51,6 +51,15 @@ KEY_POWERSHELL_SCRIPTS = (
     "scripts/build-release.ps1",
     "scripts/start.ps1",
 )
+WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+BINARY_TARGETS = {
+    WIN: ("windows", "amd64"),
+    LEGACY_CLOUD: ("windows", "amd64"),
+    AMD64: ("linux", "amd64"),
+    ARM64: ("linux", "arm64"),
+}
 # 仅复用受信的本地导出规则，绝不从待验目录或 ZIP 加载脚本。
 is_public = runpy.run_path(str(Path(__file__).with_name("export-public-source.py")))["is_public"]
 
@@ -83,11 +92,13 @@ def read_manifest(folder, expected=None, *, assets=ASSETS):
                 f"附件为空、链接或特殊文件 {name}")
     require((folder / SUMS).stat().st_size <= 8192, "清单过大")
     raw = (folder / SUMS).read_bytes()
+    require(not raw.startswith(b"\xef\xbb\xbf"), "校验清单包含 UTF-8 BOM（Linux 安装器将校验失败）")
+    require(b"\r" not in raw, "校验清单包含 CR/CRLF 换行符（须为纯 LF）")
     digest = hashlib.sha256(raw).hexdigest()
     if expected is not None:
         require(expected.lower() == digest, "清单与受信 SHA-256 不符")
     sums = {}
-    for line in raw.decode("utf-8-sig").splitlines():
+    for line in raw.decode("utf-8").splitlines():
         match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([^/\\]+)", line)
         require(match and match[2] in assets and match[2] not in sums, "校验清单格式错误、未知项或重复项")
         sums[match[2]] = match[1].lower()
@@ -107,11 +118,19 @@ def checked_zip(path):
         for e in entries:
             name = e.filename.removesuffix("/")
             mode = stat.S_IFMT(e.external_attr >> 16)
+            parts = name.split("/") if name else []
             require(e.orig_filename == e.filename and name and ":" not in name and "\\" not in name
-                    and not name.startswith("/") and all(p not in {"", ".", ".."} for p in name.split("/"))
+                    and not name.startswith("/")
+                    and all(
+                        p not in {"", ".", ".."}
+                        and not p.endswith((".", " "))
+                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p)
+                        and p.split(".", 1)[0].rstrip(" ").lower() not in WINDOWS_RESERVED_NAMES
+                        for p in parts
+                    )
                     and mode in (0, stat.S_IFDIR if e.is_dir() else stat.S_IFREG)
                     and name.casefold() not in seen and not e.flag_bits & 1,
-                    f"ZIP 路径重复、不安全或类型不支持 {path.name}")
+                    f"ZIP 路径重复、不安全、含 Windows 保留名/尾部点空格/控制字符或类型不支持 {path.name}")
             seen.add(name.casefold())
         require(archive.testzip() is None, f"ZIP 内容损坏 {path.name}")
         yield archive
@@ -172,11 +191,15 @@ def check_source(folder, version, sums, repo, commit, *, previous=False):
                 if script_name in files:
                     unix_mode = z.getinfo(prefix + script_name).external_attr >> 16
                     require((unix_mode & 0o111) == 0o111, f"入口脚本缺少可执行权限位（0o111）：{script_name}")
-            # 强制核验关键 PowerShell 脚本保留 UTF-8 BOM，避免 Windows PowerShell 5.1 中文解析乱码。
-            for ps_name in KEY_POWERSHELL_SCRIPTS:
-                if ps_name in files:
-                    raw_ps = z.read(prefix + ps_name)
-                    require(raw_ps.startswith(b"\xef\xbb\xbf"), f"PowerShell 脚本缺少 UTF-8 BOM：{ps_name}")
+            # 强制核验全部 PowerShell 脚本保留 UTF-8 BOM 且使用 CRLF，避免 Windows PowerShell 5.1 中文解析乱码。
+            for ps_name in sorted(n for n in files if n.endswith(".ps1")):
+                raw_ps = z.read(prefix + ps_name)
+                require(raw_ps.startswith(b"\xef\xbb\xbf"), f"PowerShell 脚本缺少 UTF-8 BOM：{ps_name}")
+                require(b"\n" not in raw_ps.replace(b"\r\n", b""), f"PowerShell 脚本包含非 CRLF 换行符：{ps_name}")
+            if "deploy/windows/start.cmd" in files:
+                raw_cmd = z.read(prefix + "deploy/windows/start.cmd")
+                require(not raw_cmd.startswith(b"\xef\xbb\xbf"), "Windows 批处理脚本包含 UTF-8 BOM：deploy/windows/start.cmd")
+                require(b"\n" not in raw_cmd.replace(b"\r\n", b""), "Windows 批处理脚本包含非 CRLF 换行符：deploy/windows/start.cmd")
         if repo is not None:
             listing = git_listing(repo, oid)
             require(files == listing.keys(), "项目源码与 Git 提交文件清单不符")
@@ -322,6 +345,17 @@ def check_go_buildinfo(name, data, version, *, previous=False):
     require(mod_path == EXPECTED_MODULE or main_path.startswith(EXPECTED_MODULE + "/"),
             f"程序主模块路径不符 {name}")
     build_settings = info["build"]
+    expected_target = BINARY_TARGETS.get(name)
+    if expected_target is not None:
+        exp_os, exp_arch = expected_target
+        got_os = build_settings.get("GOOS")
+        got_arch = build_settings.get("GOARCH")
+        if not previous:
+            require((got_os, got_arch) == (exp_os, exp_arch),
+                    f"程序构建信息中的目标平台 GOOS/GOARCH（{got_os}/{got_arch}）与文件名不符 {name}")
+        elif got_os is not None or got_arch is not None:
+            require((got_os, got_arch) == (exp_os, exp_arch),
+                    f"程序构建信息中的目标平台 GOOS/GOARCH（{got_os}/{got_arch}）与文件名不符 {name}")
     if name in BINARIES:
         raw_tags = build_settings.get("-tags", "")
         tags = {t.strip() for t in re.split(r"[\s,]+", raw_tags) if t.strip()}
@@ -333,15 +367,16 @@ def check_go_buildinfo(name, data, version, *, previous=False):
                 f"程序未启用路径裁剪（-trimpath=true）{name}")
     ldflags = build_settings.get("-ldflags", "")
     ver_pat = rf"v?{re.escape(version)}" if previous else rf"v{re.escape(version)}"
-    version_re = re.compile(
-        rf"(?:^|\s)-X(?:=|\s+)['\"]?{re.escape(EXPECTED_VERSION_SYMBOL)}={ver_pat}['\"]?(?=\s|$)"
+    any_version_x_re = re.compile(
+        rf"(?:^|\s)-X(?:=|\s+)['\"]?{re.escape(EXPECTED_VERSION_SYMBOL)}=([^\s'\"]+)['\"]?(?=\s|$)"
     )
+    matched_versions = [m.group(1) for m in any_version_x_re.finditer(ldflags)]
     if name in BINARIES:
-        require(bool(ldflags) and bool(version_re.search(ldflags)),
-                f"程序构建信息缺少或未匹配完整内嵌版本符号（{EXPECTED_VERSION_SYMBOL}）{name}")
+        require(len(matched_versions) == 1 and bool(re.fullmatch(ver_pat, matched_versions[0])),
+                f"程序构建信息缺少、重复或未匹配完整内嵌版本符号（{EXPECTED_VERSION_SYMBOL}）{name}")
     elif ldflags and "Version=" in ldflags:
-        require(bool(version_re.search(ldflags)),
-                f"程序构建信息中的内嵌版本标记不符 {name}")
+        require(len(matched_versions) == 1 and bool(re.fullmatch(ver_pat, matched_versions[0])),
+                f"程序构建信息中的内嵌版本标记重复或不符 {name}")
 
 
 def _valid_version_boundary(data, idx):

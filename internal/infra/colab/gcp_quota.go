@@ -249,6 +249,32 @@ type gcpOperationResp struct {
 	Error *gcpRPCErrorPayload `json:"error"`
 }
 
+func gcpRPCCodeToHTTPStatus(code int) int {
+	if code >= 100 && code <= 599 {
+		return code
+	}
+	switch code {
+	case 3: // INVALID_ARGUMENT
+		return http.StatusBadRequest
+	case 5: // NOT_FOUND
+		return http.StatusNotFound
+	case 6: // ALREADY_EXISTS
+		return http.StatusConflict
+	case 7: // PERMISSION_DENIED
+		return http.StatusForbidden
+	case 8: // RESOURCE_EXHAUSTED
+		return http.StatusTooManyRequests
+	case 9: // FAILED_PRECONDITION
+		return http.StatusPreconditionFailed
+	case 14: // UNAVAILABLE
+		return http.StatusServiceUnavailable
+	case 16: // UNAUTHENTICATED
+		return http.StatusUnauthorized
+	default:
+		return code
+	}
+}
+
 func pollGCPOperation(
 	ctx context.Context,
 	hc *http.Client,
@@ -263,10 +289,10 @@ func pollGCPOperation(
 				message: strings.TrimSpace(op.Error.Message),
 				details: op.Error.Details,
 				apiErr: &APIError{
-					StatusCode: op.Error.Code,
+					StatusCode: gcpRPCCodeToHTTPStatus(op.Error.Code),
 					Method:     http.MethodGet,
 					Endpoint:   "/v1/" + op.Name,
-					Message:    fmt.Sprintf("谷歌云后台操作失败：%s", RedactSecrets(truncateText(op.Error.Message, 200))),
+					Message:    fmt.Sprintf("谷歌云后台操作失败：%s", redactAndTruncate(op.Error.Message, 200)),
 				},
 			}
 		}
@@ -295,10 +321,10 @@ func pollGCPOperation(
 					message: strings.TrimSpace(next.Error.Message),
 					details: next.Error.Details,
 					apiErr: &APIError{
-						StatusCode: next.Error.Code,
+						StatusCode: gcpRPCCodeToHTTPStatus(next.Error.Code),
 						Method:     http.MethodGet,
 						Endpoint:   "/v1/" + op.Name,
-						Message:    fmt.Sprintf("谷歌云后台操作失败：%s", RedactSecrets(truncateText(next.Error.Message, 200))),
+						Message:    fmt.Sprintf("谷歌云后台操作失败：%s", redactAndTruncate(next.Error.Message, 200)),
 					},
 				}
 			}
@@ -379,37 +405,57 @@ func verifyQuotaProjectRuntimeSpecs(ctx context.Context, hc *http.Client, access
 	return false, lastErr
 }
 
-const maxAutoQuotaCandidateProjects = 10
+const (
+	maxAutoQuotaCandidateProjects = 10
+	maxAutoQuotaListPages         = 5
+)
 
 func listActiveGCPProjects(ctx context.Context, hc *http.Client, accessToken string) ([]string, error) {
-	endpoint := strings.TrimRight(gcpCRMBaseURL, "/") + "/v1/projects?filter=lifecycleState:ACTIVE"
-	var resp struct {
-		Projects []struct {
-			ProjectID      string `json:"projectId"`
-			LifecycleState string `json:"lifecycleState"`
-		} `json:"projects"`
-	}
-	if err := doGCPJSONRequest(ctx, hc, http.MethodGet, endpoint, accessToken, "", nil, &resp); err != nil {
-		return nil, err
-	}
-	// 优先复用已存在的 colab-nexus-* 隔离项目，其余活跃项目按原序紧随其后，最多枚举前 10 个候选。
-	nexusProjects := make([]string, 0, min(len(resp.Projects), maxAutoQuotaCandidateProjects))
-	otherProjects := make([]string, 0, min(len(resp.Projects), maxAutoQuotaCandidateProjects))
-	seen := make(map[string]bool, len(resp.Projects))
-	for _, item := range resp.Projects {
-		if item.LifecycleState != "" && !strings.EqualFold(strings.TrimSpace(item.LifecycleState), "ACTIVE") {
-			continue
+	base := strings.TrimRight(gcpCRMBaseURL, "/") + "/v1/projects?filter=lifecycleState:ACTIVE"
+	nexusProjects := make([]string, 0, maxAutoQuotaCandidateProjects)
+	otherProjects := make([]string, 0, maxAutoQuotaCandidateProjects)
+	seen := make(map[string]bool)
+	pageToken := ""
+	for page := 0; page < maxAutoQuotaListPages; page++ {
+		endpoint := base
+		if pageToken != "" {
+			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
-		pid, err := ValidateQuotaProjectID(strings.TrimSpace(item.ProjectID))
-		if err != nil || seen[pid] {
-			continue
+		var resp struct {
+			Projects []struct {
+				ProjectID      string `json:"projectId"`
+				LifecycleState string `json:"lifecycleState"`
+			} `json:"projects"`
+			NextPageToken string `json:"nextPageToken"`
 		}
-		seen[pid] = true
-		if strings.HasPrefix(pid, "colab-nexus-") {
-			nexusProjects = append(nexusProjects, pid)
-		} else {
-			otherProjects = append(otherProjects, pid)
+		if err := doGCPJSONRequest(ctx, hc, http.MethodGet, endpoint, accessToken, "", nil, &resp); err != nil {
+			// 已在前页收集到可用项目且翻页遇错时平滑返回已有候选，避免首页已取到仍整体失败。
+			if page > 0 && (len(nexusProjects) > 0 || len(otherProjects) > 0) {
+				break
+			}
+			return nil, err
 		}
+		// 优先复用已存在的 colab-nexus-* 隔离项目，其余活跃项目按原序紧随其后，最多枚举前 10 个候选。
+		for _, item := range resp.Projects {
+			if item.LifecycleState != "" && !strings.EqualFold(strings.TrimSpace(item.LifecycleState), "ACTIVE") {
+				continue
+			}
+			pid, err := ValidateQuotaProjectID(strings.TrimSpace(item.ProjectID))
+			if err != nil || seen[pid] {
+				continue
+			}
+			seen[pid] = true
+			if strings.HasPrefix(pid, "colab-nexus-") {
+				nexusProjects = append(nexusProjects, pid)
+			} else if len(otherProjects) < maxAutoQuotaCandidateProjects {
+				otherProjects = append(otherProjects, pid)
+			}
+		}
+		nextTok := strings.TrimSpace(resp.NextPageToken)
+		if nextTok == "" || nextTok == pageToken || len(nexusProjects) >= maxAutoQuotaCandidateProjects {
+			break
+		}
+		pageToken = nextTok
 	}
 	out := append(nexusProjects, otherProjects...)
 	if len(out) > maxAutoQuotaCandidateProjects {
@@ -454,7 +500,7 @@ func formatQuotaUnavailableMessage(prefix string, err error) string {
 	if err == nil {
 		return prefix
 	}
-	detail := strings.TrimSpace(RedactSecrets(truncateText(err.Error(), 160)))
+	detail := strings.TrimSpace(redactAndTruncate(err.Error(), 160))
 	if detail == "" {
 		return prefix
 	}
@@ -473,7 +519,7 @@ func newQuotaResult(projectID, source, status, message string) *QuotaProjectBoot
 
 // BootstrapQuotaProject 自动探测或按手动指定引导谷歌云配额项目，启用 colaboratory.googleapis.com 并验证可用性。
 //   - 当 preferredProjectID 非空时走手动模式（Source="manual"），校验后启用并验证 GET /v1beta/runtimespecs；
-//   - 当 preferredProjectID 为空时走零配置自动模式（Source="auto"）：优先复用前 3 个活跃项目中已启用接口者，
+//   - 当 preferredProjectID 为空时走零配置自动模式（Source="auto"）：优先复用前 10 个活跃项目中已启用接口者，
 //     否则依次尝试启用；若账号无活跃项目则自动创建 colab-nexus-<8位随机> 免费隔离项目并启用接口；
 //     若账号尚未同意谷歌云服务条款（Terms of Service），精准返回 Status=QuotaStatusTOSRequired 与中文引导提示。
 func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, preferredProjectID string) (*QuotaProjectBootstrapResult, error) {
@@ -509,6 +555,9 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 			var gErr *gcpHTTPError
 			if !errors.As(err, &gErr) {
 				return nil, err
+			}
+			if gErr.isTOS() {
+				return newQuotaResult("", "manual", QuotaStatusTOSRequired, "该谷歌账号尚未同意谷歌云服务条款，请先在谷歌云控制台同意条款后再重试启用"), nil
 			}
 		}
 		if err := enableColabServiceForProject(ctx, hc, tok, pid); err != nil {
@@ -572,6 +621,9 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 				var gErr *gcpHTTPError
 				if !errors.As(vErr, &gErr) {
 					return nil, vErr
+				}
+				if gErr.isTOS() {
+					return newQuotaResult("", "auto", QuotaStatusTOSRequired, "该谷歌账号尚未同意谷歌云服务条款，请先在谷歌云控制台同意条款后再点击一键启用"), nil
 				}
 			}
 		}

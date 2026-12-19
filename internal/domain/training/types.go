@@ -129,12 +129,32 @@ type VoiceProfileRef struct{ ID, Name string }
 // ModelSpec 各训练模型的固定参数。
 type ModelSpec struct {
 	ID, Label, Env, DeployLike, WeightFile, ConfigFile string
+	DeployLikes                                        []string
+	RepoDir                                            string
 	DefaultSteps, MinSteps, MaxSteps                   int
 }
 
 // Models 支持训练的模型（均为官方训练方案）。
 var Models = map[string]ModelSpec{
-	"voxcpm2":   {ID: "voxcpm2", Label: "VoxCPM2", Env: "voxcpm", DeployLike: "%voxcpm2%", WeightFile: "lora_weights.safetensors", ConfigFile: "lora_config.json", DefaultSteps: 1000, MinSteps: 100, MaxSteps: 4000},
-	"omnivoice": {ID: "omnivoice", Label: "OmniVoice", Env: "omnivoice", DeployLike: "%omnivoice%", WeightFile: "adapter_model.safetensors", ConfigFile: "adapter_config.json", DefaultSteps: 2000, MinSteps: 200, MaxSteps: 8000},
-	"qwen3tts":  {ID: "qwen3tts", Label: "Qwen3-TTS", Env: "qwen-tts", DeployLike: "%qwen3-tts-12hz-1.7b-%", WeightFile: "model.safetensors", ConfigFile: "config.json", DefaultSteps: 3, MinSteps: 1, MaxSteps: 10},
+	"voxcpm2": {
+		ID: "voxcpm2", Label: "VoxCPM2", Env: "voxcpm",
+		DeployLike: "%voxcpm2%", DeployLikes: []string{"%voxcpm2%"}, RepoDir: "_voxcpm_src",
+		WeightFile: "lora_weights.safetensors", ConfigFile: "lora_config.json",
+		DefaultSteps: 1000, MinSteps: 100, MaxSteps: 4000,
+	},
+	"omnivoice": {
+		ID: "omnivoice", Label: "OmniVoice", Env: "omnivoice",
+		DeployLike: "%omnivoice%", DeployLikes: []string{"%omnivoice%"}, RepoDir: "_omnivoice_src",
+		WeightFile: "adapter_model.safetensors", ConfigFile: "adapter_config.json",
+		DefaultSteps: 2000, MinSteps: 200, MaxSteps: 8000,
+	},
+	"qwen3tts": {
+		ID: "qwen3tts", Label: "Qwen3-TTS", Env: "qwen-tts",
+		// 仅匹配支持 LoRA/单说话人训练与试听的 CustomVoice / VoiceDesign 变体，严格排除 1.7B-Base。
+		DeployLike:  "%qwen3-tts-12hz-1.7b-customvoice%",
+		DeployLikes: []string{"%qwen3-tts-12hz-1.7b-customvoice%", "%qwen3-tts-12hz-1.7b-voicedesign%"},
+		RepoDir:     "_qwen3tts_src",
+		WeightFile:  "model.safetensors", ConfigFile: "config.json",
+		DefaultSteps: 3, MinSteps: 1, MaxSteps: 10,
+	},
 }

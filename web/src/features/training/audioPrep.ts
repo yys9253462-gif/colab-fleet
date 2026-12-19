@@ -1,5 +1,18 @@
 // 浏览器端录音整理：任意常见格式（mp3/m4a/wav/ogg/webm）解码后重采样为单声道 16 位 PCM WAV。
 
+const MAX_WAV_HEADER_SCAN_BYTES = 64 * 1024;
+/** 非 PCM 压缩音频（MP3/M4A/OGG/WebM/FLAC）无法按字节流式切片，超限必须拒收防浏览器全量解码 OOM。 */
+export const MAX_COMPRESSED_DECODE_BYTES = 32 * 1024 * 1024;
+/** 压缩音频元数据时长上限（40 分钟），避免低码率数小时播客解压为 GB 级 Float32 缓冲卡死页面。 */
+export const MAX_COMPRESSED_DURATION_SEC = 40 * 60;
+
+export class AudioPrepError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AudioPrepError";
+  }
+}
+
 export function encodeWav(samples: Float32Array, rate: number): Uint8Array<ArrayBuffer> {
   const buf = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buf);
@@ -37,36 +50,149 @@ export function base64ToBlobUrl(b64: string, type = "audio/wav"): string {
   return URL.createObjectURL(new Blob([bytes], { type }));
 }
 
-// 常规 PCM WAV 仅切片选中区间。每段单独解码、混音，避免 300 MB 文件展开为多个整段浮点缓冲。
+function buildPcmWavHeader(
+  channels: number,
+  rate: number,
+  bitsPerSample: number,
+  frameSize: number,
+  dataBytes: number
+): Uint8Array<ArrayBuffer> {
+  const buf = new ArrayBuffer(44);
+  const view = new DataView(buf);
+  const writeStr = (off: number, str: string) => [...str].forEach((c, i) => view.setUint8(off + i, c.charCodeAt(0)));
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * frameSize, true);
+  view.setUint16(32, frameSize, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+  return new Uint8Array(buf);
+}
+
+/** 轻量探测音频时长（仅读封装元数据，不解码整段 PCM）。在无 DOM 环境或无法读取时返回 null。 */
+export function probeAudioDuration(blob: Blob): Promise<number | null> {
+  if (typeof Audio === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const el = new Audio();
+    let settled = false;
+    const finish = (val: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.onerror = null;
+      el.removeAttribute("src");
+      URL.revokeObjectURL(url);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), 5000);
+    el.preload = "metadata";
+    el.onloadedmetadata = () => finish(Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null);
+    el.onerror = () => finish(null);
+    el.src = url;
+  });
+}
+
+// 常规与带扩展元数据块（JUNK/LIST/INFO/fact/bext 等）的 PCM WAV 仅按 RIFF 子块定位并切片目标区间，避免 300 MB 文件全量展开爆内存。
 export async function pcmChunks(blob: Blob, maxSec: number) {
   if (blob.size < 44) return null;
-  const header = await blob.slice(0, 44).arrayBuffer();
-  const h = new DataView(header);
-  const format = h.getUint16(20, true);
-  const rate = h.getUint32(24, true);
-  const frameSize = h.getUint16(32, true);
-  const bytes = h.getUint32(40, true);
-  if (h.getUint32(0) !== 0x52494646 || h.getUint32(8) !== 0x57415645 ||
-      h.getUint32(12) !== 0x666d7420 || h.getUint32(16, true) !== 16 ||
-      h.getUint32(36) !== 0x64617461 || format !== 1 || !bytes || bytes + 44 > blob.size ||
-      rate < 8000 || rate > 192000 || !frameSize || frameSize > 8 || bytes % frameSize) return null;
-  const perSecond = rate * frameSize;
-  const limit = Math.min(bytes, perSecond * maxSec);
-  const files: Blob[] = [];
-  for (let pos = 0; pos < limit; pos += perSecond * 30) {
-    const size = Math.min(limit - pos, perSecond * 30);
-    h.setUint32(4, 36 + size, true);
-    h.setUint32(40, size, true);
-    files.push(new Blob([header, blob.slice(pos + 44, pos + 44 + size)], { type: "audio/wav" }));
+  const scanLen = Math.min(blob.size, MAX_WAV_HEADER_SCAN_BYTES);
+  const headBuf = await blob.slice(0, scanLen).arrayBuffer();
+  const view = new DataView(headBuf);
+  if (view.byteLength < 12 || view.getUint32(0) !== 0x52494646 || view.getUint32(8) !== 0x57415645) {
+    return null;
   }
-  return { files, trimmed: limit < bytes, seconds: limit / perSecond };
+
+  let format = 0;
+  let channels = 0;
+  let rate = 0;
+  let frameSize = 0;
+  let bitsPerSample = 0;
+  let foundFmt = false;
+  let dataOffset = -1;
+  let dataBytes = 0;
+
+  let pos = 12;
+  while (pos + 8 <= view.byteLength) {
+    const chunkId = view.getUint32(pos);
+    const chunkSize = view.getUint32(pos + 4, true);
+    const bodyStart = pos + 8;
+    if (chunkId === 0x666d7420) {
+      if (chunkSize < 16 || bodyStart + 16 > view.byteLength) return null;
+      format = view.getUint16(bodyStart, true);
+      channels = view.getUint16(bodyStart + 2, true);
+      rate = view.getUint32(bodyStart + 4, true);
+      frameSize = view.getUint16(bodyStart + 12, true);
+      bitsPerSample = view.getUint16(bodyStart + 14, true);
+      foundFmt = true;
+    } else if (chunkId === 0x64617461) {
+      dataOffset = bodyStart;
+      dataBytes = chunkSize;
+      break;
+    }
+    const step = 8 + chunkSize + (chunkSize & 1);
+    if (step <= 8 || pos + step > blob.size) break;
+    pos += step;
+  }
+
+  if (
+    !foundFmt ||
+    dataOffset < 0 ||
+    format !== 1 ||
+    !channels ||
+    channels > 8 ||
+    rate < 8000 ||
+    rate > 192000 ||
+    !frameSize ||
+    frameSize > 32 ||
+    bitsPerSample < 8 ||
+    bitsPerSample > 32 ||
+    !dataBytes ||
+    dataOffset + dataBytes > blob.size ||
+    dataBytes % frameSize !== 0
+  ) {
+    return null;
+  }
+
+  const perSecond = rate * frameSize;
+  const limit = Math.min(dataBytes, perSecond * maxSec);
+  const files: Blob[] = [];
+  for (let off = 0; off < limit; off += perSecond * 30) {
+    const size = Math.min(limit - off, perSecond * 30);
+    const header = buildPcmWavHeader(channels, rate, bitsPerSample, frameSize, size);
+    files.push(new Blob([header, blob.slice(dataOffset + off, dataOffset + off + size)], { type: "audio/wav" }));
+  }
+  return { files, trimmed: limit < dataBytes, seconds: limit / perSecond };
 }
 
 /** 解码任意音频并转成指定采样率的单声道 WAV；maxSec 之外的部分截掉。 */
 export async function blobToMonoWav(blob: Blob, rate: number, maxSec: number): Promise<{ wav: Uint8Array<ArrayBuffer>; seconds: number; trimmed: boolean }> {
+  // 对超过 16 MB 的音频优先尝试流式解析 PCM WAV 切片，兼容标准与扩展元数据头 WAV
+  const chunks = blob.size > 16 * 1024 * 1024 ? await pcmChunks(blob, maxSec) : null;
+  if (!chunks && blob.size > MAX_COMPRESSED_DECODE_BYTES) {
+    throw new AudioPrepError(
+      "压缩音频超过 32 MB 无法在浏览器内安全全量解码，请先转为 16 位 PCM WAV（支持最高 300 MB 流式切片），或裁剪至 15 分钟 / 32 MB 以内后重试。"
+    );
+  }
+  if (!chunks) {
+    const approxSec = await probeAudioDuration(blob);
+    if (approxSec !== null && approxSec > MAX_COMPRESSED_DURATION_SEC) {
+      throw new AudioPrepError(
+        `该压缩录音时长约 ${Math.round(approxSec / 60)} 分钟，在浏览器内全量解码极易导致内存溢出；请先裁剪至 30 分钟以内，或转为 PCM WAV（自动流式截取前 ${Math.round(maxSec / 60)} 分钟）。`
+      );
+    }
+  }
   const ctx = new AudioContext({ sampleRate: rate });
   try {
-    const chunks = blob.size > 32 * 1024 * 1024 ? await pcmChunks(blob, maxSec) : null;
     if (chunks) {
       const wav = new Uint8Array(44 + Math.ceil(chunks.seconds * rate) * 2);
       let offset = 44;

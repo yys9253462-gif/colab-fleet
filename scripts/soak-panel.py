@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 
 try:
@@ -21,6 +22,7 @@ except ImportError:
     psutil = None
 
 
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 PATHS = (
     "/api/accounts", "/api/pool/nodes", "/api/recipes/deployments?limit=100",
     "/api/racer/tasks?limit=40", "/api/ledger/summary?days=30", "/api/proxies/overview",
@@ -41,7 +43,10 @@ def request(port, path, session=None, body=None):
         response = conn.getresponse()
         if response.status != 200 and not (body and response.status == 201):
             raise RuntimeError(f"{path} HTTP {response.status}")
-        return json.loads(response.read())
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise RuntimeError(f"{path} 响应体超过上限（>{MAX_RESPONSE_BYTES} 字节）")
+        return json.loads(raw)
     finally:
         conn.close()
 
@@ -69,7 +74,7 @@ def initialize(proc, port, count, paths):
     return session
 
 
-def exercise(port, session, opts, start, worker):
+def exercise(port, session, opts, start, worker, stop_event=None):
     # 按 0.01 毫秒归并耗时，长时间运行无需保留每次请求的对象。
     readings = collections.defaultdict(collections.Counter)
     failures = collections.Counter()
@@ -77,7 +82,7 @@ def exercise(port, session, opts, start, worker):
     paths = opts.paths
     interval = opts.interval_ms / 1000
     end = start + opts.seconds
-    while time.monotonic() < end:
+    while time.monotonic() < end and not (stop_event and stop_event.is_set()):
         path = paths[index % len(paths)]
         index += 1
         tick = time.monotonic()
@@ -91,7 +96,12 @@ def exercise(port, session, opts, start, worker):
             failures[path + " " + type(error).__name__] += 1
         elapsed = time.monotonic() - tick
         readings[path][round(100_000 * elapsed)] += 1
-        time.sleep(max(0, interval - elapsed))
+        wait_for = max(0, interval - elapsed)
+        if stop_event:
+            if stop_event.wait(wait_for):
+                break
+        elif wait_for > 0:
+            time.sleep(wait_for)
     return readings, failures
 
 
@@ -109,9 +119,12 @@ def percentiles(histogram):
 def sample(proc, start):
     item = {"秒": round(time.monotonic() - start, 1)}
     if psutil:
-        p = psutil.Process(proc.pid)
-        item.update(内存MiB=round(p.memory_info().rss / 2**20, 1), 线程=p.num_threads())
-        item["句柄或文件描述符"] = p.num_handles() if os.name == "nt" else p.num_fds()
+        try:
+            p = psutil.Process(proc.pid)
+            item.update(内存MiB=round(p.memory_info().rss / 2**20, 1), 线程=p.num_threads())
+            item["句柄或文件描述符"] = p.num_handles() if os.name == "nt" else p.num_fds()
+        except psutil.Error:
+            item["采样状态"] = "进程已退出"
     print(json.dumps(item, ensure_ascii=False), flush=True)
 
 
@@ -120,15 +133,29 @@ def benchmark(proc, port, opts):
     start = time.monotonic()
     latency = collections.defaultdict(collections.Counter)
     errors = collections.Counter()
+    stop_event = threading.Event()
     print("本地演练", len(opts.paths), "个接口", opts.accounts, "个账号", opts.workers, "个并发", opts.seconds, "秒", flush=True)
     with ThreadPoolExecutor(max_workers=opts.workers) as pool:
-        tasks = [pool.submit(exercise, port, session, opts, start, i) for i in range(opts.workers)]
-        sample(proc, start)
-        while time.monotonic() < start + opts.seconds:
-            time.sleep(min(30, max(0, start + opts.seconds - time.monotonic())))
+        tasks = [pool.submit(exercise, port, session, opts, start, i, stop_event) for i in range(opts.workers)]
+        try:
+            sample(proc, start)
+            next_sample = start + 30
+            deadline = start + opts.seconds
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    stop_event.set()
+                    raise RuntimeError("演练进程异常退出")
+                now = time.monotonic()
+                if now >= next_sample:
+                    sample(proc, start)
+                    next_sample = now + 30
+                time.sleep(min(0.5, max(0, deadline - now)))
             if proc.poll() is not None:
+                stop_event.set()
                 raise RuntimeError("演练进程异常退出")
             sample(proc, start)
+        finally:
+            stop_event.set()
         for task in tasks:
             entries, failed = task.result()
             errors.update(failed)
@@ -148,23 +175,41 @@ def run(opts):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory(prefix="nexus-soak-") as directory:
-        data = Path(directory) / "data"
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("COLAB_NEXUS_")}
+        root = Path(directory)
+        data = root / "data"
+        stderr_log = root / "stderr.log"
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith("COLAB_NEXUS_")
+               and k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}}
+        for key in ("HOME", "TMPDIR", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            env[key] = str(root)
         env.update(COLAB_NEXUS_MODE="simulation", COLAB_NEXUS_DATA_DIR=str(data),
-                   COLAB_NEXUS_HOST="127.0.0.1", COLAB_NEXUS_PORT=str(port))
-        proc = subprocess.Popen([str(binary), "serve", "--role", "control"], cwd=directory, env=env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        try:
-            benchmark(proc, port, opts)
-        finally:
-            proc.terminate()
+                   COLAB_NEXUS_HOST="127.0.0.1", COLAB_NEXUS_PORT=str(port),
+                   HTTP_PROXY="http://127.0.0.1:0", HTTPS_PROXY="http://127.0.0.1:0")
+        with stderr_log.open("wb") as err_handle:
+            proc = subprocess.Popen([str(binary), "serve", "--role", "control"], cwd=directory, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_handle,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        with closing(sqlite3.connect((data / "nexus_v2.db").resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                benchmark(proc, port, opts)
+            except BaseException:
+                if proc.poll() is not None and stderr_log.is_file():
+                    tail = stderr_log.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
+                    if tail:
+                        print("演练进程标准错误尾部（最后 10 行）：\n" + "\n".join(tail), flush=True)
+                raise
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        db_path = data / "nexus_v2.db"
+        if not db_path.is_file():
+            raise RuntimeError("演练库文件缺失（进程可能已提前退出）")
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             ok = db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         if not ok:
             raise RuntimeError("演练库完整性检查失败")

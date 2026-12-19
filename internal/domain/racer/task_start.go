@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -45,8 +46,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if req.MaxAttempts < 0 {
 		return RacerTaskOut{}, fmt.Errorf("%w: 最大探测轮数不能为负数", ErrInvalidRacerInput)
 	}
-	if req.MinVRAMGB < 0 {
-		return RacerTaskOut{}, fmt.Errorf("%w: 最低显存门槛不能为负数", ErrInvalidRacerInput)
+	if math.IsNaN(req.MinVRAMGB) || math.IsInf(req.MinVRAMGB, 0) || req.MinVRAMGB < 0 {
+		return RacerTaskOut{}, fmt.Errorf("%w: 最低显存门槛必须为非负有限数值", ErrInvalidRacerInput)
+	}
+	if math.IsNaN(req.IntervalSeconds) || math.IsInf(req.IntervalSeconds, 0) {
+		return RacerTaskOut{}, fmt.Errorf("%w: 轮间等待秒数必须为有限数值", ErrInvalidRacerInput)
 	}
 	if req.ZeroCUT4 {
 		if err := prepareZeroCUT4(&req); err != nil {
@@ -78,9 +82,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if req.IntervalSeconds <= 0 {
 		req.IntervalSeconds = 2.0
 	}
-	if req.CLIBackoffMode != "official" {
-		req.CLIBackoffMode = "fast"
-	}
+	req.CLIBackoffMode = normalizeCLIBackoffMode(req.CLIBackoffMode)
 	if req.RegionProbeConcurrency <= 0 {
 		req.RegionProbeConcurrency = 3
 	} else if req.RegionProbeConcurrency > 6 {
@@ -265,7 +267,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			}
 		}
 		var upgrading bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE suspend_requested>? AND `+resumableSQL+`)`, time.Now().Unix()).Scan(&upgrading); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE suspend_requested>? AND `+resumableSQL+`)`, s.nowUTC().Unix()).Scan(&upgrading); err != nil {
 			return err
 		}
 		if upgrading {
@@ -418,6 +420,17 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		name += "（重试）"
 	}
 	req := previousRequest(orig)
+	// 从数据库补回原任务的归属锁与多区域开关标记，避免重试丢失 AutoLockHolder 或显式多区域设置。
+	if s.store != nil && s.store.Reader() != nil {
+		var autoLockHolder string
+		var multiFlag int
+		if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(auto_lock_holder,''), multi_region_enabled FROM racer_tasks WHERE id = ?`, orig.ID).Scan(&autoLockHolder, &multiFlag); qErr == nil {
+			req.AutoLockHolder = strings.TrimSpace(autoLockHolder)
+			if multiFlag != 0 {
+				req.MultiRegionEnabled = true
+			}
+		}
+	}
 	req.Name = name
 	return s.startTask(ctx, req, actor, !isActiveTaskStatus(orig.Status))
 }

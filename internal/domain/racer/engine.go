@@ -29,6 +29,7 @@ type candidateAccount struct {
 	cuBalance        float64
 	cooldownUntil    string
 	nativeCLI        bool
+	proG4Risk        bool
 	requireVacantCLI bool
 	vacancyOwner     string
 	vacancyRows      []poolIdentity
@@ -73,6 +74,7 @@ type winnerEntry struct {
 	afterCommit       string
 	rechecked         bool
 	checkpointed      bool
+	allocatedAt       time.Time
 	account           candidateAccount
 	res               *AllocateResult
 }
@@ -288,9 +290,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			round = attempt
 		}
 		id := target.Account.id
+		alreadyBlocked := roundBlocked != nil && roundBlocked[id]
 		if continuous != nil && (errors.Is(err, colab.ErrAuth) || errors.Is(err, colab.ErrBillingRestricted)) {
 			if roundBlocked != nil {
 				roundBlocked[id] = true
+			}
+			if alreadyBlocked {
+				return true
 			}
 			gate := "auth"
 			reason := "账号需要重新授权，暂停该账号 10 分钟，其他账号继续。"
@@ -314,6 +320,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 		if allowHealthy && !slow && target.Candidate != nil && !target.Candidate.IsDirect {
 			breaker.recordHealthy(target.Candidate.NodeID, round, dialerGen, s.nowUTC())
+		}
+		if alreadyBlocked {
+			// 同号本轮多出口同时触发限流时仅首路累加冷却计数、写库并记日志，防止 N 路并发放大 N 倍。
+			return true
 		}
 		cooldownSkips++
 		s.markAccountCooldown(context.Background(), id, rl.CooldownSeconds)
@@ -350,10 +360,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			delete(unconfirmedAccountCounts, accID)
 			unconfirmed = max(0, unconfirmed-n)
 		}
-		if unconfirmed == 0 && len(unconfirmedAccounts) == 0 {
+		if unconfirmed == 0 && len(unconfirmedAccounts) == 0 && len(resumedUnconfirmed) == 0 {
 			cleanupWarning = ""
 		} else {
-			cleanupWarning = fmt.Sprintf("本次有 %d 条分配或释放回执需要核对，请查看账号和显卡池。", max(unconfirmed, len(unconfirmedAccounts)))
+			cleanupWarning = fmt.Sprintf("本次有 %d 条分配或释放回执需要核对，请查看账号和显卡池。", max(unconfirmed, max(len(unconfirmedAccounts), len(resumedUnconfirmed))))
 		}
 	}
 	recordUnconfirmed := func(detail, accID, endpoint, region string) {
@@ -448,7 +458,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return
 			}
 			if continuous != nil {
-				continuous.rememberEndpoint(card)
+				if err := continuous.rememberEndpoint(card); err != nil {
+					detail += fmt.Sprintf("（检查点写库失败：%s，已保留内存线索并落盘兜底审计）", SanitizeErrorText(err.Error(), 80))
+				}
 			}
 			recordUnconfirmed(detail, card.AccountID, card.ColabEndpoint, card.AllocatedRegion)
 			return
@@ -480,6 +492,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	// 每个账号连续"全部区域都未分配到卡"的轮数：达到阈值时给出一次明确原因提示，
 	// 避免日志里只有一长串同样的 503 而看不出是新号未接受服务条款还是真没库存。
 	probedAccounts := make(map[string]bool) // 本任务实际发起过分配请求的账号，任务结束后做兜底核对
+	proG4RiskHinted := make(map[string]bool)
 	capacity := newCapacityHistory()
 
 	// 显存无法核实时优先轮换出口。六小时内没有再次失败的出口不再累计惩罚。
@@ -578,7 +591,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			if !sleepWithCancel(waitCtx, continuous.pause("restore-winner")) {
 				if !isStoppedResume && taskCtx.Err() != nil && !s.suspendIfNeeded(taskID, snapshotRunLogs()) {
-					_ = s.persistTaskState(context.Background(), taskID, "cancelled", snapshotRunLogs(), nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, core.UTCNowISO())
+					if err := s.persistTaskState(context.Background(), taskID, "cancelled", snapshotRunLogs(), nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, core.UTCNowISO()); err != nil {
+						log.Printf("[星穹二代] 恢复中断任务 %s 写入取消终态失败：%v", taskID, err)
+					}
 				}
 				return
 			}
@@ -991,7 +1006,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 					}
 					if winner == nil && !limitReached && allocationRejection(priorities, req.MinVRAMGB, card) == "" {
-						winner = &winnerEntry{account: candidateAccount{id: id, alias: continuous.accountLabel(id)}, res: card}
+						winner = &winnerEntry{account: candidateAccount{id: id, alias: continuous.accountLabel(id)}, res: card, allocatedAt: s.nowUTC()}
 						rememberWinner(winner)
 						emitFinal("winner_pending", "已找回本任务的达标实例，正在核对入池。", id, "", card.AllocatedRegion, attempt)
 						continue
@@ -1143,10 +1158,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			break
 		}
 
+		// Pro 档（或无 H100 资格）单独指定 G4 时不阻断启动，但按账号每任务发射一次清晰的中文风险提示。
+		for _, acc := range eligible {
+			if acc.proG4Risk && !proG4RiskHinted[acc.id] && isSingleG4Priority(acc.gpuPriority) {
+				proG4RiskHinted[acc.id] = true
+				emit("info", fmt.Sprintf(
+					"风险提示：账号「%s」为 Pro 订阅档位（或无 H100 资格），单独指定 %s 可能长期无可用库存；任务已放行继续探测，如持续无货建议改用 Pro+/Ultra 账号或补充 L4-24GB / A100-40GB 备选档位。",
+					acc.alias, acc.gpuPriority[0]), acc.id, "", "", attempt)
+			}
+		}
+
 		if continuous != nil && req.MultiRegionEnabled && s.nowUTC().Sub(lastSlotsRefresh) >= regionSlotsRefreshInterval {
 			// 不限轮多区域任务（含默认开启补充本机直连）按周期重读代理槽位快照；
-			// 仅当查询成功且槽位结构或候选集合发生真实变化时才按单调递增代际号无缝换代拨号器池，
-			// 读库报错时保留现有槽位与健康拨号器池，下个周期再重试。
+			// 仅当查询成功且槽位结构或候选集合发生真实变化时按节点差量驱逐变更/消失的旧拨号器，保留未变节点的健康连接。
 			lastSlotsRefresh = s.nowUTC()
 			freshRawSlots, refreshErr := s.resolveRegionSlotsChecked(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect)
 			if refreshErr != nil {
@@ -1163,12 +1187,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 				}
 				if freshSig := regionSlotsSignature(freshSlots); freshSig != slotsSig {
-					nextPool := dPool.cloneNextGenPool()
-					dPool.closeAll()
-					dPool = nextPool
+					syncDialerPoolForRefreshedSlots(dPool, slots, freshSlots)
 					slots = freshSlots
 					slotsSig = freshSig
-					dPool.registerSlotClosers(slots)
 					multiRegionActive = req.MultiRegionEnabled && len(slots) > 0
 				} else {
 					// 槽位指纹未变时不采纳新快照，但必须回收回退路径 PickRegionDialer 预建的拨号器句柄防泄漏。
@@ -1227,6 +1248,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if earliest := nextProxyRetry(slots, breaker, s.nowUTC()); earliest > 0 {
 				delay = earliest
 			}
+			// 禁直连全代理冷却时等待时长封顶为槽位刷新周期，确保运行期间新增或恢复的代理节点在 60 秒内及时切入。
+			if delay > regionSlotsRefreshInterval {
+				delay = regionSlotsRefreshInterval
+			}
 			if !waitFor("proxy", "等待可用代理，所选地区暂时没有可用出口", delay) {
 				finalStatus = "cancelled"
 				break
@@ -1245,11 +1270,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 				}
 				if freshSig := regionSlotsSignature(freshSlots); freshSig != slotsSig {
-					nextPool := dPool.cloneNextGenPool()
-					dPool.closeAll()
-					dPool = nextPool
+					syncDialerPoolForRefreshedSlots(dPool, slots, freshSlots)
 					slots = freshSlots
-					dPool.registerSlotClosers(slots)
 					multiRegionActive = req.MultiRegionEnabled && len(slots) > 0
 					slotsSig = freshSig
 				} else {
@@ -1322,6 +1344,16 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		roundCancelled := false
 		roundBlockedAccounts := make(map[string]bool)
 		prepareHandled := make(map[string]bool)
+		accInFlight := make(map[string]int)
+		accUnconfirmedInRound := make(map[string]bool)
+		type deferredProxyIdleInfo struct {
+			alias      string
+			region     string
+			nodeName   string
+			skipRounds int
+			attempt    int
+		}
+		deferredProxyIdle := make(map[string]deferredProxyIdleInfo)
 		var inFlightWorkers atomic.Int32
 		var roundWon atomic.Bool
 		var preparations sync.Map
@@ -1341,6 +1373,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("[星穹二代] 任务 %s 异步退卡协程异常已恢复：%v", taskID, rec)
+						outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: false, releaseErr: fmt.Errorf("退卡协程异常：%v", rec)}}
+					}
+				}()
 				ok, localErr, relErr := releaseAllocated(card, false)
 				outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: ok, localErr: localErr, releaseErr: relErr}}
 			}()
@@ -1355,6 +1393,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return false
 			}
 			remaining++
+			accInFlight[target.Account.id]++
 			inFlightWorkers.Add(1)
 			probedAccounts[target.Account.id] = true
 			dispatchedTargets = append(dispatchedTargets, target)
@@ -1381,16 +1420,25 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return inFlightWorkers.Load()
 				}
 				defer finishWorker()
+				sentEntered := false
+				sentFinal := false
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("[星穹二代] 任务 %s 账号 %s 探测协程异常已恢复：%v", taskID, tg.Account.id, rec)
+						if !sentFinal {
+							finishWorker()
+							outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, invoked: sentEntered, err: fmt.Errorf("探测协程内部异常：%v", rec)}
+						}
+					}
+				}()
 
-				lease, dialErr := dPool.acquireLease(roundCtx, tg.Candidate)
+				lease, dialerGen, dialErr := dPool.acquireLeaseWithGen(roundCtx, tg.Candidate)
 				if lease != nil {
 					defer lease.release()
 				}
 				var dial DialFunc
-				var dialerGen uint64
 				if lease != nil {
 					dial = lease.dial
-					dialerGen = lease.gen
 				}
 				if dialErr != nil {
 					reason := "出口连接未就绪，尚未发起申请"
@@ -1401,6 +1449,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, step: &AllocationAttempt{
 						Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: reason,
 					}}
+					sentFinal = true
 					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, err: dialErr, dialStageErr: true, dialerGen: dialerGen, reportedAttempts: true}
 					return
 				}
@@ -1446,9 +1495,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if err := roundCtx.Err(); err != nil {
 					finishWorker()
 					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, err: err, dialerGen: dialerGen, step: &AllocationAttempt{Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: "已有其他出口完成或本轮已取消"}}
+					sentFinal = true
 					outcomeCh <- probeOutcome{attempt: waveAttempt, target: tg, err: err, dialerGen: dialerGen, reportedAttempts: true}
 					return
 				}
+				sentEntered = true
 				outcomeCh <- probeOutcome{attempt: waveAttempt, entered: true}
 				var res *AllocateResult
 				var err error
@@ -1524,6 +1575,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 				}
 				// 回执先入队，随后直接取消。即使主循环正在发布日志或更新冷却，也不能再派新申请。
+				sentFinal = true
 				outcomeCh <- out
 				if owned && out.rejection == "" {
 					roundCancel()
@@ -1556,20 +1608,31 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		staggerDraining := stagger == nil
 		var waveTimer *time.Timer
 		var waveTimerC <-chan time.Time
+		var waveDeadline time.Time
 		stopWaveTimer := func() {
 			if waveTimer != nil {
 				waveTimer.Stop()
 				waveTimer = nil
 			}
 			waveTimerC = nil
+			waveDeadline = time.Time{}
 		}
 		armWaveTimer := func(d time.Duration) {
 			if d < 0 {
 				d = 0
 			}
-			if waveTimer != nil {
+			targetAt := s.nowUTC().Add(d)
+			if waveTimer != nil && !waveDeadline.IsZero() {
+				diff := targetAt.Sub(waveDeadline)
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff < 50*time.Millisecond {
+					return
+				}
 				waveTimer.Stop()
 			}
+			waveDeadline = targetAt
 			waveTimer = time.NewTimer(d)
 			waveTimerC = waveTimer.C
 		}
@@ -1615,11 +1678,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if noCap, seen := roundNoCapacity[accID]; seen {
 				if acc, ok := stagger.accountByID(accID); ok {
 					capacity.update([]candidateAccount{acc}, map[string]bool{accID: noCap}, func(account candidateAccount, rounds int) {
-						emit("no_capacity_hint", fmt.Sprintf(
-							"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
-								"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
-								"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
-							account.alias, rounds, account.gpuPriority[0]), account.id, "", "", attempt)
+						emit("no_capacity_hint", buildNoCapacityHintMessage(account, rounds), account.id, "", "", attempt)
 					})
 				}
 				delete(roundNoCapacity, accID)
@@ -1628,17 +1687,26 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return
 			}
 			cleanWeb := webRound.finishAccount(accID, continuous)
+			if cleanWeb {
+				// 账号本波全部在途与释放结束后，无论当前是否仍在短冷却，均须立即清理本波准备缓存与已用节点表，
+				// 避免 30 秒短冷却到期重派时复用旧 sync.OnceValue 缓存零网络复读旧错、假递增隔离并拖慢整轮。
+				preparations.Delete(accID)
+				delete(prepareHandled, accID)
+				prefix := accID + "|"
+				for k := range usedBySlotAcc {
+					if strings.HasPrefix(k, prefix) {
+						delete(usedBySlotAcc, k)
+					}
+				}
+				// 无未闭合线索时收窄并解除本轮临时阻塞标记（真实限流/授权/隔离由 continuous.blocked 持续拦截），
+				// 避免方案 B 三次核清的账号被白白冻结整段 3 分钟错峰窗口。
+				if !continuous.hasOpenClaims(accID) {
+					roundRecheckBlocked.Delete(accID)
+					delete(roundBlockedAccounts, accID)
+				}
+			}
 			if !cleanWeb || !canStaggerDispatch(accID) {
 				continuous.startReviews()
-				return
-			}
-			preparations.Delete(accID)
-			delete(prepareHandled, accID)
-			prefix := accID + "|"
-			for k := range usedBySlotAcc {
-				if strings.HasPrefix(k, prefix) {
-					delete(usedBySlotAcc, k)
-				}
 			}
 		}
 		stepStaggerWave := func() {
@@ -1690,6 +1758,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					armWaveTimer(min(dec.wait, remToDeadline))
 					return
 				}
+				if remToDeadline := stagger.deadline().Sub(now); remToDeadline > 0 && continuous != nil {
+					if wakeCool := continuous.limitDelay(remToDeadline); wakeCool > 0 && wakeCool < remToDeadline {
+						armWaveTimer(wakeCool)
+						return
+					}
+				}
 				stopWaveTimer()
 				if remaining == 0 && pendingReleases == 0 {
 					staggerDraining = true
@@ -1710,8 +1784,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				// 又保证后续 prepareHandled 去重与禁止洗白代理分支一致生效。
 				out.prepareStageErr = true
 			}
-			if out.target.Account.id != "" {
-				// 分配器可对预检失败与创建失败返回同一错误；有逐卡明细时，统计只认实际创建回执。
+			if out.target.Account.id != "" && !(out.prepareStageErr && errors.Is(out.err, context.Canceled)) {
+				// 分配器可对预检失败与创建失败返回同一错误；有逐卡明细时，统计只认实际创建回执；
+				// 准备阶段已被同轮冷却/隔离取消的未发车回执不污染连续无货统计。
 				isNoCap := isNoCapacityErr(out.err) && (!out.reportedAttempts || out.allCardsNoCapacity)
 				if prev, seen := roundNoCapacity[out.target.Account.id]; !seen {
 					roundNoCapacity[out.target.Account.id] = isNoCap
@@ -1817,7 +1892,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 						// 若该账号已无未闭合线索（官方命令行批组已连续三次核清且应用层已闭合线索）：
 						// 按方案 B（极致提速）跳过冗余二次 94 秒隔离，直接继续下轮并由下轮开场预检兜底；
-						// 若同账号仍有未闭合线索（如同批他路未决或需回收迟到卡），保留隔离复核不放松安全边界。
+						// 若同账号仍有在途出口（双出口并发），推迟至该账号本波全部在途出口回齐后再判定是否真正残留未闭合线索，
+						// 避免同号双出口均核清无新增仍被误判隔离 94 秒；真有未闭合线索或待核对则坚决保留隔离复核。
 						if !continuous.hasOpenClaims(id) {
 							if c := out.target.Candidate; c != nil && !c.IsDirect {
 								if skipRounds > 0 {
@@ -1830,6 +1906,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							} else {
 								emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，账号不冻结继续下轮。", out.target.Account.alias),
 									id, "", regionLabel, outAttempt)
+							}
+							return
+						}
+						if accInFlight[id] > 0 && !accUnconfirmedInRound[id] {
+							nodeName := ""
+							if c := out.target.Candidate; c != nil && !c.IsDirect {
+								nodeName = c.NodeName
+							}
+							deferredProxyIdle[id] = deferredProxyIdleInfo{
+								alias:      out.target.Account.alias,
+								region:     regionLabel,
+								nodeName:   nodeName,
+								skipRounds: skipRounds,
+								attempt:    outAttempt,
 							}
 							return
 						}
@@ -1850,7 +1940,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 						if out.target.Slot != nil && !isNoFailover(out.err) {
 							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
-							if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
+							if backup := breaker.pickCandidateForRound(*out.target.Slot, usedBySlotAcc[usedKey], outAttempt, now); backup != nil {
 								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
 								if launchTarget(nextTarget, outAttempt, accWaveConcurrent[out.target.Account.id]) {
 									emit("region_failover",
@@ -1877,6 +1967,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
 					roundBlockedAccounts[out.target.Account.id] = true
+					accUnconfirmedInRound[out.target.Account.id] = true
 					// 代理转发后断流且复核未通过落入待核对分支时，同步熔断坏代理并驱逐坏拨号器，
 					// 避免后续轮次其他健康账号继续踩中同一坏节点。
 					if isProxyFailedErr(out.err) {
@@ -1971,7 +2062,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 						if out.target.Slot != nil {
 							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
-							if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
+							if backup := breaker.pickCandidateForRound(*out.target.Slot, usedBySlotAcc[usedKey], outAttempt, now); backup != nil {
 								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
 								if launchTarget(nextTarget, outAttempt, accWaveConcurrent[out.target.Account.id]) {
 									emit("region_failover",
@@ -2004,7 +2095,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 					if out.target.Slot != nil && !isNoFailover(out.err) {
 						usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
-						if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
+						if backup := breaker.pickCandidateForRound(*out.target.Slot, usedBySlotAcc[usedKey], outAttempt, now); backup != nil {
 							nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
 							if launchTarget(nextTarget, outAttempt, accWaveConcurrent[out.target.Account.id]) {
 								emit("region_failover",
@@ -2100,7 +2191,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return
 			}
 
-			winner = &winnerEntry{account: out.target.Account, res: out.res}
+			winner = &winnerEntry{account: out.target.Account, res: out.res, allocatedAt: s.nowUTC()}
 			rememberWinner(winner)
 			// 仅统计首胜发出取消瞬间真正处于在途未结束状态的路数，并累加至任务总计，避免重启或重抢覆盖历史统计。
 			if out.wonRound {
@@ -2139,11 +2230,25 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			case <-selWaveC:
 				waveTimer = nil
 				waveTimerC = nil
+				waveDeadline = time.Time{}
 				continue
 			case ev := <-selEventC:
-				continuous.ready = append(continuous.ready, ev)
-				staggerDraining = true
-				stopWaveTimer()
+				// 仅在核清恢复、查获迟到卡或遇到限流/鉴权门禁时触发整管排空回外层处理；
+				// 无动作的 1/3、2/3 进度读数或无卡等待读数直接原地记录状态与日志，绝不打断其余健康账号错峰发车。
+				if ev.clear || len(ev.cards) > 0 || ev.gate != nil {
+					continuous.ready = append(continuous.ready, ev)
+					staggerDraining = true
+					stopWaveTimer()
+					continue
+				}
+				continuous.trackReviewInventory(ev)
+				if ev.stable > 0 {
+					emit("round_waiting", ev.reason, ev.id, "", "", attempt)
+				} else if ev.inventory.Kind != "" {
+					notifyInventory(ev.id, continuous.accountLabel(ev.id), ev.inventory)
+				} else {
+					announceReview(ev.id, ev.reason)
+				}
 				continue
 			case <-selDoneC:
 				staggerDraining = true
@@ -2193,13 +2298,45 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				continue
 			}
 			remaining--
+			if accID := out.target.Account.id; accID != "" && accInFlight[accID] > 0 {
+				accInFlight[accID]--
+			}
 			processTargetOutcome(out, outAttempt)
+			if accID := out.target.Account.id; continuous != nil && accID != "" && accInFlight[accID] == 0 {
+				if info, ok := deferredProxyIdle[accID]; ok {
+					delete(deferredProxyIdle, accID)
+					if !accUnconfirmedInRound[accID] {
+						if !continuous.hasOpenClaims(accID) {
+							if info.nodeName != "" {
+								if info.skipRounds > 0 {
+									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却（至少跳过 %d 轮），账号不冻结继续探测。",
+										info.region, info.nodeName, info.skipRounds), accID, "", info.region, info.attempt)
+								} else {
+									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却，账号不冻结继续探测。",
+										info.region, info.nodeName), accID, "", info.region, info.attempt)
+								}
+							} else {
+								emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，账号不冻结继续下轮。", info.alias),
+									accID, "", info.region, info.attempt)
+							}
+						} else {
+							continuous.isolate(accID, time.Time{})
+							emit("account_isolated", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，后台再复查一轮后自动恢复。", info.alias),
+								accID, "", info.region, info.attempt)
+						}
+					}
+				}
+			}
 			if roundCancelled || roundWon.Load() {
 				staggerDraining = true
 				stopWaveTimer()
 			}
 			if stagger != nil && out.target.Account.id != "" {
-				countEMA := !roundCancelled && !roundWon.Load() && !errors.Is(out.err, context.Canceled)
+				// 仅将真实走完上游排队或分配的耗时计入自适应 EMA，剔除准备/拨号快错与未拨号跳过，防止塌缩波距。
+				countEMA := !roundCancelled && !roundWon.Load() &&
+					!out.prepareStageErr && !out.dialStageErr &&
+					!errors.Is(out.err, context.Canceled) && !isPeerPreflightSkipped(out.err) &&
+					(out.upstreamReceipt || out.err == nil || isNoCapacityErr(out.err) || errors.Is(out.err, colab.ErrCLIAllocationTimeout))
 				if stagger.noteTargetDone(out.target.Account.id, s.nowUTC(), countEMA) {
 					onStaggerAccountIdle(out.target.Account.id)
 				}
@@ -2226,11 +2363,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 
 		capacity.update(eligible, roundNoCapacity, func(account candidateAccount, rounds int) {
-			emit("no_capacity_hint", fmt.Sprintf(
-				"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
-					"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
-					"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
-				account.alias, rounds, account.gpuPriority[0]), account.id, "", "", attempt)
+			emit("no_capacity_hint", buildNoCapacityHintMessage(account, rounds), account.id, "", "", attempt)
 		})
 
 		if winner != nil {
@@ -2298,11 +2431,28 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			cleanupWarning += fmt.Sprintf("另有 %d 个账号的部分出口未取得完整回执，请稍后同步相关账号并在显卡池扫描游离卡。", totalPending)
 		}
 		emitFinal("winner_locked", fmt.Sprintf("第 %d 轮抢卡成功！账号「%s」锁定 %s（%.1fGB）", attempt, winner.account.alias, winner.res.GPUType, winner.res.VerifiedVRAMGB)+cleanupWarning, winner.account.id, winner.res.RuntimeID, winner.res.AllocatedRegion, attempt)
+		postUnresolved := make(map[string]*restartUnresolvedAccount)
+		addPostUnresolved := func(id string, fc *restartFailedCard) {
+			if id == "" {
+				return
+			}
+			entry := postUnresolved[id]
+			if entry == nil {
+				entry = &restartUnresolvedAccount{accountID: id}
+				postUnresolved[id] = entry
+			}
+			if fc != nil && fc.endpoint != "" {
+				if !slices.ContainsFunc(entry.failedCards, func(existing restartFailedCard) bool { return existing.endpoint == fc.endpoint }) {
+					entry.failedCards = append(entry.failedCards, *fc)
+				}
+			}
+		}
 		for _, id := range extraUnresolved {
 			alertWinner(id, fmt.Sprintf("账号「%s」存在未闭合的创建回执，胜出收尾核对未能确认云端空闲，可能已建出计费实例。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", continuous.accountLabel(id)))
+			addPostUnresolved(id, nil)
 		}
 		// 胜卡已入池。首胜时被中断或回执不完整的创建请求可能仍在云端完成，任务结束前补查一次：
-		// 查到就双查释放，查不到或账号在冷却中就发重要告警，不能只留一句提示。
+		// 查到就双查释放，查不到或账号在冷却中就发重要告警并落盘持久化未定位审计，不能只留一句提示。
 		if len(winner.delayedWeb) > 0 {
 			found, left := continuous.recheckDelayed(winner.delayedWeb, winner)
 			delayedUnconfirmed := false
@@ -2316,15 +2466,35 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true)
 					if !ok && !errors.Is(relErr, ErrInPool) {
 						delayedUnconfirmed = true
+						fc := restartFailedCard{
+							endpoint:    strings.TrimSpace(card.ColabEndpoint),
+							kind:        cardClaimKind(card),
+							sessionName: strings.TrimSpace(card.CLISessionName),
+							accelerator: strings.TrimSpace(card.GPUType),
+						}
+						addPostUnresolved(card.AccountID, &fc)
 					}
 					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "首胜时被中断的创建请求已在云端建出实例，已双重核对并释放。", verified: ok, localErr: localErr, releaseErr: relErr, postWinner: true})
 				}
 			}
 			for _, id := range left {
 				alertWinner(id, fmt.Sprintf("账号「%s」有创建请求在首胜时被中断或回执不完整，云端可能已建出实例并计费。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", continuous.accountLabel(id)))
+				addPostUnresolved(id, nil)
 			}
 			if s.IsShuttingDown() && (len(left) > 0 || delayedUnconfirmed) {
 				keepRestartRecheck = true
+			}
+		}
+		if !keepRestartRecheck && len(postUnresolved) > 0 {
+			unresolvedList := make([]restartUnresolvedAccount, 0, len(postUnresolved))
+			for _, id := range slices.Sorted(maps.Keys(postUnresolved)) {
+				unresolvedList = append(unresolvedList, *postUnresolved[id])
+			}
+			continuous.mu.Lock()
+			cpSnap := continuous.cloneReviewCheckpointLocked()
+			continuous.mu.Unlock()
+			if err := s.writePostWinnerUnlocatedAudits(context.Background(), taskID, mode, cpSnap, unresolvedList); err != nil {
+				log.Printf("[星穹二代] 抢卡任务 %s 胜出后未定位审计落盘失败：%v", taskID, err)
 			}
 		}
 	} else if winner != nil && finalStatus == "succeeded" {
@@ -2417,9 +2587,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						continue
 					}
 					seen[key] = true
-					relCtx, cancel := context.WithTimeout(s.shutdownContext(), 3*time.Minute)
-					ok, localErr, relErr := releaseAllocatedIn(relCtx, taskStarted, card, true)
-					cancel()
+					ok, localErr, relErr := releaseAllocatedIn(s.shutdownContext(), taskStarted, card, true)
 					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "任务停止后自动核对发现本任务的迟到实例，已双重核对并释放。", verified: ok, localErr: localErr, releaseErr: relErr})
 					if ok || errors.Is(relErr, ErrInPool) {
 						released[card.ColabEndpoint] = true
@@ -2448,14 +2616,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			if len(left) > 0 {
 				leftIDs := slices.Sorted(maps.Keys(left))
-				for _, id := range leftIDs {
-					label := continuous.accountLabel(id)
-					if !unconfirmedAccounts[id] {
-						emitFinal("release_unconfirmed", fmt.Sprintf("账号「%s」停止任务后自动核对未能确认，可能仍存在计费实例，请核对账号与显卡池。", label), id, "", "", attempt)
+				if s.IsShuttingDown() {
+					// 停机打断停止自动核对时任务将保持未结清状态，由新进程重启后的 settleRestartedReviews 接力完成，
+					// 不因停机取消误发虚假的 release_unconfirmed / review_alert 告警。
+					cleanupWarning = fmt.Sprintf("服务正在停机，剩余 %d 个账号的回执将在服务重启后自动补查核对。", len(leftIDs))
+				} else {
+					for _, id := range leftIDs {
+						label := continuous.accountLabel(id)
+						if !unconfirmedAccounts[id] {
+							emitFinal("release_unconfirmed", fmt.Sprintf("账号「%s」停止任务后自动核对未能确认，可能仍存在计费实例，请核对账号与显卡池。", label), id, "", "", attempt)
+						}
+						alertWinner(id, fmt.Sprintf("账号「%s」停止任务后自动核对未能确认，云端可能仍存在计费实例。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", label))
 					}
-					alertWinner(id, fmt.Sprintf("账号「%s」停止任务后自动核对未能确认，云端可能仍存在计费实例。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", label))
+					cleanupWarning = fmt.Sprintf("仍有 %d 个账号的回执自动核对未能确认，请查看账号和显卡池。", len(leftIDs))
 				}
-				cleanupWarning = fmt.Sprintf("仍有 %d 个账号的回执自动核对未能确认，请查看账号和显卡池。", len(leftIDs))
 			} else if unconfirmed > 0 || len(openBefore) > 0 {
 				cleanupWarning = "已自动核对全部待核对回执，没有新增计费。"
 			}
@@ -2503,6 +2677,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			// 兜底：任何一路"已在谷歌侧建出但本站没锁住"的运行时，都会在这里被发现并纳管为正常卡，不会悄悄计费。
 			// 全部在 tasksWG 监管下执行，绝不再派生脱离 tasksWG 的匿名协程。
 			s.tasksWG.Go(func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("[星穹二代] 抢卡任务 %s 结束后兜底同步回调异常已恢复：%v", taskID, rec)
+					}
+				}()
 				if hookCtx.Err() != nil {
 					return
 				}
@@ -2596,6 +2775,73 @@ func regionSlotsSignature(slots []RegionExitSlot) string {
 		b.WriteByte(']')
 	}
 	return b.String()
+}
+
+// isSingleG4Priority 判断候选显卡优先级是否单独指定了 G4 档位。
+func isSingleG4Priority(priorities []string) bool {
+	if len(priorities) != 1 {
+		return false
+	}
+	u := strings.ToUpper(strings.TrimSpace(priorities[0]))
+	return strings.Contains(u, "G4") || strings.Contains(u, "BLACKWELL")
+}
+
+// buildNoCapacityHintMessage 组装连续无货提示文案；针对 Pro 档单选 G4 场景追加明确的档位切换建议。
+func buildNoCapacityHintMessage(account candidateAccount, rounds int) string {
+	base := fmt.Sprintf(
+		"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
+			"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
+			"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
+		account.alias, rounds, account.gpuPriority[0])
+	if account.proG4Risk && isSingleG4Priority(account.gpuPriority) {
+		base += " 检测到该账号为 Pro 档位且单选 G4，建议切换 Pro+/Ultra 账号或改选 L4-24GB / A100-40GB 档位。"
+	}
+	return base
+}
+
+// syncDialerPoolForRefreshedSlots 按节点指纹差量更新拨号器池：
+// 仅驱逐已移除或配置发生变更的旧节点拨号器，保留未变化节点的健康共享连接与单调代际号。
+func syncDialerPoolForRefreshedSlots(dPool *dialerPool, oldSlots, freshSlots []RegionExitSlot) {
+	if dPool == nil {
+		return
+	}
+	fingerprint := func(c RegionCandidate) string {
+		return fmt.Sprintf("%s/%s/%t", c.NodeName, c.RegionCode, c.IsDirect)
+	}
+	oldNodes := make(map[string]string)
+	for _, sl := range oldSlots {
+		for _, c := range sl.Candidates {
+			if id := strings.TrimSpace(c.NodeID); id != "" && !c.IsDirect {
+				oldNodes[id] = fingerprint(c)
+			}
+		}
+	}
+	newNodes := make(map[string]string)
+	for _, sl := range freshSlots {
+		for _, c := range sl.Candidates {
+			if id := strings.TrimSpace(c.NodeID); id != "" && !c.IsDirect {
+				newNodes[id] = fingerprint(c)
+			}
+		}
+	}
+	for id, oldFP := range oldNodes {
+		if newFP, ok := newNodes[id]; !ok || newFP != oldFP {
+			dPool.evictForRefresh(id)
+		}
+	}
+	// 对指纹完全一致的未变节点，回收本次刷新回退路径可能预建的多余静态 Closer，避免句柄泄漏。
+	for _, sl := range freshSlots {
+		for _, c := range sl.Candidates {
+			id := strings.TrimSpace(c.NodeID)
+			if id == "" || c.IsDirect || c.Close == nil {
+				continue
+			}
+			if oldFP, ok := oldNodes[id]; ok && oldFP == fingerprint(c) {
+				_ = c.Close()
+			}
+		}
+	}
+	dPool.registerSlotClosers(freshSlots)
 }
 
 // cloneNextGenPool 在重载代理槽位前创建新一代拨号器池，

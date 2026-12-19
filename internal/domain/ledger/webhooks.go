@@ -541,8 +541,10 @@ dispatchLoop:
 			}
 			var pinnedAddrs []netip.Addr
 			if !s.allowPrivateHooks {
+				dnsCtx, dnsCancel := context.WithTimeout(ctx, 4*time.Second)
 				var pubErr error
-				pinnedAddrs, pubErr = s.assertWebhookURLPublic(ctx, h.URL)
+				pinnedAddrs, pubErr = s.assertWebhookURLPublic(dnsCtx, h.URL)
+				dnsCancel()
 				if pubErr != nil {
 					return
 				}

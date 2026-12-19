@@ -5,11 +5,13 @@ import (
 	"crypto"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/ipcert"
@@ -20,6 +22,7 @@ type ipIssuer func(context.Context, string, string, crypto.Signer, ipcert.Option
 // runIPCertificate 供 VPS 安装器调用。仅向标准输出写公开证书链，由安装器验证后原子部署。
 func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	fs := flag.NewFlagSet("ip-certificate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	ip := fs.String("ip", "", "现有 HTTPS 入口的公网 IPv4")
 	tlsDir := fs.String("tls-dir", "", "现有公网 IP 证书目录")
 	accountDir := fs.String("account-dir", "", "专用 ACME 账号目录")
@@ -29,6 +32,7 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	agreed := fs.Bool("agree-tos", false, "已同意 Let's Encrypt 订户协议")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			_, _ = fmt.Fprintln(os.Stderr, "用法：colab-nexus ip-certificate --ip <公网IPv4> --tls-dir <证书目录> --account-dir <ACME目录> --agree-tos [--validation auto|http|alpn|reuse|caddy|webroot|relay]")
 			return nil
 		}
 		return err
@@ -65,9 +69,23 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	if fs.NArg() != 0 || err != nil || !addr.Is4() || !filepath.IsAbs(*tlsDir) || !filepath.IsAbs(*accountDir) || filepath.Clean(*tlsDir) == filepath.Clean(*accountDir) {
 		return errors.New("请提供正确的 IPv4 和独立的绝对路径")
 	}
+	if info, err := os.Lstat(*tlsDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("公网 IP 证书目录无效或为符号链接")
+	}
+	if info, err := os.Lstat(*accountDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("专用 ACME 账号目录无效或为符号链接")
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("无法检查专用 ACME 账号目录")
+	}
 	for _, name := range []string{"cert.pem", "key.pem"} {
-		if info, err := os.Lstat(filepath.Join(*tlsDir, name)); err != nil || !info.Mode().IsRegular() {
+		info, err := os.Lstat(filepath.Join(*tlsDir, name))
+		if err != nil || !info.Mode().IsRegular() {
 			return errors.New("公网 IP 入口文件无效")
+		}
+		if name == "key.pem" && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			return errors.New("公网 IP 入口私钥文件权限过宽，请将其收紧为 0600 后重试")
 		}
 	}
 	pair, err := readIPPair(*tlsDir)

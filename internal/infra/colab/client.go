@@ -95,6 +95,16 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("谷歌协作笔记本接口 %s %s 返回状态码 %d", e.Method, e.Endpoint, e.StatusCode)
 }
 
+// IsPublicNotFound 返回该错误是否经公开接口结构化解析确认为标准 NOT_FOUND 404。
+func (e *APIError) IsPublicNotFound() bool {
+	return e != nil && e.publicNotFound
+}
+
+// IsUnstructuredBody 返回该错误正文是否为非结构化响应（如反代 HTML 页面或纯文本），不可当作标准谷歌业务回执。
+func (e *APIError) IsUnstructuredBody() bool {
+	return e != nil && e.unstructuredBody
+}
+
 // Unwrap 支持 errors.Is 对哨兵错误进行精准匹配。
 func (e *APIError) Unwrap() error {
 	return e.Err
@@ -186,6 +196,13 @@ type Client struct {
 	baseURL      string
 	quotaProject string
 	httpClient   *http.Client
+}
+
+// CloseIdleConnections 主动回收底层传输层空闲连接。
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 // NewClient 构造谷歌 Colab 隧道控制面客户端，支持自定义 BaseURL、代理与拨号器。
@@ -400,8 +417,8 @@ func (c *Client) Unassign(ctx context.Context, accessToken, endpoint string) err
 		return c.publicDelete(ctx, accessToken, endpoint)
 	}
 	cleanEP := strings.TrimSpace(endpoint)
-	if cleanEP == "" {
-		return errors.New("释放云端实例时 endpoint 不能为空")
+	if cleanEP == "" || cleanEP == "." || cleanEP == ".." || strings.ContainsAny(cleanEP, `/\`) {
+		return errors.New("释放云端实例时 endpoint 不能为空或包含非法路径字符")
 	}
 	path := "/tun/m/unassign/" + url.PathEscape(cleanEP)
 
@@ -519,7 +536,7 @@ func extractReadableErrorBody(rawBody string) string {
 
 func classifyTunnelHTTPError(method, endpoint string, statusCode int, rawBody string) *APIError {
 	readable := extractReadableErrorBody(rawBody)
-	safeBody := RedactSecrets(truncateText(readable, 240))
+	safeBody := redactAndTruncate(readable, 240)
 	lower := strings.ToLower(readable)
 
 	if strings.Contains(lower, "not available in your country") ||
@@ -533,7 +550,7 @@ func classifyTunnelHTTPError(method, endpoint string, statusCode int, rawBody st
 			Err:        ErrGeoRestricted,
 		}
 	}
-	if strings.Contains(lower, "billing") || strings.Contains(lower, "account suspended") || strings.Contains(lower, "abuse detected") {
+	if isBillingOrAbuseRestricted(statusCode, lower) {
 		return &APIError{
 			StatusCode: statusCode,
 			Method:     method,
@@ -592,4 +609,40 @@ func classifyTunnelHTTPError(method, endpoint string, statusCode int, rawBody st
 			Message:    fmt.Sprintf("谷歌接口 %s %s 返回异常状态码 %d：%s", method, endpoint, statusCode, safeBody),
 		}
 	}
+}
+
+func isBillingOrAbuseRestricted(statusCode int, lower string) bool {
+	if strings.Contains(lower, "account suspended") ||
+		strings.Contains(lower, "abuse detected") ||
+		strings.Contains(lower, "account has been suspended") ||
+		strings.Contains(lower, "account has been disabled") {
+		return true
+	}
+	// 仅针对 402/403 下明确的账单冻结或欠费短语归类，避免 400/404/429/503 或提示文档链接误伤为账号欠费。
+	if statusCode != http.StatusPaymentRequired && statusCode != http.StatusForbidden {
+		return false
+	}
+	if strings.Contains(lower, "not a billing") {
+		return false
+	}
+	for _, phrase := range []string{
+		"billing issue",
+		"billing suspended",
+		"billing disabled",
+		"billing_disabled",
+		"billing account is delinquent",
+		"billing account is disabled",
+		"billing account has been suspended",
+		"billing account is closed",
+		"billing required",
+		"payment required",
+		"delinquent billing",
+		"overdue balance",
+		"unpaid balance",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }

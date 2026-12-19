@@ -2,7 +2,7 @@
 
 ## 运行方式
 
-Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、54 款 YAML 配方、远端脚本和数据库迁移。默认 `all` 角色在一个进程中提供面板、推理网关和后台任务，数据存入 SQLite。代理拨号由内嵌的 sing-box 处理。使用 Colab 云卡还需要官方 CLI。
+Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、71 款 YAML 配方（`llm` 16、`uncensored` 12、`image` 17、`video` 8、`audio` 18）、远端脚本和数据库迁移。默认 `all` 角色在一个进程中提供面板、推理网关和后台任务，数据存入 SQLite。代理拨号由内嵌的 sing-box 处理。使用 Colab 云卡还需要官方 CLI。
 
 需要独立扩展时，用 `COLAB_NEXUS_ROLE` 分别启动 `control`、`gateway` 和 `worker`。共享 PostgreSQL 存储和 Redis 消息及互斥锁的配置见[多实例部署说明](../deploy/README.md#从源码构建)。多个实例需要使用同一主密钥。
 
@@ -20,6 +20,7 @@ Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、54 款 YAML 配方、远�
 - `internal/domain/cu` 统一批次到期判断、四位小数计算、先到期先扣与逆序回补。调用方持有账号锁并提供数据库事务。展示、预警和停机结算使用同一时刻，使用带时区的原始时间解析后比较。流水记账阈值和余额最小单位是两项独立规则。
 - `internal/domain/deployments` 统一停服与专属密钥回收。显卡回收和部署替换在现有事务内提交目标编号，依据数据库当前状态和绑定回收。仍有活跃部署引用的密钥保留。
 - 账号迁移先在事务外校验内容、加密并准备独占目录。事务内按邮箱加锁和查重，逐条写入后恢复存储关联。失败时回滚，写连接释放后清理未采用的目录。
+- `internal/domain/gateway` 统一推理网关支持七种路由策略：`cache_aware`（默认最优，基于会话首轮/系统前缀做 Rendezvous 哈希亲和并在亲和卡在途并发高出最闲健康卡 `>= 2` 时自动溢出，无亲和键回退 `least_inflight`）、`least_inflight`（最少在途并发）、`round_robin`（轮询）、`lowest_latency`（最低延迟）、`lowest_cost`（最低成本）、`highest_balance`（最高余额）与 `failover`（主备故障切换）。迁移 `0045` 自动将空值及历史默认/旧版策略（`lowest_latency`、`health_first`、`least_loaded`、`priority`）升级为 `cache_aware`，同时保留管理员显式选择的其余策略。
 - 部署列表通过 `web/src/shared/api/deploymentList.ts` 生成查询地址与缓存键。列表大小和筛选条件都参与缓存区分，状态变化按公共前缀通知所有视图。
 
 ## 本地持续演练

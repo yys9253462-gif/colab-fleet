@@ -99,8 +99,9 @@ func TestResolveDeploymentRemotePortAndMultiDeployIsolation(t *testing.T) {
 		{"", 8000},
 	}
 	for _, tc := range fallbackCases {
-		if got := bridge.resolveDeploymentRemotePort(ctx, "", "node-empty", "https://proxy.example.test", tc.proto); got != tc.want {
-			t.Fatalf("协议 %q 兜底端口期望 %d，实际 %d", tc.proto, tc.want, got)
+		got, gErr := bridge.resolveDeploymentRemotePort(ctx, "", "node-empty", "https://proxy.example.test", tc.proto)
+		if gErr != nil || got != tc.want {
+			t.Fatalf("协议 %q 兜底端口期望 %d，实际 %d (err=%v)", tc.proto, tc.want, got, gErr)
 		}
 	}
 
@@ -115,11 +116,11 @@ func TestResolveDeploymentRemotePortAndMultiDeployIsolation(t *testing.T) {
 		t.Fatalf("写入双部署测试数据失败: %v", err)
 	}
 
-	if got := bridge.resolveDeploymentRemotePort(ctx, "dep-chat-a", "node-multi", "", "openai-chat"); got != 9101 {
-		t.Fatalf("dep-chat-a 期望解析 service_port=9101，实际 %d", got)
+	if got, gErr := bridge.resolveDeploymentRemotePort(ctx, "dep-chat-a", "node-multi", "", "openai-chat"); gErr != nil || got != 9101 {
+		t.Fatalf("dep-chat-a 期望解析 service_port=9101，实际 %d (err=%v)", got, gErr)
 	}
-	if got := bridge.resolveDeploymentRemotePort(ctx, "dep-chat-b", "node-multi", "", "openai-chat"); got != 9202 {
-		t.Fatalf("dep-chat-b 期望解析 port=9202，实际 %d", got)
+	if got, gErr := bridge.resolveDeploymentRemotePort(ctx, "dep-chat-b", "node-multi", "", "openai-chat"); gErr != nil || got != 9202 {
+		t.Fatalf("dep-chat-b 期望解析 port=9202，实际 %d (err=%v)", got, gErr)
 	}
 	if hint := extractDeploymentHint("https://proxy.example.test/#dep=dep-chat-a"); hint != "dep-chat-a" {
 		t.Fatalf("#dep 片段提示提取失败: %q", hint)

@@ -9,6 +9,7 @@ import {
   Lightbulb,
   ShieldCheck
 } from "lucide-vue-next";
+import { safeLocal } from "@/shared/utils/safeStorage";
 
 const STORAGE_PREFIX = "nexus_v2_tip_collapsed_";
 
@@ -43,13 +44,9 @@ const emit = defineEmits<{
 }>();
 
 function readCollapsed(key: string, fallback: boolean): boolean {
-  try {
-    const saved = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
-    if (saved === "1") return true;
-    if (saved === "0") return false;
-  } catch {
-    // 忽略无痕模式存储受限
-  }
+  const saved = safeLocal.getItem(`${STORAGE_PREFIX}${key}`);
+  if (saved === "1") return true;
+  if (saved === "0") return false;
   return fallback;
 }
 
@@ -64,11 +61,7 @@ watch(
 
 function toggleCollapsed(): void {
   collapsed.value = !collapsed.value;
-  try {
-    localStorage.setItem(`${STORAGE_PREFIX}${props.tipKey}`, collapsed.value ? "1" : "0");
-  } catch {
-    // 忽略存储受限
-  }
+  safeLocal.setItem(`${STORAGE_PREFIX}${props.tipKey}`, collapsed.value ? "1" : "0");
 }
 
 const toneMeta = computed(() => {

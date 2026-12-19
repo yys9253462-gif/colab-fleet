@@ -49,7 +49,8 @@ test("抢卡草稿传递最低显存",()=>{
   const draftMod = execModule(source("features/racer/useRacerDraft.ts"), {
     vue,
     "vue-router": { useRoute: () => ({ query: {} }), useRouter: () => ({ replace: async () => {} }) },
-    "@/shared/stores/draftStore": { useDraftStore: () => ({ racerDraft: pending, consumeRacerDraft: () => pending }) }
+    "@/shared/stores/draftStore": { useDraftStore: () => ({ racerDraft: pending, consumeRacerDraft: () => pending }) },
+    "@/shared/utils/safeStorage": { safeLocal: { getItem: () => null, setItem: () => true, removeItem() {} } }
   });
   const scope = vue.effectScope();
   try {
@@ -111,7 +112,71 @@ test("网关配置异常时拦截误写，后台刷新保留草稿", async ()=>{
   }
 });
 test("授权草稿能触发懒加载",()=>match(feature("accounts/AccountsPage"),/hasPendingCLI/));
-test("实时流只在等待重连时响应网络恢复",()=>match(source("shared/api/useEventStream.ts"),/status.value !== "reconnecting"/));
+test("实时流在等待重连或非鉴权 error 终态时响应网络恢复，已打开/已关闭/401 不误连", async () => {
+  const listeners = new Map();
+  const fakeWindow = {
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    location: { href: "http://127.0.0.1:8765/#/racer" }
+  };
+  let ticketCalls = 0;
+  let mode = "net-fail";
+  class FakeApiError extends Error {
+    constructor(status, msg) { super(msg); this.status = status; }
+  }
+  let lastSource = null;
+  const mod = execModule(source("shared/api/useEventStream.ts"), {
+    vue: { ...vue, onBeforeUnmount: () => {} },
+    "./client": {
+      ApiError: FakeApiError,
+      resolveApiUrl: (p) => "./" + p.replace(/^\//, ""),
+      apiFetch: async () => {
+        ticketCalls += 1;
+        if (mode === "401") throw new FakeApiError(401, "未登录");
+        if (mode === "net-fail") throw new Error("网络断开");
+        return { ticket: "tk-" + ticketCalls };
+      }
+    }
+  }, {
+    window: fakeWindow,
+    navigator: { onLine: true },
+    EventSource: class {
+      constructor() { lastSource = this; }
+      close() {}
+      addEventListener() {}
+    }
+  });
+  const stream = mod.useEventStream({ url: "/api/racer/events", maxRetries: 0 });
+  // 1) 重试耗尽进入 error 终态后，online 触发续连
+  await stream.connect();
+  assert.equal(stream.status.value, "error");
+  mode = "ok";
+  for (const fn of listeners.get("online") || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ticketCalls, 2);
+  // 2) open 状态不响应 online
+  lastSource?.onopen?.();
+  assert.equal(stream.status.value, "open");
+  for (const fn of listeners.get("online") || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ticketCalls, 2);
+  // 3) 401 鉴权失效终态不响应 online
+  mode = "401";
+  await stream.connect();
+  assert.equal(stream.status.value, "error");
+  const at401 = ticketCalls;
+  for (const fn of listeners.get("online") || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ticketCalls, at401);
+  // 4) 手动关闭后不响应 online
+  stream.disconnect();
+  mode = "ok";
+  for (const fn of listeners.get("online") || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ticketCalls, at401);
+});
 test("错误翻译区分模型名与熔断，识别超时",()=>{
   for(const name of ["openai","OpenRouter"]) assert.doesNotMatch(translateHttpError(500,{message:name+" unavailable"}),/熔断/);
   assert.match(translateHttpError(500,{message:"circuit breaker open"}),/熔断/);
@@ -132,6 +197,12 @@ test("禁用存储不会中断登录或授权",()=>{
   for(const part of [
     shell(),
     feature("accounts/CLIAccountModal"),
+    feature("onboarding/BeginnerTipBanner"),
+    feature("playground/PlaygroundHistory"),
+    source("features/racer/useRacerDraft.ts"),
+    source("features/recipes/useRecipeFilters.ts"),
+    feature("settings/GatewayMcpPanel"),
+    feature("workbench/InteractiveTerminalPanel"),
     source("shared/utils/pendingOAuth.ts"),
     source("shared/api/client.ts"),
     source("shared/stores/authStore.ts")
@@ -265,6 +336,7 @@ test("抢卡自动清洗脏地区码并解除公开异步接口账号单选与�
       if (name === "vue") return {};
       if (name === "vue-router") return {};
       if (name === "@/shared/stores/draftStore") return {};
+      if (name === "@/shared/utils/safeStorage") return { safeLocal: { getItem: () => null, setItem: () => true, removeItem: () => true } };
       throw new Error("未提供依赖 " + name);
     }
   });

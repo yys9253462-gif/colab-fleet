@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -135,8 +136,24 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 // ③ 仅对新增节点执行 INSERT，仅对真正下线的幽灵节点执行差量 DELETE，绝不删表重建打断并发抢卡与测活。
 func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, newNodes []proxycore.NormalizedNode, nowISO string, revision int64) error {
 	regionSet := make(map[string]struct{}, len(newNodes))
-	for _, n := range newNodes {
+	// 事务外预序列化规范化 JSON 与预加密密文，大幅缩短写事务持锁时长。
+	newCanonicalJSON := make([]string, len(newNodes))
+	newPreEncrypted := make([]string, len(newNodes))
+	for i, n := range newNodes {
 		regionSet[n.RegionCode] = struct{}{}
+		raw, _ := json.Marshal(n.Config)
+		var norm map[string]any
+		if json.Unmarshal(raw, &norm) == nil {
+			if canonical, mErr := json.Marshal(norm); mErr == nil {
+				raw = canonical
+			}
+		}
+		newCanonicalJSON[i] = string(raw)
+		enc, encErr := s.vault.EncryptJSON(n.Config)
+		if encErr != nil {
+			return fmt.Errorf("预加密代理节点配置失败: %w", encErr)
+		}
+		newPreEncrypted[i] = enc
 	}
 
 	return db.RunWithRetry(ctx, 5, func() error {
@@ -262,63 +279,74 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 			}
 		}
 
-		// 执行原位 UPDATE（完整保留 id / enabled / latency_ms / last_test_ok / last_tested_at / last_error / created_at）或增量 INSERT
+		// 执行原位 UPDATE（按节点 id 升序统一锁序，完整保留 id / enabled / 历史延迟）或增量 INSERT
+		type updateOp struct {
+			id  string
+			idx int
+		}
+		var updateOps []updateOp
+		var insertIndices []int
+		for i := range newNodes {
+			if existingID := matchedIDs[i]; existingID != "" {
+				updateOps = append(updateOps, updateOp{id: existingID, idx: i})
+			} else {
+				insertIndices = append(insertIndices, i)
+			}
+		}
+		sort.Slice(updateOps, func(a, b int) bool { return updateOps[a].id < updateOps[b].id })
+
 		var removedIDs []string
-		for i, n := range newNodes {
+		var deletedIDs []string
+		for _, op := range updateOps {
+			i := op.idx
+			n := newNodes[i]
+			existingID := op.id
 			recInt := 0
 			if n.ColabRecommended {
 				recInt = 1
 			}
-			if existingID := matchedIDs[i]; existingID != "" {
-				// 配置（密码、UUID 等）有变化时清空旧健康标记并标记失效，避免沿用旧凭据的"健康"结果与僵尸拨号器；
-				// 若原位改名导致地区归属或 Colab 推荐状态变化（如 US 改为受限区 HK），同样驱逐旧拨号器防跨区错用。
-				configChanged := true
-				oldRow := oldByID[existingID]
-				oldEnc := oldRow.configEncrypted
-				if oldEnc != "" {
-					var oldCfg map[string]any
-					if s.vault.DecryptJSON(oldEnc, &oldCfg) == nil {
-						oldRaw, _ := json.Marshal(oldCfg)
-						newRaw, _ := json.Marshal(n.Config)
-						var newNorm map[string]any
-						if json.Unmarshal(newRaw, &newNorm) == nil {
-							newRaw, _ = json.Marshal(newNorm)
-						}
-						configChanged = string(oldRaw) != string(newRaw)
-					}
+			// 配置（密码、UUID 等）有变化时清空旧健康标记并标记失效，避免沿用旧凭据的"健康"结果与僵尸拨号器；
+			// 若原位改名导致地区归属或 Colab 推荐状态变化（如 US 改为受限区 HK），同样驱逐旧拨号器防跨区错用。
+			configChanged := true
+			oldRow := oldByID[existingID]
+			oldEnc := oldRow.configEncrypted
+			if oldEnc != "" {
+				var oldCfg map[string]any
+				if s.vault.DecryptJSON(oldEnc, &oldCfg) == nil {
+					oldRaw, _ := json.Marshal(oldCfg)
+					configChanged = string(oldRaw) != newCanonicalJSON[i]
 				}
-				regionChanged := !strings.EqualFold(strings.TrimSpace(oldRow.regionCode), strings.TrimSpace(n.RegionCode)) ||
-					oldRow.colabRecommended != n.ColabRecommended
-				cfgEnc := oldEnc
-				healthReset := ""
-				if configChanged || cfgEnc == "" {
-					var encErr error
-					cfgEnc, encErr = s.vault.EncryptJSON(n.Config)
-					if encErr != nil {
-						return encErr
-					}
-					if configChanged {
-						removedIDs = append(removedIDs, existingID)
-						healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
-					}
-				} else if regionChanged {
-					removedIDs = append(removedIDs, existingID)
-				}
-				if _, err := tx.ExecContext(ctx, `
-					UPDATE proxy_nodes
-					SET name = ?, protocol = ?, region_code = ?, region_label = ?,
-					    region_flag = ?, colab_recommended = ?, server = ?, port = ?,
-					    config_encrypted = ?, updated_at = ?`+healthReset+`
-					WHERE id = ?
-				`, n.Name, n.Protocol, n.RegionCode, n.RegionLabel, n.RegionFlag,
-					recInt, n.Server, n.Port, cfgEnc, nowISO, existingID); err != nil {
-					return err
-				}
-				continue
 			}
-			cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
-			if encErr != nil {
-				return encErr
+			regionChanged := !strings.EqualFold(strings.TrimSpace(oldRow.regionCode), strings.TrimSpace(n.RegionCode)) ||
+				oldRow.colabRecommended != n.ColabRecommended
+			cfgEnc := oldEnc
+			healthReset := ""
+			if configChanged || cfgEnc == "" {
+				cfgEnc = newPreEncrypted[i]
+				if configChanged {
+					removedIDs = append(removedIDs, existingID)
+					healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
+				}
+			} else if regionChanged {
+				removedIDs = append(removedIDs, existingID)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE proxy_nodes
+				SET name = ?, protocol = ?, region_code = ?, region_label = ?,
+				    region_flag = ?, colab_recommended = ?, server = ?, port = ?,
+				    config_encrypted = ?, updated_at = ?`+healthReset+`
+				WHERE id = ?
+			`, n.Name, n.Protocol, n.RegionCode, n.RegionLabel, n.RegionFlag,
+				recInt, n.Server, n.Port, cfgEnc, nowISO, existingID); err != nil {
+				return err
+			}
+		}
+
+		for _, i := range insertIndices {
+			n := newNodes[i]
+			recInt := 0
+			if n.ColabRecommended {
+				recInt = 1
 			}
 			nid := "pnode-" + uuid.NewString()[:10]
 			if _, err := tx.ExecContext(ctx, `
@@ -329,20 +357,25 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 					last_error, created_at, updated_at
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)
 			`, nid, subID, n.Name, n.Protocol, n.RegionCode, n.RegionLabel, n.RegionFlag,
-				recInt, n.Server, n.Port, cfgEnc, nowISO, nowISO); err != nil {
+				recInt, n.Server, n.Port, newPreEncrypted[i], nowISO, nowISO); err != nil {
 				return err
 			}
 		}
 
-		// 仅差量删除真正已下线的旧幽灵节点
+		// 仅差量删除真正已下线的旧幽灵节点（按 id 升序与全局写锁序对齐）
+		var toDelete []string
 		for _, er := range oldRows {
-			if claimed[er.id] {
-				continue
+			if !claimed[er.id] {
+				toDelete = append(toDelete, er.id)
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_nodes WHERE id = ?`, er.id); err != nil {
+		}
+		sort.Strings(toDelete)
+		for _, delID := range toDelete {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_nodes WHERE id = ?`, delID); err != nil {
 				return err
 			}
-			removedIDs = append(removedIDs, er.id)
+			removedIDs = append(removedIDs, delID)
+			deletedIDs = append(deletedIDs, delID)
 		}
 
 		if err := tx.Commit(); err != nil {
@@ -350,6 +383,10 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 		}
 		if len(removedIDs) > 0 {
 			s.closeLiveDialers(removedIDs...)
+		}
+		if len(deletedIDs) > 0 {
+			s.pruneProbeCommitted(deletedIDs...)
+			s.pruneDeletedDialerGenerations(deletedIDs...)
 		}
 		return nil
 	})

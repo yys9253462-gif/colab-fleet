@@ -8,6 +8,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	// maxHysteria2Mbps 限制 Hysteria2 声明带宽上限（100 Gbps），彻底杜绝传给 sing-box 乘以 125000 后发生 int64/uint64 溢出回绕。
+	maxHysteria2Mbps = 100000
+	// minHy2HopInterval 限制端口跳跃最小间隔为 5 秒，防范 1ns/1ms 极端配置触发 UDP 跳频风暴。
+	minHy2HopInterval = 5 * time.Second
+	// maxHy2HopInterval 限制端口跳跃最大间隔为 24 小时。
+	maxHy2HopInterval = 24 * time.Hour
 )
 
 func safeBase64Decode(raw string) (string, bool) {
@@ -108,19 +118,41 @@ func anyBool(v any, def bool) bool {
 }
 
 func anyPositiveMbps(v any) int {
+	clamp := func(n int) int {
+		if n <= 0 {
+			return 0
+		}
+		if n > maxHysteria2Mbps {
+			return maxHysteria2Mbps
+		}
+		return n
+	}
 	switch x := v.(type) {
 	case int:
-		if x > 0 {
-			return x
+		return clamp(x)
+	case int64:
+		if x <= 0 {
+			return 0
 		}
+		if x > maxHysteria2Mbps {
+			return maxHysteria2Mbps
+		}
+		return int(x)
 	case float64:
-		if !math.IsNaN(x) && !math.IsInf(x, 0) && int(x) > 0 {
-			return int(x)
+		if math.IsNaN(x) || math.IsInf(x, 0) || x < 1 {
+			return 0
 		}
+		if x > maxHysteria2Mbps {
+			return maxHysteria2Mbps
+		}
+		return int(x)
 	case string:
 		if m := leadingNumRE.FindStringSubmatch(x); len(m) == 2 {
-			if iv, err := strconv.Atoi(m[1]); err == nil && iv > 0 {
-				return iv
+			if iv, err := strconv.ParseInt(m[1], 10, 64); err == nil && iv > 0 {
+				if iv > maxHysteria2Mbps {
+					return maxHysteria2Mbps
+				}
+				return int(iv)
 			}
 		}
 	}
@@ -158,8 +190,8 @@ func anyHeadersMap(v any) map[string]string {
 	}
 	out := make(map[string]string, len(m))
 	for k, val := range m {
-		ks := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(k), "\r", ""), "\n", "")
-		if ks == "" {
+		ks := strings.TrimSpace(k)
+		if !isValidHTTPHeaderName(ks) {
 			continue
 		}
 		vs := ""
@@ -173,8 +205,8 @@ func anyHeadersMap(v any) map[string]string {
 		} else {
 			vs = anyString(val)
 		}
-		vs = strings.ReplaceAll(strings.ReplaceAll(vs, "\r", ""), "\n", "")
-		if vs != "" {
+		vs = strings.TrimSpace(vs)
+		if vs != "" && !hasControlChars(vs) {
 			out[ks] = vs
 		}
 	}
@@ -345,18 +377,24 @@ func safePathUnescape(raw string) string {
 	return raw
 }
 
-// sanitizeHopInterval 校验并标准化 Hysteria2 端口跳跃间隔（支持纯整数秒或标准 Go 时长如 30s/1m）。
+// sanitizeHopInterval 校验并标准化 Hysteria2 端口跳跃间隔（支持纯整数秒或标准 Go 时长如 30s/1m，限定在 5s~24h 内）。
 func sanitizeHopInterval(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if iv, err := strconv.Atoi(s); err == nil && iv > 0 && iv <= 86400 {
-		return strconv.Itoa(iv) + "s"
+	if iv, err := strconv.Atoi(s); err == nil {
+		d := time.Duration(iv) * time.Second
+		if d >= minHy2HopInterval && d <= maxHy2HopInterval {
+			return strconv.Itoa(iv) + "s"
+		}
+		return ""
 	}
 	low := strings.ToLower(s)
 	if validDurationRE.MatchString(low) {
-		return low
+		if d, err := time.ParseDuration(low); err == nil && d >= minHy2HopInterval && d <= maxHy2HopInterval {
+			return low
+		}
 	}
 	return ""
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -52,10 +53,57 @@ func (e *stubExecutor) ExecNodeCommand(_ context.Context, nodeID, command string
 	return "ok", "", 0, nil
 }
 
+var (
+	recipesTestTemplateOnce  sync.Once
+	recipesTestTemplateBytes []byte
+	recipesTestTemplateErr   error
+)
+
+func getRecipesTestTemplateDB() ([]byte, error) {
+	recipesTestTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "recipes-test-tpl-*")
+		if err != nil {
+			recipesTestTemplateErr = err
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		tplPath := filepath.Join(dir, "template.db")
+		ctx := context.Background()
+		store, err := db.Open(ctx, tplPath, "")
+		if err != nil {
+			recipesTestTemplateErr = err
+			return
+		}
+		settings := core.Settings{Mode: core.ModeSimulation, Port: 8765, PublicBaseURL: "https://example.test"}
+		svc := NewService(store, settings, catalog.MustLoad(), bus.NewMemoryBus(), nil)
+		if err := svc.EnsureCatalogSynced(ctx); err != nil {
+			_ = store.Close()
+			recipesTestTemplateErr = err
+			return
+		}
+		// 强制刷盘合并 WAL，确保单文件模板完整一致。
+		_, _ = store.SQL.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		if err := store.Close(); err != nil {
+			recipesTestTemplateErr = err
+			return
+		}
+		recipesTestTemplateBytes, recipesTestTemplateErr = os.ReadFile(tplPath)
+	})
+	return recipesTestTemplateBytes, recipesTestTemplateErr
+}
+
 func setupTestEnv(t *testing.T, mode core.RuntimeMode) (*Service, *db.Store, *auth.Service, string, *stubExecutor, chi.Router) {
 	t.Helper()
 	ctx := context.Background()
-	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "recipes_test.db"), "")
+	dbPath := filepath.Join(t.TempDir(), "recipes_test.db")
+	tplBytes, tplErr := getRecipesTestTemplateDB()
+	if tplErr != nil {
+		t.Fatalf("准备模板测试库失败: %v", tplErr)
+	}
+	if err := os.WriteFile(dbPath, tplBytes, 0o600); err != nil {
+		t.Fatalf("拷贝模板测试库失败: %v", err)
+	}
+	store, err := db.Open(ctx, dbPath, "")
 	if err != nil {
 		t.Fatalf("打开测试库失败: %v", err)
 	}
@@ -72,9 +120,6 @@ func setupTestEnv(t *testing.T, mode core.RuntimeMode) (*Service, *db.Store, *au
 	}
 	settings := core.Settings{Mode: mode, Port: 8765, PublicBaseURL: "https://example.test"}
 	svc := NewService(store, settings, catalog.MustLoad(), bus.NewMemoryBus(), execStub)
-	if err := svc.EnsureCatalogSynced(ctx); err != nil {
-		t.Fatalf("同步 55 款内置模型失败: %v", err)
-	}
 
 	r := chi.NewRouter()
 	api := humachi.New(r, huma.DefaultConfig("测试接口", "2.0.0"))

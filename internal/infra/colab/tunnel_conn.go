@@ -183,8 +183,8 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 		}
 		return nil, wrapTunnelContextErr(dialCtx, fmt.Sprintf("连接 Colab 官方隧道 %s 超时或已取消", safeTarget), fmt.Sprintf("连接 Colab 官方隧道 %s 失败", safeTarget), err)
 	}
-	// 关闭单帧大小上限，避免模型大输出或长日志触发 WebSocket 读限制断连。
-	wsConn.SetReadLimit(-1)
+	// 将 WebSocket 单帧大小上限设为 64 MiB，既兼容大模型输出与文件流，又防止恶意超大帧触发内存溢出。
+	wsConn.SetReadLimit(64 << 20)
 
 	// 隧道生命周期绑定独立背景上下文，避免单次调用 ctx 结束时误杀复用隧道。
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
@@ -317,6 +317,9 @@ func sendSSHKeepAliveOnce(tun *nodeTunnel, timeout time.Duration) bool {
 
 const defaultLocalForwardDialTimeout = 10 * time.Second
 
+// tunnelBridgeHalfCloseGrace 控制双向字节流桥接中单端半关闭后对另一端的收尾宽限，防止忽略半关闭导致 2 协程永久泄漏。
+var tunnelBridgeHalfCloseGrace = 2 * time.Second
+
 func dialSSHWithTimeout(tun *nodeTunnel, remoteAddr string, timeout time.Duration) (net.Conn, bool, error) {
 	if timeout <= 0 {
 		timeout = defaultLocalForwardDialTimeout
@@ -330,21 +333,26 @@ func dialSSHWithTimeout(tun *nodeTunnel, remoteAddr string, timeout time.Duratio
 		c, err := tun.sshClient.Dial("tcp", remoteAddr)
 		ch <- dialRes{conn: c, err: err}
 	}()
+	reapLate := func() {
+		go func() {
+			if res := <-ch; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case res := <-ch:
 		return res.conn, false, res.err
 	case <-timer.C:
-		go func() {
-			if res := <-ch; res.conn != nil {
-				_ = res.conn.Close()
-			}
-		}()
+		reapLate()
 		return nil, true, errors.New("经由 SSH 隧道拨号远端端口超时")
 	case <-tun.closed:
+		reapLate()
 		return nil, false, errors.New("SSH 隧道已关闭")
 	case <-tun.ctx.Done():
+		reapLate()
 		return nil, false, tun.ctx.Err()
 	}
 }
@@ -374,24 +382,50 @@ func serveLocalForward(tun *nodeTunnel, ln net.Listener, remotePort int) {
 				return
 			}
 			defer remoteConn.Close()
-			bridgeDuplex(lc, remoteConn)
+			bridgeDuplexWithDone(lc, remoteConn, tun.closed)
 		}(localConn)
 	}
 }
 
 func bridgeDuplex(a, b net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+	bridgeDuplexWithDone(a, b, nil)
+}
+
+func bridgeDuplexWithDone(a, b net.Conn, doneCh <-chan struct{}) {
+	finished := make(chan struct{})
+	if doneCh != nil {
+		go func() {
+			select {
+			case <-doneCh:
+				now := time.Now()
+				_ = a.SetDeadline(now)
+				_ = b.SetDeadline(now)
+				_ = a.Close()
+				_ = b.Close()
+			case <-finished:
+			}
+		}()
+	}
+	firstDone := make(chan net.Conn, 2)
 	copySide := func(dst, src net.Conn) {
-		defer wg.Done()
 		_, _ = io.Copy(dst, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		firstDone <- dst
 	}
 	go copySide(a, b)
 	go copySide(b, a)
-	wg.Wait()
+
+	// 任意一侧读到 EOF 触发半关闭后，给反向流施加有限收尾读截止，避免对端忽视半关闭导致双协程永久滞留。
+	otherSrc := <-firstDone
+	grace := tunnelBridgeHalfCloseGrace
+	if grace <= 0 {
+		grace = 2 * time.Second
+	}
+	_ = otherSrc.SetReadDeadline(time.Now().Add(grace))
+	<-firstDone
+	close(finished)
 }
 
 // wrapTunnelContextErr 在拨号与握手报错时优先保留上下文取消/超时哨兵错误链，其余网络错误继续脱敏输出。

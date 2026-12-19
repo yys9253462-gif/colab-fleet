@@ -11,6 +11,7 @@ RUN pnpm run build
 # 第二阶段：以零外部依赖模式编译 Go 全原生单二进制（开启 QUIC 与 uTLS 全协议代理标签）
 FROM docker.io/library/golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS go-builder
 ARG VERSION=dev
+ARG BUILD_TIME=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -18,7 +19,7 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.Version=${VERSION}" -o /out/colab-nexus ./cmd/colab-nexus
+RUN CGO_ENABLED=0 GOOS=linux go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.Version=${VERSION} -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.BuildTime=${BUILD_TIME}" -o /out/colab-nexus ./cmd/colab-nexus
 
 # 真实账号的授权和云端连接由应用调用官方 CLI 及 OpenSSH 完成。
 FROM docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016

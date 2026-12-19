@@ -81,12 +81,12 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 				continue
 			}
 			switch host {
-			case "0.0.0.0:80", ip + ":80":
+			case "0.0.0.0:80", "[::]:80", ip + ":80":
 				d.http = true
 				if len(ids) < maxContainers && !slices.Contains(ids, id) {
 					ids = append(ids, id)
 				}
-			case "0.0.0.0:443", ip + ":443":
+			case "0.0.0.0:443", "[::]:443", ip + ":443":
 				d.https = true
 			}
 		}
@@ -95,18 +95,28 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 		return nil
 	}
 	// 复查端口，避免扫描过程中容器重建或映射变化。禁止读取容器的环境、配置或日志。
+	// 若批量 inspect 因某个短命容器刚好退出导致整体报错或截断，且存在多个候选容器时自动降级逐容器容错，绝不丢弃其余健康容器。
 	args := append(prefix, "inspect", "--format", dockerInspectFormat)
-	raw, err := run(ctx, append(args, ids...)...)
-	if err != nil || len(raw) > maxDockerOutput || ctx.Err() != nil {
-		return nil
-	}
-	var result []string
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	for range ids {
-		var info dockerMetadata
-		if dec.Decode(&info) != nil {
+	infos, ok := decodeDockerInspectBatch(ctx, run, args, ids)
+	if !ok {
+		if len(ids) <= 1 || ctx.Err() != nil {
 			return nil
 		}
+		for _, singleID := range ids {
+			if ctx.Err() != nil {
+				return nil
+			}
+			single, singleOK := decodeDockerInspectBatch(ctx, run, args, []string{singleID})
+			if singleOK && len(single) == 1 {
+				infos = append(infos, single[0])
+			}
+		}
+		if len(infos) == 0 {
+			return nil
+		}
+	}
+	var result []string
+	for _, info := range infos {
 		targetPort := info.httpTargetPort(ip)
 		if targetPort == "" {
 			continue
@@ -157,6 +167,29 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 	return result
 }
 
+func decodeDockerInspectBatch(ctx context.Context, run dockerQuery, baseArgs []string, ids []string) ([]dockerMetadata, bool) {
+	if len(ids) == 0 || ctx.Err() != nil {
+		return nil, false
+	}
+	cmdArgs := make([]string, 0, len(baseArgs)+len(ids))
+	cmdArgs = append(cmdArgs, baseArgs...)
+	cmdArgs = append(cmdArgs, ids...)
+	raw, err := run(ctx, cmdArgs...)
+	if err != nil || len(raw) > maxDockerOutput || ctx.Err() != nil {
+		return nil, false
+	}
+	infos := make([]dockerMetadata, 0, len(ids))
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	for range ids {
+		var info dockerMetadata
+		if dec.Decode(&info) != nil {
+			return nil, false
+		}
+		infos = append(infos, info)
+	}
+	return infos, true
+}
+
 func (d dockerMetadata) servesHTTP(ip string) bool {
 	return d.httpTargetPort(ip) != ""
 }
@@ -172,7 +205,7 @@ func (d dockerMetadata) httpTargetPort(ip string) string {
 			continue
 		}
 		for _, b := range d.Ports[port] {
-			if b.HostPort == "80" && (b.HostIP == "0.0.0.0" || b.HostIP == ip) {
+			if b.HostPort == "80" && (b.HostIP == "0.0.0.0" || b.HostIP == "::" || b.HostIP == ip) {
 				target, _ := strings.CutSuffix(port, "/tcp")
 				return target
 			}
@@ -216,6 +249,11 @@ func safeBindRoot(dir string) bool {
 	return true
 }
 
+const (
+	maxDockerListScanBytes = 4 << 20 // 流式过滤 container ls 最多扫描 4 MiB，打破大量无关容器撑爆 64 KiB 盲区
+	maxDockerListLineBytes = 8 << 10
+)
+
 type dockerOutput []byte
 
 func (b *dockerOutput) Write(p []byte) (int, error) {
@@ -224,4 +262,64 @@ func (b *dockerOutput) Write(p []byte) (int, error) {
 	}
 	*b = append(*b, p...)
 	return len(p), nil
+}
+
+// dockerListFilter 对 `docker container ls` 标准输出做流式逐行过滤，
+// 仅保留映射了 80 或 443 端口的容器行，彻底消除百余容器宿主机触发 64 KiB 截断失明。
+type dockerListFilter struct {
+	scanned int
+	lineBuf []byte
+	matched dockerOutput
+	dropRow bool
+}
+
+func (f *dockerListFilter) Write(p []byte) (int, error) {
+	if f.scanned+len(p) > maxDockerListScanBytes {
+		return 0, io.ErrShortBuffer
+	}
+	f.scanned += len(p)
+	for _, b := range p {
+		if b == '\n' {
+			if err := f.flushLine(); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		if f.dropRow {
+			continue
+		}
+		if len(f.lineBuf) >= maxDockerListLineBytes {
+			f.lineBuf = f.lineBuf[:0]
+			f.dropRow = true
+			continue
+		}
+		f.lineBuf = append(f.lineBuf, b)
+	}
+	return len(p), nil
+}
+
+func (f *dockerListFilter) flushLine() error {
+	if f.dropRow {
+		f.dropRow = false
+		f.lineBuf = f.lineBuf[:0]
+		return nil
+	}
+	if len(f.lineBuf) == 0 {
+		return nil
+	}
+	line := string(f.lineBuf)
+	f.lineBuf = f.lineBuf[:0]
+	if strings.Contains(line, ":80->") || strings.Contains(line, ":443->") {
+		if _, err := f.matched.Write([]byte(line + "\n")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *dockerListFilter) bytes() ([]byte, error) {
+	if err := f.flushLine(); err != nil {
+		return nil, err
+	}
+	return f.matched, nil
 }

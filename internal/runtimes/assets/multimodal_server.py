@@ -213,16 +213,15 @@ def _run_audio_forward_locked(pipe: Any, kind: str, req: _AudReq, req_steps: Opt
 
 
 def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Optional[int], ref_path: Optional[str] = None) -> bytes:
-    global _KOKORO_ZH_PIPELINE
-    if ref_path is None:
-        ref_path = _reference_wav_path(req)
+    global _KOKORO_ZH_PIPELINE, _KOKORO_ZH_FAIL_AT
     ref_text = (req.reference_text or "").strip()
+    has_ref = bool(ref_path) or bool((getattr(req, "reference_audio_b64", None) or "").strip())
     clone_kinds = globals().get("_AUDIO_CLONE_KINDS") or {"voxcpm", "omnivoice", "chatterbox", "qwen_tts_base", "cosyvoice3", "indextts25", "moss_tts"}
     speed_kinds = globals().get("_AUDIO_SPEED_KINDS") or {"kokoro", "f5_tts", "omnivoice", "indextts25"}
     default_voice_kinds = globals().get("_AUDIO_DEFAULT_VOICE_KINDS") or {"voxcpm", "f5_tts", "chatterbox", "transformers_tts", "qwen_tts_base", "indextts25"}
     steps_kinds = globals().get("_AUDIO_STEPS_KINDS") or {"voxcpm", "modular_minimax_music3", "acestep15"}
     seed_kinds = globals().get("_AUDIO_SEED_KINDS") or {"modular_minimax_music3", "acestep15", "yue2"}
-    if ref_path and kind not in clone_kinds:
+    if has_ref and kind not in clone_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、OmniVoice 或 Chatterbox")
     if kind not in speed_kinds and req.speed != 1:
         raise HTTPException(status_code=422, detail="该模型不支持调整语速，请省略 speed 或设为 1")
@@ -232,6 +231,8 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
         raise HTTPException(status_code=422, detail="该模型不支持设置推理步数")
     if req.seed is not None and kind not in seed_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持设置随机种子")
+    if ref_path is None and has_ref:
+        ref_path = _reference_wav_path(req)
     flagship_fn = globals().get("_run_audio_flagship_inner")
     if callable(flagship_fn):
         flagship_out = flagship_fn(pipe, kind, req, req_steps, ref_path, ref_text)
@@ -258,12 +259,17 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
                 cfg_value=2.0,
                 inference_timesteps=max(1, int(req_steps)) if req_steps is not None else 10,
             )
-        except TypeError:
-            wav_arr = pipe.generate(text=req.input)
+        except TypeError as exc:
+            err_l = str(exc).lower()
+            if any(k in err_l for k in ("cfg_value", "inference_timesteps", "unexpected keyword")):
+                wav_arr = pipe.generate(text=req.input)
+            else:
+                raise
         sr = getattr(getattr(pipe, "tts_model", None), "sample_rate", 48000)
         return _pcm_to_wav_bytes(wav_arr, int(sr))
     if kind == "qwen_tts":
-        if "voicedesign" in MODEL_ID.lower():
+        repo_short = (globals().get("MODEL_ID") or "").lower().rsplit("/", 1)[-1]
+        if "voicedesign" in repo_short:
             raw_voice = (req.voice or "").strip()
             voice_desc = (
                 "自然温暖清晰的标准播音人声"
@@ -276,14 +282,20 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
                     instruct=voice_desc,
                     language="Auto",
                 )
-            except TypeError:
-                wavs, sr = pipe.generate_voice_design(text=req.input, instruct=voice_desc)
+            except TypeError as exc:
+                if "language" in str(exc) or "unexpected keyword" in str(exc).lower():
+                    wavs, sr = pipe.generate_voice_design(text=req.input, instruct=voice_desc)
+                else:
+                    raise
             return _pcm_to_wav_bytes(wavs[0] if isinstance(wavs, list) else wavs, int(sr))
         spk = _resolve_qwen_tts_speaker(pipe, req.voice)
         try:
             wavs, sr = pipe.generate_custom_voice(text=req.input, language="Auto", speaker=spk)
-        except TypeError:
-            wavs, sr = pipe.generate_custom_voice(text=req.input, speaker=spk)
+        except TypeError as exc:
+            if "language" in str(exc) or "unexpected keyword" in str(exc).lower():
+                wavs, sr = pipe.generate_custom_voice(text=req.input, speaker=spk)
+            else:
+                raise
         return _pcm_to_wav_bytes(wavs[0] if isinstance(wavs, list) else wavs, int(sr))
     if kind == "omnivoice":
         gen_kw: Dict[str, Any] = {"text": req.input, "speed": req.speed}
@@ -362,7 +374,14 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
             music_kw["generator"] = aud_gen
         out = pipe(**music_kw)
         aud_list = out["audios"] if isinstance(out, dict) else (getattr(out, "audios", None) or out)
-        aud_item = aud_list[0] if isinstance(aud_list, (list, tuple)) and aud_list else aud_list
+        if isinstance(aud_list, (list, tuple)):
+            if not aud_list:
+                raise HTTPException(status_code=502, detail="MiniMax-Music3 未生成任何有效音频采样")
+            aud_item = aud_list[0]
+        else:
+            aud_item = aud_list
+        if aud_item is None or (hasattr(aud_item, "size") and getattr(aud_item, "size") == 0):
+            raise HTTPException(status_code=502, detail="MiniMax-Music3 未生成任何有效音频采样")
         if hasattr(aud_item, "detach"):
             aud_item = aud_item.detach().float().cpu().numpy()
         # MiniMaxMusic3ModularPipeline 返回 (1, 2, N) 三维批量张量，先剥离 batch 维再交由 _pcm_to_wav_bytes 保持真立体声
@@ -387,7 +406,9 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
             if voices_dir.is_dir() and any(not (voices_dir / (speaker + ".pt")).is_file() for speaker in speakers):
                 raise HTTPException(status_code=422, detail="该 Kokoro 模型没有所选音色")
         if _CJK_RE.search(req.input):
-            if _KOKORO_ZH_PIPELINE is None:
+            now_mono = time.monotonic() if "time" in globals() else 0.0
+            fail_at = float(globals().get("_KOKORO_ZH_FAIL_AT") or 0.0)
+            if _KOKORO_ZH_PIPELINE is None and (fail_at <= 0.0 or (now_mono - fail_at) >= 60.0):
                 try:
                     from kokoro import KPipeline
                     try:
@@ -399,11 +420,13 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
                             _KOKORO_ZH_PIPELINE = KPipeline(lang_code="z", repo_id=MODEL_ID)
                     except TypeError:
                         _KOKORO_ZH_PIPELINE = KPipeline(lang_code="z")
+                    _KOKORO_ZH_FAIL_AT = 0.0
                 except BaseException as _zh_exc:
                     if isinstance(_zh_exc, KeyboardInterrupt):
                         raise
-                    print(f"[星穹多模态] Kokoro 中文管线初始化异常，回退默认管线：{type(_zh_exc).__name__}: {_zh_exc}", flush=True)
-                    _KOKORO_ZH_PIPELINE = False
+                    print(f"[星穹多模态] Kokoro 中文管线初始化异常（60秒后允许重试），暂回退默认管线：{type(_zh_exc).__name__}: {_zh_exc}", flush=True)
+                    _KOKORO_ZH_PIPELINE = None
+                    _KOKORO_ZH_FAIL_AT = now_mono or 1.0
             if _KOKORO_ZH_PIPELINE:
                 active_pipe = _KOKORO_ZH_PIPELINE
                 if default_voice:
@@ -421,6 +444,8 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
             raise HTTPException(status_code=502, detail="Kokoro 未生成任何音频采样，请检查朗读文本和音色后重试")
         return _pcm_to_wav_bytes(np.concatenate(chunks), 24000)
     out = pipe(req.input)
+    if not isinstance(out, dict) or out.get("audio") is None:
+        raise HTTPException(status_code=502, detail="语音合成模型返回了无效音频结构")
     return _pcm_to_wav_bytes(out["audio"], int(out.get("sampling_rate") or 24000))
 
 

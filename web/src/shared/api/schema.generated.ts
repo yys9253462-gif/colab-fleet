@@ -1600,7 +1600,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 54 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 71 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;
@@ -1634,7 +1634,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查询当前模式模型部署列表与库内全量状态统计（支持分页与状态筛选，零明文密钥） */
+        /** 查询当前模式模型部署列表与库内全量状态统计（支持分页与状态筛选，活跃部署按保险库安全解密展示专属密钥） */
         get: operations["get-recipe-deployments"];
         put?: never;
         post?: never;
@@ -2880,6 +2880,8 @@ export interface components {
             /** Format: int64 */
             billing_reconcile_interval_seconds?: number;
             default_proxy_masked?: string;
+            has_hf_token?: boolean;
+            hf_token_masked?: string;
             /** Format: int64 */
             keep_alive_default_interval_seconds?: number;
             mode?: string;
@@ -3080,7 +3082,7 @@ export interface components {
             ok: boolean;
         };
         ClearStoppedNodesRequest: {
-            /** @description 本次选中的节点编号 */
+            /** @description 本次选中的节点编号（单批最多 500 个） */
             node_ids: string[] | null;
         };
         ClearStoppedNodesResult: {
@@ -3956,6 +3958,11 @@ export interface components {
              * @description 平均端到端延迟毫秒
              */
             avg_latency_ms: number;
+            /**
+             * Format: int64
+             * @description 异步队列满或写库异常累计丢弃的计量日志条数
+             */
+            dropped_request_logs?: number;
             /**
              * Format: int64
              * @description 失败请求次数
@@ -5241,7 +5248,7 @@ export interface components {
              * @description 胜出后立即取消的在途并发协程数
              */
             cancelled_peers_count: number;
-            /** @description 退避模式 */
+            /** @description 退避模式兼容字段（规范化为 fast 或 official） */
             cli_backoff_mode: string;
             /**
              * Format: int64
@@ -5785,6 +5792,7 @@ export interface components {
             frames?: number;
             /** Format: double */
             guidance_scale?: number;
+            instructions?: string;
             /** Format: int64 */
             max_tokens?: number;
             /** Format: int64 */
@@ -5980,7 +5988,7 @@ export interface components {
             auto_keep_alive?: boolean;
             /** @description 抢到卡后的默认归属锁标识 */
             auto_lock_holder?: string;
-            /** @description 退避模式：fast 或 official */
+            /** @description 退避模式兼容字段（仅支持 fast 或 official，其他值统一规范为 fast） */
             cli_backoff_mode?: string;
             /** @description 是否同步等待任务结束后再返回（主要用于冒烟与单测） */
             execute_sync?: boolean;
@@ -6090,7 +6098,7 @@ export interface components {
         };
         StreamTicketInputBody: {
             /**
-             * @description 流票据用途（racer_sse 或 workbench_ws）
+             * @description 流票据用途（racer_sse 或 workbench_ws，省略时默认 racer_sse）
              * @default racer_sse
              */
             purpose: string;
@@ -6273,6 +6281,8 @@ export interface components {
              * @description 后台官方账单对账周期（秒）
              */
             billing_reconcile_interval_seconds: number;
+            /** @description 默认出口代理密文是否因主密钥变更或损坏而无法解密 */
+            default_proxy_decrypt_failed?: boolean;
             /** @description 脱敏后的全局默认出口代理 */
             default_proxy_masked: string;
             /** @description 是否已配置全局默认出口代理 */
@@ -6281,6 +6291,8 @@ export interface components {
             has_env_hf_token?: boolean;
             /** @description 是否已在系统设置中配置 HuggingFace 门禁令牌 */
             has_hf_token: boolean;
+            /** @description HuggingFace 门禁令牌密文是否因主密钥变更或损坏而无法解密 */
+            hf_token_decrypt_failed?: boolean;
             /** @description 脱敏后的 HuggingFace 门禁令牌掩码 */
             hf_token_masked: string;
             /**
@@ -6433,7 +6445,7 @@ export interface components {
             ssh_port?: number;
             /** @description 更新安全外壳用户名 */
             ssh_user?: string;
-            /** @description 更新节点状态（仅允许 SSH 节点在 running/warm/stopped 间切换） */
+            /** @description 更新节点状态（仅允许在线自有安全外壳节点在 running 与 warm 之间切换，停机请改用 /stop 接口） */
             status?: string;
             /**
              * Format: double

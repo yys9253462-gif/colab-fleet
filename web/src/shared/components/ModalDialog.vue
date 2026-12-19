@@ -182,14 +182,14 @@ onBeforeUnmount(deactivateDialog);
         v-if="open"
         ref="dialog"
         tabindex="-1"
-        class="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5"
+        class="fixed inset-0 z-50 flex items-center justify-center overscroll-contain p-2.5 sm:p-5"
         role="dialog"
         aria-modal="true"
         :aria-labelledby="titleId"
       >
         <!-- 半透明磨砂背景遮罩 -->
         <div
-          class="fixed inset-0 bg-slate-950/45 backdrop-blur-[5px]"
+          class="fixed inset-0 touch-none bg-slate-950/45 backdrop-blur-[5px]"
           @click="handleBackdropClick"
         />
 

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -31,7 +32,7 @@ import (
 const rootCLIUsage = `星穹算力台二代（colab-nexus-v2）命令行用法：
   colab-nexus <子命令> [参数]
 
-可用子命令（共 8 项）：
+可用子命令：
   serve                 启动算力台控制面/推理网关/后台任务服务（默认子命令，支持 --host/--port/--role）
   migrate-v1            从一代数据目录只读无损迁移至二代（支持 --from/--v1-master-key/--dry-run）
   openapi               导出完整 OpenAPI 3.1 接口契约文件（支持 --out）
@@ -111,7 +112,17 @@ func validateListenHost(host string) (string, error) {
 	if strings.IndexFunc(clean, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return "", fmt.Errorf("监听主机地址包含非法空白或控制字符：%q", host)
 	}
-	if ip := net.ParseIP(strings.Trim(clean, "[]")); ip != nil {
+	if strings.HasPrefix(clean, "[") && strings.HasSuffix(clean, "]") {
+		inner := clean[1 : len(clean)-1]
+		if ip := net.ParseIP(inner); ip != nil && ip.To4() == nil {
+			return ip.String(), nil
+		}
+		return "", fmt.Errorf("监听主机地址方括号内必须为合法 IPv6 地址：%q", host)
+	}
+	if strings.ContainsAny(clean, "[]") {
+		return "", fmt.Errorf("监听主机地址包含不成对或非法方括号：%q", host)
+	}
+	if ip := net.ParseIP(clean); ip != nil {
 		return ip.String(), nil
 	}
 	if strings.ContainsAny(clean, ":/\\@?#") {
@@ -190,16 +201,29 @@ func runServe(args []string) error {
 }
 
 func serveOnListener(parent context.Context, settings core.Settings, listener net.Listener, onReady func()) error {
+	return serveOnListenerWithOptions(parent, settings, listener, onReady, true)
+}
+
+func serveOnListenerWithOptions(parent context.Context, settings core.Settings, listener net.Listener, onReady func(), handleSignals bool) error {
 	defer listener.Close()
-	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx := parent
+	if handleSignals {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
 
 	application, err := app.New(ctx, settings)
 	if err != nil {
 		return fmt.Errorf("应用初始化失败: %w", err)
 	}
 	defer func() {
-		_ = application.Close()
+		if closeErr := application.Close(); closeErr != nil {
+			log.Printf("应用关闭清理出现告警：%v", closeErr)
+		}
 	}()
 	application.StartWorkers(ctx)
 
@@ -300,6 +324,10 @@ func splitRoleWarnings(settings core.Settings) []string {
 }
 
 func runMigrateV1(args []string) error {
+	return runMigrateV1WithStdin(args, os.Stdin)
+}
+
+func runMigrateV1WithStdin(args []string, stdin io.Reader) error {
 	fs := flag.NewFlagSet("migrate-v1", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fromDir := fs.String("from", "", "一代数据目录路径（包含 nexus.db 与 vault/master.key）")
@@ -316,29 +344,42 @@ func runMigrateV1(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("migrate-v1 不支持多余的位置参数：%s", strings.Join(fs.Args(), " "))
 	}
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
 	cleanFrom := strings.TrimSpace(*fromDir)
 	if cleanFrom == "" {
 		return errors.New("必须通过 --from 指定一代数据目录")
 	}
 	masterKey := strings.TrimSpace(*v1MasterKey)
 	if *v1MasterKeyStdin {
-		if masterKey != "" {
+		if visited["v1-master-key"] {
 			return errors.New("不能同时指定 --v1-master-key 与 --v1-master-key-stdin")
 		}
-		rawKey, readErr := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		const maxMasterKeyStdinBytes = 4096
+		rawKey, readErr := io.ReadAll(io.LimitReader(stdin, maxMasterKeyStdinBytes+1))
 		if readErr != nil {
 			return fmt.Errorf("从标准输入读取一代主密钥失败: %w", readErr)
+		}
+		defer clear(rawKey)
+		if len(rawKey) > maxMasterKeyStdinBytes {
+			return fmt.Errorf("标准输入的一代主密钥长度超过 %d 字节上限，请检查输入重定向", maxMasterKeyStdinBytes)
 		}
 		masterKey = strings.TrimSpace(string(rawKey))
 		if masterKey == "" {
 			return errors.New("标准输入未提供有效的一代主密钥")
 		}
+	} else if masterKey != "" {
+		log.Println("提示：通过 --v1-master-key 命令行参数传入主密钥可能在进程表中可见，生产环境建议改用 --v1-master-key-stdin")
 	}
 
 	ctx := context.Background()
 	var dstStore *db.Store
 	var dstVault *core.Vault
-	// 严格零写盘红线：--dry-run 演练绝不初始化目标库或主密钥；真实迁移也仅初始化存储与保险箱，不拉起完整业务与集群控制循环。
+	// 严格零写盘红线：--dry-run 演练绝不初始化目标库或主密钥；
+	// 真实迁移先过属主护栏与零写盘源目录预检，确认源库与主密钥可解后再初始化目标库与保险箱，杜绝参数有误时污染目标目录。
 	if !*dryRun {
 		settings := core.LoadSettings()
 		if err := settings.ValidateRuntime(); err != nil {
@@ -356,6 +397,17 @@ func runMigrateV1(args []string) error {
 		}
 		if err := guardCrossUserWriteOwnership("migrate-v1", ownerTargets...); err != nil {
 			return err
+		}
+		if preReport, preErr := migratev1.Run(ctx, nil, nil, migratev1.Options{
+			SourceDataDir: cleanFrom,
+			V1MasterKey:   masterKey,
+			DryRun:        true,
+		}); preErr != nil {
+			if preReport != nil {
+				pretty, _ := json.MarshalIndent(preReport, "", "  ")
+				fmt.Println(string(pretty))
+			}
+			return preErr
 		}
 		store, err := db.OpenAuto(ctx, settings.DBPath, settings.DatabaseURL)
 		if err != nil {
@@ -377,12 +429,13 @@ func runMigrateV1(args []string) error {
 		V1MasterKey:   masterKey,
 		DryRun:        *dryRun,
 	})
+	if report != nil {
+		pretty, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(pretty))
+	}
 	if err != nil {
 		return err
 	}
-
-	pretty, _ := json.MarshalIndent(report, "", "  ")
-	fmt.Println(string(pretty))
 	if !report.IntegrityOK {
 		return errors.New("迁移行数完整性校验未通过")
 	}
@@ -391,6 +444,9 @@ func runMigrateV1(args []string) error {
 
 // writeFileAtomic 将内容经同目录临时文件落盘、同步并原子重命名，避免中断留下半截文件。
 func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error {
+	if info, err := os.Lstat(targetPath); err == nil && info.IsDir() {
+		return fmt.Errorf("原子写入目标 %s 已存在且为目录", targetPath)
+	}
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -424,6 +480,12 @@ func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error 
 		return err
 	}
 	cleanup = false
+	if runtime.GOOS != "windows" {
+		if dirFile, openErr := os.Open(dir); openErr == nil {
+			_ = dirFile.Sync()
+			_ = dirFile.Close()
+		}
+	}
 	return nil
 }
 
@@ -487,6 +549,24 @@ func runDoctor(args []string) error {
 	fmt.Printf("版本：%s\n角色：%s\n模式：%s\n数据目录：%s\n原生代理核：%s %s（QUIC/Hy2=%v，uTLS/Reality=%v）\n",
 		core.Version, settings.Role, settings.Mode, settings.DataDir,
 		buildInfo.EngineName, buildInfo.EngineVersion, buildInfo.QUICEnabled, buildInfo.UTLSEnabled)
+
+	// 只读检查主密钥文件状态与权限（绝不新建目录或文件）。
+	masterKeyPath := filepath.Join(settings.VaultDir, "master.key")
+	if strings.TrimSpace(settings.MasterKeyEnv) != "" {
+		fmt.Println("保险箱主密钥：已通过环境变量提供")
+	} else if mkInfo, mkErr := os.Lstat(masterKeyPath); mkErr == nil {
+		if mkInfo.Mode()&os.ModeSymlink != 0 {
+			fmt.Printf("保险箱主密钥：%s（告警：为符号链接，建议改为常规只读文件 0600）\n", masterKeyPath)
+		} else if runtime.GOOS != "windows" && mkInfo.Mode().Perm()&0o077 != 0 {
+			fmt.Printf("保险箱主密钥：%s（告警：权限 %04o 过宽，建议执行 chmod 600）\n", masterKeyPath, mkInfo.Mode().Perm())
+		} else {
+			fmt.Printf("保险箱主密钥：%s（存在且权限合规）\n", masterKeyPath)
+		}
+	} else if os.IsNotExist(mkErr) {
+		fmt.Printf("保险箱主密钥：%s（尚未生成，首次运行 serve 时自动初始化）\n", masterKeyPath)
+	} else {
+		fmt.Printf("保险箱主密钥：%s（无法只读检查：%v）\n", masterKeyPath, mkErr)
+	}
 
 	// 严守零写盘只读原则：绝不调用 app.New，不建目录、不建库、不生成主密钥。
 	if strings.TrimSpace(settings.DatabaseURL) != "" {

@@ -62,6 +62,9 @@ func (c *rev209LockOrderConn) record(query string, args []driver.NamedValue) str
 	if strings.Contains(query, "DELETE FROM pool_nodes") {
 		*c.deleted = true
 	}
+	if strings.Contains(query, "pg_advisory_xact_lock") {
+		return "SELECT 1"
+	}
 	if strings.Contains(query, "FROM accounts WHERE id=? FOR UPDATE") {
 		if len(args) > 0 {
 			if acc, ok := args[0].Value.(string); ok {
@@ -95,6 +98,9 @@ func (c *rev209LockOrderConn) ExecContext(ctx context.Context, query string, arg
 
 func (c *rev209LockOrderConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
 	q := strings.ReplaceAll(query, " FOR UPDATE", "")
+	if strings.Contains(q, "pg_advisory_xact_lock") {
+		q = "SELECT 1"
+	}
 	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
 		return pc.PrepareContext(ctx, q)
 	}

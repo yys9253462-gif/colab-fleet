@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -102,9 +103,11 @@ func dispatchDesktopLaunch(args []string, setup func([]string, bool) error, nati
 		return false, nil
 	}
 	fs := flag.NewFlagSet("desktop", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	noBrowser := fs.Bool("no-browser", false, "仅启动原生服务，不打开浏览器或图形窗口")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Println("用法：colab-nexus desktop [--no-browser]")
 			return true, nil
 		}
 		return true, err
@@ -141,7 +144,8 @@ func runDesktop(noBrowser bool) error {
 	if err := os.Setenv("COLAB_NEXUS_DATA_DIR", dataDir); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile("desktop.lock", os.O_CREATE|os.O_RDWR, 0600)
+	lockPath := filepath.Join(dataDir, "desktop.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
@@ -189,7 +193,8 @@ func runDesktop(noBrowser bool) error {
 		return fmt.Errorf("监听本机端口失败：%w", err)
 	}
 	settings.Port = listener.Addr().(*net.TCPAddr).Port
-	if err := os.WriteFile("desktop.port", []byte(strconv.Itoa(settings.Port)), 0600); err != nil {
+	portPath := filepath.Join(dataDir, "desktop.port")
+	if err := writeFileAtomic(portPath, []byte(strconv.Itoa(settings.Port)), 0600); err != nil {
 		listener.Close()
 		return fmt.Errorf("保存桌面端口失败：%w", err)
 	}
@@ -218,11 +223,15 @@ func runDesktop(noBrowser bool) error {
 		cancel()
 	}
 	var panelDone chan struct{}
-	err = serveOnListener(ctx, settings, listener, func() {
+	var instanceRetryDone <-chan struct{}
+	// 显式关闭 serveOnListener 内部重复信号监听（handleSignals=false），由 runDesktop 的 ctx 作为唯一取消源，
+	// 严格确保按「停自更新 -> 排水 HTTP -> 关库」顺序收敛，消除双重 signal.NotifyContext 竞态。
+	err = serveOnListenerWithOptions(ctx, settings, listener, func() {
 		url := "http://" + listener.Addr().String() + "/"
 		log.Printf("原生自有主机面板已启动 %s 数据目录：%s", url, dataDir)
 		if err := saveDesktopInstance(ctx, lock, url); err != nil {
-			log.Printf("无法记录桌面实例编号，重复打开可能受影响：%v", err)
+			log.Printf("首次记录桌面实例编号未完成，已转入后台退避重试：%v", err)
+			instanceRetryDone = startDesktopInstanceRetry(ctx, lock, url, 500*time.Millisecond)
 		}
 		if !noBrowser || os.Getenv("COLAB_NEXUS_NATIVE_RESUME") == "1" {
 			panelDone = make(chan struct{})
@@ -231,10 +240,16 @@ func runDesktop(noBrowser bool) error {
 				windowssetup.ShowNativePanel(ctx, url, dataDir, stopFromWindow, noBrowser)
 			}()
 		}
-	})
+	}, false)
+	// 先取消上下文并等待后台实例写入协程与状态窗口退出，确保在 defer lock.Close() 之前无并发句柄访问。
+	cancel()
+	if instanceRetryDone != nil {
+		select {
+		case <-instanceRetryDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	if panelDone != nil {
-		// 服务异常退出时也要给状态窗口关闭及释放子进程的机会。
-		cancel()
 		select {
 		case <-panelDone:
 		case <-time.After(3 * time.Second):

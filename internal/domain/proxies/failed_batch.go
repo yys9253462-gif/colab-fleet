@@ -11,9 +11,11 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+const maxFailedBatchNodeIDs = 2000
+
 type FailedNodeBatchInput struct {
 	Action  string   `json:"action" enum:"disable,delete" doc:"只停用或删除提交时仍测活失败的节点"`
-	NodeIDs []string `json:"node_ids" minItems:"1" doc:"界面确认的目标节点编号，重复编号只计算一次"`
+	NodeIDs []string `json:"node_ids" minItems:"1" maxItems:"2000" doc:"界面确认的目标节点编号，重复编号只计算一次"`
 }
 
 type FailedNodeBatchResult struct {
@@ -26,6 +28,9 @@ func (s *Service) ApplyFailedNodeBatch(ctx context.Context, in FailedNodeBatchIn
 	var result FailedNodeBatchResult
 	if len(in.NodeIDs) == 0 || (in.Action != "disable" && in.Action != "delete") {
 		return result, fmt.Errorf("%w：请选择异常节点并指定停用或删除", ErrInvalidInput)
+	}
+	if len(in.NodeIDs) > maxFailedBatchNodeIDs {
+		return result, fmt.Errorf("%w：单次批量治理节点数不能超过 %d 个", ErrInvalidInput, maxFailedBatchNodeIDs)
 	}
 	ids := make([]string, 0, len(in.NodeIDs))
 	for _, raw := range in.NodeIDs {
@@ -100,6 +105,10 @@ func (s *Service) ApplyFailedNodeBatch(ctx context.Context, in FailedNodeBatchIn
 	result.SkippedCount = len(ids) - len(changed)
 	if len(changed) > 0 {
 		s.closeLiveDialers(changed...)
+		if in.Action == "delete" {
+			s.pruneProbeCommitted(changed...)
+			s.pruneDeletedDialerGenerations(changed...)
+		}
 	}
 	verb := "停用"
 	if in.Action == "delete" {

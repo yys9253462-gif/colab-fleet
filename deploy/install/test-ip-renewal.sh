@@ -657,6 +657,8 @@ if preflight_caddy_admin_in_netns "$empty_ns_pid"; then
 fi
 preflight_caddy_admin_in_netns "$caddy_ns_pid" || { echo 'S54 REV4-04 场景 5d 失败：真实跨 netns 探测容器 Caddy 2019 失败' >&2; exit 1; }
 NS_TEST
+  else
+    echo '[跳过] S54 REV4-04 场景 5d：当前环境限制非特权 unshare -Urn，跳过真跨 netns Caddy 管理接口探测'
   fi
   echo '通过 S54 REV4-04 宿主机 admin off 拦截与 Docker 桥接容器命名空间 Caddy 管理接口探测'
 
@@ -1095,6 +1097,8 @@ if preflight_caddy_admin_in_netns "$empty_pid"; then
   exit 1
 fi
 NS_TEST
+  else
+    echo '[跳过] S55 M27-05 跨 netns 子项：当前环境限制非特权 unshare -Urn，跳过跨 netns 空对象探测'
   fi
   echo '通过 S55 M27-05 Caddy 预检强制校验 /config/apps/http/servers 非空对象并拒绝空配置与无 HTTP 服务实例'
 )

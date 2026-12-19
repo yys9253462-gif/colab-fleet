@@ -307,6 +307,10 @@ func unquoteYAMLScalar(s string) string {
 		if unq, err := strconv.Unquote(s); err == nil {
 			return unq
 		}
+		// 若内部包含未转义双引号（如 `"abc" "def"` 畸形标量），严禁静默剥除最外层引号损坏字段。
+		if hasUnescapedDoubleQuote(s[1 : len(s)-1]) {
+			return s
+		}
 		return s[1 : len(s)-1]
 	}
 	if s[0] == '\'' && s[len(s)-1] == '\'' {
@@ -315,11 +319,33 @@ func unquoteYAMLScalar(s string) string {
 	return s
 }
 
+// hasUnescapedDoubleQuote 检测双引号标量内部是否存在未转义的裸双引号。
+func hasUnescapedDoubleQuote(inner string) bool {
+	escaped := false
+	for i := 0; i < len(inner); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inner[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if inner[i] == '"' {
+			return true
+		}
+	}
+	return false
+}
+
 // unescapeYAMLDoubleQuoted 按 YAML 1.2 双引号标量转义规范解码（兼顾 JSON 不支持的 \x、\U、\0、\a、\v、\e、\ 空格与代理对混用）。
 func unescapeYAMLDoubleQuoted(inner string) (string, bool) {
 	var b strings.Builder
 	b.Grow(len(inner))
 	for i := 0; i < len(inner); i++ {
+		if inner[i] == '"' {
+			return "", false
+		}
 		if inner[i] != '\\' {
 			b.WriteByte(inner[i])
 			continue

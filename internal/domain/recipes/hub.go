@@ -70,6 +70,9 @@ func unwrapRecipeImportEnvelope(req RecipeImportRequest) RecipeImportRequest {
 	if strings.TrimSpace(req.DefaultQuant) == "" {
 		req.DefaultQuant = strings.TrimSpace(toString(sub["default_quant"]))
 	}
+	if strings.TrimSpace(req.ReleaseLabel) == "" {
+		req.ReleaseLabel = strings.TrimSpace(toString(sub["release_label"]))
+	}
 	if strings.TrimSpace(req.SourceURL) == "" {
 		req.SourceURL = strings.TrimSpace(toString(sub["source_url"]))
 	}
@@ -109,6 +112,21 @@ type hfModelPayload struct {
 	LibraryName  string   `json:"library_name"`
 	Tags         []string `json:"tags"`
 	LastModified string   `json:"lastModified"`
+	Gated        any      `json:"gated"`
+}
+
+var errHubRepoNotFound = errors.New("开源社区未找到该模型仓库（HTTP 404）")
+
+func isHubGatedPayload(raw any) bool {
+	switch v := raw.(type) {
+	case bool:
+		return v
+	case string:
+		clean := strings.ToLower(strings.TrimSpace(v))
+		return clean != "" && clean != "false" && clean != "0" && clean != "no"
+	default:
+		return false
+	}
 }
 
 // rejectHubRedirect 严格禁止模型社区 HTTP 请求跟随 301/302/307/308 重定向，防止上游或中间人诱导访问云元数据或内网。
@@ -189,7 +207,15 @@ func (s *Service) SearchHubModels(ctx context.Context, query, category, sortBy s
 	case "video":
 		qVals.Set("pipeline_tag", "text-to-video")
 	case "audio":
-		qVals.Set("pipeline_tag", "text-to-speech")
+		lowQ := strings.ToLower(searchTerm)
+		switch {
+		case strings.Contains(lowQ, "asr") || strings.Contains(lowQ, "whisper") || strings.Contains(lowQ, "sensevoice") || strings.Contains(lowQ, "transcrib"):
+			qVals.Set("pipeline_tag", "automatic-speech-recognition")
+		case strings.Contains(lowQ, "music") || strings.Contains(lowQ, "song") || strings.Contains(lowQ, "yue") || strings.Contains(lowQ, "ace-step"):
+			qVals.Set("pipeline_tag", "text-to-audio")
+		default:
+			qVals.Set("pipeline_tag", "text-to-speech")
+		}
 	case "uncensored":
 		lowQ := strings.ToLower(searchTerm)
 		if !strings.Contains(lowQ, "uncensored") && !strings.Contains(lowQ, "abliterated") && !strings.Contains(lowQ, "heretic") {
@@ -286,7 +312,10 @@ func (s *Service) ImportHubModel(ctx context.Context, req HubImportRequest, acto
 	}
 
 	base := s.resolveHubOrigin(req.Mirror)
-	meta, _ := s.fetchSingleHubModel(ctx, base, repoID)
+	meta, metaErr := s.fetchSingleHubModel(ctx, base, repoID)
+	if errors.Is(metaErr, errHubRepoNotFound) {
+		return RecipeOut{}, fmt.Errorf("%w: 模型仓库 %q 不存在或无访问权限（HTTP 404），请核对仓库标识", ErrHubUpstream, repoID)
+	}
 
 	cat := strings.ToLower(strings.TrimSpace(req.Category))
 	if cat == "" || cat == "all" {
@@ -313,7 +342,10 @@ func (s *Service) ImportHubModel(ctx context.Context, req HubImportRequest, acto
 	}
 
 	workflow := buildHubWorkflowWithMeta(repoID, cat, quant, isGGUF, meta.PipelineTag, meta.Tags)
-	estVRAM, estDisk, defaultGPU := estimateHubResources(cat, paramsB, quant, isGGUF)
+	if isHubGatedPayload(meta.Gated) {
+		workflow["gated_access"] = true
+	}
+	estVRAM, estDisk, defaultGPU := estimateHubResources(cat, repoID, paramsB, quant, isGGUF)
 
 	displayName := strings.TrimSpace(req.Name)
 	if displayName == "" {
@@ -367,6 +399,9 @@ func (s *Service) fetchSingleHubModel(ctx context.Context, base, repoID string) 
 		return hfModelPayload{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return hfModelPayload{}, errHubRepoNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return hfModelPayload{}, fmt.Errorf("status=%d", resp.StatusCode)
 	}
@@ -501,6 +536,28 @@ func extractLicenseFromTags(tags []string) string {
 	return ""
 }
 
+func isQwen3ASRRepo(repoID string) bool {
+	low := strings.ToLower(strings.TrimSpace(repoID))
+	return strings.Contains(low, "qwen3-asr") || strings.Contains(low, "qwen3_asr") || strings.Contains(low, "qwen_asr")
+}
+
+// managedASRSpecForRepo 按模型仓库名统一推导托管语音转写流水线、引擎名与依赖列表，
+// 供社区导入、配方克隆与部署适配器共用，避免三处口径漂移。
+func managedASRSpecForRepo(repoID string) (pipeKind, engine, deps string, pkgs []string) {
+	low := strings.ToLower(strings.TrimSpace(repoID))
+	switch {
+	case isQwen3ASRRepo(low):
+		return "qwen3_asr", "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate",
+			[]string{"huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}
+	case strings.Contains(low, "sensevoice") || strings.Contains(low, "funasr"):
+		return "sensevoice_asr", "sensevoice", "funasr modelscope huggingface_hub",
+			[]string{"huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"}
+	default:
+		return "whisper_asr", "whisper", "huggingface_hub transformers accelerate",
+			[]string{"huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}
+	}
+}
+
 func isHubASRModel(repoID, pipelineTag string, tags []string) bool {
 	lowPipe := strings.ToLower(strings.TrimSpace(pipelineTag))
 	if lowPipe == "automatic-speech-recognition" {
@@ -515,11 +572,7 @@ func isHubASRModel(repoID, pipelineTag string, tags []string) bool {
 		}
 	}
 	lowRepo := strings.ToLower(strings.TrimSpace(repoID))
-	return strings.Contains(lowRepo, "whisper") || strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr")
-}
-
-func buildHubWorkflow(repoID, category, quant string, isGGUF bool) map[string]any {
-	return buildHubWorkflowWithMeta(repoID, category, quant, isGGUF, "", nil)
+	return strings.Contains(lowRepo, "whisper") || strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr") || isQwen3ASRRepo(lowRepo)
 }
 
 func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipelineTag string, tags []string) map[string]any {
@@ -550,13 +603,7 @@ func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipel
 		}
 	case "audio":
 		if isHubASRModel(repoID, pipelineTag, tags) {
-			lowRepo := strings.ToLower(repoID)
-			pipeKind := "whisper_asr"
-			pkgs := []string{"huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}
-			if strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr") {
-				pipeKind = "sensevoice_asr"
-				pkgs = []string{"huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"}
-			}
+			pipeKind, _, _, pkgs := managedASRSpecForRepo(repoID)
 			return map[string]any{
 				"engine":           "transformers-audio",
 				"gateway_protocol": "audio-transcriptions",
@@ -608,14 +655,34 @@ func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipel
 	}
 }
 
-func estimateHubResources(category string, paramsB float64, quant string, isGGUF bool) (vramGB, diskGB float64, defaultGPU string) {
+func estimateHubResources(category, repoID string, paramsB float64, quant string, isGGUF bool) (vramGB, diskGB float64, defaultGPU string) {
 	switch category {
 	case "image":
 		return 16.0, 28.0, "L4"
 	case "video":
 		return 36.0, 55.0, "A100-40GB"
 	case "audio":
-		return 8.0, 14.0, "T4"
+		lowRepo := strings.ToLower(strings.TrimSpace(repoID))
+		switch {
+		case strings.Contains(lowRepo, "drama-3"):
+			return 60.0, 26.0, "A100-80GB"
+		case strings.Contains(lowRepo, "minimax-music"):
+			return 24.0, 31.0, "A100-40GB"
+		case strings.Contains(lowRepo, "moss-tts"):
+			return 22.0, 18.0, "A100-40GB"
+		case strings.Contains(lowRepo, "yue2"):
+			return 20.0, 16.0, "L4"
+		case strings.Contains(lowRepo, "ace-step"):
+			return 14.0, 12.0, "L4"
+		case paramsB >= 20:
+			return 48.0, 42.0, "A100-80GB"
+		case paramsB >= 6:
+			return 22.0, 20.0, "A100-40GB"
+		case paramsB >= 3:
+			return 14.0, 16.0, "L4"
+		default:
+			return 8.0, 14.0, "T4"
+		}
 	default:
 		if paramsB <= 0 {
 			if isGGUF {

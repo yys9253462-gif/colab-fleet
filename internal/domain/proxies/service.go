@@ -35,8 +35,15 @@ type Service struct {
 	probeCommitted map[string]uint64
 
 	// 服务级测活并发信号量，防止多次并发批量测活无界叠加拖垮资源。
-	probeSemOnce sync.Once
-	probeSem     chan struct{}
+	probeSemOnce     sync.Once
+	probeSem         chan struct{}
+	fastProbeSemOnce sync.Once
+	fastProbeSem     chan struct{}
+
+	// 异步大批量自动测活受控并发槽与优雅等待组，防止导入超 24 节点同步阻塞 HTTP 响应。
+	bgAutoTestOnce sync.Once
+	bgAutoTestSem  chan struct{}
+	bgAutoTestWG   sync.WaitGroup
 
 	// 宿主机同出口自环代理识别器（热路径纯内存查表，零阻塞）。
 	selfLoopOnce sync.Once
@@ -54,6 +61,38 @@ func (s *Service) serviceProbeSem() chan struct{} {
 		s.probeSem = make(chan struct{}, limit)
 	})
 	return s.probeSem
+}
+
+// fastProbeLane 返回为小批量定向测活预留的独立快槽，防止两次全池批测打满主池饿死单节点交互测活。
+func (s *Service) fastProbeLane() chan struct{} {
+	s.fastProbeSemOnce.Do(func() {
+		s.fastProbeSem = make(chan struct{}, 4)
+	})
+	return s.fastProbeSem
+}
+
+// bgAutoTestLimiter 限制后台异步自动测活最大并发任务数。
+func (s *Service) bgAutoTestLimiter() chan struct{} {
+	s.bgAutoTestOnce.Do(func() {
+		s.bgAutoTestSem = make(chan struct{}, 2)
+	})
+	return s.bgAutoTestSem
+}
+
+// pruneProbeCommitted 在节点或订阅删除/差量下线后及时清理内存态测活代际表，杜绝长期运行内存慢泄漏。
+func (s *Service) pruneProbeCommitted(nodeIDs ...string) {
+	if s == nil || len(nodeIDs) == 0 {
+		return
+	}
+	s.probeCommitMu.Lock()
+	if s.probeCommitted != nil {
+		for _, id := range nodeIDs {
+			if clean := strings.TrimSpace(id); clean != "" {
+				delete(s.probeCommitted, clean)
+			}
+		}
+	}
+	s.probeCommitMu.Unlock()
 }
 
 // NewService 创建代理订阅与节点领域服务实例。
@@ -242,6 +281,8 @@ func (s *Service) DeleteSubscription(ctx context.Context, subID string, actor st
 		return fmt.Errorf("删除代理订阅源失败: %w", err)
 	}
 	s.closeLiveDialers(subNodeIDs...)
+	s.pruneProbeCommitted(subNodeIDs...)
+	s.pruneDeletedDialerGenerations(subNodeIDs...)
 	s.writeAudit(ctx, actor, "proxies.subscription_deleted", "proxy_subscription:"+cleanID,
 		fmt.Sprintf("已删除代理订阅源「%s」及旗下全部代理节点", name), nil)
 	return nil

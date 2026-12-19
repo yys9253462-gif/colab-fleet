@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/workbench"
@@ -12,18 +13,30 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+// runSafeBackground 为长期后台协程提供统一未捕获异常拦截与堆栈落日志纵深防护，防止单路异常击穿主进程。
+func runSafeBackground(name string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[星穹二代] 后台协程 %s 发生未捕获异常已拦截：%v\n%s", name, r, string(debug.Stack()))
+		}
+	}()
+	fn()
+}
+
 var _ interface {
 	PruneOrphanExecutions(ctx context.Context) (int64, error)
 } = (*workbench.Service)(nil)
 
-// launchWorker 在排水前原子登记任务，避免 Wait 与最后一次 Add 交错。
+// launchWorker 在排水前原子登记任务并挂载统一异常恢复纵深防护，避免 Wait 与最后一次 Add 交错。
 func (a *Application) launchWorker(fn func()) bool {
 	a.workerMu.Lock()
 	defer a.workerMu.Unlock()
 	if a.shuttingDown.Load() {
 		return false
 	}
-	a.workerWG.Go(fn)
+	a.workerWG.Go(func() {
+		runSafeBackground("app-worker", fn)
+	})
 	return true
 }
 
@@ -222,7 +235,9 @@ func (a *Application) startTrainingCoordinator(ctx context.Context) {
 
 	if a.Bus == nil {
 		a.trainingCoordWG.Go(func() {
-			a.Training.Start(coordCtx)
+			runSafeBackground("training-coordinator-standalone", func() {
+				a.Training.Start(coordCtx)
+			})
 		})
 		return
 	}
@@ -241,18 +256,52 @@ func (a *Application) startTrainingCoordinator(ctx context.Context) {
 	}
 
 	a.trainingCoordWG.Go(func() {
-		for {
-			if coordCtx.Err() != nil {
-				return
-			}
-			lease, acquired, err := bus.TryLockLease(coordCtx, a.Bus, trainingCoordinatorLockKey, lockTTL, 0)
-			if err != nil {
-				if coordCtx.Err() != nil || errors.Is(err, bus.ErrBusClosed) {
+		runSafeBackground("training-coordinator", func() {
+			for {
+				if coordCtx.Err() != nil {
 					return
 				}
-				log.Printf("[星穹二代] 训练协调锁申请失败，将在下轮重试：%v", err)
-			}
-			if !acquired || err != nil || lease == nil {
+				lease, acquired, err := bus.TryLockLease(coordCtx, a.Bus, trainingCoordinatorLockKey, lockTTL, 0)
+				if err != nil {
+					if coordCtx.Err() != nil || errors.Is(err, bus.ErrBusClosed) {
+						return
+					}
+					log.Printf("[星穹二代] 训练协调锁申请失败，将在下轮重试：%v", err)
+				}
+				if !acquired || err != nil || lease == nil {
+					timer := time.NewTimer(retry)
+					select {
+					case <-coordCtx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					continue
+				}
+
+				// 成功持有协调租约：实时监听 lease.Lost()，失锁瞬间取消主控上下文，彻底阻断双主脑裂。
+				leadCtx, leadCancel := context.WithCancel(coordCtx)
+				watchDone := make(chan struct{})
+				go func() {
+					defer close(watchDone)
+					runSafeBackground("training-coordinator-lease-watch", func() {
+						select {
+						case <-lease.Lost():
+							leadCancel()
+						case <-leadCtx.Done():
+						}
+					})
+				}()
+
+				a.runTrainingCoordinatorLeadLoop(leadCtx, scanInterval)
+				leadCancel()
+				<-watchDone
+				lease.Release()
+
+				if coordCtx.Err() != nil {
+					return
+				}
+				log.Printf("[星穹二代] 训练协调锁已失锁，已立即取消本副本训练协调主控循环并降级待命")
 				timer := time.NewTimer(retry)
 				select {
 				case <-coordCtx.Done():
@@ -260,38 +309,8 @@ func (a *Application) startTrainingCoordinator(ctx context.Context) {
 					return
 				case <-timer.C:
 				}
-				continue
 			}
-
-			// 成功持有协调租约：实时监听 lease.Lost()，失锁瞬间取消主控上下文，彻底阻断双主脑裂。
-			leadCtx, leadCancel := context.WithCancel(coordCtx)
-			watchDone := make(chan struct{})
-			go func() {
-				defer close(watchDone)
-				select {
-				case <-lease.Lost():
-					leadCancel()
-				case <-leadCtx.Done():
-				}
-			}()
-
-			a.runTrainingCoordinatorLeadLoop(leadCtx, scanInterval)
-			leadCancel()
-			<-watchDone
-			lease.Release()
-
-			if coordCtx.Err() != nil {
-				return
-			}
-			log.Printf("[星穹二代] 训练协调锁已失锁，已立即取消本副本训练协调主控循环并降级待命")
-			timer := time.NewTimer(retry)
-			select {
-			case <-coordCtx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
+		})
 	})
 }
 
@@ -299,7 +318,11 @@ func (a *Application) runTrainingCoordinatorLeadLoop(leadCtx context.Context, sc
 	if leadCtx.Err() != nil {
 		return
 	}
-	a.Training.RecoverStaleJobs(leadCtx)
+	// 正常启动（总线非空）同样在夺锁首轮触发 Training.Start 以清理孤儿暂存文件与原录音并完成首轮滞留恢复；
+	// 随后立即取消短子上下文退出 Start 内部冗余定时协程，由下方受 lease.Lost() 实时守护的循环接管周期扫描。
+	startCtx, startCancel := context.WithCancel(leadCtx)
+	a.Training.Start(startCtx)
+	startCancel()
 	if leadCtx.Err() != nil {
 		return
 	}

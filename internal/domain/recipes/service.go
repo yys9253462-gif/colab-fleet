@@ -33,8 +33,9 @@ type Service struct {
 	onNodeReset       func(nodeID string)
 	nowFunc           func() time.Time
 
-	probeMu    sync.Mutex
-	probeFails map[string]int
+	probeMu           sync.Mutex
+	probeFails        map[string]int
+	watcherLastProbed map[string]time.Time
 
 	nodeEpochMu sync.Mutex
 	nodeEpochs  map[string]uint64
@@ -89,7 +90,7 @@ func (s *Service) LastListDeploymentsSQLCountForTest() int64 {
 	return s.lastListDeploySQLCount.Load()
 }
 
-// NewService 构造配方领域服务实例（若未传入目录清单则自动加载内嵌 54 款模型清单）。
+// NewService 构造配方领域服务实例（若未传入目录清单则自动加载内嵌 71 款模型清单）。
 func NewService(store *db.Store, settings core.Settings, cat *catalog.Catalog, evBus bus.EventBus, executor RemoteExecutor) *Service {
 	if cat == nil {
 		cat = catalog.MustLoad()
@@ -99,16 +100,17 @@ func NewService(store *db.Store, settings core.Settings, cat *catalog.Catalog, e
 		nodeLocks = bus.NewMemoryBus()
 	}
 	svc := &Service{
-		store:        store,
-		settings:     settings,
-		cat:          cat,
-		nodeLocks:    nodeLocks,
-		executor:     executor,
-		probeFails:   make(map[string]int),
-		nodeEpochs:   make(map[string]uint64),
-		hubClient:    newSafeHubHTTPClient(15 * time.Second),
-		hubBaseURL:   "https://huggingface.co",
-		hubMirrorURL: "https://hf-mirror.com",
+		store:             store,
+		settings:          settings,
+		cat:               cat,
+		nodeLocks:         nodeLocks,
+		executor:          executor,
+		probeFails:        make(map[string]int),
+		watcherLastProbed: make(map[string]time.Time),
+		nodeEpochs:        make(map[string]uint64),
+		hubClient:         newSafeHubHTTPClient(15 * time.Second),
+		hubBaseURL:        "https://huggingface.co",
+		hubMirrorURL:      "https://hf-mirror.com",
 	}
 	// 进程重启后不能让旧浏览器的条件请求命中同一个初始编号。
 	svc.catalogRev.Store(uint64(time.Now().UnixNano()))
@@ -246,7 +248,7 @@ func (s *Service) SetHubEndpointsForTest(baseURL, mirrorURL string, client *http
 	}
 }
 
-// EnsureCatalogSynced 将内嵌 54 款内置模型幂等同步至数据库，并在同步后刷新目录缓存版本号。
+// EnsureCatalogSynced 将内嵌 71 款内置模型幂等同步至数据库，并在同步后刷新目录缓存版本号。
 func (s *Service) EnsureCatalogSynced(ctx context.Context) error {
 	if err := s.cat.SyncToDB(ctx, s.store); err != nil {
 		return err
@@ -260,7 +262,7 @@ func (s *Service) Catalog() *catalog.Catalog {
 	return s.cat
 }
 
-// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 54 款内置模型）。
+// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 71 款内置模型）。
 func (s *Service) ListRecipes(ctx context.Context, category string) ([]RecipeOut, error) {
 	var cnt int
 	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE builtin = 1`).Scan(&cnt); err == nil && cnt < catalog.ExpectedBuiltinCount {
@@ -336,12 +338,24 @@ func (s *Service) ImportCustomRecipe(ctx context.Context, req RecipeImportReques
 		return RecipeOut{}, err
 	}
 	req.WorkflowJSON = wf
-	if req.EstimatedVRAMGB < 0 || req.EstimatedVRAMGB > 512 || req.EstimatedDiskGB < 0 || req.EstimatedDiskGB > 2000 || hasDisallowedControl(strings.TrimSpace(req.DefaultGPU), false) {
+	if math.IsNaN(req.EstimatedVRAMGB) || math.IsInf(req.EstimatedVRAMGB, 0) ||
+		math.IsNaN(req.EstimatedDiskGB) || math.IsInf(req.EstimatedDiskGB, 0) ||
+		req.EstimatedVRAMGB < 0 || req.EstimatedVRAMGB > 512 || req.EstimatedDiskGB < 0 || req.EstimatedDiskGB > 2000 ||
+		hasDisallowedControl(strings.TrimSpace(req.DefaultGPU), false) {
 		return RecipeOut{}, fmt.Errorf("%w: 预计显存、磁盘或显卡型号非法", ErrBadRequest)
 	}
 	cat := strings.ToLower(strings.TrimSpace(req.Category))
 	if cat == "" {
 		cat = "custom"
+	}
+	if err := validateRecipeCategory(cat); err != nil {
+		return RecipeOut{}, err
+	}
+	releaseLabel := strings.TrimSpace(req.ReleaseLabel)
+	if releaseLabel == "" {
+		releaseLabel = "自定义导入"
+	} else if len([]rune(releaseLabel)) > 80 || hasDisallowedControl(releaseLabel, false) {
+		return RecipeOut{}, fmt.Errorf("%w: release_label 须为不超过 80 字的单行合法文本", ErrBadRequest)
 	}
 	desc := strings.TrimSpace(req.Description)
 	if desc == "" {
@@ -401,9 +415,9 @@ INSERT INTO recipes (
 	estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
 	params_b, default_quant, release_label, source_url,
 	workflow_json, extracted_params_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, '自定义导入', ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			id, name, cat, desc, defaultGPU, estVRAM, estDisk, modelRepo,
-			strings.TrimSpace(req.LicenseName), req.ParamsB, defaultQuant,
+			strings.TrimSpace(req.LicenseName), req.ParamsB, defaultQuant, releaseLabel,
 			strings.TrimSpace(req.SourceURL), string(wfBytes), string(epBytes), now, now,
 		)
 		return execErr
@@ -436,14 +450,14 @@ func (s *Service) ExportRecipeTemplate(ctx context.Context, recipeID string) (Re
 		Name:            redactSecrets(rec.Name),
 		Category:        rec.Category,
 		Description:     redactSecrets(rec.Description),
-		DefaultGPU:      rec.DefaultGPU,
+		DefaultGPU:      redactSecrets(rec.DefaultGPU),
 		EstimatedVRAMGB: rec.EstimatedVRAMGB,
 		EstimatedDiskGB: rec.EstimatedDiskGB,
 		ModelRepo:       rec.ModelRepo,
-		LicenseName:     rec.LicenseName,
+		LicenseName:     redactSecrets(rec.LicenseName),
 		ParamsB:         rec.ParamsB,
 		DefaultQuant:    rec.DefaultQuant,
-		ReleaseLabel:    rec.ReleaseLabel,
+		ReleaseLabel:    redactSecrets(rec.ReleaseLabel),
 		SourceURL:       redactSecrets(rec.SourceURL),
 		WorkflowJSON:    sanitizedWF,
 		ExtractedParams: sanitizedParams,
@@ -471,9 +485,12 @@ func (s *Service) CloneRecipeWithName(ctx context.Context, recipeID, customName,
 	clonedWF := cloneParamsMap(src.WorkflowJSON)
 	if asrEng, _, managed := resolveManagedASREngine(src); managed {
 		if strings.TrimSpace(toString(clonedWF["pipeline_kind"])) == "" {
-			if asrEng == "sensevoice" {
+			switch asrEng {
+			case "sensevoice":
 				clonedWF["pipeline_kind"] = "sensevoice_asr"
-			} else {
+			case "qwen3_asr":
+				clonedWF["pipeline_kind"] = "qwen3_asr"
+			default:
 				clonedWF["pipeline_kind"] = "whisper_asr"
 			}
 		}
@@ -532,13 +549,14 @@ INSERT INTO recipes (
 	}, nil
 }
 
-// UpdateCustomRecipe 安全局部更新自定义配方（官方内置配方铁血拒绝）。
+// UpdateCustomRecipe 安全局部更新自定义配方（加自定义配方互斥锁、事务读改写并校验影响行数，官方内置配方铁血拒绝）。
 func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req RecipePatchRequest, actor string) (RecipeOut, error) {
-	rec, err := s.GetRecipe(ctx, recipeID)
+	cleanID := strings.TrimSpace(recipeID)
+	preRec, err := s.GetRecipe(ctx, cleanID)
 	if err != nil {
 		return RecipeOut{}, err
 	}
-	if rec.Builtin {
+	if preRec.Builtin {
 		return RecipeOut{}, ErrBuiltinProtected
 	}
 
@@ -549,155 +567,196 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		return RecipeOut{}, fmt.Errorf("%w: service_port 与 default_port 传值冲突", ErrBadRequest)
 	}
 
-	changed := false
-	if req.Name != nil {
-		v := strings.TrimSpace(*req.Name)
-		if !validRecipeName(v) {
-			return RecipeOut{}, fmt.Errorf("%w: 配方名称非法", ErrBadRequest)
+	release, err := s.lockCustomRecipe(ctx, preRec.ID)
+	if err != nil {
+		return RecipeOut{}, err
+	}
+	defer release()
+
+	var updatedName string
+	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
 		}
-		rec.Name = v
-		changed = true
-	}
-	if req.Description != nil {
-		rec.Description = strings.TrimSpace(*req.Description)
-		changed = true
-	}
-	if req.Category != nil {
-		rec.Category = strings.ToLower(strings.TrimSpace(*req.Category))
-		changed = true
-	}
-	gpuPtr := req.DefaultGPU
-	if gpuPtr == nil {
-		gpuPtr = req.RecommendedGPU
-	}
-	if gpuPtr != nil {
-		v := strings.TrimSpace(*gpuPtr)
-		if v == "" || hasDisallowedControl(v, false) {
-			return RecipeOut{}, fmt.Errorf("%w: 显卡型号非法", ErrBadRequest)
+		defer func() { _ = tx.Rollback() }()
+
+		query := `
+SELECT id, name, category, description, builtin, default_gpu,
+       estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
+       params_b, default_quant, release_label, source_url,
+       workflow_json, extracted_params_json, created_at, updated_at
+FROM recipes WHERE id = ?`
+		if s.store.Dialect == db.DialectPostgres {
+			query += " FOR UPDATE"
 		}
-		rec.DefaultGPU = v
-		changed = true
-	}
-	if req.EstimatedVRAMGB != nil {
-		if *req.EstimatedVRAMGB <= 0 || *req.EstimatedVRAMGB > 512 {
-			return RecipeOut{}, fmt.Errorf("%w: 预计显存越界", ErrBadRequest)
-		}
-		rec.EstimatedVRAMGB = *req.EstimatedVRAMGB
-		changed = true
-	}
-	if req.EstimatedDiskGB != nil {
-		if *req.EstimatedDiskGB <= 0 || *req.EstimatedDiskGB > 2000 {
-			return RecipeOut{}, fmt.Errorf("%w: 预计磁盘越界", ErrBadRequest)
-		}
-		rec.EstimatedDiskGB = *req.EstimatedDiskGB
-		changed = true
-	}
-	oldRepo, oldQuant := rec.ModelRepo, rec.DefaultQuant
-	if req.ModelRepo != nil {
-		v := strings.TrimSpace(*req.ModelRepo)
-		if err := validateRecipeModelRepo(v); err != nil {
-			return RecipeOut{}, err
-		}
-		rec.ModelRepo = v
-		changed = true
-	}
-	if req.LicenseName != nil {
-		rec.LicenseName = strings.TrimSpace(*req.LicenseName)
-		changed = true
-	}
-	if req.ParamsB != nil {
-		if err := validateParamsB(*req.ParamsB); err != nil {
-			return RecipeOut{}, err
-		}
-		rec.ParamsB = *req.ParamsB
-		changed = true
-	}
-	if req.DefaultQuant != nil {
-		v := strings.TrimSpace(*req.DefaultQuant)
-		if err := validateRecipeDefaultQuant(v); err != nil {
-			return RecipeOut{}, err
-		}
-		rec.DefaultQuant = v
-		changed = true
-	}
-	if req.ReleaseLabel != nil {
-		rec.ReleaseLabel = strings.TrimSpace(*req.ReleaseLabel)
-		changed = true
-	}
-	if req.SourceURL != nil {
-		u := strings.TrimSpace(*req.SourceURL)
-		if u != "" {
-			if err := validateHTTPURL(u); err != nil {
-				return RecipeOut{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+		rec, scanErr := scanRecipeRow(tx.QueryRowContext(ctx, query, cleanID))
+		if scanErr != nil {
+			if scanErr == sql.ErrNoRows {
+				return ErrNotFound
 			}
+			return scanErr
 		}
-		rec.SourceURL = u
-		changed = true
-	}
-	if req.WorkflowJSON != nil {
-		nextWF, err := validatedWorkflow(req.WorkflowJSON)
-		if err != nil {
-			return RecipeOut{}, err
+		if rec.Builtin {
+			return ErrBuiltinProtected
 		}
-		rec.WorkflowJSON = nextWF
-		rec.ExtractedParams = extractTunableParams(rec.WorkflowJSON)
-		changed = true
-	}
-	if req.StartCommand != nil {
-		cleanCmd := strings.ReplaceAll(strings.ReplaceAll(*req.StartCommand, "\r\n", "\n"), "\r", "\n")
-		if hasDisallowedControl(cleanCmd, true) {
-			return RecipeOut{}, fmt.Errorf("%w: start_command 包含非法控制字符", ErrBadRequest)
+
+		changed := false
+		if req.Name != nil {
+			v := strings.TrimSpace(*req.Name)
+			if !validRecipeName(v) {
+				return fmt.Errorf("%w: 配方名称非法", ErrBadRequest)
+			}
+			rec.Name = v
+			changed = true
+		}
+		if req.Description != nil {
+			rec.Description = strings.TrimSpace(*req.Description)
+			changed = true
+		}
+		if req.Category != nil {
+			cat := strings.ToLower(strings.TrimSpace(*req.Category))
+			if err := validateRecipeCategory(cat); err != nil {
+				return err
+			}
+			rec.Category = cat
+			changed = true
+		}
+		gpuPtr := req.DefaultGPU
+		if gpuPtr == nil {
+			gpuPtr = req.RecommendedGPU
+		}
+		if gpuPtr != nil {
+			v := strings.TrimSpace(*gpuPtr)
+			if v == "" || hasDisallowedControl(v, false) {
+				return fmt.Errorf("%w: 显卡型号非法", ErrBadRequest)
+			}
+			rec.DefaultGPU = v
+			changed = true
+		}
+		if req.EstimatedVRAMGB != nil {
+			if math.IsNaN(*req.EstimatedVRAMGB) || math.IsInf(*req.EstimatedVRAMGB, 0) || *req.EstimatedVRAMGB <= 0 || *req.EstimatedVRAMGB > 512 {
+				return fmt.Errorf("%w: 预计显存越界", ErrBadRequest)
+			}
+			rec.EstimatedVRAMGB = *req.EstimatedVRAMGB
+			changed = true
+		}
+		if req.EstimatedDiskGB != nil {
+			if math.IsNaN(*req.EstimatedDiskGB) || math.IsInf(*req.EstimatedDiskGB, 0) || *req.EstimatedDiskGB <= 0 || *req.EstimatedDiskGB > 2000 {
+				return fmt.Errorf("%w: 预计磁盘越界", ErrBadRequest)
+			}
+			rec.EstimatedDiskGB = *req.EstimatedDiskGB
+			changed = true
+		}
+		oldRepo, oldQuant := rec.ModelRepo, rec.DefaultQuant
+		if req.ModelRepo != nil {
+			v := strings.TrimSpace(*req.ModelRepo)
+			if err := validateRecipeModelRepo(v); err != nil {
+				return err
+			}
+			rec.ModelRepo = v
+			changed = true
+		}
+		if req.LicenseName != nil {
+			rec.LicenseName = strings.TrimSpace(*req.LicenseName)
+			changed = true
+		}
+		if req.ParamsB != nil {
+			if err := validateParamsB(*req.ParamsB); err != nil {
+				return err
+			}
+			rec.ParamsB = *req.ParamsB
+			changed = true
+		}
+		if req.DefaultQuant != nil {
+			v := strings.TrimSpace(*req.DefaultQuant)
+			if err := validateRecipeDefaultQuant(v); err != nil {
+				return err
+			}
+			rec.DefaultQuant = v
+			changed = true
+		}
+		if req.ReleaseLabel != nil {
+			v := strings.TrimSpace(*req.ReleaseLabel)
+			if len([]rune(v)) > 80 || hasDisallowedControl(v, false) {
+				return fmt.Errorf("%w: release_label 非法", ErrBadRequest)
+			}
+			rec.ReleaseLabel = v
+			changed = true
+		}
+		if req.SourceURL != nil {
+			u := strings.TrimSpace(*req.SourceURL)
+			if u != "" {
+				if err := validateHTTPURL(u); err != nil {
+					return fmt.Errorf("%w: %v", ErrBadRequest, err)
+				}
+			}
+			rec.SourceURL = u
+			changed = true
+		}
+		if req.WorkflowJSON != nil {
+			nextWF, err := validatedWorkflow(req.WorkflowJSON)
+			if err != nil {
+				return err
+			}
+			rec.WorkflowJSON = nextWF
+			rec.ExtractedParams = extractTunableParams(rec.WorkflowJSON)
+			changed = true
 		}
 		if rec.WorkflowJSON == nil {
 			rec.WorkflowJSON = map[string]any{}
 		}
-		rec.WorkflowJSON["start_command"] = cleanCmd
-		rec.WorkflowJSON["use_custom_start_command"] = strings.TrimSpace(cleanCmd) != ""
-		if err := validateAudioStartCommand(rec.WorkflowJSON); err != nil {
-			return RecipeOut{}, err
-		}
-		changed = true
-	}
-	if req.WorkflowJSON == nil {
-		// 须在写入 start_command 之后再同步仓库与量化，确保自定义启动命令中的 {quant_tag}/{quantization} 键判定准确。
-		syncRecipeRepoAndQuant(&rec, oldRepo, oldQuant)
-	}
-	portPtr := req.ServicePort
-	if portPtr == nil {
-		portPtr = req.DefaultPort
-	}
-	if portPtr != nil {
-		if *portPtr < 1 || *portPtr > 65535 {
-			return RecipeOut{}, fmt.Errorf("%w: 服务端口越界", ErrBadRequest)
-		}
-		rec.WorkflowJSON["service_port"] = *portPtr
-		rec.WorkflowJSON["port"] = *portPtr
-		// 只改端口的默认值，保留其他参数的枚举、顺序和标签。
-		foundPort := false
-		for _, p := range rec.ExtractedParams {
-			if p["key"] == "port" {
-				p["default"] = *portPtr
-				p["type"] = "number"
-				foundPort = true
+		if req.StartCommand != nil {
+			cleanCmd := strings.ReplaceAll(strings.ReplaceAll(*req.StartCommand, "\r\n", "\n"), "\r", "\n")
+			if hasDisallowedControl(cleanCmd, true) {
+				return fmt.Errorf("%w: start_command 包含非法控制字符", ErrBadRequest)
 			}
+			rec.WorkflowJSON["start_command"] = cleanCmd
+			rec.WorkflowJSON["use_custom_start_command"] = strings.TrimSpace(cleanCmd) != ""
+			if err := validateAudioStartCommand(rec.WorkflowJSON); err != nil {
+				return err
+			}
+			changed = true
 		}
-		if !foundPort {
-			rec.ExtractedParams = append(rec.ExtractedParams, extractTunableParams(map[string]any{"port": *portPtr})...)
+		if req.WorkflowJSON == nil {
+			// 须在写入 start_command 之后再同步仓库与量化，确保自定义启动命令中的 {quant_tag}/{quantization} 键判定准确。
+			syncRecipeRepoAndQuant(&rec, oldRepo, oldQuant)
 		}
-		changed = true
-	}
-	if !changed {
-		return RecipeOut{}, fmt.Errorf("%w: 请至少提供一项待更新字段", ErrBadRequest)
-	}
+		portPtr := req.ServicePort
+		if portPtr == nil {
+			portPtr = req.DefaultPort
+		}
+		if portPtr != nil {
+			if *portPtr < 1 || *portPtr > 65535 {
+				return fmt.Errorf("%w: 服务端口越界", ErrBadRequest)
+			}
+			rec.WorkflowJSON["service_port"] = *portPtr
+			rec.WorkflowJSON["port"] = *portPtr
+			// 只改端口的默认值，保留其他参数的枚举、顺序和标签。
+			foundPort := false
+			for _, p := range rec.ExtractedParams {
+				if p["key"] == "port" {
+					p["default"] = *portPtr
+					p["type"] = "number"
+					foundPort = true
+				}
+			}
+			if !foundPort {
+				rec.ExtractedParams = append(rec.ExtractedParams, extractTunableParams(map[string]any{"port": *portPtr})...)
+			}
+			changed = true
+		}
+		if !changed {
+			return fmt.Errorf("%w: 请至少提供一项待更新字段", ErrBadRequest)
+		}
 
-	wfBytes, marshalErr := json.Marshal(rec.WorkflowJSON)
-	if marshalErr != nil || len(wfBytes) > 256*1024 {
-		return RecipeOut{}, fmt.Errorf("%w: workflow_json 必须是合法且不超过 256 KiB 的 JSON 对象", ErrBadRequest)
-	}
-	epBytes, _ := json.Marshal(rec.ExtractedParams)
-	now := core.UTCNowISO()
-	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(ctx, `
+		wfBytes, marshalErr := json.Marshal(rec.WorkflowJSON)
+		if marshalErr != nil || len(wfBytes) > 256*1024 {
+			return fmt.Errorf("%w: workflow_json 必须是合法且不超过 256 KiB 的 JSON 对象", ErrBadRequest)
+		}
+		epBytes, _ := json.Marshal(rec.ExtractedParams)
+		now := core.UTCNowISO()
+		res, execErr := tx.ExecContext(ctx, `
 UPDATE recipes SET
 	name = ?, category = ?, description = ?, default_gpu = ?,
 	estimated_vram_gb = ?, estimated_disk_gb = ?, model_repo = ?,
@@ -709,14 +768,23 @@ WHERE id = ? AND builtin = 0`,
 			rec.LicenseName, rec.ParamsB, rec.DefaultQuant, rec.ReleaseLabel,
 			rec.SourceURL, string(wfBytes), string(epBytes), now, rec.ID,
 		)
-		return execErr
+		if execErr != nil {
+			return execErr
+		}
+		if affected, aErr := res.RowsAffected(); aErr != nil {
+			return aErr
+		} else if affected != 1 {
+			return ErrNotFound
+		}
+		updatedName = rec.Name
+		return tx.Commit()
 	})
 	if err != nil {
-		return RecipeOut{}, fmt.Errorf("更新自定义配方失败: %w", err)
+		return RecipeOut{}, err
 	}
 	s.notifyCatalogChanged()
-	s.writeAudit(ctx, actor, "recipe.update", rec.ID, "ok", "更新自定义配方: "+rec.Name)
-	return s.GetRecipe(ctx, rec.ID)
+	s.writeAudit(ctx, actor, "recipe.update", preRec.ID, "ok", "更新自定义配方: "+updatedName)
+	return s.GetRecipe(ctx, preRec.ID)
 }
 
 // DeleteCustomRecipe 安全删除自定义配方（内置配方拒 400、存在活跃部署拒 409）。
@@ -769,6 +837,20 @@ func validateParamsB(value float64) error {
 	return nil
 }
 
+func validateRecipeCategory(cat string) error {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case string(catalog.CategoryLLM),
+		string(catalog.CategoryUncensored),
+		string(catalog.CategoryImage),
+		string(catalog.CategoryVideo),
+		string(catalog.CategoryAudio),
+		string(catalog.CategoryCustom):
+		return nil
+	default:
+		return fmt.Errorf("%w: 非法配方分类 %q（允许 llm/uncensored/image/video/audio/custom）", ErrBadRequest, strings.TrimSpace(cat))
+	}
+}
+
 func validatedWorkflow(wf map[string]any) (map[string]any, error) {
 	if len(wf) == 0 {
 		return nil, fmt.Errorf("%w: workflow_json 不能为空对象", ErrBadRequest)
@@ -816,14 +898,41 @@ func validateRecipeDefaultQuant(v string) error {
 }
 
 func validatePorts(nextWF map[string]any) error {
+	var parsedPort, parsedSvcPort int
+	var hasPort, hasSvcPort bool
 	for _, pk := range []string{"port", "service_port"} {
 		if rawP, exists := nextWF[pk]; exists && rawP != nil {
-			if f, ok := toFloat(rawP); !ok || f < 1 || f > 65535 || f != float64(int(f)) {
+			f, ok := toFloat(rawP)
+			if !ok || f < 1 || f > 65535 || f != float64(int(f)) {
 				return fmt.Errorf("%w: %s 必须是 1~65535 的合法端口整数", ErrBadRequest, pk)
+			}
+			if pk == "port" {
+				parsedPort, hasPort = int(f), true
+			} else {
+				parsedSvcPort, hasSvcPort = int(f), true
 			}
 		}
 	}
+	if hasPort && hasSvcPort && parsedPort != parsedSvcPort {
+		return fmt.Errorf("%w: port(%d) 与 service_port(%d) 不能同时指定不同端口", ErrBadRequest, parsedPort, parsedSvcPort)
+	}
 	return nil
+}
+
+// syncExplicitServicePort 在用户仅显式传入 service_port（未传 port）时，将其同步覆盖至 merged["port"]，
+// 防止配方默认 port 抢占覆盖用户请求的 service_port。
+func syncExplicitServicePort(reqParams, merged map[string]any) {
+	if reqParams == nil || merged == nil {
+		return
+	}
+	if rawPort, hasPort := reqParams["port"]; hasPort && rawPort != nil {
+		return
+	}
+	if rawSvc, hasSvc := reqParams["service_port"]; hasSvc && rawSvc != nil {
+		if n := toInt(rawSvc); n >= 1 && n <= 65535 {
+			merged["port"] = n
+		}
+	}
 }
 
 // 引擎量化参数与表列精度标签词汇不同（如 int4 对应 bitsandbytes），按可选项映射，无法映射时保留原值。

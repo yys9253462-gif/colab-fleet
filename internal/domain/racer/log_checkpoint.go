@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -42,16 +44,30 @@ func (s *Service) flushRunningLog(parent context.Context, id string) {
 		return
 	}
 	rawTail, _ := json.Marshal(taskLogTail(entries, listHistoryTaskMaxLogs))
+	hasTimeoutMarker := slices.ContainsFunc(entries, func(e RacerLogEntry) bool {
+		return e.Type == "release_unconfirmed" && strings.Contains(e.Message, "服务停机排水超时")
+	})
+	query := `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND mode=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND ` + UnsettledTaskSQL
+	if !hasTimeoutMarker {
+		query += ` AND logs_json NOT LIKE '%服务停机排水超时%'`
+	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
+	var affected int64
 	err = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND mode=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+UnsettledTaskSQL, string(raw), string(rawTail), id, run.mode, s.eventSource)
-		return err
+		res, execErr := s.store.SQL.ExecContext(ctx, query, string(raw), string(rawTail), id, run.mode, s.eventSource)
+		if execErr != nil {
+			return execErr
+		}
+		affected, execErr = res.RowsAffected()
+		return execErr
 	})
 	if err != nil {
 		log.Printf("[星穹二代] 抢卡任务 %s 的运行日志写入失败，下次会重试", id)
 		return
 	}
-	run.savedSeq = entries[len(entries)-1].Seq
-	run.savedAt = now
+	if affected == 1 {
+		run.savedSeq = entries[len(entries)-1].Seq
+		run.savedAt = now
+	}
 }

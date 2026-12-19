@@ -143,19 +143,28 @@ type noticeReader interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
+// escapeSQLLike 对 SQL LIKE 字面量中的反斜杠、百分号与下划线执行转义，配合 ESCAPE '\' 防止通配符误命中。
+func escapeSQLLike(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}
+
 // 原告警始终保留。按唯一告警编号关联确认记录，后来出现的同端点新告警不受影响。
 func pendingWinnerNotices(ctx context.Context, reader noticeReader, mode, account string, now time.Time) ([]winnerNotice, error) {
 	const base = `SELECT a.id,a.metadata_json,a.created_at FROM audit_logs a
  WHERE a.action='racer.winner_unlocated' AND a.created_at>=?
  AND NOT EXISTS(SELECT 1 FROM audit_logs r WHERE r.id='wack-' || a.id)
- AND a.metadata_json LIKE ?`
+ AND a.metadata_json LIKE ? ESCAPE '\'`
 	q := base
-	args := []any{now.UTC().Add(-7 * 24 * time.Hour).Format(time.RFC3339Nano), `%"mode":"` + mode + `"%`}
+	windowStart := now.UTC().Add(-7 * 24 * time.Hour)
+	// 用提前 1 天的 10 位日期作 SQL 预筛下界，兼容整秒/纳秒/空格/时区文本并在 Go 层精确过滤 7 天窗口。
+	dateFloor := windowStart.Add(-24 * time.Hour).Format("2006-01-02")
+	args := []any{dateFloor, `%"mode":"` + escapeSQLLike(mode) + `"%`}
 	if account != "" {
-		q += ` AND a.metadata_json LIKE ?`
-		args = append(args, `%"account_id":"`+account+`"%`)
+		q += ` AND a.metadata_json LIKE ? ESCAPE '\'`
+		args = append(args, `%"account_id":"`+escapeSQLLike(account)+`"%`)
 	}
-	rows, err := reader.QueryContext(ctx, q+" ORDER BY a.created_at DESC,a.id DESC LIMIT 100", args...)
+	rows, err := reader.QueryContext(ctx, q+" ORDER BY a.created_at DESC,a.id DESC LIMIT 500", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +175,9 @@ func pendingWinnerNotices(ctx context.Context, reader noticeReader, mode, accoun
 		var raw, id, at string
 		if err := rows.Scan(&id, &raw, &at); err != nil {
 			return nil, err
+		}
+		if parsedAt, ok := core.ParseUTCTimestamp(at); ok && parsedAt.Before(windowStart) {
+			continue
 		}
 		if json.Unmarshal([]byte(raw), &n) != nil || n.Mode != mode || n.AccountID == "" || account != "" && n.AccountID != account || !n.normalizeLabelDisplay() {
 			continue
@@ -181,9 +193,13 @@ func (s *Service) unlocatedWinners(ctx context.Context, nodes []NodeOut) ([]Unlo
 	if err != nil {
 		return nil, err
 	}
-	out := make([]UnlocatedWinner, 0, len(notices))
+	const maxUnlocatedWinners = 100
+	out := make([]UnlocatedWinner, 0, min(len(notices), maxUnlocatedWinners))
 	seen := map[[2]string]bool{}
 	for _, n := range notices {
+		if len(out) >= maxUnlocatedWinners {
+			break
+		}
 		wantAccount := strings.TrimSpace(n.AccountID)
 		wantEndpoint := strings.TrimSpace(n.Endpoint)
 		// 占位标签或空端点线索各自代表独立的未定位计费风险，必须按 NoticeID 独立展示，
@@ -262,22 +278,44 @@ func (s *Service) acknowledgeWinner(ctx context.Context, id string) error {
 	})
 }
 
-// loadEmailChangeBoundary 查询账号最近一次成功的登记邮箱换绑审计时刻；
-// 若历史时间文本异常无法解析，保守回退至 fallback，阻止旧无归属告警被误关。
+// loadEmailChangeBoundary 查询账号最近一次成功的登记邮箱换绑审计时刻：
+// 不依赖 created_at 原文纯字典序（防止同自然秒内整秒 'Z' 与纳秒 '.' 混排倒序取早），
+// 逐条按 UTC 精确时间比较取最大值；若任一换绑记录时间文本异常无法解析，保守回退至 fallback。
 func loadEmailChangeBoundary(ctx context.Context, reader noticeReader, account string, fallback time.Time) (time.Time, error) {
-	var raw string
-	err := reader.QueryRowContext(ctx, `SELECT created_at FROM audit_logs WHERE action='account.registered_email_changed' AND resource=? AND status='ok' ORDER BY created_at DESC LIMIT 1`, account).Scan(&raw)
-	if err == sql.ErrNoRows {
-		return time.Time{}, nil
-	}
+	rows, err := reader.QueryContext(ctx, `SELECT created_at FROM audit_logs WHERE action='account.registered_email_changed' AND resource=? AND status='ok'`, account)
 	if err != nil {
 		return time.Time{}, err
 	}
-	changed, parseErr := time.Parse(time.RFC3339Nano, raw)
-	if parseErr != nil {
-		return fallback, nil
+	defer rows.Close()
+	var latest time.Time
+	hasAny := false
+	for rows.Next() {
+		var raw string
+		if scanErr := rows.Scan(&raw); scanErr != nil {
+			return time.Time{}, scanErr
+		}
+		hasAny = true
+		parsed, ok := core.ParseUTCTimestamp(raw)
+		if !ok {
+			if t, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw)); pErr == nil {
+				parsed = t.UTC()
+				ok = true
+			}
+		}
+		if !ok {
+			return fallback, nil
+		}
+		if latest.IsZero() || parsed.After(latest) {
+			latest = parsed
+		}
 	}
-	return changed, nil
+	if err := rows.Err(); err != nil {
+		return time.Time{}, err
+	}
+	if !hasAny {
+		return time.Time{}, nil
+	}
+	return latest, nil
 }
 
 // noticeHasSubsecondPrecision 判断审计日志中的 created_at 原始文本是否显式携带亚秒精度。

@@ -37,11 +37,13 @@ type colabRuntimeBridge struct {
 	cliVerifyWG        sync.WaitGroup
 	cliVerifyInflight  map[string]*cliVerifyFlight
 	cliVerifyCache     map[string]cliVerifyCacheEntry
-	asyncQuotaInflight map[string]context.CancelFunc
+	asyncQuotaInflight map[string]*asyncQuotaFlight
 
-	publicRuntimeMu  sync.Mutex
-	publicRuntimeIDs map[string]string
-	quotaBootstrapFn func(ctx context.Context, profile *colab.CLIProfile, preferredProjectID string) (*colab.QuotaProjectBootstrapResult, error)
+	publicRuntimeMu    sync.Mutex
+	publicRuntimeIDs   map[string]string
+	publicRuntimeOrder map[string][]string
+	quotaBootstrapFn   func(ctx context.Context, profile *colab.CLIProfile, preferredProjectID string) (*colab.QuotaProjectBootstrapResult, error)
+	asyncQuotaRunFn    func(ctx context.Context, accountID string)
 
 	routeCache  routeCache
 	driveMounts driveMounts
@@ -50,18 +52,26 @@ type colabRuntimeBridge struct {
 const cliVerifyCacheTTL = 60 * time.Second
 
 type cliVerifyCacheEntry struct {
-	profile   *colab.CLIProfile
-	dir       string
-	email     string
-	proxyURL  string
-	expiresAt time.Time
+	profile      *colab.CLIProfile
+	dir          string
+	email        string
+	proxyURL     string
+	quotaProject string
+	expiresAt    time.Time
 }
 
 type cliVerifyFlight struct {
-	cancel  context.CancelFunc
-	done    chan struct{}
-	profile *colab.CLIProfile
-	err     error
+	cancel       context.CancelFunc
+	done         chan struct{}
+	profile      *colab.CLIProfile
+	dir          string
+	email        string
+	quotaProject string
+	err          error
+}
+
+type asyncQuotaFlight struct {
+	cancel context.CancelFunc
 }
 
 func newColabRuntimeBridge(store *db.Store, vault *core.Vault, accSvc *accounts.Service, tunnels *colab.TunnelManager) *colabRuntimeBridge {
@@ -72,8 +82,9 @@ func newColabRuntimeBridge(store *db.Store, vault *core.Vault, accSvc *accounts.
 		tunnels:            tunnels,
 		cliVerifyInflight:  make(map[string]*cliVerifyFlight),
 		cliVerifyCache:     make(map[string]cliVerifyCacheEntry),
-		asyncQuotaInflight: make(map[string]context.CancelFunc),
+		asyncQuotaInflight: make(map[string]*asyncQuotaFlight),
 		publicRuntimeIDs:   make(map[string]string),
+		publicRuntimeOrder: make(map[string][]string),
 	}
 }
 

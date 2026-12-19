@@ -71,8 +71,8 @@ func newProxyCircuitBreaker() *proxyCircuitBreaker {
 	}
 }
 
-// trip 记录代理节点故障、按指数退避设置冷却时间（30s → 60s → 120s → 180s），返回本次冷却时长及是否为新触发的熔断。
-// 1. 同轮、同代共享拨号器或在冷却窗口内的连带报错直接去重，避免多账号共享节点时单次故障瞬间叠加至 180 秒；
+// trip 记录代理节点故障、按指数退避设置时间与轮次双门槛冷却（90s → 180s → 300s → 600s），返回本次冷却时长及是否为新触发的熔断。
+// 1. 同轮、同代共享拨号器或在冷却窗口内的连带报错直接去重，避免多账号共享节点时单次故障瞬间叠加至最高冷却；
 // 2. slotCursors 仅允许当前或更新轮次且当前游标正指向该故障节点时前移，禁止晚到旧错倒退游标。
 func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round int, dialerGen uint64, now time.Time) (time.Duration, bool) {
 	if b == nil || strings.TrimSpace(nodeID) == "" {

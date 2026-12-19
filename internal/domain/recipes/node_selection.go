@@ -191,8 +191,9 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 		if displayVRAM <= 0 {
 			displayVRAM = EstimateDynamicVRAMGB(rec, params)
 		}
+		displayDisk := estimateRequiredDiskGB(rec, params)
 		return nodeSelectionPlan{}, fmt.Errorf("%w: 当前在线显卡显存或磁盘均不足以安全运行「%s」（动态预计显存 %.2f GB、磁盘 %.1f GB）",
-			ErrVRAMBlocked, rec.Name, displayVRAM, rec.EstimatedDiskGB)
+			ErrVRAMBlocked, rec.Name, displayVRAM, displayDisk)
 	}
 
 	// 铁律排序：空闲卡绝对优先（active_dep_count ASC）→ 最小够用显存（VRAMTotalGB ASC）→ 最新上线卡（CreatedAt DESC）
@@ -249,6 +250,9 @@ func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string
 			return fmt.Errorf("%w: NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", ErrBadRequest, runtimes.Qwen4NativeKVModel)
 		}
 	}
+	if isDrama3SM80Only(rec, params) && strings.Contains(strings.ToUpper(node.GPUType), "T4") {
+		return fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为 T4（Turing sm_75），硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请改用 A100-80GB 或 G4-Blackwell-96GB 显卡", ErrBadRequest)
+	}
 	if forceOverride {
 		return nil
 	}
@@ -271,9 +275,10 @@ func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string
 	if diskCap <= 0 {
 		diskCap = DiskLimitGB
 	}
-	if rec.EstimatedDiskGB > diskCap {
+	needDisk := estimateRequiredDiskGB(rec, params)
+	if needDisk > diskCap {
 		return fmt.Errorf("%w: 模型预计磁盘 %.1f GB 超过节点 %s 容量上限 %.1f GB",
-			ErrVRAMBlocked, rec.EstimatedDiskGB, node.Name, diskCap)
+			ErrVRAMBlocked, needDisk, node.Name, diskCap)
 	}
 	return nil
 }

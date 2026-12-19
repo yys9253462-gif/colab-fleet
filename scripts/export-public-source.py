@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
@@ -12,9 +13,11 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# 公开源码根目录白名单；当前公开仓库未提供根目录 .env.example（仅在 .gitignore 保留排除规则），
-# 故暂不纳入，以免破坏无该文件提交与 scripts/verify-release.py 的一致性核对。
-# 若日后正式引入公开环境模板，须确认不含敏感默认值后再显式加入此处。
+GIT_TIMEOUT = 60
+# 公开源码根目录白名单；私有开发仓当前包含 4 个不在公开白名单的跟踪文件
+# （.env.example、AGENTS.md、docs/CODEX_PROGRESS.md、docs/DEVELOPER_HANDOFF.md），
+# 须先通过本脚本 export() 导出至公开仓提交，再在公开仓上执行 archive_release()，
+# 绝不放宽白名单将私有交接记录带入公开源码归档。
 ROOT_FILES = {
     ".dockerignore", ".gitattributes", ".gitignore", "LICENSE", "Makefile", "README.md",
     "go.mod", "go.sum", "i", "install.sh", "THIRD-PARTY-NOTICES.md",
@@ -32,6 +35,89 @@ SPECIAL_FILES = {
     "internal/domain/gateway/samples/simulation.png",
     "internal/domain/gateway/samples/simulation.wav",
 }
+SENSITIVE_FILENAME_PATTERNS = (
+    re.compile(r"\.env(?:\.|$)", re.I),
+    re.compile(r"(?:^|\.)bak(?:\.|$)", re.I),
+    re.compile(r"(?:^|[._-])(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._-]|$)", re.I),
+    re.compile(r"(?:^|[._-])service[-_]?account", re.I),
+    re.compile(r"\.(?:pem|key|p12|pfx|jks|keystore)$", re.I),
+)
+SENSITIVE_DOC_CONFIG_EXTS = {".md", ".txt", ".json", ".yaml", ".yml"}
+SENSITIVE_DOC_CONFIG_WORDS = re.compile(
+    r"(?:^|[._-])(?:env|secret|secrets|credential|credentials|private|passwd|password|apikey|api[-_]?key)(?:[._-]|$)",
+    re.I,
+)
+_PRIVKEY_BEGIN = b"-----BEGIN " + b"(?:RSA |EC |DSA |OPENSSH |PGP )?" + b"PRIVATE KEY-----"
+_PRIVKEY_RE = re.compile(_PRIVKEY_BEGIN)
+_CONTENT_SECRET_PATTERNS = (
+    ("Google接口密钥", re.compile(rb"AIza[0-9A-Za-z_-]{35}")),
+    ("GitHub令牌", re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("GitHub细粒度令牌", re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("AWS访问密钥", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
+    ("HuggingFace令牌", re.compile(rb"\bhf_[A-Za-z0-9]{20,}\b")),
+    ("接口密钥", re.compile(rb"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{24,}\b")),
+)
+_PLACEHOLDER_HINTS = re.compile(
+    rb"(?:fake|dummy|example|sample|placeholder|invalid|test[-_]?only|test\d|0000|xxxx|abcdef)",
+    re.I,
+)
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+
+
+def git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
+    return env
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+        return True
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return bool(getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _is_test_path(name: str) -> bool:
+    low = name.lower()
+    base = PurePosixPath(low).name
+    return (
+        "/tests/" in f"/{low}"
+        or base.endswith(("_test.go", ".test.js", ".test.ts"))
+        or base.startswith("test-")
+    )
+
+
+def scan_sensitive_content(name: str, data: bytes) -> None:
+    """扫描公开源码文本内容，拦截真实私钥块与真实凭据，放行明确假值占位符。"""
+    if b"\x00" in data[:4096]:
+        return
+    is_test = _is_test_path(name)
+    for m in _PRIVKEY_RE.finditer(data):
+        window = data[m.end():m.end() + 256]
+        if is_test and (
+            _PLACEHOLDER_HINTS.search(window)
+            or b"ENCRYPTED" in window[:64]
+            or not re.search(rb"[A-Za-z0-9+/=]{64,}", window)
+        ):
+            continue
+        raise ValueError(f"公开源码内容命中敏感私钥块：{name}")
+    for label, pattern in _CONTENT_SECRET_PATTERNS:
+        for m in pattern.finditer(data):
+            token = m.group(0)
+            if _PLACEHOLDER_HINTS.search(token):
+                continue
+            # 放行全同字符或纯顺序占位符（如 hf_xxxxxxxx... / hf_abcdef...）
+            tail = token.split(b"_", 1)[-1].split(b"-", 1)[-1]
+            if len(set(tail.lower())) <= 3:
+                continue
+            raise ValueError(f"公开源码内容命中敏感凭据（{label}）：{name}")
 
 
 def is_public(name):
@@ -44,19 +130,29 @@ def is_public(name):
         return False
     if any(part.startswith(".") or part in {"node_modules", "dist", "__pycache__"} for part in path.parts):
         raise ValueError(f"请先审查源码目录中的隐藏文件或生成文件：{name}")
-    if path.suffix.lower() not in SOURCE_EXTENSIONS:
+    base = path.name
+    for pat in SENSITIVE_FILENAME_PATTERNS:
+        if pat.search(base):
+            raise ValueError(f"命中敏感文件名黑名单，禁止进入公开源码：{name}")
+    ext = path.suffix.lower()
+    if ext in SENSITIVE_DOC_CONFIG_EXTS and SENSITIVE_DOC_CONFIG_WORDS.search(path.stem):
+        raise ValueError(f"命中敏感配置/文档文件名黑名单，禁止进入公开源码：{name}")
+    if ext not in SOURCE_EXTENSIONS:
         raise ValueError(f"请先审查新增文件类型：{name}")
     return True
 
 
 def resolve_commit(ref):
     return subprocess.check_output(
-        ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], cwd=ROOT, text=True,
+        ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
+        cwd=ROOT, env=git_env(), text=True, timeout=GIT_TIMEOUT,
     ).strip()
 
 
 def public_entries(commit, *, require_all=False):
-    listing = subprocess.check_output(["git", "ls-tree", "-rz", commit], cwd=ROOT)
+    listing = subprocess.check_output(
+        ["git", "ls-tree", "-rz", commit], cwd=ROOT, env=git_env(), timeout=GIT_TIMEOUT,
+    )
     entries = []
     for record in listing.split(b"\0"):
         if not record:
@@ -78,7 +174,7 @@ def export(ref, destination):
     entries = public_entries(commit)
 
     destination.mkdir(parents=True, exist_ok=False)
-    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT,
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT, env=git_env(),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blobs:
         for name, mode, sha in entries:
             blobs.stdin.write(sha + b"\n")
@@ -89,12 +185,13 @@ def export(ref, destination):
             content = blobs.stdout.read(int(size))
             if len(content) != int(size) or blobs.stdout.read(1) != b"\n":
                 raise ValueError(f"文件不完整：{name}")
+            scan_sensitive_content(name, content)
             target = destination / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
             os.chmod(target, 0o755 if mode == b"100755" else 0o644)
         blobs.stdin.close()
-        if blobs.wait():
+        if blobs.wait(timeout=GIT_TIMEOUT):
             raise RuntimeError("读取提交失败")
     print(f"已从 {commit[:12]} 导出 {len(entries)} 个文件到 {destination}")
 
@@ -139,7 +236,34 @@ def verify_no_git_tree(root, source, prefix, tag, *, excluded_dirs=(), excluded_
             skip_files.add(p.relative_to(root_resolved).as_posix())
 
     expected_files = set()
+    seen_entries = set()
     for entry in source.infolist():
+        raw_name = entry.filename.removesuffix("/")
+        mode = stat.S_IFMT(entry.external_attr >> 16)
+        if entry.flag_bits & 1:
+            raise ValueError(f"官方标签归档包含加密条目：{entry.filename}")
+        if (
+            entry.orig_filename != entry.filename
+            or not raw_name
+            or ":" in raw_name
+            or "\\" in raw_name
+            or raw_name.startswith("/")
+            or any(
+                part in {"", ".", ".."}
+                or part.endswith((".", " "))
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part)
+                or part.split(".", 1)[0].rstrip(" ").lower() in _WINDOWS_RESERVED_NAMES
+                for part in raw_name.split("/")
+            )
+        ):
+            raise ValueError(f"官方标签归档包含不安全路径：{entry.filename}")
+        expected_mode = stat.S_IFDIR if entry.is_dir() else stat.S_IFREG
+        if mode not in (0, expected_mode):
+            raise ValueError(f"官方标签归档包含链接或不支持的条目类型：{entry.filename}")
+        folded = raw_name.casefold()
+        if folded in seen_entries:
+            raise ValueError(f"官方标签归档包含重复或大小写碰撞路径：{entry.filename}")
+        seen_entries.add(folded)
         if entry.is_dir():
             continue
         rel = entry.filename.removeprefix(prefix)
@@ -147,7 +271,14 @@ def verify_no_git_tree(root, source, prefix, tag, *, excluded_dirs=(), excluded_
             raise ValueError("官方标签归档内包含意外路径")
         expected_files.add(rel)
         local = root_resolved / rel
-        if local.is_symlink() or not local.is_file() or local.resolve() != local or local.read_bytes() != source.read(entry):
+        archive_bytes = source.read(entry)
+        scan_sensitive_content(rel, archive_bytes)
+        if (
+            _is_reparse_or_link(local)
+            or not local.is_file()
+            or not local.resolve().is_relative_to(root_resolved)
+            or local.read_bytes() != archive_bytes
+        ):
             raise ValueError(f"当前源码与官方 {tag} 不一致：{rel}")
 
     for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
@@ -158,11 +289,11 @@ def verify_no_git_tree(root, source, prefix, tag, *, excluded_dirs=(), excluded_
             rel = dirname if not rel_prefix else f"{rel_prefix}/{dirname}"
             full = Path(dirpath) / dirname
             if rel in skip_dirs:
-                if full.is_symlink():
-                    raise ValueError(f"本地源码目录包含符号链接：{rel}")
+                if _is_reparse_or_link(full):
+                    raise ValueError(f"本地源码目录包含符号链接或联接点：{rel}")
                 continue
-            if full.is_symlink():
-                raise ValueError(f"本地源码目录包含符号链接：{rel}")
+            if _is_reparse_or_link(full):
+                raise ValueError(f"本地源码目录包含符号链接或联接点：{rel}")
             kept_dirs.append(dirname)
         dirnames[:] = kept_dirs
         for filename in sorted(filenames):
@@ -170,7 +301,7 @@ def verify_no_git_tree(root, source, prefix, tag, *, excluded_dirs=(), excluded_
             if rel in skip_files:
                 continue
             full = Path(dirpath) / filename
-            if full.is_symlink() or not full.is_file():
+            if _is_reparse_or_link(full) or not full.is_file():
                 raise ValueError(f"本地源码目录包含链接或特殊文件：{rel}")
             if rel not in expected_files:
                 raise ValueError(f"本地目录存在官方 {tag} 归档之外的多余文件：{rel}")
@@ -188,24 +319,32 @@ def archive_release(ref, version, destination):
             # 匹配官方远端，只查询配置项名称，避免输出地址中的认证信息。
             origin = r"^(https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)yys9253462-gif/colab-fleet([.]git)?/?$"
             if subprocess.run(["git", "config", "--local", "--name-only", "--get-regexp", r"^remote\..*\.url$", origin],
-                              cwd=ROOT, stdout=subprocess.DEVNULL).returncode:
+                              cwd=ROOT, env=git_env(), stdout=subprocess.DEVNULL, timeout=GIT_TIMEOUT).returncode:
                 raise ValueError("请从有官方 colab-fleet 远端的公开工作树构建项目源码包")
             commit = resolve_commit(ref)
             if resolve_commit("HEAD") != commit:
                 raise ValueError("公开工作树构建期间提交发生变动")
             status_out = subprocess.check_output(
                 ["git", "status", "--porcelain", "--untracked-files=normal"],
-                cwd=ROOT,
+                cwd=ROOT, env=git_env(), timeout=GIT_TIMEOUT,
             )
             if status_out.strip():
                 raise ValueError("公开工作树存在未提交改动、行尾变化或未跟踪文件，请在干净工作树构建")
             tag_ref = f"refs/tags/{tag}"
-            if subprocess.run(["git", "show-ref", "--verify", "--quiet", tag_ref], cwd=ROOT).returncode == 0:
+            if subprocess.run(["git", "show-ref", "--verify", "--quiet", tag_ref],
+                              cwd=ROOT, env=git_env(), timeout=GIT_TIMEOUT).returncode == 0:
                 if resolve_commit(tag_ref) != commit:
                     raise ValueError(f"已有发行标签 {tag} 与本次构建提交不一致")
             public_entries(commit, require_all=True)
             subprocess.run(["git", "archive", "--format=zip", "--prefix=" + prefix, "-o", str(archive), commit],
-                           cwd=ROOT, check=True)
+                           cwd=ROOT, env=git_env(), check=True, timeout=GIT_TIMEOUT)
+            # 归档后再执行内容级敏感凭据复核，避免真实密钥随公开源码包外泄。
+            with ZipFile(archive) as built:
+                for entry in built.infolist():
+                    if entry.is_dir():
+                        continue
+                    rel = entry.filename.removeprefix(prefix)
+                    scan_sensitive_content(rel, built.read(entry))
         else:
             # 从标签源码 ZIP 构建时没有 Git 对象。使用同版本官方归档，双向核对本地目录与归档完全一致。
             url = f"https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/{tag}.zip"

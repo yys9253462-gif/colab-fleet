@@ -1,5 +1,5 @@
 def _load_pipeline_locked():
-    global _PIPELINE, _PIPELINE_KIND, _PIPELINE_CLS_NAME, _MODEL_INDEX_META, _LOAD_ERROR, _FALLBACK_NOTE, _VOXCPM_LORA_READY
+    global _PIPELINE, _PIPELINE_KIND, _PIPELINE_CLS_NAME, _MODEL_INDEX_META, _LOAD_ERROR, _FALLBACK_NOTE, _VOXCPM_LORA_READY, _BUILTIN_PE_ENABLED
     if _PIPELINE is not None:
         return _PIPELINE, _PIPELINE_KIND
     print(f"[星穹多模态] 开始 loading model 权重进入显存：{MODEL_ID} ({MODALITY})...", flush=True)
@@ -42,6 +42,23 @@ def _load_pipeline_locked():
 
                 pipe = _load_bnb_diffusers_pipeline(DiffusionPipeline, MODEL_DIR, dtype, torch)
                 _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
+                if torch.cuda.is_available():
+                    free_gb = 0.0
+                    try:
+                        free_b, _tot_b = torch.cuda.mem_get_info(0)
+                        free_gb = free_b / (1024 ** 3)
+                    except Exception:
+                        free_gb = 0.0
+                    vae = getattr(pipe, "vae", None)
+                    if vae is not None and (free_gb == 0.0 or free_gb < 32.0):
+                        for fn_name in ("enable_slicing", "enable_tiling"):
+                            fn = getattr(vae, fn_name, None)
+                            if callable(fn):
+                                try:
+                                    fn()
+                                except Exception:
+                                    pass
+                    _release_gpu_memory()
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "diffusers"
             else:
@@ -119,6 +136,8 @@ def _load_pipeline_locked():
                     except Exception:
                         pass
                 _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
+                if idx_cls == "ErnieImagePipeline" or "ernie-image" in MODEL_ID.lower():
+                    _BUILTIN_PE_ENABLED = True
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "diffusers"
         else:
@@ -186,8 +205,12 @@ def _load_pipeline_locked():
                             _PIPELINE.set_lora_enabled(False)  # 未选训练音色时走原始模型
                     else:
                         _PIPELINE = VoxCPM.from_pretrained(MODEL_DIR, load_denoiser=False)
-                except TypeError:
-                    _PIPELINE = VoxCPM.from_pretrained(MODEL_DIR)
+                except TypeError as exc:
+                    err_l = str(exc).lower()
+                    if any(k in err_l for k in ("load_denoiser", "lora_config", "unexpected keyword")):
+                        _PIPELINE = VoxCPM.from_pretrained(MODEL_DIR)
+                    else:
+                        raise
                 _PIPELINE_KIND = "voxcpm"
             elif "qwen3-tts" in low_id or "qwen_tts" in low_id or "qwen-tts" in low_id:
                 import torch
@@ -201,12 +224,16 @@ def _load_pipeline_locked():
                         dtype=_pick_torch_dtype(),
                         attn_implementation="sdpa",
                     )
-                except TypeError:
-                    _PIPELINE = Qwen3TTSModel.from_pretrained(
-                        MODEL_DIR,
-                        device_map=dev_map,
-                        dtype=_pick_torch_dtype(),
-                    )
+                except TypeError as exc:
+                    err_l = str(exc).lower()
+                    if any(k in err_l for k in ("attn_implementation", "dtype", "unexpected keyword")):
+                        _PIPELINE = Qwen3TTSModel.from_pretrained(
+                            MODEL_DIR,
+                            device_map=dev_map,
+                            dtype=_pick_torch_dtype(),
+                        )
+                    else:
+                        raise
                 is_qwen_base = globals().get("_is_qwen_tts_base_repo")
                 _PIPELINE_KIND = "qwen_tts_base" if (callable(is_qwen_base) and is_qwen_base(MODEL_ID)) else "qwen_tts"
             elif "omnivoice" in low_id:
@@ -216,13 +243,19 @@ def _load_pipeline_locked():
                 dev_map = "cuda:0" if torch.cuda.is_available() else "cpu"
                 ov_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
                 try:
-                    _PIPELINE = OmniVoice.from_pretrained(
-                        MODEL_DIR,
-                        device_map=dev_map,
-                        dtype=ov_dtype,
-                    )
-                except TypeError:
-                    _PIPELINE = OmniVoice.from_pretrained(MODEL_DIR)
+                    _PIPELINE = OmniVoice.from_pretrained(MODEL_DIR, device_map=dev_map, dtype=ov_dtype)
+                except TypeError as exc:
+                    err_l = str(exc).lower()
+                    if "dtype" in err_l or "unexpected keyword" in err_l:
+                        try:
+                            _PIPELINE = OmniVoice.from_pretrained(MODEL_DIR, device_map=dev_map, torch_dtype=ov_dtype)
+                        except TypeError as exc2:
+                            if any(k in str(exc2).lower() for k in ("device_map", "torch_dtype", "unexpected keyword")):
+                                _PIPELINE = OmniVoice.from_pretrained(MODEL_DIR)
+                            else:
+                                raise
+                    else:
+                        raise
                 _PIPELINE_KIND = "omnivoice"
             elif "chatterbox" in low_id:
                 import torch
@@ -233,8 +266,11 @@ def _load_pipeline_locked():
 
                     try:
                         _PIPELINE = ChatterboxMultilingualTTS.from_local(MODEL_DIR, device=dev, t3_model="v3")
-                    except TypeError:
-                        _PIPELINE = ChatterboxMultilingualTTS.from_local(MODEL_DIR, device=dev)
+                    except TypeError as exc:
+                        if "t3_model" in str(exc) or "unexpected keyword" in str(exc).lower():
+                            _PIPELINE = ChatterboxMultilingualTTS.from_local(MODEL_DIR, device=dev)
+                        else:
+                            raise
                     _PIPELINE_KIND = "chatterbox"
                 except Exception as mtl_exc:
                     from chatterbox.tts import ChatterboxTTS
@@ -361,13 +397,15 @@ class _VidReq(BaseModel):
     negative_prompt: Optional[str] = Field(default=None, max_length=4000)
     enhance_prompt: Optional[bool] = Field(default=None)
     seed: Optional[int] = Field(default=None, ge=0, le=2147483647)
-    image_url: Optional[str] = None
+    image_url: Optional[str] = Field(default=None, max_length=2048)
 
 
 class _AudReq(BaseModel):
     model: str = MODEL_ID
     input: str = Field(..., min_length=1, max_length=8000)
     voice: str = Field(default="default", max_length=2000)
+    instructions: Optional[str] = Field(default=None, max_length=2000)
+    language: Optional[str] = Field(default=None, max_length=32)
     response_format: Optional[str] = "wav"
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
     steps: Optional[int] = Field(default=None, ge=1, le=200)

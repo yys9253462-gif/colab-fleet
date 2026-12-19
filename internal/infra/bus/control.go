@@ -25,6 +25,8 @@ const (
 	ControlInvalidatePreflight  = "preflight_invalidate"
 	// ControlCancelRacerTask 通知正在执行目标抢卡任务的副本毫秒级中断本地上下文。
 	ControlCancelRacerTask = "racer_task_cancel"
+	// ControlClusterReconnected 表示跨副本控制总线经历断线重连，期间可能存在漏控窗口，供订阅方触发全量缓存失效与状态复核。
+	ControlClusterReconnected = "cluster_reconnected"
 )
 
 // ClusterControlMessage 描述集群内跨进程传递的一条轻量控制广播消息。
@@ -33,6 +35,15 @@ type ClusterControlMessage struct {
 	Action   string `json:"action"`
 	Target   string `json:"target,omitempty"`
 	SentAt   string `json:"sent_at"`
+}
+
+func marshalClusterControl(originID, action, target string) ([]byte, error) {
+	return json.Marshal(ClusterControlMessage{
+		OriginID: strings.TrimSpace(originID),
+		Action:   strings.TrimSpace(action),
+		Target:   strings.TrimSpace(target),
+		SentAt:   time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 // PublishClusterControl 向 cluster:control 频道发布一条集群控制广播（总线为空时静默降级无副作用）。
@@ -47,12 +58,7 @@ func PublishClusterControl(ctx context.Context, eb EventBus, originID, action, t
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	raw, err := json.Marshal(ClusterControlMessage{
-		OriginID: strings.TrimSpace(originID),
-		Action:   cleanAction,
-		Target:   strings.TrimSpace(target),
-		SentAt:   time.Now().UTC().Format(time.RFC3339),
-	})
+	raw, err := marshalClusterControl(originID, cleanAction, target)
 	if err != nil {
 		return err
 	}

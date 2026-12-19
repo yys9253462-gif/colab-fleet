@@ -231,18 +231,19 @@ func TestS58QuotaProjectHeaderInjectedAcrossPublicSubscriptionAndPythonCLI(t *te
 	}
 	if pyErr == nil {
 		const pyHarness = `
-import os, sys, types
+import io, os, sys, types
 captured_headers = []
 class Provider:
     OAUTH2 = "native"
     ADC = "adc"
 class Response:
+    def __init__(self): self._buf = io.BytesIO(b'{"tier":"SUBSCRIPTION_TIER_PRO"}')
     def __enter__(self): return self
     def __exit__(self, *a): pass
     status_code = 200
     @property
     def raw(self): return self
-    def read(self, n, **kwargs): return b'{"tier":"SUBSCRIPTION_TIER_PRO"}'
+    def read(self, n, **kwargs): return self._buf.read(n)
 class Session:
     def get(self, url, **kwargs):
         captured_headers.append(kwargs.get("headers"))

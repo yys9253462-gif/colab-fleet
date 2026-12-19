@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ print(json.dumps({"balance": info.paid_compute_units_balance, "rate": info.consu
 `
 
 func (p *CLIProfile) exactUsage(ctx context.Context) (*CCUInfo, error) {
+	if p.nativeTransportEnabled() {
+		return p.nativeUsage(ctx, nil)
+	}
 	bin, err := filepath.EvalSymlinks(p.bin)
 	if err != nil {
 		return nil, err
@@ -27,6 +31,10 @@ func (p *CLIProfile) exactUsage(ctx context.Context) (*CCUInfo, error) {
 	check, cancel := context.WithTimeout(ctx, time.Duration(cliRequestTimeoutSeconds()+5)*time.Second)
 	defer cancel()
 	cmd := p.profileCommand(check, siblingPython(bin), []string{"-I", "-c", exactUsageScript, filepath.Join(p.home, "sessions.json")}, nil)
+	if cmd.Err != nil {
+		cmd.closeBridge()
+		return nil, cmd.Err
+	}
 	var out cliOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
@@ -40,7 +48,10 @@ func (p *CLIProfile) exactUsage(ctx context.Context) (*CCUInfo, error) {
 		Rate    *float64 `json:"rate"`
 		Count   *int     `json:"count"`
 	}
-	if out.overflow || json.Unmarshal([]byte(out.String()), &raw) != nil || raw.Balance == nil || raw.Rate == nil || raw.Count == nil || *raw.Rate < 0 || *raw.Count < 0 {
+	if out.overflow || json.Unmarshal([]byte(out.String()), &raw) != nil ||
+		raw.Balance == nil || raw.Rate == nil || raw.Count == nil ||
+		math.IsNaN(*raw.Balance) || math.IsInf(*raw.Balance, 0) || *raw.Balance < 0 ||
+		math.IsNaN(*raw.Rate) || math.IsInf(*raw.Rate, 0) || *raw.Rate < 0 || *raw.Count < 0 {
 		return nil, errCLIReply
 	}
 	return &CCUInfo{CurrentBalance: *raw.Balance, ConsumptionRateHourly: *raw.Rate, AssignmentsCount: *raw.Count}, nil
@@ -76,6 +87,9 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 	}
 	if len(before) != 0 {
 		return nil, 0, errors.New("账号已有运行时，未提交 T4 申请")
+	}
+	if len(local) != 0 {
+		return nil, 0, errors.New("账号本地仍存在未清理会话别名，未提交 T4 申请")
 	}
 	usage, err := direct.exactUsage(ctx)
 	if err != nil {

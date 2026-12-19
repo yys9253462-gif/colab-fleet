@@ -47,6 +47,14 @@ func (bs Batches) SaveChanges(ctx context.Context, exec executor) error {
 	for _, b := range bs {
 		var err error
 		switch {
+		case b.grantedChanged && b.timeChanged && b.amountChanged:
+			_, err = exec.ExecContext(ctx, `UPDATE cu_batches SET granted_cu=?, expires_at=?, remaining_cu=? WHERE id=?`, b.GrantedCU, b.ExpiresAt, b.RemainingCU, b.ID)
+		case b.grantedChanged && b.amountChanged:
+			_, err = exec.ExecContext(ctx, `UPDATE cu_batches SET granted_cu=?, remaining_cu=? WHERE id=?`, b.GrantedCU, b.RemainingCU, b.ID)
+		case b.grantedChanged && b.timeChanged:
+			_, err = exec.ExecContext(ctx, `UPDATE cu_batches SET granted_cu=?, expires_at=? WHERE id=?`, b.GrantedCU, b.ExpiresAt, b.ID)
+		case b.grantedChanged:
+			_, err = exec.ExecContext(ctx, `UPDATE cu_batches SET granted_cu=? WHERE id=?`, b.GrantedCU, b.ID)
 		case b.timeChanged && b.amountChanged:
 			_, err = exec.ExecContext(ctx, `UPDATE cu_batches SET expires_at=?, remaining_cu=? WHERE id=?`, b.ExpiresAt, b.RemainingCU, b.ID)
 		case b.timeChanged:
@@ -186,7 +194,7 @@ func SettleApplied(ctx context.Context, exec executor, accountID string, amount 
 		fallback = sanitizeNonNegative(fallback)
 		if amount > 0 {
 			applied = Round(min(Round(amount), fallback))
-			fallback -= Round(amount)
+			fallback = sanitizeNonNegative(fallback - Round(amount))
 		}
 	} else {
 		applied = bs.Deduct(amount)
@@ -196,7 +204,7 @@ func SettleApplied(ctx context.Context, exec executor, accountID string, amount 
 	}
 	active, soon := bs.Totals(fallback)
 	_, err = exec.ExecContext(ctx, `UPDATE accounts SET cu_balance = ?, updated_at = ?
-		WHERE id = ? AND (cu_balance < 0 OR ABS(cu_balance - ?) >= ?)`,
+		WHERE id = ? AND (cu_balance IS NULL OR cu_balance < 0 OR ABS(cu_balance - ?) >= ?)`,
 		active, now.UTC().Format(time.RFC3339), accountID, active, balanceSyncTolerance)
 	if err != nil {
 		return nil, 0, 0, 0, err

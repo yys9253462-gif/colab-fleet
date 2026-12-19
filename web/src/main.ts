@@ -4,6 +4,7 @@ import { createPinia } from "pinia";
 import { VueQueryPlugin, QueryClient } from "@tanstack/vue-query";
 import App from "./app/App.vue";
 import { router } from "./app/router";
+import { ApiError } from "./shared/api/client";
 import { useAuthStore } from "./shared/stores/authStore";
 import { applyFontScaleToDocument, readStoredFontScale } from "./shared/stores/uiStore";
 import "./index.css";
@@ -15,7 +16,7 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 15_000,
-      retry: 1,
+      retry: (failureCount, error) => !(error instanceof ApiError && error.status >= 400 && error.status < 500) && failureCount < 1,
       refetchOnWindowFocus: true
     }
   }

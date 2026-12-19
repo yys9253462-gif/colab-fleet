@@ -63,7 +63,8 @@ class Reader:
         assert path in source
         raw=source[path] if path=="/api/status" else {"content":source[path]}
         self.status_code=200
-        self.raw=ns(read=lambda size,**_:json.dumps(raw).encode()[:size])
+        buf=__import__("io").BytesIO(json.dumps(raw).encode())
+        self.raw=ns(read=lambda size,**_:buf.read(size))
         return self
 sys.modules['requests']=ns(Session=Reader)
 for bad in ([],[target,target],[ns(endpoint="another")]):

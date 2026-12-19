@@ -87,6 +87,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			PromptTokens: promptTok, LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -117,10 +118,14 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}()
 		if callErr == nil {
 			s.RecordNodeSuccess(target.NodeID)
-			var parsed map[string]any
+			// 仅反序列化顶层 usage 字段，跳过可能高达 64 MiB 的 data 向量数组，消除全包 map[string]any 内存放大。
+			var usageEnv struct {
+				Usage map[string]any `json:"usage"`
+			}
 			promptTok := 0
-			if json.Unmarshal(body, &parsed) == nil {
-				promptTok, _ = extractUsageInts(parsed)
+			if json.Unmarshal(body, &usageEnv) == nil && usageEnv.Usage != nil {
+				promptTok, _ = reportedChatCounts(usageEnv.Usage)
+				promptTok = max(0, promptTok)
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
@@ -128,6 +133,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 				PromptTokens: promptTok, LatencyMS: time.Since(started).Milliseconds(),
 			})
 			copyPassthroughHeaders(w.Header(), respHdr)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			ct := respHdr.Get("Content-Type")
 			if ct == "" {
 				ct = "application/json; charset=utf-8"

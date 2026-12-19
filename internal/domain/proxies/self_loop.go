@@ -17,13 +17,18 @@ import (
 
 const (
 	hostEgressRefreshInterval = 30 * time.Minute
+	hostEgressRetryInterval   = 2 * time.Minute
 	serverResolveCacheTTL     = 10 * time.Minute
+	serverResolveFailTTL      = 30 * time.Second
+	serverResolveCacheMaxSize = 2048
+	asyncResolveConcurrency   = 4
 	staleProxyTestThreshold   = 24 * time.Hour
 )
 
 type resolvedServerCacheEntry struct {
-	ips       []netip.Addr
-	expiresAt time.Time
+	ips        []netip.Addr
+	expiresAt  time.Time
+	lastAccess int64
 }
 
 type selfLoopDetector struct {
@@ -34,8 +39,14 @@ type selfLoopDetector struct {
 	localIPs       []netip.Addr
 	probedIPs      []netip.Addr
 	probedAt       time.Time
+	probedSuccess  bool
 	probing        bool
+	probeFunc      func() []netip.Addr
 	resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
+	asyncHotPath   bool // 生产系统 DNS 走非阻塞后台刷新；单测注入 resolver 保持同步可观测
+	asyncSem       chan struct{}
+	inFlightMu     sync.Mutex
+	inFlight       map[string]chan struct{}
 	resolveCacheMu sync.RWMutex
 	resolveCache   map[string]resolvedServerCacheEntry
 }
@@ -43,7 +54,11 @@ type selfLoopDetector struct {
 func newSelfLoopDetector(cfg serviceConfig) *selfLoopDetector {
 	d := &selfLoopDetector{
 		autoAllowed:  len(cfg.hostPublicIPs) == 0 && cfg.testTargetURL == proxycore.ColabHealthTestURL && cfg.hostResolver == nil,
+		probeFunc:    probePublicEgressIP,
 		resolver:     cfg.hostResolver,
+		asyncHotPath: cfg.hostResolver == nil,
+		asyncSem:     make(chan struct{}, asyncResolveConcurrency),
+		inFlight:     make(map[string]chan struct{}),
 		resolveCache: make(map[string]resolvedServerCacheEntry),
 	}
 	if len(cfg.hostPublicIPs) > 0 {
@@ -55,6 +70,22 @@ func newSelfLoopDetector(cfg serviceConfig) *selfLoopDetector {
 		}
 	}
 	return d
+}
+
+// shouldRefreshEgressLocked 判定是否需要发起新一轮后台公网出口探测：
+// 上次探测成功按 30 分钟长周期刷新；上次探测失败则仅冷却 2 分钟短退避即可重试。
+func (d *selfLoopDetector) shouldRefreshEgressLocked(now time.Time) bool {
+	if !d.autoAllowed || d.probing {
+		return false
+	}
+	if d.probedAt.IsZero() {
+		return true
+	}
+	interval := hostEgressRetryInterval
+	if d.probedSuccess {
+		interval = hostEgressRefreshInterval
+	}
+	return now.Sub(d.probedAt) >= interval
 }
 
 // hostPublicIPSet 返回当前已知的服务器自身公网出口地址集合（热路径纯内存零阻塞）。
@@ -86,11 +117,12 @@ func (d *selfLoopDetector) hostPublicIPSet() map[netip.Addr]struct{} {
 			}
 		}
 	}
+	now := time.Now().UTC()
 	d.mu.RLock()
 	for _, ip := range d.probedIPs {
 		out[ip] = struct{}{}
 	}
-	needRefresh := d.autoAllowed && !d.probing && (d.probedAt.IsZero() || time.Since(d.probedAt) >= hostEgressRefreshInterval)
+	needRefresh := d.shouldRefreshEgressLocked(now)
 	d.mu.RUnlock()
 
 	if needRefresh {
@@ -100,33 +132,37 @@ func (d *selfLoopDetector) hostPublicIPSet() map[netip.Addr]struct{} {
 }
 
 func (d *selfLoopDetector) triggerBackgroundProbe() {
+	now := time.Now().UTC()
 	d.mu.Lock()
-	if d.probing || !d.autoAllowed || (!d.probedAt.IsZero() && time.Since(d.probedAt) < hostEgressRefreshInterval) {
+	if !d.shouldRefreshEgressLocked(now) {
 		d.mu.Unlock()
 		return
 	}
 	d.probing = true
+	probeFn := d.probeFunc
+	if probeFn == nil {
+		probeFn = probePublicEgressIP
+	}
 	d.mu.Unlock()
 
 	go func() {
-		defer func() {
-			d.mu.Lock()
-			d.probing = false
-			d.probedAt = time.Now().UTC()
-			d.mu.Unlock()
-		}()
-		ips := probePublicEgressIP()
-		if len(ips) == 0 {
-			return
-		}
+		ips := probeFn()
+		finishedAt := time.Now().UTC()
 		d.mu.Lock()
-		d.probedIPs = ips
+		d.probing = false
+		d.probedAt = finishedAt
+		if len(ips) > 0 {
+			d.probedIPs = ips
+			d.probedSuccess = true
+		} else {
+			d.probedSuccess = false
+		}
 		d.mu.Unlock()
 	}()
 }
 
 func (d *selfLoopDetector) resolveHostCached(rawHost string) []netip.Addr {
-	host := strings.ToLower(strings.Trim(strings.TrimSpace(rawHost), "[]"))
+	host := strings.ToLower(strings.TrimRight(strings.Trim(strings.TrimSpace(rawHost), "[]"), "."))
 	if host == "" {
 		return nil
 	}
@@ -135,12 +171,76 @@ func (d *selfLoopDetector) resolveHostCached(rawHost string) []netip.Addr {
 	}
 	now := time.Now().UTC()
 	d.resolveCacheMu.RLock()
-	if entry, ok := d.resolveCache[host]; ok && now.Before(entry.expiresAt) {
+	entry, ok := d.resolveCache[host]
+	d.resolveCacheMu.RUnlock()
+	if ok && now.Before(entry.expiresAt) {
+		return entry.ips
+	}
+	// 生产系统 DNS 热路径采用 stale-while-revalidate 异步刷新：
+	// 未命中先按非自环返回，已过期则返回陈旧值并投递后台受限协程刷新，彻底消除热路径同步 DNS 阻塞。
+	if d.asyncHotPath {
+		d.enqueueAsyncResolve(host)
+		if ok {
+			return entry.ips
+		}
+		return nil
+	}
+	return d.resolveHostSyncSingleFlight(host)
+}
+
+func (d *selfLoopDetector) enqueueAsyncResolve(host string) {
+	d.inFlightMu.Lock()
+	if _, running := d.inFlight[host]; running {
+		d.inFlightMu.Unlock()
+		return
+	}
+	select {
+	case d.asyncSem <- struct{}{}:
+	default:
+		// 后台 DNS 刷新槽位已满时快速让出，避免无界堆积协程，下次访问继续补刷。
+		d.inFlightMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	d.inFlight[host] = done
+	d.inFlightMu.Unlock()
+
+	go func() {
+		defer func() {
+			<-d.asyncSem
+			d.inFlightMu.Lock()
+			delete(d.inFlight, host)
+			d.inFlightMu.Unlock()
+			close(done)
+		}()
+		d.lookupAndCache(host)
+	}()
+}
+
+func (d *selfLoopDetector) resolveHostSyncSingleFlight(host string) []netip.Addr {
+	d.inFlightMu.Lock()
+	if waitCh, running := d.inFlight[host]; running {
+		d.inFlightMu.Unlock()
+		<-waitCh
+		d.resolveCacheMu.RLock()
+		entry := d.resolveCache[host]
 		d.resolveCacheMu.RUnlock()
 		return entry.ips
 	}
-	d.resolveCacheMu.RUnlock()
+	done := make(chan struct{})
+	d.inFlight[host] = done
+	d.inFlightMu.Unlock()
 
+	defer func() {
+		d.inFlightMu.Lock()
+		delete(d.inFlight, host)
+		d.inFlightMu.Unlock()
+		close(done)
+	}()
+	return d.lookupAndCache(host)
+}
+
+func (d *selfLoopDetector) lookupAndCache(host string) []netip.Addr {
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
 	var addrs []netip.Addr
@@ -158,15 +258,53 @@ func (d *selfLoopDetector) resolveHostCached(rawHost string) []netip.Addr {
 	}
 	ttl := serverResolveCacheTTL
 	if len(clean) == 0 {
-		ttl = 30 * time.Second
+		ttl = serverResolveFailTTL
 	}
+	now := time.Now().UTC()
 	d.resolveCacheMu.Lock()
-	if len(d.resolveCache) > 256 {
-		clear(d.resolveCache)
-	}
-	d.resolveCache[host] = resolvedServerCacheEntry{ips: clean, expiresAt: now.Add(ttl)}
+	d.storeResolveCacheLocked(host, clean, ttl, now)
 	d.resolveCacheMu.Unlock()
 	return clean
+}
+
+// storeResolveCacheLocked 有界写入解析缓存：超限时先淘汰过期条目，仍超限则仅局部淘汰最老条目，严禁整表 clear 引发雪崩。
+func (d *selfLoopDetector) storeResolveCacheLocked(host string, ips []netip.Addr, ttl time.Duration, now time.Time) {
+	if d.resolveCache == nil {
+		d.resolveCache = make(map[string]resolvedServerCacheEntry)
+	}
+	if _, exists := d.resolveCache[host]; !exists && len(d.resolveCache) >= serverResolveCacheMaxSize {
+		for k, v := range d.resolveCache {
+			if !now.Before(v.expiresAt) {
+				delete(d.resolveCache, k)
+			}
+		}
+		if len(d.resolveCache) >= serverResolveCacheMaxSize {
+			evictTarget := serverResolveCacheMaxSize / 8
+			if evictTarget < 1 {
+				evictTarget = 1
+			}
+			for evicted := 0; evicted < evictTarget && len(d.resolveCache) > 0; evicted++ {
+				var oldestKey string
+				var oldestTS int64
+				first := true
+				for k, v := range d.resolveCache {
+					if first || v.lastAccess < oldestTS {
+						first = false
+						oldestKey = k
+						oldestTS = v.lastAccess
+					}
+				}
+				if oldestKey != "" {
+					delete(d.resolveCache, oldestKey)
+				}
+			}
+		}
+	}
+	d.resolveCache[host] = resolvedServerCacheEntry{
+		ips:        ips,
+		expiresAt:  now.Add(ttl),
+		lastAccess: now.UnixNano(),
+	}
 }
 
 // isSelfLoopServer 判断某个代理节点服务器是否指向控制面宿主机自身公网出口。
@@ -175,7 +313,12 @@ func (d *selfLoopDetector) isSelfLoopServer(server string) bool {
 		return false
 	}
 	hostIPs := d.hostPublicIPSet()
-	if len(hostIPs) == 0 {
+	return d.isSelfLoopWithHostIPs(server, hostIPs)
+}
+
+// isSelfLoopWithHostIPs 复用已预计算的宿主机公网 IP 集合执行单节点判定，避免批量循环内重复读取环境变量。
+func (d *selfLoopDetector) isSelfLoopWithHostIPs(server string, hostIPs map[netip.Addr]struct{}) bool {
+	if d == nil || len(hostIPs) == 0 {
 		return false
 	}
 	targetIPs := d.resolveHostCached(server)
@@ -191,11 +334,7 @@ func (d *selfLoopDetector) isSelfLoopServer(server string) bool {
 }
 
 func isPublicEgressIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
-		return false
-	}
-	ip = ip.Unmap()
-	return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsMulticast() && !ip.IsUnspecified()
+	return proxycore.IsPublicSafeIP(ip)
 }
 
 func detectLocalPublicInterfaceIPs() []netip.Addr {
@@ -268,8 +407,15 @@ func (s *Service) isSelfLoopServer(server string) bool {
 }
 
 func (s *Service) annotateNodesSelfLoop(nodes []NodeOut) {
+	if len(nodes) == 0 {
+		return
+	}
 	det := s.detector()
+	hostIPs := det.hostPublicIPSet()
+	if len(hostIPs) == 0 {
+		return
+	}
 	for i := range nodes {
-		nodes[i].SelfLoop = det.isSelfLoopServer(nodes[i].serverRaw)
+		nodes[i].SelfLoop = det.isSelfLoopWithHostIPs(nodes[i].serverRaw, hostIPs)
 	}
 }

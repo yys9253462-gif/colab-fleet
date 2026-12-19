@@ -50,14 +50,34 @@ func winnerRegistrationRejected(err error) bool {
 // 数据库中的标记与管理员放弃操作互斥，退卡实际返回后立即清除。
 // 执行者中途退出时，仅在下次成功接管任务所有权时清除原标记。
 func (c *continuousRun) setWinnerReleasing(active bool) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if c.owned == nil {
+		c.mu.Unlock()
+		return ErrTaskConflict
+	}
 	before := c.owned.Releasing
 	c.owned.Releasing = active
-	if err := c.saveLocked(c.ctx); err != nil {
-		c.owned.Releasing = before
+	c.rev++
+	snapRev := c.rev
+	cp := c.cloneReviewCheckpointLocked()
+	c.mu.Unlock()
+
+	if err := c.writeCheckpointSnapshot(c.ctx, cp, false); err != nil {
+		c.mu.Lock()
+		if c.owned != nil {
+			c.owned.Releasing = before
+		}
+		c.mu.Unlock()
 		return err
 	}
+	c.mu.Lock()
+	if snapRev > c.flushedRev {
+		c.flushedRev = snapRev
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -293,6 +313,7 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		run.mu.Lock()
 		run.owned = nil
 		run.records = resumed.Accounts
+		run.rev++
 		run.mu.Unlock()
 	}
 	if resumed == nil {

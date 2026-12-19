@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -57,20 +58,23 @@ type entitlementCache struct {
 	IncreaseCU          float64  `json:"increase_cu,omitempty"`
 	IntervalDays        int      `json:"interval_days,omitempty"`
 	hardwareSnapshot
-	HardwareUnsupported     bool   `json:"hardware_unsupported,omitempty"`
-	AttemptedAt             string `json:"attempted_at,omitempty"`
-	SubscriptionTier        string `json:"subscription_tier,omitempty"`
-	SubscriptionStatus      string `json:"subscription_status,omitempty"`
-	SubscriptionCheckedAt   string `json:"subscription_checked_at,omitempty"`
-	SubscriptionAttemptedAt string `json:"subscription_attempted_at,omitempty"`
-	AsyncQuotaProject       string `json:"async_quota_project,omitempty"`
-	AsyncQuotaSource        string `json:"async_quota_source,omitempty"`
-	AsyncAPIStatus          string `json:"async_api_status,omitempty"`
-	AsyncAPIMessage         string `json:"async_api_message,omitempty"`
-	AsyncCheckedAt          string `json:"async_checked_at,omitempty"`
-	AsyncAttemptedAt        string `json:"async_attempted_at,omitempty"`
-	AsyncBackoffUntil       string `json:"async_backoff_until,omitempty"`
-	ManualQuotaProject      string `json:"manual_quota_project,omitempty"`
+	HardwareUnsupported      bool   `json:"hardware_unsupported,omitempty"`
+	HardwareProbeFailedAt    string `json:"hardware_probe_failed_at,omitempty"`
+	AttemptedAt              string `json:"attempted_at,omitempty"`
+	SubscriptionTier         string `json:"subscription_tier,omitempty"`
+	SubscriptionStatus       string `json:"subscription_status,omitempty"`
+	SubscriptionCheckedAt    string `json:"subscription_checked_at,omitempty"`
+	SubscriptionAttemptedAt  string `json:"subscription_attempted_at,omitempty"`
+	SubscriptionQuotaProject string `json:"subscription_quota_project,omitempty"`
+	AsyncQuotaProject        string `json:"async_quota_project,omitempty"`
+	AsyncQuotaSource         string `json:"async_quota_source,omitempty"`
+	AsyncAPIStatus           string `json:"async_api_status,omitempty"`
+	AsyncAPIMessage          string `json:"async_api_message,omitempty"`
+	AsyncCheckedAt           string `json:"async_checked_at,omitempty"`
+	AsyncAttemptedAt         string `json:"async_attempted_at,omitempty"`
+	AsyncBackoffUntil        string `json:"async_backoff_until,omitempty"`
+	ManualQuotaProject       string `json:"manual_quota_project,omitempty"`
+	PendingAutoQuotaProject  string `json:"pending_auto_quota_project,omitempty"`
 }
 
 var planQuota = map[string]int{"none": 0, "plus": 50, "pro": 200, "ultra_5x": 1000, "ultra_20x": 2000}
@@ -95,37 +99,71 @@ func decodeEntitlements(raw string) entitlementCache {
 }
 
 func (c entitlementCache) subscriptionDue(now time.Time) bool {
+	return c.subscriptionDueForProject(now, "")
+}
+
+// subscriptionDueForProject 在常规 24h/1h 冷却之外，核对当前生效配额项目（含全局兜底变更）
+// 是否已不同于上次非 ok 订阅探测所用项目；若已变化，立即打破 24 小时冷却重新探测。
+func (c entitlementCache) subscriptionDueForProject(now time.Time, activeQuotaProject string) bool {
 	ttl := 24 * time.Hour
 	if c.SubscriptionStatus == "unavailable" || c.SubscriptionStatus == "unknown" {
 		ttl = time.Hour
 	}
-	return !recentObservation(c.SubscriptionAttemptedAt, now, ttl)
+	if !recentObservation(c.SubscriptionAttemptedAt, now, ttl) {
+		return true
+	}
+	if strings.TrimSpace(c.SubscriptionStatus) != "ok" {
+		active := strings.TrimSpace(activeQuotaProject)
+		if active != "" {
+			prevProj := strings.TrimSpace(c.SubscriptionQuotaProject)
+			if prevProj == "" {
+				// 兼容尚未落盘 subscription_quota_project 的旧缓存：若账号自身已就绪，视为上次已用该自身项目。
+				if ownProj, _, ownSt := resolveAsyncQuotaEffective(c, ""); ownProj != "" && ownSt == AsyncQuotaStatusReady {
+					prevProj = ownProj
+				}
+			}
+			if active != prevProj {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c entitlementCache) refreshDue(now time.Time) bool {
+	return c.refreshDueForProject(now, "")
+}
+
+func (c entitlementCache) refreshDueForProject(now time.Time, activeQuotaProject string) bool {
 	// 闲置账号的定期查询独立于排除名单的有效期，名单过期后按未知放行。
-	// 仅硬件查询成功或上游明确返回成功但不提供硬件清单（如公开 v1beta）且订阅态稳定时采用 12 小时周期；
-	// 本次请求失败（info == nil）一律维持 1 小时快速退避重试。
+	// 仅最近一次硬件查询成功（无失败标记）或上游明确返回成功但不提供硬件清单（如公开 v1beta）且订阅态稳定时采用 12 小时周期；
+	// 本次请求失败（info == nil，即使保留了 2 小时内有效排除名单）一律维持 1 小时快速退避重试。
 	ttl := time.Hour
 	stableSubscription := c.SubscriptionStatus == "ok" || c.SubscriptionStatus == "api_disabled" || c.SubscriptionStatus == "permission_denied"
-	if c.HardwareStatus == "ok" || (c.HardwareStatus == "unavailable" && c.HardwareUnsupported && stableSubscription) {
+	if strings.TrimSpace(c.HardwareProbeFailedAt) == "" &&
+		(c.HardwareStatus == "ok" || (c.HardwareStatus == "unavailable" && c.HardwareUnsupported && stableSubscription)) {
 		ttl = 12 * time.Hour
 	}
-	return c.subscriptionDue(now) || !recentObservation(c.AttemptedAt, now, ttl)
+	return c.subscriptionDueForProject(now, activeQuotaProject) || !recentObservation(c.AttemptedAt, now, ttl)
 }
 
 func (c entitlementCache) observe(info *colab.CCUInfo, now time.Time, probe bool) string {
+	return c.observeWithQuotaProject(info, now, probe, "")
+}
+
+func (c entitlementCache) observeWithQuotaProject(info *colab.CCUInfo, now time.Time, probe bool, quotaProject string) string {
 	stamp := formatISOUTC(now)
 	c.AttemptedAt = stamp
 	if info != nil {
 		c.VerifyOwner = false
+		c.HardwareProbeFailedAt = ""
 	}
 	if info != nil && !info.BalanceUnavailable {
 		c.observeBalance(info, now)
 	}
-	c.HardwareStatus = "unavailable"
-	c.HardwareUnsupported = false
 	if info != nil {
+		c.HardwareStatus = "unavailable"
+		c.HardwareUnsupported = false
 		if h := info.Hardware; h != nil && (h.EligibleGPUs != nil || h.IneligibleGPUs != nil || h.EligibleTPUs != nil || h.IneligibleTPUs != nil) {
 			c.hardwareSnapshot = hardwareSnapshot{
 				EligibleGPUs: h.EligibleGPUs, IneligibleGPUs: h.IneligibleGPUs, EligibleTPUs: h.EligibleTPUs, IneligibleTPUs: h.IneligibleTPUs,
@@ -134,9 +172,18 @@ func (c entitlementCache) observe(info *colab.CCUInfo, now time.Time, probe bool
 		} else {
 			c.HardwareUnsupported = true
 		}
+	} else {
+		// 单次同步网络或代理失败（未拿到上游回执）时，若既有硬件快照仍在 2 小时有效期内，
+		// 保留 HardwareStatus="ok" 以防排除名单瞬间失活，仅通过 HardwareProbeFailedAt 维持 1 小时快速重试。
+		c.HardwareProbeFailedAt = stamp
+		if !c.fresh(now) {
+			c.HardwareStatus = "unavailable"
+			c.HardwareUnsupported = false
+		}
 	}
 	if probe || info != nil && info.SubscriptionStatus != "" {
 		c.SubscriptionAttemptedAt = stamp
+		c.SubscriptionQuotaProject = strings.TrimSpace(quotaProject)
 		c.SubscriptionStatus = "unavailable"
 		if info != nil {
 			switch info.SubscriptionStatus {
@@ -154,6 +201,107 @@ func (c entitlementCache) observe(info *colab.CCUInfo, now time.Time, probe bool
 	}
 	raw, _ := json.Marshal(c)
 	return string(raw)
+}
+
+func stripAsyncQuotaFields(c entitlementCache) entitlementCache {
+	c.AsyncQuotaProject = ""
+	c.AsyncQuotaSource = ""
+	c.AsyncAPIStatus = ""
+	c.AsyncAPIMessage = ""
+	c.AsyncCheckedAt = ""
+	c.AsyncAttemptedAt = ""
+	c.AsyncBackoffUntil = ""
+	c.ManualQuotaProject = ""
+	c.PendingAutoQuotaProject = ""
+	c.pending = grantInterval{}
+	return c
+}
+
+// mergeObservedEntitlements 在同步/权益刷新写回 colab_entitlements 遇整列并发变更时执行字段级合并：
+// 若并发改动仅发生在异步配额域（及由异步就绪触发的订阅冷却清空），则合并保留双方更新，避免丢弃硬件/订阅/月度证据；
+// 若并发改动触及了硬件/订阅结果/套餐证据域，则放弃本次较旧写回以防倒灌更新的权限快照。
+func mergeObservedEntitlements(previousRaw, currentRaw, nextRaw string, probedSubscription bool) (string, bool) {
+	if currentRaw == previousRaw {
+		return nextRaw, true
+	}
+	prev := decodeEntitlements(previousRaw)
+	curr := decodeEntitlements(currentRaw)
+	next := decodeEntitlements(nextRaw)
+
+	prevBase := stripAsyncQuotaFields(prev)
+	currBase := stripAsyncQuotaFields(curr)
+	clearedSubCooldown := strings.TrimSpace(prev.SubscriptionAttemptedAt) != "" && strings.TrimSpace(curr.SubscriptionAttemptedAt) == ""
+	if clearedSubCooldown {
+		prevBase.SubscriptionAttemptedAt = ""
+		prevBase.SubscriptionQuotaProject = ""
+		currBase.SubscriptionQuotaProject = ""
+	}
+	prevBytes, err1 := json.Marshal(prevBase)
+	currBytes, err2 := json.Marshal(currBase)
+	if err1 != nil || err2 != nil || !bytes.Equal(prevBytes, currBytes) {
+		return "", false
+	}
+
+	// 将并发更新的异步配额域原子合入本轮同步/刷新产出的最新权益结果。
+	next.AsyncQuotaProject = curr.AsyncQuotaProject
+	next.AsyncQuotaSource = curr.AsyncQuotaSource
+	next.AsyncAPIStatus = curr.AsyncAPIStatus
+	next.AsyncAPIMessage = curr.AsyncAPIMessage
+	next.AsyncCheckedAt = curr.AsyncCheckedAt
+	next.AsyncAttemptedAt = curr.AsyncAttemptedAt
+	next.AsyncBackoffUntil = curr.AsyncBackoffUntil
+	next.ManualQuotaProject = curr.ManualQuotaProject
+	next.PendingAutoQuotaProject = curr.PendingAutoQuotaProject
+	if !probedSubscription && clearedSubCooldown {
+		next.SubscriptionAttemptedAt = ""
+		next.SubscriptionQuotaProject = ""
+	}
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+type reauthRetainedEntitlements struct {
+	AsyncQuotaProject       string `json:"async_quota_project,omitempty"`
+	AsyncQuotaSource        string `json:"async_quota_source,omitempty"`
+	AsyncAPIStatus          string `json:"async_api_status,omitempty"`
+	AsyncAPIMessage         string `json:"async_api_message,omitempty"`
+	AsyncCheckedAt          string `json:"async_checked_at,omitempty"`
+	AsyncAttemptedAt        string `json:"async_attempted_at,omitempty"`
+	ManualQuotaProject      string `json:"manual_quota_project,omitempty"`
+	PendingAutoQuotaProject string `json:"pending_auto_quota_project,omitempty"`
+}
+
+// preserveAsyncQuotaOnReauthorize 用于同邮箱原地定向重新授权：
+// 清空旧硬件资格、订阅缓存、月度基线与退避时钟（确保重授权后立刻重探），
+// 同时保留管理员显式 manual_quota_project、在途已建项目与已就绪（ready）的异步配额状态；
+// 若均为空则返回 "{}"，保持向后兼容。
+func preserveAsyncQuotaOnReauthorize(raw string) string {
+	old := decodeEntitlements(raw)
+	var kept reauthRetainedEntitlements
+	if manualID, err := ValidateAsyncQuotaProjectID(old.ManualQuotaProject); err == nil {
+		kept.ManualQuotaProject = manualID
+	}
+	if pendingID, err := ValidateAsyncQuotaProjectID(old.PendingAutoQuotaProject); err == nil {
+		kept.PendingAutoQuotaProject = pendingID
+	}
+	if old.AsyncAPIStatus == AsyncQuotaStatusReady {
+		if readyID, err := ValidateAsyncQuotaProjectID(old.AsyncQuotaProject); err == nil {
+			kept.AsyncQuotaProject = readyID
+			kept.AsyncQuotaSource = normalizeAsyncQuotaSource(old.AsyncQuotaSource, AsyncQuotaSourceAuto)
+			kept.AsyncAPIStatus = AsyncQuotaStatusReady
+			kept.AsyncAPIMessage = strings.TrimSpace(old.AsyncAPIMessage)
+			kept.AsyncCheckedAt = strings.TrimSpace(old.AsyncCheckedAt)
+			kept.AsyncAttemptedAt = strings.TrimSpace(old.AsyncAttemptedAt)
+		}
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
 }
 
 func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {

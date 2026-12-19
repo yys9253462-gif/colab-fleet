@@ -245,7 +245,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		        CASE WHEN COALESCE(review_json, '') LIKE '%"StaggerAccounts":true%' THEN 1 ELSE 0 END
 		 FROM racer_tasks
 		 WHERE mode = ?
-		 ORDER BY created_at DESC LIMIT ?`,
+		 ORDER BY created_at DESC, id DESC LIMIT ?`,
 		string(mode), limit,
 	)
 	if err != nil {
@@ -384,6 +384,9 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 	}
 	defer rows.Close()
 	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return RacerTaskOut{}, err
+		}
 		return RacerTaskOut{}, ErrTaskNotFound
 	}
 	item, err := scanRacerTask(rows)

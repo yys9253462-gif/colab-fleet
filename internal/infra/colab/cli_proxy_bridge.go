@@ -31,6 +31,9 @@ var ErrCLIAllocationTimeout = errors.New("谷歌机房分配显卡等待超时")
 // 防止多用户宿主机上低权限进程借半开连接耗尽协程与套接字资源。
 const defaultMaxCLIProxyBridgeConns = 64
 
+// cliProxyBridgeCloseTimeout 控制关桥强关上游后等待工作协程退出的有限上限，避免卡死拨号器引发永久死等。
+var cliProxyBridgeCloseTimeout = 2 * time.Second
+
 // cliProxyBridge 在 127.0.0.1 随机端口上为单次官方命令行探测提供轻量、短命、带一次性随机鉴权的 HTTP CONNECT 代理桥，
 // 底层直接复用代理池内嵌 sing-box 拨号器（DialContextFunc），用完即关、零端口与协程泄漏。
 type cliProxyBridge struct {
@@ -216,9 +219,17 @@ func (b *cliProxyBridge) Close() error {
 		if item.closedByBridge != nil {
 			item.closedByBridge.Store(true)
 		}
+		_ = item.conn.SetDeadline(time.Now())
 		_ = item.conn.Close()
 	}
-	<-waitDone
+	closeWait := cliProxyBridgeCloseTimeout
+	if closeWait <= 0 {
+		closeWait = 2 * time.Second
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(closeWait):
+	}
 	return err
 }
 
@@ -256,11 +267,27 @@ func (b *cliProxyBridge) untrackUpstreamConn(c net.Conn) {
 
 func (b *cliProxyBridge) acceptLoop() {
 	defer b.wg.Done()
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := b.listener.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) || b.isClosed() {
+				return
+			}
+			// 遇到 EMFILE 等瞬时 Accept 故障时短暂退避重试，避免整座本地代理桥提前静默死亡。
+			timer := time.NewTimer(backoff)
+			select {
+			case <-b.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
+			continue
 		}
+		backoff = 5 * time.Millisecond
 		select {
 		case b.connSem <- struct{}{}:
 		default:
@@ -348,7 +375,8 @@ func resolveConnectTarget(req *http.Request) string {
 }
 
 func (b *cliProxyBridge) handleClient(client net.Conn) {
-	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
+	// 鉴权前读头采用 3 秒短超时，压缩未鉴权半开慢连接占槽时间。
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
 	reader := bufio.NewReader(client)
 	req, err := http.ReadRequest(reader)
 	if err != nil {
@@ -405,7 +433,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 		if strings.EqualFold(targetURL.Scheme, "https") {
 			defaultPort = "443"
 		}
-		hostPort = net.JoinHostPort(hostPort, defaultPort)
+		hostPort = net.JoinHostPort(strings.Trim(hostPort, "[]"), defaultPort)
 	}
 	target, ok := isAllowedCLIProxyTarget(hostPort, b.allowTestTarget)
 	if !ok {
@@ -451,7 +479,9 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 		return
 	}
 	defer resp.Body.Close()
+	_ = client.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	_ = resp.Write(client)
+	_ = client.SetWriteDeadline(time.Time{})
 }
 
 // 懒握手拨号可能在首次写入时才失败。只要写出过字节，就不能仅凭本机连接错误排除云端收到申请。
@@ -592,8 +622,12 @@ func (b *cliProxyBridge) pipeBiDirectionalGuarded(client, upstream net.Conn, buf
 		_ = client.SetDeadline(time.Now().Add(200 * time.Millisecond))
 		_ = upstream.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 	} else {
-		// 读协程先结束：仅对 client 设读截止防写协程挂死，绝不对未转发字节的 upstream 强施 200ms 写死线砍断慢懒握手。
+		// 读协程先结束：对 client 设读截止防写协程挂死；仅在已向白名单上游转发字节后才对 upstream 设写截止，
+		// 绝不对尚未转发字节的 upstream 强施 200ms 写死线而误砍慢懒握手。
 		_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if b.forwardedUpstream.Load() {
+			_ = upstream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		}
 	}
 	<-done
 }
