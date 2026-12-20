@@ -137,7 +137,7 @@ func (s *Service) handleJSONMediaForward(
 	defer releaseMediaBudget()
 
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
-	// 视频模态通过 EffectiveUpstreamTimeout 强制保底 >=600s（防 412s 长视频冷推撞死在 300s 报 502）
+	// 视频与图像模态通过 EffectiveUpstreamTimeout 均强制保底 >=600s（防长视频与 65B 超大生图旗舰首图冷推撞死在 300s 报 502）
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, modality)
 	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 

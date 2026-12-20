@@ -8,9 +8,12 @@ package workbench
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,15 +30,82 @@ func (e *pythonCaptureExec) Exec(_ context.Context, _ NodeTarget, _ string, code
 	return ExecOutput{ExitCode: 0, Stdout: "OK\n"}, nil
 }
 
+var (
+	localPythonCacheMu sync.Mutex
+	localPythonCache   = map[string]string{}
+)
+
 func findLocalPython(t *testing.T) string {
 	t.Helper()
-	for _, cand := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(cand); err == nil {
-			return p
+	pathEnv := os.Getenv("PATH")
+	localPythonCacheMu.Lock()
+	if cached, ok := localPythonCache[pathEnv]; ok {
+		localPythonCacheMu.Unlock()
+		if cached == "" {
+			t.Skip("本机未安装可用的 Python 3，跳过脚本解释执行验证")
+		}
+		return cached
+	}
+	localPythonCacheMu.Unlock()
+
+	found := ""
+	probe := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		// 跳过 Windows 应用商店零字节 python3.exe/python.exe 别名占位符，仅采纳真实可运行的 Python 3 解释器。
+		return exec.Command(p, "-c", "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)").Run() == nil
+	}
+	seen := map[string]struct{}{}
+	tryCandidate := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		if _, dup := seen[p]; dup {
+			return false
+		}
+		seen[p] = struct{}{}
+		return probe(p)
+	}
+	names := []string{"python3", "python"}
+	exts := []string{""}
+	if runtime.GOOS == "windows" {
+		exts = []string{".exe", ".cmd", ".bat", ""}
+	}
+	for _, cand := range names {
+		if p, err := exec.LookPath(cand); err == nil && tryCandidate(p) {
+			found = p
+			break
+		}
+		// 若 PATH 首项命中 WindowsApps 假占位符，继续向后扫描 PATH 全部目录查找真实解释器。
+		for _, dir := range filepath.SplitList(pathEnv) {
+			if dir == "" {
+				continue
+			}
+			for _, ext := range exts {
+				full := filepath.Join(dir, cand+ext)
+				if info, statErr := os.Stat(full); statErr == nil && !info.IsDir() && tryCandidate(full) {
+					found = full
+					break
+				}
+			}
+			if found != "" {
+				break
+			}
+		}
+		if found != "" {
+			break
 		}
 	}
-	t.Skip("本机未安装 Python，跳过脚本解释执行验证")
-	return ""
+
+	localPythonCacheMu.Lock()
+	localPythonCache[pathEnv] = found
+	localPythonCacheMu.Unlock()
+
+	if found == "" {
+		t.Skip("本机未安装可用的 Python 3，跳过脚本解释执行验证")
+	}
+	return found
 }
 
 func TestR6WorkbenchDeletePathNeverFollowsSymlinkToRmtreeTargetDir(t *testing.T) {
@@ -109,7 +179,7 @@ def fake_unlink(p):
 def fake_rmtree(p):
     ACTIONS.append('RMTREE:' + posixpath.normpath(p))
 
-script = sys.stdin.read()
+script = sys.stdin.buffer.read().decode('utf-8')
 with mock.patch.object(os, 'sep', '/'), \
      mock.patch.object(os, 'supports_dir_fd', set()), \
      mock.patch.object(os, 'path', posixpath), \
@@ -126,7 +196,8 @@ with mock.patch.object(os, 'sep', '/'), \
     for a in ACTIONS:
         print(a)
 `
-		cmd := exec.Command(pyBin, "-c", harness)
+		// 显式开启 UTF-8 模式并以二进制缓冲解码标准输入，避免中文 Windows / Git Bash 未设 PYTHONUTF8 时按 GBK 解码内含中文注释的脚本文本触发代理项报错。
+		cmd := exec.Command(pyBin, "-X", "utf8", "-c", harness)
 		cmd.Stdin = strings.NewReader(capExec.lastCode)
 		var outBuf bytes.Buffer
 		cmd.Stdout = &outBuf

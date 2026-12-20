@@ -13,6 +13,8 @@ const (
 	DefaultTimeoutSeconds = 300
 	// MaxTimeoutSeconds 网关全局配置允许的最大上游超时秒数（3600 秒适配超长高帧率视频任务）。
 	MaxTimeoutSeconds = 3600
+	// MinImageTimeoutSeconds 图像生成模态强制保底超时秒数（600 秒，防 MiniMax-H3-Image 等 65B 超大旗舰首图冷推 300s 撞超时）。
+	MinImageTimeoutSeconds = 600
 	// MinVideoTimeoutSeconds 视频生成模态强制保底超时秒数（600 秒，防 MiniMax-H3 等长视频冷推 300.05s 被误杀）。
 	MinVideoTimeoutSeconds = 600
 	// MaxAudioVoiceChars 语音与音乐合成音色/曲风描述最大允许字符数。

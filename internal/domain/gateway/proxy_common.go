@@ -308,11 +308,18 @@ func writeUpstreamStatusError(w http.ResponseWriter, upErr *UpstreamStatusError)
 	writeOpenAIError(w, upErr.StatusCode, upErr.Message, errType, errCode)
 }
 
-// EffectiveUpstreamTimeout 计算各模态实际生效的上游超时时长：视频模态强制保底 >= 600 秒。
+// EffectiveUpstreamTimeout 计算各模态实际生效的上游超时时长：视频与图像模态均强制保底 >= 600 秒。
 func EffectiveUpstreamTimeout(cfgTimeoutSec int, modality string) time.Duration {
 	sec := max(5, cfgTimeoutSec)
-	if strings.EqualFold(strings.TrimSpace(modality), "video") && sec < MinVideoTimeoutSeconds {
-		sec = MinVideoTimeoutSeconds
+	switch strings.ToLower(strings.TrimSpace(modality)) {
+	case "video":
+		if sec < MinVideoTimeoutSeconds {
+			sec = MinVideoTimeoutSeconds
+		}
+	case "image":
+		if sec < MinImageTimeoutSeconds {
+			sec = MinImageTimeoutSeconds
+		}
 	}
 	return time.Duration(sec) * time.Second
 }

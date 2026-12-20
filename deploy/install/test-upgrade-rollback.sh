@@ -814,10 +814,127 @@ UNIT
   ) >"$state/out-prune" 2>&1
   grep -Fxq 'MemoryHigh=1536M' "$unit" && grep -Fxq 'MemoryMax=2048M' "$unit" ||
     { echo "S65-4c 失败：历史官方单元未自动刷新内存封顶：$(cat "$unit")" >&2; exit 1; }
+  if [[ ! -x /opt/colab-nexus/.venv/bin/colab ]]; then
+    grep -Fxq "Environment=COLAB_NEXUS_CLI_BIN=$app/cli/bin/colab" "$unit" ||
+      { echo "S65-4c 失败：新旧 CLI 均不存在时未按默认写入 \$app/cli/bin/colab：$(cat "$unit")" >&2; exit 1; }
+  fi
   remain=$(find "$backup_dir" -mindepth 1 -maxdepth 1 -type d -name 'upgrade-*' | wc -l)
   [[ $remain == 2 ]] ||
     { echo "S65-4c 失败：备份裁剪未按 COLAB_FLEET_BACKUP_KEEP=2 保留 2 份，实际剩 $remain 份" >&2; exit 1; }
   echo '通过 S65-4：升级备份空间预检、切换前失败防泄漏、份数轮转裁剪与历史官方单元内存封顶自动刷新'
+
+  # S65-4d：验证 SE-OPS-02 刷新单元时保留可用的历史 COLAB_NEXUS_CLI_BIN、二次升级幂等，以及新 CLI 就位后切换回 $app/cli/bin/colab。
+  cli_state=$work/s65-unit-cli-preserve
+  cli_app=$cli_state/app cli_data=$cli_state/data cli_conf=$cli_state/conf cli_tmp=$cli_state/tmp cli_bak=$cli_state/backups
+  cli_unit=$cli_state/colab-nexus-v2.service
+  legacy_cli=$cli_state/opt/colab-nexus/.venv/bin/colab
+  mkdir -p "$cli_app" "$cli_data" "$cli_conf" "$cli_tmp" "$cli_bak" "$(dirname "$legacy_cli")"
+  printf '#!/bin/sh\nexit 0\n' >"$legacy_cli"
+  chmod 0755 "$legacy_cli"
+  for key in repo port mode; do printf '%s\n' "${!key}" >"$cli_conf/$key"; done
+  printf 'v1.0.0\n' >"$cli_conf/tag"; printf 'v1.0.0\n' >"$cli_app/colab-nexus"
+  printf 'v2.0.0\n' >"$cli_tmp/binary"; printf '#!/usr/bin/env bash\n' >"$cli_tmp/install.sh"
+  python3 -I - "$cli_data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+  # 4d-1：$app/cli/bin/colab 不存在，旧单元指向存在的旧可执行路径 -> 保留旧路径并补齐 MemoryHigh/MemoryMax。
+  cat >"$cli_unit" <<UNIT
+[Unit]
+Description=星穹算力台
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=$user
+Group=$user
+WorkingDirectory=$cli_app
+Environment=HOME=$cli_data
+Environment=COLAB_NEXUS_HOST=127.0.0.1
+Environment=COLAB_NEXUS_PORT=$port
+Environment=COLAB_NEXUS_MODE=$mode
+Environment=COLAB_NEXUS_DATA_DIR=$cli_data
+Environment=COLAB_NEXUS_CLI_BIN=$legacy_cli
+Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
+Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
+ExecStart=$cli_app/colab-nexus serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+  (
+    set -euo pipefail
+    app=$cli_app data=$cli_data conf=$cli_conf tmp=$cli_tmp backup_dir=$cli_bak unit=$cli_unit
+    say() { printf '%s\n' "$*"; }
+    save() { printf '%s\n' "$2" >"$conf/$1"; }
+    systemctl() { printf '%s\n' "$1" >>"$cli_state/ctl-1"; return 0; }
+    wait_health() { return 0; }
+    upgrade
+  ) >"$cli_state/out-1" 2>&1
+  grep -Fxq "Environment=COLAB_NEXUS_CLI_BIN=$legacy_cli" "$cli_unit" ||
+    { echo "S65-4d-1 失败：新 CLI 不存在时误覆写了可用旧 CLI 路径：$(cat "$cli_unit")" >&2; exit 1; }
+  grep -Fxq 'MemoryHigh=1536M' "$cli_unit" && grep -Fxq 'MemoryMax=2048M' "$cli_unit" ||
+    { echo "S65-4d-1 失败：保留旧 CLI 路径时未补齐内存封顶：$(cat "$cli_unit")" >&2; exit 1; }
+  grep -Fxq 'daemon-reload' "$cli_state/ctl-1" ||
+    { echo "S65-4d-1 失败：首次刷新单元未触发 daemon-reload" >&2; exit 1; }
+
+  # 4d-2：相同状态下二次升级 -> cmp -s 命中，幂等不重复刷写单元、不重复触发 daemon-reload。
+  printf 'v2.0.1\n' >"$cli_tmp/binary"
+  (
+    set -euo pipefail
+    app=$cli_app data=$cli_data conf=$cli_conf tmp=$cli_tmp backup_dir=$cli_bak unit=$cli_unit
+    tag=v2.0.1
+    say() { printf '%s\n' "$*"; }
+    save() { printf '%s\n' "$2" >"$conf/$1"; }
+    systemctl() { printf '%s\n' "$1" >>"$cli_state/ctl-2"; return 0; }
+    wait_health() { return 0; }
+    upgrade
+  ) >"$cli_state/out-2" 2>&1
+  if grep -Fxq 'daemon-reload' "$cli_state/ctl-2"; then
+    echo "S65-4d-2 失败：已保留旧 CLI 且补齐内存封顶的单元在二次升级时未命中幂等跳过，重复执行了 daemon-reload" >&2
+    exit 1
+  fi
+  grep -Fxq "Environment=COLAB_NEXUS_CLI_BIN=$legacy_cli" "$cli_unit" ||
+    { echo "S65-4d-2 失败：二次升级后旧 CLI 路径被篡改：$(cat "$cli_unit")" >&2; exit 1; }
+
+  # 4d-3：当 $app/cli/bin/colab 存在且可执行，且旧单元指向官方历史路径 /opt/colab-nexus/.venv/bin/colab -> 升级后切换为 $app/cli/bin/colab。
+  mkdir -p "$cli_app/cli/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$cli_app/cli/bin/colab"
+  chmod 0755 "$cli_app/cli/bin/colab"
+  sed -i "s|Environment=COLAB_NEXUS_CLI_BIN=$legacy_cli|Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus/.venv/bin/colab|" "$cli_unit"
+  printf 'v2.0.2\n' >"$cli_tmp/binary"
+  (
+    set -euo pipefail
+    app=$cli_app data=$cli_data conf=$cli_conf tmp=$cli_tmp backup_dir=$cli_bak unit=$cli_unit
+    tag=v2.0.2
+    say() { printf '%s\n' "$*"; }
+    save() { printf '%s\n' "$2" >"$conf/$1"; }
+    systemctl() { printf '%s\n' "$1" >>"$cli_state/ctl-3"; return 0; }
+    wait_health() { return 0; }
+    upgrade
+  ) >"$cli_state/out-3" 2>&1
+  grep -Fxq "Environment=COLAB_NEXUS_CLI_BIN=$cli_app/cli/bin/colab" "$cli_unit" ||
+    { echo "S65-4d-3 失败：新 CLI 就位后未切换回 \$app/cli/bin/colab：$(cat "$cli_unit")" >&2; exit 1; }
+  grep -Fxq 'MemoryHigh=1536M' "$cli_unit" && grep -Fxq 'MemoryMax=2048M' "$cli_unit" ||
+    { echo "S65-4d-3 失败：切换新 CLI 后丢失内存封顶：$(cat "$cli_unit")" >&2; exit 1; }
+  echo '通过 S65-4d：SE-OPS-02 保留可用历史 COLAB_NEXUS_CLI_BIN、二次升级幂等与新 CLI 就位后自动切换'
 
   # CL64-B10-P1-3：显式回滚正在执行 rollback_database 时收到 SIGTERM，upgrade_phase 已切为 rolling_back，cleanup() 绝不得重入二次回滚。
   state=$work/cl64-explicit-rollback-no-reentry

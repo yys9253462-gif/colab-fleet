@@ -173,6 +173,15 @@ func TestVideoTimeoutFloor600AndHigherConfigLimit3600(t *testing.T) {
 	if got := gateway.EffectiveUpstreamTimeout(900, "video"); got != 900*time.Second {
 		t.Fatalf("更高配置 900s 下视频超时应采用 900s，实际 %v", got)
 	}
+	if got := gateway.EffectiveUpstreamTimeout(300, "image"); got != 600*time.Second {
+		t.Fatalf("300s 配置下生图超时底线必须为 600s，实际 %v", got)
+	}
+	if got := gateway.EffectiveUpstreamTimeout(60, "image"); got != 600*time.Second {
+		t.Fatalf("60s 配置下生图超时底线必须为 600s，实际 %v", got)
+	}
+	if got := gateway.EffectiveUpstreamTimeout(900, "image"); got != 900*time.Second {
+		t.Fatalf("更高配置 900s 下生图超时应采用 900s，实际 %v", got)
+	}
 	if got := gateway.EffectiveUpstreamTimeout(300, "chat"); got != 300*time.Second {
 		t.Fatalf("对话模态保持 300s 配置，实际 %v", got)
 	}

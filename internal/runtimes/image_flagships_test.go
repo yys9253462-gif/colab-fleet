@@ -99,7 +99,9 @@ ns["MODEL_ID"] = "MiniMaxAI/MiniMax-H3-Image"
 ns["_PIPELINE_CLS_NAME"] = "MiniMaxH3ImageModularPipeline"
 ns["DEFAULT_STEPS"] = 6
 kw_h3 = ns["_build_image_call_kwargs"](FakeMod(), "mountain", 1025, 1025, pipe_kind="modular_minimax_h3_image")
-assert kw_h3["width"] == 1024 and kw_h3["height"] == 1024 and kw_h3["output"] == "images" and "num_inference_steps" not in kw_h3, kw_h3
+assert kw_h3["width"] == 1024 and kw_h3["height"] == 1024 and kw_h3["output"] == "images" and kw_h3["num_inference_steps"] == 6, kw_h3
+kw_h3_override = ns["_build_image_call_kwargs"](FakeMod(), "mountain", 1344, 768, req_steps=12, pipe_kind="modular_minimax_h3_image")
+assert kw_h3_override["width"] == 1344 and kw_h3_override["height"] == 768 and kw_h3_override["num_inference_steps"] == 12, kw_h3_override
 
 # 5. ERNIE-Image (use_pe) + Krea-2-Raw + Ideogram-4.6-dev
 class FakeErnie:

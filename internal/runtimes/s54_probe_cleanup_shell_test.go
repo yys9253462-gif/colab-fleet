@@ -283,12 +283,15 @@ func TestS55M2201HealthProbePurePOSIXDashCompat(t *testing.T) {
 		t.Errorf("health_probe.sh 仍包含 bash 专属切片语法 ${RESP_BODY:0:...}，在 POSIX dash 下会报 Bad substitution 崩溃")
 	}
 
+	// Windows Git Bash（MSYS2）自带的 /usr/bin/dash 管道与路径语义与真实 Linux dash 不兼容，
+	// 非 Linux 平台仅执行上方静态语法回归阻断；Linux/WSL 上继续强制实跑真实 dash -n 与 dash -s。
+	if runtime.GOOS != "linux" {
+		return
+	}
+
 	dashBin, lookErr := exec.LookPath("dash")
 	if lookErr != nil {
-		if runtime.GOOS == "linux" {
-			t.Skip("当前 Linux 环境未安装 dash，跳过 dash 实跑验证")
-		}
-		return
+		t.Skip("当前 Linux 环境未安装 dash，跳过 dash 实跑验证")
 	}
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("缺少 curl")

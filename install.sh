@@ -3732,6 +3732,35 @@ PY
   fi
   # 若现有主服务单元匹配官方任意历史模板（含初代、v2.2.x 已加固无内存封顶版及 CLI 路径历史漂移版）且无手工自定义项，随升级原子刷新加固配置与内存封顶（SE-OPS-02）。
   if [[ -n ${unit:-} && -f $unit && ! -L $unit ]]; then
+    local target_cli_bin="$app/cli/bin/colab" existing_cli_bin=''
+    # 当标准目录 $app/cli/bin/colab 尚未就位（不存在或不可执行）时，若现网单元指向一个真实存在且可执行的历史 CLI 路径，则予以保留，避免升级后 CLI 失效。
+    if [[ ! -f $target_cli_bin || ! -x $target_cli_bin ]]; then
+      existing_cli_bin=$(python3 -I - "$unit" <<'PY'
+import os, pathlib, stat, sys
+lines = [ln.strip() for ln in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()]
+vals = [ln[len("Environment=COLAB_NEXUS_CLI_BIN="):] for ln in lines if ln.startswith("Environment=COLAB_NEXUS_CLI_BIN=")]
+if len(vals) != 1:
+    sys.exit(0)
+raw = vals[0].strip()
+if not raw or not raw.startswith("/") or any(ch in raw for ch in ("\r", "\n", "\x00")):
+    sys.exit(0)
+try:
+    real = os.path.realpath(raw)
+    st = os.stat(real)
+except OSError:
+    sys.exit(0)
+if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK):
+    sys.exit(0)
+# 若旧路径为符号链接，要求解析后的真实可执行文件不可被同组或其他用户写入，防链接劫持。
+if os.path.islink(raw) and (st.st_mode & 0o022):
+    sys.exit(0)
+print(raw)
+PY
+      ) || existing_cli_bin=''
+      if [[ -n $existing_cli_bin ]]; then
+        target_cli_bin=$existing_cli_bin
+      fi
+    fi
     local target_unit="$tmp/unit.target"
     cat > "$target_unit" <<UNIT
 [Unit]
@@ -3747,7 +3776,7 @@ Environment=COLAB_NEXUS_HOST=127.0.0.1
 Environment=COLAB_NEXUS_PORT=$port
 Environment=COLAB_NEXUS_MODE=$mode
 Environment=COLAB_NEXUS_DATA_DIR=$data
-Environment=COLAB_NEXUS_CLI_BIN=$app/cli/bin/colab
+Environment=COLAB_NEXUS_CLI_BIN=$target_cli_bin
 Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
 Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
 ExecStart=$app/colab-nexus serve
@@ -3767,9 +3796,9 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 UNIT
-    if ! cmp -s -- "$unit" "$target_unit" && python3 -I - "$unit" "$user" "$app" "$data" "$port" "$mode" <<'PY'
+    if ! cmp -s -- "$unit" "$target_unit" && python3 -I - "$unit" "$user" "$app" "$data" "$port" "$mode" "$existing_cli_bin" <<'PY'
 import pathlib, sys
-unit_path, user, app, data, port, mode = sys.argv[1:7]
+unit_path, user, app, data, port, mode, existing_cli_bin = sys.argv[1:8]
 raw_lines = [ln.strip() for ln in pathlib.Path(unit_path).read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
 base_required = [
     "[Unit]",
@@ -3804,11 +3833,16 @@ known_optional = set([
     "Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus-v2/cli/bin/colab",
     "TimeoutStopSec=15",
     "LimitNOFILE=65536",
+    "MemoryHigh=1536M",
+    "MemoryMax=2048M",
     "ProtectSystem=full",
     "ProtectKernelTunables=true",
     "ProtectKernelModules=true",
     "ProtectControlGroups=true",
 ])
+# 当新 CLI 未就位且目标单元已原样保留现网可用的历史 CLI 路径时，放行该行以便补齐官方内存封顶且二次升级完全幂等。
+if existing_cli_bin:
+    known_optional.add(f"Environment=COLAB_NEXUS_CLI_BIN={existing_cli_bin}")
 allowed = set(base_required) | known_optional
 # 必须包含全部基础官方行，且不出现任何官方模板之外的手工改写行（例如自定义 MemoryMax/MemoryHigh）。
 ok = set(base_required).issubset(set(raw_lines)) and set(raw_lines).issubset(allowed) and len(raw_lines) == len(set(raw_lines))

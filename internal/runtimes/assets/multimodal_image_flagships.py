@@ -189,10 +189,9 @@ def _build_flagship_image_kwargs(
         kw: Dict[str, Any] = {
             "width": _align_multiple(w, 32, lo=512, hi=2048),
             "height": _align_multiple(h, 32, lo=512, hi=2048),
+            "num_inference_steps": max(1, int(req_steps if req_steps is not None else DEFAULT_STEPS)),
             "output": "images",
         }
-        if req_steps is not None:
-            kw["num_inference_steps"] = max(1, int(req_steps))
         return kw
 
     if pipe_kind in {"modular_flux3_distilled", "modular_flux3"} or cls_name in {"Flux3DistilledModularPipeline", "Flux3ModularPipeline"} or "flux-3-image" in low_id:
