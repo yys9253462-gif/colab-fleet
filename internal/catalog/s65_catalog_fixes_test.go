@@ -9,10 +9,10 @@ import (
 // 1. P1-058 / A23-01 & P2-046 / A19-04：ValidateRequest 统一纳入 instructions 校验，阻断不支持指令模型静默吞参数；
 // 2. P2-053 / A23-05：CosyVoice3 移除了 voice="description"，拒绝无参考录音的任意描述文本；
 // 3. P2-054 / A23-06：ValidateInferenceSteps 兼容 MiniMax-H3 短名与组织前缀镜像仓；
-// 4. M-AUD-12：ACE-Music/Ace-Step1.5 规范仓名（含新旧兼容）、Kandinsky-5.0 忽略冗余权重、SDXL-Turbo 去除无效 *.bin、WorkflowSpec.TrustRemoteCode 解析与导出、ExpectedBuiltinCount==71。
+// 4. M-AUD-12：ACE-Music/Ace-Step1.5 规范仓名（含新旧兼容）、Kandinsky-5.0 忽略冗余权重、SDXL-Turbo 去除无效 *.bin、WorkflowSpec.TrustRemoteCode 解析与导出、ExpectedBuiltinCount==74（v2.2.67 扩容 3 款 Muse Glimmer 1.5）。
 func TestS65CatalogFixesAndModelAudit12(t *testing.T) {
-	if ExpectedBuiltinCount != 71 {
-		t.Fatalf("ExpectedBuiltinCount 应为 71，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 74 {
+		t.Fatalf("ExpectedBuiltinCount 应为 74，实际=%d", ExpectedBuiltinCount)
 	}
 	cat := MustLoad()
 	if got := cat.Len(); got != ExpectedBuiltinCount {

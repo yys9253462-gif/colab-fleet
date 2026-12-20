@@ -515,7 +515,8 @@ func (c *Client) doTunnelRequestWithReceipt(ctx context.Context, method, path st
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusPartialContent {
 		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, string(rawBody))
-		apiErr.unstructuredBody = isUnstructuredTunnelErrorBody(rawBody, resp.Header.Get("Content-Type"))
+		apiErr.unstructuredBody = isUnstructuredTunnelErrorBody(rawBody, resp.Header.Get("Content-Type")) &&
+			!isGoogleNativeTunnelRejectionPage(resp.StatusCode, rawBody)
 		return nil, apiErr
 	}
 	return StripXSSIPrefix(rawBody), nil
@@ -538,6 +539,28 @@ func isUnstructuredTunnelErrorBody(rawBody []byte, contentType string) bool {
 		strings.Contains(lower, "<head") ||
 		strings.Contains(lower, "<body") ||
 		strings.Contains(lower, "<title")
+}
+
+// isGoogleNativeTunnelRejectionPage 识别谷歌前端（GFE/ESF）在同步隧道明确拒单时返回的标准 HTML 错误页
+// （例如 /tun/m/assign 无库存返回的 "Error 503 (Service Unavailable)!!1 503. That’s an error. That’s all we know."）。
+// 仅限明确业务拒单状态码（503/429/412/400），绝不豁免 401/403/404 与 500/502/504，
+// 且要求同时匹配谷歌独有双签名与对应状态码，确保第三方反代伪造 HTML 仍被严格拦截进待核对。
+func isGoogleNativeTunnelRejectionPage(statusCode int, rawBody []byte) bool {
+	switch statusCode {
+	case http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusPreconditionFailed, http.StatusBadRequest:
+	default:
+		return false
+	}
+	readable := extractReadableErrorBody(string(rawBody))
+	if readable == "" {
+		return false
+	}
+	norm := strings.NewReplacer("\u2019", "'", "\u2018", "'").Replace(strings.ToLower(readable))
+	if !strings.Contains(norm, "that's an error.") || !strings.Contains(norm, "that's all we know.") {
+		return false
+	}
+	codeStr := fmt.Sprintf("%d", statusCode)
+	return strings.Contains(norm, "error "+codeStr) || strings.Contains(norm, codeStr+".")
 }
 
 func extractReadableErrorBody(rawBody string) string {

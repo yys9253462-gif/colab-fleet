@@ -16,8 +16,8 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（含 17 款生图旗舰与 18 款语音/方言/音乐/ASR 配方）。
-const ExpectedBuiltinCount = 71
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=18、uncensored=13、image=17、video=8、audio=18）。
+const ExpectedBuiltinCount = 74
 
 var manifestOrder = []string{
 	"models/llm.yaml",
@@ -44,7 +44,7 @@ var validEngines = map[Engine]bool{
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 71 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 74 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -133,10 +133,19 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 71 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 74 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
+	}
+	for _, museID := range []string{
+		"model-muse-glimmer-15-30b",
+		"model-muse-glimmer-15-30b-gguf",
+		"model-muse-glimmer-15-30b-uncensored-gguf",
+	} {
+		if _, ok := cat.Get(museID); !ok {
+			return fmt.Errorf("缺少核心 2026-12 智能体旗舰 %s", museID)
+		}
 	}
 	qwen4Unc, ok := cat.Get("model-qwen4-35b-a3b-uncensored")
 	if !ok {

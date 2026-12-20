@@ -124,6 +124,8 @@ def _family_candidates(low):
         else:
             t_cands = ("glm45", "glm47", "glm4", "hermes")
         want_prefix = True
+    elif "muse" in repo and "glimmer" in repo:
+        r_cands, t_cands, want_prefix = ("muse_glimmer", "muse"), ("muse_glimmer", "muse", "hermes"), True
     elif "minimax" in repo:
         r_cands, t_cands, want_prefix = ("minimax_m3", "minimax_m2", "deepseek_r1"), ("minimax_m3", "minimax_m2", "hermes"), True
     elif "kimi" in repo:

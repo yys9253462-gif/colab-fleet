@@ -124,6 +124,9 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 	case "qwen/qwen4-35b-a3b-fp8", "openuncensored/qwen4-35b-a3b-uncensored": // 96ea0a85、0b86787a
 		// vLLM 的 QSA 索引器每 4 个位置存 1 个 BF16 压缩键；另留 4 个原键的环形缓冲及 MRoPE 位置。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256) + 10*128*2/4, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128) + 10*4*(128*2+3*8)}
+	case "meta-models/muse-glimmer-1.5-30b", "unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
+		// 52 层中 13 层全注意力、39 层滑窗 2048，每层 2 个 KV 头、头维 128。
+		p = cacheLayout{fullBytesPerToken: attentionBytes(13, 2, 128), slidingBytesPerToken: attentionBytes(39, 2, 128), slidingWindow: 2048}
 	default:
 		return cacheLayout{}, false
 	}
@@ -145,7 +148,7 @@ func modelGGUFWeightGiB(rec RecipeOut, params map[string]any, quantTag string) (
 		switch tag {
 		case "BF16", "F16", "IQ1_M", "IQ1_S", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "Q2_K", "Q2_K_XL",
 			"Q3_K_M", "Q3_K_S", "Q3_K_XL", "Q4_K_M", "Q4_K_S", "Q4_K_XL", "Q5_K", "Q5_K_M", "Q5_K_S",
-			"Q6_K", "Q8_0", "UD-IQ1_M", "UD-IQ1_S", "UD-Q4_K_XL", "MXFP4":
+			"Q6_K", "Q8_0", "UD-IQ1_M", "UD-IQ1_S", "UD-Q4_K_XL", "UD-Q5_K_M", "UD-Q6_K_XL", "MXFP4", "NVFP4":
 			size = sizes["default"]
 		default:
 			return 0, false

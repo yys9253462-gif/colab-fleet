@@ -1617,7 +1617,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 71 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 74 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;

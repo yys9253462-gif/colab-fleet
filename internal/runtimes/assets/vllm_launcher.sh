@@ -57,7 +57,7 @@ __nexus_run_uv_pip() {
   elif python3 -m uv --version >/dev/null 2>&1; then python3 -m uv pip install --system "$@"
   else return 127; fi
 }
-__nexus_is_frontier_model() { printf "%s" "${NEXUS_CHECK_MODEL_ID:-}" | grep -qiE '(qwen[-_]?4|qwen[-_]?3\.8|step[-_]?5)'; }
+__nexus_is_frontier_model() { printf "%s" "${NEXUS_CHECK_MODEL_ID:-}" | grep -qiE '(qwen[-_]?4|qwen[-_]?3\.8|step[-_]?5|muse[-_]?glimmer)'; }
 __nexus_install_nightly_vllm() {
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q -U uv || true
   local NIGHTLY_URL="https://wheels.vllm.ai/nightly" NEXUS_WHL_LOCAL="" install_rc=0 had_vllm=0 uv_tb="" uv_h=""

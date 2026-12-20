@@ -1,7 +1,7 @@
 import contextlib, errno, glob, os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
-EXCLUDE_TOKEN_RE = re.compile(r"(?:^|[/_.-])(?:patch|draft|lora|adapter|mtp|dspark|eagle|mmproj|vocab|key)(?:$|[/_.-])", re.IGNORECASE)
+EXCLUDE_TOKEN_RE = re.compile(r"(?:^|[/_.-])(?:patch|draft|dflash|lora|adapter|mtp|dspark|eagle|mmproj|vocab|key)(?:$|[/_.-])", re.IGNORECASE)
 SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 MAIN_WEIGHT_MIN_BYTES, TINY_PATCH_MAX_BYTES = 2 * (1024 ** 3), 100 * 1024 * 1024
 FALLBACK_ORDER = ("Q4_K_M", "Q4_K_S", "IQ4_XS", "Q5_K_M", "Q3_K_M", "IQ3_S", "Q2_K", "IQ2_XXS", "UD-IQ1_M", "UD-IQ1_S", "IQ1_S", "IQ1_M", "Q6_K", "Q8_0")

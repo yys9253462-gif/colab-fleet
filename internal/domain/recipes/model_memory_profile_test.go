@@ -61,6 +61,7 @@ func TestCacheGrowthByArchitecture(t *testing.T) {
 		{"unsloth/Qwen4-35B-A3B-GGUF", 25600},
 		{"Qwen/Qwen4-35B-A3B-FP8", 21120},
 		{"nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", 6144},
+		{"meta-models/Muse-Glimmer-1.5-30B", 13312},
 	} {
 		rec := RecipeOut{ModelRepo: tt.repo, Category: "llm"}
 		short, ok := modelKVCacheGiB(rec, nil, 16384, 1)

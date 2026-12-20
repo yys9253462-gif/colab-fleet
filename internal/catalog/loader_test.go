@@ -24,8 +24,8 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 
 	// 验证五大分类精确分布（音频分类包含 14 款语音合成/克隆/音乐 + 4 款开源语音转写 ASR）
 	wantCounts := map[string]int{
-		"llm":        16,
-		"uncensored": 12,
+		"llm":        18,
+		"uncensored": 13,
 		"image":      17,
 		"video":      8,
 		"audio":      18,

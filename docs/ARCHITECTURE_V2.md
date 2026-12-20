@@ -2,7 +2,7 @@
 
 ## 运行方式
 
-Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、71 款 YAML 配方（`llm` 16、`uncensored` 12、`image` 17、`video` 8、`audio` 18）、远端脚本和数据库迁移。默认 `all` 角色在一个进程中提供面板、推理网关和后台任务，数据存入 SQLite。代理拨号由内嵌的 sing-box 处理。使用 Colab 云卡还需要官方 CLI。
+Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、74 款 YAML 配方（`llm` 18、`uncensored` 13、`image` 17、`video` 8、`audio` 18）、远端脚本和数据库迁移。默认 `all` 角色在一个进程中提供面板、推理网关和后台任务，数据存入 SQLite。代理拨号由内嵌的 sing-box 处理。使用 Colab 云卡还需要官方 CLI。
 
 需要独立扩展时，用 `COLAB_NEXUS_ROLE` 分别启动 `control`、`gateway` 和 `worker`。共享 PostgreSQL 存储和 Redis 消息及互斥锁的配置见[多实例部署说明](../deploy/README.md#从源码构建)。多个实例需要使用同一主密钥。
 

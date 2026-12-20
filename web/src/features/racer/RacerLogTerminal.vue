@@ -381,7 +381,7 @@ function shortClock(iso: string): string {
 
 function cleanLogMessage(raw: string): string {
   return raw
-    .replace(/!!1\s*503\.\s*That's an error\.\s*That's all we know\.?/gi, "")
+    .replace(/!!1\s*503\.\s*That['’]s an error\.\s*(?:.*?That['’]s all we know\.?)?/gi, "")
     .replace(/Error\s*503\s*\(Service Unavailable\)/gi, "Colab 暂时无法分配（503）")
     .replace(/:\s*$/g, "")
     .trim();

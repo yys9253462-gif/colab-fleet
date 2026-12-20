@@ -23,6 +23,10 @@ func parseModelsYAML(src, filename string) ([]ModelSpec, error) {
 			if cur.Workflow.ServicePort == 0 && cur.Workflow.Port > 0 {
 				cur.Workflow.ServicePort = cur.Workflow.Port
 			}
+			if strings.TrimSpace(cur.Workflow.HealthPath) == "" &&
+				(cur.Workflow.Engine == string(EngineVLLM) || cur.Workflow.Engine == string(EngineLlamaServer)) {
+				cur.Workflow.HealthPath = "/v1/models"
+			}
 			models = append(models, *cur)
 			cur = nil
 		}
