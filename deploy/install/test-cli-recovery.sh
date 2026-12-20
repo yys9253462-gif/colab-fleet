@@ -151,4 +151,12 @@ check '首次断网不能误报就绪' test "$result" != 0
 mv "$fixture/offline" "$fixture/reconnected"
 run
 check '恢复联网后可重试' test "$result" == 0
+# S65（S64-A33-06）：系统 Python >=3.12 下若 $app/cli/bin/python 为悬空断链，install_cli 须在调 venv 前清理损坏目录。
+init current s65-dangling-venv
+touch "$fixture/venv-ready"
+mkdir -p "$app/cli/bin"
+ln -s /nonexistent/python3.11 "$app/cli/bin/python"
+touch "$app/cli/stale-marker"
+run
+check 'S65 断链虚拟环境重建前自动清理并恢复' test "$result" == 0 -a ! -e "$app/cli/stale-marker"
 (( failed == 0 ))

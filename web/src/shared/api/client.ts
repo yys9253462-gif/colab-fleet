@@ -322,7 +322,7 @@ export async function apiFetch<T>(
 
   if (!res.ok) {
     const fieldErrors = extractValidationErrors(parsed);
-    const detail = translateHttpError(res.status, parsed, rawText);
+    const detail = translateHttpError(res.status, parsed, rawText, path);
     const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("Retry-After"), parsed);
     throw new ApiError(res.status, detail, fieldErrors, retryAfterSeconds);
   }

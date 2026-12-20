@@ -94,6 +94,11 @@ func (s *Service) UpdateDeploymentTuning(ctx context.Context, depID string, cfg 
 			return RecipeDeploymentOut{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 		}
 	}
+	if cfg.Frames != nil {
+		if err := catalog.ValidateInferenceFrames(dep.ModelName, *cfg.Frames); err != nil {
+			return RecipeDeploymentOut{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+		}
+	}
 
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -170,7 +175,7 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 	if !isManagedBuiltinAudioTuning(recipe, controls) {
 		return nil
 	}
-	voice, format, speed := "", "", 1.0
+	voice, format, speed, instructions := "", "", 1.0, ""
 	if cfg.Voice != nil {
 		voice = *cfg.Voice
 	}
@@ -180,8 +185,11 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 	if cfg.Speed != nil {
 		speed = *cfg.Speed
 	}
+	if cfg.Instructions != nil {
+		instructions = *cfg.Instructions
+	}
 	var lookupErr error
-	err = controls.ValidateWithCustomVoice(voice, format, speed, cfg.Steps != nil, cfg.Seed != nil, func(v string) (catalog.CustomVoiceSpec, bool, error) {
+	err = controls.ValidateRequest(voice, format, speed, cfg.Steps != nil, cfg.Seed != nil, instructions, func(v string) (catalog.CustomVoiceSpec, bool, error) {
 		vp, qErr := s.lookupCustomVoiceProfile(ctx, v)
 		if qErr != nil {
 			lookupErr = qErr
@@ -201,11 +209,6 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 			return lookupErr
 		}
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
-	}
-	if cfg.Instructions != nil && strings.TrimSpace(*cfg.Instructions) != "" {
-		if insErr := controls.ValidateInstructions(*cfg.Instructions); insErr != nil {
-			return fmt.Errorf("%w: %w", ErrBadRequest, insErr)
-		}
 	}
 	return nil
 }
@@ -283,6 +286,11 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 				return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 			}
 		}
+		if nextTuning.Frames != nil {
+			if err := catalog.ValidateInferenceFrames(dep.ModelName, *nextTuning.Frames); err != nil {
+				return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+			}
+		}
 		if err := s.writeActiveDeploymentTuning(ctx, dep.ID, tuningBytes); err != nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("原地更新热调参数失败: %w", err)
 		}
@@ -328,9 +336,22 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
+	reconfigModel := resolveModelName(rec, mergedParams)
 	if nextTuning.Steps != nil {
-		if err := catalog.ValidateInferenceSteps(resolveModelName(rec, mergedParams), *nextTuning.Steps); err != nil {
+		if err := catalog.ValidateInferenceSteps(reconfigModel, *nextTuning.Steps); err != nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+		}
+	}
+	if nextTuning.Frames != nil {
+		if err := catalog.ValidateInferenceFrames(reconfigModel, *nextTuning.Frames); err != nil {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+		}
+	}
+	if rawFrames, ok := mergedParams["frames"]; ok && rawFrames != nil {
+		if f, okF := toFloat(rawFrames); okF && f == float64(int(f)) {
+			if err := catalog.ValidateInferenceFrames(reconfigModel, int(f)); err != nil {
+				return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+			}
 		}
 	}
 	precisionNote, err := adaptT4Precision(guardNode.GPUType, rec, mergedParams, req.ForceOverride)
@@ -368,7 +389,23 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		return DeploymentReconfigureResponse{}, err
 	}
 
-	hfEndpoint, hfToken := s.resolveHFEnv(ctx, "")
+	reqHFToken := strings.TrimSpace(req.HFToken)
+	if reqHFToken != "" {
+		safeTok, tokErr := runtimes.SanitizeShellValue(reqHFToken, "hf_token")
+		if tokErr != nil {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %v", ErrBadRequest, tokErr)
+		}
+		reqHFToken = safeTok
+	}
+	hfEndpoint, hfToken := s.resolveHFEnv(ctx, reqHFToken)
+	if dep.Mode == string(core.ModeLive) && rec.RequiresHFToken {
+		if hfToken == "" {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 该模型属于 HuggingFace 门禁旗舰，请先在重配请求或系统设置中填写 HuggingFace 访问令牌，并确认已在模型主页同意使用协议", ErrBadRequest)
+		}
+		if runtimes.TokenForEndpoint(hfEndpoint, hfToken) == "" {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 当前配置了非官方 HuggingFace 镜像站（HF_ENDPOINT），为防止凭据泄漏启动器会自动剥离访问令牌；重配门禁模型请改用官方 https://huggingface.co 或清空镜像地址后重试", ErrBadRequest)
+		}
+	}
 	started, err := s.cloudStartForDeployment(ctx, dep.NodeID, dep.Mode)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("核对开卡时间失败: %w", err)
@@ -396,9 +433,11 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		RecipeName:   dep.RecipeName,
 		ModelName:    modelName,
 		Port:         port,
+		OldPort:      oldPort,
 		OldDepID:     dep.ID,
 		Params:       mergedParams,
 		Protocol:     dep.TuningProtocol,
+		EngineType:   ResolveAdapter(rec).EngineKind(),
 		AccessURL:    accessURL,
 		PublicOrigin: publicOrigin,
 		CreatedAt:    now,
@@ -429,6 +468,11 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			return DeploymentReconfigureResponse{}, err
 		}
 		if intentErr := s.recordDeployIntent(ctx, intent); intentErr != nil {
+			if port != oldPort {
+				if markErr := s.markDeploymentAfterFailedReload(ctx, dep.ID, true, "原端口已清理，但预登记重配意图失败"); markErr != nil {
+					return DeploymentReconfigureResponse{}, errors.Join(fmt.Errorf("预登记重配意图失败: %w", intentErr), markErr)
+				}
+			}
 			return DeploymentReconfigureResponse{}, fmt.Errorf("预登记重配意图失败: %w", intentErr)
 		}
 		if reloadOut, reloadErr, code, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, script, 180*time.Second); execErr != nil || code != 0 {
@@ -436,11 +480,12 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			// 只有端口变更时已主动清理旧端口，或脚本里的端口守卫确实执行完毕（输出完成标记）时，才能断定旧进程已不在；
 			// 同端口换模且通道断流未收到完成标记时，追加一次轻量只读定向探活以识别“已悄然切为新模型”的孤儿进程。
 			oldKilled := port != oldPort || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
+			retainIntentForRecovery := false
 			failLogReason := fmt.Sprintf("原地重载下发失败（退出码 %d）", code)
 			if !oldKilled && port == oldPort && !strings.EqualFold(strings.TrimSpace(modelName), strings.TrimSpace(dep.ModelName)) {
 				probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				hp := "/v1/models"
-				if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3ModelName(modelName) {
+				if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3PipelineOrModel(modelName, mergedParams, rec.WorkflowJSON) {
 					hp = "/health"
 				}
 				if pScript, pErr := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{Port: port, HealthPath: hp}); pErr == nil {
@@ -448,24 +493,35 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 					if pExecErr == nil && pCode == 0 {
 						parsed := ParseLiveProbeOutput(pOut)
 						switchedToNew := false
+						confirmedOld := false
 						if parsed.HTTPCode == 200 {
 							for _, served := range parsed.ServedModels {
 								if strings.EqualFold(served, modelName) {
 									switchedToNew = true
 									break
 								}
+								if strings.EqualFold(served, dep.ModelName) {
+									confirmedOld = true
+								}
 							}
 						}
 						if switchedToNew {
 							oldKilled = true
 							failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d），定向探活核实远端已切为新模型，已清理孤儿进程", code)
-						} else if !parsed.ProcessAlive {
+						} else if parsed.hasProcessState && !parsed.ProcessAlive {
 							oldKilled = true
 							failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d），定向探活核实旧进程已退出", code)
+						} else if !confirmedOld {
+							// 进程仍存活但尚未返回 200 或未确认旧模型身份（新模型可能正在下载/加载），绝不立即删意图，留待巡检二次核对模型身份后再收编或清理。
+							retainIntentForRecovery = true
+							failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d），远端进程存活但模型身份待确认，已保留恢复意图待巡检核实", code)
 						}
 					} else {
-						failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d）且定向探活失联，远端执行结果未知，待巡检核实", code)
+						retainIntentForRecovery = true
+						failLogReason = fmt.Sprintf("同端口换模重配回执断流（退出码 %d）且定向探活失联，远端执行结果未知，已保留恢复意图待巡检核实", code)
 					}
+				} else {
+					retainIntentForRecovery = true
 				}
 				probeCancel()
 			}
@@ -484,7 +540,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 				} else {
 					s.markDeployIntentCleanupFailed(cleanCtx, intent)
 				}
-			} else {
+			} else if !retainIntentForRecovery {
 				s.deleteDeployIntent(ctx, newDepID)
 			}
 			markErr := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, failLogReason)
@@ -497,7 +553,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			if markErr != nil {
 				return DeploymentReconfigureResponse{}, errors.Join(markErr, cleanupErr)
 			}
-			launchErr := describeLaunchFailure(port, code, reloadErr, execErr, cleanupErr != nil)
+			launchErr := describeLaunchFailure(port, code, reloadOut, reloadErr, execErr, cleanupErr != nil)
 			return DeploymentReconfigureResponse{}, errors.Join(launchErr, cleanupErr)
 		}
 		// 已收到节点重载回执，页面关闭不应撤销部署与密钥继承的本地事务。
@@ -594,7 +650,6 @@ INSERT INTO recipe_deployments (
 					s.deleteDeployIntent(cleanCtx, newDepID)
 					s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "ok", fmt.Sprintf("重载写库失败后已自动清理节点 %s 端口 %d 孤儿进程", dep.NodeID, port))
 				} else {
-					s.markDeployIntentCleanupFailed(cleanCtx, intent)
 					s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "failed", fmt.Sprintf("重载写库失败后清理节点 %s 端口 %d 失败：%v", dep.NodeID, port, cleanErr))
 				}
 			}
@@ -691,17 +746,33 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 
 	port := resolveDeploymentPort(dep.Params, nil, derefString(dep.AccessURL), dep.TuningProtocol)
 	if dep.Mode == string(core.ModeLive) {
-		if err := s.checkNodePort(ctx, dep.NodeID, dep.Mode, dep.ID, port); err != nil {
-			return DeploymentStopResponse{}, err
+		// 节点已删除或已处于非在线终态时，跳过无法建联的远端端口清理，直接进入下方数据库事务离线容错分支收尾停服（P1-060）。
+		var nodeStatus, nodeMode string
+		nErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, mode FROM pool_nodes WHERE id = ?`, dep.NodeID).Scan(&nodeStatus, &nodeMode)
+		if nErr != nil && !errors.Is(nErr, sql.ErrNoRows) {
+			return DeploymentStopResponse{}, nErr
 		}
-		if err := s.cleanDeploymentPort(ctx, dep.NodeID, port); err != nil {
-			return DeploymentStopResponse{}, err
+		nodeOfflineOrMissing := errors.Is(nErr, sql.ErrNoRows) || (nErr == nil && nodeMode == dep.Mode && nodeStatus != "running" && nodeStatus != "warm")
+		if !nodeOfflineOrMissing {
+			if err := s.checkNodePort(ctx, dep.NodeID, dep.Mode, dep.ID, port); err != nil {
+				return DeploymentStopResponse{}, err
+			}
+			if err := s.cleanDeploymentPort(ctx, dep.NodeID, port); err != nil {
+				return DeploymentStopResponse{}, err
+			}
+			s.bumpNodeEpoch(dep.NodeID)
+			// 显卡已确认清理。调用方断线后仍需在持有节点锁期间回写路由、孤立密钥和审计。
+			var done context.CancelFunc
+			ctx, done = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer done()
 		}
-		s.bumpNodeEpoch(dep.NodeID)
-		// 显卡已确认清理。调用方断线后仍需在持有节点锁期间回写路由、孤立密钥和审计。
-		var done context.CancelFunc
-		ctx, done = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer done()
+	}
+
+	var stoppedVRAMGB float64
+	var stoppedPoolReserving bool
+	if rec, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil {
+		stoppedVRAMGB = EstimateDynamicVRAMGB(rec, dep.Params)
+		stoppedPoolReserving = isPoolReservingEngine(rec)
 	}
 
 	changed := false
@@ -769,6 +840,12 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		}
 		if depKeyID.Valid && strings.TrimSpace(depKeyID.String) != "" {
 			if err := deployments.DisableEndedKeysInTx(ctx, tx, dep.ID); err != nil {
+				return err
+			}
+		}
+		if revErr == nil {
+			// 清空节点上最后一个活跃部署后立即清除陈旧高显存遥测，防止空卡被旧读数硬锁长达 5 分钟（P1-054）。
+			if err := clearStaleVRAMIfNodeEmptyInTx(ctx, tx, dep.NodeID, dep.Mode, stoppedVRAMGB, stoppedPoolReserving); err != nil {
 				return err
 			}
 		}

@@ -60,10 +60,10 @@ func TestRacerListAndSummaryReadWhileWriterIsBusy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(items) != 2 || items[0].ID != "sim-new" || items[1].ID != "sim-old" {
+		if len(items) != 2 || items[0].ID != "sim-busy" || items[1].ID != "sim-new" {
 			t.Fatalf("任务范围或顺序错误：%+v", items)
 		}
-		for i, count := range []int{60, 12} {
+		for i, count := range []int{60, 60} {
 			got := items[i].Logs
 			if len(got) != count || got[0].Seq != int64(76-count) || got[count-1].Seq != 75 {
 				t.Errorf("%s 的日志尾部错误，预期最后 %d 条，实际 %+v", items[i].ID, count, got)

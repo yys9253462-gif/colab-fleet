@@ -31,7 +31,7 @@ done
 _nexus_uid=$(id -u 2>/dev/null || echo "")
 NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$)'
 if [ "$NEXUS_KILL_TRAINING" = "1" ]; then
-  NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py"
+  NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/nexus_train/train-"
 fi
 # 删除前先以 O_NOFOLLOW 安全读取端口进程号文件，并经 /proc/<pid>/stat 启动时刻与非僵尸态防复用，覆盖命令行不含关键字的自定义推理进程。
 _nexus_file_pids=""
@@ -116,7 +116,7 @@ NEXUS_ROOTS=$(printf '%s\n' "$_nexus_ps_tbl" | awk -v uid="$_nexus_uid" -v anc="
     lcmd = tolower(cmd)
     # 守护黑名单与训练保护置于 PID 文件匹配与进程正则之前，确保任何路径都不误杀宿主守护或进行中的训练进程。
     if (lcmd ~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd|nginx|caddy|apache2|httpd|dockerd|containerd|systemd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) next
-    if (kill_train != "1" && lcmd ~ /(nexus_train_job|voice_train[.]py)/) next
+    if (kill_train != "1" && lcmd ~ /(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|\/nexus_train\/train-)/) next
     if (index(fpids, " " $2 " ")) {
       print $2
       next
@@ -149,7 +149,7 @@ if [ "$NEXUS_KILL_ALL_GPU" = "1" ] && command -v nvidia-smi >/dev/null 2>&1; the
     case "$gpid" in ''|*[!0-9]*) continue ;; esac
     case "$NEXUS_ANCESTORS" in *" $gpid "*) continue ;; esac
     gargs=$(ps -o args= -p "$gpid" 2>/dev/null || true)
-    if [ "$NEXUS_KILL_TRAINING" != "1" ] && printf '%s' "$gargs" | grep -qiE '(nexus_train_job|voice_train[.]py)'; then
+    if [ "$NEXUS_KILL_TRAINING" != "1" ] && printf '%s' "$gargs" | grep -qiE '(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/nexus_train/train-)'; then
       echo "[重置] 跳过进行中的训练进程 $gpid：${gargs%% *}"
       continue
     fi
@@ -163,6 +163,7 @@ fi
 NEXUS_ALL=$(echo $NEXUS_ALL | tr ' ' '\n' | awk -v anc="$NEXUS_ANCESTORS" 'NF && !seen[$0]++ && !index(anc, " " $0 " ")' | tr '\n' ' ')
 NEXUS_KILLED=0
 if [ -n "$(echo $NEXUS_ALL)" ]; then
+  echo "__NEXUS_RESET_KILLING__"
   _nexus_signaled=""
   for p in $NEXUS_ALL; do
     if kill -TERM "$p" 2>/dev/null; then
@@ -193,7 +194,7 @@ fi
 # 进程清杀完毕即刻上报 __NEXUS_RESET_KILLED__，防止后续清理数十 GB 缓存超时或失败导致已死部署漏回写停服。
 echo "__NEXUS_RESET_KILLED__:${NEXUS_KILLED}"
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args 2>/dev/null || true
+  rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args "${NEXUS_RUN_DIR}"/.audio_c.* "${NEXUS_RUN_DIR}"/.sgl_ov.* "${NEXUS_RUN_DIR}"/.vllm_c.* 2>/dev/null || true
   # 仅重置时清理已停止引擎的私有副本和未完成暂存。
   rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs 2>/dev/null || true
   rm -rf "${NEXUS_RUN_DIR}"/probe.* "${NEXUS_RUN_DIR}"/whl.* "${NEXUS_RUN_DIR}"/asr_tmp 2>/dev/null || true
@@ -229,7 +230,7 @@ if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then
     fi
   }
   if [ -n "$_nh" ]; then
-    for _cd in "$_nh/.cache/colab-nexus/mm_models" "$_nh/.cache/colab-nexus/gguf_models"; do
+    for _cd in "$_nh/.cache/colab-nexus/mm_models" "$_nh/.cache/colab-nexus/gguf_models" "$_nh/.cache/uv" "$_nh/.cache/pip" "$_nh/.cache/huggingface/xet"; do
       if _nexus_safe_path "$_cd"; then
         _nexus_clean_cache_dir "$_cd"
       elif [ -e "$_cd" ] || [ -L "$_cd" ]; then
@@ -291,6 +292,11 @@ fi
 sleep 1
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo "__NEXUS_RESET_GPU__:$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1)"
-  echo "__NEXUS_RESET_REMAINING__:$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c '[0-9]' || true)"
+  if _rem_out=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null); then
+    _rem_cnt=$(printf '%s\n' "$_rem_out" | grep -c '[0-9]' || true)
+    echo "__NEXUS_RESET_REMAINING__:${_rem_cnt}"
+  else
+    echo "__NEXUS_RESET_REMAINING__:unknown"
+  fi
 fi
 echo "__NEXUS_RESET_DONE__"

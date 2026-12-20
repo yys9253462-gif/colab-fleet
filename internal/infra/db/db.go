@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -60,7 +61,7 @@ func Open(ctx context.Context, dbPath, databaseURL string) (*Store, error) {
 		return OpenPostgres(ctx, databaseURL)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("创建数据库目录失败: %w", err)
 	}
 
@@ -102,7 +103,32 @@ func Open(ctx context.Context, dbPath, databaseURL string) (*Store, error) {
 	} else {
 		slog.Warn("SQLite 只读连接池初始化失败，已降级回退至主写连接池", "path", dbPath, "error", roErr)
 	}
+	tightenSQLiteFilePermissions(dbPath)
 	return store, nil
+}
+
+// tightenSQLiteFilePermissions 在类 Unix 平台显式收紧 SQLite 主库及伴生 WAL/SHM 常规文件权限至 0600，
+// 避免在非托管目录以默认 umask 0022 运行单二进制时向同机其他账号暴露数据库文件（SE-OPS-12）。
+func tightenSQLiteFilePermissions(dbPath string) {
+	if runtime.GOOS == "windows" || strings.TrimSpace(dbPath) == "" {
+		return
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		target := dbPath + suffix
+		info, err := os.Lstat(target)
+		if err != nil {
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Mode().Perm()&0o077 == 0 {
+			continue
+		}
+		if chmodErr := os.Chmod(target, 0o600); chmodErr != nil {
+			slog.Warn("收紧 SQLite 数据库文件权限至 0600 失败", "path", target, "error", chmodErr)
+		}
+	}
 }
 
 // Migrate 执行内嵌的顺序化版本迁移脚本（幂等安全，可重复启动）。
@@ -126,8 +152,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("初始化数据库迁移失败: %w", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
+	results, err := provider.Up(ctx)
+	if err != nil {
 		return fmt.Errorf("执行数据库版本迁移失败: %w", err)
+	}
+	if s.Dialect == DialectSQLite {
+		s.ensureSQLitePlannerStatsFresh(ctx, len(results) > 0)
 	}
 	if s.Dialect == DialectPostgres {
 		if err := s.ensurePostgresDoublePrecisionFinancialColumns(ctx); err != nil {
@@ -138,6 +168,44 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// ensureSQLitePlannerStatsFresh 防止陈旧单表 sqlite_stat1 导致新建索引反向劫持已有时间线索引（SE-OPS-05 / DB-01）。
+func (s *Store) ensureSQLitePlannerStatsFresh(ctx context.Context, migrated bool) {
+	if s == nil || s.SQL == nil || s.Dialect != DialectSQLite {
+		return
+	}
+	needFullAnalyze := migrated
+	if !needFullAnalyze {
+		var hasStat1 bool
+		if err := s.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')`).Scan(&hasStat1); err == nil && hasStat1 {
+			var missingCount int
+			err = s.SQL.QueryRowContext(ctx, `
+				SELECT COUNT(1)
+				FROM sqlite_master m
+				WHERE m.type = 'index'
+				  AND m.name NOT LIKE 'sqlite_%'
+				  AND NOT EXISTS (
+				      SELECT 1 FROM sqlite_stat1 st
+				      WHERE st.tbl = m.tbl_name AND st.idx = m.name
+				  )
+				  AND EXISTS (
+				      SELECT 1 FROM sqlite_stat1 st2
+				      WHERE st2.tbl = m.tbl_name
+				  )`).Scan(&missingCount)
+			if err == nil && missingCount > 0 {
+				needFullAnalyze = true
+			}
+		}
+	}
+	if needFullAnalyze {
+		if _, err := s.SQL.ExecContext(ctx, `ANALYZE`); err != nil {
+			slog.Warn("SQLite 刷新查询优化器统计信息（ANALYZE）失败", "error", err)
+		}
+	}
+	if _, err := s.SQL.ExecContext(ctx, `PRAGMA optimize`); err != nil {
+		slog.Warn("SQLite 执行 PRAGMA optimize 失败", "error", err)
+	}
 }
 
 type postgresColumnSpec struct {
@@ -389,12 +457,22 @@ func (s *Store) rebuildPostgresTimelineIndexCollateC(ctx context.Context, spec p
 		return nil
 	}
 
-	// 先在事务外清理上次中断可能残留的无效临时索引，再非阻塞并发构建新的 COLLATE "C" 索引。
-	if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+spec.TempName); err != nil {
-		return fmt.Errorf("清理旧临时时间线索引 %s 失败: %w", spec.TempName, err)
+	// 探测上次若在 ALTER INDEX RENAME 撞 5 秒锁超时中断，临时索引是否已有效构建且按 COLLATE "C" 对齐；
+	// 若已就绪则直接复用跳过重建，避免反复删建大表索引拉长无索引空窗。
+	tempSpec := spec
+	tempSpec.Name = spec.TempName
+	tempReady, err := isPostgresTimelineIndexCollateC(ctx, conn, tempSpec)
+	if err != nil {
+		return err
 	}
-	if _, err := conn.ExecContext(ctx, spec.CreateConcSQL); err != nil {
-		return fmt.Errorf("并发构建 COLLATE \"C\" 时间线索引 %s 失败: %w", spec.TempName, err)
+	if !tempReady {
+		// 先在事务外清理上次中断可能残留的无效临时索引，再非阻塞并发构建新的 COLLATE "C" 索引。
+		if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+spec.TempName); err != nil {
+			return fmt.Errorf("清理旧临时时间线索引 %s 失败: %w", spec.TempName, err)
+		}
+		if _, err := conn.ExecContext(ctx, spec.CreateConcSQL); err != nil {
+			return fmt.Errorf("并发构建 COLLATE \"C\" 时间线索引 %s 失败: %w", spec.TempName, err)
+		}
 	}
 	// 新索引已在线可用，此时再非阻塞移除旧非 C 索引，避免无索引空窗。
 	if _, err := conn.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+spec.Name); err != nil {
@@ -426,6 +504,11 @@ func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	if s.Dialect == DialectSQLite && s.SQL != nil && s.ReadSQL != nil {
+		optCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = s.SQL.ExecContext(optCtx, `PRAGMA optimize`)
+		cancel()
+	}
 	var readErr, writeErr error
 	if s.ReadSQL != nil {
 		readErr = s.ReadSQL.Close()
@@ -450,6 +533,10 @@ func (s *Store) CheckpointWALPassive(ctx context.Context) error {
 		slog.Warn("SQLite 被动 WAL 检查点未能回收全部帧，可能存在长耗时只读查询或未关闭游标",
 			"busy", busy, "log_frames", logFrames, "checkpointed_frames", checkpointed, "unreclaimed_frames", max(0, logFrames-checkpointed))
 	}
+	if _, err := s.SQL.ExecContext(ctx, `PRAGMA optimize`); err != nil {
+		slog.Warn("SQLite 周期执行 PRAGMA optimize 失败", "error", err)
+	}
+	tightenSQLiteFilePermissions(s.DSN)
 	return nil
 }
 

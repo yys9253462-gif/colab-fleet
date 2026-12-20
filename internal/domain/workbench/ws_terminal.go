@@ -15,7 +15,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -252,6 +251,35 @@ func (s *Service) configuredTrustedOrigins() []string {
 	return rawList
 }
 
+// isHostHTTPSByPublicBaseURL 判断请求主机名是否与已配置的 HTTPS 公网基址一致；
+// 若一致，即便反代回源为 HTTP 且未开启 TrustProxyHeaders，也禁止放行同主机明文 http:// Origin 降级连接。
+func (s *Service) isHostHTTPSByPublicBaseURL(reqHost string) bool {
+	if strings.TrimSpace(reqHost) == "" {
+		return false
+	}
+	var pubList []string
+	if s != nil {
+		if pub := strings.TrimSpace(s.proxySettings.PublicBaseURL); pub != "" {
+			pubList = append(pubList, pub)
+		}
+	}
+	if pub := strings.TrimSpace(os.Getenv("COLAB_NEXUS_PUBLIC_BASE_URL")); pub != "" {
+		pubList = append(pubList, pub)
+	}
+	reqHTTPSHost := normalizeOriginHost("https", reqHost)
+	reqHTTPHost := normalizeOriginHost("http", reqHost)
+	for _, pub := range pubList {
+		cs, cNormHost, _, valid := parseConfiguredOrigin(pub)
+		if !valid || cs != "https" || cNormHost == "" {
+			continue
+		}
+		if cNormHost == reqHTTPSHost || cNormHost == reqHTTPHost {
+			return true
+		}
+	}
+	return false
+}
+
 // validateWSOrigin 严格核验终端长连接请求来源头：无来源头的非浏览器客户端放行，携带来源头时仅放行同源或明确配置的受信任白名单来源。
 func (s *Service) validateWSOrigin(req *http.Request) ([]string, bool) {
 	if req == nil {
@@ -265,10 +293,11 @@ func (s *Service) validateWSOrigin(req *http.Request) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	// 1. 严格同源比对（直连加密通道或可信反代终止加密的 HTTPS 通道均禁止降级为明文来源）。
+	// 1. 严格同源比对（直连加密通道、可信反代终止加密的 HTTPS 通道、或配置了同主机 HTTPS 公网基址均禁止降级为明文来源）。
 	reqHost := strings.TrimSpace(req.Host)
 	if reqHost != "" {
-		if !s.isRequestHTTPS(req) || originScheme == "https" {
+		requireHTTPS := s.isRequestHTTPS(req) || s.isHostHTTPSByPublicBaseURL(reqHost)
+		if !requireHTTPS || originScheme == "https" {
 			if normalizeOriginHost(originScheme, reqHost) == originNormHost {
 				return []string{escapeOriginPatternLiteral(originScheme + "://" + originRawHost)}, true
 			}
@@ -783,14 +812,20 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 		}
 		finished := make(chan result, 1)
 		runCtx, stop := context.WithCancel(loopCtx)
-		var lingeringTracked atomic.Bool
-		var execDone atomic.Bool
+		// S64-A28-02：使用互斥锁严格串行化 execDone 与 lingeringTracked 状态切换及配额增减，
+		// 彻底消除无锁原子标志交错导致的 lingeringByKey 永久泄漏与终端配额锁死。
+		var lingeringMu sync.Mutex
+		var lingeringTracked bool
+		var execDone bool
 		go func(req ExecRequest, histLang, histCode string) {
 			defer func() {
-				execDone.Store(true)
-				if lingeringTracked.Swap(false) {
+				lingeringMu.Lock()
+				execDone = true
+				if lingeringTracked {
+					lingeringTracked = false
 					svc.decLingeringExec(sessionHash, node.ID)
 				}
+				lingeringMu.Unlock()
 				svc.releaseBgTask()
 			}()
 			rec, err := svc.execCodeWithRecord(runCtx, node.ID, req, histLang, histCode)
@@ -816,12 +851,12 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 			case <-finished:
 			case <-timer.C:
 				// 后台执行协程超过 3 秒收尾窗口仍滞留：登记单会话单节点滞留计数，防反复断连打满节点并发配额。
-				if !execDone.Load() && lingeringTracked.CompareAndSwap(false, true) {
+				lingeringMu.Lock()
+				if !execDone && !lingeringTracked {
+					lingeringTracked = true
 					svc.incLingeringExec(sessionHash, node.ID)
-					if execDone.Load() && lingeringTracked.Swap(false) {
-						svc.decLingeringExec(sessionHash, node.ID)
-					}
 				}
+				lingeringMu.Unlock()
 			}
 		}
 		cancelled := false
@@ -1221,6 +1256,8 @@ func preparePureCDExec(cleanCD, cwd, prevCwd string) (execCode string, localErr 
 				continue
 			}
 			if tok.val == "-" {
+				// S64-A28-06：遇到首个非选项操作数 '-' 即停止选项解析，防止 cd - -- / cd - -L 吃掉后续参数误切 prevCwd。
+				endOfOpts = true
 				isPrevDash = true
 				operands = append(operands, tok)
 				continue
@@ -1229,6 +1266,7 @@ func preparePureCDExec(cleanCD, cwd, prevCwd string) (execCode string, localErr 
 				flags = append(flags, tok.val)
 				continue
 			}
+			endOfOpts = true
 		}
 		operands = append(operands, tok)
 	}
@@ -1258,6 +1296,23 @@ func preparePureCDExec(cleanCD, cwd, prevCwd string) (execCode string, localErr 
 	}
 	if len(operands) == 1 {
 		target := operands[0]
+		if !target.prefixQuoted && (target.val == "~-" || strings.HasPrefix(target.val, "~-/")) {
+			// S64-A28-06：Bash ~- 依赖会话 OLDPWD（即 prevCwd），绝不可跳过会话目录守护。
+			if prevCwd == "" {
+				return "", "尚无上一个工作目录，请先切换到有效目录"
+			}
+			if cwd != "" {
+				return fmt.Sprintf("cd %s"+cwdGuardSuffix+"cd %s"+cwdGuardSuffix+"%s && pwd", shellSingleQuote(prevCwd), shellSingleQuote(cwd), cleanCD), ""
+			}
+			return fmt.Sprintf("OLDPWD=%s %s && pwd", shellSingleQuote(prevCwd), cleanCD), ""
+		}
+		if !target.prefixQuoted && (target.val == "~+" || strings.HasPrefix(target.val, "~+/")) {
+			// S64-A28-06：Bash ~+ 展开为会话当前 PWD（cwd），必须先走 cwdGuardSuffix 定位到会话 cwd。
+			if cwd != "" {
+				return fmt.Sprintf("cd %s"+cwdGuardSuffix+"%s && pwd", shellSingleQuote(cwd), cleanCD), ""
+			}
+			return cleanCD + " && pwd", ""
+		}
 		if strings.HasPrefix(target.val, "/") || (!target.prefixQuoted && strings.HasPrefix(target.val, "~")) {
 			return cleanCD + " && pwd", ""
 		}

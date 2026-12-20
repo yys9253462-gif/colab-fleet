@@ -47,7 +47,7 @@ func TestPublicWinnerUsesNodeAlreadyDiscoveredDuringProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	win := winnerEntry{account: candidateAccount{id: account, alias: "fixture"}, res: &AllocateResult{PublicV1Beta: true, Mode: "live", GPUType: "T4-16GB", ColabEndpoint: endpoint, EndpointURL: "https://fixture.invalid", ProxyURL: "https://fixture.invalid", ProxyToken: "fixture-only", ProxyTokenExpiresAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339)}}
-	if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,created_at) VALUES ('task-fixture','fixture','running',?)`, now); err != nil {
+	if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,owner_id,created_at) VALUES ('task-fixture','fixture','running',?,?)`, env.svc.eventSource, now); err != nil {
 		t.Fatal(err)
 	}
 	winner, err := env.svc.persistWinnerNode(ctx, "task-fixture", &win, StartRacerRequest{}, false, 300, now)

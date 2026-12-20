@@ -46,8 +46,9 @@ const (
 	DefaultMaxTerminalsGlobal = 32
 	// DefaultMaxConcurrentExecPerNode 单个节点允许同时在途执行的命令上限，防止打满远端并发会话配额。
 	DefaultMaxConcurrentExecPerNode = 4
-	// MaxExecCodeBytes 单次工作台命令或脚本正文允许的最大字节数（128 KiB）。
-	MaxExecCodeBytes = 128 * 1024
+	// MaxExecCodeBytes 单次工作台命令或脚本正文允许的最大字节数（120 KiB），
+	// 为目录切换包装留出 4 KiB 后仍严格低于 Linux 单参数硬上限 MAX_ARG_STRLEN（131,072 字节含结束符，S64-A28-05）。
+	MaxExecCodeBytes = 120 * 1024
 	// DefaultMaxLargePutConcurrency 控制面同时处理 >1 MiB 远端文本文件写入的并发上限，防止大 JSON 解码放大内存峰值。
 	DefaultMaxLargePutConcurrency = 4
 	// DefaultMaxLingeringExecPerSessionNode 单会话对单节点允许在终端断开/取消后尚未收敛的后台滞留执行上限。
@@ -507,7 +508,7 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 		return ExecutionRecord{}, fmt.Errorf("%w: 执行命令内容不能为空", ErrInvalidInput)
 	}
 	if len(recordCode) > MaxExecCodeBytes || len(code) > MaxExecCodeBytes+4096 {
-		return ExecutionRecord{}, fmt.Errorf("%w: 执行命令或脚本长度不能超过 128 KiB", ErrInvalidInput)
+		return ExecutionRecord{}, fmt.Errorf("%w: 执行命令或脚本长度不能超过 120 KiB", ErrInvalidInput)
 	}
 	lang := strings.ToLower(strings.TrimSpace(req.Language))
 	if lang == "" {
@@ -586,10 +587,10 @@ func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req Exe
 		CreatedAt:  core.UTCNowISO(),
 	}
 
-	// 落盘历史前必须先全量脱敏再执行截断，防止截断边界切半敏感令牌或带密连接串导致明文残留。
+	// 落盘历史前必须先全量脱敏再按与查询完全一致的字节上限截断，防止截断边界切半敏感令牌或带密连接串导致明文残留。
 	persistedCode := historyCommand(redactWorkbenchHistoryText(rec.Code))
-	persistedStdout := historyExcerpt(redactWorkbenchHistoryText(rec.Stdout), 160<<10)
-	persistedStderr := historyExcerpt(redactWorkbenchHistoryText(rec.Stderr), 32<<10)
+	persistedStdout := historyExcerpt(redactWorkbenchHistoryText(rec.Stdout), workbenchHistoryMaxStdoutBytes)
+	persistedStderr := historyExcerpt(redactWorkbenchHistoryText(rec.Stderr), workbenchHistoryMaxStderrBytes)
 
 	// 进程正常返回了退出码（包括非零退出）；只让结果落库独立于浏览器连接。
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -785,9 +786,16 @@ func simulatePythonExec(node NodeTarget, code string) ExecOutput {
 	return ExecOutput{ExitCode: 0, Stdout: out.String()}
 }
 
+const (
+	workbenchHistoryMaxCodeBytes    = 64 << 10
+	workbenchHistoryMaxStdoutBytes  = 32 << 10
+	workbenchHistoryMaxStderrBytes  = 16 << 10
+	workbenchHistoryReadMarginBytes = 4 << 10
+)
+
 // 命令可被一键复用，不能将半条命令截断后当作可执行内容交给客户端。
 func historyCommand(value string) string {
-	if len(value) > 64<<10 {
+	if len(value) > workbenchHistoryMaxCodeBytes {
 		return "# 命令过长，历史记录未保留命令正文"
 	}
 	return value
@@ -805,6 +813,26 @@ func historyExcerpt(value string, limit int) string {
 	return value[:end] + suffix
 }
 
+// trimTrailingInvalidUTF8Bytes 剔除按字节截断后末尾可能残留的不完整 UTF-8 字符尾字节，避免产生乱码替换符。
+func trimTrailingInvalidUTF8Bytes(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	end := len(raw)
+	for end > 0 && end > len(raw)-utf8.UTFMax {
+		r, size := utf8.DecodeLastRune(raw[:end])
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		// 仅剥离处于串尾的截断 UTF-8 起始/续字节，合法单字节 ASCII 已在上面退出。
+		if raw[end-1] < 0x80 {
+			break
+		}
+		end--
+	}
+	return string(raw[:end])
+}
+
 // ListExecHistory 查询指定节点最近的代码执行历史记录。
 func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int) ([]ExecutionRecord, error) {
 	if _, err := s.GetNode(ctx, nodeID); err != nil {
@@ -816,12 +844,24 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 	if limit > 200 {
 		limit = 200
 	}
-	rows, err := s.store.Reader().QueryContext(
-		ctx,
-		`SELECT id, node_id, language, substr(code,1,65537), exit_code, substr(stdout,1,32769), substr(stderr,1,16385), duration_ms, mode, created_at
-		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
-		strings.TrimSpace(nodeID), limit,
-	)
+	// 按字节上限叠加 4 KiB 安全缓冲读取，既防止多字节中文放大内存，又确保升级前遗留的跨截断边界凭据能完整识别脱敏后再裁切。
+	query := `SELECT id, node_id, language,
+		 CAST(substr(CAST(code AS BLOB), 1, 69632) AS BLOB),
+		 exit_code,
+		 CAST(substr(CAST(stdout AS BLOB), 1, 36864) AS BLOB),
+		 CAST(substr(CAST(stderr AS BLOB), 1, 20480) AS BLOB),
+		 duration_ms, mode, created_at
+		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`
+	if s.store.Dialect == db.DialectPostgres {
+		query = `SELECT id, node_id, language,
+		 substring(convert_to(code, 'UTF8') FROM 1 FOR 69632),
+		 exit_code,
+		 substring(convert_to(stdout, 'UTF8') FROM 1 FOR 36864),
+		 substring(convert_to(stderr, 'UTF8') FROM 1 FOR 20480),
+		 duration_ms, mode, created_at
+		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, query, strings.TrimSpace(nodeID), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -830,15 +870,16 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 	items := make([]ExecutionRecord, 0)
 	for rows.Next() {
 		var r ExecutionRecord
+		var codeBytes, stdoutBytes, stderrBytes []byte
 		if scanErr := rows.Scan(
-			&r.ID, &r.NodeID, &r.Language, &r.Code, &r.ExitCode,
-			&r.Stdout, &r.Stderr, &r.DurationMS, &r.Mode, &r.CreatedAt,
+			&r.ID, &r.NodeID, &r.Language, &codeBytes, &r.ExitCode,
+			&stdoutBytes, &stderrBytes, &r.DurationMS, &r.Mode, &r.CreatedAt,
 		); scanErr != nil {
 			return nil, scanErr
 		}
-		r.Code = historyCommand(redactWorkbenchHistoryText(r.Code))
-		r.Stdout = historyExcerpt(redactWorkbenchHistoryText(r.Stdout), 32<<10)
-		r.Stderr = historyExcerpt(redactWorkbenchHistoryText(r.Stderr), 16<<10)
+		r.Code = historyCommand(redactWorkbenchHistoryText(trimTrailingInvalidUTF8Bytes(codeBytes)))
+		r.Stdout = historyExcerpt(redactWorkbenchHistoryText(trimTrailingInvalidUTF8Bytes(stdoutBytes)), workbenchHistoryMaxStdoutBytes)
+		r.Stderr = historyExcerpt(redactWorkbenchHistoryText(trimTrailingInvalidUTF8Bytes(stderrBytes)), workbenchHistoryMaxStderrBytes)
 		items = append(items, r)
 	}
 	return items, rows.Err()
@@ -848,8 +889,39 @@ var (
 	// 匹配整行多值敏感协议头（允许含分号的多段 Cookie 值，遇到换行或闭合引号边界停止以保留命令外围结构）。
 	workbenchSensitiveHeaderRe = regexp.MustCompile(`(?i)\b(X-Goog-Colab-Token|Set-Cookie|Cookie|Proxy-Authorization|X-API-Key|Authorization)([ \t]*:[ \t]*)([^\r\n"']+)`)
 	workbenchPrivateKeyRe      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
-	workbenchSensitiveEnvRe    = regexp.MustCompile(`(?i)(\b(?:HF_TOKEN|HUGGING_FACE_HUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|API_KEY|SECRET_KEY|AUTH_TOKEN|GATEWAY_KEY|PRIVATE_KEY)\b[ \t]*=[ \t]*)("(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+'|[^\s"'` + "`" + `;,|&]+)`)
+	workbenchSensitiveEnvRe    = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:_TOKEN|_API_KEY|_SECRET_KEY|_ACCESS_KEY|_PRIVATE_KEY|_SECRET|_PASSWORD|_PASSWD|_MASTER_KEY)|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|API_KEY|SECRET_KEY|AUTH_TOKEN|GATEWAY_KEY|PRIVATE_KEY|ACCESS_KEY|MASTER_KEY|TOKEN|SECRET|PASSWORD|PASSWD)\b([ \t]*=[ \t]*)("(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+'|[^\s"'` + "`" + `;,|&]+)`)
+	// 仅放行标准大写 Shell 环境变量占位（含空默认值展开 ${VAR:-} / ${VAR-}），严禁放行 $ecret 或 bcrypt $2b$... 哈希。
+	workbenchEnvVarPlaceholderRe = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*(?::-|-)?\})$`)
 )
+
+// isExcludedWorkbenchEnvKey 排除明确的非凭据配置键（如公钥或大语言模型词元计数/特殊词元配置），降低脱敏误伤。
+func isExcludedWorkbenchEnvKey(rawKey string) bool {
+	up := strings.ToUpper(strings.TrimSpace(rawKey))
+	switch up {
+	case "PUBLIC_KEY", "MAX_TOKENS", "TOKEN_LIMIT", "TOKEN_TYPE", "TOKEN_COUNT":
+		return true
+	}
+	if strings.HasSuffix(up, "_PUBLIC_KEY") {
+		return true
+	}
+	if strings.HasSuffix(up, "_TOKEN") {
+		// 含明确凭据语境前缀的令牌键一律不排除。
+		for _, cred := range []string{"AUTH", "API", "ACCESS", "REFRESH", "BEARER", "SESSION", "BOT", "HF", "HUGGING", "GITHUB", "GH", "CF", "CLOUDFLARE", "WEBHOOK", "GATEWAY", "ADMIN", "LOGIN", "USER", "CLIENT", "SECRET", "PRIVATE", "PAT", "JWT", "CSRF", "OAUTH", "SERVICE", "DEPLOY", "NEXUS", "COLAB", "PROXY", "TELEGRAM", "DISCORD", "SLACK"} {
+			if strings.Contains(up, cred+"_") {
+				return false
+			}
+		}
+		prefix := strings.TrimSuffix(up, "_TOKEN")
+		switch prefix {
+		case "MAX", "MIN", "NUM", "N", "PROMPT", "COMPLETION", "INPUT", "OUTPUT", "TOTAL",
+			"BATCH", "BATCHED", "CONTEXT", "THINKING", "CACHED", "NEW", "GENERATED",
+			"PREFILL", "DECODE", "TARGET", "SOURCE", "SEQ", "SEQUENCE",
+			"EOS", "BOS", "PAD", "UNK", "SEP", "CLS", "MASK", "STOP", "SPECIAL":
+			return true
+		}
+	}
+	return false
+}
 
 // redactWorkbenchHistoryText 对落盘及回读的工作台执行命令与输出执行全量凭据脱敏。
 func redactWorkbenchHistoryText(raw string) string {
@@ -861,14 +933,23 @@ func redactWorkbenchHistoryText(raw string) string {
 	masked = workbenchSensitiveHeaderRe.ReplaceAllString(masked, "${1}${2}[已脱敏]")
 	masked = workbenchSensitiveEnvRe.ReplaceAllStringFunc(masked, func(match string) string {
 		sub := workbenchSensitiveEnvRe.FindStringSubmatch(match)
-		if len(sub) != 3 {
+		if len(sub) != 4 {
 			return match
 		}
-		val := strings.Trim(sub[2], `"'`)
-		if val == "" || strings.HasPrefix(val, "$") || val == "[已脱敏]" {
+		key, eqPart, rawVal := sub[1], sub[2], sub[3]
+		if isExcludedWorkbenchEnvKey(key) {
 			return match
 		}
-		return sub[1] + "[已脱敏]"
+		singleQuoted := len(rawVal) >= 2 && rawVal[0] == '\'' && rawVal[len(rawVal)-1] == '\''
+		val := strings.Trim(rawVal, `"'`)
+		if val == "" || val == "[已脱敏]" {
+			return match
+		}
+		// 单引号在 Shell 中不展开环境变量，仅对无引号或双引号内的标准环境变量占位豁免。
+		if !singleQuoted && workbenchEnvVarPlaceholderRe.MatchString(val) {
+			return match
+		}
+		return key + eqPart + "[已脱敏]"
 	})
 	return masked
 }

@@ -195,14 +195,18 @@ func (s *Service) releaseCircuitProbe(tok circuitAttemptToken) {
 	s.circuitMu.Unlock()
 }
 
-// OpenCircuitNodes 返回当前全部处于熔断冷却中的节点编号清单。
+// OpenCircuitNodes 返回当前全部处于熔断冷却中或半开单探针占满期的节点编号清单，与 IsCircuitOpen 保持严格一致。
 func (s *Service) OpenCircuitNodes() []string {
 	now := time.Now()
 	s.circuitMu.RLock()
 	defer s.circuitMu.RUnlock()
 	out := make([]string, 0)
 	for nid, st := range s.circuits {
-		if st != nil && !st.openUntil.IsZero() && now.Before(st.openUntil) {
+		if st == nil {
+			continue
+		}
+		if (!st.openUntil.IsZero() && now.Before(st.openUntil)) ||
+			(st.halfOpen && st.probeInFlight && now.Before(st.probeDeadline)) {
 			out = append(out, nid)
 		}
 	}
@@ -210,15 +214,28 @@ func (s *Service) OpenCircuitNodes() []string {
 	return out
 }
 
+// touchCircuitEpochLocked 记录某节点熔断代际映射的最近更新时间，供下线节点超期回收防止内存泄漏。
+func (s *Service) touchCircuitEpochLocked(nodeID string, now time.Time) {
+	if nodeID == "" {
+		return
+	}
+	if s.circuitEpochUpdatedAt == nil {
+		s.circuitEpochUpdatedAt = make(map[string]time.Time)
+	}
+	s.circuitEpochUpdatedAt[nodeID] = now
+}
+
 // ResetCircuitBreakersLocal 仅复位当前进程内存中的指定节点或全池熔断状态（不触发集群广播，供远端广播接收侧使用）。
 // 每次复位均递增代际号，彻底阻止飞行中旧失败撤销本次手动复位。
 func (s *Service) ResetCircuitBreakersLocal(nodeID string) (int, []string) {
 	cleanID := strings.TrimSpace(nodeID)
+	now := time.Now()
 	s.circuitMu.Lock()
 	cleared := 0
 	if cleanID != "" {
 		s.circuitNodeResetEpoch[cleanID]++
 		s.circuitOpenEpoch[cleanID]++
+		s.touchCircuitEpochLocked(cleanID, now)
 		if _, ok := s.circuits[cleanID]; ok {
 			delete(s.circuits, cleanID)
 			cleared = 1
@@ -228,6 +245,7 @@ func (s *Service) ResetCircuitBreakersLocal(nodeID string) (int, []string) {
 		cleared = len(s.circuits)
 		for nid := range s.circuits {
 			s.circuitOpenEpoch[nid]++
+			s.touchCircuitEpochLocked(nid, now)
 		}
 		clear(s.circuits)
 	}
@@ -269,7 +287,34 @@ func (s *Service) PruneStaleNodeStates(activeNodeIDs map[string]struct{}, now ti
 			delete(s.circuits, nid)
 			delete(s.circuitNodeResetEpoch, nid)
 			delete(s.circuitOpenEpoch, nid)
+			delete(s.circuitEpochUpdatedAt, nid)
 			prunedCircuits++
+		}
+	}
+	// 同步回收已恢复/复位后下线且超过宽限期的节点代际条目，彻底消除 circuitOpenEpoch / circuitNodeResetEpoch 慢漏。
+	for nid := range s.circuitOpenEpoch {
+		if _, active := activeNodeIDs[nid]; active {
+			continue
+		}
+		if _, hasCircuit := s.circuits[nid]; hasCircuit {
+			continue
+		}
+		if updatedAt, ok := s.circuitEpochUpdatedAt[nid]; !ok || updatedAt.Before(circuitCutoff) {
+			delete(s.circuitOpenEpoch, nid)
+			delete(s.circuitNodeResetEpoch, nid)
+			delete(s.circuitEpochUpdatedAt, nid)
+		}
+	}
+	for nid := range s.circuitNodeResetEpoch {
+		if _, active := activeNodeIDs[nid]; active {
+			continue
+		}
+		if _, hasCircuit := s.circuits[nid]; hasCircuit {
+			continue
+		}
+		if updatedAt, ok := s.circuitEpochUpdatedAt[nid]; !ok || updatedAt.Before(circuitCutoff) {
+			delete(s.circuitNodeResetEpoch, nid)
+			delete(s.circuitEpochUpdatedAt, nid)
 		}
 	}
 	s.circuitMu.Unlock()
@@ -336,6 +381,7 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 		st.probeInFlight = false
 		st.probeDeadline = time.Time{}
 		s.circuitOpenEpoch[nodeID]++
+		s.touchCircuitEpochLocked(nodeID, now)
 		st.openEpoch = s.circuitOpenEpoch[nodeID]
 	}
 }
@@ -378,6 +424,7 @@ func (s *Service) recordNodeFailureWithToken(ctx context.Context, tok circuitAtt
 		st.probeInFlight = false
 		st.probeDeadline = time.Time{}
 		s.circuitOpenEpoch[nodeID]++
+		s.touchCircuitEpochLocked(nodeID, now)
 		st.openEpoch = s.circuitOpenEpoch[nodeID]
 		return
 	}
@@ -407,6 +454,7 @@ func (s *Service) recordNodeFailureWithToken(ctx context.Context, tok circuitAtt
 		st.probeInFlight = false
 		st.probeDeadline = time.Time{}
 		s.circuitOpenEpoch[nodeID]++
+		s.touchCircuitEpochLocked(nodeID, now)
 		st.openEpoch = s.circuitOpenEpoch[nodeID]
 	}
 }
@@ -416,16 +464,23 @@ func (s *Service) RecordNodeSuccess(nodeID string) {
 	if nodeID == "" {
 		return
 	}
+	now := time.Now()
 	s.circuitMu.Lock()
-	if _, existed := s.circuits[nodeID]; existed {
+	if st, existed := s.circuits[nodeID]; existed {
 		delete(s.circuits, nodeID)
-		s.circuitOpenEpoch[nodeID]++
+		// 仅在真正退出已打开/半开熔断周期时推高代际号，未熔断节点清零零星失败不得吞噬并发在途故障。
+		if st != nil && (!st.openUntil.IsZero() || st.halfOpen) {
+			s.circuitOpenEpoch[nodeID]++
+			s.touchCircuitEpochLocked(nodeID, now)
+		}
 	}
 	s.circuitMu.Unlock()
 }
 
 // recordNodeSuccessWithToken 按请求发起时的熔断代际与半开探针令牌记录成功：
-// 熔断前发出的晚到慢请求绝不抹除已打开的新熔断冷却期；半开态唯一探针成功则立即恢复健康。
+// 1）熔断前发出的晚到慢请求绝不抹除已打开的新熔断冷却期；
+// 2）未熔断节点单次成功仅清零连续失败计数，绝不推高 circuitOpenEpoch 吞噬同批并发故障；
+// 3）同一熔断周期派出的半开探针成功返回（即使长流超 probeTTL 被新探针抢占 probeEpoch），立即解除半开恢复健康。
 func (s *Service) recordNodeSuccessWithToken(tok circuitAttemptToken) {
 	nodeID := tok.nodeID
 	if nodeID == "" {
@@ -442,9 +497,10 @@ func (s *Service) recordNodeSuccessWithToken(tok circuitAttemptToken) {
 		return
 	}
 	if tok.isHalfOpenProbe {
-		if st.halfOpen && st.probeEpoch == tok.probeEpoch {
+		if st.halfOpen && (st.probeEpoch == tok.probeEpoch || st.openEpoch == tok.openEpoch) {
 			delete(s.circuits, nodeID)
 			s.circuitOpenEpoch[nodeID]++
+			s.touchCircuitEpochLocked(nodeID, now)
 		}
 		return
 	}
@@ -453,7 +509,10 @@ func (s *Service) recordNodeSuccessWithToken(tok circuitAttemptToken) {
 		return
 	}
 	delete(s.circuits, nodeID)
-	s.circuitOpenEpoch[nodeID]++
+	if !st.openUntil.IsZero() {
+		s.circuitOpenEpoch[nodeID]++
+		s.touchCircuitEpochLocked(nodeID, now)
+	}
 }
 
 // strategyNeedsAvgLatency 判断指定路由策略是否依赖节点近 24 小时平均延迟。
@@ -507,7 +566,8 @@ func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLate
 	targets := make([]RouteTarget, 0)
 	var activeNodeIDs map[string]struct{}
 	now := time.Now()
-	shouldPrune := !fixed && now.Unix()-s.lastStalePruneUnix.Load() >= 300
+	lastPrune := s.lastStalePruneUnix.Load()
+	shouldPrune := !fixed && now.Unix()-lastPrune >= 300
 	if shouldPrune {
 		activeNodeIDs = make(map[string]struct{})
 	}
@@ -556,10 +616,35 @@ func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLate
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if shouldPrune && s.lastStalePruneUnix.CompareAndSwap(s.lastStalePruneUnix.Load(), now.Unix()) {
-		s.PruneStaleNodeStates(activeNodeIDs, now)
+	if shouldPrune && s.lastStalePruneUnix.CompareAndSwap(lastPrune, now.Unix()) {
+		s.PruneStaleNodeStates(s.mergeAllModeActiveNodeIDs(ctx, activeNodeIDs), now)
 	}
 	return targets, nil
+}
+
+// mergeAllModeActiveNodeIDs 合并全运行模式下仍在跑部署的节点集合，防止切入演练模式时误清生产活跃节点状态。
+func (s *Service) mergeAllModeActiveNodeIDs(ctx context.Context, base map[string]struct{}) map[string]struct{} {
+	if s == nil || s.store == nil || s.store.Reader() == nil {
+		return base
+	}
+	merged := make(map[string]struct{}, len(base))
+	for nid := range base {
+		merged[nid] = struct{}{}
+	}
+	qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	rows, err := s.store.Reader().QueryContext(qCtx, `SELECT DISTINCT node_id FROM recipe_deployments WHERE status IN ('running', 'deployed')`)
+	if err != nil {
+		return merged
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nid string
+		if rows.Scan(&nid) == nil && nid != "" {
+			merged[nid] = struct{}{}
+		}
+	}
+	return merged
 }
 
 // isManagedSpeechTarget 判断在线部署是否由平台内置语音合成运行时托管且命中已知内置音频模型家族，

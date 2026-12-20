@@ -8,18 +8,13 @@ FALLBACK_ORDER = ("Q4_K_M", "Q4_K_S", "IQ4_XS", "Q5_K_M", "Q3_K_M", "IQ3_S", "Q2
 DL_LOCK_NAME, LEGACY_CACHE_ROOT, DEFAULT_UNKNOWN_MIN_FREE_BYTES = ".nexus_download.lock", "/tmp/nexus_gguf_models", 2 * (1024 ** 3)
 
 def _safe_resolve(path):
-    """安全解析路径：同时捕获 OSError 与 Python 3.12 循环软链（ELOOP）抛出的 RuntimeError。"""
-    try:
-        return Path(path).resolve()
-    except (OSError, RuntimeError):
-        return None
+    try: return Path(path).resolve()
+    except (OSError, RuntimeError): return None
 
 def _resolve_unknown_min_free_bytes():
     raw = (os.environ.get("NEXUS_MIN_UNKNOWN_FREE_BYTES") or "").strip()
-    try:
-        return v if raw and (v := int(raw)) > 0 else DEFAULT_UNKNOWN_MIN_FREE_BYTES
-    except ValueError:
-        return DEFAULT_UNKNOWN_MIN_FREE_BYTES
+    try: return v if raw and (v := int(raw)) > 0 else DEFAULT_UNKNOWN_MIN_FREE_BYTES
+    except ValueError: return DEFAULT_UNKNOWN_MIN_FREE_BYTES
 
 def _phys_size(st):
     blk = getattr(st, "st_blocks", None)
@@ -31,8 +26,7 @@ def is_excluded(rel_path):
 
 def match_quant(text, tag, strict=True):
     ct = (tag or "").strip().lower()
-    if not ct:
-        return False
+    if not ct: return False
     low = (text or "").lower()
     return bool(re.search(r"(?:^|[^a-z0-9])" + re.escape(ct) + r"(?:$|[^a-z0-9])", low)) if strict else (ct in low)
 
@@ -264,96 +258,71 @@ def active_protected_dirs(cache_root, path_glob):
     return protected
 
 def legacy_cache_root(my_uid):
-    """升级前版本的默认缓存目录。仅在未自定义缓存目录、目录存在、非符号链接且属于当前用户无组/他写时返回。"""
     p = Path(LEGACY_CACHE_ROOT)
     try:
-        if p.is_symlink() or not p.is_dir():
-            return None
+        if p.is_symlink() or not p.is_dir(): return None
         st = p.lstat()
         return None if (my_uid is not None and (st.st_uid != my_uid or (st.st_mode & 0o022) != 0)) else p
-    except OSError:
-        return None
+    except OSError: return None
 
 def adopt_legacy_dir(legacy_root, target_dir, my_uid):
-    """新缓存目录尚无该模型时，把升级前旧目录里的同名模型整体移入，避免整份重新下载。"""
-    if legacy_root is None or target_dir.exists():
-        return
+    if legacy_root is None or target_dir.exists(): return
     old = legacy_root / target_dir.name
     try:
-        if old.is_symlink() or not old.is_dir() or (my_uid is not None and old.lstat().st_uid != my_uid):
-            return
+        if old.is_symlink() or not old.is_dir() or (my_uid is not None and old.lstat().st_uid != my_uid): return
         old_res = _safe_resolve(old)
-        if old_res is None or old_res in active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"):
-            return
+        if old_res is None or old_res in active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"): return
         os.rename(old, target_dir)
         print(f"[GGUF 下载] 复用升级前的模型缓存：{old.name}", flush=True)
     except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            print(f"[GGUF 下载] 提示：旧缓存 {old} 与新缓存跨文件系统，无法原地迁移，将按需重新拉取", flush=True)
-    except RuntimeError:
-        pass
+        if exc.errno == errno.EXDEV: print(f"[GGUF 下载] 提示：旧缓存 {old} 与新缓存跨文件系统，无法原地迁移，将按需重新拉取", flush=True)
+    except RuntimeError: pass
 
 def open_dir_lock(d, blocking):
-    """打开目录内下载锁并加 fcntl.flock 独占锁；非阻塞拿不到时返回 None。无 fcntl 时抛 ImportError。"""
     import fcntl
     fd = os.open(str(Path(d) / DL_LOCK_NAME), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB))
+    try: fcntl.flock(fd, fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB))
     except OSError:
         os.close(fd)
-        if blocking:
-            raise
+        if blocking: raise
         return None
     return fd
 
 def reclaim_cache_dirs(candidates, need_free, free_bytes, log_prefix, free_fn=None):
-    """按最久未用顺序多轮挑选可加锁且具真实物理占用的目录，确认够用再删；跳过 0 字节空壳与纯稀疏目录。"""
     remaining, any_reclaimed = sorted(candidates), False
     while free_bytes < need_free and remaining:
         picked, gain, next_rem = [], 0, []
         try:
             for idx, (_mt, d) in enumerate(remaining):
-                if free_bytes + gain >= need_free:
-                    next_rem.extend(remaining[idx:]); break
+                if free_bytes + gain >= need_free: next_rem.extend(remaining[idx:]); break
                 try:
-                    if d.is_symlink() or not d.is_dir():
-                        continue
+                    if d.is_symlink() or not d.is_dir(): continue
                     fd = open_dir_lock(d, blocking=False)
-                except (OSError, ImportError):
-                    continue
-                if fd is None:
-                    continue
-                if (sz := dir_bytes(d)) <= 0:
-                    os.close(fd); continue
+                except (OSError, ImportError): continue
+                if fd is None: continue
+                if (sz := dir_bytes(d)) <= 0: os.close(fd); continue
                 picked.append((d, fd)); gain += sz
-            if not picked or free_bytes + gain < need_free:
-                return any_reclaimed
+            if not picked or free_bytes + gain < need_free: return any_reclaimed
             for d, _fd in picked:
                 print(f"{log_prefix} 磁盘不足，清理最久未用的模型缓存：{d.name}", flush=True)
                 for child in d.iterdir():
                     if child.name != DL_LOCK_NAME:
-                        if child.is_dir() and not child.is_symlink():
-                            shutil.rmtree(child, ignore_errors=True)
+                        if child.is_dir() and not child.is_symlink(): shutil.rmtree(child, ignore_errors=True)
                         else:
-                            with contextlib.suppress(OSError):
-                                child.unlink()
+                            with contextlib.suppress(OSError): child.unlink()
             any_reclaimed = True
         finally:
-            for _d, fd in picked:
-                os.close(fd)
-        if free_fn is None:
-            return True
+            for _d, fd in picked: os.close(fd)
+        if free_fn is None: return True
         free_bytes, remaining = free_fn(), next_rem
     return any_reclaimed or free_bytes >= need_free
 
 def _write_path_file_atomic(path_file, payload_text, my_uid=None):
     pf = Path(path_file)
-    if _has_symlink_in_chain(pf.parent) or pf.is_symlink():
-        raise ValueError("模型输出路径文件存在非法符号链接")
+    if _has_symlink_in_chain(pf.parent) or pf.is_symlink(): raise ValueError("模型输出路径文件存在非法符号链接")
     if my_uid is not None and pf.parent.exists():
         st_p = pf.parent.lstat()
-        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0:
-            raise ValueError("模型输出路径父目录属主或权限异常")
+        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0: raise ValueError("模型输出路径父目录属主或权限异常")
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(dir=str(pf.parent), prefix=f".{pf.name}.", suffix=".tmp", delete=False) as tf:
@@ -367,6 +336,36 @@ def _write_path_file_atomic(path_file, payload_text, my_uid=None):
         if tmp_path:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
+
+def _download_gguf_with_retry(dl_fn, repo_id, selected_files, target_dir, sleep_fn=time.sleep):
+    """带 3 轮指数退避与 429/Xet 自动降级标准 HTTP 通道的 GGUF 下载器。"""
+    has_tok = bool((os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip())
+    workers = 8 if has_tok else 4
+    pats = [glob.escape(f) if any(c in f for c in "*?[") else f for f in selected_files]
+    kw = {"repo_id": repo_id, "allow_patterns": pats, "local_dir": str(target_dir), "max_workers": workers}
+    for dl_try in range(3):
+        try:
+            dl_fn(**kw); return
+        except Exception as exc:
+            err_s = f"{type(exc).__name__} {exc}".lower()
+            if any(k in err_s for k in ("gatedrepo", "gated repo", "401", "403", "access to model")):
+                raise RuntimeError(f"门控模型拦截：目标仓库 {repo_id} 需要访问授权，请配置有效 HF_TOKEN 后重试。") from exc
+            if any(k in err_s for k in ("404", "repositorynotfound", "repository not found")) or dl_try >= 2:
+                raise
+            is_xet_429 = any(k in err_s for k in ("429", "too many requests", "cas client error", "xet", "xorbs"))
+            wait_s = 3 if dl_try == 0 else 8
+            print(f"[星穹GGUF][警告] 第 {dl_try + 1} 轮下载异常（{type(exc).__name__}: {str(exc)[:180]}），{wait_s}s 后{'禁用 Xet 回退标准 HTTP 通道并' if is_xet_429 else ''}降级并发重试...", flush=True)
+            os.environ["HF_XET_HIGH_PERFORMANCE"] = "0"; _mods = __import__("sys").modules
+            if is_xet_429 or dl_try == 1:
+                os.environ["HF_HUB_DISABLE_XET"] = "1"; os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+            for _m in (_mods.get("huggingface_hub.constants"), getattr(_mods.get("huggingface_hub"), "constants", None), _mods.get("huggingface_hub.file_download"), _mods.get("huggingface_hub.utils._runtime")):
+                if _m is None: continue
+                if hasattr(_m, "HF_XET_HIGH_PERFORMANCE"): setattr(_m, "HF_XET_HIGH_PERFORMANCE", False)
+                if (is_xet_429 or dl_try == 1) and hasattr(_m, "HF_HUB_DISABLE_XET"): setattr(_m, "HF_HUB_DISABLE_XET", True)
+                if (is_xet_429 or dl_try == 1) and hasattr(_m, "HF_HUB_ENABLE_HF_TRANSFER"): setattr(_m, "HF_HUB_ENABLE_HF_TRANSFER", False)
+                if (is_xet_429 or dl_try == 1) and hasattr(getattr(_m, "is_xet_available", None), "cache_clear"): _m.is_xet_available.cache_clear()
+            kw["max_workers"] = min(2 if is_xet_429 else (4 if dl_try == 0 else 2), workers)
+            sleep_fn(wait_s)
 
 def main():
     repo_id, quant_tag = (os.environ.get("NEXUS_GGUF_REPO") or "").strip(), (os.environ.get("NEXUS_GGUF_QUANT") or "").strip()
@@ -437,7 +436,9 @@ def main():
         protected = active_protected_dirs(cache_root, "nexus_gguf_path_*.txt")
         if (t_res := _safe_resolve(target_dir)) is not None:
             protected.add(t_res)
-        others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"))] if legacy_root is not None else [])
+        target_dev = target_dir.stat().st_dev
+        same_dev_legacy = legacy_root is not None and legacy_root.stat().st_dev == target_dev
+        others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"))] if same_dev_legacy else [])
         for root_dir, root_protected in roots:
             if (root_resolved := _safe_resolve(root_dir)) is None:
                 continue
@@ -463,16 +464,23 @@ def main():
     tot_gb_note = f"，总大小 {total_bytes / (1024 ** 3):.2f} GB，云卡剩盘 {free_bytes / (1024 ** 3):.2f} GB" if total_bytes > 0 else f"，云卡剩盘 {free_bytes / (1024 ** 3):.2f} GB"
     print(f"[星穹GGUF] 已选定档位 {label}（共 {len(selected_files)} 个文件，入口 {entry_file}{tot_gb_note}），正在下载模型权重 (downloading .gguf)...", flush=True)
     stop_evt = threading.Event()
+    def _selected_bytes():
+        tot = sum(int((target_dir / f).lstat().st_size) for f in selected_files if (target_dir / f).is_file() and not (target_dir / f).is_symlink())
+        dl_dir = target_dir / ".cache" / "huggingface" / "download"
+        if dl_dir.is_dir() and not dl_dir.is_symlink():
+            for p in dl_dir.rglob("*.incomplete"):
+                with contextlib.suppress(OSError):
+                    if p.is_file() and not p.is_symlink(): tot += int(p.lstat().st_size)
+        return min(tot, total_bytes) if total_bytes > 0 else tot
     def _monitor():
-        last_b, last_t = dir_bytes(target_dir), time.monotonic()
+        last_b, last_t = _selected_bytes(), time.monotonic()
         while not stop_evt.wait(3.0):
-            cur_b, cur_t = dir_bytes(target_dir), time.monotonic()
+            cur_b, cur_t = _selected_bytes(), time.monotonic()
             print(fmt_progress(cur_b, total_bytes, max(0.0, (cur_b - last_b) / max(0.1, cur_t - last_t))), flush=True)
             last_b, last_t = cur_b, cur_t
-    mon_thread = threading.Thread(target=_monitor, daemon=True)
-    mon_thread.start()
+    mon_thread = threading.Thread(target=_monitor, daemon=True); mon_thread.start()
     try:
-        snapshot_download(repo_id=repo_id, allow_patterns=[glob.escape(f) if any(c in f for c in "*?[") else f for f in selected_files], local_dir=str(target_dir), max_workers=8)
+        _download_gguf_with_retry(snapshot_download, repo_id, selected_files, target_dir)
     finally:
         stop_evt.set(); mon_thread.join(timeout=1.0)
     t_res, entry_raw = _safe_resolve(target_dir), target_dir / entry_file
@@ -480,12 +488,9 @@ def main():
     if t_res is None or local_entry is None or entry_raw.is_symlink() or not local_entry.is_file():
         raise RuntimeError(f"模型权重下载完成后未找到预期入口文件: {entry_raw}")
     try:
-        if os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res):
-            raise RuntimeError("模型入口文件路径越界")
+        if os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res): raise RuntimeError("模型入口文件路径越界")
     except ValueError as exc:
         raise RuntimeError("模型入口文件路径越界") from exc
     _write_path_file_atomic(path_file, str(local_entry), my_uid=my_uid)
     print(f"[星穹GGUF] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{local_entry}", flush=True)
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()

@@ -150,11 +150,13 @@ func TestZeroCUT4AdoptsDiscoveredNodeWithObservedRate(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO pool_nodes(id,name,account_id,gpu_type,status,colab_endpoint,mode,last_heartbeat_at,created_at,updated_at,cu_per_hour,keep_alive_enabled,keep_alive_interval_seconds,keep_alive_manual)
 		  VALUES('found','found','acc-r1','T4-16GB','running','ep-test','live','2026-01-01','2026-01-01','2026-01-01',1.96,1,600,1)`,
-		`INSERT INTO racer_tasks(id,name,status,created_at,zero_cu_t4) VALUES('task-t4','fixture','running','2026-01-01',1)`,
 	} {
 		if _, err := env.store.SQL.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,owner_id,created_at,zero_cu_t4) VALUES('task-t4','fixture','running',?,'2026-01-01',1)`, env.svc.eventSource); err != nil {
+		t.Fatal(err)
 	}
 	win := winnerEntry{account: candidateAccount{id: "acc-r1", alias: "测试号"}, res: &AllocateResult{GPUType: "T4-16GB", ColabEndpoint: "ep-test", CUPerHour: .12, ManagedCLI: true, CLISessionName: "nexus-zero", Mode: "live"}}
 	id, err := env.svc.persistWinnerNode(t.Context(), "task-t4", &win, StartRacerRequest{ZeroCUT4: true}, false, 300, "2026-01-01")

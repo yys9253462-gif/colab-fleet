@@ -113,9 +113,23 @@ function closePalette(): void {
   isOpen.value = false;
 }
 
-function goPage(path: string): void {
+function goPage(target: string | { path: string; query?: Record<string, string> }): void {
+  const hasBusinessModal =
+    typeof ui.hasBlockingBusinessModal === "boolean"
+      ? ui.hasBlockingBusinessModal
+      : ui.activeModalCount >
+        (ui.commandPaletteOpen ? 1 : 0) +
+          (ui.healthCheckOpen ? 1 : 0) +
+          (ui.quotaCalcOpen ? 1 : 0) +
+          (ui.shortcutsOpen ? 1 : 0) +
+          (ui.reverseProxyOpen ? 1 : 0) +
+          (ui.mobileNavOpen ? 1 : 0);
   closePalette();
-  void router.push(path);
+  if (hasBusinessModal) {
+    ui.notify("info", "请先处理当前打开的业务弹窗", "保存或关闭当前弹窗后再切换页面，避免丢失未保存内容");
+    return;
+  }
+  void router.push(target);
 }
 
 async function ensureDynamicIndex(): Promise<void> {
@@ -313,13 +327,14 @@ const allItems = computed<PaletteItem[]>(() => {
       icon: isUncensored ? Flame : Cpu,
       iconClass: isUncensored ? "text-rose-500" : "text-violet-500",
       run: () => {
-        draftStore.setDeployNodeDraft({
-          nodeId: "",
-          recipeId: r.id,
-          category: r.category,
-          sourceLabel: `指令面板直达「${r.name}」`
+        goPage({
+          path: "/recipes",
+          query: {
+            category: r.category,
+            search: r.model_repo || r.name,
+            deployRecipe: r.id
+          }
         });
-        goPage("/recipes");
       }
     };
   });
@@ -352,16 +367,19 @@ const allItems = computed<PaletteItem[]>(() => {
       };
     });
 
-  const accountItems: PaletteItem[] = cachedAccounts.value.map((acc) => ({
-    id: `acc-${acc.id}`,
-    group: "多账号保险库",
-    title: maskAccountAlias(acc.alias, ui.privacyMask),
-    subtitle: `${acc.cu_balance_reported === false ? "余额待查" : `剩余 ${acc.cu_balance.toFixed(1)} 计算单元`} · 状态 ${acc.status}`,
-    keywords: `${acc.alias} ${acc.tier} ${acc.status} 账号`,
-    icon: KeyRound,
-    iconClass: "text-sky-500",
-    run: () => goPage("/accounts")
-  }));
+  const accountItems: PaletteItem[] = cachedAccounts.value.map((acc) => {
+    const maskedAlias = maskAccountAlias(acc.alias, ui.privacyMask);
+    return {
+      id: `acc-${acc.id}`,
+      group: "多账号保险库",
+      title: maskedAlias,
+      subtitle: `${acc.cu_balance_reported === false ? "余额待查" : `剩余 ${acc.cu_balance.toFixed(1)} 计算单元`} · 状态 ${acc.status}`,
+      keywords: `${ui.privacyMask ? maskedAlias : acc.alias} ${acc.tier} ${acc.status} 账号`,
+      icon: KeyRound,
+      iconClass: "text-sky-500",
+      run: () => goPage("/accounts")
+    };
+  });
 
   return [...quickActions, ...pageItems, ...recipeItems, ...nodeItems, ...accountItems];
 });

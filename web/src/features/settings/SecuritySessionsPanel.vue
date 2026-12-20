@@ -486,7 +486,10 @@ const clearLockoutsMutation = useMutation({
             </tr>
           </thead>
           <tbody class="divide-y divide-nexus-border/70">
-            <tr v-for="row in lockouts" :key="row.masked_source">
+            <tr
+              v-for="(row, idx) in lockouts"
+              :key="`${row.masked_source}:${idx}:${row.is_locked ? 1 : 0}:${row.failed_attempts}:${row.retry_after_seconds}`"
+            >
               <td data-label="脱敏来源地址" class="num-tabular px-3.5 py-2.5 font-mono text-nexus-text">{{ row.masked_source }}</td>
               <td data-label="连续失败次数" class="num-tabular px-3.5 py-2.5 text-right font-semibold text-amber-600 dark:text-amber-400">
                 {{ row.failed_attempts }} 次

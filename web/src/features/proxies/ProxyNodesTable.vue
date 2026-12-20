@@ -704,7 +704,7 @@ function protocolBadgeMeta(raw: string) {
 
       <!-- 客户端轻量分页器 -->
       <div
-        v-if="filteredNodes.length > 25"
+        v-if="filteredNodes.length > 25 || pageSize !== 25"
         class="pagination"
       >
         <div class="flex flex-wrap items-center gap-2">

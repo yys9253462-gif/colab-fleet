@@ -130,6 +130,21 @@ func (c AudioControls) ValidateWithCustomVoice(
 	return nil
 }
 
+// ValidateRequest 统一校验内置音频模型的全部控制参数（含音色、格式、语速、步数、种子与 instructions 方言/风格指令），
+// 消除控制面与网关分头调用导致的双口径分裂（P1-058 / A23-01 / A19-04）。
+func (c AudioControls) ValidateRequest(
+	voice, format string,
+	speed float64,
+	hasSteps, hasSeed bool,
+	instructions string,
+	resolveCustom func(voice string) (CustomVoiceSpec, bool, error),
+) error {
+	if err := c.ValidateWithCustomVoice(voice, format, speed, hasSteps, hasSeed, resolveCustom); err != nil {
+		return err
+	}
+	return c.ValidateInstructions(instructions)
+}
+
 func (c AudioControls) validateVoiceWithCustom(voice string, resolveCustom func(voice string) (CustomVoiceSpec, bool, error)) error {
 	if isDefaultVoiceAlias(voice) {
 		return nil
@@ -168,12 +183,13 @@ func BuiltinAudioControls(model string) AudioControls {
 	case "qwen/qwen3-tts-12hz-1.7b-base", "qwen3-tts-12hz-1.7b-base":
 		return AudioControls{Clone: true}
 	case "funaudiollm/fun-cosyvoice3-0.5b-2512", "fun-cosyvoice3-0.5b-2512":
-		return AudioControls{Clone: true, Instructions: true, voice: "description"}
+		// CosyVoice3 远端推理层强制要求参考录音（_AUDIO_REQUIRED_REF_KINDS），方言/风格指令经独立 instructions 传入，不得放行无录音任意描述文本（A23-05）。
+		return AudioControls{Clone: true, Instructions: true}
 	case "indexteam/indextts-2.5", "indextts-2.5":
 		return AudioControls{Speed: true, Clone: true}
 	case "openmoss-team/moss-tts-v1.5", "moss-tts-v1.5":
 		return AudioControls{Clone: true, Instructions: true, voice: "description"}
-	case "ace-step/ace-step1.5", "ace-step1.5":
+	case "ace-music/ace-step1.5", "ace-step/ace-step1.5", "ace-step1.5":
 		return AudioControls{Steps: true, Seed: true, voice: "description"}
 	case "m-a-p/yue2-3b", "yue2-3b":
 		return AudioControls{Seed: true, voice: "description"}

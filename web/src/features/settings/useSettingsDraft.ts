@@ -84,14 +84,16 @@ function createSettingsDraft(enabled: Ref<boolean>) {
     mutationFn: async () => {
       if (!query.data.value) throw new Error("请先重新读取设置");
       const previousMode = query.data.value.mode;
+      const submittedProxy = proxyInput.value;
+      const submittedHF = hfTokenInput.value;
       const saved = dirty.value ? await apiFetch<Settings>("/api/settings", { method: "PATCH", body: changes.value }) : query.data.value;
-      return { saved, previousMode };
+      return { saved, previousMode, submittedProxy, submittedHF };
     },
-    onSuccess: ({ saved, previousMode }) => {
+    onSuccess: ({ saved, previousMode, submittedProxy, submittedHF }) => {
       const modeChanged = saved.mode !== previousMode;
       Object.assign(form, editableFields(saved));
-      proxyInput.value = "";
-      hfTokenInput.value = "";
+      if (proxyInput.value === submittedProxy) proxyInput.value = "";
+      if (hfTokenInput.value === submittedHF) hfTokenInput.value = "";
       queryClient.setQueryData(queryKey, saved);
       auth.syncRuntimeMode(saved.mode);
       ui.applySystemSettings({ siteTitle: saved.site_title, privacyMaskDefault: saved.privacy_mask_default });
@@ -108,9 +110,13 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   });
 
   const clearProxy = useMutation({
-    mutationFn: () => apiFetch<Settings>("/api/settings", { method: "PATCH", body: { default_proxy_url: "" } }),
-    onSuccess: saved => {
-      proxyInput.value = "";
+    mutationFn: async () => {
+      const beforeProxy = proxyInput.value;
+      const saved = await apiFetch<Settings>("/api/settings", { method: "PATCH", body: { default_proxy_url: "" } });
+      return { saved, beforeProxy };
+    },
+    onSuccess: ({ saved, beforeProxy }) => {
+      if (proxyInput.value === beforeProxy) proxyInput.value = "";
       queryClient.setQueryData(queryKey, saved);
       void queryClient.invalidateQueries({ queryKey });
       void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
@@ -120,9 +126,13 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   });
 
   const clearHFToken = useMutation({
-    mutationFn: () => apiFetch<Settings>("/api/settings", { method: "PATCH", body: { hf_token: "" } }),
-    onSuccess: saved => {
-      hfTokenInput.value = "";
+    mutationFn: async () => {
+      const beforeHF = hfTokenInput.value;
+      const saved = await apiFetch<Settings>("/api/settings", { method: "PATCH", body: { hf_token: "" } });
+      return { saved, beforeHF };
+    },
+    onSuccess: ({ saved, beforeHF }) => {
+      if (hfTokenInput.value === beforeHF) hfTokenInput.value = "";
       queryClient.setQueryData(queryKey, saved);
       void queryClient.invalidateQueries({ queryKey });
       void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });

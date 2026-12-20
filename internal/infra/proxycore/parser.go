@@ -168,8 +168,52 @@ func parseJSONDocument(doc any, res *ParseResult, add func(*NormalizedNode, stri
 	}
 }
 
+// isClashJSONProxyEntry 判断 JSON 对象是否为 Clash / Mihomo 风格节点字典，
+// 防止仅含 sni、obfs-password、ports/mport、grpc-opts 等字段的 Clash JSON 节点数组误路由到 sing-box 解析器导致参数丢失。
+func isClashJSONProxyEntry(entry map[string]any) bool {
+	if entry == nil {
+		return false
+	}
+	rawType := strings.ToLower(anyString(entry["type"]))
+	if rawType == "" {
+		return false
+	}
+	if _, isSkip := singboxSkipTypes[rawType]; isSkip {
+		return false
+	}
+	if _, supported := clashProtoMap[rawType]; !supported {
+		return false
+	}
+	_, hasName := entry["name"]
+	_, hasTag := entry["tag"]
+	_, hasPort := entry["port"]
+	_, hasSrvPort := entry["server_port"]
+	if !hasName || hasTag || !hasPort || hasSrvPort {
+		return false
+	}
+	clashHint := entry["cipher"] != nil || entry["skip-cert-verify"] != nil ||
+		entry["ws-opts"] != nil || entry["reality-opts"] != nil ||
+		entry["alterId"] != nil || entry["servername"] != nil ||
+		entry["sni"] != nil || entry["obfs-password"] != nil ||
+		entry["ports"] != nil || entry["mport"] != nil ||
+		entry["grpc-opts"] != nil || entry["httpupgrade-opts"] != nil ||
+		entry["h2-opts"] != nil || entry["http-opts"] != nil ||
+		entry["client-fingerprint"] != nil || entry["plugin-opts"] != nil ||
+		entry["auth-str"] != nil || entry["congestion-controller"] != nil ||
+		entry["udp-relay-mode"] != nil || entry["reduce-rtt"] != nil ||
+		entry["alpn"] != nil || entry["hop-interval"] != nil ||
+		entry["network"] != nil
+	if clashHint {
+		return true
+	}
+	// 无 sing-box 专有对象结构（tls 为 map 或 transport 为 map）时，name+port+server 的 Clash 基本节点也走 Clash 解析。
+	_, tlsIsMap := entry["tls"].(map[string]any)
+	_, trIsMap := entry["transport"].(map[string]any)
+	return !tlsIsMap && !trIsMap
+}
+
 func detectJSONFormatLabel(items []any, res *ParseResult, isArray bool) {
-	xrayVotes, sbVotes := 0, 0
+	xrayVotes, sbVotes, clashVotes := 0, 0, 0
 	for _, it := range items {
 		m, ok := it.(map[string]any)
 		if !ok {
@@ -182,15 +226,28 @@ func detectJSONFormatLabel(items []any, res *ParseResult, isArray bool) {
 			}
 		}
 		if _, hasT := m["type"]; hasT {
-			sbVotes++
+			if isClashJSONProxyEntry(m) {
+				clashVotes++
+			} else {
+				sbVotes++
+			}
 		}
 	}
-	if xrayVotes > sbVotes {
+	if xrayVotes > sbVotes && xrayVotes > clashVotes {
 		res.DetectedFormat = "xray_json"
 		if isArray {
 			res.DetectedFormatLabel = "Xray/V2Ray JSON 节点数组"
 		} else {
 			res.DetectedFormatLabel = "Xray/V2Ray JSON"
+		}
+		return
+	}
+	if clashVotes > 0 && clashVotes >= sbVotes {
+		res.DetectedFormat = "clash_json"
+		if isArray {
+			res.DetectedFormatLabel = "Clash JSON 节点数组"
+		} else {
+			res.DetectedFormatLabel = "Clash JSON"
 		}
 		return
 	}
@@ -213,16 +270,7 @@ func parseJSONEntryAuto(raw any) (*NormalizedNode, string) {
 		return parseXrayOutboundEntry(entry)
 	}
 	if hasType {
-		rawType := strings.ToLower(anyString(entry["type"]))
-		_, hasName := entry["name"]
-		_, hasTag := entry["tag"]
-		_, hasPort := entry["port"]
-		_, hasSrvPort := entry["server_port"]
-		_, isSkip := singboxSkipTypes[rawType]
-		clashHint := entry["cipher"] != nil || entry["skip-cert-verify"] != nil ||
-			entry["ws-opts"] != nil || entry["reality-opts"] != nil ||
-			entry["alterId"] != nil || entry["servername"] != nil
-		if hasName && !hasTag && hasPort && !hasSrvPort && !isSkip && clashHint {
+		if isClashJSONProxyEntry(entry) {
 			return parseClashProxyEntry(entry)
 		}
 		return parseSingboxOutboundEntry(entry)
@@ -264,6 +312,13 @@ func buildNormalizedNode(name, protocol, server string, port int, cfg NodeConfig
 	}
 	cfg.RealityPublicKey = strings.TrimSpace(cfg.RealityPublicKey)
 	cfg.RealityShortID = strings.TrimSpace(cfg.RealityShortID)
+	if protocol == "hysteria2" || protocol == "tuic" {
+		cfg.Fingerprint = ""
+		cfg.RealityPublicKey = ""
+		cfg.RealityShortID = ""
+	} else {
+		cfg.Fingerprint = SanitizeUTLSFingerprint(cfg.Fingerprint, cfg.RealityPublicKey != "")
+	}
 	region := DetectRegion(cleanName)
 	cfg.Protocol = protocol
 	cfg.Server = cleanServer

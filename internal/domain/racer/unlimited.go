@@ -77,6 +77,7 @@ type continuousRun struct {
 	stop            context.CancelFunc
 	winnerCtx       context.Context
 	winnerCancel    context.CancelFunc
+	winnerEntry     *winnerCancelEntry
 	wg              sync.WaitGroup
 	provider        ReviewProvider
 	saveMu          sync.Mutex // 串行化检查点落盘；全局锁偏序严格为 saveMu -> mu，绝不在持有 mu 时获取 saveMu 或执行数据库 IO
@@ -103,10 +104,10 @@ type continuousRun struct {
 func newContinuousRun(ctx context.Context, s *Service, id, mode, owner string) *continuousRun {
 	child, stop := context.WithCancel(ctx)
 	winnerCtx, winnerCancel := context.WithCancel(s.shutdownContext())
-	s.registerWinnerCancel(id, winnerCancel)
+	winnerEntry := s.registerWinnerCancel(id, winnerCancel)
 	p, _ := s.allocator.(ReviewProvider)
 	return &continuousRun{svc: s, id: id, mode: mode, owner: owner, ctx: child, stop: stop,
-		winnerCtx: winnerCtx, winnerCancel: winnerCancel, provider: p,
+		winnerCtx: winnerCtx, winnerCancel: winnerCancel, winnerEntry: winnerEntry, provider: p,
 		records: make(map[string]*reviewRecord), checking: make(map[string]bool),
 		events: make(chan reviewOutcome, 16), alerts: make(map[string]time.Time),
 		vacancyBackoff: make(map[string]time.Duration),
@@ -157,6 +158,9 @@ func (c *continuousRun) close() {
 	c.stop()
 	if c.winnerCancel != nil {
 		c.winnerCancel()
+	}
+	if c.svc != nil && c.winnerEntry != nil {
+		c.svc.unregisterWinnerCancel(c.id, c.winnerEntry)
 	}
 	c.wg.Wait()
 }
@@ -317,22 +321,36 @@ func (c *continuousRun) flushCheckpoint(ctx context.Context, targetRev uint64) e
 	return nil
 }
 
+var (
+	// checkpointWriteBeforeCreateTimeout 创建前线索落盘超时（须快速响应避免持锁阻塞派发）。
+	checkpointWriteBeforeCreateTimeout = 4 * time.Second
+	// checkpointWritePostCreateTimeout 已发出云端创建后的回写与闭合超时（放宽并增加退避重试，避免单机单写库抖动误隔离）。
+	checkpointWritePostCreateTimeout = 10 * time.Second
+)
+
 func (c *continuousRun) writeCheckpointSnapshot(ctx context.Context, cp reviewCheckpoint, beforeCreate bool) error {
 	// 升级请求与创建许可由同一行上的条件写入串行化，仍允许已发出申请回写准确端点。
 	guard := ""
+	timeout := checkpointWriteBeforeCreateTimeout
+	retries := 6
 	if beforeCreate {
 		guard = " AND suspend_requested=0 AND status IN " + ActiveTaskStatusesSQL
 	} else {
 		guard = " AND (status IN " + ActiveTaskStatusesSQL + " OR status='cancelled')"
 		ctx = context.WithoutCancel(ctx)
+		timeout = checkpointWritePostCreateTimeout
+		retries = 12
+	}
+	if timeout <= 0 {
+		timeout = 4 * time.Second
 	}
 	raw, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
-	child, cancel := context.WithTimeout(ctx, 4*time.Second)
+	child, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return db.RunWithRetry(child, 6, func() error {
+	return db.RunWithRetry(child, retries, func() error {
 		res, err := c.svc.store.SQL.ExecContext(child, `UPDATE racer_tasks SET review_json=? WHERE id=? AND owner_id=? AND finished_at IS NULL`+guard, string(raw), c.id, c.owner)
 		if err != nil {
 			return err
@@ -425,7 +443,9 @@ func sameReviewClaim(a, b ReviewClaim) bool {
 	}
 	switch a.Kind {
 	case "cli":
-		return a.Name != "" && a.Name == b.Name
+		if a.Name != "" && b.Name != "" {
+			return a.Name == b.Name
+		}
 	case "legacy":
 		if a.NotebookHash != "" && b.NotebookHash != "" {
 			return a.NotebookHash == b.NotebookHash
@@ -440,8 +460,62 @@ func (c *continuousRun) claim(id string, x ReviewClaim) error {
 
 // claimForRound 按 saveMu -> mu 锁序串行完成同轮阻断/账号隔离判定、线索查重与内存更新，
 // 随后释放 c.mu 在锁外落盘，避免数据库写事务阻塞并发只读状态查询；写库失败时精确回滚本次变更。
-// 尚未发出新申请遇到隔离时返回 ErrAccountRechecking，避免将未发出的同伴申请误报为待核对回执。
+// - 纯闭合操作（x.Resolved == true）先在 c.mu 内推进版本并释放，再在 saveMu 竞争期间自动合并同批闭合项为单次落盘，大幅降低单写库放大；
+// - 增量补写云端追踪键（Endpoint/Operation）写库失败时，严禁回滚擦除内存追踪键，立即置账号隔离供后续复核精确追踪；
+// - 尚未发出新申请遇到隔离时返回 ErrAccountRechecking，避免将未发出的同伴申请误报为待核对回执。
 func (c *continuousRun) claimForRound(id string, x ReviewClaim, roundBlocked bool) error {
+	if x.Resolved {
+		c.mu.Lock()
+		r := c.record(id)
+		i := slices.IndexFunc(r.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, x) })
+		if i < 0 {
+			c.mu.Unlock()
+			return nil
+		}
+		prevClaim := r.Claims[i]
+		priorPostCreate := r.PostCreateReview
+		r.Claims = slices.Delete(r.Claims, i, i+1)
+		if !r.Isolated && openClaimCount(r.Claims) == 0 && strings.TrimSpace(r.ManualEndpoint) == "" {
+			r.PostCreateReview = false
+		}
+		c.rev++
+		targetRev := c.rev
+		c.mu.Unlock()
+
+		c.saveMu.Lock()
+		defer c.saveMu.Unlock()
+		c.mu.Lock()
+		if c.flushedRev >= targetRev {
+			c.mu.Unlock()
+			return nil
+		}
+		snapRev := c.rev
+		cp := c.cloneReviewCheckpointLocked()
+		c.mu.Unlock()
+
+		if err := c.writeCheckpointSnapshot(c.ctx, cp, false); err != nil {
+			c.mu.Lock()
+			cur := c.record(id)
+			if !slices.ContainsFunc(cur.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, prevClaim) }) {
+				cur.Claims = append(cur.Claims, prevClaim)
+			}
+			if priorPostCreate {
+				cur.PostCreateReview = true
+			} else if !cur.Isolated && openClaimCount(cur.Claims) == 0 && strings.TrimSpace(cur.ManualEndpoint) == "" {
+				cur.PostCreateReview = false
+			}
+			c.rev++
+			c.mu.Unlock()
+			return fmt.Errorf("%w，申请已发出，补充回执暂未保存", colab.ErrRuntimeCleanupUnconfirmed)
+		}
+		c.mu.Lock()
+		if snapRev > c.flushedRev {
+			c.flushedRev = snapRev
+		}
+		c.mu.Unlock()
+		return nil
+	}
+
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
 
@@ -454,6 +528,7 @@ func (c *continuousRun) claimForRound(id string, x ReviewClaim, roundBlocked boo
 		prevClaim = r.Claims[i]
 	}
 	priorPostCreate := r.PostCreateReview
+	wasResetBinding := false
 	if i >= 0 {
 		x.ObservedAt = r.Claims[i].ObservedAt
 		if x.ExitID == "" {
@@ -463,14 +538,9 @@ func (c *continuousRun) claimForRound(id string, x ReviewClaim, roundBlocked boo
 	} else if x.ObservedAt.IsZero() {
 		x.ObservedAt = c.svc.nowUTC()
 	}
-	if x.Resolved {
-		if i < 0 {
-			c.mu.Unlock()
-			return nil
-		}
-		r.Claims = slices.Delete(r.Claims, i, i+1)
-	} else if i >= 0 {
+	if i >= 0 {
 		if x.ResetBinding {
+			wasResetBinding = true
 			// 显式清空异步通道降级前绑定的临时 Endpoint 与后台 Operation，保留其余普通增量补写的防空保护。
 			x.Endpoint = ""
 			x.Operation = ""
@@ -506,21 +576,35 @@ func (c *continuousRun) claimForRound(id string, x ReviewClaim, roundBlocked boo
 	if err := c.writeCheckpointSnapshot(c.ctx, cp, i < 0); err != nil {
 		c.mu.Lock()
 		cur := c.record(id)
-		if x.Resolved && hadPrev {
-			if !slices.ContainsFunc(cur.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, prevClaim) }) {
-				cur.Claims = append(cur.Claims, prevClaim)
+		restorePostCreate := func() {
+			if priorPostCreate {
+				cur.PostCreateReview = true
+				return
 			}
-		} else if hadPrev {
-			if idx := slices.IndexFunc(cur.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, prevClaim) }); idx >= 0 {
-				cur.Claims[idx] = prevClaim
+			// 严禁在锁外写库窗口被并发 isolate() 置位隔离或补录新线索后，用旧 priorPostCreate=false 反向擦除。
+			if !cur.Isolated && openClaimCount(cur.Claims) == 0 && strings.TrimSpace(cur.ManualEndpoint) == "" {
+				cur.PostCreateReview = false
 			}
-			cur.PostCreateReview = priorPostCreate
+		}
+		if hadPrev {
+			if wasResetBinding {
+				if idx := slices.IndexFunc(cur.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, prevClaim) }); idx >= 0 {
+					cur.Claims[idx] = prevClaim
+				}
+				restorePostCreate()
+			} else {
+				// 增量补写云端 Endpoint / Operation 写库失败时，严禁回滚擦除内存追踪键；
+				// 立即置账号隔离与事后核对标记，阻止同账号继续发起新申请并保留精确追踪线索。
+				cur.Isolated = true
+				cur.PostCreateReview = true
+			}
 		} else {
 			if idx := slices.IndexFunc(cur.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, x) }); idx >= 0 {
 				cur.Claims = slices.Delete(cur.Claims, idx, idx+1)
 			}
-			cur.PostCreateReview = priorPostCreate
+			restorePostCreate()
 		}
+		c.rev++
 		c.mu.Unlock()
 		if i < 0 {
 			if errors.Is(err, colab.ErrAllocationSuspended) || errors.Is(err, context.Canceled) {
@@ -747,7 +831,7 @@ func (c *continuousRun) expireCooldowns() []string {
 		}
 		rec.Until = time.Time{}
 		rec.AccessGate = ""
-		if !rec.Isolated {
+		if !rec.Isolated && !rec.Inventory.isolated() {
 			resumed = append(resumed, id)
 		}
 	}
@@ -865,6 +949,31 @@ func (c *continuousRun) hasOpenClaims(id string) bool {
 	return false
 }
 
+func (c *continuousRun) claimObservedAt(id, endpoint string) time.Time {
+	if c == nil || id == "" {
+		return time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.records[id]
+	if r == nil {
+		return time.Time{}
+	}
+	var earliest time.Time
+	for _, claim := range r.Claims {
+		if claim.ObservedAt.IsZero() {
+			continue
+		}
+		if endpoint != "" && claim.Endpoint == endpoint {
+			return claim.ObservedAt
+		}
+		if earliest.IsZero() || claim.ObservedAt.Before(earliest) {
+			earliest = claim.ObservedAt
+		}
+	}
+	return earliest
+}
+
 func (c *continuousRun) blockReason(id string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -926,6 +1035,9 @@ func (c *continuousRun) wait(delay time.Duration) bool {
 }
 
 func (c *continuousRun) waitForUpdate(delay time.Duration, refreshed <-chan struct{}) bool {
+	if len(c.ready) > 0 {
+		return c.ctx.Err() == nil
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -947,6 +1059,7 @@ func (c *continuousRun) startReviews() {
 	c.mu.Lock()
 	now := c.svc.nowUTC()
 	for id, r := range c.records {
+		r.expireHardware(now)
 		if isPurePreflightInventoryIsolated(r) && !c.checking[id] {
 			if !r.Until.After(now) {
 				r.Isolated = false
@@ -954,7 +1067,11 @@ func (c *continuousRun) startReviews() {
 			}
 			continue
 		}
-		if !r.Isolated || c.checking[id] || (len(r.Hardware) == 0 && r.Until.After(now)) {
+		if !r.Isolated || c.checking[id] {
+			continue
+		}
+		// 处于 401/402/429 门禁冷却期内一律严守 r.Until；无门禁时仅在存在未过期硬件故障或待复测端点允许提前拉起复核。
+		if r.Until.After(now) && (r.AccessGate != "" || (len(r.Hardware) == 0 && len(r.Deferred) == 0)) {
 			continue
 		}
 		c.checking[id] = true
@@ -974,22 +1091,35 @@ func (c *continuousRun) review(q ReviewRequest) {
 		}
 	}()
 	stable := 0
-	var failures inventoryFailures
+	c.mu.Lock()
+	failures := c.record(q.AccountID).Inventory
+	c.mu.Unlock()
 	var prior ReviewSnapshot
 	// 隔离时刻不算有效读数。首次在 30 秒后读，三次稳定至少跨过 90 秒。
 	if !sleepWithCancel(c.ctx, 30*time.Second) {
 		return
 	}
 	for c.ctx.Err() == nil {
+		// 每轮查询云端前重新刷新最新线索、人工核对端点与基线，确保同账号迟到/补录的端点能被及时认领释放。
+		latest := c.request(q.AccountID)
+		if !slices.Equal(q.Claims, latest.Claims) || q.manualEndpoint != latest.manualEndpoint {
+			stable = 0
+		}
+		q = latest
 		started := time.Now()
 		snap, err := c.query(c.ctx, q)
 		c.mu.Lock()
 		releasedAt := c.record(q.AccountID).ReleasedAt
 		c.mu.Unlock()
-		failures.observe(inventoryIssue(inventoryError(snap, err)), releasedAt, c.svc.nowUTC())
+		gate := WebAccountError(err)
+		issue := inventoryIssue(inventoryError(snap, err))
+		// 遇到 429/401/402 访问门禁或非库存类临时失败时保留既有持久化库存状态，避免覆写清零既有计费冲突与退避进度。
+		if gate == nil && (err == nil || issue != "") {
+			failures.observe(issue, releasedAt, c.svc.nowUTC())
+		}
 		out := reviewOutcome{id: q.AccountID, reason: "暂未取得一致的云端实例与计费记录", inventory: failures}
 		delay := failures.delay() - time.Since(started)
-		if gate := WebAccountError(err); gate != nil {
+		if gate != nil {
 			out.gate = gate
 			delay = 10 * time.Minute
 			if limit, ok := gate.(*RateLimitError); ok {
@@ -1078,7 +1208,11 @@ func (c *continuousRun) finishEndpoint(id, ep string, confirmed bool) {
 	r.Claims = slices.DeleteFunc(r.Claims, func(x ReviewClaim) bool { return x.Endpoint == ep && ep != "" })
 	needSave := confirmed || len(r.Claims) != prior
 	if needSave {
-		r.PostCreateReview = true
+		if r.Isolated || r.Inventory.Kind == releaseGrace || openClaimCount(r.Claims) > 0 || strings.TrimSpace(r.ManualEndpoint) != "" {
+			r.PostCreateReview = true
+		} else {
+			r.PostCreateReview = false
+		}
 	}
 	if !needSave {
 		c.mu.Unlock()
@@ -1125,12 +1259,14 @@ func (c *continuousRun) clearSettledIsolation(id string, wasUnconfirmed bool) bo
 	}
 	origIsolated := r.Isolated
 	origPostCreate := r.PostCreateReview
+	origReleasedAt := r.ReleasedAt
 	origBaseline := r.Baseline
 	origMeasuring := r.Measuring
 	origDeferred := r.Deferred
 	origA100Wait := r.A100Wait
 	r.Isolated = false
 	r.PostCreateReview = false
+	r.ReleasedAt = time.Time{}
 	r.Baseline = nil
 	r.Measuring = nil
 	r.Deferred = nil
@@ -1145,6 +1281,7 @@ func (c *continuousRun) clearSettledIsolation(id string, wasUnconfirmed bool) bo
 		cur := c.record(id)
 		cur.Isolated = origIsolated
 		cur.PostCreateReview = origPostCreate
+		cur.ReleasedAt = origReleasedAt
 		cur.Baseline = origBaseline
 		cur.Measuring = origMeasuring
 		cur.Deferred = origDeferred
@@ -1160,8 +1297,10 @@ func (c *continuousRun) clearSettledIsolation(id string, wasUnconfirmed bool) bo
 	return true
 }
 func (c *continuousRun) accountLabel(id string) string {
+	probe, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 3*time.Second)
+	defer cancel()
 	var label string
-	if err := c.svc.store.Reader().QueryRowContext(c.ctx, "SELECT alias FROM accounts WHERE id=?", id).Scan(&label); err != nil || strings.TrimSpace(label) == "" {
+	if err := c.svc.store.Reader().QueryRowContext(probe, "SELECT alias FROM accounts WHERE id=?", id).Scan(&label); err != nil || strings.TrimSpace(label) == "" {
 		return "待核对账号"
 	}
 	return label
@@ -1427,6 +1566,7 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 	slices.Sort(cleared)
 	type pendingTarget struct {
 		req            ReviewRequest
+		openClaims     []ReviewClaim
 		expectedClaims int
 		known          map[string]bool
 	}
@@ -1436,11 +1576,15 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 		if _, skip := delayedWeb[id]; skip {
 			continue
 		}
-		if !r.Isolated || len(r.Claims) == 0 {
+		if r == nil || isPurePreflightInventoryIsolated(r) {
+			continue
+		}
+		hasManual := strings.TrimSpace(r.ManualEndpoint) != ""
+		if !r.Isolated && !hasManual {
 			continue
 		}
 		g := got[id]
-		expected := 0
+		var openClaims []ReviewClaim
 		for _, cl := range r.Claims {
 			if cl.Resolved || isWinner(id, cl.Endpoint) {
 				continue
@@ -1448,14 +1592,12 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 			if g != nil && slices.Contains(g.covered, cl) {
 				continue
 			}
-			expected++
+			openClaims = append(openClaims, cl)
 		}
-		if expected == 0 {
-			continue
-		}
+		expected := len(openClaims)
 		known := map[string]bool{}
 		if g != nil {
-			if !g.uncertain && len(g.matched) >= expected {
+			if !g.uncertain && expected > 0 && len(g.matched) >= expected && !hasManual {
 				continue
 			}
 			maps.Copy(known, g.matched)
@@ -1463,7 +1605,7 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 		req := c.requestLocked(id)
 		req.SkipMeasure = true
 		req.MeasureFirst = nil
-		targets = append(targets, pendingTarget{req: req, expectedClaims: expected, known: known})
+		targets = append(targets, pendingTarget{req: req, openClaims: openClaims, expectedClaims: expected, known: known})
 	}
 	c.mu.Unlock()
 
@@ -1505,12 +1647,12 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 				addUnresolved(t.req.AccountID)
 				return
 			}
-			snap, err := c.query(ctx, t.req)
+			snap, manualPending, err := c.queryWithManualStatus(ctx, t.req)
 			if err != nil {
 				addUnresolved(t.req.AccountID)
 				return
 			}
-			// 已收结果中的卡可能已被释放，与本次读数合并后再与未闭合线索数比较。
+			// 已收结果中的卡可能已被释放，与本次读数及已被显卡池同步纳管的端点合并后再与未闭合线索数比较。
 			matched := maps.Clone(t.known)
 			for _, card := range snap.Owned {
 				if card == nil || card.AccountID != t.req.AccountID || card.ColabEndpoint == "" {
@@ -1521,12 +1663,26 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 				}
 				matched[card.ColabEndpoint] = true
 			}
+			poolLookupErr := false
+			for _, cl := range t.openClaims {
+				if ep := strings.TrimSpace(cl.Endpoint); ep != "" && matched[ep] {
+					continue
+				}
+				ep, pooled, pErr := c.svc.findRegisteredPoolEndpointForClaim(ctx, t.req.AccountID, c.mode, cl, snap.Registered, matched)
+				if pErr != nil {
+					poolLookupErr = true
+					continue
+				}
+				if pooled && ep != "" && !isWinner(t.req.AccountID, ep) {
+					matched[ep] = true
+				}
+			}
 			invErr := inventoryError(snap, nil)
 			rest := withoutCards(snap, snap.Owned)
 			// 仅用非滞后语义核对扣除本任务卡后其余端点是否匹配基线，避免单纯用量延迟在首胜收尾引入误告警；
 			// 滞后标记本身通过 accOut.usageLagged 透传给引擎禁止提前解除隔离。
 			rest.UsageLagged = false
-			extraUncertain := snap.Uncertain || invErr != nil || !matchesBaseline(rest, t.req.Baseline)
+			extraUncertain := manualPending || poolLookupErr || snap.Uncertain || invErr != nil || !matchesBaseline(rest, t.req.Baseline)
 			if len(snap.Owned) > 0 {
 				mu.Lock()
 				accOut := merged[t.req.AccountID]
@@ -1560,7 +1716,7 @@ func (c *continuousRun) recheckDelayed(delayed map[string]bool, winner *winnerEn
 		c.mu.Lock()
 		r := c.records[id]
 		cooling := r != nil && r.Until.After(c.svc.nowUTC())
-		expectedClaims := 0
+		var openClaims []ReviewClaim
 		if r != nil {
 			for _, cl := range r.Claims {
 				if cl.Resolved {
@@ -1569,9 +1725,10 @@ func (c *continuousRun) recheckDelayed(delayed map[string]bool, winner *winnerEn
 				if winner != nil && id == winner.account.id && cl.Endpoint != "" && cl.Endpoint == winner.res.ColabEndpoint {
 					continue
 				}
-				expectedClaims++
+				openClaims = append(openClaims, cl)
 			}
 		}
+		expectedClaims := len(openClaims)
 		c.mu.Unlock()
 		if expectedClaims == 0 {
 			continue
@@ -1585,8 +1742,8 @@ func (c *continuousRun) recheckDelayed(delayed map[string]bool, winner *winnerEn
 		q.MeasureFirst = nil
 		ctx, cancel := context.WithTimeout(c.svc.shutdownContext(), 25*time.Second)
 		snap, err := c.query(ctx, q)
-		cancel()
 		if err != nil {
+			cancel()
 			left = append(left, id)
 			continue
 		}
@@ -1600,10 +1757,25 @@ func (c *continuousRun) recheckDelayed(delayed map[string]bool, winner *winnerEn
 			}
 			matched[card.ColabEndpoint] = true
 		}
+		poolLookupErr := false
+		for _, cl := range openClaims {
+			if ep := strings.TrimSpace(cl.Endpoint); ep != "" && matched[ep] {
+				continue
+			}
+			ep, pooled, pErr := c.svc.findRegisteredPoolEndpointForClaim(ctx, id, c.mode, cl, snap.Registered, matched)
+			if pErr != nil {
+				poolLookupErr = true
+				continue
+			}
+			if pooled && ep != "" && (winner == nil || id != winner.account.id || ep != winner.res.ColabEndpoint) {
+				matched[ep] = true
+			}
+		}
+		cancel()
 		if len(snap.Owned) > 0 {
 			found = append(found, reviewOutcome{id: id, cards: snap.Owned, bound: snap.BoundClaims, uncertain: snap.Uncertain})
 		}
-		if len(matched) == 0 || snap.Uncertain || len(matched) < expectedClaims {
+		if len(matched) == 0 || poolLookupErr || snap.Uncertain || inventoryError(snap, nil) != nil || len(matched) < expectedClaims {
 			left = append(left, id)
 		}
 	}
@@ -1659,21 +1831,57 @@ func (c *continuousRun) settleOpenReviews() (clean []string, found []reviewOutco
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, 25*time.Second)
 		snap, manualPending, err := c.queryWithManualStatus(ctx, q)
-		cancel()
 		if err != nil {
+			cancel()
 			if len(item.cards) > 0 {
 				item.uncertain = true
 				found = append(found, item)
 			}
 			continue
 		}
+		// 统计已被显卡池同步纳管（位于 snap.Registered 或 pool_nodes 活跃行）的未闭合线索，
+		// 避免混合「已入池 + 未入池」双线索账号在停机释放后仍因 item.expected 未扣减已入池项误判残留。
+		usedEPs := map[string]bool{}
+		for _, card := range item.cards {
+			if card != nil && card.ColabEndpoint != "" {
+				usedEPs[card.ColabEndpoint] = true
+			}
+		}
+		for _, card := range snap.Owned {
+			if card != nil && card.ColabEndpoint != "" {
+				usedEPs[card.ColabEndpoint] = true
+			}
+		}
+		registeredMatched := 0
+		poolLookupErr := false
+		for _, cl := range q.Claims {
+			if cl.Resolved {
+				continue
+			}
+			if ep := strings.TrimSpace(cl.Endpoint); ep != "" && usedEPs[ep] {
+				continue
+			}
+			ep, pooled, pErr := c.svc.findRegisteredPoolEndpointForClaim(ctx, id, c.mode, cl, snap.Registered, usedEPs)
+			if pErr != nil {
+				poolLookupErr = true
+				continue
+			}
+			if pooled && ep != "" {
+				usedEPs[ep] = true
+				registeredMatched++
+			}
+		}
+		cancel()
+		if registeredMatched > 0 {
+			item.expected = max(0, item.expected-registeredMatched)
+		}
 		if len(snap.Owned) == 0 && len(item.cards) == 0 {
-			if !manualPending && matchesBaseline(snap, q.Baseline) && c.closeReview(reviewOutcome{id: id, clear: true, covered: q.Claims}) {
+			if !manualPending && !poolLookupErr && matchesBaseline(snap, q.Baseline) && c.closeReview(reviewOutcome{id: id, clear: true, covered: q.Claims}) {
 				clean = append(clean, id)
 			}
 			continue
 		}
-		mergeOutcomeCardsAndBound(&item, snap.Owned, snap.BoundClaims, manualPending || snap.Uncertain)
+		mergeOutcomeCardsAndBound(&item, snap.Owned, snap.BoundClaims, manualPending || poolLookupErr || snap.Uncertain)
 		if !matchesBaseline(withoutCards(snap, item.cards), q.Baseline) {
 			item.uncertain = true
 		}
@@ -1758,6 +1966,7 @@ func (c *continuousRun) closeReview(item reviewOutcome) bool {
 	origClaims := slices.Clone(r.Claims)
 	origIsolated := r.Isolated
 	origPostCreate := r.PostCreateReview
+	origReleasedAt := r.ReleasedAt
 	origBaseline := r.Baseline
 	origManual := r.ManualEndpoint
 	origInventory := r.Inventory
@@ -1770,6 +1979,7 @@ func (c *continuousRun) closeReview(item reviewOutcome) bool {
 	r.Isolated = len(r.Claims) > 0
 	if !r.Isolated {
 		r.PostCreateReview = false
+		r.ReleasedAt = time.Time{}
 		r.Baseline = nil
 		r.ManualEndpoint = ""
 		r.Inventory = inventoryFailures{}
@@ -1789,6 +1999,7 @@ func (c *continuousRun) closeReview(item reviewOutcome) bool {
 		cur.Claims = origClaims
 		cur.Isolated = origIsolated
 		cur.PostCreateReview = origPostCreate
+		cur.ReleasedAt = origReleasedAt
 		cur.Baseline = origBaseline
 		cur.ManualEndpoint = origManual
 		cur.Inventory = origInventory

@@ -494,7 +494,8 @@ func isNeutralTuning(t *RuntimeTuning) bool {
 		t.Frames == nil && t.FPS == nil && t.N == nil &&
 		strings.TrimSpace(t.NegativePrompt) == "" && t.EnhancePrompt == nil &&
 		strings.TrimSpace(t.Voice) == "" && t.Speed == nil &&
-		strings.TrimSpace(t.ResponseFormat) == ""
+		strings.TrimSpace(t.ResponseFormat) == "" &&
+		strings.TrimSpace(t.Instructions) == ""
 }
 
 func parseResolutionWH(res string) (int, int, bool) {
@@ -580,6 +581,13 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 			return
 		}
 		ctk, _ := payload["chat_template_kwargs"].(map[string]any)
+		// 客户端优先模式下，将顶层 reasoning_effort 与 chat_template_kwargs 中的 enable_thinking/reasoning_effort
+		// 视为同一思考意图组；客户端任传其一时均尊重其显式意图，绝不注入相反方向的矛盾字段。
+		clientSetThinking := payload["reasoning_effort"] != nil ||
+			(ctk != nil && (ctk["enable_thinking"] != nil || ctk["reasoning_effort"] != nil))
+		if !ov && clientSetThinking {
+			return
+		}
 		if ctk == nil {
 			ctk = map[string]any{}
 		}
@@ -589,11 +597,10 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 			effort = disabledReasoningEffortForModel(asString(payload["model"]))
 			enabled = false
 		}
-		if ov || ctk["reasoning_effort"] == nil {
-			ctk["reasoning_effort"] = effort
-		}
-		if ov || ctk["enable_thinking"] == nil {
-			ctk["enable_thinking"] = enabled
+		ctk["reasoning_effort"] = effort
+		ctk["enable_thinking"] = enabled
+		if ov {
+			delete(payload, "reasoning_effort")
 		}
 		payload["chat_template_kwargs"] = ctk
 	}
@@ -616,6 +623,12 @@ func ApplyTuningToImagePayload(payload map[string]any, tuning *RuntimeTuning) {
 	if tuning.GuidanceScale != nil {
 		if ov || payload["guidance_scale"] == nil {
 			payload["guidance_scale"] = *tuning.GuidanceScale
+		}
+	}
+	if cleanInst := strings.TrimSpace(tuning.Instructions); cleanInst != "" {
+		curInst, _ := payload["instructions"].(string)
+		if ov || strings.TrimSpace(curInst) == "" {
+			payload["instructions"] = cleanInst
 		}
 	}
 	if tuning.Seed != nil {
@@ -682,6 +695,12 @@ func ApplyTuningToVideoPayload(payload map[string]any, tuning *RuntimeTuning) {
 			payload["guidance_scale"] = *tuning.GuidanceScale
 		}
 	}
+	if cleanInst := strings.TrimSpace(tuning.Instructions); cleanInst != "" {
+		curInst, _ := payload["instructions"].(string)
+		if ov || strings.TrimSpace(curInst) == "" {
+			payload["instructions"] = cleanInst
+		}
+	}
 	if tuning.Seed != nil {
 		if ov || payload["seed"] == nil {
 			payload["seed"] = *tuning.Seed
@@ -725,6 +744,12 @@ func ApplyTuningToAudioPayload(payload map[string]any, tuning *RuntimeTuning) {
 		if ov || (!has1 && !has2) {
 			delete(payload, "num_inference_steps")
 			payload["steps"] = *tuning.Steps
+		}
+	}
+	if cleanInst := strings.TrimSpace(tuning.Instructions); cleanInst != "" {
+		curInst, _ := payload["instructions"].(string)
+		if ov || strings.TrimSpace(curInst) == "" {
+			payload["instructions"] = cleanInst
 		}
 	}
 	if tuning.Seed != nil {

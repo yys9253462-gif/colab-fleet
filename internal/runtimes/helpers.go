@@ -70,6 +70,18 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "accelerate", "safetensors", "soundfile"}
 		case "cosyvoice3", "indextts25", "acestep15", "yue2":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
+		case "qwen_tts", "qwen3_tts", "qwen_tts_base":
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "qwen-tts"}
+		case "voxcpm":
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "voxcpm"}
+		case "omnivoice":
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "omnivoice"}
+		case "kokoro":
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "kokoro"}
+		case "chatterbox":
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
+		case "f5_tts":
+			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "f5-tts"}
 		case "modular_minimax_music3":
 			return append(pkgs, "transformers", "accelerate", "soundfile", "diffusers", "safetensors", "einops", "sentencepiece", "protobuf")
 		default:
@@ -77,6 +89,35 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 		}
 	}
 	return pkgs
+}
+
+// InferAudioHubSpec 为社区一键导入的非转写音频仓库推断家族工作流与最小无污染依赖包列表（P1-062 / A23-02）。
+func InferAudioHubSpec(repoID string) (pipelineKind string, packages []string) {
+	kind := inferAudioPipelineKind(repoID, nil)
+	switch kind {
+	case "drama3_sglang_omni":
+		return kind, []string{"huggingface_hub"}
+	case "cosyvoice3", "indextts25", "acestep15", "yue2":
+		return kind, []string{"soundfile"}
+	case "moss_tts":
+		return kind, []string{"accelerate", "safetensors", "soundfile"}
+	case "qwen_tts":
+		return kind, []string{"qwen-tts", "soundfile"}
+	case "voxcpm":
+		return kind, []string{"voxcpm", "soundfile"}
+	case "omnivoice":
+		return kind, []string{"omnivoice", "soundfile"}
+	case "kokoro":
+		return kind, []string{"kokoro", "soundfile"}
+	case "chatterbox":
+		return kind, []string{"soundfile"}
+	case "f5_tts":
+		return kind, []string{"f5-tts", "soundfile"}
+	case "modular_minimax_music3":
+		return kind, []string{"diffusers", "transformers", "accelerate", "safetensors", "soundfile", "einops"}
+	default:
+		return "", []string{"transformers", "soundfile", "accelerate"}
+	}
 }
 
 func isProtectedTorchExtPkg(low string) bool {

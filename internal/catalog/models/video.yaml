@@ -168,6 +168,7 @@ models:
       frames: 49
       fps: 24
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      ignore_patterns: ["*.h5", "*.bin", "*.msgpack"]
       start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"}

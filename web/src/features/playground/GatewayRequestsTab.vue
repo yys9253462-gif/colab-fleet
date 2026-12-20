@@ -189,11 +189,11 @@ function exportLogsCsv(): void {
         <select v-model="protocolFilter" aria-label="按协议筛选" class="nexus-select w-auto flex-1 py-1.5 sm:flex-none">
           <option value="">全部协议</option>
           <option value="openai-chat">对话补全</option>
-          <option value="anthropic-messages">消息协议（Anthropic）</option>
+          <option value="anthropic">消息协议（Anthropic）</option>
           <option value="openai-image">图像生成</option>
           <option value="openai-video">视频生成</option>
           <option value="openai-audio">语音合成</option>
-          <option value="audio-transcriptions">语音转写</option>
+          <option value="openai-audio-transcriptions">语音转写</option>
           <option value="openai-embeddings">文本向量</option>
           <option value="mcp">智能体协议（MCP）</option>
         </select>

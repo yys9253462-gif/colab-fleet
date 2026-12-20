@@ -363,6 +363,7 @@ function handleSubmit(): void {
             <option value="paused">暂停调度</option>
             <option value="frozen">风控冻结</option>
             <option value="cooldown">限流冷却</option>
+            <option value="expired" :disabled="editing?.status !== 'expired'">需重新授权（已过期）</option>
           </select>
         </div>
       </div>

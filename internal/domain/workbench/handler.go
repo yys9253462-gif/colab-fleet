@@ -5,10 +5,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
 )
+
+type largePutHeldCtxKey struct{}
 
 // RegisterRoutes 注册远程节点执行、历史记录、内置模板、远程文件管理与命令书签库全部 Huma 控制面接口。
 func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
@@ -287,11 +291,48 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Summary:      "在线编辑或新建目标节点远端文本文件",
 		Tags:         []string{"远程节点工作台"},
 		MaxBodyBytes: 32 * 1024 * 1024, // 放宽至 32 MB 以覆盖 10 MB 文本在 JSON 大量换行/引号/反斜杠转义后的请求体预算
+		Middlewares: huma.Middlewares{
+			func(ctx huma.Context, next func(huma.Context)) {
+				// S64-A28-01：必须在 Huma 读取并解码最大 32 MiB 请求体之前完成管理员鉴权与大包并发闸门校验，
+				// 彻底阻断未认证大包内存放大与未鉴权返回 400 畸形 JSON 错码。
+				if _, err := auth.MustAuth(ctx.Context(), authSvc, ctx.Header("Authorization")); err != nil {
+					status := http.StatusUnauthorized
+					detail := "会话无效或已过期，请重新登录"
+					var statusErr huma.StatusError
+					if errors.As(err, &statusErr) {
+						status = statusErr.GetStatus()
+						if msg := statusErr.Error(); msg != "" {
+							detail = msg
+						}
+					}
+					_ = huma.WriteErr(api, ctx, status, detail)
+					return
+				}
+				clStr := strings.TrimSpace(ctx.Header("Content-Length"))
+				needSlot := clStr == ""
+				if clStr != "" {
+					if cl, parseErr := strconv.ParseInt(clStr, 10, 64); parseErr != nil || cl > 1<<20 {
+						needSlot = true
+					}
+				}
+				if needSlot {
+					ok, release := svc.acquireLargePutSlot()
+					if !ok {
+						ctx.SetHeader("Retry-After", "5")
+						_ = huma.WriteErr(api, ctx, http.StatusTooManyRequests, "当前大体积文件写入并发已达上限，请稍后重试")
+						return
+					}
+					defer release()
+					ctx = huma.WithValue(ctx, largePutHeldCtxKey{}, true)
+				}
+				next(ctx)
+			},
+		},
 	}, func(ctx context.Context, input *fileContentPutReq) (*struct{ Body RemoteFileMutationResult }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		if len(input.Body.Content) > 1<<20 {
+		if held, _ := ctx.Value(largePutHeldCtxKey{}).(bool); !held && len(input.Body.Content) > 1<<20 {
 			ok, release := svc.acquireLargePutSlot()
 			if !ok {
 				return nil, huma.ErrorWithHeaders(

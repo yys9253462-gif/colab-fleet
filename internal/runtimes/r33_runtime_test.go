@@ -12,7 +12,7 @@ func TestR33RuntimeOffline(t *testing.T) {
 		t.Skip("涉及 Linux 软链和目录权限")
 	}
 	python := requirePythonForTest(t)
-	cmd := exec.Command(python, "-I", "-B", "testdata/r33_runtime.py", "-v")
+	cmd := exec.Command(python, "-I", "-B", "-X", "utf8", "testdata/r33_runtime.py", "-v")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%s %v", out, err)
 	}

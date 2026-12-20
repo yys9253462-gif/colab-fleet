@@ -71,6 +71,18 @@ function translateTechnicalReason(msg: string): string {
   if (lower.includes("invalid character") || lower.includes("unmarshal") || lower.includes("syntax error")) {
     return "数据格式解析失败，请核对配置或输入内容后重试";
   }
+  // Go net/http 常见 "dial tcp ...: connect: connection refused" / "i/o timeout" / 端口占用需先交由细粒度分支翻译，避免被泛化 dial tcp 抢先吞没
+  if (
+    lower.includes("connection refused") ||
+    lower.includes("econnrefused") ||
+    lower.includes("context deadline exceeded") ||
+    lower.includes("i/o timeout") ||
+    lower.includes("timed out") ||
+    lower.includes("address already in use") ||
+    lower.includes("eaddrinuse")
+  ) {
+    return translateKnownEnglishReason(msg);
+  }
   if (lower.includes("dial tcp") || lower.includes("connection reset") || lower.includes("unexpected eof") || lower.includes("tls:")) {
     return "网络连接中断或目标节点握手失败，请检查代理连通性后重试";
   }
@@ -129,11 +141,47 @@ function sanitizeEmbeddedTechnicalTail(raw: string): string | null {
   return null;
 }
 
+// 识别可能含敏感凭据的短英文原串，避免将其直接拼入上游排障提示
+const ENGLISH_SECRET_FRAGMENT_RE = /\b(?:bearer\s+\S+|sk-[a-z0-9_-]{6,}|hf_[a-z0-9]{6,}|ya29\.\S+|gh[a-z]_\S+|password\s*[:=]\s*\S+|api[_-]?key\s*[:=]\s*\S+|token\s*[:=]\s*\S+)\b/i;
+
+// 识别堆栈追踪、SQL 语句与源码定位帧，禁止透出至上游原因旁注
+const ENGLISH_UNSAFE_LEAK_RE =
+  /(?:\btraceback\s*\(|\bselect\s+.+\s+from\s+|\binsert\s+into\s+|\bupdate\s+\S+\s+set\s+|\bdelete\s+from\s+|\bdrop\s+table\s+|\bstack\s+trace\b|\bfile\s+"[^"]+",\s*line\s+\d+|\bat\s+\S+\s+\([^)]+:\d+:\d+\))/i;
+
+/**
+ * 清洗并安全截断未命中中文规则的纯英文简短上游报错（如 GatedRepoError、invalid_client），
+ * 仅在确认不含堆栈、SQL、内网路径与凭据片段时保留关键线索，避免整句吞没退化为泛化提示。
+ */
+function formatSafeEnglishReason(rawMsg: string): string {
+  const singleLine = rawMsg.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  if (!singleLine || hasChinese(singleLine)) return "";
+  if (
+    RAW_TECHNICAL_LEAK_RE.test(singleLine) ||
+    ENGLISH_UNSAFE_LEAK_RE.test(singleLine) ||
+    ENGLISH_SECRET_FRAGMENT_RE.test(singleLine)
+  ) {
+    return "";
+  }
+  return singleLine.length > 120 ? `${singleLine.slice(0, 117)}…` : singleLine;
+}
+
+function isDataPlaneRequestPath(requestPath?: string): boolean {
+  if (!requestPath) return false;
+  const clean = requestPath.trim().replace(/^\.?\//, "/");
+  return clean === "/v1" || clean.startsWith("/v1/");
+}
+
+function isAdminApiRequestPath(requestPath?: string): boolean {
+  if (!requestPath) return false;
+  const clean = requestPath.trim().replace(/^\.?\//, "/");
+  return clean === "/api" || clean.startsWith("/api/");
+}
+
 /**
  * 清洗混合中英文报错：
  * - 若含完整中文业务警示且仅尾部附带网络/超时底层英文原因，保留中文业务警示并局部清洗英文尾串；
  * - 若含底层数据库/崩溃或纯英文裸错，转为纯净中文原因；
- * - 若全为纯英文，尝试翻译常见业务原因，仍无法翻译则交由状态码中文兜底。
+ * - 若全为纯英文，尝试翻译常见业务原因，仍无法翻译则交由状态码与安全上游线索组合展示。
  */
 function sanitizeErrorMessage(rawMsg: string): string {
   const trimmed = rawMsg.trim();
@@ -280,7 +328,7 @@ function translateKnownEnglishReason(msg: string): string {
   if (lower.includes("bad gateway")) {
     return "上游推理服务暂未响应，请检查对应显卡节点是否仍在加载模型";
   }
-  if (lower.includes("cuda out of memory") || lower.includes("out of memory") || lower.includes("oom")) {
+  if (lower.includes("cuda out of memory") || lower.includes("out of memory") || /\boom\b/.test(lower)) {
     return "目标显卡显存不足，请调低上下文长度、换用量化档位（如 FP8/4-bit），或更换更大显存显卡";
   }
   if (lower.includes("access_denied") || lower.includes("invalid_grant") || lower.includes("token expired")) {
@@ -289,11 +337,22 @@ function translateKnownEnglishReason(msg: string): string {
   if (lower.includes("quota") || lower.includes("compute unit") || lower.includes("cannot assign")) {
     return "当前账号配额受限或该区域显卡暂无余量，建议换选其他国家区域、切换卡型或稍后重抢";
   }
-  if (lower.includes("locked") || lower.includes("lock_holder") || lower.includes("in use")) {
-    return "目标显卡正被其他任务占用或尚未解锁，请先停止占用任务或确认强制释放后再操作";
-  }
-  if (lower.includes("address already in use") || lower.includes("port") && lower.includes("in use")) {
+  // 端口占用分支必须早于显卡独占锁判定，避免泛化 "in use" 将端口冲突误译为显卡被锁
+  if (
+    lower.includes("address already in use") ||
+    lower.includes("eaddrinuse") ||
+    /\bport\b[^.\n]{0,40}\bin use\b/.test(lower)
+  ) {
     return "目标服务端口已被占用，请更换端口或勾选「自动停用旧模型以腾出显存与端口」";
+  }
+  // 仅当明确出现 lock_holder 或显卡/节点上下文时才按显卡独占锁翻译，避免误伤 "alias already in use"、"account locked" 等业务提示
+  const hasGpuOrNodeContext =
+    /\b(?:node|gpu|device|runtime|worker|card)\b/.test(lower) || /节点|显卡|算力/.test(msg);
+  if (
+    lower.includes("lock_holder") ||
+    (hasGpuOrNodeContext && (/\blocked\b/.test(lower) || /\bin use\b/.test(lower) || lower.includes("exclusively")))
+  ) {
+    return "目标显卡正被其他任务占用或尚未解锁，请先停止占用任务或确认强制释放后再操作";
   }
   if (lower.includes("connection refused") || lower.includes("econnrefused")) {
     return "远端推理服务尚未监听端口，可能仍在下载权重或冷启动，请打开实时日志查看进度";
@@ -322,18 +381,22 @@ const STATUS_HINT_MAP: Record<number, { title: string; advice: string }> = {
 export function translateHttpError(
   status: number,
   parsed: Record<string, unknown> | null,
-  fallbackText?: string
+  fallbackText?: string,
+  requestPath?: string
 ): string {
   const fieldErrors = extractValidationErrors(parsed);
   if (status === 422 && fieldErrors.length > 0) {
     return `参数校验未通过：${fieldErrors.slice(0, 3).join("；")}`;
   }
 
+  const isDataPlane = isDataPlaneRequestPath(requestPath);
+  const isAdminPlane = isAdminApiRequestPath(requestPath);
   const rawMsg = extractRawMessage(parsed);
   if (rawMsg) {
     const cleanMsg = sanitizeErrorMessage(rawMsg);
     if (cleanMsg && hasChinese(cleanMsg)) {
-      if (status === 403 && !cleanMsg.includes("权限") && !cleanMsg.includes("密钥")) {
+      // 仅数据面（/v1/*）的 403 才追加网关密钥作用域提示，避免误导管理面 /api/* 鉴权排障
+      if (status === 403 && isDataPlane && !cleanMsg.includes("权限") && !cleanMsg.includes("密钥")) {
         return `${cleanMsg}（请检查密钥权限作用域设置）`;
       }
       if (status === 502 || status === 504) {
@@ -344,6 +407,21 @@ export function translateHttpError(
       }
       return cleanMsg;
     }
+    const safeEnglish = formatSafeEnglishReason(rawMsg);
+    if (safeEnglish) {
+      const mapped =
+        status === 403 && isAdminPlane
+          ? { title: "当前操作权限不足或请求被拒绝", advice: "请确认当前会话有效并核对来源与安全配置" }
+          : STATUS_HINT_MAP[status];
+      if (mapped) {
+        return `${mapped.title}（上游原因：${safeEnglish}）：${mapped.advice}`;
+      }
+      return `请求未能完成（状态码 ${status}，上游原因：${safeEnglish}）`;
+    }
+  }
+
+  if (status === 403 && isAdminPlane) {
+    return "当前操作权限不足或请求被拒绝：请确认当前管理员会话有效并核对来源与安全配置";
   }
 
   const mapped = STATUS_HINT_MAP[status];

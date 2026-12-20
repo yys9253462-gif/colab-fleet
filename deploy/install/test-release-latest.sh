@@ -11,7 +11,7 @@ printf 'fixture binary\n' > "$work/release/$asset"
 printf '#!/bin/bash\nexit 0\n' > "$work/release/install.sh"
 (cd "$work/release"; sha256sum "$asset" install.sh > SHA256SUMS.txt)
 source <(sed -n '/^valid_tag()/p; /^https_get()/,/^install_cli()/ { /^install_cli()/!p; }' "$script")
-source <(sed -n '/^process_panel_update()/,/^}$/p' "$script" | sed "s@/run/lock/colab-nexus-v2.install.lock@$work/install.lock@")
+source <(sed -n '/^process_panel_update()/,/^}$/p' "$script" | sed "s@/run/colab-nexus-v2/install.lock@$work/install.lock@")
 say() { printf '%s\n' "$*"; }
 die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
 require_managed() { :; }

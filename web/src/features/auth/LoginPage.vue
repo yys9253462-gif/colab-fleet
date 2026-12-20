@@ -125,21 +125,34 @@ const confirmMismatch = computed(
   () => isSetupMode.value && confirmPassword.value.length > 0 && password.value !== confirmPassword.value
 );
 
+let lockoutDeadlineMs = 0;
+
+function syncLockoutCountdown(): void {
+  if (!lockoutDeadlineMs) return;
+  const remaining = Math.ceil((lockoutDeadlineMs - Date.now()) / 1000);
+  if (remaining <= 0) {
+    lockoutDeadlineMs = 0;
+    lockoutSeconds.value = 0;
+    errorText.value = "";
+    window.clearInterval(lockoutTimer);
+    lockoutTimer = undefined;
+    void nextTick(() => passwordInputRef.value?.focus({ preventScroll: true }));
+    return;
+  }
+  lockoutSeconds.value = remaining;
+}
+
+function handleLockoutVisibilitySync(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  syncLockoutCountdown();
+}
+
 function startLockoutCountdown(seconds: number): void {
   const safe = Math.max(1, Math.ceil(seconds));
+  lockoutDeadlineMs = Date.now() + safe * 1000;
   lockoutSeconds.value = safe;
   window.clearInterval(lockoutTimer);
-  lockoutTimer = window.setInterval(() => {
-    if (lockoutSeconds.value <= 1) {
-      lockoutSeconds.value = 0;
-      errorText.value = "";
-      window.clearInterval(lockoutTimer);
-      lockoutTimer = undefined;
-      void nextTick(() => passwordInputRef.value?.focus({ preventScroll: true }));
-    } else {
-      lockoutSeconds.value -= 1;
-    }
-  }, 1000);
+  lockoutTimer = window.setInterval(syncLockoutCountdown, 500);
 }
 
 function handleCapsCheck(ev: KeyboardEvent): void {
@@ -156,12 +169,16 @@ watch([password, confirmPassword], () => {
 });
 
 onMounted(() => {
+  document.addEventListener("visibilitychange", handleLockoutVisibilitySync);
+  window.addEventListener("focus", handleLockoutVisibilitySync);
   void nextTick(() => {
     passwordInputRef.value?.focus({ preventScroll: true });
   });
 });
 
 onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", handleLockoutVisibilitySync);
+  window.removeEventListener("focus", handleLockoutVisibilitySync);
   window.clearInterval(lockoutTimer);
 });
 

@@ -276,42 +276,48 @@ func TestS54S53P231NativeCLIReauthorizeInPlaceAndTerminalRefresh(t *testing.T) {
 	writeCLIReply(t, newDir, "usage", "Current balance: 98.00 compute units\nUsage rate: 2.00/hr\nActive assignments: 1")
 	writeCLIReply(t, newDir, "sessions", "[sess-31] ep-31 | Hardware: L4 | Shape: Normal | Variant: GPU")
 
-	// 模拟旧目录正被在途任务持有 .nexus-operation.lock，验证原地切换不阻塞且不破坏旧目录直至锁释放。
+	// 模拟旧目录正被在途任务持有 .nexus-operation.lock（B04-P1-02）：
+	// 定向重授权必须在有界等待后返回 ErrConflict 拒绝强切，完整保留旧目录与原 cli_profile_dir。
+	prevWait := cliOperationLeaseWait
+	cliOperationLeaseWait = 150 * time.Millisecond
+	t.Cleanup(func() { cliOperationLeaseWait = prevWait })
+
 	oldOpLock, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(origDir, ".nexus-operation.lock"))
 	if err != nil || !ok {
 		t.Fatalf("模拟占用旧目录操作锁失败: ok=%v err=%v", ok, err)
 	}
-
 	if _, err := svc.StartCLIWebLogin(ctx, reauthEnv.EnvironmentID, false); err != nil {
 		_ = oldOpLock.Close()
 		t.Fatalf("启动定向重授权网页登录失败: %v", err)
 	}
+	if _, err := svc.SubmitCLIWebLoginCode(ctx, reauthEnv.EnvironmentID, "reauth-code"); !errors.Is(err, ErrConflict) {
+		_ = oldOpLock.Close()
+		t.Fatalf("旧目录操作锁忙时定向重授权应返回 ErrConflict 拒绝强切，实际: %v", err)
+	}
+	// 释放旧目录操作锁后，重授权正常完成切换并原子回收旧目录。
+	_ = oldOpLock.Close()
+	if _, err := svc.StartCLIWebLogin(ctx, reauthEnv.EnvironmentID, false); err != nil {
+		t.Fatalf("释锁后重启定向重授权网页登录失败: %v", err)
+	}
 	done, err := svc.SubmitCLIWebLoginCode(ctx, reauthEnv.EnvironmentID, "reauth-code")
 	if err != nil {
-		_ = oldOpLock.Close()
-		t.Fatalf("提交定向重授权码失败: %v", err)
+		t.Fatalf("释锁后提交定向重授权码失败: %v", err)
 	}
 	if done.Status != "registered" || done.AccountID != accID {
-		_ = oldOpLock.Close()
 		t.Fatalf("定向重授权应原地更新并返回 status=registered 与原账号 ID，实际: %+v", done)
 	}
 
 	// 新凭据目录必须保留且 accounts.cli_profile_dir 已原子切换到新环境。
 	var curProfile, curStatus string
 	if err := store.Reader().QueryRowContext(ctx, `SELECT cli_profile_dir, status FROM accounts WHERE id=?`, accID).Scan(&curProfile, &curStatus); err != nil {
-		_ = oldOpLock.Close()
 		t.Fatal(err)
 	}
 	if curProfile != reauthEnv.EnvironmentID || curStatus != "active" {
-		_ = oldOpLock.Close()
 		t.Fatalf("定向重授权未原地切换 cli_profile_dir 或未恢复 active: profile=%s want=%s status=%s", curProfile, reauthEnv.EnvironmentID, curStatus)
 	}
 	if _, err := os.Stat(newDir); err != nil {
-		_ = oldOpLock.Close()
 		t.Fatalf("新凭据目录不应被物理删除: %v", err)
 	}
-	// 释放旧目录操作锁后，清理应能安全回收旧目录与过期环境行。
-	_ = oldOpLock.Close()
 	if err := svc.cleanupCLIEnvironments(ctx); err != nil {
 		t.Fatalf("回收旧环境失败: %v", err)
 	}

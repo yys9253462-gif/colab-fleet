@@ -78,7 +78,7 @@ func TestRacerPageCountsAndReadsDrainingLogs(t *testing.T) {
 	if counts.RunningCount != 1 || counts.Total != 3 {
 		t.Errorf("收尾任务未计入运行中，得到 %+v", counts)
 	}
-	pending, past := items[1], items[2]
+	pending, past := items[0], items[2]
 	if pending.ID != id || pending.Status != "cancelled" || pending.FinishedAt != nil || pending.Truncated || len(pending.Logs) != len(entries) || !hasDrainEvent(pending.Logs, "release_unconfirmed") {
 		t.Errorf("收尾任务应读最近的 18 条日志及告警，实际 %d 条", len(pending.Logs))
 	}
@@ -100,12 +100,12 @@ func TestRacerPageCountsAndReadsDrainingLogs(t *testing.T) {
 func TestShutdownFinalWriteSkipsIntermediateCheckpoint(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	const id = "drain-timeout"
-	_, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,created_at,owner_heartbeat_at)
- VALUES('drain-timeout','超时','running','live','2026-03-01','2026-03-02');
+	_, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at,owner_heartbeat_at)
+ VALUES('drain-timeout','超时','running','live',?,'2026-03-01','2026-03-02');
  CREATE TABLE write_steps(intermediate INTEGER);
  CREATE TRIGGER trace_final AFTER UPDATE OF logs_json ON racer_tasks BEGIN
   INSERT INTO write_steps VALUES(NEW.finished_at IS NULL);
- END;`)
+ END;`, env.svc.eventSource)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -919,18 +919,29 @@ func validatePorts(nextWF map[string]any) error {
 	return nil
 }
 
-// syncExplicitServicePort 在用户仅显式传入 service_port（未传 port）时，将其同步覆盖至 merged["port"]，
-// 防止配方默认 port 抢占覆盖用户请求的 service_port。
+// syncExplicitServicePort 实现 port 与 service_port 单侧变更时的双向对齐：
+// - 仅传入 service_port（未传 port）时同步覆盖 merged["port"]，防止配方默认 port 抢占覆盖；
+// - 仅传入 port（未传 service_port）且 merged 中遗留旧 service_port 时同步覆写，防止重配报 400 端口冲突（P1-059）。
 func syncExplicitServicePort(reqParams, merged map[string]any) {
 	if reqParams == nil || merged == nil {
 		return
 	}
-	if rawPort, hasPort := reqParams["port"]; hasPort && rawPort != nil {
+	rawPort, hasPort := reqParams["port"]
+	rawSvc, hasSvc := reqParams["service_port"]
+	portExplicit := hasPort && rawPort != nil
+	svcExplicit := hasSvc && rawSvc != nil
+	if portExplicit && !svcExplicit {
+		if _, exists := merged["service_port"]; exists {
+			if n := toInt(rawPort); n >= 1 && n <= 65535 {
+				merged["service_port"] = n
+			}
+		}
 		return
 	}
-	if rawSvc, hasSvc := reqParams["service_port"]; hasSvc && rawSvc != nil {
+	if svcExplicit && !portExplicit {
 		if n := toInt(rawSvc); n >= 1 && n <= 65535 {
 			merged["port"] = n
+			merged["service_port"] = n
 		}
 	}
 }

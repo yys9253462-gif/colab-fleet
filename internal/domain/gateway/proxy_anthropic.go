@@ -145,8 +145,8 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	var lastNodeID string
 	attempted := 0
 	skippedByCircuit := 0
-	for i := 0; i < maxAttempts; i++ {
-		if i > 0 && time.Until(failoverDeadline) <= 0 {
+	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
+		if attempted > 0 && time.Until(failoverDeadline) <= 0 {
 			break
 		}
 		target := targets[i]
@@ -548,13 +548,17 @@ func normalizeAnthropicToolParametersSchema(raw any) map[string]any {
 // 1）顶层含 $ref / anyOf / oneOf / allOf 时与 OpenAI 路径对齐，绝不强行写入 type:"object" 或 properties:{} 破坏组合模式；
 // 2）在补默认空 properties 之前基于原始声明判定零参，防止将自由对象 {"type":"object"} 误归类为零参工具。
 func normalizeAnthropicToolParametersSchemaWithZeroFlag(raw any) (map[string]any, bool) {
+	return normalizeAnthropicToolParametersSchemaWithZeroFlagBudget(raw, nil)
+}
+
+func normalizeAnthropicToolParametersSchemaWithZeroFlagBudget(raw any, reqBudget *schemaExpandBudget) (map[string]any, bool) {
 	src, ok := raw.(map[string]any)
 	if !ok || src == nil {
 		return map[string]any{"type": "object", "properties": map[string]any{}}, true
 	}
 	cloned := make(map[string]any, len(src)+2)
 	maps.Copy(cloned, src)
-	if inlined := inlineLocalSchemaRefs(cloned); inlined != nil {
+	if inlined := inlineLocalSchemaRefsWithBudget(cloned, reqBudget); inlined != nil {
 		cloned = inlined
 	}
 	isZero := isZeroParamToolSchema(cloned)
@@ -584,6 +588,7 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 	toolSchemas := make(map[string]map[string]any, len(rawTools))
 	zeroParamTools := make(map[string]struct{})
 	nameToPos := make(map[string]int, len(rawTools))
+	reqSchemaBudget := newRequestSchemaExpandBudget()
 
 	for _, item := range rawTools {
 		tm, ok := item.(map[string]any)
@@ -609,7 +614,7 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 			continue
 		}
 		desc, _ := tm["description"].(string)
-		normSchema, isZero := normalizeAnthropicToolParametersSchemaWithZeroFlag(schema)
+		normSchema, isZero := normalizeAnthropicToolParametersSchemaWithZeroFlagBudget(schema, reqSchemaBudget)
 		fn := map[string]any{
 			"name":        name,
 			"description": desc,

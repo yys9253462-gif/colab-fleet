@@ -497,7 +497,7 @@ func TestS62Migration0046CompositeIndexesExplainAndFullLifecycle(t *testing.T) {
 		t.Fatalf("PL-3 应命中覆盖索引 idx_training_jobs_node_status_finished，实际计划: %s", planPL3)
 	}
 
-	planDP3 := explain(`SELECT id FROM recipe_deployments WHERE mode = 'live' AND status IN ('starting','loading','downloading') ORDER BY created_at DESC, id DESC`)
+	planDP3 := explain(`SELECT id, node_id, created_at FROM recipe_deployments WHERE mode = 'live' AND status IN ('deploying','starting','loading','downloading') ORDER BY created_at DESC, id DESC`)
 	if !strings.Contains(planDP3, "idx_recipe_deployments_starting_cover") {
 		t.Fatalf("ANALYZE 后 DP-3 启动巡检应稳定命中部分覆盖索引 idx_recipe_deployments_starting_cover，实际计划: %s", planDP3)
 	}

@@ -65,7 +65,7 @@ func (s *Service) touchOwnerHeartbeat(ctx context.Context, id string) (int64, er
 	err := db.RunWithRetry(ctx, 3, func() error {
 		result, execErr := s.store.SQL.ExecContext(
 			ctx,
-			"UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND ((owner_id='' AND suspend_requested=0) OR owner_id=?) AND "+UnsettledTaskSQL,
+			"UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND owner_id=? AND "+UnsettledTaskSQL,
 			s.nowUTC().Format("2006-01-02T15:04:05Z"),
 			id, s.eventSource,
 		)
@@ -132,9 +132,12 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 	nowUTC := now.UTC()
 	cutoff := nowUTC.Add(-staleOwnerLimit)
 
+	const cols = `SELECT id, owner_heartbeat_at, COALESCE(created_at, ''), owner_id, suspend_requested, CASE WHEN ` + recoverySQL + ` THEN 1 ELSE 0 END, COALESCE(status, ''), COALESCE(mode, ''), COALESCE(review_json, '') FROM racer_tasks`
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, owner_heartbeat_at, COALESCE(created_at, ''), owner_id, suspend_requested, CASE WHEN `+recoverySQL+` THEN 1 ELSE 0 END, COALESCE(status, ''), COALESCE(mode, ''), COALESCE(review_json, '') FROM racer_tasks WHERE `+UnsettledTaskSQL,
+		cols+` WHERE status IN `+ActiveTaskStatusesSQL+
+			` UNION ALL `+
+			cols+` WHERE status IN ('succeeded','cancelled') AND finished_at IS NULL AND (COALESCE(owner_heartbeat_at,'')<>'' OR (status='cancelled' AND `+PendingWinnerSQL+`) OR (`+PendingReviewClaimsSQL+`))`,
 	)
 	if err != nil {
 		return err
@@ -290,11 +293,16 @@ func (s *Service) recoverStaleOpenClaims(ctx context.Context, taskID, status, mo
 	defer s.reviewRecheckMu.Unlock()
 
 	activeMode, modeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
-	if modeErr != nil || mode != string(activeMode) {
-		// 跨模式绝不触碰旧模式云端也不写死 finished_at，仅释放失联旧执行权留待切回原模式后自动补查。
+	if modeErr != nil {
+		// 只读库读取运行模式异常时绝不误清主写库所有权，原样返回错误等待下次巡检重试。
+		return false, modeErr
+	}
+	if mode != string(activeMode) {
+		// 跨模式绝不触碰旧模式云端也不写死 finished_at，仅释放失联旧执行权并置 suspend_requested=-1 留待切回原模式后自动补查。
 		err := db.RunWithRetry(ctx, 5, func() error {
 			_, execErr := s.store.SQL.ExecContext(ctx,
-				`UPDATE racer_tasks SET owner_id='', owner_heartbeat_at=NULL
+				`UPDATE racer_tasks SET owner_id='', owner_heartbeat_at=NULL,
+				        suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
 				 WHERE id=? AND owner_heartbeat_at=? AND owner_id=? AND status=? AND finished_at IS NULL AND NOT (`+PendingWinnerSQL+`)`,
 				taskID, oldStamp, oldOwner, status)
 			return execErr
@@ -349,35 +357,33 @@ func (s *Service) recoverStaleOpenClaims(ctx context.Context, taskID, status, mo
 		s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, finalBeat)
 		return false, nil
 	}
+	if finishedAt == "" {
+		finishedAt = s.nowUTC().Format(time.RFC3339)
+	}
+	finSpec := recheckFinishSpec{
+		ownerID:      s.eventSource,
+		statusFilter: status,
+		oldReviewRaw: curReviewRaw,
+		newReviewRaw: marshalRecheckCheckpointOrFallback(persistCP, curReviewRaw),
+		finishedAt:   finishedAt,
+	}
+	var (
+		done int64
+		err  error
+	)
 	if len(left) > 0 {
 		sourceType := "restart_peer_recheck"
 		if status == "cancelled" {
 			sourceType = "restart_stop_recheck"
 		}
-		if err := s.warnRestartedClaims(ctx, taskID, mode, sourceType, alertCP, left); err != nil {
-			log.Printf("[星穹二代] 集群失联任务 %s 核对告警写入失败，保留未结清状态：%v", taskID, err)
-			if partialUpdated {
-				s.persistPartialRecheckCheckpoint(ctx, taskID, s.eventSource, curReviewRaw, true, persistCP)
-			}
-			finalBeat := stopHB()
-			s.releaseDeadRecheckOwner(ctx, taskID, s.eventSource, finalBeat)
-			return false, err
-		}
+		done, err = s.settleRecheckWithAlerts(ctx, taskID, mode, sourceType, alertCP, left, &finSpec)
+	} else {
+		done, err = s.settleRecheckClean(ctx, taskID, finSpec)
 	}
-	if finishedAt == "" {
-		finishedAt = s.nowUTC().Format(time.RFC3339)
-	}
-	var done int64
-	if err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx,
-			`UPDATE racer_tasks SET finished_at=? WHERE id=? AND owner_id=? AND status=? AND finished_at IS NULL AND review_json=?`,
-			finishedAt, taskID, s.eventSource, status, curReviewRaw)
-		if execErr != nil {
-			return execErr
+	if err != nil || done == 0 {
+		if err != nil {
+			log.Printf("[星穹二代] 集群失联任务 %s 原子结清失败，保留未结清状态：%v", taskID, err)
 		}
-		done, execErr = res.RowsAffected()
-		return execErr
-	}); err != nil || done == 0 {
 		if partialUpdated {
 			s.persistPartialRecheckCheckpoint(ctx, taskID, s.eventSource, curReviewRaw, true, persistCP)
 		}

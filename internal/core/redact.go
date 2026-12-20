@@ -27,7 +27,10 @@ var (
 	shortNumericCodeRe           = regexp.MustCompile(`^-?\d{1,3}$`)
 
 	// JSON 字符串形式的敏感字段（支持转义引号与尾部转义反斜杠，避免提前截断并保持 JSON 合法）。
-	jsonSecretFieldRe = regexp.MustCompile(`(?i)("(?:client_secret|x-api-key|x-goog-colab-token|proxy-authorization|set-cookie|cookie|sslpassword|password|passwd|refresh_token|access_token|id_token|api_key|apikey|api-key|secret|hf_token|access_key)"[ \t]*:[ \t]*")((?:\\.|[^"\\\r\n])+)(")`)
+	jsonSecretFieldRe = regexp.MustCompile(`(?i)("(?:authorization|colab-runtime-proxy-token|client_secret|x-api-key|x-goog-colab-token|proxy-authorization|set-cookie|cookie|sslpassword|password|passwd|pwd|refresh_token|access_token|id_token|api_key|apikey|api-key|secret|hf_token|access_key)"[ \t]*:[ \t]*")((?:\\.|[^"\\\r\n])+)(")`)
+
+	// JSON 字符串数组形式的敏感字段前缀（例如 {"Authorization": ["Bearer ..."], "Cookie": ["a=1", "b=2"]}）。
+	jsonSecretArrayStartRe = regexp.MustCompile(`(?i)"(?:authorization|colab-runtime-proxy-token|client_secret|x-api-key|x-goog-colab-token|proxy-authorization|set-cookie|cookie|sslpassword|password|passwd|pwd|refresh_token|access_token|id_token|api_key|apikey|api-key|secret|hf_token|access_key)"[ \t]*:[ \t]*\[`)
 
 	// HTTP 鉴权头（Bearer / Basic），仅匹配水平空白，避免跨行误吞下一行日志。
 	authHeaderSecretRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)([ \t]+)(\[已脱敏\]|[^\s,'"` + "`" + `<>)\]},;，；。）】]+)`)
@@ -35,8 +38,8 @@ var (
 	// x-api-key / x-goog-colab-token / api_key / hf_token 请求头或冒号键值对起始前缀（配合扫描器统一处理引号、切片与含方括号的无引号值）。
 	headerTokenPrefixRe = regexp.MustCompile(`(?i)\b(?:x-api-key|x-goog-colab-token|api_key|apikey|api-key|hf_token)[ \t]*([:=])[ \t]*`)
 
-	// Cookie / Set-Cookie / Proxy-Authorization 协议头起始匹配（仅水平空白，严禁跨行）。
-	multiValHeaderStartRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_\-])(set-cookie|cookie|proxy-authorization)([ \t]*:[ \t]*)`)
+	// Cookie / Set-Cookie / Proxy-Authorization / Authorization 协议头起始匹配（仅水平空白，严禁跨行）。
+	multiValHeaderStartRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_\-])(set-cookie|cookie|proxy-authorization|authorization)([ \t]*:[ \t]*)`)
 	authSchemePrefixRe    = regexp.MustCompile(`(?i)^(Bearer|Basic)([ \t]+)`)
 
 	// 主流第三方与本系统独立令牌正则（不含前导边界需求的词边界令牌）。
@@ -60,21 +63,44 @@ var (
 	// 谷歌刷新令牌（1//...）：由于斜杠不构成词边界，使用前导非字母数字下划线锚定。
 	googleRefreshTokenRe = regexp.MustCompile(`(^|[^A-Za-z0-9_])1//[A-Za-z0-9_\-\.]{8,}`)
 
-	// 标准大写 Shell 环境变量占位（$VAR / ${VAR}），供备份脚本模式豁免非字面量引用。
-	shellEnvVarPlaceholderRe = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})$`)
+	// 标准大写 Shell 环境变量占位（$VAR / ${VAR} / ${VAR:-} / ${VAR-}），供备份脚本模式豁免非字面量引用。
+	shellEnvVarPlaceholderRe = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*(?::-|-)?\})$`)
 )
 
 type redactOptions struct {
 	backupScriptMode bool
 }
 
-// looksLikeAuthCredential 区分鉴权头里的凭据与普通英文（如 "a basic workflow"）：
-// 真实 Bearer/Basic 值至少 8 位，且含数字或 base64/令牌常见符号。
+// looksLikeAuthCredential 区分鉴权头里的凭据与普通英文（如 "a basic workflow"、"Basic authentication"）：
+// 真实 Bearer/Basic 值至少 8 位且含数字/符号，或为纯字母 Base64/高熵令牌（混大小写 >=12 位、全大写 >=16 位或 >=20 位）。
 func looksLikeAuthCredential(v string) bool {
 	if v == redactedPlaceholder {
 		return true
 	}
-	return len(v) >= 8 && strings.ContainsAny(v, "0123456789._~+/=-")
+	if len(v) < 8 {
+		return false
+	}
+	if strings.ContainsAny(v, "0123456789._~+/=-") {
+		return true
+	}
+	hasUpper, hasLower := false, false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		} else if c >= 'a' && c <= 'z' {
+			hasLower = true
+		} else {
+			return false
+		}
+	}
+	if hasUpper && hasLower && len(v) >= 12 {
+		return true
+	}
+	if hasUpper && !hasLower && len(v) >= 16 {
+		return true
+	}
+	return len(v) >= 20
 }
 
 // RedactSecrets 对日志、错误信息、远端输出与导出文本中的各类凭据执行统一脱敏。
@@ -145,6 +171,7 @@ func redactSecretsWithOptions(s string, opt redactOptions) string {
 	out = redactStandaloneKVSecrets(out, standaloneKVSecretPrefixRe, false, opt.backupScriptMode)
 	out = redactStandaloneKVSecrets(out, standaloneCodeSecretPrefixRe, true, opt.backupScriptMode)
 	out = jsonSecretFieldRe.ReplaceAllString(out, "${1}"+redactedPlaceholder+"${3}")
+	out = redactJSONSecretArrays(out)
 	out = redactMultiValHTTPHeaders(out)
 	out = authHeaderSecretRe.ReplaceAllStringFunc(out, func(match string) string {
 		sub := authHeaderSecretRe.FindStringSubmatch(match)
@@ -235,13 +262,107 @@ func redactHTTPHeaderValue(headerName, val string) string {
 	if val == redactedPlaceholder {
 		return val
 	}
-	if headerName == "proxy-authorization" {
+	if headerName == "proxy-authorization" || headerName == "authorization" {
 		if loc := authSchemePrefixRe.FindStringSubmatchIndex(val); len(loc) == 6 {
 			// 保留 Bearer / Basic 方案前缀，将其后全部凭据统一脱敏。
 			return val[:loc[1]] + redactedPlaceholder
 		}
 	}
 	return redactedPlaceholder
+}
+
+// redactJSONSecretArrays 脱敏 JSON 敏感键的字符串数组值（如 http.Header 序列化后的 {"Authorization": ["Bearer ..."]}），
+// 仅替换非空字符串元素并保持合法 JSON 语法。
+func redactJSONSecretArrays(s string) string {
+	matches := jsonSecretArrayStartRe.FindAllStringIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	last := 0
+	n := len(s)
+	for _, m := range matches {
+		if m[0] < last {
+			continue
+		}
+		i := m[1]
+		var elemBuf strings.Builder
+		changed := false
+		valid := true
+		for i < n {
+			for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+				elemBuf.WriteByte(s[i])
+				i++
+			}
+			if i >= n {
+				valid = false
+				break
+			}
+			if s[i] == ']' {
+				elemBuf.WriteByte(']')
+				i++
+				break
+			}
+			if s[i] != '"' {
+				valid = false
+				break
+			}
+			strStart := i
+			i++
+			closed := false
+			for i < n && s[i] != '\r' && s[i] != '\n' {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				valid = false
+				break
+			}
+			if i > strStart+2 {
+				elemBuf.WriteByte('"')
+				elemBuf.WriteString(redactedPlaceholder)
+				elemBuf.WriteByte('"')
+				changed = true
+			} else {
+				elemBuf.WriteString(s[strStart:i])
+			}
+			for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+				elemBuf.WriteByte(s[i])
+				i++
+			}
+			if i < n && s[i] == ',' {
+				elemBuf.WriteByte(',')
+				i++
+				continue
+			}
+			if i < n && s[i] == ']' {
+				elemBuf.WriteByte(']')
+				i++
+				break
+			}
+			valid = false
+			break
+		}
+		if valid && changed {
+			out.WriteString(s[last:m[1]])
+			out.WriteString(elemBuf.String())
+			last = i
+		}
+	}
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 // redactHeaderTokenValues 统一脱敏 x-api-key、x-goog-colab-token、api_key 与 hf_token 的带引号值、
@@ -255,11 +376,21 @@ func redactHeaderTokenValues(s string, backupScriptMode bool) string {
 	var out strings.Builder
 	out.Grow(len(s))
 	last := 0
+	skipUntil := 0
 	for _, m := range matches {
-		if m[0] < last {
+		if m[0] < last || m[0] < skipUntil {
 			continue
 		}
 		sep := s[m[2]:m[3]]
+		// 备份脚本模式下，${HF_TOKEN:-} / ${API_KEY:-} 中的 "HF_TOKEN:" 属于 Shell 空默认值参数展开，而非协议头键值对。
+		if backupScriptMode && sep == ":" && m[0] >= 2 && s[m[0]-2:m[0]] == "${" {
+			if endPos, ok := matchShellEnvVarPlaceholderAt(s, m[0]-2); ok {
+				if endPos > skipUntil {
+					skipUntil = endPos
+				}
+				continue
+			}
+		}
 		valStart := m[1]
 		if valStart >= len(s) || s[valStart] == '\r' || s[valStart] == '\n' {
 			continue
@@ -269,6 +400,9 @@ func redactHeaderTokenValues(s string, backupScriptMode bool) string {
 			quote := s[valStart]
 			end, closed := scanFreeTextQuotedEnd(s, valStart, quote, quote == '"')
 			if backupScriptMode && sep == "=" && closed && isBackupExemptQuotedValue(s, valStart, end, quote) {
+				if end > skipUntil {
+					skipUntil = end
+				}
 				continue
 			}
 			if closed {
@@ -310,7 +444,10 @@ func redactHeaderTokenValues(s string, backupScriptMode bool) string {
 			last = valEnd
 		default:
 			if backupScriptMode && sep == "=" {
-				if _, ok := matchShellEnvVarPlaceholderAt(s, valStart); ok {
+				if endPos, ok := matchShellEnvVarPlaceholderAt(s, valStart); ok {
+					if endPos > skipUntil {
+						skipUntil = endPos
+					}
 					continue
 				}
 			}
@@ -462,25 +599,27 @@ func redactStandaloneKVSecrets(s string, prefixRe *regexp.Regexp, skipShortNumer
 		if valStart >= len(s) {
 			continue
 		}
-		if backupScriptMode {
-			// 备份脚本模式下，带引号值留给上层备份行内赋值扫描器按引号规则统一处理（含空引号与 "$VAR" 豁免），
-			// 无引号独立标准环境变量占位（$VAR/${VAR}）直接豁免不脱敏；含花括号或引号拼接的非标准值一并扫完防残留右花括号。
-			if s[valStart] == '"' || s[valStart] == '\'' {
-				continue
-			}
-			if _, ok := matchShellEnvVarPlaceholderAt(s, valStart); ok {
-				continue
-			}
-		} else if s[valStart] == '"' || s[valStart] == '\'' {
-			// 非备份模式下安全脱敏行内带引号赋值（如 hf_token="xxx"、secret='yyy'），保留空引号与引号包裹边界。
+		if s[valStart] == '"' || s[valStart] == '\'' {
+			// 统一脱敏带引号敏感字面量（如 client_secret="xxx"、secret='yyy'、access_token="zzz"），
+			// 在备份脚本模式下仍精确豁免空引号（""/''）与标准环境变量占位（"$VAR"/"${VAR}"），彻底堵住 S64-A32-02 逃逸。
 			quote := s[valStart]
 			end, closed := scanFreeTextQuotedEnd(s, valStart, quote, quote == '"')
+			if backupScriptMode && closed && isBackupExemptQuotedValue(s, valStart, end, quote) {
+				continue
+			}
 			if closed {
 				if end <= valStart+2 {
 					continue
 				}
 				inner := s[valStart+1 : end-1]
 				if skipShortNumeric && shortNumericCodeRe.MatchString(inner) {
+					continue
+				}
+				if backupScriptMode && end < len(s) && !isShellEnvValueBoundary(s, end) {
+					wordEnd := scanBackupStandaloneUnquotedEnd(s, end)
+					out.WriteString(s[last:valStart])
+					out.WriteString(redactedPlaceholder)
+					last = wordEnd
 					continue
 				}
 				out.WriteString(s[last : valStart+1])
@@ -493,6 +632,11 @@ func redactStandaloneKVSecrets(s string, prefixRe *regexp.Regexp, skipShortNumer
 				last = end
 			}
 			continue
+		}
+		if backupScriptMode {
+			if _, ok := matchShellEnvVarPlaceholderAt(s, valStart); ok {
+				continue
+			}
 		}
 		var valEnd int
 		if backupScriptMode {

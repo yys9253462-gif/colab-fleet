@@ -101,7 +101,7 @@ function abortActiveCheck(): void {
   activeController = null;
 }
 
-async function runCheck(): Promise<void> {
+async function runCheck(fresh = false): Promise<void> {
   abortActiveCheck();
   const seq = ++checkSeq;
   const controller = new AbortController();
@@ -110,7 +110,8 @@ async function runCheck(): Promise<void> {
   fallbackNotice.value = "";
   checkError.value = "";
   try {
-    const data = await apiFetch<PreflightReport>("/api/system/preflight", {
+    const endpoint = fresh ? "/api/system/preflight?fresh=true" : "/api/system/preflight";
+    const data = await apiFetch<PreflightReport>(endpoint, {
       signal: controller.signal
     });
     if (seq !== checkSeq || controller.signal.aborted) return;
@@ -178,7 +179,7 @@ async function runCheck(): Promise<void> {
         label: "登录防爆破与访问安全",
         status: lockouts && lockedCount === 0 ? "pass" : "warn",
         detail: !lockouts ? "无法读取登录锁定记录" : lockedCount === 0 ? "近期无异常防爆破锁定来源" : `当前拦截 ${lockedCount} 个异常来源`,
-        action_route: "/settings"
+        action_route: "/settings?tab=security"
       });
       if (lockouts && lockedCount === 0) score += 10;
 
@@ -250,10 +251,21 @@ const summaryCopyText = computed(() => {
   return lines.join("\n");
 });
 
-function navigateFix(route?: string): void {
-  if (!route) return;
+const SECURITY_CHECK_KEYS = new Set(["admin_security", "risk_guard", "auth_security", "login_lockouts"]);
+
+function resolveActionRoute(route?: string, key?: string): string {
+  if (!route) return "";
+  if (route === "/settings" && key && SECURITY_CHECK_KEYS.has(key)) {
+    return "/settings?tab=security";
+  }
+  return route;
+}
+
+function navigateFix(route?: string, key?: string): void {
+  const target = resolveActionRoute(route, key);
+  if (!target) return;
   emit("update:open", false);
-  void router.push(route);
+  void router.push(target);
 }
 </script>
 
@@ -380,7 +392,7 @@ function navigateFix(route?: string): void {
             <button
               type="button"
               class="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
-              @click="navigateFix(item.action_route)"
+              @click="navigateFix(item.action_route, item.key)"
             >
               <span>立即前往处理</span>
               <ArrowRight class="h-3 w-3" />
@@ -425,7 +437,7 @@ function navigateFix(route?: string): void {
         toast-target="脱敏体检摘要"
         size="sm"
       />
-      <button type="button" class="nexus-btn-secondary" :disabled="loading" @click="void runCheck()">
+      <button type="button" class="nexus-btn-secondary" :disabled="loading" @click="void runCheck(true)">
         <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
         重新体检
       </button>

@@ -408,6 +408,8 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.IgnorePatterns, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
 	case "gated_access":
 		w.GatedAccess, err = strconv.ParseBool(rawVal)
+	case "trust_remote_code":
+		w.TrustRemoteCode, err = strconv.ParseBool(rawVal)
 	case "start_command":
 		w.StartCommand, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	default:

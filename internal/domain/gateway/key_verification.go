@@ -502,6 +502,17 @@ func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 	_ = createdBucket
 
 	ring.evictBefore(cutoffNano)
+	// 高 RPM 密钥配额下调且窗口冷却后主动缩容底层环形切片，避免历史峰值大数组长期占住内存。
+	shrinkThreshold := max(limit*2, 1024)
+	if len(ring.buf) > shrinkThreshold && ring.count <= limit {
+		newCap := max(limit, 16)
+		nextBuf := make([]int64, newCap)
+		for i := 0; i < ring.count; i++ {
+			nextBuf[i] = ring.at(i)
+		}
+		ring.buf = nextBuf
+		ring.head = 0
+	}
 	if ring.count >= limit {
 		oldestNano := ring.at(ring.count - limit)
 		shard.mu.Unlock()

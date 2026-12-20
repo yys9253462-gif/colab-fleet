@@ -240,15 +240,25 @@ test("S62-03A FLUX.3 在 L4-24GB 低显存节点开启扩写时自动回退站�
     await panel.generateImage();
     assert.equal(sentBodies.length, 1);
     assert.equal(sentBodies[0].enhance_prompt, true);
-    assert.equal(sentBodies[0].prompt_enhancer_model, "Qwen/Qwen3-8B", "L4-24GB 下必须显式携带站内对话模型，避免网关跳过扩写");
+    assert.equal(
+      sentBodies[0].prompt_enhancer_model,
+      undefined,
+      "L4-24GB 自动模式下应留空 prompt_enhancer_model，交由后端避开熔断节点并按最低延迟优选站内对话模型（CL64 B12-01）"
+    );
 
-    // 换到 >=34 GB 的 A100-80GB 节点时，保持自动交由原厂扩写器，不强行覆盖 prompt_enhancer_model
+    // 用户显式下拉指定对话模型时，才透传 prompt_enhancer_model
+    panel.enhancerModel.value = "Qwen/Qwen3-32B";
+    await panel.generateImage();
+    assert.equal(sentBodies[1].prompt_enhancer_model, "Qwen/Qwen3-32B", "用户显式指定扩写对话模型时必须透传");
+
+    // 换到 >=34 GB 的 A100-80GB 节点并重置为自动模式时，保持自动不强制指定外部对话模型
+    panel.enhancerModel.value = "";
     props.nodeVramGb = 80;
     props.nodeGpuType = "A100-80GB";
     await vue.nextTick();
     assert.equal(panel.flux3BuiltinEnhancerDisabled.value, false);
     await panel.generateImage();
-    assert.equal(sentBodies[1].prompt_enhancer_model, undefined, "高显存节点自动模式下不应强制指定外部对话模型");
+    assert.equal(sentBodies[2].prompt_enhancer_model, undefined, "高显存节点自动模式下不应强制指定外部对话模型");
 
     // 复用历史应回填 prompt_enhancer_model、自动展开 advancedOpen 并限制 seed <= 2147483647
     props.prefillPrompt = {

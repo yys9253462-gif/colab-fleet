@@ -116,10 +116,17 @@ const currentMode = computed<"live" | "simulation">(() => {
 });
 
 const totalCuBalance = computed(() => accountsSummaryQuery.data.value?.total_cu_balance ?? 0);
+const INACTIVE_BALANCE_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
 const unavailableBalanceLabel = computed(() => {
   const items = accountsSummaryQuery.data.value?.items;
-  if (!items?.length || items.some((account) => account.cu_balance_reported !== false)) return null;
-  return items.some((account) => account.cli_managed && !account.cli_web_oauth) ? "待核实" : "未公开";
+  if (!items?.length) return null;
+  // 与后端 total_cu_balance 口径保持一致：仅考察参与算力调度的非停用算力/存算一体账号，避免纯存储号或停用号遮蔽“待核实/未公开”
+  const activeCompute = items.filter(
+    (account) => account.role !== "storage" && !INACTIVE_BALANCE_STATUSES.has(String(account.status || "").toLowerCase())
+  );
+  if (!activeCompute.length) return null;
+  if (activeCompute.some((account) => account.cu_balance_reported !== false)) return null;
+  return activeCompute.some((account) => account.cli_managed && !account.cli_web_oauth) ? "待核实" : "未公开";
 });
 
 const activeNodes = computed(() => {
@@ -277,18 +284,34 @@ const backToTopVisible = computed<boolean>(
   () => showBackToTop.value && !ui.hasTopModalOpen && ui.toasts.length === 0
 );
 
+function isBusinessModalBlocking(): boolean {
+  if (typeof ui.hasBlockingBusinessModal === "boolean") {
+    return ui.hasBlockingBusinessModal;
+  }
+  const utilityOpenCount =
+    (ui.commandPaletteOpen ? 1 : 0) +
+    (ui.healthCheckOpen ? 1 : 0) +
+    (ui.quotaCalcOpen ? 1 : 0) +
+    (ui.shortcutsOpen ? 1 : 0) +
+    (ui.reverseProxyOpen ? 1 : 0) +
+    (ui.mobileNavOpen ? 1 : 0);
+  return ui.activeModalCount > utilityOpenCount;
+}
+
 function handleGlobalHotkeys(ev: KeyboardEvent): void {
   if (ev.isComposing || ev.keyCode === 229) return;
 
-  // Ctrl+K / Cmd+K 随时呼出或收起全局超级指令面板（提交忙碌态保护不中断事务）
+  // Ctrl+K / Cmd+K 呼出或收起全局超级指令面板（提交忙碌态或业务模态窗打开时禁止叠加打开以保护表单草稿）
   if ((ev.ctrlKey || ev.metaKey) && (ev.code === "KeyK" || ev.key.toLowerCase() === "k")) {
     if (ui.hasBusyModal) return;
-    ev.preventDefault();
     if (ui.commandPaletteOpen) {
+      ev.preventDefault();
       ui.commandPaletteOpen = false;
-    } else {
-      ui.openCommandPalette();
+      return;
     }
+    if (isBusinessModalBlocking()) return;
+    ev.preventDefault();
+    ui.openCommandPalette();
     return;
   }
 
@@ -300,14 +323,11 @@ function handleGlobalHotkeys(ev: KeyboardEvent): void {
       target.tagName === "SELECT" ||
       target.isContentEditable);
 
-  // Alt/Option + 物理键位切换核心页面（兼容 macOS Option 组合键，输入焦点内或业务弹窗打开时保护草稿）
+  // Alt/Option + 物理键位切换核心页面（兼容 macOS Option 组合键，输入焦点内或业务弹窗打开时保护草稿，工具弹窗可直接收起切页）
   if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
     const destination = resolveShortcutRoute(ev);
     if (!destination) return;
-    if (inInput || ui.hasBusyModal) return;
-    const hasBlockingBusinessModal =
-      ui.activeModalCount > 0 && !ui.shortcutsOpen && !ui.commandPaletteOpen;
-    if (hasBlockingBusinessModal) return;
+    if (inInput || ui.hasBusyModal || isBusinessModalBlocking()) return;
     ev.preventDefault();
     ui.closeAllUtilityModals();
     void router.push(destination);

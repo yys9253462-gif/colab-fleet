@@ -973,7 +973,7 @@ scope = dict(
     _pcm_to_wav_bytes=lambda a, sr: b"wav",
     _build_torch_generator=lambda s: None,
 )
-fns = [n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and n.name in ("_run_audio_forward_locked", "_run_audio_forward_inner")]
+fns = [n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and n.name in ("_validate_audio_request", "_run_audio_forward_locked", "_run_audio_forward_inner")]
 exec(compile(ast.Module(body=fns, type_ignores=[]), "ms.py", "exec"), scope)
 fwd = scope["_run_audio_forward_locked"]
 

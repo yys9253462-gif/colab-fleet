@@ -205,7 +205,8 @@ python3() { printf '%s' "$*"; }
         with patch.dict(os.environ,{"NEXUS_VLLM_LOG_FILE":str(old),"NEXUS_RUN_DIR":str(self.root)}):
             self.assertEqual(fn(9000,new.stat()),new)
     def test_tag(self):
-        code=read("gguf_installer.py").split("base_root = install_root")[1].split("install_root = base_root")[0]
+        src=read("gguf_installer.py")
+        code="        safe_tag = re.sub" + src.split("safe_tag = re.sub",1)[1].split("install_root = base_root / safe_tag",1)[0]
         for tag in (".",".."):
             with self.assertRaises(ValueError):
                 exec(textwrap.dedent(code),dict(re=re,tag=tag))

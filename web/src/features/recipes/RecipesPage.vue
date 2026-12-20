@@ -95,9 +95,15 @@ const recipesQuery = useQuery({
   queryKey: ["recipes-catalog"],
   queryFn: () => apiFetch<{ items: RecipeOut[] | null; total: number }>("/api/recipes")
 });
+const nodesRequestedAt = ref(0);
 const nodesQuery = useQuery({
   queryKey: ["pool-nodes"],
-  queryFn: () => apiFetch<{ items: PoolNodeOut[] | null; total: number }>("/api/pool/nodes")
+  queryFn: async () => {
+    const startedAt = Date.now();
+    const res = await apiFetch<{ items: PoolNodeOut[] | null; total: number }>("/api/pool/nodes");
+    nodesRequestedAt.value = startedAt;
+    return res;
+  }
 });
 const deploymentsQuery = useQuery({ ...deploymentListQuery({ status: "active", limit: 200 }), staleTime: 0 });
 
@@ -580,6 +586,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
       :recipe="deployTarget"
       :nodes="nodes"
       :nodes-updated-at="nodesQuery.dataUpdatedAt.value"
+      :nodes-requested-at="nodesRequestedAt"
       :active-deployments="activeDeployments"
       :preferred-node-id="selectedGuideNodeId || undefined"
       @deployed="refreshAfterDeploy"

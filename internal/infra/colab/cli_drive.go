@@ -97,8 +97,18 @@ func (p *CLIProfile) StartDriveMount(session, mountPath string) (*DriveMount, er
 
 // StartDriveMountContext 由服务生命周期管理交互进程；单个网页请求离开不会中断其他等待者。
 func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, mountPath string) (*DriveMount, error) {
+	if p == nil || p.UsesWebADC() {
+		return nil, errCLIWebCommand
+	}
 	if !cliName.MatchString(session) || !path.IsAbs(mountPath) || path.Clean(mountPath) != mountPath || strings.ContainsAny(mountPath, "\r\n\x00") {
 		return nil, errors.New("云盘挂载参数无效")
+	}
+	// 若本机启用原生凭据通道，拉起官方 Python drivemount 子进程前先原子预刷临近过期的访问令牌，
+	// 降低子进程在交互挂载期间非原子截断覆写 keyring_pass.cfg 的竞态窗口。
+	if p.nativeTransportEnabled() {
+		warmCtx, warmCancel := context.WithTimeout(owner, 5*time.Second)
+		_, _ = p.nativeAccessToken(warmCtx, nil, false)
+		warmCancel()
 	}
 	ctx, cancel := context.WithTimeout(owner, 15*time.Minute)
 	cmd := p.command(ctx, "drivemount", "-s", session, mountPath)

@@ -93,7 +93,7 @@ const MODELS: TrainModel[] = [
   {
     id: "qwen3tts",
     label: "Qwen3-TTS",
-    deployPattern: /qwen3-tts-12hz-1\.7b-/i,
+    deployPattern: /qwen3-tts-12hz-1\.7b-(?:customvoice|voicedesign)/i,
     deployHint: "Qwen3-TTS CustomVoice 或 VoiceDesign",
     desc: "官方单说话人完整微调（基于 1.7B-Base，Apache-2.0 可商用）。训练结果是完整模型，约 4 GB；首次训练会下载约 5 GB 基础模型，换卡使用时需约 10 分钟传输。",
     vram: 24,
@@ -113,13 +113,20 @@ const curModel = computed(() => modelOf(modelId.value));
 
 const voxNodes = computed(() => {
   const deployments = depsQ.data.value?.items ?? [];
+  const depsReady = Boolean(depsQ.data.value && !depsQ.isError.value);
+  const jobsReady = Boolean(jobsQ.data.value && !jobsQ.isError.value);
+  const nodesReady = !nodesQ.isError.value;
   return (nodesQ.data.value?.items ?? [])
     .filter((n) => n.status === "running" || n.status === "warm")
     .map((n) => ({
       id: n.id, name: n.name, gpu: n.gpu_type,
-      ...(jobsQ.data.value && !jobsQ.isError.value
-        ? trainingAvailability(n, deployments, jobs.value, curModel.value.deployPattern)
-        : { ready: false, reason: "任务占用待核对" })
+      ...(!nodesReady
+        ? { ready: false, reason: "显卡状态待核对" }
+        : !depsReady
+        ? { ready: false, reason: "部署状态待核对" }
+        : !jobsReady
+        ? { ready: false, reason: "任务占用待核对" }
+        : trainingAvailability(n, deployments, jobs.value, curModel.value.deployPattern))
     }));
 });
 
@@ -299,8 +306,9 @@ const detailQ = useQuery({
   queryFn: () => apiFetch<Job>(`/api/training/jobs/${encodeURIComponent(selectedId.value)}`),
   enabled: computed(() => Boolean(selectedId.value)),
   refetchInterval: (q) => {
-    const status = q.state.data?.status ?? jobs.value.find(item => item.id === q.queryKey[1])?.status;
-    return status && ACTIVE.includes(status) ? 5000 : false;
+    const detailStatus = q.state.data?.status;
+    const listStatus = jobs.value.find(item => item.id === q.queryKey[1])?.status;
+    return (detailStatus && ACTIVE.includes(detailStatus)) || (listStatus && ACTIVE.includes(listStatus)) ? 5000 : false;
   }
 });
 const job = computed(() => detailQ.data.value);
@@ -332,6 +340,9 @@ function reviewRevision(j: Job): string {
 }
 const listedJob = computed(() => jobs.value.find(j => j.id === selectedId.value));
 watch([selectedId, job, listedJob], ([id, j, listed]) => {
+  if (j?.id === id && listed && j.status !== listed.status && !detailQ.isFetching.value) {
+    void detailQ.refetch();
+  }
   if (j?.id !== id || j.status !== "review" || listed?.status !== "review") {
     if (j?.id === id && j.status !== "review") discardDraft(id);
     review.value = undefined;
@@ -394,7 +405,16 @@ async function updateDrive(action: "check" | "begin" | "finish") {
     }
   } catch (err) {
     if (request === driveRequest && review.value?.saveDrive) {
-      ui.notify("error", action === "check" ? "查询云盘状态失败" : "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
+      const errMsg = err instanceof Error ? err.message : "";
+      if (action === "finish") {
+        // 授权完成接口失败（会话过期/被取消）时主动退出 pending 态，允许重新发起挂载或复查状态
+        drive.value = {
+          mounted: false,
+          pending: false,
+          message: errMsg || "谷歌云盘授权会话已失效或超时，请重新点击挂载谷歌云盘。"
+        };
+      }
+      ui.notify("error", action === "check" ? "查询云盘状态失败" : "挂载谷歌云盘失败", errMsg);
     }
   } finally {
     if (request === driveRequest) driveBusy.value = false;
@@ -404,12 +424,28 @@ async function updateDrive(action: "check" | "begin" | "finish") {
 async function start() {
   const draft = review.value;
   if (!draft || draft.id !== selectedId.value || starting.value || actionJobs.value.has(draft.id)) return;
+  const overLimit = draft.segments
+    .map((s, idx) => ({ num: idx + 1, enabled: s.enabled, len: Array.from(s.text || "").length }))
+    .filter((item) => item.enabled && item.len > 300);
+  if (overLimit.length > 0) {
+    ui.notify(
+      "error",
+      "存在超过 300 字的已勾选语句",
+      `第 ${overLimit.map((item) => item.num).join("、")} 句超过 300 字上限，请精简文本或取消勾选后再开始训练。`
+    );
+    return;
+  }
   startingIds.value.add(draft.id);
   try {
     await apiFetch(`/api/training/jobs/${encodeURIComponent(draft.id)}/start`, {
       method: "POST",
       body: {
-        segments: draft.segments.map((s) => ({ idx: s.idx, text: s.text, enabled: s.enabled })),
+        segments: draft.segments.map((s) => {
+          const chars = Array.from(s.text || "");
+          // 未勾选段落可能因识别幻觉超 300 字，提交前安全截断以免触发后端整包 422 校验失败
+          const safeText = !s.enabled && chars.length > 300 ? chars.slice(0, 300).join("") : s.text;
+          return { idx: s.idx, text: safeText, enabled: s.enabled };
+        }),
         steps: draft.steps,
         save_server: draft.saveServer,
         save_drive: draft.saveDrive,
@@ -712,7 +748,7 @@ function showTasks() {
       :matched="voxNodes.filter(n => n.ready).length" :model="curModel.label.replace('（推荐）', '')"
       :gpu-loading="nodesQ.isLoading.value || depsQ.isLoading.value || jobsQ.isLoading.value"
       :jobs-loading="jobsQ.isLoading.value"
-      :gpu-unavailable="!nodesQ.data.value || !depsQ.data.value || !jobsQ.data.value || jobsQ.isError.value"
+      :gpu-unavailable="!nodesQ.data.value || !depsQ.data.value || !jobsQ.data.value || nodesQ.isError.value || depsQ.isError.value || jobsQ.isError.value"
       :jobs-unavailable="!jobsQ.data.value"
     />
 
@@ -929,7 +965,20 @@ function showTasks() {
                 <component :is="playing === `${job.id}:${s.idx}` ? Pause : Play" class="h-3 w-3" />
               </button>
               <span class="segment-time">第 {{ i + 1 }} 句 · {{ (s.end - s.start).toFixed(1) }} 秒</span>
-              <input v-model="s.text" :disabled="starting" :aria-label="'第 ' + (i + 1) + ' 句文字'" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
+              <input
+                v-model="s.text"
+                :disabled="starting"
+                :aria-label="'第 ' + (i + 1) + ' 句文字'"
+                maxlength="300"
+                class="nexus-input min-w-0 flex-1 py-1 text-xs"
+                :class="s.enabled && Array.from(s.text || '').length > 300 ? 'border-rose-500 ring-1 ring-rose-500/40' : ''"
+              />
+              <span
+                v-if="s.enabled && Array.from(s.text || '').length > 300"
+                class="shrink-0 font-mono text-[10px] text-rose-600 dark:text-rose-400"
+              >
+                {{ Array.from(s.text || '').length }}/300
+              </span>
             </div>
           </div>
 
@@ -954,7 +1003,11 @@ function showTasks() {
                 </template>
                 <template v-else-if="drive?.pending">
                   <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="safeHref(drive.auth_url)" target="_blank" rel="noopener noreferrer" class="text-nexus-accent underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
-                  <button type="button" class="nexus-btn-primary px-2 py-1" :disabled="starting" @click="updateDrive('finish')">我已授权</button>
+                  <div class="flex flex-wrap gap-2">
+                    <button type="button" class="nexus-btn-primary px-2 py-1" :disabled="starting" @click="updateDrive('finish')">我已授权</button>
+                    <button type="button" class="nexus-btn-secondary px-2 py-1" :disabled="starting" @click="updateDrive('begin')"><Cloud class="h-3.5 w-3.5" />重新挂载谷歌云盘</button>
+                    <button type="button" class="nexus-btn-secondary px-2 py-1" :disabled="starting" @click="updateDrive('check')"><RefreshCw class="h-3.5 w-3.5" />重新查询云盘状态</button>
+                  </div>
                 </template>
                 <template v-else>
                   <p class="text-nexus-muted">{{ drive?.message || "挂载前需要完成该账号的谷歌授权。" }}</p>

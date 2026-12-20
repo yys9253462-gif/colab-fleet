@@ -119,8 +119,8 @@ func TestV27PersistWinnerMergePreservesExistingTokenAndUpdatesKernelID(t *testin
 	// 先插入一条已存在任务记录以直接演练 persistWinnerNode 合并分支（跳过占用账号准入拦截）。
 	const taskID = "race-merge-test"
 	if _, err := env.store.SQL.ExecContext(ctx, `
-		INSERT INTO racer_tasks (id, name, status, mode, created_at)
-		VALUES (?, '合并测试', 'running', 'live', ?)`, taskID, nowISO,
+		INSERT INTO racer_tasks (id, name, status, mode, owner_id, created_at)
+		VALUES (?, '合并测试', 'running', 'live', ?, ?)`, taskID, env.svc.eventSource, nowISO,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -507,8 +507,8 @@ func TestV27StartTaskClusterLockAndTxRecheckCoversQueued(t *testing.T) {
 		ctx := t.Context()
 		nowISO := core.UTCNowISO()
 		if _, err := env.store.SQL.ExecContext(ctx, `
-			INSERT INTO racer_tasks (id, name, status, account_ids_json, mode, created_at)
-			VALUES ('queued-acc-1', '排队任务', 'queued', '["acc-r1"]', 'live', ?)`, nowISO,
+			INSERT INTO racer_tasks (id, name, status, account_ids_json, mode, owner_id, created_at)
+			VALUES ('queued-acc-1', '排队任务', 'queued', '["acc-r1"]', 'live', ?, ?)`, env.svc.eventSource, nowISO,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -762,19 +762,19 @@ func TestV27OwnerHeartbeatRecoversLegacyNullAndRetriesBusy(t *testing.T) {
 	recentCreated := now.Add(-1 * time.Hour).Format(time.RFC3339)
 
 	for _, row := range []struct {
-		id, status string
-		hb         any
-		created    string
+		id, status, owner string
+		hb                any
+		created           string
 	}{
-		{"stale-hb", "running", staleHB, recentCreated},
-		{"legacy-null-old", "queued", nil, oldCreated},
-		{"legacy-empty-fresh", "pending", "", recentCreated},
-		{"local-owned-null", "running", nil, oldCreated},
+		{"stale-hb", "running", "", staleHB, recentCreated},
+		{"legacy-null-old", "queued", "", nil, oldCreated},
+		{"legacy-empty-fresh", "pending", "", "", recentCreated},
+		{"local-owned-null", "running", env.svc.eventSource, nil, oldCreated},
 	} {
 		if _, err := env.store.SQL.ExecContext(ctx, `
-			INSERT INTO racer_tasks (id, name, status, mode, owner_heartbeat_at, created_at)
-			VALUES (?, ?, ?, 'live', ?, ?)`,
-			row.id, row.id, row.status, row.hb, row.created,
+			INSERT INTO racer_tasks (id, name, status, mode, owner_id, owner_heartbeat_at, created_at)
+			VALUES (?, ?, ?, 'live', ?, ?, ?)`,
+			row.id, row.id, row.status, row.owner, row.hb, row.created,
 		); err != nil {
 			t.Fatal(err)
 		}

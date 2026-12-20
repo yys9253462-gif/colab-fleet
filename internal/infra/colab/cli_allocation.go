@@ -136,9 +136,9 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 				if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
 					return nil, err
 				}
-				if receipt.canReview() && baseline != nil && len(local) > 0 {
+				if baseline != nil && len(local) > 0 && (receipt.canReview() || p.nativeTransportEnabled()) {
 					pruned, aliasErr := p.checkLocalAliasesWithUsage(ctx, local, before, baseline.info, nil)
-					if aliasErr != nil {
+					if aliasErr != nil && (receipt.canReview() || !errors.Is(aliasErr, ErrAllocationPreflight)) {
 						return nil, aliasErr
 					}
 					if pruned {
@@ -272,7 +272,8 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 			}
 			return nil
 		}
-		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, nil, receipt, isKnown, beforePersist)
+		allowUniqueNew := func() bool { return true }
+		nativeSession, nativeSentPost, attemptErr = p.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, nil, receipt, allowUniqueNew, isKnown, beforePersist)
 	} else {
 		runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 		attemptErr = p.runCLINew(runCtx, name, accelerator, highMem, nil)
@@ -543,6 +544,10 @@ func (p *CLIProfile) StopEndpointVerified(ctx context.Context, endpoint, expecte
 	}
 	if !maps.Equal(first, second) {
 		return errors.New("官方 CLI 返回的两次实例清单不同，请稍后复核")
+	}
+	if p.nativeTransportEnabled() {
+		// 仅按已双查确认离线的端点精确移除本地残留条目并追加终止历史，不伤同名新卡，避免冻结账号抢卡 10 分钟。
+		p.removeNativeSessionState("", wantEndpoint)
 	}
 	p.lateGuard(ctx).recordReleased(p, wantEndpoint)
 	return nil

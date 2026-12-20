@@ -151,18 +151,6 @@ def _gen_audio_impl(req: _AudReq) -> Response:
     return Response(content=raw_wav, media_type="audio/wav")
 
 
-
-
-
-
-
-
-
-
-
-
-
-
 def _run_audio_forward_locked(pipe: Any, kind: str, req: _AudReq, req_steps: Optional[int]) -> bytes:
     global _KOKORO_ZH_PIPELINE
     lora_id = (getattr(req, "lora_id", None) or "").strip() or None
@@ -188,6 +176,17 @@ def _run_audio_forward_locked(pipe: Any, kind: str, req: _AudReq, req_steps: Opt
         except TypeError:
             wavs, sr = tp.generate_custom_voice(text=req.input, speaker=speakers[0])
         return _pcm_to_wav_bytes(wavs[0] if isinstance(wavs, list) else wavs, int(sr))
+    _validate_audio_request(kind, req, req_steps, has_ref, has_custom_voice)
+    ref_path = _reference_wav_path(req) if has_ref else None
+    if kind == "voxcpm":
+        _apply_voxcpm_lora(pipe, lora_id)
+    if kind == "omnivoice":
+        with _omnivoice_adapter(pipe, lora_id):
+            return _run_audio_forward_inner(pipe, kind, req, req_steps, ref_path=ref_path)
+    return _run_audio_forward_inner(pipe, kind, req, req_steps, ref_path=ref_path)
+
+
+def _validate_audio_request(kind: str, req: _AudReq, req_steps: Optional[int], has_ref: bool, has_custom_voice: bool) -> None:
     clone_kinds = globals().get("_AUDIO_CLONE_KINDS") or {"voxcpm", "omnivoice", "chatterbox", "qwen_tts_base", "cosyvoice3", "indextts25", "moss_tts"}
     speed_kinds = globals().get("_AUDIO_SPEED_KINDS") or {"kokoro", "f5_tts", "omnivoice", "indextts25"}
     default_voice_kinds = globals().get("_AUDIO_DEFAULT_VOICE_KINDS") or {"voxcpm", "f5_tts", "chatterbox", "transformers_tts", "qwen_tts_base", "indextts25"}
@@ -203,34 +202,14 @@ def _run_audio_forward_locked(pipe: Any, kind: str, req: _AudReq, req_steps: Opt
         raise HTTPException(status_code=422, detail="该模型不支持设置推理步数")
     if req.seed is not None and kind not in seed_kinds:
         raise HTTPException(status_code=422, detail="该模型不支持设置随机种子")
-    ref_path = _reference_wav_path(req) if has_ref else None
-    if kind == "voxcpm":
-        _apply_voxcpm_lora(pipe, lora_id)
-    if kind == "omnivoice":
-        with _omnivoice_adapter(pipe, lora_id):
-            return _run_audio_forward_inner(pipe, kind, req, req_steps, ref_path=ref_path)
-    return _run_audio_forward_inner(pipe, kind, req, req_steps, ref_path=ref_path)
 
 
 def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Optional[int], ref_path: Optional[str] = None) -> bytes:
     global _KOKORO_ZH_PIPELINE, _KOKORO_ZH_FAIL_AT
     ref_text = (req.reference_text or "").strip()
     has_ref = bool(ref_path) or bool((getattr(req, "reference_audio_b64", None) or "").strip())
-    clone_kinds = globals().get("_AUDIO_CLONE_KINDS") or {"voxcpm", "omnivoice", "chatterbox", "qwen_tts_base", "cosyvoice3", "indextts25", "moss_tts"}
-    speed_kinds = globals().get("_AUDIO_SPEED_KINDS") or {"kokoro", "f5_tts", "omnivoice", "indextts25"}
-    default_voice_kinds = globals().get("_AUDIO_DEFAULT_VOICE_KINDS") or {"voxcpm", "f5_tts", "chatterbox", "transformers_tts", "qwen_tts_base", "indextts25"}
-    steps_kinds = globals().get("_AUDIO_STEPS_KINDS") or {"voxcpm", "modular_minimax_music3", "acestep15"}
-    seed_kinds = globals().get("_AUDIO_SEED_KINDS") or {"modular_minimax_music3", "acestep15", "yue2"}
-    if has_ref and kind not in clone_kinds:
-        raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、OmniVoice 或 Chatterbox")
-    if kind not in speed_kinds and req.speed != 1:
-        raise HTTPException(status_code=422, detail="该模型不支持调整语速，请省略 speed 或设为 1")
-    if kind in default_voice_kinds and req.voice.strip().lower() not in _DEFAULT_VOICE_ALIASES:
-        raise HTTPException(status_code=422, detail="该模型使用默认音色，请省略 voice")
-    if req_steps is not None and kind not in steps_kinds:
-        raise HTTPException(status_code=422, detail="该模型不支持设置推理步数")
-    if req.seed is not None and kind not in seed_kinds:
-        raise HTTPException(status_code=422, detail="该模型不支持设置随机种子")
+    has_custom_voice = req.voice.strip().lower() not in _DEFAULT_VOICE_ALIASES
+    _validate_audio_request(kind, req, req_steps, has_ref, has_custom_voice)
     if ref_path is None and has_ref:
         ref_path = _reference_wav_path(req)
     flagship_fn = globals().get("_run_audio_flagship_inner")

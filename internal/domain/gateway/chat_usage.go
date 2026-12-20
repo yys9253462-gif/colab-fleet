@@ -96,13 +96,19 @@ func (u *streamUsageTracker) observe(usage map[string]any, frameSeq int) {
 		u.hasResolvedComp = true
 		u.compObservedFrame = frameSeq
 	}
-	if !u.hasDirectComp && u.hasResolvedPrompt && total >= u.prompt {
-		u.comp = total - u.prompt
-		u.hasResolvedComp = true
-		u.compObservedFrame = frameSeq
-	} else if !u.hasDirectPrompt && u.hasResolvedComp && total >= u.comp {
-		u.prompt = total - u.comp
-		u.hasResolvedPrompt = true
+	if ct < 0 && total >= 0 && u.hasResolvedPrompt && total >= u.prompt {
+		derived := total - u.prompt
+		if !u.hasDirectComp || derived > u.comp {
+			u.comp = derived
+			u.hasResolvedComp = true
+			u.compObservedFrame = frameSeq
+		}
+	} else if pt < 0 && total >= 0 && u.hasResolvedComp && total >= u.comp {
+		derived := total - u.comp
+		if !u.hasDirectPrompt || derived > u.prompt {
+			u.prompt = derived
+			u.hasResolvedPrompt = true
+		}
 	}
 }
 

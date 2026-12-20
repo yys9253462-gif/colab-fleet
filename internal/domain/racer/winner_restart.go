@@ -335,25 +335,34 @@ func hasCurrentWinnerStoppedInPool(ctx context.Context, reader taskHistoryReader
 		return false, nil
 	}
 	rows, err := reader.QueryContext(ctx,
-		`SELECT COALESCE(verified_stopped,0), COALESCE(stopped_at,'')
+		`SELECT COALESCE(status,''), COALESCE(verified_stopped,0), COALESCE(stopped_at,'')
 		 FROM pool_nodes
-		 WHERE mode=? AND source_type='colab' AND account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND status='stopped'`,
+		 WHERE mode=? AND source_type='colab' AND account_id=? AND TRIM(COALESCE(colab_endpoint,''))=?`,
 		mode, accountID, ep)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
+	hasCurrentStopped := false
 	for rows.Next() {
+		var status string
 		var verified int
 		var stoppedAt string
-		if err := rows.Scan(&verified, &stoppedAt); err != nil {
+		if err := rows.Scan(&status, &verified, &stoppedAt); err != nil {
 			return false, err
 		}
+		if !strings.EqualFold(strings.TrimSpace(status), "stopped") {
+			// 与 persistence.go 优先活跃节点口径对齐：存在任意活跃行即说明该端点仍在跑，绝不误判为已停机。
+			return false, nil
+		}
 		if !isHistoricVerifiedStoppedRetention(verified, stoppedAt, since) {
-			return true, nil
+			hasCurrentStopped = true
 		}
 	}
-	return false, rows.Err()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return hasCurrentStopped, nil
 }
 
 // 在获得所有权的同一事务中扣除旧执行者最后活动到此次接管之间的空档。

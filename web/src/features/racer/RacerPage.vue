@@ -26,7 +26,7 @@ import { deniedFamilies, findProG4RiskAccounts, gpuEligibility, isProG4RiskAccou
 import { useAccountSync } from "../accounts/poolQueries";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { accountRestrictions, balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, publicBalanceUnreported } from "./racerAccounts";
-import { GPU_TIERS, filterAcceptableGpuTiers, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
+import { GPU_TIERS, filterAcceptableGpuTiers, pruneUnavailableRegions, resolveGpuTierId, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
 import { useRacerConcurrency } from "./useRacerConcurrency";
@@ -98,6 +98,18 @@ function jumpTo(target: HTMLElement | null) {
 
 const singleMode = computed(() => route.query.single === "1");
 const zeroCUMode = computed(() => route.query.zero_cu_t4 === "1");
+const zeroCUInitialAccountId = ref("");
+watch(
+  () => [zeroCUMode.value, route.query.account] as const,
+  ([isZero, rawAccount]) => {
+    if (!isZero) return;
+    const picked = Array.isArray(rawAccount) ? rawAccount[0] : rawAccount;
+    if (typeof picked === "string" && picked.trim()) {
+      zeroCUInitialAccountId.value = picked.trim();
+    }
+  },
+  { immediate: true }
+);
 const fullMode = computed(() => !singleMode.value && !zeroCUMode.value);
 const modeLinks = [
   { name: "多区域抢卡", icon: Globe, to: "/racer" },
@@ -150,6 +162,10 @@ function snapshotTerminalClearBoundary(): void {
   }
   for (const task of tasks.value) {
     for (const entry of task.logs ?? []) absorb(entry);
+    const createdMs = Date.parse(task.created_at || "");
+    if (Number.isFinite(createdMs) && createdMs > maxTime) maxTime = createdMs;
+    const finishedMs = Date.parse(task.finished_at || "");
+    if (Number.isFinite(finishedMs) && finishedMs > maxTime) maxTime = finishedMs;
   }
   for (const entry of taskLogsQuery.data.value?.logs ?? []) absorb(entry);
   for (const entry of recoveredLogs.value) absorb(entry);
@@ -164,14 +180,19 @@ function isAfterTerminalClear(entry: RacerLogEntry): boolean {
   if (clearedSeq !== undefined && typeof entry.seq === "number" && entry.seq > 0) {
     return entry.seq > clearedSeq;
   }
-  const ts = Date.parse(entry.last_timestamp || entry.timestamp || "");
-  if (Number.isFinite(ts)) {
-    const cutoff = clearedMaxSeenTimeMs.value > 0
-      ? Math.max(terminalClearedAt.value || 0, clearedMaxSeenTimeMs.value + 1)
-      : terminalClearedAt.value;
-    if (cutoff > 0) return ts >= cutoff;
+  // 严禁拿浏览器本地 Date.now() 裁决服务端 UTC 时间戳（客户端时钟偏快会吞掉服务端新日志）；仅以已观测到的服务端水位线裁决
+  if (clearedMaxSeenTimeMs.value > 0) {
+    const ts = Date.parse(entry.last_timestamp || entry.timestamp || "");
+    if (Number.isFinite(ts)) {
+      return ts > clearedMaxSeenTimeMs.value;
+    }
   }
   return clearedSeq === undefined;
+}
+
+function showAllTerminalLogs(): void {
+  selectedTaskId.value = null;
+  resetTerminalClearState();
 }
 
 const retryingTaskIds = ref(new Set<string>());
@@ -184,7 +205,7 @@ const requestMode = computed(() => {
 });
 const proxiesQuery = useQuery({ queryKey: ["proxies-overview"], queryFn: () => apiFetch<OverviewOut>("/api/proxies/overview") });
 const presetsQuery = useQuery({ queryKey: ["racer-presets"], queryFn: () => apiFetch<ListPresetsOutputBody>("/api/racer/presets") });
-const tasksQuery = useQuery({ queryKey: ["racer-tasks"], queryFn: () => apiFetch<ListTasksOutputBody>("/api/racer/tasks?limit=40"), refetchInterval: 6_000 });
+const tasksQuery = useQuery({ queryKey: ["racer-tasks"], queryFn: () => apiFetch<ListTasksOutputBody>("/api/racer/tasks?limit=200"), refetchInterval: 6_000 });
 
 const {
   form,
@@ -628,18 +649,22 @@ const pendingWinnerDrainingCount = computed(() =>
   runningTasks.value.filter((task) => isDrainingRacerTask(task) && Boolean(task.pending_winner)).length
 );
 const normalDrainingCount = computed(() => Math.max(0, drainingCount.value - pendingWinnerDrainingCount.value));
+// 若全库运行中任务数超过当前列表窗口内可见活跃任务数，明确标注超出近期 200 条窗口的较早持续任务，严禁与截断子集混算导致状态矛盾
+const hiddenRunningCount = computed(() => Math.max(0, runningTasksCount.value - runningTasks.value.length));
+const visibleStoppableCount = computed(() => Math.max(0, runningTasks.value.length - drainingCount.value));
 
-const stoppableCount = computed(() => Math.max(0, runningTasksCount.value - drainingCount.value));
+const stoppableCount = computed(() => visibleStoppableCount.value + hiddenRunningCount.value);
 const raceStatusLabel = computed(() => {
   if (!hasTaskList.value) return tasksQuery.isLoading.value ? "读取中" : "状态未知";
   if (!runningTasksCount.value) return "待命";
   const waiting = runningTasks.value.filter(task => task.progress.label);
-  const racing = Math.max(0, stoppableCount.value - waiting.length);
+  const racing = Math.max(0, visibleStoppableCount.value - waiting.length);
   return [
     racing ? `${racing} 任务竞速中` : "",
     waiting.length === 1 ? waiting[0].progress.label : waiting.length ? `${waiting.length} 等待中` : "",
     pendingWinnerDrainingCount.value ? `${pendingWinnerDrainingCount.value} 胜卡待登记` : "",
-    normalDrainingCount.value ? `${normalDrainingCount.value} 收尾中` : ""
+    normalDrainingCount.value ? `${normalDrainingCount.value} 收尾中` : "",
+    hiddenRunningCount.value ? `另有 ${hiddenRunningCount.value} 个较早活跃任务` : ""
   ].filter(Boolean).join(" · ");
 });
 
@@ -897,9 +922,16 @@ function applyQuickScene(scene: (typeof BUILTIN_QUICK_SCENES)[number]): void {
 }
 
 function applyPreset(preset: PresetOut): void {
-  form.gpuPriority = [...(preset.gpu_tiers ?? [])];
+  const normalizedTiers = Array.from(
+    new Set(
+      (preset.gpu_tiers ?? [])
+        .map((tier) => resolveGpuTierId(tier) || tier.trim())
+        .filter(Boolean)
+    )
+  );
+  form.gpuPriority = normalizedTiers;
   form.minVramGB = preset.min_vram_gb ?? 0;
-  form.intervalSeconds = preset.poll_interval_seconds;
+  form.intervalSeconds = Math.max(0.5, Math.min(3600, Number(preset.poll_interval_seconds) || 5));
   form.maxAttempts = preset.continuous ? 0 : preset.max_rounds;
   form.accountIds = preset.account_ids?.length ? [...preset.account_ids] : null;
   ui.notify("info", `已套用预设「${preset.name}」`);
@@ -1058,6 +1090,7 @@ function deployWonTask(task: RacerTaskOut): void {
           :loading="accountsQuery.isLoading.value"
           :unavailable="accountsQuery.isError.value"
           :pending="startMutation.isPending.value"
+          :initial-account-id="zeroCUInitialAccountId"
           @submit="submitZeroCUT4"
         />
         <section v-else-if="singleMode" class="nexus-card single-request">
@@ -1175,7 +1208,7 @@ function deployWonTask(task: RacerTaskOut): void {
               :has-zero-balance="zeroCUAccounts.length > 0"
               :participating-count="participating.length"
               :checked-at="accountsCheckedAt"
-              :gpu-targets="requestMode === 'live' ? form.gpuPriority : []"
+              :gpu-targets="requestMode === 'live' ? effectiveGpuPriority : []"
               :skipped-account-count="skippedAccountCount"
               :is-zero-accounts="isZeroAccounts"
               @toggle="toggleAccount"
@@ -1183,7 +1216,7 @@ function deployWonTask(task: RacerTaskOut): void {
             />
             <p v-if="permissionNote" role="status" data-testid="gpu-permission-note"
               class="rounded-lg px-3 py-2 text-xs leading-relaxed"
-              :class="permitted.length ? 'bg-nexus-surface-secondary text-nexus-muted' : 'bg-amber-500/10 text-amber-800 dark:text-amber-200'">
+              :class="permitted.length ? 'bg-nexus-elevated/70 text-nexus-muted' : 'bg-amber-500/10 text-amber-800 dark:text-amber-200'">
               {{ permissionNote }}
             </p>
             <div
@@ -1218,7 +1251,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 :include-direct-region="form.includeDirectRegion"
                 :region-probe-concurrency="form.regionProbeConcurrency"
                 :stagger-accounts="form.staggerAccounts"
-                :stagger-eligible-count="participating.length"
+                :stagger-eligible-count="permitted.length"
                 :continuous-mode="form.maxAttempts === 0"
                 :auto-keep-alive="form.autoKeepAlive"
                 @update:multi-region-enabled="(v) => (form.multiRegionEnabled = v)"
@@ -1251,6 +1284,17 @@ function deployWonTask(task: RacerTaskOut): void {
               >
                 立即停止
               </button>
+            </div>
+
+            <div
+              v-else-if="hiddenRunningCount > 0"
+              class="active-race"
+              role="status"
+            >
+              <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
+                <span class="break-words">当前还有 {{ hiddenRunningCount }} 个较早启动的活跃抢卡任务超出最近 200 条列表窗口，可清理已结束历史使其显现或点击「停止全部」统一终止。</span>
+              </span>
             </div>
 
             <p v-if="willKeepWinner(activeRunningTask) && !draining" class="text-xs leading-relaxed text-nexus-muted" role="status">
@@ -1317,7 +1361,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :privacy-targets="privacyTargets"
             @task-event="handleStreamEvent"
             @stream-ready="refreshActiveTaskLogs"
-            @show-all="selectedTaskId = null"
+            @show-all="showAllTerminalLogs"
             @clear-events="clearHistoryMutation.mutate({ clear_events: true, clear_finished_tasks: false })"
           />
         </div>

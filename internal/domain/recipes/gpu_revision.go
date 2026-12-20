@@ -5,10 +5,42 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
+
+// clearStaleVRAMIfNodeEmptyInTx 在节点最后一个活跃部署下线后清除已失效的陈旧高显存遥测（P1-054）：
+// - Colab 专享卡或整卡显存池引擎（vLLM/Drama3）清空后直接归零待下次心跳实测；
+// - 自有 SSH 主机停掉非整卡缓存池引擎时按被停模型动态显存扣减，保留外部程序显存占用。
+func clearStaleVRAMIfNodeEmptyInTx(ctx context.Context, tx *sql.Tx, nodeID, mode string, stoppedVRAMGB float64, stoppedPoolReserving bool) error {
+	var remaining int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM recipe_deployments WHERE node_id=? AND mode=? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, nodeID, mode).Scan(&remaining); err != nil {
+		return err
+	}
+	if remaining > 0 {
+		return nil
+	}
+	var sourceType string
+	var usedGB float64
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(source_type,'colab'), COALESCE(vram_used_gb,0) FROM pool_nodes WHERE id=? AND mode=? AND status IN ('running','warm')`, nodeID, mode).Scan(&sourceType, &usedGB)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	nextUsed := 0.0
+	if strings.EqualFold(strings.TrimSpace(sourceType), "ssh") && !stoppedPoolReserving && stoppedVRAMGB > 0 {
+		nextUsed = roundTo(maxFloat(0, usedGB-stoppedVRAMGB), 2)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE pool_nodes
+SET vram_used_gb = ?, vram_used_observed = FALSE, gpu_util_percent = 0, gpu_util_observed = FALSE, gpu_temperature_c = NULL, updated_at = ?
+WHERE id = ? AND mode = ? AND status IN ('running','warm')`, nextUsed, core.UTCNowISO(), nodeID, mode)
+	return err
+}
 
 // 先锁节点，再更新部署和密钥，与算力池停机结算的顺序一致。
 // 两列同时跨过所有已签发的探针和心跳票据，不影响心跳令牌、计数及磁盘观测。

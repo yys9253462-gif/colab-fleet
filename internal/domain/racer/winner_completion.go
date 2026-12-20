@@ -274,7 +274,7 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 			update += `,status='cancelled',finished_at=?`
 			args = append(args, stamp)
 		} else if resumed == nil && keepOpenForPeerRecheck {
-			update += `,status='cancelled',owner_id='',owner_heartbeat_at=NULL`
+			update += `,status='cancelled',owner_id='',owner_heartbeat_at=NULL,suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END`
 		} else if old != nil {
 			// 原运行模式没有可接管的执行者。保持挂起，切回原模式后再恢复派发。
 			update += `,status='queued',owner_id='',owner_heartbeat_at=NULL,

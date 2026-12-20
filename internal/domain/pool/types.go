@@ -71,6 +71,7 @@ type NodeOut struct {
 	GPUUtilPercent           float64  `json:"gpu_util_percent" doc:"显卡核心利用率百分比（0~100）"`
 	GPUTemperatureC          *float64 `json:"gpu_temperature_c,omitempty" doc:"显卡核心温度（摄氏度）"`
 	CUPerHour                float64  `json:"cu_per_hour" doc:"每小时算力消耗速率（CU/h）"`
+	ZeroCUT4                 bool     `json:"zero_cu_t4" doc:"是否为 0 CU 免费试用 T4 实例"`
 	Status                   string   `json:"status" doc:"运行状态：running/warm/stopped/orphan/error"`
 	LockHolder               *string  `json:"lock_holder,omitempty" doc:"当前独占锁持有者"`
 	LockedAt                 *string  `json:"locked_at,omitempty" doc:"加锁时间"`

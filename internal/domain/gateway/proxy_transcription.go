@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
@@ -58,9 +59,27 @@ func sanitizeUploadFilename(raw string) string {
 		return "audio.bin"
 	}
 	if len(clean) > maxTranscriptionFilenameBytes {
-		clean = clean[:maxTranscriptionFilenameBytes]
-		clean = strings.TrimSpace(clean)
-		if clean == "" || clean == "." || clean == ".." {
+		// 按 UTF-8 字符边界安全截断并尽量保留合法短扩展名（如 .wav/.mp3），杜绝切碎多字节汉字导致非法编码或丢扩展名。
+		ext := ""
+		if dot := strings.LastIndexByte(clean, '.'); dot > 0 && dot < len(clean)-1 {
+			candExt := clean[dot:]
+			if len(candExt) <= 16 && !strings.ContainsAny(candExt, " \t") && utf8.ValidString(candExt) {
+				ext = candExt
+			}
+		}
+		stem := clean[:len(clean)-len(ext)]
+		stemBudget := maxTranscriptionFilenameBytes - len(ext)
+		var out strings.Builder
+		out.Grow(maxTranscriptionFilenameBytes)
+		for _, r := range stem {
+			rl := utf8.RuneLen(r)
+			if rl <= 0 || out.Len()+rl > stemBudget {
+				break
+			}
+			out.WriteRune(r)
+		}
+		clean = strings.TrimSpace(out.String()) + ext
+		if clean == "" || clean == "." || clean == ".." || clean == ext {
 			return "audio.bin"
 		}
 	}
@@ -164,6 +183,9 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
+	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
+	mode := s.RuntimeMode(r.Context())
+	r = r.WithContext(withSampledMode(r.Context(), mode))
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-transcriptions", key.AllowedModels)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, "openai-audio-transcriptions", started)
@@ -173,13 +195,13 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		code := writeRouteError(w, rErr)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
 		return
 	}
 
-	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
+	if mode == core.ModeSimulation {
 		target := targets[0]
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
@@ -195,19 +217,37 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "audio")
+	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	var lastErr error
 	var lastNodeID string
-	for i := 0; i < maxAttempts; i++ {
+	attempted := 0
+	skippedByCircuit := 0
+	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
+		if attempted > 0 && time.Until(failoverDeadline) <= 0 {
+			break
+		}
 		target := targets[i]
+		attemptTimeout := timeout
+		if maxAttempts > 1 {
+			if rem := time.Until(failoverDeadline); rem > 0 && rem < attemptTimeout {
+				attemptTimeout = rem
+			}
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, attemptTimeout)
+		if !cbOK {
+			skippedByCircuit++
+			continue
+		}
+		attempted++
 		lastNodeID = target.NodeID
 		respBody, respCT, respHdr, callErr := func() ([]byte, string, http.Header, error) {
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, normalizedFormat, normalizedLang, timeout)
+			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, normalizedFormat, normalizedLang, attemptTimeout)
 		}()
 		if callErr == nil {
-			s.RecordNodeSuccess(target.NodeID)
+			s.recordNodeSuccessWithToken(cbTok)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
@@ -228,13 +268,15 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
+			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			s.releaseCircuitProbe(cbTok)
 			// 上游转写节点因并发闸门满返 429 且仍有备节点时，跳过熔断自动切换池内其他空闲转写节点。
-			if upErr.StatusCode == http.StatusTooManyRequests && i+1 < maxAttempts {
+			if upErr.StatusCode == http.StatusTooManyRequests && i+1 < len(targets) && attempted < maxAttempts {
 				continue
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
@@ -245,7 +287,17 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
-		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
+		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if attempted == 0 && skippedByCircuit > 0 {
+		code := writeRouteError(w, ErrNoHealthyNodes)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-audio-transcriptions", Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
+		})
+		return
 	}
 
 	errMsg := "语音转写上游全部候选节点不可用"
@@ -363,13 +415,16 @@ func (s *Service) forwardTranscriptionToTarget(
 	upReq.ContentLength = int64(len(envelope)) + header.Size
 	resp, doErr := s.httpClient.Do(upReq)
 	if doErr != nil {
-		return nil, "", nil, fmt.Errorf("语音转写上游连接失败：%s", RedactSecretText(doErr.Error()))
+		return nil, "", nil, errors.New(formatUpstreamConnError("语音转写引擎", doErr))
 	}
 	defer resp.Body.Close()
 
 	respBody, readErr := readBodyWithLimit(resp.Body, 8*1024*1024)
 	if readErr != nil {
-		return nil, "", resp.Header, fmt.Errorf("读取语音转写响应失败：%w", readErr)
+		if errors.Is(readErr, ErrResponseTooLarge) {
+			return nil, "", resp.Header, fmt.Errorf("读取语音转写响应失败：%w", readErr)
+		}
+		return nil, "", resp.Header, errors.New(formatUpstreamConnError("语音转写引擎", readErr))
 	}
 	if resp.StatusCode >= 400 {
 		return nil, "", resp.Header, ClassifyUpstreamHTTPStatus("语音转写引擎", resp.StatusCode, respBody)

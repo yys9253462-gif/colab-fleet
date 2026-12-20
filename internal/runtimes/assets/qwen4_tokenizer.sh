@@ -11,8 +11,8 @@ import tempfile
 
 # __NEXUS_HF_RETRY__
 
-REPO = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
-REVISION = "0b86787a3396095bc19ab2746ac58040ee53cc01"
+REPO = "{{QWEN4_COMPAT_REPO}}"
+REVISION = "{{QWEN4_COMPAT_REVISION}}"
 FILES = {
     "tokenizer-compat/tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
     "tokenizer-compat/tokenizer_config.json": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",

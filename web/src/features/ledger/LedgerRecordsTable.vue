@@ -64,6 +64,13 @@ const namedGpuTypes = computed(() => props.gpuTypes.filter(gpu => gpu.gpu_type))
 const hasUnlistedSelectedAccount = computed(
   () => Boolean(selectedAccountId.value) && !props.accounts.some(acc => acc.account_id === selectedAccountId.value)
 );
+// 若深链或零净耗显卡档位暂不在汇总列表内，保留该已选选项避免下拉框回退为空白。
+const hasUnlistedSelectedGpu = computed(
+  () =>
+    typeof selectedGpuType.value === "string" &&
+    selectedGpuType.value !== "" &&
+    !namedGpuTypes.value.some(gpu => gpu.gpu_type === selectedGpuType.value)
+);
 // 原有选项值保留实际卡型名；额外的表单选项不能占用任何历史卡型的值。
 const unassignedOption = computed(() => {
   const names = new Set(namedGpuTypes.value.map(gpu => gpu.gpu_type));
@@ -212,6 +219,9 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         >
           <option value="">全部显卡档位</option>
           <option :value="unassignedOption">未关联显卡</option>
+          <option v-if="hasUnlistedSelectedGpu" :value="selectedGpuType">
+            {{ selectedGpuType }}（零净耗/已指定）
+          </option>
           <option v-for="gpu in namedGpuTypes" :key="gpu.gpu_type" :value="gpu.gpu_type">
             {{ gpu.gpu_type }}（{{ gpu.records_count }} 笔）
           </option>

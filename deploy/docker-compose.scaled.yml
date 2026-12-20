@@ -57,7 +57,14 @@ services:
     restart: unless-stopped
     environment:
       REDISCLI_AUTH: "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--requirepass", "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"]
+    # 通过管道从环境变量向 redis-server - 注入 requirepass，避免明文口令暴露在 docker inspect 与 ps 命令行中。
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        escaped_pass=$$(printf '%s' "$$REDISCLI_AUTH" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf 'requirepass "%s"\n' "$$escaped_pass" | exec redis-server - --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
     volumes:
       - redis_data:/data
     healthcheck:

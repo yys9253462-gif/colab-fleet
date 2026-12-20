@@ -146,10 +146,11 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
         is_flux3 = pipe_kind in {"modular_flux3_distilled", "modular_flux3"}
         # 对齐 FLUX.3 扩写：显式 enhance_prompt=False 时临时摘除 prompt_upsampler 防二次改写；
         # 显式 enhance_prompt=True 但内置扩写器已关闭时打标回报，不再静默双向跳过。
-        saved_upsampler = None
+        saved_order = None
         sub_blocks = _flux3_sub_blocks(pipe) if (is_flux3 and callable(globals().get("_flux3_sub_blocks"))) else None
         if is_flux3 and req.enhance_prompt is False and sub_blocks is not None and "prompt_upsampler" in sub_blocks:
-            saved_upsampler = sub_blocks.pop("prompt_upsampler", None)
+            saved_order = list(sub_blocks.items())
+            sub_blocks.pop("prompt_upsampler", None)
         if is_flux3 and req.enhance_prompt is True and globals().get("_BUILTIN_PE_ENABLED") is False:
             pe_skipped = True
         try:
@@ -166,8 +167,9 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
                     raise HTTPException(status_code=502, detail="生图模型未返回有效图像对象")
                 raw_imgs.append((img, revised_prompt))
         finally:
-            if saved_upsampler is not None and sub_blocks is not None:
-                sub_blocks["prompt_upsampler"] = saved_upsampler
+            if saved_order is not None and sub_blocks is not None:
+                sub_blocks.clear()
+                sub_blocks.update(saved_order)
 
     items = []
     for img, revised_prompt in raw_imgs:
@@ -231,6 +233,8 @@ def _export_video_bytes(frames: Any, fps: int, audio: Any = None, audio_sr: Opti
                 if drop_flag is not None:
                     drop_flag.append(True)
         if not encoded:
+            if audio is not None and drop_flag is not None and not drop_flag:
+                drop_flag.append(True)
             dutils.export_to_video(frames, tmp_mp4, fps=int(fps))
         return Path(tmp_mp4).read_bytes()
     finally:
@@ -248,7 +252,7 @@ def gen_videos(req: _VidReq) -> Any:
         raise HTTPException(status_code=400, detail=f"当前服务模态为 {MODALITY}，不支持视频生成")
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
     if req_steps is not None and req_steps < 2 and (
-        PIPELINE_KIND_HINT == "modular_minimax_h3" or MODEL_ID.lower() == "minimaxai/minimax-h3"
+        PIPELINE_KIND_HINT == "modular_minimax_h3" or MODEL_ID.rsplit("/", 1)[-1].strip().lower() == "minimax-h3"
     ):
         raise HTTPException(status_code=422, detail="MiniMax-H3 视频生成至少需要 2 个推理步数")
     try:
@@ -292,17 +296,35 @@ def _resolve_video_wh(
     return _align_multiple(raw_w, multiple, lo=lo, hi=hi), _align_multiple(raw_h, multiple, lo=lo, hi=hi)
 
 
+def _norm_video_float01(arr: Any, np_mod: Any) -> Any:
+    a = np_mod.asarray(arr)
+    if a.dtype == np_mod.uint8 or (a.size > 0 and float(a.max()) > 1.5):
+        return np_mod.clip(a.astype(np_mod.float32) / 255.0, 0.0, 1.0)
+    f = a.astype(np_mod.float32)
+    return np_mod.clip((f + 1.0) * 0.5 if (f.size > 0 and float(f.min()) < -0.05 and float(f.max()) <= 1.5) else f, 0.0, 1.0)
+
+
 def _extract_video_frames(out: Any, vids: Any = None) -> Any:
     cand = vids if vids is not None else (getattr(out, "frames", None) if hasattr(out, "frames") else out)
-    if isinstance(cand, (list, tuple)):
-        if not cand:
-            raise HTTPException(status_code=502, detail="视频模型未返回有效帧序列")
-        frames = cand[0]
-    else:
-        frames = cand
-    if frames is None or (hasattr(frames, "__len__") and len(frames) == 0):
+    # 剥离最外层 batch 维（兼容 LTX [[PIL,...]] 与 WanPipeline 5D ndarray (B,F,H,W,C) 防 imageio 通道数异常）
+    while isinstance(cand, (list, tuple)) and cand and (isinstance(cand[0], (list, tuple)) or getattr(cand[0], "ndim", 0) >= 4):
+        cand = cand[0]
+    if hasattr(cand, "detach") and callable(getattr(cand, "cpu", None)):
+        cand = cand.detach().float().cpu().numpy()
+    while getattr(cand, "ndim", 0) >= 5 and len(cand) > 0:
+        cand = cand[0]
+    if cand is None or (hasattr(cand, "__len__") and len(cand) == 0):
         raise HTTPException(status_code=502, detail="视频模型未返回有效帧序列")
-    return frames
+    if getattr(cand, "ndim", 0) == 4:
+        import numpy as np
+        arr = np.asarray(cand)
+        if arr.shape[-1] not in (1, 2, 3, 4):
+            arr = arr.transpose(1, 2, 3, 0) if arr.shape[0] in (1, 3, 4) else (arr.transpose(0, 2, 3, 1) if arr.shape[1] in (1, 3, 4) else arr)
+        return _norm_video_float01(arr, np)
+    if isinstance(cand, (list, tuple)) and getattr(cand[0], "ndim", 0) == 3:
+        import numpy as np
+        return [_norm_video_float01(a.transpose(1, 2, 0) if (a.shape[-1] not in (1, 2, 3, 4) and a.shape[0] in (1, 3, 4)) else a, np) for a in (np.asarray(fr) for fr in cand)]
+    return cand
 
 
 def _parse_audio_sr(sr_raw: Any, default: int = 24000) -> int:

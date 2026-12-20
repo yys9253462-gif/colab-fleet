@@ -37,6 +37,7 @@ interface WsServerFrame {
   stderr?: string;
   message?: string;
   duration_ms?: number;
+  done?: boolean;
   timestamp?: string;
 }
 
@@ -378,6 +379,8 @@ async function connectTerminal(isAutoRetry = false) {
   }
   if (!isAutoRetry) {
     reconnectAttempts = 0;
+    // 手动重连时立即清除旧倒计时横幅，防止新握手失败后页面滞留已停止计数的假自动重连横幅
+    reconnectBanner.value = null;
   }
   clearReconnectTimers();
   manualDisconnect = false;
@@ -438,8 +441,15 @@ async function connectTerminal(isAutoRetry = false) {
           allowedWakeRetry = false;
         }
         if (pendingPingAt !== null && heartbeatExpired(pendingPingAt, now)) {
-          appendLine("error", "终端 45 秒未收到响应，已断开过期连接。");
+          const wasRunning = runningCmd.value;
+          appendLine(
+            "error",
+            wasRunning
+              ? "终端 45 秒未收到响应，已断开过期连接；先前执行中的命令可能仍在远端节点继续运行，重连后请先检查进程状态。"
+              : "终端 45 秒未收到响应，已断开过期连接。"
+          );
           disconnect(true, false);
+          connState.value = "error";
           scheduleAutoReconnect(1006);
           return;
         }
@@ -469,8 +479,9 @@ async function connectTerminal(isAutoRetry = false) {
           return;
         }
         if (frame.type === "system") {
-          // 后端内置 help/exit 等指令仅回复 system 帧后回到空闲态，收到回执时须立即解锁命令输入态。
-          if (runningCmd.value) stopCmdTimer(true);
+          // 仅当服务端明确携带 done: true 或内置快捷指令回执时才解锁命令输入态，防止普通系统通知提前释放执行锁。
+          const isCommandReceipt = frame.done === true || /内置快捷指令|正在断开交互终端/.test(frame.message || "");
+          if (runningCmd.value && isCommandReceipt) stopCmdTimer(true);
           appendLine("system", frame.message || "终端消息");
           return;
         }
@@ -742,7 +753,7 @@ const statusMeta = computed(() => {
           type="button"
           title="重连终端"
           aria-label="重连终端"
-          :disabled="!nodeId || isNodeStopped"
+          :disabled="!nodeId || isNodeStopped || connState === 'connecting'"
           class="rounded-lg border border-nexus-border bg-nexus-surface p-1.5 text-nexus-muted transition hover:text-nexus-text disabled:opacity-40"
           @click="void connectTerminal(false)"
         >
@@ -874,7 +885,8 @@ const statusMeta = computed(() => {
       <div class="flex items-center gap-1.5">
         <button
           type="button"
-          class="rounded-lg bg-amber-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-amber-500"
+          :disabled="!nodeId || isNodeStopped || connState === 'connecting'"
+          class="rounded-lg bg-amber-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-45"
           @click="void connectTerminal(false)"
         >
           立即重连

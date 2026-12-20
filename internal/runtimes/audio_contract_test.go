@@ -23,7 +23,7 @@ scope = dict(Path=__import__("pathlib").Path, HTTPException=HTTPException, _AudR
              _DEFAULT_VOICE_ALIASES={"", "alloy", "default"}, _VOXCPM_LORA_READY=False, _VOXCPM_LORA_CURRENT="", VOICE_LORA_DIR="/nonexistent", _OMNI_PEFT=None, _OMNI_ADAPTERS=[], _QWEN_TRAINED={}, MODEL_DIR="/nonexistent", _LYRICS_TAG_RE=re.compile(r"\[verse\]", re.I),
              _pcm_to_wav_bytes=lambda a, sr: b"wav", _build_torch_generator=lambda seed: None)
 functions = [n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and
-             n.name in ("gen_audio", "_run_audio_forward_locked", "_resolve_qwen_tts_speaker", "_reference_wav_path", "_require_clone_kwargs", "_apply_voxcpm_lora", "_run_audio_forward_inner", "_trained_dir", "_omnivoice_adapter", "_qwen_trained_pipe")]
+             n.name in ("gen_audio", "_validate_audio_request", "_run_audio_forward_locked", "_resolve_qwen_tts_speaker", "_reference_wav_path", "_require_clone_kwargs", "_apply_voxcpm_lora", "_run_audio_forward_inner", "_trained_dir", "_omnivoice_adapter", "_qwen_trained_pipe")]
 for fn in functions: fn.decorator_list = []
 exec(compile(ast.Module(body=functions, type_ignores=[]), "embedded_audio.py", "exec"), scope)
 def req(**changes):

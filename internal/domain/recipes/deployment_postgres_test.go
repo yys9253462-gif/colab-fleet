@@ -36,11 +36,11 @@ func TestPostgresProbeTransitionKeepsFailureEvidence(t *testing.T) {
 	svc := &Service{store: store, nodeLocks: bus.NewMemoryBus()}
 	dep := RecipeDeploymentOut{ID: "sample", NodeID: "test-node", Status: "starting", Mode: "simulation"}
 	const at = "2026-12-12T12:00:00Z"
-	if _, err = svc.persistProbeTransition(ctx, dep, "running", at, "", 0, gpuProbeTicket{}, 0); err != nil {
+	if _, err = svc.persistProbeTransition(ctx, dep, "running", at, nil, 0, gpuProbeTicket{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	dep.Status = "running"
-	if _, err = svc.persistProbeTransition(ctx, dep, "failed", "2026-12-12T12:01:00Z", failurePrefix+"KV 缓存不足。", 0, gpuProbeTicket{}, 0); err != nil {
+	if _, err = svc.persistProbeTransition(ctx, dep, "failed", "2026-12-12T12:01:00Z", []string{failurePrefix + "KV 缓存不足。"}, 0, gpuProbeTicket{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	var status, ready, logs string

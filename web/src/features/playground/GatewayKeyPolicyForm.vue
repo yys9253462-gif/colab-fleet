@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { CalendarClock, ChevronDown, ChevronUp, Edit3, Layers, Plus, ShieldAlert, ShieldCheck, X } from "lucide-vue-next";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -16,6 +17,19 @@ const {
   isEditMode, hasScopeSelected, hasMcpRead, hasMcpFull, expiryPreviewText, creating, saving,
   cancelEdit, handlePolicySubmit, toggleScope, applyScopePreset, toggleAllowedModel, addCustomAllowedModel
 } = props.editor;
+
+// 仅允许启用且未过期的新签密钥直接填入试验场使用
+const latestIssuedKeyUsable = computed(() => {
+  const issued = latestIssuedKey.value?.key;
+  if (!issued) return false;
+  if (issued.enabled === false) return false;
+  if ((issued as { is_expired?: boolean }).is_expired) return false;
+  if (issued.expires_at) {
+    const expMs = Date.parse(issued.expires_at);
+    if (Number.isFinite(expMs) && expMs <= Date.now()) return false;
+  }
+  return true;
+});
 </script>
 
 <template>
@@ -86,7 +100,7 @@ const {
               v-model.number="form.rate_limit_rpm"
               type="number"
               min="1"
-              max="10000"
+              max="100000"
               aria-label="每分钟限速上限（次/分）"
               class="nexus-input bg-nexus-surface pr-14 font-mono tabular-nums"
             />
@@ -151,7 +165,7 @@ const {
           <button
             v-if="!editingKey?.fixed_model"
             type="button"
-            title="开放全部 11 项智能体工具，包含远端代码执行、抢卡、部署与释放节点，请谨慎授予"
+            title="开放全部 12 项智能体工具，包含远端代码执行、抢卡、部署、解锁与释放节点，请谨慎授予"
             class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px]"
             :class="
               hasMcpFull
@@ -353,6 +367,7 @@ const {
           <div class="flex items-center gap-1.5">
             <CopyButton :text="latestIssuedKey.raw_key" toast-target="新签网关密钥" size="xs" />
             <button
+              v-if="latestIssuedKeyUsable"
               type="button"
               class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
               @click="emit('applyIssued')"
@@ -364,6 +379,12 @@ const {
         <div class="break-all font-mono font-semibold text-nexus-text">
           {{ ui.privacyMask ? '••••••••' : latestIssuedKey.raw_key }}
         </div>
+        <p
+          v-if="!latestIssuedKeyUsable"
+          class="text-[11px] text-amber-900 dark:text-amber-200"
+        >
+          该密钥当前处于停用或已过期状态，请先在下方列表启用或「续期 30 天」后再填入试验场调用。
+        </p>
       </div>
     </form>
   </div>

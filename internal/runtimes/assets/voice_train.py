@@ -43,21 +43,21 @@ def train_omnivoice(job, args, rows, free):
     cfg["lr" if ("lr" in cfg and "learning_rate" not in cfg) else "learning_rate"] = lr
     (job / "omni_train_cfg.json").write_text(json.dumps(cfg, indent=1))
     (job / "omni_data_cfg.json").write_text(json.dumps({"train": [{"manifest_path": [str(tok / "train/data.lst")]}]}))
-    acc = Path(sys.executable).with_name("accelerate")
+    py_q, stage_sh = shlex.quote(sys.executable), lambda s: f'echo "[nexus] stage: {s}"; printf "%s\\n" {shlex.quote(s)} > {shlex.quote(str(job / "train.stage"))}'
     write_runner(job, [
-        f"export PYTHONPATH={shlex.quote(str(repo))}", 'echo "[nexus] stage: tokenize"',
-        f"{shlex.quote(sys.executable)} -m omnivoice.scripts.extract_audio_tokens --input_jsonl {shlex.quote(str(man))} --tar_output_pattern {shlex.quote(str(tok / 'train/audios/shard-%06d.tar'))}"
+        f"export PYTHONPATH={shlex.quote(str(repo))}${{PYTHONPATH:+:$PYTHONPATH}}", stage_sh("tokenize"),
+        f"{py_q} -m omnivoice.scripts.extract_audio_tokens --input_jsonl {shlex.quote(str(man))} --tar_output_pattern {shlex.quote(str(tok / 'train/audios/shard-%06d.tar'))}"
         f" --jsonl_output_pattern {shlex.quote(str(tok / 'train/txts/shard-%06d.jsonl'))} --tokenizer_path bosonai/higgs-audio-v2-tokenizer --nj_per_gpu 1 --shuffle True",
-        'echo "[nexus] stage: train"',
-        f"{shlex.quote(str(acc))} launch --num_processes 1 --mixed_precision {shlex.quote(precision)} -m omnivoice.cli.train --train_config {shlex.quote(str(job / 'omni_train_cfg.json'))}"
+        stage_sh("train"),
+        f"{py_q} -m accelerate.commands.launch --num_processes 1 --mixed_precision {shlex.quote(precision)} -m omnivoice.cli.train --train_config {shlex.quote(str(job / 'omni_train_cfg.json'))}"
         f" --data_config {shlex.quote(str(job / 'omni_data_cfg.json'))} --output_dir {shlex.quote(str(out))}",
     ])
     return {"steps": steps, "batch": 0}
 
-def _check_qwen_disk_space(job, cache_root, base_dir, tokz_dir):
-    """校验 Qwen3-TTS 训练所需磁盘剩余空间（基础模型 + 分词器 + 至少 2 轮检查点）。"""
+def _check_qwen_disk_space(job, cache_root, base_dir, tokz_dir, epochs=2):
+    """校验 Qwen3-TTS 训练所需磁盘剩余空间（基础模型 + 分词器 + 全部训练轮次检查点）。"""
     cached_ok = isinstance(cache_root, Path) and base_dir.is_dir() and any(base_dir.glob("*.safetensors")) and tokz_dir.is_dir()
-    need_gb = 12.0 if cached_ok else 16.0
+    need_gb = (max(2, int(epochs)) * 4.0 + 4.0) + (0.0 if cached_ok else 4.0)
     if (env_min := (os.environ.get("NEXUS_TRAIN_MIN_DISK_GB") or "").strip()):
         with contextlib.suppress(ValueError):
             need_gb = max(0.0, float(env_min))
@@ -104,21 +104,23 @@ def train_qwen(job, args, rows, free):
     raw.write_text("".join(json.dumps({"audio": str(resolve_job_audio(job, r["audio"])), "text": r["text"], "ref_audio": ref}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     shutil.rmtree(out, ignore_errors=True)
     base, tokz, py_q = cache_root / QWEN_BASE.replace("/", "_"), cache_root / QWEN_TOKENIZER.replace("/", "_"), shlex.quote(sys.executable)
-    _check_qwen_disk_space(job, cache_root, base, tokz)
+    _check_qwen_disk_space(job, cache_root, base, tokz, epochs)
     # 经环境变量传参并对每个目标目录持 .nexus_download.lock 排他锁落盘，与 mm_downloader 回收互斥。
     dl_py = (
-        'import fcntl, os; from pathlib import Path; from huggingface_hub import snapshot_download as d; '
-        'def _dl(repo, loc): p = Path(loc); p.mkdir(parents=True, mode=0o700, exist_ok=True); '
-        'fd = os.open(str(p / ".nexus_download.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600); '
-        'try: fcntl.flock(fd, fcntl.LOCK_EX); d(repo, local_dir=str(p))\nfinally: os.close(fd)\n'
-        '_dl(os.environ["NEXUS_QWEN_BASE_REPO"], os.environ["NEXUS_QWEN_BASE_DIR"]); '
-        '_dl(os.environ["NEXUS_QWEN_TOK_REPO"], os.environ["NEXUS_QWEN_TOK_DIR"])'
+        "import fcntl, os\nfrom pathlib import Path\nfrom huggingface_hub import snapshot_download as d\n"
+        "def _dl(repo, loc):\n    p = Path(loc)\n    p.mkdir(parents=True, mode=0o700, exist_ok=True)\n"
+        '    fd = os.open(str(p / ".nexus_download.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)\n'
+        "    try:\n        fcntl.flock(fd, fcntl.LOCK_EX)\n        d(repo, local_dir=str(p))\n    finally:\n        os.close(fd)\n"
+        '_dl(os.environ["NEXUS_QWEN_BASE_REPO"], os.environ["NEXUS_QWEN_BASE_DIR"])\n'
+        '_dl(os.environ["NEXUS_QWEN_TOK_REPO"], os.environ["NEXUS_QWEN_TOK_DIR"])\n'
     )
     dl = f"NEXUS_QWEN_BASE_REPO={shlex.quote(QWEN_BASE)} NEXUS_QWEN_BASE_DIR={shlex.quote(str(base))} NEXUS_QWEN_TOK_REPO={shlex.quote(QWEN_TOKENIZER)} NEXUS_QWEN_TOK_DIR={shlex.quote(str(tokz))} {py_q} -c {shlex.quote(dl_py)}"
+    stage_sh = lambda s: f'echo "[nexus] stage: {s}"; printf "%s\\n" {shlex.quote(s)} > {shlex.quote(str(job / "train.stage"))}'
     write_runner(job, [
-        f"cd {shlex.quote(str(ft))}", 'echo "[nexus] stage: download"', dl, 'echo "[nexus] stage: tokenize"',
+        f"cd {shlex.quote(str(ft))}", f"export PYTHONPATH={shlex.quote(str(ft))}:{shlex.quote(str(repo))}${{PYTHONPATH:+:$PYTHONPATH}}",
+        stage_sh("download"), dl, stage_sh("tokenize"),
         f"{py_q} prepare_data.py --device cuda:0 --tokenizer_model_path {shlex.quote(str(tokz))} --input_jsonl {shlex.quote(str(raw))} --output_jsonl {shlex.quote(str(job / 'qwen_codes.jsonl'))}",
-        'echo "[nexus] stage: train"',
+        stage_sh("train"),
         f"{py_q} {shlex.quote(str(job_sft))} --init_model_path {shlex.quote(str(base))} --output_model_path {shlex.quote(str(out))} --train_jsonl {shlex.quote(str(job / 'qwen_codes.jsonl'))} --batch_size 2 --lr {lr!r} --num_epochs {epochs} --speaker_name {shlex.quote(QWEN_SPEAKER)}",
     ])
     return {"steps": epochs, "batch": 2, "steps_per_epoch": math.ceil(len(rows) / 2)}
@@ -150,7 +152,6 @@ _OMNI_HEAD_RE = re.compile(r"Training:\s*\d+%\|[^|\r\n]*\|\s*(\d+)/(\d+)")
 _OMNI_LOSS_RE = re.compile(r"loss=([0-9.]+)")
 OMNI_STEP_RE = _OMNI_HEAD_RE
 QWEN_STEP_RE = re.compile(r"Epoch (\d+) \| Step (\d+) \| Loss: ([0-9.]+)")
-STAGE_RE = re.compile(r"\[nexus\] stage: (\w+)")
 STAGE_TEXT = {"download": "正在下载基础模型", "tokenize": "正在把录音转成训练数据", "train": "训练中"}
 
 def parse_omni_progress(log_text):
@@ -168,21 +169,6 @@ def parse_omni_progress(log_text):
         if last_hit is not None:
             return last_hit
     return None
-
-def _read_log_tail(log_path, max_bytes=262144):
-    """有界读取训练日志末尾（默认 256 KiB），避免数百 MB tqdm 刷屏日志拖垮状态轮询。"""
-    if not log_path.is_file():
-        return "", ""
-    try:
-        size = log_path.stat().st_size
-        with log_path.open("rb") as fh:
-            if size <= max_bytes:
-                txt = fh.read().decode("utf-8", errors="ignore"); return txt, txt
-            head = fh.read(min(65536, size)).decode("utf-8", errors="ignore")
-            fh.seek(max(0, size - max_bytes))
-            return fh.read(max_bytes).decode("utf-8", errors="ignore"), head
-    except OSError:
-        return "", ""
 
 def checkpoints(root, prefix):
     if not root.is_dir():
@@ -218,17 +204,21 @@ def prune_qwen_epochs(job):
 def cmd_status(job, args):
     """纯只读状态查询：严禁任何磁盘删除或写副作用。"""
     meta = read_json(job / "train_meta.json", {}) or {}
-    model, log, log_head = meta.get("model", "voxcpm2"), *_read_log_tail(job / "train.log")
-    stages = STAGE_RE.findall(log) or STAGE_RE.findall(log_head)
-    stage, step, total, loss = (stages[-1] if stages else ("train" if model == "voxcpm2" else "")), 0, int(meta.get("steps") or 0), None
+    model, (log, log_stage) = meta.get("model", "voxcpm2"), _read_log_tail(job / "train.log")
+    stage_f = job / "train.stage"
+    if not log_stage and stage_f.is_file() and not stage_f.is_symlink():
+        with contextlib.suppress(OSError):
+            cand = stage_f.read_text(encoding="utf-8", errors="ignore").strip()
+            if cand in STAGE_TEXT: log_stage = cand
+    stage, step, total, loss = (log_stage or ("train" if model == "voxcpm2" else "")), 0, int(meta.get("steps") or 0), None
     if model == "voxcpm2" and (m := VOX_STEP_RE.findall(log)):
-        step, loss = int(m[-1][0]), float(m[-1][1])
+        step, loss, stage = int(m[-1][0]), float(m[-1][1]), "train"
     elif model == "omnivoice" and (hit := parse_omni_progress(log)) is not None:
-        step, total, loss = hit
+        step, total, loss = hit; stage = "train"
     elif model not in ("voxcpm2", "omnivoice"):
         per = int(meta.get("steps_per_epoch") or 1); total = max(1, total * per)
         if (m := QWEN_STEP_RE.findall(log)):
-            e, s, l = m[-1]; step, loss = min(total, int(e) * per + int(s)), float(l)
+            e, s, l = m[-1]; step, loss, stage = min(total, int(e) * per + int(s)), float(l), "train"
     alive, marker = bool(proc_alive(job)), job / "stop_requested"
     if not alive and marker.is_file():
         try:
@@ -250,29 +240,6 @@ def cmd_status(job, args):
         lines = [l for l in log.replace("\r", "\n").splitlines() if l.strip() and not l.endswith(" False") and "it/s" not in l]
         tail = "\n".join(lines[-12:])[-1500:] or (f"训练进程退出码 {code}" if code and code != "0" else "")
     emit({"ok": True, "state": state, "stage": STAGE_TEXT.get(stage, ""), "step": step, "total": total, "loss": loss, "elapsed": round(time.time() - meta["started"]) if meta.get("started") else 0, "error_tail": tail})
-
-def place(src, dst):
-    """大文件优先硬链接（同一磁盘不占额外空间），失败再复制；经同目录临时文件切换避免中途失败毁损旧权重。"""
-    src_p, dst_p = Path(src), Path(dst)
-    if dst_p.is_symlink():
-        raise RuntimeError(f"拒绝写入符号链接文件: {dst_p}")
-    with contextlib.suppress(OSError, RuntimeError):
-        if dst_p.exists() and src_p.resolve() == dst_p.resolve():
-            return
-    tmp = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
-    tmp.unlink(missing_ok=True)
-    try:
-        try:
-            os.link(src_p, tmp)
-        except OSError:
-            shutil.copy2(src_p, tmp)
-        if os.name == "posix":
-            os.chmod(tmp, 0o600)
-        elif dst_p.exists():
-            dst_p.unlink(missing_ok=True)
-        os.rename(tmp, dst_p)
-    except BaseException:
-        tmp.unlink(missing_ok=True); raise
 
 def ensure_lora_base():
     """确保音色缓存根目录存在且逐级非符号链接、属主合法与 0700 权限（兼容单测覆写 LORA_CACHE）。"""
@@ -391,14 +358,22 @@ def cmd_export(job, args):
             try:
                 name = drive_folder_name(drive)
                 dst = root / "星穹训练" / name
-                if (root / "星穹训练").is_symlink() or dst.is_symlink():
+                if root.is_symlink() or (root / "星穹训练").is_symlink() or dst.is_symlink():
                     raise ValueError("云盘目录不能是符号链接")
                 dst.mkdir(parents=True, exist_ok=True)
                 for f in files:
+                    if (dst / f).is_symlink():
+                        raise ValueError(f"云盘目标文件不能是符号链接：{f}")
                     shutil.copy2(out / f, dst / f)
-                (dst / "说明.txt").write_text(f"训练模型：{model}\n说话人名（仅 Qwen3-TTS）：{QWEN_SPEAKER}\n", encoding="utf-8")
+                readme_dst = dst / "说明.txt"
+                if readme_dst.is_symlink():
+                    raise ValueError("云盘说明文件不能是符号链接")
+                readme_dst.write_text(f"训练模型：{model}\n说话人名（仅 Qwen3-TTS）：{QWEN_SPEAKER}\n", encoding="utf-8")
                 if args.get("drive_dataset"):
-                    shutil.copytree(job / "clips", dst / "clips", dirs_exist_ok=True); shutil.copy2(job / "train_manifest.jsonl", dst / "train_manifest.jsonl")
+                    clips_dst, man_dst = dst / "clips", dst / "train_manifest.jsonl"
+                    if clips_dst.is_symlink() or man_dst.is_symlink():
+                        raise ValueError("云盘数据集目标不能是符号链接")
+                    shutil.copytree(job / "clips", clips_dst, dirs_exist_ok=True); shutil.copy2(job / "train_manifest.jsonl", man_dst)
                 result["drive_path"] = "我的云端硬盘/星穹训练/" + name
             except Exception as e:
                 result["drive_error"] = str(e)[:200]
@@ -424,7 +399,7 @@ def legacy_prep_idle(job, proc=Path("/proc")):
         return False
     if job.exists():
         for marker in job.iterdir():
-            if re.fullmatch(r"\.prep-[A-Za-z0-9-]+\.json", marker.name):
+            if re.fullmatch(r"\.(?:prep|export)-[A-Za-z0-9-]+\.json", marker.name):
                 try:
                     if marker.is_symlink() or stop_members(json.loads(marker.read_text())):
                         return False
@@ -436,7 +411,7 @@ def legacy_prep_idle(job, proc=Path("/proc")):
                 argv = (entry / "cmdline").read_bytes().split(b"\0")
             except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
                 continue
-            if os.fsencode(job) in argv and (b"prep" in argv or b"stage" in argv):
+            if os.fsencode(job) in argv and (b"prep" in argv or b"export" in argv or b"stage" in argv):
                 return False
     return True
 

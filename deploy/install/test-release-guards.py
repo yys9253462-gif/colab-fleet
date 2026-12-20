@@ -4,8 +4,11 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -48,8 +51,13 @@ def make_go_buildinfo(*, go_version="go1.26.5", main_path=vr.EXPECTED_MODULE + "
         lines.append(f"build\t-trimpath={trimpath}")
     if tags is not None:
         lines.append(f"build\t-tags={tags}")
+    # 贴合真实 Go 编译器行为（SE-OPS-07）：启用 -trimpath=true 时默认不伪造反现实的 build -ldflags=... 行；
+    # 仅在显式传入 ldflags 或未开启 -trimpath 时写入 -ldflags。
     if ldflags is None:
-        ldflags = f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v{version} -X {vr.EXPECTED_MODULE}/internal/core.BuildTime=2026-12-15T00:00:00Z"'
+        if trimpath != "true":
+            ldflags = f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v{version} -X {vr.EXPECTED_MODULE}/internal/core.BuildTime=2026-12-15T00:00:00Z"'
+        else:
+            ldflags = ""
     if ldflags != "":
         lines.append(f"build\t-ldflags={ldflags}")
     for item in extra_build:
@@ -260,9 +268,9 @@ class VerifyReleaseHardening(unittest.TestCase):
                     vr.verify(folder, "v2.2.29")
 
     def test_ldflags_prefix_collision_missing_and_wrong_pkg_rejected(self):
+        # 当 buildinfo 实际存在 -ldflags 时，仍必须严格拒绝前缀碰撞、缺版本标记、错包符号与无 v 前缀。
         cases = [
             ("prefix-collision", "2.2.4", f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v2.2.45"'),
-            ("missing-ldflags", "2.2.29", ""),
             ("missing-version-flag", "2.2.29", '"-s -w"'),
             ("wrong-pkg-symbol", "2.2.29", '"-s -w -X wrong/pkg.Version=v2.2.29"'),
             ("no-v-prefix-on-current", "2.2.29", f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=2.2.29"'),
@@ -332,6 +340,47 @@ class VerifyReleaseHardening(unittest.TestCase):
                 build_synthetic_release(folder_arch, "2.2.29", binary_overrides={vr.AMD64: bad_arch})
                 with self.assertRaisesRegex(ValueError, "GOOS|GOARCH|目标平台|架构"):
                     vr.verify(folder_arch, "v2.2.29")
+
+    def test_s65_real_trimpath_build_omits_ldflags_and_passes(self):
+        # SE-OPS-07：Go 官方编译器（cmd/go/internal/load/pkg.go）开启 -trimpath 时必然剥离 -ldflags，
+        # verify-release.py 不得因缺少 -ldflags 而拒绝真实正式构建产物。
+        folder = self.root / "s65-real-trimpath"
+        real_like = make_binary(
+            vr.AMD64, "2.2.65",
+            buildinfo=make_go_buildinfo(version="2.2.65", trimpath="true", ldflags=""),
+        )
+        build_synthetic_release(folder, "2.2.65", binary_overrides={vr.AMD64: real_like})
+        vr.verify(folder, "v2.2.65")
+
+        # 若当前环境安装了 Go 工具链，使用 5 行最小程序真实执行 go build -trimpath -ldflags 验证零误报。
+        go_bin = shutil.which("go") or ("/usr/local/go/bin/go" if Path("/usr/local/go/bin/go").is_file() else None)
+        if go_bin:
+            src_dir = self.root / "s65-real-go"
+            (src_dir / "internal/core").mkdir(parents=True)
+            (src_dir / "cmd/colab-nexus").mkdir(parents=True)
+            (src_dir / "go.mod").write_text(f"module {vr.EXPECTED_MODULE}\n\ngo 1.24\n", encoding="utf-8")
+            (src_dir / "internal/core/version.go").write_text('package core\nvar Version = "dev"\n', encoding="utf-8")
+            (src_dir / "cmd/colab-nexus/main.go").write_text(
+                f'package main\nimport ("fmt"; "{vr.EXPECTED_MODULE}/internal/core")\nfunc main() {{ fmt.Println(core.Version) }}\n',
+                encoding="utf-8",
+            )
+            out_bin = src_dir / vr.AMD64
+            env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH="amd64")
+            subprocess.run(
+                [
+                    go_bin, "build", "-trimpath", "-tags", "with_quic,with_utls",
+                    "-ldflags", f"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v2.2.65",
+                    "-o", str(out_bin), "./cmd/colab-nexus",
+                ],
+                cwd=src_dir, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            raw_elf = out_bin.read_bytes()
+            parsed = vr.parse_go_buildinfo(raw_elf)
+            self.assertIsNotNone(parsed)
+            self.assertEqual(parsed["build"].get("-trimpath"), "true")
+            self.assertNotIn("-ldflags", parsed["build"])
+            vr.check_go_buildinfo(vr.AMD64, raw_elf, "2.2.65")
+            self.assertTrue(vr.has_embedded_version(raw_elf, "2.2.65"))
 
 
 class ComposeAndCaddyGuards(unittest.TestCase):

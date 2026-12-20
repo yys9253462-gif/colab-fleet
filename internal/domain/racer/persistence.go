@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -109,7 +110,7 @@ func (s *Service) persistWinnerNode(
 				winnerFinishedAt = nil
 			}
 			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?,review_json=COALESCE(NULLIF(?,''),review_json)
-				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, winnerFinishedAt, w.afterCommit, taskID, s.eventSource)
+				WHERE id=? AND owner_id=? AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, winnerFinishedAt, w.afterCommit, taskID, s.eventSource)
 			if err != nil {
 				return err
 			}
@@ -317,7 +318,7 @@ func (s *Service) persistSucceededLogs(ctx context.Context, taskID string, logs 
 	})
 	query := `UPDATE racer_tasks SET logs_json=?, logs_tail_json=?
 		WHERE id=? AND status='succeeded' AND finished_at IS NULL
-		  AND (owner_id=? OR (owner_id='' AND suspend_requested=0))`
+		  AND owner_id=?`
 	if !hasTimeoutMarker {
 		query += ` AND logs_json NOT LIKE '%服务停机排水超时%'`
 	}
@@ -387,7 +388,7 @@ func (s *Service) persistTaskState(
 				     downgrade_rejections = CASE WHEN ?=1 AND status='succeeded' AND downgrade_rejections > ? THEN downgrade_rejections ELSE ? END,
 				     cooldown_skips = CASE WHEN ?=1 AND status='succeeded' AND cooldown_skips > ? THEN cooldown_skips ELSE ? END,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
-				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
+				 WHERE id = ? AND owner_id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
                     AND NOT (status='cancelled' AND `+PendingWinnerSQL+`)
                     AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`+timeoutGuard,
 				status, keepWinner, winAcc, keepWinner, winNode, keepWinner, winGPU, keepWinner, winVRAM,
@@ -533,8 +534,8 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		v := finAt.String
 		t.FinishedAt = &v
 	}
-	if len(t.Logs) > 0 {
-		t.applyConcurrency(t.Logs[len(t.Logs)-1])
+	for _, ev := range t.Logs {
+		t.applyConcurrency(ev)
 	}
 	return t, nil
 }
@@ -563,6 +564,48 @@ func (s *Service) loadEligibleAccounts(
 	attempt int,
 ) ([]candidateAccount, accountAvailability, error) {
 	return s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), mode, StartRacerRequest{AccountIDs: filterIDs, ZeroCUT4: zeroCUT4}, cooldownSkips, emit, attempt, nil)
+}
+
+// isAccountEligibleForStaggerWave 在 3 分钟错峰窗口内发波前对单账号做轻量化按主键资格复核，
+// 防止窗口运行期被管理员停用/冻结/改角色、余额归零或同步新纳管持卡的账号继续被派发新申请。
+func (s *Service) isAccountEligibleForStaggerWave(ctx context.Context, mode, accID string, zeroCUT4, explicitAccounts bool) bool {
+	if s == nil || s.store == nil || accID == "" {
+		return true
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var (
+		role, status              string
+		cuBalance                 float64
+		balanceReported, cli, pub bool
+		occupiedGPUs              int
+	)
+	err := s.store.Reader().QueryRowContext(
+		qCtx,
+		`SELECT role, status, cu_balance, `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
+		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode=?),
+		        `+accounts.OccupiedGPUCountSQL+`
+		 FROM accounts WHERE id=?`,
+		mode, mode, accID,
+	).Scan(&role, &status, &cuBalance, &balanceReported, &cli, &pub, &occupiedGPUs)
+	if err != nil {
+		// 仅当账号记录已不存在时踢出；瞬时读库超时维持本波放行由原有容错接管。
+		return !errors.Is(err, sql.ErrNoRows)
+	}
+	if status != "active" || role == "storage" {
+		return false
+	}
+	if occupiedGPUs > 0 && (!explicitAccounts || !cli || pub) {
+		return false
+	}
+	if zeroCUT4 {
+		if !balanceReported || cuBalance != 0 || pub || (mode == string(core.ModeLive) && !cli) {
+			return false
+		}
+	} else if balanceReported && cuBalance <= 0 {
+		return false
+	}
+	return true
 }
 
 func (s *Service) loadEligibleAccountsWithReader(
@@ -682,7 +725,15 @@ func (s *Service) loadEligibleAccountsWithReader(
 			skipped.permissionSkips[a.id] = fmt.Sprintf("账号「%s」没有 %s 申请权限，已跳过这些档位", a.alias, strings.Join(dropped, "、"))
 			if len(a.gpuPriority) == 0 {
 				skipped.skip(a.alias, "没有 "+strings.Join(dropped, "、")+" 申请权限")
-				if occupiedGPUs == 0 && a.cooldownUntil <= nowISO {
+				cooling := false
+				if a.cooldownUntil != "" {
+					if until, ok := core.ParseUTCTimestamp(a.cooldownUntil); ok {
+						cooling = until.After(now)
+					} else {
+						cooling = a.cooldownUntil > nowISO
+					}
+				}
+				if occupiedGPUs == 0 && !cooling {
 					skipped.deniedIDs = append(skipped.deniedIDs, a.id)
 				}
 				continue
@@ -769,21 +820,36 @@ func (s *Service) markAccountCooldown(ctx context.Context, accountID string, coo
 		cooldownSec = 30
 	}
 	now := s.nowUTC()
-	targetUntil := now.Add(time.Duration(cooldownSec) * time.Second)
+	targetUntil := now.Add(time.Duration(cooldownSec) * time.Second).Truncate(time.Second)
 	untilISO := targetUntil.Format("2006-01-02T15:04:05Z")
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 	if err := db.RunWithRetry(ctx, 3, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		lockClause := ""
+		if s.store.Dialect == db.DialectPostgres {
+			lockClause = " FOR UPDATE"
+		}
 		var curRaw string
-		if qErr := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(cooldown_until,'') FROM accounts WHERE id = ?`, accountID).Scan(&curRaw); qErr == nil {
-			if curTS, ok := core.ParseUTCTimestamp(curRaw); ok && curTS.After(targetUntil) {
-				// 已有更长冷却期时绝不覆写缩短。
+		if qErr := tx.QueryRowContext(ctx, `SELECT COALESCE(cooldown_until,'') FROM accounts WHERE id = ?`+lockClause, accountID).Scan(&curRaw); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
 				return nil
 			}
+			return qErr
 		}
-		_, err := s.store.SQL.ExecContext(ctx,
-			`UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ? AND (COALESCE(cooldown_until,'') = '' OR cooldown_until < ?)`,
-			untilISO, nowISO, accountID, untilISO)
-		return err
+		if curTS, ok := core.ParseUTCTimestamp(curRaw); ok && !targetUntil.After(curTS) {
+			// 已有不短于目标时刻的冷却期时绝不覆写缩短，规避带小数秒文本字典序误判。
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ?`,
+			untilISO, nowISO, accountID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}); err != nil {
 		log.Printf("[星穹二代] 写入账号 %s 冷却截止时间失败：%s", accountID, SanitizeErrorText(err.Error(), 160))
 	}

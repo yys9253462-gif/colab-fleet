@@ -851,12 +851,17 @@ func racerReviewReferencesAccount(reviewRaw, accountID string) bool {
 			AccountID string `json:"AccountID"`
 		} `json:"Owned"`
 		Accounts map[string]*struct {
-			ManualEndpoint string                     `json:"ManualEndpoint"`
-			Claims         []json.RawMessage          `json:"Claims"`
-			Isolated       bool                       `json:"Isolated"`
-			Measuring      map[string]bool            `json:"Measuring"`
-			A100Wait       map[string]json.RawMessage `json:"A100Wait"`
-			Deferred       []string                   `json:"Deferred"`
+			ManualEndpoint   string                     `json:"ManualEndpoint"`
+			Claims           []json.RawMessage          `json:"Claims"`
+			Isolated         bool                       `json:"Isolated"`
+			Measuring        map[string]bool            `json:"Measuring"`
+			A100Wait         map[string]json.RawMessage `json:"A100Wait"`
+			Deferred         []string                   `json:"Deferred"`
+			PostCreateReview bool                       `json:"PostCreateReview"`
+			ReleasedAt       string                     `json:"ReleasedAt"`
+			Inventory        *struct {
+				Kind string `json:"Kind"`
+			} `json:"Inventory"`
 		} `json:"Accounts"`
 	}
 	if err := json.Unmarshal([]byte(clean), &cp); err != nil {
@@ -872,7 +877,10 @@ func racerReviewReferencesAccount(reviewRaw, accountID string) bool {
 			rec.Isolated ||
 			len(rec.Measuring) > 0 ||
 			len(rec.A100Wait) > 0 ||
-			len(rec.Deferred) > 0 {
+			len(rec.Deferred) > 0 ||
+			rec.PostCreateReview ||
+			strings.TrimSpace(rec.ReleasedAt) != "" ||
+			(rec.Inventory != nil && strings.TrimSpace(rec.Inventory.Kind) != "") {
 			return true
 		}
 	}

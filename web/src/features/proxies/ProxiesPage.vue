@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { maskAccountAlias } from "@/shared/utils/format";
 // 代理节点池页：单聚焦空态引导、订阅源管理、大号国旗国家墙（按地区批量启停）、并发批量测活与节点治理
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
@@ -14,6 +14,7 @@ import {
   Link2,
   Plus,
   RefreshCw,
+  Square,
   Trash2,
   Wifi,
   Zap
@@ -153,16 +154,23 @@ const deleteSubMutation = useMutation({
     )
 });
 
+let testAbortCtrl: AbortController | null = null;
+let isUnmounted = false;
+
 const testMutation = useMutation({
   mutationFn: (opts: { scope: string; payload: TestNodesInput }) => {
     testingScope.value = opts.scope;
+    const ctrl = new AbortController();
+    testAbortCtrl = ctrl;
     return apiFetch<TestNodesResult>("/api/proxies/nodes/test", {
       method: "POST",
       timeoutMs: 15 * 60_000,
+      signal: ctrl.signal,
       body: opts.payload
     });
   },
   onSuccess: (res) => {
+    if (isUnmounted) return;
     ui.notify(
       res.healthy > 0 ? "success" : res.tested > 0 ? "error" : "info",
       maskProxyText(res.message) || `并发测活完成：通过 ${res.healthy}/${res.tested}`,
@@ -171,6 +179,10 @@ const testMutation = useMutation({
     return refreshOverview();
   },
   onError: (err) => {
+    if (isUnmounted) return;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      return refreshOverview();
+    }
     ui.notify(
       "error",
       "批量测活失败",
@@ -179,6 +191,7 @@ const testMutation = useMutation({
     return refreshOverview();
   },
   onSettled: () => {
+    testAbortCtrl = null;
     testingScope.value = null;
   }
 });
@@ -237,6 +250,18 @@ const toggleNodeMutation = useMutation({
   }
 });
 
+function syncSub(id: string): void {
+  if (syncingSubIds.value.has(id)) return;
+  syncingSubIds.value.add(id);
+  syncSubMutation.mutate(id);
+}
+
+function toggleRegion(payload: { regionCode: string; enabled: boolean }): void {
+  if (togglingRegionCodes.value.has(payload.regionCode)) return;
+  togglingRegionCodes.value.add(payload.regionCode);
+  toggleRegionMutation.mutate(payload);
+}
+
 function toggleNode(node: ProxyNodeOut): void {
   if (togglingNodeIds.value.has(node.id)) return;
   togglingNodeIds.value.add(node.id);
@@ -262,15 +287,33 @@ const deleteNodeMutation = useMutation({
     )
 });
 
-// 确认框内只保留选择范围，当前测活状态由服务端在写事务中复核。
+const FAILED_BATCH_MAX_ITEMS = 2000;
+
+// 确认框内只保留选择范围，当前测活状态由服务端在写事务中复核；超过后端单批 2000 上限时自动分批顺序提交。
 function useFailedBatch(action: "disable" | "delete") {
   const verb = action === "delete" ? "清理" : "停用";
   return useMutation({
-    mutationFn: (nodes: ProxyNodeOut[]) =>
-      apiFetch<components["schemas"]["FailedNodeBatchResult"]>("/api/proxies/nodes/failed", {
-        method: "POST",
-        body: { action, node_ids: nodes.map(node => node.id) }
-      }),
+    mutationFn: async (nodes: ProxyNodeOut[]) => {
+      const ids = nodes.map(node => node.id);
+      let updated_count = 0;
+      let skipped_count = 0;
+      let lastRes: components["schemas"]["FailedNodeBatchResult"] | null = null;
+      for (let i = 0; i < ids.length; i += FAILED_BATCH_MAX_ITEMS) {
+        const chunk = ids.slice(i, i + FAILED_BATCH_MAX_ITEMS);
+        const res = await apiFetch<components["schemas"]["FailedNodeBatchResult"]>("/api/proxies/nodes/failed", {
+          method: "POST",
+          body: { action, node_ids: chunk }
+        });
+        lastRes = res;
+        updated_count += res.updated_count ?? 0;
+        skipped_count += res.skipped_count ?? 0;
+      }
+      return {
+        ...(lastRes ?? { ok: true, action, message: "" }),
+        updated_count,
+        skipped_count
+      };
+    },
     onSuccess: ({ updated_count, skipped_count }) => {
       if (action === "delete") pendingBatchDeleteNodes.value = [];
       ui.notify(
@@ -348,6 +391,25 @@ function runTestNode(node: ProxyNodeOut): void {
   testingScope.value = scope;
   testMutation.mutate({ scope, payload: { node_ids: [node.id], timeout_seconds: 6 } });
 }
+
+function cancelTest(): void {
+  if (!testAbortCtrl) return;
+  const ctrl = testAbortCtrl;
+  testAbortCtrl = null;
+  testingScope.value = null;
+  ctrl.abort();
+  if (!isUnmounted) {
+    ui.notify("info", "已取消批量测活");
+  }
+}
+
+onBeforeUnmount(() => {
+  isUnmounted = true;
+  if (testAbortCtrl) {
+    testAbortCtrl.abort();
+    testAbortCtrl = null;
+  }
+});
 </script>
 
 <template>
@@ -404,6 +466,15 @@ function runTestNode(node: ProxyNodeOut): void {
         >
           <Wifi class="h-3.5 w-3.5" :class="testingScope === 'all' ? 'animate-pulse' : ''" />
           {{ testingScope === "all" ? "批量测活中..." : "一键并发测活" }}
+        </button>
+        <button
+          v-if="testingScope !== null"
+          type="button"
+          class="nexus-btn-secondary min-h-11 border-rose-500/40 text-rose-600 hover:bg-rose-500/10 dark:text-rose-300 sm:min-h-9"
+          @click="cancelTest"
+        >
+          <Square class="h-3.5 w-3.5" />
+          取消测活
         </button>
         <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="router.push('/racer')">
           <Zap class="h-3.5 w-3.5 text-nexus-accent" />
@@ -488,7 +559,7 @@ function runTestNode(node: ProxyNodeOut): void {
                 {{ activeSubFilterId === sub.id ? "已筛本源" : "看节点" }}
               </button>
               <button v-if="sub.source_type === 'url'" type="button" :disabled="syncingSubIds.has(sub.id)"
-                :aria-busy="syncingSubIds.has(sub.id)" @click="syncSubMutation.mutate(sub.id)">
+                :aria-busy="syncingSubIds.has(sub.id)" @click="syncSub(sub.id)">
                 <RefreshCw aria-hidden="true" :class="{ 'motion-safe:animate-spin': syncingSubIds.has(sub.id) }" />
                 同步
               </button>
@@ -515,7 +586,7 @@ function runTestNode(node: ProxyNodeOut): void {
         :initial-region="initialProxyRegion"
         @update:selected-subscription-id="(val) => (activeSubFilterId = val)"
         @test-region="runTestRegion"
-        @toggle-region="(p) => toggleRegionMutation.mutate(p)"
+        @toggle-region="toggleRegion"
         @test-node="runTestNode"
         @toggle-node="toggleNode"
         @request-delete="(n) => (pendingDeleteNode = n)"

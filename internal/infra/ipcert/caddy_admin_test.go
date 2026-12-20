@@ -303,7 +303,7 @@ func TestCaddyAdminOnly443ServerIssueAndCleanRollback(t *testing.T) {
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	if len(fc.servers) != 1 || fc.servers["srv0"] == nil || fc.servers[caddyTempServerID] != nil {
+	if len(fc.servers) != 1 || fc.servers["srv0"] == nil {
 		t.Fatalf("签发结束后临时服务未无痕撤回：%v", fc.servers)
 	}
 }
@@ -370,8 +370,10 @@ func TestCaddyAdminCleansUpOnCAFailure(t *testing.T) {
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	if _, exists := fc.servers[caddyTempServerID]; exists {
-		t.Fatal("CA 拒绝后仍残留临时 Caddy 验证服务")
+	for name := range fc.servers {
+		if isCaddyTempServerID(name) {
+			t.Fatalf("CA 拒绝后仍残留临时 Caddy 验证服务：%s", name)
+		}
 	}
 }
 
@@ -398,14 +400,11 @@ func TestMatchCaddyListenPort(t *testing.T) {
 }
 
 func TestCaddyAdminEmptyRoutesServerRemovesEmptyRoutesKey(t *testing.T) {
-	// 模拟 :80 {} 适配后的无 routes 字段服务，撤回后不得遗留 "routes": [] 导致与磁盘漂移。
+	// B09-06：空路由服务撤回时仅按随机 @id 删除本次临时验证路由，绝不发出无保护的 DELETE .../routes
+	// 以消除删空竞态（保留空数组 []，且不含任何本工具临时路由）。
 	fc := newFakeCaddy(t, map[string]*fakeCaddyServer{
 		"srv0": {Listen: []string{":80"}},
 	})
-	beforeRaw, err := json.Marshal(fc.servers)
-	if err != nil {
-		t.Fatal(err)
-	}
 	target := caddyTarget{
 		label:     "宿主机 Caddy",
 		httpPort:  "80",
@@ -418,17 +417,17 @@ func TestCaddyAdminEmptyRoutesServerRemovesEmptyRoutesKey(t *testing.T) {
 	cleanup()
 
 	fc.mu.Lock()
-	afterRaw, err := json.Marshal(fc.servers)
+	routes := append([]fakeCaddyRoute(nil), fc.servers["srv0"].Routes...)
 	calls := append([]string(nil), fc.deleteCalls...)
 	fc.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
+	if len(routes) != 0 {
+		t.Fatalf("空路由服务撤回后仍残留路由：%+v", routes)
 	}
-	if string(afterRaw) != string(beforeRaw) {
-		t.Fatalf("空路由服务撤回后遗留配置漂移：\nbefore=%s\nafter=%s", beforeRaw, afterRaw)
+	if strings.Contains(strings.Join(calls, ","), "/config/apps/http/servers/srv0/routes") {
+		t.Fatalf("B09-06 禁止发无保护的 DELETE .../routes 以防删空竞态，实际删除请求：%v", calls)
 	}
-	if !strings.Contains(strings.Join(calls, ","), "/config/apps/http/servers/srv0/routes") {
-		t.Fatalf("期望撤回时删除空 routes 字段，实际删除请求：%v", calls)
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "/id/"+caddyTempRouteID+"_") {
+		t.Fatalf("期望仅删除带随机后缀的本次临时路由，实际删除请求：%v", calls)
 	}
 }
 
@@ -488,7 +487,13 @@ func TestCaddyAdminCleanupRetriesAndWarnsOnPersistentFailure(t *testing.T) {
 	fcRetry.mu.Unlock()
 	cleanupRetry()
 	fcRetry.mu.Lock()
-	_, stillThere := fcRetry.servers[caddyTempServerID]
+	stillThere := false
+	for name := range fcRetry.servers {
+		if isCaddyTempServerID(name) {
+			stillThere = true
+			break
+		}
+	}
 	retryCalls := len(fcRetry.deleteCalls)
 	fcRetry.mu.Unlock()
 	if stillThere || retryCalls != 2 {

@@ -84,6 +84,9 @@ func matchesArgument(schema map[string]any, value any) bool {
 		if maxLen, ok := schema["maxLength"].(int); ok && maxLen > 0 && (utf8.RuneCountInString(text) > maxLen || len(text) > maxLen*4) {
 			return false
 		}
+		if maxBytes, ok := schema["maxBytes"].(int); ok && maxBytes > 0 && len(text) > maxBytes {
+			return false
+		}
 		values, _ := schema["enum"].([]string)
 		return len(values) == 0 || slices.Contains(values, text)
 	case "integer", "number":

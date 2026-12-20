@@ -98,17 +98,22 @@ const UpgradedOrReboundKeyConditionSQL = "(" + UpgradedKeyConditionSQL +
 
 // DisableEndedKeysInTx 只接收本次已下线或失败的部署编号。密钥可能被其他节点或模式下的活跃部署继承，
 // 也可能已被管理员放宽为全模型、多模型白名单、改绑他模型或追加 MCP 权限而脱离单模型专属回收范围。
+// 单条原子 UPDATE 同步解决 P1-041（S64-A16-01）三重缺陷并严控批量回写 SQL 次数：
+// 1. 要求存在至少一条非空 model_name 的已结束部署命中白名单，空 model_name 不得绕过改绑保护误停改绑他模型的活跃密钥；
+// 2. 剥离空白符时同步覆盖空格、制表符、换行与回车（兼容多行格式化白名单）；
+// 3. 兼容 json.Marshal 生成的 \u0026/\u003c/\u003e 与反斜杠/双引号转义，避免含 & 等特殊字符的单模型密钥漏停。
 func DisableEndedKeysInTx(ctx context.Context, tx *sql.Tx, ids ...string) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	const normAllowedSQL = "REPLACE(REPLACE(REPLACE(LOWER(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(COALESCE(gateway_keys.allowed_models_json,'')),' ',''),'\t',''),'\n',''),'\r','')),'\\u0026','&'),'\\u003c','<'),'\\u003e','>')"
+	const normDepModelSQL = `LOWER('["' || REPLACE(REPLACE(REPLACE(TRIM(d.model_name),' ',''),'\','\\'),'"','\"') || '"]')`
 	for batch := range slices.Chunk(ids, 128) {
-		args := make([]any, 0, len(batch)*2)
-		for _, id := range batch {
-			args = append(args, id)
-		}
-		for _, id := range batch {
-			args = append(args, id)
+		args := make([]any, 0, len(batch)*3)
+		for range 3 {
+			for _, id := range batch {
+				args = append(args, id)
+			}
 		}
 		inList := placeholders(len(batch))
 		_, err := tx.ExecContext(ctx, `
@@ -120,11 +125,16 @@ AND id IN (
 ) AND NOT EXISTS (
 	SELECT 1 FROM recipe_deployments d
 	WHERE d.api_key_id=gateway_keys.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+) AND EXISTS (
+	SELECT 1 FROM recipe_deployments d
+	WHERE d.id IN (`+inList+`) AND d.api_key_id=gateway_keys.id
+	  AND d.status IN ('stopped','failed') AND TRIM(COALESCE(d.model_name,''))<>''
+	  AND `+normAllowedSQL+` = `+normDepModelSQL+`
 ) AND NOT EXISTS (
 	SELECT 1 FROM recipe_deployments d
 	WHERE d.id IN (`+inList+`) AND d.api_key_id=gateway_keys.id
 	  AND d.status IN ('stopped','failed') AND TRIM(COALESCE(d.model_name,''))<>''
-	  AND LOWER(REPLACE(TRIM(COALESCE(gateway_keys.allowed_models_json,'')),' ','')) <> LOWER('["' || REPLACE(TRIM(d.model_name),' ','') || '"]')
+	  AND `+normAllowedSQL+` <> `+normDepModelSQL+`
 )`, args...)
 		if err != nil {
 			return fmt.Errorf("停用部署专属网关密钥失败: %w", err)

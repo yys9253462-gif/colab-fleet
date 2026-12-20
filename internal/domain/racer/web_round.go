@@ -115,21 +115,46 @@ func (w *WebRound) Recheck(account string) {
 
 // 所有同轮出口已返回。未闭合的线索仍需在冷却后复核，已有胜者时由收尾流程检查。
 func (w *WebRound) finish(c *continuousRun) {
-	if w == nil || len(w.recheck) == 0 {
+	w.finishWithWinner(c, nil)
+}
+
+// finishWithWinner 在整轮收尾时按未闭合线索隔离账号，显式排除本轮已选定胜卡自身端点线索，
+// 防止同号并发一路胜出、一路代理断流核清时把胜卡账号误写为 Isolated=true 污损检查点。
+func (w *WebRound) finishWithWinner(c *continuousRun, winner *winnerEntry) {
+	if w == nil || len(w.recheck) == 0 || c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id := range w.recheck {
-		if rec := c.records[id]; rec != nil && len(rec.Claims) > 0 {
+		rec := c.records[id]
+		if rec == nil || len(rec.Claims) == 0 {
+			continue
+		}
+		hasNonWinnerOpen := false
+		for _, cl := range rec.Claims {
+			if cl.Resolved {
+				continue
+			}
+			if winner != nil && winner.res != nil && id == winner.account.id && cl.Endpoint != "" && cl.Endpoint == winner.res.ColabEndpoint {
+				continue
+			}
+			hasNonWinnerOpen = true
+			break
+		}
+		if hasNonWinnerOpen {
 			rec.Isolated = true
 		}
 	}
 }
 
 // finishAccount 在错峰流水线中单个账号本波全部出口返回后收尾该账号：
-// 若本波无不完整回执与待核对标记，清理其本波已知端点以便安全进入下一波并返回 true；
-// 若存在待核对标记，保留全部现场并立即按 finish 规则隔离该账号，返回 false。
+// 1）若本波无不完整回执与待核对标记，清理其本波已知端点以便安全进入下一波并返回 true；
+// 2）若本波曾置 incomplete/recheck（例如方案 B ErrCLIProxyIdle 代理断流三次核清并闭合线索），
+//
+//	但该账号已无任何未闭合线索、未被隔离且无未结清人工端点，安全清除本波标记并返回 true，避免冻结整段 3 分钟窗口；
+//
+// 3）若仍存在未闭合线索或已处于隔离态，保留现场并置 Isolated=true，返回 false。
 func (w *WebRound) finishAccount(account string, c *continuousRun) bool {
 	if w == nil || account == "" {
 		return true
@@ -147,12 +172,27 @@ func (w *WebRound) finishAccount(account string, c *continuousRun) bool {
 		return true
 	}
 	w.mu.Unlock()
-	if hasRecheck && c != nil {
+
+	if c != nil {
 		c.mu.Lock()
-		if rec := c.records[account]; rec != nil && len(rec.Claims) > 0 {
+		rec := c.records[account]
+		cleanAccount := rec == nil || (openClaimCount(rec.Claims) == 0 && !rec.Isolated && rec.ManualEndpoint == "")
+		if !cleanAccount && hasRecheck && rec != nil && openClaimCount(rec.Claims) > 0 {
 			rec.Isolated = true
 		}
 		c.mu.Unlock()
+		if cleanAccount {
+			w.mu.Lock()
+			delete(w.recheck, account)
+			delete(w.incomplete, account)
+			for key := range w.endpoints {
+				if key[0] == account {
+					delete(w.endpoints, key)
+				}
+			}
+			w.mu.Unlock()
+			return true
+		}
 	}
 	return false
 }

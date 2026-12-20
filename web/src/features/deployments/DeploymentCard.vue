@@ -233,6 +233,8 @@ const diagnosis = computed(() => {
   if (!props.active && (props.deployment.status || "").toLowerCase() === "stopped") return null;
   return diagnoseDeploymentLogs(logLines.value, props.liveStatus?.stage === "failed" ? "failed" : props.deployment.status, CONTEXT_PRESETS);
 });
+const failureTailLines = computed<string[]>(() => diagnosis.value?.remoteTailLines ?? []);
+const failureTailPlainText = computed(() => failureTailLines.value.join("\n"));
 
 const hostIsSsh = computed(() => isSshNode(props.hostNode));
 const hostSshEndpoint = computed(() => formatSshEndpoint(props.hostNode, ui.privacyMask));
@@ -502,6 +504,32 @@ onBeforeUnmount(() => {
           :title="diagnosis.matchedLine"
         >
           命中日志：{{ diagnosis.matchedLine }}
+        </div>
+        <div
+          v-if="failureTailLines.length > 0"
+          data-testid="card-failure-remote-tail"
+          class="overflow-hidden rounded-lg border border-rose-500/35 bg-slate-950 shadow-sm"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[10px] text-slate-300">
+            <span class="font-semibold text-rose-300">远端真实错误尾行（已脱敏，共 {{ failureTailLines.length }} 行）</span>
+            <CopyButton
+              :text="failureTailPlainText"
+              label="复制错误尾行"
+              toast-target="远端错误尾行"
+              variant="dark"
+              size="xs"
+            />
+          </div>
+          <div class="max-h-48 overflow-y-auto p-2 font-mono text-[10px] leading-relaxed">
+            <div
+              v-for="(line, idx) in failureTailLines"
+              :key="idx"
+              class="whitespace-pre-wrap break-all"
+              :class="logLineClass(line)"
+            >
+              {{ line }}
+            </div>
+          </div>
         </div>
       </div>
 

@@ -190,6 +190,15 @@ func runResetAdmin(args []string, in io.Reader, out io.Writer) error {
 			}
 		}
 	}
+	if *check && databaseURL == "" && db.SQLiteHasUnmergedWALWithoutSHM(path) {
+		cleanDB := filepath.Clean(path)
+		if err := guardCrossUserWriteOwnership(
+			"reset-admin-password --check",
+			cleanDB, cleanDB+"-wal", filepath.Dir(cleanDB),
+		); err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	store, err := db.OpenExisting(ctx, path, databaseURL, *check)

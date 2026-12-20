@@ -62,7 +62,8 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 	if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() || addr.IsPrivate() || ctx.Err() != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	parentCtx := ctx
+	ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 	defer cancel()
 	prefix := []string{"--config", "/proc/self", "--host", "unix:///run/docker.sock", "container"}
 	list, err := run(ctx, append(prefix, "ls", "--no-trunc", "--format", "{{.ID}} {{.Ports}}")...)
@@ -95,18 +96,21 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 		return nil
 	}
 	// 复查端口，避免扫描过程中容器重建或映射变化。禁止读取容器的环境、配置或日志。
-	// 若批量 inspect 因某个短命容器刚好退出导致整体报错或截断，且存在多个候选容器时自动降级逐容器容错，绝不丢弃其余健康容器。
+	// 若批量 inspect 因某个短命容器刚好退出导致整体报错或截断，且存在多个候选容器时自动降级逐容器容错，
+	// 并为降级分支分配独立 6 秒预算（继承外层取消），防止 3 秒总预算吃紧导致漏检其余健康容器。
 	args := append(prefix, "inspect", "--format", dockerInspectFormat)
 	infos, ok := decodeDockerInspectBatch(ctx, run, args, ids)
 	if !ok {
-		if len(ids) <= 1 || ctx.Err() != nil {
+		if len(ids) <= 1 || parentCtx.Err() != nil {
 			return nil
 		}
+		fallbackCtx, fallbackCancel := context.WithTimeout(parentCtx, 6*time.Second)
+		defer fallbackCancel()
 		for _, singleID := range ids {
-			if ctx.Err() != nil {
+			if fallbackCtx.Err() != nil {
 				return nil
 			}
-			single, singleOK := decodeDockerInspectBatch(ctx, run, args, []string{singleID})
+			single, singleOK := decodeDockerInspectBatch(fallbackCtx, run, args, []string{singleID})
 			if singleOK && len(single) == 1 {
 				infos = append(infos, single[0])
 			}

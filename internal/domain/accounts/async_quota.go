@@ -43,7 +43,7 @@ const (
 	asyncQuotaTOSCooldown         = 6 * time.Hour
 	asyncQuotaUnavailableCooldown = 1 * time.Hour
 	asyncQuotaTimeoutCooldown     = 5 * time.Minute
-	asyncQuotaBackgroundTimeout   = 35 * time.Second
+	asyncQuotaBackgroundTimeout   = 55 * time.Second
 	asyncQuotaDefaultSilentWait   = 1500 * time.Millisecond
 )
 
@@ -502,35 +502,9 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 		return out, err
 
 	case "clear":
-		if _, err := s.mutateAccountAsyncQuotaCache(ctx, accountID, func(c *entitlementCache) {
-			c.ManualQuotaProject = ""
-			c.AsyncQuotaProject = ""
-			c.AsyncQuotaSource = ""
-			c.AsyncAPIStatus = ""
-			c.AsyncAPIMessage = ""
-			c.AsyncCheckedAt = ""
-			c.AsyncAttemptedAt = ""
-			c.AsyncBackoffUntil = ""
-			c.PendingAutoQuotaProject = ""
-		}); err != nil {
-			return nil, err
-		}
-		if s.getAsyncQuotaBootstrapper() == nil {
-			out := &AsyncQuotaSetupOutputBody{
-				AccountID:       accountID,
-				AsyncAPIMessage: "已清除手动配额项目，已恢复自动模式",
-				ConsoleURL:      GoogleCloudConsoleURL,
-			}
-			if globalID := s.resolveGlobalAsyncQuotaProject(ctx, s.store.Reader()); globalID != "" {
-				out.AsyncQuotaProject = globalID
-				out.AsyncQuotaSource = AsyncQuotaSourceGlobal
-				out.AsyncAPIStatus = AsyncQuotaStatusReady
-				out.AsyncAPIMessage = "已清除手动配额项目，当前回退使用全局默认配额项目"
-			}
-			s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, nil)
-			return out, nil
-		}
-		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, "", true, true, false, false)
+		// 将清空写库与后续自动重建统一纳入同账号 asyncQuotaFlights 单飞互斥，
+		// 杜绝在途旧引导尚未落库时抢在清空之后反写覆盖，也避免清空与重启间隙被并发插队。
+		out, err := s.runAsyncQuotaClearExclusive(ctx, accountID, row.rightsJSON)
 		s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, err)
 		return out, err
 
@@ -566,7 +540,14 @@ func (s *Service) SetupAccountAsyncQuota(ctx context.Context, accountID string, 
 			s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, nil)
 			return out, nil
 		}
-		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, "", true, true, false, false)
+		cache := decodeEntitlements(row.rightsJSON)
+		preferred := ""
+		fromPendingAuto := false
+		if pendingID, pErr := ValidateAsyncQuotaProjectID(cache.PendingAutoQuotaProject); pErr == nil {
+			preferred = pendingID
+			fromPendingAuto = true
+		}
+		out, err := s.runAsyncQuotaBootstrap(ctx, accountID, preferred, true, true, false, fromPendingAuto)
 		s.auditAsyncQuotaSetup(ctx, actor, accountID, row.alias, action, out, err)
 		return out, err
 	}
@@ -632,11 +613,7 @@ func (s *Service) MarkAccountQuotaProjectStaleForProject(ctx context.Context, ac
 				return
 			}
 			effProj, effSrc, _ := resolveAsyncQuotaEffective(*c, globalProj)
-			if effProj != "" && effProj != cleanStale {
-				return
-			}
-			// 报错来自全局兜底项目时，不误伤账号自身条款阻塞状态或已有独立配置。
-			if effSrc == AsyncQuotaSourceGlobal {
+			if effProj == "" || effProj != cleanStale || effSrc == AsyncQuotaSourceGlobal {
 				return
 			}
 		}
@@ -847,6 +824,94 @@ func (s *Service) runAsyncQuotaBootstrap(
 	}
 }
 
+// runAsyncQuotaClearExclusive 在同账号 asyncQuotaFlights 单飞独占槽位内先排空任何在途旧引导，
+// 再执行清空写库与后续自动重建，彻底杜绝旧引导在清空后反写覆盖或并发插队竞态。
+func (s *Service) runAsyncQuotaClearExclusive(ctx context.Context, accountID, priorRightsJSON string) (*AsyncQuotaSetupOutputBody, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.asyncQuotaFlightMu.Lock()
+		if s.asyncQuotaFlights == nil {
+			s.asyncQuotaFlights = make(map[string]*asyncQuotaFlight)
+		}
+		if existing, ok := s.asyncQuotaFlights[accountID]; ok {
+			s.asyncQuotaFlightMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-existing.done:
+			}
+			continue
+		}
+		bootstrapper := s.getAsyncQuotaBootstrapper()
+		flight := &asyncQuotaFlight{
+			done:       make(chan struct{}),
+			clearMan:   true,
+			force:      true,
+			saveManual: false,
+		}
+		s.asyncQuotaFlights[accountID] = flight
+		s.asyncQuotaFlightMu.Unlock()
+
+		var out *AsyncQuotaSetupOutputBody
+		var runErr error
+		func() {
+			defer func() {
+				flight.out = out
+				flight.err = runErr
+				s.asyncQuotaFlightMu.Lock()
+				if s.asyncQuotaFlights[accountID] == flight {
+					delete(s.asyncQuotaFlights, accountID)
+				}
+				s.asyncQuotaFlightMu.Unlock()
+				close(flight.done)
+			}()
+			latestPending := decodeEntitlements(priorRightsJSON).PendingAutoQuotaProject
+			if _, err := s.mutateAccountAsyncQuotaCache(ctx, accountID, func(c *entitlementCache) {
+				if strings.TrimSpace(c.PendingAutoQuotaProject) != "" {
+					latestPending = c.PendingAutoQuotaProject
+				}
+				c.ManualQuotaProject = ""
+				c.AsyncQuotaProject = ""
+				c.AsyncQuotaSource = ""
+				c.AsyncAPIStatus = ""
+				c.AsyncAPIMessage = ""
+				c.AsyncCheckedAt = ""
+				c.AsyncAttemptedAt = ""
+				c.AsyncBackoffUntil = ""
+				c.PendingAutoQuotaProject = ""
+			}); err != nil {
+				runErr = err
+				return
+			}
+			if bootstrapper == nil {
+				res := &AsyncQuotaSetupOutputBody{
+					AccountID:       accountID,
+					AsyncAPIMessage: "已清除手动配额项目，已恢复自动模式",
+					ConsoleURL:      GoogleCloudConsoleURL,
+				}
+				if globalID := s.resolveGlobalAsyncQuotaProject(ctx, s.store.Reader()); globalID != "" {
+					res.AsyncQuotaProject = globalID
+					res.AsyncQuotaSource = AsyncQuotaSourceGlobal
+					res.AsyncAPIStatus = AsyncQuotaStatusReady
+					res.AsyncAPIMessage = "已清除手动配额项目，当前回退使用全局默认配额项目"
+				}
+				out = res
+				return
+			}
+			preferred := ""
+			fromPendingAuto := false
+			if pendingID, pErr := ValidateAsyncQuotaProjectID(latestPending); pErr == nil {
+				preferred = pendingID
+				fromPendingAuto = true
+			}
+			out, runErr = s.executeAsyncQuotaBootstrap(ctx, bootstrapper, accountID, preferred, true, true, false, fromPendingAuto)
+		}()
+		return cloneAsyncQuotaOutput(out), runErr
+	}
+}
+
 func (s *Service) executeAsyncQuotaBootstrap(
 	ctx context.Context,
 	bootstrapper AsyncQuotaBootstrapper,
@@ -894,7 +959,7 @@ func (s *Service) executeAsyncQuotaBootstrap(
 			if strings.TrimSpace(c.AsyncAPIStatus) == "" {
 				c.AsyncAttemptedAt = backoffStamp
 			}
-			if !saveManual && !clearManual && returnedPID != "" {
+			if !saveManual && returnedPID != "" {
 				c.PendingAutoQuotaProject = returnedPID
 			}
 		})
@@ -927,7 +992,6 @@ func (s *Service) executeAsyncQuotaBootstrap(
 		updated, dbErr = s.mutateAccountAsyncQuotaCache(writeCtx, accountID, func(c *entitlementCache) {
 			if clearManual {
 				c.ManualQuotaProject = ""
-				c.PendingAutoQuotaProject = ""
 			}
 			if saveManual && preferred != "" {
 				c.ManualQuotaProject = preferred
@@ -937,7 +1001,7 @@ func (s *Service) executeAsyncQuotaBootstrap(
 			} else {
 				c.AsyncQuotaProject = ""
 				c.AsyncQuotaSource = ""
-				if !clearManual && returnedPID != "" {
+				if returnedPID != "" {
 					c.PendingAutoQuotaProject = returnedPID
 				}
 			}
@@ -1018,12 +1082,12 @@ func (s *Service) executeAsyncQuotaBootstrap(
 		if saveManual && preferred != "" {
 			c.ManualQuotaProject = preferred
 		}
-		if status == AsyncQuotaStatusReady || saveManual || clearManual {
+		if status == AsyncQuotaStatusReady || saveManual {
 			c.PendingAutoQuotaProject = ""
 		} else if fromPendingAuto && status == AsyncQuotaStatusUnavailable {
 			// 上次留存的自动建项复检仍不可用时清空，允许下轮重新扫描发现可用项目。
 			c.PendingAutoQuotaProject = ""
-		} else if !saveManual && !clearManual && returnedPID != "" {
+		} else if !saveManual && returnedPID != "" {
 			// 自动建项成功但尚未启用/验证通过时留存项目编号，下轮优先复用而不再重复新建孤儿项目。
 			c.PendingAutoQuotaProject = returnedPID
 		}

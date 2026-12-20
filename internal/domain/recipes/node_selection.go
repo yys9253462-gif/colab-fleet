@@ -250,8 +250,8 @@ func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string
 			return fmt.Errorf("%w: NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", ErrBadRequest, runtimes.Qwen4NativeKVModel)
 		}
 	}
-	if isDrama3SM80Only(rec, params) && strings.Contains(strings.ToUpper(node.GPUType), "T4") {
-		return fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为 T4（Turing sm_75），硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请改用 A100-80GB 或 G4-Blackwell-96GB 显卡", ErrBadRequest)
+	if isDrama3SM80Only(rec, params) && isBelowSM80GPU(node.GPUType) {
+		return fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为 %s（算力 < 8.0），硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", ErrBadRequest, node.GPUType)
 	}
 	if forceOverride {
 		return nil

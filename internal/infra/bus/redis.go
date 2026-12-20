@@ -438,35 +438,35 @@ func (b *RedisBus) notifyReconnectHooks(topic string) {
 
 func (b *RedisBus) subscribeInternal(ctx context.Context, topic string, waitReady bool) (<-chan Event, func(), error) {
 	cleanTopic := strings.TrimSpace(topic)
-	ch := make(chan Event, channelBufSizeForTopic(cleanTopic))
+	closedCh := func() chan Event {
+		c := make(chan Event)
+		close(c)
+		return c
+	}
 	if cleanTopic == "" {
-		close(ch)
-		return ch, func() {}, errors.New("订阅事件的主题名称不能为空")
+		return closedCh(), func() {}, errors.New("订阅事件的主题名称不能为空")
 	}
 	if b == nil {
-		close(ch)
-		return ch, func() {}, fmt.Errorf("Redis 分布式总线未初始化或%w", ErrBusClosed)
+		return closedCh(), func() {}, fmt.Errorf("Redis 分布式总线未初始化或%w", ErrBusClosed)
 	}
 	if waitReady && ctx != nil && ctx.Err() != nil {
-		close(ch)
-		return ch, func() {}, ctx.Err()
+		return closedCh(), func() {}, ctx.Err()
 	}
 
 	b.lifecycleMu.RLock()
 	if b.closed || b.isClosed() {
 		b.lifecycleMu.RUnlock()
-		close(ch)
-		return ch, func() {}, fmt.Errorf("订阅失败：%w", ErrBusClosed)
+		return closedCh(), func() {}, fmt.Errorf("订阅失败：%w", ErrBusClosed)
 	}
 	if waitReady && b.client == nil {
 		b.lifecycleMu.RUnlock()
-		close(ch)
-		return ch, func() {}, errors.New("Redis 客户端未初始化，无法建立订阅")
+		return closedCh(), func() {}, errors.New("Redis 客户端未初始化，无法建立订阅")
 	}
 	closeCh := b.closeCh
 	b.wg.Add(1)
 	b.lifecycleMu.RUnlock()
 
+	pipe := newPriorityPipe(channelBufSizeForTopic(cleanTopic))
 	subCtx, subCancel, cleanupBusCtx := deriveBusContext(ctx, closeCh)
 	var cancelOnce sync.Once
 	cancel := func() {
@@ -482,36 +482,36 @@ func (b *RedisBus) subscribeInternal(ctx context.Context, topic string, waitRead
 		defer func() {
 			cancel()
 			cleanupBusCtx()
-			close(ch)
+			pipe.close()
 			b.wg.Done()
 		}()
-		b.runSubscribeLoop(subCtx, cleanTopic, ch, firstResult)
+		b.runSubscribeLoop(subCtx, cleanTopic, pipe, firstResult)
 	}()
 
 	if !waitReady {
-		return ch, cancel, nil
+		return pipe.channel(), cancel, nil
 	}
 
 	select {
 	case err := <-firstResult:
 		if err != nil {
 			cancel()
-			return ch, func() {}, err
+			return pipe.channel(), func() {}, err
 		}
-		return ch, cancel, nil
+		return pipe.channel(), cancel, nil
 	case <-subCtx.Done():
 		cancel()
 		if b.isClosed() {
-			return ch, func() {}, fmt.Errorf("订阅失败：%w", ErrBusClosed)
+			return pipe.channel(), func() {}, fmt.Errorf("订阅失败：%w", ErrBusClosed)
 		}
 		if ctx != nil && ctx.Err() != nil {
-			return ch, func() {}, ctx.Err()
+			return pipe.channel(), func() {}, ctx.Err()
 		}
-		return ch, func() {}, subCtx.Err()
+		return pipe.channel(), func() {}, subCtx.Err()
 	}
 }
 
-func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan Event, firstResult chan<- error) {
+func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, pipe *priorityPipe, firstResult chan<- error) {
 	reportFirst := func(err error) {
 		if firstResult == nil {
 			return
@@ -591,7 +591,7 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 		reportFirst(nil)
 
 		if hadConnected {
-			b.handleSubscriptionReconnected(topic, out)
+			b.handleSubscriptionReconnected(topic, pipe)
 		}
 		hadConnected = true
 
@@ -616,14 +616,14 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 					if msg == nil {
 						continue
 					}
-					b.deliverToSubscriber(out, Event{
+					b.deliverToSubscriber(pipe, Event{
 						Topic:     topic,
 						Payload:   []byte(msg.Payload),
 						Timestamp: time.Now().UTC(),
 					})
 				case *redis.Subscription:
 					if msg != nil && strings.EqualFold(msg.Kind, "subscribe") {
-						b.handleSubscriptionReconnected(topic, out)
+						b.handleSubscriptionReconnected(topic, pipe)
 					}
 				}
 			}
@@ -640,7 +640,7 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 	}
 }
 
-func (b *RedisBus) handleSubscriptionReconnected(topic string, out chan Event) {
+func (b *RedisBus) handleSubscriptionReconnected(topic string, pipe *priorityPipe) {
 	cnt := b.reconnects.Add(1)
 	if shouldLogThrottled(&b.lastReconnectWarnUnix, 5) {
 		slog.Warn("Redis 事件总线断线后已重新建立订阅，期间可能漏收事件，已触发重连补偿信号", "topic", topic, "reconnects", cnt)
@@ -648,7 +648,7 @@ func (b *RedisBus) handleSubscriptionReconnected(topic string, out chan Event) {
 	b.notifyReconnectHooks(topic)
 	if topic == TopicClusterControl {
 		if raw, mErr := marshalClusterControl("", ControlClusterReconnected, topic); mErr == nil {
-			b.deliverToSubscriber(out, Event{
+			b.deliverToSubscriber(pipe, Event{
 				Topic:     topic,
 				Payload:   raw,
 				Timestamp: time.Now().UTC(),
@@ -670,8 +670,8 @@ func (b *RedisBus) waitReconnect(ctx context.Context, delay time.Duration) bool 
 	}
 }
 
-func (b *RedisBus) deliverToSubscriber(out chan Event, ev Event) {
-	deliverEventPriority(out, ev, func(dropped Event, protected bool) {
+func (b *RedisBus) deliverToSubscriber(pipe *priorityPipe, ev Event) {
+	pipe.enqueue(ev, func(dropped Event, protected bool) {
 		total := b.discarded.Add(1)
 		if shouldLogThrottled(&b.lastDiscardWarnUnix, 10) {
 			slog.Warn("Redis 事件总线慢消费者积压，已淘汰事件", "topic", dropped.Topic, "protected", protected, "discarded_total", total)

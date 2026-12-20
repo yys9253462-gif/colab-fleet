@@ -483,13 +483,17 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
   importingRepoId.value = item.repo_id;
   hubError.value = "";
   try {
+    const rawName = (item.model_name || item.repo_id || "").trim();
+    const safeNameChars = Array.from(rawName);
+    const safeName = safeNameChars.length > 96 ? safeNameChars.slice(0, 96).join("") : rawName;
     const saved = await apiFetch<RecipeOut>("/api/recipes/hub/import", {
       method: "POST",
       body: {
         repo_id: item.repo_id,
         category: item.category || hubCategory.value,
-        quantization: item.is_gguf ? "gguf_q4" : undefined,
-        name: item.model_name || item.repo_id,
+        // GGUF 仓库交由后端默认落入标准档位 Q4_K_M，不再强传非标 "gguf_q4" 触发部署回退告警
+        quantization: undefined,
+        name: safeName,
         mirror: hubMirror.value
       }
     });

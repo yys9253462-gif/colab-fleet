@@ -120,6 +120,20 @@ export const useUiStore = defineStore("ui", () => {
       reverseProxyOpen.value
   );
 
+  const utilityModalCount = computed<number>(
+    () =>
+      (commandPaletteOpen.value ? 1 : 0) +
+      (healthCheckOpen.value ? 1 : 0) +
+      (quotaCalcOpen.value ? 1 : 0) +
+      (shortcutsOpen.value ? 1 : 0) +
+      (reverseProxyOpen.value ? 1 : 0)
+  );
+
+  // 存在业务模态窗（如账号编辑、主机配置、部署向导、二次确认弹窗）时保护草稿，禁止快捷键或指令面板静默跳页
+  const hasBlockingBusinessModal = computed<boolean>(
+    () => activeModalCount.value > utilityModalCount.value + (mobileNavOpen.value ? 1 : 0)
+  );
+
   const hasBusyModal = computed<boolean>(() => busyModalCount.value > 0);
 
   const applyThemeClass = (isDark: boolean) => {
@@ -414,6 +428,7 @@ export const useUiStore = defineStore("ui", () => {
     busyModalCount,
     hasTopModalOpen,
     hasBusyModal,
+    hasBlockingBusinessModal,
     commandPaletteOpen,
     healthCheckOpen,
     quotaCalcOpen,

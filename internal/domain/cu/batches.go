@@ -204,8 +204,8 @@ func (bs Batches) DeductIDs(amount float64, ids map[string]bool) float64 {
 	return applied
 }
 
-// ShrinkGrantedIDs 仅缩减指定编号集合内未过期手工批次的已授信额度（不超过已消耗或已扣回的差额 GrantedCU-RemainingCU），
-// 与账号 cu_total_granted 撤回保持严格一致，防止后续手工删除该批时发生累计授信双减。
+// ShrinkGrantedIDs 缩减指定编号集合内手工批次（含零余已过期批次）的已授信额度（不超过 GrantedCU-RemainingCU），
+// 与账号 cu_total_granted 撤回保持严格一致，防止未印证手工批到期后永久虚高及后续手工删批双减。
 func (bs Batches) ShrinkGrantedIDs(amount float64, ids map[string]bool) float64 {
 	left := Round(amount)
 	if left <= 0 || len(ids) == 0 {
@@ -217,7 +217,7 @@ func (bs Batches) ShrinkGrantedIDs(amount float64, ids map[string]bool) float64 
 			break
 		}
 		b := &bs[i]
-		if b.expired || !ids[b.ID] {
+		if !ids[b.ID] {
 			continue
 		}
 		reducible := Round(b.GrantedCU - b.RemainingCU)

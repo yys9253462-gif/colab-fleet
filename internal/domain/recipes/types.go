@@ -334,6 +334,7 @@ type DeploymentReconfigureRequest struct {
 	Params        map[string]any       `json:"params,omitempty"`
 	RuntimeTuning *RuntimeTuningConfig `json:"runtime_tuning,omitempty"`
 	ForceOverride bool                 `json:"force_override,omitempty"`
+	HFToken       string               `json:"hf_token,omitempty" maxLength:"512" doc:"门控模型可选 HuggingFace 访问令牌（仅用于本次远端拉取，绝不落库）"`
 }
 
 // DeploymentReconfigureResponse 表示原地重配结果。

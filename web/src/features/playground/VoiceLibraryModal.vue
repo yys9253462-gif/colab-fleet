@@ -62,7 +62,7 @@ async function loadVoices(notify = false): Promise<void> {
 watch(
   () => props.open,
   (v) => {
-    if (v) void loadVoices();
+    if (v) void loadVoices(true);
     else stopAll();
   },
   { immediate: true }
@@ -313,7 +313,7 @@ onBeforeUnmount(stopAll);
 
       <section class="space-y-2">
         <h3 class="text-sm font-semibold text-nexus-text">已保存的音色（{{ voices.length }}）</h3>
-        <p v-if="!loadingList && voices.length === 0" class="text-nexus-muted">还没有音色。保存后可在 VoxCPM2、OmniVoice、Chatterbox 中使用。想要更像，可以到「模型训练」用 5～10 分钟录音训练专属音色。</p>
+        <p v-if="!loadingList && voices.length === 0" class="text-nexus-muted">还没有音色。保存后可在 VoxCPM2、OmniVoice、Qwen3-TTS Base、Fun-CosyVoice3、IndexTTS-2.5、MOSS-TTS v1.5、Drama 3、Chatterbox 中使用。想要更像，可以到「模型训练」用 5～10 分钟录音训练专属音色。</p>
         <div v-for="v in voices" :key="v.id" class="voice-row">
           <div class="min-w-0">
             <div class="truncate font-medium text-nexus-text">{{ v.name }}</div>

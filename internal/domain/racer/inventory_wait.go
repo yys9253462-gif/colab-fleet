@@ -172,6 +172,9 @@ func (c *continuousRun) waitingInventory(eligible []candidateAccount) (string, t
 
 // 未决申请仍由原复核协程处理，不能因为预检计数到期而跳过三次稳定读数。
 func (c *continuousRun) trackReviewInventory(item reviewOutcome) {
+	if item.gate != nil {
+		return
+	}
 	c.mu.Lock()
 	r := c.record(item.id)
 	if r.Inventory == item.inventory {

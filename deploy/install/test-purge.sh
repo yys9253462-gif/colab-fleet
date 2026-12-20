@@ -527,4 +527,20 @@ if ! (source ./functions; data=$work/lab/data; purge_check_tasks) >/dev/null 2>&
   failed=1
 fi
 echo '通过：S55 X2-01/M27-02 彻底卸载门禁跨全模式精确解析 review_json，拦截无心跳未闭合留置且无全闭合假阳性'
+
+# S65（S64-A33-03）：ip-acme 目录存在持久化互斥锁 .ipcert.lock 时，remove 与 purge 均必须完整清理且不触发来源不明拦截。
+fresh
+run fixture-ip
+: >lab/conf/ip-acme/.ipcert.lock
+chmod 0600 lab/conf/ip-acme/.ipcert.lock
+run remove
+[[ ! -e lab/conf/ip-acme && ! -e lab/conf ]] ||
+  { echo 'S65 S64-A33-03 失败：存在 .ipcert.lock 时普通卸载残留 ip-acme 或 conf 目录' >&2; failed=1; }
+fresh
+run fixture-ip
+: >lab/conf/ip-acme/.ipcert.lock
+chmod 0600 lab/conf/ip-acme/.ipcert.lock
+run purge
+verify_gone
+echo '通过：S65 S64-A33-03 存在 .ipcert.lock 时普通卸载与彻底卸载均零残留放行'
 ((failed == 0))

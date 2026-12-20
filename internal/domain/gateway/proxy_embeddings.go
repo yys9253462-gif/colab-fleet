@@ -44,6 +44,9 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
+	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
+	mode := s.RuntimeMode(r.Context())
+	r = r.WithContext(withSampledMode(r.Context(), mode))
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, "openai-embeddings", started)
@@ -53,13 +56,13 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-embeddings", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
 		return
 	}
 
-	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
+	if mode == core.ModeSimulation {
 		target := targets[0]
 		inputs, tokenCounts := extractEmbeddingInputEntries(payload["input"])
 		if len(inputs) == 0 {
@@ -101,11 +104,29 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "chat")
+	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	var lastErr error
 	var lastNodeID string
-	for i := 0; i < maxAttempts; i++ {
+	attempted := 0
+	skippedByCircuit := 0
+	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
+		if attempted > 0 && time.Until(failoverDeadline) <= 0 {
+			break
+		}
 		target := targets[i]
+		attemptTimeout := timeout
+		if maxAttempts > 1 {
+			if rem := time.Until(failoverDeadline); rem > 0 && rem < attemptTimeout {
+				attemptTimeout = rem
+			}
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, attemptTimeout)
+		if !cbOK {
+			skippedByCircuit++
+			continue
+		}
+		attempted++
 		lastNodeID = target.NodeID
 		forward := cloneShallowMap(payload)
 		if strings.TrimSpace(target.ModelName) != "" {
@@ -114,10 +135,10 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		body, respHdr, callErr := func() ([]byte, http.Header, error) {
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			return s.postJSONToTarget(r.Context(), target, "/v1/embeddings", "向量嵌入引擎", forward, timeout)
+			return s.postJSONToTarget(r.Context(), target, "/v1/embeddings", "向量嵌入引擎", forward, attemptTimeout)
 		}()
 		if callErr == nil {
-			s.RecordNodeSuccess(target.NodeID)
+			s.recordNodeSuccessWithToken(cbTok)
 			// 仅反序列化顶层 usage 字段，跳过可能高达 64 MiB 的 data 向量数组，消除全包 map[string]any 内存放大。
 			var usageEnv struct {
 				Usage map[string]any `json:"usage"`
@@ -149,10 +170,12 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
+			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			s.releaseCircuitProbe(cbTok)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
@@ -161,7 +184,17 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
-		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
+		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if attempted == 0 && skippedByCircuit > 0 {
+		code := writeRouteError(w, ErrNoHealthyNodes)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-embeddings", Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
+		})
+		return
 	}
 
 	errMsg := "向量嵌入上游全部候选节点不可用"

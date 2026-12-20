@@ -64,36 +64,14 @@ func (s *Service) readToolMode(ctx context.Context, reader interface {
 	return string(mode), nil
 }
 
-func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
-	reader, err := s.beginReadTx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Rollback()
-	mode, err := s.readToolMode(ctx, reader)
-	if err != nil {
-		return nil, err
-	}
-	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), "")
-	if err != nil {
-		return nil, wrapToolStorageError("读取账号总览", err)
-	}
-	totalAccounts := len(balances)
-	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
-	var activeAccounts, frozenAccounts int
-	for _, account := range balances {
-		switch account.Status {
-		case "active":
-			activeAccounts++
-		case "frozen":
-			frozenAccounts++
-		}
-	}
+type depVRAMOverlay struct {
+	depCount  int
+	estVRAMGB float64
+}
 
-	type depVRAMOverlay struct {
-		depCount  int
-		estVRAMGB float64
-	}
+func loadActiveDeploymentVRAMOverlay(ctx context.Context, reader interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}, mode string) (map[string]depVRAMOverlay, error) {
 	depOverlay := make(map[string]depVRAMOverlay)
 	// 先独立完成只读聚合再打开节点主游标，严防 SQLite 单连接池嵌套游标引发死锁。
 	depRows, err := reader.QueryContext(
@@ -122,6 +100,59 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	_ = depRows.Close()
 	if err := depRows.Err(); err != nil {
 		return nil, wrapToolStorageError("读取活跃部署显存估算游标", err)
+	}
+	return depOverlay, nil
+}
+
+// applyNodeVRAMOverlay 对尚未完成首次遥测观测的活跃节点叠加活跃部署显存估算（上限 92%），已观测到的零值原样保留。
+func applyNodeVRAMOverlay(nodeID, status string, vramTotal, vramUsed float64, vramObserved bool, depOverlay map[string]depVRAMOverlay) float64 {
+	if (status != "running" && status != "warm") || vramObserved || vramUsed > 0.01 || vramTotal <= 0 {
+		return vramUsed
+	}
+	ov, ok := depOverlay[nodeID]
+	if !ok || ov.depCount <= 0 {
+		return vramUsed
+	}
+	est := ov.estVRAMGB
+	if est <= 0 {
+		est = float64(ov.depCount) * 4.0
+	}
+	capVRAM := math.Round(vramTotal*0.92*10) / 10
+	if est > capVRAM {
+		est = capVRAM
+	}
+	return math.Round(est*10) / 10
+}
+
+func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
+	reader, err := s.beginReadTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Rollback()
+	mode, err := s.readToolMode(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
+	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), "")
+	if err != nil {
+		return nil, wrapToolStorageError("读取账号总览", err)
+	}
+	totalAccounts := len(balances)
+	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
+	var activeAccounts, frozenAccounts int
+	for _, account := range balances {
+		switch account.Status {
+		case "active":
+			activeAccounts++
+		case "frozen":
+			frozenAccounts++
+		}
+	}
+
+	depOverlay, err := loadActiveDeploymentVRAMOverlay(ctx, reader, mode)
+	if err != nil {
+		return nil, err
 	}
 
 	var totalNodes, retainedStoppedNodes, runningNodes, warmNodes, lockedNodes int
@@ -152,20 +183,7 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		}
 		totalNodes++
 		if st == "running" || st == "warm" {
-			// 对尚未完成首次遥测观测的活跃节点叠加活跃部署显存估算（上限 92%），已观测到的零值原样保留。
-			if !vramObserved && vu <= 0.01 && vt > 0 {
-				if ov, ok := depOverlay[nid]; ok && ov.depCount > 0 {
-					est := ov.estVRAMGB
-					if est <= 0 {
-						est = float64(ov.depCount) * 4.0
-					}
-					capVRAM := math.Round(vt*0.92*10) / 10
-					if est > capVRAM {
-						est = capVRAM
-					}
-					vu = math.Round(est*10) / 10
-				}
-			}
+			vu = applyNodeVRAMOverlay(nid, st, vt, vu, vramObserved, depOverlay)
 			totalVRAM += vt
 			usedVRAM += vu
 			if st == "running" {
@@ -354,42 +372,63 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 	sourceFilter, _ := args["source_type"].(string)
 	gpuFilter, _ := args["gpu_type"].(string)
 	includeRetained, _ := args["include_retained_stopped"].(bool)
-	return s.readModeScopedListPage(ctx, args, func(mode string) listQuery {
-		clauses := []string{"mode = ?"}
-		qArgs := []any{mode}
-		cleanStatus := strings.TrimSpace(statusFilter)
-		if cleanStatus != "" {
-			clauses = append(clauses, "status = ?")
-			qArgs = append(qArgs, cleanStatus)
-		}
-		// 与 pool_overview / PoolStats 同口径：默认排除 72 小时对账留痕的已确认停机云卡，除非显式查询 stopped 或传 include_retained_stopped=true。
-		if cleanStatus != "stopped" && !includeRetained {
-			clauses = append(clauses, "NOT (LOWER(COALESCE(source_type, 'colab')) = 'colab' AND status = 'stopped' AND COALESCE(verified_stopped, 0) = 1)")
-		}
-		if v := strings.TrimSpace(sourceFilter); v != "" {
-			clauses = append(clauses, "source_type = ?")
-			qArgs = append(qArgs, v)
-		}
-		if v := strings.TrimSpace(gpuFilter); v != "" {
-			clauses = append(clauses, "gpu_type = ?")
-			qArgs = append(qArgs, v)
-		}
-		return listQuery{
-			columns: `id, name, source_type, COALESCE(account_id, ''), gpu_type,
-	             vram_total_gb, vram_used_gb, gpu_util_percent, cu_per_hour,
-	             status, COALESCE(verified_stopped, 0), COALESCE(lock_holder, ''), updated_at`,
-			from:    " FROM pool_nodes WHERE " + strings.Join(clauses, " AND "),
-			orderBy: "updated_at DESC, id DESC",
-			args:    qArgs,
-		}
-	}, func(rows *sql.Rows) (map[string]any, error) {
+	limit, offset, err := parseListPagination(args)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.beginReadTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	mode, err := s.readToolMode(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	// 与 pool_overview / PoolStats 同口径：先聚合活跃部署显存估算，再扫描节点列表并叠加未观测活跃节点的估算显存。
+	depOverlay, err := loadActiveDeploymentVRAMOverlay(ctx, tx, mode)
+	if err != nil {
+		return nil, err
+	}
+	clauses := []string{"mode = ?"}
+	qArgs := []any{mode}
+	cleanStatus := strings.TrimSpace(statusFilter)
+	if cleanStatus != "" {
+		clauses = append(clauses, "status = ?")
+		qArgs = append(qArgs, cleanStatus)
+	}
+	// 与 pool_overview / PoolStats 同口径：默认排除 72 小时对账留痕的已确认停机云卡，除非显式查询 stopped 或传 include_retained_stopped=true。
+	if cleanStatus != "stopped" && !includeRetained {
+		clauses = append(clauses, "NOT (LOWER(COALESCE(source_type, 'colab')) = 'colab' AND status = 'stopped' AND COALESCE(verified_stopped, 0) = 1)")
+	}
+	if v := strings.TrimSpace(sourceFilter); v != "" {
+		clauses = append(clauses, "source_type = ?")
+		qArgs = append(qArgs, v)
+	}
+	if v := strings.TrimSpace(gpuFilter); v != "" {
+		clauses = append(clauses, "gpu_type = ?")
+		qArgs = append(qArgs, v)
+	}
+	fromClause := " FROM pool_nodes WHERE " + strings.Join(clauses, " AND ")
+	columns := `id, name, source_type, COALESCE(account_id, ''), gpu_type,
+	            vram_total_gb, vram_used_gb, vram_used_observed, gpu_util_percent, cu_per_hour,
+	            status, COALESCE(verified_stopped, 0), COALESCE(lock_holder, ''), updated_at`
+	rows, err := tx.QueryContext(ctx, "SELECT "+columns+fromClause+" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?", append(qArgs, limit, offset)...)
+	if err != nil {
+		return nil, wrapToolStorageError("查询算力节点分页列表", err)
+	}
+	items := make([]map[string]any, 0)
+	for rows.Next() {
 		var id, name, src, accID, gpu, st, holder, updatedAt string
 		var verifiedInt int
 		var vt, vu, util, rate float64
-		if scanErr := rows.Scan(&id, &name, &src, &accID, &gpu, &vt, &vu, &util, &rate, &st, &verifiedInt, &holder, &updatedAt); scanErr != nil {
-			return nil, scanErr
+		var vramObserved bool
+		if scanErr := rows.Scan(&id, &name, &src, &accID, &gpu, &vt, &vu, &vramObserved, &util, &rate, &st, &verifiedInt, &holder, &updatedAt); scanErr != nil {
+			_ = rows.Close()
+			return nil, wrapToolStorageError("扫描算力节点行记录", scanErr)
 		}
-		return map[string]any{
+		vu = applyNodeVRAMOverlay(id, st, vt, vu, vramObserved, depOverlay)
+		items = append(items, map[string]any{
 			"id":               id,
 			"name":             name,
 			"source_type":      src,
@@ -403,8 +442,22 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 			"verified_stopped": verifiedInt == 1,
 			"lock_holder":      holder,
 			"updated_at":       updatedAt,
-		}, nil
-	})
+		})
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, wrapToolStorageError("读取算力节点游标", err)
+	}
+	total := offset + int64(len(items))
+	if int64(len(items)) == limit || (len(items) == 0 && offset > 0) {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+fromClause, qArgs...).Scan(&total); err != nil {
+			return nil, wrapToolStorageError("统计算力节点总数", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, wrapToolStorageError("提交节点列表只读事务", err)
+	}
+	return map[string]any{"mode": mode, "items": items, "total": total}, nil
 }
 
 func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[string]any, error) {

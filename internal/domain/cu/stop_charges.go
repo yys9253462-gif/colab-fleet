@@ -21,7 +21,7 @@ func StopCharges(ctx context.Context, tx *sql.Tx, account, node, prefix string, 
 	rows, err := tx.QueryContext(ctx, `SELECT created_at,node_id,cu_consumed,balance_adjustment_cu
  FROM ledger_records WHERE account_id=? AND mode='live' AND
  (balance_adjustment_cu<>0 OR (note LIKE ? AND (node_id=? OR node_id IS NULL)))
- AND substr(trim(created_at),1,10) BETWEEN ? AND ?`, account, prefix+"%", node, start.AddDate(0, 0, -1).Format(time.DateOnly), end.AddDate(0, 0, 1).Format(time.DateOnly))
+ AND created_at>=? AND created_at<?`, account, prefix+"%", node, start.AddDate(0, 0, -1).Format(time.DateOnly), end.AddDate(0, 0, 2).Format(time.DateOnly))
 	var adjustment time.Time
 	var charges []StopCharge
 	if err != nil {

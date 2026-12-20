@@ -52,6 +52,41 @@ def _ensure_sys_path(paths: List[Path]) -> None:
         if p.is_dir() and s not in sys.path:
             sys.path.insert(0, s)
 
+def _load_moss_tts_processor(model_dir: str, trust_remote_code: bool) -> Any:
+    """兼容 transformers>=5.x 的 AutoProcessor 向 MossTTSDelayProcessor.from_pretrained 透传 revision=None 导致 ProcessorMixin.__init__ 报 Unexpected keyword argument 的上游缺陷。"""
+    from transformers import AutoConfig, AutoModel, AutoProcessor, AutoTokenizer
+
+    try:
+        return AutoProcessor.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+    except TypeError as exc:
+        if "unexpected keyword" not in str(exc).lower() or not trust_remote_code:
+            raise
+        cfg_file = Path(model_dir) / "processor_config.json"
+        if not cfg_file.is_file():
+            raise
+        proc_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+        auto_map = proc_doc.get("auto_map") if isinstance(proc_doc, dict) else None
+        class_ref = auto_map.get("AutoProcessor") if isinstance(auto_map, dict) else None
+        if not isinstance(class_ref, str) or not class_ref.strip():
+            raise
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        proc_cls = get_class_from_dynamic_module(class_ref.strip(), model_dir)
+        try:
+            return proc_cls.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+        except TypeError as exc2:
+            if "unexpected keyword" not in str(exc2).lower():
+                raise
+            codec_path = proc_doc.get("audio_tokenizer_name_or_path")
+            if not codec_path and isinstance(proc_doc.get("audio_tokenizer"), dict):
+                codec_path = proc_doc["audio_tokenizer"].get("audio_tokenizer_name_or_path")
+            codec_path = codec_path or "OpenMOSS-Team/MOSS-Audio-Tokenizer"
+            model_cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+            tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=trust_remote_code)
+            codec = AutoModel.from_pretrained(codec_path, trust_remote_code=trust_remote_code)
+            return proc_cls(tokenizer=tok, audio_tokenizer=codec, model_config=model_cfg)
+
+
 def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
     import torch
 
@@ -96,7 +131,7 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
                         fn(flag)
                     except Exception:
                         pass
-        from transformers import AutoModel, AutoProcessor
+        from transformers import AutoModel
         attn_impl = "sdpa" if cuda else "eager"
         if cuda:
             try:
@@ -106,8 +141,8 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
                     attn_impl = "flash_attention_2"
             except Exception:
                 attn_impl = "sdpa"
-        # 严格透传控制面授权开关 TRUST_REMOTE_CODE，绝不硬编码开启。
-        processor = AutoProcessor.from_pretrained(MODEL_DIR, trust_remote_code=TRUST_REMOTE_CODE)
+        # 严格透传控制面授权开关 TRUST_REMOTE_CODE，绝不硬编码开启；隔离 transformers 5.x 注入 revision 参数冲突。
+        processor = _load_moss_tts_processor(MODEL_DIR, TRUST_REMOTE_CODE)
         if hasattr(processor, "audio_tokenizer") and processor.audio_tokenizer is not None:
             processor.audio_tokenizer = processor.audio_tokenizer.to(device)
             if callable(getattr(processor.audio_tokenizer, "eval", None)):

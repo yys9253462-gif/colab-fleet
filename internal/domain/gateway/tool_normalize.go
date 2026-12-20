@@ -26,6 +26,8 @@ const (
 	maxSchemaRecursionDepth       = 16
 	maxSchemaRefExpansions        = 256
 	maxSchemaExpandedNodes        = 4096
+	maxSchemaExpandedBytes        = 512 * 1024
+	maxRequestSchemaExpandedBytes = 1024 * 1024
 	toolChoiceNoneSystemHint      = "当前请求已禁止调用任何工具（tool_choice=none），请直接用自然语言文本回复用户，严禁输出任何工具调用。"
 )
 
@@ -92,9 +94,90 @@ func deepCloneJSONValue(v any) any {
 	}
 }
 
+// schemaExpandBudget 在单次推理请求的全部工具之间共享 $ref 展开总字节预算，
+// 防止多工具叠加将合法 <4 MiB 请求体线性放大至百兆级引发宿主机内存耗尽（OOM）。
+type schemaExpandBudget struct {
+	remainingBytes int
+}
+
+func newRequestSchemaExpandBudget() *schemaExpandBudget {
+	return &schemaExpandBudget{remainingBytes: maxRequestSchemaExpandedBytes}
+}
+
+// estimateJSONEncodedStringBytes 按 JSON 转义规则精确估算字符串序列化后的字节占用，超 cap 立即短路返回。
+func estimateJSONEncodedStringBytes(s string, cap int) int {
+	n := 2 // 首尾双引号
+	if n > cap {
+		return cap + 1
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c < 0x20:
+			// 控制字符会被转义为 \u00xx（最多 6 字节）
+			n += 6
+		case c == '"' || c == '\\':
+			n += 2
+		default:
+			n++
+		}
+		if n > cap {
+			return cap + 1
+		}
+	}
+	return n
+}
+
+// estimateJSONNodeBytes 快速估算任意解码后 JSON 子树的序列化字节上限，超 cap 立即短路防深遍历开销。
+func estimateJSONNodeBytes(node any, cap int, depth int) int {
+	if cap < 0 || depth > maxSchemaRecursionDepth+8 {
+		return cap + 1
+	}
+	switch v := node.(type) {
+	case string:
+		return estimateJSONEncodedStringBytes(v, cap)
+	case json.Number:
+		return len(v)
+	case map[string]any:
+		sum := 2
+		if sum > cap {
+			return cap + 1
+		}
+		for k, val := range v {
+			sum += estimateJSONEncodedStringBytes(k, cap-sum) + 2
+			if sum > cap {
+				return cap + 1
+			}
+			sum += estimateJSONNodeBytes(val, cap-sum, depth+1)
+			if sum > cap {
+				return cap + 1
+			}
+		}
+		return sum
+	case []any:
+		sum := 2
+		if sum > cap {
+			return cap + 1
+		}
+		for _, elem := range v {
+			sum += 1 + estimateJSONNodeBytes(elem, cap-sum, depth+1)
+			if sum > cap {
+				return cap + 1
+			}
+		}
+		return sum
+	default:
+		return 16
+	}
+}
+
 // inlineLocalSchemaRefs 深拷贝并递归内联展开 #/$defs/... 与 #/definitions/... 局部引用，
-// 同时受递归深度、总展开次数与节点预算上限约束，防止无环多叉 $ref 引发指数级内存膨胀。
+// 同时受递归深度、总展开次数、节点数与展开字节预算上限约束，防止无环多叉 $ref 与大标量叶子引发内存放大 OOM。
 func inlineLocalSchemaRefs(schema map[string]any) map[string]any {
+	return inlineLocalSchemaRefsWithBudget(schema, nil)
+}
+
+func inlineLocalSchemaRefsWithBudget(schema map[string]any, reqBudget *schemaExpandBudget) map[string]any {
 	if schema == nil {
 		return nil
 	}
@@ -102,6 +185,16 @@ func inlineLocalSchemaRefs(schema map[string]any) map[string]any {
 	hasUnresolvedOrCyclic := false
 	refExpansions := 0
 	expandedNodes := 0
+	addedBytes := 0
+	bytesLimit := maxSchemaExpandedBytes
+	if reqBudget != nil {
+		if reqBudget.remainingBytes < bytesLimit {
+			bytesLimit = reqBudget.remainingBytes
+		}
+		if bytesLimit < 0 {
+			bytesLimit = 0
+		}
+	}
 	budgetExceeded := false
 
 	var expand func(node any, depth int, isRoot bool) any
@@ -149,6 +242,14 @@ func inlineLocalSchemaRefs(schema map[string]any) map[string]any {
 					hasUnresolvedOrCyclic = true
 					return deepCloneJSONValue(v)
 				}
+				remaining := bytesLimit - addedBytes
+				est := estimateJSONNodeBytes(target, remaining, 0)
+				if est > remaining {
+					budgetExceeded = true
+					hasUnresolvedOrCyclic = true
+					return deepCloneJSONValue(v)
+				}
+				addedBytes += est
 				refExpansions++
 				visiting[refStr] = true
 				resolved := expand(target, depth+1, false)
@@ -187,6 +288,12 @@ func inlineLocalSchemaRefs(schema map[string]any) map[string]any {
 	}
 
 	expanded, ok := expand(schema, 0, true).(map[string]any)
+	if reqBudget != nil {
+		reqBudget.remainingBytes -= addedBytes
+		if reqBudget.remainingBytes < 0 {
+			reqBudget.remainingBytes = 0
+		}
+	}
 	if !ok || expanded == nil {
 		return deepCloneJSONValue(schema).(map[string]any)
 	}
@@ -828,12 +935,13 @@ func prepareChatRequestPayload(orig map[string]any) (map[string]any, chatToolPol
 		}
 		normTools = make([]any, 0, len(rawTools))
 		seenFuncIdx := make(map[string]int, len(rawTools))
+		reqSchemaBudget := newRequestSchemaExpandBudget()
 		for i, item := range rawTools {
 			tm, ok := item.(map[string]any)
 			if !ok {
 				return nil, policy, "invalid_tools", fmt.Sprintf("tools[%d] 必须为 JSON 对象", i)
 			}
-			normTool, fnName, fnSchema, isZeroParam, errCode, errMsg := normalizeToolDefinition(tm, i)
+			normTool, fnName, fnSchema, isZeroParam, errCode, errMsg := normalizeToolDefinitionWithBudget(tm, i, reqSchemaBudget)
 			if errMsg != "" {
 				return nil, policy, errCode, errMsg
 			}
@@ -992,6 +1100,10 @@ func appendSystemConstraintMessage(msgs []any, constraint string) []any {
 // normalizeToolDefinition 归一化单条工具声明：补齐 type:"function"、展开局部 $ref、补齐空 parameters 及校验 strict。
 // 是否为零参数工具在补齐默认空 properties 之前基于原始声明判定，避免将省略 properties 的自由对象 {"type":"object"} 误判为零参。
 func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, string, map[string]any, bool, string, string) {
+	return normalizeToolDefinitionWithBudget(raw, idx, nil)
+}
+
+func normalizeToolDefinitionWithBudget(raw map[string]any, idx int, reqBudget *schemaExpandBudget) (map[string]any, string, map[string]any, bool, string, string) {
 	tool := cloneMapShallow(raw)
 	typ := strings.ToLower(strings.TrimSpace(asString(tool["type"])))
 
@@ -1057,7 +1169,7 @@ func normalizeToolDefinition(raw map[string]any, idx int) (map[string]any, strin
 		if !ok {
 			return nil, "", nil, false, "invalid_tools", fmt.Sprintf("tools[%d].function.parameters 必须为 JSON 对象", idx)
 		}
-		normParams = inlineLocalSchemaRefs(pm)
+		normParams = inlineLocalSchemaRefsWithBudget(pm, reqBudget)
 		isZeroParam = isZeroParamToolSchema(normParams)
 		_, hasRef := normParams["$ref"]
 		_, hasAnyOf := normParams["anyOf"]
@@ -1926,23 +2038,37 @@ func parseToolCallBodyJSON(trimmed string, allowedNames map[string]struct{}, too
 	return nil, false
 }
 
-// parseToolCallBodyXML 解析 Qwen3/Qwen4 XML 形态（前置 O(N) 字面快筛避免无标签时进入正则引擎）。
+// parseToolCallBodyXML 解析 Qwen3/Qwen4 XML 形态（严格锚定 <function= 开头且块间/尾部仅允许空白或逗号，
+// 防止将前置字面 <tool_call> 到真实调用之间的正文吞噬，或误把教学示例中的 XML 片段当成工具调用）。
 func parseToolCallBodyXML(trimmed string, allowedNames map[string]struct{}, toolSchemas map[string]map[string]any) ([]parsedFallbackCall, bool) {
-	if !strings.Contains(trimmed, "<function=") || !strings.Contains(trimmed, "</function>") {
+	if !strings.HasPrefix(trimmed, "<function=") || !strings.Contains(trimmed, "</function>") {
 		return nil, false
 	}
-	matches := qwenXMLFuncRe.FindAllStringSubmatch(trimmed, -1)
-	if len(matches) == 0 {
+	idxMatches := qwenXMLFuncRe.FindAllStringSubmatchIndex(trimmed, -1)
+	if len(idxMatches) == 0 {
 		return nil, false
 	}
+	pos := 0
 	var calls []parsedFallbackCall
-	for _, fm := range matches {
-		if len(fm) != 3 {
-			continue
+	for _, m := range idxMatches {
+		if len(m) != 6 {
+			return nil, false
 		}
-		if call, ok := parseQwenXMLToolCallMatch(fm[1], fm[2], allowedNames, toolSchemas); ok {
-			calls = append(calls, call)
+		gap := strings.TrimSpace(trimmed[pos:m[0]])
+		if gap != "" && gap != "," {
+			return nil, false
 		}
+		fnName := trimmed[m[2]:m[3]]
+		fnBody := trimmed[m[4]:m[5]]
+		call, ok := parseQwenXMLToolCallMatch(fnName, fnBody, allowedNames, toolSchemas)
+		if !ok {
+			return nil, false
+		}
+		calls = append(calls, call)
+		pos = m[1]
+	}
+	if tail := strings.TrimSpace(trimmed[pos:]); tail != "" && tail != "," {
+		return nil, false
 	}
 	if len(calls) > 0 {
 		return calls, true
@@ -1996,16 +2122,16 @@ func hasUnclosedToolCallTag(text string) bool {
 }
 
 // resolveClosedToolCallSegment 在单个已闭合的 <tool_call>...body...</tool_call> 区间内安全线性推进内层嵌套 <tool_call>：
-// 1）同一闭合段内 XML 形态只需最多扫描 1 次（更短后缀不可能比全段多出合法白名单 <function=...>），彻底根治 O(N^2) 正则 CPU DoS；
-// 2）JSON 形态先做 O(1) 前缀快筛并受累计扫描字节预算保护，遇海量病态嵌套 <tool_call>{" 时直跳最内层，确保最坏复杂度严格线性。
+// 1）JSON 与 Qwen XML 形态均先做 O(1) 前缀快筛（"{" 与 "<function="），不吞噬前置自然语言正文；
+// 2）统一受累计扫描字节预算保护，遇海量病态嵌套 `<tool_call>` 时直跳最内层，确保最坏复杂度严格线性。
 func resolveClosedToolCallSegment(
 	ctx context.Context,
 	body string,
 	allowedNames map[string]struct{},
 	toolSchemas map[string]map[string]any,
 ) (prefixPlain string, calls []parsedFallbackCall, matched bool) {
-	xmlExhausted := !strings.Contains(body, "<function=") || !strings.Contains(body, "</function>")
-	jsonBudget := max(len(body)*2, 64<<10)
+	hasXML := strings.Contains(body, "<function=") && strings.Contains(body, "</function>")
+	scanBudget := max(len(body)*2, 64<<10)
 	curOffset := 0
 
 	for {
@@ -2018,21 +2144,20 @@ func resolveClosedToolCallSegment(
 			if parsed, ok := parseToolCallBodyJSON(trimmed, allowedNames, toolSchemas); ok {
 				return body[:curOffset], parsed, true
 			}
-			jsonBudget -= len(sub)
-		} else if !xmlExhausted {
-			// Qwen XML 全段扫描一次若无任何白名单合法调用，其所有更短后缀必不可能多出合法调用，永久关闭该段 XML 扫描。
+			scanBudget -= len(sub)
+		} else if hasXML && strings.HasPrefix(trimmed, "<function=") {
 			if parsed, ok := parseToolCallBodyXML(trimmed, allowedNames, toolSchemas); ok {
 				return body[:curOffset], parsed, true
 			}
-			xmlExhausted = true
+			scanBudget -= len(sub)
 		}
 
 		innerRel := strings.Index(sub, toolCallOpenTag)
 		if innerRel < 0 {
 			return "", nil, false
 		}
-		if jsonBudget <= 0 {
-			// 病态重复 `<tool_call>{"` 嵌套耗尽预算时，直接跳转至最内层 `<tool_call>` 仅再试最后一次，确保 O(N) 上界。
+		if scanBudget <= 0 {
+			// 病态重复 `<tool_call>` 嵌套耗尽预算时，直接跳转至最内层 `<tool_call>` 仅再试最后一次，确保 O(N) 上界。
 			lastRel := strings.LastIndex(sub, toolCallOpenTag)
 			if lastRel > innerRel {
 				curOffset += lastRel + len(toolCallOpenTag)
@@ -2040,6 +2165,10 @@ func resolveClosedToolCallSegment(
 				lastTrim := stripToolArgWrappers(lastSub)
 				if strings.HasPrefix(lastTrim, "{") {
 					if parsed, ok := parseToolCallBodyJSON(lastTrim, allowedNames, toolSchemas); ok {
+						return body[:curOffset], parsed, true
+					}
+				} else if hasXML && strings.HasPrefix(lastTrim, "<function=") {
+					if parsed, ok := parseToolCallBodyXML(lastTrim, allowedNames, toolSchemas); ok {
 						return body[:curOffset], parsed, true
 					}
 				}
@@ -3131,7 +3260,7 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 					return true
 				}
 			}
-			if existing.progress.complete() && strings.TrimSpace(argChunk) != "" {
+			if existing.progress.complete() && strings.HasPrefix(strings.TrimSpace(argChunk), "{") {
 				return true
 			}
 			return false
@@ -3146,21 +3275,18 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 		}
 		if slot == nil && hasRawIdx {
 			if existing, ok := st.rawIdxToSlot[rawIdx]; ok {
-				existingRawID := existing.rawID
-				if existingRawID == "" {
-					existingRawID = existing.id
-				}
-				reusedByNewID := tcID != "" && existingRawID != "" && existingRawID != tcID
+				// 仅比对上游真实提供的 rawID，绝不拿网关合成随机 slot.id 当原始 ID 导致迟到带上游 id 的续帧误拆腰斩参数。
+				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
 				if !reusedByNewID && !conflictsWithExisting(existing, false) {
 					slot = existing
 				}
 			}
 		}
-		// 无索引无 id 的后续帧归入上一槽位：支持纯参数续帧、函数名晚到、函数名分片拼接，以及未丢弃同名槽位的未闭合续帧或已闭合空参尾帧。
+		// 无索引无 id 的后续帧归入上一槽位：支持纯参数续帧、函数名晚到、函数名分片拼接（含连续相同首分片），以及未丢弃同名槽位的未闭合续帧或已闭合非新参尾帧。
 		if slot == nil && tcID == "" && !hasRawIdx && st.lastSlot != nil {
-			sameNameContinuation := !st.lastSlot.dropped && tcName != "" && tcName == st.lastSlot.name && (!st.lastSlot.progress.complete() || strings.TrimSpace(argChunk) == "")
+			sameNameContinuation := !st.lastSlot.dropped && tcName != "" && tcName == st.lastSlot.name && (!st.lastSlot.progress.complete() || !strings.HasPrefix(strings.TrimSpace(argChunk), "{"))
 			canConcatFragment := !st.lastSlot.emittedStart && !st.lastSlot.dropped &&
-				st.lastSlot.name != "" && tcName != "" && tcName != st.lastSlot.name &&
+				st.lastSlot.name != "" && tcName != "" &&
 				!st.lastSlot.progress.hasContent &&
 				len(n.policy.allowedNames) > 0 && !n.policy.isAllowedName(st.lastSlot.name) &&
 				n.policy.hasAllowedNamePrefix(strings.TrimSpace(st.lastSlot.name+rawName))
@@ -3195,6 +3321,9 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 
 		if tcID != "" && slot.rawID == "" {
 			slot.rawID = tcID
+			if st.idToSlot[tcID] == nil {
+				st.idToSlot[tcID] = slot
+			}
 		}
 		if tcID != "" && slot.id == "" {
 			if prev := st.idToSlot[tcID]; prev != nil && prev != slot {
@@ -3215,13 +3344,19 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			if slot.name == "" {
 				slot.name = tcName
 			} else if !slot.emittedStart && len(n.policy.allowedNames) > 0 && !n.policy.isAllowedName(slot.name) &&
-				!slot.progress.hasContent && tcName != slot.name &&
+				!slot.progress.hasContent &&
 				n.policy.hasAllowedNamePrefix(strings.TrimSpace(slot.name+rawName)) {
-				// 白名单模式下当前名尚未完整命中且尚未收到参数，且拼接结果命中白名单前缀时，允许跨帧拼接函数名分片（与克劳德流式对齐）。
+				// 白名单模式下当前名尚未完整命中且尚未收到参数，且拼接结果命中白名单前缀时，允许跨帧拼接函数名分片（含连续相同首分片）。
 				slot.name = strings.TrimSpace(slot.name + rawName)
 			}
 		}
 
+		// 若槽位 JSON 参数此前已完整闭合，且本帧携非 '{' 尾噪（如 </tool_call>、</｜DSML｜invoke>），
+		// 既不拆新槽重复调用也不透传尾噪污染合法 JSON 参数。
+		if slot.progress.complete() && strings.TrimSpace(argChunk) != "" && !strings.HasPrefix(strings.TrimSpace(argChunk), "{") {
+			changed = true
+			continue
+		}
 		slot.progress.add(argChunk)
 
 		// L4：有请求工具白名单时，若首帧尚无函数名或尚为合法前缀分片则短暂扣留；无法匹配白名单时立刻静默丢弃。
@@ -3464,6 +3599,10 @@ func (n *openAIStreamToolNormalizer) applyExtractedStreamToolCalls(st *streamCho
 	st.sawToolCalls = true
 	out := make([]any, 0, len(calls))
 	for _, c := range calls {
+		if len(st.slots) >= maxStreamToolSlots {
+			n.fatalErr = errStreamToolSlotsTooMany
+			return
+		}
 		argsStr := c.args
 		if n.policy.isZeroParamTool(c.name) {
 			if cleaned, mod := cleanZeroParamToolArguments(c.name, argsStr, n.policy.toolSchemas[c.name]); mod {

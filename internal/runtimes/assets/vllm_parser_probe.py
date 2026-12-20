@@ -117,7 +117,7 @@ def _family_candidates(low):
         t_cands, want_prefix = ("hermes",), True
     elif re.search(r"gemma[-_]?4(?:\b|[^0-9])", repo):
         r_cands, t_cands, want_prefix = ("gemma4",), ("gemma4", "hermes"), True
-    elif re.search(r"glm[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
+    elif re.search(r"glm[-_]?4(?:\.[0-9]+|7)?(?:\b|[^0-9])", repo):
         r_cands = ("glm45", "glm4", "deepseek_r1")
         if re.search(r"glm[-_]?4(?:\.7|7)(?:\b|[^0-9])", repo):
             t_cands = ("glm47", "glm45", "glm4", "hermes")

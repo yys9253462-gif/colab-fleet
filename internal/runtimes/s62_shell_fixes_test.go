@@ -461,7 +461,7 @@ if [ "${1:-}" = "venv" ]; then
   exit 0
 fi
 if [ "${1:-}" = "pip" ] && [ "${2:-}" = "install" ]; then
-  case "$*" in *torch*) : > %q ;; esac
+  case "$*" in *torch*|*fishaudio*) : > %q ;; esac
   exit 0
 fi
 exit 0
@@ -542,8 +542,11 @@ printf 'FINAL_PY=%s ISOLATED=%s SYS_SITE=%s\n' "$NEXUS_MM_PY" "$NEXUS_USE_ISOLAT
 		if !strings.Contains(calls, "UV:venv --python 3.12 --seed") {
 			t.Fatalf("未通过 uv venv --python 3.12 --seed 自动创建 Python 3.12 环境，calls:\n%s\nout:\n%s", calls, string(out))
 		}
-		if !strings.Contains(calls, "https://download.pytorch.org/whl/cu128") {
-			t.Fatalf("纯隔离环境未按宿主机 CUDA 12.8 显式从 cu128 源补装 torch，calls:\n%s", calls)
+		if !strings.Contains(calls, "--override") || !strings.Contains(calls, ".[fishaudio]") {
+			t.Fatalf("sglang-omni 未按官方 uv 覆写路径安装 .[fishaudio]，calls:\n%s", calls)
+		}
+		if strings.Contains(calls, "https://download.pytorch.org/whl/cu128") {
+			t.Fatalf("sglang-omni 不应预装锁死 cu128 torch（对齐 s63 规范），calls:\n%s", calls)
 		}
 		if !strings.Contains(string(out), "ISOLATED=1 SYS_SITE=0") {
 			t.Fatalf("最终未使用纯隔离 3.12 环境，out:\n%s", string(out))

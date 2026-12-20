@@ -341,6 +341,16 @@ func (c *OAuthClient) FetchUserInfo(ctx context.Context, accessToken string) (*U
 		return nil, wrapSanitizedReadErr(ctx, "读取谷歌用户信息响应", err)
 	}
 	if resp.StatusCode >= 400 {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, fmt.Errorf("%w: 用户信息接口触发限流（状态码 429）", ErrRateLimit)
+		}
+		if resp.StatusCode >= 500 || (resp.StatusCode == http.StatusForbidden && isUnstructuredTunnelErrorBody(body, resp.Header.Get("Content-Type"))) {
+			return nil, &APIError{
+				StatusCode:       resp.StatusCode,
+				Message:          redactAndTruncate(string(body), 200),
+				unstructuredBody: isUnstructuredTunnelErrorBody(body, resp.Header.Get("Content-Type")),
+			}
+		}
 		return nil, fmt.Errorf("%w: 用户信息接口返回状态码 %d（%s）", ErrAuth, resp.StatusCode, redactAndTruncate(string(body), 200))
 	}
 	var info UserInfo
@@ -369,6 +379,16 @@ func (c *OAuthClient) postTokenForm(ctx context.Context, endpoint string, form u
 		return nil, wrapSanitizedReadErr(ctx, "读取谷歌令牌响应", err)
 	}
 	if resp.StatusCode >= 400 {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, fmt.Errorf("%w: 谷歌令牌端点触发限流（状态码 429）", ErrRateLimit)
+		}
+		if resp.StatusCode >= 500 || (resp.StatusCode == http.StatusForbidden && isUnstructuredTunnelErrorBody(body, resp.Header.Get("Content-Type"))) {
+			return nil, &APIError{
+				StatusCode:       resp.StatusCode,
+				Message:          redactAndTruncate(string(body), 240),
+				unstructuredBody: isUnstructuredTunnelErrorBody(body, resp.Header.Get("Content-Type")),
+			}
+		}
 		return nil, fmt.Errorf("%w（状态码 %d）：%s", ErrOAuthExchangeFailed, resp.StatusCode, redactAndTruncate(string(body), 240))
 	}
 

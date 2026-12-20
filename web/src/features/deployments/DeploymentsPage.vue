@@ -220,6 +220,49 @@ const activeDepsQuery = useQuery({
   staleTime: 0,
   enabled: needsActiveSupplement
 });
+const needsFailedSupplement = computed(() => {
+  if (statusFilter.value !== "failed") return false;
+  const data = depsQuery.data.value;
+  if (!data) return false;
+  const recentItems = data.items || [];
+  const localFailed = recentItems.filter((d) => (d.status || "").toLowerCase() === "failed").length;
+  const reportedFailed = data.failed_count ?? localFailed;
+  return reportedFailed > localFailed || (data.total ?? recentItems.length) > recentItems.length;
+});
+const failedDepsQuery = useQuery({
+  ...deploymentListQuery({ status: "failed", limit: 200 }),
+  staleTime: 0,
+  enabled: needsFailedSupplement
+});
+const needsEndedSupplement = computed(() => {
+  if (statusFilter.value !== "ended") return false;
+  const data = depsQuery.data.value;
+  if (!data) return false;
+  const recentItems = data.items || [];
+  const localEnded = recentItems.filter((d) => !isActiveStatus(d.status)).length;
+  const reportedEnded =
+    data.stopped_count !== undefined && data.failed_count !== undefined
+      ? data.stopped_count + data.failed_count
+      : localEnded;
+  return reportedEnded > localEnded || (data.total ?? recentItems.length) > recentItems.length;
+});
+const endedDepsQuery = useQuery({
+  ...deploymentListQuery({ status: "ended", limit: 200 }),
+  staleTime: 0,
+  enabled: needsEndedSupplement
+});
+const needsAllSupplement = computed(() => {
+  if (statusFilter.value !== "all") return false;
+  const data = depsQuery.data.value;
+  if (!data) return false;
+  const recentItems = data.items || [];
+  return (data.total ?? recentItems.length) > recentItems.length;
+});
+const allExtraDepsQuery = useQuery({
+  ...deploymentListQuery({ limit: 200, offset: 100 }),
+  staleTime: 0,
+  enabled: needsAllSupplement
+});
 const accountsQuery = useAccountSummary(60_000);
 const nodesQuery = usePoolNodes(60_000, true);
 type DeploymentWithOptionalUpdated = RecipeDeploymentOut & { updated_at?: string | null };
@@ -330,10 +373,39 @@ function openProgress(id: string): void {
 }
 
 const activeDeployments = computed(() => deployments.value.filter((d) => isActiveStatus(d.status)));
-const failedDeployments = computed(() =>
-  deployments.value.filter((d) => (d.status || "").toLowerCase() === "failed")
+function mergeExtraDeployments(base: RecipeDeploymentOut[], extras: RecipeDeploymentOut[] | undefined): RecipeDeploymentOut[] {
+  if (!extras?.length) return base;
+  const byId = new Map<string, RecipeDeploymentOut>();
+  for (const item of base) byId.set(item.id, item);
+  for (const item of extras) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const cmp = (b.created_at || "").localeCompare(a.created_at || "");
+    return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+  });
+}
+const failedDeployments = computed(() => {
+  const local = deployments.value.filter((d) => (d.status || "").toLowerCase() === "failed");
+  if (!needsFailedSupplement.value) return local;
+  const extra = (failedDepsQuery.data.value?.items || []).filter((d) => (d.status || "").toLowerCase() === "failed");
+  return mergeExtraDeployments(local, extra);
+});
+const endedDeployments = computed(() => {
+  const local = deployments.value.filter((d) => !isActiveStatus(d.status));
+  if (!needsEndedSupplement.value) return local;
+  const extra = (endedDepsQuery.data.value?.items || []).filter((d) => !isActiveStatus(d.status));
+  return mergeExtraDeployments(local, extra);
+});
+const allTabDeployments = computed(() => {
+  if (!needsAllSupplement.value) return deployments.value;
+  return mergeExtraDeployments(deployments.value, allExtraDepsQuery.data.value?.items ?? []);
+});
+const tabSupplementPending = computed(() =>
+  (statusFilter.value === "failed" && needsFailedSupplement.value && failedDepsQuery.isPending.value) ||
+  (statusFilter.value === "ended" && needsEndedSupplement.value && endedDepsQuery.isPending.value) ||
+  (statusFilter.value === "all" && needsAllSupplement.value && allExtraDepsQuery.isPending.value)
 );
-const endedDeployments = computed(() => deployments.value.filter((d) => !isActiveStatus(d.status)));
 const onlineNodes = computed(() => nodes.value.filter((n) => n.status === "running" || n.status === "warm"));
 
 // 优先消费后端全量统计字段，彻底避免历史超过 30 条时页签计数被截断失真
@@ -396,10 +468,17 @@ const filteredDeployments = computed(() => {
       ? failedDeployments.value
       : statusFilter.value === "ended"
       ? endedDeployments.value
-      : deployments.value;
+      : allTabDeployments.value;
   const q = debouncedSearch.value.trim().toLowerCase();
   if (!q) return base;
   return base.filter((d) => `${d.model_name} ${d.recipe_name} ${displayNode(d)} ${d.id}`.toLowerCase().includes(q));
+});
+const currentTabTotalCount = computed(() => {
+  if (debouncedSearch.value.trim()) return filteredDeployments.value.length;
+  if (statusFilter.value === "active") return totalRunningCount.value;
+  if (statusFilter.value === "failed") return totalFailedCount.value;
+  if (statusFilter.value === "ended") return totalEndedCount.value;
+  return totalAllCount.value;
 });
 
 // 在筛选之后、分页之前稳定分组，不改查询缓存和探活顺序。
@@ -479,10 +558,25 @@ function flushListRefresh() {
   void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
 }
 
-const probeBackoff = new Map<string, { failures: number; retryAfter: number }>();
+const MAX_AUTO_PROBE_FAILURES = 20;
+const probeBackoff = new Map<string, { failures: number; totalFailures: number; retryAfter: number }>();
 function deferProbe(id: string) {
-  const failures = Math.min(5, (probeBackoff.get(id)?.failures || 0) + 1);
-  probeBackoff.set(id, { failures, retryAfter: Date.now() + 8000 * 2 ** (failures - 1) });
+  const prev = probeBackoff.get(id);
+  const totalFailures = (prev?.totalFailures || 0) + 1;
+  const failures = Math.min(5, (prev?.failures || 0) + 1);
+  const exhausted = totalFailures >= MAX_AUTO_PROBE_FAILURES;
+  probeBackoff.set(id, {
+    failures,
+    totalFailures,
+    retryAfter: exhausted ? Number.POSITIVE_INFINITY : Date.now() + 8000 * 2 ** (failures - 1)
+  });
+  if (exhausted) {
+    probeErrors[id] = "连续自动探活已达上限，已暂停后台轮询，请点击「刷新」手动探活";
+  }
+}
+
+function isAutoProbeExhausted(id: string): boolean {
+  return (probeBackoff.get(id)?.totalFailures || 0) >= MAX_AUTO_PROBE_FAILURES;
 }
 
 function discardProbe(id: string): void {
@@ -574,8 +668,8 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
       listRefreshTimer ??= window.setTimeout(flushListRefresh, 150);
     }
     if (res.stage === "unknown" || res.stage === "failed") {
-      deferProbe(depId);
       probeErrors[depId] = res.hint || res.stage_label;
+      deferProbe(depId);
       return false;
     }
     probeBackoff.delete(depId);
@@ -584,8 +678,8 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
   } catch (err) {
     if (signal.aborted || isUnmounted) return;
     retainProgress();
-    deferProbe(depId);
     probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
+    deferProbe(depId);
     return false;
   }
 }
@@ -602,7 +696,10 @@ function probeOne(depId: string): Promise<ProbeResult> {
 }
 
 async function refreshProbe(depId: string): Promise<void> {
+  // 手动点击刷新时清零连续失败退避与轮询上限，重新允许自动轮询跟踪启动进度。
+  probeBackoff.delete(depId);
   const success = await probeOne(depId);
+  syncStartingPoll();
   if (isUnmounted || success === undefined) return;
   const name = deployments.value.find(d => d.id === depId)?.model_name || depId;
   if (success) {
@@ -640,7 +737,11 @@ async function probeDeployments(targets: RecipeDeploymentOut[], silent = false):
 }
 
 async function probeAllActive(silent = false): Promise<void> {
+  if (!silent) {
+    for (const d of activeDeployments.value) probeBackoff.delete(d.id);
+  }
   await probeDeployments(activeDeployments.value, silent);
+  if (!silent) syncStartingPoll();
 }
 
 const autoProbedIds = new Set<string>();
@@ -662,14 +763,20 @@ function clearStartingPoll(): void {
 
 function syncStartingPoll(): void {
   clearStartingPoll();
-  if (pageHidden || startingDeploymentIds.value.length === 0) return;
+  const eligibleIds = startingDeploymentIds.value.filter((id) => !isAutoProbeExhausted(id));
+  if (pageHidden || eligibleIds.length === 0) return;
   startingPollTimer = window.setInterval(() => {
-    if (isUnmounted || pageHidden || startingDeploymentIds.value.length === 0) {
+    const activeEligible = startingDeploymentIds.value.filter((id) => !isAutoProbeExhausted(id));
+    if (isUnmounted || pageHidden || activeEligible.length === 0) {
       clearStartingPoll();
       return;
     }
-    void Promise.all(startingDeploymentIds.value.filter(id => Date.now() >= (probeBackoff.get(id)?.retryAfter ?? 0)).map(probeOne)).then((res) => {
-      if (!isUnmounted && res.some(Boolean)) {
+    void Promise.all(activeEligible.filter(id => Date.now() >= (probeBackoff.get(id)?.retryAfter ?? 0)).map(probeOne)).then((res) => {
+      if (isUnmounted) return;
+      if (startingDeploymentIds.value.every((id) => isAutoProbeExhausted(id))) {
+        clearStartingPoll();
+      }
+      if (res.some(Boolean)) {
         void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
       }
     });
@@ -1057,7 +1164,7 @@ function refreshAll(): void {
     <DeploymentOverview
       :active-count="totalRunningCount"
       :remote-count="remoteModels.length"
-      :covered-count="Math.min(activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length, totalRunningCount)"
+      :covered-count="Math.min(activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix) && !d.gateway_access?.key_unavailable_reason).length, totalRunningCount)"
       :online-count="onlineNodes.length"
       :idle-count="idleOnlineCount"
       :gateway-url="defaultGatewayBaseUrl"
@@ -1121,7 +1228,7 @@ function refreshAll(): void {
       </div>
 
       <button
-        v-if="endedDeployments.length > 0"
+        v-if="totalEndedCount > 0 || endedDeployments.length > 0"
         type="button"
         aria-label="清理历史"
         title="清理 30 天前已停服或失败的部署记录"
@@ -1144,7 +1251,7 @@ function refreshAll(): void {
     </section>
 
     <!-- 首屏 1:1 等高加载骨架屏（对齐真实部署卡高度与底部操作栏，消灭冷启 CLS 跳动） -->
-    <div v-if="(depsQuery.isLoading.value && deployments.length === 0) || (statusFilter === 'active' && activeSupplementPending && activeDeployments.length === 0)" class="space-y-4">
+    <div v-if="(depsQuery.isLoading.value && deployments.length === 0) || (statusFilter === 'active' && activeSupplementPending && activeDeployments.length === 0) || (tabSupplementPending && filteredDeployments.length === 0)" class="space-y-4">
       <div v-for="i in 2" :key="i" class="nexus-card flex min-h-[280px] min-w-0 flex-col justify-between space-y-3.5 rounded-2xl p-5">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-3">
@@ -1228,7 +1335,7 @@ function refreshAll(): void {
         aria-label="模型列表分页"
       >
         <span class="text-nexus-secondary tabular-nums" aria-live="polite">
-          第 {{ safeCurrentPage }} / {{ totalPages }} 页 · 共 {{ filteredDeployments.length }} 条匹配记录
+          第 {{ safeCurrentPage }} / {{ totalPages }} 页 · 共 {{ filteredDeployments.length }} 条匹配记录<template v-if="currentTabTotalCount > filteredDeployments.length">（全库共 {{ currentTabTotalCount }} 条，已展示最近 {{ filteredDeployments.length }} 条）</template>
         </span>
         <div class="flex items-center gap-1.5">
           <button

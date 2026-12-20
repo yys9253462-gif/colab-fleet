@@ -159,6 +159,13 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 	mergedParams := mergeRecipeParams(rec, req.Params)
 	syncExplicitServicePort(req.Params, mergedParams)
+	if rawFrames, ok := mergedParams["frames"]; ok && rawFrames != nil {
+		if f, okF := toFloat(rawFrames); okF && f == float64(int(f)) {
+			if err := catalog.ValidateInferenceFrames(resolveModelName(rec, mergedParams), int(f)); err != nil {
+				return RecipeDeploymentOut{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+			}
+		}
+	}
 	protocol, scopes := resolveProtocolAndScopes(rec)
 	if err := validatePorts(mergedParams); err != nil {
 		return RecipeDeploymentOut{}, err
@@ -185,6 +192,23 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			return RecipeDeploymentOut{}, rErr
 		}
 		rec = freshRec
+		// 持节点锁与自定义配方锁后，基于最新配方重算协议、端口、合并参数并复核显存/架构/磁盘/端口守卫，杜绝并发篡改 TOCTOU 越权（P1-055）。
+		mergedParams = mergeRecipeParams(rec, req.Params)
+		syncExplicitServicePort(req.Params, mergedParams)
+		protocol, scopes = resolveProtocolAndScopes(rec)
+		if err := validatePorts(mergedParams); err != nil {
+			return RecipeDeploymentOut{}, err
+		}
+		port = extractPort(mergedParams, rec.WorkflowJSON, defaultPortForProtocol(protocol))
+		mergedParams["port"] = port
+		rePlan, reErr := s.selectTargetNodePlan(ctx, rec, mergedParams, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, nil)
+		if reErr != nil {
+			return RecipeDeploymentOut{}, reErr
+		}
+		plan = rePlan
+		node = plan.node
+		mergedParams = plan.params
+		requiredVRAMGB = plan.requiredVRAMGB
 	}
 
 	modelName := resolveModelName(rec, mergedParams)
@@ -262,6 +286,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		ReplacedDepIDs: replacedIDs,
 		Params:         mergedParams,
 		Protocol:       protocol,
+		EngineType:     ResolveAdapter(rec).EngineKind(),
 		AccessURL:      accessURL,
 		PublicOrigin:   publicOrigin,
 		FixedModelKey:  req.FixedModelKey,
@@ -303,7 +328,13 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			logs = append(logs, fmt.Sprintf("[%s] 替换模式已先清理目标节点 %d 个旧活跃部署进程释放显存", core.UTCNowISO(), len(replacedDeps)))
 		}
 		// 远端下发前预登记意图（不含任何令牌），防止下发窗口内控制面崩溃重启导致远端成为无主孤儿进程。
+		// 若此前替换模式已清理旧部署进程但意图预登记失败（如上下文取消），须先用 WithoutCancel 将旧部署回写为 stopped，防止残留僵尸路由（P1-057）。
 		if intentErr := s.recordDeployIntent(ctx, intent); intentErr != nil {
+			if len(replacedDeps) > 0 {
+				if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, replacedDeps); writeErr != nil {
+					return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("预登记部署意图失败: %w", intentErr), writeErr)
+				}
+			}
 			return RecipeDeploymentOut{}, fmt.Errorf("预登记部署意图失败: %w", intentErr)
 		}
 		stdout, stderr, exitCode, execErr := s.executor.ExecNodeCommand(ctx, node.ID, script, 180*time.Second)
@@ -336,7 +367,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 					writeErr = errors.Join(writeErr, postErr)
 				}
 			}
-			launchErr := describeLaunchFailure(port, exitCode, stderr, execErr, writeErr != nil || cleanupErr != nil)
+			launchErr := describeLaunchFailure(port, exitCode, stdout, stderr, execErr, writeErr != nil || cleanupErr != nil)
 			return RecipeDeploymentOut{}, errors.Join(launchErr, writeErr, cleanupErr)
 		}
 		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。

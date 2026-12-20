@@ -125,6 +125,18 @@ function toggleEditor(): void {
   editorOpen.value = true;
 }
 
+// 动态开启隐私模式时立即清除已预填的已保存明文项目编号，防止展开输入框后切隐私开关仍明文暴露。
+watch(
+  () => ui.privacyMask,
+  (masked) => {
+    if (!masked) return;
+    const savedId = asyncState.value.projectId.trim();
+    if (savedId && projectInput.value.trim() === savedId) {
+      projectInput.value = "";
+    }
+  }
+);
+
 function handleProjectInput(): void {
   if (validationError.value) {
     const check = validateAsyncQuotaProjectId(projectInput.value);
@@ -317,7 +329,7 @@ async function submitManualProject(): Promise<void> {
         <span>手动指定谷歌云配额项目编号</span>
         <input
           v-model="projectInput"
-          type="text"
+          :type="ui?.privacyMask ? 'password' : 'text'"
           autocomplete="off"
           spellcheck="false"
           class="nexus-input async-editor-input"

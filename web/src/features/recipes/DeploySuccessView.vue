@@ -118,6 +118,25 @@ async function pollLiveStatus(): Promise<void> {
 }
 
 watch(
+  () => props.deployment.status,
+  (status) => {
+    if (isDeploymentStopped(status)) {
+      clearPollTimer();
+      abortInflightPoll();
+      if (liveStatus.value) {
+        liveStatus.value = {
+          ...liveStatus.value,
+          ready: false,
+          stage: "stopped",
+          stage_label: "已停服",
+          hint: "该模型已在其他页面停服或被替换，当前三件套已失效。"
+        };
+      }
+    }
+  }
+);
+
+watch(
   () => props.deployment.id,
   (id) => {
     pollSeq += 1;

@@ -75,6 +75,23 @@ func MountMCP(r chi.Router, svc *Service) {
 		readOnly := false
 		if svc.verifyScopedKey != nil || svc.verifyKey != nil {
 			rawKey := extractAPIKey(req)
+			// B08-10：鉴权查库前先按凭证哈希拦截高频 403 越权密钥，避免重复打库且绝不连坐共享 NAT 出口 IP。
+			if ok403, retry403 := svc.checkForbiddenRawKey(rawKey); !ok403 {
+				errMsg := "当前密钥权限不足的尝试过于频繁，请稍后重试"
+				svc.recordMCPAuditWithSource(req.Context(), clientSource, "", "mcp.auth", http.StatusTooManyRequests, time.Since(started).Milliseconds(), errMsg)
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Retry-After", strconv.Itoa(retry403))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      nil,
+					"error": map[string]any{
+						"code":    -32001,
+						"message": errMsg,
+					},
+				})
+				return
+			}
 			// VER-P2-06 + S62 P2-11：查库前按来源 IP 校验失败配额并申请在途槽位；满封禁表时对新来源合法格式 sk-nexus- 密钥开放有界保护槽防饿死。
 			allowed, retrySec, releaseAuth := svc.acquireAnonAuthAttemptForKey(clientSource, rawKey)
 			if !allowed {
@@ -110,14 +127,21 @@ func MountMCP(r chi.Router, svc *Service) {
 					if statusCode <= 0 {
 						statusCode = http.StatusUnauthorized
 					}
-					if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+					// 仅对未识别身份或密钥无效/过期的 401（及无法识别 keyID 的拒绝）计入来源 IP 匿名限流桶；
+					// 已识别合法密钥因缺少 mcp 作用域返回 403 时不连坐封禁共享 NAT 出口 IP，改按 keyID 单独频控。
+					if statusCode == http.StatusUnauthorized || strings.TrimSpace(keyID) == "" {
 						authFailed = true
 					}
+				} else {
+					svc.recordVerifiedGatewayKey(rawKey)
 				}
 			}()
 			if err != nil {
 				if statusCode <= 0 {
 					statusCode = http.StatusUnauthorized
+				}
+				if statusCode == http.StatusForbidden && strings.TrimSpace(keyID) != "" {
+					svc.recordForbiddenRawKey(rawKey)
 				}
 				safeErrMsg := sanitizePublicAuthError(statusCode, err.Error())
 				svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), safeErrMsg)
@@ -217,8 +241,9 @@ func parseMCPForwardedIP(raw string) (string, bool) {
 }
 
 // extractRightmostUntrustedIP 从多行或逗号分隔的转发头中自右向左跳过空段与可信代理，提取最靠近客户端的合法 IP；
-// 若遇到无法解析的非法段则标 sawInvalid=true 立即中止，防止伪造头回退绕过。
-func extractRightmostUntrustedIP(values []string, settings core.Settings) (ip string, sawInvalid bool) {
+// 若遇到无法解析的非法段则标 sawInvalid=true 立即中止；hasNonEmpty 指示该头是否存在任意非空白段，
+// 防止全为可信代理的 X-Forwarded-For 跌落采信客户端伪造且未清洗的 X-Real-IP。
+func extractRightmostUntrustedIP(values []string, settings core.Settings) (ip string, sawInvalid bool, hasNonEmpty bool) {
 	for i := len(values) - 1; i >= 0; i-- {
 		parts := strings.Split(values[i], ",")
 		for j := len(parts) - 1; j >= 0; j-- {
@@ -226,17 +251,18 @@ func extractRightmostUntrustedIP(values []string, settings core.Settings) (ip st
 			if seg == "" {
 				continue
 			}
+			hasNonEmpty = true
 			norm, ok := parseMCPForwardedIP(seg)
 			if !ok {
-				return "", true
+				return "", true, true
 			}
 			if settings.IsTrustedProxyAddr(norm) {
 				continue
 			}
-			return norm, false
+			return norm, false, true
 		}
 	}
-	return "", false
+	return "", false, hasNonEmpty
 }
 
 // extractRightmostForwardedProto 从多行或逗号分隔的 X-Forwarded-Proto 头自右向左提取最右非空协议段，
@@ -269,11 +295,11 @@ func extractMCPClientSource(r *http.Request, settings core.Settings) string {
 		return peer
 	}
 	if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
-		ip, sawInvalid := extractRightmostUntrustedIP(lines, settings)
+		ip, sawInvalid, hasNonEmpty := extractRightmostUntrustedIP(lines, settings)
 		if ip != "" {
 			return ip
 		}
-		if sawInvalid {
+		if sawInvalid || hasNonEmpty {
 			if peer == "" {
 				return "unknown"
 			}
@@ -281,7 +307,7 @@ func extractMCPClientSource(r *http.Request, settings core.Settings) string {
 		}
 	}
 	if xriLines := r.Header.Values("X-Real-IP"); len(xriLines) > 0 {
-		if ip, sawInvalid := extractRightmostUntrustedIP(xriLines, settings); ip != "" && !sawInvalid {
+		if ip, sawInvalid, _ := extractRightmostUntrustedIP(xriLines, settings); ip != "" && !sawInvalid {
 			return ip
 		}
 	}

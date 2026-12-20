@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
@@ -19,21 +20,37 @@ func (b *colabRuntimeBridge) ConfirmRuntimeAbsent(ctx context.Context, accountID
 		return false, err
 	}
 	if profile != nil {
-		email, mailErr := b.registeredCLIEmail(ctx, accountID)
-		if mailErr != nil {
-			return false, mailErr
+		if pubID := b.lookupPublicRuntimeID(ctx, accountID, endpoint); pubID != "" {
+			if profile.QuotaProject() == "" {
+				return false, fmt.Errorf("云端实例关联公开运行时 %s，但账号当前缺少有效配额项目，无法确认已离线", pubID)
+			}
+			pubAbsent, pubErr := profile.ConfirmPublicRuntimeAbsent(ctx, pubID)
+			if pubErr != nil {
+				return false, pubErr
+			}
+			if !pubAbsent {
+				return false, nil
+			}
 		}
-		session, findErr := profile.FindSessionVerified(ctx, endpoint, email)
-		if errors.Is(findErr, colab.ErrCLIIdentityMismatch) {
-			b.EvictAccountCLICache(accountID)
-		}
-		return findErr == nil && session == nil, findErr
+		return b.confirmLegacyCLIRuntimeAbsent(ctx, profile, accountID, endpoint)
 	}
 	client, token, err := b.newColabClientForAccount(ctx, accountID, nil)
 	if err != nil {
 		return false, err
 	}
 	return confirmRuntimeAbsent(ctx, client, token, endpoint)
+}
+
+func (b *colabRuntimeBridge) confirmLegacyCLIRuntimeAbsent(ctx context.Context, profile *colab.CLIProfile, accountID, endpoint string) (bool, error) {
+	email, mailErr := b.registeredCLIEmail(ctx, accountID)
+	if mailErr != nil {
+		return false, mailErr
+	}
+	session, findErr := profile.FindSessionVerified(ctx, endpoint, email)
+	if errors.Is(findErr, colab.ErrCLIIdentityMismatch) {
+		b.EvictAccountCLICache(accountID)
+	}
+	return findErr == nil && session == nil, findErr
 }
 
 func confirmRuntimeAbsent(ctx context.Context, client *colab.Client, token, endpoint string) (bool, error) {

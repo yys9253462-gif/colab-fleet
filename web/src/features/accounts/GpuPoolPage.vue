@@ -94,6 +94,17 @@ function refreshActiveDeploymentsIfStale(): void {
   }
 }
 
+// 导出显卡快照前实时校验并刷新活跃部署快照，避免 60 秒轮询陈旧或单次轮询失败造成 capturedAt 滞后自检报错
+async function refreshSnapshotForNode(nodeId: string): Promise<{ models: string[]; observedAt: number } | null> {
+  const result = await activeDeploymentsQuery.refetch?.({ cancelRefetch: false });
+  if (result?.isError) {
+    throw result.error instanceof Error ? result.error : new Error("未能刷新最新在线模型列表，请稍后重试。");
+  }
+  const observedAt = activeDeploymentsQuery.dataUpdatedAt?.value || Date.now();
+  const models = (activeDeploymentsByNode.value[nodeId] ?? []).map((item) => item.name);
+  return { models, observedAt };
+}
+
 let pageUnmounted = false;
 let batchHeartbeatController: AbortController | null = null;
 onBeforeUnmount(() => {
@@ -630,6 +641,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :batch-heartbeating="batchHeartbeating"
         :deployments-by-node="activeDeploymentsByNode"
         :deployments-observed-at="activeDeploymentsQuery.isSuccess.value ? activeDeploymentsQuery.dataUpdatedAt.value : 0"
+        :refresh-snapshot-for-node="refreshSnapshotForNode"
         :accounts="accounts"
         :accounts-ready="accountsQuery.isSuccess.value"
         :account-mode="accountsQuery.data.value?.mode"

@@ -136,6 +136,9 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 					acc.excludedFound = true
 					acc.excludedKnown += gb
 					acc.excludedIsVLLM = isPoolReserve
+					if isPoolReserve {
+						acc.excludedPoolCap += estimatePoolReserveCapGB(rec, params, gb, current.VRAMTotalGB)
+					}
 				} else {
 					acc.remainingKnown += gb
 					if isPoolReserve {
@@ -171,11 +174,35 @@ func isPoolReservingEngine(rec RecipeOut) bool {
 	return isDrama3SM80Only(rec, nil)
 }
 
+// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/Drama-3）单实例在显卡上的最大可回收预留上限（GB）。
+func estimatePoolReserveCapGB(rec RecipeOut, params map[string]any, knownGB, totalVRAMGB float64) float64 {
+	if totalVRAMGB <= 0 {
+		return knownGB
+	}
+	if isDrama3SM80Only(rec, params) {
+		return maxFloat(knownGB, totalVRAMGB*0.82)
+	}
+	util := 0.90
+	if raw, ok := params["gpu_memory_utilization"]; ok {
+		if f, okF := toFloat(raw); okF && f > 0.05 && f <= 0.99 {
+			util = f
+		}
+	} else if rec.WorkflowJSON != nil {
+		if raw, ok := rec.WorkflowJSON["gpu_memory_utilization"]; ok {
+			if f, okF := toFloat(raw); okF && f > 0.05 && f <= 0.99 {
+				util = f
+			}
+		}
+	}
+	return maxFloat(knownGB, totalVRAMGB*util)
+}
+
 type nodeCapAccum struct {
 	totalActiveDeps     int
 	knownTotal          float64
 	remainingKnown      float64
 	excludedKnown       float64
+	excludedPoolCap     float64
 	excludedFound       bool
 	excludedIsVLLM      bool
 	excludedUnknown     bool
@@ -238,8 +265,19 @@ func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 		return
 	}
 	if (acc.excludedIsVLLM || acc.excludedUnknown) && !acc.remainingHasVLLM {
-		// 被重配部署为高吞吐引擎或损坏旧部署且其余部署非高吞吐引擎，重启后释放预留池，仅保留其余部署估算占用。
-		node.OccupiedVRAMGB = maxFloat(0, acc.remainingKnown)
+		// 被重配部署为高吞吐引擎或损坏旧部署且其余部署非高吞吐引擎，重启后释放预留池；
+		// 自有 SSH 主机上仍需保守核算超出被重配实例预留上限的非本站外部进程显存占用，防止真机爆显存。
+		base := maxFloat(0, acc.remainingKnown)
+		if isSSH {
+			releaseCap := acc.excludedPoolCap
+			if acc.excludedUnknown || releaseCap <= 0 {
+				releaseCap = maxFloat(acc.excludedKnown, node.VRAMTotalGB*0.90)
+			}
+			sshExternal := maxFloat(0, measured-base-releaseCap)
+			node.OccupiedVRAMGB = roundTo(base+sshExternal, 2)
+			return
+		}
+		node.OccupiedVRAMGB = base
 		return
 	}
 	node.OccupiedVRAMGB = maxFloat(acc.remainingKnown, maxFloat(0, measured-acc.excludedKnown))

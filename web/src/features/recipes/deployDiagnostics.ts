@@ -26,6 +26,8 @@ export interface DeploymentDiagnosis {
   summary: string;
   suggestions: string[];
   matchedLine: string;
+  /** 失败态保留的远端启动日志末尾真实错误块（完整展示、不截断为单行，支持脱敏后直出与复制） */
+  remoteTailLines?: string[];
   actionKind: DiagnosisActionKind;
   actionLabel: string;
 }
@@ -345,6 +347,58 @@ function kvCapacityDiagnosis(line: string, presets: ContextPresets): DeploymentD
   };
 }
 
+const REMOTE_TAIL_SEPARATOR_RE = /^---\s*(?:远端启动日志末尾(?:（已脱敏）)?|日志末尾)\s*---$/;
+
+/** 从部署日志中提取远端启动失败的真实错误尾行（优先消费后端 SE-OPS-08 追加的脱敏日志末尾块，兼容传统探针分隔线；仅在明确带分隔块或显式 fallback 时提取，防止将分词器预检等受限原文泄漏到诊断对象）。 */
+export function extractFailureLogTail(logs?: readonly string[] | null, maxLines = 25, allowFallback = false): string[] {
+  if (!Array.isArray(logs) || logs.length === 0) return [];
+  const normalized = logs.map((line) => String(line ?? ""));
+  let sepIdx = -1;
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (REMOTE_TAIL_SEPARATOR_RE.test(normalized[i].trim())) {
+      sepIdx = i;
+      break;
+    }
+  }
+  if (sepIdx >= 0) {
+    return normalized
+      .slice(sepIdx + 1)
+      .map((line) => line.trimEnd())
+      .filter((line) => line.trim().length > 0)
+      .slice(-maxLines);
+  }
+  if (!allowFallback) return [];
+  let diagIdx = -1;
+  for (let i = normalized.length - 1; i >= 0; i -= 1) {
+    if (normalized[i].trim().startsWith("[部署诊断]")) {
+      diagIdx = i;
+      break;
+    }
+  }
+  if (diagIdx >= 0) {
+    const afterDiag = normalized
+      .slice(diagIdx + 1)
+      .map((line) => line.trimEnd())
+      .filter((line) => {
+        const t = line.trim();
+        return t.length > 0 && !t.includes("远端启动脚本下发成功") && !PACKAGE_CHANGE.test(t);
+      });
+    if (afterDiag.length > 0) return afterDiag.slice(-maxLines);
+  }
+  const meaningful = normalized
+    .map((line) => line.trimEnd())
+    .filter((line) => {
+      const t = line.trim();
+      return (
+        t.length > 0 &&
+        !t.startsWith("[部署诊断]") &&
+        !t.includes("远端启动脚本下发成功") &&
+        !PACKAGE_CHANGE.test(t)
+      );
+    });
+  return meaningful.slice(-Math.min(maxLines, 20));
+}
+
 /** 从远端启动和运行日志尾部识别已知故障。 */
 export function diagnoseDeploymentLogs(
   logs?: string[] | null,
@@ -354,6 +408,9 @@ export function diagnoseDeploymentLogs(
   const rawLines = Array.isArray(logs) ? logs.slice(-120) : [];
   const lowerStatus = (status || "").toLowerCase();
   const statusFailed = lowerStatus === "failed" || lowerStatus === "error";
+  const explicitTailLines = statusFailed ? extractFailureLogTail(rawLines, 25, false) : [];
+  const withTail = (diag: DeploymentDiagnosis, lines = explicitTailLines): DeploymentDiagnosis =>
+    lines.length > 0 ? { ...diag, remoteTailLines: lines } : diag;
   const candidateEntries = rawLines
     .map((line, index) => ({ line: String(line || ""), index }))
     .filter(({ line }) => !isBenignDiagnosticLine(line));
@@ -364,15 +421,21 @@ export function diagnoseDeploymentLogs(
     const entry = candidateEntries[i];
     if (!statusFailed && hasHealthyProgressAfter(rawLines, entry.index)) continue;
     const capacity = kvCapacityDiagnosis(entry.line, presets);
-    if (capacity) return capacity;
+    if (capacity) return withTail(capacity);
   }
   const tokenizer = tokenizerDiagnosis(safeLines);
+  let deferredTokenizer: DeploymentDiagnosis | null = null;
   if (tokenizer) {
     const latestTokIdx = [...candidateEntries].reverse().find(({ line }) =>
       TOKENIZER_PREFLIGHT.test(line) || TOKENIZER_ROOT.test(line) || TOKENIZER_CONVERSION.test(line)
     )?.index ?? -1;
-    if (statusFailed || latestTokIdx < 0 || !hasHealthyProgressAfter(rawLines, latestTokIdx)) {
-      return tokenizer;
+    const recoveredLater = latestTokIdx >= 0 && hasHealthyProgressAfter(rawLines, latestTokIdx);
+    if (!recoveredLater) {
+      return withTail(tokenizer);
+    }
+    if (statusFailed) {
+      // 失败态下若早期分词器告警之后已有健康进展，优先扫描后续致命规则，避免遮蔽显存不足/磁盘满/依赖冲突等真实死因
+      deferredTokenizer = tokenizer;
     }
   }
   for (const rule of DIAGNOSIS_RULES) {
@@ -384,7 +447,7 @@ export function diagnoseDeploymentLogs(
       if (!line) continue;
       if (!statusFailed && hasHealthyProgressAfter(rawLines, entry.index)) continue;
       if (rule.pattern.test(line) && (!rule.errorContext || rule.errorContext.test(line))) {
-        return {
+        return withTail({
           code: rule.code,
           title: rule.title,
           summary: rule.summary,
@@ -392,20 +455,25 @@ export function diagnoseDeploymentLogs(
           matchedLine: line.startsWith("[部署诊断]") ? "" : line.slice(0, 220),
           actionKind: rule.actionKind,
           actionLabel: rule.actionLabel
-        };
+        });
       }
     }
+  }
+  if (deferredTokenizer) {
+    return withTail(deferredTokenizer);
   }
 
   if (statusFailed) {
     const lastErrorLine = [...safeLines].reverse().find(isErrorMessage);
-    const missingSnapshot = !lastErrorLine && safeLines.some(line => line.includes("远端启动脚本下发成功"))
+    const missingSnapshot = !lastErrorLine && explicitTailLines.length === 0 && safeLines.some(line => line.includes("远端启动脚本下发成功"))
       && !safeLines.some(line => line.startsWith("[部署诊断]"));
-    return {
+    return withTail({
       code: "generic_fail",
       title: missingSnapshot ? "缺少失败时的日志" : "模型启动失败",
       summary: lastErrorLine
         ? "启动日志中有报错，暂时无法确定更具体的原因。"
+        : explicitTailLines.length > 0
+        ? "进程已退出，下方已保留远端启动日志末尾真实输出，便于直接定位失败原因。"
         : missingSnapshot
         ? "这条记录只保存了部署下发信息，未保存失败时的报错。"
         : "最近的启动日志没有给出具体错误原因。",
@@ -415,7 +483,7 @@ export function diagnoseDeploymentLogs(
       matchedLine: lastErrorLine?.trim().slice(0, 220) || "",
       actionKind: "workbench",
       actionLabel: "查看远端工作台"
-    };
+    });
   }
 
   return null;

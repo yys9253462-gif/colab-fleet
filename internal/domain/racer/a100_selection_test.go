@@ -28,7 +28,7 @@ func TestA100WinnerCorrectsScannedReferenceCapacity(t *testing.T) {
 	    VALUES('seen','seen','acc-r1','A100-40GB',40,'running','allocated','live',?,?,?)`, now, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,created_at) VALUES('task','test','running',?)", now); err != nil {
+	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,owner_id,created_at) VALUES('task','test','running',?,?)", env.svc.eventSource, now); err != nil {
 		t.Fatal(err)
 	}
 	res := &AllocateResult{PublicV1Beta: true, Mode: "live", GPUType: "A100-80GB", VerifiedVRAMGB: 79.16, VRAMTotalGB: 79.16, ColabEndpoint: "allocated"}

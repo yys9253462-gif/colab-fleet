@@ -175,6 +175,10 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 		if rawProxy == "" {
 			updates["default_proxy_encrypted"] = ""
 		} else {
+			// S64-A29-02：拦截将 GET /api/settings 脱敏掩码（如 http://***@host:port）原样回传覆写真实代理凭据。
+			if isMaskedProxyPlaceholder(rawProxy) {
+				return SystemSettingsOut{}, fmt.Errorf("%w: 禁止将脱敏掩码或占位符回传保存为默认出口代理，如需保留原代理请省略该字段", ErrInvalidLedgerInput)
+			}
 			if err := validateProxyURLContext(ctx, rawProxy); err != nil {
 				return SystemSettingsOut{}, err
 			}
@@ -237,28 +241,45 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 				return txErr
 			}
 			defer tx.Rollback()
-			txUpdates := make(map[string]any, len(updates)+1)
+			// 先按字典序写入所有小于 "webhooks" 的键，再锁定并校验告警通道行，最后按字典序写入 "webhooks"、"webhooks_revision"
+			// 及剩余键，确保 PostgreSQL 并发多键更新时所有 system_settings 行锁严格遵循全局字典序，杜绝 AB-BA 死锁（40P01）。
+			var beforeKeys []string
+			tailUpdates := make(map[string]any, len(updates)+2)
+			auditKeys := make([]string, 0, len(updates)+1)
 			for k, v := range updates {
-				txUpdates[k] = v
+				auditKeys = append(auditKeys, k)
+				if req.Webhooks != nil && k < "webhooks" {
+					beforeKeys = append(beforeKeys, k)
+				} else {
+					tailUpdates[k] = v
+				}
+			}
+			slices.Sort(beforeKeys)
+			for _, k := range beforeKeys {
+				if err := upsertSettingInTx(ctx, tx, k, updates[k], nowISO); err != nil {
+					return err
+				}
 			}
 			if req.Webhooks != nil {
-				channels, err := s.prepareWebhooksInTx(ctx, tx, *req.Webhooks, req.ExpectedWebhooksRevision, nowISO)
+				channels, nextRev, err := s.prepareWebhooksInTx(ctx, tx, *req.Webhooks, req.ExpectedWebhooksRevision, nowISO)
 				if err != nil {
 					return err
 				}
-				txUpdates["webhooks"] = channels
+				tailUpdates["webhooks"] = channels
+				tailUpdates[webhookRevisionKey] = nextRev
+				auditKeys = append(auditKeys, "webhooks")
 			}
-			// 按字典序确定性写键，彻底消除 PostgreSQL 并发多键更新时的 AB-BA 行锁死锁（40P01）。
-			keys := make([]string, 0, len(txUpdates))
-			for k := range txUpdates {
-				keys = append(keys, k)
+			tailKeys := make([]string, 0, len(tailUpdates))
+			for k := range tailUpdates {
+				tailKeys = append(tailKeys, k)
 			}
-			slices.Sort(keys)
-			for _, k := range keys {
-				if err := upsertSettingInTx(ctx, tx, k, txUpdates[k], nowISO); err != nil {
+			slices.Sort(tailKeys)
+			for _, k := range tailKeys {
+				if err := upsertSettingInTx(ctx, tx, k, tailUpdates[k], nowISO); err != nil {
 					return err
 				}
 			}
+			slices.Sort(auditKeys)
 			// 回执和写入来自同一事务，配置无法读出时也不会留下已提交的部分修改。
 			view, err := s.readSettings(ctx, tx)
 			if err != nil {
@@ -268,7 +289,7 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 				return err
 			}
 			saved = view
-			changedKeys = keys
+			changedKeys = auditKeys
 			return nil
 		})
 		if err != nil {
@@ -579,6 +600,9 @@ func validateProxyURLContext(ctx context.Context, raw string) error {
 					return fmt.Errorf("%w: 安全策略禁止将解析至云元数据、保留地址或本机回环的域名配置为默认出口代理", ErrInvalidLedgerInput)
 				}
 			}
+		} else {
+			slog.Warn("默认出口代理域名解析预检未命中解析结果，已按配置放行，请确认代理域名在运行环境可达",
+				"host", host, "reason", core.RedactSecrets(err.Error()))
 		}
 	}
 	return nil
@@ -701,6 +725,26 @@ func isDisallowedProxyIP(addr netip.Addr) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func isMaskedProxyPlaceholder(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if s == "***" || s == "****" || strings.Contains(s, "[已脱敏]") {
+		return true
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.User == nil {
+		return false
+	}
+	user := u.User.Username()
+	pwd, hasPwd := u.User.Password()
+	if strings.Contains(user, "***") || (hasPwd && strings.Contains(pwd, "***")) {
+		return true
 	}
 	return false
 }

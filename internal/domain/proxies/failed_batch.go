@@ -49,10 +49,30 @@ func (s *Service) ApplyFailedNodeBatch(ctx context.Context, in FailedNodeBatchIn
 			return err
 		}
 		defer tx.Rollback()
-		// 与订阅刷新、逐条删除采用相同锁顺序，避免多订阅并发操作形成反向等待。
+		// 与订阅刷新、逐条删除、批量测活采用相同锁顺序（先父订阅，再子表按主键 id ASC FOR UPDATE），杜绝 PG 40P01 死锁。
 		if s.store.Dialect == db.DialectPostgres {
 			if err = lockBatchSubscriptions(ctx, tx, ids); err != nil {
 				return err
+			}
+			for group := range slices.Chunk(ids, 256) {
+				placeholders, args := batchArgs(group)
+				lockRows, lockErr := tx.QueryContext(ctx, "SELECT id FROM proxy_nodes WHERE id IN ("+placeholders+") ORDER BY id ASC FOR UPDATE", args...)
+				if lockErr != nil {
+					return lockErr
+				}
+				for lockRows.Next() {
+					var dummy string
+					if scanErr := lockRows.Scan(&dummy); scanErr != nil {
+						_ = lockRows.Close()
+						return scanErr
+					}
+				}
+				if closeErr := lockRows.Close(); closeErr != nil {
+					return closeErr
+				}
+				if rowsErr := lockRows.Err(); rowsErr != nil {
+					return rowsErr
+				}
 			}
 		}
 		now := core.UTCNowISO()

@@ -68,8 +68,8 @@ type DistLock interface {
 }
 
 type memorySubEntry struct {
-	sendMu sync.Mutex
-	stop   func() bool
+	pipe *priorityPipe
+	stop func() bool
 }
 
 type memoryLockEntry struct {
@@ -81,7 +81,7 @@ type memoryLockEntry struct {
 // 锁获取顺序约定：始终先持 mu（读锁或写锁），必要时再持 lockMu，严禁反向加锁。
 type MemoryBus struct {
 	mu          sync.RWMutex
-	subscribers map[string]map[chan Event]*memorySubEntry
+	subscribers map[string]map[*priorityPipe]*memorySubEntry
 	lockMu      sync.Mutex
 	locks       map[string]memoryLockEntry
 	closed      bool
@@ -96,7 +96,7 @@ type MemoryBus struct {
 // NewMemoryBus 创建内存版事件总线与互斥锁实例。
 func NewMemoryBus() *MemoryBus {
 	return &MemoryBus{
-		subscribers: make(map[string]map[chan Event]*memorySubEntry),
+		subscribers: make(map[string]map[*priorityPipe]*memorySubEntry),
 		locks:       make(map[string]memoryLockEntry),
 		closeCh:     make(chan struct{}),
 	}
@@ -141,16 +141,14 @@ func (b *MemoryBus) Publish(_ context.Context, topic string, payload []byte) err
 		return fmt.Errorf("事件发布失败：%w", ErrBusClosed)
 	}
 	subs := b.subscribers[cleanTopic]
-	for ch, sub := range subs {
-		// 同一订阅的保底优先级淘汰与入队为一个原子操作，绝不让普通高频日志顶掉已排队的终态/高危/控制事件。
-		sub.sendMu.Lock()
-		deliverEventPriority(ch, ev, func(dropped Event, protected bool) {
+	for _, sub := range subs {
+		// 单向优先队列保底投递：严格保证并发消费者 FIFO 顺序，绝不让普通高频日志顶掉受保护/高危/控制事件。
+		sub.pipe.enqueue(ev, func(dropped Event, protected bool) {
 			b.discarded.Add(1)
 			if protected && shouldLogThrottled(&b.lastProtectedWarnSec, 10) {
 				slog.Warn("内存事件总线慢消费者积压严重，被迫淘汰受保护事件", "topic", dropped.Topic, "discarded_total", b.discarded.Load())
 			}
 		})
-		sub.sendMu.Unlock()
 	}
 	return nil
 }
@@ -172,37 +170,38 @@ func (b *MemoryBus) SubscribeReady(ctx context.Context, topic string) (<-chan Ev
 
 func (b *MemoryBus) subscribeInternal(ctx context.Context, topic string, failOnCancelledCtx bool) (<-chan Event, func(), error) {
 	cleanTopic := strings.TrimSpace(topic)
-	ch := make(chan Event, channelBufSizeForTopic(cleanTopic))
+	closedCh := func() chan Event {
+		c := make(chan Event)
+		close(c)
+		return c
+	}
 	if b == nil {
-		close(ch)
-		return ch, func() {}, fmt.Errorf("内存%w", ErrBusClosed)
+		return closedCh(), func() {}, fmt.Errorf("内存%w", ErrBusClosed)
 	}
 	if cleanTopic == "" {
-		close(ch)
-		return ch, func() {}, errors.New("订阅事件的主题名称不能为空")
+		return closedCh(), func() {}, errors.New("订阅事件的主题名称不能为空")
 	}
 	if ctx != nil && ctx.Err() != nil {
-		close(ch)
 		if failOnCancelledCtx {
-			return ch, func() {}, ctx.Err()
+			return closedCh(), func() {}, ctx.Err()
 		}
-		return ch, func() {}, nil
+		return closedCh(), func() {}, nil
 	}
 
-	entry := &memorySubEntry{}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		close(ch)
-		return ch, func() {}, fmt.Errorf("内存%w", ErrBusClosed)
+		return closedCh(), func() {}, fmt.Errorf("内存%w", ErrBusClosed)
 	}
+	pipe := newPriorityPipe(channelBufSizeForTopic(cleanTopic))
+	entry := &memorySubEntry{pipe: pipe}
 	if b.subscribers == nil {
-		b.subscribers = make(map[string]map[chan Event]*memorySubEntry)
+		b.subscribers = make(map[string]map[*priorityPipe]*memorySubEntry)
 	}
 	if b.subscribers[cleanTopic] == nil {
-		b.subscribers[cleanTopic] = make(map[chan Event]*memorySubEntry)
+		b.subscribers[cleanTopic] = make(map[*priorityPipe]*memorySubEntry)
 	}
-	b.subscribers[cleanTopic][ch] = entry
+	b.subscribers[cleanTopic][pipe] = entry
 	b.mu.Unlock()
 
 	var once sync.Once
@@ -210,11 +209,12 @@ func (b *MemoryBus) subscribeInternal(ctx context.Context, topic string, failOnC
 		once.Do(func() {
 			b.mu.Lock()
 			var stopFn func() bool
+			var toClose *priorityPipe
 			if subs := b.subscribers[cleanTopic]; subs != nil {
-				if e, ok := subs[ch]; ok {
+				if e, ok := subs[pipe]; ok {
 					stopFn = e.stop
-					delete(subs, ch)
-					close(ch)
+					toClose = e.pipe
+					delete(subs, pipe)
 				}
 				if len(subs) == 0 {
 					delete(b.subscribers, cleanTopic)
@@ -224,13 +224,16 @@ func (b *MemoryBus) subscribeInternal(ctx context.Context, topic string, failOnC
 			if stopFn != nil {
 				stopFn()
 			}
+			if toClose != nil {
+				toClose.close()
+			}
 		})
 	}
 
 	if ctx != nil && ctx.Done() != nil {
 		stopAfter := context.AfterFunc(ctx, cleanup)
 		b.mu.Lock()
-		if subs := b.subscribers[cleanTopic]; subs != nil && subs[ch] == entry {
+		if subs := b.subscribers[cleanTopic]; subs != nil && subs[pipe] == entry {
 			entry.stop = stopAfter
 			b.mu.Unlock()
 		} else {
@@ -239,7 +242,7 @@ func (b *MemoryBus) subscribeInternal(ctx context.Context, topic string, failOnC
 		}
 	}
 
-	return ch, cleanup, nil
+	return pipe.channel(), cleanup, nil
 }
 
 // TryLock 尝试以指定租期获取进程内互斥锁，内置随机持有者令牌防过期误删新锁并惰性回收已过期锁键。
@@ -338,18 +341,22 @@ func (b *MemoryBus) Close() error {
 		})
 	}
 	var stops []func() bool
+	var pipes []*priorityPipe
 	for topic, subs := range b.subscribers {
-		for ch, e := range subs {
+		for pipe, e := range subs {
 			if e != nil && e.stop != nil {
 				stops = append(stops, e.stop)
 			}
-			close(ch)
+			pipes = append(pipes, pipe)
 		}
 		delete(b.subscribers, topic)
 	}
 	b.mu.Unlock()
 	for _, stopFn := range stops {
 		stopFn()
+	}
+	for _, pipe := range pipes {
+		pipe.close()
 	}
 	b.wg.Wait()
 	return nil

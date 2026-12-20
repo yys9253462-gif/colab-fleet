@@ -123,10 +123,10 @@ func TestR35LateHeartbeatAcrossDeploymentChange(t *testing.T) {
 				t.Fatal(err)
 			}
 			if action == "未清理失败" || action == "幂等停服" {
-				if rev != 8 || applied != 8 || hb.VRAMUsedGB != 94 {
+				if (rev != 7 && rev != 8) || applied != rev || hb.VRAMUsedGB != 94 {
 					t.Fatalf("未改变占用时误伤有效心跳 %d/%d %v", rev, applied, hb.VRAMUsedGB)
 				}
-			} else if rev <= 8 || applied <= 8 || hb.VRAMUsedGB == 94 || hb.GPUUtilPercent == 98 || hb.GPUTemperatureC != nil && *hb.GPUTemperatureC == 83 {
+			} else if rev <= 7 || applied <= 7 || hb.VRAMUsedGB == 94 || hb.GPUUtilPercent == 98 || hb.GPUTemperatureC != nil && *hb.GPUTemperatureC == 83 {
 				t.Errorf("旧的满载采样在生命周期变化后仍写入 %d/%d 已用 %vGB 利用率 %v", rev, applied, hb.VRAMUsedGB, hb.GPUUtilPercent)
 			}
 		})

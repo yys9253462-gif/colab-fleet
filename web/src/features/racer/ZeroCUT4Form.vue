@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { HeartPulse, Info, LoaderCircle, TriangleAlert, UserRound, Zap } from "lucide-vue-next";
 import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
 import HardwareRecheck from "../accounts/HardwareRecheck.vue";
@@ -15,12 +15,24 @@ const props = defineProps<{
   loading: boolean;
   unavailable: boolean;
   pending: boolean;
+  initialAccountId?: string;
 }>();
 const emit = defineEmits<{ submit: [accountId: string, autoKeepAlive: boolean]; sync: [id: string] }>();
 const ui = useUiStore();
 const accountId = ref("");
 const autoKeepAlive = ref(true);
 const selected = computed(() => props.accounts.find((account) => account.id === accountId.value));
+
+watch(
+  () => [props.initialAccountId, props.accounts] as const,
+  ([initialId, list]) => {
+    if (!initialId) return;
+    if (list.some((account) => account.id === initialId)) {
+      accountId.value = initialId;
+    }
+  },
+  { immediate: true }
+);
 </script>
 
 <template>

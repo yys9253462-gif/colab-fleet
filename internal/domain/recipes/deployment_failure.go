@@ -5,9 +5,14 @@ import (
 	"strings"
 )
 
-const failurePrefix = "[部署诊断] "
+const (
+	failurePrefix         = "[部署诊断] "
+	failureLogTailHeading = "--- 远端启动日志末尾（已脱敏） ---"
+	failureLogTailLimit   = 20
+)
 
-// 日志来自远端。只归档固定文案及已识别的数值，不持久化命令、地址、环境变量和异常原文。
+// 日志来自远端。命中已确认规则时仅归档固定中文摘要及已识别数值；
+// 若未命中任何预置白名单规则，则附加严格脱敏后的最后最多 20 行真实错误日志，彻底消除诊断黑洞。
 var (
 	kvCapacityError  = regexp.MustCompile(`(?i)GiB\s+(?:of\s+)?KV cache is needed|larger than the maximum number of tokens that can be stored in KV cache|no available memory for the cache blocks|not enough KV cache memory`)
 	kvRequest        = regexp.MustCompile(`(?i)max(?:imum)? (?:seq|model) len(?:gth)?\s*\(([0-9]{1,9})\)`)
@@ -19,6 +24,7 @@ var (
 	benignDiagnosticLine  = regexp.MustCompile(`(?i)^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b|\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+/\d+)\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang)\b`)
 	engineArgsObjectDump  = regexp.MustCompile(`\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(`)
 	explicitExceptionLine = regexp.MustCompile(`(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:`)
+	loopbackAddrRedactor  = regexp.MustCompile(`(?i)\b(?:https?://)?(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d{1,5})?\b`)
 )
 
 func kvFailureSummary(line string) string {
@@ -50,19 +56,24 @@ var probeFailureRules = []struct {
 	{regexp.MustCompile(`(?i)free memory on device[^,\n{};]{0,100}less than[^,\n{};]{0,100}gpu memory utilization`), "可用显存低于引擎配置的显存占用目标。"},
 	{regexp.MustCompile(`(?i)no space left on device|disk quota exceeded|磁盘空间不足拦截`), "磁盘空间不足。"},
 	{regexp.MustCompile(`(?i)address already in use|eaddrinuse|errno 98\b`), "端口已被占用。"},
-	{regexp.MustCompile(`(?i)gatedrepoerror|cannot access gated repo|401 client error|403 client error`), "模型仓库拒绝访问。"},
+	{regexp.MustCompile(`(?i)gatedrepoerror|cannot access gated repo|门控模型拦截|401 client error|403 client error`), "模型仓库拒绝访问。"},
+	{regexp.MustCompile(`(?i)429\s+too\s+many\s+requests|too\s+many\s+requests|cas\s+client\s+error|rate\s+limit\s+exceeded`), "HuggingFace 匿名拉取触发 429 限速，已支持自动退避并回退标准 HTTP 通道；建议在系统设置中配置免费 HF_TOKEN 提速。"},
 	{regexp.MustCompile(`(?i)404 client error|repositorynotfounderror|repository not found`), "目标模型仓库不存在或已被移除，请核对仓库标识拼写与访问权限。"},
-	{regexp.MustCompile(`(?i)requires a different python:\s*[^\n]+|python version\s*[^\n]*(?:not supported|incompatible|required)|unsupported python version`), "目标节点 Python 版本与推理引擎要求不兼容，请切换为面板内置兼容环境或升级至最新版本后重试。"},
-	{regexp.MustCompile(`(?i)compute capability\s*>=\s*8\.0|不支持\s*gptq-?marlin|gptq[_ -]?marlin[^,\n{};]{0,80}(?:not supported|requires|sm_?80)`), "目标显卡算力架构不满足该模型要求（需 Ampere sm_80 及以上，不支持 T4），请更换 L4/A100/G4 显卡后重试。"},
+	{regexp.MustCompile(`(?i)requires a different python:\s*[^\n]+|python version\s*[^\n]*(?:not supported|incompatible|required)|unsupported python version|python\s*版本不兼容|需要\s*python\s*3\.|虚拟环境.*失败|独立隔离环境`), "目标节点 Python 版本与推理引擎要求不兼容，请切换为面板内置兼容环境或升级至最新版本后重试。"},
+	{regexp.MustCompile(`(?i)compute capability\s*>=\s*8\.0|不支持\s*gptq-?marlin|gptq[_ -]?marlin[^,\n{};]{0,80}(?:not supported|requires|sm_?80)`), "目标显卡算力架构不满足该模型要求（需 Ampere sm_80 及以上，不支持 T4/V100/P100/RTX 20xx），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）后重试。"},
 	{regexp.MustCompile(`(?i)转写需要\s*ffmpeg|ffmpeg[^,\n{};]{0,40}(?:not found|未安装|is required)`), "目标节点缺少 FFmpeg，语音转写服务无法启动，请先在节点安装 FFmpeg 后重试。"},
 	{regexp.MustCompile(`(?i)未找到\s*sgl-?omni|sgl-?omni\s*:\s*(?:command )?not found`), "节点未找到 sgl-omni 推理引擎入口，请检查 sglang-omni 独立虚拟环境是否安装完整。"},
 	{regexp.MustCompile(`(?i)torch\s*cuda\s*异常|torch\.cuda\.is_available\(\)\s*(?:is\s*)?false|found no nvidia driver on your system|cuda initialization:\s*unexpected error`), "PyTorch CUDA 运行环境初始化异常或未检测到可用 GPU 驱动，请核对节点显卡与 CUDA 驱动状态。"},
 	{regexp.MustCompile(`(?i)resolutionimpossible|dealing-with-dependency-conflicts|no solution found when resolving dependencies|conflicting dependencies`), "推理引擎 Python 依赖版本存在冲突（依赖解析失败），请升级面板至最新版本或清理节点隔离环境后重试。"},
-	{regexp.MustCompile(`(?i)modulenotfounderror:|no module named|importerror:|no matching distribution found`), "引擎依赖安装或导入失败。"},
+	{regexp.MustCompile(`(?i)modulenotfounderror:|no module named|importerror:`), "引擎依赖安装或导入失败。"},
 	{regexp.MustCompile(`(?i)no kernel image is available|cuda driver version is insufficient|unsupported gpu compute capability`), "显卡架构或驱动不兼容。"},
 	{regexp.MustCompile(`(?i)(?:invalid\s+choice[^,\n{};]{0,80}(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^,\n{};]{0,80}invalid\s+choice|\b(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)\b[^,\n{};]{0,80}\b(?:not\s+registered|not\s+found|unsupported|invalid)\b|\b(?:invalid|unsupported|unknown)\s+(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)\b|unrecognized\s+arguments:[^,\n{};]{0,120}(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))`), "工具或思考解析器参数与当前推理引擎版本不兼容，请更新引擎或调整配方中的解析器配置。"},
+	{regexp.MustCompile(`(?i)(?:no\s+such\s+option:\s*--?[a-z0-9_-]+|unrecognized\s+arguments:\s*--?[a-z0-9_-]+)`), "启动参数与当前推理引擎版本不兼容，请更新引擎或核对部署参数。"},
+	{regexp.MustCompile(`(?i)(?:ensurepip[^\n]{0,80}non-zero exit status|创建独立隔离虚拟环境失败)`), "目标节点 Python 虚拟环境初始化失败（ensurepip/venv 异常），请确认节点已安装 uv 或切换兼容环境后重试。"},
 	{regexp.MustCompile(`(?i)(?:requires\s+--jinja|failed\s+to\s+parse\s+chat\s+template|error\s+rendering\s+chat\s+template|\bchat[_ ]template\b[^,\n{};]{0,80}\b(?:does\s+not\s+support|not\s+supported|invalid|syntax\s+error)\b)`), "聊天模板或 Jinja 工具调用配置异常，请检查模型内嵌模板或切换兼容模板后重试。"},
 	{regexp.MustCompile(`(?i)oomkilled|out of memory: killed process`), "系统内存不足，进程被系统终止。"},
+	// 通用缺包报错优先级低于精确依赖冲突/Python版本/架构规则，防止尾部通用 pip 报错遮蔽上游精确根因。
+	{regexp.MustCompile(`(?i)no matching distribution found`), "引擎依赖安装或导入失败。"},
 }
 
 // 下载中断或清理阶段的进程退出经常跟在具体根因之后，只用作次级证据。
@@ -70,18 +81,25 @@ var secondaryFailureRules = []struct {
 	pattern *regexp.Regexp
 	reason  string
 }{
-	{regexp.MustCompile(`(?i)readtimeouterror|connecttimeouterror|connectionreseterror|failed to establish a new connection`), "网络连接中断或下载超时。"},
+	{regexp.MustCompile(`(?i)readtimeouterror|connecttimeouterror|connectionreseterror|failed to establish a new connection|权重下载异常退出`), "网络连接中断或下载超时。"},
 	{regexp.MustCompile(`(?i)\bkilled\b|exit\s+(?:code|status)\s*[:=]?\s*137\b|\bsigkill\b`), "进程被强制终止，原因待核实。"},
 }
 
-func deploymentFailureReason(p LiveProbeParsed) string {
+func classifyDeploymentFailure(p LiveProbeParsed) (string, bool) {
 	if p.HTTPCode == 200 {
 		// 已响应但模型身份不一致，不能用另一个服务的日志推断失败原因。
-		return "模型不匹配，端口返回的模型与部署目标不一致。"
+		return "模型不匹配，端口返回的模型与部署目标不一致。", true
 	}
-	bestSecondary := len(secondaryFailureRules)
-	for i := len(p.Logs) - 1; i >= 0; i-- {
-		line := p.Logs[i]
+	// 优先基于截断前的完整脱敏日志归因，避免长日志场景下先截 20 行导致根因丢失。
+	scanLogs := p.rawLogs
+	if len(scanLogs) == 0 {
+		scanLogs = p.Logs
+	}
+	// 先过滤掉良性 INFO/DEBUG 与参数回显行，再按规则优先级由高到低匹配（同规则内优先命中较晚行），
+	// 防止尾部通用报错（如 No matching distribution found）遮蔽前文的精确根因（如 ResolutionImpossible）。
+	candidates := make([]string, 0, len(scanLogs))
+	for i := len(scanLogs) - 1; i >= 0; i-- {
+		line := scanLogs[i]
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" ||
 			strings.HasPrefix(trimmed, "[自检警告]") || strings.HasPrefix(trimmed, "[自检提示]") ||
@@ -91,7 +109,7 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 			continue
 		}
 		if kvCapacityError.MatchString(line) {
-			return kvFailureSummary(line)
+			return kvFailureSummary(line), true
 		}
 		if matched := tokenizerFailure.FindString(line); matched != "" {
 			// 只归档启动器明确给出的故障阶段，不保留 Pydantic 输入参数或远端地址。
@@ -99,28 +117,76 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 			if strings.HasPrefix(matched, "[分词器") {
 				for _, reason := range []string{"无法下载兼容分词器", "兼容分词器文件校验失败", "兼容分词器加载失败"} {
 					if strings.Contains(line, reason) {
-						return summary + reason + "。"
+						return summary + reason + "。", true
 					}
 				}
 			}
-			return summary + "请核对分词器文件、格式和依赖版本。"
+			return summary + "请核对分词器文件、格式和依赖版本。", true
 		}
-		for _, rule := range probeFailureRules {
+		candidates = append(candidates, line)
+	}
+	for _, rule := range probeFailureRules {
+		for _, line := range candidates {
 			if rule.pattern.MatchString(line) {
-				return rule.reason
-			}
-		}
-		for idx, rule := range secondaryFailureRules[:bestSecondary] {
-			if rule.pattern.MatchString(line) {
-				bestSecondary = idx
-				break
+				return rule.reason, true
 			}
 		}
 	}
-	if bestSecondary < len(secondaryFailureRules) {
-		return secondaryFailureRules[bestSecondary].reason
+	for _, rule := range secondaryFailureRules {
+		for _, line := range candidates {
+			if rule.pattern.MatchString(line) {
+				return rule.reason, true
+			}
+		}
 	}
-	return "进程已退出，探针未捕获可确认的具体错误。"
+	return "进程已退出，探针未捕获可确认的具体错误。", false
+}
+
+func deploymentFailureReason(p LiveProbeParsed) string {
+	reason, _ := classifyDeploymentFailure(p)
+	return reason
+}
+
+func sanitizeFailureTailLine(line string) string {
+	s := strings.TrimSpace(redactSecrets(line))
+	if s == "" || s == "--- 日志末尾 ---" || s == failureLogTailHeading {
+		return ""
+	}
+	s = loopbackAddrRedactor.ReplaceAllString(s, "[本地服务地址]")
+	if runes := []rune(s); len(runes) > 300 {
+		s = string(runes[:300]) + "..."
+	}
+	return s
+}
+
+// deploymentFailureEvidenceLines 返回用于持久化至 logs_json 与前端展示的失败证据行。
+// 命中明确规则时只归档简洁中文摘要；未命中任何规则时保留并脱敏远端启动日志最后最多 20 行真实输出，根治诊断黑洞。
+func deploymentFailureEvidenceLines(p LiveProbeParsed) (string, []string) {
+	reason, matched := classifyDeploymentFailure(p)
+	summary := failurePrefix + reason
+	if matched || p.HTTPCode == 200 {
+		return reason, []string{summary}
+	}
+	src := p.rawLogs
+	if len(src) == 0 {
+		src = p.Logs
+	}
+	cleaned := make([]string, 0, len(src))
+	for _, line := range src {
+		if c := sanitizeFailureTailLine(line); c != "" {
+			cleaned = append(cleaned, c)
+		}
+	}
+	if len(cleaned) == 0 {
+		return reason, []string{summary}
+	}
+	if len(cleaned) > failureLogTailLimit {
+		cleaned = cleaned[len(cleaned)-failureLogTailLimit:]
+	}
+	out := make([]string, 0, len(cleaned)+2)
+	out = append(out, summary, failureLogTailHeading)
+	out = append(out, cleaned...)
+	return reason, out
 }
 
 // 远端探针把关键报错放在分隔行之前。优先保留这些报错，其余位置留给末尾输出。

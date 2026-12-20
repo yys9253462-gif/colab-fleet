@@ -11,11 +11,12 @@ export NEXUS_GGUF_NGL="{{NGL}}"
 export NEXUS_GGUF_PORT="{{PORT}}"
 export NEXUS_GGUF_CHAT_TEMPLATE="{{CHAT_TEMPLATE}}"
 export NEXUS_GGUF_DISABLE_JINJA="{{DISABLE_JINJA}}"
-export HF_XET_HIGH_PERFORMANCE="1"
+export NEXUS_REQUIRED_DISK_GB="{{REQUIRED_DISK_GB}}" NEXUS_CURRENT_REPO="{{MODEL_ID}}"
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 {{HF_ENV}}
+if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
 {{RUN_DIR}}
 {{PORT_GUARD_BLOCK}}
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_gguf_runner_${NEXUS_GGUF_PORT}.sh"
@@ -29,9 +30,11 @@ set -f
 umask 077
 echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_GGUF_PORT}.pid" 2>/dev/null || true
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
-export HF_XET_HIGH_PERFORMANCE="1"
+if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
+{{DISK_RECLAIM_BLOCK}}
+_nexus_disk_reclaim
 
 # 注入 Colab CUDA 12/13 驱动与共享库路径，局部允许通配符展开并立即恢复 set -f
 __nexus_export_cuda_libs() {
@@ -55,14 +58,8 @@ __nexus_llama_server_usable() {
   [ "$_NEXUS_LLAMA_USABLE" = "1" ]
 }
 __nexus_llama_lock_path() {
-  local _base="${NEXUS_RUN_DIR}"
-  if [ -d "/opt/nexus-llama" ] && [ ! -L "/opt/nexus-llama" ] && [ -O "/opt/nexus-llama" ] && [ -w "/opt/nexus-llama" ]; then
-    _base="/opt/nexus-llama"
-  elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.local/opt/nexus-llama" ] && [ ! -L "${HOME}/.local/opt/nexus-llama" ] && [ -O "${HOME}/.local/opt/nexus-llama" ]; then
-    _base="${HOME}/.local/opt/nexus-llama"
-  fi
-  # 使用独立启动器阶段锁文件，与 gguf_installer.py 内部锁文件隔离，杜绝父子进程自死锁。
-  printf '%s/.nexus_llama_launcher.lock' "$_base"
+  # 锁文件始终固定落在 NEXUS_RUN_DIR，杜绝 /opt/nexus-llama 初创前后形成双路径锁脑裂，并避免被安装器旧物清理误删。
+  printf '%s/.nexus_llama_launcher.lock' "${NEXUS_RUN_DIR}"
 }
 __nexus_export_cuda_libs
 
@@ -146,7 +143,7 @@ python3 -c "import huggingface_hub" >/dev/null 2>&1 || python3 -m pip install --
 if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then
   (command -v uv >/dev/null 2>&1 && uv pip install --system hf_transfer) || python3 -m pip install --prefer-binary --timeout 60 -q hf_transfer || true
 fi
-export HF_XET_HIGH_PERFORMANCE="1"
+if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
 if python3 -c "import hf_transfer" >/dev/null 2>&1; then
   export HF_HUB_ENABLE_HF_TRANSFER="1"
 else

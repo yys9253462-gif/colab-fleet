@@ -90,6 +90,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		return NodeResetResponse{}, err
 	}
 	out := NodeResetResponse{NodeID: cleanID, ClearedCache: req.ClearCache, Logs: []string{}}
+	remainingUnknown := false
 
 	if mode == string(core.ModeLive) {
 		if s.executor == nil {
@@ -125,6 +126,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		}
 		out.KilledProcesses = parsed.KilledProcesses
 		out.RemainingGPUProcess = parsed.RemainingGPUProcess
+		remainingUnknown = parsed.RemainingGPUUnknown
 		out.VRAMUsedGB, out.VRAMTotalGB = parsed.VRAMUsedGB, parsed.VRAMTotalGB
 		out.Logs = parsed.Logs
 	} else {
@@ -136,9 +138,9 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 	s.bumpNodeEpoch(cleanID)
 	ctx, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer finish()
-	// 没有读数时清除重置前的残留占用，不标成实测零值；不猜测仍有进程的外部显存。
+	// 没有读数且确认非采集失败（unknown）且 0 残留进程时清除重置前的残留占用；采集失败时绝不误清零外部显存。
 	var resetUsed any = out.VRAMUsedGB
-	if out.VRAMUsedGB == nil && out.RemainingGPUProcess == 0 {
+	if out.VRAMUsedGB == nil && !remainingUnknown && out.RemainingGPUProcess == 0 {
 		resetUsed = 0
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -184,7 +186,7 @@ WHERE id = ? AND mode = ? AND status IN ('running', 'warm')`,
 			if _, settleErr := s.settleGPUChange(fallbackCtx, cleanID, mode, deps); settleErr == nil {
 				// 兜底停服成功后尽力将陈旧显存标记为未观测（无残留进程时清零），防止空卡被旧高显存锁死。
 				vramCleared := false
-				if out.RemainingGPUProcess == 0 {
+				if !remainingUnknown && out.RemainingGPUProcess == 0 {
 					if _, clrErr := s.store.SQL.ExecContext(fallbackCtx, `UPDATE pool_nodes
 SET vram_used_gb = 0, vram_used_observed = FALSE, gpu_util_percent = 0, gpu_util_observed = FALSE, gpu_temperature_c = NULL, updated_at = ?
 WHERE id = ? AND mode = ? AND status IN ('running', 'warm')`, core.UTCNowISO(), cleanID, mode); clrErr == nil {
@@ -234,6 +236,7 @@ type nodeResetParsed struct {
 	KillingStarted      bool
 	KilledProcesses     int
 	RemainingGPUProcess int
+	RemainingGPUUnknown bool
 	VRAMUsedGB          *float64
 	VRAMTotalGB         *float64
 	Logs                []string
@@ -245,7 +248,7 @@ func (s *Service) settleResetTelemetryOnFailure(ctx context.Context, nodeID, mod
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	var resetUsed any = parsed.VRAMUsedGB
-	if parsed.VRAMUsedGB == nil && parsed.RemainingGPUProcess == 0 {
+	if parsed.VRAMUsedGB == nil && !parsed.RemainingGPUUnknown && parsed.RemainingGPUProcess == 0 {
 		resetUsed = 0
 	}
 	var revision int64
@@ -298,7 +301,13 @@ func parseNodeResetOutput(stdout string) nodeResetParsed {
 		case strings.HasPrefix(line, "__NEXUS_RESET_KILLED__:"):
 			p.KilledProcesses, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_RESET_KILLED__:")))
 		case strings.HasPrefix(line, "__NEXUS_RESET_REMAINING__:"):
-			p.RemainingGPUProcess, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_RESET_REMAINING__:")))
+			rawRem := strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_RESET_REMAINING__:"))
+			if v, err := strconv.Atoi(rawRem); err == nil && v >= 0 {
+				p.RemainingGPUProcess = v
+				p.RemainingGPUUnknown = false
+			} else {
+				p.RemainingGPUUnknown = true
+			}
 		case strings.HasPrefix(line, "__NEXUS_RESET_GPU__:"):
 			parts := strings.Split(strings.TrimPrefix(line, "__NEXUS_RESET_GPU__:"), ",")
 			if len(parts) >= 2 {

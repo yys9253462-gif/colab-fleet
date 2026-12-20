@@ -95,12 +95,18 @@ func probePort80Symptom(ctx context.Context, ip string, sites []localSite) strin
 		if loc != nil {
 			target = loc.Scheme + "://" + loc.Host
 		}
-		if loc != nil && loc.Scheme == "https" && loc.Hostname() == ip && site.httpsAddr != "" {
+		if loc != nil && loc.Scheme == "https" && loc.Hostname() == ip && (loc.Port() == "" || loc.Port() == "443") && site.httpsAddr != "" {
+			if ctx.Err() != nil {
+				return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s（外层诊断上下文已超时或取消，未继续探测 443）", srvNote, status, target)
+			}
 			// 为 443 端口探测分配独立 2 秒子上下文，避免复用已近耗尽的 80 探测上下文导致误诊。
 			httpsCtx, httpsCancel := context.WithTimeout(ctx, 2*time.Second)
 			httpsErr := probeHTTPSHandshake(httpsCtx, ip, site.httpsAddr, probePath)
 			httpsCancel()
 			if httpsErr != nil {
+				if ctx.Err() != nil {
+					return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s（外层诊断上下文已超时或取消，未完成 443 探测）", srvNote, status, target)
+				}
 				return classifyHTTPSProbeSymptom(srvNote, status, target, httpsErr)
 			}
 			return fmt.Sprintf("80 端口%s返回 HTTP %d 跳转至 %s，但未提供静态验证文件", srvNote, status, target)

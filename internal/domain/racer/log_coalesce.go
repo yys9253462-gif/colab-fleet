@@ -300,13 +300,18 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 			}
 		}
 	}
-	for i, ev := range logs {
-		if ev.Type == "account_isolated" && first[ev.AccountID] == i {
+	// 优先保留各账号最新状态（如 account_resumed / 最新隔离态），再用剩余名额保留各账号首次隔离原因与普通尾部日志，
+	// 防止账号数接近 limit 时旧的首次隔离把最新已恢复状态裁掉导致前端永久错显「已隔离」。
+	for i := len(logs) - 1; limit > 0 && i >= 0; i-- {
+		if idx, ok := states[logs[i].AccountID]; ok && idx == i {
 			pin(i)
 		}
 	}
-	for i := len(logs) - 1; limit > 0 && i >= 0; i-- {
-		if idx, ok := states[logs[i].AccountID]; ok && idx == i {
+	for i, ev := range logs {
+		if limit <= 0 {
+			break
+		}
+		if ev.Type == "account_isolated" && first[ev.AccountID] == i {
 			pin(i)
 		}
 	}

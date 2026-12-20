@@ -4,6 +4,7 @@ package accounts
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -389,33 +390,66 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 			return txErr
 		}
 		defer tx.Rollback()
-		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
-			return err
+		var curTotalGranted float64
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT cu_total_granted FROM accounts WHERE id = ?`+s.accountWriteLock(),
+			cleanAcc,
+		).Scan(&curTotalGranted); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return scanErr
 		}
-		// 先按当前时刻落库到期清零，本周期手工批次的到期额随之抵减手工净变动，再删除。
+		// 先按当前时刻落库到期清零，本周期未印证手工批次的到期额随之抵减手工净变动与累计授信，再删除。
 		if _, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now); err != nil {
 			return err
+		}
+		// 重读到期清零后的最新累计授信与手工追踪名单，确保已耗尽（remaining_cu<=0）的未印证手工批同样扣减 cu_total_granted 且不双减。
+		var snapRaw sql.NullString
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT cu_total_granted, last_cu_official_snapshot FROM accounts WHERE id = ?`,
+			cleanAcc,
+		).Scan(&curTotalGranted, &snapRaw); scanErr != nil {
+			return scanErr
+		}
+		trackedManualIDs := make(map[string]float64)
+		if snapRaw.Valid && strings.TrimSpace(snapRaw.String) != "" {
+			var snap officialBalanceSnapshot
+			if json.Unmarshal([]byte(snapRaw.String), &snap) == nil {
+				for _, mid := range snap.ManualBatchIDs {
+					if mid != "" {
+						trackedManualIDs[mid] = snap.ManualBatchAmounts[mid]
+					}
+				}
+			}
 		}
 
 		rows, qErr := tx.QueryContext(
 			ctx,
-			`SELECT id, remaining_cu, expires_at FROM cu_batches WHERE account_id = ?`,
+			`SELECT id, granted_cu, remaining_cu, expires_at FROM cu_batches WHERE account_id = ?`,
 			cleanAcc,
 		)
 		if qErr != nil {
 			return fmt.Errorf("查询待清理算力批次失败: %w", qErr)
 		}
-		deleteIDs := make([]string, 0)
+		type deleteCandidate struct {
+			id      string
+			granted float64
+			rem     float64
+		}
+		deleteItems := make([]deleteCandidate, 0)
 		keptCount := 0
 		for rows.Next() {
 			var id, expRaw string
-			var rem float64
-			if scanErr := rows.Scan(&id, &rem, &expRaw); scanErr != nil {
+			var granted, rem float64
+			if scanErr := rows.Scan(&id, &granted, &rem, &expRaw); scanErr != nil {
 				_ = rows.Close()
 				return scanErr
 			}
 			if cu.Expired(expRaw, now) || cu.Round(rem) <= 0 {
-				deleteIDs = append(deleteIDs, id)
+				deleteItems = append(deleteItems, deleteCandidate{id: id, granted: round4(granted), rem: round4(rem)})
 			} else {
 				keptCount++
 			}
@@ -427,15 +461,25 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 			return rErr
 		}
 
-		for _, bid := range deleteIDs {
-			res, delErr := tx.ExecContext(ctx, `DELETE FROM cu_batches WHERE id = ? AND account_id = ?`, bid, cleanAcc)
+		unwoundManualGranted := 0.0
+		for _, item := range deleteItems {
+			res, delErr := tx.ExecContext(ctx, `DELETE FROM cu_batches WHERE id = ? AND account_id = ?`, item.id, cleanAcc)
 			if delErr != nil {
 				return delErr
 			}
 			if n, _ := res.RowsAffected(); n > 0 {
 				deleted += int(n)
+				if trackedAmt, isManual := trackedManualIDs[item.id]; isManual {
+					unwind := item.granted
+					if trackedAmt > 0 && trackedAmt < unwind {
+						unwind = round4(trackedAmt)
+					}
+					if unwind > 0 {
+						unwoundManualGranted = round4(unwoundManualGranted + unwind)
+					}
+				}
 				// 同步从当前观测快照的手工追踪名单中移出已物理删除的批次编号，避免残留悬空旧批号。
-				if snapErr := updateManualBatchSnapshotTx(ctx, tx, cleanAcc, 0, "", bid); snapErr != nil {
+				if snapErr := updateManualBatchSnapshotTx(ctx, tx, cleanAcc, 0, "", item.id); snapErr != nil {
 					return snapErr
 				}
 			}
@@ -452,11 +496,12 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 			} else {
 				activeBal = 0
 			}
+			nextTotalGranted := round4(math.Max(0, curTotalGranted-unwoundManualGranted))
 			// 官方观测基准 last_cu_observed_balance 只由官方同步写入，清理本地历史批次绝不得覆写。
 			if _, upErr := tx.ExecContext(
 				ctx,
-				`UPDATE accounts SET cu_balance = ?, updated_at = ? WHERE id = ?`,
-				activeBal, nowISO, cleanAcc,
+				`UPDATE accounts SET cu_balance = ?, cu_total_granted = ?, updated_at = ? WHERE id = ?`,
+				activeBal, nextTotalGranted, nowISO, cleanAcc,
 			); upErr != nil {
 				return upErr
 			}

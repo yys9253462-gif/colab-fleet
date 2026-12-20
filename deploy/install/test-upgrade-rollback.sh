@@ -5,7 +5,7 @@ umask 077
 script=$(realpath "${1:-$(dirname "$0")/../../install.sh}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-source <(sed -n '/^check_database() {$/,/^}$/p; /^rollback_database() {$/,/^}$/p; /^upgrade() {$/,/^}$/p; /^saved()/p; /^die()/p' "$script" |
+source <(sed -n '/^check_database() {$/,/^}$/p; /^rollback_database() {$/,/^}$/p; /^rollback_switched_upgrade() {$/,/^}$/p; /^upgrade() {$/,/^}$/p; /^saved()/p; /^die()/p' "$script" |
   sed 's|/var/backups/colab-nexus-v2|$backup_dir|g')
 service=fixture.service mode=live port=12345 repo=example/test action=upgrade tag=v2.0.0
 require_managed(){ :; }
@@ -147,7 +147,7 @@ PY
   [[ -f $state/guarded ]] || { echo '新版未通过健康和入口验证前已有恢复许可'; return 1; }
   if [[ $scenario == stop-failed || $scenario == bad-backup || $scenario == unsafe-sidecar ]]; then
     [[ $(cat "$state/events") == $'stop\nrestart\nstop' && ! -e $state/healthy ]]
-    grep -q '未启动旧程序' "$state/result"
+    grep -q '未启动旧程序' "$state/result" || { printf '%s 实际输出：\n' "$scenario" >&2; cat "$state/result" >&2; return 1; }
   else
     python3 -I - "$data/nexus_v2.db" "$scenario" "$backup_dir"/upgrade-* <<'PY'
 from pathlib import Path
@@ -354,7 +354,7 @@ PY
   mkdir -p "$state/state" "$state/run/inbox" "$state/tmp" "$state/conf"
   (
     source <(sed -n '/^say() /p; /^die() /p; /^saved() /p; /^require_managed() /p; /^managed() /p; /^update_result() {$/,/^}$/p; /^consume_update_request() {$/,/^}$/p; /^process_panel_update() {$/,/^}$/p' "$script" |
-      sed "s|/run/lock/colab-nexus-v2.install.lock|$state/install.lock|g")
+      sed "s|/run/colab-nexus-v2/install.lock|$state/install.lock|g")
     conf=$state/conf tmp=$state/tmp update_state=$state/state update_run=$state/run
     official_repo=yys9253462-gif/colab-fleet marker='星穹算力台 VPS 安装器 1'
     printf '%s\n' "$marker" >"$conf/managed"
@@ -608,4 +608,270 @@ with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
     assert val == -1, f"S62-2 丙失败：健康通过后 save tag 失败未放行抢卡，suspend_requested={val}"
 PY
   echo '通过 S62-2：挂起排水与停服中断 cleanup() 释放租约并拉回旧服，健康后落盘失败仍放行抢卡'
+)
+
+# S65 回归套件：覆盖 S64-A33-04/S64-A34-01（面板更新子壳信号自愈）、S64-A34-02（switched 阶段双锁不变量）、
+# S64-A34-03（save 写盘失败零覆写）、SE-OPS-01/S64-A34-06（备份空间预检/半残清理/份数裁剪）、SE-OPS-02（内存封顶刷新）与 S64-A33-05（0700 独占锁）。
+(
+  # S65-1：真实 save() 在 if ! save 语境下写入失败，绝不以 0 字节覆写原文件，且返回非零并清理 .new。
+  state=$work/s65-save-atomic
+  mkdir -p "$state/conf"
+  (
+    set -euo pipefail
+    conf="$state/conf"
+    printf 'v1.0.0\n' >"$conf/tag"
+    source <(sed -n '/^save() /p' "$script")
+    printf() { return 1; }
+    finalize_failed=0
+    if ! save tag 'v2.0.0'; then finalize_failed=1; fi
+    unset -f printf
+    [[ $finalize_failed == 1 ]] || { echo 'S65-1 失败：save 写盘失败仍返回 0' >&2; exit 1; }
+    [[ $(cat "$conf/tag") == 'v1.0.0' ]] || { echo 'S65-1 失败：原 tag 文件被破坏或清空' >&2; exit 1; }
+    [[ ! -e $conf/tag.new ]] || { echo 'S65-1 失败：残留了 tag.new' >&2; exit 1; }
+  )
+  echo '通过 S65-1：save() 在 if ! save 下遇写盘失败不覆写原配置并返回非零'
+
+  # S65-2：cleanup() 在 switched 阶段遇中断时，停服瞬间新版仍持有 flock 排他锁，回滚旧程序 wait_health 期间新索引节点持有 flock 排他锁。
+  state=$work/s65-switched-lock
+  mkdir -p "$state/tmp" "$state/app" "$state/conf" "$state/data" "$state/bak"
+  (
+    set -euo pipefail
+    tmp="$state/tmp" app="$state/app" conf="$state/conf" data="$state/data" upgrade_dest="$state/bak"
+    printf 'v1.0.0\n' >"$conf/tag"
+    printf 'old-bin\n' >"$upgrade_dest/colab-nexus"
+    printf 'new-bin\n' >"$app/colab-nexus"
+    exec {vfd}<"$app/colab-nexus"
+    flock -xn "$vfd"
+    upgrade_validation_fd=$vfd upgrade_phase=switched upgrade_unit_refreshed=0
+    pause_lease=9999999999 service=colab-nexus-v2.service
+    ip_rollback=0 ip_nginx_challenge='' rollback_nginx=0 rollback_proxy=0 preserve_tmp=0
+    source <(sed -n '/^say() /p; /^saved() /p; /^rollback_switched_upgrade() {$/,/^}$/p; /^cleanup() {$/,/^}$/p' "$script")
+    check_database() { return 0; }
+    rollback_database() { return 0; }
+    systemctl() {
+      if [[ $1 == stop ]]; then
+        if flock -sn "$app/colab-nexus" true; then
+          echo 'BROKEN_STOP_UNLOCKED' >>"$state/trace"
+        else
+          echo 'OK_STOP_LOCKED' >>"$state/trace"
+        fi
+      fi
+      return 0
+    }
+    wait_health() {
+      if flock -sn "$app/colab-nexus" true; then
+        echo 'BROKEN_RECOVERY_UNLOCKED' >>"$state/trace"
+      else
+        echo 'OK_RECOVERY_LOCKED' >>"$state/trace"
+      fi
+      return 0
+    }
+    trap cleanup EXIT
+    exit 143
+  ) >/dev/null 2>&1 || true
+  grep -Fxq 'OK_STOP_LOCKED' "$state/trace" || { echo "S65-2 失败：switched 停服前过早释放新版验证锁：$(cat "$state/trace")" >&2; exit 1; }
+  grep -Fxq 'OK_RECOVERY_LOCKED' "$state/trace" || { echo "S65-2 失败：switched 回滚旧服 wait_health 期间缺少验证锁：$(cat "$state/trace")" >&2; exit 1; }
+  flock -sn "$state/app/colab-nexus" true || { echo 'S65-2 失败：switched 回滚完成后未释放旧服验证锁' >&2; exit 1; }
+  echo '通过 S65-2：cleanup() switched 阶段严格守住停服持锁与旧程序新索引节点重锁不变量'
+
+  # S65-3：process_panel_update 子壳中 upgrade 处于 stopped 阶段收到 SIGTERM 时，子壳执行 cleanup 拉回旧服务并保留 $tmp/progress。
+  state=$work/s65-panel-subshell-sigterm
+  mkdir -p "$state/state" "$state/run/inbox" "$state/tmp" "$state/conf" "$state/app" "$state/data"
+  (
+    set -euo pipefail
+    source <(sed -n '/^say() /p; /^die() /p; /^saved() /p; /^require_managed() /p; /^managed() /p; /^cleanup() {$/,/^}$/p; /^update_result() {$/,/^}$/p; /^consume_update_request() {$/,/^}$/p; /^process_panel_update() {$/,/^}$/p' "$script")
+    install_lock_file="$state/lockdir/install.lock"
+    app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp update_state=$state/state update_run=$state/run
+    service=colab-nexus-v2.service official_repo=yys9253462-gif/colab-fleet marker='星穹算力台 VPS 安装器 1'
+    printf '%s\n' "$marker" >"$conf/managed"
+    printf '1\n' >"$conf/panel-updates"
+    printf '%s\n' "$official_repo" >"$conf/repo"
+    printf 'v1.0.0\n' >"$conf/tag"
+    printf '8765\n' >"$conf/port"
+    printf 'live\n' >"$conf/mode"
+    touch "$update_run/inbox/request"
+    read_update_request() { printf 'v1.0.1\n'; }
+    latest_release_tag() { printf 'v1.0.1\n'; }
+    check_database() {
+      if [[ ${pause_races:-} == release ]]; then touch "$state/lease-released"; fi
+      return 0
+    }
+    systemctl() {
+      if [[ $1 == start ]]; then touch "$state/restarted-old"; fi
+      return 0
+    }
+    wait_health() { [[ -f $state/restarted-old ]]; }
+    sync_panel_updates() { :; }
+    upgrade() {
+      pause_lease=9999999999
+      upgrade_phase=stopped
+      kill -TERM "$BASHPID"
+    }
+    process_panel_update >/dev/null 2>&1
+    [[ -d $state/lockdir && $(stat -c %a "$state/lockdir") == 700 ]] ||
+      { echo 'S65-3 失败：锁目录权限非 0700' >&2; exit 1; }
+    [[ -f $state/restarted-old && -f $state/lease-released ]] ||
+      { echo 'S65-3 失败：面板子壳收到 SIGTERM 未触发 cleanup 拉回服务或释放租约' >&2; exit 1; }
+    [[ -f $state/tmp/progress ]] ||
+      { echo 'S65-3 失败：子壳 cleanup 误删了父壳 $tmp/progress' >&2; exit 1; }
+  )
+  echo '通过 S65-3：process_panel_update 子壳注册独立中断陷阱（保留 $tmp 且拉回旧服释租约），并使用 0700 独占锁目录'
+
+  # S65-4：SE-OPS-01 & S64-A34-06 备份磁盘空间预检 + 切换前失败自动清理半残备份 + 升级成功自动按份数裁剪 + SE-OPS-02 内存封顶单元刷新。
+  state=$work/s65-backup-and-unit
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  unit=$state/colab-nexus-v2.service user=colab-nexus-svc
+  mkdir -p "$app" "$data" "$conf" "$tmp" "$backup_dir"
+  for key in repo port mode; do printf '%s\n' "${!key}" >"$conf/$key"; done
+  printf 'v1.0.0\n' >"$conf/tag"; printf 'v1.0.0\n' >"$app/colab-nexus"
+  printf 'v2.0.0\n' >"$tmp/binary"; printf '#!/usr/bin/env bash\n' >"$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+  # 4a) 模拟剩余空间不足：应直接拦截且不建新备份目录。
+  set +e
+  (
+    set -euo pipefail
+    say() { printf '%s\n' "$*"; }
+    COLAB_FLEET_MIN_UPGRADE_FREE_MB=999999999 upgrade
+  ) >"$state/out-nospace" 2>&1
+  rc_ns=$?
+  set -e
+  [[ $rc_ns != 0 ]] && grep -Fq '剩余空间不足' "$state/out-nospace" ||
+    { echo "S65-4a 失败：剩余空间不足未拦截：$(cat "$state/out-nospace")" >&2; exit 1; }
+  [[ $(find "$backup_dir" -mindepth 1 -maxdepth 1 -name 'upgrade-*' | wc -l) == 0 ]] ||
+    { echo 'S65-4a 失败：空间不足拦截前泄漏了升级备份目录' >&2; exit 1; }
+
+  # 4b) 切换前校验失败（install -m 0755 .new 失败）：必须自动清理本次半残备份目录。
+  set +e
+  (
+    set -euo pipefail
+    say() { printf '%s\n' "$*"; }
+    install() {
+      if [[ $* == *"$app/colab-nexus.new"* ]]; then return 1; fi
+      command install "$@"
+    }
+    upgrade
+  ) >"$state/out-prefail" 2>&1
+  rc_pf=$?
+  set -e
+  [[ $rc_pf != 0 ]] || { echo 'S65-4b 失败：写 .new 失败应返回非零' >&2; exit 1; }
+  [[ $(find "$backup_dir" -mindepth 1 -maxdepth 1 -name 'upgrade-*' | wc -l) == 0 ]] ||
+    { echo 'S65-4b 失败：切换前失败未清理本次创建的半残备份目录' >&2; exit 1; }
+
+  # 4c) 预置 4 份历史备份 + v2.2.x 已加固但无内存封顶的官方单元（且含旧 CLI 路径）-> 升级成功应刷新 MemoryHigh/MemoryMax 且裁剪至保留最新 2 份。
+  for ts in 20261201T000000Z 20261202T000000Z 20261203T000000Z 20261204T000000Z; do
+    mkdir -p "$backup_dir/upgrade-${ts}-AAA111"
+  done
+  cat >"$unit" <<UNIT
+[Unit]
+Description=星穹算力台
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=$user
+Group=$user
+WorkingDirectory=$app
+Environment=HOME=$data
+Environment=COLAB_NEXUS_HOST=127.0.0.1
+Environment=COLAB_NEXUS_PORT=$port
+Environment=COLAB_NEXUS_MODE=$mode
+Environment=COLAB_NEXUS_DATA_DIR=$data
+Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus/.venv/bin/colab
+Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
+Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
+ExecStart=$app/colab-nexus serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+  (
+    set -euo pipefail
+    say() { printf '%s\n' "$*"; }
+    save() { printf '%s\n' "$2" >"$conf/$1"; }
+    systemctl() { return 0; }
+    wait_health() { return 0; }
+    COLAB_FLEET_BACKUP_KEEP=2 upgrade
+  ) >"$state/out-prune" 2>&1
+  grep -Fxq 'MemoryHigh=1536M' "$unit" && grep -Fxq 'MemoryMax=2048M' "$unit" ||
+    { echo "S65-4c 失败：历史官方单元未自动刷新内存封顶：$(cat "$unit")" >&2; exit 1; }
+  remain=$(find "$backup_dir" -mindepth 1 -maxdepth 1 -type d -name 'upgrade-*' | wc -l)
+  [[ $remain == 2 ]] ||
+    { echo "S65-4c 失败：备份裁剪未按 COLAB_FLEET_BACKUP_KEEP=2 保留 2 份，实际剩 $remain 份" >&2; exit 1; }
+  echo '通过 S65-4：升级备份空间预检、切换前失败防泄漏、份数轮转裁剪与历史官方单元内存封顶自动刷新'
+
+  # CL64-B10-P1-3：显式回滚正在执行 rollback_database 时收到 SIGTERM，upgrade_phase 已切为 rolling_back，cleanup() 绝不得重入二次回滚。
+  state=$work/cl64-explicit-rollback-no-reentry
+  mkdir -p "$state/tmp" "$state/app" "$state/conf" "$state/data" "$state/backups"
+  (
+    set -euo pipefail
+    tmp="$state/tmp" app="$state/app" conf="$state/conf" data="$state/data" backup_dir="$state/backups"
+    service=colab-nexus-v2.service mode=live port=12345 repo=example/test action=upgrade tag=v2.0.0
+    for key in repo port mode; do printf '%s\n' "${!key}" >"$conf/$key"; done
+    printf 'v1.0.0\n' >"$conf/tag"
+    printf 'old-bin\n' >"$app/colab-nexus"
+    printf 'new-bin\n' >"$tmp/binary"
+    printf '#!/usr/bin/env bash\n' >"$tmp/install.sh"
+    python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        CREATE TABLE training_jobs(status TEXT);
+    """)
+PY
+    ip_rollback=0 ip_nginx_challenge='' rollback_nginx=0 rollback_proxy=0 preserve_tmp=0
+    source <(sed -n '/^say() /p; /^die() /p; /^saved() /p; /^check_database() {$/,/^}$/p; /^rollback_switched_upgrade() {$/,/^}$/p; /^cleanup() {$/,/^}$/p; /^upgrade() {$/,/^}$/p' "$script" |
+      sed 's|/var/backups/colab-nexus-v2|$backup_dir|g')
+    require_managed() { :; }
+    base_tools() { :; }
+    fetch_binary() { :; }
+    parent_pid=$BASHPID
+    systemctl() {
+      printf '%s\n' "$1" >>"$state/ctl-events"
+      return 0
+    }
+    wait_health() {
+      if [[ ${upgrade_phase:-} == rolling_back ]]; then
+        kill -TERM "$parent_pid"
+        return 1
+      fi
+      return 1
+    }
+    rollback_database() {
+      printf 'rb_db_phase=%s\n' "${upgrade_phase:-}" >>"$state/rb-events"
+      return 0
+    }
+    trap cleanup EXIT INT TERM
+    upgrade
+  ) >"$state/out" 2>&1 || true
+  rb_db_calls=$(grep -c '^rb_db_phase=rolling_back$' "$state/rb-events" || true)
+  [[ $rb_db_calls == 1 ]] ||
+    { echo "CL64-B10-P1-3 失败：显式回滚阶段未切换为 rolling_back 或遇 SIGTERM 发生了重入回滚（次数=$rb_db_calls）：$(cat "$state/rb-events" 2>/dev/null)" >&2; exit 1; }
+  grep -Fq '已跳过重入回滚' "$state/out" ||
+    { echo "CL64-B10-P1-3 失败：cleanup() 未按 rolling_back 防重入分支退出：$(cat "$state/out")" >&2; exit 1; }
+  echo '通过 CL64-B10-P1-3：显式回滚即刻切 rolling_back 状态，遇中断信号绝不重入二次回滚'
 )

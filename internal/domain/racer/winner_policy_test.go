@@ -23,7 +23,7 @@ func TestR44WinnerRespectsTaskAndManualKeepAlive(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := e.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at,auto_keep_alive)VALUES('w','w','running','live','2026-01-01',0)"); err != nil {
+		if _, err := e.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at,auto_keep_alive)VALUES('w','w','running','live',?,'2026-01-01',0)", e.svc.eventSource); err != nil {
 			t.Fatal(err)
 		}
 		w := winnerEntry{account: candidateAccount{id: "acc-r1"}, res: autoCard("acc-r1", "ep")}
@@ -42,7 +42,7 @@ func TestR44WinnerRespectsTaskAndManualKeepAlive(t *testing.T) {
 func TestR44WebWinnerRecordsIdentity(t *testing.T) {
 	for _, public := range []bool{true, false} {
 		e := newRacerTestEnv(t, nil, nil)
-		if _, err := e.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at)VALUES('w','w','running','live','2026-01-01')"); err != nil {
+		if _, err := e.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at)VALUES('w','w','running','live',?,'2026-01-01')", e.svc.eventSource); err != nil {
 			t.Fatal(err)
 		}
 		card := autoCard("acc-r1", "web")

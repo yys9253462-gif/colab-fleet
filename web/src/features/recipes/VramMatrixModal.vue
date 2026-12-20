@@ -29,9 +29,16 @@ const router = useRouter();
 const draftStore = useDraftStore();
 
 function goRaceForTier(tier: GPUTierEvaluation): void {
+  // 对 T4 动态 FP8 降级试算等按单档估算的场景，按该档位实际所需显存（vram_gb - headroom_gb）计算，并封顶至单档显存与 128 GB 上限，避免跳转抢卡页立即报红阻断
+  const tierRequired =
+    Number.isFinite(tier.headroom_gb) && tier.vram_gb > 0
+      ? Math.max(0, tier.vram_gb - tier.headroom_gb)
+      : (result.value?.required_vram_gb || tier.vram_gb);
+  const tierCap = tier.vram_gb > 0 ? Math.min(128, tier.vram_gb) : 128;
+  const minVramGb = Math.max(0, Math.min(tierCap, Math.ceil(tierRequired)));
   draftStore.setRacerDraft({
     gpuTiers: [tier.gpu_type],
-    minVramGb: Math.ceil(result.value?.required_vram_gb || tier.vram_gb),
+    minVramGb,
     sourceLabel: recipe.value ? `显存矩阵 · ${recipe.value.name}` : `显存矩阵 · ${tier.gpu_type}`
   });
   emit("update:open", false);

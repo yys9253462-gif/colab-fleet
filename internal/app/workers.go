@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/workbench"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -70,7 +71,14 @@ func (a *Application) StartWorkers(ctx context.Context) {
 		}
 	}
 	if a.Settings.HasControl() && a.updates != nil {
-		a.launchWorker(func() { a.updates.run(workerCtx) })
+		runMode := a.Settings.Mode
+		if a.Store != nil && a.Store.SQL != nil {
+			runMode = core.ResolveRuntimeMode(workerCtx, a.Store.Reader(), runMode)
+		}
+		// 演练模式（simulation）禁止后台自动外连 GitHub 并落盘更新缓存，保持完全离线无外网副作用。
+		if runMode != core.ModeSimulation {
+			a.launchWorker(func() { a.updates.run(workerCtx) })
+		}
 	}
 	if a.Racer != nil && a.Settings.HasControl() {
 		a.launchWorker(func() { a.Racer.RunSuspendedRecovery(workerCtx) })
@@ -170,7 +178,7 @@ func (a *Application) pruneHighVolumeHistory(ctx context.Context) {
 	}{
 		{`DELETE FROM gateway_requests WHERE id IN (SELECT id FROM gateway_requests WHERE created_at < ? LIMIT ` + fmt.Sprint(pruneBatchSize) + `)`,
 			now.Add(-gatewayRequestRetention).Format("2006-01-02T15:04:05Z")},
-		{`DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE action IN ('pool.node_heartbeat', 'pool.scan_orphans') AND created_at < ? LIMIT ` + fmt.Sprint(pruneBatchSize) + `)`,
+		{`DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE action IN ('pool.node_heartbeat', 'pool.scan_orphans', 'pool.orphan_scanned') AND created_at < ? LIMIT ` + fmt.Sprint(pruneBatchSize) + `)`,
 			now.Add(-noisyAuditRetention).Format("2006-01-02T15:04:05Z")},
 	}
 	for _, job := range jobs {
@@ -184,7 +192,11 @@ func (a *Application) pruneHighVolumeHistory(ctx context.Context) {
 				n, _ = res.RowsAffected()
 				return nil
 			})
-			if err != nil || n < pruneBatchSize {
+			if err != nil {
+				log.Printf("[星穹二代] 周期性清理高频历史记录告警：%v", err)
+				break
+			}
+			if n < pruneBatchSize {
 				break
 			}
 		}

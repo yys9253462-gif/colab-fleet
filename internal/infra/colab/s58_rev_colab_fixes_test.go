@@ -915,27 +915,33 @@ func TestS58RevP0_4DeletePublicRuntimeWithEndpointLockAndConfirmAbsent(t *testin
 		t.Fatalf("账号锁被占用时 DeletePublicRuntimeWithEndpoint 应阻塞等待锁而非绕过锁发删除：err=%v hits=%d", lockErr, deleteHits.Load())
 	}
 
-	// 放锁后正常删除并同步按真实隧道端点清理 sessions.json。
+	// 放锁后正常发起删除；收到 DELETE 200 但未确认结构化 404 前，本地 sessions.json 须保留防活卡沦为孤儿。
 	if err := p.DeletePublicRuntimeWithEndpoint(t.Context(), "nexus-del-rt1", "gpu-g4-s-del001"); err != nil {
 		t.Fatalf("DeletePublicRuntimeWithEndpoint 失败：%v", err)
 	}
 	if deleteHits.Load() != 1 {
 		t.Fatalf("预期删除 1 次，实际 %d", deleteHits.Load())
 	}
-	if _, stillLocal := p.localSession("nexus-sess-del"); stillLocal {
-		t.Fatalf("删除后本地 sessions.json 中对应真实隧道端点会话应已清除")
+	if _, stillLocal := p.localSession("nexus-sess-del"); !stillLocal {
+		t.Fatalf("DELETE 200 后未确认 404 离线前不应提前删除本地 sessions.json 会话映射")
 	}
 
-	// ConfirmPublicRuntimeAbsent 三态验证：在线 / 结构化 404 / 非结构化 HTML 404。
+	// ConfirmPublicRuntimeAbsent 三态验证：在线 / 结构化 404（确认后清理本地映射）/ 非结构化 HTML 404。
 	getMode.Store(0)
 	absent, err := p.ConfirmPublicRuntimeAbsent(t.Context(), "nexus-del-rt1")
 	if err != nil || absent {
 		t.Fatalf("实例在线时应返回 (false, nil)，实际 absent=%v err=%v", absent, err)
 	}
+	if _, stillLocal := p.localSession("nexus-sess-del"); !stillLocal {
+		t.Fatalf("实例仍在线时不应清除本地 sessions.json 会话映射")
+	}
 	getMode.Store(1)
 	absent, err = p.ConfirmPublicRuntimeAbsent(t.Context(), "nexus-del-rt1")
 	if err != nil || !absent {
 		t.Fatalf("结构化 404 时应返回 (true, nil)，实际 absent=%v err=%v", absent, err)
+	}
+	if _, stillLocal := p.localSession("nexus-sess-del"); stillLocal {
+		t.Fatalf("结构化 404 确认离线后，本地 sessions.json 中对应真实隧道端点会话应已清除")
 	}
 	getMode.Store(2)
 	absent, err = p.ConfirmPublicRuntimeAbsent(t.Context(), "nexus-del-rt1")

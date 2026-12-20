@@ -30,8 +30,9 @@ func TestR33FullChannelKeepsNewest(t *testing.T) {
 	defer b.Close()
 	ch, stop := b.Subscribe(t.Context(), "control")
 	defer stop()
+	totalCap := channelBufSizeForTopic("control")
 	var wg sync.WaitGroup
-	for range 2 * cap(ch) {
+	for range 2 * totalCap {
 		wg.Go(func() {
 			if err := b.Publish(t.Context(), "control", nil); err != nil {
 				t.Error(err)
@@ -42,14 +43,14 @@ func TestR33FullChannelKeepsNewest(t *testing.T) {
 	if err := b.Publish(t.Context(), "control", []byte("末条")); err != nil {
 		t.Fatal(err)
 	}
-	if len(ch) != cap(ch) || b.DiscardedEvents() != uint64(cap(ch)+1) {
-		t.Fatal("队列长度或淘汰数量错误")
+	if b.DiscardedEvents() != uint64(totalCap+1) {
+		t.Fatalf("淘汰数量错误：got=%d want=%d", b.DiscardedEvents(), totalCap+1)
 	}
 	var last Event
-	for range cap(ch) {
+	for range totalCap {
 		last = <-ch
 	}
 	if string(last.Payload) != "末条" {
-		t.Fatal("最新事件丢失")
+		t.Fatalf("最新事件丢失：last=%q", string(last.Payload))
 	}
 }

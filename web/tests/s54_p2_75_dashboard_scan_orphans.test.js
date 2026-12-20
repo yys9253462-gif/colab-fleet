@@ -37,6 +37,7 @@ test("S54 S53-P2-75：DashboardPage 游离卡扫描正确处理 errors/busy_acco
           "@/shared/api/client": { apiFetch: async () => mockRes },
           "@/features/accounts/nodeRelease": { needsReleaseCheck: () => false },
           "@/features/accounts/remoteNode": { missingCloudReadings: () => false },
+          "@/features/recipes/nodeSource": { isExclusivelyLocked: (n) => Boolean(n?.lock_holder?.trim()) },
           "@/shared/stores/draftStore": { useDraftStore: () => ({}) },
           "@/shared/stores/uiStore": { useUiStore: () => ui },
           "@/shared/utils/format": formatUtil,

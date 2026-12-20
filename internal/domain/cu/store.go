@@ -100,7 +100,8 @@ const (
 
 func releaseManualExpiry(ctx context.Context, exec executor, accountID string, amounts map[string]float64) error {
 	var raw sql.NullString
-	err := exec.QueryRowContext(ctx, `SELECT last_cu_official_snapshot FROM accounts WHERE id = ?`, accountID).Scan(&raw)
+	var curTotalGranted float64
+	err := exec.QueryRowContext(ctx, `SELECT last_cu_official_snapshot, cu_total_granted FROM accounts WHERE id = ?`, accountID).Scan(&raw, &curTotalGranted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -127,9 +128,19 @@ func releaseManualExpiry(ctx context.Context, exec executor, accountID string, a
 		_ = json.Unmarshal(v, &trackedAmounts)
 	}
 	released := 0.0
+	releasedByBatch := make(map[string]float64)
 	ids = slices.DeleteFunc(ids, func(id string) bool {
 		if amount, ok := amounts[id]; ok {
-			released += amount
+			amt := Round(amount)
+			released = Round(released + amt)
+			releasedByBatch[id] = amt
+			if trackedAmt, hasTracked := trackedAmounts[id]; hasTracked {
+				left := Round(trackedAmt - amt)
+				if left > 0 {
+					trackedAmounts[id] = left
+					return false
+				}
+			}
 			delete(trackedAmounts, id)
 			return true
 		}
@@ -158,7 +169,22 @@ func releaseManualExpiry(ctx context.Context, exec executor, accountID string, a
 	if err != nil {
 		return err
 	}
-	_, err = exec.ExecContext(ctx, `UPDATE accounts SET last_cu_official_snapshot = ? WHERE id = ?`, string(out), accountID)
+	// 同步缩减已到期未印证手工批的 granted_cu 并扣减账号 cu_total_granted，在 Go 侧四舍五入确保 SQLite 与 PostgreSQL 行为一致。
+	for bid, amt := range releasedByBatch {
+		var curGranted float64
+		if scanErr := exec.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ?`, bid).Scan(&curGranted); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				continue
+			}
+			return scanErr
+		}
+		nextGranted := Round(max(0, curGranted-amt))
+		if _, err := exec.ExecContext(ctx, `UPDATE cu_batches SET granted_cu = ? WHERE id = ?`, nextGranted, bid); err != nil {
+			return err
+		}
+	}
+	nextTotalGranted := Round(max(0, curTotalGranted-released))
+	_, err = exec.ExecContext(ctx, `UPDATE accounts SET last_cu_official_snapshot = ?, cu_total_granted = ? WHERE id = ?`, string(out), nextTotalGranted, accountID)
 	return err
 }
 

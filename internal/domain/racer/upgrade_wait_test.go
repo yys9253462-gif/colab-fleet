@@ -45,9 +45,9 @@ func TestUpgradeLeaseWaitsForApproval(t *testing.T) {
 func TestSixHourIsolationRetainsReasonAndLimitsWrites(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	const id = "long-wait"
-	_, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('long-wait','test','running','live','2026-01-01');
+	_, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('long-wait','test','running','live',?,'2026-01-01');
  CREATE TABLE write_counts(n INTEGER);
- CREATE TRIGGER count_wait_writes AFTER UPDATE OF logs_json ON racer_tasks BEGIN INSERT INTO write_counts VALUES(1);END`)
+ CREATE TRIGGER count_wait_writes AFTER UPDATE OF logs_json ON racer_tasks BEGIN INSERT INTO write_counts VALUES(1);END`, env.svc.eventSource)
 	if err != nil {
 		t.Fatal(err)
 	}

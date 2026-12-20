@@ -213,6 +213,14 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 		return nil, lockErr
 	}
 	defer unlockAccount()
+	// 在启动端口监听、网站目录探测或触发 Caddy 临时热重载之前，先行核验账号目录与独立签名密钥，杜绝失败前副作用（S64-A32-04）。
+	key, err := accountKey(dir)
+	if err != nil {
+		return nil, err
+	}
+	if key.PublicKey.Equal(signer.Public()) {
+		return nil, errors.New("证书账号和面板不能共用同一密钥")
+	}
 	ln, err := i.prepare(ctx, ip)
 	if err != nil {
 		return nil, err
@@ -233,13 +241,6 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 		log.Printf("已选择 HTTP-01 Caddy 内存零停机协作（%s），验证完成后立即无痕撤回，不改动磁盘配置。", i.caddy.target.label)
 	case "relay":
 		log.Printf("已选择 HTTP-01 反代转发协作（监听 %s），验证完成后立即关闭端口。", i.opts.RelayListen)
-	}
-	key, err := accountKey(dir)
-	if err != nil {
-		return nil, err
-	}
-	if key.PublicKey.Equal(signer.Public()) {
-		return nil, errors.New("证书账号和面板不能共用同一密钥")
 	}
 	client := &acme.Client{Key: key, DirectoryURL: i.directory, HTTPClient: i.client, UserAgent: "Colab-Fleet-IP"}
 	if _, err := client.Register(ctx, &acme.Account{}, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {

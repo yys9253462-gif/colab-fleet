@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -92,6 +93,7 @@ type anthropicStreamToolSlot struct {
 	sealed                  bool
 	seenDSML                bool
 	strictZeroParamOverflow bool
+	zeroParamEarlyClosed    bool
 	blkIdx                  int
 	emittedArg              bool
 	pendingArg              strings.Builder
@@ -188,10 +190,11 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	defer cancelStream()
 	defer resp.Body.Close()
 
+	errReadTimeout := streamPreHeaderErrorReadTimeout(headerTimeout, idleTimeout)
 	if resp.StatusCode >= 400 {
-		return false, readStreamUpstreamError("Anthropic 流式转译上游", resp, cancelStream, idleTimeout)
+		return false, readStreamUpstreamError("Anthropic 流式转译上游", resp, cancelStream, errReadTimeout)
 	}
-	if err := validateStreamType(resp); err != nil {
+	if err := validateStreamTypeWithTimeout(resp, cancelStream, errReadTimeout); err != nil {
 		return false, err
 	}
 
@@ -203,8 +206,26 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	w.Header().Set("X-Nexus-Mode", mode)
 	w.WriteHeader(http.StatusOK)
 
+	// 进入逐帧空闲超时保护与 B05-F-07 僵尸流双防线：仅有效非空 data: 帧允许喂狗，且受单流绝对总时长硬顶约束。
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
 	defer watchdog.Stop()
+	noDataLimit := s.effectiveStreamNoDataTimeout(idleTimeout)
+	maxStreamDur := s.effectiveStreamMaxDuration(idleTimeout)
+	var totalTimedOut atomic.Bool
+	var maxTimer *time.Timer
+	if maxStreamDur > 0 {
+		maxTimer = time.AfterFunc(maxStreamDur, func() {
+			totalTimedOut.Store(true)
+			cancelStream()
+		})
+		defer maxTimer.Stop()
+	}
+	lastDataAt := time.Now()
+	onLineProgress := func() {
+		if noDataLimit <= 0 || time.Since(lastDataAt) <= noDataLimit {
+			watchdog.Reset()
+		}
+	}
 
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	promptTok := estimateChatPromptTokens(oaiPayload)
@@ -255,6 +276,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	oaiIdxToSlot := make(map[int]*anthropicStreamToolSlot)
 	rawIDToSlot := make(map[string]*anthropicStreamToolSlot)
 	closedToolIDs := make(map[string]*anthropicStreamToolSlot)
+	closedOAIIdxSlots := make(map[int]*anthropicStreamToolSlot)
 	usedCleanIDs := make(map[string]struct{})
 	var activeToolSlot *anthropicStreamToolSlot
 	var lastToolSlot *anthropicStreamToolSlot
@@ -505,8 +527,14 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": slot.blkIdx})
 		slot.closed = true
+		if isZeroParamTool(slot.name) && !slot.progress.hasContent {
+			slot.zeroParamEarlyClosed = true
+		}
 		if slot.rawID != "" {
 			closedToolIDs[slot.rawID] = slot
+		}
+		if slot.hasOAIIdx {
+			closedOAIIdxSlots[slot.rawOAIIdx] = slot
 		}
 		if activeToolSlot == slot {
 			activeToolSlot = nil
@@ -641,15 +669,53 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		if tcID == "" && trimmedName == "" && argChunk == "" {
 			return true
 		}
-		// 已闭合的工具编号若被上游在尾帧重发同槽空参数头信息，直接忽略，杜绝生成同编号幽灵重复块；
-		// 若携带了不同原始索引或不同函数名则属于重复静态编号的新工具，放行拆新槽。
+		// 已闭合的工具编号若被上游在尾帧重发同槽空/空白参数头信息，或提前闭合零参槽后补发延迟 "{}"，
+		// 直接忽略，杜绝生成同编号幽灵重复块或空名僵尸槽。
 		rawIdx, hasIdx := extractAnthropicStreamToolIndex(tcm)
+		trimmedArg := strings.TrimSpace(argChunk)
 		if tcID != "" {
-			if closedSlot := closedToolIDs[tcID]; closedSlot != nil && argChunk == "" {
+			if closedSlot := closedToolIDs[tcID]; closedSlot != nil {
 				sameIdx := !hasIdx || !closedSlot.hasOAIIdx || closedSlot.rawOAIIdx == rawIdx
 				sameName := trimmedName == "" || closedSlot.name == "" || trimmedName == closedSlot.name
 				if sameIdx && sameName {
-					return true
+					if closedSlot.dropped {
+						if closedSlot.droppedForWhitelist && argChunk != "" {
+							closedSlot.progress.add(argChunk)
+						}
+						return true
+					}
+					if trimmedArg == "" || (closedSlot.zeroParamEarlyClosed && trimmedArg == "{}") {
+						if trimmedArg == "{}" {
+							closedSlot.zeroParamEarlyClosed = false
+						}
+						return true
+					}
+					if !strings.HasPrefix(trimmedArg, "{") {
+						return true
+					}
+				}
+			}
+		}
+		if hasIdx && oaiIdxToSlot[rawIdx] == nil {
+			if closedSlot := closedOAIIdxSlots[rawIdx]; closedSlot != nil {
+				sameID := tcID == "" || closedSlot.rawID == "" || tcID == closedSlot.rawID
+				sameName := trimmedName == "" || closedSlot.name == "" || trimmedName == closedSlot.name
+				if sameID && sameName {
+					if closedSlot.dropped {
+						if closedSlot.droppedForWhitelist && argChunk != "" {
+							closedSlot.progress.add(argChunk)
+						}
+						return true
+					}
+					if trimmedArg == "" || (closedSlot.zeroParamEarlyClosed && trimmedArg == "{}") {
+						if trimmedArg == "{}" {
+							closedSlot.zeroParamEarlyClosed = false
+						}
+						return true
+					}
+					if trimmedName == "" && !strings.HasPrefix(trimmedArg, "{") {
+						return true
+					}
 				}
 			}
 		}
@@ -662,7 +728,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 				return true
 			}
 			canConcat := !existing.started && !existing.closed && !existing.dropped &&
-				existing.name != "" && trimmedName != "" && trimmedName != existing.name &&
+				existing.name != "" && trimmedName != "" &&
 				!existing.progress.hasContent &&
 				(tcID == "" || existing.rawID == "" || tcID == existing.rawID) &&
 				len(meta.allowedToolNames) > 0 && !isCompleteAllowedToolName(existing.name) &&
@@ -670,7 +736,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 			if trimmedName != "" && existing.name != "" && trimmedName != existing.name && !canConcat {
 				return true
 			}
-			if existing.progress.complete() && strings.TrimSpace(argChunk) != "" {
+			if existing.progress.complete() && strings.HasPrefix(trimmedArg, "{") {
 				return true
 			}
 			return false
@@ -686,9 +752,11 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 						}
 						return true
 					}
-					if !existing.closed {
-						slot = existing
+					if existing.closed {
+						// 命中已闭合槽位的非冲突同槽尾帧（空参/空白/重复头/尾噪）直接忽略，严禁跌落建新幽灵块。
+						return true
 					}
+					slot = existing
 				} else if !hasIdx && !existing.closed && !existing.dropped {
 					existing.sealed = true
 				}
@@ -705,9 +773,10 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 						}
 						return true
 					}
-					if !existing.closed {
-						slot = existing
+					if existing.closed {
+						return true
 					}
+					slot = existing
 				} else if !existing.closed && !existing.dropped && (existing.rawID == "" || existing.rawID == tcID) {
 					// 同索引被新工具覆写，旧槽不再接收后续分片，标记封口以立即闭合补 "{}" 并释放单活块队列。
 					existing.sealed = true
@@ -717,13 +786,13 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		if slot == nil && !hasIdx && tcID == "" {
 			if lastToolSlot != nil {
 				canConcatFragment := !lastToolSlot.started && !lastToolSlot.closed && !lastToolSlot.dropped &&
-					lastToolSlot.name != "" && trimmedName != "" && trimmedName != lastToolSlot.name &&
+					lastToolSlot.name != "" && trimmedName != "" &&
 					!lastToolSlot.progress.hasContent &&
 					len(meta.allowedToolNames) > 0 && !isCompleteAllowedToolName(lastToolSlot.name) &&
 					hasAllowedToolNamePrefix(strings.TrimSpace(lastToolSlot.name+tcName))
 				belongsToLast := trimmedName == "" ||
 					lastToolSlot.name == "" ||
-					(trimmedName == lastToolSlot.name && (!lastToolSlot.progress.complete() || strings.TrimSpace(argChunk) == "")) ||
+					(trimmedName == lastToolSlot.name && (!lastToolSlot.progress.complete() || !strings.HasPrefix(trimmedArg, "{"))) ||
 					canConcatFragment
 				if belongsToLast {
 					if lastToolSlot.dropped {
@@ -732,9 +801,10 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 						}
 						return true
 					}
-					if !lastToolSlot.closed {
-						slot = lastToolSlot
+					if lastToolSlot.closed {
+						return true
 					}
+					slot = lastToolSlot
 				} else if !lastToolSlot.closed && !lastToolSlot.dropped && lastToolSlot.rawID == "" {
 					lastToolSlot.sealed = true
 				}
@@ -742,6 +812,10 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 				// 缺少槽位归属且无函数名的孤立残片直接忽略，避免开出空名工具块。
 				return true
 			}
+		}
+		if slot == nil && trimmedName == "" && tcID == "" {
+			// 无槽位归属且无编号、无函数名的迟到参数残片直接忽略，避免产生永久卡住正文流的空名僵尸槽。
+			return true
 		}
 		if slot == nil {
 			if nextSlotKey >= maxStreamToolSlots {
@@ -769,11 +843,11 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		if trimmedName != "" && !slot.started {
 			if slot.name == "" {
 				slot.name = trimmedName
-			} else if trimmedName != slot.name && !slot.progress.hasContent &&
+			} else if !slot.progress.hasContent &&
 				(tcID == "" || slot.rawID == "" || tcID == slot.rawID) &&
 				len(meta.allowedToolNames) > 0 && !isCompleteAllowedToolName(slot.name) &&
 				hasAllowedToolNamePrefix(strings.TrimSpace(slot.name+tcName)) {
-				// 兼容流式解析器把函数名拆成多帧透出（含尾片同帧带参或重复同编号），同时禁止向已完整命中白名单的旧名或非前缀异名误拼接。
+				// 兼容流式解析器把函数名拆成多帧透出（含连续相同首分片），同时禁止向已完整命中白名单的旧名或非前缀异名误拼接。
 				slot.name = strings.TrimSpace(slot.name + tcName)
 			}
 		}
@@ -806,6 +880,9 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		}
 
 		if argChunk != "" {
+			if slot.progress.complete() && trimmedArg != "" && !strings.HasPrefix(trimmedArg, "{") {
+				return true
+			}
 			slot.progress.add(argChunk)
 		}
 
@@ -953,14 +1030,21 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	}
 
 	for !writeFailed {
-		line, readErr := readStreamLineWithProgress(reader, watchdog.Reset)
+		line, readErr := readStreamLineWithProgress(reader, onLineProgress)
 		if errors.Is(readErr, errStreamLineTooLong) {
 			streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, readErr.Error(), "stream_interrupted"
 			break
 		}
 		if len(line) > 0 {
-			watchdog.Reset()
 			trimmed := strings.TrimSpace(line)
+			if isMeaningfulSSEDataLine(trimmed) {
+				lastDataAt = time.Now()
+				watchdog.Reset()
+			} else if noDataLimit > 0 && time.Since(lastDataAt) > noDataLimit {
+				streamStatus, streamErrMsg, streamErrCode = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出连续超过 %s 未收到有效数据帧", noDataLimit), "stream_idle_timeout"
+				cancelStream()
+				break
+			}
 			if strings.HasPrefix(trimmed, "data:") {
 				raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if raw == "[DONE]" {
@@ -1058,8 +1142,9 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 							}
 						}
 
-						if hasOpenTools() && (rDelta != "" || cDelta != "") {
-							// 收到非空思考或正文增量前，先丢弃白名单外的零参/半截头帧，再闭合已完成或零字节无参工具块释放实时流式刷出。
+						hasSubstantiveText := strings.TrimSpace(rDelta) != "" || strings.TrimSpace(cDelta) != ""
+						if hasOpenTools() && hasSubstantiveText {
+							// 仅收到实质思考或正文增量（非单换行等纯空白）时，先丢弃白名单外的零参/半截头帧，再闭合已完成或未收参零参工具块释放实时流式刷出。
 							prunePendingInvalidToolSlots(nil)
 							if hasOpenTools() && allOpenToolsReadyForText() {
 								closeToolBlocks()
@@ -1107,7 +1192,9 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 			}
 		}
 		if readErr != nil {
-			if watchdog.TimedOut() {
+			if totalTimedOut.Load() {
+				streamStatus, streamErrMsg, streamErrCode = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出超过单流最大时长上限（%s）", maxStreamDur), "stream_max_duration_exceeded"
+			} else if watchdog.TimedOut() {
 				streamStatus, streamErrMsg, streamErrCode = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出单帧空闲超时（超过 %s 未收到新数据）", idleTimeout), "stream_idle_timeout"
 			} else {
 				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游流式响应在结束标记之前中断", "stream_interrupted"

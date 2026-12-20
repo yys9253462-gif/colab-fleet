@@ -106,7 +106,20 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		if item.AccountIDs == nil {
 			item.AccountIDs = []string{}
 		}
-		return backupRowWarning("抢卡预设", item.ID, item.restoreIssue()), nil
+		presetRedacted := false
+		for _, field := range []*string{&item.Name, &item.Description} {
+			if clean, hit := sanitizeBackupString(*field); hit {
+				presetRedacted = true
+				*field = clean
+			}
+		}
+		if issue := item.restoreIssue(); issue != "" {
+			return backupRowWarning("抢卡预设", item.ID, issue), nil
+		}
+		if presetRedacted {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("已对抢卡预设 %q 中的敏感凭据字段执行脱敏处理。", item.ID))
+		}
+		return "", nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取抢卡预设失败: %w", err)
@@ -160,12 +173,21 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		if err := json.Unmarshal([]byte(paramsJSON), &item.ExtractedParams); err != nil {
 			return backupRowWarning("自定义配方", item.ID, "提取参数字段的 JSON 无法解析"), nil
 		}
-		if issue := item.restoreIssue(); issue != "" {
-			return backupRowWarning("自定义配方", item.ID, issue), nil
-		}
-		// 严格履行已脱敏导出安全契约：同步对名称、说明、来源链接、工作流与提取参数执行凭据脱敏。
+		// 严格履行已脱敏导出安全契约：先剥离来源链接内嵌账密并执行全字段脱敏与提取参数白名单清洗，再执行单行恢复校验，
+		// 既避免历史含账密链接或扩展参数键被静默丢弃，又确保导出快照 100% 脱敏且可恢复。
 		textRedacted := false
-		for _, field := range []*string{&item.Name, &item.Description, &item.SourceURL} {
+		if strippedURL, stripped := stripBackupRecipeSourceURLUserInfo(item.SourceURL); stripped {
+			item.SourceURL = strippedURL
+			textRedacted = true
+		}
+		for _, field := range []*string{
+			&item.Name,
+			&item.Description,
+			&item.DefaultGPU,
+			&item.LicenseName,
+			&item.ReleaseLabel,
+			&item.SourceURL,
+		} {
 			if clean, hit := sanitizeBackupString(*field); hit {
 				textRedacted = true
 				*field = clean
@@ -173,14 +195,14 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		}
 		wfClean, wfRedacted := sanitizeBackupWorkflow(item.Workflow)
 		epClean, epRedacted := sanitizeBackupExtractedParams(item.ExtractedParams)
+		epClean, epPruned := pruneBackupExtractedParamKeys(epClean)
 		item.Workflow = wfClean
 		item.ExtractedParams = epClean
-		if textRedacted || wfRedacted || epRedacted {
-			// 脱敏替换占位文本可能引起字节长度上涨，复核单行恢复校验确保导出快照必然可恢复。
-			if issue := item.restoreIssue(); issue != "" {
-				return backupRowWarning("自定义配方", item.ID, issue), nil
-			}
-			snap.Warnings = append(snap.Warnings, fmt.Sprintf("已对自定义配方 %q 中的敏感凭据字段执行脱敏处理。", item.ID))
+		if issue := item.restoreIssue(); issue != "" {
+			return backupRowWarning("自定义配方", item.ID, issue), nil
+		}
+		if textRedacted || wfRedacted || epRedacted || epPruned {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("已对自定义配方 %q 中的敏感凭据或扩展字段执行脱敏与清洗处理。", item.ID))
 		}
 		return "", nil
 	})

@@ -6,6 +6,7 @@ package app
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"math"
 	"net/http"
@@ -14,7 +15,118 @@ import (
 	"sync"
 )
 
-const apiGzipMinBytes = 512
+const (
+	apiGzipMinBytes           = 512
+	maxAuthErrorSanitizeBytes = 64 * 1024
+)
+
+func isSensitiveAuthErrorSanitizeRequest(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/auth/login", "/api/auth/setup", "/api/auth/change-password":
+		return true
+	default:
+		return false
+	}
+}
+
+// authErrorSanitizingResponseWriter 拦截口令类认证接口的 400/415/422 校验错误响应，
+// 剥离框架默认回显在 errors[].value 中的原始请求体文本，防止畸形 JSON 或错媒体类型将明文口令反射给客户端与日志。
+type authErrorSanitizingResponseWriter struct {
+	http.ResponseWriter
+	statusCode  int
+	wroteHeader bool
+	capture     bool
+	overflow    bool
+	buf         bytes.Buffer
+}
+
+func (w *authErrorSanitizingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *authErrorSanitizingResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = code
+	if code == http.StatusBadRequest || code == http.StatusUnsupportedMediaType || code == http.StatusUnprocessableEntity {
+		w.capture = true
+		return
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *authErrorSanitizingResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.capture {
+		return w.ResponseWriter.Write(p)
+	}
+	if !w.overflow {
+		if w.buf.Len()+len(p) <= maxAuthErrorSanitizeBytes {
+			_, _ = w.buf.Write(p)
+		} else {
+			w.overflow = true
+			w.buf.Reset()
+		}
+	}
+	return len(p), nil
+}
+
+func (w *authErrorSanitizingResponseWriter) finish() {
+	if !w.capture {
+		return
+	}
+	var out []byte
+	if w.overflow {
+		fallback, _ := json.Marshal(map[string]any{
+			"title":  "请求参数无效",
+			"status": w.statusCode,
+			"detail": "请求体格式或媒体类型不符合要求，请检查后重试",
+		})
+		out = fallback
+		w.Header().Set("Content-Type", "application/problem+json")
+	} else {
+		raw := w.buf.Bytes()
+		out = stripErrorsValueField(raw)
+	}
+	w.Header().Del("Content-Length")
+	w.ResponseWriter.WriteHeader(w.statusCode)
+	_, _ = w.ResponseWriter.Write(out)
+}
+
+func stripErrorsValueField(raw []byte) []byte {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw
+	}
+	errs, ok := doc["errors"].([]any)
+	if !ok || len(errs) == 0 {
+		return raw
+	}
+	changed := false
+	for _, item := range errs {
+		if m, ok := item.(map[string]any); ok {
+			if _, exists := m["value"]; exists {
+				delete(m, "value")
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	sanitized, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return sanitized
+}
 
 var apiGzipWriterPool = sync.Pool{
 	New: func() any {
@@ -25,15 +137,24 @@ var apiGzipWriterPool = sync.Pool{
 
 func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveInner := func(dst http.ResponseWriter) {
+			if isSensitiveAuthErrorSanitizeRequest(r) {
+				sw := &authErrorSanitizingResponseWriter{ResponseWriter: dst}
+				next.ServeHTTP(sw, r)
+				sw.finish()
+				return
+			}
+			next.ServeHTTP(dst, r)
+		}
 		if !isAPIGzipEligibleRequest(r) {
-			next.ServeHTTP(w, r)
+			serveInner(w)
 			return
 		}
 		if !requestAcceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
 			// 未携带压缩协商头时仅对白名单内容类型与 304 对称补齐 Vary: Accept-Encoding，
 			// 避免二进制下载等非压缩白名单响应两端策略不对称，同时防止反代按非压缩副本误复用缓存分桶。
 			vw := &apiVaryResponseWriter{ResponseWriter: w}
-			next.ServeHTTP(vw, r)
+			serveInner(vw)
 			return
 		}
 		gw := &apiGzipResponseWriter{
@@ -49,7 +170,7 @@ func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 			// 下游发生未捕获异常时严禁刷出半截缓冲或默认 200 状态码，仅回收压缩器，交由外层异常恢复中间件返回 500 或中止连接。
 			gw.abort()
 		}()
-		next.ServeHTTP(gw, r)
+		serveInner(gw)
 		completed = true
 	})
 }

@@ -56,6 +56,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/cli/environments/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** 取消并废除待完成的官方 CLI 登录环境 */
+        delete: operations["cancel-cli-environment"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/cli/environments/{id}/complete": {
         parameters: {
             query?: never;
@@ -3431,6 +3448,8 @@ export interface components {
         };
         DeploymentReconfigureRequest: {
             force_override?: boolean;
+            /** @description 门控模型可选 HuggingFace 访问令牌（仅用于本次远端拉取，绝不落库） */
+            hf_token?: string;
             params?: {
                 [key: string]: unknown;
             };
@@ -4953,6 +4972,8 @@ export interface components {
              * @description 热池保活剩余秒数
              */
             warm_ttl_seconds: number;
+            /** @description 是否为 0 CU 免费试用 T4 实例 */
+            zero_cu_t4: boolean;
         };
         PoolStats: {
             /**
@@ -5250,6 +5271,8 @@ export interface components {
             cancelled_peers_count: number;
             /** @description 退避模式兼容字段（规范化为 fast 或 official） */
             cli_backoff_mode: string;
+            /** @description 并发快照对应的实例纪元来源标识 */
+            concurrency_event_source?: string;
             /**
              * Format: int64
              * @description 并发快照对应的最新事件序号
@@ -6802,6 +6825,41 @@ export interface operations {
             };
         };
     };
+    "cancel-cli-environment": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 目标账号唯一标识 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CLIWebLoginCancelResult"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
     "complete-cli-environment": {
         parameters: {
             query?: never;
@@ -7759,6 +7817,15 @@ export interface operations {
             };
             /** @description Bad Gateway */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Gateway Timeout */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

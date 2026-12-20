@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -29,10 +30,17 @@ type Service struct {
 	invalidCbMu        sync.RWMutex
 	onNodesInvalidated func(nodeIDs []string)
 
-	// 并发测活乱序写回防护：按单调测活代际拦截先启动、后返回的旧探测覆盖新健康结果。
-	probeSeq       atomic.Uint64
-	probeCommitMu  sync.Mutex
-	probeCommitted map[string]uint64
+	// 并发测活乱序写回防护：按单调测活代际与严格单调微秒时间戳原子配对，拦截先启动、后返回的旧探测覆盖新健康结果。
+	probeStampMu       sync.Mutex
+	lastProbeUnixMicro int64
+	probeSeq           atomic.Uint64
+	probeCommitMu      sync.Mutex
+	probeCommitted     map[string]uint64
+
+	// 服务级停机根上下文：统一收口后台异步自动测活与自环解析工作协程，避免停机后继续访问已关闭存储。
+	rootCtxOnce sync.Once
+	rootCtx     context.Context
+	rootCancel  context.CancelFunc
 
 	// 服务级测活并发信号量，防止多次并发批量测活无界叠加拖垮资源。
 	probeSemOnce     sync.Once
@@ -47,7 +55,7 @@ type Service struct {
 
 	// 宿主机同出口自环代理识别器（热路径纯内存查表，零阻塞）。
 	selfLoopOnce sync.Once
-	selfLoop     *selfLoopDetector
+	selfLoop     atomic.Pointer[selfLoopDetector]
 }
 
 // serviceProbeSem 返回全服务共享的并发测活槽位，至少预留默认并发两倍空间以支持批测与定向测活并行。
@@ -69,6 +77,56 @@ func (s *Service) fastProbeLane() chan struct{} {
 		s.fastProbeSem = make(chan struct{}, 4)
 	})
 	return s.fastProbeSem
+}
+
+// nextProbeStamp 原子分配严格保序的测活代际号与单调微秒 UTC 时间戳，消除同微秒或调度交叉导致的旧代际反杀。
+func (s *Service) nextProbeStamp() (uint64, string) {
+	s.probeStampMu.Lock()
+	defer s.probeStampMu.Unlock()
+	epoch := s.probeSeq.Add(1)
+	nowMicro := time.Now().UTC().UnixMicro()
+	if nowMicro <= s.lastProbeUnixMicro {
+		nowMicro = s.lastProbeUnixMicro + 1
+	}
+	s.lastProbeUnixMicro = nowMicro
+	return epoch, time.UnixMicro(nowMicro).UTC().Format("2006-01-02T15:04:05.000000Z")
+}
+
+// rootContext 返回绑定服务生命周期的根上下文，供后台异步自动测活与自环解析工作协程派生。
+func (s *Service) rootContext() context.Context {
+	s.rootCtxOnce.Do(func() {
+		s.rootCtx, s.rootCancel = context.WithCancel(context.Background())
+	})
+	return s.rootCtx
+}
+
+// Shutdown 触发停机取消并等待后台异步自动测活与自环解析协程在预算内优雅收敛。
+func (s *Service) Shutdown(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	_ = s.rootContext()
+	if s.rootCancel != nil {
+		s.rootCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bgAutoTestWG.Wait()
+		if det := s.selfLoop.Load(); det != nil {
+			det.waitWorkers()
+		}
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // bgAutoTestLimiter 限制后台异步自动测活最大并发任务数。
@@ -252,6 +310,26 @@ func (s *Service) DeleteSubscription(ctx context.Context, subID string, actor st
 				return fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
 			}
 			return err
+		}
+		if s.store.Dialect == db.DialectPostgres {
+			// 与并发测活和批量异常节点治理保持严格一致的子表主键升序行锁序，杜绝 PG 40P01 死锁。
+			lockRows, lockErr := tx.QueryContext(ctx, `SELECT id FROM proxy_nodes WHERE subscription_id=? ORDER BY id ASC FOR UPDATE`, cleanID)
+			if lockErr != nil {
+				return lockErr
+			}
+			for lockRows.Next() {
+				var dummy string
+				if scanErr := lockRows.Scan(&dummy); scanErr != nil {
+					_ = lockRows.Close()
+					return scanErr
+				}
+			}
+			if closeErr := lockRows.Close(); closeErr != nil {
+				return closeErr
+			}
+			if rowsErr := lockRows.Err(); rowsErr != nil {
+				return rowsErr
+			}
 		}
 		rows, err := tx.QueryContext(ctx, `DELETE FROM proxy_nodes WHERE subscription_id=? RETURNING id`, cleanID)
 		if err != nil {

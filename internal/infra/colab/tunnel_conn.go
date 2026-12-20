@@ -417,14 +417,31 @@ func bridgeDuplexWithDone(a, b net.Conn, doneCh <-chan struct{}) {
 	go copySide(a, b)
 	go copySide(b, a)
 
-	// 任意一侧读到 EOF 触发半关闭后，给反向流施加有限收尾读截止，避免对端忽视半关闭导致双协程永久滞留。
+	// 任意一侧读到 EOF 触发半关闭后，既尝试施加读截止也启动真实定时器兜底：
+	// *ssh.chanConn 不支持 SetReadDeadline，必须由定时器到期双向关停并限期收口，避免协程与通道永久泄漏。
 	otherSrc := <-firstDone
 	grace := tunnelBridgeHalfCloseGrace
 	if grace <= 0 {
 		grace = 2 * time.Second
 	}
 	_ = otherSrc.SetReadDeadline(time.Now().Add(grace))
-	<-firstDone
+	graceTimer := time.NewTimer(grace)
+	select {
+	case <-firstDone:
+		graceTimer.Stop()
+	case <-graceTimer.C:
+		now := time.Now()
+		_ = a.SetDeadline(now)
+		_ = b.SetDeadline(now)
+		_ = a.Close()
+		_ = b.Close()
+		reapTimer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-firstDone:
+			reapTimer.Stop()
+		case <-reapTimer.C:
+		}
+	}
 	close(finished)
 }
 

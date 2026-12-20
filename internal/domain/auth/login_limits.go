@@ -35,6 +35,39 @@ func loopbackPrivKey(clientKey string) string {
 	return "loopback:" + normalizeLimitKey(clientKey)
 }
 
+const (
+	// loginMaxLockedIPv6SubnetsPer48 限制同一公网 IPv6 /48 前缀下同时允许的活跃锁定 /64 子网数，
+	// 防止攻击者用单个低成本 IPv6 /48 段以 2016 个 /64 瞬间占满防爆破主表。
+	loginMaxLockedIPv6SubnetsPer48 = 8
+	mainTableLockedCountCacheTTL   = time.Second
+)
+
+func ipv6Prefix48(raw string) (string, bool) {
+	clean := strings.TrimSpace(raw)
+	addr, err := netip.ParseAddr(clean)
+	if err != nil {
+		return "", false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() || addr.IsLoopback() {
+		return "", false
+	}
+	pfx, err := addr.WithZone("").Prefix(48)
+	if err != nil {
+		return "", false
+	}
+	return pfx.String(), true
+}
+
+func (s *Service) invalidateLockedCountCache() {
+	if s == nil {
+		return
+	}
+	s.lockedCountCacheMu.Lock()
+	s.lockedCountCachedAt = time.Time{}
+	s.lockedCountCacheMu.Unlock()
+}
+
 func (s *Service) checkRateLimitCtx(ctx context.Context, clientKey string) (int, error) {
 	clientKey = normalizeLimitKey(clientKey)
 	if s.shared() {
@@ -43,7 +76,11 @@ func (s *Service) checkRateLimitCtx(ctx context.Context, clientKey string) (int,
 			return 0, err
 		}
 		if isLoopbackLimitKey(clientKey) {
-			if privRetry := s.checkPrivilegedRateLimit(loopbackPrivKey(clientKey)); privRetry > retry {
+			privRetry, privErr := s.sharedCheckPrivilegedRateLimit(ctx, loopbackPrivKey(clientKey))
+			if privErr != nil {
+				return 0, privErr
+			}
+			if privRetry > retry {
 				retry = privRetry
 			}
 		}
@@ -89,52 +126,215 @@ func (s *Service) reserveLoginAttempt(clientKey string) int {
 	return retry
 }
 
-// reserveLoginAttemptCtx 在同一把锁或原子事务内完成“检查锁定 + 预占一次失败名额”，防止并发请求集体穿透。
-// 返回 (0, nil) 表示已可靠记账；返回 (>0, nil) 表示处于防爆破锁定或全表保护退避；返回 (0, err) 表示数据库存储故障。
+func (s *Service) checkRateLimitNoSyncCtx(ctx context.Context, clientKey string) (int, error) {
+	clientKey = normalizeLimitKey(clientKey)
+	if s.shared() {
+		retry, err := s.sharedCheckRateLimit(ctx, clientKey)
+		if err != nil {
+			return 0, err
+		}
+		if isLoopbackLimitKey(clientKey) {
+			privRetry, privErr := s.sharedCheckPrivilegedRateLimit(ctx, loopbackPrivKey(clientKey))
+			if privErr != nil {
+				return 0, privErr
+			}
+			if privRetry > retry {
+				retry = privRetry
+			}
+		}
+		return retry, nil
+	}
+	now := time.Now()
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	retry := s.lockedRetrySecondsLocked(clientKey, now)
+	if isLoopbackLimitKey(clientKey) {
+		if privRetry := s.privilegedLockedRetrySecondsLocked(loopbackPrivKey(clientKey), now); privRetry > retry {
+			retry = privRetry
+		}
+	}
+	return retry, nil
+}
+
+// reserveLoginAttemptCtx 兼容旧签名，内部委派至带桶归属追踪的 reserveLoginAttemptTracked。
 func (s *Service) reserveLoginAttemptCtx(ctx context.Context, clientKey string) (int, error) {
+	retry, _, err := s.reserveLoginAttemptTracked(ctx, clientKey)
+	return retry, err
+}
+
+// reserveLoginAttemptTracked 在同一把锁或原子事务内完成“检查锁定 + 预占一次失败名额”，并返回本次预占是否落入独立预留桶。
+// 返回 (0, usedPriv, nil) 表示已可靠记账；返回 (>0, false, nil) 表示处于防爆破锁定或全表保护退避；返回 (0, false, err) 表示存储故障。
+func (s *Service) reserveLoginAttemptTracked(ctx context.Context, clientKey string) (int, bool, error) {
 	clientKey = normalizeLimitKey(clientKey)
 	isLoopback := isLoopbackLimitKey(clientKey)
+	privKey := ""
+	if isLoopback {
+		privKey = loopbackPrivKey(clientKey)
+	}
 	if s.shared() {
 		if isLoopback {
-			if privRetry := s.checkPrivilegedRateLimit(loopbackPrivKey(clientKey)); privRetry > 0 {
-				return privRetry, nil
+			privRetry, privErr := s.sharedCheckPrivilegedRateLimit(ctx, privKey)
+			if privErr != nil {
+				return 0, false, privErr
+			}
+			if privRetry > 0 {
+				return privRetry, false, nil
 			}
 		}
 		retry, err := s.sharedReserveAttempt(ctx, clientKey)
 		if err != nil {
-			return 0, err
+			return 0, false, err
+		}
+		if retry == 0 && isLoopback {
+			// 若回环源先前在共享预留桶已积攒窗口内失败，现在切回共享主表后将其与主表合并判定，严防切换突破 10 次上限。
+			privCnt, pCntErr := s.sharedFailureCountByHash(ctx, sharedPrivSourceHash(privKey))
+			if pCntErr == nil && privCnt > 0 {
+				sharedCnt, cntErr := s.sharedFailureCount(ctx, clientKey)
+				if cntErr == nil && sharedCnt+privCnt >= loginMaxFailures {
+					s.sharedLockPrivilegedBucket(ctx, privKey, time.Now().Add(loginWindowDuration).UnixMilli())
+				}
+			}
+			return 0, false, nil
 		}
 		if retry > 0 && isLoopback {
-			// 本机回环源自身若未在共享主表被锁（仅受 2048 公网全锁保护退避影响），切换至独立预留桶记账。
+			// 本机回环源自身若未在共享主表被锁（仅受 2048 公网全锁保护退避影响），切换至跨副本共享预留桶记账。
 			selfRetry, selfErr := s.sharedCheckRateLimit(ctx, clientKey)
 			if selfErr != nil {
-				return 0, selfErr
+				return 0, false, selfErr
 			}
 			if selfRetry == 0 {
-				return s.reservePrivilegedAttempt(loopbackPrivKey(clientKey)), nil
+				sharedCnt, _ := s.sharedFailureCount(ctx, clientKey)
+				privRetry, privErr := s.sharedReservePrivilegedAttempt(ctx, privKey, sharedCnt)
+				if privErr != nil {
+					return 0, false, privErr
+				}
+				if privRetry > 0 {
+					return privRetry, false, nil
+				}
+				return 0, true, nil
 			}
 		}
-		return retry, nil
+		return retry, false, nil
 	}
-	s.syncLocalRecoveryState(ctx)
+
+	s.syncLocalRecoveryStateThrottled(ctx, localRecoverySyncInterval)
+	tryLocal := func() (int, bool, bool) {
+		now := time.Now()
+		s.limitMu.Lock()
+		defer s.limitMu.Unlock()
+		if retry := s.lockedRetrySecondsLocked(clientKey, now); retry > 0 {
+			return retry, false, true
+		}
+		if isLoopback {
+			if privRetry := s.privilegedLockedRetrySecondsLocked(privKey, now); privRetry > 0 {
+				return privRetry, false, true
+			}
+		}
+		// 若回环源先前在独立预留桶已有窗口内失败记录，先尝试把预留桶记录与本次失败合并写入主表，
+		// 杜绝主表腾出空槽后计数归零而突破 10 次/5 分钟上限。
+		var carriedPriv []time.Time
+		if isLoopback {
+			carriedPriv = pruneFailureSlice(s.privFailures[privKey], now)
+			if len(carriedPriv) == 0 {
+				delete(s.privFailures, privKey)
+				delete(s.privLockedUntil, privKey)
+			}
+		}
+		_, backoff := s.recordFailureLocked(clientKey, now)
+		if backoff == 0 {
+			if len(carriedPriv) > 0 {
+				merged := mergeFailureSlices(s.failures[clientKey], carriedPriv, now)
+				s.failures[clientKey] = merged
+				delete(s.privFailures, privKey)
+				delete(s.privLockedUntil, privKey)
+				if len(merged) >= loginMaxFailures {
+					s.lockedUntil[clientKey] = now.Add(loginWindowDuration)
+				}
+			}
+			return 0, false, false
+		}
+		if isLoopback {
+			// 主表 2048 槽均被公网已锁定来源占满时，切入独立预留桶并吸收主表可能残留的窗口内记录。
+			if existingMain := pruneFailureSlice(s.failures[clientKey], now); len(existingMain) > 0 {
+				s.privFailures[privKey] = mergeFailureSlices(s.privFailures[privKey], existingMain, now)
+				delete(s.failures, clientKey)
+				delete(s.lockedUntil, clientKey)
+			}
+			_, privBackoff := s.recordPrivilegedFailureLocked(privKey, now)
+			if privBackoff > 0 {
+				return privBackoff, false, false
+			}
+			return 0, true, false
+		}
+		return backoff, false, false
+	}
+
+	retry, usedPriv, selfLocked := tryLocal()
+	if selfLocked {
+		// 对已锁定来源立即强制核验一次外部 CLI 恢复修订，保证紧急恢复口令 0 延迟生效。
+		s.syncLocalRecoveryState(ctx)
+		retry, usedPriv, _ = tryLocal()
+	}
+	return retry, usedPriv, nil
+}
+
+func mergeFailureSlices(a, b []time.Time, now time.Time) []time.Time {
+	pa := pruneFailureSlice(a, now)
+	pb := pruneFailureSlice(b, now)
+	out := make([]time.Time, 0, len(pa)+len(pb))
+	out = append(out, pa...)
+	out = append(out, pb...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Before(out[j]) })
+	return out
+}
+
+func (s *Service) reservePrivilegedAttemptCtx(ctx context.Context, key string, extraBase int) (int, error) {
+	if s.shared() {
+		return s.sharedReservePrivilegedAttempt(ctx, key, extraBase)
+	}
+	return s.reservePrivilegedAttemptWithBase(key, extraBase), nil
+}
+
+func (s *Service) checkPrivilegedRateLimitCtx(ctx context.Context, key string) (int, error) {
+	if s.shared() {
+		return s.sharedCheckPrivilegedRateLimit(ctx, key)
+	}
+	return s.checkPrivilegedRateLimit(key), nil
+}
+
+func (s *Service) releasePrivilegedReservationCtx(ctx context.Context, key string) {
+	if s.shared() {
+		s.sharedReleasePrivilegedReservation(ctx, key)
+		return
+	}
+	s.releasePrivilegedReservation(key)
+}
+
+func (s *Service) clearPrivilegedFailuresCtx(ctx context.Context, key string) {
+	if s.shared() {
+		if err := s.sharedClearPrivilegedFailures(ctx, key); err != nil {
+			log.Printf("[星穹二代] 清除共享预留防爆破桶失败计数出错（键=%s）：%v", maskPrivBucketKey(key), err)
+		}
+		return
+	}
+	s.clearPrivilegedFailures(key)
+}
+
+func (s *Service) reservePrivilegedAttemptWithBase(key string, extraBase int) int {
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
-	if retry := s.lockedRetrySecondsLocked(clientKey, now); retry > 0 {
-		return retry, nil
+	if retry := s.privilegedLockedRetrySecondsLocked(key, now); retry > 0 {
+		return retry
 	}
-	if isLoopback {
-		if privRetry := s.privilegedLockedRetrySecondsLocked(loopbackPrivKey(clientKey), now); privRetry > 0 {
-			return privRetry, nil
-		}
+	cnt, backoff := s.recordPrivilegedFailureLocked(key, now)
+	if backoff > 0 {
+		return backoff
 	}
-	_, backoff := s.recordFailureLocked(clientKey, now)
-	if backoff > 0 && isLoopback {
-		// 主表 2048 槽均被公网已锁定来源占满时，本机回环源走独立预留桶（仍执行 10 次/5 分钟锁定且不淘汰主表锁定行）。
-		_, privBackoff := s.recordPrivilegedFailureLocked(loopbackPrivKey(clientKey), now)
-		return privBackoff, nil
+	if extraBase > 0 && cnt+extraBase >= loginMaxFailures {
+		s.privLockedUntil[key] = now.Add(loginWindowDuration)
 	}
-	return backoff, nil
+	return 0
 }
 
 func (s *Service) reservePrivilegedAttempt(key string) int {
@@ -309,10 +509,57 @@ func (s *Service) isKeyLockedLocked(k string, v []time.Time, now time.Time) bool
 	return len(v) >= loginMaxFailures
 }
 
-// recordFailureLocked 需在持有 limitMu 时调用。返回（当前累计失败次数，若因全表已锁定无法入表时的保护退避秒数）。
+func (s *Service) checkIPv6Slash48LockedLocked(clientKey string, now time.Time) int {
+	pfx48, isV6 := ipv6Prefix48(clientKey)
+	if !isV6 {
+		return 0
+	}
+	if _, exists := s.failures[clientKey]; exists {
+		return 0
+	}
+	lockedSubnets := 0
+	var earliest time.Time
+	for k, v := range s.failures {
+		kPfx, ok := ipv6Prefix48(k)
+		if !ok || kPfx != pfx48 {
+			continue
+		}
+		var until time.Time
+		if u, ok := s.lockedUntil[k]; ok && u.After(now) {
+			until = u
+		} else {
+			pruned := pruneFailureSlice(v, now)
+			if len(pruned) >= loginMaxFailures {
+				until = pruned[len(pruned)-1].Add(loginWindowDuration)
+			}
+		}
+		if until.After(now) {
+			lockedSubnets++
+			if earliest.IsZero() || until.Before(earliest) {
+				earliest = until
+			}
+		}
+	}
+	if lockedSubnets < loginMaxLockedIPv6SubnetsPer48 {
+		return 0
+	}
+	if earliest.IsZero() {
+		return 3
+	}
+	wait := ceilSeconds(earliest.Sub(now))
+	if wait > sharedFullCapBackoffMax {
+		wait = sharedFullCapBackoffMax
+	}
+	return wait
+}
+
+// recordFailureLocked 需在持有 limitMu 时调用。返回（当前累计失败次数，若因同 IPv6 /48 聚合护栏或全表已锁定无法入表时的保护退避秒数）。
 func (s *Service) recordFailureLocked(clientKey string, now time.Time) (int, int) {
 	if s.lockedUntil == nil {
 		s.lockedUntil = make(map[string]time.Time)
+	}
+	if v6Backoff := s.checkIPv6Slash48LockedLocked(clientKey, now); v6Backoff > 0 {
+		return 0, v6Backoff
 	}
 	if _, exists := s.failures[clientKey]; !exists && len(s.failures) >= loginMaxTrackedKeys {
 		// 1. 优先清理所有已过期且不在锁定有效期内的条目。
@@ -411,10 +658,11 @@ func (s *Service) releaseLoginReservation(clientKey string) {
 	s.releaseLoginReservationCtx(context.Background(), clientKey)
 }
 
-func (s *Service) releaseLoginReservationCtx(ctx context.Context, clientKey string) {
+func (s *Service) releaseLoginReservationTracked(ctx context.Context, clientKey string, usedPriv bool) {
 	clientKey = normalizeLimitKey(clientKey)
-	if isLoopbackLimitKey(clientKey) {
-		s.releasePrivilegedReservation(loopbackPrivKey(clientKey))
+	if usedPriv && isLoopbackLimitKey(clientKey) {
+		s.releasePrivilegedReservationCtx(ctx, loopbackPrivKey(clientKey))
+		return
 	}
 	if s.shared() {
 		s.releaseSharedLimit(ctx, clientKey)
@@ -433,6 +681,44 @@ func (s *Service) releaseLoginReservationCtx(ctx context.Context, clientKey stri
 	if len(bucket) < loginMaxFailures {
 		delete(s.lockedUntil, clientKey)
 	}
+}
+
+func (s *Service) releaseLoginReservationCtx(ctx context.Context, clientKey string) {
+	clientKey = normalizeLimitKey(clientKey)
+	if s.shared() {
+		if isLoopbackLimitKey(clientKey) {
+			if cnt, err := s.sharedFailureCountByHash(ctx, sharedPrivSourceHash(loopbackPrivKey(clientKey))); err == nil && cnt > 0 {
+				s.sharedReleasePrivilegedReservation(ctx, loopbackPrivKey(clientKey))
+				return
+			}
+		}
+		s.releaseSharedLimit(ctx, clientKey)
+		return
+	}
+	s.limitMu.Lock()
+	if bucket, ok := s.failures[clientKey]; ok && len(bucket) > 0 {
+		if len(bucket) <= 1 {
+			delete(s.failures, clientKey)
+			delete(s.lockedUntil, clientKey)
+		} else {
+			bucket = bucket[:len(bucket)-1]
+			s.failures[clientKey] = bucket
+			if len(bucket) < loginMaxFailures {
+				delete(s.lockedUntil, clientKey)
+			}
+		}
+		s.limitMu.Unlock()
+		return
+	}
+	s.limitMu.Unlock()
+	if isLoopbackLimitKey(clientKey) {
+		s.releasePrivilegedReservation(loopbackPrivKey(clientKey))
+	}
+}
+
+// NormalizeLimitKey 对外导出与管理员防爆破同源的来源地址归并（IPv6 统一归并至 /64 网段，IPv4 与回环保持原样）。
+func NormalizeLimitKey(raw string) string {
+	return normalizeLimitKey(raw)
 }
 
 // normalizeLimitKey 将 IPv6 来源归并到 /64 网段（单个用户通常持有整段 /64，逐地址计数可被轻易绕过）；IPv4 与非法输入原样返回。
@@ -461,7 +747,7 @@ func (s *Service) ClearLoginFailures(clientKey string) {
 func (s *Service) ClearLoginFailuresCtx(ctx context.Context, clientKey string) {
 	clientKey = normalizeLimitKey(clientKey)
 	if isLoopbackLimitKey(clientKey) {
-		s.clearPrivilegedFailures(loopbackPrivKey(clientKey))
+		s.clearPrivilegedFailuresCtx(ctx, loopbackPrivKey(clientKey))
 	}
 	if s.shared() {
 		if err := s.clearSharedLoginFailures(ctx, clientKey); err != nil {
@@ -475,6 +761,8 @@ func (s *Service) ClearLoginFailuresCtx(ctx context.Context, clientKey string) {
 	s.limitMu.Unlock()
 }
 
+const localRecoverySyncInterval = 500 * time.Millisecond
+
 // recordLocalAdminRevision 在本进程完成管理员口令写入后同步记录修订标识，避免误判为外部恢复而清空他人锁定。
 func (s *Service) recordLocalAdminRevision(passHash, updatedAt string) {
 	if s.shared() {
@@ -484,6 +772,45 @@ func (s *Service) recordLocalAdminRevision(passHash, updatedAt string) {
 	s.limitMu.Lock()
 	s.lastAdminRev = rev
 	s.limitMu.Unlock()
+	s.lastRevCheckNano.Store(time.Now().UnixNano())
+}
+
+// observeLocalAdminRevision 利用登录/改密已读到的 admin_auth 记录原地核对修订变化，避免额外查库竞争。
+func (s *Service) observeLocalAdminRevision(passHash, updatedAt string) {
+	if s.shared() || passHash == "" {
+		return
+	}
+	rev := updatedAt + "|" + passHash
+	changed := false
+	s.limitMu.Lock()
+	if s.lastAdminRev == "" {
+		s.lastAdminRev = rev
+	} else if s.lastAdminRev != rev {
+		s.lastAdminRev = rev
+		clear(s.failures)
+		clear(s.lockedUntil)
+		clear(s.privFailures)
+		clear(s.privLockedUntil)
+		changed = true
+	}
+	s.limitMu.Unlock()
+	s.lastRevCheckNano.Store(time.Now().UnixNano())
+	if changed {
+		s.clearMemoryStreamTickets()
+	}
+}
+
+func (s *Service) syncLocalRecoveryStateThrottled(ctx context.Context, minInterval time.Duration) {
+	if s.shared() || s.store == nil || s.store.SQL == nil {
+		return
+	}
+	if minInterval > 0 {
+		last := s.lastRevCheckNano.Load()
+		if last > 0 && time.Since(time.Unix(0, last)) < minInterval {
+			return
+		}
+	}
+	s.syncLocalRecoveryState(ctx)
 }
 
 // syncLocalRecoveryState 在单机 SQLite 模式下检测管理员口令是否被外部 CLI 恢复工具修改，
@@ -508,23 +835,122 @@ func (s *Service) syncLocalRecoveryState(ctx context.Context) {
 		}
 		return
 	}
-	rev := updatedAt + "|" + passHash
-	changed := false
+	s.observeLocalAdminRevision(passHash, updatedAt)
+}
+
+func maskPrivBucketKey(k string) string {
+	if strings.HasPrefix(k, "loopback:") {
+		return MaskClientSource(strings.TrimPrefix(k, "loopback:"))
+	}
+	if strings.HasPrefix(k, "chgpwd:") {
+		return "已认证会话改密"
+	}
+	return MaskClientSource(k)
+}
+
+// MainTableLockedCountContext 返回主防爆破表（2048 槽，不含 priv: 预留桶）当前处于活跃锁定态的来源数量，
+// 共享模式下带 1 秒短缓存（写入时即时失效）并在查库故障时显式返回错误（严禁静默返回 0 触发失效开放）。
+func (s *Service) MainTableLockedCountContext(ctx context.Context) (int, error) {
+	if s == nil {
+		return 0, nil
+	}
+	if s.shared() {
+		now := time.Now()
+		s.lockedCountCacheMu.Lock()
+		if !s.lockedCountCachedAt.IsZero() && now.Sub(s.lockedCountCachedAt) < mainTableLockedCountCacheTTL {
+			val := s.lockedCountCachedVal
+			s.lockedCountCacheMu.Unlock()
+			return val, nil
+		}
+		s.lockedCountCacheMu.Unlock()
+
+		cnt, err := s.sharedActiveLockedCount(ctx)
+		if err != nil {
+			return 0, err
+		}
+		s.lockedCountCacheMu.Lock()
+		s.lockedCountCachedVal = cnt
+		s.lockedCountCachedAt = time.Now()
+		s.lockedCountCacheMu.Unlock()
+		return cnt, nil
+	}
+	s.syncLocalRecoveryStateThrottled(ctx, localRecoverySyncInterval)
+	now := time.Now()
 	s.limitMu.Lock()
-	if s.lastAdminRev == "" {
-		s.lastAdminRev = rev
-	} else if s.lastAdminRev != rev {
-		s.lastAdminRev = rev
-		clear(s.failures)
-		clear(s.lockedUntil)
-		clear(s.privFailures)
-		clear(s.privLockedUntil)
-		changed = true
+	defer s.limitMu.Unlock()
+	locked := 0
+	for k := range s.failures {
+		if s.lockedRetrySecondsLocked(k, now) > 0 {
+			locked++
+		}
 	}
-	s.limitMu.Unlock()
-	if changed {
-		s.clearMemoryStreamTickets()
+	return locked, nil
+}
+
+// MainTableLockedCount 返回主防爆破表（2048 槽）当前处于活跃锁定态的来源数量。
+// 共享查库故障时严格失效关闭返回满槽水位（loginMaxTrackedKeys），绝不静默返回 0 放行公网流量。
+func (s *Service) MainTableLockedCount(ctx context.Context) int {
+	cnt, err := s.MainTableLockedCountContext(ctx)
+	if err != nil {
+		log.Printf("[星穹二代] 统计共享防爆破主表锁定数失败（按失效关闭处理）：%v", err)
+		return loginMaxTrackedKeys
 	}
+	return cnt
+}
+
+// ActiveLockedCount 返回当前全部活跃锁定来源总数（含主表与独立预留桶），零脱敏零排序，供系统体检使用。
+func (s *Service) ActiveLockedCount(ctx context.Context) int {
+	if s == nil {
+		return 0
+	}
+	if s.shared() {
+		cnt, err := s.sharedTotalActiveLockedCount(ctx)
+		if err != nil {
+			log.Printf("[星穹二代] 统计共享防爆破全表锁定数失败（按失效关闭处理）：%v", err)
+			return loginMaxTrackedKeys
+		}
+		return cnt
+	}
+	base := s.MainTableLockedCount(ctx)
+	now := time.Now()
+	s.limitMu.Lock()
+	defer s.limitMu.Unlock()
+	for k := range s.privFailures {
+		if s.privilegedLockedRetrySecondsLocked(k, now) > 0 {
+			base++
+		}
+	}
+	return base
+}
+
+func (s *Service) appendPrivilegedSnapshotLocked(out []LockoutEntry, now time.Time) []LockoutEntry {
+	for k := range s.privFailures {
+		retry := s.privilegedLockedRetrySecondsLocked(k, now)
+		if retry > 0 {
+			attempts := len(s.privFailures[k])
+			if attempts < loginMaxFailures {
+				attempts = loginMaxFailures
+			}
+			out = append(out, LockoutEntry{
+				MaskedSource:      maskPrivBucketKey(k),
+				FailedAttempts:    attempts,
+				IsLocked:          true,
+				RetryAfterSeconds: retry,
+			})
+			continue
+		}
+		pruned := s.privFailures[k]
+		if len(pruned) == 0 {
+			continue
+		}
+		out = append(out, LockoutEntry{
+			MaskedSource:      maskPrivBucketKey(k),
+			FailedAttempts:    len(pruned),
+			IsLocked:          false,
+			RetryAfterSeconds: 0,
+		})
+	}
+	return out
 }
 
 // LockoutEntry 描述单条脱敏的防爆破限流来源态势。
@@ -548,14 +974,28 @@ func (s *Service) LockoutsSnapshot() []LockoutEntry {
 // LockoutsSnapshotContext 返回当前活跃防爆破限流快照，数据库异常时返回真实错误而不静默返回空列表。
 func (s *Service) LockoutsSnapshotContext(ctx context.Context) ([]LockoutEntry, error) {
 	if s.shared() {
-		return s.sharedSnapshot(ctx)
+		out, err := s.sharedSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		s.limitMu.Lock()
+		out = s.appendPrivilegedSnapshotLocked(out, now)
+		s.limitMu.Unlock()
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].IsLocked != out[j].IsLocked {
+				return out[i].IsLocked
+			}
+			return out[i].FailedAttempts > out[j].FailedAttempts
+		})
+		return out, nil
 	}
 	s.syncLocalRecoveryState(ctx)
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
 
-	out := make([]LockoutEntry, 0)
+	out := make([]LockoutEntry, 0, len(s.failures)+len(s.privFailures))
 	for k := range s.failures {
 		retry := s.lockedRetrySecondsLocked(k, now)
 		if retry > 0 {
@@ -582,6 +1022,7 @@ func (s *Service) LockoutsSnapshotContext(ctx context.Context) ([]LockoutEntry, 
 			RetryAfterSeconds: 0,
 		})
 	}
+	out = s.appendPrivilegedSnapshotLocked(out, now)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].IsLocked != out[j].IsLocked {
 			return out[i].IsLocked

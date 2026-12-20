@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -91,27 +92,27 @@ func isLikelyEmbeddingOrRerankTarget(t RouteTarget) bool {
 	return false
 }
 
-// resolvePromptEnhancerTarget 选择用于扩写生图提示词的站内健康在线对话部署（严格遵循密钥作用域、带组织前缀白名单并排除向量节点）。
-func (s *Service) resolvePromptEnhancerTarget(
+// resolvePromptEnhancerTargets 返回可用于扩写生图提示词的健康在线对话候选部署（按低延迟优先，遵循密钥作用域、带组织前缀白名单并排除向量节点）。
+func (s *Service) resolvePromptEnhancerTargets(
 	ctx context.Context,
 	cfg GatewayConfig,
 	key GatewayKey,
 	explicitModel string,
-) (RouteTarget, bool) {
+) []RouteTarget {
 	if !keyHasScope(key, "chat") {
-		return RouteTarget{}, false
+		return nil
 	}
 	cleanModel := strings.TrimSpace(explicitModel)
 	if cleanModel != "" {
 		cands, _, err := s.resolveModelTargetsWithConfig(ctx, cfg, cleanModel, "chat", key.AllowedModels)
 		if err != nil || len(cands) == 0 {
-			return RouteTarget{}, false
+			return nil
 		}
-		return cands[0], true
+		return cands
 	}
 	all, err := s.loadActiveDeployments(ctx)
 	if err != nil {
-		return RouteTarget{}, false
+		return nil
 	}
 	var healthy []RouteTarget
 	for _, t := range all {
@@ -124,27 +125,91 @@ func (s *Service) resolvePromptEnhancerTarget(
 		healthy = append(healthy, t)
 	}
 	if len(healthy) == 0 {
+		return nil
+	}
+	sort.SliceStable(healthy, func(i, j int) bool {
+		inI := s.NodeInFlightCount(healthy[i].NodeID)
+		inJ := s.NodeInFlightCount(healthy[j].NodeID)
+		if inI != inJ {
+			return inI < inJ
+		}
+		return healthy[i].AvgLatencyMS < healthy[j].AvgLatencyMS
+	})
+	return healthy
+}
+
+// resolvePromptEnhancerTarget 选择用于扩写生图提示词的首选健康在线对话部署（保留旧签名兼容测试调用）。
+func (s *Service) resolvePromptEnhancerTarget(
+	ctx context.Context,
+	cfg GatewayConfig,
+	key GatewayKey,
+	explicitModel string,
+) (RouteTarget, bool) {
+	cands := s.resolvePromptEnhancerTargets(ctx, cfg, key, explicitModel)
+	if len(cands) == 0 {
 		return RouteTarget{}, false
 	}
-	// 优先低延迟健康对话节点（loadActiveDeployments 已按创建时间倒序）
-	best := healthy[0]
-	for _, c := range healthy[1:] {
-		if c.AvgLatencyMS < best.AvgLatencyMS {
-			best = c
+	return cands[0], true
+}
+
+// foldASCIIByte 仅将 ASCII 大写字母折算为小写，绝不改变任何 UTF-8 多字节字符的字节偏移。
+func foldASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// containsASCIIFold 在原串上零分配执行纯 ASCII 子串的大小写不敏感包含判断（needle 须全小写 ASCII）。
+func containsASCIIFold(s, needle string) bool {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			if foldASCIIByte(s[i+j]) != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 	}
-	return best, true
+	return false
+}
+
+// lastIndexASCIIFold 在原串上零分配反向查找纯 ASCII 子串（needle 须全小写 ASCII），返回的字节下标与原串严格对齐。
+func lastIndexASCIIFold(s, needle string) int {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		matched := true
+		for j := 0; j < n; j++ {
+			if foldASCIIByte(s[i+j]) != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
 // cleanExpandedImagePrompt 清洗对话模型残留的闭合/未闭合思考标签与外层引号，并限定安全长度上限。
 // 若剥离完整思考块后仍残留未闭合 <think>，直接返回空串触发优雅回退原始提示词，杜绝推理草稿污染出图。
 func cleanExpandedImagePrompt(raw string) string {
 	s := thinkTagStripRe.ReplaceAllString(raw, "")
-	low := strings.ToLower(s)
-	if strings.Contains(low, "<think>") {
+	if containsASCIIFold(s, "<think>") {
 		return ""
 	}
-	if idx := strings.LastIndex(low, "</think>"); idx >= 0 {
+	if idx := lastIndexASCIIFold(s, "</think>"); idx >= 0 {
 		s = s[idx+len("</think>"):]
 	}
 	s = strings.TrimSpace(s)
@@ -235,13 +300,25 @@ func (s *Service) maybeEnhanceImagePromptCached(
 		}
 	}
 
-	chatTarget, ok := s.resolvePromptEnhancerTarget(ctx, cfg, key, explicitModel)
-	if !ok {
+	enhTimeout := s.effectivePromptEnhanceTimeout()
+	cands := s.resolvePromptEnhancerTargets(ctx, cfg, key, explicitModel)
+	var chatTarget RouteTarget
+	var cbTok circuitAttemptToken
+	acquired := false
+	for _, cand := range cands {
+		if tok, ok := s.tryAcquireCircuitAttempt(cand.NodeID, enhTimeout); ok {
+			chatTarget = cand
+			cbTok = tok
+			acquired = true
+			break
+		}
+	}
+	if !acquired {
 		saveMemo("", "")
 		return orig, "", ""
 	}
 	enhStarted := time.Now()
-	enhCtx, cancel := context.WithTimeout(ctx, imagePromptEnhanceTimeout)
+	enhCtx, cancel := context.WithTimeout(ctx, enhTimeout)
 	defer cancel()
 
 	chatReq := map[string]any{
@@ -262,7 +339,7 @@ func (s *Service) maybeEnhanceImagePromptCached(
 		b, _, err := func() ([]byte, http.Header, error) {
 			release := s.beginNodeInFlight(chatTarget.NodeID)
 			defer release()
-			return s.postJSONToTargetWithLimit(enhCtx, chatTarget, "/v1/chat/completions", "提示词扩写引擎", reqPayload, imagePromptEnhanceTimeout, imagePromptEnhanceMaxRespBytes)
+			return s.postJSONToTargetWithLimit(enhCtx, chatTarget, "/v1/chat/completions", "提示词扩写引擎", reqPayload, enhTimeout, imagePromptEnhanceMaxRespBytes)
 		}()
 		return b, err
 	}
@@ -283,16 +360,24 @@ func (s *Service) maybeEnhanceImagePromptCached(
 	}
 
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() != nil {
+			s.releaseCircuitProbe(cbTok)
+		} else {
 			statusCode := http.StatusBadGateway
 			var upErr *UpstreamStatusError
 			if errors.As(err, &upErr) {
 				statusCode = upErr.StatusCode
 				if upErr.ShouldTripCircuit {
-					s.RecordNodeFailure(context.WithoutCancel(ctx), chatTarget.NodeID, err.Error())
+					s.recordNodeFailureWithToken(context.WithoutCancel(ctx), cbTok, err.Error())
+				} else {
+					s.releaseCircuitProbe(cbTok)
 				}
+			} else if errors.Is(enhCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+				// 生图提示词扩词为可选增值步骤且使用 25 秒短超时，健康主对话节点正忙于长思考时绝不能因扩词超时被误熔断！
+				statusCode = http.StatusGatewayTimeout
+				s.releaseCircuitProbe(cbTok)
 			} else {
-				s.RecordNodeFailure(context.WithoutCancel(ctx), chatTarget.NodeID, err.Error())
+				s.recordNodeFailureWithToken(context.WithoutCancel(ctx), cbTok, err.Error())
 			}
 			s.LogRequest(context.WithoutCancel(ctx), GatewayRequestLog{
 				Protocol:        "openai-chat",
@@ -321,7 +406,7 @@ func (s *Service) maybeEnhanceImagePromptCached(
 		Usage map[string]any `json:"usage"`
 	}
 	if json.Unmarshal(respBody, &parsed) != nil || len(parsed.Choices) == 0 {
-		s.RecordNodeFailure(context.WithoutCancel(ctx), chatTarget.NodeID, "提示词扩写引擎返回了无效响应结构")
+		s.recordNodeFailureWithToken(context.WithoutCancel(ctx), cbTok, "提示词扩写引擎返回了无效响应结构")
 		s.LogRequest(context.WithoutCancel(ctx), GatewayRequestLog{
 			Protocol:        "openai-chat",
 			Model:           chatTarget.ModelName,
@@ -336,7 +421,7 @@ func (s *Service) maybeEnhanceImagePromptCached(
 		saveMemo("", "")
 		return orig, "", ""
 	}
-	s.RecordNodeSuccess(chatTarget.NodeID)
+	s.recordNodeSuccessWithToken(cbTok)
 	promptTok, completionTok := reportedChatCounts(parsed.Usage)
 	s.LogRequest(context.WithoutCancel(ctx), GatewayRequestLog{
 		Protocol:         "openai-chat",
@@ -362,8 +447,8 @@ func (s *Service) maybeEnhanceImagePromptCached(
 	return orig, expanded, chatTarget.ModelName
 }
 
-// patchEnhancedRevisedPrompt 采用局部 RawMessage 改写将扩词结果与元数据写回生图 JSON 响应，
-// 避免对大体积 b64_json 字段做整包 map[string]any 反转义解码与二次编码拷贝。
+// patchEnhancedRevisedPrompt 采用单缓冲流式局部 RawMessage 直写将扩词结果与元数据写回生图 JSON 响应：
+// 直接将原始 b64_json 字节一次写入最终输出缓冲，彻底消除中间整包 marshalCompactNoEscape(items) 二次大拷贝与 HTML 转义。
 func patchEnhancedRevisedPrompt(body []byte, origPrompt, expandedPrompt, enhancerModel string) []byte {
 	if expandedPrompt == "" || len(body) == 0 {
 		return body
@@ -376,19 +461,6 @@ func patchEnhancedRevisedPrompt(body []byte, origPrompt, expandedPrompt, enhance
 	if err != nil {
 		return body
 	}
-	if dataRaw, ok := doc["data"]; ok && len(dataRaw) > 0 {
-		var items []map[string]json.RawMessage
-		if json.Unmarshal(dataRaw, &items) == nil {
-			for i := range items {
-				if items[i] != nil {
-					items[i]["revised_prompt"] = revisedRaw
-				}
-			}
-			if patchedData, mErr := marshalCompactNoEscape(items); mErr == nil {
-				doc["data"] = patchedData
-			}
-		}
-	}
 	metaRaw, err := marshalCompactNoEscape(map[string]string{
 		"original_prompt": origPrompt,
 		"revised_prompt":  expandedPrompt,
@@ -397,16 +469,105 @@ func patchEnhancedRevisedPrompt(body []byte, origPrompt, expandedPrompt, enhance
 	if err != nil {
 		return body
 	}
-	doc["x_nexus_prompt_enhancer"] = metaRaw
-
-	buf := bytes.NewBuffer(make([]byte, 0, len(body)+len(metaRaw)+len(revisedRaw)+64))
-	enc := json.NewEncoder(buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(doc); err != nil {
-		return body
+	var items []map[string]json.RawMessage
+	hasPatchedData := false
+	if dataRaw, ok := doc["data"]; ok && len(dataRaw) > 0 {
+		if json.Unmarshal(dataRaw, &items) == nil && items != nil {
+			hasPatchedData = true
+		}
 	}
-	out := buf.Bytes()
-	return bytes.TrimSuffix(out, []byte("\n"))
+
+	extraCap := len(metaRaw) + len(revisedRaw)*max(1, len(items)) + 128
+	buf := bytes.NewBuffer(make([]byte, 0, len(body)+extraCap))
+	writeKey := func(k string) error {
+		kRaw, kErr := marshalCompactNoEscape(k)
+		if kErr != nil {
+			return kErr
+		}
+		buf.Write(kRaw)
+		buf.WriteByte(':')
+		return nil
+	}
+
+	topKeys := make([]string, 0, len(doc)+1)
+	seenMeta := false
+	for k := range doc {
+		if k == "x_nexus_prompt_enhancer" {
+			seenMeta = true
+		}
+		topKeys = append(topKeys, k)
+	}
+	if !seenMeta {
+		topKeys = append(topKeys, "x_nexus_prompt_enhancer")
+	}
+	sort.Strings(topKeys)
+
+	buf.WriteByte('{')
+	for idx, k := range topKeys {
+		if idx > 0 {
+			buf.WriteByte(',')
+		}
+		if err := writeKey(k); err != nil {
+			return body
+		}
+		switch {
+		case k == "x_nexus_prompt_enhancer":
+			buf.Write(metaRaw)
+		case k == "data" && hasPatchedData:
+			buf.WriteByte('[')
+			for itemIdx, item := range items {
+				if itemIdx > 0 {
+					buf.WriteByte(',')
+				}
+				if item == nil {
+					buf.WriteString("null")
+					continue
+				}
+				itemKeys := make([]string, 0, len(item)+1)
+				hasRev := false
+				for ik := range item {
+					if ik == "revised_prompt" {
+						hasRev = true
+					}
+					itemKeys = append(itemKeys, ik)
+				}
+				if !hasRev {
+					itemKeys = append(itemKeys, "revised_prompt")
+				}
+				sort.Strings(itemKeys)
+				buf.WriteByte('{')
+				for j, ik := range itemKeys {
+					if j > 0 {
+						buf.WriteByte(',')
+					}
+					if err := writeKey(ik); err != nil {
+						return body
+					}
+					if ik == "revised_prompt" {
+						buf.Write(revisedRaw)
+					} else {
+						val := bytes.TrimSpace(item[ik])
+						if len(val) == 0 {
+							buf.WriteString("null")
+						} else {
+							buf.Write(val)
+						}
+					}
+				}
+				buf.WriteByte('}')
+			}
+			buf.WriteByte(']')
+		default:
+			val := bytes.TrimSpace(doc[k])
+			if len(val) == 0 {
+				buf.WriteString("null")
+			} else {
+				buf.Write(val)
+			}
+		}
+	}
+	buf.WriteByte('}')
+	return buf.Bytes()
 }
 
 func marshalCompactNoEscape(v any) (json.RawMessage, error) {

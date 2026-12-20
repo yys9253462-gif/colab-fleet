@@ -369,14 +369,21 @@ func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) s
 
 // Release 满足 racer.RuntimeAllocator：释放降级拦截或竞速多余实例。
 func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseRequest) (bool, error) {
-	// 入池和异步回收可能交错，操作前再次确认，禁止将已纳管实例误当重复卡停掉。
+	// 入池和异步回收可能交错，操作前再次确认（同时校验真实隧道端点与旁路映射的 nexus- 公开运行时编号），
+	// 禁止将已纳管实例误当重复卡停掉。
 	if req.Mode == string(core.ModeLive) && req.ColabEndpoint != "" && req.AccountID != "" {
 		eps, err := b.reviewPoolEndpoints(ctx, req.AccountID)
 		if err != nil {
 			return false, err
 		}
-		if slices.Contains(eps, strings.TrimSpace(req.ColabEndpoint)) {
+		targetEP := strings.TrimSpace(req.ColabEndpoint)
+		if slices.Contains(eps, targetEP) {
 			return false, racer.ErrInPool
+		}
+		for _, ep := range eps {
+			if pubID := strings.TrimSpace(b.lookupPublicRuntimeID(ctx, req.AccountID, ep)); pubID != "" && strings.EqualFold(pubID, targetEP) {
+				return false, racer.ErrInPool
+			}
 		}
 	}
 	// 仅在复核确认新端点属于该任务后，允许按端点双查并回收无别名的 CLI 实例。
@@ -396,8 +403,15 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 				return false, stopErr
 			}
 			pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
-			if pubID != "" && (profile.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-")) {
-				return b.deleteAndConfirmPublicRuntime(ctx, profile, req.AccountID, req.ColabEndpoint, pubID, true, stopErr)
+			if pubID != "" {
+				if profile.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-") {
+					return b.deleteAndConfirmPublicRuntime(ctx, profile, req.AccountID, req.ColabEndpoint, pubID, true, stopErr)
+				}
+				// 存在旁路公开实例映射但账号暂缺配额项目时，严禁跳过公开删除直接假停机并删除旁路映射。
+				if stopErr != nil {
+					return false, fmt.Errorf("%w: 账号暂缺配额项目，无法确认公开异步实例 %s 已停止（%w）", pool.ErrStopNotVerified, pubID, stopErr)
+				}
+				return false, fmt.Errorf("%w: 账号暂缺配额项目，无法确认公开异步实例 %s 已停止，已保留追踪映射", pool.ErrStopNotVerified, pubID)
 			}
 			if stopErr != nil {
 				return false, stopErr

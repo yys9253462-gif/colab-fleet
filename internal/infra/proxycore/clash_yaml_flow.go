@@ -86,6 +86,9 @@ func isSingleWrappedFlow(s string, openCh, closeCh byte) bool {
 	if len(s) < 2 || s[0] != openCh || s[len(s)-1] != closeCh {
 		return false
 	}
+	if openCh == '[' && !isFlowBracketStart(s, 0) {
+		return false
+	}
 	depth := 1
 	inSingle := false
 	inDouble := false
@@ -141,18 +144,90 @@ func isSingleWrappedFlow(s string, openCh, closeCh byte) bool {
 	return depth == 0 && !inSingle && !inDouble
 }
 
-// isFlowCloseToken 判断位置 i 处的流式闭合符（} 或 ]）是否构成结构闭合（后接串尾、空白或流式分隔符），
+// isFlowCloseToken 判断位置 i 处的流式闭合符（} 或 ]）是否构成结构闭合（后接串尾、空白/换行或流式分隔符），
 // 既可识别 "[🇺🇸] 洛杉矶 [1x]" 中的中途闭合，又能防止 "a}b" 词中裸露右括号错误递减外层深度。
 func isFlowCloseToken(s string, i int) bool {
 	if i+1 >= len(s) {
 		return true
 	}
 	switch s[i+1] {
-	case ' ', '\t', ',', '}', ']', '#':
+	case ' ', '\t', '\r', '\n', ',', '}', ']', '#':
 		return true
 	default:
 		return false
 	}
+}
+
+// isFlowBracketStart 判断位于 s[openIdx] 的 '[' 是否为真正的 YAML 流式序列起点，而非无引号节点名前缀（如 [香港]节点1、[🇺🇸] 洛杉矶）。
+// 仅在 512 字节窗口内向前窥视首个配对 ']'：若闭合后跳过水平空白仍紧跟正文字符（非分隔符/闭合符/换行/注释/串尾），则判定为普通标量前缀返回 false。
+func isFlowBracketStart(s string, openIdx int) bool {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != '[' {
+		return false
+	}
+	limit := openIdx + 512
+	if limit > len(s) {
+		limit = len(s)
+	}
+	depth := 1
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := openIdx + 1; i < limit; i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if isQuoteStart(s, i) {
+				inDouble = true
+			}
+		case '\'':
+			if isQuoteStart(s, i) {
+				inSingle = true
+			}
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				if j >= len(s) {
+					return true
+				}
+				switch s[j] {
+				case ',', '}', ']', '#', '\r', '\n':
+					return true
+				default:
+					return false
+				}
+			}
+		}
+	}
+	// 超出窥视窗口或跨行未在本段闭合，视作真正的流式序列（如 proxies: [...] 或多行数组）。
+	return true
 }
 
 func splitTopLevelComma(s string) []string {
@@ -215,7 +290,7 @@ func splitTopLevelComma(s string) []string {
 			}
 			cur.WriteByte(ch)
 		case '[':
-			if isQuoteStart(s, i) {
+			if isQuoteStart(s, i) && isFlowBracketStart(s, i) {
 				depthBracket++
 			}
 			cur.WriteByte(ch)
@@ -530,7 +605,7 @@ func (b *flowBalance) scan(s string, start int) bool {
 				b.depthBrace--
 			}
 		case '[':
-			if isQuoteStart(s, i) {
+			if isQuoteStart(s, i) && isFlowBracketStart(s, i) {
 				b.depthBracket++
 			}
 		case ']':

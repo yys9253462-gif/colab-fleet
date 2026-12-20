@@ -739,7 +739,7 @@ func TestV29ShutdownReleaseGraceUnconfirmedPersistAndRetry(t *testing.T) {
 	t.Run("persistTaskState关键终态短重试与失败返回错误不吞错", func(t *testing.T) {
 		env := newRacerTestEnv(t, nil, nil)
 		nowISO := core.UTCNowISO()
-		if _, err := env.store.SQL.ExecContext(t.Context(), `INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('t-persist','持久化测试','running','live',?)`, nowISO); err != nil {
+		if _, err := env.store.SQL.ExecContext(t.Context(), `INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('t-persist','持久化测试','running','live',?,?)`, env.svc.eventSource, nowISO); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1335,7 +1335,7 @@ func TestV29RacerP2FixesSuite(t *testing.T) {
 			)`, existingID, nowISO, nowISO, nowISO); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := env.store.SQL.ExecContext(ctx, `INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('race-p25','合并任务','running','simulation',?)`, nowISO); err != nil {
+		if _, err := env.store.SQL.ExecContext(ctx, `INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('race-p25','合并任务','running','simulation',?,?)`, env.svc.eventSource, nowISO); err != nil {
 			t.Fatal(err)
 		}
 		winner := &winnerEntry{

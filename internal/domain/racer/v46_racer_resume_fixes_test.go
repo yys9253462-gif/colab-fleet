@@ -77,16 +77,18 @@ func TestV46P1CrossModeOrphanWithoutWinnerTransitionsToQueued(t *testing.T) {
 }
 
 // TestV46P1RestoreDistinguishesOwnerLossCorruptAndCancel 验证 P1-6（#1647 #4）：
-// 重启恢复 continuous.restore 遇到失权（已删除或被他副本抢占）或 review_json 损坏时必须立刻退出并释放 activeLogs/activeCancels 占位，
-// 绝不陷入死循环阻塞至进程停机。
+// 重启恢复 continuous.restore 遇到失权（已删除或被他副本抢占）必须立刻退出并释放 activeLogs/activeCancels 占位；
+// 遇到 review_json 损坏（B02-P1-3）时，不限轮任务绝不可落 failed 终态，而是写审计暂停派发等待人工手动停止，
+// 收到手动停止后必须及时退出并释放占位，绝不陷入死循环阻塞至进程停机。
 func TestV46P1RestoreDistinguishesOwnerLossCorruptAndCancel(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		owner      string
 		reviewJSON string
+		waitStop   bool
 	}{
 		{name: "已失权被抢占", owner: "another-owner", reviewJSON: `{}`},
-		{name: "核对记录损坏", owner: "SELF", reviewJSON: `{not-valid-json`},
+		{name: "核对记录损坏", owner: "SELF", reviewJSON: `{not-valid-json`, waitStop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -115,6 +117,22 @@ func TestV46P1RestoreDistinguishesOwnerLossCorruptAndCancel(t *testing.T) {
 						ResumeFrom: &RacerTaskOut{ID: id, Status: "running", Mode: "live", CreatedAt: "2026-01-01T00:00:00Z"},
 					}, nil, "system", "live")
 				}()
+
+				if tc.waitStop {
+					// B02-P1-3：不限轮损坏任务须暂停派发等待人工核对并保持非 failed，直至手动停止再退出。
+					synctest.Wait()
+					var curStatus string
+					if err := e.store.Reader().QueryRowContext(ctx, `SELECT status FROM racer_tasks WHERE id=?`, id).Scan(&curStatus); err != nil {
+						t.Fatal(err)
+					}
+					if curStatus == "failed" {
+						t.Fatalf("场景[%s] 不限轮任务遇损坏检查点不应落 failed 终态", tc.name)
+					}
+					if _, err := e.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled' WHERE id=?`, id); err != nil {
+						t.Fatal(err)
+					}
+					cancel()
+				}
 
 				select {
 				case <-done:

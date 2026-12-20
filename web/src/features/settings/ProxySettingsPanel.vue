@@ -2,7 +2,7 @@
 import { ref } from "vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import VpsReverseProxyBuilder from "@/features/onboarding/VpsReverseProxyBuilder.vue";
-import { LockKeyhole, Trash2 } from "lucide-vue-next";
+import { AlertTriangle, LockKeyhole, Trash2 } from "lucide-vue-next";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
@@ -41,11 +41,22 @@ function clearDefaultHF() {
           id="settings-proxy"
           v-model="proxyInput"
           type="text"
+          :disabled="busy"
           placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
           class="nexus-input font-mono"
         />
         <div
-          v-if="query.data.value?.has_default_proxy"
+          v-if="query.data.value?.default_proxy_decrypt_failed"
+          role="alert"
+          class="mt-2 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" aria-hidden="true" />
+          <span>
+            已存默认出口代理密文无法解密（常见于主加密密钥变更或跨机迁移），当前代理未生效。请重新填写出口代理并保存，或点击「清空已存代理」重置。
+          </span>
+        </div>
+        <div
+          v-else-if="query.data.value?.has_default_proxy"
           class="proxy-current"
         >
           <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ ui.privacyMask ? '已隐藏' : query.data.value.default_proxy_masked }}</code></span>
@@ -77,11 +88,22 @@ function clearDefaultHF() {
           id="settings-hf-token"
           v-model="hfTokenInput"
           type="password"
+          :disabled="busy"
           autocomplete="off"
           placeholder="例如：hf_xxxxxxxxxxxxxxxxxxxxxxxxx（仅加密保存，界面永不回显明文）"
           class="nexus-input font-mono"
         />
-        <div v-if="query.data.value?.has_hf_token" class="proxy-current">
+        <div
+          v-if="query.data.value?.hf_token_decrypt_failed"
+          role="alert"
+          class="mt-2 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" aria-hidden="true" />
+          <span>
+            已存 HuggingFace 门禁令牌密文无法解密（常见于主加密密钥变更或数据损坏），部署门禁模型前请重新粘贴有效令牌并保存，或点击「清空已存令牌」重置。
+          </span>
+        </div>
+        <div v-else-if="query.data.value?.has_hf_token" class="proxy-current">
           <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ ui.privacyMask ? '已隐藏' : query.data.value.hf_token_masked }}</code></span>
         </div>
         <div v-else-if="query.data.value?.has_env_hf_token" class="proxy-current">

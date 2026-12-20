@@ -359,6 +359,13 @@ function openBatches(acc: AccountOut): void {
 function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): void {
   const { account, gpuTier } = payload;
   if (account.active_gpu_count > 0 || account.role === "storage" || account.status !== "active" || isAccountCooling(account)) return;
+  // 余额为 0 CU 且未指定付费卡型时，分流至 0 CU 尝试 T4 专属入口，避免落入普通并发抢卡页遭 0 余额禁选锁死
+  if (account.cu_balance_reported === true && account.cu_balance <= 0) {
+    if ((isSimulationMode.value || account.cli_managed) && gpuEligibility(account, "T4-16GB") !== "denied") {
+      void router.push({ path: "/racer", query: { zero_cu_t4: "1", account: account.id } });
+    }
+    return;
+  }
   const chosenTier = gpuTier || preferredRaceTier(account);
   if (!chosenTier || gpuEligibility(account, chosenTier) === "denied") return;
   draftStore.setRacerDraft({

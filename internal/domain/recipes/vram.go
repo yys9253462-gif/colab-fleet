@@ -115,7 +115,37 @@ func EvaluateVRAMMatrix(req VRAMMatrixRequest) VRAMMatrixResponse {
 	return evaluateMemoryMatrix(req, nil)
 }
 
+func isNonFiniteFloat(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0)
+}
+
+func validateVRAMMatrixNumbers(req VRAMMatrixRequest) error {
+	for _, item := range []struct {
+		name string
+		val  float64
+	}{
+		{"model_params_b", req.ModelParamsB},
+		{"extra_overhead_gb", req.ExtraOverheadGB},
+		{"estimated_disk_gb", req.EstimatedDiskGB},
+	} {
+		if isNonFiniteFloat(item.val) {
+			return fmt.Errorf("%w: 参数 %s 必须是有限数值（禁止 NaN 或 Inf）", ErrBadRequest, item.name)
+		}
+	}
+	return nil
+}
+
 func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixResponse {
+	// 防御性归一化非有限浮点，避免纯函数直调产出 NaN/Inf 在 JSON 序列化阶段触发 panic（P2-049）。
+	if isNonFiniteFloat(req.ModelParamsB) {
+		req.ModelParamsB = 0
+	}
+	if isNonFiniteFloat(req.ExtraOverheadGB) {
+		req.ExtraOverheadGB = defaultExtraVRAMGB
+	}
+	if isNonFiniteFloat(req.EstimatedDiskGB) {
+		req.EstimatedDiskGB = 0
+	}
 	userSpecifiedDisk := req.EstimatedDiskGB > 0
 	if rec != nil {
 		defaultCtx, defaultQuant := recipeMemoryDefaults(*rec)
@@ -219,6 +249,7 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 
 	for _, tier := range gpuTiers {
 		isT4 := strings.Contains(strings.ToUpper(tier.GPUType), "T4")
+		belowSM80 := isBelowSM80GPU(tier.GPUType)
 		tierRequired := requiredVRAMGB
 		tierT4Fallback := isT4 && t4FallbackActive
 		if tierT4Fallback {
@@ -232,8 +263,8 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		switch {
 		case nativeKV && (!supportedModel || !supportsQwen4NativeKVGPU(tier.GPUType)):
 			status, reason = "blocked", "NVFP4 缓存档仅支持本款 Qwen4 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡"
-		case isT4 && t4Drama3Blocked:
-			status, reason = "blocked", "显卡架构不兼容拦截：T4（16GB，Turing sm_75）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请改用 A100-80GB 或 G4-Blackwell-96GB 显卡"
+		case belowSM80 && t4Drama3Blocked:
+			status, reason = "blocked", fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", tier.GPUType)
 		case isT4 && t4NativeFP8Blocked:
 			status, reason = "blocked", "显卡架构不兼容拦截：T4（16GB，Turing sm_75）硬件不支持原生 FP8 模型，建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡"
 		case diskExceeded:
@@ -326,6 +357,9 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 
 // EvaluateVRAMMatrixWithRecipe 支持按可选 recipe_id 自动补齐参数量、量化精度、上下文与磁盘占用后再核算六档显存矩阵。
 func (s *Service) EvaluateVRAMMatrixWithRecipe(ctx context.Context, req VRAMMatrixRequest) (VRAMMatrixResponse, error) {
+	if err := validateVRAMMatrixNumbers(req); err != nil {
+		return VRAMMatrixResponse{}, err
+	}
 	req.RecipeID = strings.TrimSpace(req.RecipeID)
 	req.ReconfigureDeploymentID = strings.TrimSpace(req.ReconfigureDeploymentID)
 	if req.RecipeID == "" && req.ReconfigureDeploymentID != "" {

@@ -34,6 +34,7 @@ var (
 	nativeTokenInfoURL             = "https://oauth2.googleapis.com/tokeninfo"
 	nativeTokenURLOverride         = ""
 	nativeDisablePinnedDialForTest = false
+	cliNativeRefreshTimeout        = 20 * time.Second
 )
 
 func cliNativeTransportDisabled() bool {
@@ -341,7 +342,8 @@ func candidateCLICredFiles(home string) []cliCredFileCandidate {
 }
 
 type cliNativeAuthState struct {
-	mu           sync.Mutex
+	cacheMu      sync.Mutex
+	refreshSem   chan struct{}
 	path         string
 	isLegacyJSON bool
 	modTime      time.Time
@@ -356,54 +358,90 @@ func nativeAuthStateForHome(home string) *cliNativeAuthState {
 	if v, ok := cliNativeAuthCache.Load(clean); ok {
 		return v.(*cliNativeAuthState)
 	}
-	st := &cliNativeAuthState{}
+	st := &cliNativeAuthState{refreshSem: make(chan struct{}, 1)}
 	actual, _ := cliNativeAuthCache.LoadOrStore(clean, st)
 	return actual.(*cliNativeAuthState)
 }
 
-func (s *cliNativeAuthState) loadLocked(home string) (*cliOAuthCreds, string, bool, error) {
-	// 若已缓存文件且磁盘 mtime/size 未变，直接复用。
-	if s.path != "" && s.creds != nil {
-		if info, err := os.Stat(s.path); err == nil && info.Mode().IsRegular() &&
-			info.ModTime().UTC().Equal(s.modTime) && info.Size() == s.size {
-			return s.creds.clone(), s.path, s.isLegacyJSON, nil
+func readAndParseCLICredCandidate(cand cliCredFileCandidate) (*cliOAuthCreds, os.FileInfo, bool) {
+	info, err := os.Stat(cand.path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, nil, false
+	}
+	// 文件存在但暂时为 0 字节或半写入时（Python keyrings.alt 非原子截断覆写窗口），返回 existButTransient=true 供上层短重试。
+	if info.Size() <= 0 || info.Size() > 256<<10 {
+		return nil, nil, info.Size() == 0
+	}
+	raw, err := os.ReadFile(cand.path)
+	if err != nil {
+		return nil, nil, true
+	}
+	var jsonBytes []byte
+	if cand.isLegacyJSON {
+		jsonBytes = raw
+	} else {
+		entry, err := parseKeyringINI(raw)
+		if err != nil {
+			return nil, nil, true
+		}
+		jsonBytes = entry.decodedValue
+	}
+	creds, err := parseCLIOAuthCredsJSON(jsonBytes)
+	if err != nil {
+		return nil, nil, true
+	}
+	// 严格校验 token_uri 防止 SSRF，非官方域名拒走原生路径（回退并由上层拦截）。
+	if creds.TokenURI != "" && nativeTokenURLOverride == "" {
+		if _, err := ValidateGoogleTokenURI(creds.TokenURI); err != nil {
+			return nil, nil, false
 		}
 	}
-	for _, cand := range candidateCLICredFiles(home) {
-		info, err := os.Stat(cand.path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 256<<10 {
-			continue
-		}
-		raw, err := os.ReadFile(cand.path)
-		if err != nil {
-			continue
-		}
-		var jsonBytes []byte
-		if cand.isLegacyJSON {
-			jsonBytes = raw
-		} else {
-			entry, err := parseKeyringINI(raw)
-			if err != nil {
-				continue
+	return creds, info, false
+}
+
+func (s *cliNativeAuthState) loadLocked(home string) (*cliOAuthCreds, string, bool, error) {
+	cands := candidateCLICredFiles(home)
+	// 若已缓存文件且磁盘 mtime/size 未变，且不存在已出现的更高优先级候选文件，则直接复用。
+	if s.path != "" && s.creds != nil {
+		higherAppeared := false
+		for _, cand := range cands {
+			if cand.path == s.path {
+				break
 			}
-			jsonBytes = entry.decodedValue
-		}
-		creds, err := parseCLIOAuthCredsJSON(jsonBytes)
-		if err != nil {
-			continue
-		}
-		// 严格校验 token_uri 防止 SSRF，非官方域名拒走原生路径（回退并由上层拦截）。
-		if creds.TokenURI != "" && nativeTokenURLOverride == "" {
-			if _, err := ValidateGoogleTokenURI(creds.TokenURI); err != nil {
-				continue
+			if hi, err := os.Stat(cand.path); err == nil && hi.Mode().IsRegular() {
+				higherAppeared = true
+				break
 			}
 		}
-		s.path = cand.path
-		s.isLegacyJSON = cand.isLegacyJSON
-		s.modTime = info.ModTime().UTC()
-		s.size = info.Size()
-		s.creds = creds
-		return creds.clone(), s.path, s.isLegacyJSON, nil
+		if !higherAppeared {
+			if info, err := os.Stat(s.path); err == nil && info.Mode().IsRegular() &&
+				info.ModTime().UTC().Equal(s.modTime) && info.Size() == s.size {
+				return s.creds.clone(), s.path, s.isLegacyJSON, nil
+			}
+		}
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(15 * time.Millisecond)
+		}
+		sawTransient := false
+		for _, cand := range cands {
+			creds, info, transient := readAndParseCLICredCandidate(cand)
+			if creds != nil && info != nil {
+				s.path = cand.path
+				s.isLegacyJSON = cand.isLegacyJSON
+				s.modTime = info.ModTime().UTC()
+				s.size = info.Size()
+				s.creds = creds
+				return creds.clone(), s.path, s.isLegacyJSON, nil
+			}
+			if transient {
+				sawTransient = true
+			}
+		}
+		if !sawTransient {
+			break
+		}
 	}
 	s.path = ""
 	s.creds = nil
@@ -418,8 +456,8 @@ func (p *CLIProfile) nativeTransportEnabled() bool {
 		return false
 	}
 	state := nativeAuthStateForHome(p.home)
-	state.mu.Lock()
-	defer state.mu.Unlock()
+	state.cacheMu.Lock()
+	defer state.cacheMu.Unlock()
 	_, _, _, err := state.loadLocked(p.home)
 	return err == nil
 }
@@ -523,18 +561,20 @@ func (p *CLIProfile) buildNativeHTTPClient(dial DialContextFunc, timeout time.Du
 }
 
 // nativeAccessToken 返回可用的谷歌 OAuth 访问令牌；过期前 2 分钟或强制刷新时自动换新并原子写回明文钥匙串。
+// 读缓存仅短暂持 cacheMu，网络刷新改用可按 ctx 取消的通道信号量串行化，避免慢代理刷新队头阻塞同账号其他并发协程。
 func (p *CLIProfile) nativeAccessToken(ctx context.Context, dial DialContextFunc, forceRefresh bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	state := nativeAuthStateForHome(p.home)
-	state.mu.Lock()
-	defer state.mu.Unlock()
 
+	state.cacheMu.Lock()
 	creds, credPath, isLegacyJSON, err := state.loadLocked(p.home)
+	state.cacheMu.Unlock()
 	if err != nil {
 		return "", ErrAuth
 	}
+	seenToken := creds.Token
 	if !forceRefresh && creds.Token != "" && (creds.Expiry.IsZero() || time.Until(creds.Expiry) > cliNativeRefreshLeeway) {
 		return creds.Token, nil
 	}
@@ -545,7 +585,39 @@ func (p *CLIProfile) nativeAccessToken(ctx context.Context, dial DialContextFunc
 		return "", ErrAuth
 	}
 
-	hc, cleanup, err := p.buildNativeHTTPClient(dial, 20*time.Second)
+	select {
+	case state.refreshSem <- struct{}{}:
+		defer func() { <-state.refreshSem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	// 取得刷新权后重检缓存：若前序等待期间同伴已完成刷新并写入有效新令牌，直接复用避免重复打谷歌令牌端点。
+	state.cacheMu.Lock()
+	creds, credPath, isLegacyJSON, err = state.loadLocked(p.home)
+	state.cacheMu.Unlock()
+	if err != nil {
+		return "", ErrAuth
+	}
+	tokenFresh := creds.Token != "" && (creds.Expiry.IsZero() || time.Until(creds.Expiry) > cliNativeRefreshLeeway)
+	if tokenFresh && (!forceRefresh || creds.Token != seenToken) {
+		return creds.Token, nil
+	}
+	if creds.RefreshToken == "" || creds.ClientID == "" {
+		if !forceRefresh && creds.Token != "" {
+			return creds.Token, nil
+		}
+		return "", ErrAuth
+	}
+
+	refreshTimeout := cliNativeRefreshTimeout
+	if refreshTimeout <= 0 {
+		refreshTimeout = 20 * time.Second
+	}
+	hc, cleanup, err := p.buildNativeHTTPClient(dial, refreshTimeout)
 	if err != nil {
 		if dial != nil {
 			return "", fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
@@ -571,7 +643,20 @@ func (p *CLIProfile) nativeAccessToken(ctx context.Context, dial DialContextFunc
 	}
 	refreshed, err := oauthClient.RefreshToken(ctx, creds.RefreshToken, tokenURI, creds.ClientID, creds.ClientSecret)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) {
+			return "", err
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			if ctx.Err() == nil && dial != nil {
+				return "", fmt.Errorf("%w：经代理刷新访问令牌超时", ErrCLIProxyFailed)
+			}
+			return "", err
+		}
+		if errors.Is(err, ErrRateLimit) {
+			return "", err
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
 			return "", err
 		}
 		if errors.Is(err, ErrOAuthExchangeFailed) || errors.Is(err, ErrInvalidTokenURI) || errors.Is(err, ErrOAuthConfigIncomplete) {
@@ -593,11 +678,15 @@ func (p *CLIProfile) nativeAccessToken(ctx context.Context, dial DialContextFunc
 	creds.Expiry = refreshed.ExpiresAt.UTC()
 
 	// 原子写回磁盘，确保官方 colab ssh / colab stop 与面板共用同一份最新令牌。
+	state.cacheMu.Lock()
 	if info, writeErr := writeCLICredsAtomic(credPath, isLegacyJSON, creds); writeErr == nil && info != nil {
+		state.path = credPath
+		state.isLegacyJSON = isLegacyJSON
 		state.modTime = info.ModTime().UTC()
 		state.size = info.Size()
 	}
 	state.creds = creds.clone()
+	state.cacheMu.Unlock()
 	return creds.Token, nil
 }
 

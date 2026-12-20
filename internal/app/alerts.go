@@ -83,18 +83,21 @@ func subscribeAlertTopic(ctx context.Context, eb bus.EventBus, topic string) (<-
 
 // startAlertDispatcher 订阅抢卡与保活事件总线，把关键事件转成告警，经有界队列以受控小并发投递到已配置的 Webhook 通道。
 // 转发器绑定独立生命周期上下文，不会在 MarkShuttingDown 初段随一般后台协程被提前杀掉，而是等抢卡收尾排水完成后再优雅退出。
+// 通过 alertStarting/alertReadyCh 屏障与 drainAlertDispatcher 严格互斥，彻底消除并发 Add/Wait 竞态。
 func (a *Application) startAlertDispatcher(ctx context.Context) {
 	if a == nil || a.Bus == nil || a.Ledger == nil {
 		return
 	}
 	a.alertMu.Lock()
-	if a.alertStarted || a.shuttingDown.Load() {
+	if a.alertStarted || a.alertStarting || a.alertDrained || a.shuttingDown.Load() {
 		a.alertMu.Unlock()
 		return
 	}
 	alertCtx, alertCancel := context.WithCancel(context.WithoutCancel(ctx))
 	drainCh := make(chan struct{})
-	a.alertStarted = true
+	readyCh := make(chan struct{})
+	a.alertStarting = true
+	a.alertReadyCh = readyCh
 	a.alertCancel = alertCancel
 	a.alertDrainCh = drainCh
 	a.alertMu.Unlock()
@@ -109,6 +112,20 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 		default:
 			log.Printf("[星穹二代] 告警队列已满，丢弃告警：%s", j.title)
 		}
+	}
+
+	a.alertMu.Lock()
+	if a.alertDrained || a.shuttingDown.Load() || alertCtx.Err() != nil {
+		a.alertStarting = false
+		a.alertReadyCh = nil
+		a.alertCancel = nil
+		a.alertDrainCh = nil
+		a.alertMu.Unlock()
+		racerStop()
+		poolStop()
+		alertCancel()
+		close(readyCh)
+		return
 	}
 
 	for i := 0; i < alertDispatchWorkers; i++ {
@@ -203,6 +220,11 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 			}
 		})
 	})
+	a.alertStarted = true
+	a.alertStarting = false
+	a.alertReadyCh = nil
+	a.alertMu.Unlock()
+	close(readyCh)
 }
 
 // drainAlertDispatcher 在抢卡收尾完成后给告警转发器留出短排水窗投递已入队与停机期终态告警，随后取消订阅并回收全部工作协程。
@@ -211,9 +233,24 @@ func (a *Application) drainAlertDispatcher(timeout time.Duration) {
 		return
 	}
 	a.alertMu.Lock()
+	a.alertDrained = true
+	readyCh := a.alertReadyCh
+	starting := a.alertStarting
 	started := a.alertStarted
-	drainCh := a.alertDrainCh
 	cancel := a.alertCancel
+	if starting && !started && cancel != nil {
+		cancel()
+	}
+	a.alertMu.Unlock()
+
+	if starting && readyCh != nil {
+		<-readyCh
+	}
+
+	a.alertMu.Lock()
+	started = a.alertStarted
+	drainCh := a.alertDrainCh
+	cancel = a.alertCancel
 	a.alertMu.Unlock()
 	if !started {
 		return
@@ -448,6 +485,26 @@ func racerAlert(raw []byte) (alertJob, bool) {
 	msg := strings.TrimSpace(ev.Message)
 	taskID := strings.TrimSpace(ev.TaskID)
 	switch ev.Type {
+	case "release_unconfirmed":
+		if msg == "" {
+			return alertJob{}, false
+		}
+		account := strings.TrimSpace(ev.AccountID)
+		nodeRef := strings.TrimSpace(ev.NodeID)
+		scope := nodeRef
+		if scope == "" {
+			scope = core.HashToken(msg)
+		}
+		body := msg
+		if taskID != "" {
+			body = fmt.Sprintf("任务 %s · %s", taskID, msg)
+		}
+		return alertJob{
+			event:    AlertUnlocatedAssignment,
+			title:    "云端算力卡释放未确认，可能仍在扣费",
+			body:     body,
+			dedupKey: alertDedupKeyFromParts(AlertUnlocatedAssignment, "release_unconfirmed", taskID, account, scope),
+		}, true
 	case "review_alert":
 		account := strings.TrimSpace(ev.AccountID)
 		if taskID == "" || msg == "" {

@@ -156,7 +156,7 @@ export function useRecipeFilters(
       : BASE_CATEGORY_TABS;
   });
 
-  function applyRouteFilterQuery(): void {
+  function applyRouteFilterQuery(fromRouteChange = false): void {
     const rawCat = typeof route.query.category === "string" ? route.query.category.trim().toLowerCase() : "";
     if (rawCat && VALID_CATEGORY_KEYS.has(rawCat)) {
       activeCategory.value = rawCat;
@@ -167,10 +167,16 @@ export function useRecipeFilters(
       if (rawScene === "asr" && !rawCat) {
         activeCategory.value = "audio";
       }
+    } else if (rawCat || fromRouteChange) {
+      // 路由携带新分类或查询变更未指定场景时重置残留场景筛选，防止跨分区筛选交集恒为空
+      sceneFilter.value = "all";
     }
-    if (typeof route.query.search === "string" && route.query.search.trim()) {
-      searchQuery.value = route.query.search.trim();
-      debouncedSearch.value = route.query.search.trim();
+    if (typeof route.query.search === "string") {
+      const trimmed = route.query.search.trim();
+      if (trimmed || fromRouteChange) {
+        searchQuery.value = trimmed;
+        debouncedSearch.value = trimmed;
+      }
     }
   }
 
@@ -193,13 +199,13 @@ export function useRecipeFilters(
           : `已为您定位至「${CATEGORY_LABEL_MAP[draft.category || ""] || "目标"}」模型分区`
       );
     }
-    applyRouteFilterQuery();
+    applyRouteFilterQuery(false);
   });
 
   watch(
     () => [route.query.category, route.query.scene, route.query.search] as const,
     () => {
-      applyRouteFilterQuery();
+      applyRouteFilterQuery(true);
     }
   );
 

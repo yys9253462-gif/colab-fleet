@@ -169,19 +169,8 @@ watch([mode, days], () => {
   drillAccountId.value = "";
   drillGpuType.value = "";
 });
-// 后端汇总 by_account/by_gpu 排除了余额校准流水，刷新时不得静默清空显式指定的账号或「未关联显卡」(null) 筛选。
-watch(byGpuList, items => {
-  if (
-    modeResolved.value &&
-    summaryQuery.isSuccess.value &&
-    !summaryQuery.isFetching.value &&
-    typeof drillGpuType.value === "string" &&
-    drillGpuType.value !== "" &&
-    !items.some(item => (item.gpu_type || null) === drillGpuType.value)
-  ) {
-    drillGpuType.value = "";
-  }
-});
+// 后端汇总 by_account/by_gpu 排除了余额校准流水及窗口内净耗为 0 的显卡档位（如免费试用或全额冲回）；
+// 汇总刷新时保留显式指定或深链传入的账号、显卡（含 null 未关联显卡）筛选，交由明细表兜底展示对应选项。
 
 const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => Math.abs(x.consumed_cu))));
 const maxAccountSpend = computed(() =>
@@ -245,11 +234,30 @@ async function exportLedgerCsv(): Promise<void> {
     });
     if (isUnmounted || controller.signal.aborted) return;
     handleUnauthorizedResponse(res.status, token);
+    if (getStoredToken() !== token) {
+      throw new Error("登录状态已变更，已中止本次账单导出");
+    }
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
     if (!res.ok) {
-      throw new Error(`导出失败（状态码 ${res.status}）`);
+      let detail = "";
+      if (contentType.includes("application/json")) {
+        const errBody = await res.json().catch(() => null) as { detail?: unknown; message?: unknown } | null;
+        const raw = errBody?.detail ?? errBody?.message;
+        if (typeof raw === "string" && raw.trim()) detail = raw.trim();
+      }
+      if (res.status === 401) {
+        throw new Error(detail || "登录会话已失效，请重新登录后再导出");
+      }
+      throw new Error(detail || `导出失败（状态码 ${res.status}）`);
+    }
+    if (contentType.includes("text/html")) {
+      throw new Error("账单导出接口返回了异常网页内容（HTML），请检查反向代理或服务状态后重试");
     }
     const text = await res.text();
     if (isUnmounted || controller.signal.aborted) return;
+    if (getStoredToken() !== token) {
+      throw new Error("登录状态已变更，已取消下载账单文件");
+    }
     const bomText = text.startsWith("\ufeff") ? text : `\ufeff${text}`;
     const blob = new Blob([bomText], { type: "text/csv;charset=utf-8;" });
     triggerBlobDownload(blob, filename);

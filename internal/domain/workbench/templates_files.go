@@ -694,37 +694,53 @@ def _valid_utf8_name(name):
         return True
     except UnicodeEncodeError:
         return False
-class _RevName:
-    __slots__ = ('s',)
-    def __init__(self, s):
+class _RevEntry:
+    __slots__ = ('is_dir', 's')
+    def __init__(self, is_dir, s):
+        self.is_dir = bool(is_dir)
         self.s = s
+    def _rank(self):
+        return (0 if self.is_dir else 1, self.s)
     def __lt__(self, other):
-        return self.s > other.s
+        return self._rank() > other._rank()
     def __eq__(self, other):
-        return self.s == other.s
-def _iter_names(handle):
+        return self._rank() == other._rank()
+def _iter_entries(handle):
     if isinstance(handle, int) and hasattr(os, 'scandir') and os.scandir in getattr(os, 'supports_fd', set()):
         with os.scandir(handle) as it:
             for ent in it:
-                yield ent.name
+                try:
+                    is_dir = ent.is_dir(follow_symlinks=False)
+                except OSError:
+                    is_dir = False
+                yield ent.name, is_dir
+    elif not isinstance(handle, int) and hasattr(os, 'scandir') and type(getattr(os, 'listdir', None)).__name__ == 'builtin_function_or_method':
+        with os.scandir(handle) as it:
+            for ent in it:
+                try:
+                    is_dir = ent.is_dir(follow_symlinks=False)
+                except OSError:
+                    is_dir = False
+                yield ent.name, is_dir
     else:
         for name in os.listdir(handle):
-            yield name
+            yield name, False
 def _pick_bounded_names(handle):
     heap = []
     skipped = 0
     total = 0
-    for name in _iter_names(handle):
+    for name, is_dir in _iter_entries(handle):
         if not _valid_utf8_name(name):
             skipped += 1
             continue
         total += 1
-        item = _RevName(name)
+        item = _RevEntry(is_dir, name)
         if len(heap) < max_entries:
             heapq.heappush(heap, item)
-        elif name < heap[0].s:
+        elif item._rank() < heap[0]._rank():
             heapq.heapreplace(heap, item)
-    return sorted(x.s for x in heap), total, skipped, total > max_entries
+    heap.sort(key=lambda x: x._rank())
+    return [x.s for x in heap], total, skipped, total > max_entries
 items = []
 skipped_invalid = 0
 truncated = False

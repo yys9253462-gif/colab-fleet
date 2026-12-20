@@ -55,7 +55,7 @@ models:
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 > /tmp/nexus_qwen4_unc_vllm_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_unc_vllm_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "OpenUncensored/Qwen4-35B-A3B-Uncensored"}
-      - {key: "quantization", label: "权重与缓存精度", type: "select", default: "bf16", options: ["bf16", "bf16_nvfp4_kv", "fp8", "bitsandbytes"]}
+      - {key: "quantization", label: "权重与缓存精度", type: "select", default: "bf16", options: ["bf16", "bf16_nvfp4_kv", "fp8"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-abliterated-gguf"
@@ -231,14 +231,14 @@ models:
   - id: "model-dolphin-mistral-24b-venice"
     name: "Dolphin Mistral 24B Venice（经典无审查原仓 vLLM）"
     category: "uncensored"
-    description: "Eric Hartford 传奇开源零拒答微调 Venice 原版权重（24.0B，128K 长上下文，实测 44.76 GB，Apache-2.0），默认启用 4-bit 低显存量化即可稳跑 L4 24GB vLLM 网关。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 18.5
+    description: "Eric Hartford 传奇开源零拒答微调 Venice 原版权重（24.0B，128K 长上下文，实测 44.76 GB，Apache-2.0），默认启用 vLLM 原生在线 FP8 量化（兼容 vLLM 0.36+），稳跑 A100 40GB / A100 80GB / G4 96GB。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 28
     estimated_disk_gb: 50
     model_repo: "dphn/Dolphin-Mistral-24B-Venice-Edition"
     license_name: "Apache-2.0"
     params_b: 24
-    default_quant: "int4"
+    default_quant: "fp8"
     release_label: "2026 经典原仓"
     source_url: "https://huggingface.co/dphn/Dolphin-Mistral-24B-Venice-Edition"
     supports_tuning: true
@@ -247,14 +247,14 @@ models:
       model_id: "dphn/Dolphin-Mistral-24B-Venice-Edition"
       port: 8000
       health_path: "/v1/models"
-      quantization: "bitsandbytes"
+      quantization: "fp8"
       max_model_len: 8192
       tool_call_parser: "hermes"
-      packages: ["vllm", "bitsandbytes"]
+      packages: ["vllm"]
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser hermes > /tmp/nexus_dolphin_venice_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_dolphin_venice_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "dphn/Dolphin-Mistral-24B-Venice-Edition"}
-      - {key: "quantization", label: "量化方式", type: "select", default: "bitsandbytes", options: ["bitsandbytes", "fp8", "bf16"]}
+      - {key: "quantization", label: "量化方式", type: "select", default: "fp8", options: ["fp8", "bf16"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 8192}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen3-coder-next-uncensored-gguf"

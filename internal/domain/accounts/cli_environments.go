@@ -221,7 +221,34 @@ func (s *Service) startCLIEnvironmentForAccount(ctx context.Context, alias, reau
 		return out, err
 	}
 	if savedAccountID != targetID {
-		return out, fmt.Errorf("%w：已有同名待完成登录环境，请先取消原环境或更换别名后再重试", ErrConflict)
+		// 若冲突的同名待完成环境当前处于闲置（pending、无活跃网页托管会话且未持有终端登录租约锁），
+		// 自动废除并回收该闲置旧环境以放行「新建 ↔ 定向重授权」同别名切换，避免 30 分钟 409 阻塞。
+		replaced := false
+		if s.tryExpireIdleCLIEnvironment(ctx, saved) {
+			id2 := "cli-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			path2 := filepath.Join(root, id2)
+			if mkErr := os.Mkdir(path2, 0700); mkErr != nil {
+				return out, mkErr
+			}
+			expires2 := formatISOUTC(s.now().Add(30 * time.Minute))
+			var saved2, savedAcc2 string
+			insErr := s.store.SQL.QueryRowContext(ctx, `INSERT INTO cli_account_environments(id,alias,expires_at,account_id) VALUES(?,?,?,NULLIF(?,''))
+				ON CONFLICT (alias) WHERE result_status IN ('pending','authenticating') DO UPDATE SET alias=excluded.alias
+				RETURNING id,expires_at,COALESCE(account_id,'')`, id2, alias, expires2, targetID).Scan(&saved2, &expires2, &savedAcc2)
+			if insErr != nil || saved2 != id2 {
+				_ = os.Remove(path2)
+			}
+			if insErr != nil {
+				return out, insErr
+			}
+			if savedAcc2 == targetID {
+				id, path, saved, expires, savedAccountID = id2, path2, saved2, expires2, savedAcc2
+				replaced = true
+			}
+		}
+		if !replaced {
+			return out, fmt.Errorf("%w：已有同名待完成登录环境，请先取消原环境或更换别名后再重试", ErrConflict)
+		}
 	}
 	if saved == id {
 		// 新建官方 CLI 环境时预置禁用同步更新/公告联网检查，防止首次与后续命令行调用阻塞或撞代理桥白名单。
@@ -408,7 +435,86 @@ func isCLIProfileLockFile(name string) bool {
 	return name == ".nexus-operation.lock" || strings.HasSuffix(name, ".lock")
 }
 
+func isCLIRuntimeStateFile(name string) bool {
+	return name == "sessions.json" || name == ".nexus-public-runtimes.json" || name == ".nexus-cli-history.json"
+}
+
+func atomicWriteCLIPrivateFile(dstPath string, data []byte) error {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dstPath)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o600)
+	if err := os.Rename(tmpName, dstPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func readRegularCLIFile(path, displayName string) ([]byte, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, fmt.Errorf("%w：CLI 文件不允许为符号链接 %s", ErrInvalidInput, displayName)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
+func withCLIRuntimeFileLock(dir, name string, fn func() error) error {
+	switch name {
+	case ".nexus-public-runtimes.json":
+		return colab.WithPublicRuntimeSidecarLock(dir, fn)
+	case "sessions.json":
+		return colab.WithCLISessionsLock(dir, fn)
+	default:
+		return fn()
+	}
+}
+
 func copyCLIProfileTree(srcDir, dstDir string) error {
+	return copyCLIProfileTreeRel(srcDir, dstDir, "", false)
+}
+
+func copyCLIProfileTreeSkipExistingRuntime(srcDir, dstDir string) error {
+	return copyCLIProfileTreeRel(srcDir, dstDir, "", true)
+}
+
+func copyCLIProfileTreeRel(srcDir, dstDir, relPrefix string, skipExistingRuntime bool) error {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return err
@@ -417,6 +523,18 @@ func copyCLIProfileTree(srcDir, dstDir string) error {
 		name := entry.Name()
 		if isCLIProfileLockFile(name) {
 			continue
+		}
+		if skipExistingRuntime {
+			if relPrefix == "" && isCLIRuntimeStateFile(name) {
+				if _, stErr := os.Lstat(filepath.Join(dstDir, name)); stErr == nil {
+					continue
+				}
+			}
+			if relPrefix == ".config/colab-cli" && name == "history" {
+				if _, stErr := os.Lstat(filepath.Join(dstDir, name)); stErr == nil {
+					continue
+				}
+			}
 		}
 		srcPath := filepath.Join(srcDir, name)
 		dstPath := filepath.Join(dstDir, name)
@@ -431,7 +549,11 @@ func copyCLIProfileTree(srcDir, dstDir string) error {
 			if err := os.MkdirAll(dstPath, 0o700); err != nil {
 				return err
 			}
-			if err := copyCLIProfileTree(srcPath, dstPath); err != nil {
+			nextRel := name
+			if relPrefix != "" {
+				nextRel = relPrefix + "/" + name
+			}
+			if err := copyCLIProfileTreeRel(srcPath, dstPath, nextRel, skipExistingRuntime); err != nil {
 				return err
 			}
 			continue
@@ -439,18 +561,114 @@ func copyCLIProfileTree(srcDir, dstDir string) error {
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		data, err := os.ReadFile(srcPath)
+		var data []byte
+		var exists bool
+		if relPrefix == "" && (name == ".nexus-public-runtimes.json" || name == "sessions.json") {
+			if lErr := withCLIRuntimeFileLock(srcDir, name, func() error {
+				var rErr error
+				data, exists, rErr = readRegularCLIFile(srcPath, name)
+				return rErr
+			}); lErr != nil {
+				return lErr
+			}
+			if !exists {
+				continue
+			}
+			if lErr := withCLIRuntimeFileLock(dstDir, name, func() error {
+				return atomicWriteCLIPrivateFile(dstPath, data)
+			}); lErr != nil {
+				return lErr
+			}
+			continue
+		}
+		data, err = os.ReadFile(srcPath)
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(dstPath, data, 0o600); err != nil {
+		if err := atomicWriteCLIPrivateFile(dstPath, data); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// copyCLIRuntimeStateFiles 将原生 CLI 凭据目录中与在线云卡强绑定的运行态文件
+// （sessions.json、.nexus-public-runtimes.json、.nexus-cli-history.json 及 .config/colab-cli/history/）
+// 在各自单锁保护（旁路锁与会话锁绝不嵌套）下原子迁移或恢复至目标目录，
+// 杜绝原地刷新或定向重授权销毁运行态三件套导致在线显卡失联停机瘫痪。
+func copyCLIRuntimeStateFiles(srcDir, dstDir string) error {
+	return copyCLIRuntimeStateFilesMode(srcDir, dstDir, false)
+}
+
+func copyCLIRuntimeStateFilesIfMissing(srcDir, dstDir string) error {
+	return copyCLIRuntimeStateFilesMode(srcDir, dstDir, true)
+}
+
+func copyCLIRuntimeStateFilesMode(srcDir, dstDir string, onlyIfMissing bool) error {
+	for _, name := range []string{".nexus-public-runtimes.json", "sessions.json", ".nexus-cli-history.json"} {
+		srcPath := filepath.Join(srcDir, name)
+		dstPath := filepath.Join(dstDir, name)
+		var data []byte
+		var exists bool
+		if err := withCLIRuntimeFileLock(srcDir, name, func() error {
+			var rErr error
+			data, exists, rErr = readRegularCLIFile(srcPath, name)
+			return rErr
+		}); err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if err := withCLIRuntimeFileLock(dstDir, name, func() error {
+			if onlyIfMissing {
+				if _, stErr := os.Lstat(dstPath); stErr == nil {
+					return nil
+				} else if !os.IsNotExist(stErr) {
+					return stErr
+				}
+			}
+			return atomicWriteCLIPrivateFile(dstPath, data)
+		}); err != nil {
+			return err
+		}
+	}
+	srcHist := filepath.Join(srcDir, ".config", "colab-cli", "history")
+	info, err := os.Lstat(srcHist)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w：CLI 会话历史目录不允许为符号链接", ErrInvalidInput)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	dstHist := filepath.Join(dstDir, ".config", "colab-cli", "history")
+	if onlyIfMissing {
+		if _, stErr := os.Lstat(dstHist); stErr == nil {
+			return nil
+		} else if !os.IsNotExist(stErr) {
+			return stErr
+		}
+	}
+	if err := os.MkdirAll(dstHist, 0o700); err != nil {
+		return err
+	}
+	return copyCLIProfileTree(srcHist, dstHist)
+}
+
 func clearCLIProfileTreeExceptLocks(dir string) error {
+	return clearCLIProfileTreePreservingRuntime(dir, "")
+}
+
+// clearCLIProfileTreePreservingRuntime 仅清理认证凭据文件，始终原地保留锁文件与在线运行态文件
+// （sessions.json、.nexus-public-runtimes.json、.nexus-cli-history.json 及 .config/colab-cli/history/），
+// 彻底消除原地刷新期间并发读盘扑空的物理文件消失空窗。
+func clearCLIProfileTreePreservingRuntime(dir, relPrefix string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -463,19 +681,51 @@ func clearCLIProfileTreeExceptLocks(dir string) error {
 		if isCLIProfileLockFile(name) {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+		if relPrefix == "" && isCLIRuntimeStateFile(name) {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		if relPrefix == "" && name == ".config" {
+			if info, stErr := os.Lstat(fullPath); stErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if err := clearCLIProfileTreePreservingRuntime(fullPath, ".config"); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if relPrefix == ".config" && name == "colab-cli" {
+			if info, stErr := os.Lstat(fullPath); stErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if err := clearCLIProfileTreePreservingRuntime(fullPath, ".config/colab-cli"); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if relPrefix == ".config/colab-cli" && name == "history" {
+			continue
+		}
+		if err := os.RemoveAll(fullPath); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+var cliOperationLeaseWait = 5 * time.Second
+
 func acquireCLIOperationLease(ctx context.Context, dir string) (*os.File, error) {
+	return acquireCLIOperationLeaseWithTimeout(ctx, dir, cliOperationLeaseWait)
+}
+
+func acquireCLIOperationLeaseWithTimeout(ctx context.Context, dir string, wait time.Duration) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	if wait <= 0 {
+		wait = 5 * time.Second
+	}
 	lockPath := filepath.Join(dir, ".nexus-operation.lock")
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(wait)
 	for {
 		lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
 		if err != nil {
@@ -485,7 +735,7 @@ func acquireCLIOperationLease(ctx context.Context, dir string) (*os.File, error)
 			return lease, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("%w：该 CLI 凭据目录正被后台任务占用，请稍后重试终端刷新", ErrConflict)
+			return nil, fmt.Errorf("%w：该 CLI 凭据目录正被后台任务占用，请稍后重试", ErrConflict)
 		}
 		select {
 		case <-ctx.Done():
@@ -571,11 +821,28 @@ func finalizeRegisteredCLIRefreshAt(ctx context.Context, store *db.Store, dir, s
 		}
 		return "", fmt.Errorf("清理旧 CLI 凭据文件失败: %w", err)
 	}
+	// 先移除临时登录目录可能残留的空白运行态文件，再把新凭据拷贝进原目录，
+	// 结合 clearCLIProfileTreeExceptLocks 原地保留运行态三件套与历史目录，彻底消除物理文件消失空窗与旧备份反向覆盖。
+	for _, rtName := range []string{"sessions.json", ".nexus-public-runtimes.json", ".nexus-cli-history.json"} {
+		if _, stErr := os.Lstat(filepath.Join(dir, rtName)); stErr == nil {
+			_ = os.Remove(filepath.Join(stagingDir, rtName))
+		}
+	}
+	if _, stErr := os.Lstat(filepath.Join(dir, ".config", "colab-cli", "history")); stErr == nil {
+		_ = os.RemoveAll(filepath.Join(stagingDir, ".config", "colab-cli", "history"))
+	}
 	if err := copyCLIProfileTreeFn(stagingDir, dir); err != nil {
 		if rbErr := restoreBackup(); rbErr != nil {
 			return "", fmt.Errorf("写入新 CLI 凭据文件失败（且回滚失败，原备份已保留于 %s：%v）: %w", backupDir, colab.RedactSecrets(rbErr.Error()), err)
 		}
 		return "", fmt.Errorf("写入新 CLI 凭据文件失败，已自动回滚原凭据: %w", err)
+	}
+	// 若运行态文件因自定义替换钩子或异常意外缺失，在单锁保护下仅按缺补齐，绝不以旧备份覆盖并发新写入的旁路映射。
+	if err := copyCLIRuntimeStateFilesIfMissing(backupDir, dir); err != nil {
+		if rbErr := restoreBackup(); rbErr != nil {
+			return "", fmt.Errorf("恢复原 CLI 运行态文件失败（且回滚失败，原备份已保留于 %s：%v）: %w", backupDir, colab.RedactSecrets(rbErr.Error()), err)
+		}
+		return "", fmt.Errorf("恢复原 CLI 运行态文件失败，已自动回滚原凭据: %w", err)
 	}
 
 	nowISO := formatISOUTC(now)
@@ -1139,6 +1406,55 @@ func (s *Service) completeCLIReauthorization(ctx context.Context, id string, rev
 	var alreadyDone, emailMismatch, notNative, targetGone bool
 	var oldProfileToCleanup string
 
+	// 在切换 accounts.cli_profile_dir 之前先通过有界等待独占获取旧目录操作锁，再在旁路锁/会话锁保护下迁移运行态文件；
+	// 若旧目录操作锁繁忙则直接返回 ErrConflict 提示稍后重试，严禁锁忙静默强切导致运行态分裂或丢失。
+	var preOldProfile string
+	_ = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(cli_profile_dir, '') FROM accounts WHERE id = ?`, targetAccountID).Scan(&preOldProfile)
+	var oldOpLease *os.File
+	var oldOpLeaseProfile string
+	releaseOldOpLease := func() {
+		if oldOpLease != nil {
+			_ = oldOpLease.Close()
+			oldOpLease = nil
+			oldOpLeaseProfile = ""
+		}
+	}
+	defer releaseOldOpLease()
+	migrateOldRuntimeState := func(oldProf string, wait time.Duration) error {
+		if oldProf == "" || oldProf == id || !cliEnvironmentID.MatchString(oldProf) {
+			return nil
+		}
+		oldDir, oErr := checkedCLIProfile(s.settings.DataDir, oldProf)
+		if oErr != nil {
+			return nil
+		}
+		info, sErr := os.Stat(oldDir)
+		if sErr != nil || !info.IsDir() {
+			return nil
+		}
+		newDir, nErr := checkedCLIProfile(s.settings.DataDir, id)
+		if nErr != nil {
+			return nErr
+		}
+		if oldOpLease == nil || oldOpLeaseProfile != oldProf {
+			releaseOldOpLease()
+			lease, lErr := acquireCLIOperationLeaseWithTimeout(ctx, oldDir, wait)
+			if lErr != nil {
+				return lErr
+			}
+			oldOpLease = lease
+			oldOpLeaseProfile = oldProf
+		}
+		return copyCLIRuntimeStateFiles(oldDir, newDir)
+	}
+	migratedFrom := ""
+	if preOldProfile != "" {
+		if mErr := migrateOldRuntimeState(preOldProfile, cliOperationLeaseWait); mErr != nil {
+			return out, fmt.Errorf("迁移原 CLI 运行态文件失败: %w", mErr)
+		}
+		migratedFrom = preOldProfile
+	}
+
 	now := s.now()
 	nowISO := formatISOUTC(now)
 	err := db.RunWithRetry(ctx, 5, func() error {
@@ -1227,6 +1543,13 @@ func (s *Service) completeCLIReauthorization(ctx context.Context, id string, rev
 				return bErr
 			}
 		}
+		if oldProfile != "" && oldProfile != migratedFrom {
+			txWait := min(cliOperationLeaseWait, 1500*time.Millisecond)
+			if mErr := migrateOldRuntimeState(oldProfile, txWait); mErr != nil {
+				return fmt.Errorf("迁移原 CLI 运行态文件失败: %w", mErr)
+			}
+			migratedFrom = oldProfile
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='registered', account_id=?, balance_synced=? WHERE id=?`, targetAccountID, oldBalanceSynced, id); err != nil {
 			return err
 		}
@@ -1295,6 +1618,7 @@ func (s *Service) completeCLIReauthorization(ctx context.Context, id string, rev
 		return CLIEnvironmentCompletion{Status: "registered", Message: "CLI 账号已完成重新授权。", AccountID: targetAccountID}, nil
 	}
 
+	releaseOldOpLease()
 	closeLease()
 	_ = os.Remove(lockPath)
 	s.notifyAccountMutated(targetAccountID)

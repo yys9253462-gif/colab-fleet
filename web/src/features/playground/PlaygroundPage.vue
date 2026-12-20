@@ -209,9 +209,25 @@ const onlineModelOptions = computed(() => {
   return Array.from(grouped.values());
 });
 
-const onlineChatModels = computed(() =>
-  onlineModelOptions.value.filter((item) => item.tab === "chat").map((item) => item.modelName)
-);
+function isEmbeddingOrRerankDeployment(dep: RecipeDeploymentOut): boolean {
+  const proto = `${dep.gateway_access?.protocol || ""} ${dep.tuning_protocol || ""}`.toLowerCase();
+  if (proto.includes("embed") || proto.includes("rerank")) return true;
+  const name = `${dep.model_name || ""} ${dep.recipe_id || ""}`.toLowerCase();
+  return /(embed|embedding|rerank|reranker|\bbge[-_/]|e5-large|gte-)/i.test(name);
+}
+
+const onlineChatModels = computed(() => {
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const dep of onlineDeployments.value) {
+    const modelName = dep.model_name.trim();
+    if (!modelName || seen.has(modelName)) continue;
+    if (getDepTab(dep) !== "chat" || isEmbeddingOrRerankDeployment(dep)) continue;
+    seen.add(modelName);
+    models.push(modelName);
+  }
+  return models;
+});
 
 const currentTabOnlineDeps = computed(() =>
   onlineDeployments.value.filter((d) => {
@@ -994,7 +1010,6 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     />
     <TranscriptionPanel
       v-else-if="!unavailableModel && activeTab === 'transcription'"
-      :key="selectedModel"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"

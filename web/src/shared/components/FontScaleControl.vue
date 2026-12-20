@@ -11,6 +11,14 @@ import {
   useUiStore
 } from "@/shared/stores/uiStore";
 
+const props = withDefaults(
+  defineProps<{
+    /** 是否挂载在恒定深色背景容器（如移动端深蓝侧滑抽屉）中，确保浅色主题下选中态仍满足高对比度 */
+    onDarkSurface?: boolean;
+  }>(),
+  { onDarkSurface: false }
+);
+
 const ui = useUiStore();
 const open = ref(false);
 const overlayId = Symbol("font-scale");
@@ -57,7 +65,13 @@ function handleRangeInput(ev: Event) {
     <button
       type="button"
       class="relative inline-flex h-8 items-center gap-1 rounded-xl border border-transparent px-2 text-xs font-medium text-nexus-secondary transition hover:bg-nexus-elevated hover:text-nexus-text"
-      :class="open ? 'border-sky-500/45 bg-sky-500/10 text-sky-600 dark:text-sky-400' : ''"
+      :class="
+        open
+          ? props.onDarkSurface
+            ? 'border-sky-400/55 bg-sky-400/15 text-sky-300'
+            : 'border-sky-500/45 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+          : ''
+      "
       title="调整后台全局字体大小（支持预设与滑块无级调节）"
       aria-label="调整字体大小"
       :aria-expanded="open"
@@ -74,7 +88,8 @@ function handleRangeInput(ev: Event) {
     <!-- 手机端贴边居中（绝不冲出左视口），桌面端右对齐 320px 宽完全不透明实底浮层（防顶栏嵌套模糊透穿） -->
     <div
       v-if="open"
-      class="nexus-modal-in fixed inset-x-4 top-[4.5rem] z-40 w-auto rounded-2xl border border-nexus-border bg-nexus-surface p-4 shadow-2xl ring-1 ring-slate-900/10 dark:ring-white/10 sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80"
+      class="nexus-modal-in fixed inset-x-4 top-[4.5rem] z-40 w-auto rounded-2xl border border-nexus-border bg-nexus-surface p-4 shadow-2xl ring-1 sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80"
+      :class="props.onDarkSurface ? 'ring-white/10' : 'ring-slate-900/10 dark:ring-white/10'"
     >
       <div class="flex items-center justify-between gap-2">
         <div>
@@ -101,7 +116,9 @@ function handleRangeInput(ev: Event) {
           class="flex flex-col items-center rounded-xl border px-1.5 py-2 transition"
           :class="
             ui.fontScale === preset.value
-              ? 'border-sky-500/60 bg-sky-500/12 text-sky-700 shadow-sm dark:text-sky-300'
+              ? props.onDarkSurface
+                ? 'border-sky-400/60 bg-sky-400/15 text-sky-200 shadow-sm'
+                : 'border-sky-500/60 bg-sky-500/12 text-sky-700 shadow-sm dark:text-sky-300'
               : 'border-nexus-border bg-nexus-elevated/70 text-nexus-muted hover:border-sky-500/30 hover:text-nexus-text'
           "
           :title="preset.desc"

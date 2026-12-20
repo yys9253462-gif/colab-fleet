@@ -205,19 +205,23 @@ const updateWebhooksMutation = useMutation({
         ? "其他操作已更改告警通道。已加载最新列表，请核对后重试。"
         : "告警通道已更改，读取最新列表失败，请稍后重试。";
       if (editor) {
-        if (!webhookModalOpen.value || editor.session !== formSession) return;
-        const sameDraft = editor.revision === formRevision;
+        if (!webhookModalOpen.value || editor.session !== formSession) {
+          ui.notify("error", "告警通道未更新", note);
+          return;
+        }
         const target = editingWebhookTarget.value;
         if (target && latest) {
           const current = latest.find(row => sameWebhook(row, target));
           if (!current) {
             unresolvedTarget.value = true;
             webhookFormError.value = "最新列表中已没有此通道。当前草稿已保留，可复制需要的修改。";
+            ui.notify("error", "告警通道未更新", "最新列表中已没有此通道。");
             return;
           }
           rebaseEditor(current, fieldsOf(target));
         }
-        if (sameDraft) webhookFormError.value = note;
+        webhookFormError.value = note;
+        ui.notify("error", "告警通道存在并发冲突", note);
       } else {
         if (deleting) {
           if (pendingDeleteWebhook.value !== deleting) return;
@@ -231,9 +235,10 @@ const updateWebhooksMutation = useMutation({
       }
       return;
     }
-    if (editor && (!webhookModalOpen.value || editor.session !== formSession || editor.revision !== formRevision)) return;
     const msg = err instanceof Error ? err.message : "请核对回调地址格式";
-    if (editor) webhookFormError.value = msg;
+    if (editor && webhookModalOpen.value && editor.session === formSession) {
+      webhookFormError.value = msg;
+    }
     ui.notify("error", "保存告警通道失败", msg);
   }
 });
@@ -477,13 +482,14 @@ function deleteWebhookItem(target: DeleteRequest): void {
             data-autofocus
             type="text"
             maxlength="40"
+            :disabled="updateWebhooksMutation.isPending.value"
             placeholder="例如：运维飞书值班群"
             class="nexus-input"
           />
         </label>
         <label class="block space-y-1">
           <span class="font-medium text-nexus-muted">通知平台类型</span>
-          <select v-model="webhookForm.channel" class="nexus-select">
+          <select v-model="webhookForm.channel" :disabled="updateWebhooksMutation.isPending.value" class="nexus-select">
             <option value="generic">通用 HTTP 回调（JSON）</option>
             <option value="feishu">飞书群机器人</option>
             <option value="dingtalk">钉钉群机器人</option>
@@ -511,13 +517,14 @@ function deleteWebhookItem(target: DeleteRequest): void {
             id="webhook-url-input"
             v-model="webhookForm.url"
             :type="maskWebhookUrlInput ? 'password' : 'url'"
+            :disabled="updateWebhooksMutation.isPending.value"
             autocomplete="off"
             placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
             class="nexus-input font-mono"
           />
         </div>
         <label class="setting-toggle">
-          <input v-model="webhookForm.enabled" type="checkbox" class="setting-switch" />
+          <input v-model="webhookForm.enabled" :disabled="updateWebhooksMutation.isPending.value" type="checkbox" class="setting-switch" />
           <span>{{ editingWebhookTarget ? "启用此告警通道派发" : "创建后立即启用告警派发" }}</span>
         </label>
 

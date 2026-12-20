@@ -340,8 +340,8 @@ func TestV29VERP216PreflightSQL2ErrorNotSwallowedOrCached(t *testing.T) {
 	nowISO := time.Now().UTC().Format("2006-01-02T15:04:05Z")
 
 	if _, err := env.store.SQL.ExecContext(ctx, `
-		INSERT INTO accounts (id, alias, email, tier, role, status, cu_balance, cu_total_granted, created_at, updated_at)
-		VALUES ('acc-pf-ok', '健康号', 'pfok@example.invalid', 'pro', 'compute', 'active', 50, 50, ?, ?)`, nowISO, nowISO); err != nil {
+		INSERT INTO accounts (id, alias, email, tier, role, status, credentials_encrypted, cu_balance, cu_total_granted, created_at, updated_at)
+		VALUES ('acc-pf-ok', '健康号', 'pfok@example.invalid', 'pro', 'compute', 'active', 'enc-fake-preflight-test-only', 50, 50, ?, ?)`, nowISO, nowISO); err != nil {
 		t.Fatal(err)
 	}
 

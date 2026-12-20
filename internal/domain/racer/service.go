@@ -104,7 +104,7 @@ type Service struct {
 	eventSeqBase         int64
 	eventSeq             int64
 	activeCancels        map[string]context.CancelFunc
-	winnerCancels        map[string]context.CancelFunc
+	winnerCancels        map[string]*winnerCancelEntry
 	activeLogs           map[string]*activeTaskLog
 	activeReleases       map[uint64]*pendingReleaseRecord
 	releaseNextID        uint64
@@ -130,6 +130,7 @@ type Service struct {
 	shutdownBaseWait     time.Duration
 	shutdownReleaseGrace time.Duration
 	onTasksStopped       func(taskIDs []string)
+	onNodeInvalidated    func(nodeID string)
 	onHistoryCleared     func(mode string)
 	onTaskFinished       func(accountIDs []string)
 	onTaskFinishedCtx    func(ctx context.Context, accountIDs []string)
@@ -508,16 +509,41 @@ func (s *Service) SetOnTasksStopped(fn func(taskIDs []string)) {
 	s.mu.Unlock()
 }
 
-func (s *Service) registerWinnerCancel(taskID string, cancel context.CancelFunc) {
+// SetOnNodeInvalidated 注册清理提前纳管多余同伴卡并提交事务后的节点隧道与跨副本缓存失效回调。
+func (s *Service) SetOnNodeInvalidated(fn func(nodeID string)) {
+	s.mu.Lock()
+	s.onNodeInvalidated = fn
+	s.mu.Unlock()
+}
+
+type winnerCancelEntry struct {
+	cancel context.CancelFunc
+}
+
+func (s *Service) registerWinnerCancel(taskID string, cancel context.CancelFunc) *winnerCancelEntry {
 	cleanID := strings.TrimSpace(taskID)
 	if cleanID == "" || cancel == nil {
+		return nil
+	}
+	entry := &winnerCancelEntry{cancel: cancel}
+	s.mu.Lock()
+	if s.winnerCancels == nil {
+		s.winnerCancels = make(map[string]*winnerCancelEntry)
+	}
+	s.winnerCancels[cleanID] = entry
+	s.mu.Unlock()
+	return entry
+}
+
+func (s *Service) unregisterWinnerCancel(taskID string, entry *winnerCancelEntry) {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" || entry == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.winnerCancels == nil {
-		s.winnerCancels = make(map[string]context.CancelFunc)
+	if s.winnerCancels[cleanID] == entry {
+		delete(s.winnerCancels, cleanID)
 	}
-	s.winnerCancels[cleanID] = cancel
 	s.mu.Unlock()
 }
 
@@ -527,10 +553,10 @@ func (s *Service) cancelLocalWinner(taskID string) {
 		return
 	}
 	s.mu.Lock()
-	cancel := s.winnerCancels[cleanID]
+	entry := s.winnerCancels[cleanID]
 	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if entry != nil && entry.cancel != nil {
+		entry.cancel()
 	}
 }
 
@@ -620,7 +646,7 @@ func NewService(
 		allocator:            allocator,
 		regionProvider:       regionProvider,
 		activeCancels:        make(map[string]context.CancelFunc),
-		winnerCancels:        make(map[string]context.CancelFunc),
+		winnerCancels:        make(map[string]*winnerCancelEntry),
 		activeLogs:           make(map[string]*activeTaskLog),
 		activeReleases:       make(map[uint64]*pendingReleaseRecord),
 		recentEventsByMode:   make(map[string][]RacerLogEntry),
@@ -1025,6 +1051,18 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			continue
 		}
 		logs := snap.logs
+		// 先核对任务是否属于不限轮数可续跑任务：若可续跑且无在途未确认释卡，直接优雅挂起等待重启续跑，
+		// 严禁先向可续跑任务写入无账号归属的「已强制终止」release_unconfirmed 与 racer.shutdown_timeout 审计。
+		var resumable bool
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+resumableSQL+")", snap.id).Scan(&resumable); err != nil {
+			log.Printf("[星穹二代] 暂无法核对任务 %s 是否可续跑，保留现场", snap.id)
+			cancel()
+			continue
+		}
+		if resumable && len(snap.releases) == 0 && s.suspendIfNeeded(snap.id, logs) {
+			cancel()
+			continue
+		}
 		if len(snap.releases) > 0 {
 			for _, rec := range snap.releases {
 				detail := fmt.Sprintf("服务停机排水超时，云端运行时 %s 的释放结果尚未确认。请在服务恢复后前往「账号」同步并到「显卡池」扫描核对游离卡。", rec.colabEndpoint)
@@ -1060,35 +1098,33 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			logs = append([]RacerLogEntry(nil), run.entries...)
 		}
 		s.mu.RUnlock()
-		var resumable bool
-		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+resumableSQL+")", snap.id).Scan(&resumable); err != nil {
-			log.Printf("[星穹二代] 暂无法核对任务 %s 是否可续跑，保留现场", snap.id)
-			cancel()
-			continue
-		}
 		if resumable && s.suspendIfNeeded(snap.id, logs) {
 			cancel()
 			continue
 		}
 		var curStatus, reviewRaw string
-		if err := s.store.Reader().QueryRowContext(ctx, "SELECT COALESCE(status,''), COALESCE(review_json,'') FROM racer_tasks WHERE id=?", snap.id).Scan(&curStatus, &reviewRaw); err == nil {
-			if curStatus == "succeeded" {
-				// 胜卡已入池、仍在首胜后延迟补查：只追加停机告警日志，保留胜卡字段、统计计数和空的结束时间，
-				// 由新进程启动时的重启补查继续核对并释放其余账号的迟到卡。
-				if err := s.persistSucceededLogs(ctx, snap.id, logs); err != nil {
-					log.Printf("[星穹二代] 停机超时写入已胜出任务 %s 告警日志失败：%v", snap.id, err)
-				}
-				cancel()
-				continue
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT COALESCE(status,''), COALESCE(review_json,'') FROM racer_tasks WHERE id=?", snap.id).Scan(&curStatus, &reviewRaw); err != nil {
+			// 读态失败时绝不盲目写死 finished_at 丢弃未闭合线索，保留现场交由重启恢复核对。
+			log.Printf("[星穹二代] 停机超时核对任务 %s 当前状态与检查点失败，保留未结清现场：%v", snap.id, err)
+			cancel()
+			continue
+		}
+		if curStatus == "succeeded" {
+			// 胜卡已入池、仍在首胜后延迟补查：只追加停机告警日志，保留胜卡字段、统计计数和空的结束时间，
+			// 由新进程启动时的重启补查继续核对并释放其余账号的迟到卡。
+			if err := s.persistSucceededLogs(ctx, snap.id, logs); err != nil {
+				log.Printf("[星穹二代] 停机超时写入已胜出任务 %s 告警日志失败：%v", snap.id, err)
 			}
-			if curStatus == "cancelled" && hasOpenReviewState(reviewRaw) {
-				// 停机排水超时打断已停止且仍有未闭合线索任务的自动核对/释卡：保留 finished_at IS NULL 交由重启补查结清。
-				if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, ""); err != nil {
-					log.Printf("[星穹二代] 停机超时保存未结清已停止任务 %s 告警日志失败：%v", snap.id, err)
-				}
-				cancel()
-				continue
+			cancel()
+			continue
+		}
+		if curStatus == "cancelled" && hasOpenReviewState(reviewRaw) {
+			// 停机排水超时打断已停止且仍有未闭合线索任务的自动核对/释卡：保留 finished_at IS NULL 交由重启补查结清。
+			if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, ""); err != nil {
+				log.Printf("[星穹二代] 停机超时保存未结清已停止任务 %s 告警日志失败：%v", snap.id, err)
 			}
+			cancel()
+			continue
 		}
 		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
@@ -1238,6 +1274,13 @@ func (s *Service) RecentEventsForMode(mode string, limit int) []RacerLogEntry {
 	targetMode := normalizeEventMode(mode, s.mode)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.recentEventsForModeLocked(targetMode, limit)
+}
+
+func (s *Service) recentEventsForModeLocked(targetMode string, limit int) []RacerLogEntry {
+	if limit <= 0 {
+		return nil
+	}
 	buf := s.recentEventsByMode[targetMode]
 	if len(buf) == 0 {
 		return nil

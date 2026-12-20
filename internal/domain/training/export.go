@@ -65,6 +65,40 @@ func (s *Service) hasCompletedArchive(ctx context.Context, j Job) bool {
 	return false
 }
 
+// hasBrokenRegisteredArchive 判断数据库已登记该训练音色但服务器本地权重目录缺失或损坏（localArchiveSize <= 0 或读取失败）。
+// 仅在非本地收尾期且无其他存活控制面实例持新鲜租约（避免多副本并发刚登记未写 done 时被无共享盘副本误杀）时返回 true，
+// 用于与 hasCompletedArchive 对齐回收/取消 SQL 护栏，彻底根治任务永久卡死 saving 锁死节点（P1-075 / T-04）。
+func (s *Service) hasBrokenRegisteredArchive(ctx context.Context, j Job) bool {
+	if j.Status != StatusSaving || !j.SaveServer || strings.TrimSpace(j.VoiceID) == "" || s.voices == nil {
+		return false
+	}
+	if s.isFinalizingArchive(j.ID) || strings.TrimSpace(j.FinishedAt) != "" {
+		return false
+	}
+	// 核查实时租约归属与心跳新鲜度：若其他控制面实例正持新鲜租约（极可能刚完成 RegisterTrainedVoice 正待 finishArchive），保守不放行。
+	var ownerID, hb string
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(owner_id,''), COALESCE(owner_heartbeat_at,'') FROM training_jobs WHERE id = ?`, j.ID).Scan(&ownerID, &hb); err != nil {
+		return false
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID != "" && ownerID != s.getInstanceID() {
+		now, clockErr := s.sharedNow(ctx)
+		if clockErr != nil {
+			return false
+		}
+		if at, ok := core.ParseUTCTimestamp(hb); ok && now.Sub(at) < staleOwnerTimeout {
+			return false
+		}
+	}
+	spec := specOf(j.Model)
+	registered, err := s.registeredArchive(ctx, j, spec)
+	if err != nil || !registered {
+		return false
+	}
+	size, sizeErr := localArchiveSize(s.voices.VoiceLoraDir(j.VoiceID), spec, j.LoraBytes)
+	return sizeErr != nil || size <= 0
+}
+
 // save 在显卡上导出结果（含试听），按选择下载到服务器并登记音色、复制到谷歌云盘。
 // 返回 keepLease=true 表示导出未确认停止且写待确认令牌失败，调用方退出时必须跳过 releaseOwnerLease 保留原令牌。
 func (s *Service) save(ctx context.Context, j Job) (keepLease bool) {
@@ -129,7 +163,15 @@ func (s *Service) save(ctx context.Context, j Job) (keepLease bool) {
 	}
 	args := map[string]any{"voice_id": j.VoiceID, "port": s.modelPort(ctx, j.NodeID, spec)}
 	if j.SaveDrive && j.DrivePath == "" && !registered {
-		args["drive_dir"] = j.Name + "-" + time.Now().In(time.FixedZone("CST", 8*3600)).Format("20060102-1504")
+		idTail := j.ID
+		if len(idTail) > 4 {
+			idTail = idTail[len(idTail)-4:]
+		}
+		driveName := j.Name + "-" + time.Now().In(time.FixedZone("CST", 8*3600)).Format("20060102-1504")
+		if idTail != "" {
+			driveName += "-" + idTail
+		}
+		args["drive_dir"] = driveName
 		args["drive_dataset"] = j.DriveDataset
 	}
 	if leaseErr := s.renewLease(ctx, j.ID, StatusSaving); leaseErr != nil {

@@ -57,7 +57,7 @@ function regionChoiceTitle(r: RegionItem): string | undefined {
   if (r.enabled_nodes <= 0) return "该地区当前无已启用代理节点";
   if (r.self_loop_only) return "该地区已启用节点与当前服务器同出口地址，开启本机直连时抢卡将自动去重";
   if (isSingleSlowRegion(r)) return "该地区仅 1 个已启用节点且延迟不低于 1 秒，断流时无同国备胎";
-  if (r.has_stale_test) return "该地区测活记录超过 6 小时未更新，建议先在代理节点池刷新延迟";
+  if (r.has_stale_test) return "该地区尚未测活或测活记录已超过 24 小时未更新，建议先在代理节点池刷新延迟";
   return undefined;
 }
 
@@ -150,7 +150,7 @@ const staggerWaveHint = computed(() => {
         <div v-if="staleSelectedLabels.length > 0" role="status" class="picker-notice warning">
           <AlertTriangle aria-hidden="true" />
           <div class="picker-row">
-            <span>「{{ staleSelectedLabels.slice(0, 4).join("、") }}{{ staleSelectedLabels.length > 4 ? ` 等 ${staleSelectedLabels.length} 区` : "" }}」测活记录已超过 6 小时未更新，建议刷新延迟以剔除死节点。</span>
+            <span>「{{ staleSelectedLabels.slice(0, 4).join("、") }}{{ staleSelectedLabels.length > 4 ? ` 等 ${staleSelectedLabels.length} 区` : "" }}」尚未测活或测活记录已超过 24 小时未更新，建议刷新延迟以剔除死节点。</span>
             <button type="button" class="picker-link" @click="emit('manage-proxies')">前往刷新测活 →</button>
           </div>
         </div>

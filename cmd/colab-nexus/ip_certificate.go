@@ -32,7 +32,7 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	agreed := fs.Bool("agree-tos", false, "已同意 Let's Encrypt 订户协议")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, _ = fmt.Fprintln(os.Stderr, "用法：colab-nexus ip-certificate --ip <公网IPv4> --tls-dir <证书目录> --account-dir <ACME目录> --agree-tos [--validation auto|http|alpn|reuse|caddy|webroot|relay]")
+			_, _ = fmt.Fprintln(os.Stderr, "用法：colab-nexus ip-certificate --ip <公网IPv4> --tls-dir <证书目录> --account-dir <ACME目录> --agree-tos [--validation auto|http|alpn|reuse|caddy|webroot|relay] [--webroot <目录>] [--relay-listen <监听地址>]")
 			return nil
 		}
 		return err
@@ -84,8 +84,9 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 		if err != nil || !info.Mode().IsRegular() {
 			return errors.New("公网 IP 入口文件无效")
 		}
-		if name == "key.pem" && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-			return errors.New("公网 IP 入口私钥文件权限过宽，请将其收紧为 0600 后重试")
+		// 放行 0600（属主独占）与 install.sh 默认落盘的 0640（root 写、服务组只读），严禁组可写/可执行或其他用户任何权限（S64-A33-01）。
+		if name == "key.pem" && runtime.GOOS != "windows" && info.Mode().Perm()&0o037 != 0 {
+			return errors.New("公网 IP 入口私钥文件权限过宽，请将其收紧为 0600 或 0640（仅属主或服务组只读）后重试")
 		}
 	}
 	pair, err := readIPPair(*tlsDir)

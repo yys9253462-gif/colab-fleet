@@ -32,11 +32,7 @@ const ui = useUiStore();
 
 const choices = computed(() => props.accounts.map(acc => {
   const recheck = props.recheckIds.has(acc.id);
-  const targetsWithH100Hint =
-    props.gpuTargets.length > 0 && props.gpuTargets.some((t) => /^G4(?:-|\s|$)/i.test(t.trim()))
-      ? [...props.gpuTargets, "H100"]
-      : props.gpuTargets;
-  const denied = deniedFamilies(acc, targetsWithH100Hint);
+  const denied = deniedFamilies(acc, props.gpuTargets);
   const reasons = recheck ? [`核对占用 · ${acc.active_gpu_count} 张`] : accountRestrictions(acc, props.checkedAt);
   return { acc, denied, summary: reasons.join(" · "), selectable: recheck || canRaceNormally(acc, props.checkedAt) };
 }));

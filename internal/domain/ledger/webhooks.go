@@ -177,34 +177,32 @@ func checkWebhookRevision(ctx context.Context, tx *sql.Tx, expected string) erro
 	return nil
 }
 
-func (s *Service) prepareWebhooksInTx(ctx context.Context, tx *sql.Tx, incoming []WebhookItem, expected *string, now string) ([]storedWebhookItem, error) {
+func (s *Service) prepareWebhooksInTx(ctx context.Context, tx *sql.Tx, incoming []WebhookItem, expected *string, now string) ([]storedWebhookItem, string, error) {
 	query := webhookRowQuery
 	if s.store.Dialect == db.DialectPostgres {
 		// 首次写入也须有可以锁定的行。校验失败会连这条空记录一同回滚。
 		if _, err := tx.ExecContext(ctx, `INSERT INTO system_settings(key,value_json,updated_at)
 			VALUES('webhooks','[]',?) ON CONFLICT(key) DO NOTHING`, now); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		query += " FOR UPDATE"
 	}
 	existing, err := s.readStoredWebhooks(tx.QueryRowContext(ctx, query))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// 已取得通道行写锁。PG 等待前一个事务提交后，用新语句读取其最新修订。
 	if expected != nil {
 		if err := checkWebhookRevision(ctx, tx, *expected); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	channels, err := s.encodeWebhooksForStorage(incoming, existing)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if err := upsertSettingInTx(ctx, tx, webhookRevisionKey, uuid.NewString(), now); err != nil {
-		return nil, err
-	}
-	return channels, nil
+	// 新的修订号交由调用方随 "webhooks" 按严格字典序一并落盘，确保行锁序与其余设置键完全一致。
+	return channels, uuid.NewString(), nil
 }
 
 func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []storedWebhookItem) ([]storedWebhookItem, error) {

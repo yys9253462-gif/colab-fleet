@@ -48,6 +48,9 @@ func newLimitedOutputBuffer(limit int) *limitedOutputBuffer {
 func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.truncated {
+		return len(p), nil
+	}
 	remain := b.limit - b.buf.Len()
 	if remain > 0 {
 		if len(p) <= remain {

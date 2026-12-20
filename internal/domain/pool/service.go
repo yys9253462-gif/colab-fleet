@@ -165,7 +165,7 @@ func (s *Service) nowISO() string {
 const nodeSelectColumns = `
 	SELECT n.id, n.name, n.note, n.source_type, n.account_id, COALESCE(a.alias, ''),
 	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.vram_used_observed, n.gpu_util_observed,n.gpu_sample_revision, n.disk_total_gb, n.disk_used_gb,
-	       n.gpu_util_percent, n.gpu_temperature_c, n.cu_per_hour, n.status, n.lock_holder, n.locked_at,
+	       n.gpu_util_percent, n.gpu_temperature_c, n.cu_per_hour, COALESCE(n.zero_cu_t4, 0) != 0, n.status, n.lock_holder, n.locked_at,
 	       n.warm_ttl_seconds, n.idle_seconds, n.endpoint_url,
 	       n.ssh_host, n.ssh_port, n.ssh_user, n.ssh_auth_type, n.ssh_credential_encrypted,
 	       n.colab_endpoint, n.cli_session_name,
@@ -392,7 +392,7 @@ func (s *Service) scanNodeRowWithCred(rows *sql.Rows) (NodeOut, string, error) {
 	err := rows.Scan(
 		&n.ID, &n.Name, &n.Note, &n.SourceType, &accountID, &n.AccountAlias,
 		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.vramUsedObserved, &n.gpuUtilObserved, &n.gpuSampleRevision, &n.DiskTotalGB, &n.DiskUsedGB,
-		&n.GPUUtilPercent, &n.GPUTemperatureC, &n.CUPerHour, &n.Status, &lockHolder, &lockedAt,
+		&n.GPUUtilPercent, &n.GPUTemperatureC, &n.CUPerHour, &n.ZeroCUT4, &n.Status, &lockHolder, &lockedAt,
 		&n.WarmTTLSeconds, &n.IdleSeconds, &endpointURL,
 		&sshHost, &n.SSHPort, &sshUser, &sshAuthType, &sshCredEnc,
 		&colabEp, &cliSess,

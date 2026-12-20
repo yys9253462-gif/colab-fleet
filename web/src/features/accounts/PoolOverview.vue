@@ -20,9 +20,16 @@ const metrics = computed(() => {
   const sshNodes = stats?.ssh_nodes ?? 0;
   const totalNodes = stats?.total_nodes ?? 0;
   const retainedStopped = props.stoppedRetainedCount ?? 0;
+  const hasRunningCount = typeof stats?.running_nodes === "number";
+  const inactiveNodes = hasRunningCount ? Math.max(0, totalNodes - onlineNodes) : 0;
   const runningParts: string[] = [];
   if (warmNodes > 0) {
     runningParts.push(`运行 ${runningNodes} · 热池 ${warmNodes}`);
+    if (inactiveNodes > 0) {
+      runningParts.push(`停用/异常 ${inactiveNodes} 台`);
+    }
+  } else if (hasRunningCount && inactiveNodes > 0) {
+    runningParts.push(`纳管共 ${totalNodes} 台（在线 ${onlineNodes} · 停用/异常 ${inactiveNodes}）`);
   } else {
     runningParts.push(`在池活跃 ${totalNodes} 台`);
   }

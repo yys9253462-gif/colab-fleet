@@ -85,16 +85,16 @@ models:
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen36-27b"
-    name: "Qwen3.6-27B（单卡 24G 可跑旗舰大模型）"
+    name: "Qwen3.6-27B（单卡 40G 可跑旗舰大模型）"
     category: "llm"
-    description: "通义千问高赞稠密多模态大模型（27.8B，原始权重 51.8 GB），默认启用动态 4-bit 量化即可稳跑 L4 24GB 或 A100 40GB，适合代码生成、智能体与长文分析。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 21
+    description: "通义千问高赞稠密多模态大模型（27.8B，原始权重 51.8 GB），默认启用 vLLM 原生在线 FP8 量化（兼容 vLLM 0.36+），稳跑 A100 40GB / A100 80GB / G4 96GB，适合代码生成、智能体与长文分析。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 32
     estimated_disk_gb: 56
     model_repo: "Qwen/Qwen3.6-27B"
     license_name: "Apache-2.0"
     params_b: 27.8
-    default_quant: "int4"
+    default_quant: "fp8"
     release_label: "2026-11 热门"
     source_url: "https://huggingface.co/Qwen/Qwen3.6-27B"
     supports_tuning: true
@@ -103,15 +103,15 @@ models:
       model_id: "Qwen/Qwen3.6-27B"
       port: 8000
       health_path: "/v1/models"
-      quantization: "bitsandbytes"
+      quantization: "fp8"
       max_model_len: 8192
       tool_call_parser: "hermes"
       reasoning_parser: "qwen3"
-      packages: ["vllm", "bitsandbytes"]
+      packages: ["vllm"]
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 > /tmp/nexus_qwen36_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen36_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3.6-27B"}
-      - {key: "quantization", label: "量化方式", type: "select", default: "bitsandbytes", options: ["bitsandbytes", "fp8", "bf16"]}
+      - {key: "quantization", label: "量化方式", type: "select", default: "fp8", options: ["fp8", "bf16"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 8192}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen3-coder-next-gguf"

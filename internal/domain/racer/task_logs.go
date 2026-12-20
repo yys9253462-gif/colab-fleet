@@ -34,7 +34,14 @@ type activeTaskLog struct {
 }
 
 func (t *RacerTaskOut) applyConcurrency(ev RacerLogEntry) {
-	if ev.InFlight == nil || ev.Seq < t.ConcurrencySeq {
+	if ev.PeakConcurrency > t.PeakConcurrency {
+		t.PeakConcurrency = ev.PeakConcurrency
+	}
+	if ev.InFlight == nil {
+		return
+	}
+	differentEpoch := t.ConcurrencyEventSource != "" && ev.EventSource != "" && ev.EventSource != t.ConcurrencyEventSource
+	if !differentEpoch && ev.Seq < t.ConcurrencySeq {
 		return
 	}
 	n := *ev.InFlight
@@ -42,8 +49,10 @@ func (t *RacerTaskOut) applyConcurrency(ev RacerLogEntry) {
 		n = 0
 	}
 	t.InFlight = &n
-	t.PeakConcurrency = ev.PeakConcurrency
 	t.ConcurrencySeq = ev.Seq
+	if ev.EventSource != "" {
+		t.ConcurrencyEventSource = ev.EventSource
+	}
 }
 
 type activeConcurrencySnapshot struct {

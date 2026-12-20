@@ -1,4 +1,4 @@
-// 全站唯一权威显卡费率与显存规格表（与后端 recipes.DefaultGPUTiers 保持 100% 同源）
+// 全站唯一权威显卡费率与显存规格表（与后端 colab.OfficialGPUSpecs 实际计费费率保持 100% 同源）
 
 export interface GpuTierSpec {
   /** 标准显卡档位标识 */
@@ -42,7 +42,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     label: "A100 专业 40G",
     vramGb: 40,
     safeVramGb: 36.8,
-    cuPerHour: 11.77,
+    cuPerHour: 13.08,
     scene: "32B 满血推理 / 高速对话与视频"
   },
   {
@@ -60,7 +60,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     label: "A100 大显存 80G",
     vramGb: 80,
     safeVramGb: 73.6,
-    cuPerHour: 14.5,
+    cuPerHour: 13.08,
     scene: "70B 量化 / 长上下文满血对话"
   },
   {
@@ -69,7 +69,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     label: "H100 算力旗舰",
     vramGb: 80,
     safeVramGb: 73.6,
-    cuPerHour: 19.6,
+    cuPerHour: 22.0,
     scene: "FP8 极速吞吐 / 高并发旗舰推理"
   }
 ] as const;
@@ -78,6 +78,6 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
 export const ACCOUNT_RUNWAY_TIERS: readonly GpuTierSpec[] = [
   GPU_TIER_SPECS[0], // T4 (1.96)
   GPU_TIER_SPECS[1], // L4 (4.82)
-  GPU_TIER_SPECS[2], // A100-40G (11.77)
+  GPU_TIER_SPECS[2], // A100-40G (13.08)
   GPU_TIER_SPECS[3]  // G4-96G (12.35)
 ] as const;

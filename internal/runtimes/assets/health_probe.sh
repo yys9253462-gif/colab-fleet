@@ -178,19 +178,21 @@ if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "405" ]; then
 fi
 echo "__NEXUS_HTTP__:${HTTP_CODE}"
 _nexus_run_model_probe() {
-  NEXUS_RESP_FILE="$1" NEXUS_SPEED_PORT="$PORT" NEXUS_SPEED_ENGINE='{{SPEED_ENGINE}}' NEXUS_SPEED_MODEL='{{SPEED_MODEL}}' python3 - <<'__NEXUS_PARSE_MODELS__' 2>/dev/null || true
+  NEXUS_RESP_FILE="$1" NEXUS_SPEED_PORT="$PORT" NEXUS_SPEED_ENGINE='{{SPEED_ENGINE}}' NEXUS_SPEED_MODEL='{{SPEED_MODEL}}' python3 - <<'__NEXUS_PARSE_MODELS__' 2>/dev/null
 {{MODEL_SPEED_PROBE_PY}}
 __NEXUS_PARSE_MODELS__
 }
 if [ "$HTTP_CODE" = "200" ] && [ -n "$RESP_BODY" ]; then
+  _nexus_probe_ok=0
   if [ -e /proc/self/fd/0 ]; then
-    printf '%s' "$RESP_BODY" | head -c 65536 | _nexus_run_model_probe "/proc/self/fd/3" 3<&0
-  else
+    _nexus_probe_out=$(printf '%s' "$RESP_BODY" | head -c 65536 | { _nexus_run_model_probe "/proc/self/fd/7" 7<&0; }) && case "$_nexus_probe_out" in *__NEXUS_SERVED_MODELS__*) printf '%s\n' "$_nexus_probe_out"; _nexus_probe_ok=1 ;; esac || true
+  fi
+  if [ "$_nexus_probe_ok" -eq 0 ]; then
     _nexus_tmp=$(mktemp -d 2>/dev/null || true)
     if [ -n "$_nexus_tmp" ] && [ -d "$_nexus_tmp" ]; then
       trap 'rm -rf -- "$_nexus_tmp" 2>/dev/null || true' EXIT INT TERM
       printf '%s' "$RESP_BODY" | head -c 65536 > "${_nexus_tmp}/resp.tmp" 2>/dev/null || true
-      _nexus_run_model_probe "${_nexus_tmp}/resp.tmp"
+      _nexus_run_model_probe "${_nexus_tmp}/resp.tmp" || true
       rm -rf -- "$_nexus_tmp" 2>/dev/null || true
       trap - EXIT INT TERM
     fi
@@ -235,8 +237,8 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
       /Engine core initialization failed/ { next }
       {
         low = tolower($0)
-        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED/ ||
-            low ~ /cuda out of memory|hip out of memory|invalid choice|unrecognized arguments:|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
+        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|RepositoryNotFoundError|401 Client Error|403 Client Error|404 Client Error|429 Too Many Requests|Too Many Requests|CAS Client Error|File reconstruction error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|门控模型拦截|转写需要|未找到.*sgl-?omni|CUDA 异常|依赖解析失败|ResolutionImpossible|启动脚本异常退出|权重下载异常退出|Python[[:space:]]*版本不兼容|需要[[:space:]]*Python[[:space:]]*3\.|虚拟环境.*失败|独立隔离环境|Traceback \(most recent call last\)|FAILED/ ||
+            low ~ /cuda out of memory|hip out of memory|repository not found|429 too many requests|too many requests|cas client error|file reconstruction error|rate limit exceeded|requires a different python|unsupported python version|compute capability|gptq[-_ ]?marlin|ffmpeg.*(not found|is required)|sgl-?omni.*not found|torch\.cuda\.is_available\(\)|found no nvidia driver|cuda initialization|dealing-with-dependency-conflicts|no solution found when resolving|conflicting dependencies|no such option:|ensurepip|invalid choice|unrecognized arguments:|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
           lines[n % 10] = $0; n++
         }
       }
@@ -251,7 +253,7 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
       printf '%s\n' "$ERR_HITS"
       echo "--- 日志末尾 ---"
     fi
-    tail -c 32768 "$LOG_FILE" 2>/dev/null | tail -n 40 | tr '\r' '\n' | tail -n 18 || true
+    tail -c 32768 "$LOG_FILE" 2>/dev/null | tail -n 40 | tr '\r' '\n' | tail -n 20 || true
   else
     tail -c 32768 "$LOG_FILE" 2>/dev/null | tail -n 60 | tr '\r' '\n' | tail -n 30 || true
   fi

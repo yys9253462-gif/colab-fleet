@@ -27,7 +27,7 @@ scope = dict(HTTPException=HTTPException, _AudReq=object, Any=object, Optional=_
              _CJK_RE=re.compile(r"[一-鿿]"), _filter_kwargs_for_callable=_filter_kwargs_for_callable,
              _pcm_to_wav_bytes=lambda a, sr: ("wav", a, sr), _build_torch_generator=lambda seed: None)
 functions = [n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and
-             n.name in ("_run_audio_forward_locked", "_reference_wav_path", "_require_clone_kwargs", "_apply_voxcpm_lora", "_run_audio_forward_inner", "_trained_dir", "_omnivoice_adapter", "_qwen_trained_pipe")]
+             n.name in ("_validate_audio_request", "_run_audio_forward_locked", "_reference_wav_path", "_require_clone_kwargs", "_apply_voxcpm_lora", "_run_audio_forward_inner", "_trained_dir", "_omnivoice_adapter", "_qwen_trained_pipe")]
 exec(compile(ast.Module(body=functions, type_ignores=[]), "x.py", "exec"), scope)
 forward = scope["_run_audio_forward_locked"]
 wav = b"RIFF" + b"\x00"*4 + b"WAVE" + b"\x00"*40

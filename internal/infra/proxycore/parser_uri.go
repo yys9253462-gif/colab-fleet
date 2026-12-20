@@ -36,8 +36,10 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 		return nil, skipUnsupported
 	}
 	server := strings.TrimSpace(u.Hostname())
-	port, portOK := parsePortString(u.Port())
-	if server == "" || !portOK {
+	rawPort := strings.TrimSpace(u.Port())
+	port, portOK := parsePortString(rawPort)
+	isHy2Scheme := scheme == "hy2" || scheme == "hysteria2"
+	if server == "" || (!portOK && !(isHy2Scheme && rawPort == "")) {
 		if server != "" && ValidateServerSafe(server) != nil {
 			return nil, skipUnsafe
 		}
@@ -51,6 +53,22 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 			return nil, skipVLESSEncryption
 		}
 		return nil, skipUnsupported
+	}
+	// Hysteria2 URI 规范允许省略主端口（默认 443），若提供 mport/ports 跳跃区间则优先取首个合法端口作为主端口。
+	if isHy2Scheme && !portOK {
+		var hopCandidates []string
+		hopCandidates = append(hopCandidates, hostHopPorts...)
+		if mport := firstQS(qs, "mport", "ports"); mport != "" {
+			hopCandidates = append(hopCandidates, mport)
+		}
+		if len(hopCandidates) > 0 {
+			if _, firstPort := ParseServerPortsList(hopCandidates); firstPort > 0 {
+				port, portOK = firstPort, true
+			}
+		}
+		if !portOK {
+			port, portOK = 443, true
+		}
 	}
 	user, pass := "", ""
 	if u.User != nil {

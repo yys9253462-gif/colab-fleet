@@ -98,7 +98,7 @@ func TestReleaseAdoptedCLIEndpoint(t *testing.T) {
 		{"身份变更后返回空清单", "", "", false, false},
 		{"节点归属不匹配", target, target, false, false},
 		{"竞速回收不走端点", target, target, false, false},
-		{"拒绝跳过复核", target, target, false, false},
+		{"关闭严格双查仍走纳管双查释放", target, "", true, true},
 		{"停后仍在线", target, target, true, false},
 		{"用量未同步", target + other, other, true, false},
 	} {
@@ -139,7 +139,7 @@ func TestReleaseAdoptedCLIEndpoint(t *testing.T) {
 				}
 			case "节点归属不匹配":
 				req.NodeID = "other"
-			case "拒绝跳过复核":
+			case "关闭严格双查仍走纳管双查释放":
 				req.EnforceDoubleCheck = false
 			case "停后仍在线":
 				write("still-active", "")

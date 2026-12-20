@@ -147,6 +147,11 @@ func isVerifiedNoExtra(err error) bool {
 	return errors.As(err, &verified) && verified.VerifiedNoExtra()
 }
 
+func isUnstructuredAPIError(err error) bool {
+	var apiErr *colab.APIError
+	return errors.As(err, &apiErr) && apiErr.IsUnstructuredBody()
+}
+
 // 只有能确认没有分配的回执才可删除申请线索。超时、断流和进程未正常返回都留给复核。
 func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.AllocationReceipt, err error) error {
 	if err != nil && errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
@@ -164,7 +169,7 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 	}
 	// 官方命令行代理中断但已连续三次核清无新增：按方案 B（极致提速）同步阻断同账号本轮其余出口防抢跑下档，
 	// 并安全闭合已核清的线索，使上层可直接熔断坏代理继续下轮而不强拖 94 秒二次隔离（落盘失败时退回待核对）。
-	if c.claim.Kind == "cli" && errors.Is(err, colab.ErrCLIProxyIdle) {
+	if c.claim.Kind == "cli" && errors.Is(err, colab.ErrCLIProxyIdle) && !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
 		req.WebRound.Incomplete(req.AccountID)
 		c.claim.Resolved = true
 		if saveErr := req.OnReviewClaim(c.claim); saveErr != nil {
@@ -187,13 +192,19 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 		req.WebRound.Incomplete(req.AccountID)
 		return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
 	}
-	if receipt.Started && !errors.Is(err, colab.ErrNoCapacity) && !errors.Is(err, colab.ErrAuth) && !errors.Is(err, colab.ErrBillingRestricted) &&
-		!errors.Is(err, colab.ErrRateLimit) && !errors.Is(err, colab.ErrTooManyAssignments) && !errors.Is(err, colab.ErrAcceleratorRejected) &&
-		!(receipt.HTTPStatus >= 400 && receipt.HTTPStatus < 500) {
+	unstructured := isUnstructuredAPIError(err)
+	validClientRejection := !unstructured &&
+		receipt.HTTPComplete &&
+		receipt.HTTPStatus >= 400 && receipt.HTTPStatus < 500 &&
+		receipt.HTTPStatus != http.StatusRequestTimeout
+	trustedBusinessReject := !unstructured &&
+		(errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAuth) || errors.Is(err, colab.ErrBillingRestricted) ||
+			errors.Is(err, colab.ErrRateLimit) || errors.Is(err, colab.ErrTooManyAssignments) || errors.Is(err, colab.ErrAcceleratorRejected))
+	if receipt.Started && !trustedBusinessReject && !validClientRejection {
 		var op *colab.RuntimeOperationError
-		if !errors.As(err, &op) {
+		if unstructured || !errors.As(err, &op) {
 			req.WebRound.Incomplete(req.AccountID)
-			return colab.ErrRuntimeCleanupUnconfirmed
+			return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
 		}
 	}
 	c.claim.Resolved = true

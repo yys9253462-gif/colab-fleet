@@ -99,7 +99,7 @@ models:
   - id: "model-chatterbox-mtl"
     name: "Chatterbox Multilingual v3（363万下 23 语种高表现力语音）"
     category: "audio"
-    description: "ResembleAI MIT 开源 23 语种高表现力语音合成（0.5B，自动按中英文切换语种），可在「我的音色」上传约 10 秒录音直接克隆。注意：官方已于 2026-08 停止维护，新部署建议优先选 VoxCPM2。已跳过 7.0 GB 冗余旧权重仅拉取 5.96 GB，T4 16GB 稳跑。"
+    description: "ResembleAI MIT 开源 23 语种高表现力语音合成（0.5B，自动按中英文切换语种），可在「我的音色」上传约 10 秒录音直接克隆。注意：官方已于 2026-08 停止维护，新部署建议优先选 VoxCPM2。已跳过约 8.0 GB 英文版与冗余副本仅拉取约 5.0 GB 完整多语言权重（含 ve.pt / s3gen.pt / t3_mtl23ls_v2 / v3），T4 16GB 稳跑。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 6.5
     estimated_disk_gb: 8.5
@@ -115,8 +115,8 @@ models:
       model_id: "ResembleAI/chatterbox"
       port: 8090
       health_path: "/health"
-      packages: ["huggingface_hub", "chatterbox-tts", "soundfile", "fastapi", "uvicorn"]
-      ignore_patterns: ["s3gen.pt", "s3gen_v3.pt", "t3_cfg.pt", "ve.pt", "t3_23lang.safetensors", "t3_mtl23ls_v2.safetensors"]
+      packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
+      ignore_patterns: ["s3gen.safetensors", "s3gen_v3.pt", "s3gen_v3.safetensors", "t3_cfg.pt", "t3_cfg.safetensors", "ve.safetensors", "t3_23lang.safetensors"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ResembleAI/chatterbox"}
@@ -242,7 +242,7 @@ models:
       model_id: "Qwen/Qwen3-ASR-1.7B-hf"
       port: 8090
       health_path: "/health"
-      packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
+      packages: ["huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
       start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，原生 qwen3_asr 分支）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "Qwen/Qwen3-ASR-1.7B-hf"}
@@ -268,7 +268,7 @@ models:
       model_id: "Qwen/Qwen3-ASR-0.6B-hf"
       port: 8090
       health_path: "/health"
-      packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
+      packages: ["huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
       start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，原生 qwen3_asr 分支）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "Qwen/Qwen3-ASR-0.6B-hf"}
@@ -356,23 +356,23 @@ models:
     default_gpu: "L4-24GB"
     estimated_vram_gb: 14
     estimated_disk_gb: 12
-    model_repo: "ACE-Step/Ace-Step1.5"
+    model_repo: "ACE-Music/Ace-Step1.5"
     license_name: "MIT"
     params_b: 3.5
     default_quant: "bf16"
     release_label: "2026 商用作曲旗舰"
-    source_url: "https://huggingface.co/ACE-Step/Ace-Step1.5"
+    source_url: "https://huggingface.co/ACE-Music/Ace-Step1.5"
     supports_tuning: true
     workflow:
       engine: "tts-server"
       pipeline_kind: "acestep15"
-      model_id: "ACE-Step/Ace-Step1.5"
+      model_id: "ACE-Music/Ace-Step1.5"
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态音频引擎（acestep15 隔离环境）统一拉起 127.0.0.1:{port}'"
     extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ACE-Step/Ace-Step1.5"}
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ACE-Music/Ace-Step1.5"}
       - {key: "port", label: "音乐服务端口", type: "number", default: 8090}
   - id: "model-yue2-3b"
     name: "YuE2-3B（可编辑乐谱规划 + 48kHz 立体声完整歌曲）"

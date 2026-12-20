@@ -25,7 +25,8 @@ func runTrainingNodeFixture(t *testing.T, fixture string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	t.Setenv("PYTHONIOENCODING", "utf-8")
-	cmd := exec.CommandContext(ctx, python, "-B", filepath.Join("testdata", fixture), "-v")
+	t.Setenv("PYTHONUTF8", "1")
+	cmd := exec.CommandContext(ctx, python, "-B", "-X", "utf8", filepath.Join("testdata", fixture), "-v")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%s 未通过：%v\n%s", fixture, err, out)
 	}
@@ -85,7 +86,7 @@ print((job / "exit_code").read_text().strip(), *Path("stages").read_text().split
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, python, "-c", run, strconv.Itoa(tc.code), bash)
+			cmd := exec.CommandContext(ctx, python, "-X", "utf8", "-c", run, strconv.Itoa(tc.code), bash)
 			cmd.Dir = t.TempDir()
 			cmd.Stdin = strings.NewReader(VoiceTrainScript())
 			out, err := cmd.CombinedOutput()

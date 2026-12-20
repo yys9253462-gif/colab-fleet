@@ -32,14 +32,26 @@ const ACTION_LABEL_MAP: Record<string, string> = {
   "auth.revoke_other_sessions": "踢出其余登录设备",
   "auth.clear_lockouts": "清除登录防爆破锁定",
   "settings.update": "更新系统常规设置",
+  "settings.updated": "更新系统常规设置",
   "gateway.config_update": "修改统一网关路由策略",
   "gateway.key_create": "签发网关访问密钥",
   "gateway.key_delete": "吊销网关访问密钥",
   "backup.export": "导出脱敏配置备份",
   "backup.restore": "恢复脱敏配置快照",
+  "system.backup_exported": "导出脱敏配置备份",
+  "system.backup_restored": "恢复脱敏配置快照",
+  "system.update_started": "启动系统自更新",
+  "system.update_completed": "完成系统自更新",
+  "system.preflight": "执行系统健康体检",
   "ledger.prune": "清理历史算力流水",
+  "ledger.records_pruned": "清理历史算力流水",
   "accounts.create": "新增算力账号",
   "accounts.delete": "删除算力账号",
+  "account.created": "新增算力账号",
+  "account.updated": "更新算力账号",
+  "account.deleted": "删除算力账号",
+  "account.reauthorized": "重新授权算力账号",
+  "account.sync": "同步账号余额与状态",
   "pool.stop_node": "停机结算显卡节点",
   "racer.start": "发起并发抢卡任务"
 };
@@ -146,11 +158,15 @@ function resolveActionLabel(action: string): string {
   if (key.startsWith("settings.")) return "系统设置变更";
   if (key.startsWith("gateway.")) return "网关密钥与路由";
   if (key.startsWith("backup.")) return "配置备份与迁移";
+  if (key.startsWith("system.")) return "系统运维与迁移";
   if (key.startsWith("ledger.")) return "账本运维操作";
-  if (key.startsWith("accounts.")) return "账号保险库操作";
+  if (key.startsWith("accounts.") || key.startsWith("account.")) return "账号保险库操作";
   if (key.startsWith("pool.")) return "显卡池节点操作";
   if (key.startsWith("racer.")) return "多区域抢卡操作";
-  if (key.startsWith("proxies.")) return "代理节点池操作";
+  if (key.startsWith("proxies.") || key.startsWith("proxy.")) return "代理节点池操作";
+  if (key.startsWith("recipes.") || key.startsWith("recipe.")) return "模型配方与部署";
+  if (key.startsWith("training.")) return "音色训练操作";
+  if (key.startsWith("workbench.")) return "远端工作台操作";
   return action || "系统动作";
 }
 
@@ -159,11 +175,13 @@ function resolveAuditStatusMeta(raw: string): {
   label: string;
 } {
   const s = (raw || "").trim().toLowerCase();
-  if (s === "ok" || s === "success") return { tone: "success", label: "成功" };
+  if (s === "ok" || s === "success" || s === "succeeded") return { tone: "success", label: "成功" };
   if (s === "failed" || s === "error" || s === "denied") {
     return { tone: "danger", label: "失败" };
   }
   if (s === "warning") return { tone: "warning", label: "告警" };
+  if (s === "skipped") return { tone: "neutral", label: "已跳过" };
+  if (s === "cancelled" || s === "canceled") return { tone: "neutral", label: "已取消" };
   return { tone: "neutral", label: raw || "记录" };
 }
 
@@ -202,7 +220,10 @@ function buildCopyAudit(row: AuditLogOut): string {
         >
           <option value="">全部状态</option>
           <option value="ok">正常通过</option>
-          <option value="success">执行成功</option>
+          <option value="succeeded">任务成功</option>
+          <option value="warning">告警提醒</option>
+          <option value="skipped">已跳过</option>
+          <option value="cancelled">已取消</option>
           <option value="failed">执行失败</option>
           <option value="error">异常报错</option>
         </select>

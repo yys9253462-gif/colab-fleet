@@ -197,8 +197,76 @@ func LoadSettings() Settings {
 
 // ListenAddr 返回完整监听地址。
 func (s Settings) ListenAddr() string {
-	host := strings.TrimPrefix(strings.TrimSuffix(s.Host, "]"), "[")
+	host, err := NormalizeBindHost(s.Host)
+	if err != nil {
+		host = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(s.Host), "]"), "[")
+	}
 	return net.JoinHostPort(host, strconv.Itoa(s.Port))
+}
+
+// NormalizeBindHost 校验并规范化监听主机地址（剥离合法成对 IPv6 方括号，拦截空串、带端口、残缺括号及非法主机名）。
+func NormalizeBindHost(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("COLAB_NEXUS_HOST 不能为空，必须为有效的监听 IP 地址或主机名")
+	}
+	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
+		if !(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+			return "", errors.New("COLAB_NEXUS_HOST 包含不配对的方括号，请填写有效的监听 IP 地址或主机名")
+		}
+		inner := trimmed[1 : len(trimmed)-1]
+		addr, err := netip.ParseAddr(inner)
+		if err != nil || !addr.Is6() {
+			return "", errors.New("COLAB_NEXUS_HOST 方括号内必须为有效的 IPv6 地址")
+		}
+		return inner, nil
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return trimmed, nil
+	}
+	if isValidBindHostname(trimmed) {
+		return trimmed, nil
+	}
+	return "", errors.New("COLAB_NEXUS_HOST 必须为有效的监听 IP 地址或主机名（不可携带端口、协议头、路径或空白）")
+}
+
+func isValidBindHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" {
+		return false
+	}
+	labels := strings.Split(trimmed, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// IsLoopbackHost 判断当前配置的监听地址是否为本机回环 IP（兼容 127.0.0.1、::1 与 [::1]，与 ListenAddr 口径一致）。
+func (s Settings) IsLoopbackHost() bool {
+	host, err := NormalizeBindHost(s.Host)
+	if err != nil {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
 }
 
 // IsTrustedProxyAddr 判断指定 IP 地址是否命中可信反向代理清单（支持单个 IP 与 CIDR 网段）；
@@ -315,6 +383,9 @@ func (s Settings) ValidateRuntime() error {
 	}
 	if s.Port < 1 || s.Port > 65535 {
 		return errors.New("COLAB_NEXUS_PORT 必须为 1 至 65535 之间的整数")
+	}
+	if _, err := NormalizeBindHost(s.Host); err != nil {
+		return err
 	}
 	return nil
 }

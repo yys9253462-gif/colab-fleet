@@ -85,6 +85,7 @@ function unresolvedWarnings(task: RacerTaskOut) {
   if (pending.length > 0) return pending;
   const reviewAlerts = logs.filter((entry, index) => {
     if (entry.type !== "review_alert") return false;
+    if (clearedAll.some(({ entry: c, index: cIdx }) => isLater(c, cIdx, entry, index))) return false;
     if (!entry.account_id) return true;
     return !resumed.some(({ entry: r, index: rIdx }) => r.account_id === entry.account_id && isLater(r, rIdx, entry, index));
   });

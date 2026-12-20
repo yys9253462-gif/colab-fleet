@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -228,34 +229,12 @@ func isPublicAsyncRateLimitAPIError(apiErr *APIError) bool {
 
 // isPublicAsyncRateLimitOpError 判断后台操作错误封套是否明确表示谷歌每分钟创建请求限流，
 // 绝不将无库存（NO_RUNTIMES / 普通无卡）、区域 GPU 静态配额或活跃实例上限误判为瞬时频率限流。
+// 与 RuntimeOperationError.isRateLimit 共享统一 RPC 8 限流词表，杜绝两端分裂。
 func isPublicAsyncRateLimitOpError(opErr *RuntimeOperationError) bool {
 	if opErr == nil || opErr.HasReason("NO_RUNTIMES") || errors.Is(opErr, ErrTooManyAssignments) {
 		return false
 	}
-	if opErr.HasReason("RATE_LIMIT_EXCEEDED") || opErr.HasReason("USER_RATE_LIMIT_EXCEEDED") {
-		return true
-	}
-	if opErr.Code != 8 {
-		return false
-	}
-	lower := strings.ToLower(opErr.Message)
-	for _, needle := range []string{
-		"create_runtime_requests",
-		"rate_limit_exceeded",
-		"user_rate_limit_exceeded",
-		"rate limit",
-		"requests per minute",
-		"per minute per user",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	if strings.Contains(lower, "quota exceeded for quota metric") &&
-		(strings.Contains(lower, "per minute") || strings.Contains(lower, "rate") || strings.Contains(lower, "requests")) {
-		return true
-	}
-	return false
+	return opErr.isRateLimit()
 }
 
 func fallbackSyncOnAsyncRateLimit(receipt *AllocationReceipt, lease *cliAsyncSlotLease, anchor time.Time) (bool, error) {
@@ -358,9 +337,11 @@ func isPublicQuotaProjectFallbackErr(apiErr *APIError) bool {
 	if apiErr.StatusCode != http.StatusForbidden && apiErr.StatusCode != http.StatusNotFound {
 		return false
 	}
-	if errors.Is(apiErr, ErrGeoRestricted) || errors.Is(apiErr, ErrBillingRestricted) {
+	if errors.Is(apiErr, ErrGeoRestricted) {
 		return false
 	}
+	// 先校验谷歌结构化原因码（含 BILLING_DISABLED），绝不让外层 classifyTunnelHTTPError 对 403 结算短语的
+	// ErrBillingRestricted 分类短路配额项目级降级，使健康官方 CLI 账号能无缝回退旧同步通道。
 	for _, reason := range apiErr.publicErrorReasons {
 		switch reason {
 		case "SERVICE_DISABLED",
@@ -382,15 +363,30 @@ func isPublicQuotaProjectFallbackErr(apiErr *APIError) bool {
 			return false
 		}
 	}
-	lowerMsg := strings.ToLower(apiErr.Message)
+	lowerMsg := strings.ToLower(apiErr.rawMessage)
+	if lowerMsg == "" {
+		lowerMsg = strings.ToLower(apiErr.Message)
+	}
+	// 账号级封禁或滥用绝不触发配额项目降级。
+	if strings.Contains(lowerMsg, "account suspended") ||
+		strings.Contains(lowerMsg, "abuse detected") ||
+		strings.Contains(lowerMsg, "account has been suspended") ||
+		strings.Contains(lowerMsg, "account has been disabled") {
+		return false
+	}
 	if apiErr.StatusCode == http.StatusForbidden &&
 		(strings.Contains(lowerMsg, "enable billing on project") ||
 			strings.Contains(lowerMsg, "billing to be enabled") ||
 			strings.Contains(lowerMsg, "billing_disabled") ||
+			strings.Contains(lowerMsg, "cloud billing disabled") ||
+			strings.Contains(lowerMsg, "billing disabled for project") ||
 			strings.Contains(lowerMsg, "consumer_invalid") ||
 			strings.Contains(lowerMsg, "service_disabled") ||
 			strings.Contains(lowerMsg, "has not been used in project")) {
 		return true
+	}
+	if errors.Is(apiErr, ErrBillingRestricted) {
+		return false
 	}
 	if apiErr.StatusCode == http.StatusNotFound &&
 		(strings.Contains(lowerMsg, "project does not exist") ||
@@ -523,6 +519,29 @@ func WithPublicRuntimeSidecarLock(home string, fn func() error) error {
 	if !acquired {
 		return errors.New("获取旁路映射文件锁超时")
 	}
+	return fn()
+}
+
+// WithCLISessionsLock 在进程内按账号目录互斥锁 + 跨进程 sessions.json.lock 文件锁下执行 fn，
+// 供上层账号原地刷新与定向重授权安全读取或迁移 sessions.json（严禁与 WithPublicRuntimeSidecarLock 嵌套）。
+func WithCLISessionsLock(home string, fn func() error) error {
+	clean := strings.TrimSpace(home)
+	if clean == "" {
+		return errors.New("账号目录为空，无法获取会话文件锁")
+	}
+	clean = filepath.Clean(clean)
+	if fn == nil {
+		return nil
+	}
+	mu := cliSessionsMutex(clean)
+	mu.Lock()
+	defer mu.Unlock()
+
+	unlock, err := acquireCLISessionsFileLock(clean)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return fn()
 }
 
@@ -694,6 +713,61 @@ func (p *CLIProfile) appendCLIHistoryLocked(name string, ev cliHistoryEventRecor
 // - sentPost=false 表示确凿未在云端创建任何实例（如 0 字节拨号失败、GET 失败或已明确业务拒绝），上层可零核对秒切备胎；
 // - sentPost=true 表示已提交分配字节且结果未明（同步断流/超时或异步清理未确认），进入既有核对闭环防双计费；
 // - 胜出后原子落盘 sessions.json 与 history/<name>.jsonl，与官方 colab ssh/stop 100% 兼容。
+const publicRuntimeSidecarMaxBytes = 64 * 1024
+
+// readPublicRuntimeSidecarFile 在单次已打开并校验的常规文件句柄上执行有界读取，
+// 消除校验句柄后按路径二次读盘的切换窗口，并统一上限为 64KiB。
+func readPublicRuntimeSidecarFile(sidecar string) ([]byte, bool) {
+	linfo, err := os.Lstat(sidecar)
+	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() > publicRuntimeSidecarMaxBytes {
+		return nil, false
+	}
+	f, err := os.Open(sidecar)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > publicRuntimeSidecarMaxBytes {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, publicRuntimeSidecarMaxBytes+1))
+	if err != nil || int64(len(raw)) > publicRuntimeSidecarMaxBytes || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+// lookupSidecarEndpointsForPublicRuntime 在旁路映射文件锁保护下只读反查指向指定公开运行时编号的真实隧道端点列表，
+// 释锁后再交由调用方清理本地 sessions.json，严格维持单锁不嵌套顺序。
+func lookupSidecarEndpointsForPublicRuntime(home, runtimeID string) []string {
+	cleanID := strings.TrimSpace(runtimeID)
+	if strings.TrimSpace(home) == "" || cleanID == "" {
+		return nil
+	}
+	var matched []string
+	_ = WithPublicRuntimeSidecarLock(home, func() error {
+		sidecar := filepath.Join(home, ".nexus-public-runtimes.json")
+		raw, ok := readPublicRuntimeSidecarFile(sidecar)
+		if !ok {
+			return nil
+		}
+		var doc map[string]string
+		if json.Unmarshal(raw, &doc) != nil || len(doc) == 0 {
+			return nil
+		}
+		for ep, rtID := range doc {
+			if strings.EqualFold(strings.TrimSpace(rtID), cleanID) {
+				if cleanEP := strings.TrimSpace(ep); cleanEP != "" {
+					matched = append(matched, cleanEP)
+				}
+			}
+		}
+		return nil
+	})
+	return matched
+}
+
 // pruneExpiredPublicRuntimeSidecar 在旁路映射文件锁保护下同步移除旁路映射中对应死端点键。
 // 严格校验普通文件与大小上限、0600 原子写入（含 fsync）；未命中任何键时零磁盘副作用。
 func pruneExpiredPublicRuntimeSidecar(home string, endpoints map[string]bool) {
@@ -702,22 +776,8 @@ func pruneExpiredPublicRuntimeSidecar(home string, endpoints map[string]bool) {
 	}
 	_ = WithPublicRuntimeSidecarLock(home, func() error {
 		sidecar := filepath.Join(home, ".nexus-public-runtimes.json")
-		linfo, err := os.Lstat(sidecar)
-		if err != nil || !linfo.Mode().IsRegular() || linfo.Size() > (1<<20) {
-			return nil
-		}
-		f, err := os.Open(sidecar)
-		if err != nil {
-			return nil
-		}
-		st, stErr := f.Stat()
-		if stErr != nil || !st.Mode().IsRegular() || st.Size() > (1<<20) {
-			_ = f.Close()
-			return nil
-		}
-		raw, err := os.ReadFile(sidecar)
-		_ = f.Close()
-		if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		raw, ok := readPublicRuntimeSidecarFile(sidecar)
+		if !ok {
 			return nil
 		}
 		var doc map[string]string
@@ -821,10 +881,13 @@ func (p *CLIProfile) pruneNativeExpiredLocalAliases(expired map[string]string) m
 	return prunedNames
 }
 
-// endpointKnownFunc 动态判断候选端点是否属于先验已有或已被本批兄弟路认领的端点。
+// endpointKnownFunc 动态判断候选端点是否属于先验已有或已被本批兄弟路认领/预占的端点。
 type endpointKnownFunc func(endpoint string) bool
 
-// sessionBeforePersistFunc 在将新胜出端点持久化写入 sessions.json 之前执行冲突校验。
+// allowUniqueNewFunc 动态判断是否允许启用同型号「唯一新增」弱启发式（存在在途并发兄弟路时必须返回 false）。
+type allowUniqueNewFunc func() bool
+
+// sessionBeforePersistFunc 在将新胜出端点持久化写入 sessions.json 之前执行原子冲突校验与占位。
 type sessionBeforePersistFunc func(endpoint string) error
 
 func normalizeRuntimeProxyURL(raw string) string {
@@ -849,7 +912,20 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 	token string,
 	runtimeID string,
 	item ListedAssignment,
-	allowUniqueNew bool,
+	allowUniqueNew allowUniqueNewFunc,
+	isKnown endpointKnownFunc,
+) (string, RuntimeProxyInfo) {
+	return p.resolveTunnelEndpointForPublicRuntimeWithCtx(ctx, false, dialFn, token, runtimeID, item, allowUniqueNew, isKnown)
+}
+
+func (p *CLIProfile) resolveTunnelEndpointForPublicRuntimeWithCtx(
+	ctx context.Context,
+	respectCallerCtx bool,
+	dialFn DialContextFunc,
+	token string,
+	runtimeID string,
+	item ListedAssignment,
+	allowUniqueNew allowUniqueNewFunc,
 	isKnown endpointKnownFunc,
 ) (string, RuntimeProxyInfo) {
 	if p == nil || item.Endpoint != runtimeID || strings.TrimSpace(runtimeID) == "" {
@@ -858,7 +934,10 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 	wantURL := normalizeRuntimeProxyURL(item.RuntimeProxyInfo.URL)
 	wantTok := strings.TrimSpace(item.RuntimeProxyInfo.Token)
 	activeDial := dialFn
-	lifeCtx := cliLifetime(ctx)
+	lifeCtx := ctx
+	if !respectCallerCtx {
+		lifeCtx = cliLifetime(ctx)
+	}
 	waits := cliAsyncEndpointResolveWaits
 	if len(waits) == 0 {
 		waits = []time.Duration{0}
@@ -895,6 +974,7 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 		if lifeCtx.Err() != nil {
 			return item.Endpoint, item.RuntimeProxyInfo
 		}
+		canUniqueBefore := allowUniqueNew != nil && allowUniqueNew()
 		rows, nextTok, err := queryOnce(activeDial, token)
 		if nextTok != "" {
 			token = nextTok
@@ -909,6 +989,7 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 		if err != nil || len(rows) == 0 {
 			continue
 		}
+		canUnique := canUniqueBefore && allowUniqueNew != nil && allowUniqueNew()
 		var (
 			exactMatch *ListedAssignment
 			uniqueNew  []ListedAssignment
@@ -919,28 +1000,30 @@ func (p *CLIProfile) resolveTunnelEndpointForPublicRuntime(
 			if ep == "" || ep == runtimeID || !cliEndpointValue.MatchString(ep) {
 				continue
 			}
-			if isKnown != nil && isKnown(ep) {
-				continue
-			}
 			if item.Accelerator != "" && a.Accelerator != "" && !strings.EqualFold(a.Accelerator, item.Accelerator) {
 				continue
 			}
 			candURL := normalizeRuntimeProxyURL(a.RuntimeProxyInfo.URL)
 			candTok := strings.TrimSpace(a.RuntimeProxyInfo.Token)
+			// 代理地址或令牌精确命中时，直接证明该隧道端点即 runtimeID 对应的真实实例（即便它刚被游离扫描提前入池），
+			// 不得被 isKnown 跳过而退化为 nexus- 化名导致绕过入池保护或误删在池真卡。
 			if (wantURL != "" && candURL != "" && candURL == wantURL) || (wantTok != "" && candTok != "" && candTok == wantTok) {
 				cp := a
 				cp.Endpoint = ep
 				exactMatch = &cp
 				break
 			}
-			if allowUniqueNew && isKnown != nil {
+			if isKnown != nil && isKnown(ep) {
+				continue
+			}
+			if canUnique && isKnown != nil {
 				cp := a
 				cp.Endpoint = ep
 				uniqueNew = append(uniqueNew, cp)
 			}
 		}
 		chosen := exactMatch
-		if chosen == nil && allowUniqueNew && isKnown != nil && len(uniqueNew) == 1 {
+		if chosen == nil && canUnique && isKnown != nil && len(uniqueNew) == 1 {
 			chosen = &uniqueNew[0]
 		}
 		if chosen != nil {
@@ -968,7 +1051,7 @@ func (p *CLIProfile) nativeAssignSession(
 	dialFn DialContextFunc,
 	receipt *AllocationReceipt,
 ) (*CLIListedSession, bool, error) {
-	return p.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, dialFn, receipt, nil, nil)
+	return p.nativeAssignSessionWithBatch(ctx, name, accelerator, highMem, dialFn, receipt, nil, nil, nil)
 }
 
 func (p *CLIProfile) nativeAssignSessionWithBatch(
@@ -978,6 +1061,7 @@ func (p *CLIProfile) nativeAssignSessionWithBatch(
 	highMem bool,
 	dialFn DialContextFunc,
 	receipt *AllocationReceipt,
+	allowUniqueNew allowUniqueNewFunc,
 	isKnown endpointKnownFunc,
 	beforePersist sessionBeforePersistFunc,
 ) (*CLIListedSession, bool, error) {
@@ -994,7 +1078,7 @@ func (p *CLIProfile) nativeAssignSessionWithBatch(
 	if quotaProject := p.QuotaProject(); quotaProject != "" && !CLIAsyncAllocDisabled() {
 		if lease, ok := defaultCLIAsyncQuotaLimiter.tryAcquireAsyncSlot(p.home, cliAsyncQuotaNow()); ok {
 			sess, sentPost, fallback, nextTok, asyncErr := p.nativeAssignSessionAsync(
-				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease, isKnown, beforePersist,
+				ctx, name, accelerator, highMem, dialFn, receipt, quotaProject, token, reqTimeout, lease, allowUniqueNew, isKnown, beforePersist,
 			)
 			if nextTok != "" {
 				token = nextTok
@@ -1130,6 +1214,7 @@ func (p *CLIProfile) nativeAssignSessionSync(
 		HeaderColabXSRFToken: xsrfToken,
 	}
 	postRaw, err := client.doTunnelRequestWithReceipt(tracedCtx, http.MethodPost, "/tun/m/assign", query, headers, token, receipt)
+	postCtxErr := postCtx.Err()
 	sentPost := postWireSent.Load()
 	if err != nil {
 		if !sentPost {
@@ -1137,19 +1222,20 @@ func (p *CLIProfile) nativeAssignSessionSync(
 			if receipt != nil {
 				receipt.Started = false
 			}
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && dialFn != nil {
+			if errors.Is(err, context.DeadlineExceeded) && !errors.Is(postCtxErr, context.Canceled) && dialFn != nil {
 				return nil, false, fmt.Errorf("%w：建立代理连接超时", ErrCLIProxyFailed)
 			}
-			return nil, false, classifyNativeTransportErr(ctx, dialFn, err)
+			return nil, false, classifyNativeTransportErrWithCtxErr(postCtxErr, dialFn, err)
 		}
-		// POST 字节已发往上游：严格区分远端单次请求超时（-> ErrCLIAllocationTimeout）、业务明确拒绝（503/429/412/400/401）与代理中途断流。
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		// POST 字节已发往上游：按 postCtxErr（而非已被首胜取消的外层 ctx）分类真实错误，
+		// 确保 502/504、单次请求超时、503/429/412/401 与代理中途断流均不会被洗白为 context.Canceled。
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(postCtxErr, context.Canceled) {
 			if receipt != nil {
 				receipt.TimedOut = true
 			}
 			return nil, true, ErrCLIAllocationTimeout
 		}
-		return nil, true, classifyNativeTransportErr(ctx, dialFn, err)
+		return nil, true, classifyNativeTransportErrWithCtxErr(postCtxErr, dialFn, err)
 	}
 
 	var step2 struct {
@@ -1183,6 +1269,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	token string,
 	reqTimeout time.Duration,
 	lease *cliAsyncSlotLease,
+	allowUniqueNew allowUniqueNewFunc,
 	isKnown endpointKnownFunc,
 	beforePersist sessionBeforePersistFunc,
 ) (session *CLIListedSession, sentPost bool, fallback bool, outToken string, err error) {
@@ -1238,7 +1325,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	}
 
 	runtimeID := "nexus-" + uuid.NewString()
-	sendCreate := func(tok string) (publicOperation, bool, time.Time, error) {
+	sendCreate := func(tok string) (publicOperation, bool, time.Time, error, error) {
 		var op publicOperation
 		var wireSent atomic.Bool
 		var wireAtMu sync.Mutex
@@ -1269,6 +1356,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			&op,
 			receipt,
 		)
+		postCtxErr := postCtx.Err()
 		sent := wireSent.Load()
 		wireAtMu.Lock()
 		sentAt := wireAt
@@ -1276,7 +1364,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		if sent && sentAt.IsZero() {
 			sentAt = attemptStart
 		}
-		return op, sent, sentAt, postErr
+		return op, sent, sentAt, postCtxErr, postErr
 	}
 
 	if err := receipt.record(runtimeID, ""); err != nil {
@@ -1286,7 +1374,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		return nil, false, false, token, err
 	}
 
-	op, postWireSent, postSentAt, postErr := sendCreate(token)
+	op, postWireSent, postSentAt, postCtxErr, postErr := sendCreate(token)
 	if postErr != nil && isNativeHTTP401(postErr) {
 		// 401 重试前必须先复位回执状态，防止首次 401 的 HTTPStatus/HTTPComplete 污染二次重试或降级路径。
 		if receipt != nil {
@@ -1306,7 +1394,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		if err := ctx.Err(); err != nil {
 			return nil, false, false, token, err
 		}
-		op, postWireSent, postSentAt, postErr = sendCreate(token)
+		op, postWireSent, postSentAt, postCtxErr, postErr = sendCreate(token)
 	}
 
 	if postErr != nil {
@@ -1315,10 +1403,10 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			if receipt != nil {
 				receipt.Started = false
 			}
-			if errors.Is(postErr, context.DeadlineExceeded) && ctx.Err() == nil && dialFn != nil {
+			if errors.Is(postErr, context.DeadlineExceeded) && !errors.Is(postCtxErr, context.Canceled) && dialFn != nil {
 				return nil, false, false, token, fmt.Errorf("%w：异步接口建立代理连接超时", ErrCLIProxyFailed)
 			}
-			return nil, false, false, token, classifyNativeTransportErr(ctx, dialFn, postErr)
+			return nil, false, false, token, classifyNativeTransportErrWithCtxErr(postCtxErr, dialFn, postErr)
 		}
 
 		var apiErr *APIError
@@ -1355,9 +1443,9 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			}
 		}
 
-		// 情况 C（POST 已发出字节但回执不明：超时/中途断流/非结构化响应）：按发出时刻推进 62 秒冷却并清理防双计费。
+		// 情况 C（POST 已发出字节但回执不明：超时/中途断流/非结构化响应）：按 postCtxErr 保留真实故障根因并清理防双计费。
 		lease.markConsumed(postSentAt)
-		abandonCause := classifyNativeTransportErr(ctx, dialFn, postErr)
+		abandonCause := classifyNativeTransportErrWithCtxErr(postCtxErr, dialFn, postErr)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, abandonCause)
 		if cleaned {
 			return nil, false, false, token, wrapCleanedAsyncError(ctx, abandonCause)
@@ -1429,15 +1517,17 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	if pollErr != nil {
 		var cause error
 		switch {
-		case ctx.Err() != nil:
-			cause = ctx.Err()
-		case pollTimedOut:
+		case pollTimedOut && errors.Is(pollErr, context.DeadlineExceeded):
 			if receipt != nil {
 				receipt.TimedOut = true
 			}
 			cause = ErrCLITimeoutNoAllocation
 		default:
-			cause = classifyNativeTransportErr(ctx, dialFn, pollErr)
+			var pollCtxErr error
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				pollCtxErr = context.DeadlineExceeded
+			}
+			cause = classifyNativeTransportErrWithCtxErr(pollCtxErr, dialFn, pollErr)
 		}
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, cause)
 		if cleaned {
@@ -1506,7 +1596,11 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		}
 	}
 	if getErr != nil {
-		cause := classifyNativeTransportErr(ctx, dialFn, getErr)
+		var getCtxErr error
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			getCtxErr = context.DeadlineExceeded
+		}
+		cause := classifyNativeTransportErrWithCtxErr(getCtxErr, dialFn, getErr)
 		cleaned, cleanupErr := p.abandonNativePublicCreate(ctx, pubClient, dialFn, token, runtimeID, op, cause)
 		if cleaned {
 			return nil, false, false, token, wrapCleanedAsyncError(ctx, cause)
@@ -1534,7 +1628,7 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	}
 
 	if ep == runtimeID {
-		ep, assignment.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, dialFn, token, runtimeID, assignment, isKnown != nil, isKnown)
+		ep, assignment.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, dialFn, token, runtimeID, assignment, allowUniqueNew, isKnown)
 		assignment.Endpoint = ep
 	}
 	if receipt != nil {
@@ -1571,13 +1665,19 @@ func wrapCleanedAsyncError(ctx context.Context, cause error) error {
 	if isVerifiedNoExtraError(cause) {
 		return cause
 	}
-	// 外层上下文已取消但失败根因为具体可行动错误（如代理故障、鉴权或超时）时保留根因，避免吞错。
-	if errors.Is(ctx.Err(), context.Canceled) &&
+	// 外层上下文已取消但失败根因为具体可行动错误（如代理故障、鉴权、限流、超额、超时或结构化接口错）时保留根因，避免吞错。
+	var apiErr *APIError
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) &&
+		!errors.As(cause, &apiErr) &&
 		!errors.Is(cause, ErrCLIProxyFailed) &&
 		!errors.Is(cause, ErrAuth) &&
+		!errors.Is(cause, ErrRateLimit) &&
+		!errors.Is(cause, ErrTooManyAssignments) &&
 		!errors.Is(cause, ErrBillingRestricted) &&
 		!errors.Is(cause, ErrGeoRestricted) &&
-		!errors.Is(cause, ErrCLITimeoutNoAllocation) {
+		!errors.Is(cause, ErrCLITimeoutNoAllocation) &&
+		!errors.Is(cause, ErrCLIAllocationTimeout) &&
+		!errors.Is(cause, context.DeadlineExceeded) {
 		return errCLIVerifiedCancel
 	}
 	return &cliVerifiedCleanupError{cause: cause}
@@ -1604,9 +1704,13 @@ func (p *CLIProfile) waitNativePublicOperation(
 	}
 	path := "/v1/" + op.Name
 	transientRetries := 0
+	var lastTransientErr error
 	for !op.Done {
-		if err := ctx.Err(); err != nil {
-			return op, token, err
+		if cErr := ctx.Err(); cErr != nil {
+			if lastTransientErr != nil {
+				return op, token, lastTransientErr
+			}
+			return op, token, cErr
 		}
 		var next publicOperation
 		stepCtx, stepCancel := context.WithTimeout(ctx, stepTimeout)
@@ -1624,13 +1728,15 @@ func (p *CLIProfile) waitNativePublicOperation(
 		}
 		if err != nil {
 			if isTransientPublicPollErr(err) && transientRetries < 2 && ctx.Err() == nil {
+				lastTransientErr = err
 				transientRetries++
 				retryWait := time.Duration(transientRetries) * 250 * time.Millisecond
 				t := time.NewTimer(retryWait)
 				select {
 				case <-ctx.Done():
 					t.Stop()
-					return op, token, ctx.Err()
+					// 退避期间若外层上下文取消，必须保留已观测到的真实上游瞬时错误，严禁被 ctx.Err() 洗白。
+					return op, token, err
 				case <-t.C:
 				}
 				continue
@@ -1638,6 +1744,7 @@ func (p *CLIProfile) waitNativePublicOperation(
 			return op, token, err
 		}
 		transientRetries = 0
+		lastTransientErr = nil
 		if next.Name != op.Name {
 			return op, token, errors.New("Colab 后台操作标识不匹配")
 		}

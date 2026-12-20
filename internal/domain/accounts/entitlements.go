@@ -117,9 +117,13 @@ func (c entitlementCache) subscriptionDueForProject(now time.Time, activeQuotaPr
 		if active != "" {
 			prevProj := strings.TrimSpace(c.SubscriptionQuotaProject)
 			if prevProj == "" {
-				// 兼容尚未落盘 subscription_quota_project 的旧缓存：若账号自身已就绪，视为上次已用该自身项目。
+				// 兼容尚未落盘 subscription_quota_project 的旧缓存：仅当账号自身项目在本次订阅尝试之前即已就绪时，才视作上次已用该自身项目。
 				if ownProj, _, ownSt := resolveAsyncQuotaEffective(c, ""); ownProj != "" && ownSt == AsyncQuotaStatusReady {
-					prevProj = ownProj
+					subAt, okSub := parseISOUTC(c.SubscriptionAttemptedAt)
+					asyncAt, okAsync := parseISOUTC(c.AsyncCheckedAt)
+					if !okSub || !okAsync || !asyncAt.After(subAt) {
+						prevProj = ownProj
+					}
 				}
 			}
 			if active != prevProj {
@@ -252,7 +256,11 @@ func mergeObservedEntitlements(previousRaw, currentRaw, nextRaw string, probedSu
 	next.AsyncBackoffUntil = curr.AsyncBackoffUntil
 	next.ManualQuotaProject = curr.ManualQuotaProject
 	next.PendingAutoQuotaProject = curr.PendingAutoQuotaProject
-	if !probedSubscription && clearedSubCooldown {
+	prevOwnProj, _, prevOwnSt := resolveAsyncQuotaEffective(prev, "")
+	currOwnProj, _, currOwnSt := resolveAsyncQuotaEffective(curr, "")
+	newlyReadyOwnProj := currOwnSt == AsyncQuotaStatusReady && currOwnProj != "" && (prevOwnSt != AsyncQuotaStatusReady || prevOwnProj != currOwnProj)
+	if (!probedSubscription && clearedSubCooldown) ||
+		(newlyReadyOwnProj && strings.TrimSpace(next.SubscriptionStatus) != "ok" && strings.TrimSpace(next.SubscriptionQuotaProject) != currOwnProj) {
 		next.SubscriptionAttemptedAt = ""
 		next.SubscriptionQuotaProject = ""
 	}

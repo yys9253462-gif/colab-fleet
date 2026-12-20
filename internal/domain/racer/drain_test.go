@@ -233,7 +233,7 @@ func TestRaceTerminalFailureReasons(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			env := newRacerTestEnv(t, nil, nil)
 			if kind != "读取申请任务状态失败" {
-				if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('r','测','running','live','')`); err != nil {
+				if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('r','测','running','live',?,'')`, env.svc.eventSource); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -292,7 +292,7 @@ func (c accountReadConn) QueryContext(ctx context.Context, query string, args []
 
 func TestRaceCancelledWhileLoadingAccounts(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
-	if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('r','测','running','live','')`); err != nil {
+	if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('r','测','running','live',?,'')`, env.svc.eventSource); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

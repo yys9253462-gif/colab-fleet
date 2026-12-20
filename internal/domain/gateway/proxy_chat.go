@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -207,8 +208,8 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	var lastNodeID string
 	attempted := 0
 	skippedByCircuit := 0
-	for i := 0; i < maxAttempts; i++ {
-		if i > 0 && time.Until(failoverDeadline) <= 0 {
+	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
+		if attempted > 0 && time.Until(failoverDeadline) <= 0 {
 			break
 		}
 		target := targets[i]
@@ -488,10 +489,11 @@ func (s *Service) forwardChatStreamWithHooks(
 	defer cancelStream()
 	defer resp.Body.Close()
 
+	errReadTimeout := streamPreHeaderErrorReadTimeout(headerTimeout, idleTimeout)
 	if resp.StatusCode >= 400 {
-		return false, readStreamUpstreamError("流式对话推理引擎", resp, cancelStream, idleTimeout)
+		return false, readStreamUpstreamError("流式对话推理引擎", resp, cancelStream, errReadTimeout)
 	}
-	if err := validateStreamType(resp); err != nil {
+	if err := validateStreamTypeWithTimeout(resp, cancelStream, errReadTimeout); err != nil {
 		return false, err
 	}
 
@@ -504,9 +506,28 @@ func (s *Service) forwardChatStreamWithHooks(
 	w.WriteHeader(http.StatusOK)
 	flushErr := flushStream(w)
 
-	// 进入逐帧空闲超时保护：只要上游持续吐出思考或正文帧，总对话时长不受限，绝不误杀长思考
+	// 进入逐帧空闲超时保护与 B05-F-07 僵尸流双防线：
+	// 1. 仅收到非空有效 data: 帧才重置空闲看门狗，纯空行与 : keepalive 注释行绝不续命；
+	// 2. 叠加单流总时长绝对硬顶（默认 >= 2h），避免慢速恶意上游无限挂住协程与节点在途槽位。
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
 	defer watchdog.Stop()
+	noDataLimit := s.effectiveStreamNoDataTimeout(idleTimeout)
+	maxStreamDur := s.effectiveStreamMaxDuration(idleTimeout)
+	var totalTimedOut atomic.Bool
+	var maxTimer *time.Timer
+	if maxStreamDur > 0 {
+		maxTimer = time.AfterFunc(maxStreamDur, func() {
+			totalTimedOut.Store(true)
+			cancelStream()
+		})
+		defer maxTimer.Stop()
+	}
+	lastDataAt := time.Now()
+	onLineProgress := func() {
+		if noDataLimit <= 0 || time.Since(lastDataAt) <= noDataLimit {
+			watchdog.Reset()
+		}
+	}
 
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	accRunes := 0
@@ -543,14 +564,21 @@ func (s *Service) forwardChatStreamWithHooks(
 		cancelStream()
 	}
 	for streamStatus == http.StatusOK {
-		line, readErr := readStreamLineWithProgress(reader, watchdog.Reset)
+		line, readErr := readStreamLineWithProgress(reader, onLineProgress)
 		if errors.Is(readErr, errStreamLineTooLong) {
 			streamStatus, streamErrMsg = http.StatusBadGateway, readErr.Error()
 			break
 		}
 		if len(line) > 0 {
-			watchdog.Reset()
 			trimmed := strings.TrimRight(line, "\r\n")
+			if isMeaningfulSSEDataLine(trimmed) {
+				lastDataAt = time.Now()
+				watchdog.Reset()
+			} else if noDataLimit > 0 && time.Since(lastDataAt) > noDataLimit {
+				streamStatus, streamErrMsg = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出连续超过 %s 未收到有效数据帧", noDataLimit)
+				cancelStream()
+				break
+			}
 			if skipNextBlank && trimmed == "" {
 				skipNextBlank = false
 				continue
@@ -568,11 +596,18 @@ func (s *Service) forwardChatStreamWithHooks(
 						streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回对话前结束了推理流"
 						break
 					}
+					frameSeq++
 					for _, extra := range toolNorm.flushBeforeDone() {
 						if err := writeExtraChunk(extra); err != nil {
 							writeErr = err
 							break
 						}
+					}
+					if normErr := toolNorm.streamError(); normErr != nil {
+						streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
+						streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
+						cancelStream()
+						break
 					}
 					if writeErr != nil {
 						streamStatus = 499
@@ -660,7 +695,9 @@ func (s *Service) forwardChatStreamWithHooks(
 			break
 		}
 		if readErr != nil {
-			if watchdog.TimedOut() {
+			if totalTimedOut.Load() {
+				streamStatus, streamErrMsg = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出超过单流最大时长上限（%s）", maxStreamDur)
+			} else if watchdog.TimedOut() {
 				streamStatus, streamErrMsg = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出单帧空闲超时（超过 %s 未收到新数据）", idleTimeout)
 			} else {
 				streamStatus, streamErrMsg = http.StatusBadGateway, "上游流式响应在结束标记之前中断"

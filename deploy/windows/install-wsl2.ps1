@@ -571,7 +571,10 @@ function Install-NexusGuest([int]$preferredPort) {
                 '^NEXUS_WSL_ERROR=(.+)$' {
                     $errRaw = $Matches[1].Trim()
                     if ($errRaw.Length -gt 320) { $errRaw = $errRaw.Substring(0, 320) + '…' }
-                    $failure = $errRaw
+                    # 若已捕获安装器透出的具体中文根因（安装器：...），不被后续泛化兜底提示覆写（S64-A34-05）。
+                    if (-not ($failure -and $failure.StartsWith('安装器：') -and -not $errRaw.StartsWith('安装器：'))) {
+                        $failure = $errRaw
+                    }
                 }
                 '^NEXUS_WSL_READY=([1-9][0-9]{0,4})$' { $complete = $port -gt 0 -and $port -eq [int]$Matches[1] }
             }

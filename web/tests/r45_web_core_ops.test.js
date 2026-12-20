@@ -529,7 +529,8 @@ test("1648-3/4/6/8/9: DashboardPage 演练与混合未公开口径、活跃部�
           "@/shared/stores/draftStore": { useDraftStore: () => ({}) },
           "@/shared/stores/uiStore": { useUiStore: () => ({ privacyMask: false, notify() {}, openHealthCheck() {}, openQuotaCalc() {} }) },
           "@/features/accounts/nodeRelease": { needsReleaseCheck: () => false },
-          "@/features/accounts/remoteNode": remoteNodeMod
+          "@/features/accounts/remoteNode": remoteNodeMod,
+          "@/features/recipes/nodeSource": { isExclusivelyLocked: (n) => Boolean(n?.lock_holder?.trim()) }
         }
       )
     );
@@ -1141,33 +1142,15 @@ test("1642-2: 软件升级 500/503 直接展示后端报错，断连复核校验
   }
 });
 
-test("1642-3: LedgerPage 汇总刷新不重置「未关联显卡」(null) 与余额校准账号筛选", () => {
-  const modeResolved = vue.ref(true);
-  const drillGpuType = vue.ref(null);
-  let onGpuRefresh;
-  section(
-    "LedgerPage.vue",
-    "watch(byGpuList,",
-    "const maxGpuSpend",
-    {
-      byGpuList: vue.ref([]),
-      modeResolved,
-      drillGpuType,
-      summaryQuery: { isSuccess: vue.ref(true), isFetching: vue.ref(false) },
-      watch: (_src, cb) => { onGpuRefresh = cb; }
-    },
-    ""
-  );
-  // 汇总返回不含未关联显卡时，null 筛选必须保留
-  onGpuRefresh([{ gpu_type: "A100-40GB" }]);
-  assert.equal(drillGpuType.value, null);
-  // 命名显卡在汇总中消失时，仍正常重置
-  drillGpuType.value = "T4-16GB";
-  onGpuRefresh([{ gpu_type: "A100-40GB" }]);
-  assert.equal(drillGpuType.value, "");
-  // 不存在强制抹除余额校准账号的 watch(filterableAccounts)
-  assert.doesNotMatch(readSrc("features/ledger/LedgerPage.vue"), /watch\(filterableAccounts/);
-  assert.match(readSrc("features/ledger/LedgerRecordsTable.vue"), /hasUnlistedSelectedAccount/);
+test("1642-3: LedgerPage 汇总刷新不重置「未关联显卡」(null)、零净耗命名显卡与余额校准账号筛选", () => {
+  // S65 P2-117(S64-A40-08)：后端 by_account 与 by_gpu 均排除余额校准或窗口净耗为 0 的档位，
+  // 汇总刷新不得通过 watch(filterableAccounts) 或 watch(byGpuList) 静默抹除已选/深链筛选，由明细表提供兜底选项
+  const ledgerPageSrc = readSrc("features/ledger/LedgerPage.vue");
+  const ledgerTableSrc = readSrc("features/ledger/LedgerRecordsTable.vue");
+  assert.doesNotMatch(ledgerPageSrc, /watch\(filterableAccounts/);
+  assert.doesNotMatch(ledgerPageSrc, /watch\(byGpuList/);
+  assert.match(ledgerTableSrc, /hasUnlistedSelectedAccount/);
+  assert.match(ledgerTableSrc, /hasUnlistedSelectedGpu/);
 });
 
 test("1642-4: BackupMigrationPanel 恢复含模式快照时清空草稿、同步 auth.runtimeMode 并全量失效缓存", async () => {

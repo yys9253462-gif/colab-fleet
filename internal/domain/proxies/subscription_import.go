@@ -174,13 +174,22 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 			"skipped_vless_encryption": parseRes.SkippedVLESSEncryption,
 		})
 
+	// 导入落库后异步预热本次订阅去重域名，避免首次概览列表因冷缓存漏标同出口自环代理。
+	prewarmHosts := make([]string, 0, len(parseRes.Nodes))
+	for _, n := range parseRes.Nodes {
+		if h := strings.TrimSpace(n.Server); h != "" {
+			prewarmHosts = append(prewarmHosts, h)
+		}
+	}
+	s.prewarmSelfLoopHosts(prewarmHosts)
+
 	asyncAutoTestStarted := false
 	if input.AutoTest && len(insertedNodeIDs) > 0 {
 		if len(insertedNodeIDs) <= autoTestSyncNodeLimit {
 			// 小批量新导入节点保持同步测活，兼顾即时结果回显与短耗时。
 			_, _ = s.TestNodes(ctx, TestNodesInput{NodeIDs: insertedNodeIDs, TimeoutSeconds: 6}, actor)
-		} else {
-			// 大批量节点转入受控异步后台协程测活，彻底避免导入 HTTP 请求超时返回 504。
+		} else if rootCtx := s.rootContext(); rootCtx.Err() == nil {
+			// 大批量节点转入受停机根上下文控制的异步后台协程测活，彻底避免导入 HTTP 请求超时返回 504 与停机后滞留写库。
 			asyncAutoTestStarted = true
 			nodeIDsCopy := append([]string(nil), insertedNodeIDs...)
 			limiter := s.bgAutoTestLimiter()
@@ -188,7 +197,7 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 			go func() {
 				defer s.bgAutoTestWG.Done()
 				defer func() { _ = recover() }()
-				bgCtx, cancel := context.WithTimeout(context.Background(), asyncAutoTestBudget)
+				bgCtx, cancel := context.WithTimeout(rootCtx, asyncAutoTestBudget)
 				defer cancel()
 				select {
 				case limiter <- struct{}{}:

@@ -47,7 +47,7 @@ func (s *Service) flushRunningLog(parent context.Context, id string) {
 	hasTimeoutMarker := slices.ContainsFunc(entries, func(e RacerLogEntry) bool {
 		return e.Type == "release_unconfirmed" && strings.Contains(e.Message, "服务停机排水超时")
 	})
-	query := `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND mode=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND ` + UnsettledTaskSQL
+	query := `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND mode=? AND owner_id=? AND ` + UnsettledTaskSQL
 	if !hasTimeoutMarker {
 		query += ` AND logs_json NOT LIKE '%服务停机排水超时%'`
 	}

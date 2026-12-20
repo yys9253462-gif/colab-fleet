@@ -22,6 +22,9 @@ const (
 	serverResolveFailTTL      = 30 * time.Second
 	serverResolveCacheMaxSize = 2048
 	asyncResolveConcurrency   = 4
+	asyncResolveQueueSize     = 256
+	asyncResolveTimeout       = 2 * time.Second
+	syncResolveTimeout        = 350 * time.Millisecond
 	staleProxyTestThreshold   = 24 * time.Hour
 )
 
@@ -32,32 +35,43 @@ type resolvedServerCacheEntry struct {
 }
 
 type selfLoopDetector struct {
-	mu             sync.RWMutex
-	fixedIPs       map[netip.Addr]struct{} // 测试或环境变量显式注入的本机公网地址集合
-	autoAllowed    bool                    // 仅在实机默认测活地址且未注入固定地址时允许异步探测公网出口
-	localIPsOnce   sync.Once
-	localIPs       []netip.Addr
-	probedIPs      []netip.Addr
-	probedAt       time.Time
-	probedSuccess  bool
-	probing        bool
-	probeFunc      func() []netip.Addr
-	resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
-	asyncHotPath   bool // 生产系统 DNS 走非阻塞后台刷新；单测注入 resolver 保持同步可观测
-	asyncSem       chan struct{}
-	inFlightMu     sync.Mutex
-	inFlight       map[string]chan struct{}
-	resolveCacheMu sync.RWMutex
-	resolveCache   map[string]resolvedServerCacheEntry
+	mu              sync.RWMutex
+	fixedIPs        map[netip.Addr]struct{} // 测试或环境变量显式注入的本机公网地址集合
+	autoAllowed     bool                    // 仅在实机默认测活地址且未注入固定地址时允许异步探测公网出口
+	localIPsOnce    sync.Once
+	localIPs        []netip.Addr
+	probedIPs       []netip.Addr
+	probedAt        time.Time
+	probedSuccess   bool
+	probing         bool
+	probeFunc       func() []netip.Addr
+	resolver        func(ctx context.Context, host string) ([]netip.Addr, error)
+	asyncHotPath    bool // 生产系统 DNS 走非阻塞后台刷新；单测注入 resolver 保持同步可观测
+	rootCtx         context.Context
+	asyncWorkerOnce sync.Once
+	asyncQueue      chan string
+	workerWG        sync.WaitGroup
+	inFlightMu      sync.Mutex
+	inFlight        map[string]chan struct{}
+	resolveCacheMu  sync.RWMutex
+	resolveCache    map[string]resolvedServerCacheEntry
 }
 
 func newSelfLoopDetector(cfg serviceConfig) *selfLoopDetector {
+	return newSelfLoopDetectorWithContext(cfg, context.Background())
+}
+
+func newSelfLoopDetectorWithContext(cfg serviceConfig, rootCtx context.Context) *selfLoopDetector {
+	if rootCtx == nil {
+		rootCtx = context.Background()
+	}
 	d := &selfLoopDetector{
 		autoAllowed:  len(cfg.hostPublicIPs) == 0 && cfg.testTargetURL == proxycore.ColabHealthTestURL && cfg.hostResolver == nil,
 		probeFunc:    probePublicEgressIP,
 		resolver:     cfg.hostResolver,
 		asyncHotPath: cfg.hostResolver == nil,
-		asyncSem:     make(chan struct{}, asyncResolveConcurrency),
+		rootCtx:      rootCtx,
+		asyncQueue:   make(chan string, asyncResolveQueueSize),
 		inFlight:     make(map[string]chan struct{}),
 		resolveCache: make(map[string]resolvedServerCacheEntry),
 	}
@@ -188,33 +202,92 @@ func (d *selfLoopDetector) resolveHostCached(rawHost string) []netip.Addr {
 	return d.resolveHostSyncSingleFlight(host)
 }
 
+func (d *selfLoopDetector) ensureAsyncWorkers() {
+	d.asyncWorkerOnce.Do(func() {
+		for i := 0; i < asyncResolveConcurrency; i++ {
+			d.workerWG.Add(1)
+			go func() {
+				defer d.workerWG.Done()
+				for {
+					select {
+					case <-d.rootCtx.Done():
+						return
+					case host := <-d.asyncQueue:
+						func() {
+							defer func() {
+								d.inFlightMu.Lock()
+								done := d.inFlight[host]
+								delete(d.inFlight, host)
+								d.inFlightMu.Unlock()
+								if done != nil {
+									close(done)
+								}
+							}()
+							d.lookupAndCacheWithTimeout(host, asyncResolveTimeout)
+						}()
+					}
+				}
+			}()
+		}
+	})
+}
+
+func (d *selfLoopDetector) waitWorkers() {
+	if d == nil {
+		return
+	}
+	d.workerWG.Wait()
+}
+
 func (d *selfLoopDetector) enqueueAsyncResolve(host string) {
+	if d == nil || d.rootCtx.Err() != nil {
+		return
+	}
+	d.ensureAsyncWorkers()
 	d.inFlightMu.Lock()
 	if _, running := d.inFlight[host]; running {
 		d.inFlightMu.Unlock()
 		return
 	}
-	select {
-	case d.asyncSem <- struct{}{}:
-	default:
-		// 后台 DNS 刷新槽位已满时快速让出，避免无界堆积协程，下次访问继续补刷。
-		d.inFlightMu.Unlock()
-		return
-	}
 	done := make(chan struct{})
 	d.inFlight[host] = done
-	d.inFlightMu.Unlock()
+	select {
+	case d.asyncQueue <- host:
+		d.inFlightMu.Unlock()
+	default:
+		// 仅在 256 槽有界队列全满时丢弃并立即清理去重位，避免超额堆积同时保证普通多域名池全部排队消费。
+		delete(d.inFlight, host)
+		d.inFlightMu.Unlock()
+		close(done)
+	}
+}
 
-	go func() {
-		defer func() {
-			<-d.asyncSem
-			d.inFlightMu.Lock()
-			delete(d.inFlight, host)
-			d.inFlightMu.Unlock()
-			close(done)
-		}()
-		d.lookupAndCache(host)
-	}()
+func (d *selfLoopDetector) prewarmHosts(hosts []string) {
+	if d == nil || !d.asyncHotPath || len(hosts) == 0 || d.rootCtx.Err() != nil {
+		return
+	}
+	seen := make(map[string]struct{}, len(hosts))
+	now := time.Now().UTC()
+	for _, rawHost := range hosts {
+		host := strings.ToLower(strings.TrimRight(strings.Trim(strings.TrimSpace(rawHost), "[]"), "."))
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		d.resolveCacheMu.RLock()
+		entry, ok := d.resolveCache[host]
+		d.resolveCacheMu.RUnlock()
+		if ok && now.Before(entry.expiresAt) {
+			continue
+		}
+		d.enqueueAsyncResolve(host)
+	}
 }
 
 func (d *selfLoopDetector) resolveHostSyncSingleFlight(host string) []netip.Addr {
@@ -237,11 +310,19 @@ func (d *selfLoopDetector) resolveHostSyncSingleFlight(host string) []netip.Addr
 		d.inFlightMu.Unlock()
 		close(done)
 	}()
-	return d.lookupAndCache(host)
+	return d.lookupAndCacheWithTimeout(host, syncResolveTimeout)
 }
 
 func (d *selfLoopDetector) lookupAndCache(host string) []netip.Addr {
-	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	return d.lookupAndCacheWithTimeout(host, asyncResolveTimeout)
+}
+
+func (d *selfLoopDetector) lookupAndCacheWithTimeout(host string, timeout time.Duration) []netip.Addr {
+	baseCtx := d.rootCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
 	defer cancel()
 	var addrs []netip.Addr
 	var err error
@@ -397,9 +478,16 @@ func probePublicEgressIP() []netip.Addr {
 
 func (s *Service) detector() *selfLoopDetector {
 	s.selfLoopOnce.Do(func() {
-		s.selfLoop = newSelfLoopDetector(s.cfg)
+		s.selfLoop.Store(newSelfLoopDetectorWithContext(s.cfg, s.rootContext()))
 	})
-	return s.selfLoop
+	return s.selfLoop.Load()
+}
+
+func (s *Service) prewarmSelfLoopHosts(hosts []string) {
+	if s == nil || len(hosts) == 0 {
+		return
+	}
+	s.detector().prewarmHosts(hosts)
 }
 
 func (s *Service) isSelfLoopServer(server string) bool {

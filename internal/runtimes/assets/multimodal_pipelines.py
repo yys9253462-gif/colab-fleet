@@ -1,3 +1,72 @@
+_DIFFUSERS_WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx", ".msgpack", ".gguf")
+_DIFFUSERS_CONFIG_ONLY_COMPONENTS = frozenset({
+    "scheduler", "tokenizer", "tokenizer_2", "tokenizer_3",
+    "guider", "processor", "feature_extractor", "image_processor",
+})
+
+
+def _subdir_has_model_weights(sub_dir: Path) -> bool:
+    try:
+        for _dp, _dn, fns in os.walk(str(sub_dir)):
+            for fn in fns:
+                low = fn.lower()
+                if any(low.endswith(ext) for ext in _DIFFUSERS_WEIGHT_EXTS):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _collect_empty_optional_component_overrides(
+    model_dir: str, diffusers_mod: Any, existing_kw: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """扫描 model_index.json 中声明为可选组件但本地子目录仅含 config.json 缺权重的目录（如 LTX-2.5-FP8 的 duration_head/），自动传 None 跳过。"""
+    overrides: Dict[str, Any] = {}
+    if not model_dir or not os.path.isdir(model_dir):
+        return overrides
+    idx_path = Path(model_dir) / "model_index.json"
+    if not idx_path.is_file():
+        return overrides
+    try:
+        doc = json.loads(idx_path.read_text(encoding="utf-8"))
+    except Exception:
+        return overrides
+    if not isinstance(doc, dict):
+        return overrides
+    cls_name = str(doc.get("_class_name") or "").strip()
+    pipe_cls = getattr(diffusers_mod, cls_name, None) if cls_name else None
+    optional_names = set(getattr(pipe_cls, "_optional_components", None) or ())
+    if pipe_cls is not None:
+        try:
+            for pname, param in inspect.signature(pipe_cls.__init__).parameters.items():
+                if param.default is None:
+                    optional_names.add(pname)
+        except (TypeError, ValueError):
+            pass
+    if not optional_names:
+        return overrides
+    existing = existing_kw or {}
+    root = Path(model_dir)
+    for comp, spec in doc.items():
+        if not isinstance(comp, str) or comp.startswith("_") or comp in existing:
+            continue
+        if comp not in optional_names:
+            continue
+        if not (isinstance(spec, list) and len(spec) >= 2 and all(isinstance(x, str) and x for x in spec[:2])):
+            continue
+        sub_dir = root / comp
+        if not sub_dir.is_dir():
+            overrides[comp] = None
+            print(f"[星穹多模态] 检测到可选子组件 {comp}/ 在本地仓库中不存在，自动在临时索引视图置空并传入 {comp}=None 跳过加载", flush=True)
+            continue
+        if comp.lower() in _DIFFUSERS_CONFIG_ONLY_COMPONENTS:
+            continue
+        if (sub_dir / "config.json").is_file() and not _subdir_has_model_weights(sub_dir):
+            overrides[comp] = None
+            print(f"[星穹多模态] 检测到可选子组件 {comp}/ 仅含配置文件而缺少本地权重文件，自动在临时索引视图置空并传入 {comp}=None 跳过加载", flush=True)
+    return overrides
+
+
 def _load_pipeline_locked():
     global _PIPELINE, _PIPELINE_KIND, _PIPELINE_CLS_NAME, _MODEL_INDEX_META, _LOAD_ERROR, _FALLBACK_NOTE, _VOXCPM_LORA_READY, _BUILTIN_PE_ENABLED
     if _PIPELINE is not None:
@@ -62,31 +131,25 @@ def _load_pipeline_locked():
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "diffusers"
             else:
+                import diffusers as _diffusers_mod
                 from diffusers import DiffusionPipeline
 
                 extra_load_kw: Dict[str, Any] = {}
                 if idx_cls == "HeliosPyramidPipeline" or "helios" in MODEL_ID.lower():
-                    # Helios-Distilled 官方要求 VAE 以 float32 加载防半精度画质伪影
+                    # Helios-Distilled 官方要求 VAE（AutoencoderKLWan）以 float32 加载防半精度画质伪影
                     try:
-                        from diffusers import AutoModel as _DiffAutoModel
-
-                        vae_fp32 = _DiffAutoModel.from_pretrained(
-                            MODEL_DIR,
-                            subfolder="vae",
-                            torch_dtype=torch.float32,
-                            trust_remote_code=TRUST_REMOTE_CODE,
-                        )
-                        extra_load_kw["vae"] = vae_fp32
+                        vae_cls = getattr(_diffusers_mod, "AutoencoderKLWan", None) or getattr(_diffusers_mod, "AutoModel", None)
+                        if vae_cls is not None:
+                            extra_load_kw["vae"] = vae_cls.from_pretrained(MODEL_DIR, subfolder="vae", torch_dtype=torch.float32)
                     except Exception as vae_exc:
                         print(f"[星穹多模态] Helios float32 VAE 预加载回退默认加载：{type(vae_exc).__name__}: {vae_exc}", flush=True)
 
+                empty_opt_kw = _collect_empty_optional_component_overrides(MODEL_DIR, _diffusers_mod, extra_load_kw)
+                extra_load_kw.update(empty_opt_kw)
                 load_opts = _resolve_diffusers_load_options(MODEL_ID, idx_cls, dtype, torch, MODEL_DIR)
-                pipe = _load_diffusers_pipeline_with_fallback(
-                    DiffusionPipeline,
-                    MODEL_DIR,
-                    load_opts,
-                    extra_load_kw,
-                )
+                loader_cls = _resolve_diffusers_loader_cls(_diffusers_mod, DiffusionPipeline, idx_cls)
+                with _sanitized_model_dir_for_null_components(MODEL_DIR, list(empty_opt_kw.keys())) as eff_model_dir:
+                    pipe = _load_diffusers_with_spiece_recovery(loader_cls, eff_model_dir, load_opts, extra_load_kw)
                 if torch.cuda.is_available():
                     free_gb = 0.0
                     try:
@@ -217,21 +280,27 @@ def _load_pipeline_locked():
                 from qwen_tts import Qwen3TTSModel
 
                 dev_map = "cuda:0" if torch.cuda.is_available() else "cpu"
+                q_dtype = _pick_torch_dtype()
                 try:
                     _PIPELINE = Qwen3TTSModel.from_pretrained(
                         MODEL_DIR,
                         device_map=dev_map,
-                        dtype=_pick_torch_dtype(),
+                        dtype=q_dtype,
                         attn_implementation="sdpa",
                     )
                 except TypeError as exc:
                     err_l = str(exc).lower()
                     if any(k in err_l for k in ("attn_implementation", "dtype", "unexpected keyword")):
-                        _PIPELINE = Qwen3TTSModel.from_pretrained(
-                            MODEL_DIR,
-                            device_map=dev_map,
-                            dtype=_pick_torch_dtype(),
-                        )
+                        try:
+                            if "dtype" in err_l:
+                                _PIPELINE = Qwen3TTSModel.from_pretrained(MODEL_DIR, device_map=dev_map, torch_dtype=q_dtype)
+                            else:
+                                _PIPELINE = Qwen3TTSModel.from_pretrained(MODEL_DIR, device_map=dev_map, dtype=q_dtype)
+                        except TypeError as exc2:
+                            if any(k in str(exc2).lower() for k in ("dtype", "torch_dtype", "device_map", "unexpected keyword")):
+                                _PIPELINE = Qwen3TTSModel.from_pretrained(MODEL_DIR, device_map=dev_map, torch_dtype=q_dtype) if "torch_dtype" not in str(exc2).lower() else Qwen3TTSModel.from_pretrained(MODEL_DIR)
+                            else:
+                                raise
                     else:
                         raise
                 is_qwen_base = globals().get("_is_qwen_tts_base_repo")

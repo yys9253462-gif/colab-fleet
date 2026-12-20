@@ -4,7 +4,6 @@ set -e
 set -f
 umask 077
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
-export HF_XET_HIGH_PERFORMANCE="1"
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 # 动态释放 FlashInfer/CUDA 核函数编译并发（兼顾容器 cgroup 配额；>=32GiB 内存取 min(nproc,12)，低内存保守取 4）
 if [ -z "${MAX_JOBS:-}" ]; then
@@ -25,7 +24,9 @@ export NEXUS_REQUIRE_BNB="{{REQUIRE_BNB}}"
 export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
 export NEXUS_VLLM_TOOL_PARSER="{{TOOL_CALL_PARSER}}"
 export NEXUS_VLLM_REASONING_PARSER="{{REASONING_PARSER}}"
+export NEXUS_REQUIRED_DISK_GB="{{REQUIRED_DISK_GB}}" NEXUS_CURRENT_REPO="{{MODEL_ID}}"
 {{HF_ENV}}
+if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
 {{RUN_DIR}}
 {{PORT_GUARD_BLOCK}}
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_vllm_runner_${NEXUS_VLLM_PORT}.sh"
@@ -38,6 +39,8 @@ cat <<'__NEXUS_VLLM_RUNNER__' > "$RUNNER_TMP"
 set -e; set -f; umask 077
 echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_VLLM_PORT}.pid" 2>/dev/null || true
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+{{DISK_RECLAIM_BLOCK}}
+_nexus_disk_reclaim
 NEXUS_T_ALL=$(date +%s 2>/dev/null || echo 0)
 NEXUS_VLLM_EXTRA_ARGS="" NEXUS_VLLM_DTYPE="bfloat16" NEXUS_VLLM_MM_ATTN_ARGS="" NEXUS_VLLM_ATTN_ARGS="" NEXUS_VLLM_PARSER_ARGS=""
 if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "fp16" ]; then NEXUS_VLLM_DTYPE="float16"; fi
@@ -50,17 +53,11 @@ def _v(p):
 print("[版本快照] %s：vllm=%s, transformers=%s" % (sys.argv[1], _v("vllm"), _v("transformers")))' "$1" 2>/dev/null || true
 }
 __nexus_run_uv_pip() {
-  if command -v uv >/dev/null 2>&1; then
-    uv pip install --system "$@"
-  elif python3 -m uv --version >/dev/null 2>&1; then
-    python3 -m uv pip install --system "$@"
-  else
-    return 127
-  fi
+  if command -v uv >/dev/null 2>&1; then uv pip install --system "$@"
+  elif python3 -m uv --version >/dev/null 2>&1; then python3 -m uv pip install --system "$@"
+  else return 127; fi
 }
-__nexus_is_frontier_model() {
-  printf "%s" "${NEXUS_CHECK_MODEL_ID:-}" | grep -qiE '(qwen[-_]?4|qwen[-_]?3\.8|step[-_]?5)'
-}
+__nexus_is_frontier_model() { printf "%s" "${NEXUS_CHECK_MODEL_ID:-}" | grep -qiE '(qwen[-_]?4|qwen[-_]?3\.8|step[-_]?5)'; }
 __nexus_install_nightly_vllm() {
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q -U uv || true
   local NIGHTLY_URL="https://wheels.vllm.ai/nightly" NEXUS_WHL_LOCAL="" install_rc=0 had_vllm=0 uv_tb="" uv_h=""
@@ -142,8 +139,13 @@ def resolve_nightly_wheel(html_text, index_url=INDEX_URL, arch=None, py_ver=None
         dev_rank, cu_rank = ((0, int(dm.group(1))) if dm else (1, 0)), (0, 0, 0)
         if cuda_ver is not None:
             cm = re.search(r"\+cu(\d{2})(\d+)", ver_l)
-            cu_rank = ((2, int(cm.group(1)), int(cm.group(2))) if (int(cm.group(1)), int(cm.group(2))) <= cuda_ver else (0, -int(cm.group(1)), -int(cm.group(2)))) if cm else (1, 0, 0)
-        score = (ver_t, pre_rank, dev_rank, cu_rank, abi_rank, idx)
+            if cm:
+                c_maj, c_min = int(cm.group(1)), int(cm.group(2))
+                if (c_maj, c_min) > cuda_ver: continue
+                cu_rank = (2, c_maj, c_min)
+            else:
+                cu_rank = (1, 0, 0)
+        score = (cu_rank, ver_t, pre_rank, dev_rank, abi_rank, idx)
         if best is None or score > best[0]: best = (score, clean)
     return best[1] if best else ""
 
@@ -233,7 +235,7 @@ if ! python3 -c "import vllm" >/dev/null 2>&1; then
     __nexus_run_uv_pip -U {{INSTALL_PKGS}} || python3 -m pip install -q -U {{INSTALL_PKGS}}
   fi
 fi
-# 无论节点是否已安装 vLLM，均按需核验并补装配方声明的额外依赖包（保留 vllm[audio] 等可选扩展）。
+# 无论节点是否已安装 vLLM，均按需核验并补装配方声明的额外依赖包（保留 vllm[audio] 等可选扩展，夜间版加约束防被 PyPI 稳定版降级）。
 NEXUS_EXTRA_CANDS=""; for __p in {{INSTALL_PKGS}}; do case "$__p" in [Vv][Ll][Ll][Mm]|[Vv][Ll][Ll][Mm][=\<\>\!~]*) ;; *) NEXUS_EXTRA_CANDS="$NEXUS_EXTRA_CANDS $__p" ;; esac; done
 if [ -n "${NEXUS_EXTRA_CANDS:-}" ]; then
   NEXUS_EXTRA_MISS=$(python3 - $NEXUS_EXTRA_CANDS <<'__NEXUS_VLLM_EXTRA_CHK__'
@@ -241,9 +243,8 @@ import importlib.metadata as md, re, sys
 miss = []
 for pkg in sys.argv[1:]:
     name = re.split(r"[\[<>=!~;\s]", pkg, maxsplit=1)[0]
-    if not name: continue
+    if not name or (name.lower() == "vllm" and "[" not in pkg): continue
     if "[" in pkg: miss.append(pkg); continue
-    if name.lower() == "vllm": continue
     try: inst = md.version(name)
     except Exception: miss.append(pkg); continue
     try:
@@ -257,23 +258,28 @@ __NEXUS_VLLM_EXTRA_CHK__
   ) || true
   if [ -n "${NEXUS_EXTRA_MISS:-}" ]; then
     echo "[依赖补齐] 正在按需补装额外依赖：${NEXUS_EXTRA_MISS}"
-    __nexus_run_uv_pip $NEXUS_EXTRA_MISS || python3 -m pip install -q --upgrade-strategy only-if-needed $NEXUS_EXTRA_MISS || true
+    NEXUS_VLLM_VER=$(python3 -c 'import importlib.metadata as m; print(m.version("vllm"))' 2>/dev/null || true)
+    NEXUS_EXTRA_PIN=""; case "${NEXUS_NIGHTLY_DONE:-0}:${NEXUS_VLLM_VER:-}" in 1:*|*:*dev*|*:*rc*|*:*a[0-9]*|*:*b[0-9]*) NEXUS_EXTRA_PIN="1" ;; esac
+    if [ "$NEXUS_EXTRA_PIN" = "1" ] && printf '%s' "$NEXUS_EXTRA_MISS" | grep -qiE '(^|[[:space:]])vllm\['; then
+      NEXUS_VC=""; [ -n "$NEXUS_VLLM_VER" ] && NEXUS_VC="$(mktemp "${NEXUS_RUN_DIR:-/tmp}/.vllm_c.XXXXXX")" && printf 'vllm==%s\n' "$NEXUS_VLLM_VER" > "$NEXUS_VC"
+      __nexus_run_uv_pip --prerelease=allow --extra-index-url "https://wheels.vllm.ai/nightly" ${NEXUS_VC:+-c "$NEXUS_VC"} $NEXUS_EXTRA_MISS || python3 -m pip install -q --pre --extra-index-url "https://wheels.vllm.ai/nightly" --upgrade-strategy only-if-needed ${NEXUS_VC:+-c "$NEXUS_VC"} $NEXUS_EXTRA_MISS || true
+      [ -n "$NEXUS_VC" ] && rm -f -- "$NEXUS_VC" 2>/dev/null || true
+    else
+      __nexus_run_uv_pip $NEXUS_EXTRA_MISS || python3 -m pip install -q --upgrade-strategy only-if-needed $NEXUS_EXTRA_MISS || true
+    fi
   fi
 fi
-if [ "$NEXUS_REQUIRE_BNB" = "1" ]; then
-  python3 -c "import bitsandbytes" >/dev/null 2>&1 || __nexus_run_uv_pip -U bitsandbytes || python3 -m pip install -q -U bitsandbytes || true
-fi
-if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then
-  echo "[下载加速] 正在补装 hf_transfer 高并发权重下载器..."
-  __nexus_run_uv_pip hf_transfer || python3 -m pip install -q hf_transfer || true
-fi
-export HF_XET_HIGH_PERFORMANCE="1"
-if python3 -c "import hf_transfer" >/dev/null 2>&1; then
-  export HF_HUB_ENABLE_HF_TRANSFER="1"
-  echo "[下载加速] 已激活 hf_transfer + hf-xet 极速并发下载通道"
-else
-  export HF_HUB_ENABLE_HF_TRANSFER="0"
-fi
+if [ "$NEXUS_REQUIRE_BNB" = "1" ]; then python3 -c "import bitsandbytes" >/dev/null 2>&1 || __nexus_run_uv_pip -U bitsandbytes || python3 -m pip install -q -U bitsandbytes || true; fi
+if ! python3 -c "import tiktoken" >/dev/null 2>&1; then echo "[依赖补齐] 检测到缺少 tiktoken，正在自动补装..."; __nexus_run_uv_pip tiktoken || python3 -m pip install -q tiktoken || true; fi
+NEXUS_TOK_MISS=$(python3 -c 'import importlib.util as u
+def ok(m):
+ try: return u.find_spec(m) is not None
+ except Exception: return False
+print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","google.protobuf"),("blobfile","blobfile")) if not ok(m)))' 2>/dev/null || true)
+if [ -n "${NEXUS_TOK_MISS:-}" ]; then echo "[依赖补齐] 检测到缺少分词器基础依赖（${NEXUS_TOK_MISS}），正在自动补装..."; __nexus_run_uv_pip $NEXUS_TOK_MISS || python3 -m pip install -q --upgrade-strategy only-if-needed $NEXUS_TOK_MISS || true; fi
+if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then echo "[下载加速] 正在补装 hf_transfer 高并发权重下载器..."; __nexus_run_uv_pip hf_transfer || python3 -m pip install -q hf_transfer || true; fi
+if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
+if python3 -c "import hf_transfer" >/dev/null 2>&1; then export HF_HUB_ENABLE_HF_TRANSFER="1"; echo "[下载加速] 已激活 hf_transfer + hf-xet 极速并发下载通道"; else export HF_HUB_ENABLE_HF_TRANSFER="0"; fi
 echo "[阶段耗时] 阶段 1/4（安装与加速）完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_S1 ))s"
 
 # 阶段 B：[阶段 2/4 架构自检与核函数预热] 架构预检、按需官方夜间版自愈升级与上下文安全钳位
@@ -292,7 +298,8 @@ try:
     from vllm.model_executor.models.registry import ModelRegistry
     from vllm.transformers_utils.config import get_config
     if strict:
-        import vllm._C  # noqa: F401  校验 --no-deps 降级安装后 torch ABI 是否匹配
+        import importlib as _il, importlib.util as _iu
+        _il.import_module(next((m for m in ("vllm._C_stable_libtorch", "vllm._C") if _iu.find_spec(m) is not None), "vllm._C"))
 except Exception as exc:
     if strict:
         print(f"[复检失败] 升级后的 vLLM 无法导入（{type(exc).__name__}: {str(exc)[:200]}），疑似与 torch 版本不匹配或依赖缺失")
@@ -340,15 +347,16 @@ __NEXUS_VLLM_PREFLIGHT__
       [ "$NEXUS_NIGHTLY_RC" -eq 0 ] || echo "[自动升级] 夜间版升级失败（退出码=${NEXUS_NIGHTLY_RC}），保留当前引擎继续复检与兼容回退..." >&2
       __nexus_print_vllm_versions "升级后"
     fi
-    if ! python3 -c "import tiktoken" >/dev/null 2>&1; then
-      echo "[依赖补齐] 检测到缺少 tiktoken（部分原生分词器需要），正在自动补装..."
-      __nexus_run_uv_pip tiktoken || python3 -m pip install -q tiktoken || true
-    fi
     NEXUS_RECHECK_RC=0
     __nexus_check_vllm_arch strict || NEXUS_RECHECK_RC=$?
     if [ "$NEXUS_RECHECK_RC" -eq 10 ]; then
-      echo "[协同自愈] 夜间版 vLLM 已就绪但 transformers 暂不识新 model_type，正在安全升级 transformers..."
-      __nexus_run_uv_pip --no-deps -U transformers || python3 -m pip install -q --no-deps -U transformers || true
+      echo "[协同自愈] 夜间版 vLLM 已就绪但 transformers 暂不识新 model_type，按 vLLM 依赖约束安全升级 transformers..."
+      NEXUS_TF_SPEC=$(python3 -c 'import importlib.metadata as m,re; rs=[r.split(";")[0].strip() for r in (m.requires("vllm") or []) if re.match(r"^transformers(?:[\s<>=!~]|$)",r.strip(),re.I)]; print(rs[0] if rs else "")' 2>/dev/null || true)
+      if [ -n "${NEXUS_TF_SPEC:-}" ]; then
+        __nexus_run_uv_pip --no-deps -U "$NEXUS_TF_SPEC" || python3 -m pip install -q --no-deps -U "$NEXUS_TF_SPEC" || true
+      else
+        __nexus_run_uv_pip --no-deps -U transformers || python3 -m pip install -q --no-deps -U transformers || true
+      fi
       __nexus_print_vllm_versions "transformers协同升级后"
       NEXUS_RECHECK_RC=0
       __nexus_check_vllm_arch strict || NEXUS_RECHECK_RC=$?
@@ -412,11 +420,15 @@ python3 - <<'__NEXUS_GPU_CAP_CHECK__' || NEXUS_GPU_SM_RC=$?
 __NEXUS_GPU_CAP_CHECK__
 if [ "$NEXUS_GPU_SM_RC" -eq 21 ]; then exit 21; fi
 if [ "$NEXUS_GPU_SM_RC" -eq 20 ]; then
-  if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "fp8" ]; then
-    echo "[显卡不兼容] 当前旧架构显卡不支持 FP8 量化，请切换 bitsandbytes / GGUF 或换用 L4/A100/G4" >&2
-    exit 21
-  fi
+  if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "fp8" ]; then echo "[显卡不兼容] 当前旧架构显卡不支持 FP8 量化，请切换 GGUF/AWQ 或换用 L4/A100/G4" >&2; exit 21; fi
   NEXUS_VLLM_DTYPE="float16"
+fi
+if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "bitsandbytes" ] || printf '%s' "${NEXUS_VLLM_QUANT_FLAGS:-}" | grep -qi "bitsandbytes"; then
+  if ! python3 -c 'from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS as M; import sys; sys.exit(0 if "bitsandbytes" in M else 1)' 2>/dev/null; then
+    if [ "$NEXUS_GPU_SM_RC" -eq 20 ]; then echo "[显卡不兼容] 当前 vLLM 已移除 bitsandbytes 量化且旧架构显卡不支持 FP8，请改选 GGUF/AWQ 或换用 L4/A100/G4" >&2; exit 21; fi
+    echo "[量化自愈] 当前 vLLM 版本已移除 bitsandbytes 量化枚举，已自动切换为原生在线 FP8 量化"
+    NEXUS_VLLM_QUANT_FLAGS="--quantization"; NEXUS_VLLM_QUANT_FLAGS="$NEXUS_VLLM_QUANT_FLAGS fp8"; NEXUS_VLLM_SELECTED_QUANT="fp8"; NEXUS_REQUIRE_BNB="0"
+  fi
 fi
 
 # 阶段 D：FlashAttention2 核函数真机 PTX 自检 + FlashInfer 官方预编译 CUBIN 核函数预拉取
@@ -466,11 +478,9 @@ if [ -n "${NEXUS_CHECK_MODEL_ID:-}" ] && python3 -c "import vllm" >/dev/null 2>&
 {{PARSER_PROBE}}
 __NEXUS_VLLM_PARSER_PROBE__
   if [ -f "$NEXUS_PARSER_OUT" ] && [ ! -L "$NEXUS_PARSER_OUT" ]; then
-    IFS= read -r NEXUS_VLLM_PARSER_ARGS < "$NEXUS_PARSER_OUT" || true
-    rm -f "$NEXUS_PARSER_OUT"
+    IFS= read -r NEXUS_VLLM_PARSER_ARGS < "$NEXUS_PARSER_OUT" || true; rm -f "$NEXUS_PARSER_OUT"
   fi
 fi
-
 case "${NEXUS_VLLM_PARSER_ARGS:-}" in *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PARSER_ARGS="" ;; esac
 [ -n "${NEXUS_VLLM_PARSER_ARGS:-}" ] && echo "[解析器探测] 最终生效附加参数：${NEXUS_VLLM_PARSER_ARGS}" || true
 NEXUS_VLLM_TRUST_ARGS="{{TRUST_REMOTE_CODE_FLAG}}"
@@ -479,11 +489,7 @@ echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，
 python3 -u - "$$" <<'__NEXUS_WEIGHT_PROGRESS__' 2>/dev/null &
 {{WEIGHT_PROGRESS}}
 __NEXUS_WEIGHT_PROGRESS__
-exec python3 -m vllm.entrypoints.openai.api_server \
-  --model "$NEXUS_CHECK_MODEL_ID" "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" --host 127.0.0.1 --port "$NEXUS_VLLM_PORT" \
-  --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" \
-  ${NEXUS_VLLM_TRUST_ARGS:-} ${NEXUS_VLLM_QUANT_FLAGS:-} ${NEXUS_VLLM_EXTRA_ARGS:-} \
-  ${NEXUS_VLLM_MM_ATTN_ARGS:-} ${NEXUS_VLLM_ATTN_ARGS:-} ${NEXUS_VLLM_PARSER_ARGS:-}
+exec python3 -m vllm.entrypoints.openai.api_server --model "$NEXUS_CHECK_MODEL_ID" "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" --host 127.0.0.1 --port "$NEXUS_VLLM_PORT" --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" ${NEXUS_VLLM_TRUST_ARGS:-} ${NEXUS_VLLM_QUANT_FLAGS:-} ${NEXUS_VLLM_EXTRA_ARGS:-} ${NEXUS_VLLM_MM_ATTN_ARGS:-} ${NEXUS_VLLM_ATTN_ARGS:-} ${NEXUS_VLLM_PARSER_ARGS:-}
 __NEXUS_VLLM_RUNNER__
 chmod 700 "$RUNNER_TMP" && mv -f "$RUNNER_TMP" "$RUNNER_SCRIPT" && RUNNER_TMP=""
 trap - EXIT

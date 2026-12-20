@@ -29,6 +29,10 @@ type CLIProfile struct {
 	quotaProject string
 	onQuotaStale func(projectID, reason string)
 	quotaParent  *CLIProfile
+	// pendingDelMu 记录已通过 DeletePublicRuntimeWithEndpoint 发起删除但尚未经 404 核验离线的 runtimeID -> 隧道端点，
+	// 待 ConfirmPublicRuntimeAbsent 确认结构化 404 后一并清理本地 sessions.json，绝不在未确认停机前提前销毁会话映射。
+	pendingDelMu        sync.Mutex
+	pendingDelEndpoints map[string]string
 }
 
 // SetQuotaProject 线程安全地设置官方命令行账号调用谷歌公开异步接口使用的配额项目编号。

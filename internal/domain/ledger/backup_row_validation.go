@@ -41,7 +41,7 @@ const (
 
 var (
 	backupInlineAssignPrefixRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth[_-]?key|signing[_-]?key|master[_-]?key|credential|authorization|cookie))[ \t]*=[ \t]*`)
-	backupEnvVarPlaceholderRe  = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*\})$`)
+	backupEnvVarPlaceholderRe  = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Z_][A-Z0-9_]*(?::-|-)?\})$`)
 )
 
 // 导出与恢复使用相同的单行规则。原因仅描述字段和限制，不插入名称、命令或工作流内容。
@@ -231,6 +231,59 @@ func (r BackupCustomRecipeItem) restoreIssue() string {
 	return ""
 }
 
+func isBenignShortBackupLiteral(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "", "0", "1", "no", "off", "nil", "null", "none", "true", "false":
+		return true
+	}
+	return false
+}
+
+// stripBackupRecipeSourceURLUserInfo 在导出脱敏阶段先剥离历史来源链接中的内嵌账号密码（u.User = nil），
+// 防止被后续脱敏替换为 [已脱敏]@ 后仍触发 validateBackupRecipeSourceURL 拒收。
+func stripBackupRecipeSourceURLUserInfo(raw string) (string, bool) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return raw, false
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u == nil || u.User == nil {
+		return raw, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return raw, false
+	}
+	u.User = nil
+	return u.String(), true
+}
+
+// pruneBackupExtractedParamKeys 导出脱敏后裁剪不在白名单内的历史扩展键（保留非法非对象元素交由恢复校验拦截）。
+func pruneBackupExtractedParamKeys(items []any) ([]any, bool) {
+	if len(items) == 0 {
+		return items, false
+	}
+	out := make([]any, 0, len(items))
+	pruned := false
+	for _, rawItem := range items {
+		itemMap, ok := rawItem.(map[string]any)
+		if !ok {
+			out = append(out, rawItem)
+			continue
+		}
+		cp := make(map[string]any, len(itemMap))
+		for k, val := range itemMap {
+			if !allowedBackupExtractedParamKeys[k] {
+				pruned = true
+				continue
+			}
+			cp[k] = val
+		}
+		out = append(out, cp)
+	}
+	return out, pruned
+}
+
 func validateBackupRecipeSourceURL(raw string) string {
 	clean := strings.TrimSpace(raw)
 	if clean == "" {
@@ -415,11 +468,11 @@ func isManagedBackupASRWorkflow(wf map[string]any, startCmd string) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(extractBackupStringParam(wf, "pipeline_kind"))) {
-	case "whisper_asr", "sensevoice_asr":
+	case "whisper_asr", "sensevoice_asr", "qwen3_asr":
 		return true
 	}
 	switch strings.TrimSpace(extractBackupStringParam(wf, "source_recipe_id")) {
-	case "model-whisper-large-v3-turbo", "model-funasr-sensevoice-small":
+	case "model-whisper-large-v3-turbo", "model-funasr-sensevoice-small", "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
 		return true
 	}
 	if startCmd != "" {
@@ -670,7 +723,8 @@ func replaceInlineBackupSecrets(raw string) string {
 			if val == "[已脱敏]" || backupEnvVarPlaceholderRe.MatchString(val) {
 				continue
 			}
-			if len(val) < 4 && !strings.HasPrefix(val, "$") {
+			// 仅放行明确非敏感的布尔/空字面量，对显式敏感键名取消 len<4 盲目豁免以防 3 字符短密钥漏脱敏。
+			if isBenignShortBackupLiteral(val) {
 				continue
 			}
 			b.WriteString(raw[last:valStart])

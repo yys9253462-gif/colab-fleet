@@ -14,19 +14,40 @@ const props = defineProps<{
   receiving: boolean;
   nowMs: number;
   observedAt: number;
+  refreshBeforeExport?: (nodeId: string) => Promise<{ models: string[]; observedAt: number } | null>;
 }>();
 const input = ref<HTMLInputElement>();
+const exporting = ref(false);
 const ui = useUiStore();
 const current = computed(() => props.receiving ? remoteNodeSummary(props.node, props.nowMs) : null);
 
 async function save() {
+  if (exporting.value) return;
+  exporting.value = true;
   try {
-    const start = nodeStartInfo(props.node, Date.now());
-    const snapshot = await exportSnapshot(props.node, props.models, start.exact ? start.at : null, props.observedAt);
+    let models = props.models;
+    let capturedAt = props.observedAt;
+    const now = Date.now();
+    const start = nodeStartInfo(props.node, now);
+    const stale = !capturedAt || now - capturedAt > 15_000 || (start.exact && start.at !== null && start.at > capturedAt);
+    if (stale && props.refreshBeforeExport) {
+      const fresh = await props.refreshBeforeExport(props.node.id);
+      if (fresh) {
+        models = fresh.models;
+        capturedAt = fresh.observedAt;
+      }
+    }
+    const exportNow = Date.now();
+    if (start.exact && start.at !== null && capturedAt < start.at && start.at <= exportNow + 60_000) {
+      capturedAt = Math.min(exportNow + 60_000, Math.max(capturedAt, start.at));
+    }
+    const snapshot = await exportSnapshot(props.node, models, start.exact ? start.at : null, capturedAt);
     triggerBlobDownload(new Blob([JSON.stringify(snapshot)], { type: "application/json" }),
       "显卡快照-" + snapshot.capturedAt + ".json", 10000);
   } catch (err) {
     ui.notify("error", "快照导出失败", err instanceof Error ? err.message : "");
+  } finally {
+    exporting.value = false;
   }
 }
 
@@ -66,9 +87,9 @@ async function load(event: Event) {
       </button>
     </template>
   </div>
-  <button v-else-if="node.colab_endpoint" type="button" :disabled="!observedAt" class="export"
+  <button v-else-if="node.colab_endpoint" type="button" :disabled="(!observedAt && !refreshBeforeExport) || exporting" class="export"
     title="供另一台控制台查看这张卡的模型名和开卡时间，不包含账号或密钥" @click="save">
-    <Download />导出显卡快照
+    <Download />{{ exporting ? "正在核对最新状态…" : "导出显卡快照" }}
   </button>
 </template>
 

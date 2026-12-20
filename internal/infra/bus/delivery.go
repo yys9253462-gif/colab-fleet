@@ -1,9 +1,10 @@
-// 本文件提供双事件总线共享的优先级保底投递、控制/终态事件识别与可观测接口。
+// 本文件提供双事件总线共享的严格 FIFO 优先级投递管道、控制/终态/高危事件识别与可观测接口。
 package bus
 
 import (
 	"bytes"
 	"encoding/json"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -40,16 +41,18 @@ func redisPubSubBufSizeForTopic(topic string) int {
 	return defaultRedisPubSubBufSize
 }
 
-// IsProtectedEvent 判断给定事件是否属于控制指令、终态事件或高危告警。
+// IsProtectedEvent 判断给定事件是否属于控制指令、终态事件或高危告警（含 F-03 算力池扣费/失联告警与抢卡控制主题）。
 // 受保护事件在慢消费者通道满载时不会被后续普通日志/进度事件顶掉。
 func IsProtectedEvent(topic string, payload []byte) bool {
-	if topic == TopicClusterControl {
+	switch topic {
+	case TopicClusterControl, "racer.history.cleared", "racer.winner.settled":
 		return true
 	}
 	kind := extractEventType(payload)
 	switch kind {
 	case "winner_locked", "task_cancelled", "task_failed",
 		"release_unconfirmed", "review_alert", "racer_wait_alert",
+		"unlocated_assignment", "keep_alive_session_gone",
 		"done", "failed", "cancelled", "completed", "error", "stopped":
 		return true
 	default:
@@ -58,11 +61,13 @@ func IsProtectedEvent(topic string, payload []byte) bool {
 }
 
 func isHighPriorityAlertEvent(topic string, payload []byte) bool {
-	if topic == TopicClusterControl {
+	switch topic {
+	case TopicClusterControl, "racer.history.cleared", "racer.winner.settled":
 		return true
 	}
 	switch extractEventType(payload) {
-	case "release_unconfirmed", "review_alert", "racer_wait_alert":
+	case "release_unconfirmed", "review_alert", "racer_wait_alert",
+		"unlocated_assignment", "keep_alive_session_gone":
 		return true
 	default:
 		return false
@@ -82,105 +87,196 @@ func extractEventType(payload []byte) string {
 	return head.Type
 }
 
-// deliverEventPriority 将事件非阻塞写入订阅通道：
-// 1. 通道未满时直接零额外开销写入；
-// 2. 慢消费者通道满载时优先淘汰最旧的普通事件，严禁让普通高频日志顶掉已排队的终态/高危/控制事件；
-// 3. 若整个通道已全部被受保护事件占满，普通新事件直接丢弃；若新事件亦受保护，仅在万不得已时优先淘汰最旧的非高危终态。
-// 调用方必须持有该订阅通道的唯一发送权（MemoryBus 持 sub.sendMu，RedisBus 为单读协程独占写入）。
-func deliverEventPriority(ch chan Event, ev Event, onDiscard func(dropped Event, protected bool)) {
-	select {
-	case ch <- ev:
+// priorityPipe 将「受互斥锁保护的有界优先队列」与「向消费者单向吐出的通道 out」彻底解耦（修复 F-01）：
+//  1. 绝不从消费者读取的 out 逆向抽空或重放，从根源消除并发消费者 FIFO 乱序、丢回塞与假空通道；
+//  2. 总缓冲容量严格守恒为 totalCap（out 占半数直出槽，pending + 唯一在途泵占剩余槽位）；
+//  3. 慢消费者积压时在锁内精确淘汰最旧普通事件、保全全部受保护/高危事件并保留最新事件；
+//  4. 关闭时毫秒级中断泵协程、将可容纳余量按序冲刷入 out 后关闭通道，零协程泄漏、零停机假空。
+type priorityPipe struct {
+	mu        sync.Mutex
+	out       chan Event
+	pending   []Event
+	bufCap    int
+	inFlight  bool
+	closed    bool
+	notify    chan struct{}
+	stopCh    chan struct{}
+	pumpDone  chan struct{}
+	closeOnce sync.Once
+}
+
+func newPriorityPipe(totalCap int) *priorityPipe {
+	if totalCap < 2 {
+		totalCap = 2
+	}
+	outCap := totalCap / 2
+	bufCap := totalCap - outCap
+	p := &priorityPipe{
+		out:      make(chan Event, outCap),
+		pending:  make([]Event, 0, min(bufCap, 64)),
+		bufCap:   bufCap,
+		notify:   make(chan struct{}, 1),
+		stopCh:   make(chan struct{}),
+		pumpDone: make(chan struct{}),
+	}
+	go p.pump()
+	return p
+}
+
+func (p *priorityPipe) channel() <-chan Event {
+	return p.out
+}
+
+func (p *priorityPipe) enqueue(ev Event, onDiscard func(dropped Event, protected bool)) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
 		return
+	}
+	// 快路径：仅当 pending 为空且泵协程手中无在途元素时才直写 out，严格保证全链路单调 FIFO。
+	if len(p.pending) == 0 && !p.inFlight {
+		select {
+		case p.out <- ev:
+			p.mu.Unlock()
+			return
+		default:
+		}
+	}
+	maxPending := p.bufCap
+	if p.inFlight && maxPending > 0 {
+		maxPending--
+	}
+	if len(p.pending) < maxPending {
+		p.pending = append(p.pending, ev)
+	} else {
+		p.evictAndAppendLocked(ev, maxPending, onDiscard)
+	}
+	p.mu.Unlock()
+
+	select {
+	case p.notify <- struct{}{}:
 	default:
 	}
+}
 
-	capacity := cap(ch)
-	if capacity <= 0 {
+func (p *priorityPipe) evictAndAppendLocked(ev Event, maxPending int, onDiscard func(dropped Event, protected bool)) {
+	if maxPending <= 0 {
 		if onDiscard != nil {
 			onDiscard(ev, IsProtectedEvent(ev.Topic, ev.Payload))
 		}
 		return
 	}
-
-	queued := make([]Event, 0, capacity)
-	for {
-		select {
-		case item := <-ch:
-			queued = append(queued, item)
-		default:
-			goto drained
-		}
-	}
-
-drained:
-	// 若排空期间消费者恰好取走了元素，则有空位可直接无损写回全部事件。
-	if len(queued) < capacity {
-		for _, item := range queued {
-			select {
-			case ch <- item:
-			default:
-			}
-		}
-		select {
-		case ch <- ev:
-		default:
-			if onDiscard != nil {
-				onDiscard(ev, IsProtectedEvent(ev.Topic, ev.Payload))
-			}
-		}
-		return
-	}
-
-	// 通道确满：先尝试淘汰最旧的非受保护普通事件，保全全部终态/高危/控制事件。
+	// 优先淘汰队列中最旧的非受保护普通事件，保全全部终态/高危/控制事件。
 	dropIdx := -1
-	for i, item := range queued {
+	for i, item := range p.pending {
 		if !IsProtectedEvent(item.Topic, item.Payload) {
 			dropIdx = i
 			break
 		}
 	}
-
-	var next []Event
 	if dropIdx >= 0 {
-		dropped := queued[dropIdx]
+		dropped := p.pending[dropIdx]
 		if onDiscard != nil {
 			onDiscard(dropped, false)
 		}
-		next = make([]Event, 0, capacity)
-		next = append(next, queued[:dropIdx]...)
-		next = append(next, queued[dropIdx+1:]...)
-		next = append(next, ev)
-	} else if !IsProtectedEvent(ev.Topic, ev.Payload) {
-		// 队列全部为受保护事件，普通新事件直接舍弃，绝不顶掉任何终态或控制指令。
+		copy(p.pending[dropIdx:], p.pending[dropIdx+1:])
+		p.pending[len(p.pending)-1] = ev
+		return
+	}
+	// 队列全部为受保护事件：若新事件普通则直接丢弃，绝不顶掉任何受保护事件。
+	if !IsProtectedEvent(ev.Topic, ev.Payload) {
 		if onDiscard != nil {
 			onDiscard(ev, false)
 		}
-		next = queued
-	} else {
-		// 队列与新事件均受保护：优先淘汰最旧的非高危受保护事件，尽量保全控制指令与高危告警。
-		dropIdx = 0
-		for i, item := range queued {
-			if !isHighPriorityAlertEvent(item.Topic, item.Payload) {
-				dropIdx = i
-				break
+		return
+	}
+	// 队列与新事件均受保护：优先淘汰最旧的非高危受保护事件，尽量保全控制指令与高危扣费/失联告警。
+	dropIdx = 0
+	for i, item := range p.pending {
+		if !isHighPriorityAlertEvent(item.Topic, item.Payload) {
+			dropIdx = i
+			break
+		}
+	}
+	dropped := p.pending[dropIdx]
+	if onDiscard != nil {
+		onDiscard(dropped, true)
+	}
+	copy(p.pending[dropIdx:], p.pending[dropIdx+1:])
+	p.pending[len(p.pending)-1] = ev
+}
+
+func (p *priorityPipe) pump() {
+	defer close(p.pumpDone)
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		if len(p.pending) == 0 {
+			p.inFlight = false
+			p.mu.Unlock()
+			select {
+			case <-p.stopCh:
+				return
+			case <-p.notify:
+				continue
 			}
 		}
-		dropped := queued[dropIdx]
-		if onDiscard != nil {
-			onDiscard(dropped, true)
-		}
-		next = make([]Event, 0, capacity)
-		next = append(next, queued[:dropIdx]...)
-		next = append(next, queued[dropIdx+1:]...)
-		next = append(next, ev)
-	}
+		ev := p.pending[0]
+		copy(p.pending, p.pending[1:])
+		p.pending[len(p.pending)-1] = Event{}
+		p.pending = p.pending[:len(p.pending)-1]
+		p.inFlight = true
+		p.mu.Unlock()
 
-	for _, item := range next {
 		select {
-		case ch <- item:
-		default:
+		case p.out <- ev:
+			p.mu.Lock()
+			if len(p.pending) == 0 {
+				p.inFlight = false
+			}
+			p.mu.Unlock()
+		case <-p.stopCh:
+			// 停机/退订瞬间将未发出的队头事件放回 pending 队头，由 close() 尽量非阻塞冲刷至 out 后关闭通道。
+			p.mu.Lock()
+			p.inFlight = false
+			restored := make([]Event, 0, len(p.pending)+1)
+			restored = append(restored, ev)
+			restored = append(restored, p.pending...)
+			p.pending = restored
+			p.mu.Unlock()
+			return
 		}
 	}
+}
+
+func (p *priorityPipe) close() {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		close(p.stopCh)
+		p.mu.Unlock()
+
+		<-p.pumpDone
+
+		// 泵协程已退出，无任何并发写者：将 pending 中可容纳余量按严格 FIFO 冲刷入 out，随后关闭通道。
+		p.mu.Lock()
+		remaining := p.pending
+		p.pending = nil
+		p.mu.Unlock()
+		for _, item := range remaining {
+			select {
+			case p.out <- item:
+			default:
+				// 消费者已放弃读取导致 out 仍满时立即停止，绝不阻塞退订或泄漏协程。
+				goto doneFlush
+			}
+		}
+	doneFlush:
+		close(p.out)
+	})
 }
 
 func shouldLogThrottled(lastUnix *atomic.Int64, minIntervalSec int64) bool {

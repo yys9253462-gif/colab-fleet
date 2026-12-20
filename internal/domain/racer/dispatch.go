@@ -27,6 +27,9 @@ const (
 	proxyHealthyDecayStreak = 3
 )
 
+// proxyHealthyMinInterval 错峰多波并发模式下相邻健康观测的最小时间间隔，防多账号在短时间相邻子波内快速洗白抖动代理。
+var proxyHealthyMinInterval = 30 * time.Second
+
 func proxyTripMinSkipRounds(strikes int) int {
 	switch {
 	case strikes <= 1:
@@ -45,9 +48,11 @@ type proxyTripEntry struct {
 	until            time.Time
 	trippedRound     int
 	resumeRound      int
+	skipRounds       int
 	trippedGen       uint64
 	healthyStreak    int
 	lastHealthyRound int
+	lastHealthyAt    time.Time
 }
 
 type slotCursorState struct {
@@ -61,6 +66,7 @@ type proxyCircuitBreaker struct {
 	hardware    map[string]hardwareFailure
 	entries     map[string]proxyTripEntry
 	slotCursors map[string]slotCursorState
+	waveScale   int
 }
 
 func newProxyCircuitBreaker() *proxyCircuitBreaker {
@@ -68,7 +74,25 @@ func newProxyCircuitBreaker() *proxyCircuitBreaker {
 		hardware:    make(map[string]hardwareFailure),
 		entries:     make(map[string]proxyTripEntry),
 		slotCursors: make(map[string]slotCursorState),
+		waveScale:   1,
 	}
+}
+
+func (b *proxyCircuitBreaker) setWaveScale(waves int) {
+	if b == nil {
+		return
+	}
+	if waves < 1 {
+		waves = 1
+	}
+	b.waveScale = waves
+}
+
+func (b *proxyCircuitBreaker) effectiveWaveScale() int {
+	if b == nil || b.waveScale < 1 {
+		return 1
+	}
+	return b.waveScale
 }
 
 // trip 记录代理节点故障、按指数退避设置时间与轮次双门槛冷却（90s → 180s → 300s → 600s），返回本次冷却时长及是否为新触发的熔断。
@@ -102,9 +126,11 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round in
 	}
 	entry.until = now.Add(cooldown)
 	entry.trippedRound = round
+	skip := proxyTripMinSkipRounds(entry.strikes) * b.effectiveWaveScale()
+	entry.skipRounds = skip
 	if round > 0 {
-		// 跳过完整 skipRounds 个后续轮次（例如第 1 轮熔断跳 2 轮 -> 跳过第 2、3 轮，第 4 轮恢复）。
-		entry.resumeRound = round + proxyTripMinSkipRounds(entry.strikes) + 1
+		// 跳过完整 skip 个后续波/轮次（非错峰第 1 轮跳 2 轮 -> 第 4 轮恢复；错峰按完整波周期换算）。
+		entry.resumeRound = round + skip + 1
 	}
 	entry.trippedGen = dialerGen
 	b.entries[nodeID] = entry
@@ -113,7 +139,7 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round in
 	return cooldown, true
 }
 
-// skipRoundsFor 返回指定代理节点当前对应的最少跳过轮数，用于清晰输出熔断日志。
+// skipRoundsFor 返回指定代理节点当前对应的最少跳过轮/波数，用于清晰输出熔断日志。
 func (b *proxyCircuitBreaker) skipRoundsFor(nodeID string) int {
 	if b == nil {
 		return 0
@@ -122,7 +148,10 @@ func (b *proxyCircuitBreaker) skipRoundsFor(nodeID string) int {
 	if !ok {
 		return 0
 	}
-	return proxyTripMinSkipRounds(entry.strikes)
+	if entry.skipRounds > 0 {
+		return entry.skipRounds
+	}
+	return proxyTripMinSkipRounds(entry.strikes) * b.effectiveWaveScale()
 }
 
 // 慢分配只轮换同国候选，不等同网络故障，不熔断唯一可用的出口。
@@ -218,7 +247,16 @@ func (b *proxyCircuitBreaker) recordHealthy(nodeID string, round int, dialerGen 
 	if round > 0 && round <= entry.lastHealthyRound {
 		return
 	}
+	if scale := b.effectiveWaveScale(); scale > 1 {
+		if entry.lastHealthyRound > 0 && round > 0 && round-entry.lastHealthyRound < scale {
+			return
+		}
+		if !entry.lastHealthyAt.IsZero() && now.Sub(entry.lastHealthyAt) < proxyHealthyMinInterval {
+			return
+		}
+	}
 	entry.lastHealthyRound = round
+	entry.lastHealthyAt = now
 	entry.healthyStreak++
 	if entry.healthyStreak >= proxyHealthyDecayStreak {
 		entry.healthyStreak = 0
@@ -267,7 +305,8 @@ func (b *proxyCircuitBreaker) pickCandidateForRound(slot RegionExitSlot, used ma
 // filterSelfLoopSlots 当开启本机直连时剔除与服务器本机公网出口完全一致的自环代理候选，避免同一公网 IP 重复并发打谷歌。
 // 返回过滤后的槽位、被整槽去重的地区展示标签，以及需要立即释放的自环候选清理函数。
 func filterSelfLoopSlots(slots []RegionExitSlot, includeDirect bool) ([]RegionExitSlot, []string, []func() error) {
-	if !includeDirect || len(slots) == 0 {
+	_ = includeDirect
+	if len(slots) == 0 {
 		return slots, nil, nil
 	}
 	hasDirect := false
@@ -560,7 +599,7 @@ func (s *Service) resolveRegionSlotsFallback(ctx context.Context, regionCodes []
 	if s.regionProvider != nil {
 		for _, code := range regionCodes {
 			if strings.EqualFold(code, "DIRECT") {
-				includeDirect = true
+				// 严禁因 regionCodes 中携带 DIRECT 绕过调用方显式声明的 includeDirect=false。
 				continue
 			}
 			dial, cand, err := s.regionProvider.PickRegionDialer(ctx, code)

@@ -23,7 +23,7 @@ for ver in v1.0.0 v1.0.1; do
 done
 source <(sed -n '/^valid_tag()/p; /^https_get()/,/^install_cli()/ { /^install_cli()/!p; }' "$script")
 # 临时备份也留在本夹具；不调用真实服务、读取机器配置或写系统目录。
-source <(sed -n '/^upgrade() {$/,/^}$/p; /^ip_upgrade_ready() {$/,/^}$/p' "$script" | sed "s|/var/backups/colab-nexus-v2|$work/backups|g")
+source <(sed -n '/^rollback_switched_upgrade() {$/,/^}$/p; /^upgrade() {$/,/^}$/p; /^ip_upgrade_ready() {$/,/^}$/p' "$script" | sed "s|/var/backups/colab-nexus-v2|$work/backups|g")
 source <(sed -n '/^saved()/p; /^save()/p' "$script")
 say(){ printf '%s\n' "$*"; }
 die(){ printf '测试安装器：%s\n' "$*" >&2; exit 1; }

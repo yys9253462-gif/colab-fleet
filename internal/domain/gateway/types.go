@@ -234,6 +234,7 @@ type RuntimeTuning struct {
 	Voice           string   `json:"voice,omitempty"`
 	Speed           *float64 `json:"speed,omitempty"`
 	ResponseFormat  string   `json:"response_format,omitempty"`
+	Instructions    string   `json:"instructions,omitempty"`
 }
 
 // RouteTarget 描述一个已匹配的可路由上游节点及部署信息。

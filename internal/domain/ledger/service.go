@@ -40,8 +40,9 @@ type Service struct {
 	onGatewayConfigRestored func()
 	onRecipesRestored       func()
 
-	preflightMu    sync.Mutex
-	preflightCache map[string]preflightCacheEntry
+	preflightMu       sync.Mutex
+	preflightCache    map[string]preflightCacheEntry
+	preflightCacheGen uint64
 }
 
 // SetOnGatewayConfigRestored 注册配置快照恢复网关策略后的缓存失效回调（供应用层接通 gateway.InvalidateConfigCache）。

@@ -59,7 +59,7 @@ test("106-07 全部停用时不派发批测，空结果与真实全败分别提�
   let sent=0;
   const events=[], ui={notify:kind=>events.push(kind)};
   const {testMutation}=section("ProxiesPage.vue","const testMutation","const toggleRegionMutation",{
-    useMutation:o=>({...o,mutate:()=>sent++}),ui,refreshOverview(){},maskProxyText:v=>v
+    testAbortCtrl:null,isUnmounted:false,useMutation:o=>({...o,mutate:()=>sent++}),ui,refreshOverview(){},maskProxyText:v=>v
   },"testMutation");
   const {runTestAll}=section("ProxiesPage.vue","function runTestAll","function runTestRegion",{
     testMutation,ui,allNodes:ref([{enabled:false}]),hasEnabledNodes:ref(false)

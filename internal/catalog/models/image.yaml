@@ -464,7 +464,7 @@ models:
   - id: "model-sdxl-turbo"
     name: "SDXL-Turbo（T4 文生图）"
     category: "image"
-    description: "蒸馏文生图模型，默认使用 4 步生成 512×512 图像。下载时优先保留 FP16 组件权重，跳过同名全精度副本、根目录整模型文件及 ONNX、BIN 文件。"
+    description: "蒸馏文生图模型，默认使用 4 步生成 512×512 图像。下载时优先保留 FP16 组件权重，跳过同名全精度副本、根目录整模型文件及 ONNX 文件。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 9.5
     estimated_disk_gb: 16
@@ -483,7 +483,7 @@ models:
       resolution: "512x512"
       steps: 4
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["sd_xl_turbo_1.0.safetensors", "sd_xl_turbo_1.0_fp16.safetensors", "*.onnx", "*.onnx_data", "*.bin", "vae_decoder/*", "vae_encoder/*"]
+      ignore_patterns: ["sd_xl_turbo_1.0.safetensors", "sd_xl_turbo_1.0_fp16.safetensors", "*.onnx", "*.onnx_data", "vae_decoder/*", "vae_encoder/*"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "stabilityai/sdxl-turbo"}

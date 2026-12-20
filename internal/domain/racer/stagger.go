@@ -409,8 +409,31 @@ func (s *staggerScheduler) remainingReadyDelay(now time.Time, canDispatch func(a
 	return min(minRem, s.interval)
 }
 
-func (s *staggerScheduler) snapshotState() (cursor int, ema time.Duration, samples int) {
-	return s.cursor, s.ema, s.emaSamples
+// restoreReadyTimes 继承上一错峰窗口尚未到期的账号 nextReadyAt，跨 3 分钟窗口严格守住单号长轮询间隔。
+func (s *staggerScheduler) restoreReadyTimes(prev map[string]time.Time, now time.Time) {
+	if s == nil || len(prev) == 0 {
+		return
+	}
+	for id, readyAt := range prev {
+		if readyAt.IsZero() || !readyAt.After(now) {
+			continue
+		}
+		if st := s.byID[id]; st != nil && readyAt.After(st.nextReadyAt) {
+			st.nextReadyAt = readyAt
+		}
+	}
+}
+
+func (s *staggerScheduler) snapshotState() (cursor int, ema time.Duration, samples int, nextReady map[string]time.Time) {
+	if len(s.accounts) > 0 {
+		nextReady = make(map[string]time.Time, len(s.accounts))
+		for _, st := range s.accounts {
+			if !st.nextReadyAt.IsZero() {
+				nextReady[st.account.id] = st.nextReadyAt
+			}
+		}
+	}
+	return s.cursor, s.ema, s.emaSamples, nextReady
 }
 
 func formatWaveStepCN(d time.Duration) string {

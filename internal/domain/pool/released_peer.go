@@ -62,7 +62,7 @@ func RemoveReleasedPeerInTxWithIDs(ctx context.Context, tx *sql.Tx, account, end
 		}
 		ids = append(ids, n.id)
 	}
-	if err := RecalculateAccountBurnRateInTx(ctx, tx, account, string(core.ModeLive), now); err != nil {
+	if err := RecalculateAccountBurnRateInTx(ctx, tx, cleanAccount, string(core.ModeLive), now); err != nil {
 		return nil, err
 	}
 	for _, id := range ids {

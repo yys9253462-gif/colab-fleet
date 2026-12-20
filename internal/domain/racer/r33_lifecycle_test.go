@@ -93,7 +93,7 @@ func TestR33PublicMixed(t *testing.T) {
 func TestR33ShutdownWarningSurvivesLateExit(t *testing.T) {
 	e := newRacerTestEnv(t, nil, nil)
 	id := "pending-release"
-	_, err := e.store.SQL.Exec("INSERT INTO racer_tasks (id,name,status,created_at,mode) VALUES(?,?,'running','2026-01-01T00:00:00Z','live')", id, id)
+	_, err := e.store.SQL.Exec("INSERT INTO racer_tasks (id,name,status,owner_id,created_at,mode) VALUES(?,?,'running',?,'2026-01-01T00:00:00Z','live')", id, id, e.svc.eventSource)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,9 +186,9 @@ func TestR33RetiredSharedLease(t *testing.T) {
 func TestR33WinnerRetryFreshID(t *testing.T) {
 	e := newRacerTestEnv(t, nil, nil)
 	orig := e.store.SQL
-	_, err := orig.Exec(`INSERT INTO racer_tasks(id,name,status,created_at) VALUES('r','r','running','');
+	_, err := orig.Exec(`INSERT INTO racer_tasks(id,name,status,owner_id,created_at) VALUES('r','r','running',?,'');
  INSERT INTO pool_nodes(id,name,account_id,gpu_type,status,colab_endpoint,mode,last_heartbeat_at,created_at,updated_at)
- VALUES('old','old','acc-r1','T4-16GB','orphan','demo','live','','','')`)
+ VALUES('old','old','acc-r1','T4-16GB','orphan','demo','live','','','')`, e.svc.eventSource)
 	if err != nil {
 		t.Fatal(err)
 	}

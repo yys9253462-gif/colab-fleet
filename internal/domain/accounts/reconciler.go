@@ -588,7 +588,7 @@ func (s *Service) resolveReconcileInterval(ctx context.Context) time.Duration {
 	}
 	if s.store != nil && s.store.SQL != nil {
 		var raw string
-		if err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'billing_reconcile_interval_seconds'`).Scan(&raw); err == nil {
+		if err := s.store.Reader().QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'billing_reconcile_interval_seconds'`).Scan(&raw); err == nil {
 			var sec int
 			if json.Unmarshal([]byte(raw), &sec) == nil && sec >= 60 && sec <= 86400 {
 				return time.Duration(sec) * time.Second

@@ -127,7 +127,7 @@ function saveRegionPrefs(prefs: RacerRegionPrefs): void {
   }
 }
 
-function resolveGpuTierId(raw: string): string | null {
+export function resolveGpuTierId(raw: string): string | null {
   const norm = raw.trim().toLowerCase();
   if (!norm) return null;
   const matched = GPU_TIERS.find(
@@ -295,8 +295,8 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
       const maxCap = Math.max(0, ...form.gpuPriority.map(tierMaxVramGB).filter(Number.isFinite));
       return `最低显存 ${minVramGB.value} GB 超出所选档位的最大标称显存（${maxCap} GB），请调低最低显存或勾选更大显存档位。`;
     }
-    if (!Number.isFinite(form.intervalSeconds) || form.intervalSeconds < 1 || form.intervalSeconds > 3600) {
-      return "轮询间隔须为 1 至 3600 秒。";
+    if (!Number.isFinite(form.intervalSeconds) || form.intervalSeconds < 0.5 || form.intervalSeconds > 3600) {
+      return "轮询间隔须为 0.5 至 3600 秒。";
     }
     if (!Number.isInteger(form.maxAttempts) || form.maxAttempts < 0 || form.maxAttempts > 100000) {
       return "最大轮数须为 0 至 100000 的整数，填 0 表示持续抢卡。";

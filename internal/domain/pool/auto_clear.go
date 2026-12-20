@@ -168,9 +168,6 @@ func (s *Service) markVanishedCloudNodesForScan(ctx context.Context, accountID, 
 					return outcome
 				}
 				if secondInfo != nil && !secondInfo.BalanceUnavailable {
-					outcome.hasSecondInventory = true
-					outcome.secondRemotes = secondRemotes
-					outcome.secondInfo = secondInfo
 					if !isCompleteRemoteInventory(secondRemotes, secondSet, secondInfo) {
 						outcome.err = errors.New("二次复核官方用量与实例清单不一致，暂时无法确认离线")
 						return outcome

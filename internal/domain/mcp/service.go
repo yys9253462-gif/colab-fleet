@@ -53,10 +53,20 @@ const (
 	maxMCPResponseBytes = 2 * 1024 * 1024
 	// maxMCPToolFieldBytes exec_code 等工具单文本输出字段（stdout/stderr）安全上限（256 KiB）。
 	maxMCPToolFieldBytes = 256 * 1024
-	// maxAnonAuthOverflowInflight 1024 封禁表全满时为新来源合法格式 sk-nexus- 密钥预留的有界应急并发槽位。
+	// maxAnonAuthOverflowInflight 1024 封禁表全满时为单网段新来源合法格式 sk-nexus- 密钥预留的有界应急并发槽位。
 	maxAnonAuthOverflowInflight = 4
-	// maxAnonAuthOverflowFailsPerWindow 应急保护通道每分钟允许的失败上限，防攻击者伪造 sk-nexus- 前缀穿透查库。
+	// maxAnonAuthOverflowFailsPerWindow 应急保护通道单粗粒度网段（IPv4 /24 或 IPv6 /48）每分钟允许的失败上限，防伪造 sk-nexus- 跨网段全局饿死。
 	maxAnonAuthOverflowFailsPerWindow = 16
+	// maxAnonAuthOverflowSubnets 应急保护通道最多跟踪的粗粒度网段数量。
+	maxAnonAuthOverflowSubnets = 512
+	// verifiedKeyCacheTTL 已验证合法密钥的短期正缓存有效期，满表期间免受同网段伪造密钥溢出计数波及。
+	verifiedKeyCacheTTL = 60 * time.Second
+	// maxVerifiedKeyCacheEntries 已验证合法密钥正缓存最大条目数。
+	maxVerifiedKeyCacheEntries = 2048
+	// maxVerifiedKeyOverflowInflight 正缓存命中应急直通并发上限。
+	maxVerifiedKeyOverflowInflight = 64
+	// maxMCP403PerKeyPerWindow 已识别有效密钥因缺少 mcp 作用域返回 403 时的按 keyID 独立每分钟上限（不连坐共享 NAT 出口 IP）。
+	maxMCP403PerKeyPerWindow = 60
 )
 
 // ErrWriteScopeRequired 表示当前密钥仅拥有只读权限（mcp_read），被禁止调用写操作或远端触达工具。
@@ -309,6 +319,39 @@ type anonAuthBucket struct {
 	inflight    int
 }
 
+type overflowSubnetBucket struct {
+	windowStart time.Time
+	fails       int
+	inflight    int
+}
+
+// mcpOverflowSubnetKey 将来源 IP 归并为粗粒度网段（IPv4 /24、IPv6 /48），
+// 用于 1024 封禁表全满应急通道按网段隔离伪造 sk-nexus-* 密钥失败，杜绝单一网段刷爆饿死其他网段合法智能体。
+func mcpOverflowSubnetKey(source string) string {
+	clean := strings.Trim(strings.TrimSpace(source), "[]")
+	if clean == "" {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(clean)
+	if err != nil {
+		return clean
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return addr.String()
+	}
+	if addr.Is4() {
+		if pfx, pErr := addr.Prefix(24); pErr == nil {
+			return pfx.String()
+		}
+		return addr.String()
+	}
+	if pfx, pErr := addr.WithZone("").Prefix(48); pErr == nil {
+		return pfx.String()
+	}
+	return addr.String()
+}
+
 // anonAuthRateLimiter 在 POST /mcp 鉴权查库前按来源 IP 对高频匿名/无效密钥探测实施前置限流，
 // 并限制单来源同时在途查库的并发槽位，阻断突发高并发扫描同时穿透查库。
 type anonAuthRateLimiter struct {
@@ -317,9 +360,9 @@ type anonAuthRateLimiter struct {
 	maxPerIP         int
 	maxInflight      int
 	perIP            map[string]anonAuthBucket
-	overflowStart    time.Time
-	overflowFails    int
-	overflowInflight int
+	overflowBySubnet map[string]*overflowSubnetBucket
+	verifiedKeyCache map[string]time.Time
+	verifiedInflight int
 }
 
 func newAnonAuthRateLimiter(maxPerIP int) *anonAuthRateLimiter {
@@ -327,10 +370,98 @@ func newAnonAuthRateLimiter(maxPerIP int) *anonAuthRateLimiter {
 		maxPerIP = maxAnonAuthAttemptsPerIPPerWindow
 	}
 	return &anonAuthRateLimiter{
-		maxPerIP:    maxPerIP,
-		maxInflight: maxAnonAuthInflightPerIP,
-		perIP:       make(map[string]anonAuthBucket),
+		maxPerIP:         maxPerIP,
+		maxInflight:      maxAnonAuthInflightPerIP,
+		perIP:            make(map[string]anonAuthBucket),
+		overflowBySubnet: make(map[string]*overflowSubnetBucket),
+		verifiedKeyCache: make(map[string]time.Time),
 	}
+}
+
+func (l *anonAuthRateLimiter) recordVerifiedKey(rawKey string) {
+	if l == nil {
+		return
+	}
+	clean := strings.TrimSpace(rawKey)
+	if !hasPlausibleGatewayKey(clean) {
+		return
+	}
+	keyHash := core.HashToken(clean)
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.verifiedKeyCache == nil {
+		l.verifiedKeyCache = make(map[string]time.Time)
+	}
+	if _, exists := l.verifiedKeyCache[keyHash]; !exists && len(l.verifiedKeyCache) >= maxVerifiedKeyCacheEntries {
+		for k, exp := range l.verifiedKeyCache {
+			if !exp.After(now) {
+				delete(l.verifiedKeyCache, k)
+			}
+		}
+		if len(l.verifiedKeyCache) >= maxVerifiedKeyCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range l.verifiedKeyCache {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey != "" {
+				delete(l.verifiedKeyCache, oldestKey)
+			}
+		}
+	}
+	l.verifiedKeyCache[keyHash] = now.Add(verifiedKeyCacheTTL)
+}
+
+func (l *anonAuthRateLimiter) isVerifiedKeyLocked(rawKey string, now time.Time) bool {
+	if rawKey == "" || len(l.verifiedKeyCache) == 0 {
+		return false
+	}
+	keyHash := core.HashToken(strings.TrimSpace(rawKey))
+	exp, ok := l.verifiedKeyCache[keyHash]
+	if !ok {
+		return false
+	}
+	if !exp.After(now) {
+		delete(l.verifiedKeyCache, keyHash)
+		return false
+	}
+	return true
+}
+
+func (l *anonAuthRateLimiter) evictOverflowSubnetLocked(now time.Time) bool {
+	if len(l.overflowBySubnet) < maxAnonAuthOverflowSubnets {
+		return true
+	}
+	for k, b := range l.overflowBySubnet {
+		if b.inflight == 0 && now.Sub(b.windowStart) >= unauthAuditWindow {
+			delete(l.overflowBySubnet, k)
+		}
+	}
+	if len(l.overflowBySubnet) < maxAnonAuthOverflowSubnets {
+		return true
+	}
+	var victim string
+	var victimFails int
+	var victimStart time.Time
+	for k, b := range l.overflowBySubnet {
+		if b.inflight > 0 || b.fails >= maxAnonAuthOverflowFailsPerWindow {
+			continue
+		}
+		if victim == "" || b.fails < victimFails || (b.fails == victimFails && b.windowStart.Before(victimStart)) {
+			victim = k
+			victimFails = b.fails
+			victimStart = b.windowStart
+		}
+	}
+	if victim == "" {
+		return false
+	}
+	delete(l.overflowBySubnet, victim)
+	return true
 }
 
 func (l *anonAuthRateLimiter) now() time.Time {
@@ -423,6 +554,14 @@ func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed boo
 }
 
 func (l *anonAuthRateLimiter) acquireWithKeyHint(source string, hasPlausibleKey bool) (bool, int, func(failed bool)) {
+	return l.acquireInternal(source, "", hasPlausibleKey)
+}
+
+func (l *anonAuthRateLimiter) acquireForKey(source, rawKey string) (bool, int, func(failed bool)) {
+	return l.acquireInternal(source, rawKey, hasPlausibleGatewayKey(rawKey))
+}
+
+func (l *anonAuthRateLimiter) acquireInternal(source, rawKey string, hasPlausibleKey bool) (bool, int, func(failed bool)) {
 	noop := func(bool) {}
 	if l == nil || l.maxPerIP <= 0 {
 		return true, 0, noop
@@ -455,34 +594,81 @@ func (l *anonAuthRateLimiter) acquireWithKeyHint(source string, hasPlausibleKey 
 		}
 	} else {
 		if !l.evictOneUnblockedLocked(now) {
-			// 全表 1024 槽均被活跃封禁源占满时，对不在封禁表中且携带合法格式 sk-nexus- 密钥的新来源开放有界应急槽位，
-			// 防止公网分布式扫描导致合法智能体被全局饿死；匿名探测或已封禁来源一律继续 429 拦截。
+			// 全表 1024 槽均被活跃封禁源占满时：
+			// 1. 已验证合法密钥（命中 60s 正缓存）直接走独立在途护栏放行，彻底免受任何伪造 sk-nexus-* 溢出计数影响；
+			// 2. 未命中正缓存但具备 sk-nexus- 最小格式特征的新来源，按来源粗粒度网段（IPv4 /24、IPv6 /48）独立分桶限流，
+			//    防止单一网段伪造密钥刷满失败饿死其他网段的合法智能体。
+			if l.isVerifiedKeyLocked(rawKey, now) {
+				if l.verifiedInflight >= maxVerifiedKeyOverflowInflight {
+					return false, 1, noop
+				}
+				l.verifiedInflight++
+				var verifiedOnce sync.Once
+				return true, 0, func(failed bool) {
+					verifiedOnce.Do(func() {
+						l.mu.Lock()
+						defer l.mu.Unlock()
+						if l.verifiedInflight > 0 {
+							l.verifiedInflight--
+						}
+						if failed && rawKey != "" {
+							delete(l.verifiedKeyCache, core.HashToken(strings.TrimSpace(rawKey)))
+						}
+					})
+				}
+			}
 			if !hasPlausibleKey {
 				return false, l.earliestBlockedBackoffLocked(now), noop
 			}
-			if l.overflowStart.IsZero() || now.Sub(l.overflowStart) >= unauthAuditWindow {
-				l.overflowStart = now
-				l.overflowFails = 0
+			if l.overflowBySubnet == nil {
+				l.overflowBySubnet = make(map[string]*overflowSubnetBucket)
 			}
-			if l.overflowInflight >= maxAnonAuthOverflowInflight || l.overflowFails >= maxAnonAuthOverflowFailsPerWindow {
+			subnet := mcpOverflowSubnetKey(source)
+			sb, sExists := l.overflowBySubnet[subnet]
+			if !sExists {
+				if !l.evictOverflowSubnetLocked(now) {
+					return false, l.earliestBlockedBackoffLocked(now), noop
+				}
+				sb = &overflowSubnetBucket{windowStart: now}
+				l.overflowBySubnet[subnet] = sb
+			} else if now.Sub(sb.windowStart) >= unauthAuditWindow {
+				sb.windowStart = now
+				sb.fails = 0
+			}
+			if sb.inflight >= maxAnonAuthOverflowInflight || sb.fails >= maxAnonAuthOverflowFailsPerWindow {
 				return false, l.earliestBlockedBackoffLocked(now), noop
 			}
-			l.overflowInflight++
+			sb.inflight++
 			var overflowOnce sync.Once
 			return true, 0, func(failed bool) {
 				overflowOnce.Do(func() {
 					doneNow := l.now()
 					l.mu.Lock()
 					defer l.mu.Unlock()
-					if l.overflowInflight > 0 {
-						l.overflowInflight--
-					}
-					if l.overflowStart.IsZero() || doneNow.Sub(l.overflowStart) >= unauthAuditWindow {
-						l.overflowStart = doneNow
-						l.overflowFails = 0
+					cur, ok := l.overflowBySubnet[subnet]
+					if !ok {
+						if !failed {
+							return
+						}
+						if !l.evictOverflowSubnetLocked(doneNow) {
+							return
+						}
+						cur = &overflowSubnetBucket{windowStart: doneNow}
+						l.overflowBySubnet[subnet] = cur
+					} else {
+						if cur.inflight > 0 {
+							cur.inflight--
+						}
+						if doneNow.Sub(cur.windowStart) >= unauthAuditWindow {
+							cur.windowStart = doneNow
+							cur.fails = 0
+						}
 					}
 					if failed {
-						l.overflowFails++
+						cur.fails++
+					}
+					if cur.fails == 0 && cur.inflight == 0 {
+						delete(l.overflowBySubnet, subnet)
 					}
 				})
 			}
@@ -601,6 +787,7 @@ type Service struct {
 	logRequest          RequestLogger
 	defaultMode         core.RuntimeMode
 	anonAuthLimiter     *anonAuthRateLimiter
+	forbiddenKeyLimiter *anonAuthRateLimiter
 	unauthAudit         *unauthAuditLimiter
 	expiredKeyAudit     *unauthAuditLimiter
 	deniedAudit         *unauthAuditLimiter
@@ -609,11 +796,12 @@ type Service struct {
 	droppedRejectAudits atomic.Int64
 }
 
-// WithAnonAuthRateLimit 覆盖单来源 IP 每分钟匿名/无效鉴权尝试上限（默认 60；供高敏部署或单测收紧）。
+// WithAnonAuthRateLimit 覆盖单来源 IP 每分钟匿名/无效鉴权尝试上限（默认 60；供高敏部署或单测收紧），并同步对齐单密钥 403 独立频控上限。
 func WithAnonAuthRateLimit(maxPerIP int) Option {
 	return func(s *Service) {
 		if maxPerIP > 0 {
 			s.anonAuthLimiter = newAnonAuthRateLimiter(maxPerIP)
+			s.forbiddenKeyLimiter = newAnonAuthRateLimiter(maxPerIP)
 		}
 	}
 }
@@ -621,13 +809,14 @@ func WithAnonAuthRateLimit(maxPerIP int) Option {
 // NewService 初始化原生模型上下文协议服务。
 func NewService(store *db.Store, opts ...Option) *Service {
 	s := &Service{
-		store:           store,
-		defaultMode:     core.ModeLive,
-		anonAuthLimiter: newAnonAuthRateLimiter(maxAnonAuthAttemptsPerIPPerWindow),
-		unauthAudit:     newUnauthAuditLimiter(),
-		expiredKeyAudit: newScopedAuditLimiter(maxIdentifiedRejectAuditPerKeyPerWindow, maxIdentifiedRejectAuditGlobalPerWindow),
-		deniedAudit:     newScopedAuditLimiter(maxIdentifiedRejectAuditPerKeyPerWindow, maxIdentifiedRejectAuditGlobalPerWindow),
-		unauthWriteSem:  make(chan struct{}, 1),
+		store:               store,
+		defaultMode:         core.ModeLive,
+		anonAuthLimiter:     newAnonAuthRateLimiter(maxAnonAuthAttemptsPerIPPerWindow),
+		forbiddenKeyLimiter: newAnonAuthRateLimiter(maxMCP403PerKeyPerWindow),
+		unauthAudit:         newUnauthAuditLimiter(),
+		expiredKeyAudit:     newScopedAuditLimiter(maxIdentifiedRejectAuditPerKeyPerWindow, maxIdentifiedRejectAuditGlobalPerWindow),
+		deniedAudit:         newScopedAuditLimiter(maxIdentifiedRejectAuditPerKeyPerWindow, maxIdentifiedRejectAuditGlobalPerWindow),
+		unauthWriteSem:      make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -648,7 +837,33 @@ func (s *Service) acquireAnonAuthAttemptForKey(source, rawKey string) (bool, int
 	if s == nil || s.anonAuthLimiter == nil {
 		return true, 0, func(bool) {}
 	}
-	return s.anonAuthLimiter.acquireWithKeyHint(source, hasPlausibleGatewayKey(rawKey))
+	return s.anonAuthLimiter.acquireForKey(source, rawKey)
+}
+
+func (s *Service) recordVerifiedGatewayKey(rawKey string) {
+	if s == nil || s.anonAuthLimiter == nil {
+		return
+	}
+	s.anonAuthLimiter.recordVerifiedKey(rawKey)
+}
+
+// checkForbiddenRawKey 在鉴权查库前按凭证哈希核验该低权限密钥是否已触发 403 独立限流，
+// 既在查库前阻断重复 403 滥用，又与来源 IP 桶彻底隔离绝不连坐共享 NAT 下其他合法密钥。
+func (s *Service) checkForbiddenRawKey(rawKey string) (bool, int) {
+	clean := strings.TrimSpace(rawKey)
+	if s == nil || s.forbiddenKeyLimiter == nil || clean == "" {
+		return true, 0
+	}
+	return s.forbiddenKeyLimiter.allow("key403:" + core.HashToken(clean))
+}
+
+// recordForbiddenRawKey 记录单次已识别合法密钥因缺少 mcp 作用域触发的 403（按凭证哈希隔离计数，不污染共享 NAT 出口 IP 桶）。
+func (s *Service) recordForbiddenRawKey(rawKey string) {
+	clean := strings.TrimSpace(rawKey)
+	if s == nil || s.forbiddenKeyLimiter == nil || clean == "" {
+		return
+	}
+	s.forbiddenKeyLimiter.recordFailure("key403:" + core.HashToken(clean))
 }
 
 func (s *Service) allowAnonAuthAttempt(source string) (bool, int) {
@@ -851,7 +1066,7 @@ func buildStaticToolsSchema() []ToolDefinition {
 				"properties": map[string]any{
 					"node_id":         map[string]any{"type": "string", "maxLength": 128, "description": "目标节点编号"},
 					"language":        map[string]any{"type": "string", "enum": []string{"bash", "python"}, "default": "bash"},
-					"code":            map[string]any{"type": "string", "maxLength": 131072, "description": "待执行命令或代码（上限 128 KiB）"},
+					"code":            map[string]any{"type": "string", "maxLength": 131072, "maxBytes": 131072, "description": "待执行命令或代码（上限 128 KiB）"},
 					"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
 				},
 				"required":             []string{"node_id", "code"},
@@ -875,7 +1090,7 @@ func buildStaticToolsSchema() []ToolDefinition {
 						},
 						"description": "优先显卡型号顺序（最多 16 项，单项不超过 64 字符，自动去重），如 [\"G4-Blackwell-96GB\",\"A100-80GB\",\"L4\"]",
 					},
-					"holder": map[string]any{"type": "string", "maxLength": 128, "description": "可选独占锁持有人标识（留空则不加独占锁）"},
+					"holder": map[string]any{"type": "string", "maxLength": 64, "description": "可选独占锁持有人标识（留空则不加独占锁，上限 64 字符）"},
 				},
 				"additionalProperties": false,
 			},
@@ -887,7 +1102,7 @@ func buildStaticToolsSchema() []ToolDefinition {
 				"type": "object",
 				"properties": map[string]any{
 					"node_id": map[string]any{"type": "string", "maxLength": 128, "description": "目标算力节点编号"},
-					"holder":  map[string]any{"type": "string", "maxLength": 128, "description": "必填锁持有人标识（仅在当前持有人匹配时解除，严禁省略持有人强解他人独占锁）"},
+					"holder":  map[string]any{"type": "string", "maxLength": 64, "description": "必填锁持有人标识（上限 64 字符，仅在当前持有人匹配时解除，严禁省略持有人强解他人独占锁）"},
 					"reason":  map[string]any{"type": "string", "maxLength": 512, "description": "解除独占锁原因说明"},
 				},
 				"required":             []string{"node_id", "holder"},
@@ -904,7 +1119,7 @@ func buildStaticToolsSchema() []ToolDefinition {
 					"action":       map[string]any{"type": "string", "enum": []string{"unlock", "stop"}, "description": "动作类型：unlock=仅解除独占锁并保留节点与模型（须传 holder）；stop=停机回收节点并级联下线全部模型"},
 					"confirm_stop": map[string]any{"type": "boolean", "default": false, "description": "高危停机二次确认开关：设为 true（或 action=\"stop\" 且未传 confirm_stop=false）才允许真正停机回收并下线全部模型"},
 					"force":        map[string]any{"type": "boolean", "default": false, "description": "停机时是否强制忽略独占锁回收释放（仅停机动作生效，禁止与 action=\"unlock\" 混用）"},
-					"holder":       map[string]any{"type": "string", "maxLength": 128, "description": "锁持有人标识（仅在 action=\"unlock\" 时必填，禁止与停机动作混用）"},
+					"holder":       map[string]any{"type": "string", "maxLength": 64, "description": "锁持有人标识（上限 64 字符，仅在 action=\"unlock\" 时必填，禁止与停机动作混用）"},
 					"reason":       map[string]any{"type": "string", "maxLength": 512, "description": "停机回收或解除独占锁说明"},
 				},
 				"required":             []string{"node_id"},

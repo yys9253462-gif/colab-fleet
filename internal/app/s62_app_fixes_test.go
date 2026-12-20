@@ -167,6 +167,9 @@ func TestS62RacerReviewRecoveredCardDedupeSidecarAndNotFound(t *testing.T) {
 		}
 		info := &colab.CCUInfo{CurrentBalance: 500, ConsumptionRateHourly: 0, AssignmentsCount: 0}
 		err := reviewCLIWithOpChecker(t.Context(), req, &out, nil, info, cliPublicOpChecker{
+			localSessions: map[string]colab.CLIListedSession{
+				cliName: {Name: cliName, Endpoint: realEP, Accelerator: "A100"},
+			},
 			checkOp: func(context.Context, string, string) (colab.PublicOperationStatus, *colab.ListedAssignment, error) {
 				return colab.PublicOperationStatusSucceeded, &colab.ListedAssignment{
 					Endpoint:        realEP,

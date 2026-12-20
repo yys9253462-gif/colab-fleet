@@ -35,6 +35,7 @@ interface GeneratedImageItem {
   id: string;
   src: string;
   isBlob: boolean;
+  model: string;
   prompt: string;
   revisedPrompt?: string;
   enhancerModel?: string;
@@ -122,15 +123,11 @@ let isUnmounted = false;
 const MAX_SEED_INT32 = 2147483647;
 const isSdxlTurbo = computed(() => /sdxl[-_]?turbo/i.test(props.model || ""));
 const isFlux3Model = computed(() => /flux[-_]?3[-_]?image/i.test(props.model || ""));
-// FLUX.3 运行时在显存低于 34 GB（如默认推荐卡 L4-24GB）时会摘除内置 9B 扩写器，自动模式需显式回退站内对话模型避免双向跳过。
+// FLUX.3 运行时在显存低于 34 GB（如默认推荐卡 L4-24GB）时会摘除内置 9B 扩写器；自动模式留空交由后端熔断与最低延迟选路。
 const flux3BuiltinEnhancerDisabled = computed(
   () => isFlux3Model.value && typeof props.nodeVramGb === "number" && props.nodeVramGb > 0 && props.nodeVramGb < 34
 );
-const autoFallbackChatModel = computed(() =>
-  flux3BuiltinEnhancerDisabled.value && (props.onlineChatModels?.length || 0) > 0
-    ? props.onlineChatModels![0]
-    : ""
-);
+const hasOnlineChatModels = computed(() => (props.onlineChatModels?.length || 0) > 0);
 const hasOverride = computed(() => Boolean(
   size.value || steps.value !== null || count.value !== null ||
   negativePrompt.value.trim() || guidanceScale.value.trim() || seed.value.trim() || enhancePrompt.value
@@ -185,8 +182,14 @@ watch(
 watch(
   () => props.model,
   (next, prev) => {
-    if (prev && next !== prev) {
+    if (prev && prev.trim() && next !== prev) {
       enhancerModel.value = "";
+      if (abortCtrl) {
+        abortCtrl.abort();
+        abortCtrl = null;
+        stopTimer();
+        loading.value = false;
+      }
     }
   }
 );
@@ -294,6 +297,32 @@ async function generateImage(): Promise<void> {
     return;
   }
 
+  const cleanNeg = negativePrompt.value.trim();
+  const cleanGs = guidanceScale.value.trim();
+  let parsedGs: number | undefined;
+  if (cleanGs) {
+    const gsNum = Number(cleanGs);
+    if (!Number.isFinite(gsNum) || gsNum < 0 || gsNum > 30) {
+      errorText.value = "引导系数 CFG 须在 0 ~ 30 之间，留空将跟随模型默认最优值。";
+      return;
+    }
+    parsedGs = gsNum;
+  }
+  const cleanSeed = seed.value.trim();
+  let parsedSeed: number | undefined;
+  if (cleanSeed) {
+    if (!/^\d+$/.test(cleanSeed)) {
+      errorText.value = `随机种子 Seed 须为 0 ~ ${MAX_SEED_INT32} 之间的整数，留空则每次随机。`;
+      return;
+    }
+    const seedNum = Number(cleanSeed);
+    if (!Number.isSafeInteger(seedNum) || seedNum < 0 || seedNum > MAX_SEED_INT32) {
+      errorText.value = `随机种子 Seed 须为 0 ~ ${MAX_SEED_INT32} 之间的整数，留空则每次随机。`;
+      return;
+    }
+    parsedSeed = seedNum;
+  }
+
   loading.value = true;
   errorText.value = "";
   startTimer();
@@ -303,20 +332,15 @@ async function generateImage(): Promise<void> {
   let lastHttpStatus = 0;
 
   try {
-    const cleanNeg = negativePrompt.value.trim();
-    const gsNum = guidanceScale.value.trim() ? Number(guidanceScale.value.trim()) : NaN;
-    const seedNum = seed.value.trim() ? Number(seed.value.trim()) : NaN;
-    const effectiveEnhancerModel =
-      enhancePrompt.value
-        ? enhancerModel.value.trim() || autoFallbackChatModel.value
-        : "";
+    // 仅在用户显式指定扩写对话模型时传 prompt_enhancer_model；自动模式留空交由后端自动避开熔断节点并按最低延迟优选。
+    const effectiveEnhancerModel = enhancePrompt.value ? enhancerModel.value.trim() : "";
     const params: Record<string, unknown> = {
       ...(size.value ? { size: size.value } : {}),
       ...(count.value !== null && count.value > 0 ? { n: count.value } : {}),
       ...(steps.value !== null && steps.value > 0 ? { steps: steps.value } : {}),
       ...(cleanNeg ? { negative_prompt: cleanNeg } : {}),
-      ...(Number.isFinite(gsNum) && gsNum >= 0 && gsNum <= 30 ? { guidance_scale: gsNum } : {}),
-      ...(Number.isFinite(seedNum) && seedNum >= 0 && seedNum <= MAX_SEED_INT32 ? { seed: Math.round(seedNum) } : {}),
+      ...(parsedGs !== undefined ? { guidance_scale: parsedGs } : {}),
+      ...(parsedSeed !== undefined ? { seed: parsedSeed } : {}),
       ...(enhancePrompt.value ? { enhance_prompt: true } : {}),
       ...(effectiveEnhancerModel ? { prompt_enhancer_model: effectiveEnhancerModel } : {})
     };
@@ -341,7 +365,7 @@ async function generateImage(): Promise<void> {
       } catch {
         parsedErr = null;
       }
-      throw new Error(translateHttpError(res.status, parsedErr, raw));
+      throw new Error(translateHttpError(res.status, parsedErr, raw, "/v1/images/generations"));
     }
 
     const parsed = JSON.parse(raw) as {
@@ -373,6 +397,7 @@ async function generateImage(): Promise<void> {
             id: `img-${Date.now()}-${idx}`,
             src,
             isBlob,
+            model,
             prompt,
             ...(rev && rev !== prompt ? { revisedPrompt: rev } : {}),
             ...(enhMeta?.enhancer_model ? { enhancerModel: enhMeta.enhancer_model } : {}),
@@ -440,7 +465,7 @@ function downloadImage(item: GeneratedImageItem): void {
   const a = document.createElement("a");
   if (!item.isBlob && !isSafeHttpUrl(item.src)) return;
   a.href = item.src;
-  a.download = buildReadableDownloadName("星穹绘图", props.model, item.prompt, "png");
+  a.download = buildReadableDownloadName("星穹绘图", item.model, item.prompt, "png");
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -564,18 +589,20 @@ onBeforeUnmount(() => {
           class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 leading-relaxed text-amber-800 dark:text-amber-200"
         >
           {{
-            autoFallbackChatModel || enhancerModel.trim()
-              ? `当前承载节点（${nodeGpuType || `${nodeVramGb} GB 显存`}）低于 34 GB，FLUX.3 内置 9B 扩写器已自动停用；已改用站内在线对话模型「${enhancerModel.trim() || autoFallbackChatModel}」完成扩写。`
+            enhancerModel.trim()
+              ? `当前承载节点（${nodeGpuType || `${nodeVramGb} GB 显存`}）低于 34 GB，FLUX.3 内置 9B 扩写器已自动停用；已改用指定对话模型「${enhancerModel.trim()}」完成扩写。`
+              : hasOnlineChatModels
+              ? `当前承载节点（${nodeGpuType || `${nodeVramGb} GB 显存`}）低于 34 GB，FLUX.3 内置 9B 扩写器已自动停用；将由后端自动避开熔断节点并择最低延迟的站内在线对话模型代为扩写。`
               : `当前承载节点（${nodeGpuType || `${nodeVramGb} GB 显存`}）低于 34 GB，FLUX.3 内置 9B 扩写器已自动停用；站内暂无在线对话模型可代为扩写，本次将按原提示词直出（可先部署轻量对话模型或换用 ≥40 GB 显卡）。`
           }}
         </p>
-        <label v-if="enhancePrompt && (onlineChatModels?.length || 0) > 0" class="block space-y-1">
+        <label v-if="enhancePrompt && hasOnlineChatModels" class="block space-y-1">
           <span class="text-nexus-muted">指定扩写对话模型（可选）</span>
           <select v-model="enhancerModel" class="nexus-select py-1">
             <option value="">
               {{
                 flux3BuiltinEnhancerDisabled
-                  ? `自动改用站内对话模型（${autoFallbackChatModel}）`
+                  ? "自动改用最快的站内在线对话模型（后端自动避开熔断节点）"
                   : "自动选用原厂扩写器或最快的在线对话模型"
               }}
             </option>

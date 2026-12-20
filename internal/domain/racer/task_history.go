@@ -139,7 +139,7 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 	}
 
 	if res.DeletedTasks > 0 || res.ClearedEvents > 0 {
-		s.writeAudit(ctx, actor, "racer.clear_history", "", "ok", res.Message, core.UTCNowISO())
+		s.writeAudit(ctx, actor, "racer.clear_history", "racer_tasks:"+normalizeEventMode(string(targetMode), s.mode), "ok", res.Message, core.UTCNowISO())
 	}
 	return res, nil
 }
@@ -245,7 +245,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		        CASE WHEN COALESCE(review_json, '') LIKE '%"StaggerAccounts":true%' THEN 1 ELSE 0 END
 		 FROM racer_tasks
 		 WHERE mode = ?
-		 ORDER BY created_at DESC, id DESC LIMIT ?`,
+		 ORDER BY CASE WHEN `+runningTaskSQL+` OR `+PendingWinnerSQL+` THEN 0 ELSE 1 END ASC, created_at DESC, id DESC LIMIT ?`,
 		string(mode), limit,
 	)
 	if err != nil {
@@ -266,24 +266,32 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		if len(items) == 0 || t.isRunning() {
 			capLogs = listRecentTaskMaxLogs
 		}
-		t.Truncated = logsTruncated(t.Logs, capLogs)
+		t.Truncated = t.Truncated || logsTruncated(t.Logs, capLogs)
 		t.Logs = taskLogTail(t.Logs, capLogs)
 		items = append(items, t)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// 最新一条若已结束，读到的是 12 条尾部，补读全量日志后截到 60 条供终端回看。
-	if len(items) > 0 && !items[0].isRunning() && len(items[0].Logs) >= listHistoryTaskMaxLogs {
-		var full string
-		if err := reader.QueryRowContext(ctx, `SELECT logs_json FROM racer_tasks WHERE id = ?`, items[0].ID).Scan(&full); err != nil {
-			return nil, err
+	// 最新一条已结束任务（活跃任务置顶后可能位于其后）读到的是 12 条尾部，补读全量日志后截到 60 条供终端回看。
+	for i := range items {
+		if items[i].isRunning() {
+			continue
 		}
-		var logs []RacerLogEntry
-		if json.Unmarshal([]byte(full), &logs) == nil {
-			items[0].Truncated = logsTruncated(logs, listRecentTaskMaxLogs)
-			items[0].Logs = taskLogTail(logs, listRecentTaskMaxLogs)
+		if len(items[i].Logs) >= listHistoryTaskMaxLogs {
+			var full string
+			if err := reader.QueryRowContext(ctx, `SELECT logs_json FROM racer_tasks WHERE id = ?`, items[i].ID).Scan(&full); err != nil {
+				return nil, err
+			}
+			var logs []RacerLogEntry
+			if json.Unmarshal([]byte(full), &logs) == nil {
+				items[i].Truncated = items[i].Truncated || logsTruncated(logs, listRecentTaskMaxLogs)
+				items[i].Logs = taskLogTail(logs, listRecentTaskMaxLogs)
+			} else {
+				items[i].Truncated = true
+			}
 		}
+		break
 	}
 	return items, nil
 }

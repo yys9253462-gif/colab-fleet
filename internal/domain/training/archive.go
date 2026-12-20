@@ -173,7 +173,7 @@ func localArchiveSize(dir string, spec ModelSpec, expected int64) (int64, error)
 	}
 	var bytes int64
 	for _, file := range []string{spec.WeightFile, spec.ConfigFile} {
-		info, err := os.Stat(filepath.Join(dir, file))
+		info, err := os.Lstat(filepath.Join(dir, file))
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
 		}

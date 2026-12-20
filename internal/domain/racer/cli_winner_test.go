@@ -13,7 +13,7 @@ func TestCLIWinnerKeepsSessionWhenSyncHasAlreadySeenTheInstance(t *testing.T) {
 		VALUES('observed','observed','acc-r1','T4-16GB','running','fixture-endpoint','live',?,?,?)`, now, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,created_at) VALUES('task-cli','fixture','running',?)", now); err != nil {
+	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,owner_id,created_at) VALUES('task-cli','fixture','running',?,?)", env.svc.eventSource, now); err != nil {
 		t.Fatal(err)
 	}
 	result := &AllocateResult{ManagedCLI: true, Mode: "live", GPUType: "T4-16GB", ColabEndpoint: "fixture-endpoint", CLISessionName: "owned"}

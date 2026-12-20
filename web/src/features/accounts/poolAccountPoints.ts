@@ -2,7 +2,15 @@ import type { components } from "@/shared/api/schema.generated";
 import { nodeStartInfo } from "./nodeRelease";
 
 type Account = components["schemas"]["AccountOut"];
-type Node = components["schemas"]["PoolNodeOut"];
+type Node = components["schemas"]["PoolNodeOut"] & {
+  zero_cu_t4?: boolean;
+};
+
+// 识别 0 CU 免费标准 T4：优先消费后端 zero_cu_t4 标记，兼容旧版接口下 cu_per_hour === 0 的 T4 节点
+function isFreeZeroCuT4(node: Node): boolean {
+  if (node.zero_cu_t4 === true) return true;
+  return node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || "").trim());
+}
 
 export interface AccountPoints {
   alias: string;
@@ -39,7 +47,13 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
 
   let rate = 0;
   for (const node of active) {
-    if (!validAmount(node.cu_per_hour) || node.cu_per_hour === 0) {
+    if (!validAmount(node.cu_per_hour)) {
+      result.estimateNote = "待核对费率";
+      if (account.cu_balance === 0) result.estimated = 0;
+      return result;
+    }
+    if (node.cu_per_hour === 0) {
+      if (isFreeZeroCuT4(node)) continue;
       result.estimateNote = "待核对费率";
       if (account.cu_balance === 0) result.estimated = 0;
       return result;
@@ -61,6 +75,7 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
   }
   let consumed = 0;
   for (const node of active) {
+    if (node.cu_per_hour === 0 && isFreeZeroCuT4(node)) continue;
     const { at: started, exact } = nodeStartInfo(node, now);
     if (started !== null && !exact && started > observedAt) {
       result.estimateNote = "待同步";

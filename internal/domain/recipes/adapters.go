@@ -64,6 +64,7 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		ToolCallParser:  toolParser,
 		ReasoningParser: reasoningParser,
 		TrustRemoteCode: extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		EstimatedDiskGB: recipe.EstimatedDiskGB,
 	})
 }
 
@@ -86,16 +87,17 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	// BUG-V2-10：同时兼容 ngl 与内置清单中使用的 gpu_layers 参数名
 	ngl := extractIntParamAny(mergedParams, recipe.WorkflowJSON, []string{"ngl", "gpu_layers"}, 99)
 	return runtimes.RenderLlamaLauncher(runtimes.LlamaParams{
-		CardStart:    started,
-		ModelID:      modelID,
-		QuantTag:     quantTag,
-		CtxSize:      ctxSize,
-		NGL:          ngl,
-		Port:         port,
-		HFEndpoint:   hfEndpoint,
-		HFToken:      hfToken,
-		ChatTemplate: extractStringParam(mergedParams, recipe.WorkflowJSON, "chat_template", ""),
-		DisableJinja: extractBoolParam(mergedParams, "disable_jinja") || extractBoolParam(recipe.WorkflowJSON, "disable_jinja"),
+		CardStart:       started,
+		ModelID:         modelID,
+		QuantTag:        quantTag,
+		CtxSize:         ctxSize,
+		NGL:             ngl,
+		Port:            port,
+		HFEndpoint:      hfEndpoint,
+		HFToken:         hfToken,
+		ChatTemplate:    extractStringParam(mergedParams, recipe.WorkflowJSON, "chat_template", ""),
+		DisableJinja:    extractBoolParam(mergedParams, "disable_jinja") || extractBoolParam(recipe.WorkflowJSON, "disable_jinja"),
+		EstimatedDiskGB: recipe.EstimatedDiskGB,
 	})
 }
 
@@ -129,6 +131,16 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 	if err := catalog.ValidateInferenceSteps(modelID, steps); err != nil {
 		return "", err
 	}
+	defaultFrames := 49
+	if d.Modality == "video" && catalog.ValidateInferenceFrames(modelID, defaultFrames) != nil {
+		defaultFrames = 124
+	}
+	frames := extractIntParam(mergedParams, recipe.WorkflowJSON, "frames", defaultFrames)
+	if d.Modality == "video" {
+		if err := catalog.ValidateInferenceFrames(modelID, frames); err != nil {
+			return "", err
+		}
+	}
 	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
 		Modality:        d.Modality,
 		CardStart:       started,
@@ -136,7 +148,7 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
 		Port:            extractPort(mergedParams, recipe.WorkflowJSON, defaultPort),
 		Steps:           steps,
-		Frames:          extractIntParam(mergedParams, recipe.WorkflowJSON, "frames", 49),
+		Frames:          frames,
 		FPS:             extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 24),
 		Resolution:      extractStringParam(mergedParams, recipe.WorkflowJSON, "resolution", defaultRes),
 		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
@@ -144,6 +156,7 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
 		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		EstimatedDiskGB: recipe.EstimatedDiskGB,
 	})
 }
 
@@ -171,6 +184,7 @@ func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[strin
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
 		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		EstimatedDiskGB: recipe.EstimatedDiskGB,
 	})
 }
 
@@ -269,10 +283,49 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 		} else if asrEngine == "qwen3_asr" {
 			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
 		}
-		renderedCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
+		renderedCmd = "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"\n" +
+			fmt.Sprintf("export NEXUS_REQUIRED_DISK_GB=\"%.1f\"\n", maxFloat(0, recipe.EstimatedDiskGB)) +
+			"export NEXUS_CURRENT_REPO=\"$MODEL_ID\"\n" +
+			runtimes.DiskReclaimScript() + "\n" +
+			"_nexus_disk_reclaim\n" +
+			"command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
 			"_nexus_asr_dir_usable() {\n" +
 			"  local d=\"$1\"\n" +
 			"  [ -n \"$d\" ] && [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ -O \"$d\" ] && [ -w \"$d\" ]\n" +
+			"}\n" +
+			"_nexus_asr_py_safe() {\n" +
+			"  local root=\"$1\" py=\"$1/bin/python\"\n" +
+			"  [ ! -L \"$root\" ] && [ -d \"$root\" ] && [ -O \"$root\" ] || return 1\n" +
+			"  [ ! -L \"$root/bin\" ] && [ -d \"$root/bin\" ] && [ -O \"$root/bin\" ] || return 1\n" +
+			"  [ ! -L \"$root/pyvenv.cfg\" ] && [ -f \"$root/pyvenv.cfg\" ] || return 1\n" +
+			"  [ -x \"$py\" ] || return 1\n" +
+			"  python3 - \"$root\" \"$py\" <<'__NEXUS_ASR_PY_CHK__'\n" +
+			"import os, stat, sys\n" +
+			"from pathlib import Path\n" +
+			"root, py = Path(sys.argv[1]), Path(sys.argv[2])\n" +
+			"uid = os.getuid() if hasattr(os, 'getuid') else None\n" +
+			"for d in (root, root / 'bin'):\n" +
+			"    if d.is_symlink() or not d.is_dir(): sys.exit(1)\n" +
+			"    st = d.lstat()\n" +
+			"    if uid is not None and (st.st_uid != uid or (st.st_mode & 0o022) != 0): sys.exit(1)\n" +
+			"cur = py\n" +
+			"for _ in range(16):\n" +
+			"    lst = cur.lstat()\n" +
+			"    if uid is not None and lst.st_uid not in (0, uid): sys.exit(1)\n" +
+			"    if not stat.S_ISLNK(lst.st_mode): break\n" +
+			"    nxt = Path(os.readlink(cur))\n" +
+			"    cur = nxt if nxt.is_absolute() else (cur.parent / nxt)\n" +
+			"else:\n" +
+			"    sys.exit(1)\n" +
+			"real_py, real_root, host_py = py.resolve(), root.resolve(), Path(sys.executable).resolve()\n" +
+			"st_r, st_rp = real_py.stat(), real_py.parent.lstat()\n" +
+			"if not real_py.is_file() or not os.access(real_py, os.X_OK): sys.exit(1)\n" +
+			"if uid is not None and (st_r.st_uid not in (0, uid) or (st_r.st_mode & 0o002) != 0): sys.exit(1)\n" +
+			"if uid is not None and (st_rp.st_uid not in (0, uid) or (st_rp.st_mode & 0o002) != 0): sys.exit(1)\n" +
+			"in_venv = real_root in real_py.parents\n" +
+			"trusted_sys = real_py == host_py or (real_py.name.startswith('python') and str(real_py).startswith(('/usr/', '/bin/', '/opt/', str(Path.home() / '.local/share/uv/'))))\n" +
+			"sys.exit(0 if (in_venv or trusted_sys) else 1)\n" +
+			"__NEXUS_ASR_PY_CHK__\n" +
 			"}\n" +
 			"_nexus_asr_pick_base() {\n" +
 			"  if [ ! -L \"/opt/nexus-envs\" ]; then\n" +
@@ -284,9 +337,16 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			"      return 0\n" +
 			"    fi\n" +
 			"  fi\n" +
-			"  local fb=\"$HOME/.local/opt/nexus-envs\"\n" +
-			"  if [ -L \"$fb\" ]; then echo '[语音转写] 严重拦截：回退环境目录为符号链接' >&2; exit 1; fi\n" +
-			"  mkdir -p \"$fb\" 2>/dev/null || true\n" +
+			"  local _ah=\"${HOME:-}\"\n" +
+			"  while [ \"$_ah\" != \"/\" ] && [ \"${_ah%/}\" != \"$_ah\" ]; do _ah=\"${_ah%/}\"; done\n" +
+			"  if [ -z \"$_ah\" ] || [ \"$_ah\" = \"/\" ] || [ -L \"$_ah\" ] || [ ! -d \"$_ah\" ] || [ ! -O \"$_ah\" ]; then echo '[语音转写] 严重拦截：主目录存在符号链接或属主异常' >&2; exit 1; fi\n" +
+			"  local fb=\"$_ah/.local/opt/nexus-envs\"\n" +
+			"  for _ad in \"$_ah/.local\" \"$_ah/.local/opt\" \"$fb\"; do\n" +
+			"    if [ -L \"$_ad\" ]; then echo '[语音转写] 严重拦截：回退环境父目录存在符号链接' >&2; exit 1; fi\n" +
+			"    [ -e \"$_ad\" ] || mkdir -m 700 \"$_ad\" 2>/dev/null || true\n" +
+			"    if [ ! -d \"$_ad\" ] || [ -L \"$_ad\" ] || [ ! -O \"$_ad\" ]; then echo '[语音转写] 严重拦截：回退环境目录属主异常或不可用' >&2; exit 1; fi\n" +
+			"  done\n" +
+			"  chmod 700 \"$fb\" 2>/dev/null || true\n" +
 			"  if ! _nexus_asr_dir_usable \"$fb\"; then echo '[语音转写] 严重拦截：无法创建可写的独立虚拟环境目录' >&2; exit 1; fi\n" +
 			"  printf '%s' \"$fb\"\n" +
 			"}\n" +
@@ -317,10 +377,24 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			"  echo '[语音转写] 严重拦截：虚拟环境目录存在符号链接或属主异常' >&2\n" +
 			"  exit 1\n" +
 			"fi\n" +
-			"if [ ! -f \"$NEXUS_ASR_ENV_ROOT/.nexus_venv_ready\" ] || [ ! -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || [ -L \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || ! \"$NEXUS_ASR_ENV_ROOT/bin/python\" -c \"import sys, pip\" >/dev/null 2>&1; then\n" +
+			"_nexus_asr_venv_usable() {\n" +
+			"  [ -f \"$NEXUS_ASR_ENV_ROOT/.nexus_venv_ready\" ] && _nexus_asr_py_safe \"$NEXUS_ASR_ENV_ROOT\" \\\n" +
+			"    && \"$NEXUS_ASR_ENV_ROOT/bin/python\" -c \"import sys\" >/dev/null 2>&1 \\\n" +
+			"    && { \"$NEXUS_ASR_ENV_ROOT/bin/python\" -m pip --version >/dev/null 2>&1 || command -v uv >/dev/null 2>&1; }\n" +
+			"}\n" +
+			"if ! _nexus_asr_venv_usable; then\n" +
 			"  rm -rf \"$NEXUS_ASR_ENV_ROOT\"\n" +
-			"  python3 -m venv --system-site-packages \"$NEXUS_ASR_ENV_ROOT\" || { echo '[语音转写] 创建独立隔离虚拟环境失败（拒绝污染宿主机环境）' >&2; exit 1; }\n" +
-			"  if [ ! -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || [ -L \"$NEXUS_ASR_ENV_ROOT/bin/python\" ] || [ ! -O \"$NEXUS_ASR_ENV_ROOT\" ]; then\n" +
+			"  _asr_host_py=\"$(command -v python3)\"\n" +
+			"  _asr_created=0\n" +
+			"  if command -v uv >/dev/null 2>&1; then\n" +
+			"    if uv venv --system-site-packages --python \"$_asr_host_py\" --seed \"$NEXUS_ASR_ENV_ROOT\" || uv venv --system-site-packages --python \"$_asr_host_py\" \"$NEXUS_ASR_ENV_ROOT\"; then _asr_created=1; fi\n" +
+			"  fi\n" +
+			"  if [ \"$_asr_created\" -eq 0 ]; then\n" +
+			"    if python3 -m venv --system-site-packages \"$NEXUS_ASR_ENV_ROOT\" || { rm -rf \"$NEXUS_ASR_ENV_ROOT\" && command -v uv >/dev/null 2>&1 && python3 -m venv --system-site-packages --without-pip \"$NEXUS_ASR_ENV_ROOT\"; }; then _asr_created=1; fi\n" +
+			"  fi\n" +
+			"  if [ \"$_asr_created\" -eq 0 ]; then echo '[语音转写] 创建独立隔离虚拟环境失败（拒绝污染宿主机环境）' >&2; exit 1; fi\n" +
+			"  chmod 700 \"$NEXUS_ASR_ENV_ROOT\" \"$NEXUS_ASR_ENV_ROOT/bin\" 2>/dev/null || true\n" +
+			"  if ! _nexus_asr_py_safe \"$NEXUS_ASR_ENV_ROOT\"; then\n" +
 			"    echo '[语音转写] 虚拟环境可执行文件校验失败' >&2; exit 1\n" +
 			"  fi\n" +
 			"  touch \"$NEXUS_ASR_ENV_ROOT/.nexus_venv_ready\"\n" +
@@ -328,9 +402,16 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			"NEXUS_ASR_PY=\"$NEXUS_ASR_ENV_ROOT/bin/python\"\n" +
 			"export VIRTUAL_ENV=\"$NEXUS_ASR_ENV_ROOT\"\n" +
 			"export PATH=\"$NEXUS_ASR_ENV_ROOT/bin:$PATH\"\n" +
+			runtimes.RenderVenvTorchCompatInstall("NEXUS_ASR_ENV_ROOT", "NEXUS_ASR_PY") + "\n" +
 			"NEXUS_ASR_CUDA_BEFORE=$(\"$NEXUS_ASR_PY\" -c \"import torch; print(1 if torch.cuda.is_available() else 0)\" 2>/dev/null || echo 0)\n" +
 			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "; from fastapi.dependencies.utils import ensure_multipart_is_installed; ensure_multipart_is_installed()" + extraVerCheck + "\" >/dev/null 2>&1; then\n" +
-			"  \"$NEXUS_ASR_PY\" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
+			"  if \"$NEXUS_ASR_PY\" -m pip --version >/dev/null 2>&1; then\n" +
+			"    \"$NEXUS_ASR_PY\" -m pip install --disable-pip-version-check --no-input --upgrade-strategy only-if-needed fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
+			"  elif command -v uv >/dev/null 2>&1; then\n" +
+			"    uv pip install --python \"$NEXUS_ASR_PY\" fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
+			"  else\n" +
+			"    echo '[语音转写] 虚拟环境缺少 pip 且未安装 uv，无法补装转写依赖' >&2; exit 1\n" +
+			"  fi\n" +
 			"fi\n" +
 			"if [ \"$NEXUS_ASR_CUDA_BEFORE\" = \"1\" ]; then\n" +
 			"  \"$NEXUS_ASR_PY\" -c \"import torch; assert torch.cuda.is_available()\" || { echo '[语音转写] 严重拦截：依赖安装后 torch CUDA 异常' >&2; exit 1; }\n" +
@@ -413,6 +494,9 @@ func renderCustomStartCommand(rawCmd, modelID string, port int, mergedParams map
 			numericKeys[k] = true
 		}
 	}
+	if strings.HasPrefix(strings.TrimSpace(modelID), "-") {
+		return "", fmt.Errorf("参数 model_id 不能以连字符 '-' 开头，已拦截选项参数注入")
+	}
 	if strings.ContainsAny(modelID, customUnquotedForbiddenChars) && placeholderAppearsUnquoted(renderedCmd, "{model_id}") {
 		return "", fmt.Errorf("参数 model_id 含非法空白或通配符字符，已安全拦截")
 	}
@@ -454,6 +538,9 @@ func renderCustomStartCommand(rawCmd, modelID string, port int, mergedParams map
 		if isNumeric || placeholderAppearsUnquoted(renderedCmd, placeholder) {
 			if strings.ContainsAny(safeVal, customUnquotedForbiddenChars) {
 				return "", fmt.Errorf("参数 %s 含空白、通配符或括号元字符，已拦截命令行参数注入", ck)
+			}
+			if !isNumeric && strings.HasPrefix(strings.TrimSpace(safeVal), "-") {
+				return "", fmt.Errorf("参数 %s 为未加引号的非数值占位符，不能以连字符 '-' 开头，已拦截选项参数注入", ck)
 			}
 		}
 		pairs = append(pairs, placeholder, safeVal)
@@ -596,8 +683,10 @@ func resolveModelName(recipe RecipeOut, params map[string]any) string {
 		}
 	}
 	if recipe.WorkflowJSON != nil {
-		if v := strings.TrimSpace(toString(recipe.WorkflowJSON["model_id"])); v != "" {
-			return v
+		for _, k := range []string{"model_id", "model_name"} {
+			if v := strings.TrimSpace(toString(recipe.WorkflowJSON[k])); v != "" {
+				return v
+			}
 		}
 	}
 	if strings.TrimSpace(recipe.ModelRepo) != "" {
@@ -703,6 +792,9 @@ func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlacehol
 			payload["input"] = "你好，这是一段基于参考录音克隆生成的语音测试。"
 			payload["voice"] = "<在「我的音色」保存的克隆音色名>"
 			presetTip = "该克隆模型必须绑定参考录音：请先在「我的音色」上传 3～15 秒 WAV 录音，并将保存的音色名填入 voice 字段（缺少参考录音将返回 422）。"
+		case strings.Contains(lowModel, "drama-3"):
+			payload["input"] = "欢迎收听全链路有声剧播报。[laugh] 今天的剧情高能反转即将揭晓！"
+			presetTip = "Fish Audio Drama 3 由 SGLang Omni（/v1/audio/speech）提供高表现力多情感有声剧与声音克隆合成，需算力 >= 8.0 显卡（如 A100-80GB / G4-Blackwell-96GB），支持在 input 中直接使用情感标签。"
 		case strings.Contains(lowModel, "moss-tts-v1.5"):
 			payload["input"] = "欢迎收听今天的有声书节目。[pause 1.2s] 我们马上进入正题。"
 			payload["instructions"] = "沉稳磁性的播客男声，节奏舒缓自然"

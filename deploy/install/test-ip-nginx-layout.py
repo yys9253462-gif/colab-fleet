@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
-source_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+default_script = pathlib.Path(__file__).resolve().parents[2] / "install.sh"
+script_path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else default_script
+source_text = script_path.read_text(encoding="utf-8")
 layout = source_text.split("\nnginx_layout() {\n", 1)[1]
 command, body = layout.split("<<'PY'\n", 1)
 script = compile(body.split("\nPY\n", 1)[0], "install.sh/nginx_layout", "exec")

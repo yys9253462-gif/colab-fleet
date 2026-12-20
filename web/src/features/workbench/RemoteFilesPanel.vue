@@ -35,6 +35,7 @@ interface RemoteFileItem {
   name: string;
   path: string;
   is_dir: boolean;
+  is_symlink?: boolean;
   size: number;
   modified_at: string;
 }
@@ -44,6 +45,9 @@ interface RemoteFilesListRes {
   path: string;
   items: RemoteFileItem[] | null;
   total: number;
+  total_entries?: number;
+  truncated?: boolean;
+  skipped_invalid?: number;
 }
 
 interface FileVersion {
@@ -87,6 +91,9 @@ const ui = useUiStore();
 
 const currentPath = ref("");
 const items = ref<RemoteFileItem[]>([]);
+const dirTotalEntries = ref<number | null>(null);
+const dirTruncated = ref(false);
+const dirSkippedInvalid = ref(0);
 const loading = ref(false);
 const errorText = ref("");
 const filterKeyword = ref("");
@@ -205,6 +212,9 @@ const filteredItems = computed(() => {
 
 function isBinaryOrTooLarge(item: RemoteFileItem): string | null {
   if (item.is_dir) return null;
+  if (item.is_symlink) {
+    return `「${item.name}」是符号链接，受工作区沙箱限制暂不支持在线阅读、编辑或下载，请在交互终端中查看指向路径。`;
+  }
   if (BINARY_EXT_PATTERN.test(item.name)) {
     return `「${item.name}」为模型权重、压缩包或音视频二进制文件，不支持在线文本编辑，建议通过交互终端处理。`;
   }
@@ -214,10 +224,18 @@ function isBinaryOrTooLarge(item: RemoteFileItem): string | null {
   return null;
 }
 
+function buildSymlinkInspectCommand(path: string): string {
+  const escaped = path.replace(/'/g, "'\\''");
+  return `ls -ld -- '${escaped}'`;
+}
+
 async function loadDir(targetPath: string): Promise<void> {
   const mySeq = ++dirReqSeq;
   if (!props.nodeId || !props.canAccess) {
     items.value = [];
+    dirTotalEntries.value = null;
+    dirTruncated.value = false;
+    dirSkippedInvalid.value = 0;
     currentPath.value = "";
     loading.value = false;
     errorText.value = "";
@@ -225,6 +243,9 @@ async function loadDir(targetPath: string): Promise<void> {
   }
   loading.value = true;
   errorText.value = "";
+  dirTotalEntries.value = null;
+  dirTruncated.value = false;
+  dirSkippedInvalid.value = 0;
   try {
     const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
     const res = await apiFetch<RemoteFilesListRes>(
@@ -234,6 +255,9 @@ async function loadDir(targetPath: string): Promise<void> {
     const resolvedPath = (res.path || targetPath).replace(/^\/+|\/+$/g, "");
     currentPath.value = resolvedPath;
     items.value = res.items || [];
+    dirTotalEntries.value = typeof res.total_entries === "number" ? res.total_entries : items.value.length;
+    dirTruncated.value = Boolean(res.truncated);
+    dirSkippedInvalid.value = typeof res.skipped_invalid === "number" && res.skipped_invalid > 0 ? res.skipped_invalid : 0;
     if (resolvedPath) {
       recentDirs.value = [resolvedPath, ...recentDirs.value.filter((d) => d !== resolvedPath)].slice(0, 3);
     }
@@ -559,7 +583,14 @@ async function saveFileContent(confirmed?: FileVersion): Promise<void> {
             editorMode.value = "edit";
             ui.notify("info", "远端文件已不存在，草稿已保留", "可更改路径或重新保存，仅在目标不存在时创建。");
           } else {
-            ui.notify("error", "版本冲突，暂时无法读取新版，请保留草稿后重试");
+            const readReason = readError instanceof Error && readError.message.trim()
+              ? readError.message.trim()
+              : "远端可能已被替换为目录、符号链接、二进制文件或超过 2 MiB 上限";
+            ui.notify(
+              "error",
+              "版本冲突，无法读取远端新版内容",
+              `${readReason}（草稿已保留，可更换路径保存或前往交互终端核对）`
+            );
           }
         } finally {
           if (readingConflict.value === session) readingConflict.value = undefined;
@@ -787,7 +818,22 @@ async function confirmDelete(): Promise<void> {
         </button>
       </div>
       <span class="font-mono text-[10px] text-nexus-muted tabular-nums">
-        {{ dirStats.dirs }} 文件夹 · {{ dirStats.files }} 文件 · 共 {{ formatBytes(dirStats.totalBytes) }}
+        {{ dirStats.dirs }} 文件夹 · {{ dirStats.files }} 文件 · 共 {{ formatBytes(dirStats.totalBytes) }}<template v-if="dirTruncated && dirTotalEntries !== null">（仅展示前 {{ items.length }} / 共 {{ dirTotalEntries }} 项）</template>
+      </span>
+    </div>
+
+    <div
+      v-if="canAccess && (dirTruncated || dirSkippedInvalid > 0)"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+    >
+      <span>
+        <template v-if="dirTruncated">
+          当前目录条目较多（共 {{ dirTotalEntries ?? items.length }} 项），为保障流畅浏览已截断展示前 {{ items.length }} 项。
+        </template>
+        <template v-if="dirSkippedInvalid > 0">
+          已跳过 {{ dirSkippedInvalid }} 条非 UTF-8 异常编码文件名。
+        </template>
+        如需浏览完整目录，建议改用交互终端排查。
       </span>
     </div>
 
@@ -865,10 +911,16 @@ async function confirmDelete(): Promise<void> {
                 <Folder v-if="item.is_dir" class="h-4 w-4 shrink-0 text-amber-500" />
                 <FileCode2 v-else class="h-4 w-4 shrink-0 text-sky-500" />
                 <span class="file-name">{{ item.name }}</span>
+                <span
+                  v-if="item.is_symlink"
+                  class="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                >
+                  软链
+                </span>
               </button>
             </td>
             <td class="whitespace-nowrap px-2.5 py-2 text-right font-mono text-[11px] text-nexus-muted tabular-nums sm:px-3">
-              {{ item.is_dir ? "--" : formatBytes(item.size) }}
+              {{ item.is_dir || item.is_symlink ? "--" : formatBytes(item.size) }}
             </td>
             <td class="hidden whitespace-nowrap px-3 py-2 font-mono text-[11px] text-nexus-muted sm:table-cell">
               {{ item.modified_at ? formatShortTime(item.modified_at) : "--" }}
@@ -877,6 +929,16 @@ async function confirmDelete(): Promise<void> {
               <div class="inline-flex items-center gap-1.5 sm:gap-1">
                 <CopyButton :text="item.path" label="路径" toast-target="远端路径" variant="ghost" size="xs" class="hidden sm:inline-flex" />
                 <button
+                  v-if="item.is_symlink"
+                  type="button"
+                  title="符号链接不穿透沙箱读取，点击前往交互终端查看链接目标"
+                  class="inline-flex min-h-[36px] items-center rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-800 hover:bg-amber-500/20 dark:text-amber-200 sm:min-h-[28px] sm:px-2 sm:py-0.5"
+                  @click="emit('inspect-in-terminal', buildSymlinkInspectCommand(item.path))"
+                >
+                  终端查看
+                </button>
+                <button
+                  v-else
                   type="button"
                   class="inline-flex min-h-[36px] items-center rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text hover:border-sky-500/40 sm:min-h-[28px] sm:px-2 sm:py-0.5"
                   @click="void openItem(item)"
@@ -884,7 +946,7 @@ async function confirmDelete(): Promise<void> {
                   {{ item.is_dir ? "进入" : "查看" }}<span class="hidden sm:inline">{{ item.is_dir ? "" : "/编辑" }}</span>
                 </button>
                 <button
-                  v-if="!item.is_dir && !isBinaryOrTooLarge(item)"
+                  v-if="!item.is_dir && !item.is_symlink && !isBinaryOrTooLarge(item)"
                   type="button"
                   :disabled="downloadingFiles.has(downloadKey(nodeId, item.path))"
                   :aria-busy="downloadingFiles.has(downloadKey(nodeId, item.path))"

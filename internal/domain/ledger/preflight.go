@@ -46,9 +46,10 @@ type preflightCacheEntry struct {
 	lockouts  int
 }
 
-// InvalidatePreflightCache 主动清空系统体检 5 秒微缓存（供配置变更或单测调用）。
+// InvalidatePreflightCache 主动清空系统体检 5 秒微缓存并递增代际，阻断并发在途的旧模式体检结果回填污染缓存。
 func (s *Service) InvalidatePreflightCache() {
 	s.preflightMu.Lock()
+	s.preflightCacheGen++
 	s.preflightCache = nil
 	s.preflightMu.Unlock()
 }
@@ -122,13 +123,20 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		lockouts = s.lockoutCounterFn()
 	}
 
-	// 仅在非自定义测试时钟且未要求强刷时尝试命中 5 秒微缓存（锁定数变化自动失效）。
-	if !fresh && !s.customNow {
+	// 仅在非自定义测试时钟且未要求强刷时尝试命中 5 秒微缓存（锁定数变化或模式不匹配自动失效）。
+	var cacheGen uint64
+	if !s.customNow {
 		realNow := time.Now()
 		s.preflightMu.Lock()
-		if entry, ok := s.preflightCache[mode]; ok && realNow.Before(entry.expiresAt) && entry.lockouts == lockouts {
-			s.preflightMu.Unlock()
-			return clonePreflightReport(entry.report), nil
+		cacheGen = s.preflightCacheGen
+		if !fresh {
+			if entry, ok := s.preflightCache[mode]; ok &&
+				realNow.Before(entry.expiresAt) &&
+				entry.lockouts == lockouts &&
+				entry.report.Mode == mode {
+				s.preflightMu.Unlock()
+				return clonePreflightReport(entry.report), nil
+			}
 		}
 		s.preflightMu.Unlock()
 	}
@@ -221,13 +229,19 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 
 	if s.store == nil || s.store.Dialect != db.DialectPostgres {
 		if s.settings.DBPath != "" {
-			if fi, err := os.Stat(s.settings.DBPath); err == nil {
-				report.DBSizeBytes = fi.Size()
+			// SE-OPS-12③：SQLite WAL 模式下实时写入大量停留在 -wal/-shm，三者体积一并计入避免体检低报。
+			var total int64
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				if fi, err := os.Stat(s.settings.DBPath + suffix); err == nil && fi.Mode().IsRegular() {
+					total += fi.Size()
+				}
 			}
+			report.DBSizeBytes = total
 		}
 	}
 
-	// SQL 2：单次往返合并算力来源、代理池、在线/游离节点与活跃部署/密钥统计（严禁吞错返回假零结果或写入缓存）。
+	// SQL 2：单次往返合并算力来源、代理池、在线/游离节点与活跃部署统计（严禁吞错返回假零结果或写入缓存）。
+	// S64-A29-03：真实云端模式下排除既无网页凭据又无已注册 CLI 环境的空壳账号，与新手引导口径对齐。
 	var (
 		activeAccs, sshNodes         int
 		enabledProxies, healthyProxy int
@@ -237,23 +251,53 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	if stateErr := tx.QueryRowContext(
 		ctx,
 		`SELECT
-		   (SELECT COUNT(1) FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid')),
+		   (SELECT COUNT(1) FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid')
+		      AND (? = 'simulation'
+		           OR credentials_encrypted <> ''
+		           OR EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status = 'registered' AND e.id = accounts.cli_profile_dir AND e.account_id = accounts.id))),
 		   (SELECT COUNT(1) FROM pool_nodes WHERE source_type = 'ssh' AND mode = ? AND status IN ('running','warm')),
 		   (SELECT COUNT(1) FROM proxy_nodes WHERE enabled = 1),
 		   (SELECT COUNT(1) FROM proxy_nodes WHERE enabled = 1 AND last_test_ok = 1),
 		   (SELECT COUNT(1) FROM pool_nodes WHERE mode = ? AND status IN ('running', 'warm')),
 		   (SELECT COUNT(1) FROM pool_nodes WHERE mode = ? AND status = 'orphan'),
-		   (SELECT COUNT(1) FROM recipe_deployments WHERE mode = ? AND status = 'running'),
-		   (SELECT COUNT(1) FROM gateway_keys WHERE enabled = 1)`,
-		mode, mode, mode, mode,
+		   (SELECT COUNT(1) FROM recipe_deployments WHERE mode = ? AND status = 'running')`,
+		mode, mode, mode, mode, mode,
 	).Scan(
 		&activeAccs, &sshNodes,
 		&enabledProxies, &healthyProxy,
 		&onlineNodes, &orphanNodes,
-		&runningDeps, &activeKeys,
+		&runningDeps,
 	); stateErr != nil {
 		return report, fmt.Errorf("读取系统运行态统计失败: %w", stateErr)
 	}
+	// S64-A29-03：活跃网关密钥必须排除已过期密钥与非当前运行模式的固定模型密钥。
+	keyRows, keyErr := tx.QueryContext(
+		ctx,
+		`SELECT COALESCE(expires_at, '') FROM gateway_keys WHERE enabled = 1 AND (COALESCE(fixed_mode, '') = '' OR fixed_mode = ?)`,
+		mode,
+	)
+	if keyErr != nil {
+		return report, fmt.Errorf("读取系统活跃网关密钥失败: %w", keyErr)
+	}
+	for keyRows.Next() {
+		var rawExp string
+		if scanErr := keyRows.Scan(&rawExp); scanErr != nil {
+			keyRows.Close()
+			return report, fmt.Errorf("读取网关密钥有效期失败: %w", scanErr)
+		}
+		exp := strings.TrimSpace(rawExp)
+		if exp != "" {
+			if expTime, ok := parseLedgerTimelineUTC(exp); ok && !expTime.After(now) {
+				continue
+			}
+		}
+		activeKeys++
+	}
+	if keyRowsErr := keyRows.Err(); keyRowsErr != nil {
+		keyRows.Close()
+		return report, fmt.Errorf("读取系统活跃网关密钥失败: %w", keyRowsErr)
+	}
+	keyRows.Close()
 
 	// SQL 3：只统计活跃且余额已公开账号的临期批次，读取失败时不缓存空结果。
 	amount, accounts, err := s.preflightExpiryWithReader(ctx, tx, now)
@@ -283,7 +327,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	} else {
 		report.Checks = append(report.Checks, PreflightCheckItem{
 			Key: "admin_security", Label: "管理员口令安全", Status: "fail",
-			Detail: "管理员口令尚未初始化或仍为默认口令，请尽快修改", ActionRoute: "/settings",
+			Detail: "管理员口令尚未初始化或仍为默认口令，请尽快修改", ActionRoute: "/settings?tab=security",
 		})
 	}
 
@@ -371,7 +415,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 			report.ExpiringSoonCU, report.ExpiringAccountsCount, report.LockedSourcesCount, report.RecentFailedLogins)
 		route := "/accounts"
 		if report.LockedSourcesCount > 0 {
-			route = "/settings"
+			route = "/settings?tab=security"
 		}
 		report.Checks = append(report.Checks, PreflightCheckItem{
 			Key: "risk_guard", Label: "安全登录与临期守卫", Status: "warn",
@@ -409,13 +453,16 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 
 	if !s.customNow {
 		s.preflightMu.Lock()
-		if s.preflightCache == nil {
-			s.preflightCache = make(map[string]preflightCacheEntry, 2)
-		}
-		s.preflightCache[mode] = preflightCacheEntry{
-			report:    clonePreflightReport(report),
-			expiresAt: time.Now().Add(preflightCacheTTL),
-			lockouts:  lockouts,
+		// 仅当体检期间未发生设置/模式切换失效时才回填缓存，防止模式切换瞬间的并发旧体检污染 5 秒缓存窗口。
+		if s.preflightCacheGen == cacheGen {
+			if s.preflightCache == nil {
+				s.preflightCache = make(map[string]preflightCacheEntry, 2)
+			}
+			s.preflightCache[mode] = preflightCacheEntry{
+				report:    clonePreflightReport(report),
+				expiresAt: time.Now().Add(preflightCacheTTL),
+				lockouts:  lockouts,
+			}
 		}
 		s.preflightMu.Unlock()
 	}

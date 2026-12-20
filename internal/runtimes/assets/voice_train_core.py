@@ -410,7 +410,7 @@ def pip_ensure(pkg, module):
     with contextlib.suppress(Exception):
         __import__(module); return
     uv, in_venv = shutil.which("uv"), sys.prefix != getattr(sys, "base_prefix", sys.prefix)
-    cmd = ([uv, "pip", "install", "-q", "--upgrade-strategy", "only-if-needed", "--python", sys.executable] + ([] if in_venv else ["--system"]) + [pkg]) if uv else [sys.executable, "-m", "pip", "install", "-q", "--upgrade-strategy", "only-if-needed", pkg]
+    cmd = ([uv, "pip", "install", "-q", "--python", sys.executable] + ([] if in_venv else ["--system"]) + [pkg]) if uv else [sys.executable, "-m", "pip", "install", "-q", "--upgrade-strategy", "only-if-needed", pkg]
     subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=900)
 
 def load_manifest(job):
@@ -447,3 +447,46 @@ def write_runner(job, script_lines):
         runner = f"bash {shlex.quote(str(job / 'runner.sh'))} nexus_train_job > {shlex.quote(str(job / 'train.log'))} 2>&1; echo $? > {shlex.quote(str(job / 'exit_code'))}"
         p = subprocess.Popen(["bash", "-c", runner, "nexus_train_job"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         (job / "train.pid").write_text(str(p.pid))
+
+STAGE_RE = re.compile(r"\[nexus\] stage: (\w+)")
+
+def _read_log_tail(log_path, max_bytes=262144):
+    """有界读取训练日志末尾并倒序回溯最新阶段标记，避免超长 tqdm 刷屏致阶段文案倒退。"""
+    if not log_path.is_file():
+        return "", ""
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size <= max_bytes:
+                txt = fh.read().decode("utf-8", errors="ignore")
+                hits = STAGE_RE.findall(txt)
+                return txt, (hits[-1] if hits else "")
+            pos = max(0, size - max_bytes)
+            fh.seek(pos); tail = fh.read(max_bytes).decode("utf-8", errors="ignore")
+            if (hits := STAGE_RE.findall(tail)): return tail, hits[-1]
+            floor = max(0, size - 16 * 1024 * 1024)
+            while pos > floor:
+                nxt = max(floor, pos - max_bytes)
+                fh.seek(nxt); chunk = fh.read(min(size - nxt, pos - nxt + 128)).decode("utf-8", errors="ignore")
+                if (hits := STAGE_RE.findall(chunk)): return tail, hits[-1]
+                pos = nxt
+            return tail, ""
+    except OSError:
+        return "", ""
+
+def place(src, dst):
+    """大文件优先硬链接（同盘零额外空间），失败再复制；同目录临时文件原子切换防毁损旧权重。"""
+    src_p, dst_p = Path(src), Path(dst)
+    if dst_p.is_symlink(): raise RuntimeError(f"拒绝写入符号链接文件: {dst_p}")
+    with contextlib.suppress(OSError, RuntimeError):
+        if dst_p.exists() and src_p.resolve() == dst_p.resolve(): return
+    tmp = dst_p.with_name(f".{dst_p.name}.{os.getpid()}.tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        try: os.link(src_p, tmp)
+        except OSError: shutil.copy2(src_p, tmp)
+        if os.name == "posix": os.chmod(tmp, 0o600)
+        elif dst_p.exists(): dst_p.unlink(missing_ok=True)
+        os.rename(tmp, dst_p)
+    except BaseException:
+        tmp.unlink(missing_ok=True); raise

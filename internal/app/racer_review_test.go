@@ -335,13 +335,21 @@ func TestReviewRecoveryBindsEndpointAndRejectsMissingBaseline(t *testing.T) {
 	if got, err := bridge.Allocate(t.Context(), req); got != nil || !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) || len(q.Claims) != 1 {
 		t.Fatal("未捕获待核对实例")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "fixture-sessions"), []byte("["+q.Claims[0].Name+"] late-restart | Hardware: G4 | Shape: STANDARD | Variant: GPU\n"), 0600); err != nil {
+	// B03-04：遗失基线时严禁按无名启发式认领未知实例，但对携本任务唯一会话名的具名实例可精确找回止损并保持 Uncertain=true。
+	if err := os.WriteFile(filepath.Join(dir, "fixture-sessions"), []byte("[?] late-anon | Hardware: G4 | Shape: STANDARD | Variant: GPU\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	recovered := newColabRuntimeBridge(app.Store, app.Vault, app.Accounts, app.Tunnels)
-	unsafe, err := recovered.ReviewAllocation(t.Context(), q)
-	if err == nil && (!unsafe.Uncertain || len(unsafe.Owned) > 0) {
-		t.Error("遗失基线仍可认领运行中实例")
+	unsafeAnon, err := recovered.ReviewAllocation(t.Context(), q)
+	if err != nil || !unsafeAnon.Uncertain || len(unsafeAnon.Owned) > 0 {
+		t.Fatalf("遗失基线仍可按无名启发式认领运行中实例：err=%v snap=%+v", err, unsafeAnon)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fixture-sessions"), []byte("["+q.Claims[0].Name+"] late-restart | Hardware: G4 | Shape: STANDARD | Variant: GPU\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unsafeNamed, err := recovered.ReviewAllocation(t.Context(), q)
+	if err != nil || !unsafeNamed.Uncertain || len(unsafeNamed.Owned) != 1 || unsafeNamed.Owned[0].ColabEndpoint != "late-restart" {
+		t.Fatalf("遗失基线对精确具名会话应保持 Uncertain=true 并找回实例止损：err=%v snap=%+v", err, unsafeNamed)
 	}
 	q.Baseline = &before
 	got, err := recovered.ReviewAllocation(t.Context(), q)

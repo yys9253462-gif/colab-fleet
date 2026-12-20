@@ -406,6 +406,7 @@ assert uv_calls == [{"host": "127.0.0.1", "port": 8090}], f"uvicorn 监听绑定
 print("TRANSCRIPTION_SERVER_OK")
 `
 	cmd := exec.Command(py, "-I", "-X", "utf8", "-c", check)
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 	cmd.Stdin = strings.NewReader(TranscriptionServer())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "TRANSCRIPTION_SERVER_OK") {
@@ -530,7 +531,7 @@ sleep() { return 0; }
 
 func TestAuditVoicePathAndCache(t *testing.T) {
 	py := requirePythonForTest(t)
-	cmd := exec.Command(py, "-I", "-c", `
+	cmd := exec.Command(py, "-I", "-X", "utf8", "-c", `
 import sys,ast,tempfile,os,base64
 from pathlib import Path
 from types import SimpleNamespace
@@ -561,13 +562,14 @@ with tempfile.TemporaryDirectory() as td:
 
 func TestAuditSubtitleTimecodes(t *testing.T) {
 	py := requirePythonForTest(t)
-	cmd := exec.Command(py, "-I", "-c", `import sys
+	cmd := exec.Command(py, "-I", "-X", "utf8", "-c", `import sys
 scope={"__name__":"test"}
 exec(sys.stdin.buffer.read().decode('utf-8'),scope)
 f=scope["subtitle"]
 assert f("你好", 1.25, [],False)=="1\n00:00:00,000 --> 00:00:01,250\n你好\n\n"
 assert f("你好", 1.25,[{"timestamp":[0.25,None],"text":"你好"}],True)=="WEBVTT\n\n00:00:00.250 --> 00:00:01.250\n你好\n\n"
 `)
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 	cmd.Stdin = strings.NewReader(TranscriptionServer())
 	if b, e := cmd.CombinedOutput(); e != nil {
 		t.Fatalf("字幕校验失败 %s", b)

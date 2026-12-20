@@ -462,10 +462,22 @@ async function runConnectivityPing(): Promise<void> {
   }
 }
 
+function selectModality(next: TesterModality): void {
+  if (next === modality.value) return;
+  modality.value = next;
+  pingResult.value = null;
+  pingError.value = "";
+  const initMod = props.initialModality || "chat";
+  modelInput.value = next === initMod ? (props.initialModel || "") : "";
+}
+
 function resetDefaults(): void {
   baseUrlInput.value = resolveDefaultBaseUrl();
-  modelInput.value = props.initialModel || "";
+  const initMod = props.initialModality || "chat";
+  modelInput.value = modality.value === initMod ? (props.initialModel || "") : "";
   promptInput.value = "";
+  pingResult.value = null;
+  pingError.value = "";
   streamEnabled.value = true;
   imageSize.value = "1024x1024";
   audioFormat.value = "wav";
@@ -498,7 +510,7 @@ const highlightLang = computed(() =>
             :key="item.key"
             type="button"
             :aria-pressed="modality === item.key"
-            @click="modality = item.key"
+            @click="selectModality(item.key)"
           >
             <MessageSquare v-if="item.key === 'chat'" class="h-3.5 w-3.5" />
             <Layers v-else-if="item.key === 'embeddings'" class="h-3.5 w-3.5" />

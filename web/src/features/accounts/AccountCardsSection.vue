@@ -270,7 +270,34 @@ function balanceBarTone(cu: number): string {
   return "regular";
 }
 
-function formatRunwayHours(cu: number, rate: number): string {
+function canZeroCuT4Account(acc: AccountOut): boolean {
+  return (
+    acc.status === "active" &&
+    !isAccountCooling(acc) &&
+    acc.active_gpu_count === 0 &&
+    acc.role !== "storage" &&
+    acc.cu_balance_reported === true &&
+    acc.cu_balance <= 0 &&
+    (props.simulationMode || Boolean(acc.cli_managed)) &&
+    gpuEligibility(acc, "T4-16GB") !== "denied"
+  );
+}
+
+function isZeroCuBlockedAccount(acc: AccountOut): boolean {
+  return (
+    acc.role !== "storage" &&
+    acc.cu_balance_reported === true &&
+    acc.cu_balance <= 0 &&
+    !canZeroCuT4Account(acc)
+  );
+}
+
+function formatRunwayHours(cu: number, rate: number, backendHours?: number): string {
+  if (typeof backendHours === "number" && Number.isFinite(backendHours) && backendHours >= 0) {
+    if (backendHours <= 0) return "0h";
+    if (backendHours >= 100) return `${Math.round(backendHours)}h`;
+    return `${backendHours.toFixed(1)}h`;
+  }
   if (!Number.isFinite(cu) || cu <= 0 || rate <= 0) return "0h";
   const hours = cu / rate;
   if (hours >= 100) return `${Math.round(hours)}h`;
@@ -525,7 +552,7 @@ function formatRunwayHours(cu: number, rate: number): string {
                 >
                   <span>{{ tier.label }}</span>
                   <span v-if="tier.denied" class="tier-lock"><LockKeyhole class="size-3" aria-hidden="true" />无权限</span>
-                  <strong v-else class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate) }}</strong>
+                  <strong v-else class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate, acc.estimated_hours_by_gpu?.[tier.tier]) }}</strong>
                   <span v-if="tier.recommended" class="sr-only">推荐档位</span>
                 </button>
               </div>
@@ -547,12 +574,36 @@ function formatRunwayHours(cu: number, rate: number): string {
             <button
               v-if="acc.status === 'active' && !cooling" type="button"
               class="lead-action"
-              :disabled="noEligibleTier || acc.active_gpu_count > 0 || acc.role === 'storage'"
-              :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请先在编辑中改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : noEligibleTier ? '当前没有可申请的显卡，请同步账号权限' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
+              :disabled="acc.role === 'storage' || acc.active_gpu_count > 0 || isZeroCuBlockedAccount(acc) || (!canZeroCuT4Account(acc) && noEligibleTier)"
+              :title="
+                acc.role === 'storage'
+                  ? '纯存储号仅用于挂载云盘，如需抢卡请先在编辑中改为算力号或存算一体号'
+                  : acc.active_gpu_count > 0
+                    ? '释放已有显卡后可再次抢卡'
+                    : canZeroCuT4Account(acc)
+                      ? `使用「${displayAlias(acc.alias)}」直达 0 CU 尝试 T4 专属入口`
+                      : isZeroCuBlockedAccount(acc)
+                        ? '当前账号余额为 0 CU，暂不满足免费 T4 尝试条件（需原生命令行授权且具备 T4 权限）'
+                        : noEligibleTier
+                          ? '当前没有可申请的显卡，请同步账号权限'
+                          : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`
+              "
               @click="emit('race-account', { account: acc })"
             >
               <Cpu v-if="acc.active_gpu_count > 0" /><Zap v-else />
-              {{ acc.role === "storage" ? "纯存储号" : acc.active_gpu_count > 0 ? "已有显卡" : noEligibleTier ? "暂无权限" : "去抢卡" }}
+              {{
+                acc.role === "storage"
+                  ? "纯存储号"
+                  : acc.active_gpu_count > 0
+                    ? "已有显卡"
+                    : canZeroCuT4Account(acc)
+                      ? "试免费 T4"
+                      : isZeroCuBlockedAccount(acc)
+                        ? "余额为零"
+                        : noEligibleTier
+                          ? "暂无权限"
+                          : "去抢卡"
+              }}
             </button>
             <button
               v-if="cooling" type="button"

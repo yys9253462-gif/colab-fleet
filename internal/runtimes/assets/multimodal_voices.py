@@ -124,17 +124,18 @@ def _trained_dir(lora_id: str, weight_file: str) -> Path:
         raise HTTPException(status_code=422, detail="训练音色目录异常")
     base = Path(raw_base)
     my_uid = os.getuid() if hasattr(os, "getuid") else None
-    checks = [base]
+    checks = [(base, 0o022)]
     if base.name == "voice_loras" and base.parent.name == "colab-nexus" and base.parent.parent.name == ".cache":
         if base.parent.parent.parent.is_symlink():
             raise HTTPException(status_code=422, detail="训练音色目录异常")
-        checks = [base.parent.parent, base.parent, base]
-    for p in checks:
+        # $HOME/.cache 在标准非 root 默认 umask 002 下为 0775（组可写），仅禁全局可写（0o002）；专属子目录维持 0o022 严检（A25-03）。
+        checks = [(base.parent.parent, 0o002), (base.parent, 0o022), (base, 0o022)]
+    for p, bad_bits in checks:
         if p.is_symlink():
             raise HTTPException(status_code=422, detail="训练音色目录异常")
         if p.exists():
             st = p.lstat()
-            if not p.is_dir() or (my_uid is not None and (st.st_uid != my_uid or (st.st_mode & 0o022) != 0)):
+            if not p.is_dir() or (my_uid is not None and (st.st_uid != my_uid or (st.st_mode & bad_bits) != 0)):
                 raise HTTPException(status_code=422, detail="训练音色目录异常")
     if not base.exists():
         raise HTTPException(status_code=409, detail="lora_missing")
@@ -265,11 +266,22 @@ def _qwen_trained_pipe(lora_id: str) -> Any:
                 pass
     from qwen_tts import Qwen3TTSModel
 
+    q_dtype = _pick_torch_dtype() if cuda else torch.float32
     try:
-        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32, attn_implementation="sdpa")
+        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=q_dtype, attn_implementation="sdpa")
     except TypeError as exc:
-        if "attn_implementation" in str(exc) or "unexpected keyword" in str(exc).lower():
-            pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32)
+        err_l = str(exc).lower()
+        if any(k in err_l for k in ("attn_implementation", "dtype", "unexpected keyword")):
+            try:
+                if "dtype" in err_l:
+                    pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, torch_dtype=q_dtype)
+                else:
+                    pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=q_dtype)
+            except TypeError as exc2:
+                if any(k in str(exc2).lower() for k in ("dtype", "torch_dtype", "device_map", "unexpected keyword")):
+                    pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, torch_dtype=q_dtype) if "torch_dtype" not in str(exc2).lower() else Qwen3TTSModel.from_pretrained(str(d))
+                else:
+                    raise
         else:
             raise
     _QWEN_TRAINED[lora_id] = pipe

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -107,13 +108,18 @@ type Service struct {
 	store            *db.Store
 	sessionTTL       time.Duration
 
-	revisionMu      sync.Mutex
-	limitMu         sync.Mutex
-	failures        map[string][]time.Time
-	lockedUntil     map[string]time.Time
-	privFailures    map[string][]time.Time
-	privLockedUntil map[string]time.Time
-	lastAdminRev    string
+	revisionMu       sync.Mutex
+	lastRevCheckNano atomic.Int64
+	limitMu          sync.Mutex
+	failures         map[string][]time.Time
+	lockedUntil      map[string]time.Time
+	privFailures     map[string][]time.Time
+	privLockedUntil  map[string]time.Time
+	lastAdminRev     string
+
+	lockedCountCacheMu   sync.Mutex
+	lockedCountCachedVal int
+	lockedCountCachedAt  time.Time
 
 	setupMu              sync.Mutex
 	setupSem             chan struct{}
@@ -363,46 +369,94 @@ func (s *Service) SetupAdmin(ctx context.Context, password string) (token string
 	return token, expiresAt, nil
 }
 
+type mainTableSaturatedCtxKey struct{}
+
+// WithMainTableSaturated 标记当前公网登录请求处于主防爆破表高水位保护期：
+// 已由外层极低速全局应急令牌桶限速放行，登录校验阶段不得占用最后 32 个回环/改密急救槽，
+// 若口令正确仍放行签发会话（杜绝远程合法管理员被永久饿死），若口令错误则记录失败审计并直接返回 429。
+func WithMainTableSaturated(ctx context.Context, saturated bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, mainTableSaturatedCtxKey{}, saturated)
+}
+
+func isMainTableSaturated(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(mainTableSaturatedCtxKey{}).(bool)
+	return v
+}
+
 // Login 校验管理员口令并实施滑动窗口防爆破保护。
 func (s *Service) Login(ctx context.Context, password, clientKey string) (token string, expiresAt string, retryAfterSec int, err error) {
 	clientKey = normalizeLimitKey(clientKey)
-	retry, limitErr := s.reserveLoginAttemptCtx(ctx, clientKey)
-	if limitErr != nil {
-		return "", "", 0, limitErr
-	}
-	if retry > 0 {
-		return "", "", retry, &RateLimitError{RetryAfterSeconds: retry}
+	// WithMainTableSaturated 仅由外层守卫在排除了“真直连且无任何转发头的本机回环”之后才注入；
+	// 此处严禁再凭 clientKey == 127.0.0.1 豁免，防止未开 TrustProxyHeaders 时携带 X-Forwarded-For 的本机反代流量绕过保护。
+	saturatedPublic := isMainTableSaturated(ctx)
+	usedPriv := false
+	if saturatedPublic {
+		// 主表处于满 2016 槽高水位保护期：先核验本来源自身是否已锁定，绝不写主表占用最后 32 个急救槽。
+		selfRetry, chkErr := s.checkRateLimitCtx(ctx, clientKey)
+		if chkErr != nil {
+			return "", "", 0, chkErr
+		}
+		if selfRetry > 0 {
+			return "", "", selfRetry, &RateLimitError{RetryAfterSeconds: selfRetry}
+		}
+	} else {
+		retry, priv, limitErr := s.reserveLoginAttemptTracked(ctx, clientKey)
+		if limitErr != nil {
+			return "", "", 0, limitErr
+		}
+		if retry > 0 {
+			return "", "", retry, &RateLimitError{RetryAfterSeconds: retry}
+		}
+		usedPriv = priv
 	}
 
-	var storedHash, storedSalt string
+	releaseOnEarlyExit := func(c context.Context) {
+		if saturatedPublic {
+			return
+		}
+		s.releaseLoginReservationTracked(c, clientKey, usedPriv)
+	}
+
+	var storedHash, storedSalt, updatedAt string
 	scanErr := s.store.Reader().QueryRowContext(
 		ctx,
-		`SELECT password_hash, password_salt FROM admin_auth WHERE id = 1`,
-	).Scan(&storedHash, &storedSalt)
+		`SELECT password_hash, password_salt, updated_at FROM admin_auth WHERE id = 1`,
+	).Scan(&storedHash, &storedSalt, &updatedAt)
 	if errors.Is(scanErr, sql.ErrNoRows) {
-		s.releaseLoginReservationCtx(ctx, clientKey)
+		releaseOnEarlyExit(ctx)
 		return "", "", 0, ErrNotInitialized
 	}
 	if scanErr != nil {
-		s.releaseLoginReservationCtx(ctx, clientKey)
+		releaseOnEarlyExit(ctx)
 		return "", "", 0, fmt.Errorf("读取管理员口令记录失败: %w", scanErr)
 	}
+	s.observeLocalAdminRevision(storedHash, updatedAt)
 
 	// 预检非法控制字符、无效 UTF-8 或超长口令，直接跳过高成本 PBKDF2 并保留失败计次防绕过。
 	verified := false
 	if validateCurrentPasswordInput(password) == nil {
 		releaseHash, slotErr := s.acquirePBKDF2Slot(ctx)
 		if slotErr != nil {
-			s.releaseLoginReservationCtx(ctx, clientKey)
+			releaseOnEarlyExit(ctx)
 			return "", "", 0, slotErr
 		}
 		verified = core.VerifyPassword(password, storedHash, storedSalt)
 		releaseHash()
 	}
 	if !verified {
-		// 失败名额已在 reserveLoginAttemptCtx 中预占，这里不再重复记账。
+		// 失败名额已在 reserveLoginAttemptTracked 中预占，这里不再重复记账，且免去重复同步数据库修订。
 		s.writeAuthAudit(ctx, "auth.login_failed", MaskClientSource(clientKey), "failed", "管理员口令校验未通过")
-		retry, chkErr := s.checkRateLimitCtx(ctx, clientKey)
+		if saturatedPublic {
+			// 高水位保护期内公网错误口令绝不占用急救槽，直接返回 429 防爆破退避。
+			return "", "", 60, &RateLimitError{RetryAfterSeconds: 60}
+		}
+		retry, chkErr := s.checkRateLimitNoSyncCtx(ctx, clientKey)
 		if chkErr != nil {
 			return "", "", 0, chkErr
 		}
@@ -416,7 +470,7 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		s.releaseLoginReservationCtx(cleanup, clientKey)
+		releaseOnEarlyExit(cleanup)
 		return "", "", 0, err
 	}
 	// 仅在会话创建落盘成功后再清空失败计数，并移除热路径 24h 清理以保护后台 Worker 的 7 天吊销审计窗口。
@@ -440,7 +494,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	source := normalizeLimitKey(clientSourceFromCtx(ctx))
 	keepToken := strings.TrimSpace(keepRawToken)
 	privKey := ""
-	retry, limitErr := s.reserveLoginAttemptCtx(ctx, source)
+	retry, usedLoopbackPriv, limitErr := s.reserveLoginAttemptTracked(ctx, source)
 	if limitErr != nil {
 		return limitErr
 	}
@@ -463,39 +517,44 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 			return ErrUnauthorized
 		}
 		privKey = "chgpwd:" + core.HashToken(keepToken)
-		if privRetry := s.reservePrivilegedAttempt(privKey); privRetry > 0 {
+		privRetry, privErr := s.reservePrivilegedAttemptCtx(ctx, privKey, 0)
+		if privErr != nil {
+			return privErr
+		}
+		if privRetry > 0 {
 			return &RateLimitError{RetryAfterSeconds: privRetry}
 		}
 	}
 	releaseLimit := func(c context.Context) {
 		if privKey != "" {
-			s.releasePrivilegedReservation(privKey)
+			s.releasePrivilegedReservationCtx(c, privKey)
 			return
 		}
-		s.releaseLoginReservationCtx(c, source)
+		s.releaseLoginReservationTracked(c, source, usedLoopbackPriv)
 	}
 	checkLimit := func(c context.Context) (int, error) {
 		if privKey != "" {
-			return s.checkPrivilegedRateLimit(privKey), nil
+			return s.checkPrivilegedRateLimitCtx(c, privKey)
 		}
-		return s.checkRateLimitCtx(c, source)
+		return s.checkRateLimitNoSyncCtx(c, source)
 	}
 	clearLimit := func(c context.Context) {
 		if privKey != "" {
-			s.clearPrivilegedFailures(privKey)
+			s.clearPrivilegedFailuresCtx(c, privKey)
 			return
 		}
 		s.ClearLoginFailuresCtx(c, source)
 	}
 
-	var storedHash, storedSalt string
-	if err := s.store.Reader().QueryRowContext(ctx, `SELECT password_hash, password_salt FROM admin_auth WHERE id = 1`).Scan(&storedHash, &storedSalt); err != nil {
+	var storedHash, storedSalt, updatedAt string
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT password_hash, password_salt, updated_at FROM admin_auth WHERE id = 1`).Scan(&storedHash, &storedSalt, &updatedAt); err != nil {
 		releaseLimit(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotInitialized
 		}
 		return err
 	}
+	s.observeLocalAdminRevision(storedHash, updatedAt)
 	releaseHash, slotErr := s.acquirePBKDF2Slot(ctx)
 	if slotErr != nil {
 		releaseLimit(ctx)

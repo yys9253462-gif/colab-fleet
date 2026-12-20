@@ -2,12 +2,12 @@ import contextlib, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-ALLOWED_HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+ALLOWED_HOSTS = {"github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 CUDA_ASSET_RE = re.compile(r"^llama-b\d+-bin-ubuntu-cuda-(\d+)\.(\d+)-x64\.tar\.gz$", re.IGNORECASE)
 CPU_ASSET_RE = re.compile(r"^llama-b\d+-bin-ubuntu-x64\.tar\.gz$", re.IGNORECASE)
 CUDART_ASSET_RE = re.compile(r"^cudart-llama-b\d+-bin-ubuntu-cuda-(\d+)\.(\d+)-x64\.tar\.gz$", re.IGNORECASE)
 SMI_CUDA_RE = re.compile(r"CUDA\s+Version\s*:\s*(\d+)\.(\d+)", re.IGNORECASE)
-USER_AGENT, INSTALL_LOCK_NAME = "colab-nexus/2.2.61", ".nexus_install.lock"
+USER_AGENT, INSTALL_LOCK_NAME, LAUNCHER_LOCK_NAME = "colab-nexus/2.2.65", ".nexus_install.lock", ".nexus_llama_launcher.lock"
 MAX_DOWNLOAD_BYTES, MAX_EXTRACT_BYTES, MAX_EXTRACT_MEMBERS, MAX_META_BYTES = 1024 ** 3, 2 * (1024 ** 3), 10000, 4 * 1024 * 1024
 DEFAULT_MIN_INSTALL_DISK_BYTES = int(3.5 * (1024 ** 3))
 
@@ -396,60 +396,88 @@ def main():
         if drv_cuda is not None and not cver:
             print(f"[安装警告] __NEXUS_CPU_FALLBACK__ 全部候选发行版均无兼容 CUDA {drv_cuda[0]}.{drv_cuda[1]} 构建，已回退纯 CPU 预编译包", flush=True)
         print(f"[引擎安装] 选定 llama.cpp {tag} 官方包: {mname} (CUDA={cver or 'CPU'})，正在下载...", flush=True)
-        install_root = base_root
-        base_root = install_root
         safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", str(tag or "unknown"))[:64]
         if safe_tag in ("", ".", ".."):
             raise ValueError("安装缓存版本目录无效")
         install_root = base_root / safe_tag
         my_uid = os.getuid() if hasattr(os, "getuid") else None
         base_res, inst_res = _safe_resolve(base_root), _safe_resolve(install_root)
-        if safe_tag == INSTALL_LOCK_NAME or install_root.is_symlink() or base_res is None or inst_res is None or inst_res.parent != base_res:
+        if safe_tag in (INSTALL_LOCK_NAME, LAUNCHER_LOCK_NAME) or install_root.is_symlink() or base_res is None or inst_res is None or inst_res.parent != base_res:
             raise ValueError("安装缓存版本目录存在路径逃逸或符号链接")
-        if install_root.exists():
-            if my_uid is not None and install_root.lstat().st_uid != my_uid:
-                raise PermissionError("版本安装目录属主异常")
-            shutil.rmtree(install_root, ignore_errors=True)
-        install_root.mkdir(mode=0o700, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="nexus-llama-dl-", dir=str(base_root)) as td:
-            download_stream(murl, Path(td) / "main.tar.gz", asset_digest(releases, mname, tag=tag))
-            safe_extract(Path(td) / "main.tar.gz", install_root)
-            bin_cands = [p for p in install_root.rglob("llama-server") if p.is_file() and not p.is_symlink()]
-            bin_path = _safe_resolve(sorted(bin_cands, key=lambda p: len(str(p)))[0]) if bin_cands else None
-            if bin_path is None:
-                raise RuntimeError("解压包中未找到合法的 llama-server 可执行文件")
-            os.chmod(bin_path, 0o755)
-            lib_dirs = collect_lib_dirs(install_root)
-            if str(bin_path.parent) not in lib_dirs:
-                lib_dirs.insert(0, str(bin_path.parent))
-            if rturl:
-                env_chk, need_rt = _env_with_libs(lib_dirs), False
-                for t_obj in [bin_path] + [p for p in install_root.rglob("libggml-cuda*.so*") if p.is_file()]:
-                    try:
-                        ldd_res = subprocess.run(["ldd", str(t_obj)], capture_output=True, text=True, env=env_chk, timeout=10, check=False)
-                    except (OSError, subprocess.TimeoutExpired) as ldd_exc:
-                        print(f"[引擎安装] 提示：跳过 ldd 动态库预检（{type(ldd_exc).__name__}），将继续执行二进制版本验证", flush=True)
-                        break
-                    if any(("not found" in ln.lower()) and any(k in ln.lower() for k in ("libcudart", "libcublas", "libcusparse", "libcurand", "libnvrtc", "libcusolver", "libnccl")) for ln in ((ldd_res.stdout or "") + "\n" + (ldd_res.stderr or "")).splitlines()):
-                        need_rt = True
-                        break
-                if need_rt:
-                    print(f"[引擎安装] 检测到需补齐 CUDA 运行时库（保障 libggml-cuda GPU 卸载生效），正在拉取同版本 {rtname}...", flush=True)
-                    download_stream(rturl, Path(td) / "cudart.tar.gz", asset_digest(releases, rtname, tag=tag))
-                    safe_extract(Path(td) / "cudart.tar.gz", install_root)
-                    lib_dirs = collect_lib_dirs(install_root)
-                    if str(bin_path.parent) not in lib_dirs:
-                        lib_dirs.insert(0, str(bin_path.parent))
-            ok, wrapper_path, detail = verify_and_install_wrapper(bin_path, lib_dirs, tag, my_uid=my_uid)
-            if ok:
+        if install_root.exists() and my_uid is not None and install_root.lstat().st_uid != my_uid:
+            raise PermissionError("版本安装目录属主异常")
+        # 始终先在同目录私有暂存目录解压并完成 --version 预检，通过后再原子切换替换旧目录，失败绝不销毁旧版本（A25-07）。
+        staging_root = Path(tempfile.mkdtemp(prefix=f".staging-{safe_tag}-", dir=str(base_root)))
+        if os.name == "posix":
+            os.chmod(staging_root, 0o700)
+        try:
+            with tempfile.TemporaryDirectory(prefix="nexus-llama-dl-", dir=str(base_root)) as td:
+                download_stream(murl, Path(td) / "main.tar.gz", asset_digest(releases, mname, tag=tag))
+                safe_extract(Path(td) / "main.tar.gz", staging_root)
+                bin_cands = [p for p in staging_root.rglob("llama-server") if p.is_file() and not p.is_symlink()]
+                bin_path = _safe_resolve(sorted(bin_cands, key=lambda p: len(str(p)))[0]) if bin_cands else None
+                if bin_path is None:
+                    raise RuntimeError("解压包中未找到合法的 llama-server 可执行文件")
+                os.chmod(bin_path, 0o755)
+                lib_dirs = collect_lib_dirs(staging_root)
+                if str(bin_path.parent) not in lib_dirs:
+                    lib_dirs.insert(0, str(bin_path.parent))
+                if rturl:
+                    env_chk, need_rt = _env_with_libs(lib_dirs), False
+                    for t_obj in [bin_path] + [p for p in staging_root.rglob("libggml-cuda*.so*") if p.is_file()]:
+                        try:
+                            ldd_res = subprocess.run(["ldd", str(t_obj)], capture_output=True, text=True, env=env_chk, timeout=10, check=False)
+                        except (OSError, subprocess.TimeoutExpired) as ldd_exc:
+                            print(f"[引擎安装] 提示：跳过 ldd 动态库预检（{type(ldd_exc).__name__}），将继续执行二进制版本验证", flush=True)
+                            break
+                        if any(("not found" in ln.lower()) and any(k in ln.lower() for k in ("libcudart", "libcublas", "libcusparse", "libcurand", "libnvrtc", "libcusolver", "libnccl")) for ln in ((ldd_res.stdout or "") + "\n" + (ldd_res.stderr or "")).splitlines()):
+                            need_rt = True; break
+                    if need_rt:
+                        print(f"[引擎安装] 检测到需补齐 CUDA 运行时库（保障 libggml-cuda GPU 卸载生效），正在拉取同版本 {rtname}...", flush=True)
+                        download_stream(rturl, Path(td) / "cudart.tar.gz", asset_digest(releases, rtname, tag=tag))
+                        safe_extract(Path(td) / "cudart.tar.gz", staging_root)
+                        lib_dirs = collect_lib_dirs(staging_root)
+                        if str(bin_path.parent) not in lib_dirs:
+                            lib_dirs.insert(0, str(bin_path.parent))
+                # 先在暂存目录校验可执行文件（不写正式 wrapper），通过后再原子切换到 install_root 并安装 wrapper。
+                ver_res = subprocess.run([str(bin_path), "--version"], capture_output=True, text=True, env=_env_with_libs(lib_dirs), timeout=15, check=False)
+                if ver_res.returncode != 0:
+                    detail = ((ver_res.stderr or ver_res.stdout or "").strip().splitlines() or [f"exit={ver_res.returncode}"])[0][:160]
+                    print(f"[安装警告] llama-server --version 校验未通过（{detail}），已保留旧版本并自动容错回退", flush=True)
+                    return
+                backup_root = None
+                if install_root.exists():
+                    backup_root = base_root / f".backup-{safe_tag}-{os.getpid()}"
+                    shutil.rmtree(backup_root, ignore_errors=True)
+                    os.replace(install_root, backup_root)
+                try:
+                    os.replace(staging_root, install_root)
+                    staging_root = None
+                    final_bin = sorted([p for p in install_root.rglob("llama-server") if p.is_file() and not p.is_symlink()], key=lambda p: len(str(p)))[0]
+                    final_libs = collect_lib_dirs(install_root)
+                    if str(final_bin.parent) not in final_libs:
+                        final_libs.insert(0, str(final_bin.parent))
+                    ok, wrapper_path, detail = verify_and_install_wrapper(final_bin, final_libs, tag, my_uid=my_uid)
+                    if not ok:
+                        raise RuntimeError(f"wrapper 校验未通过（{detail}）")
+                except Exception as sw_exc:
+                    if install_root.exists():
+                        shutil.rmtree(install_root, ignore_errors=True)
+                    if backup_root is not None and backup_root.exists():
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_root, install_root)
+                    print(f"[安装警告] llama-server 切换校验未通过（{sw_exc}），已保留旧版本并自动容错回退", flush=True)
+                    return
+                if backup_root is not None:
+                    shutil.rmtree(backup_root, ignore_errors=True)
                 print(f"[安装完成] 原生 llama-server 已就绪 ({wrapper_path})：{detail}", flush=True)
                 for old in base_root.iterdir():
-                    if old != install_root and old.name not in (INSTALL_LOCK_NAME, Path(td).name):
+                    if old != install_root and old.name not in (INSTALL_LOCK_NAME, LAUNCHER_LOCK_NAME, Path(td).name):
                         with contextlib.suppress(OSError):
                             shutil.rmtree(old, ignore_errors=True) if (old.is_dir() and not old.is_symlink()) else old.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(install_root, ignore_errors=True)
-                print(f"[安装警告] llama-server --version 校验未通过（{detail}），已保留旧版本并自动容错回退", flush=True)
+        finally:
+            if staging_root is not None and staging_root.exists():
+                shutil.rmtree(staging_root, ignore_errors=True)
     finally:
         if lock_fd is not None:
             with contextlib.suppress(OSError):

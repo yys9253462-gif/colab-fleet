@@ -407,7 +407,8 @@ test("VER-E09：NodeResetModal 首次提交不带 force，遇 409 训练冲突�
           },
           "@/shared/stores/uiStore": { useUiStore: () => ui },
           "@/shared/utils/format": formatUtil,
-          "./remoteNode": { isDiscoveredCloud: () => false }
+          "./remoteNode": { isDiscoveredCloud: () => false },
+          "../recipes/nodeSource": { isExclusivelyLocked: (n) => Boolean(n?.lock_holder?.trim()) }
         },
         {
           defineProps: () => props,
@@ -1216,7 +1217,8 @@ test("E-01 & E-02 & E-04 & E-05：PoolNodesSection 真实渲染验证异常卡�
           "isVerifiedStoppedCloud", "isAccountMissing", "isStoppedAccountMissing", "isAttentionNode",
           "canForceRemoveCloud", "stoppedNodesCount", "filteredNodes", "formatNodeErrorReason",
           "onlineFilteredNodes", "heartbeatCandidates", "onlineSummary", "nodeDeployments",
-          "stoppedCloudIds", "nodeStatusMeta", "formatNodeMetaLine", "deploymentKindLabel", "isDeploymentOnline"
+          "stoppedCloudIds", "nodeStatusMeta", "formatNodeMetaLine", "deploymentKindLabel", "isDeploymentOnline",
+          "isExclusivelyLocked", "lockedBadgeLabel", "lockedBadgeTitle", "pendingLockedDeployNode", "requestDeployNode", "confirmLockedDeploy"
         ],
         {
           vue,
@@ -1224,6 +1226,7 @@ test("E-01 & E-02 & E-04 & E-05：PoolNodesSection 真实渲染验证异常卡�
           "@/shared/utils/format": formatUtil,
           "./nodeRelease": nodeReleaseMod,
           "./remoteNode": remoteNodeMod,
+          "../recipes/nodeSource": { isExclusivelyLocked: (n) => Boolean(n?.lock_holder?.trim()) },
           "./useNodeAccountPoints": {
             useNodeAccountPoints: () => ({ nowMs: vue.ref(Date.now()), nodePoints: () => undefined })
           }

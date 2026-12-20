@@ -537,7 +537,14 @@ const primaryButtonDisabled = computed(() => {
   return !authCode.value.trim();
 });
 
-watch(() => props.open, open => { if (open) restore(); else stopWaiting(); }, { immediate: true });
+watch(
+  [() => props.open, () => props.reauthorizeAccount?.id ?? ""],
+  ([open]) => {
+    if (open) restore();
+    else stopWaiting();
+  },
+  { immediate: true }
+);
 watch([() => props.open, () => environment.value?.environment_id], ([open, id], _, onCleanup) => {
   if (!open || !id) return;
   const pendingId = id;
@@ -597,10 +604,6 @@ watch([() => props.open, () => environment.value?.environment_id], ([open, id], 
 onMounted(() => {
   window.addEventListener(loginChangedEvent, closeForLoginChange);
   window.addEventListener("storage", syncPending);
-  if (!props.open && props.autoResume) {
-    restore();
-    if (environment.value) emit("update:open", true);
-  }
 });
 
 onBeforeUnmount(() => {
@@ -654,10 +657,15 @@ onBeforeUnmount(() => {
             aria-describedby="cli-account-help"
             maxlength="60"
             required
-            :disabled="busy"
+            :readonly="Boolean(reauthorizeAccount)"
+            :disabled="busy || Boolean(reauthorizeAccount)"
           />
           <p id="cli-account-help" class="mt-2 leading-relaxed text-nexus-muted">
-            获取链接后，在谷歌页面选择账号，再回来粘贴授权码。
+            {{
+              reauthorizeAccount
+                ? "定向重新授权已锁定原账号别名，不会改名或留下残留别名槽位；如需修改别名请在编辑账号弹窗内操作。"
+                : "获取链接后，在谷歌页面选择账号，再回来粘贴授权码。"
+            }}
           </p>
         </div>
       </template>
@@ -693,6 +701,7 @@ onBeforeUnmount(() => {
             </p>
           </div>
           <button
+            v-if="!reauthorizeAccount"
             type="button"
             class="nexus-btn-secondary px-2.5 py-1"
             :disabled="busy || restarting"

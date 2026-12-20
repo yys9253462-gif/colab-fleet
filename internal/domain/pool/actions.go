@@ -730,6 +730,10 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			newID := "node-orphan-" + uuid.NewString()[:10]
 			start, validStart := parseISOUTC(strings.TrimSpace(rem.CreatedAt))
 			if validStart && start.Unix() > 0 && !start.After(itemNow.Add(time.Minute)) {
+				// 容忍最多 60 秒时钟微小偏差，但落库时间严禁超前于当前时刻，避免与延迟出账上界及副卡清理条件冲突。
+				if start.After(itemNow) {
+					start = itemNow
+				}
 				runtimeStart = start.UTC().Format(time.RFC3339)
 				createdISO = runtimeStart
 				newID = "node-adopt-" + uuid.NewString()[:10]

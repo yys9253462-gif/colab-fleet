@@ -416,7 +416,9 @@ def main():
         protected = active_protected_dirs(cache_root, "nexus_mm_path_*.txt")
         if (t_res := _safe_resolve(target_dir)) is not None:
             protected.add(t_res)
-        others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), "nexus_mm_path_*.txt"))] if legacy_root is not None else [])
+        target_dev = target_dir.stat().st_dev
+        same_dev_legacy = legacy_root is not None and (lambda: (legacy_root.stat().st_dev == target_dev))()
+        others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), "nexus_mm_path_*.txt"))] if same_dev_legacy else [])
         for root_dir, root_protected in roots:
             if (root_resolved := _safe_resolve(root_dir)) is None:
                 continue
@@ -451,18 +453,43 @@ def main():
     mon_thread = threading.Thread(target=_monitor, daemon=True)
     mon_thread.start()
     try:
-        kwargs = {"repo_id": repo_id, "local_dir": str(target_dir), "max_workers": 8, **({"ignore_patterns": ignore_patterns} if ignore_patterns else {})}
-        snapshot_download(**kwargs)
-    except Exception as exc:
-        if any(k in f"{type(exc).__name__} {exc}".lower() for k in ("gatedrepo", "gated repo", "401", "403", "access to model")):
-            raise RuntimeError(f"门控模型拦截：目标仓库 {repo_id} 需要访问授权，请先在 Hugging Face 同意许可并在目标节点配置有效 HF_TOKEN 后重试。") from exc
-        raise
+        has_tok = bool((os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip())
+        try:
+            workers = max(1, min(8, int((os.environ.get("NEXUS_MM_MAX_WORKERS") or "").strip() or (6 if has_tok else 4))))
+        except ValueError:
+            workers = 4
+        kwargs = {"repo_id": repo_id, "local_dir": str(target_dir), "max_workers": workers, **({"ignore_patterns": ignore_patterns} if ignore_patterns else {})}
+        for dl_try in range(3):
+            try:
+                snapshot_download(**kwargs)
+                break
+            except Exception as exc:
+                err_s = f"{type(exc).__name__} {exc}".lower()
+                if any(k in err_s for k in ("gatedrepo", "gated repo", "401", "403", "access to model")):
+                    raise RuntimeError(f"门控模型拦截：目标仓库 {repo_id} 需要访问授权，请先在 Hugging Face 同意许可并在目标节点配置有效 HF_TOKEN 后重试。") from exc
+                if any(k in err_s for k in ("404", "repositorynotfound", "repository not found")) or dl_try >= 2:
+                    __import__("traceback").print_exc(); sys.stderr.flush(); raise
+                wait_s = 3 if dl_try == 0 else 8
+                is_xet_or_429 = any(k in err_s for k in ("429", "too many requests", "cas client error", "xet", "xorbs"))
+                print(f"[星穹多模态][警告] 第 {dl_try + 1} 轮下载异常（{type(exc).__name__}: {str(exc)[:180]}），{wait_s}s 后{'禁用 Xet 回退标准 HTTP 通道并' if is_xet_or_429 else ''}降级并发重试...", flush=True)
+                os.environ["HF_XET_HIGH_PERFORMANCE"] = "0"; _mods = __import__("sys").modules
+                if is_xet_or_429 or dl_try == 1:
+                    os.environ["HF_HUB_DISABLE_XET"] = "1"; os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+                for _m in (_mods.get("huggingface_hub.constants"), getattr(_mods.get("huggingface_hub"), "constants", None), _mods.get("huggingface_hub.file_download"), _mods.get("huggingface_hub.utils._runtime")):
+                    if _m is None: continue
+                    if hasattr(_m, "HF_XET_HIGH_PERFORMANCE"): setattr(_m, "HF_XET_HIGH_PERFORMANCE", False)
+                    if (is_xet_or_429 or dl_try == 1) and hasattr(_m, "HF_HUB_DISABLE_XET"): setattr(_m, "HF_HUB_DISABLE_XET", True)
+                    if (is_xet_or_429 or dl_try == 1) and hasattr(_m, "HF_HUB_ENABLE_HF_TRANSFER"): setattr(_m, "HF_HUB_ENABLE_HF_TRANSFER", False)
+                    if (is_xet_or_429 or dl_try == 1) and hasattr(getattr(_m, "is_xet_available", None), "cache_clear"): _m.is_xet_available.cache_clear()
+                kwargs["max_workers"] = min(2 if is_xet_or_429 else (4 if dl_try == 0 else 2), workers)
+                time.sleep(wait_s)
     finally:
         stop_evt.set(); mon_thread.join(timeout=1.0)
-    if (final_res := _safe_resolve(target_dir)) is None:
-        raise RuntimeError("模型缓存目录路径解析异常")
+    if (final_res := _safe_resolve(target_dir)) is None: raise RuntimeError("模型缓存目录路径解析异常")
     _write_path_file_atomic(path_file, str(final_res), my_uid=my_uid)
     print(f"[星穹多模态] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{final_res}", flush=True)
-
 if __name__ == "__main__":
-    main()
+    try: main()
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {exc}"; print(f"[星穹多模态] 错误：{msg}", file=sys.stderr, flush=True)
+        sys.exit(22 if any(k in msg.lower() for k in ("磁盘空间不足拦截", "门控模型拦截", "401", "403", "404", "repositorynotfound", "repository not found")) else 1)

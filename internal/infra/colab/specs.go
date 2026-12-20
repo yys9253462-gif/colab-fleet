@@ -203,9 +203,10 @@ func NormalizeGPULabel(rawName string, vramGB float64) string {
 	}
 }
 
-// ToAccelerator 将显卡名称转换为谷歌 /tun/m/assign 接受的标准加速器枚举（G4/H100/A100/L4/T4）。
+// ToAccelerator 将显卡名称转换为谷歌 /tun/m/assign 接受的标准加速器枚举（G4/H100/A100/L4/T4/V5E1/V6E1/V28/TPU/NONE）。
 func ToAccelerator(gpuType string) string {
 	upper := strings.ToUpper(strings.TrimSpace(gpuType))
+	compact := strings.NewReplacer("-", "", "_", "", " ", "").Replace(upper)
 	switch {
 	case strings.Contains(upper, "G4") || strings.Contains(upper, "BLACKWELL"):
 		return "G4"
@@ -215,10 +216,14 @@ func ToAccelerator(gpuType string) string {
 		return "A100"
 	case strings.Contains(upper, "L4"):
 		return "L4"
-	case strings.Contains(upper, "V5E1"):
+	case strings.Contains(compact, "V5E"):
 		return "V5E1"
-	case strings.Contains(upper, "V6E1"):
+	case strings.Contains(compact, "V6E"):
 		return "V6E1"
+	case strings.Contains(compact, "V28"):
+		return "V28"
+	case strings.Contains(compact, "TPU"):
+		return "TPU"
 	case IsCPUAccelerator(upper) || strings.Contains(upper, "NONE"):
 		return "NONE"
 	default:

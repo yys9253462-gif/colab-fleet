@@ -26,9 +26,21 @@ const (
 	fastProbeMaxCandidates = 4
 )
 
-// utcNowProbeISO 生成固定 27 字符微秒精度 UTC 时间戳，严格满足跨副本字典序比较且兼容 RFC3339 解析。
+var (
+	probeTimeMu        sync.Mutex
+	lastProbeUnixMicro int64
+)
+
+// utcNowProbeISO 生成单调递增的固定 27 字符微秒精度 UTC 时间戳，严格满足同微秒并发测活保序且兼容 RFC3339 解析。
 func utcNowProbeISO() string {
-	return time.Now().UTC().Format("2006-01-02T15:04:05.000000Z")
+	nowMicro := time.Now().UTC().UnixMicro()
+	probeTimeMu.Lock()
+	if nowMicro <= lastProbeUnixMicro {
+		nowMicro = lastProbeUnixMicro + 1
+	}
+	lastProbeUnixMicro = nowMicro
+	probeTimeMu.Unlock()
+	return time.UnixMicro(nowMicro).UTC().Format("2006-01-02T15:04:05.000000Z")
 }
 
 // isTimestampAfter 按 RFC3339 真实时刻比较时间字符串（同时兼容 20 字符整秒与 27 字符微秒混合历史记录）。
@@ -172,6 +184,10 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, input UpdateNod
 	if (input.Enabled != nil && !*input.Enabled) || regionChanged {
 		s.closeLiveDialers(id)
 	}
+	// 无论是否发生字段变更，均补齐宿主机同出口自环标注，与 Overview 返回口径完全一致（S64-A30-07）。
+	single := []NodeOut{*node}
+	s.annotateNodesSelfLoop(single)
+	node.SelfLoop = single[0].SelfLoop
 	if !changed {
 		return node, nil
 	}
@@ -346,8 +362,7 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 				// 既防止先起后回的慢测活反杀新结果，也防止跨副本同秒逆序覆写。
 				func() {
 					defer func() { <-acquiredSem }()
-					probeEpoch := s.probeSeq.Add(1)
-					startedAt := utcNowProbeISO()
+					probeEpoch, startedAt := s.nextProbeStamp()
 					// 兜底捕获第三方代理内核或解析器可能抛出的意外崩溃，按单节点失败脱敏记录，严防击穿主进程。
 					defer func() {
 						if r := recover(); r != nil {
@@ -394,6 +409,11 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 			failed++
 		}
 		writeTargets = append(writeTargets, oc)
+	}
+
+	// 全部节点均被取消且外层上下文已终止时直接返回 ctx.Err()，避免无谓写审计或读主库全表。
+	if len(writeTargets) == 0 && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	// 写回前统一按节点编号升序排列，与批量治理等写事务保持一致锁序，降低数据库死锁概率。
@@ -454,13 +474,13 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 				if nodeTestedAt == "" {
 					nodeTestedAt = utcNowProbeISO()
 				}
-				// 同时兼容微秒高精度时间戳字典序比较与历史 20 字符整秒老记录平滑升级。
+				// 同时兼容单调微秒高精度时间戳严格小于比较（杜绝同微秒旧代际覆写）与历史 20 字符整秒老记录平滑升级。
 				if oc.disableNode {
 					res, err := tx.ExecContext(saveCtx, `
 						UPDATE proxy_nodes
 						SET enabled = 0, latency_ms = ?, last_test_ok = 0, last_tested_at = ?, last_error = ?, updated_at = ?
 						WHERE id = ? AND config_encrypted = ?
-						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?
+						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at < ?
 						       OR (LENGTH(last_tested_at) = 20 AND SUBSTR(last_tested_at, 1, 19) <= SUBSTR(?, 1, 19)))
 					`, latVal, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt, nodeTestedAt)
 					if err != nil {
@@ -475,7 +495,7 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 						UPDATE proxy_nodes
 						SET latency_ms = ?, last_test_ok = ?, last_tested_at = ?, last_error = ?, updated_at = ?
 						WHERE id = ? AND config_encrypted = ?
-						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?
+						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at < ?
 						       OR (LENGTH(last_tested_at) = 20 AND SUBSTR(last_tested_at, 1, 19) <= SUBSTR(?, 1, 19)))
 					`, latVal, okInt, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt, nodeTestedAt)
 					if err != nil {

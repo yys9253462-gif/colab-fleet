@@ -58,7 +58,7 @@ const MCP_CLIENT_TABS: Array<{
   }
 ];
 
-// 与后端冻结契约 100% 对齐的 6 只读（mcp_read）与 5 操作/执行（mcp）工具中文释义表
+// 与后端冻结契约 100% 对齐的 6 只读（mcp_read）与 6 操作/执行（mcp）工具中文释义表（共 12 项）
 const MCP_READONLY_TOOL_META: Record<string, string> = {
   pool_overview: "账号余额与显卡池概况",
   list_accounts: "算力账号与余额清单",
@@ -72,6 +72,7 @@ const MCP_WRITE_TOOL_META: Record<string, string> = {
   exec_code: "远端显卡执行代码（高危）",
   claim_or_race_gpu: "发起并发抢卡调度",
   release_node: "停机并释放显卡节点",
+  unlock_node: "安全解除显卡节点独占锁",
   deploy_recipe: "一键部署开源模型",
   list_remote_files: "浏览远端节点工作区文件"
 };
@@ -364,7 +365,7 @@ const writeControlTools = computed(() => {
         </div>
       </div>
 
-      <!-- 11 项内置工具双色读写分层展示（严格对齐 mcp_read 6 只读 vs mcp 5 读写） -->
+      <!-- 12 项内置工具双色读写分层展示（严格对齐 mcp_read 6 只读 vs mcp 6 读写） -->
       <div class="ops-grid mcp-capabilities">
         <div class="space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5 text-xs">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -399,7 +400,7 @@ const writeControlTools = computed(() => {
             <StatusBadge tone="warning" label="需 mcp 全权作用域" size="xs" />
           </div>
           <p class="text-[11px] text-nexus-muted">
-            可执行远端脚本、抢卡、停卡释放、部署模型或读远端文件，请仅授予受信任的自主运维智能体。
+            可执行远端脚本、抢卡、停卡释放、解除独占锁、部署模型或读远端文件，请仅授予受信任的自主运维智能体。
           </p>
           <div class="mcp-tool-list">
             <div

@@ -45,20 +45,18 @@ func isNativeHTTP401(err error) bool {
 
 // classifyNativeTransportErr 区分上下文取消/超时、业务 API 错误与经代理发生的底层网络断流。
 func classifyNativeTransportErr(ctx context.Context, dial DialContextFunc, err error) error {
+	var ctxErr error
+	if ctx != nil {
+		ctxErr = ctx.Err()
+	}
+	return classifyNativeTransportErrWithCtxErr(ctxErr, dial, err)
+}
+
+// classifyNativeTransportErrWithCtxErr 按实际执行该次网络请求的上下文错误（而非可能已被首胜取消的外层上下文）分类传输异常，
+// 优先保留已收到的结构化业务/协议/代理错误，防止首胜取消并发竞态洗白 502/504/503/429/412/401、超时与代理断流。
+func classifyNativeTransportErrWithCtxErr(ctxErr error, dial DialContextFunc, err error) error {
 	if err == nil {
 		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-		return context.Canceled
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		if ctx != nil && ctx.Err() == nil && dial != nil {
-			return fmt.Errorf("%w：经代理请求超时", ErrCLIProxyFailed)
-		}
-		return context.DeadlineExceeded
-	}
-	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return context.DeadlineExceeded
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) ||
@@ -73,6 +71,21 @@ func classifyNativeTransportErr(ctx context.Context, dial DialContextFunc, err e
 		errors.Is(err, errCLIReply) ||
 		errors.Is(err, errCLISessionReply) {
 		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		if ctxErr == nil && dial != nil {
+			return fmt.Errorf("%w：经代理请求超时", ErrCLIProxyFailed)
+		}
+		return context.DeadlineExceeded
+	}
+	if errors.Is(ctxErr, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
 	}
 	if dial != nil {
 		return fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(err.Error()))
@@ -332,7 +345,7 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 		}()
 		go func() {
 			defer wg.Done()
-			usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			usageCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			info, usageErr = client.GetCCUInfo(usageCtx, tok)
 		}()
@@ -374,6 +387,15 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 	if usageErr != nil {
 		normUsageErr = classifyNativeTransportErr(ctx, nil, usageErr)
 	}
+	// 仅在 review==true（抢卡前/复核盘点）执行本地别名一致性校验与过期剪枝；
+	// review==false（游离卡只读扫描）必须保留已查回的云端活跃清单 sessions，严禁因 ccu-info 抖动丢弃游离卡，
+	// 也严禁对本地死别名触发 ErrAllocationPreflight、磁盘改写或公开接口外联。
+	if !review {
+		if normUsageErr != nil {
+			return sessions, postLocal, nil, normUsageErr
+		}
+		return sessions, postLocal, info, nil
+	}
 	pruned, aliasErr := p.checkLocalAliasesWithUsage(ctx, postLocal, sessions, info, normUsageErr)
 	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
 		return nil, nil, nil, aliasErr
@@ -384,7 +406,7 @@ func (p *CLIProfile) nativeTryInventory(ctx context.Context, email string, revie
 		}
 	}
 	if normUsageErr != nil {
-		if review && !errors.Is(normUsageErr, ErrAuth) && !errors.Is(normUsageErr, ErrBillingRestricted) {
+		if !errors.Is(normUsageErr, ErrAuth) && !errors.Is(normUsageErr, ErrBillingRestricted) {
 			return nil, nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, normUsageErr)
 		}
 		return nil, nil, nil, normUsageErr
@@ -468,15 +490,31 @@ func (p *CLIProfile) DeletePublicRuntimeWithEndpoint(ctx context.Context, runtim
 		}
 		err = pubClient.Unassign(ctx, refreshed, cleanID)
 	}
+	alreadyAbsent := false
 	if err != nil {
 		var apiErr *APIError
-		if !(errors.As(err, &apiErr) && apiErr.publicNotFound) {
+		if errors.As(err, &apiErr) && apiErr.publicNotFound {
+			alreadyAbsent = true
+		} else {
 			return classifyNativeTransportErr(ctx, nil, err)
 		}
 	}
-	p.removeNativeSessionState("", cleanID)
+	// DELETE 返回结构化 404 时已确凿确认云端不存在，可直接清理本地会话；
+	// 返回 200 仅表示后台删除受理，绝不在 ConfirmPublicRuntimeAbsent 确认结构化 404 离线前提前销毁 sessions.json。
+	if alreadyAbsent {
+		p.removeNativeSessionState("", cleanID)
+		if cleanEP != "" && cleanEP != cleanID {
+			p.removeNativeSessionState("", cleanEP)
+		}
+		return nil
+	}
 	if cleanEP != "" && cleanEP != cleanID {
-		p.removeNativeSessionState("", cleanEP)
+		p.pendingDelMu.Lock()
+		if p.pendingDelEndpoints == nil {
+			p.pendingDelEndpoints = make(map[string]string)
+		}
+		p.pendingDelEndpoints[cleanID] = cleanEP
+		p.pendingDelMu.Unlock()
 	}
 	return nil
 }
@@ -534,7 +572,24 @@ func (p *CLIProfile) confirmPublicRuntimeAbsentUnlocked(ctx context.Context, cle
 	if err != nil {
 		return false, classifyNativeTransportErr(ctx, nil, err)
 	}
-	return item == nil, nil
+	if item == nil {
+		// 公开接口已返回结构化 404 确凿确认离线：此时再清理本地 sessions.json（含关联的真实隧道端点与旁路映射端点）。
+		p.removeNativeSessionState("", cleanID)
+		p.pendingDelMu.Lock()
+		mappedEP := p.pendingDelEndpoints[cleanID]
+		delete(p.pendingDelEndpoints, cleanID)
+		p.pendingDelMu.Unlock()
+		if mappedEP != "" && mappedEP != cleanID {
+			p.removeNativeSessionState("", mappedEP)
+		}
+		for _, ep := range lookupSidecarEndpointsForPublicRuntime(p.home, cleanID) {
+			if ep != "" && ep != cleanID && ep != mappedEP {
+				p.removeNativeSessionState("", ep)
+			}
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // CheckPublicOperation 只读查询公开异步后台创建操作的三态结果（排队中/明确失败/已成功）；
@@ -639,14 +694,14 @@ func (p *CLIProfile) checkPublicOperationWithKnown(
 		item.Endpoint = cleanID
 	}
 	if item.Endpoint == cleanID {
-		allowUniqueNew := priorEndpoints != nil
+		allowUniqueNew := func() bool { return priorEndpoints != nil }
 		var isKnown endpointKnownFunc
 		if priorEndpoints != nil || claimedEndpoints != nil {
 			isKnown = func(ep string) bool {
 				return priorEndpoints[ep] || claimedEndpoints[ep] != ""
 			}
 		}
-		item.Endpoint, item.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntime(ctx, nil, token, cleanID, item, allowUniqueNew, isKnown)
+		item.Endpoint, item.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntimeWithCtx(ctx, true, nil, token, cleanID, item, allowUniqueNew, isKnown)
 	}
 	return PublicOperationStatusSucceeded, &item, nil
 }

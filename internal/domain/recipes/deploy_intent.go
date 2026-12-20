@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
@@ -31,10 +33,12 @@ type deployIntentRecord struct {
 	RecipeName     string         `json:"recipe_name"`
 	ModelName      string         `json:"model_name"`
 	Port           int            `json:"port"`
+	OldPort        int            `json:"old_port,omitempty"`
 	OldDepID       string         `json:"old_dep_id,omitempty"`
 	ReplacedDepIDs []string       `json:"replaced_dep_ids,omitempty"`
 	Params         map[string]any `json:"params,omitempty"`
 	Protocol       string         `json:"protocol"`
+	EngineType     string         `json:"engine_type,omitempty"`
 	AccessURL      string         `json:"access_url"`
 	PublicOrigin   string         `json:"public_origin,omitempty"`
 	FixedModelKey  bool           `json:"fixed_model_key,omitempty"`
@@ -122,11 +126,10 @@ func (s *Service) RecoverDeployingIntents(ctx context.Context) int {
 		return 0
 	}
 
-	handled := 0
+	// 按 node_id 分组（同节点内顺序执行，跨节点有界并发）并施加整体 15 秒总预算，防止单台离线节点拖垮整轮巡检。
+	byNode := make(map[string][]deployIntentRecord)
+	nodeOrder := make([]string, 0)
 	for _, item := range items {
-		if ctx.Err() != nil {
-			break
-		}
 		var intent deployIntentRecord
 		if uErr := json.Unmarshal([]byte(item.val), &intent); uErr != nil || strings.TrimSpace(intent.DepID) == "" || strings.TrimSpace(intent.NodeID) == "" {
 			_, _ = s.store.SQL.ExecContext(ctx, `DELETE FROM system_settings WHERE key = ?`, item.key)
@@ -135,11 +138,53 @@ func (s *Service) RecoverDeployingIntents(ctx context.Context) int {
 		if intent.Mode != mode {
 			continue
 		}
-		if s.recoverSingleDeployIntent(ctx, intent) {
-			handled++
+		if _, exists := byNode[intent.NodeID]; !exists {
+			nodeOrder = append(nodeOrder, intent.NodeID)
 		}
+		byNode[intent.NodeID] = append(byNode[intent.NodeID], intent)
 	}
-	return handled
+	if len(nodeOrder) == 0 {
+		return 0
+	}
+
+	budgetCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	const maxNodeWorkers = 4
+	sem := make(chan struct{}, maxNodeWorkers)
+	var handled atomic.Int64
+	var wg sync.WaitGroup
+loop:
+	for _, nid := range nodeOrder {
+		if budgetCtx.Err() != nil {
+			break
+		}
+		nodeIntents := byNode[nid]
+		select {
+		case <-budgetCtx.Done():
+			break loop
+		case sem <- struct{}{}:
+			if budgetCtx.Err() != nil {
+				<-sem
+				break loop
+			}
+		}
+		wg.Add(1)
+		go func(list []deployIntentRecord) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			for _, it := range list {
+				if budgetCtx.Err() != nil {
+					return
+				}
+				if s.recoverSingleDeployIntent(budgetCtx, it) {
+					handled.Add(1)
+				}
+			}
+		}(nodeIntents)
+	}
+	wg.Wait()
+	return int(handled.Load())
 }
 
 func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIntentRecord) bool {
@@ -170,40 +215,18 @@ func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIn
 		return true
 	}
 
-	healthPath := "/v1/models"
-	if intent.Protocol != string(catalog.ProtocolChat) && !isDrama3ModelName(intent.ModelName) {
-		healthPath = "/health"
-	}
-	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
-		Port:       intent.Port,
-		HealthPath: healthPath,
-	})
-	if err != nil {
-		return false
-	}
-	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, intent.NodeID, probeScript, 15*time.Second)
-	if execErr != nil || exitCode != 0 {
-		// 节点暂时失联，保留意图待下次巡检再探。
-		return false
-	}
-	parsed := ParseLiveProbeOutput(stdout)
-	// 若端口明确报告了别的模型，说明原部署未成功切管，不能错误收编。
-	wrongModel := false
-	if parsed.HTTPCode == 200 && len(parsed.ServedModels) > 0 {
-		matched := false
-		for _, m := range parsed.ServedModels {
-			if strings.EqualFold(m, intent.ModelName) {
-				matched = true
-				break
-			}
+	// 已失败并标记 CleanupFailed=true 的残余意图绝不允许被反向收编转正入库（P1-053 / P1-061）：
+	// 仅重试清理远端孤儿进程；若同端口已存在合法活跃部署则直接作废该过时意图。
+	if intent.CleanupFailed {
+		if checkErr := s.checkNodePort(ctx, intent.NodeID, intent.Mode, intent.OldDepID, intent.Port); checkErr != nil {
+			s.deleteDeployIntent(ctx, intent.DepID)
+			s.writeAudit(ctx, "system", "deployment.intent_cleaned", intent.DepID, "ok", fmt.Sprintf("作废已失败且端口 %d 已有新活跃部署的残留意图（节点 %s）", intent.Port, intent.NodeID))
+			return true
 		}
-		if !matched {
-			wrongModel = true
+		if cleanErr := s.cleanDeploymentPort(ctx, intent.NodeID, intent.Port); cleanErr != nil {
+			slog.Warn("后台重试清理失败部署孤儿进程仍失败，保留 CleanupFailed 意图待下次巡检", "dep_id", intent.DepID, "node_id", intent.NodeID, "port", intent.Port, "err", redactSecrets(cleanErr.Error()))
+			return false
 		}
-	}
-
-	if !parsed.ProcessAlive || wrongModel {
-		// 远端孤儿进程已退出或未接管端口：结算可能已停掉的被替换部署，并删除意图键。
 		if len(intent.ReplacedDepIDs) > 0 {
 			targets := make([]deployments.StopTarget, len(intent.ReplacedDepIDs))
 			for i, id := range intent.ReplacedDepIDs {
@@ -224,15 +247,115 @@ func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIn
 		} else {
 			s.deleteDeployIntent(ctx, intent.DepID)
 		}
+		_, _ = s.settleGPUChange(ctx, intent.NodeID, intent.Mode, nil)
+		s.writeAudit(ctx, "system", "deployment.intent_cleaned", intent.DepID, "ok", fmt.Sprintf("已清理失败部署残余孤儿进程并移除意图（节点 %s 端口 %d）", intent.NodeID, intent.Port))
+		return true
+	}
+
+	healthPath := "/v1/models"
+	if intent.Protocol != string(catalog.ProtocolChat) && !isDrama3PipelineOrModel(intent.ModelName, intent.Params, nil) {
+		healthPath = "/health"
+	}
+	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
+		Port:       intent.Port,
+		HealthPath: healthPath,
+	})
+	if err != nil {
+		return false
+	}
+	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, intent.NodeID, probeScript, 15*time.Second)
+	if execErr != nil || exitCode != 0 {
+		// 节点暂时失联，保留意图待下次巡检再探。
+		return false
+	}
+	parsed := ParseLiveProbeOutput(stdout)
+	if !parsed.hasHTTPStatus || !parsed.hasProcessState {
+		// 探针输出被截断（缺少 HTTP 状态码或进程存活标记），拒绝误判并保留意图待下次重试。
+		return false
+	}
+	// 若端口明确报告了别的模型，说明原部署未成功切管，不能错误收编。
+	wrongModel := false
+	if parsed.HTTPCode == 200 && len(parsed.ServedModels) > 0 {
+		matched := false
+		for _, m := range parsed.ServedModels {
+			if strings.EqualFold(m, intent.ModelName) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			wrongModel = true
+		}
+	}
+
+	if !parsed.ProcessAlive || wrongModel {
+		// 远端孤儿进程已退出或未接管端口：结算可能已停掉的被替换部署（及跨端口/确认已死的重配旧部署），并删除意图键。
+		stopSet := make(map[string]bool, len(intent.ReplacedDepIDs)+1)
+		targets := make([]deployments.StopTarget, 0, len(intent.ReplacedDepIDs)+1)
+		for _, id := range intent.ReplacedDepIDs {
+			if id != "" && !stopSet[id] {
+				stopSet[id] = true
+				targets = append(targets, deployments.StopTarget{ID: id})
+			}
+		}
+		portChanged := intent.OldPort > 0 && intent.OldPort != intent.Port
+		if intent.Kind == "reconfigure" && intent.OldDepID != "" && (portChanged || !parsed.ProcessAlive) && !stopSet[intent.OldDepID] {
+			stopSet[intent.OldDepID] = true
+			targets = append(targets, deployments.StopTarget{ID: intent.OldDepID})
+		}
+		if len(targets) > 0 {
+			_ = db.RunWithRetry(ctx, 3, func() error {
+				tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+				if txErr != nil {
+					return txErr
+				}
+				defer func() { _ = tx.Rollback() }()
+				_, _ = deployments.StopActiveInTx(ctx, tx, targets)
+				if err := deleteDeployIntentInTx(ctx, tx, intent.DepID); err != nil {
+					return err
+				}
+				return tx.Commit()
+			})
+		} else {
+			s.deleteDeployIntent(ctx, intent.DepID)
+		}
 		s.writeAudit(ctx, "system", "deployment.intent_cleaned", intent.DepID, "ok", fmt.Sprintf("重启恢复核实节点 %s 端口 %d 未运行目标模型 %s，已清理预登记意图", intent.NodeID, intent.Port, intent.ModelName))
 		return true
 	}
 
-	// 远端确有目标进程存活：自动收编登记至 recipe_deployments，防止孤儿进程永久脱离控制面管理。
+	// 同端口换模重配若原部署仍活跃且远端尚在启动中（未返回 HTTP 200 报告模型身份），暂缓收编等待下次巡检确认模型身份。
+	if intent.Kind == "reconfigure" && intent.OldDepID != "" && (intent.OldPort == 0 || intent.OldPort == intent.Port) && parsed.HTTPCode != 200 {
+		var oldStatus string
+		if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = ?`, intent.OldDepID).Scan(&oldStatus); qErr == nil && core.IsActiveDeploymentStatus(oldStatus) {
+			return false
+		}
+	}
+
+	// 收编入库前防御性复核：若同节点同端口已存在非本次替换对象的其他活跃部署，严禁重复收编导致活跃部署膨胀。
+	if activeDeps, listErr := s.listNodeActiveDeployments(ctx, intent.NodeID, intent.Mode); listErr == nil {
+		ignored := make(map[string]bool, len(intent.ReplacedDepIDs)+1)
+		if intent.OldDepID != "" {
+			ignored[intent.OldDepID] = true
+		}
+		for _, rid := range intent.ReplacedDepIDs {
+			ignored[rid] = true
+		}
+		for _, ad := range activeDeps {
+			if ad.Port == intent.Port && !ignored[ad.ID] {
+				s.deleteDeployIntent(ctx, intent.DepID)
+				s.writeAudit(ctx, "system", "deployment.intent_cleaned", intent.DepID, "ok", fmt.Sprintf("节点 %s 端口 %d 已有活跃部署 %s，跳过重复收编并移除意图", intent.NodeID, intent.Port, ad.ID))
+				return true
+			}
+		}
+	}
+
+	// 远端确有目标进程存活：复用 classifyLiveStage 判定状态，非 custom/非 Drama 3 未报告目标模型前保持 starting 且不写 ready_at。
+	allowUnidentified := strings.EqualFold(intent.EngineType, "custom") || isDrama3PipelineOrModel(intent.ModelName, intent.Params, nil)
+	_, _, stageReady, _ := classifyLiveStage(parsed, intent.ModelName, allowUnidentified)
 	status := "starting"
 	readyAt := ""
 	nowISO := s.nowISO()
-	if parsed.HTTPCode == 200 {
+	if stageReady {
 		status = "running"
 		readyAt = nowISO
 	}
@@ -289,22 +412,64 @@ func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIn
 				return stopErr
 			}
 		}
-		if intent.OldDepID != "" {
+		var k modelCredential
+		inheritedKey := false
+		if intent.Kind == "reconfigure" && intent.OldDepID != "" {
+			var oldModel, oldProto string
+			var oldKeyID, oldKeyPrefix sql.NullString
+			qErr := tx.QueryRowContext(ctx, `SELECT model_name, gateway_protocol, api_key_id, api_key_prefix FROM recipe_deployments WHERE id = ?`, intent.OldDepID).Scan(&oldModel, &oldProto, &oldKeyID, &oldKeyPrefix)
+			if qErr == nil {
+				if _, stopErr := tx.ExecContext(ctx, `UPDATE recipe_deployments SET status = 'stopped' WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, intent.OldDepID); stopErr != nil {
+					return stopErr
+				}
+				oldDepOut := RecipeDeploymentOut{
+					ID:             intent.OldDepID,
+					Mode:           intent.Mode,
+					ModelName:      oldModel,
+					TuningProtocol: oldProto,
+					GatewayAccess:  &GatewayAccessInfo{APIKeyPrefix: oldKeyPrefix.String},
+				}
+				if oldKeyID.String != "" {
+					idCopy := oldKeyID.String
+					oldDepOut.GatewayAccess.APIKeyID = &idCopy
+				}
+				if plan, pErr := s.planReloadKeyInTx(ctx, tx, oldDepOut, oldKeyID.String, intent.ModelName, true); pErr == nil {
+					if applied, aErr := plan.apply(ctx, tx, intent.OldDepID, intent.DepID, oldKeyID.String, intent.ModelName, nowISO, candidate); aErr == nil && applied.id != "" {
+						k = applied
+						inheritedKey = true
+					}
+				}
+			} else if _, stopErr := deployments.StopActiveInTx(ctx, tx, []deployments.StopTarget{{ID: intent.OldDepID}}); stopErr != nil {
+				return stopErr
+			}
+		} else if intent.OldDepID != "" {
 			if _, stopErr := deployments.StopActiveInTx(ctx, tx, []deployments.StopTarget{{ID: intent.OldDepID}}); stopErr != nil {
 				return stopErr
 			}
 		}
-		k, kErr := s.readModelKeyForUpdate(ctx, tx, intent.Mode, intent.ModelName, "")
-		if kErr != nil {
-			return kErr
-		}
-		if k.id == "" || s.validateModelKey(k, intent.ModelName, protocol) != nil {
-			k = candidate
-			if _, execErr := tx.ExecContext(ctx, `
+		if !inheritedKey {
+			if intent.OldDepID != "" {
+				if err := deployments.DisableEndedKeysInTx(ctx, tx, intent.OldDepID); err != nil {
+					return err
+				}
+			}
+			var kErr error
+			k, kErr = s.readModelKeyForUpdate(ctx, tx, intent.Mode, intent.ModelName, "")
+			if kErr != nil {
+				return kErr
+			}
+			if k.id == "" || s.validateModelKey(k, intent.ModelName, protocol) != nil {
+				fixedMode, fixedModel := "", ""
+				if intent.FixedModelKey {
+					fixedMode, fixedModel = intent.Mode, intent.ModelName
+				}
+				k = candidate
+				if _, execErr := tx.ExecContext(ctx, `
 INSERT INTO gateway_keys (id,name,key_hash,key_prefix,key_encrypted,scopes_json,allowed_models_json,rate_limit_rpm,enabled,created_at,fixed_mode,fixed_model)
-VALUES (?, ?, ?, ?, ?, ?, ?, 120, 1, ?, '', '')`,
-				k.id, fmt.Sprintf("重启收编专属 · %s (%s)", intent.RecipeName, intent.DepID), k.hash, k.prefix, k.encrypted, string(scopesBytes), string(allowedBytes), nowISO); execErr != nil {
-				return execErr
+VALUES (?, ?, ?, ?, ?, ?, ?, 120, 1, ?, ?, ?)`,
+					k.id, fmt.Sprintf("重启收编专属 · %s (%s)", intent.RecipeName, intent.DepID), k.hash, k.prefix, k.encrypted, string(scopesBytes), string(allowedBytes), nowISO, fixedMode, fixedModel); execErr != nil {
+					return execErr
+				}
 			}
 		}
 		createdAt := intent.CreatedAt
@@ -317,7 +482,7 @@ INSERT INTO recipe_deployments (
 	params_json, access_url, logs_json, model_name,
 	gateway_base_url, gateway_endpoint_url, gateway_protocol,
 	api_key_id, api_key_prefix, runtime_tuning_json, mode, created_at, ready_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			intent.DepID, intent.RecipeID, intent.RecipeName, intent.NodeID, intent.NodeName, status,
 			string(paramsBytes), accessURL, string(logsBytes), intent.ModelName,
 			baseURL, endpointURL, protocol,

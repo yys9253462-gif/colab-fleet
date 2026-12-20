@@ -69,10 +69,11 @@ const props = withDefaults(
     recipe: RecipeOut | null;
     nodes: PoolNodeOut[];
     nodesUpdatedAt?: number;
+    nodesRequestedAt?: number;
     activeDeployments: RecipeDeploymentOut[];
     preferredNodeId?: string;
   }>(),
-  { nodesUpdatedAt: 0, preferredNodeId: "" }
+  { nodesUpdatedAt: 0, nodesRequestedAt: 0, preferredNodeId: "" }
 );
 
 const emit = defineEmits<{
@@ -97,6 +98,7 @@ const advancedOpen = ref(false);
 const deploying = ref(false);
 const deployError = ref("");
 const deployResult = ref<RecipeDeploymentOut | null>(null);
+const deployedHostNode = ref<PoolNodeOut | null>(null);
 const formParams = reactive<Record<string, unknown>>({});
 const hfTokenInput = ref("");
 const saveHfToken = ref(true);
@@ -110,14 +112,14 @@ const hasEffectiveHfToken = computed(() =>
   Boolean(hfTokenInput.value.trim() || savedHfTokenInfo.value.hasToken || savedHfTokenInfo.value.hasEnv)
 );
 
-// 确认弹窗可能跨过另一个标签页的重签或停服。只跟随同一次部署的列表快照。
+// 确认弹窗可能跨过另一个标签页的重签或停服。只跟随同一次部署的列表快照；从活跃列表消失后同步落为已停服终态，避免已就绪绿标与缺失三件套同时并存。
 watch(() => props.activeDeployments, (active, previous) => {
   const result = deployResult.value;
   if (!result) return;
   const matches = (dep: RecipeDeploymentOut) => dep.id === result.id && dep.mode === result.mode;
   const latest = active.find(matches);
   if (latest) deployResult.value = latest;
-  else if (previous.some(matches)) deployResult.value = { ...result, gateway_access: undefined };
+  else if (previous.some(matches)) deployResult.value = { ...result, status: "stopped", gateway_access: undefined };
 });
 
 const activeModelByNode = computed(() => {
@@ -173,7 +175,7 @@ const estimateRequest = computed(() => {
     include_node_capacity: true
   };
 });
-const { result: estimate, updatedAt: estimateUpdatedAt, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
+const { result: estimate, updatedAt: estimateUpdatedAt, requestedAt: estimateRequestedAt, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
 function budgetFor(node?: PoolNodeOut | null) {
   return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization);
 }
@@ -200,8 +202,25 @@ watch(
   },
   { flush: "sync" }
 );
+// 判定显存矩阵与节点池请求是否在途时间窗口交叠：交叠期无法分辨服务端读库先后，保守保留非空独占锁提示复核。
+const snapshotsOverlapInFlight = computed(() => {
+  if (!estimate.value) return false;
+  const matReqTs = estimateRequestedAt?.value ?? 0;
+  const matArrTs = estimateUpdatedAt?.value ?? 0;
+  const nodesReqTs = props.nodesRequestedAt ?? 0;
+  const nodesArrTs = props.nodesUpdatedAt ?? 0;
+  if (matReqTs > 0 && matArrTs > 0 && nodesReqTs > 0 && nodesArrTs > 0) {
+    return nodesReqTs < matArrTs && matReqTs < nodesArrTs;
+  }
+  return false;
+});
 const matrixLockIsFresh = computed(() => {
   if (!estimate.value) return false;
+  const matReqTs = estimateRequestedAt?.value ?? 0;
+  const nodesReqTs = props.nodesRequestedAt ?? 0;
+  if (matReqTs > 0 && nodesReqTs > 0 && matReqTs !== nodesReqTs) {
+    return matReqTs > nodesReqTs;
+  }
   const matTs = estimateUpdatedAt?.value ?? 0;
   const nodesTs = props.nodesUpdatedAt ?? 0;
   if (matTs > 0 && nodesTs > 0 && matTs !== nodesTs) {
@@ -210,15 +229,25 @@ const matrixLockIsFresh = computed(() => {
   return estimateSnapshotSeq.value >= nodesSnapshotSeq.value;
 });
 
-// 将显存矩阵快照里的实时独占持有人合入节点视图，防止模型广场缓存过期导致误判为空闲
+// 将显存矩阵快照里的实时独占持有人合入节点视图，防止模型广场缓存过期或请求乱序抵达导致误判为空闲
 function mergeCapacityLock(node: PoolNodeOut): PoolNodeOut {
-  if (!matrixLockIsFresh.value) return node;
+  if (!estimate.value) return node;
   const cap = capacityById.value.get(node.id);
-  if (cap && Object.prototype.hasOwnProperty.call(cap, "lock_holder")) {
-    const liveHolder = (cap.lock_holder || "").trim();
-    if (liveHolder !== (node.lock_holder?.trim() || "")) {
-      return { ...node, lock_holder: liveHolder };
+  if (!cap || !Object.prototype.hasOwnProperty.call(cap, "lock_holder")) {
+    return node;
+  }
+  const nodeHolder = (node.lock_holder || "").trim();
+  const capHolder = (cap.lock_holder || "").trim();
+  if (snapshotsOverlapInFlight.value) {
+    if (nodeHolder && capHolder) {
+      return matrixLockIsFresh.value && capHolder !== nodeHolder ? { ...node, lock_holder: capHolder } : node;
     }
+    const conservativeHolder = nodeHolder || capHolder;
+    return conservativeHolder !== nodeHolder ? { ...node, lock_holder: conservativeHolder } : node;
+  }
+  if (!matrixLockIsFresh.value) return node;
+  if (capHolder !== nodeHolder) {
+    return { ...node, lock_holder: capHolder };
   }
   return node;
 }
@@ -251,6 +280,7 @@ const onlineNodes = computed(() => props.nodes.filter(n => n.status === "running
   }));
 
 const chosenNode = computed(() => onlineNodes.value.find(n => n.id === selectedNodeId.value) ?? null);
+const successHostNode = computed(() => deployedHostNode.value ?? chosenNode.value);
 const capacity = computed(() => chosenNode.value && capacityById.value.get(chosenNode.value.id));
 const chosenNodeBusyModel = computed(() =>
   capacity.value?.active_deployments ? activeModelByNode.value.get(selectedNodeId.value) || `${capacity.value.active_deployments} 个已有部署` : ""
@@ -348,7 +378,7 @@ watch([selectedNodeId, chosenNodeLockHolder], () => {
 });
 
 watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
-  if (!props.open || deployResult.value) return;
+  if (!props.open || deployResult.value || deploying.value) return;
   if (chosenNode.value) {
     // 自动预选中的显卡在快照刷新后变为独占锁定时，自动改选其他未锁定卡或清空，避免盲传被锁节点编号；
     // 若撤离前存在未消费的提交错误（如 409 独占冲突），先转为吐司提醒，避免节点切换后静默清空报错。
@@ -403,6 +433,7 @@ watch(
   ([isOpen], _prev, onCleanup) => {
     if (!isOpen || !props.recipe) return;
     deployResult.value = null;
+    deployedHostNode.value = null;
     deployError.value = "";
     forceOverride.value = false;
     confirmReplaceBusy.value = false;
@@ -487,8 +518,15 @@ watch([fixedModelName, fixedMode, fixedRetry], ([model, mode], previous, onClean
 
 const chosenNodeIsSsh = computed(() => isSshNode(chosenNode.value));
 const chosenNodeEndpoint = computed(() => formatSshEndpoint(chosenNode.value, ui.privacyMask));
+const effectiveDiskGb = computed(() => {
+  const dynamicDisk = estimate.value?.estimated_disk_gb;
+  if (typeof dynamicDisk === "number" && Number.isFinite(dynamicDisk) && dynamicDisk > 0) {
+    return Math.round(dynamicDisk * 10) / 10;
+  }
+  return props.recipe?.estimated_disk_gb || 0;
+});
 const chosenNodeDiskBudget = computed(() =>
-  evaluateDiskBudget(props.recipe?.estimated_disk_gb || 0, chosenNode.value)
+  evaluateDiskBudget(effectiveDiskGb.value, chosenNode.value)
 );
 
 function formatNodeOption(n: PoolNodeOut): string {
@@ -523,7 +561,7 @@ async function handleSubmit(): Promise<void> {
       method: "POST",
       body: {
         recipe_id: props.recipe.id,
-        node_id: chosenNode.value.id,
+        node_id: submittedNode.id,
         params: { ...formParams },
         expected_binding: fixedState.value,
         ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
@@ -544,6 +582,7 @@ async function handleSubmit(): Promise<void> {
       };
     }
     hfTokenInput.value = "";
+    deployedHostNode.value = submittedNode;
     deployResult.value = dep;
     const notice = dep.gateway_access?.key_notice?.startsWith("已改用该模型的固定密钥") ? "已改用该模型的固定密钥。" : "";
     ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `${notice}承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
@@ -556,10 +595,10 @@ async function handleSubmit(): Promise<void> {
       retry();
       emit("refresh-nodes");
     }
-    if (submittedNode.id === chosenNode.value?.id) {
-      deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
-    } else {
-      ui.notify("error", "原显卡部署失败，请核对所选显卡后重试");
+    const errMsg = err instanceof Error ? err.message : "下发模型部署失败";
+    deployError.value = errMsg;
+    if (submittedNode.id !== chosenNode.value?.id) {
+      ui.notify("error", "原显卡部署失败，请核对所选显卡后重试", errMsg);
     }
   } finally {
     deploying.value = false;
@@ -568,6 +607,7 @@ async function handleSubmit(): Promise<void> {
 
 function handleRetryDeploy(): void {
   deployResult.value = null;
+  deployedHostNode.value = null;
   deployError.value = "";
   confirmReplaceBusy.value = false;
   confirmLockedNode.value = false;
@@ -594,12 +634,17 @@ function goPlayground(): void {
 
 function goRacer(): void {
   if (props.recipe && estimate.value) {
-    const targetVram = Math.ceil(dynamicVramGb.value);
+    // 优先采用未受 T4 四比特降级影响的顶层显存需求 estimate.required_vram_gb，补齐 >24G 档位并按 128 GB 上限封顶
+    const rawTargetVram = Math.ceil(estimate.value.required_vram_gb || dynamicVramGb.value);
+    const targetVram = Math.max(0, Math.min(128, rawTargetVram));
+    const gpuTiers =
+      rawTargetVram > 40
+        ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
+        : rawTargetVram > 24
+        ? ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+        : [props.recipe.default_gpu || "L4-24GB", "A100-40GB"];
     draftStore.setRacerDraft({
-      gpuTiers:
-        targetVram > 40
-          ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
-          : [props.recipe.default_gpu || "L4-24GB", "A100-40GB"],
+      gpuTiers,
       minVramGb: targetVram,
       sourceLabel: `模型「${props.recipe.name}」`
     });
@@ -615,9 +660,15 @@ function goRacer(): void {
     :title="deployResult ? `已下发 · ${deployResult.recipe_name}` : `部署 · ${recipe?.name || ''}`"
     :subtitle="
       deployResult
-        ? `承载节点：${formatDeploymentNode(deployResult, chosenNode, ui.privacyMask)}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
+        ? `承载节点：${formatDeploymentNode(deployResult, successHostNode, ui.privacyMask)}（${nodeSourceShortLabel(successHostNode)}）· ${
+            deployResult.status === 'stopped'
+              ? '该部署已停服，网关三件套已失效'
+              : deployResult.status === 'failed' || deployResult.status === 'error'
+              ? '部署启动异常，请查看下方诊断与远端日志'
+              : '网关三件套已自动签发'
+          }`
         : recipe
-        ? `${estimate ? `${describeEstimate(estimate)} ${dynamicVramGb} GB · ` : ''}预计磁盘 ${recipe.estimated_disk_gb} GB · 建议 ${recipe.default_gpu}`
+        ? `${estimate ? `${describeEstimate(estimate)} ${dynamicVramGb} GB · ` : ''}预计磁盘 ${effectiveDiskGb} GB · 建议 ${recipe.default_gpu}`
         : ''
     "
     size="lg"
@@ -634,7 +685,7 @@ function goRacer(): void {
     <DeploySuccessView
       v-if="deployResult"
       :deployment="deployResult"
-      :host-node="chosenNode"
+      :host-node="successHostNode"
       @close="emit('update:open', false)"
       @go-deployments="emit('update:open', false); void router.push('/deployments')"
       @go-playground="goPlayground"

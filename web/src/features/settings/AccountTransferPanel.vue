@@ -139,7 +139,11 @@ function onFile(e: Event) {
     pendingReader = null;
     const text = String(reader.result || "");
     try {
-      importEncrypted.value = Boolean(JSON.parse(text).ciphertext);
+      const parsed: unknown = JSON.parse(text);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("无效迁移文件根节点");
+      }
+      importEncrypted.value = Boolean((parsed as Record<string, unknown>).ciphertext);
     } catch {
       ui.notify("error", "迁移文件格式错误", "请选择面板导出的账号迁移文件。");
       return;

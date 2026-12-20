@@ -21,7 +21,13 @@ import (
 // MountSSE 在 chi 路由上挂载 GET /api/racer/stream 实时服务器推送事件（SSE）端点。
 func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 	r.Get("/api/racer/stream", func(w http.ResponseWriter, req *http.Request) {
-		sessionHash, authed := verifyStreamAuth(req, authSvc)
+		sessionHash, authed, storeErr := verifyStreamAuth(req, authSvc)
+		if storeErr != nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"detail":"实时流凭证校验暂不可用，请稍后重试"}`))
+			return
+		}
 		if !authed {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -55,20 +61,12 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		onceOnly := strings.EqualFold(strings.TrimSpace(req.URL.Query().Get("once")), "true") ||
 			strings.TrimSpace(req.URL.Query().Get("once")) == "1"
 
-		// 先注册事件总线订阅并确认就绪，再写入 200 SSE 响应头与读取历史回放，
-		// 既避免订阅失败时已经写出 200 响应头，又彻底消除回放与订阅窗口间的漏消息竞态。
+		// 先注册事件总线订阅并确认就绪，再在单次读锁内原子捕获全部序号元数据与历史缓冲，
+		// 并在写出 200 响应头与 ready 帧前完成断档与回放计算，彻底消除并发滚动覆盖漏发 gap 与漏消息窗口。
 		var (
 			ch    <-chan bus.Event
 			unsub func()
 		)
-		svc.mu.RLock()
-		beforeSubscribe := svc.eventSeq
-		seqBase := svc.eventSeqBase
-		localSource := svc.eventSource
-		clearedSeq := svc.lastClearedSeqByMode[streamMode]
-		evictedSeq := svc.evictedSeqByMode[streamMode]
-		lastModeSeq := svc.lastSeqByMode[streamMode]
-		svc.mu.RUnlock()
 		if !onceOnly && svc.bus != nil {
 			var subErr error
 			ch, unsub, subErr = bus.SubscribeReady(ctx, svc.bus, TopicRacerEvents)
@@ -81,31 +79,18 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			defer unsub()
 		}
 
-		flusher, canFlush := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-
-		// 发送就绪帧通知前端已接入实时事件通道（附带当前实例来源纪元标识）。
-		readyPayload, _ := json.Marshal(map[string]any{
-			"type":         "stream_ready",
-			"mode":         streamMode,
-			"event_source": localSource,
-			"message":      "已建立星穹算力台并发抢卡实时事件流",
-			"timestamp":    core.UTCNowISO(),
-		})
-		if err := writeSSEEventFrame(w, "ready", 0, readyPayload); err != nil {
-			return
-		}
-		if canFlush {
-			flusher.Flush()
-		}
+		svc.mu.RLock()
+		beforeSubscribe := svc.eventSeq
+		seqBase := svc.eventSeqBase
+		localSource := svc.eventSource
+		clearedSeq := svc.lastClearedSeqByMode[streamMode]
+		evictedSeq := svc.evictedSeqByMode[streamMode]
+		lastModeSeq := svc.lastSeqByMode[streamMode]
+		history := svc.recentEventsForModeLocked(streamMode, DefaultReplayBufferSize)
+		svc.mu.RUnlock()
 
 		// 断点续传仅在本实例同一纪元与同一模式的回放缓冲中有效；
 		// 遇到异纪元/重启/异副本旧游标时绝不污染本地 cursor，防止静默丢弃后续新事件。
-		history := svc.RecentEventsForMode(streamMode, DefaultReplayBufferSize)
 		cursor := beforeSubscribe
 		var replaySlice []RacerLogEntry
 		var gapOldestSeq int64
@@ -197,6 +182,28 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			} else if replayCount == 0 && len(history) > 0 && history[len(history)-1].Seq > cursor {
 				cursor = history[len(history)-1].Seq
 			}
+		}
+
+		flusher, canFlush := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+
+		// 发送就绪帧通知前端已接入实时事件通道（附带当前实例来源纪元标识）。
+		readyPayload, _ := json.Marshal(map[string]any{
+			"type":         "stream_ready",
+			"mode":         streamMode,
+			"event_source": localSource,
+			"message":      "已建立星穹算力台并发抢卡实时事件流",
+			"timestamp":    core.UTCNowISO(),
+		})
+		if err := writeSSEEventFrame(w, "ready", 0, readyPayload); err != nil {
+			return
+		}
+		if canFlush {
+			flusher.Flush()
 		}
 
 		if emitGap {
@@ -476,27 +483,34 @@ func parseLastEventCursor(req *http.Request) (string, string, int64) {
 	return "", "", v
 }
 
-func verifyStreamAuth(req *http.Request, authSvc *auth.Service) (string, bool) {
+func verifyStreamAuth(req *http.Request, authSvc *auth.Service) (string, bool, error) {
 	if authSvc == nil {
-		return "", false
+		return "", false, nil
 	}
-	// 第一优先：一次性短时流票据（nxt_ 前缀），单次消费即销毁并保留所属会话哈希供心跳周期复核。
+	// 第一优先：一次性短时流票据（nxt_ 前缀），单次消费即销毁并保留所属会话哈希供心跳周期复核；
+	// 严格区分数据库存储故障（返回 503）与无效/过期票据（返回 401）。
 	if ticket := strings.TrimSpace(req.URL.Query().Get("ticket")); ticket != "" {
-		sessionHash, ok := authSvc.ConsumeStreamTicketSession(req.Context(), ticket, "racer_sse")
-		if !ok || strings.TrimSpace(sessionHash) == "" {
-			return "", false
+		sessionHash, ok, err := authSvc.ConsumeStreamTicketSessionWithError(req.Context(), ticket, "racer_sse")
+		if err != nil {
+			return "", false, err
 		}
-		return sessionHash, true
+		if !ok || strings.TrimSpace(sessionHash) == "" {
+			return "", false, nil
+		}
+		return sessionHash, true, nil
 	}
 	// 第二优先：标准 Authorization: Bearer 令牌（严禁通过 ?token= 查询参数透传长效令牌防明文落入访问日志）。
 	if bearer := strings.TrimSpace(auth.ExtractBearerToken(req.Header.Get("Authorization"))); bearer != "" {
 		ok, err := authSvc.VerifySession(req.Context(), bearer)
-		if err != nil || !ok {
-			return "", false
+		if err != nil {
+			return "", false, err
 		}
-		return core.HashToken(bearer), true
+		if !ok {
+			return "", false, nil
+		}
+		return core.HashToken(bearer), true, nil
 	}
-	return "", false
+	return "", false, nil
 }
 
 func writeSSEEventFrame(w http.ResponseWriter, eventName string, eventID int64, data []byte) error {

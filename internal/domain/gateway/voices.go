@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	voiceMinSeconds       = 3.0
-	voiceMaxSeconds       = 30.0
-	voiceMaxBytes         = 3 << 20 // 30 秒 48kHz 单声道 16 位约 2.8 MB
-	voiceMaxAudioB64Bytes = 4_300_000
-	voiceMaxRefText       = 600
-	voiceMaxNoteRunes     = 120
-	voiceCacheMaxEntries  = 32
+	voiceMinSeconds            = 3.0
+	voiceMaxSeconds            = 30.0
+	voiceMaxBytes              = 3 << 20 // 30 秒 48kHz 单声道 16 位约 2.8 MB（克隆参考录音上限）
+	trainedVoiceSampleMaxBytes = 8 << 20 // 与训练域及远端导出脚本试听上限（8 MiB）保持单一事实源对齐
+	voiceMaxAudioB64Bytes      = 4_300_000
+	voiceMaxRefText            = 600
+	voiceMaxNoteRunes          = 120
+	voiceCacheMaxEntries       = 32
 )
 
 var (
@@ -315,8 +316,8 @@ func (s *Service) RegisterTrainedVoice(ctx context.Context, id, rawName, note, t
 	if len([]rune(cleanNote)) > voiceMaxNoteRunes {
 		return VoiceProfile{}, fmt.Errorf("%w: 音色备注长度不能超过 %d 字符", ErrInvalidRequest, voiceMaxNoteRunes)
 	}
-	if len(sample) > voiceMaxBytes {
-		return VoiceProfile{}, fmt.Errorf("%w: 试听录音过大（上限 3 MB）", ErrInvalidRequest)
+	if len(sample) > trainedVoiceSampleMaxBytes {
+		return VoiceProfile{}, fmt.Errorf("%w: 试听录音过大（上限 8 MB）", ErrInvalidRequest)
 	}
 	var rate int
 	var dur float64

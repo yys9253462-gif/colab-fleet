@@ -466,7 +466,7 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 		localPrepCancel := s.prepCancelling[p.id] > 0
 		localWatch := s.watching[p.id] != "" || s.launching[p.id]
 		s.mu.Unlock()
-		archiveReady := p.status == StatusSaving && s.hasCompletedArchive(ctx, Job{
+		jobSnapshot := Job{
 			ID:         p.id,
 			Status:     p.status,
 			Model:      p.model,
@@ -477,12 +477,14 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			DrivePath:  p.drivePath,
 			FinishedAt: p.finishedAt,
 			LoraBytes:  p.loraBytes,
-		})
+		}
+		archiveReady := p.status == StatusSaving && s.hasCompletedArchive(ctx, jobSnapshot)
+		allowBrokenVoice := p.status == StatusSaving && !archiveReady && s.hasBrokenRegisteredArchive(ctx, jobSnapshot)
 		// 节点已删除或已确认停机时，本地启动或监控协程可能卡在半开连接或失联退避睡眠里：
 		// 按当前租约原子收回为失败并立即打断本地启动/监控协程，不再因本地在跑而跳过；
 		// 但已完成有效归档、仅待零显卡写库收尾的 saving 任务必须豁免，防止误杀已存成果。
 		if p.status != StatusPreparing && localWatch && (p.missing || p.stopped) && !archiveReady {
-			if changed, err := s.reclaimStoppedNodeJob(ctx, p.id, p.status, p.nodeID, p.ownerID, p.token, "", p.missing, p.stopped, nowISO); err != nil {
+			if changed, err := s.reclaimStoppedNodeJobWithBrokenVoice(ctx, p.id, p.status, p.nodeID, p.ownerID, p.token, "", p.missing, p.stopped, allowBrokenVoice, nowISO); err != nil {
 				slog.Warn("回收停机节点上的训练任务失败", "job", p.id, "error", err)
 			} else if changed {
 				s.interruptWatch(p.id)
@@ -599,7 +601,7 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 		// 也避免抢夺原副本正在 finishArchive 的租约）；已完成有效归档的 saving 任务继续认领走零显卡收尾。
 		// 传空串 heartbeat 避免与他机 30 秒续约冲突，待原副本下次心跳检测归属丢失自动中断本地协程。
 		if (p.missing || p.stopped) && !archiveReady {
-			if changed, err := s.reclaimStoppedNodeJob(ctx, p.id, p.status, p.nodeID, p.ownerID, p.token, "", p.missing, p.stopped, nowISO); err != nil {
+			if changed, err := s.reclaimStoppedNodeJobWithBrokenVoice(ctx, p.id, p.status, p.nodeID, p.ownerID, p.token, "", p.missing, p.stopped, allowBrokenVoice, nowISO); err != nil {
 				slog.Warn("回收停机节点上的训练任务失败", "job", p.id, "error", err)
 			} else if changed {
 				slog.Warn("节点已确认停机或已删除，已结束接管的训练任务", "job", p.id, "status", p.status)
@@ -630,8 +632,8 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
      WHERE id=? AND node_id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?
        AND finished_at = ''
        AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
-       AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
-				owner, nowISO, claimedToken, p.id, p.nodeID, StatusSaving, p.ownerID, p.heartbeat, p.token)
+       AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND NOT ? AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
+				owner, nowISO, claimedToken, p.id, p.nodeID, StatusSaving, p.ownerID, p.heartbeat, p.token, allowBrokenVoice)
 			if err != nil {
 				slog.Warn("认领待确认停止的导出任务失败", "job", p.id, "error", err)
 				continue
@@ -688,8 +690,8 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
      WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=? AND node_id=?
        AND finished_at = ''
        AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
-       AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
-					StatusFailed, msg, nowISO, nowISO, p.id, StatusSaving, p.ownerID, p.heartbeat, p.token, p.nodeID)
+       AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND NOT ? AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
+					StatusFailed, msg, nowISO, nowISO, p.id, StatusSaving, p.ownerID, p.heartbeat, p.token, p.nodeID, allowBrokenVoice)
 				if e != nil {
 					return e
 				}
@@ -981,6 +983,7 @@ func (s *Service) nodeReclaimState(ctx context.Context, nodeID string) (missing,
 
 // reclaimCancelledByNodeState 在原子条件更新内复核节点已删除或已确认停机状态，随后将本地任务安全置为 cancelled。
 func (s *Service) reclaimCancelledByNodeState(ctx context.Context, j Job, status, msg string, missing, verifiedStopped bool) error {
+	allowBrokenVoice := status == StatusSaving && !s.hasCompletedArchive(ctx, j) && s.hasBrokenRegisteredArchive(ctx, j)
 	var changed int64
 	err := db.RunWithRetry(ctx, 3, func() error {
 		now, clockErr := s.sharedNow(ctx)
@@ -994,10 +997,10 @@ func (s *Service) reclaimCancelledByNodeState(ctx context.Context, j Job, status
  WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ? AND node_id = ?
    AND finished_at = ''
    AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
-   AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))
+   AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND NOT ? AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))
    AND (NOT ? OR NOT EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id = training_jobs.node_id))
    AND (NOT ? OR EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id = training_jobs.node_id AND n.mode = 'live' AND n.status = 'stopped' AND n.verified_stopped = 1))`,
-			StatusCancelled, msg, nowISO, nowISO, j.ID, status, j.lease.owner, j.lease.token, j.NodeID, missing, verifiedStopped)
+			StatusCancelled, msg, nowISO, nowISO, j.ID, status, j.lease.owner, j.lease.token, j.NodeID, allowBrokenVoice, missing, verifiedStopped)
 		if execErr != nil {
 			return execErr
 		}
@@ -1227,7 +1230,8 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 	return nil
 }
 
-// cancelOnlineSaving 在节点在线且尚未完成本地登记/云盘回执的前提下，通过 export 阶段令牌安全中止挂起的导出并释放节点占用。
+// cancelOnlineSaving 在节点在线且尚未完成本地登记/云盘回执的前提下，先原子夺取导出租约阻止后台 save() 抢写 failed（P1-072 / T-01），
+// 再通过 export 阶段令牌安全中止挂起的远端导出并释放节点占用。
 func (s *Service) cancelOnlineSaving(ctx context.Context, j Job) error {
 	if s.hasCompletedArchive(ctx, j) {
 		return fmt.Errorf("%w: 训练结果已完成归档，正在完成最终记录，无需停止，请稍后刷新查看", ErrConflict)
@@ -1236,13 +1240,54 @@ func (s *Service) cancelOnlineSaving(ctx context.Context, j Job) error {
 	if exportToken == "" || exportToken == "released" {
 		return fmt.Errorf("%w: 训练结果正在归档，缺少原导出阶段标识，节点在显卡池确认停机后可以停止", ErrConflict)
 	}
-	stopCtx, cancelStop := context.WithTimeout(ctx, 20*time.Second)
+	allowBrokenVoice := s.hasBrokenRegisteredArchive(ctx, j)
+	cancelLease := ownerLease{
+		owner: s.getInstanceID() + "-cancel-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8],
+		token: pendingExportFailPrefix + exportToken,
+	}
+	// 先在数据库原子夺取/作废原后台 save() 协程的租约，避免 confirmStageStop 强杀远端进程后原协程先落库 failed 引发 HTTP 409。
+	var claimed int64
+	claimErr := db.RunWithRetry(ctx, 3, func() error {
+		now, clockErr := s.sharedNow(ctx)
+		if clockErr != nil {
+			return clockErr
+		}
+		nowISO := now.Format(time.RFC3339Nano)
+		res, execErr := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+ SET owner_id = ?, owner_heartbeat_at = ?, owner_token = ?
+ WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ? AND node_id = ?
+   AND finished_at = ''
+   AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
+   AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND NOT ? AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
+			cancelLease.owner, nowISO, cancelLease.token, j.ID, StatusSaving, j.lease.owner, j.lease.token, j.NodeID, allowBrokenVoice)
+		if execErr != nil {
+			return execErr
+		}
+		claimed, execErr = res.RowsAffected()
+		return execErr
+	})
+	if claimErr != nil {
+		return fmt.Errorf("夺取导出取消租约失败：%w", claimErr)
+	}
+	if claimed != 1 {
+		latest, readErr := s.Get(ctx, j.ID)
+		if readErr != nil {
+			return readErr
+		}
+		if latest.Status == StatusCancelled {
+			return nil
+		}
+		return fmt.Errorf("%w: 训练结果归档状态已变化，请刷新查看", ErrConflict)
+	}
+	stopCtx, cancelStop := context.WithTimeout(cancelLease.bind(ctx), 20*time.Second)
 	if s.shouldCleanupRemoteVoiceCache(ctx, j.ID, j.VoiceID, j.SaveServer) {
 		stopCtx = withCleanupVoiceCache(stopCtx, j.VoiceID)
 	}
 	err := s.confirmStageStop(stopCtx, j.NodeID, "export", j.ID, specOf(j.Model), exportToken)
 	cancelStop()
 	if err != nil {
+		// 未确认远端导出停止时保留 pending-export-fail-<exportToken> 令牌并释放临时取消归属，交由巡检或下次重试继续安全停止。
+		s.releaseOwnerLease(cancelLease.bind(ctx), j.ID, []string{StatusSaving})
 		return err
 	}
 	dbCtx, cancelDB := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -1260,8 +1305,8 @@ func (s *Service) cancelOnlineSaving(ctx context.Context, j Job) error {
  WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ? AND node_id = ?
    AND finished_at = ''
    AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
-   AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
-			StatusCancelled, nowISO, nowISO, j.ID, StatusSaving, j.lease.owner, j.lease.token, j.NodeID)
+   AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND NOT ? AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))`,
+			StatusCancelled, nowISO, nowISO, j.ID, StatusSaving, cancelLease.owner, cancelLease.token, j.NodeID, allowBrokenVoice)
 		if execErr != nil {
 			return execErr
 		}
@@ -1269,6 +1314,7 @@ func (s *Service) cancelOnlineSaving(ctx context.Context, j Job) error {
 		return execErr
 	})
 	if err != nil {
+		s.releaseOwnerLease(cancelLease.bind(dbCtx), j.ID, []string{StatusSaving})
 		return fmt.Errorf("显卡已确认停止导出，记录停止状态失败：%w", err)
 	}
 	if changed == 1 {
@@ -1413,6 +1459,10 @@ func (s *Service) confirmLegacyPrepIdle(ctx context.Context, nodeID, id, model s
 // reclaimStoppedNodeJob 在节点已删除或已确认停机时，按任务当前归属原子结束训练中或归档中的任务并释放占用。
 // heartbeat 为空时不校验心跳（本地监控仍在续约）；更新条件内复核节点状态，防止节点期间被重新纳管。
 func (s *Service) reclaimStoppedNodeJob(ctx context.Context, id, status, nodeID, owner, token, heartbeat string, missing, stopped bool, nowISO string) (bool, error) {
+	return s.reclaimStoppedNodeJobWithBrokenVoice(ctx, id, status, nodeID, owner, token, heartbeat, missing, stopped, false, nowISO)
+}
+
+func (s *Service) reclaimStoppedNodeJobWithBrokenVoice(ctx context.Context, id, status, nodeID, owner, token, heartbeat string, missing, stopped, allowBrokenVoice bool, nowISO string) (bool, error) {
 	what := "训练"
 	if status == StatusSaving {
 		what = "归档"
@@ -1429,10 +1479,10 @@ func (s *Service) reclaimStoppedNodeJob(ctx context.Context, id, status, nodeID,
      WHERE id=? AND status=? AND owner_id=? AND owner_token=? AND node_id=? AND (?='' OR owner_heartbeat_at=?)
        AND finished_at = ''
        AND NOT (status = 'saving' AND save_server = 0 AND save_drive = 1 AND TRIM(drive_path) <> '')
-       AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))
+       AND NOT (status = 'saving' AND save_server = 1 AND TRIM(voice_id) <> '' AND NOT ? AND EXISTS (SELECT 1 FROM voice_profiles v WHERE v.id = training_jobs.voice_id AND v.kind = 'lora'))
        AND (NOT ? OR NOT EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id=training_jobs.node_id))
        AND (NOT ? OR EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id=training_jobs.node_id AND n.mode='live' AND n.status='stopped' AND n.verified_stopped=1))`,
-			StatusFailed, msg, nowISO, nowISO, id, status, owner, token, nodeID, heartbeat, heartbeat, missing, stopped)
+			StatusFailed, msg, nowISO, nowISO, id, status, owner, token, nodeID, heartbeat, heartbeat, allowBrokenVoice, missing, stopped)
 		if e != nil {
 			return e
 		}

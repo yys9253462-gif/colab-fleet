@@ -29,6 +29,7 @@ type LiveProbeParsed struct {
 	hasProcessState bool
 	ServedModels    []string
 	Logs            []string
+	rawLogs         []string
 	VRAMUsedGB      *float64
 	VRAMTotalGB     *float64
 	VRAMPercent     *float64
@@ -106,7 +107,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	}
 
 	healthPath := "/v1/models"
-	if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3ModelName(dep.ModelName) {
+	if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3PipelineOrModel(dep.ModelName, dep.Params, nil) {
 		healthPath = "/health"
 	}
 	var speedEngine string
@@ -155,11 +156,11 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if readyAt != "" || dep.Status == "running" || dep.Status == "deployed" {
 		parsed.StartupProgress = nil
 	}
-	allowUnidentifiedHTTP200 := strings.EqualFold(dep.EngineType, "custom") || isDrama3ModelName(dep.ModelName)
+	allowUnidentifiedHTTP200 := strings.EqualFold(dep.EngineType, "custom") || isDrama3PipelineOrModel(dep.ModelName, dep.Params, nil)
 	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, allowUnidentifiedHTTP200)
 	nextStatus := dep.Status
 	shouldResetFails := false
-	shouldIncrementFails := false
+	deferFailDecision := false
 	if core.IsActiveDeploymentStatus(dep.Status) {
 		switch {
 		case ready:
@@ -172,29 +173,42 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			// 满载推流/长推理时端口探活可能偶发超时（HTTP 000）或繁忙（非 200）；只要远端进程仍存活，连续未响应满 3 次前绝不降级路由状态
 			// 若端口已返回 HTTP 200 但未报告目标模型身份（unidentified service），仍按安全防线切回 starting 等待身份确认
 			if parsed.ProcessAlive && parsed.HTTPCode != 200 {
-				fails := s.peekProbeFailure(dep.ID) + 1
-				shouldIncrementFails = true
-				if fails < 3 {
-					nextStatus = dep.Status
-					hint = fmt.Sprintf("远端推理进程存活（可能处于高负载推流排队，HTTP %03d），保持在线状态（连续探针未就绪 %d/3 次）。", parsed.HTTPCode, fails)
-				} else {
-					nextStatus = "starting"
-					hint = fmt.Sprintf("远端进程存活但已连续 %d 次探针未就绪（HTTP %03d），已临时切回启动观测态。", fails, parsed.HTTPCode)
-				}
+				deferFailDecision = true
 			} else {
 				shouldResetFails = true
 				nextStatus = "starting"
 			}
 		}
 	}
+	// 高负载进程存活但端口未响应时，先核验数据库状态与节点代际未变更，再原子递增连续失败计数，消除高并发探活竞态（A23-08）。
+	if deferFailDecision {
+		var current string
+		if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current, &readyAt); qErr != nil {
+			return DeploymentLiveStatusResponse{}, qErr
+		}
+		if current != dep.Status || s.nodeEpoch(dep.NodeID) != probeEpoch {
+			dep.Status, dep.ReadyAt = current, readyAt
+			dep.Logs = nil
+			return currentDeploymentStatus(dep, port, s.nowUTC(), false), nil
+		}
+		fails := s.recordProbeFailure(dep.ID)
+		if fails < 3 {
+			nextStatus = dep.Status
+			hint = fmt.Sprintf("远端推理进程存活（可能处于高负载推流排队，HTTP %03d），保持在线状态（连续探针未就绪 %d/3 次）。", parsed.HTTPCode, fails)
+		} else {
+			nextStatus = "starting"
+			hint = fmt.Sprintf("远端进程存活但已连续 %d 次探针未就绪（HTTP %03d），已临时切回启动观测态。", fails, parsed.HTTPCode)
+		}
+	}
 	// 远端调用期间，重配、停服、重置或另一个探针都可能抢先完成。
 	// 必须先完成状态跃迁与当前部署状态复核，再在代际与节点锁守卫下回写显卡显存，彻底杜绝迟到探针把已重置空卡污染为假满载。
-	var evidence string
+	var evidenceLines []string
 	if nextStatus == "failed" {
-		hint = deploymentFailureReason(parsed)
-		evidence = failurePrefix + hint
+		hint, evidenceLines = deploymentFailureEvidenceLines(parsed)
 		if parsed.HTTPCode == 200 {
-			parsed.Logs = []string{evidence}
+			parsed.Logs = append([]string(nil), evidenceLines...)
+		} else if len(evidenceLines) > 1 {
+			parsed.Logs = append([]string(nil), evidenceLines...)
 		}
 	}
 	hasGPU := parsed.VRAMUsedGB != nil || parsed.VRAMTotalGB != nil || parsed.GPUUtilPercent != nil || parsed.GPUTemperatureC != nil
@@ -208,12 +222,13 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			if hasGPU {
 				floor--
 			}
-			readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence, probeEpoch, ticket, floor)
+			readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidenceLines, probeEpoch, ticket, floor)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
 				return DeploymentLiveStatusResponse{}, err
 			}
 			if err == nil && nextStatus == "failed" {
 				transitionedToFailed = true
+				slog.Warn("远端模型部署启动失败", "deployment_id", dep.ID, "node_id", dep.NodeID, "model", dep.ModelName, "reason", hint, "tail_lines", max(0, len(evidenceLines)-1))
 			}
 		}
 	}
@@ -228,11 +243,9 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			return currentDeploymentStatus(dep, port, s.nowUTC(), errors.Is(err, ErrConflict)), nil
 		}
 	}
-	// 仅在票据与当前状态均核验有效后才提交连续探针计数变更，防止迟到探针污染活跃部署计数。
+	// 仅在票据与当前状态均核验有效后才提交连续探针计数重置，防止迟到探针污染活跃部署计数。
 	if shouldResetFails {
 		s.resetProbeFailure(dep.ID)
-	} else if shouldIncrementFails {
-		s.recordProbeFailure(dep.ID)
 	}
 	expectedActiveAfter := activeBefore
 	if transitionedToFailed {
@@ -272,7 +285,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 
 // 只在应用状态跃迁时与节点部署操作互斥，远端探测全程不占用节点锁。
 // 同端口重配或跨副本状态切换可能造成同名状态 ABA 复现，必须在持锁后校验本机节点代际与主库显卡采样版本号，过期探针直接丢弃。
-func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string, expectedEpoch uint64, ticket gpuProbeTicket, floor int64) (string, error) {
+func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now string, evidenceLines []string, expectedEpoch uint64, ticket gpuProbeTicket, floor int64) (string, error) {
 	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
 		return "", sql.ErrNoRows
 	}
@@ -292,10 +305,9 @@ func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeployme
 		}
 		defer tx.Rollback()
 		if ticket.seq > 0 {
-			nextSample := floor
-			if nextSample <= 0 {
-				nextSample = ticket.seq
-			}
+			// 新节点首次带显卡读数跃迁（ticket.seq=1, floor=0）允许保留 gpu_sample_revision=0，
+			// 使随后的 writeBackNodeGPUGuarded（要求 < ticket.seq）不被自身拒收（A23-04）。
+			nextSample := max(int64(0), floor)
 			res, err := tx.ExecContext(ctx, `UPDATE pool_nodes
 				SET gpu_sample_revision = CASE WHEN gpu_sample_revision < ? THEN ? ELSE gpu_sample_revision END
 				WHERE id = ? AND mode = ? AND status IN ('running', 'warm') AND created_at = ? AND gpu_sample_revision < ? AND gpu_revision >= ?`,
@@ -323,10 +335,10 @@ RETURNING COALESCE(ready_at, ''), CASE WHEN status = 'failed' THEN logs_json ELS
 			return err
 		}
 		if nextStatus == "failed" {
-			// 状态更新已锁定该行。两种数据库统一追加诊断，旧日志损坏时保留原值。
+			// 状态更新已锁定该行。两种数据库统一追加诊断（含脱敏尾行），旧日志损坏时保留原值。
 			var logs []string
-			if evidence != "" && json.Unmarshal([]byte(logsJSON), &logs) == nil {
-				raw, err := json.Marshal(append(logs, evidence))
+			if len(evidenceLines) > 0 && json.Unmarshal([]byte(logsJSON), &logs) == nil {
+				raw, err := json.Marshal(append(logs, evidenceLines...))
 				if err != nil {
 					return err
 				}
@@ -356,9 +368,12 @@ func currentDeploymentStatus(dep RecipeDeploymentOut, port int, now time.Time, b
 		out.Stage, out.StageLabel, out.Hint = "stopped", "已停服", "当前部署已停止运行。"
 	case dep.Status == "failed":
 		out.Stage, out.StageLabel, out.Hint = "failed", "部署已失败", "当前部署已失败，请检查启动日志。"
-		if n := len(dep.Logs); n > 0 && strings.HasPrefix(dep.Logs[n-1], failurePrefix) {
-			out.RecentLogs = []string{dep.Logs[n-1]}
-			out.Hint = strings.TrimPrefix(dep.Logs[n-1], failurePrefix)
+		for i := len(dep.Logs) - 1; i >= 0; i-- {
+			if strings.HasPrefix(dep.Logs[i], failurePrefix) {
+				out.RecentLogs = append([]string(nil), dep.Logs[i:]...)
+				out.Hint = strings.TrimPrefix(dep.Logs[i], failurePrefix)
+				break
+			}
 		}
 	case busy:
 		out.Stage, out.StageLabel, out.Hint = "unknown", "节点调整中", "节点正在处理部署操作，请稍后刷新。"
@@ -482,7 +497,8 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 			parseGPUMetricsLine(strings.TrimPrefix(line, "__NEXUS_GPU__:"), &out)
 		}
 	}
-	// 在压缩日志窗口前提取进度，避免后几行普通输出挤走分片计数。
+	// 在压缩日志窗口前保留完整脱敏日志副本，供故障归因与进度提取使用，避免先截 20 行丢根因（A23-03）。
+	out.rawLogs = append([]string(nil), out.Logs...)
 	if out.hasHTTPStatus && out.HTTPCode != 200 && out.hasProcessState && out.ProcessAlive {
 		out.StartupProgress = latestStartupProgress(out.Logs)
 	}

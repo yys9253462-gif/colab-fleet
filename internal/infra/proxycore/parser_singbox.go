@@ -88,6 +88,10 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 			return nil, skipUnsupported
 		}
 		cfg.TLS = true
+		// QUIC 协议（Hysteria2）底层使用 quic-go TLS，sing-box 严禁附加 uTLS 或 Reality，解析阶段即彻底剥离。
+		cfg.Fingerprint = ""
+		cfg.RealityPublicKey = ""
+		cfg.RealityShortID = ""
 		if obfs, ok := entry["obfs"].(map[string]any); ok {
 			oType := strings.ToLower(anyString(obfs["type"]))
 			oPass := anyString(obfs["password"])
@@ -115,6 +119,10 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 		cfg.UDPRelayMode = sanitizeTUICUDPMode(anyString(entry["udp_relay_mode"]))
 		cfg.ZeroRTTHandshake = anyBool(entry["zero_rtt_handshake"], false)
 		cfg.TLS = true
+		// QUIC 协议（TUIC）不支持 uTLS 与 Reality，解析阶段即彻底剥离防止拨号构造报错。
+		cfg.Fingerprint = ""
+		cfg.RealityPublicKey = ""
+		cfg.RealityShortID = ""
 		if len(cfg.ALPN) == 0 {
 			cfg.ALPN = []string{"h3"}
 		}
@@ -155,22 +163,25 @@ func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) bool {
 		} else if tlsMap["server_name"] != nil || tlsMap["sni"] != nil || tlsMap["reality"] != nil || tlsMap["utls"] != nil || tlsMap["alpn"] != nil {
 			cfg.TLS = true
 		}
-		cfg.SNI = firstNonEmpty(anyString(tlsMap["server_name"]), anyString(tlsMap["sni"]))
-		cfg.Insecure = anyBool(tlsMap["insecure"], false)
-		cfg.ALPN = anyStringSlice(tlsMap["alpn"])
-		if utlsMap, ok := tlsMap["utls"].(map[string]any); ok && anyBool(utlsMap["enabled"], true) {
-			cfg.Fingerprint = anyString(utlsMap["fingerprint"])
-		}
-		if rMap, ok := tlsMap["reality"].(map[string]any); ok {
-			if anyBool(rMap["enabled"], true) {
-				pbk := anyString(rMap["public_key"])
-				if pbk == "" {
-					return false
-				}
-				cfg.RealityPublicKey = pbk
-				cfg.RealityShortID = anyString(rMap["short_id"])
-				cfg.TLS = true
+		// 仅在 TLS 启用时才解析 SNI/ALPN/uTLS/Reality；显式 tls.enabled=false 时绝不因模板残余空 reality 误拒或强置开启 TLS。
+		if cfg.TLS {
+			cfg.SNI = firstNonEmpty(anyString(tlsMap["server_name"]), anyString(tlsMap["sni"]))
+			cfg.Insecure = anyBool(tlsMap["insecure"], false)
+			cfg.ALPN = anyStringSlice(tlsMap["alpn"])
+			if utlsMap, ok := tlsMap["utls"].(map[string]any); ok && anyBool(utlsMap["enabled"], true) {
+				cfg.Fingerprint = anyString(utlsMap["fingerprint"])
 			}
+			if rMap, ok := tlsMap["reality"].(map[string]any); ok {
+				if anyBool(rMap["enabled"], true) {
+					pbk := anyString(rMap["public_key"])
+					if pbk == "" {
+						return false
+					}
+					cfg.RealityPublicKey = pbk
+					cfg.RealityShortID = anyString(rMap["short_id"])
+				}
+			}
+			cfg.Fingerprint = SanitizeUTLSFingerprint(cfg.Fingerprint, cfg.RealityPublicKey != "")
 		}
 	}
 

@@ -40,8 +40,10 @@ import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
 import { needsReleaseCheck } from "@/features/accounts/nodeRelease";
 import { missingCloudReadings } from "@/features/accounts/remoteNode";
 import MiniLineChart, { type ChartDataPoint } from "@/shared/components/MiniLineChart.vue";
+import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
+import { isExclusivelyLocked } from "@/features/recipes/nodeSource";
 import { useDraftStore, type PlaygroundModality } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu, formatCuRate, formatDuration, formatShortTime } from "@/shared/utils/format";
@@ -301,11 +303,15 @@ const allDeployments = computed(() => deploymentsQuery.data.value?.items ?? []);
 const totalDeploymentsCount = computed(
   () => deploymentsQuery.data.value?.total ?? allDeployments.value.length
 );
-// 全新零数据空库工作台（0 账号且 0 活跃节点且 0 模型）：自动把四步快速上手路线图置顶首屏黄金位，避免 72 小时停机保留记录误隐藏引导
+// 全新零数据空库工作台（0 账号且 0 活跃节点且 0 模型）：仅在三项核心查询均无加载且无异常时置顶引导，避免接口报错时把引导顶到首屏
 const isBrandNewWorkspace = computed(
   () =>
     !accountsQuery.isLoading.value &&
     !nodesQuery.isLoading.value &&
+    !deploymentsQuery.isLoading.value &&
+    !accountsQuery.isError.value &&
+    !nodesQuery.isError.value &&
+    !deploymentsQuery.isError.value &&
     accountItems.value.length === 0 &&
     activePoolNodes.value.length === 0 &&
     totalDeploymentsCount.value === 0
@@ -342,18 +348,47 @@ const ENGINE_LABEL_MAP: Record<string, string> = {
   custom: "自定义推理引擎"
 };
 
+const DASHBOARD_TRANSCRIPTION_PROTOCOLS = new Set([
+  "audio-transcriptions",
+  "openai-audio-transcriptions",
+  "audio-transcription",
+  "openai-audio-transcription"
+]);
+const DASHBOARD_SPEECH_PROTOCOLS = new Set(["audio-speech", "openai-audio-speech"]);
+const DASHBOARD_TRANSCRIPTION_NAME_RE = /(whisper|qwen3[-_]?asr|paraformer|sensevoice|funasr|parakeet|speech-to-text|\basr\b|语音转写|自动语音识别)/i;
+
+function resolveDashboardAudioProtocol(access?: string | null, tuning?: string | null): string {
+  const explicit = [access, tuning].find((p) => {
+    const norm = (p || "").trim().toLowerCase();
+    return Boolean(norm) && (DASHBOARD_SPEECH_PROTOCOLS.has(norm) || DASHBOARD_TRANSCRIPTION_PROTOCOLS.has(norm) || norm.includes("transcription"));
+  });
+  return (explicit ?? access ?? tuning ?? "").trim().toLowerCase();
+}
+
 function detectDeploymentModality(dep: RecipeDeploymentOut): PlaygroundModality {
-  const proto = (dep.tuning_protocol || dep.gateway_access?.protocol || "").toLowerCase();
+  const accessProto = (dep.gateway_access?.protocol || "").trim().toLowerCase();
+  const tuningProto = (dep.tuning_protocol || "").trim().toLowerCase();
+  const proto = resolveDashboardAudioProtocol(dep.gateway_access?.protocol, dep.tuning_protocol);
   const engine = (dep.engine_type || "").toLowerCase();
   const text = `${dep.recipe_id || ""} ${dep.model_name || ""} ${dep.recipe_name || ""}`.toLowerCase();
 
+  // 先识别文本向量/重排，避免归入 chat
   if (
+    accessProto.includes("embed") ||
+    tuningProto.includes("embed") ||
+    engine.includes("embed") ||
+    /(embed|bge-|rerank|e5-large)/i.test(text)
+  ) {
+    return "embedding";
+  }
+  if (
+    DASHBOARD_TRANSCRIPTION_PROTOCOLS.has(proto) ||
     proto.includes("transcription") ||
     proto.includes("asr") ||
     engine.includes("whisper") ||
     engine.includes("sensevoice") ||
     engine.includes("funasr") ||
-    /(whisper|sensevoice|funasr|parakeet|speech-to-text|\basr\b)/i.test(text)
+    DASHBOARD_TRANSCRIPTION_NAME_RE.test(text)
   ) {
     return "transcription";
   }
@@ -368,27 +403,11 @@ function detectDeploymentModality(dep: RecipeDeploymentOut): PlaygroundModality 
   ) {
     return "audio";
   }
-  if (
-    proto.includes("video") ||
-    engine.includes("video") ||
-    /(ltx-2|wan2|cogvideo|hunyuan.*video|mochi|svd)/i.test(text)
-  ) {
+  if (proto.includes("video") || engine.includes("video") || /(ltx-2|wan2|cogvideo|hunyuan.*video|mochi|svd)/i.test(text)) {
     return "video";
   }
-  if (
-    proto.includes("image") ||
-    engine.includes("image") ||
-    engine.includes("comfy") ||
-    /(flux|sdxl|sd3|qwen-image|z-image|kolors|hidream)/i.test(text)
-  ) {
+  if (proto.includes("image") || engine.includes("image") || engine.includes("comfy") || /(flux|sdxl|sd3|qwen-image|z-image|kolors|hidream)/i.test(text)) {
     return "image";
-  }
-  if (
-    proto.includes("embed") ||
-    engine.includes("embed") ||
-    /(embed|bge-|rerank|e5-large)/i.test(text)
-  ) {
-    return "embedding";
   }
   return "chat";
 }
@@ -465,7 +484,22 @@ function nodeStatusMeta(node: PoolNodeOut): { label: string; tone: StatusTone; p
   return { label: "已停机", tone: "neutral", pulse: false };
 }
 
-function deployOnNode(node: PoolNodeOut): void {
+const pendingLockedDeployNode = ref<PoolNodeOut | null>(null);
+
+function lockedNodeBadgeLabel(node: PoolNodeOut): string {
+  if (ui.privacyMask) return "已独占";
+  const holder = (node.lock_holder || "").trim();
+  if (!holder) return "已独占";
+  return holder.length > 14 ? `已独占 · ${holder.slice(0, 14)}…` : `已独占 · ${holder}`;
+}
+
+function lockedNodeBadgeTitle(node: PoolNodeOut): string {
+  if (ui.privacyMask) return "当前显卡正被外部任务独占使用（隐私模式已隐藏持有者）";
+  const holder = (node.lock_holder || "").trim();
+  return holder ? `当前由「${holder}」独占使用，操作前请先核对业务冲突` : "当前显卡正被独占使用";
+}
+
+function proceedDeployOnNode(node: PoolNodeOut): void {
   draftStore.setDeployNodeDraft({
     nodeId: node.id,
     nodeMode: node.mode,
@@ -477,13 +511,71 @@ function deployOnNode(node: PoolNodeOut): void {
   void router.push("/recipes");
 }
 
+function deployOnNode(node: PoolNodeOut): void {
+  if (isExclusivelyLocked(node)) {
+    pendingLockedDeployNode.value = node;
+    return;
+  }
+  proceedDeployOnNode(node);
+}
+
+function confirmLockedDeployOnNode(): void {
+  const target = pendingLockedDeployNode.value;
+  pendingLockedDeployNode.value = null;
+  if (target) proceedDeployOnNode(target);
+}
+
+const DASHBOARD_GPU_FAMILIES = ["T4", "L4", "A100", "G4", "H100"] as const;
+const DASHBOARD_FALLBACK_TIERS = ["L4-24GB", "T4-16GB", "A100-40GB", "G4-Blackwell-96GB", "H100-80GB"] as const;
+
+function dashboardGpuFamily(label: string): string {
+  return label.trim().toUpperCase().split(/[-\s]/, 1)[0];
+}
+
+function isDashboardAccountCooling(acc: components["schemas"]["AccountOut"]): boolean {
+  if (acc.status === "cooldown") return true;
+  const raw = acc.cooldown_until?.trim();
+  if (!raw) return false;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})?$/.test(raw)
+    ? raw.replace(" ", "T") + "Z"
+    : raw;
+  const untilMs = Date.parse(normalized);
+  return Number.isFinite(untilMs) && untilMs > Date.now();
+}
+
+function dashboardGpuEligibility(acc: components["schemas"]["AccountOut"], tier: string): "allowed" | "denied" | "unknown" {
+  const rights = acc.entitlements;
+  if (!rights?.hardware_fresh || rights.hardware_status !== "ok") return "unknown";
+  if (/A100\/H100|H100\/A100/i.test(tier)) {
+    const a = dashboardGpuEligibility(acc, "A100");
+    const h = dashboardGpuEligibility(acc, "H100");
+    if (a === "allowed" || h === "allowed") return "allowed";
+    return a === "denied" && h === "denied" ? "denied" : "unknown";
+  }
+  const target = dashboardGpuFamily(tier);
+  if (!DASHBOARD_GPU_FAMILIES.some((name) => name === target)) return "unknown";
+  if (rights.ineligible_gpus?.some((name) => dashboardGpuFamily(name) === target)) return "denied";
+  return rights.eligible_gpus?.some((name) => dashboardGpuFamily(name) === target) ? "allowed" : "unknown";
+}
+
+function dashboardPreferredRaceTier(acc: components["schemas"]["AccountOut"]): string | undefined {
+  const preferred = acc.recommended_gpu?.trim();
+  if (preferred && dashboardGpuEligibility(acc, preferred) !== "denied") return preferred;
+  return (
+    DASHBOARD_FALLBACK_TIERS.find((tier) => dashboardGpuEligibility(acc, tier) === "allowed") ??
+    DASHBOARD_FALLBACK_TIERS.find((tier) => dashboardGpuEligibility(acc, tier) === "unknown")
+  );
+}
+
 function openPlaygroundWithDeployment(dep: RecipeDeploymentOut): void {
   const action = resolveDeploymentAction(dep);
+  const draftModality: PlaygroundModality = action.modality === "transcription" ? "audio" : action.modality;
   draftStore.setPlaygroundDraft({
     model: dep.model_name,
-    modality: action.modality,
+    modality: draftModality,
     deploymentId: dep.id,
     nodeId: dep.node_id,
+    apiKey: dep.gateway_access?.api_key || undefined,
     sourceLabel: "算力总览快捷入口"
   });
   void router.push({
@@ -493,7 +585,15 @@ function openPlaygroundWithDeployment(dep: RecipeDeploymentOut): void {
 }
 
 const expiringRaceAccounts = computed(() => accountItems.value.filter(
-  (acc) => acc.cu_balance_reported !== false && acc.expiring_soon_cu > 0 && acc.active_gpu_count === 0 && acc.status === "active" && acc.role !== "storage"
+  (acc) =>
+    acc.cu_balance_reported !== false &&
+    acc.cu_balance > 0 &&
+    acc.expiring_soon_cu > 0 &&
+    acc.active_gpu_count === 0 &&
+    acc.status === "active" &&
+    acc.role !== "storage" &&
+    !isDashboardAccountCooling(acc) &&
+    Boolean(dashboardPreferredRaceTier(acc))
 ));
 
 function consumeExpiringInRacer(): void {
@@ -501,7 +601,8 @@ function consumeExpiringInRacer(): void {
   if (!targetAccounts.length) return;
   const gpuSet = new Set<string>();
   for (const acc of targetAccounts) {
-    if (acc.recommended_gpu) gpuSet.add(acc.recommended_gpu);
+    const tier = dashboardPreferredRaceTier(acc);
+    if (tier) gpuSet.add(tier);
   }
   const gpuTiers = gpuSet.size > 0 ? Array.from(gpuSet) : ["L4-24GB", "A100-40GB"];
   draftStore.setRacerDraft({
@@ -827,6 +928,13 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
                 :pulse="nodeStatusMeta(node).pulse"
                 dot size="xs"
               />
+              <StatusBadge
+                v-if="isExclusivelyLocked(node)"
+                :label="lockedNodeBadgeLabel(node)"
+                :title="lockedNodeBadgeTitle(node)"
+                tone="warning"
+                size="xs"
+              />
               <p>{{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}</p>
             </div>
           </div>
@@ -834,8 +942,13 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
             <button type="button" class="nexus-btn-secondary" @click="router.push('/gpu-pool')">到显卡池核对</button>
           </div>
           <div v-else class="node-actions">
-            <button type="button" class="service-link" @click="deployOnNode(node)">
-              <Rocket aria-hidden="true" /> 搭模型
+            <button
+              type="button"
+              class="service-link"
+              :title="isExclusivelyLocked(node) ? lockedNodeBadgeTitle(node) : '在该显卡上部署新模型'"
+              @click="deployOnNode(node)"
+            >
+              <Rocket aria-hidden="true" /> {{ isExclusivelyLocked(node) ? "独占中·搭模型" : "搭模型" }}
             </button>
             <button type="button" class="nexus-btn-secondary" @click="openWorkbenchForNode(node)">
               <Terminal class="h-4 w-4" aria-hidden="true" /> 工作台
@@ -856,6 +969,17 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
     </section>
 
     <QuickStartChecklist v-if="!isBrandNewWorkspace" />
+
+    <ConfirmActionModal
+      :open="pendingLockedDeployNode !== null"
+      title="目标显卡当前处于独占锁定状态"
+      :description="pendingLockedDeployNode ? `「${formatNodeLabel(pendingLockedDeployNode, ui.privacyMask)}」${ui.privacyMask ? '当前正被外部任务独占使用' : `当前由「${(pendingLockedDeployNode.lock_holder || '').trim() || '外部任务'}」独占使用`}。继续前往搭模型可能引发 409 冲突或干扰占用任务。` : ''"
+      tone="warning"
+      confirm-label="仍要前往搭模型"
+      cancel-label="先不操作"
+      @update:open="(v) => { if (!v) pendingLockedDeployNode = null; }"
+      @confirm="confirmLockedDeployOnNode"
+    />
   </div>
 </template>
 

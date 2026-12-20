@@ -77,9 +77,11 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 			return fmt.Errorf("合成文本 input 长度超出 %d 字符上限", maxAudioInputRunes)
 		}
 	}
-	// 合法放行 CosyVoice3 / MOSS-TTS 等模型的方言与风格指令 instructions 字段，并校验类型与长度上限。
+	// 合法放行 CosyVoice3 / MOSS-TTS 等模型的方言与风格指令 instructions 字段，并校验类型、长度与内置模型能力契约。
+	var instStr string
 	if rawInst, exists := payload["instructions"]; exists && rawInst != nil {
-		instStr, ok := rawInst.(string)
+		var ok bool
+		instStr, ok = rawInst.(string)
 		if !ok {
 			return errors.New("音频指令参数 instructions 必须为字符串类型")
 		}
@@ -140,6 +142,9 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 		speed = 1
 	}
 	controls := catalog.BuiltinAudioControls(t.ModelName)
+	if err := controls.ValidateInstructions(instStr); err != nil {
+		return err
+	}
 	return controls.Validate(voice, format, speed, payload["steps"] != nil || payload["num_inference_steps"] != nil, payload["seed"] != nil)
 }
 
@@ -182,6 +187,9 @@ func compatibleAudioTuning(t RouteTarget) *RuntimeTuning {
 	}
 	if !controls.Seed {
 		cfg.Seed = nil
+	}
+	if !controls.SupportsInstructions() {
+		cfg.Instructions = ""
 	}
 	return &cfg
 }

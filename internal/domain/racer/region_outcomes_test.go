@@ -94,7 +94,7 @@ func TestRacerSummariesKeepUnconfirmedAllocationBesideWinner(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	ctx := context.Background()
 	for _, id := range []string{"earlier", "later"} {
-		_, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES (?,?, 'running', ?,?)", id, id, env.svc.effectiveMode(ctx), id)
+		_, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES (?,?, 'running', ?,?,?)", id, id, env.svc.effectiveMode(ctx), env.svc.eventSource, id)
 		if err != nil {
 			t.Fatal(err)
 		}

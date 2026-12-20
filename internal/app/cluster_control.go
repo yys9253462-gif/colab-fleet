@@ -81,6 +81,7 @@ func (a *Application) wireClusterControl() {
 				a.publishClusterControl(bus.ControlCancelRacerTask, id)
 			}
 		})
+		a.Racer.SetOnNodeInvalidated(invalidateNode)
 	}
 	if a.Recipes != nil {
 		// 配方常规增删改同步向集群其他副本广播目录失效，防止多控制面下条件请求命中过期 ETag。
@@ -300,6 +301,26 @@ func (a *Application) invalidateLocalProxyDialers(target string) {
 func (a *Application) invalidateAccountCache(id string) {
 	if a.bridge != nil {
 		a.bridge.EvictAccountCLICache(id)
+		// 账号代理或凭据变更后同步驱逐关联节点的热路由缓存，避免 15 秒内继续命中绑定旧代理的缓存项。
+		if a.Store != nil && a.Store.SQL != nil {
+			cleanID := strings.TrimSpace(id)
+			qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			rows, err := a.Store.Reader().QueryContext(
+				qCtx,
+				`SELECT id FROM pool_nodes WHERE source_type = 'colab' AND status != 'stopped' AND (? = '' OR account_id = ?)`,
+				cleanID, cleanID,
+			)
+			if err == nil {
+				for rows.Next() {
+					var nid string
+					if scanErr := rows.Scan(&nid); scanErr == nil && strings.TrimSpace(nid) != "" {
+						a.bridge.routeCache.dropNode(strings.TrimSpace(nid))
+					}
+				}
+				_ = rows.Close()
+			}
+			cancel()
+		}
 	}
 	if a.Ledger != nil {
 		a.Ledger.InvalidatePreflightCache()

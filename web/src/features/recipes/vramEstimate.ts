@@ -13,7 +13,9 @@ export function nodeBudget(estimate?: Budget | null, gpu?: string, quant?: strin
   const t4 = gpu?.toUpperCase().includes("T4");
   const tier = estimate?.tiers?.find(t => t4 ? t.gpu_type === "T4" :
     !nvfp4Unavailable("bf16_nvfp4_kv", gpu) && t.gpu_type.startsWith("G4"));
-  const blocked = tier?.status === "blocked" && /原生 FP8|NVFP4/.test(tier.reason);
+  const blocked =
+    tier?.status === "blocked" &&
+    /原生 FP8|NVFP4|显卡架构不兼容拦截|GPTQ-Marlin|Compute Capability/i.test(tier.reason);
   const block = blocked ? tier.reason : nvfp4Unavailable(quant?.trim() || estimate?.input?.quantization, gpu)
     ? "NVFP4 缓存仅适用于指定的 Qwen4 配方和 G4 Blackwell 显卡" : "";
   const required = t4 && tier && Number.isFinite(tier.headroom_gb) && tier.vram_gb > 0

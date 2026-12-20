@@ -2,6 +2,7 @@ package racer
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -60,7 +61,7 @@ func TestRacerLateScanCannotAdoptReleasedPeer(t *testing.T) {
 func TestRacerWinnerRestoresBurnAfterPeerRemoval(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	now := core.UTCNowISO()
-	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('task-burn','测试','running','live',?)", now); err != nil {
+	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('task-burn','测试','running','live',?,?)", env.svc.eventSource, now); err != nil {
 		t.Fatal(err)
 	}
 	// 只纳管了多余卡且已完成清理，胜卡此时还未登记，燃速应随胜卡一起入库。
@@ -225,7 +226,7 @@ func TestReconcileReleasedPeerScopeAndLateSync(t *testing.T) {
 func TestLegacyWebWinnerReusesSyncedNode(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	now := core.UTCNowISO()
-	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('task-web','测试','running','live',?)", now); err != nil {
+	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,owner_id,created_at) VALUES('task-web','测试','running','live',?,?)", env.svc.eventSource, now); err != nil {
 		t.Fatal(err)
 	}
 	// 等待其他区域退卡期间，账号同步已登记胜出端点。旧式网页分配没有公开接口或 CLI 标记。
@@ -277,5 +278,42 @@ func TestLegacyWebReleasedPeerOnlyRemovesCurrentSync(t *testing.T) {
 	}
 	if peers != 0 || remaining != 4 || charges != 0 || burn != 6 {
 		t.Fatalf("多余卡 %d，剩余节点 %d，补扣 %d，燃速 %g", peers, remaining, charges, burn)
+	}
+}
+
+// TestS65_P2_037_ReconcileReleasedPeerInvalidatesRemovedNodeTunnels 验证 P2-037 集成分支闭环：
+// reconcileReleasedPeer 切接 pool.RemoveReleasedPeerInTxWithIDs 后，在事务提交成功时对实际被删的副卡逐一触发隧道与缓存失效回调；
+// 未命中删除任何节点时绝不误触发回调。
+func TestS65_P2_037_ReconcileReleasedPeerInvalidatesRemovedNodeTunnels(t *testing.T) {
+	env := newRacerTestEnv(t, nil, nil)
+	now := time.Now().UTC()
+	started := now.Add(-time.Second)
+	at := now.Format(time.RFC3339)
+
+	insertPeerNode(t, env, "node-colab-p2037-a", "acc-r1", "live", "ep-p2037", "sess-p2037", at)
+	insertPeerNode(t, env, "node-adopt-p2037-b", "acc-r1", "live", "ep-p2037", "sess-p2037", at)
+
+	var invalidated []string
+	env.svc.SetOnNodeInvalidated(func(nodeID string) {
+		invalidated = append(invalidated, nodeID)
+	})
+
+	res := &AllocateResult{ManagedCLI: true, Mode: "live", AccountID: "acc-r1", ColabEndpoint: "ep-p2037", CLISessionName: "sess-p2037"}
+	if err := env.svc.reconcileReleasedPeer(t.Context(), started, res); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(invalidated)
+	want := []string{"node-adopt-p2037-b", "node-colab-p2037-a"}
+	if !slices.Equal(invalidated, want) {
+		t.Fatalf("P2-037 复现：reconcileReleasedPeer 事务提交后失效回调节点清单不符，got=%v want=%v", invalidated, want)
+	}
+
+	// 二次调用无对应节点可删时，绝不误触发失效回调。
+	invalidated = nil
+	if err := env.svc.reconcileReleasedPeer(t.Context(), started, res); err != nil {
+		t.Fatal(err)
+	}
+	if len(invalidated) != 0 {
+		t.Fatalf("未删除任何节点时不应触发失效回调，实际=%v", invalidated)
 	}
 }

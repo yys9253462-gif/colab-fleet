@@ -17,7 +17,7 @@ func TestAuditRedisTime(t *testing.T) {
 
 		// 故意将服务端时钟设定在远偏离本机 time.Now() 的历史窗口（2001-09-09T01:47:20Z，1_000_000_020_000 为整分起点），验证完全不依赖副本本地时间。
 		var mu sync.Mutex
-		const windowStartMs int64 = 1_000_000_020_000 // 恰好整除 60_000
+		const windowStartMs int64 = 1_000_000_020_000       // 恰好整除 60_000
 		serverNow := time.UnixMilli(windowStartMs + 20_000) // 距离下一个 60 秒窗口还剩 40 秒
 		setServerMs := func(ms int64) {
 			mu.Lock()

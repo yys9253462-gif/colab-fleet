@@ -199,9 +199,19 @@ func (s *Service) observeRemoteNode(n *NodeOut, schedule bool) {
 		}
 	}
 	rec := c.records[k]
+	rowChanged := false
+	if rec != nil && !rec.observed.IsZero() {
+		rowChanged = rec.sampleRevision != n.gpuSampleRevision || (rec.sourceUpdatedAt != "" && n.UpdatedAt != rec.sourceUpdatedAt) ||
+			(rec.sourceHeartbeatAt != "" && n.LastHeartbeatAt != rec.sourceHeartbeatAt) ||
+			(n.vramUsedObserved && !rec.sourceVRAMObserved) ||
+			(n.gpuUtilObserved && !rec.sourceGPUUtilObserved)
+	}
 	interval := remoteRefresh
 	if rec != nil && rec.failed {
 		interval = 30 * time.Second
+	} else if rowChanged {
+		// 行元数据已变更（如保活心跳或修改备注推进 updated_at）致旧观测失效时，立即放宽间隔重排探测，避免长达 3 分钟盲区。
+		interval = 0
 	}
 	isPending := slices.ContainsFunc(c.pending, func(item pendingRemoteProbe) bool { return item.key == k })
 	if schedule && (rec == nil || !rec.running && now.Sub(rec.attempted) >= interval) && !isPending &&
@@ -222,7 +232,7 @@ func (s *Service) observeRemoteNode(n *NodeOut, schedule bool) {
 		return
 	}
 	data, at := rec.data, rec.observed
-	rowChanged := rec.sampleRevision != n.gpuSampleRevision || (rec.sourceUpdatedAt != "" && n.UpdatedAt != rec.sourceUpdatedAt) ||
+	rowChanged = rec.sampleRevision != n.gpuSampleRevision || (rec.sourceUpdatedAt != "" && n.UpdatedAt != rec.sourceUpdatedAt) ||
 		(rec.sourceHeartbeatAt != "" && n.LastHeartbeatAt != rec.sourceHeartbeatAt) ||
 		(n.vramUsedObserved && !rec.sourceVRAMObserved) ||
 		(n.gpuUtilObserved && !rec.sourceGPUUtilObserved)

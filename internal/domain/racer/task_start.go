@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -102,6 +103,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		normRegions, err = NormalizeRegionCodes(req.RegionCodes)
 		if err != nil {
 			return RacerTaskOut{}, fmt.Errorf("%w: %s", ErrInvalidRacerInput, err.Error())
+		}
+		if includeDirectFlag == 0 && slices.ContainsFunc(normRegions, func(code string) bool { return strings.EqualFold(code, "DIRECT") }) {
+			return RacerTaskOut{}, fmt.Errorf("%w: 已禁止直连，区域列表不能包含本机直连（DIRECT）", ErrInvalidRacerInput)
 		}
 	} else {
 		normRegions = []string{}

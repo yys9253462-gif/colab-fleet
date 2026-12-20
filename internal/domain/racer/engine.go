@@ -18,6 +18,9 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
+// corruptCheckpointWaitInterval 不限轮任务遇检查点损坏后的长周期等待间隔（供单测缩短）。
+var corruptCheckpointWaitInterval = 5 * time.Minute
+
 type candidateAccount struct {
 	gpuPriority      []string
 	accelerators     []string
@@ -54,6 +57,7 @@ type probeOutcome struct {
 	reportedAttempts   bool
 	upstreamReceipt    bool
 	allCardsNoCapacity bool
+	startedAt          time.Time
 }
 
 type releaseOutcome struct {
@@ -68,15 +72,16 @@ type releaseOutcome struct {
 }
 
 type winnerEntry struct {
-	delayedWeb        map[string]bool
-	unresolvedReviews []string
-	bindFailedReviews map[string]bool
-	afterCommit       string
-	rechecked         bool
-	checkpointed      bool
-	allocatedAt       time.Time
-	account           candidateAccount
-	res               *AllocateResult
+	delayedWeb         map[string]bool
+	unresolvedReviews  []string
+	bindFailedReviews  map[string]bool
+	releaseFailedCards map[string][]restartFailedCard
+	afterCommit        string
+	rechecked          bool
+	checkpointed       bool
+	allocatedAt        time.Time
+	account            candidateAccount
+	res                *AllocateResult
 }
 
 func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartRacerRequest, regionCodes []string, actor, mode string) {
@@ -154,6 +159,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		staggerCursor      = 0
 		staggerEMA         time.Duration
 		staggerEMASamples  = 0
+		staggerNextReady   map[string]time.Time
 	)
 
 	inFlight, peak := 0, 0
@@ -547,6 +553,21 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	isStoppedResume := req.ResumeFrom != nil && req.ResumeFrom.Status == "cancelled"
 	skipDispatchLoop := false
+	corruptCheckpoint := false
+	holdCorruptCheckpoint := func(corruptErr error) {
+		corruptCheckpoint = true
+		emitFinal("review_alert", "原任务核对记录损坏，已暂停派发等待人工核对账号与显卡池并手动停止。", "", "", "", attempt)
+		s.writeAudit(context.Background(), "system", "racer.restore_corrupt", taskID, "warning", corruptErr.Error(), core.UTCNowISO())
+		if isStoppedResume {
+			return
+		}
+		for {
+			if !waitFor("corrupt-checkpoint", "原任务核对记录损坏，已暂停派发等待人工核对并手动停止", corruptCheckpointWaitInterval) {
+				finalStatus = "cancelled"
+				break
+			}
+		}
+	}
 	if continuous != nil && req.ResumeFrom != nil {
 		waitCtx := continuous.winnerContext()
 		maxRestoreRetries := 20
@@ -575,12 +596,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return
 			}
 			if errors.Is(rErr, errRestoreCorrupt) {
-				emitFinal("review_alert", "原任务核对记录损坏，无法自动恢复，请人工核对账号与显卡池。", "", "", "", attempt)
-				s.writeAudit(context.Background(), "system", "racer.restore_corrupt", taskID, "warning", rErr.Error(), core.UTCNowISO())
-				if !isStoppedResume {
-					_ = s.persistTaskState(context.Background(), taskID, "failed", snapshotRunLogs(), nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, core.UTCNowISO())
+				holdCorruptCheckpoint(rErr)
+				if isStoppedResume {
+					return
 				}
-				return
+				skipDispatchLoop = true
+				break
 			}
 			if retries >= maxRestoreRetries {
 				log.Printf("[星穹二代] 抢卡任务 %s 连续 %d 次恢复核对记录失败，退出等待后续巡检重试：%v", taskID, retries+1, rErr)
@@ -591,7 +612,17 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			if !sleepWithCancel(waitCtx, continuous.pause("restore-winner")) {
 				if !isStoppedResume && taskCtx.Err() != nil && !s.suspendIfNeeded(taskID, snapshotRunLogs()) {
-					if err := s.persistTaskState(context.Background(), taskID, "cancelled", snapshotRunLogs(), nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, core.UTCNowISO()); err != nil {
+					// 尚未完成 restore 时，若数据库中存在未闭合线索（或无法确认无未闭合线索），严禁提前写死 finished_at，
+					// 留空交由 settleRestartedReviews 自动补查与释卡。
+					finAt := core.UTCNowISO()
+					var hasPendingClaims bool
+					qCtx, qCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					qErr := s.store.Reader().QueryRowContext(qCtx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND (`+PendingReviewClaimsSQL+`))`, taskID).Scan(&hasPendingClaims)
+					qCancel()
+					if qErr != nil || hasPendingClaims {
+						finAt = ""
+					}
+					if err := s.persistTaskState(context.Background(), taskID, "cancelled", snapshotRunLogs(), nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, finAt); err != nil {
 						log.Printf("[星穹二代] 恢复中断任务 %s 写入取消终态失败：%v", taskID, err)
 					}
 				}
@@ -670,6 +701,24 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 					seen[key] = true
 					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true)
+					if !ok && !errors.Is(relErr, ErrInPool) {
+						if !unresolvedSet[item.id] {
+							unresolvedSet[item.id] = true
+							winner.unresolvedReviews = append(winner.unresolvedReviews, item.id)
+						}
+						if winner.releaseFailedCards == nil {
+							winner.releaseFailedCards = make(map[string][]restartFailedCard)
+						}
+						fc := restartFailedCard{
+							endpoint:    strings.TrimSpace(card.ColabEndpoint),
+							kind:        cardClaimKind(card),
+							sessionName: strings.TrimSpace(card.CLISessionName),
+							accelerator: strings.TrimSpace(card.GPUType),
+						}
+						if fc.endpoint != "" && !slices.ContainsFunc(winner.releaseFailedCards[item.id], func(e restartFailedCard) bool { return e.endpoint == fc.endpoint }) {
+							winner.releaseFailedCards[item.id] = append(winner.releaseFailedCards[item.id], fc)
+						}
+					}
 					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "已双重核对并释放另一账号的迟到重复卡。", verified: ok, localErr: localErr, releaseErr: relErr, canClearUnconfirmed: !item.uncertain && !item.usageLagged && item.inventory.Kind == "" && !unresolvedSet[item.id]})
 				}
 			}
@@ -687,6 +736,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				winner = nil
+				inPoolRetries = 0
 				if isStoppedResume || taskCtx.Err() != nil {
 					finalStatus = "cancelled"
 					break
@@ -754,6 +804,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				alertWinner(winner.account.id, errWinnerStopped.Error())
 				winner = nil
+				inPoolRetries = 0
 				if stopped || taskCtx.Err() != nil {
 					finalStatus = "cancelled"
 					break
@@ -827,6 +878,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				winner = nil
+				inPoolRetries = 0
 				if isStoppedResume || stopped || taskCtx.Err() != nil {
 					finalStatus = "cancelled"
 					break
@@ -911,7 +963,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return
 			}
 			if errors.Is(err, errRestoreCorrupt) {
-				failureReason = "原任务核对记录损坏，无法继续派发。"
+				holdCorruptCheckpoint(err)
 				break
 			}
 			if err != nil {
@@ -1006,7 +1058,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 					}
 					if winner == nil && !limitReached && allocationRejection(priorities, req.MinVRAMGB, card) == "" {
-						winner = &winnerEntry{account: candidateAccount{id: id, alias: continuous.accountLabel(id)}, res: card, allocatedAt: s.nowUTC()}
+						allocAt := continuous.claimObservedAt(id, card.ColabEndpoint)
+						nowUTC := s.nowUTC()
+						if allocAt.IsZero() || allocAt.After(nowUTC) {
+							allocAt = nowUTC
+						}
+						winner = &winnerEntry{account: candidateAccount{id: id, alias: continuous.accountLabel(id)}, res: card, allocatedAt: allocAt}
 						rememberWinner(winner)
 						emitFinal("winner_pending", "已找回本任务的达标实例，正在核对入池。", id, "", card.AllocatedRegion, attempt)
 						continue
@@ -1223,14 +1280,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				staggerEMA,
 				staggerEMASamples,
 			)
+			stagger.restoreReadyTimes(staggerNextReady, pipelineStart)
 			initialDec = stagger.nextWave(pipelineStart, func(string) bool { return true })
+			breaker.setWaveScale(max(1, initialDec.totalWaves))
 			if multiRegionActive && len(initialDec.picked) > 0 {
 				targets, regionCursor = planRegionDispatchWithBreakerForRound(initialDec.picked, slots, concurrency, regionCursor, breaker, attempt, pipelineStart)
 			}
-		} else if multiRegionActive {
-			targets, regionCursor = planRegionDispatchWithBreakerForRound(eligible, slots, concurrency, regionCursor, breaker, attempt, s.nowUTC())
+		} else {
+			breaker.setWaveScale(1)
+			if multiRegionActive {
+				targets, regionCursor = planRegionDispatchWithBreakerForRound(eligible, slots, concurrency, regionCursor, breaker, attempt, s.nowUTC())
+			}
 		}
-		if len(targets) == 0 && includeDirect && continuous != nil && breaker.isTripped(hardwareDirect, s.nowUTC()) {
+		staggerWaitingInitial := staggerActive && len(initialDec.picked) == 0 && initialDec.wait > 0
+		if len(targets) == 0 && !staggerWaitingInitial && includeDirect && continuous != nil && breaker.isTripped(hardwareDirect, s.nowUTC()) {
 			attempt--
 			delay := breaker.hardware[hardwareDirect].until.Sub(s.nowUTC())
 			if earliest := nextProxyRetry(slots, breaker, s.nowUTC()); earliest > 0 && earliest < delay {
@@ -1242,7 +1305,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			continue
 		}
-		if len(targets) == 0 && !includeDirect && continuous != nil {
+		if len(targets) == 0 && !staggerWaitingInitial && !includeDirect && continuous != nil {
 			attempt--
 			delay := continuous.pause("proxy")
 			if earliest := nextProxyRetry(slots, breaker, s.nowUTC()); earliest > 0 {
@@ -1343,9 +1406,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		roundCancelledPeers := 0
 		roundCancelled := false
 		roundBlockedAccounts := make(map[string]bool)
+		roundGatedAccounts := make(map[string]bool)
 		prepareHandled := make(map[string]bool)
 		accInFlight := make(map[string]int)
+		accPendingReleases := make(map[string]int)
 		accUnconfirmedInRound := make(map[string]bool)
+		staggerWindowIneligible := make(map[string]bool)
 		type deferredProxyIdleInfo struct {
 			alias      string
 			region     string
@@ -1353,7 +1419,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			skipRounds int
 			attempt    int
 		}
-		deferredProxyIdle := make(map[string]deferredProxyIdleInfo)
+		deferredProxyIdle := make(map[string][]deferredProxyIdleInfo)
 		var inFlightWorkers atomic.Int32
 		var roundWon atomic.Bool
 		var preparations sync.Map
@@ -1364,9 +1430,51 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			webRound = &WebRound{}
 		}
 
+		// flushDeferredProxyIdle 仅在同账号本轮全部在途探测与异步降级释卡均结束后统一收口：
+		// 1）若同账号已被选定为本轮胜卡，或全部在途/释卡结束后已无未闭合线索，逐条补发坏节点熔断日志，绝不误写 Isolated=true 污损检查点或误冻降级卡 94 秒；
+		// 2）仅当仍真实残留未闭合线索且未进待核对分支时，再按原语义隔离复查。
+		flushDeferredProxyIdle := func(accID string) {
+			if continuous == nil || accID == "" || accInFlight[accID] > 0 || accPendingReleases[accID] > 0 {
+				return
+			}
+			infos, ok := deferredProxyIdle[accID]
+			if !ok || len(infos) == 0 {
+				return
+			}
+			delete(deferredProxyIdle, accID)
+			if accUnconfirmedInRound[accID] {
+				return
+			}
+			isWinnerAcc := winner != nil && winner.account.id == accID
+			if isWinnerAcc || !continuous.hasOpenClaims(accID) {
+				for _, info := range infos {
+					if info.nodeName != "" {
+						if info.skipRounds > 0 {
+							emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却（至少跳过 %d 轮），账号不冻结继续探测。",
+								info.region, info.nodeName, info.skipRounds), accID, "", info.region, info.attempt)
+						} else {
+							emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却，账号不冻结继续探测。",
+								info.region, info.nodeName), accID, "", info.region, info.attempt)
+						}
+					} else {
+						emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，账号不冻结继续下轮。", info.alias),
+							accID, "", info.region, info.attempt)
+					}
+				}
+				return
+			}
+			continuous.isolate(accID, time.Time{})
+			lastInfo := infos[len(infos)-1]
+			emit("account_isolated", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，后台再复查一轮后自动恢复。", lastInfo.alias),
+				accID, "", lastInfo.region, lastInfo.attempt)
+		}
+
 		// 退卡不能阻塞首胜取消或其他出口的回执。所有释放结束后才保存任务终态。
 		reap := func(card *AllocateResult, kind, reason string) {
 			pendingReleases++
+			if card != nil && card.AccountID != "" {
+				accPendingReleases[card.AccountID]++
+			}
 			if stagger != nil && card != nil && card.AccountID != "" {
 				stagger.noteReleaseStart(card.AccountID)
 			}
@@ -1542,7 +1650,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						err = context.Canceled
 					}
 				}
+				allocStarted := s.nowUTC()
 				if err == nil {
+					allocStarted = s.nowUTC()
 					res, err = s.allocator.Allocate(roundCtx, allocReq)
 					if continuous != nil && err != nil && (errors.Is(err, colab.ErrCLIProxyIdle) || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed)) {
 						roundRecheckBlocked.Store(tg.Account.id, true)
@@ -1560,6 +1670,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					upstreamReceipt:    upstreamReceipt,
 					slowRoute:          slowRoute,
 					allCardsNoCapacity: capacityReceipts == len(cards),
+					startedAt:          allocStarted,
 				}
 				owned := err == nil && res != nil && res.AccountID == tg.Account.id && strings.TrimSpace(res.ColabEndpoint) != ""
 				if owned {
@@ -1639,6 +1750,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		defer stopWaveTimer()
 
 		canStaggerDispatch := func(accID string) bool {
+			if staggerWindowIneligible[accID] {
+				return false
+			}
 			if roundBlockedAccounts[accID] {
 				return false
 			}
@@ -1703,6 +1817,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if !continuous.hasOpenClaims(accID) {
 					roundRecheckBlocked.Delete(accID)
 					delete(roundBlockedAccounts, accID)
+					delete(roundGatedAccounts, accID)
 				}
 			}
 			if !cleanWeb || !canStaggerDispatch(accID) {
@@ -1727,9 +1842,22 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				if len(dec.picked) > 0 {
+					// 3 分钟错峰窗口内发波前按主键复核账号活跃资格与持卡占用，立即踢出已停用/冻结/持卡账号。
+					activePicked := make([]candidateAccount, 0, len(dec.picked))
+					for _, acc := range dec.picked {
+						if !s.isAccountEligibleForStaggerWave(taskCtx, mode, acc.id, req.ZeroCUT4, len(req.AccountIDs) > 0) {
+							staggerWindowIneligible[acc.id] = true
+							continue
+						}
+						activePicked = append(activePicked, acc)
+					}
+					if len(activePicked) == 0 {
+						continue
+					}
 					attempt++
 					waveAttempt := attempt
-					waveTargets := planWaveTargets(dec.picked, waveAttempt, now)
+					breaker.setWaveScale(max(1, dec.totalWaves))
+					waveTargets := planWaveTargets(activePicked, waveAttempt, now)
 					if len(waveTargets) == 0 {
 						attempt--
 						staggerDraining = true
@@ -1877,6 +2005,24 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					emit("round_waiting", "等待数据库恢复，创建许可尚未保存，本次未申请。", out.target.Account.id, "", regionLabel, outAttempt)
 					return
 				}
+				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
+					roundBlockedAccounts[out.target.Account.id] = true
+					accUnconfirmedInRound[out.target.Account.id] = true
+					// 代理转发后断流且复核未通过落入待核对分支时，同步熔断坏代理并驱逐坏拨号器，
+					// 避免后续轮次其他健康账号继续踩中同一坏节点。
+					if isProxyFailedErr(out.err) {
+						if c := out.target.Candidate; c != nil && !c.IsDirect && !roundCancelled && roundCtx.Err() == nil && taskCtx.Err() == nil {
+							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, outAttempt, out.dialerGen, s.nowUTC())
+							if newlyTripped || out.dialerGen > 0 {
+								dPool.evict(c.NodeID, out.dialerGen)
+							}
+						}
+					}
+					// The provider may still be provisioning a billable runtime. Do not
+					// start another attempt until the original ID has been reconciled.
+					recordUnconfirmed(fmt.Sprintf("账号「%s」：%s", out.target.Account.alias, out.err), out.target.Account.id, "", regionLabel)
+					return
+				}
 				if errors.Is(out.err, colab.ErrCLIProxyIdle) {
 					if continuous != nil {
 						id := out.target.Account.id
@@ -1892,9 +2038,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 						// 若该账号已无未闭合线索（官方命令行批组已连续三次核清且应用层已闭合线索）：
 						// 按方案 B（极致提速）跳过冗余二次 94 秒隔离，直接继续下轮并由下轮开场预检兜底；
-						// 若同账号仍有在途出口（双出口并发），推迟至该账号本波全部在途出口回齐后再判定是否真正残留未闭合线索，
-						// 避免同号双出口均核清无新增仍被误判隔离 94 秒；真有未闭合线索或待核对则坚决保留隔离复核。
-						if !continuous.hasOpenClaims(id) {
+						// 若同账号仍有在途出口或在途异步降级释卡，推迟至全部在途出口与释卡回齐后再复判。
+						if !continuous.hasOpenClaims(id) && accPendingReleases[id] == 0 {
 							if c := out.target.Candidate; c != nil && !c.IsDirect {
 								if skipRounds > 0 {
 									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却（至少跳过 %d 轮），账号不冻结继续探测。",
@@ -1909,18 +2054,21 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							}
 							return
 						}
-						if accInFlight[id] > 0 && !accUnconfirmedInRound[id] {
+						if (accInFlight[id] > 0 || accPendingReleases[id] > 0) && !accUnconfirmedInRound[id] {
 							nodeName := ""
 							if c := out.target.Candidate; c != nil && !c.IsDirect {
 								nodeName = c.NodeName
 							}
-							deferredProxyIdle[id] = deferredProxyIdleInfo{
+							deferredProxyIdle[id] = append(deferredProxyIdle[id], deferredProxyIdleInfo{
 								alias:      out.target.Account.alias,
 								region:     regionLabel,
 								nodeName:   nodeName,
 								skipRounds: skipRounds,
 								attempt:    outAttempt,
-							}
+							})
+							return
+						}
+						if winner != nil && winner.account.id == id {
 							return
 						}
 						continuous.isolate(id, time.Time{})
@@ -1965,25 +2113,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					// 不计入 interrupted、不误报待核对或探测中断；非取消错误（超时/畸形回复等）必须继续流转熔断与告警。
 					return
 				}
-				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
+				if handleAccountGate(out.err, out.target, out.slowRoute, !out.prepareStageErr, out.dialerGen, regionLabel, roundGatedAccounts, outAttempt) {
 					roundBlockedAccounts[out.target.Account.id] = true
-					accUnconfirmedInRound[out.target.Account.id] = true
-					// 代理转发后断流且复核未通过落入待核对分支时，同步熔断坏代理并驱逐坏拨号器，
-					// 避免后续轮次其他健康账号继续踩中同一坏节点。
-					if isProxyFailedErr(out.err) {
-						if c := out.target.Candidate; c != nil && !c.IsDirect && !roundCancelled && roundCtx.Err() == nil && taskCtx.Err() == nil {
-							_, newlyTripped := breaker.trip(c.NodeID, out.target.Slot, outAttempt, out.dialerGen, s.nowUTC())
-							if newlyTripped || out.dialerGen > 0 {
-								dPool.evict(c.NodeID, out.dialerGen)
-							}
-						}
-					}
-					// The provider may still be provisioning a billable runtime. Do not
-					// start another attempt until the original ID has been reconciled.
-					recordUnconfirmed(fmt.Sprintf("账号「%s」：%s", out.target.Account.alias, out.err), out.target.Account.id, "", regionLabel)
-					return
-				}
-				if handleAccountGate(out.err, out.target, out.slowRoute, !out.prepareStageErr, out.dialerGen, regionLabel, roundBlockedAccounts, outAttempt) {
 					return
 				}
 				if continuous == nil && cleanupWarning != "" {
@@ -2191,7 +2322,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return
 			}
 
-			winner = &winnerEntry{account: out.target.Account, res: out.res, allocatedAt: s.nowUTC()}
+			allocAt := out.startedAt
+			if allocAt.IsZero() {
+				allocAt = s.nowUTC()
+			}
+			winner = &winnerEntry{account: out.target.Account, res: out.res, allocatedAt: allocAt}
 			rememberWinner(winner)
 			// 仅统计首胜发出取消瞬间真正处于在途未结束状态的路数，并累加至任务总计，避免重启或重抢覆盖历史统计。
 			if out.wonRound {
@@ -2259,9 +2394,16 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if out.released != nil {
 				pendingReleases--
 				reportRelease(*out.released)
-				if stagger != nil && out.released.card != nil && out.released.card.AccountID != "" {
-					if stagger.noteReleaseDone(out.released.card.AccountID, s.nowUTC(), !roundCancelled && !roundWon.Load()) {
-						onStaggerAccountIdle(out.released.card.AccountID)
+				if out.released.card != nil && out.released.card.AccountID != "" {
+					relAccID := out.released.card.AccountID
+					if accPendingReleases[relAccID] > 0 {
+						accPendingReleases[relAccID]--
+					}
+					flushDeferredProxyIdle(relAccID)
+					if stagger != nil {
+						if stagger.noteReleaseDone(relAccID, s.nowUTC(), !roundCancelled && !roundWon.Load()) {
+							onStaggerAccountIdle(relAccID)
+						}
 					}
 				}
 				continue
@@ -2302,31 +2444,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				accInFlight[accID]--
 			}
 			processTargetOutcome(out, outAttempt)
-			if accID := out.target.Account.id; continuous != nil && accID != "" && accInFlight[accID] == 0 {
-				if info, ok := deferredProxyIdle[accID]; ok {
-					delete(deferredProxyIdle, accID)
-					if !accUnconfirmedInRound[accID] {
-						if !continuous.hasOpenClaims(accID) {
-							if info.nodeName != "" {
-								if info.skipRounds > 0 {
-									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却（至少跳过 %d 轮），账号不冻结继续探测。",
-										info.region, info.nodeName, info.skipRounds), accID, "", info.region, info.attempt)
-								} else {
-									emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」断流且已连续三次核清无新增，已熔断冷却，账号不冻结继续探测。",
-										info.region, info.nodeName), accID, "", info.region, info.attempt)
-								}
-							} else {
-								emit("probe_error", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，账号不冻结继续下轮。", info.alias),
-									accID, "", info.region, info.attempt)
-							}
-						} else {
-							continuous.isolate(accID, time.Time{})
-							emit("account_isolated", fmt.Sprintf("账号「%s」代理中断，已连续三次核对未见新增实例或计费，后台再复查一轮后自动恢复。", info.alias),
-								accID, "", info.region, info.attempt)
-						}
-					}
-				}
-			}
+			flushDeferredProxyIdle(out.target.Account.id)
 			if roundCancelled || roundWon.Load() {
 				staggerDraining = true
 				stopWaveTimer()
@@ -2347,14 +2465,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		wg.Wait()
 		var staggerNextDelay *time.Duration
 		if stagger != nil {
-			staggerCursor, staggerEMA, staggerEMASamples = stagger.snapshotState()
+			staggerCursor, staggerEMA, staggerEMASamples, staggerNextReady = stagger.snapshotState()
 			d := stagger.remainingReadyDelay(s.nowUTC(), canStaggerDispatch)
 			staggerNextDelay = &d
 		}
 		if winner != nil && continuous != nil {
 			winner.delayedWeb = continuous.pendingWebReceipts(webRound, winner, interrupted)
 		}
-		webRound.finish(continuous)
+		webRound.finishWithWinner(continuous, winner)
 		roundCancel()
 		cancelPending = nil
 
@@ -2388,7 +2506,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if staggerNextDelay != nil {
 					waitDur = *staggerNextDelay
 				}
-				if waitDur > 0 && !continuous.wait(continuous.limitDelay(waitDur)) {
+				if waitDur > 0 && len(continuous.ready) == 0 && !continuous.wait(continuous.limitDelay(waitDur)) {
 					finalStatus = "cancelled"
 					break
 				}
@@ -2406,6 +2524,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	nowISO = core.UTCNowISO()
 	keepRestartRecheck := false
+	auditWriteFailed := false
 	if continuous != nil && winner != nil && finalStatus == "succeeded" {
 		var extraUnresolved []string
 		pendingSet := make(map[string]bool, len(winner.delayedWeb)+len(winner.unresolvedReviews))
@@ -2451,6 +2570,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			alertWinner(id, fmt.Sprintf("账号「%s」存在未闭合的创建回执，胜出收尾核对未能确认云端空闲，可能已建出计费实例。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", continuous.accountLabel(id)))
 			addPostUnresolved(id, nil)
 		}
+		for _, id := range slices.Sorted(maps.Keys(winner.releaseFailedCards)) {
+			for i := range winner.releaseFailedCards[id] {
+				fc := winner.releaseFailedCards[id][i]
+				addPostUnresolved(id, &fc)
+			}
+		}
 		// 胜卡已入池。首胜时被中断或回执不完整的创建请求可能仍在云端完成，任务结束前补查一次：
 		// 查到就双查释放，查不到或账号在冷却中就发重要告警并落盘持久化未定位审计，不能只留一句提示。
 		if len(winner.delayedWeb) > 0 {
@@ -2495,6 +2620,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			continuous.mu.Unlock()
 			if err := s.writePostWinnerUnlocatedAudits(context.Background(), taskID, mode, cpSnap, unresolvedList); err != nil {
 				log.Printf("[星穹二代] 抢卡任务 %s 胜出后未定位审计落盘失败：%v", taskID, err)
+				auditWriteFailed = true
 			}
 		}
 	} else if winner != nil && finalStatus == "succeeded" {
@@ -2532,6 +2658,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				winner.account.id, nodeID, regionDisplay, attempt)
 		}
 	} else if finalStatus == "cancelled" {
+		if corruptCheckpoint {
+			cleanupWarning = "原任务核对记录损坏，未自动核销历史线索，请人工核对账号与显卡池。"
+		}
 		openBefore := []string(nil)
 		if continuous != nil {
 			openBefore = continuous.openClaimAccounts()
@@ -2574,6 +2703,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			clear(measurementPeers)
 			seen := map[[2]string]bool{}
 			unsettledFound := map[string]bool{}
+			cancelFailedCards := map[string][]restartFailedCard{}
 			for _, item := range found {
 				settled := continuous.bind(item)
 				released := map[string]bool{}
@@ -2593,6 +2723,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						released[card.ColabEndpoint] = true
 					} else {
 						settled = false
+						fc := restartFailedCard{
+							endpoint:    strings.TrimSpace(card.ColabEndpoint),
+							kind:        cardClaimKind(card),
+							sessionName: strings.TrimSpace(card.CLISessionName),
+							accelerator: strings.TrimSpace(card.GPUType),
+						}
+						if fc.endpoint != "" && !slices.ContainsFunc(cancelFailedCards[item.id], func(e restartFailedCard) bool { return e.endpoint == fc.endpoint }) {
+							cancelFailedCards[item.id] = append(cancelFailedCards[item.id], fc)
+						}
 					}
 				}
 				// 只有释放（或已入池）的端点数覆盖全部未闭合线索、且其余端点符合基线时才闭合，
@@ -2621,12 +2760,24 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					// 不因停机取消误发虚假的 release_unconfirmed / review_alert 告警。
 					cleanupWarning = fmt.Sprintf("服务正在停机，剩余 %d 个账号的回执将在服务重启后自动补查核对。", len(leftIDs))
 				} else {
+					cancelUnresolved := make([]restartUnresolvedAccount, 0, len(leftIDs))
 					for _, id := range leftIDs {
 						label := continuous.accountLabel(id)
 						if !unconfirmedAccounts[id] {
 							emitFinal("release_unconfirmed", fmt.Sprintf("账号「%s」停止任务后自动核对未能确认，可能仍存在计费实例，请核对账号与显卡池。", label), id, "", "", attempt)
 						}
 						alertWinner(id, fmt.Sprintf("账号「%s」停止任务后自动核对未能确认，云端可能仍存在计费实例。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", label))
+						cancelUnresolved = append(cancelUnresolved, restartUnresolvedAccount{
+							accountID:   id,
+							failedCards: cancelFailedCards[id],
+						})
+					}
+					continuous.mu.Lock()
+					cpSnap := continuous.cloneReviewCheckpointLocked()
+					continuous.mu.Unlock()
+					if err := s.writePostWinnerUnlocatedAudits(context.Background(), taskID, mode, cpSnap, cancelUnresolved); err != nil {
+						log.Printf("[星穹二代] 抢卡任务 %s 停止后未定位审计落盘失败：%v", taskID, err)
+						auditWriteFailed = true
 					}
 					cleanupWarning = fmt.Sprintf("仍有 %d 个账号的回执自动核对未能确认，请查看账号和显卡池。", len(leftIDs))
 				}
@@ -2647,15 +2798,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	hasShutdownTimeout := slices.ContainsFunc(finalLogs, func(e RacerLogEntry) bool {
 		return e.Type == "release_unconfirmed" && strings.Contains(e.Message, "服务停机排水超时")
 	})
-	if continuous != nil && finalStatus == "succeeded" && s.IsShuttingDown() && (keepRestartRecheck || hasShutdownTimeout) {
-		// 停机打断延迟补查或已落盘停机排水超时时，仅追加日志并保持 finished_at 为空，
-		// 交由新进程重启后的 settleRestartedReviews 继续核对并清理迟到卡。
+	if continuous != nil && finalStatus == "succeeded" && (auditWriteFailed || (s.IsShuttingDown() && (keepRestartRecheck || hasShutdownTimeout))) {
+		// 停机打断延迟补查、已落盘停机排水超时或未定位审计写库失败时，仅追加日志并保持 finished_at 为空，
+		// 交由新进程重启或周期巡检的 settleRestartedReviews 继续核对并补写告警。
 		if err := s.persistSucceededLogs(context.Background(), taskID, finalLogs); err != nil {
 			log.Printf("[星穹二代] 停机期间刷新已胜出任务 %s 补查日志失败：%v", taskID, err)
 		}
-	} else if continuous != nil && finalStatus == "cancelled" && s.IsShuttingDown() && (len(continuous.openClaimAccounts()) > 0 || hasShutdownTimeout) {
-		// 停机打断停止自动核对分支或已落盘停机排水超时时，刷新日志并保持 finished_at 为空，
-		// 交由新进程重启后的 settleRestartedReviews 自动补查释放迟到卡或登记持久化告警后再结清。
+	} else if continuous != nil && finalStatus == "cancelled" && (corruptCheckpoint || auditWriteFailed || (s.IsShuttingDown() && (len(continuous.openClaimAccounts()) > 0 || hasShutdownTimeout))) {
+		// 损坏检查点人工介入留置、停机打断停止自动核对分支、已落盘停机排水超时或未定位审计写库失败时，
+		// 刷新日志并保持 finished_at 为空，避免绕过损坏留置或丢失未结清补查。
 		if err := s.persistTaskState(context.Background(), taskID, finalStatus, finalLogs, winner, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, ""); err != nil {
 			log.Printf("[星穹二代] 停机期间保存未结清已停止任务 %s 日志失败：%v", taskID, err)
 		}

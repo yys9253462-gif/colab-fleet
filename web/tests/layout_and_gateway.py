@@ -56,7 +56,7 @@ class LayoutAndGatewayTest(unittest.TestCase):
                     rounds.fill("2")
                     expect(page.get_by_text("最大轮数须为 0 至 100000 的整数，填 0 表示持续抢卡。")).to_be_hidden()
                     self.assertTrue({"/api/accounts", "/api/proxies/overview", "/api/racer/presets",
-                                     "/api/racer/tasks?limit=40"} <= reads)
+                                     "/api/racer/tasks?limit=200"} <= reads)
 
     def test_navigation_focus_and_recipe_search(self):
         with simulation(BINARY) as (origin, password, browser, *_):

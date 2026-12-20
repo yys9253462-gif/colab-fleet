@@ -368,7 +368,14 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 		// 仅接受标准 Authorization: Bearer 管理员令牌，严禁通过 ?token= 查询参数透传长效会话令牌防落日志。
 		rawTok := auth.ExtractBearerToken(req.Header.Get("Authorization"))
 		ok, err := authSvc.VerifySession(req.Context(), rawTok)
-		if err != nil || !ok {
+		if err != nil {
+			// S64-A29-01：数据库瞬态故障绝不可伪装为 HTTP 401，防止前端误清管理员本地登录态。
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"detail":"校验管理员会话时数据库暂时不可用，请稍后重试"}`))
+			return
+		}
+		if !ok {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"detail":"会话无效或已过期，请重新登录"}`))

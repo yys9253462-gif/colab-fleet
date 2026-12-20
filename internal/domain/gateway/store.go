@@ -54,6 +54,14 @@ const (
 	rpmWindowSweepInterval              = 60 * time.Second
 	rpmWindowHighWatermarkSweepInterval = 5 * time.Second
 	rpmWindowHighWatermark              = 128
+
+	// 大媒体响应并发与预占字节背压默认护栏（防止多路 64~128 MiB 图像/视频/音频响应叠加引发 OOM）。
+	defaultMediaMaxInFlightBytes int64 = 384 << 20
+	defaultMediaMaxInFlightCount       = 4
+	mediaVideoReserveBytes       int64 = 128 << 20
+	mediaImageAudioReserveBytes  int64 = 64 << 20
+	defaultStreamNoDataTimeout         = 5 * time.Minute
+	defaultStreamMinMaxDuration        = 2 * time.Hour
 )
 
 // Option 定义构造网关服务时的可选扩展项。
@@ -156,15 +164,24 @@ func WithKeyCipher(cipher KeyCipher) Option {
 
 // Service 承载统一多协议大模型网关全部控制面与数据面状态。
 type Service struct {
-	store               *db.Store
-	cipher              KeyCipher
-	httpClient          *http.Client
-	defaultMode         core.RuntimeMode
-	resolver            EndpointResolver
-	deploymentResolver  DeploymentEndpointResolver
-	streamHeaderTimeout time.Duration
-	streamIdleTimeout   time.Duration
-	lastUsedInterval    time.Duration
+	store                *db.Store
+	cipher               KeyCipher
+	httpClient           *http.Client
+	defaultMode          core.RuntimeMode
+	resolver             EndpointResolver
+	deploymentResolver   DeploymentEndpointResolver
+	streamHeaderTimeout  time.Duration
+	streamIdleTimeout    time.Duration
+	streamNoDataTimeout  time.Duration
+	streamMaxDuration    time.Duration
+	promptEnhanceTimeout time.Duration
+	lastUsedInterval     time.Duration
+
+	mediaBudgetMu         sync.Mutex
+	mediaInFlightBytes    int64
+	mediaInFlightCount    int
+	mediaMaxInFlightBytes int64
+	mediaMaxInFlightCount int
 
 	rrCursor           atomic.Uint64
 	inflight           sync.Map // map[string]*inFlightCounterEntry：热路径无锁记录各节点实时在途请求数
@@ -175,6 +192,7 @@ type Service struct {
 	circuitGlobalEpoch    uint64
 	circuitNodeResetEpoch map[string]uint64
 	circuitOpenEpoch      map[string]uint64
+	circuitEpochUpdatedAt map[string]time.Time
 
 	rpmMu           sync.Mutex
 	rpmShards       [rpmShardCount]rpmShard
@@ -254,6 +272,7 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		circuits:              make(map[string]*circuitState),
 		circuitNodeResetEpoch: make(map[string]uint64),
 		circuitOpenEpoch:      make(map[string]uint64),
+		circuitEpochUpdatedAt: make(map[string]time.Time),
 		rpmWindows:            make(map[string][]time.Time),
 		lastUsedAt:            make(map[string]time.Time),
 		lastUsedDirty:         make(map[string]string),
@@ -270,11 +289,90 @@ func NewService(store *db.Store, opts ...Option) *Service {
 	return s
 }
 
+// effectivePromptEnhanceTimeout 返回生图提示词扩词请求的短超时（默认 25 秒，单测可经字段覆写）。
+func (s *Service) effectivePromptEnhanceTimeout() time.Duration {
+	if s != nil && s.promptEnhanceTimeout > 0 {
+		return s.promptEnhanceTimeout
+	}
+	return imagePromptEnhanceTimeout
+}
+
+// effectiveStreamNoDataTimeout 返回单条流式连接允许连续仅收到注释/空行而无有效 data 帧的最长宽限。
+func (s *Service) effectiveStreamNoDataTimeout(idleTimeout time.Duration) time.Duration {
+	if s != nil && s.streamNoDataTimeout > 0 {
+		return s.streamNoDataTimeout
+	}
+	if idleTimeout > 0 && idleTimeout < defaultStreamNoDataTimeout {
+		return idleTimeout
+	}
+	return defaultStreamNoDataTimeout
+}
+
+// effectiveStreamMaxDuration 返回单条流式对话连接的绝对总时长硬顶（默认取 max(4*idleTimeout, 2h)），防止慢速滴漏永久挂住节点与槽位。
+func (s *Service) effectiveStreamMaxDuration(idleTimeout time.Duration) time.Duration {
+	if s != nil && s.streamMaxDuration > 0 {
+		return s.streamMaxDuration
+	}
+	cand := 4 * idleTimeout
+	if cand < defaultStreamMinMaxDuration {
+		cand = defaultStreamMinMaxDuration
+	}
+	return cand
+}
+
+// acquireMediaResponseBudget 为大体积图像/视频/音频整包响应申请内存背压预算；超额时立刻返回 false 由外层返回 503 + Retry-After。
+func (s *Service) acquireMediaResponseBudget(reserveBytes int64) (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	maxBytes := s.mediaMaxInFlightBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMediaMaxInFlightBytes
+	}
+	maxCount := s.mediaMaxInFlightCount
+	if maxCount <= 0 {
+		maxCount = defaultMediaMaxInFlightCount
+	}
+	if reserveBytes <= 0 {
+		reserveBytes = mediaImageAudioReserveBytes
+	}
+	if reserveBytes > maxBytes {
+		reserveBytes = maxBytes
+	}
+
+	s.mediaBudgetMu.Lock()
+	if s.mediaInFlightCount >= maxCount || s.mediaInFlightBytes+reserveBytes > maxBytes {
+		s.mediaBudgetMu.Unlock()
+		return nil, false
+	}
+	s.mediaInFlightCount++
+	s.mediaInFlightBytes += reserveBytes
+	s.mediaBudgetMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mediaBudgetMu.Lock()
+			if s.mediaInFlightCount > 0 {
+				s.mediaInFlightCount--
+			}
+			s.mediaInFlightBytes -= reserveBytes
+			if s.mediaInFlightBytes < 0 {
+				s.mediaInFlightBytes = 0
+			}
+			s.mediaBudgetMu.Unlock()
+		})
+	}, true
+}
+
 // RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。
 // 注意：写/删类路径严禁依赖此方法的静默回退语义，须在写事务内调用 core.ReadRuntimeMode 核验读库错误。
 func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
 	if binding, ok := ctx.Value(fixedBindingContextKey{}).(fixedBinding); ok {
 		return core.RuntimeMode(binding.mode)
+	}
+	if sampled, ok := ctx.Value(sampledModeContextKey{}).(core.RuntimeMode); ok && (sampled == core.ModeLive || sampled == core.ModeSimulation) {
+		return sampled
 	}
 	if s.store == nil || s.store.SQL == nil {
 		return s.defaultMode

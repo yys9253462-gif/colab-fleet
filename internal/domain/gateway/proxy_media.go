@@ -68,6 +68,9 @@ func (s *Service) handleJSONMediaForward(
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
+	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
+	mode := s.RuntimeMode(r.Context())
+	r = r.WithContext(withSampledMode(r.Context(), mode))
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, modality, key.AllowedModels)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
@@ -77,13 +80,13 @@ func (s *Service) handleJSONMediaForward(
 		code := writeRouteError(w, rErr)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: protocol, Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
 		return
 	}
 
-	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
+	if mode == core.ModeSimulation {
 		target := targets[0]
 		if modality == "video" {
 			forward := cloneShallowMap(payload)
@@ -114,9 +117,29 @@ func (s *Service) handleJSONMediaForward(
 		return
 	}
 
+	// B05-F-06：对大体积图像/视频整包响应施加并发与预占字节背压保护，防止多路 64~128 MiB 响应叠加触发 OOM。
+	reserveBytes := mediaImageAudioReserveBytes
+	if modality == "video" {
+		reserveBytes = mediaVideoReserveBytes
+	}
+	releaseMediaBudget, budgetOK := s.acquireMediaResponseBudget(reserveBytes)
+	if !budgetOK {
+		errMsg := "媒体生成响应内存背压保护已触发，请稍后重试"
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: protocol, Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: http.StatusServiceUnavailable, Mode: string(mode),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
+		})
+		w.Header().Set("Retry-After", "5")
+		writeOpenAIError(w, http.StatusServiceUnavailable, errMsg, "service_unavailable_error", "media_backpressure")
+		return
+	}
+	defer releaseMediaBudget()
+
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
 	// 视频模态通过 EffectiveUpstreamTimeout 强制保底 >=600s（防 412s 长视频冷推撞死在 300s 报 502）
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, modality)
+	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	// 请求级生图扩词记忆：客户端请求开启扩词时提前在多卡重试循环之外执行一次，并在取消后立即短路跳过生图节点调用。
 	var enhanceMemo imagePromptEnhanceMemo
@@ -133,8 +156,25 @@ func (s *Service) handleJSONMediaForward(
 
 	var lastErr error
 	var lastNodeID string
-	for i := 0; i < maxAttempts; i++ {
+	attempted := 0
+	skippedByCircuit := 0
+	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
+		if attempted > 0 && time.Until(failoverDeadline) <= 0 {
+			break
+		}
 		target := targets[i]
+		attemptTimeout := timeout
+		if maxAttempts > 1 {
+			if rem := time.Until(failoverDeadline); rem > 0 && rem < attemptTimeout {
+				attemptTimeout = rem
+			}
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, attemptTimeout)
+		if !cbOK {
+			skippedByCircuit++
+			continue
+		}
+		attempted++
 		lastNodeID = target.NodeID
 		forward := cloneShallowMap(payload)
 		if strings.TrimSpace(target.ModelName) != "" {
@@ -147,11 +187,13 @@ func (s *Service) handleJSONMediaForward(
 			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 			}) {
+				s.releaseCircuitProbe(cbTok)
 				return
 			}
 		} else {
 			ApplyTuningToVideoPayload(forward, target.Tuning)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
+				s.releaseCircuitProbe(cbTok)
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,
 					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeLive), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
@@ -162,13 +204,13 @@ func (s *Service) handleJSONMediaForward(
 		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			return s.postJSONToTarget(r.Context(), target, upstreamPath, label, forward, timeout)
+			return s.postJSONToTarget(r.Context(), target, upstreamPath, label, forward, attemptTimeout)
 		}()
 		if callErr == nil {
 			if modality == "image" && expandedPrompt != "" {
 				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
 			}
-			s.RecordNodeSuccess(target.NodeID)
+			s.recordNodeSuccessWithToken(cbTok)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
@@ -190,11 +232,13 @@ func (s *Service) handleJSONMediaForward(
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
+			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			s.releaseCircuitProbe(cbTok)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
@@ -203,7 +247,17 @@ func (s *Service) handleJSONMediaForward(
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
-		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
+		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if attempted == 0 && skippedByCircuit > 0 {
+		code := writeRouteError(w, ErrNoHealthyNodes)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: protocol, Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
+		})
+		return
 	}
 
 	errMsg := fmt.Sprintf("%s全部候选节点不可用", label)
@@ -308,6 +362,9 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
+	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
+	mode := s.RuntimeMode(r.Context())
+	r = r.WithContext(withSampledMode(r.Context(), mode))
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-speech", key.AllowedModels)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, "openai-audio", started)
@@ -317,7 +374,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
 		return
@@ -417,7 +474,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	if len(prepared) == 0 {
 		if cloneUnsupportedMsg != "" {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cloneUnsupportedMsg})
+				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cloneUnsupportedMsg})
 			writeOpenAIError(w, http.StatusUnprocessableEntity, cloneUnsupportedMsg, "invalid_request_error", "voice_clone_unsupported")
 			return
 		}
@@ -426,11 +483,11 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			errMsg = paramUnsupportedErr.Error()
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg})
+			RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg})
 		writeOpenAIError(w, http.StatusUnprocessableEntity, errMsg, "invalid_request_error", "unsupported_audio_parameter")
 		return
 	}
-	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
+	if mode == core.ModeSimulation {
 		target := prepared[0].target
 		if f, _ := prepared[0].payload["response_format"].(string); strings.TrimSpace(f) != "" && !strings.EqualFold(strings.TrimSpace(f), "wav") {
 			errMsg := "演练音频仅提供 WAV，请使用 response_format=wav"
@@ -456,11 +513,29 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// B05-F-06：对大体积语音/音乐合成整包响应施加并发与预占字节背压保护，防止多路 64 MiB 响应叠加触发 OOM。
+	releaseMediaBudget, budgetOK := s.acquireMediaResponseBudget(mediaImageAudioReserveBytes)
+	if !budgetOK {
+		errMsg := "语音合成响应内存背压保护已触发，请稍后重试"
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: http.StatusServiceUnavailable, Mode: string(mode),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
+		})
+		w.Header().Set("Retry-After", "5")
+		writeOpenAIError(w, http.StatusServiceUnavailable, errMsg, "service_unavailable_error", "media_backpressure")
+		return
+	}
+	defer releaseMediaBudget()
+
 	maxAttempts := min(len(prepared), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "audio")
+	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	var lastErr error
 	var lastNodeID string
+	attempted := 0
+	skippedByCircuit := 0
 	// 请求级缓存已编码的克隆录音 Base64，避免多卡故障切换时重复编码高达 3 MiB 的音频数据。
 	encodedCloneB64 := make(map[string]string)
 	getCloneAudioB64 := func(v *resolvedVoice) string {
@@ -471,10 +546,25 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		encodedCloneB64[v.id] = b64
 		return b64
 	}
-	for i := 0; i < maxAttempts; i++ {
+	for i := 0; i < len(prepared) && attempted < maxAttempts; i++ {
+		if attempted > 0 && time.Until(failoverDeadline) <= 0 {
+			break
+		}
 		cand := prepared[i]
 		target := cand.target
 		cloneVoice := cand.cloneVoice
+		attemptTimeout := timeout
+		if maxAttempts > 1 {
+			if rem := time.Until(failoverDeadline); rem > 0 && rem < attemptTimeout {
+				attemptTimeout = rem
+			}
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, attemptTimeout)
+		if !cbOK {
+			skippedByCircuit++
+			continue
+		}
+		attempted++
 		lastNodeID = target.NodeID
 		forward := cloneShallowMap(cand.payload)
 		if strings.TrimSpace(target.ModelName) != "" {
@@ -502,18 +592,18 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, timeout)
+			b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
 			if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
 				if pushErr != nil {
 					err = pushErr
 				} else {
-					b, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, timeout)
+					b, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
 				}
 			}
 			return b, h, err
 		}()
 		if callErr == nil {
-			s.RecordNodeSuccess(target.NodeID)
+			s.recordNodeSuccessWithToken(cbTok)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
@@ -535,14 +625,16 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
+			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			s.releaseCircuitProbe(cbTok)
 			// 大权重触发后台上传（voice_uploading）或单卡同步权重推送失败（voice_push_failed）且仍有备节点时，
 			// 跳过熔断继续尝试池内已缓存权重的备节点。
-			if (upErr.ErrorCode == "voice_uploading" || upErr.ErrorCode == "voice_push_failed") && i+1 < maxAttempts {
+			if (upErr.ErrorCode == "voice_uploading" || upErr.ErrorCode == "voice_push_failed") && i+1 < len(prepared) && attempted < maxAttempts {
 				continue
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
@@ -553,7 +645,17 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
-		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
+		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if attempted == 0 && skippedByCircuit > 0 {
+		code := writeRouteError(w, ErrNoHealthyNodes)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
+		})
+		return
 	}
 
 	errMsg := "语音合成上游全部候选节点不可用"
@@ -635,7 +737,7 @@ func (s *Service) postJSONToTargetWithLimit(
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s连接异常：%s", label, RedactSecretText(err.Error()))
+		return nil, nil, errors.New(formatUpstreamConnError(label, err))
 	}
 	defer resp.Body.Close()
 
@@ -644,7 +746,10 @@ func (s *Service) postJSONToTargetWithLimit(
 	}
 	raw, err := readBodyWithLimit(resp.Body, maxRespBytes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("读取%s响应失败：%w", label, err)
+		if errors.Is(err, ErrResponseTooLarge) {
+			return nil, nil, fmt.Errorf("读取%s响应失败：%w", label, err)
+		}
+		return nil, nil, errors.New(formatUpstreamConnError(label, err))
 	}
 	if resp.StatusCode >= 400 {
 		return nil, resp.Header, ClassifyUpstreamHTTPStatus(label, resp.StatusCode, raw)
@@ -741,12 +846,13 @@ func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *
 		return ctx.Err(), true
 	case res := <-ch:
 		if res.Err != nil {
-			// 单音色权重同步推送失败属于业务/传输异常，明确置 ShouldTripCircuit=false 避免误熔断健康显卡节点。
+			// 单音色权重同步推送失败属于业务/传输异常，明确置 ShouldTripCircuit=false 避免误熔断健康显卡节点；
+			// 同步走安全错误摘要避免暴露宿主机回环隧道端口或本地路径。
 			return &UpstreamStatusError{
 				StatusCode:        http.StatusBadGateway,
 				ErrorType:         "upstream_error",
 				ErrorCode:         "voice_push_failed",
-				Message:           fmt.Sprintf("把训练音色推送到节点失败：%s", RedactSecretText(res.Err.Error())),
+				Message:           formatUpstreamConnError("推送训练音色", res.Err),
 				ShouldTripCircuit: false,
 			}, true
 		}

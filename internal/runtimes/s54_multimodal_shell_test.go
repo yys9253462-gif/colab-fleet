@@ -116,6 +116,7 @@ set -f
 export HOME="` + toPOSIXPathForBash(tmpDir) + `"
 export NEXUS_RUN_DIR="` + toPOSIXPathForBash(fakeRun) + `"
 export NEXUS_MM_ENV_PROFILE="audio"
+export NEXUS_DISABLE_UV="1"
 export PATH="` + toPOSIXPathForBash(fakeBin) + `:$PATH"
 ` + block + `
 printf 'PY=%s ISOLATED=%s ENV_EXISTS=%d\n' "$NEXUS_MM_PY" "$NEXUS_USE_ISOLATED_VENV" "$([ -e "$NEXUS_ENV_ROOT" ] && echo 1 || echo 0)"
@@ -349,6 +350,7 @@ export HOME="` + toPOSIXPathForBash(tmpDir) + `"
 export NEXUS_RUN_DIR="` + toPOSIXPathForBash(fakeRun) + `"
 export NEXUS_MM_MODALITY="audio"
 export NEXUS_MM_ENV_PROFILE="diffusers"
+export NEXUS_DISABLE_UV="1"
 export PATH="` + toPOSIXPathForBash(fakeBin) + `:$PATH"
 ` + block + `
 printf 'DONE:%s:ISOLATED=%s\n' "$TEST_WORKER" "$NEXUS_USE_ISOLATED_VENV" >> "` + toPOSIXPathForBash(timeline) + `"

@@ -293,6 +293,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		}
 		norm.HopInterval = sanitizeHopInterval(norm.HopInterval)
 		norm.TLS = true
+		norm.Fingerprint = ""
+		norm.RealityPublicKey = ""
+		norm.RealityShortID = ""
 		// 严格执行主端口默认回退红线：把历史 server_ports 转移到备用 hop_ports，清空 server_ports 防盲目跳跃。
 		if !opts.EnableHysteria2PortHopping && len(norm.ServerPorts) > 0 {
 			valid, _ := ParseServerPortsList(norm.ServerPorts)
@@ -310,6 +313,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		norm.CongestionControl = sanitizeTUICCC(norm.CongestionControl)
 		norm.UDPRelayMode = sanitizeTUICUDPMode(norm.UDPRelayMode)
 		norm.TLS = true
+		norm.Fingerprint = ""
+		norm.RealityPublicKey = ""
+		norm.RealityShortID = ""
 	case "anytls":
 		if strings.TrimSpace(norm.Password) == "" {
 			return NodeConfig{}, fmt.Errorf("%w：AnyTLS 缺少认证密码", ErrUnsupportedProtocol)
@@ -328,6 +334,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		return NodeConfig{}, fmt.Errorf("%w：不支持的代理协议 %s", ErrUnsupportedProtocol, norm.Protocol)
 	}
 
+	if norm.Protocol != "hysteria2" && norm.Protocol != "tuic" {
+		norm.Fingerprint = SanitizeUTLSFingerprint(norm.Fingerprint, norm.RealityPublicKey != "")
+	}
 	return norm, nil
 }
 
@@ -488,14 +497,20 @@ func buildOutboundTLS(cfg NodeConfig, forceEnabled bool) *option.OutboundTLSOpti
 	if len(cfg.ALPN) > 0 {
 		tlsOpts.ALPN = badoption.Listable[string](cfg.ALPN)
 	}
-	fp := strings.TrimSpace(cfg.Fingerprint)
+	// Hysteria2 / TUIC 基于 QUIC 协议，sing-box 严禁附加 uTLS 或 Reality，构建层亦作兜底隔离以兼容历史存量配置。
+	proto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	if proto == "hysteria2" || proto == "hy2" || proto == "tuic" {
+		return tlsOpts
+	}
+	pbk := strings.TrimSpace(cfg.RealityPublicKey)
+	fp := SanitizeUTLSFingerprint(cfg.Fingerprint, pbk != "")
 	if fp != "" && HasUTLSSupport {
 		tlsOpts.UTLS = &option.OutboundUTLSOptions{
 			Enabled:     true,
 			Fingerprint: fp,
 		}
 	}
-	if pbk := strings.TrimSpace(cfg.RealityPublicKey); pbk != "" {
+	if pbk != "" {
 		tlsOpts.Reality = &option.OutboundRealityOptions{
 			Enabled:   true,
 			PublicKey: pbk,

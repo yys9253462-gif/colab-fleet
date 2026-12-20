@@ -35,9 +35,12 @@ interface AudioOutputItem {
   text: string;
   ext: string;
   meta: string;
+  model: string;
+  isMusic: boolean;
 }
 
 const MAX_AUDIOS = 12;
+const MAX_SEED_INT32 = 2147483647;
 
 const props = defineProps<{
   model: string;
@@ -64,8 +67,10 @@ const inputText = ref("");
 const voiceLibraryOpen = ref(false);
 const { selection, editorText, speakerGroups, designs, customAllowed, customLabel, compatible,
   libraryEnabled, libraryState, savedVoice, select, loadVoices, updateVoices, resolve, restore } = useSpeechVoice(capabilities);
-// 默认中性留空，不覆盖在线模型热调设置的默认语速和音频格式
+// 默认中性留空，不覆盖在线模型热调设置的默认语速、步数、随机种子与音频格式
 const speedInput = ref<number | "">("");
+const stepsInput = ref<number | "">("");
+const seedInput = ref("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
 const instructionsInput = ref("");
 const DIALECT_PRESETS = [
@@ -92,6 +97,8 @@ const hasOverride = computed(() =>
     selection.value ||
     (capabilities.value.instructions === "dialect" && instructionsInput.value.trim()) ||
     (capabilities.value.speed && speedInput.value !== "") ||
+    (capabilities.value.steps && stepsInput.value !== "") ||
+    (capabilities.value.seed && seedInput.value.trim() !== "") ||
     (!capabilities.value.builtin && responseFormat.value)
   )
 );
@@ -111,6 +118,14 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
     if (p.params) {
       const spd = Number(p.params.speed);
       speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
+      const st = Number(p.params.steps);
+      stepsInput.value =
+        capabilities.value.steps && Number.isInteger(st) && st >= 1 && st <= 200 ? st : "";
+      const sd = Number(p.params.seed);
+      seedInput.value =
+        capabilities.value.seed && Number.isInteger(sd) && sd >= 0 && sd <= MAX_SEED_INT32
+          ? String(sd)
+          : "";
       const fmt =
         !capabilities.value.builtin && typeof p.params.response_format === "string"
           ? p.params.response_format.toLowerCase()
@@ -128,7 +143,7 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
 
 // 用户一旦主动编辑台词、音色或音频参数，立刻放弃尚未消费的异步水合预填，避免后台刷新覆写草稿
 watch(
-  [inputText, selection, editorText, instructionsInput, speedInput, responseFormat],
+  [inputText, selection, editorText, instructionsInput, speedInput, stepsInput, seedInput, responseFormat],
   () => {
     if (!applyingPrefill && pendingHydrationPrefill) {
       pendingHydrationPrefill = null;
@@ -164,10 +179,20 @@ watch(
       return;
     }
 
+    // 真实切换至其他音频模型时中止旧模型在途合成，防止旧结果回写并错配新模型视图
+    if (!isInitialMount && prevModel.trim() && prevModel !== nextModel && abortCtrl) {
+      abortCtrl.abort();
+      abortCtrl = null;
+      stopTimer();
+      loading.value = false;
+    }
+
     pendingHydrationPrefill = null;
     select("");
     instructionsInput.value = "";
     speedInput.value = "";
+    stepsInput.value = "";
+    seedInput.value = "";
     responseFormat.value = "";
   },
   { immediate: true }
@@ -268,6 +293,8 @@ function resetNeutral(): void {
   select("");
   instructionsInput.value = "";
   speedInput.value = "";
+  stepsInput.value = "";
+  seedInput.value = "";
   responseFormat.value = "";
 }
 
@@ -330,6 +357,10 @@ async function generateAudio(): Promise<void> {
     errorText.value = "所选个人音色暂不可用，请重新读取或选择其他音色。";
     return;
   }
+  if (capabilities.value.requiresClone && !savedVoice.value) {
+    errorText.value = "该语音克隆旗舰必须先选择一段参考录音音色，请点击「管理音色」上传或选用个人音色后再合成。";
+    return;
+  }
   if (selection.value === "custom" && !editorText.value.trim()) {
     errorText.value = "请填写音色，或选择模型默认选项。";
     return;
@@ -346,7 +377,27 @@ async function generateAudio(): Promise<void> {
     errorText.value = "语速倍率须在 0.25 ~ 4.0 之间，留空将跟随在线热调默认。";
     return;
   }
+  const parsedSteps = capabilities.value.steps && stepsInput.value !== "" ? Number(stepsInput.value) : undefined;
+  if (parsedSteps !== undefined && (!Number.isInteger(parsedSteps) || parsedSteps < 1 || parsedSteps > 200)) {
+    errorText.value = "采样步数须为 1 ~ 200 之间的整数，留空将跟随模型默认。";
+    return;
+  }
+  const cleanSeed = capabilities.value.seed ? seedInput.value.trim() : "";
+  let parsedSeed: number | undefined;
+  if (cleanSeed) {
+    if (!/^\d+$/.test(cleanSeed)) {
+      errorText.value = `随机种子须为 0 ~ ${MAX_SEED_INT32} 之间的整数，留空则每次随机。`;
+      return;
+    }
+    const seedNum = Number(cleanSeed);
+    if (!Number.isSafeInteger(seedNum) || seedNum < 0 || seedNum > MAX_SEED_INT32) {
+      errorText.value = `随机种子须为 0 ~ ${MAX_SEED_INT32} 之间的整数，留空则每次随机。`;
+      return;
+    }
+    parsedSeed = seedNum;
+  }
 
+  const isMusic = capabilities.value.music;
   loading.value = true;
   errorText.value = "";
   startTimer();
@@ -366,6 +417,8 @@ async function generateAudio(): Promise<void> {
         : String((speech as { instructions?: string }).instructions || "").trim();
     if (requestedFormat) body.response_format = requestedFormat;
     if (parsedSpeed !== undefined) body.speed = parsedSpeed;
+    if (parsedSteps !== undefined) body.steps = parsedSteps;
+    if (parsedSeed !== undefined) body.seed = parsedSeed;
     if (speech.voice) body.voice = speech.voice;
     if (resolvedInstructions) body.instructions = resolvedInstructions;
 
@@ -389,7 +442,7 @@ async function generateAudio(): Promise<void> {
       } catch {
         parsedErr = null;
       }
-      throw new Error(translateHttpError(res.status, parsedErr, raw));
+      throw new Error(translateHttpError(res.status, parsedErr, raw, "/v1/audio/speech"));
     }
 
     const rawBlob = await res.blob();
@@ -411,7 +464,7 @@ async function generateAudio(): Promise<void> {
     const resultLabel = simulated ? "示例音频（未调用真实模型）" : "音频合成完成";
     const meta = `${simulated ? resultLabel + " · " : ""}${ext.toUpperCase()} · ${formatBytes(blob.size)} · 耗时 ${elapsed} 秒`;
 
-    pushAudioWithCap({ id: `aud-${Date.now()}`, url, text: input, ext, meta });
+    pushAudioWithCap({ id: `aud-${Date.now()}`, url, text: input, ext, meta, model, isMusic });
     ui.notify("success", simulated ? "已取得示例音频" : resultLabel, meta);
     emit("archive", {
       model,
@@ -422,6 +475,8 @@ async function generateAudio(): Promise<void> {
         ...speech.params,
         ...(resolvedInstructions ? { instructions: resolvedInstructions } : {}),
         ...(parsedSpeed !== undefined ? { speed: parsedSpeed } : {}),
+        ...(parsedSteps !== undefined ? { steps: parsedSteps } : {}),
+        ...(parsedSeed !== undefined ? { seed: parsedSeed } : {}),
         ...(requestedFormat ? { response_format: requestedFormat } : {}),
         ...(simulated ? { mode: "simulation" } : {})
       }
@@ -479,7 +534,6 @@ onDeactivated(() => {
   </div>
   <TranscriptionPanel
     v-if="operation === 'transcription'"
-    :key="model"
     :model="model"
     :api-key="apiKey"
     :issuing-key="issuingKey"
@@ -552,6 +606,20 @@ onDeactivated(() => {
         <textarea v-if="selection === 'custom' || selection.startsWith('design:')" v-model="editorText" :aria-label="capabilities.voice === 'kokoro' ? '自定义或混合音色' : capabilities.music ? '人声与曲风描述' : '音色设计'"
           rows="2" maxlength="512" class="nexus-input resize-none bg-nexus-bg"
           :placeholder="capabilities.voice === 'kokoro' ? '输入音色标识，用英文逗号混合，例如 zf_xiaoni,zm_yunxi' : customLabel" />
+        <div
+          v-if="capabilities.requiresClone && !savedVoice"
+          role="status"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+        >
+          <span>该语音克隆旗舰必须提供参考录音音色，请先在「我的音色」里上传或选择一段参考录音。</span>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center rounded-md border border-amber-500/45 bg-amber-500/15 px-2 py-1 font-semibold text-amber-900 hover:bg-amber-500/25 dark:text-amber-100"
+            @click="voiceLibraryOpen = true"
+          >
+            打开音色库上传/选择参考录音
+          </button>
+        </div>
         <p v-if="libraryEnabled && libraryState === 'error'" role="status" class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
           <span>读取我的音色失败</span>
           <button type="button" class="underline" @click="loadVoices">重试</button>
@@ -598,6 +666,30 @@ onDeactivated(() => {
             min="0.25"
             max="4"
             placeholder="留空跟热调"
+            class="nexus-input py-1.5 font-mono"
+          />
+        </label>
+        <label v-if="capabilities.steps" class="space-y-1">
+          <span class="text-nexus-muted">采样步数（1~200，选填）</span>
+          <input
+            v-model="stepsInput"
+            type="number"
+            step="1"
+            min="1"
+            max="200"
+            placeholder="留空跟默认"
+            class="nexus-input py-1.5 font-mono"
+          />
+        </label>
+        <label v-if="capabilities.seed" class="space-y-1">
+          <span class="text-nexus-muted">随机种子 Seed（选填）</span>
+          <input
+            v-model="seedInput"
+            type="number"
+            step="1"
+            min="0"
+            max="2147483647"
+            placeholder="留空随机"
             class="nexus-input py-1.5 font-mono"
           />
         </label>
@@ -735,7 +827,7 @@ onDeactivated(() => {
             </button>
             <a
               :href="a.url"
-              :download="buildReadableDownloadName(capabilities.music ? '星穹音乐' : '星穹语音', model, a.text, a.ext)"
+              :download="buildReadableDownloadName(a.isMusic ? '星穹音乐' : '星穹语音', a.model, a.text, a.ext)"
               class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 font-medium text-nexus-text hover:border-sky-500/50 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:text-white"
             >
               <Download class="h-3 w-3" />

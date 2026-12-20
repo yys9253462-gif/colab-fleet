@@ -140,7 +140,7 @@ export async function pcmChunks(blob: Blob, maxSec: number) {
       break;
     }
     const step = 8 + chunkSize + (chunkSize & 1);
-    if (step <= 8 || pos + step > blob.size) break;
+    if (!Number.isSafeInteger(step) || step < 8 || pos + step > blob.size) break;
     pos += step;
   }
 
@@ -156,22 +156,32 @@ export async function pcmChunks(blob: Blob, maxSec: number) {
     frameSize > 32 ||
     bitsPerSample < 8 ||
     bitsPerSample > 32 ||
-    !dataBytes ||
-    dataOffset + dataBytes > blob.size ||
-    dataBytes % frameSize !== 0
+    blob.size <= dataOffset
   ) {
     return null;
   }
 
+  // 兼容流式录制 WAV（data 块长度填 0 或 0xFFFFFFFF）及尾部微截断 PCM 文件：按实际可用字节向下对齐到整帧
+  const availBytes = blob.size - dataOffset;
+  let effectiveDataBytes = dataBytes;
+  if (!dataBytes || dataOffset + dataBytes > blob.size) {
+    effectiveDataBytes = Math.floor(availBytes / frameSize) * frameSize;
+  } else if (dataBytes % frameSize !== 0) {
+    return null;
+  }
+  if (effectiveDataBytes < frameSize) {
+    return null;
+  }
+
   const perSecond = rate * frameSize;
-  const limit = Math.min(dataBytes, perSecond * maxSec);
+  const limit = Math.min(effectiveDataBytes, perSecond * maxSec);
   const files: Blob[] = [];
   for (let off = 0; off < limit; off += perSecond * 30) {
     const size = Math.min(limit - off, perSecond * 30);
     const header = buildPcmWavHeader(channels, rate, bitsPerSample, frameSize, size);
     files.push(new Blob([header, blob.slice(dataOffset + off, dataOffset + off + size)], { type: "audio/wav" }));
   }
-  return { files, trimmed: limit < dataBytes, seconds: limit / perSecond };
+  return { files, trimmed: limit < effectiveDataBytes, seconds: limit / perSecond };
 }
 
 /** 解码任意音频并转成指定采样率的单声道 WAV；maxSec 之外的部分截掉。 */

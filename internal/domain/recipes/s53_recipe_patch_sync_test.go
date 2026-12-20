@@ -15,17 +15,18 @@ func TestS53PatchRecipeRepoAndQuantSyncsWorkflowDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := cloned.Recipe.ID
-	// 编辑表单总会带回未改动的默认精度，不能因此把 bitsandbytes 改坏。
+	// 编辑表单总会带回未改动的默认精度，不能因此改坏原工作流量化。
+	origQuant := toString(cloned.Recipe.WorkflowJSON["quantization"])
 	sameQuant := cloned.Recipe.DefaultQuant
 	rec, err := s.UpdateCustomRecipe(ctx, id, RecipePatchRequest{DefaultQuant: &sameQuant}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := mergeRecipeParams(rec, nil)["quantization"]; got != "bitsandbytes" {
-		t.Fatalf("未改动的默认精度不应改写工作流量化，实际 %v", got)
+	if got := mergeRecipeParams(rec, nil)["quantization"]; got != origQuant {
+		t.Fatalf("未改动的默认精度不应改写工作流量化（期望 %q），实际 %v", origQuant, got)
 	}
 
-	repo, quant := "Qwen/Qwen3-8B-FAKE-TEST-ONLY", "fp8"
+	repo, quant := "Qwen/Qwen3-8B-FAKE-TEST-ONLY", "bf16"
 	rec, err = s.UpdateCustomRecipe(ctx, id, RecipePatchRequest{ModelRepo: &repo, DefaultQuant: &quant}, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -36,11 +37,11 @@ func TestS53PatchRecipeRepoAndQuantSyncsWorkflowDefaults(t *testing.T) {
 	if got := toString(rec.WorkflowJSON["model_id"]); got != repo {
 		t.Errorf("工作流 model_id 应同步为新仓库，实际 %s", got)
 	}
-	if _, q := recipeMemoryDefaults(rec); q != "fp8" {
-		t.Errorf("显存预检默认量化应为 fp8，实际 %s", q)
+	if _, q := recipeMemoryDefaults(rec); q != "bf16" {
+		t.Errorf("显存预检默认量化应为 bf16，实际 %s", q)
 	}
-	if got := toString(rec.WorkflowJSON["quantization"]); got != "fp8" {
-		t.Errorf("工作流 quantization 应同步为 fp8，实际 %s", got)
+	if got := toString(rec.WorkflowJSON["quantization"]); got != "bf16" {
+		t.Errorf("工作流 quantization 应同步为 bf16，实际 %s", got)
 	}
 	reread, err := s.GetRecipe(ctx, id)
 	if err != nil || resolveModelName(reread, mergeRecipeParams(reread, nil)) != repo {

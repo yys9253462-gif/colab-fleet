@@ -35,7 +35,7 @@ test("P1-60 仅选健康和延迟靠前的二十区", () => {
 test("P1-61 测活长超时并在失败时重读", async () => {
   let timeout,refresh=0;
   const {testMutation} = section("ProxiesPage.vue","const testMutation","const toggleRegionMutation", {
-    testingScope:ref(),useMutation:o=>o,apiFetch:(_,opts)=>timeout=opts.timeoutMs,
+    testingScope:ref(),testAbortCtrl:null,isUnmounted:false,useMutation:o=>o,apiFetch:(_,opts)=>timeout=opts.timeoutMs,
     ui:{notify(){}},refreshOverview:()=>refresh++
   },"testMutation");
   await testMutation.mutationFn({});

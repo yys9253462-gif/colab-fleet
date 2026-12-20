@@ -166,13 +166,52 @@ func IsUnsupportedVLESSEncryption(raw string) bool {
 	return cleaned != "" && !strings.EqualFold(cleaned, "none")
 }
 
-// SanitizeVLESSFlow 严格按白名单校验 VLESS 流控参数，仅放行 xtls-rprx-vision。
+// SanitizeVLESSFlow 严格按白名单校验 VLESS 流控参数，放行大小写无关的 xtls-rprx-vision 及 xtls-rprx-vision-udp443 并统一归一化。
 func SanitizeVLESSFlow(raw string) string {
-	cleaned := strings.TrimSpace(raw)
-	if cleaned == "xtls-rprx-vision" {
-		return cleaned
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "xtls-rprx-vision", "xtls-rprx-vision-udp443":
+		return "xtls-rprx-vision"
+	default:
+		return ""
 	}
-	return ""
+}
+
+// SanitizeUTLSFingerprint 按 sing-box v1.14.8 uTLSClientHelloID 官方白名单归一化客户端指纹。
+// 禁用词（none/disable/false/0）或未知非法值在普通 TLS 场景下安全剥离为空串（退回标准 TLS），
+// 在 Reality 场景（forReality=true）下自动回退至 "chrome"，杜绝 unknown uTLS fingerprint 启动失败。
+func SanitizeUTLSFingerprint(raw string, forReality bool) string {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	switch cleaned {
+	case "", "none", "disable", "disabled", "false", "0":
+		if forReality {
+			return "chrome"
+		}
+		return ""
+	case "chrome", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk",
+		"firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized":
+		return cleaned
+	case "chrome_auto":
+		return "chrome"
+	case "firefox_auto":
+		return "firefox"
+	case "edge_auto":
+		return "edge"
+	case "safari_auto":
+		return "safari"
+	case "360_auto":
+		return "360"
+	case "qq_auto":
+		return "qq"
+	case "ios_auto":
+		return "ios"
+	case "randomizedalpn", "randomizednoalpn":
+		return "randomized"
+	default:
+		if forReality {
+			return "chrome"
+		}
+		return ""
+	}
 }
 
 // SanitizeSSPlugin 严格按白名单校验 Shadowsocks SIP003 插件，严防任意可执行路径与本地证书路径注入。

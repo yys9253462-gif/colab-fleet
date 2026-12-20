@@ -126,7 +126,8 @@ func (s *Service) planReloadKeyWithLock(ctx context.Context, q keyReader, dep Re
 		}
 		return plan, s.validateModelKey(plan.key, dep.ModelName, dep.TuningProtocol)
 	}
-	if strings.EqualFold(model, strings.TrimSpace(dep.ModelName)) {
+	// 仅在模型标识（含大小写）完全未变时跳过白名单同步；仅改大小写时必须同步更新 allowed_models_json 以匹配后续固定密钥校验（P2-051）。
+	if strings.TrimSpace(model) == strings.TrimSpace(dep.ModelName) {
 		return plan, nil
 	}
 	// 独占的普通密钥沿用原有单模型同步规则；保留手工授权的空白名单及多模型白名单。

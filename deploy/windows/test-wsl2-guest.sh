@@ -464,4 +464,25 @@ check_guest_bootstrap
   ! grep -q 'mirror.invalid' "$t/err-progress" ||
     { echo 'S62 失败：含 URL 的错误行未被脱敏过滤' >&2; exit 1; }
 )
-echo '通过：端口缺失提示、基础依赖、标准输入保护、CLI 限时、DNS 重试及 S62 BOM/错误摘要透传'
+# S65（S64-A34-05）：当 install.sh 报出具体中文根因（安装器：...）并退出时，绝不被后续泛化 die 覆写。
+(
+  source <(sed -n '/^die() /p; /^installer_progress() {$/,/^}$/p' "$guest")
+  err_flag="$t/s65-err-flag"
+  rm -f -- "$err_flag"
+  set +e
+  (
+    set -euo pipefail
+    { echo '安装器：检测到原有 /etc/colab-nexus-v2，请沿用其维护方式'; exit 1; } 2>&1 | installer_progress "$err_flag" || {
+      if [[ -s $err_flag ]]; then exit 1; fi
+      die '安装未完成，处理上面的错误后再次打开云卡安装器即可重试。'
+    }
+  ) >"$t/s65-err-out" 2>&1
+  rc_e=$?
+  set -e
+  [[ $rc_e != 0 ]] || { echo 'S65 失败：安装失败后未返回非零' >&2; exit 1; }
+  err_lines=$(grep -c '^NEXUS_WSL_ERROR=' "$t/s65-err-out")
+  [[ $err_lines == 1 ]] || { echo "S65 失败：应仅输出 1 条真实错误摘要而非被泛化 die 覆盖：$(cat "$t/s65-err-out")" >&2; exit 1; }
+  grep -Fxq 'NEXUS_WSL_ERROR=安装器：检测到原有 /etc/colab-nexus-v2，请沿用其维护方式' "$t/s65-err-out" ||
+    { echo "S65 失败：最终错误内容异常：$(cat "$t/s65-err-out")" >&2; exit 1; }
+)
+echo '通过：端口缺失提示、基础依赖、标准输入保护、CLI 限时、DNS 重试及 S62/S65 错误摘要防覆写'

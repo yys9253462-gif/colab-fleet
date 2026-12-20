@@ -16,6 +16,7 @@ user=colab-nexus-svc
 die() { printf 'NEXUS_WSL_ERROR=%s\n' "$*"; exit 1; }
 # 只传递包名和已知提示，下载地址及软件源配置留在子进程内。
 installer_progress() {
+  local err_flag=${1:-}
   local line file info previous='' action name size
   local collecting='^[[:space:]]*Collecting[[:space:]]+([A-Za-z0-9][A-Za-z0-9._-]{0,100})([[:space:];([]|[<>=!~]|$)'
   local transfer='^[[:space:]]*(Downloading|Using cached)[[:space:]]+([^[:space:]]+)'
@@ -61,6 +62,7 @@ installer_progress() {
       # 透出脱敏后的安装器中文错误摘要（严禁带出 URL 或凭据类字段），方便 Windows 启动器展示真实失败原因。
       if [[ $line != *'://'* && ! ${line,,} =~ (token|password|secret|cookie|api_key|apikey|bearer|sk-|hf_|ghp_) ]]; then
         info="NEXUS_WSL_ERROR=${line:0:240}"
+        if [[ -n $err_flag ]]; then printf '%s\n' "${line:0:240}" > "$err_flag"; fi
       fi
     fi
     if [[ -n $info && $previous != "$info" ]]; then printf '%s\n' "$info"; previous=$info; fi
@@ -226,8 +228,11 @@ PY
     die '从 GitHub 下载安装器失败，请检查网络，然后重新打开云卡安装器。'
   printf '%s  %s\n' "$installer_sha" "$tmp/install.sh" | sha256sum --check --status ||
     die '安装器文件的 SHA-256 与正式发行不符，请重新下载。'
-  bash "$tmp/install.sh" --install --tag "$release" --mode live --without-cli --port "$1" </dev/null 2>&1 | installer_progress ||
+  rm -f -- "$tmp/install-err"
+  bash "$tmp/install.sh" --install --tag "$release" --mode live --without-cli --port "$1" </dev/null 2>&1 | installer_progress "$tmp/install-err" || {
+    if [[ -s $tmp/install-err ]]; then exit 1; fi
     die '安装未完成，处理上面的错误后再次打开云卡安装器即可重试。'
+  }
   check_owner
 fi
 echo 'NEXUS_WSL_ACTION=panel-check'
@@ -265,7 +270,21 @@ cli_ready() {
 }
 if ! cli_ready; then
   echo 'NEXUS_WSL_ACTION=cli-install'
-  PYTHONUNBUFFERED=1 PIP_PROGRESS_BAR=off PIP_NO_INPUT=1 timeout -k 15 "${NEXUS_WSL_CLI_TIMEOUT:-600}" bash "$app/install.sh" --install-cli </dev/null 2>&1 | installer_progress && cli_ready ||
+  cli_err=''
+  if [[ -n ${tmp:-} && -d ${tmp:-} ]]; then
+    cli_err="$tmp/cli-err"
+    rm -f -- "$cli_err"
+  else
+    cli_err=$(mktemp 2>/dev/null || true)
+  fi
+  if ! { PYTHONUNBUFFERED=1 PIP_PROGRESS_BAR=off PIP_NO_INPUT=1 timeout -k 15 "${NEXUS_WSL_CLI_TIMEOUT:-600}" bash "$app/install.sh" --install-cli </dev/null 2>&1 | installer_progress "$cli_err" && cli_ready; }; then
+    if [[ -n $cli_err && -s $cli_err ]]; then
+      [[ -n ${tmp:-} ]] || rm -f -- "$cli_err"
+      exit 1
+    fi
+    [[ -n ${tmp:-} || -z $cli_err ]] || rm -f -- "$cli_err"
     die '官方 Colab CLI 未就绪，请检查网络和 Python 软件源后重试。'
+  fi
+  [[ -n ${tmp:-} || -z $cli_err ]] || rm -f -- "$cli_err"
 fi
 printf 'NEXUS_WSL_READY=%s\n' "$port"

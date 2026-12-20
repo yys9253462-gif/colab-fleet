@@ -1,6 +1,7 @@
 package runtimes
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -140,7 +141,8 @@ assert img3 == "PIL3" and rp3 == "ernie rewritten"
 
 print("FLAGSHIP_IMAGE_ENGINE_OK")
 `
-	cmd := exec.Command(py, "-c", script)
+	cmd := exec.Command(py, "-X", "utf8", "-c", script)
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 	cmd.Stdin = strings.NewReader(MultimodalServerSource())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "FLAGSHIP_IMAGE_ENGINE_OK") {

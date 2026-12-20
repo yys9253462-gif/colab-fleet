@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 const maxActiveCLIWebLogins = 8
@@ -544,4 +546,69 @@ func (s *Service) CancelCLIWebLogin(_ context.Context, id string) (CLIWebLoginCa
 		return CLIWebLoginCancelResult{OK: true, Message: "已关闭并回收官方授权会话"}, nil
 	}
 	return CLIWebLoginCancelResult{OK: true, Message: "当前没有进行中的网页托管授权会话"}, nil
+}
+
+// tryExpireIdleCLIEnvironment 在同名待完成环境处于闲置 pending 状态（无活跃网页托管登录且未持 .login.lock）时将其原子标记为 expired 并清理物理目录。
+func (s *Service) tryExpireIdleCLIEnvironment(ctx context.Context, id string) bool {
+	if !cliEnvironmentID.MatchString(id) {
+		return false
+	}
+	s.cliWebMu.Lock()
+	_, activeWeb := s.cliWebSessions[id]
+	s.cliWebMu.Unlock()
+	if activeWeb {
+		return false
+	}
+	dir, err := checkedCLIProfile(s.settings.DataDir, id)
+	if err != nil {
+		return false
+	}
+	lease, ok, err := colab.TryCLIEnvironmentLease(dir + ".login.lock")
+	if err != nil || !ok {
+		return false
+	}
+	var affected int64
+	execErr := db.RunWithRetry(ctx, 5, func() error {
+		res, e := s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status='pending'`, id)
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		affected = n
+		return e
+	})
+	_ = lease.Close()
+	if execErr != nil || affected == 0 {
+		return false
+	}
+	_ = s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), id)
+	return true
+}
+
+// CancelCLIEnvironment 终止指定待完成 CLI 环境的活跃网页授权进程、将其状态废除为 expired 并安全回收临时目录。
+func (s *Service) CancelCLIEnvironment(ctx context.Context, id string) error {
+	if !cliEnvironmentID.MatchString(id) {
+		return ErrNotFound
+	}
+	_, _ = s.CancelCLIWebLogin(ctx, id)
+	var status string
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT result_status FROM cli_account_environments WHERE id = ?`, id).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if status == "registered" {
+		return fmt.Errorf("%w：该 CLI 环境已绑定正式账号，不可取消", ErrConflict)
+	}
+	if status != "expired" {
+		if err := db.RunWithRetry(ctx, 5, func() error {
+			_, e := s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status IN ('pending','authenticating')`, id)
+			return e
+		}); err != nil {
+			return err
+		}
+	}
+	_ = s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), id)
+	return nil
 }

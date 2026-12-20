@@ -181,6 +181,21 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return &struct{ Body CLIWebLoginCancelResult }{out}, nil
 	})
 	huma.Register(api, huma.Operation{
+		OperationID: "cancel-cli-environment",
+		Method:      http.MethodDelete,
+		Path:        "/api/accounts/cli/environments/{id}",
+		Summary:     "取消并废除待完成的官方 CLI 登录环境",
+		Tags:        []string{"账号保险库"},
+	}, func(ctx context.Context, input *accountIDInput) (*struct{ Body CLIWebLoginCancelResult }, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		if err := svc.CancelCLIEnvironment(ctx, input.ID); err != nil {
+			return nil, mapAccountError(err)
+		}
+		return &struct{ Body CLIWebLoginCancelResult }{Body: CLIWebLoginCancelResult{OK: true, Message: "已取消并回收待完成 CLI 登录环境"}}, nil
+	})
+	huma.Register(api, huma.Operation{
 		OperationID: "verify-official-colab-cli-profile", Method: http.MethodPost,
 		Path: "/api/accounts/cli/verify", Summary: "验证指定的官方 Colab CLI 已授权环境", Tags: []string{"账号保险库"},
 	}, func(ctx context.Context, input *authOnlyInput) (*struct{ Body CLIProfileStatus }, error) {
@@ -335,7 +350,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Path:        "/api/accounts/{id}/sync",
 		Summary:     "同步单个账号的官方余额、实时燃速与云端实例",
 		Description: "同一账号每 30 秒可手动同步一次。冷却期间返回 429，Retry-After 响应头为剩余秒数。",
-		Errors:      []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusTooManyRequests, http.StatusBadGateway},
+		Errors:      []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusGatewayTimeout},
 		Tags:        []string{"账号保险库"},
 	}, func(ctx context.Context, input *accountIDInput) (*struct{ Body SyncAccountResult }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -589,6 +604,8 @@ func formatAccountSyncError(err error) string {
 	var apiErr *colab.APIError
 	var cool manualSyncCooldown
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "同步账号超时，请稍后重试"
 	case errors.Is(err, colab.ErrOAuthExchangeFailed):
 		return "谷歌授权刷新失败，请重新授权"
 	case errors.As(err, &cool):
@@ -632,6 +649,8 @@ func mapAccountError(err error) error {
 	message := stripInventoryRecordErr(colab.RedactSecrets(err.Error()))
 	var apiErr *colab.APIError
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return huma.NewError(http.StatusGatewayTimeout, "账号同步或上游请求超时，请稍后重试")
 	case errors.Is(err, colab.ErrOAuthExchangeFailed):
 		return huma.Error401Unauthorized("谷歌授权刷新失败，请重新授权")
 	case errors.Is(err, colab.ErrCLILoginNetwork):

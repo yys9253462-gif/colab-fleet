@@ -277,7 +277,7 @@ def _load_diffusers_pipeline_with_fallback(
 
 
 def _read_model_index_meta(model_dir: str) -> Dict[str, Any]:
-    for fname in ("model_index.json", "modular_model_index.json"):
+    for fname in ("modular_model_index.json", "model_index.json"):
         try:
             idx_path = Path(model_dir) / fname
             if idx_path.is_file():
@@ -436,23 +436,36 @@ def _assert_pipeline_components_ready(pipe: Any, kind: str, model_dir: str) -> N
                 declared_null.discard(ck)
                 if ck in _CRITICAL_PIPELINE_COMPONENTS and ck not in declared_non_null:
                     declared_non_null.append(ck)
+            if idx_name == "modular_model_index.json":
+                break
 
     comps_dict = getattr(pipe, "components", None)
+    opt_comps = set(getattr(pipe, "_optional_components", None) or ()) if kind == "diffusers" else set()
+    def _is_optional_missing(ck_name: str) -> bool:
+        if ck_name not in opt_comps:
+            return False
+        if not model_dir:
+            return True
+        sub_dir = Path(model_dir) / ck_name
+        if not sub_dir.is_dir():
+            return True
+        has_w = globals().get("_subdir_has_model_weights")
+        return callable(has_w) and not has_w(sub_dir)
     missing: List[str] = []
 
     if isinstance(comps_dict, dict):
         for ck in declared_non_null:
             val = comps_dict.get(ck) if ck in comps_dict else getattr(pipe, ck, None)
-            if val is None and ck not in missing:
+            if val is None and not _is_optional_missing(ck) and ck not in missing:
                 missing.append(ck)
         for ck in _CRITICAL_PIPELINE_COMPONENTS:
-            if ck in declared_null:
+            if ck in declared_null or _is_optional_missing(ck):
                 continue
             if ck in comps_dict and comps_dict.get(ck) is None and ck not in missing:
                 missing.append(ck)
     else:
         for ck in declared_non_null:
-            if getattr(pipe, ck, None) is None and ck not in missing:
+            if getattr(pipe, ck, None) is None and not _is_optional_missing(ck) and ck not in missing:
                 missing.append(ck)
 
     if kind == "modular_minimax_h3":

@@ -20,6 +20,22 @@ const shellForbiddenChars = ";|&$`<>!\"'\\\n\r\x00"
 
 const Qwen4NativeKVProfile = "bf16_nvfp4_kv"
 const Qwen4NativeKVModel = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
+const Qwen4NativeKVRevision = "0b86787a3396095bc19ab2746ac58040ee53cc01"
+const Qwen4OfficialFP8Model = "Qwen/Qwen4-35B-A3B-FP8"
+const Qwen4OfficialFP8Revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+
+// qwen4CompatTokenizerRevision 仅放行已逐字节核对 tokenizer-compat 五文件 SHA-256 的内置 Qwen4 仓库，
+// 绝不将此兼容词表套用到未核对的第三方同名社区仓库。
+func qwen4CompatTokenizerRevision(modelID string) (repo, rev string, ok bool) {
+	switch {
+	case strings.EqualFold(modelID, Qwen4NativeKVModel):
+		return Qwen4NativeKVModel, Qwen4NativeKVRevision, true
+	case strings.EqualFold(modelID, Qwen4OfficialFP8Model):
+		return Qwen4OfficialFP8Model, Qwen4OfficialFP8Revision, true
+	default:
+		return "", "", false
+	}
+}
 
 var (
 	safePipelineKind = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
@@ -47,6 +63,8 @@ type VLLMParams struct {
 	ReasoningParser string
 	// TrustRemoteCode 是否允许架构预检执行模型仓库自带代码（trust_remote_code），默认关闭以防远端代码执行。
 	TrustRemoteCode bool
+	// EstimatedDiskGB 模型预计所需磁盘空间（GB），用于部署前自动水位检查与跨引擎旧缓存回收。
+	EstimatedDiskGB float64
 }
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
@@ -63,6 +81,8 @@ type LlamaParams struct {
 	ChatTemplate string
 	// DisableJinja 是否显式关闭 --jinja（默认 false，即自动开启以支持函数/工具调用）。
 	DisableJinja bool
+	// EstimatedDiskGB 模型预计所需磁盘空间（GB）。
+	EstimatedDiskGB float64
 }
 
 // MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
@@ -83,6 +103,8 @@ type MultimodalParams struct {
 	// TrustRemoteCode 是否允许加载模型仓库自带的 Python 代码（trust_remote_code）。
 	// 仅内置配方或自定义配方显式声明 trust_remote_code=true 时开启。
 	TrustRemoteCode bool
+	// EstimatedDiskGB 模型预计所需磁盘空间（GB）。
+	EstimatedDiskGB float64
 }
 
 // HealthProbeParams 描述渲染远端模型存活与显卡遥测探针脚本的参数。
@@ -141,6 +163,7 @@ func AllAssets() (map[string][]byte, error) {
 // MultimodalServerSource 将分段 <=500 行内嵌 Python 模块无缝拼装为完整的远端多模态服务端源码。
 func MultimodalServerSource() string {
 	parts := []string{
+		mustReadAsset("torch_compat.py"),
 		mustReadAsset("multimodal_core.py"),
 		mustReadAsset("multimodal_image_flagships.py"),
 		mustReadAsset("multimodal_audio_flagships.py"),
@@ -150,6 +173,38 @@ func MultimodalServerSource() string {
 		mustReadAsset("multimodal_server.py"),
 	}
 	return strings.Join(parts, "\n") + "\n"
+}
+
+// TorchCompatSource 返回 PyTorch 2.16+ torch.jit 兼容垫片源码。
+func TorchCompatSource() string {
+	return mustReadAsset("torch_compat.py") + "\n"
+}
+
+func torchCompatBase64() string {
+	return base64.StdEncoding.EncodeToString([]byte(TorchCompatSource()))
+}
+
+// RenderVenvTorchCompatInstall 渲染将 PyTorch 2.16+ torch.jit 兼容 .pth 钩子安全写入指定隔离虚拟环境的 Shell 片段。
+func RenderVenvTorchCompatInstall(envRootVar, pyBinVar string) string {
+	return fmt.Sprintf(`"$%s" - "$%s" <<'__NEXUS_TORCH_COMPAT_INSTALL__' || true
+import base64, os, sys, sysconfig, tempfile
+from pathlib import Path
+env_root = Path(sys.argv[1]).resolve()
+site_dir = Path(sysconfig.get_path("purelib")).resolve()
+uid = os.getuid() if hasattr(os, "getuid") else None
+if env_root in site_dir.parents and not site_dir.is_symlink() and site_dir.is_dir():
+    if uid is None or (site_dir.lstat().st_uid == uid and (site_dir.lstat().st_mode & 0o022) == 0):
+        def _aw(dest: Path, text: str) -> None:
+            if dest.is_symlink(): dest.unlink()
+            fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix="." + dest.name + ".")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh: fh.write(text)
+                os.chmod(tmp, 0o600); os.replace(tmp, dest)
+            finally:
+                if os.path.exists(tmp): os.unlink(tmp)
+        _aw(site_dir / "_nexus_torch_compat.py", base64.b64decode(%q).decode("utf-8"))
+        _aw(site_dir / "nexus_torch_compat.pth", "import _nexus_torch_compat\n")
+__NEXUS_TORCH_COMPAT_INSTALL__`, pyBinVar, envRootVar, torchCompatBase64())
 }
 
 // SanitizeShellValue 严格校验传入 Shell 环境变量的参数，拦截命令注入与换行控制符。
@@ -249,9 +304,9 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 	case "modular_minimax_music3":
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, soundfile, einops"
 	case "cosyvoice3":
-		return "cosyvoice3", "cosyvoice.cli.cosyvoice, fastapi, uvicorn, soundfile"
+		return "cosyvoice3", "cosyvoice.cli.cosyvoice, cosyvoice.dataset.processor, pyworld, pyarrow, wetext, fastapi, uvicorn, soundfile"
 	case "indextts25":
-		return "indextts25", "indextts.infer_v2_5, fastapi, uvicorn, soundfile"
+		return "indextts25", "indextts.infer_v2_5, importlib_resources, rich, tensorboard, audiotools, fastapi, uvicorn, soundfile"
 	case "moss_tts":
 		return "moss-tts", "transformers, accelerate, fastapi, uvicorn, soundfile"
 	case "acestep15":
@@ -370,10 +425,15 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 
 	// 预检和旁路清单查询在独立的 Python 进程中执行，共用同一套匿名优先和授权重试规则。
 	withHFRetry := strings.NewReplacer("# __NEXUS_HF_RETRY__", mustReadAsset("vllm_hf_retry.py"))
-	// 仅适配这一个已核对过词表的仓库；不能把它的词表套用到同名社区模型。
+	// 仅适配已逐字节核对过 tokenizer-compat 词表的内置 Qwen4 仓库（禁用远端代码时自动启用标准 HF 快速分词器）；
+	// 绝不把该词表套用到未核对的同名社区模型；若调用方显式开启 TrustRemoteCode 则保留原生 Python 分词器路径。
 	tokenizerSetup := ""
-	if strings.EqualFold(modelID, Qwen4NativeKVModel) {
-		tokenizerSetup = withHFRetry.Replace(mustReadAsset("qwen4_tokenizer.sh"))
+	if compatRepo, compatRev, ok := qwen4CompatTokenizerRevision(modelID); ok && !p.TrustRemoteCode {
+		qwen4Replacer := strings.NewReplacer(
+			"{{QWEN4_COMPAT_REPO}}", compatRepo,
+			"{{QWEN4_COMPAT_REVISION}}", compatRev,
+		)
+		tokenizerSetup = qwen4Replacer.Replace(withHFRetry.Replace(mustReadAsset("qwen4_tokenizer.sh")))
 	}
 
 	trustFlag := ""
@@ -400,6 +460,8 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{INSTALL_PKGS}}", quoteShellArgs(pkgs),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
+		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
 	)
 	return r.Replace(withHFRetry.Replace(mustReadAsset("vllm_launcher.sh"))) + "\n", nil
 }
@@ -465,6 +527,8 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
 		"{{GGUF_RESOLVER_PY}}", mustReadAsset("gguf_resolver.py"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
+		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
 	)
 	return r.Replace(mustReadAsset("llama_launcher.sh")) + "\n", nil
 }
@@ -589,10 +653,13 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{VERIFY_IMPORTS}}", verifyImports,
 		"{{MULTIMODAL_SERVER_PY}}", strings.TrimRight(MultimodalServerSource(), "\n"),
 		"{{MM_DOWNLOADER_PY}}", mustReadAsset("mm_downloader.py"),
-		"{{MM_EXT_SETUP}}", mustReadAsset("multimodal_ext_setup.sh"),
+		"{{MM_PREFLIGHT_PY}}", mustReadAsset("multimodal_preflight.py"),
+		"{{MM_EXT_SETUP}}", strings.ReplaceAll(mustReadAsset("multimodal_ext_setup.sh"), "{{TORCH_COMPAT_B64}}", torchCompatBase64()),
 		"{{AUDIO_ENV_SETUP}}", mustReadAsset("multimodal_audio_setup.sh"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
+		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
+		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
 	)
 	return r.Replace(mustReadAsset("multimodal_launcher.sh")) + "\n", nil
 }
@@ -651,14 +718,26 @@ func boolFlag(v bool) string {
 	return "0"
 }
 
+func formatDiskGB(v float64) string {
+	if v <= 0 || v != v || v > 100000 {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', 1, 64)
+}
+
+// DiskReclaimScript 返回内嵌的跨引擎低盘水位自检与非活跃旧缓存安全回收 Shell 函数块。
+func DiskReclaimScript() string {
+	return mustReadAsset("disk_reclaim.sh")
+}
+
 // VoiceTrainScript 返回 VoxCPM2 专属音色训练节点脚本（整理录音、LoRA 训练、导出、云盘保存）。
 func VoiceTrainScript() string {
-	return mustReadAsset("voice_train_core.py") + "\n" + mustReadAsset("voice_train.py") + "\n"
+	return mustReadAsset("torch_compat.py") + "\n" + mustReadAsset("voice_train_core.py") + "\n" + mustReadAsset("voice_train.py") + "\n"
 }
 
 // TranscriptionServer 返回全部内置语音识别引擎（Whisper / SenseVoice / Qwen3-ASR）共用的字幕服务。
 func TranscriptionServer() string {
-	return mustReadAsset("transcription_qwen3.py") + "\n" + mustReadAsset("transcription_server.py") + "\n"
+	return mustReadAsset("torch_compat.py") + "\n" + mustReadAsset("transcription_qwen3.py") + "\n" + mustReadAsset("transcription_server.py") + "\n"
 }
 
 func normalizeHFEndpoint(endpoint string) string {

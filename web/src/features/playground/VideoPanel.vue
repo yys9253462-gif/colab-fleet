@@ -38,6 +38,7 @@ interface VideoOutputItem {
   id: string;
   url: string;
   isBlob: boolean;
+  model: string;
   prompt: string;
   meta: string;
   asyncStatus?: string;
@@ -154,6 +155,18 @@ watch(
   () => {
     errorGuide.value = null;
     errorText.value = "";
+  }
+);
+
+watch(
+  () => props.model,
+  (next, prev) => {
+    if (prev && prev.trim() && next !== prev && abortCtrl) {
+      abortCtrl.abort();
+      abortCtrl = null;
+      stopTimer();
+      loading.value = false;
+    }
   }
 );
 
@@ -310,7 +323,7 @@ async function generateVideo(): Promise<void> {
       } catch {
         parsedErr = null;
       }
-      throw new Error(translateHttpError(res.status, parsedErr, rawErr));
+      throw new Error(translateHttpError(res.status, parsedErr, rawErr, "/v1/videos/generations"));
     }
 
     // 路径一：上游直接返回裸 video/mp4 或二进制视频流（统一收口为白名单视频类型）
@@ -323,7 +336,7 @@ async function generateVideo(): Promise<void> {
       const videoUrl = URL.createObjectURL(blob);
       const resultLabel = simulated ? "演练样片（未调用真实模型）" : "直出 MP4 视频流";
       const meta = `${resultLabel} · ${formatBytes(blob.size)} · 耗时 ${elapsedSec.value} 秒`;
-      pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob: true, prompt, meta });
+      pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob: true, model, prompt, meta });
       ui.notify("success", simulated ? "已取得演练样片" : "视频渲染完成", meta);
       emit("archive", {
         model,
@@ -365,6 +378,7 @@ async function generateVideo(): Promise<void> {
           id: `vid-task-${Date.now()}`,
           url: "",
           isBlob: false,
+          model,
           prompt,
           meta: parsed.message ? `${meta} · ${parsed.message}` : meta,
           asyncStatus: parsed.status || "处理中",
@@ -399,7 +413,7 @@ async function generateVideo(): Promise<void> {
     const meta = simulated
       ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
       : `${first?.frames ? `${first.frames} 帧 · ` : ""}${first?.fps ? `${first.fps} 帧/秒 · ` : ""}耗时 ${elapsedSec.value} 秒`;
-    pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob, prompt, meta });
+    pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob, model, prompt, meta });
     ui.notify("success", simulated ? "已取得演练样片" : "视频渲染完成", meta);
     emit("archive", {
       model,
@@ -673,7 +687,7 @@ onDeactivated(() => {
             <a
               v-if="v.url"
               :href="v.url"
-              :download="buildReadableDownloadName('星穹视频', model, v.prompt, 'mp4')"
+              :download="buildReadableDownloadName('星穹视频', v.model, v.prompt, 'mp4')"
               class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 font-medium text-nexus-text hover:border-sky-500/50 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:text-white"
             >
               <Download class="h-3 w-3" />

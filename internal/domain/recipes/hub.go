@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 // ErrHubUpstream 表示联网访问开源模型社区接口失败（供路由映射为 502 Bad Gateway）。
@@ -115,7 +117,10 @@ type hfModelPayload struct {
 	Gated        any      `json:"gated"`
 }
 
-var errHubRepoNotFound = errors.New("开源社区未找到该模型仓库（HTTP 404）")
+var (
+	errHubRepoNotFound = errors.New("开源社区未找到该模型仓库（HTTP 404）")
+	errHubRepoGated    = errors.New("开源社区模型仓库需要授权访问（HTTP 401/403）")
+)
 
 func isHubGatedPayload(raw any) bool {
 	switch v := raw.(type) {
@@ -342,7 +347,7 @@ func (s *Service) ImportHubModel(ctx context.Context, req HubImportRequest, acto
 	}
 
 	workflow := buildHubWorkflowWithMeta(repoID, cat, quant, isGGUF, meta.PipelineTag, meta.Tags)
-	if isHubGatedPayload(meta.Gated) {
+	if isHubGatedPayload(meta.Gated) || errors.Is(metaErr, errHubRepoGated) {
 		workflow["gated_access"] = true
 	}
 	estVRAM, estDisk, defaultGPU := estimateHubResources(cat, repoID, paramsB, quant, isGGUF)
@@ -401,6 +406,9 @@ func (s *Service) fetchSingleHubModel(ctx context.Context, base, repoID string) 
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		return hfModelPayload{}, errHubRepoNotFound
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return hfModelPayload{}, errHubRepoGated
 	}
 	if resp.StatusCode != http.StatusOK {
 		return hfModelPayload{}, fmt.Errorf("status=%d", resp.StatusCode)
@@ -615,14 +623,19 @@ func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipel
 				"packages":         pkgs,
 			}
 		}
-		return map[string]any{
+		pipeKind, audioPkgs := runtimes.InferAudioHubSpec(repoID)
+		wf := map[string]any{
 			"engine":       "tts-server",
 			"model_id":     repoID,
 			"port":         8090,
 			"service_port": 8090,
 			"health_path":  "/health",
-			"packages":     []string{"transformers", "soundfile", "accelerate"},
+			"packages":     audioPkgs,
 		}
+		if pipeKind != "" {
+			wf["pipeline_kind"] = pipeKind
+		}
+		return wf
 	default:
 		if isGGUF {
 			return map[string]any{
@@ -658,9 +671,31 @@ func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipel
 func estimateHubResources(category, repoID string, paramsB float64, quant string, isGGUF bool) (vramGB, diskGB float64, defaultGPU string) {
 	switch category {
 	case "image":
-		return 16.0, 28.0, "L4"
+		switch {
+		case paramsB >= 20:
+			return 36.0, 48.0, "A100-40GB"
+		case paramsB >= 10:
+			return 24.0, 36.0, "A100-40GB"
+		case paramsB >= 6:
+			return 16.0, 28.0, "L4"
+		case paramsB > 0:
+			return 10.0, 18.0, "T4"
+		default:
+			return 16.0, 28.0, "L4"
+		}
 	case "video":
-		return 36.0, 55.0, "A100-40GB"
+		switch {
+		case paramsB >= 25:
+			return 64.0, 80.0, "A100-80GB"
+		case paramsB >= 12:
+			return 36.0, 55.0, "A100-40GB"
+		case paramsB >= 4:
+			return 22.0, 32.0, "L4"
+		case paramsB > 0:
+			return 14.0, 22.0, "L4"
+		default:
+			return 36.0, 55.0, "A100-40GB"
+		}
 	case "audio":
 		lowRepo := strings.ToLower(strings.TrimSpace(repoID))
 		switch {

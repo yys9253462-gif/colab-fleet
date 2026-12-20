@@ -13,8 +13,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// defaultOpenCommandSessionTimeout 防止调用方传入无截止上下文时 client.NewSession() 在半开死链上永久阻塞。
+// defaultOpenCommandSessionTimeout 防止调用方传入无截止或超长截止上下文时 client.NewSession() 在半开死链上长久阻塞。
 var defaultOpenCommandSessionTimeout = 10 * time.Second
+
+// defaultCommandAbortGrace 为上下文取消后等待远端会话退出收尾的有界宽限，超限则分离滞留会话避免半开死链永久卡死调用方。
+var defaultCommandAbortGrace = 500 * time.Millisecond
 
 // NewSession 没有上下文参数。使用无缓冲通道转移会话所有权，调用方取消后由
 // 打开会话的协程回收迟到的通道，不能为了取消一条命令而关闭整条共享连接。
@@ -22,16 +25,12 @@ func openCommandSession(ctx context.Context, client *ssh.Client) (*ssh.Session, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	waitCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		t := defaultOpenCommandSessionTimeout
-		if t <= 0 {
-			t = 10 * time.Second
-		}
-		waitCtx, cancel = context.WithTimeout(ctx, t)
-		defer cancel()
+	t := defaultOpenCommandSessionTimeout
+	if t <= 0 {
+		t = 10 * time.Second
 	}
+	waitCtx, cancel := context.WithTimeout(ctx, t)
+	defer cancel()
 	type result struct {
 		session *ssh.Session
 		err     error
@@ -64,13 +63,29 @@ func openCommandSession(ctx context.Context, client *ssh.Client) (*ssh.Session, 
 // 写入器中断后不再消耗远端输出。统一经由 abortOnce 先发强杀信号再关闭本会话，
 // 既避免发送端永远等待传输窗口，也防止与上下文取消并发时裸 Close 抢跑压掉 SIGKILL。保留最初的本地错误。
 type commandOutput struct {
-	dst   io.Writer
-	abort func()
-	mu    sync.Mutex
-	err   error
+	dst      io.Writer
+	abort    func()
+	mu       sync.Mutex
+	err      error
+	detached bool
+}
+
+func (w *commandOutput) detach() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.detached = true
+	w.mu.Unlock()
 }
 
 func (w *commandOutput) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	if w.detached {
+		w.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	w.mu.Unlock()
 	n, err := w.dst.Write(data)
 	if n != len(data) && err == nil {
 		err = io.ErrShortWrite
@@ -100,13 +115,29 @@ func (w *commandOutput) loadErr() error {
 // 读取器中断后立即发送强杀信号并关闭本会话，阻止底层通道继续发送正常 EOF 导致远端落盘残缺数据，
 // 同时保留最初的本地读取错误，不被远端退出状态覆盖。
 type commandInput struct {
-	src   io.Reader
-	abort func()
-	mu    sync.Mutex
-	err   error
+	src      io.Reader
+	abort    func()
+	mu       sync.Mutex
+	err      error
+	detached bool
+}
+
+func (r *commandInput) detach() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.detached = true
+	r.mu.Unlock()
 }
 
 func (r *commandInput) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.detached {
+		r.mu.Unlock()
+		return 0, io.EOF
+	}
+	r.mu.Unlock()
 	n, err := r.src.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.mu.Lock()
@@ -185,7 +216,12 @@ var afterCommandSessionRun func()
 
 func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, label, command string, stdin io.Reader, stdout io.Writer) (*ExecResult, error) {
 	defer tun.adjustActiveChannels(-1)
-	defer sess.Close()
+	detached := false
+	defer func() {
+		if !detached {
+			_ = sess.Close()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -215,16 +251,37 @@ func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, 
 		sess.Stdin = inStream
 	}
 	var killed atomic.Bool
-	stop := context.AfterFunc(ctx, func() {
-		killed.Store(true)
-		abortSession()
-	})
-	defer stop()
-
 	start := time.Now()
-	runErr := sess.Run(command)
-	// 命令结束后立即摘除取消回调，防止拷贝大输出跨越截止时间时误触发强杀并篡改原非零退出码。
-	stop()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- sess.Run(command)
+	}()
+
+	var runErr error
+	select {
+	case runErr = <-runDone:
+	case <-ctx.Done():
+		killed.Store(true)
+		go abortSession()
+		grace := defaultCommandAbortGrace
+		if grace <= 0 {
+			grace = 500 * time.Millisecond
+		}
+		timer := time.NewTimer(grace)
+		select {
+		case runErr = <-runDone:
+			timer.Stop()
+		case <-timer.C:
+			detached = true
+			if stream != nil {
+				stream.detach()
+			}
+			if inStream != nil {
+				inStream.detach()
+			}
+			runErr = ctx.Err()
+		}
+	}
 	if afterCommandSessionRun != nil {
 		afterCommandSessionRun()
 	}

@@ -162,7 +162,11 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 		return "", "", row.err
 	}
 	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))`, row.email).Scan(&exists); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))
+		UNION ALL
+		SELECT 1 FROM google_account_bindings WHERE LOWER(TRIM(email_key)) = LOWER(TRIM(?))
+	)`, row.email, row.email).Scan(&exists); err != nil {
 		return "", "", err
 	}
 	if exists {

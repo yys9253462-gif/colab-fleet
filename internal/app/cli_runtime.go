@@ -60,6 +60,14 @@ func (b *colabRuntimeBridge) BootstrapCLIQuotaProject(ctx context.Context, accou
 		res, err = profile.BootstrapQuotaProject(ctx, nil, preferredProjectID)
 	}
 	if err != nil {
+		if res != nil && strings.TrimSpace(res.ProjectID) != "" {
+			return &accounts.AsyncQuotaBootstrapResult{
+				ProjectID: res.ProjectID,
+				Source:    res.Source,
+				Status:    res.Status,
+				Message:   res.Message,
+			}, err
+		}
 		return nil, err
 	}
 	if res == nil {
@@ -173,7 +181,7 @@ func (b *colabRuntimeBridge) attachCLIQuotaProject(ctx context.Context, accountI
 	profile.SetOnQuotaProjectStale(func(projectID, reason string) {
 		staleCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		b.accounts.MarkAccountQuotaProjectStale(staleCtx, cleanID, reason)
+		b.accounts.MarkAccountQuotaProjectStaleForProject(staleCtx, cleanID, projectID, reason)
 		b.clearCachedCLIQuotaProject(cleanID, projectID)
 	})
 	if ctx != nil && ctx.Err() != nil {
@@ -1070,17 +1078,26 @@ func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.C
 		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
 	}
 	pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
-	if pubID != "" && (cli.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-")) {
-		var priorErr error
-		if stopErr != nil {
-			priorErr = fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
+	if pubID != "" {
+		if cli.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-") {
+			var priorErr error
+			if stopErr != nil {
+				priorErr = fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
+			}
+			return b.deleteAndConfirmPublicRuntime(ctx, cli, req.AccountID, req.ColabEndpoint, pubID, req.EnforceDoubleCheck, priorErr)
 		}
-		return b.deleteAndConfirmPublicRuntime(ctx, cli, req.AccountID, req.ColabEndpoint, pubID, true, priorErr)
+		// 存在旁路公开实例映射但账号当前缺少配额项目时，无法发起公开删除与 404 核验：
+		// 严禁假装停机成功并抹除 .nexus-public-runtimes.json 追踪映射，必须明确报错留待配额项目恢复后再释卡。
+		if stopErr != nil {
+			return false, fmt.Errorf("%w: 账号暂缺配额项目，无法确认公开异步实例 %s 已停止（%w）", pool.ErrStopNotVerified, pubID, stopErr)
+		}
+		return false, fmt.Errorf("%w: 账号暂缺配额项目，无法确认公开异步实例 %s 已停止，已保留追踪映射", pool.ErrStopNotVerified, pubID)
 	}
 	if stopErr != nil {
 		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
 	}
 	b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+	// cli.StopAdopted 已在单次锁内完成邮箱核验、停卡与二次用量离线复核，返回已核验停机状态。
 	return true, nil
 }
 

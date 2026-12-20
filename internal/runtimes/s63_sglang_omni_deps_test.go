@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func initOfflineFakeGitRepo(t *testing.T, repoDir, pyproject string) {
+func initOfflineFakeGitRepo(t *testing.T, repoDir, pyproject string) string {
 	t.Helper()
 	if err := os.MkdirAll(repoDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -30,6 +30,13 @@ func initOfflineFakeGitRepo(t *testing.T, repoDir, pyproject string) {
 			t.Fatalf("git %v 失败: %v\n%s", args, err, string(out))
 		}
 	}
+	revCmd := exec.Command("git", "rev-parse", "HEAD")
+	revCmd.Dir = repoDir
+	out, err := revCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD 失败: %v\n%s", err, string(out))
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func TestS63SglangOmniUsesUvPrereleaseAndProtobufOverrideWithoutPreLockingCu128Torch(t *testing.T) {
@@ -105,7 +112,7 @@ override-dependencies = [
     "protobuf>=6.33.5,<7.0.0; sys_platform != 'darwin' or platform_machine != 'arm64'",
 ]
 `
-		initOfflineFakeGitRepo(t, repoDir, pyproject)
+		fakeHead := initOfflineFakeGitRepo(t, repoDir, pyproject)
 		uvLog := filepath.Join(tmpDir, "uv.log")
 		ovCopy := filepath.Join(tmpDir, "captured_override.txt")
 		pipLog := filepath.Join(tmpDir, "pip.log")
@@ -114,6 +121,7 @@ override-dependencies = [
 
 		harness := fmt.Sprintf(`set -e
 export PATH=%q:"$PATH"
+export NEXUS_AUDIO_REF_SGLANG_OMNI=%q
 NEXUS_MM_ENV_PROFILE="sglang-omni"
 NEXUS_USE_ISOLATED_VENV="1"
 NEXUS_USE_SYS_SITE_PKGS="0"
@@ -146,7 +154,7 @@ command() {
   builtin command "$@"
 }
 %s
-`, toPOSIXPathForBash(fakeBin), toPOSIXPathForBash(envDir), toPOSIXPathForBash(runDir), toPOSIXPathForBash(pyPath),
+`, toPOSIXPathForBash(fakeBin), fakeHead, toPOSIXPathForBash(envDir), toPOSIXPathForBash(runDir), toPOSIXPathForBash(pyPath),
 			toPOSIXPathForBash(filepath.Join(runDir, "repos")), toPOSIXPathForBash(uvLog), toPOSIXPathForBash(ovCopy),
 			toPOSIXPathForBash(stateFile), audioSetup)
 
@@ -191,13 +199,14 @@ command() {
 				t.Fatal(err)
 			}
 		}
-		initOfflineFakeGitRepo(t, repoDir, "[project]\nname='sglang-omni'\n")
+		fakeHead := initOfflineFakeGitRepo(t, repoDir, "[project]\nname='sglang-omni'\n")
 		pipLog := filepath.Join(tmpDir, "pip_fb.log")
 		stateFile := filepath.Join(tmpDir, "installed_fb.flag")
 		pyPath := makeFakePy(t, fakeBin, pipLog, stateFile)
 
 		harness := fmt.Sprintf(`set -e
 export PATH=%q:"$PATH"
+export NEXUS_AUDIO_REF_SGLANG_OMNI=%q
 NEXUS_MM_ENV_PROFILE="sglang-omni"
 NEXUS_USE_ISOLATED_VENV="1"
 NEXUS_USE_SYS_SITE_PKGS="0"
@@ -215,7 +224,7 @@ nvidia-smi() {
   return 0
 }
 %s
-`, toPOSIXPathForBash(fakeBin), toPOSIXPathForBash(envDir), toPOSIXPathForBash(runDir), toPOSIXPathForBash(pyPath),
+`, toPOSIXPathForBash(fakeBin), fakeHead, toPOSIXPathForBash(envDir), toPOSIXPathForBash(runDir), toPOSIXPathForBash(pyPath),
 			toPOSIXPathForBash(filepath.Join(runDir, "repos")), audioSetup)
 
 		cmd := exec.Command(bashBin, "--noprofile", "--norc", "-s")

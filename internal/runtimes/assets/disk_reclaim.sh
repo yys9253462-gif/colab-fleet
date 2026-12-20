@@ -1,0 +1,338 @@
+# 星穹算力台二代：部署前磁盘水位自检与跨引擎非活跃旧缓存安全回收模块
+_nexus_disk_reclaim() {
+  local req_gb="${NEXUS_REQUIRED_DISK_GB:-0}" cur_repo="${NEXUS_CURRENT_REPO:-}" _dr_dir="${NEXUS_RUN_DIR:-/tmp}" _dr_py="" _dr_rc=0
+  case "${req_gb:-0}" in ""|0|0.0|0.00) return 0 ;; esac
+  command -v python3 >/dev/null 2>&1 || return 0
+  [ -d "$_dr_dir" ] && [ -w "$_dr_dir" ] || _dr_dir="${TMPDIR:-/tmp}"
+  _dr_py="$(mktemp "${_dr_dir}/.nexus_dr_XXXXXX.py" 2>/dev/null)" || return 0
+  cat <<'__NEXUS_DISK_RECLAIM__' > "$_dr_py"
+import contextlib, fnmatch, json, os, re, shutil, stat, sys
+from pathlib import Path
+
+try:
+    req_gb = max(0.0, float((os.environ.get("NEXUS_REQUIRED_DISK_GB") or "0").strip() or "0"))
+except ValueError:
+    req_gb = 0.0
+if req_gb <= 0.0:
+    sys.exit(0)
+
+home = Path.home()
+my_uid = os.getuid() if hasattr(os, "getuid") else None
+run_dir = Path((os.environ.get("NEXUS_RUN_DIR") or "").strip() or (home / ".cache/colab-nexus/run"))
+repo = (os.environ.get("NEXUS_CURRENT_REPO") or "").strip()
+slug = re.sub(r"[^A-Za-z0-9._-]", "_", repo).strip("._") or ""
+hf_dir_name = ("models--" + repo.replace("/", "--")) if "/" in repo else ""
+
+def _safe_res(p):
+    try:
+        return Path(p).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+def _tree_bytes(p):
+    tot = 0
+    for root, _, files in os.walk(str(p), followlinks=False):
+        for fn in files:
+            with contextlib.suppress(OSError):
+                fp = os.path.join(root, fn)
+                if not os.path.islink(fp):
+                    tot += os.path.getsize(fp)
+    return tot
+
+def _is_owned_dir(d):
+    try:
+        if d.is_symlink() or not d.is_dir():
+            return False
+        st = d.lstat()
+        return my_uid is None or (st.st_uid == my_uid and (st.st_mode & 0o002) == 0)
+    except OSError:
+        return False
+
+def _is_owned_reg(f):
+    try:
+        if f.is_symlink() or not f.is_file():
+            return False
+        st = f.lstat()
+        return stat.S_ISREG(st.st_mode) and (my_uid is None or st.st_uid == my_uid)
+    except OSError:
+        return False
+
+def _read_pid_file(p):
+    try:
+        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return "", 0.0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (my_uid is not None and st.st_uid != my_uid):
+            return "", 0.0
+        raw = os.read(fd, 32).decode("ascii", errors="ignore").strip()
+    except OSError:
+        return "", 0.0
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    if not (raw.isascii() and raw.isdigit()) or len(raw) > 7:
+        return "", 0.0
+    val = int(raw)
+    return (str(val), st.st_mtime) if 1 < val <= 4194304 else ("", 0.0)
+
+def _load_listen_ports(proc_root="/proc"):
+    tables = [Path(proc_root, "net", n) for n in ("tcp", "tcp6")]
+    if not any(t.is_file() for t in tables):
+        return None
+    ports = set()
+    for t in tables:
+        if not t.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            for ln in t.read_text(encoding="ascii", errors="ignore").splitlines()[1:]:
+                cols = ln.split()
+                if len(cols) > 3 and cols[3] == "0A" and ":" in cols[1]:
+                    with contextlib.suppress(ValueError):
+                        ports.add(int(cols[1].rsplit(":", 1)[1], 16))
+    return ports
+
+def _boot_time(proc_root="/proc"):
+    p = Path(proc_root, "stat")
+    if not p.is_file():
+        return 0
+    with contextlib.suppress(OSError, ValueError):
+        for ln in p.read_text(encoding="ascii", errors="ignore").splitlines():
+            if ln.startswith("btime "):
+                return int(ln.split()[1])
+    return 0
+
+_listen_ports = _load_listen_ports()
+_sys_btime = _boot_time()
+_clk_tck = max(1, os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
+
+def _port_is_active(port, pid_dirs, proc_root="/proc"):
+    """与 mm_downloader._stale_path_file 同口径：仅监听中或存在未退出/未复用的同属主 PID 进程时视为活跃。"""
+    if _listen_ports is None:
+        return True
+    if port in _listen_ports:
+        return True
+    for d in pid_dirs:
+        pid, pid_mtime = _read_pid_file(d / f"nexus_port_{port}.pid")
+        if not pid:
+            continue
+        pdir = Path(proc_root, pid)
+        try:
+            if not pdir.is_dir() or (my_uid is not None and pdir.lstat().st_uid != my_uid):
+                continue
+            pstat = pdir / "stat"
+            if not pstat.is_file():
+                continue
+            fields = pstat.read_bytes().rsplit(b")", 1)[1].split()
+            if not fields or fields[0] in (b"Z", b"X", b"x"):
+                continue
+            if _sys_btime > 0 and len(fields) > 19:
+                if _sys_btime + int(fields[19]) / _clk_tck > pid_mtime + 2.0:
+                    continue
+            return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+def _is_locked(d):
+    lp = d / ".nexus_download.lock"
+    if not lp.exists() or lp.is_symlink():
+        return False
+    try:
+        import fcntl
+        fd = os.open(str(lp), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except (ImportError, OSError):
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+hf_hub = Path(os.environ.get("HF_HUB_CACHE") or (Path(os.environ["HF_HOME"]) / "hub" if os.environ.get("HF_HOME") else home / ".cache/huggingface/hub"))
+def _existing_ancestor(p):
+    cur = p
+    for _ in range(16):
+        if cur.exists():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return home if home.exists() else Path("/")
+
+probe_path = _existing_ancestor(hf_hub)
+target_dev = probe_path.stat().st_dev
+model_roots = [
+    home / ".cache/colab-nexus/mm_models",
+    home / ".cache/colab-nexus/gguf_models",
+    hf_hub,
+    home / ".cache/modelscope/hub",
+    Path("/tmp/nexus_mm_models"),
+    Path("/tmp/nexus_gguf_models"),
+]
+resolved_roots = {r for root in model_roots if _is_owned_dir(root) and (r := _safe_res(root)) is not None}
+
+# 估算当前目标模型已缓存字节数，避免已命中缓存的大模型被误判缺盘。
+existing_bytes = 0
+protected = set()
+for root in model_roots:
+    if not _is_owned_dir(root):
+        continue
+    for cand_name in filter(None, {slug, hf_dir_name}):
+        cd = root / cand_name
+        if _is_owned_dir(cd) and (r := _safe_res(cd)) is not None:
+            protected.add(r)
+            existing_bytes += _tree_bytes(cd)
+
+def _protect_path_under_roots(raw_path):
+    cand = _safe_res(raw_path) if raw_path else None
+    if cand is None:
+        return
+    for cur in (cand, *cand.parents):
+        if cur.parent in resolved_roots:
+            protected.add(cur)
+            return
+
+def _protect_model_id(mid):
+    ms = re.sub(r"[^A-Za-z0-9._-]", "_", mid).strip("._")
+    mh = ("models--" + mid.replace("/", "--")) if "/" in mid else ""
+    for root in model_roots:
+        for cn in filter(None, {ms, mh}):
+            if (rp := _safe_res(root / cn)) is not None:
+                protected.add(rp)
+
+# 仅保护真正在监听或进程存活的同卡共存模型（覆盖私有运行目录与 /tmp/nexus_model_<port>.json），
+# 对已死亡端口遗留的路径与元数据文件直接放行回收，杜绝旧模型爆盘卡死。
+priv_run_dirs = []
+for cand_dir in (run_dir, home / ".cache/colab-nexus/run", Path(f"/tmp/colab-nexus-run-{my_uid}") if my_uid is not None else None):
+    if cand_dir is not None and _is_owned_dir(cand_dir) and cand_dir not in priv_run_dirs:
+        priv_run_dirs.append(cand_dir)
+
+scan_dirs = list(priv_run_dirs)
+if Path("/tmp").is_dir() and not Path("/tmp").is_symlink() and Path("/tmp") not in scan_dirs:
+    scan_dirs.append(Path("/tmp"))
+
+for sdir in scan_dirs:
+    pid_dirs = [sdir] + [d for d in priv_run_dirs if d != sdir]
+    for pat in ("nexus_mm_path_*.txt", "nexus_gguf_path_*.txt"):
+        with contextlib.suppress(OSError):
+            for pf in sdir.glob(pat):
+                m = re.fullmatch(r"nexus_(?:mm|gguf)_path_(\d+)\.txt", pf.name)
+                if not m or not _is_owned_reg(pf) or not _port_is_active(int(m.group(1)), pid_dirs):
+                    continue
+                with contextlib.suppress(OSError):
+                    _protect_path_under_roots(pf.read_text(encoding="utf-8", errors="ignore").strip()[:4096])
+    with contextlib.suppress(OSError):
+        for mf in sdir.glob("nexus_model_*.json"):
+            m = re.fullmatch(r"nexus_model_(\d+)\.json", mf.name)
+            if not m or not _is_owned_reg(mf) or not _port_is_active(int(m.group(1)), pid_dirs):
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                mid = str(json.loads(mf.read_text(encoding="utf-8", errors="ignore")).get("model") or "").strip()
+                if mid:
+                    _protect_model_id(mid)
+
+def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=()):
+    """按实际会拉取的文件估算远端体积：GGUF 桶或多量化 .gguf 仓严禁累加全仓（只下载单个量化档位），多模态仓按 ignore_patterns 剔除已排除文件。"""
+    if is_gguf or not siblings:
+        return 0
+    gguf_cnt = 0
+    tot = 0
+    pats = [p.strip() for p in (ignore_pats or ()) if p and p.strip()]
+    for _sib in siblings:
+        fn = str(getattr(_sib, "rfilename", None) or "").strip()
+        if fn.lower().endswith(".gguf"):
+            gguf_cnt += 1
+            if gguf_cnt > 1:
+                return 0
+        if fn and pats:
+            base = fn.rsplit("/", 1)[-1]
+            if any(fnmatch.fnmatch(fn, pat) or fnmatch.fnmatch(base, pat) for pat in pats):
+                continue
+        _sz = getattr(_sib, "size", None)
+        if _sz is None and isinstance(getattr(_sib, "lfs", None), dict):
+            _sz = _sib.lfs.get("size", 0)
+        tot += int(_sz or 0)
+    return tot
+
+is_gguf_bucket = bool((os.environ.get("NEXUS_GGUF_REPO") or os.environ.get("NEXUS_GGUF_QUANT") or "").strip())
+ignore_pats = [p.strip() for p in (os.environ.get("NEXUS_MM_IGNORE_PATTERNS") or "").split(",") if p.strip()]
+remote_bytes = 0
+if not is_gguf_bucket and repo and "/" in repo and req_gb < 50000:
+    try:
+        from huggingface_hub import HfApi
+        _info = HfApi().repo_info(repo_id=repo, files_metadata=True, timeout=5)
+        remote_bytes = _calc_remote_repo_bytes(getattr(_info, "siblings", None) or [], is_gguf=False, ignore_pats=ignore_pats)
+    except Exception:
+        remote_bytes = 0
+req_bytes = max(int(req_gb * (1024 ** 3)), remote_bytes)
+need_bytes = max(0, req_bytes - existing_bytes)
+need_threshold = int(need_bytes * 1.05) if need_bytes > 0 else 0
+free_bytes = shutil.disk_usage(str(probe_path)).free
+if need_threshold <= 0 or free_bytes >= need_threshold:
+    sys.exit(0)
+
+print(f"[磁盘预检] 当前剩盘 {free_bytes / (1024 ** 3):.1f} GB，模型预计尚需 {need_threshold / (1024 ** 3):.1f} GB（需求 {req_bytes / (1024 ** 3):.1f} GB，已缓存 {existing_bytes / (1024 ** 3):.1f} GB），自动清理旧缓存...", flush=True)
+
+# 1. 优先清理同分区包管理器与 Xet 下载缓存（uv / pip / xet），零风险释放数十 GB 空间。
+_xet_env = (os.environ.get("HF_XET_CACHE") or "").strip()
+_pkg_cands = [home / ".cache/uv", home / ".cache/pip", home / ".cache/huggingface/xet", hf_hub.parent / "xet"]
+if _xet_env:
+    _pkg_cands.append(Path(_xet_env))
+_seen_pkg = set()
+for pkg_cache in _pkg_cands:
+    if free_bytes >= need_threshold:
+        break
+    if _is_owned_dir(pkg_cache) and (p_res := _safe_res(pkg_cache)) is not None and p_res not in _seen_pkg and pkg_cache.lstat().st_dev == target_dev:
+        _seen_pkg.add(p_res)
+        sz = _tree_bytes(pkg_cache)
+        if sz > 0:
+            shutil.rmtree(pkg_cache, ignore_errors=True)
+            free_bytes = shutil.disk_usage(str(probe_path)).free
+            print(f"[磁盘预检] 已清理临时工具缓存 {pkg_cache.name}（约 {sz / (1024 ** 3):.1f} GB），现剩 {free_bytes / (1024 ** 3):.1f} GB", flush=True)
+
+# 2. 按最旧优先安全清理同分区非当前、非活跃、未持锁的旧模型缓存目录。
+if free_bytes < need_threshold:
+    cands = []
+    for root in model_roots:
+        if not _is_owned_dir(root) or root.lstat().st_dev != target_dev:
+            continue
+        r_res = _safe_res(root)
+        if r_res is None:
+            continue
+        with contextlib.suppress(OSError):
+            for d in root.iterdir():
+                if not _is_owned_dir(d):
+                    continue
+                d_res = _safe_res(d)
+                if d_res is None or d_res.parent != r_res or d_res in protected:
+                    continue
+                if d.lstat().st_dev != target_dev or _is_locked(d):
+                    continue
+                cands.append((d.lstat().st_mtime, d))
+    cands.sort(key=lambda item: item[0])
+    for _, old_dir in cands:
+        if free_bytes >= need_threshold:
+            break
+        if _is_locked(old_dir):
+            continue
+        sz = _tree_bytes(old_dir)
+        shutil.rmtree(old_dir, ignore_errors=True)
+        free_bytes = shutil.disk_usage(str(probe_path)).free
+        print(f"[磁盘预检] 已回收旧模型缓存 {old_dir.name}（约 {sz / (1024 ** 3):.1f} GB），现剩 {free_bytes / (1024 ** 3):.1f} GB", flush=True)
+
+if free_bytes < need_threshold:
+    print(f"[磁盘预检] 磁盘空间不足拦截：模型预计尚需约 {need_threshold / (1024 ** 3):.1f} GB（标称 {req_gb:.1f} GB），自动回收旧缓存后云卡仍仅剩 {free_bytes / (1024 ** 3):.1f} GB，已提前中止避免爆盘。", file=sys.stderr, flush=True)
+    sys.exit(22)
+__NEXUS_DISK_RECLAIM__
+  NEXUS_REQUIRED_DISK_GB="$req_gb" NEXUS_CURRENT_REPO="$cur_repo" NEXUS_RUN_DIR="${NEXUS_RUN_DIR:-}" python3 "$_dr_py" || _dr_rc=$?
+  rm -f -- "$_dr_py" 2>/dev/null || true
+  return "$_dr_rc"
+}

@@ -28,7 +28,13 @@ if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
   mkdir -p "$(dirname "$E")" >"$call/asr.log" 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境父目录失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
   _install_asr() {
     if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
-      (command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >>"$call/asr.log" 2>&1) && uv venv -q --python 3.11 "$E" >>"$call/asr.log" 2>&1 && uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >>"$call/asr.log" 2>&1
+      [ ! -L "$E" ] || { echo "安全拦截：语音识别环境路径为符号链接" >>"$call/asr.log"; return 1; }
+      if [ -e "$E" ]; then
+        [ -d "$E" ] && [ -O "$E" ] && rm -rf -- "$E" >>"$call/asr.log" 2>&1 || return 1
+      fi
+      (command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >>"$call/asr.log" 2>&1) \
+        && (uv venv -q --clear --python 3.11 "$E" >>"$call/asr.log" 2>&1 || uv venv -q --python 3.11 "$E" >>"$call/asr.log" 2>&1) \
+        && uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >>"$call/asr.log" 2>&1
     fi
   }
   if command -v flock >/dev/null 2>&1; then
@@ -689,13 +695,17 @@ func (s *Service) monitor(parent context.Context, id string, lease ownerLease) {
 				}
 			default:
 				if out["state"] == "idle" && j.StartedAt == "" {
-					// 回执丢失后引导命令可能仍在准备模型。等启动时限过去并确认空闲，再允许重试。
+					// 回执丢失后引导命令可能仍在准备模型。等启动时限过去并确认空闲，先下发远端取消屏障防止滞后拉起孤儿训练，再允许退回草稿重试（P2-069 / T-05）。
 					reservedAt, ok := core.ParseUTCTimestamp(j.UpdatedAt)
 					now, clockErr := s.sharedNow(monCtx)
 					if clockErr != nil || (ok && now.Sub(reservedAt) < launchTimeout) {
 						if j.Message != pendingLaunchIdleMessage {
 							writeErr = s.updateTrainingKeepUpdatedAt(monCtx, id, "message = ?", pendingLaunchIdleMessage)
 						}
+						break
+					}
+					if _, cancelErr := s.runScript(monCtx, j.NodeID, "cancel", id, specOf(j.Model), nil, 30*time.Second); cancelErr != nil {
+						slog.Warn("启动超时退回草稿前未能下发远端取消屏障，保留节点占用待下轮重试", "job", id, "error", cancelErr)
 						break
 					}
 					writeErr = s.finishPendingLaunch(monCtx, id, StatusReview, "显卡未启动训练，可以重试", "")

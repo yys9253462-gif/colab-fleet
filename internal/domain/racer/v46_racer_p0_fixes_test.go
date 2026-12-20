@@ -237,9 +237,9 @@ func TestV46P0ContinuousRecordsConcurrentAccessSafe(t *testing.T) {
 }
 
 // TestV46P0SuspendedStoppedPendingWinnerProtectedAndRollbackReleasesOwner 验证 P0-4：
-// 1. 挂起后被手动停止且带有待登记胜卡（无心跳）的任务必须命中 UnsettledTaskSQL：
-//    ClearHistory/DeleteTask 严禁删除，StartTask 同账号防重不得穿透；
-// 2. resumeTask 接管已手停待登记胜卡任务后遭遇瞬间停机回滚，必须立即释放 owner_id 并置 suspend_requested=-1。
+//  1. 挂起后被手动停止且带有待登记胜卡（无心跳）的任务必须命中 UnsettledTaskSQL：
+//     ClearHistory/DeleteTask 严禁删除，StartTask 同账号防重不得穿透；
+//  2. resumeTask 接管已手停待登记胜卡任务后遭遇瞬间停机回滚，必须立即释放 owner_id 并置 suspend_requested=-1。
 func TestV46P0SuspendedStoppedPendingWinnerProtectedAndRollbackReleasesOwner(t *testing.T) {
 	if strings.TrimSpace(PendingWinnerSQL) == "" {
 		t.Fatal("PendingWinnerSQL 必须导出且非空")

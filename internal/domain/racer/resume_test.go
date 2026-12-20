@@ -81,8 +81,8 @@ func TestUnlimitedRaceRecoveryRetainsIdentity(t *testing.T) {
 func TestStandaloneOwnerHeartbeatOutageDoesNotCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := newRacerTestEnv(t, nil, nil)
-		if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,max_attempts,owner_heartbeat_at,created_at) VALUES('outage','test','running','live',0,'initial','2026-01-01');
- CREATE TRIGGER block_heartbeat BEFORE UPDATE OF owner_heartbeat_at ON racer_tasks BEGIN SELECT RAISE(FAIL,'busy fixture'); END;`); err != nil {
+		if _, err := env.store.SQL.Exec(`INSERT INTO racer_tasks(id,name,status,mode,max_attempts,owner_id,owner_heartbeat_at,created_at) VALUES('outage','test','running','live',0,?,'initial','2026-01-01');
+ CREATE TRIGGER block_heartbeat BEFORE UPDATE OF owner_heartbeat_at ON racer_tasks BEGIN SELECT RAISE(FAIL,'busy fixture'); END;`, env.svc.eventSource); err != nil {
 			t.Fatal(err)
 		}
 		var cancelled atomic.Bool

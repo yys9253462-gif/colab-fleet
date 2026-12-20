@@ -20,6 +20,7 @@ const (
 	requestLogQueueSize         = 4096
 	requestLogBatchSize         = 64
 	requestLogFlushEvery        = 200 * time.Millisecond
+	requestLogRPMSweepEvery     = 5 * time.Minute
 	requestLogBatchWriteTimeout = 5 * time.Second
 	requestLogCancelGrace       = 500 * time.Millisecond
 )
@@ -37,6 +38,7 @@ type requestLogWriter struct {
 	stop             chan struct{}
 	ctx              context.Context
 	cancel           context.CancelFunc
+	rpmSweepEvery    time.Duration
 }
 
 // WithAsyncRequestLog 启用计量日志异步批量写入（生产服务启用；测试默认同步写入便于断言）。
@@ -82,6 +84,12 @@ func (w *requestLogWriter) run(s *Service) {
 	batch := make([]GatewayRequestLog, 0, requestLogBatchSize)
 	ticker := time.NewTicker(requestLogFlushEvery)
 	defer ticker.Stop()
+	sweepEvery := w.rpmSweepEvery
+	if sweepEvery <= 0 {
+		sweepEvery = requestLogRPMSweepEvery
+	}
+	rpmSweepTicker := time.NewTicker(sweepEvery)
+	defer rpmSweepTicker.Stop()
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -115,6 +123,9 @@ func (w *requestLogWriter) run(s *Service) {
 		case <-ticker.C:
 			flush()
 			flushLastUsed()
+		case <-rpmSweepTicker.C:
+			// 周期性主动清理全部 32 个 RPM 分片的过期滑动窗口桶，防止冷门/已吊销高配额密钥长期驻留内存。
+			s.SweepExpiredRPMWindows(time.Now())
 		case <-w.stop:
 			for {
 				if w.ctx.Err() != nil {

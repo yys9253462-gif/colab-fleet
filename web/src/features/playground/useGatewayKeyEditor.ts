@@ -174,6 +174,17 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
         body: payload
       }),
     onSuccess: (res) => {
+      // 先取消在途旧列表查询并立即将新签密钥写入缓存，杜绝旧 GET 响应晚到触发 watch(keys) 清空新签明文横幅
+      void queryClient.cancelQueries?.({ queryKey: ["gateway-keys"] });
+      queryClient.setQueryData?.<{ items: PolicyGatewayKey[] | null; total: number }>(["gateway-keys"], (old) => {
+        if (!old?.items) return old;
+        const createdKey: PolicyGatewayKey = { ...(res.key as PolicyGatewayKey), raw_key: res.raw_key };
+        const existed = old.items.some((item) => item.id === createdKey.id);
+        const items = existed
+          ? old.items.map((item) => (item.id === createdKey.id ? createdKey : item))
+          : [createdKey, ...old.items];
+        return { ...old, items, total: existed ? old.total : old.total + 1 };
+      });
       latestIssuedKey.value = res;
       resetCreateForm();
       policyFormExpanded.value = true;
@@ -226,6 +237,9 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
       formError.value = "请至少勾选 1 项授权作用域（禁止空作用域提交）";
       return;
     }
+    if (form.restrictModels && customModelInput.value.trim()) {
+      addCustomAllowedModel();
+    }
     const cleanModels = form.restrictModels ? normalizeAllowedModels(form.allowedModels) : [];
     if (form.restrictModels && cleanModels.length === 0) {
       formError.value = "已启用模型白名单模式，请至少选择或输入 1 款允许调用的模型，或切回「不限模型」";
@@ -240,7 +254,7 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
       return;
     }
     const cleanName = form.name.trim() || "试验场与外部客户端密钥";
-    const rpm = Math.max(1, Math.min(10000, Math.round(Number(form.rate_limit_rpm) || 60)));
+    const rpm = Math.max(1, Math.min(100000, Math.round(Number(form.rate_limit_rpm) || 60)));
 
     if (editingKey.value) {
       // 改备注或续期时不得把旧授权、原有有效期等字段覆盖回服务器。

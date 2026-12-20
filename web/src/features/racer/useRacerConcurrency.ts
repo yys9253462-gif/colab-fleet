@@ -2,10 +2,15 @@ import { shallowReactive, watch, type ComputedRef } from "vue";
 import type { components } from "@/shared/api/schema.generated";
 import { isActiveRacerTask } from "./taskStatus";
 
-type Task = components["schemas"]["RacerTaskOut"];
+type Task = components["schemas"]["RacerTaskOut"] & {
+  concurrency_event_source?: string;
+  concurrency_timestamp?: string;
+};
 type Entry = components["schemas"]["RacerLogEntry"];
-type Reading = { count: number; seq: number; eventSource: string; timeMs: number | null };
+type Reading = { count: number; seq: number; eventSource: string; timeMs: number | null; supersedesSource?: string };
 type Meter = { current?: Reading; peak?: Reading };
+
+const SNAPSHOT_SOURCE = "__snapshot__";
 
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -33,12 +38,28 @@ function shouldReplaceCurrent(previous: Reading | undefined, next: Reading): boo
     }
     return next.timeMs !== null && previous.timeMs !== null && next.timeMs > previous.timeMs;
   }
-  // 跨服务重启纪元：新旧进程初始序号随机独立，不能直接比对裸序号，改按时间戳裁决最新在途并发。
+  // 跨服务重启纪元：新旧进程初始序号随机独立，不能直接比对裸序号，改按时间戳与跨纪元快照标记裁决最新在途并发。
+  if (next.eventSource === SNAPSHOT_SOURCE) {
+    if (next.supersedesSource && previous.eventSource === next.supersedesSource) return true;
+    if (next.timeMs !== null && previous.timeMs !== null) {
+      return next.timeMs > previous.timeMs;
+    }
+    return next.timeMs !== null && previous.timeMs === null;
+  }
+  if (previous.eventSource === SNAPSHOT_SOURCE) {
+    if (previous.supersedesSource && next.eventSource === previous.supersedesSource) {
+      return next.timeMs !== null && previous.timeMs !== null && next.timeMs > previous.timeMs;
+    }
+    if (next.timeMs !== null && previous.timeMs !== null) {
+      return next.timeMs >= previous.timeMs;
+    }
+    return true;
+  }
   if (next.timeMs !== null && previous.timeMs !== null) {
     if (next.timeMs !== previous.timeMs) return next.timeMs > previous.timeMs;
     if (next.eventSource && !previous.eventSource) return true;
     if (!next.eventSource && previous.eventSource) return false;
-    return true;
+    return false;
   }
   if (next.timeMs !== null && previous.timeMs === null) return true;
   if (next.timeMs === null && previous.timeMs !== null) return false;
@@ -54,14 +75,15 @@ export function useRacerConcurrency(tasks: ComputedRef<Task[]>) {
     sequence: number | undefined,
     source: Partial<Entry> | Task,
     eventSource = "",
-    timeMs: number | null = null
+    timeMs: number | null = null,
+    supersedesSource?: string
   ) {
     if (!id || (!isCount(source.in_flight) && !isCount(source.peak_concurrency))) return;
     const seq = isCount(sequence) ? sequence : 0;
     const previous = meters.get(id);
     let { current, peak } = previous ?? {};
     if (isCount(source.in_flight)) {
-      const candidate: Reading = { count: source.in_flight, seq, eventSource, timeMs };
+      const candidate: Reading = { count: source.in_flight, seq, eventSource, timeMs, supersedesSource };
       if (shouldReplaceCurrent(current, candidate)) {
         current = candidate;
       }
@@ -86,17 +108,22 @@ export function useRacerConcurrency(tasks: ComputedRef<Task[]>) {
   function recordTask(task: Task) {
     const taskLogs = (task.logs ?? []).filter(entry => entry.task_id === task.id);
     const seq = isCount(task.concurrency_seq) ? task.concurrency_seq : 0;
-    // 先尝试从任务日志反查顶层并发快照所属的事件来源与时间，防止跨重启历史日志的更大旧序号卡死新纪元。
-    let snapSource = "";
-    let snapTimeMs: number | null = null;
-    if (seq > 0) {
+    // 先记录可读历史日志，再结合顶层实时并发快照：concurrency 事件不落入 task.logs，
+    // 当服务端重启换新纪元（新 seq 小于等于旧日志最大 seq）时，严禁把新快照错归旧事件来源导致在途并发回退。
+    for (const entry of taskLogs) {
+      recordLog(entry);
+    }
+    let snapSource = task.concurrency_event_source || "";
+    let snapTimeMs: number | null = parseTimestampMs(task.concurrency_timestamp);
+    let supersedesSource: string | undefined;
+    if (!snapSource && seq > 0) {
       const exact = taskLogs.find(entry => entry.seq === seq);
       if (exact) {
         snapSource = exact.event_source || "";
         snapTimeMs = entryTimeMs(exact);
       }
     }
-    if (!snapSource && snapTimeMs === null && taskLogs.length > 0) {
+    if (!snapSource && taskLogs.length > 0) {
       let newest: Entry | undefined;
       let newestTime = -Infinity;
       for (const entry of taskLogs) {
@@ -107,17 +134,28 @@ export function useRacerConcurrency(tasks: ComputedRef<Task[]>) {
         }
       }
       if (newest) {
-        snapSource = newest.event_source || "";
-        snapTimeMs = newestTime;
+        const newestSource = newest.event_source || "";
+        let maxSeqInNewestSource = 0;
+        for (const entry of taskLogs) {
+          if ((entry.event_source || "") === newestSource && isCount(entry.seq) && entry.seq > maxSeqInNewestSource) {
+            maxSeqInNewestSource = entry.seq;
+          }
+        }
+        if (seq > 0 && maxSeqInNewestSource > 0 && seq <= maxSeqInNewestSource) {
+          // 顶层快照序号小于等于历史日志中最新来源的最大序号，必为重启后新纪元的纯内存 concurrency 快照
+          snapSource = SNAPSHOT_SOURCE;
+          snapTimeMs = snapTimeMs ?? newestTime;
+          supersedesSource = newestSource;
+        } else {
+          snapSource = newestSource;
+          snapTimeMs = snapTimeMs ?? newestTime;
+        }
       }
     }
     if (snapTimeMs === null) {
       snapTimeMs = parseTimestampMs(task.finished_at || task.created_at);
     }
-    record(task.id, task.concurrency_seq, task, snapSource, snapTimeMs);
-    for (const entry of taskLogs) {
-      recordLog(entry);
-    }
+    record(task.id, task.concurrency_seq, task, snapSource, snapTimeMs, supersedesSource);
   }
 
   watch(tasks, rows => {

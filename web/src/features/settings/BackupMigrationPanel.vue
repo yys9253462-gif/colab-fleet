@@ -23,7 +23,7 @@ type BackupRestoreResult = components["schemas"]["BackupRestoreResult"] & {
   restored_snippets_count?: number;
 };
 
-const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 const SENSITIVE_FIELD_RE = /"(?:refresh_token|access_token|password_hash|private_key|client_secret|ssh_credential|raw_api_key)"\s*:\s*"[^"\s*]{8,}"/i;
 
 const INCLUDED_ITEMS = [
@@ -143,7 +143,7 @@ function validateBackupText(raw: string): void {
   const clean = raw.trim();
   if (!clean) return;
   if (new Blob([clean]).size > MAX_IMPORT_BYTES) {
-    parseError.value = "导入文本体积超过 2MB 上限，请确认选择了正确的脱敏配置快照文件。";
+    parseError.value = "导入文本体积超过 16MB 上限，请确认选择了正确的脱敏配置快照文件。";
     return;
   }
   if (SENSITIVE_FIELD_RE.test(clean)) {
@@ -171,8 +171,8 @@ function loadBackupFile(file: File): void {
   clearImportDraft();
   importFileName.value = file.name;
   if (file.size > MAX_IMPORT_BYTES) {
-    parseError.value = `所选文件大小 ${(file.size / 1024 / 1024).toFixed(2)} MB，超过 2MB 安全上限，已拦截读取。`;
-    ui.notify("error", "备份文件体积超限", "脱敏配置快照通常不超过 2MB，请检查是否误选了数据库文件");
+    parseError.value = `所选文件大小 ${(file.size / 1024 / 1024).toFixed(2)} MB，超过 16MB 安全上限，已拦截读取。`;
+    ui.notify("error", "备份文件体积超限", "脱敏配置快照不得超过 16MB，请检查是否误选了数据库文件");
     return;
   }
   const reader = new FileReader();
@@ -237,7 +237,7 @@ function editImportText(event: Event): void {
   clearImportDraft();
   importRawText.value = text;
   if (!text.trim()) return;
-  // 粘贴或增删接近 2MB 上限的备份文本时做 250ms 防抖校验，避免逐字触发全量正则与 JSON 解析卡顿主线程。
+  // 粘贴或增删接近 16MB 上限的备份文本时做 250ms 防抖校验，避免逐字触发全量正则与 JSON 解析卡顿主线程。
   validatingText.value = true;
   validateTimer = window.setTimeout(() => {
     validateTimer = null;
@@ -400,7 +400,7 @@ const restoreWarnings = computed(() => {
               @click="fileInputRef?.click()"
             >
               <Upload class="h-3.5 w-3.5" />
-              选择文件（≤2MB）
+              选择文件（≤16MB）
             </button>
           </div>
         </div>

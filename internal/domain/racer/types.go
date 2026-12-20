@@ -289,12 +289,13 @@ type ClearRacerHistoryResult struct {
 
 // RacerTaskOut 抢卡任务状态与过程明细输出。
 type RacerTaskOut struct {
-	PendingWinner           bool  `json:"pending_winner" doc:"存在待登记胜卡，手动停止后可放弃补登记"`
-	Truncated               bool  `json:"truncated" doc:"当前返回的任务日志是否省略较早记录"`
-	InFlight                *int  `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，旧任务未记录时省略"`
-	PeakConcurrency         int   `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
-	ConcurrencySeq          int64 `json:"concurrency_seq,omitempty" doc:"并发快照对应的最新事件序号"`
-	ZeroCUT4                bool  `json:"zero_cu_t4,omitempty" doc:"是否为 0 CU 标准 T4 单次申请"`
+	PendingWinner           bool   `json:"pending_winner" doc:"存在待登记胜卡，手动停止后可放弃补登记"`
+	Truncated               bool   `json:"truncated" doc:"当前返回的任务日志是否省略较早记录"`
+	InFlight                *int   `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，旧任务未记录时省略"`
+	PeakConcurrency         int    `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
+	ConcurrencySeq          int64  `json:"concurrency_seq,omitempty" doc:"并发快照对应的最新事件序号"`
+	ConcurrencyEventSource  string `json:"concurrency_event_source,omitempty" doc:"并发快照对应的实例纪元来源标识"`
+	ZeroCUT4                bool   `json:"zero_cu_t4,omitempty" doc:"是否为 0 CU 标准 T4 单次申请"`
 	autoKeepAlive           bool
 	keepAliveIntervalSec    int
 	ID                      string          `json:"id" doc:"任务编号"`

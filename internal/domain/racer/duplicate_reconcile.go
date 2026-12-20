@@ -25,7 +25,9 @@ func (s *Service) reconcileReleasedPeer(ctx context.Context, roundStarted time.T
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return db.RunWithRetry(ctx, 3, func() error {
+	var removedIDs []string
+	err := db.RunWithRetry(ctx, 3, func() error {
+		removedIDs = nil
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -37,10 +39,28 @@ func (s *Service) reconcileReleasedPeer(ctx context.Context, roundStarted time.T
 			return err
 		}
 		if !roundStarted.IsZero() {
-			if err := pool.RemoveReleasedPeerInTx(ctx, tx, result.AccountID, result.ColabEndpoint, sessionName, roundStarted); err != nil {
+			ids, err := pool.RemoveReleasedPeerInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, sessionName, roundStarted)
+			if err != nil {
 				return err
 			}
+			removedIDs = ids
 		}
 		return tx.Commit()
 	})
+	if err != nil {
+		return err
+	}
+	if len(removedIDs) > 0 {
+		s.mu.RLock()
+		onInvalidated := s.onNodeInvalidated
+		s.mu.RUnlock()
+		if onInvalidated != nil {
+			for _, id := range removedIDs {
+				if trimmed := strings.TrimSpace(id); trimmed != "" {
+					onInvalidated(trimmed)
+				}
+			}
+		}
+	}
+	return nil
 }

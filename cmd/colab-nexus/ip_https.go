@@ -30,7 +30,7 @@ func openIPHTTPS(ctx context.Context, settings core.Settings, svc *auth.Service)
 	if port == "" && dir == "" {
 		return nil, nil
 	}
-	if !settings.HasControl() || !net.ParseIP(settings.Host).IsLoopback() {
+	if !settings.HasControl() || !settings.IsLoopbackHost() {
 		return nil, errors.New("需要本机回环控制面")
 	}
 	n, err := strconv.Atoi(port)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,7 +30,7 @@ func TestR45CaddyInjectRollsBackOnWriteTimeoutAndCancel(t *testing.T) {
 		var putBlocked atomic.Bool
 
 		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPut && r.URL.Path == "/config/apps/http/servers/"+caddyTempServerID {
+			if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/config/apps/http/servers/"+caddyTempServerID+"_") {
 				// 先让真实 fakeCaddy 完成写入，再阻塞直到客户端超时取消，精确模拟繁忙节点重载超时的半成状态。
 				rec := httptest.NewRecorder()
 				fc.handleAdmin(rec, r)
@@ -59,7 +60,13 @@ func TestR45CaddyInjectRollsBackOnWriteTimeoutAndCancel(t *testing.T) {
 		}
 
 		fc.mu.Lock()
-		_, leaked := fc.servers[caddyTempServerID]
+		leaked := false
+		for name := range fc.servers {
+			if isCaddyTempServerID(name) {
+				leaked = true
+				break
+			}
+		}
 		delCalls := append([]string(nil), fc.deleteCalls...)
 		fc.mu.Unlock()
 		if leaked {
@@ -107,11 +114,14 @@ func TestR45CaddyInjectRollsBackOnWriteTimeoutAndCancel(t *testing.T) {
 
 		fc.mu.Lock()
 		srv := fc.servers["srv0"]
-		hasRoutes := srv.Routes != nil || srv.keepEmptyRoutes
+		remainingRoutes := len(srv.Routes)
 		delCalls := append([]string(nil), fc.deleteCalls...)
 		fc.mu.Unlock()
-		if hasRoutes {
-			t.Fatalf("空路由服务写入取消后残留 routes 字段或临时路由：routes=%+v keepEmpty=%v deleteCalls=%v", srv.Routes, srv.keepEmptyRoutes, delCalls)
+		if remainingRoutes != 0 {
+			t.Fatalf("空路由服务写入取消后残留临时路由：routes=%+v deleteCalls=%v", srv.Routes, delCalls)
+		}
+		if strings.Contains(strings.Join(delCalls, ","), "/config/apps/http/servers/srv0/routes") {
+			t.Fatalf("B09-06 回滚空路由服务禁止发无保护的 DELETE .../routes：deleteCalls=%v", delCalls)
 		}
 	})
 

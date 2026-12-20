@@ -1101,8 +1101,8 @@ func TestS62WAVAndVoiceStrictValidationAndCacheEviction(t *testing.T) {
 	if _, err := svc.RegisterTrainedVoice(t.Context(), NewVoiceID(), "超长备注训练音", strings.Repeat("注", 121), "voxcpm2", nil); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("RegisterTrainedVoice 超过 120 字符的 note 应报 ErrInvalidRequest，实际 %v", err)
 	}
-	if _, err := svc.RegisterTrainedVoice(t.Context(), NewVoiceID(), "超大试听训练音", "", "voxcpm2", make([]byte, voiceMaxBytes+1)); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("RegisterTrainedVoice 超过 3MB 的 sample 应报 ErrInvalidRequest，实际 %v", err)
+	if _, err := svc.RegisterTrainedVoice(t.Context(), NewVoiceID(), "超大试听训练音", "", "voxcpm2", make([]byte, trainedVoiceSampleMaxBytes+1)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("RegisterTrainedVoice 超过 8MB 的 sample 应报 ErrInvalidRequest，实际 %v", err)
 	}
 
 	// 4. voiceCache 满 32 项时只逐出最早过期单条，不发生全量 32 条清空雪崩。

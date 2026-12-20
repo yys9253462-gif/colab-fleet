@@ -1267,6 +1267,7 @@ test("1645-P1-2 & P1-3：账号余额归零仍触及耗尽红警，旧版无时�
           "@/shared/utils/format": formatUtil,
           "./nodeRelease": nodeReleaseMod,
           "./remoteNode": remoteNodeMod,
+          "../recipes/nodeSource": { isExclusivelyLocked: (n) => Boolean(n?.lock_holder?.trim()) },
           "./useNodeAccountPoints": {
             useNodeAccountPoints: () => ({
               nowMs: nowRef,

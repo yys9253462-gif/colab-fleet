@@ -6,6 +6,8 @@ interface AudioControls {
   speed: boolean;
   /** 支持用「我的音色」里的参考录音克隆声音 */
   clone?: boolean;
+  /** 必须提供参考录音音色才允许发起合成（不接受空默认音色） */
+  requiresClone?: boolean;
   /** 可使用哪一类「模型训练」得到的专属音色 */
   trainFamily?: "voxcpm2" | "omnivoice" | "qwen3tts";
   /** 是否通过独立 instructions 字段传递音色描述（voice）或方言/风格指令（dialect） */
@@ -14,12 +16,12 @@ interface AudioControls {
 
 const builtin: Record<string, AudioControls> = {
   "openbmb/voxcpm2": { voice: "none", speed: false, clone: true, trainFamily: "voxcpm2" },
-  "qwen/qwen3-tts-12hz-1.7b-base": { voice: "none", speed: false, clone: true },
+  "qwen/qwen3-tts-12hz-1.7b-base": { voice: "none", speed: false, clone: true, requiresClone: true },
   "qwen/qwen3-tts-12hz-1.7b-customvoice": { voice: "qwen", speed: false, trainFamily: "qwen3tts" },
   "k2-fsa/omnivoice": { voice: "description", speed: true, clone: true, trainFamily: "omnivoice" },
   "qwen/qwen3-tts-12hz-1.7b-voicedesign": { voice: "description", speed: false, trainFamily: "qwen3tts" },
-  "funaudiollm/fun-cosyvoice3-0.5b-2512": { voice: "none", speed: false, clone: true, instructions: "dialect" },
-  "indexteam/indextts-2.5": { voice: "none", speed: true, clone: true },
+  "funaudiollm/fun-cosyvoice3-0.5b-2512": { voice: "none", speed: false, clone: true, requiresClone: true, instructions: "dialect" },
+  "indexteam/indextts-2.5": { voice: "none", speed: true, clone: true, requiresClone: true },
   "openmoss-team/moss-tts-v1.5": { voice: "description", speed: false, clone: true, instructions: "voice" },
   "fishaudio/drama-3-int4": { voice: "none", speed: false, clone: true },
   "resembleai/chatterbox": { voice: "none", speed: false, clone: true },
@@ -72,6 +74,7 @@ export function audioCapabilities(model: string, protocol: string, recipeId?: st
     voice: controls?.voice ?? "description",
     speed: controls?.speed ?? true,
     clone: Boolean(controls?.clone),
+    requiresClone: Boolean(controls?.requiresClone),
     trainFamily: controls?.trainFamily ?? "",
     instructions: (controls?.instructions ?? "") as "" | "voice" | "dialect"
   };

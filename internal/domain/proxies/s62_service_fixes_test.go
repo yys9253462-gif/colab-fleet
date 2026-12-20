@@ -138,8 +138,18 @@ func TestS62TestNodesCancelledNotCountedAsFailed(t *testing.T) {
 	// 改用阻塞本地代理 + 并发 1，在测完前取消上下文精确复现已取消节点。
 	pHost, pPort, closeProxy := startS62LocalHTTPProxy(t)
 	defer closeProxy()
+	var reqCount atomic.Int32
+	secondStarted := make(chan struct{}, 1)
 	gate := make(chan struct{})
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reqCount.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		select {
+		case secondStarted <- struct{}{}:
+		default:
+		}
 		select {
 		case <-gate:
 		case <-r.Context().Done():
@@ -164,15 +174,15 @@ func TestS62TestNodesCancelledNotCountedAsFailed(t *testing.T) {
 	_ = canceledCtx
 	runCtx, runCancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(80 * time.Millisecond)
+		<-secondStarted
 		runCancel()
 	}()
 	res, err := env2.svc.TestNodes(runCtx, TestNodesInput{TimeoutSeconds: 5}, "admin")
 	if err != nil {
-		t.Fatalf("TestNodes 不应报错：%v", err)
+		t.Fatalf("部分节点完成且部分节点取消时 TestNodes 不应报错：%v", err)
 	}
-	if res.Cancelled != 2 || res.Failed != 0 || res.Healthy != 0 {
-		t.Fatalf("全部 2 个节点取消时应严格为 healthy=0 failed=0 cancelled=2，实际 healthy=%d failed=%d cancelled=%d",
+	if res.Cancelled != 1 || res.Failed != 0 || res.Healthy != 1 {
+		t.Fatalf("1 个完成 1 个取消时应严格为 healthy=1 failed=0 cancelled=1，实际 healthy=%d failed=%d cancelled=%d",
 			res.Healthy, res.Failed, res.Cancelled)
 	}
 	if !strings.Contains(res.Message, "取消") {

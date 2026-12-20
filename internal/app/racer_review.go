@@ -62,8 +62,9 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 		return out, errors.New("复核期间账号绑定已变更，请核对云端实例")
 	}
 	if len(req.Claims) > 0 && (req.Baseline == nil || req.Baseline.Uncertain) {
+		// 缺少发起前基线时绝不早退：必须继续查询在池端点、云端具名会话与后台 Operation 精确核对，
+		// 仅保留 Uncertain=true 禁止无名启发式认领与空读解除隔离。
 		out.Uncertain = true
-		return out, nil
 	}
 	for _, c := range req.Claims {
 		if !c.Resolved && c.Kind != "" && c.Kind != out.Kind {
@@ -82,6 +83,7 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 		req.Baseline = &prior
 	}
 	if profile != nil {
+		preflightUncertain := false
 		rows, localSnap, info, err := profile.TryReviewInventorySnapshot(ctx, email)
 		if err != nil {
 			if errors.Is(err, colab.ErrCLIIdentityMismatch) {
@@ -92,6 +94,7 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			}
 			// 同批有尚未可见的本地别名，保留未决线索，仅核实明确同名的会话。
 			out.Uncertain = true
+			preflightUncertain = true
 		}
 		priorEndpoints, baseClaimed := buildPublicOpKnownSets(req, &out)
 		checkOp := func(opCtx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error) {
@@ -119,6 +122,11 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			rememberPubID: func(ep, rtID string) {
 				b.rememberPublicRuntimeID(ctx, req.AccountID, ep, rtID)
 			},
+			lookupPubID: func(ep string) string {
+				return b.lookupPublicRuntimeID(ctx, req.AccountID, ep)
+			},
+			localSessions:      localSnap,
+			preflightUncertain: preflightUncertain,
 		}); err != nil {
 			return out, err
 		}
@@ -262,6 +270,62 @@ func inOriginal(req racer.ReviewRequest, ep string) bool {
 	return req.Baseline != nil && slices.Contains(req.Baseline.Endpoints, ep)
 }
 
+// inRegistered 判断端点是否已被显卡池正式纳管（位于 out.Registered）；
+// 已入池端点绝不可纳入 out.Owned 防止被当作多余同伴卡物理销毁或制造重复池节点。
+func inRegistered(out *racer.ReviewSnapshot, ep string) bool {
+	if out == nil {
+		return false
+	}
+	clean := strings.TrimSpace(ep)
+	if clean == "" {
+		return false
+	}
+	for _, reg := range out.Registered {
+		if strings.EqualFold(strings.TrimSpace(reg), clean) {
+			return true
+		}
+	}
+	return false
+}
+
+func registeredHasPublicRuntimeID(registered []string, pubID string, lookup func(string) string) bool {
+	cleanID := strings.TrimSpace(pubID)
+	if cleanID == "" || lookup == nil {
+		return false
+	}
+	for _, reg := range registered {
+		if ep := strings.TrimSpace(reg); ep != "" && strings.EqualFold(strings.TrimSpace(lookup(ep)), cleanID) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchCLIRowToClaim(req racer.ReviewRequest, used []bool, row colab.CLIListedSession, lookupPubID func(string) string) int {
+	return slices.IndexFunc(req.Claims, func(c racer.ReviewClaim) bool {
+		if c.Resolved || c.Kind != "cli" {
+			return false
+		}
+		if c.Endpoint != "" {
+			if strings.EqualFold(strings.TrimSpace(c.Endpoint), strings.TrimSpace(row.Endpoint)) && (row.Name == "" || c.Name == "" || row.Name == c.Name) {
+				return true
+			}
+			// 异步公开接口创建中途若线索曾暂记 nexus- 运行时编号，而云端实际返回真实隧道端点，
+			// 唯一 UUID 会话名精确命中或旁路映射一致时允许认领。
+			if strings.HasPrefix(strings.TrimSpace(c.Endpoint), "nexus-") {
+				if row.Name != "" && row.Name == c.Name {
+					return true
+				}
+				if lookupPubID != nil && strings.EqualFold(strings.TrimSpace(lookupPubID(row.Endpoint)), strings.TrimSpace(c.Endpoint)) {
+					return true
+				}
+			}
+			return false
+		}
+		return row.Name != "" && row.Name == c.Name
+	})
+}
+
 // buildPublicOpKnownSets 为 CheckPublicOperationWithKnown 构造已知老卡与已占端点集合。
 // 当 req.Baseline == nil（缺少发起前基线快照）时必须返回 prior == nil，使下游关闭唯一新卡推断、
 // 严格回退到 URL/Token 精确匹配，同时仍把面板已登记端点写入 baseClaimed 以防老卡被误认领。
@@ -297,9 +361,12 @@ func cliUsageLagged(info *colab.CCUInfo, rowCount int) bool {
 }
 
 type cliPublicOpChecker struct {
-	checkOp       func(ctx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error)
-	confirmAbsent func(ctx context.Context, runtimeID string) (bool, error)
-	rememberPubID func(endpoint, runtimeID string)
+	checkOp            func(ctx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error)
+	confirmAbsent      func(ctx context.Context, runtimeID string) (bool, error)
+	rememberPubID      func(endpoint, runtimeID string)
+	lookupPubID        func(endpoint string) string
+	localSessions      map[string]colab.CLIListedSession
+	preflightUncertain bool
 }
 
 func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.CLIListedSession, info *colab.CCUInfo) error {
@@ -310,15 +377,12 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 	if info == nil || info.BalanceUnavailable {
 		return errors.New("CLI 未返回可核对的用量")
 	}
+	missingBaseline := len(req.Claims) > 0 && (req.Baseline == nil || req.Baseline.Uncertain)
 	lagged := cliUsageLagged(info, len(rows))
 	out.UsageLagged = lagged
-	namedOnly := lagged || out.Uncertain
-	if !lagged {
-		if _, err := colab.LegacyInventoryEndpoints(info, colab.CLIAssignments(rows)); err != nil {
-			out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
-			return err
-		}
-	}
+	// 仅真实发生用量滞后或同批本地别名未就绪预检不确定时才进入 namedOnly（无卡返回 ErrCLIUsageRead）；
+	// 纯缺基线但快照健康一致时保持 out.Uncertain=true 并允许返回在池端点与精确核对结果。
+	namedOnly := lagged || checker.preflightUncertain || (!missingBaseline && out.Uncertain)
 	out.Rate = info.ConsumptionRateHourly
 	var unidentified []colab.CLIListedSession
 	used := make([]bool, len(req.Claims))
@@ -329,10 +393,43 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			rowByEndpoint[epKey] = row
 		}
 	}
+	combinedAssignments := colab.CLIAssignments(rows)
+	combinedSeen := make(map[string]struct{}, len(combinedAssignments)+len(req.Claims))
+	for _, a := range combinedAssignments {
+		if epKey := strings.ToLower(strings.TrimSpace(a.Endpoint)); epKey != "" {
+			combinedSeen[epKey] = struct{}{}
+		}
+	}
+	appendCombinedAssignment := func(item colab.ListedAssignment) {
+		epKey := strings.ToLower(strings.TrimSpace(item.Endpoint))
+		if epKey == "" {
+			return
+		}
+		if _, exists := combinedSeen[epKey]; exists {
+			return
+		}
+		combinedSeen[epKey] = struct{}{}
+		combinedAssignments = append(combinedAssignments, item)
+	}
 	// 先识别已知会话名或确定的端点。明确名称不能被另一个同型号的新实例取代。
 	for _, row := range rows {
 		out.Endpoints = append(out.Endpoints, row.Endpoint)
-		if len(req.Claims) == 0 || inOriginal(req, row.Endpoint) {
+		if len(req.Claims) == 0 {
+			continue
+		}
+		// 已提前入池（位于 out.Registered）的实例绝不纳入 out.Owned；若清单命中本任务未消费线索，
+		// 须同步标记 used[i]=true 并回填旁路映射，杜绝后续 checkOp 误撞 Baseline 置 Uncertain 死锁或伪造 nexus- 化名销毁在池真卡。
+		if inRegistered(out, row.Endpoint) {
+			if idx := matchCLIRowToClaim(req, used, row, checker.lookupPubID); idx >= 0 && !used[idx] {
+				origEP := strings.TrimSpace(req.Claims[idx].Endpoint)
+				if strings.HasPrefix(origEP, "nexus-") && !strings.EqualFold(origEP, strings.TrimSpace(row.Endpoint)) && checker.rememberPubID != nil {
+					checker.rememberPubID(row.Endpoint, origEP)
+				}
+				used[idx] = true
+			}
+			continue
+		}
+		if inOriginal(req, row.Endpoint) {
 			continue
 		}
 		// 清单领先于用量时，只有准确同名（且已绑定端点时端点也一致）的会话可认领。
@@ -340,20 +437,7 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			out.Uncertain = true
 			continue
 		}
-		i := slices.IndexFunc(req.Claims, func(c racer.ReviewClaim) bool {
-			if c.Resolved || c.Kind != "cli" {
-				return false
-			}
-			if c.Endpoint != "" {
-				if c.Endpoint == row.Endpoint && (row.Name == "" || row.Name == c.Name) {
-					return true
-				}
-				// 异步公开接口创建中途若线索曾暂记 nexus- 运行时编号，而云端实际返回真实隧道端点，
-				// 唯一 UUID 会话名精确命中时允许认领并更新绑定为真实隧道端点，防止误判待核对。
-				return row.Name != "" && row.Name == c.Name && strings.HasPrefix(c.Endpoint, "nexus-")
-			}
-			return row.Name != "" && row.Name == c.Name
-		})
+		i := matchCLIRowToClaim(req, used, row, checker.lookupPubID)
 		if i < 0 || used[i] {
 			if row.Name == "" {
 				unidentified = append(unidentified, row)
@@ -378,6 +462,9 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 	// 经 CheckPublicOperation 只读核对三态结果：
 	// 明确失败或超窗严格 404 安全收敛；成功且云端存活则立即纳入 Owned 并记录 PublicRuntimeID 防双扣；
 	// 排队中、一致性窗口内或查询异常则保持 Uncertain 禁止放行二次申请。
+	endpointListed := func(a, b string) bool {
+		return (a != "" && slices.Contains(out.Endpoints, a)) || (b != "" && slices.Contains(out.Endpoints, b))
+	}
 	for i, c := range req.Claims {
 		if used[i] || c.Resolved || c.Kind != "cli" || strings.TrimSpace(c.Operation) == "" {
 			continue
@@ -386,13 +473,19 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			out.Uncertain = true
 			break
 		}
-		runtimeID := strings.TrimSpace(c.Endpoint)
+		claimEP := strings.TrimSpace(c.Endpoint)
+		runtimeID := claimEP
+		if runtimeID != "" && !strings.HasPrefix(runtimeID, "nexus-") && checker.lookupPubID != nil {
+			if pub := strings.TrimSpace(checker.lookupPubID(runtimeID)); pub != "" {
+				runtimeID = pub
+			}
+		}
 		state, item, opErr := checker.checkOp(ctx, c.Operation, runtimeID)
 		if opErr != nil {
 			if isPublicOperationNotFoundErr(opErr) && !withinPublicOpConsistencyWindow(c, time.Now().UTC()) &&
-				runtimeID != "" && !inOriginal(req, runtimeID) && checker.confirmAbsent != nil {
+				runtimeID != "" && !inOriginal(req, runtimeID) && !inOriginal(req, claimEP) && checker.confirmAbsent != nil {
 				absent, absErr := checker.confirmAbsent(ctx, runtimeID)
-				if absErr == nil && absent && !slices.Contains(out.Endpoints, runtimeID) {
+				if absErr == nil && absent && !endpointListed(claimEP, runtimeID) {
 					continue
 				}
 			}
@@ -411,7 +504,24 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 					out.Uncertain = true
 					continue
 				}
-				// 反查结果若撞上基线老卡，说明存在同名/端点归属模糊，必须置 Uncertain 防止静默漏释双扣。
+				appendCombinedAssignment(*item)
+				pubID := strings.TrimSpace(item.PublicRuntimeID)
+				if pubID == "" {
+					pubID = runtimeID
+				}
+				// 若该异步卡已被提前纳管入池（位于 out.Registered 或其旁路映射指向同一公开运行时编号），
+				// 同步补齐旁路映射并消费线索，绝不纳入 out.Owned 也不因与 Baseline 重叠误置 Uncertain 死锁。
+				if inRegistered(out, item.Endpoint) || registeredHasPublicRuntimeID(out.Registered, pubID, checker.lookupPubID) {
+					if pubID != "" && checker.rememberPubID != nil && !strings.HasPrefix(strings.TrimSpace(item.Endpoint), "nexus-") {
+						checker.rememberPubID(item.Endpoint, pubID)
+					}
+					if inRegistered(out, item.Endpoint) && !slices.Contains(out.Endpoints, item.Endpoint) {
+						out.Endpoints = append(out.Endpoints, item.Endpoint)
+					}
+					used[i] = true
+					continue
+				}
+				// 反查结果若撞上未纳管的基线老卡，说明存在同名/端点归属模糊，必须置 Uncertain 防止静默漏释双扣。
 				if inOriginal(req, item.Endpoint) {
 					out.Uncertain = true
 					continue
@@ -420,10 +530,6 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 				if _, dup := ownedEndpoints[epKey]; dup {
 					out.Uncertain = true
 					continue
-				}
-				pubID := strings.TrimSpace(item.PublicRuntimeID)
-				if pubID == "" {
-					pubID = runtimeID
 				}
 				if pubID != "" && checker.rememberPubID != nil {
 					checker.rememberPubID(item.Endpoint, pubID)
@@ -435,15 +541,19 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 					return strings.EqualFold(strings.TrimSpace(row.Endpoint), strings.TrimSpace(item.Endpoint))
 				})
 				recoveredItem := *item
-				// 公开异步操作响应不携带本地 CLI 会话名；若线索为官方 CLI 且清单未显式证明其为无名卡，
-				// 优先复用清单中的真实会话名或保留线索原会话名 c.Name，使复核找回的 A100 仍可正常实测显存与管理。
+				// 公开异步操作响应不携带本地 CLI 会话名：
+				// 1）若旧清单已列出该端点，以清单实际会话名为准（清单显式无名时绝不伪造）；
+				// 2）若旧清单暂未出现该端点，仅当本地 sessions.json 快照确证存在该会话名且绑定同一真实隧道端点时才允许回填，
+				//    否则严格保持空串交由无名卡拦截直接双查释放，绝不把未落盘幽灵会话名放进显卡池。
 				if strings.TrimSpace(recoveredItem.CLISessionName) == "" && c.Kind == "cli" {
 					if row, inRows := rowByEndpoint[epKey]; inRows {
 						if strings.TrimSpace(row.Name) != "" {
 							recoveredItem.CLISessionName = strings.TrimSpace(row.Name)
 						}
-					} else if strings.TrimSpace(c.Name) != "" {
-						recoveredItem.CLISessionName = strings.TrimSpace(c.Name)
+					} else if cname := strings.TrimSpace(c.Name); cname != "" {
+						if entry, ok := checker.localSessions[cname]; ok && strings.EqualFold(strings.TrimSpace(entry.Endpoint), strings.TrimSpace(item.Endpoint)) {
+							recoveredItem.CLISessionName = cname
+						}
 					}
 				}
 				ownedEndpoints[epKey] = struct{}{}
@@ -453,10 +563,26 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			}
 			// 操作成功但 GET /v1beta/runtimes/{id} 返回结构化 404（或无 runtimeID）：
 			// 窗口内或清单仍可见时保持 Uncertain，超窗且结构化 404 时安全收敛防止永久卡死。
-			if runtimeID == "" || withinPublicOpConsistencyWindow(c, time.Now().UTC()) || slices.Contains(out.Endpoints, runtimeID) {
+			if runtimeID == "" || withinPublicOpConsistencyWindow(c, time.Now().UTC()) || endpointListed(claimEP, runtimeID) {
 				out.Uncertain = true
 			}
 		default:
+			out.Uncertain = true
+		}
+	}
+	// 合并 checkOp 找回的异步实例后再校验用量与清单计数一致性（对照 reviewWebWithPeers），
+	// 避免 ccu-info 先于 /tun/m/assignments 更新时提前报错阻断 checkOp 止损找回；
+	// 合并后仍存在多余未定位计费时，若已找回可止损实例则标记 BillingConflict + Uncertain 继续返回，无卡时按原契约报错。
+	combinedLagged := cliUsageLagged(info, len(combinedAssignments))
+	if combinedLagged {
+		out.UsageLagged = true
+		namedOnly = true
+	} else {
+		if _, err := colab.LegacyInventoryEndpoints(info, combinedAssignments); err != nil {
+			out.BillingConflict = colab.UnlocatedBilling(info, len(combinedAssignments))
+			if len(out.Owned) == 0 {
+				return err
+			}
 			out.Uncertain = true
 		}
 	}
@@ -589,7 +715,7 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 		}
 		seen[item.Endpoint] = true
 		out.Endpoints = append(out.Endpoints, item.Endpoint)
-		if len(req.Claims) > 0 && !inOriginal(req, item.Endpoint) {
+		if len(req.Claims) > 0 && !inOriginal(req, item.Endpoint) && !inRegistered(out, item.Endpoint) {
 			pending[item.Endpoint] = item
 		}
 	}

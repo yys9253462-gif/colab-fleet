@@ -13,9 +13,9 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// TestS55X202WatcherUsesModeStatusIndexAndSortsTop20InMemory 验证 X2-02：
-//  1. 在包含 0001..0044 全部迁移索引及 2,000 条已停止历史部署（0 条启动中）的 SQLite 库中，
-//     startingDeploymentsQuerySQL 必须精准命中 idx_recipe_deployments_mode_status(mode, status)，
+// TestS55X202WatcherUsesModeStatusIndexAndSortsTop20InMemory 验证 X2-02（兼容 0047 四态覆盖索引升级）：
+//  1. 在包含全部迁移索引及 2,000 条已停止历史部署（0 条启动中）的 SQLite 库中，
+//     startingDeploymentsQuerySQL 必须精准命中 0047 零回表覆盖索引 idx_recipe_deployments_starting_cover，
 //     绝不退化走 0044 的 idx_deployments_mode_created_id(mode, created_at DESC, id DESC) 回表全扫，且无临时排序树；
 //  2. 当存在超过 20 条启动态部署时，ProbeStartingDeploymentsOnce 在 Go 内存严格按
 //     最久未探测优先（同序按 created_at DESC, id DESC）排序并全量探测，取消 20 条硬截断彻底消除尾部饿死。
@@ -76,8 +76,8 @@ INSERT INTO recipe_deployments (
 		upperPlan := strings.ToUpper(plan)
 		t.Logf("2000 条已停止历史行下巡检查询计划: %s", plan)
 
-		if !strings.Contains(upperPlan, "IDX_RECIPE_DEPLOYMENTS_MODE_STATUS") {
-			t.Errorf("启动巡检 SQL 应命中 idx_recipe_deployments_mode_status，实际查询计划: %s", plan)
+		if !strings.Contains(upperPlan, "USING COVERING INDEX") || !strings.Contains(upperPlan, "IDX_RECIPE_DEPLOYMENTS_STARTING_COVER") {
+			t.Errorf("启动巡检 SQL 应命中 0047 四态零回表覆盖索引 idx_recipe_deployments_starting_cover，实际查询计划: %s", plan)
 		}
 		if strings.Contains(upperPlan, "IDX_DEPLOYMENTS_MODE_CREATED_ID") {
 			t.Errorf("启动巡检 SQL 不得退化选用 0044 复合索引回表全扫历史行，实际查询计划: %s", plan)

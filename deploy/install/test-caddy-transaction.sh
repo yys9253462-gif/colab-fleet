@@ -160,3 +160,56 @@ cmp -s "$work/reload-fail/etc-caddy/Caddyfile" "$work/reload-fail/Caddyfile.orig
 [[ ! -e $work/reload-fail/etc-caddy/colab-nexus-v2.caddy ]] ||
   { echo 'S62 失败：reload 失败后未删除新建站点文件' >&2; exit 1; }
 echo '通过 S62-Caddy-3：reload 失败时 cleanup() 原子还原共享 Caddyfile 并清理新建站点'
+
+# 4) S65（S64-A34-04 & SE3-03）：Caddy 原停服时 remove 绝不反向 enable --now；add 生成站点含 -Server/-Via/?HSTS includeSubDomains。
+(
+  lab="$work/s65-remove-stopped"
+  mkdir -p "$lab/etc-caddy" "$lab/conf" "$lab/tmp"
+  marker='星穹算力台 VPS 安装器 1'
+  site="$lab/etc-caddy/colab-nexus-v2.caddy"
+  caddyfile="$lab/etc-caddy/Caddyfile"
+  include="import $site"
+  printf '# %s\npanel.example.test {\n\treverse_proxy 127.0.0.1:8765\n}\n' "$marker" >"$site"
+  printf 'example.org {\n\trespond "ok"\n}\n%s\n' "$include" >"$caddyfile"
+  printf 'panel.example.test\n' >"$lab/conf/domain"
+  (
+    set -euo pipefail
+    tmp="$lab/tmp" conf="$lab/conf" port=8765 domain='panel.example.test'
+    rollback_proxy=0 previously_active=0 previously_enabled=0 had_site=0
+    rollback_nginx=0 ip_rollback=0 ip_nginx_challenge='' preserve_tmp=0 upgrade_phase=none
+    source <(sed -n '/^say() /p; /^die() /p; /^saved() /p; /^save() /p; /^cleanup() {$/,/^}$/p; /^caddy_transaction() {$/,/^}$/p' "$script")
+    occupied() { return 1; }
+    caddy() { [[ $1 == adapt ]] && printf '{"apps":{"http":{}}}\n' || return 0; }
+    systemctl() {
+      printf '%s\n' "$*" >>"$lab/systemctl.calls"
+      [[ $1 == is-enabled || $1 == is-active ]] && return 1
+      return 0
+    }
+    caddy_transaction remove
+  )
+  ! grep -Fq 'enable --now caddy' "$lab/systemctl.calls" ||
+    { echo "S65-Caddy 失败：停服状态下 remove 反向执行了 systemctl enable --now caddy：$(cat "$lab/systemctl.calls")" >&2; exit 1; }
+  echo '通过 S65-Caddy-1：停服状态下移除站点绝不反向启动并启用 Caddy'
+
+  lab2="$work/s65-add-headers"
+  mkdir -p "$lab2/etc-caddy" "$lab2/conf" "$lab2/tmp"
+  printf 'example.org {\n\trespond "ok"\n}\n' >"$lab2/etc-caddy/Caddyfile"
+  (
+    set -euo pipefail
+    tmp="$lab2/tmp" conf="$lab2/conf" port=8765 domain='panel.example.test'
+    caddyfile="$lab2/etc-caddy/Caddyfile" site="$lab2/etc-caddy/colab-nexus-v2.caddy"
+    include="import $site" marker='星穹算力台 VPS 安装器 1'
+    rollback_proxy=0 previously_active=0 previously_enabled=0 had_site=0
+    rollback_nginx=0 ip_rollback=0 ip_nginx_challenge='' preserve_tmp=0 upgrade_phase=none
+    source <(sed -n '/^say() /p; /^die() /p; /^saved() /p; /^save() /p; /^cleanup() {$/,/^}$/p; /^caddy_transaction() {$/,/^}$/p' "$script")
+    occupied() { return 1; }
+    caddy() { [[ $1 == adapt ]] && printf '{"apps":{"http":{}}}\n' || return 0; }
+    systemctl() { [[ $1 == is-enabled || $1 == is-active ]] && return 1 || return 0; }
+    caddy_transaction add
+  )
+  grep -Fq -- '-Server' "$lab2/etc-caddy/colab-nexus-v2.caddy" &&
+    grep -Fq -- '-Via' "$lab2/etc-caddy/colab-nexus-v2.caddy" &&
+    grep -Fq -- '?Strict-Transport-Security "max-age=31536000; includeSubDomains"' "$lab2/etc-caddy/colab-nexus-v2.caddy" ||
+    { echo "S65-Caddy 失败：生成站点缺少 -Server/-Via/?HSTS includeSubDomains：$(cat "$lab2/etc-caddy/colab-nexus-v2.caddy")" >&2; exit 1; }
+  echo '通过 S65-Caddy-2：生成站点包含隐藏代理指纹（-Server/-Via）及条件式子域 HSTS'
+)

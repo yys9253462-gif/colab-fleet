@@ -44,7 +44,7 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 		return false, err
 	}
 	if profile != nil {
-		if fromPool && req.CLISessionName == "" && req.EnforceDoubleCheck {
+		if fromPool && req.CLISessionName == "" {
 			return b.releaseAdoptedCLI(ctx, profile, req)
 		}
 		email, mailErr := b.registeredCLIEmail(ctx, req.AccountID)
@@ -90,7 +90,7 @@ func (b *colabRuntimeBridge) deleteAndConfirmPublicRuntime(
 	if !pubAbsent {
 		return false, fmt.Errorf("%w：公开接口核验显示该运行时仍在线", pool.ErrStopNotVerified)
 	}
-	absent, checkErr := b.ConfirmRuntimeAbsent(ctx, accountID, endpoint)
+	absent, checkErr := b.confirmLegacyCLIRuntimeAbsent(ctx, profile, accountID, endpoint)
 	if checkErr != nil {
 		return false, fmt.Errorf("%w：公开接口停机后双清单核验失败：%w", pool.ErrStopNotVerified, checkErr)
 	}
@@ -112,18 +112,19 @@ func (b *colabRuntimeBridge) releaseCLIVerifiedWithFallback(ctx context.Context,
 	if pubID == "" {
 		return verified, relErr
 	}
-	isNexusEP := strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-")
 	if profile == nil {
 		if relErr != nil {
 			return verified, relErr
 		}
 		return false, fmt.Errorf("%w: 缺少官方 CLI 环境句柄", pool.ErrStopNotVerified)
 	}
-	if profile.QuotaProject() == "" && !isNexusEP {
-		if relErr == nil {
-			b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+	// 只要存在公开运行时编号（无论端点是否为 nexus- 前缀，均覆盖真实隧道端点旁路映射），
+	// 配额项目为空时绝不可跳过公开删除并返回假停机，更绝不可销毁 .nexus-public-runtimes.json 旁路映射。
+	if profile.QuotaProject() == "" {
+		if relErr != nil {
+			return false, fmt.Errorf("%w：该实例关联公开运行时 %s，但账号当前缺少有效配额项目，无法经公开接口停机与核验，已保留旁路映射（前序错误：%v）", pool.ErrStopNotVerified, pubID, relErr)
 		}
-		return verified, relErr
+		return false, fmt.Errorf("%w：该实例关联公开运行时 %s，但账号当前缺少有效配额项目，无法经公开接口停机与核验，已保留旁路映射", pool.ErrStopNotVerified, pubID)
 	}
 	return b.deleteAndConfirmPublicRuntime(ctx, profile, req.AccountID, req.ColabEndpoint, pubID, req.EnforceDoubleCheck, relErr)
 }
@@ -209,6 +210,40 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 		if mailErr != nil {
 			return pool.KeepAliveResult{}, mailErr
 		}
+		pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
+		if pubID != "" && profile.QuotaProject() != "" {
+			pubAbsent, pubErr := profile.ConfirmPublicRuntimeAbsent(ctx, pubID)
+			if pubErr != nil {
+				return pool.KeepAliveResult{}, pubErr
+			}
+			if !pubAbsent {
+				// 公开接口明确确认该运行时仍在运行计费，绝不因旧清单滞后返空而误杀在线真卡。
+				result := pool.KeepAliveResult{Alive: true}
+				sessName := strings.TrimSpace(req.CLISessionName)
+				runtimeEP := strings.TrimSpace(req.ColabEndpoint)
+				if !req.CheckCLISessionOnly {
+					if sessName == "" {
+						session, findErr := profile.FindSessionVerified(ctx, req.ColabEndpoint, email)
+						if errors.Is(findErr, colab.ErrCLIIdentityMismatch) {
+							b.EvictAccountCLICache(req.AccountID)
+							return pool.KeepAliveResult{}, findErr
+						}
+						if findErr == nil && session != nil {
+							sessName = strings.TrimSpace(session.Name)
+							if ep := strings.TrimSpace(session.Endpoint); ep != "" {
+								runtimeEP = ep
+							}
+						}
+					}
+					if sessName != "" {
+						result.Telemetry = b.probeColabTelemetryQuick(ctx, colab.TunnelConnectOptions{
+							NodeID: req.NodeID, CLIProfile: profile, CLISessionName: sessName, RuntimeID: runtimeEP,
+						})
+					}
+				}
+				return result, nil
+			}
+		}
 		session, findErr := profile.FindSessionVerified(ctx, req.ColabEndpoint, email)
 		if findErr != nil {
 			if errors.Is(findErr, colab.ErrCLIIdentityMismatch) {
@@ -217,6 +252,9 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 			return pool.KeepAliveResult{}, findErr
 		}
 		if session == nil {
+			if pubID != "" && profile.QuotaProject() == "" {
+				return pool.KeepAliveResult{}, fmt.Errorf("云端实例关联公开运行时 %s，但账号当前缺少有效配额项目，无法确认已离线", pubID)
+			}
 			b.invalidateNodeTunnelAndRoute(req.NodeID)
 			return pool.KeepAliveResult{SessionGone: true, ErrorMessage: "官方 CLI 已确认该实例离线"}, nil
 		}

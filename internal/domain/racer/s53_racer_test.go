@@ -194,7 +194,7 @@ func TestS53StopProxyIdleReleasesLateCard(t *testing.T) {
 				if err := r.OnReviewClaim(ReviewClaim{Kind: "cli", Name: "nexus-proxy-idle", Accelerator: "T4"}); err != nil {
 					return nil, err
 				}
-				return nil, errors.Join(colab.ErrRuntimeCleanupUnconfirmed, colab.ErrCLIProxyIdle)
+				return nil, colab.ErrCLIProxyIdle
 			}
 			return nil, colab.ErrNoCapacity
 		}
@@ -349,7 +349,7 @@ func TestS53ProxyIdleTripsBreakerAndSkipsPeerTier(t *testing.T) {
 					return nil, err
 				}
 				defer close(idleDone)
-				return nil, errors.Join(colab.ErrRuntimeCleanupUnconfirmed, colab.ErrCLIProxyIdle)
+				return nil, colab.ErrCLIProxyIdle
 			}
 			if r.RegionCode == "JP" && peerErr.Load() == nil {
 				select {

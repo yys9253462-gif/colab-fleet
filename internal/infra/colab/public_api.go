@@ -165,6 +165,7 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 		}
 		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, errText)
 		if structured {
+			apiErr.rawMessage = errText
 			if receipt != nil {
 				receipt.HTTPComplete = true
 			}
@@ -408,7 +409,7 @@ func isPublicTooManyAssignmentsMsg(msg string) bool {
 }
 
 func (e *RuntimeOperationError) isRateLimit() bool {
-	if e == nil {
+	if e == nil || e.HasReason("NO_RUNTIMES") {
 		return false
 	}
 	if e.HasReason("RATE_LIMIT_EXCEEDED") || e.HasReason("USER_RATE_LIMIT_EXCEEDED") {
@@ -418,11 +419,18 @@ func (e *RuntimeOperationError) isRateLimit() bool {
 		return false
 	}
 	lower := strings.ToLower(strings.TrimSpace(e.Message))
-	if strings.Contains(lower, "rate limit") ||
-		strings.Contains(lower, "too many requests") ||
-		strings.Contains(lower, "requests per minute") ||
-		strings.Contains(lower, "per minute per user") {
-		return true
+	for _, needle := range []string{
+		"create_runtime_requests",
+		"rate_limit_exceeded",
+		"user_rate_limit_exceeded",
+		"rate limit",
+		"too many requests",
+		"requests per minute",
+		"per minute per user",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
 	}
 	return strings.Contains(lower, "quota exceeded for quota metric") &&
 		(strings.Contains(lower, "per minute") || strings.Contains(lower, "rate") || strings.Contains(lower, "requests"))

@@ -469,7 +469,8 @@ def serve():
                     await file.close()
             except Exception:
                 pass
-            sem.release()
+            finally:
+                sem.release()
         if fmt in ("srt", "vtt"):
             vtt = fmt == "vtt"
             return PlainTextResponse(subtitle(text, duration, chunks, vtt), media_type="text/vtt" if vtt else "application/x-subrip")

@@ -544,6 +544,13 @@ WHERE mode = ? AND created_at >= ?`, mode, since).Scan(
 	return out, err
 }
 
+const (
+	// playgroundIncludeArtifactsMaxLimit 当 include_artifacts=true 时强制收窄单次查询条数，防止数百条多模态大产物瞬间撑爆进程堆。
+	playgroundIncludeArtifactsMaxLimit = 10
+	// playgroundIncludeArtifactsMaxBytes 单次 include_artifacts=true 响应累计内联产物预算上限（32 MiB），超出部分截断并标注。
+	playgroundIncludeArtifactsMaxBytes int64 = 32 * 1024 * 1024
+)
+
 // ListPlaygroundTasks 按当前运行模式查询试验场多模态测试历史记录（默认裁剪 >4096B 的 data: URI 提速列表 20 倍）。
 func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limit int, includeArtifacts ...bool) ([]PlaygroundTask, error) {
 	keepFull := len(includeArtifacts) > 0 && includeArtifacts[0]
@@ -552,6 +559,9 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 	}
 	if limit > 200 {
 		limit = 200
+	}
+	if keepFull && limit > playgroundIncludeArtifactsMaxLimit {
+		limit = playgroundIncludeArtifactsMaxLimit
 	}
 	reader := s.store.Reader()
 	mode, err := core.ReadRuntimeMode(ctx, reader, s.defaultMode)
@@ -593,6 +603,7 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 	defer rows.Close()
 
 	items := make([]PlaygroundTask, 0)
+	var usedArtifactBytes int64
 	for rows.Next() {
 		var t PlaygroundTask
 		var paramsJSON, metaJSON string
@@ -621,6 +632,19 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 				t.ArtifactMeta["artifact_truncated"] = true
 			}
 			trimPlaygroundTaskArtifacts(&t)
+		} else {
+			rowBytes := int64(len(t.OutputText))
+			if usedArtifactBytes+rowBytes > playgroundIncludeArtifactsMaxBytes {
+				trimPlaygroundTaskArtifacts(&t)
+				if int64(len(t.OutputText)) > PlaygroundArtifactTrimBytes && usedArtifactBytes+int64(len(t.OutputText)) > playgroundIncludeArtifactsMaxBytes {
+					origBytes := len(t.OutputText)
+					t.OutputText = fmt.Sprintf("[已省略 %d 字节产物输出，超出单次 32 MiB 累计返回预算]", origBytes)
+					t.ArtifactMeta["output_original_bytes"] = origBytes
+					t.ArtifactMeta["artifact_truncated"] = true
+				}
+			} else {
+				usedArtifactBytes += rowBytes
+			}
 		}
 		items = append(items, t)
 	}

@@ -523,6 +523,10 @@ func newQuotaResult(projectID, source, status, message string) *QuotaProjectBoot
 //     否则依次尝试启用；若账号无活跃项目则自动创建 colab-nexus-<8位随机> 免费隔离项目并启用接口；
 //     若账号尚未同意谷歌云服务条款（Terms of Service），精准返回 Status=QuotaStatusTOSRequired 与中文引导提示。
 func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, preferredProjectID string) (*QuotaProjectBootstrapResult, error) {
+	return bootstrapQuotaProjectWithAutoReuse(ctx, hc, accessToken, preferredProjectID, "")
+}
+
+func bootstrapQuotaProjectWithAutoReuse(ctx context.Context, hc *http.Client, accessToken, preferredProjectID, reusedAutoPID string) (*QuotaProjectBootstrapResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -590,6 +594,11 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 		return newQuotaResult(pid, "manual", QuotaStatusUnavailable, "指定配额项目验证异步抢卡接口未通过"), nil
 	}
 
+	// 若本次 401 重试前已成功自动创建隔离项目，直接复用该项目执行启用与验证，绝不二次创建孤儿项目。
+	if cleanReuse := strings.TrimSpace(reusedAutoPID); cleanReuse != "" {
+		return enableAndVerifyAutoProject(ctx, hc, tok, cleanReuse)
+	}
+
 	// 自动零配置模式：先查询活跃项目列表（优先 colab-nexus-*，最多检查前 10 个）。
 	projects, err := listActiveGCPProjects(ctx, hc, tok)
 	if err != nil {
@@ -629,10 +638,15 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 		}
 
 		// 第二轮启用：依次对候选活跃项目尝试启用接口并验证生效。
+		// 单个候选触发内部 45 秒轮询局部超时（ctx.Err()==nil）时跳过该候选继续尝试后续健康项目。
 		for _, pid := range projects {
 			if eErr := enableColabServiceForProject(ctx, hc, tok, pid); eErr != nil {
-				if isNativeHTTP401(eErr) || errors.Is(eErr, context.Canceled) || errors.Is(eErr, context.DeadlineExceeded) {
+				if isNativeHTTP401(eErr) || errors.Is(eErr, context.Canceled) || ctx.Err() != nil {
 					return nil, eErr
+				}
+				if errors.Is(eErr, context.DeadlineExceeded) {
+					existingLastErr = eErr
+					continue
 				}
 				var gErr *gcpHTTPError
 				if errors.As(eErr, &gErr) {
@@ -649,8 +663,12 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 				return newQuotaResult(pid, "auto", QuotaStatusReady, "已自动为现有谷歌云项目启用并验证异步抢卡接口"), nil
 			}
 			if vErr != nil {
-				if isNativeHTTP401(vErr) || errors.Is(vErr, context.Canceled) || errors.Is(vErr, context.DeadlineExceeded) {
+				if isNativeHTTP401(vErr) || errors.Is(vErr, context.Canceled) || ctx.Err() != nil {
 					return nil, vErr
+				}
+				if errors.Is(vErr, context.DeadlineExceeded) {
+					existingLastErr = vErr
+					continue
 				}
 				var gErr *gcpHTTPError
 				if !errors.As(vErr, &gErr) {
@@ -659,7 +677,7 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 				existingLastErr = gErr
 			}
 		}
-		// 所有现有项目均因只读或权限不足未能启用时，自动继续向下回退尝试自建免费空隔离项目。
+		// 所有现有项目均因只读、权限不足或单项目超时未能启用时，自动继续向下回退尝试自建免费空隔离项目。
 	}
 
 	// 无可用现有项目（0 个活跃项目或现有项目均无权启用）：自动创建免费空隔离项目 colab-nexus-<8位随机> 并启用接口。
@@ -681,6 +699,16 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 		return nil, err
 	}
 
+	return enableAndVerifyAutoProject(ctx, hc, tok, pid)
+}
+
+func enableAndVerifyAutoProject(ctx context.Context, hc *http.Client, tok, pid string) (*QuotaProjectBootstrapResult, error) {
+	// 一旦自动隔离项目创建完成，后续任何阶段报错（含超时/取消/401/网络错）都必须随 err 回传携带 pid 的非空结果，
+	// 供上层及时落盘 PendingAutoQuotaProject，彻底杜绝每次重试重复建孤儿项目。
+	pendingRes := func(prefix string, err error) *QuotaProjectBootstrapResult {
+		return newQuotaResult(pid, "auto", QuotaStatusUnavailable, formatQuotaUnavailableMessage(prefix, err))
+	}
+
 	// 刚创建的项目偶有 1~2 秒权限/元数据传播延迟，启用服务遇 403/404 时短暂重试一次。
 	var enableErr error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -693,7 +721,7 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, ctx.Err()
+				return pendingRes("隔离配额项目已创建，等待启用接口时被取消或超时", ctx.Err()), ctx.Err()
 			case <-timer.C:
 			}
 		}
@@ -702,19 +730,19 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 			break
 		}
 		if isNativeHTTP401(enableErr) || errors.Is(enableErr, context.Canceled) || errors.Is(enableErr, context.DeadlineExceeded) {
-			return nil, enableErr
+			return pendingRes("隔离配额项目已创建，启用谷歌协作笔记本公开接口时中断", enableErr), enableErr
 		}
 		var gErr *gcpHTTPError
 		if errors.As(enableErr, &gErr) {
 			if gErr.isTOS() {
-				return newQuotaResult("", "auto", QuotaStatusTOSRequired, "该谷歌账号尚未同意谷歌云服务条款，请先打开谷歌云控制台同意条款后再点击一键启用"), nil
+				return newQuotaResult(pid, "auto", QuotaStatusTOSRequired, "该谷歌账号尚未同意谷歌云服务条款，请先打开谷歌云控制台同意条款后再点击一键启用"), nil
 			}
 			if (gErr.statusCode() == http.StatusNotFound || gErr.statusCode() == http.StatusForbidden) && attempt == 0 {
 				continue
 			}
 			return newQuotaResult(pid, "auto", QuotaStatusUnavailable, formatQuotaUnavailableMessage("隔离配额项目已创建，但启用谷歌协作笔记本公开接口失败", gErr)), nil
 		}
-		return nil, enableErr
+		return pendingRes("隔离配额项目已创建，启用谷歌协作笔记本公开接口失败", enableErr), enableErr
 	}
 
 	ok, err := verifyQuotaProjectRuntimeSpecs(ctx, hc, tok, pid, gcpQuotaVerifyMaxAttempts)
@@ -723,11 +751,11 @@ func BootstrapQuotaProject(ctx context.Context, hc *http.Client, accessToken, pr
 	}
 	if err != nil {
 		if isNativeHTTP401(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return pendingRes("隔离配额项目已启用接口，可用性验证时中断", err), err
 		}
 		var gErr *gcpHTTPError
 		if !errors.As(err, &gErr) {
-			return nil, err
+			return pendingRes("隔离配额项目已启用接口，可用性验证失败", err), err
 		}
 		return newQuotaResult(pid, "auto", QuotaStatusUnavailable, formatQuotaUnavailableMessage("隔离配额项目已启用接口，但可用性验证未通过", gErr)), nil
 	}
@@ -761,14 +789,18 @@ func (p *CLIProfile) BootstrapQuotaProject(ctx context.Context, dialFn DialConte
 	}
 	res, err := BootstrapQuotaProject(ctx, hc, token, preferredProjectID)
 	if err != nil && isNativeHTTP401(err) {
+		reusedAutoPID := ""
+		if strings.TrimSpace(preferredProjectID) == "" && res != nil && strings.TrimSpace(res.ProjectID) != "" {
+			reusedAutoPID = strings.TrimSpace(res.ProjectID)
+		}
 		refreshed, rErr := p.nativeAccessToken(ctx, dialFn, true)
 		if rErr != nil {
-			return nil, rErr
+			return res, rErr
 		}
-		res, err = BootstrapQuotaProject(ctx, hc, refreshed, preferredProjectID)
+		res, err = bootstrapQuotaProjectWithAutoReuse(ctx, hc, refreshed, preferredProjectID, reusedAutoPID)
 	}
 	if err != nil {
-		return nil, classifyNativeTransportErr(ctx, dialFn, err)
+		return res, classifyNativeTransportErr(ctx, dialFn, err)
 	}
 	if res != nil && res.Status == QuotaStatusReady && res.ProjectID != "" {
 		p.SetQuotaProject(res.ProjectID)

@@ -309,6 +309,7 @@ test("显卡池完整处理 error 异常态的徽章、高亮与筛选",()=>{
         "@/shared/utils/format": formatUtil,
         "./nodeRelease": nodeReleaseMod,
         "./remoteNode": remoteNodeMod,
+        "../recipes/nodeSource": { isExclusivelyLocked: (n) => Boolean(n?.lock_holder?.trim()) },
         "./useNodeAccountPoints": { useNodeAccountPoints: () => ({ nowMs: vue.ref(Date.now()), nodePoints: () => undefined }) }
       },
       { withDefaults: (d) => d, defineProps: () => propsData, defineEmits: () => () => {} }

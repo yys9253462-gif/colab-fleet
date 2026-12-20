@@ -159,6 +159,41 @@ watch(estimateRequest, () => { forceOverrideReconfig.value = false; });
 
 const currentBudget = computed(() => nodeBudget(estimate.value, props.hostNode?.gpu_type, reconfigQuant.value));
 const hardwareBlocked = computed(() => currentBudget.value.block);
+const reconfigDiskCheck = computed(() => {
+  const need = Number(estimate.value?.estimated_disk_gb ?? 0);
+  if (!Number.isFinite(need) || need <= 0) return null;
+  const node = props.hostNode;
+  if (isSshNode(node)) {
+    const total = Number(node?.disk_total_gb ?? 0);
+    const used = Math.max(0, Number(node?.disk_used_gb ?? 0));
+    if (Number.isFinite(total) && total > 0) {
+      const free = Math.max(0, Math.round((total - used) * 10) / 10);
+      const safeFree = Math.max(0, Math.round((free - 10) * 10) / 10);
+      if (need > safeFree) {
+        return {
+          exceeds: true,
+          need: Math.round(need * 10) / 10,
+          message: `预计占用磁盘 ${(Math.round(need * 10) / 10).toFixed(1)} GB，已超出自有主机剩余空间安全线（约 ${free.toFixed(1)} GB），请清理磁盘或勾选强制覆盖后重试。`
+        };
+      }
+    }
+    return { exceeds: false, need: Math.round(need * 10) / 10, message: "" };
+  }
+  const cloudCap = Number(node?.disk_total_gb ?? 0) > 0 ? Math.min(195, Number(node?.disk_total_gb)) : 195;
+  if (need > cloudCap) {
+    return {
+      exceeds: true,
+      need: Math.round(need * 10) / 10,
+      message: `预计占用磁盘 ${(Math.round(need * 10) / 10).toFixed(1)} GB，超出云端节点单盘安全上限（${cloudCap.toFixed(0)} GB），请改选更低量化或勾选强制覆盖。`
+    };
+  }
+  return { exceeds: false, need: Math.round(need * 10) / 10, message: "" };
+});
+const errorAllowsForceOverride = computed(() =>
+  activeTab.value === "reconfigure" &&
+  !hardwareBlocked.value &&
+  /(磁盘|显存|安全线|安全上限|force_override)/i.test(errorText.value)
+);
 const reconfigVramCheck = computed(() => {
   const response = estimate.value;
   const capacity = response?.node_capacities?.find(c => c.node_id === props.deployment?.node_id);
@@ -171,8 +206,11 @@ const reconfigVramCheck = computed(() => {
   const text = hardwareBlocked.value || `${describeEstimate(response)} ${currentBudget.value.required} GB，同卡其他占用 ${capacity.occupied_vram_gb.toFixed(2)} GB。${note}（安全线 ${limit.toFixed(2)} GB）`;
   return { level, text, total, required, percent: Math.round(required / total * 100) };
 });
+const reconfigNeedsOverride = computed(() =>
+  !hardwareBlocked.value && (reconfigVramCheck.value?.level === "blocked" || Boolean(reconfigDiskCheck.value?.exceeds))
+);
 const reconfigBlocked = computed(() => activeTab.value === "reconfigure" &&
-  (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || (reconfigVramCheck.value.level === "blocked" && !forceOverrideReconfig.value)));
+  (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || (reconfigNeedsOverride.value && !forceOverrideReconfig.value)));
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
   applyingChatPreset = true;
@@ -630,12 +668,20 @@ const engineBadgeLabel = computed(() => {
               <span>92% 安全红线</span>
             </div>
           </div>
+          <div
+            v-if="reconfigDiskCheck?.exceeds"
+            role="alert"
+            class="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+          >
+            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{{ reconfigDiskCheck.message }}</span>
+          </div>
           <label
-            v-if="!hardwareBlocked && reconfigVramCheck.level === 'blocked'"
+            v-if="reconfigNeedsOverride"
             class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium"
           >
             <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 shrink-0 accent-rose-600" />
-            <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续重载</span>
+            <span>我已知晓可能触发显存溢出或磁盘空间不足，强制覆盖安全红线继续重载</span>
           </label>
         </div>
 
@@ -691,8 +737,15 @@ const engineBadgeLabel = computed(() => {
         </div>
       </div>
 
-      <div v-if="errorText" role="alert" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
-        {{ maskDeploymentText(errorText, ui.privacyMask, hostNode, deployment) }}
+      <div v-if="errorText" role="alert" class="space-y-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
+        <div>{{ maskDeploymentText(errorText, ui.privacyMask, hostNode, deployment) }}</div>
+        <label
+          v-if="errorAllowsForceOverride && !reconfigNeedsOverride"
+          class="flex cursor-pointer items-center gap-2 text-[11px] font-medium"
+        >
+          <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 shrink-0 accent-rose-600" />
+          <span>我已核对目标节点剩余显存与磁盘空间，强制覆盖安全红线重试</span>
+        </label>
       </div>
     </div>
 

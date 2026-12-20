@@ -55,7 +55,7 @@ func truncateRunes(s string, max int) string {
 // accountEgressProxy 返回账号访问谷歌的有效出口：账号专属代理优先，其次系统默认代理；任一代理解密或校验失败时报错而不是静默直连。
 func (s *Service) accountEgressProxy(ctx context.Context, accountID string) (string, error) {
 	var proxyEnc string
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, accountID).Scan(&proxyEnc); err != nil {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, accountID).Scan(&proxyEnc); err != nil {
 		return "", fmt.Errorf("读取账号 %s 出口代理失败: %w", accountID, err)
 	}
 	if strings.TrimSpace(proxyEnc) != "" {
@@ -79,7 +79,7 @@ func (s *Service) resolveSystemDefaultProxy(ctx context.Context) (string, error)
 		return "", nil
 	}
 	var raw string
-	err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&raw)
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -127,8 +127,13 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 }
 
 func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manual bool) (result *SyncAccountResult, resultErr error) {
+	if s.perAccountTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.perAccountTimeout)
+		defer cancel()
+	}
 	var alias, status, email string
-	err := s.store.SQL.QueryRowContext(
+	err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT alias, status,email FROM accounts WHERE id = ?`,
 		accountID,
@@ -182,7 +187,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	defer unlockSync()
 
 	// 拿锁后复核账号最新状态、别名与邮箱，防止等待前次同步期间账号被冻结或修改后仍继续同步。
-	err = s.store.SQL.QueryRowContext(
+	err = s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT alias, status, email FROM accounts WHERE id = ?`,
 		accountID,
@@ -206,7 +211,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		var curStatus string
-		if checkErr := s.store.SQL.QueryRowContext(ctx, `SELECT status FROM accounts WHERE id = ?`, accountID).Scan(&curStatus); errors.Is(checkErr, sql.ErrNoRows) {
+		if checkErr := s.store.Reader().QueryRowContext(ctx, `SELECT status FROM accounts WHERE id = ?`, accountID).Scan(&curStatus); errors.Is(checkErr, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		} else if checkErr == nil && curStatus != "active" {
 			return nil, fmt.Errorf("%w（当前状态：%s）", ErrAccountFrozen, curStatus)
@@ -335,8 +340,20 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	loggedConsumed := 0.0
 	superseded := false
 	unavailable := ccuInfo.BalanceUnavailable
+	// 统计计费/入池有效实例数（剔除旧网页与原生命令行中不入池的纯 CPU 无卡会话），
+	// 避免仅有免费无卡纯处理器会话的零燃速空闲号持续触发每 15 分钟后台对账循环。
+	billableCount := 0
+	for _, rt := range assignments {
+		if strings.TrimSpace(rt.Endpoint) == "" {
+			continue
+		}
+		if !publicV1Beta && colab.IsCPUAccelerator(rt.Accelerator) {
+			continue
+		}
+		billableCount++
+	}
 	var stopped []string
-	observation := pool.InventoryObservation{Count: len(assignments), Rate: ccuInfo.ConsumptionRateHourly, ObservedAt: nowISO}
+	observation := pool.InventoryObservation{Count: billableCount, Rate: ccuInfo.ConsumptionRateHourly, ObservedAt: nowISO}
 	err = db.RunWithRetry(ctx, 5, func() error {
 		stopped = nil
 		loggedConsumed = 0
@@ -422,7 +439,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 				legacyID = ep
 			}
 			scanErr := tx.QueryRowContext(ctx, `SELECT id,status,updated_at,verified_stopped FROM pool_nodes WHERE account_id=? AND mode='live' AND source_type='colab'
-				AND (colab_endpoint=? OR (id=? AND COALESCE(colab_endpoint,'')=''))
+				AND (TRIM(COALESCE(colab_endpoint,''))=? OR (id=? AND COALESCE(colab_endpoint,'')=''))
 				ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END,verified_stopped,updated_at DESC,id LIMIT 1`, accountID, ep, legacyID).Scan(&existingID, &nodeStatus, &updatedAt, &verified)
 			if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
 				return scanErr
@@ -592,7 +609,8 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			auditDetail += fmt.Sprintf("，自动记录账单实扣 %.2f 单元", loggedConsumed)
 		}
 		auditMeta := map[string]any{
-			"assignments_count":       len(assignments),
+			"assignments_count":       billableCount,
+			"raw_assignments_count":   len(assignments),
 			"balance_unavailable":     false,
 			"current_balance":         ccuInfo.CurrentBalance,
 			"observed_at":             formatSampleUTC(receivedAt),
@@ -640,13 +658,13 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		return nil, err
 	}
 
-	count := len(assignments)
+	count := billableCount
 	detail := fmt.Sprintf("同步账号「%s」官方余额 %.2f 单元，活跃云端实例 %d 个", accOut.Alias, accOut.CUBalance, len(syncedNodes))
 	if superseded {
 		detail = "已返回该账号更新的同步结果"
 		count, loggedConsumed = len(syncedNodes), 0
 	} else if unavailable {
-		detail = fmt.Sprintf("已同步 %d 个云端实例；Colab 公开接口未提供 CU 余额或实时费率。", len(assignments))
+		detail = fmt.Sprintf("已同步 %d 个云端实例；Colab 公开接口未提供 CU 余额或实时费率。", billableCount)
 	}
 	if loggedConsumed > 0 {
 		detail += fmt.Sprintf("，自动记录账单实扣 %.2f 单元", loggedConsumed)
@@ -832,9 +850,24 @@ func markVanishedNodesStoppedWithSupersedeTx(ctx context.Context, tx *sql.Tx, ac
 				}
 				continue
 			}
-			// 与保活发现会话消失相同：级联停止部署，并在同一事务停用不再被活跃部署使用的专属密钥。
+			// 与保活发现会话消失相同：级联停止部署，并在同一事务停用不再被活跃部署使用的专属密钥及补写单卡消失审计。
 			if _, execErr := pool.CascadeStopNodeDeploymentsInTx(ctx, tx, ln.id, "账号同步确认云端实例已不存在", nowISO); execErr != nil {
 				return false, execErr
+			}
+			auditAt := time.Now().UTC()
+			if parsed, ok := parseISOUTC(nowISO); ok {
+				auditAt = parsed
+			}
+			if auditErr := writeAuditLogInTx(ctx, tx, "system", "pool.node_vanished", ln.id, "ok",
+				fmt.Sprintf("账号同步确认云端实例 %s 已不存在，已标记停机", ln.ep),
+				map[string]any{
+					"account_id":       accountID,
+					"endpoint":         ln.ep,
+					"stopped_at":       nowISO,
+					"verified_stopped": true,
+					"source":           "account.sync_live",
+				}, auditAt); auditErr != nil {
+				return false, auditErr
 			}
 			*stopped = append(*stopped, ln.id)
 		}
@@ -912,7 +945,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 }
 
 func (s *Service) listAccountColabNodes(ctx context.Context, accountID, mode string) ([]SyncedNodeItem, error) {
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, name, account_id, gpu_type, vram_total_gb, cu_per_hour, status, COALESCE(colab_endpoint, ''), COALESCE(proxy_url, '')
 		 FROM pool_nodes

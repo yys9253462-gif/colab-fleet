@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/gateway"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -29,6 +30,10 @@ const (
 
 	// authLoginAnonymousLockedCap 为 2048 槽防爆破表预留 32 个直连回环与已认证管理员急救槽位，防止公网泛洪锁死管理员入口。
 	authLoginAnonymousLockedCap = 2016
+	// authSaturatedTokenBurst / authSaturatedTokenInterval 控制主防爆破表达 2016 槽高水位后，
+	// 公网远程合法管理员应急验密通道的全局极低速令牌桶速率，防一刀切饿死远程管理员同时阻断 PBKDF2 算力耗尽。
+	authSaturatedTokenBurst    = 3
+	authSaturatedTokenInterval = 1500 * time.Millisecond
 
 	// v1InvalidKey* 控制公网 /v1/* 无效密钥来源 IP 限流参数，将恶意爆破挡在鉴权查库之前且不限制正常长流并发。
 	v1InvalidKeyWindow     = time.Minute
@@ -106,10 +111,41 @@ func isPublicDocsPagePath(p string) bool {
 }
 
 func isNoStorePath(p string) bool {
-	return strings.HasPrefix(p, "/api/") ||
+	return p == "/api" ||
+		strings.HasPrefix(p, "/api/") ||
+		p == "/v1" ||
 		strings.HasPrefix(p, "/v1/") ||
 		p == "/mcp" ||
 		strings.HasPrefix(p, "/mcp/")
+}
+
+func isProbeHeadCompatiblePath(p string) bool {
+	return p == "/api/health" || p == "/api/ready"
+}
+
+// headDiscardResponseWriter 供 HEAD /api/health 与 HEAD /api/ready 复用 GET 探针响应头与状态码（200/503），并严格丢弃响应正文。
+type headDiscardResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *headDiscardResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *headDiscardResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return len(p), nil
+}
+
+func (w *headDiscardResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (a *Application) requestIDAndSecurityHeadersMiddleware(next http.Handler) http.Handler {
@@ -131,10 +167,18 @@ func (a *Application) requestIDAndSecurityHeadersMiddleware(next http.Handler) h
 		} else {
 			w.Header().Set("Content-Security-Policy", defaultContentSecurityPolicy)
 		}
-		// 动态 /api/*、推理数据面 /v1/* 与智能体协议 /mcp 默认禁止中间层或浏览器缓存；
+		// 动态 /api*、推理数据面 /v1* 与智能体协议 /mcp* 默认禁止中间层或浏览器缓存；
 		// 具名条件缓存接口（如 /api/recipes 与 SSE）可在下层按需覆盖。
 		if isNoStorePath(r.URL.Path) {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		// 兼容外部监控探针发送 HEAD /api/health 与 HEAD /api/ready：复用 GET 实时状态与响应头，严格返回 0 字节正文。
+		if r.Method == http.MethodHead && isProbeHeadCompatiblePath(r.URL.Path) {
+			cloned := r.Clone(r.Context())
+			cloned.Method = http.MethodGet
+			hw := &headDiscardResponseWriter{ResponseWriter: w}
+			next.ServeHTTP(hw, cloned)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -243,6 +287,7 @@ type statusCaptureResponseWriter struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	onHijack    func()
 }
 
 func (w *statusCaptureResponseWriter) WriteHeader(code int) {
@@ -284,11 +329,18 @@ func (w *statusCaptureResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, err
 	if !ok {
 		return nil, nil, errors.New("底层响应写入器不支持连接劫持")
 	}
+	conn, rw, err := h.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
 	w.wroteHeader = true
 	if w.status == 0 {
 		w.status = http.StatusSwitchingProtocols
 	}
-	return h.Hijack()
+	if w.onHijack != nil {
+		w.onHijack()
+	}
+	return conn, rw, nil
 }
 
 // isDirectLoopbackWithoutProxyHeaders 严格判定请求是否真正来自本机回环直连：
@@ -314,8 +366,57 @@ func isDirectLoopbackWithoutProxyHeaders(r *http.Request) bool {
 	return true
 }
 
-// authLockoutGuardMiddleware 为管理员防爆破 2048 槽预留最后 32 个直连回环与已认证管理员改密急救槽，
-// 防止公网分布式爆破占满 2048 槽后将管理员本机急救登录或已认证改密一并锁死。
+// authSaturatedTokenBucket 在主防爆破表达到 2016 槽高水位保护态时，
+// 为公网远程合法管理员提供全局极低速令牌桶校验通道，既避免一刀切永久饿死，又防止 PBKDF2 算力被打爆。
+type authSaturatedTokenBucket struct {
+	mu         sync.Mutex
+	tokens     float64
+	maxTokens  float64
+	interval   time.Duration
+	lastRefill time.Time
+}
+
+func newAuthSaturatedTokenBucket() *authSaturatedTokenBucket {
+	return &authSaturatedTokenBucket{
+		tokens:    authSaturatedTokenBurst,
+		maxTokens: authSaturatedTokenBurst,
+		interval:  authSaturatedTokenInterval,
+	}
+}
+
+func (b *authSaturatedTokenBucket) allow(now time.Time) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxTokens <= 0 {
+		b.maxTokens = authSaturatedTokenBurst
+	}
+	if b.interval <= 0 {
+		b.interval = authSaturatedTokenInterval
+	}
+	if b.lastRefill.IsZero() {
+		b.lastRefill = now
+		b.tokens = b.maxTokens
+	} else if elapsed := now.Sub(b.lastRefill); elapsed > 0 {
+		b.tokens += float64(elapsed) / float64(b.interval)
+		if b.tokens > b.maxTokens {
+			b.tokens = b.maxTokens
+		}
+		b.lastRefill = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+// authLockoutGuardMiddleware 为管理员防爆破 2048 槽预留最后 32 个直连回环与已认证管理员改密急救槽：
+//  1. 共享防爆破表查库故障时严格失效关闭返回 503，绝不静默按 0 放行；
+//  2. 主表已达 2016 槽高水位时，直连本机回环豁免放行，公网来源经全局极低速应急令牌桶标记进入高水位慢速验密
+//     （正确口令仍签发会话免于永久饿死远程管理员，错误口令返回 429 且绝不占用最后 32 个急救槽）。
 func (a *Application) authLockoutGuardMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a == nil || a.Auth == nil || r.Method != http.MethodPost || r.URL.Path != "/api/auth/login" {
@@ -326,17 +427,22 @@ func (a *Application) authLockoutGuardMiddleware(next http.Handler) http.Handler
 			next.ServeHTTP(w, r)
 			return
 		}
-		locked := 0
-		for _, item := range a.Auth.LockoutsSnapshot() {
-			if item.IsLocked {
-				locked++
-			}
-		}
-		if locked >= authLoginAnonymousLockedCap {
+		lockedCount, err := a.Auth.MainTableLockedCountContext(r.Context())
+		if err != nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"title":"请求过于频繁","status":429,"detail":"登录防爆破保护已启动，请稍后重试"}`))
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"title":"认证保护暂不可用","status":503,"detail":"防爆破存储暂时不可用，请稍后重试"}`))
+			return
+		}
+		if lockedCount >= authLoginAnonymousLockedCap {
+			if a.authSaturatedLimiter != nil && !a.authSaturatedLimiter.allow(time.Now()) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"title":"请求过于频繁","status":429,"detail":"登录防爆破保护已启动，请稍后重试"}`))
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(auth.WithMainTableSaturated(r.Context(), true)))
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -346,6 +452,7 @@ func (a *Application) authLockoutGuardMiddleware(next http.Handler) http.Handler
 type v1InvalidKeyBucket struct {
 	windowStart  time.Time
 	failures     int
+	inFlight     int
 	blockedUntil time.Time
 }
 
@@ -358,8 +465,12 @@ func newV1InvalidKeyLimiter() *v1InvalidKeyLimiter {
 	return &v1InvalidKeyLimiter{buckets: make(map[string]*v1InvalidKeyBucket)}
 }
 
+func normalizeV1LimitKey(source string) string {
+	return auth.NormalizeLimitKey(strings.TrimSpace(source))
+}
+
 func (l *v1InvalidKeyLimiter) checkBlocked(source string, now time.Time) int {
-	key := strings.TrimSpace(source)
+	key := normalizeV1LimitKey(source)
 	if l == nil || key == "" {
 		return 0
 	}
@@ -376,14 +487,109 @@ func (l *v1InvalidKeyLimiter) checkBlocked(source string, now time.Time) int {
 		}
 		return sec
 	}
-	if now.Sub(b.windowStart) >= v1InvalidKeyWindow {
+	if now.Sub(b.windowStart) >= v1InvalidKeyWindow && b.inFlight == 0 {
 		delete(l.buckets, key)
 	}
 	return 0
 }
 
+// acquireAttempt 在进入数据面鉴权查库前按 IPv6 /64 归并后的来源键校验封禁状态并申请并发鉴权槽位：
+//  1. 已封禁或（累计失败 + 在途待决鉴权）达阈值时直接返回 retryAfter > 0 拦截 429，防止并发爆破集体穿透查库；
+//  2. 放行时返回必须幂等调用的 settle(invalidLocalKey) 回调：仅当本地网关密钥鉴权失败（401）时递增失败计次，
+//     鉴权通过或上游透传 401 时仅释放槽位且绝不清零既有失败计数（彻底堵死 2xx 清零绕过与上游 401 误封）。
+func (l *v1InvalidKeyLimiter) acquireAttempt(source string, now time.Time) (int, func(invalidLocalKey bool)) {
+	noop := func(bool) {}
+	key := normalizeV1LimitKey(source)
+	if l == nil || key == "" {
+		return 0, noop
+	}
+	l.mu.Lock()
+	if l.buckets == nil {
+		l.buckets = make(map[string]*v1InvalidKeyBucket)
+	}
+	b, ok := l.buckets[key]
+	if ok {
+		if b.blockedUntil.After(now) {
+			sec := int(b.blockedUntil.Sub(now).Seconds()) + 1
+			if sec < 1 {
+				sec = 1
+			}
+			l.mu.Unlock()
+			return sec, noop
+		}
+		if now.Sub(b.windowStart) >= v1InvalidKeyWindow {
+			b.windowStart = now
+			b.failures = 0
+			b.blockedUntil = time.Time{}
+		}
+		if b.failures+b.inFlight >= v1InvalidKeyThreshold {
+			sec := 1
+			if rem := v1InvalidKeyWindow - now.Sub(b.windowStart); b.failures >= v1InvalidKeyThreshold && rem > 0 {
+				sec = int(rem.Seconds()) + 1
+			}
+			l.mu.Unlock()
+			return sec, noop
+		}
+	} else {
+		if len(l.buckets) >= v1InvalidKeyMaxTracked {
+			l.evictLocked(now)
+			if len(l.buckets) >= v1InvalidKeyMaxTracked {
+				// 4096 槽全部被仍在封禁期内的活跃锁定桶或进行中槽位占满：绝不淘汰已锁定桶洗白攻击源，直接返回保护性短退避。
+				sec := l.earliestBlockedBackoffLocked(now)
+				l.mu.Unlock()
+				return sec, noop
+			}
+		}
+		b = &v1InvalidKeyBucket{windowStart: now}
+		l.buckets[key] = b
+	}
+	b.inFlight++
+	l.mu.Unlock()
+
+	var once sync.Once
+	return 0, func(invalidLocalKey bool) {
+		once.Do(func() {
+			doneNow := time.Now()
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			cur, exists := l.buckets[key]
+			if !exists {
+				if !invalidLocalKey {
+					return
+				}
+				if len(l.buckets) >= v1InvalidKeyMaxTracked {
+					l.evictLocked(doneNow)
+					if len(l.buckets) >= v1InvalidKeyMaxTracked {
+						return
+					}
+				}
+				cur = &v1InvalidKeyBucket{windowStart: doneNow}
+				l.buckets[key] = cur
+			} else {
+				if cur.inFlight > 0 {
+					cur.inFlight--
+				}
+				if doneNow.Sub(cur.windowStart) >= v1InvalidKeyWindow && !cur.blockedUntil.After(doneNow) {
+					cur.windowStart = doneNow
+					cur.failures = 0
+					cur.blockedUntil = time.Time{}
+				}
+			}
+			if invalidLocalKey {
+				cur.failures++
+				if cur.failures >= v1InvalidKeyThreshold {
+					cur.blockedUntil = doneNow.Add(v1InvalidKeyBlockFor)
+				}
+			}
+			if cur.failures == 0 && cur.inFlight == 0 && !cur.blockedUntil.After(doneNow) {
+				delete(l.buckets, key)
+			}
+		})
+	}
+}
+
 func (l *v1InvalidKeyLimiter) recordFailure(source string, now time.Time) {
-	key := strings.TrimSpace(source)
+	key := normalizeV1LimitKey(source)
 	if l == nil || key == "" {
 		return
 	}
@@ -396,6 +602,9 @@ func (l *v1InvalidKeyLimiter) recordFailure(source string, now time.Time) {
 	if !ok {
 		if len(l.buckets) >= v1InvalidKeyMaxTracked {
 			l.evictLocked(now)
+			if len(l.buckets) >= v1InvalidKeyMaxTracked {
+				return
+			}
 		}
 		b = &v1InvalidKeyBucket{windowStart: now}
 		l.buckets[key] = b
@@ -410,19 +619,30 @@ func (l *v1InvalidKeyLimiter) recordFailure(source string, now time.Time) {
 	}
 }
 
-func (l *v1InvalidKeyLimiter) recordSuccess(source string) {
-	key := strings.TrimSpace(source)
-	if l == nil || key == "" {
-		return
+func (l *v1InvalidKeyLimiter) earliestBlockedBackoffLocked(now time.Time) int {
+	var earliest time.Time
+	for _, b := range l.buckets {
+		if b.blockedUntil.After(now) && (earliest.IsZero() || b.blockedUntil.Before(earliest)) {
+			earliest = b.blockedUntil
+		}
 	}
-	l.mu.Lock()
-	delete(l.buckets, key)
-	l.mu.Unlock()
+	if earliest.IsZero() {
+		return 1
+	}
+	sec := int((earliest.Sub(now) + time.Second - 1) / time.Second)
+	if sec < 1 {
+		sec = 1
+	}
+	if sec > 60 {
+		sec = 60
+	}
+	return sec
 }
 
+// evictLocked 仅允许清理已过窗口期或尚未触发封禁的空闲桶，严格禁止驱逐仍在封禁期内的已锁定来源，杜绝满表洗白绕过。
 func (l *v1InvalidKeyLimiter) evictLocked(now time.Time) {
 	for k, b := range l.buckets {
-		if !b.blockedUntil.After(now) && now.Sub(b.windowStart) >= v1InvalidKeyWindow {
+		if b.inFlight == 0 && !b.blockedUntil.After(now) && now.Sub(b.windowStart) >= v1InvalidKeyWindow {
 			delete(l.buckets, k)
 		}
 	}
@@ -431,7 +651,7 @@ func (l *v1InvalidKeyLimiter) evictLocked(now time.Time) {
 		var victimFailures int
 		var victimStart time.Time
 		for k, b := range l.buckets {
-			if b.blockedUntil.After(now) {
+			if b.blockedUntil.After(now) || b.inFlight > 0 {
 				continue
 			}
 			if victim == "" || b.failures < victimFailures || (b.failures == victimFailures && b.windowStart.Before(victimStart)) {
@@ -441,25 +661,44 @@ func (l *v1InvalidKeyLimiter) evictLocked(now time.Time) {
 			}
 		}
 		if victim == "" {
-			for k, b := range l.buckets {
-				if victim == "" || b.blockedUntil.Before(victimStart) {
-					victim = k
-					victimStart = b.blockedUntil
-				}
-			}
-		}
-		if victim == "" {
 			return
 		}
 		delete(l.buckets, victim)
 	}
 }
 
-// v1InvalidKeyRateLimitMiddleware 为公网 /v1/* 数据面提供无效网关密钥来源 IP 限流，
-// 连续出现多次 401 后直接短路返回 429 与 Retry-After，减轻公网暴力枚举密钥对数据库的读压，且不影响合法来源与长流推理。
+func v1AllowedMethodsForPath(p string) string {
+	if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") {
+		return "GET, OPTIONS"
+	}
+	return "POST, OPTIONS"
+}
+
+// v1InvalidKeyRateLimitMiddleware 为公网 /v1/* 数据面提供：
+// 1. OPTIONS 预检无感放行（返回 204 与 Allow/无凭证 CORS 预检头，不触发鉴权与无效密钥限流）；
+// 2. 按 IPv6 /64 网段归并的无效网关密钥来源限流（禁止 2xx 清零计数、严格区分本地网关 401 与上游透传 401、带并发鉴权预占）。
 func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a == nil || a.v1KeyLimiter == nil || !strings.HasPrefix(r.URL.Path, "/v1/") {
+		if a == nil || !strings.HasPrefix(r.URL.Path, "/v1/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodOptions {
+			allow := v1AllowedMethodsForPath(r.URL.Path)
+			w.Header().Set("Allow", allow)
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+				w.Header().Set("Access-Control-Allow-Methods", allow)
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version, X-Request-ID")
+				w.Header().Set("Access-Control-Max-Age", "600")
+				w.Header().Add("Vary", "Origin")
+				w.Header().Add("Vary", "Access-Control-Request-Method")
+				w.Header().Add("Vary", "Access-Control-Request-Headers")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if a.v1KeyLimiter == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -468,7 +707,8 @@ func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Ha
 			source = extractClientSource(r, a.Settings)
 		}
 		now := time.Now()
-		if retryAfter := a.v1KeyLimiter.checkBlocked(source, now); retryAfter > 0 {
+		retryAfter, settle := a.v1KeyLimiter.acquireAttempt(source, now)
+		if retryAfter > 0 {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -479,14 +719,11 @@ func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Ha
 			}
 			return
 		}
-		sw := &statusCaptureResponseWriter{ResponseWriter: w}
-		next.ServeHTTP(sw, r)
-		switch {
-		case sw.status == http.StatusUnauthorized:
-			a.v1KeyLimiter.recordFailure(source, time.Now())
-		case sw.status >= 200 && sw.status < 300:
-			a.v1KeyLimiter.recordSuccess(source)
-		}
+		// 若网关鉴权函数调用了回调，则在鉴权完成瞬间即释放并发槽位（长流推理完全不占槽）并精确记账本地 401；
+		// 若请求命中 404/405 等未进入鉴权的路由，defer 兜底按非本地密钥错误释放槽位。
+		defer settle(false)
+		ctx := gateway.WithV1AuthOutcomeCallback(r.Context(), settle)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -519,6 +756,10 @@ func classifyHighRiskControlAction(method, rawPath string) (action, resource, su
 			return "gateway.requests_prune", "gateway_requests", "管理员清理网关请求调用流水", true
 		case len(segs) >= 3 && (segs[1] == "circuit-breakers" || segs[1] == "circuits") && segs[len(segs)-1] == "reset" && method == http.MethodPost:
 			return "gateway.circuit_reset", p, "管理员重置网关节点熔断状态", true
+		case len(segs) == 2 && segs[1] == "voices" && method == http.MethodPost:
+			return "gateway.voice_create", "voice_profiles", "管理员创建或上传网关克隆音色", true
+		case len(segs) == 3 && segs[1] == "voices" && method == http.MethodDelete:
+			return "gateway.voice_delete", segs[2], "管理员删除网关克隆音色", true
 		}
 	case "racer":
 		if len(segs) == 4 && segs[1] == "tasks" && segs[3] == "abandon-winner" && method == http.MethodPost {
@@ -530,10 +771,16 @@ func classifyHighRiskControlAction(method, rawPath string) (action, resource, su
 			return "training.lora_download", segs[2], "管理员下载训练产出音色权重文件", true
 		case len(segs) == 2 && segs[1] == "jobs" && method == http.MethodPost:
 			return "training.job_create", "training_jobs", "管理员发起语音模型训练任务", true
+		case len(segs) == 4 && segs[1] == "jobs" && segs[3] == "start" && method == http.MethodPost:
+			return "training.job_start", segs[2], "管理员启动远端显卡语音模型训练任务", true
 		case len(segs) == 4 && segs[1] == "jobs" && segs[3] == "cancel" && method == http.MethodPost:
 			return "training.job_cancel", segs[2], "管理员取消语音模型训练任务", true
 		case len(segs) == 3 && segs[1] == "jobs" && method == http.MethodDelete:
 			return "training.job_delete", segs[2], "管理员删除语音模型训练任务记录", true
+		case len(segs) == 5 && segs[1] == "nodes" && segs[3] == "drive" && segs[4] == "begin" && method == http.MethodPost:
+			return "training.drive_mount_begin", segs[2], "管理员发起训练节点云盘授权挂载", true
+		case len(segs) == 5 && segs[1] == "nodes" && segs[3] == "drive" && segs[4] == "finish" && method == http.MethodPost:
+			return "training.drive_mount_finish", segs[2], "管理员完成训练节点云盘授权挂载", true
 		case len(segs) == 3 && segs[1] == "drive" && segs[2] == "mount" && method == http.MethodPost:
 			return "training.drive_mount", "google_drive", "管理员触发训练云盘挂载", true
 		}
@@ -573,37 +820,49 @@ func (a *Application) highRiskAuditMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		sw := &statusCaptureResponseWriter{ResponseWriter: w}
+		var auditOnce sync.Once
+		writeAudit := func(statusCode int) {
+			// 未通过鉴权（401）或路由不存在（404/405）的请求不污染已认证操作审计。
+			if statusCode == 0 || statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed {
+				return
+			}
+			auditOnce.Do(func() {
+				auditStatus := "ok"
+				if statusCode >= 400 {
+					auditStatus = "error"
+				}
+				source := auth.MaskClientSource(appClientSourceFromCtx(r.Context()))
+				metaRaw, _ := json.Marshal(map[string]any{
+					"method":      r.Method,
+					"path":        r.URL.Path,
+					"http_status": statusCode,
+					"source":      source,
+				})
+				detail := fmt.Sprintf("%s（资源=%s，状态码=%d）", summary, resource, statusCode)
+				auditID := "aud-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+				auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+				defer auditCancel()
+				if err := db.RunWithRetry(auditCtx, 3, func() error {
+					_, execErr := a.Store.SQL.ExecContext(
+						auditCtx,
+						`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+						 VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)`,
+						auditID, action, resource, auditStatus, detail, string(metaRaw), core.UTCNowISO(),
+					)
+					return execErr
+				}); err != nil {
+					log.Printf("[星穹二代] 写入高危操作安全审计失败（动作=%s，资源=%s，来源=%s）：%v", action, resource, source, err)
+				}
+			})
+		}
+		sw := &statusCaptureResponseWriter{
+			ResponseWriter: w,
+			// WebSocket 交互终端升级（Hijack）成功瞬间立即落盘审计，杜绝长连接延迟记账或停机时丢失痕迹。
+			onHijack: func() {
+				writeAudit(http.StatusSwitchingProtocols)
+			},
+		}
 		next.ServeHTTP(sw, r)
-		// 未通过鉴权（401）或路由不存在（404/405）的请求不污染已认证操作审计。
-		if sw.status == 0 || sw.status == http.StatusUnauthorized || sw.status == http.StatusNotFound || sw.status == http.StatusMethodNotAllowed {
-			return
-		}
-		auditStatus := "ok"
-		if sw.status >= 400 {
-			auditStatus = "error"
-		}
-		source := auth.MaskClientSource(appClientSourceFromCtx(r.Context()))
-		metaRaw, _ := json.Marshal(map[string]any{
-			"method":      r.Method,
-			"path":        r.URL.Path,
-			"http_status": sw.status,
-			"source":      source,
-		})
-		detail := fmt.Sprintf("%s（资源=%s，状态码=%d）", summary, resource, sw.status)
-		auditID := "aud-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
-		auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
-		defer auditCancel()
-		if err := db.RunWithRetry(auditCtx, 3, func() error {
-			_, execErr := a.Store.SQL.ExecContext(
-				auditCtx,
-				`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
-				 VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)`,
-				auditID, action, resource, auditStatus, detail, string(metaRaw), core.UTCNowISO(),
-			)
-			return execErr
-		}); err != nil {
-			log.Printf("[星穹二代] 写入高危操作安全审计失败（动作=%s，资源=%s，来源=%s）：%v", action, resource, source, err)
-		}
+		writeAudit(sw.status)
 	})
 }

@@ -7,10 +7,26 @@ import (
 	"strings"
 )
 
-// ValidateInferenceSteps checks model-specific scheduler limits.
+// ValidateInferenceSteps 校验模型特有的推理步数下限约束。
 func ValidateInferenceSteps(model string, steps int) error {
-	if strings.EqualFold(strings.TrimSpace(model), "MiniMaxAI/MiniMax-H3") && steps < 2 {
+	base := strings.TrimSpace(model)
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = strings.TrimSpace(base[idx+1:])
+	}
+	if strings.EqualFold(base, "MiniMax-H3") && steps < 2 {
 		return errors.New("MiniMax-H3 视频生成至少需要 2 个推理步数，请将 steps 或 num_inference_steps 设为 2 或以上")
+	}
+	return nil
+}
+
+// ValidateInferenceFrames 校验模型特有的视频帧数下限约束（如 MiniMax-H3 强制至少 124 帧）。
+func ValidateInferenceFrames(model string, frames int) error {
+	base := strings.TrimSpace(model)
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = strings.TrimSpace(base[idx+1:])
+	}
+	if strings.EqualFold(base, "MiniMax-H3") && frames < 124 {
+		return errors.New("MiniMax-H3 视频生成至少需要 124 帧，请将 frames 设为 124 或以上")
 	}
 	return nil
 }
@@ -83,6 +99,7 @@ type WorkflowSpec struct {
 	Packages        []string `json:"packages,omitempty"`
 	IgnorePatterns  []string `json:"ignore_patterns,omitempty"`
 	GatedAccess     bool     `json:"gated_access,omitempty"`
+	TrustRemoteCode bool     `json:"trust_remote_code,omitempty"`
 	StartCommand    string   `json:"start_command,omitempty"`
 }
 
@@ -142,6 +159,9 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.GatedAccess {
 		m["gated_access"] = true
+	}
+	if w.TrustRemoteCode {
+		m["trust_remote_code"] = true
 	}
 	if w.StartCommand != "" {
 		m["start_command"] = w.StartCommand

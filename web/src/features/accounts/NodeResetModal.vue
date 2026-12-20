@@ -9,6 +9,7 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
 import "./poolDialog.css";
 import { isDiscoveredCloud } from "./remoteNode";
+import { isExclusivelyLocked } from "../recipes/nodeSource";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type NodeResetResponse = components["schemas"]["NodeResetResponse"];
@@ -31,14 +32,22 @@ const clearCache = ref(false);
 const trainingConflict = ref(false);
 const trainingConflictDetail = ref("");
 const forceResetConfirmed = ref(false);
+const lockedResetConfirmed = ref(false);
 const busy = ref(false);
 const isSSH = computed(() => props.node?.source_type === "ssh");
+const nodeLocked = computed(() => Boolean(props.node && isExclusivelyLocked(props.node)));
+const lockedHolderText = computed(() => {
+  if (!props.node || !nodeLocked.value) return "";
+  if (ui.privacyMask) return "外部任务（隐私模式已隐藏持有者）";
+  return (props.node.lock_holder || "").trim() || "外部任务";
+});
 
 function resetLocalState(): void {
   clearCache.value = false;
   trainingConflict.value = false;
   trainingConflictDetail.value = "";
   forceResetConfirmed.value = false;
+  lockedResetConfirmed.value = false;
 }
 
 watch(
@@ -51,17 +60,20 @@ watch(
 function isTrainingConflictError(err: unknown): boolean {
   if (!(err instanceof ApiError) || err.status !== 409) return false;
   const text = err.detail || err.message || "";
-  return text.includes("模型训练任务") || text.includes("正在执行") || text.includes("force=true");
+  return text.includes("模型训练任务") || text.includes("正在执行") || text.includes("独占") || text.includes("force=true");
 }
 
 async function confirmReset(): Promise<void> {
   if (!props.node || busy.value) return;
+  if (nodeLocked.value && !lockedResetConfirmed.value) return;
   if (trainingConflict.value && !forceResetConfirmed.value) return;
   busy.value = true;
   try {
     const body: NodeResetRequest = {
       clear_cache: clearCache.value,
-      ...(trainingConflict.value && forceResetConfirmed.value ? { force: true } : {})
+      ...((trainingConflict.value && forceResetConfirmed.value) || (nodeLocked.value && lockedResetConfirmed.value)
+        ? { force: true }
+        : {})
     };
     const res = await apiFetch<NodeResetResponse>(`/api/recipes/nodes/${encodeURIComponent(props.node.id)}/reset`, {
       method: "POST",
@@ -155,6 +167,34 @@ async function confirmReset(): Promise<void> {
       </label>
 
       <section
+        v-if="nodeLocked"
+        role="alert"
+        class="space-y-3 rounded-xl border border-amber-500/45 bg-amber-500/10 p-3.5 text-amber-900 dark:text-amber-200"
+      >
+        <div class="flex items-start gap-2">
+          <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          <div class="min-w-0 space-y-1">
+            <h4 class="font-semibold">目标显卡当前处于独占锁定状态</h4>
+            <p class="text-xs leading-relaxed opacity-90">
+              当前持有者：{{ lockedHolderText }}。直接重置将强制结束卡上正在运行的外部任务或训练进程，请确认后再继续。
+            </p>
+          </div>
+        </div>
+        <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-500/35 bg-nexus-surface/80 p-2.5 text-xs text-nexus-text">
+          <input
+            v-model="lockedResetConfirmed"
+            type="checkbox"
+            class="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-600"
+            :disabled="busy"
+          />
+          <span>
+            <strong class="font-semibold text-amber-800 dark:text-amber-300">确认强制重置已独占显卡</strong>
+            <span class="mt-0.5 block text-nexus-muted">我已知晓该显卡被独占占用，愿意承担中断当前占用任务的风险。</span>
+          </span>
+        </label>
+      </section>
+
+      <section
         v-if="trainingConflict"
         role="alert"
         aria-live="assertive"
@@ -189,7 +229,7 @@ async function confirmReset(): Promise<void> {
         <button
           type="button"
           class="nexus-btn-danger"
-          :disabled="busy || !node || (trainingConflict && !forceResetConfirmed)"
+          :disabled="busy || !node || (nodeLocked && !lockedResetConfirmed) || (trainingConflict && !forceResetConfirmed)"
           @click="confirmReset"
         >
           <RotateCcw class="h-3.5 w-3.5" :class="{ 'motion-safe:animate-spin': busy }" aria-hidden="true" />

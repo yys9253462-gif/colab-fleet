@@ -115,7 +115,11 @@ func updateManualBatchSnapshotTx(ctx context.Context, tx *sql.Tx, accountID stri
 		return err
 	}
 	var snap officialBalanceSnapshot
-	if !raw.Valid || strings.TrimSpace(raw.String) == "" || json.Unmarshal([]byte(raw.String), &snap) != nil {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		if addedBatchID == "" {
+			return nil
+		}
+	} else if json.Unmarshal([]byte(raw.String), &snap) != nil {
 		return nil
 	}
 	snap.ManualBatchDeltaCU = round4(snap.ManualBatchDeltaCU + delta)
@@ -668,6 +672,7 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 		id               string
 		gpuType          string
 		cuPerHour        float64
+		zeroCUT4         bool
 		createdAt        string
 		runtimeStartedAt string
 		stoppedAt        string
@@ -681,7 +686,7 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 		var list []rawStopRow
 		for rows.Next() {
 			var r rawStopRow
-			if err := rows.Scan(&r.id, &r.gpuType, &r.cuPerHour, &r.createdAt, &r.runtimeStartedAt, &r.stoppedAt); err != nil {
+			if err := rows.Scan(&r.id, &r.gpuType, &r.cuPerHour, &r.zeroCUT4, &r.createdAt, &r.runtimeStartedAt, &r.stoppedAt); err != nil {
 				return nil, err
 			}
 			list = append(list, r)
@@ -735,7 +740,7 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 	}
 
 	// 旧库时间可能带偏移或空格，不能直接在 SQL 中按原文截断窗口。
-	all, err := queryStopped(`SELECT id,gpu_type,cu_per_hour,created_at,COALESCE(runtime_started_at,''),`+stopExpr+`
+	all, err := queryStopped(`SELECT id,gpu_type,cu_per_hour,COALESCE(zero_cu_t4,0)<>0,created_at,COALESCE(runtime_started_at,''),`+stopExpr+`
  FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
 	if err != nil {
 		return nil, err
@@ -743,7 +748,7 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 	var intervalRows, stoppedInIntervalRows, windowRows []rawStopRow
 	windowStart := now.Add(-stoppedNodeSettlementWindow)
 	for _, r := range all {
-		if colab.IsCPUAccelerator(r.gpuType) {
+		if colab.IsCPUAccelerator(r.gpuType) || (r.zeroCUT4 && r.cuPerHour <= 0) {
 			continue
 		}
 		stop, ok := parseISOUTC(r.stoppedAt)
@@ -889,7 +894,7 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 		activeNodes = nil
 	} else if len(billable) > 0 {
 		activeNodes = billable
-	} else if len(zeroT4Nodes) > 0 {
+	} else if len(zeroT4Nodes) > 0 && officialRate > 0 {
 		activeNodes = zeroT4Nodes
 	} else if len(activeNodes) > 0 && officialRate <= 0 {
 		activeNodes = nil
@@ -945,18 +950,19 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 		var candidateCount int
 		from, okFrom := parseISOUTC(previousISO)
 		to, okTo := parseISOUTC(nowISO)
-		recentRows, qErr := tx.QueryContext(ctx, `SELECT id,gpu_type,cu_per_hour,created_at,COALESCE(runtime_started_at,''),`+stopExpr+` FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
+		recentRows, qErr := tx.QueryContext(ctx, `SELECT id,gpu_type,cu_per_hour,COALESCE(zero_cu_t4,0)<>0,created_at,COALESCE(runtime_started_at,''),`+stopExpr+` FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
 		if qErr != nil {
 			return 0, qErr
 		}
 		for recentRows.Next() {
 			var id, gpu, created, rtStart, stamp string
 			var rate float64
-			if err := recentRows.Scan(&id, &gpu, &rate, &created, &rtStart, &stamp); err != nil {
+			var zeroCUT4 bool
+			if err := recentRows.Scan(&id, &gpu, &rate, &zeroCUT4, &created, &rtStart, &stamp); err != nil {
 				recentRows.Close()
 				return 0, err
 			}
-			if colab.IsCPUAccelerator(gpu) {
+			if colab.IsCPUAccelerator(gpu) || (zeroCUT4 && rate <= 0) {
 				continue
 			}
 			if at, ok := parseISOUTC(stamp); ok && okFrom && okTo && !at.Before(from) && !at.After(to) {
@@ -984,8 +990,8 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 				cu: round4(deltaConsumed), rate: rate,
 				createdAt: createdAt, runtimeStartedAt: runtimeStartedAt,
 			})
-		} else if candidateCount == 0 {
-			// 本次观测区间未命中时回溯 72 小时停机保护窗。
+		} else {
+			// 本次观测区间未命中或存在多张已停机卡时，统一回溯 72 小时保护窗（可凭未抵消停机冲回证据精确锁定唯一待出账卡）。
 			nowTime, okNow := parseISOUTC(nowISO)
 			prevTime, okPrev := parseISOUTC(previousISO)
 			if okNow && okPrev {
@@ -1006,8 +1012,6 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 					break
 				}
 			}
-			return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
-		} else {
 			return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 		}
 	default:
@@ -1281,8 +1285,8 @@ type settlementEntry struct {
 
 func settlementEntries(ctx context.Context, tx *sql.Tx, account string, start, end time.Time, positive, negative string) ([]settlementEntry, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id,node_id,gpu_type,cu_consumed,created_at FROM ledger_records WHERE account_id=? AND mode='live'
- AND substr(trim(created_at),1,10) BETWEEN ? AND ?
- AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))`, account, start.UTC().AddDate(0, 0, -1).Format(time.DateOnly), end.UTC().AddDate(0, 0, 1).Format(time.DateOnly), positive+"%", negative+"%")
+ AND created_at>=? AND created_at<?
+ AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))`, account, start.UTC().AddDate(0, 0, -1).Format(time.DateOnly), end.UTC().AddDate(0, 0, 2).Format(time.DateOnly), positive+"%", negative+"%")
 	if err != nil {
 		return nil, err
 	}

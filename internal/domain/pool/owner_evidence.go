@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -185,7 +186,24 @@ func pendingWinnerNotices(ctx context.Context, reader noticeReader, mode, accoun
 		n.NoticeID, n.CreatedAt = id, at
 		result = append(result, n)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 同自然秒内可能混存整秒（Z）与变长纳秒（.5Z/.55Z），必须按解析后的真实 UTC 瞬间倒序排列，
+	// 杜绝 SQLite 文本字典序将较早的 .5Z/Z 排在较晚的 .55Z/.8Z 之前导致去重展示与区间核销倒置。
+	slices.SortFunc(result, func(a, b winnerNotice) int {
+		atA, okA := core.ParseUTCTimestamp(a.CreatedAt)
+		atB, okB := core.ParseUTCTimestamp(b.CreatedAt)
+		if okA && okB {
+			if c := atB.Compare(atA); c != 0 {
+				return c
+			}
+		} else if c := cmp.Compare(b.CreatedAt, a.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.NoticeID, a.NoticeID)
+	})
+	return result, nil
 }
 
 func (s *Service) unlocatedWinners(ctx context.Context, nodes []NodeOut) ([]UnlocatedWinner, error) {
@@ -267,8 +285,12 @@ func (s *Service) acknowledgeWinner(ctx context.Context, id string) error {
 			}
 			return tx.Commit()
 		}
+		targetTime, targetHasTime := core.ParseUTCTimestamp(target.CreatedAt)
 		for _, n := range records[index:] {
 			if !n.isLabelNotice() && n.AccountID == target.AccountID && n.Endpoint == target.Endpoint {
+				if nTime, ok := core.ParseUTCTimestamp(n.CreatedAt); targetHasTime && ok && nTime.After(targetTime) {
+					continue
+				}
 				if err := acknowledgeNotice(ctx, tx, n.UnlocatedWinner, "admin", "管理员已核对并关闭未定位实例提示，未执行停机", now); err != nil {
 					return err
 				}

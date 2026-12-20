@@ -105,17 +105,38 @@ func (b *colabRuntimeBridge) loadTunnelOpts(ctx context.Context, nodeID string, 
 	if err != nil {
 		return colab.TunnelConnectOptions{}, src, err
 	} else if profile != nil {
-		name := cliName.String
-		if name == "" || forceRefresh {
-			session, err := findCLIRuntime(ctx, profile, colabEndpoint.String)
-			if err != nil {
-				return colab.TunnelConnectOptions{}, src, err
+		name := strings.TrimSpace(cliName.String)
+		if name != "" {
+			// 库中已保存有效会话名且仅因 forceRefresh=true 重建隧道时，先保留已知会话名：
+			// 若存在公开异步运行时旁路映射且配额项目有效，经公开接口核验在线态，避免旧清单滞后误报无会话。
+			if forceRefresh {
+				if pubID := b.lookupPublicRuntimeID(ctx, accountID.String, colabEndpoint.String); pubID != "" && profile.QuotaProject() != "" {
+					absent, checkErr := profile.ConfirmPublicRuntimeAbsent(ctx, pubID)
+					if checkErr != nil {
+						return colab.TunnelConnectOptions{}, src, checkErr
+					}
+					if absent {
+						return colab.TunnelConnectOptions{}, src, errors.New("此实例没有可连接的官方 CLI 会话")
+					}
+				}
 			}
-			if session == nil || session.Name == "" {
-				return colab.TunnelConnectOptions{}, src, errors.New("此实例没有可连接的官方 CLI 会话")
-			}
-			name = session.Name
+			return colab.TunnelConnectOptions{NodeID: nodeID, CLIProfile: profile, CLISessionName: name, RuntimeID: colabEndpoint.String}, src, nil
 		}
+		email, mailErr := b.registeredCLIEmail(ctx, accountID.String)
+		if mailErr != nil {
+			return colab.TunnelConnectOptions{}, src, mailErr
+		}
+		session, err := profile.FindSessionVerified(ctx, colabEndpoint.String, email)
+		if err != nil {
+			if errors.Is(err, colab.ErrCLIIdentityMismatch) {
+				b.EvictAccountCLICache(accountID.String)
+			}
+			return colab.TunnelConnectOptions{}, src, err
+		}
+		if session == nil || strings.TrimSpace(session.Name) == "" {
+			return colab.TunnelConnectOptions{}, src, errors.New("此实例没有可连接的官方 CLI 会话")
+		}
+		name = strings.TrimSpace(session.Name)
 		return colab.TunnelConnectOptions{NodeID: nodeID, CLIProfile: profile, CLISessionName: name, RuntimeID: colabEndpoint.String}, src, nil
 	}
 	pURL, tokenPlain := strings.TrimSpace(proxyURL.String), ""
@@ -248,20 +269,20 @@ func (b *colabRuntimeBridge) DownloadFromNode(ctx context.Context, nodeID, remot
 }
 
 func (b *colabRuntimeBridge) execNodeIO(ctx context.Context, nodeID, command string, timeout time.Duration, stdin io.Reader, stdout io.Writer) (string, string, int, error) {
-	opts, src, err := b.loadTunnelOpts(ctx, nodeID, false)
-	if err != nil {
-		return "", err.Error(), 1, err
-	}
 	execCtx := ctx
 	var cancel context.CancelFunc
 	if timeout > 0 {
 		execCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	opts, src, err := b.loadTunnelOpts(execCtx, nodeID, false)
+	if err != nil {
+		return "", err.Error(), 1, err
+	}
 
 	var res *colab.ExecResult
 	if src == "ssh" {
-		sshOpts, sshErr := b.loadSSHDirectOpts(ctx, nodeID)
+		sshOpts, sshErr := b.loadSSHDirectOpts(execCtx, nodeID)
 		if sshErr != nil {
 			return "", sshErr.Error(), 1, sshErr
 		}
@@ -350,7 +371,8 @@ func buildSafeRemoteDirPrelude(isPrivateVoiceDir bool, dirParts []string, create
 		b.WriteString(`for d in "$H/.cache" "$H/.cache/colab-nexus" "$BASE"; do `)
 		b.WriteString(`if [ -L "$d" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
 		if createMissing {
-			b.WriteString(`if [ ! -e "$d" ]; then mkdir -m 0700 "$d"; fi; `)
+			b.WriteString(`if [ ! -e "$d" ]; then mkdir -m 0700 "$d" 2>/dev/null || { [ -d "$d" ] || mkdir -m 0700 "$d"; }; fi; `)
+			b.WriteString(`if [ -L "$d" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
 		}
 		b.WriteString(`if [ ! -d "$d" ] || [ ! -O "$d" ]; then echo "unsafe dir owner" >&2; exit 1; fi; `)
 		b.WriteString(`done; `)
@@ -358,7 +380,8 @@ func buildSafeRemoteDirPrelude(isPrivateVoiceDir bool, dirParts []string, create
 		b.WriteString(`BASE="/tmp/colab-nexus-voice-loras-$(id -u)"; `)
 		b.WriteString(`if [ -L "$BASE" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
 		if createMissing {
-			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -m 0700 "$BASE"; fi; `)
+			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -m 0700 "$BASE" 2>/dev/null || { [ -d "$BASE" ] || mkdir -m 0700 "$BASE"; }; fi; `)
+			b.WriteString(`if [ -L "$BASE" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
 		}
 		b.WriteString(`if [ ! -d "$BASE" ] || [ ! -O "$BASE" ]; then echo "unsafe dir owner" >&2; exit 1; fi; `)
 		b.WriteString(`fi; `)
@@ -369,7 +392,8 @@ func buildSafeRemoteDirPrelude(isPrivateVoiceDir bool, dirParts []string, create
 		b.WriteString(`BASE='/content/nexus_train'; `)
 		b.WriteString(`if [ -L "$BASE" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
 		if createMissing {
-			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -p -m 0700 "$BASE"; fi; `)
+			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -p -m 0700 "$BASE" 2>/dev/null || { [ -d "$BASE" ] || mkdir -p -m 0700 "$BASE"; }; fi; `)
+			b.WriteString(`if [ -L "$BASE" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
 		}
 		b.WriteString(`if [ ! -d "$BASE" ] || [ ! -O "$BASE" ]; then echo "unsafe train dir" >&2; exit 1; fi; `)
 	}
@@ -379,7 +403,8 @@ func buildSafeRemoteDirPrelude(isPrivateVoiceDir bool, dirParts []string, create
 		b.WriteString(seg)
 		b.WriteString(`"; if [ -L "$CUR" ]; then echo "refuse symlink subdir" >&2; exit 1; fi; `)
 		if createMissing {
-			b.WriteString(`if [ ! -e "$CUR" ]; then mkdir -m 0700 "$CUR"; fi; `)
+			b.WriteString(`if [ ! -e "$CUR" ]; then mkdir -m 0700 "$CUR" 2>/dev/null || { [ -d "$CUR" ] || mkdir -m 0700 "$CUR"; }; fi; `)
+			b.WriteString(`if [ -L "$CUR" ]; then echo "refuse symlink subdir" >&2; exit 1; fi; `)
 		}
 		b.WriteString(`if [ ! -d "$CUR" ] || [ ! -O "$CUR" ]; then echo "unsafe subdir owner" >&2; exit 1; fi; `)
 	}

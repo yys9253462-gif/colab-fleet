@@ -136,7 +136,7 @@ onBeforeUnmount(() => {
         />
 
         <div class="space-y-2 border-t border-nexus-border p-3 text-xs">
-          <div class="flex items-center justify-between sm:hidden"><span>界面字号</span><FontScaleControl /></div>
+          <div class="flex items-center justify-between sm:hidden"><span>界面字号</span><FontScaleControl on-dark-surface /></div>
           <div class="grid grid-cols-2 gap-1.5">
             <button
               type="button"

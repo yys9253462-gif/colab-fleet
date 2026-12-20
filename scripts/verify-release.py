@@ -267,8 +267,66 @@ def _decode_uvarint(data, pos):
 
 def _unquote_build_value(raw):
     if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        # 优先按标准 JSON 双引号串还原（覆盖 \t/\n/\r/\"/\\/\uXXXX），若含 Go 扩展转义（\xHH/\a/\v/\UHHHHHHHH）则按字面量状态机解码。
+        try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
         inner = raw[1:-1]
-        return re.sub(r"\\(.)", r"\1", inner)
+        simple_map = {
+            "a": "\a",
+            "b": "\b",
+            "f": "\f",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "v": "\v",
+            "\\": "\\",
+            '"': '"',
+        }
+        out = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch != "\\" or i + 1 >= n:
+                out.append(ch)
+                i += 1
+                continue
+            nxt = inner[i + 1]
+            if nxt in simple_map:
+                out.append(simple_map[nxt])
+                i += 2
+            elif nxt == "x" and i + 4 <= n:
+                try:
+                    out.append(chr(int(inner[i + 2:i + 4], 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+            elif nxt == "u" and i + 6 <= n:
+                try:
+                    out.append(chr(int(inner[i + 2:i + 6], 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+            elif nxt == "U" and i + 10 <= n:
+                try:
+                    out.append(chr(int(inner[i + 2:i + 10], 16)))
+                    i += 10
+                    continue
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+            else:
+                out.append(nxt)
+                i += 2
+        return "".join(out)
     return raw
 
 
@@ -363,17 +421,24 @@ def check_go_buildinfo(name, data, version, *, previous=False):
                 f"程序缺少必需的 Go 构建标签（with_quic,with_utls）{name}")
         require(build_settings.get("CGO_ENABLED") == "0",
                 f"程序未启用纯静态编译（CGO_ENABLED=0）{name}")
-        require(build_settings.get("-trimpath") == "true",
-                f"程序未启用路径裁剪（-trimpath=true）{name}")
+        if not previous:
+            require(build_settings.get("-trimpath") == "true",
+                    f"程序未启用路径裁剪（-trimpath=true）{name}")
+        elif "-trimpath" in build_settings:
+            require(build_settings.get("-trimpath") == "true",
+                    f"历史基线程序显式关闭了路径裁剪（-trimpath）{name}")
     ldflags = build_settings.get("-ldflags", "")
     ver_pat = rf"v?{re.escape(version)}" if previous else rf"v{re.escape(version)}"
     any_version_x_re = re.compile(
         rf"(?:^|\s)-X(?:=|\s+)['\"]?{re.escape(EXPECTED_VERSION_SYMBOL)}=([^\s'\"]+)['\"]?(?=\s|$)"
     )
     matched_versions = [m.group(1) for m in any_version_x_re.finditer(ldflags)]
+    # Go 官方编译器（cmd/go/internal/load/pkg.go）开启 -trimpath=true 时必然剥离 build -ldflags=...（两者互斥）；
+    # 因此仅当 buildinfo 实际存在 -ldflags（或未启用 -trimpath）时校验 -X 版本符号，真实 -trimpath 产物由 has_embedded_version 边界校验与 --smoke 把关（SE-OPS-07）。
     if name in BINARIES:
-        require(len(matched_versions) == 1 and bool(re.fullmatch(ver_pat, matched_versions[0])),
-                f"程序构建信息缺少、重复或未匹配完整内嵌版本符号（{EXPECTED_VERSION_SYMBOL}）{name}")
+        if ldflags or build_settings.get("-trimpath") != "true":
+            require(len(matched_versions) == 1 and bool(re.fullmatch(ver_pat, matched_versions[0])),
+                    f"程序构建信息缺少、重复或未匹配完整内嵌版本符号（{EXPECTED_VERSION_SYMBOL}）{name}")
     elif ldflags and "Version=" in ldflags:
         require(len(matched_versions) == 1 and bool(re.fullmatch(ver_pat, matched_versions[0])),
                 f"程序构建信息中的内嵌版本标记重复或不符 {name}")

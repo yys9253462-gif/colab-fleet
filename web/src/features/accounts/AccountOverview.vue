@@ -18,6 +18,25 @@ const metrics = computed(() => {
   const pending = unreported.some((acc) => acc.cli_managed && !acc.cli_web_oauth);
   const unavailable = pending ? "待核实" : "未公开";
   const runway = summary?.pool_runway_hours_at_current_burn;
+  const activeBillingCount = summary?.active_billing_nodes_count ?? 0;
+  const totalBurnRate = summary?.total_burn_rate_cu_per_hour ?? 0;
+  const hasBilling = activeBillingCount > 0 || totalBurnRate > 0;
+  const burnForecastText = (summary?.burn_forecast_text ?? "").trim();
+
+  let rateNote = "当前零计费显卡 · 官方费率自动对账";
+  if (hasBilling) {
+    if (typeof runway === "number" && Number.isFinite(runway)) {
+      if (runway <= 0) {
+        rateNote = burnForecastText || "可用算力余额已耗尽，请及时充值或停机";
+      } else if (runway < 0.1) {
+        rateNote = "预计可续航不足 0.1 小时，请及时充值或停机";
+      } else {
+        rateNote = `预计可续航 ${runway.toFixed(1)} 小时 · 自动对账`;
+      }
+    } else {
+      rateNote = burnForecastText || `${activeBillingCount > 0 ? `${activeBillingCount} 台` : "当前存在"}计费显卡运行中 · 续航待核对`;
+    }
+  }
 
   // 总余额与可调度余额的统计范围不同。官方未公开任何余额时保留文字占位，不能显示为零。
   const balanceHidden = accounts.length > 0 && !reported;
@@ -45,7 +64,7 @@ const metrics = computed(() => {
     {
       key: "rate", icon: Gauge, label: unreported.length ? "账本记录费率" : "实时燃烧速率",
       value: (summary?.total_burn_rate_cu_per_hour ?? 0).toFixed(2), unit: "计算单元/时",
-      note: runway ? `预计可续航 ${runway.toFixed(1)} 小时 · 自动对账` : "当前零计费显卡 · 官方费率自动对账"
+      note: rateNote
     }
   ];
 });

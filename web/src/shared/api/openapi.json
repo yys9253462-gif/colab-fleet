@@ -2601,6 +2601,11 @@
           "force_override": {
             "type": "boolean"
           },
+          "hf_token": {
+            "description": "门控模型可选 HuggingFace 访问令牌（仅用于本次远端拉取，绝不落库）",
+            "maxLength": 512,
+            "type": "string"
+          },
           "params": {
             "additionalProperties": {},
             "type": "object"
@@ -5962,6 +5967,10 @@
             "description": "热池保活剩余秒数",
             "format": "int64",
             "type": "integer"
+          },
+          "zero_cu_t4": {
+            "description": "是否为 0 CU 免费试用 T4 实例",
+            "type": "boolean"
           }
         },
         "required": [
@@ -5977,6 +5986,7 @@
           "disk_used_gb",
           "gpu_util_percent",
           "cu_per_hour",
+          "zero_cu_t4",
           "status",
           "warm_ttl_seconds",
           "idle_seconds",
@@ -6557,6 +6567,10 @@
           },
           "cli_backoff_mode": {
             "description": "退避模式兼容字段（规范化为 fast 或 official）",
+            "type": "string"
+          },
+          "concurrency_event_source": {
+            "description": "并发快照对应的实例纪元来源标识",
             "type": "string"
           },
           "concurrency_seq": {
@@ -10098,6 +10112,59 @@
         ]
       }
     },
+    "/api/accounts/cli/environments/{id}": {
+      "delete": {
+        "operationId": "cancel-cli-environment",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "目标账号唯一标识",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "目标账号唯一标识",
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CLIWebLoginCancelResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "取消并废除待完成的官方 CLI 登录环境",
+        "tags": [
+          "账号保险库"
+        ]
+      }
+    },
     "/api/accounts/cli/environments/{id}/complete": {
       "post": {
         "operationId": "complete-cli-environment",
@@ -11512,6 +11579,16 @@
               }
             },
             "description": "Bad Gateway"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
           }
         },
         "summary": "同步单个账号的官方余额、实时燃速与云端实例",

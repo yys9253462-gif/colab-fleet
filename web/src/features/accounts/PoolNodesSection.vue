@@ -4,6 +4,7 @@ import { computed, ref, watch } from "vue";
 import { Activity, ArrowUpRight, Boxes, CalendarClock, Clock3, Fingerprint, Globe2, HardDrive, HeartPulse, Hourglass, ListChecks, LoaderCircle, Pencil, Play, PowerOff, Rocket, RotateCcw, Search, Server, Terminal, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
+import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import PoolTelemetry from "./PoolTelemetry.vue";
 import PoolNodeEditor from "./PoolNodeEditor.vue";
 import GpuIllustration from "./GpuIllustration.vue";
@@ -12,6 +13,7 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCuRate, formatDuration, formatNodeLabel, formatShortTime, maskAccountAlias, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { cloudNodeExpiryAt, displayNodeStart, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
 import { isDiscoveredCloud, remoteNodeSummary } from "./remoteNode";
+import { isExclusivelyLocked } from "../recipes/nodeSource";
 import NodeSnapshot from "./NodeSnapshot.vue";
 import NodeAccountPoints from "./NodeAccountPoints.vue";
 import NodeExpiryCountdown from "./NodeExpiryCountdown.vue";
@@ -62,6 +64,7 @@ const props = withDefaults(
     batchHeartbeating?: boolean;
     deploymentsByNode?: Record<string, NodeDeploymentBrief[]>;
     deploymentsObservedAt?: number;
+    refreshSnapshotForNode?: (nodeId: string) => Promise<{ models: string[]; observedAt: number } | null>;
     accountsReady?: boolean;
     accounts: components["schemas"]["AccountOut"][];
     accountMode?: string;
@@ -143,6 +146,35 @@ watch(
 );
 
 const editingNode = ref<PoolNodeOut | null>(null);
+const pendingLockedDeployNode = ref<PoolNodeOut | null>(null);
+
+function lockedBadgeLabel(node: PoolNodeOut): string {
+  if (ui.privacyMask) return "已独占";
+  const holder = (node.lock_holder || "").trim();
+  if (!holder) return "已独占";
+  return holder.length > 14 ? `已独占 · ${holder.slice(0, 14)}…` : `已独占 · ${holder}`;
+}
+
+function lockedBadgeTitle(node: PoolNodeOut): string {
+  if (ui.privacyMask) return "当前显卡正被外部任务独占使用（隐私模式已隐藏持有者）";
+  const holder = (node.lock_holder || "").trim();
+  return holder ? `当前由「${holder}」独占使用，操作前请先核对业务冲突` : "当前显卡正被独占使用";
+}
+
+function requestDeployNode(node: PoolNodeOut): void {
+  if (isExclusivelyLocked(node)) {
+    pendingLockedDeployNode.value = node;
+    return;
+  }
+  emit("deploy", node);
+}
+
+function confirmLockedDeploy(): void {
+  const target = pendingLockedDeployNode.value;
+  pendingLockedDeployNode.value = null;
+  if (target) emit("deploy", target);
+}
+
 function saveMeta(payload: { nodeId: string; patch: UpdateNodeRequest }) {
   emit("update-meta", payload, () => {
     if (editingNode.value?.id === payload.nodeId) editingNode.value = null;
@@ -358,6 +390,13 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             <h3>{{ formatNodeLabel(node, ui.privacyMask) }}</h3>
             <StatusBadge :label="nodeStatusMeta(node).label" :tone="nodeStatusMeta(node).tone"
               :pulse="nodeStatusMeta(node).pulse" dot size="xs" />
+            <StatusBadge
+              v-if="isExclusivelyLocked(node)"
+              :label="lockedBadgeLabel(node)"
+              :title="lockedBadgeTitle(node)"
+              tone="warning"
+              size="xs"
+            />
           </div>
           <div class="gpu-meta">
             <span class="node-origin">
@@ -428,7 +467,8 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           <span v-else-if="!isDiscoveredCloud(node) || node.mode !== 'live'" class="idle-message">未搭建模型（显卡空闲）</span>
           <NodeSnapshot v-if="node.source_type === 'colab' && node.mode === 'live' && (node.colab_endpoint || isDiscoveredCloud(node)) && ['running', 'warm'].includes(node.status)"
             :node="node" :models="nodeDeployments(node.id).map(d => d.name)" :now-ms="nowMs"
-            :observed-at="deploymentsObservedAt" :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
+            :observed-at="deploymentsObservedAt" :refresh-before-export="refreshSnapshotForNode"
+            :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
         </div>
 
         <div class="gpu-readings" :class="{ 'has-account': node.source_type === 'colab' }">
@@ -481,10 +521,11 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               v-if="node.status === 'running' || node.status === 'warm'"
               type="button"
               class="lead-action deploy-action"
-              @click="emit('deploy', node)"
+              :title="isExclusivelyLocked(node) ? lockedBadgeTitle(node) : '在该显卡上部署新模型'"
+              @click="requestDeployNode(node)"
             >
               <Rocket class="h-3 w-3" />
-              搭模型
+              {{ isExclusivelyLocked(node) ? "独占中·搭模型" : "搭模型" }}
             </button>
             <button
               v-if="node.status === 'running' || node.status === 'warm'"
@@ -548,11 +589,11 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               v-if="node.status === 'running' || node.status === 'warm'"
               type="button"
               class="reset-action"
-              title="下线全部模型并清空显存，恢复到刚抢到时的纯净状态（不释放显卡）"
+              :title="isExclusivelyLocked(node) ? `${lockedBadgeTitle(node)}；重置会中断该卡任务` : '下线全部模型并清空显存，恢复到刚抢到时的纯净状态（不释放显卡）'"
               @click="emit('request-reset', node)"
             >
               <RotateCcw class="h-3 w-3" />
-              重置显卡
+              {{ isExclusivelyLocked(node) ? "独占中·重置" : "重置显卡" }}
             </button>
             <button
               v-if="node.status !== 'stopped' || needsReleaseCheck(node)"
@@ -590,6 +631,16 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
 
     <PoolNodeEditor v-if="editingNode" :node="editingNode" :saving="updatingMeta"
       @close="editingNode = null" @save="saveMeta" @pin-reset="emit('ssh-pin-reset')" />
+    <ConfirmActionModal
+      :open="pendingLockedDeployNode !== null"
+      title="目标显卡当前处于独占锁定状态"
+      :description="pendingLockedDeployNode ? `「${formatNodeLabel(pendingLockedDeployNode, ui.privacyMask)}」${ui.privacyMask ? '当前正被外部任务独占使用' : `当前由「${(pendingLockedDeployNode.lock_holder || '').trim() || '外部任务'}」独占使用`}。继续前往搭模型可能因显存冲突触发 409 或干扰占用任务。` : ''"
+      tone="warning"
+      confirm-label="仍要前往搭模型"
+      cancel-label="先不操作"
+      @update:open="(v) => { if (!v) pendingLockedDeployNode = null; }"
+      @confirm="confirmLockedDeploy"
+    />
   </section>
 </template>
 

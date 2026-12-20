@@ -49,6 +49,11 @@ func (p *CLIProfile) ObserveRuntime(ctx context.Context, endpoint string) (Remot
 	}
 	check, cancel := context.WithTimeout(ctx, 24*time.Second)
 	defer cancel()
+	unlock, err := p.lock(check)
+	if err != nil {
+		return RemoteRuntimeInfo{}, err
+	}
+	defer unlock()
 	cmd := p.profileCommand(check, siblingPython(bin), []string{"-I", "-B", "-", endpoint}, nil)
 	if cmd.Err != nil {
 		cmd.closeBridge()

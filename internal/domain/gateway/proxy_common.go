@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 const maxV1JSONBodyBytes = 4 * 1024 * 1024 // 4 MiB 单次推理请求体保护上限
@@ -96,6 +98,45 @@ var allModelInferenceScopes = []string{"chat", "messages", "images", "videos", "
 type fixedBindingContextKey struct{}
 type fixedBinding struct{ model, mode string }
 
+// sampledModeContextKey 在单次数据面请求路由前锁定采样后的运行模式快照，杜绝同一次请求中途切换 live/simulation 导致路由、执行与审计分裂。
+type sampledModeContextKey struct{}
+
+func withSampledMode(ctx context.Context, mode core.RuntimeMode) context.Context {
+	if mode != core.ModeLive && mode != core.ModeSimulation {
+		return ctx
+	}
+	return context.WithValue(ctx, sampledModeContextKey{}, mode)
+}
+
+// isMeaningfulSSEDataLine 判定当前 SSE 行是否为承载非空载荷的有效 data: 帧（仅此类行允许重置流式空闲看门狗，纯空行与 : keepalive 注释不得续命）。
+func isMeaningfulSSEDataLine(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "data:") {
+		return false
+	}
+	return strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")) != ""
+}
+
+type v1AuthOutcomeCallbackKey struct{}
+
+// WithV1AuthOutcomeCallback 在请求上下文中注册鉴权结果回调，供外层数据面限流中间件：
+// 1. 精准区分「本地网关密钥 401 拒绝」与「已通过本地鉴权后的上游 401 透传」，绝不误封合法客户端；
+// 2. 在数据库鉴权完成瞬间立即释放并发查库槽位，完全不影响后续长流推理并发。
+func WithV1AuthOutcomeCallback(ctx context.Context, fn func(invalidLocalKey bool)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, v1AuthOutcomeCallbackKey{}, fn)
+}
+
+func notifyV1AuthOutcome(ctx context.Context, invalidLocalKey bool) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(v1AuthOutcomeCallbackKey{}).(func(bool)); ok && fn != nil {
+		fn(invalidLocalKey)
+	}
+}
+
 // 解除固定后原卡的旧密钥仍保留模式范围，鉴权已确认它只授权一个模型。
 func (key GatewayKey) restrictedModel() string {
 	if key.FixedMode != "" && len(key.AllowedModels) == 1 {
@@ -140,6 +181,7 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 		r = r.WithContext(context.WithValue(r.Context(), fixedBindingContextKey{}, binding))
 	}
 	if err == nil {
+		notifyV1AuthOutcome(r.Context(), false)
 		return key, r
 	}
 	writeError := writeOpenAIError
@@ -150,12 +192,14 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 	}
 	switch {
 	case errors.Is(err, ErrKeyExpired):
+		notifyV1AuthOutcome(r.Context(), true)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: protocol, Model: "-", KeyID: key.ID, RoutingStrategy: DefaultRoutingStrategy,
 			StatusCode: http.StatusUnauthorized, ErrorMessage: err.Error(),
 		})
 		writeError(w, http.StatusUnauthorized, err.Error(), "authentication_error", "key_expired")
 	case errors.Is(err, ErrRateLimited):
+		notifyV1AuthOutcome(r.Context(), false)
 		retryAfter := 1
 		keyID := key.ID
 		var rlErr *RateLimitError
@@ -174,6 +218,7 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 		})
 		writeError(w, http.StatusTooManyRequests, err.Error(), "rate_limit_error", "rate_limit_exceeded")
 	case errors.Is(err, ErrKeyScopeDenied):
+		notifyV1AuthOutcome(r.Context(), false)
 		if consumeRPM {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: "-", KeyID: key.ID, RoutingStrategy: DefaultRoutingStrategy,
@@ -182,8 +227,10 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 		}
 		writeError(w, http.StatusForbidden, err.Error(), "permission_error", "insufficient_scope")
 	case errors.Is(err, ErrKeyVerifyUnavailable):
+		notifyV1AuthOutcome(r.Context(), false)
 		writeError(w, http.StatusServiceUnavailable, ErrKeyVerifyUnavailable.Error(), "server_error", "auth_store_unavailable")
 	default:
+		notifyV1AuthOutcome(r.Context(), true)
 		writeError(w, http.StatusUnauthorized, ErrKeyUnauthorized.Error(), "authentication_error", "invalid_api_key")
 	}
 	return GatewayKey{}, nil
@@ -396,36 +443,48 @@ func computeFailoverBudget(perAttemptTimeout time.Duration, maxAttempts int) tim
 }
 
 // openUpstreamStream 仅对建连与等待上游响应头阶段施加 headerTimeout；
-// 拿到响应头后立刻解除首响头定时器，后续读流由逐帧空闲看门狗接管，彻底消除长思考总时长硬杀 BUG。
+// 拿到响应头后立刻解除首响头定时器并通过原子状态机互斥裁决，杜绝贴边返回后回调异步杀流，后续读流由逐帧空闲看门狗接管。
 func (s *Service) openUpstreamStream(
 	parentCtx context.Context,
 	headerTimeout time.Duration,
 	buildReq func(context.Context) (*http.Request, error),
 ) (*http.Response, context.CancelFunc, error) {
 	streamCtx, cancelStream := context.WithCancel(parentCtx)
-	var headerTimedOut atomic.Bool
+	const (
+		headerTimerActive int32 = 0
+		headerTimerDone   int32 = 1
+		headerTimerFired  int32 = 2
+	)
+	var timerState atomic.Int32
 	var headerTimer *time.Timer
 	if headerTimeout > 0 {
 		headerTimer = time.AfterFunc(headerTimeout, func() {
-			headerTimedOut.Store(true)
-			cancelStream()
+			if timerState.CompareAndSwap(headerTimerActive, headerTimerFired) {
+				cancelStream()
+			}
 		})
 	}
 	req, err := buildReq(streamCtx)
 	if err != nil {
 		if headerTimer != nil {
 			headerTimer.Stop()
+			timerState.CompareAndSwap(headerTimerActive, headerTimerDone)
 		}
 		cancelStream()
 		return nil, nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err := s.httpClient.Do(req)
+	timedOut := false
 	if headerTimer != nil {
 		headerTimer.Stop()
+		// 严格 CAS 互斥裁决：若主协程赢下 active->done，回调即使延迟调度也绝不再取消 streamCtx；
+		// 若回调先赢下 active->fired，则主协程确定性感知超时并清理响应体。
+		if !timerState.CompareAndSwap(headerTimerActive, headerTimerDone) {
+			timedOut = timerState.Load() == headerTimerFired
+		}
 	}
-	// 防首响头超时竞态：若 headerTimer 在 Do 成功返回瞬间已触发并取消 streamCtx，绝不放行已取消响应以免发头后误报 502。
-	if headerTimedOut.Load() {
+	if timedOut {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
@@ -610,14 +669,35 @@ func decodeJSONBytesUseNumber(raw []byte, dst any) error {
 }
 
 func validateStreamType(resp *http.Response) error {
+	return validateStreamTypeWithTimeout(resp, nil, 10*time.Second)
+}
+
+func validateStreamTypeWithTimeout(resp *http.Response, cancelStream context.CancelFunc, timeout time.Duration) error {
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err == nil && mediaType == "text/event-stream" {
 		return nil
 	}
 	// 某些兼容反代/引擎在流式请求遇 4xx/500 业务错时返回 HTTP 200 application/json 内嵌 {"error":...}：
-	// 若能明确识别为客户端/单模型业务错，直接按免熔断 UpstreamStatusError 透传，避免误熔断健康节点。
+	// 读取诊断正文必须受限时看门狗保护，杜绝上游发出 200 JSON 头后卡死造成协程与在途计数永久泄漏。
 	if err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) && resp.Body != nil {
-		if body, rErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024)); rErr == nil && len(body) > 0 {
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		var timedOut atomic.Bool
+		abortRead := func() {
+			timedOut.Store(true)
+			if cancelStream != nil {
+				cancelStream()
+			}
+			_ = resp.Body.Close()
+		}
+		watchdog := newStreamIdleWatchdog(abortRead, timeout)
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		watchdog.Stop()
+		if timedOut.Load() {
+			return fmt.Errorf("上游返回非流式 JSON 响应且读取正文超时（超过 %s）", timeout)
+		}
+		if rErr == nil && len(body) > 0 {
 			var obj map[string]any
 			if decodeJSONBytesUseNumber(body, &obj) == nil && obj != nil && obj["error"] != nil {
 				if clientErr := classifyEmbeddedUpstreamClientError("流式对话推理引擎", obj["error"]); clientErr != nil {
@@ -627,6 +707,17 @@ func validateStreamType(resp *http.Response) error {
 		}
 	}
 	return errors.New("上游未返回 SSE 事件流")
+}
+
+// streamPreHeaderErrorReadTimeout 计算流式建连后、尚未向客户端发头前读取 4xx/5xx 或 200 JSON 诊断正文的上限时长。
+func streamPreHeaderErrorReadTimeout(headerTimeout, idleTimeout time.Duration) time.Duration {
+	if headerTimeout > 0 && (idleTimeout <= 0 || headerTimeout < idleTimeout) {
+		return headerTimeout
+	}
+	if idleTimeout > 0 {
+		return idleTimeout
+	}
+	return 10 * time.Second
 }
 
 func decodeChatChunk(raw string) (map[string]any, error) {

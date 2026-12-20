@@ -325,6 +325,43 @@ class Verification(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected):
                     vr.verify(folder, self.version)
 
+    def test_cl64_unquote_build_value_and_previous_trimpath_compat(self):
+        # B10-P2-8：准确还原 \t/\n/\xHH 转义，不对历史基线（previous=True）早期未开启 -trimpath 的产物误报。
+        self.assertEqual(vr._unquote_build_value(r'"a\tb\nc\"d\\e"'), 'a\tb\nc"d\\e')
+        self.assertEqual(vr._unquote_build_value(r'"\x41\t\u4e2d"'), "A\t中")
+
+        def synth_buildinfo(lines):
+            def encode_uvarint(val):
+                out = bytearray()
+                while val >= 0x80:
+                    out.append((val & 0x7F) | 0x80)
+                    val >>= 7
+                out.append(val)
+                return bytes(out)
+
+            go_ver = b"go1.27.1"
+            mod_text = ("\n".join(lines) + "\n").encode("utf-8")
+            mod_blob = vr.MODINFO_START + mod_text + vr.MODINFO_END
+            header = bytearray(32)
+            header[:len(vr.BUILDINFO_MAGIC)] = vr.BUILDINFO_MAGIC
+            header[14] = 8
+            header[15] = 2
+            return bytes(header) + encode_uvarint(len(go_ver)) + go_ver + encode_uvarint(len(mod_blob)) + mod_blob
+
+        legacy_data = synth_buildinfo([
+            f"path\t{vr.EXPECTED_MODULE}/cmd/colab-nexus",
+            f"mod\t{vr.EXPECTED_MODULE}",
+            "build\t-tags=with_quic,with_utls",
+            "build\tCGO_ENABLED=0",
+            "build\tGOOS=linux",
+            "build\tGOARCH=amd64",
+            f"build\t-ldflags=\"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v2.1.0\"",
+        ])
+        # previous=True 兼容早期无 -trimpath 产物，而当前候选 previous=False 仍必须强制拦截。
+        vr.check_go_buildinfo(vr.AMD64, legacy_data, "2.1.0", previous=True)
+        with self.assertRaisesRegex(ValueError, "trimpath"):
+            vr.check_go_buildinfo(vr.AMD64, legacy_data, "2.1.0", previous=False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

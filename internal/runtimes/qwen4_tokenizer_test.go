@@ -31,7 +31,16 @@ func TestQwen4CompatibleTokenizerLaunch(t *testing.T) {
 			t.Error("丢失缓存量化参数")
 		}
 	}
-	for _, id := range []string{"other/Qwen4-35B-A3B-Uncensored", "Qwen/Qwen4-35B-A3B-FP8", "org/example"} {
+	// 已逐字节校验过 tokenizer-compat 五文件哈希的官方 Qwen4-35B-A3B-FP8（禁用远端代码时）也须启用兼容分词器，
+	// 避免因根目录仅有 tiktoken.model 与 auto_map 触发慢分词器转换失败。
+	fp8Script := qwenLauncher(t, Qwen4OfficialFP8Model, "fp8")
+	if !strings.Contains(fp8Script, "--tokenizer-mode hf") || !strings.Contains(fp8Script, Qwen4OfficialFP8Revision) || !strings.Contains(fp8Script, "tokenizer-compat/tokenizer.json") {
+		t.Error("Qwen/Qwen4-35B-A3B-FP8 禁用远端代码时必须启用已验签的兼容分词器")
+	}
+	if strings.Contains(fp8Script, "--trust-remote-code") {
+		t.Fatal("Qwen/Qwen4-35B-A3B-FP8 不得默认开启 --trust-remote-code")
+	}
+	for _, id := range []string{"other/Qwen4-35B-A3B-Uncensored", "org/example"} {
 		if s := qwenLauncher(t, id, "bf16"); strings.Contains(s, "--tokenizer-mode hf") || strings.Contains(s, "__NEXUS_QWEN4_COMPAT__") {
 			t.Errorf("不应修改 %s 的分词器", id)
 		}

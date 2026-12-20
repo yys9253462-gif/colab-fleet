@@ -43,10 +43,13 @@ const (
 	closeAlertDrainTimeout     = 1500 * time.Millisecond
 	closeTunnelsDefaultTimeout = 3 * time.Second
 	closeControlLoopTimeout    = 500 * time.Millisecond
-	// closeRacerDefaultTimeout 为抢卡停机收尾施加有限硬超时上限（覆盖 5s 等待 + 4s 释放 + 2s 落库 + 余量），防永久死锁。
+	// closeRacerDefaultTimeout 为抢卡停机收尾施加有限硬超时上限，并受全局停机预算动态裁剪，防永久死锁与击穿 15 秒红线。
 	closeRacerDefaultTimeout = 13 * time.Second
 	// closeTrainingCoordWaitTimeout 并行排水超限后留给训练协调组响应取消并交还租约的有界收敛窗。
 	closeTrainingCoordWaitTimeout = 1 * time.Second
+	// closeGlobalShutdownBudget 自 MarkShuttingDown 起算的全局优雅停机硬预算（严格低于 systemd TimeoutStopSec=15s），
+	// 为 Bus.Close() 与 Store.Close() 留足安全余量，绝不允许各阶段超时串行叠加击穿 15 秒强杀红线。
+	closeGlobalShutdownBudget = 11500 * time.Millisecond
 )
 
 // Application 持有二代全量领域服务、底层基础设施与 HTTP 路由实例。
@@ -73,6 +76,8 @@ type Application struct {
 
 	startedAt                 time.Time
 	shuttingDown              atomic.Bool
+	shutdownStartOnce         sync.Once
+	shutdownStartedAt         time.Time
 	racerStopOnce             sync.Once
 	racerDone                 chan struct{}
 	instanceID                string
@@ -86,6 +91,9 @@ type Application struct {
 	workerCancel              context.CancelFunc
 	alertMu                   sync.Mutex
 	alertStarted              bool
+	alertStarting             bool
+	alertDrained              bool
+	alertReadyCh              chan struct{}
 	alertCancel               context.CancelFunc
 	alertDrainCh              chan struct{}
 	alertDrainOnce            sync.Once
@@ -96,6 +104,7 @@ type Application struct {
 	closeDrainTimeout         time.Duration
 	closeTunnelsTimeout       time.Duration
 	closeRacerTimeout         time.Duration
+	closeGlobalBudget         time.Duration
 	trainingCoordRetry        time.Duration
 	trainingCoordScanInterval time.Duration
 	trainingCoordTTL          time.Duration
@@ -105,6 +114,7 @@ type Application struct {
 	tunnelInvWorkers          int
 	lastPubWarnUnix           atomic.Int64
 	v1KeyLimiter              *v1InvalidKeyLimiter
+	authSaturatedLimiter      *authSaturatedTokenBucket
 }
 
 // hasActiveExternalNodeGuard 核验节点当前是否存在未过期的外部维护保护（部署、停机、删卡或节点重置写入的非 claim: 令牌）。
@@ -324,13 +334,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	poolSvc.SetOnSSHHostChanged(cleanupSSHHostPin)
 	ledgerSvc := ledger.NewService(store, vault, settings)
 	ledgerSvc.SetLockoutCounter(func() int {
-		n := 0
-		for _, item := range authSvc.LockoutsSnapshot() {
-			if item.IsLocked {
-				n++
-			}
-		}
-		return n
+		return authSvc.ActiveLockedCount(context.Background())
 	})
 	// 脱敏备份导入恢复 gateway_config 后的缓存失效与集群广播将在 Application 构造完毕后统一挂载。
 	mcpSvc := mcp.NewService(
@@ -635,10 +639,13 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				return nil, listErr
 			}
 			return map[string]any{
-				"node_id": res.NodeID,
-				"path":    res.Path,
-				"items":   res.Items,
-				"total":   res.Total,
+				"node_id":         res.NodeID,
+				"path":            res.Path,
+				"items":           res.Items,
+				"total":           res.Total,
+				"total_entries":   res.TotalEntries,
+				"truncated":       res.Truncated,
+				"skipped_invalid": res.SkippedInvalid,
 			}, nil
 		}),
 		mcp.WithRequestLogger(func(lCtx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
@@ -667,29 +674,30 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	)
 
 	a := &Application{
-		bridge:       bridge,
-		proxyAdapter: proxyAdapter,
-		remoteCancel: cancelRemote,
-		Settings:     settings,
-		updates:      newPanelUpdateChecker(core.Version, core.BuildTime, settings.DataDir),
-		Store:        store,
-		Vault:        vault,
-		Bus:          evBus,
-		Tunnels:      tunnels,
-		Auth:         authSvc,
-		Accounts:     accSvc,
-		Proxies:      proxySvc,
-		Pool:         poolSvc,
-		Racer:        racerSvc,
-		Recipes:      recipesSvc,
-		Gateway:      gwSvc,
-		Workbench:    wbSvc,
-		Training:     trainSvc,
-		Ledger:       ledgerSvc,
-		MCP:          mcpSvc,
-		startedAt:    time.Now(),
-		instanceID:   instanceID,
-		v1KeyLimiter: newV1InvalidKeyLimiter(),
+		bridge:               bridge,
+		proxyAdapter:         proxyAdapter,
+		remoteCancel:         cancelRemote,
+		Settings:             settings,
+		updates:              newPanelUpdateChecker(core.Version, core.BuildTime, settings.DataDir),
+		Store:                store,
+		Vault:                vault,
+		Bus:                  evBus,
+		Tunnels:              tunnels,
+		Auth:                 authSvc,
+		Accounts:             accSvc,
+		Proxies:              proxySvc,
+		Pool:                 poolSvc,
+		Racer:                racerSvc,
+		Recipes:              recipesSvc,
+		Gateway:              gwSvc,
+		Workbench:            wbSvc,
+		Training:             trainSvc,
+		Ledger:               ledgerSvc,
+		MCP:                  mcpSvc,
+		startedAt:            time.Now(),
+		instanceID:           instanceID,
+		v1KeyLimiter:         newV1InvalidKeyLimiter(),
+		authSaturatedLimiter: newAuthSaturatedTokenBucket(),
 	}
 	authSvc.SetSessionRevokedHook(func(hash string, others bool) {
 		if others {
@@ -735,6 +743,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 // 2. 提前非阻塞取消后台协程、远端观测、云盘挂载授权、在途抢卡任务与训练监控，使其在 HTTP 排水窗口内同步开始收敛；
 // 3. 训练分布式协调锁保持持有直至 Close 阶段一训练协程收尾后释放，防止提前交锁引发状态竞争。
 func (a *Application) MarkShuttingDown() {
+	a.shutdownStartOnce.Do(func() {
+		a.shutdownStartedAt = time.Now()
+	})
 	a.shuttingDown.Store(true)
 	a.workerMu.Lock()
 	controlCancel := a.controlCancel
@@ -774,16 +785,37 @@ func (a *Application) MarkShuttingDown() {
 	}
 }
 
-// Close 按阶段并行收敛业务协程并有序关闭计量队列、远端隧道、事件总线与数据库连接。
+// Close 按全局停机硬预算动态裁剪各阶段超时，并行收敛业务协程并有序关闭计量队列、远端隧道、事件总线与数据库连接。
 func (a *Application) Close() error {
 	a.MarkShuttingDown()
+
+	globalBudget := a.closeGlobalBudget
+	if globalBudget <= 0 {
+		globalBudget = closeGlobalShutdownBudget
+	}
+	deadline := a.shutdownStartedAt.Add(globalBudget)
+	capBudget := func(want, reserveForNext time.Duration) time.Duration {
+		rem := time.Until(deadline) - reserveForNext
+		if rem <= 0 {
+			return 0
+		}
+		if want <= 0 || want > rem {
+			return rem
+		}
+		return want
+	}
 
 	drainTimeout := a.closeDrainTimeout
 	if drainTimeout <= 0 {
 		drainTimeout = closeParallelDrainTimeout
 	}
+	// 为日志刷盘、告警排水、远端隧道、总线与数据库预留基础收尾余量（最低不超全局截止时间）。
+	drainBudget := capBudget(drainTimeout, 1500*time.Millisecond)
+	if drainBudget <= 0 {
+		drainBudget = capBudget(drainTimeout, 0)
+	}
 
-	// 阶段一：在统一硬超时内并行收敛依赖隧道和数据库的上层协程，防止串行超时叠加突破 15 秒强杀红线。
+	// 阶段一：在统一硬超时内并行收敛依赖隧道和数据库的上层协程，并同步并行等待 CLI 身份核验取消收敛。
 	var drainWG sync.WaitGroup
 	runDrain := func(fn func()) {
 		drainWG.Add(1)
@@ -797,9 +829,13 @@ func (a *Application) Close() error {
 	if a.Pool != nil {
 		runDrain(a.Pool.WaitRemoteNodeProbes)
 	}
+	if a.bridge != nil {
+		runDrain(a.bridge.stopCLIVerification)
+		runDrain(a.bridge.CloseDriveMounts)
+	}
 	if a.Training != nil {
 		runDrain(func() {
-			_ = a.Training.ShutdownWithTimeout(drainTimeout)
+			_ = a.Training.ShutdownWithTimeout(drainBudget)
 			// 仅在训练收尾收敛后再释放分布式协调锁，杜绝停机排水初段提前交锁。
 			a.releaseTrainingCoordinator()
 		})
@@ -807,10 +843,17 @@ func (a *Application) Close() error {
 		runDrain(a.releaseTrainingCoordinator)
 	}
 	if a.Workbench != nil {
-		runDrain(func() { _ = a.Workbench.ShutdownWithTimeout(drainTimeout) })
+		runDrain(func() { _ = a.Workbench.ShutdownWithTimeout(drainBudget) })
 	}
 	if a.Accounts != nil {
 		runDrain(a.Accounts.Shutdown)
+	}
+	if a.Proxies != nil {
+		runDrain(func() {
+			pCtx, pCancel := context.WithTimeout(context.Background(), drainBudget)
+			defer pCancel()
+			_ = a.Proxies.Shutdown(pCtx)
+		})
 	}
 
 	drainDone := make(chan struct{})
@@ -818,86 +861,115 @@ func (a *Application) Close() error {
 		drainWG.Wait()
 		close(drainDone)
 	}()
-	drainTimer := time.NewTimer(drainTimeout)
-	select {
-	case <-drainDone:
-		drainTimer.Stop()
-	case <-drainTimer.C:
-		log.Printf("[星穹二代] 优雅停机并行收敛达到 %v 上限，继续刷盘计量日志并释放底层资源", drainTimeout)
-		// 即使并行排水已达上限，也触发训练协调锁取消并短暂等待其退出，避免关库/关总线后产生并发写异常。
-		a.workerMu.Lock()
-		coordCancel := a.trainingCoordCancel
-		a.workerMu.Unlock()
-		if coordCancel != nil {
-			coordCancel()
-			coordDone := make(chan struct{})
-			go func() {
-				a.trainingCoordWG.Wait()
-				close(coordDone)
-			}()
-			coordTimer := time.NewTimer(closeTrainingCoordWaitTimeout)
-			select {
-			case <-coordDone:
-				coordTimer.Stop()
-			case <-coordTimer.C:
-				log.Printf("[星穹二代] 训练协调协程等待退出超过 %v，继续完成底层资源释放", closeTrainingCoordWaitTimeout)
+	if drainBudget > 0 {
+		drainTimer := time.NewTimer(drainBudget)
+		select {
+		case <-drainDone:
+			drainTimer.Stop()
+		case <-drainTimer.C:
+			log.Printf("[星穹二代] 优雅停机并行收敛达到 %v 上限，继续刷盘计量日志并释放底层资源", drainBudget)
+			// 即使并行排水已达上限，也触发训练协调锁取消并短暂等待其退出，避免关库/关总线后产生并发写异常。
+			a.workerMu.Lock()
+			coordCancel := a.trainingCoordCancel
+			a.workerMu.Unlock()
+			if coordCancel != nil {
+				coordCancel()
+				if coordWait := capBudget(closeTrainingCoordWaitTimeout, 500*time.Millisecond); coordWait > 0 {
+					coordDone := make(chan struct{})
+					go func() {
+						a.trainingCoordWG.Wait()
+						close(coordDone)
+					}()
+					coordTimer := time.NewTimer(coordWait)
+					select {
+					case <-coordDone:
+						coordTimer.Stop()
+					case <-coordTimer.C:
+						log.Printf("[星穹二代] 训练协调协程等待退出超过 %v，继续完成底层资源释放", coordWait)
+					}
+				}
 			}
 		}
 	}
 
 	// 阶段二：关库前刷盘排队中的网关与模型上下文协议异步计量日志。
 	if a.Gateway != nil {
-		a.Gateway.FlushRequestLogs(closeLogFlushTimeout)
+		if flushWait := capBudget(closeLogFlushTimeout, 1000*time.Millisecond); flushWait > 0 {
+			a.Gateway.FlushRequestLogs(flushWait)
+		} else if rem := capBudget(closeLogFlushTimeout, 0); rem > 0 {
+			a.Gateway.FlushRequestLogs(rem)
+		}
 	}
 	// 控制循环在进入停机时已取消。等待退出后再关隧道，禁止迟到的广播发起新任务。
 	a.workerMu.Lock()
 	controlDone := a.controlDone
 	a.workerMu.Unlock()
 	if controlDone != nil {
-		timer := time.NewTimer(closeControlLoopTimeout)
-		select {
-		case <-controlDone:
-			timer.Stop()
-		case <-timer.C:
-			log.Print("集群控制循环仍在退出，已阻止新增失效任务")
+		if ctrlWait := capBudget(closeControlLoopTimeout, 800*time.Millisecond); ctrlWait > 0 {
+			timer := time.NewTimer(ctrlWait)
+			select {
+			case <-controlDone:
+				timer.Stop()
+			case <-timer.C:
+				log.Print("集群控制循环仍在退出，已阻止新增失效任务")
+			}
 		}
 	}
-	// 不让一般后台任务的 5 秒上限截断抢卡释放回执与超时状态落库，但仍施加有限硬超时上限防止永久死锁。
+	// 不让一般后台任务的 5 秒上限截断抢卡释放回执与超时状态落库，同时按自 MarkShuttingDown 起的全局停机预算动态裁剪上限，
+	// 严防抢卡与后续告警/隧道收尾串行叠加击穿 systemd TimeoutStopSec=15s 强杀红线。
 	if a.racerDone != nil {
 		racerTimeout := a.closeRacerTimeout
 		if racerTimeout <= 0 {
 			racerTimeout = closeRacerDefaultTimeout
 		}
-		racerTimer := time.NewTimer(racerTimeout)
-		select {
-		case <-a.racerDone:
-			racerTimer.Stop()
-		case <-racerTimer.C:
-			log.Printf("[星穹二代] 抢卡收尾等待达到 %v 上限，继续完成告警排水与资源关闭", racerTimeout)
+		// 始终为告警排水与隧道关闭预留至少 1.2 秒（当全局预算允许时）。
+		racerWait := capBudget(racerTimeout, 1200*time.Millisecond)
+		if racerWait <= 0 {
+			racerWait = capBudget(racerTimeout, 0)
+		}
+		if racerWait > 0 {
+			racerTimer := time.NewTimer(racerWait)
+			select {
+			case <-a.racerDone:
+				racerTimer.Stop()
+			case <-racerTimer.C:
+				log.Printf("[星穹二代] 抢卡收尾等待达到 %v 上限，继续完成告警排水与资源关闭", racerWait)
+			}
+		} else {
+			select {
+			case <-a.racerDone:
+			default:
+				log.Printf("[星穹二代] 全局停机预算已紧迫，跳过继续阻塞等待抢卡收尾并立即推进告警与资源关闭")
+			}
 		}
 	}
-	// 等抢卡收尾与终态事件广播完成后，留出短排水窗将排队与停机期产出的终态告警送出，再退订并关闭总线。
-	a.drainAlertDispatcher(closeAlertDrainTimeout)
-	if a.bridge != nil {
-		a.bridge.stopCLIVerification()
+	// 阶段三：待抢卡收尾与终态事件广播完成后，在剩余停机预算内收尾告警转发器与远端隧道。
+	alertWait := capBudget(closeAlertDrainTimeout, 400*time.Millisecond)
+	if alertWait <= 0 {
+		alertWait = 100 * time.Millisecond
 	}
-	// 阶段三：待训练与抢卡安全感知停机退出后再关闭远端隧道，施加有界总超时防止半开连接击穿 12s/15s 红线。
+	a.drainAlertDispatcher(alertWait)
+
 	if a.Tunnels != nil {
 		tunnelsTimeout := a.closeTunnelsTimeout
 		if tunnelsTimeout <= 0 {
 			tunnelsTimeout = closeTunnelsDefaultTimeout
+		}
+		tunnelsWait := capBudget(tunnelsTimeout, 0)
+		if tunnelsWait <= 0 {
+			tunnelsWait = 150 * time.Millisecond
 		}
 		tunnelsDone := make(chan struct{})
 		go func() {
 			a.Tunnels.CloseAll()
 			close(tunnelsDone)
 		}()
-		tunnelsTimer := time.NewTimer(tunnelsTimeout)
+		tunnelsTimer := time.NewTimer(tunnelsWait)
 		select {
 		case <-tunnelsDone:
 			tunnelsTimer.Stop()
 		case <-tunnelsTimer.C:
-			log.Printf("[星穹二代] 关闭远端隧道达到 %v 超时上限，继续完成总线与数据库收尾", tunnelsTimeout)
+			log.Printf("[星穹二代] 关闭远端隧道达到 %v 超时上限，继续完成总线与数据库收尾", tunnelsWait)
 		}
 	}
 	// 阶段四：关闭事件总线。

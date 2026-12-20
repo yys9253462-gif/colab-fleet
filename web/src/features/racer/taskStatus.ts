@@ -51,7 +51,12 @@ export function recordRacerProgress(states: Map<string, TaskLog>, entry: TaskLog
     if (prev) {
       if (entry.event_source === prev.event_source && entry.seq && prev.seq) {
         if (entry.seq <= prev.seq) return;
-      } else if (Date.parse(entry.timestamp ?? "") < Date.parse(prev.timestamp ?? "")) return;
+      } else {
+        const nextMs = entryTimeMs(entry);
+        const prevMs = entryTimeMs(prev);
+        if (!Number.isFinite(nextMs) && Number.isFinite(prevMs)) return;
+        if (Number.isFinite(nextMs) && Number.isFinite(prevMs) && nextMs < prevMs) return;
+      }
     }
     states.set(key, entry);
   }
@@ -60,8 +65,11 @@ export function recordRacerProgress(states: Map<string, TaskLog>, entry: TaskLog
       keep("resume");
       keep("round");
       break;
-    case "task_suspended":
     case "round_waiting":
+      // 携带 account_id 的 round_waiting 仅表示单账号级预检/复核进度，不代表整任务停等，不得覆盖整任务级 round 状态槽
+      if (!entry.account_id) keep("round");
+      break;
+    case "task_suspended":
     case "probe":
     case "winner_pending":
       keep("round");

@@ -22,7 +22,8 @@ const subPath = ref("");
 const activeFormat = ref<"caddy" | "nginx">("caddy");
 
 const DOMAIN_RE = /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
-const SUBPATH_RE = /^\/[a-zA-Z0-9/_-]{1,40}$/;
+// 逐段校验子路径：严禁连续斜杠（//），防止生成协议相对开放重定向
+const SUBPATH_RE = /^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/;
 
 function fillCurrentDomain(): void {
   if (typeof window === "undefined") return;
@@ -36,12 +37,14 @@ function fillCurrentDomain(): void {
 }
 
 const cleanDomain = computed(() => domain.value.trim().toLowerCase());
-const cleanPort = computed(() => {
-  const n = Math.round(Number(localPort.value) || 8765);
-  return Math.max(1024, Math.min(65535, n));
-});
+const rawPortNum = computed(() => Number(localPort.value));
+const isPortValid = computed(
+  () => Number.isInteger(rawPortNum.value) && rawPortNum.value >= 1024 && rawPortNum.value <= 65535
+);
+const cleanPort = computed(() => (isPortValid.value ? rawPortNum.value : 8765));
+const rawSubPath = computed(() => subPath.value.trim());
 const cleanSubPath = computed(() => {
-  const raw = subPath.value.trim().replace(/\/+$/, "");
+  const raw = rawSubPath.value.replace(/\/+$/, "");
   if (!raw || raw === "/") return "";
   return raw.startsWith("/") ? raw : `/${raw}`;
 });
@@ -50,14 +53,20 @@ const validationError = computed(() => {
   if (!DOMAIN_RE.test(cleanDomain.value)) {
     return "请输入合法域名（如 nexus.example.com，勿包含协议头或特殊符号）";
   }
-  if (cleanSubPath.value && !SUBPATH_RE.test(cleanSubPath.value)) {
-    return "子路径仅允许以 / 开头的字母、数字、下划线或短横线（如 /nexus）";
+  if (!isPortValid.value) {
+    return "本机服务监听端口须为 1024 ~ 65535 之间的整数，请修正后再复制配置";
+  }
+  if (rawSubPath.value.includes("//")) {
+    return "子路径不可包含连续斜杠（//），请使用单斜杠分隔（如 /nexus）";
+  }
+  if (cleanSubPath.value && (cleanSubPath.value.length > 41 || !SUBPATH_RE.test(cleanSubPath.value))) {
+    return "子路径仅允许以 / 开头的字母、数字、下划线或短横线，且总长不超过 41 位（如 /nexus）";
   }
   return "";
 });
 
 const caddyConfig = computed(() => {
-  if (validationError.value) return "# 请先修正上方域名或子路径格式";
+  if (validationError.value) return "# 请先修正上方域名、端口或子路径格式";
   const upstream = `127.0.0.1:${cleanPort.value}`;
   if (cleanSubPath.value) {
     return `${cleanDomain.value} {
@@ -95,11 +104,14 @@ const caddyConfig = computed(() => {
 });
 
 const nginxConfig = computed(() => {
-  if (validationError.value) return "# 请先修正上方域名或子路径格式";
+  if (validationError.value) return "# 请先修正上方域名、端口或子路径格式";
   const loc = cleanSubPath.value ? `${cleanSubPath.value}/` : "/";
   const pass = cleanSubPath.value
     ? `http://127.0.0.1:${cleanPort.value}/`
     : `http://127.0.0.1:${cleanPort.value}`;
+  const exactRedirectBlock = cleanSubPath.value
+    ? `\n    # 无尾斜杠访问子路径时自动 308 补齐末尾斜杠，防止直接 404\n    location = ${cleanSubPath.value} {\n        return 308 ${cleanSubPath.value}/;\n    }\n`
+    : "";
   return `server {
     listen 443 ssl;
     # Nginx 1.25.1 及以上可启用下一行
@@ -110,7 +122,7 @@ const nginxConfig = computed(() => {
     ssl_certificate     /etc/letsencrypt/live/${cleanDomain.value}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${cleanDomain.value}/privkey.pem;
     client_max_body_size 128m;
-
+${exactRedirectBlock}
     location ${loc} {
         proxy_pass ${pass};
         proxy_http_version 1.1;

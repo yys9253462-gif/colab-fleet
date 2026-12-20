@@ -450,8 +450,14 @@ function refreshDrawerStats(): void {
 }
 
 function applyIssuedKey(): void {
-  if (!latestIssuedKey.value?.raw_key) return;
-  emit("use-key", latestIssuedKey.value.raw_key);
+  const issued = latestIssuedKey.value;
+  if (!issued?.raw_key) return;
+  const key = issued.key as PolicyGatewayKeyLike;
+  if (key.enabled === false || keyLifecycle(key).kind === "expired") {
+    ui.notify("info", "该密钥当前不可直接调用", "请先启用或续期后再填入试验场");
+    return;
+  }
+  emit("use-key", issued.raw_key);
   emit("update:open", false);
 }
 

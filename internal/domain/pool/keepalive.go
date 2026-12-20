@@ -355,16 +355,17 @@ func (s *Service) executeKeepAliveForNode(
 	var sourceType string
 	type observedRoute struct{ created, alias, url, token string }
 	var before observedRoute
-	var presence, ticket, gpuTicket int64
+	var presence, ticket, gpuBaseline int64
 	var zeroCUT4 bool
-	// 数据库签发顺序在不同服务和同一秒内也唯一；网络探测不持有事务或锁。
+	// 数据库签发心跳序号在不同服务和同一秒内也唯一；普通保活仅读取 gpu_revision 基线而不递增显卡修订号，
+	// 避免推进部署实时探活共享栅栏列 gpu_sample_revision 误杀在途模型状态跃迁（S64-A16-03）。
 	if err := db.RunWithRetry(ctx, 5, func() error {
-		return s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes SET heartbeat_revision=heartbeat_revision+1,gpu_revision=gpu_revision+1
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes SET heartbeat_revision=heartbeat_revision+1
 			WHERE id=? AND mode=? AND (NOT ? OR keep_alive_enabled=1)
 			AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
-			RETURNING source_type, colab_presence_revision, heartbeat_revision,gpu_revision, zero_cu_t4, keep_alive_count,
+			RETURNING source_type, colab_presence_revision, heartbeat_revision, gpu_revision, zero_cu_t4, keep_alive_count,
 				created_at,COALESCE(cli_session_name,''),COALESCE(proxy_url,''),COALESCE(proxy_token_encrypted,'')`,
-			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &gpuTicket, &zeroCUT4, &prevCount, &before.created, &before.alias, &before.url, &before.token)
+			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &gpuBaseline, &zeroCUT4, &prevCount, &before.created, &before.alias, &before.url, &before.token)
 	}); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			var exists bool
@@ -612,7 +613,7 @@ func (s *Service) executeKeepAliveForNode(
 		}
 		if adopt {
 			times.advance(now)
-			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, gpuTicket, times, sessionOnly, sample, token); err != nil {
+			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, gpuBaseline, times, sessionOnly, sample, token); err != nil {
 				return err
 			}
 		}
@@ -657,7 +658,7 @@ func (times *heartbeatTimes) advance(now time.Time) {
 	times.updated = later(times.updated)
 }
 
-func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket, gpuTicket int64, times heartbeatTimes, sessionOnly bool, res KeepAliveResult, encProxyToken string) error {
+func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket, gpuBaseline int64, times heartbeatTimes, sessionOnly bool, res KeepAliveResult, encProxyToken string) error {
 	// df 可以单独成功。缺少 GPU 总量时用 NULL 保留已保存的 GPU 观测，完整采样的零值照常写入。
 	var gpuTotal, gpuUsed, gpuUtil, temp, diskTotal any
 	var diskUsed float64
@@ -677,14 +678,13 @@ func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket,
 		}
 	}
 	if gpuTotal != nil {
-		// 心跳令牌仍应按心跳序列刷新。只丢弃比其他进程显卡采样旧的 GPU 部分。
-		result, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET gpu_sample_revision=? WHERE id=? AND gpu_sample_revision<?", gpuTicket, nodeID, gpuTicket)
-		if err != nil {
+		// 仅核对发起心跳以来是否存在更新的生命周期变更或部署探活样本（gpu_sample_revision > gpuBaseline）；
+		// 不主动推进 gpu_sample_revision，既拒绝重置/停服后的迟到显存回写，又不干扰在途部署状态跃迁栅栏。
+		var curSampleRev int64
+		if err := tx.QueryRowContext(ctx, "SELECT gpu_sample_revision FROM pool_nodes WHERE id=?", nodeID).Scan(&curSampleRev); err != nil {
 			return err
 		}
-		if n, err := result.RowsAffected(); err != nil {
-			return err
-		} else if n == 0 {
+		if curSampleRev > gpuBaseline {
 			gpuTotal, gpuUsed, gpuUtil, temp = nil, nil, nil, nil
 		}
 	}

@@ -39,9 +39,26 @@ _nexus_clone_repo_safe() {
   fi
   if [ -e "$target_dir" ]; then
     if _nexus_repo_valid "$target_dir" "$req_sub"; then
-      return 0
+      if [ -z "$pin_ref" ]; then
+        return 0
+      fi
+      local cur_rev=""
+      cur_rev="$(git -C "$target_dir" rev-parse HEAD 2>/dev/null || echo "")"
+      if [ "$cur_rev" = "$pin_ref" ]; then
+        return 0
+      fi
+      echo "[星穹音频] 检测到源码仓版本漂移（${cur_rev:-unknown} != ${pin_ref}），正在原子切换至锁定修订..." >&2
+      if GIT_TERMINAL_PROMPT=0 _nexus_run_timeout 180 git -C "$target_dir" fetch --depth 1 origin "$pin_ref" \
+        && git -C "$target_dir" checkout --detach FETCH_HEAD \
+        && { [ "$recursive" != "1" ] || GIT_TERMINAL_PROMPT=0 _nexus_run_timeout 180 git -C "$target_dir" submodule update --init --recursive --depth 1; } \
+        && _nexus_repo_valid "$target_dir" "$req_sub" \
+        && [ "$(git -C "$target_dir" rev-parse HEAD 2>/dev/null || echo "")" = "$pin_ref" ]; then
+        return 0
+      fi
+      echo "[星穹音频] 原地切换锁定修订未完成，清理后重新安全拉取：${target_dir}" >&2
+    else
+      echo "[星穹音频] 检测到残缺源码仓目录，正在自动清理并重新拉取：${target_dir}" >&2
     fi
-    echo "[星穹音频] 检测到残缺源码仓目录，正在自动清理并重新拉取：${target_dir}" >&2
     rm -rf -- "$target_dir" 2>/dev/null || return 1
   fi
   tmp_dir="$(mktemp -d "${parent_dir}/.clone.XXXXXX")" || return 1
@@ -53,7 +70,8 @@ _nexus_clone_repo_safe() {
   fi
   if [ -n "$pin_ref" ]; then
     GIT_TERMINAL_PROMPT=0 _nexus_run_timeout 180 git -C "$tmp_dir" fetch --depth 1 origin "$pin_ref" && \
-      git -C "$tmp_dir" checkout --detach FETCH_HEAD || { rm -rf -- "$tmp_dir" 2>/dev/null || true; return 1; }
+      git -C "$tmp_dir" checkout --detach FETCH_HEAD && \
+      { [ "$recursive" != "1" ] || GIT_TERMINAL_PROMPT=0 _nexus_run_timeout 180 git -C "$tmp_dir" submodule update --init --recursive --depth 1; } || { rm -rf -- "$tmp_dir" 2>/dev/null || true; return 1; }
   fi
   if ! _nexus_repo_valid "$tmp_dir" "$req_sub"; then
     echo "[星穹音频] 错误：源码仓完整性校验未通过：${repo_url}" >&2
@@ -92,7 +110,7 @@ _nexus_audio_torch_snapshot() {
 }
 
 _nexus_ensure_isolated_cuda_torch() {
-  local pkgs="$1" has_gpu=0 cu_tag="" idx="" ok=0 snap=""
+  local pkgs="$1" has_gpu=0 cu_tag="" cap="" idx_list="" idx="" ok=0 snap=""
   if "$NEXUS_MM_PY" -c 'import importlib, sys, torch
 for m in sys.argv[1:]: importlib.import_module(m)
 ' $pkgs >/dev/null 2>&1; then
@@ -101,10 +119,22 @@ for m in sys.argv[1:]: importlib.import_module(m)
       return 0
     fi
   fi
-  command -v nvidia-smi >/dev/null 2>&1 && has_gpu=1 || true
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    has_gpu=1
+    cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' \r' || true)"
+  fi
   cu_tag="$(_nexus_detect_cuda_whl_tag)"
+  case "$cap" in
+    12.*|13.*)
+      # Blackwell（sm_120+）严禁回退 cu126/cu124 安装不兼容旧轮子，仅尝试 cu130 与 cu128。
+      idx_list="https://download.pytorch.org/whl/cu130 https://download.pytorch.org/whl/cu128"
+      ;;
+    *)
+      idx_list="https://download.pytorch.org/whl/${cu_tag} https://download.pytorch.org/whl/cu126 https://download.pytorch.org/whl/cu124"
+      ;;
+  esac
   echo "[星穹音频] 正在为隔离环境从 PyTorch 官方 ${cu_tag} 源补装 ${pkgs}..."
-  for idx in "https://download.pytorch.org/whl/${cu_tag}" "https://download.pytorch.org/whl/cu126" "https://download.pytorch.org/whl/cu124"; do
+  for idx in $idx_list; do
     if [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ "$NEXUS_USE_SYS_SITE_PKGS" = "0" ] && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
       if NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install --index-url "$idx" $pkgs; then ok=1; break; fi
     fi
@@ -145,13 +175,14 @@ __NEXUS_UV_OV__
 }
 
 _nexus_audio_pip_install() {
-  local snap_before="" cuda_before="0" ver_before="" cfile="" rc=0 snap_after="" cuda_after="0" ver_after=""
+  local snap_before="" cuda_before="0" ver_before="" cfile="" cu_idx="" rc=0 snap_after="" cuda_after="0" ver_after=""
   snap_before="$(_nexus_audio_torch_snapshot)"
   cuda_before="${snap_before%%|*}"
   ver_before="${snap_before#*|}"
   ver_before="${ver_before%%|*}"
   if [ -n "$ver_before" ] && [ -n "${NEXUS_RUN_DIR:-}" ] && [ -d "$NEXUS_RUN_DIR" ]; then
     cfile="$(mktemp "${NEXUS_RUN_DIR}/.audio_c.XXXXXX")" || return 1
+    _NEXUS_AUDIO_TMP_FILES="${_NEXUS_AUDIO_TMP_FILES:-} ${cfile}"
     "$NEXUS_MM_PY" - "$cfile" <<'__NEXUS_AUDIO_CONSTRAINTS__' 2>/dev/null || true
 import importlib.metadata as md, sys
 lines = []
@@ -169,9 +200,10 @@ __NEXUS_AUDIO_CONSTRAINTS__
     if [ ! -s "$cfile" ] && [ -n "$ver_before" ]; then
       printf 'torch==%s\n' "$ver_before" > "$cfile"
     fi
+    cu_idx="$(sed -n 's/.*+\(cu[0-9][0-9]*\).*/\1/p' "$cfile" 2>/dev/null | head -n 1 || true)"
   fi
   if [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ "$NEXUS_USE_SYS_SITE_PKGS" = "0" ] && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
-    NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install ${cfile:+-c "$cfile"} ${NEXUS_AUDIO_UV_OVERRIDE:+--override "$NEXUS_AUDIO_UV_OVERRIDE"} "$@" || rc=$?
+    NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install ${cfile:+-c "$cfile"} ${cu_idx:+--extra-index-url "https://download.pytorch.org/whl/${cu_idx}"} ${NEXUS_AUDIO_UV_OVERRIDE:+--override "$NEXUS_AUDIO_UV_OVERRIDE"} "$@" || rc=$?
     if [ "$rc" -ne 0 ]; then
       rc=0
       _nexus_run_timeout 600 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 --retries 2 --progress-bar off --upgrade-strategy only-if-needed ${cfile:+-c "$cfile"} "$@" || rc=$?
@@ -219,50 +251,71 @@ else
 fi
 
 if [ "$NEXUS_MM_ENV_PROFILE" = "cosyvoice3" ]; then
+  _nexus_ensure_isolated_cuda_torch "torch torchaudio"
   export NEXUS_COSYVOICE_DIR="${_NEXUS_REPOS_BASE}/CosyVoice"
-  _nexus_clone_repo_safe "https://github.com/FunAudioLLM/CosyVoice.git" "$NEXUS_COSYVOICE_DIR" "1" "third_party/Matcha-TTS" "${NEXUS_AUDIO_REF_COSYVOICE:-}"
-  if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cosyvoice.cli.cosyvoice' "$NEXUS_COSYVOICE_DIR/third_party/Matcha-TTS" "$NEXUS_COSYVOICE_DIR" >/dev/null 2>&1; then
-    echo "[星穹音频] 正在安装 CosyVoice3 轻量运行时依赖（带 CUDA torch 约束保护）..."
+  _nexus_clone_repo_safe "https://github.com/FunAudioLLM/CosyVoice.git" "$NEXUS_COSYVOICE_DIR" "1" "third_party/Matcha-TTS" "${NEXUS_AUDIO_REF_COSYVOICE:-06becc8476ae40d1cb9afe8143e7311e650a301c}"
+  if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2]); import cosyvoice.cli.cosyvoice, cosyvoice.dataset.processor, matcha.utils.audio, matcha.hifigan.models, matcha.models.components.flow_matching, wetext, pyworld, pyarrow, diffusers, einops, tiktoken, transformers, scipy, regex, gdown' "$NEXUS_COSYVOICE_DIR/third_party/Matcha-TTS" "$NEXUS_COSYVOICE_DIR" >/dev/null 2>&1; then
+    echo "[星穹音频] 正在安装 CosyVoice3 完整运行时依赖（含 pyworld/pyarrow/wetext/diffusers 与 CUDA torch 约束保护）..."
     _nexus_audio_pip_install \
-      conformer hydra-core HyperPyYAML inflect librosa lightning modelscope onnxruntime-gpu \
-      openai-whisper omegaconf pydantic rich soundfile wget x-transformers
+      conformer diffusers einops gdown HyperPyYAML inflect librosa lightning modelscope \
+      omegaconf onnxruntime-gpu openai-whisper pyarrow pydantic pyyaml regex rich scipy \
+      soundfile tiktoken tqdm transformers wetext wget x-transformers
+    if ! "$NEXUS_MM_PY" -c 'import pyworld' >/dev/null 2>&1; then
+      _nexus_audio_pip_install pyworld-prebuilt || _nexus_audio_pip_install pyworld
+    fi
   fi
   export PYTHONPATH="${NEXUS_COSYVOICE_DIR}/third_party/Matcha-TTS:${NEXUS_COSYVOICE_DIR}:${PYTHONPATH:-}"
+elif [ "$NEXUS_MM_ENV_PROFILE" = "chatterbox" ]; then
+  _nexus_ensure_isolated_cuda_torch "torch torchaudio"
+  if ! "$NEXUS_MM_PY" -c 'import chatterbox.mtl_tts' >/dev/null 2>&1; then
+    echo "[星穹音频] 正在独立隔离环境安全安装 Chatterbox（跳过上游 torch==2.6.0 硬锁保护 Blackwell CUDA）..."
+    _nexus_audio_pip_install \
+      "transformers>=4.46.0,<4.58.0" diffusers accelerate safetensors librosa conformer \
+      resemble-perth s3tokenizer omegaconf pykakasi spacy-pkuseg einops numpy scipy soundfile
+    _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 --retries 2 --progress-bar off --no-deps chatterbox-tts
+  fi
+elif [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
+  _nexus_ensure_isolated_cuda_torch "torch"
+  if ! "$NEXUS_MM_PY" -c 'import kokoro' >/dev/null 2>&1; then
+    echo "[星穹音频] 正在为 Kokoro Python 3.12 隔离环境安装 kokoro（带 CUDA torch 约束保护）..."
+    _nexus_audio_pip_install kokoro soundfile fastapi uvicorn huggingface_hub
+  fi
 elif [ "$NEXUS_MM_ENV_PROFILE" = "indextts25" ]; then
   _nexus_ensure_isolated_cuda_torch "torch torchaudio"
   export NEXUS_INDEXTTS_DIR="${_NEXUS_REPOS_BASE}/index-tts"
-  _nexus_clone_repo_safe "https://github.com/index-tts/index-tts.git" "$NEXUS_INDEXTTS_DIR" "0" "" "${NEXUS_AUDIO_REF_INDEXTTS:-}"
-  if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import indextts.infer_v2_5' "$NEXUS_INDEXTTS_DIR" >/dev/null 2>&1; then
-    echo "[星穹音频] 正在安装 IndexTTS-2.5 源码与轻量依赖（带 CUDA torch 约束与 protobuf 冲突隔离）..."
+  _nexus_clone_repo_safe "https://github.com/index-tts/index-tts.git" "$NEXUS_INDEXTTS_DIR" "0" "" "${NEXUS_AUDIO_REF_INDEXTTS:-d9e41aac89fd00b3d71497fddb287b7f24613712}"
+  if ! "$NEXUS_MM_PY" -c 'import platform, sys; sys.path.insert(0, sys.argv[1]); from transformers.cache_utils import QuantizedCacheConfig; import indextts.infer_v2_5, importlib_resources, rich, tensorboard, audiotools; (platform.system() != "Linux" or __import__("tn.chinese.normalizer"))' "$NEXUS_INDEXTTS_DIR" >/dev/null 2>&1; then
+    echo "[星穹音频] 正在安装 IndexTTS-2.5 源码与精确锁定依赖（transformers==4.52.1 + audiotools/WeTextProcessing 完整运行依赖）..."
     _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --progress-bar off --no-deps -e "$NEXUS_INDEXTTS_DIR"
     _nexus_audio_pip_install \
-      accelerate cn2an einops ffmpeg-python fugashi unidic-lite \
-      g2p-en jieba json5 librosa matplotlib modelscope munch numba omegaconf \
-      pandas safetensors sentencepiece textstat requests tqdm transformers soundfile \
+      accelerate cn2an einops ffmpeg-python fugashi unidic-lite importlib-resources \
+      g2p-en jieba json5 librosa matplotlib modelscope munch numba omegaconf openai-whisper \
+      pandas rich safetensors sentencepiece tensorboard textstat requests tqdm "transformers==4.52.1" "tokenizers==0.21.0" soundfile wetext "WeTextProcessing; sys_platform == 'linux'" \
       argbind pyloudnorm julius ffmpy pystoi torch-stoi flatten-dict markdown2 randomname
     # descript-audiotools 硬锁 protobuf<3.20，隔离 --no-deps 安装以防与现代 transformers/modelscope 死锁。
     _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 --retries 2 --progress-bar off --no-deps descript-audiotools
   fi
   export PYTHONPATH="${NEXUS_INDEXTTS_DIR}:${PYTHONPATH:-}"
 elif [ "$NEXUS_MM_ENV_PROFILE" = "acestep15" ]; then
+  _nexus_ensure_isolated_cuda_torch "torch torchaudio"
   export NEXUS_ACESTEP_DIR="${_NEXUS_REPOS_BASE}/ACE-Step-1.5"
-  _nexus_clone_repo_safe "https://github.com/ACE-Step/ACE-Step-1.5.git" "$NEXUS_ACESTEP_DIR" "0" "" "${NEXUS_AUDIO_REF_ACESTEP:-}"
-  if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from acestep.inference import generate_music' "$NEXUS_ACESTEP_DIR" >/dev/null 2>&1; then
-    echo "[星穹音频] 正在安装 ACE-Step 1.5 源码与轻量依赖（带 CUDA torch 约束保护）..."
+  _nexus_clone_repo_safe "https://github.com/ACE-Step/ACE-Step-1.5.git" "$NEXUS_ACESTEP_DIR" "0" "" "${NEXUS_AUDIO_REF_ACESTEP:-2e59c9d00d62c86ddb3d3b779203a20663f001f7}"
+  if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import toml; from acestep.inference import generate_music' "$NEXUS_ACESTEP_DIR" >/dev/null 2>&1; then
+    echo "[星穹音频] 正在安装 ACE-Step 1.5 源码与轻量依赖（含 toml、transformers<4.58 与 CUDA torch 约束保护）..."
     _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --progress-bar off --no-deps -e "$NEXUS_ACESTEP_DIR"
     _nexus_audio_pip_install \
-      diffusers accelerate scipy soundfile loguru einops diskcache numba \
+      diffusers accelerate "transformers>=4.51.0,<4.58.0" toml scipy soundfile loguru einops diskcache numba \
       vector-quantize-pytorch python-multipart fastapi uvicorn safetensors
   fi
   export PYTHONPATH="${NEXUS_ACESTEP_DIR}:${PYTHONPATH:-}"
 elif [ "$NEXUS_MM_ENV_PROFILE" = "yue2" ]; then
   export NEXUS_YUE2_DIR="${_NEXUS_REPOS_BASE}/YuE"
-  _nexus_clone_repo_safe "https://github.com/multimodal-art-projection/YuE.git" "$NEXUS_YUE2_DIR" "0" "" "${NEXUS_AUDIO_REF_YUE2:-}"
+  _nexus_clone_repo_safe "https://github.com/multimodal-art-projection/YuE.git" "$NEXUS_YUE2_DIR" "0" "" "${NEXUS_AUDIO_REF_YUE2:-1116bea76032bee5668e5f097294d082fa0b84f0}"
   if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from yue2 import YuE2Pipeline' "$NEXUS_YUE2_DIR/src" >/dev/null 2>&1; then
-    echo "[星穹音频] 正在安装 YuE2 源码与轻量依赖（带 CUDA torch 约束保护）..."
+    echo "[星穹音频] 正在安装 YuE2 源码与轻量依赖（带 transformers<5.0 与 CUDA torch 约束保护）..."
     _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --progress-bar off --no-deps -e "$NEXUS_YUE2_DIR"
     _nexus_audio_pip_install \
-      huggingface-hub safetensors tiktoken numpy soundfile accelerate transformers fastapi uvicorn
+      huggingface-hub safetensors tiktoken numpy soundfile accelerate "transformers>=4.46.0,<5.0.0" fastapi uvicorn
   fi
   export PYTHONPATH="${NEXUS_YUE2_DIR}/src:${NEXUS_YUE2_DIR}:${PYTHONPATH:-}"
 elif [ "$NEXUS_MM_ENV_PROFILE" = "moss-tts" ]; then
@@ -300,7 +353,7 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
     }
   fi
   export NEXUS_SGLANG_OMNI_DIR="${_NEXUS_REPOS_BASE}/sglang-omni"
-  _nexus_clone_repo_safe "https://github.com/sgl-project/sglang-omni.git" "$NEXUS_SGLANG_OMNI_DIR" "0" "" "${NEXUS_AUDIO_REF_SGLANG_OMNI:-}"
+  _nexus_clone_repo_safe "https://github.com/sgl-project/sglang-omni.git" "$NEXUS_SGLANG_OMNI_DIR" "0" "" "${NEXUS_AUDIO_REF_SGLANG_OMNI:-6535f60e3dbf1910ea76db9d33aed17575e3a5e1}"
   if ! { { [ -x "${NEXUS_ENV_ROOT:-}/bin/sgl-omni" ] || "$NEXUS_MM_PY" -c "import shutil,sys; sys.exit(0 if shutil.which('sgl-omni') else 1)" >/dev/null 2>&1; } && "$NEXUS_MM_PY" -c "import sglang_omni, dac, audiotools, torch" >/dev/null 2>&1; }; then
     echo "[星穹音频] 正在安装 SGLang Omni（含 Fish Audio Drama 3 支持，采用官方 uv 覆写避免 protobuf 冲突）..."
     # sglang-omni 硬锁自有 CUDA 13 栈（如 torch==2.14.1），严禁提前预装 cu128 torch 或套用 -c 锁死版本；
@@ -309,6 +362,7 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
     _sgl_rc=1
     if command -v uv >/dev/null 2>&1 && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
       _sgl_ov="$(mktemp "${NEXUS_RUN_DIR:-/tmp}/.sgl_ov.XXXXXX")" || exit 1
+      _NEXUS_AUDIO_TMP_FILES="${_NEXUS_AUDIO_TMP_FILES:-} ${_sgl_ov}"
       _nexus_write_uv_override "${NEXUS_SGLANG_OMNI_DIR}/pyproject.toml" "$_sgl_ov" "protobuf>=6.33.5,<7.0.0"
       _sgl_rc=0
       (cd "$NEXUS_SGLANG_OMNI_DIR" && NEXUS_PIP_TIMEOUT=900 _nexus_uv_pip_install --prerelease=allow --override "$_sgl_ov" -e ".[fishaudio]") || _sgl_rc=$?
@@ -316,9 +370,14 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
     fi
     if [ "$_sgl_rc" -ne 0 ]; then
       echo "[星穹音频] uv 安装未完成（退出码=${_sgl_rc}），正在切换两阶段防冲突 pip 安装..." >&2
-      _nexus_run_timeout 900 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off -e "$NEXUS_SGLANG_OMNI_DIR"
-      _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off \
-        argbind pyloudnorm julius ffmpy pystoi torch-stoi flatten-dict markdown2 randomname einops
+      if [ "${NEXUS_USE_SYS_SITE_PKGS:-0}" = "1" ]; then
+        _nexus_audio_pip_install -e "$NEXUS_SGLANG_OMNI_DIR"
+        _nexus_audio_pip_install argbind pyloudnorm julius ffmpy pystoi torch-stoi flatten-dict markdown2 randomname einops
+      else
+        _nexus_run_timeout 900 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off -e "$NEXUS_SGLANG_OMNI_DIR"
+        _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off \
+          argbind pyloudnorm julius ffmpy pystoi torch-stoi flatten-dict markdown2 randomname einops
+      fi
       _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off --no-deps \
         "descript-audiotools==0.7.2" "descript-audio-codec==1.0.0"
     fi

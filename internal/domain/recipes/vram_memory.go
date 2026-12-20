@@ -61,7 +61,8 @@ func recipeMemory(rec RecipeOut, params map[string]any, batch int, extra float64
 	extraDelta := math.Max(0, extra) - defaultExtraVRAMGB
 	batch = max(1, batch)
 	params = mergeRecipeParams(rec, params)
-	modelChanged := !strings.EqualFold(resolveModelName(rec, params), resolveModelName(rec, nil))
+	defaultModel := resolveModelName(rec, mergeRecipeParams(rec, nil))
+	modelChanged := !strings.EqualFold(resolveModelName(rec, params), defaultModel)
 	basis := "recipe_baseline"
 	if modelChanged {
 		basis = "generic"
@@ -188,13 +189,38 @@ func isDrama3ModelName(model string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "drama-3")
 }
 
-// isDrama3SM80Only 判断当前配方或目标模型是否为依赖 GPTQ-Marlin（Compute Capability >= 8.0）的 Fish Audio Drama 3 INT4。
-func isDrama3SM80Only(rec RecipeOut, params map[string]any) bool {
-	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "pipeline_kind", "")))
+// isDrama3PipelineOrModel 联合识别 pipeline_kind == "drama3_sglang_omni" 与模型名包含 drama-3，
+// 防止用户自定义镜像仓名不含 drama-3 时漏判其 SGLang Omni 探活契约。
+func isDrama3PipelineOrModel(model string, params, workflow map[string]any) bool {
+	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, workflow, "pipeline_kind", "")))
 	if pk == "drama3_sglang_omni" {
 		return true
 	}
-	return isDrama3ModelName(resolveModelName(rec, params))
+	return isDrama3ModelName(model)
+}
+
+// isBelowSM80GPU 识别算力低于 Ampere（Compute Capability < 8.0）的显卡型号（T4/V100/P100/P40/P4/K80/M40/M60/RTX 20xx/Quadro RTX 等），
+// 用于统一阻断依赖 GPTQ-Marlin（sm_80+）的 Drama 3 等硬件不兼容组合。
+func isBelowSM80GPU(gpuType string) bool {
+	up := strings.ToUpper(strings.TrimSpace(gpuType))
+	if up == "" {
+		return false
+	}
+	for _, tok := range []string{
+		"T4", "V100", "P100", "P40", "P4", "K80", "M40", "M60",
+		"RTX 20", "RTX20", "2080", "2070", "2060", "TITAN RTX", "TITAN V", "GTX 10", "GTX 16",
+		"QUADRO RTX 4000", "QUADRO RTX 5000", "QUADRO RTX 6000", "QUADRO RTX 8000",
+	} {
+		if strings.Contains(up, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDrama3SM80Only 判断当前配方或目标模型是否为依赖 GPTQ-Marlin（Compute Capability >= 8.0）的 Fish Audio Drama 3 INT4。
+func isDrama3SM80Only(rec RecipeOut, params map[string]any) bool {
+	return isDrama3PipelineOrModel(resolveModelName(rec, params), params, rec.WorkflowJSON)
 }
 
 func genericMemory(paramsB, factor float64, window, batch int, extra float64) VRAMBreakdown {

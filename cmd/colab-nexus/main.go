@@ -232,6 +232,7 @@ func serveOnListenerWithOptions(parent context.Context, settings core.Settings, 
 		Handler:           application.Router,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10, // 显式收紧单请求头上限至 64 KiB，防范直连场景大头内存放大（SE3-05）
 	}
 	srv.RegisterOnShutdown(func() {
 		application.MarkShuttingDown()
@@ -513,10 +514,11 @@ func runExportOpenAPI(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(cleanOut, append(data, '\n'), 0o644); err != nil {
+	payload := append(data, '\n')
+	if err := writeFileAtomic(cleanOut, payload, 0o644); err != nil {
 		return err
 	}
-	log.Printf("已导出最新 OpenAPI 3.1 接口契约至 %s（%d 字节）", cleanOut, len(data))
+	log.Printf("已导出最新 OpenAPI 3.1 接口契约至 %s（%d 字节）", cleanOut, len(payload))
 	return nil
 }
 
@@ -598,6 +600,13 @@ func runDoctor(args []string) error {
 	if !info.Mode().IsRegular() {
 		fmt.Printf("数据库：%s（目标不是常规文件）\n", settings.DBPath)
 		return fmt.Errorf("数据库路径 %s 不是常规文件", settings.DBPath)
+	}
+
+	if db.SQLiteHasUnmergedWALWithoutSHM(settings.DBPath) {
+		cleanDB := filepath.Clean(settings.DBPath)
+		if err := guardCrossUserWriteOwnership("doctor", cleanDB, cleanDB+"-wal", filepath.Dir(cleanDB)); err != nil {
+			return err
+		}
 	}
 
 	store, err := db.OpenExisting(ctx, settings.DBPath, "", true)

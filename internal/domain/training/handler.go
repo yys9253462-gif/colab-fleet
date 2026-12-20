@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -202,18 +203,57 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 
 	// 限制大体积录音上传并发数，避免多路 64 MiB 请求同时解码引发低配容器内存峰值抖动。
 	largeUploadSem := make(chan struct{}, 2)
+	type largeTrainUploadHeldCtxKey struct{}
 
 	type createIn struct {
 		Authorization string      `header:"Authorization" doc:"管理员会话令牌"`
 		Body          CreateInput `json:"body"`
 	}
 	huma.Register(api, huma.Operation{OperationID: "create-training-job", Method: http.MethodPost, Path: "/api/training/jobs", DefaultStatus: http.StatusCreated,
-		MaxBodyBytes: 64 << 20, Summary: "上传 1～15 分钟录音新建专属音色训练任务（自动切句并识别文字）", Tags: tags},
+		MaxBodyBytes: 64 << 20, Summary: "上传 1～15 分钟录音新建专属音色训练任务（自动切句并识别文字）", Tags: tags,
+		Middlewares: huma.Middlewares{
+			func(ctx huma.Context, next func(huma.Context)) {
+				// B08-06：在 Huma 读取并反序列化最大 64 MiB 录音请求体前先完成管理员鉴权与大包并发限流，
+				// 彻底阻断未认证大包内存放大与并发反序列化峰值抖动。
+				if err := must(ctx.Context(), ctx.Header("Authorization")); err != nil {
+					status := http.StatusUnauthorized
+					detail := "会话无效或已过期，请重新登录"
+					var statusErr huma.StatusError
+					if errors.As(err, &statusErr) {
+						status = statusErr.GetStatus()
+						if msg := statusErr.Error(); msg != "" {
+							detail = msg
+						}
+					}
+					_ = huma.WriteErr(api, ctx, status, detail)
+					return
+				}
+				clStr := strings.TrimSpace(ctx.Header("Content-Length"))
+				needSlot := clStr == ""
+				if clStr != "" {
+					if cl, parseErr := strconv.ParseInt(clStr, 10, 64); parseErr != nil || cl > 1<<20 {
+						needSlot = true
+					}
+				}
+				if needSlot {
+					select {
+					case largeUploadSem <- struct{}{}:
+						defer func() { <-largeUploadSem }()
+						ctx = huma.WithValue(ctx, largeTrainUploadHeldCtxKey{}, true)
+					default:
+						ctx.SetHeader("Retry-After", "5")
+						_ = huma.WriteErr(api, ctx, http.StatusTooManyRequests, "当前大体积录音上传并发已满，请稍后重试")
+						return
+					}
+				}
+				next(ctx)
+			},
+		}},
 		func(ctx context.Context, in *createIn) (*struct{ Body Job }, error) {
 			if err := must(ctx, in.Authorization); err != nil {
 				return nil, err
 			}
-			if len(in.Body.AudioB64) > 1<<20 {
+			if held, _ := ctx.Value(largeTrainUploadHeldCtxKey{}).(bool); !held && len(in.Body.AudioB64) > 1<<20 {
 				select {
 				case largeUploadSem <- struct{}{}:
 					defer func() { <-largeUploadSem }()

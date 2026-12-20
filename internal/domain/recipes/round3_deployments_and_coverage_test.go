@@ -195,7 +195,7 @@ func TestFiveEngineAdaptersRenderScriptDirect(t *testing.T) {
 		ID:           "r-vid",
 		Category:     "video",
 		ModelRepo:    "MiniMaxAI/MiniMax-H3",
-		WorkflowJSON: map[string]any{"engine": "diffusers-video", "port": 8200, "steps": 8, "frames": 49, "fps": 24},
+		WorkflowJSON: map[string]any{"engine": "diffusers-video", "port": 8200, "steps": 8, "frames": 124, "fps": 24},
 	}, nil, "")
 	if err != nil || !strings.Contains(vidScript, "MiniMaxAI/MiniMax-H3") {
 		t.Fatalf("DiffusersAdapter(video).RenderScript 输出异常: err=%v", err)

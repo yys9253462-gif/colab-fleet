@@ -44,10 +44,17 @@ func OpenExisting(ctx context.Context, dbPath, databaseURL string, readOnly bool
 		}
 		u := url.URL{Scheme: "file", Path: path}
 		q := url.Values{
-			"mode":   {mode},
+			"mode":    {mode},
 			"_pragma": {"busy_timeout(15000)", "foreign_keys(ON)", "cache_size(-16000)", "temp_store(MEMORY)"},
 		}
-		if !readOnly {
+		if readOnly {
+			q.Add("_pragma", "query_only(ON)")
+			// 对干净停服态（不存在 -shm 且不存在非空 -wal）的 WAL 库以 immutable=1 只读打开，
+			// 杜绝 SQLite 凭空新建 -shm/-wal 造成零写盘违约或 root 属主污染（S64-A32-01）。
+			if canOpenSQLiteReadOnlyImmutable(abs) {
+				q.Set("immutable", "1")
+			}
+		} else {
 			q.Set("_txlock", "immediate")
 		}
 		u.RawQuery = q.Encode()
@@ -72,4 +79,32 @@ func OpenExisting(ctx context.Context, dbPath, databaseURL string, readOnly bool
 		return nil, errors.New("找不到星穹算力台二代的已应用基线或管理表，请核对数据库位置和读取权限")
 	}
 	return store, nil
+}
+
+// canOpenSQLiteReadOnlyImmutable 判断目标 SQLite 库是否处于干净已检查点停服态（无 -shm 且无非空 -wal），
+// 在此状态下可安全开启 immutable=1 实现严格零落盘只读访问。
+func canOpenSQLiteReadOnlyImmutable(absPath string) bool {
+	_, shmErr := os.Lstat(absPath + "-shm")
+	if !errors.Is(shmErr, os.ErrNotExist) {
+		return false
+	}
+	walInfo, walErr := os.Lstat(absPath + "-wal")
+	if errors.Is(walErr, os.ErrNotExist) {
+		return true
+	}
+	return walErr == nil && walInfo.Mode().IsRegular() && walInfo.Size() == 0
+}
+
+// SQLiteHasUnmergedWALWithoutSHM 检测 SQLite 库是否存在非空 -wal 但缺少 -shm（异常断电残留），
+// 供命令行只读运维工具在以 root 面对非 root 库时拦截潜在的跨用户 -shm 新建污染。
+func SQLiteHasUnmergedWALWithoutSHM(dbPath string) bool {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return false
+	}
+	if _, shmErr := os.Lstat(abs + "-shm"); !errors.Is(shmErr, os.ErrNotExist) {
+		return false
+	}
+	walInfo, walErr := os.Lstat(abs + "-wal")
+	return walErr == nil && walInfo.Mode().IsRegular() && walInfo.Size() > 0
 }

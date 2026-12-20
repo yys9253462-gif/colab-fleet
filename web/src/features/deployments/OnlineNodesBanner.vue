@@ -111,11 +111,11 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
                 <template v-if="item.busyModels.length">
                   <span class="load-state">{{ item.busyModels.length > 1 ? `${item.busyModels.length} 个模型` : "承载中" }}</span>
                   <span class="truncate" :title="item.busyModels.join('、')">{{ item.busyModels.join(" + ") }}</span>
-                  <span v-if="isExclusivelyLocked(item.node)" class="load-state load-locked" :title="`由「${item.node.lock_holder?.trim()}」独占使用`">已独占</span>
+                  <span v-if="isExclusivelyLocked(item.node)" class="load-state load-locked" :title="ui.privacyMask ? '当前由其他任务独占使用（隐私模式已隐藏持有者）' : `由「${item.node.lock_holder?.trim()}」独占使用`">已独占</span>
                 </template>
                 <span v-else-if="deploymentsLoading" class="load-state">正在核对模型占用…</span>
                 <template v-else-if="isExclusivelyLocked(item.node)">
-                  <span class="load-state load-locked" :title="`当前由「${item.node.lock_holder?.trim()}」独占使用`">已独占（{{ item.node.lock_holder?.trim() }}）</span>
+                  <span class="load-state load-locked" :title="ui.privacyMask ? '当前由其他任务独占使用（隐私模式已隐藏持有者）' : `当前由「${item.node.lock_holder?.trim()}」独占使用`">{{ ui.privacyMask ? "已独占" : `已独占（${item.node.lock_holder?.trim()}）` }}</span>
                 </template>
                 <template v-else-if="isSshNode(item.node)">
                   <span class="load-state">空闲常驻</span>
@@ -260,7 +260,21 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
   box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);
 }
 .pinnable .load-state { color: var(--nexus-positive); }
-.load-state.load-locked { color: #b45309; }
+.load-state.load-locked {
+  color: #b45309;
+  display: inline-block;
+  flex: 0 1 auto;
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.load-state.load-locked::before {
+  display: inline-block;
+  margin-right: .375rem;
+  vertical-align: middle;
+}
 html.dark .load-state.load-locked { color: #fcd34d; }
 .node-vram {
   --tone: var(--nexus-accent);

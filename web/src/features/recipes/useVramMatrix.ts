@@ -14,6 +14,7 @@ export function describeEstimate(result: MatrixResponse): string {
 export function useVramMatrix(request: ComputedRef<MatrixRequest | null>) {
   const result = shallowRef<MatrixResponse | null>(null);
   const updatedAt = ref(0);
+  const requestedAt = ref(0);
   const error = ref("");
   const loading = ref(false);
   const revision = ref(0);
@@ -26,12 +27,14 @@ export function useVramMatrix(request: ComputedRef<MatrixRequest | null>) {
 
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
+      const reqStartedAt = Date.now();
       try {
         const response = await apiFetch<MatrixResponse>("/api/recipes/vram-matrix", {
           method: "POST", body, signal: controller.signal
         });
         if (!controller.signal.aborted) {
           result.value = response;
+          requestedAt.value = reqStartedAt;
           updatedAt.value = Date.now();
         }
       } catch (err) {
@@ -49,5 +52,5 @@ export function useVramMatrix(request: ComputedRef<MatrixRequest | null>) {
   function retry(): void {
     revision.value++;
   }
-  return { result, updatedAt, error, loading, retry };
+  return { result, updatedAt, requestedAt, error, loading, retry };
 }

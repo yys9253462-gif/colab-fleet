@@ -189,7 +189,7 @@ test("P1-67 终端先发心跳后等待宽限期", () => {
   const {open} = section(shell,"let lastPacketAt", "socket.onmessage", {
     performance:{now:()=>now}, isUnmounted:false, ws:socket, socket, mySeq:1,connectSeq:1,
     WebSocket:{OPEN:1}, window:{setInterval:cb=>tick=cb}, heartbeatTimer:null,
-    reconnectBanner:ref(),connState:ref(),cancelAutoReconnect(){},stopHeartbeat(){},nextTick(){},
+    reconnectBanner:ref(),connState:ref(),runningCmd:ref(false),cancelAutoReconnect(){},stopHeartbeat(){},nextTick(){},
     heartbeatExpired:(a,b)=>b-a>=45_000,disconnect:()=>closed++,appendLine(){},scheduleAutoReconnect(){}
   },"open:socket.onopen");
   open();
@@ -216,22 +216,14 @@ test("F17 改密请求进行中回车不重发", () => {
 });
 
 test("F18 账本冷启动与清理时锁定操作",async()=>{
-  const modeResolved=ref(false),exportingCsv=ref(false),drillGpuType=ref("T4");
+  const modeResolved=ref(false),exportingCsv=ref(false);
   const {exportLedgerCsv}=section("LedgerPage.vue","async function exportLedgerCsv","async function exportSanitizedAudit",{
     modeResolved,exportingCsv,window:{setTimeout:()=>assert.fail("口径未解析不应启动下载")}
   },"exportLedgerCsv");
   await exportLedgerCsv();
   assert.equal(exportingCsv.value,false);
-  let refresh;
-  section("LedgerPage.vue","watch(byGpuList,","const maxGpuSpend",{
-    byGpuList:ref([]),modeResolved,drillGpuType,summaryQuery:{isSuccess:ref(true),isFetching:ref(false)},
-    watch:(_,cb)=>refresh=cb
-  },"");
-  refresh([]);
-  assert.equal(drillGpuType.value,"T4");
-  modeResolved.value=true;
-  refresh([{gpu_type:"L4"}]);
-  assert.equal(drillGpuType.value,"");
+  // S65 P2-117(S64-A40-08)：后端 by_gpu 跳过窗口净耗为 0 的显卡档位，前端不再经 watch(byGpuList) 静默清空显式/深链显卡筛选
+  assert.doesNotMatch(source("LedgerPage.vue"), /watch\(byGpuList/);
   const calls=[];
   const {pruneMutation}=section("LedgerPage.vue","const pruneMutation","</script>",{
     useMutation:o=>o,apiFetch:(_,opts)=>calls.push(opts.body),pruneDays:ref(180),mode:ref("live")

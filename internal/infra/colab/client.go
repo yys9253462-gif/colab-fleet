@@ -80,6 +80,7 @@ type APIError struct {
 	publicUnavailable  bool
 	unstructuredBody   bool
 	publicErrorReasons []string
+	rawMessage         string
 	StatusCode         int
 	Method             string
 	Endpoint           string
@@ -380,7 +381,7 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	postRaw, err := c.doTunnelRequestWithReceipt(postCtx, http.MethodPost, "/tun/m/assign", query, headers, accessToken, opts.Receipt)
 	if err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) &&
+		if errors.As(err, &apiErr) && !apiErr.unstructuredBody &&
 			((apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
 				errors.Is(err, ErrNoCapacity)) {
 			return nil, err
@@ -513,9 +514,30 @@ func (c *Client) doTunnelRequestWithReceipt(ctx context.Context, method, path st
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusPartialContent {
-		return nil, classifyTunnelHTTPError(method, path, resp.StatusCode, string(rawBody))
+		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, string(rawBody))
+		apiErr.unstructuredBody = isUnstructuredTunnelErrorBody(rawBody, resp.Header.Get("Content-Type"))
+		return nil, apiErr
 	}
 	return StripXSSIPrefix(rawBody), nil
+}
+
+// isUnstructuredTunnelErrorBody 识别代理或边缘网关伪造的非结构化 HTML 错误页，
+// 确保同步隧道接口遇到 HTML 401/404/503 时不再被误判为谷歌业务响应而跳过防线。
+func isUnstructuredTunnelErrorBody(rawBody []byte, contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(StripXSSIPrefix(rawBody))
+	if len(trimmed) == 0 {
+		return false
+	}
+	lower := strings.ToLower(string(trimmed))
+	return strings.Contains(lower, "<!doctype") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<head") ||
+		strings.Contains(lower, "<body") ||
+		strings.Contains(lower, "<title")
 }
 
 func extractReadableErrorBody(rawBody string) string {

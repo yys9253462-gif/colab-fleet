@@ -38,6 +38,8 @@ official_repo=yys9253462-gif/colab-fleet
 update_run=/run/colab-fleet-update
 update_state=/var/lib/colab-fleet-updater
 update_unit=/etc/systemd/system/colab-fleet-update
+install_lock_dir=/run/colab-nexus-v2
+install_lock_file=$install_lock_dir/install.lock
 update_tmpfiles=/etc/tmpfiles.d/colab-fleet-update.conf
 
 say() { printf '%s\n' "$*"; }
@@ -101,7 +103,7 @@ fi
 managed() { [[ -f $conf/managed && -r $conf/managed && $(cat "$conf/managed") == "$marker" ]]; }
 require_managed() { managed || die '没有找到由本安装器管理的实例'; }
 saved() { if [[ -f $conf/"$1" && -r $conf/"$1" ]]; then cat "$conf/$1"; fi; }
-save() { printf '%s\n' "$2" > "$conf/$1.new"; mv -fT "$conf/$1.new" "$conf/$1"; }
+save() { printf '%s\n' "$2" > "$conf/$1.new" && mv -fT "$conf/$1.new" "$conf/$1" || { rm -f -- "$conf/$1.new" 2>/dev/null || true; return 1; }; }
 ask() { local answer; printf '%s [%s]：' "$1" "$2" >&2; IFS= read -r answer || die '已取消输入'; printf '%s\n' "${answer:-$2}"; }
 
 ask_yes_no() {
@@ -594,7 +596,17 @@ fi
 # 绑定流程已经持有安装锁，会在站点验证完成后统一平滑重载。
 if [[ $action == reload-certificate && ${COLAB_FLEET_NGINX_TRANSACTION:-} == 1 && -n ${RENEWED_LINEAGE:-} ]]; then exit 0; fi
 lock_installer() {
-  exec 9>/run/lock/colab-nexus-v2.install.lock
+  local lock_file=${install_lock_file:-/run/colab-nexus-v2/install.lock}
+  local lock_dir
+  lock_dir=$(dirname "$lock_file")
+  [[ ! -L $lock_dir ]] || die "安装锁目录 $lock_dir 为符号链接，已停止操作。"
+  if ((EUID == 0)); then
+    install -d -m 0700 -o 0 -g 0 "$lock_dir"
+  else
+    install -d -m 0700 "$lock_dir"
+  fi
+  [[ ! -L $lock_file ]] || die "安装锁文件 $lock_file 为符号链接，已停止操作。"
+  exec 9>"$lock_file"
   if ! flock -n 9; then
     [[ $action != reload-certificate ]] || die '证书在磁盘上，安装菜单正在运行。待其退出后执行 sudo colab-fleet --reload-certificate 加载证书。'
     die '已有安装菜单正在更改此服务，请在操作结束后重试。'
@@ -602,13 +614,152 @@ lock_installer() {
 }
 if [[ $action != process-panel-update && $action != finish-panel-update && ! ( $action == sync-panel-updates && ${COLAB_FLEET_HOLDING_LOCK:-0} == 1 ) ]]; then lock_installer; fi
 tmp=$(mktemp -d)
+rollback_switched_upgrade() {
+  local rb_mode=${1:-explicit} saved_tag_val=${2:-}
+  upgrade_rb_fail_msg=''
+  if ((${upgrade_rollback_active:-0})); then
+    if [[ $rb_mode == signal ]]; then
+      say "升级显式回滚执行期间收到中断信号（已停服=${upgrade_rb_stopped:-0}，已回滚库=${upgrade_rb_db_done:-0}，已还旧程序=${upgrade_rb_bin_done:-0}），已阻止重入二次回滚；请核对备份 ${upgrade_dest:-无} 与 systemctl status ${service:-colab-nexus-v2.service}。" >&2
+    fi
+    return 1
+  fi
+  upgrade_rollback_active=1
+  upgrade_phase=rolling_back
+  local rb_dest=${upgrade_dest:-}
+  if [[ -z ${service:-} ]]; then
+    if [[ -n ${upgrade_validation_fd:-} ]]; then
+      exec {upgrade_validation_fd}<&- || true
+      upgrade_validation_fd=''
+    fi
+    upgrade_rollback_active=0
+    upgrade_phase=none
+    return 1
+  fi
+  if ! ((${upgrade_rb_stopped:-0})); then
+    if ! systemctl stop "$service" 2>/dev/null; then
+      if [[ -n ${upgrade_validation_fd:-} ]]; then
+        exec {upgrade_validation_fd}<&- || true
+        upgrade_validation_fd=''
+      fi
+      upgrade_rollback_active=0
+      upgrade_phase=none
+      upgrade_rb_fail_msg="升级失败，无法停止新版服务，未恢复数据库，未启动旧程序。备份 ${rb_dest:-无}"
+      return 1
+    fi
+    upgrade_rb_stopped=1
+  fi
+  if ! ((${upgrade_rb_db_done:-0})); then
+    if [[ $rb_mode == explicit ]]; then
+      if ! upgrade_rb_db_msg=$(rollback_database "$rb_dest"); then
+        if [[ -n ${upgrade_validation_fd:-} ]]; then
+          exec {upgrade_validation_fd}<&- || true
+          upgrade_validation_fd=''
+        fi
+        upgrade_rollback_active=0
+        upgrade_phase=none
+        upgrade_rb_fail_msg="升级失败，数据库恢复未完成，服务保持停止，未启动旧程序。请核对备份 ${rb_dest:-无}"
+        return 1
+      fi
+      upgrade_rb_db_done=1
+    elif [[ -n $rb_dest && -f $rb_dest/nexus_v2.db ]] && declare -F rollback_database >/dev/null 2>&1; then
+      if ! rollback_database "$rb_dest" >/dev/null 2>&1; then
+        if [[ -n ${upgrade_validation_fd:-} ]]; then
+          exec {upgrade_validation_fd}<&- || true
+          upgrade_validation_fd=''
+        fi
+        upgrade_rollback_active=0
+        upgrade_phase=none
+        return 1
+      fi
+      upgrade_rb_db_done=1
+    fi
+  fi
+  if ((${upgrade_unit_refreshed:-0})) && ! ((${upgrade_rb_unit_done:-0})) && [[ -n $rb_dest && -f $rb_dest/colab-nexus-v2.service && -n ${unit:-} ]]; then
+    if ! { install -m 0644 "$rb_dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" && systemctl daemon-reload 2>/dev/null; }; then
+      if [[ -n ${upgrade_validation_fd:-} ]]; then
+        exec {upgrade_validation_fd}<&- || true
+        upgrade_validation_fd=''
+      fi
+      upgrade_rollback_active=0
+      upgrade_phase=none
+      upgrade_rb_fail_msg="升级失败，${upgrade_rb_db_msg}。主服务单元还原失败，服务保持停止。备份 ${rb_dest:-无}"
+      return 1
+    fi
+    upgrade_rb_unit_done=1
+  fi
+  if ! ((${upgrade_rb_bin_done:-0})) && [[ -n $rb_dest && -f $rb_dest/colab-nexus && -n ${app:-} ]]; then
+    if ! install -m 0755 "$rb_dest/colab-nexus" "$app/colab-nexus.recovery"; then
+      if [[ -n ${upgrade_validation_fd:-} ]]; then
+        exec {upgrade_validation_fd}<&- || true
+        upgrade_validation_fd=''
+      fi
+      upgrade_rollback_active=0
+      upgrade_phase=none
+      upgrade_rb_fail_msg="升级失败，${upgrade_rb_db_msg}。旧程序还原失败，服务保持停止。备份 ${rb_dest:-无}"
+      return 1
+    fi
+    local recovery_fd=''
+    if ! exec {recovery_fd}<"$app/colab-nexus.recovery" || ! flock -xn "$recovery_fd"; then
+      if [[ -n $recovery_fd ]]; then exec {recovery_fd}<&- || true; fi
+      rm -f -- "$app/colab-nexus.recovery" 2>/dev/null || true
+      if [[ -n ${upgrade_validation_fd:-} ]]; then
+        exec {upgrade_validation_fd}<&- || true
+        upgrade_validation_fd=''
+      fi
+      upgrade_rollback_active=0
+      upgrade_phase=none
+      upgrade_rb_fail_msg="升级失败，${upgrade_rb_db_msg}。无法锁定旧程序恢复验证窗口，服务保持停止。备份 ${rb_dest:-无}"
+      return 1
+    fi
+    if [[ -n ${upgrade_validation_fd:-} ]]; then
+      exec {upgrade_validation_fd}<&- || true
+    fi
+    upgrade_validation_fd=$recovery_fd
+    recovery_fd=''
+    if ! mv -fT -- "$app/colab-nexus.recovery" "$app/colab-nexus"; then
+      exec {upgrade_validation_fd}<&- || true
+      upgrade_validation_fd=''
+      rm -f -- "$app/colab-nexus.recovery" 2>/dev/null || true
+      upgrade_rollback_active=0
+      upgrade_phase=none
+      upgrade_rb_fail_msg="升级失败，${upgrade_rb_db_msg}。旧程序还原失败，服务保持停止。备份 ${rb_dest:-无}"
+      return 1
+    fi
+    upgrade_rb_bin_done=1
+  fi
+  if systemctl start "$service" 2>/dev/null && declare -F wait_health >/dev/null 2>&1 && wait_health "$saved_tag_val"; then
+    if [[ -n ${upgrade_validation_fd:-} ]]; then
+      exec {upgrade_validation_fd}<&- || true
+      upgrade_validation_fd=''
+    fi
+    if [[ -n ${pause_lease:-} || $rb_mode == explicit ]] && declare -F check_database >/dev/null 2>&1; then
+      if [[ $rb_mode == explicit ]]; then
+        pause_races=release check_database || say '旧程序已恢复，抢卡将在原租约到期后自动恢复。'
+      else
+        pause_races=release check_database >/dev/null 2>&1 || true
+      fi
+    fi
+    upgrade_rollback_active=0
+    upgrade_phase=none
+    upgrade_rb_fail_msg="升级失败，旧程序已恢复并通过健康检查。${upgrade_rb_db_msg}。备份 ${rb_dest:-无}"
+    return 0
+  fi
+  if [[ -n ${upgrade_validation_fd:-} ]]; then
+    exec {upgrade_validation_fd}<&- || true
+    upgrade_validation_fd=''
+  fi
+  upgrade_rollback_active=0
+  upgrade_phase=none
+  upgrade_rb_fail_msg="升级失败，旧程序已还原但健康检查仍异常。${upgrade_rb_db_msg}。备份 ${rb_dest:-无}"
+  return 1
+}
 cleanup() {
   local code=$?
   trap - EXIT INT TERM
   if [[ ${upgrade_phase:-none} != none ]]; then
     local saved_tag_val=''
     if declare -F saved >/dev/null 2>&1; then saved_tag_val=$(saved tag 2>/dev/null || true); fi
-    if [[ -n ${upgrade_validation_fd:-} ]]; then
+    if [[ ${upgrade_phase} != switched && ${upgrade_phase} != rolling_back && -n ${upgrade_validation_fd:-} ]]; then
       exec {upgrade_validation_fd}<&- 2>/dev/null || true
       upgrade_validation_fd=''
     fi
@@ -658,28 +809,26 @@ cleanup() {
           fi
         fi
         ;;
+      rolling_back)
+        # 显式回滚正在进行时被信号打断：绝不重入二次执行停服/回滚库/覆写锁，仅清理半残暂存文件并保留抢卡挂起租约。
+        rm -f -- "${app:-}/colab-nexus.recovery" 2>/dev/null || true
+        if [[ -n ${upgrade_validation_fd:-} ]]; then
+          exec {upgrade_validation_fd}<&- || true
+          upgrade_validation_fd=''
+        fi
+        say "升级显式回滚阶段收到中断信号，已跳过重入回滚（抢卡租约保持挂起），请核对备份 ${upgrade_dest:-无} 与 systemctl status ${service:-colab-nexus-v2.service}。" >&2
+        ;;
       switched)
-        # 新版已启动但尚未通过健康验收即被中断：停服、核验/恢复数据库、还原单元与旧程序，再拉回旧服并释放租约。
-        if [[ -n ${service:-} ]]; then
-          local rb_ok=1
-          systemctl stop "$service" 2>/dev/null || rb_ok=0
-          if ((rb_ok)) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/nexus_v2.db ]] && declare -F rollback_database >/dev/null 2>&1; then
-            rollback_database "$upgrade_dest" >/dev/null 2>&1 || rb_ok=0
-          fi
-          if ((rb_ok && ${upgrade_unit_refreshed:-0})) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus-v2.service && -n ${unit:-} ]]; then
-            install -m 0644 "$upgrade_dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" && systemctl daemon-reload 2>/dev/null || rb_ok=0
-          fi
-          if ((rb_ok)) && [[ -n ${upgrade_dest:-} && -f $upgrade_dest/colab-nexus && -n ${app:-} ]]; then
-            install -m 0755 "$upgrade_dest/colab-nexus" "$app/colab-nexus.recovery" && mv -fT -- "$app/colab-nexus.recovery" "$app/colab-nexus" || rb_ok=0
-          fi
-          if ((rb_ok)) && systemctl start "$service" 2>/dev/null && declare -F wait_health >/dev/null 2>&1 && wait_health "$saved_tag_val"; then
-            if [[ -n ${pause_lease:-} ]] && declare -F check_database >/dev/null 2>&1; then
-              pause_races=release check_database >/dev/null 2>&1 || true
-            fi
+        # 新版已启动但尚未通过健康验收即被中断：经由统一幂等函数 rollback_switched_upgrade 守住双锁与防重入不变量。
+        if declare -F rollback_switched_upgrade >/dev/null 2>&1; then
+          if rollback_switched_upgrade signal "$saved_tag_val"; then
             say '升级在切换验证阶段被中断，已回滚恢复原服务并解除抢卡挂起租约。' >&2
           else
             say "升级在切换验证阶段被中断，请核对备份 ${upgrade_dest:-无} 与 systemctl status ${service:-colab-nexus-v2.service}。" >&2
           fi
+        elif [[ -n ${upgrade_validation_fd:-} ]]; then
+          exec {upgrade_validation_fd}<&- || true
+          upgrade_validation_fd=''
         fi
         ;;
       post-health)
@@ -940,8 +1089,11 @@ install_cli() {
     pip_options+=(--force-reinstall)
     uv_options+=(--reinstall)
   fi
-  # 只有系统 Python 低于 3.12 时才额外创建引导环境。
+  # 只有系统 Python 低于 3.12 时才额外创建引导环境；重建 venv 前清理断链目录防止 CPython venv 抛 FileExistsError（S64-A33-06）。
   if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3,12))'; then env_dir=$app/cli-bootstrap; fi
+  if [[ -d $env_dir && ! -L $env_dir && ! -x $env_dir/bin/python ]]; then
+    rm -rf --one-file-system -- "$env_dir"
+  fi
   if ! python3 -I -m venv "$env_dir"; then
     apt_install python3-venv
     python3 -I -m venv "$env_dir" || die '无法创建 Python 虚拟环境，请检查 python3-venv 是否与系统 Python 版本匹配。'
@@ -1231,7 +1383,7 @@ ip_require_support() {
 }
 ip_renew_layout() {
   local file ext
-  for file in "$ip_dir/auto-renew" "$conf/ip-validation" "$ip_acme_dir" "$ip_acme_dir/account.pem" "$ip_dir/cert.pem" "$ip_dir/key.pem" "$ip_renew_unit.service" "$ip_renew_unit.timer"; do
+  for file in "$ip_dir/auto-renew" "$conf/ip-validation" "$ip_acme_dir" "$ip_acme_dir/account.pem" "$ip_acme_dir/.ipcert.lock" "$ip_dir/cert.pem" "$ip_dir/key.pem" "$ip_renew_unit.service" "$ip_renew_unit.timer"; do
     [[ ! -L $file ]] || die 'IP 证书或续期服务路径被重定向，已停止操作。'
     if [[ -e $file ]]; then
       [[ $(stat -c %u "$file") == 0 ]] || die '无法确认 IP 证书或续期服务文件的归属。'
@@ -1260,7 +1412,7 @@ remove_ip_renewal() {
   fi
   rm -f -- "$ip_renew_unit.timer" "$ip_renew_unit.service" || return 1
   if [[ -d $ip_acme_dir ]]; then
-    rm -f -- "$ip_acme_dir/account.pem" || return 1
+    rm -f -- "$ip_acme_dir/account.pem" "$ip_acme_dir/.ipcert.lock" || return 1
     rmdir "$ip_acme_dir" || say '证书账号目录含其他文件，已保留。'
   fi
   rm -f -- "$ip_dir/auto-renew" "$conf/ip-validation" || return 1
@@ -2725,7 +2877,7 @@ PY
     rm -f -- "$site"
   else
     site_stage=$(mktemp "$site_dir/.colab-nexus-v2.caddy.fleet-XXXXXXXX")
-    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t\tflush_interval -1\n\t}\n}\n' "$marker" "$domain" "$port" > "$site_stage"
+    printf '# %s\n%s {\n\theader {\n\t\t-Server\n\t\t-Via\n\t\t?Strict-Transport-Security "max-age=31536000; includeSubDomains"\n\t}\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t\tflush_interval -1\n\t}\n}\n' "$marker" "$domain" "$port" > "$site_stage"
     chmod 0644 "$site_stage"
     if ! grep -Fxq "$include" "$caddy_stage"; then printf '\n%s\n' "$include" >> "$caddy_stage"; fi
     # 在不触碰线上 Caddyfile 和站点文件的前提下，用指向临时站点副本的验证配置先跑 caddy validate。
@@ -2741,7 +2893,11 @@ PY
     mv -fT -- "$site_stage" "$site"; site_stage=''
     mv -fT -- "$caddy_stage" "$caddyfile"; caddy_stage=''
   fi
-  if ((previously_active)); then systemctl reload caddy; else systemctl enable --now caddy; fi
+  if ((previously_active)); then
+    systemctl reload caddy
+  elif [[ $operation == add ]]; then
+    systemctl enable --now caddy
+  fi
   if [[ $operation == add ]]; then save domain "$domain"; else save domain ''; fi
   rollback_proxy=0
 }
@@ -2785,6 +2941,8 @@ Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
 LimitNOFILE=65536
+MemoryHigh=1536M
+MemoryMax=2048M
 ProtectSystem=full
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -3517,47 +3675,64 @@ PY
   fi
   pause_races=verify
   local dest='' unit_refreshed=0
-  if ! install -d -m 0700 /var/backups/colab-nexus-v2 ||
-     ! dest=$(mktemp -d "/var/backups/colab-nexus-v2/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") ||
+  if ! install -d -m 0700 /var/backups/colab-nexus-v2; then
+    pause_races=release check_database || true
+    upgrade_phase=none
+    exit 1
+  fi
+  # 升级备份前先核对备份分区剩余空间，避免小盘主机在拷贝二进制与数据库快照时写满磁盘导致收尾元信息损坏（SE-OPS-01）。
+  if ! python3 -I - /var/backups/colab-nexus-v2 "$app/colab-nexus" "${data:+${data}/nexus_v2.db}" "${COLAB_FLEET_MIN_UPGRADE_FREE_MB:-128}" <<'PY'
+import os, pathlib, sys
+backup_root, bin_path, db_path, min_mb_raw = sys.argv[1:5]
+try:
+    min_mb = max(0, int(min_mb_raw))
+except ValueError:
+    min_mb = 128
+bin_bytes = os.path.getsize(bin_path) if bin_path and os.path.isfile(bin_path) else 0
+db_bytes = 0
+if db_path:
+    for p in (db_path, db_path + "-wal", db_path + "-shm"):
+        if os.path.isfile(p):
+            db_bytes += os.path.getsize(p)
+need_bytes = bin_bytes + db_bytes * 2 + min_mb * 1024 * 1024
+st = os.statvfs(backup_root)
+avail_bytes = st.f_bavail * st.f_frsize
+if avail_bytes < need_bytes:
+    avail_mb = avail_bytes // (1024 * 1024)
+    need_mb = (need_bytes + 1024 * 1024 - 1) // (1024 * 1024)
+    sys.exit(f"安装器：备份目录 {backup_root} 所在分区剩余空间不足（可用 {avail_mb} MiB，本次升级至少需要 {need_mb} MiB），请清理旧备份或释放磁盘后重试。")
+PY
+  then
+    pause_races=release check_database || true
+    upgrade_phase=none
+    exit 1
+  fi
+  if ! dest=$(mktemp -d "/var/backups/colab-nexus-v2/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") ||
      ! { upgrade_dest=$dest; cp -- "$app/colab-nexus" "$dest/colab-nexus"; } ||
      ! cp -a -- "$conf" "$dest/config" ||
      ! check_database "$dest/nexus_v2.db" ||
      ! install -m 0755 "$tmp/binary" "$app/colab-nexus.new" ||
      ! check_database; then
     rm -f -- "$app/colab-nexus.new" || true
+    # 切换前校验失败时原服务未停服、程序未替换，自动清除本次创建的半残备份目录防磁盘泄漏（S64-A34-06）。
+    if [[ -n $dest && $dest == /var/backups/colab-nexus-v2/upgrade-* && ! -L $dest ]]; then
+      rm -rf --one-file-system -- "$dest" || true
+      upgrade_dest=''
+    fi
     pause_races=release check_database || true
     upgrade_phase=none
     exit 1
   fi
-  # 若现有主服务单元匹配官方历史模板且未被手工改写，则随升级原子刷新安全加固与文件句柄上限。
+  # 若历史部署留下属主漂移的常规单链接 .env（如旧用户 colab-nexus），自动修正为服务运行用户 0600，绝不读取内容（SE-OPS-03）。
+  if ((EUID == 0)) && [[ -n ${user:-} && -f $app/.env && ! -L $app/.env && $(stat -c %h "$app/.env" 2>/dev/null || echo 0) == 1 ]]; then
+    if [[ $(stat -c %U "$app/.env" 2>/dev/null || true) != "$user" ]]; then
+      chown "$user:$user" "$app/.env" && chmod 0600 "$app/.env" ||
+        say "提示：无法自动修正 $app/.env 属主为 $user，请手工执行 chown $user:$user $app/.env && chmod 0600 $app/.env。" >&2
+    fi
+  fi
+  # 若现有主服务单元匹配官方任意历史模板（含初代、v2.2.x 已加固无内存封顶版及 CLI 路径历史漂移版）且无手工自定义项，随升级原子刷新加固配置与内存封顶（SE-OPS-02）。
   if [[ -n ${unit:-} && -f $unit && ! -L $unit ]]; then
-    local legacy_unit="$tmp/unit.legacy" target_unit="$tmp/unit.target"
-    cat > "$legacy_unit" <<UNIT
-[Unit]
-Description=星穹算力台
-After=network-online.target
-Wants=network-online.target
-[Service]
-User=$user
-Group=$user
-WorkingDirectory=$app
-Environment=HOME=$data
-Environment=COLAB_NEXUS_HOST=127.0.0.1
-Environment=COLAB_NEXUS_PORT=$port
-Environment=COLAB_NEXUS_MODE=$mode
-Environment=COLAB_NEXUS_DATA_DIR=$data
-Environment=COLAB_NEXUS_CLI_BIN=$app/cli/bin/colab
-Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
-Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
-ExecStart=$app/colab-nexus serve
-Restart=on-failure
-RestartSec=3
-UMask=0077
-NoNewPrivileges=true
-PrivateTmp=true
-[Install]
-WantedBy=multi-user.target
-UNIT
+    local target_unit="$tmp/unit.target"
     cat > "$target_unit" <<UNIT
 [Unit]
 Description=星穹算力台
@@ -3580,6 +3755,8 @@ Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
 LimitNOFILE=65536
+MemoryHigh=1536M
+MemoryMax=2048M
 ProtectSystem=full
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -3590,7 +3767,54 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 UNIT
-    if ! cmp -s -- "$unit" "$target_unit" && cmp -s -- "$unit" "$legacy_unit"; then
+    if ! cmp -s -- "$unit" "$target_unit" && python3 -I - "$unit" "$user" "$app" "$data" "$port" "$mode" <<'PY'
+import pathlib, sys
+unit_path, user, app, data, port, mode = sys.argv[1:7]
+raw_lines = [ln.strip() for ln in pathlib.Path(unit_path).read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+base_required = [
+    "[Unit]",
+    "Description=星穹算力台",
+    "After=network-online.target",
+    "Wants=network-online.target",
+    "[Service]",
+    f"User={user}",
+    f"Group={user}",
+    f"WorkingDirectory={app}",
+    f"Environment=HOME={data}",
+    "Environment=COLAB_NEXUS_HOST=127.0.0.1",
+    f"Environment=COLAB_NEXUS_PORT={port}",
+    f"Environment=COLAB_NEXUS_MODE={mode}",
+    f"Environment=COLAB_NEXUS_DATA_DIR={data}",
+    "Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true",
+    "Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1",
+    f"ExecStart={app}/colab-nexus serve",
+    "Restart=on-failure",
+    "RestartSec=3",
+    "UMask=0077",
+    "NoNewPrivileges=true",
+    "PrivateTmp=true",
+    "[Install]",
+    "WantedBy=multi-user.target",
+]
+# 仅放行官方历史迭代中出现过的字段与已知旧 CLI 路径；若存在用户自定义项（如自定义 MemoryMax、环境变量或 ExecStart）一律拒刷以保护手工配置。
+known_optional = set([
+    f"Environment=COLAB_NEXUS_CLI_BIN={app}/cli/bin/colab",
+    "Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus/.venv/bin/colab",
+    "Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus/cli/bin/colab",
+    "Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus-v2/cli/bin/colab",
+    "TimeoutStopSec=15",
+    "LimitNOFILE=65536",
+    "ProtectSystem=full",
+    "ProtectKernelTunables=true",
+    "ProtectKernelModules=true",
+    "ProtectControlGroups=true",
+])
+allowed = set(base_required) | known_optional
+# 必须包含全部基础官方行，且不出现任何官方模板之外的手工改写行（例如自定义 MemoryMax/MemoryHigh）。
+ok = set(base_required).issubset(set(raw_lines)) and set(raw_lines).issubset(allowed) and len(raw_lines) == len(set(raw_lines))
+sys.exit(0 if ok else 1)
+PY
+    then
       if ! cp -p -- "$unit" "$dest/colab-nexus-v2.service" ||
          ! install -m 0644 "$target_unit" "$unit.new" ||
          ! mv -fT -- "$unit.new" "$unit" ||
@@ -3652,48 +3876,20 @@ UNIT
   fi
   upgrade_phase=switched
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
-    local database_result
-    systemctl stop "$service" || { upgrade_phase=none; die "升级失败，无法停止新版服务，未恢复数据库，未启动旧程序。备份 $dest"; }
-    database_result=$(rollback_database "$dest") || { upgrade_phase=none; die "升级失败，数据库恢复未完成，服务保持停止，未启动旧程序。请核对备份 $dest"; }
-    if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
-      install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" &&
-        mv -fT -- "$unit.recovery" "$unit" &&
-        systemctl daemon-reload ||
-        { upgrade_phase=none; die "升级失败，$database_result。主服务单元还原失败，服务保持停止。备份 $dest"; }
-    fi
-    install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery" ||
-      { upgrade_phase=none; die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"; }
-    # 锁定回滚产生的旧程序新索引节点，避免旧程序通过健康检查前因租约到期抢跑恢复。
-    local recovery_fd=''
-    if ! exec {recovery_fd}<"$app/colab-nexus.recovery" || ! flock -xn "$recovery_fd"; then
-      if [[ -n $recovery_fd ]]; then exec {recovery_fd}<&-; fi
-      rm -f -- "$app/colab-nexus.recovery" || true
-      exec {validation_fd}<&-
-      upgrade_validation_fd=''
-      upgrade_phase=none
-      die "升级失败，$database_result。无法锁定旧程序恢复验证窗口，服务保持停止。备份 $dest"
-    fi
-    exec {validation_fd}<&-
-    validation_fd=$recovery_fd
-    upgrade_validation_fd=$validation_fd
-    if ! mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus"; then
-      exec {validation_fd}<&-
-      upgrade_validation_fd=''
-      rm -f -- "$app/colab-nexus.recovery" || true
-      upgrade_phase=none
-      die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
-    fi
-    if systemctl start "$service" && wait_health "$(saved tag)"; then
-      exec {validation_fd}<&-
-      upgrade_validation_fd=''
-      pause_races=release check_database || say '旧程序已恢复，抢卡将在原租约到期后自动恢复。'
-      upgrade_phase=none
-      die "升级失败，旧程序已恢复并通过健康检查。$database_result。备份 $dest"
-    fi
-    exec {validation_fd}<&-
-    upgrade_validation_fd=''
-    upgrade_phase=none
-    die "升级失败，旧程序已还原但健康检查仍异常。$database_result。备份 $dest"
+    # 进入显式回滚前第一时间切换阶段为 rolling_back 并重置步骤位，经由单一幂等函数防信号重入二次回滚（CL64-B10-P1-3）。
+    upgrade_phase=rolling_back
+    upgrade_rollback_active=0
+    upgrade_rb_stopped=0
+    upgrade_rb_db_done=0
+    upgrade_rb_db_msg=''
+    upgrade_rb_unit_done=0
+    upgrade_rb_bin_done=0
+    upgrade_rb_fail_msg=''
+    upgrade_dest=$dest
+    upgrade_unit_refreshed=$unit_refreshed
+    rollback_switched_upgrade explicit "$(saved tag)" || true
+    validation_fd=${upgrade_validation_fd:-}
+    die "${upgrade_rb_fail_msg:-升级失败，请核对备份 $dest}"
   fi
   upgrade_phase=post-health
   local finalize_failed=0
@@ -3712,6 +3908,53 @@ UNIT
     die "新版 $tag 已启动并通过健康检查且抢卡已放行，但落盘 $app/install.sh 或 $conf/tag 失败，请检查磁盘空间后核对版本号与维护脚本。备份 $dest"
   fi
   say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
+  # 升级成功收尾后按保留份数（默认保留最近 5 份且始终保底本次 $dest）自动裁剪旧升级备份，杜绝磁盘无限膨胀（SE-OPS-01 / S64-A34-06）。
+  local pruned_count=0
+  pruned_count=$(python3 -I - /var/backups/colab-nexus-v2 "$dest" "${COLAB_FLEET_BACKUP_KEEP:-5}" <<'PY' 2>/dev/null || echo 0
+import os, pathlib, re, shutil, sys
+root = pathlib.Path(sys.argv[1])
+current = os.path.realpath(sys.argv[2]) if sys.argv[2] else ""
+try:
+    keep = max(1, int(sys.argv[3]))
+except ValueError:
+    keep = 5
+if not root.is_dir() or root.is_symlink():
+    print(0)
+    sys.exit(0)
+pat = re.compile(r"^upgrade-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]+$")
+entries = []
+for ent in os.scandir(root):
+    if not pat.fullmatch(ent.name):
+        continue
+    if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+        continue
+    try:
+        st = ent.stat(follow_symlinks=False)
+    except OSError:
+        continue
+    entries.append((ent.name, st.st_mtime_ns, ent.path))
+# 按目录时间戳名与修改时间倒序排列，优先保留最新 N 份与本次升级备份。
+entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
+pruned = 0
+kept = 0
+for _, _, p in entries:
+    if os.path.realpath(p) == current:
+        kept += 1
+        continue
+    if kept < keep:
+        kept += 1
+        continue
+    try:
+        shutil.rmtree(p)
+        pruned += 1
+    except OSError:
+        pass
+print(pruned)
+PY
+  )
+  if [[ $pruned_count =~ ^[1-9][0-9]*$ ]]; then
+    say "已自动清理 $pruned_count 份历史升级备份（默认保留最近 ${COLAB_FLEET_BACKUP_KEEP:-5} 份）。"
+  fi
   if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
 }
 # 更新请求只能包含稳定版本号。下载地址、维护程序、锁、状态和 systemd 单元均由 root 管理。
@@ -3880,16 +4123,34 @@ process_panel_update() {
     update_result failed '' '升级请求无效。请刷新版本信息后重新操作。'
     consume_update_request; return
   fi
-  exec 9>/run/lock/colab-nexus-v2.install.lock
+  local lock_file=${install_lock_file:-/run/colab-nexus-v2/install.lock}
+  local lock_dir
+  lock_dir=$(dirname "$lock_file")
+  if [[ -L $lock_dir || -L $lock_file ]]; then
+    update_result failed "$requested" '安装锁路径异常，已拒绝执行更新。'
+    consume_update_request; return
+  fi
+  if ((EUID == 0)); then
+    install -d -m 0700 -o 0 -g 0 "$lock_dir"
+  else
+    install -d -m 0700 "$lock_dir"
+  fi
+  exec 9>"$lock_file"
   if ! flock -n 9; then
     update_result failed "$requested" '其他维护操作正在进行。请等它结束后重新检查更新。'
     consume_update_request; return
   fi
   update_result running "$requested" '正在核对发行版本、备份数据并安装，服务稍后将重启。'
-  # 独立子进程保留升级过程的 errexit 语义，并让父进程在失败后发布最终状态。
+  # 独立子进程保留升级过程的 errexit 语义，并显式重设中断/退出陷阱以确保 5 阶段自愈回滚在面板更新路径同样生效（S64-A33-04 / S64-A34-01）。
   set +e
   (
     set -e
+    preserve_tmp=1
+    upgrade_phase=none upgrade_dest='' upgrade_unit_refreshed=0 upgrade_validation_fd='' pause_lease=''
+    ip_rollback=0 ip_nginx_challenge='' rollback_nginx=0 rollback_proxy=0
+    trap 'if declare -F cleanup >/dev/null 2>&1; then cleanup; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     require_managed
     [[ $(saved repo) == "$official_repo" ]] || die '此实例应通过原安装方式更新。'
     repo=$official_repo; tag=$requested; port=$(saved port); mode=$(saved mode); offline=''
@@ -4005,7 +4266,7 @@ data, backups, app, conf, run, updater = sys.argv[1:]
 for folder, known in [
     (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python", "ip-https"}),
     (conf, {"managed", "port", "mode", "repo", "tag", "domain", "nginx-site", "nginx-sha", "nginx-layout-sha", "panel-updates", "ip-https", "ip-acme", "ip-validation"}),
-    (os.path.join(conf, "ip-acme"), {"account.pem"}),
+    (os.path.join(conf, "ip-acme"), {"account.pem", ".ipcert.lock"}),
     (os.path.join(app, "ip-https"), {"cert.pem", "key.pem", "auto-renew"}),
     (run, {"inbox", "enabled"}), (os.path.join(run, "inbox"), set()), (updater, {"status.json"}),
 ]:

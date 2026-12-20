@@ -48,7 +48,10 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 			continue
 		}
 		if c == "DIRECT" {
-			wantDirect = true
+			// 仅当调用方显式允许直连（includeDirect=true）时才纳入直连槽位，避免 regionCodes 含 DIRECT 绕过禁直连约束（P2-019）。
+			if includeDirect {
+				wantDirect = true
+			}
 			continue
 		}
 		if _, dup := wantSet[c]; !dup {

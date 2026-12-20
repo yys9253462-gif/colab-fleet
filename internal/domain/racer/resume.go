@@ -110,7 +110,7 @@ func (s *Service) settleStoppedAfterReadError(taskID string, logs []RacerLogEntr
 	var changed int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=?,logs_json=?,logs_tail_json=?
-            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (`+PendingWinnerSQL+`)`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
+            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (`+PendingWinnerSQL+`) AND NOT (`+PendingReviewClaimsSQL+`) AND logs_json NOT LIKE '%服务停机排水超时%'`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
 		if err != nil {
 			return err
 		}
@@ -200,7 +200,7 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	var taken bool
 	err = db.RunWithRetry(ctx, 5, func() error {
 		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,owner_id=?,owner_heartbeat_at=?,suspend_requested=0,review_json=?
-    WHERE id=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND review_json=? AND `+recoverySQL, s.eventSource, s.nowUTC().Format(time.RFC3339Nano), adjusted, id, owner, beat, lease, checkpoint)
+    WHERE id=? AND status=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND review_json=? AND `+recoverySQL, s.eventSource, s.nowUTC().Format(time.RFC3339Nano), adjusted, id, orig.Status, owner, beat, lease, checkpoint)
 		if err != nil {
 			return err
 		}
@@ -226,31 +226,55 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	return true, nil
 }
 
-// recordCorruptResumeAudit 对因 JSON 损坏而无法自动恢复或补查的任务落盘一次性人工告警，防止静默丢线索或日志刷屏。
-func (s *Service) recordCorruptResumeAudit(ctx context.Context, taskID, mode, detail string) {
+// recordCorruptResumeAudit 对因 JSON 损坏而无法自动恢复或补查的任务落盘一次性人工告警，防止静默丢线索或日志刷屏；
+// 尽力从 account_ids_json 补齐非空 account_id（解析失败或为空时兜底写 "__corrupt_task__"），防止告警被显卡池与账单对账器静默过滤。
+func (s *Service) recordCorruptResumeAudit(ctx context.Context, taskID, mode, detail string) error {
 	if s == nil || s.store == nil || s.store.SQL == nil || taskID == "" {
-		return
+		return nil
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	var exists int
-	if err := s.store.Reader().QueryRowContext(writeCtx,
-		`SELECT COUNT(1) FROM audit_logs WHERE action='racer.winner_unlocated' AND resource=? AND detail=?`,
-		taskID, detail).Scan(&exists); err == nil && exists > 0 {
-		return
+	var accountIDs []string
+	var rawAccounts string
+	if err := s.store.Reader().QueryRowContext(writeCtx, `SELECT COALESCE(account_ids_json,'') FROM racer_tasks WHERE id=?`, taskID).Scan(&rawAccounts); err == nil {
+		var parsed []string
+		if json.Unmarshal([]byte(rawAccounts), &parsed) == nil {
+			for _, id := range parsed {
+				if trimmed := strings.TrimSpace(id); trimmed != "" && !slices.Contains(accountIDs, trimmed) {
+					accountIDs = append(accountIDs, trimmed)
+				}
+			}
+		}
 	}
-	metaRaw, _ := json.Marshal(map[string]any{
-		"mode":              mode,
-		"endpoint":          "",
-		"endpoint_is_label": true,
-		"claim_label":       "损坏的任务恢复记录",
-		"phase":             "corrupt_resume_checkpoint",
-	})
-	if _, err := s.store.SQL.ExecContext(writeCtx,
-		`INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,'system','racer.winner_unlocated',?,'warning',?,?,?)`,
-		"aud-"+uuid.NewString(), taskID, detail, string(metaRaw), s.nowUTC().Format(time.RFC3339Nano)); err != nil {
-		log.Printf("[星穹二代] 任务 %s 损坏检查点兜底告警写入失败：%v", taskID, err)
+	if len(accountIDs) == 0 {
+		accountIDs = []string{"__corrupt_task__"}
 	}
+	var firstErr error
+	for _, accID := range accountIDs {
+		var exists int
+		if err := s.store.Reader().QueryRowContext(writeCtx,
+			`SELECT COUNT(1) FROM audit_logs WHERE action='racer.winner_unlocated' AND resource=? AND detail=? AND metadata_json LIKE ?`,
+			taskID, detail, `%"account_id":"`+accID+`"%`).Scan(&exists); err == nil && exists > 0 {
+			continue
+		}
+		metaRaw, _ := json.Marshal(map[string]any{
+			"account_id":        accID,
+			"mode":              mode,
+			"endpoint":          "",
+			"endpoint_is_label": true,
+			"claim_label":       "损坏的任务恢复记录",
+			"phase":             "corrupt_resume_checkpoint",
+		})
+		if _, err := s.store.SQL.ExecContext(writeCtx,
+			`INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,'system','racer.winner_unlocated',?,'warning',?,?,?)`,
+			"aud-"+uuid.NewString(), taskID, detail, string(metaRaw), s.nowUTC().Format(time.RFC3339Nano)); err != nil {
+			log.Printf("[星穹二代] 任务 %s 账号 %s 损坏检查点兜底告警写入失败：%v", taskID, accID, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // RecoverInterruptedTasks 仅供无 Redis 的单机启动，旧进程已退出。手动停止仅补办已确认胜卡的入池，绝不恢复申请。
@@ -367,29 +391,37 @@ func hasOpenReviewStateAt(raw string, now time.Time) bool {
 	}
 	var cp reviewCheckpoint
 	if json.Unmarshal([]byte(raw), &cp) != nil {
-		return false
+		// 损坏的非空检查点绝不可被静默视作无线索而直接写死终态。
+		return true
 	}
 	return len(openReviewAccountsAt(cp, now)) > 0
 }
 
 // 主写库在最终落盘窗口也不可用时，本实例仍在运行，不能等下次进程重启才释放名额。
-// 只核对本次进程所有、已停止且缺少终态的任务，其他副本由各自的执行者和失联接管负责。
+// 集群模式下只核对本次进程所有、已停止且缺少终态的任务；单机模式下无其他在线副本，
+// 对已退出且不含未闭合线索的无主或旧进程遗留任务一并收尾，防止永久占坑阻断新建抢卡与自更新。
 func (s *Service) settleOrphanedStops(ctx context.Context) error {
 	if s.eventSource == "" {
 		return nil
 	}
-	// 也覆盖首胜后延迟补查期间保持 finished_at 为空的 succeeded 行：执行协程已退出而终态落盘失败时，
-	// 单机模式没有失联回收，这类行会一直占用并发名额并拦住面板与安装器升级。
-	const scope = "owner_id=? AND status IN ('cancelled','succeeded') AND finished_at IS NULL AND NOT (" + PendingWinnerSQL + ")"
-	rows, err := s.store.Reader().QueryContext(ctx, "SELECT id, COALESCE(review_json,'') FROM racer_tasks WHERE "+scope, s.eventSource)
+	const baseScope = "status IN ('cancelled','succeeded') AND finished_at IS NULL AND NOT (" + PendingWinnerSQL + ")"
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if s.clustered {
+		rows, err = s.store.Reader().QueryContext(ctx, "SELECT id, COALESCE(owner_id,''), COALESCE(owner_heartbeat_at,''), COALESCE(created_at,''), COALESCE(review_json,'') FROM racer_tasks WHERE owner_id=? AND "+baseScope, s.eventSource)
+	} else {
+		rows, err = s.store.Reader().QueryContext(ctx, "SELECT id, COALESCE(owner_id,''), COALESCE(owner_heartbeat_at,''), COALESCE(created_at,''), COALESCE(review_json,'') FROM racer_tasks WHERE "+baseScope)
+	}
 	if err != nil {
 		return err
 	}
-	type orphanRow struct{ id, raw string }
+	type orphanRow struct{ id, owner, beat, created, raw string }
 	var items []orphanRow
 	for rows.Next() {
 		var item orphanRow
-		if err := rows.Scan(&item.id, &item.raw); err != nil {
+		if err := rows.Scan(&item.id, &item.owner, &item.beat, &item.created, &item.raw); err != nil {
 			rows.Close()
 			return err
 		}
@@ -399,9 +431,26 @@ func (s *Service) settleOrphanedStops(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	now := s.nowUTC()
+	cutoff := now.Add(-staleOwnerLimit)
 	for _, item := range items {
-		// 仍含未闭合创建线索或人工核对端点的任务交由 settleRestartedReviews 核对，严禁直接写死结束时间。
-		if hasOpenReviewState(item.raw) {
+		// 单机模式下若发现异主（owner_id 非空且非本实例），仅在其心跳或创建时间明确过期超过 staleOwnerLimit 时视作已退出旧进程孤儿，
+		// 避免在共享库误清理另一活跃副本或无法判定时效的非标准记录。
+		if item.owner != "" && item.owner != s.eventSource {
+			stale := false
+			if ts, ok := core.ParseUTCTimestamp(strings.TrimSpace(item.beat)); ok {
+				stale = ts.Before(cutoff)
+			} else if strings.TrimSpace(item.beat) == "" {
+				if cts, ok := core.ParseUTCTimestamp(strings.TrimSpace(item.created)); ok {
+					stale = cts.Before(cutoff)
+				}
+			}
+			if !stale {
+				continue
+			}
+		}
+		// 仍含未闭合创建线索、损坏检查点或人工核对端点的任务交由 settleRestartedReviews 核对，严禁直接写死结束时间。
+		if hasOpenReviewStateAt(item.raw, now) {
 			continue
 		}
 		// 排除刚创建或刚接管、还来不及注册执行协程的短窗口。
@@ -413,7 +462,9 @@ func (s *Service) settleOrphanedStops(ctx context.Context) error {
 		if owned {
 			continue
 		}
-		if _, err := s.store.SQL.ExecContext(ctx, "UPDATE racer_tasks SET finished_at=? WHERE id=? AND "+scope, core.UTCNowISO(), item.id, s.eventSource); err != nil {
+		if _, err := s.store.SQL.ExecContext(ctx,
+			"UPDATE racer_tasks SET finished_at=? WHERE id=? AND COALESCE(owner_id,'')=? AND COALESCE(review_json,'')=? AND "+baseScope,
+			core.UTCNowISO(), item.id, item.owner, item.raw); err != nil {
 			return err
 		}
 	}
@@ -548,7 +599,8 @@ func (s *Service) releaseDeadRecheckOwner(ctx context.Context, taskID, ownerID, 
 	defer cancel()
 	if relErr := db.RunWithRetry(writeCtx, 5, func() error {
 		_, execErr := s.store.SQL.ExecContext(writeCtx, `UPDATE racer_tasks
-			SET owner_id='', owner_heartbeat_at=NULL
+			SET owner_id='', owner_heartbeat_at=NULL,
+			    suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
 			WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL
 			  AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=?`,
 			taskID, ownerID, beat)
@@ -604,23 +656,83 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 	defer cancelBudget()
 
 	for _, t := range tasks {
-		if validatingUpgrade() {
-			// 面板升级验证锁持有期间绝不阻塞启动就绪或接触云端，留置待放锁后由 RunSuspendedRecovery 补查。
-			held = append(held, t.id)
-			continue
-		}
-		var cp reviewCheckpoint
 		if t.raw == "" {
 			continue
 		}
+		var cp reviewCheckpoint
 		if json.Unmarshal([]byte(t.raw), &cp) != nil {
-			log.Printf("[星穹二代] 抢卡任务 %s 的待核对检查点 review_json 已损坏，记录人工核对告警并留置", t.id)
-			s.recordCorruptResumeAudit(ctx, t.id, t.mode, "待核对任务的 review_json 损坏，无法自动完成云端释放核对，请人工检查 Colab 会话与显卡池游离卡。")
-			held = append(held, t.id)
+			if validatingUpgrade() {
+				held = append(held, t.id)
+				continue
+			}
+			if !startup {
+				s.startMu.Lock()
+				s.mu.RLock()
+				owned := s.activeCancels[t.id] != nil || s.activeLogs[t.id] != nil
+				clustered := s.clustered
+				selfOwner := s.eventSource
+				s.mu.RUnlock()
+				s.startMu.Unlock()
+				if owned || (clustered && t.ownerID != "" && t.ownerID != selfOwner) {
+					continue
+				}
+			}
+			log.Printf("[星穹二代] 抢卡任务 %s 的待核对检查点 review_json 已损坏，记录人工核对告警并收尾", t.id)
+			if auditErr := s.recordCorruptResumeAudit(ctx, t.id, t.mode, "待核对任务的 review_json 损坏，无法自动完成云端释放核对，请人工检查 Colab 会话与显卡池游离卡。"); auditErr != nil {
+				held = append(held, t.id)
+				continue
+			}
+			var done int64
+			finErr := db.RunWithRetry(ctx, 5, func() error {
+				r, execErr := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=?, owner_id='', owner_heartbeat_at=NULL,
+					suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
+					WHERE id=? AND owner_id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
+					core.UTCNowISO(), t.id, t.ownerID, t.raw)
+				if execErr != nil {
+					return execErr
+				}
+				done, execErr = r.RowsAffected()
+				return execErr
+			})
+			if finErr != nil {
+				held = append(held, t.id)
+				continue
+			}
+			n += done
 			continue
 		}
 		open := openReviewAccountsAt(cp, s.nowUTC())
 		if len(open) == 0 {
+			// 仅含已过期历史 ReleasedAt 等无需云端查询的残余字段时，无需等待升级验证锁即可本地补写 finished_at 释放占坑。
+			if !startup {
+				s.startMu.Lock()
+				s.mu.RLock()
+				owned := s.activeCancels[t.id] != nil || s.activeLogs[t.id] != nil
+				clustered := s.clustered
+				selfOwner := s.eventSource
+				s.mu.RUnlock()
+				s.startMu.Unlock()
+				if owned || (clustered && t.ownerID != "" && t.ownerID != selfOwner) {
+					continue
+				}
+			}
+			var done int64
+			_ = db.RunWithRetry(ctx, 3, func() error {
+				r, execErr := s.store.SQL.ExecContext(ctx,
+					`UPDATE racer_tasks SET finished_at=? WHERE id=? AND COALESCE(owner_id,'')=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
+					core.UTCNowISO(), t.id, t.ownerID, t.raw)
+				if execErr != nil {
+					return execErr
+				}
+				done, execErr = r.RowsAffected()
+				return execErr
+			})
+			n += done
+			continue
+		}
+		if validatingUpgrade() {
+			// 面板升级验证锁持有期间绝不阻塞启动就绪或接触云端，留置待放锁后由 RunSuspendedRecovery 补查。
+			held = append(held, t.id)
 			continue
 		}
 		if !startup {
@@ -713,44 +825,30 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 			held = append(held, t.id)
 			continue
 		}
+		finSpec := recheckFinishSpec{
+			oldReviewRaw: t.raw,
+			newReviewRaw: marshalRecheckCheckpointOrFallback(persistCP, t.raw),
+			finishedAt:   core.UTCNowISO(),
+		}
+		if claimedByUs {
+			finSpec.ownerID = claimOwner
+		}
+		var (
+			done int64
+			err  error
+		)
 		if len(left) > 0 {
 			sourceType := "restart_peer_recheck"
 			if t.status == "cancelled" {
 				sourceType = "restart_stop_recheck"
 			}
-			if err := s.warnRestartedClaims(ctx, t.id, t.mode, sourceType, alertCP, left); err != nil {
-				log.Printf("[星穹二代] 抢卡任务 %s 重启补查告警写入失败: %v", t.id, err)
-				if partialUpdated {
-					s.persistPartialRecheckCheckpoint(ctx, t.id, claimOwner, t.raw, claimedByUs, persistCP)
-				}
-				finalBeat := stopHB()
-				if claimedByUs || startup {
-					s.releaseDeadRecheckOwner(ctx, t.id, claimOwner, finalBeat)
-				}
-				held = append(held, t.id)
-				continue
-			}
+			done, err = s.settleRecheckWithAlerts(ctx, t.id, t.mode, sourceType, alertCP, left, &finSpec)
+		} else {
+			done, err = s.settleRecheckClean(ctx, t.id, finSpec)
 		}
-		var done int64
-		err := db.RunWithRetry(ctx, 5, func() error {
-			var (
-				r   sql.Result
-				err error
-			)
-			if claimedByUs {
-				r, err = s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=? WHERE id=? AND owner_id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`, core.UTCNowISO(), t.id, claimOwner, t.raw)
-			} else {
-				r, err = s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=? WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`, core.UTCNowISO(), t.id, t.raw)
-			}
-			if err != nil {
-				return err
-			}
-			done, err = r.RowsAffected()
-			return err
-		})
 		n += done
 		if err != nil {
-			log.Printf("[星穹二代] 抢卡任务 %s 重启补查写入结束时间失败，保留未结清状态：%v", t.id, err)
+			log.Printf("[星穹二代] 抢卡任务 %s 重启补查原子结清失败，保留未结清状态：%v", t.id, err)
 			if partialUpdated {
 				s.persistPartialRecheckCheckpoint(ctx, t.id, claimOwner, t.raw, claimedByUs, persistCP)
 			}
@@ -1129,12 +1227,13 @@ func (s *Service) recheckRestartedClaims(budgetCtx context.Context, startup bool
 				}
 			}
 		} else if persistRec != nil {
-			// 本账号全部线索、人工标记与退卡后隔离态均已核清，同步清理持久化状态，不残留 Resolved=true 或脏隔离。
+			// 本账号全部线索、人工标记与退卡后隔离态均已核清，同步清理持久化状态（含 ReleasedAt），不残留脏字段命中 PendingReviewClaimsSQL。
 			before := len(persistRec.Claims)
-			wasIsolated := persistRec.Isolated || persistRec.PostCreateReview || persistRec.Inventory.Kind != ""
+			wasIsolated := persistRec.Isolated || persistRec.PostCreateReview || persistRec.Inventory.Kind != "" || !persistRec.ReleasedAt.IsZero()
 			persistRec.Claims = nil
 			persistRec.Isolated = false
 			persistRec.PostCreateReview = false
+			persistRec.ReleasedAt = time.Time{}
 			persistRec.Inventory = inventoryFailures{}
 			if manualCleared {
 				persistRec.ManualEndpoint = ""
@@ -1318,7 +1417,59 @@ func markRestartClaimCovered(claims []ReviewClaim, card *AllocateResult, bound [
 //  2. 未定位到真实端点时，metadata_json.endpoint 必须留空串 "" 并显式标记 endpoint_is_label=true 及 claim_label，
 //     严禁以中文占位标签冒充真实端点，避免后续同步或游离扫描凭 !visible[n.Endpoint] 自动误关告警；
 //  3. 同步补充账号别名（account_alias，不含邮箱）与来源类型（source_type），并把 review_alert 追加进任务日志与事件流。
+//
+// recheckFinishSpec 描述重启/失联补查原子结清时对 racer_tasks 的乐观锁条件与落盘字段。
+type recheckFinishSpec struct {
+	ownerID      string // 非空时校验 AND owner_id=?
+	statusFilter string // 非空时校验 AND status=?；为空时校验 AND status IN ('succeeded','cancelled')
+	oldReviewRaw string // 乐观锁校验 AND review_json=?
+	newReviewRaw string // 清理后的 persistCP 序列化结果
+	finishedAt   string // 拟写入的 finished_at
+}
+
+func marshalRecheckCheckpointOrFallback(cp reviewCheckpoint, fallback string) string {
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return fallback
+	}
+	return string(raw)
+}
+
+func (s *Service) settleRecheckClean(ctx context.Context, taskID string, fin recheckFinishSpec) (int64, error) {
+	var done int64
+	err := db.RunWithRetry(ctx, 5, func() error {
+		query := `UPDATE racer_tasks SET review_json=?, finished_at=? WHERE id=?`
+		args := []any{fin.newReviewRaw, fin.finishedAt, taskID}
+		if fin.ownerID != "" {
+			query += ` AND owner_id=?`
+			args = append(args, fin.ownerID)
+		}
+		if fin.statusFilter != "" {
+			query += ` AND status=?`
+			args = append(args, fin.statusFilter)
+		} else {
+			query += ` AND status IN ('succeeded','cancelled')`
+		}
+		query += ` AND finished_at IS NULL AND review_json=?`
+		args = append(args, fin.oldReviewRaw)
+		res, execErr := s.store.SQL.ExecContext(ctx, query, args...)
+		if execErr != nil {
+			return execErr
+		}
+		done, execErr = res.RowsAffected()
+		return execErr
+	})
+	return done, err
+}
+
 func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode, sourceType string, cp reviewCheckpoint, left []restartUnresolvedAccount) error {
+	_, err := s.settleRecheckWithAlerts(ctx, taskID, mode, sourceType, cp, left, nil)
+	return err
+}
+
+// settleRecheckWithAlerts 在同一数据库写事务内原子完成未定位审计落盘、任务日志追加、清理后 review_json 与 finished_at 结清，
+// 仅在事务成功提交且确由本次结清后向事件流广播 review_alert，彻底杜绝写 finished_at 失败导致重入重复广播。
+func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sourceType string, cp reviewCheckpoint, left []restartUnresolvedAccount, fin *recheckFinishSpec) (int64, error) {
 	if sourceType == "" {
 		sourceType = "restart_peer_recheck"
 	}
@@ -1441,8 +1592,14 @@ func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode, sourceT
 	if len(left) == 1 {
 		alertAccountID = left[0].accountID
 	}
-	var committedEv RacerLogEntry
+	var (
+		committedEv   RacerLogEntry
+		shouldPublish bool
+		done          int64
+	)
 	err := db.RunWithRetry(ctx, 5, func() error {
+		shouldPublish = false
+		done = 0
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -1580,21 +1737,55 @@ func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode, sourceT
 		logs = taskLogTail(logs, MaxTaskLogEntries)
 		data, _ := json.Marshal(logs)
 		tail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
-		if _, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL`, string(data), string(tail), taskID); err != nil {
-			return err
+		if fin != nil {
+			query := `UPDATE racer_tasks SET logs_json=?, logs_tail_json=?, review_json=?, finished_at=? WHERE id=?`
+			args := []any{string(data), string(tail), fin.newReviewRaw, fin.finishedAt, taskID}
+			if fin.ownerID != "" {
+				query += ` AND owner_id=?`
+				args = append(args, fin.ownerID)
+			}
+			if fin.statusFilter != "" {
+				query += ` AND status=?`
+				args = append(args, fin.statusFilter)
+			} else {
+				query += ` AND status IN ('succeeded','cancelled')`
+			}
+			query += ` AND finished_at IS NULL AND review_json=?`
+			args = append(args, fin.oldReviewRaw)
+			res, execErr := tx.ExecContext(ctx, query, args...)
+			if execErr != nil {
+				return execErr
+			}
+			affected, affErr := res.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			if affected == 0 {
+				// 已被其他副本抢先结清或修改，回滚整笔事务且不广播重复告警。
+				return nil
+			}
+			done = affected
+		} else {
+			if _, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL`, string(data), string(tail), taskID); err != nil {
+				return err
+			}
+			done = 1
 		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
 		committedEv = ev
+		shouldPublish = true
 		return nil
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	// 仅在数据库事务成功提交后向事件流广播 review_alert，避免事务失败回滚后发出幽灵告警。
-	s.publishTaskEvent(ctx, committedEv, false)
-	return nil
+	// 仅在数据库事务成功提交且确由本轮结清后向事件流广播 review_alert，避免失败重入或并发竞争发出重复/幽灵告警。
+	if shouldPublish {
+		s.publishTaskEvent(ctx, committedEv, false)
+	}
+	return done, nil
 }
 
 // writePostWinnerUnlocatedAudits 在胜出后非停机路径下，将 finishReviews 未决账号或 recheckDelayed 释卡失败/未确认账号
@@ -1724,6 +1915,7 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 		}
 		defer tx.Rollback()
 		stamp := s.nowUTC().Format(time.RFC3339Nano)
+		existingAccounts := make(map[string]bool)
 		existingEndpoints := make(map[string]bool)
 		existingLabels := make(map[string]bool)
 		existRows, qErr := tx.QueryContext(writeCtx, `SELECT COALESCE(u.metadata_json,'') FROM audit_logs u
@@ -1746,6 +1938,9 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 				continue
 			}
 			acc := strings.TrimSpace(existing.AccountID)
+			if acc != "" {
+				existingAccounts[acc] = true
+			}
 			if ep := strings.TrimSpace(existing.Endpoint); ep != "" {
 				existingEndpoints[acc+"\x00"+ep] = true
 				existingLabels[acc+"\x00"+ep] = true
@@ -1796,11 +1991,18 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 				}
 				existingEndpoints[key] = true
 			} else if lbl := strings.TrimSpace(n.claimLabel); lbl != "" {
+				// 若该账号已在本任务写入具体端点的未定位审计（如 finishUnlocated 已落盘），不再追加泛化兜底占位告警。
+				if lbl == "未定位的创建请求" && existingAccounts[accKey] {
+					continue
+				}
 				key := accKey + "\x00" + lbl
 				if existingLabels[key] {
 					continue
 				}
 				existingLabels[key] = true
+			}
+			if accKey != "" {
+				existingAccounts[accKey] = true
 			}
 			raw, _ := json.Marshal(meta)
 			if _, err := tx.ExecContext(writeCtx, `INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,?,'racer.winner_unlocated',?,'warning',?,?,?)`,

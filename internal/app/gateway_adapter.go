@@ -34,8 +34,9 @@ func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, d
 		if err == nil {
 			return localURL, nil
 		}
-		// 客户端主动取消或请求上下文超时绝非底层共享隧道故障，立即返回错误，严禁误拆健康持久化隧道或清空热路由缓存。
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// 仅当调用方自身上下文已取消或超时（ctx.Err() != nil）时保护健康持久化隧道与热路由缓存；
+		// 当 ctx.Err() == nil 但底层隧道建连/握手内部超时（如缓存了陈旧代理或死连接）时，必须失效缓存并回退重查自愈。
+		if ctx.Err() != nil {
 			return "", err
 		}
 		if errors.Is(err, colab.ErrTunnelAuth) {

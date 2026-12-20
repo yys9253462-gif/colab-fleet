@@ -115,6 +115,7 @@ func TestAudioControlsCustomVoiceValidation(t *testing.T) {
 		"IndexTeam/IndexTTS-2.5":               true,
 		"OpenMOSS-Team/MOSS-TTS-v1.5":          true,
 		"fishaudio/drama-3-int4":               true,
+		"ACE-Music/Ace-Step1.5":                false,
 		"ACE-Step/Ace-Step1.5":                 false,
 		"m-a-p/YuE2-3B":                        false,
 		"k2-fsa/OmniVoice":                     true,

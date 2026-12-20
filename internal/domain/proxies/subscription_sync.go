@@ -70,6 +70,13 @@ func (s *Service) SyncSubscription(ctx context.Context, subID string, actor stri
 	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO, revision); err != nil {
 		return nil, fmt.Errorf("同步写入代理节点失败: %w", err)
 	}
+	prewarmHosts := make([]string, 0, len(parseRes.Nodes))
+	for _, n := range parseRes.Nodes {
+		if h := strings.TrimSpace(n.Server); h != "" {
+			prewarmHosts = append(prewarmHosts, h)
+		}
+	}
+	s.prewarmSelfLoopHosts(prewarmHosts)
 
 	s.writeAudit(ctx, actor, "proxies.subscription_synced", "proxy_subscription:"+cleanID,
 		fmt.Sprintf("已同步订阅「%s」（最新节点 %d 个，覆盖 %d 个地区，过滤 %d 条）", name, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
@@ -121,6 +128,13 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO, 0); err != nil {
 		return nil, fmt.Errorf("原位更新粘贴订阅节点失败: %w", err)
 	}
+	prewarmHosts := make([]string, 0, len(parseRes.Nodes))
+	for _, n := range parseRes.Nodes {
+		if h := strings.TrimSpace(n.Server); h != "" {
+			prewarmHosts = append(prewarmHosts, h)
+		}
+	}
+	s.prewarmSelfLoopHosts(prewarmHosts)
 
 	s.writeAudit(ctx, actor, "proxies.subscription_content_updated", "proxy_subscription:"+cleanID,
 		fmt.Sprintf("已原位覆盖粘贴订阅「%s」正文（最新节点 %d 个，覆盖 %d 个地区，过滤 %d 条）", name, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
