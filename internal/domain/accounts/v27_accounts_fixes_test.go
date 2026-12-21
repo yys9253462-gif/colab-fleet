@@ -554,6 +554,10 @@ func TestReconcileAfterDeleteExpiredBatchesAccumulatesTotalGranted(t *testing.T)
 		t.Fatalf("首次同步后状态异常: bal=%.4f granted=%.4f batches=%d", bal, granted, cnt)
 	}
 
+	// 标记已确认到期日，验证管理员清理已确认到期批并续充后累计授信正常累加。
+	if _, err := store.SQL.Exec(`UPDATE cu_batches SET expiry_confirmed = 1 WHERE account_id = ?`, acc.ID); err != nil {
+		t.Fatal(err)
+	}
 	now = now.AddDate(0, 0, 93)
 	deleted, err := svc.DeleteExpiredBatches(ctx, acc.ID, "admin")
 	if err != nil || deleted != 1 {
@@ -568,7 +572,10 @@ func TestReconcileAfterDeleteExpiredBatchesAccumulatesTotalGranted(t *testing.T)
 		t.Fatalf("清批后新充值 30 CU 应累计授信至 130，实际 bal=%.4f granted=%.4f batches=%d", bal, granted, cnt)
 	}
 
-	// 2. 第二轮再次过期清批并新充 20.5 CU -> 累计授信应继续准确累加至 150.5。
+	// 2. 第二轮再次确认到期、清批并新充 20.5 CU -> 累计授信应继续准确累加至 150.5。
+	if _, err := store.SQL.Exec(`UPDATE cu_batches SET expiry_confirmed = 1 WHERE account_id = ?`, acc.ID); err != nil {
+		t.Fatal(err)
+	}
 	now = now.AddDate(0, 0, 93)
 	deleted, err = svc.DeleteExpiredBatches(ctx, acc.ID, "admin")
 	if err != nil || deleted != 1 {

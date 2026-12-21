@@ -1,16 +1,8 @@
 import type { components } from "@/shared/api/schema.generated";
-import { nodeStartInfo } from "./nodeRelease";
+import { isFreeZeroCuT4Node, isZeroCuNonGpuNode, needsReleaseCheck, nodeStartInfo } from "./nodeRelease";
 
 type Account = components["schemas"]["AccountOut"];
-type Node = components["schemas"]["PoolNodeOut"] & {
-  zero_cu_t4?: boolean;
-};
-
-// 识别 0 CU 免费标准 T4：优先消费后端 zero_cu_t4 标记，兼容旧版接口下 cu_per_hour === 0 的 T4 节点
-function isFreeZeroCuT4(node: Node): boolean {
-  if (node.zero_cu_t4 === true) return true;
-  return node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || "").trim());
-}
+type Node = components["schemas"]["PoolNodeOut"];
 
 export interface AccountPoints {
   alias: string;
@@ -22,14 +14,39 @@ export interface AccountPoints {
   estimateDetail?: string;
   rate: number | null;
   runwayHours: number | null;
+  /** 是否存在尚未手工确认到期日的有效批次 */
+  hasUnconfirmedExpiry?: boolean;
+  /** 同账号下尚未确认云端停机释放的云卡数量 */
+  unverifiedStoppedCount?: number;
 }
 
-function validAmount(value: number | undefined): value is number {
+function validAmount(value: number | undefined | null): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-// 账号账面余额已经反映停卡结算。这里只估自上次官方观测以来、仍在用的云卡。
-function summarize(account: Account, active: Node[], mode: string, now: number): AccountPoints {
+/** 从节点列表提取后端统一下发的最新服务端 UTC 时间戳（消除浏览器本地时钟漂移） */
+export function resolveServerNowMs(nodes: readonly Node[]): number | null {
+  let latest: number | null = null;
+  for (const node of nodes) {
+    const raw = node.server_now?.trim();
+    if (!raw) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && (latest === null || ms > latest)) {
+      latest = ms;
+    }
+  }
+  return latest;
+}
+
+// 账号账面余额已经反映停卡结算。优先消费后端权威续航与服务端时间戳，避免本地时钟偏移与起点混用。
+function summarize(
+  account: Account,
+  active: Node[],
+  unverifiedStoppedCount: number,
+  mode: string,
+  now: number,
+  elapsedMs: number
+): AccountPoints {
   const observedAt = Date.parse(account.cu_balance_observed_at ?? "");
   const known = mode === "live" && account.cu_balance_reported === true &&
     Number.isFinite(observedAt) && validAmount(account.cu_balance_observed);
@@ -39,13 +56,21 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
   const unavailable = account.cu_balance_reported === false && (!account.cli_managed || account.cli_web_oauth)
     ? "未公开" : "待同步";
   const result: AccountPoints = {
-    alias: account.alias, remaining, estimated: null,
+    alias: account.alias,
+    remaining,
+    estimated: null,
     observedAt: known ? account.cu_balance_observed_at : undefined,
-    remainingNote: unavailable, estimateNote: simulation ? "—" : unavailable, rate: null, runwayHours: null
+    remainingNote: unavailable,
+    estimateNote: simulation ? "—" : unavailable,
+    rate: null,
+    runwayHours: null,
+    hasUnconfirmedExpiry: Boolean(account.has_unconfirmed_expiry),
+    unverifiedStoppedCount
   };
   if (!known || !validAmount(account.cu_balance)) return result;
 
   let rate = 0;
+  let backendRunway: number | null = null;
   for (const node of active) {
     if (!validAmount(node.cu_per_hour)) {
       result.estimateNote = "待核对费率";
@@ -53,13 +78,21 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
       return result;
     }
     if (node.cu_per_hour === 0) {
-      if (isFreeZeroCuT4(node)) continue;
+      // 免费 0 计算单元 T4 与免费 CPU / 非 GPU 零费率会话均不消耗计算单元，绝不一票否决同账号计费显卡续航。
+      if (isFreeZeroCuT4Node(node) || isZeroCuNonGpuNode(node)) continue;
       result.estimateNote = "待核对费率";
       if (account.cu_balance === 0) result.estimated = 0;
       return result;
     }
     rate += node.cu_per_hour;
+    if (backendRunway === null && validAmount(node.estimated_runway_hours)) {
+      backendRunway = node.estimated_runway_hours;
+    }
   }
+  if (backendRunway === null && rate > 0 && validAmount(account.current_runway_hours)) {
+    backendRunway = account.current_runway_hours;
+  }
+
   result.rate = rate;
   if (account.cu_balance === 0) {
     result.estimated = 0;
@@ -67,47 +100,93 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
     return result;
   }
 
-  // 在一次快照与下一次之间可能有批次到期；缺少这期间的逐笔消耗就无法准确区分过期和用量。
-  let latestExpiry = 0;
+  // 仅已手工确认到期日的批次才参与跨观测点到期截断，未确认到期日的官方同步快照不阻断预测。
+  let latestConfirmedExpiry = 0;
   for (const batch of account.batches ?? []) {
+    if (batch.expiry_confirmed === false) continue;
     const expiry = Date.parse(batch.expires_at);
-    if (expiry > observedAt && expiry <= now) latestExpiry = Math.max(latestExpiry, expiry);
+    if (expiry > observedAt && expiry <= now) latestConfirmedExpiry = Math.max(latestConfirmedExpiry, expiry);
   }
+  const elapsedHours = Math.max(0, elapsedMs) / 3_600_000;
   let consumed = 0;
+  let hasStartGap = false;
   for (const node of active) {
-    if (node.cu_per_hour === 0 && isFreeZeroCuT4(node)) continue;
+    if (node.cu_per_hour === 0 && (isFreeZeroCuT4Node(node) || isZeroCuNonGpuNode(node))) continue;
     const { at: started, exact } = nodeStartInfo(node, now);
     if (started !== null && !exact && started > observedAt) {
-      result.estimateNote = "待同步";
-      result.estimateDetail = "最近一次余额同步后才发现了这个账号的云卡，实际开卡时间未知。请重新同步账号余额后查看预计计算点和可用时长。";
-      return result;
+      hasStartGap = true;
+      if (backendRunway === null) {
+        result.estimateNote = "待同步";
+        result.estimateDetail = "最近一次余额同步后才发现了这个账号的云卡，实际开卡时间未知。请重新同步账号余额后查看预计计算点和可用时长。";
+        return result;
+      }
+      continue;
     }
-    if (started === null || latestExpiry > Math.max(observedAt, started)) {
-      result.estimateNote = "待同步";
-      return result;
+    if (started === null || latestConfirmedExpiry > Math.max(observedAt, started)) {
+      hasStartGap = true;
+      if (backendRunway === null) {
+        result.estimateNote = "待同步";
+        return result;
+      }
+      continue;
     }
     consumed += node.cu_per_hour * Math.max(0, now - Math.max(observedAt, started)) / 3_600_000;
   }
-  result.estimated = Math.max(0, account.cu_balance - consumed);
+
+  // 统一扣除起点：以有效账面余额扣除在途消耗；若存在补录批次使账面高于观测值，预计值明确不超过当前有效账面余额。
+  const baseBalance = account.cu_balance;
+  if (!hasStartGap) {
+    result.estimated = Math.max(0, baseBalance - consumed);
+  } else if (backendRunway !== null && rate > 0) {
+    result.estimated = Math.max(0, Math.min(baseBalance, (backendRunway - elapsedHours) * rate));
+  }
+
   if (rate > 0) {
-    const hours = result.estimated / rate;
-    if (Number.isFinite(hours)) result.runwayHours = hours;
+    if (backendRunway !== null) {
+      result.runwayHours = Math.max(0, backendRunway - elapsedHours);
+    } else if (result.estimated !== null) {
+      const hours = result.estimated / rate;
+      if (Number.isFinite(hours)) result.runwayHours = hours;
+    }
   }
   return result;
 }
 
-export function poolAccountPoints(accounts: Account[], nodes: Node[], mode: string, now: number) {
+export function poolAccountPoints(
+  accounts: Account[],
+  nodes: Node[],
+  mode: string,
+  now: number,
+  elapsedMs = 0
+) {
   const byAccount = new Map<string, Node[]>();
+  const unverifiedStoppedByAccount = new Map<string, number>();
   for (const node of nodes) {
-    if (!node.account_id || node.mode !== mode || node.source_type !== "colab" ||
-        !["running", "warm", "orphan"].includes(node.status)) continue;
+    if (!node.account_id || node.mode !== mode || node.source_type !== "colab") continue;
+    if (needsReleaseCheck(node)) {
+      unverifiedStoppedByAccount.set(node.account_id, (unverifiedStoppedByAccount.get(node.account_id) ?? 0) + 1);
+      continue;
+    }
+    if (!["running", "warm", "orphan"].includes(node.status)) continue;
     const active = byAccount.get(node.account_id);
     if (active) active.push(node);
     else byAccount.set(node.account_id, [node]);
   }
+  const serverNowMs = resolveServerNowMs(nodes);
+  const effectiveNow = serverNowMs !== null ? serverNowMs + Math.max(0, elapsedMs) : now;
   const summaries = new Map<string, AccountPoints>();
   for (const account of accounts) {
-    summaries.set(account.id, summarize(account, byAccount.get(account.id) ?? [], mode, now));
+    summaries.set(
+      account.id,
+      summarize(
+        account,
+        byAccount.get(account.id) ?? [],
+        unverifiedStoppedByAccount.get(account.id) ?? 0,
+        mode,
+        effectiveNow,
+        elapsedMs
+      )
+    );
   }
   return summaries;
 }

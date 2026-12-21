@@ -392,20 +392,87 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	out.TotalCURemaining = out.TotalCUBalance
 	out.DispatchableCURemaining = RoundFloat(dispatchableCU, 4)
 
-	// 6. 查询当前口径全池实际计费燃速与同源续航分母燃速；
-	// 保留全池实际总燃速展示不变，仅真实云端口径按已上报余额可调度账号燃速折算预计续航，与 /api/accounts 100% 同源。
-	burnStats, err := QueryPoolRunwayBurnStats(ctx, tx, mode)
+	// 6. 查询当前口径四层统一续航指标（决策 2 方案 A）：
+	// 保留全池实际总燃速展示不变；续航主数字采用最快断卡最短板（min_active_account_runway_hours），
+	// 并同步输出在跑池加权可续、闲置备用计算单元与排除无主/僵尸卡后的真实分母燃速，与 /api/accounts 及 MCP 100% 同源。
+	runwayOverview, err := ComputePoolRunwayOverview(ctx, tx, mode, now)
 	if err != nil {
-		return LedgerSummaryOut{}, fmt.Errorf("查询当前活跃显卡燃速失败: %w", err)
+		return LedgerSummaryOut{}, fmt.Errorf("查询当前活跃显卡四层续航指标失败: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("提交账单汇总只读快照失败: %w", err)
 	}
-	out.ActiveBurnRatePerHour = RoundFloat(burnStats.TotalBurnRate, 4)
-	if mode == string(core.ModeLive) && burnStats.RunwayCount > 0 && burnStats.RunwayBurnRate > 0 {
-		out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, burnStats.RunwayBurnRate)
+	out.ActiveBurnRatePerHour = RoundFloat(runwayOverview.TotalBurnRate, 4)
+	out.RunwayBurnRateCUPerHour = RoundFloat(runwayOverview.RunwayBurnRate, 4)
+	out.IdleStandbyCUBalance = RoundFloat(runwayOverview.IdleStandbyCUBalance, 4)
+	out.MinActiveAccountRunwayHours = runwayOverview.MinActiveAccountRunwayHours
+	out.ActivePoolRunwayHours = runwayOverview.ActivePoolRunwayHours
+	if mode == string(core.ModeLive) && runwayOverview.RunwayNodeCount > 0 && runwayOverview.RunwayBurnRate > 0 {
+		out.EstimatedRunwayHours = runwayOverview.MinActiveAccountRunwayHours
 	}
 	return out, nil
+}
+
+// QueryWindowSpend 使用与主账本 GetSummary 100% 相同的 UTC 时间轴解析逻辑聚合指定时间窗 [startDay, endDay) 内的真实消耗，
+// 供 MCP get_billing_summary 等跨包读取方共享，彻底消除空格分隔或时区偏移时间戳导致的窗口统计分裂。
+func QueryWindowSpend(ctx context.Context, reader ledgerReader, mode string, startDay, endDay time.Time) (float64, error) {
+	startUTC, endUTC := startDay.UTC(), endDay.UTC()
+	startDate, endDate := startUTC.Format(time.DateOnly), endUTC.Format(time.DateOnly)
+
+	var hasNonCanonical int
+	if err := reader.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN EXISTS(
+			SELECT 1 FROM ledger_records
+			WHERE mode = ? AND balance_adjustment_cu = 0 AND `+utcTimelineIsNonCanonicalSQL+`
+		) THEN 1 ELSE 0 END`,
+		mode,
+	).Scan(&hasNonCanonical); err != nil {
+		return 0, err
+	}
+	if hasNonCanonical == 0 {
+		var total float64
+		err := reader.QueryRowContext(
+			ctx,
+			`SELECT COALESCE(SUM(cu_consumed), 0.0)
+			 FROM ledger_records
+			 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0`,
+			mode, startDate, endDate,
+		).Scan(&total)
+		if err != nil {
+			return 0, err
+		}
+		return RoundFloat(total, 4), nil
+	}
+
+	rows, err := reader.QueryContext(
+		ctx,
+		`SELECT created_at, cu_consumed
+		 FROM ledger_records
+		 WHERE mode = ? AND balance_adjustment_cu = 0`,
+		mode,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var sum float64
+	for rows.Next() {
+		var rawTS string
+		var consumed float64
+		if scanErr := rows.Scan(&rawTS, &consumed); scanErr != nil {
+			return 0, scanErr
+		}
+		ts, ok := parseLedgerTimelineUTC(rawTS)
+		if !ok || ts.Before(startUTC) || !ts.Before(endUTC) {
+			continue
+		}
+		sum += consumed
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return RoundFloat(sum, 4), nil
 }
 
 func finalizeGPUSpendStats(gpuMap map[string]*GPUSpendStat) []GPUSpendStat {

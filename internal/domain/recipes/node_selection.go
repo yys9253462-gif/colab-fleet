@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 type candidateNode struct {
@@ -21,6 +21,7 @@ type candidateNode struct {
 	VRAMTotalGB           float64
 	VRAMUsedGB            float64
 	DiskTotalGB           float64
+	DiskUsedGB            float64
 	Status                string
 	Mode                  string
 	CreatedAt             string
@@ -47,17 +48,39 @@ func cloneParamsMap(src map[string]any) map[string]any {
 	return dst
 }
 
+// effectiveNodeDiskLimitGB 统一云卡与自有 SSH 主机的磁盘安全上限（GB）：
+// 1）自有 SSH 主机：按 max(0, (disk_total_gb - disk_used_gb) - 10.0) 预留系统缓冲，杜绝写满系统盘；
+// 2）协作云卡：未报盘容量按 DiskLimitGB (195 GB)，实报 <=195 GB 按实报，实报 >195 GB 按 max(195, total-10) 留缓冲。
+func effectiveNodeDiskLimitGB(node candidateNode) float64 {
+	if strings.EqualFold(strings.TrimSpace(node.SourceType), "ssh") {
+		total := node.DiskTotalGB
+		if total <= 0 {
+			total = DiskLimitGB
+		}
+		used := maxFloat(0, node.DiskUsedGB)
+		return maxFloat(0, (total-used)-SSHDiskSafetyBufferGB)
+	}
+	if node.DiskTotalGB <= 0 {
+		return DiskLimitGB
+	}
+	if node.DiskTotalGB > DiskLimitGB {
+		return maxFloat(DiskLimitGB, node.DiskTotalGB-SSHDiskSafetyBufferGB)
+	}
+	return node.DiskTotalGB
+}
+
 // evaluateCandidateForDeploy 在不污染原始参数的前提下，按与原地重配完全一致的顺序执行候选卡评估：
-// 先做 T4 硬件架构兼容性检查与动态量化自动降级试算，再核算动态显存并校验 92% 显存与磁盘安全红线。
+// 先做统一显卡架构兼容性检查，再按目标节点物理显存核算动态显存并校验 92%/90% 显存与统一磁盘安全红线。
 func evaluateCandidateForDeploy(node candidateNode, rec RecipeOut, baseParams map[string]any, forceOverride, replaceExisting bool, explicitRequiredVRAMGB float64) (nodeSelectionPlan, error) {
 	trialParams := cloneParamsMap(baseParams)
-	precisionNote, err := adaptT4Precision(node.GPUType, rec, trialParams, forceOverride)
+	precisionNote, err := adaptGPUArchitecture(node.GPUType, rec, trialParams, forceOverride)
 	if err != nil {
 		return nodeSelectionPlan{}, err
 	}
+	usableVRAM := EffectiveNodeUsableVRAMGB(node.GPUType, node.SourceType, node.VRAMTotalGB)
 	requiredVRAMGB := explicitRequiredVRAMGB
 	if requiredVRAMGB <= 0 || precisionNote != "" {
-		requiredVRAMGB = EstimateDynamicVRAMGB(rec, trialParams)
+		requiredVRAMGB = EstimateDynamicVRAMGBForTarget(rec, trialParams, usableVRAM)
 	}
 	evalNode := node
 	if replaceExisting {
@@ -75,7 +98,7 @@ func evaluateCandidateForDeploy(node candidateNode, rec RecipeOut, baseParams ma
 	}, nil
 }
 
-// selectTargetNode 按「空闲卡绝对优先 → 架构兼容与降级试算 → 扣除已占显存后 92% 显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
+// selectTargetNode 按「空闲卡绝对优先 → 架构兼容 → 扣除已占显存后真机显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
 func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, requiredVRAMGB float64, port int) (candidateNode, error) {
 	plan, err := s.selectTargetNodePlan(ctx, rec, params, requestedNodeID, mode, forceOverride, replaceExisting, requiredVRAMGB, port, nil)
 	if err != nil {
@@ -95,7 +118,7 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 		return nodeSelectionPlan{}, ErrNoAvailableNode
 	}
 
-	// 若用户显式指定节点，直接校验训练占用、架构兼容/降级、显存与磁盘阈值
+	// 若用户显式指定节点，直接校验训练占用、架构兼容、显存与磁盘阈值
 	if requestedNodeID != nil && strings.TrimSpace(*requestedNodeID) != "" {
 		wantID := strings.TrimSpace(*requestedNodeID)
 		for _, n := range nodes {
@@ -125,7 +148,7 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 		return nodeSelectionPlan{}, fmt.Errorf("%w: 指定算力节点 %s 不在线或不属于当前模式", ErrNotFound, wantID)
 	}
 
-	// 自动选卡：先过滤正在训练的卡与架构不兼容卡（如跳过 T4 改选 L4/A100/G4），并对 T4 动态量化先试算降级再检显存
+	// 自动选卡：先过滤正在训练的卡与架构不兼容卡（如跳过 T4/V100 改选 L4/A100/G4），再按显存与磁盘安全校验
 	suitable := make([]nodeSelectionPlan, 0, len(nodes))
 	var firstArchErr error
 	var hasResourceErr bool
@@ -245,39 +268,62 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 }
 
 func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string]any, requiredVRAMGB float64, forceOverride bool) error {
-	if usesQwen4NativeKV(rec, params) {
-		if !strings.EqualFold(memoryProfileRepo(rec, params), runtimes.Qwen4NativeKVModel) || !supportsQwen4NativeKVGPU(node.GPUType) {
-			return fmt.Errorf("%w: NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", ErrBadRequest, runtimes.Qwen4NativeKVModel)
-		}
-	}
-	if isDrama3SM80Only(rec, params) && isBelowSM80GPU(node.GPUType) {
-		return fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为 %s（算力 < 8.0），硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", ErrBadRequest, node.GPUType)
+	// 1. 硬件架构不兼容门禁：严禁任何路径通过 force_override 绕过，确保前后端与远端启动器规则完全一致。
+	if _, err := adaptGPUArchitecture(node.GPUType, rec, params, forceOverride); err != nil {
+		return err
 	}
 	if forceOverride {
 		return nil
 	}
+
+	usableVRAM := EffectiveNodeUsableVRAMGB(node.GPUType, node.SourceType, node.VRAMTotalGB)
 	needVRAM := requiredVRAMGB
 	if needVRAM <= 0 {
-		needVRAM = rec.EstimatedVRAMGB
+		needVRAM = EstimateDynamicVRAMGBForTarget(rec, params, usableVRAM)
 	}
-	safeVRAM := node.VRAMTotalGB * VRAMHardLimitRatio
 	occupied := maxFloat(0, node.OccupiedVRAMGB)
-	availableVRAM := maxFloat(0, safeVRAM-occupied)
-	if needVRAM > availableVRAM {
-		if occupied > 0 {
-			return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 扣除同卡已占显存 %.1f GB 后的剩余安全显存 %.1f GB（总 %.1f GB × 92%%）",
-				ErrVRAMBlocked, needVRAM, node.Name, occupied, availableVRAM, node.VRAMTotalGB)
+	engine := ResolveAdapter(rec).EngineKind()
+
+	// 2. 整卡预留池引擎（vLLM 默认 90% / Drama-3 82%）专属物理池门禁：
+	// 同时核验「单模型不超过有效显存池」与「卡上空余物理显存足够引擎启动分配整池」，杜绝放行即爆显存。
+	if engine == string(catalog.EngineVLLM) {
+		util := resolveVLLMMemUtil(rec, params)
+		poolBudget := usableVRAM * util
+		freePhysical := maxFloat(0, usableVRAM-occupied)
+		if needVRAM > poolBudget {
+			return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 的 vLLM 显存池上限 %.2f GB（真机可用 %.2f GB × %.0f%%）",
+				ErrVRAMBlocked, needVRAM, node.Name, poolBudget, usableVRAM, util*100.0)
 		}
-		return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 安全上限 %.1f GB（总 %.1f GB × 92%%）",
-			ErrVRAMBlocked, needVRAM, node.Name, safeVRAM, node.VRAMTotalGB)
+		if occupied > 0 && freePhysical < poolBudget {
+			return fmt.Errorf("%w: vLLM 引擎启动需独占 %.2f GB 显存池（真机 %.2f GB × %.0f%%），但节点 %s 扣除同卡已占 %.2f GB 后仅剩 %.2f GB（请勾选替换已有部署或调低 gpu_memory_utilization）",
+				ErrVRAMBlocked, poolBudget, usableVRAM, util*100.0, node.Name, occupied, freePhysical)
+		}
+	} else if isDrama3SM80Only(rec, params) {
+		poolBudget := usableVRAM * Drama3PoolFraction
+		safeVRAM := usableVRAM * VRAMHardLimitRatio
+		freePhysical := maxFloat(0, usableVRAM-occupied)
+		if needVRAM > maxFloat(0, safeVRAM-occupied) || (occupied > 0 && freePhysical < poolBudget) {
+			return fmt.Errorf("%w: Fish Audio Drama 3 需预占整卡 82%% 显存池（%.2f GB，总需求 %.2f GB），节点 %s 扣除已占 %.2f GB 后余量不足（真机可用 %.2f GB）",
+				ErrVRAMBlocked, poolBudget, needVRAM, node.Name, occupied, usableVRAM)
+		}
+	} else {
+		safeVRAM := usableVRAM * VRAMHardLimitRatio
+		availableVRAM := maxFloat(0, safeVRAM-occupied)
+		if needVRAM > availableVRAM {
+			if occupied > 0 {
+				return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 扣除同卡已占显存 %.2f GB 后的剩余安全显存 %.2f GB（真机 %.2f GB × 92%%）",
+					ErrVRAMBlocked, needVRAM, node.Name, occupied, availableVRAM, usableVRAM)
+			}
+			return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 安全上限 %.2f GB（真机 %.2f GB × 92%%）",
+				ErrVRAMBlocked, needVRAM, node.Name, safeVRAM, usableVRAM)
+		}
 	}
-	diskCap := node.DiskTotalGB
-	if diskCap <= 0 {
-		diskCap = DiskLimitGB
-	}
+
+	// 3. 云卡与自有主机统一磁盘安全上限校验。
+	diskCap := effectiveNodeDiskLimitGB(node)
 	needDisk := estimateRequiredDiskGB(rec, params)
 	if needDisk > diskCap {
-		return fmt.Errorf("%w: 模型预计磁盘 %.1f GB 超过节点 %s 容量上限 %.1f GB",
+		return fmt.Errorf("%w: 模型预计磁盘 %.1f GB 超过节点 %s 可用磁盘安全上限 %.1f GB",
 			ErrVRAMBlocked, needDisk, node.Name, diskCap)
 	}
 	return nil

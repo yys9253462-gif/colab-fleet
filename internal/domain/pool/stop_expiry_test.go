@@ -8,7 +8,7 @@ import (
 func TestStopNodeSubsecondExpiry(t *testing.T) {
 	e := newPoolTestEnv(t)
 	seedAccountAndColabNode(t, e.store, "a", "n", 10, 60, "2026-12-01T12:00:00Z", "")
-	if _, err := e.store.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES ('expired','a',1,1,'','2026-12-01T12:00:00.5Z')`); err != nil {
+	if _, err := e.store.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES ('expired','a',1,1,'','2026-12-01T12:00:00.5Z',1)`); err != nil {
 		t.Fatal(err)
 	}
 	e.svc.SetNowFunc(func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 800_000_000, time.UTC) })

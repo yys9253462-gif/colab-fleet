@@ -81,9 +81,9 @@ func TestR33CustomArgs(t *testing.T) {
 }
 func TestR33DefaultT4(t *testing.T) {
 	p := map[string]any{}
-	_, err := adaptT4Precision("T4", RecipeOut{DefaultQuant: "fp8", WorkflowJSON: map[string]any{"engine": "vllm", "model_id": "org/demo"}}, p, false)
-	if err != nil || p["quantization"] != "bitsandbytes" {
-		t.Error(p, err)
+	_, err := adaptGPUArchitecture("T4", RecipeOut{DefaultQuant: "fp8", WorkflowJSON: map[string]any{"engine": "vllm", "model_id": "org/demo"}}, p, false)
+	if !errors.Is(err, ErrBadRequest) || p["quantization"] == "bitsandbytes" {
+		t.Error("S68 废弃 bitsandbytes 自动降级后，T4 动态 FP8 必须直接硬件拦截：", p, err)
 	}
 }
 func TestR33ResetAndSelect(t *testing.T) {

@@ -60,6 +60,8 @@ func TestTextGatewayDistinguishesCallerCancellation(t *testing.T) {
 						cancel()
 					case "响应头发出后取消":
 						w.Header().Set("Content-Type", "text/event-stream")
+						// 发出首个有效词元触发网关下发 HTTP 200 响应头，随后保持流打开等待调用方取消。
+						_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"首字\"}}]}\n\n")
 						w.(http.Flusher).Flush()
 					}
 					<-r.Context().Done()

@@ -5,10 +5,13 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { formatNodeLabel } from "@/shared/utils/format";
 import { safeLocal } from "@/shared/utils/safeStorage";
+import { resolveEffectiveNodeVramGb } from "@/shared/utils/gpuTiers";
 import {
   computeRecipeRecommendRank,
   extractRecipeCapabilityBadges,
+  isBelowSM80Gpu,
   isTranscriptionRecipe,
+  isVllmRecipe,
   defaultVramGb,
   emptyCardFit,
   matchesRecipeGpuTier,
@@ -238,8 +241,30 @@ export function useRecipeFilters(
     return map;
   });
 
-  function getVramFit(required: number) {
-    return emptyCardFit(required, currentGuideNode.value?.vram_total_gb ?? 0);
+  function guideArchitectureBlockReason(recipe: RecipeOut, gpuType?: string): string {
+    if (!gpuType || !isBelowSM80Gpu(gpuType)) return "";
+    const sig = `${recipe.id} ${recipe.model_repo || ""} ${recipe.name || ""}`;
+    if (/drama[-_]?3/i.test(sig)) return "需算力 ≥ 8.0 显卡（不兼容）";
+    if (isVllmRecipe(recipe) && /fp8/i.test(`${recipe.default_quant || ""} ${recipe.model_repo || ""}`)) {
+      return "旧架构不支持原生 FP8";
+    }
+    return "";
+  }
+
+  function getVramFit(recipeOrRequired: RecipeOut | number) {
+    const node = currentGuideNode.value;
+    const total = node
+      ? resolveEffectiveNodeVramGb(node.gpu_type, node.source_type, node.vram_total_gb)
+      : 0;
+    const used = node && Number.isFinite(node.vram_used_gb) && node.vram_used_gb > 0.5 ? node.vram_used_gb : 0;
+    if (typeof recipeOrRequired === "number") {
+      return emptyCardFit(recipeOrRequired, total, { usedVramGb: used });
+    }
+    return emptyCardFit(defaultVramGb(recipeOrRequired), total, {
+      isVllm: isVllmRecipe(recipeOrRequired),
+      usedVramGb: used,
+      hardwareBlockReason: guideArchitectureBlockReason(recipeOrRequired, node?.gpu_type)
+    });
   }
 
   // 预构建全量配方检索索引，避免每次按键重复运行 55+ 次能力标签正则
@@ -267,7 +292,7 @@ export function useRecipeFilters(
       list = list.filter((r) => matchesRecipeGpuTier(r, gpuTierFilter.value));
     }
     if (sceneFilter.value === "light16") {
-      list = list.filter((r) => (defaultVramGb(r) || 0) <= 16);
+      list = list.filter((r) => matchesRecipeGpuTier(r, "t4"));
     } else if (sceneFilter.value === "coding") {
       list = list.filter((r) => /(代码|coder|编程|sql)/i.test(searchIndexMap.value.get(r.id) || ""));
     } else if (sceneFilter.value === "thinking") {
@@ -284,7 +309,7 @@ export function useRecipeFilters(
       list = list.filter((r) => !r.builtin);
     }
     if (onlyFitCurrentGpu.value && currentGuideNode.value) {
-      list = list.filter((r) => getVramFit(defaultVramGb(r)).fits);
+      list = list.filter((r) => getVramFit(r).fits);
     }
     if (q) {
       // 允许直接粘贴 Markdown 标题或「发布者/模型名」，同时保留发布者和模型名两项条件。

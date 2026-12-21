@@ -17,7 +17,7 @@ import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, maskAccountAlias, maskEmail, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
+import { formatCu, formatCuRate, formatRunwayHoursText, maskAccountAlias, maskEmail, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { ACCOUNT_RUNWAY_TIERS, GPU_TIER_SPECS, type GpuTierSpec } from "@/shared/utils/gpuTiers";
 import { isAccountCooling } from "../racer/racerAccounts";
 
@@ -123,6 +123,17 @@ function formatAccountLastError(acc: AccountOut): string {
   ]);
 }
 
+const DISABLED_EXPIRY_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
+function hasEligibleExpiringBalance(acc: AccountOut): boolean {
+  return (
+    acc.role !== "storage" &&
+    !DISABLED_EXPIRY_STATUSES.has((acc.status || "").toLowerCase()) &&
+    acc.cu_balance_reported !== false &&
+    Number.isFinite(acc.expiring_soon_cu) &&
+    (acc.expiring_soon_cu || 0) > 0
+  );
+}
+
 const statusCounts = computed(() => {
   const list = props.accounts;
   return {
@@ -130,7 +141,7 @@ const statusCounts = computed(() => {
     active: list.filter((a) => a.status === "active" && !isAccountCooling(a)).length,
     cooldown: list.filter((a) => isAccountCooling(a)).length,
     issue: list.filter(isIssueAccount).length,
-    expiring: list.filter((a) => (a.expiring_soon_cu || 0) > 0).length,
+    expiring: list.filter(hasEligibleExpiringBalance).length,
     unreported: list.filter((a) => a.cu_balance_reported === false).length
   };
 });
@@ -146,7 +157,7 @@ const filteredAccounts = computed(() => {
     if (statusFilter.value === "active" && (acc.status !== "active" || isAccountCooling(acc))) return false;
     if (statusFilter.value === "cooldown" && !isAccountCooling(acc)) return false;
     if (statusFilter.value === "issue" && !isIssueAccount(acc)) return false;
-    if (statusFilter.value === "expiring" && (acc.expiring_soon_cu || 0) <= 0) return false;
+    if (statusFilter.value === "expiring" && !hasEligibleExpiringBalance(acc)) return false;
     if (statusFilter.value === "unreported" && acc.cu_balance_reported !== false) return false;
     if (planFilter.value && !matchesPlanFilter(acc, planFilter.value)) return false;
     if (gpuFilter.value && gpuEligibility(acc, gpuFilter.value) !== "allowed") return false;
@@ -192,8 +203,10 @@ function resolveRunwayTiersForAccount(acc: AccountOut) {
   }
   return baseList.map((spec) => ({
     tier: spec.tier,
+    alias: spec.alias,
     label: spec.shortName,
     rate: spec.cuPerHour,
+    backendHours: lookupEstimatedHoursByGpu(acc, { tier: spec.tier, alias: spec.alias, label: spec.shortName }),
     denied: gpuEligibility(acc, spec.tier) === "denied",
     recommended: Boolean(rec && spec.tier.toLowerCase() === rec.toLowerCase())
   }));
@@ -212,6 +225,8 @@ const cards = computed(() => filteredAccounts.value.map(acc => ({
   plan: accountPlan(acc),
   noEligibleTier: !preferredRaceTier(acc),
   status: accountStatusMeta(acc),
+  eligibleExpiring: hasEligibleExpiringBalance(acc),
+  currentRunwaySummary: formatCurrentRunwaySummary(acc),
   balance: Number.isFinite(acc.cu_balance)
     ? acc.cu_balance.toLocaleString("zh-CN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
     : "--",
@@ -292,16 +307,45 @@ function isZeroCuBlockedAccount(acc: AccountOut): boolean {
   );
 }
 
-function formatRunwayHours(cu: number, rate: number, backendHours?: number): string {
-  if (typeof backendHours === "number" && Number.isFinite(backendHours) && backendHours >= 0) {
-    if (backendHours <= 0) return "0h";
-    if (backendHours >= 100) return `${Math.round(backendHours)}h`;
-    return `${backendHours.toFixed(1)}h`;
+// 兼容后端规范键名（T4-16GB / L4-24GB）与旧简写键名（T4 / L4）；纯存储账号固定返回 0，杜绝同卡分裂。
+function lookupEstimatedHoursByGpu(
+  acc: AccountOut,
+  tier: { tier: string; alias?: string; label: string }
+): number | undefined {
+  if (acc.role === "storage") return 0;
+  const map = acc.estimated_hours_by_gpu;
+  if (!map) return undefined;
+  const candidates = [tier.tier, tier.alias, tier.label].filter((k): k is string => Boolean(k));
+  for (const key of candidates) {
+    const val = map[key];
+    if (typeof val === "number" && Number.isFinite(val)) return val;
   }
-  if (!Number.isFinite(cu) || cu <= 0 || rate <= 0) return "0h";
-  const hours = cu / rate;
-  if (hours >= 100) return `${Math.round(hours)}h`;
-  return `${hours.toFixed(1)}h`;
+  return undefined;
+}
+
+function formatRunwayHours(cu: number, rate: number, backendHours?: number, role?: string): string {
+  if (role === "storage") return "0 小时";
+  if (typeof backendHours === "number" && Number.isFinite(backendHours) && backendHours >= 0) {
+    return formatRunwayHoursText(backendHours, { compact: true });
+  }
+  if (!Number.isFinite(cu) || cu <= 0 || rate <= 0) return "0 小时";
+  return formatRunwayHoursText(cu / rate, { compact: true });
+}
+
+function formatCurrentRunwaySummary(acc: AccountOut): string {
+  if (acc.role === "storage" || acc.cu_balance_reported === false) return "";
+  const rate = acc.burn_rate_per_hour;
+  const runway = acc.current_runway_hours;
+  if (typeof runway === "number" && Number.isFinite(runway) && runway >= 0) {
+    const runwayText = formatRunwayHoursText(runway);
+    return Number.isFinite(rate) && rate > 0
+      ? `实时 ${formatCuRate(rate)} · 预计可用 ${runwayText}`
+      : `当前实时预计可用 ${runwayText}`;
+  }
+  if (acc.active_gpu_count > 0 && Number.isFinite(rate) && rate > 0) {
+    return `实时 ${formatCuRate(rate)}`;
+  }
+  return "";
 }
 </script>
 
@@ -443,7 +487,7 @@ function formatRunwayHours(cu: number, rate: number, backendHours?: number): str
 
       <div v-else class="resource-grid">
         <article
-          v-for="({ acc, cooling, tiers, denied, index, status, authorization, balance, recommended, plan, noEligibleTier }, order) in cards"
+          v-for="({ acc, cooling, tiers, denied, index, status, authorization, balance, recommended, plan, noEligibleTier, eligibleExpiring, currentRunwaySummary }, order) in cards"
           :key="acc.id"
           class="nexus-card-hover account-card"
           :data-planet="index % 6"
@@ -524,21 +568,37 @@ function formatRunwayHours(cu: number, rate: number, backendHours?: number): str
               <div class="balance-track" :title="`余额对比，满格按 ${formatCu(maxBalanceRef, 1)} 计算`" aria-hidden="true">
                 <span :class="balanceBarTone(acc.cu_balance)" :style="{ width: `${balancePercent(acc.cu_balance)}%` }" />
               </div>
+              <div v-if="currentRunwaySummary" class="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 num-tabular">
+                <Clock3 class="size-3 shrink-0" aria-hidden="true" />
+                <span>{{ currentRunwaySummary }}</span>
+              </div>
               <div class="tier-caption">
-                <span><Timer class="size-3.5" />预计可用时长</span>
+                <span><Timer class="size-3.5" />{{ acc.role === "storage" ? "纯存储模式" : "各档参考续航" }}</span>
                 <button
-                  v-if="(acc.expiring_soon_cu || 0) > 0"
-                  type="button" class="expiry" title="点击查看 14 天内临期算力批次明细"
+                  v-if="eligibleExpiring"
+                  type="button" class="expiry" title="点击查看 14 天内已确认到期日的临期算力批次明细"
                   @click="emit('batches', acc)"
                 >
                   <Hourglass class="size-3" />临期 {{ formatCu(acc.expiring_soon_cu, 1) }}
                 </button>
-                <span v-else-if="recommended && acc.cu_balance > 0" class="recommended">
+                <button
+                  v-else-if="acc.has_unconfirmed_expiry && acc.cu_balance > 0"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/20 dark:text-amber-300"
+                  title="含官方自动同步批次，未包含未知到期日风险，可点击前往批次核对或补录到期日"
+                  @click="emit('batches', acc)"
+                >
+                  <Clock3 class="size-3" />到期日待确认
+                </button>
+                <span v-else-if="acc.role !== 'storage' && recommended && acc.cu_balance > 0" class="recommended">
                   <Sparkles class="size-3.5" />推荐 {{ recommended }}
                 </span>
               </div>
+              <div v-if="acc.role === 'storage'" class="account-message">
+                <ShieldCheck /><span>纯存储号仅用于挂载云盘，不参与付费显卡调度与续航折算。</span>
+              </div>
               <div
-                v-if="acc.cu_balance > 0"
+                v-else-if="acc.cu_balance > 0"
                 class="account-tiers"
                 :class="{ 'has-five': tiers.length === 5, 'has-six': tiers.length === 6 }"
                 role="group" aria-label="各显卡档位预计可用时长"
@@ -552,7 +612,7 @@ function formatRunwayHours(cu: number, rate: number, backendHours?: number): str
                 >
                   <span>{{ tier.label }}</span>
                   <span v-if="tier.denied" class="tier-lock"><LockKeyhole class="size-3" aria-hidden="true" />无权限</span>
-                  <strong v-else class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate, acc.estimated_hours_by_gpu?.[tier.tier]) }}</strong>
+                  <strong v-else class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate, tier.backendHours, acc.role) }}</strong>
                   <span v-if="tier.recommended" class="sr-only">推荐档位</span>
                 </button>
               </div>
@@ -581,9 +641,9 @@ function formatRunwayHours(cu: number, rate: number, backendHours?: number): str
                   : acc.active_gpu_count > 0
                     ? '释放已有显卡后可再次抢卡'
                     : canZeroCuT4Account(acc)
-                      ? `使用「${displayAlias(acc.alias)}」直达 0 CU 尝试 T4 专属入口`
+                      ? `使用「${displayAlias(acc.alias)}」直达零计算单元尝试 T4 专属入口`
                       : isZeroCuBlockedAccount(acc)
-                        ? '当前账号余额为 0 CU，暂不满足免费 T4 尝试条件（需原生命令行授权且具备 T4 权限）'
+                        ? '当前账号余额为 0 计算单元，暂不满足免费 T4 尝试条件（需原生命令行授权且具备 T4 权限）'
                         : noEligibleTier
                           ? '当前没有可申请的显卡，请同步账号权限'
                           : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`

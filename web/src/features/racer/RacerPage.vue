@@ -37,10 +37,7 @@ type Account = components["schemas"]["AccountOut"];
 type OverviewOut = components["schemas"]["OverviewOut"];
 type ListPresetsOutputBody = components["schemas"]["ListPresetsOutputBody"];
 type PresetOut = components["schemas"]["PresetOut"];
-type ListTasksOutputBody = components["schemas"]["ListTasksOutputBody"] & {
-  won_count?: number;
-  running_count?: number;
-};
+type ListTasksOutputBody = components["schemas"]["ListTasksOutputBody"];
 type RacerTaskOut = components["schemas"]["RacerTaskOut"];
 type StartRacerRequest = components["schemas"]["StartRacerRequest"];
 type StopRacerResult = components["schemas"]["StopRacerResult"];

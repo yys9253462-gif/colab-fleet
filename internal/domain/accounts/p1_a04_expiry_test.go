@@ -22,8 +22,8 @@ func TestP1A04ExpiredBatchIsNotOfficialUse(t *testing.T) {
 	if _, err := store.SQL.Exec(`UPDATE cu_batches SET granted_cu=70, remaining_cu=70 WHERE account_id=?`, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SQL.Exec(`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-		VALUES ('batch-a04-exp', ?, 30, 30, ?, ?, '即将到期')`, a.ID, formatISOUTC(now.Add(-24*time.Hour)), formatISOUTC(now.Add(10*time.Minute))); err != nil {
+	if _, err := store.SQL.Exec(`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+		VALUES ('batch-a04-exp', ?, 30, 30, ?, ?, '即将到期', 1)`, a.ID, formatISOUTC(now.Add(-24*time.Hour)), formatISOUTC(now.Add(10*time.Minute))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.SyncAccount(ctx, a.ID, "test"); err != nil {

@@ -90,9 +90,10 @@ func TestCL64B0602DeployIntentRecoveryStrictSemantics(t *testing.T) {
 		return "ok", "", 0, nil
 	})
 	baseDep, err := svc.DeployRecipe(ctx, RecipeDeployRequest{
-		RecipeID: "model-deepseek-r1-qwen3-8b",
-		NodeID:   &nodeID,
-		Params:   map[string]any{"port": 8021},
+		RecipeID:        "model-deepseek-r1-qwen3-8b",
+		NodeID:          &nodeID,
+		ReplaceExisting: true,
+		Params:          map[string]any{"port": 8021},
 	}, "https://gw.test", "admin")
 	if err != nil {
 		t.Fatalf("预置旧部署失败：%v", err)
@@ -418,7 +419,7 @@ func TestCL64B0609MinFramesHubTiersAndSSHCoexistCapacity(t *testing.T) {
 	// 2. estimateHubResources 按 paramsB 分档估算社区图像/视频资源。
 	vImgBig, _, gImgBig := estimateHubResources("image", "org/img-30b", 30, "bf16", false)
 	vImgSmall, _, gImgSmall := estimateHubResources("image", "org/img-3b", 3, "fp16", false)
-	if vImgBig <= vImgSmall || gImgBig != "A100-40GB" || gImgSmall != "T4" {
+	if vImgBig <= vImgSmall || gImgBig != "A100-40GB" || gImgSmall != "T4-16GB" {
 		t.Fatalf("社区图像分档异常：big=(%.1f,%s) small=(%.1f,%s)", vImgBig, gImgBig, vImgSmall, gImgSmall)
 	}
 	vVidBig, _, gVidBig := estimateHubResources("video", "org/vid-30b", 30, "bf16", false)

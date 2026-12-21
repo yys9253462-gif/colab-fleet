@@ -27,8 +27,8 @@ func TestR7DeductAccountCUBatchesZerosExpiredResidueWithoutFallingBackToDirectDe
 		t.Fatalf("插入测试账号 1 失败：%v", err)
 	}
 	_, err = env.store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-		VALUES ('b-r7-exp-only', 'acc-r7-exp-only', 50.0, 50.0, ?, ?, '已过期未归零残批')
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+		VALUES ('b-r7-exp-only', 'acc-r7-exp-only', 50.0, 50.0, ?, ?, '已过期未归零残批', 1)
 	`, nowISO, pastExp)
 	if err != nil {
 		t.Fatalf("插入过期残批失败：%v", err)
@@ -59,9 +59,9 @@ func TestR7DeductAccountCUBatchesZerosExpiredResidueWithoutFallingBackToDirectDe
 		VALUES ('acc-r7-mixed', '混合批号', 'mixed@example.invalid', 'pro', 'compute', 'active', 70.0, 70.0, ?, ?)
 	`, nowISO, nowISO)
 	_, _ = env.store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-			('b-r7-m-exp', 'acc-r7-mixed', 50.0, 50.0, ?, ?, '空格过期批'),
-			('b-r7-m-act', 'acc-r7-mixed', 20.0, 20.0, ?, ?, '空格有效批')
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+			('b-r7-m-exp', 'acc-r7-mixed', 50.0, 50.0, ?, ?, '空格过期批', 1),
+			('b-r7-m-act', 'acc-r7-mixed', 20.0, 20.0, ?, ?, '空格有效批', 1)
 	`, nowISO, pastSpaceExp, nowISO, futureSpaceExp)
 
 	tx2, _ := env.store.SQL.BeginTx(ctx, nil)

@@ -247,6 +247,39 @@ const hostAccountMissing = computed(() =>
 const hostStoppedAccountMissing = computed(() =>
   Boolean(props.hostNode && hostVerifiedStopped.value && (props.hostNode.account_missing || (!props.hostNode.account_alias && !props.accountPoints)))
 );
+function parseHostTimestampUtc(raw?: string | null): number | null {
+  const s = (raw || "").trim();
+  if (!s) return null;
+  const normalized = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)
+    ? s.replace(" ", "T") + "Z"
+    : s;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+const balanceRunsOutBeforeExpiry = computed(() => {
+  const node = props.hostNode;
+  const hours = props.accountPoints?.runwayHours;
+  if (!node || node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return false;
+  if (node.zero_cu_t4 === true || (node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || "").trim()))) return false;
+  if (hours == null || !Number.isFinite(hours) || hours < 0) return false;
+  const nowMs = props.accountNowMs;
+  const recorded = parseHostTimestampUtc(node.created_at);
+  const official = parseHostTimestampUtc(node.runtime_started_at);
+  const estimated = parseHostTimestampUtc(node.runtime_estimated_at);
+  const tolerance = 60_000;
+  let startMs: number | null = null;
+  if (official !== null && official <= nowMs + tolerance && (recorded === null || official <= recorded + tolerance)) {
+    startMs = official;
+  } else if (recorded !== null && (node.id.startsWith("node-race-") || node.id.startsWith("node-adopt-"))) {
+    startMs = recorded;
+  } else if (estimated !== null && estimated > 0 && estimated <= nowMs + tolerance && (recorded === null || estimated <= recorded + tolerance)) {
+    startMs = estimated;
+  }
+  if (startMs === null) return false;
+  const expiresAt = startMs + 24 * 3_600_000;
+  return expiresAt > nowMs && hours * 3_600_000 < expiresAt - nowMs;
+});
 
 const showKeepAliveBar = computed(
   () =>
@@ -564,6 +597,14 @@ onBeforeUnmount(() => {
       <div v-if="hostNode?.source_type === 'colab' && (hostNode.status === 'running' || hostNode.status === 'warm')" class="host-expiry">
         <Hourglass class="size-3.5" aria-hidden="true" />
         <NodeExpiryCountdown :node="hostNode" :now-ms="accountNowMs" show-host-start />
+        <span
+          v-if="balanceRunsOutBeforeExpiry"
+          role="status"
+          class="ml-auto inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/12 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300"
+        >
+          <AlertTriangle class="size-3 shrink-0" aria-hidden="true" />
+          账号余额预计先于本卡自动销卡耗尽
+        </span>
       </div>
       <p v-else-if="!hostNode" class="text-xs text-nexus-muted">暂无承载显卡信息</p>
       <ModelSpeedReadout

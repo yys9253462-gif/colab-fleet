@@ -76,9 +76,11 @@ function execSfcSetup(rel, exportNames, imports = {}, globals = {}) {
 test("S65 P1-112：gpuTiers 费率与后端实扣严格对齐且账号卡片优先采用后端估算续航", () => {
   const { GPU_TIER_SPECS } = loadTsModule("shared/utils/gpuTiers.ts");
   const byTier = new Map(GPU_TIER_SPECS.map((s) => [s.tier, s.cuPerHour]));
-  assert.equal(byTier.get("A100-40GB"), 13.08);
-  assert.equal(byTier.get("A100-80GB"), 13.08);
-  assert.equal(byTier.get("H100-80GB"), 22.0);
+  assert.equal(byTier.get("T4-16GB"), 1.32);
+  assert.equal(byTier.get("L4-24GB"), 2.73);
+  assert.equal(byTier.get("A100-40GB"), 11.77);
+  assert.equal(byTier.get("A100-80GB"), 14.5);
+  assert.equal(byTier.get("H100-80GB"), 19.6);
   assert.equal(byTier.get("G4-Blackwell-96GB"), 12.35);
   const cards = readSrc("features/accounts/AccountCardsSection.vue");
   assert.match(cards, /estimated_hours_by_gpu/);

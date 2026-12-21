@@ -5,9 +5,10 @@ import (
 	"testing"
 )
 
-// TestS54P246AdaptT4ForceOverrideDoesNotDowngradeNativeFP8Repo 验证在 T4 显卡上强制部署/重配
-// 原生 FP8 或 NVFP4 预量化仓库时（force=true），不得穿透进入动态降级分支将 quantization 改写为 bitsandbytes；
-// 未强制覆写时（force=false）仍返回 ErrBadRequest 拦截；非原生预量化仓库动态 fp8 仍正常降级为 bitsandbytes。
+// TestS54P246AdaptT4ForceOverrideDoesNotDowngradeNativeFP8Repo 已随 S68 架构门禁升级同步更新：
+// 1）T4/V100 等算力 < sm_80 显卡部署原生 FP8 或动态 FP8 均触发硬件架构硬拦截（ErrBadRequest），且绝不允许 force=true 绕过；
+// 2）彻底删除已废弃的 bitsandbytes 自动降级分支，严禁把 quantization 改写为 bitsandbytes；
+// 3）对照：L4-24GB（sm_89）对原生 FP8 与动态 FP8 正常放行。
 func TestS54P246AdaptT4ForceOverrideDoesNotDowngradeNativeFP8Repo(t *testing.T) {
 	recFP8 := RecipeOut{
 		ID:           "rec-native-fp8",
@@ -22,26 +23,19 @@ func TestS54P246AdaptT4ForceOverrideDoesNotDowngradeNativeFP8Repo(t *testing.T) 
 		},
 	}
 
-	// 1. force=false 时应返回 ErrBadRequest 拦截
-	paramsBlock := map[string]any{"quantization": "fp8"}
-	if _, err := adaptT4Precision("T4", recFP8, paramsBlock, false); !errors.Is(err, ErrBadRequest) {
-		t.Fatalf("未强制覆写时原生 FP8 上 T4 应返回 ErrBadRequest，实际 %v", err)
+	// 1. 原生 FP8 在 T4 上无论是否强制覆写均硬拦截且不篡改参数
+	for _, force := range []bool{false, true} {
+		params := map[string]any{"quantization": "fp8"}
+		note, err := adaptGPUArchitecture("T4-16GB", recFP8, params, force)
+		if !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("原生 FP8 上 T4 (force=%v) 应返回 ErrBadRequest，实际 %v", force, err)
+		}
+		if got := toString(params["quantization"]); got != "fp8" || note != "" {
+			t.Errorf("原生 FP8 拦截不得改写 quantization 或输出降级日志：quant=%q note=%q", got, note)
+		}
 	}
 
-	// 2. force=true 时放行且严禁把 quantization 改写成 bitsandbytes，也不得产生降级日志
-	paramsForce := map[string]any{"quantization": "fp8"}
-	note, err := adaptT4Precision("T4", recFP8, paramsForce, true)
-	if err != nil {
-		t.Fatalf("强制覆写原生 FP8 上 T4 不应报错，实际 %v", err)
-	}
-	if got := toString(paramsForce["quantization"]); got != "fp8" {
-		t.Errorf("强制覆写原生 FP8 时 quantization 应保持 fp8，实际被改写为 %q (note=%q)", got, note)
-	}
-	if note != "" {
-		t.Errorf("强制覆写原生 FP8 不应输出动态降级日志，实际 %q", note)
-	}
-
-	// 3. 对照：普通非原生预量化仓在 T4 上选动态 fp8 仍应自动降级为 bitsandbytes
+	// 2. 动态 FP8 在 T4 上不再降级 bitsandbytes，同样硬拦截
 	recPlain := RecipeOut{
 		ID:           "rec-plain",
 		Name:         "普通模型",
@@ -55,11 +49,15 @@ func TestS54P246AdaptT4ForceOverrideDoesNotDowngradeNativeFP8Repo(t *testing.T) 
 		},
 	}
 	paramsDyn := map[string]any{"quantization": "fp8"}
-	dynNote, err := adaptT4Precision("T4", recPlain, paramsDyn, false)
-	if err != nil {
-		t.Fatalf("普通模型动态 fp8 上 T4 自动降级不应报错: %v", err)
+	if _, err := adaptGPUArchitecture("T4-16GB", recPlain, paramsDyn, false); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("普通模型动态 fp8 上 T4 应硬拦截 ErrBadRequest，实际 %v", err)
 	}
-	if got := toString(paramsDyn["quantization"]); got != "bitsandbytes" || dynNote == "" {
-		t.Errorf("普通模型动态 fp8 上 T4 应自动降级为 bitsandbytes 并记录提示，实际 quant=%q note=%q", got, dynNote)
+	if got := toString(paramsDyn["quantization"]); got == "bitsandbytes" {
+		t.Errorf("已删除废弃 bitsandbytes 降级分支，不得改写为 bitsandbytes")
+	}
+
+	// 3. 对照：L4-24GB (sm_89) 正常放行
+	if _, err := adaptGPUArchitecture("L4-24GB", recFP8, map[string]any{"quantization": "fp8"}, false); err != nil {
+		t.Fatalf("L4-24GB 应放行原生 FP8，实际 %v", err)
 	}
 }

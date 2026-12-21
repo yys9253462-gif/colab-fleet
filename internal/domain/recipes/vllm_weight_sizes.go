@@ -1,0 +1,135 @@
+package recipes
+
+import (
+	"math"
+	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
+)
+
+// vllmWeightProfile 描述单款内置 vLLM 模型经实测或仓库权重统计校准的显存静态分量：
+// 将文本主干、多模态编码器与已卸载至主机内存的词表权重解耦，消除基于 YAML 基线反推导致的权重倒挂与切量化剧烈偏差。
+type vllmWeightProfile struct {
+	DefaultQuant    string  // 仓库原生权重精度（bf16 或 fp8）
+	TextWeightsGiB  float64 // 文本主干常驻 GPU 权重（GiB，不含已卸载 CPU 的大词表）
+	VisionAudioGiB  float64 // 视觉/音频多模态编码器常驻 GPU 权重（GiB，不随文本在线量化缩放）
+	CPUOffloadedGiB float64 // 已由引擎卸载至系统内存的权重（GiB，如 Qwen4 20B n-gram 词表）
+	BaseOverheadGiB float64 // CUDA 上下文 + CUDA Graph + Logits + VLM 预检基础运行开销（GiB）
+	IsVLM           bool    // 是否包含视觉或全模态编码器
+}
+
+// vllmWeightProfiles 登记全部 10 款内置 vLLM 文本/多模态模型的精确权重与开销画像（键为小写仓库标识）。
+var vllmWeightProfiles = map[string]vllmWeightProfile{
+	"qwen/qwen4-35b-a3b-fp8": {
+		// 瑞典工作台实测：全仓 56.07 GiB，其中 ~24.27 GiB 为卸载至主机内存的 20B n-gram 词表，常驻 GPU 约 31.80 GiB。
+		DefaultQuant:    "fp8",
+		TextWeightsGiB:  31.80,
+		VisionAudioGiB:  0,
+		CPUOffloadedGiB: 24.27,
+		BaseOverheadGiB: 3.00,
+		IsVLM:           false,
+	},
+	"openuncensored/qwen4-35b-a3b-uncensored": {
+		// 瑞典 A6 实测非 KV 显存 65.12 GiB（含卸载 20B n-gram 词表后常驻 GPU 文本主干 ~65.00 GiB）。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  65.00,
+		VisionAudioGiB:  0,
+		CPUOffloadedGiB: 40.87,
+		BaseOverheadGiB: 3.20,
+		IsVLM:           false,
+	},
+	"meta-models/muse-glimmer-1.5-30b": {
+		// 瑞典 B2 G4 实测全仓 51.68 GiB（55.49 GB），拆分文本主干 50.18 GiB + 视觉编码器 1.50 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  50.18,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.80,
+		IsVLM:           true,
+	},
+	"qwen/qwen3.8-27b-fp8": {
+		// 全仓实测 28.77 GiB，拆分文本主干 27.27 GiB + 视觉编码器 1.50 GiB。
+		DefaultQuant:    "fp8",
+		TextWeightsGiB:  27.27,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
+	"qwen/qwen3.6-27b": {
+		// 全仓实测 51.77 GiB（BF16 原仓），拆分文本主干 50.27 GiB + 视觉编码器 1.50 GiB；默认在线 fp8 仅缩放文本主干。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  50.27,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
+	"google/gemma-4-31b-it": {
+		// 全仓实测 58.28 GiB，拆分文本主干 56.78 GiB + 视觉编码器 1.50 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  56.78,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.60,
+		IsVLM:           true,
+	},
+	"google/gemma-4-e4b-it": {
+		// 全模态（图文音）全仓实测 14.92 GiB，拆分文本主干 12.72 GiB + 视觉/音频编码器 2.20 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  12.72,
+		VisionAudioGiB:  2.20,
+		BaseOverheadGiB: 3.40,
+		IsVLM:           true,
+	},
+	"deepseek-ai/deepseek-r1-0528-qwen3-8b": {
+		// 纯文本稠密 8.2B，BF16 全仓实测 15.26 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  15.26,
+		VisionAudioGiB:  0,
+		BaseOverheadGiB: 3.20,
+		IsVLM:           false,
+	},
+	"nvidia/nvidia-nemotron-3-nano-30b-a3b-bf16": {
+		// 混合 Mamba2 + MoE 31.6B，BF16 全仓实测 58.84 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  58.84,
+		VisionAudioGiB:  0,
+		BaseOverheadGiB: 3.20,
+		IsVLM:           false,
+	},
+	"dphn/dolphin-mistral-24b-venice-edition": {
+		// 24B 稠密纯文本，BF16 全仓实测 44.76 GiB；默认在线 fp8 缩放至约 23.07 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  44.76,
+		VisionAudioGiB:  0,
+		BaseOverheadGiB: 3.20,
+		IsVLM:           false,
+	},
+}
+
+// modelVLLMWeightAndOverhead 查询内置 vLLM 模型在指定量化档位下的常驻 GPU 权重与引擎基础开销（GiB）。
+// 在线切换量化档位时仅按二进制字节比缩放文本主干，保持多模态视觉/音频编码器权重独立不被误缩放。
+func modelVLLMWeightAndOverhead(rec RecipeOut, params map[string]any, quant string) (weightGiB, overheadGiB float64, ok bool) {
+	prof, found := vllmWeightProfiles[memoryProfileRepo(rec, params)]
+	if !found {
+		return 0, 0, false
+	}
+	targetQuant := strings.ToLower(strings.TrimSpace(quant))
+	if targetQuant == "" {
+		targetQuant = prof.DefaultQuant
+	}
+	if strings.EqualFold(targetQuant, runtimes.Qwen4NativeKVProfile) {
+		targetQuant = "bf16"
+	}
+	baseFactor, _ := resolveQuantBytesFactor(prof.DefaultQuant)
+	reqFactor, normalized := resolveQuantBytesFactor(targetQuant)
+	textW := prof.TextWeightsGiB
+	switch {
+	case strings.EqualFold(normalized, prof.DefaultQuant):
+		// 与原仓权重精度一致时直接采用实测值，零浮点缩放误差。
+	case !isRecognizedQuantValue(normalized):
+		// 未识别的自定义量化标签保守取不低于原精度与 BF16 的较大值。
+		bf16Factor, _ := resolveQuantBytesFactor("bf16")
+		textW = prof.TextWeightsGiB * math.Max(1.0, bf16Factor/baseFactor)
+	default:
+		textW = prof.TextWeightsGiB * (reqFactor / baseFactor)
+	}
+	return textW + prof.VisionAudioGiB, prof.BaseOverheadGiB, true
+}

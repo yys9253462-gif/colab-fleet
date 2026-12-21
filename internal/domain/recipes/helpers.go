@@ -59,6 +59,8 @@ var nonFormWorkflowKeys = map[string]bool{
 var paramLabelMap = map[string]string{
 	"model_id": "开源模型仓库标识", "quantization": "动态量化方式", "quant_tag": "GGUF 量化档位",
 	"max_model_len": "最大上下文长度", "ctx_size": "上下文窗口大小", "ngl": "显卡卸载层数",
+	"parallel_slots": "并发推理槽位", "flash_attn": "闪存注意力开关",
+	"reasoning_format": "思考解析格式", "reasoning_effort": "默认思考强度", "reasoning_budget": "思考词元预算",
 	"port": "服务监听端口", "steps": "推理步数", "frames": "生成帧数", "fps": "视频帧率",
 	"resolution": "输出分辨率", "voice": "默认音色或曲风",
 }
@@ -195,12 +197,39 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 		if cfg.ThinkingMode != "auto" && cfg.ThinkingMode != "on" && cfg.ThinkingMode != "off" {
 			return fmt.Errorf("%w: thinking_mode 仅支持 auto/on/off", ErrBadRequest)
 		}
+		if cfg.ReasoningEffort != nil {
+			eff := strings.ToLower(strings.TrimSpace(*cfg.ReasoningEffort))
+			switch eff {
+			case "", "none", "minimal", "low", "medium", "high", "xhigh":
+				cfg.ReasoningEffort = &eff
+			default:
+				return fmt.Errorf("%w: reasoning_effort 仅支持 none/minimal/low/medium/high/xhigh", ErrBadRequest)
+			}
+		}
+		if cfg.ReasoningBudget != nil && (*cfg.ReasoningBudget < -1 || *cfg.ReasoningBudget > 131072) {
+			return fmt.Errorf("%w: reasoning_budget 必须在 -1~131072 之间", ErrBadRequest)
+		}
 	} else {
-		// 非对话模态（图像/视频/音频）不携带思考开关字段，避免保存时污染配置
+		// 非对话模态（图像/视频/音频）不携带思考开关及思考扩展字段，避免保存时污染配置
 		if cfg.ThinkingMode != "" && cfg.ThinkingMode != "auto" && cfg.ThinkingMode != "on" && cfg.ThinkingMode != "off" {
 			return fmt.Errorf("%w: thinking_mode 仅支持 auto/on/off", ErrBadRequest)
 		}
 		cfg.ThinkingMode = ""
+		if cfg.ReasoningEffort != nil {
+			eff := strings.ToLower(strings.TrimSpace(*cfg.ReasoningEffort))
+			switch eff {
+			case "", "none", "minimal", "low", "medium", "high", "xhigh":
+				cfg.ReasoningEffort = nil
+			default:
+				return fmt.Errorf("%w: reasoning_effort 仅支持 none/minimal/low/medium/high/xhigh", ErrBadRequest)
+			}
+		}
+		if cfg.ReasoningBudget != nil {
+			if *cfg.ReasoningBudget < -1 || *cfg.ReasoningBudget > 131072 {
+				return fmt.Errorf("%w: reasoning_budget 必须在 -1~131072 之间", ErrBadRequest)
+			}
+			cfg.ReasoningBudget = nil
+		}
 	}
 	if cfg.Preset != nil {
 		preset := strings.ToLower(strings.TrimSpace(*cfg.Preset))
@@ -325,5 +354,103 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := checkIntRange("fps", 4, 60); err != nil {
 		return err
 	}
+	if _, err := parseLlamaParallelSlots(params, nil); err != nil {
+		return err
+	}
+	if _, err := parseLlamaReasoningBudget(params, nil); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "flash_attn", []string{"on", "off", "auto"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "reasoning_format", []string{"auto", "deepseek", "deepseek-legacy", "none"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "reasoning_effort", []string{"low", "medium", "high", "xhigh", "minimal", "none"}); err != nil {
+		return err
+	}
 	return nil
+}
+
+// parseLlamaParallelSlots 解析 llama-server 并发槽位数（支持缺省/auto/0 表示自动，或 1..16 正整数）。
+func parseLlamaParallelSlots(params, wf map[string]any) (int, error) {
+	var raw any
+	var exists bool
+	if params != nil {
+		raw, exists = params["parallel_slots"]
+	}
+	if (!exists || raw == nil) && wf != nil {
+		raw, exists = wf["parallel_slots"]
+	}
+	if !exists || raw == nil {
+		return 0, nil
+	}
+	if s, ok := raw.(string); ok {
+		clean := strings.ToLower(strings.TrimSpace(s))
+		if clean == "" || clean == "auto" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(clean)
+		if err != nil || n < 0 || n > 16 {
+			return 0, fmt.Errorf("%w: parallel_slots 必须为 auto 或 0~16 之间的整数", ErrBadRequest)
+		}
+		return n, nil
+	}
+	f, ok := toFloat(raw)
+	if !ok || f != float64(int(f)) || int(f) < 0 || int(f) > 16 {
+		return 0, fmt.Errorf("%w: parallel_slots 必须为 auto 或 0~16 之间的整数", ErrBadRequest)
+	}
+	return int(f), nil
+}
+
+// parseLlamaReasoningBudget 解析 llama-server 思考词元预算（缺省返回 nil，支持 -1..131072 整数，含 0 关闭）。
+func parseLlamaReasoningBudget(params, wf map[string]any) (*int, error) {
+	var raw any
+	var exists bool
+	if params != nil {
+		raw, exists = params["reasoning_budget"]
+	}
+	if (!exists || raw == nil) && wf != nil {
+		raw, exists = wf["reasoning_budget"]
+	}
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	if s, ok := raw.(string); ok {
+		clean := strings.TrimSpace(s)
+		if clean == "" {
+			return nil, nil
+		}
+		n, err := strconv.Atoi(clean)
+		if err != nil || n < -1 || n > 131072 {
+			return nil, fmt.Errorf("%w: reasoning_budget 必须是 -1~131072 之间的整数", ErrBadRequest)
+		}
+		return &n, nil
+	}
+	f, ok := toFloat(raw)
+	if !ok || f != float64(int(f)) || int(f) < -1 || int(f) > 131072 {
+		return nil, fmt.Errorf("%w: reasoning_budget 必须是 -1~131072 之间的整数", ErrBadRequest)
+	}
+	n := int(f)
+	return &n, nil
+}
+
+func validateLlamaEnumParam(params map[string]any, key string, allowed []string) error {
+	if params == nil {
+		return nil
+	}
+	raw, exists := params[key]
+	if !exists || raw == nil {
+		return nil
+	}
+	val := strings.ToLower(strings.TrimSpace(toString(raw)))
+	if val == "" {
+		return nil
+	}
+	for _, a := range allowed {
+		if val == a {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s 仅支持 %s", ErrBadRequest, key, strings.Join(allowed, "/"))
 }

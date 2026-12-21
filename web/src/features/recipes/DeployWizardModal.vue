@@ -32,10 +32,14 @@ import FixedKeySwitch from "../deployments/FixedKeySwitch.vue";
 import {
   CONTEXT_PRESETS,
   VRAM_SAFE_FRACTION,
+  calcMinVramGbForRacer,
   formatQuantLabel,
-  matchesContextPreset
+  isVllmRecipe,
+  matchesContextPreset,
+  recommendedRacerTiersForVram
 } from "./vramEstimate";
 import {
+  CLOUD_DISK_SAFE_LIMIT_GB,
   evaluateDiskBudget,
   formatSshEndpoint,
   isSshNode,
@@ -50,10 +54,7 @@ import {
 type RecipeOut = components["schemas"]["RecipeOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
-// 跨组契约兼容类型：后端 VRAMNodeCapacity 补充返回实时 lock_holder（契约文件由集成阶段统一生成）
-type VRAMNodeCapacityWithLock = components["schemas"]["VRAMNodeCapacity"] & {
-  lock_holder?: string | null;
-};
+type VRAMNodeCapacity = components["schemas"]["VRAMNodeCapacity"];
 
 interface ExtractedParam {
   key: string;
@@ -167,22 +168,38 @@ const otherParams = computed(() =>
 const estimateRequest = computed(() => {
   const recipe = props.recipe;
   if (!props.open || !recipe || deployResult.value) return null;
+  const gpuLayersRaw = Number(formParams.gpu_layers ?? formParams.n_gpu_layers ?? formParams.ngl);
+  const framesRaw = Number(formParams.frames ?? formParams.num_frames);
+  const memUtilRaw = Number(formParams.gpu_memory_utilization);
+  const resolutionRaw = String(formParams.resolution ?? "").trim();
   return {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
     quantization: quantParam.value ? String(formParams[quantParam.value.key] || "") || undefined : undefined,
     context_length: contextParam.value ? Number(formParams[contextParam.value.key]) || undefined : undefined,
+    ...(Number.isFinite(gpuLayersRaw) && gpuLayersRaw > 0 ? { gpu_layers: Math.round(gpuLayersRaw) } : {}),
+    ...(Number.isFinite(framesRaw) && framesRaw > 0 ? { frames: Math.round(framesRaw) } : {}),
+    ...(Number.isFinite(memUtilRaw) && memUtilRaw > 0.05 && memUtilRaw <= 0.99 ? { gpu_memory_utilization: memUtilRaw } : {}),
+    ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     include_node_capacity: true
   };
 });
 const { result: estimate, updatedAt: estimateUpdatedAt, requestedAt: estimateRequestedAt, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
+const capacityById = computed(
+  () => new Map<string, VRAMNodeCapacity>((estimate.value?.node_capacities ?? []).map(c => [c.node_id, c]))
+);
+const effectiveDiskGb = computed(() => {
+  const dynamicDisk = estimate.value?.estimated_disk_gb;
+  if (typeof dynamicDisk === "number" && Number.isFinite(dynamicDisk) && dynamicDisk > 0) {
+    return Math.round(dynamicDisk * 10) / 10;
+  }
+  return props.recipe?.estimated_disk_gb || 0;
+});
 function budgetFor(node?: PoolNodeOut | null) {
-  return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization);
+  const cap = node ? capacityById.value.get(node.id) : undefined;
+  return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization, cap);
 }
 const dynamicVramGb = computed(() => budgetFor(chosenNode.value).required);
-const capacityById = computed(
-  () => new Map(((estimate.value?.node_capacities ?? []) as VRAMNodeCapacityWithLock[]).map(c => [c.node_id, c]))
-);
 
 // 比较节点列表与显存矩阵快照的新旧：仅当矩阵响应不早于节点列表时才用其独占持有人覆盖，避免旧矩阵盖掉较新解锁或加锁
 let snapshotClock = 0;
@@ -254,8 +271,10 @@ function mergeCapacityLock(node: PoolNodeOut): PoolNodeOut {
 
 function fitsWithExisting(nodeId: string): boolean {
   const cap = capacityById.value.get(nodeId);
-  const budget = budgetFor(props.nodes.find(n => n.id === nodeId));
-  return Boolean(!budget.block && cap && cap.total_vram_gb > 0 &&
+  const node = props.nodes.find(n => n.id === nodeId);
+  const budget = budgetFor(node);
+  const diskEval = evaluateDiskBudget(effectiveDiskGb.value, node, CLOUD_DISK_SAFE_LIMIT_GB, cap?.disk_limit_gb);
+  return Boolean(!budget.block && !diskEval.exceeds && cap && cap.total_vram_gb > 0 &&
     cap.occupied_vram_gb + budget.required <= cap.total_vram_gb * VRAM_SAFE_FRACTION);
 }
 
@@ -301,7 +320,8 @@ const vramSegments = computed(() => {
   return { total, existingPct, newPct, totalPct: Math.min(100, existingPct + newPct) };
 });
 
-const hardwareBlocked = computed(() => chosenNode.value && budgetFor(chosenNode.value).block);
+const chosenBudget = computed(() => budgetFor(chosenNode.value));
+const hardwareBlocked = computed(() => chosenNode.value && chosenBudget.value.block);
 const vramStatus = computed(() => {
   if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
   if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
@@ -335,7 +355,14 @@ const vramStatus = computed(() => {
   };
 });
 
-const blockedByVram = computed(() => Boolean(hardwareBlocked.value) || vramStatus.value?.level === "blocked" && !forceOverride.value);
+const blockedByVram = computed(() =>
+  Boolean(hardwareBlocked.value) ||
+  (vramStatus.value?.level === "blocked" && !forceOverride.value) ||
+  (Boolean(chosenNodeDiskBudget.value?.exceeds) && !forceOverride.value)
+);
+const vramOnlyBlocked = computed(() => !hardwareBlocked.value && vramStatus.value?.level === "blocked");
+const diskBlocked = computed(() => !hardwareBlocked.value && Boolean(chosenNodeDiskBudget.value?.exceeds));
+const allowForceOverrideForChosen = computed(() => !hardwareBlocked.value && chosenBudget.value.allowForceOverride);
 // 手动选择被独占认领的显卡时，后端按显式指定复核，需管理员确认会与独占作业争抢显存。
 const chosenNodeLockHolder = computed(() => chosenNode.value?.lock_holder?.trim() || "");
 const chosenNodeLocked = computed(() => isExclusivelyLocked(chosenNode.value));
@@ -518,15 +545,8 @@ watch([fixedModelName, fixedMode, fixedRetry], ([model, mode], previous, onClean
 
 const chosenNodeIsSsh = computed(() => isSshNode(chosenNode.value));
 const chosenNodeEndpoint = computed(() => formatSshEndpoint(chosenNode.value, ui.privacyMask));
-const effectiveDiskGb = computed(() => {
-  const dynamicDisk = estimate.value?.estimated_disk_gb;
-  if (typeof dynamicDisk === "number" && Number.isFinite(dynamicDisk) && dynamicDisk > 0) {
-    return Math.round(dynamicDisk * 10) / 10;
-  }
-  return props.recipe?.estimated_disk_gb || 0;
-});
 const chosenNodeDiskBudget = computed(() =>
-  evaluateDiskBudget(effectiveDiskGb.value, chosenNode.value)
+  evaluateDiskBudget(effectiveDiskGb.value, chosenNode.value, CLOUD_DISK_SAFE_LIMIT_GB, capacity.value?.disk_limit_gb)
 );
 
 function formatNodeOption(n: PoolNodeOut): string {
@@ -634,15 +654,11 @@ function goPlayground(): void {
 
 function goRacer(): void {
   if (props.recipe && estimate.value) {
-    // 优先采用未受 T4 四比特降级影响的顶层显存需求 estimate.required_vram_gb，补齐 >24G 档位并按 128 GB 上限封顶
-    const rawTargetVram = Math.ceil(estimate.value.required_vram_gb || dynamicVramGb.value);
-    const targetVram = Math.max(0, Math.min(128, rawTargetVram));
-    const gpuTiers =
-      rawTargetVram > 40
-        ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
-        : rawTargetVram > 24
-        ? ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
-        : [props.recipe.default_gpu || "L4-24GB", "A100-40GB"];
+    // 优先采用顶层显存需求并按安全系数（常规 0.92 / vLLM 0.90）折算最低物理显存，终结 23 GB 仍推荐 L4 的死循环
+    const required = estimate.value.required_vram_gb || dynamicVramGb.value;
+    const vllm = isVllmRecipe(props.recipe);
+    const targetVram = calcMinVramGbForRacer(required, vllm);
+    const gpuTiers = recommendedRacerTiersForVram(required, props.recipe.default_gpu, vllm);
     draftStore.setRacerDraft({
       gpuTiers,
       minVramGb: targetVram,
@@ -844,9 +860,9 @@ function goRacer(): void {
           </div>
 
           <p v-if="hardwareBlocked" role="alert">请切换模型、精度或显卡。</p>
-          <label v-else-if="vramStatus.level === 'blocked'" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
+          <label v-else-if="vramOnlyBlocked && allowForceOverrideForChosen" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
-            <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续部署</span>
+            <span>{{ diskBlocked ? "我已知晓可能触发显存溢出或磁盘空间不足，强制覆盖安全上限继续部署" : "我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续部署" }}</span>
           </label>
         </div>
 
@@ -893,6 +909,13 @@ function goRacer(): void {
             <HardDrive class="mt-0.5 h-3.5 w-3.5 shrink-0" :class="chosenNodeDiskBudget.exceeds ? 'text-rose-500' : 'text-emerald-500'" />
             <span>{{ chosenNodeDiskBudget.message }}</span>
           </div>
+          <label
+            v-if="diskBlocked && !vramOnlyBlocked && allowForceOverrideForChosen"
+            class="flex cursor-pointer items-center gap-2 pt-0.5 font-medium text-rose-800 dark:text-rose-200"
+          >
+            <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
+            <span>我已知晓磁盘空间可能不足，强制覆盖磁盘安全上限继续部署</span>
+          </label>
         </div>
 
         <div class="space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2">
@@ -1103,6 +1126,10 @@ function goRacer(): void {
             ? (loading ? "正在核算显存…" : "等待显存估算")
             : hardwareBlocked
             ? "所选显卡与当前精度不兼容"
+            : blockedByVram && vramOnlyBlocked && diskBlocked
+            ? "显存与磁盘均超上限（请换卡或勾选覆盖）"
+            : blockedByVram && diskBlocked && !vramOnlyBlocked
+            ? "磁盘超上限（请降档、清盘或勾选覆盖）"
             : blockedByVram
             ? "显存超红线（请换卡或勾选覆盖）"
             : chosenNodeBusyModel && busyStrategy === "replace"

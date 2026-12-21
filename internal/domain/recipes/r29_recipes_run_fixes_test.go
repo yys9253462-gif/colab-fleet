@@ -204,14 +204,14 @@ func TestR29VRAMMatrixT4NativeFP8BlockAndDynamicFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mNative.Tiers[0].GPUType != "T4" || mNative.Tiers[0].Status != "blocked" || !strings.Contains(mNative.Tiers[0].Reason, "原生 FP8") {
-		t.Fatalf("原生 FP8 模型在预检矩阵中 T4 档必须 blocked，实际 %+v", mNative.Tiers[0])
+	if mNative.Tiers[0].GPUType != "T4-16GB" || mNative.Tiers[0].Status != "blocked" || !strings.Contains(mNative.Tiers[0].Reason, "原生 FP8") {
+		t.Fatalf("原生 FP8 模型在预检矩阵中 T4-16GB 档必须 blocked，实际 %+v", mNative.Tiers[0])
 	}
-	if mNative.RecommendedGPU == nil || *mNative.RecommendedGPU != "L4" {
-		t.Fatalf("原生 FP8 模型预检矩阵应推荐 L4 而非 T4，实际 %v", mNative.RecommendedGPU)
+	if mNative.RecommendedGPU == nil || *mNative.RecommendedGPU != "L4-24GB" {
+		t.Fatalf("原生 FP8 模型预检矩阵应推荐 L4-24GB 而非 T4-16GB，实际 %v", mNative.RecommendedGPU)
 	}
 
-	// 2. 12B 动态 FP8 模型：按 fp8 超 14.72 GB，但 T4 降级 bitsandbytes 后约 11.9 GB，矩阵 T4 档应评估为 safe/tight 并说明降级
+	// 2. 12B 动态 FP8 模型：S68 废弃 bitsandbytes 降级后，T4-16GB 档位必须硬件硬拦截并推荐 L4-24GB
 	recDyn12B, err := svc.ImportCustomRecipe(ctx, RecipeImportRequest{
 		Name: "12B 动态 FP8", Category: "llm", ParamsB: 12, DefaultQuant: "fp8",
 		EstimatedVRAMGB: 17.5, EstimatedDiskGB: 24, ModelRepo: "org/Border-12B",
@@ -224,11 +224,11 @@ func TestR29VRAMMatrixT4NativeFP8BlockAndDynamicFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mDyn.Tiers[0].Status == "blocked" || !strings.Contains(mDyn.Tiers[0].Reason, "bitsandbytes") {
-		t.Fatalf("12B 动态 FP8 在 T4 档位应自动降级 bitsandbytes 试算并放行，实际 %+v", mDyn.Tiers[0])
+	if mDyn.Tiers[0].Status != "blocked" {
+		t.Fatalf("12B 动态 FP8 在 T4-16GB 档位必须硬件硬拦截，实际 %+v", mDyn.Tiers[0])
 	}
-	if mDyn.RecommendedGPU == nil || *mDyn.RecommendedGPU != "T4" {
-		t.Fatalf("12B 动态 FP8 降级后 T4 应为推荐显卡，实际 %v", mDyn.RecommendedGPU)
+	if mDyn.RecommendedGPU == nil || *mDyn.RecommendedGPU != "L4-24GB" {
+		t.Fatalf("12B 动态 FP8 在 T4 拦截后应推荐 L4-24GB，实际 %v", mDyn.RecommendedGPU)
 	}
 }
 

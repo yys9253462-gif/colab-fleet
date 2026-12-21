@@ -166,8 +166,8 @@ func TestDynamicVRAMGuardT4PreflightAndNonChatTuningCleanliness(t *testing.T) {
 	if _, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recFP8Native.ID, NodeID: &t4ID}, "", "admin"); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("T4 部署原生 FP8 模型应被架构预检拦截 ErrBadRequest，实际 %v", err)
 	}
-	// 原生 FP8 仓在 A100 部署后，deriveTuningParamMeta 绝不硬塞非法量化档位
-	depFP8A100, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recFP8Native.ID, NodeID: &a100ID, Params: map[string]any{"port": 8002}}, "", "admin")
+	// 原生 FP8 仓在 A100 替换部署后，deriveTuningParamMeta 绝不硬塞非法量化档位
+	depFP8A100, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recFP8Native.ID, NodeID: &a100ID, ReplaceExisting: true, Params: map[string]any{"port": 8002}}, "", "admin")
 	if err != nil {
 		t.Fatalf("原生 FP8 在 A100 部署失败: %v", err)
 	}
@@ -180,12 +180,8 @@ func TestDynamicVRAMGuardT4PreflightAndNonChatTuningCleanliness(t *testing.T) {
 		EstimatedVRAMGB: 9.0, EstimatedDiskGB: 14.0, ModelRepo: "org/Normal-7B",
 		WorkflowJSON: map[string]any{"engine": "vllm", "model_id": "org/Normal-7B", "quantization": "fp8", "port": 8003},
 	}, "admin")
-	depT4Fallback, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recDynFP8.ID, NodeID: &t4ID}, "", "admin")
-	if err != nil {
-		t.Fatalf("T4 部署动态 fp8 模型应自动降级 bitsandbytes 成功，实际失败: %v", err)
-	}
-	if gotQ := toString(depT4Fallback.Params["quantization"]); gotQ != "bitsandbytes" {
-		t.Fatalf("T4 动态 fp8 未自动降级为 bitsandbytes，实际 %q", gotQ)
+	if _, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recDynFP8.ID, NodeID: &t4ID}, "", "admin"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("S68 废弃 bitsandbytes 降级后，T4 部署动态 fp8 模型应硬拦截 ErrBadRequest，实际 %v", err)
 	}
 
 	// 3. 非对话模态（视频）部署与热调全链路不得被 thinking_mode="auto" 污染

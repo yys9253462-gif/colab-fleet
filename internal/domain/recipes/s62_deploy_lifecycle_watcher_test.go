@@ -148,7 +148,7 @@ func TestS62TelemetryHealthCrossModeAndMemoryCleanup(t *testing.T) {
 		svcSim, store, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
 		now := core.UTCNowISO()
 		insertTestNode(t, store, "node-sim-h", "演练卡", "L4", 24, 195, "simulation", now)
-		depSim, err := svcSim.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: "model-deepseek-r1-qwen3-8b"}, "", "admin")
+		depSim, err := svcSim.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: "model-deepseek-r1-qwen3-8b", Params: map[string]any{"max_model_len": 8192}}, "", "admin")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -663,9 +663,10 @@ func TestS62DeploySafetyParamsKeysAndTuning(t *testing.T) {
 
 		// 2. 固定密钥仅改模型名大小写重配时，不应静默脱离固定密钥签出孤立新密钥（换用独立模型避免受上一步全模型 [] 密钥影响）
 		depFixed, err := svc.DeployRecipe(ctx, RecipeDeployRequest{
-			RecipeID:      "model-gemma4-e4b-it",
-			Params:        map[string]any{"port": 8012},
-			FixedModelKey: true,
+			RecipeID:        "model-gemma4-e4b-it",
+			ReplaceExisting: true,
+			Params:          map[string]any{"port": 8012},
+			FixedModelKey:   true,
 		}, "", "admin")
 		if err != nil {
 			t.Fatalf("部署固定密钥模型失败: %v", err)

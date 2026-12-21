@@ -50,25 +50,33 @@ func poolNodeStopTimeColumnExpr(ctx context.Context, tx *sql.Tx) string {
 }
 
 // fallbackDelayedBillingRate 返回已停机节点 72 小时延迟出账核验的参考费率：
-// 优先采用官方显卡规格表，对未入表的常用张量处理器（V5E1/V6E1/TPU 等）提供合理兜底参考费率，无卡会话返回 0。
+// 统一从包 A 权威规格注册表（colab.LookupGPUSpec）读取 GPU 与 TPU 参考费率，无卡会话返回 0。
 func fallbackDelayedBillingRate(gpuType string) float64 {
-	if specRate := colab.GetGPUSpec(gpuType).CUPerHour; specRate > 0 {
-		return specRate
-	}
 	if colab.IsCPUAccelerator(gpuType) {
 		return 0
 	}
-	upper := strings.ToUpper(strings.TrimSpace(gpuType))
-	switch {
-	case strings.Contains(upper, "V6E"):
-		return 8.0
-	case strings.Contains(upper, "V5E"), strings.Contains(upper, "V5P"),
-		strings.Contains(upper, "V2-8"), strings.Contains(upper, "V28"),
-		strings.Contains(upper, "TPU"):
-		return 6.0
-	default:
-		return 0
+	if spec, ok := colab.LookupGPUSpec(gpuType); ok && spec.CUPerHour > 0 {
+		return spec.CUPerHour
 	}
+	if specRate := colab.GetGPUSpec(gpuType).CUPerHour; specRate > 0 {
+		return specRate
+	}
+	return 0
+}
+
+// canonicalLedgerGPUType 统一将账本流水的显卡型号收口为包 A 权威规范档位名（如 T4-16GB、L4-24GB、V5E1）。
+func canonicalLedgerGPUType(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return "Colab-Cloud"
+	}
+	if spec, ok := colab.LookupGPUSpec(clean); ok && spec.Label != "" {
+		return spec.Label
+	}
+	if norm := colab.CanonicalGPUTier(clean); norm != "" {
+		return norm
+	}
+	return clean
 }
 
 type stoppedBillingCandidate struct {
@@ -95,6 +103,8 @@ type officialBalanceSnapshot struct {
 	// ManualBatchAmounts 记录本周期仍在追踪的手工追加批各自追加时的原始授信额（向下兼容仅含 ManualBatchIDs 的旧快照），
 	// 用于在同周期叠加删除存量官方批时仍按手工追加总额准确计算未印证撤回额度，防止正负抵消导致撤回不足。
 	ManualBatchAmounts map[string]float64 `json:"manual_batch_amounts,omitempty"`
+	// PendingMicroDropCU 累计单次 <= 0.005 CU 的高频微小余额降幅，累计超过 0.005 CU 后自动合并记账并归零，彻底消除微额漏账。
+	PendingMicroDropCU float64 `json:"pending_micro_drop_cu,omitempty"`
 }
 
 // addManualBatchDeltaTx 把手工批次操作造成的本地余额变动累加到当前官方观测快照。没有快照时无需记录。
@@ -155,19 +165,19 @@ func updateManualBatchSnapshotTx(ctx context.Context, tx *sql.Tx, accountID stri
 	return err
 }
 
-// manualBatchStateTx 读取上次官方观测之后累计的手工批次净变动、仍在追踪的手工批次编号列表，
-// 以及本周期仍在追踪的手工追加总额（兼容仅含 manual_batch_ids 的旧快照）。
-func manualBatchStateTx(ctx context.Context, tx *sql.Tx, accountID string) (float64, []string, float64, error) {
+// manualBatchStateTx 读取上次官方观测之后累计的手工批次净变动、仍在追踪的手工批次编号列表、
+// 本周期仍在追踪的手工追加总额，以及尚未达到 0.005 CU 记账阈值的待合并微抖累计额。
+func manualBatchStateTx(ctx context.Context, tx *sql.Tx, accountID string) (float64, []string, float64, float64, error) {
 	var raw sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT last_cu_official_snapshot FROM accounts WHERE id = ?`, accountID).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil, 0, nil
+			return 0, nil, 0, 0, nil
 		}
-		return 0, nil, 0, err
+		return 0, nil, 0, 0, err
 	}
 	var snap officialBalanceSnapshot
 	if !raw.Valid || json.Unmarshal([]byte(raw.String), &snap) != nil {
-		return 0, nil, 0, nil
+		return 0, nil, 0, 0, nil
 	}
 	netDelta := round4(snap.ManualBatchDeltaCU)
 	trackedAdded := 0.0
@@ -183,12 +193,13 @@ func manualBatchStateTx(ctx context.Context, tx *sql.Tx, accountID string) (floa
 			trackedAdded = netDelta
 		}
 	}
-	return netDelta, snap.ManualBatchIDs, trackedAdded, nil
+	pendingMicro := round4(math.Max(0, snap.PendingMicroDropCU))
+	return netDelta, snap.ManualBatchIDs, trackedAdded, pendingMicro, nil
 }
 
 // manualBatchDeltaTx 读取上次官方观测之后累计的手工批次净变动。
 func manualBatchDeltaTx(ctx context.Context, tx *sql.Tx, accountID string) (float64, error) {
-	delta, _, _, err := manualBatchStateTx(ctx, tx, accountID)
+	delta, _, _, _, err := manualBatchStateTx(ctx, tx, accountID)
 	return delta, err
 }
 
@@ -226,6 +237,7 @@ func reconcileSampledCUBalanceTx(
 	loggedConsumed := 0.0
 	newGrant := 0.0
 	unwoundManualGrant := 0.0
+	nextPendingMicroDrop := 0.0
 
 	batches, err := cu.Load(ctx, tx, accountID, now)
 	if err != nil {
@@ -239,29 +251,14 @@ func reconcileSampledCUBalanceTx(
 	if err != nil {
 		return 0, err
 	}
-	// 官方变化的起点是本地余额剔除上次观测后的手工批次净变动。本地余额已按上次官方观测校准，
-	// 其后只因停机估算扣减和批次到期变化，两者都与官方余额同向；手工入批、删批是纯本地操作，
-	// 不能被当成官方消费，也不能抵掉一次真实下降。
-	officialStart := func(local float64) (float64, error) {
-		if !recordLedger {
-			return local, nil
-		}
-		manual, err := manualBatchDeltaTx(ctx, tx, accountID)
-		if err != nil {
-			return 0, err
-		}
-		// 手工入批后停机估算可能超出原官方余额，起点为负才能让下次同步冲回全部未出账估算；
-		// 下跌分支仍要求起点为正，冲回额以真实待冲回估算为上限。
-		return round4(local - manual), nil
-	}
 
 	if len(batches) > 0 {
 		curBal, _ := batches.Totals(0)
 		diff := round4(target - curBal)
-		var manual, trackedAdded float64
+		var manual, trackedAdded, prevMicroDrop float64
 		var manualIDList []string
 		if recordLedger {
-			manual, manualIDList, trackedAdded, err = manualBatchStateTx(ctx, tx, accountID)
+			manual, manualIDList, trackedAdded, prevMicroDrop, err = manualBatchStateTx(ctx, tx, accountID)
 			if err != nil {
 				return 0, err
 			}
@@ -276,11 +273,21 @@ func reconcileSampledCUBalanceTx(
 			if err != nil {
 				return 0, err
 			}
-		} else if recordLedger && start > 0 && -ledgerDiff > LiveBalanceSyncLedgerMinDelta {
-			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, start, target, officialRate, true, now, nowISO, debitISO, remoteEndpoints)
-			if err != nil {
-				return 0, err
+			nextPendingMicroDrop = 0
+		} else if recordLedger && start > 0 && -ledgerDiff > 0 {
+			effectiveDrop := round4(-ledgerDiff + prevMicroDrop)
+			if effectiveDrop > LiveBalanceSyncLedgerMinDelta {
+				effectiveStart := round4(target + effectiveDrop)
+				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, effectiveStart, target, officialRate, true, now, nowISO, debitISO, remoteEndpoints)
+				if err != nil {
+					return 0, err
+				}
+				nextPendingMicroDrop = 0
+			} else {
+				nextPendingMicroDrop = effectiveDrop
 			}
+		} else if recordLedger {
+			nextPendingMicroDrop = prevMicroDrop
 		}
 		// 调整批次前先从仍在追踪名单内的手工批次扣回未获官方增额印证的部分，
 		// 避免短效手工批接管官方有效期次日到期吞扣，也避免长效手工批反扣临期官方批或在回补估算时被重新灌满。
@@ -328,8 +335,8 @@ func reconcileSampledCUBalanceTx(
 					}
 					if _, err := tx.ExecContext(
 						ctx,
-						`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-						 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+						`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
 						"batch-"+uuid.NewString()[:10], accountID, remToRestore, remToRestore, nowISO, expiresISO, batchNote,
 					); err != nil {
 						return 0, err
@@ -354,23 +361,38 @@ func reconcileSampledCUBalanceTx(
 			return 0, err
 		}
 		oldBal := round4(math.Max(0, oldBalance))
-		start, err := officialStart(oldBal)
-		if err != nil {
-			return 0, err
-		}
-		if recordLedger && start > 0 && round4(start-target) > LiveBalanceSyncLedgerMinDelta {
-			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, start, target, officialRate, false, now, nowISO, debitISO, remoteEndpoints)
+		var manual, prevMicroDrop float64
+		if recordLedger {
+			manual, _, _, prevMicroDrop, err = manualBatchStateTx(ctx, tx, accountID)
 			if err != nil {
 				return 0, err
 			}
 		}
+		start := round4(oldBal - manual)
+		ledgerDiff := round4(target - start)
+		if recordLedger && start > 0 && -ledgerDiff > 0 {
+			effectiveDrop := round4(-ledgerDiff + prevMicroDrop)
+			if effectiveDrop > LiveBalanceSyncLedgerMinDelta {
+				effectiveStart := round4(target + effectiveDrop)
+				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, effectiveStart, target, officialRate, false, now, nowISO, debitISO, remoteEndpoints)
+				if err != nil {
+					return 0, err
+				}
+				nextPendingMicroDrop = 0
+			} else {
+				nextPendingMicroDrop = effectiveDrop
+			}
+		} else if recordLedger && ledgerDiff == 0 {
+			nextPendingMicroDrop = prevMicroDrop
+		}
 		// 先冲回未出账估算：官方余额为 0 或未高于本地裸余额时，估算同样可能尚未出账。
 		var offset float64
-		if ledgerDiff := round4(target - start); recordLedger && ledgerDiff > 0 {
+		if recordLedger && ledgerDiff > 0 {
 			offset, err = offsetUnbilledSettlementsTx(ctx, tx, accountID, ledgerDiff, nowISO)
 			if err != nil {
 				return 0, err
 			}
+			nextPendingMicroDrop = 0
 		}
 		if target > 0 {
 			newGrant = round4(math.Max(0, target-oldBal-offset))
@@ -382,8 +404,8 @@ func reconcileSampledCUBalanceTx(
 			}
 			if _, err := tx.ExecContext(
 				ctx,
-				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
 				"batch-"+uuid.NewString()[:10], accountID, target, target, nowISO, expiresISO, batchNote,
 			); err != nil {
 				return 0, err
@@ -397,7 +419,11 @@ func reconcileSampledCUBalanceTx(
 	}
 	nextTotalGranted := round4(math.Max(target, round4(math.Max(0, round4(curTotalGranted)-round4(unwoundManualGrant)))+round4(newGrant)))
 
-	snapshot, err := json.Marshal(officialBalanceSnapshot{Amount: &target, ObservedStopIDs: observedStops})
+	snapshot, err := json.Marshal(officialBalanceSnapshot{
+		Amount:             &target,
+		ObservedStopIDs:    observedStops,
+		PendingMicroDropCU: round4(nextPendingMicroDrop),
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -571,11 +597,17 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 			break
 		}
 		part := min(left, e.amount)
+		offsetDuration := 0.0
+		if e.duration > 0 && e.amount > 0 {
+			ratio := min(1.0, max(0.0, part/e.amount))
+			offsetDuration = -round2(e.duration * ratio)
+		}
 		note := fmt.Sprintf("%s（谷歌尚未出账，余额同步回补 %.4f CU，原流水 %s）", settlementOffsetNotePrefix, part, e.id)
+		// 冲回流水必须保留与原估算完全一致的 gpu_type，确保账本按显卡分组统计时正负精确抵消不分裂。
 		_, err = tx.ExecContext(ctx, `INSERT INTO ledger_records
             (id,account_id,account_alias,node_id,gpu_type,duration_minutes,cu_consumed,balance_adjustment_cu,mode,note,created_at)
-            SELECT ?,id,alias,?,?,0,?,0,'live',?,? FROM accounts WHERE id=?`,
-			"led-"+uuid.NewString()[:10], e.node, e.gpu, -part, note, nowISO, accountID)
+            SELECT ?,id,alias,?,?,?,?,0,'live',?,? FROM accounts WHERE id=?`,
+			"led-"+uuid.NewString()[:10], e.node, e.gpu, offsetDuration, -part, note, nowISO, accountID)
 		if err != nil {
 			return 0, err
 		}
@@ -1073,22 +1105,85 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 
 	now, _ := parseISOUTC(nowISO)
 	previous, _ := parseISOUTC(previousISO)
-	for _, a := range allocs {
-		if a.fromDelayedStop {
-			if a.rate <= 0 || a.cu > a.maxAllowed+1e-9 {
-				return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+	// 多卡逐卡截断保护：
+	// 1）若全员卡片均为本周期刚启新卡且总扣款超过全部新卡物理上限之和（没有任何存量合规卡可解释余量），
+	//    整体转入未确认余额调整（守住防异常暴跌误归账底线）；
+	// 2）若存在合规存量老卡或仅部分卡片超限，仅逐卡截断超限单卡，保护合规卡正常落账，仅将超额尾差单独写调整，绝不整批连坐。
+	if len(allocs) > 1 {
+		allNewCards := true
+		totalNewCap := 0.0
+		for _, a := range allocs {
+			if a.fromDelayedStop || a.rate <= 0 {
+				allNewCards = false
+				break
 			}
-			continue
+			start, known := parseISOUTC(earlierEffectiveStartISO(a.createdAt, a.runtimeStartedAt, now, !now.IsZero()))
+			if !known || start.After(now) || !start.After(previous) {
+				allNewCards = false
+				break
+			}
+			totalNewCap += a.rate*(now.Sub(start)+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
 		}
-		start, known := parseISOUTC(earlierEffectiveStartISO(a.createdAt, a.runtimeStartedAt, now, !now.IsZero()))
-		if !known || a.rate <= 0 || start.After(now) || (start.After(previous) &&
-			a.cu > a.rate*(now.Sub(start)+balancePostingGrace).Hours()+LiveBalanceSyncLedgerMinDelta+1e-9) {
+		if allNewCards && deltaConsumed > totalNewCap+1e-9 {
 			return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 		}
 	}
+	var unattributedExcess float64
+	cappedCount := 0
+	validAllocs := make([]allocItem, 0, len(allocs))
+	for _, a := range allocs {
+		if a.fromDelayedStop {
+			if a.rate <= 0 || a.cu > a.maxAllowed+1e-9 {
+				cappedCount++
+				if len(allocs) == 1 {
+					return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+				}
+				capVal := math.Floor(math.Max(0, a.maxAllowed)*10000) / 10000
+				if a.rate > 0 && capVal > 0 {
+					unattributedExcess = round4(unattributedExcess + math.Max(0, a.cu-capVal))
+					a.cu = capVal
+					validAllocs = append(validAllocs, a)
+				} else {
+					unattributedExcess = round4(unattributedExcess + a.cu)
+				}
+				continue
+			}
+			validAllocs = append(validAllocs, a)
+			continue
+		}
+		start, known := parseISOUTC(earlierEffectiveStartISO(a.createdAt, a.runtimeStartedAt, now, !now.IsZero()))
+		if !known || a.rate <= 0 || start.After(now) {
+			cappedCount++
+			if len(allocs) == 1 {
+				return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+			}
+			unattributedExcess = round4(unattributedExcess + a.cu)
+			continue
+		}
+		if start.After(previous) {
+			rawCap := a.rate*(now.Sub(start)+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
+			if a.cu > rawCap+1e-9 {
+				cappedCount++
+				if len(allocs) == 1 {
+					return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+				}
+				capVal := math.Floor(math.Max(0, rawCap)*10000) / 10000
+				unattributedExcess = round4(unattributedExcess + math.Max(0, a.cu-capVal))
+				if capVal > 0 {
+					a.cu = capVal
+					validAllocs = append(validAllocs, a)
+				}
+				continue
+			}
+		}
+		validAllocs = append(validAllocs, a)
+	}
+	if len(validAllocs) == 0 || cappedCount == len(allocs) {
+		return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+	}
 	syncNote := fmt.Sprintf("%s（%.2f → %.2f CU），节点用量与时长按费率估算", LiveBalanceSyncLedgerNotePrefix, oldBal, newBal)
 	loggedTotal := 0.0
-	for _, a := range allocs {
+	for _, a := range validAllocs {
 		estMin := 0.0
 		if a.rate > 0.01 {
 			estMin = round2(math.Min(1440.0, math.Max(1.0, (a.cu/a.rate)*60.0)))
@@ -1104,7 +1199,7 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 			accountID,
 			alias,
 			a.nodeID,
-			a.gpuType,
+			canonicalLedgerGPUType(a.gpuType),
 			estMin,
 			cuVal,
 			syncNote,
@@ -1113,6 +1208,12 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 			return 0, err
 		}
 		loggedTotal = round4(loggedTotal + cuVal)
+	}
+	if unattributedExcess > LiveBalanceSyncLedgerMinDelta {
+		adjOld := round4(newBal + unattributedExcess)
+		if err := writeAccountBalanceAdjustment(ctx, tx, accountID, adjOld, newBal, nowISO); err != nil {
+			return 0, err
+		}
 	}
 	return loggedTotal, nil
 }
@@ -1277,14 +1378,15 @@ func allocateMultiCardDebit(
 }
 
 type settlementEntry struct {
-	id, gpu string
-	node    sql.NullString
-	amount  float64
-	at      time.Time
+	id, gpu  string
+	node     sql.NullString
+	amount   float64
+	duration float64
+	at       time.Time
 }
 
 func settlementEntries(ctx context.Context, tx *sql.Tx, account string, start, end time.Time, positive, negative string) ([]settlementEntry, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,node_id,gpu_type,cu_consumed,created_at FROM ledger_records WHERE account_id=? AND mode='live'
+	rows, err := tx.QueryContext(ctx, `SELECT id,node_id,gpu_type,cu_consumed,duration_minutes,created_at FROM ledger_records WHERE account_id=? AND mode='live'
  AND created_at>=? AND created_at<?
  AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))`, account, start.UTC().AddDate(0, 0, -1).Format(time.DateOnly), end.UTC().AddDate(0, 0, 2).Format(time.DateOnly), positive+"%", negative+"%")
 	if err != nil {
@@ -1295,7 +1397,7 @@ func settlementEntries(ctx context.Context, tx *sql.Tx, account string, start, e
 	for rows.Next() {
 		var e settlementEntry
 		var raw string
-		if err := rows.Scan(&e.id, &e.node, &e.gpu, &e.amount, &raw); err != nil {
+		if err := rows.Scan(&e.id, &e.node, &e.gpu, &e.amount, &e.duration, &raw); err != nil {
 			return nil, err
 		}
 		if at, ok := parseISOUTC(raw); ok && !at.Before(start) && !at.After(end) {

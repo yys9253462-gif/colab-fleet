@@ -24,10 +24,10 @@ func TestCUDebitOrderAndReads(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			f := newSecondSettlementFixture(t)
 			// 07:00-08:00 晚于 13:00Z。还需归零恰好到期的批次。
-			_, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES
-				('late','acc',2,2,'2026-11-01T00:00:00Z','2026-12-01T07:00:00-08:00'),
-				('early','acc',3,3,'2026-11-01T00:00:00Z','2026-12-01T13:00:00Z'),
-				('expired','acc',1,1,'2026-11-01T00:00:00Z','2026-12-01 12:00:00')`)
+			_, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES
+				('late','acc',2,2,'2026-11-01T00:00:00Z','2026-12-01T07:00:00-08:00',1),
+				('early','acc',3,3,'2026-11-01T00:00:00Z','2026-12-01T13:00:00Z',1),
+				('expired','acc',1,1,'2026-11-01T00:00:00Z','2026-12-01 12:00:00',1)`)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,10 +110,10 @@ func TestCUReconcileRollback(t *testing.T) {
 
 func TestCURestoreReverseOrder(t *testing.T) {
 	f := newSecondSettlementFixture(t)
-	_, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES
-		('a','acc',1,0,'2026-11-01T00:00:00Z','2026-12-02T00:00:00Z'),
-		('b','acc',1,0,'2026-11-01T00:00:00Z','2026-12-02T00:00:00Z'),
-		('expired','acc',1,0,'2026-11-01T00:00:00Z','2026-12-01 12:00:00')`)
+	_, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES
+		('a','acc',1,0,'2026-11-01T00:00:00Z','2026-12-02T00:00:00Z',1),
+		('b','acc',1,0,'2026-11-01T00:00:00Z','2026-12-02T00:00:00Z',1),
+		('expired','acc',1,0,'2026-11-01T00:00:00Z','2026-12-01 12:00:00',1)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,8 +135,8 @@ func TestCURestoreReverseOrder(t *testing.T) {
 
 func TestCUSubsecondExpiry(t *testing.T) {
 	f := newSecondSettlementFixture(t)
-	_, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at)
-		VALUES ('fraction','acc',1,1,'2026-11-01T00:00:00Z','2026-12-01T20:00:00.5+08:00')`)
+	_, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed)
+		VALUES ('fraction','acc',1,1,'2026-11-01T00:00:00Z','2026-12-01T20:00:00.5+08:00',1)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,8 +172,8 @@ func TestCUDebitMissingAndEmptyBatches(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.expires != "" {
-				if _, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at)
-					VALUES('min','acc',0.0001,0.0001,'2026-11-01T00:00:00Z',?)`, tc.expires); err != nil {
+				if _, err := f.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed)
+					VALUES('min','acc',0.0001,0.0001,'2026-11-01T00:00:00Z',?,1)`, tc.expires); err != nil {
 					t.Fatal(err)
 				}
 			}

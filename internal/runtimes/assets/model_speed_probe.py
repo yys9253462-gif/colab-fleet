@@ -169,6 +169,207 @@ def read_metrics(port):
     return data.decode("utf-8")
 
 
+def _clean_diag(text):
+    clean = re.sub(r"[\r\n\t,]+", " ", str(text or "")).strip()
+    clean = "".join(ch for ch in clean if ch.isprintable())
+    return clean[:160]
+
+
+def _metrics_busy_state(metrics_body):
+    # 基于 /metrics 的 llamacpp:requests_processing 与 requests_deferred 兜底判忙：
+    # 返回 True（明确在忙）、False（明确空闲）、None（缺少在途指标无法确认空闲，须保守跳过）。
+    if not metrics_body:
+        return None
+    proc_val = None
+    defer_val = 0.0
+    for line in metrics_body.splitlines():
+        if len(line) > 4096 or not line.startswith("llamacpp:requests_"):
+            continue
+        match = SAMPLE.fullmatch(line.strip())
+        if match is None:
+            continue
+        key = match[1]
+        if key not in ("llamacpp:requests_processing", "llamacpp:requests_deferred"):
+            continue
+        try:
+            val = float(match[3])
+        except ValueError:
+            return None
+        if not math.isfinite(val) or val < 0:
+            return None
+        if key == "llamacpp:requests_processing":
+            proc_val = (proc_val or 0.0) + val
+        else:
+            defer_val += val
+    if proc_val is None:
+        return None
+    return (proc_val > 0.0) or (defer_val > 0.0)
+
+
+def _slots_all_busy(port, metrics_body=""):
+    with subprocess.Popen(["curl", "--noproxy", "*", "-sS", "--max-time", "1",
+                           "--write-out", r"\n%{http_code}", f"http://127.0.0.1:{port}/slots"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        raw = proc.stdout.read(65536)
+        rc = proc.wait()
+    if rc == 0:
+        body, _, code = raw.rpartition(b"\n")
+        if code.strip() == b"200":
+            try:
+                slots = json.loads(body.decode("utf-8", errors="replace"))
+            except ValueError:
+                slots = None
+            if isinstance(slots, list) and slots and all(isinstance(s, dict) for s in slots):
+                return all(bool(s.get("is_processing")) for s in slots)
+    # /slots 非 200（如未启 --slots 返回 501）或结构异常时，走 /metrics 兜底判忙；
+    # 若连 /metrics 也无法证实 0 在途请求，必须保守礼让跳过，绝不盲撞忙槽。
+    if not metrics_body:
+        metrics_body = read_metrics(port)
+    busy = _metrics_busy_state(metrics_body)
+    return True if busy is None else busy
+
+
+def _post_semantic_chat(port, payload):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    with subprocess.Popen(["curl", "--noproxy", "*", "-sS", "--max-time", "6",
+                           "-X", "POST", "-H", "Content-Type: application/json",
+                           "--data-binary", "@-", "--write-out", r"\n%{http_code}",
+                           f"http://127.0.0.1:{port}/v1/chat/completions"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            proc.stdin.write(data)
+            proc.stdin.close()
+        except OSError:
+            pass
+        raw = proc.stdout.read(65536)
+        rc = proc.wait()
+    if rc != 0:
+        return "000", ""
+    body, _, code = raw.rpartition(b"\n")
+    return code.strip().decode("ascii", errors="ignore") or "000", body.decode("utf-8", errors="replace")
+
+
+def _extract_error_message(body):
+    try:
+        obj = json.loads(body)
+        if isinstance(obj, dict):
+            err = obj.get("error")
+            if isinstance(err, dict):
+                return _clean_diag(err.get("message") or err.get("type") or body)
+            if isinstance(err, str):
+                return _clean_diag(err)
+    except ValueError:
+        pass
+    return _clean_diag(body)
+
+
+def _has_nan_logprobs(choice):
+    lp = choice.get("logprobs")
+    if not isinstance(lp, dict):
+        return False
+    items = lp.get("content")
+    if not isinstance(items, list) or not items:
+        return False
+    finite_seen = False
+    first_bad = False
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        val = item.get("logprob")
+        bad = (val is None) or (not isinstance(val, (int, float))) or (not math.isfinite(float(val)))
+        if idx == 0 and bad:
+            first_bad = True
+        if not bad:
+            finite_seen = True
+    return first_bad or (not finite_seen)
+
+
+def _is_degenerate_punctuation_repeat(text):
+    stripped = text.strip()
+    if len(stripped) < 6:
+        return False
+    chars = set(stripped)
+    if len(chars) != 1:
+        return False
+    ch = next(iter(chars))
+    return (not ch.isalnum()) or ch == "\ufffd"
+
+
+def run_semantic_probe(port, model, metrics_body=""):
+    if _slots_all_busy(port, metrics_body):
+        print("__NEXUS_SEMANTIC__:skip,busy", flush=True)
+        return
+    base_payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "max_tokens": 16,
+        "temperature": 0,
+        "stream": False,
+    }
+    rich_payload = dict(base_payload, logprobs=True, top_logprobs=1, cache_prompt=False)
+    code, body = _post_semantic_chat(port, rich_payload)
+    if code in ("400", "422"):
+        code, body = _post_semantic_chat(port, base_payload)
+    if code == "000":
+        print("__NEXUS_SEMANTIC__:skip,timeout", flush=True)
+        return
+    if code in ("429", "503"):
+        print("__NEXUS_SEMANTIC__:skip,busy", flush=True)
+        return
+    if code == "500":
+        msg = _extract_error_message(body)
+        low = msg.lower()
+        if "peg-native" in low:
+            print(f"__NEXUS_SEMANTIC__:fail,peg_native_500,{msg}", flush=True)
+        elif "nan logits" in low or "logits nan" in low or re.search(r"(?<![a-z0-9])nan(?![a-z0-9])", low):
+            print(f"__NEXUS_SEMANTIC__:fail,nan_collapse,{msg}", flush=True)
+        else:
+            print(f"__NEXUS_SEMANTIC__:fail,http_500,{msg or 'HTTP 500'}", flush=True)
+        return
+    if code != "200":
+        print(f"__NEXUS_SEMANTIC__:skip,http_{code}", flush=True)
+        return
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        print("__NEXUS_SEMANTIC__:fail,invalid_json,响应体非合法JSON", flush=True)
+        return
+    if isinstance(doc, dict) and doc.get("error"):
+        msg = _extract_error_message(body)
+        low = msg.lower()
+        if "peg-native" in low:
+            reason = "peg_native_500"
+        elif "nan logits" in low or "logits nan" in low or re.search(r"(?<![a-z0-9])nan(?![a-z0-9])", low):
+            reason = "nan_collapse"
+        else:
+            reason = "embedded_error"
+        print(f"__NEXUS_SEMANTIC__:fail,{reason},{msg}", flush=True)
+        return
+    choices = doc.get("choices") if isinstance(doc, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        print("__NEXUS_SEMANTIC__:fail,empty_output,推理返回空choices", flush=True)
+        return
+    choice = choices[0]
+    if _has_nan_logprobs(choice):
+        print("__NEXUS_SEMANTIC__:fail,nan_logits,检测到全NaN对数概率崩塌", flush=True)
+        return
+    msg_obj = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    content = str(msg_obj.get("content") or "")
+    reasoning = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
+    tool_calls = msg_obj.get("tool_calls")
+    # 同时认可有效正文（content）、思考链（reasoning_content / reasoning）或工具调用，
+    # 避免思考模型前若干词元尚在思考段时被误判为空输出。
+    has_content = bool(content.strip())
+    has_reasoning = bool(reasoning.strip())
+    if not has_content and not has_reasoning and not tool_calls:
+        print("__NEXUS_SEMANTIC__:fail,empty_output,推理返回空输出", flush=True)
+        return
+    if not has_reasoning and not tool_calls and _is_degenerate_punctuation_repeat(content):
+        print("__NEXUS_SEMANTIC__:fail,degenerate_repeat,检测到单字符垃圾重复输出崩塌", flush=True)
+        return
+    print("__NEXUS_SEMANTIC__:ok,200", flush=True)
+
+
 def main():
     with open(os.environ["NEXUS_RESP_FILE"], encoding="utf-8") as f:
         ids = served_models(json.loads(f.read(65536)))
@@ -180,12 +381,15 @@ def main():
     model = base64.b64decode(os.environ["NEXUS_SPEED_MODEL"]).decode("utf-8")
     if model not in ids or (engine == "llama-server" and ids != [model]):
         return
-    body = read_metrics(int(os.environ["NEXUS_SPEED_PORT"]))
+    port = int(os.environ["NEXUS_SPEED_PORT"])
+    body = read_metrics(port)
     groups = metric_groups(body, engine, model)
     generation, prompt = rate(groups, engine, "decode"), rate(groups, engine, "prefill")
     if generation or prompt:
         source = "llamacpp_metrics" if engine == "llama-server" else "vllm_metrics"
         print(f"__NEXUS_SPEED__:{source},{generation},{prompt}")
+    if engine == "llama-server" and os.environ.get("NEXUS_SEMANTIC_PROBE") == "1":
+        run_semantic_probe(port, model, body)
 
 
 if __name__ == "__main__":

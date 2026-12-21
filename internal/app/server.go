@@ -187,10 +187,20 @@ func verifyUnlockedMCPCandidate(
 	if !ok {
 		return nil, false, nil
 	}
-	if minVRAMGB > 0 && latest.VRAMTotalGB-max(latest.VRAMUsedGB, occ) < minVRAMGB {
+	if !mcpNodeHasVRAMRoom(latest, occ, minVRAMGB) {
 		return nil, false, nil
 	}
 	return &latest, true, nil
+}
+
+// mcpNodeHasVRAMRoom 统一智能体协议（MCP）领卡与配方部署门禁的 92% 显存安全系数及真机物理显存口径，
+// 杜绝 MCP 按 100% 满额领卡后紧接着部署触发 92% 硬拦截。
+func mcpNodeHasVRAMRoom(node pool.NodeOut, occupied, minVRAMGB float64) bool {
+	if minVRAMGB <= 0 {
+		return true
+	}
+	usable := recipes.EffectiveNodeUsableVRAMGB(node.GPUType, node.SourceType, node.VRAMTotalGB)
+	return usable*recipes.VRAMHardLimitRatio-max(node.VRAMUsedGB, occupied) >= minVRAMGB
 }
 
 // confirmLockedMCPCandidate 在 MCP 领卡完成条件加锁后复核实时显存占用：
@@ -206,7 +216,7 @@ func confirmLockedMCPCandidate(
 ) (bool, error) {
 	recheck, recheckErr := recheckFn(ctx, updated.ID)
 	if recheckErr == nil {
-		if occ, ok := recheck[updated.ID]; ok && (minVRAMGB <= 0 || updated.VRAMTotalGB-max(updated.VRAMUsedGB, occ) >= minVRAMGB) {
+		if occ, ok := recheck[updated.ID]; ok && mcpNodeHasVRAMRoom(updated, occ, minVRAMGB) {
 			return true, nil
 		}
 	}
@@ -411,12 +421,12 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 			if occErr != nil {
 				return nil, occErr
 			}
-			hasRoom := func(id string, total, used float64, occupied map[string]float64) bool {
-				occ, ok := occupied[id]
+			hasRoom := func(n *pool.NodeOut, occupied map[string]float64) bool {
+				occ, ok := occupied[n.ID]
 				if !ok {
 					return false
 				}
-				return minVRAMGB <= 0 || total-max(used, occ) >= minVRAMGB
+				return mcpNodeHasVRAMRoom(*n, occ, minVRAMGB)
 			}
 			// 优先按指定显卡顺序匹配在线且未加锁的空闲节点；requireIdle 为真时排除承载活跃部署的节点。
 			matchCandidate := func(wantGPU string, requireIdle bool) *pool.NodeOut {
@@ -432,8 +442,8 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 					if n.LockHolder != nil && strings.TrimSpace(*n.LockHolder) != "" {
 						continue
 					}
-					// 按剩余显存过滤：实测已用与活跃部署预估取大，占掉的部分不能再分给智能体。
-					if !hasRoom(n.ID, n.VRAMTotalGB, n.VRAMUsedGB, occupiedVRAM) {
+					// 按剩余安全显存过滤（真机物理显存 × 92% - 实测/活跃部署预留取大），与部署门禁口径严格一致。
+					if !hasRoom(n, occupiedVRAM) {
 						continue
 					}
 					if requireIdle && busyNodes[n.ID] {

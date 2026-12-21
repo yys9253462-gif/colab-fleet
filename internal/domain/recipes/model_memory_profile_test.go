@@ -13,11 +13,11 @@ func TestGPTOSS120BContextAndMixedQuantMemory(t *testing.T) {
 		ModelRepo: "unsloth/gpt-oss-120b-GGUF", ParamsB: 120, EstimatedVRAMGB: 64, DefaultQuant: "gguf_q4",
 		WorkflowJSON: map[string]any{"engine": "llama-server", "ctx_size": 16384, "quant_tag": "Q4_K_M"},
 	}
-	if got := EstimateDynamicVRAMGB(rec, map[string]any{"ctx_size": 131072}); got < 67 || got > 69 {
-		t.Errorf("128K 上下文估算 %.2f GiB，按全局 KV 层推算应为约 68 GiB", got)
+	if got := EstimateDynamicVRAMGB(rec, map[string]any{"ctx_size": 131072}); got < 64.3 || got > 65.3 {
+		t.Errorf("128K 上下文估算 %.2f GiB，解耦虚胖开销后按全局 KV 层推算应为约 64.78 GiB", got)
 	}
-	if got := EstimateDynamicVRAMGB(rec, map[string]any{"quant_tag": "Q8_0"}); got < 64 || got > 66 {
-		t.Errorf("Q8_0 估算 %.2f GiB，实际分片相对默认权重仅大约 0.58 GiB", got)
+	if got := EstimateDynamicVRAMGB(rec, map[string]any{"quant_tag": "Q8_0"}); got < 60.8 || got > 62.0 {
+		t.Errorf("Q8_0 估算 %.2f GiB，实际分片相对默认权重仅大约 0.58 GiB（约 61.42 GiB）", got)
 	}
 }
 
@@ -59,7 +59,7 @@ func TestCacheGrowthByArchitecture(t *testing.T) {
 		{"unsloth/GLM-4.7-Flash-GGUF", 54144},
 		{"unsloth/Qwen3-Coder-Next-GGUF", 24576},
 		{"unsloth/Qwen4-35B-A3B-GGUF", 25600},
-		{"Qwen/Qwen4-35B-A3B-FP8", 21120},
+		{"Qwen/Qwen4-35B-A3B-FP8", 24576},
 		{"nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", 6144},
 		{"meta-models/Muse-Glimmer-1.5-30B", 13312},
 	} {

@@ -198,8 +198,12 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 	batchIDMap := make(map[string]string, len(row.batches))
 	for _, b := range row.batches {
 		newBatchID := "batch-" + uuid.NewString()[:10]
-		if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			newBatchID, accID, b.grantedCU, b.remainingCU, b.grantedAt, b.expiresAt, b.note); err != nil {
+		confirmedInt := 0
+		if b.expiryConfirmed {
+			confirmedInt = 1
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			newBatchID, accID, b.grantedCU, b.remainingCU, b.grantedAt, b.expiresAt, b.note, confirmedInt); err != nil {
 			return "", "", err
 		}
 		if b.sourceID != "" {

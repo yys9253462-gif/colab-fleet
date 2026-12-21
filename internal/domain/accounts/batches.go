@@ -20,19 +20,20 @@ import (
 const MaxSingleBatchGrantedCU = 1_000_000.0
 
 type cuBatchRawRow struct {
-	id          string
-	grantedCU   float64
-	remainingCU float64
-	grantedAt   string
-	expiresAt   string
-	note        string
+	id              string
+	grantedCU       float64
+	remainingCU     float64
+	grantedAt       string
+	expiresAt       string
+	note            string
+	expiryConfirmed bool
 }
 
 // loadAllAccountBatchesMap 读出原始批次，保证导出时不校准到期日和金额。
 func loadAllAccountBatchesMap(ctx context.Context, exec sqlExecutor) (map[string][]cuBatchRawRow, error) {
 	rows, err := exec.QueryContext(
 		ctx,
-		`SELECT account_id, id, granted_cu, remaining_cu, granted_at, expires_at, note
+		`SELECT account_id, id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed
 		 FROM cu_batches
 		 ORDER BY expires_at ASC, granted_at ASC`,
 	)
@@ -45,9 +46,11 @@ func loadAllAccountBatchesMap(ctx context.Context, exec sqlExecutor) (map[string
 	for rows.Next() {
 		var accID string
 		var r cuBatchRawRow
-		if scanErr := rows.Scan(&accID, &r.id, &r.grantedCU, &r.remainingCU, &r.grantedAt, &r.expiresAt, &r.note); scanErr != nil {
+		var confirmed int
+		if scanErr := rows.Scan(&accID, &r.id, &r.grantedCU, &r.remainingCU, &r.grantedAt, &r.expiresAt, &r.note, &confirmed); scanErr != nil {
 			return nil, scanErr
 		}
+		r.expiryConfirmed = confirmed != 0
 		grouped[accID] = append(grouped[accID], r)
 	}
 	if err := rows.Err(); err != nil {
@@ -61,7 +64,8 @@ func batchItems(bs cu.Batches) []CUBatchOut {
 	for _, b := range bs {
 		items = append(items, CUBatchOut{
 			ID: b.ID, GrantedCU: round4(b.GrantedCU), RemainingCU: round4(b.RemainingCU),
-			GrantedAt: b.GrantedAt, ExpiresAt: b.ExpiresAt, DaysLeft: b.DaysLeft, Note: b.Note,
+			GrantedAt: b.GrantedAt, ExpiresAt: b.ExpiresAt, DaysLeft: b.DaysLeft,
+			ExpiryConfirmed: b.ExpiryConfirmed, Note: b.Note,
 		})
 	}
 	return items
@@ -70,7 +74,11 @@ func batchItems(bs cu.Batches) []CUBatchOut {
 func evaluateAccountBatchesReadOnly(rows []cuBatchRawRow, balance float64, now time.Time) (float64, float64, []CUBatchOut, bool) {
 	bs := make(cu.Batches, len(rows))
 	for i, b := range rows {
-		bs[i] = cu.Batch{ID: b.id, GrantedCU: b.grantedCU, RemainingCU: b.remainingCU, GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, Note: b.note}
+		bs[i] = cu.Batch{
+			ID: b.id, GrantedCU: b.grantedCU, RemainingCU: b.remainingCU,
+			GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, Note: b.note,
+			ExpiryConfirmed: b.expiryConfirmed,
+		}
 	}
 	bs.Prepare(now)
 	return accountBatchSummary(bs, balance)
@@ -220,8 +228,8 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 		if existingCnt == 0 && curBal > 0 {
 			if _, err := tx.ExecContext(
 				ctx,
-				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
 				"batch-"+uuid.NewString()[:10],
 				accountID,
 				round4(curBal),
@@ -236,8 +244,8 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
 			batchID, accountID, granted, granted, nowISO, expiresISO, note,
 		); err != nil {
 			return err
@@ -267,13 +275,14 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 
 	s.notifyBatchesChanged()
 	return &CUBatchOut{
-		ID:          batchID,
-		GrantedCU:   granted,
-		RemainingCU: granted,
-		GrantedAt:   nowISO,
-		ExpiresAt:   expiresISO,
-		DaysLeft:    validDays,
-		Note:        note,
+		ID:              batchID,
+		GrantedCU:       granted,
+		RemainingCU:     granted,
+		GrantedAt:       nowISO,
+		ExpiresAt:       expiresISO,
+		DaysLeft:        validDays,
+		ExpiryConfirmed: true,
+		Note:            note,
 	}, nil
 }
 
@@ -428,7 +437,7 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 
 		rows, qErr := tx.QueryContext(
 			ctx,
-			`SELECT id, granted_cu, remaining_cu, expires_at FROM cu_batches WHERE account_id = ?`,
+			`SELECT id, granted_cu, remaining_cu, expires_at, expiry_confirmed FROM cu_batches WHERE account_id = ?`,
 			cleanAcc,
 		)
 		if qErr != nil {
@@ -444,11 +453,13 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 		for rows.Next() {
 			var id, expRaw string
 			var granted, rem float64
-			if scanErr := rows.Scan(&id, &granted, &rem, &expRaw); scanErr != nil {
+			var confirmed int
+			if scanErr := rows.Scan(&id, &granted, &rem, &expRaw, &confirmed); scanErr != nil {
 				_ = rows.Close()
 				return scanErr
 			}
-			if cu.Expired(expRaw, now) || cu.Round(rem) <= 0 {
+			// 仅清理已耗尽或已手工确认到期（expiry_confirmed=1）且过期的批次，绝不误删未确认到期日的有效余额批次。
+			if (confirmed != 0 && cu.Expired(expRaw, now)) || cu.Round(rem) <= 0 {
 				deleteItems = append(deleteItems, deleteCandidate{id: id, granted: round4(granted), rem: round4(rem)})
 			} else {
 				keptCount++

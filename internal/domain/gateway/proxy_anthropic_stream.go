@@ -199,14 +199,10 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	}
 
 	mode := string(s.RuntimeMode(r.Context()))
-	setSSEHeaders(w)
-	refreshStreamDeadline(w)
 	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-	w.Header().Set("X-Nexus-Mode", mode)
-	w.WriteHeader(http.StatusOK)
 
-	// 进入逐帧空闲超时保护与 B05-F-07 僵尸流双防线：仅有效非空 data: 帧允许喂狗，且受单流绝对总时长硬顶约束。
+	// 进入逐帧空闲超时保护与 B05-F-07 僵尸流双防线：仅有效非空 data: 帧允许喂狗，且受单流绝对总时长硬顶约束；
+	// 在读到首个有效内容/工具/结束帧之前延迟下发 HTTP 200 与 message_start，打通首帧前 500 错帧与断流无缝故障转移。
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
 	defer watchdog.Stop()
 	noDataLimit := s.effectiveStreamNoDataTimeout(idleTimeout)
@@ -234,8 +230,9 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	usageTracker := newStreamUsageTracker(promptTok)
 	accRunes := 0
 
+	headerSent := false
 	writeFailed := false
-	emit := func(eventName string, data map[string]any) bool {
+	writeSSEEvent := func(eventName string, data map[string]any) bool {
 		if writeFailed {
 			return false
 		}
@@ -256,15 +253,33 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		}
 		return true
 	}
-
-	emit("message_start", map[string]any{
-		"type": "message_start",
-		"message": map[string]any{
-			"id": msgID, "type": "message", "role": "assistant", "model": modelName,
-			"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-			"usage": map[string]any{"input_tokens": promptTok, "output_tokens": 0},
-		},
-	})
+	ensureStarted := func() bool {
+		if headerSent {
+			return !writeFailed
+		}
+		setSSEHeaders(w)
+		setGatewayAttemptHeaders(w, target.NodeID, mode)
+		refreshStreamDeadline(w)
+		w.WriteHeader(http.StatusOK)
+		headerSent = true
+		return writeSSEEvent("message_start", map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"id": msgID, "type": "message", "role": "assistant", "model": modelName,
+				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
+				"usage": map[string]any{"input_tokens": promptTok, "output_tokens": 0},
+			},
+		})
+	}
+	emit := func(eventName string, data map[string]any) bool {
+		if writeFailed {
+			return false
+		}
+		if !ensureStarted() {
+			return false
+		}
+		return writeSSEEvent(eventName, data)
+	}
 
 	nextBlockIdx := 0
 	openKind := ""
@@ -963,6 +978,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
 	streamErrCode := ""
+	var streamUpErr *UpstreamStatusError
 	sawChoices := false
 	sawNativeToolCalls := false
 	allowFallbackTagParse := !meta.forbidAllTools && len(meta.allowedToolNames) > 0
@@ -1059,6 +1075,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
 						streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, upErr.Message, upErr.ErrorCode
+						streamUpErr = upErr
 					} else {
 						streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, err.Error(), "stream_interrupted"
 					}
@@ -1243,10 +1260,33 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		}
 	}
 
+	// 尚未向客户端发出 HTTP 200 头与 message_start（首有效帧前遇 500 错帧/断流/客户端取消）：
+	// 绝不伪装假 200 或输出半截事件流，立即交回外层执行无缝故障转移或输出真实 HTTP 错误状态码。
+	if !headerSent && (streamStatus != http.StatusOK || r.Context().Err() != nil) {
+		if onBeforeLog != nil {
+			onBeforeLog()
+		}
+		if r.Context().Err() != nil {
+			return false, r.Context().Err()
+		}
+		if streamUpErr != nil {
+			return false, streamUpErr
+		}
+		shouldTrip := !localLimit && (streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout)
+		return false, &UpstreamStatusError{
+			StatusCode:        streamStatus,
+			Message:           redactSecretTextWithLimit(streamErrMsg, 600),
+			ErrorCode:         strings.TrimSpace(streamErrCode),
+			ShouldTripCircuit: shouldTrip,
+			ShouldFailover:    shouldTrip,
+		}
+	}
+
 	if writeFailed || r.Context().Err() != nil {
 		streamStatus = 499
 		streamErrMsg = "客户端在 Anthropic 流式输出途中断开连接"
 		streamErrCode = ""
+		streamUpErr = nil
 	} else if streamStatus != http.StatusOK {
 		errObj := map[string]string{
 			"type":    anthropicErrorType(streamStatus),
@@ -1263,6 +1303,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 			streamStatus = 499
 			streamErrMsg = "客户端在 Anthropic 流式输出途中断开连接"
 			streamErrCode = ""
+			streamUpErr = nil
 		}
 	} else {
 		// 流尾收口：闭合所有活跃及排队工具块，按序刷出暂存文本与未闭合标签扫描残余，最后闭合末块。
@@ -1288,6 +1329,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		emit("message_stop", map[string]any{"type": "message_stop"})
 		if writeFailed {
 			streamStatus, streamErrMsg, streamErrCode = 499, "客户端在 Anthropic 流式输出途中断开连接", ""
+			streamUpErr = nil
 		}
 	}
 
@@ -1305,6 +1347,9 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
 	})
 	if streamStatus != http.StatusOK {
+		if streamUpErr != nil && streamStatus == streamUpErr.StatusCode {
+			return true, streamUpErr
+		}
 		return true, &UpstreamStatusError{
 			StatusCode:        streamStatus,
 			Message:           redactSecretTextWithLimit(streamErrMsg, 600),

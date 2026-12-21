@@ -75,13 +75,15 @@ func (e *RateLimitError) Unwrap() error {
 	return ErrRateLimited
 }
 
-// UpstreamStatusError 表示上游推理服务返回了业务 HTTP 状态码（BUG-87：按状态码分级决定是否触发整卡熔断）。
+// UpstreamStatusError 表示上游推理服务返回了业务 HTTP 状态码（BUG-87：按状态码与引擎故障特征分级决定节点熔断、部署隔离与故障转移）。
 type UpstreamStatusError struct {
-	StatusCode        int
-	Message           string
-	ErrorType         string
-	ErrorCode         string
-	ShouldTripCircuit bool
+	StatusCode           int
+	Message              string
+	ErrorType            string
+	ErrorCode            string
+	ShouldTripCircuit    bool
+	ShouldFailover       bool
+	ShouldTripDeployment bool
 }
 
 func (e *UpstreamStatusError) Error() string {
@@ -218,6 +220,8 @@ type GatewayConfigPatchInput struct {
 // RuntimeTuning 描述单个在线部署的免重启运行期调优配置（覆盖对话、图像、视频、音频四模态）。
 type RuntimeTuning struct {
 	ThinkingMode    string   `json:"thinking_mode,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	ReasoningBudget *int     `json:"reasoning_budget,omitempty"`
 	OverrideClient  bool     `json:"override_client,omitempty"`
 	Temperature     *float64 `json:"temperature,omitempty"`
 	TopP            *float64 `json:"top_p,omitempty"`
@@ -254,6 +258,9 @@ type RouteTarget struct {
 	CUPerHour         float64
 	AccountBalance    float64
 	AvgLatencyMS      float64
+	EngineType        string  // 推断或声明的上游推理引擎（如 llama-server / vllm）
+	ParallelSlots     int     // 部署并行槽位数（0 表示未声明走默认策略，1 表示单槽严格串行）
+	GenerationTPS     float64 // 近期实测解码速率（词元/秒，来自 gateway_requests.timings_generation_tps）
 	Tuning            *RuntimeTuning
 }
 

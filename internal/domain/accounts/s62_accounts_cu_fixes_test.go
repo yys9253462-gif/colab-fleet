@@ -1368,12 +1368,13 @@ func TestS62ManualBatchPartialAndRebuiltGrantAccounting(t *testing.T) {
 // 同账号同时存在付费 GPU、张量处理器（V6E1）与免费 T4（zero_cu_t4=1）时，
 // 免费 T4 排除出燃速与实扣分摊，而 TPU 仍按既定产品约定参与燃速与实扣分摊。
 func TestS62TPUParticipatesWithPaidGPUWhileZeroCUT4Excluded(t *testing.T) {
+	// 包 A 权威费率权重：A100-40GB=11.77、V6E1=3.50，四位小数最大余额法精确分摊 21.08 => 16.2483 / 4.8317。
 	got := DistributeOfficialBurnRate([]rateNode{
 		{ID: "n-free-t4", GPUType: "T4-16GB", CUPerHour: 0, ZeroCUT4: true},
-		{ID: "n-a100", GPUType: "A100-40GB", CUPerHour: 13.08, ZeroCUT4: false},
+		{ID: "n-a100", GPUType: "A100-40GB", CUPerHour: 11.77, ZeroCUT4: false},
 		{ID: "n-v6e1", GPUType: "V6E1", CUPerHour: 0, ZeroCUT4: false},
 	}, 21.08)
-	if got["n-free-t4"] != 0 || got["n-a100"] != 13.08 || got["n-v6e1"] != 8.0 {
-		t.Fatalf("免费 T4 未排除或 TPU 未按约定参与燃速分摊：got=%+v want={n-free-t4:0 n-a100:13.08 n-v6e1:8.0}", got)
+	if got["n-free-t4"] != 0 || got["n-a100"] != 16.2483 || got["n-v6e1"] != 4.8317 {
+		t.Fatalf("免费 T4 未排除或 TPU 未按约定参与燃速分摊：got=%+v want={n-free-t4:0 n-a100:16.2483 n-v6e1:4.8317}", got)
 	}
 }

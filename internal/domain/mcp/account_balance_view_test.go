@@ -66,7 +66,7 @@ func TestMCPAccountBalancesMatchActiveBatchesWithoutWriting(t *testing.T) {
 			{"offset", "high", now.Add(-time.Hour).In(time.FixedZone("plus8", 8*3600)).Format(time.RFC3339), 100},
 			{"normal", "high", now.Add(time.Hour).Format(time.RFC3339), 2},
 		} {
-			add("INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,note) VALUES(?,?,?,?,?,?,'')", b.id, b.acct, b.value, b.value, now.AddDate(0, 0, -2).Format(time.RFC3339), b.expires)
+			add("INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,note,expiry_confirmed) VALUES(?,?,?,?,?,?,'',1)", b.id, b.acct, b.value, b.value, now.AddDate(0, 0, -2).Format(time.RFC3339), b.expires)
 		}
 		call := func(name string, args map[string]any) map[string]any {
 			t.Helper()

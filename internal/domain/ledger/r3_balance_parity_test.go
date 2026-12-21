@@ -41,9 +41,9 @@ func TestR3LedgerSummaryBalanceMatchesAccountsTotalAndDispatchable(t *testing.T)
 		t.Fatalf("插入测试账号失败: %v", err)
 	}
 	_, err = env.store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-		('b-ok', 'acc-act', 400.5, 400.5, ?, ?, '有效批次'),
-		('b-exp', 'acc-act', 200.0, 200.0, ?, ?, '过期批次')`,
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+		('b-ok', 'acc-act', 400.5, 400.5, ?, ?, '有效批次', 1),
+		('b-exp', 'acc-act', 200.0, 200.0, ?, ?, '过期批次', 1)`,
 		nowISO, futureExp, nowISO, pastExp)
 	if err != nil {
 		t.Fatalf("插入测试批次失败: %v", err)
@@ -55,10 +55,10 @@ func TestR3LedgerSummaryBalanceMatchesAccountsTotalAndDispatchable(t *testing.T)
 	if err != nil {
 		t.Fatalf("插入未同步CLI环境失败: %v", err)
 	}
-	// 放 1 张每小时烧 10.0 CU 的活跃卡用于核验续航应基于可调度算力余额而非存储号余额。
+	// 放 1 张归属 acc-act 每小时烧 10.0 CU 的活跃卡用于核验续航（决策 2 方案 A：主续航按最快断卡 400.5/10=40.1h，闲置备用 155.25 CU）。
 	_, err = env.store.SQL.ExecContext(ctx, `
-		INSERT INTO pool_nodes (id, name, source_type, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at)
-		VALUES ('n-burn', '计费卡', 'colab', 'G4-96GB', 10.0, 'running', 'live', ?, ?, ?)`,
+		INSERT INTO pool_nodes (id, name, source_type, account_id, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at)
+		VALUES ('n-burn', '计费卡', 'colab', 'acc-act', 'G4-96GB', 10.0, 'running', 'live', ?, ?, ?)`,
 		nowISO, nowISO, nowISO)
 	if err != nil {
 		t.Fatalf("插入计费节点失败: %v", err)
@@ -85,7 +85,7 @@ func TestR3LedgerSummaryBalanceMatchesAccountsTotalAndDispatchable(t *testing.T)
 	if sum.DispatchableCURemaining != 555.75 {
 		t.Fatalf("可调度余额 dispatchable_cu_remaining 预期 555.75 实际 %.2f", sum.DispatchableCURemaining)
 	}
-	if sum.EstimatedRunwayHours == nil || *sum.EstimatedRunwayHours != 55.6 {
-		t.Fatalf("预计续航应基于可调度余额 555.75/10=55.6h，实际 %+v", sum.EstimatedRunwayHours)
+	if sum.EstimatedRunwayHours == nil || *sum.EstimatedRunwayHours != 40.1 || sum.IdleStandbyCUBalance != 155.25 {
+		t.Fatalf("预计续航应基于在跑账号 acc-act 最短板 400.5/10=40.1h 且闲置备用 155.25 CU，实际 runway=%+v idle=%.2f", sum.EstimatedRunwayHours, sum.IdleStandbyCUBalance)
 	}
 }

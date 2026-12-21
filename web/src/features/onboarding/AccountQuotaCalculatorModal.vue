@@ -6,6 +6,7 @@ import { Calculator, Cpu, Sparkles, Zap } from "lucide-vue-next";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
+import { formatRunwayHoursText } from "@/shared/utils/format";
 import { GPU_TIER_SPECS } from "@/shared/utils/gpuTiers";
 
 const GPU_RATE_SPECS = GPU_TIER_SPECS;
@@ -53,7 +54,7 @@ const runwayRows = computed(() =>
     return {
       ...spec,
       hours,
-      hoursText: hours >= 100 ? `${hours.toFixed(0)} 小时` : `${hours.toFixed(1)} 小时`
+      hoursText: formatRunwayHoursText(hours, { compact: true })
     };
   })
 );
@@ -63,7 +64,13 @@ const modelMatchRows = computed(() =>
     const fits = spec.safeVramGb >= targetVramNeedGb.value;
     const margin = spec.safeVramGb - targetVramNeedGb.value;
     const hours = spec.cuPerHour > 0 ? safeCu.value / spec.cuPerHour : 0;
-    return { ...spec, fits, margin, hours };
+    return {
+      ...spec,
+      fits,
+      margin,
+      hours,
+      hoursText: formatRunwayHoursText(hours, { compact: true })
+    };
   })
 );
 
@@ -173,7 +180,7 @@ function goRaceWithTier(tier: string): void {
         >
           <span class="inline-flex items-center gap-1.5 font-medium">
             <Sparkles class="h-3.5 w-3.5 shrink-0" />
-            最省推荐：<strong>{{ bestFitTier.tier }}</strong>（约 {{ bestFitTier.cuPerHour }} 单元/时，当前预算可跑 {{ bestFitTier.hours.toFixed(1) }} 小时）
+            最省推荐：<strong>{{ bestFitTier.tier }}</strong>（约 {{ bestFitTier.cuPerHour }} 计算单元/时，当前预算可跑 {{ formatRunwayHoursText(bestFitTier.hours) }}）
           </span>
           <button
             type="button"
@@ -212,7 +219,9 @@ function goRaceWithTier(tier: string): void {
                 :label="bestFitTier?.tier === row.tier ? '最省推荐' : row.fits ? '可稳跑' : '显存不足'"
                 size="xs"
               />
-              <span v-else class="shrink-0 whitespace-nowrap font-mono text-[10px] text-nexus-muted num-tabular">{{ row.vramGb }} GB</span>
+              <span v-else class="shrink-0 whitespace-nowrap font-mono text-[10px] text-nexus-muted num-tabular" :title="`真机可用 ${row.usableVramGb.toFixed(2)} GiB · 92% 安全线 ${row.safeVramGb.toFixed(2)} GiB`">
+                可用 {{ row.usableVramGb.toFixed(1) }} GiB（安全 {{ row.safeVramGb.toFixed(1) }}）
+              </span>
             </div>
             <div class="text-[11px] leading-relaxed text-nexus-muted">{{ row.scene }}</div>
           </div>
@@ -220,9 +229,9 @@ function goRaceWithTier(tier: string): void {
           <div class="flex items-end justify-between gap-2 border-t border-nexus-border/70 pt-2.5">
             <div class="min-w-0">
               <div class="font-mono text-base font-semibold text-nexus-text num-tabular">
-                {{ row.hours >= 100 ? `${row.hours.toFixed(0)}h` : `${row.hours.toFixed(1)}h` }}
+                {{ row.hoursText }}
               </div>
-              <div class="whitespace-nowrap font-mono text-[10px] text-nexus-muted">{{ row.cuPerHour }} 单元/时</div>
+              <div class="whitespace-nowrap font-mono text-[10px] text-nexus-muted">{{ row.cuPerHour }} 计算单元/时</div>
             </div>
             <button
               type="button"

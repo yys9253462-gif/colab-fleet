@@ -138,7 +138,7 @@ func TestHTTPRoutesCRUDAuthPKCEAndBatches(t *testing.T) {
 	// 手动插入一条已过期批次，验证 GET /batches 自动归零并不计入可用余额。
 	past := time.Now().UTC().AddDate(0, 0, -2).Format("2006-01-02T15:04:05Z")
 	_, _ = store.SQL.ExecContext(ctx,
-		`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES ('batch-expired-1', ?, 88.0, 88.0, ?, ?, '已过期包')`,
+		`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES ('batch-expired-1', ?, 88.0, 88.0, ?, ?, '已过期包', 1)`,
 		created.ID, past, past,
 	)
 	batchesRec := doReq(http.MethodGet, "/api/accounts/"+created.ID+"/batches", nil, adminToken)

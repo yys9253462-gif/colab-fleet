@@ -107,6 +107,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	var lastErr error
+	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
 	attempted := 0
 	skippedByCircuit := 0
@@ -139,6 +140,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}()
 		if callErr == nil {
 			s.recordNodeSuccessWithToken(cbTok)
+			s.recordDeploymentSuccess(deploymentCircuitKey(target))
 			// 仅反序列化顶层 usage 字段，跳过可能高达 64 MiB 的 data 向量数组，消除全包 map[string]any 内存放大。
 			var usageEnv struct {
 				Usage map[string]any `json:"usage"`
@@ -176,14 +178,24 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
+			lastUpErr = upErr
+			hasMoreTargets := i+1 < len(targets) && attempted < maxAttempts
+			if upErr.ShouldTripDeployment {
+				s.recordDeploymentEngineFailure(r.Context(), deploymentCircuitKey(target), target.NodeID, upErr.Message)
+				if upErr.ShouldFailover && hasMoreTargets {
+					continue
+				}
+			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
+		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
@@ -197,6 +209,17 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-embeddings", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
+		writeUpstreamStatusError(w, lastUpErr)
+		return
+	}
+
 	errMsg := "向量嵌入上游全部候选节点不可用"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -206,6 +229,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
+	setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 

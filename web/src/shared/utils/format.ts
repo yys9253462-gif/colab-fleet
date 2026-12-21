@@ -26,6 +26,28 @@ export function formatCuRate(value: number | null | undefined): string {
 }
 
 /**
+ * 统一格式化预计续航小时数（全站杜绝微额正续航 0 < hours < 0.05 被四舍五入误显为 0.0 小时）
+ */
+export function formatRunwayHoursText(
+  hours: number | null | undefined,
+  options: { compact?: boolean } = {}
+): string {
+  if (hours === null || hours === undefined || !Number.isFinite(hours)) {
+    return "--";
+  }
+  if (hours <= 0) {
+    return "0 小时";
+  }
+  if (hours < 0.1) {
+    return "不足 0.1 小时";
+  }
+  if (options.compact && hours >= 100) {
+    return `${Math.round(hours)} 小时`;
+  }
+  return `${hours.toFixed(1)} 小时`;
+}
+
+/**
  * 格式化显存容量（GB）
  */
 export function formatVram(gb: number | null | undefined, digits = 1): string {

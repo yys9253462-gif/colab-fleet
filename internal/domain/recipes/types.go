@@ -34,6 +34,10 @@ type VRAMMatrixRequest struct {
 	BatchSize               int     `json:"batch_size,omitempty" default:"1" doc:"并发批次大小"`
 	ExtraOverheadGB         float64 `json:"extra_overhead_gb" required:"false" doc:"额外运行时显存开销（GB）"`
 	EstimatedDiskGB         float64 `json:"estimated_disk_gb,omitempty" doc:"预计模型权重磁盘占用 GB（未传时按配方回填或默认 35）"`
+	GPULayers               *int    `json:"gpu_layers,omitempty" doc:"可选 llama-server 显卡卸载层数（-ngl）"`
+	Resolution              string  `json:"resolution,omitempty" doc:"可选生图或视频分辨率（如 1024x1024）"`
+	Frames                  int     `json:"frames,omitempty" doc:"可选视频生成帧数"`
+	GPUMemoryUtilization    float64 `json:"gpu_memory_utilization,omitempty" doc:"可选 vLLM 显存预留池占比（0.05~0.99）"`
 }
 
 // VRAMBreakdown 描述显存需求的分项明细。
@@ -49,6 +53,7 @@ type GPUTierEvaluation struct {
 	Label        string  `json:"label"`
 	Architecture string  `json:"architecture"`
 	VRAMGB       float64 `json:"vram_gb"`
+	UsableVRAMGB float64 `json:"usable_vram_gb"`
 	CUPerHour    float64 `json:"cu_per_hour"`
 	VRAMRatio    float64 `json:"vram_ratio"`
 	VRAMPercent  float64 `json:"vram_percent"`
@@ -231,6 +236,8 @@ type RuntimeTuningConfig struct {
 	PresencePenalty *float64 `json:"presence_penalty,omitempty"`
 	MaxTokens       *int     `json:"max_tokens,omitempty"`
 	ThinkingMode    string   `json:"thinking_mode,omitempty"`
+	ReasoningEffort *string  `json:"reasoning_effort,omitempty"`
+	ReasoningBudget *int     `json:"reasoning_budget,omitempty"`
 	OverrideClient  bool     `json:"override_client,omitempty"`
 	// 跨模态通用参数
 	Steps         *int     `json:"steps,omitempty"`

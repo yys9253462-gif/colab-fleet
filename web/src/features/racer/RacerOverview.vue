@@ -37,7 +37,7 @@ const metrics = computed(() => {
     {
       id: "accounts", icon: Users, label: "可用算力账号",
       value: props.accountsFailed ? "—" : props.accounts, unit: props.accountsFailed ? "" : "个空闲",
-      note: props.accountsFailed ? "账号列表读取失败" : `本轮参与 ${props.participating} 个 · 约 ${formatBalance.format(props.balance)} CU`,
+      note: props.accountsFailed ? "账号列表读取失败" : `本轮参与 ${props.participating} 个 · 约 ${formatBalance.format(props.balance)} 计算单元`,
       loading: props.accountsLoading, to: "/accounts"
     },
     {

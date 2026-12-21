@@ -2,9 +2,10 @@
 import { computed } from "vue";
 import type { components } from "@/shared/api/schema.generated";
 import { formatDuration, formatShortTime } from "@/shared/utils/format";
-import { cloudNodeExpiryAt, displayNodeStart, parseNodeCreatedAt } from "./nodeRelease";
+import { cloudNodeExpiryAt, displayNodeStart, isFreeZeroCuT4Node, parseNodeCreatedAt } from "./nodeRelease";
 
 const props = defineProps<{ node: components["schemas"]["PoolNodeOut"]; nowMs: number; showHostStart?: boolean }>();
+const isFreeT4 = computed(() => isFreeZeroCuT4Node(props.node));
 const expiry = computed(() => {
   const at = cloudNodeExpiryAt(props.node, props.nowMs);
   if (at == null) return null;
@@ -17,7 +18,13 @@ const recordedStartTime = computed(() => formatShortTime(parseNodeCreatedAt(prop
 <template>
   <span v-if="showHostStart && expiry">承载显卡{{ expiry.source === 'estimate' ? '估算开卡' : '开卡' }} {{ expiry.start }}</span>
   <span v-else-if="showHostStart && node.source_type === 'colab' && ['running', 'warm'].includes(node.status)">承载显卡纳管 {{ recordedStartTime }}</span>
-  <span v-if="expiry" :title="`开卡满 24 小时（${expiry.time}）为估算值，实际回收时间由云端决定`">
+  <span
+    v-if="isFreeT4 && node.source_type === 'colab' && ['running', 'warm'].includes(node.status)"
+    title="免费零计算单元 T4 会话由谷歌云端动态回收，通常短于付费显卡 24 小时上限，不按付费 24 小时计费"
+  >
+    免费 T4 会话 · 回收时长由云端动态决定（非 24 小时保障）
+  </span>
+  <span v-else-if="expiry" :title="`开卡满 24 小时（${expiry.time}）为估算值，实际回收时间由云端决定`">
     距自动销卡还剩
     <span
       class="num-tabular font-medium"

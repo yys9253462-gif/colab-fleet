@@ -60,11 +60,91 @@ func RunwayHours(balance, rate float64) *float64 {
 	return &hours
 }
 
+// EstimateInflightCU 根据上次官方同步观测时间与当前燃速，估算「上次官方同步至今」的在途未出账消耗。
+// 为防止休眠、停机或历史测试夹具的陈旧观测时间将有效余额倒扣归零，单次在途窗口上限封顶为 2 小时。
+func EstimateInflightCU(lastObservedAt string, burnRate float64, now time.Time) float64 {
+	rate := Round(burnRate)
+	if rate <= 0 {
+		return 0
+	}
+	obsAt, ok := core.ParseUTCTimestamp(lastObservedAt)
+	if !ok {
+		return 0
+	}
+	elapsed := now.UTC().Sub(obsAt)
+	if elapsed <= 0 {
+		return 0
+	}
+	if elapsed > 2*time.Hour {
+		elapsed = 2 * time.Hour
+	}
+	return Round(elapsed.Hours() * rate)
+}
+
+// RunwayHoursWithBatches 结合 90 天批次到期硬截断与在途消耗估算，模拟账号或单卡按 burnRatePerHour 持续运行的真实可用时长（小时）。
+// 仅对 ExpiryConfirmed==true 的批次按先到期先扣（FIFO）执行到期截断；未确认到期日的自动同步批次严禁被 90 天假到期日清零或截断。
+func RunwayHoursWithBatches(batches Batches, fallbackBalance float64, burnRatePerHour float64, inflightCU float64, now time.Time) *float64 {
+	rate := Round(burnRatePerHour)
+	if rate <= 0 {
+		return nil
+	}
+	nowUTC := now.UTC()
+	inflight := Round(sanitizeNonNegative(inflightCU))
+	if len(batches) == 0 {
+		eff := sanitizeNonNegative(Round(sanitizeNonNegative(fallbackBalance)) - inflight)
+		return RunwayHours(eff, rate)
+	}
+
+	cp := make(Batches, len(batches))
+	copy(cp, batches)
+	cp.Prepare(nowUTC)
+	if inflight > 0 {
+		cp.Deduct(inflight)
+	}
+
+	var elapsedHours float64
+	for _, b := range cp {
+		rem := sanitizeNonNegative(b.RemainingCU)
+		if rem <= 0 || b.expired {
+			continue
+		}
+		needHours := rem / rate
+		if b.ExpiryConfirmed && !b.expires.IsZero() {
+			limitHours := b.expires.Sub(nowUTC).Hours()
+			windowHours := limitHours - elapsedHours
+			if windowHours <= 0 {
+				// 前序批次消耗完毕时，该已确认批次已到期作废。
+				continue
+			}
+			elapsedHours += min(needHours, windowHours)
+		} else {
+			// 未确认到期日或无到期日批次，不按假到期日硬截断。
+			elapsedHours += needHours
+		}
+	}
+
+	if math.IsNaN(elapsedHours) || math.IsInf(elapsedHours, 0) {
+		return nil
+	}
+	if elapsedHours <= 0 {
+		zero := 0.0
+		return &zero
+	}
+	if elapsedHours >= 0.1 {
+		elapsedHours = math.Round(elapsedHours*10) / 10
+	} else {
+		elapsedHours = max(0.0001, Round(elapsedHours))
+	}
+	return &elapsedHours
+}
+
 // Batch 保留原始授信，下次对账可按原到期日回补。内部标记仅用于本次事务。
+// ExpiryConfirmed 区分「管理员手工确认到期日（true）」与「官方自动同步盲写参考到期日（false）」。
 type Batch struct {
 	ID, GrantedAt, ExpiresAt, Note string
 	GrantedCU, RemainingCU         float64
 	DaysLeft                       int
+	ExpiryConfirmed                bool
 
 	expires, granted                                    time.Time
 	expired, timeChanged, amountChanged, grantedChanged bool
@@ -99,6 +179,13 @@ func (b *Batch) prepare(now time.Time) {
 	normalized := end.Format(time.RFC3339Nano)
 	b.timeChanged = normalized != b.ExpiresAt
 	b.ExpiresAt = normalized
+	// 仅对管理员确认过真实到期日的批次（ExpiryConfirmed==true）执行到期静默清零与临期倒计时；
+	// 对官方自动同步盲写 +90 天的未确认批次，严禁清零有效余额或误报临期。
+	if !b.ExpiryConfirmed {
+		b.expired = false
+		b.DaysLeft = 0
+		return
+	}
 	b.expired = !end.After(now)
 	if b.expired {
 		if b.RemainingCU > 0 {
@@ -113,33 +200,50 @@ func (b *Batch) prepare(now time.Time) {
 }
 
 // Prepare 将原始批次按同一时刻核算并排序，使用完毕后由事务决定是否保存。
+// 已确认到期日的批次优先按到期日升序排列（先到期先扣），未确认或无到期日的批次排在其后。
 func (bs Batches) Prepare(now time.Time) {
 	for i := range bs {
 		bs[i].prepare(now)
 	}
 	slices.SortFunc(bs, func(a, b Batch) int {
-		if a.expires.IsZero() != b.expires.IsZero() {
-			if a.expires.IsZero() {
-				return 1
+		aHasConfirmedExp := a.ExpiryConfirmed && !a.expires.IsZero()
+		bHasConfirmedExp := b.ExpiryConfirmed && !b.expires.IsZero()
+		if aHasConfirmedExp != bHasConfirmedExp {
+			if aHasConfirmedExp {
+				return -1
 			}
-			return -1
+			return 1
 		}
-		return cmp.Or(a.expires.Compare(b.expires), a.granted.Compare(b.granted), cmp.Compare(a.ID, b.ID))
+		if aHasConfirmedExp {
+			return cmp.Or(a.expires.Compare(b.expires), a.granted.Compare(b.granted), cmp.Compare(a.ID, b.ID))
+		}
+		return cmp.Or(a.granted.Compare(b.granted), a.expires.Compare(b.expires), cmp.Compare(a.ID, b.ID))
 	})
 }
 
 // Totals 仅在完全没有批次时保留裸余额。已有批次全部过期或耗尽时余额为零。
+// 临期总额仅统计已确认到期日且在 14 天预警窗口内的有效批次。
 func (bs Batches) Totals(fallback float64) (active, soon float64) {
 	if len(bs) == 0 {
 		return Round(sanitizeNonNegative(fallback)), 0
 	}
 	for _, b := range bs {
 		active += sanitizeNonNegative(b.RemainingCU)
-		if !b.expires.IsZero() && b.DaysLeft <= ExpiringSoonDays {
+		if b.ExpiryConfirmed && !b.expired && !b.expires.IsZero() && b.DaysLeft <= ExpiringSoonDays {
 			soon += sanitizeNonNegative(b.RemainingCU)
 		}
 	}
 	return Round(active), Round(soon)
+}
+
+// HasUnconfirmedExpiry 判断账号是否存在剩余计算单元大于 0 且到期日尚未手工确认的批次。
+func (bs Batches) HasUnconfirmedExpiry() bool {
+	for _, b := range bs {
+		if !b.ExpiryConfirmed && sanitizeNonNegative(b.RemainingCU) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (bs Batches) NeedsWrite(balance, active float64) bool {

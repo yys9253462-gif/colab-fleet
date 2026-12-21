@@ -39,7 +39,15 @@ const DeployWizardModal = defineAsyncComponent(lazyModule("DeployWizardModal", (
 const ImportRecipeModal = defineAsyncComponent(lazyModule("ImportRecipeModal", () => import("./ImportRecipeModal.vue")));
 const ModelCompareDrawer = defineAsyncComponent(lazyModule("ModelCompareDrawer", () => import("./ModelCompareDrawer.vue")));
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
-import { defaultVramGb, VRAM_SAFE_FRACTION, triggerJsonDownload } from "./vramEstimate";
+import {
+  calcMinVramGbForRacer,
+  defaultVramGb,
+  isVllmRecipe,
+  recommendedRacerTiersForVram,
+  VRAM_SAFE_FRACTION,
+  triggerJsonDownload
+} from "./vramEstimate";
+import { resolveEffectiveNodeVramGb } from "@/shared/utils/gpuTiers";
 import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";
 import RecipeFilterBar from "./RecipeFilterBar.vue";
 import {
@@ -185,7 +193,15 @@ const currentGuideNode = computed(() => {
   return onlineNodes.value[0] ?? null;
 });
 
-const maxActiveVramGb = computed(() => currentGuideNode.value?.vram_total_gb ?? 0);
+const maxActiveVramGb = computed(() =>
+  currentGuideNode.value
+    ? resolveEffectiveNodeVramGb(
+        currentGuideNode.value.gpu_type,
+        currentGuideNode.value.source_type,
+        currentGuideNode.value.vram_total_gb
+      )
+    : 0
+);
 
 const {
   controls, onlyFitCurrentGpu, recentCustomId, starredSet, filteredRecipes, getVramFit,
@@ -238,14 +254,11 @@ function toggleCompare(rec: RecipeOut): void {
 }
 
 function goRaceForRecipe(rec: RecipeOut): void {
-  const targetVram = Math.ceil(defaultVramGb(rec) || 24);
+  const required = defaultVramGb(rec) || 24;
+  const vllm = isVllmRecipe(rec);
+  const targetVram = calcMinVramGbForRacer(required, vllm);
   draftStore.setRacerDraft({
-    gpuTiers:
-      targetVram > 40
-        ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
-        : targetVram > 24
-        ? ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
-        : [rec.default_gpu || "L4-24GB", "A100-40GB"],
+    gpuTiers: recommendedRacerTiersForVram(required, rec.default_gpu, vllm),
     minVramGb: targetVram,
     sourceLabel: `模型「${rec.name}」`
   });
@@ -462,7 +475,11 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
             class="reference-budget"
             :tone="guidePriority(currentGuideNode) ? 'warning' : 'success'"
             dot
-            :label="`${currentGuideNode.gpu_type} · 空卡安全线 ${(currentGuideNode.vram_total_gb * VRAM_SAFE_FRACTION).toFixed(1)} GB`"
+            :label="
+              currentGuideNode.vram_used_gb > 0.5
+                ? `${currentGuideNode.gpu_type} · 安全线 ${(maxActiveVramGb * VRAM_SAFE_FRACTION).toFixed(1)} GiB（已占 ${currentGuideNode.vram_used_gb.toFixed(1)} GB）`
+                : `${currentGuideNode.gpu_type} · 空卡安全线 ${(maxActiveVramGb * VRAM_SAFE_FRACTION).toFixed(1)} GiB`
+            "
           />
           <span v-if="!currentGuideNode && !onlineNodes.length" class="text-nexus-muted">当前暂无在线显卡，部署前请先抢卡或纳管自有主机</span>
           <button
@@ -545,10 +562,10 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
         :key="rec.id"
         :recipe="rec"
         :category-label="CATEGORY_LABEL_MAP[rec.category] || rec.category"
-        :fit-level="getVramFit(defaultVramGb(rec)).level"
-        :fit-tone="getVramFit(defaultVramGb(rec)).tone"
-        :fit-label="getVramFit(defaultVramGb(rec)).label"
-        :reference-vram-gb="currentGuideNode?.vram_total_gb || 0"
+        :fit-level="getVramFit(rec).level"
+        :fit-tone="getVramFit(rec).tone"
+        :fit-label="getVramFit(rec).label"
+        :reference-vram-gb="maxActiveVramGb"
         :running-count="getRunningDepsForRecipe(rec).length"
         :starred="starredSet.has(rec.id)"
         :compared="compareIds.includes(rec.id)"

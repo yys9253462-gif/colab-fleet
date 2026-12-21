@@ -37,9 +37,9 @@ func TestR7LedgerTinyBalanceCSVOver50AndLikeEscape(t *testing.T) {
 		t.Fatalf("插入微额账号失败：%v", err)
 	}
 	_, err = env.store.SQL.ExecContext(ctx, `
-		INSERT INTO pool_nodes (id, name, source_type, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at) VALUES
-			('n-r7-pos', '计费卡', 'colab', 'L4-24GB', 6.5, 'running', 'live', ?, ?, ?),
-			('n-r7-neg', '异常零卡', 'colab', 'T4-16GB', -2.0, 'running', 'live', ?, ?, ?)
+		INSERT INTO pool_nodes (id, name, source_type, account_id, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at) VALUES
+			('n-r7-pos', '计费卡', 'colab', 'acc-r7-tiny', 'L4-24GB', 6.5, 'running', 'live', ?, ?, ?),
+			('n-r7-neg', '异常零卡', 'colab', 'acc-r7-tiny', 'T4-16GB', -2.0, 'running', 'live', ?, ?, ?)
 	`, nowISO, nowISO, nowISO, nowISO, nowISO, nowISO)
 	if err != nil {
 		t.Fatalf("插入测试节点失败：%v", err)
@@ -137,11 +137,11 @@ func TestR7PreflightExcludesInactiveAccountsAndInvalidatesCacheImmediately(t *te
 		t.Fatalf("插入未上报 CLI 环境失败：%v", err)
 	}
 	_, err = env.store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-			('b-pf-act', 'acc-pf-active', 10.0, 10.0, ?, ?, '活跃临期'),
-			('b-pf-pau', 'acc-pf-paused', 40.0, 40.0, ?, ?, '暂停号临期应忽略'),
-			('b-pf-frz', 'acc-pf-frozen', 30.0, 30.0, ?, ?, '冻结号临期应忽略'),
-			('b-pf-uns', 'acc-pf-unsynced', 25.0, 25.0, ?, ?, '未上报号临期应忽略')
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+			('b-pf-act', 'acc-pf-active', 10.0, 10.0, ?, ?, '活跃临期', 1),
+			('b-pf-pau', 'acc-pf-paused', 40.0, 40.0, ?, ?, '暂停号临期应忽略', 1),
+			('b-pf-frz', 'acc-pf-frozen', 30.0, 30.0, ?, ?, '冻结号临期应忽略', 1),
+			('b-pf-uns', 'acc-pf-unsynced', 25.0, 25.0, ?, ?, '未上报号临期应忽略', 1)
 	`, nowISO, soonExp, nowISO, soonExp, nowISO, soonExp, nowISO, soonExp)
 	if err != nil {
 		t.Fatalf("插入临期测试批次失败：%v", err)

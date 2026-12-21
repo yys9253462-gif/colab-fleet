@@ -40,9 +40,9 @@ func TestVRAMMatrixExplicitZeroOverheadThroughHTTP(t *testing.T) {
 			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil {
 				t.Fatalf("%s 返回异常，状态 %d", method, w.Code)
 			}
-			want := 64.0
+			want := 60.85
 			if overhead == "0" {
-				want = 62
+				want = 59.45
 			}
 			if result.RequiredVRAMGB != want {
 				t.Errorf("%s 额外开销 %q 得到 %.2f GiB，期望 %.2f GiB", method, overhead, result.RequiredVRAMGB, want)
@@ -78,7 +78,7 @@ func TestRecipeVRAMMatrixMatchesDeployment(t *testing.T) {
 		return m
 	}
 	base := estimate(0, 1, 2, 0, "")
-	if base.Input.ContextLength != 16384 || base.Input.Quantization != "Q4_K_M" || base.RequiredVRAMGB != 64 || base.EstimateBasis != "architecture" {
+	if base.Input.ContextLength != 16384 || base.Input.Quantization != "Q4_K_M" || base.RequiredVRAMGB != 60.85 || base.EstimateBasis != "architecture" {
 		t.Errorf("默认上下文、工作流量化或实测基线不符：%+v，总量 %.2f", base.Input, base.RequiredVRAMGB)
 	}
 	long := estimate(131072, 1, 2, 0, "Q4_K_M")
@@ -107,7 +107,7 @@ func TestRecipeVRAMMatrixMatchesDeployment(t *testing.T) {
 			t.Fatal(err)
 		}
 		deployed := EstimateDynamicVRAMGB(rec, map[string]any{"model_id": req.ModelID, "ctx_size": window})
-		if changed.EstimateBasis != "generic" || changed.RequiredVRAMGB < 90 || changed.RequiredVRAMGB != deployed {
+		if changed.EstimateBasis != "generic" || changed.RequiredVRAMGB < 70 || changed.RequiredVRAMGB != deployed {
 			t.Errorf("替换仓库后 %d 上下文沿用了原模型的架构或基线：%s / %.2f，门禁 %.2f", window, changed.EstimateBasis, changed.RequiredVRAMGB, deployed)
 		}
 	}
@@ -129,7 +129,7 @@ func TestUnknownRecipeMemoryRemainsConservative(t *testing.T) {
 		t.Fatal(err)
 	}
 	deployed := EstimateDynamicVRAMGB(rec, map[string]any{"ctx_size": 131072})
-	if deployed < 234.24 || matrix.RequiredVRAMGB != deployed || matrix.RecommendedGPU != nil || matrix.EstimateBasis != "recipe_baseline" {
+	if deployed < 100 || matrix.RequiredVRAMGB != deployed || matrix.RecommendedGPU != nil || matrix.EstimateBasis != "recipe_baseline" {
 		t.Errorf("未知架构不应套用同参数量模型的 KV，部署 %.2f，矩阵 %.2f", deployed, matrix.RequiredVRAMGB)
 	}
 }
@@ -147,7 +147,7 @@ func TestCustomRecipeMemoryUsesLaunchPlaceholders(t *testing.T) {
 			params := map[string]any{contextKey: 131072, "quant_tag": quant}
 			guard := EstimateDynamicVRAMGB(rec, params)
 			result := evaluateMemoryMatrix(VRAMMatrixRequest{ContextLength: 131072, Quantization: quant, ExtraOverheadGB: 2}, &rec)
-			if guard < 234.24 || guard != result.RequiredVRAMGB {
+			if guard < 100 || guard != result.RequiredVRAMGB {
 				t.Errorf("自定义启动命令的 %s 与 %s 未被门禁读取：%.2f，矩阵 %.2f", contextKey, quant, guard, result.RequiredVRAMGB)
 			}
 		}

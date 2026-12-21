@@ -55,6 +55,19 @@ func validateRequestModelName(raw any) (string, string, string) {
 	return clean, "", ""
 }
 
+// setGatewayAttemptHeaders 为命中上游候选节点的响应（含成功、上游错误透传与全候选失败 502 兜底）统一补齐节点与模式追踪头。
+func setGatewayAttemptHeaders(w http.ResponseWriter, nodeID, mode string) {
+	if w == nil {
+		return
+	}
+	if cleanNode := strings.TrimSpace(nodeID); cleanNode != "" {
+		w.Header().Set("X-Nexus-Node-Id", cleanNode)
+	}
+	if cleanMode := strings.TrimSpace(mode); cleanMode != "" {
+		w.Header().Set("X-Nexus-Mode", cleanMode)
+	}
+}
+
 // 在响应头提交前处理调用方取消。单次上游调用自身超时仍按原策略切换节点。
 func (s *Service) finishCanceledRequest(w http.ResponseWriter, r *http.Request, started time.Time, entry GatewayRequestLog) bool {
 	if r.Context().Err() == nil {
@@ -64,6 +77,7 @@ func (s *Service) finishCanceledRequest(w http.ResponseWriter, r *http.Request, 
 	entry.ErrorMessage = "客户端已取消请求"
 	entry.LatencyMS = time.Since(started).Milliseconds()
 	s.LogRequest(context.WithoutCancel(r.Context()), entry)
+	setGatewayAttemptHeaders(w, entry.NodeID, entry.Mode)
 	w.WriteHeader(entry.StatusCode)
 	return true
 }

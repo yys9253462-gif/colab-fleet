@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
-// VRAMNodeCapacity 对应单卡在共存或替换部署后仍需保留的显存。
+// VRAMNodeCapacity 对应单卡在共存或替换部署后仍需保留的显存及后端唯一权威准入裁决字段。
 type VRAMNodeCapacity struct {
 	NodeID                string  `json:"node_id"`
 	TotalVRAMGB           float64 `json:"total_vram_gb"`
@@ -20,9 +21,13 @@ type VRAMNodeCapacity struct {
 	ReplaceOccupiedVRAMGB float64 `json:"replace_occupied_vram_gb"`
 	ActiveDeployments     int     `json:"active_deployments"`
 	LockHolder            string  `json:"lock_holder"`
+	RequiredVRAMGB        float64 `json:"required_vram_gb"`
+	DiskLimitGB           float64 `json:"disk_limit_gb"`
+	HardwareBlockReason   string  `json:"hardware_block_reason,omitempty"`
+	AllowForceOverride    bool    `json:"allow_force_override"`
 }
 
-func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest, resp VRAMMatrixResponse) (VRAMMatrixResponse, error) {
+func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest, rec *RecipeOut, resp VRAMMatrixResponse) (VRAMMatrixResponse, error) {
 	if !req.IncludeNodeCapacity {
 		return resp, nil
 	}
@@ -60,11 +65,48 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 	if err != nil {
 		return VRAMMatrixResponse{}, err
 	}
+
+	// 准备与矩阵评估完全同源的配方参数与目标模型，为每个在线节点产出单一权威准入字段。
+	effectiveInput := resp.Input
+	useRecipeBaseline := rec != nil && (rec.ParamsB <= 0 || math.Abs(effectiveInput.ModelParamsB-rec.ParamsB) <= 0.5)
+	var recipeParams map[string]any
+	var targetModel string
+	var isVLLMEngine bool
+	if useRecipeBaseline && rec != nil {
+		recipeParams = buildMatrixRecipeParams(*rec, effectiveInput)
+		targetModel = resolveModelName(*rec, recipeParams)
+		isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
+	} else {
+		targetModel = strings.TrimSpace(effectiveInput.ModelID)
+		if rec != nil {
+			if targetModel == "" {
+				targetModel = resolveModelName(*rec, nil)
+			}
+			isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
+		} else {
+			isVLLMEngine = !strings.Contains(strings.ToLower(targetModel), "gguf")
+		}
+	}
+
 	for _, n := range nodes {
+		usableVRAM := EffectiveNodeUsableVRAMGB(n.GPUType, n.SourceType, n.VRAMTotalGB)
+		nodeRequired := resp.RequiredVRAMGB
+		if useRecipeBaseline && rec != nil {
+			b, _ := recipeMemoryForTargetVRAM(*rec, recipeParams, effectiveInput.BatchSize, effectiveInput.ExtraOverheadGB, usableVRAM)
+			nodeRequired = b.totalGB()
+		}
+		hwBlock := checkGPUArchitectureBlock(n.GPUType, rec, recipeParams, targetModel, isVLLMEngine, effectiveInput.Quantization)
 		resp.NodeCapacities = append(resp.NodeCapacities, VRAMNodeCapacity{
-			NodeID: n.ID, TotalVRAMGB: n.VRAMTotalGB, OccupiedVRAMGB: n.OccupiedVRAMGB,
-			ReplaceOccupiedVRAMGB: n.ReplaceOccupiedVRAMGB, ActiveDeployments: n.ActiveDepCount,
-			LockHolder: n.LockHolder,
+			NodeID:                n.ID,
+			TotalVRAMGB:           n.VRAMTotalGB,
+			OccupiedVRAMGB:        n.OccupiedVRAMGB,
+			ReplaceOccupiedVRAMGB: n.ReplaceOccupiedVRAMGB,
+			ActiveDeployments:     n.ActiveDepCount,
+			LockHolder:            n.LockHolder,
+			RequiredVRAMGB:        nodeRequired,
+			DiskLimitGB:           roundTo(effectiveNodeDiskLimitGB(n), 1),
+			HardwareBlockReason:   hwBlock,
+			AllowForceOverride:    hwBlock == "",
 		})
 	}
 	return resp, nil
@@ -78,7 +120,7 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 // queryCapacityNodes 的 excludeLocked 为 true 时（自动选卡）排除已被独占认领（lock_holder 非空）的节点。
 func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeID string, excludeLocked bool) ([]candidateNode, error) {
 	query := `SELECT n.id, n.name, n.gpu_type, COALESCE(n.source_type, 'colab'), n.vram_total_gb, COALESCE(n.vram_used_gb,0),
-	n.disk_total_gb, n.status, n.mode, n.created_at, TRIM(COALESCE(n.lock_holder,'')),
+	n.disk_total_gb, COALESCE(n.disk_used_gb,0), n.status, n.mode, n.created_at, TRIM(COALESCE(n.lock_holder,'')),
 	COALESCE(d.id,''), COALESCE(d.params_json,'{}'), COALESCE(r.id,''), COALESCE(r.category,''),
 	COALESCE(r.builtin,0), COALESCE(r.estimated_vram_gb,0), COALESCE(r.model_repo,''),
 	COALESCE(r.params_b,0), COALESCE(r.default_quant,''), COALESCE(r.workflow_json,'{}'), COALESCE(r.extracted_params_json,'[]')
@@ -109,7 +151,7 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 		var rec RecipeOut
 		var depID, paramsJSON, workflowJSON, defaultsJSON string
 		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.SourceType, &n.VRAMTotalGB, &n.VRAMUsedGB,
-			&n.DiskTotalGB, &n.Status, &n.Mode, &n.CreatedAt, &n.LockHolder, &depID, &paramsJSON, &rec.ID, &rec.Category,
+			&n.DiskTotalGB, &n.DiskUsedGB, &n.Status, &n.Mode, &n.CreatedAt, &n.LockHolder, &depID, &paramsJSON, &rec.ID, &rec.Category,
 			&rec.Builtin, &rec.EstimatedVRAMGB, &rec.ModelRepo, &rec.ParamsB, &rec.DefaultQuant, &workflowJSON, &defaultsJSON); err != nil {
 			return nil, err
 		}
@@ -126,21 +168,27 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 			var params map[string]any
 			if rec.ID != "" && json.Unmarshal([]byte(paramsJSON), &params) == nil && json.Unmarshal([]byte(workflowJSON), &rec.WorkflowJSON) == nil &&
 				json.Unmarshal([]byte(defaultsJSON), &rec.ExtractedParams) == nil {
-				gb := EstimateDynamicVRAMGB(rec, params)
-				isPoolReserve := isPoolReservingEngine(rec)
+				nodeUsable := EffectiveNodeUsableVRAMGB(current.GPUType, current.SourceType, current.VRAMTotalGB)
+				gb := EstimateDynamicVRAMGBForTarget(rec, params, nodeUsable)
+				isPoolReserve := isPoolReservingEngine(rec, params)
+				effectiveOcc := gb
+				var poolCap float64
 				if isPoolReserve {
 					acc.anyVLLM = true
+					poolCap = estimatePoolReserveCapGB(rec, params, gb, nodeUsable)
+					// 无论该预留池部署处于 starting/downloading 还是 running，共存口径一律计入整卡预留池，彻底堵死并发双 OOM。
+					effectiveOcc = maxFloat(gb, poolCap)
 				}
-				acc.knownTotal += gb
+				acc.knownTotal += effectiveOcc
 				if depID == excludeID {
 					acc.excludedFound = true
 					acc.excludedKnown += gb
 					acc.excludedIsVLLM = isPoolReserve
 					if isPoolReserve {
-						acc.excludedPoolCap += estimatePoolReserveCapGB(rec, params, gb, current.VRAMTotalGB)
+						acc.excludedPoolCap += poolCap
 					}
 				} else {
-					acc.remainingKnown += gb
+					acc.remainingKnown += effectiveOcc
 					if isPoolReserve {
 						acc.remainingHasVLLM = true
 					}
@@ -166,43 +214,39 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 }
 
 // isPoolReservingEngine 识别按整卡比例预留显存缓存池的引擎（vLLM 默认预留 ~90%、drama3_sglang_omni 预留 62%+20%=82%）。
-// 这类引擎实测显存常高于静态 estimated_vram_gb，全量替换或唯一部署重配时不得将预留池差额误判为自有主机外部占用。
-func isPoolReservingEngine(rec RecipeOut) bool {
-	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM) {
+// 显式接收部署 params，避免自定义配方通过 params 覆写 model_id/pipeline_kind 为 Drama-3 时被漏判（P2-2）；
+// 对未声明 workflow_json.engine 的裸非内置自定义记录不妄加 90% 整卡预留池，保持轻量自定义测试与模型共存兼容。
+func isPoolReservingEngine(rec RecipeOut, params map[string]any) bool {
+	if isDrama3SM80Only(rec, params) {
 		return true
 	}
-	return isDrama3SM80Only(rec, nil)
+	if ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) {
+		return false
+	}
+	if rec.Builtin {
+		return true
+	}
+	return strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "engine", ""), string(catalog.EngineVLLM))
 }
 
-// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/Drama-3）单实例在显卡上的最大可回收预留上限（GB）。
-func estimatePoolReserveCapGB(rec RecipeOut, params map[string]any, knownGB, totalVRAMGB float64) float64 {
-	if totalVRAMGB <= 0 {
+// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/Drama-3）单实例在显卡上的最大可回收预留上限（GiB）。
+func estimatePoolReserveCapGB(rec RecipeOut, params map[string]any, knownGB, usableVRAMGB float64) float64 {
+	if usableVRAMGB <= 0 {
 		return knownGB
 	}
 	if isDrama3SM80Only(rec, params) {
-		return maxFloat(knownGB, totalVRAMGB*0.82)
+		return roundTo(maxFloat(knownGB, usableVRAMGB*Drama3PoolFraction), 2)
 	}
-	util := 0.90
-	if raw, ok := params["gpu_memory_utilization"]; ok {
-		if f, okF := toFloat(raw); okF && f > 0.05 && f <= 0.99 {
-			util = f
-		}
-	} else if rec.WorkflowJSON != nil {
-		if raw, ok := rec.WorkflowJSON["gpu_memory_utilization"]; ok {
-			if f, okF := toFloat(raw); okF && f > 0.05 && f <= 0.99 {
-				util = f
-			}
-		}
-	}
-	return maxFloat(knownGB, totalVRAMGB*util)
+	util := resolveVLLMMemUtil(rec, params)
+	return roundTo(maxFloat(knownGB, usableVRAMGB*util), 2)
 }
 
 type nodeCapAccum struct {
 	totalActiveDeps     int
-	knownTotal          float64
-	remainingKnown      float64
-	excludedKnown       float64
-	excludedPoolCap     float64
+	knownTotal          float64 // 全部活跃部署在共存口径下的有效占用（含 vLLM/Drama-3 预留池）
+	remainingKnown      float64 // 除被排除部署外其余活跃部署的有效占用（含预留池）
+	excludedKnown       float64 // 被排除部署的单序列动态估值
+	excludedPoolCap     float64 // 被排除预留池部署的可回收预留上限
 	excludedFound       bool
 	excludedIsVLLM      bool
 	excludedUnknown     bool
@@ -214,77 +258,80 @@ type nodeCapAccum struct {
 
 // finalizeNodeCapacity 汇总节点在共存、原地重配与全量替换三种场景下的不可回收显存占用：
 //  1. 节点无活跃本站部署时，遥测显存均视为外部未归属占用，共存与替换模式一律保留；
-//  2. 自有 SSH 主机上若所有活跃本站部署均为已知非 vLLM 引擎，实测显存超出本站理论总占用的部分视为非本站外部程序占用，
-//     在替换部署或唯一部署原地重配时严格保留，严禁直接归零导致真机爆显存；
-//  3. Colab 专享卡（或含 vLLM 默认 90% 预留缓存池/未知历史部署）在全量替换或唯一部署原地重配时完整回收本站显存；
-//  4. 多模型共存或同卡保留其他部署时，严格依据剩余实测与动态预估显存把关，防止超配爆显存。
+//  2. 自有 SSH 主机上若全部活跃部署均已知（含 vLLM / Drama-3 预留池），实测显存超出本站最大预留总上限（acc.knownTotal）的部分
+//     视为非本站外部程序占用，在替换或单部署重配时严格保留，杜绝含 vLLM 时外部占用被归零（P2-1）；
+//  3. 多模型共存（不替换）时，已将所有活跃（含 starting/downloading）vLLM/Drama-3 预留池纳入 acc.knownTotal，
+//     并与实时遥测取较大值，彻底阻断启动期双 vLLM 并发放行引发双 OOM；
+//  4. 同卡多部署共存下的原地重配（含双 vLLM 重配），统一按被重配部署的实际可回收上限 releaseCap 扣减，消除幽灵占用。
 func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 	measured := maxFloat(0, node.VRAMUsedGB)
+	usableTotal := EffectiveNodeUsableVRAMGB(node.GPUType, node.SourceType, node.VRAMTotalGB)
 	if acc.totalActiveDeps == 0 {
-		node.OccupiedVRAMGB = measured
-		node.ReplaceOccupiedVRAMGB = measured
+		node.OccupiedVRAMGB = roundTo(measured, 2)
+		node.ReplaceOccupiedVRAMGB = roundTo(measured, 2)
 		node.KnownActiveVRAMGB = 0
 		node.HasUnknownActiveDep = false
 		return
 	}
 	if acc.excludedFound {
-		node.KnownActiveVRAMGB = acc.remainingKnown
+		node.KnownActiveVRAMGB = roundTo(acc.remainingKnown, 2)
 		node.HasUnknownActiveDep = acc.remainingHasUnknown
 	} else {
-		node.KnownActiveVRAMGB = acc.knownTotal
+		node.KnownActiveVRAMGB = roundTo(acc.knownTotal, 2)
 		node.HasUnknownActiveDep = acc.anyUnknown
 	}
 	isSSH := strings.EqualFold(strings.TrimSpace(node.SourceType), "ssh")
 	externalReserve := 0.0
-	if isSSH && !acc.anyVLLM && !acc.anyUnknown {
+	if isSSH && !acc.anyUnknown {
+		// acc.knownTotal 已计入所有 vLLM/Drama-3 预留池上限；超出部分必为非本站外部进程占用，替换与重配时严守保留。
 		externalReserve = roundTo(maxFloat(0, measured-acc.knownTotal), 2)
 	}
 	// 全量替换会清理节点上全部活跃本站部署；自有主机保留非本站外部程序显存占用。
 	node.ReplaceOccupiedVRAMGB = externalReserve
 
-	// 原地重配该节点上唯一的活跃部署：自有主机保留非本站外部显存占用，Colab 云卡或 vLLM 整卡缓存池可完整回收。
+	// 原地重配该节点上唯一的活跃部署：自有主机保留非本站外部显存占用，Colab 云卡完整回收。
 	if acc.excludedFound && node.ActiveDepCount == 0 {
 		node.OccupiedVRAMGB = externalReserve
 		return
 	}
 
-	// 不替换模式（多模型共存）：保留全部活跃部署占用，并与显卡实时遥测取较大值严格预检。
+	// 不替换模式（多模型共存）：保留全部活跃部署（含启动期预留池）并与显卡实时遥测取较大值严格预检。
 	if !acc.excludedFound {
 		if acc.anyUnknown {
 			// 存在缺失配方或参数损坏的历史部署无法估算，禁止自动与其混部。
-			node.OccupiedVRAMGB = maxFloat(measured, acc.knownTotal+node.VRAMTotalGB)
+			node.OccupiedVRAMGB = roundTo(maxFloat(measured, acc.knownTotal+maxFloat(node.VRAMTotalGB, usableTotal)), 2)
 			return
 		}
-		node.OccupiedVRAMGB = maxFloat(acc.knownTotal, measured)
+		node.OccupiedVRAMGB = roundTo(maxFloat(acc.knownTotal, measured), 2)
 		return
 	}
 
 	// 同卡多部署共存下的原地重配（仍保留 node.ActiveDepCount 个其他活跃部署继续运行）。
 	if acc.remainingHasUnknown {
-		node.OccupiedVRAMGB = maxFloat(measured, acc.remainingKnown+node.VRAMTotalGB)
+		node.OccupiedVRAMGB = roundTo(maxFloat(measured, acc.remainingKnown+maxFloat(node.VRAMTotalGB, usableTotal)), 2)
 		return
 	}
-	if (acc.excludedIsVLLM || acc.excludedUnknown) && !acc.remainingHasVLLM {
-		// 被重配部署为高吞吐引擎或损坏旧部署且其余部署非高吞吐引擎，重启后释放预留池；
-		// 自有 SSH 主机上仍需保守核算超出被重配实例预留上限的非本站外部进程显存占用，防止真机爆显存。
-		base := maxFloat(0, acc.remainingKnown)
-		if isSSH {
-			releaseCap := acc.excludedPoolCap
-			if acc.excludedUnknown || releaseCap <= 0 {
-				releaseCap = maxFloat(acc.excludedKnown, node.VRAMTotalGB*0.90)
-			}
-			sshExternal := maxFloat(0, measured-base-releaseCap)
-			node.OccupiedVRAMGB = roundTo(base+sshExternal, 2)
+	base := maxFloat(0, acc.remainingKnown)
+	releaseCap := acc.excludedKnown
+	if acc.excludedIsVLLM || acc.excludedUnknown {
+		releaseCap = maxFloat(acc.excludedKnown, acc.excludedPoolCap)
+		if acc.excludedUnknown || releaseCap <= 0 {
+			releaseCap = maxFloat(acc.excludedKnown, usableTotal*VLLMDefaultMemUtil)
+		}
+		if !isSSH && !acc.remainingHasVLLM {
+			// Colab 专享卡重配唯一预留池部署且其余均为轻量已知部署时，旧池完全释放仅保留其余部署估值。
+			node.OccupiedVRAMGB = roundTo(base, 2)
 			return
 		}
-		node.OccupiedVRAMGB = base
+		// 双 vLLM 重配或 SSH 主机：精确扣除被重配实例的可回收预留池上限 releaseCap，杜绝残余幽灵占用，并保留 SSH 外部占用。
+		node.OccupiedVRAMGB = roundTo(maxFloat(base, maxFloat(0, measured-releaseCap)), 2)
 		return
 	}
-	node.OccupiedVRAMGB = maxFloat(acc.remainingKnown, maxFloat(0, measured-acc.excludedKnown))
+	node.OccupiedVRAMGB = roundTo(maxFloat(base, maxFloat(0, measured-releaseCap)), 2)
 }
 
-// NodeOccupiedVRAM 返回当前模式下节点在多模型共存口径下不可再分配的显存（GB）：
-// 取实测已用与全部活跃部署动态预估之和的较大值，含无法估算的未知部署时视为整卡占满。
+// NodeOccupiedVRAM 返回当前模式下节点在多模型共存口径下不可再分配的显存（GiB）：
+// 取实测已用与全部活跃部署（含启动期 vLLM/Drama-3 预留池）之和的较大值，含无法估算的未知部署时视为整卡占满。
 // nodeID 为空时返回全部在线节点。
 func (s *Service) NodeOccupiedVRAM(ctx context.Context, nodeID string) (map[string]float64, error) {
 	nodes, err := s.capacityNodes(ctx, s.currentMode(ctx), strings.TrimSpace(nodeID), "")

@@ -201,9 +201,9 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		return nil, wrapToolStorageError("读取显卡总览游标", err)
 	}
 
-	burnStats, err := ledger.QueryPoolRunwayBurnStats(ctx, reader, mode)
+	runwayOverview, err := ledger.ComputePoolRunwayOverview(ctx, reader, mode, time.Now().UTC())
 	if err != nil {
-		return nil, wrapToolStorageError("读取算力池燃速与续航分母", err)
+		return nil, wrapToolStorageError("读取算力池四层统一续航指标", err)
 	}
 
 	var onlineModels int
@@ -218,29 +218,34 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	if err := reader.Commit(); err != nil {
 		return nil, wrapToolStorageError("提交总览只读事务", err)
 	}
-	// 与账号列表及账本汇总口径保持 100% 同源：保留全池总燃速展示，仅真实云端口径按同口径可调度已上报余额账号燃速折算续航。
+	// 与账号列表及账本汇总口径保持 100% 同源（决策 2 方案 A）：
+	// 主续航数字对齐最快断卡最短板，同时透传在跑池加权可续、闲置备用计算单元与排除无主/僵尸卡后的真实分母燃速。
 	var estimatedRunway *float64
-	if mode == string(core.ModeLive) && burnStats.RunwayCount > 0 && burnStats.RunwayBurnRate > 0 {
-		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, burnStats.RunwayBurnRate)
+	if mode == string(core.ModeLive) && runwayOverview.RunwayNodeCount > 0 && runwayOverview.RunwayBurnRate > 0 {
+		estimatedRunway = runwayOverview.MinActiveAccountRunwayHours
 	}
 	return map[string]any{
-		"mode":                      mode,
-		"total_accounts":            totalAccounts,
-		"active_accounts":           activeAccounts,
-		"frozen_accounts":           frozenAccounts,
-		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
-		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
-		"total_burn_rate_per_hour":  ledger.RoundFloat(burnStats.TotalBurnRate, 4),
-		"estimated_runway_hours":    estimatedRunway,
-		"total_nodes":               totalNodes,
-		"retained_stopped_nodes":    retainedStoppedNodes,
-		"running_nodes":             runningNodes,
-		"warm_nodes":                warmNodes,
-		"locked_nodes":              lockedNodes,
-		"vram_total_gb":             math.Round(totalVRAM*10) / 10,
-		"vram_used_gb":              math.Round(usedVRAM*10) / 10,
-		"online_models_count":       onlineModels,
-		"checked_at":                core.UTCNowISO(),
+		"mode":                            mode,
+		"total_accounts":                  totalAccounts,
+		"active_accounts":                 activeAccounts,
+		"frozen_accounts":                 frozenAccounts,
+		"total_cu_balance":                math.Round(totalBalance*10000) / 10000,
+		"dispatchable_cu_remaining":       math.Round(dispatchableBalance*10000) / 10000,
+		"total_burn_rate_per_hour":        ledger.RoundFloat(runwayOverview.TotalBurnRate, 4),
+		"estimated_runway_hours":          estimatedRunway,
+		"min_active_account_runway_hours": runwayOverview.MinActiveAccountRunwayHours,
+		"active_pool_runway_hours":        runwayOverview.ActivePoolRunwayHours,
+		"idle_standby_cu_balance":         ledger.RoundFloat(runwayOverview.IdleStandbyCUBalance, 4),
+		"runway_burn_rate_cu_per_hour":    ledger.RoundFloat(runwayOverview.RunwayBurnRate, 4),
+		"total_nodes":                     totalNodes,
+		"retained_stopped_nodes":          retainedStoppedNodes,
+		"running_nodes":                   runningNodes,
+		"warm_nodes":                      warmNodes,
+		"locked_nodes":                    lockedNodes,
+		"vram_total_gb":                   math.Round(totalVRAM*10) / 10,
+		"vram_used_gb":                    math.Round(usedVRAM*10) / 10,
+		"online_models_count":             onlineModels,
+		"checked_at":                      core.UTCNowISO(),
 	}, nil
 }
 
@@ -249,12 +254,16 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
 	statusFilter, _ := args["status"].(string)
 	statusFilter = strings.TrimSpace(statusFilter)
-	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), statusFilter)
+	balances, err := ledger.ReadAccountBalances(ctx, reader, now, statusFilter)
 	if err != nil {
 		return nil, wrapToolStorageError("读取账号列表", err)
 	}
+	// 账号余额汇总不强依赖 system_settings 运行模式表；读取模式失败时安全回退默认模式，确保 list_accounts 不被模式表故障阻断。
+	mode := string(core.ResolveRuntimeMode(ctx, reader, s.defaultMode))
+	runwayOverview, runwayErr := ledger.ComputePoolRunwayOverview(ctx, reader, mode, now)
 	sort.SliceStable(balances, func(i, j int) bool {
 		if balances[i].CUBalanceReported != balances[j].CUBalanceReported {
 			return balances[i].CUBalanceReported
@@ -268,14 +277,32 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 	}
 	items := make([]map[string]any, 0, len(balances))
 	for _, a := range balances {
+		var detail ledger.AccountRunwayDetail
+		if runwayErr == nil {
+			detail = runwayOverview.AccountDetails[a.ID]
+		}
+		// 演练模式严格采用当前模式在跑节点燃速，绝不残留实机旧 burn_rate_per_hour。
+		burnRate := detail.ActiveBurnRate
+		if mode == string(core.ModeLive) && burnRate <= 0 {
+			burnRate = math.Round(a.BurnRatePerHour*100) / 100
+		}
 		items = append(items, map[string]any{
-			"id": a.ID, "alias": a.Alias, "tier": a.Tier, "role": a.Role,
-			"status": a.Status, "cu_balance": a.CUBalance, "cu_balance_reported": a.CUBalanceReported,
-			"burn_rate_per_hour": math.Round(a.BurnRatePerHour*100) / 100, "updated_at": a.UpdatedAt,
+			"id":                     a.ID,
+			"alias":                  a.Alias,
+			"tier":                   a.Tier,
+			"role":                   a.Role,
+			"status":                 a.Status,
+			"cu_balance":             a.CUBalance,
+			"cu_balance_reported":    a.CUBalanceReported,
+			"burn_rate_per_hour":     ledger.RoundFloat(burnRate, 4),
+			"current_runway_hours":   detail.CurrentRunwayHours,
+			"has_unconfirmed_expiry": detail.HasUnconfirmedExpiry,
+			"updated_at":             a.UpdatedAt,
 		})
 	}
 	// 保留 total=len(items) 兼容既有契约，同时返回 total_accounts（截断前真实总数）与 truncated 标记。
 	return map[string]any{
+		"mode":           mode,
 		"items":          items,
 		"total":          len(items),
 		"total_accounts": totalAccounts,
@@ -385,10 +412,16 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 	if err != nil {
 		return nil, err
 	}
-	// 与 pool_overview / PoolStats 同口径：先聚合活跃部署显存估算，再扫描节点列表并叠加未观测活跃节点的估算显存。
+	// 与 pool_overview / PoolStats 同口径：先聚合活跃部署显存估算与账号四层续航，再扫描节点列表。
+	now := time.Now().UTC()
+	serverNowISO := now.Format(time.RFC3339)
 	depOverlay, err := loadActiveDeploymentVRAMOverlay(ctx, tx, mode)
 	if err != nil {
 		return nil, err
+	}
+	runwayOverview, err := ledger.ComputePoolRunwayOverview(ctx, tx, mode, now)
+	if err != nil {
+		return nil, wrapToolStorageError("读取节点单卡续航指标", err)
 	}
 	clauses := []string{"mode = ?"}
 	qArgs := []any{mode}
@@ -428,20 +461,29 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 			return nil, wrapToolStorageError("扫描算力节点行记录", scanErr)
 		}
 		vu = applyNodeVRAMOverlay(id, st, vt, vu, vramObserved, depOverlay)
+		var estRunway *float64
+		if strings.EqualFold(src, "colab") && (st == "running" || st == "warm" || st == "orphan") && rate > 0 && accID != "" {
+			if detail, ok := runwayOverview.AccountDetails[accID]; ok && detail.CurrentRunwayHours != nil {
+				v := *detail.CurrentRunwayHours
+				estRunway = &v
+			}
+		}
 		items = append(items, map[string]any{
-			"id":               id,
-			"name":             name,
-			"source_type":      src,
-			"account_id":       accID,
-			"gpu_type":         gpu,
-			"vram_total_gb":    vt,
-			"vram_used_gb":     vu,
-			"gpu_util_percent": util,
-			"cu_per_hour":      rate,
-			"status":           st,
-			"verified_stopped": verifiedInt == 1,
-			"lock_holder":      holder,
-			"updated_at":       updatedAt,
+			"id":                     id,
+			"name":                   name,
+			"source_type":            src,
+			"account_id":             accID,
+			"gpu_type":               gpu,
+			"vram_total_gb":          vt,
+			"vram_used_gb":           vu,
+			"gpu_util_percent":       util,
+			"cu_per_hour":            rate,
+			"status":                 st,
+			"verified_stopped":       verifiedInt == 1,
+			"lock_holder":            holder,
+			"estimated_runway_hours": estRunway,
+			"server_now":             serverNowISO,
+			"updated_at":             updatedAt,
 		})
 	}
 	_ = rows.Close()
@@ -549,20 +591,19 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	var todaySpent, windowSpent float64
-	if err := tx.QueryRowContext(
-		ctx,
-		`SELECT COALESCE(SUM(CASE WHEN created_at >= ? THEN cu_consumed ELSE 0 END), 0.0),
-		        COALESCE(SUM(cu_consumed), 0.0)
-		 FROM ledger_records
-		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0`,
-		now.Format(time.DateOnly), mode, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly),
-	).Scan(&todaySpent, &windowSpent); err != nil {
+	// 统一调用主账本 QueryWindowSpend，确保标准 Z、空格分隔与带时区偏移时间戳与主账本 GetSummary 100% 一致。
+	todayStart, todayEnd := ledger.UTCDayWindow(now, 1)
+	todaySpent, err := ledger.QueryWindowSpend(ctx, tx, mode, todayStart, todayEnd)
+	if err != nil {
+		return nil, wrapToolStorageError("查询今日算力消耗", err)
+	}
+	windowSpent, err := ledger.QueryWindowSpend(ctx, tx, mode, startDay, endDay)
+	if err != nil {
 		return nil, wrapToolStorageError("查询统计窗口算力消耗", err)
 	}
-	burnStats, err := ledger.QueryPoolRunwayBurnStats(ctx, tx, mode)
+	runwayOverview, err := ledger.ComputePoolRunwayOverview(ctx, tx, mode, now)
 	if err != nil {
-		return nil, wrapToolStorageError("查询统计窗口燃速与续航分母", err)
+		return nil, wrapToolStorageError("查询统计窗口四层续航指标", err)
 	}
 	balances, err := ledger.ReadAccountBalances(ctx, tx, now, "")
 	if err != nil {
@@ -572,22 +613,26 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		return nil, wrapToolStorageError("结束读取账单快照", err)
 	}
 	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
-	// 与账号列表及账本汇总口径保持 100% 同源：保留全池总燃速展示，仅真实云端口径按同口径可调度已上报余额账号燃速折算续航。
+	// 与账号列表及账本汇总口径保持 100% 同源（决策 2 方案 A）。
 	var estimatedRunway *float64
-	if mode == string(core.ModeLive) && burnStats.RunwayCount > 0 && burnStats.RunwayBurnRate > 0 {
-		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, burnStats.RunwayBurnRate)
+	if mode == string(core.ModeLive) && runwayOverview.RunwayNodeCount > 0 && runwayOverview.RunwayBurnRate > 0 {
+		estimatedRunway = runwayOverview.MinActiveAccountRunwayHours
 	}
 
 	return map[string]any{
-		"mode":                      mode,
-		"window_days":               days,
-		"today_cu_spent":            math.Round(todaySpent*10000) / 10000,
-		"window_cu_spent":           math.Round(windowSpent*10000) / 10000,
-		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
-		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
-		"burn_rate_per_hour":        ledger.RoundFloat(burnStats.TotalBurnRate, 4),
-		"estimated_runway_hours":    estimatedRunway,
-		"checked_at":                nowISO,
+		"mode":                            mode,
+		"window_days":                     days,
+		"today_cu_spent":                  math.Round(todaySpent*10000) / 10000,
+		"window_cu_spent":                 math.Round(windowSpent*10000) / 10000,
+		"total_cu_balance":                math.Round(totalBalance*10000) / 10000,
+		"dispatchable_cu_remaining":       math.Round(dispatchableBalance*10000) / 10000,
+		"burn_rate_per_hour":              ledger.RoundFloat(runwayOverview.TotalBurnRate, 4),
+		"estimated_runway_hours":          estimatedRunway,
+		"min_active_account_runway_hours": runwayOverview.MinActiveAccountRunwayHours,
+		"active_pool_runway_hours":        runwayOverview.ActivePoolRunwayHours,
+		"idle_standby_cu_balance":         ledger.RoundFloat(runwayOverview.IdleStandbyCUBalance, 4),
+		"runway_burn_rate_cu_per_hour":    ledger.RoundFloat(runwayOverview.RunwayBurnRate, 4),
+		"checked_at":                      nowISO,
 	}, nil
 }
 

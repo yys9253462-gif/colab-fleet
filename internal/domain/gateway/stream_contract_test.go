@@ -73,7 +73,7 @@ func TestGatewayHTTPCompletionContracts(t *testing.T) {
 			{"wrong-stream-type", true, "application/json", `{"status":"ok"}`, 502, "error"},
 			{"complete", true, "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"eight\"}}]}\n\ndata: [DONE]\n\n", 200, "eight"},
 			{"truncated", true, "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"ei\"}}]}\n\n", 200, "error"},
-			{"upstream-error-event", true, "text/event-stream", "data: {\"error\":{\"message\":\"fail\"}}\n\n", 200, "error"},
+			{"upstream-error-event", true, "text/event-stream", "data: {\"error\":{\"message\":\"fail\"}}\n\n", 502, "error"},
 		} {
 			t.Run(path+"/"+tc.name, func(t *testing.T) {
 				h := newGatewayHarness(t, core.ModeLive)

@@ -35,8 +35,8 @@ func TestR2DuplicateEmailConflictAndPersistDirtyAccountBatches(t *testing.T) {
 	pastExp := formatISOUTC(fixedNow.AddDate(0, 0, -3))
 	pastGrant := formatISOUTC(fixedNow.AddDate(0, 0, -93))
 	_, err = store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-		VALUES ('bat-expired-dirty', ?, 60.0, 60.0, ?, ?, '待归零过期包')`,
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+		VALUES ('bat-expired-dirty', ?, 60.0, 60.0, ?, ?, '待归零过期包', 1)`,
 		acc.ID, pastGrant, pastExp)
 	if err != nil {
 		t.Fatalf("造过期未归零批次失败: %v", err)

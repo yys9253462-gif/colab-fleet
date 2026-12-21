@@ -376,12 +376,12 @@ func MaskProxyURL(rawProxy string) string {
 
 // DistributeOfficialBurnRate 将谷歌官方实测账号每小时总燃烧速率精准反写分摊至各活跃协作节点。
 // 规则：
-//  1. 官方燃速 <= 0 或无活跃节点时返回空映射（回退静态参考费率）；
-//  2. 单张活跃卡时 100% 直写谷歌官方实时费率；
-//  3. 多张活跃卡时按静态参考费率权重比例分摊，并通过末项余数修正保证各节点之和精确等于官方总燃速；
+//  1. 官方燃速 <= 0 或无活跃节点时返回空映射（保留既有已校准值或回退权威表）；
+//  2. 单张活跃卡时 100% 直写谷歌官方实时费率（保留 4 位小数精度）；
+//  3. 多张活跃卡时按包 A 权威规格表（colab.LookupGPUSpec）费率权重采用最大余额法（步长 0.0001）分摊，保证四位小数精确守恒；
 //  4. 同时存在无卡（CPU/None）会话与计费卡时，无卡会话记 0，官方燃速只分给计费卡。
 func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[string]float64 {
-	targetTotal := round2(math.Max(0, officialRate))
+	targetTotal := round4(math.Max(0, officialRate))
 	if targetTotal <= 0 || len(nodes) == 0 {
 		return map[string]float64{}
 	}
@@ -419,7 +419,10 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 	weights := make([]weighted, 0, len(ordered))
 	totalWeight := 0.0
 	for _, n := range ordered {
-		w := colab.GetGPUSpec(n.GPUType).CUPerHour
+		w := 0.0
+		if spec, ok := colab.LookupGPUSpec(n.GPUType); ok && spec.CUPerHour > 0 {
+			w = spec.CUPerHour
+		}
 		if w <= 0 {
 			w = n.CUPerHour
 		}
@@ -433,42 +436,90 @@ func DistributeOfficialBurnRate(nodes []rateNode, officialRate float64) map[stri
 		totalWeight += w
 	}
 
-	allocated := make(map[string]float64, len(weights))
-	runningSum := 0.0
-	for idx, item := range weights {
-		if idx < len(weights)-1 {
-			share := round2(targetTotal * (item.w / totalWeight))
-			allocated[item.id] = share
-			runningSum = round2(runningSum + share)
-		} else {
-			remainder := round2(targetTotal - runningSum)
-			if remainder < 0 {
-				// 极端两位小数进位保护：从当前最大分摊项扣回溢出差额，保证非负且总和零误差。
-				overflow := round2(math.Abs(remainder))
-				maxID := ""
-				maxVal := -1.0
-				for k, v := range allocated {
-					if v > maxVal || (v == maxVal && k < maxID) {
-						maxVal = v
-						maxID = k
-					}
-				}
-				if maxID != "" {
-					allocated[maxID] = round2(math.Max(0, allocated[maxID]-overflow))
-				}
-				sumNow := 0.0
-				for _, v := range allocated {
-					sumNow = round2(sumNow + v)
-				}
-				remainder = round2(math.Max(0, targetTotal-sumNow))
-			}
-			allocated[item.id] = remainder
+	// 最大余额法（1e-4 为最小分摊步长）：先取整，再将剩余步长按小数余数从大到小分配（同余按 ID 升序保确定性）。
+	totalUnits := int64(math.Round(targetTotal * 10000))
+	type shareItem struct {
+		id    string
+		units int64
+		frac  float64
+	}
+	shares := make([]shareItem, len(weights))
+	var usedUnits int64
+	for i, item := range weights {
+		exact := float64(totalUnits) * (item.w / totalWeight)
+		floorU := int64(math.Floor(exact + 1e-12))
+		shares[i] = shareItem{
+			id:    item.id,
+			units: floorU,
+			frac:  exact - float64(floorU),
 		}
+		usedUnits += floorU
+	}
+	remUnits := totalUnits - usedUnits
+	if remUnits > 0 {
+		rank := make([]int, len(shares))
+		for i := range shares {
+			rank[i] = i
+		}
+		sort.Slice(rank, func(i, j int) bool {
+			a, b := shares[rank[i]], shares[rank[j]]
+			if math.Abs(a.frac-b.frac) > 1e-12 {
+				return a.frac > b.frac
+			}
+			return a.id < b.id
+		})
+		for k := int64(0); k < remUnits; k++ {
+			shares[rank[int(k)%len(rank)]].units++
+		}
+	}
+
+	allocated := make(map[string]float64, len(shares)+len(zeroRateNodes))
+	for _, s := range shares {
+		allocated[s.id] = round4(float64(s.units) / 10000.0)
 	}
 	for _, n := range zeroRateNodes {
 		allocated[n.ID] = 0
 	}
 	return allocated
+}
+
+// shouldSkipBurnRateCalibration 判断本轮官方燃速是否处于停/开卡 10 分钟滞后过渡态。
+// 若最近 10 分钟内存在停机或拓扑变更，且官方燃速偏离本轮在跑计费卡权威参考总燃速超过包 A 的 [MinRateRatio(0.5), MaxRateRatio(1.6)] 合理区间，
+// 则跳过反写节点 cu_per_hour，彻底防止停高阶卡后残余低阶卡被谷歌滞后总燃速歪写数倍。
+func shouldSkipBurnRateCalibration(nodes []rateNode, officialRate float64, hasRecentTopologyChange bool) bool {
+	if !hasRecentTopologyChange || officialRate <= 0 || len(nodes) == 0 {
+		return false
+	}
+	billable, zeroT4, _ := splitBillableRateNodes(nodes)
+	if len(billable) == 0 {
+		billable = zeroT4
+	}
+	if len(billable) == 0 {
+		return false
+	}
+	lowTotal := 0.0
+	highTotal := 0.0
+	for _, n := range billable {
+		spec, ok := colab.LookupGPUSpec(n.GPUType)
+		if !ok || spec.CUPerHour <= 0 {
+			// 含未知新卡型时无法确定静态参考区间，放行实测值。
+			return false
+		}
+		minRatio := spec.MinRateRatio
+		if minRatio <= 0 {
+			minRatio = colab.DefaultMinRateRatio
+		}
+		maxRatio := spec.MaxRateRatio
+		if maxRatio <= 0 {
+			maxRatio = colab.DefaultMaxRateRatio
+		}
+		lowTotal += spec.CUPerHour * minRatio
+		highTotal += spec.CUPerHour * maxRatio
+	}
+	if highTotal <= 0 {
+		return false
+	}
+	return officialRate < lowTotal-1e-9 || officialRate > highTotal+1e-9
 }
 
 // splitBillableRateNodes 将常规计费卡（含 GPU 与张量处理器 TPU）、0 CU 免费 T4 与无卡（CPU/None）会话分层拆分。
@@ -488,30 +539,77 @@ func splitBillableRateNodes(nodes []rateNode) (billable, zeroT4, cpu []rateNode)
 
 // ComputeRunwayMetrics 根据账号余额、订阅档位与角色计算各档显卡预计续航小时数及推荐档位。
 func ComputeRunwayMetrics(cuBalance float64, tier, role string) (map[string]float64, *string) {
-	tiers := []struct {
-		key  string
-		rate float64
-	}{
-		{"T4", colab.GetGPUSpec("T4").CUPerHour},
-		{"L4", colab.GetGPUSpec("L4").CUPerHour},
-		{"A100-40GB", colab.GetGPUSpec("A100-40GB").CUPerHour},
-		{"A100-80GB", colab.GetGPUSpec("A100-80GB").CUPerHour},
-		{"H100-80GB", colab.GetGPUSpec("H100-80GB").CUPerHour},
-		{"G4-Blackwell-96GB", colab.GetGPUSpec("G4-Blackwell-96GB").CUPerHour},
+	return ComputeRunwayMetricsWithEntitlements(cuBalance, tier, role, nil)
+}
+
+// ComputeRunwayMetricsWithEntitlements 结合账号真实资格清单（剔除 IneligibleGPUs/IneligibleTPUs）计算各档显卡预计可用时长，
+// 同时输出包 A 规范键（T4-16GB、L4-24GB 等）与既有简写兼容键（T4、L4），并沿用 cu.RunwayHours 精度防止微额余额（<0.05h）抹零。
+func ComputeRunwayMetricsWithEntitlements(cuBalance float64, tier, role string, ent *AccountEntitlements) (map[string]float64, *string) {
+	type tierDef struct {
+		canonical string
+		alias     string
+		rate      float64
 	}
-	hours := make(map[string]float64, len(tiers))
+	tiers := []tierDef{
+		{"T4-16GB", "T4", colab.GetGPUSpec("T4-16GB").CUPerHour},
+		{"L4-24GB", "L4", colab.GetGPUSpec("L4-24GB").CUPerHour},
+		{"A100-40GB", "", colab.GetGPUSpec("A100-40GB").CUPerHour},
+		{"A100-80GB", "", colab.GetGPUSpec("A100-80GB").CUPerHour},
+		{"H100-80GB", "", colab.GetGPUSpec("H100-80GB").CUPerHour},
+		{"G4-Blackwell-96GB", "", colab.GetGPUSpec("G4-Blackwell-96GB").CUPerHour},
+	}
+
+	ineligible := make(map[string]bool)
+	hasExplicitEntitlements := ent != nil && (len(ent.IneligibleGPUs) > 0 || len(ent.IneligibleTPUs) > 0 || len(ent.EligibleGPUs) > 0 || len(ent.EligibleTPUs) > 0)
+	if hasExplicitEntitlements {
+		for _, g := range ent.IneligibleGPUs {
+			if c := colab.CanonicalGPUTier(g); c != "" {
+				ineligible[c] = true
+			}
+			ineligible[strings.ToUpper(strings.TrimSpace(g))] = true
+		}
+		for _, tp := range ent.IneligibleTPUs {
+			if c := colab.CanonicalGPUTier(tp); c != "" {
+				ineligible[c] = true
+			}
+			ineligible[strings.ToUpper(strings.TrimSpace(tp))] = true
+		}
+	} else if strings.EqualFold(tier, "free") {
+		// 尚未探测官方资格清单的免费档位默认不可申领付费高阶卡。
+		ineligible["A100-40GB"] = true
+		ineligible["A100-80GB"] = true
+		ineligible["H100-80GB"] = true
+		ineligible["G4-Blackwell-96GB"] = true
+	}
+
+	hours := make(map[string]float64, len(tiers)+2)
 	if strings.EqualFold(role, "storage") {
 		for _, item := range tiers {
-			hours[item.key] = 0.0
+			if ineligible[item.canonical] {
+				continue
+			}
+			hours[item.canonical] = 0.0
+			if item.alias != "" {
+				hours[item.alias] = 0.0
+			}
 		}
 		return hours, nil
 	}
+
 	bal := math.Max(0, cuBalance)
 	for _, item := range tiers {
+		if ineligible[item.canonical] || (item.alias != "" && ineligible[strings.ToUpper(item.alias)]) {
+			continue
+		}
+		val := 0.0
 		if bal > 0 && item.rate > 0 {
-			hours[item.key] = round1(bal / item.rate)
-		} else {
-			hours[item.key] = 0.0
+			if ptr := cu.RunwayHours(bal, item.rate); ptr != nil {
+				val = *ptr
+			}
+		}
+		hours[item.canonical] = val
+		if item.alias != "" {
+			hours[item.alias] = val
 		}
 	}
 
@@ -519,13 +617,13 @@ func ComputeRunwayMetrics(cuBalance float64, tier, role string) (map[string]floa
 	switch {
 	case strings.EqualFold(tier, "free") || bal <= 0:
 		rec = "T4-16GB"
-	case strings.EqualFold(tier, "enterprise") && bal >= 200:
+	case strings.EqualFold(tier, "enterprise") && bal >= 200 && !ineligible["G4-Blackwell-96GB"]:
 		rec = "G4-Blackwell-96GB"
-	case (strings.EqualFold(tier, "pro_plus") || strings.EqualFold(tier, "enterprise")) && bal >= 120:
+	case (strings.EqualFold(tier, "pro_plus") || strings.EqualFold(tier, "enterprise")) && bal >= 120 && !ineligible["H100-80GB"]:
 		rec = "H100-80GB"
-	case bal >= 60:
+	case bal >= 60 && !ineligible["A100-40GB"]:
 		rec = "A100-40GB"
-	case bal >= 15:
+	case bal >= 15 && !ineligible["L4-24GB"]:
 		rec = "L4-24GB"
 	default:
 		rec = "T4-16GB"

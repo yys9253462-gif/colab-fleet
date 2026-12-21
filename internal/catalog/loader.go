@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -18,6 +19,13 @@ var embeddedModelsFS embed.FS
 
 // ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=18、uncensored=13、image=17、video=8、audio=18）。
 const ExpectedBuiltinCount = 74
+
+const (
+	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
+	builtinVRAMHardLimitRatio = 0.92
+	// builtinVLLMPoolLimitRatio 为 vLLM 引擎在默认云卡真机物理可用显存上的预留池上限比例（90%）。
+	builtinVLLMPoolLimitRatio = 0.90
+)
 
 var manifestOrder = []string{
 	"models/llm.yaml",
@@ -133,10 +141,52 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 	return nil
 }
 
+// validateBuiltinModelGPUAndVRAM 强校验单条内置模型的默认显卡规范档位、真机物理显存安全上限与悬崖死锁防线。
+func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
+	spec, ok := colab.LookupGPUSpec(m.DefaultGPU)
+	if !ok || spec.AcceleratorKind != colab.AcceleratorKindGPU {
+		return fmt.Errorf("模型 %s 默认显卡 %q 不是包 A 注册表中的合法云端 GPU 档位", m.ID, m.DefaultGPU)
+	}
+	if m.DefaultGPU != spec.CanonicalTier {
+		return fmt.Errorf("模型 %s 默认显卡 %q 未使用规范档位名 %q（禁止简写混用）", m.ID, m.DefaultGPU, spec.CanonicalTier)
+	}
+	usable := colab.UsableVRAMForGPU(m.DefaultGPU)
+	if usable <= 0 {
+		return fmt.Errorf("模型 %s 默认显卡 %q 真机物理可用显存无效: %.2f", m.ID, m.DefaultGPU, usable)
+	}
+
+	const eps = 1e-9
+	limitRatio := builtinVRAMHardLimitRatio
+	if m.Workflow.Engine == string(EngineVLLM) {
+		limitRatio = builtinVLLMPoolLimitRatio
+	}
+	if maxAllowed := usable * limitRatio; m.EstimatedVRAMGB > maxAllowed+eps {
+		return fmt.Errorf("模型 %s（引擎 %s）预计显存 %.2f GiB 超出默认卡 %s 真机安全上限 %.2f GiB",
+			m.ID, m.Workflow.Engine, m.EstimatedVRAMGB, m.DefaultGPU, maxAllowed)
+	}
+	for _, tier := range colab.AllCanonicalSpecs() {
+		if tier.AcceleratorKind != colab.AcceleratorKindGPU {
+			continue
+		}
+		realLimit := tier.UsableVRAMGB * limitRatio
+		nominalLimit := tier.VRAMGB * builtinVRAMHardLimitRatio
+		if m.EstimatedVRAMGB > realLimit+eps && m.EstimatedVRAMGB <= nominalLimit+eps {
+			return fmt.Errorf("模型 %s（引擎 %s，显存 %.2f GiB）落入 %s 悬崖死锁区间 (%.2f, %.2f] GiB",
+				m.ID, m.Workflow.Engine, m.EstimatedVRAMGB, tier.CanonicalTier, realLimit, nominalLimit)
+		}
+	}
+	return nil
+}
+
 // validateBuiltinInvariants 强校验 74 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
+	}
+	for _, m := range cat.models {
+		if err := validateBuiltinModelGPUAndVRAM(m); err != nil {
+			return err
+		}
 	}
 	for _, museID := range []string{
 		"model-muse-glimmer-15-30b",

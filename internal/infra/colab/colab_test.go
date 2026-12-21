@@ -70,11 +70,13 @@ func TestGPUSpecsAndHelpers(t *testing.T) {
 	}{
 		{"G4-Blackwell-96GB", 12.35, 96.0, "G4"},
 		{"G4", 12.35, 96.0, "G4"},
-		{"L4", 4.82, 24.0, "L4"},
-		{"T4", 1.96, 16.0, "T4"},
-		{"A100", 13.08, 40.0, "A100"},
-		{"A100-80GB", 13.08, 80.0, "A100"},
-		{"H100", 22.0, 80.0, "H100"},
+		{"L4", 2.73, 24.0, "L4"},
+		{"T4", 1.32, 16.0, "T4"},
+		{"A100", 11.77, 40.0, "A100"},
+		{"A100-80GB", 14.50, 80.0, "A100"},
+		{"H100", 19.60, 80.0, "H100"},
+		{"V5E1", 2.00, 16.0, "V5E1"},
+		{"V6E1", 3.50, 32.0, "V6E1"},
 	}
 	for _, tc := range cases {
 		spec := GetGPUSpec(tc.name)
@@ -613,7 +615,13 @@ func handleMockSSHSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 
 // 未知型号与 CPU 不能静默回退成 T4。
 func TestP1A03GetGPUSpecNoSilentT4(t *testing.T) {
-	for _, name := range []string{"NONE", "CPU", "", "V100-32GB", "TPU-X"} {
+	for _, name := range []string{"NONE", "CPU", "VARIANT_CPU"} {
+		spec, ok := LookupGPUSpec(name)
+		if !ok || spec.CanonicalTier != "CPU" || spec.AcceleratorKind != AcceleratorKindCPU || spec.VRAMGB != 0 || spec.CUPerHour != 0 || spec.Label == "T4-16GB" {
+			t.Fatalf("LookupGPUSpec(%q) 应返回零显存零费率 CPU 规格：%+v ok=%v", name, spec, ok)
+		}
+	}
+	for _, name := range []string{"", "V100-32GB", "TPU-X"} {
 		spec := GetGPUSpec(name)
 		if spec.VRAMGB > 0 || spec.CUPerHour > 0 || spec.Label == "T4-16GB" {
 			t.Fatalf("GetGPUSpec(%q) 静默回退：%+v", name, spec)

@@ -67,17 +67,17 @@ func TestR7MCPOverviewAndBillingSummaryParityWithLedger(t *testing.T) {
 		t.Fatalf("插入混态账号失败：%v", err)
 	}
 	_, _ = store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-			('b-mcp-ok', 'acc-act', 400.5, 400.5, ?, ?, '有效'),
-			('b-mcp-exp', 'acc-act', 200.0, 200.0, ?, ?, '已过期')
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+			('b-mcp-ok', 'acc-act', 400.5, 400.5, ?, ?, '有效', 1),
+			('b-mcp-exp', 'acc-act', 200.0, 200.0, ?, ?, '已过期', 1)
 	`, nowISO, futureExp, nowISO, pastExp)
 	_, _ = store.SQL.ExecContext(ctx, `
 		INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id, balance_synced)
 		VALUES ('env-mcp-unsynced', '未上报号', ?, 'registered', 'acc-unsynced', 0)
 	`, futureExp)
 	_, _ = store.SQL.ExecContext(ctx, `
-		INSERT INTO pool_nodes (id, name, source_type, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at)
-		VALUES ('n-mcp-burn', '活跃G4', 'colab', 'G4-96GB', 10.0, 'running', 'live', ?, ?, ?)
+		INSERT INTO pool_nodes (id, name, source_type, account_id, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at)
+		VALUES ('n-mcp-burn', '活跃G4', 'colab', 'acc-act', 'G4-96GB', 10.0, 'running', 'live', ?, ?, ?)
 	`, nowISO, nowISO, nowISO)
 	// 写入 1 条真实算力消耗（12.5 CU）+ 1 条余额校准调整（cu_consumed=99.0 但 balance_adjustment_cu=99.0，不得计入真实消耗！）
 	_, _ = store.SQL.ExecContext(ctx, `

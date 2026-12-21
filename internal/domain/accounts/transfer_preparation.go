@@ -17,12 +17,13 @@ import (
 )
 
 type preparedTransferBatch struct {
-	sourceID    string
-	grantedCU   float64
-	remainingCU float64
-	grantedAt   string
-	expiresAt   string
-	note        string
+	sourceID        string
+	grantedCU       float64
+	remainingCU     float64
+	grantedAt       string
+	expiresAt       string
+	expiryConfirmed bool
+	note            string
 }
 
 // 只有基础字段校验通过后才设置 email。凭据和目录的准备错误等事务内查重后再报告，
@@ -94,12 +95,13 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 			seenBatchIDs[sourceID] = struct{}{}
 		}
 		row.batches = append(row.batches, preparedTransferBatch{
-			sourceID:    sourceID,
-			grantedCU:   round4(b.GrantedCU),
-			remainingCU: round4(b.RemainingCU),
-			grantedAt:   formatISOUTC(granted),
-			expiresAt:   formatISOUTC(expires),
-			note:        truncateRunes(cleanNote, 200),
+			sourceID:        sourceID,
+			grantedCU:       round4(b.GrantedCU),
+			remainingCU:     round4(b.RemainingCU),
+			grantedAt:       formatISOUTC(granted),
+			expiresAt:       formatISOUTC(expires),
+			expiryConfirmed: b.ExpiryConfirmed,
+			note:            truncateRunes(cleanNote, 200),
 		})
 	}
 	if strings.TrimSpace(acc.ProxyURL) != "" {

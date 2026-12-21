@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/ledger"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -187,8 +188,11 @@ func (s *Service) effectiveMode(ctx context.Context) core.RuntimeMode {
 // ListNodes 按可选来源与状态过滤查询当前运行模式下的混合算力节点列表及全局统计。
 func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string) ([]NodeOut, PoolStats, error) {
 	mode := string(s.effectiveMode(ctx))
+	now := s.nowUTC()
+	serverNowISO := now.Format(time.RFC3339)
 	// 先独立完成只读聚合再打开节点主游标，严防 SQLite 单连接池嵌套 QueryContext 引发死锁。
 	depOverlay := s.loadActiveDeploymentOverlayByNode(ctx, mode)
+	runwayOverview, _ := ledger.ComputePoolRunwayOverview(ctx, s.store.Reader(), mode, now)
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
@@ -213,6 +217,14 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 		node, scanErr := s.scanNodeRow(rows)
 		if scanErr != nil {
 			return nil, PoolStats{}, scanErr
+		}
+		node.ServerNow = serverNowISO
+		if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan") &&
+			node.CUPerHour > 0 && node.AccountID != nil && *node.AccountID != "" {
+			if detail, ok := runwayOverview.AccountDetails[*node.AccountID]; ok && detail.CurrentRunwayHours != nil {
+				v := *detail.CurrentRunwayHours
+				node.EstimatedRunwayHours = &v
+			}
 		}
 		applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], mode)
 		if depOverlay[node.ID].depCount == 0 && node.SourceType == "colab" && node.Mode == string(core.ModeLive) && (node.Status == "running" || node.Status == "warm") {
@@ -369,6 +381,17 @@ func (s *Service) getNodeSnapshot(ctx context.Context, nodeID string) (NodeOut, 
 	}
 	depOverlay := s.loadActiveDeploymentOverlayByNode(ctx, node.Mode)
 	applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], node.Mode)
+	now := s.nowUTC()
+	node.ServerNow = now.Format(time.RFC3339)
+	if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan") &&
+		node.CUPerHour > 0 && node.AccountID != nil && *node.AccountID != "" {
+		if runwayOverview, rErr := ledger.ComputePoolRunwayOverview(ctx, s.store.Reader(), node.Mode, now); rErr == nil {
+			if detail, ok := runwayOverview.AccountDetails[*node.AccountID]; ok && detail.CurrentRunwayHours != nil {
+				v := *detail.CurrentRunwayHours
+				node.EstimatedRunwayHours = &v
+			}
+		}
+	}
 	if s.remote.Load() != nil && depOverlay[node.ID].depCount == 0 && node.Mode == "live" && s.effectiveMode(ctx) == core.ModeLive {
 		s.observeRemoteNode(&node, false)
 	}

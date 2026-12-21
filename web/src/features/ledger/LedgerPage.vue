@@ -31,12 +31,13 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { triggerBlobDownload } from "@/shared/utils/download";
-import { formatCu, formatCuRate, maskAccountAlias } from "@/shared/utils/format";
+import { formatCu, formatCuRate, formatRunwayHoursText, maskAccountAlias } from "@/shared/utils/format";
 import { handleTabListKeydown } from "@/shared/utils/useTabKeyboard";
 import AuditLogsTable from "./AuditLogsTable.vue";
 import LedgerRecordsTable from "./LedgerRecordsTable.vue";
 import { formatLedgerAmount, ledgerRecordParams, type LedgerGpuFilter } from "./ledgerRecords";
 
+type AccountListSummary = components["schemas"]["AccountListSummary"];
 type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"];
 type AuditExportOut = components["schemas"]["AuditExportOut"];
 type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
@@ -139,9 +140,33 @@ const summaryQuery = useQuery({
     apiFetch<LedgerSummaryOut>(`/api/ledger/summary?mode=${mode.value}&days=${days.value}`)
 });
 
+// 复用全局账号列表缓存判断全池活跃算力账号是否全部未公开余额，与顶栏/总览保持同源掩码口径
+const accountsSummaryQuery = useQuery({
+  queryKey: ["accounts-summary"],
+  enabled: modeResolved,
+  queryFn: () => apiFetch<AccountListSummary>("/api/accounts"),
+  staleTime: 15_000
+});
+
 // TanStack Query v5 在 enabled=false 期间 isLoading 为 false，必须叠加 !modeResolved 防止冷启空态→骨架屏→数据双闪烁
 const summaryPending = computed(() => !modeResolved.value || summaryQuery.isLoading.value);
 const summary = computed(() => summaryQuery.data.value);
+
+const DISABLED_ACCOUNT_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
+const activeBalanceAccounts = computed(() =>
+  (accountsSummaryQuery.data.value?.items ?? []).filter(
+    (acc) => acc.role !== "storage" && !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase())
+  )
+);
+const allUnreported = computed(
+  () =>
+    mode.value === "live" &&
+    activeBalanceAccounts.value.length > 0 &&
+    activeBalanceAccounts.value.every((acc) => acc.cu_balance_reported === false)
+);
+const unreportedMaskLabel = computed(() =>
+  activeBalanceAccounts.value.some((acc) => acc.cli_managed && !acc.cli_web_oauth) ? "待核实" : "未公开"
+);
 
 // 与顶栏及账号池保持 100% 同源口径：优先消费后端统一后的 total_cu_remaining / total_cu_balance
 const poolTotalRemaining = computed(
@@ -179,7 +204,18 @@ const maxAccountSpend = computed(() =>
 
 const runwaySubtitle = computed(() => {
   const rate = summary.value?.active_burn_rate_per_hour ?? 0;
-  const hrs = summary.value?.estimated_runway_hours;
+  const minHrs = summary.value?.min_active_account_runway_hours ?? summary.value?.estimated_runway_hours;
+  const activePoolHrs = summary.value?.active_pool_runway_hours;
+  const idleStandby = summary.value?.idle_standby_cu_balance ?? 0;
+  if (mode.value === "simulation") {
+    const simNote = rate > 0
+      ? `仿真演练模式 · 虚拟燃速 ${formatCuRate(rate)}（不扣减真实余额）`
+      : "仿真演练模式 · 真实余额仅供参考，演练不扣真实额度";
+    return simNote;
+  }
+  if (allUnreported.value) {
+    return `${activeBalanceAccounts.value.length} 个活跃算力账号余额未公开，请在官方控制台核对`;
+  }
   const dispPrefix =
     typeof dispatchableRemaining.value === "number" &&
     Number.isFinite(dispatchableRemaining.value) &&
@@ -187,8 +223,18 @@ const runwaySubtitle = computed(() => {
       ? `可调度 ${formatCu(dispatchableRemaining.value, 1)} · `
       : "";
   if (rate <= 0) return `${dispPrefix}当前零计费显卡运行`;
-  if (hrs !== undefined && hrs !== null && Number.isFinite(hrs)) {
-    return `${dispPrefix}${formatCuRate(rate)} · 预计续航 ${hrs.toFixed(1)} 小时`;
+  if (minHrs !== undefined && minHrs !== null && Number.isFinite(minHrs)) {
+    const parts = [
+      `${dispPrefix}${formatCuRate(rate)}`,
+      minHrs <= 0 ? "最快断卡 余额已耗尽" : `最快断卡 ${formatRunwayHoursText(minHrs)}`
+    ];
+    if (typeof activePoolHrs === "number" && Number.isFinite(activePoolHrs)) {
+      parts.push(`在跑账号池可续 ${formatRunwayHoursText(activePoolHrs)}`);
+    }
+    if (Number.isFinite(idleStandby) && idleStandby > 0) {
+      parts.push(`闲置备用 ${formatCu(idleStandby, 1)}`);
+    }
+    return parts.join(" · ");
   }
   return `${dispPrefix}当前燃速 ${formatCuRate(rate)}`;
 });
@@ -416,8 +462,9 @@ const pruneMutation = useMutation({
     <section class="ledger-metrics" aria-label="账本摘要" :aria-busy="summaryPending">
       <div class="metric-card nexus-card-hover balance">
         <BalanceOrbit class="ledger-orbit" />
-        <span class="metric-label"><span><Coins aria-hidden="true" /></span>全池剩余计算单元</span>
+        <span class="metric-label"><span><Coins aria-hidden="true" /></span>{{ mode === 'simulation' ? '全池真实余额参考' : '全池剩余计算单元' }}</span>
         <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
+        <span v-else-if="allUnreported" class="metric-amount"><strong class="metric-value">{{ unreportedMaskLabel }}</strong></span>
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ poolTotalRemaining.toFixed(1) }}</strong>计算单元</span>
         <span class="metric-detail">{{ summaryPending ? "正在读取…" : runwaySubtitle }}</span>
       </div>

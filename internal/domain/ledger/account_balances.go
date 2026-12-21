@@ -20,16 +20,16 @@ type AccountBalanceView struct {
 func accountBalanceQuery(filterStatus bool) string {
 	query := `SELECT accounts.id, accounts.alias, accounts.tier, accounts.role, accounts.status,
 		accounts.updated_at, accounts.cu_balance, accounts.burn_rate_per_hour, ` + core.AccountBalanceReportedSQL + `,
-		b.expires_at, SUM(CASE WHEN b.remaining_cu > 0 THEN b.remaining_cu ELSE 0 END)
+		b.expires_at, COALESCE(b.expiry_confirmed, 0), SUM(CASE WHEN b.remaining_cu > 0 THEN b.remaining_cu ELSE 0 END)
 		FROM accounts LEFT JOIN cu_batches b ON b.account_id = accounts.id`
 	if filterStatus {
 		query += " WHERE accounts.status = ?"
 	}
-	return query + " GROUP BY accounts.id, b.expires_at ORDER BY accounts.id"
+	return query + " GROUP BY accounts.id, b.expires_at, b.expiry_confirmed ORDER BY accounts.id"
 }
 
-// ReadAccountBalances 汇集已提交的账号和批次；过期批次仅从本次结果扣除。
-// 同账号、同到期时间的额度先由数据库汇总，每个有效期使用与账号页相同的时间解析。
+// ReadAccountBalances 汇集已提交的账号和批次；仅对已确认到期日（expiry_confirmed=1）的过期批次扣除。
+// 同账号、同到期时间与确认标记的额度先由数据库汇总，每个有效期使用与账号页相同的时间解析。
 func ReadAccountBalances(ctx context.Context, reader ledgerReader, now time.Time, status string) ([]AccountBalanceView, error) {
 	var args []any
 	if status != "" {
@@ -44,8 +44,9 @@ func ReadAccountBalances(ctx context.Context, reader ledgerReader, now time.Time
 	for rows.Next() {
 		var a AccountBalanceView
 		var expiry sql.NullString
+		var confirmed int
 		var batchCU float64
-		if err := rows.Scan(&a.ID, &a.Alias, &a.Tier, &a.Role, &a.Status, &a.UpdatedAt, &a.CUBalance, &a.BurnRatePerHour, &a.CUBalanceReported, &expiry, &batchCU); err != nil {
+		if err := rows.Scan(&a.ID, &a.Alias, &a.Tier, &a.Role, &a.Status, &a.UpdatedAt, &a.CUBalance, &a.BurnRatePerHour, &a.CUBalanceReported, &expiry, &confirmed, &batchCU); err != nil {
 			return nil, err
 		}
 		if len(items) == 0 || items[len(items)-1].ID != a.ID {
@@ -56,7 +57,7 @@ func ReadAccountBalances(ctx context.Context, reader ledgerReader, now time.Time
 			}
 			items = append(items, a)
 		}
-		if expiry.Valid && batchCU > 0 && !cu.Expired(expiry.String, now) {
+		if expiry.Valid && batchCU > 0 && (confirmed == 0 || !cu.Expired(expiry.String, now)) {
 			items[len(items)-1].CUBalance += batchCU
 		}
 	}
@@ -92,14 +93,199 @@ type PoolRunwayBurnStats struct {
 }
 
 // RunwayOwnerSQL 定义与可调度余额（dispatchableCU / usable_cu_balance）100% 同源的续航分母节点归属条件：
-// 保留无主历史卡（account_id 为空），其余仅计入非 frozen/paused/disabled/expired、role 为 compute/hybrid 且已上报余额的账号。
+// 严格排除无主卡（account_id 为空）、冻结/暂停/禁用/过期账号、纯存储账号及余额未上报账号，
+// 防止僵尸卡与无主卡拉低真实分母或扭曲续航预估。
 // 注意：core.AccountBalanceReportedSQL 显式引用 accounts 表名，因此 LEFT JOIN accounts 不得起表别名。
-const RunwayOwnerSQL = `COALESCE(pool_nodes.account_id, '') = '' OR (
-	accounts.id IS NOT NULL
+const RunwayOwnerSQL = `COALESCE(pool_nodes.account_id, '') <> ''
+	AND accounts.id IS NOT NULL
 	AND accounts.status NOT IN ('frozen', 'paused', 'disabled', 'expired')
 	AND accounts.role IN ('compute', 'hybrid')
-	AND (` + core.AccountBalanceReportedSQL + `)
-)`
+	AND (` + core.AccountBalanceReportedSQL + `)`
+
+// AccountRunwayDetail 描述单个账号在当前运行模式下的四层统一续航明细。
+type AccountRunwayDetail struct {
+	AccountID            string
+	EffectiveBalance     float64
+	ActiveBurnRate       float64
+	CurrentRunwayHours   *float64
+	HasUnconfirmedExpiry bool
+	Dispatchable         bool
+	BalanceReported      bool
+}
+
+// PoolRunwayOverview 汇总全池与各账号的统一四层续航指标，供账号列表、账本汇总、算力池与智能体协议同源复用。
+type PoolRunwayOverview struct {
+	ActiveNodeCount             int
+	TotalBurnRate               float64
+	RunwayNodeCount             int
+	RunwayBurnRate              float64
+	MinActiveAccountRunwayHours *float64
+	ActivePoolRunwayHours       *float64
+	IdleStandbyCUBalance        float64
+	AccountDetails              map[string]AccountRunwayDetail
+}
+
+// ComputePoolRunwayOverview 在同一只读连接或快照事务中计算全池与单账号的统一续航指标：
+// 1）单账号续航结合已确认到期日批次硬截断与上次官方同步至今的在途估算消耗；
+// 2）全池分母严格排除无主卡与冻结/暂停/禁用/过期/纯存储/未上报账号；
+// 3）分别输出最快断卡最短板（MinActiveAccountRunwayHours）、在跑账号池加权可续（ActivePoolRunwayHours）与闲置备用计算单元（IdleStandbyCUBalance）。
+func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode string, now time.Time) (PoolRunwayOverview, error) {
+	nowUTC := now.UTC()
+	out := PoolRunwayOverview{
+		AccountDetails: make(map[string]AccountRunwayDetail),
+	}
+
+	type rawAcc struct {
+		id, role, status string
+		rawBalance       float64
+		lastObservedAt   string
+		reported         bool
+		dispatchable     bool
+	}
+	accMap := make(map[string]rawAcc)
+	accOrder := make([]string, 0)
+
+	accRows, err := reader.QueryContext(ctx, `
+		SELECT accounts.id, accounts.role, accounts.status, accounts.cu_balance,
+		       COALESCE(accounts.last_cu_observed_at, ''), `+core.AccountBalanceReportedSQL+`
+		FROM accounts
+		ORDER BY accounts.id`)
+	if err != nil {
+		return PoolRunwayOverview{}, err
+	}
+	for accRows.Next() {
+		var a rawAcc
+		if scanErr := accRows.Scan(&a.id, &a.role, &a.status, &a.rawBalance, &a.lastObservedAt, &a.reported); scanErr != nil {
+			_ = accRows.Close()
+			return PoolRunwayOverview{}, scanErr
+		}
+		a.dispatchable = a.reported &&
+			a.status != "frozen" && a.status != "paused" && a.status != "disabled" && a.status != "expired" &&
+			(a.role == "compute" || a.role == "hybrid")
+		accMap[a.id] = a
+		accOrder = append(accOrder, a.id)
+	}
+	if err := accRows.Err(); err != nil {
+		_ = accRows.Close()
+		return PoolRunwayOverview{}, err
+	}
+	_ = accRows.Close()
+
+	batchesByAcc := make(map[string]cu.Batches)
+	batchRows, err := reader.QueryContext(ctx, `
+		SELECT account_id, id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed
+		FROM cu_batches
+		ORDER BY account_id, expires_at ASC, granted_at ASC`)
+	if err != nil {
+		return PoolRunwayOverview{}, err
+	}
+	for batchRows.Next() {
+		var accID string
+		var b cu.Batch
+		var confirmed int
+		if scanErr := batchRows.Scan(&accID, &b.ID, &b.GrantedCU, &b.RemainingCU, &b.GrantedAt, &b.ExpiresAt, &b.Note, &confirmed); scanErr != nil {
+			_ = batchRows.Close()
+			return PoolRunwayOverview{}, scanErr
+		}
+		b.ExpiryConfirmed = confirmed != 0
+		batchesByAcc[accID] = append(batchesByAcc[accID], b)
+	}
+	if err := batchRows.Err(); err != nil {
+		_ = batchRows.Close()
+		return PoolRunwayOverview{}, err
+	}
+	_ = batchRows.Close()
+
+	accBurn := make(map[string]float64)
+	nodeRows, err := reader.QueryContext(ctx, `
+		SELECT COALESCE(account_id, ''), cu_per_hour
+		FROM pool_nodes
+		WHERE source_type = 'colab'
+		  AND mode = ?
+		  AND status IN ('running', 'warm', 'orphan')
+		  AND cu_per_hour > 0`, mode)
+	if err != nil {
+		return PoolRunwayOverview{}, err
+	}
+	for nodeRows.Next() {
+		var accID string
+		var rate float64
+		if scanErr := nodeRows.Scan(&accID, &rate); scanErr != nil {
+			_ = nodeRows.Close()
+			return PoolRunwayOverview{}, scanErr
+		}
+		out.ActiveNodeCount++
+		out.TotalBurnRate += rate
+		if accID != "" {
+			accBurn[accID] += rate
+			if a, ok := accMap[accID]; ok && a.dispatchable {
+				out.RunwayNodeCount++
+				out.RunwayBurnRate += rate
+			}
+		}
+	}
+	if err := nodeRows.Err(); err != nil {
+		_ = nodeRows.Close()
+		return PoolRunwayOverview{}, err
+	}
+	_ = nodeRows.Close()
+
+	var activePoolEffBal, activePoolBurn float64
+	isLive := mode == string(core.ModeLive)
+
+	for _, id := range accOrder {
+		a := accMap[id]
+		bs := batchesByAcc[id]
+		bs.Prepare(nowUTC)
+		activeBal, _ := bs.Totals(a.rawBalance)
+		hasUnconfirmed := bs.HasUnconfirmedExpiry()
+		burnRate := cu.Round(math.Max(0, accBurn[id]))
+
+		inflight := 0.0
+		if isLive && burnRate > 0 {
+			inflight = cu.EstimateInflightCU(a.lastObservedAt, burnRate, nowUTC)
+		}
+		var currentRunway *float64
+		if burnRate > 0 && a.reported {
+			currentRunway = cu.RunwayHoursWithBatches(bs, a.rawBalance, burnRate, inflight, nowUTC)
+		}
+
+		out.AccountDetails[id] = AccountRunwayDetail{
+			AccountID:            id,
+			EffectiveBalance:     activeBal,
+			ActiveBurnRate:       burnRate,
+			CurrentRunwayHours:   currentRunway,
+			HasUnconfirmedExpiry: hasUnconfirmed,
+			Dispatchable:         a.dispatchable,
+			BalanceReported:      a.reported,
+		}
+
+		if a.dispatchable {
+			if burnRate > 0 {
+				eff := math.Max(0, activeBal-inflight)
+				activePoolEffBal += eff
+				activePoolBurn += burnRate
+				if isLive && currentRunway != nil {
+					v := *currentRunway
+					if out.MinActiveAccountRunwayHours == nil || v < *out.MinActiveAccountRunwayHours {
+						cp := v
+						out.MinActiveAccountRunwayHours = &cp
+					}
+				}
+			} else {
+				out.IdleStandbyCUBalance += activeBal
+			}
+		}
+	}
+
+	out.TotalBurnRate = cu.Round(math.Max(0, out.TotalBurnRate))
+	out.RunwayBurnRate = cu.Round(math.Max(0, out.RunwayBurnRate))
+	out.IdleStandbyCUBalance = cu.Round(math.Max(0, out.IdleStandbyCUBalance))
+	if isLive && out.RunwayNodeCount > 0 && activePoolBurn > 0 {
+		out.ActivePoolRunwayHours = cu.RunwayHours(activePoolEffBal, activePoolBurn)
+	}
+	return out, nil
+}
 
 // QueryPoolRunwayBurnStats 在同一只读快照中查询全池活跃计费显卡总燃速与续航分母燃速，
 // 与 accounts/service.go:queryPoolRunwayBurnStatsExec 保持严格同口径。

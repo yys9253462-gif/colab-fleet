@@ -11,7 +11,7 @@ import GpuIllustration from "./GpuIllustration.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCuRate, formatDuration, formatNodeLabel, formatShortTime, maskAccountAlias, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
-import { cloudNodeExpiryAt, displayNodeStart, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
+import { cloudNodeExpiryAt, displayNodeStart, isFreeZeroCuT4Node, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
 import { isDiscoveredCloud, remoteNodeSummary } from "./remoteNode";
 import { isExclusivelyLocked } from "../recipes/nodeSource";
 import NodeSnapshot from "./NodeSnapshot.vue";
@@ -262,10 +262,19 @@ const onlineSummary = computed(() => {
   let totalBurnPerHour = 0;
   for (const node of list) {
     if (Number.isFinite(node.vram_total_gb)) totalVramGb += node.vram_total_gb;
-    if (Number.isFinite(node.cu_per_hour)) totalBurnPerHour += node.cu_per_hour;
+    if (Number.isFinite(node.cu_per_hour) && node.cu_per_hour > 0) totalBurnPerHour += node.cu_per_hour;
+  }
+  // 补算游离计费实例（orphan）的燃速，与顶部 PoolStats.total_burn_rate_per_hour 保持 100% 同源一致
+  let orphanBillingCount = 0;
+  for (const node of filteredNodes.value) {
+    if (node.status === "orphan" && node.source_type === "colab" && Number.isFinite(node.cu_per_hour) && node.cu_per_hour > 0) {
+      totalBurnPerHour += node.cu_per_hour;
+      orphanBillingCount += 1;
+    }
   }
   return {
     count: list.length,
+    orphanBillingCount,
     totalVramGb,
     totalBurnPerHour
   };
@@ -300,7 +309,11 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
     }
     return parts.join(" · ");
   }
-  parts.push(formatCuRate(node.cu_per_hour));
+  if (isFreeZeroCuT4Node(node)) {
+    parts.push("免费 T4（零计算单元）");
+  } else {
+    parts.push(formatCuRate(node.cu_per_hour));
+  }
   if (!isDiscoveredCloud(node)) parts.push(`闲置 ${formatDuration(node.idle_seconds)}`);
   if (node.ssh_host) {
     parts.push(`${maskSensitive(node.ssh_host, ui.privacyMask)}:${node.ssh_port}`);
@@ -355,9 +368,10 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           <span>已定位账号「{{ maskAccountAlias(accountFilterLabel || accountFilterId, ui.privacyMask) }}」名下节点</span><X />
         </button>
         <span role="status">匹配 <b>{{ filteredNodes.length }}</b> / {{ nodes.length }} 台</span>
-        <template v-if="onlineSummary.count">
-          <span>在线 <b>{{ onlineSummary.count }}</b> 台</span>
-          <span>总显存 <b>{{ onlineSummary.totalVramGb.toFixed(0) }}</b> GB</span>
+        <template v-if="onlineSummary.count || onlineSummary.orphanBillingCount">
+          <span v-if="onlineSummary.count">在线 <b>{{ onlineSummary.count }}</b> 台</span>
+          <span v-if="onlineSummary.count">总显存 <b>{{ onlineSummary.totalVramGb.toFixed(0) }}</b> GB</span>
+          <span v-if="onlineSummary.orphanBillingCount">含游离计费 <b>{{ onlineSummary.orphanBillingCount }}</b> 台</span>
           <span>总费率 <b>{{ formatCuRate(onlineSummary.totalBurnPerHour) }}</b></span>
         </template>
         <button type="button" @click="clearFilters"><RotateCcw /> 重置筛选</button>

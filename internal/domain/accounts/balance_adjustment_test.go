@@ -67,8 +67,8 @@ func TestBalanceAdjustmentKeepsOriginalAmountAndSettlesOnlyLaterUsage(t *testing
 	}
 	defer tx.Rollback()
 	plan, err := pool.ComputeStopSettlement(ctx, tx, "acc", "node", "live", 12.35, startISO, start.Add(42*time.Minute))
-	// 12 minutes after the adjustment cost 2.47 CU, of which 0.5 was already reconciled.
-	if err != nil || plan.SettledCU != 1.97 || plan.AlreadySyncedCU != 0.5 {
+	// S68 停机尾差按「上次官方扣费(35m)至今(42m)=7m」窗口估算：7/60 * 12.35 = 1.4408 CU（不倒扣 30m~35m 的已过账期豁免差额）。
+	if err != nil || plan.SettledCU != 1.4408 || plan.AlreadySyncedCU != 0.5 {
 		t.Fatalf("settlement=%+v err=%v", plan, err)
 	}
 }

@@ -467,8 +467,9 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 				}
 				// 未知新型加速卡的静态参考显存为 0，若在池节点已由保活探针测出真实总显存，同步时不得覆写归零；无卡 CPU 会话除外。
 				preserveUnknownVRAM := spec.VRAMGB <= 0 && !colab.IsCPUAccelerator(rt.Accelerator)
-				// 张量处理器（V5E1/V6E1 等）或未知加速卡无静态参考费率时，遇单次官方零燃速回执不得抹零已校准的 cu_per_hour。
-				preserveCalibratedRate := spec.CUPerHour <= 0 && !colab.IsCPUAccelerator(rt.Accelerator)
+				// 对所有非无卡（非 CPU）且处于运行态的在池卡保留既有已校准 cu_per_hour，避免单次官方 officialRate==0 将常规 GPU 抹回静态表；
+				// 从 stopped 复活的新会话仍重置为当前权威参考费率，随后若收到有效 officialRate>0 再统一反写校准。
+				preserveCalibratedRate := !colab.IsCPUAccelerator(rt.Accelerator)
 				update, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
@@ -482,7 +483,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					     keep_alive_enabled = CASE WHEN status='stopped' THEN COALESCE(keep_alive_manual,1) ELSE keep_alive_enabled END,
 					     heartbeat_failed_at = CASE WHEN status='stopped' THEN NULL ELSE heartbeat_failed_at END,
 					     `+stoppedAtClearSQL+`cu_per_hour = CASE
-					         WHEN zero_cu_t4=0 AND ? AND cu_per_hour>0 THEN cu_per_hour
+					         WHEN zero_cu_t4=0 AND ? AND status<>'stopped' AND cu_per_hour>0 THEN cu_per_hour
 					         WHEN zero_cu_t4=0 THEN ?
 					         WHEN ? THEN 0
 					         ELSE cu_per_hour END,
@@ -876,9 +877,15 @@ func markVanishedNodesStoppedWithSupersedeTx(ctx context.Context, tx *sql.Tx, ac
 }
 
 func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID string, officialRate float64, remoteEndpoints map[string]bool, nowISO string) error {
+	nowUTC, hasNow := parseISOUTC(nowISO)
+	if !hasNow {
+		nowUTC = time.Now().UTC()
+	}
+	lagCutoff := nowUTC.Add(-10 * time.Minute)
+
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(colab_endpoint, '') FROM pool_nodes
+		`SELECT id, gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(colab_endpoint, ''), created_at FROM pool_nodes
 		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
 		 ORDER BY id ASC`,
 		accountID,
@@ -888,12 +895,19 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	}
 	observed := make([]rateNode, 0)
 	unobserved := make([]rateNode, 0)
+	recentOpenCount := 0
+	olderOpenCount := 0
 	for rows.Next() {
 		var n rateNode
-		var ep string
-		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &n.ZeroCUT4, &ep); scanErr != nil {
+		var ep, createdRaw string
+		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &n.ZeroCUT4, &ep, &createdRaw); scanErr != nil {
 			_ = rows.Close()
 			return scanErr
+		}
+		if createdAt, ok := parseISOUTC(createdRaw); ok && !createdAt.Before(lagCutoff) && !createdAt.After(nowUTC) {
+			recentOpenCount++
+		} else {
+			olderOpenCount++
 		}
 		if remoteEndpoints == nil || remoteEndpoints[strings.TrimSpace(ep)] {
 			observed = append(observed, n)
@@ -906,7 +920,41 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 		return err
 	}
 
-	if officialRate > 0 {
+	// 检测最近 10 分钟内是否存在停机节点，用于停/开卡滞后过渡围栏保护（防止停高阶卡后残余低阶卡被滞后燃速污染）。
+	hasRecentStop := false
+	stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
+	stopRows, stopErr := tx.QueryContext(
+		ctx,
+		`SELECT gpu_type, `+stopExpr+` FROM pool_nodes
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status = 'stopped'`,
+		accountID,
+	)
+	if stopErr != nil {
+		return stopErr
+	}
+	for stopRows.Next() {
+		var gpuType, rawStop string
+		if scanErr := stopRows.Scan(&gpuType, &rawStop); scanErr != nil {
+			_ = stopRows.Close()
+			return scanErr
+		}
+		if colab.IsCPUAccelerator(gpuType) {
+			continue
+		}
+		if stAt, ok := parseISOUTC(rawStop); ok && !stAt.Before(lagCutoff) && !stAt.After(nowUTC) {
+			hasRecentStop = true
+			break
+		}
+	}
+	_ = stopRows.Close()
+	if err := stopRows.Err(); err != nil {
+		return err
+	}
+
+	// 触发滞后围栏的条件：最近 10 分钟内刚停过卡，或账号已有存量老卡并在最近 10 分钟内新开加卡（排除同秒冷启动多卡的稳态初检）。
+	hasRecentTopologyChange := hasRecentStop || (recentOpenCount > 0 && olderOpenCount > 0)
+
+	if officialRate > 0 && !shouldSkipBurnRateCalibration(observed, officialRate, hasRecentTopologyChange) {
 		// 仅按本轮官方清单内活跃节点分摊官方燃速（混跑时自动排除 zero_cu_t4=1 免费 T4，TPU 仍按约定参与分摊）；
 		// 未入清单的同秒/在途新卡保留既有费率并计入账号总燃速。
 		if len(observed) > 0 {

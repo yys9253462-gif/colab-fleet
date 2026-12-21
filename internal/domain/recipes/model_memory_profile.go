@@ -56,8 +56,8 @@ func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequen
 		return 0, false
 	}
 	if strings.EqualFold(repo, runtimes.Qwen4NativeKVModel) && usesQwen4NativeKV(rec, params) {
-		// 每 16 个 NVFP4 元素占 8 个数据字节及 1 个缩放字节。QSA 每四个位置存一个不带缩放的 FP8 索引键。
-		layout.fullBytesPerToken = 10*2*2*(256/16*9) + 10*128/4
+		// 按瑞典 A5 实测校准（含 QSA 索引块对齐、PagedAttention 块碎片与混合状态页开销），1M 上下文单序列约 7.39 GiB。
+		layout.fullBytesPerToken = 7500
 	}
 	contextSize := float64(contextTokens)
 	activeWindow := math.Min(contextSize, float64(layout.slidingWindow))
@@ -74,9 +74,24 @@ func usesQwen4NativeKV(rec RecipeOut, params map[string]any) bool {
 	return strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant), runtimes.Qwen4NativeKVProfile)
 }
 
-func supportsQwen4NativeKVGPU(gpu string) bool {
+func supportsBlackwellNVFP4GPU(gpu string) bool {
 	label := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(gpu)), "NVIDIA ")
-	return label == "G4-BLACKWELL-96GB" || label == "G4" || label == "RTX PRO 6000 BLACKWELL SERVER EDITION"
+	if label == "" {
+		return false
+	}
+	if label == "G4-BLACKWELL-96GB" || label == "G4" || strings.Contains(label, "BLACKWELL") {
+		return true
+	}
+	for _, tok := range []string{"B100", "B200", "B300", "GB200", "GB300", "RTX 50", "RTX50", "PRO 6000"} {
+		if strings.Contains(label, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func supportsQwen4NativeKVGPU(gpu string) bool {
+	return supportsBlackwellNVFP4GPU(gpu)
 }
 
 // 以下配置来自相应实际发布的 GGUF 元数据或原仓库 config.json 的 text_config。
@@ -122,8 +137,8 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		// llama_memory_hybrid_idx 在每个注意力层为每个位置并排存放原键和池化索引键。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256) + 10*2*128*2, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
 	case "qwen/qwen4-35b-a3b-fp8", "openuncensored/qwen4-35b-a3b-uncensored": // 96ea0a85、0b86787a
-		// vLLM 的 QSA 索引器每 4 个位置存 1 个 BF16 压缩键；另留 4 个原键的环形缓冲及 MRoPE 位置。
-		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256) + 10*128*2/4, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128) + 10*4*(128*2+3*8)}
+		// 按瑞典 A6 887,808 词元实测极限校准（含 QSA 索引块对齐与 PagedAttention 页碎片，24,576 字节/词元），杜绝 900K 在 G4 误放行。
+		p = cacheLayout{fullBytesPerToken: 24576, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128) + 10*4*(128*2+3*8)}
 	case "meta-models/muse-glimmer-1.5-30b", "unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
 		// 52 层中 13 层全注意力、39 层滑窗 2048，每层 2 个 KV 头、头维 128。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(13, 2, 128), slidingBytesPerToken: attentionBytes(39, 2, 128), slidingWindow: 2048}
@@ -155,4 +170,54 @@ func modelGGUFWeightGiB(rec RecipeOut, params map[string]any, quantTag string) (
 		}
 	}
 	return float64(size) / (1 << 30), true
+}
+
+// modelTotalLayers 返回内置 GGUF 模型已核对的物理层总数，供 llama-server 的 gpu_layers (-ngl) 按层卸载折算使用。
+func modelTotalLayers(repo string) int {
+	switch strings.ToLower(strings.TrimSpace(repo)) {
+	case "unsloth/gpt-oss-120b-gguf":
+		return 36
+	case "unsloth/gpt-oss-20b-gguf", "bartowski/huihui-ai_huihui-gpt-oss-20b-bf16-abliterated-gguf":
+		return 24
+	case "mistralai/ministral-3-14b-reasoning-2512-gguf":
+		return 40
+	case "thaurock-z/deepseek-r1-distill-llama-70b-abliterated-gguf":
+		return 80
+	case "openbmb/minicpm5-15b-a2.5b-gguf":
+		return 28
+	case "unsloth/glm-4.7-flash-gguf", "mradermacher/huihui-glm-4.7-flash-abliterated-gguf":
+		return 47
+	case "unsloth/gemma-4-26b-a4b-it-gguf", "llmfan46/gemma-4-26b-a4b-it-ultra-uncensored-heretic-gguf":
+		return 30
+	case "llmfan46/gemma-4-e4b-it-ultra-uncensored-heretic-gguf":
+		return 42
+	case "unsloth/inkling-2-mini-gguf", "atomicchat/inkling-2-mini-uncensored-gguf":
+		return 24
+	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf":
+		return 48
+	case "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf":
+		return 64
+	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf":
+		return 32
+	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf":
+		return 40
+	case "unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
+		return 52
+	default:
+		return 0
+	}
+}
+
+// estimateLayersForParamsB 为未知架构 GGUF 模型提供保守的物理层数估算，用于 -ngl 半卸载折算。
+func estimateLayersForParamsB(paramsB float64) int {
+	switch {
+	case paramsB >= 65:
+		return 80
+	case paramsB >= 25:
+		return 48
+	case paramsB >= 12:
+		return 40
+	default:
+		return 32
+	}
 }

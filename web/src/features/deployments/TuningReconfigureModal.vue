@@ -28,7 +28,7 @@ import {
   matchesContextPreset
 } from "../recipes/vramEstimate";
 import { describeEstimate, useVramMatrix } from "../recipes/useVramMatrix";
-import { isSshNode } from "../recipes/nodeSource";
+import { CLOUD_DISK_SAFE_LIMIT_GB, evaluateDiskBudget, isSshNode } from "../recipes/nodeSource";
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type RuntimeTuningConfig = components["schemas"]["RuntimeTuningConfig"];
@@ -157,46 +157,38 @@ const estimateRequest = computed(() => {
 const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
 watch(estimateRequest, () => { forceOverrideReconfig.value = false; });
 
-const currentBudget = computed(() => nodeBudget(estimate.value, props.hostNode?.gpu_type, reconfigQuant.value));
+const reconfigNodeCapacity = computed(
+  () => estimate.value?.node_capacities?.find((c) => c.node_id === props.deployment?.node_id) ?? null
+);
+const currentBudget = computed(() =>
+  nodeBudget(estimate.value, props.hostNode?.gpu_type, reconfigQuant.value, reconfigNodeCapacity.value)
+);
 const hardwareBlocked = computed(() => currentBudget.value.block);
 const reconfigDiskCheck = computed(() => {
   const need = Number(estimate.value?.estimated_disk_gb ?? 0);
   if (!Number.isFinite(need) || need <= 0) return null;
-  const node = props.hostNode;
-  if (isSshNode(node)) {
-    const total = Number(node?.disk_total_gb ?? 0);
-    const used = Math.max(0, Number(node?.disk_used_gb ?? 0));
-    if (Number.isFinite(total) && total > 0) {
-      const free = Math.max(0, Math.round((total - used) * 10) / 10);
-      const safeFree = Math.max(0, Math.round((free - 10) * 10) / 10);
-      if (need > safeFree) {
-        return {
-          exceeds: true,
-          need: Math.round(need * 10) / 10,
-          message: `预计占用磁盘 ${(Math.round(need * 10) / 10).toFixed(1)} GB，已超出自有主机剩余空间安全线（约 ${free.toFixed(1)} GB），请清理磁盘或勾选强制覆盖后重试。`
-        };
-      }
-    }
-    return { exceeds: false, need: Math.round(need * 10) / 10, message: "" };
-  }
-  const cloudCap = Number(node?.disk_total_gb ?? 0) > 0 ? Math.min(195, Number(node?.disk_total_gb)) : 195;
-  if (need > cloudCap) {
-    return {
-      exceeds: true,
-      need: Math.round(need * 10) / 10,
-      message: `预计占用磁盘 ${(Math.round(need * 10) / 10).toFixed(1)} GB，超出云端节点单盘安全上限（${cloudCap.toFixed(0)} GB），请改选更低量化或勾选强制覆盖。`
-    };
-  }
-  return { exceeds: false, need: Math.round(need * 10) / 10, message: "" };
+  const evalRes = evaluateDiskBudget(
+    need,
+    props.hostNode,
+    CLOUD_DISK_SAFE_LIMIT_GB,
+    reconfigNodeCapacity.value?.disk_limit_gb
+  );
+  return {
+    exceeds: evalRes.exceeds,
+    need: Math.round(need * 10) / 10,
+    limit: evalRes.referenceLimitGb,
+    message: evalRes.exceeds ? evalRes.message : ""
+  };
 });
 const errorAllowsForceOverride = computed(() =>
   activeTab.value === "reconfigure" &&
   !hardwareBlocked.value &&
+  currentBudget.value.allowForceOverride &&
   /(磁盘|显存|安全线|安全上限|force_override)/i.test(errorText.value)
 );
 const reconfigVramCheck = computed(() => {
   const response = estimate.value;
-  const capacity = response?.node_capacities?.find(c => c.node_id === props.deployment?.node_id);
+  const capacity = reconfigNodeCapacity.value;
   if (!response || !capacity || capacity.total_vram_gb <= 0) return null;
   const total = capacity.total_vram_gb;
   const required = currentBudget.value.required + capacity.occupied_vram_gb;
@@ -204,13 +196,18 @@ const reconfigVramCheck = computed(() => {
   const level = hardwareBlocked.value || required > limit ? "blocked" : required > total * 0.78 ? "tight" : "safe";
   const note = level === "blocked" ? "超出安全线" : level === "tight" ? "显存紧凑" : "显存充足";
   const text = hardwareBlocked.value || `${describeEstimate(response)} ${currentBudget.value.required} GB，同卡其他占用 ${capacity.occupied_vram_gb.toFixed(2)} GB。${note}（安全线 ${limit.toFixed(2)} GB）`;
-  return { level, text, total, required, percent: Math.round(required / total * 100) };
+  const percent = Math.round((required / total) * 1000) / 10;
+  return { level, text, total, required, percent };
 });
+const reconfigVramExceeded = computed(() => !hardwareBlocked.value && reconfigVramCheck.value?.level === "blocked");
+const reconfigDiskExceeded = computed(() => !hardwareBlocked.value && Boolean(reconfigDiskCheck.value?.exceeds));
 const reconfigNeedsOverride = computed(() =>
-  !hardwareBlocked.value && (reconfigVramCheck.value?.level === "blocked" || Boolean(reconfigDiskCheck.value?.exceeds))
+  !hardwareBlocked.value &&
+  currentBudget.value.allowForceOverride &&
+  (reconfigVramExceeded.value || reconfigDiskExceeded.value)
 );
 const reconfigBlocked = computed(() => activeTab.value === "reconfigure" &&
-  (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || (reconfigNeedsOverride.value && !forceOverrideReconfig.value)));
+  (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || ((reconfigVramExceeded.value || reconfigDiskExceeded.value) && !forceOverrideReconfig.value)));
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
   applyingChatPreset = true;
@@ -664,7 +661,7 @@ const engineBadgeLabel = computed(() => {
               <span class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500" style="left: 92%" title="92% 安全红线" />
             </div>
             <div class="flex flex-wrap items-center justify-between gap-x-2 font-mono text-[11px]">
-              <span>重配预计占 {{ reconfigVramCheck.percent }}%（{{ reconfigVramCheck.required.toFixed(2) }} / {{ reconfigVramCheck.total.toFixed(2) }} GB）</span>
+              <span>重配预计占 {{ reconfigVramCheck.percent.toFixed(1) }}%（{{ reconfigVramCheck.required.toFixed(2) }} / {{ reconfigVramCheck.total.toFixed(2) }} GB）</span>
               <span>92% 安全红线</span>
             </div>
           </div>
@@ -681,7 +678,13 @@ const engineBadgeLabel = computed(() => {
             class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium"
           >
             <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 shrink-0 accent-rose-600" />
-            <span>我已知晓可能触发显存溢出或磁盘空间不足，强制覆盖安全红线继续重载</span>
+            <span>{{
+              reconfigVramExceeded && reconfigDiskExceeded
+                ? "我已知晓可能触发显存溢出或磁盘空间不足，强制覆盖安全上限继续重载"
+                : reconfigDiskExceeded
+                ? "我已知晓磁盘空间可能不足，强制覆盖磁盘安全上限继续重载"
+                : "我已知晓可能触发显存溢出，强制覆盖显存安全红线继续重载"
+            }}</span>
           </label>
         </div>
 
@@ -768,6 +771,10 @@ const engineBadgeLabel = computed(() => {
             ? "当前显卡不支持此精度，请切换精度"
             : !reconfigVramCheck
             ? (loading ? "正在核算显存…" : "等待显存估算")
+            : reconfigBlocked && reconfigVramExceeded && reconfigDiskExceeded
+            ? "显存与磁盘均超上限（请降档或勾选覆盖）"
+            : reconfigBlocked && reconfigDiskExceeded && !reconfigVramExceeded
+            ? "磁盘超上限（请降档、清盘或勾选覆盖）"
             : reconfigBlocked
             ? "显存超红线（请降档或勾选覆盖）"
             : reconfigDirty

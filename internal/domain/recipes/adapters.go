@@ -52,7 +52,7 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	}
 	toolParser := extractStringParam(mergedParams, wfForParser, "tool_call_parser", "")
 	reasoningParser := extractStringParam(mergedParams, wfForParser, "reasoning_parser", "")
-	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
+	script, err := runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
 		CardStart:       started,
 		ModelID:         modelID,
 		Port:            port,
@@ -64,8 +64,19 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		ToolCallParser:  toolParser,
 		ReasoningParser: reasoningParser,
 		TrustRemoteCode: extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
-		EstimatedDiskGB: recipe.EstimatedDiskGB,
+		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
 	})
+	if err != nil {
+		return "", err
+	}
+	if util, ok := parseExplicitVLLMMemUtil(mergedParams, recipe.WorkflowJSON); ok {
+		formatted := strconv.FormatFloat(util, 'f', -1, 64)
+		anchor := fmt.Sprintf("export NEXUS_VLLM_PORT=\"%d\"\n", port)
+		if strings.Contains(script, anchor) {
+			script = strings.Replace(script, anchor, anchor+fmt.Sprintf("export NEXUS_VLLM_GPU_MEM_UTIL=\"%s\"\n", formatted), 1)
+		}
+	}
+	return script, nil
 }
 
 // GGUFAdapter 负责 llama-server GGUF 量化推理引擎脚本渲染。
@@ -86,6 +97,14 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	ctxSize := extractIntParam(mergedParams, recipe.WorkflowJSON, "ctx_size", 16384)
 	// BUG-V2-10：同时兼容 ngl 与内置清单中使用的 gpu_layers 参数名
 	ngl := extractIntParamAny(mergedParams, recipe.WorkflowJSON, []string{"ngl", "gpu_layers"}, 99)
+	parallelSlots, err := parseLlamaParallelSlots(mergedParams, recipe.WorkflowJSON)
+	if err != nil {
+		return "", err
+	}
+	reasoningBudget, err := parseLlamaReasoningBudget(mergedParams, recipe.WorkflowJSON)
+	if err != nil {
+		return "", err
+	}
 	return runtimes.RenderLlamaLauncher(runtimes.LlamaParams{
 		CardStart:       started,
 		ModelID:         modelID,
@@ -97,7 +116,12 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		HFToken:         hfToken,
 		ChatTemplate:    extractStringParam(mergedParams, recipe.WorkflowJSON, "chat_template", ""),
 		DisableJinja:    extractBoolParam(mergedParams, "disable_jinja") || extractBoolParam(recipe.WorkflowJSON, "disable_jinja"),
-		EstimatedDiskGB: recipe.EstimatedDiskGB,
+		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
+		ParallelSlots:   parallelSlots,
+		FlashAttn:       extractStringParam(mergedParams, recipe.WorkflowJSON, "flash_attn", ""),
+		ReasoningFormat: extractStringParam(mergedParams, recipe.WorkflowJSON, "reasoning_format", ""),
+		ReasoningEffort: extractStringParam(mergedParams, recipe.WorkflowJSON, "reasoning_effort", ""),
+		ReasoningBudget: reasoningBudget,
 	})
 }
 
@@ -156,7 +180,7 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
 		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
-		EstimatedDiskGB: recipe.EstimatedDiskGB,
+		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
 	})
 }
 
@@ -184,7 +208,7 @@ func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[strin
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
 		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
-		EstimatedDiskGB: recipe.EstimatedDiskGB,
+		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
 	})
 }
 
@@ -284,7 +308,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
 		}
 		renderedCmd = "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"\n" +
-			fmt.Sprintf("export NEXUS_REQUIRED_DISK_GB=\"%.1f\"\n", maxFloat(0, recipe.EstimatedDiskGB)) +
+			fmt.Sprintf("export NEXUS_REQUIRED_DISK_GB=\"%.1f\"\n", estimateRequiredDiskGB(recipe, mergedParams)) +
 			"export NEXUS_CURRENT_REPO=\"$MODEL_ID\"\n" +
 			runtimes.DiskReclaimScript() + "\n" +
 			"_nexus_disk_reclaim\n" +

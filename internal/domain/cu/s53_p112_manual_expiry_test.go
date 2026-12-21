@@ -25,7 +25,7 @@ func TestS53P112SettleReleasesManualExpiryOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, b := range [][]any{{"b-official", 100.0, iso(now.AddDate(0, 0, 60))}, {"b-manual", 30.0, iso(now.Add(time.Hour))}} {
-		if _, err := store.SQL.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, 'acc', ?, ?, ?, ?, '')`, b[0], b[1], b[1], iso(now), b[2]); err != nil {
+		if _, err := store.SQL.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES (?, 'acc', ?, ?, ?, ?, '', 1)`, b[0], b[1], b[1], iso(now), b[2]); err != nil {
 			t.Fatal(err)
 		}
 	}

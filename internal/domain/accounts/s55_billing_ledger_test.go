@@ -356,19 +356,20 @@ func TestS55M1402SingleActiveAndWindowStoppedTPUFallbackRate(t *testing.T) {
 // 使首轮 SyncAccount 燃速校准与紧随其后的多卡实扣分摊均不发生严重偏斜。
 func TestS55X602DistributeOfficialBurnRateUsesTPUFallbackInSyncPath(t *testing.T) {
 	t.Run("燃速分摊函数首轮权重接入V6E1与V5E1兜底费率", func(t *testing.T) {
+		// 包 A 权威费率权重：A100-40GB=11.77、V6E1=3.50、V5E1=2.00，四位小数最大余额法分摊守恒。
 		gotV6 := DistributeOfficialBurnRate([]rateNode{
-			{ID: "a100", GPUType: "A100-40GB", CUPerHour: 13.08},
+			{ID: "a100", GPUType: "A100-40GB", CUPerHour: 11.77},
 			{ID: "v6e1", GPUType: "V6E1", CUPerHour: 0},
 		}, 21.08)
-		if gotV6["a100"] != 13.08 || gotV6["v6e1"] != 8.0 {
-			t.Fatalf("A100+新V6E1 首轮燃速分摊偏斜：got=%+v want={a100:13.08 v6e1:8.0}", gotV6)
+		if gotV6["a100"] != 16.2483 || gotV6["v6e1"] != 4.8317 {
+			t.Fatalf("A100+新V6E1 首轮燃速分摊偏斜：got=%+v want={a100:16.2483 v6e1:4.8317}", gotV6)
 		}
 		gotV5 := DistributeOfficialBurnRate([]rateNode{
-			{ID: "a100", GPUType: "A100-40GB", CUPerHour: 13.08},
+			{ID: "a100", GPUType: "A100-40GB", CUPerHour: 11.77},
 			{ID: "v5e1", GPUType: "V5E1", CUPerHour: 0},
 		}, 19.08)
-		if gotV5["a100"] != 13.08 || gotV5["v5e1"] != 6.0 {
-			t.Fatalf("A100+新V5E1 首轮燃速分摊偏斜：got=%+v want={a100:13.08 v5e1:6.0}", gotV5)
+		if gotV5["a100"] != 16.3088 || gotV5["v5e1"] != 2.7712 {
+			t.Fatalf("A100+新V5E1 首轮燃速分摊偏斜：got=%+v want={a100:16.3088 v5e1:2.7712}", gotV5)
 		}
 	})
 
@@ -437,11 +438,11 @@ func TestS55X602DistributeOfficialBurnRateUsesTPUFallbackInSyncPath(t *testing.T
 		if err := store.Reader().QueryRowContext(ctx, `SELECT cu_per_hour FROM pool_nodes WHERE id='node-x602-v6e1'`).Scan(&v6Rate); err != nil {
 			t.Fatal(err)
 		}
-		if a100Rate != 13.08 || v6Rate != 8.0 {
-			t.Fatalf("SyncAccount 首轮燃速校准偏斜：a100=%.2f v6e1=%.2f (want 13.08, 8.00)", a100Rate, v6Rate)
+		if a100Rate != 16.2483 || v6Rate != 4.8317 {
+			t.Fatalf("SyncAccount 首轮燃速校准偏斜：a100=%.4f v6e1=%.4f (want 16.2483, 4.8317)", a100Rate, v6Rate)
 		}
 
-		// 核验紧随其后的多卡实扣分摊：A100 应摊 6.54 CU，V6E1 应摊 4.00 CU。
+		// 核验紧随其后的多卡实扣分摊（按权威权重 16.2483 : 4.8317 分摊 10.54 CU）：A100 应摊 8.1242 CU，V6E1 应摊 2.4158 CU。
 		var a100Paid, v6Paid float64
 		if err := store.Reader().QueryRowContext(ctx,
 			`SELECT COALESCE(SUM(cu_consumed),0) FROM ledger_records WHERE node_id='node-x602-a100'`,
@@ -453,8 +454,8 @@ func TestS55X602DistributeOfficialBurnRateUsesTPUFallbackInSyncPath(t *testing.T
 		).Scan(&v6Paid); err != nil {
 			t.Fatal(err)
 		}
-		if a100Paid != 6.54 || v6Paid != 4.0 {
-			t.Fatalf("多卡实扣分摊受首轮燃速偏斜污染：a100Paid=%.4f v6Paid=%.4f (want 6.54, 4.00)", a100Paid, v6Paid)
+		if a100Paid != 8.1242 || v6Paid != 2.4158 {
+			t.Fatalf("多卡实扣分摊受首轮燃速偏斜污染：a100Paid=%.4f v6Paid=%.4f (want 8.1242, 2.4158)", a100Paid, v6Paid)
 		}
 	})
 }

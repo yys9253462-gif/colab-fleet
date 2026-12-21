@@ -99,6 +99,9 @@ func (s *Service) UpdateDeploymentTuning(ctx context.Context, depID string, cfg 
 			return RecipeDeploymentOut{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 		}
 	}
+	if err := s.validateDeploymentMediaTuningVRAM(ctx, dep, cfg); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
 
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -153,6 +156,57 @@ func isManagedBuiltinAudioTuning(recipe RecipeOut, controls catalog.AudioControl
 		return false
 	}
 	return recipe.Builtin || ResolveAdapter(recipe).EngineKind() == string(catalog.EngineTTSServer)
+}
+
+// validateDeploymentMediaTuningVRAM 在运行期免重启热调分辨率、视频帧数或图像批量时复核峰值显存，
+// 防止生图热调至 2048x2048 / n=4 或视频热调超长帧数（如 >124 帧）击穿目标卡 92% 显存安全红线。
+func (s *Service) validateDeploymentMediaTuningVRAM(ctx context.Context, dep RecipeDeploymentOut, cfg RuntimeTuningConfig) error {
+	proto := strings.ToLower(strings.TrimSpace(dep.TuningProtocol))
+	isImage := strings.Contains(proto, "image")
+	isVideo := strings.Contains(proto, "video")
+	if !isImage && !isVideo {
+		return nil
+	}
+	hasRes := cfg.Resolution != nil && strings.TrimSpace(*cfg.Resolution) != ""
+	hasFrames := cfg.Frames != nil && *cfg.Frames > 0
+	hasBatchN := cfg.N != nil && *cfg.N > 1
+	if !hasRes && !hasFrames && !hasBatchN {
+		return nil
+	}
+	rec, err := s.GetRecipe(ctx, dep.RecipeID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	guardNode, err := s.loadNodeForReconfigureGuard(ctx, dep.NodeID, dep.Mode, dep.ID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) {
+			return nil
+		}
+		return err
+	}
+	trialParams := cloneParamsMap(dep.Params)
+	if hasRes {
+		trialParams["resolution"] = strings.TrimSpace(*cfg.Resolution)
+	}
+	if hasFrames {
+		trialParams["frames"] = *cfg.Frames
+	}
+	if hasBatchN {
+		trialParams["n"] = *cfg.N
+	}
+	usableVRAM := EffectiveNodeUsableVRAMGB(guardNode.GPUType, guardNode.SourceType, guardNode.VRAMTotalGB)
+	needVRAM := EstimateDynamicVRAMGBForTarget(rec, trialParams, usableVRAM)
+	safeLimit := usableVRAM * VRAMHardLimitRatio
+	occupied := maxFloat(0, guardNode.OccupiedVRAMGB)
+	available := maxFloat(0, safeLimit-occupied)
+	if needVRAM > available {
+		return fmt.Errorf("%w: 热调参数（分辨率/帧数/批量）预计峰值显存 %.2f GB 超出节点 %s 剩余安全显存 %.2f GB（真机 %.2f GB × 92%%），请降低分辨率、帧数或单次生成数量",
+			ErrVRAMBlocked, needVRAM, guardNode.Name, available, usableVRAM)
+	}
+	return nil
 }
 
 func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeDeploymentOut, modelName string, cfg RuntimeTuningConfig) error {
@@ -291,6 +345,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 				return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 			}
 		}
+		if err := s.validateDeploymentMediaTuningVRAM(ctx, dep, nextTuning); err != nil {
+			return DeploymentReconfigureResponse{}, err
+		}
 		if err := s.writeActiveDeploymentTuning(ctx, dep.ID, tuningBytes); err != nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("原地更新热调参数失败: %w", err)
 		}
@@ -354,11 +411,12 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			}
 		}
 	}
-	precisionNote, err := adaptT4Precision(guardNode.GPUType, rec, mergedParams, req.ForceOverride)
+	precisionNote, err := adaptGPUArchitecture(guardNode.GPUType, rec, mergedParams, req.ForceOverride)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
-	requiredVRAMGB := EstimateDynamicVRAMGB(rec, mergedParams)
+	guardUsable := EffectiveNodeUsableVRAMGB(guardNode.GPUType, guardNode.SourceType, guardNode.VRAMTotalGB)
+	requiredVRAMGB := EstimateDynamicVRAMGBForTarget(rec, mergedParams, guardUsable)
 	if err := checkNodeResourceGuard(guardNode, rec, mergedParams, requiredVRAMGB, req.ForceOverride); err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
@@ -772,7 +830,7 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 	var stoppedPoolReserving bool
 	if rec, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil {
 		stoppedVRAMGB = EstimateDynamicVRAMGB(rec, dep.Params)
-		stoppedPoolReserving = isPoolReservingEngine(rec)
+		stoppedPoolReserving = isPoolReservingEngine(rec, dep.Params)
 	}
 
 	changed := false

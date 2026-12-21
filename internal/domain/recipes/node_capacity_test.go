@@ -199,13 +199,13 @@ func TestVLLMReservedPoolDoesNotBlockReconfigureOrReplaceAndChecksOfflineNode(t 
 	if math.Abs(nReloadVLLM.OccupiedVRAMGB-2.5) > 0.05 {
 		t.Fatalf("共存卡重配 vLLM 应仅保留音频模型估算 2.5 GB，实际 %.2f GB", nReloadVLLM.OccupiedVRAMGB)
 	}
-	// 重配音频：vLLM 未重启其预留池仍在，保留占用约 88.0 - 2.5 = 85.5 GB
+	// 重配音频：vLLM 未重启其 90% 预留池（95.59 * 0.90 = 86.03 GiB）仍在，高于 measured - 2.5 = 85.5 GiB
 	nReloadAudio, err := svc.loadNodeForReconfigureGuard(ctx, g4, "live", audioDep.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if math.Abs(nReloadAudio.OccupiedVRAMGB-85.5) > 0.05 {
-		t.Fatalf("共存卡重配音频时不得抹掉未重启 vLLM 的预留池，期望 85.5 GB，实际 %.2f GB", nReloadAudio.OccupiedVRAMGB)
+	if math.Abs(nReloadAudio.OccupiedVRAMGB-86.03) > 0.05 {
+		t.Fatalf("共存卡重配音频时不得抹掉未重启 vLLM 的预留池，期望 86.03 GB，实际 %.2f GB", nReloadAudio.OccupiedVRAMGB)
 	}
 
 	// 6. [P2] 目标节点已离线（stopped）时，原地重配引擎参数必须立即返回 ErrConflict 且绝不下发远端命令

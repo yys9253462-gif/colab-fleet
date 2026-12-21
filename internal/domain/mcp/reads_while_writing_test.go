@@ -37,6 +37,26 @@ func TestMCPReadToolsWithWriterOccupied(t *testing.T) {
 			t.Fatalf("%s 未返回完整只读结果，调用期限状态 %v", tool, ctx.Err())
 		}
 		delete(reply.Result.Data, "checked_at")
+		if tool == "list_nodes" {
+			items, ok := reply.Result.Data["items"].([]any)
+			if !ok || len(items) == 0 {
+				t.Fatalf("list_nodes 未返回非空节点列表: %#v", reply.Result.Data["items"])
+			}
+			for i, rawItem := range items {
+				item, ok := rawItem.(map[string]any)
+				if !ok {
+					t.Fatalf("list_nodes 第 %d 项结构非法: %T", i, rawItem)
+				}
+				serverNow, ok := item["server_now"].(string)
+				if !ok || serverNow == "" {
+					t.Fatalf("list_nodes 第 %d 项缺少非空 server_now: %#v", i, item["server_now"])
+				}
+				if _, err := time.Parse(time.RFC3339, serverNow); err != nil {
+					t.Fatalf("list_nodes 第 %d 项 server_now 非合法 RFC3339 时间戳 %q: %v", i, serverNow, err)
+				}
+				delete(item, "server_now")
+			}
+		}
 		return reply.Result.Data
 	}
 

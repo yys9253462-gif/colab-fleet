@@ -116,7 +116,7 @@ func (s *Service) resolvePromptEnhancerTargets(
 	}
 	var healthy []RouteTarget
 	for _, t := range all {
-		if t.Modality != "chat" || s.IsCircuitOpen(t.NodeID) || isLikelyEmbeddingOrRerankTarget(t) {
+		if t.Modality != "chat" || s.IsCircuitOpen(t.NodeID) || s.IsDeploymentCircuitOpen(deploymentCircuitKey(t)) || isLikelyEmbeddingOrRerankTarget(t) {
 			continue
 		}
 		if !keyAllowsModelName(key.AllowedModels, t.ModelName) {

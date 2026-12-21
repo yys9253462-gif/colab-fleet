@@ -284,9 +284,19 @@
             "format": "int64",
             "type": "integer"
           },
+          "active_pool_runway_hours": {
+            "description": "在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）",
+            "format": "double",
+            "type": "number"
+          },
           "burn_forecast_text": {
             "description": "全池消耗与续航中文解读",
             "type": "string"
+          },
+          "idle_standby_cu_balance": {
+            "description": "当前无在跑计费卡的可调度账号闲置备用计算单元总量",
+            "format": "double",
+            "type": "number"
           },
           "items": {
             "description": "账号脱敏列表",
@@ -298,12 +308,22 @@
               "null"
             ]
           },
+          "min_active_account_runway_hours": {
+            "description": "当前在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）",
+            "format": "double",
+            "type": "number"
+          },
           "mode": {
             "description": "当前系统运行模式（live 或 simulation）",
             "type": "string"
           },
           "pool_runway_hours_at_current_burn": {
-            "description": "按当前总燃速估算的预计续航小时数",
+            "description": "按最快断卡（木桶最短板）估算的预计续航小时数",
+            "format": "double",
+            "type": "number"
+          },
+          "runway_burn_rate_cu_per_hour": {
+            "description": "参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）",
             "format": "double",
             "type": "number"
           },
@@ -336,6 +356,8 @@
           "usable_cu_balance",
           "active_billing_nodes_count",
           "total_burn_rate_cu_per_hour",
+          "idle_standby_cu_balance",
+          "runway_burn_rate_cu_per_hour",
           "burn_forecast_text"
         ],
         "type": "object"
@@ -406,6 +428,11 @@
             "format": "double",
             "type": "number"
           },
+          "current_runway_hours": {
+            "description": "结合当前在跑燃速、已确认到期批次硬截断与在途估算的实时可用时长（小时）",
+            "format": "double",
+            "type": "number"
+          },
           "email": {
             "description": "谷歌账号邮箱",
             "type": "string"
@@ -433,6 +460,10 @@
           },
           "has_credentials": {
             "description": "是否已加密托管开放授权凭据",
+            "type": "boolean"
+          },
+          "has_unconfirmed_expiry": {
+            "description": "是否存在尚未手工确认到期日的有效计算单元批次",
             "type": "boolean"
           },
           "id": {
@@ -498,6 +529,7 @@
           "cu_total_granted",
           "expiring_soon_cu",
           "burn_rate_per_hour",
+          "has_unconfirmed_expiry",
           "estimated_hours_by_gpu",
           "batches",
           "created_at",
@@ -1455,6 +1487,10 @@
             "description": "过期时间（UTC）",
             "type": "string"
           },
+          "expiry_confirmed": {
+            "description": "到期日是否经管理员手工确认（false 表示官方自动同步盲写参考值，不清零不截断）",
+            "type": "boolean"
+          },
           "granted_at": {
             "description": "授信时间（UTC）",
             "type": "string"
@@ -1485,6 +1521,7 @@
           "granted_at",
           "expires_at",
           "days_left",
+          "expiry_confirmed",
           "note"
         ],
         "type": "object"
@@ -3070,6 +3107,10 @@
           "status": {
             "type": "string"
           },
+          "usable_vram_gb": {
+            "format": "double",
+            "type": "number"
+          },
           "vram_gb": {
             "format": "double",
             "type": "number"
@@ -3088,6 +3129,7 @@
           "label",
           "architecture",
           "vram_gb",
+          "usable_vram_gb",
           "cu_per_hour",
           "vram_ratio",
           "vram_percent",
@@ -4416,6 +4458,11 @@
             "format": "double",
             "type": "number"
           },
+          "active_pool_runway_hours": {
+            "description": "在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）",
+            "format": "double",
+            "type": "number"
+          },
           "by_account": {
             "description": "按账号消耗分布",
             "items": {
@@ -4461,7 +4508,12 @@
             "type": "number"
           },
           "estimated_runway_hours": {
-            "description": "按当前燃烧率预计剩余续航小时数",
+            "description": "按最快断卡（木桶最短板）计算的预计剩余续航小时数",
+            "format": "double",
+            "type": "number"
+          },
+          "idle_standby_cu_balance": {
+            "description": "当前无在跑计费卡的可调度账号闲置备用计算单元总量",
             "format": "double",
             "type": "number"
           },
@@ -4470,9 +4522,19 @@
             "format": "double",
             "type": "number"
           },
+          "min_active_account_runway_hours": {
+            "description": "在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）",
+            "format": "double",
+            "type": "number"
+          },
           "mode": {
             "description": "当前统计主口径：live 或 simulation",
             "type": "string"
+          },
+          "runway_burn_rate_cu_per_hour": {
+            "description": "参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）",
+            "format": "double",
+            "type": "number"
           },
           "simulation_total_cu": {
             "description": "仿真演练（simulation）历史总消耗（严格独立口径）",
@@ -4517,6 +4579,8 @@
           "total_cu_remaining",
           "dispatchable_cu_remaining",
           "active_burn_rate_per_hour",
+          "idle_standby_cu_balance",
+          "runway_burn_rate_cu_per_hour",
           "daily_curve",
           "by_account",
           "by_gpu",
@@ -5816,6 +5880,11 @@
             "description": "运行时访问地址",
             "type": "string"
           },
+          "estimated_runway_hours": {
+            "description": "结合所属账号有效批次到期日与在跑多卡燃速估算的预计可用时长（小时）",
+            "format": "double",
+            "type": "number"
+          },
           "gpu_temperature_c": {
             "description": "显卡核心温度（摄氏度）",
             "format": "double",
@@ -5909,6 +5978,10 @@
           },
           "runtime_started_at": {
             "description": "已核实的云端运行时开卡时间（UTC），未知时省略",
+            "type": "string"
+          },
+          "server_now": {
+            "description": "服务端当前协调世界时时间戳（供前端校准倒计时消除客户端时钟偏移）",
             "type": "string"
           },
           "source_type": {
@@ -7901,6 +7974,13 @@
           "preset": {
             "type": "string"
           },
+          "reasoning_budget": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reasoning_effort": {
+            "type": "string"
+          },
           "resolution": {
             "type": "string"
           },
@@ -9554,6 +9634,21 @@
             "format": "double",
             "type": "number"
           },
+          "frames": {
+            "description": "可选视频生成帧数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "gpu_layers": {
+            "description": "可选 llama-server 显卡卸载层数（-ngl）",
+            "format": "int64",
+            "type": "integer"
+          },
+          "gpu_memory_utilization": {
+            "description": "可选 vLLM 显存预留池占比（0.05~0.99）",
+            "format": "double",
+            "type": "number"
+          },
           "include_node_capacity": {
             "description": "附带当前模式在线节点容量",
             "type": "boolean"
@@ -9577,6 +9672,10 @@
           },
           "reconfigure_deployment_id": {
             "description": "原地重配的部署编号，用于核算可回收显存",
+            "type": "string"
+          },
+          "resolution": {
+            "description": "可选生图或视频分辨率（如 1024x1024）",
             "type": "string"
           }
         },
@@ -9669,6 +9768,16 @@
             "format": "int64",
             "type": "integer"
           },
+          "allow_force_override": {
+            "type": "boolean"
+          },
+          "disk_limit_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "hardware_block_reason": {
+            "type": "string"
+          },
           "lock_holder": {
             "type": "string"
           },
@@ -9683,6 +9792,10 @@
             "format": "double",
             "type": "number"
           },
+          "required_vram_gb": {
+            "format": "double",
+            "type": "number"
+          },
           "total_vram_gb": {
             "format": "double",
             "type": "number"
@@ -9694,7 +9807,10 @@
           "occupied_vram_gb",
           "replace_occupied_vram_gb",
           "active_deployments",
-          "lock_holder"
+          "lock_holder",
+          "required_vram_gb",
+          "disk_limit_gb",
+          "allow_force_override"
         ],
         "type": "object"
       },

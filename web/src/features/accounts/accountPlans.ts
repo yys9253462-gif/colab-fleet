@@ -52,5 +52,5 @@ export function matchesPlanFilter(account: AccountOut, filter: string): boolean 
 }
 
 export function monthlyLabel(amount: number): string {
-  return amount.toLocaleString("zh-CN") + " CU/月";
+  return amount.toLocaleString("zh-CN") + " 计算单元/月";
 }

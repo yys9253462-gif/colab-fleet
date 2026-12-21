@@ -213,16 +213,16 @@ func TestS54P269TPUZeroRatePreservesCalibrationAndDelayedBilling(t *testing.T) {
 		if _, err := reconcileLiveCUBalanceTx(ctx, tx, acc.ID, 100.0, 0, true, tStop.Add(15*time.Minute)); err != nil {
 			t.Fatal(err)
 		}
-		// 1 小时 V6E1 延迟扣费 5.50 CU 应归属。
-		logged, err := reconcileLiveCUBalanceTx(ctx, tx, acc.ID, 94.5, 0, true, tBill)
+		// 1 小时 V6E1（包 A 权威基准 3.50 CU/h，含 30m 宽限上限 5.255 CU）延迟扣费 3.50 CU 应归属。
+		logged, err := reconcileLiveCUBalanceTx(ctx, tx, acc.ID, 96.5, 0, true, tBill)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if logged != 5.5 {
-			t.Fatalf("校准前停机的 TPU 延迟扣费未按兜底上限归属：logged=%.4f want=5.5000", logged)
+		if logged != 3.5 {
+			t.Fatalf("校准前停机的 TPU 延迟扣费未按兜底上限归属：logged=%.4f want=3.5000", logged)
 		}
 		// 异常暴跌 80 CU 远超合理上限，必须仍落入余额调整而不误记算力消费。
-		loggedHuge, err := reconcileLiveCUBalanceTx(ctx, tx, acc.ID, 14.5, 0, true, tBill.Add(15*time.Minute))
+		loggedHuge, err := reconcileLiveCUBalanceTx(ctx, tx, acc.ID, 16.5, 0, true, tBill.Add(15*time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -921,10 +921,10 @@ func TestS54S53P227DeleteExpiredBatchesPreservesObservedBalance(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.SQL.Exec(`
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-		('batch-p227-active', ?, 100.0, 80.0, ?, ?, '有效官方批'),
-		('batch-p227-expired', ?, 10.0, 5.0, ?, ?, '已过期残批'),
-		('batch-p227-zero', ?, 10.0, 0.0, ?, ?, '已耗尽批')`,
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+		('batch-p227-active', ?, 100.0, 80.0, ?, ?, '有效官方批', 1),
+		('batch-p227-expired', ?, 10.0, 5.0, ?, ?, '已过期残批', 1),
+		('batch-p227-zero', ?, 10.0, 0.0, ?, ?, '已耗尽批', 1)`,
 		acc.ID, nowISO, formatISOUTC(now.AddDate(0, 0, 30)),
 		acc.ID, nowISO, formatISOUTC(now.Add(-time.Hour)),
 		acc.ID, nowISO, formatISOUTC(now.AddDate(0, 0, 30)),

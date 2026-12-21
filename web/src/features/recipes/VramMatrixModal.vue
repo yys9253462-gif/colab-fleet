@@ -3,7 +3,13 @@
 import { computed, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { AlertTriangle, ArrowRight, Calculator, CheckCircle2, Cpu, HardDrive, ShieldAlert } from "lucide-vue-next";
-import { CONTEXT_PRESETS, formatQuantLabel } from "./vramEstimate";
+import {
+  CONTEXT_PRESETS,
+  calcMinVramGbForRacer,
+  formatQuantLabel,
+  isVllmRecipe,
+  matchesContextPreset
+} from "./vramEstimate";
 import { describeEstimate, useVramMatrix } from "./useVramMatrix";
 import type { components } from "@/shared/api/schema.generated";
 import { useDraftStore } from "@/shared/stores/draftStore";
@@ -29,13 +35,14 @@ const router = useRouter();
 const draftStore = useDraftStore();
 
 function goRaceForTier(tier: GPUTierEvaluation): void {
-  // 对 T4 动态 FP8 降级试算等按单档估算的场景，按该档位实际所需显存（vram_gb - headroom_gb）计算，并封顶至单档显存与 128 GB 上限，避免跳转抢卡页立即报红阻断
+  // 按该档位真机物理可用显存减去余量核算实际需求，并按安全系数折算最低物理显存（封顶至单档显存与 128 GB 上限）
+  const tierUsable = tier.usable_vram_gb > 0 ? tier.usable_vram_gb : tier.vram_gb;
   const tierRequired =
-    Number.isFinite(tier.headroom_gb) && tier.vram_gb > 0
-      ? Math.max(0, tier.vram_gb - tier.headroom_gb)
-      : (result.value?.required_vram_gb || tier.vram_gb);
+    Number.isFinite(tier.headroom_gb) && tierUsable > 0
+      ? Math.max(0, tierUsable - tier.headroom_gb)
+      : (result.value?.required_vram_gb || tierUsable);
   const tierCap = tier.vram_gb > 0 ? Math.min(128, tier.vram_gb) : 128;
-  const minVramGb = Math.max(0, Math.min(tierCap, Math.ceil(tierRequired)));
+  const minVramGb = Math.max(0, Math.min(tierCap, calcMinVramGbForRacer(tierRequired, isVllmRecipe(recipe.value))));
   draftStore.setRacerDraft({
     gpuTiers: [tier.gpu_type],
     minVramGb,
@@ -47,11 +54,18 @@ function goRaceForTier(tier: GPUTierEvaluation): void {
 
 const QUANT_OPTIONS = [
   { value: "bf16", label: "原版无损 BF16（高精度）" },
+  { value: "bf16_nvfp4_kv", label: "BF16 权重 + NVFP4 缓存（G4 长上下文）" },
   { value: "fp16", label: "半精度 FP16" },
   { value: "fp8", label: "八比特 FP8（推荐大卡）" },
   { value: "int8", label: "八比特 INT8" },
-  { value: "int4", label: "四比特 INT4 / AWQ" },
-  { value: "gguf_q4", label: "GGUF Q4 均衡量化" }
+  { value: "int4", label: "四比特 INT4" },
+  { value: "awq", label: "AWQ 四比特预量化" },
+  { value: "gptq", label: "GPTQ 四比特预量化" },
+  { value: "Q4_K_M", label: "GGUF Q4_K_M 均衡量化（推荐）" },
+  { value: "Q5_K_M", label: "GGUF Q5_K_M 高质量五比特" },
+  { value: "Q6_K", label: "GGUF Q6_K 近无损六比特" },
+  { value: "Q8_0", label: "GGUF Q8_0 八比特近无损" },
+  { value: "gguf_q4", label: "GGUF Q4 通用均衡量化" }
 ];
 
 const QUICK_PRESETS = [
@@ -86,7 +100,9 @@ watch(() => [props.open, props.initial] as const, ([open, initial]) => {
   form.model_params_b = initial?.params_b ?? 27.8;
   form.estimated_disk_gb = initial?.estimated_disk_gb ?? 34;
   form.quantization = initial ? String(quantParam.value?.default || initial.default_quant || "") : "fp8";
-  form.context_length = initial ? Number(contextParam.value?.default) || 0 : 16384;
+  const rawCtx = initial ? Number(contextParam.value?.default) || 0 : 16384;
+  const matchedPreset = CONTEXT_PRESETS.find((p) => matchesContextPreset(rawCtx, p));
+  form.context_length = matchedPreset ? matchedPreset.value : rawCtx;
 }, { immediate: true });
 
 const matrixRequest = computed(() => {
@@ -224,7 +240,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             class="nexus-select bg-nexus-surface py-1.5 font-mono"
           >
             <option v-if="!form.context_length" :value="0">配方默认</option>
-            <option v-else-if="!CONTEXT_PRESETS.some(p => p.value === form.context_length)" :value="form.context_length">{{ form.context_length }}</option>
+            <option v-else-if="!CONTEXT_PRESETS.some(p => matchesContextPreset(form.context_length, p))" :value="form.context_length">{{ form.context_length }}</option>
             <option v-for="p in CONTEXT_PRESETS" :key="p.value" :value="p.value">{{ p.label }}</option>
           </select>
         </label>
@@ -337,7 +353,12 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
                 />
               </div>
               <div class="font-mono text-[11px] text-nexus-muted tabular-nums">
-                显存 {{ tier.vram_gb }} GB · 参考燃速 {{ tier.cu_per_hour }} 算力单元/时
+                <template v-if="tier.usable_vram_gb > 0 && Math.abs(tier.usable_vram_gb - tier.vram_gb) >= 0.05">
+                  标称 {{ tier.vram_gb }} GB（真机可用 {{ tier.usable_vram_gb.toFixed(2) }} GiB） · 参考燃速 {{ tier.cu_per_hour }} 计算单元/时
+                </template>
+                <template v-else>
+                  显存 {{ tier.vram_gb }} GB · 参考燃速 {{ tier.cu_per_hour }} 计算单元/时
+                </template>
               </div>
             </div>
 

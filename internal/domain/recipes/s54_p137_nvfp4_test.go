@@ -63,10 +63,10 @@ func TestS54P137NVFP4MemoryAndHubImport(t *testing.T) {
 			t.Errorf("通用矩阵 70B NVFP4 权重显存期望约 38.5 GB，实际 %.2f GB", genericResp.Breakdown.WeightsGB)
 		}
 
-		// 防回归：bf16_nvfp4_kv（BF16 权重 + NVFP4 KV Cache）必须保持 2.0 B/param，绝不能被误降为 0.55
+		// 防回归：bf16_nvfp4_kv（BF16 权重 + NVFP4 KV Cache）必须保持二进制 1.8626 GiB/B，绝不能被误降为 0.54
 		factor, norm := resolveQuantBytesFactor(runtimes.Qwen4NativeKVProfile)
-		if factor != 2.0 || norm != "bf16" {
-			t.Errorf("bf16_nvfp4_kv 权重系数期望 (2.0, bf16)，实际 (%.2f, %q)", factor, norm)
+		if factor < 1.85 || factor > 1.88 || norm != "bf16" {
+			t.Errorf("bf16_nvfp4_kv 权重系数期望 (~1.8626, bf16)，实际 (%.4f, %q)", factor, norm)
 		}
 	})
 

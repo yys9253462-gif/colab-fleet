@@ -112,11 +112,24 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
         if not cfg_path.is_file():
             raise RuntimeError(f"未在 {MODEL_DIR} 找到 IndexTTS-2.5 配置文件 config.yaml")
         use_bf16 = bool(cuda and dtype == torch.bfloat16)
+        use_fp16 = bool(cuda and dtype == torch.float16)
+        idx_kw: Dict[str, Any] = {"cfg_path": str(cfg_path), "model_dir": MODEL_DIR}
+        if use_fp16:
+            # T4 等算力 < sm_80 显卡不支持 BF16，优先启用 use_fp16=True 避免退化 FP32 造成显存暴涨。
+            idx_kw["use_fp16"] = True
+        else:
+            idx_kw["use_bf16"] = use_bf16
         try:
-            pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR, use_bf16=use_bf16)
+            pipe = IndexTTS2(**idx_kw)
         except TypeError as exc:
-            if "use_bf16" in str(exc) or "unexpected keyword" in str(exc).lower():
-                pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR)
+            if any(k in str(exc).lower() for k in ("use_fp16", "use_bf16", "unexpected keyword")):
+                try:
+                    pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR, use_bf16=use_bf16) if use_fp16 else IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR)
+                except TypeError as exc2:
+                    if any(k in str(exc2).lower() for k in ("use_bf16", "unexpected keyword")):
+                        pipe = IndexTTS2(cfg_path=str(cfg_path), model_dir=MODEL_DIR)
+                    else:
+                        raise
             else:
                 raise
         return pipe, "indextts25"

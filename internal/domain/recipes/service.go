@@ -35,6 +35,7 @@ type Service struct {
 
 	probeMu           sync.Mutex
 	probeFails        map[string]int
+	semanticFails     map[string]int
 	watcherLastProbed map[string]time.Time
 
 	nodeEpochMu sync.Mutex
@@ -106,6 +107,7 @@ func NewService(store *db.Store, settings core.Settings, cat *catalog.Catalog, e
 		nodeLocks:         nodeLocks,
 		executor:          executor,
 		probeFails:        make(map[string]int),
+		semanticFails:     make(map[string]int),
 		watcherLastProbed: make(map[string]time.Time),
 		nodeEpochs:        make(map[string]uint64),
 		hubClient:         newSafeHubHTTPClient(15 * time.Second),

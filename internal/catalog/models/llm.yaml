@@ -3,10 +3,10 @@ models:
   - id: "model-qwen4-35b-a3b-fp8"
     name: "Qwen4-35B-A3B FP8（最新混合专家旗舰）"
     category: "llm"
-    description: "通义千问最新开源混合专家多模态大模型（总参 35B / 激活 3B，官方 FP8 权重约 56.1 GB，百万级长上下文），兼具高推理吞吐与视觉理解，一键拉起 OpenAI 兼容 vLLM 网关。"
-    default_gpu: "A100-80GB"
-    estimated_vram_gb: 64
-    estimated_disk_gb: 68
+    description: "通义千问最新开源混合专家多模态大模型（总参 35B / 激活 3B，官方 FP8 权重约 56.1 GB，已实测自动卸载 20B 词表至内存），默认 16K 上下文稳跑 A100-40GB，长上下文推荐 A100-80GB / G4 96GB，一键拉起 OpenAI 兼容 vLLM 网关。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 35
+    estimated_disk_gb: 61
     model_repo: "Qwen/Qwen4-35B-A3B-FP8"
     license_name: "Apache-2.0"
     params_b: 35
@@ -32,8 +32,8 @@ models:
     category: "llm"
     description: "Unsloth 精调 Qwen4-35B-A3B GGUF 量化版（实测 Q4_K_M 双片共 32.77 GB，Apache-2.0），原生 CUDA 加速 llama-server 智能选片低显存量化直拉，A100 40GB 及以上极速稳跑。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 35.5
-    estimated_disk_gb: 38
+    estimated_vram_gb: 34.5
+    estimated_disk_gb: 35.5
     model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
     license_name: "Apache-2.0"
     params_b: 35
@@ -59,8 +59,8 @@ models:
     category: "llm"
     description: "Meta 最新开源 30B 稠密多模态代码与智能体旗舰（Apache-2.0 免门禁，原始 BF16 权重 55.49 GB，原生百万级上下文与四档思考深度）。实测 vLLM 夜间版原生支持思考分离与 muse_glimmer 工具调用解析，80GB/96GB 卡默认原版无损 BF16 满血运行，40GB 卡可选在线 FP8 量化。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 64
-    estimated_disk_gb: 64
+    estimated_vram_gb: 56
+    estimated_disk_gb: 59
     model_repo: "meta-models/Muse-Glimmer-1.5-30B"
     license_name: "Apache-2.0"
     params_b: 30
@@ -88,8 +88,8 @@ models:
     category: "llm"
     description: "Unsloth 无损转换 Meta Muse Glimmer 1.5 30B GGUF 量化版（95 万下载，Apache-2.0 免门禁，默认 UD-Q4_K_XL 仅 14.61 GB，自动过滤 dflash 草稿头），单张 L4 24GB 即可高速满层畅跑代码、智能体与工具调用。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 19
-    estimated_disk_gb: 20
+    estimated_vram_gb: 16.5
+    estimated_disk_gb: 16.5
     model_repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF"
     license_name: "Apache-2.0"
     params_b: 30
@@ -104,19 +104,23 @@ models:
       quant_tag: "UD-Q4_K_XL"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_muse_glimmer15_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_gguf_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --flash-attn auto --jinja --reasoning-format {reasoning_format} > /tmp/nexus_muse_glimmer15_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_gguf_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Muse-Glimmer-1.5-30B-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "UD-Q4_K_XL", options: ["UD-Q4_K_XL", "NVFP4", "UD-Q5_K_M", "UD-Q6_K_XL", "Q8_0", "BF16"]}
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "auto", options: ["auto", "1", "2", "4"]}
+      - {key: "reasoning_effort", label: "默认思考强度", type: "select", default: "medium", options: ["low", "medium", "high", "xhigh"]}
+      - {key: "reasoning_format", label: "思考解析格式", type: "select", default: "auto", options: ["auto", "deepseek", "none"]}
+      - {key: "reasoning_budget", label: "思考词元预算（-1不限/0关闭）", type: "number", default: -1}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-fp8"
     name: "Qwen3.8-27B FP8（新代际稠密多模态旗舰）"
     category: "llm"
     description: "通义千问 2026-11 新代际 27.8B 原生 FP8 稠密视觉理解与代码推理旗舰（563 万下载，实测仅 28.77 GB，256K 长上下文），A100 40GB 满速直跑 vLLM。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 33
-    estimated_disk_gb: 34
+    estimated_vram_gb: 33.5
+    estimated_disk_gb: 31.5
     model_repo: "Qwen/Qwen3.8-27B-FP8"
     license_name: "Apache-2.0"
     params_b: 27.8
@@ -171,8 +175,8 @@ models:
     category: "llm"
     description: "通义千问 80B 编程与代码推理旗舰 GGUF 量化版（实测 Q4_K_M 单片 45.20 GB，支持 32K+ 长上下文），专为自主写码、重构与终端智能体打造，A100 80GB 满血畅跑。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 52
-    estimated_disk_gb: 52
+    estimated_vram_gb: 48
+    estimated_disk_gb: 49
     model_repo: "unsloth/Qwen3-Coder-Next-GGUF"
     license_name: "Apache-2.0"
     params_b: 79.7
@@ -196,10 +200,10 @@ models:
   - id: "model-gemma4-31b-it"
     name: "Gemma 4 31B-IT（谷歌开源推理旗舰）"
     category: "llm"
-    description: "谷歌 Apache-2.0 宽松开源旗舰图文多模态模型（31.3B，权重约 58.3 GB），原精度 BF16 适配 H100 80GB / G4 96GB，支持高精深度推理与视觉问答。"
-    default_gpu: "H100-80GB"
-    estimated_vram_gb: 68
-    estimated_disk_gb: 68
+    description: "谷歌 Apache-2.0 宽松开源旗舰图文多模态模型（31.3B，权重约 58.3 GB），原精度 BF16 适配 A100 80GB / H100 80GB / G4 96GB，支持高精深度推理与视觉问答。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 64
+    estimated_disk_gb: 63
     model_repo: "google/gemma-4-31B-it"
     license_name: "Apache-2.0"
     params_b: 31.3
@@ -225,8 +229,8 @@ models:
     category: "llm"
     description: "谷歌 548 万下载人气混合专家模型 GGUF 版（总参 25.8B / 激活 4B，实测 Q4_K_M 单片仅 15.78 GB，Apache-2.0），单张 L4 24GB 极速推理长文对话（当前 GGUF 仅加载纯文本权重，不含视觉投影）。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 19
-    estimated_disk_gb: 20
+    estimated_vram_gb: 18
+    estimated_disk_gb: 17.5
     model_repo: "unsloth/gemma-4-26B-A4B-it-GGUF"
     license_name: "Apache-2.0"
     params_b: 25.8
@@ -250,10 +254,10 @@ models:
   - id: "model-gemma4-e4b-it"
     name: "Gemma 4 E4B-IT（全模态轻量高速版）"
     category: "llm"
-    description: "谷歌超高下载全模态（文本/图像/音频）轻量模型（权重实测 14.9 GB），推荐 L4 24GB 流畅满速部署（若在旧卡 T4 运行将自动适配 FP16）。"
+    description: "谷歌超高下载全模态（文本/图像/音频）轻量模型（全模态权重实测 14.92 GB），推荐 L4 24GB 及以上流畅满速部署。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 16.5
-    estimated_disk_gb: 18
+    estimated_vram_gb: 18.5
+    estimated_disk_gb: 16.5
     model_repo: "google/gemma-4-E4B-it"
     license_name: "Apache-2.0"
     params_b: 8
@@ -279,8 +283,8 @@ models:
     category: "llm"
     description: "ThinkingMachines 2026-11 现象级深度思考与代码推理新星（654 万下载，26.4B，实测 Q4_K_M 单片 15.47 GB），单张 L4 24GB 高速稳跑。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18.8
-    estimated_disk_gb: 20
+    estimated_vram_gb: 17.5
+    estimated_disk_gb: 17
     model_repo: "unsloth/Inkling-2-Mini-GGUF"
     license_name: "Apache-2.0"
     params_b: 26.4
@@ -306,8 +310,8 @@ models:
     category: "llm"
     description: "面壁智能 2026-12 热榜前三高效混合专家模型（总参 15B / 激活 2.5B，原仓支持 512K 超长上下文，实测 Q4_K_M 仅 8.49 GB），免费 T4 16GB 即可满速飙车。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 11
-    estimated_disk_gb: 12
+    estimated_vram_gb: 10.5
+    estimated_disk_gb: 10
     model_repo: "openbmb/MiniCPM5-15B-A2.5B-GGUF"
     license_name: "Apache-2.0"
     params_b: 15
@@ -333,8 +337,8 @@ models:
     category: "llm"
     description: "智谱 MIT 宽松开源 31.2B-A3B 高速混合专家模型 GGUF 版（实测 Q4_K_M 单片 17.05 GB），中文写作、智能体工具调用与代码推理表现均衡，单卡 L4 24GB 稳跑。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 20.2
-    estimated_disk_gb: 21
+    estimated_vram_gb: 19.5
+    estimated_disk_gb: 19
     model_repo: "unsloth/GLM-4.7-Flash-GGUF"
     license_name: "MIT"
     params_b: 31.2
@@ -358,10 +362,10 @@ models:
   - id: "model-deepseek-r1-qwen3-8b"
     name: "DeepSeek-R1-0528-Qwen3-8B（深度求索官方深度思考）"
     category: "llm"
-    description: "深度求索官方 MIT 开源蒸馏深度思考推理模型（8.2B，实测 BF16 原版仅 15.26 GB，支持 128K 长上下文），数学逻辑与代码推理出众，单卡 L4 24GB 走 vLLM 秒级响应。"
+    description: "深度求索官方 MIT 开源蒸馏深度思考推理模型（8.2B，实测 BF16 原版仅 15.26 GB，支持 128K 长上下文），数学逻辑与代码推理出众，默认 8K 上下文稳跑单卡 L4 24GB（长上下文推荐 A100 40GB 及以上）。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18.5
-    estimated_disk_gb: 20
+    estimated_vram_gb: 19.8
+    estimated_disk_gb: 17
     model_repo: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
     license_name: "MIT"
     params_b: 8.2
@@ -373,22 +377,22 @@ models:
       engine: "vllm"
       model_id: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
       port: 8000
-      max_model_len: 16384
+      max_model_len: 8192
       tool_call_parser: "hermes"
       reasoning_parser: "deepseek_r1"
       packages: ["vllm"]
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser deepseek_r1 > /tmp/nexus_ds_r1_8b_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_ds_r1_8b_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"}
-      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 8192}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-gpt-oss-20b-gguf"
     name: "OpenAI gpt-oss-20B（T4 可跑开源深度推理）"
     category: "llm"
     description: "OpenAI Apache-2.0 开源 20.9B 混合专家推理模型 GGUF 版（实测 Q4_K_M 单片仅 10.83 GB），兼容免费 T4 16GB 极速推理，擅长逻辑拆解、函数调用与代码分析。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 13.2
-    estimated_disk_gb: 14
+    estimated_vram_gb: 12.5
+    estimated_disk_gb: 12.5
     model_repo: "unsloth/gpt-oss-20b-GGUF"
     license_name: "Apache-2.0"
     params_b: 20.9
@@ -414,8 +418,8 @@ models:
     category: "llm"
     description: "Mistral AI 官方纯净 GGUF 14B 深度推理模型（实测 Q4_K_M 单片仅 7.67 GB，Apache-2.0），免费 T4 16GB 轻松满速运行，专注思维链逻辑与代码推理。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 10.5
-    estimated_disk_gb: 11
+    estimated_vram_gb: 11.5
+    estimated_disk_gb: 9.5
     model_repo: "mistralai/Ministral-3-14B-Reasoning-2512-GGUF"
     license_name: "Apache-2.0"
     params_b: 14
@@ -441,8 +445,8 @@ models:
     category: "llm"
     description: "OpenAI Apache-2.0 开源 120B 混合专家满血旗舰 GGUF 版（实测 Q4_K_M 双片 58.46 GB），A100 80GB / G4 96GB 单卡全层卸载畅跑复杂代码推理与深度思考。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 64
-    estimated_disk_gb: 65
+    estimated_vram_gb: 61
+    estimated_disk_gb: 63
     model_repo: "unsloth/gpt-oss-120b-GGUF"
     license_name: "Apache-2.0"
     params_b: 120
@@ -468,8 +472,8 @@ models:
     category: "llm"
     description: "NVIDIA 2026-08 开源 31.6B-A3B 混合架构长上下文旗舰（实测 BF16 原版 58.84 GB，支持 256K 超长上下文，原生 NemotronHForCausalLM），适配 A100 80GB / G4 96GB。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 66
-    estimated_disk_gb: 65
+    estimated_vram_gb: 62.5
+    estimated_disk_gb: 63.5
     model_repo: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
     license_name: "NVIDIA-Open"
     params_b: 31.6

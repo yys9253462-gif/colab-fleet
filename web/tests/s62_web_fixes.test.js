@@ -677,7 +677,8 @@ test("S62-08 DeployWizardModal 外链经 safeHref 净化并带 noopener noreferr
   assert.match(src, /:href="safeHref\(recipe\?\.source_url\)"/, "recipe.source_url 必须经过 safeHref() 净化");
   assert.doesNotMatch(src, /rel="noreferrer"(?!\s)/, "外链 rel 应统一为 noopener noreferrer");
   assert.match(src, /rel="noopener noreferrer"/);
-  assert.match(src, /\[props\.recipe\.default_gpu \|\| "L4-24GB", "A100-40GB"\]/, "<=40GB 配方去抢大卡档位应与 RecipesPage 保持一致");
+  assert.match(src, /recommendedRacerTiersForVram/, "DeployWizardModal 去抢大卡档位须统一复用 recommendedRacerTiersForVram 与 RecipesPage 保持一致");
+  assert.match(src, /calcMinVramGbForRacer/, "DeployWizardModal 去抢大卡最低显存须统一按 92% 安全系数折算");
 });
 
 // ============================================================================

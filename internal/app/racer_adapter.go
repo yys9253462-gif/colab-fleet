@@ -20,14 +20,18 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
-// simulateAllocationSpec 按抢卡准入规则为演练模式选择首个满足显存下限的档位：
+// simulateAllocationSpec 按抢卡准入规则与权威硬件规格注册表为演练模式选择首个满足显存下限的档位：
 // 1）不限容量 A100 在 MinVRAMGB > 40 时映射为 A100-80GB，避免固定 40GB 引发循环降级释放；
-// 2）TPU 档位保留原始型号与合理显存，绝不回退 L4-24GB；
+// 2）张量处理器（TPU）档位统一经权威注册表查取规格，绝不回退 L4-24GB；
 // 3）多档列表中跳过低于显存下限的前置档位，选用首个满足下限的候选档位。
 func simulateAllocationSpec(priority []string, minVRAMGB float64) (string, colab.GPUSpec) {
+	mustSpec := func(tier string) colab.GPUSpec {
+		spec, _ := colab.LookupGPUSpec(tier)
+		return spec
+	}
 	resolveOne := func(raw string) (colab.GPUSpec, bool) {
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if trimmed == "" || colab.IsCPUAccelerator(trimmed) {
 			return colab.GPUSpec{}, false
 		}
 		upper := strings.ToUpper(trimmed)
@@ -35,37 +39,29 @@ func simulateAllocationSpec(priority []string, minVRAMGB float64) (string, colab
 		if accel == "NONE" {
 			return colab.GPUSpec{}, false
 		}
-		if accel == "V5E1" || accel == "V6E1" || strings.Contains(upper, "TPU") {
-			vram := 16.0
-			rate := 2.0
-			if accel == "V6E1" || strings.Contains(upper, "V6E") {
-				vram = 32.0
-				rate = 3.5
+		if colab.IsTPUAccelerator(trimmed) {
+			spec, ok := colab.LookupGPUSpec(trimmed)
+			if !ok {
+				spec = mustSpec("V5E1")
 			}
-			if minVRAMGB > vram {
-				vram = minVRAMGB
+			if minVRAMGB > spec.VRAMGB {
+				spec.VRAMGB = minVRAMGB
 			}
-			return colab.GPUSpec{
-				Label:       trimmed,
-				Accelerator: accel,
-				VRAMGB:      vram,
-				DiskGB:      195.0,
-				CUPerHour:   rate,
-			}, true
+			return spec, true
 		}
 		if strings.Contains(upper, "H100") {
-			return colab.OfficialGPUSpecs["H100-80GB"], true
+			return mustSpec("H100-80GB"), true
 		}
 		if accel == "A100" {
 			if strings.Contains(upper, "80") || (!strings.Contains(upper, "40") && minVRAMGB > 40) {
-				return colab.OfficialGPUSpecs["A100-80GB"], true
+				return mustSpec("A100-80GB"), true
 			}
-			return colab.OfficialGPUSpecs["A100-40GB"], true
+			return mustSpec("A100-40GB"), true
 		}
 		if spec, ok := colab.LookupGPUSpec(trimmed); ok {
 			return spec, true
 		}
-		return colab.OfficialGPUSpecs["T4-16GB"], true
+		return mustSpec("T4-16GB"), true
 	}
 
 	var firstTier string
@@ -87,13 +83,13 @@ func simulateAllocationSpec(priority []string, minVRAMGB float64) (string, colab
 	}
 	switch {
 	case minVRAMGB > 80:
-		return "G4-Blackwell-96GB", colab.OfficialGPUSpecs["G4-Blackwell-96GB"]
+		return "G4-Blackwell-96GB", mustSpec("G4-Blackwell-96GB")
 	case minVRAMGB > 40:
-		return "A100-80GB", colab.OfficialGPUSpecs["A100-80GB"]
+		return "A100-80GB", mustSpec("A100-80GB")
 	case minVRAMGB > 24:
-		return "A100-40GB", colab.OfficialGPUSpecs["A100-40GB"]
+		return "A100-40GB", mustSpec("A100-40GB")
 	default:
-		return "L4-24GB", colab.OfficialGPUSpecs["L4-24GB"]
+		return "L4-24GB", mustSpec("L4-24GB")
 	}
 }
 
@@ -299,7 +295,7 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 	}
 	spec := colab.GPUSpec{Label: accelerator}
 	if accelerator != "" {
-		if known, ok := colab.OfficialGPUSpecs[colab.NormalizeGPULabel(accelerator, 0)]; ok {
+		if known, ok := colab.LookupGPUSpec(colab.NormalizeGPULabel(accelerator, 0)); ok {
 			spec = allocationHardwareSpec(known)
 		}
 	}

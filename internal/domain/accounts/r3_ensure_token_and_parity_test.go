@@ -53,8 +53,8 @@ func TestR3EnsureAccountAccessTokenAndCrossPackageBalanceParity(t *testing.T) {
 		t.Fatalf("插入测试账号失败: %v", err)
 	}
 	_, err = store.SQL.ExecContext(ctx, `
-		INSERT INTO pool_nodes (id, name, source_type, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at)
-		VALUES ('n-r3-p', '活跃计费卡', 'colab', 'G4-96GB', 10.0, 'running', 'live', ?, ?, ?)`,
+		INSERT INTO pool_nodes (id, name, source_type, account_id, gpu_type, cu_per_hour, status, mode, last_heartbeat_at, created_at, updated_at)
+		VALUES ('n-r3-p', '活跃计费卡', 'colab', 'acc-tok', 'G4-96GB', 10.0, 'running', 'live', ?, ?, ?)`,
 		nowISO, nowISO, nowISO)
 	if err != nil {
 		t.Fatalf("插入测试节点失败: %v", err)

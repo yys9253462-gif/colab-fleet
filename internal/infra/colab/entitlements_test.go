@@ -235,8 +235,8 @@ assert calls==((["usage"] if sys.argv[1]=="native" else [])+(["subscription"] if
 			if tc.auth == "native" {
 				line, rest, _ := strings.Cut(result, "\n")
 				info, err := parseCCUInfo([]byte(line))
-				if err != nil || info.CurrentBalance != 0.01 || info.AssignmentsCount != 1 || info.ConsumptionRateHourly != 1.96 || !reflect.DeepEqual(info.Hardware, &HardwareEligibility{EligibleGPUs: []string{"G4", "H100"}, IneligibleGPUs: []string{}, EligibleTPUs: []string{"V6E1"}}) {
-					t.Fatal("未保留 CLI 用量语义和硬件清单")
+				if err != nil || info.CurrentBalance != 0.006 || info.AssignmentsCount != 1 || info.ConsumptionRateHourly != 1.96 || !reflect.DeepEqual(info.Hardware, &HardwareEligibility{EligibleGPUs: []string{"G4", "H100"}, IneligibleGPUs: []string{}, EligibleTPUs: []string{"V6E1"}}) {
+					t.Fatal("未保留 CLI 用量语义（4 位精度）和硬件清单")
 				}
 				result = strings.TrimSpace(rest)
 			}

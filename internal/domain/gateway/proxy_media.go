@@ -97,6 +97,7 @@ func (s *Service) handleJSONMediaForward(
 					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeSimulation),
 					LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error(),
 				})
+				setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeSimulation))
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
 				return
 			}
@@ -155,6 +156,7 @@ func (s *Service) handleJSONMediaForward(
 	}
 
 	var lastErr error
+	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
 	attempted := 0
 	skippedByCircuit := 0
@@ -196,6 +198,7 @@ func (s *Service) handleJSONMediaForward(
 				s.releaseCircuitProbe(cbTok)
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,
 					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeLive), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
+				setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
 				return
 			}
@@ -211,6 +214,7 @@ func (s *Service) handleJSONMediaForward(
 				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
 			}
 			s.recordNodeSuccessWithToken(cbTok)
+			s.recordDeploymentSuccess(deploymentCircuitKey(target))
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
@@ -239,14 +243,24 @@ func (s *Service) handleJSONMediaForward(
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
+			lastUpErr = upErr
+			hasMoreTargets := i+1 < len(targets) && attempted < maxAttempts
+			if upErr.ShouldTripDeployment {
+				s.recordDeploymentEngineFailure(r.Context(), deploymentCircuitKey(target), target.NodeID, upErr.Message)
+				if upErr.ShouldFailover && hasMoreTargets {
+					continue
+				}
+			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
+		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
@@ -260,6 +274,17 @@ func (s *Service) handleJSONMediaForward(
 		return
 	}
 
+	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: protocol, Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
+		writeUpstreamStatusError(w, lastUpErr)
+		return
+	}
+
 	errMsg := fmt.Sprintf("%s全部候选节点不可用", label)
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -269,6 +294,7 @@ func (s *Service) handleJSONMediaForward(
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
+	setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 
@@ -496,6 +522,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeSimulation),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeSimulation))
 			writeOpenAIError(w, http.StatusUnprocessableEntity, errMsg, "invalid_request_error", "unsupported_audio_format")
 			return
 		}
@@ -533,6 +560,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	var lastErr error
+	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
 	attempted := 0
 	skippedByCircuit := 0
@@ -604,6 +632,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		}()
 		if callErr == nil {
 			s.recordNodeSuccessWithToken(cbTok)
+			s.recordDeploymentSuccess(deploymentCircuitKey(target))
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
@@ -632,19 +661,28 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
+			lastUpErr = upErr
 			// 大权重触发后台上传（voice_uploading）或单卡同步权重推送失败（voice_push_failed）且仍有备节点时，
 			// 跳过熔断继续尝试池内已缓存权重的备节点。
 			if (upErr.ErrorCode == "voice_uploading" || upErr.ErrorCode == "voice_push_failed") && i+1 < len(prepared) && attempted < maxAttempts {
 				continue
+			}
+			if upErr.ShouldTripDeployment {
+				s.recordDeploymentEngineFailure(r.Context(), deploymentCircuitKey(target), target.NodeID, upErr.Message)
+				if upErr.ShouldFailover && i+1 < len(prepared) && attempted < maxAttempts {
+					continue
+				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
+		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
@@ -658,6 +696,17 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
+		writeUpstreamStatusError(w, lastUpErr)
+		return
+	}
+
 	errMsg := "语音合成上游全部候选节点不可用"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -667,6 +716,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
+	setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 

@@ -2,12 +2,14 @@
 
 export interface NodeSourceLike {
   source_type?: string | null;
+  gpu_type?: string | null;
   ssh_host?: string | null;
   ssh_port?: number | null;
   ssh_user?: string | null;
   disk_total_gb?: number | null;
   disk_used_gb?: number | null;
   cu_per_hour?: number | null;
+  zero_cu_t4?: boolean | null;
 }
 
 export interface DiskBudgetEvaluation {
@@ -85,30 +87,36 @@ export function getNodeDiskFreeGb(node?: NodeSourceLike | null): number | null {
   return Math.max(0, Math.round((total - used) * 10) / 10);
 }
 
-/** 评估模型预计磁盘占用相对当前节点的风险（自有主机不套用 195 GB 云盘红线） */
+/** 评估模型预计磁盘占用相对当前节点的风险（优先采用后端 VRAMNodeCapacity.disk_limit_gb 单一权威上限） */
 export function evaluateDiskBudget(
   estimatedDiskGb: number,
   node?: NodeSourceLike | null,
-  cloudLimitGb = CLOUD_DISK_SAFE_LIMIT_GB
+  cloudLimitGb = CLOUD_DISK_SAFE_LIMIT_GB,
+  backendDiskLimitGb?: number | null
 ): DiskBudgetEvaluation {
-  const need = Math.max(0, Number(estimatedDiskGb || 0));
+  const need = Math.max(0, Math.round(Number(estimatedDiskGb || 0) * 10) / 10);
+  const authoritativeLimit =
+    typeof backendDiskLimitGb === "number" && Number.isFinite(backendDiskLimitGb) && backendDiskLimitGb > 0
+      ? Math.round(backendDiskLimitGb * 10) / 10
+      : null;
+
   if (isSshNode(node)) {
     const freeGb = getNodeDiskFreeGb(node);
-    if (freeGb !== null) {
-      const safeFree = Math.max(0, Math.round((freeGb - 10) * 10) / 10);
-      if (need > safeFree) {
+    const limit = authoritativeLimit ?? (freeGb !== null ? Math.max(0, Math.round((freeGb - 10) * 10) / 10) : null);
+    if (limit !== null) {
+      if (need > limit) {
         return {
           exceeds: true,
           tone: "danger",
-          message: `预计占用磁盘 ${need} GB，已接近或超出该自有主机剩余空间（约 ${freeGb.toFixed(1)} GB），建议先清理磁盘或改选更低量化。`,
-          referenceLimitGb: safeFree
+          message: `预计占用磁盘 ${need.toFixed(1)} GB，已超出该自有主机剩余安全上限（${limit.toFixed(1)} GB${freeGb !== null ? `，剩余约 ${freeGb.toFixed(1)} GB` : ""}），建议先清理磁盘、改选低比特量化或勾选强制覆盖。`,
+          referenceLimitGb: limit
         };
       }
       return {
         exceeds: false,
         tone: "ok",
-        message: `自有主机磁盘剩余约 ${freeGb.toFixed(1)} GB，可充裕容纳该权重（不受 ${cloudLimitGb} GB 云盘红线限制）。`,
-        referenceLimitGb: freeGb
+        message: `自有主机磁盘安全可用约 ${limit.toFixed(1)} GB${freeGb !== null ? `（总剩余 ${freeGb.toFixed(1)} GB）` : ""}，可充裕容纳该权重。`,
+        referenceLimitGb: limit
       };
     }
     return {
@@ -119,30 +127,45 @@ export function evaluateDiskBudget(
     };
   }
 
-  if (need > cloudLimitGb) {
+  const reportedCloudTotal = Number(node?.disk_total_gb || 0);
+  const effectiveCloudLimit =
+    authoritativeLimit ??
+    (Number.isFinite(reportedCloudTotal) && reportedCloudTotal > 0
+      ? Math.round(Math.min(cloudLimitGb, reportedCloudTotal) * 10) / 10
+      : cloudLimitGb);
+
+  if (need > effectiveCloudLimit) {
     return {
       exceeds: true,
       tone: "danger",
-      message: `预计磁盘占用 ${need} GB，已超过常见云端单盘 ${cloudLimitGb} GB 安全红线；建议改选低比特量化版本，或改部署至大容量自有主机。`,
-      referenceLimitGb: cloudLimitGb
+      message: `预计磁盘占用 ${need.toFixed(1)} GB，已超出该云端节点单盘安全上限（${effectiveCloudLimit.toFixed(1)} GB）；建议改选低比特量化版本、更换大容量自有主机，或勾选强制覆盖。`,
+      referenceLimitGb: effectiveCloudLimit
     };
   }
   return {
     exceeds: false,
     tone: "ok",
-    message: `预计磁盘占用 ${need} GB，处于常见云端单盘 ${cloudLimitGb} GB 安全范围内。`,
-    referenceLimitGb: cloudLimitGb
+    message: `预计磁盘占用 ${need.toFixed(1)} GB，处于该云端节点 ${effectiveCloudLimit.toFixed(1)} GB 安全范围内。`,
+    referenceLimitGb: effectiveCloudLimit
   };
 }
 
-/** 返回节点计费与托管说明 */
+/** 返回节点计费与托管说明（准确区分自有主机、免费 0 计算单元 T4 与按时计费云卡） */
 export function nodeBillingHint(node?: NodeSourceLike | null): string {
   if (isSshNode(node)) return "零计算单元 · 自有托管常驻";
-  const rate = Number(node?.cu_per_hour || 0);
+  const rate = Number(node?.cu_per_hour ?? Number.NaN);
+  const isFreeT4 =
+    node?.zero_cu_t4 === true ||
+    (rate === 0 && /\bT4\b|^T4[-_/]/i.test((node?.gpu_type || "").trim()));
+  if (isFreeT4) return "免费 T4 会话 · 零计算单元（不按时计费）";
+  const gpuUpper = (node?.gpu_type || "").trim().toUpperCase();
+  if (rate === 0 && (gpuUpper === "" || gpuUpper === "CPU" || gpuUpper === "NONE" || gpuUpper === "VARIANT_CPU")) {
+    return "免费会话 · 零计算单元";
+  }
   if (Number.isFinite(rate) && rate > 0) {
     return `云端按时计费 · 约 ${rate.toFixed(2)} 计算单元/时`;
   }
-  return "云端按时计费";
+  return "云端计费（费率待同步）";
 }
 
 /** 按节点来源返回终端磁盘余量快查命令（自有主机不含云端专属 /content 目录） */

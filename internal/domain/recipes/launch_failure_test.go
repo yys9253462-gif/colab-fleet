@@ -33,7 +33,7 @@ func TestQwenImageL4LaunchErrorIsActionable(t *testing.T) {
 				}
 				return "fixture-private-out", "fixture-private-err " + tc.cause, 1, nil
 			})
-			_, err := svc.DeployRecipe(t.Context(), RecipeDeployRequest{RecipeID: "model-qwen-image-21-turbo", NodeID: &id}, "", "test")
+			_, err := svc.DeployRecipe(t.Context(), RecipeDeployRequest{RecipeID: "model-qwen-image-21-turbo", NodeID: &id, ForceOverride: true}, "", "test")
 			if err == nil || received == 0 {
 				t.Fatalf("未进入真实配方下发分支 %v", err)
 			}

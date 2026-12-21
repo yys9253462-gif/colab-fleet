@@ -2,45 +2,223 @@
 import type { components } from "@/shared/api/schema.generated";
 
 type RecipeOut = components["schemas"]["RecipeOut"];
+type VRAMNodeCapacity = components["schemas"]["VRAMNodeCapacity"];
 
 type RecipeMemory = Pick<RecipeOut, "estimated_vram_gb" | "default_vram_gb">;
 export const VRAM_SAFE_FRACTION = 0.92;
+export const VLLM_SAFE_FRACTION = 0.9;
 
-type Budget = { required_vram_gb: number; input?: { quantization?: string } | null; tiers?: components["schemas"]["GPUTierEvaluation"][] | null };
+// 零运行时外部导入：与 shared/utils/gpuTiers.ts 及后端包 A 规范表保持 100% 数值一致（由 S68 单测强断言同源）
+export const CANONICAL_GPU_VRAM_TIERS = [
+  { tier: "T4-16GB", shortName: "T4", alias: "T4", vramGb: 16, usableVramGb: 15.0, cuPerHour: 1.32 },
+  { tier: "L4-24GB", shortName: "L4", alias: "L4", vramGb: 24, usableVramGb: 22.49, cuPerHour: 2.73 },
+  { tier: "A100-40GB", shortName: "A100-40G", alias: "A100", vramGb: 40, usableVramGb: 39.59, cuPerHour: 11.77 },
+  { tier: "G4-Blackwell-96GB", shortName: "G4-96G", alias: "G4", vramGb: 96, usableVramGb: 95.59, cuPerHour: 12.35 },
+  { tier: "A100-80GB", shortName: "A100-80G", alias: undefined as string | undefined, vramGb: 80, usableVramGb: 79.15, cuPerHour: 14.5 },
+  { tier: "H100-80GB", shortName: "H100", alias: "H100", vramGb: 80, usableVramGb: 79.15, cuPerHour: 19.6 }
+] as const;
 
-// T4 的动态降级试算只反映在显卡档位中。架构不兼容不能用容量强制覆盖。
-export function nodeBudget(estimate?: Budget | null, gpu?: string, quant?: string) {
-  const t4 = gpu?.toUpperCase().includes("T4");
-  const tier = estimate?.tiers?.find(t => t4 ? t.gpu_type === "T4" :
-    !nvfp4Unavailable("bf16_nvfp4_kv", gpu) && t.gpu_type.startsWith("G4"));
-  const blocked =
-    tier?.status === "blocked" &&
-    /原生 FP8|NVFP4|显卡架构不兼容拦截|GPTQ-Marlin|Compute Capability/i.test(tier.reason);
-  const block = blocked ? tier.reason : nvfp4Unavailable(quant?.trim() || estimate?.input?.quantization, gpu)
-    ? "NVFP4 缓存仅适用于指定的 Qwen4 配方和 G4 Blackwell 显卡" : "";
-  const required = t4 && tier && Number.isFinite(tier.headroom_gb) && tier.vram_gb > 0
-    ? Math.max(0, Math.round((tier.vram_gb - tier.headroom_gb) * 100) / 100)
-    : estimate?.required_vram_gb ?? 0;
-  return { required, block };
+function lookupCanonicalGpuTier(raw?: string | null) {
+  const norm = (raw || "").trim().toUpperCase().replace(/^NVIDIA\s+/, "");
+  if (!norm) return undefined;
+  for (const spec of CANONICAL_GPU_VRAM_TIERS) {
+    if (
+      spec.tier.toUpperCase() === norm ||
+      spec.shortName.toUpperCase() === norm ||
+      (spec.alias && spec.alias.toUpperCase() === norm)
+    ) {
+      return spec;
+    }
+  }
+  if (norm.includes("BLACKWELL") || /\bG4\b|^G4[-_/]/.test(norm)) {
+    return CANONICAL_GPU_VRAM_TIERS.find((s) => s.tier === "G4-Blackwell-96GB");
+  }
+  if (norm.includes("H100")) return CANONICAL_GPU_VRAM_TIERS.find((s) => s.tier === "H100-80GB");
+  if (norm.includes("A100")) {
+    return norm.includes("80")
+      ? CANONICAL_GPU_VRAM_TIERS.find((s) => s.tier === "A100-80GB")
+      : CANONICAL_GPU_VRAM_TIERS.find((s) => s.tier === "A100-40GB");
+  }
+  if (/\bL4\b|^L4[-_/]/.test(norm)) return CANONICAL_GPU_VRAM_TIERS.find((s) => s.tier === "L4-24GB");
+  if (/\bT4\b|^T4[-_/]/.test(norm)) return CANONICAL_GPU_VRAM_TIERS.find((s) => s.tier === "T4-16GB");
+  return undefined;
 }
 
-/** 与后端显卡架构判定一致，显存覆盖不能替代硬件支持。 */
-export function nvfp4Unavailable(quant?: string, gpu?: string) {
+type Budget = {
+  required_vram_gb: number;
+  input?: { quantization?: string; model_id?: string } | null;
+  tiers?: components["schemas"]["GPUTierEvaluation"][] | null;
+};
+
+const HARDWARE_BLOCK_REASON_RE = /原生 FP8|NVFP4|显卡架构不兼容|架构不兼容拦截|GPTQ-Marlin|Compute Capability|sm_?80|算力\s*<\s*8/i;
+
+/** 识别配方是否使用 vLLM 引擎（vLLM 默认按真机可用显存 × 90% 预占池做门禁） */
+export function isVllmRecipe(recipe?: { workflow_json?: Record<string, unknown> | null } | null): boolean {
+  const engine = typeof recipe?.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  return engine === "vllm";
+}
+
+/** 识别算力低于 Ampere sm_80 的旧卡（如 T4 / V100 / P100 / P4 / K80 / RTX 20xx / Quadro RTX x000） */
+export function isBelowSM80Gpu(gpu?: string | null): boolean {
+  const upper = (gpu || "").trim().toUpperCase().replace(/^NVIDIA\s+/, "");
+  if (!upper) return false;
+  return /\b(T4|V100|P100|P40|P4|K80|M60|TITAN\s+RTX|GTX\s*1\d{3}|RTX\s*20\d{2}|QUADRO\s+RTX\s*[4568]000)\b|^T4[-_/]|^V100[-_/]|^P100[-_/]/.test(upper);
+}
+
+/** 与后端显卡架构判定一致：同时校验模型仓库（传入时）与 G4 Blackwell 显卡。 */
+export function nvfp4Unavailable(quant?: string, gpu?: string, modelId?: string) {
   if (quant?.trim().toLowerCase() !== "bf16_nvfp4_kv") return false;
   const name = gpu?.trim().toUpperCase().replace(/^NVIDIA /, "") || "";
-  return !["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name);
+  const isG4 = ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name);
+  if (!isG4) return true;
+  const model = (modelId || "").trim().toLowerCase();
+  if (model && !/qwen4.*35b.*uncensored/i.test(model)) {
+    return true;
+  }
+  return false;
+}
+
+function matchTierEvaluation(
+  tiers: readonly components["schemas"]["GPUTierEvaluation"][] | null | undefined,
+  gpu?: string
+) {
+  if (!tiers?.length || !gpu?.trim()) return undefined;
+  const upper = gpu.trim().toUpperCase().replace(/^NVIDIA\s+/, "");
+  const spec = lookupCanonicalGpuTier(upper);
+  return tiers.find((t) => {
+    const key = (t.gpu_type || "").trim().toUpperCase();
+    if (!key) return false;
+    if (key === upper) return true;
+    if (spec) {
+      if (key === spec.tier.toUpperCase()) return true;
+      if (spec.alias && key === spec.alias.toUpperCase()) return true;
+      if (spec.shortName && key === spec.shortName.toUpperCase()) return true;
+    }
+    if (upper.includes("T4") && (key === "T4" || key.startsWith("T4-"))) return true;
+    if (upper.includes("L4") && (key === "L4" || key.startsWith("L4-"))) return true;
+    if (upper.includes("G4") || upper.includes("BLACKWELL")) return key === "G4" || key.startsWith("G4-");
+    return false;
+  });
+}
+
+// 优先直接消费后端 VRAMNodeCapacity 下发的权威字段（required_vram_gb / hardware_block_reason / allow_force_override / disk_limit_gb），
+// 未传 nodeCapacity 时按规范显卡档位与非 SM80 架构规则兜底（向后兼容 3 参数调用）。
+export function nodeBudget(
+  estimate?: Budget | null,
+  gpu?: string,
+  quant?: string,
+  nodeCapacity?: Partial<VRAMNodeCapacity> | null
+) {
+  const effectiveQuant = quant?.trim() || estimate?.input?.quantization;
+  if (nodeCapacity) {
+    const block = (nodeCapacity.hardware_block_reason || "").trim();
+    const required =
+      typeof nodeCapacity.required_vram_gb === "number" &&
+      Number.isFinite(nodeCapacity.required_vram_gb) &&
+      nodeCapacity.required_vram_gb > 0
+        ? nodeCapacity.required_vram_gb
+        : estimate?.required_vram_gb ?? 0;
+    const allowForceOverride =
+      typeof nodeCapacity.allow_force_override === "boolean"
+        ? nodeCapacity.allow_force_override
+        : !block;
+    const diskLimitGb =
+      typeof nodeCapacity.disk_limit_gb === "number" &&
+      Number.isFinite(nodeCapacity.disk_limit_gb) &&
+      nodeCapacity.disk_limit_gb > 0
+        ? nodeCapacity.disk_limit_gb
+        : null;
+    return { required, block, allowForceOverride, diskLimitGb };
+  }
+
+  let tier = matchTierEvaluation(estimate?.tiers, gpu);
+  // 兜底覆盖 V100 / P100 / RTX 20xx 等非 SM80 自有卡：复用 T4 档位检测出的 SM80 / 原生 FP8 硬件架构拦截
+  if (!tier && isBelowSM80Gpu(gpu)) {
+    const t4Tier = matchTierEvaluation(estimate?.tiers, "T4-16GB");
+    if (t4Tier?.status === "blocked" && HARDWARE_BLOCK_REASON_RE.test(t4Tier.reason)) {
+      tier = t4Tier;
+    }
+  }
+  const blocked = Boolean(tier?.status === "blocked" && HARDWARE_BLOCK_REASON_RE.test(tier.reason));
+  const block = blocked
+    ? tier!.reason
+    : nvfp4Unavailable(effectiveQuant, gpu, estimate?.input?.model_id)
+    ? "NVFP4 缓存仅适用于指定的 Qwen4 配方和 G4 Blackwell 显卡"
+    : "";
+  const tierTotal = (tier?.usable_vram_gb && tier.usable_vram_gb > 0 ? tier.usable_vram_gb : tier?.vram_gb) ?? 0;
+  const required =
+    tier && Number.isFinite(tier.headroom_gb) && tierTotal > 0
+      ? Math.max(0, Math.round((tierTotal - tier.headroom_gb) * 100) / 100)
+      : estimate?.required_vram_gb ?? 0;
+  return { required, block, allowForceOverride: !block, diskLimitGb: null as number | null };
+}
+
+/** 计算「去抢大卡」传入抢卡页的最低物理显存门槛（正确除以 0.92 / vLLM 0.90，消除 23 GB 仍推荐 L4 的死循环） */
+export function calcMinVramGbForRacer(requiredVramGb: number, isVllm = false): number {
+  const req = Number(requiredVramGb);
+  if (!Number.isFinite(req) || req <= 0) return 0;
+  const fraction = isVllm ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
+  return Math.max(0, Math.min(128, Math.ceil(req / fraction)));
+}
+
+/** 按包 A 真机物理可用显存 × 安全系数筛选可稳跑该显存需求的抢卡候选档位（按费率与显存阶梯排序） */
+export function recommendedRacerTiersForVram(
+  requiredVramGb: number,
+  fallbackGpu?: string | null,
+  isVllm = false
+): string[] {
+  const req = Math.max(0, Number(requiredVramGb) || 0);
+  const fraction = isVllm ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
+  const fitting = CANONICAL_GPU_VRAM_TIERS.filter((spec) => spec.usableVramGb * fraction >= req - 1e-6);
+  if (fitting.length === 0) {
+    return ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"];
+  }
+  const ordered = [...fitting]
+    .sort((a, b) => a.cuPerHour - b.cuPerHour || a.usableVramGb - b.usableVramGb)
+    .map((s) => s.tier);
+  const fallbackSpec = lookupCanonicalGpuTier(fallbackGpu);
+  if (fallbackSpec && fitting.some((s) => s.tier === fallbackSpec.tier)) {
+    return [fallbackSpec.tier, ...ordered.filter((t) => t !== fallbackSpec.tier)].slice(0, 3);
+  }
+  return ordered.slice(0, 3);
 }
 
 export function defaultVramGb(recipe: RecipeMemory): number {
   return recipe.default_vram_gb ?? recipe.estimated_vram_gb;
 }
 
-export function emptyCardFit(required: number, total: number) {
+export function emptyCardFit(
+  required: number,
+  total: number,
+  options: { isVllm?: boolean; usedVramGb?: number | null; hardwareBlockReason?: string } = {}
+) {
   if (total <= 0) return { fits: false, level: "none", tone: "neutral", label: "暂无参考卡" } as const;
-  const limit = total * VRAM_SAFE_FRACTION;
-  if (required > limit) return {
-    fits: false, level: "blocked", tone: "danger", label: `超空卡安全线 ${(required - limit).toFixed(1)} GB`
-  } as const;
+  if (options.hardwareBlockReason) {
+    return { fits: false, level: "blocked", tone: "danger", label: options.hardwareBlockReason } as const;
+  }
+  const fraction = options.isVllm ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
+  const limit = total * fraction;
+  if (required > limit) {
+    return {
+      fits: false,
+      level: "blocked",
+      tone: "danger",
+      label: `超空卡安全线 ${(required - limit).toFixed(1)} GB`
+    } as const;
+  }
+  const used = typeof options.usedVramGb === "number" && Number.isFinite(options.usedVramGb) && options.usedVramGb > 0
+    ? options.usedVramGb
+    : 0;
+  if (used > 0 && used + required > limit) {
+    return {
+      fits: true,
+      level: "tight",
+      tone: "warning",
+      label: `空卡可跑 · 现占 ${used.toFixed(1)} GB（需替换）`
+    } as const;
+  }
   return required <= total * 0.78
     ? { fits: true, level: "safe", tone: "success", label: "空卡余量充足" } as const
     : { fits: true, level: "tight", tone: "warning", label: "空卡余量紧凑" } as const;
@@ -314,23 +492,30 @@ export interface RecipeGpuTierOption {
 
 export const RECIPE_GPU_TIER_OPTIONS: readonly RecipeGpuTierOption[] = [
   { key: "all", label: "全部档位", hint: "展示当前分类下全部显存阶梯模型" },
-  { key: "t4", label: "T4 16 GB", hint: "默认参数预估不超过 16 GB" },
-  { key: "l4", label: "L4 24 GB", hint: "默认参数预估不超过 24 GB" },
-  { key: "a100", label: "A100 40 GB+", hint: "默认参数预估在 24 至 80 GB，或推荐使用 A100 / H100 且预估不超过 80 GB" },
-  { key: "g4", label: "G4 96 GB", hint: "默认参数预估超过 48 GB，或推荐使用 G4" }
+  { key: "t4", label: "T4 16 GB", hint: "符合 T4 真机安全线（常规 ≤ 13.8 GiB，vLLM ≤ 13.5 GiB）" },
+  { key: "l4", label: "L4 24 GB", hint: "符合 L4 真机安全线（常规 ≤ 20.69 GiB，vLLM ≤ 20.24 GiB）" },
+  { key: "a100", label: "A100 40 GB+", hint: "需大于 L4 安全线且在 A100 80G 真机安全线内（≤ 72.82 GiB，vLLM ≤ 71.24 GiB）" },
+  { key: "g4", label: "G4 96 GB", hint: "大于 36.42 GiB 或推荐使用 G4，且在 G4 真机安全线内（≤ 87.94 GiB）" }
 ] as const;
 
+// 严格按包 A 真机物理可用显存 × 0.92（vLLM × 0.90）过滤，彻底消灭命中快筛即标红的误露出。
 export function matchesRecipeGpuTier(
-  recipe: RecipeMemory & { default_gpu?: string },
+  recipe: RecipeMemory & { default_gpu?: string; workflow_json?: Record<string, unknown> },
   tier: RecipeGpuTierFilter
 ): boolean {
   if (tier === "all") return true;
   const vram = defaultVramGb(recipe);
   const gpu = (recipe.default_gpu || "").toUpperCase();
-  if (tier === "t4") return vram <= 16;
-  if (tier === "l4") return vram <= 24;
-  if (tier === "a100") return (vram > 24 && vram <= 80) || (/(A100|H100)/.test(gpu) && vram <= 80);
-  if (tier === "g4") return vram > 48 || /(G4|BLACKWELL|96G)/.test(gpu);
+  const fraction = isVllmRecipe(recipe) ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
+  const t4Limit = 15.0 * fraction;
+  const l4Limit = 22.49 * fraction;
+  const a10040Limit = 39.59 * fraction;
+  const a10080Limit = 79.15 * fraction;
+  const g4Limit = 95.59 * fraction;
+  if (tier === "t4") return vram <= t4Limit;
+  if (tier === "l4") return vram <= l4Limit;
+  if (tier === "a100") return (vram > l4Limit && vram <= a10080Limit) || (/(A100|H100)/.test(gpu) && vram <= a10080Limit);
+  if (tier === "g4") return (vram > a10040Limit || /(G4|BLACKWELL|96G)/.test(gpu)) && vram <= g4Limit;
   return true;
 }
 

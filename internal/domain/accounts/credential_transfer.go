@@ -103,12 +103,13 @@ type transferOAuthClient struct {
 }
 
 type transferBatch struct {
-	ID          string  `json:"id,omitempty"`
-	GrantedCU   float64 `json:"granted_cu"`
-	RemainingCU float64 `json:"remaining_cu"`
-	GrantedAt   string  `json:"granted_at"`
-	ExpiresAt   string  `json:"expires_at"`
-	Note        string  `json:"note"`
+	ID              string  `json:"id,omitempty"`
+	GrantedCU       float64 `json:"granted_cu"`
+	RemainingCU     float64 `json:"remaining_cu"`
+	GrantedAt       string  `json:"granted_at"`
+	ExpiresAt       string  `json:"expires_at"`
+	ExpiryConfirmed bool    `json:"expiry_confirmed,omitempty"`
+	Note            string  `json:"note"`
 }
 
 type transferAccount struct {
@@ -563,7 +564,7 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 			if slices.Contains(acc.OfficialSnapshot.ManualBatchIDs, b.id) {
 				manualID = b.id
 			}
-			acc.Batches = append(acc.Batches, transferBatch{ID: manualID, GrantedCU: b.grantedCU, RemainingCU: b.remainingCU, GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, Note: b.note})
+			acc.Batches = append(acc.Batches, transferBatch{ID: manualID, GrantedCU: b.grantedCU, RemainingCU: b.remainingCU, GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, ExpiryConfirmed: b.expiryConfirmed, Note: b.note})
 		}
 		if len(acc.OfficialSnapshot.ManualBatchIDs) > 0 {
 			acc.OfficialSnapshot.ManualBatchIDs = slices.DeleteFunc(acc.OfficialSnapshot.ManualBatchIDs, func(id string) bool {

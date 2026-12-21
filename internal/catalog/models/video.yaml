@@ -35,10 +35,10 @@ models:
   - id: "model-ltx25-diffusers"
     name: "LTX-2.5 FP8（公开免门控音画视频）"
     category: "video"
-    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（标准 LTX2Pipeline，免 HF_TOKEN），已精准跳过根目录 4 个共 76.64 GB 冗余单文件（LTX-2.5-*.safetensors）与样本图，实测仅需下载 66.20 GB，启用 CPU 显存卸载后 A100 40GB / 80GB / G4 96GB 均可稳跑并暴露标准视频生成接口。"
-    default_gpu: "A100-40GB"
-    estimated_vram_gb: 35
-    estimated_disk_gb: 72
+    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（标准 LTX2Pipeline，免 HF_TOKEN），已精准跳过根目录 4 个共 76.64 GB 冗余单文件（LTX-2.5-*.safetensors）与样本图，实测仅需下载 66.20 GB，49 帧实测峰值 37.66 GiB，推荐 A100 80GB / G4 96GB 稳跑并暴露标准视频生成接口。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 39
+    estimated_disk_gb: 74
     model_repo: "unsloth/LTX-2.5-FP8"
     license_name: "LTX-2.x-Community"
     params_b: 19
@@ -66,8 +66,8 @@ models:
     category: "video"
     description: "阿里通义万相 Apache-2.0 高低噪双专家 MoE 电影级画质文生视频旗舰（14.3B，实测 117.53 GB），动态物理光影质感极强，适配 A100 80GB / G4 96GB。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 56
-    estimated_disk_gb: 126
+    estimated_vram_gb: 38
+    estimated_disk_gb: 128
     model_repo: "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
     license_name: "Apache-2.0"
     params_b: 14.3
@@ -94,7 +94,7 @@ models:
     category: "video"
     description: "Apache-2.0 开源 14B 蒸馏实时长视频生成引擎（原生 HeliosPyramidPipeline，自动加载 float32 VAE 防伪影），已精准跳过 53.3 GB ODE 分支仅需 74.97 GB，适配 A100 80GB。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 44
+    estimated_vram_gb: 38
     estimated_disk_gb: 82
     model_repo: "BestWishYsh/Helios-Distilled"
     license_name: "Apache-2.0"
@@ -149,10 +149,10 @@ models:
   - id: "model-kandinsky5-t2v-lite"
     name: "Kandinsky-5.0 T2V Lite（2026-10 轻快 5 秒高清视频）"
     category: "video"
-    description: "Kandinsky 实验室 2026-10 MIT 开源轻快高清文生视频模型（2.0B，实测 27.01 GB，原生 Kandinsky5T2VPipeline，支持至 121 帧 768×512），单卡 L4 24GB 流畅出片。"
+    description: "Kandinsky 实验室 2026-10 MIT 开源轻快高清文生视频模型（2.0B，瘦身后实测 22.24 GB，原生 Kandinsky5T2VPipeline，支持至 121 帧 768×512），单卡 L4 24GB 流畅出片。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 18
-    estimated_disk_gb: 32
+    estimated_disk_gb: 26
     model_repo: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
     license_name: "MIT"
     params_b: 2
@@ -180,8 +180,8 @@ models:
     category: "video"
     description: "Lightricks 经典 173 万下载实时极速视频引擎（1.9B），已跳过 210 GB 历史单文件仅需拉取 26.47 GB 标准目录，单卡 L4 24GB 极速出片。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 16
-    estimated_disk_gb: 31
+    estimated_vram_gb: 15.5
+    estimated_disk_gb: 30
     model_repo: "Lightricks/LTX-Video"
     license_name: "LTX-Community"
     params_b: 1.9
@@ -205,17 +205,17 @@ models:
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan21-t2v-13b"
-    name: "Wan2.1 T2V-1.3B（免费 T4 16G 入门文生视频）"
+    name: "Wan2.1 T2V-1.3B（24G 轻量入门文生视频）"
     category: "video"
-    description: "阿里通义万相 44.2 万下载 Apache-2.0 超轻量入门文生视频引擎（1.4B，实测 26.94 GB），补齐免费 T4 16GB 视频空缺，小白用免费卡也能一键体验 AI 视频生成。"
-    default_gpu: "T4-16GB"
-    estimated_vram_gb: 12.5
+    description: "阿里通义万相 44.2 万下载 Apache-2.0 超轻量入门文生视频引擎（1.4B，实测 26.94 GB），推荐 L4 24GB 稳跑防低内存宿主机强杀，轻松一键体验 AI 视频生成。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 15
     estimated_disk_gb: 31
     model_repo: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
     license_name: "Apache-2.0"
     params_b: 1.4
     default_quant: "bf16"
-    release_label: "2026 T4 入门"
+    release_label: "2026 轻量入门"
     source_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
     supports_tuning: true
     workflow:

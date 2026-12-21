@@ -83,6 +83,16 @@ type LlamaParams struct {
 	DisableJinja bool
 	// EstimatedDiskGB 模型预计所需磁盘空间（GB）。
 	EstimatedDiskGB float64
+	// ParallelSlots 可选并发推理槽位数（0 表示按显卡显存余量自动默认，1..16 为显式覆盖）。
+	ParallelSlots int
+	// FlashAttn 可选闪存注意力开关（"" 默认按能力探测开启，可选 on/off/auto）。
+	FlashAttn string
+	// ReasoningFormat 可选思考格式覆盖（"" 表示自动探测，可选 auto/deepseek/deepseek-legacy/none）。
+	ReasoningFormat string
+	// ReasoningEffort 可选默认思考强度档位（"" 表示不覆写，可选 low/medium/high/xhigh/minimal/none）。
+	ReasoningEffort string
+	// ReasoningBudget 可选思考词元预算上限（nil 表示不透传，-1 不限，0 关闭，1..131072 限额）。
+	ReasoningBudget *int
 }
 
 // MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
@@ -114,6 +124,8 @@ type HealthProbeParams struct {
 	ExpectedLogFile string
 	SpeedEngine     string
 	SpeedModel      string
+	// SemanticProbe 是否在 llama-server 模型就绪后执行低成本语义推理探活（非 llama 引擎强制忽略）。
+	SemanticProbe bool
 }
 
 func mustReadAsset(name string) string {
@@ -509,6 +521,38 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	if chatTemplate != "" && !safeParserNameRe.MatchString(chatTemplate) {
 		return "", fmt.Errorf("chat_template 含非法字符: %q", p.ChatTemplate)
 	}
+	if p.ParallelSlots < 0 || p.ParallelSlots > 16 {
+		return "", fmt.Errorf("parallel_slots 越界（允许 0 表示自动或 1..16）: %d", p.ParallelSlots)
+	}
+	parallelStr := ""
+	if p.ParallelSlots > 0 {
+		parallelStr = strconv.Itoa(p.ParallelSlots)
+	}
+	flashAttn := strings.ToLower(strings.TrimSpace(p.FlashAttn))
+	switch flashAttn {
+	case "", "on", "off", "auto":
+	default:
+		return "", fmt.Errorf("flash_attn 仅支持 on/off/auto，实际: %q", p.FlashAttn)
+	}
+	reasoningFormat := strings.ToLower(strings.TrimSpace(p.ReasoningFormat))
+	switch reasoningFormat {
+	case "", "auto", "deepseek", "deepseek-legacy", "none":
+	default:
+		return "", fmt.Errorf("reasoning_format 仅支持 auto/deepseek/deepseek-legacy/none，实际: %q", p.ReasoningFormat)
+	}
+	reasoningEffort := strings.ToLower(strings.TrimSpace(p.ReasoningEffort))
+	switch reasoningEffort {
+	case "", "low", "medium", "high", "xhigh", "minimal", "none":
+	default:
+		return "", fmt.Errorf("reasoning_effort 仅支持 low/medium/high/xhigh/minimal/none，实际: %q", p.ReasoningEffort)
+	}
+	reasoningBudgetStr := ""
+	if p.ReasoningBudget != nil {
+		if *p.ReasoningBudget < -1 || *p.ReasoningBudget > 131072 {
+			return "", fmt.Errorf("reasoning_budget 越界（允许 -1..131072）: %d", *p.ReasoningBudget)
+		}
+		reasoningBudgetStr = strconv.Itoa(*p.ReasoningBudget)
+	}
 	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
@@ -522,6 +566,11 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{PORT}}", strconv.Itoa(port),
 		"{{CHAT_TEMPLATE}}", chatTemplate,
 		"{{DISABLE_JINJA}}", boolFlag(p.DisableJinja),
+		"{{PARALLEL_SLOTS}}", parallelStr,
+		"{{FLASH_ATTN}}", flashAttn,
+		"{{REASONING_FORMAT}}", reasoningFormat,
+		"{{REASONING_EFFORT}}", reasoningEffort,
+		"{{REASONING_BUDGET}}", reasoningBudgetStr,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
@@ -691,12 +740,17 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 	if speedEngine != "" {
 		speedModel = base64.StdEncoding.EncodeToString([]byte(p.SpeedModel))
 	}
+	semanticFlag := "0"
+	if p.SemanticProbe && speedEngine == "llama-server" {
+		semanticFlag = "1"
+	}
 	r := strings.NewReplacer(
 		"{{PORT}}", strconv.Itoa(p.Port),
 		"{{HEALTH_PATH}}", hpath,
 		"{{EXPECTED_LOG}}", expLog,
 		"{{SPEED_ENGINE}}", speedEngine,
 		"{{SPEED_MODEL}}", speedModel,
+		"{{SEMANTIC_PROBE}}", semanticFlag,
 		"{{MODEL_SPEED_PROBE_PY}}", mustReadAsset("model_speed_probe.py"),
 	)
 	return r.Replace(mustReadAsset("health_probe.sh")) + "\n", nil

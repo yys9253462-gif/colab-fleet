@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -13,9 +14,27 @@ import (
 	"time"
 )
 
-// cacheAwareOverflowDelta 定义「缓存亲和」触发忙时溢出的并发差阈值：
-// 当亲和卡实时在途请求数比池中最闲健康卡多出 >= 2 时，自动溢出到最闲卡，防止长任务排队拖垮首字延迟。
-const cacheAwareOverflowDelta int64 = 2
+// cacheAwareOverflowDelta 定义「缓存亲和」触发忙时溢出的默认并发差阈值：
+// 对未声明单槽的常规多槽部署，当亲和卡实时在途请求数比池中最闲健康卡多出 >= 2 时自动溢出；
+// 对明确声明单槽（ParallelSlots == 1，如 llama-server -np 1）的部署，并发差 >= 1 即立即溢出到空闲备卡。
+const (
+	cacheAwareOverflowDelta    int64   = 2
+	heterogeneousSpeedGapRatio float64 = 1.5
+)
+
+// targetOverflowDelta 根据目标部署实际并行槽位数返回缓存亲和溢出门槛：
+// 1）ParallelSlots == 1（单槽模型）：阈值 1，防止单槽忙时第 2 路请求硬挤排队；
+// 2）ParallelSlots >= 2：按槽位数放宽上限至 4 吃满前缀缓存；
+// 3）ParallelSlots <= 0（未声明）：保持既有默认阈值 2 兼容历史契约。
+func targetOverflowDelta(t RouteTarget) int64 {
+	if t.ParallelSlots == 1 {
+		return 1
+	}
+	if t.ParallelSlots >= 2 {
+		return min(int64(t.ParallelSlots), 4)
+	}
+	return cacheAwareOverflowDelta
+}
 
 // 对话前缀指纹独立字节预算：为 system/developer 与首轮 user 分别预留 2048 字节，
 // 防止超过 4KB 的长系统提示词耗尽预算并丢弃首轮 user 导致不同会话撞键。
@@ -331,26 +350,55 @@ func rendezvousScore(affinityKey, nodeID string) uint64 {
 }
 
 type targetLoadSnapshot struct {
-	target   RouteTarget
-	inflight int64
-	tieRank  int
+	target        RouteTarget
+	inflight      int64
+	softPenalized bool
+	speedTier     int // 异构速度阶梯（0 最快，每慢 1.5 倍递增 1 档；同构或无样本均为 0，严格弱序）
+	tieRank       int
 }
 
-// orderLeastInFlight 对候选节点做一次性并发快照并结合原子轮询游标打破平局（单次切片分配、单次排序），
-// 确保相同并发数下均匀轮转、且并发排序期间绝不违反比较器严格弱序约束。
+// orderLeastInFlight 对候选节点做一次性并发、软降权与异构速度快照并结合原子轮询游标打破平局（单次排序，严格弱序）：
+// 1）未处于软降权退避窗口的健康部署严格优先于软降权部署；
+// 2）实时在途并发更低者优先；
+// 3）同在途并发下若池内存在 >= 1.5 倍异构解码速差，高吞吐快卡梯队优先于慢卡梯队；
+// 4）同档同负载下按原子游标均匀轮转打破平局。
 func (s *Service) orderLeastInFlight(targets []RouteTarget) []targetLoadSnapshot {
 	n := len(targets)
 	snaps := make([]targetLoadSnapshot, n)
+	var maxTPS, minKnownTPS float64
 	for i, t := range targets {
+		penalized := s.IsDeploymentSoftPenalized(deploymentCircuitKey(t))
 		snaps[i] = targetLoadSnapshot{
-			target:   t,
-			inflight: s.NodeInFlightCount(t.NodeID),
+			target:        t,
+			inflight:      s.NodeInFlightCount(t.NodeID),
+			softPenalized: penalized,
+		}
+		if !penalized && t.GenerationTPS > 0 {
+			if t.GenerationTPS > maxTPS {
+				maxTPS = t.GenerationTPS
+			}
+			if minKnownTPS == 0 || t.GenerationTPS < minKnownTPS {
+				minKnownTPS = t.GenerationTPS
+			}
 		}
 	}
 	if n <= 1 {
 		return snaps
 	}
-	// 先按 NodeID 字典序确定稳定环序，再通过原子游标计算旋转秩，单次排序完成主序+平局轮转。
+	// 当池内健康候选存在显著异构速差（最快 / 最慢 >= 1.5 倍）时，按对数阶梯计算严格弱序速度档位。
+	if maxTPS > 0 && minKnownTPS > 0 && maxTPS >= minKnownTPS*heterogeneousSpeedGapRatio {
+		logStep := math.Log(heterogeneousSpeedGapRatio)
+		for i := range snaps {
+			tps := snaps[i].target.GenerationTPS
+			if tps > 0 && tps < maxTPS {
+				ratio := maxTPS / tps
+				if ratio >= heterogeneousSpeedGapRatio {
+					snaps[i].speedTier = max(1, int(math.Floor(math.Log(ratio)/logStep)))
+				}
+			}
+		}
+	}
+	// 先按 NodeID + DeploymentID 确定稳定环序，再通过原子游标计算旋转秩，单次排序完成主序+平局轮转。
 	sort.Slice(snaps, func(i, j int) bool {
 		if snaps[i].target.NodeID != snaps[j].target.NodeID {
 			return snaps[i].target.NodeID < snaps[j].target.NodeID
@@ -366,8 +414,14 @@ func (s *Service) orderLeastInFlight(targets []RouteTarget) []targetLoadSnapshot
 		snaps[i].tieRank = rank
 	}
 	sort.Slice(snaps, func(i, j int) bool {
+		if snaps[i].softPenalized != snaps[j].softPenalized {
+			return !snaps[i].softPenalized
+		}
 		if snaps[i].inflight != snaps[j].inflight {
 			return snaps[i].inflight < snaps[j].inflight
+		}
+		if snaps[i].speedTier != snaps[j].speedTier {
+			return snaps[i].speedTier < snaps[j].speedTier
 		}
 		return snaps[i].tieRank < snaps[j].tieRank
 	})
@@ -423,6 +477,10 @@ func (s *Service) orderTargetsWithAffinity(targets []RouteTarget, strategy, affi
 		}
 		if cleanKey != "" {
 			for i, sn := range snaps {
+				// 处于近期 500 软降权退避窗口的部署不参与亲和首选，彻底破除同前缀重试锁死坏节点的黑洞。
+				if sn.softPenalized {
+					continue
+				}
 				score := rendezvousScore(cleanKey, sn.target.NodeID)
 				if top1Idx == -1 || betterScore(score, sn.target.NodeID, top1Score, snaps[top1Idx].target.NodeID) {
 					top2Idx, top2Score = top1Idx, top1Score
@@ -432,13 +490,27 @@ func (s *Service) orderTargetsWithAffinity(targets []RouteTarget, strategy, affi
 				}
 			}
 		}
-		// 1）优先粘住亲和主卡（Top-1）吃满前缀缓存；
-		// 2）主卡并发差值 >= 溢出阈值时，优先溢出收敛到次优亲和备卡（Top-2），避免散射全池浪费显存与重复 Prefill；
-		// 3）Top-1 与 Top-2 均拥堵时再落回最闲健康卡 snaps[0]。
+		// 1）若池内存在显著更快梯队节点且该快节点此刻完全空闲，则优先调度空闲快节点，不把低并发流量盲目送给慢 1.5x+ 节点；
+		// 2）同速梯队下优先粘住亲和主卡（Top-1）吃满前缀缓存；
+		// 3）主卡并发差值 >= 动态槽位溢出阈值（单槽=1，常规=2）时，优先溢出到次优亲和备卡（Top-2）；
+		// 4）Top-1 与 Top-2 均拥堵时再落回最闲且最快的健康卡 snaps[0]。
+		canPickAffinity := func(idx int) bool {
+			if idx < 0 {
+				return false
+			}
+			sn := snaps[idx]
+			if sn.softPenalized {
+				return false
+			}
+			if !snaps[0].softPenalized && snaps[0].inflight == 0 && snaps[0].speedTier < sn.speedTier {
+				return false
+			}
+			return sn.inflight-minLoad < targetOverflowDelta(sn.target)
+		}
 		chosenIdx := -1
-		if top1Idx >= 0 && snaps[top1Idx].inflight-minLoad < cacheAwareOverflowDelta {
+		if canPickAffinity(top1Idx) {
 			chosenIdx = top1Idx
-		} else if top2Idx >= 0 && snaps[top2Idx].inflight-minLoad < cacheAwareOverflowDelta {
+		} else if canPickAffinity(top2Idx) {
 			chosenIdx = top2Idx
 		}
 		if chosenIdx > 0 {

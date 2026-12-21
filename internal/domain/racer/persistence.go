@@ -17,6 +17,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/accounts"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -879,24 +880,19 @@ type defaultSimulationAllocator struct{}
 
 func (defaultSimulationAllocator) Allocate(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
 	gpu := "L4-24GB"
-	if len(req.GPUPriority) > 0 {
-		gpu = req.GPUPriority[0]
+	if len(req.GPUPriority) > 0 && strings.TrimSpace(req.GPUPriority[0]) != "" {
+		gpu = strings.TrimSpace(req.GPUPriority[0])
 	}
-	vram := 24.0
-	rate := 4.82
-	upper := strings.ToUpper(gpu)
-	switch {
-	case strings.Contains(upper, "H100"):
-		vram, rate = 80.0, 22.0
-	case strings.Contains(upper, "G4"), strings.Contains(upper, "BLACKWELL"):
-		vram, rate = 96.0, 12.35
-	case strings.Contains(upper, "A100") && strings.Contains(upper, "80"):
-		vram, rate = 80.0, 13.08
-	case strings.Contains(upper, "A100"):
-		vram, rate = 40.0, 13.08
-	case strings.Contains(upper, "T4"):
-		vram, rate = 16.0, 1.96
+	spec, ok := colab.LookupGPUSpec(gpu)
+	if !ok {
+		spec, _ = colab.LookupGPUSpec("L4-24GB")
 	}
+	vram := spec.VRAMGB
+	disk := spec.DiskGB
+	if disk <= 0 {
+		disk = 195.0
+	}
+	rate := colab.DefaultCURateForGPU(spec.CanonicalTier)
 	if req.ZeroCUT4 {
 		rate = 0
 	}
@@ -908,7 +904,7 @@ func (defaultSimulationAllocator) Allocate(_ context.Context, req AllocateReques
 		GPUType:         gpu,
 		VRAMTotalGB:     vram,
 		VerifiedVRAMGB:  vram,
-		DiskTotalGB:     195.0,
+		DiskTotalGB:     disk,
 		CUPerHour:       rate,
 		EndpointURL:     "http://127.0.0.1:8765/sim/" + rtID,
 		ColabEndpoint:   "m-s-" + rtID,

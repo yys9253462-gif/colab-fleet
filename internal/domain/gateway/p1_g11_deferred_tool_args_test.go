@@ -105,8 +105,9 @@ func TestP1G11DeferredToolArgsOverflowReportsError(t *testing.T) {
 		`{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"arguments":`+string(prefixJSON)+`}}]}}`,
 		`{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"a","arguments":"\"}"}}]}}`,
 		`{"delta":{},"finish_reason":"tool_calls"}`)
-	if code != http.StatusOK {
-		t.Fatalf("状态码 %d", code)
+	// 首有效帧尚未写出即触发 64 KiB 暂存超限时直接返回真实 HTTP 422（不伪装假 200），仍带明确 tool_arguments_too_large 错误体。
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("状态码 %d（期望 422）", code)
 	}
 	args, _, errs := g11ToolArgs(t, body)
 	if len(errs) != 1 || !strings.Contains(errs[0], "tool_arguments_too_large") {

@@ -84,7 +84,10 @@ func (s *Service) preflightExpiryWithReader(ctx context.Context, reader ledgerRe
 	rows, err := reader.QueryContext(ctx, `
 		SELECT b.account_id, b.expires_at, SUM(b.remaining_cu)
 		FROM cu_batches b JOIN accounts ON accounts.id = b.account_id
-		WHERE b.remaining_cu > 0 AND accounts.status NOT IN ('frozen','paused','disabled','expired')
+		WHERE b.remaining_cu > 0
+		  AND b.expiry_confirmed = 1
+		  AND accounts.status NOT IN ('frozen','paused','disabled','expired')
+		  AND accounts.role IN ('compute', 'hybrid')
 		  AND `+core.AccountBalanceReportedSQL+`
 		GROUP BY b.account_id, b.expires_at
 		ORDER BY b.account_id, b.expires_at`)

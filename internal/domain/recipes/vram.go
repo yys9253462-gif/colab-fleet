@@ -10,55 +10,116 @@ import (
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 const (
 	// DiskLimitGB 为协作云卡安全磁盘空间上限。
 	DiskLimitGB = 195.0
-	// VRAMHardLimitRatio 为显存硬拦截安全上限比例（92%）。
+	// VRAMHardLimitRatio 为非预留池模型的显存硬拦截安全上限比例（92%）。
 	VRAMHardLimitRatio = 0.92
 	// VRAMTightRatio 为显存紧凑提示比例（78%）。
 	VRAMTightRatio = 0.78
+	// VLLMDefaultMemUtil 为 vLLM 引擎默认的整卡物理显存池占用比例（90%）。
+	VLLMDefaultMemUtil = 0.90
+	// Drama3PoolFraction 为 Fish Audio Drama 3（SGLang-Omni）整卡物理显存预占比例（62% + 20% = 82%）。
+	Drama3PoolFraction = 0.82
+	// SSHDiskSafetyBufferGB 为自有 SSH 主机扣除已用空间后额外预留的系统盘安全缓冲（10 GB）。
+	SSHDiskSafetyBufferGB = 10.0
 )
 
-// GPUTierSpec 定义单档主流云端独立显卡的显存容量、架构与官方基准参考费率。
+// GPUTierSpec 定义单档主流云端独立显卡的标称显存、真实物理可用显存、架构与官方基准参考费率。
+// 硬件规格与参考费率唯一来源于 internal/infra/colab 的权威注册表，杜绝全仓重复硬编码。
 type GPUTierSpec struct {
 	GPUType      string  `json:"gpu_type"`
 	Label        string  `json:"label"`
 	VRAMGB       float64 `json:"vram_gb"`
+	UsableVRAMGB float64 `json:"usable_vram_gb"`
 	CUPerHour    float64 `json:"cu_per_hour"`
 	Architecture string  `json:"architecture"`
 }
 
-// gpuTiers 定义六档主流云端独立显卡规格与官方基准参考费率（G4-Blackwell-96GB 为 12.35 CU/h）。
-var gpuTiers = []GPUTierSpec{
-	{GPUType: "T4", Label: "NVIDIA T4（16GB 轻量入门档）", VRAMGB: 16.0, CUPerHour: 1.96, Architecture: "Turing"},
-	{GPUType: "L4", Label: "NVIDIA L4（24GB 均衡推理档）", VRAMGB: 24.0, CUPerHour: 4.82, Architecture: "Ada Lovelace"},
-	{GPUType: "A100-40GB", Label: "NVIDIA A100（40GB 专业主力档）", VRAMGB: 40.0, CUPerHour: 11.77, Architecture: "Ampere"},
-	{GPUType: "A100-80GB", Label: "NVIDIA A100（80GB 大显存训练推理档）", VRAMGB: 80.0, CUPerHour: 14.50, Architecture: "Ampere"},
-	{GPUType: "H100-80GB", Label: "NVIDIA H100（80GB 旗舰 FP8 加速档）", VRAMGB: 80.0, CUPerHour: 19.60, Architecture: "Hopper"},
-	{GPUType: "G4-Blackwell-96GB", Label: "NVIDIA G4 Blackwell（96GB 超大显存档）", VRAMGB: 96.0, CUPerHour: 12.35, Architecture: "Blackwell"},
+type gpuTierDisplayMeta struct {
+	label string
+	arch  string
 }
 
-// DefaultGPUTiers 返回六档官方基准显卡规格与费率副本（供配方广场与智能体协议单一来源复用）。
+var gpuTierMetaByCanonical = map[string]gpuTierDisplayMeta{
+	"T4-16GB":           {label: "NVIDIA T4（16GB 轻量入门档）", arch: "Turing"},
+	"L4-24GB":           {label: "NVIDIA L4（24GB 均衡推理档）", arch: "Ada Lovelace"},
+	"A100-40GB":         {label: "NVIDIA A100（40GB 专业主力档）", arch: "Ampere"},
+	"A100-80GB":         {label: "NVIDIA A100（80GB 大显存训练推理档）", arch: "Ampere"},
+	"H100-80GB":         {label: "NVIDIA H100（80GB 旗舰 FP8 加速档）", arch: "Hopper"},
+	"G4-Blackwell-96GB": {label: "NVIDIA G4 Blackwell（96GB 超大显存档）", arch: "Blackwell"},
+}
+
+// DefaultGPUTiers 从包 A 唯一权威注册表 colab.AllCanonicalSpecs 派生六档标准云端 GPU 规格（含真机物理可用显存与权威费率）。
 func DefaultGPUTiers() []GPUTierSpec {
-	cp := make([]GPUTierSpec, len(gpuTiers))
-	copy(cp, gpuTiers)
-	return cp
+	canonical := colab.AllCanonicalSpecs()
+	out := make([]GPUTierSpec, 0, 6)
+	for _, sp := range canonical {
+		if sp.AcceleratorKind != colab.AcceleratorKindGPU {
+			continue
+		}
+		meta := gpuTierMetaByCanonical[sp.CanonicalTier]
+		label := meta.label
+		if label == "" {
+			label = sp.Label
+		}
+		arch := meta.arch
+		if arch == "" {
+			arch = sp.Accelerator
+		}
+		usable := sp.UsableVRAMGB
+		if usable <= 0 {
+			usable = sp.VRAMGB
+		}
+		out = append(out, GPUTierSpec{
+			GPUType:      sp.CanonicalTier,
+			Label:        label,
+			VRAMGB:       sp.VRAMGB,
+			UsableVRAMGB: usable,
+			CUPerHour:    sp.CUPerHour,
+			Architecture: arch,
+		})
+	}
+	return out
 }
 
+// EffectiveNodeUsableVRAMGB 返回节点用于显存安全核算的有效物理可用显存（GiB）：
+// 1）自有 SSH 主机直接信任节点实报总显存；
+// 2）协作云卡在尚未经探针刷新仍为标称整数显存（如 16/24/40/80/96）时，按包 A 真机物理可用显存 UsableVRAMGB 自动收敛，
+//
+//	消除“标称放行 → 真卡 92% 悬崖报错”的口径错位。
+func EffectiveNodeUsableVRAMGB(gpuType, sourceType string, reportedTotalGB float64) float64 {
+	if !strings.EqualFold(strings.TrimSpace(sourceType), "ssh") {
+		if sp, ok := colab.LookupGPUSpec(gpuType); ok && sp.AcceleratorKind == colab.AcceleratorKindGPU && sp.UsableVRAMGB > 0 {
+			if reportedTotalGB <= 0 || reportedTotalGB > sp.UsableVRAMGB {
+				return sp.UsableVRAMGB
+			}
+			return reportedTotalGB
+		}
+	}
+	if reportedTotalGB > 0 {
+		return reportedTotalGB
+	}
+	return colab.UsableVRAMForGPU(gpuType)
+}
+
+// quantBytesPerParam 为二进制 GiB/B 通用权重系数（消除十进制 GB 与二进制 GiB 混算造成的 +7.37% 系统性虚高）。
 var quantBytesPerParam = map[string]float64{
-	"fp16":         2.0,
-	"bf16":         2.0,
-	"fp8":          1.05,
-	"int8":         1.05,
-	"int4":         0.58,
-	"awq":          0.58,
-	"gptq":         0.58,
-	"bitsandbytes": 0.58,
-	"gguf_q4":      0.55,
-	"nvfp4":        0.55,
+	"fp16":         1.8626,
+	"bf16":         1.8626,
+	"fp8":          0.96,
+	"int8":         0.96,
+	"int4":         0.55,
+	"awq":          0.55,
+	"gptq":         0.55,
+	"bitsandbytes": 0.55,
+	"gguf_q4":      0.54,
+	"nvfp4":        0.54,
+	"mxfp4":        0.54,
 }
 
 func roundTo(v float64, decimals int) float64 {
@@ -69,44 +130,78 @@ func roundTo(v float64, decimals int) float64 {
 func resolveQuantBytesFactor(raw string) (float64, string) {
 	q := strings.ToLower(strings.TrimSpace(raw))
 	if q == "" {
-		return 1.05, "int8"
+		return 0.96, "int8"
 	}
 	if v, ok := quantBytesPerParam[q]; ok {
 		return v, q
 	}
 	switch {
 	case strings.Contains(q, "mxfp4"):
-		return 0.55, "mxfp4"
+		return 0.54, "mxfp4"
 	case strings.Contains(q, "q8"):
-		return 1.05, "q8_0"
+		return 0.96, "q8_0"
 	case strings.Contains(q, "q6"):
-		return 0.85, "q6_k"
+		return 0.78, "q6_k"
 	case strings.Contains(q, "q5"):
-		return 0.72, "q5_k_m"
+		return 0.66, "q5_k_m"
 	case strings.Contains(q, "q4"), strings.Contains(q, "iq4"):
-		return 0.55, "gguf_q4"
+		return 0.54, "gguf_q4"
 	case strings.Contains(q, "q3"), strings.Contains(q, "iq3"):
-		return 0.45, "q3_k_m"
+		return 0.43, "q3_k_m"
 	case strings.Contains(q, "q2"), strings.Contains(q, "iq2"):
-		return 0.36, "q2_k"
+		return 0.34, "q2_k"
 	case strings.Contains(q, "iq1"):
-		return 0.26, "iq1_s"
+		return 0.25, "iq1_s"
 	case strings.Contains(q, "fp16"), strings.Contains(q, "bf16"), strings.Contains(q, "f16"):
-		return 2.0, "bf16"
+		return 1.8626, "bf16"
 	case strings.Contains(q, "nvfp4"):
-		return 0.55, "nvfp4"
+		return 0.54, "nvfp4"
 	case strings.Contains(q, "fp8"):
-		return 1.05, "fp8"
+		return 0.96, "fp8"
 	case strings.Contains(q, "bnb"), strings.Contains(q, "4bit"), strings.Contains(q, "int4"), strings.Contains(q, "awq"), strings.Contains(q, "gptq"):
-		return 0.58, "bitsandbytes"
+		return 0.55, "int4"
 	default:
-		return 1.05, q
+		return 0.96, q
 	}
 }
 
-// EstimateDynamicVRAMGB 以配方基线、当前量化和上下文估算单序列部署的显存。
+// parseExplicitVLLMMemUtil 解析显式传入的 vLLM 显存预留池占比（仅接受合法范围 (0.05, 0.99]）。
+func parseExplicitVLLMMemUtil(params, workflow map[string]any) (float64, bool) {
+	if params != nil {
+		if raw, ok := params["gpu_memory_utilization"]; ok && raw != nil {
+			if f, okF := toFloat(raw); okF && !isNonFiniteFloat(f) && f > 0.05 && f <= 0.99 {
+				return roundTo(f, 4), true
+			}
+		}
+	}
+	if workflow != nil {
+		if raw, ok := workflow["gpu_memory_utilization"]; ok && raw != nil {
+			if f, okF := toFloat(raw); okF && !isNonFiniteFloat(f) && f > 0.05 && f <= 0.99 {
+				return roundTo(f, 4), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// resolveVLLMMemUtil 返回 vLLM 生效的显存池占比（未配置时默认 0.90，与 vLLM 引擎默认参数一致）。
+func resolveVLLMMemUtil(rec RecipeOut, params map[string]any) float64 {
+	if util, ok := parseExplicitVLLMMemUtil(params, rec.WorkflowJSON); ok {
+		return util
+	}
+	return VLLMDefaultMemUtil
+}
+
+// EstimateDynamicVRAMGB 以配方基线、当前量化和上下文估算单序列部署的基础显存（无目标卡切换时用于广场/默认展示）。
 func EstimateDynamicVRAMGB(rec RecipeOut, params map[string]any) float64 {
-	breakdown, _ := recipeMemory(rec, params, 1, defaultExtraVRAMGB)
+	breakdown, _ := recipeMemoryForTargetVRAM(rec, params, 1, defaultExtraVRAMGB, 0)
+	return breakdown.totalGB()
+}
+
+// EstimateDynamicVRAMGBForTarget 按目标节点真实物理可用显存（targetVRAMGB）估算模型显存，
+// 准确反映多模态大模型在大卡上自动切换整卡直驻、FLUX-3 开启 9B 扩写及 Drama-3 82% 预占池。
+func EstimateDynamicVRAMGBForTarget(rec RecipeOut, params map[string]any, targetVRAMGB float64) float64 {
+	breakdown, _ := recipeMemoryForTargetVRAM(rec, params, 1, defaultExtraVRAMGB, targetVRAMGB)
 	return breakdown.totalGB()
 }
 
@@ -127,12 +222,78 @@ func validateVRAMMatrixNumbers(req VRAMMatrixRequest) error {
 		{"model_params_b", req.ModelParamsB},
 		{"extra_overhead_gb", req.ExtraOverheadGB},
 		{"estimated_disk_gb", req.EstimatedDiskGB},
+		{"gpu_memory_utilization", req.GPUMemoryUtilization},
 	} {
 		if isNonFiniteFloat(item.val) {
 			return fmt.Errorf("%w: 参数 %s 必须是有限数值（禁止 NaN 或 Inf）", ErrBadRequest, item.name)
 		}
 	}
 	return nil
+}
+
+// buildMatrixRecipeParams 根据矩阵请求构造与部署/重配口径完全一致的参数字典。
+func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]any {
+	contextKey, quantKey := memoryParamKeys(rec)
+	params := map[string]any{quantKey: req.Quantization, contextKey: req.ContextLength}
+	if strings.TrimSpace(req.ModelID) != "" {
+		params["model_id"] = strings.TrimSpace(req.ModelID)
+	}
+	if req.GPULayers != nil {
+		params["gpu_layers"] = *req.GPULayers
+	}
+	if strings.TrimSpace(req.Resolution) != "" {
+		params["resolution"] = strings.TrimSpace(req.Resolution)
+	}
+	if req.Frames > 0 {
+		params["frames"] = req.Frames
+	}
+	if req.GPUMemoryUtilization > 0.05 && req.GPUMemoryUtilization <= 0.99 {
+		params["gpu_memory_utilization"] = req.GPUMemoryUtilization
+	}
+	return params
+}
+
+// checkGPUArchitectureBlock 统一裁定某显卡架构能否运行目标模型/量化组合（与部署/重配门禁、矩阵与单节点容量同源）：
+// 硬件架构拦截一律不可被 force_override 绕过，返回非空中文阻断原因。
+func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string]any, targetModel string, isVLLMEngine bool, quant string) string {
+	cleanQuant := strings.TrimSpace(quant)
+	nativeKV := strings.EqualFold(cleanQuant, runtimes.Qwen4NativeKVProfile)
+	if nativeKV {
+		supportedModel := false
+		if rec != nil {
+			supportedModel = strings.EqualFold(memoryProfileRepo(*rec, params), runtimes.Qwen4NativeKVModel)
+		} else {
+			supportedModel = strings.EqualFold(strings.TrimSpace(targetModel), runtimes.Qwen4NativeKVModel)
+		}
+		if !supportedModel || !supportsQwen4NativeKVGPU(gpuType) {
+			return fmt.Sprintf("NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", runtimes.Qwen4NativeKVModel)
+		}
+	}
+
+	drama3Blocked := false
+	if rec != nil {
+		drama3Blocked = isDrama3SM80Only(*rec, params)
+	} else {
+		drama3Blocked = isDrama3ModelName(targetModel)
+	}
+	if drama3Blocked && isBelowSM80GPU(gpuType) {
+		return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", gpuType)
+	}
+
+	if isVLLMEngine {
+		if isNativeNVFP4Repo(targetModel) && !supportsBlackwellNVFP4GPU(gpuType) {
+			return fmt.Sprintf("显卡架构不兼容拦截：%s 非 Blackwell 架构，硬件不支持原生 NVFP4 模型「%s」，请更换 G4-Blackwell-96GB 等 Blackwell 显卡", gpuType, targetModel)
+		}
+		if isBelowSM80GPU(gpuType) {
+			if isNativeFP8Repo(targetModel) {
+				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持原生 FP8 模型「%s」，建议改选 GGUF 量化模型或换用 L4-24GB/A100/G4 显卡", gpuType, targetModel)
+			}
+			if strings.EqualFold(cleanQuant, "fp8") {
+				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 vLLM FP8 量化（且新版 vLLM 已移除 bitsandbytes 降级路径），建议改选 GGUF 量化模型、切换 fp16 精度或换用 L4-24GB/A100/G4 显卡", gpuType)
+			}
+		}
+	}
+	return ""
 }
 
 func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixResponse {
@@ -145,6 +306,9 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	}
 	if isNonFiniteFloat(req.EstimatedDiskGB) {
 		req.EstimatedDiskGB = 0
+	}
+	if isNonFiniteFloat(req.GPUMemoryUtilization) {
+		req.GPUMemoryUtilization = 0
 	}
 	userSpecifiedDisk := req.EstimatedDiskGB > 0
 	if rec != nil {
@@ -180,28 +344,26 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	var breakdown VRAMBreakdown
 	basis := "generic"
 	nativeKV := strings.EqualFold(strings.TrimSpace(req.Quantization), runtimes.Qwen4NativeKVProfile)
-	supportedModel := false
-	useRecipeBaseline := rec != nil && (rec.ParamsB <= 0 || req.ModelParamsB == rec.ParamsB)
+	// P2-3：允许前端传入四舍五入后的近似参数量（±0.5B 容差）仍命中配方基线，防止误跌入文本通用公式。
+	useRecipeBaseline := rec != nil && (rec.ParamsB <= 0 || math.Abs(req.ModelParamsB-rec.ParamsB) <= 0.5)
 	var recipeParams map[string]any
 	var targetModel string
 	var isVLLMEngine bool
-	var t4Drama3Blocked bool
-	// 显式改为完全不同的参数量时，矩阵是手工假设，不应复用该配方的已测基线。
+	vllmUtil := VLLMDefaultMemUtil
+	if req.GPUMemoryUtilization > 0.05 && req.GPUMemoryUtilization <= 0.99 {
+		vllmUtil = roundTo(req.GPUMemoryUtilization, 4)
+	}
+
 	if useRecipeBaseline {
-		contextKey, quantKey := memoryParamKeys(*rec)
-		recipeParams = map[string]any{quantKey: req.Quantization, contextKey: req.ContextLength}
-		if strings.TrimSpace(req.ModelID) != "" {
-			recipeParams["model_id"] = strings.TrimSpace(req.ModelID)
-		}
-		breakdown, basis = recipeMemory(*rec, recipeParams, req.BatchSize, req.ExtraOverheadGB)
+		recipeParams = buildMatrixRecipeParams(*rec, req)
+		breakdown, basis = recipeMemoryForTargetVRAM(*rec, recipeParams, req.BatchSize, req.ExtraOverheadGB, 0)
 		if !userSpecifiedDisk {
 			req.EstimatedDiskGB = estimateRequiredDiskGB(*rec, recipeParams)
 		}
 		targetModel = resolveModelName(*rec, recipeParams)
 		isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
-		t4Drama3Blocked = isDrama3SM80Only(*rec, recipeParams)
-		if nativeKV {
-			supportedModel = strings.EqualFold(memoryProfileRepo(*rec, recipeParams), runtimes.Qwen4NativeKVModel)
+		if isVLLMEngine {
+			vllmUtil = resolveVLLMMemUtil(*rec, recipeParams)
 		}
 	} else {
 		bytesFactor, quantKey := resolveQuantBytesFactor(req.Quantization)
@@ -219,83 +381,58 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 				targetModel = resolveModelName(*rec, nil)
 			}
 			isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
-			t4Drama3Blocked = isDrama3SM80Only(*rec, map[string]any{"model_id": targetModel})
 		} else {
 			isVLLMEngine = !strings.Contains(strings.ToLower(targetModel), "gguf")
-			t4Drama3Blocked = isDrama3ModelName(targetModel)
 		}
 	}
 	requiredVRAMGB := breakdown.totalGB()
 	diskExceeded := req.EstimatedDiskGB > DiskLimitGB
 
-	// 与部署门禁 adaptT4Precision 对齐：T4 硬件拦截原生 FP8 仓库，对动态 FP8 自动按 bitsandbytes 4-bit 降级试算。
-	t4NativeFP8Blocked := isVLLMEngine && isNativeFP8Repo(targetModel)
-	t4FallbackActive := false
-	t4RequiredVRAMGB := requiredVRAMGB
-	if isVLLMEngine && !t4NativeFP8Blocked && strings.EqualFold(strings.TrimSpace(req.Quantization), "fp8") {
-		t4FallbackActive = true
-		if useRecipeBaseline {
-			bnbParams := cloneParamsMap(recipeParams)
-			bnbParams["quantization"] = "bitsandbytes"
-			t4Breakdown, _ := recipeMemory(*rec, bnbParams, req.BatchSize, req.ExtraOverheadGB)
-			t4RequiredVRAMGB = t4Breakdown.totalGB()
-		} else {
-			t4RequiredVRAMGB = genericMemory(req.ModelParamsB, quantBytesPerParam["bitsandbytes"], req.ContextLength, req.BatchSize, req.ExtraOverheadGB).totalGB()
+	tiers := DefaultGPUTiers()
+	tiersOut := make([]GPUTierEvaluation, 0, len(tiers))
+	safeAlts := make([]string, 0, len(tiers))
+
+	for _, tier := range tiers {
+		usableVRAM := tier.UsableVRAMGB
+		if usableVRAM <= 0 {
+			usableVRAM = tier.VRAMGB
 		}
-	}
-
-	tiersOut := make([]GPUTierEvaluation, 0, len(gpuTiers))
-	safeAlts := make([]string, 0, len(gpuTiers))
-
-	for _, tier := range gpuTiers {
-		isT4 := strings.Contains(strings.ToUpper(tier.GPUType), "T4")
-		belowSM80 := isBelowSM80GPU(tier.GPUType)
 		tierRequired := requiredVRAMGB
-		tierT4Fallback := isT4 && t4FallbackActive
-		if tierT4Fallback {
-			tierRequired = t4RequiredVRAMGB
+		if useRecipeBaseline && rec != nil {
+			tierBreakdown, _ := recipeMemoryForTargetVRAM(*rec, recipeParams, req.BatchSize, req.ExtraOverheadGB, usableVRAM)
+			tierRequired = tierBreakdown.totalGB()
 		}
-		ratio := roundTo(tierRequired/tier.VRAMGB, 4)
+		ratio := roundTo(tierRequired/usableVRAM, 4)
 		percent := roundTo(ratio*100.0, 1)
-		headroom := roundTo(tier.VRAMGB-tierRequired, 2)
+		headroom := roundTo(usableVRAM-tierRequired, 2)
+
+		limitRatio := VRAMHardLimitRatio
+		limitLabel := "92% 安全上限"
+		if isVLLMEngine {
+			limitRatio = vllmUtil
+			limitLabel = fmt.Sprintf("vLLM %.0f%% 显存池上限", vllmUtil*100.0)
+		}
+		safeLimit := usableVRAM * limitRatio
+		archBlock := checkGPUArchitectureBlock(tier.GPUType, rec, recipeParams, targetModel, isVLLMEngine, req.Quantization)
 
 		var status, reason string
 		switch {
-		case nativeKV && (!supportedModel || !supportsQwen4NativeKVGPU(tier.GPUType)):
-			status, reason = "blocked", "NVFP4 缓存档仅支持本款 Qwen4 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡"
-		case belowSM80 && t4Drama3Blocked:
-			status, reason = "blocked", fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", tier.GPUType)
-		case isT4 && t4NativeFP8Blocked:
-			status, reason = "blocked", "显卡架构不兼容拦截：T4（16GB，Turing sm_75）硬件不支持原生 FP8 模型，建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡"
+		case archBlock != "":
+			status, reason = "blocked", archBlock
 		case diskExceeded:
 			status = "blocked"
 			reason = fmt.Sprintf("预计磁盘占用 %.1f GB 超出协作笔记本安全上限 %.0f GB，已触发硬拦截", req.EstimatedDiskGB, DiskLimitGB)
-		case tierRequired > tier.VRAMGB*VRAMHardLimitRatio:
+		case tierRequired > safeLimit:
 			status = "blocked"
-			if tierT4Fallback {
-				reason = fmt.Sprintf("T4 不支持动态 FP8，已按自动降级 bitsandbytes 4-bit 试算（预计显存 %.2f GB），仍超出 %s 安全上限（%.1f / %.0f GB），硬拦截",
-					tierRequired, tier.GPUType, tier.VRAMGB*VRAMHardLimitRatio, tier.VRAMGB)
-			} else {
-				reason = fmt.Sprintf("预计显存 %.2f GB 超出 %s 安全上限（%.1f / %.0f GB），存在爆显存风险，硬拦截",
-					tierRequired, tier.GPUType, tier.VRAMGB*VRAMHardLimitRatio, tier.VRAMGB)
-			}
-		case tierRequired > tier.VRAMGB*VRAMTightRatio:
+			reason = fmt.Sprintf("预计显存 %.2f GB 超出 %s 真机物理%s（%.2f / %.2f GiB），存在爆显存风险，硬拦截",
+				tierRequired, tier.GPUType, limitLabel, safeLimit, usableVRAM)
+		case tierRequired > usableVRAM*VRAMTightRatio:
 			status = "tight"
-			if tierT4Fallback {
-				reason = fmt.Sprintf("T4 不支持动态 FP8，部署时将自动降级 bitsandbytes 4-bit（试算显存 %.2f GB，占用率 %.1f%% 偏紧，剩余 %.2f GB）",
-					tierRequired, percent, headroom)
-			} else {
-				reason = fmt.Sprintf("显存占用率 %.1f%% 偏紧（剩余 %.2f GB），建议降低上下文或启用量化", percent, headroom)
-			}
+			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 偏紧（剩余 %.2f / %.2f GiB），建议降低上下文或启用量化", percent, headroom, usableVRAM)
 			safeAlts = append(safeAlts, tier.GPUType)
 		default:
 			status = "safe"
-			if tierT4Fallback {
-				reason = fmt.Sprintf("T4 不支持动态 FP8，部署时将自动降级 bitsandbytes 4-bit（试算显存 %.2f GB，占空卡 %.1f%%，剩余 %.2f GB）",
-					tierRequired, percent, headroom)
-			} else {
-				reason = fmt.Sprintf("预计占空卡显存 %.1f%%，低于 92%% 安全上限，卡上剩余 %.2f GB", percent, headroom)
-			}
+			reason = fmt.Sprintf("预计占真机空卡显存 %.1f%%，低于%s（%.2f GiB），卡上剩余 %.2f GiB", percent, limitLabel, safeLimit, headroom)
 			safeAlts = append(safeAlts, tier.GPUType)
 		}
 
@@ -304,6 +441,7 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			Label:        tier.Label,
 			Architecture: tier.Architecture,
 			VRAMGB:       tier.VRAMGB,
+			UsableVRAMGB: usableVRAM,
 			CUPerHour:    tier.CUPerHour,
 			VRAMRatio:    ratio,
 			VRAMPercent:  percent,
@@ -323,21 +461,19 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	switch {
 	case diskExceeded:
 		advice = fmt.Sprintf("当前磁盘需求（%.1f GB）超出 %.0f GB 安全上限，请精简权重或改用大盘自有安全外壳服务器。", req.EstimatedDiskGB, DiskLimitGB)
-	case recommended != nil && strings.Contains(strings.ToUpper(*recommended), "T4") && t4FallbackActive:
-		advice = fmt.Sprintf("推荐优先选用「%s」显卡运行（T4 自动降级 bitsandbytes 4-bit 试算显存 %.2f GB，标准 FP8 预计 %.2f GB）。", *recommended, t4RequiredVRAMGB, requiredVRAMGB)
 	case recommended != nil:
 		advice = fmt.Sprintf("推荐优先选用「%s」显卡运行（预计显存 %.2f GB）。", *recommended, requiredVRAMGB)
 	default:
-		advice = fmt.Sprintf("预计显存需求 %.2f GB 已超出全部六档显卡上限（最高 96GB），请下调量化精度或缩减上下文。", requiredVRAMGB)
+		advice = fmt.Sprintf("预计显存需求 %.2f GB 已超出全部六档显卡真机物理上限（最高 95.59 GiB），请下调量化精度或缩减上下文。", requiredVRAMGB)
 	}
 
 	switch basis {
 	case "architecture":
-		advice += " 已按模型的注意力结构计算 KV 缓存，并以配方基线校准显存。"
+		advice += " 已按模型的注意力结构计算 KV 缓存，并以实测权重校准显存。"
 	case "recipe_baseline":
-		advice += " 采用配方基线；缺少完整架构或量化资料时按保守值测算。"
+		advice += " 采用配方基线；多模态按目标卡直驻/卸载双态核算，缺少完整架构资料时按保守值测算。"
 	default:
-		advice += " 采用参数量和量化档位的通用估算。"
+		advice += " 采用参数量和二进制量化档位的通用估算。"
 	}
 
 	return VRAMMatrixResponse{
@@ -382,17 +518,23 @@ func (s *Service) EvaluateVRAMMatrixWithRecipe(ctx context.Context, req VRAMMatr
 		}
 		recipe = &rec
 	}
-	return s.withNodeCapacities(ctx, req, evaluateMemoryMatrix(req, recipe))
+	resp := evaluateMemoryMatrix(req, recipe)
+	return s.withNodeCapacities(ctx, req, recipe, resp)
 }
 
-// SafeAlternatives 返回满足显存与磁盘安全上限的可用显卡型号清单。
+// SafeAlternatives 返回满足真机物理显存（92% 安全线）与磁盘安全上限的规范显卡档位清单。
 func SafeAlternatives(requiredVRAMGB, requiredDiskGB float64) []string {
 	if requiredDiskGB > DiskLimitGB {
 		return []string{}
 	}
-	out := make([]string, 0, len(gpuTiers))
-	for _, tier := range gpuTiers {
-		if requiredVRAMGB <= tier.VRAMGB*VRAMHardLimitRatio {
+	tiers := DefaultGPUTiers()
+	out := make([]string, 0, len(tiers))
+	for _, tier := range tiers {
+		usable := tier.UsableVRAMGB
+		if usable <= 0 {
+			usable = tier.VRAMGB
+		}
+		if requiredVRAMGB <= usable*VRAMHardLimitRatio {
 			out = append(out, tier.GPUType)
 		}
 	}

@@ -244,8 +244,8 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 		if initCU > 0 {
 			if _, execErr := tx.ExecContext(
 				ctx,
-				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
 				"batch-"+uuid.NewString()[:10], accID, initCU, initCU, nowISO, formatISOUTC(now.AddDate(0, 0, 90)), "账号初始余额批次",
 			); execErr != nil {
 				return execErr

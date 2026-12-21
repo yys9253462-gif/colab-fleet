@@ -14,7 +14,6 @@ if [ -z "${MAX_JOBS:-}" ]; then
   if [ "${_nexus_mem_kb:-0}" -ge 33554432 ] 2>/dev/null; then [ "${_nexus_cpus:-4}" -gt 12 ] && MAX_JOBS=12 || MAX_JOBS="${_nexus_cpus:-4}"; else MAX_JOBS=4; fi
 fi
 export MAX_JOBS FLASHINFER_NVCC_THREADS="${FLASHINFER_NVCC_THREADS:-2}" VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
-
 export NEXUS_CHECK_MODEL_ID="{{MODEL_ID}}"
 export NEXUS_VLLM_PORT="{{PORT}}"
 export NEXUS_VLLM_MAX_LEN="{{MAX_MODEL_LEN}}"
@@ -44,7 +43,6 @@ _nexus_disk_reclaim
 NEXUS_T_ALL=$(date +%s 2>/dev/null || echo 0)
 NEXUS_VLLM_EXTRA_ARGS="" NEXUS_VLLM_DTYPE="bfloat16" NEXUS_VLLM_MM_ATTN_ARGS="" NEXUS_VLLM_ATTN_ARGS="" NEXUS_VLLM_PARSER_ARGS=""
 if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "fp16" ]; then NEXUS_VLLM_DTYPE="float16"; fi
-
 __nexus_print_vllm_versions() {
   python3 -c 'import importlib.metadata as m, sys
 def _v(p):
@@ -281,7 +279,6 @@ if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then echo "[下载加速] 
 if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
 if python3 -c "import hf_transfer" >/dev/null 2>&1; then export HF_HUB_ENABLE_HF_TRANSFER="1"; echo "[下载加速] 已激活 hf_transfer + hf-xet 极速并发下载通道"; else export HF_HUB_ENABLE_HF_TRANSFER="0"; fi
 echo "[阶段耗时] 阶段 1/4（安装与加速）完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_S1 ))s"
-
 # 阶段 B：[阶段 2/4 架构自检与核函数预热] 架构预检、按需官方夜间版自愈升级与上下文安全钳位
 NEXUS_T_S2=$(date +%s 2>/dev/null || echo 0)
 echo "[阶段 2/4 架构自检与核函数预热] 正在执行模型架构自检与预编译核函数预热..."
@@ -333,7 +330,6 @@ print(f"[架构预检] 当前 vLLM 注册表尚未收录架构：{', '.join(miss
 sys.exit(11)
 __NEXUS_VLLM_PREFLIGHT__
   }
-
   NEXUS_PREFLIGHT_RC=0
   __nexus_check_vllm_arch || NEXUS_PREFLIGHT_RC=$?
   if [ "$NEXUS_PREFLIGHT_RC" -eq 10 ] || [ "$NEXUS_PREFLIGHT_RC" -eq 11 ]; then
@@ -376,7 +372,6 @@ __NEXUS_VLLM_PREFLIGHT__
       echo "[兼容回退] 最终架构复检仍未收录（退出码=${NEXUS_RECHECK_RC}），已启用 --model-impl transformers 兼容模式"
     fi
   fi
-
   # 上下文原生上限安全钳位（优先取 text_config 上限，缺失再回退根级，并复用匿名优先拉取策略）
   if [ -n "${NEXUS_VLLM_MAX_LEN:-}" ]; then
     NEXUS_CLAMPED_LEN=$(NEXUS_CHECK_MODEL_ID="$NEXUS_CHECK_MODEL_ID" NEXUS_VLLM_MAX_LEN="$NEXUS_VLLM_MAX_LEN" python3 - <<'__NEXUS_MAX_LEN_CLAMP__'
@@ -463,7 +458,6 @@ __NEXUS_VLLM_FA_PROBE__
   fi
 fi
 echo "[阶段耗时] 阶段 2/4（架构自检与核函数预热）完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_S2 ))s"
-
 # 阶段 E：思考/工具解析器、前缀缓存与 --disable-flashinfer-autotune 动态探测（隔离标准输出防导入日志污染）
 if [ -n "${NEXUS_CHECK_MODEL_ID:-}" ] && python3 -c "import vllm" >/dev/null 2>&1; then
   NEXUS_PARSER_OUT="${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_VLLM_PORT}.args"
@@ -484,12 +478,14 @@ fi
 case "${NEXUS_VLLM_PARSER_ARGS:-}" in *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PARSER_ARGS="" ;; esac
 [ -n "${NEXUS_VLLM_PARSER_ARGS:-}" ] && echo "[解析器探测] 最终生效附加参数：${NEXUS_VLLM_PARSER_ARGS}" || true
 NEXUS_VLLM_TRUST_ARGS="{{TRUST_REMOTE_CODE_FLAG}}"
+NEXUS_VLLM_MEM_UTIL_ARGS=""
+if [[ "${NEXUS_VLLM_GPU_MEM_UTIL:-}" =~ ^0\.[0-9]{1,4}$ ]] && awk -v v="$NEXUS_VLLM_GPU_MEM_UTIL" 'BEGIN{exit !(v+0>0.05 && v+0<=0.99)}'; then NEXUS_VLLM_MEM_UTIL_ARGS="--gpu-memory-utilization $NEXUS_VLLM_GPU_MEM_UTIL"; fi
 # 阶段 F：[阶段 3/4 启动引擎拉取权重与加载显存] 在后台 runner 中直接 exec 启动 vLLM OpenAI 兼容服务端
 echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_ALL ))s，正在启动 vLLM 服务..."
 python3 -u - "$$" <<'__NEXUS_WEIGHT_PROGRESS__' 2>/dev/null &
 {{WEIGHT_PROGRESS}}
 __NEXUS_WEIGHT_PROGRESS__
-exec python3 -m vllm.entrypoints.openai.api_server --model "$NEXUS_CHECK_MODEL_ID" "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" --host 127.0.0.1 --port "$NEXUS_VLLM_PORT" --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" ${NEXUS_VLLM_TRUST_ARGS:-} ${NEXUS_VLLM_QUANT_FLAGS:-} ${NEXUS_VLLM_EXTRA_ARGS:-} ${NEXUS_VLLM_MM_ATTN_ARGS:-} ${NEXUS_VLLM_ATTN_ARGS:-} ${NEXUS_VLLM_PARSER_ARGS:-}
+exec python3 -m vllm.entrypoints.openai.api_server --model "$NEXUS_CHECK_MODEL_ID" "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" --host 127.0.0.1 --port "$NEXUS_VLLM_PORT" --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" ${NEXUS_VLLM_TRUST_ARGS:-} ${NEXUS_VLLM_QUANT_FLAGS:-} ${NEXUS_VLLM_MEM_UTIL_ARGS:-} ${NEXUS_VLLM_EXTRA_ARGS:-} ${NEXUS_VLLM_MM_ATTN_ARGS:-} ${NEXUS_VLLM_ATTN_ARGS:-} ${NEXUS_VLLM_PARSER_ARGS:-}
 __NEXUS_VLLM_RUNNER__
 chmod 700 "$RUNNER_TMP" && mv -f "$RUNNER_TMP" "$RUNNER_SCRIPT" && RUNNER_TMP=""
 trap - EXIT

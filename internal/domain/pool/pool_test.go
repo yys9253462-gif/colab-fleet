@@ -295,7 +295,7 @@ func TestPoolStopAntiDoubleBillingAndVerification(t *testing.T) {
 		t.Fatalf("关联部署应级联置 stopped，实际 %s", depStatus)
 	}
 
-	// 场景 2：会话期间官方仅同步 8.00 CU -> 停机仅补记尾差 4.35 CU
+	// 场景 2：会话运行 60m、在 T+40m 官方已同步 8.00 CU -> 停机尾差按「上次官方扣费至今 20m」窗口估算 20/60*12.35=4.1167 CU（不倒扣前 40m 豁免差额）
 	seedAccountAndColabNode(t, env.store, "acc-tail", "node-tail", 92.0, 12.35, baseTime.Format(time.RFC3339), "")
 	_, _ = env.store.SQL.ExecContext(ctx, `
 		INSERT INTO ledger_records (id, account_id, account_alias, node_id, gpu_type, duration_minutes, cu_consumed, mode, note, created_at)
@@ -309,13 +309,13 @@ func TestPoolStopAntiDoubleBillingAndVerification(t *testing.T) {
 	}
 	var res2 StopNodeResult
 	_ = json.Unmarshal(rec2.Body.Bytes(), &res2)
-	if res2.DedupSkipped || res2.SettledCU != 4.35 || res2.AlreadySyncedCU != 8.0 {
-		t.Fatalf("尾差结算不准确，期望 settled=4.35 实际 %+v", res2)
+	if res2.DedupSkipped || res2.SettledCU != 4.1167 || res2.AlreadySyncedCU != 8.0 {
+		t.Fatalf("尾差结算不准确，期望按上次官方扣费至今 20m 窗口 settled=4.1167 实际 %+v", res2)
 	}
 	var balAfter2 float64
 	_ = env.store.SQL.QueryRowContext(ctx, `SELECT cu_balance FROM accounts WHERE id = 'acc-tail'`).Scan(&balAfter2)
-	if balAfter2 != 87.65 {
-		t.Fatalf("账号余额应精准扣除 4.35 至 87.65，实际 %.4f", balAfter2)
+	if balAfter2 != 87.8833 {
+		t.Fatalf("账号余额应精准扣除 4.1167 至 87.8833，实际 %.4f", balAfter2)
 	}
 
 	// 场景 3（反向拦截）：加锁节点未传 force=true 严返 409

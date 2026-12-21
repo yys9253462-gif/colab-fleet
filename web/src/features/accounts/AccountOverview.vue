@@ -2,8 +2,10 @@
 import { computed } from "vue";
 import { Coins, Gauge, Users } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
-import { formatCu } from "@/shared/utils/format";
+import { formatCu, formatRunwayHoursText } from "@/shared/utils/format";
 import BalanceOrbit from "@/features/dashboard/BalanceOrbit.vue";
+
+const DISABLED_ACCOUNT_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
 
 const props = defineProps<{
   summary: components["schemas"]["AccountListSummary"] | undefined;
@@ -13,36 +15,57 @@ const props = defineProps<{
 const metrics = computed(() => {
   const summary = props.summary;
   const accounts = summary?.items ?? [];
-  const unreported = accounts.filter((acc) => acc.cu_balance_reported === false);
-  const reported = accounts.length - unreported.length;
+  // 统一与顶栏、总览页口径：仅考察非存储且非停用的活跃算力账号判别全池未公开状态
+  const activeCompute = accounts.filter(
+    (acc) => acc.role !== "storage" && !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase())
+  );
+  const unreported = activeCompute.filter((acc) => acc.cu_balance_reported === false);
+  const reported = activeCompute.length - unreported.length;
   const pending = unreported.some((acc) => acc.cli_managed && !acc.cli_web_oauth);
   const unavailable = pending ? "待核实" : "未公开";
-  const runway = summary?.pool_runway_hours_at_current_burn;
+  const isSimulation = summary?.mode === "simulation";
+  const minRunway = summary?.min_active_account_runway_hours ?? summary?.pool_runway_hours_at_current_burn;
+  const activePoolRunway = summary?.active_pool_runway_hours;
+  const idleStandbyCu = summary?.idle_standby_cu_balance ?? 0;
   const activeBillingCount = summary?.active_billing_nodes_count ?? 0;
   const totalBurnRate = summary?.total_burn_rate_cu_per_hour ?? 0;
+  const usableBalance = summary?.usable_cu_balance ?? 0;
   const hasBilling = activeBillingCount > 0 || totalBurnRate > 0;
   const burnForecastText = (summary?.burn_forecast_text ?? "").trim();
 
-  let rateNote = "当前零计费显卡 · 官方费率自动对账";
+  // 总余额与可调度余额的统计范围不同。活跃算力账号全部未公开时保留文字占位，绝不显示为零。
+  const balanceHidden = activeCompute.length > 0 && reported === 0;
+  const hasUnreportedWithZeroUsable = !balanceHidden && unreported.length > 0 && usableBalance <= 0;
+
+  let rateNote = isSimulation
+    ? "演练模式 · 当前零消耗"
+    : "当前零计费显卡 · 官方费率自动对账";
   if (hasBilling) {
-    if (typeof runway === "number" && Number.isFinite(runway)) {
-      if (runway <= 0) {
+    if (isSimulation) {
+      rateNote = "演练模式计量，不按真实余额折算续航";
+    } else if (hasUnreportedWithZeroUsable) {
+      rateNote = "含未公开余额账号，续航待核对";
+    } else if (typeof minRunway === "number" && Number.isFinite(minRunway)) {
+      if (minRunway <= 0) {
         rateNote = burnForecastText || "可用算力余额已耗尽，请及时充值或停机";
-      } else if (runway < 0.1) {
-        rateNote = "预计可续航不足 0.1 小时，请及时充值或停机";
       } else {
-        rateNote = `预计可续航 ${runway.toFixed(1)} 小时 · 自动对账`;
+        const parts = [`最快断卡 ${formatRunwayHoursText(minRunway)}`];
+        if (typeof activePoolRunway === "number" && Number.isFinite(activePoolRunway)) {
+          parts.push(`在跑账号池可续 ${formatRunwayHoursText(activePoolRunway)}`);
+        }
+        if (Number.isFinite(idleStandbyCu) && idleStandbyCu > 0) {
+          parts.push(`闲置备用 ${formatCu(idleStandbyCu, 1)}`);
+        }
+        rateNote = parts.join(" · ");
       }
     } else {
       rateNote = burnForecastText || `${activeBillingCount > 0 ? `${activeBillingCount} 台` : "当前存在"}计费显卡运行中 · 续航待核对`;
     }
   }
 
-  // 总余额与可调度余额的统计范围不同。官方未公开任何余额时保留文字占位，不能显示为零。
-  const balanceHidden = accounts.length > 0 && !reported;
   let balanceNote = "支持单号与全量官方余额自动同步";
   if (balanceHidden) {
-    balanceNote = pending ? "全部账号尚待同步官方计算单元余额" : "全部账号官方余额需在云端查看或于批次页记账";
+    balanceNote = pending ? "全部活跃算力账号尚待同步官方计算单元余额" : "全部活跃算力账号官方余额需在云端查看或于批次页记账";
   } else if (unreported.length) {
     balanceNote = `${reported} 个账号已公开余额 · 另有 ${unreported.length} 个未公开`;
   }
@@ -53,7 +76,7 @@ const metrics = computed(() => {
       value: accounts.length, unit: "个",
       note: unreported.length
         ? `${reported} 个已公开余额 · ${unreported.length} 个${unavailable}`
-        : `可调度余额 ${formatCu(summary?.usable_cu_balance ?? 0, 1)}`
+        : `可调度余额 ${formatCu(usableBalance, 1)}`
     },
     {
       key: "balance", icon: Coins, label: "账号总余额",
@@ -63,7 +86,7 @@ const metrics = computed(() => {
     },
     {
       key: "rate", icon: Gauge, label: unreported.length ? "账本记录费率" : "实时燃烧速率",
-      value: (summary?.total_burn_rate_cu_per_hour ?? 0).toFixed(2), unit: "计算单元/时",
+      value: totalBurnRate.toFixed(2), unit: "计算单元/时",
       note: rateNote
     }
   ];

@@ -66,7 +66,8 @@ func (c *entitlementCache) observeBalance(info *colab.CCUInfo, now time.Time) {
 		return
 	}
 	net := round4(amount - *last)
-	if net <= 0 {
+	// 忽略 <= 0.01 CU 的官方浮点舍入微增，避免误触发 35 天 grant_conflict_at 锁死月度到账预测。
+	if net <= 0.01 {
 		return
 	}
 	elapsed := now.Sub(prev)

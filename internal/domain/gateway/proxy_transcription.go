@@ -220,6 +220,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
 
 	var lastErr error
+	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
 	attempted := 0
 	skippedByCircuit := 0
@@ -248,6 +249,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}()
 		if callErr == nil {
 			s.recordNodeSuccessWithToken(cbTok)
+			s.recordDeploymentSuccess(deploymentCircuitKey(target))
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
@@ -275,18 +277,27 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
+			lastUpErr = upErr
 			// 上游转写节点因并发闸门满返 429 且仍有备节点时，跳过熔断自动切换池内其他空闲转写节点。
 			if upErr.StatusCode == http.StatusTooManyRequests && i+1 < len(targets) && attempted < maxAttempts {
 				continue
+			}
+			if upErr.ShouldTripDeployment {
+				s.recordDeploymentEngineFailure(r.Context(), deploymentCircuitKey(target), target.NodeID, upErr.Message)
+				if upErr.ShouldFailover && i+1 < len(targets) && attempted < maxAttempts {
+					continue
+				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
+		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
@@ -300,6 +311,17 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
+		writeUpstreamStatusError(w, lastUpErr)
+		return
+	}
+
 	errMsg := "语音转写上游全部候选节点不可用"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -309,6 +331,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
+	setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 

@@ -27,6 +27,25 @@ type circuitState struct {
 	probeEpoch    uint64
 }
 
+// depCircuitState 维护单个模型部署维度（deployment_id 或 node_id+端口）的独立熔断状态，避免一错连坐同卡其他健康模型。
+type depCircuitState struct {
+	nodeID string
+	circuitState
+}
+
+// depSoftPenaltyEntry 记录部署发生近期 500/解析错误后的短期软降权退避窗口，避免 cache_aware 同题重试锁死在故障部署。
+type depSoftPenaltyEntry struct {
+	nodeID string
+	until  time.Time
+}
+
+// dep500Streak 记录多候选场景下同一部署连续触发通用未知 HTTP 500 的次数。
+type dep500Streak struct {
+	nodeID string
+	count  int
+	lastAt time.Time
+}
+
 const rpmShardCount = 32
 
 // rpmRingBuffer 为单把密钥维护 O(1) 零分配的 1 分钟滑动窗口环形缓冲区（存 UnixNano）。
@@ -48,12 +67,13 @@ type nodeLatencyCacheEntry struct {
 }
 
 const (
-	defaultLastUsedWriteInterval        = 60 * time.Second
-	defaultConfigCacheTTL               = 15 * time.Second
-	defaultLatencyCacheTTL              = 20 * time.Second
-	rpmWindowSweepInterval              = 60 * time.Second
-	rpmWindowHighWatermarkSweepInterval = 5 * time.Second
-	rpmWindowHighWatermark              = 128
+	defaultLastUsedWriteInterval         = 60 * time.Second
+	defaultConfigCacheTTL                = 15 * time.Second
+	defaultLatencyCacheTTL               = 20 * time.Second
+	defaultDeploymentSoftPenaltyDuration = 30 * time.Second
+	rpmWindowSweepInterval               = 60 * time.Second
+	rpmWindowHighWatermarkSweepInterval  = 5 * time.Second
+	rpmWindowHighWatermark               = 128
 
 	// 大媒体响应并发与预占字节背压默认护栏（防止多路 64~128 MiB 图像/视频/音频响应叠加引发 OOM）。
 	defaultMediaMaxInFlightBytes int64 = 384 << 20
@@ -189,6 +209,9 @@ type Service struct {
 
 	circuitMu             sync.RWMutex
 	circuits              map[string]*circuitState
+	depCircuits           map[string]*depCircuitState
+	depSoftPenalty        map[string]depSoftPenaltyEntry
+	dep500Streaks         map[string]*dep500Streak
 	circuitGlobalEpoch    uint64
 	circuitNodeResetEpoch map[string]uint64
 	circuitOpenEpoch      map[string]uint64
@@ -227,6 +250,11 @@ type Service struct {
 	latencyCache   map[string]nodeLatencyCacheEntry
 	latencyVersion uint64
 	latencyFlights singleflight.Group
+
+	speedMu      sync.RWMutex
+	speedCache   map[string]nodeLatencyCacheEntry
+	speedVersion uint64
+	speedFlights singleflight.Group
 
 	callbackMu      sync.RWMutex
 	onConfigUpdated func()
@@ -270,6 +298,9 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		defaultMode:           core.ModeLive,
 		lastUsedInterval:      defaultLastUsedWriteInterval,
 		circuits:              make(map[string]*circuitState),
+		depCircuits:           make(map[string]*depCircuitState),
+		depSoftPenalty:        make(map[string]depSoftPenaltyEntry),
+		dep500Streaks:         make(map[string]*dep500Streak),
 		circuitNodeResetEpoch: make(map[string]uint64),
 		circuitOpenEpoch:      make(map[string]uint64),
 		circuitEpochUpdatedAt: make(map[string]time.Time),
@@ -277,6 +308,7 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		lastUsedAt:            make(map[string]time.Time),
 		lastUsedDirty:         make(map[string]string),
 		latencyCache:          make(map[string]nodeLatencyCacheEntry),
+		speedCache:            make(map[string]nodeLatencyCacheEntry),
 	}
 	for i := range s.rpmShards {
 		s.rpmShards[i].windows = make(map[string]*rpmRingBuffer)

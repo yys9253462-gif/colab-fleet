@@ -67,8 +67,8 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
         ('storage','存储','b@example.invalid','storage',10,'','')`)
 	exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,note)
         VALUES('batch','compute',20,20,'','2099-01-01T00:00:00Z','')`)
-	exec(`INSERT INTO pool_nodes(id,name,source_type,gpu_type,status,mode,cu_per_hour,last_heartbeat_at,created_at,updated_at)
-        VALUES('gpu','实机卡','colab','T4','orphan','live',2,'','','')`)
+	exec(`INSERT INTO pool_nodes(id,name,source_type,account_id,gpu_type,status,mode,cu_per_hour,last_heartbeat_at,created_at,updated_at)
+        VALUES('gpu','实机卡','colab','compute','T4','orphan','live',2,'','','')`)
 
 	settled := false
 	reader := sql.OpenDB(billingConnector{base: store.Reader().Driver(), path: store.DSN, settle: func() error {

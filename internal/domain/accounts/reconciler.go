@@ -457,6 +457,68 @@ func (s *Service) pendingUnlocatedWinnerAccounts(ctx context.Context, now time.T
 	return out, nil
 }
 
+// stoppedDelayBackoffStep 按节点已停机时长返回 72 小时延迟出账追踪队列的退避间隔。
+// 覆盖谷歌停机后 5 分钟～72 小时内的异步结算延迟，超过 72 小时自动退出。
+func stoppedDelayBackoffStep(age time.Duration) (time.Duration, bool) {
+	switch {
+	case age < 0 || age > stoppedNodeSettlementWindow:
+		return 0, false
+	case age < 15*time.Minute:
+		return 5 * time.Minute, true
+	case age < time.Hour:
+		return 12 * time.Minute, true
+	case age < 4*time.Hour:
+		return 30 * time.Minute, true
+	case age < 16*time.Hour:
+		return 90 * time.Minute, true
+	default:
+		return 4 * time.Hour, true
+	}
+}
+
+// pendingStoppedDelayedAccounts 收集 72 小时停机保护窗内仍需退避跟踪谷歌延迟出账的活跃计算/混合账号，
+// 返回各账号对应的最晚有效停机时刻。严格排除未填 stopped_at 或 cu_per_hour<=0 的静态记录及余额不可用账号。
+func (s *Service) pendingStoppedDelayedAccounts(ctx context.Context, now time.Time) (map[string]time.Time, error) {
+	cutoff := now.UTC().Add(-stoppedNodeSettlementWindow)
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT p.account_id, p.stopped_at
+		FROM pool_nodes p
+		INNER JOIN accounts a ON a.id = p.account_id
+		WHERE a.status = 'active'
+		  AND a.role IN ('compute', 'hybrid')
+		  AND COALESCE(a.sync_balance_unavailable, 0) = 0
+		  AND p.source_type = 'colab'
+		  AND p.mode = 'live'
+		  AND p.status = 'stopped'
+		  AND p.verified_stopped = 1
+		  AND p.cu_per_hour > 0
+		  AND COALESCE(p.stopped_at, '') <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	latestStop := make(map[string]time.Time)
+	for rows.Next() {
+		var accID, rawStoppedAt string
+		if scanErr := rows.Scan(&accID, &rawStoppedAt); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		stopAt, ok := parseISOUTC(rawStoppedAt)
+		if !ok || stopAt.After(now.UTC()) || stopAt.Before(cutoff) {
+			continue
+		}
+		if prev, exists := latestStop[accID]; !exists || stopAt.After(prev) {
+			latestStop[accID] = stopAt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	return latestStop, nil
+}
+
 // reconcileSchedule 只将到期的账号交给后台；返回距下一账号到期的时间。interval=0 列出所有符合条件的账号。
 func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration) ([]string, time.Duration, error) {
 	now := s.now()
@@ -464,8 +526,13 @@ func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration)
 	if err != nil {
 		return nil, interval, err
 	}
-	// 只需读取近期证据；额外保留一天兼容迁移记录的日期格式和时区。
-	since := now.Add(-interval - 24*time.Hour).UTC().Format("2006-01-02")
+	pendingStopped, err := s.pendingStoppedDelayedAccounts(ctx, now)
+	if err != nil {
+		return nil, interval, err
+	}
+	// 只需读取近期证据；额外保留一天兼容迁移记录的日期格式和时区，同时覆盖停机 4 小时最大退避周期。
+	lookback := max(interval, 4*time.Hour)
+	since := now.Add(-lookback - 24*time.Hour).UTC().Format("2006-01-02")
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT a.id, COALESCE(recent.last_checked, ''), COALESCE(a.inventory_observation,''),
 			a.last_cu_observed_rate, a.burn_rate_per_hour,
@@ -499,12 +566,24 @@ func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration)
 		observation := pool.ReadInventoryObservation(raw)
 		// 旧库可能只保存了余额快照中的官方燃速或清单不一致的失败原因。下一次有效观测覆盖旧证据。
 		legacy := observation.ObservedAt == "" && (priorRate > 0 || localRate > 0 || legacyMismatch)
-		if !active && !pendingWinners[id] && !legacy && observation.Count <= 0 && observation.Rate <= 0 {
+		primaryActive := active || pendingWinners[id] || legacy || observation.Count > 0 || observation.Rate > 0
+		stopAt, hasStoppedDelay := pendingStopped[id]
+		if !primaryActive && !hasStoppedDelay {
 			continue
 		}
-		if last, ok := parseISOUTC(lastChecked); ok && interval > 0 {
-			if remaining := last.Add(interval).Sub(now); remaining > 0 {
-				next = min(next, remaining)
+		effInterval := interval
+		if !primaryActive && hasStoppedDelay && interval > 0 {
+			if step, ok := stoppedDelayBackoffStep(now.UTC().Sub(stopAt)); ok {
+				effInterval = max(step, min(interval, step))
+			} else {
+				continue
+			}
+		}
+		if last, ok := parseISOUTC(lastChecked); ok && effInterval > 0 {
+			if remaining := last.Add(effInterval).Sub(now); remaining > 0 {
+				if next <= 0 || remaining < next {
+					next = remaining
+				}
 				continue
 			}
 		}

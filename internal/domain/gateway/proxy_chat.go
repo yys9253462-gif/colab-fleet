@@ -206,6 +206,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 	var lastErr error
 	var lastNodeID string
+	var lastUpErr *UpstreamStatusError
 	attempted := 0
 	skippedByCircuit := 0
 	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
@@ -213,6 +214,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			break
 		}
 		target := targets[i]
+		depKey := deploymentCircuitKey(target)
 		attemptTimeout := timeout
 		attemptHeaderTimeout := streamHeaderTimeout
 		if maxAttempts > 1 {
@@ -246,14 +248,26 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}()
 			if sErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
+				s.recordDeploymentSuccess(depKey)
 				return
 			}
 			lastErr = sErr
 			if sentHeader {
-				// 响应头已发往客户端，绝不重发响应；但上游流中 502 断流/坏帧或 504 空闲超时需计入熔断计数，防坏节点成为流式黑洞。
+				// 响应头已发往客户端，绝不重发响应；按状态分级仅对 502/504 计入节点熔断、对引擎致命 500 仅计入部署级隔离，422/499 绝不熔断。
 				var upErr *UpstreamStatusError
-				if errors.As(sErr, &upErr) && upErr.ShouldTripCircuit {
-					s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+				if errors.As(sErr, &upErr) {
+					switch {
+					case upErr.ShouldTripCircuit:
+						s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+					case upErr.ShouldTripDeployment:
+						s.releaseCircuitProbe(cbTok)
+						s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
+					case upErr.StatusCode == http.StatusInternalServerError:
+						s.releaseCircuitProbe(cbTok)
+						_ = s.recordDeploymentGeneric500(r.Context(), depKey, target.NodeID, upErr.Message, len(targets) > 1)
+					default:
+						s.releaseCircuitProbe(cbTok)
+					}
 				} else {
 					s.releaseCircuitProbe(cbTok)
 				}
@@ -269,6 +283,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}()
 			if sErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
+				s.recordDeploymentSuccess(depKey)
 				return
 			}
 			lastErr = sErr
@@ -280,18 +295,35 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			s.releaseCircuitProbe(cbTok)
 			return
 		}
-		// BUG-87 核心铁律：单模型 HTTP 4xx/500 直接透传原状态码与可读中文提示，严禁包装为 502 或熔断整张显卡节点。
+		hasMoreTargets := i+1 < len(targets) && attempted < maxAttempts
+		// BUG-87 核心铁律 + S68 部署级分级容错：
+		// 1）4xx（含 422 tool_arguments_too_large）直接透传且绝不触发任何熔断；
+		// 2）明确的引擎格式/运行时崩溃 500 仅触发部署级隔离与故障转移，绝不连坐整张显卡节点；
+		// 3）通用未知 500 单节点原样透传不熔断，多节点池连续达阈值时触发部署级熔断并切往健康备节点。
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
+			lastUpErr = upErr
+			if upErr.ShouldTripDeployment {
+				s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
+				if upErr.ShouldFailover && hasMoreTargets {
+					continue
+				}
+			} else if upErr.StatusCode == http.StatusInternalServerError {
+				if s.recordDeploymentGeneric500(r.Context(), depKey, target.NodeID, upErr.Message, len(targets) > 1) && hasMoreTargets {
+					continue
+				}
+			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: mode,
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, mode)
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
+		lastUpErr = nil
 		// 仅断连/超时/502/503/504 网关级故障计入节点熔断，并尝试切换下一健康候选节点。
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
@@ -306,6 +338,17 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-chat", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: mode,
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, mode)
+		writeUpstreamStatusError(w, lastUpErr)
+		return
+	}
+
 	errMsg := "全部候选节点上游调用失败"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -315,6 +358,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
+	setGatewayAttemptHeaders(w, lastNodeID, mode)
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 
@@ -327,12 +371,12 @@ func (s *Service) buildChatUpstreamRequest(
 	if err != nil {
 		return nil, err
 	}
-	// 全参数浅克隆透传：绝不擅自强塞 max_tokens 或 temperature；统一覆写 model 为已部署全名防短名 404，仅在非中性热调时注入。
+	// 全参数浅克隆透传：绝不擅自强塞 max_tokens 或 temperature；统一覆写 model 为已部署全名防短名 404，并结合引擎执行热调与思考参数归一化。
 	forward := cloneShallowMap(origPayload)
 	if strings.TrimSpace(target.ModelName) != "" {
 		forward["model"] = target.ModelName
 	}
-	ApplyTuningToChatPayload(forward, target.Tuning)
+	ApplyTuningToChatPayloadWithEngine(forward, target.Tuning, target.EngineType)
 	bodyBytes, err := json.Marshal(forward)
 	if err != nil {
 		return nil, err
@@ -467,6 +511,47 @@ func (s *Service) forwardChatStreamWithPolicy(
 	return s.forwardChatStreamWithHooks(w, r, key, target, strategy, origPayload, policy, headerTimeout, idleTimeout, started, nil)
 }
 
+// isSubstantiveChatStreamChunk 判断当前 OpenAI SSE 数据帧是否承载首个有效词元/工具/结束语义，
+// 仅有 role:"assistant" 空内容的前导帧不视为有效首帧，从而允许在首有效帧前遇 500 错帧或断流时无缝故障转移。
+func isSubstantiveChatStreamChunk(chunk map[string]any) bool {
+	if chunk == nil {
+		return false
+	}
+	choices, _ := chunk["choices"].([]any)
+	for _, item := range choices {
+		ch, _ := item.(map[string]any)
+		if ch == nil {
+			continue
+		}
+		if fr, _ := ch["finish_reason"].(string); strings.TrimSpace(fr) != "" {
+			return true
+		}
+		delta, _ := ch["delta"].(map[string]any)
+		if delta == nil {
+			continue
+		}
+		if c, _ := delta["content"].(string); c != "" {
+			return true
+		}
+		if r, _ := delta["reasoning"].(string); r != "" {
+			return true
+		}
+		if rc, _ := delta["reasoning_content"].(string); rc != "" {
+			return true
+		}
+		if ref, _ := delta["refusal"].(string); ref != "" {
+			return true
+		}
+		if tcs, _ := delta["tool_calls"].([]any); len(tcs) > 0 {
+			return true
+		}
+		if fc, _ := delta["function_call"].(map[string]any); len(fc) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) forwardChatStreamWithHooks(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -498,17 +583,12 @@ func (s *Service) forwardChatStreamWithHooks(
 	}
 
 	mode := string(s.RuntimeMode(r.Context()))
-	setSSEHeaders(w)
-	refreshStreamDeadline(w)
 	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-	w.Header().Set("X-Nexus-Mode", mode)
-	w.WriteHeader(http.StatusOK)
-	flushErr := flushStream(w)
 
 	// 进入逐帧空闲超时保护与 B05-F-07 僵尸流双防线：
 	// 1. 仅收到非空有效 data: 帧才重置空闲看门狗，纯空行与 : keepalive 注释行绝不续命；
-	// 2. 叠加单流总时长绝对硬顶（默认 >= 2h），避免慢速恶意上游无限挂住协程与节点在途槽位。
+	// 2. 叠加单流总时长绝对硬顶（默认 >= 2h），避免慢速恶意上游无限挂住协程与节点在途槽位；
+	// 3. 在读到首个有效数据帧/词元之前延迟提交 HTTP 200 响应头，打通首帧前 500 错帧与断流的无缝故障转移。
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
 	defer watchdog.Stop()
 	noDataLimit := s.effectiveStreamNoDataTimeout(idleTimeout)
@@ -529,6 +609,32 @@ func (s *Service) forwardChatStreamWithHooks(
 		}
 	}
 
+	const (
+		maxPreHeaderSSELines = 32
+		maxPreHeaderSSEBytes = 64 * 1024
+	)
+	headerSent := false
+	var preHeaderLines []string
+	preHeaderBytes := 0
+	commitHeaders := func() error {
+		if headerSent {
+			return nil
+		}
+		setSSEHeaders(w)
+		setGatewayAttemptHeaders(w, target.NodeID, mode)
+		refreshStreamDeadline(w)
+		w.WriteHeader(http.StatusOK)
+		headerSent = true
+		for _, pending := range preHeaderLines {
+			if _, wErr := io.WriteString(w, pending); wErr != nil {
+				return wErr
+			}
+		}
+		preHeaderLines = nil
+		preHeaderBytes = 0
+		return flushStream(w)
+	}
+
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	accRunes := 0
 	frameSeq := 0
@@ -537,12 +643,18 @@ func (s *Service) forwardChatStreamWithHooks(
 	streamErrMsg := ""
 	streamErrType := ""
 	streamErrCode := ""
+	var streamUpErr *UpstreamStatusError
 	sawChoices, sawDone := false, false
 	skipNextBlank := false
 	toolNorm := newOpenAIStreamToolNormalizer(policy)
 	var timings nativeTimings
 
 	writeExtraChunk := func(extra map[string]any) error {
+		if !headerSent {
+			if cErr := commitHeaders(); cErr != nil {
+				return cErr
+			}
+		}
 		_, chunkTxt := mirrorChatChunk(extra)
 		if nRunes := utf8.RuneCountInString(chunkTxt); nRunes > 0 {
 			accRunes += nRunes
@@ -559,10 +671,6 @@ func (s *Service) forwardChatStreamWithHooks(
 		return flushStream(w)
 	}
 
-	if flushErr != nil {
-		streamStatus, streamErrMsg = 499, "无法向客户端发送响应头"
-		cancelStream()
-	}
 	for streamStatus == http.StatusOK {
 		line, readErr := readStreamLineWithProgress(reader, onLineProgress)
 		if errors.Is(readErr, errStreamLineTooLong) {
@@ -584,7 +692,6 @@ func (s *Service) forwardChatStreamWithHooks(
 				continue
 			}
 			skipNextBlank = false
-			refreshStreamDeadline(w)
 			var writeErr error
 			var suppressCurrent bool
 			if strings.HasPrefix(trimmed, "data:") {
@@ -606,6 +713,12 @@ func (s *Service) forwardChatStreamWithHooks(
 					if normErr := toolNorm.streamError(); normErr != nil {
 						streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
 						streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
+						streamUpErr = &UpstreamStatusError{
+							StatusCode: http.StatusUnprocessableEntity,
+							Message:    normErr.Error(),
+							ErrorType:  "invalid_request_error",
+							ErrorCode:  "tool_arguments_too_large",
+						}
 						cancelStream()
 						break
 					}
@@ -614,6 +727,14 @@ func (s *Service) forwardChatStreamWithHooks(
 						streamErrMsg = "客户端在流式输出途中断开连接"
 						cancelStream()
 						break
+					}
+					if !headerSent {
+						if cErr := commitHeaders(); cErr != nil {
+							streamStatus = 499
+							streamErrMsg = "无法向客户端发送响应头"
+							cancelStream()
+							break
+						}
 					}
 					sawDone = true
 					trimmed += "\n"
@@ -628,6 +749,7 @@ func (s *Service) forwardChatStreamWithHooks(
 							streamErrMsg = upErr.Message
 							streamErrType = upErr.ErrorType
 							streamErrCode = upErr.ErrorCode
+							streamUpErr = upErr
 						} else {
 							streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
 						}
@@ -646,6 +768,12 @@ func (s *Service) forwardChatStreamWithHooks(
 						// 这是模型输出过长，不是节点故障，用 422 避免计入节点熔断。
 						streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
 						streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
+						streamUpErr = &UpstreamStatusError{
+							StatusCode: http.StatusUnprocessableEntity,
+							Message:    normErr.Error(),
+							ErrorType:  "invalid_request_error",
+							ErrorCode:  "tool_arguments_too_large",
+						}
 						cancelStream()
 						break
 					}
@@ -679,12 +807,36 @@ func (s *Service) forwardChatStreamWithHooks(
 							}
 						}
 					}
-					_, writeErr = io.WriteString(w, mirrored+"\n")
+					lineOut := mirrored + "\n"
+					shouldCommit := headerSent || sawDone || isSubstantiveChatStreamChunk(chunkObj) ||
+						len(preHeaderLines) >= maxPreHeaderSSELines || preHeaderBytes+len(lineOut) > maxPreHeaderSSEBytes
+					if shouldCommit {
+						if !headerSent {
+							if cErr := commitHeaders(); cErr != nil {
+								streamStatus = 499
+								streamErrMsg = "无法向客户端发送响应头"
+								cancelStream()
+								break
+							}
+						}
+						refreshStreamDeadline(w)
+						_, writeErr = io.WriteString(w, lineOut)
+					} else {
+						preHeaderLines = append(preHeaderLines, lineOut)
+						preHeaderBytes += len(lineOut)
+					}
 				}
 			} else {
-				_, writeErr = io.WriteString(w, trimmed+"\n")
+				lineOut := trimmed + "\n"
+				if headerSent {
+					refreshStreamDeadline(w)
+					_, writeErr = io.WriteString(w, lineOut)
+				} else if len(preHeaderLines) > 0 && len(preHeaderLines) < maxPreHeaderSSELines && preHeaderBytes+len(lineOut) <= maxPreHeaderSSEBytes {
+					preHeaderLines = append(preHeaderLines, lineOut)
+					preHeaderBytes += len(lineOut)
+				}
 			}
-			if !suppressCurrent && (writeErr != nil || flushStream(w) != nil) {
+			if headerSent && !suppressCurrent && (writeErr != nil || flushStream(w) != nil) {
 				streamStatus = 499
 				streamErrMsg = "客户端在流式输出途中断开连接"
 				cancelStream()
@@ -705,8 +857,43 @@ func (s *Service) forwardChatStreamWithHooks(
 			break
 		}
 	}
+
+	// 尚未向客户端写出 HTTP 200 头（首有效帧前报错/断流/取消）：绝不写假 200，立即释放连接交由外层无缝故障转移或输出真实错误状态码。
+	if !headerSent {
+		if onBeforeLog != nil {
+			onBeforeLog()
+		}
+		if r.Context().Err() != nil {
+			return false, r.Context().Err()
+		}
+		if streamUpErr != nil {
+			return false, streamUpErr
+		}
+		if streamStatus == http.StatusOK {
+			streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回有效内容前结束了推理流"
+		}
+		shouldTrip := streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout
+		errCode := strings.TrimSpace(streamErrCode)
+		if errCode == "" {
+			if streamStatus == http.StatusGatewayTimeout {
+				errCode = "stream_idle_timeout"
+			} else {
+				errCode = "stream_interrupted"
+			}
+		}
+		return false, &UpstreamStatusError{
+			StatusCode:        streamStatus,
+			Message:           redactSecretTextWithLimit(streamErrMsg, 600),
+			ErrorType:         strings.TrimSpace(streamErrType),
+			ErrorCode:         errCode,
+			ShouldTripCircuit: shouldTrip,
+			ShouldFailover:    shouldTrip,
+		}
+	}
+
 	if !(sawDone && streamStatus == http.StatusOK) && r.Context().Err() != nil {
 		streamStatus, streamErrMsg = 499, "客户端在流式输出途中断开连接"
+		streamUpErr = nil
 	} else if streamStatus >= 400 && streamStatus != 499 {
 		errType := strings.TrimSpace(streamErrType)
 		errCode := strings.TrimSpace(streamErrCode)
@@ -738,6 +925,7 @@ func (s *Service) forwardChatStreamWithHooks(
 		refreshStreamDeadline(w)
 		if _, err := fmt.Fprintf(w, "\ndata: %s\n\n", b); err != nil || flushStream(w) != nil {
 			streamStatus, streamErrMsg = 499, "客户端在流式输出途中断开连接"
+			streamUpErr = nil
 			cancelStream()
 		}
 	}
@@ -755,9 +943,14 @@ func (s *Service) forwardChatStreamWithHooks(
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
 	})
 	if streamStatus != http.StatusOK {
+		if streamUpErr != nil && streamStatus == streamUpErr.StatusCode {
+			return true, streamUpErr
+		}
 		return true, &UpstreamStatusError{
 			StatusCode:        streamStatus,
 			Message:           redactSecretTextWithLimit(streamErrMsg, 600),
+			ErrorType:         strings.TrimSpace(streamErrType),
+			ErrorCode:         strings.TrimSpace(streamErrCode),
 			ShouldTripCircuit: streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout,
 		}
 	}

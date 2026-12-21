@@ -87,7 +87,7 @@ func TestPreflightCooldownExpiryAndProxyPort(t *testing.T) {
 	if _, err := e.store.SQL.Exec("INSERT INTO accounts(id,alias,email,status,created_at,updated_at) VALUES('a','a','a@example.invalid','cooldown','2025','2025')"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.store.SQL.Exec("INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES('b','a',25,25,'2025',?)", now.Add(time.Hour).Format(time.RFC3339)); err != nil {
+	if _, err := e.store.SQL.Exec("INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES('b','a',25,25,'2025',?,1)", now.Add(time.Hour).Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
 	if a, n, err := e.svc.preflightExpiry(t.Context(), now); err != nil || a != 25 || n != 1 {

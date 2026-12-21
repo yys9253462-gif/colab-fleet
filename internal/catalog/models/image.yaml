@@ -6,7 +6,7 @@ models:
     description: "MiniMax 93.5 万下载完全免门禁超大型图像旗舰（33.1B DiT + 32B Qwen3-VL，平台单图输出范围 512×512～2048×2048），已跳过 63.9 GB 原版冗余目录仅拉取 126.1 GB，6 步原生高质量出图，适配 G4 Blackwell 96GB。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 74
-    estimated_disk_gb: 132
+    estimated_disk_gb: 138
     model_repo: "MiniMaxAI/MiniMax-H3-Image"
     license_name: "MiniMax-H3-Community"
     params_b: 33.1
@@ -64,10 +64,10 @@ models:
   - id: "model-flux2-dev"
     name: "FLUX.2 [dev] 32B（黑森林原版写实光影天花板）"
     category: "image"
-    description: "黑森林 31.1 万下载 32B 扩散主干 + 24B Mistral-3 完整旗舰，写实人像、皮肤纹理与自然光影天花板，已跳过 60.4 GB 重复根文件仅拉取 105.1 GB，G4 96GB 单卡无损直跑，需 HF 门禁令牌。"
-    default_gpu: "G4-Blackwell-96GB"
-    estimated_vram_gb: 64
-    estimated_disk_gb: 112
+    description: "黑森林 31.1 万下载 32B 扩散主干 + 24B Mistral-3 完整旗舰，写实人像、皮肤纹理与自然光影天花板，已跳过 60.4 GB 重复根文件仅拉取 105.1 GB，A100 80GB / G4 96GB 单卡直跑（2048 超清推荐 G4 96GB），需 HF 门禁令牌。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 68
+    estimated_disk_gb: 116
     model_repo: "black-forest-labs/FLUX.2-dev"
     license_name: "FLUX-Non-Commercial"
     params_b: 32
@@ -94,9 +94,9 @@ models:
   - id: "model-flux2-dev-4bit"
     name: "FLUX.2 [dev] 32B NF4（免门禁 4-bit 轻量旗舰）"
     category: "image"
-    description: "HuggingFace 官方量化免门禁 32B FLUX.2-dev NF4 4-bit 旗舰（实测仅 31.6 GB，无需 HF 令牌），A100 40GB / G4 96GB / L4 24GB 均可开箱体验 32B 写实质感。"
+    description: "HuggingFace 官方量化免门禁 32B FLUX.2-dev NF4 4-bit 旗舰（实测仅 31.6 GB，无需 HF 令牌），A100 40GB / A100 80GB / G4 96GB 均可开箱体验 32B 写实质感。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 22
+    estimated_vram_gb: 34
     estimated_disk_gb: 36
     model_repo: "diffusers/FLUX.2-dev-bnb-4bit"
     license_name: "FLUX-Non-Commercial"
@@ -124,7 +124,7 @@ models:
     category: "image"
     description: "Krea 9.6 万下载 2026 高热度原片摄影写实旗舰，皮肤肌理与自然景深极具真实相机感，已跳过 24.5 GB 重复单文件仅拉取 33.2 GB，28 步高精直出，需 HF 门禁令牌。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 24
+    estimated_vram_gb: 26
     estimated_disk_gb: 38
     model_repo: "krea/Krea-2-Raw"
     license_name: "Krea-Non-Commercial"
@@ -154,7 +154,7 @@ models:
     category: "image"
     description: "Ideogram 开源 4.6 商业平面设计、标识字效与海报排版标杆（实测 35.4 GB），12 步极速出图且支持反向提示词与高清高美感构图，需 HF 门禁令牌。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 24
+    estimated_vram_gb: 26
     estimated_disk_gb: 40
     model_repo: "ideogram-ai/Ideogram-4.6-dev"
     license_name: "Ideogram-Non-Commercial"
@@ -212,8 +212,8 @@ models:
     category: "image"
     description: "通义 Apache-2.0 免门禁 20B 重型文生图旗舰（实测 53.7 GB，参数量接近 2.1 三倍），50 步原版搭配真实 CFG=4.0 与反向提示词呈现细腻中文海报与高精场景，适配 A100 80GB / G4 96GB。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 42
-    estimated_disk_gb: 58
+    estimated_vram_gb: 43
+    estimated_disk_gb: 60
     model_repo: "Qwen/Qwen-Image-2512"
     license_name: "Apache-2.0"
     params_b: 20
@@ -238,9 +238,9 @@ models:
   - id: "model-qwen-image-21-turbo"
     name: "Qwen-Image 2.1 Turbo（中文排版极速出图）"
     category: "image"
-    description: "通义极速文生图模型（7.1B，实测权重 30.2 GB），汉字海报与复杂构图渲染精度出众，自动启用 CPU 卸载与标准 OpenAI 生图 HTTP 服务（A100 40GB 推荐）。"
-    default_gpu: "A100-40GB"
-    estimated_vram_gb: 22
+    description: "通义极速文生图模型（7.1B，实测权重 30.2 GB），汉字海报与复杂构图渲染精度出众，自动启用 CPU 卸载与标准 OpenAI 生图 HTTP 服务（L4 24GB 推荐）。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.5
     estimated_disk_gb: 35
     model_repo: "Qwen/Qwen-Image-2.1-Turbo"
     license_name: "Qwen-Research"
@@ -268,7 +268,7 @@ models:
     category: "image"
     description: "通义 30.4 万下载完整非蒸馏文生图旗舰（7.1B，实测 30.86 GB），支持 40 步高精中文海报排版与至多 2048×2048 超清画质，A100 40GB 稳跑标准生图接口。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 22
+    estimated_vram_gb: 23.5
     estimated_disk_gb: 36
     model_repo: "Qwen/Qwen-Image-2.1"
     license_name: "Qwen-Research"
@@ -325,7 +325,7 @@ models:
     category: "image"
     description: "通义 MAI 实验室高星标极速蒸馏文生图模型（6.2B，实测权重 30.6 GB，Apache-2.0），9 步（8 次前向）极速出图兼具逼真光影质感与双语文字能力，自动配置 CFG=0 与标准生图网关。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18
+    estimated_vram_gb: 17
     estimated_disk_gb: 34
     model_repo: "Tongyi-MAI/Z-Image-Turbo"
     license_name: "Apache-2.0"
@@ -353,8 +353,8 @@ models:
     category: "image"
     description: "通义 MAI 实验室非蒸馏原版写实文生图模型（6.2B，实测仅 19.14 GB，Apache-2.0），50 步精细采样与自动 CFG=4.0 呈现细腻写实光影质感，单张 L4 24GB 流畅出图。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 16.5
-    estimated_disk_gb: 24
+    estimated_vram_gb: 17.5
+    estimated_disk_gb: 23
     model_repo: "Tongyi-MAI/Z-Image"
     license_name: "Apache-2.0"
     params_b: 6.2
@@ -381,7 +381,7 @@ models:
     category: "image"
     description: "智谱 MIT 开源自回归+扩散混合生图模型（6.9B，实测 33.33 GB），擅长超长中文提示词理解、信息图与中文海报精细排版，自动对齐 32 倍数分辨率，A100 40GB 推荐。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 24
+    estimated_vram_gb: 25
     estimated_disk_gb: 38
     model_repo: "zai-org/GLM-Image"
     license_name: "MIT"
@@ -437,7 +437,7 @@ models:
     category: "image"
     description: "社区 11.5 万下载 Apache-2.0 高美学写实与创意艺术生图模型（8.9B），已跳过 16.6 GB 冗余单文件仅拉取 25.61 GB，单卡 L4 24GB 即可免门控高质出图。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 19
+    estimated_vram_gb: 20
     estimated_disk_gb: 30
     model_repo: "lodestones/Chroma1-HD"
     license_name: "Apache-2.0"
@@ -467,7 +467,7 @@ models:
     description: "蒸馏文生图模型，默认使用 4 步生成 512×512 图像。下载时优先保留 FP16 组件权重，跳过同名全精度副本、根目录整模型文件及 ONNX 文件。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 9.5
-    estimated_disk_gb: 16
+    estimated_disk_gb: 9.5
     model_repo: "stabilityai/sdxl-turbo"
     license_name: "Stability-Non-Commercial"
     params_b: 2.6

@@ -67,6 +67,16 @@ def _collect_empty_optional_component_overrides(
     return overrides
 
 
+def _apply_diffusers_cpu_offload(pipe: Any, load_opts: Dict[str, Any]) -> None:
+    sys_ram = float(load_opts.get("sys_ram_gb") or 0.0)
+    if 0.0 < sys_ram <= 20.0 and not load_opts.get("is_sdxl") and hasattr(pipe, "enable_sequential_cpu_offload"):
+        print(f"[星穹多模态] 低系统内存（{sys_ram:.1f} GB <= 20 GB），切换逐层顺序卸载防 OOM-Killer 强杀", flush=True)
+        pipe.enable_sequential_cpu_offload()
+    elif hasattr(pipe, "enable_model_cpu_offload"):
+        pipe.enable_model_cpu_offload()
+    else:
+        pipe.to("cuda")
+
 def _load_pipeline_locked():
     global _PIPELINE, _PIPELINE_KIND, _PIPELINE_CLS_NAME, _MODEL_INDEX_META, _LOAD_ERROR, _FALLBACK_NOTE, _VOXCPM_LORA_READY, _BUILTIN_PE_ENABLED
     if _PIPELINE is not None:
@@ -114,8 +124,7 @@ def _load_pipeline_locked():
                 if torch.cuda.is_available():
                     free_gb = 0.0
                     try:
-                        free_b, _tot_b = torch.cuda.mem_get_info(0)
-                        free_gb = free_b / (1024 ** 3)
+                        free_gb = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
                     except Exception:
                         free_gb = 0.0
                     vae = getattr(pipe, "vae", None)
@@ -147,14 +156,15 @@ def _load_pipeline_locked():
                 empty_opt_kw = _collect_empty_optional_component_overrides(MODEL_DIR, _diffusers_mod, extra_load_kw)
                 extra_load_kw.update(empty_opt_kw)
                 load_opts = _resolve_diffusers_load_options(MODEL_ID, idx_cls, dtype, torch, MODEL_DIR)
+                if 0.0 < float(load_opts.get("sys_ram_gb") or 0.0) <= 20.0:
+                    load_opts["low_cpu_mem_usage"] = True
                 loader_cls = _resolve_diffusers_loader_cls(_diffusers_mod, DiffusionPipeline, idx_cls)
                 with _sanitized_model_dir_for_null_components(MODEL_DIR, list(empty_opt_kw.keys())) as eff_model_dir:
                     pipe = _load_diffusers_with_spiece_recovery(loader_cls, eff_model_dir, load_opts, extra_load_kw)
                 if torch.cuda.is_available():
                     free_gb = 0.0
                     try:
-                        free_b, _tot_b = torch.cuda.mem_get_info(0)
-                        free_gb = free_b / (1024 ** 3)
+                        free_gb = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
                     except Exception:
                         free_gb = 0.0
                     disk_gb = _effective_weight_size_gb(MODEL_DIR, prefer_fp16=bool(load_opts["prefer_fp16_variant"])) if os.path.isdir(MODEL_DIR) else 0.0
@@ -170,19 +180,14 @@ def _load_pipeline_locked():
                         try:
                             pipe.to("cuda")
                         except RuntimeError as gpu_exc:
-                            if "out of memory" in str(gpu_exc).lower() and hasattr(pipe, "enable_model_cpu_offload"):
-                                print(f"[星穹多模态] GPU 直接驻留遇显存吃紧，自动回退模型 CPU 卸载：{gpu_exc}", flush=True)
-                                try:
-                                    torch.cuda.empty_cache()
-                                except Exception:
-                                    pass
-                                pipe.enable_model_cpu_offload()
+                            if "out of memory" in str(gpu_exc).lower() and (hasattr(pipe, "enable_sequential_cpu_offload") or hasattr(pipe, "enable_model_cpu_offload")):
+                                print(f"[星穹多模态] GPU 直接驻留遇显存吃紧，自动回退 CPU 卸载：{gpu_exc}", flush=True)
+                                _release_gpu_memory()
+                                _apply_diffusers_cpu_offload(pipe, load_opts)
                             else:
                                 raise
-                    elif hasattr(pipe, "enable_model_cpu_offload"):
-                        pipe.enable_model_cpu_offload()
                     else:
-                        pipe.to("cuda")
+                        _apply_diffusers_cpu_offload(pipe, load_opts)
                     if load_opts["is_sdxl"] or free_gb < 24.0 or (0.0 < load_opts["sys_ram_gb"] <= 20.0):
                         if hasattr(pipe, "enable_attention_slicing"):
                             pipe.enable_attention_slicing()
@@ -194,10 +199,7 @@ def _load_pipeline_locked():
                         if hasattr(vae, "enable_tiling"):
                             vae.enable_tiling()
                     gc.collect()
-                    try:
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                    _release_gpu_memory()
                 _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
                 if idx_cls == "ErnieImagePipeline" or "ernie-image" in MODEL_ID.lower():
                     _BUILTIN_PE_ENABLED = True
@@ -231,8 +233,7 @@ def _load_pipeline_locked():
                 if torch.cuda.is_available():
                     free_gb = 0.0
                     try:
-                        free_b, _tot_b = torch.cuda.mem_get_info(0)
-                        free_gb = free_b / (1024 ** 3)
+                        free_gb = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
                     except Exception:
                         free_gb = 0.0
                     # MiniMax-Music3 全量显存约 23 GB：显存充裕（>= 38 GB 如 96GB/80GB 旗舰卡）直接整卡驻留提速防超时，否则自动 CPU 卸载

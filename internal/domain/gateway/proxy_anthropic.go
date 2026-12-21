@@ -143,6 +143,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	var lastErr error
 	var lastNodeID string
+	var lastUpErr *UpstreamStatusError
 	attempted := 0
 	skippedByCircuit := 0
 	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
@@ -150,6 +151,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			break
 		}
 		target := targets[i]
+		depKey := deploymentCircuitKey(target)
 		attemptTimeout := timeout
 		attemptHeaderTimeout := streamHeaderTimeout
 		if maxAttempts > 1 {
@@ -192,14 +194,26 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			}()
 			if sErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
+				s.recordDeploymentSuccess(depKey)
 				return
 			}
 			lastErr = sErr
 			if sentHeader {
-				// 响应头已发出，绝不重发响应；但上游流中 502 断流/坏帧或 504 空闲超时需计入熔断计数，防坏节点成为流式黑洞。
+				// 响应头已发出，绝不重发响应；按状态分级仅对 502/504 计入节点熔断、对引擎致命 500 仅计入部署级隔离，422/499 绝不熔断。
 				var upErr *UpstreamStatusError
-				if errors.As(sErr, &upErr) && upErr.ShouldTripCircuit {
-					s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+				if errors.As(sErr, &upErr) {
+					switch {
+					case upErr.ShouldTripCircuit:
+						s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+					case upErr.ShouldTripDeployment:
+						s.releaseCircuitProbe(cbTok)
+						s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
+					case upErr.StatusCode == http.StatusInternalServerError:
+						s.releaseCircuitProbe(cbTok)
+						_ = s.recordDeploymentGeneric500(r.Context(), depKey, target.NodeID, upErr.Message, len(targets) > 1)
+					default:
+						s.releaseCircuitProbe(cbTok)
+					}
 				} else {
 					s.releaseCircuitProbe(cbTok)
 				}
@@ -226,6 +240,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			}()
 			if callErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
+				s.recordDeploymentSuccess(depKey)
 				thinking, text, toolUses, stopReason := extractOpenAIAssistantPartsWithMeta(oaiResp, activeMeta)
 				pTok, cTok := unaryChatUsage(activePayload, oaiResp)
 				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
@@ -240,17 +255,31 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			s.releaseCircuitProbe(cbTok)
 			return
 		}
+		hasMoreTargets := i+1 < len(targets) && attempted < maxAttempts
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
+			lastUpErr = upErr
+			if upErr.ShouldTripDeployment {
+				s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
+				if upErr.ShouldFailover && hasMoreTargets {
+					continue
+				}
+			} else if upErr.StatusCode == http.StatusInternalServerError {
+				if s.recordDeploymentGeneric500(r.Context(), depKey, target.NodeID, upErr.Message, len(targets) > 1) && hasMoreTargets {
+					continue
+				}
+			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: mode,
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
+			setGatewayAttemptHeaders(w, target.NodeID, mode)
 			writeAnthropicErrorWithCode(w, upErr.StatusCode, upErr.Message, upErr.ErrorCode)
 			return
 		}
+		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
@@ -265,6 +294,17 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "anthropic", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: mode,
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, mode)
+		writeAnthropicErrorWithCode(w, lastUpErr.StatusCode, lastUpErr.Message, lastUpErr.ErrorCode)
+		return
+	}
+
 	errMsg := "Anthropic 转译上游全部候选节点不可用"
 	if lastErr != nil {
 		errMsg = lastErr.Error()
@@ -274,6 +314,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
+	setGatewayAttemptHeaders(w, lastNodeID, mode)
 	writeAnthropicErrorWithCode(w, http.StatusBadGateway, errMsg, "upstream_unavailable")
 }
 
@@ -464,7 +505,8 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 		res.disableParallel = true
 	}
 
-	// 解析克劳德顶层 thinking 思考开关并映射为 chat_template_kwargs，兼容热调 OverrideClient 优先级与强制工具调用防冲突。
+	// 解析克劳德顶层 thinking 思考开关与预算并映射为 chat_template_kwargs 及 reasoning_budget / reasoning_budget_tokens，
+	// 兼容热调 OverrideClient 优先级与强制工具调用防冲突。
 	if rawThinking, ok := in["thinking"].(map[string]any); ok && rawThinking != nil {
 		thinkingType := strings.ToLower(strings.TrimSpace(anthropicStringField(rawThinking, "type")))
 		switch thinkingType {
@@ -485,6 +527,10 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 				ctk["enable_thinking"] = true
 				ctk["reasoning_effort"] = "high"
 				out["chat_template_kwargs"] = ctk
+				if budget, okB := parseOptionalInt(rawThinking["budget_tokens"]); okB && budget > 0 {
+					out["reasoning_budget"] = budget
+					out["reasoning_budget_tokens"] = budget
+				}
 			}
 		}
 	}

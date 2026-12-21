@@ -15,6 +15,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -88,11 +89,15 @@ func ComputeStopSettlement(
 		estimatedCU = RoundFloat(elapsedMin*cuPerHour/60, 4)
 	}
 	var alreadySynced float64
+	var lastChargeAt time.Time
 	for _, c := range charges {
 		if !adjustment.IsZero() && !c.At.After(adjustment) {
 			continue
 		}
 		alreadySynced += c.Amount * cuPerHour / (cuPerHour + c.OtherRates)
+		if c.At.After(lastChargeAt) {
+			lastChargeAt = c.At
+		}
 	}
 	alreadySynced = RoundFloat(alreadySynced, 4)
 
@@ -105,10 +110,34 @@ func ComputeStopSettlement(
 		}, nil
 	}
 
-	// 已有官方余额同步实扣：以全会话理论消耗扣除已同步部分，仅补记未同步尾差并用 2 小时封顶。
+	// 读取后台官方账单对账间隔（默认 900 秒）：若用户配置了高频轮询（<=300 秒）且最近 10 分钟内已有官方实扣，
+	// 则停机后留出 10 分钟静默等待官方 5 分钟计费步阶落账，不凭空白估。
+	reconcileSec := 900
+	var rawReconcile string
+	if err := tx.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'billing_reconcile_interval_seconds'`).Scan(&rawReconcile); err == nil {
+		var parsedSec int
+		if json.Unmarshal([]byte(rawReconcile), &parsedSec) == nil && parsedSec > 0 {
+			reconcileSec = parsedSec
+		}
+	}
+	if reconcileSec > 0 && reconcileSec <= 300 && !lastChargeAt.IsZero() && nowUTC.Sub(lastChargeAt) <= 10*time.Minute {
+		return SettlementPlan{
+			SettledCU:       0,
+			SettledMinutes:  0,
+			AlreadySyncedCU: alreadySynced,
+			DedupSkipped:    true,
+		}, nil
+	}
+
+	// 已有官方余额同步实扣：仅估算「上次官方扣费至今」窗口尾差，并与全会话未同步差额取小，
+	// 严禁按全生命周期墙钟倒扣导致豁免期被白估，同时解除旧 2 小时硬封顶避免长断网漏算。
 	rawTail := RoundFloat(math.Max(0.0, estimatedCU-alreadySynced), 4)
-	maxTail := RoundFloat(2.0*cuPerHour, 4)
-	tailCU := math.Min(rawTail, maxTail)
+	tailCU := rawTail
+	if !lastChargeAt.IsZero() {
+		windowMin := math.Min(4320.0, math.Max(0.0, nowUTC.Sub(lastChargeAt).Minutes()))
+		windowCap := RoundFloat((windowMin/60.0)*cuPerHour, 4)
+		tailCU = math.Min(rawTail, windowCap)
+	}
 
 	if tailCU <= LiveBalanceSyncLedgerMinDelta {
 		return SettlementPlan{
@@ -119,7 +148,7 @@ func ComputeStopSettlement(
 		}, nil
 	}
 
-	tailMinutes := RoundFloat(math.Min(120.0, math.Max(1.0, (tailCU/cuPerHour)*60.0)), 2)
+	tailMinutes := RoundFloat(math.Min(4320.0, math.Max(1.0, (tailCU/cuPerHour)*60.0)), 2)
 	return SettlementPlan{
 		SettledCU:       tailCU,
 		SettledMinutes:  tailMinutes,
@@ -196,8 +225,14 @@ func settleCloudNodeStopInTx(
 			}
 		}
 		if plan.SettledCU > 0 {
+			canonicalGPU := strings.TrimSpace(gpuType)
+			if spec, ok := colab.LookupGPUSpec(canonicalGPU); ok && spec.Label != "" {
+				canonicalGPU = spec.Label
+			} else if norm := colab.CanonicalGPUTier(canonicalGPU); norm != "" {
+				canonicalGPU = norm
+			}
 			if err := WriteLedgerRecordInTx(
-				ctx, tx, cleanAccountID, alias, nodeID, gpuType, mode, note,
+				ctx, tx, cleanAccountID, alias, nodeID, canonicalGPU, mode, note,
 				plan.SettledMinutes, plan.SettledCU, nowISO,
 			); err != nil {
 				return SettlementPlan{}, err

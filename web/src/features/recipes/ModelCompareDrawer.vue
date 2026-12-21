@@ -21,6 +21,7 @@ import {
   emptyCardFit,
   formatQuantLabel,
   isTranscriptionRecipe,
+  isVllmRecipe,
   splitRecipeTitle
 } from "./vramEstimate";
 
@@ -76,7 +77,7 @@ function resolveModalityMeta(item: RecipeOut): ModalityMeta {
 }
 
 function evaluateFit(recipe: RecipeOut) {
-  return emptyCardFit(defaultVramGb(recipe), props.maxActiveVramGb);
+  return emptyCardFit(defaultVramGb(recipe), props.maxActiveVramGb, { isVllm: isVllmRecipe(recipe) });
 }
 
 const minVramId = computed(() => {

@@ -19,7 +19,7 @@ type executor interface {
 }
 
 func Load(ctx context.Context, exec executor, accountID string, now time.Time) (Batches, error) {
-	rows, err := exec.QueryContext(ctx, `SELECT id,granted_cu,remaining_cu,granted_at,expires_at,note FROM cu_batches WHERE account_id = ?`, accountID)
+	rows, err := exec.QueryContext(ctx, `SELECT id,granted_cu,remaining_cu,granted_at,expires_at,note,expiry_confirmed FROM cu_batches WHERE account_id = ?`, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("查询账号计算单元批次失败: %w", err)
 	}
@@ -27,9 +27,11 @@ func Load(ctx context.Context, exec executor, accountID string, now time.Time) (
 	var bs Batches
 	for rows.Next() {
 		b := Batch{account: accountID}
-		if err := rows.Scan(&b.ID, &b.GrantedCU, &b.RemainingCU, &b.GrantedAt, &b.ExpiresAt, &b.Note); err != nil {
+		var confirmed int
+		if err := rows.Scan(&b.ID, &b.GrantedCU, &b.RemainingCU, &b.GrantedAt, &b.ExpiresAt, &b.Note, &confirmed); err != nil {
 			return nil, err
 		}
+		b.ExpiryConfirmed = confirmed != 0
 		bs = append(bs, b)
 	}
 	if err := rows.Err(); err != nil {

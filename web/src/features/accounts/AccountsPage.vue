@@ -313,8 +313,17 @@ watch([() => route.query.connect, () => accountsQuery.data.value?.mode], ([conne
 
 const cooldownCount = computed(() => accounts.value.filter((acc) => isAccountCooling(acc)).length);
 
+const DISABLED_ACCOUNT_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
+// 与总览页、后端体检保持一致：仅统计非禁用、非纯存储且已公开余额账号的已确认临期批次
 const expiringAccounts = computed(() =>
-  accounts.value.filter((acc) => Number.isFinite(acc.expiring_soon_cu) && acc.expiring_soon_cu > 0)
+  accounts.value.filter(
+    (acc) =>
+      acc.role !== "storage" &&
+      !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase()) &&
+      acc.cu_balance_reported !== false &&
+      Number.isFinite(acc.expiring_soon_cu) &&
+      acc.expiring_soon_cu > 0
+  )
 );
 const expiringRaceAccounts = computed(() => expiringAccounts.value.filter(
   (acc) => acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc) &&

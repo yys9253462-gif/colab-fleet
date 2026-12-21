@@ -229,8 +229,10 @@ func parseRuntimeTuning(raw, protocol string) RuntimeTuningConfig {
 			cfg.ThinkingMode = "auto"
 		}
 	} else {
-		// 非对话模态不携带 thinking_mode，确保图像/视频/音频部署读回洁净无污染
+		// 非对话模态不携带思考开关及思考扩展字段，确保图像/视频/音频部署读回洁净无污染
 		cfg.ThinkingMode = ""
+		cfg.ReasoningEffort = nil
+		cfg.ReasoningBudget = nil
 	}
 	return cfg
 }

@@ -72,21 +72,16 @@ func isPrequantizedRepo(modelID, _ string) bool {
 	return detectNativePrequantQuant(modelID) != ""
 }
 
-// 初次部署与原地重载必须采用同一套架构检查。仅动态 FP8 可以转换为兼容量化。
-func adaptT4Precision(gpuType string, rec RecipeOut, params map[string]any, force bool) (string, error) {
-	if !strings.Contains(strings.ToUpper(gpuType), "T4") || ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) {
-		return "", nil
-	}
-	if isNativeFP8Repo(resolveModelName(rec, params)) {
-		if !force {
-			return "", fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡", ErrBadRequest, rec.Name)
-		}
-		// 强制覆写原生预量化仓库时保持原配置放行，绝不落入动态量化降级分支。
-		return "", nil
-	}
-	if strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant), "fp8") {
-		params["quantization"] = "bitsandbytes"
-		return fmt.Sprintf("[%s] 显卡兼容自动适配：T4 不支持 FP8，已降级为 bitsandbytes 4-bit 量化 + float16", core.UTCNowISO()), nil
+// adaptGPUArchitecture 统一执行初次部署、原地重配与选卡预检的显卡硬件架构硬门禁：
+// 1）拦截全部算力 < sm_80 显卡（T4/V100/P100/RTX 20xx 等）的原生 FP8、动态 FP8（废弃 bitsandbytes 降级分支）与 Drama-3；
+// 2）拦截非 Blackwell 显卡运行原生 -NVFP4 vLLM 仓库与 Qwen4 bf16_nvfp4_kv 缓存档；
+// 3）硬件架构不兼容绝不允许被 force_override 绕过，前后端与远端启动器规则完全收口为一。
+func adaptGPUArchitecture(gpuType string, rec RecipeOut, params map[string]any, _ bool) (string, error) {
+	isVLLM := ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM)
+	targetModel := resolveModelName(rec, params)
+	quant := extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant)
+	if reason := checkGPUArchitectureBlock(gpuType, &rec, params, targetModel, isVLLM, quant); reason != "" {
+		return "", fmt.Errorf("%w: %s", ErrBadRequest, reason)
 	}
 	return "", nil
 }

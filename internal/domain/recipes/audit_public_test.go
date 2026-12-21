@@ -12,8 +12,8 @@ func TestAuditPublicLongContext(t *testing.T) {
 		t.Fatal(e)
 	}
 	n := EstimateDynamicVRAMGB(rec, map[string]any{"ctx_size": 131072, "quant_tag": "Q4_K_M"})
-	if n < 67.9 || n > 68 {
-		t.Errorf("128K 预检显存=%v GiB，预期约 67.94", n)
+	if n < 64.5 || n > 65.2 {
+		t.Errorf("128K 预检显存=%v GiB，解耦虚胖开销后预期约 64.78 GiB", n)
 	} else {
 		t.Logf("128K 预检显存 %v GiB", n)
 	}

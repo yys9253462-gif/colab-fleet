@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
@@ -28,6 +29,9 @@ type LiveProbeParsed struct {
 	ProcessAlive    bool
 	hasProcessState bool
 	ServedModels    []string
+	SemanticStatus  string // "" | "ok" | "fail" | "skip"
+	SemanticReason  string
+	SemanticDetail  string
 	Logs            []string
 	rawLogs         []string
 	VRAMUsedGB      *float64
@@ -115,12 +119,14 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		speedEngine = dep.EngineType
 	}
 	expectedLog := expectedLogFileForDeployment(dep, port)
+	semanticProbe := speedEngine == string(catalog.EngineLlamaServer) && s.semanticProbeDue(dep.ID, dep.Status, nowTime)
 	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
 		Port:            port,
 		HealthPath:      healthPath,
 		ExpectedLogFile: expectedLog,
 		SpeedEngine:     speedEngine,
 		SpeedModel:      dep.ModelName,
+		SemanticProbe:   semanticProbe,
 	})
 	if err != nil {
 		return DeploymentLiveStatusResponse{}, err
@@ -160,24 +166,64 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, allowUnidentifiedHTTP200)
 	nextStatus := dep.Status
 	shouldResetFails := false
+	shouldResetSemanticFails := false
 	deferFailDecision := false
+	deferSemanticFail := false
+	isOnlineStatus := dep.Status == "running" || dep.Status == "deployed"
 	if core.IsActiveDeploymentStatus(dep.Status) {
 		switch {
 		case ready:
 			shouldResetFails = true
+			if parsed.SemanticStatus == "ok" {
+				shouldResetSemanticFails = true
+			}
 			nextStatus = "running"
 		case stage == "failed":
-			shouldResetFails = true
-			nextStatus = "failed"
-		case (dep.Status == "running" || dep.Status == "deployed") && stage != "unknown":
+			// 在线运行态对非确凿崩溃的语义探活失败（如单次瞬时 http_500 / empty_output / embedded_error）引入连续 2 次防误杀耐受，
+			// 避免健康在线模型被单次抖动永久置 failed 并停用密钥；启动就绪门禁与确凿崩溃（peg_native_500 / nan_logits / nan_collapse / degenerate_repeat / garbage_repeat）仍立即拦截。
+			if isOnlineStatus && parsed.SemanticStatus == "fail" && !isDefinitiveSemanticCrash(parsed.SemanticReason) {
+				deferSemanticFail = true
+			} else {
+				shouldResetFails = true
+				shouldResetSemanticFails = true
+				nextStatus = "failed"
+			}
+		case isOnlineStatus && stage != "unknown":
 			// 满载推流/长推理时端口探活可能偶发超时（HTTP 000）或繁忙（非 200）；只要远端进程仍存活，连续未响应满 3 次前绝不降级路由状态
 			// 若端口已返回 HTTP 200 但未报告目标模型身份（unidentified service），仍按安全防线切回 starting 等待身份确认
 			if parsed.ProcessAlive && parsed.HTTPCode != 200 {
 				deferFailDecision = true
 			} else {
 				shouldResetFails = true
+				shouldResetSemanticFails = true
 				nextStatus = "starting"
 			}
+		}
+	}
+	// 在线运行态遇一般性语义失败时，先核验数据库状态与节点代际未变更，再原子递增连续失败计数；
+	// 首次失败保持在线不停用密钥并解除冷却等待复检，连续满 2 次再确认置 failed 停用密钥。
+	if deferSemanticFail {
+		var current string
+		if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current, &readyAt); qErr != nil {
+			return DeploymentLiveStatusResponse{}, qErr
+		}
+		if current != dep.Status || s.nodeEpoch(dep.NodeID) != probeEpoch {
+			dep.Status, dep.ReadyAt = current, readyAt
+			dep.Logs = nil
+			return currentDeploymentStatus(dep, port, s.nowUTC(), false), nil
+		}
+		semFails := s.recordSemanticFailure(dep.ID)
+		if semFails < semanticTransientFailThreshold {
+			nextStatus = dep.Status
+			stage = "ready"
+			label = "已就绪"
+			ready = true
+			hint = fmt.Sprintf("推理语义探活偶发异常（%s，连续失败 %d/%d 次），暂保持在线并将在下次复检确认。", parsed.SemanticReason, semFails, semanticTransientFailThreshold)
+			s.clearSemanticProbeCooldown(dep.ID)
+		} else {
+			shouldResetFails = true
+			shouldResetSemanticFails = true
+			nextStatus = "failed"
 		}
 	}
 	// 高负载进程存活但端口未响应时，先核验数据库状态与节点代际未变更，再原子递增连续失败计数，消除高并发探活竞态（A23-08）。
@@ -204,7 +250,12 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	// 必须先完成状态跃迁与当前部署状态复核，再在代际与节点锁守卫下回写显卡显存，彻底杜绝迟到探针把已重置空卡污染为假满载。
 	var evidenceLines []string
 	if nextStatus == "failed" {
-		hint, evidenceLines = deploymentFailureEvidenceLines(parsed)
+		if parsed.SemanticStatus == "fail" {
+			hint = semanticFailureHint(parsed)
+			evidenceLines = []string{failurePrefix + hint}
+		} else {
+			hint, evidenceLines = deploymentFailureEvidenceLines(parsed)
+		}
 		if parsed.HTTPCode == 200 {
 			parsed.Logs = append([]string(nil), evidenceLines...)
 		} else if len(evidenceLines) > 1 {
@@ -246,6 +297,9 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	// 仅在票据与当前状态均核验有效后才提交连续探针计数重置，防止迟到探针污染活跃部署计数。
 	if shouldResetFails {
 		s.resetProbeFailure(dep.ID)
+	}
+	if shouldResetSemanticFails {
+		s.resetSemanticFailure(dep.ID)
 	}
 	expectedActiveAfter := activeBefore
 	if transitionedToFailed {
@@ -463,7 +517,7 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 	}
 	for idx, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
-		if logStarted && !inLog && (strings.HasPrefix(line, "__NEXUS_HTTP__:") || strings.HasPrefix(line, "__NEXUS_ALIVE__:") || strings.HasPrefix(line, "__NEXUS_SERVED_MODELS__:") || line == "__NEXUS_LOG_START__") {
+		if logStarted && !inLog && (strings.HasPrefix(line, "__NEXUS_HTTP__:") || strings.HasPrefix(line, "__NEXUS_ALIVE__:") || strings.HasPrefix(line, "__NEXUS_SERVED_MODELS__:") || strings.HasPrefix(line, "__NEXUS_SEMANTIC__:") || line == "__NEXUS_LOG_START__") {
 			continue
 		}
 		switch {
@@ -490,6 +544,8 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 			}
 		case !logStarted && out.InferenceSpeed == nil && strings.HasPrefix(line, "__NEXUS_SPEED__:"):
 			out.InferenceSpeed = parseInferenceSpeed(strings.TrimPrefix(line, "__NEXUS_SPEED__:"))
+		case !logStarted && out.SemanticStatus == "" && strings.HasPrefix(line, "__NEXUS_SEMANTIC__:"):
+			parseSemanticProbeLine(strings.TrimPrefix(line, "__NEXUS_SEMANTIC__:"), &out)
 		case line == "__NEXUS_LOG_START__":
 			inLog, logStarted = true, true
 			clearGPU(&out)
@@ -560,6 +616,9 @@ func classifyLiveStage(p LiveProbeParsed, expectedModel string, customEngine boo
 		if len(p.ServedModels) != 0 {
 			for _, model := range p.ServedModels {
 				if strings.EqualFold(model, expectedModel) {
+					if p.SemanticStatus == "fail" {
+						return "failed", "推理语义异常", false, semanticFailureHint(p)
+					}
 					return "ready", "已就绪", true, fmt.Sprintf("端口已报告目标模型「%s」。", expectedModel)
 				}
 			}
@@ -607,6 +666,128 @@ func (s *Service) resetProbeFailure(depID string) {
 	defer s.probeMu.Unlock()
 	delete(s.probeFails, depID)
 	delete(s.watcherLastProbed, depID)
+}
+
+const (
+	semanticProbeCooldown          = 120 * time.Second
+	semanticTransientFailThreshold = 2
+)
+
+// isDefinitiveSemanticCrash 判断语义探活失败原因是否属于确凿不可自愈的推理引擎或数值崩塌。
+// 确凿崩溃（peg_native_500 / nan_logits / nan_collapse / degenerate_repeat / garbage_repeat）立即拦截；
+// 一般性瞬时错误（http_500 / empty_output / embedded_error / invalid_json）在运行态受连续失败耐受保护防误杀。
+func isDefinitiveSemanticCrash(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "peg_native_500", "nan_logits", "nan_collapse", "degenerate_repeat", "garbage_repeat":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) peekSemanticFailure(depID string) int {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	return s.semanticFails[depID]
+}
+
+func (s *Service) recordSemanticFailure(depID string) int {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.semanticFails == nil {
+		s.semanticFails = make(map[string]int)
+	}
+	s.semanticFails[depID]++
+	return s.semanticFails[depID]
+}
+
+func (s *Service) resetSemanticFailure(depID string) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	delete(s.semanticFails, depID)
+}
+
+func (s *Service) clearSemanticProbeCooldown(depID string) {
+	key := semanticProbeKey{svc: s, depID: depID}
+	semanticProbeMu.Lock()
+	delete(semanticProbeLast, key)
+	semanticProbeMu.Unlock()
+}
+
+type semanticProbeKey struct {
+	svc   *Service
+	depID string
+}
+
+var (
+	semanticProbeMu   sync.Mutex
+	semanticProbeLast = make(map[semanticProbeKey]time.Time)
+)
+
+// semanticProbeDue 控制 llama-server 语义探活触发频率：启动就绪门禁阶段或已有待复检瞬时失败时实时放行，在线健康态按 120 秒低频抽检以防干扰业务槽位。
+func (s *Service) semanticProbeDue(depID, status string, now time.Time) bool {
+	if status != "running" && status != "deployed" {
+		return true
+	}
+	pendingRecheck := s.peekSemanticFailure(depID) > 0
+	key := semanticProbeKey{svc: s, depID: depID}
+	semanticProbeMu.Lock()
+	defer semanticProbeMu.Unlock()
+	if !pendingRecheck {
+		if last, ok := semanticProbeLast[key]; ok && now.Sub(last) < semanticProbeCooldown {
+			return false
+		}
+	}
+	if len(semanticProbeLast) >= 4096 {
+		cutoff := now.Add(-semanticProbeCooldown * 2)
+		for k, ts := range semanticProbeLast {
+			if ts.Before(cutoff) {
+				delete(semanticProbeLast, k)
+			}
+		}
+	}
+	semanticProbeLast[key] = now
+	return true
+}
+
+func parseSemanticProbeLine(raw string, out *LiveProbeParsed) {
+	parts := strings.SplitN(strings.TrimSpace(raw), ",", 3)
+	if len(parts) == 0 {
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(parts[0]))
+	if status != "ok" && status != "fail" && status != "skip" {
+		return
+	}
+	out.SemanticStatus = status
+	if len(parts) >= 2 {
+		out.SemanticReason = strings.TrimSpace(parts[1])
+	}
+	if len(parts) >= 3 {
+		out.SemanticDetail = strings.TrimSpace(redactSecrets(parts[2]))
+	}
+}
+
+func semanticFailureHint(p LiveProbeParsed) string {
+	detail := strings.TrimSpace(p.SemanticDetail)
+	switch p.SemanticReason {
+	case "peg_native_500":
+		if detail != "" {
+			return fmt.Sprintf("推理语义探活失败（peg-native HTTP 500 崩塌）：%s。节点虽响应 /v1/models 但推理已异常，建议重建部署或调整推理格式。", detail)
+		}
+		return "推理语义探活失败（peg-native HTTP 500 崩塌）：节点虽响应 /v1/models 但推理输出无法解析，建议重建部署或切换 reasoning_format。"
+	case "nan_logits", "nan_collapse":
+		return "推理语义探活失败（全 NaN 对数概率崩塌）：进程与 /v1/models 仍返回 200，但前向推理已陷入不可自愈的 NaN 僵尸态，请立即重建部署。"
+	case "empty_output":
+		return "推理语义探活失败（空输出崩塌）：对话接口返回 HTTP 200 但未产出有效词元，请核查显存状态或重建部署。"
+	case "degenerate_repeat", "garbage_repeat":
+		return "推理语义探活失败（单字符垃圾重复崩塌）：推理已退化为无效重复字符循环，请立即重建部署。"
+	default:
+		if detail != "" {
+			return fmt.Sprintf("推理语义探活失败（%s）：%s。", p.SemanticReason, detail)
+		}
+		return "推理语义探活失败：节点虽响应 /v1/models 但推理校验未通过，请检查日志或重建部署。"
+	}
 }
 
 func (s *Service) nodeActiveDeploymentIDs(ctx context.Context, nodeID, mode string) ([]string, error) {

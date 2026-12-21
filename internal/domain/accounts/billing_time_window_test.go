@@ -30,6 +30,10 @@ func TestOfficialIncrementTracksGrantAfterExpiry(t *testing.T) {
 		if _, err := reconcileLiveCUBalanceTx(ctx, tx, "acc", 100, 0, true, f.base); err != nil {
 			return err
 		}
+		// 标记该批次已由管理员确认到期日，验证已确认批次到期后新增授信正常累计。
+		if _, err := tx.Exec(`UPDATE cu_batches SET expiry_confirmed = 1 WHERE account_id = 'acc'`); err != nil {
+			return err
+		}
 		if _, err := reconcileLiveCUBalanceTx(ctx, tx, "acc", 30, 0, true, f.base.AddDate(0, 0, 93)); err != nil {
 			return err
 		}

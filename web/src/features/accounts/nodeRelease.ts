@@ -37,8 +37,26 @@ export function displayNodeStart(node: Node, nowMs: number) {
   return { at: start.at, source: "recorded" as const };
 }
 
+/** 识别 0 计算单元免费标准 T4：优先消费后端 zero_cu_t4 标记，兼容旧版接口下 cu_per_hour === 0 的 T4 节点 */
+export function isFreeZeroCuT4Node(node?: Pick<Node, "source_type" | "gpu_type" | "cu_per_hour" | "zero_cu_t4"> | null): boolean {
+  if (!node) return false;
+  if (node.zero_cu_t4 === true) return true;
+  if (node.source_type && node.source_type !== "colab") return false;
+  return node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || "").trim());
+}
+
+/** 识别免费 CPU / 非 GPU 零费率会话（不消耗计算单元，绝不可一票否决同账号计费显卡续航） */
+export function isZeroCuNonGpuNode(node?: Pick<Node, "source_type" | "gpu_type" | "cu_per_hour"> | null): boolean {
+  if (!node || node.cu_per_hour !== 0) return false;
+  if (node.source_type && node.source_type !== "colab") return false;
+  const g = (node.gpu_type || "").trim().toUpperCase();
+  return g === "" || g === "CPU" || g === "NONE" || g === "VARIANT_CPU" || /^CPU\b/.test(g) || /^NONE\b/.test(g);
+}
+
 export function cloudNodeExpiryAt(node: Node, nowMs: number): number | null {
   if (node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return null;
+  // 免费零计算单元 T4 回收窗口由云端动态决定，绝不硬套付费显卡 24 小时寿命倒计时。
+  if (isFreeZeroCuT4Node(node)) return null;
   const { at, source } = displayNodeStart(node, nowMs);
   return source === "recorded" || at === null ? null : at + 24 * 3_600_000;
 }

@@ -6,7 +6,7 @@ models:
     description: "Qwen4-35B-A3B 社区 429 万下载全网第一无审查零拒答 GGUF 量化版（Apache-2.0，默认 IQ4_XS 33.00 GB 适配 A100 40GB，另可选 Q4_K_M 35.93 GB 供 48GB/80GB 卡），原生 CUDA 加速 llama-server 智能选片直拉，推荐 A100 40GB 及以上稳跑。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 34.7
-    estimated_disk_gb: 42
+    estimated_disk_gb: 36
     model_repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
     license_name: "Apache-2.0"
     params_b: 35
@@ -33,8 +33,8 @@ models:
     category: "uncensored"
     description: "OpenUncensored 开源 Qwen4-35B-A3B 无审查权重（Apache-2.0，20B n-gram 自动卸载内存）。96GB 卡默认原版无损十六位浮点满血运行（自动开启思考分离与工具调用解析），80GB 卡可选八比特动态量化。"
     default_gpu: "G4-Blackwell-96GB"
-    estimated_vram_gb: 72
-    estimated_disk_gb: 116
+    estimated_vram_gb: 71
+    estimated_disk_gb: 114
     model_repo: "OpenUncensored/Qwen4-35B-A3B-Uncensored"
     license_name: "Apache-2.0"
     params_b: 35
@@ -63,8 +63,8 @@ models:
     category: "uncensored"
     description: "AtomicChat 社区 64.8 万下载高赞 Muse Glimmer 1.5 30B 无审查零拒答 GGUF 版（Apache-2.0 免门禁，默认 Q4_K_M 仅 15.77 GB），保留 30B 稠密代码推理与工具调用能力，单张 L4 24GB 及以上显卡原生 CUDA 加速极速直拉。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 20
-    estimated_disk_gb: 21
+    estimated_vram_gb: 17.5
+    estimated_disk_gb: 18
     model_repo: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
     license_name: "Apache-2.0"
     params_b: 30
@@ -80,19 +80,23 @@ models:
       quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_muse_glimmer15_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --flash-attn auto --jinja --reasoning-format {reasoning_format} > /tmp/nexus_muse_glimmer15_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0"]}
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "auto", options: ["auto", "1", "2", "4"]}
+      - {key: "reasoning_effort", label: "默认思考强度", type: "select", default: "medium", options: ["low", "medium", "high", "xhigh"]}
+      - {key: "reasoning_format", label: "思考解析格式", type: "select", default: "auto", options: ["auto", "deepseek", "none"]}
+      - {key: "reasoning_budget", label: "思考词元预算（-1不限/0关闭）", type: "number", default: -1}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-abliterated-gguf"
     name: "Qwen3.8-27B 去审查版（Huihui Abliterated）"
     category: "uncensored"
     description: "Huihui-AI 456 万下载超高口碑 Qwen3.8-27B 去拒绝层无审查 GGUF 版（Apache-2.0，实测 Q4_K_M 单片 15.41 GB），单卡 L4 24GB 高速稳跑。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18.5
-    estimated_disk_gb: 20
+    estimated_vram_gb: 18
+    estimated_disk_gb: 17
     model_repo: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"
     license_name: "Apache-2.0"
     params_b: 27
@@ -119,8 +123,8 @@ models:
     category: "uncensored"
     description: "高赞 Gemma 4 轻量级 Heretic 无审查 GGUF 版（Apache-2.0，实测 Q4_K_M 仅 4.97 GB），单张 T4 16GB 零压力极速部署并提供 OpenAI 兼容接口。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 6.8
-    estimated_disk_gb: 7.5
+    estimated_vram_gb: 6.5
+    estimated_disk_gb: 6.5
     model_repo: "llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF"
     license_name: "Apache-2.0"
     params_b: 8
@@ -146,9 +150,9 @@ models:
     name: "DeepSeek-R1-Distill 70B 去审查旗舰版（GGUF 满血直跑）"
     category: "uncensored"
     description: "Apache-2.0 开源 70B DeepSeek-R1 去审查 GGUF 旗舰版（实测 Q4_K_M 单片仅 39.60 GB，6 分钟极速落盘彻底告别 233GB 超大仓爆盘），A100 80GB / G4 Blackwell 96GB 全层满血流畅运行。"
-    default_gpu: "G4-Blackwell-96GB"
-    estimated_vram_gb: 44
-    estimated_disk_gb: 45
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 46.5
+    estimated_disk_gb: 43
     model_repo: "Thaurock-z/DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF"
     license_name: "Apache-2.0"
     params_b: 70
@@ -177,8 +181,8 @@ models:
     category: "uncensored"
     description: "136 万下载 2026-11 DeepSeek-V4 蒸馏零拒答微调 GGUF 轻量版（9.7B，实测 Q4_K_M 仅 5.38 GB，Apache-2.0），免费 T4 16GB 秒级拉起深度思考与无审查对话。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 7.8
-    estimated_disk_gb: 9
+    estimated_vram_gb: 7.5
+    estimated_disk_gb: 7
     model_repo: "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF"
     license_name: "Apache-2.0"
     params_b: 9.7
@@ -205,8 +209,8 @@ models:
     category: "uncensored"
     description: "AtomicChat 293 万下载 Inkling-2-Mini 零拒答微调无审查 GGUF 版（26.4B，实测 IQ4_XS 单片 14.04 GB，Apache-2.0），兼顾深度思考与低显存量化，单卡 L4 24GB 极速稳跑。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 17.5
-    estimated_disk_gb: 18
+    estimated_vram_gb: 16
+    estimated_disk_gb: 16
     model_repo: "AtomicChat/Inkling-2-Mini-Uncensored-GGUF"
     license_name: "Apache-2.0"
     params_b: 26.4
@@ -233,8 +237,8 @@ models:
     category: "uncensored"
     description: "谷歌 26B-A4B 混合专家零拒答微调 Heretic 无审查 GGUF 版（25.8B，实测 Q4_K_M 单片 15.64 GB，Apache-2.0），单张 L4 24GB 极速畅跑角色扮演与自由创作。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 19
-    estimated_disk_gb: 20
+    estimated_vram_gb: 17.5
+    estimated_disk_gb: 17.5
     model_repo: "llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic-GGUF"
     license_name: "Apache-2.0"
     params_b: 25.8
@@ -262,7 +266,7 @@ models:
     description: "Eric Hartford 传奇开源零拒答微调 Venice 原版权重（24.0B，128K 长上下文，实测 44.76 GB，Apache-2.0），默认启用 vLLM 原生在线 FP8 量化（兼容 vLLM 0.36+），稳跑 A100 40GB / A100 80GB / G4 96GB。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 28
-    estimated_disk_gb: 50
+    estimated_disk_gb: 48.5
     model_repo: "dphn/Dolphin-Mistral-24B-Venice-Edition"
     license_name: "Apache-2.0"
     params_b: 24
@@ -290,8 +294,8 @@ models:
     category: "uncensored"
     description: "64 万下载 Qwen3-Coder-Next 80B 零拒答微调无审查代码推理 GGUF 版（79.7B，实测 Q4_K_M 单片 46.35 GB，Apache-2.0），专为安全研究、逆向分析与自由编程而生，适配 A100 80GB。"
     default_gpu: "A100-80GB"
-    estimated_vram_gb: 53
-    estimated_disk_gb: 54
+    estimated_vram_gb: 48.5
+    estimated_disk_gb: 50.5
     model_repo: "llmfan46/Qwen3-Coder-Next-Uncensored-Heretic-GGUF"
     license_name: "Apache-2.0"
     params_b: 79.7
@@ -318,8 +322,8 @@ models:
     category: "uncensored"
     description: "Huihui 去拒绝层微调版智谱 GLM-4.7-Flash GGUF（31.2B，MIT，实测 Q4_K_M 单片 16.89 GB），中文语感自然流畅、零拒答微调，单卡 L4 24GB 极速稳跑。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 20
-    estimated_disk_gb: 21
+    estimated_vram_gb: 19
+    estimated_disk_gb: 18.5
     model_repo: "mradermacher/Huihui-GLM-4.7-Flash-abliterated-GGUF"
     license_name: "MIT"
     params_b: 31.2
@@ -346,8 +350,8 @@ models:
     category: "uncensored"
     description: "Bartowski 精量 Huihui 去拒绝层 OpenAI gpt-oss-20B GGUF 版（20.9B，实测 Q4_K_M 单片仅 10.87 GB），低显存量化兼顾深度思考与零拒答，免费 T4 16GB 畅跑。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 13.2
-    estimated_disk_gb: 14
+    estimated_vram_gb: 12.5
+    estimated_disk_gb: 12.5
     model_repo: "bartowski/huihui-ai_Huihui-gpt-oss-20b-BF16-abliterated-GGUF"
     license_name: "Apache-2.0"
     params_b: 20.9

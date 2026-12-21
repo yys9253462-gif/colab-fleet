@@ -2521,17 +2521,37 @@ export interface components {
              * @description 当前正在计费的云端协作节点数
              */
             active_billing_nodes_count: number;
+            /**
+             * Format: double
+             * @description 在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）
+             */
+            active_pool_runway_hours?: number;
             /** @description 全池消耗与续航中文解读 */
             burn_forecast_text: string;
+            /**
+             * Format: double
+             * @description 当前无在跑计费卡的可调度账号闲置备用计算单元总量
+             */
+            idle_standby_cu_balance: number;
             /** @description 账号脱敏列表 */
             items: components["schemas"]["AccountOut"][] | null;
+            /**
+             * Format: double
+             * @description 当前在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）
+             */
+            min_active_account_runway_hours?: number;
             /** @description 当前系统运行模式（live 或 simulation） */
             mode: string;
             /**
              * Format: double
-             * @description 按当前总燃速估算的预计续航小时数
+             * @description 按最快断卡（木桶最短板）估算的预计续航小时数
              */
             pool_runway_hours_at_current_burn?: number;
+            /**
+             * Format: double
+             * @description 参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）
+             */
+            runway_burn_rate_cu_per_hour: number;
             /**
              * Format: int64
              * @description 账号总数
@@ -2595,6 +2615,11 @@ export interface components {
              * @description 历史累计授信计算单元总量
              */
             cu_total_granted: number;
+            /**
+             * Format: double
+             * @description 结合当前在跑燃速、已确认到期批次硬截断与在途估算的实时可用时长（小时）
+             */
+            current_runway_hours?: number;
             /** @description 谷歌账号邮箱 */
             email: string;
             /** @description 隐私脱敏邮箱 */
@@ -2612,6 +2637,8 @@ export interface components {
             expiring_soon_cu: number;
             /** @description 是否已加密托管开放授权凭据 */
             has_credentials: boolean;
+            /** @description 是否存在尚未手工确认到期日的有效计算单元批次 */
+            has_unconfirmed_expiry: boolean;
             /** @description 账号唯一标识 */
             id: string;
             /** @description 官方计费或实例数与已定位云端会话不一致时的持续提示 */
@@ -3001,6 +3028,8 @@ export interface components {
             days_left: number;
             /** @description 过期时间（UTC） */
             expires_at: string;
+            /** @description 到期日是否经管理员手工确认（false 表示官方自动同步盲写参考值，不清零不截断） */
+            expiry_confirmed: boolean;
             /** @description 授信时间（UTC） */
             granted_at: string;
             /**
@@ -3657,6 +3686,8 @@ export interface components {
             reason: string;
             status: string;
             /** Format: double */
+            usable_vram_gb: number;
+            /** Format: double */
             vram_gb: number;
             /** Format: double */
             vram_percent: number;
@@ -4291,6 +4322,11 @@ export interface components {
              * @description 当前口径活跃计费显卡每小时燃烧速率
              */
             active_burn_rate_per_hour: number;
+            /**
+             * Format: double
+             * @description 在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）
+             */
+            active_pool_runway_hours?: number;
             /** @description 按账号消耗分布 */
             by_account: components["schemas"]["AccountSpendStat"][] | null;
             /** @description 按显卡档位消耗分布 */
@@ -4311,16 +4347,31 @@ export interface components {
             dispatchable_cu_remaining: number;
             /**
              * Format: double
-             * @description 按当前燃烧率预计剩余续航小时数
+             * @description 按最快断卡（木桶最短板）计算的预计剩余续航小时数
              */
             estimated_runway_hours?: number;
+            /**
+             * Format: double
+             * @description 当前无在跑计费卡的可调度账号闲置备用计算单元总量
+             */
+            idle_standby_cu_balance: number;
             /**
              * Format: double
              * @description 真实云端（live）历史总消耗（严格独立口径）
              */
             live_total_cu: number;
+            /**
+             * Format: double
+             * @description 在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）
+             */
+            min_active_account_runway_hours?: number;
             /** @description 当前统计主口径：live 或 simulation */
             mode: string;
+            /**
+             * Format: double
+             * @description 参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）
+             */
+            runway_burn_rate_cu_per_hour: number;
             /**
              * Format: double
              * @description 仿真演练（simulation）历史总消耗（严格独立口径）
@@ -4876,6 +4927,11 @@ export interface components {
             endpoint_url?: string;
             /**
              * Format: double
+             * @description 结合所属账号有效批次到期日与在跑多卡燃速估算的预计可用时长（小时）
+             */
+            estimated_runway_hours?: number;
+            /**
+             * Format: double
              * @description 显卡核心温度（摄氏度）
              */
             gpu_temperature_c?: number;
@@ -4931,6 +4987,8 @@ export interface components {
             runtime_estimated_at?: string;
             /** @description 已核实的云端运行时开卡时间（UTC），未知时省略 */
             runtime_started_at?: string;
+            /** @description 服务端当前协调世界时时间戳（供前端校准倒计时消除客户端时钟偏移） */
+            server_now?: string;
             /** @description 节点来源：colab 或 ssh */
             source_type: string;
             /** @description 自有安全外壳认证方式：password 或 key */
@@ -5825,6 +5883,9 @@ export interface components {
             /** Format: double */
             presence_penalty?: number;
             preset?: string;
+            /** Format: int64 */
+            reasoning_budget?: number;
+            reasoning_effort?: string;
             resolution?: string;
             response_format?: string;
             /** Format: int64 */
@@ -6557,6 +6618,21 @@ export interface components {
              * @default 2
              */
             extra_overhead_gb: number;
+            /**
+             * Format: int64
+             * @description 可选视频生成帧数
+             */
+            frames?: number;
+            /**
+             * Format: int64
+             * @description 可选 llama-server 显卡卸载层数（-ngl）
+             */
+            gpu_layers?: number;
+            /**
+             * Format: double
+             * @description 可选 vLLM 显存预留池占比（0.05~0.99）
+             */
+            gpu_memory_utilization?: number;
             /** @description 附带当前模式在线节点容量 */
             include_node_capacity?: boolean;
             /** @description 本次部署实际使用的模型仓库 */
@@ -6572,6 +6648,8 @@ export interface components {
             recipe_id?: string;
             /** @description 原地重配的部署编号，用于核算可回收显存 */
             reconfigure_deployment_id?: string;
+            /** @description 可选生图或视频分辨率（如 1024x1024） */
+            resolution?: string;
         };
         VRAMMatrixResponse: {
             advice: string;
@@ -6594,12 +6672,18 @@ export interface components {
         VRAMNodeCapacity: {
             /** Format: int64 */
             active_deployments: number;
+            allow_force_override: boolean;
+            /** Format: double */
+            disk_limit_gb: number;
+            hardware_block_reason?: string;
             lock_holder: string;
             node_id: string;
             /** Format: double */
             occupied_vram_gb: number;
             /** Format: double */
             replace_occupied_vram_gb: number;
+            /** Format: double */
+            required_vram_gb: number;
             /** Format: double */
             total_vram_gb: number;
         };

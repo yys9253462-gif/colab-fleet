@@ -49,7 +49,7 @@ func TestR33LedgerBoundaries(t *testing.T) {
  VALUES('a','old','first','T4','live',4,0,'2026-12-10T00:00:00Z'),('b','old','second','T4','live',0,1,'2026-12-11T01:00:00+08:00');
  INSERT INTO workbench_snippets(id,title,command,description,created_at,updated_at) VALUES('fixture','demo','export HF_TOKEN=example-only','https://x:pass@example.invalid','','');
  INSERT INTO accounts(id,alias,email,status,created_at,updated_at) VALUES('low','low','low@example.invalid','low_balance','','');
- INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES('b','low',4,4,'2026-12-01T00:00:00Z','2026-12-12T00:00:00Z');`); err != nil {
+ INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES('b','low',4,4,'2026-12-01T00:00:00Z','2026-12-12T00:00:00Z',1);`); err != nil {
 		t.Fatal(err)
 	}
 	if summary, err := e.svc.GetSummary(t.Context(), "live", 1); err != nil || len(summary.ByAccount) != 1 || summary.ByAccount[0].AccountAlias != "second" {

@@ -11,6 +11,16 @@ export NEXUS_GGUF_NGL="{{NGL}}"
 export NEXUS_GGUF_PORT="{{PORT}}"
 export NEXUS_GGUF_CHAT_TEMPLATE="{{CHAT_TEMPLATE}}"
 export NEXUS_GGUF_DISABLE_JINJA="{{DISABLE_JINJA}}"
+_NEXUS_CFG_PARALLEL="{{PARALLEL_SLOTS}}"
+if [ -n "$_NEXUS_CFG_PARALLEL" ]; then export NEXUS_LLAMA_PARALLEL="$_NEXUS_CFG_PARALLEL"; else export NEXUS_LLAMA_PARALLEL="${NEXUS_LLAMA_PARALLEL:-}"; fi
+_NEXUS_CFG_FLASH_ATTN="{{FLASH_ATTN}}"
+if [ -n "$_NEXUS_CFG_FLASH_ATTN" ]; then export NEXUS_LLAMA_FLASH_ATTN="$_NEXUS_CFG_FLASH_ATTN"; else export NEXUS_LLAMA_FLASH_ATTN="${NEXUS_LLAMA_FLASH_ATTN:-}"; fi
+_NEXUS_CFG_REASONING_FORMAT="{{REASONING_FORMAT}}"
+if [ -n "$_NEXUS_CFG_REASONING_FORMAT" ]; then export NEXUS_LLAMA_REASONING_FORMAT="$_NEXUS_CFG_REASONING_FORMAT"; else export NEXUS_LLAMA_REASONING_FORMAT="${NEXUS_LLAMA_REASONING_FORMAT:-}"; fi
+_NEXUS_CFG_REASONING_EFFORT="{{REASONING_EFFORT}}"
+if [ -n "$_NEXUS_CFG_REASONING_EFFORT" ]; then export NEXUS_LLAMA_REASONING_EFFORT="$_NEXUS_CFG_REASONING_EFFORT"; else export NEXUS_LLAMA_REASONING_EFFORT="${NEXUS_LLAMA_REASONING_EFFORT:-}"; fi
+_NEXUS_CFG_REASONING_BUDGET="{{REASONING_BUDGET}}"
+if [ -n "$_NEXUS_CFG_REASONING_BUDGET" ]; then export NEXUS_LLAMA_REASONING_BUDGET="$_NEXUS_CFG_REASONING_BUDGET"; else export NEXUS_LLAMA_REASONING_BUDGET="${NEXUS_LLAMA_REASONING_BUDGET:-}"; fi
 export NEXUS_REQUIRED_DISK_GB="{{REQUIRED_DISK_GB}}" NEXUS_CURRENT_REPO="{{MODEL_ID}}"
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
@@ -167,9 +177,86 @@ if __nexus_llama_server_usable; then
   echo "[星穹GGUF] 探测加速设备列表："
   llama-server --list-devices 2>/dev/null | head -n 6 || true
   LLAMA_HELP="$(llama-server --help 2>&1 || true)"
-  LLAMA_EXTRA_FLAGS=("-np" "1")
+
+  # 按显式覆盖或显卡物理显存余量安全决策并发槽位（-np）与有效总上下文（-c），防止爆显存或切碎大上下文。
+  _nexus_effective_ctx="${NEXUS_GGUF_CTX:-16384}"
+  _nexus_np="1"
+  _nexus_raw_np="${NEXUS_LLAMA_PARALLEL:-}"
+  case "$_nexus_raw_np" in
+    ""|auto|AUTO|0)
+      _gpu_csv="$(nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)"
+      _gpu_tot="$(printf '%s' "$_gpu_csv" | awk -F',' '{gsub(/[^0-9]/,"",$1); print $1}')"
+      _gpu_free="$(printf '%s' "$_gpu_csv" | awk -F',' '{gsub(/[^0-9]/,"",$2); print $2}')"
+      _w_bytes="${NEXUS_LLAMA_MOCK_WEIGHT_BYTES:-}"
+      if [ -z "$_w_bytes" ]; then
+        _w_bytes="$(stat -c%s "$LOCAL_GGUF" 2>/dev/null || wc -c < "$LOCAL_GGUF" 2>/dev/null || echo 0)"
+      fi
+      _w_bytes="${_w_bytes//[^0-9]/}"
+      : "${_w_bytes:=0}"
+      _w_mib=$(( _w_bytes / 1048576 ))
+      if [ -n "$_gpu_tot" ] && [ -n "$_gpu_free" ] && [ "$_gpu_tot" -ge 48000 ] && [ "$_gpu_free" -ge 40000 ]; then
+        _net_free_mib=$(( _gpu_free - _w_mib ))
+        if [ "$_nexus_effective_ctx" -ge 2048 ] && [ "$_nexus_effective_ctx" -le 32768 ] && [ "$_net_free_mib" -ge 20480 ]; then
+          _nexus_np="2"
+          _nexus_effective_ctx=$(( _nexus_effective_ctx * 2 ))
+        elif [ "$_nexus_effective_ctx" -gt 32768 ] && [ "$_nexus_effective_ctx" -le 65536 ] && [ "$_net_free_mib" -ge 32768 ]; then
+          _nexus_np="2"
+          _nexus_effective_ctx=$(( _nexus_effective_ctx * 2 ))
+        fi
+      fi
+      ;;
+    *[!0-9]*)
+      echo "[星穹GGUF] 警告：忽略非法 NEXUS_LLAMA_PARALLEL 值，已保守回退单槽"
+      _nexus_np="1"
+      ;;
+    *)
+      if [ "$_nexus_raw_np" -ge 1 ] && [ "$_nexus_raw_np" -le 16 ]; then
+        _nexus_np="$_nexus_raw_np"
+      else
+        echo "[星穹GGUF] 警告：NEXUS_LLAMA_PARALLEL 越界（允许 1..16），已保守回退单槽"
+        _nexus_np="1"
+      fi
+      ;;
+  esac
+  LLAMA_EXTRA_FLAGS=("-np" "$_nexus_np")
+  echo "[星穹GGUF] 并发槽位与上下文规划：-np=${_nexus_np}，总上下文 -c=${_nexus_effective_ctx}"
+
+  # 按 --help 能力探测自动开启闪存注意力（支持新版 -fa on/off/auto 与旧版布尔 -fa，保留 NEXUS_LLAMA_FLASH_ATTN=off 逃生口）。
+  _fa_help="$(printf "%s" "$LLAMA_HELP" | grep -A 2 -E '(^|[[:space:],])(-fa|--flash-attn)([[:space:]=,\[]|$)' || true)"
+  if [ -n "$_fa_help" ]; then
+    _fa_req="$(printf '%s' "${NEXUS_LLAMA_FLASH_ATTN:-}" | tr '[:upper:]' '[:lower:]')"
+    _fa_takes_arg=0
+    if printf "%s" "$_fa_help" | grep -qiE '(on\|off|\[on|\{on|\bauto\b)'; then
+      _fa_takes_arg=1
+    fi
+    case "$_fa_req" in
+      off|0|false)
+        if [ "$_fa_takes_arg" = "1" ]; then
+          LLAMA_EXTRA_FLAGS+=("-fa" "off")
+        fi
+        ;;
+      auto)
+        if [ "$_fa_takes_arg" = "1" ]; then
+          LLAMA_EXTRA_FLAGS+=("-fa" "auto")
+        else
+          LLAMA_EXTRA_FLAGS+=("-fa")
+        fi
+        ;;
+      ""|on|1|true)
+        if [ "$_fa_takes_arg" = "1" ]; then
+          LLAMA_EXTRA_FLAGS+=("-fa" "on")
+        else
+          LLAMA_EXTRA_FLAGS+=("-fa")
+        fi
+        ;;
+    esac
+  fi
+
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--metrics"; then
     LLAMA_EXTRA_FLAGS+=("--metrics")
+  fi
+  if printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])--slots([[:space:]=,]|$)'; then
+    LLAMA_EXTRA_FLAGS+=("--slots")
   fi
   if [ "${NEXUS_GGUF_DISABLE_JINJA:-0}" != "1" ]; then
     if printf "%s" "$LLAMA_HELP" | grep -q -- "--jinja"; then
@@ -182,16 +269,53 @@ if __nexus_llama_server_usable; then
     LLAMA_EXTRA_FLAGS+=("--chat-template=${NEXUS_GGUF_CHAT_TEMPLATE}")
   fi
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--reasoning-format"; then
-    _rf_help="$(printf "%s" "$LLAMA_HELP" | grep -A 4 -- "--reasoning-format" || true)"
-    if printf "%s" "$_rf_help" | grep -qiE '(^|[^a-z0-9_-])auto([^a-z0-9_-]|$)'; then
-      LLAMA_EXTRA_FLAGS+=("--reasoning-format" "auto")
-    elif printf "%s" "$_rf_help" | grep -qiE '(^|[^a-z0-9_-])deepseek([^a-z0-9_-]|$)'; then
-      LLAMA_EXTRA_FLAGS+=("--reasoning-format" "deepseek")
-    fi
+    _rf_override="$(printf '%s' "${NEXUS_LLAMA_REASONING_FORMAT:-}" | tr '[:upper:]' '[:lower:]')"
+    case "$_rf_override" in
+      auto|deepseek|deepseek-legacy|none)
+        LLAMA_EXTRA_FLAGS+=("--reasoning-format" "$_rf_override")
+        ;;
+      "")
+        _rf_help="$(printf "%s" "$LLAMA_HELP" | grep -A 4 -- "--reasoning-format" || true)"
+        if printf "%s" "$_rf_help" | grep -qiE '(^|[^a-z0-9_-])auto([^a-z0-9_-]|$)'; then
+          LLAMA_EXTRA_FLAGS+=("--reasoning-format" "auto")
+        elif printf "%s" "$_rf_help" | grep -qiE '(^|[^a-z0-9_-])deepseek([^a-z0-9_-]|$)'; then
+          LLAMA_EXTRA_FLAGS+=("--reasoning-format" "deepseek")
+        fi
+        ;;
+      *)
+        echo "[星穹GGUF] 警告：忽略非法 NEXUS_LLAMA_REASONING_FORMAT 覆盖值"
+        ;;
+    esac
+  fi
+  if [ -n "${NEXUS_LLAMA_REASONING_EFFORT:-}" ]; then
+    _re_val="$(printf '%s' "${NEXUS_LLAMA_REASONING_EFFORT}" | tr '[:upper:]' '[:lower:]')"
+    case "$_re_val" in
+      low|medium|high|xhigh|minimal|none)
+        if printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])--reasoning-effort([[:space:]=,]|$)'; then
+          LLAMA_EXTRA_FLAGS+=("--reasoning-effort" "$_re_val")
+        else
+          echo "[星穹GGUF] 提示：当前 llama-server 不支持 --reasoning-effort，已安全跳过"
+        fi
+        ;;
+    esac
+  fi
+  if [ -n "${NEXUS_LLAMA_REASONING_BUDGET:-}" ]; then
+    _rb_val="${NEXUS_LLAMA_REASONING_BUDGET}"
+    case "$_rb_val" in
+      -1|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9])
+        if [ "$_rb_val" -ge -1 ] && [ "$_rb_val" -le 131072 ]; then
+          if printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])--reasoning-budget([[:space:]=,]|$)'; then
+            LLAMA_EXTRA_FLAGS+=("--reasoning-budget" "$_rb_val")
+          else
+            echo "[星穹GGUF] 提示：当前 llama-server 不支持 --reasoning-budget，已安全跳过"
+          fi
+        fi
+        ;;
+    esac
   fi
   echo "[星穹GGUF] 启动附加参数：${LLAMA_EXTRA_FLAGS[*]}"
   unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
-  exec llama-server -m "$LOCAL_GGUF" --alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" -c "$NEXUS_GGUF_CTX" -ngl "$NEXUS_GGUF_NGL" "${LLAMA_EXTRA_FLAGS[@]}"
+  exec llama-server -m "$LOCAL_GGUF" --alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" -c "$_nexus_effective_ctx" -ngl "$NEXUS_GGUF_NGL" "${LLAMA_EXTRA_FLAGS[@]}"
 else
   echo "[功能告警] 已回退至 llama-cpp-python 服务端，原生 Jinja 工具模板解析不可用；已尝试启用 chatml-function-calling 兼容模式"
   PY_LLAMA_FLAGS=()

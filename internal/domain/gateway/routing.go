@@ -16,6 +16,7 @@ import (
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/ledger"
 )
 
 // protocolToModality 将部署表中的 gateway_protocol 归一化为四大标准模态之一。
@@ -225,8 +226,220 @@ func (s *Service) touchCircuitEpochLocked(nodeID string, now time.Time) {
 	s.circuitEpochUpdatedAt[nodeID] = now
 }
 
+// deploymentCircuitKey 为候选部署生成稳定的部署级隔离键（优先使用精确 deployment_id，缺失时回落 node_id+端口或模型名）。
+func deploymentCircuitKey(t RouteTarget) string {
+	if depID := strings.TrimSpace(t.DeploymentID); depID != "" {
+		return depID
+	}
+	nid := strings.TrimSpace(t.NodeID)
+	if nid == "" {
+		return ""
+	}
+	if ep := strings.TrimSpace(t.EndpointURL); ep != "" {
+		if u, err := url.Parse(ep); err == nil && u.Host != "" {
+			return nid + "|" + strings.ToLower(u.Host)
+		}
+	}
+	if m := strings.ToLower(strings.TrimSpace(t.ModelName)); m != "" {
+		return nid + "|" + m
+	}
+	return nid
+}
+
+// IsDeploymentCircuitOpen 判断目标部署当前是否处于部署级熔断冷却期内（与节点级熔断严格解耦，绝不连坐同卡其他模型）。
+func (s *Service) IsDeploymentCircuitOpen(depKey string) bool {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" {
+		return false
+	}
+	now := time.Now()
+	s.circuitMu.RLock()
+	defer s.circuitMu.RUnlock()
+	st, ok := s.depCircuits[cleanKey]
+	if !ok || st == nil {
+		return false
+	}
+	return !st.openUntil.IsZero() && now.Before(st.openUntil)
+}
+
+// deploymentCircuitOpenUntil 返回目标部署熔断截止时间（用于在全池部署熔断时挑选最早到期的保底探测目标）。
+func (s *Service) deploymentCircuitOpenUntil(depKey string) time.Time {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" {
+		return time.Time{}
+	}
+	s.circuitMu.RLock()
+	defer s.circuitMu.RUnlock()
+	if st, ok := s.depCircuits[cleanKey]; ok && st != nil {
+		return st.openUntil
+	}
+	return time.Time{}
+}
+
+// IsDeploymentSoftPenalized 判断目标部署是否处于近期 500 错误软降权退避窗口内。
+func (s *Service) IsDeploymentSoftPenalized(depKey string) bool {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" {
+		return false
+	}
+	now := time.Now()
+	s.circuitMu.RLock()
+	defer s.circuitMu.RUnlock()
+	entry, ok := s.depSoftPenalty[cleanKey]
+	if !ok || entry.until.IsZero() {
+		return false
+	}
+	return now.Before(entry.until)
+}
+
+// recordDeploymentSoftPenalty 为刚发生上游 500 的部署施加短期软降权窗口，打破 cache_aware 同前缀重试死锁。
+func (s *Service) recordDeploymentSoftPenalty(depKey, nodeID string, d time.Duration) {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" {
+		return
+	}
+	if d <= 0 {
+		d = defaultDeploymentSoftPenaltyDuration
+	}
+	until := time.Now().Add(d)
+	s.circuitMu.Lock()
+	if s.depSoftPenalty == nil {
+		s.depSoftPenalty = make(map[string]depSoftPenaltyEntry)
+	}
+	if prev, ok := s.depSoftPenalty[cleanKey]; !ok || until.After(prev.until) {
+		s.depSoftPenalty[cleanKey] = depSoftPenaltyEntry{nodeID: strings.TrimSpace(nodeID), until: until}
+	}
+	s.circuitMu.Unlock()
+}
+
+// recordDeploymentEngineFailure 记录明确的引擎解析/运行时崩溃 500（如 peg-native/NaN/GGML_ASSERT/CUDA error）：
+// 首次即施加短期软降权，连续达部署级阈值（min(2, cfg.CircuitBreakerThreshold)）后隔离熔断该部署，绝不连坐整张显卡节点。
+func (s *Service) recordDeploymentEngineFailure(ctx context.Context, depKey, nodeID, reason string) bool {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" {
+		return false
+	}
+	cfgCtx := context.Background()
+	if ctx != nil {
+		cfgCtx = context.WithoutCancel(ctx)
+	}
+	cfg, _ := s.GetConfig(cfgCtx)
+	depThreshold := min(2, max(1, cfg.CircuitBreakerThreshold))
+	cooldown := time.Duration(max(5, cfg.CircuitBreakerCooldownSeconds)) * time.Second
+
+	now := time.Now()
+	s.circuitMu.Lock()
+	defer s.circuitMu.Unlock()
+	if s.depCircuits == nil {
+		s.depCircuits = make(map[string]*depCircuitState)
+	}
+	if s.depSoftPenalty == nil {
+		s.depSoftPenalty = make(map[string]depSoftPenaltyEntry)
+	}
+	s.depSoftPenalty[cleanKey] = depSoftPenaltyEntry{
+		nodeID: strings.TrimSpace(nodeID),
+		until:  now.Add(defaultDeploymentSoftPenaltyDuration),
+	}
+	st, ok := s.depCircuits[cleanKey]
+	if !ok || st == nil {
+		st = &depCircuitState{nodeID: strings.TrimSpace(nodeID)}
+		s.depCircuits[cleanKey] = st
+	}
+	if st.nodeID == "" {
+		st.nodeID = strings.TrimSpace(nodeID)
+	}
+	if !st.openUntil.IsZero() && now.Before(st.openUntil) {
+		st.lastFailureAt = now
+		st.lastErrText = RedactSecretText(reason)
+		return true
+	}
+	if (!st.openUntil.IsZero() && !now.Before(st.openUntil)) ||
+		(!st.lastFailureAt.IsZero() && now.Sub(st.lastFailureAt) >= cooldown) {
+		st.failures = 0
+		st.openUntil = time.Time{}
+	}
+	st.failures++
+	st.lastFailureAt = now
+	st.lastErrText = RedactSecretText(reason)
+	if st.failures >= depThreshold {
+		st.openUntil = now.Add(cooldown)
+		return true
+	}
+	return false
+}
+
+// recordDeploymentGeneric500 记录通用未知 HTTP 500：
+// 单节点场景严格遵循 BUG-87（不触发部署级与节点级熔断）；
+// 多候选场景下累加连续通用 500 计数并施加软降权，连续达阈值后隔离熔断故障部署并允许立即故障转移至健康备节点。
+func (s *Service) recordDeploymentGeneric500(ctx context.Context, depKey, nodeID, reason string, hasAlternatives bool) bool {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" || !hasAlternatives {
+		return false
+	}
+	cfgCtx := context.Background()
+	if ctx != nil {
+		cfgCtx = context.WithoutCancel(ctx)
+	}
+	cfg, _ := s.GetConfig(cfgCtx)
+	threshold := max(1, cfg.CircuitBreakerThreshold)
+	cooldown := time.Duration(max(5, cfg.CircuitBreakerCooldownSeconds)) * time.Second
+
+	now := time.Now()
+	s.circuitMu.Lock()
+	defer s.circuitMu.Unlock()
+	if s.dep500Streaks == nil {
+		s.dep500Streaks = make(map[string]*dep500Streak)
+	}
+	if s.depSoftPenalty == nil {
+		s.depSoftPenalty = make(map[string]depSoftPenaltyEntry)
+	}
+	s.depSoftPenalty[cleanKey] = depSoftPenaltyEntry{
+		nodeID: strings.TrimSpace(nodeID),
+		until:  now.Add(defaultDeploymentSoftPenaltyDuration),
+	}
+	streak, ok := s.dep500Streaks[cleanKey]
+	if !ok || streak == nil {
+		streak = &dep500Streak{nodeID: strings.TrimSpace(nodeID)}
+		s.dep500Streaks[cleanKey] = streak
+	}
+	if !streak.lastAt.IsZero() && now.Sub(streak.lastAt) >= cooldown {
+		streak.count = 0
+	}
+	streak.count++
+	streak.lastAt = now
+	if streak.count >= threshold {
+		if s.depCircuits == nil {
+			s.depCircuits = make(map[string]*depCircuitState)
+		}
+		st, exists := s.depCircuits[cleanKey]
+		if !exists || st == nil {
+			st = &depCircuitState{nodeID: strings.TrimSpace(nodeID)}
+			s.depCircuits[cleanKey] = st
+		}
+		st.failures = streak.count
+		st.lastFailureAt = now
+		st.lastErrText = RedactSecretText(reason)
+		st.openUntil = now.Add(cooldown)
+		return true
+	}
+	return false
+}
+
+// recordDeploymentSuccess 在目标部署成功响应后立即清零其部署级熔断、软降权与连续 500 计数。
+func (s *Service) recordDeploymentSuccess(depKey string) {
+	cleanKey := strings.TrimSpace(depKey)
+	if cleanKey == "" {
+		return
+	}
+	s.circuitMu.Lock()
+	delete(s.depCircuits, cleanKey)
+	delete(s.depSoftPenalty, cleanKey)
+	delete(s.dep500Streaks, cleanKey)
+	s.circuitMu.Unlock()
+}
+
 // ResetCircuitBreakersLocal 仅复位当前进程内存中的指定节点或全池熔断状态（不触发集群广播，供远端广播接收侧使用）。
-// 每次复位均递增代际号，彻底阻止飞行中旧失败撤销本次手动复位。
+// 每次复位均递增代际号，彻底阻止飞行中旧失败撤销本次手动复位，并同步清理关联的部署级熔断与软降权状态。
 func (s *Service) ResetCircuitBreakersLocal(nodeID string) (int, []string) {
 	cleanID := strings.TrimSpace(nodeID)
 	now := time.Now()
@@ -240,6 +453,21 @@ func (s *Service) ResetCircuitBreakersLocal(nodeID string) (int, []string) {
 			delete(s.circuits, cleanID)
 			cleared = 1
 		}
+		for dk, st := range s.depCircuits {
+			if dk == cleanID || (st != nil && st.nodeID == cleanID) {
+				delete(s.depCircuits, dk)
+			}
+		}
+		for dk, entry := range s.depSoftPenalty {
+			if dk == cleanID || entry.nodeID == cleanID {
+				delete(s.depSoftPenalty, dk)
+			}
+		}
+		for dk, streak := range s.dep500Streaks {
+			if dk == cleanID || (streak != nil && streak.nodeID == cleanID) {
+				delete(s.dep500Streaks, dk)
+			}
+		}
 	} else {
 		s.circuitGlobalEpoch++
 		cleared = len(s.circuits)
@@ -248,6 +476,9 @@ func (s *Service) ResetCircuitBreakersLocal(nodeID string) (int, []string) {
 			s.touchCircuitEpochLocked(nid, now)
 		}
 		clear(s.circuits)
+		clear(s.depCircuits)
+		clear(s.depSoftPenalty)
+		clear(s.dep500Streaks)
 	}
 	s.circuitMu.Unlock()
 	return cleared, s.OpenCircuitNodes()
@@ -315,6 +546,42 @@ func (s *Service) PruneStaleNodeStates(activeNodeIDs map[string]struct{}, now ti
 		if updatedAt, ok := s.circuitEpochUpdatedAt[nid]; !ok || updatedAt.Before(circuitCutoff) {
 			delete(s.circuitNodeResetEpoch, nid)
 			delete(s.circuitEpochUpdatedAt, nid)
+		}
+	}
+	// 同步回收已下线节点对应的过期部署级熔断、软降权与连续 500 状态，防止长期换卡内存慢漏。
+	for dk, st := range s.depCircuits {
+		if st == nil {
+			delete(s.depCircuits, dk)
+			continue
+		}
+		if _, active := activeNodeIDs[st.nodeID]; active {
+			continue
+		}
+		if !st.openUntil.IsZero() && now.Before(st.openUntil) {
+			continue
+		}
+		if st.lastFailureAt.IsZero() || st.lastFailureAt.Before(circuitCutoff) {
+			delete(s.depCircuits, dk)
+		}
+	}
+	for dk, entry := range s.depSoftPenalty {
+		if now.After(entry.until) {
+			delete(s.depSoftPenalty, dk)
+			continue
+		}
+		if entry.nodeID != "" {
+			if _, active := activeNodeIDs[entry.nodeID]; !active && entry.until.Before(now) {
+				delete(s.depSoftPenalty, dk)
+			}
+		}
+	}
+	for dk, streak := range s.dep500Streaks {
+		if streak == nil || streak.lastAt.Before(circuitCutoff) {
+			delete(s.dep500Streaks, dk)
+			continue
+		}
+		if _, active := activeNodeIDs[streak.nodeID]; !active && streak.lastAt.Before(circuitCutoff) {
+			delete(s.dep500Streaks, dk)
 		}
 	}
 	s.circuitMu.Unlock()
@@ -525,18 +792,104 @@ func strategyNeedsAvgLatency(strategy string) bool {
 	}
 }
 
+// strategyNeedsDeploymentSpeed 判断指定路由策略是否需要参考部署级解码吞吐速率（timings_generation_tps）以感知异构快慢卡。
+func strategyNeedsDeploymentSpeed(strategy string) bool {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "cache_aware", "least_inflight", "lowest_latency":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseDeploymentRuntimeHints 从部署 params_json 与配方 workflow_json 推断上游引擎类型及并行槽位数。
+func parseDeploymentRuntimeHints(modelName, paramsRaw, workflowRaw string, wf map[string]any) (engineType string, parallelSlots int) {
+	if wf == nil {
+		if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+			_ = json.Unmarshal([]byte(trimmed), &wf)
+		}
+	}
+	if wf != nil {
+		engineType = normalizeEngineType(workflowString(wf, "engine"))
+	}
+	readParallel := func(m map[string]any) (slots int, declared bool) {
+		if m == nil {
+			return 0, false
+		}
+		for _, k := range []string{"parallel_slots", "parallel", "np"} {
+			v, exists := m[k]
+			if !exists || v == nil {
+				continue
+			}
+			if s, ok := v.(string); ok {
+				low := strings.ToLower(strings.TrimSpace(s))
+				if low == "" {
+					continue
+				}
+				if low == "auto" {
+					return 0, true
+				}
+			}
+			if n, ok := parseOptionalInt(v); ok && n > 0 {
+				return n, true
+			}
+		}
+		return 0, false
+	}
+	var params map[string]any
+	paramsDeclaredSlots := false
+	if trimmed := strings.TrimSpace(paramsRaw); trimmed != "" && trimmed != "{}" {
+		if json.Unmarshal([]byte(trimmed), &params) == nil && params != nil {
+			parallelSlots, paramsDeclaredSlots = readParallel(params)
+			if engineType == "" {
+				if qt, _ := params["quant_tag"].(string); strings.TrimSpace(qt) != "" {
+					engineType = "llama-server"
+				}
+			}
+		}
+	}
+	if !paramsDeclaredSlots && parallelSlots <= 0 && wf != nil {
+		parallelSlots, _ = readParallel(wf)
+	}
+	if engineType == "" && strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), "gguf") {
+		engineType = "llama-server"
+	}
+	// llama-server 启动器默认单槽串行（-np 1），未显式声明多槽时按单槽标记，供 cache_aware 及时溢出。
+	if parallelSlots <= 0 && engineType == "llama-server" {
+		parallelSlots = 1
+	}
+	return engineType, parallelSlots
+}
+
 // loadActiveDeployments 查询当前模式下全部在线运行中且绑定健康节点的部署记录（保持旧签名，加载平均延迟供外部调用方使用）。
 func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, error) {
-	return s.loadActiveDeploymentsWithLatency(ctx, true)
+	return s.loadActiveDeploymentsWithMetrics(ctx, true, false)
 }
 
 func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLatency bool) ([]RouteTarget, error) {
+	return s.loadActiveDeploymentsWithMetrics(ctx, needLatency, false)
+}
+
+func (s *Service) loadActiveDeploymentsWithMetrics(ctx context.Context, needLatency, needSpeed bool) ([]RouteTarget, error) {
 	mode := string(s.RuntimeMode(ctx))
 	binding, fixed := ctx.Value(fixedBindingContextKey{}).(fixedBinding)
-	// 先独立读取近 24 小时节点平均延迟并关闭结果集，严禁在单连接池（SetMaxOpenConns=1）下嵌套查询造成死锁。
+	// 先独立读取近 24 小时节点平均延迟与部署解码速度并关闭结果集，严禁在单连接池（SetMaxOpenConns=1）下嵌套查询造成死锁。
 	var avgMap map[string]float64
 	if needLatency {
 		avgMap = s.loadNodeAvgLatencyMap(ctx, mode)
+	}
+	var speedMap map[string]float64
+	if needSpeed {
+		speedMap = s.loadDeploymentSpeedMap(ctx, mode)
+	}
+	// 先独立读取账号有效余额快照（扣已确认过期批次、排除未上报余额与禁用账号），供 highest_balance 路由准确排序。
+	effectiveBalanceMap := make(map[string]float64)
+	if balViews, balErr := ledger.ReadAccountBalances(ctx, s.store.Reader(), time.Now().UTC(), ""); balErr == nil {
+		for _, bv := range balViews {
+			if bv.CUBalanceReported && bv.Status != "frozen" && bv.Status != "paused" && bv.Status != "disabled" && bv.Status != "expired" {
+				effectiveBalanceMap[bv.ID] = bv.CUBalance
+			}
+		}
 	}
 
 	rows, err := s.store.Reader().QueryContext(
@@ -544,12 +897,11 @@ func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLate
 		`SELECT d.id, d.node_id, COALESCE(n.name, d.node_name), COALESCE(n.gpu_type, ''),
 		        d.model_name, d.gateway_protocol,
 		        COALESCE(NULLIF(n.endpoint_url, ''), NULLIF(n.proxy_url, ''), NULLIF(d.access_url, ''), ''),
-		        COALESCE(n.cu_per_hour, 0.0), COALESCE(a.cu_balance, 0.0),
+		        COALESCE(n.cu_per_hour, 0.0), COALESCE(n.account_id, ''), COALESCE(a.cu_balance, 0.0),
 		        COALESCE(d.runtime_tuning_json, '{}'),
+		        COALESCE(d.params_json, '{}'),
 		        COALESCE(r.id, ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''),
-		        CASE WHEN LOWER(COALESCE(d.gateway_protocol, '')) IN ('openai-audio','audio','audio-speech','audio-transcriptions','openai-transcription','openai-audio-transcriptions')
-		             THEN COALESCE(r.workflow_json, '{}')
-		             ELSE '{}' END
+		        COALESCE(r.workflow_json, '{}')
 		 FROM recipe_deployments d
 		 INNER JOIN pool_nodes n ON n.id = d.node_id
 		 LEFT JOIN accounts a ON a.id = n.account_id
@@ -573,15 +925,18 @@ func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLate
 	}
 	for rows.Next() {
 		var t RouteTarget
-		var tuningRaw, recipeID, recipeCategory, workflowRaw string
+		var accountID, tuningRaw, paramsRaw, recipeID, recipeCategory, workflowRaw string
 		var recipeBuiltin int
 		if scanErr := rows.Scan(
 			&t.DeploymentID, &t.NodeID, &t.NodeName, &t.GPUType,
 			&t.ModelName, &t.GatewayProtocol, &t.EndpointURL,
-			&t.CUPerHour, &t.AccountBalance, &tuningRaw,
+			&t.CUPerHour, &accountID, &t.AccountBalance, &tuningRaw, &paramsRaw,
 			&recipeID, &recipeBuiltin, &recipeCategory, &workflowRaw,
 		); scanErr != nil {
 			return nil, scanErr
+		}
+		if strings.TrimSpace(accountID) != "" {
+			t.AccountBalance = effectiveBalanceMap[accountID]
 		}
 		if shouldPrune && t.NodeID != "" {
 			activeNodeIDs[t.NodeID] = struct{}{}
@@ -591,19 +946,23 @@ func (s *Service) loadActiveDeploymentsWithLatency(ctx context.Context, needLate
 			continue
 		}
 		t.Modality = protocolToModality(t.GatewayProtocol)
+		var wf map[string]any
+		if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
+			_ = json.Unmarshal([]byte(trimmed), &wf)
+		}
 		if t.Modality == "audio" {
-			var wf map[string]any
-			if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
-				_ = json.Unmarshal([]byte(trimmed), &wf)
-			}
 			t.builtinAudio = isManagedSpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
 			t.builtinSpeechOnly = isBuiltinLegacySpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
 		}
+		t.EngineType, t.ParallelSlots = parseDeploymentRuntimeHints(t.ModelName, paramsRaw, workflowRaw, wf)
 		if avgMap != nil {
 			t.AvgLatencyMS = avgMap[t.NodeID]
 		}
 		if t.AvgLatencyMS <= 0 {
 			t.AvgLatencyMS = 100.0
+		}
+		if speedMap != nil {
+			t.GenerationTPS = speedMap[t.DeploymentID]
 		}
 		if trimmed := strings.TrimSpace(tuningRaw); trimmed != "" && trimmed != "{}" {
 			var parsed RuntimeTuning
@@ -792,12 +1151,82 @@ func workflowBool(wf map[string]any, key string) bool {
 	}
 }
 
-// InvalidateLatencyCache 清除节点平均延迟短时缓存并推进版本号，防止在途慢聚合回填覆盖新状态。
+// InvalidateLatencyCache 清除节点平均延迟与部署解码速度短时缓存并推进版本号，防止在途慢聚合回填覆盖新状态。
 func (s *Service) InvalidateLatencyCache() {
 	s.latencyMu.Lock()
 	s.latencyVersion++
 	clear(s.latencyCache)
 	s.latencyMu.Unlock()
+
+	s.speedMu.Lock()
+	s.speedVersion++
+	clear(s.speedCache)
+	s.speedMu.Unlock()
+}
+
+// loadDeploymentSpeedMap 返回只读不可变的部署近 24 小时平均解码速率（词元/秒）映射，
+// 带 20 秒内存微缓存与 singleflight 回源合并，供异构快慢卡路由感知使用。
+func (s *Service) loadDeploymentSpeedMap(ctx context.Context, mode string) map[string]float64 {
+	if s == nil || s.store == nil || s.store.Reader() == nil {
+		return map[string]float64{}
+	}
+	now := time.Now()
+	s.speedMu.RLock()
+	if entry, ok := s.speedCache[mode]; ok && now.Sub(entry.fetchedAt) < defaultLatencyCacheTTL {
+		vals := entry.values
+		s.speedMu.RUnlock()
+		return vals
+	}
+	ver := s.speedVersion
+	s.speedMu.RUnlock()
+
+	val, _, _ := s.speedFlights.Do(fmt.Sprintf("%s:%d", mode, ver), func() (any, error) {
+		queryCtx := context.Background()
+		if ctx != nil {
+			queryCtx = context.WithoutCancel(ctx)
+		}
+		queryCtx, cancel := context.WithTimeout(queryCtx, 5*time.Second)
+		defer cancel()
+
+		res := make(map[string]float64)
+		cutoff := time.Now().UTC().Add(-24 * time.Hour).Format("2006-01-02T15:04:05Z")
+		rows, err := s.store.Reader().QueryContext(
+			queryCtx,
+			`SELECT timings_deployment_id, AVG(timings_generation_tps)
+			 FROM gateway_requests
+			 WHERE mode = ? AND status_code >= 200 AND status_code < 400
+			   AND timings_deployment_id IS NOT NULL
+			   AND timings_generation_tps IS NOT NULL
+			   AND timings_generation_tps > 0
+			   AND created_at >= ?
+			 GROUP BY timings_deployment_id`,
+			mode, cutoff,
+		)
+		if err != nil {
+			return res, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var depID string
+			var avgTPS float64
+			if rows.Scan(&depID, &avgTPS) == nil && depID != "" && avgTPS > 0 {
+				res[depID] = avgTPS
+			}
+		}
+		s.speedMu.Lock()
+		if s.speedVersion == ver {
+			if s.speedCache == nil {
+				s.speedCache = make(map[string]nodeLatencyCacheEntry)
+			}
+			s.speedCache[mode] = nodeLatencyCacheEntry{values: res, fetchedAt: time.Now()}
+		}
+		s.speedMu.Unlock()
+		return res, nil
+	})
+	if m, ok := val.(map[string]float64); ok {
+		return m
+	}
+	return map[string]float64{}
 }
 
 // loadNodeAvgLatencyMap 返回只读不可变的节点近 24 小时平均延迟映射（调用方严禁修改返回 map），
@@ -870,7 +1299,11 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 }
 
 func (s *Service) resolveModelTargetsWithAffinity(ctx context.Context, cfg GatewayConfig, modelName, requestedModality string, allowed []string, affinityKey string) ([]RouteTarget, string, error) {
-	all, err := s.loadActiveDeploymentsWithLatency(ctx, strategyNeedsAvgLatency(cfg.RoutingStrategy))
+	all, err := s.loadActiveDeploymentsWithMetrics(
+		ctx,
+		strategyNeedsAvgLatency(cfg.RoutingStrategy),
+		strategyNeedsDeploymentSpeed(cfg.RoutingStrategy),
+	)
 	if err != nil {
 		return nil, cfg.RoutingStrategy, err
 	}
@@ -961,14 +1394,38 @@ func (s *Service) resolveModelTargetsWithAffinity(ctx context.Context, cfg Gatew
 		}
 	}
 
-	healthy := make([]RouteTarget, 0, len(sameModMatched))
+	nodeHealthy := make([]RouteTarget, 0, len(sameModMatched))
 	for _, t := range sameModMatched {
 		if !s.IsCircuitOpen(t.NodeID) {
-			healthy = append(healthy, t)
+			nodeHealthy = append(nodeHealthy, t)
 		}
 	}
-	if len(healthy) == 0 {
+	if len(nodeHealthy) == 0 {
 		return nil, cfg.RoutingStrategy, ErrNoHealthyNodes
+	}
+
+	// 部署级熔断隔离：优先排除处于部署级熔断冷却期的故障副本；
+	// 若同模型所有副本均仅触发部署级熔断（节点本身健康），放行冷却最早到期的 1 个副本作保底探测，避免单副本永久黑洞成 503。
+	healthy := make([]RouteTarget, 0, len(nodeHealthy))
+	depBlocked := make([]RouteTarget, 0)
+	for _, t := range nodeHealthy {
+		if s.IsDeploymentCircuitOpen(deploymentCircuitKey(t)) {
+			depBlocked = append(depBlocked, t)
+			continue
+		}
+		healthy = append(healthy, t)
+	}
+	if len(healthy) == 0 && len(depBlocked) > 0 {
+		bestIdx := 0
+		bestUntil := s.deploymentCircuitOpenUntil(deploymentCircuitKey(depBlocked[0]))
+		for i := 1; i < len(depBlocked); i++ {
+			until := s.deploymentCircuitOpenUntil(deploymentCircuitKey(depBlocked[i]))
+			if until.Before(bestUntil) {
+				bestIdx = i
+				bestUntil = until
+			}
+		}
+		healthy = append(healthy, depBlocked[bestIdx])
 	}
 
 	ordered := s.orderTargetsWithAffinity(healthy, cfg.RoutingStrategy, affinityKey)
@@ -1115,7 +1572,7 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 		if len(matched) > 0 {
 			chosen := matched[0]
 			for _, cand := range matched {
-				if !s.IsCircuitOpen(cand.NodeID) {
+				if !s.IsCircuitOpen(cand.NodeID) && !s.IsDeploymentCircuitOpen(deploymentCircuitKey(cand)) {
 					chosen = cand
 					break
 				}

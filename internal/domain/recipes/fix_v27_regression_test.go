@@ -277,11 +277,10 @@ func TestP135AutoSelectionSkipsT4FP8AndPreAdaptsT4Quant(t *testing.T) {
 		}
 	})
 
-	t.Run("T4动态FP8降级试算前置到显存预检之前", func(t *testing.T) {
+	t.Run("T4动态FP8直接架构硬拦截不再降级废弃bitsandbytes", func(t *testing.T) {
 		svc, store, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
 		insertTestNode(t, store, "node-t4-border", "边界 T4", "T4-16GB", 16, 195, "simulation", core.UTCNowISO())
 
-		// 12B 非预量化模型：按 fp8 估算超过 14.72 GB（约 17.5 GB），但降级为 bitsandbytes 4-bit 后约 11.9 GB 可安全放入 T4
 		recDyn12B, err := svc.ImportCustomRecipe(ctx, RecipeImportRequest{
 			Name:            "12B 动态量化模型",
 			Category:        "llm",
@@ -295,35 +294,17 @@ func TestP135AutoSelectionSkipsT4FP8AndPreAdaptsT4Quant(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fp8Need := EstimateDynamicVRAMGB(recDyn12B, mergeRecipeParams(recDyn12B, nil))
-		bnbNeed := EstimateDynamicVRAMGB(recDyn12B, mergeRecipeParams(recDyn12B, map[string]any{"quantization": "bitsandbytes"}))
-		if fp8Need <= 16*VRAMHardLimitRatio || bnbNeed > 16*VRAMHardLimitRatio {
-			t.Fatalf("测试夹具不满足边界条件：fp8=%.2f bnb=%.2f limit=%.2f", fp8Need, bnbNeed, 16*VRAMHardLimitRatio)
+		// S68 废弃 bitsandbytes 降级后，仅存在 T4 时自动选卡与指定 T4 均应明确返回架构不兼容 ErrBadRequest
+		if _, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recDyn12B.ID}, "", "admin"); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("仅 T4 部署动态 FP8 应硬拦截 ErrBadRequest，实际 %v", err)
 		}
-
-		// 自动选卡与指定 T4 均应先降级 bitsandbytes 再检显存并成功部署
-		depAuto, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: recDyn12B.ID}, "", "admin")
-		if err != nil {
-			t.Fatalf("T4 自动选卡应先执行动态 FP8 降级再检显存并放行，实际失败: %v", err)
-		}
-		if toString(depAuto.Params["quantization"]) != "bitsandbytes" {
-			t.Fatalf("T4 自动降级后部署参数应为 bitsandbytes，实际 %q", toString(depAuto.Params["quantization"]))
-		}
-		if !strings.Contains(strings.Join(depAuto.Logs, "\n"), "已降级为 bitsandbytes") {
-			t.Fatalf("部署日志应记录 T4 自动降级提示: %v", depAuto.Logs)
-		}
-
 		t4ID := "node-t4-border"
-		depExplicit, err := svc.DeployRecipe(ctx, RecipeDeployRequest{
-			RecipeID:        recDyn12B.ID,
-			NodeID:          &t4ID,
-			ReplaceExisting: true,
-		}, "", "admin")
-		if err != nil {
-			t.Fatalf("显式指定 T4 部署可降级动态 FP8 模型应放行，实际失败: %v", err)
-		}
-		if toString(depExplicit.Params["quantization"]) != "bitsandbytes" {
-			t.Fatalf("显式指定 T4 降级后参数应为 bitsandbytes，实际 %q", toString(depExplicit.Params["quantization"]))
+		if _, err := svc.DeployRecipe(ctx, RecipeDeployRequest{
+			RecipeID:      recDyn12B.ID,
+			NodeID:        &t4ID,
+			ForceOverride: true,
+		}, "", "admin"); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("显式指定 T4 即便强制覆写部署动态 FP8 也应硬拦截 ErrBadRequest，实际 %v", err)
 		}
 	})
 

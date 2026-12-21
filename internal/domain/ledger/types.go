@@ -53,22 +53,26 @@ type GPUSpendStat struct {
 
 // LedgerSummaryOut 汇总今日已耗、近 30 天每日曲线、总消耗与 live/simulation 双口径对照。
 type LedgerSummaryOut struct {
-	Mode                    string             `json:"mode" doc:"当前统计主口径：live 或 simulation"`
-	Days                    int                `json:"days" doc:"每日曲线窗口天数（默认 30）"`
-	TodayConsumedCU         float64            `json:"today_consumed_cu" doc:"今日（UTC）当前口径累计已耗计算单元"`
-	WindowConsumedCU        float64            `json:"window_consumed_cu" doc:"近 N 天窗口内当前口径累计消耗"`
-	TotalConsumedCU         float64            `json:"total_consumed_cu" doc:"当前口径历史总消耗计算单元"`
-	LiveTotalCU             float64            `json:"live_total_cu" doc:"真实云端（live）历史总消耗（严格独立口径）"`
-	SimulationTotalCU       float64            `json:"simulation_total_cu" doc:"仿真演练（simulation）历史总消耗（严格独立口径）"`
-	TotalCUBalance          float64            `json:"total_cu_balance" doc:"全池非禁用已知余额账号剩余总计算单元（与 /api/accounts 的 total_cu_balance 同源一致）"`
-	TotalCURemaining        float64            `json:"total_cu_remaining" doc:"全池剩余计算单元（与 total_cu_balance 同源同值）"`
-	DispatchableCURemaining float64            `json:"dispatchable_cu_remaining" doc:"可调度健康算力号剩余计算单元（与 /api/accounts 的 usable_cu_balance 同源一致）"`
-	ActiveBurnRatePerHour   float64            `json:"active_burn_rate_per_hour" doc:"当前口径活跃计费显卡每小时燃烧速率"`
-	EstimatedRunwayHours    *float64           `json:"estimated_runway_hours,omitempty" doc:"按当前燃烧率预计剩余续航小时数"`
-	DailyCurve              []DailyCurvePoint  `json:"daily_curve" doc:"连续近 N 天每日算力消耗曲线（空日补零）"`
-	ByAccount               []AccountSpendStat `json:"by_account" doc:"按账号消耗分布"`
-	ByGPU                   []GPUSpendStat     `json:"by_gpu" doc:"按显卡档位消耗分布"`
-	CheckedAt               string             `json:"checked_at" doc:"统计生成时间"`
+	Mode                        string             `json:"mode" doc:"当前统计主口径：live 或 simulation"`
+	Days                        int                `json:"days" doc:"每日曲线窗口天数（默认 30）"`
+	TodayConsumedCU             float64            `json:"today_consumed_cu" doc:"今日（UTC）当前口径累计已耗计算单元"`
+	WindowConsumedCU            float64            `json:"window_consumed_cu" doc:"近 N 天窗口内当前口径累计消耗"`
+	TotalConsumedCU             float64            `json:"total_consumed_cu" doc:"当前口径历史总消耗计算单元"`
+	LiveTotalCU                 float64            `json:"live_total_cu" doc:"真实云端（live）历史总消耗（严格独立口径）"`
+	SimulationTotalCU           float64            `json:"simulation_total_cu" doc:"仿真演练（simulation）历史总消耗（严格独立口径）"`
+	TotalCUBalance              float64            `json:"total_cu_balance" doc:"全池非禁用已知余额账号剩余总计算单元（与 /api/accounts 的 total_cu_balance 同源一致）"`
+	TotalCURemaining            float64            `json:"total_cu_remaining" doc:"全池剩余计算单元（与 total_cu_balance 同源同值）"`
+	DispatchableCURemaining     float64            `json:"dispatchable_cu_remaining" doc:"可调度健康算力号剩余计算单元（与 /api/accounts 的 usable_cu_balance 同源一致）"`
+	ActiveBurnRatePerHour       float64            `json:"active_burn_rate_per_hour" doc:"当前口径活跃计费显卡每小时燃烧速率"`
+	EstimatedRunwayHours        *float64           `json:"estimated_runway_hours,omitempty" doc:"按最快断卡（木桶最短板）计算的预计剩余续航小时数"`
+	MinActiveAccountRunwayHours *float64           `json:"min_active_account_runway_hours,omitempty" doc:"在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）"`
+	ActivePoolRunwayHours       *float64           `json:"active_pool_runway_hours,omitempty" doc:"在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）"`
+	IdleStandbyCUBalance        float64            `json:"idle_standby_cu_balance" doc:"当前无在跑计费卡的可调度账号闲置备用计算单元总量"`
+	RunwayBurnRateCUPerHour     float64            `json:"runway_burn_rate_cu_per_hour" doc:"参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）"`
+	DailyCurve                  []DailyCurvePoint  `json:"daily_curve" doc:"连续近 N 天每日算力消耗曲线（空日补零）"`
+	ByAccount                   []AccountSpendStat `json:"by_account" doc:"按账号消耗分布"`
+	ByGPU                       []GPUSpendStat     `json:"by_gpu" doc:"按显卡档位消耗分布"`
+	CheckedAt                   string             `json:"checked_at" doc:"统计生成时间"`
 }
 
 // LedgerRecordOut 单条算力消耗账单流水。

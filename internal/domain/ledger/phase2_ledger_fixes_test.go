@@ -34,9 +34,9 @@ func TestPhase2AuditFuzzySearchCSVExportPruneAndPreflight(t *testing.T) {
 		t.Fatalf("造测试账号失败: %v", err)
 	}
 	if _, err := env.store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-		('bat-soon', 'acc-p2', 80.0, 80.0, ?, ?, '临期包'),
-		('bat-past', 'acc-p2', 200.0, 200.0, ?, ?, '已过期包')`,
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+		('bat-soon', 'acc-p2', 80.0, 80.0, ?, ?, '临期包', 1),
+		('bat-past', 'acc-p2', 200.0, 200.0, ?, ?, '已过期包', 1)`,
 		nowISO, soonExp, oldISO, pastExp); err != nil {
 		t.Fatalf("造算力批次失败: %v", err)
 	}

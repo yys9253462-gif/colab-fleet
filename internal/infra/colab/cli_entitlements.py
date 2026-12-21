@@ -57,12 +57,12 @@ def usage(client):
     raw = client._issue_request("https://colab.research.google.com/tun/m/ccu-info",
                                 schema=dict, allow_redirects=False)
     result = {}
-    # 保持 CLI 0.8.1 usage 原有两位小数的同步口径。
+    # 全链路保留 4 位小数精度，避免过早截断为两位小数导致账本与燃速校准失真。
     for key in ("currentBalance", "consumptionRateHourly"):
         number = raw[key]
         if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
             raise ValueError()
-        result[key] = round(number, 2)
+        result[key] = round(number, 4)
     count = raw["assignmentsCount"]
     if type(count) is not int or count < 0:
         raise ValueError()

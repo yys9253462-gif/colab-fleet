@@ -264,17 +264,15 @@ func (r publicRuntime) assignmentWithRuntimeID() (ListedAssignment, error) {
 	return item, nil
 }
 
-// Public runtimes include ordinary CPU notebooks and new accelerator SKUs. A
-// missing local hardware baseline must not turn these into a billable T4.
+// PublicHardwareSpec 将公开接口或命令行清单中的加速器名解析为权威硬件规格；
+// 统一经由 LookupGPUSpec 归一化大小写、首尾空白、CPU 别名与张量处理器（V5E1/V6E1/TPU 等），
+// 未知新型加速卡绝不静默回退为收费 T4。
 func (a ListedAssignment) PublicHardwareSpec() GPUSpec {
-	if known, ok := OfficialGPUSpecs[a.Accelerator]; ok {
+	if known, ok := LookupGPUSpec(a.Accelerator); ok {
 		return known
 	}
-	// 命令行清单的无卡会话写作 None；统一成 CPU，与已持卡判定和游离扫描的过滤口径一致。
-	if strings.TrimSpace(a.Accelerator) != "" && IsCPUAccelerator(a.Accelerator) {
-		return GPUSpec{Label: "CPU", Accelerator: "CPU"}
-	}
-	return GPUSpec{Label: a.Accelerator, Accelerator: a.Accelerator}
+	trimmed := strings.TrimSpace(a.Accelerator)
+	return GPUSpec{Label: trimmed, Accelerator: trimmed}
 }
 
 func (c *Client) publicList(ctx context.Context, token string) ([]ListedAssignment, error) {

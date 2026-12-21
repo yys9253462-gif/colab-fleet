@@ -277,6 +277,7 @@ const displayTotals = computed(() => {
   let active = summary.value?.active_balance ?? 0;
   let expiring = summary.value?.expiring_soon_cu ?? 0;
   for (const item of batches.value) {
+    if (item.expiry_confirmed === false) continue;
     const remainingMs = Date.parse(item.expires_at) - clock.value;
     if (!Number.isFinite(remainingMs) || item.remaining_cu <= 0) continue;
     if (remainingMs <= 0) active -= item.remaining_cu;
@@ -291,6 +292,7 @@ const displayTotals = computed(() => {
 });
 
 function isBatchExpired(item: CUBatchOut): boolean {
+  if (item.expiry_confirmed === false) return false;
   const expMs = Date.parse(item.expires_at);
   if (Number.isFinite(expMs)) {
     return expMs <= clock.value;
@@ -349,6 +351,9 @@ function urgencyMeta(item: CUBatchOut): {
   }
   if (item.remaining_cu <= 0) {
     return { tone: "neutral", label: "已耗尽", bar: "bg-slate-400", dimmed: true };
+  }
+  if (item.expiry_confirmed === false) {
+    return { tone: "info", label: "到期日待确认", bar: "bg-sky-500", dimmed: false };
   }
   const expMs = Date.parse(item.expires_at);
   const remainMs = Number.isFinite(expMs) ? expMs - clock.value : Number.NaN;
@@ -668,7 +673,12 @@ function goConsumeInRacer(): void {
             </span>
             <span class="inline-flex items-center gap-1 num-tabular">
               <Clock3 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {{ isBatchExpired(item) ? "已于" : "到期" }} {{ formatShortTime(item.expires_at) }}
+              <template v-if="item.expiry_confirmed === false">
+                到期日待确认（参考 {{ formatShortTime(item.expires_at) }}，不自动清零）
+              </template>
+              <template v-else>
+                {{ isBatchExpired(item) ? "已于" : "到期" }} {{ formatShortTime(item.expires_at) }}
+              </template>
             </span>
           </div>
           <button

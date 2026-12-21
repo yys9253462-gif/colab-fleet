@@ -669,6 +669,22 @@ func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipel
 }
 
 func estimateHubResources(category, repoID string, paramsB float64, quant string, isGGUF bool) (vramGB, diskGB float64, defaultGPU string) {
+	pickGPU := func(needVRAM float64, isVLLM bool) string {
+		for _, tier := range DefaultGPUTiers() {
+			usable := tier.UsableVRAMGB
+			if usable <= 0 {
+				usable = tier.VRAMGB
+			}
+			ratio := VRAMHardLimitRatio
+			if isVLLM {
+				ratio = VLLMDefaultMemUtil
+			}
+			if needVRAM <= usable*ratio {
+				return tier.GPUType
+			}
+		}
+		return "G4-Blackwell-96GB"
+	}
 	switch category {
 	case "image":
 		switch {
@@ -677,11 +693,11 @@ func estimateHubResources(category, repoID string, paramsB float64, quant string
 		case paramsB >= 10:
 			return 24.0, 36.0, "A100-40GB"
 		case paramsB >= 6:
-			return 16.0, 28.0, "L4"
+			return 16.0, 28.0, "L4-24GB"
 		case paramsB > 0:
-			return 10.0, 18.0, "T4"
+			return 10.0, 18.0, "T4-16GB"
 		default:
-			return 16.0, 28.0, "L4"
+			return 16.0, 28.0, "L4-24GB"
 		}
 	case "video":
 		switch {
@@ -690,9 +706,9 @@ func estimateHubResources(category, repoID string, paramsB float64, quant string
 		case paramsB >= 12:
 			return 36.0, 55.0, "A100-40GB"
 		case paramsB >= 4:
-			return 22.0, 32.0, "L4"
+			return 20.0, 32.0, "L4-24GB"
 		case paramsB > 0:
-			return 14.0, 22.0, "L4"
+			return 15.0, 22.0, "L4-24GB"
 		default:
 			return 36.0, 55.0, "A100-40GB"
 		}
@@ -700,46 +716,35 @@ func estimateHubResources(category, repoID string, paramsB float64, quant string
 		lowRepo := strings.ToLower(strings.TrimSpace(repoID))
 		switch {
 		case strings.Contains(lowRepo, "drama-3"):
-			return 60.0, 26.0, "A100-80GB"
+			return 64.0, 28.0, "A100-80GB"
 		case strings.Contains(lowRepo, "minimax-music"):
-			return 24.0, 31.0, "A100-40GB"
+			return 28.0, 31.0, "A100-40GB"
 		case strings.Contains(lowRepo, "moss-tts"):
-			return 22.0, 18.0, "A100-40GB"
+			return 25.0, 22.0, "A100-40GB"
 		case strings.Contains(lowRepo, "yue2"):
-			return 20.0, 16.0, "L4"
+			return 18.0, 11.0, "L4-24GB"
 		case strings.Contains(lowRepo, "ace-step"):
-			return 14.0, 12.0, "L4"
+			return 15.5, 13.0, "L4-24GB"
 		case paramsB >= 20:
 			return 48.0, 42.0, "A100-80GB"
 		case paramsB >= 6:
-			return 22.0, 20.0, "A100-40GB"
+			return 25.0, 22.0, "A100-40GB"
 		case paramsB >= 3:
-			return 14.0, 16.0, "L4"
+			return 15.5, 16.0, "L4-24GB"
 		default:
-			return 8.0, 14.0, "T4"
+			return 8.0, 14.0, "T4-16GB"
 		}
 	default:
 		if paramsB <= 0 {
 			if isGGUF {
-				return 10.0, 14.0, "T4"
+				return 10.0, 14.0, "T4-16GB"
 			}
-			return 18.0, 32.0, "L4"
+			return 18.0, 32.0, "L4-24GB"
 		}
 		factor, _ := resolveQuantBytesFactor(quant)
-		vramGB = roundTo(maxFloat(4.0, paramsB*factor+4.0), 1)
-		diskGB = roundTo(maxFloat(6.0, paramsB*factor*1.25+4.0), 1)
-		switch {
-		case vramGB <= 14.0:
-			defaultGPU = "T4"
-		case vramGB <= 21.5:
-			defaultGPU = "L4"
-		case vramGB <= 36.5:
-			defaultGPU = "A100-40GB"
-		case vramGB <= 73.0:
-			defaultGPU = "A100-80GB"
-		default:
-			defaultGPU = "G4-Blackwell-96GB"
-		}
-		return vramGB, diskGB, defaultGPU
+		est := genericMemory(paramsB, factor, 16384, 1, defaultExtraVRAMGB).totalGB()
+		vramGB = roundTo(maxFloat(4.0, est), 1)
+		diskGB = roundTo(maxFloat(6.0, paramsB*factor*1.15+3.0), 1)
+		return vramGB, diskGB, pickGPU(vramGB, !isGGUF)
 	}
 }

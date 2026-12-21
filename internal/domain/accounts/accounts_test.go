@@ -151,7 +151,8 @@ func TestSyncAccountLiveBillingAndLedger(t *testing.T) {
 		t.Fatalf("微抖 0.003 CU 不应误记账: res=%+v err=%v", resJitter, err)
 	}
 
-	// 3. 真实余额下降（下降 5.147 > 0.005）且官方燃速升至 13.72：自动反写单价并写入前缀合规流水。
+	// 3. 真实余额下降（相对初始 2802.89 共降 5.15 = 前次微抖 0.003 + 本次 5.147）且官方燃速升至 13.72：
+	// S68 微抖累计机制将前序 0.003 并入本笔实扣，确保余额降幅精确守恒为 5.15。
 	mu.Lock()
 	curBalance = 2797.74
 	curRate = 13.72
@@ -163,8 +164,8 @@ func TestSyncAccountLiveBillingAndLedger(t *testing.T) {
 	if res2.SyncedNodes[0].CUPerHour != 13.72 || res2.Account.BurnRatePerHour != 13.72 {
 		t.Fatalf("动态燃速反写失败：node=%v acc=%v", res2.SyncedNodes[0].CUPerHour, res2.Account.BurnRatePerHour)
 	}
-	if math.Abs(res2.CCUInfo.LoggedCUConsumed-5.147) > 0.001 {
-		t.Fatalf("自动实扣金额不符：got=%v want~5.147", res2.CCUInfo.LoggedCUConsumed)
+	if math.Abs(res2.CCUInfo.LoggedCUConsumed-5.15) > 0.001 {
+		t.Fatalf("自动实扣金额不符：got=%v want~5.15", res2.CCUInfo.LoggedCUConsumed)
 	}
 
 	var ledCount int
@@ -178,7 +179,7 @@ func TestSyncAccountLiveBillingAndLedger(t *testing.T) {
 	).Scan(&ledCount, &ledMode, &ledNote, &ledCU); err != nil {
 		t.Fatalf("查询账单流水失败: %v", err)
 	}
-	if ledCount != 1 || ledMode != "live" || !strings.HasPrefix(ledNote, LiveBalanceSyncLedgerNotePrefix) || math.Abs(ledCU-5.147) > 0.001 {
+	if ledCount != 1 || ledMode != "live" || !strings.HasPrefix(ledNote, LiveBalanceSyncLedgerNotePrefix) || math.Abs(ledCU-5.15) > 0.001 {
 		t.Fatalf("账单实扣落库断言失败: count=%d mode=%q note=%q cu=%v", ledCount, ledMode, ledNote, ledCU)
 	}
 

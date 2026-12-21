@@ -115,14 +115,11 @@ func TestAuditLifecycleFP8AndPort(t *testing.T) {
 			if toString(dep.Params["port"]) != "8300" {
 				t.Error("部署仍使用旧端口")
 			}
-			next, err := svc.ReconfigureDeployment(ctx, dep.ID, DeploymentReconfigureRequest{Params: map[string]any{"quantization": "fp8"}}, "", "test")
-			if err != nil {
-				t.Fatal(err)
+			_, err = svc.ReconfigureDeployment(ctx, dep.ID, DeploymentReconfigureRequest{Params: map[string]any{"quantization": "fp8"}}, "", "test")
+			if !errors.Is(err, ErrBadRequest) {
+				t.Errorf("S68 废弃 bitsandbytes 降级后 T4 动态 FP8 必须硬拦截 ErrBadRequest：%v", err)
 			}
-			if next.Deployment.Params["quantization"] != "bitsandbytes" {
-				t.Error("T4 动态 FP8 未降级")
-			}
-			_, err = svc.ReconfigureDeployment(ctx, next.Deployment.ID, DeploymentReconfigureRequest{Params: map[string]any{"model_id": "example/Model-2B-FP8"}}, "", "test")
+			_, err = svc.ReconfigureDeployment(ctx, dep.ID, DeploymentReconfigureRequest{Params: map[string]any{"model_id": "example/Model-2B-FP8"}}, "", "test")
 			if !errors.Is(err, ErrBadRequest) {
 				t.Errorf("T4 未拦截原生 FP8：%v", err)
 			}

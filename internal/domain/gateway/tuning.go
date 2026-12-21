@@ -162,13 +162,84 @@ func classifyToolingErrorHint(statusCode int, low string) (errCode, friendlyHint
 	}
 }
 
-// ClassifyUpstreamHTTPStatus 按 BUG-87 铁律对上游 HTTP 状态码分级：
-// 4xx（客户端参数/超上下文/模型名不匹配/限流）与 500 属于单模型业务异常，原样透传状态码且严禁熔断整张显卡节点；
-// 仅 502/503/504 网关级失联才计入熔断。
+// containsWordFold 按 ASCII 词边界（前后非字母数字）不区分大小写匹配关键词，避免 "nan" 误伤 "financial"/"tenant" 等常规词汇。
+func containsWordFold(lowText, lowWord string) bool {
+	if lowText == "" || lowWord == "" {
+		return false
+	}
+	isWordChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	start := 0
+	for {
+		idx := strings.Index(lowText[start:], lowWord)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || !isWordChar(lowText[abs-1])
+		rightPos := abs + len(lowWord)
+		rightOK := rightPos >= len(lowText) || !isWordChar(lowText[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + len(lowWord)
+	}
+}
+
+// isUpstreamEngineFatal500 识别明确的推理引擎格式解析或底层运行时崩溃类 HTTP 500 特征。
+// 命中后允许自动故障转移重试其他健康节点并触发部署级熔断，同时绝不连坐整张显卡节点的其他健康部署。
+func isUpstreamEngineFatal500(lowReason, lowRaw string) bool {
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for _, kw := range []string{
+			"peg-native",
+			"does not match the expected peg-native format",
+			"failed to parse",
+			"upstream_model_error",
+			"ggml_assert",
+			"ggml_cuda",
+			"cuda error",
+			"cudaerror",
+			"cublas",
+			"illegal memory access",
+			"device-side assert",
+			"segmentation fault",
+			"sigsegv",
+			"bus error",
+			"engine died",
+			"worker died",
+			"nan logits",
+			"logits nan",
+			"logprob: null",
+			"nan/inf",
+		} {
+			if strings.Contains(s, kw) {
+				return true
+			}
+		}
+		return containsWordFold(s, "nan")
+	}
+	return check(lowReason) || check(lowRaw)
+}
+
+// ClassifyUpstreamHTTPStatus 按 BUG-87 铁律与引擎崩溃分级规则对上游 HTTP 状态码分级：
+// 1）4xx（含 422 tool_arguments_too_large）属于业务/参数异常，原样透传且绝不触发任何熔断；
+// 2）500 严禁触发整张显卡节点熔断（ShouldTripCircuit=false），但若命中明确的引擎解析/运行时崩溃特征
+//
+//	（如 peg-native、failed to parse、NaN、GGML_ASSERT、CUDA error、upstream_model_error），
+//	置 ShouldFailover=true 与 ShouldTripDeployment=true，允许自动故障转移并按部署维度隔离熔断；
+//
+// 3）502/503/504 网关级失联计入节点级熔断并自动故障转移。
 func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []byte) *UpstreamStatusError {
 	reason := ExtractUpstreamErrorMessage(statusCode, rawBody)
 	low := strings.ToLower(reason)
+	lowRaw := strings.ToLower(string(rawBody))
 	shouldTrip := statusCode == 502 || statusCode == 503 || statusCode == 504
+	shouldFailover := shouldTrip
+	shouldTripDeployment := false
 
 	errType := "upstream_model_error"
 	errCode := fmt.Sprintf("upstream_http_%d", statusCode)
@@ -227,15 +298,30 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 			errCode = tcCode
 			friendlyHint = tcHint
 		}
+		if isUpstreamEngineFatal500(low, lowRaw) {
+			shouldFailover = true
+			shouldTripDeployment = true
+			if errCode == "upstream_http_500" {
+				if strings.Contains(low, "peg-native") || strings.Contains(low, "failed to parse") {
+					errCode = "upstream_format_error"
+					friendlyHint = "（上游推理输出格式解析异常，网关已按部署维度隔离并尝试切换健康节点）"
+				} else {
+					errCode = "upstream_engine_error"
+					friendlyHint = "（上游推理引擎发生运行时或数值崩溃异常，网关已按部署维度隔离并尝试切换健康节点）"
+				}
+			}
+		}
 	}
 
 	msg := fmt.Sprintf("%s返回 HTTP %d%s：%s", serviceLabel, statusCode, friendlyHint, reason)
 	return &UpstreamStatusError{
-		StatusCode:        statusCode,
-		Message:           msg,
-		ErrorType:         errType,
-		ErrorCode:         errCode,
-		ShouldTripCircuit: shouldTrip,
+		StatusCode:           statusCode,
+		Message:              msg,
+		ErrorType:            errType,
+		ErrorCode:            errCode,
+		ShouldTripCircuit:    shouldTrip,
+		ShouldFailover:       shouldFailover,
+		ShouldTripDeployment: shouldTripDeployment,
 	}
 }
 
@@ -303,7 +389,8 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 			strings.Contains(lowMsg, "--tool-call-parser") ||
 			strings.Contains(lowMsg, "requires --jinja"):
 			codeNum = 400
-		case typ == "internal_error" || typ == "server_error" || codeStr == "internal_error" || codeStr == "server_error":
+		case typ == "internal_error" || typ == "server_error" || codeStr == "internal_error" || codeStr == "server_error" ||
+			isUpstreamEngineFatal500(lowMsg, lowMsg):
 			codeNum = 500
 		default:
 			return nil
@@ -487,6 +574,8 @@ func isNeutralTuning(t *RuntimeTuning) bool {
 	}
 	mode := strings.ToLower(strings.TrimSpace(t.ThinkingMode))
 	return (mode == "" || mode == "auto") &&
+		strings.TrimSpace(t.ReasoningEffort) == "" &&
+		t.ReasoningBudget == nil &&
 		t.Temperature == nil && t.TopP == nil && t.TopK == nil &&
 		t.PresencePenalty == nil && t.MaxTokens == nil &&
 		t.Steps == nil && t.GuidanceScale == nil && t.Seed == nil &&
@@ -512,38 +601,15 @@ func parseResolutionWH(res string) (int, int, bool) {
 	return w, h, true
 }
 
-// disabledReasoningEffortForModel 按模型家族返回关闭思考时安全的 reasoning_effort 取值。
-// gpt-oss 系列严格限定为 low/medium/high，传 none/off 会触发模板渲染崩溃；其余模型采用标准 none。
-func disabledReasoningEffortForModel(model string) string {
-	if strings.Contains(strings.ToLower(strings.TrimSpace(model)), "gpt-oss") {
-		return "low"
-	}
-	return "none"
-}
-
-// normalizeChatThinkingEffortForModel 在最终确定上游目标模型名后矫正关闭思考的 reasoning_effort，
-// 防止客户端通过别名/短名传入 thinking.disabled 后落到 gpt-oss 部署时携带不兼容的 none。
-func normalizeChatThinkingEffortForModel(payload map[string]any) {
-	ctk, ok := payload["chat_template_kwargs"].(map[string]any)
-	if !ok || ctk == nil {
-		return
-	}
-	enabled, hasEnabled := ctk["enable_thinking"].(bool)
-	if !hasEnabled || enabled {
-		return
-	}
-	effort, _ := ctk["reasoning_effort"].(string)
-	if strings.EqualFold(strings.TrimSpace(effort), "none") {
-		if safe := disabledReasoningEffortForModel(asString(payload["model"])); safe != "none" {
-			ctk["reasoning_effort"] = safe
-		}
-	}
-}
-
-// ApplyTuningToChatPayload 将对话运行期热调配置注入 OpenAI 载荷（全中性态零干预，严禁强塞 max_tokens/temperature）。
+// ApplyTuningToChatPayload 将对话运行期热调配置注入 OpenAI 载荷（全中性态仅做跨协议思考安全归一化，严禁强塞 max_tokens/temperature）。
 func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
-	normalizeChatThinkingEffortForModel(payload)
+	ApplyTuningToChatPayloadWithEngine(payload, tuning, "")
+}
+
+// ApplyTuningToChatPayloadWithEngine 结合目标部署引擎类型执行对话热调注入与跨协议思考链参数归一化。
+func ApplyTuningToChatPayloadWithEngine(payload map[string]any, tuning *RuntimeTuning, engineType string) {
 	if isNeutralTuning(tuning) {
+		normalizeChatThinkingPayload(payload, engineType)
 		return
 	}
 	ov := tuning.OverrideClient
@@ -574,36 +640,89 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 			payload["max_tokens"] = *tuning.MaxTokens
 		}
 	}
+	clientHadThinking := hasClientThinkingDirective(payload)
 	tm := strings.ToLower(strings.TrimSpace(tuning.ThinkingMode))
-	if tm == "off" || tm == "on" {
-		// 强制工具调用（required 或具名函数）且未开启强制覆盖客户端时，不强注 enable_thinking=true 防上游语法约束冲突。
-		if tm == "on" && !ov && hasForcedToolChoice(payload) {
-			return
-		}
-		ctk, _ := payload["chat_template_kwargs"].(map[string]any)
-		// 客户端优先模式下，将顶层 reasoning_effort 与 chat_template_kwargs 中的 enable_thinking/reasoning_effort
-		// 视为同一思考意图组；客户端任传其一时均尊重其显式意图，绝不注入相反方向的矛盾字段。
-		clientSetThinking := payload["reasoning_effort"] != nil ||
-			(ctk != nil && (ctk["enable_thinking"] != nil || ctk["reasoning_effort"] != nil))
-		if !ov && clientSetThinking {
-			return
-		}
-		if ctk == nil {
-			ctk = map[string]any{}
-		}
-		effort := "high"
-		enabled := true
-		if tm == "off" {
-			effort = disabledReasoningEffortForModel(asString(payload["model"]))
-			enabled = false
-		}
-		ctk["reasoning_effort"] = effort
-		ctk["enable_thinking"] = enabled
-		if ov {
-			delete(payload, "reasoning_effort")
-		}
-		payload["chat_template_kwargs"] = ctk
+	cleanEffort := strings.ToLower(strings.TrimSpace(tuning.ReasoningEffort))
+	hasTuneBudget := tuning.ReasoningBudget != nil && *tuning.ReasoningBudget >= -1
+	tuneBudget := 0
+	if hasTuneBudget {
+		tuneBudget = *tuning.ReasoningBudget
 	}
+	hasThinkingTuning := tm == "off" || tm == "on" || cleanEffort != "" || hasTuneBudget
+	if hasThinkingTuning {
+		// 统一仲裁思考控制优先级：明确关闭意图（thinking_mode=off / reasoning_budget=0 / reasoning_effort=none|off|disabled）
+		// 优先于开启意图，避免多字段并存时下发互相打架的矛盾载荷。
+		wantDisable := tm == "off" || (hasTuneBudget && tuneBudget == 0) || (cleanEffort != "" && isDisableEffortValue(cleanEffort))
+
+		// 强制工具调用（required 或具名函数）且未开启强制覆盖客户端时，不强注开启思考防上游语法约束冲突。
+		if !wantDisable && !ov && hasForcedToolChoice(payload) {
+			normalizeChatThinkingPayload(payload, engineType)
+			return
+		}
+		// 客户端优先模式下，将五源思考字段视为同一意图组；客户端任传其一时均尊重其显式意图，绝不注入相反方向的矛盾字段。
+		if !ov && clientHadThinking {
+			normalizeChatThinkingPayload(payload, engineType)
+			return
+		}
+
+		// 浅拷贝 chat_template_kwargs，防止原地污染调用方共享映射。
+		var ctk map[string]any
+		if origCTK, ok := payload["chat_template_kwargs"].(map[string]any); ok && origCTK != nil {
+			ctk = cloneShallowMap(origCTK)
+		}
+		if ov {
+			// 强制覆盖客户端时，整组清理客户端原有的五源思考指令及 chat_template_kwargs 冲突开关，
+			// 确保 thinking_mode=auto 搭配 reasoning_effort 或 reasoning_budget（含 0 与 -1）在所有模型上可靠生效。
+			delete(payload, "reasoning_effort")
+			delete(payload, "enable_thinking")
+			delete(payload, "thinking")
+			delete(payload, "reasoning_budget")
+			delete(payload, "reasoning_budget_tokens")
+			if ctk != nil {
+				delete(ctk, "reasoning_effort")
+				delete(ctk, "enable_thinking")
+				if len(ctk) == 0 {
+					delete(payload, "chat_template_kwargs")
+					ctk = nil
+				} else {
+					payload["chat_template_kwargs"] = ctk
+				}
+			}
+		}
+
+		if wantDisable {
+			if ctk == nil {
+				ctk = map[string]any{}
+			}
+			ctk["reasoning_effort"] = disabledReasoningEffortForModel(asString(payload["model"]))
+			ctk["enable_thinking"] = false
+			payload["chat_template_kwargs"] = ctk
+			if hasTuneBudget && tuneBudget == 0 {
+				payload["reasoning_budget"] = 0
+			}
+		} else {
+			if tm == "on" {
+				if ctk == nil {
+					ctk = map[string]any{}
+				}
+				effort := "high"
+				if cleanEffort != "" {
+					effort = cleanEffort
+					payload["reasoning_effort"] = effort
+				}
+				ctk["reasoning_effort"] = effort
+				ctk["enable_thinking"] = true
+				payload["chat_template_kwargs"] = ctk
+			} else if cleanEffort != "" {
+				payload["reasoning_effort"] = cleanEffort
+			}
+			if hasTuneBudget {
+				// 显式透传正预算与 -1（解除预算上限），交由归一化层同步映射为 reasoning_budget_tokens。
+				payload["reasoning_budget"] = tuneBudget
+			}
+		}
+	}
+	normalizeChatThinkingPayload(payload, engineType)
 }
 
 // ApplyTuningToImagePayload 将图像运行期热调参数注入 /v1/images/generations 载荷。

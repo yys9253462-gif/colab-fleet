@@ -101,6 +101,8 @@ type NodeOut struct {
 	RemoteObservedAt         *string  `json:"remote_observed_at,omitempty" doc:"最近一次成功观测远端实例的时间（UTC）"`
 	RuntimeEstimatedAt       *string  `json:"runtime_estimated_at,omitempty" doc:"从远端实例估计的开卡时间（UTC），仅供展示"`
 	StoppedAt                *string  `json:"stopped_at,omitempty" doc:"节点首次停机时刻（UTC，停机后不可变）"`
+	EstimatedRunwayHours     *float64 `json:"estimated_runway_hours,omitempty" doc:"结合所属账号有效批次到期日与在跑多卡燃速估算的预计可用时长（小时）"`
+	ServerNow                string   `json:"server_now,omitempty" doc:"服务端当前协调世界时时间戳（供前端校准倒计时消除客户端时钟偏移）"`
 	UpdatedAt                string   `json:"updated_at" doc:"节点更新时间"`
 }
 

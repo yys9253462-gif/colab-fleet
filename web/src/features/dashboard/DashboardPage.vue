@@ -46,7 +46,7 @@ import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vu
 import { isExclusivelyLocked } from "@/features/recipes/nodeSource";
 import { useDraftStore, type PlaygroundModality } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, formatCuRate, formatDuration, formatShortTime } from "@/shared/utils/format";
+import { formatCu, formatCuRate, formatDuration, formatRunwayHoursText, formatShortTime } from "@/shared/utils/format";
 import { normalizePreflightScore, resolvePreflightGrade } from "@/shared/utils/preflightGrade";
 import QuickStartChecklist from "@/features/onboarding/QuickStartChecklist.vue";
 import type { PreflightReport } from "@/features/onboarding/HealthCheckModal.vue";
@@ -160,12 +160,19 @@ async function refreshAll(): Promise<void> {
   ui.notify("info", "总览驾驶舱数据已刷新");
 }
 
+const DISABLED_ACCOUNT_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
 const accountItems = computed(() => accountsQuery.data.value?.items ?? []);
+// 与全局顶栏及后端 total_cu_balance 口径保持一致：仅考察非存储且非停用的算力/存算一体账号判定全池未公开
+const activeBalanceAccounts = computed(() =>
+  accountItems.value.filter(
+    (acc) => acc.role !== "storage" && !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase())
+  )
+);
 const unreportedBalanceCount = computed(
-  () => accountItems.value.filter((acc) => acc.cu_balance_reported === false).length
+  () => activeBalanceAccounts.value.filter((acc) => acc.cu_balance_reported === false).length
 );
 const reportedBalanceCount = computed(
-  () => accountItems.value.filter((acc) => acc.cu_balance_reported !== false).length
+  () => activeBalanceAccounts.value.filter((acc) => acc.cu_balance_reported !== false).length
 );
 
 const reportedTotalBalance = computed(() => accountsQuery.data.value?.total_cu_balance ?? 0);
@@ -173,7 +180,7 @@ const reportedTotalBalance = computed(() => accountsQuery.data.value?.total_cu_b
 const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
 const usableBalance = computed(() => accountsQuery.data.value?.usable_cu_balance ?? 0);
 const allUnreported = computed(
-  () => accountItems.value.length > 0 && unreportedBalanceCount.value === accountItems.value.length
+  () => activeBalanceAccounts.value.length > 0 && unreportedBalanceCount.value === activeBalanceAccounts.value.length
 );
 const hasUnreportedWithZeroUsable = computed(
   () => !allUnreported.value && unreportedBalanceCount.value > 0 && usableBalance.value <= 0
@@ -182,7 +189,7 @@ const hasUnreportedWithZeroUsable = computed(
 const balanceCardSubtitle = computed(() => {
   const totalAcc = accountsQuery.data.value?.total ?? accountItems.value.length;
   if (allUnreported.value) {
-    return `${unreportedBalanceCount.value} 个账号余额未公开，请在官方控制台核对`;
+    return `${unreportedBalanceCount.value} 个活跃算力账号余额未公开，请在官方控制台核对`;
   }
   if (unreportedBalanceCount.value > 0) {
     return `${reportedBalanceCount.value} 个账号已公开余额 · 另有 ${unreportedBalanceCount.value} 个未公开`;
@@ -194,7 +201,17 @@ const burnRate = computed(() => accountsQuery.data.value?.total_burn_rate_cu_per
 const activeBillingCount = computed(() => accountsQuery.data.value?.active_billing_nodes_count ?? 0);
 const runwayHours = computed(() => {
   if (isSimulationMode.value) return null;
-  return accountsQuery.data.value?.pool_runway_hours_at_current_burn ?? null;
+  const data = accountsQuery.data.value;
+  return data?.min_active_account_runway_hours ?? data?.pool_runway_hours_at_current_burn ?? null;
+});
+const activePoolRunwayHours = computed(() => {
+  if (isSimulationMode.value) return null;
+  const val = accountsQuery.data.value?.active_pool_runway_hours;
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+});
+const idleStandbyCuBalance = computed(() => {
+  const val = accountsQuery.data.value?.idle_standby_cu_balance;
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : 0;
 });
 const runwayLabel = computed(() => {
   if (isSimulationMode.value) {
@@ -206,7 +223,14 @@ const runwayLabel = computed(() => {
   if (hasUnreportedWithZeroUsable.value) return "含未公开余额账号，待核对";
   if (runwayHours.value === null || !Number.isFinite(runwayHours.value)) return "待估算";
   if (runwayHours.value <= 0) return "余额已耗尽";
-  return `预计续航 ${runwayHours.value.toFixed(1)} 小时`;
+  const parts = [`最快断卡 ${formatRunwayHoursText(runwayHours.value)}`];
+  if (activePoolRunwayHours.value !== null) {
+    parts.push(`在跑账号池可续 ${formatRunwayHoursText(activePoolRunwayHours.value)}`);
+  }
+  if (idleStandbyCuBalance.value > 0) {
+    parts.push(`闲置备用 ${formatCu(idleStandbyCuBalance.value, 1)}`);
+  }
+  return parts.join(" · ");
 });
 const burnWarning = computed(
   () =>
@@ -277,11 +301,11 @@ const fleetVramPct = computed(() =>
   fleetVramTotal.value > 0 ? Math.min(100, Math.round((fleetVramUsed.value / fleetVramTotal.value) * 100)) : 0
 );
 
-// 临期算力统一基于轮询的 accountsQuery 按后端 preflightExpiry 相同口径汇总，排除冻结/暂停/禁用/过期与未公开余额账号，避免 60s 脏缓存与禁用号穿透。
-const DISABLED_ACCOUNT_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
+// 临期算力统一基于轮询的 accountsQuery 按后端 preflightExpiry 相同口径汇总，排除冻结/暂停/禁用/过期、纯存储与未公开余额账号，避免 60s 脏缓存与禁用号穿透。
 const eligibleExpiringAccounts = computed(() =>
   accountItems.value.filter(
     (acc) =>
+      acc.role !== "storage" &&
       !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase()) &&
       acc.cu_balance_reported !== false &&
       Number.isFinite(acc.expiring_soon_cu) &&
@@ -935,7 +959,13 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
                 tone="warning"
                 size="xs"
               />
-              <p>{{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}</p>
+              <p>
+                <template v-if="node.source_type === 'ssh'">{{ formatNodeSubtitle(node) }} · 自有主机不消耗计算单元</template>
+                <template v-else-if="node.zero_cu_t4 === true || (node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || '').trim()))">
+                  {{ formatNodeSubtitle(node) }} · 免费 T4（零计算单元） · 闲置 {{ formatDuration(node.idle_seconds) }}
+                </template>
+                <template v-else>{{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}</template>
+              </p>
             </div>
           </div>
           <div v-if="node.source_type === 'colab' && node.account_missing" class="node-actions">

@@ -73,15 +73,21 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"
 			rec := httptest.NewRecorder()
 			h.router.ServeHTTP(rec, req)
 			result := rec.Body.String()
-			if rec.Code != 200 {
-				t.Fatal(rec.Code)
-			}
 			if protocol == "messages" {
+				if rec.Code != 200 {
+					t.Fatal(rec.Code)
+				}
 				if strings.Count(result, `"type":"tool_use"`) != 1 || strings.Count(result, "input_json_delta") != 2 {
 					t.Fatalf("工具调用被拆分或丢失，工具块 %d，增量 %d", strings.Count(result, `"type":"tool_use"`), strings.Count(result, "input_json_delta"))
 				}
-			} else if strings.Contains(result, "oversize_accepted") || !strings.Contains(result, "error") {
-				t.Error("未拒绝过长事件行")
+			} else {
+				// 首有效帧前遇超长事件行直接以真实 502 拒绝（不伪装假 200），且不得接受后续 oversize_accepted。
+				if rec.Code != http.StatusBadGateway {
+					t.Fatalf("首帧前超长事件行期望返回 502，实际 %d", rec.Code)
+				}
+				if strings.Contains(result, "oversize_accepted") || !strings.Contains(result, "error") {
+					t.Error("未拒绝过长事件行")
+				}
 			}
 		})
 	}

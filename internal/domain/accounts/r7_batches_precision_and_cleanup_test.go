@@ -132,10 +132,10 @@ func TestR7BatchValidationCleanupObservedCalibrationAndCallback(t *testing.T) {
 	pastSpace := fixedNow.Add(-2 * time.Hour).Format("2006-01-02 15:04:05")
 	futureSpace := fixedNow.Add(48 * time.Hour).Format("2006-01-02 15:04:05")
 	_, err = store.SQL.ExecContext(ctx, `
-		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES
-			('batch-r7-expired', ?, 50.0, 25.0, ?, ?, '已过期残批'),
-			('batch-r7-zero', ?, 20.0, 0.0, ?, ?, '已耗尽批'),
-			('batch-r7-space-active', ?, 5.0, 5.0, ?, ?, '历史空格格式有效批')
+		INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note, expiry_confirmed) VALUES
+			('batch-r7-expired', ?, 50.0, 25.0, ?, ?, '已过期残批', 1),
+			('batch-r7-zero', ?, 20.0, 0.0, ?, ?, '已耗尽批', 1),
+			('batch-r7-space-active', ?, 5.0, 5.0, ?, ?, '历史空格格式有效批', 1)
 	`, acc.ID, nowISO, pastSpace, acc.ID, nowISO, futureSpace, acc.ID, nowISO, futureSpace)
 	if err != nil {
 		t.Fatalf("插入混合测试批次失败：%v", err)

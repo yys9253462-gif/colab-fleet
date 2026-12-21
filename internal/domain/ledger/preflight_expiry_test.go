@@ -13,9 +13,9 @@ func TestPreflightSubsecondExpiry(t *testing.T) {
 	if _, err := e.store.SQL.Exec(`INSERT INTO accounts(id,alias,email,status,created_at,updated_at) VALUES('a','a','a@example.invalid','active','','')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.store.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES
-		('valid','a',1,1,'','2026-12-01T12:00:00.5Z'),
-		('later','a',2,2,'','2026-12-15T12:00:00.5Z')`); err != nil {
+	if _, err := e.store.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES
+		('valid','a',1,1,'','2026-12-01T12:00:00.5Z',1),
+		('later','a',2,2,'','2026-12-15T12:00:00.5Z',1)`); err != nil {
 		t.Fatal(err)
 	}
 	report, err := e.svc.GetPreflightWithFresh(t.Context(), true)
@@ -33,13 +33,13 @@ func TestPreflightExpiryBoundariesWhileWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 同一时刻按不同时区表示；同一账号的相同到期日和不同到期日都只能计为一个账号。
-	if _, err := e.store.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at) VALUES
-		('now','a',100,100,'','2026-12-01T20:00:00.1+08:00'),
-		('cutoff','a',2,2,'','2026-12-15T20:00:00.1+08:00'),
-		('cutoff-again','a',1,1,'','2026-12-15T20:00:00.1+08:00'),
-		('old','a',4,4,'','2026-12-01 12:00:01'),
-		('near','b',0.0001,0.0001,'','2026-12-01T04:00:01-08:00'),
-		('far','b',100,100,'','2026-12-15T04:00:00.100000001-08:00')`); err != nil {
+	if _, err := e.store.SQL.Exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,expiry_confirmed) VALUES
+		('now','a',100,100,'','2026-12-01T20:00:00.1+08:00',1),
+		('cutoff','a',2,2,'','2026-12-15T20:00:00.1+08:00',1),
+		('cutoff-again','a',1,1,'','2026-12-15T20:00:00.1+08:00',1),
+		('old','a',4,4,'','2026-12-01 12:00:01',1),
+		('near','b',0.0001,0.0001,'','2026-12-01T04:00:01-08:00',1),
+		('far','b',100,100,'','2026-12-15T04:00:00.100000001-08:00',1)`); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := e.store.SQL.Begin()
