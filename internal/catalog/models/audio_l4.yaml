@@ -26,7 +26,7 @@ models:
       l4_speed_source: "estimated"
       l4_speed_label: "L4 估算：RTF ~0.02~0.04、估算并发 6~8 路（极适合与 TTS 同卡常驻）"
       vram_ledger: "CTranslate2 FP16 权重 1.51 GiB + VAD/解码缓冲 1.5 GiB → 约 3.0 GiB"
-      packages: ["huggingface_hub", "faster-whisper", "ctranslate2", "soundfile", "fastapi", "uvicorn", "python-multipart"]
+      packages: ["huggingface_hub", "faster-whisper", "ctranslate2", "nvidia-cublas-cu12", "nvidia-cudnn-cu12", "soundfile", "fastapi", "uvicorn", "python-multipart"]
       start_command: "echo '由平台级托管语音转写服务（transcription_server.py，faster-whisper CTranslate2 分支）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "mobiuslabsgmbh/faster-whisper-large-v3-turbo"}
@@ -37,7 +37,7 @@ models:
     description: "Zyphra 38.1 万下载 Apache-2.0 新一代低延迟高表现力语音合成与克隆模型（已跳过 web/* 与 gguf/* 冗余），L4 上兼顾极速首包与多路并发，且可与 ASR 模型常驻共卡。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 5.5
-    estimated_disk_gb: 7.5
+    estimated_disk_gb: 19
     model_repo: "Zyphra/ZONOS3-Mini"
     license_name: "Apache-2.0"
     params_b: 0.9
@@ -48,17 +48,18 @@ models:
     workflow:
       engine: "tts-server"
       pipeline_kind: "zonos3_mini"
+      audio_backend: "sglang-omni"
       model_id: "Zyphra/ZONOS3-Mini"
       port: 8090
       health_path: "/health"
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.12~0.22、首包 ~150~260ms、估算并发 4~6 路（可与 ASR 共卡）"
-      vram_ledger: "主权重 1.69 GiB + 自编码声码器/KV 缓冲 3.8 GiB → 约 5.5 GiB"
-      packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      ignore_patterns: ["web/*", "gguf/*", "autoencoder/heads/full_mr/*"]
-      start_command: "echo '由平台级多模态音频引擎（zonos3_mini）统一拉起 127.0.0.1:{port}'"
+      l4_speed_label: "L4 估算：RTF ~0.12~0.22、首包 ~150~260ms、估算并发 4~6 路（SGLang Omni 原生流式，可与 ASR 共卡）"
+      vram_ledger: "主权重 1.69 GiB + 自编码声码器/KV 缓冲 3.8 GiB → 约 5.5 GiB（磁盘 16 GB，已跳过 web/* 与 gguf/*）"
+      packages: ["huggingface_hub"]
+      ignore_patterns: ["web/*", "gguf/*"]
+      start_command: "echo '由平台级 SGLang Omni（zonos3_mini 原生流式）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Zyphra/ZONOS3-Mini"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -79,23 +80,24 @@ models:
     workflow:
       engine: "tts-server"
       pipeline_kind: "ming3_tts"
+      audio_backend: "sglang-omni"
       model_id: "inclusionAI/Ming-3.0-tts-0.5B"
       port: 8090
       health_path: "/health"
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.18~0.30、首包 ~220~380ms、估算并发 4~6 路（官方仅 H800 实测，L4 未实测）"
+      l4_speed_label: "L4 估算：RTF ~0.18~0.30、首包 ~220~380ms、估算并发 4~6 路（SGLang Omni 原生流式；官方仅 H800 实测）"
       vram_ledger: "权重 2.80 GiB + DiT/Codec 缓冲 2.7 GiB → 约 5.5 GiB（适合 L4 共卡常驻）"
-      packages: ["huggingface_hub", "transformers", "accelerate", "onnxruntime", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态音频引擎（ming3_tts）统一拉起 127.0.0.1:{port}'"
+      packages: ["huggingface_hub"]
+      start_command: "echo '由平台级 SGLang Omni（ming3_tts 原生流式）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "inclusionAI/Ming-3.0-tts-0.5B"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-voxcpm2-l4"
-    name: "VoxCPM2 L4 并发档（vLLM-Omni 流式 + FP8 高吞吐）"
+    name: "VoxCPM2 L4 并发档（SGLang Omni 流式高吞吐）"
     category: "audio"
-    description: "面壁 Apache-2.0 VoxCPM2 的 L4 专属高并发流式档（vLLM-Omni 后端 + max_num_seqs=8 + FP8 开关，需 sm_80+，T4 不可用）。L4 核心价值在于高并发流式合成与 ASR+TTS 同卡常驻；单路低成本仍保留原 T4 档。"
+    description: "面壁 Apache-2.0 VoxCPM2 的 L4 专属高并发流式档（SGLang Omni 连续批处理流式后端 + max_num_seqs=8，需 sm_80+，T4 不可用）。L4 核心价值在于高并发流式合成与 ASR+TTS 同卡常驻；单路低成本仍保留原 T4 档。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 11.5
     estimated_disk_gb: 8
@@ -108,28 +110,29 @@ models:
     supports_tuning: true
     workflow:
       engine: "tts-server"
+      pipeline_kind: "voxcpm2_sglang_omni"
       model_id: "openbmb/VoxCPM2"
       port: 8090
       health_path: "/health"
-      audio_backend: "vllm-omni"
+      audio_backend: "sglang-omni"
       quantization: "fp8"
       max_num_seqs: 8
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.12~0.20、首包 ~160~280ms、估算并发 6~8 路（均估算，无实测）"
-      vram_ledger: "FP8 权重 2.6 GiB + vLLM-Omni KV 批池(8路) 6.5 GiB + 声码器缓冲 2.4 GiB → 约 11.5 GiB"
-      packages: ["huggingface_hub", "voxcpm", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎（L4 vLLM-Omni 流式并发档）统一拉起 127.0.0.1:{port}'"
+      l4_speed_label: "L4 估算：RTF ~0.12~0.20、首包 ~160~280ms、估算并发 6~8 路（SGLang Omni 流式；均估算）"
+      vram_ledger: "权重 2.6 GiB + SGLang Omni 批池(8路) 6.5 GiB + 声码器缓冲 2.4 GiB → 约 11.5 GiB"
+      packages: ["huggingface_hub"]
+      start_command: "echo '由平台级 SGLang Omni（VoxCPM2 L4 流式并发档）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/VoxCPM2"}
       - {key: "quantization", label: "精度开关（L4 支持 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
       - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 8}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-qwen3-tts-l4"
-    name: "Qwen3-TTS 1.7B L4 并发档（vLLM-Omni 流式 + FP8 高吞吐）"
+    name: "Qwen3-TTS 1.7B L4 并发档（SGLang Omni 流式高吞吐）"
     category: "audio"
-    description: "通义千问 Apache-2.0 Qwen3-TTS 的 L4 高并发流式档（vLLM-Omni + max_num_seqs=12 + FP8 开关，需 sm_80+），适合批量情感配音及与 faster-whisper / SenseVoice 同卡常驻；T4 单路档完整保留。"
+    description: "通义千问 Apache-2.0 Qwen3-TTS 的 L4 高并发流式档（SGLang Omni 连续批处理流式后端 + max_num_seqs=12，需 sm_80+），适合批量情感配音及与 faster-whisper / SenseVoice 同卡常驻；T4 单路档完整保留。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 10.5
     estimated_disk_gb: 6.5
@@ -142,28 +145,29 @@ models:
     supports_tuning: true
     workflow:
       engine: "tts-server"
+      pipeline_kind: "qwen3_tts_sglang_omni"
       model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
       port: 8090
       health_path: "/health"
-      audio_backend: "vllm-omni"
+      audio_backend: "sglang-omni"
       quantization: "fp8"
       max_num_seqs: 12
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.10~0.18、首包 ~130~240ms、估算并发 8~12 路（均估算，无实测）"
-      vram_ledger: "FP8 权重 2.3 GiB + vLLM-Omni KV 批池(12路) 6.0 GiB + 声码器缓冲 2.2 GiB → 约 10.5 GiB"
-      packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎（L4 vLLM-Omni 流式并发档）统一拉起 127.0.0.1:{port}'"
+      l4_speed_label: "L4 估算：RTF ~0.10~0.18、首包 ~130~240ms、估算并发 8~12 路（SGLang Omni 流式；均估算）"
+      vram_ledger: "权重 2.3 GiB + SGLang Omni 批池(12路) 6.0 GiB + 声码器缓冲 2.2 GiB → 约 10.5 GiB"
+      packages: ["huggingface_hub"]
+      start_command: "echo '由平台级 SGLang Omni（Qwen3-TTS L4 流式并发档）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
       - {key: "quantization", label: "精度开关（L4 支持 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
       - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 12}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-cosyvoice3-l4"
-    name: "Fun-CosyVoice3 L4 并发档（vLLM-Omni 流式 + FP8 高吞吐）"
+    name: "Fun-CosyVoice3 L4 并发档（SGLang Omni 流式高吞吐）"
     category: "audio"
-    description: "阿里通义 Apache-2.0 CosyVoice3 方言克隆的 L4 高并发流式档（vLLM-Omni + max_num_seqs=12 + FP8 开关，需 sm_80+），发挥 L4 高并发与 ASR+TTS 共卡常驻价值；T4 单路档完整保留。"
+    description: "阿里通义 Apache-2.0 CosyVoice3 方言克隆的 L4 高并发流式档（SGLang Omni 连续批处理流式后端 + max_num_seqs=12，需 sm_80+），发挥 L4 高并发与 ASR+TTS 共卡常驻价值；T4 单路档完整保留。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 10.0
     estimated_disk_gb: 8.5
@@ -176,21 +180,21 @@ models:
     supports_tuning: true
     workflow:
       engine: "tts-server"
-      pipeline_kind: "cosyvoice3"
+      pipeline_kind: "cosyvoice3_sglang_omni"
       model_id: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
       port: 8090
       health_path: "/health"
-      audio_backend: "vllm-omni"
+      audio_backend: "sglang-omni"
       quantization: "fp8"
       max_num_seqs: 12
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.12~0.22、首包 ~150~260ms、估算并发 8~12 路（均估算，无实测）"
-      vram_ledger: "FP8 LLM + Flow/声码器 3.2 GiB + vLLM-Omni KV 批池(12路) 4.8 GiB + 缓冲 2.0 GiB → 约 10.0 GiB"
-      packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
+      l4_speed_label: "L4 估算：RTF ~0.12~0.22、首包 ~150~260ms、估算并发 8~12 路（SGLang Omni 流式；均估算）"
+      vram_ledger: "LLM + Flow/声码器 3.2 GiB + SGLang Omni 批池(12路) 4.8 GiB + 缓冲 2.0 GiB → 约 10.0 GiB"
+      packages: ["huggingface_hub"]
       ignore_patterns: ["llm.rl.pt", "speech_tokenizer_v3.batch.onnx", "asset/*"]
-      start_command: "echo '由平台级多模态音频引擎（cosyvoice3 L4 vLLM-Omni 并发档）统一拉起 127.0.0.1:{port}'"
+      start_command: "echo '由平台级 SGLang Omni（Fun-CosyVoice3 L4 流式并发档）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"}
       - {key: "quantization", label: "精度开关（L4 支持 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
@@ -277,16 +281,17 @@ models:
     workflow:
       engine: "tts-server"
       pipeline_kind: "fish_s2_pro"
+      audio_backend: "sglang-omni"
       model_id: "fishaudio/s2-pro"
       port: 8090
       health_path: "/health"
       co_resident_group: "tts"
       license_warning: "非商用研究许可（Fish-Audio-Research）"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.25~0.40、首包 ~220~380ms、估算并发 1~2 路（24GB 级贴边，均估算）"
-      vram_ledger: "主权重 8.50 GiB + Codec 1.74 GiB + 双自回归 KV/运行缓冲 9.3 GiB → 约 19.5 GiB（24GB 级）"
-      packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态音频引擎（fish_s2_pro 24GB 级）统一拉起 127.0.0.1:{port}'"
+      l4_speed_label: "L4 估算：RTF ~0.25~0.40、首包 ~220~380ms、估算并发 1~2 路（SGLang Omni 原生 24GB 级贴边，均估算）"
+      vram_ledger: "主权重 8.50 GiB + Codec 1.74 GiB + 双自回归 KV/运行缓冲 9.3 GiB → 约 19.5 GiB（24GB 级，L4 自动 CPU 编码参考音）"
+      packages: ["huggingface_hub"]
+      start_command: "echo '由平台级 SGLang Omni（fish_s2_pro 原生 24GB 级）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "fishaudio/s2-pro"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}

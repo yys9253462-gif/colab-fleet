@@ -96,7 +96,8 @@ _nexus_detect_cuda_whl_tag() {
     cu_ver="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version:[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1 || true)"
   fi
   case "$cu_ver" in
-    12.8*|12.9*|13.*) echo "cu128" ;;
+    13.*) echo "cu130" ;;
+    12.8*|12.9*) echo "cu128" ;;
     12.6*|12.7*) echo "cu126" ;;
     12.4*|12.5*) echo "cu124" ;;
     12.1*|12.2*|12.3*) echo "cu121" ;;
@@ -130,20 +131,31 @@ for m in sys.argv[1:]: importlib.import_module(m)
       idx_list="https://download.pytorch.org/whl/cu130 https://download.pytorch.org/whl/cu128"
       ;;
     *)
-      idx_list="https://download.pytorch.org/whl/${cu_tag} https://download.pytorch.org/whl/cu126 https://download.pytorch.org/whl/cu124"
+      idx_list="https://download.pytorch.org/whl/${cu_tag} https://download.pytorch.org/whl/cu130 https://download.pytorch.org/whl/cu128 https://download.pytorch.org/whl/cu126 https://download.pytorch.org/whl/cu124"
       ;;
   esac
-  echo "[星穹音频] 正在为隔离环境从 PyTorch 官方 ${cu_tag} 源补装 ${pkgs}..."
+  # 若历史隔离环境已混装不同 CUDA ABI 的 torch 与 torchaudio，须使用 --reinstall 从单一 PyTorch 源成对对齐重装。
+  echo "[星穹音频] 正在为隔离环境从 PyTorch 官方 ${cu_tag} 单一 CUDA 源成对对齐安装 ${pkgs}..."
+  local _re_flags=() _p=""
+  for _p in $pkgs; do _re_flags+=(--reinstall-package "$_p"); done
   for idx in $idx_list; do
     if [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ "$NEXUS_USE_SYS_SITE_PKGS" = "0" ] && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
-      if NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install --index-url "$idx" $pkgs; then ok=1; break; fi
+      if NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install --index-url "$idx" --extra-index-url https://pypi.org/simple --index-strategy first-index "${_re_flags[@]}" $pkgs; then
+        if "$NEXUS_MM_PY" -c 'import importlib,sys,torch
+for m in sys.argv[1:]: importlib.import_module(m)' $pkgs >/dev/null 2>&1; then
+          ok=1; break
+        fi
+      fi
     fi
-    if _nexus_run_timeout 600 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off --index-url "$idx" $pkgs; then
-      ok=1; break
+    if _nexus_run_timeout 600 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off --force-reinstall --index-url "$idx" --extra-index-url https://pypi.org/simple $pkgs; then
+      if "$NEXUS_MM_PY" -c 'import importlib,sys,torch
+for m in sys.argv[1:]: importlib.import_module(m)' $pkgs >/dev/null 2>&1; then
+        ok=1; break
+      fi
     fi
   done
   if [ "$ok" != "1" ]; then
-    echo "[星穹音频] 错误：无法从 PyTorch 官方 CUDA 源安装 ${pkgs}（${cu_tag}）" >&2
+    echo "[星穹音频] 错误：无法从 PyTorch 官方单一 CUDA 源成对安装 ${pkgs}（${cu_tag}）" >&2
     return 1
   fi
   "$NEXUS_MM_PY" -c 'import importlib, sys, torch
@@ -325,8 +337,7 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "moss-tts" ]; then
       "transformers>=5.0.0" accelerate safetensors orjson scipy librosa tiktoken einops pyyaml soundfile fastapi uvicorn
   fi
 elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
-  # Fish Audio Drama 3 INT4 依赖 GPTQ-Marlin 算子，仅支持 Compute Capability >= 8.0（A100/L4/G4）。
-  # 优先使用 nvidia-smi 或宿主机 Python 体检算力，避免纯空 Python 3.12 隔离环境尚未装 torch 时误报失败。
+  # SGLang Omni 高并发语音栈（Drama 3 / ZONOS3 / Ming-3.0-tts / Fish S2-Pro / VoxCPM2 / Qwen3-TTS / CosyVoice3）要求 sm >= 8.0（L4/A100/G4）。
   _cap_maj=""
   if command -v nvidia-smi >/dev/null 2>&1; then
     _cap_raw="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' \r' || true)"
@@ -339,7 +350,7 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
   fi
   if [ -n "$_cap_maj" ]; then
     if [ "$_cap_maj" -lt 8 ] 2>/dev/null; then
-      echo "[星穹音频] 错误：Fish Audio Drama 3 INT4 需要 Compute Capability >= 8.0（A100 / G4 等显卡），当前显卡不支持 GPTQ-Marlin。" >&2
+      echo "[星穹音频] 错误：SGLang Omni 高并发语音引擎需要 Compute Capability >= 8.0（L4 / A100 / G4 等显卡），当前显卡不支持。" >&2
       exit 1
     fi
   else
@@ -347,17 +358,15 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
     "$_cap_py" -c 'import torch,sys; assert torch.cuda.is_available(), "未检测到可用 CUDA 显卡"; maj,min=torch.cuda.get_device_capability(0); print(f"[星穹音频] 检测到 CUDA 算力 {maj}.{min}"); sys.exit(0 if maj >= 8 else 19)' || {
       _cap_rc=$?
       if [ "$_cap_rc" -eq 19 ]; then
-        echo "[星穹音频] 错误：Fish Audio Drama 3 INT4 需要 Compute Capability >= 8.0（A100 / G4 等显卡），当前显卡不支持 GPTQ-Marlin。" >&2
+        echo "[星穹音频] 错误：SGLang Omni 高并发语音引擎需要 Compute Capability >= 8.0（L4 / A100 / G4 等显卡），当前显卡不支持。" >&2
       fi
       exit 1
     }
   fi
   export NEXUS_SGLANG_OMNI_DIR="${_NEXUS_REPOS_BASE}/sglang-omni"
-  _nexus_clone_repo_safe "https://github.com/sgl-project/sglang-omni.git" "$NEXUS_SGLANG_OMNI_DIR" "0" "" "${NEXUS_AUDIO_REF_SGLANG_OMNI:-6535f60e3dbf1910ea76db9d33aed17575e3a5e1}"
+  _nexus_clone_repo_safe "https://github.com/sgl-project/sglang-omni.git" "$NEXUS_SGLANG_OMNI_DIR" "0" "" "${NEXUS_AUDIO_REF_SGLANG_OMNI:-43ec483659cffdbab56416e24654cd5bf7b776fc}"
   if ! { { [ -x "${NEXUS_ENV_ROOT:-}/bin/sgl-omni" ] || "$NEXUS_MM_PY" -c "import shutil,sys; sys.exit(0 if shutil.which('sgl-omni') else 1)" >/dev/null 2>&1; } && "$NEXUS_MM_PY" -c "import sglang_omni, dac, audiotools, torch" >/dev/null 2>&1; }; then
-    echo "[星穹音频] 正在安装 SGLang Omni（含 Fish Audio Drama 3 支持，采用官方 uv 覆写避免 protobuf 冲突）..."
-    # sglang-omni 硬锁自有 CUDA 13 栈（如 torch==2.14.1），严禁提前预装 cu128 torch 或套用 -c 锁死版本；
-    # 同时 descript-audiotools 硬锁 protobuf<3.20，必须按官方 pyproject.toml [tool.uv].override-dependencies 传 --override。
+    echo "[星穹音频] 正在安装 SGLang Omni（含 ZONOS3/Ming3/Fish S2-Pro/Drama 3/VoxCPM2/Qwen3-TTS/CosyVoice3 全栈，采用官方 uv 覆写防 protobuf 冲突）..."
     command -v uv >/dev/null 2>&1 || _nexus_run_timeout 120 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q uv >/dev/null 2>&1 || true
     _sgl_rc=1
     if command -v uv >/dev/null 2>&1 && declare -F _nexus_uv_pip_install >/dev/null 2>&1; then
@@ -380,6 +389,26 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
       fi
       _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 --progress-bar off --no-deps \
         "descript-audiotools==0.7.2" "descript-audio-codec==1.0.0"
+    fi
+  fi
+  if [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_sglang_omni" ] || [ "${NEXUS_MM_PIPELINE_KIND:-}" = "cosyvoice3_sglang_omni" ]; then
+    if [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] && command -v apt-get >/dev/null 2>&1 && ! command -v sox >/dev/null 2>&1; then
+      (DEBIAN_FRONTEND=noninteractive timeout 120 apt-get update -qq && DEBIAN_FRONTEND=noninteractive timeout 180 apt-get install -y --no-install-recommends -qq sox libsox-fmt-all) || true
+    fi
+  fi
+  if [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_sglang_omni" ] && ! "$NEXUS_MM_PY" -c 'import qwen_tts, sox, einops' >/dev/null 2>&1; then
+    echo "[星穹音频] 为 SGLang Omni Qwen3-TTS 补装轻量扩展（sox/einops/qwen-tts==0.1.1，--no-deps 保护 torch）..."
+    _nexus_uv_pip_install --no-deps sox einops "qwen-tts==0.1.1" || _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --no-deps sox einops "qwen-tts==0.1.1"
+  elif [ "${NEXUS_MM_PIPELINE_KIND:-}" = "cosyvoice3_sglang_omni" ]; then
+    export NEXUS_COSYVOICE_SGL_DIR="${_NEXUS_REPOS_BASE}/CosyVoice-sgl"
+    _nexus_clone_repo_safe "https://github.com/FunAudioLLM/CosyVoice.git" "$NEXUS_COSYVOICE_SGL_DIR" "1" "third_party/Matcha-TTS" "${NEXUS_AUDIO_REF_COSYVOICE_SGL:-074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc}"
+    if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0,sys.argv[1]); sys.path.insert(0,sys.argv[2]); import cosyvoice, matcha, onnxruntime, conformer' "$NEXUS_COSYVOICE_SGL_DIR" "$NEXUS_COSYVOICE_SGL_DIR/third_party/Matcha-TTS" >/dev/null 2>&1; then
+      echo "[星穹音频] 为 SGLang Omni Fun-CosyVoice3 补装 .[fun-cosyvoice3] 扩展..."
+      _cv_ov="$(mktemp "${NEXUS_RUN_DIR:-/tmp}/.cv_ov.XXXXXX")" || exit 1
+      _NEXUS_AUDIO_TMP_FILES="${_NEXUS_AUDIO_TMP_FILES:-} ${_cv_ov}"
+      _nexus_write_uv_override "${NEXUS_SGLANG_OMNI_DIR}/pyproject.toml" "$_cv_ov" "protobuf>=6.33.5,<7.0.0"
+      (cd "$NEXUS_SGLANG_OMNI_DIR" && NEXUS_PIP_TIMEOUT=600 _nexus_uv_pip_install --prerelease=allow --override "$_cv_ov" -e ".[fun-cosyvoice3]") || _nexus_audio_pip_install conformer HyperPyYAML inflect librosa lightning modelscope omegaconf onnxruntime-gpu wetext x-transformers
+      rm -f -- "$_cv_ov" 2>/dev/null || true
     fi
   fi
   if command -v nvidia-smi >/dev/null 2>&1; then

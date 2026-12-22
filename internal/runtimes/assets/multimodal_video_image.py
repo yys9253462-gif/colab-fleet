@@ -100,14 +100,13 @@ def _build_image_call_kwargs(
         if neg and not is_fast:
             kw["negative_prompt"] = neg
 
+    if pipe_kind.startswith("comfy_"):
+        return {"prompt": prompt, "width": w, "height": h, "num_inference_steps": max(1, int(req_steps if req_steps is not None else DEFAULT_STEPS)), "seed": req_seed, "enhance_prompt": req_enhance_prompt}
     if callable(globals().get("_apply_l4_image_call_kwargs")):
         _apply_l4_image_call_kwargs(kw, MODEL_ID, pipe_kind)
     gen = _build_torch_generator(req_seed)
-    if gen is not None:
-        kw["generator"] = gen
-    if pipe_kind.startswith("modular_"):
-        return kw
-    return _filter_kwargs_for_callable(pipe.__call__, kw)
+    if gen is not None: kw["generator"] = gen
+    return kw if pipe_kind.startswith("modular_") else _filter_kwargs_for_callable(pipe.__call__, kw)
 
 
 @app.post("/v1/images/generations")

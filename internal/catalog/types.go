@@ -127,6 +127,7 @@ type WorkflowSpec struct {
 	StreamChunked   string   `json:"stream_chunked,omitempty"`
 	CoResidentGroup string   `json:"co_resident_group,omitempty"`
 	Packages        []string `json:"packages,omitempty"`
+	AllowPatterns   []string `json:"allow_patterns,omitempty"`
 	IgnorePatterns  []string `json:"ignore_patterns,omitempty"`
 	GatedAccess     bool     `json:"gated_access,omitempty"`
 	TrustRemoteCode bool     `json:"trust_remote_code,omitempty"`
@@ -273,6 +274,9 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if len(w.Packages) > 0 {
 		m["packages"] = append([]string(nil), w.Packages...)
+	}
+	if len(w.AllowPatterns) > 0 {
+		m["allow_patterns"] = append([]string(nil), w.AllowPatterns...)
 	}
 	if len(w.IgnorePatterns) > 0 {
 		m["ignore_patterns"] = append([]string(nil), w.IgnorePatterns...)

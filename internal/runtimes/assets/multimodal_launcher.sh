@@ -13,6 +13,7 @@ export NEXUS_MM_STEPS="{{STEPS}}"
 export NEXUS_MM_FRAMES="{{FRAMES}}"
 export NEXUS_MM_FPS="{{FPS}}"
 export NEXUS_MM_RESOLUTION="{{RESOLUTION}}"
+export NEXUS_MM_ALLOW_PATTERNS="{{ALLOW_PATTERNS}}"
 export NEXUS_MM_IGNORE_PATTERNS="{{IGNORE_PATTERNS}}"
 export NEXUS_MM_PREFER_FP16_VARIANT="{{PREFER_FP16}}"
 export NEXUS_MM_EAGER_LOAD="1"
@@ -468,16 +469,7 @@ fi
 _NEXUS_STEP="serve"
 _nexus_verify_mm_py "$NEXUS_MM_PY" || { echo "[安全拦截] 执行前复核多模态解释器属主与父目录链异常，已中止启动" >&2; exit 1; }
 if [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
-  SGL_OMNI_BIN=""; [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ -x "$NEXUS_ENV_ROOT/bin/sgl-omni" ] && SGL_OMNI_BIN="$NEXUS_ENV_ROOT/bin/sgl-omni"
-  [ -n "$SGL_OMNI_BIN" ] || SGL_OMNI_BIN="$(command -v sgl-omni || true)"
-  [ -n "$SGL_OMNI_BIN" ] || { echo "[星穹音频] 错误：未找到 sgl-omni 可执行文件" >&2; exit 1; }
-  unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
-  echo "[星穹音频] 权重已就绪，正在拉起 SGLang Omni（127.0.0.1:${NEXUS_MM_PORT}）..."
-  trap - EXIT
-  if "$SGL_OMNI_BIN" serve --help 2>&1 | grep -q -- "--model-name"; then
-    exec "$SGL_OMNI_BIN" serve --model-path "$NEXUS_MM_LOCAL_DIR" --model-name "$NEXUS_MM_REPO" --host 127.0.0.1 --port "$NEXUS_MM_PORT" --tts_engine.gpu_memory_fraction 0.62 --vocoder.gpu_memory_fraction 0.2
-  fi
-  exec "$SGL_OMNI_BIN" serve --model-path "$NEXUS_MM_LOCAL_DIR" --host 127.0.0.1 --port "$NEXUS_MM_PORT" --tts_engine.gpu_memory_fraction 0.62 --vocoder.gpu_memory_fraction 0.2
+{{SGLANG_OMNI_LAUNCH}}
 fi
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
 echo "[星穹多模态] 权重已就绪，正在拉起并预加载 HTTP 服务（端口 ${NEXUS_MM_PORT}）..."

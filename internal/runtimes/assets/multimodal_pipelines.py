@@ -91,23 +91,23 @@ def _load_pipeline_locked():
                 or idx_cls == "MiniMaxH3ModularPipeline"
                 or MODEL_ID.lower() == "minimaxai/minimax-h3"
             )
-            modular_img_kind = _detect_modular_image_kind(PIPELINE_KIND_HINT, idx_cls, MODEL_ID) if MODALITY == "image" else ""
-            if is_minimax_modular:
+            comfy_img_kind = _detect_comfy_image_kind(PIPELINE_KIND_HINT, MODEL_ID) if (MODALITY == "image" and callable(globals().get("_detect_comfy_image_kind"))) else ""
+            is_gguf_2512 = MODALITY == "image" and (PIPELINE_KIND_HINT == "qwen_image_2512_gguf" or MODEL_ID.lower() == "unsloth/qwen-image-2512-gguf")
+            modular_img_kind = "" if (comfy_img_kind or is_gguf_2512) else (_detect_modular_image_kind(PIPELINE_KIND_HINT, idx_cls, MODEL_ID) if MODALITY == "image" else "")
+            if comfy_img_kind:
+                _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_img_kind, MODEL_DIR)
+            elif is_gguf_2512:
+                _PIPELINE, _PIPELINE_KIND = _load_l4_gguf_image_pipeline(MODEL_DIR, dtype, torch)
+            elif is_minimax_modular:
                 from diffusers import ComponentsManager, ModularPipeline
-
                 _localize_modular_model_index(MODEL_DIR)
                 manager = ComponentsManager()
-                pipe = ModularPipeline.from_pretrained(
-                    MODEL_DIR,
-                    components_manager=manager,
-                    trust_remote_code=TRUST_REMOTE_CODE,
-                )
+                pipe = ModularPipeline.from_pretrained(MODEL_DIR, components_manager=manager, trust_remote_code=TRUST_REMOTE_CODE)
                 pipe.load_components(workflow="t2va", dtype=dtype)
                 _assert_pipeline_components_ready(pipe, "modular_minimax_h3", MODEL_DIR)
                 if torch.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
                     manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
-                _PIPELINE = pipe
-                _PIPELINE_KIND = "modular_minimax_h3"
+                _PIPELINE, _PIPELINE_KIND = pipe, "modular_minimax_h3"
             elif modular_img_kind:
                 pipe, mod_kind = _load_modular_image_pipeline(modular_img_kind, MODEL_DIR, dtype, torch)
                 _PIPELINE = pipe
@@ -128,10 +128,8 @@ def _load_pipeline_locked():
                         for fn_name in ("enable_slicing", "enable_tiling"):
                             fn = getattr(vae, fn_name, None)
                             if callable(fn):
-                                try:
-                                    fn()
-                                except Exception:
-                                    pass
+                                try: fn()
+                                except Exception: pass
                     _release_gpu_memory()
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "diffusers"
@@ -183,7 +181,9 @@ def _load_pipeline_locked():
                             else:
                                 raise
                     else:
-                        _apply_diffusers_cpu_offload(pipe, load_opts)
+                        fast_res = globals().get("_apply_l4_fast_partial_residency")
+                        if not (MODALITY == "image" and callable(fast_res) and fast_res(pipe, free_gb, torch)):
+                            _apply_diffusers_cpu_offload(pipe, load_opts)
                     if load_opts["is_sdxl"] or free_gb < 24.0 or (0.0 < load_opts["sys_ram_gb"] <= 20.0):
                         if hasattr(pipe, "enable_attention_slicing"):
                             pipe.enable_attention_slicing()

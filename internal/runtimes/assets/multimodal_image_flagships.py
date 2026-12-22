@@ -95,7 +95,8 @@ def _load_modular_image_pipeline(modular_kind: str, model_dir: str, dtype: Any, 
     )
     is_flux3 = modular_kind in {"modular_flux3_distilled", "modular_flux3"}
     disable_pe = (os.environ.get("NEXUS_MM_DISABLE_BUILTIN_PE") or "").strip().lower() in {"1", "true", "yes"}
-    if is_flux3 and (disable_pe or (free_gb > 0.0 and free_gb < 34.0)):
+    upsampler_req = (os.environ.get("NEXUS_MM_PROMPT_UPSAMPLER") or "").strip().lower() in {"required", "w4a8_required"}
+    if is_flux3 and (disable_pe or (not upsampler_req and free_gb > 0.0 and free_gb < 34.0)):
         if _pop_flux3_prompt_upsampler(pipe):
             _FALLBACK_NOTE = "当前显存档位或配置已关闭 FLUX.3 内置 9B 提示词扩写器，已直连核心生图主干"
             print(f"[星穹多模态] {_FALLBACK_NOTE}", flush=True)
@@ -232,7 +233,8 @@ def _build_flagship_image_kwargs(
         return kw
 
     if cls_name == "QwenImagePipeline" or "qwen-image-2512" in low_id:
-        tcfg = float(eff_cfg) if eff_cfg is not None else 4.0
+        is_lightning = "lightning" in (os.environ.get("NEXUS_MM_LORA_REPO") or "").lower()
+        tcfg = float(eff_cfg) if eff_cfg is not None else (1.0 if is_lightning else 4.0)
         kw = {
             "num_inference_steps": max(1, req_steps if req_steps is not None else DEFAULT_STEPS),
             "true_cfg_scale": tcfg,

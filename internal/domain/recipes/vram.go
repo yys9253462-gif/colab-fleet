@@ -306,7 +306,7 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 			if rec != nil {
 				audioBackend = strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "audio_backend", "")))
 			}
-			if audioBackend == "vllm-omni" || strings.Contains(strings.ToLower(targetModel), "-fp8") {
+			if audioBackend == "vllm-omni" || audioBackend == "sglang-omni" || strings.Contains(strings.ToLower(targetModel), "-fp8") {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 FP8 加速内核，请换用 L4-24GB/A100/G4 显卡或改选 T4 兼容档位", gpuType)
 			}
 		}

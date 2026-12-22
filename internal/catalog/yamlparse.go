@@ -468,6 +468,8 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.CoResidentGroup, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "packages":
 		w.Packages, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
+	case "allow_patterns":
+		w.AllowPatterns, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
 	case "ignore_patterns":
 		w.IgnorePatterns, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
 	case "gated_access":

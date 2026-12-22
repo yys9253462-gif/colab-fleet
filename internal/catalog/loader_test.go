@@ -85,7 +85,7 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 		t.Fatalf("MiniMax-H3-Image 声明异常: ok=%v spec=%+v", ok, h3Img)
 	}
 	flux3, ok := cat.Get("model-flux3-image-klein")
-	if !ok || flux3.Protocol() != ProtocolImage || flux3.Workflow.PipelineKind != "modular_flux3_distilled" || !flux3.Workflow.GatedAccess {
+	if !ok || flux3.Protocol() != ProtocolImage || flux3.Workflow.PipelineKind != "comfy_flux3_klein" || !flux3.Workflow.GatedAccess {
 		t.Fatalf("FLUX.3 Image Klein 声明异常: ok=%v spec=%+v", ok, flux3)
 	}
 	flux24b, ok := cat.Get("model-flux2-dev-4bit")

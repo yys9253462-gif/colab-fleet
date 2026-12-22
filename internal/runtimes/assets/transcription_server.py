@@ -467,6 +467,13 @@ def serve():
         await sem.acquire()
         try:
             text, duration, chunks = await asyncio.to_thread(transcribe_upload, file.file, fmt, mid, whisper, engine, postprocess, guard, max_upload_bytes, language=lang or None)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            raise HTTPException(500, f"语音转写内部异常（{type(exc).__name__}: {str(exc)[:300]}）") from exc
         finally:
             try:
                 if hasattr(file, "close"):

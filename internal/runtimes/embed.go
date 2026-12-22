@@ -123,6 +123,7 @@ type MultimodalParams struct {
 	FPS            int
 	Resolution     string
 	Packages       []string
+	AllowPatterns  []string
 	IgnorePatterns []string
 	HFEndpoint     string
 	HFToken        string
@@ -211,6 +212,7 @@ func MultimodalServerSource() string {
 		mustReadAsset("multimodal_image_flagships.py"),
 		mustReadAsset("multimodal_audio_flagships.py"),
 		mustReadAsset("multimodal_l4_opts.py"),
+		mustReadAsset("multimodal_comfyui.py"),
 		mustReadAsset("multimodal_pipelines.py"),
 		mustReadAsset("multimodal_video_image.py"),
 		mustReadAsset("multimodal_voices.py"),
@@ -355,11 +357,9 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 		return "moss-tts", "transformers, accelerate, fastapi, uvicorn, soundfile"
 	case "acestep15", "acestep15_xl_turbo":
 		return "acestep15", "acestep.inference, fastapi, uvicorn, soundfile"
-	case "zonos3_mini", "ming3_tts", "fish_s2_pro":
-		return "audio", "transformers, accelerate, fastapi, uvicorn, soundfile"
 	case "yue2":
 		return "yue2", "yue2, fastapi, uvicorn, soundfile"
-	case "drama3_sglang_omni":
+	case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro", "voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "cosyvoice3_sglang_omni":
 		return "sglang-omni", "huggingface_hub, torch"
 	case "qwen_tts", "qwen3_tts", "qwen_tts_base":
 		return "qwen-tts", "qwen_tts, fastapi, uvicorn, soundfile"
@@ -783,6 +783,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	basePkgs := defaultMultimodalPackages(modality, pipeKind, modelID)
 	allPkgs := sanitizePipList(append(basePkgs, p.Packages...))
 	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs, pipeKind)
+	allows := sanitizeIgnorePatterns(p.AllowPatterns, false)
 	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
 	l4EnvLines, err := renderMultimodalL4EnvBlock(p)
 	if err != nil {
@@ -802,6 +803,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{FRAMES}}", strconv.Itoa(frames),
 		"{{FPS}}", strconv.Itoa(fps),
 		"{{RESOLUTION}}", res,
+		"{{ALLOW_PATTERNS}}", strings.Join(allows, ","),
 		"{{IGNORE_PATTERNS}}", strings.Join(ignores, ","),
 		"{{PREFER_FP16}}", preferFP16,
 		"{{ENV_PROFILE}}", envProfile,
@@ -815,6 +817,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{MM_PREFLIGHT_PY}}", mustReadAsset("multimodal_preflight.py"),
 		"{{MM_EXT_SETUP}}", strings.ReplaceAll(mustReadAsset("multimodal_ext_setup.sh"), "{{TORCH_COMPAT_B64}}", torchCompatBase64()),
 		"{{AUDIO_ENV_SETUP}}", mustReadAsset("multimodal_audio_setup.sh"),
+		"{{SGLANG_OMNI_LAUNCH}}", mustReadAsset("multimodal_sglang_launch.sh"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
 		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
@@ -1020,7 +1023,7 @@ func renderMultimodalL4EnvBlock(p MultimodalParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	audioBackend, err := sanitizeL4Toggle(p.AudioBackend, "audio_backend", "native", "vllm-omni", "faster-whisper")
+	audioBackend, err := sanitizeL4Toggle(p.AudioBackend, "audio_backend", "native", "vllm-omni", "sglang-omni", "faster-whisper")
 	if err != nil {
 		return "", err
 	}

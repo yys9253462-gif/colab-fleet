@@ -78,14 +78,14 @@ def fmt_progress(dl, tot, spd):
 def is_ignored(rel_path, patterns):
     clean_rel = str(rel_path or "").lstrip("./")
     for pat in patterns:
-        if not pat:
-            continue
+        if not pat: continue
         if "/" not in pat and not any(ch in pat for ch in ("*", "?", "[")):
-            if clean_rel == pat:
-                return True
+            if clean_rel == pat: return True
         elif fnmatch.fnmatch(clean_rel, pat) or ("/" not in pat and fnmatch.fnmatch(os.path.basename(clean_rel), pat)):
             return True
     return False
+def is_allowed(rel_path, patterns):
+    return (not patterns) or is_ignored(rel_path, patterns)
 
 def _has_symlink_in_chain(path):
     p = Path(path)
@@ -341,6 +341,8 @@ def _write_path_file_atomic(path_file, payload_text, my_uid=None):
 def main():
     repo_id, path_file = (os.environ.get("NEXUS_MM_REPO") or "").strip(), (os.environ.get("NEXUS_MM_PATH_FILE") or "").strip()
     raw_cache, raw_ignore = (os.environ.get("NEXUS_MM_CACHE_DIR") or "").strip(), (os.environ.get("NEXUS_MM_IGNORE_PATTERNS") or "").strip()
+    raw_allow = (os.environ.get("NEXUS_MM_ALLOW_PATTERNS") or "").strip()
+    allow_patterns = [p.strip() for p in raw_allow.split(",") if p.strip()]
     ignore_patterns = [p.strip() for p in raw_ignore.split(",") if p.strip()]
     prefer_fp16 = (os.environ.get("NEXUS_MM_PREFER_FP16_VARIANT") or "0").strip().lower() in {"1", "true", "yes"}
     if not repo_id or not path_file:
@@ -380,7 +382,7 @@ def main():
                     print(f"[星穹多模态] 检测到 {len(paired_fp32)} 组半精度 fp16 变体权重，已自动跳过同组件全精度副本以降低盘占与内存峰值", flush=True)
             for sib in siblings:
                 rf = str(getattr(sib, "rfilename", "") or "")
-                if not rf or is_ignored(rf, ignore_patterns):
+                if not rf or not is_allowed(rf, allow_patterns) or is_ignored(rf, ignore_patterns):
                     continue
                 sz = getattr(sib, "size", None)
                 if sz is None and (lfs_obj := getattr(sib, "lfs", None)):
@@ -458,7 +460,7 @@ def main():
             workers = max(1, min(8, int((os.environ.get("NEXUS_MM_MAX_WORKERS") or "").strip() or (6 if has_tok else 4))))
         except ValueError:
             workers = 4
-        kwargs = {"repo_id": repo_id, "local_dir": str(target_dir), "max_workers": workers, **({"ignore_patterns": ignore_patterns} if ignore_patterns else {})}
+        kwargs = {"repo_id": repo_id, "local_dir": str(target_dir), "max_workers": workers, **({"allow_patterns": allow_patterns} if allow_patterns else {}), **({"ignore_patterns": ignore_patterns} if ignore_patterns else {})}
         for dl_try in range(3):
             try:
                 snapshot_download(**kwargs)

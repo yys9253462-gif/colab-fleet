@@ -19,7 +19,7 @@ models:
       model_id: "Comfy-Org/Ming-Image"
       port: 8188
       health_path: "/health"
-      pipeline_kind: "ming_image"
+      pipeline_kind: "comfy_ming_image"
       quant_tag: "int8-convrot"
       resolution: "1024x1024"
       steps: 12
@@ -35,8 +35,8 @@ models:
       l4_speed_label: "Colab L4 实测：2K 12步约 50~55s（峰值 21.8 GB）；1MP 按约 1/3 推算约 17~19s（估算）"
       vram_ledger: "DiT INT8-convrot 5.75 GiB + Ling-Mini-2.0 W4A8 11.93 GiB(分时卸载) + VAE 0.24 GiB → Colab L4 实测峰值 21.8 GB（20.3 GiB）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["diffusion_models/*bf16*", "text_encoders/*bf16*", "text_encoders/*int8*"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+      allow_patterns: ["diffusion_models/ming_image_0.2_design_int8_convrot.safetensors", "text_encoders/ming_image_0.2_ling_mini_2.0_w4a8.safetensors", "vae/ming_image_vae_bf16.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎（无头 ComfyUI INT8-ConvRot + W4A8）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/Ming-Image"}
       - {key: "steps", label: "官方推荐步数（12步）", type: "number", default: 12}
@@ -95,7 +95,7 @@ models:
     description: "通义 Apache-2.0 免门禁 20B 旗舰的 L4 专属提速档：采用社区 unsloth GGUF Q4_K_M（12.39 GiB）叠加 lightx2v Lightning 8 步加速 LoRA（0.79 GiB），默认 1024×1024、编码器分时卸载、SageAttention 默认关防黑图。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 18
-    estimated_disk_gb: 22
+    estimated_disk_gb: 32
     model_repo: "unsloth/Qwen-Image-2512-GGUF"
     license_name: "Apache-2.0"
     params_b: 20
@@ -108,6 +108,7 @@ models:
       model_id: "unsloth/Qwen-Image-2512-GGUF"
       port: 8188
       health_path: "/health"
+      pipeline_kind: "qwen_image_2512_gguf"
       quant_tag: "Q4_K_M"
       lora_repo: "lightx2v/Qwen-Image-2512-Lightning"
       lora_weight_name: "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors"
@@ -124,8 +125,9 @@ models:
       l4_speed_source: "estimated"
       l4_speed_label: "L4 估算：1MP 8步 Lightning 约 14~22s（2K 约 3 倍；SageAttention 默认关防黑图）"
       vram_ledger: "20B DiT Q4_K_M 12.39 GiB + Lightning LoRA 0.79 GiB + TE(卸载) + VAE 0.24 GiB → L4 峰值约 18.0 GiB"
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "gguf", "peft", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      allow_patterns: ["qwen-image-2512-Q4_K_M.gguf"]
+      start_command: "echo '由平台级多模态生图引擎（原生 Diffusers GGUF Q4_K_M + Lightning 8步）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen-Image-2512-GGUF"}
       - {key: "steps", label: "Lightning 采样步数", type: "number", default: 8}
@@ -137,8 +139,8 @@ models:
     category: "image"
     description: "通义 MAI 实验室 Apache-2.0 极速蒸馏文生图模型（6.2B）。分引擎口径：diffusers 路线默认 9 步 guidance_scale=0（本面板默认），ComfyUI 路线对应 8 步 CFG=1；L4 默认走社区 FP8（unsloth/Z-Image-Turbo-FP8，非 Comfy-Org，NVFP4 已拦截），亦可选社区 GGUF Q8_0（unsloth/Z-Image-Turbo-GGUF）。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 13.5
-    estimated_disk_gb: 15
+    estimated_vram_gb: 15.5
+    estimated_disk_gb: 34
     model_repo: "Tongyi-MAI/Z-Image-Turbo"
     license_name: "Apache-2.0"
     params_b: 6.2

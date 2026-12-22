@@ -188,6 +188,7 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		FPS:             extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 24),
 		Resolution:      extractStringParam(mergedParams, recipe.WorkflowJSON, "resolution", defaultRes),
 		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
+		AllowPatterns:   extractStringSlice(recipe.WorkflowJSON, "allow_patterns"),
 		IgnorePatterns:  extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
@@ -227,6 +228,7 @@ func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[strin
 		Port:            extractPort(mergedParams, recipe.WorkflowJSON, 8090),
 		Steps:           extractIntParam(mergedParams, recipe.WorkflowJSON, "steps", 8),
 		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
+		AllowPatterns:   extractStringSlice(recipe.WorkflowJSON, "allow_patterns"),
 		IgnorePatterns:  extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
@@ -262,7 +264,7 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 	case "whisper_asr":
 		return "whisper", "huggingface_hub transformers accelerate", true
 	case "faster_whisper_asr":
-		return "faster_whisper", "faster-whisper ctranslate2 huggingface_hub", true
+		return "faster_whisper", "faster-whisper ctranslate2 huggingface_hub nvidia-cublas-cu12 nvidia-cudnn-cu12", true
 	case "sensevoice_asr":
 		return "sensevoice", "funasr modelscope huggingface_hub", true
 	case "qwen3_asr":
@@ -274,7 +276,7 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 		case "model-whisper-large-v3-turbo":
 			return "whisper", "huggingface_hub transformers accelerate", true
 		case "model-faster-whisper-large-v3-turbo":
-			return "faster_whisper", "faster-whisper ctranslate2 huggingface_hub", true
+			return "faster_whisper", "faster-whisper ctranslate2 huggingface_hub nvidia-cublas-cu12 nvidia-cudnn-cu12", true
 		case "model-funasr-sensevoice-small":
 			return "sensevoice", "funasr modelscope huggingface_hub", true
 		case "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
@@ -337,6 +339,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			verifyMods = "fastapi, uvicorn, numpy, soundfile, funasr, modelscope, huggingface_hub"
 		} else if asrEngine == "faster_whisper" {
 			verifyMods = "fastapi, uvicorn, numpy, soundfile, faster_whisper, ctranslate2, huggingface_hub"
+			extraVerCheck = "; import glob, os, sys, torch; assert (not torch.cuda.is_available()) or os.path.exists('/usr/local/cuda/lib64/libcublas.so.12') or any(glob.glob(os.path.join(p, 'nvidia/cublas/lib/libcublas.so.12*')) for p in sys.path if p)"
 		} else if asrEngine == "qwen3_asr" {
 			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
 		}

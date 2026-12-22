@@ -116,4 +116,49 @@ print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","goog
       "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed $NEXUS_MM_TOK_MISS || _nexus_uv_pip_install $NEXUS_MM_TOK_MISS || true
     fi
   fi
+  # 阶段 A.6：Comfy-Org 单文件 INT8-ConvRot / W4A8 生图模型按需准备无头 ComfyUI 与 comfy-kitchen 内核（严禁触碰 CUDA torch）
+  if [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_ming_image" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_flux3_klein" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "ming_image" ]; then
+    _cf_base="/opt/nexus-repos"
+    if ! _nexus_mm_dir_usable "$_cf_base" 2>/dev/null; then
+      _cf_base="${NEXUS_RUN_DIR}/repos"
+      mkdir -m 700 -p "$_cf_base" 2>/dev/null || true
+    fi
+    export NEXUS_COMFYUI_DIR="${_cf_base}/ComfyUI"
+    _cf_ref="${NEXUS_IMAGE_REF_COMFYUI:-9e2af42e81a5e005aa369e19a37f42cc5cf0fe12}"
+    if [ ! -f "$NEXUS_COMFYUI_DIR/main.py" ] || [ "$(git -C "$NEXUS_COMFYUI_DIR" rev-parse HEAD 2>/dev/null || true)" != "$_cf_ref" ]; then
+      echo "[星穹多模态] 正在拉取固定修订版 ComfyUI 无头渲染引擎（${_cf_ref:0:12}）..."
+      rm -rf "$NEXUS_COMFYUI_DIR" 2>/dev/null || true
+      _cf_tmp="$(mktemp -d "${_cf_base}/.comfy.XXXXXX")"
+      if GIT_TERMINAL_PROMPT=0 timeout 300 git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git "$_cf_tmp" \
+        && GIT_TERMINAL_PROMPT=0 timeout 180 git -C "$_cf_tmp" fetch --depth 1 origin "$_cf_ref" \
+        && git -C "$_cf_tmp" checkout --detach FETCH_HEAD; then
+        mv -f "$_cf_tmp" "$NEXUS_COMFYUI_DIR"
+      else
+        rm -rf "$_cf_tmp" 2>/dev/null || true
+        echo "[星穹多模态] 错误：拉取 ComfyUI 无头引擎失败" >&2
+        exit 1
+      fi
+    fi
+    if ! "$NEXUS_MM_PY" -c "import comfy_kitchen, comfy_aimdo, aiohttp, yarl, torchsde, alembic, sqlalchemy, kornia, spandrel, blake3, simpleeval, av, pydantic_settings, psutil" >/dev/null 2>&1; then
+      echo "[星穹多模态] 正在补装 ComfyUI 无头运行依赖与 comfy-kitchen INT8/W4A8 内核（保护宿主 CUDA torch）..."
+      _cf_cfile="$(mktemp "${NEXUS_RUN_DIR}/.cf_c.XXXXXX")"
+      "$NEXUS_MM_PY" - "$_cf_cfile" <<'__NEXUS_CF_C__' 2>/dev/null || true
+import importlib.metadata as md, sys
+lines = []
+for n in ("torch", "torchvision", "torchaudio"):
+    try:
+        v = md.version(n)
+        if v: lines.append(f"{n}=={v}")
+    except Exception: pass
+if lines: open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+__NEXUS_CF_C__
+      "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 -q --upgrade-strategy only-if-needed -c "$_cf_cfile" \
+        "comfy-kitchen==0.2.45" "comfy-aimdo==0.6.2" torchsde "aiohttp>=3.11.8" "yarl>=1.18.0" \
+        psutil alembic "SQLAlchemy>=2.0.0" "av>=17.1.0" "simpleeval>=1.0.0" blake3 "kornia>=0.7.1" spandrel "pydantic-settings~=2.0"
+      rm -f -- "$_cf_cfile" 2>/dev/null || true
+    fi
+    if [ "$NEXUS_TORCH_CUDA_BEFORE" = "1" ]; then
+      "$NEXUS_MM_PY" -c 'import sys,torch; assert torch.cuda.is_available() and (not sys.argv[1] or torch.__version__==sys.argv[1])' "${NEXUS_TORCH_VER:-}" || { echo "[星穹多模态] 严重拦截：安装 ComfyUI 依赖后 torch CUDA 异常！" >&2; exit 1; }
+    fi
+  fi
 fi

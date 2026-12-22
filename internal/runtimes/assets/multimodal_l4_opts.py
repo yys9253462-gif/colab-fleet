@@ -179,9 +179,94 @@ def _apply_l4_image_call_kwargs(kw: Dict[str, Any], repo_id: str, pipe_kind: str
             kw["sigmas"] = sigmas
             kw["num_inference_steps"] = len(sigmas)
     low = (repo_id or "").strip().lower()
-    if "ming-image" in low or pipe_kind == "ming_image":
+    if "ming-image" in low or pipe_kind in {"ming_image", "comfy_ming_image"}:
         if kw.get("num_inference_steps") is None:
             kw["num_inference_steps"] = 12
+
+
+def _module_param_bytes(mod: Any) -> int:
+    if mod is None or not hasattr(mod, "parameters"):
+        return 0
+    total = 0
+    try:
+        for p in mod.parameters():
+            total += int(p.numel()) * int(p.element_size())
+    except Exception:
+        return 0
+    return total
+
+
+def _apply_l4_fast_partial_residency(pipe: Any, free_gb: float, torch_mod: Any) -> bool:
+    """L4 24GB 专属提速：主干 DiT 与 VAE 常驻显存，仅将文本编码器分时卸载，消除每图 12GB+ PCIe 往返开销。"""
+    if L4_ENCODER_OFFLOAD == "off" or not torch_mod.cuda.is_available() or free_gb < 17.5:
+        return False
+    backbone = getattr(pipe, "transformer", None)
+    vae = getattr(pipe, "vae", None)
+    te_names = [n for n in ("text_encoder", "text_encoder_2", "text_encoder_3") if getattr(pipe, n, None) is not None]
+    if backbone is None or not te_names:
+        return False
+    dit_gb = (_module_param_bytes(backbone) + _module_param_bytes(vae)) / (1024 ** 3)
+    if dit_gb <= 0.5 or dit_gb > max(14.5, free_gb - 6.0):
+        return False
+    try:
+        from accelerate import cpu_offload
+        backbone.to("cuda")
+        if vae is not None:
+            vae.to("cuda")
+        for tn in te_names:
+            cpu_offload(getattr(pipe, tn), execution_device=torch_mod.device("cuda:0"))
+        print(
+            f"[星穹多模态] 已启用 L4 极速部分常驻：DiT+VAE（{dit_gb:.2f} GiB）直驻 GPU，仅卸载 {', '.join(te_names)}（剩余显存余量约 {free_gb - dit_gb:.1f} GiB）",
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"[星穹多模态] L4 部分常驻初始化回退标准 CPU 卸载：{type(exc).__name__}: {exc}", flush=True)
+        try:
+            backbone.to("cpu")
+            if vae is not None:
+                vae.to("cpu")
+        except Exception:
+            pass
+        if callable(globals().get("_release_gpu_memory")):
+            _release_gpu_memory()
+        return False
+
+
+def _load_l4_gguf_image_pipeline(model_dir: str, dtype: Any, torch_mod: Any) -> Tuple[Any, str]:
+    """原生 Diffusers 加载社区 GGUF 生图权重（如 Qwen-Image-2512 Q4_K_M）并自动挂载配套基座与加速 LoRA。"""
+    _assert_non_blackwell_nvfp4_blocked(L4_QUANT_TAG, MODEL_ID)
+    from diffusers import GGUFQuantizationConfig, QwenImagePipeline, QwenImageTransformer2DModel
+    ggufs = sorted(Path(model_dir).rglob("*.gguf"))
+    if not ggufs:
+        raise RuntimeError(f"未在 {model_dir} 找到 GGUF 权重文件，请检查 allow_patterns 或网络下载日志")
+    gguf_file = ggufs[0]
+    base_repo = (os.environ.get("NEXUS_MM_BASE_REPO") or "Qwen/Qwen-Image-2512").strip()
+    print(f"[星穹多模态] 正在通过原生 Diffusers GGUF 加载主干 {gguf_file.name} 并装配配套组件 {base_repo}...", flush=True)
+    transformer = QwenImageTransformer2DModel.from_single_file(
+        str(gguf_file),
+        quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
+        torch_dtype=dtype,
+    )
+    pipe = QwenImagePipeline.from_pretrained(
+        base_repo,
+        transformer=transformer,
+        torch_dtype=dtype,
+        ignore_patterns=["transformer/*"],
+    )
+    if torch_mod.cuda.is_available():
+        free_gb = 0.0
+        try:
+            free_gb = torch_mod.cuda.mem_get_info(0)[0] / (1024 ** 3)
+        except Exception:
+            free_gb = 0.0
+        if not _apply_l4_fast_partial_residency(pipe, free_gb, torch_mod):
+            if hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+            else:
+                pipe.to("cuda")
+    _apply_l4_image_optimizations(pipe, MODEL_ID, "qwen_image_2512_gguf")
+    return pipe, "qwen_image_2512_gguf"
 
 
 def _detect_l4_audio_kind(hint: str, repo_id: str) -> str:

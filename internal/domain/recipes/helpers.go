@@ -422,7 +422,7 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "prompt_upsampler", []string{"on", "off", "required", "w4a8_required", "w4a8"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "audio_backend", []string{"native", "vllm-omni", "faster-whisper"}); err != nil {
+	if err := validateLlamaEnumParam(params, "audio_backend", []string{"native", "vllm-omni", "sglang-omni", "faster-whisper"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "stream_chunked", []string{"on", "off"}); err != nil {

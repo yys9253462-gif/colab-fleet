@@ -8,6 +8,9 @@ MTP_PREF_ORDER = ("Q4_0", "Q4_K_M", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "F16", "BF16
 MMPROJ_PREF_ORDER = ("INT4", "4X", "Q8_0", "Q4_K_M", "Q4_K", "BF16", "F16", "F32")
 ALLOWED_UNCENSORED_LORA = {
     ("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf"),
+    ("ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF", "Qwen4-35B-A3B-Uncensored-LoRA.gguf"),
+    ("MurakumoKyo/Qwen3.8-27B-Uncensored-LoRA-GGUF", "PhalaCloud-Qwen3.8-27B-Uncensored-LoRA_BF16.gguf"),
+    ("ZeroWw/gemma-4-26B-A4B-it-Uncensored-LoRA-GGUF", "gemma-4-26B-A4B-it-Uncensored-LoRA.gguf"),
 }
 
 def _ext_clean_candidates(repo_files, file_sizes):

@@ -60,7 +60,7 @@ models:
       model_id: "black-forest-labs/flux-3-image-klein-comfy"
       port: 8188
       health_path: "/health"
-      pipeline_kind: "modular_flux3_distilled"
+      pipeline_kind: "comfy_flux3_klein"
       quant_tag: "int8-convrot"
       resolution: "1024x1024"
       steps: 16
@@ -79,8 +79,8 @@ models:
       l4_speed_label: "L4 估算：1MP 官方固定16步约 14~20s（2K 约 3 倍耗时，不含首次冷载）"
       vram_ledger: "DiT INT8-convrot 5.83 GB + Qwen3-VL-4B INT8 4.86 GB + VAE 0.34 GB + 必填 W4A8 Upsampler 6.72 GB = 总账约 17.75 GB（L4 分时卸载峰值约 15.0 GiB）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["*base*", "*bf16*", "*nvfp4*", "*prompt_upsampler_int8_convrot*"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+      allow_patterns: ["diffusion_models/flux3-image-klein-int8-convrot.safetensors", "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors", "vae/flux2-vae.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎（无头 ComfyUI INT8-ConvRot + W4A8 扩写）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/flux-3-image-klein-comfy"}
       - {key: "steps", label: "官方固定采样步数（16步）", type: "number", default: 16}
@@ -339,12 +339,12 @@ models:
     category: "image"
     description: "通义极速文生图模型（7.1B），固化官方 8 步 sigma 时间步表，SageAttention 默认关闭防黑图。注意：主线 ComfyUI-GGUF 尚未合并 Qwen-Image-2.1 支持、直接加载 GGUF Q6_K 可能报错，推荐走 Comfy-Org/Qwen-Image-2.1（INT8-convrot+W4A8）或本面板 diffusers 分时卸载路线。许可证为 Qwen-Research 非商用研究许可。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 16.5
-    estimated_disk_gb: 22
+    estimated_vram_gb: 19.5
+    estimated_disk_gb: 34
     model_repo: "Qwen/Qwen-Image-2.1-Turbo"
     license_name: "Qwen-Research"
     params_b: 7.1
-    default_quant: "comfy_int8_w4a8"
+    default_quant: "bf16"
     release_label: "2026-10 固定8步"
     source_url: "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo"
     supports_tuning: true
@@ -353,7 +353,7 @@ models:
       model_id: "Qwen/Qwen-Image-2.1-Turbo"
       port: 8188
       health_path: "/health"
-      quant_tag: "comfy_int8_w4a8"
+      quant_tag: "bf16"
       resolution: "1024x1024"
       steps: 8
       batch_size: 1
@@ -366,14 +366,14 @@ models:
       teacache: "off"
       l4_tier_status: "ready"
       license_warning: "非商用研究许可（Qwen-Research）"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：1MP 固定8步约 9~15s（2K 约 3 倍；SageAttention 默认关防黑图；GGUF 尚未合并有报错风险）"
-      vram_ledger: "Comfy-Org DiT INT8 6.76 GiB + Qwen3-VL-8B W4A8 5.88 GiB(卸载) + VAE 0.63 GiB → L4 峰值约 16.5 GiB（原版 BF16 卸载约 19.5 GiB）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：原版 BF16 分时卸载 1MP 固定8步约 90s（SageAttention 默认关防黑图；2K 约 3 倍）"
+      vram_ledger: "原版 BF16 DiT 13.25 GiB + Qwen3-VL-8B 16.33 GiB(卸载) + VAE 1.26 GiB → L4 分时卸载峰值约 19.5 GiB（磁盘 30.3 GB）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1-Turbo"}
-      - {key: "quant_tag", label: "权重路线", type: "string", default: "comfy_int8_w4a8", options: ["comfy_int8_w4a8", "bf16"]}
+      - {key: "quant_tag", label: "权重路线", type: "string", default: "bf16", options: ["bf16", "comfy_int8_w4a8"]}
       - {key: "steps", label: "固定采样步数（固化8步sigma）", type: "number", default: 8}
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
       - {key: "sage_attention", label: "SageAttention（Qwen系默认关防黑图）", type: "string", default: "off", options: ["off", "force"]}

@@ -3,6 +3,8 @@ from pathlib import Path
 
 hint = (os.environ.get("NEXUS_MM_PIPELINE_KIND") or "").strip().lower()
 repo_low = (os.environ.get("NEXUS_MM_REPO") or "").strip().lower()
+if hint in {"comfy_ming_image", "comfy_flux3_klein", "qwen_image_2512_gguf"} or "comfy-org/ming-image" in repo_low or "flux-3-image-klein-comfy" in repo_low or repo_low == "unsloth/qwen-image-2512-gguf":
+    sys.exit(0)
 model_dir = (os.environ.get("NEXUS_MM_LOCAL_DIR") or "").strip()
 cls_name, docs = "", []
 for fn in ("modular_model_index.json", "model_index.json"):

@@ -64,7 +64,7 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 			effKind = inferAudioPipelineKind(modelID, nil)
 		}
 		switch effKind {
-		case "drama3_sglang_omni":
+		case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro", "voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "cosyvoice3_sglang_omni":
 			return []string{"huggingface_hub"}
 		case "moss_tts":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "accelerate", "safetensors", "soundfile"}

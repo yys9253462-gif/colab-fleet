@@ -1,7 +1,47 @@
 # faster-whisper（CTranslate2）极速低显存语音转写分支（适用于 L4 / T4 高并发与 ASR+TTS 共卡）。
 # 与 transcription_server.py 拼接加载，输出与 OpenAI /v1/audio/transcriptions 全格式 100% 兼容。
+import ctypes
+import glob as _fw_glob
 import os
 import sys
+
+
+def _preload_cuda12_runtime_libs():
+    """在 CUDA 13 宿主机上为 CTranslate2 预加载隔离环境内的 nvidia-cublas-cu12 / cudnn-cu12 动态库。"""
+    if os.name != "posix":
+        return []
+    lib_dirs, seen = [], set()
+    for base in list(sys.path):
+        if not base or not os.path.isdir(base):
+            continue
+        for sub in ("nvidia/cublas/lib", "nvidia/cudnn/lib"):
+            cand = os.path.join(base, sub)
+            if os.path.isdir(cand) and cand not in seen:
+                seen.add(cand)
+                lib_dirs.append(cand)
+    if lib_dirs:
+        old = os.environ.get("LD_LIBRARY_PATH") or ""
+        parts = [d for d in lib_dirs if d not in old.split(":")]
+        if parts:
+            os.environ["LD_LIBRARY_PATH"] = ":".join(parts) + (":" + old if old else "")
+    loaded = []
+    # 按依赖顺序先载 libcublasLt 再载 libcublas，随后按需载 cudnn 9 动态库，全局符号可见供 ctranslate2 直接解析。
+    patterns = ("libcublasLt.so.12*", "libcublas.so.12*", "libcudnn_ops.so.9*", "libcudnn_cnn.so.9*", "libcudnn.so.9*")
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+    for pat in patterns:
+        for d in lib_dirs:
+            hits = sorted(_fw_glob.glob(os.path.join(d, pat)))
+            for so in hits:
+                if os.path.isfile(so):
+                    try:
+                        ctypes.CDLL(so, mode=rtld_global)
+                        loaded.append(so)
+                        break
+                    except OSError:
+                        pass
+    if loaded:
+        print(f"[语音转写] 已为 CTranslate2 预加载 CUDA 12 兼容共享库（{len(loaded)} 个）：{', '.join(os.path.basename(x) for x in loaded)}", flush=True)
+    return loaded
 
 
 def resolve_faster_whisper_compute_type(cuda, env=None):
@@ -15,13 +55,15 @@ def resolve_faster_whisper_compute_type(cuda, env=None):
 
 def load_faster_whisper_engine(mid, cuda, env=None):
     """加载 faster-whisper（CTranslate2）模型，支持 mobiuslabsgmbh / deepdml 官方 CT2 仓库。"""
+    if cuda:
+        _preload_cuda12_runtime_libs()
     try:
         from faster_whisper import WhisperModel
     except ModuleNotFoundError as exc:
         missing = exc.name or "faster_whisper"
         msg = (
             f"[语音转写][启动失败] faster-whisper 缺少运行依赖 {missing}，"
-            "请安装：python3 -m pip install faster-whisper ctranslate2 huggingface_hub"
+            "请安装：python3 -m pip install faster-whisper ctranslate2 huggingface_hub nvidia-cublas-cu12 nvidia-cudnn-cu12"
         )
         print(msg, file=sys.stderr, flush=True)
         raise RuntimeError(msg) from exc

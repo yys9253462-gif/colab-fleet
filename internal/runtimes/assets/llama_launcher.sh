@@ -188,12 +188,17 @@ _nexus_read_safe_path() {
   local pf="$1" v=""
   if [ -n "$pf" ] && [ -f "$pf" ] && [ ! -L "$pf" ]; then
     v="$(cat "$pf" 2>/dev/null || true)"
-    [ -n "$v" ] && [ -f "$v" ] && [ ! -L "$v" ] && printf '%s' "$v"
+    if [ -n "$v" ] && [ -f "$v" ] && [ ! -L "$v" ]; then
+      printf '%s' "$v"
+    fi
   fi
+  return 0
 }
 LOCAL_DRAFT="$(_nexus_read_safe_path "$NEXUS_GGUF_DRAFT_PATH_FILE")"
 LOCAL_DRAFT_KIND=""
-[ -f "$NEXUS_GGUF_DRAFT_KIND_FILE" ] && [ ! -L "$NEXUS_GGUF_DRAFT_KIND_FILE" ] && LOCAL_DRAFT_KIND="$(cat "$NEXUS_GGUF_DRAFT_KIND_FILE" 2>/dev/null || true)"
+if [ -f "$NEXUS_GGUF_DRAFT_KIND_FILE" ] && [ ! -L "$NEXUS_GGUF_DRAFT_KIND_FILE" ]; then
+  LOCAL_DRAFT_KIND="$(cat "$NEXUS_GGUF_DRAFT_KIND_FILE" 2>/dev/null || true)"
+fi
 LOCAL_MMPROJ="$(_nexus_read_safe_path "$NEXUS_GGUF_MMPROJ_PATH_FILE")"
 LOCAL_LORA="$(_nexus_read_safe_path "$NEXUS_GGUF_LORA_PATH_FILE")"
 echo "[星穹GGUF] 权重已就绪，开始加载模型：$LOCAL_GGUF"
@@ -233,8 +238,9 @@ if __nexus_llama_server_usable; then
   fi
   if [ "$_spec_mode" != "off" ] && printf "%s" "$LLAMA_HELP" | grep -q -- "--spec-type"; then
     _want_mtp=0
-    [ "$_spec_mode" = "mtp" ] && _want_mtp=1
-    [ "$_spec_mode" = "auto" ] && [ "$LOCAL_DRAFT_KIND" = "mtp" ] && _want_mtp=1
+    if [ "$_spec_mode" = "mtp" ] || { [ "$_spec_mode" = "auto" ] && [ "$LOCAL_DRAFT_KIND" = "mtp" ]; }; then
+      _want_mtp=1
+    fi
     if [ "$_want_mtp" = "1" ]; then
       if printf "%s" "$LLAMA_HELP" | grep -q -- "draft-mtp"; then
         _dflash_type="draft-mtp"; _spec_n_max="${NEXUS_LLAMA_SPEC_DRAFT_N_MAX:-1}"
@@ -247,7 +253,9 @@ if __nexus_llama_server_usable; then
     fi
     if [ -n "$_dflash_type" ]; then
       _dflash_min_headroom=1536
-      [ "$_spec_mode" = "on" ] || [ "$_spec_mode" = "dflash" ] || [ "$_spec_mode" = "mtp" ] && _dflash_min_headroom=512
+      if [ "$_spec_mode" = "on" ] || [ "$_spec_mode" = "dflash" ] || [ "$_spec_mode" = "mtp" ]; then
+        _dflash_min_headroom=512
+      fi
       if [ -n "$_gpu_free" ] && [ "$_w_mib" -gt 0 ]; then
         _dflash_headroom=$(( _gpu_free - _w_mib - _draft_mib ))
         if [ "$_dflash_headroom" -ge "$_dflash_min_headroom" ]; then
@@ -315,10 +323,22 @@ if __nexus_llama_server_usable; then
   if [ -n "$_fa_help" ]; then
     _fa_req="$(printf '%s' "${NEXUS_LLAMA_FLASH_ATTN:-}" | tr '[:upper:]' '[:lower:]')"
     _fa_takes_arg=0
-    printf "%s" "$_fa_help" | grep -qiE '(on\|off|\[on|\{on|\bauto\b)' && _fa_takes_arg=1
-    case "$_kv_v" in q4_0|q4_1|q8_0) [ "$_fa_req" = "auto" ] && _fa_req="on" ;; esac
+    if printf "%s" "$_fa_help" | grep -qiE '(on\|off|\[on|\{on|\bauto\b)'; then
+      _fa_takes_arg=1
+    fi
+    case "$_kv_v" in
+      q4_0|q4_1|q8_0)
+        if [ "$_fa_req" = "auto" ]; then
+          _fa_req="on"
+        fi
+        ;;
+    esac
     case "$_fa_req" in
-      off|0|false) [ "$_fa_takes_arg" = "1" ] && LLAMA_EXTRA_FLAGS+=("-fa" "off") ;;
+      off|0|false)
+        if [ "$_fa_takes_arg" = "1" ]; then
+          LLAMA_EXTRA_FLAGS+=("-fa" "off")
+        fi
+        ;;
       auto)
         _fa_enabled=1
         if [ "$_fa_takes_arg" = "1" ]; then LLAMA_EXTRA_FLAGS+=("-fa" "auto"); else LLAMA_EXTRA_FLAGS+=("-fa"); fi ;;
@@ -369,11 +389,15 @@ if __nexus_llama_server_usable; then
     case "$_ncmoe_req" in
       auto)
         if [ -n "$_gpu_free" ] && [ "$_w_mib" -gt 0 ]; then
-          _tot_l="${NEXUS_LLAMA_TOTAL_LAYERS:-40}"; _tot_l="${_tot_l//[^0-9]/}"; [ "${_tot_l:-0}" -le 0 ] && _tot_l=40
-          _kv_rate=24; [ "$_kv_v" = "q4_0" ] && _kv_rate=18; [ "$_kv_k" = "f16" ] || [ -z "$_kv_k" ] && _kv_rate=36
+          _tot_l="${NEXUS_LLAMA_TOTAL_LAYERS:-40}"; _tot_l="${_tot_l//[^0-9]/}"
+          if [ "${_tot_l:-0}" -le 0 ]; then _tot_l=40; fi
+          _kv_rate=24
+          if [ "$_kv_v" = "q4_0" ]; then _kv_rate=18; fi
+          if [ "$_kv_k" = "f16" ] || [ -z "$_kv_k" ]; then _kv_rate=36; fi
           _est_kv_mib=$(( (_nexus_effective_ctx * _nexus_np / 1024) * _kv_rate ))
           _need_mib=$(( _w_mib + _draft_mib + _mmproj_mib + _est_kv_mib + 1024 ))
-          _layer_mib=$(( (_w_mib * 85) / (100 * _tot_l) )); [ "$_layer_mib" -lt 64 ] && _layer_mib=64
+          _layer_mib=$(( (_w_mib * 85) / (100 * _tot_l) ))
+          if [ "$_layer_mib" -lt 64 ]; then _layer_mib=64; fi
           _pick_n=0
           while [ "$_pick_n" -lt "$_tot_l" ] && [ $(( _need_mib - _pick_n * _layer_mib )) -gt "$_gpu_free" ]; do
             _pick_n=$(( _pick_n + 1 ))
@@ -386,7 +410,10 @@ if __nexus_llama_server_usable; then
           fi
         fi ;;
       *[!0-9]*) echo "[星穹GGUF] 警告：忽略非法 NEXUS_LLAMA_N_CPU_MOE 值" ;;
-      *) [ "$_ncmoe_req" -ge 1 ] && [ "$_ncmoe_req" -le 128 ] && LLAMA_EXTRA_FLAGS+=("--n-cpu-moe" "$_ncmoe_req") ;;
+      *)
+        if [ "$_ncmoe_req" -ge 1 ] && [ "$_ncmoe_req" -le 128 ]; then
+          LLAMA_EXTRA_FLAGS+=("--n-cpu-moe" "$_ncmoe_req")
+        fi ;;
     esac
   fi
 
@@ -466,7 +493,7 @@ fi
 __NEXUS_GGUF_RUNNER__
 chmod 700 "$RUNNER_TMP" && mv -f "$RUNNER_TMP" "$RUNNER_SCRIPT" && RUNNER_TMP=""
 trap - EXIT
-[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
+[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE" || true
 nohup bash "$RUNNER_SCRIPT" > "$LOG_FILE" 2>&1 &
 sleep 2
 tail -n 25 "$LOG_FILE" 2>/dev/null || true
