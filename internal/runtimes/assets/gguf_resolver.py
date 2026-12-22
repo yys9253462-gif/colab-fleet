@@ -400,12 +400,14 @@ def main():
     entry_file, selected_files, label = select_gguf_files(repo_files, quant_tag, file_sizes=size_map or None)
     if not entry_file or not selected_files:
         raise ValueError(f"仓库 {repo_id} 未找到任何可用的主模型 .gguf 权重文件（已自动过滤 mmproj/patch/draft/lora/.key）")
-    draft_path_file, draft_file = (os.environ.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip(), ""
-    if draft_path_file and (os.environ.get("NEXUS_LLAMA_SPEC_DFLASH") or "auto").strip().lower() not in ("off", "0", "false", "none"):
-        draft_file = select_dflash_draft_file(repo_files, quant_tag, file_sizes=size_map or None)
-        if draft_file and draft_file not in selected_files:
-            selected_files = list(selected_files) + [draft_file]
-            print(f"[星穹GGUF] 检测到配套 DFlash 投机加速草稿权重：{draft_file}（将同步拉取以提升推理速度）", flush=True)
+    draft_pf, draft_kf, mmproj_pf = (os.environ.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_DRAFT_KIND_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_MMPROJ_PATH_FILE") or "").strip()
+    draft_file, draft_kind, mmproj_file = "", "", ""
+    if (aux_fn := globals().get("resolve_aux_files")): draft_file, draft_kind, mmproj_file = aux_fn(repo_files, quant_tag, size_map, os.environ, select_dflash_draft_file)
+    elif draft_pf and (os.environ.get("NEXUS_LLAMA_SPEC_DFLASH") or "auto").strip().lower() not in ("off", "0", "false", "none"):
+        if (df := select_dflash_draft_file(repo_files, quant_tag, file_sizes=size_map or None)): draft_file, draft_kind = df, "dflash"
+    for af, tag_msg in ((draft_file, f"{draft_kind.upper()} 投机加速草稿权重"), (mmproj_file, "视觉投影权重")):
+        if af and af not in selected_files:
+            selected_files = list(selected_files) + [af]; print(f"[星穹GGUF] 检测到配套{tag_msg}：{af}（将同步拉取）", flush=True)
     target_dir.mkdir(mode=0o700, exist_ok=True)
     if target_dir.is_symlink() or not target_dir.is_dir() or (my_uid is not None and target_dir.lstat().st_uid != my_uid):
         raise ValueError("模型缓存子目录安全校验失败")
@@ -474,16 +476,19 @@ def main():
     finally: stop_evt.set(); mon_thread.join(timeout=1.0)
     t_res, entry_raw = _safe_resolve(target_dir), target_dir / entry_file
     local_entry = _safe_resolve(entry_raw)
-    if t_res is None or local_entry is None or entry_raw.is_symlink() or not local_entry.is_file():
-        raise RuntimeError(f"模型权重下载完成后未找到预期入口文件: {entry_raw}")
-    try:
-        if os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res): raise RuntimeError("模型入口文件路径越界")
-    except ValueError as exc: raise RuntimeError("模型入口文件路径越界") from exc
+    if t_res is None or local_entry is None or entry_raw.is_symlink() or not local_entry.is_file() or os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res):
+        raise RuntimeError(f"模型权重下载完成后校验失败: {entry_raw}")
     _write_path_file_atomic(path_file, str(local_entry), my_uid=my_uid)
-    if draft_path_file and draft_file:
-        draft_raw, local_draft = target_dir / draft_file, _safe_resolve(target_dir / draft_file)
-        if local_draft is not None and not draft_raw.is_symlink() and local_draft.is_file() and os.path.commonpath([str(t_res), str(local_draft)]) == str(t_res):
-            _write_path_file_atomic(draft_path_file, str(local_draft), my_uid=my_uid)
-            print(f"[星穹GGUF] DFlash 加速草稿权重就绪：{local_draft}", flush=True)
+    def _emit_aux(pf, rel, msg):
+        raw_p, res_p = target_dir / rel, _safe_resolve(target_dir / rel)
+        if pf and rel and res_p is not None and not raw_p.is_symlink() and res_p.is_file() and os.path.commonpath([str(t_res), str(res_p)]) == str(t_res):
+            _write_path_file_atomic(pf, str(res_p), my_uid=my_uid); print(f"[星穹GGUF] {msg}：{res_p}", flush=True); return True
+        return False
+    if _emit_aux(draft_pf, draft_file, f"{draft_kind.upper()} 加速草稿权重就绪") and draft_kf and draft_kind: _write_path_file_atomic(draft_kf, draft_kind, my_uid=my_uid)
+    _emit_aux(mmproj_pf, mmproj_file, "视觉投影权重就绪")
+    lora_pf, lora_repo, lora_file = (os.environ.get("NEXUS_GGUF_LORA_PATH_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_LORA_REPO") or "").strip(), (os.environ.get("NEXUS_GGUF_LORA_FILE") or "").strip()
+    if lora_pf and lora_repo and lora_file and (lora_fn := globals().get("download_safe_lora")):
+        if (local_lora := lora_fn(snapshot_download, cache_root_path, lora_repo, lora_file, my_uid=my_uid)):
+            _write_path_file_atomic(lora_pf, local_lora, my_uid=my_uid); print(f"[星穹GGUF] 可选无审查 LoRA 适配器就绪：{local_lora}", flush=True)
     print(f"[星穹GGUF] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{local_entry}", flush=True)
 if __name__ == "__main__": main()

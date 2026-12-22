@@ -1,0 +1,447 @@
+# 星穹算力台二代内置模型清单：L4 24GB 极速推理双轨专精（11 款：3 款校准 + 8 款新增，MoE + Glimmer 旗舰，默认 llama.cpp + GGUF Q4/IQ4）
+models:
+  - id: "model-muse-glimmer-15-30b-official-gguf"
+    name: "Muse Glimmer 1.5 30B 官方 INT4 三件套（视觉+DFlash2 · 可选无审查LoRA）"
+    category: "llm"
+    description: "Meta 官方 INT4-Q4_K 完整三件套（Apache-2.0，主权重 14.61 GiB + mmproj 视觉 1.55 GiB + DFlash2 草稿 1.75 GiB，另可选挂载 AtomicChat 10MB 无审查 LoRA），默认混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）与 -np 1，128K 满配仅约 19.8 GiB 稳跑单卡 L4。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.7
+    estimated_disk_gb: 20
+    model_repo: "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 30
+    default_quant: "INT4-Q4_K"
+    release_label: "2026-12 L4旗舰"
+    source_url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+      port: 8000
+      quant_tag: "INT4-Q4_K"
+      ctx_size: 131072
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "dflash"
+      spec_draft_n_max: 15
+      mmproj: "on"
+      uncensored_lora: "off"
+      reasoning_effort: "medium"
+      reasoning_format: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 35–48 tok/s（DFlash2，参考同系 L4 实测 33.6–46.2 tok/s）"
+      l4_ttft_label: "估算关思考首字 ~1.2s"
+      vram_ledger: "权重 14.61G + 视觉/草稿 3.30G + KV(32K 0.20G / 64K 0.37G / 128K 0.70G) → 128K 约 19.8G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format {reasoning_format} > /tmp/nexus_glimmer_off_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_glimmer_off_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "meta-models/Muse-Glimmer-1.5-30B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "INT4-Q4_K", options: ["INT4-Q4_K"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 131072}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "spec_mode", label: "投机解码开关", type: "select", default: "dflash", options: ["dflash", "off"]}
+      - {key: "mmproj", label: "视觉多模态投影", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto", "2"]}
+      - {key: "reasoning_effort", label: "默认思考强度", type: "select", default: "medium", options: ["low", "medium", "high", "xhigh"]}
+      - {key: "reasoning_format", label: "思考解析格式", type: "select", default: "auto", options: ["auto", "deepseek", "none"]}
+      - {key: "reasoning_budget", label: "思考词元预算（-1不限/0关闭）", type: "number", default: -1}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-muse-glimmer-15-30b-gguf"
+    name: "Muse Glimmer 1.5 30B GGUF（Unsloth UD-Q4_K_XL · DFlash2 极速版）"
+    category: "llm"
+    description: "Unsloth 无损转换 Meta Muse Glimmer 1.5 30B GGUF（201 万下载，Apache-2.0，默认 UD-Q4_K_XL 仅 14.61 GiB，已剔除非 Blackwell 不可用的 NVFP4），自动挂载 DFlash2 草稿头（1.75 GiB）与混合 KV（-ctk q8_0 -ctv q4_0 + -fa on），可选挂无审查 LoRA，单卡 L4 高速畅跑。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 17.4
+    estimated_disk_gb: 19
+    model_repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 30
+    default_quant: "UD-Q4_K_XL"
+    release_label: "2026-12 L4优选"
+    source_url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+      port: 8000
+      quant_tag: "UD-Q4_K_XL"
+      ctx_size: 65536
+      parallel_slots: "auto"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "dflash"
+      spec_draft_n_max: 15
+      mmproj: "off"
+      uncensored_lora: "off"
+      reasoning_effort: "medium"
+      reasoning_format: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 35–48 tok/s（DFlash2，参考同系 L4 实测 33.6–46.2 tok/s）"
+      l4_ttft_label: "估算关思考首字 ~1.2s"
+      vram_ledger: "权重 14.61G + DFlash 1.75G + KV(32K 0.20G / 64K 0.37G / 128K 0.70G) → 64K 约 17.4G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format {reasoning_format} > /tmp/nexus_muse_glimmer15_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_gguf_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Muse-Glimmer-1.5-30B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "UD-Q4_K_XL", options: ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_M", "UD-Q6_K_XL", "Q8_0", "BF16"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "spec_mode", label: "投机解码开关", type: "select", default: "dflash", options: ["dflash", "off"]}
+      - {key: "mmproj", label: "视觉多模态投影", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "auto", options: ["auto", "1", "2", "4"]}
+      - {key: "reasoning_effort", label: "默认思考强度", type: "select", default: "medium", options: ["low", "medium", "high", "xhigh"]}
+      - {key: "reasoning_format", label: "思考解析格式", type: "select", default: "auto", options: ["auto", "deepseek", "none"]}
+      - {key: "reasoning_budget", label: "思考词元预算（-1不限/0关闭）", type: "number", default: -1}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-l4-gguf"
+    name: "Qwen4-35B-A3B L4 极速版（IQ4_XS · PLE 词表驻内存）"
+    category: "llm"
+    description: "通义千问 35B-A3B 混合专家 L4 专调版（4116 万下载，Apache-2.0，UD-IQ4_XS 仅 19.11 GiB 主权重进显存，10.73 GiB 20B PLE 词表自动驻留系统内存）。默认 16K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 + --n-cpu-moe auto，防爆显存；128K 约 22.4 GiB 贴边需触发自动卸载。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.5
+    estimated_disk_gb: 34
+    model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "IQ4_XS"
+    release_label: "2026-12 L4 MoE"
+    source_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Qwen4-35B-A3B-GGUF"
+      port: 8000
+      quant_tag: "IQ4_XS"
+      ctx_size: 16384
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      uncensored_lora: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 42–60 tok/s（A3B 全 GPU 带宽测算；128K 贴边卸载约 25–38 tok/s）"
+      l4_ttft_label: "估算首字 <0.8s"
+      vram_ledger: "GPU权重 19.11G(PLE 10.73G驻内存) + KV(32K 0.89G / 64K 1.20G / 128K 1.82G) → 16K 20.5G / 128K 22.4G贴边"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_qwen4_l4_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_l4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen4-35B-A3B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "Q3_K_XL", "IQ3_S", "IQ2_XXS"]}
+      - {key: "ctx_size", label: "上下文窗口（128K 贴边建议 ≤32K）", type: "number", default: 16384}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2", "4"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-nemotron-cascade3-30b-a3b-gguf"
+    name: "Nemotron Cascade 3 30B-A3B（英伟达 Mamba2+MoE · IQ4_NL）"
+    category: "llm"
+    description: "NVIDIA Nemotron Cascade 3 混合 Mamba2+MoE 30B-A3B（6 层注意力 + 23 层 Mamba2，超小 KV 占用）。实测 Q4_K_M 达 24.52 GB 放不下 L4，本配方默认实际量化 IQ4_NL（16.74 GiB / 17.98 GB，可选 LayerFit-IQ4_NL），配合混合 KV 与 -np 1，64K/128K 轻松全 GPU 畅跑 L4。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.0
+    estimated_disk_gb: 19.5
+    model_repo: "netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+    license_name: "NVIDIA-Open"
+    params_b: 31.6
+    default_quant: "IQ4_NL"
+    release_label: "2026-12 L4 MoE"
+    source_url: "https://huggingface.co/netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"
+      port: 8000
+      quant_tag: "IQ4_NL"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 45–65 tok/s（A3.5B 全 GPU + 极轻 Mamba2 缓存）"
+      l4_ttft_label: "估算首字 <0.6s"
+      vram_ledger: "权重 16.74G(IQ4_NL) + KV(32K 0.46G / 64K 0.53G / 128K 0.68G) → 64K 18.0G / 128K 18.1G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_cascade3_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_cascade3_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "netprojects/Nemotron-Labs-Cascade-3-30B-A3B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位（Q4_K_M 24.5GB 放不下 L4）", type: "select", default: "IQ4_NL", options: ["IQ4_NL", "LayerFit-IQ4_NL", "Q4_K_XL", "Q4_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-nemotron3-nano-30b-a3b-gguf"
+    name: "Nemotron-3 Nano 30B-A3B GGUF（英伟达长文高速 MoE · IQ4_NL）"
+    category: "llm"
+    description: "Unsloth 转换 NVIDIA Nemotron-3-Nano 30B-A3B（12.2 万下载，Mamba2+MoE 仅 6 层注意力，长文 KV 几乎不涨）。Q4_K_M 实测 24.57 GB 超出 L4 容量，默认实际量化 IQ4_NL（16.93 GiB / 18.18 GB），混合 KV + -np 1 稳跑单卡 L4 64K/128K。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.2
+    estimated_disk_gb: 20
+    model_repo: "unsloth/Nemotron-3-Nano-30B-A3B-GGUF"
+    license_name: "NVIDIA-Open"
+    params_b: 31.6
+    default_quant: "IQ4_NL"
+    release_label: "2026-12 L4 MoE"
+    source_url: "https://huggingface.co/unsloth/Nemotron-3-Nano-30B-A3B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Nemotron-3-Nano-30B-A3B-GGUF"
+      port: 8000
+      quant_tag: "IQ4_NL"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 45–65 tok/s（A3.5B 全 GPU + 极轻 Mamba2 缓存）"
+      l4_ttft_label: "估算首字 <0.6s"
+      vram_ledger: "权重 16.93G(IQ4_NL) + KV(32K 0.46G / 64K 0.53G / 128K 0.68G) → 64K 18.2G / 128K 18.3G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_nemotron_nano_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_nemotron_nano_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Nemotron-3-Nano-30B-A3B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位（Q4_K_M 24.57GB 放不下 L4）", type: "select", default: "IQ4_NL", options: ["IQ4_NL", "IQ4_XS", "Q4_K_S", "Q4_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-26b-a4b-gguf"
+    name: "Gemma 4 26B-A4B MoE Q4 速度档（L4 高速混合专家）"
+    category: "llm"
+    description: "谷歌 491 万下载混合专家模型速度档（总参 25.8B / 激活 4B，实测 UD-Q4_K_M 单片 15.78 GiB，Apache-2.0），默认 64K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 全 GPU 高速推理（当前默认加载纯文本权重，如需更高精度请选 Q5_K_M 质量档）。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 17.1
+    estimated_disk_gb: 17.5
+    model_repo: "unsloth/gemma-4-26B-A4B-it-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 25.8
+    default_quant: "Q4_K_M"
+    release_label: "2026 L4速度档"
+    source_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/gemma-4-26B-A4B-it-GGUF"
+      port: 8000
+      quant_tag: "Q4_K_M"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      uncensored_lora: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 42–58 tok/s（A4B 全 GPU 300GB/s 带宽测算）"
+      l4_ttft_label: "估算首字 <0.7s"
+      vram_ledger: "权重 15.78G(Q4_K_M) + KV(32K 0.37G / 64K 0.63G / 128K 1.13G) → 64K 17.1G / 128K 17.6G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_gemma4_26b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_26b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/gemma-4-26B-A4B-it-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "UD-Q4_K_XL", "IQ4_XS", "Q4_K_S", "Q3_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-26b-a4b-q5-gguf"
+    name: "Gemma 4 26B-A4B MoE Q5_K_M 质量档（L4 高保真混合专家）"
+    category: "llm"
+    description: "谷歌 26B-A4B 混合专家高质量五比特档（实测 UD-Q5_K_M 单片 19.70 GiB / 21.15 GB，Apache-2.0）。默认 16K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 + --n-cpu-moe auto 稳守 L4 24GB，兼顾近无损代码写作质量与 A4B 高速输出。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.6
+    estimated_disk_gb: 22
+    model_repo: "unsloth/gemma-4-26B-A4B-it-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 25.8
+    default_quant: "Q5_K_M"
+    release_label: "2026 L4质量档"
+    source_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/gemma-4-26B-A4B-it-GGUF"
+      port: 8000
+      quant_tag: "Q5_K_M"
+      ctx_size: 16384
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      uncensored_lora: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 35–48 tok/s（A4B Q5_K_M 全 GPU 带宽测算）"
+      l4_ttft_label: "估算首字 <0.8s"
+      vram_ledger: "权重 19.70G(Q5_K_M) + KV(32K 0.37G / 64K 0.63G / 128K 1.13G) → 16K 20.6G / 64K 21.0G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_gemma4_q5_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_q5_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/gemma-4-26B-A4B-it-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q5_K_M", options: ["Q5_K_M", "Q5_K_S", "Q4_K_M", "Q6_K"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen38-27b-gguf"
+    name: "Qwen3.8-27B GGUF+MTP（L4 稠密精调 · 128K 自动切 q4 KV）"
+    category: "llm"
+    description: "Unsloth Qwen3.8-27B GGUF（868 万下载，Apache-2.0，UD-Q4_K_M 15.43 GiB + 外部 MTP 草稿头 1.28 GiB，默认 --spec-type draft-mtp --spec-draft-n-max 1）。默认 64K 启用混合 KV（q8_0/q4_0），扩至 128K 自动切换双 q4_0 KV，L4 单卡高效提速。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.4
+    estimated_disk_gb: 19
+    model_repo: "unsloth/Qwen3.8-27B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 27.8
+    default_quant: "Q4_K_M"
+    release_label: "2026-12 L4+MTP"
+    source_url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Qwen3.8-27B-GGUF"
+      port: 8000
+      quant_tag: "Q4_K_M"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "mtp"
+      spec_draft_n_max: 1
+      mmproj: "off"
+      uncensored_lora: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 16–24 tok/s（27B 稠密 + MTP n_max=1，裸跑约 10–14 tok/s）"
+      l4_ttft_label: "估算首字 ~1.2s"
+      vram_ledger: "权重 15.43G + MTP 1.28G + KV(32K 2.22G / 64K 3.03G / 128K切q4 3.66G) → 64K 20.4G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 1 --jinja --reasoning-format auto > /tmp/nexus_qwen38_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen38_gguf_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen3.8-27B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "IQ4_XS", "Q5_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口（64K 默认，128K 自动切 q4 KV）", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "spec_mode", label: "投机解码开关（MTP）", type: "select", default: "mtp", options: ["mtp", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步最大草稿词元", type: "number", default: 1}
+      - {key: "mmproj", label: "视觉多模态投影", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-inkling2-mini-gguf"
+    name: "Inkling-2-Mini 26B（UD-Q4_K_XL · 稀疏 MoE 深度推理）"
+    category: "llm"
+    description: "ThinkingMachines 现象级稀疏 MoE 深度思考与代码推理模型（1012 万下载，26.4B，已校准默认 UD-Q4_K_XL 16.42 GiB / 17.63 GB，Apache-2.0），默认 32K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 全 GPU 高速稳跑 L4。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 17.6
+    estimated_disk_gb: 18.5
+    model_repo: "unsloth/Inkling-2-Mini-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 26.4
+    default_quant: "UD-Q4_K_XL"
+    release_label: "2026-12 L4试跑"
+    source_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Inkling-2-Mini-GGUF"
+      port: 8000
+      quant_tag: "UD-Q4_K_XL"
+      ctx_size: 32768
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 36–52 tok/s（稀疏 MoE 全 GPU 带宽测算）"
+      l4_ttft_label: "估算首字 <0.8s"
+      vram_ledger: "权重 16.42G(UD-Q4_K_XL) + KV(32K 0.51G / 64K 0.91G / 128K 1.72G) → 32K 17.6G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_inkling2_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_inkling2_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Inkling-2-Mini-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "UD-Q4_K_XL", options: ["UD-Q4_K_XL", "Q4_K_M", "IQ4_XS", "Q3_K_XL", "Q2_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-daisyrose-27b-gguf"
+    name: "DaisyRose-27B GGUF（Q4_K_XL · RadixArk 候选试跑）"
+    category: "llm"
+    description: "RadixArk 开源 27B 稠密混合线性注意力模型（5.5 万下载，Apache-2.0，官方推荐 Q4_K_XL 16.47 GiB / 17.69 GB），64K 默认混合 KV（q8_0/q4_0）、128K 自动切双 q4_0 KV，L4 单卡高精写作与长文推理候选。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.2
+    estimated_disk_gb: 19
+    model_repo: "RadixArk/DaisyRose-27B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 27.8
+    default_quant: "Q4_K_XL"
+    release_label: "2026-12 L4试跑"
+    source_url: "https://huggingface.co/RadixArk/DaisyRose-27B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "RadixArk/DaisyRose-27B-GGUF"
+      port: 8000
+      quant_tag: "Q4_K_XL"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "off"
+      mmproj: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 10–14 tok/s（27B 稠密 Q4_K_XL 带宽测算）"
+      l4_ttft_label: "估算首字 ~1.4s"
+      vram_ledger: "权重 16.47G(Q4_K_XL) + KV(32K 2.22G / 64K 3.03G / 128K切q4 3.66G) → 64K 20.2G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_daisyrose_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_daisyrose_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "RadixArk/DaisyRose-27B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_XL", options: ["Q4_K_XL", "Q4_K_M", "Q5_K_M", "Q3_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "mmproj", label: "视觉多模态投影", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-minicpm-v47-35b-a3b-gguf"
+    name: "MiniCPM-V 4.7 35B-A3B（面壁视觉 MoE · IQ4_XS + mmproj-4x）"
+    category: "llm"
+    description: "面壁智能开源 35B-A3B 多模态视觉 MoE 旗舰（20 万下载，Apache-2.0，IQ4_XS 权重 17.44 GiB + 4 倍压缩视觉投影 mmproj-model-f16-4x 0.85 GiB），默认 32K + 混合 KV + -np 1 + --n-cpu-moe auto，单卡 L4 高速图文理解。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.2
+    estimated_disk_gb: 21
+    model_repo: "openbmb/MiniCPM-V-4.7-35B-A3B-gguf"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "IQ4_XS"
+    release_label: "2026-12 L4视觉MoE"
+    source_url: "https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "openbmb/MiniCPM-V-4.7-35B-A3B-gguf"
+      port: 8000
+      quant_tag: "IQ4_XS"
+      ctx_size: 32768
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      mmproj: "on"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 40–58 tok/s（A3B 视觉 MoE 全 GPU 带宽测算）"
+      l4_ttft_label: "估算纯文首字 <0.8s"
+      vram_ledger: "权重 17.44G(IQ4_XS) + 视觉mmproj 0.85G + KV(32K 0.83G / 64K 1.09G / 128K 1.60G) → 32K 20.2G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_minicpm_v47_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_minicpm_v47_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/MiniCPM-V-4.7-35B-A3B-gguf"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "IQ4_NL", "Q4_K_S", "Q4_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "mmproj", label: "视觉多模态投影（mmproj-4x）", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}

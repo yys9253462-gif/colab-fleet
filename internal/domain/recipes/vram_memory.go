@@ -35,8 +35,20 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.0,
 	},
 	"model-flux3-image-klein": {
+		ResidentThresholdGB: 34.0, ResidentVRAMGB: 19.5,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.5,
+	},
+	"model-flux3-image-klein-bf16": {
 		ResidentThresholdGB: 34.0, ResidentVRAMGB: 24.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.5,
+	},
+	"model-ming-image-02-design": {
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 24.0,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
+	},
+	"model-qwen-image-2512-l4-gguf": {
+		ResidentThresholdGB: 44.0, ResidentVRAMGB: 28.0,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
 	},
 	"model-flux2-dev": {
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.6,
@@ -129,6 +141,15 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 	"model-minimax-music3": {
 		ResidentThresholdGB: 38.0, ResidentVRAMGB: 28.0,
 	},
+	"model-minimax-music3-l4": {
+		ResidentThresholdGB: 38.0, ResidentVRAMGB: 26.0,
+	},
+	"model-acestep-1.5-xl-turbo": {
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 24.5,
+	},
+	"model-fish-s2-pro": {
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 22.0,
+	},
 	"model-drama-3-int4": {
 		PoolFraction: Drama3PoolFraction, PoolFloorGB: 64.0, FixedWeightsGB: 22.40,
 	},
@@ -136,7 +157,12 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 
 var multimodalRepoToID = map[string]string{
 	"minimaxai/minimax-h3-image":                           "model-minimax-h3-image",
-	"black-forest-labs/flux-3-image-klein":                 "model-flux3-image-klein",
+	"black-forest-labs/flux-3-image-klein-comfy":           "model-flux3-image-klein",
+	"black-forest-labs/flux-3-image-klein":                 "model-flux3-image-klein-bf16",
+	"comfy-org/ming-image":                                 "model-ming-image-02-design",
+	"unsloth/qwen-image-2512-gguf":                         "model-qwen-image-2512-l4-gguf",
+	"unsloth/z-image-turbo-fp8":                            "model-z-image-turbo",
+	"comfy-org/qwen-image-2.1":                             "model-qwen-image-21-turbo",
 	"black-forest-labs/flux.2-dev":                         "model-flux2-dev",
 	"diffusers/flux.2-dev-bnb-4bit":                        "model-flux2-dev-4bit",
 	"krea/krea-2-raw":                                      "model-krea2-raw",
@@ -161,6 +187,9 @@ var multimodalRepoToID = map[string]string{
 	"lightricks/ltx-video":                                 "model-ltx-video-2b",
 	"wan-ai/wan2.1-t2v-1.3b-diffusers":                     "model-wan21-t2v-13b",
 	"minimaxai/minimax-music-3":                            "model-minimax-music3",
+	"minimaxai/minimax-music3":                             "model-minimax-music3",
+	"ace-music/acestep-v15-xl-turbo":                       "model-acestep-1.5-xl-turbo",
+	"fishaudio/s2-pro":                                     "model-fish-s2-pro",
 	"fishaudio/drama-3-int4":                               "model-drama-3-int4",
 }
 
@@ -441,10 +470,15 @@ func recipeMemoryForTargetVRAM(rec RecipeOut, params map[string]any, batch int, 
 		kv = singleKV * float64(batch)
 	}
 
-	// 2. GGUF 实测分片路径：解除 YAML 虚胖余量固化，改用经真机验证的分档固定运行开销。
+	// 2. GGUF 实测分片路径：解除 YAML 虚胖余量固化，改用经真机验证的分档固定运行开销；
+	// 显式启用混合/四比特 KV 量化 + 单槽 -fa on 的 L4 配方采用瑞典 A6 实测 0.70 GiB 计算图开销。
 	var overhead float64
 	if baseMeasured {
 		overhead = ggufFixedOverheadGiB(rec.ParamsB)
+		kvCfg := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "kv_cache_type", "")))
+		if batch == 1 && (kvCfg == "q8_0_q4_0" || kvCfg == "q8_0/q4_0" || kvCfg == "auto_128k_q4" || kvCfg == "q4_0" || kvCfg == "q4_1") {
+			overhead = 0.70
+		}
 	} else {
 		overhead = defaultRuntimeVRAMGB
 		baseWeight = base - baseKV - overhead
@@ -463,6 +497,9 @@ func recipeMemoryForTargetVRAM(rec RecipeOut, params map[string]any, batch int, 
 			ratio = math.Max(1, ratio)
 		}
 		weight = baseWeight * ratio
+	}
+	if auxVRAM, _ := modelGGUFAuxMemory(rec, params, quant); auxVRAM > 0 {
+		weight += auxVRAM
 	}
 	weight, kv, overhead = applyLlamaGPULayers(rec, params, weight, kv, overhead)
 	minOverhead := 0.4
@@ -483,12 +520,14 @@ func isRecognizedQuantValue(q string) bool {
 	}
 	switch clean {
 	case "bf16_nvfp4_kv",
-		"q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_k",
-		"q4_k_m", "q4_k_s", "q4_k_xl", "ud-q4_k_xl", "iq4_xs",
+		"q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_k", "ud-q5_k_m", "ud-q6_k_xl",
+		"q4_k_m", "q4_k_s", "q4_k_xl", "q4_k", "int4-q4_k", "ud-q4_k_m", "ud-q4_k_s", "ud-q4_k_xl",
+		"iq4_xs", "iq4_nl", "layerfit-iq4_nl", "ud-iq4_xs", "ud-iq4_nl",
 		"q3_k_m", "q3_k_s", "q3_k_xl", "iq3_s", "iq3_xxs",
 		"q2_k", "q2_k_xl", "iq2_xxs",
 		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m",
-		"f16", "mxfp4", "nvfp4":
+		"f16", "mxfp4", "nvfp4",
+		"int8-convrot", "w4a8", "comfy_int8_w4a8", "gguf_q8_0", "int8_offload", "faster-whisper":
 		return true
 	}
 	return false
@@ -507,12 +546,13 @@ func estimateRequiredDiskGB(rec RecipeOut, params map[string]any) float64 {
 	if strings.EqualFold(quant, "gguf_q4") && strings.Contains(strings.ToLower(defaultQuant), "q4") {
 		quant = defaultQuant
 	}
-	weightGiB, ok := modelGGUFWeightGiB(rec, merged, quant)
+	weightGiB, ok := modelGGUFDiskWeightGiB(rec, merged, quant)
 	if !ok || weightGiB <= 0 {
 		return base
 	}
+	_, auxDiskGiB := modelGGUFAuxMemory(rec, merged, quant)
 	// 与远端 gguf_resolver.py 下载前检查（remain_needed * 1.05，以 GiB 折算）保持一致。
-	dynamicDisk := roundTo(weightGiB*1.05, 1)
+	dynamicDisk := roundTo((weightGiB+auxDiskGiB)*1.05, 1)
 	if dynamicDisk > base {
 		return dynamicDisk
 	}

@@ -2,7 +2,7 @@
 import { formatNodeLabel, maskAccountAlias } from "@/shared/utils/format";
 import { missingCloudReadings } from "@/features/accounts/remoteNode";
 import { defaultVramGb } from "../recipes/vramEstimate";
-// 全局超级指令面板（Ctrl+K / Cmd+K）：支持一键高频工具、实时索引 74 款开源模型、在线节点直达工作台、账号与导航页面搜索
+// 全局超级指令面板（Ctrl+K / Cmd+K）：支持一键高频工具、实时索引 95 款开源模型、在线节点直达工作台、账号与导航页面搜索
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
 import { useRouter } from "vue-router";
 import { navItems } from "@/app/layout/navigation";

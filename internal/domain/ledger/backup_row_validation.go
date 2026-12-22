@@ -468,11 +468,11 @@ func isManagedBackupASRWorkflow(wf map[string]any, startCmd string) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(extractBackupStringParam(wf, "pipeline_kind"))) {
-	case "whisper_asr", "sensevoice_asr", "qwen3_asr":
+	case "whisper_asr", "faster_whisper_asr", "sensevoice_asr", "qwen3_asr":
 		return true
 	}
 	switch strings.TrimSpace(extractBackupStringParam(wf, "source_recipe_id")) {
-	case "model-whisper-large-v3-turbo", "model-funasr-sensevoice-small", "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
+	case "model-whisper-large-v3-turbo", "model-faster-whisper-large-v3-turbo", "model-funasr-sensevoice-small", "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
 		return true
 	}
 	if startCmd != "" {

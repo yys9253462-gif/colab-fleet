@@ -24,11 +24,11 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 
 	// 验证五大分类精确分布（音频分类包含 14 款语音合成/克隆/音乐 + 4 款开源语音转写 ASR）
 	wantCounts := map[string]int{
-		"llm":        18,
-		"uncensored": 13,
-		"image":      17,
+		"llm":        26,
+		"uncensored": 14,
+		"image":      20,
 		"video":      8,
-		"audio":      18,
+		"audio":      27,
 	}
 	for catName, want := range wantCounts {
 		got := len(cat.ByCategory(catName))
@@ -129,8 +129,8 @@ func TestEmbeddedYAMLFilesPureLFAndUnder500Lines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 5 {
-		t.Fatalf("预期 5 份分类 YAML 文件，实际 %d", len(files))
+	if len(files) != 8 {
+		t.Fatalf("预期 8 份分类 YAML 文件，实际 %d", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {
@@ -188,10 +188,13 @@ func TestLoadFromFSNegativeRejections(t *testing.T) {
 	baseEmpty := func(overrideFile, content string) fstest.MapFS {
 		m := fstest.MapFS{
 			"models/llm.yaml":        {Data: []byte("models:\n")},
+			"models/llm_l4.yaml":     {Data: []byte("models:\n")},
 			"models/uncensored.yaml": {Data: []byte("models:\n")},
 			"models/image.yaml":      {Data: []byte("models:\n")},
+			"models/image_l4.yaml":   {Data: []byte("models:\n")},
 			"models/video.yaml":      {Data: []byte("models:\n")},
 			"models/audio.yaml":      {Data: []byte("models:\n")},
+			"models/audio_l4.yaml":   {Data: []byte("models:\n")},
 		}
 		m[overrideFile] = &fstest.MapFile{Data: []byte(content)}
 		return m

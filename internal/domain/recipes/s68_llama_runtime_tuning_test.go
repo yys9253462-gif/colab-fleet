@@ -391,7 +391,7 @@ func TestS68MuseGlimmer15CatalogRecipesAndLineLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"models/llm.yaml", "models/uncensored.yaml"} {
+	for _, name := range []string{"models/llm.yaml", "models/llm_l4.yaml", "models/uncensored.yaml"} {
 		raw := files[name]
 		if bytes.Contains(raw, []byte("\r")) {
 			t.Errorf("%s 含非法 CR 字符", name)

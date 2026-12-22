@@ -250,6 +250,9 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	if req.GPUMemoryUtilization > 0.05 && req.GPUMemoryUtilization <= 0.99 {
 		params["gpu_memory_utilization"] = req.GPUMemoryUtilization
 	}
+	if strings.TrimSpace(req.UncensoredLoRA) != "" {
+		params["uncensored_lora"] = strings.ToLower(strings.TrimSpace(req.UncensoredLoRA))
+	}
 	return params
 }
 
@@ -280,16 +283,31 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 		return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", gpuType)
 	}
 
-	if isVLLMEngine {
-		if isNativeNVFP4Repo(targetModel) && !supportsBlackwellNVFP4GPU(gpuType) {
-			return fmt.Sprintf("显卡架构不兼容拦截：%s 非 Blackwell 架构，硬件不支持原生 NVFP4 模型「%s」，请更换 G4-Blackwell-96GB 等 Blackwell 显卡", gpuType, targetModel)
-		}
-		if isBelowSM80GPU(gpuType) {
+	quantTag := ""
+	if rec != nil {
+		quantTag = strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "quant_tag", ""))
+	} else if params != nil {
+		quantTag = strings.TrimSpace(toString(params["quant_tag"]))
+	}
+	allQuantLow := strings.ToLower(cleanQuant + " " + quantTag + " " + targetModel)
+	if (strings.Contains(allQuantLow, "nvfp4") || isNativeNVFP4Repo(targetModel)) && !supportsBlackwellNVFP4GPU(gpuType) {
+		return fmt.Sprintf("显卡架构不兼容拦截：%s 非 Blackwell 架构，硬件不支持 NVFP4 量化格式（L4/A100/H100 请改选 INT8-convrot / FP8 / GGUF Q4/IQ4 档位）", gpuType)
+	}
+	if isBelowSM80GPU(gpuType) {
+		if isVLLMEngine {
 			if isNativeFP8Repo(targetModel) {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持原生 FP8 模型「%s」，建议改选 GGUF 量化模型或换用 L4-24GB/A100/G4 显卡", gpuType, targetModel)
 			}
 			if strings.EqualFold(cleanQuant, "fp8") {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 vLLM FP8 量化（且新版 vLLM 已移除 bitsandbytes 降级路径），建议改选 GGUF 量化模型、切换 fp16 精度或换用 L4-24GB/A100/G4 显卡", gpuType)
+			}
+		} else if strings.EqualFold(cleanQuant, "fp8") || strings.EqualFold(quantTag, "fp8") {
+			audioBackend := ""
+			if rec != nil {
+				audioBackend = strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "audio_backend", "")))
+			}
+			if audioBackend == "vllm-omni" || strings.Contains(strings.ToLower(targetModel), "-fp8") {
+				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 FP8 加速内核，请换用 L4-24GB/A100/G4 显卡或改选 T4 兼容档位", gpuType)
 			}
 		}
 	}

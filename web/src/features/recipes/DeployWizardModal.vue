@@ -36,7 +36,8 @@ import {
   formatQuantLabel,
   isVllmRecipe,
   matchesContextPreset,
-  recommendedRacerTiersForVram
+  recommendedRacerTiersForVram,
+  resolveUncensoredLoRAInfo
 } from "./vramEstimate";
 import {
   CLOUD_DISK_SAFE_LIMIT_GB,
@@ -159,9 +160,17 @@ const quantParam = computed(() => extractedParams.value.find((p) => /quant/i.tes
 const contextParam = computed(
   () => extractedParams.value.find((p) => /context|max_model_len|ctx/i.test(p.key)) ?? null
 );
+const uncensoredLoraInfo = computed(() => resolveUncensoredLoRAInfo(props.recipe));
+const uncensoredLoraEnabled = computed({
+  get: () => Boolean(uncensoredLoraInfo.value?.available) && String(formParams.uncensored_lora || "off").toLowerCase() === "on",
+  set: (checked: boolean) => {
+    if (!uncensoredLoraInfo.value?.available) return;
+    formParams.uncensored_lora = checked ? "on" : "off";
+  }
+});
 const otherParams = computed(() =>
   extractedParams.value.filter(
-    (p) => p.key !== quantParam.value?.key && p.key !== contextParam.value?.key
+    (p) => p.key !== quantParam.value?.key && p.key !== contextParam.value?.key && p.key !== "uncensored_lora"
   )
 );
 
@@ -181,6 +190,7 @@ const estimateRequest = computed(() => {
     ...(Number.isFinite(framesRaw) && framesRaw > 0 ? { frames: Math.round(framesRaw) } : {}),
     ...(Number.isFinite(memUtilRaw) && memUtilRaw > 0.05 && memUtilRaw <= 0.99 ? { gpu_memory_utilization: memUtilRaw } : {}),
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
+    ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
     include_node_capacity: true
   };
 });
@@ -328,8 +338,11 @@ const vramStatus = computed(() => {
   const total = capacity.value.total_vram_gb;
   const req = effectiveTotalNeededGb.value;
   const ratio = req / total;
+  const coresidentExtra = capacity.value.coresident_audio_reserve_gb && capacity.value.coresident_audio_reserve_gb > 0
+    ? `（含 ASR+TTS 共卡护栏缓冲 +${capacity.value.coresident_audio_reserve_gb.toFixed(1)} GB）`
+    : "";
   const modeNote = effectiveOccupiedGb.value > 0
-    ? `共需约 ${req.toFixed(2)} GB（已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB + 本模型 ${dynamicVramGb.value} GB）`
+    ? `共需约 ${req.toFixed(2)} GB（已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB${coresidentExtra} + 本模型 ${dynamicVramGb.value} GB）`
     : `当前配置需约 ${dynamicVramGb.value} GB`;
   if (req > total * VRAM_SAFE_FRACTION) {
     return {
@@ -1036,6 +1049,41 @@ function goRacer(): void {
               </button>
             </div>
           </div>
+        </div>
+
+        <div
+          v-if="uncensoredLoraInfo"
+          class="space-y-1.5 rounded-xl border px-3.5 py-2.5 text-[11px]"
+          :class="uncensoredLoraInfo.available ? 'border-nexus-border bg-nexus-elevated/80 text-nexus-text' : 'border-nexus-border/70 bg-nexus-elevated/40 text-nexus-muted opacity-75'"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label
+              class="inline-flex items-center gap-2 font-medium"
+              :class="uncensoredLoraInfo.available ? 'cursor-pointer text-nexus-text' : 'cursor-not-allowed text-nexus-muted'"
+            >
+              <input
+                v-model="uncensoredLoraEnabled"
+                type="checkbox"
+                :disabled="!uncensoredLoraInfo.available || deploying"
+                class="h-4 w-4 accent-sky-600 disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              <span>无审查 LoRA 开关</span>
+            </label>
+            <span
+              v-if="uncensoredLoraInfo.available"
+              class="rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+            >{{ uncensoredLoraEnabled ? `已开启 · 显存账 +${uncensoredLoraInfo.vramDeltaGb} GiB` : `默认关 · 开启显存 +${uncensoredLoraInfo.vramDeltaGb} GiB` }}</span>
+            <span
+              v-else
+              class="rounded-md bg-slate-500/15 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300"
+            >{{ uncensoredLoraInfo.fullModelHint ? "走整模型路线" : "无可用 LoRA" }}</span>
+          </div>
+          <p v-if="uncensoredLoraInfo.available" class="leading-relaxed text-nexus-secondary">
+            同底座 LoRA：<code class="font-mono">{{ uncensoredLoraInfo.repo }}</code> / <code class="font-mono">{{ uncensoredLoraInfo.file }}</code>（{{ uncensoredLoraInfo.sizeLabel }} · {{ uncensoredLoraInfo.license }}）。<template v-if="uncensoredLoraInfo.fullModelHint">{{ uncensoredLoraInfo.fullModelHint }}。</template>
+          </p>
+          <p v-else class="leading-relaxed text-nexus-muted">
+            {{ uncensoredLoraInfo.disabledReason }}
+          </p>
         </div>
 
         <div v-if="otherParams.length > 0" class="rounded-xl border border-nexus-border bg-nexus-elevated">

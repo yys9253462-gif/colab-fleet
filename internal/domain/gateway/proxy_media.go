@@ -30,6 +30,12 @@ func MountV1Routes(r chi.Router, svc *Service) {
 	r.Post("/v1/messages", svc.handleAnthropicMessages)
 	r.Post("/v1/embeddings", svc.handleEmbeddings)
 	r.Post("/v1/images/generations", svc.handleImagesGenerations)
+	r.Post("/v1/images/jobs", svc.handleCreateImageJob)
+	r.Get("/v1/images/jobs/{id}", svc.handleGetImageJob)
+	r.Get("/v1/images/jobs/{id}/events", svc.handleImageJobSSE)
+	r.Get("/v1/images/jobs/{id}/ws", svc.handleImageJobWS)
+	r.Post("/v1/images/jobs/{id}/cancel", svc.handleCancelImageJob)
+	r.Get("/v1/images/files/{filename}", svc.handleServeImageFile)
 	r.Post("/v1/videos/generations", svc.handleVideosGenerations)
 	r.Post("/v1/audio/speech", svc.handleAudioSpeech)
 	r.Post("/v1/audio/transcriptions", svc.handleAudioTranscriptions)
@@ -62,6 +68,12 @@ func (s *Service) handleJSONMediaForward(
 	if modelErrMsg != "" {
 		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
 		return
+	}
+	if modality == "image" {
+		if asyncFlag, ok := payload["async"].(bool); ok && asyncFlag {
+			s.submitAsyncImageJob(w, r, key, payload, started)
+			return
+		}
 	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, protocol, started) {
 		return
@@ -102,20 +114,54 @@ func (s *Service) handleJSONMediaForward(
 				return
 			}
 		}
+		simBody, _ := json.Marshal(map[string]any{
+			"created":      time.Now().Unix(),
+			"data":         []any{simulationMediaItem(modality, modelName)},
+			"x_nexus_meta": map[string]any{"node_id": target.NodeID, "mode": string(core.ModeSimulation), "modality": modality},
+		})
+		if modality == "image" && resolveImageDeliveryMode(payload, false) == "file_url" {
+			if rewritten, ok := s.rewriteImageBodyToFileURLs(simBody); ok {
+				simBody = rewritten
+				w.Header().Set("X-Nexus-Image-Delivery", "file_url")
+			}
+		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
-		writeJSON(w, http.StatusOK, map[string]any{
-			"created":      time.Now().Unix(),
-			"data":         []any{simulationMediaItem(modality, modelName)},
-			"x_nexus_meta": map[string]any{"node_id": target.NodeID, "mode": string(core.ModeSimulation), "modality": modality},
-		})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(simBody)
 		return
+	}
+
+	imageDelivery := "b64_json"
+	imageCacheKey := ""
+	if modality == "image" {
+		imageDelivery = resolveImageDeliveryMode(payload, false)
+		imageCacheKey = buildImageCacheKey(mode, modelName, payload, imageDelivery)
+		if hit, ok := s.imageCache.get(imageCacheKey); ok {
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+				Protocol: protocol, Model: modelName, NodeID: hit.nodeID, KeyID: key.ID,
+				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(mode),
+				LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
+			})
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("X-Nexus-Node-Id", hit.nodeID)
+			w.Header().Set("X-Nexus-Mode", hit.mode)
+			w.Header().Set("X-Nexus-Cache", "HIT")
+			if hit.delivery != "" {
+				w.Header().Set("X-Nexus-Image-Delivery", hit.delivery)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(hit.body)
+			return
+		}
 	}
 
 	// B05-F-06：对大体积图像/视频整包响应施加并发与预占字节背压保护，防止多路 64~128 MiB 响应叠加触发 OOM。
@@ -212,6 +258,21 @@ func (s *Service) handleJSONMediaForward(
 		if callErr == nil {
 			if modality == "image" && expandedPrompt != "" {
 				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
+			}
+			if modality == "image" && imageDelivery == "file_url" {
+				if rewritten, ok := s.rewriteImageBodyToFileURLs(body); ok {
+					body = rewritten
+					w.Header().Set("X-Nexus-Image-Delivery", "file_url")
+				}
+			}
+			if modality == "image" && imageCacheKey != "" {
+				s.imageCache.put(imageCacheKey, cachedImageResult{
+					body:     body,
+					nodeID:   target.NodeID,
+					mode:     string(core.ModeLive),
+					delivery: imageDelivery,
+				})
+				w.Header().Set("X-Nexus-Cache", "MISS")
 			}
 			s.recordNodeSuccessWithToken(cbTok)
 			s.recordDeploymentSuccess(deploymentCircuitKey(target))
@@ -617,9 +678,101 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		streamRequested := isAudioStreamRequested(payload, r)
+		chunks := splitTTSSentences(toStringOrEmpty(forward["input"]), target.ModelName, streamRequested)
+		ttsPriority := 20
+		if !streamRequested && utf8.RuneCountInString(inputText) > defaultTTSSplitThresholdRunes {
+			ttsPriority = 15
+		}
+		releaseSched, coresident, schedErr := s.audioSched.acquire(r.Context(), target.NodeID, "tts", ttsPriority)
+		if schedErr != nil {
+			s.releaseCircuitProbe(cbTok)
+			if errors.Is(schedErr, ErrAudioQueueFull) {
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+					Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					RoutingStrategy: strategy, StatusCode: http.StatusTooManyRequests, Mode: string(core.ModeLive),
+					LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: schedErr.Error(),
+				})
+				w.Header().Set("Retry-After", "2")
+				writeOpenAIError(w, http.StatusTooManyRequests, schedErr.Error(), "rate_limit_error", "audio_queue_full")
+				return
+			}
+			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
+				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			}) {
+				return
+			}
+			lastErr = schedErr
+			continue
+		}
+		if streamRequested && len(chunks) > 0 {
+			streamErr := func() error {
+				defer releaseSched()
+				release := s.beginNodeInFlight(target.NodeID)
+				defer release()
+				return s.streamSegmentedAudioSpeech(w, r, target, forward, chunks, cloneVoice, attemptTimeout, coresident, started)
+			}()
+			if streamErr == nil {
+				s.recordNodeSuccessWithToken(cbTok)
+				s.recordDeploymentSuccess(deploymentCircuitKey(target))
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+					Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
+					LatencyMS: time.Since(started).Milliseconds(),
+				})
+				return
+			}
+			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
+				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			}) {
+				s.releaseCircuitProbe(cbTok)
+				return
+			}
+			lastErr = streamErr
+			var upErr *UpstreamStatusError
+			if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+				s.releaseCircuitProbe(cbTok)
+				lastUpErr = upErr
+				writeUpstreamStatusError(w, upErr)
+				return
+			}
+			s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+			continue
+		}
 		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
+			defer releaseSched()
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
+			delete(forward, "stream")
+			if len(chunks) > 1 {
+				segs := make([][]byte, 0, len(chunks))
+				var lastHdr http.Header
+				for _, segText := range chunks {
+					part := cloneShallowMap(forward)
+					part["input"] = segText
+					b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+					if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
+						if pushErr != nil {
+							err = pushErr
+						} else {
+							b, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+						}
+					}
+					if err != nil {
+						return nil, h, err
+					}
+					lastHdr = h
+					segs = append(segs, b)
+				}
+				if merged, ok := stitchWAVSegments(segs); ok {
+					if lastHdr == nil {
+						lastHdr = make(http.Header)
+					}
+					lastHdr.Set("X-Nexus-Audio-Chunks", fmt.Sprintf("%d", len(segs)))
+					return merged, lastHdr, nil
+				}
+				// 非标准 WAV 或采样率变动时回退原始单次全文合成
+			}
 			b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
 			if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
 				if pushErr != nil {
@@ -630,6 +783,9 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			}
 			return b, h, err
 		}()
+		if callErr == nil && coresident {
+			w.Header().Set("X-Nexus-Audio-Coresident", "1")
+		}
 		if callErr == nil {
 			s.recordNodeSuccessWithToken(cbTok)
 			s.recordDeploymentSuccess(deploymentCircuitKey(target))

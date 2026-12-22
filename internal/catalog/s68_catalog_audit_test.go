@@ -12,8 +12,8 @@ import (
 // TestS68CatalogFull74CalibrationAndGuard 严格校验全 74 款内置模型的显存、磁盘、规范显卡档位、
 // 真机物理显存安全上限（通用 92% / vLLM 90% 池）、悬崖死锁区零命中与第四章全量校准基准。
 func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
-	if ExpectedBuiltinCount != 74 {
-		t.Fatalf("内置模型预期总数必须保持 74，实际为 %d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 95 {
+		t.Fatalf("内置模型预期总数必须保持 95，实际为 %d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
@@ -23,13 +23,13 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		t.Fatalf("内置模型总数必须为 %d，实际加载 %d", ExpectedBuiltinCount, cat.Len())
 	}
 
-	// 1. 验证五大分类精确计数，不增删模型 ID。
+	// 1. 验证五大分类精确计数，不删减既有模型 ID。
 	wantCategoryCounts := map[Category]int{
-		CategoryLLM:        18,
-		CategoryUncensored: 13,
-		CategoryImage:      17,
+		CategoryLLM:        26,
+		CategoryUncensored: 14,
+		CategoryImage:      20,
 		CategoryVideo:      8,
-		CategoryAudio:      18,
+		CategoryAudio:      27,
 	}
 	for c, want := range wantCategoryCounts {
 		if got := len(cat.ByCategory(string(c))); got != want {
@@ -116,30 +116,39 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		maxModel int // >0 时校验 vLLM workflow.max_model_len 与 extracted_params 默认值
 	}
 	expected := map[string]wantEntry{
-		// llm.yaml（18 款）
-		"model-qwen4-35b-a3b-fp8":             {35.0, 61.0, "A100-40GB", "fp8", 16384},
-		"model-qwen4-35b-a3b-gguf":            {34.5, 35.5, "A100-40GB", "gguf_q4", 0},
-		"model-muse-glimmer-15-30b":           {56.0, 59.0, "A100-80GB", "bf16", 32768},
-		"model-muse-glimmer-15-30b-gguf":      {16.5, 16.5, "L4-24GB", "gguf_q4", 0},
-		"model-qwen38-27b-fp8":                {33.5, 31.5, "A100-40GB", "fp8", 16384},
-		"model-qwen36-27b":                    {32.0, 56.0, "A100-40GB", "fp8", 8192},
-		"model-qwen3-coder-next-gguf":         {48.0, 49.0, "A100-80GB", "gguf_q4", 0},
-		"model-gemma4-31b-it":                 {64.0, 63.0, "A100-80GB", "bf16", 16384},
-		"model-gemma4-26b-a4b-gguf":           {18.0, 17.5, "L4-24GB", "gguf_q4", 0},
-		"model-gemma4-e4b-it":                 {18.5, 16.5, "L4-24GB", "bf16", 8192},
-		"model-inkling2-mini-gguf":            {17.5, 17.0, "L4-24GB", "gguf_q4", 0},
-		"model-minicpm5-15b-a25b-gguf":        {10.5, 10.0, "T4-16GB", "gguf_q4", 0},
-		"model-glm47-flash-gguf":              {19.5, 19.0, "L4-24GB", "gguf_q4", 0},
-		"model-deepseek-r1-qwen3-8b":          {19.8, 17.0, "L4-24GB", "bf16", 8192},
-		"model-gpt-oss-20b-gguf":              {12.5, 12.5, "T4-16GB", "gguf_q4", 0},
-		"model-ministral3-14b-reasoning-gguf": {11.5, 9.5, "T4-16GB", "gguf_q4", 0},
-		"model-gpt-oss-120b-gguf":             {61.0, 63.0, "A100-80GB", "gguf_q4", 0},
-		"model-nemotron3-nano-30b-a3b-bf16":   {62.5, 63.5, "A100-80GB", "bf16", 16384},
+		// llm.yaml + llm_l4.yaml（26 款）
+		"model-qwen4-35b-a3b-fp8":                 {35.0, 61.0, "A100-40GB", "fp8", 16384},
+		"model-qwen4-35b-a3b-gguf":                {24.5, 35.5, "A100-40GB", "gguf_q4", 0},
+		"model-qwen4-35b-a3b-l4-gguf":             {20.5, 34.0, "L4-24GB", "IQ4_XS", 0},
+		"model-muse-glimmer-15-30b":               {56.0, 59.0, "A100-80GB", "bf16", 32768},
+		"model-muse-glimmer-15-30b-official-gguf": {19.7, 20.0, "L4-24GB", "INT4-Q4_K", 0},
+		"model-muse-glimmer-15-30b-gguf":          {17.4, 19.0, "L4-24GB", "UD-Q4_K_XL", 0},
+		"model-nemotron-cascade3-30b-a3b-gguf":    {18.0, 19.5, "L4-24GB", "IQ4_NL", 0},
+		"model-nemotron3-nano-30b-a3b-gguf":       {18.2, 20.0, "L4-24GB", "IQ4_NL", 0},
+		"model-qwen38-27b-fp8":                    {33.5, 31.5, "A100-40GB", "fp8", 16384},
+		"model-qwen38-27b-gguf":                   {20.4, 19.0, "L4-24GB", "Q4_K_M", 0},
+		"model-qwen36-27b":                        {32.0, 56.0, "A100-40GB", "fp8", 8192},
+		"model-qwen3-coder-next-gguf":             {48.0, 49.0, "A100-80GB", "gguf_q4", 0},
+		"model-gemma4-31b-it":                     {64.0, 63.0, "A100-80GB", "bf16", 16384},
+		"model-gemma4-26b-a4b-gguf":               {17.1, 17.5, "L4-24GB", "Q4_K_M", 0},
+		"model-gemma4-26b-a4b-q5-gguf":            {20.6, 22.0, "L4-24GB", "Q5_K_M", 0},
+		"model-gemma4-e4b-it":                     {18.5, 16.5, "L4-24GB", "bf16", 8192},
+		"model-inkling2-mini-gguf":                {17.6, 18.5, "L4-24GB", "UD-Q4_K_XL", 0},
+		"model-daisyrose-27b-gguf":                {20.2, 19.0, "L4-24GB", "Q4_K_XL", 0},
+		"model-minicpm-v47-35b-a3b-gguf":          {20.2, 21.0, "L4-24GB", "IQ4_XS", 0},
+		"model-minicpm5-15b-a25b-gguf":            {10.5, 10.0, "T4-16GB", "gguf_q4", 0},
+		"model-glm47-flash-gguf":                  {19.5, 19.0, "L4-24GB", "gguf_q4", 0},
+		"model-deepseek-r1-qwen3-8b":              {19.8, 17.0, "L4-24GB", "bf16", 8192},
+		"model-gpt-oss-20b-gguf":                  {12.5, 12.5, "T4-16GB", "gguf_q4", 0},
+		"model-ministral3-14b-reasoning-gguf":     {11.5, 9.5, "T4-16GB", "gguf_q4", 0},
+		"model-gpt-oss-120b-gguf":                 {61.0, 63.0, "A100-80GB", "gguf_q4", 0},
+		"model-nemotron3-nano-30b-a3b-bf16":       {62.5, 63.5, "A100-80GB", "bf16", 16384},
 
-		// uncensored.yaml（13 款）
+		// uncensored.yaml（14 款）
 		"model-qwen4-35b-a3b-uncensored-gguf":             {34.7, 36.0, "A100-40GB", "gguf_q4", 0},
 		"model-qwen4-35b-a3b-uncensored":                  {71.0, 114.0, "G4-Blackwell-96GB", "bf16", 131072},
-		"model-muse-glimmer-15-30b-uncensored-gguf":       {17.5, 18.0, "L4-24GB", "gguf_q4", 0},
+		"model-muse-glimmer-15-30b-uncensored-gguf":       {18.3, 19.0, "L4-24GB", "Q4_K_M", 0},
+		"model-qwen38-27b-hletrd-uncensored-gguf":         {19.5, 18.0, "L4-24GB", "Q4_K_M", 0},
 		"model-qwen38-27b-abliterated-gguf":               {18.0, 17.0, "L4-24GB", "gguf_q4", 0},
 		"model-gemma4-e4b-heretic-gguf":                   {6.5, 6.5, "T4-16GB", "gguf_q4", 0},
 		"model-deepseek-v41-flash-abliterated-gguf":       {46.5, 43.0, "A100-80GB", "gguf_q4", 0},
@@ -151,24 +160,27 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-glm47-flash-abliterated-gguf":              {19.0, 18.5, "L4-24GB", "gguf_q4", 0},
 		"model-gpt-oss-20b-abliterated-gguf":              {12.5, 12.5, "T4-16GB", "gguf_q4", 0},
 
-		// image.yaml（17 款）
-		"model-minimax-h3-image":    {74.0, 138.0, "G4-Blackwell-96GB", "bf16", 0},
-		"model-flux3-image-klein":   {18.0, 24.0, "L4-24GB", "bf16", 0},
-		"model-flux2-dev":           {68.0, 116.0, "A100-80GB", "bf16", 0},
-		"model-flux2-dev-4bit":      {34.0, 36.0, "A100-40GB", "int4", 0},
-		"model-krea2-raw":           {26.0, 38.0, "A100-40GB", "bf16", 0},
-		"model-ideogram-46-dev":     {26.0, 40.0, "A100-40GB", "bf16", 0},
-		"model-ernie-image":         {19.0, 34.0, "L4-24GB", "bf16", 0},
-		"model-qwen-image-2512":     {43.0, 60.0, "A100-80GB", "bf16", 0},
-		"model-qwen-image-21-turbo": {19.5, 35.0, "L4-24GB", "bf16", 0},
-		"model-qwen-image-21":       {23.5, 36.0, "A100-40GB", "bf16", 0},
-		"model-flux2-klein-4b":      {12.0, 18.0, "T4-16GB", "bf16", 0},
-		"model-z-image-turbo":       {17.0, 34.0, "L4-24GB", "bf16", 0},
-		"model-z-image-base":        {17.5, 23.0, "L4-24GB", "bf16", 0},
-		"model-glm-image":           {25.0, 38.0, "A100-40GB", "bf16", 0},
-		"model-longcat-image":       {18.5, 32.0, "L4-24GB", "bf16", 0},
-		"model-chroma1-hd":          {20.0, 30.0, "L4-24GB", "bf16", 0},
-		"model-sdxl-turbo":          {9.5, 9.5, "T4-16GB", "fp16", 0},
+		// image.yaml + image_l4.yaml（20 款）
+		"model-minimax-h3-image":         {74.0, 138.0, "G4-Blackwell-96GB", "bf16", 0},
+		"model-flux3-image-klein":        {15.0, 21.0, "L4-24GB", "int8-convrot", 0},
+		"model-flux3-image-klein-bf16":   {18.0, 24.0, "L4-24GB", "bf16", 0},
+		"model-ming-image-02-design":     {20.3, 21.0, "L4-24GB", "int8-convrot", 0},
+		"model-qwen-image-2512-l4-gguf":  {18.0, 22.0, "L4-24GB", "Q4_K_M", 0},
+		"model-flux2-dev":                {68.0, 116.0, "A100-80GB", "bf16", 0},
+		"model-flux2-dev-4bit":           {34.0, 36.0, "A100-40GB", "int4", 0},
+		"model-krea2-raw":                {26.0, 38.0, "A100-40GB", "bf16", 0},
+		"model-ideogram-46-dev":          {26.0, 40.0, "A100-40GB", "bf16", 0},
+		"model-ernie-image":              {19.0, 34.0, "L4-24GB", "bf16", 0},
+		"model-qwen-image-2512":          {43.0, 60.0, "A100-80GB", "bf16", 0},
+		"model-qwen-image-21-turbo":      {16.5, 22.0, "L4-24GB", "comfy_int8_w4a8", 0},
+		"model-qwen-image-21":            {23.5, 36.0, "A100-40GB", "bf16", 0},
+		"model-flux2-klein-4b":           {12.0, 18.0, "T4-16GB", "bf16", 0},
+		"model-z-image-turbo":            {13.5, 15.0, "L4-24GB", "fp8", 0},
+		"model-z-image-base":             {17.5, 23.0, "L4-24GB", "bf16", 0},
+		"model-glm-image":                {25.0, 38.0, "A100-40GB", "bf16", 0},
+		"model-longcat-image":            {18.5, 32.0, "L4-24GB", "bf16", 0},
+		"model-chroma1-hd":               {20.0, 30.0, "L4-24GB", "bf16", 0},
+		"model-sdxl-turbo":               {9.5, 9.5, "T4-16GB", "fp16", 0},
 
 		// video.yaml（8 款）
 		"model-minimax-h3":          {74.0, 145.0, "G4-Blackwell-96GB", "bf16", 0},
@@ -180,25 +192,34 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-ltx-video-2b":        {15.5, 30.0, "L4-24GB", "bf16", 0},
 		"model-wan21-t2v-13b":       {15.0, 31.0, "L4-24GB", "bf16", 0},
 
-		// audio.yaml（18 款）
-		"model-voxcpm2":                 {7.5, 8.0, "T4-16GB", "bf16", 0},
-		"model-qwen3-tts-customvoice":   {6.5, 6.5, "T4-16GB", "bf16", 0},
-		"model-omnivoice":               {4.5, 5.0, "T4-16GB", "fp16", 0},
-		"model-qwen3-tts-voicedesign":   {6.5, 6.5, "T4-16GB", "bf16", 0},
-		"model-chatterbox-mtl":          {6.5, 7.0, "T4-16GB", "fp32", 0},
-		"model-minimax-music3":          {28.0, 31.0, "A100-40GB", "bf16", 0},
-		"model-kokoro-82m":              {2.5, 2.0, "T4-16GB", "fp32", 0},
-		"model-whisper-large-v3-turbo":  {4.0, 3.0, "T4-16GB", "fp16", 0},
-		"model-qwen3-tts-base":          {6.5, 6.5, "T4-16GB", "bf16", 0},
-		"model-qwen3-asr-1.7b":          {6.0, 5.5, "T4-16GB", "fp16", 0},
-		"model-qwen3-asr-0.6b":          {3.5, 2.5, "T4-16GB", "fp16", 0},
-		"model-cosyvoice3-0.5b":         {7.0, 8.5, "T4-16GB", "fp32", 0},
-		"model-indextts-2.5":            {9.5, 10.0, "T4-16GB", "bf16", 0},
-		"model-moss-tts-v1.5":           {25.0, 22.0, "A100-40GB", "bf16", 0},
-		"model-acestep-1.5":             {15.5, 13.0, "L4-24GB", "bf16", 0},
-		"model-yue2-3b":                 {18.0, 11.0, "L4-24GB", "bf16", 0},
-		"model-drama-3-int4":            {64.0, 28.0, "A100-80GB", "int4", 0},
-		"model-funasr-sensevoice-small": {3.0, 2.0, "T4-16GB", "fp32", 0},
+		// audio.yaml + audio_l4.yaml（27 款）
+		"model-voxcpm2":                       {7.5, 8.0, "T4-16GB", "bf16", 0},
+		"model-voxcpm2-l4":                    {11.5, 8.0, "L4-24GB", "fp8", 0},
+		"model-qwen3-tts-customvoice":         {6.5, 6.5, "T4-16GB", "bf16", 0},
+		"model-qwen3-tts-l4":                  {10.5, 6.5, "L4-24GB", "fp8", 0},
+		"model-omnivoice":                     {4.5, 5.0, "T4-16GB", "fp16", 0},
+		"model-qwen3-tts-voicedesign":         {6.5, 6.5, "T4-16GB", "bf16", 0},
+		"model-chatterbox-mtl":                {6.5, 7.0, "T4-16GB", "fp32", 0},
+		"model-minimax-music3":                {28.0, 31.0, "A100-40GB", "bf16", 0},
+		"model-minimax-music3-l4":             {19.5, 31.0, "L4-24GB", "int8_offload", 0},
+		"model-kokoro-82m":                    {2.5, 2.0, "T4-16GB", "fp32", 0},
+		"model-whisper-large-v3-turbo":        {4.0, 3.0, "T4-16GB", "fp16", 0},
+		"model-faster-whisper-large-v3-turbo": {3.0, 2.5, "L4-24GB", "faster-whisper", 0},
+		"model-zonos3-mini":                   {5.5, 7.5, "L4-24GB", "bf16", 0},
+		"model-ming-30-tts":                   {5.5, 4.5, "L4-24GB", "bf16", 0},
+		"model-fish-s2-pro":                   {19.5, 14.0, "L4-24GB", "bf16", 0},
+		"model-qwen3-tts-base":                {6.5, 6.5, "T4-16GB", "bf16", 0},
+		"model-qwen3-asr-1.7b":                {7.0, 6.0, "T4-16GB", "fp16", 0},
+		"model-qwen3-asr-0.6b":                {3.5, 2.5, "T4-16GB", "fp16", 0},
+		"model-cosyvoice3-0.5b":               {7.0, 8.5, "T4-16GB", "fp32", 0},
+		"model-cosyvoice3-l4":                 {10.0, 8.5, "L4-24GB", "fp8", 0},
+		"model-indextts-2.5":                  {9.5, 10.0, "T4-16GB", "bf16", 0},
+		"model-moss-tts-v1.5":                 {25.0, 22.0, "A100-40GB", "bf16", 0},
+		"model-acestep-1.5":                   {15.5, 13.0, "L4-24GB", "bf16", 0},
+		"model-acestep-1.5-xl-turbo":          {19.5, 23.0, "L4-24GB", "int8_offload", 0},
+		"model-yue2-3b":                       {18.0, 11.0, "L4-24GB", "bf16", 0},
+		"model-drama-3-int4":                  {64.0, 28.0, "A100-80GB", "int4", 0},
+		"model-funasr-sensevoice-small":       {3.0, 2.0, "T4-16GB", "fp32", 0},
 	}
 
 	if len(expected) != ExpectedBuiltinCount {
@@ -386,8 +407,8 @@ func TestS68EmbeddedYAMLFilesLineLimitAndPureLF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 5 {
-		t.Fatalf("预期 5 份内嵌 YAML 文件，实际 %d 份", len(files))
+	if len(files) != 8 {
+		t.Fatalf("预期 8 份内嵌 YAML 文件，实际 %d 份", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {

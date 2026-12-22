@@ -105,6 +105,10 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	if err != nil {
 		return "", err
 	}
+	specDraftNMax, err := parseLlamaSpecDraftNMax(mergedParams, recipe.WorkflowJSON)
+	if err != nil {
+		return "", err
+	}
 	return runtimes.RenderLlamaLauncher(runtimes.LlamaParams{
 		CardStart:       started,
 		ModelID:         modelID,
@@ -124,6 +128,12 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		ReasoningBudget: reasoningBudget,
 		KVCacheType:     extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_type", ""),
 		SpecDFlash:      extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_dflash", ""),
+		SpecMode:        extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
+		SpecDraftNMax:   specDraftNMax,
+		NCPUMoE:         extractStringParam(mergedParams, recipe.WorkflowJSON, "n_cpu_moe", ""),
+		TotalLayers:     modelTotalLayers(strings.ToLower(strings.TrimSpace(modelID))),
+		MMProj:          extractStringParam(mergedParams, recipe.WorkflowJSON, "mmproj", ""),
+		UncensoredLoRA:  extractStringParam(mergedParams, recipe.WorkflowJSON, "uncensored_lora", ""),
 	})
 }
 
@@ -183,6 +193,17 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		HFToken:         hfToken,
 		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
 		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
+		SageAttention:   extractStringParam(mergedParams, recipe.WorkflowJSON, "sage_attention", ""),
+		FastFP8Matmul:   extractStringParam(mergedParams, recipe.WorkflowJSON, "fast_fp8_matmul", ""),
+		TorchCompile:    extractStringParam(mergedParams, recipe.WorkflowJSON, "torch_compile", ""),
+		TeaCache:        extractStringParam(mergedParams, recipe.WorkflowJSON, "teacache", ""),
+		VAETiling:       extractStringParam(mergedParams, recipe.WorkflowJSON, "vae_tiling", ""),
+		EncoderOffload:  extractStringParam(mergedParams, recipe.WorkflowJSON, "encoder_offload", ""),
+		PromptUpsampler: extractStringParam(mergedParams, recipe.WorkflowJSON, "prompt_upsampler", ""),
+		QuantTag:        extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", ""),
+		FixedSigmas:     extractStringParam(mergedParams, recipe.WorkflowJSON, "fixed_sigmas", ""),
+		LoRARepo:        extractStringParam(mergedParams, recipe.WorkflowJSON, "lora_repo", ""),
+		LoRAWeightName:  extractStringParam(mergedParams, recipe.WorkflowJSON, "lora_weight_name", ""),
 	})
 }
 
@@ -211,6 +232,10 @@ func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[strin
 		HFToken:         hfToken,
 		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
 		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
+		QuantTag:        extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", "")),
+		AudioBackend:    extractStringParam(mergedParams, recipe.WorkflowJSON, "audio_backend", ""),
+		MaxNumSeqs:      extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
+		StreamChunked:   extractStringParam(mergedParams, recipe.WorkflowJSON, "stream_chunked", ""),
 	})
 }
 
@@ -236,6 +261,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 	switch pk {
 	case "whisper_asr":
 		return "whisper", "huggingface_hub transformers accelerate", true
+	case "faster_whisper_asr":
+		return "faster_whisper", "faster-whisper ctranslate2 huggingface_hub", true
 	case "sensevoice_asr":
 		return "sensevoice", "funasr modelscope huggingface_hub", true
 	case "qwen3_asr":
@@ -246,6 +273,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 		switch id {
 		case "model-whisper-large-v3-turbo":
 			return "whisper", "huggingface_hub transformers accelerate", true
+		case "model-faster-whisper-large-v3-turbo":
+			return "faster_whisper", "faster-whisper ctranslate2 huggingface_hub", true
 		case "model-funasr-sensevoice-small":
 			return "sensevoice", "funasr modelscope huggingface_hub", true
 		case "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
@@ -306,6 +335,8 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 		extraVerCheck := ""
 		if asrEngine == "sensevoice" {
 			verifyMods = "fastapi, uvicorn, numpy, soundfile, funasr, modelscope, huggingface_hub"
+		} else if asrEngine == "faster_whisper" {
+			verifyMods = "fastapi, uvicorn, numpy, soundfile, faster_whisper, ctranslate2, huggingface_hub"
 		} else if asrEngine == "qwen3_asr" {
 			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
 		}

@@ -9677,6 +9677,10 @@
           "resolution": {
             "description": "可选生图或视频分辨率（如 1024x1024）",
             "type": "string"
+          },
+          "uncensored_lora": {
+            "description": "可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）",
+            "type": "string"
           }
         },
         "type": "object"
@@ -9770,6 +9774,10 @@
           },
           "allow_force_override": {
             "type": "boolean"
+          },
+          "coresident_audio_reserve_gb": {
+            "format": "double",
+            "type": "number"
           },
           "disk_limit_gb": {
             "format": "double",
@@ -16416,7 +16424,7 @@
             "description": "Error"
           }
         },
-        "summary": "获取 74 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+        "summary": "获取 95 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
         "tags": [
           "配方广场"
         ]

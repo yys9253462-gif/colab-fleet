@@ -46,6 +46,30 @@ func memoryProfileRepo(rec RecipeOut, params map[string]any) string {
 	return ""
 }
 
+func kvAttnScaleForLlama(rec RecipeOut, params map[string]any, contextTokens int) float64 {
+	if ResolveAdapter(rec).EngineKind() != "llama-server" {
+		return 1.0
+	}
+	kvType := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "kv_cache_type", "")))
+	switch kvType {
+	case "q8_0_q4_0", "q8_0/q4_0":
+		return 0.40625 // K=q8_0 (34/64) + V=q4_0 (18/64) 相对 F16 精确压缩比
+	case "auto_128k_q4":
+		if contextTokens >= 131072 {
+			return 0.28125 // >=128K 自动切双 q4_0（18/64）
+		}
+		return 0.40625
+	case "q4_0":
+		return 0.28125
+	case "q4_1":
+		return 0.3125
+	case "q8_0":
+		return 0.53125
+	default:
+		return 1.0
+	}
+}
+
 func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequences int) (float64, bool) {
 	if contextTokens <= 0 || sequences <= 0 {
 		return 0, false
@@ -65,8 +89,9 @@ func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequen
 		// llama-kv-cache-iswa.cpp 为滑窗预留一次默认微批 512 个位置，再向上对齐 256。
 		activeWindow = math.Ceil(math.Min(contextSize, float64(layout.slidingWindow+512))/256) * 256
 	}
-	size := contextSize*float64(layout.fullBytesPerToken) +
-		activeWindow*float64(layout.slidingBytesPerToken) + float64(layout.fixedBytesPerSeq)
+	attnScale := kvAttnScaleForLlama(rec, params, contextTokens)
+	size := (contextSize*float64(layout.fullBytesPerToken)+activeWindow*float64(layout.slidingBytesPerToken))*attnScale +
+		float64(layout.fixedBytesPerSeq)
 	return size * float64(sequences) / (1 << 30), true
 }
 
@@ -127,19 +152,25 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 			fixedBytesPerSeq: 48 * 3 * (2*8*128 + 2*2304) * 4}
 	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf":
 		p = cacheLayout{fullBytesPerToken: attentionBytes(12, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(36, 4096, 16, 128)}
-	case "qwen/qwen3.8-27b-fp8", "qwen/qwen3.6-27b", "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf": // c3a462cc、1cda14dd
+	case "qwen/qwen3.8-27b-fp8", "qwen/qwen3.6-27b", "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf",
+		"unsloth/qwen3.8-27b-gguf", "radixark/daisyrose-27b-gguf", "hletrd/qwen3.8-27b-uncensored-gguf": // c3a462cc、1cda14dd、4af51b35、2d4e6ad9、6734f6b7
 		p = cacheLayout{fullBytesPerToken: attentionBytes(16, 4, 256), fixedBytesPerSeq: recurrentCacheBytes(48, 6144, 16, 128)}
 	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf":
 		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 4, 256), fixedBytesPerSeq: recurrentCacheBytes(24, 4096, 16, 128)}
-	case "nvidia/nvidia-nemotron-3-nano-30b-a3b-bf16": // bf77c317，6 个注意力层、23 个 Mamba2 层
+	case "nvidia/nvidia-nemotron-3-nano-30b-a3b-bf16",
+		"netprojects/nemotron-labs-cascade-3-30b-a3b-gguf",
+		"unsloth/nemotron-3-nano-30b-a3b-gguf": // bf77c317、93edfed3、9ad8b366：6 个注意力层、23 个 Mamba2 层
 		p = cacheLayout{fullBytesPerToken: attentionBytes(6, 2, 128), fixedBytesPerSeq: recurrentCacheBytes(23, 4096, 8, 128)}
+	case "openbmb/minicpm-v-4.7-35b-a3b-gguf": // adc779c0：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
+		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
 	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf":
 		// llama_memory_hybrid_idx 在每个注意力层为每个位置并排存放原键和池化索引键。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256) + 10*2*128*2, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
 	case "qwen/qwen4-35b-a3b-fp8", "openuncensored/qwen4-35b-a3b-uncensored": // 96ea0a85、0b86787a
 		// 按瑞典 A6 887,808 词元实测极限校准（含 QSA 索引块对齐与 PagedAttention 页碎片，24,576 字节/词元），杜绝 900K 在 G4 误放行。
 		p = cacheLayout{fullBytesPerToken: 24576, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128) + 10*4*(128*2+3*8)}
-	case "meta-models/muse-glimmer-1.5-30b", "unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
+	case "meta-models/muse-glimmer-1.5-30b", "meta-models/muse-glimmer-1.5-30b-gguf",
+		"unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
 		// 52 层中 13 层全注意力、39 层滑窗 2048，每层 2 个 KV 头、头维 128。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(13, 2, 128), slidingBytesPerToken: attentionBytes(39, 2, 128), slidingWindow: 2048}
 	default:
@@ -148,28 +179,141 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 	return p, true
 }
 
-func modelGGUFWeightGiB(rec RecipeOut, params map[string]any, quantTag string) (float64, bool) {
-	sizes := ggufWeightBytes[memoryProfileRepo(rec, params)]
+// modelGGUFHostOffloadBytes 返回 llama.cpp 默认驻留系统内存（TENSOR_READ_LAZY / mmap）而不占显存的分片字节数。
+// 例如 Unsloth Qwen4-35B-A3B 的第 2 分片为 20B PLE/n-gram 词表（Q2~Q4 固定 10.73 GiB，Q5 固定 14.31 GiB）。
+func modelGGUFHostOffloadBytes(repo, upperTag string) uint64 {
+	if repo != "unsloth/qwen4-35b-a3b-gguf" {
+		return 0
+	}
+	switch upperTag {
+	case "IQ1_M", "IQ1_S", "UD-IQ1_M", "UD-IQ1_S", "IQ2_XXS", "Q2_K", "Q2_K_XL",
+		"IQ3_XXS", "IQ3_S", "Q3_K_XL", "IQ4_XS", "IQ4_NL", "Q4_K_S", "Q4_K_M", "Q4_K_XL", "UD-Q4_K_XL":
+		return 11520258240 // 10.7291 GiB（00002-of-00002 PLE 词表）
+	case "Q5_K", "Q5_K_M", "Q5_K_S":
+		return 15360344256 // 14.3054 GiB
+	default:
+		return 0
+	}
+}
+
+func resolveGGUFWeightBytes(rec RecipeOut, params map[string]any, quantTag string) (repo, upperTag string, diskBytes uint64, ok bool) {
+	repo = memoryProfileRepo(rec, params)
+	sizes := ggufWeightBytes[repo]
 	if sizes == nil {
-		return 0, false
+		return "", "", 0, false
 	}
 	tag := strings.ToUpper(strings.TrimSpace(quantTag))
 	if tag == "" || tag == "GGUF_Q4" {
 		tag = "Q4_K_M"
 	}
-	size, ok := sizes[tag]
-	if !ok {
+	size, found := sizes[tag]
+	if !found {
 		// 已核对的档位如果缺失，启动器选择仓库默认主权重；其他输入可能匹配新版或自定义标签。
 		switch tag {
-		case "BF16", "F16", "IQ1_M", "IQ1_S", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "Q2_K", "Q2_K_XL",
-			"Q3_K_M", "Q3_K_S", "Q3_K_XL", "Q4_K_M", "Q4_K_S", "Q4_K_XL", "Q5_K", "Q5_K_M", "Q5_K_S",
-			"Q6_K", "Q8_0", "UD-IQ1_M", "UD-IQ1_S", "UD-Q4_K_XL", "UD-Q5_K_M", "UD-Q6_K_XL", "MXFP4", "NVFP4":
+		case "BF16", "F16", "IQ1_M", "IQ1_S", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "IQ4_NL", "LAYERFIT-IQ4_NL",
+			"INT4-Q4_K", "Q4_K", "Q2_K", "Q2_K_XL", "Q3_K_M", "Q3_K_S", "Q3_K_XL",
+			"Q4_K_M", "Q4_K_S", "Q4_K_XL", "Q5_K", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0",
+			"UD-IQ1_M", "UD-IQ1_S", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-Q4_K_XL", "UD-Q5_K_M", "UD-Q6_K_XL", "MXFP4", "NVFP4":
 			size = sizes["default"]
 		default:
-			return 0, false
+			return "", "", 0, false
 		}
 	}
+	return repo, tag, size, true
+}
+
+func modelGGUFDiskWeightGiB(rec RecipeOut, params map[string]any, quantTag string) (float64, bool) {
+	_, _, size, ok := resolveGGUFWeightBytes(rec, params, quantTag)
+	if !ok {
+		return 0, false
+	}
 	return float64(size) / (1 << 30), true
+}
+
+func modelGGUFWeightGiB(rec RecipeOut, params map[string]any, quantTag string) (float64, bool) {
+	repo, tag, size, ok := resolveGGUFWeightBytes(rec, params, quantTag)
+	if !ok {
+		return 0, false
+	}
+	offload := modelGGUFHostOffloadBytes(repo, tag)
+	if offload > 0 && size > offload {
+		size -= offload
+	}
+	return float64(size) / (1 << 30), true
+}
+
+func isCompact4BitGGUFTag(quantTag string) bool {
+	low := strings.ToLower(strings.TrimSpace(quantTag))
+	return low == "" || low == "gguf_q4" || strings.Contains(low, "q4") || strings.Contains(low, "iq4") || strings.Contains(low, "int4") || strings.Contains(low, "q3") || strings.Contains(low, "iq3") || strings.Contains(low, "q2") || strings.Contains(low, "iq2")
+}
+
+// modelGGUFAuxMemory 返回启用视觉投影（mmproj）或投机解码草稿头（DFlash/MTP）时额外的显存与磁盘占用（GiB）。
+func modelGGUFAuxMemory(rec RecipeOut, params map[string]any, quantTag string) (vramGiB, diskGiB float64) {
+	repo := memoryProfileRepo(rec, params)
+	if repo == "" {
+		return 0, 0
+	}
+	mmproj := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "mmproj", "")))
+	if mmproj == "on" || mmproj == "auto" {
+		switch repo {
+		case "meta-models/muse-glimmer-1.5-30b-gguf", "unsloth/muse-glimmer-1.5-30b-gguf":
+			diskGiB += 1.55
+			vramGiB += 1.95 // 1.55 GiB INT4/Q4 mmproj + 0.40 GiB 视觉编码临时缓冲
+		case "openbmb/minicpm-v-4.7-35b-a3b-gguf":
+			diskGiB += 0.85
+			vramGiB += 1.25 // 0.85 GiB mmproj-f16-4x + 0.40 GiB 视觉编码缓冲
+		case "hletrd/qwen3.8-27b-uncensored-gguf":
+			diskGiB += 0.59
+			vramGiB += 0.95
+		case "unsloth/qwen3.8-27b-gguf", "radixark/daisyrose-27b-gguf":
+			diskGiB += 0.87
+			vramGiB += 1.25
+		case "unsloth/gemma-4-26b-a4b-it-gguf":
+			diskGiB += 1.11
+			vramGiB += 1.50
+		}
+	}
+	if uncLoRA := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "uncensored_lora", ""))); uncLoRA == "on" {
+		if spec, ok := runtimes.LookupUncensoredLoRA(repo); ok {
+			vramGiB += spec.VRAMDeltaGB
+			diskGiB += spec.DiskDeltaGB
+		}
+	}
+	specMode := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "spec_mode", "")))
+	if specMode == "" {
+		legacy := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "spec_dflash", "")))
+		if legacy == "off" || legacy == "none" {
+			specMode = "off"
+		} else if legacy == "on" {
+			specMode = "dflash"
+		}
+	}
+	if specMode == "off" {
+		return vramGiB, diskGiB
+	}
+	switch repo {
+	case "meta-models/muse-glimmer-1.5-30b-gguf":
+		if specMode == "" || specMode == "auto" || specMode == "dflash" {
+			diskGiB += 1.75
+			vramGiB += 1.75
+		}
+	case "unsloth/muse-glimmer-1.5-30b-gguf":
+		if (specMode == "dflash" || specMode == "auto") && isCompact4BitGGUFTag(quantTag) {
+			diskGiB += 1.75
+			vramGiB += 1.75
+		}
+	case "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
+		if (specMode == "dflash" || specMode == "auto") && isCompact4BitGGUFTag(quantTag) {
+			diskGiB += 1.47
+			vramGiB += 1.47
+		}
+	case "unsloth/qwen3.8-27b-gguf":
+		if specMode == "mtp" {
+			diskGiB += 1.28
+			vramGiB += 1.28
+		}
+	}
+	return vramGiB, diskGiB
 }
 
 // modelTotalLayers 返回内置 GGUF 模型已核对的物理层总数，供 llama-server 的 gpu_layers (-ngl) 按层卸载折算使用。
@@ -195,13 +339,18 @@ func modelTotalLayers(repo string) int {
 		return 24
 	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf":
 		return 48
-	case "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf":
+	case "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf", "unsloth/qwen3.8-27b-gguf",
+		"radixark/daisyrose-27b-gguf", "hletrd/qwen3.8-27b-uncensored-gguf":
 		return 64
 	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf":
 		return 32
-	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf":
+	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf",
+		"openbmb/minicpm-v-4.7-35b-a3b-gguf":
 		return 40
-	case "unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
+	case "meta-models/muse-glimmer-1.5-30b-gguf", "unsloth/muse-glimmer-1.5-30b-gguf",
+		"atomicchat/muse-glimmer-1.5-30b-uncensored-gguf",
+		"netprojects/nemotron-labs-cascade-3-30b-a3b-gguf",
+		"unsloth/nemotron-3-nano-30b-a3b-gguf":
 		return 52
 	default:
 		return 0

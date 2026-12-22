@@ -50,10 +50,13 @@ func TestAuditAllModelsYAMLSecurityBaseline(t *testing.T) {
 	}
 	expectedFiles := []string{
 		"models/llm.yaml",
+		"models/llm_l4.yaml",
 		"models/uncensored.yaml",
 		"models/image.yaml",
+		"models/image_l4.yaml",
 		"models/video.yaml",
 		"models/audio.yaml",
+		"models/audio_l4.yaml",
 	}
 	if len(files) != len(expectedFiles) {
 		t.Fatalf("预期审计 %d 份模型清单文件，实际仅加载 %d 份", len(expectedFiles), len(files))

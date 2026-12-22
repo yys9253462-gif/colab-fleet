@@ -242,11 +242,36 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		releaseSched, coresident, schedErr := s.audioSched.acquire(r.Context(), target.NodeID, "asr", 10)
+		if schedErr != nil {
+			s.releaseCircuitProbe(cbTok)
+			if errors.Is(schedErr, ErrAudioQueueFull) {
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+					Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					RoutingStrategy: strategy, StatusCode: http.StatusTooManyRequests, Mode: string(core.ModeLive),
+					LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: schedErr.Error(),
+				})
+				w.Header().Set("Retry-After", "2")
+				writeOpenAIError(w, http.StatusTooManyRequests, schedErr.Error(), "rate_limit_error", "audio_queue_full")
+				return
+			}
+			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
+				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			}) {
+				return
+			}
+			lastErr = schedErr
+			continue
+		}
 		respBody, respCT, respHdr, callErr := func() ([]byte, string, http.Header, error) {
+			defer releaseSched()
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
 			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, normalizedFormat, normalizedLang, attemptTimeout)
 		}()
+		if callErr == nil && coresident {
+			w.Header().Set("X-Nexus-Audio-Coresident", "1")
+		}
 		if callErr == nil {
 			s.recordNodeSuccessWithToken(cbTok)
 			s.recordDeploymentSuccess(deploymentCircuitKey(target))

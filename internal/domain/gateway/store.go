@@ -259,6 +259,12 @@ type Service struct {
 	callbackMu      sync.RWMutex
 	onConfigUpdated func()
 	onCircuitReset  func(nodeID string)
+
+	// 生图长任务异步队列/文件回传/确定性缓存 + 语音并发排队与 ASR/TTS 共卡调度护栏
+	imageFiles *imageFileStore
+	imageCache *imageResultCache
+	imageJobs  *imageJobManager
+	audioSched *audioScheduler
 }
 
 // SetOnConfigUpdated 注册网关配置更新成功后的可选集群广播回调。
@@ -309,7 +315,11 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		lastUsedDirty:         make(map[string]string),
 		latencyCache:          make(map[string]nodeLatencyCacheEntry),
 		speedCache:            make(map[string]nodeLatencyCacheEntry),
+		imageFiles:            newImageFileStore(defaultImageFileCacheMaxBytes, defaultImageFileTTL),
+		imageCache:            newImageResultCache(defaultImageResultCacheMax, defaultImageResultCacheTTL),
+		audioSched:            newAudioScheduler(defaultAudioNodeMaxConcurrent, defaultAudioCoresidentMax, defaultAudioQueueLimit),
 	}
+	s.imageJobs = newImageJobManager(s, defaultImageJobQueueMax, defaultImageJobWorkers)
 	for i := range s.rpmShards {
 		s.rpmShards[i].windows = make(map[string]*rpmRingBuffer)
 	}
@@ -395,6 +405,13 @@ func (s *Service) acquireMediaResponseBudget(reserveBytes int64) (func(), bool) 
 			s.mediaBudgetMu.Unlock()
 		})
 	}, true
+}
+
+// Close 优雅停止后台异步生图队列工作协程与在途任务，避免停机或测试退出泄漏协程。
+func (s *Service) Close() {
+	if s != nil && s.imageJobs != nil {
+		s.imageJobs.close()
+	}
 }
 
 // RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。

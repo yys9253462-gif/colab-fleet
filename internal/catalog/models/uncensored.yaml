@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：无审查大语言模型（13 款，含 Qwen4-35B-A3B 默认无损 bf16 与 Muse Glimmer 1.5 无审查版）
+# 星穹算力台二代内置模型清单：无审查大语言模型（14 款，含 Qwen4-35B-A3B 默认无损 bf16、Muse Glimmer 1.5 与 hletrd Qwen3.8-27B 无审查版）
 models:
   - id: "model-qwen4-35b-a3b-uncensored-gguf"
     name: "Qwen4-35B-A3B 无审查版（GGUF Q4 量化）"
@@ -59,17 +59,17 @@ models:
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-muse-glimmer-15-30b-uncensored-gguf"
-    name: "Muse Glimmer 1.5 30B 无审查版（GGUF 零拒答）"
+    name: "Muse Glimmer 1.5 30B 无审查版（L4 实测 DFlash2 零拒答）"
     category: "uncensored"
-    description: "AtomicChat 社区 64.8 万下载高赞 Muse Glimmer 1.5 30B 无审查零拒答 GGUF 版（Apache-2.0 免门禁，默认 Q4_K_M 仅 15.77 GB），自动挂载同仓 DFlash2 无损投机加速头与 q8_0 缓存量化（L4 实测提速 2.3~3.1 倍且零降质），保留 30B 稠密代码推理与工具调用能力。"
+    description: "AtomicChat 216 万下载 Muse Glimmer 1.5 30B 无审查零拒答 GGUF 版（Apache-2.0，Q4_K_M 15.77 GiB + DFlash2 Q4_0 1.47 GiB）。L4 实测 DFlash2 33.6–46.2 tok/s（裸跑 14.8 tok/s）、关思考首字 1.24s，默认混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）稳跑单卡 L4。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 17.5
-    estimated_disk_gb: 18
+    estimated_vram_gb: 18.3
+    estimated_disk_gb: 19
     model_repo: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
     license_name: "Apache-2.0"
     params_b: 30
-    default_quant: "gguf_q4"
-    release_label: "2026-12 无审查"
+    default_quant: "Q4_K_M"
+    release_label: "2026-12 L4实测"
     source_url: "https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
     supports_tuning: true
     workflow:
@@ -78,17 +78,68 @@ models:
       port: 8000
       health_path: "/v1/models"
       quant_tag: "Q4_K_M"
-      ctx_size: 16384
+      ctx_size: 65536
+      parallel_slots: "auto"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "dflash"
+      spec_draft_n_max: 15
+      reasoning_effort: "medium"
+      reasoning_format: "auto"
+      l4_speed_source: "measured"
+      l4_speed_label: "33.6–46.2 tok/s（DFlash2）/ 裸跑 14.8 tok/s"
+      l4_ttft_label: "关思考首字 1.24s"
+      vram_ledger: "权重 15.77G + DFlash 1.47G + KV(32K 0.20G / 64K 0.37G / 128K 0.70G) → 64K 18.3G"
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --flash-attn auto --jinja --reasoning-format {reasoning_format} > /tmp/nexus_muse_glimmer15_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format {reasoning_format} > /tmp/nexus_muse_glimmer15_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_muse_glimmer15_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0"]}
-      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "spec_mode", label: "投机解码开关", type: "select", default: "dflash", options: ["dflash", "off"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "auto", options: ["auto", "1", "2", "4"]}
       - {key: "reasoning_effort", label: "默认思考强度", type: "select", default: "medium", options: ["low", "medium", "high", "xhigh"]}
       - {key: "reasoning_format", label: "思考解析格式", type: "select", default: "auto", options: ["auto", "deepseek", "none"]}
       - {key: "reasoning_budget", label: "思考词元预算（-1不限/0关闭）", type: "number", default: -1}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen38-27b-hletrd-uncensored-gguf"
+    name: "Qwen3.8-27B Uncensored（hletrd 无审查 · L4 试跑）"
+    category: "uncensored"
+    description: "hletrd 开源 Qwen3.8-27B 无审查微调 GGUF（Apache-2.0，Q4_K_M 15.72 GiB / 16.88 GB，另带 0.59 GiB 可选 Q8_0 视觉投影 mmproj）。默认 64K 混合 KV（q8_0/q4_0），128K 自动切双 q4_0 KV，-np 1 稳跑单卡 L4。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.5
+    estimated_disk_gb: 18
+    model_repo: "hletrd/Qwen3.8-27B-Uncensored-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 27.8
+    default_quant: "Q4_K_M"
+    release_label: "2026-12 L4无审查"
+    source_url: "https://huggingface.co/hletrd/Qwen3.8-27B-Uncensored-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "hletrd/Qwen3.8-27B-Uncensored-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "off"
+      mmproj: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "估算 10–14 tok/s（27B 稠密 Q4_K_M 带宽测算）"
+      l4_ttft_label: "估算首字 ~1.4s"
+      vram_ledger: "权重 15.72G(Q4_K_M) + 可选视觉0.59G + KV(32K 2.22G / 64K 3.03G / 128K切q4 3.66G) → 64K 19.5G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_qwen38_hletrd_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen38_hletrd_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "hletrd/Qwen3.8-27B-Uncensored-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q4_K_S", "Q5_K_M", "Q6_K"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "mmproj", label: "视觉多模态投影（Q8_0 0.59G）", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-abliterated-gguf"
     name: "Qwen3.8-27B 去审查版（Huihui Abliterated）"

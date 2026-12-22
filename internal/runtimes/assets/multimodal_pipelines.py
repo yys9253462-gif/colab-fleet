@@ -3,8 +3,6 @@ _DIFFUSERS_CONFIG_ONLY_COMPONENTS = frozenset({
     "scheduler", "tokenizer", "tokenizer_2", "tokenizer_3",
     "guider", "processor", "feature_extractor", "image_processor",
 })
-
-
 def _subdir_has_model_weights(sub_dir: Path) -> bool:
     try:
         for _dp, _dn, fns in os.walk(str(sub_dir)):
@@ -15,8 +13,6 @@ def _subdir_has_model_weights(sub_dir: Path) -> bool:
     except OSError:
         return False
     return False
-
-
 def _collect_empty_optional_component_overrides(
     model_dir: str, diffusers_mod: Any, existing_kw: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
@@ -201,6 +197,8 @@ def _load_pipeline_locked():
                     gc.collect()
                     _release_gpu_memory()
                 _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
+                if callable(globals().get("_apply_l4_image_optimizations")):
+                    _apply_l4_image_optimizations(pipe, MODEL_ID, "diffusers")
                 if idx_cls == "ErnieImagePipeline" or "ernie-image" in MODEL_ID.lower():
                     _BUILTIN_PE_ENABLED = True
                 _PIPELINE = pipe
@@ -216,7 +214,9 @@ def _load_pipeline_locked():
                 or "minimax-music" in low_id
             )
             detect_flagship = globals().get("_detect_audio_flagship_kind")
-            flagship_audio_kind = "" if is_minimax_music else (detect_flagship(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_flagship) else "")
+            detect_l4_audio = globals().get("_detect_l4_audio_kind")
+            l4_audio_kind = "" if is_minimax_music else (detect_l4_audio(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_l4_audio) else "")
+            flagship_audio_kind = "" if (is_minimax_music or l4_audio_kind) else (detect_flagship(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_flagship) else "")
             if is_minimax_music:
                 import torch
                 from diffusers import ComponentsManager, ModularPipeline
@@ -249,6 +249,8 @@ def _load_pipeline_locked():
                 _assert_pipeline_components_ready(pipe, "modular_minimax_music3", MODEL_DIR)
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "modular_minimax_music3"
+            elif l4_audio_kind:
+                _PIPELINE, _PIPELINE_KIND = _load_l4_audio_flagship_locked(l4_audio_kind)
             elif flagship_audio_kind:
                 _PIPELINE, _PIPELINE_KIND = _load_audio_flagship_locked(flagship_audio_kind)
             elif "voxcpm" in low_id:

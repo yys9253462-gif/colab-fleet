@@ -46,15 +46,17 @@ def _release_asr_gpu_memory():
 
 
 def resolve_asr_mode(whisper_or_mode=None, env=None):
-    """兼容旧布尔值（True=whisper/False=sensevoice）与三路字符串模式（whisper|sensevoice|qwen3_asr）。"""
+    """兼容旧布尔值（True=whisper/False=sensevoice）与四路字符串模式（whisper|faster_whisper|sensevoice|qwen3_asr）。"""
     if isinstance(whisper_or_mode, bool):
         return "whisper" if whisper_or_mode else "sensevoice"
     if isinstance(whisper_or_mode, str) and whisper_or_mode.strip():
         val = whisper_or_mode.strip().lower()
-        if val in ("whisper", "sensevoice", "qwen3_asr"):
+        if val in ("whisper", "faster_whisper", "sensevoice", "qwen3_asr"):
             return val
     src = os.environ if env is None else env
     raw = (src.get("NEXUS_ASR") or "whisper").strip().lower()
+    if raw in ("faster_whisper", "faster-whisper", "ct2_whisper"):
+        return "faster_whisper"
     if raw in ("qwen3_asr", "qwen3-asr", "qwen_asr"):
         return "qwen3_asr"
     if raw == "sensevoice":

@@ -1,4 +1,4 @@
-// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 74 款全模态模型声明式清单。
+// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 95 款全模态模型声明式清单。
 package catalog
 
 import (
@@ -96,6 +96,36 @@ type WorkflowSpec struct {
 	GatewayProtocol string   `json:"gateway_protocol,omitempty"`
 	ToolCallParser  string   `json:"tool_call_parser,omitempty"`
 	ReasoningParser string   `json:"reasoning_parser,omitempty"`
+	ParallelSlots   string   `json:"parallel_slots,omitempty"`
+	KVCacheType     string   `json:"kv_cache_type,omitempty"`
+	SpecMode        string   `json:"spec_mode,omitempty"`
+	SpecDraftNMax   int      `json:"spec_draft_n_max,omitempty"`
+	NCPUMoE         string   `json:"n_cpu_moe,omitempty"`
+	MMProj          string   `json:"mmproj,omitempty"`
+	UncensoredLoRA  string   `json:"uncensored_lora,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	ReasoningFormat string   `json:"reasoning_format,omitempty"`
+	L4SpeedSource   string   `json:"l4_speed_source,omitempty"`
+	L4SpeedLabel    string   `json:"l4_speed_label,omitempty"`
+	L4TTFTLabel     string   `json:"l4_ttft_label,omitempty"`
+	VRAMLedger      string   `json:"vram_ledger,omitempty"`
+	L4TierStatus    string   `json:"l4_tier_status,omitempty"`
+	LicenseWarning  string   `json:"license_warning,omitempty"`
+	SageAttention   string   `json:"sage_attention,omitempty"`
+	FastFP8Matmul   string   `json:"fast_fp8_matmul,omitempty"`
+	TorchCompile    string   `json:"torch_compile,omitempty"`
+	TeaCache        string   `json:"teacache,omitempty"`
+	VAETiling       string   `json:"vae_tiling,omitempty"`
+	EncoderOffload  string   `json:"encoder_offload,omitempty"`
+	PromptUpsampler string   `json:"prompt_upsampler,omitempty"`
+	BatchSize       int      `json:"batch_size,omitempty"`
+	LoRARepo        string   `json:"lora_repo,omitempty"`
+	LoRAWeightName  string   `json:"lora_weight_name,omitempty"`
+	FixedSigmas     string   `json:"fixed_sigmas,omitempty"`
+	AudioBackend    string   `json:"audio_backend,omitempty"`
+	MaxNumSeqs      int      `json:"max_num_seqs,omitempty"`
+	StreamChunked   string   `json:"stream_chunked,omitempty"`
+	CoResidentGroup string   `json:"co_resident_group,omitempty"`
 	Packages        []string `json:"packages,omitempty"`
 	IgnorePatterns  []string `json:"ignore_patterns,omitempty"`
 	GatedAccess     bool     `json:"gated_access,omitempty"`
@@ -150,6 +180,96 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.ReasoningParser != "" {
 		m["reasoning_parser"] = w.ReasoningParser
+	}
+	if w.ParallelSlots != "" {
+		m["parallel_slots"] = w.ParallelSlots
+	}
+	if w.KVCacheType != "" {
+		m["kv_cache_type"] = w.KVCacheType
+	}
+	if w.SpecMode != "" {
+		m["spec_mode"] = w.SpecMode
+	}
+	if w.SpecDraftNMax > 0 {
+		m["spec_draft_n_max"] = w.SpecDraftNMax
+	}
+	if w.NCPUMoE != "" {
+		m["n_cpu_moe"] = w.NCPUMoE
+	}
+	if w.MMProj != "" {
+		m["mmproj"] = w.MMProj
+	}
+	if w.UncensoredLoRA != "" {
+		m["uncensored_lora"] = w.UncensoredLoRA
+	}
+	if w.ReasoningEffort != "" {
+		m["reasoning_effort"] = w.ReasoningEffort
+	}
+	if w.ReasoningFormat != "" {
+		m["reasoning_format"] = w.ReasoningFormat
+	}
+	if w.L4SpeedSource != "" {
+		m["l4_speed_source"] = w.L4SpeedSource
+	}
+	if w.L4SpeedLabel != "" {
+		m["l4_speed_label"] = w.L4SpeedLabel
+	}
+	if w.L4TTFTLabel != "" {
+		m["l4_ttft_label"] = w.L4TTFTLabel
+	}
+	if w.VRAMLedger != "" {
+		m["vram_ledger"] = w.VRAMLedger
+	}
+	if w.L4TierStatus != "" {
+		m["l4_tier_status"] = w.L4TierStatus
+	}
+	if w.LicenseWarning != "" {
+		m["license_warning"] = w.LicenseWarning
+	}
+	if w.SageAttention != "" {
+		m["sage_attention"] = w.SageAttention
+	}
+	if w.FastFP8Matmul != "" {
+		m["fast_fp8_matmul"] = w.FastFP8Matmul
+	}
+	if w.TorchCompile != "" {
+		m["torch_compile"] = w.TorchCompile
+	}
+	if w.TeaCache != "" {
+		m["teacache"] = w.TeaCache
+	}
+	if w.VAETiling != "" {
+		m["vae_tiling"] = w.VAETiling
+	}
+	if w.EncoderOffload != "" {
+		m["encoder_offload"] = w.EncoderOffload
+	}
+	if w.PromptUpsampler != "" {
+		m["prompt_upsampler"] = w.PromptUpsampler
+	}
+	if w.BatchSize > 0 {
+		m["batch_size"] = w.BatchSize
+	}
+	if w.LoRARepo != "" {
+		m["lora_repo"] = w.LoRARepo
+	}
+	if w.LoRAWeightName != "" {
+		m["lora_weight_name"] = w.LoRAWeightName
+	}
+	if w.FixedSigmas != "" {
+		m["fixed_sigmas"] = w.FixedSigmas
+	}
+	if w.AudioBackend != "" {
+		m["audio_backend"] = w.AudioBackend
+	}
+	if w.MaxNumSeqs > 0 {
+		m["max_num_seqs"] = w.MaxNumSeqs
+	}
+	if w.StreamChunked != "" {
+		m["stream_chunked"] = w.StreamChunked
+	}
+	if w.CoResidentGroup != "" {
+		m["co_resident_group"] = w.CoResidentGroup
 	}
 	if len(w.Packages) > 0 {
 		m["packages"] = append([]string(nil), w.Packages...)

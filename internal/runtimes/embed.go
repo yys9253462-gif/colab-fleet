@@ -93,10 +93,22 @@ type LlamaParams struct {
 	ReasoningEffort string
 	// ReasoningBudget 可选思考词元预算上限（nil 表示不透传，-1 不限，0 关闭，1..131072 限额）。
 	ReasoningBudget *int
-	// KVCacheType 可选 KV 缓存量化精度（""/auto 默认配合闪存注意力自动 q8_0，可选 off/none/q8_0/q4_0/q4_1/f16/bf16）。
+	// KVCacheType 可选 KV 缓存量化精度（""/auto 默认配合闪存注意力自动 q8_0，支持混合 q8_0_q4_0、128K 自动切 q4 的 auto_128k_q4，以及 off/none/q8_0/q4_0/q4_1/f16/bf16）。
 	KVCacheType string
-	// SpecDFlash 可选 DFlash 无损投机加速开关（""/auto 默认自动探测，可选 on/off）。
+	// SpecDFlash 可选旧版 DFlash 无损投机加速开关（""/auto 默认自动探测，可选 on/off）。
 	SpecDFlash string
+	// SpecMode 可选场景化投机解码开关（"" 沿用 SpecDFlash，可选 auto/dflash/mtp/off）。
+	SpecMode string
+	// SpecDraftNMax 可选投机解码单步最大草稿词元数（0 表示按模式默认：DFlash=15、MTP=1；显式范围 1..32）。
+	SpecDraftNMax int
+	// NCPUMoE 可选 MoE 专家层卸载策略（""/off 关闭，auto 自动扫描最小可行 N，或 0..128 整数）。
+	NCPUMoE string
+	// TotalLayers 可选物理层数提示（供 --n-cpu-moe auto 精确估算单层专家体积，0 表示回落默认 40 层）。
+	TotalLayers int
+	// MMProj 可选多模态视觉投影开关（""/off 关闭，on/auto 开启）。
+	MMProj string
+	// UncensoredLoRA 可选官方 Glimmer INT4 无审查 LoRA 叠加开关（""/off 关闭，on 挂载白名单 LoRA）。
+	UncensoredLoRA string
 }
 
 // MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
@@ -119,6 +131,21 @@ type MultimodalParams struct {
 	TrustRemoteCode bool
 	// EstimatedDiskGB 模型预计所需磁盘空间（GB）。
 	EstimatedDiskGB float64
+	// L4 生图与语音优化参数（全部白名单/令牌消毒后写入启动环境）
+	SageAttention   string
+	FastFP8Matmul   string
+	TorchCompile    string
+	TeaCache        string
+	VAETiling       string
+	EncoderOffload  string
+	PromptUpsampler string
+	QuantTag        string
+	FixedSigmas     string
+	LoRARepo        string
+	LoRAWeightName  string
+	AudioBackend    string
+	MaxNumSeqs      int
+	StreamChunked   string
 }
 
 // HealthProbeParams 描述渲染远端模型存活与显卡遥测探针脚本的参数。
@@ -183,6 +210,7 @@ func MultimodalServerSource() string {
 		mustReadAsset("multimodal_core.py"),
 		mustReadAsset("multimodal_image_flagships.py"),
 		mustReadAsset("multimodal_audio_flagships.py"),
+		mustReadAsset("multimodal_l4_opts.py"),
 		mustReadAsset("multimodal_pipelines.py"),
 		mustReadAsset("multimodal_video_image.py"),
 		mustReadAsset("multimodal_voices.py"),
@@ -325,8 +353,10 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 		return "indextts25", "indextts.infer_v2_5, importlib_resources, rich, tensorboard, audiotools, fastapi, uvicorn, soundfile"
 	case "moss_tts":
 		return "moss-tts", "transformers, accelerate, fastapi, uvicorn, soundfile"
-	case "acestep15":
+	case "acestep15", "acestep15_xl_turbo":
 		return "acestep15", "acestep.inference, fastapi, uvicorn, soundfile"
+	case "zonos3_mini", "ming3_tts", "fish_s2_pro":
+		return "audio", "transformers, accelerate, fastapi, uvicorn, soundfile"
 	case "yue2":
 		return "yue2", "yue2, fastapi, uvicorn, soundfile"
 	case "drama3_sglang_omni":
@@ -559,15 +589,65 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	}
 	kvCacheType := strings.ToLower(strings.TrimSpace(p.KVCacheType))
 	switch kvCacheType {
-	case "", "auto", "off", "none", "q8_0", "q4_0", "q4_1", "f16", "bf16":
+	case "", "auto", "off", "none", "q8_0", "q8_0_q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16":
 	default:
-		return "", fmt.Errorf("kv_cache_type 仅支持 auto/off/none/q8_0/q4_0/q4_1/f16/bf16，实际: %q", p.KVCacheType)
+		return "", fmt.Errorf("kv_cache_type 仅支持 auto/off/none/q8_0/q8_0_q4_0/auto_128k_q4/q4_0/q4_1/f16/bf16，实际: %q", p.KVCacheType)
 	}
 	specDFlash := strings.ToLower(strings.TrimSpace(p.SpecDFlash))
 	switch specDFlash {
 	case "", "auto", "on", "off":
 	default:
 		return "", fmt.Errorf("spec_dflash 仅支持 auto/on/off，实际: %q", p.SpecDFlash)
+	}
+	specMode := strings.ToLower(strings.TrimSpace(p.SpecMode))
+	switch specMode {
+	case "", "auto", "dflash", "mtp", "off":
+	default:
+		return "", fmt.Errorf("spec_mode 仅支持 auto/dflash/mtp/off，实际: %q", p.SpecMode)
+	}
+	if p.SpecDraftNMax < 0 || p.SpecDraftNMax > 32 {
+		return "", fmt.Errorf("spec_draft_n_max 越界（允许 0 表示自动或 1..32）: %d", p.SpecDraftNMax)
+	}
+	specDraftNMaxStr := ""
+	if p.SpecDraftNMax > 0 {
+		specDraftNMaxStr = strconv.Itoa(p.SpecDraftNMax)
+	}
+	nCPUMoE := strings.ToLower(strings.TrimSpace(p.NCPUMoE))
+	switch nCPUMoE {
+	case "", "auto", "off":
+	default:
+		nVal, nErr := strconv.Atoi(nCPUMoE)
+		if nErr != nil || nVal < 0 || nVal > 128 {
+			return "", fmt.Errorf("n_cpu_moe 仅支持 auto/off 或 0..128 整数，实际: %q", p.NCPUMoE)
+		}
+		nCPUMoE = strconv.Itoa(nVal)
+	}
+	if p.TotalLayers < 0 || p.TotalLayers > 256 {
+		return "", fmt.Errorf("total_layers 越界（允许 0..256）: %d", p.TotalLayers)
+	}
+	totalLayersStr := ""
+	if p.TotalLayers > 0 {
+		totalLayersStr = strconv.Itoa(p.TotalLayers)
+	}
+	mmproj := strings.ToLower(strings.TrimSpace(p.MMProj))
+	switch mmproj {
+	case "", "off", "on", "auto":
+	default:
+		return "", fmt.Errorf("mmproj 仅支持 on/off/auto，实际: %q", p.MMProj)
+	}
+	uncLoRA := strings.ToLower(strings.TrimSpace(p.UncensoredLoRA))
+	loraRepo, loraFile := "", ""
+	switch uncLoRA {
+	case "", "off":
+	case "on":
+		spec, ok := LookupUncensoredLoRA(modelID)
+		if !ok {
+			return "", fmt.Errorf("模型 %q 无可用同底座 GGUF 无审查 LoRA（LoRA 不跨底座通用，请保持关闭或选用去审查整模型版）", modelID)
+		}
+		loraRepo = spec.Repo
+		loraFile = spec.File
+	default:
+		return "", fmt.Errorf("uncensored_lora 仅支持 on/off，实际: %q", p.UncensoredLoRA)
 	}
 	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
@@ -589,10 +669,17 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{REASONING_BUDGET}}", reasoningBudgetStr,
 		"{{KV_CACHE_TYPE}}", kvCacheType,
 		"{{SPEC_DFLASH}}", specDFlash,
+		"{{SPEC_MODE}}", specMode,
+		"{{SPEC_DRAFT_N_MAX}}", specDraftNMaxStr,
+		"{{N_CPU_MOE}}", nCPUMoE,
+		"{{TOTAL_LAYERS}}", totalLayersStr,
+		"{{MMPROJ}}", mmproj,
+		"{{LORA_REPO}}", loraRepo,
+		"{{LORA_FILE}}", loraFile,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
-		"{{GGUF_RESOLVER_PY}}", mustReadAsset("gguf_resolver.py"),
+		"{{GGUF_RESOLVER_PY}}", mustReadAsset("gguf_extras.py")+"\n"+mustReadAsset("gguf_resolver.py"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
 		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
@@ -697,6 +784,10 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	allPkgs := sanitizePipList(append(basePkgs, p.Packages...))
 	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs, pipeKind)
 	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
+	l4EnvLines, err := renderMultimodalL4EnvBlock(p)
+	if err != nil {
+		return "", err
+	}
 	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
@@ -714,6 +805,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{IGNORE_PATTERNS}}", strings.Join(ignores, ","),
 		"{{PREFER_FP16}}", preferFP16,
 		"{{ENV_PROFILE}}", envProfile,
+		"{{MM_L4_ENV_BLOCK}}", l4EnvLines,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{INSTALL_PKGS}}", quoteShellArgs(allPkgs),
@@ -807,9 +899,155 @@ func VoiceTrainScript() string {
 	return mustReadAsset("torch_compat.py") + "\n" + mustReadAsset("voice_train_core.py") + "\n" + mustReadAsset("voice_train.py") + "\n"
 }
 
-// TranscriptionServer 返回全部内置语音识别引擎（Whisper / SenseVoice / Qwen3-ASR）共用的字幕服务。
+// UncensoredLoRASpec 描述经 HF 官方实核且与目标底座严格匹配的无审查 GGUF LoRA 挂载规格。
+type UncensoredLoRASpec struct {
+	Repo        string
+	File        string
+	License     string
+	SizeMiB     float64
+	VRAMDeltaGB float64
+	DiskDeltaGB float64
+}
+
+// LookupUncensoredLoRA 按精确底座仓库名查询已核实的同底座 GGUF 无审查 LoRA；LoRA 严禁跨底座通用。
+func LookupUncensoredLoRA(modelID string) (UncensoredLoRASpec, bool) {
+	switch strings.ToLower(strings.TrimSpace(modelID)) {
+	case "meta-models/muse-glimmer-1.5-30b-gguf", "unsloth/muse-glimmer-1.5-30b-gguf":
+		return UncensoredLoRASpec{
+			Repo:        "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+			File:        "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf",
+			License:     "Apache-2.0",
+			SizeMiB:     8.23,
+			VRAMDeltaGB: 0.15,
+			DiskDeltaGB: 0.02,
+		}, true
+	case "unsloth/qwen4-35b-a3b-gguf":
+		return UncensoredLoRASpec{
+			Repo:        "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+			File:        "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+			License:     "Apache-2.0（继承底座）",
+			SizeMiB:     65.87,
+			VRAMDeltaGB: 0.25,
+			DiskDeltaGB: 0.08,
+		}, true
+	case "unsloth/qwen3.8-27b-gguf":
+		return UncensoredLoRASpec{
+			Repo:        "MurakumoKyo/Qwen3.8-27B-Uncensored-LoRA-GGUF",
+			File:        "PhalaCloud-Qwen3.8-27B-Uncensored-LoRA_BF16.gguf",
+			License:     "Apache-2.0",
+			SizeMiB:     12.39,
+			VRAMDeltaGB: 0.15,
+			DiskDeltaGB: 0.02,
+		}, true
+	case "unsloth/gemma-4-26b-a4b-it-gguf":
+		return UncensoredLoRASpec{
+			Repo:        "ZeroWw/gemma-4-26B-A4B-it-Uncensored-LoRA-GGUF",
+			File:        "gemma-4-26B-A4B-it-Uncensored-LoRA.gguf",
+			License:     "Gemma",
+			SizeMiB:     10.28,
+			VRAMDeltaGB: 0.15,
+			DiskDeltaGB: 0.02,
+		}, true
+	default:
+		return UncensoredLoRASpec{}, false
+	}
+}
+
+// TranscriptionServer 返回全部内置语音识别引擎（Whisper / faster-whisper / SenseVoice / Qwen3-ASR）共用的字幕服务。
 func TranscriptionServer() string {
-	return mustReadAsset("torch_compat.py") + "\n" + mustReadAsset("transcription_qwen3.py") + "\n" + mustReadAsset("transcription_server.py") + "\n"
+	return mustReadAsset("torch_compat.py") + "\n" + mustReadAsset("transcription_qwen3.py") + "\n" + mustReadAsset("transcription_faster_whisper.py") + "\n" + mustReadAsset("transcription_server.py") + "\n"
+}
+
+func sanitizeL4Toggle(val, field string, allowed ...string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(val))
+	if v == "" {
+		return "", nil
+	}
+	for _, a := range allowed {
+		if v == a {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("参数 %s 仅支持 %s，实际: %q", field, strings.Join(allowed, "/"), val)
+}
+
+func renderMultimodalL4EnvBlock(p MultimodalParams) (string, error) {
+	sage, err := sanitizeL4Toggle(p.SageAttention, "sage_attention", "on", "off", "force", "auto")
+	if err != nil {
+		return "", err
+	}
+	fastFP8, err := sanitizeL4Toggle(p.FastFP8Matmul, "fast_fp8_matmul", "on", "off", "auto")
+	if err != nil {
+		return "", err
+	}
+	compileFlag, err := sanitizeL4Toggle(p.TorchCompile, "torch_compile", "on", "off")
+	if err != nil {
+		return "", err
+	}
+	teaCache, err := sanitizeL4Toggle(p.TeaCache, "teacache", "on", "off")
+	if err != nil {
+		return "", err
+	}
+	vaeTiling, err := sanitizeL4Toggle(p.VAETiling, "vae_tiling", "on", "off")
+	if err != nil {
+		return "", err
+	}
+	encOffload, err := sanitizeL4Toggle(p.EncoderOffload, "encoder_offload", "on", "off")
+	if err != nil {
+		return "", err
+	}
+	upsampler, err := sanitizeL4Toggle(p.PromptUpsampler, "prompt_upsampler", "on", "off", "required", "w4a8_required", "w4a8")
+	if err != nil {
+		return "", err
+	}
+	quantTag, err := sanitizeArgToken(p.QuantTag, "quant_tag")
+	if err != nil {
+		return "", err
+	}
+	fixedSigmas := strings.TrimSpace(p.FixedSigmas)
+	if fixedSigmas != "" {
+		for _, tok := range strings.Split(fixedSigmas, ",") {
+			if _, perr := strconv.ParseFloat(strings.TrimSpace(tok), 64); perr != nil {
+				return "", fmt.Errorf("fixed_sigmas 含非法浮点值: %q", tok)
+			}
+		}
+	}
+	loraRepo, err := sanitizeArgToken(p.LoRARepo, "lora_repo")
+	if err != nil {
+		return "", err
+	}
+	loraWeight, err := sanitizeArgToken(p.LoRAWeightName, "lora_weight_name")
+	if err != nil {
+		return "", err
+	}
+	audioBackend, err := sanitizeL4Toggle(p.AudioBackend, "audio_backend", "native", "vllm-omni", "faster-whisper")
+	if err != nil {
+		return "", err
+	}
+	if p.MaxNumSeqs < 0 || p.MaxNumSeqs > 64 {
+		return "", fmt.Errorf("max_num_seqs 越界（允许 0..64）: %d", p.MaxNumSeqs)
+	}
+	streamChunked, err := sanitizeL4Toggle(p.StreamChunked, "stream_chunked", "on", "off")
+	if err != nil {
+		return "", err
+	}
+	lines := []string{
+		fmt.Sprintf("export NEXUS_MM_SAGE_ATTENTION=%q", sage),
+		fmt.Sprintf("export NEXUS_MM_FAST_FP8_MATMUL=%q", fastFP8),
+		fmt.Sprintf("export NEXUS_MM_TORCH_COMPILE=%q", compileFlag),
+		fmt.Sprintf("export NEXUS_MM_TEACACHE=%q", teaCache),
+		fmt.Sprintf("export NEXUS_MM_VAE_TILING=%q", vaeTiling),
+		fmt.Sprintf("export NEXUS_MM_ENCODER_OFFLOAD=%q", encOffload),
+		fmt.Sprintf("export NEXUS_MM_PROMPT_UPSAMPLER=%q", upsampler),
+		fmt.Sprintf("export NEXUS_MM_QUANT_TAG=%q", quantTag),
+		fmt.Sprintf("export NEXUS_MM_FIXED_SIGMAS=%q", fixedSigmas),
+		fmt.Sprintf("export NEXUS_MM_LORA_REPO=%q", loraRepo),
+		fmt.Sprintf("export NEXUS_MM_LORA_WEIGHT=%q", loraWeight),
+		fmt.Sprintf("export NEXUS_MM_AUDIO_BACKEND=%q", audioBackend),
+		fmt.Sprintf("export NEXUS_MM_MAX_NUM_SEQS=%q", strconv.Itoa(p.MaxNumSeqs)),
+		fmt.Sprintf("export NEXUS_MM_STREAM_CHUNKED=%q", streamChunked),
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
 func normalizeHFEndpoint(endpoint string) string {

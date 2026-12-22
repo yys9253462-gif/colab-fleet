@@ -1617,7 +1617,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 74 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 95 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;
@@ -6650,6 +6650,8 @@ export interface components {
             reconfigure_deployment_id?: string;
             /** @description 可选生图或视频分辨率（如 1024x1024） */
             resolution?: string;
+            /** @description 可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用） */
+            uncensored_lora?: string;
         };
         VRAMMatrixResponse: {
             advice: string;
@@ -6673,6 +6675,8 @@ export interface components {
             /** Format: int64 */
             active_deployments: number;
             allow_force_override: boolean;
+            /** Format: double */
+            coresident_audio_reserve_gb?: number;
             /** Format: double */
             disk_limit_gb: number;
             hardware_block_reason?: string;

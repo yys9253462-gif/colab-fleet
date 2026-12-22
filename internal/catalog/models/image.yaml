@@ -1,9 +1,9 @@
-# 星穹算力台二代内置模型清单：图像生成模型（17 款，覆盖 2026 顶级开源旗舰，全系支持运行期参数热调）
+# 星穹算力台二代内置模型清单：图像生成模型主清单（10 款，与 image_l4.yaml 合计 20 款）
 models:
   - id: "model-minimax-h3-image"
     name: "MiniMax-H3-Image（2026-11 免门禁 33B+32B 顶级生图王）"
     category: "image"
-    description: "MiniMax 93.5 万下载完全免门禁超大型图像旗舰（33.1B DiT + 32B Qwen3-VL，平台单图输出范围 512×512～2048×2048），已跳过 63.9 GB 原版冗余目录仅拉取 126.1 GB，6 步原生高质量出图，适配 G4 Blackwell 96GB。"
+    description: "MiniMax 93.5 万下载完全免门禁超大型图像旗舰（33.1B DiT + 32B Qwen3-VL），已跳过 63.9 GB 原版冗余目录仅拉取 126.1 GB，6 步直出。大卡专属（>22.5GB 绝不下放 L4），适配 G4 Blackwell 96GB。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 74
     estimated_disk_gb: 138
@@ -22,6 +22,17 @@ models:
       pipeline_kind: "modular_minimax_h3_image"
       resolution: "1024x1024"
       steps: 6
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4-96G 估算：1MP 6步约 8~14s（2K 约 3 倍；超 22.5GB L4 灰显不可用）"
+      vram_ledger: "DiT 61.74 GiB + Qwen3-VL 32B 62.14 GiB(分时卸载) + VAE 2.18 GiB → 峰值约 74 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["transformer/*", "vae/*", "assets/*", "examples/*"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
@@ -31,40 +42,57 @@ models:
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
       - {key: "port", label: "服务端口", type: "number", default: 8188}
   - id: "model-flux3-image-klein"
-    name: "FLUX 3 Image Klein（2026 黑森林三代开源旗舰）"
+    name: "FLUX 3 Image Klein INT8-ConvRot（2026 黑森林三代 L4 极速默认档）"
     category: "image"
-    description: "黑森林最新一代 FLUX 3 开源图像旗舰（5.6B 新架构 + 4B Qwen3-VL，G4/A100 大卡自动挂接官方 9B 提示词扩写器），已跳过 21.4 GB 重复单文件与变体仅拉取 18.9 GB，16 步直出，需 HF 门禁令牌。"
+    description: "黑森林三代开源图像旗舰官方 int8-convrot 三件套 + 必填 W4A8 9B 提示词扩写器（总账约 17.75 GB，蒸馏版官方固定 16 步 CFG=1，默认 1024×1024，NVFP4 在 L4 已拦截）。需先在 HuggingFace 模型页同意协议并配置门禁令牌，BF16 原版已降为独立质量档。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18
-    estimated_disk_gb: 24
-    model_repo: "black-forest-labs/flux-3-image-klein"
+    estimated_vram_gb: 15
+    estimated_disk_gb: 21
+    model_repo: "black-forest-labs/flux-3-image-klein-comfy"
     license_name: "FLUX-Kommunity"
     params_b: 5.6
-    default_quant: "bf16"
-    release_label: "2026 三代旗舰"
-    source_url: "https://huggingface.co/black-forest-labs/flux-3-image-klein"
+    default_quant: "int8-convrot"
+    release_label: "2026 三代 L4 极速"
+    source_url: "https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy"
     supports_tuning: true
     workflow:
       engine: "diffusers-image"
-      model_id: "black-forest-labs/flux-3-image-klein"
+      model_id: "black-forest-labs/flux-3-image-klein-comfy"
       port: 8188
       health_path: "/health"
       pipeline_kind: "modular_flux3_distilled"
+      quant_tag: "int8-convrot"
       resolution: "1024x1024"
       steps: 16
+      batch_size: 1
+      prompt_upsampler: "w4a8_required"
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
       gated_access: true
+      l4_tier_status: "ready"
+      license_warning: "需 HF 门禁令牌 · FLUX-Kommunity 非商用"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：1MP 官方固定16步约 14~20s（2K 约 3 倍耗时，不含首次冷载）"
+      vram_ledger: "DiT INT8-convrot 5.83 GB + Qwen3-VL-4B INT8 4.86 GB + VAE 0.34 GB + 必填 W4A8 Upsampler 6.72 GB = 总账约 17.75 GB（L4 分时卸载峰值约 15.0 GiB）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["model.safetensors", "ae.safetensors", "variants/*", "assets/*"]
+      ignore_patterns: ["*base*", "*bf16*", "*nvfp4*", "*prompt_upsampler_int8_convrot*"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/flux-3-image-klein"}
-      - {key: "steps", label: "默认采样步数", type: "number", default: 16}
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/flux-3-image-klein-comfy"}
+      - {key: "steps", label: "官方固定采样步数（16步）", type: "number", default: 16}
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "torch_compile", label: "torch.compile 图编译（可选）", type: "string", default: "off", options: ["off", "on"]}
+      - {key: "teacache", label: "TeaCache 缓存（可选）", type: "string", default: "off", options: ["off", "on"]}
       - {key: "port", label: "服务端口", type: "number", default: 8188}
   - id: "model-flux2-dev"
     name: "FLUX.2 [dev] 32B（黑森林原版写实光影天花板）"
     category: "image"
-    description: "黑森林 31.1 万下载 32B 扩散主干 + 24B Mistral-3 完整旗舰，写实人像、皮肤纹理与自然光影天花板，已跳过 60.4 GB 重复根文件仅拉取 105.1 GB，A100 80GB / G4 96GB 单卡直跑（2048 超清推荐 G4 96GB），需 HF 门禁令牌。"
+    description: "黑森林 31.1 万下载 32B 扩散主干 + 24B Mistral-3 完整旗舰，已跳过 60.4 GB 重复根文件仅拉取 105.1 GB。大卡专属（>22.5GB L4 灰显不可用），适配 A100 80GB / G4 96GB，需 HF 门禁令牌。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 68
     estimated_disk_gb: 116
@@ -82,7 +110,19 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 28
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
       gated_access: true
+      l4_tier_status: "large_gpu_only"
+      license_warning: "需 HF 门禁令牌 · 非商用许可"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-80G 估算：1MP 28步约 18~28s（2K 约 3 倍；超 22.5GB L4 不可用）"
+      vram_ledger: "DiT 60.02 GiB + Mistral-3 24B 44.73 GiB(卸载) + VAE 0.31 GiB → 峰值约 68 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["flux2-dev.safetensors", "ae.safetensors"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
@@ -94,7 +134,7 @@ models:
   - id: "model-flux2-dev-4bit"
     name: "FLUX.2 [dev] 32B NF4（免门禁 4-bit 轻量旗舰）"
     category: "image"
-    description: "HuggingFace 官方量化免门禁 32B FLUX.2-dev NF4 4-bit 旗舰（实测仅 31.6 GB，无需 HF 令牌），A100 40GB / A100 80GB / G4 96GB 均可开箱体验 32B 写实质感。"
+    description: "HuggingFace 官方量化免门禁 32B FLUX.2-dev NF4 4-bit 旗舰（实测仅 31.6 GB，无需 HF 令牌）。显存需求 34 GiB 超 L4 22.5GB，标为大卡专属（适配 A100 40GB / 80GB / G4 96GB）。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 34
     estimated_disk_gb: 36
@@ -112,6 +152,18 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 28
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "large_gpu_only"
+      license_warning: "非商用许可（FLUX-Non-Commercial）"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-40G 估算：1MP 28步约 25~36s（2K 约 3 倍；超 22.5GB L4 不可用）"
+      vram_ledger: "DiT NF4 16.88 GiB + TE NF4 14.38 GiB + VAE 0.31 GiB → 峰值约 34 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "bitsandbytes", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
@@ -122,7 +174,7 @@ models:
   - id: "model-krea2-raw"
     name: "Krea-2 Raw（2026 爆款去塑料感原片摄影旗舰）"
     category: "image"
-    description: "Krea 9.6 万下载 2026 高热度原片摄影写实旗舰，皮肤肌理与自然景深极具真实相机感，已跳过 24.5 GB 重复单文件仅拉取 33.2 GB，28 步高精直出，需 HF 门禁令牌。"
+    description: "Krea 9.6 万下载 2026 原片摄影写实旗舰，已跳过 24.5 GB 重复单文件仅拉取 33.2 GB，28 步高精直出。显存需求 26 GiB 超 L4 22.5GB 标为大卡专属，需 HF 门禁令牌。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 26
     estimated_disk_gb: 38
@@ -140,7 +192,19 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 28
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
       gated_access: true
+      l4_tier_status: "large_gpu_only"
+      license_warning: "需 HF 门禁令牌 · 非商用许可"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-40G 估算：1MP 28步约 14~22s（2K 约 3 倍；超 22.5GB L4 不可用）"
+      vram_ledger: "DiT 24.48 GiB + TE 8.27 GiB(卸载) + VAE 0.47 GiB → 峰值约 26 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["raw.safetensors", "images/*"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
@@ -152,7 +216,7 @@ models:
   - id: "model-ideogram-46-dev"
     name: "Ideogram 4.6 dev（2026 平面设计与文字排版标杆）"
     category: "image"
-    description: "Ideogram 开源 4.6 商业平面设计、标识字效与海报排版标杆（实测 35.4 GB），12 步极速出图且支持反向提示词与高清高美感构图，需 HF 门禁令牌。"
+    description: "Ideogram 开源 4.6 平面设计与海报排版标杆（实测 35.4 GB），12 步直出。显存需求 26 GiB 超 L4 22.5GB 标为大卡专属（A100 40GB 起），需 HF 门禁令牌。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 26
     estimated_disk_gb: 40
@@ -170,7 +234,19 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 12
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
       gated_access: true
+      l4_tier_status: "large_gpu_only"
+      license_warning: "需 HF 门禁令牌 · 非商用许可"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-40G 估算：1MP 12步约 7~12s（2K 约 3 倍；超 22.5GB L4 不可用）"
+      vram_ledger: "DiT 17.29 GiB + TE 15.17 GiB(卸载) + MagicLoRA 2.73 GiB + VAE 0.16 GiB → 峰值约 26 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["assets/*"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
@@ -182,7 +258,7 @@ models:
   - id: "model-ernie-image"
     name: "ERNIE-Image（文心开源自带中文扩写大师）"
     category: "image"
-    description: "百度 Apache-2.0 免门禁旗舰生图模型（实测 29.5 GB），内置 7B 提示词增强模型自动把简短中文扩写为精细摄影与构图描述并回传改写词，L4 24GB 即可稳跑。"
+    description: "百度 Apache-2.0 免门禁旗舰生图模型（实测 29.5 GB），内置 7B 提示词增强模型自动扩写中文描述，默认开启 VAE 分块与编码器分时卸载，L4 24GB 稳跑。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 19
     estimated_disk_gb: 34
@@ -200,17 +276,29 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 50
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：1MP 50步约 55~75s（含 7B 扩写分时卸载；2K 约 3 倍）"
+      vram_ledger: "DiT 14.96 GiB + TE 7.17 GiB(卸载) + 扩写器 7.15 GiB(卸载) + VAE 0.16 GiB → L4 峰值约 19 GiB"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "baidu/ERNIE-Image"}
       - {key: "steps", label: "默认采样步数", type: "number", default: 50}
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
       - {key: "port", label: "服务端口", type: "number", default: 8188}
   - id: "model-qwen-image-2512"
     name: "Qwen-Image 2512（20B Apache-2.0 重型中文旗舰）"
     category: "image"
-    description: "通义 Apache-2.0 免门禁 20B 重型文生图旗舰（实测 53.7 GB，参数量接近 2.1 三倍），50 步原版搭配真实 CFG=4.0 与反向提示词呈现细腻中文海报与高精场景，适配 A100 80GB / G4 96GB。"
+    description: "通义 Apache-2.0 免门禁 20B 原版重型文生图旗舰（实测 53.7 GB，50 步 CFG=4.0）。显存需求 43 GiB 标为大卡专属（A100 80GB / G4 96GB），L4 用户请选用 Qwen-Image 2512 L4 GGUF Q4_K_M + Lightning 8步档。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 43
     estimated_disk_gb: 60
@@ -228,6 +316,17 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 50
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "off"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-80G 估算：1MP 50步约 28~42s（2K 约 3 倍；SageAttention 默认关防黑图；L4 请用 GGUF 8步档）"
+      vram_ledger: "DiT BF16 38.06 GiB + TE 15.45 GiB(卸载) + VAE 0.24 GiB → 峰值约 43 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
@@ -236,17 +335,17 @@ models:
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
       - {key: "port", label: "服务端口", type: "number", default: 8188}
   - id: "model-qwen-image-21-turbo"
-    name: "Qwen-Image 2.1 Turbo（中文排版极速出图）"
+    name: "Qwen-Image 2.1 Turbo（中文排版极速出图 · 固定8步）"
     category: "image"
-    description: "通义极速文生图模型（7.1B，实测权重 30.2 GB），汉字海报与复杂构图渲染精度出众，自动启用 CPU 卸载与标准 OpenAI 生图 HTTP 服务（L4 24GB 推荐）。"
+    description: "通义极速文生图模型（7.1B），固化官方 8 步 sigma 时间步表，SageAttention 默认关闭防黑图。注意：主线 ComfyUI-GGUF 尚未合并 Qwen-Image-2.1 支持、直接加载 GGUF Q6_K 可能报错，推荐走 Comfy-Org/Qwen-Image-2.1（INT8-convrot+W4A8）或本面板 diffusers 分时卸载路线。许可证为 Qwen-Research 非商用研究许可。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 19.5
-    estimated_disk_gb: 35
+    estimated_vram_gb: 16.5
+    estimated_disk_gb: 22
     model_repo: "Qwen/Qwen-Image-2.1-Turbo"
     license_name: "Qwen-Research"
     params_b: 7.1
-    default_quant: "bf16"
-    release_label: "2026-10 最新"
+    default_quant: "comfy_int8_w4a8"
+    release_label: "2026-10 固定8步"
     source_url: "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo"
     supports_tuning: true
     workflow:
@@ -254,19 +353,35 @@ models:
       model_id: "Qwen/Qwen-Image-2.1-Turbo"
       port: 8188
       health_path: "/health"
+      quant_tag: "comfy_int8_w4a8"
       resolution: "1024x1024"
       steps: 8
+      batch_size: 1
+      fixed_sigmas: "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568"
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "off"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      license_warning: "非商用研究许可（Qwen-Research）"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：1MP 固定8步约 9~15s（2K 约 3 倍；SageAttention 默认关防黑图；GGUF 尚未合并有报错风险）"
+      vram_ledger: "Comfy-Org DiT INT8 6.76 GiB + Qwen3-VL-8B W4A8 5.88 GiB(卸载) + VAE 0.63 GiB → L4 峰值约 16.5 GiB（原版 BF16 卸载约 19.5 GiB）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1-Turbo"}
-      - {key: "steps", label: "默认采样步数", type: "number", default: 8}
+      - {key: "quant_tag", label: "权重路线", type: "string", default: "comfy_int8_w4a8", options: ["comfy_int8_w4a8", "bf16"]}
+      - {key: "steps", label: "固定采样步数（固化8步sigma）", type: "number", default: 8}
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention（Qwen系默认关防黑图）", type: "string", default: "off", options: ["off", "force"]}
       - {key: "port", label: "服务端口", type: "number", default: 8188}
   - id: "model-qwen-image-21"
     name: "Qwen-Image 2.1（通义完整非蒸馏中文海报旗舰）"
     category: "image"
-    description: "通义 30.4 万下载完整非蒸馏文生图旗舰（7.1B，实测 30.86 GB），支持 40 步高精中文海报排版与至多 2048×2048 超清画质，A100 40GB 稳跑标准生图接口。"
+    description: "通义 30.4 万下载完整非蒸馏文生图旗舰（7.1B，实测 30.86 GB，40 步），显存需求 23.5 GiB 超 L4 22.5GB 标为大卡专属（A100 40GB 起），SageAttention 默认关闭防黑图，Qwen-Research 非商用许可。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 23.5
     estimated_disk_gb: 36
@@ -284,209 +399,22 @@ models:
       health_path: "/health"
       resolution: "1024x1024"
       steps: 40
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "off"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "large_gpu_only"
+      license_warning: "非商用研究许可（Qwen-Research）"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-40G 估算：1MP 40步约 18~28s（2K 约 3 倍；超 22.5GB L4 不可用）"
+      vram_ledger: "DiT 13.25 GiB + Qwen3-VL-8B 16.33 GiB(卸载) + VAE 1.26 GiB → 峰值约 23.5 GiB（大卡专属）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1"}
       - {key: "steps", label: "默认采样步数", type: "number", default: 40}
       - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-flux2-klein-4b"
-    name: "FLUX.2 [klein] 4B（黑森林轻量免门禁生图）"
-    category: "image"
-    description: "黑森林实验室 Apache-2.0 完全开放轻量版图像生成模型（3.9B，官方 4 步极速蒸馏），已自动跳过 7.2 GB 重复单文件，仅需拉取 14.9 GB，T4 16GB 即可拉起标准生图接口。"
-    default_gpu: "T4-16GB"
-    estimated_vram_gb: 12
-    estimated_disk_gb: 18
-    model_repo: "black-forest-labs/FLUX.2-klein-4B"
-    license_name: "Apache-2.0"
-    params_b: 3.9
-    default_quant: "bf16"
-    release_label: "2026 轻量"
-    source_url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "black-forest-labs/FLUX.2-klein-4B"
-      port: 8188
-      health_path: "/health"
-      resolution: "1024x1024"
-      steps: 4
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["flux-2-klein-4b.safetensors"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/FLUX.2-klein-4B"}
-      - {key: "steps", label: "推理步数", type: "number", default: 4}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-z-image-turbo"
-    name: "Z-Image-Turbo（亚秒级高写实文生图）"
-    category: "image"
-    description: "通义 MAI 实验室高星标极速蒸馏文生图模型（6.2B，实测权重 30.6 GB，Apache-2.0），9 步（8 次前向）极速出图兼具逼真光影质感与双语文字能力，自动配置 CFG=0 与标准生图网关。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 17
-    estimated_disk_gb: 34
-    model_repo: "Tongyi-MAI/Z-Image-Turbo"
-    license_name: "Apache-2.0"
-    params_b: 6.2
-    default_quant: "bf16"
-    release_label: "2026 爆款"
-    source_url: "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "Tongyi-MAI/Z-Image-Turbo"
-      port: 8188
-      health_path: "/health"
-      resolution: "1024x1024"
-      steps: 9
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Tongyi-MAI/Z-Image-Turbo"}
-      - {key: "steps", label: "采样步数", type: "number", default: 9}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-z-image-base"
-    name: "Z-Image 原版（高精写实非蒸馏文生图）"
-    category: "image"
-    description: "通义 MAI 实验室非蒸馏原版写实文生图模型（6.2B，实测仅 19.14 GB，Apache-2.0），50 步精细采样与自动 CFG=4.0 呈现细腻写实光影质感，单张 L4 24GB 流畅出图。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 17.5
-    estimated_disk_gb: 23
-    model_repo: "Tongyi-MAI/Z-Image"
-    license_name: "Apache-2.0"
-    params_b: 6.2
-    default_quant: "bf16"
-    release_label: "2026 高精原版"
-    source_url: "https://huggingface.co/Tongyi-MAI/Z-Image"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "Tongyi-MAI/Z-Image"
-      port: 8188
-      health_path: "/health"
-      resolution: "1024x1024"
-      steps: 50
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Tongyi-MAI/Z-Image"}
-      - {key: "steps", label: "采样步数", type: "number", default: 50}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-glm-image"
-    name: "GLM-Image（智谱中文长指令海报旗舰）"
-    category: "image"
-    description: "智谱 MIT 开源自回归+扩散混合生图模型（6.9B，实测 33.33 GB），擅长超长中文提示词理解、信息图与中文海报精细排版，自动对齐 32 倍数分辨率，A100 40GB 推荐。"
-    default_gpu: "A100-40GB"
-    estimated_vram_gb: 25
-    estimated_disk_gb: 38
-    model_repo: "zai-org/GLM-Image"
-    license_name: "MIT"
-    params_b: 6.9
-    default_quant: "bf16"
-    release_label: "2026 中文海报"
-    source_url: "https://huggingface.co/zai-org/GLM-Image"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "zai-org/GLM-Image"
-      port: 8188
-      health_path: "/health"
-      resolution: "1024x1024"
-      steps: 50
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "zai-org/GLM-Image"}
-      - {key: "steps", label: "采样步数", type: "number", default: 50}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-longcat-image"
-    name: "LongCat-Image（美团中文摄影写实标杆）"
-    category: "image"
-    description: "美团 Apache-2.0 开源 6.0B 摄影写实与中文海报标杆模型（实测 27.30 GB），自动启用显存卸载与 CFG 重归一，单卡 L4 24GB 即可输出东方人像与自然光影大片。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 18.5
-    estimated_disk_gb: 32
-    model_repo: "meituan-longcat/LongCat-Image"
-    license_name: "Apache-2.0"
-    params_b: 6
-    default_quant: "bf16"
-    release_label: "2026 摄影写实"
-    source_url: "https://huggingface.co/meituan-longcat/LongCat-Image"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "meituan-longcat/LongCat-Image"
-      port: 8188
-      health_path: "/health"
-      resolution: "1024x1024"
-      steps: 50
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "meituan-longcat/LongCat-Image"}
-      - {key: "steps", label: "采样步数", type: "number", default: 50}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-chroma1-hd"
-    name: "Chroma1-HD（8.9B 开放高美学写实艺术）"
-    category: "image"
-    description: "社区 11.5 万下载 Apache-2.0 高美学写实与创意艺术生图模型（8.9B），已跳过 16.6 GB 冗余单文件仅拉取 25.61 GB，单卡 L4 24GB 即可免门控高质出图。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 20
-    estimated_disk_gb: 30
-    model_repo: "lodestones/Chroma1-HD"
-    license_name: "Apache-2.0"
-    params_b: 8.9
-    default_quant: "bf16"
-    release_label: "2026 艺术美学"
-    source_url: "https://huggingface.co/lodestones/Chroma1-HD"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "lodestones/Chroma1-HD"
-      port: 8188
-      health_path: "/health"
-      resolution: "1024x1024"
-      steps: 40
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["Chroma1-HD.safetensors"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "lodestones/Chroma1-HD"}
-      - {key: "steps", label: "采样步数", type: "number", default: 40}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
-      - {key: "port", label: "服务端口", type: "number", default: 8188}
-  - id: "model-sdxl-turbo"
-    name: "SDXL-Turbo（T4 文生图）"
-    category: "image"
-    description: "蒸馏文生图模型，默认使用 4 步生成 512×512 图像。下载时优先保留 FP16 组件权重，跳过同名全精度副本、根目录整模型文件及 ONNX 文件。"
-    default_gpu: "T4-16GB"
-    estimated_vram_gb: 9.5
-    estimated_disk_gb: 9.5
-    model_repo: "stabilityai/sdxl-turbo"
-    license_name: "Stability-Non-Commercial"
-    params_b: 2.6
-    default_quant: "fp16"
-    release_label: "蒸馏文生图"
-    source_url: "https://huggingface.co/stabilityai/sdxl-turbo"
-    supports_tuning: true
-    workflow:
-      engine: "diffusers-image"
-      model_id: "stabilityai/sdxl-turbo"
-      port: 8188
-      health_path: "/health"
-      resolution: "512x512"
-      steps: 4
-      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      ignore_patterns: ["sd_xl_turbo_1.0.safetensors", "sd_xl_turbo_1.0_fp16.safetensors", "*.onnx", "*.onnx_data", "vae_decoder/*", "vae_encoder/*"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "stabilityai/sdxl-turbo"}
-      - {key: "steps", label: "采样步数", type: "number", default: 4}
-      - {key: "resolution", label: "默认分辨率", type: "string", default: "512x512"}
       - {key: "port", label: "服务端口", type: "number", default: 8188}

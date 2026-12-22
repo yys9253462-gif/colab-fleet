@@ -32,6 +32,7 @@ func TestAudioOperationRouting(t *testing.T) {
 			t.Fatalf("resolve %s for %s: got %+v, want node %s", model, operation, targets, wantNode)
 		}
 	}
+	seenByRepo := map[string]map[string]bool{}
 	for _, recipe := range cat.ByCategory("audio") {
 		if recipe.Workflow.Engine != string(catalog.EngineTTSServer) {
 			continue
@@ -40,7 +41,30 @@ func TestAudioOperationRouting(t *testing.T) {
 		if _, err := h.store.SQL.ExecContext(ctx, "UPDATE recipe_deployments SET recipe_id=? WHERE node_id=?", recipe.ID, recipe.ID); err != nil {
 			t.Fatal(err)
 		}
-		check(recipe.ModelRepo, "audio-speech", recipe.ID, nil)
+		if seenByRepo[recipe.ModelRepo] == nil {
+			seenByRepo[recipe.ModelRepo] = map[string]bool{}
+		}
+		seenByRepo[recipe.ModelRepo][recipe.ID] = true
+		wantNodes := seenByRepo[recipe.ModelRepo]
+		targets, _, err := h.gwSvc.ResolveModelTargets(ctx, recipe.ModelRepo, "audio-speech")
+		if err != nil {
+			t.Fatalf("resolve %s for audio-speech: got %v, want nil", recipe.ModelRepo, err)
+		}
+		if len(targets) != len(wantNodes) {
+			t.Fatalf("resolve %s for audio-speech: got %d targets (%+v), want %d (%v)", recipe.ModelRepo, len(targets), targets, len(wantNodes), wantNodes)
+		}
+		foundCurrent := false
+		for _, target := range targets {
+			if !wantNodes[target.NodeID] {
+				t.Fatalf("resolve %s for audio-speech: unexpected node %s", recipe.ModelRepo, target.NodeID)
+			}
+			if target.NodeID == recipe.ID {
+				foundCurrent = true
+			}
+		}
+		if !foundCurrent {
+			t.Fatalf("resolve %s for audio-speech: missing node %s in %+v", recipe.ModelRepo, recipe.ID, targets)
+		}
 		check(recipe.ModelRepo, "audio-transcriptions", "", gateway.ErrModelModalityMismatch)
 	}
 	h.seedDeployment(t, "asr", "test", "http://127.0.0.1:1", "local/Kokoro-82M", "audio-transcriptions", "live", "{}", 1, 1)

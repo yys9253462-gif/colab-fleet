@@ -1,0 +1,97 @@
+# 辅助权重选择器（MTP 草稿头、视觉投影 mmproj、白名单无审查 LoRA）— 供 gguf_resolver.py 拼装调用
+import contextlib as _ext_cl, glob as _ext_glob, os as _ext_os, re as _ext_re
+from pathlib import Path as _ExtPath
+
+MTP_TOKEN_RE = _ext_re.compile(r"(?:^|[/_.-])mtp(?:$|[/_.-])", _ext_re.IGNORECASE)
+MMPROJ_TOKEN_RE = _ext_re.compile(r"(?:^|[/_.-])mmproj(?:$|[/_.-])", _ext_re.IGNORECASE)
+MTP_PREF_ORDER = ("Q4_0", "Q4_K_M", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "F16", "BF16")
+MMPROJ_PREF_ORDER = ("INT4", "4X", "Q8_0", "Q4_K_M", "Q4_K", "BF16", "F16", "F32")
+ALLOWED_UNCENSORED_LORA = {
+    ("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf"),
+}
+
+def _ext_clean_candidates(repo_files, file_sizes):
+    out = []
+    for raw in repo_files or ():
+        n = str(raw or "").strip().replace("\\", "/")
+        if not n or n.startswith("/") or ".." in n.split("/") or not n.lower().endswith(".gguf") or n.lower().endswith(".key.gguf"):
+            continue
+        out.append((n, int((file_sizes or {}).get(n, 0) or 0)))
+    return out
+
+def _ext_match_tag(text, tag):
+    ct = (tag or "").strip().lower()
+    return bool(ct) and bool(_ext_re.search(r"(?:^|[^a-z0-9])" + _ext_re.escape(ct) + r"(?:$|[^a-z0-9])", (text or "").lower()))
+
+def select_mtp_draft_file(repo_files, preferred_quant="", file_sizes=None):
+    """匹配同仓库非分片、非 mmproj/lora 的 MTP 投机加速草稿权重，默认紧凑 4-bit 优先。"""
+    cands = [(n, sz) for n, sz in _ext_clean_candidates(repo_files, file_sizes)
+             if not any(t in n.lower() for t in ("mmproj", "imatrix", "projector", "-lora", "dflash"))
+             and not _ext_re.search(r"-\d{5}-of-\d{5}\.gguf$", n, _ext_re.IGNORECASE)
+             and MTP_TOKEN_RE.search(n.lower())]
+    if not cands:
+        return ""
+    pref = (preferred_quant or "").strip().upper()
+    order = (("Q8_0",) + MTP_PREF_ORDER) if pref in ("Q8_0", "BF16", "F16") else MTP_PREF_ORDER
+    cands.sort(key=lambda it: (it[1] if it[1] > 0 else (1 << 60), len(it[0]), it[0].lower()))
+    return next((p for tag in order for p, _ in cands if _ext_match_tag(p[:-5], tag)), cands[0][0])
+
+def select_mmproj_file(repo_files, preferred_quant="", file_sizes=None):
+    """匹配同仓库视觉多模态投影权重（mmproj），优先紧凑 INT4/4x/Q8_0/Q4_K_M，兜底 BF16/F16。"""
+    cands = [(n, sz) for n, sz in _ext_clean_candidates(repo_files, file_sizes)
+             if not any(t in n.lower() for t in ("imatrix", "-lora", "dflash", "mtp"))
+             and not _ext_re.search(r"-\d{5}-of-\d{5}\.gguf$", n, _ext_re.IGNORECASE)
+             and MMPROJ_TOKEN_RE.search(n.lower())]
+    if not cands:
+        return ""
+    pref = (preferred_quant or "").strip().upper()
+    order = (("BF16", "F16") + MMPROJ_PREF_ORDER) if pref in ("BF16", "F16") else MMPROJ_PREF_ORDER
+    cands.sort(key=lambda it: (it[1] if it[1] > 0 else (1 << 60), len(it[0]), it[0].lower()))
+    return next((p for tag in order for p, _ in cands if _ext_match_tag(p[:-5], tag)), cands[0][0])
+
+def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selector):
+    """根据环境变量场景开关统一决定配套草稿权重（dflash/mtp）与视觉投影权重（mmproj）。"""
+    spec_mode = (env.get("NEXUS_LLAMA_SPEC_MODE") or "").strip().lower()
+    if not spec_mode:
+        legacy = (env.get("NEXUS_LLAMA_SPEC_DFLASH") or "auto").strip().lower()
+        spec_mode = "off" if legacy in ("off", "0", "false", "none") else ("dflash" if legacy in ("on", "1", "true") else "auto")
+    draft_file, draft_kind = "", ""
+    if (env.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip() and spec_mode not in ("off", "0", "false", "none"):
+        if spec_mode in ("dflash", "auto"):
+            if (df := dflash_selector(repo_files, preferred_quant, file_sizes=size_map or None)):
+                draft_file, draft_kind = df, "dflash"
+        if not draft_file and spec_mode == "mtp":
+            if (mf := select_mtp_draft_file(repo_files, preferred_quant, file_sizes=size_map or None)):
+                draft_file, draft_kind = mf, "mtp"
+    mmproj_req = (env.get("NEXUS_LLAMA_MMPROJ") or "off").strip().lower()
+    mmproj_file = ""
+    if (env.get("NEXUS_GGUF_MMPROJ_PATH_FILE") or "").strip() and mmproj_req in ("on", "1", "true", "auto"):
+        mmproj_file = select_mmproj_file(repo_files, preferred_quant, file_sizes=size_map or None)
+    return draft_file, draft_kind, mmproj_file
+
+def download_safe_lora(dl_fn, cache_root_path, lora_repo, lora_file, my_uid=None):
+    """按严格白名单拉取可选无审查 LoRA 适配器并校验无符号链接与路径越界。"""
+    repo, fname = (lora_repo or "").strip(), (lora_file or "").strip()
+    if not repo or not fname:
+        return ""
+    if (repo, fname) not in ALLOWED_UNCENSORED_LORA:
+        raise ValueError(f"未在安全白名单内的 LoRA 适配器被拦截: {repo}/{fname}")
+    if fname.startswith("/") or ".." in fname.split("/") or "\\" in fname:
+        raise ValueError("LoRA 文件路径非法")
+    slug = _ext_re.sub(r"[^A-Za-z0-9._-]+", "_", repo).strip("_")[:100] + "__lora"
+    lora_dir = _ExtPath(cache_root_path) / slug
+    root_res = _ExtPath(cache_root_path).resolve()
+    lora_dir.mkdir(mode=0o700, exist_ok=True)
+    if _ext_os.name == "posix":
+        _ext_os.chmod(lora_dir, 0o700)
+    if lora_dir.is_symlink() or lora_dir.resolve().parent != root_res:
+        raise ValueError("LoRA 缓存目录安全校验失败")
+    if my_uid is not None and lora_dir.lstat().st_uid != my_uid:
+        raise ValueError("LoRA 缓存目录属主异常")
+    pat = _ext_glob.escape(fname) if any(c in fname for c in "*?[") else fname
+    dl_fn(repo_id=repo, allow_patterns=[pat], local_dir=str(lora_dir), max_workers=2)
+    raw_f = lora_dir / fname
+    res_f = raw_f.resolve()
+    if raw_f.is_symlink() or not res_f.is_file() or _ext_os.path.commonpath([str(lora_dir.resolve()), str(res_f)]) != str(lora_dir.resolve()):
+        raise RuntimeError(f"LoRA 权重安全落盘校验失败: {fname}")
+    return str(res_f)

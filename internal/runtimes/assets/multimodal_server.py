@@ -212,6 +212,11 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
     _validate_audio_request(kind, req, req_steps, has_ref, has_custom_voice)
     if ref_path is None and has_ref:
         ref_path = _reference_wav_path(req)
+    l4_audio_fn = globals().get("_run_l4_audio_flagship_inner")
+    if callable(l4_audio_fn):
+        l4_out = l4_audio_fn(pipe, kind, req, req_steps, ref_path, ref_text)
+        if l4_out is not None:
+            return l4_out
     flagship_fn = globals().get("_run_audio_flagship_inner")
     if callable(flagship_fn):
         flagship_out = flagship_fn(pipe, kind, req, req_steps, ref_path, ref_text)

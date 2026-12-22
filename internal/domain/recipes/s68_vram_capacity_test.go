@@ -450,8 +450,16 @@ func TestS68MultimodalDualModeSmallWeightsTuningGuardAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vL4, vA100 := EstimateDynamicVRAMGBForTarget(flux3, nil, 22.49), EstimateDynamicVRAMGBForTarget(flux3, nil, 39.59); vA100 < 23.0 || vA100 <= vL4 {
-		t.Errorf("model-flux3-image-klein 在 >=34G 卡应计入 9B 扩写（>=23 GiB），实际 L4=%.2f A100=%.2f", vL4, vA100)
+	// 默认 FLUX3 Klein 已切换为官方 int8-convrot 三件套 + 必填 W4A8 9B 扩写：L4 分时卸载 ~15 GiB，>=34G 卡常驻 ~19.5 GiB
+	if vL4, vA100 := EstimateDynamicVRAMGBForTarget(flux3, nil, 22.49), EstimateDynamicVRAMGBForTarget(flux3, nil, 39.59); vA100 < 19.0 || vA100 <= vL4 {
+		t.Errorf("model-flux3-image-klein（int8-convrot+W4A8）在 >=34G 卡应体现常驻阶跃（>=19 GiB），实际 L4=%.2f A100=%.2f", vL4, vA100)
+	}
+	flux3BF16, err := svc.GetRecipe(ctx, "model-flux3-image-klein-bf16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vL4, vA100 := EstimateDynamicVRAMGBForTarget(flux3BF16, nil, 22.49), EstimateDynamicVRAMGBForTarget(flux3BF16, nil, 39.59); vA100 < 23.0 || vA100 <= vL4 {
+		t.Errorf("model-flux3-image-klein-bf16 在 >=34G 卡应计入 BF16 9B 扩写（>=23 GiB），实际 L4=%.2f A100=%.2f", vL4, vA100)
 	}
 	// 非文本换仓不再谎报 generic
 	matChangedMM, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{

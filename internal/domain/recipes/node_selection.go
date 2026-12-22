@@ -31,6 +31,8 @@ type candidateNode struct {
 	ReplaceOccupiedVRAMGB float64
 	KnownActiveVRAMGB     float64
 	HasUnknownActiveDep   bool
+	HasActiveASR          bool
+	HasActiveTTS          bool
 }
 
 type nodeSelectionPlan struct {

@@ -93,6 +93,7 @@ func TestS62AudioControlsInstructionsAndYAMLFixes(t *testing.T) {
 		mkFS := func(llm string) fstest.MapFS {
 			return fstest.MapFS{
 				"models/llm.yaml":        {Data: []byte(llm)},
+				"models/llm_l4.yaml":     {Data: []byte("models:\n")},
 				"models/uncensored.yaml": {Data: []byte("models:\n")},
 				"models/image.yaml":      {Data: []byte("models:\n")},
 				"models/video.yaml":      {Data: []byte("models:\n")},
@@ -173,11 +174,11 @@ func TestS62AudioControlsInstructionsAndYAMLFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("全部18款内置音频配方均在AudioControls或ASR协议全集覆盖", func(t *testing.T) {
+	t.Run("全部27款内置音频配方均在AudioControls或ASR协议全集覆盖", func(t *testing.T) {
 		cat := MustLoad()
 		audioSpecs := cat.ByCategory("audio")
-		if len(audioSpecs) != 18 {
-			t.Fatalf("音频分类应有 18 款模型，实际 %d", len(audioSpecs))
+		if len(audioSpecs) != 27 {
+			t.Fatalf("音频分类应有 27 款模型，实际 %d", len(audioSpecs))
 		}
 		for _, spec := range audioSpecs {
 			if spec.Protocol() == ProtocolAudioTranscriptions {

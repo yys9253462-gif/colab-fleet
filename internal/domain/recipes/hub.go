@@ -554,6 +554,9 @@ func isQwen3ASRRepo(repoID string) bool {
 func managedASRSpecForRepo(repoID string) (pipeKind, engine, deps string, pkgs []string) {
 	low := strings.ToLower(strings.TrimSpace(repoID))
 	switch {
+	case strings.Contains(low, "faster-whisper") || strings.Contains(low, "faster_whisper") || strings.Contains(low, "-ct2"):
+		return "faster_whisper_asr", "faster_whisper", "faster-whisper ctranslate2 huggingface_hub",
+			[]string{"huggingface_hub", "faster-whisper", "ctranslate2", "soundfile", "fastapi", "uvicorn", "python-multipart"}
 	case isQwen3ASRRepo(low):
 		return "qwen3_asr", "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate",
 			[]string{"huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}

@@ -100,6 +100,8 @@ def _build_image_call_kwargs(
         if neg and not is_fast:
             kw["negative_prompt"] = neg
 
+    if callable(globals().get("_apply_l4_image_call_kwargs")):
+        _apply_l4_image_call_kwargs(kw, MODEL_ID, pipe_kind)
     gen = _build_torch_generator(req_seed)
     if gen is not None:
         kw["generator"] = gen

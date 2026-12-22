@@ -1,9 +1,9 @@
-# 星穹算力台二代内置模型清单：语音克隆、方言配音、长篇韵律、全曲音乐与语音转写模型（18 款）
+# 星穹算力台二代内置模型清单：语音克隆、配音、音乐与转写主清单（14 款，与 audio_l4.yaml 合计 27 款）
 models:
   - id: "model-voxcpm2"
-    name: "VoxCPM2（2026-11 零样本克隆 + 少量语音训练）"
+    name: "VoxCPM2（T4 单路档 · 零样本克隆 + LoRA 训练）"
     category: "audio"
-    description: "面壁智能 Apache-2.0 开源 2B 端到端语音合成模型（可商用，支持中文与 9 种方言）。可在「我的音色」上传 10～30 秒录音直接克隆声音，官方支持用 5～10 分钟录音做 LoRA 训练专属音色，T4 16GB 即可拉起标准 `/v1/audio/speech` 服务。"
+    description: "面壁智能 Apache-2.0 开源 2B 端到端语音合成模型（可商用，中文与 9 种方言）。保留 T4 16GB 单路低成本兼容档；L4 高并发流式场景请选用 VoxCPM2 L4 并发档。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 7.5
     estimated_disk_gb: 8
@@ -11,7 +11,7 @@ models:
     license_name: "Apache-2.0"
     params_b: 2.3
     default_quant: "bf16"
-    release_label: "2026-11 最新"
+    release_label: "2026-11 T4单路"
     source_url: "https://huggingface.co/openbmb/VoxCPM2"
     supports_tuning: true
     workflow:
@@ -19,15 +19,19 @@ models:
       model_id: "openbmb/VoxCPM2"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "T4 估算：RTF ~0.45~0.7、单路；L4 单路估算 RTF ~0.22（高并发请选 L4 并发档）"
+      vram_ledger: "权重 4.6 GiB + 声码器与运行缓冲 2.9 GiB → 约 7.5 GiB（L4 可与 ASR 同卡常驻）"
       packages: ["huggingface_hub", "voxcpm", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/VoxCPM2"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-qwen3-tts-customvoice"
-    name: "Qwen3-TTS 1.7B CustomVoice（多语种情感配音）"
+    name: "Qwen3-TTS 1.7B CustomVoice（T4 单路档 · 多语种情感配音）"
     category: "audio"
-    description: "通义千问 Apache-2.0 开源 12Hz 低延迟高自然度语音合成与自定义音色情感配音模型（实测仅 4.21 GB），低显存 T4 16GB 轻松承载标准 `/v1/audio/speech` 批量配音服务。"
+    description: "通义千问 Apache-2.0 开源 12Hz 低延迟情感配音模型（4.21 GB）。保留 T4 16GB 单路档；L4 高并发流式场景请选用 Qwen3-TTS L4 并发档。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 6.5
     estimated_disk_gb: 6.5
@@ -35,7 +39,7 @@ models:
     license_name: "Apache-2.0"
     params_b: 1.9
     default_quant: "bf16"
-    release_label: "2026 精选"
+    release_label: "2026 T4单路"
     source_url: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
     supports_tuning: true
     workflow:
@@ -43,15 +47,19 @@ models:
       model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "T4 估算：RTF ~0.4~0.6、单路；L4 可与 ASR 同卡常驻（并发均为估算）"
+      vram_ledger: "权重 4.21 GiB + Tokenizer/缓冲 2.3 GiB → 约 6.5 GiB"
       packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-omnivoice"
-    name: "OmniVoice（2026-11 423万下多语种指令语音爆款）"
+    name: "OmniVoice（423万下多语种指令语音 · 权重非商用）"
     category: "audio"
-    description: "k2-fsa 开源 0.6B 多语种语音合成与零样本克隆模型（423 万下载，覆盖 600+ 语种）。代码为 Apache-2.0，但模型权重为 CC-BY-NC（不可商用）。支持语速与音色指令控制，可在「我的音色」上传 3～10 秒录音直接克隆，T4 16GB 秒级合成。"
+    description: "k2-fsa 开源 0.6B 多语种语音合成与零样本克隆模型（覆盖 600+ 语种），代码 Apache-2.0 但权重为 CC-BY-NC-4.0（不可商用），T4/L4 均可低显存运行并适合 ASR+TTS 共卡。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 4.5
     estimated_disk_gb: 5
@@ -67,6 +75,11 @@ models:
       model_id: "k2-fsa/OmniVoice"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      license_warning: "非商用权重（CC-BY-NC-4.0）"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.15~0.25、估算并发 4~6 路；T4 估算 RTF ~0.35"
+      vram_ledger: "权重 1.4 GiB + 声码器/缓冲 3.1 GiB → 约 4.5 GiB（适合 L4 共卡常驻）"
       packages: ["huggingface_hub", "omnivoice", "peft", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
@@ -75,7 +88,7 @@ models:
   - id: "model-qwen3-tts-voicedesign"
     name: "Qwen3-TTS 1.7B VoiceDesign（一句话声音设计捏音色）"
     category: "audio"
-    description: "通义千问 78.3 万下载 Apache-2.0 声音设计专用模型（1.9B，实测仅 4.21 GB），用自然语言描述即可凭空捏出指定年龄、情绪与风格的拟真情感配音，复用隔离环境零冲突。"
+    description: "通义千问 Apache-2.0 声音设计专用模型（1.9B，4.21 GB），用自然语言描述即可捏出指定年龄、情绪与风格配音，L4 上可与 ASR 同卡常驻。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 6.5
     estimated_disk_gb: 6.5
@@ -91,15 +104,19 @@ models:
       model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.22~0.35、估算并发 3~4 路；T4 估算单路 RTF ~0.5"
+      vram_ledger: "权重 4.21 GiB + 运行缓冲 2.3 GiB → 约 6.5 GiB"
       packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-chatterbox-mtl"
-    name: "Chatterbox Multilingual v3（363万下 23 语种高表现力语音）"
+    name: "Chatterbox Multilingual v3（23 语种高表现力语音）"
     category: "audio"
-    description: "ResembleAI MIT 开源 23 语种高表现力语音合成（0.5B，自动按中英文切换语种），可在「我的音色」上传约 10 秒录音直接克隆。注意：官方已于 2026-08 停止维护，新部署建议优先选 VoxCPM2。已跳过约 8.0 GB 英文版与冗余副本仅拉取约 5.0 GB 完整多语言权重（含 ve.pt / s3gen.pt / t3_mtl23ls_v2 / v3），运行期默认全精度 FP32 加载，T4 16GB 稳跑。"
+    description: "ResembleAI MIT 开源 23 语种语音合成（0.5B，FP32 约 6.5 GiB）。注：官方已停止维护，新部署建议优先选 VoxCPM2 / ZONOS3-Mini。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 6.5
     estimated_disk_gb: 7
@@ -115,6 +132,10 @@ models:
       model_id: "ResembleAI/chatterbox"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.3~0.5、估算并发 2~3 路；T4 估算单路 RTF ~0.7"
+      vram_ledger: "FP32 权重 4.8 GiB + 运行缓冲 1.7 GiB → 约 6.5 GiB"
       packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
       ignore_patterns: ["s3gen.safetensors", "s3gen_v3.pt", "s3gen_v3.safetensors", "t3_cfg.pt", "t3_cfg.safetensors", "ve.safetensors", "t3_23lang.safetensors"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
@@ -122,9 +143,9 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ResembleAI/chatterbox"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-minimax-music3"
-    name: "MiniMax-Music3（2026-10 开源完整带唱腔 AI 歌曲旗舰）"
+    name: "MiniMax-Music3（A100 全精度带唱腔 AI 歌曲旗舰）"
     category: "audio"
-    description: "MiniMax 2026-10 开源完整带唱腔 AI 歌曲与音乐生成旗舰（2.43B，原生 MiniMaxMusic3ModularPipeline 复用 Diffusers 隔离环境），已精准跳过 26.8 GB 冗余仅拉取 26.56 GB，A100 40GB 一键作词作曲出歌。"
+    description: "MiniMax 开源带唱腔 AI 歌曲旗舰（2.43B，已跳过 26.8 GB 冗余仅拉取 26.56 GB）。全精度显存需求 ≥24GB（推荐 A100 40GB 直驻，L4 请选用 MiniMax-Music3 L4 降档版）。商用须显著展示 MiniMax 名称且受年营收 2000 万美元商业许可门槛约束。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 28
     estimated_disk_gb: 31
@@ -132,7 +153,7 @@ models:
     license_name: "MiniMax-Music3-Community"
     params_b: 2.43
     default_quant: "bf16"
-    release_label: "2026-10 AI 歌曲"
+    release_label: "2026-10 A100全精度"
     source_url: "https://huggingface.co/MiniMaxAI/MiniMax-Music3"
     supports_tuning: true
     workflow:
@@ -141,6 +162,12 @@ models:
       port: 8090
       health_path: "/health"
       pipeline_kind: "modular_minimax_music3"
+      co_resident_group: "music"
+      l4_tier_status: "large_gpu_only"
+      license_warning: "商用须展示名称且年营收<2000万美元"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-40G 估算：30s 歌曲约 20~35s（估算单路；全精度 ≥24GB，L4 请选 L4 降档版）"
+      vram_ledger: "LM 15.99 GiB + DiT 9.06 GiB + RVQ/Vocoder 1.49 GiB + 缓冲 → 全精度约 28 GiB（A100 40GB）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "einops", "sentencepiece", "protobuf", "soundfile", "fastapi", "uvicorn"]
       ignore_patterns: ["qwen_7B/*", "flowmatching_vae.pth", "dav.pth", "assets/*", "figures/*", "scripts/*"]
       start_command: "echo '由平台级多模态音频引擎统一拉起 127.0.0.1:{port}'"
@@ -148,9 +175,9 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "MiniMaxAI/MiniMax-Music3"}
       - {key: "port", label: "音频服务端口", type: "number", default: 8090}
   - id: "model-kokoro-82m"
-    name: "Kokoro-82M（1369万下 0.34GB 极速轻量配音）"
+    name: "Kokoro-82M（0.34GB 极速轻量配音 · 共卡神器）"
     category: "audio"
-    description: "全网 1369 万下载 Apache-2.0 极速轻量中英文语音合成神器（82M 参数，全仓仅 0.34 GB），平台自动分配兼容 Python 3.12 独立隔离环境，免费 T4 16GB 毫秒级实时出声。"
+    description: "全网 1369 万下载 Apache-2.0 极速轻量中英文语音合成（82M，仅 0.34 GB），T4 毫秒级出声；在 L4 上极适合高并发配音及与 faster-whisper / Qwen3-ASR 常驻共卡。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 2.5
     estimated_disk_gb: 2
@@ -158,7 +185,7 @@ models:
     license_name: "Apache-2.0"
     params_b: 0.08
     default_quant: "fp32"
-    release_label: "2026 极速轻量"
+    release_label: "2026 极速共卡"
     source_url: "https://huggingface.co/hexgrad/Kokoro-82M"
     supports_tuning: true
     workflow:
@@ -166,15 +193,19 @@ models:
       model_id: "hexgrad/Kokoro-82M"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.03~0.06、首包 ~60~120ms、估算并发 12~16 路（适合 ASR+TTS 共卡）"
+      vram_ledger: "权重 0.34 GiB + CUDA/Python 运行开销 2.1 GiB → 约 2.5 GiB"
       packages: ["huggingface_hub", "kokoro", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "hexgrad/Kokoro-82M"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-whisper-large-v3-turbo"
-    name: "Whisper Large V3 Turbo（OpenAI 极速 99 语种语音转写）"
+    name: "Whisper Large V3 Turbo（Transformers 原生 99 语种转写）"
     category: "audio"
-    description: "OpenAI MIT 开源 809M 极速多语种自动语音识别（ASR）与字幕转写标杆（中英日韩等 99 语种高精度识别），免费 T4 16GB 秒级拉起标准 OpenAI `/v1/audio/transcriptions` 接口，支持 JSON、纯文本与 SRT/VTT 字幕导出。"
+    description: "OpenAI MIT 开源 809M 语音识别标杆（HF Transformers 原生加载），支持 99 语种与 SRT/VTT 字幕。追求 L4 极致速度与高并发推荐选用 faster-whisper large-v3-turbo。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 4
     estimated_disk_gb: 3
@@ -182,7 +213,7 @@ models:
     license_name: "MIT"
     params_b: 0.81
     default_quant: "fp16"
-    release_label: "2026 语音转写标杆"
+    release_label: "2026 原生转写"
     source_url: "https://huggingface.co/openai/whisper-large-v3-turbo"
     supports_tuning: true
     workflow:
@@ -192,15 +223,19 @@ models:
       model_id: "openai/whisper-large-v3-turbo"
       port: 8090
       health_path: "/health"
+      co_resident_group: "asr"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.06~0.10、估算并发 3~4 路（更快请用 faster-whisper CT2 档）"
+      vram_ledger: "FP16 权重 1.6 GiB + 解码缓存与缓冲 2.4 GiB → 约 4.0 GiB"
       packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，32 MiB 限流与并发闸门）统一拉起'"
+      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "openai/whisper-large-v3-turbo"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
   - id: "model-qwen3-tts-base"
-    name: "Qwen3-TTS 1.7B Base（3秒零样本极速语音克隆旗舰）"
+    name: "Qwen3-TTS 1.7B Base（T4 单路档 · 3秒零样本语音克隆）"
     category: "audio"
-    description: "通义千问 Apache-2.0 开源 12Hz 零样本声音克隆旗舰（436 万下载，仅 4.23 GB）。支持在「我的音色」上传 3～15 秒参考录音并可选填对应文字做极高保真克隆（无文字自动启用声纹向量模式），T4 16GB 轻松运行。"
+    description: "通义千问 Apache-2.0 开源 12Hz 零样本声音克隆旗舰（436 万下载，4.23 GB），支持 3~15 秒参考录音克隆，保留 T4 16GB 单路兼容档。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 6.5
     estimated_disk_gb: 6.5
@@ -216,21 +251,25 @@ models:
       model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.22~0.35、估算并发 3~4 路；T4 估算单路 RTF ~0.5"
+      vram_ledger: "权重 4.23 GiB + 声纹编码器与缓冲 2.3 GiB → 约 6.5 GiB"
       packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-Base"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-qwen3-asr-1.7b"
-    name: "Qwen3-ASR 1.7B（原生多语种 30 语+22 中文方言转写旗舰）"
+    name: "Qwen3-ASR 1.7B（实际 2.35B · 30语+22中文方言转写）"
     category: "audio"
-    description: "通义千问 Apache-2.0 开源原生 Transformers 语音识别旗舰（仅 3.81 GB，无需自定义远端代码，需 transformers>=5.13）。支持 30 语种与 22 种中文方言及带伴奏歌曲识别，T4 16GB 秒级拉起 `/v1/audio/transcriptions`。"
+    description: "通义千问 Apache-2.0 原生 Transformers 语音识别旗舰（标称 1.7B 底座 + ~0.65B AuT 音频编码器 = 实际总参数约 2.35B，HF 转换版权重 3.81 GiB / 原版 4.38 GiB），支持 30 语种与 22 种中文方言；L4 上适合与 TTS 同卡常驻。"
     default_gpu: "T4-16GB"
-    estimated_vram_gb: 6
-    estimated_disk_gb: 5.5
+    estimated_vram_gb: 7.0
+    estimated_disk_gb: 6.0
     model_repo: "Qwen/Qwen3-ASR-1.7B-hf"
     license_name: "Apache-2.0"
-    params_b: 1.7
+    params_b: 2.35
     default_quant: "fp16"
     release_label: "2026 方言转写旗舰"
     source_url: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf"
@@ -242,6 +281,10 @@ models:
       model_id: "Qwen/Qwen3-ASR-1.7B-hf"
       port: 8090
       health_path: "/health"
+      co_resident_group: "asr"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.08~0.14、估算并发 3~4 路（可与 TTS 同卡常驻）；T4 估算单路"
+      vram_ledger: "实际 2.35B（含 AuT 编码器）FP16 权重 3.81~4.38 GiB + 音频帧激活/KV 缓冲 2.6 GiB → 约 7.0 GiB"
       packages: ["huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
       start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，原生 qwen3_asr 分支）统一拉起'"
     extracted_params:
@@ -250,7 +293,7 @@ models:
   - id: "model-qwen3-asr-0.6b"
     name: "Qwen3-ASR 0.6B（超轻量极速 52 语种/方言转写）"
     category: "audio"
-    description: "通义千问 Apache-2.0 超轻量语音识别模型（仅 1.47 GB，原生 Transformers，零自定义代码执行），覆盖 30 语种与 22 种中文方言，低显存免费 T4 16GB 即可高吞吐转写。"
+    description: "通义千问 Apache-2.0 超轻量语音识别（1.47 GB，原生 Transformers），覆盖 30 语种与 22 种中文方言，T4/L4 低显存极适合 ASR+TTS 共卡常驻。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 3.5
     estimated_disk_gb: 2.5
@@ -268,15 +311,19 @@ models:
       model_id: "Qwen/Qwen3-ASR-0.6B-hf"
       port: 8090
       health_path: "/health"
+      co_resident_group: "asr"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.04~0.08、估算并发 6~8 路（共卡首选）"
+      vram_ledger: "FP16 权重 1.47 GiB + 音频编码缓冲 2.0 GiB → 约 3.5 GiB"
       packages: ["huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
       start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，原生 qwen3_asr 分支）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "Qwen/Qwen3-ASR-0.6B-hf"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
   - id: "model-cosyvoice3-0.5b"
-    name: "Fun-CosyVoice3 0.5B（18+ 中文方言与跨语种声音克隆）"
+    name: "Fun-CosyVoice3 0.5B（T4 单路档 · 18+ 中文方言克隆）"
     category: "audio"
-    description: "阿里通义 Apache-2.0 开源 0.5B 多方言语音克隆模型（支持粤语/四川话等 18+ 中文方言与自然指令控制，已跳过 2.79 GB 冗余 llm.rl.pt 与批处理分词器仅拉取约 6.3 GB）。需在「我的音色」上传参考录音并在 voice 绑定克隆音色，可通过 instructions 字段传入方言或风格指令。"
+    description: "阿里通义 Apache-2.0 开源 0.5B 多方言语音克隆模型（粤语/四川话等 18+ 方言），保留 T4 16GB 单路兼容档；L4 高并发流式场景请选用 CosyVoice3 L4 并发档。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 7
     estimated_disk_gb: 8.5
@@ -284,7 +331,7 @@ models:
     license_name: "Apache-2.0"
     params_b: 0.5
     default_quant: "fp32"
-    release_label: "2026 方言克隆"
+    release_label: "2026 T4单路"
     source_url: "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
     supports_tuning: true
     workflow:
@@ -293,6 +340,10 @@ models:
       model_id: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "T4 估算：RTF ~0.4~0.65、单路；高并发流式请选 L4 并发档"
+      vram_ledger: "FP32 权重 4.6 GiB + Flow/HiFi-GAN 声码器缓冲 2.4 GiB → 约 7.0 GiB"
       packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
       ignore_patterns: ["llm.rl.pt", "speech_tokenizer_v3.batch.onnx", "asset/*"]
       start_command: "echo '由平台级多模态音频引擎（cosyvoice3 隔离环境）统一拉起 127.0.0.1:{port}'"
@@ -302,7 +353,7 @@ models:
   - id: "model-indextts-2.5"
     name: "IndexTTS-2.5（B 站情感解耦与拼音精确纠音克隆）"
     category: "audio"
-    description: "B 站开源多语种高自然度情感音色解耦克隆模型（权重仅 5.11 GB，支持拼音控制多音字纠音与 duration_factor 语速控制）。官方要求 Python 3.10/3.11 隔离环境，需在「我的音色」上传参考录音使用。"
+    description: "B 站开源情感音色解耦克隆模型（权重 5.11 GB，支持拼音纠音与语速控制），Python 3.11 隔离环境，T4/L4 均可运行。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 9.5
     estimated_disk_gb: 10
@@ -319,120 +370,24 @@ models:
       model_id: "IndexTeam/IndexTTS-2.5"
       port: 8090
       health_path: "/health"
+      co_resident_group: "tts"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.25~0.4、估算并发 2~3 路；T4 估算单路 RTF ~0.6"
+      vram_ledger: "权重 5.11 GiB + 情感编码器/声码器缓冲 4.4 GiB → 约 9.5 GiB"
       packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态音频引擎（indextts25 Python 3.11 隔离环境）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "IndexTeam/IndexTTS-2.5"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
-  - id: "model-moss-tts-v1.5"
-    name: "MOSS-TTS v1.5（31 语种长篇有声书韵律与精准停顿）"
-    category: "audio"
-    description: "OpenMOSS Apache-2.0 开源长篇朗读旗舰（15.83 GB，支持 31 语种、拼音/音标及 `[pause 3.2s]` 显式停顿控制，支持通过 instructions 字段传入音色/韵律描述，也支持参考录音克隆），适合播客与有声书配音。"
-    default_gpu: "A100-40GB"
-    estimated_vram_gb: 25
-    estimated_disk_gb: 22
-    model_repo: "OpenMOSS-Team/MOSS-TTS-v1.5"
-    license_name: "Apache-2.0"
-    params_b: 8
-    default_quant: "bf16"
-    release_label: "2026-11 长篇旗舰"
-    source_url: "https://huggingface.co/OpenMOSS-Team/MOSS-TTS-v1.5"
-    supports_tuning: true
-    workflow:
-      engine: "tts-server"
-      pipeline_kind: "moss_tts"
-      model_id: "OpenMOSS-Team/MOSS-TTS-v1.5"
-      port: 8090
-      health_path: "/health"
-      packages: ["huggingface_hub", "accelerate", "safetensors", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态音频引擎（moss-tts 隔离环境，transformers>=5.0）统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "OpenMOSS-Team/MOSS-TTS-v1.5"}
-      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
-  - id: "model-acestep-1.5"
-    name: "ACE-Step 1.5（MIT 可商用极速多风格 AI 作曲编曲）"
-    category: "audio"
-    description: "ACE-Step MIT 开源商用友好音乐生成旗舰（全仓 9.40 GB，Turbo DiT + 5Hz 规划 LM 双引擎协同），支持歌词结构标签、曲风描述、推理步数与随机种子精确控制，L4 24GB 即可极速出曲。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 15.5
-    estimated_disk_gb: 13
-    model_repo: "ACE-Music/Ace-Step1.5"
-    license_name: "MIT"
-    params_b: 3.5
-    default_quant: "bf16"
-    release_label: "2026 商用作曲旗舰"
-    source_url: "https://huggingface.co/ACE-Music/Ace-Step1.5"
-    supports_tuning: true
-    workflow:
-      engine: "tts-server"
-      pipeline_kind: "acestep15"
-      model_id: "ACE-Music/Ace-Step1.5"
-      port: 8090
-      health_path: "/health"
-      packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态音频引擎（acestep15 隔离环境）统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ACE-Music/Ace-Step1.5"}
-      - {key: "port", label: "音乐服务端口", type: "number", default: 8090}
-  - id: "model-yue2-3b"
-    name: "YuE2-3B（可编辑乐谱规划 + 48kHz 立体声完整歌曲）"
-    category: "audio"
-    description: "multimodal-art-projection 开源新一代 48kHz 立体声歌曲创作模型（AR-NAR 混合架构，先规划可编辑旋律与和弦再生成人声伴奏）。注意权重协议为 CC-BY-NC-4.0（仅限非商用），需 BF16 24GB 显卡。"
-    default_gpu: "L4-24GB"
-    estimated_vram_gb: 18
-    estimated_disk_gb: 11
-    model_repo: "m-a-p/YuE2-3B"
-    license_name: "CC-BY-NC-4.0（权重）"
-    params_b: 3
-    default_quant: "bf16"
-    release_label: "2026-09 立体声作曲"
-    source_url: "https://huggingface.co/m-a-p/YuE2-3B"
-    supports_tuning: true
-    workflow:
-      engine: "tts-server"
-      pipeline_kind: "yue2"
-      model_id: "m-a-p/YuE2-3B"
-      port: 8090
-      health_path: "/health"
-      packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态音频引擎（yue2 隔离环境）统一拉起 127.0.0.1:{port}'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "m-a-p/YuE2-3B"}
-      - {key: "port", label: "音乐服务端口", type: "number", default: 8090}
-  - id: "model-drama-3-int4"
-    name: "Fish Audio Drama 3 INT4（83 语种多角色广播剧配音）"
-    category: "audio"
-    description: "Fish Audio 35B MoE（3B 激活）多角色戏剧与长篇脚本配音旗舰 INT4 量化版（约 22.4 GB 权重，支持 `<|speaker:0|>` 多角色标签与参考音频克隆）。硬约束：GPTQ-Marlin 需算力 >= 8.0，SGLang Omni 按整卡 82% 预占显存（G4 实测常驻 63.6～67.0 GiB，T4 拒绝启动），由 SGLang Omni 原生服务。"
-    default_gpu: "A100-80GB"
-    estimated_vram_gb: 64
-    estimated_disk_gb: 28
-    model_repo: "fishaudio/drama-3-int4"
-    license_name: "Fish-Audio-Community-v1.0"
-    params_b: 35
-    default_quant: "int4"
-    release_label: "2026 多角色剧场"
-    source_url: "https://huggingface.co/fishaudio/drama-3-int4"
-    supports_tuning: true
-    workflow:
-      engine: "tts-server"
-      pipeline_kind: "drama3_sglang_omni"
-      model_id: "fishaudio/drama-3-int4"
-      port: 8090
-      health_path: "/health"
-      packages: ["huggingface_hub"]
-      start_command: "echo '由平台级 SGLang Omni（127.0.0.1:{port}，GPTQ-Marlin 需 sm80+）直接拉起'"
-    extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "fishaudio/drama-3-int4"}
-      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-funasr-sensevoice-small"
-    name: "SenseVoice-Small（阿里通义超快中英粤日韩语音转写）"
+    name: "SenseVoice-Small（阿里通义极速中英粤日韩转写）"
     category: "audio"
-    description: "阿里通义实验室 MIT 开源超轻量多语种语音识别与情感事件检测模型（234M 参数，比传统转写快 15 倍，中文与方言准确率极高），免费 T4 16GB 默认全精度 FP32 运行仅占约 3GB 显存即可稳定提供 `/v1/audio/transcriptions` 实时转写服务。"
+    description: "阿里通义超轻量语音识别与情感事件检测模型（234M，0.88 GiB），极低延迟且极适合在 L4 上与 TTS 共卡常驻。注意许可证为 FunASR Model License v1.1（有条件商用，非 Apache/MIT，商用前须核阅官方条款）。"
     default_gpu: "T4-16GB"
     estimated_vram_gb: 3
     estimated_disk_gb: 2
     model_repo: "FunAudioLLM/SenseVoiceSmall"
-    license_name: "MIT"
+    license_name: "FunASR-v1.1（有条件商用）"
     params_b: 0.23
     default_quant: "fp32"
     release_label: "2026 中文转写极速"
@@ -445,8 +400,13 @@ models:
       model_id: "FunAudioLLM/SenseVoiceSmall"
       port: 8090
       health_path: "/health"
+      co_resident_group: "asr"
+      license_warning: "有条件商用（FunASR v1.1，非 Apache）"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算：RTF ~0.01~0.03、估算并发 8~12 路（ASR+TTS 同卡常驻首选）"
+      vram_ledger: "FP32 权重 0.88 GiB + FunASR 运行缓冲 2.1 GiB → 约 3.0 GiB"
       packages: ["huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，trust_remote_code=False，32 MiB 限流与并发闸门）统一拉起'"
+      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，trust_remote_code=False）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "FunAudioLLM/SenseVoiceSmall"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}

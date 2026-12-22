@@ -9,6 +9,7 @@ import ModelMark from "./ModelMark.vue";
 import type { components } from "@/shared/api/schema.generated";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import {
+  extractL4RecipeMeta,
   extractRecipeCapabilityBadges,
   formatCompactQuantTag,
   isFlagshipRecipe,
@@ -52,6 +53,10 @@ const capabilityBadges = computed(() => extractRecipeCapabilityBadges(props.reci
 const isAsrRecipe = computed(() => isTranscriptionRecipe(props.recipe));
 const isFlagship = computed(() => isFlagshipRecipe(props.recipe));
 const compactQuantTag = computed(() => formatCompactQuantTag(props.recipe.default_quant));
+const l4Meta = computed(() => extractL4RecipeMeta(props.recipe));
+const isL4LargeGpuOnly = computed(
+  () => l4Meta.value?.l4TierStatus === "large_gpu_only" && (Number(props.referenceVramGb) || 0) > 0 && (Number(props.referenceVramGb) || 0) <= 24.5
+);
 
 const displayCategoryLabel = computed(() => (isAsrRecipe.value ? "语音转写" : props.categoryLabel));
 
@@ -72,7 +77,7 @@ const vramBarClass = computed(() => {
   <article
     class="recipe-card nexus-card-hover"
     :data-kind="isAsrRecipe ? 'transcription' : recipe.category"
-    :class="{ 'is-compared': compared, 'is-starred': starred }"
+    :class="{ 'is-compared': compared, 'is-starred': starred, 'is-l4-large-only': isL4LargeGpuOnly }"
   >
     <header class="recipe-heading">
       <span class="recipe-emblem">
@@ -134,6 +139,16 @@ const vramBarClass = computed(() => {
         <Sparkles class="h-3 w-3" />旗舰
       </span>
       <span
+        v-if="l4Meta?.licenseWarning"
+        :title="l4Meta.licenseWarning"
+        class="inline-flex items-center rounded-md border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-800 dark:text-rose-300"
+      >{{ l4Meta.licenseWarning }}</span>
+      <span
+        v-if="l4Meta?.l4TierStatus === 'large_gpu_only'"
+        title="默认显存超过 L4 24GB 可用上限（22.5GB），请使用 A100/G4 大卡运行"
+        class="inline-flex items-center rounded-md border border-slate-500/35 bg-slate-500/12 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-300"
+      >大卡专属 · L4 不可用</span>
+      <span
         v-if="recipe.requires_hf_token"
         title="该仓库为 HuggingFace 门禁模型，部署前需在官网模型页同意协议并配置访问令牌"
         class="inline-flex items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
@@ -186,6 +201,21 @@ const vramBarClass = computed(() => {
           <span v-if="vramPercent !== null" class="nexus-display text-nexus-muted" :title="`预计占参考卡显存的 ${vramPercent}%`">{{ vramPercent }}%</span>
           <StatusBadge :tone="fitTone" dot :label="fitLabel" size="xs" />
         </span>
+      </div>
+      <div v-if="l4Meta" class="l4-telemetry" aria-label="L4 推理速度与显存分项账">
+        <div v-if="l4Meta.speedLabel || l4Meta.speedSourceTag" class="l4-speed-row">
+          <span
+            v-if="l4Meta.speedSourceTag"
+            class="l4-source-pill"
+            :class="l4Meta.speedSource === 'measured' ? 'is-measured' : 'is-estimated'"
+          >{{ l4Meta.speedSourceTag }}</span>
+          <span class="l4-speed-text" :title="[l4Meta.speedLabel, l4Meta.ttftLabel].filter(Boolean).join(' · ')">
+            {{ l4Meta.speedLabel }}<template v-if="l4Meta.ttftLabel"> · {{ l4Meta.ttftLabel }}</template>
+          </span>
+        </div>
+        <p v-if="l4Meta.vramLedger" class="l4-ledger-text" :title="l4Meta.vramLedger">
+          显存账：{{ l4Meta.vramLedger }}
+        </p>
       </div>
     </div>
 

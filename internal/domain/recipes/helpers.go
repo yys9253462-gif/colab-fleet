@@ -53,16 +53,27 @@ var nonFormWorkflowKeys = map[string]bool{
 	"install_script": true, "start_command": true, "health_path": true,
 	"service_port": true, "packages": true, "pipeline_kind": true,
 	"ignore_patterns": true, "engine": true, "gateway_protocol": true,
-	"gated_access": true,
+	"gated_access":   true,
+	"l4_speed_label": true, "l4_speed_source": true, "l4_ttft_label": true, "vram_ledger": true,
+	"l4_tier_status": true, "license_warning": true, "fixed_sigmas": true, "co_resident_group": true,
+	"lora_repo": true, "lora_weight_name": true, "batch_size": true,
 }
 
 var paramLabelMap = map[string]string{
 	"model_id": "开源模型仓库标识", "quantization": "动态量化方式", "quant_tag": "GGUF 量化档位",
 	"max_model_len": "最大上下文长度", "ctx_size": "上下文窗口大小", "ngl": "显卡卸载层数",
 	"parallel_slots": "并发推理槽位", "flash_attn": "闪存注意力开关",
+	"kv_cache_type": "KV 缓存量化精度", "spec_dflash": "DFlash 投机加速",
+	"spec_mode": "投机解码模式", "spec_draft_n_max": "投机单步最大词元",
+	"n_cpu_moe": "MoE 专家内存卸载层", "mmproj": "视觉投影开关", "uncensored_lora": "无审查 LoRA 开关",
 	"reasoning_format": "思考解析格式", "reasoning_effort": "默认思考强度", "reasoning_budget": "思考词元预算",
 	"port": "服务监听端口", "steps": "推理步数", "frames": "生成帧数", "fps": "视频帧率",
 	"resolution": "输出分辨率", "voice": "默认音色或曲风",
+	"sage_attention": "SageAttention 注意力加速", "fast_fp8_matmul": "FP8 矩阵乘加速（--fast）",
+	"torch_compile": "torch.compile 图编译（可选）", "teacache": "TeaCache 跨步缓存（可选）",
+	"vae_tiling": "VAE 分块解码防爆显存", "encoder_offload": "文本编码器分时卸载",
+	"prompt_upsampler": "提示词扩写器模式", "audio_backend": "音频推理引擎后端",
+	"max_num_seqs": "最大流式并发路数", "stream_chunked": "流式分块首包加速",
 }
 
 func extractTunableParams(wf map[string]any) []map[string]any {
@@ -369,11 +380,106 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "reasoning_effort", []string{"low", "medium", "high", "xhigh", "minimal", "none"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q4_0", "q4_1", "f16", "bf16"}); err != nil {
+	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q8_0_q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "spec_dflash", []string{"auto", "on", "off"}); err != nil {
 		return err
+	}
+	if err := validateLlamaEnumParam(params, "spec_mode", []string{"auto", "dflash", "mtp", "off"}); err != nil {
+		return err
+	}
+	if _, err := parseLlamaSpecDraftNMax(params, nil); err != nil {
+		return err
+	}
+	if err := validateLlamaNCPUMoEParam(params); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "mmproj", []string{"on", "off", "auto"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "uncensored_lora", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "sage_attention", []string{"on", "off", "force", "auto"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "fast_fp8_matmul", []string{"on", "off", "auto"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "torch_compile", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "teacache", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "vae_tiling", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "encoder_offload", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "prompt_upsampler", []string{"on", "off", "required", "w4a8_required", "w4a8"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "audio_backend", []string{"native", "vllm-omni", "faster-whisper"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "stream_chunked", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := checkIntRange("max_num_seqs", 1, 64); err != nil {
+		return err
+	}
+	return nil
+}
+
+// parseLlamaSpecDraftNMax 解析投机解码单步草稿上限（0 或省略表示按模式默认，显式支持 1..32）。
+func parseLlamaSpecDraftNMax(params, wf map[string]any) (int, error) {
+	var raw any
+	var exists bool
+	if params != nil {
+		raw, exists = params["spec_draft_n_max"]
+	}
+	if (!exists || raw == nil) && wf != nil {
+		raw, exists = wf["spec_draft_n_max"]
+	}
+	if !exists || raw == nil {
+		return 0, nil
+	}
+	if s, ok := raw.(string); ok {
+		clean := strings.TrimSpace(s)
+		if clean == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(clean)
+		if err != nil || n < 0 || n > 32 {
+			return 0, fmt.Errorf("%w: spec_draft_n_max 必须是 0~32 之间的整数", ErrBadRequest)
+		}
+		return n, nil
+	}
+	f, ok := toFloat(raw)
+	if !ok || f != float64(int(f)) || int(f) < 0 || int(f) > 32 {
+		return 0, fmt.Errorf("%w: spec_draft_n_max 必须是 0~32 之间的整数", ErrBadRequest)
+	}
+	return int(f), nil
+}
+
+func validateLlamaNCPUMoEParam(params map[string]any) error {
+	if params == nil {
+		return nil
+	}
+	raw, exists := params["n_cpu_moe"]
+	if !exists || raw == nil {
+		return nil
+	}
+	val := strings.ToLower(strings.TrimSpace(toString(raw)))
+	if val == "" || val == "auto" || val == "off" {
+		return nil
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil || n < 0 || n > 128 {
+		return fmt.Errorf("%w: n_cpu_moe 仅支持 auto/off 或 0~128 整数", ErrBadRequest)
 	}
 	return nil
 }

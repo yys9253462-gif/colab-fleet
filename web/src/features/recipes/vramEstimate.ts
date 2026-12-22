@@ -67,14 +67,17 @@ export function isBelowSM80Gpu(gpu?: string | null): boolean {
   return /\b(T4|V100|P100|P40|P4|K80|M60|TITAN\s+RTX|GTX\s*1\d{3}|RTX\s*20\d{2}|QUADRO\s+RTX\s*[4568]000)\b|^T4[-_/]|^V100[-_/]|^P100[-_/]/.test(upper);
 }
 
-/** 与后端显卡架构判定一致：同时校验模型仓库（传入时）与 G4 Blackwell 显卡。 */
+/** 与后端显卡架构判定一致：全引擎拦截非 Blackwell 显卡运行 NVFP4，同时校验 Qwen4 bf16_nvfp4_kv 缓存档。 */
 export function nvfp4Unavailable(quant?: string, gpu?: string, modelId?: string) {
-  if (quant?.trim().toLowerCase() !== "bf16_nvfp4_kv") return false;
+  const qLow = (quant || "").trim().toLowerCase();
+  const mLow = (modelId || "").trim().toLowerCase();
+  const isNativeKV = qLow === "bf16_nvfp4_kv";
+  const isAnyNVFP4 = isNativeKV || qLow.includes("nvfp4") || mLow.includes("nvfp4");
+  if (!isAnyNVFP4) return false;
   const name = gpu?.trim().toUpperCase().replace(/^NVIDIA /, "") || "";
-  const isG4 = ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name);
+  const isG4 = ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name) || name.includes("BLACKWELL");
   if (!isG4) return true;
-  const model = (modelId || "").trim().toLowerCase();
-  if (model && !/qwen4.*35b.*uncensored/i.test(model)) {
+  if (isNativeKV && mLow && !/qwen4.*35b.*uncensored/i.test(mLow)) {
     return true;
   }
   return false;
@@ -239,10 +242,16 @@ export const QUANT_LABELS: Record<string, string> = {
   Q4_K_S: "Q4_K_S 轻省四比特档（更省显存）",
   Q4_K_XL: "Q4_K_XL 动态高精度四比特档",
   "UD-Q4_K_XL": "UD-Q4_K_XL 动态高精度四比特档",
+  "INT4-Q4_K": "INT4-Q4_K 官方量化主权重（Meta 三件套）",
+  IQ4_NL: "IQ4_NL 非线性四比特档（24G L4 专配）",
+  "LayerFit-IQ4_NL": "LayerFit-IQ4_NL 逐层校准四比特档",
+  "UD-IQ4_XS": "UD-IQ4_XS 动态极省四比特档",
   Q5_K: "Q5_K 高质量五比特均衡档",
   Q5_K_M: "Q5_K_M 高质量五比特档",
   Q5_K_S: "Q5_K_S 轻省五比特档",
   Q6_K: "Q6_K 近无损六比特高保真档",
+  "UD-Q5_K_M": "UD-Q5_K_M 动态五比特质量档",
+  "UD-Q6_K_XL": "UD-Q6_K_XL 动态六比特近无损档",
   Q8_0: "Q8_0 八比特近无损档",
   IQ4_XS: "IQ4_XS 极限省显存档",
   Q3_K_XL: "Q3_K_XL 动态三比特高省显存档",
@@ -252,7 +261,12 @@ export const QUANT_LABELS: Record<string, string> = {
   IQ3_XXS: "IQ3_XXS 超极限三比特压缩档",
   Q2_K_XL: "Q2_K_XL 动态二比特极限压缩档",
   IQ2_XXS: "IQ2_XXS 极限二比特实验档",
-  Q2_K: "Q2_K 二比特实验压缩档"
+  Q2_K: "Q2_K 二比特实验压缩档",
+  "int8-convrot": "INT8-ConvRot 官方旋转八比特量化（L4 推荐）",
+  comfy_int8_w4a8: "Comfy-Org INT8 + W4A8 组合路线（L4 推荐）",
+  gguf_q8_0: "社区 GGUF Q8_0 八比特档",
+  int8_offload: "INT8 降档 + 分时 CPU 卸载（L4 适配）",
+  "faster-whisper": "CTranslate2 faster-whisper 极速量化"
 };
 
 export interface ContextPresetItem {
@@ -300,7 +314,133 @@ export function formatCompactQuantTag(raw?: string | null): string {
   if (lower === "gptq") return "GPTQ";
   if (lower === "bitsandbytes") return "BNB4";
   if (lower === "gguf_q4") return "GGUF Q4";
-  return clean.toUpperCase().slice(0, 10);
+  return clean.toUpperCase().slice(0, 12);
+}
+
+export interface RecipeL4Meta {
+  speedSource: "measured" | "estimated" | null;
+  speedSourceTag: string;
+  speedLabel: string;
+  ttftLabel: string;
+  vramLedger: string;
+  l4TierStatus: "ready" | "large_gpu_only" | "";
+  licenseWarning: string;
+}
+
+/** 提取内置 L4 极速双轨与生图/语音配方的结构化速度口径（实测/估算）、显存分项账、大卡专属与许可证警示 */
+export function extractL4RecipeMeta(recipe?: { default_gpu?: string; workflow_json?: Record<string, unknown> | null } | null): RecipeL4Meta | null {
+  const wf = recipe?.workflow_json;
+  if (!wf || typeof wf !== "object") return null;
+  const rawSource = typeof wf.l4_speed_source === "string" ? wf.l4_speed_source.trim().toLowerCase() : "";
+  const speedSource: "measured" | "estimated" | null =
+    rawSource === "measured" ? "measured" : rawSource === "estimated" ? "estimated" : null;
+  const speedLabel = typeof wf.l4_speed_label === "string" ? wf.l4_speed_label.trim() : "";
+  const ttftLabel = typeof wf.l4_ttft_label === "string" ? wf.l4_ttft_label.trim() : "";
+  const vramLedger = typeof wf.vram_ledger === "string" ? wf.vram_ledger.trim() : "";
+  const rawTier = typeof wf.l4_tier_status === "string" ? wf.l4_tier_status.trim().toLowerCase() : "";
+  const l4TierStatus: "ready" | "large_gpu_only" | "" =
+    rawTier === "large_gpu_only" ? "large_gpu_only" : rawTier === "ready" ? "ready" : "";
+  const licenseWarning = typeof wf.license_warning === "string" ? wf.license_warning.trim() : "";
+  if (!speedSource && !speedLabel && !vramLedger && !l4TierStatus && !licenseWarning) return null;
+  const isLargeOnly = l4TierStatus === "large_gpu_only";
+  const speedSourceTag = speedSource === "measured"
+    ? "L4 实测"
+    : speedSource === "estimated"
+    ? (isLargeOnly ? "大卡估算" : "L4 估算")
+    : "";
+  return { speedSource, speedSourceTag, speedLabel, ttftLabel, vramLedger, l4TierStatus, licenseWarning };
+}
+
+export interface UncensoredLoRAUiInfo {
+  available: boolean;
+  repo?: string;
+  file?: string;
+  sizeLabel?: string;
+  license?: string;
+  vramDeltaGb?: number;
+  fullModelHint?: string;
+  disabledReason?: string;
+}
+
+/** 统一解析所有 LLM 配方的「无审查 LoRA」可用性与显存增量（与后端 runtimes.LookupUncensoredLoRA 严格同源，严禁跨底座通用） */
+export function resolveUncensoredLoRAInfo(recipe?: {
+  id?: string;
+  category?: string;
+  model_repo?: string;
+  workflow_json?: Record<string, unknown> | null;
+} | null): UncensoredLoRAUiInfo | null {
+  if (!recipe || (recipe.category || "").trim().toLowerCase() !== "llm") return null;
+  const wf = recipe.workflow_json || {};
+  const engine = typeof wf.engine === "string" ? wf.engine.trim().toLowerCase() : "";
+  const repo = (typeof wf.model_id === "string" && wf.model_id.trim() ? wf.model_id : recipe.model_repo || "").trim().toLowerCase();
+
+  if (engine === "llama-server") {
+    if (repo === "meta-models/muse-glimmer-1.5-30b-gguf" || repo === "unsloth/muse-glimmer-1.5-30b-gguf") {
+      return {
+        available: true,
+        repo: "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+        file: "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf",
+        sizeLabel: "8.23 MiB",
+        license: "Apache-2.0",
+        vramDeltaGb: 0.15,
+        fullModelHint: "亦可直接部署去审查整模型版 model-muse-glimmer-15-30b-uncensored-gguf"
+      };
+    }
+    if (repo === "unsloth/qwen4-35b-a3b-gguf") {
+      return {
+        available: true,
+        repo: "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+        file: "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        sizeLabel: "65.87 MiB",
+        license: "Apache-2.0（继承底座）",
+        vramDeltaGb: 0.25,
+        fullModelHint: "已有去审查整模型版：AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF / OpenUncensored/Qwen4-35B-A3B-Uncensored"
+      };
+    }
+    if (repo === "unsloth/qwen3.8-27b-gguf") {
+      return {
+        available: true,
+        repo: "MurakumoKyo/Qwen3.8-27B-Uncensored-LoRA-GGUF",
+        file: "PhalaCloud-Qwen3.8-27B-Uncensored-LoRA_BF16.gguf",
+        sizeLabel: "12.39 MiB",
+        license: "Apache-2.0",
+        vramDeltaGb: 0.15,
+        fullModelHint: "已有去审查整模型版：hletrd/Qwen3.8-27B-Uncensored-GGUF / huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"
+      };
+    }
+    if (repo === "unsloth/gemma-4-26b-a4b-it-gguf") {
+      return {
+        available: true,
+        repo: "ZeroWw/gemma-4-26B-A4B-it-Uncensored-LoRA-GGUF",
+        file: "gemma-4-26B-A4B-it-Uncensored-LoRA.gguf",
+        sizeLabel: "10.28 MiB",
+        license: "Gemma",
+        vramDeltaGb: 0.15,
+        fullModelHint: "已有去审查整模型版：llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic-GGUF"
+      };
+    }
+  }
+
+  // 不可开：优先注明已有去审查整模型版路线，其余统一标「无可用 LoRA」
+  const fullModelRouteMap: Record<string, string> = {
+    "qwen/qwen4-35b-a3b-fp8": "已有去审查整模型版，推荐走整模型路线（OpenUncensored/Qwen4-35B-A3B-Uncensored 或 GGUF 版）；当前 vLLM FP8 不支持动态 LoRA",
+    "meta-models/muse-glimmer-1.5-30b": "已有去审查整模型版，推荐走整模型路线（AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF），或改用 GGUF 版开启 LoRA",
+    "qwen/qwen3.8-27b-fp8": "已有去审查整模型版，推荐走整模型路线（hletrd/Qwen3.8-27B-Uncensored-GGUF），或改用 GGUF 版开启 LoRA",
+    "google/gemma-4-e4b-it": "无可用 LoRA；已有去审查整模型版，推荐走整模型路线（llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF）",
+    "unsloth/qwen3-coder-next-gguf": "无可用 LoRA；已有去审查整模型版，推荐走整模型路线（llmfan46/Qwen3-Coder-Next-Uncensored-Heretic-GGUF）",
+    "unsloth/glm-4.7-flash-gguf": "无可用 LoRA；已有去审查整模型版，推荐走整模型路线（mradermacher/Huihui-GLM-4.7-Flash-abliterated-GGUF）",
+    "unsloth/gpt-oss-20b-gguf": "无合规实核 GGUF LoRA；已有去审查整模型版，推荐走整模型路线（bartowski/huihui-ai_Huihui-gpt-oss-20b-BF16-abliterated-GGUF）",
+    "unsloth/inkling-2-mini-gguf": "无可用 GGUF LoRA；已有去审查整模型版，推荐走整模型路线（AtomicChat/Inkling-2-Mini-Uncensored-GGUF）",
+    "openbmb/minicpm-v-4.7-35b-a3b-gguf": "无可用 LoRA（社区为去审查整模型路线，如 AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF）",
+    "google/gemma-4-31b-it": "无可用同底座 LoRA（社区 LoRA 为衍生底座，LoRA 不可跨底座通用）"
+  };
+  const reason = fullModelRouteMap[repo] || "无可用 LoRA（未核实到同底座且同引擎可加载的无审查 LoRA，LoRA 不可跨底座通用）";
+  const hasFullRoute = reason.includes("整模型路线");
+  return {
+    available: false,
+    fullModelHint: hasFullRoute ? reason : undefined,
+    disabledReason: reason
+  };
 }
 
 /** 统一判定模型配方是否属于语音转写（ASR）服务 */
@@ -658,12 +798,17 @@ const CATEGORY_ORDER: Record<string, number> = {
 };
 
 const FLAGSHIP_PRIORITY_PATTERNS: readonly RegExp[] = [
+  /muse[-_]?glimmer[-_]?15[-_]?30b[-_]?official/i,
+  /qwen4[-_]?35b[-_]?a3b[-_]?l4/i,
+  /nemotron[-_]?cascade3/i,
+  /muse[-_]?glimmer[-_]?15[-_]?30b/i,
   /qwen4[-_]?35b.*fp8/i,
   /qwen4[-_]?35b.*gguf/i,
+  /gemma[-_]?4[-_]?26b/i,
+  /minicpm[-_]?v47/i,
   /qwen3\.?8[-_]?27b/i,
   /qwen3\.?6[-_]?27b/i,
   /gemma[-_]?4[-_]?31b/i,
-  /gemma[-_]?4[-_]?26b/i,
   /qwen3[-_]?coder[-_]?next/i,
   /deepseek[-_]?v4/i,
   /deepseek[-_]?r1/i,
@@ -697,6 +842,9 @@ const FLAGSHIP_PRIORITY_PATTERNS: readonly RegExp[] = [
 
 /** 核心旗舰标杆模型判定（每模态克制挑选代表旗舰，授予精致推荐微标） */
 const FLAGSHIP_BADGE_PATTERNS: readonly RegExp[] = [
+  /muse[-_]?glimmer[-_]?15[-_]?30b[-_]?official/i,
+  /qwen4[-_]?35b[-_]?a3b[-_]?l4/i,
+  /nemotron[-_]?cascade3/i,
   /qwen4[-_]?35b.*fp8/i,
   /qwen4[-_]?35b.*gguf/i,
   /gemma[-_]?4[-_]?31b/i,

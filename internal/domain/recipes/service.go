@@ -91,7 +91,7 @@ func (s *Service) LastListDeploymentsSQLCountForTest() int64 {
 	return s.lastListDeploySQLCount.Load()
 }
 
-// NewService 构造配方领域服务实例（若未传入目录清单则自动加载内嵌 74 款模型清单）。
+// NewService 构造配方领域服务实例（若未传入目录清单则自动加载内嵌 83 款模型清单）。
 func NewService(store *db.Store, settings core.Settings, cat *catalog.Catalog, evBus bus.EventBus, executor RemoteExecutor) *Service {
 	if cat == nil {
 		cat = catalog.MustLoad()
@@ -250,7 +250,7 @@ func (s *Service) SetHubEndpointsForTest(baseURL, mirrorURL string, client *http
 	}
 }
 
-// EnsureCatalogSynced 将内嵌 74 款内置模型幂等同步至数据库，并在同步后刷新目录缓存版本号。
+// EnsureCatalogSynced 将内嵌 83 款内置模型幂等同步至数据库，并在同步后刷新目录缓存版本号。
 func (s *Service) EnsureCatalogSynced(ctx context.Context) error {
 	if err := s.cat.SyncToDB(ctx, s.store); err != nil {
 		return err
@@ -264,7 +264,7 @@ func (s *Service) Catalog() *catalog.Catalog {
 	return s.cat
 }
 
-// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 74 款内置模型）。
+// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 83 款内置模型）。
 func (s *Service) ListRecipes(ctx context.Context, category string) ([]RecipeOut, error) {
 	var cnt int
 	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE builtin = 1`).Scan(&cnt); err == nil && cnt < catalog.ExpectedBuiltinCount {

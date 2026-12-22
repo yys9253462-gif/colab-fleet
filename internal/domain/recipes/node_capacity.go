@@ -21,8 +21,9 @@ type VRAMNodeCapacity struct {
 	ReplaceOccupiedVRAMGB float64 `json:"replace_occupied_vram_gb"`
 	ActiveDeployments     int     `json:"active_deployments"`
 	LockHolder            string  `json:"lock_holder"`
-	RequiredVRAMGB        float64 `json:"required_vram_gb"`
-	DiskLimitGB           float64 `json:"disk_limit_gb"`
+	RequiredVRAMGB           float64 `json:"required_vram_gb"`
+	CoresidentAudioReserveGB float64 `json:"coresident_audio_reserve_gb,omitempty"`
+	DiskLimitGB              float64 `json:"disk_limit_gb"`
 	HardwareBlockReason   string  `json:"hardware_block_reason,omitempty"`
 	AllowForceOverride    bool    `json:"allow_force_override"`
 }
@@ -88,6 +89,10 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 		}
 	}
 
+	targetAudioRole := ""
+	if rec != nil {
+		targetAudioRole = classifyAudioCoresidentRole(*rec)
+	}
 	for _, n := range nodes {
 		usableVRAM := EffectiveNodeUsableVRAMGB(n.GPUType, n.SourceType, n.VRAMTotalGB)
 		nodeRequired := resp.RequiredVRAMGB
@@ -95,18 +100,23 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 			b, _ := recipeMemoryForTargetVRAM(*rec, recipeParams, effectiveInput.BatchSize, effectiveInput.ExtraOverheadGB, usableVRAM)
 			nodeRequired = b.totalGB()
 		}
+		coresidentReserve := 0.0
+		if (targetAudioRole == "tts" && n.HasActiveASR) || (targetAudioRole == "asr" && n.HasActiveTTS) {
+			coresidentReserve = 1.5
+		}
 		hwBlock := checkGPUArchitectureBlock(n.GPUType, rec, recipeParams, targetModel, isVLLMEngine, effectiveInput.Quantization)
 		resp.NodeCapacities = append(resp.NodeCapacities, VRAMNodeCapacity{
-			NodeID:                n.ID,
-			TotalVRAMGB:           n.VRAMTotalGB,
-			OccupiedVRAMGB:        n.OccupiedVRAMGB,
-			ReplaceOccupiedVRAMGB: n.ReplaceOccupiedVRAMGB,
-			ActiveDeployments:     n.ActiveDepCount,
-			LockHolder:            n.LockHolder,
-			RequiredVRAMGB:        nodeRequired,
-			DiskLimitGB:           roundTo(effectiveNodeDiskLimitGB(n), 1),
-			HardwareBlockReason:   hwBlock,
-			AllowForceOverride:    hwBlock == "",
+			NodeID:                   n.ID,
+			TotalVRAMGB:              n.VRAMTotalGB,
+			OccupiedVRAMGB:           roundTo(n.OccupiedVRAMGB+coresidentReserve, 2),
+			ReplaceOccupiedVRAMGB:    n.ReplaceOccupiedVRAMGB,
+			ActiveDeployments:        n.ActiveDepCount,
+			LockHolder:               n.LockHolder,
+			RequiredVRAMGB:           nodeRequired,
+			CoresidentAudioReserveGB: coresidentReserve,
+			DiskLimitGB:              roundTo(effectiveNodeDiskLimitGB(n), 1),
+			HardwareBlockReason:      hwBlock,
+			AllowForceOverride:       hwBlock == "",
 		})
 	}
 	return resp, nil
@@ -191,6 +201,12 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 					acc.remainingKnown += effectiveOcc
 					if isPoolReserve {
 						acc.remainingHasVLLM = true
+					}
+					switch classifyAudioCoresidentRole(rec) {
+					case "asr":
+						current.HasActiveASR = true
+					case "tts":
+						current.HasActiveTTS = true
 					}
 				}
 			} else {
@@ -358,4 +374,26 @@ func (s *Service) loadNodeForReconfigureGuard(ctx context.Context, nodeID, mode,
 		return candidateNode{}, fmt.Errorf("%w: 原目标算力节点 %s 当前为 %s 状态，已离线无法原地重配", ErrConflict, node.Name, node.Status)
 	}
 	return node, nil
+}
+
+// classifyAudioCoresidentRole 识别配方在 ASR/TTS 共卡常驻护栏中的角色（"asr" | "tts" | ""）。
+func classifyAudioCoresidentRole(rec RecipeOut) string {
+	if !strings.EqualFold(strings.TrimSpace(rec.Category), string(catalog.CategoryAudio)) {
+		return ""
+	}
+	if grp := strings.ToLower(strings.TrimSpace(extractStringParam(nil, rec.WorkflowJSON, "co_resident_group", ""))); grp == "asr" || grp == "tts" {
+		return grp
+	}
+	proto, _ := resolveProtocolAndScopes(rec)
+	if proto == string(catalog.ProtocolAudioTranscriptions) {
+		return "asr"
+	}
+	if proto == string(catalog.ProtocolAudioSpeech) || proto == string(catalog.ProtocolAudio) {
+		low := strings.ToLower(strings.TrimSpace(rec.ModelRepo + " " + rec.ID))
+		if strings.Contains(low, "music") || strings.Contains(low, "acestep") || strings.Contains(low, "ace-step") || strings.Contains(low, "yue2") {
+			return ""
+		}
+		return "tts"
+	}
+	return ""
 }

@@ -38,6 +38,7 @@ type VRAMMatrixRequest struct {
 	Resolution              string  `json:"resolution,omitempty" doc:"可选生图或视频分辨率（如 1024x1024）"`
 	Frames                  int     `json:"frames,omitempty" doc:"可选视频生成帧数"`
 	GPUMemoryUtilization    float64 `json:"gpu_memory_utilization,omitempty" doc:"可选 vLLM 显存预留池占比（0.05~0.99）"`
+	UncensoredLoRA          string  `json:"uncensored_lora,omitempty" doc:"可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）"`
 }
 
 // VRAMBreakdown 描述显存需求的分项明细。

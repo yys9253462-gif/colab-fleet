@@ -169,6 +169,28 @@ html.dark .category-tag { color: color-mix(in srgb, var(--art-light) 68%, white)
   background: repeating-linear-gradient(90deg, transparent 0 calc(5% - 1.5px), var(--nexus-surface) calc(5% - 1.5px) 5%);
 }
 .capacity-row { flex-wrap: wrap; justify-content: space-between; gap: .375rem; }
+.l4-telemetry {
+  display: grid;
+  gap: .25rem;
+  padding-top: .45rem;
+  border-top: 1px dashed var(--nexus-border);
+  font-size: calc(.6875rem * var(--nexus-font-scale));
+  line-height: 1.45;
+}
+.l4-speed-row { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-width: 0; }
+.l4-source-pill {
+  flex: none;
+  padding: .05rem .38rem;
+  border-radius: .35rem;
+  font-weight: 650;
+  font-size: .92em;
+}
+.l4-source-pill.is-measured { @apply bg-emerald-500/15 text-emerald-700 dark:text-emerald-300; }
+.l4-source-pill.is-estimated { @apply bg-sky-500/15 text-sky-700 dark:text-sky-300; }
+.l4-speed-text { color: var(--nexus-text); font-weight: 550; overflow-wrap: anywhere; }
+.l4-ledger-text { color: var(--nexus-muted); overflow-wrap: anywhere; }
+.recipe-card.is-l4-large-only { opacity: .72; filter: grayscale(.35); }
+.recipe-card.is-l4-large-only:hover { opacity: .94; filter: grayscale(.1); }
 .recommendation { gap: .25rem; overflow-wrap: anywhere; }
 .recommendation svg { color: var(--nexus-muted); width: 1.1em; height: 1.1em; flex: none; }
 .custom-actions { flex-wrap: wrap; gap: .5rem; }

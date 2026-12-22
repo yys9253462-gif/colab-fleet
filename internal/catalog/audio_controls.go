@@ -189,12 +189,18 @@ func BuiltinAudioControls(model string) AudioControls {
 		return AudioControls{Speed: true, Clone: true}
 	case "openmoss-team/moss-tts-v1.5", "moss-tts-v1.5":
 		return AudioControls{Clone: true, Instructions: true, voice: "description"}
-	case "ace-music/ace-step1.5", "ace-step/ace-step1.5", "ace-step1.5":
+	case "ace-music/ace-step1.5", "ace-step/ace-step1.5", "ace-step1.5", "ace-music/acestep-v15-xl-turbo", "acestep-v15-xl-turbo":
 		return AudioControls{Steps: true, Seed: true, voice: "description"}
 	case "m-a-p/yue2-3b", "yue2-3b":
 		return AudioControls{Seed: true, voice: "description"}
 	case "fishaudio/drama-3-int4", "drama-3-int4":
 		return AudioControls{Clone: true}
+	case "fishaudio/s2-pro", "s2-pro":
+		return AudioControls{Clone: true, Seed: true}
+	case "zyphra/zonos3-mini", "zonos3-mini":
+		return AudioControls{Speed: true, Clone: true, Seed: true}
+	case "inclusionai/ming-3.0-tts-0.5b", "ming-3.0-tts-0.5b":
+		return AudioControls{Clone: true, Instructions: true}
 	case "k2-fsa/omnivoice", "omnivoice":
 		return AudioControls{Speed: true, Clone: true, voice: "description", TrainFamily: "omnivoice"}
 	case "minimaxai/minimax-music3", "minimax-music3":

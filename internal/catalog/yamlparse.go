@@ -406,6 +406,66 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.ToolCallParser, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "reasoning_parser":
 		w.ReasoningParser, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "parallel_slots":
+		w.ParallelSlots, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "kv_cache_type":
+		w.KVCacheType, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "spec_mode":
+		w.SpecMode, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "spec_draft_n_max":
+		w.SpecDraftNMax, err = strconv.Atoi(rawVal)
+	case "n_cpu_moe":
+		w.NCPUMoE, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "mmproj":
+		w.MMProj, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "uncensored_lora":
+		w.UncensoredLoRA, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "reasoning_effort":
+		w.ReasoningEffort, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "reasoning_format":
+		w.ReasoningFormat, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "l4_speed_source":
+		w.L4SpeedSource, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "l4_speed_label":
+		w.L4SpeedLabel, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "l4_ttft_label":
+		w.L4TTFTLabel, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "vram_ledger":
+		w.VRAMLedger, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "l4_tier_status":
+		w.L4TierStatus, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "license_warning":
+		w.LicenseWarning, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "sage_attention":
+		w.SageAttention, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "fast_fp8_matmul":
+		w.FastFP8Matmul, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "torch_compile":
+		w.TorchCompile, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "teacache":
+		w.TeaCache, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "vae_tiling":
+		w.VAETiling, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "encoder_offload":
+		w.EncoderOffload, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "prompt_upsampler":
+		w.PromptUpsampler, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "batch_size":
+		w.BatchSize, err = strconv.Atoi(rawVal)
+	case "lora_repo":
+		w.LoRARepo, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "lora_weight_name":
+		w.LoRAWeightName, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "fixed_sigmas":
+		w.FixedSigmas, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "audio_backend":
+		w.AudioBackend, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "max_num_seqs":
+		w.MaxNumSeqs, err = strconv.Atoi(rawVal)
+	case "stream_chunked":
+		w.StreamChunked, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "co_resident_group":
+		w.CoResidentGroup, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "packages":
 		w.Packages, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
 	case "ignore_patterns":

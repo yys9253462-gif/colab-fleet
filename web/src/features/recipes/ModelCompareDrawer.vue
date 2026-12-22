@@ -16,6 +16,7 @@ import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import {
+  extractL4RecipeMeta,
   extractRecipeCapabilityBadges,
   defaultVramGb,
   emptyCardFit,
@@ -256,6 +257,22 @@ const gridColsClass = computed(() => {
               <div class="flex items-center justify-between gap-2">
                 <dt class="text-nexus-muted">推荐显卡</dt>
                 <dd class="font-mono text-[11px] font-medium text-nexus-text">{{ item.default_gpu }}</dd>
+              </div>
+              <div v-if="extractL4RecipeMeta(item)" class="space-y-1 border-t border-dashed border-nexus-border pt-2">
+                <div class="flex items-start justify-between gap-2">
+                  <dt class="shrink-0 text-nexus-muted">
+                    {{ extractL4RecipeMeta(item)?.speedSourceTag || "L4 速度" }}
+                  </dt>
+                  <dd class="text-right text-[11px] font-medium text-nexus-text">
+                    {{ extractL4RecipeMeta(item)?.speedLabel }}
+                    <span v-if="extractL4RecipeMeta(item)?.ttftLabel" class="block text-[10px] text-nexus-muted">
+                      {{ extractL4RecipeMeta(item)?.ttftLabel }}
+                    </span>
+                  </dd>
+                </div>
+                <div v-if="extractL4RecipeMeta(item)?.vramLedger" class="text-[10px] leading-relaxed text-nexus-muted">
+                  显存账：{{ extractL4RecipeMeta(item)?.vramLedger }}
+                </div>
               </div>
               <div class="flex items-center justify-between gap-2">
                 <dt class="text-nexus-muted">模态 / 接口</dt>

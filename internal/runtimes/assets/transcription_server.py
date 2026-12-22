@@ -179,8 +179,10 @@ def resolve_sensevoice_hub(env=None):
     return "ms" if raw in ("ms", "modelscope") else "hf"
 
 def load_asr_engine(mid, whisper, cuda, env=None):
-    """按引擎类型加载语音转写模型；支持 whisper / sensevoice / qwen3_asr 三路分发。"""
+    """按引擎类型加载语音转写模型；支持 whisper / faster_whisper / sensevoice / qwen3_asr 四路分发。"""
     mode = resolve_asr_mode(whisper, env)
+    if mode == "faster_whisper":
+        return load_faster_whisper_engine(mid, cuda, env)
     if mode == "qwen3_asr":
         return load_qwen3_asr_engine(mid, cuda)
     device = "cuda:0" if cuda else "cpu"
@@ -392,7 +394,9 @@ def transcribe_upload(stream, response_format, mid, whisper, engine, postprocess
         with guard:
             try:
                 with (infer_ctx() if callable(infer_ctx) else nullcontext()):
-                    if mode == "qwen3_asr":
+                    if mode == "faster_whisper":
+                        text, chunks = run_faster_whisper_infer(engine, data, SAMPLE_RATE, language=lang or None)
+                    elif mode == "qwen3_asr":
                         text, chunks = run_qwen3_asr_infer(engine, data, SAMPLE_RATE, language=lang or None)
                     elif mode == "whisper":
                         w_kw = {"return_timestamps": timed or len(data) > 480000}
