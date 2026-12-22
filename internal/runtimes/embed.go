@@ -93,6 +93,10 @@ type LlamaParams struct {
 	ReasoningEffort string
 	// ReasoningBudget 可选思考词元预算上限（nil 表示不透传，-1 不限，0 关闭，1..131072 限额）。
 	ReasoningBudget *int
+	// KVCacheType 可选 KV 缓存量化精度（""/auto 默认配合闪存注意力自动 q8_0，可选 off/none/q8_0/q4_0/q4_1/f16/bf16）。
+	KVCacheType string
+	// SpecDFlash 可选 DFlash 无损投机加速开关（""/auto 默认自动探测，可选 on/off）。
+	SpecDFlash string
 }
 
 // MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
@@ -553,6 +557,18 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		}
 		reasoningBudgetStr = strconv.Itoa(*p.ReasoningBudget)
 	}
+	kvCacheType := strings.ToLower(strings.TrimSpace(p.KVCacheType))
+	switch kvCacheType {
+	case "", "auto", "off", "none", "q8_0", "q4_0", "q4_1", "f16", "bf16":
+	default:
+		return "", fmt.Errorf("kv_cache_type 仅支持 auto/off/none/q8_0/q4_0/q4_1/f16/bf16，实际: %q", p.KVCacheType)
+	}
+	specDFlash := strings.ToLower(strings.TrimSpace(p.SpecDFlash))
+	switch specDFlash {
+	case "", "auto", "on", "off":
+	default:
+		return "", fmt.Errorf("spec_dflash 仅支持 auto/on/off，实际: %q", p.SpecDFlash)
+	}
 	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
@@ -571,6 +587,8 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{REASONING_FORMAT}}", reasoningFormat,
 		"{{REASONING_EFFORT}}", reasoningEffort,
 		"{{REASONING_BUDGET}}", reasoningBudgetStr,
+		"{{KV_CACHE_TYPE}}", kvCacheType,
+		"{{SPEC_DFLASH}}", specDFlash,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),

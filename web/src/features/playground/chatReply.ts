@@ -17,6 +17,7 @@ export interface ChatMessage {
   thinkingMs?: number;
   toolCalls?: ToolCallEntry[];
   toolCallsOpen?: boolean;
+  firstEventMs?: number;
   firstTokenMs?: number;
   latencyMs?: number;
 }
@@ -117,8 +118,11 @@ function trailingTagPrefixLen(buf: string, tag: string): number {
   return 0;
 }
 
-function appendReasoningChunk(msg: ChatMessage, text: string, state: ThinkStreamState): void {
+function appendReasoningChunk(msg: ChatMessage, text: string, started: number, state: ThinkStreamState): void {
   if (!text) return;
+  if (msg.firstEventMs === undefined && text.trim().length > 0) {
+    msg.firstEventMs = Math.round(performance.now() - started);
+  }
   if (!state.thinkStartedAt) {
     state.thinkStartedAt = performance.now();
   }
@@ -129,8 +133,14 @@ function appendReasoningChunk(msg: ChatMessage, text: string, state: ThinkStream
 function appendVisibleContent(msg: ChatMessage, text: string, started: number, state: ThinkStreamState): void {
   if (!text) return;
   const hasVisibleText = text.trim().length > 0;
-  if (msg.firstTokenMs === undefined && hasVisibleText) {
-    msg.firstTokenMs = Math.round(performance.now() - started);
+  if (hasVisibleText) {
+    const elapsed = Math.round(performance.now() - started);
+    if (msg.firstEventMs === undefined) {
+      msg.firstEventMs = elapsed;
+    }
+    if (msg.firstTokenMs === undefined) {
+      msg.firstTokenMs = elapsed;
+    }
   }
   if (hasVisibleText && msg.reasoning && msg.isThinking) {
     msg.isThinking = false;
@@ -180,7 +190,7 @@ function feedContentWithThinkTags(
       const closeIdx = buf.toLowerCase().indexOf(CLOSE_THINK_TAG);
       if (closeIdx !== -1) {
         const thought = buf.slice(0, closeIdx);
-        if (thought) appendReasoningChunk(msg, thought, state);
+        if (thought) appendReasoningChunk(msg, thought, started, state);
         state.insideThink = false;
         msg.isThinking = false;
         if (state.thinkStartedAt && !state.thinkEnded) {
@@ -196,10 +206,10 @@ function feedContentWithThinkTags(
       const keep = trailingTagPrefixLen(buf, CLOSE_THINK_TAG);
       if (keep > 0) {
         const safe = buf.slice(0, buf.length - keep);
-        if (safe) appendReasoningChunk(msg, safe, state);
+        if (safe) appendReasoningChunk(msg, safe, started, state);
         state.pending = buf.slice(buf.length - keep);
       } else {
-        appendReasoningChunk(msg, buf, state);
+        appendReasoningChunk(msg, buf, started, state);
       }
       break;
     }
@@ -209,7 +219,7 @@ function feedContentWithThinkTags(
 function flushThinkStream(msg: ChatMessage, started: number, state: ThinkStreamState): void {
   if (state.pending) {
     if (state.insideThink) {
-      appendReasoningChunk(msg, state.pending, state);
+      appendReasoningChunk(msg, state.pending, started, state);
     } else {
       appendVisibleContent(msg, state.pending, started, state);
     }
@@ -266,12 +276,15 @@ function processSseLine(
   const delta = chunk.choices?.[0]?.delta;
   const rDelta = delta?.reasoning_content || delta?.reasoning || "";
   if (rDelta) {
-    appendReasoningChunk(assistantMsg, rDelta, state);
+    appendReasoningChunk(assistantMsg, rDelta, started, state);
   }
   if (delta?.content) {
     feedContentWithThinkTags(assistantMsg, delta.content, started, state);
   }
   if (delta?.tool_calls) {
+    if (assistantMsg.firstEventMs === undefined && delta.tool_calls.length > 0) {
+      assistantMsg.firstEventMs = Math.round(performance.now() - started);
+    }
     mergeToolCalls(assistantMsg, delta.tool_calls);
   }
   onProgress();
@@ -307,9 +320,14 @@ export async function readChatReply(
       if (errMsg) throw new Error(errMsg);
       const msg = json.choices?.[0]?.message;
       const rText = msg?.reasoning_content || msg?.reasoning || "";
-      if (rText) appendReasoningChunk(assistantMsg, rText, thinkState);
+      if (rText) appendReasoningChunk(assistantMsg, rText, started, thinkState);
       if (msg?.content) feedContentWithThinkTags(assistantMsg, msg.content, started, thinkState);
-      if (msg?.tool_calls) mergeToolCalls(assistantMsg, msg.tool_calls);
+      if (msg?.tool_calls) {
+        if (assistantMsg.firstEventMs === undefined && msg.tool_calls.length > 0) {
+          assistantMsg.firstEventMs = Math.round(performance.now() - started);
+        }
+        mergeToolCalls(assistantMsg, msg.tool_calls);
+      }
       flushThinkStream(assistantMsg, started, thinkState);
       onProgress();
     } else if (res.body) {

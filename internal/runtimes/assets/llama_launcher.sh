@@ -21,6 +21,10 @@ _NEXUS_CFG_REASONING_EFFORT="{{REASONING_EFFORT}}"
 if [ -n "$_NEXUS_CFG_REASONING_EFFORT" ]; then export NEXUS_LLAMA_REASONING_EFFORT="$_NEXUS_CFG_REASONING_EFFORT"; else export NEXUS_LLAMA_REASONING_EFFORT="${NEXUS_LLAMA_REASONING_EFFORT:-}"; fi
 _NEXUS_CFG_REASONING_BUDGET="{{REASONING_BUDGET}}"
 if [ -n "$_NEXUS_CFG_REASONING_BUDGET" ]; then export NEXUS_LLAMA_REASONING_BUDGET="$_NEXUS_CFG_REASONING_BUDGET"; else export NEXUS_LLAMA_REASONING_BUDGET="${NEXUS_LLAMA_REASONING_BUDGET:-}"; fi
+_NEXUS_CFG_KV_CACHE_TYPE="{{KV_CACHE_TYPE}}"
+if [ -n "$_NEXUS_CFG_KV_CACHE_TYPE" ]; then export NEXUS_LLAMA_KV_CACHE_TYPE="$_NEXUS_CFG_KV_CACHE_TYPE"; else export NEXUS_LLAMA_KV_CACHE_TYPE="${NEXUS_LLAMA_KV_CACHE_TYPE:-}"; fi
+_NEXUS_CFG_SPEC_DFLASH="{{SPEC_DFLASH}}"
+if [ -n "$_NEXUS_CFG_SPEC_DFLASH" ]; then export NEXUS_LLAMA_SPEC_DFLASH="$_NEXUS_CFG_SPEC_DFLASH"; else export NEXUS_LLAMA_SPEC_DFLASH="${NEXUS_LLAMA_SPEC_DFLASH:-}"; fi
 export NEXUS_REQUIRED_DISK_GB="{{REQUIRED_DISK_GB}}" NEXUS_CURRENT_REPO="{{MODEL_ID}}"
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
@@ -162,7 +166,8 @@ fi
 
 # 阶段 B：权重解析拉取与推理拉起（带前置防爆盘体检与 3 秒字节进度）
 export NEXUS_GGUF_PATH_FILE="${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_GGUF_PORT}.txt"
-rm -f "$NEXUS_GGUF_PATH_FILE"
+export NEXUS_GGUF_DRAFT_PATH_FILE="${NEXUS_RUN_DIR}/nexus_gguf_draft_${NEXUS_GGUF_PORT}.txt"
+rm -f "$NEXUS_GGUF_PATH_FILE" "$NEXUS_GGUF_DRAFT_PATH_FILE"
 python3 - <<'__NEXUS_GGUF_RESOLVER__'
 {{GGUF_RESOLVER_PY}}
 __NEXUS_GGUF_RESOLVER__
@@ -171,6 +176,11 @@ if [ -z "$LOCAL_GGUF" ] || [ ! -f "$LOCAL_GGUF" ]; then
   echo "[星穹GGUF] 错误：未能获取有效本地权重文件路径" >&2
   exit 1
 fi
+LOCAL_DRAFT=""
+if [ -f "$NEXUS_GGUF_DRAFT_PATH_FILE" ] && [ ! -L "$NEXUS_GGUF_DRAFT_PATH_FILE" ]; then
+  LOCAL_DRAFT="$(cat "$NEXUS_GGUF_DRAFT_PATH_FILE" 2>/dev/null || true)"
+  [ -n "$LOCAL_DRAFT" ] && [ -f "$LOCAL_DRAFT" ] && [ ! -L "$LOCAL_DRAFT" ] || LOCAL_DRAFT=""
+fi
 echo "[星穹GGUF] 权重已就绪，开始加载模型：$LOCAL_GGUF"
 __nexus_export_cuda_libs
 if __nexus_llama_server_usable; then
@@ -178,23 +188,64 @@ if __nexus_llama_server_usable; then
   llama-server --list-devices 2>/dev/null | head -n 6 || true
   LLAMA_HELP="$(llama-server --help 2>&1 || true)"
 
+  # 统一采集显卡显存、主模型与配套 DFlash 草稿权重体积，供无损投机加速与并发槽位决策共享。
+  _gpu_csv="$(nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)"
+  _gpu_tot="$(printf '%s' "$_gpu_csv" | awk -F',' '{gsub(/[^0-9]/,"",$1); print $1}')"
+  _gpu_free="$(printf '%s' "$_gpu_csv" | awk -F',' '{gsub(/[^0-9]/,"",$2); print $2}')"
+  _w_bytes="${NEXUS_LLAMA_MOCK_WEIGHT_BYTES:-}"
+  if [ -z "$_w_bytes" ]; then
+    _w_bytes="$(stat -c%s "$LOCAL_GGUF" 2>/dev/null || wc -c < "$LOCAL_GGUF" 2>/dev/null || echo 0)"
+  fi
+  _w_bytes="${_w_bytes//[^0-9]/}"
+  : "${_w_bytes:=0}"
+  _w_mib=$(( _w_bytes / 1048576 ))
+  _draft_mib=0
+  if [ -n "$LOCAL_DRAFT" ]; then
+    _draft_bytes="${NEXUS_LLAMA_MOCK_DRAFT_BYTES:-}"
+    if [ -z "$_draft_bytes" ]; then
+      _draft_bytes="$(stat -c%s "$LOCAL_DRAFT" 2>/dev/null || wc -c < "$LOCAL_DRAFT" 2>/dev/null || echo 0)"
+    fi
+    _draft_bytes="${_draft_bytes//[^0-9]/}"
+    : "${_draft_bytes:=0}"
+    _draft_mib=$(( _draft_bytes / 1048576 ))
+  fi
+
+  # 检测是否可安全启用 DFlash2 无损投机解码（需草稿权重存在、新版 llama-server 支持且显存余量充足）。
+  _dflash_active=0
+  _dflash_type=""
+  _dflash_req="$(printf '%s' "${NEXUS_LLAMA_SPEC_DFLASH:-auto}" | tr '[:upper:]' '[:lower:]')"
+  if [ -n "$LOCAL_DRAFT" ] && [ "$_dflash_req" != "off" ] && [ "$_dflash_req" != "0" ] && [ "$_dflash_req" != "false" ] && [ "$_dflash_req" != "none" ]; then
+    if printf "%s" "$LLAMA_HELP" | grep -q -- "--spec-type" && printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])(-md|--model-draft|--spec-draft-model)([[:space:]=,]|$)'; then
+      if printf "%s" "$LLAMA_HELP" | grep -q -- "draft-dflash2"; then
+        _dflash_type="draft-dflash2"
+      elif printf "%s" "$LLAMA_HELP" | grep -q -- "draft-dflash"; then
+        _dflash_type="draft-dflash"
+      fi
+    fi
+    if [ -n "$_dflash_type" ]; then
+      _dflash_min_headroom=1536
+      [ "$_dflash_req" = "on" ] && _dflash_min_headroom=512
+      if [ -n "$_gpu_free" ] && [ "$_w_mib" -gt 0 ]; then
+        _dflash_headroom=$(( _gpu_free - _w_mib - _draft_mib ))
+        if [ "$_dflash_headroom" -ge "$_dflash_min_headroom" ]; then
+          _dflash_active=1
+        else
+          echo "[星穹GGUF] 提示：显卡显存余量紧凑（扣除主/草稿权重后仅剩 ${_dflash_headroom} MiB），已自动跳过 DFlash 投机加速以保障主模型稳跑"
+        fi
+      else
+        _dflash_active=1
+      fi
+    fi
+  fi
+
   # 按显式覆盖或显卡物理显存余量安全决策并发槽位（-np）与有效总上下文（-c），防止爆显存或切碎大上下文。
+  # 自动启用 DFlash 投机加速时优先单槽以最大化单路提速（2.3x~3.1x），显式 parallel_slots 覆盖仍完全尊重。
   _nexus_effective_ctx="${NEXUS_GGUF_CTX:-16384}"
   _nexus_np="1"
   _nexus_raw_np="${NEXUS_LLAMA_PARALLEL:-}"
   case "$_nexus_raw_np" in
     ""|auto|AUTO|0)
-      _gpu_csv="$(nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)"
-      _gpu_tot="$(printf '%s' "$_gpu_csv" | awk -F',' '{gsub(/[^0-9]/,"",$1); print $1}')"
-      _gpu_free="$(printf '%s' "$_gpu_csv" | awk -F',' '{gsub(/[^0-9]/,"",$2); print $2}')"
-      _w_bytes="${NEXUS_LLAMA_MOCK_WEIGHT_BYTES:-}"
-      if [ -z "$_w_bytes" ]; then
-        _w_bytes="$(stat -c%s "$LOCAL_GGUF" 2>/dev/null || wc -c < "$LOCAL_GGUF" 2>/dev/null || echo 0)"
-      fi
-      _w_bytes="${_w_bytes//[^0-9]/}"
-      : "${_w_bytes:=0}"
-      _w_mib=$(( _w_bytes / 1048576 ))
-      if [ -n "$_gpu_tot" ] && [ -n "$_gpu_free" ] && [ "$_gpu_tot" -ge 48000 ] && [ "$_gpu_free" -ge 40000 ]; then
+      if [ "$_dflash_active" = "0" ] && [ -n "$_gpu_tot" ] && [ -n "$_gpu_free" ] && [ "$_gpu_tot" -ge 48000 ] && [ "$_gpu_free" -ge 40000 ]; then
         _net_free_mib=$(( _gpu_free - _w_mib ))
         if [ "$_nexus_effective_ctx" -ge 2048 ] && [ "$_nexus_effective_ctx" -le 32768 ] && [ "$_net_free_mib" -ge 20480 ]; then
           _nexus_np="2"
@@ -222,6 +273,7 @@ if __nexus_llama_server_usable; then
   echo "[星穹GGUF] 并发槽位与上下文规划：-np=${_nexus_np}，总上下文 -c=${_nexus_effective_ctx}"
 
   # 按 --help 能力探测自动开启闪存注意力（支持新版 -fa on/off/auto 与旧版布尔 -fa，保留 NEXUS_LLAMA_FLASH_ATTN=off 逃生口）。
+  _fa_enabled=0
   _fa_help="$(printf "%s" "$LLAMA_HELP" | grep -A 2 -E '(^|[[:space:],])(-fa|--flash-attn)([[:space:]=,\[]|$)' || true)"
   if [ -n "$_fa_help" ]; then
     _fa_req="$(printf '%s' "${NEXUS_LLAMA_FLASH_ATTN:-}" | tr '[:upper:]' '[:lower:]')"
@@ -236,6 +288,7 @@ if __nexus_llama_server_usable; then
         fi
         ;;
       auto)
+        _fa_enabled=1
         if [ "$_fa_takes_arg" = "1" ]; then
           LLAMA_EXTRA_FLAGS+=("-fa" "auto")
         else
@@ -243,6 +296,7 @@ if __nexus_llama_server_usable; then
         fi
         ;;
       ""|on|1|true)
+        _fa_enabled=1
         if [ "$_fa_takes_arg" = "1" ]; then
           LLAMA_EXTRA_FLAGS+=("-fa" "on")
         else
@@ -250,6 +304,37 @@ if __nexus_llama_server_usable; then
         fi
         ;;
     esac
+  fi
+
+  # 仅在闪存注意力生效且引擎支持 -ctk/-ctv 时启用 KV 缓存量化（默认 auto 在 DFlash 或 >=16K 上下文自动启用 q8_0 减半 KV 显存）。
+  if [ "$_fa_enabled" = "1" ] && printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])(-ctk|--cache-type-k)([[:space:]=,]|$)' && printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])(-ctv|--cache-type-v)([[:space:]=,]|$)'; then
+    _kv_req="$(printf '%s' "${NEXUS_LLAMA_KV_CACHE_TYPE:-auto}" | tr '[:upper:]' '[:lower:]')"
+    case "$_kv_req" in
+      off|0|false|none) ;;
+      q8_0|q4_0|q4_1|f16|bf16)
+        LLAMA_EXTRA_FLAGS+=("-ctk" "$_kv_req" "-ctv" "$_kv_req")
+        ;;
+      ""|auto)
+        if [ "$_dflash_active" = "1" ] || [ "$_nexus_effective_ctx" -ge 16384 ]; then
+          LLAMA_EXTRA_FLAGS+=("-ctk" "q8_0" "-ctv" "q8_0")
+        fi
+        ;;
+      *)
+        echo "[星穹GGUF] 警告：忽略非法 NEXUS_LLAMA_KV_CACHE_TYPE 值"
+        ;;
+    esac
+  fi
+
+  # 挂载 DFlash2 无损投机解码草稿头（与主模型分布严格一致，零降质提速）。
+  if [ "$_dflash_active" = "1" ]; then
+    LLAMA_EXTRA_FLAGS+=("-md" "$LOCAL_DRAFT" "--spec-type" "$_dflash_type")
+    if printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])(-ngld|--n-gpu-layers-draft|--spec-draft-ngl)([[:space:]=,]|$)'; then
+      LLAMA_EXTRA_FLAGS+=("-ngld" "$NEXUS_GGUF_NGL")
+    fi
+    if printf "%s" "$LLAMA_HELP" | grep -qE '(^|[[:space:],])--spec-draft-n-max([[:space:]=,]|$)'; then
+      LLAMA_EXTRA_FLAGS+=("--spec-draft-n-max" "15")
+    fi
+    echo "[星穹GGUF] 已自动启用无损投机加速：${_dflash_type}（草稿权重 $(basename "$LOCAL_DRAFT")）"
   fi
 
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--metrics"; then

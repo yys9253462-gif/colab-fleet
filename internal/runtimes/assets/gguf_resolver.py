@@ -2,6 +2,8 @@ import contextlib, errno, glob, os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
 EXCLUDE_TOKEN_RE = re.compile(r"(?:^|[/_.-])(?:patch|draft|dflash|lora|adapter|mtp|dspark|eagle|mmproj|vocab|key)(?:$|[/_.-])", re.IGNORECASE)
+DFLASH_TOKEN_RE = re.compile(r"(?:^|[/_.-])dflash(?:$|[/_.-])", re.IGNORECASE)
+DFLASH_PREF_ORDER = ("Q4_0", "Q4_K_M", "Q4_K", "NVFP4", "Q8_0", "BF16")
 SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 MAIN_WEIGHT_MIN_BYTES, TINY_PATCH_MAX_BYTES = 2 * (1024 ** 3), 100 * 1024 * 1024
 FALLBACK_ORDER = ("Q4_K_M", "Q4_K_S", "IQ4_XS", "Q5_K_M", "Q3_K_M", "IQ3_S", "Q2_K", "IQ2_XXS", "UD-IQ1_M", "UD-IQ1_S", "IQ1_S", "IQ1_M", "Q6_K", "Q8_0")
@@ -59,6 +61,17 @@ def select_gguf_files(repo_files, preferred_quant="", file_sizes=None):
             return h["entry_file"], list(h["files"]), (f"{fb}（仓库无 {pref}，已自动回退）" if pref else fb)
     return pool[0]["entry_file"], list(pool[0]["files"]), (f"默认可用主权重（仓库无 {pref}，已自动回退）" if pref else "默认可用主权重")
 
+def select_dflash_draft_file(repo_files, preferred_quant="", file_sizes=None):
+    """在同仓库中匹配非分片、非 mmproj/key 的 DFlash 加速草稿权重，默认 4-bit 紧凑优先，高配显式 Q8_0/BF16 时跟档。"""
+    cands = [(n, int((file_sizes or {}).get(n, 0) or 0)) for raw in repo_files for n in (str(raw or "").strip().replace("\\", "/"),)
+             if n and not n.startswith("/") and ".." not in n.split("/") and n.lower().endswith(".gguf") and not n.lower().endswith(".key.gguf")
+             and not any(t in n.lower() for t in ("mmproj", "imatrix", "projector", "-lora")) and not SHARD_RE.fullmatch(n) and DFLASH_TOKEN_RE.search(n.lower())]
+    if not cands: return ""
+    pref = (preferred_quant or "").strip().upper()
+    order = (("Q8_0",) + DFLASH_PREF_ORDER) if pref in ("Q8_0", "BF16", "F16") else DFLASH_PREF_ORDER
+    cands.sort(key=lambda it: (it[1] if it[1] > 0 else (1 << 60), len(it[0]), it[0].lower()))
+    return next((p for tag in order for p, _ in cands if match_quant(p[:-5], tag, True)), cands[0][0])
+
 def dir_bytes(root_path):
     """统计目录真实磁盘占用字节（POSIX 按 min(st_size, st_blocks*512) 避免稀疏半截文件虚算，跳过软链与锁文件）。"""
     total = 0
@@ -112,13 +125,10 @@ def fmt_progress(dl, tot, spd):
     return f"[下载进度] 已下载 {dl / (1024 ** 3):.2f} GB ｜ 实时速率 {spd_mb:.1f} MB/s (downloading)"
 
 def _has_symlink_in_chain(path):
-    p = Path(path)
-    for cur in (p, *p.parents):
+    for cur in (Path(path), *Path(path).parents):
         try:
-            if cur.is_symlink():
-                return True
-        except OSError:
-            return True
+            if cur.is_symlink(): return True
+        except OSError: return True
     return False
 
 def resolve_default_cache_dir(env=None, uid=None):
@@ -138,8 +148,7 @@ def resolve_default_cache_dir(env=None, uid=None):
 def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
     """全链校验缓存根目录非符号链接、属主一致且无组/他人写权限，按需以 0700 安全创建。"""
     raw = str(raw_path or "").strip()
-    if not raw:
-        raise ValueError("模型缓存根目录为空")
+    if not raw: raise ValueError("模型缓存根目录为空")
     norm = raw.rstrip("/\\") if len(raw) > 1 else raw
     root = Path(norm)
     if not root.is_absolute() or ".." in root.parts or norm.startswith("//") or root in (Path("/"), Path("/tmp")):
@@ -147,50 +156,37 @@ def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
     uid = my_uid if my_uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
     chain = list(reversed((root, *root.parents)))
     for anc in chain:
-        if anc.is_symlink():
-            raise ValueError(f"模型缓存目录链路存在非法符号链接: {anc}")
+        if anc.is_symlink(): raise ValueError(f"模型缓存目录链路存在非法符号链接: {anc}")
         if anc != root and anc.exists() and uid is not None and (anc.lstat().st_mode & 0o1000) == 0 and (anc.lstat().st_mode & 0o002) != 0:
             raise ValueError(f"模型缓存父目录允许他人写入: {anc}")
     if create:
         for d in (p for p in chain if not p.exists()):
-            if d.is_symlink():
-                raise ValueError(f"模型缓存目录存在非法符号链接: {d}")
+            if d.is_symlink(): raise ValueError(f"模型缓存目录存在非法符号链接: {d}")
             d.mkdir(mode=0o700, exist_ok=True)
-            if os.name == "posix":
-                os.chmod(d, 0o700)
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("模型缓存根目录不存在或非合法目录")
+            if os.name == "posix": os.chmod(d, 0o700)
+    if root.is_symlink() or not root.is_dir(): raise ValueError("模型缓存根目录不存在或非合法目录")
     if uid is not None:
         st = root.lstat()
-        if st.st_uid != uid:
-            raise ValueError("模型缓存根目录属主与当前用户不一致")
-        if (st.st_mode & 0o022) != 0:
-            raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
+        if st.st_uid != uid: raise ValueError("模型缓存根目录属主与当前用户不一致")
+        if (st.st_mode & 0o022) != 0: raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
     return root
 
 def _read_pid_file(pidf, my_uid):
     try:
         lst = pidf.lstat()
-        if (lst.st_mode & 0o170000) != 0o100000 or (my_uid is not None and lst.st_uid != my_uid):
-            return "", 0.0
+        if (lst.st_mode & 0o170000) != 0o100000 or (my_uid is not None and lst.st_uid != my_uid): return "", 0.0
         fd = os.open(str(pidf), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-    except OSError:
-        return "", 0.0
+    except OSError: return "", 0.0
     try:
         st, real = os.fstat(fd), isinstance(lst, os.stat_result)
         if (st.st_mode & 0o170000) != 0o100000 or st.st_size > 64 or (real and ((my_uid is not None and st.st_uid != my_uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino))):
             return "", 0.0
         raw = os.read(fd, 32)
-    except OSError:
-        return "", 0.0
-    finally:
-        os.close(fd)
-    try:
-        pid = raw.decode("ascii").strip()
-    except UnicodeDecodeError:
-        return "", 0.0
-    if not (pid.isascii() and pid.isdigit()) or len(pid) > 7:
-        return "", 0.0
+    except OSError: return "", 0.0
+    finally: os.close(fd)
+    try: pid = raw.decode("ascii").strip()
+    except UnicodeDecodeError: return "", 0.0
+    if not (pid.isascii() and pid.isdigit()) or len(pid) > 7: return "", 0.0
     val = int(pid)
     return (str(val), st.st_mtime) if 1 < val <= 4194304 else ("", 0.0)
 
@@ -327,15 +323,12 @@ def _write_path_file_atomic(path_file, payload_text, my_uid=None):
     try:
         with tempfile.NamedTemporaryFile(dir=str(pf.parent), prefix=f".{pf.name}.", suffix=".tmp", delete=False) as tf:
             tmp_path = tf.name
-            if os.name == "posix":
-                os.chmod(tmp_path, 0o600)
+            if os.name == "posix": os.chmod(tmp_path, 0o600)
             tf.write(payload_text.encode("utf-8"))
-        os.replace(tmp_path, pf)
-        tmp_path = None
+        os.replace(tmp_path, pf); tmp_path = None
     finally:
         if tmp_path:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+            with contextlib.suppress(OSError): os.unlink(tmp_path)
 
 def _download_gguf_with_retry(dl_fn, repo_id, selected_files, target_dir, sleep_fn=time.sleep):
     """带 3 轮指数退避与 429/Xet 自动降级标准 HTTP 通道的 GGUF 下载器。"""
@@ -383,10 +376,8 @@ def main():
         raise ValueError("模型缓存子目录属主或权限异常")
     legacy_root = None if raw_cache else legacy_cache_root(my_uid)
     adopt_legacy_dir(legacy_root, target_dir, my_uid)
-    try:
-        import hf_transfer  # noqa: F401
-    except Exception:
-        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+    try: import hf_transfer  # noqa: F401
+    except Exception: os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
     from huggingface_hub import HfApi, snapshot_download
 
     print(f"[星穹GGUF] 正在检索仓库 {repo_id} 的完整文件树与精确大小...", flush=True)
@@ -403,58 +394,58 @@ def main():
             break
         except Exception as exc:
             repo_files, size_map = [], {}
-            if attempt == 0:
-                time.sleep(0.5)
-            else:
-                print(f"[星穹GGUF][警告] 仓库元数据查询失败（{type(exc).__name__}: {str(exc)[:120]}），将回退列表查询并启用保守防爆盘体检", flush=True)
-    if not repo_files:
-        repo_files = list(api.list_repo_files(repo_id=repo_id))
+            if attempt == 0: time.sleep(0.5)
+            else: print(f"[星穹GGUF][警告] 仓库元数据查询失败（{type(exc).__name__}: {str(exc)[:120]}），将回退列表查询并启用保守防爆盘体检", flush=True)
+    if not repo_files: repo_files = list(api.list_repo_files(repo_id=repo_id))
     entry_file, selected_files, label = select_gguf_files(repo_files, quant_tag, file_sizes=size_map or None)
     if not entry_file or not selected_files:
         raise ValueError(f"仓库 {repo_id} 未找到任何可用的主模型 .gguf 权重文件（已自动过滤 mmproj/patch/draft/lora/.key）")
+    draft_path_file, draft_file = (os.environ.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip(), ""
+    if draft_path_file and (os.environ.get("NEXUS_LLAMA_SPEC_DFLASH") or "auto").strip().lower() not in ("off", "0", "false", "none"):
+        draft_file = select_dflash_draft_file(repo_files, quant_tag, file_sizes=size_map or None)
+        if draft_file and draft_file not in selected_files:
+            selected_files = list(selected_files) + [draft_file]
+            print(f"[星穹GGUF] 检测到配套 DFlash 投机加速草稿权重：{draft_file}（将同步拉取以提升推理速度）", flush=True)
     target_dir.mkdir(mode=0o700, exist_ok=True)
     if target_dir.is_symlink() or not target_dir.is_dir() or (my_uid is not None and target_dir.lstat().st_uid != my_uid):
         raise ValueError("模型缓存子目录安全校验失败")
-    if os.name == "posix":
-        os.chmod(target_dir, 0o700)
-    try:
-        _dl_lock_fd = open_dir_lock(target_dir, blocking=True)
-    except ImportError:
-        _dl_lock_fd = None
+    if os.name == "posix": os.chmod(target_dir, 0o700)
+    try: _dl_lock_fd = open_dir_lock(target_dir, blocking=True)
+    except ImportError: _dl_lock_fd = None
 
-    total_bytes = sum(int(size_map.get(f, 0) or 0) for f in selected_files)
-    meta_ok = total_bytes > 0
-    existing_bytes = _safe_existing_bytes(target_dir, [(f, int(size_map.get(f, 0) or 0)) for f in selected_files])
-    remain_needed = max(0, total_bytes - existing_bytes) if meta_ok else 0
-    min_unknown_free = _resolve_unknown_min_free_bytes()
-    need_threshold = int(remain_needed * 1.05) if meta_ok else min_unknown_free
+    def _calc_need(files_list):
+        tb = sum(int(size_map.get(f, 0) or 0) for f in files_list)
+        mok = tb > 0
+        ex = _safe_existing_bytes(target_dir, [(f, int(size_map.get(f, 0) or 0)) for f in files_list])
+        rem = max(0, tb - ex) if mok else 0
+        return tb, mok, rem, (int(rem * 1.05) if mok else _resolve_unknown_min_free_bytes())
+    total_bytes, meta_ok, remain_needed, need_threshold = _calc_need(selected_files)
     if not meta_ok:
-        print(f"[星穹GGUF][警告] 未能获取仓库精确体积元数据，按最低安全余量 {min_unknown_free / (1024 ** 3):.2f} GB 执行防爆盘体检与旧缓存回收", flush=True)
+        print(f"[星穹GGUF][警告] 未能获取仓库精确体积元数据，按最低安全余量 {need_threshold / (1024 ** 3):.2f} GB 执行防爆盘体检与旧缓存回收", flush=True)
     free_bytes = shutil.disk_usage(str(target_dir)).free
     if need_threshold > 0 and free_bytes < need_threshold:
         ensure_safe_cache_root(cache_root_path, my_uid=my_uid, create=False)
         protected = active_protected_dirs(cache_root, "nexus_gguf_path_*.txt")
-        if (t_res := _safe_resolve(target_dir)) is not None:
-            protected.add(t_res)
-        target_dev = target_dir.stat().st_dev
-        same_dev_legacy = legacy_root is not None and legacy_root.stat().st_dev == target_dev
+        if (t_res := _safe_resolve(target_dir)) is not None: protected.add(t_res)
+        same_dev_legacy = legacy_root is not None and legacy_root.stat().st_dev == target_dir.stat().st_dev
         others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"))] if same_dev_legacy else [])
         for root_dir, root_protected in roots:
-            if (root_resolved := _safe_resolve(root_dir)) is None:
-                continue
-            try:
-                sub_entries = list(root_dir.iterdir())
-            except (OSError, RuntimeError):
-                continue
+            if (root_resolved := _safe_resolve(root_dir)) is None: continue
+            try: sub_entries = list(root_dir.iterdir())
+            except (OSError, RuntimeError): continue
             for d in sub_entries:
                 with contextlib.suppress(OSError, RuntimeError):
                     if not d.is_symlink() and d.is_dir():
                         st_d = d.lstat()
-                        if my_uid is None or (st_d.st_uid == my_uid and (st_d.st_mode & 0o002) == 0):
-                            if (d_res := _safe_resolve(d)) is not None and d_res.parent == root_resolved and d_res not in root_protected:
-                                others.append((st_d.st_mtime, d))
+                        if (my_uid is None or (st_d.st_uid == my_uid and (st_d.st_mode & 0o002) == 0)) and (d_res := _safe_resolve(d)) is not None and d_res.parent == root_resolved and d_res not in root_protected:
+                            others.append((st_d.st_mtime, d))
         if reclaim_cache_dirs(others, need_threshold, free_bytes, "[GGUF 下载]", free_fn=lambda: shutil.disk_usage(str(target_dir)).free):
             free_bytes = shutil.disk_usage(str(target_dir)).free
+    if need_threshold > 0 and free_bytes < need_threshold and draft_file and draft_file in selected_files:
+        # 磁盘紧张时优雅放弃 DFlash 草稿头，优先保障主权重正常落地。
+        selected_files = [f for f in selected_files if f != draft_file]; draft_file = ""
+        total_bytes, meta_ok, remain_needed, need_threshold = _calc_need(selected_files)
+        print("[星穹GGUF] 提示：云卡剩余磁盘紧凑，已自动跳过 DFlash 加速草稿头以优先保障主模型下载", flush=True)
     if need_threshold > 0 and free_bytes < need_threshold:
         free_gb = free_bytes / (1024 ** 3)
         if meta_ok:
@@ -479,18 +470,20 @@ def main():
             print(fmt_progress(cur_b, total_bytes, max(0.0, (cur_b - last_b) / max(0.1, cur_t - last_t))), flush=True)
             last_b, last_t = cur_b, cur_t
     mon_thread = threading.Thread(target=_monitor, daemon=True); mon_thread.start()
-    try:
-        _download_gguf_with_retry(snapshot_download, repo_id, selected_files, target_dir)
-    finally:
-        stop_evt.set(); mon_thread.join(timeout=1.0)
+    try: _download_gguf_with_retry(snapshot_download, repo_id, selected_files, target_dir)
+    finally: stop_evt.set(); mon_thread.join(timeout=1.0)
     t_res, entry_raw = _safe_resolve(target_dir), target_dir / entry_file
     local_entry = _safe_resolve(entry_raw)
     if t_res is None or local_entry is None or entry_raw.is_symlink() or not local_entry.is_file():
         raise RuntimeError(f"模型权重下载完成后未找到预期入口文件: {entry_raw}")
     try:
         if os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res): raise RuntimeError("模型入口文件路径越界")
-    except ValueError as exc:
-        raise RuntimeError("模型入口文件路径越界") from exc
+    except ValueError as exc: raise RuntimeError("模型入口文件路径越界") from exc
     _write_path_file_atomic(path_file, str(local_entry), my_uid=my_uid)
+    if draft_path_file and draft_file:
+        draft_raw, local_draft = target_dir / draft_file, _safe_resolve(target_dir / draft_file)
+        if local_draft is not None and not draft_raw.is_symlink() and local_draft.is_file() and os.path.commonpath([str(t_res), str(local_draft)]) == str(t_res):
+            _write_path_file_atomic(draft_path_file, str(local_draft), my_uid=my_uid)
+            print(f"[星穹GGUF] DFlash 加速草稿权重就绪：{local_draft}", flush=True)
     print(f"[星穹GGUF] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{local_entry}", flush=True)
 if __name__ == "__main__": main()

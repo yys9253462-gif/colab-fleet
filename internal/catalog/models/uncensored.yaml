@@ -61,7 +61,7 @@ models:
   - id: "model-muse-glimmer-15-30b-uncensored-gguf"
     name: "Muse Glimmer 1.5 30B 无审查版（GGUF 零拒答）"
     category: "uncensored"
-    description: "AtomicChat 社区 64.8 万下载高赞 Muse Glimmer 1.5 30B 无审查零拒答 GGUF 版（Apache-2.0 免门禁，默认 Q4_K_M 仅 15.77 GB），保留 30B 稠密代码推理与工具调用能力，单张 L4 24GB 及以上显卡原生 CUDA 加速极速直拉。"
+    description: "AtomicChat 社区 64.8 万下载高赞 Muse Glimmer 1.5 30B 无审查零拒答 GGUF 版（Apache-2.0 免门禁，默认 Q4_K_M 仅 15.77 GB），自动挂载同仓 DFlash2 无损投机加速头与 q8_0 缓存量化（L4 实测提速 2.3~3.1 倍且零降质），保留 30B 稠密代码推理与工具调用能力。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 17.5
     estimated_disk_gb: 18

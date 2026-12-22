@@ -122,6 +122,8 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		ReasoningFormat: extractStringParam(mergedParams, recipe.WorkflowJSON, "reasoning_format", ""),
 		ReasoningEffort: extractStringParam(mergedParams, recipe.WorkflowJSON, "reasoning_effort", ""),
 		ReasoningBudget: reasoningBudget,
+		KVCacheType:     extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_type", ""),
+		SpecDFlash:      extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_dflash", ""),
 	})
 }
 

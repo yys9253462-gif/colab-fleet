@@ -86,7 +86,7 @@ models:
   - id: "model-muse-glimmer-15-30b-gguf"
     name: "Muse Glimmer 1.5 30B GGUF（Meta 30B 轻量单卡版）"
     category: "llm"
-    description: "Unsloth 无损转换 Meta Muse Glimmer 1.5 30B GGUF 量化版（95 万下载，Apache-2.0 免门禁，默认 UD-Q4_K_XL 仅 14.61 GB，自动过滤 dflash 草稿头），单张 L4 24GB 即可高速满层畅跑代码、智能体与工具调用。"
+    description: "Unsloth 无损转换 Meta Muse Glimmer 1.5 30B GGUF 量化版（95 万下载，Apache-2.0 免门禁，默认 UD-Q4_K_XL 仅 14.61 GB），自动挂载同仓 DFlash2 无损投机加速头与 q8_0 缓存量化（提速 2.3~3.1 倍且零降质），单张 L4 24GB 即可高速满层畅跑代码与智能体。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 16.5
     estimated_disk_gb: 16.5

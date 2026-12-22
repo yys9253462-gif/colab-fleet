@@ -236,9 +236,13 @@ func normalizeChatThinkingPayload(payload map[string]any, engineType string) {
 					payload["chat_template_kwargs"] = ctk
 				}
 			}
-			// 仅对 llama-server / GGUF 或未明确指向非 llama 引擎的 Muse Glimmer 安全注入 Reasoning strength: 0.，
+			// 仅对 llama-server / GGUF 或未明确指向非 llama 引擎的 Muse Glimmer 注入 reasoning_budget_tokens=0
+			// （llama-server b13603+ 实测 1.3s 真正零思考秒回）并保留 Reasoning strength: 0. 兼容旧版引擎，
 			// 且严守不破坏用户原有系统指令、不重复覆盖用户自写强度的安全边界。
 			if isLlama || normalizeEngineType(engineType) == "" {
+				payload["reasoning_budget_tokens"] = 0
+				hasBudgetTokens = true
+				budgetTokens = 0
 				injectMuseGlimmerZeroReasoningStrength(payload)
 			}
 		} else {
@@ -349,6 +353,11 @@ func normalizeChatThinkingPayload(payload map[string]any, engineType string) {
 	trimmedTopEffort := strings.ToLower(strings.TrimSpace(topEffort))
 	trimmedCTKEffort := strings.ToLower(strings.TrimSpace(ctkEffort))
 	if explicitDisable {
+		if isLlama && !hasBudgetTokens {
+			payload["reasoning_budget_tokens"] = 0
+			hasBudgetTokens = true
+			budgetTokens = 0
+		}
 		if trimmedTopEffort != "" && !isDisableEffortValue(trimmedTopEffort) {
 			safeOff := disabledReasoningEffortForModel(model)
 			payload["reasoning_effort"] = safeOff

@@ -886,7 +886,19 @@ onBeforeUnmount(() => {
               class="flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border/50 pt-1.5 text-[10px] text-nexus-muted"
             >
               <div class="flex flex-wrap items-center gap-2 font-mono tabular-nums">
-                <span v-if="msg.firstTokenMs !== undefined">首字 {{ (msg.firstTokenMs / 1000).toFixed(2) }} 秒</span>
+                <template
+                  v-if="
+                    msg.reasoning &&
+                    msg.firstEventMs !== undefined &&
+                    msg.firstTokenMs !== undefined &&
+                    msg.firstTokenMs - msg.firstEventMs >= 300
+                  "
+                >
+                  <span title="后端输出首个思考词元的真实首包响应时间">首响 {{ (msg.firstEventMs / 1000).toFixed(2) }} 秒</span>
+                  <span title="深度思考结束后正文首字出现时间">正文首字 {{ (msg.firstTokenMs / 1000).toFixed(2) }} 秒</span>
+                </template>
+                <span v-else-if="msg.firstTokenMs !== undefined">首字 {{ (msg.firstTokenMs / 1000).toFixed(2) }} 秒</span>
+                <span v-else-if="msg.firstEventMs !== undefined" title="后端输出首个响应词元时间">首响 {{ (msg.firstEventMs / 1000).toFixed(2) }} 秒</span>
                 <span v-if="msg.latencyMs">总耗时 {{ (msg.latencyMs / 1000).toFixed(2) }} 秒</span>
                 <span v-if="formatSpeedHint(msg)">{{ formatSpeedHint(msg) }}</span>
               </div>

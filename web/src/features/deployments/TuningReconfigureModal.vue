@@ -48,11 +48,21 @@ const THINKING_MODES = [
   { v: "off", l: "关闭秒回" }
 ];
 
+const REASONING_EFFORTS = [
+  { v: "", l: "跟随默认" },
+  { v: "low", l: "轻度（low）" },
+  { v: "medium", l: "均衡（medium）" },
+  { v: "high", l: "深度（high）" },
+  { v: "xhigh", l: "极限（xhigh）" }
+];
+
 const EMPTY_TUNING = {
   preset: "",
   override_client: false,
   temperature: "",
   thinking_mode: "auto",
+  reasoning_effort: "",
+  reasoning_budget: "",
   top_p: "",
   presence_penalty: "",
   max_tokens: "",
@@ -128,7 +138,16 @@ const tuning = reactive({ ...EMPTY_TUNING });
 let applyingChatPreset = false;
 
 watch(
-  () => [tuning.temperature, tuning.thinking_mode, tuning.top_p, tuning.presence_penalty, tuning.max_tokens] as const,
+  () =>
+    [
+      tuning.temperature,
+      tuning.thinking_mode,
+      tuning.reasoning_effort,
+      tuning.reasoning_budget,
+      tuning.top_p,
+      tuning.presence_penalty,
+      tuning.max_tokens
+    ] as const,
   () => {
     if (!applyingChatPreset && protocol.value === "openai-chat" && tuning.preset) {
       tuning.preset = "";
@@ -217,6 +236,9 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
     tuning.override_client = Boolean(rt.override_client);
     tuning.temperature = rt.temperature != null ? String(rt.temperature) : "";
     tuning.thinking_mode = protocol.value === "openai-chat" ? rt.thinking_mode || "auto" : "auto";
+    tuning.reasoning_effort = protocol.value === "openai-chat" ? rt.reasoning_effort || "" : "";
+    tuning.reasoning_budget =
+      protocol.value === "openai-chat" && rt.reasoning_budget != null ? String(rt.reasoning_budget) : "";
     tuning.top_p = rt.top_p != null ? String(rt.top_p) : "";
     tuning.presence_penalty = rt.presence_penalty != null ? String(rt.presence_penalty) : "";
     tuning.max_tokens = rt.max_tokens != null ? String(rt.max_tokens) : "";
@@ -271,9 +293,11 @@ function applyChatPreset(key: "coding" | "balanced" | "creative" | "fast_no_thin
   applyingChatPreset = true;
   try {
     tuning.preset = key;
-    // 切换快捷预设时统一清空非本预设的采样项，防止创意自由的高存在惩罚串入精准代码等模式。
+    // 切换快捷预设时统一清空非本预设的采样项与自定义思考细分项，防止旧参数串入。
     tuning.top_p = "";
     tuning.presence_penalty = "";
+    tuning.reasoning_effort = "";
+    tuning.reasoning_budget = "";
     if (key === "coding") {
       tuning.temperature = "0.2";
       tuning.thinking_mode = "on";
@@ -334,6 +358,18 @@ async function handleSave(): Promise<void> {
       if (protocol.value === "openai-chat") {
         payload.temperature = numOrUndef(tuning.temperature);
         payload.thinking_mode = tuning.thinking_mode !== "auto" ? tuning.thinking_mode : undefined;
+        if (tuning.thinking_mode !== "off") {
+          const cleanEffort = tuning.reasoning_effort.trim().toLowerCase();
+          if (cleanEffort) payload.reasoning_effort = cleanEffort;
+          const rawBudget = String(tuning.reasoning_budget).trim();
+          if (rawBudget !== "") {
+            const parsedBudget = Number(rawBudget);
+            if (!Number.isInteger(parsedBudget) || parsedBudget < -1 || parsedBudget > 131072) {
+              throw new Error("思考词元预算须为 -1 到 131072 之间的整数（-1 不限，0 关闭）");
+            }
+            payload.reasoning_budget = parsedBudget;
+          }
+        }
         payload.top_p = numOrUndef(tuning.top_p);
         payload.presence_penalty = numOrUndef(tuning.presence_penalty);
         payload.max_tokens = numOrUndef(tuning.max_tokens);
@@ -542,6 +578,33 @@ const engineBadgeLabel = computed(() => {
                 </button>
               </div>
             </div>
+          </div>
+          <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
+            <label class="space-y-1">
+              <span class="tuning-label">思考强度档位（无需重启秒生效）</span>
+              <select
+                v-model="tuning.reasoning_effort"
+                :disabled="tuning.thinking_mode === 'off'"
+                class="nexus-input"
+              >
+                <option v-for="item in REASONING_EFFORTS" :key="item.v || 'auto'" :value="item.v">
+                  {{ item.l }}
+                </option>
+              </select>
+            </label>
+            <label class="space-y-1">
+              <span class="tuning-label">思考词元预算（留空跟随 / -1 不限 / 0 关闭）</span>
+              <input
+                v-model="tuning.reasoning_budget"
+                type="number"
+                step="1"
+                min="-1"
+                max="131072"
+                :disabled="tuning.thinking_mode === 'off'"
+                :placeholder="tuning.thinking_mode === 'off' ? '已关闭思考（0 词元秒回）' : '例如 256 或 -1'"
+                class="nexus-input font-mono"
+              />
+            </label>
           </div>
         </template>
 

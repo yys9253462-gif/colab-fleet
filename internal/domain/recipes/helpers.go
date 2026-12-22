@@ -369,6 +369,12 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "reasoning_effort", []string{"low", "medium", "high", "xhigh", "minimal", "none"}); err != nil {
 		return err
 	}
+	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q4_0", "q4_1", "f16", "bf16"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "spec_dflash", []string{"auto", "on", "off"}); err != nil {
+		return err
+	}
 	return nil
 }
 
