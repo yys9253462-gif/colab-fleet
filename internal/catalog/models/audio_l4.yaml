@@ -54,8 +54,8 @@ models:
       health_path: "/v1/models"
       stream_chunked: "on"
       co_resident_group: "tts"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.12~0.22、首包 ~150~260ms、估算并发 4~6 路（SGLang Omni 原生流式，可与 ASR 共卡）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：英文短句合成 11.35s（显存 11.92 GiB，L4 0.65 显存配额；估算并发 4~6 路）"
       vram_ledger: "主权重 1.69 GiB + 自编码声码器/KV 缓冲 3.8 GiB → 约 5.5 GiB（磁盘 16 GB，已跳过 web/* 与 gguf/*）"
       packages: ["huggingface_hub"]
       ignore_patterns: ["web/*", "gguf/*"]
@@ -119,8 +119,8 @@ models:
       max_num_seqs: 8
       stream_chunked: "on"
       co_resident_group: "tts"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.12~0.20、首包 ~160~280ms、估算并发 6~8 路（SGLang Omni 流式；均估算）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：中文短句合成 3.58s（显存 12.17 GiB，SGLang Omni 流式；估算并发 6~8 路）"
       vram_ledger: "权重 2.6 GiB + SGLang Omni 批池(8路) 6.5 GiB + 声码器缓冲 2.4 GiB → 约 11.5 GiB"
       packages: ["huggingface_hub"]
       start_command: "echo '由平台级 SGLang Omni（VoxCPM2 L4 流式并发档）统一拉起 127.0.0.1:{port}'"

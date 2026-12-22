@@ -139,7 +139,7 @@ print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","goog
         exit 1
       fi
     fi
-    if ! "$NEXUS_MM_PY" -c "import comfy_kitchen, comfy_aimdo, aiohttp, yarl, torchsde, alembic, sqlalchemy, kornia, spandrel, blake3, simpleeval, av, pydantic_settings, psutil" >/dev/null 2>&1; then
+    if ! "$NEXUS_MM_PY" -c "import comfy_kitchen, comfy_aimdo, comfyui_frontend_package, aiohttp, yarl, torchsde, alembic, sqlalchemy, kornia, spandrel, blake3, simpleeval, av, pydantic_settings, psutil" >/dev/null 2>&1; then
       echo "[星穹多模态] 正在补装 ComfyUI 无头运行依赖与 comfy-kitchen INT8/W4A8 内核（保护宿主 CUDA torch）..."
       _cf_cfile="$(mktemp "${NEXUS_RUN_DIR}/.cf_c.XXXXXX")"
       "$NEXUS_MM_PY" - "$_cf_cfile" <<'__NEXUS_CF_C__' 2>/dev/null || true
@@ -153,6 +153,7 @@ for n in ("torch", "torchvision", "torchaudio"):
 if lines: open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
 __NEXUS_CF_C__
       "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 -q --upgrade-strategy only-if-needed -c "$_cf_cfile" \
+        "comfyui-frontend-package==1.62.3" "comfyui-workflow-templates==0.11.144" "comfyui-embedded-docs==0.5.21" \
         "comfy-kitchen==0.2.45" "comfy-aimdo==0.6.2" torchsde "aiohttp>=3.11.8" "yarl>=1.18.0" \
         psutil alembic "SQLAlchemy>=2.0.0" "av>=17.1.0" "simpleeval>=1.0.0" blake3 "kornia>=0.7.1" spandrel "pydantic-settings~=2.0"
       rm -f -- "$_cf_cfile" 2>/dev/null || true

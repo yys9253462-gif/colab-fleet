@@ -428,6 +428,15 @@ print("DISK_ALLOW_OK")
 		if strings.Contains(string(comfyRaw), "{PORT}") || strings.Contains(string(comfyRaw), "(PORT)") {
 			t.Fatalf("multimodal_comfyui.py 不得引用未定义全局变量 PORT，须使用 SERVER_PORT")
 		}
+		extSetupRaw, err := embeddedAssetsFS.ReadFile("assets/multimodal_ext_setup.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, wantPkg := range []string{"comfyui_frontend_package", "comfyui-frontend-package==1.62.3", "comfyui-workflow-templates==", "comfyui-embedded-docs=="} {
+			if !strings.Contains(string(extSetupRaw), wantPkg) {
+				t.Fatalf("multimodal_ext_setup.sh 缺少 ComfyUI 必需静态包 %q，否则无头 ComfyUI 启动报 exit=255", wantPkg)
+			}
+		}
 		fullMMPath := filepath.Join(tmpDir, "full_mm.py")
 		if err := os.WriteFile(fullMMPath, []byte(MultimodalServerSource()), 0o600); err != nil {
 			t.Fatal(err)

@@ -122,8 +122,8 @@ models:
       torch_compile: "off"
       teacache: "off"
       l4_tier_status: "ready"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：1MP 8步 Lightning 约 14~22s（2K 约 3 倍；SageAttention 默认关防黑图）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：1MP 8步 Lightning 首图含预热 57.0s（DiT+LoRA+VAE 直驻 13.92 GiB，2K 约 3 倍）"
       vram_ledger: "20B DiT Q4_K_M 12.39 GiB + Lightning LoRA 0.79 GiB + TE(卸载) + VAE 0.24 GiB → L4 峰值约 18.0 GiB"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "gguf", "peft", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       allow_patterns: ["qwen-image-2512-Q4_K_M.gguf"]
