@@ -263,4 +263,151 @@ print("S72_MM_COMFY_GGUF_OK")
 			t.Fatalf("CUDA 13 -> cu130 实跑校验失败: err=%v out=%s", rErr, string(out))
 		}
 	})
+
+	t.Run("S72b_磁盘预检白名单_GGUF基座配置与SGLangOmni24G显存封顶", func(t *testing.T) {
+		pyBin := requirePythonForTest(t)
+		bashBin := findBashForR29Test(t)
+
+		// 1. 验证 Qwen-Image 2512 GGUF 加载器显式携带 config=base_repo 与 subfolder="transformer"
+		l4Src, err := embeddedAssetsFS.ReadFile("assets/multimodal_l4_opts.py")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(l4Src), "config=base_repo,") || !strings.Contains(string(l4Src), `subfolder="transformer"`) {
+			t.Fatalf("multimodal_l4_opts.py 缺少 QwenImageTransformer2DModel.from_single_file 的 config/subfolder 参数")
+		}
+
+		// 2. 验证 disk_reclaim.sh 的 _calc_remote_repo_bytes 严格遵守 allow_pats 白名单，杜绝多合一仓库按 300GB+ 误拦截
+		drRaw, err := embeddedAssetsFS.ReadFile("assets/disk_reclaim.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		drText := string(drRaw)
+		startIdx := strings.Index(drText, "def _calc_remote_repo_bytes(")
+		endIdx := strings.Index(drText, "is_gguf_bucket = ")
+		if startIdx < 0 || endIdx <= startIdx {
+			t.Fatalf("disk_reclaim.sh 未找到 _calc_remote_repo_bytes 定义")
+		}
+		fnCode := "import fnmatch, types\n" + drText[startIdx:endIdx] + `
+sibs = [
+    types.SimpleNamespace(rfilename="diffusion_models/ming_image_0.2_design_int8_convrot.safetensors", size=6 * 1024**3),
+    types.SimpleNamespace(rfilename="text_encoders/ming_image_0.2_ling_mini_2.0_w4a8.safetensors", size=12 * 1024**3),
+    types.SimpleNamespace(rfilename="vae/ming_image_vae_bf16.safetensors", size=250 * 1024**2),
+    types.SimpleNamespace(rfilename="text_encoders/ming_image_0.1_ling_mini_2.0_bf16.safetensors", size=34 * 1024**3),
+    types.SimpleNamespace(rfilename="diffusion_models/ming_image_0.1_design_bf16.safetensors", size=12 * 1024**3),
+]
+allow = [
+    "diffusion_models/ming_image_0.2_design_int8_convrot.safetensors",
+    "text_encoders/ming_image_0.2_ling_mini_2.0_w4a8.safetensors",
+    "vae/ming_image_vae_bf16.safetensors",
+]
+got = _calc_remote_repo_bytes(sibs, is_gguf=False, ignore_pats=[], allow_pats=allow)
+want = 6 * 1024**3 + 12 * 1024**3 + 250 * 1024**2
+assert got == want, f"allow_pats 体积核算错误: got={got} want={want}"
+# 同时核对单文件 GGUF 白名单不被 >1 gguf 分支清零
+gguf_sibs = [
+    types.SimpleNamespace(rfilename="qwen-image-2512-Q4_K_M.gguf", size=13 * 1024**3),
+    types.SimpleNamespace(rfilename="qwen-image-2512-Q8_0.gguf", size=22 * 1024**3),
+]
+assert _calc_remote_repo_bytes(gguf_sibs, is_gguf=False, allow_pats=["qwen-image-2512-Q4_K_M.gguf"]) == 13 * 1024**3
+print("DISK_ALLOW_OK")
+`
+		cmdPy := exec.Command(pyBin, "-c", fnCode)
+		outPy, errPy := cmdPy.CombinedOutput()
+		if errPy != nil || !strings.Contains(string(outPy), "DISK_ALLOW_OK") {
+			t.Fatalf("disk_reclaim.sh 白名单体积估算实跑失败: err=%v out=%s", errPy, string(outPy))
+		}
+
+		// 3. 真实在 bash 下测试 multimodal_sglang_launch.sh 在 23034 MiB L4 显卡上对 zonos3_mini / ming3_tts / fish_s2_pro 的参数注入
+		sglRaw, err := embeddedAssetsFS.ReadFile("assets/multimodal_sglang_launch.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpDir := t.TempDir()
+		fakeBin := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeSgl := filepath.Join(fakeBin, "sgl-omni")
+		fakeSglBody := "#!/usr/bin/env bash\nif [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--help\" ]; then\n  printf '\\033[36m--model-name\\033[0m <str>\\n'\n  exit 0\nfi\nprintf 'ARGS:%s\\n' \"$*\"\n"
+		if err := os.WriteFile(fakeSgl, []byte(fakeSglBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeNv := filepath.Join(fakeBin, "nvidia-smi")
+		if err := os.WriteFile(fakeNv, []byte("#!/usr/bin/env bash\necho 23034\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			kind      string
+			repo      string
+			wantParts []string
+		}{
+			{
+				kind: "zonos3_mini",
+				repo: "Zyphra/ZONOS3-Mini",
+				wantParts: []string{
+					"--config ", "sgl_zonos3_8090.yaml",
+					"--tts_engine.factory.max_running_requests 8",
+					"--tts_engine.engine.cuda_graph_max_bs 8",
+					"--model-name Zyphra/ZONOS3-Mini",
+				},
+			},
+			{
+				kind: "ming3_tts",
+				repo: "inclusionAI/Ming-3.0-tts-0.5B",
+				wantParts: []string{
+					"--preprocessing.gpu null",
+					"--tts_engine.engine.mem_fraction_static 0.35",
+					"--tts_engine.engine.max_running_requests 8",
+					"--model-name inclusionAI/Ming-3.0-tts-0.5B",
+				},
+			},
+			{
+				kind: "fish_s2_pro",
+				repo: "fishaudio/s2-pro",
+				wantParts: []string{
+					"--preprocessing.gpu null",
+					"--preprocessing.total_reserve_bytes null",
+					"--tts_engine.engine.mem_fraction_static 0.55",
+					"--tts_engine.engine.max_running_requests 4",
+					"--model-name fishaudio/s2-pro",
+				},
+			},
+		} {
+			runDir := filepath.Join(tmpDir, "run-"+tc.kind)
+			if err := os.MkdirAll(runDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := "set -e\n" + string(sglRaw) + "\n"
+			cmdSh := exec.Command(bashBin, "--noprofile", "--norc", "-s")
+			cmdSh.Stdin = strings.NewReader(script)
+			cmdSh.Env = append(os.Environ(),
+				"PATH="+fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"NEXUS_USE_ISOLATED_VENV=1",
+				"NEXUS_ENV_ROOT="+tmpDir,
+				"NEXUS_MM_PY="+pyBin,
+				"NEXUS_RUN_DIR="+runDir,
+				"NEXUS_MM_LOCAL_DIR=/tmp/fake_model",
+				"NEXUS_MM_PORT=8090",
+				"NEXUS_MM_PIPELINE_KIND="+tc.kind,
+				"NEXUS_MM_REPO="+tc.repo,
+			)
+			outSh, errSh := cmdSh.CombinedOutput()
+			if errSh != nil {
+				t.Fatalf("sglang 启动片段实跑失败 (%s): err=%v out=%s", tc.kind, errSh, string(outSh))
+			}
+			gotStr := string(outSh)
+			for _, w := range tc.wantParts {
+				if !strings.Contains(gotStr, w) {
+					t.Errorf("%s 渲染命令缺少 %q，实际输出:\n%s", tc.kind, w, gotStr)
+				}
+			}
+			if tc.kind == "zonos3_mini" {
+				cfgBytes, cErr := os.ReadFile(filepath.Join(runDir, "sgl_zonos3_8090.yaml"))
+				if cErr != nil || !strings.Contains(string(cfgBytes), "config_cls: Zonos3PipelineConfig") {
+					t.Errorf("zonos3_mini 未生成 Zonos3PipelineConfig YAML: err=%v body=%q", cErr, string(cfgBytes))
+				}
+			}
+		}
+	})
 }

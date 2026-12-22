@@ -239,16 +239,21 @@ for sdir in scan_dirs:
                 if mid:
                     _protect_model_id(mid)
 
-def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=()):
-    """按实际会拉取的文件估算远端体积：GGUF 桶或多量化 .gguf 仓严禁累加全仓（只下载单个量化档位），多模态仓按 ignore_patterns 剔除已排除文件。"""
+def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=(), allow_pats=()):
+    """按实际会拉取的文件估算远端体积：GGUF 桶或多量化 .gguf 仓严禁累加全仓（只下载单个量化档位），多模态仓严格按 allow_patterns 白名单与 ignore_patterns 黑名单过滤。"""
     if is_gguf or not siblings:
         return 0
     gguf_cnt = 0
     tot = 0
+    allows = [p.strip() for p in (allow_pats or ()) if p and p.strip()]
     pats = [p.strip() for p in (ignore_pats or ()) if p and p.strip()]
     for _sib in siblings:
         fn = str(getattr(_sib, "rfilename", None) or "").strip()
-        if fn.lower().endswith(".gguf"):
+        if fn and allows:
+            base = fn.rsplit("/", 1)[-1]
+            if not any(fnmatch.fnmatch(fn, pat) or fnmatch.fnmatch(base, pat) for pat in allows):
+                continue
+        if fn.lower().endswith(".gguf") and not allows:
             gguf_cnt += 1
             if gguf_cnt > 1:
                 return 0
@@ -263,13 +268,14 @@ def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=()):
     return tot
 
 is_gguf_bucket = bool((os.environ.get("NEXUS_GGUF_REPO") or os.environ.get("NEXUS_GGUF_QUANT") or "").strip())
+allow_pats = [p.strip() for p in (os.environ.get("NEXUS_MM_ALLOW_PATTERNS") or "").split(",") if p.strip()]
 ignore_pats = [p.strip() for p in (os.environ.get("NEXUS_MM_IGNORE_PATTERNS") or "").split(",") if p.strip()]
 remote_bytes = 0
 if not is_gguf_bucket and repo and "/" in repo and req_gb < 50000:
     try:
         from huggingface_hub import HfApi
         _info = HfApi().repo_info(repo_id=repo, files_metadata=True, timeout=5)
-        remote_bytes = _calc_remote_repo_bytes(getattr(_info, "siblings", None) or [], is_gguf=False, ignore_pats=ignore_pats)
+        remote_bytes = _calc_remote_repo_bytes(getattr(_info, "siblings", None) or [], is_gguf=False, ignore_pats=ignore_pats, allow_pats=allow_pats)
     except Exception:
         remote_bytes = 0
 req_bytes = max(int(req_gb * (1024 ** 3)), remote_bytes)

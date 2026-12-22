@@ -111,7 +111,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	}
 
 	healthPath := "/v1/models"
-	if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3PipelineOrModel(dep.ModelName, dep.Params, nil) {
+	if dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(dep.ModelName, dep.Params, nil) {
 		healthPath = "/health"
 	}
 	var speedEngine string
@@ -162,7 +162,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if readyAt != "" || dep.Status == "running" || dep.Status == "deployed" {
 		parsed.StartupProgress = nil
 	}
-	allowUnidentifiedHTTP200 := strings.EqualFold(dep.EngineType, "custom") || isDrama3PipelineOrModel(dep.ModelName, dep.Params, nil)
+	allowUnidentifiedHTTP200 := strings.EqualFold(dep.EngineType, "custom") || isSGLangOmniPipelineOrModel(dep.ModelName, dep.Params, nil)
 	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, allowUnidentifiedHTTP200)
 	nextStatus := dep.Status
 	shouldResetFails := false

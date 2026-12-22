@@ -245,6 +245,8 @@ def _load_l4_gguf_image_pipeline(model_dir: str, dtype: Any, torch_mod: Any) -> 
     print(f"[星穹多模态] 正在通过原生 Diffusers GGUF 加载主干 {gguf_file.name} 并装配配套组件 {base_repo}...", flush=True)
     transformer = QwenImageTransformer2DModel.from_single_file(
         str(gguf_file),
+        config=base_repo,
+        subfolder="transformer",
         quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
         torch_dtype=dtype,
     )

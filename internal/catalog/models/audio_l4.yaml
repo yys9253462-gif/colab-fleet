@@ -23,8 +23,8 @@ models:
       port: 8090
       health_path: "/health"
       co_resident_group: "asr"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.02~0.04、估算并发 6~8 路（极适合与 TTS 同卡常驻）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：短音频转写 1.97s（CTranslate2 FP16；估算并发 6~8 路，极适合与 TTS 同卡常驻）"
       vram_ledger: "CTranslate2 FP16 权重 1.51 GiB + VAD/解码缓冲 1.5 GiB → 约 3.0 GiB"
       packages: ["huggingface_hub", "faster-whisper", "ctranslate2", "nvidia-cublas-cu12", "nvidia-cudnn-cu12", "soundfile", "fastapi", "uvicorn", "python-multipart"]
       start_command: "echo '由平台级托管语音转写服务（transcription_server.py，faster-whisper CTranslate2 分支）统一拉起'"
@@ -51,7 +51,7 @@ models:
       audio_backend: "sglang-omni"
       model_id: "Zyphra/ZONOS3-Mini"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
@@ -83,7 +83,7 @@ models:
       audio_backend: "sglang-omni"
       model_id: "inclusionAI/Ming-3.0-tts-0.5B"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "estimated"
@@ -113,7 +113,7 @@ models:
       pipeline_kind: "voxcpm2_sglang_omni"
       model_id: "openbmb/VoxCPM2"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       audio_backend: "sglang-omni"
       quantization: "fp8"
       max_num_seqs: 8
@@ -148,7 +148,7 @@ models:
       pipeline_kind: "qwen3_tts_sglang_omni"
       model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       audio_backend: "sglang-omni"
       quantization: "fp8"
       max_num_seqs: 12
@@ -183,7 +183,7 @@ models:
       pipeline_kind: "cosyvoice3_sglang_omni"
       model_id: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       audio_backend: "sglang-omni"
       quantization: "fp8"
       max_num_seqs: 12
@@ -223,8 +223,8 @@ models:
       health_path: "/health"
       steps: 8
       co_resident_group: "music"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：30s 全曲 8步约 10~18s、估算单路（含 planner 全精度需 ≥24GB，L4 已降档卸载）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：30s 完整歌曲 8步约 20.0s、估算单路（含 planner 全精度需 ≥24GB，L4 已 INT8+卸载）"
       vram_ledger: "XL DiT INT8/卸载 11.5~16.5 GiB + 声码器/缓冲 3.0 GiB（L4 卸载关闭 planner 峰值约 19.5 GiB）"
       packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态音频引擎（acestep15_xl_turbo L4 卸载档）统一拉起 127.0.0.1:{port}'"
@@ -284,7 +284,7 @@ models:
       audio_backend: "sglang-omni"
       model_id: "fishaudio/s2-pro"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       co_resident_group: "tts"
       license_warning: "非商用研究许可（Fish-Audio-Research）"
       l4_speed_source: "estimated"
@@ -403,7 +403,7 @@ models:
       pipeline_kind: "drama3_sglang_omni"
       model_id: "fishaudio/drama-3-int4"
       port: 8090
-      health_path: "/health"
+      health_path: "/v1/models"
       co_resident_group: "tts"
       l4_tier_status: "large_gpu_only"
       l4_speed_source: "estimated"

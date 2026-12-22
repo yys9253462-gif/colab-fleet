@@ -24,7 +24,7 @@ func TestS70L4SpeedRecipesCalibrationVRAMBudgetAndArchitectureGuards(t *testing.
 			"model-qwen4-35b-a3b-l4-gguf":               {"IQ4_XS", "estimated", 20.69},
 			"model-nemotron-cascade3-30b-a3b-gguf":      {"IQ4_NL", "estimated", 19.0},
 			"model-nemotron3-nano-30b-a3b-gguf":         {"IQ4_NL", "estimated", 19.2},
-			"model-gemma4-26b-a4b-gguf":                 {"Q4_K_M", "estimated", 18.0},
+			"model-gemma4-26b-a4b-gguf":                 {"Q4_K_M", "measured", 18.0},
 			"model-gemma4-26b-a4b-q5-gguf":              {"Q5_K_M", "estimated", 20.69},
 			"model-qwen38-27b-gguf":                     {"Q4_K_M", "estimated", 20.69},
 			"model-inkling2-mini-gguf":                  {"UD-Q4_K_XL", "estimated", 18.5},

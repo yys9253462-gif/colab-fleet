@@ -164,8 +164,8 @@ models:
       torch_compile: "off"
       teacache: "off"
       l4_tier_status: "ready"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：1MP diffusers 9步(CFG=0) / ComfyUI 8步(CFG=1) 约 6~10s（2K 约 3 倍）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：1MP diffusers 9步热推理约 18.1s（DiT+VAE 直驻仅卸载编码器；2K 约 3 倍）"
       vram_ledger: "社区 unsloth FP8 DiT 5.86 GiB + TE FP8 4.83 GiB(卸载) + VAE 0.31 GiB → L4 峰值约 13.5 GiB（GGUF Q8_0 6.73 GiB 可选）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"

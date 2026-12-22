@@ -234,9 +234,9 @@ models:
       spec_mode: "off"
       n_cpu_moe: "auto"
       uncensored_lora: "off"
-      l4_speed_source: "estimated"
-      l4_speed_label: "估算 42–58 tok/s（A4B 全 GPU 300GB/s 带宽测算）"
-      l4_ttft_label: "估算首字 <0.7s"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：56.1 tok/s（全 GPU Q4_K_M，挂载无审查 LoRA 仍达 56+ tok/s）"
+      l4_ttft_label: "Colab L4 实测首字 1.13s"
       vram_ledger: "权重 15.78G(Q4_K_M) + KV(32K 0.37G / 64K 0.63G / 128K 1.13G) → 64K 17.1G / 128K 17.6G"
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_gemma4_26b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_26b_{port}.log"

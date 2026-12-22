@@ -253,7 +253,7 @@ func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIn
 	}
 
 	healthPath := "/v1/models"
-	if intent.Protocol != string(catalog.ProtocolChat) && !isDrama3PipelineOrModel(intent.ModelName, intent.Params, nil) {
+	if intent.Protocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(intent.ModelName, intent.Params, nil) {
 		healthPath = "/health"
 	}
 	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
@@ -349,8 +349,8 @@ func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIn
 		}
 	}
 
-	// 远端确有目标进程存活：复用 classifyLiveStage 判定状态，非 custom/非 Drama 3 未报告目标模型前保持 starting 且不写 ready_at。
-	allowUnidentified := strings.EqualFold(intent.EngineType, "custom") || isDrama3PipelineOrModel(intent.ModelName, intent.Params, nil)
+	// 远端确有目标进程存活：复用 classifyLiveStage 判定状态，非 custom/非 SGLang Omni 未报告目标模型前保持 starting 且不写 ready_at。
+	allowUnidentified := strings.EqualFold(intent.EngineType, "custom") || isSGLangOmniPipelineOrModel(intent.ModelName, intent.Params, nil)
 	_, _, stageReady, _ := classifyLiveStage(parsed, intent.ModelName, allowUnidentified)
 	status := "starting"
 	readyAt := ""

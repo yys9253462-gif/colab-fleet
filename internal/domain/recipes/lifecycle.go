@@ -543,7 +543,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			if !oldKilled && port == oldPort && !strings.EqualFold(strings.TrimSpace(modelName), strings.TrimSpace(dep.ModelName)) {
 				probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				hp := "/v1/models"
-				if dep.TuningProtocol != string(catalog.ProtocolChat) && !isDrama3PipelineOrModel(modelName, mergedParams, rec.WorkflowJSON) {
+				if dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(modelName, mergedParams, rec.WorkflowJSON) {
 					hp = "/health"
 				}
 				if pScript, pErr := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{Port: port, HealthPath: hp}); pErr == nil {

@@ -573,6 +573,29 @@ func isDrama3PipelineOrModel(model string, params, workflow map[string]any) bool
 	return isDrama3ModelName(model)
 }
 
+// isSGLangOmniPipelineOrModel 识别全部由 SGLang Omni 承载的音频部署（Drama 3 / ZONOS3-Mini /
+// Ming-3.0-tts / Fish S2-Pro / VoxCPM2 L4 / Qwen3-TTS L4 / Fun-CosyVoice3 L4）。
+// SGLang Omni 的 /health 仅返回 {"status":"healthy"} 而不携带 model 字段，/v1/models 才返回 --model-name；
+// 因此探活契约必须统一走 /v1/models 并在回退 /health 200 时允许无 model 字段就绪确认。
+func isSGLangOmniPipelineOrModel(model string, params, workflow map[string]any) bool {
+	if isDrama3PipelineOrModel(model, params, workflow) {
+		return true
+	}
+	backend := strings.ToLower(strings.TrimSpace(extractStringParam(params, workflow, "audio_backend", "")))
+	if backend == "sglang-omni" {
+		return true
+	}
+	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, workflow, "pipeline_kind", "")))
+	switch pk {
+	case "zonos3_mini", "ming3_tts", "fish_s2_pro",
+		"voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "cosyvoice3_sglang_omni":
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(low, "zonos3") || strings.Contains(low, "ming-3.0-tts") ||
+		strings.Contains(low, "fishaudio/s2-pro") || strings.HasSuffix(low, "/s2-pro")
+}
+
 // isBelowSM80GPU 识别算力低于 Ampere（Compute Capability < 8.0）的显卡型号（T4/V100/P100/P40/P4/K80/M40/M60/RTX 20xx/Quadro RTX 等），
 // 用于统一阻断依赖 sm_80+ 的 FP8 量化与 Fish Audio Drama 3 INT4（GPTQ-Marlin）等硬件不兼容组合。
 func isBelowSM80GPU(gpuType string) bool {
