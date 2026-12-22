@@ -1,7 +1,10 @@
 package recipes
 
 import (
+	"context"
 	"testing"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // TestS72bSGLangOmniProbeContract 验证全部 7 款 SGLang Omni 音频引擎在探活阶段统一识别为
@@ -69,6 +72,26 @@ func TestS72bSGLangOmniProbeContract(t *testing.T) {
 	} {
 		if isSGLangOmniPipelineOrModel(tc.model, tc.params, nil) {
 			t.Errorf("普通模型 %s 不应被误识别为 SGLang Omni", tc.model)
+		}
+	}
+
+	// 5. 验证空 params={} 默认一键部署 model-voxcpm2-l4 / model-qwen3-tts-l4 / model-cosyvoice3-l4 时，
+	//    经由 recipeWorkflowForProbe 补全配方工作流后必须准确识别为 SGLang Omni，杜绝探活卡死「等待模型确认」。
+	svc, _, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
+	for _, tc := range []struct {
+		recipeID string
+		model    string
+		wantSGL  bool
+	}{
+		{"model-voxcpm2-l4", "openbmb/VoxCPM2", true},
+		{"model-qwen3-tts-l4", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", true},
+		{"model-cosyvoice3-l4", "FunAudioLLM/Fun-CosyVoice3-0.5B-2512", true},
+		{"model-voxcpm2", "openbmb/VoxCPM2", false},
+	} {
+		wf := svc.recipeWorkflowForProbe(context.Background(), tc.recipeID)
+		got := isSGLangOmniPipelineOrModel(tc.model, map[string]any{}, wf)
+		if got != tc.wantSGL {
+			t.Errorf("空 params 探活识别错误 recipe=%s model=%s: got=%v want=%v wf=%v", tc.recipeID, tc.model, got, tc.wantSGL, wf)
 		}
 	}
 }

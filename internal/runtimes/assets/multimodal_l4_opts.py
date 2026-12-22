@@ -256,6 +256,9 @@ def _load_l4_gguf_image_pipeline(model_dir: str, dtype: Any, torch_mod: Any) -> 
         torch_dtype=dtype,
         ignore_patterns=["transformer/*"],
     )
+    # 必须先完成 LoRA 挂载与优化参数注入，再挂载 CPU 卸载钩子或部分常驻，
+    # 否则 GGUF 量化层无法 fuse_lora 时新增的 LoRA 权重将滞留 CPU 引发 cuda:0/cpu 设备不一致崩溃。
+    _apply_l4_image_optimizations(pipe, MODEL_ID, "qwen_image_2512_gguf")
     if torch_mod.cuda.is_available():
         free_gb = 0.0
         try:
@@ -267,7 +270,6 @@ def _load_l4_gguf_image_pipeline(model_dir: str, dtype: Any, torch_mod: Any) -> 
                 pipe.enable_model_cpu_offload()
             else:
                 pipe.to("cuda")
-    _apply_l4_image_optimizations(pipe, MODEL_ID, "qwen_image_2512_gguf")
     return pipe, "qwen_image_2512_gguf"
 
 

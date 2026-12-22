@@ -249,12 +249,12 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str) -> Tuple[Any, st
             weights["upsampler"] = ""
     run_dir = Path((os.environ.get("NEXUS_RUN_DIR") or "/tmp").strip() or "/tmp")
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out_dir = run_dir / f"comfy_out_{PORT}"
-    tmp_dir = run_dir / f"comfy_tmp_{PORT}"
+    out_dir = run_dir / f"comfy_out_{SERVER_PORT}"
+    tmp_dir = run_dir / f"comfy_tmp_{SERVER_PORT}"
     for d in (out_dir, tmp_dir):
         d.mkdir(mode=0o700, exist_ok=True)
-    inner_port = _pick_comfy_loopback_port(PORT)
-    yaml_path = run_dir / f"comfy_paths_{PORT}.yaml"
+    inner_port = _pick_comfy_loopback_port(SERVER_PORT)
+    yaml_path = run_dir / f"comfy_paths_{SERVER_PORT}.yaml"
     yaml_text = (
         "nexus_mm:\n"
         f"    base_path: {json.dumps(str(Path(model_dir).resolve()), ensure_ascii=False)}\n"
@@ -263,7 +263,7 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str) -> Tuple[Any, st
         "    vae: vae\n"
     )
     yaml_path.write_text(yaml_text, encoding="utf-8")
-    log_path = run_dir / f"nexus_comfy_{PORT}.log"
+    log_path = run_dir / f"nexus_comfy_{SERVER_PORT}.log"
     cmd = [
         sys.executable, str(comfy_dir / "main.py"),
         "--listen", "127.0.0.1", "--port", str(inner_port),

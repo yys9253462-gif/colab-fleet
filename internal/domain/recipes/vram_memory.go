@@ -1,6 +1,7 @@
 package recipes
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"strings"
@@ -594,6 +595,19 @@ func isSGLangOmniPipelineOrModel(model string, params, workflow map[string]any) 
 	low := strings.ToLower(strings.TrimSpace(model))
 	return strings.Contains(low, "zonos3") || strings.Contains(low, "ming-3.0-tts") ||
 		strings.Contains(low, "fishaudio/s2-pro") || strings.HasSuffix(low, "/s2-pro")
+}
+
+// recipeWorkflowForProbe 按 recipeID 查找对应配方工作流定义，
+// 使默认空 params 部署（如 model-voxcpm2-l4 / model-qwen3-tts-l4 / model-cosyvoice3-l4）也能准确识别 SGLang Omni 探活契约。
+func (s *Service) recipeWorkflowForProbe(ctx context.Context, recipeID string) map[string]any {
+	id := strings.TrimSpace(recipeID)
+	if id == "" || s == nil {
+		return nil
+	}
+	if rec, err := s.GetRecipe(ctx, id); err == nil {
+		return rec.WorkflowJSON
+	}
+	return nil
 }
 
 // isBelowSM80GPU 识别算力低于 Ampere（Compute Capability < 8.0）的显卡型号（T4/V100/P100/P40/P4/K80/M40/M60/RTX 20xx/Quadro RTX 等），

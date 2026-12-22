@@ -40,8 +40,8 @@ elif [ "$SGL_KIND" = "zonos3_mini" ]; then
   _nexus_write_sgl_cfg "$SGL_CFG" "Zonos3PipelineConfig" "$NEXUS_MM_LOCAL_DIR"
   SGL_ARGS+=(--config "$SGL_CFG" --host 127.0.0.1 --port "$NEXUS_MM_PORT")
   if [ "$_sgl_is_24g" = "1" ]; then
-    echo "[星穹音频] 检测到 24GB 级显卡（${_sgl_tot_mib} MiB），自动为 ZONOS3-Mini 收缩批池上限以防显存溢出"
-    SGL_ARGS+=(--tts_engine.factory.max_running_requests 8 --tts_engine.engine.cuda_graph_max_bs 8)
+    echo "[星穹音频] 检测到 24GB 级显卡（${_sgl_tot_mib} MiB），自动为 ZONOS3-Mini 调整引擎显存配额至 0.65 并收缩批池上限以防 KV 缓存不足"
+    SGL_ARGS+=(--tts_engine.gpu_memory_fraction 0.65 --tts_engine.factory.max_running_requests 8 --tts_engine.engine.cuda_graph_max_bs 8)
   fi
 elif [ "$SGL_KIND" = "ming3_tts" ]; then
   SGL_ARGS+=(--model-path "$NEXUS_MM_LOCAL_DIR" --host 127.0.0.1 --port "$NEXUS_MM_PORT")

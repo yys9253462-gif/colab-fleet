@@ -347,6 +347,7 @@ print("DISK_ALLOW_OK")
 				repo: "Zyphra/ZONOS3-Mini",
 				wantParts: []string{
 					"--config ", "sgl_zonos3_8090.yaml",
+					"--tts_engine.gpu_memory_fraction 0.65",
 					"--tts_engine.factory.max_running_requests 8",
 					"--tts_engine.engine.cuda_graph_max_bs 8",
 					"--model-name Zyphra/ZONOS3-Mini",
@@ -408,6 +409,69 @@ print("DISK_ALLOW_OK")
 					t.Errorf("zonos3_mini 未生成 Zonos3PipelineConfig YAML: err=%v body=%q", cErr, string(cfgBytes))
 				}
 			}
+		}
+
+		// 4. 验证 _load_l4_gguf_image_pipeline 必须先执行 _apply_l4_image_optimizations（加载 LoRA）再挂 CPU offload，
+		//    且完整拼接的 MultimodalServer() 中 _load_comfy_image_pipeline 不存在未定义全局符号（杜绝 PORT NameError）。
+		l4Str := string(l4Src)
+		fnPos := strings.Index(l4Str, "def _load_l4_gguf_image_pipeline(")
+		fnBody := l4Str[fnPos:]
+		optPos := strings.Index(fnBody, "_apply_l4_image_optimizations(")
+		offPos := strings.Index(fnBody, "enable_model_cpu_offload")
+		if optPos < 0 || offPos < 0 || optPos > offPos {
+			t.Fatalf("_load_l4_gguf_image_pipeline 必须先加载 LoRA 优化再启用 CPU offload: opt=%d off=%d", optPos, offPos)
+		}
+		comfyRaw, err := embeddedAssetsFS.ReadFile("assets/multimodal_comfyui.py")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(comfyRaw), "{PORT}") || strings.Contains(string(comfyRaw), "(PORT)") {
+			t.Fatalf("multimodal_comfyui.py 不得引用未定义全局变量 PORT，须使用 SERVER_PORT")
+		}
+		fullMMPath := filepath.Join(tmpDir, "full_mm.py")
+		if err := os.WriteFile(fullMMPath, []byte(MultimodalServerSource()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		astCheck := `
+import ast, builtins, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+tree = ast.parse(src)
+top_defs = set(dir(builtins)) | {"__name__", "__file__"}
+for node in tree.body:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        top_defs.add(node.name)
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        for a in node.names:
+            top_defs.add(a.asname or a.name.split(".")[0])
+    elif isinstance(node, ast.Assign):
+        for t in node.targets:
+            if isinstance(t, ast.Name): top_defs.add(t.id)
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                for e in t.elts:
+                    if isinstance(e, ast.Name): top_defs.add(e.id)
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        top_defs.add(node.target.id)
+# 校验 ComfyUI 桥接与 L4 优化核心函数内所有顶层名称引用均已定义
+for fn in tree.body:
+    if isinstance(fn, ast.FunctionDef) and fn.name in {"_load_comfy_image_pipeline", "_load_l4_gguf_image_pipeline"}:
+        locals_set = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                locals_set.add(sub.id)
+            elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+                for a in sub.names: locals_set.add(a.asname or a.name.split(".")[0])
+            elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                locals_set.add(sub.name)
+            elif isinstance(sub, ast.Global):
+                locals_set.update(sub.names)
+        missing = sorted({sub.id for sub in ast.walk(fn) if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in locals_set and sub.id not in top_defs})
+        assert not missing, f"{fn.name} 存在未定义全局符号: {missing}"
+print("MM_AST_GLOBALS_OK")
+`
+		cmdAst := exec.Command(pyBin, "-X", "utf8", "-c", astCheck, fullMMPath)
+		outAst, errAst := cmdAst.CombinedOutput()
+		if errAst != nil || !strings.Contains(string(outAst), "MM_AST_GLOBALS_OK") {
+			t.Fatalf("MultimodalServer 全局符号 AST 静态校验失败: err=%v out=%s", errAst, string(outAst))
 		}
 	})
 }

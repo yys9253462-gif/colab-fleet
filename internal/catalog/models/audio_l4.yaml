@@ -86,8 +86,8 @@ models:
       health_path: "/v1/models"
       stream_chunked: "on"
       co_resident_group: "tts"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.18~0.30、首包 ~220~380ms、估算并发 4~6 路（SGLang Omni 原生流式；官方仅 H800 实测）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：中文短句合成 11.47s（显存 14.05 GiB，L4 静态显存封顶 0.35；估算并发 4~6 路）"
       vram_ledger: "权重 2.80 GiB + DiT/Codec 缓冲 2.7 GiB → 约 5.5 GiB（适合 L4 共卡常驻）"
       packages: ["huggingface_hub"]
       start_command: "echo '由平台级 SGLang Omni（ming3_tts 原生流式）统一拉起 127.0.0.1:{port}'"
@@ -287,8 +287,8 @@ models:
       health_path: "/v1/models"
       co_resident_group: "tts"
       license_warning: "非商用研究许可（Fish-Audio-Research）"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.25~0.40、首包 ~220~380ms、估算并发 1~2 路（SGLang Omni 原生 24GB 级贴边，均估算）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：中文短句合成 9.92s（显存 15.62 GiB，L4 静态显存封顶 0.55 + CPU 编码参考音；估算并发 1~2 路）"
       vram_ledger: "主权重 8.50 GiB + Codec 1.74 GiB + 双自回归 KV/运行缓冲 9.3 GiB → 约 19.5 GiB（24GB 级，L4 自动 CPU 编码参考音）"
       packages: ["huggingface_hub"]
       start_command: "echo '由平台级 SGLang Omni（fish_s2_pro 原生 24GB 级）统一拉起 127.0.0.1:{port}'"
