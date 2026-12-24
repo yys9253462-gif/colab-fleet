@@ -1798,6 +1798,38 @@
         },
         "type": "object"
       },
+      "ConfirmBatchExpiryOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "active_balance": {
+            "format": "double",
+            "type": "number"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "active_balance"
+        ],
+        "type": "object"
+      },
+      "ConfirmBatchExpiryReqBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_at": {
+            "description": "已核实的真实到期时间（RFC3339，含时区）",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "CreateInput": {
         "additionalProperties": false,
         "properties": {
@@ -2185,12 +2217,13 @@
             "type": "array"
           },
           "oauth_client": {
-            "description": "none=文件不含客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新",
+            "description": "none=无需采用客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新；pending=客户端尚未确认保存，可重试补齐",
             "enum": [
               "none",
               "saved",
               "same",
-              "different"
+              "different",
+              "pending"
             ],
             "type": "string"
           },
@@ -11529,6 +11562,74 @@
           }
         },
         "summary": "删除指定账号下错误补录的计算单元批次并重算余额",
+        "tags": [
+          "账号保险库"
+        ]
+      }
+    },
+    "/api/accounts/{id}/batches/{batch_id}/confirm-expiry": {
+      "post": {
+        "operationId": "confirm-account-batch-expiry",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "batch_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmBatchExpiryReqBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmBatchExpiryOutputBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "人工确认算力批次真实到期时间",
         "tags": [
           "账号保险库"
         ]

@@ -387,6 +387,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/{id}/batches/{batch_id}/confirm-expiry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 人工确认算力批次真实到期时间 */
+        post: operations["confirm-account-batch-expiry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/{id}/clear-cooldown": {
         parameters: {
             query?: never;
@@ -3156,6 +3173,15 @@ export interface components {
             /** @description 是否终止现有托管进程并重新生成新的谷歌授权链接 */
             force_restart?: boolean;
         };
+        ConfirmBatchExpiryOutputBody: {
+            /** Format: double */
+            active_balance: number;
+            ok: boolean;
+        };
+        ConfirmBatchExpiryReqBody: {
+            /** @description 已核实的真实到期时间（RFC3339，含时区） */
+            expires_at: string;
+        };
         CreateInput: {
             /** @description 录音 WAV 的 base64，1～15 分钟 */
             audio_b64: string;
@@ -3311,10 +3337,10 @@ export interface components {
             failed: number;
             items: components["schemas"]["CredentialImportItem"][];
             /**
-             * @description none=文件不含客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新
+             * @description none=无需采用客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新；pending=客户端尚未确认保存，可重试补齐
              * @enum {string}
              */
-            oauth_client: "none" | "saved" | "same" | "different";
+            oauth_client: "none" | "saved" | "same" | "different" | "pending";
             /** Format: int64 */
             skipped: number;
             warnings: string[];
@@ -7768,6 +7794,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeleteBatchOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "confirm-account-batch-expiry": {
+        parameters: {
+            query?: never;
+            header?: {
+                Authorization?: string;
+            };
+            path: {
+                id: string;
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmBatchExpiryReqBody"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfirmBatchExpiryOutputBody"];
                 };
             };
             /** @description Error */
