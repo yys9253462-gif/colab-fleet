@@ -20,16 +20,16 @@ func TestAccountViewsReportOccupiedGPUsInCurrentMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = store.SQL.ExecContext(ctx, `INSERT INTO pool_nodes
-		(id,name,account_id,source_type,gpu_type,status,mode,last_heartbeat_at,created_at,updated_at)
+		(id,name,account_id,source_type,gpu_type,status,mode,verified_stopped,last_heartbeat_at,created_at,updated_at)
 		VALUES
-		('online','n',?1,'colab','Tesla T4','running','live','','',''),
-		('warm','n',?1,'colab','A100','warm','live','','',''),
-		('orphan','n',?1,'colab','L4','orphan','live','','',''),
-		('ssh','n',?2,'ssh','H100','running','live','','',''),
-		('cpu','n',?2,'colab','CPU','running','live','','',''),
-		('tpu','n',?2,'colab','V6E1','running','live','','',''),
-		('stopped','n',?2,'colab','G4','stopped','live','','',''),
-		('simulation','n',?2,'colab','H100','running','simulation','','','')`, busy.ID, idle.ID)
+		('online','n',?1,'colab','Tesla T4','running','live',0,'','',''),
+		('warm','n',?1,'colab','A100','warm','live',0,'','',''),
+		('orphan','n',?1,'colab','L4','orphan','live',0,'','',''),
+		('ssh','n',?2,'ssh','H100','running','live',0,'','',''),
+		('cpu','n',?2,'colab','CPU','running','live',0,'','',''),
+		('tpu','n',?2,'colab','V6E1','running','live',0,'','',''),
+		('stopped','n',?2,'colab','G4','stopped','live',0,'','',''),
+		('simulation','n',?2,'colab','H100','running','simulation',0,'','','')`, busy.ID, idle.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestAccountViewsReportOccupiedGPUsInCurrentMode(t *testing.T) {
 		t.Fatalf("读取账号列表失败，err=%v", err)
 	}
 	for _, account := range list.Items {
-		check(account, map[string]int{busy.ID: 3, idle.ID: 0}[account.ID])
+		check(account, map[string]int{busy.ID: 3, idle.ID: 1}[account.ID])
 	}
 	detail, err := svc.GetAccount(ctx, busy.ID)
 	if err != nil {
@@ -69,6 +69,35 @@ func TestAccountViewsReportOccupiedGPUsInCurrentMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(*updated, 3)
+
+	// A stopped but unverified cloud GPU is still occupied. SSH, CPU, TPU and
+	// simulation-mode rows must not inflate the live GPU count.
+	detail, err = svc.GetAccount(ctx, idle.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(*detail, 1)
+	updated, err = svc.UpdateAccount(ctx, idle.ID, AccountUpdateInput{}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(*updated, 1)
+	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET verified_stopped=1 WHERE id='stopped' AND account_id=?`, idle.ID); err != nil {
+		t.Fatal(err)
+	}
+	detail, err = svc.GetAccount(ctx, idle.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(*detail, 0)
+	list, err = svc.ListAccounts(ctx)
+	if err != nil || len(list.Items) != 2 {
+		t.Fatalf("list after verified stop: err=%v", err)
+	}
+	for _, account := range list.Items {
+		check(account, map[string]int{busy.ID: 3, idle.ID: 0}[account.ID])
+	}
+
 	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET status='stopped', verified_stopped=1 WHERE account_id=?`, busy.ID); err != nil {
 		t.Fatal(err)
 	}
