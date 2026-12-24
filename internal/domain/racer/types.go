@@ -7,6 +7,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -180,6 +181,10 @@ type ReleaseRequest struct {
 	Mode               string
 	// ManagedCLI 标记该实例由原生 CLI 托管。无名 CLI 卡同样走 CLI 停卡，需要 CLI 释放时限。
 	ManagedCLI bool `json:"-"`
+	// DowngradeReclaim 标记该实例为本轮抢卡刚申出、仅因显存或型号不达标被拒收的降级卡；
+	// 在满足六项严格安全条件时允许越过 ErrInPool 回收同轮被定时同步抢先纳管的本地误登记节点。
+	DowngradeReclaim bool      `json:"-"`
+	RoundStarted     time.Time `json:"-"`
 }
 
 // RuntimeAllocator 定义抢卡引擎对底层谷歌分配与释放驱动的最小解耦接口。

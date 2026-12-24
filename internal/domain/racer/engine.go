@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
@@ -393,7 +394,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	var roundStarted time.Time
 	// releaseAllocatedIn 统一登记活跃释放、双查停卡并推进账号同步版本；started 为本地清理时的时间下界。
-	releaseAllocatedIn := func(relCtx context.Context, started time.Time, result *AllocateResult, reviewed bool) (bool, error, error) {
+	releaseAllocatedIn := func(relCtx context.Context, started time.Time, result *AllocateResult, reviewed, downgradeReclaim bool) (bool, error, error) {
 		if continuous != nil && s.clustered {
 			// 远端停卡无法随事务回滚。先用同一条件更新续租，失权或写库异常时交给接管者核对。
 			check, done := context.WithTimeout(context.WithoutCancel(relCtx), 4*time.Second)
@@ -409,7 +410,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return false, nil, err
 			}
 			if held {
-				return false, nil, ErrInPool
+				canReclaim := false
+				if downgradeReclaim && mode == string(core.ModeLive) && !started.IsZero() && s.store != nil {
+					probe, cancel := context.WithTimeout(context.WithoutCancel(relCtx), 3*time.Second)
+					okReclaim, reclaimErr := pool.CanReclaimAutoAdoptedDowngradeNode(probe, s.store.Reader(), result.AccountID, result.ColabEndpoint, result.RuntimeID, started)
+					cancel()
+					if reclaimErr != nil {
+						return false, nil, reclaimErr
+					}
+					canReclaim = okReclaim
+				}
+				if !canReclaim {
+					return false, nil, ErrInPool
+				}
 			}
 		}
 		isCLI := (result.CLISessionName != "" || result.ManagedCLI) && mode == string(core.ModeLive)
@@ -418,19 +431,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		verified, err := s.releaseWithGuard(relCtx, ReleaseRequest{
 			Reviewed: reviewed || (continuous != nil && result.ManagedCLI && result.CLISessionName == ""), AccountID: result.AccountID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
 			EndpointURL: result.EndpointURL, CLISessionName: result.CLISessionName, EnforceDoubleCheck: true, Mode: mode,
-			ManagedCLI: result.ManagedCLI,
+			ManagedCLI: result.ManagedCLI, DowngradeReclaim: downgradeReclaim, RoundStarted: started,
 		})
 		if !verified || err != nil {
 			return false, nil, err
 		}
-		return true, s.reconcileReleasedPeer(relCtx, started, result), nil
+		return true, s.reconcileReleasedPeerWithMode(relCtx, started, result, downgradeReclaim), nil
 	}
-	releaseAllocated := func(result *AllocateResult, reviewed bool) (bool, error, error) {
+	releaseAllocated := func(result *AllocateResult, reviewed, downgradeReclaim bool) (bool, error, error) {
 		started := roundStarted
 		if started.IsZero() {
 			started = taskStarted
 		}
-		return releaseAllocatedIn(taskCtx, started, result, reviewed)
+		return releaseAllocatedIn(taskCtx, started, result, reviewed, downgradeReclaim)
 	}
 	reportRelease := func(done releaseOutcome) {
 		card := done.card
@@ -700,7 +713,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						continue
 					}
 					seen[key] = true
-					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true)
+					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true, false)
 					if !ok && !errors.Is(relErr, ErrInPool) {
 						if !unresolvedSet[item.id] {
 							unresolvedSet[item.id] = true
@@ -856,7 +869,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				alertWinner(winner.account.id, "已复核胜卡归属，重试仍无法入池，将双重核对退卡结果。")
 				reason = "复核后仍无法入池，已确认释放原卡。"
 			}
-			ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, winner.res, winner.rechecked)
+			ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, winner.res, winner.rechecked, false)
 			for {
 				if err := continuous.setWinnerReleasing(false); err == nil {
 					break
@@ -1073,7 +1086,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						kind = "downgrade_rejected"
 						downgradeRejects++
 					}
-					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true)
+					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true, kind == "downgrade_rejected")
 					reportRelease(releaseOutcome{card: card, kind: kind, reason: "已核对并释放不达标或重复的迟到实例。", verified: ok, localErr: localErr, releaseErr: relErr, canClearUnconfirmed: !hardwareIsolated && !item.uncertain && !item.usageLagged && item.inventory.Kind == ""})
 					if !ok {
 						continuous.delayAccount(id, 30*time.Second)
@@ -1478,6 +1491,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if stagger != nil && card != nil && card.AccountID != "" {
 				stagger.noteReleaseStart(card.AccountID)
 			}
+			snapStarted := roundStarted
+			if snapStarted.IsZero() {
+				snapStarted = taskStarted
+			}
+			isDowngrade := kind == "downgrade_rejected"
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -1487,7 +1505,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: false, releaseErr: fmt.Errorf("退卡协程异常：%v", rec)}}
 					}
 				}()
-				ok, localErr, relErr := releaseAllocated(card, false)
+				ok, localErr, relErr := releaseAllocatedIn(taskCtx, snapStarted, card, false, isDowngrade)
 				outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: ok, localErr: localErr, releaseErr: relErr}}
 			}()
 		}
@@ -2588,7 +2606,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						card.AccountID == winner.account.id && card.ColabEndpoint == winner.res.ColabEndpoint {
 						continue
 					}
-					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true)
+					ok, localErr, relErr := releaseAllocatedIn(taskCtx, taskStarted, card, true, false)
 					if !ok && !errors.Is(relErr, ErrInPool) {
 						delayedUnconfirmed = true
 						fc := restartFailedCard{
@@ -2639,7 +2657,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				finalStatus = "cancelled"
 			}
 			message := "显卡未入池，已释放云端运行时。" + formatProbeError(saveErr)
-			ok, localErr, relErr := releaseAllocated(winner.res, false)
+			ok, localErr, relErr := releaseAllocated(winner.res, false, false)
 			reportRelease(releaseOutcome{card: winner.res, verified: ok, localErr: localErr, releaseErr: relErr})
 			if !ok {
 				message = cleanupWarning
@@ -2717,7 +2735,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						continue
 					}
 					seen[key] = true
-					ok, localErr, relErr := releaseAllocatedIn(s.shutdownContext(), taskStarted, card, true)
+					ok, localErr, relErr := releaseAllocatedIn(s.shutdownContext(), taskStarted, card, true, false)
 					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "任务停止后自动核对发现本任务的迟到实例，已双重核对并释放。", verified: ok, localErr: localErr, releaseErr: relErr})
 					if ok || errors.Is(relErr, ErrInPool) {
 						released[card.ColabEndpoint] = true

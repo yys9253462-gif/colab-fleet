@@ -901,7 +901,17 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				} else if stoppedDuringScan {
 					return tx.Commit()
 				}
-				// 本地此前没有记录时，扫描返回前也可能已收到同账号的退卡回执。
+				// 本地此前没有记录时，扫描返回前也可能已收到同账号的退卡回执或正处于活跃实机抢卡在途/显存实测窗口。
+				// 实机抢卡窗口内严禁游离扫描抢先新建 pool_nodes 记录，把新实例的入池或降级退卡交由抢卡引擎闭环决定。
+				if activeMode == string(core.ModeLive) && before.id == "" && upgradedID == "" {
+					raceActive, raceErr := AccountHasActiveLiveRaceInTx(ctx, tx, acc.id)
+					if raceErr != nil {
+						return raceErr
+					}
+					if raceActive {
+						return tx.Commit()
+					}
+				}
 				// 插入时核对序号，避免旧清单把已退的副卡作为新实例再次纳管。
 				insert, execErr := tx.ExecContext(
 					ctx,

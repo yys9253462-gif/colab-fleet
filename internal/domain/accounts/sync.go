@@ -400,6 +400,9 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			}
 		}
 		hasStoppedAt := hasPoolStoppedAtCol(ctx, tx)
+		activeLiveRaceChecked := false
+		activeLiveRace := false
+		deferredRaceAdoption := 0
 
 		remoteEndpoints := make(map[string]bool, len(assignments))
 		for _, rt := range assignments {
@@ -515,6 +518,20 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					return nil
 				}
 			} else if errors.Is(scanErr, sql.ErrNoRows) {
+				// 账号正处于活跃实机抢卡在途或 A100 显存实测窗口时，严禁定时同步抢先纳管未入池新实例，
+				// 防止抢卡引擎在测出 40G 降级卡准备自动退卡时因被提前写入 pool_nodes 而遭 ErrInPool 拦截。
+				if !activeLiveRaceChecked {
+					raceActive, raceErr := pool.AccountHasActiveLiveRaceInTx(ctx, tx, accountID)
+					if raceErr != nil {
+						return raceErr
+					}
+					activeLiveRace = raceActive
+					activeLiveRaceChecked = true
+				}
+				if activeLiveRace {
+					deferredRaceAdoption++
+					continue
+				}
 				nodeID := "node-colab-" + uuid.NewString()[:10]
 				nodeName := fmt.Sprintf("云端实例 %s（%s）", gpuLabel, alias)
 				if _, execErr := tx.ExecContext(
@@ -581,7 +598,12 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			return tx.Commit()
 		}
 		// 用谷歌官方 consumptionRateHourly 动态校准本轮官方清单内活跃节点的 cu_per_hour 与账号总燃速（保留在途未入清单新卡既有费率）。
-		if err := calibrateAccountBurnRatesTx(ctx, tx, accountID, officialRate, remoteEndpoints, nowISO); err != nil {
+		// 若本轮因活跃实机抢卡窗口延后纳管了新实例，跳过以整号官方燃速反推存量节点单价，避免将未入池瞬态卡燃速错摊到旧卡。
+		effectiveOfficialRate := officialRate
+		if deferredRaceAdoption > 0 {
+			effectiveOfficialRate = 0
+		}
+		if err := calibrateAccountBurnRatesTx(ctx, tx, accountID, effectiveOfficialRate, remoteEndpoints, nowISO); err != nil {
 			return err
 		}
 
@@ -617,6 +639,9 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			"observed_at":             formatSampleUTC(receivedAt),
 			"consumption_rate_hourly": officialRate,
 			"logged_cu_consumed":      loggedConsumed,
+		}
+		if deferredRaceAdoption > 0 {
+			auditMeta["deferred_race_adoptions"] = deferredRaceAdoption
 		}
 		// 将 account.sync_live 审计放入同一写事务，采用固定 9 位小数 UTC 时间保序，避免提交后断连丢失同步边界审计。
 		if err := writeAuditLogInTx(ctx, tx, actor, "account.sync_live", accountID, "ok", auditDetail, auditMeta, now); err != nil {

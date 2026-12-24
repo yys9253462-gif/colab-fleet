@@ -383,22 +383,39 @@ func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) s
 // Release 满足 racer.RuntimeAllocator：释放降级拦截或竞速多余实例。
 func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseRequest) (bool, error) {
 	// 入池和异步回收可能交错，操作前再次确认（同时校验真实隧道端点与旁路映射的 nexus- 公开运行时编号），
-	// 禁止将已纳管实例误当重复卡停掉。
+	// 禁止将已纳管实例误当重复卡停掉；仅对本轮显存/型号不达标触发降级退卡（DowngradeReclaim=true）且满足
+	// 六项严格安全条件（同轮自动纳管、无锁、非胜卡、无活跃部署、无活跃训练）的误纳管节点放行安全释放。
 	if req.Mode == string(core.ModeLive) && req.ColabEndpoint != "" && req.AccountID != "" {
 		eps, err := b.reviewPoolEndpoints(ctx, req.AccountID)
 		if err != nil {
 			return false, err
 		}
 		targetEP := strings.TrimSpace(req.ColabEndpoint)
+		matchedPoolEP := ""
 		if slices.Contains(eps, targetEP) {
-			return false, racer.ErrInPool
-		}
-		for _, ep := range eps {
-			pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, ep)
-			if identityErr != nil {
-				return false, identityErr
+			matchedPoolEP = targetEP
+		} else {
+			for _, ep := range eps {
+				pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, ep)
+				if identityErr != nil {
+					return false, identityErr
+				}
+				if pubID != "" && strings.EqualFold(pubID, targetEP) {
+					matchedPoolEP = ep
+					break
+				}
 			}
-			if pubID != "" && strings.EqualFold(pubID, targetEP) {
+		}
+		if matchedPoolEP != "" {
+			canReclaim := false
+			if req.DowngradeReclaim && !req.RoundStarted.IsZero() && b.store != nil {
+				okReclaim, reclaimErr := pool.CanReclaimAutoAdoptedDowngradeNode(ctx, b.store.Reader(), req.AccountID, targetEP, matchedPoolEP, req.RoundStarted)
+				if reclaimErr != nil {
+					return false, reclaimErr
+				}
+				canReclaim = okReclaim
+			}
+			if !canReclaim {
 				return false, racer.ErrInPool
 			}
 		}

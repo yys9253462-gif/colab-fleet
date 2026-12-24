@@ -13,6 +13,12 @@ import (
 // reconcileReleasedPeer 只接收已核实释放的申请回执。取消竞速后仍须完成本地收尾，
 // 此处不再请求停机，也不按刚刚同步的实例补扣计算点。
 func (s *Service) reconcileReleasedPeer(ctx context.Context, roundStarted time.Time, result *AllocateResult) error {
+	return s.reconcileReleasedPeerWithMode(ctx, roundStarted, result, false)
+}
+
+// reconcileReleasedPeerWithMode 在普通迟到/重复卡回收之外，对本轮显存不达标触发降级退卡（downgradeReclaim=true）的实例，
+// 放行原生 CLI + 公开异步通道组合，推进同步版本并按六项严格安全条件清理同轮内被定时同步抢先纳管的误登记节点。
+func (s *Service) reconcileReleasedPeerWithMode(ctx context.Context, roundStarted time.Time, result *AllocateResult, downgradeReclaim bool) error {
 	// 旧网页、公开接口以及无会话名官方 CLI 迟到卡均没有 CLI 会话名，
 	// 仍必须推进账号同步版本号阻断在途旧扫描重纳管；时间下界非零时再按时间下界清理同端点副本。
 	if result == nil || result.Mode != string(core.ModeLive) ||
@@ -20,7 +26,7 @@ func (s *Service) reconcileReleasedPeer(ctx context.Context, roundStarted time.T
 		return nil
 	}
 	sessionName := strings.TrimSpace(result.CLISessionName)
-	if (result.ManagedCLI && result.PublicV1Beta) || (!result.ManagedCLI && sessionName != "") {
+	if !downgradeReclaim && ((result.ManagedCLI && result.PublicV1Beta) || (!result.ManagedCLI && sessionName != "")) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -39,7 +45,12 @@ func (s *Service) reconcileReleasedPeer(ctx context.Context, roundStarted time.T
 			return err
 		}
 		if !roundStarted.IsZero() {
-			ids, err := pool.RemoveReleasedPeerInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, sessionName, roundStarted)
+			var ids []string
+			if downgradeReclaim {
+				ids, err = pool.RemoveReclaimedDowngradeNodesInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, result.RuntimeID, roundStarted)
+			} else {
+				ids, err = pool.RemoveReleasedPeerInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, sessionName, roundStarted)
+			}
 			if err != nil {
 				return err
 			}
