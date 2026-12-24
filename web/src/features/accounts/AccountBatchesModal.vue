@@ -49,6 +49,10 @@ const queryClient = useQueryClient();
 const deletingBatchIds = reactive(new Set<string>());
 const confirmDeleteBatchId = ref<string | null>(null);
 const cleanExpiredConfirmOpen = ref(false);
+const expiryEditBatchId = ref("");
+const expiryLocalDate = ref("");
+const expiryConfirmOpen = ref(false);
+const expiryRequest = ref<{ account: string; batch: string; expires: string } | null>(null);
 const grantedInputRef = ref<HTMLInputElement | null>(null);
 const formError = ref("");
 let confirmResetTimer: number | undefined;
@@ -71,6 +75,10 @@ watch(
     if (!isOpen || accountChanged) {
       confirmDeleteBatchId.value = null;
       cleanExpiredConfirmOpen.value = false;
+      expiryEditBatchId.value = "";
+      expiryLocalDate.value = "";
+      expiryConfirmOpen.value = false;
+      expiryRequest.value = null;
       formError.value = "";
       window.clearTimeout(confirmResetTimer);
       if (accountChanged) {
@@ -185,6 +193,50 @@ const addBatchMutation = useMutation({
     ui.notify("error", "补录批次失败", msg);
   }
 });
+
+function beginExpiryEdit(batch: string): void {
+  expiryEditBatchId.value = batch;
+  expiryLocalDate.value = "";
+  expiryRequest.value = null;
+}
+
+function requestExpiryConfirmation(): void {
+  const date = new Date(expiryLocalDate.value);
+  if (!accountId.value || !expiryEditBatchId.value || !expiryLocalDate.value || !Number.isFinite(date.getTime())) {
+    ui.notify("error", "请输入已核实的真实到期时间");
+    return;
+  }
+  expiryRequest.value = { account: accountId.value, batch: expiryEditBatchId.value, expires: date.toISOString() };
+  expiryConfirmOpen.value = true;
+}
+
+const confirmExpiryMutation = useMutation({
+  mutationFn: ({ account, batch, expires }: { account: string; batch: string; expires: string }) =>
+    apiFetch<{ ok: boolean; active_balance: number }>(
+      `/api/accounts/${encodeURIComponent(account)}/batches/${encodeURIComponent(batch)}/confirm-expiry`,
+      { method: "POST", body: { expires_at: expires } }
+    ),
+  onSuccess: (_res, vars) => {
+    if (vars.account === accountId.value && vars.batch === expiryEditBatchId.value) {
+      expiryEditBatchId.value = "";
+      expiryLocalDate.value = "";
+      expiryConfirmOpen.value = false;
+      expiryRequest.value = null;
+    }
+    ui.notify("success", "批次到期时间已确认");
+    invalidateBatchRelatedQueries(vars.account);
+    emit("changed");
+  },
+  onError: (err) => {
+    ui.notify("error", "到期时间确认失败", err instanceof Error ? err.message : "");
+  }
+});
+
+function submitConfirmedExpiry(): void {
+  const request = expiryRequest.value;
+  if (!request || request.account !== accountId.value || request.batch !== expiryEditBatchId.value) return;
+  confirmExpiryMutation.mutate(request);
+}
 
 const deleteBatchMutation = useMutation({
   mutationFn: ({ account, batch }: { account: string; batch: string }) => {
@@ -445,7 +497,7 @@ function goConsumeInRacer(): void {
     :title="`90 天算力批次 · ${maskedAccountAlias}`"
     subtitle="查看每笔余额和到期时间，优先使用最早入账的额度。"
     size="lg"
-    :busy="addBatchMutation.isPending.value || deletingBatchIds.size > 0 || cleanExpiredMutation.isPending.value"
+    :busy="addBatchMutation.isPending.value || deletingBatchIds.size > 0 || cleanExpiredMutation.isPending.value || confirmExpiryMutation.isPending.value"
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
@@ -666,6 +718,24 @@ function goConsumeInRacer(): void {
           />
         </div>
 
+        <div v-if="item.expiry_confirmed === false" class="my-2 flex flex-wrap items-center gap-2 text-xs">
+          <button
+            v-if="expiryEditBatchId !== item.id"
+            type="button"
+            class="rounded border border-nexus-border px-2 py-1"
+            @click="beginExpiryEdit(item.id)"
+          >核实到期日</button>
+          <template v-else>
+            <label class="flex flex-wrap items-center gap-2">
+              真实到期时间（本地时区）
+              <input v-model="expiryLocalDate" type="datetime-local" class="rounded border border-nexus-border bg-transparent px-2 py-1" :disabled="confirmExpiryMutation.isPending.value" />
+            </label>
+            <button type="button" class="rounded border border-nexus-border px-2 py-1" :disabled="!expiryLocalDate || confirmExpiryMutation.isPending.value" @click="requestExpiryConfirmation">确认</button>
+            <button type="button" class="text-nexus-muted" :disabled="confirmExpiryMutation.isPending.value" @click="expiryEditBatchId = ''; expiryLocalDate = ''">取消</button>
+            <span class="w-full text-nexus-muted">旧版批次的参考日期也需独立核实；不确定时保持待确认，不会自动清零。</span>
+          </template>
+        </div>
+
         <div class="flex items-center justify-between gap-2">
           <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted">
             <span class="min-w-0 [overflow-wrap:anywhere]" :title="formatBatchNote(item.note)">
@@ -701,6 +771,15 @@ function goConsumeInRacer(): void {
     </div>
   </ModalDialog>
 
+  <ConfirmActionModal
+    :open="expiryConfirmOpen"
+    title="确认真实到期日"
+    :description="`确认批次真实到期时间：${expiryRequest ? formatShortTime(expiryRequest.expires) : ''}？确认后将按此时间计算临期和续航；若日期已过，会立即清零该批次的剩余额度。不确定请取消。`"
+    confirm-label="确认到期日"
+    :loading="confirmExpiryMutation.isPending.value"
+    @update:open="(v) => { expiryConfirmOpen = v; if (!v) expiryRequest = null; }"
+    @confirm="submitConfirmedExpiry"
+  />
   <ConfirmActionModal
     :open="cleanExpiredConfirmOpen"
     title="一键清理已过期与已耗尽批次"

@@ -47,36 +47,41 @@ func (v *transferOfficialSnapshot) Scan(src any) error {
 	}
 	*v = transferOfficialSnapshot{}
 	var saved officialBalanceSnapshot
-	if raw.Valid && json.Unmarshal([]byte(raw.String), &saved) == nil && !saved.Unavailable && saved.Amount != nil && *saved.Amount >= 0 && !math.IsNaN(*saved.Amount) && !math.IsInf(*saved.Amount, 0) {
+	if !raw.Valid || json.Unmarshal([]byte(raw.String), &saved) != nil {
+		return nil
+	}
+	if !saved.Unavailable && saved.Amount != nil && *saved.Amount >= 0 && !math.IsNaN(*saved.Amount) && !math.IsInf(*saved.Amount, 0) {
 		v.Amount = saved.Amount
-		if !math.IsNaN(saved.ManualBatchDeltaCU) && !math.IsInf(saved.ManualBatchDeltaCU, 0) {
-			v.ManualBatchDeltaCU = round4(saved.ManualBatchDeltaCU)
-		}
-		if len(saved.ManualBatchIDs) > 0 {
-			seen := make(map[string]struct{}, len(saved.ManualBatchIDs))
-			for _, rawID := range saved.ManualBatchIDs {
-				clean := strings.TrimSpace(rawID)
-				if clean == "" || len(clean) > 128 {
-					continue
-				}
-				if _, dup := seen[clean]; !dup {
-					seen[clean] = struct{}{}
-					v.ManualBatchIDs = append(v.ManualBatchIDs, clean)
-				}
+	}
+	// Manual grants can exist before any provider has reported a balance.
+	// Their tracking is independent of official balance availability.
+	if !math.IsNaN(saved.ManualBatchDeltaCU) && !math.IsInf(saved.ManualBatchDeltaCU, 0) {
+		v.ManualBatchDeltaCU = round4(saved.ManualBatchDeltaCU)
+	}
+	if len(saved.ManualBatchIDs) > 0 {
+		seen := make(map[string]struct{}, len(saved.ManualBatchIDs))
+		for _, rawID := range saved.ManualBatchIDs {
+			clean := strings.TrimSpace(rawID)
+			if clean == "" || len(clean) > 128 {
+				continue
+			}
+			if _, dup := seen[clean]; !dup {
+				seen[clean] = struct{}{}
+				v.ManualBatchIDs = append(v.ManualBatchIDs, clean)
 			}
 		}
-		if len(saved.ManualBatchAmounts) > 0 {
-			amts := make(map[string]float64, len(saved.ManualBatchAmounts))
-			for rawID, amt := range saved.ManualBatchAmounts {
-				clean := strings.TrimSpace(rawID)
-				if clean == "" || len(clean) > 128 || amt <= 0 || math.IsNaN(amt) || math.IsInf(amt, 0) {
-					continue
-				}
-				amts[clean] = round4(amt)
+	}
+	if len(saved.ManualBatchAmounts) > 0 {
+		amts := make(map[string]float64, len(saved.ManualBatchAmounts))
+		for rawID, amt := range saved.ManualBatchAmounts {
+			clean := strings.TrimSpace(rawID)
+			if clean == "" || len(clean) > 128 || amt <= 0 || math.IsNaN(amt) || math.IsInf(amt, 0) {
+				continue
 			}
-			if len(amts) > 0 {
-				v.ManualBatchAmounts = amts
-			}
+			amts[clean] = round4(amt)
+		}
+		if len(amts) > 0 {
+			v.ManualBatchAmounts = amts
 		}
 	}
 	return nil
@@ -142,18 +147,19 @@ func (a *transferAccount) restoreTransferOrigin(ctx context.Context, tx *sql.Tx,
 	if math.IsNaN(manualDelta) || math.IsInf(manualDelta, 0) {
 		return fmt.Errorf("%w：迁移文件中的余额观测无效", ErrInvalidInput)
 	}
-	if a.ObservedAt == "" && amount == nil {
+	hasManual := round4(manualDelta) != 0 || len(a.OfficialSnapshot.ManualBatchIDs) > 0 || len(a.OfficialSnapshot.ManualBatchAmounts) > 0
+	if a.ObservedAt == "" && amount == nil && !hasManual {
 		return nil
 	}
 	when, ok := parseISOUTC(a.ObservedAt)
-	if !ok || a.ObservedBalance < 0 || a.ObservedRate < 0 ||
+	if (!ok && (a.ObservedAt != "" || amount != nil)) || a.ObservedBalance < 0 || a.ObservedRate < 0 ||
 		math.IsNaN(a.ObservedBalance) || math.IsInf(a.ObservedBalance, 0) ||
 		math.IsNaN(a.ObservedRate) || math.IsInf(a.ObservedRate, 0) ||
 		(amount != nil && (*amount < 0 || math.IsNaN(*amount) || math.IsInf(*amount, 0))) {
 		return fmt.Errorf("%w：迁移文件中的余额观测无效", ErrInvalidInput)
 	}
 	var snapshot sql.NullString
-	if amount != nil {
+	if amount != nil || hasManual {
 		var restoredManualIDs []string
 		if len(a.OfficialSnapshot.ManualBatchIDs) > 0 {
 			seen := make(map[string]struct{}, len(a.OfficialSnapshot.ManualBatchIDs))
@@ -209,6 +215,12 @@ func (a *transferAccount) restoreTransferOrigin(ctx context.Context, tx *sql.Tx,
 			return err
 		}
 		snapshot = sql.NullString{String: string(raw), Valid: true}
+	}
+	// Preserve unobserved local manual tracking without inventing an official
+	// observation timestamp or making an unavailable balance appear known.
+	if a.ObservedAt == "" {
+		_, err := tx.ExecContext(ctx, `UPDATE accounts SET last_cu_official_snapshot=? WHERE id=?`, snapshot, id)
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE accounts SET last_cu_observed_at=?, last_cu_observed_balance=?,
         last_cu_observed_rate=?, last_cu_official_snapshot=? WHERE id=?`,

@@ -483,7 +483,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					     keep_alive_enabled = CASE WHEN status='stopped' THEN COALESCE(keep_alive_manual,1) ELSE keep_alive_enabled END,
 					     heartbeat_failed_at = CASE WHEN status='stopped' THEN NULL ELSE heartbeat_failed_at END,
 					     `+stoppedAtClearSQL+`cu_per_hour = CASE
-					         WHEN zero_cu_t4=0 AND ? AND status<>'stopped' AND cu_per_hour>0 THEN cu_per_hour
+					         WHEN zero_cu_t4=0 AND ? AND (status<>'stopped' OR verified_stopped=0) AND cu_per_hour>0 THEN cu_per_hour
 					         WHEN zero_cu_t4=0 THEN ?
 					         WHEN ? THEN 0
 					         ELSE cu_per_hour END,
@@ -599,7 +599,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		var activeSynced int
 		if err := tx.QueryRowContext(
 			ctx,
-			`SELECT COUNT(*) FROM pool_nodes WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status != 'stopped'`,
+			`SELECT COUNT(*) FROM pool_nodes WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND (status != 'stopped' OR verified_stopped=0)`,
 			accountID,
 		).Scan(&activeSynced); err != nil {
 			return err
@@ -886,7 +886,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	rows, err := tx.QueryContext(
 		ctx,
 		`SELECT id, gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(colab_endpoint, ''), created_at FROM pool_nodes
-		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND (status IN ('running', 'warm', 'orphan') OR (status='stopped' AND verified_stopped=0))
 		 ORDER BY id ASC`,
 		accountID,
 	)
@@ -997,7 +997,7 @@ func (s *Service) listAccountColabNodes(ctx context.Context, accountID, mode str
 		ctx,
 		`SELECT id, name, account_id, gpu_type, vram_total_gb, cu_per_hour, status, COALESCE(colab_endpoint, ''), COALESCE(proxy_url, '')
 		 FROM pool_nodes
-		 WHERE account_id = ? AND source_type = 'colab' AND mode = ? AND status != 'stopped'
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = ? AND (status != 'stopped' OR verified_stopped=0)
 		 ORDER BY id ASC`,
 		accountID, mode,
 	)

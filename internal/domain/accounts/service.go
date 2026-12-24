@@ -216,7 +216,7 @@ func (s *Service) ResolveRuntimeMode(ctx context.Context) core.RuntimeMode {
 // OccupiedGPUCountSQL 在账号列表和抢卡调度中共用，以 accounts.id 关联，参数为运行模式。
 const OccupiedGPUCountSQL = `(SELECT COUNT(*) FROM pool_nodes AS n
 	WHERE n.account_id = accounts.id AND n.mode = ? AND n.source_type = 'colab'
-	AND n.status IN ('running', 'warm', 'orphan')
+	AND (n.status IN ('running', 'warm', 'orphan') OR (n.status = 'stopped' AND n.verified_stopped = 0))
 	AND UPPER(TRIM(n.gpu_type)) NOT IN ('', 'NONE', 'CPU', 'VARIANT_CPU', 'V5E1', 'V6E1')
 	AND UPPER(TRIM(n.gpu_type)) NOT LIKE '%TPU%')`
 
@@ -620,7 +620,7 @@ func (s *Service) querySingleAccountModeBurnRate(ctx context.Context, exec sqlEx
 		`SELECT COALESCE(SUM(cu_per_hour), 0.0)
 		 FROM pool_nodes
 		 WHERE account_id = ? AND source_type = 'colab' AND mode = ?
-		   AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`,
+		   AND (status IN ('running', 'warm', 'orphan') OR (status = 'stopped' AND verified_stopped = 0)) AND cu_per_hour > 0`,
 		accountID, mode,
 	).Scan(&modeBurn); err == nil {
 		if mode != string(core.ModeLive) {
@@ -824,7 +824,7 @@ func queryPoolRunwayBurnStatsExec(ctx context.Context, exec sqlExecutor, mode st
 		        COALESCE(SUM(CASE WHEN `+usableOwnerCond+` THEN pool_nodes.cu_per_hour ELSE 0.0 END), 0.0)
 		 FROM pool_nodes
 		 LEFT JOIN accounts ON accounts.id = pool_nodes.account_id
-		 WHERE pool_nodes.source_type = 'colab' AND pool_nodes.mode = ? AND pool_nodes.status IN ('running', 'warm', 'orphan') AND pool_nodes.cu_per_hour > 0`,
+		 WHERE pool_nodes.source_type = 'colab' AND pool_nodes.mode = ? AND (pool_nodes.status IN ('running', 'warm', 'orphan') OR (pool_nodes.status = 'stopped' AND pool_nodes.verified_stopped = 0)) AND pool_nodes.cu_per_hour > 0`,
 		mode,
 	).Scan(&activeCount, &totalBurnRate, &reportedCount, &reportedBurnRate)
 	return activeCount, cu.Round(math.Max(0, totalBurnRate)), reportedCount, cu.Round(math.Max(0, reportedBurnRate)), err

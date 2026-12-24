@@ -84,15 +84,23 @@ func EstimateInflightCU(lastObservedAt string, burnRate float64, now time.Time) 
 // RunwayHoursWithBatches 结合 90 天批次到期硬截断与在途消耗估算，模拟账号或单卡按 burnRatePerHour 持续运行的真实可用时长（小时）。
 // 仅对 ExpiryConfirmed==true 的批次按先到期先扣（FIFO）执行到期截断；未确认到期日的自动同步批次严禁被 90 天假到期日清零或截断。
 func RunwayHoursWithBatches(batches Batches, fallbackBalance float64, burnRatePerHour float64, inflightCU float64, now time.Time) *float64 {
+	hours, _ := ProjectRunwayWithBatches(batches, fallbackBalance, burnRatePerHour, inflightCU, now)
+	return hours
+}
+
+// ProjectRunwayWithBatches returns both display-rounded runway and the
+// spendable CU at this rate, excluding in-flight spend and future expiry
+// losses. Aggregate runways must weight the latter, not the raw balance.
+func ProjectRunwayWithBatches(batches Batches, fallbackBalance float64, burnRatePerHour float64, inflightCU float64, now time.Time) (*float64, float64) {
 	rate := Round(burnRatePerHour)
 	if rate <= 0 {
-		return nil
+		return nil, 0
 	}
 	nowUTC := now.UTC()
 	inflight := Round(sanitizeNonNegative(inflightCU))
 	if len(batches) == 0 {
 		eff := sanitizeNonNegative(Round(sanitizeNonNegative(fallbackBalance)) - inflight)
-		return RunwayHours(eff, rate)
+		return RunwayHours(eff, rate), eff
 	}
 
 	cp := make(Batches, len(batches))
@@ -123,19 +131,20 @@ func RunwayHoursWithBatches(batches Batches, fallbackBalance float64, burnRatePe
 		}
 	}
 
-	if math.IsNaN(elapsedHours) || math.IsInf(elapsedHours, 0) {
-		return nil
+	usableCU := elapsedHours * rate
+	if math.IsNaN(elapsedHours) || math.IsInf(elapsedHours, 0) || math.IsNaN(usableCU) || math.IsInf(usableCU, 0) {
+		return nil, 0
 	}
 	if elapsedHours <= 0 {
 		zero := 0.0
-		return &zero
+		return &zero, 0
 	}
 	if elapsedHours >= 0.1 {
 		elapsedHours = math.Round(elapsedHours*10) / 10
 	} else {
 		elapsedHours = max(0.0001, Round(elapsedHours))
 	}
-	return &elapsedHours
+	return &elapsedHours, usableCU
 }
 
 // Batch 保留原始授信，下次对账可按原到期日回补。内部标记仅用于本次事务。

@@ -454,6 +454,39 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return &struct{ Body CUBatchOut }{Body: *res}, nil
 	})
 
+	type confirmBatchExpiryReq struct {
+		Authorization string `header:"Authorization"`
+		ID            string `path:"id" minLength:"1"`
+		BatchID       string `path:"batch_id" minLength:"1"`
+		Body          struct {
+			ExpiresAt string `json:"expires_at" minLength:"1" maxLength:"64" doc:"已核实的真实到期时间（RFC3339，含时区）"`
+		}
+	}
+	type confirmBatchExpiryOutput struct {
+		Body struct {
+			OK            bool    `json:"ok"`
+			ActiveBalance float64 `json:"active_balance"`
+		}
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "confirm-account-batch-expiry",
+		Method:      http.MethodPost,
+		Path:        "/api/accounts/{id}/batches/{batch_id}/confirm-expiry",
+		Summary:     "人工确认算力批次真实到期时间",
+		Tags:        []string{"账号保险库"},
+	}, func(ctx context.Context, input *confirmBatchExpiryReq) (*confirmBatchExpiryOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		balance, err := svc.ConfirmBatchExpiry(ctx, input.ID, input.BatchID, input.Body.ExpiresAt, "admin")
+		if err != nil {
+			return nil, mapAccountError(err)
+		}
+		out := &confirmBatchExpiryOutput{}
+		out.Body.OK, out.Body.ActiveBalance = true, balance
+		return out, nil
+	})
+
 	type deleteExpiredBatchesOutput struct {
 		Body struct {
 			Deleted   int    `json:"deleted" doc:"本次清理的已过期或已耗尽批次数量"`

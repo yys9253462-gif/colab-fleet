@@ -50,7 +50,13 @@ func TestS53P112SettleReleasesManualExpiryOnce(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got["manual_batch_delta_cu"] != 5.0 || got["manual_batch_ids"] != nil || got["current_balance"] != 100.0 {
+	ids, _ := got["manual_batch_ids"].([]any)
+	amounts, _ := got["manual_batch_amounts"].(map[string]any)
+	// The remaining 5 was already estimated as consumed, but has not
+	// been confirmed by the official balance. Keep its lineage until
+	// the next reconciliation; repeated expiry passes must not release it.
+	if got["manual_batch_delta_cu"] != 5.0 || len(ids) != 1 || ids[0] != "b-manual" ||
+		amounts["b-manual"] != 5.0 || got["current_balance"] != 100.0 {
 		t.Fatalf("手工批次到期额未正确抵减：%s", raw)
 	}
 }

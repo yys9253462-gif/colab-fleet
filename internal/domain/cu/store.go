@@ -86,8 +86,18 @@ func (bs Batches) ReleaseManualExpiry(ctx context.Context, exec executor) error 
 		bs[i].expiredCU = 0
 	}
 	for account, amounts := range expired {
-		if err := releaseManualExpiry(ctx, exec, account, amounts); err != nil {
+		grants, err := releaseManualExpiry(ctx, exec, account, amounts)
+		if err != nil {
 			return err
+		}
+		// Keep the loaded batch in sync with its persisted grant, otherwise
+		// a later ShrinkGrantedIDs/SaveChanges can overwrite the expiry release.
+		for i := range bs {
+			if bs[i].account == account {
+				if granted, ok := grants[bs[i].ID]; ok {
+					bs[i].GrantedCU = granted
+				}
+			}
 		}
 	}
 	return nil
@@ -100,26 +110,26 @@ const (
 	manualAmountsKey = "manual_batch_amounts"
 )
 
-func releaseManualExpiry(ctx context.Context, exec executor, accountID string, amounts map[string]float64) error {
+func releaseManualExpiry(ctx context.Context, exec executor, accountID string, amounts map[string]float64) (map[string]float64, error) {
 	var raw sql.NullString
 	var curTotalGranted float64
 	err := exec.QueryRowContext(ctx, `SELECT last_cu_official_snapshot, cu_total_granted FROM accounts WHERE id = ?`, accountID).Scan(&raw, &curTotalGranted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
-		return nil
+		return nil, nil
 	}
 	var snap map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw.String), &snap) != nil || snap == nil {
-		return nil
+		return nil, nil
 	}
 	var ids []string
 	if v, ok := snap[manualIDsKey]; !ok || json.Unmarshal(v, &ids) != nil || len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	var delta float64
 	if v, ok := snap[manualDeltaKey]; ok {
@@ -129,11 +139,42 @@ func releaseManualExpiry(ctx context.Context, exec executor, accountID string, a
 	if v, ok := snap[manualAmountsKey]; ok {
 		_ = json.Unmarshal(v, &trackedAmounts)
 	}
+	// Legacy snapshots may only have IDs. An identified manual batch's
+	// current grant is sufficient provenance for its unconfirmed amount.
+	if trackedAmounts == nil {
+		trackedAmounts = make(map[string]float64)
+	}
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, known := trackedAmounts[id]; known {
+			continue
+		}
+		var grant float64
+		if err := exec.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`, id, accountID).Scan(&grant); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		trackedAmounts[id] = Round(max(0, grant))
+	}
+	clear(seen)
 	released := 0.0
 	releasedByBatch := make(map[string]float64)
 	ids = slices.DeleteFunc(ids, func(id string) bool {
+		if seen[id] {
+			return true
+		}
+		seen[id] = true
 		if amount, ok := amounts[id]; ok {
 			amt := Round(amount)
+			if tracked, known := trackedAmounts[id]; known {
+				amt = min(amt, Round(max(0, tracked)))
+			}
 			released = Round(released + amt)
 			releasedByBatch[id] = amt
 			if trackedAmt, hasTracked := trackedAmounts[id]; hasTracked {
@@ -149,45 +190,47 @@ func releaseManualExpiry(ctx context.Context, exec executor, accountID string, a
 		return false
 	})
 	if released == 0 {
-		return nil
+		return nil, nil
 	}
 	delta = Round(delta - released)
 	if delta == 0 {
 		delete(snap, manualDeltaKey)
 	} else if snap[manualDeltaKey], err = json.Marshal(delta); err != nil {
-		return err
+		return nil, err
 	}
 	if len(ids) == 0 {
 		delete(snap, manualIDsKey)
 	} else if snap[manualIDsKey], err = json.Marshal(ids); err != nil {
-		return err
+		return nil, err
 	}
 	if len(trackedAmounts) == 0 {
 		delete(snap, manualAmountsKey)
 	} else if snap[manualAmountsKey], err = json.Marshal(trackedAmounts); err != nil {
-		return err
+		return nil, err
 	}
 	out, err := json.Marshal(snap)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// 同步缩减已到期未印证手工批的 granted_cu 并扣减账号 cu_total_granted，在 Go 侧四舍五入确保 SQLite 与 PostgreSQL 行为一致。
+	newGrants := make(map[string]float64, len(releasedByBatch))
 	for bid, amt := range releasedByBatch {
 		var curGranted float64
 		if scanErr := exec.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ?`, bid).Scan(&curGranted); scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				continue
 			}
-			return scanErr
+			return nil, scanErr
 		}
 		nextGranted := Round(max(0, curGranted-amt))
 		if _, err := exec.ExecContext(ctx, `UPDATE cu_batches SET granted_cu = ? WHERE id = ?`, nextGranted, bid); err != nil {
-			return err
+			return nil, err
 		}
+		newGrants[bid] = nextGranted
 	}
 	nextTotalGranted := Round(max(0, curTotalGranted-released))
 	_, err = exec.ExecContext(ctx, `UPDATE accounts SET last_cu_official_snapshot = ?, cu_total_granted = ? WHERE id = ?`, string(out), nextTotalGranted, accountID)
-	return err
+	return newGrants, err
 }
 
 // Settle 在现有事务内清理过期批次、扣款和校准账号余额。金额为零时仅做校准。

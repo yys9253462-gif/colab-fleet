@@ -52,7 +52,7 @@ func StopCharges(ctx context.Context, tx *sql.Tx, account, node, prefix string, 
 	if err := rows.Err(); err != nil || !shared {
 		return charges, adjustment, err
 	}
-	peers, err := tx.QueryContext(ctx, `SELECT created_at,status,COALESCE(NULLIF(stopped_at,''),updated_at),cu_per_hour FROM pool_nodes
+	peers, err := tx.QueryContext(ctx, `SELECT created_at,status,verified_stopped,COALESCE(NULLIF(stopped_at,''),updated_at),cu_per_hour FROM pool_nodes
  WHERE account_id=? AND mode='live' AND source_type='colab' AND id<>? AND cu_per_hour>0 AND status IN ('running','warm','orphan','stopped')`, account, node)
 	if err != nil {
 		return nil, adjustment, err
@@ -60,17 +60,21 @@ func StopCharges(ctx context.Context, tx *sql.Tx, account, node, prefix string, 
 	defer peers.Close()
 	for peers.Next() {
 		var stamp, status, stop string
+		var verified bool
 		var rate float64
-		if err := peers.Scan(&stamp, &status, &stop, &rate); err != nil {
+		if err := peers.Scan(&stamp, &status, &verified, &stop, &rate); err != nil {
 			return nil, adjustment, err
 		}
 		opened, ok := core.ParseUTCTimestamp(stamp)
 		closed, known := core.ParseUTCTimestamp(stop)
-		if !ok || status == "stopped" && !known {
+		// A stop without provider confirmation is not a confirmed
+		// billing end. Keep it in the potential peer interval.
+		confirmedStop := status == "stopped" && verified
+		if !ok || confirmedStop && !known {
 			continue
 		}
 		for i, c := range charges {
-			if c.shared && !opened.After(c.At) && (status != "stopped" || !closed.Before(c.At)) {
+			if c.shared && !opened.After(c.At) && (!confirmedStop || !closed.Before(c.At)) {
 				charges[i].OtherRates += rate
 			}
 		}

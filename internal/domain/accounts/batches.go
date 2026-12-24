@@ -286,6 +286,80 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 	}, nil
 }
 
+// ConfirmBatchExpiry records an explicitly verified deadline for a historical
+// or automatically synchronized batch. Unknown dates are never inferred.
+// Repeating the same confirmation is safe; a different already-confirmed
+// date is rejected to avoid silently changing expiry or resurrecting CU.
+func (s *Service) ConfirmBatchExpiry(ctx context.Context, accountID, batchID, expiresAt, actor string) (float64, error) {
+	cleanAcc, cleanBatch := strings.TrimSpace(accountID), strings.TrimSpace(batchID)
+	if cleanAcc == "" || cleanBatch == "" {
+		return 0, ErrNotFound
+	}
+	expires, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(expiresAt))
+	if err != nil {
+		return 0, fmt.Errorf("%w: 到期时间必须是带时区的有效 RFC3339 时间", ErrInvalidInput)
+	}
+	now := s.now()
+	var activeBalance float64
+	changed := false
+	err = db.RunWithRetry(ctx, 5, func() error {
+		changed = false
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
+			return err
+		}
+		var grantedRaw, oldExpiry string
+		var confirmed int
+		if err := tx.QueryRowContext(ctx, `SELECT granted_at,expires_at,expiry_confirmed FROM cu_batches WHERE id=? AND account_id=?`, cleanBatch, cleanAcc).Scan(&grantedRaw, &oldExpiry, &confirmed); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		granted, valid := parseISOUTC(grantedRaw)
+		if !valid || !expires.After(granted) {
+			return fmt.Errorf("%w: 到期时间必须晚于批次授信时间", ErrInvalidInput)
+		}
+		if confirmed != 0 {
+			old, valid := parseISOUTC(oldExpiry)
+			if !valid || !expires.Equal(old) {
+				return fmt.Errorf("%w: 已确认的到期时间不能直接替换", ErrConflict)
+			}
+		} else {
+			expiryISO := expires.UTC().Format(time.RFC3339Nano)
+			res, err := tx.ExecContext(ctx, `UPDATE cu_batches SET expires_at=?,expiry_confirmed=1 WHERE id=? AND account_id=? AND expiry_confirmed=0`, expiryISO, cleanBatch, cleanAcc)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n != 1 {
+				return ErrConflict
+			}
+			if err := writeAuditLogInTx(ctx, tx, actor, "account.batch_expiry_confirmed", cleanAcc, "ok", "已人工确认算力批次真实到期时间", map[string]any{"batch_id": cleanBatch, "expires_at": expiryISO}, now); err != nil {
+				return err
+			}
+			changed = true
+		}
+		activeBalance, _, _, err = syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return 0, err
+	}
+	if changed {
+		s.notifyBatchesChanged()
+	}
+	return activeBalance, nil
+}
+
 // DeleteBatch 删除指定账号下错误补录或不需要的计算单元批次，并重新汇总最新有效余额与观测基准。
 func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor string) (float64, error) {
 	cleanAcc := strings.TrimSpace(accountID)
@@ -305,31 +379,24 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 		}
 		defer tx.Rollback()
 
-		var curTotalGranted float64
-		if scanErr := tx.QueryRowContext(
-			ctx,
-			`SELECT cu_total_granted FROM accounts WHERE id = ?`+s.accountWriteLock(),
-			cleanAcc,
-		).Scan(&curTotalGranted); scanErr != nil {
-			if errors.Is(scanErr, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return scanErr
+		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
+			return err
 		}
-
-		if scanErr := tx.QueryRowContext(
-			ctx,
-			`SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`,
-			cleanBatch, cleanAcc,
-		).Scan(&deletedGranted); scanErr != nil {
-			if errors.Is(scanErr, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return scanErr
-		}
-
 		balBefore, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now)
 		if err != nil {
+			return err
+		}
+		// Expiry processing may shrink this batch or others in the same
+		// transaction. Re-read both amounts after it, never overwrite the
+		// resulting cumulative grant with a pre-expiry value.
+		var curTotalGranted float64
+		if err := tx.QueryRowContext(ctx, `SELECT cu_total_granted FROM accounts WHERE id = ?`, cleanAcc).Scan(&curTotalGranted); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`, cleanBatch, cleanAcc).Scan(&deletedGranted); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
 			return err
 		}
 		res, delErr := tx.ExecContext(ctx, `DELETE FROM cu_batches WHERE id = ? AND account_id = ?`, cleanBatch, cleanAcc)

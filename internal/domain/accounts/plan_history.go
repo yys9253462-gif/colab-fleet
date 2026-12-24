@@ -140,7 +140,7 @@ func intervalCost(from, to time.Time, events []planPosting) grantInterval {
 }
 
 func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, history bool) ([]planSample, []planPosting, time.Time, error) {
-	kinds := "'account.batch_add','account.batch_deleted','account.registered_email_changed','account.reauthorize'"
+	kinds := "'account.batch_add','account.batch_deleted','account.batch_expiry_confirmed','account.registered_email_changed','account.reauthorize'"
 	// 实时查询同样需要上期的同步回执，以便跨版本核对最后一笔旧流水。
 	kinds += ",'account.sync_live'"
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT action,created_at,metadata_json FROM audit_logs
@@ -170,7 +170,7 @@ func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, 
 			if at.After(boundary) {
 				boundary = at
 			}
-		case "account.batch_add", "account.batch_deleted":
+		case "account.batch_add", "account.batch_deleted", "account.batch_expiry_confirmed":
 			markers = append(markers, planPosting{at: at, uncertain: true})
 		case "account.sync_live":
 			var obs struct {

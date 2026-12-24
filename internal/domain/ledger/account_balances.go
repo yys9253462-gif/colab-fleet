@@ -202,7 +202,7 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 		FROM pool_nodes
 		WHERE source_type = 'colab'
 		  AND mode = ?
-		  AND status IN ('running', 'warm', 'orphan')
+		  AND (status IN ('running', 'warm', 'orphan') OR (status = 'stopped' AND verified_stopped = 0))
 		  AND cu_per_hour > 0`, mode)
 	if err != nil {
 		return PoolRunwayOverview{}, err
@@ -246,8 +246,9 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 			inflight = cu.EstimateInflightCU(a.lastObservedAt, burnRate, nowUTC)
 		}
 		var currentRunway *float64
+		var usableRunwayCU float64
 		if burnRate > 0 && a.reported {
-			currentRunway = cu.RunwayHoursWithBatches(bs, a.rawBalance, burnRate, inflight, nowUTC)
+			currentRunway, usableRunwayCU = cu.ProjectRunwayWithBatches(bs, a.rawBalance, burnRate, inflight, nowUTC)
 		}
 
 		out.AccountDetails[id] = AccountRunwayDetail{
@@ -262,8 +263,7 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 
 		if a.dispatchable {
 			if burnRate > 0 {
-				eff := math.Max(0, activeBal-inflight)
-				activePoolEffBal += eff
+				activePoolEffBal += usableRunwayCU
 				activePoolBurn += burnRate
 				if isLive && currentRunway != nil {
 					v := *currentRunway
@@ -300,7 +300,7 @@ func QueryPoolRunwayBurnStats(ctx context.Context, reader ledgerReader, mode str
 		 LEFT JOIN accounts ON accounts.id = pool_nodes.account_id
 		 WHERE pool_nodes.source_type = 'colab'
 		   AND pool_nodes.mode = ?
-		   AND pool_nodes.status IN ('running', 'warm', 'orphan')
+		   AND (pool_nodes.status IN ('running', 'warm', 'orphan') OR (pool_nodes.status = 'stopped' AND pool_nodes.verified_stopped = 0))
 		   AND pool_nodes.cu_per_hour > 0`,
 		mode,
 	).Scan(&stats.ActiveCount, &stats.TotalBurnRate, &stats.RunwayCount, &stats.RunwayBurnRate)

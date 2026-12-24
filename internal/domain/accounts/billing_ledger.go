@@ -181,16 +181,41 @@ func manualBatchStateTx(ctx context.Context, tx *sql.Tx, accountID string) (floa
 	}
 	netDelta := round4(snap.ManualBatchDeltaCU)
 	trackedAdded := 0.0
-	if len(snap.ManualBatchIDs) > 0 {
-		if len(snap.ManualBatchAmounts) > 0 {
-			for _, bid := range snap.ManualBatchIDs {
-				if amt := snap.ManualBatchAmounts[bid]; amt > 0 && !math.IsNaN(amt) && !math.IsInf(amt, 0) {
-					trackedAdded = round4(trackedAdded + amt)
-				}
+	missing := make(map[string]bool)
+	seen := make(map[string]bool)
+	for _, bid := range snap.ManualBatchIDs {
+		if bid == "" || seen[bid] {
+			continue
+		}
+		seen[bid] = true
+		if amt, ok := snap.ManualBatchAmounts[bid]; ok && amt >= 0 && !math.IsNaN(amt) && !math.IsInf(amt, 0) {
+			trackedAdded = round4(trackedAdded + amt)
+		} else {
+			missing[bid] = true
+		}
+	}
+	// A pre-per-batch-amount snapshot can have tracked IDs alongside
+	// amounts added by a newer build. Recover each missing amount from
+	// its specific tracked grant, never from an unrelated net delta.
+	// A snapshot with no ID provenance remains unclassified.
+	if len(missing) > 0 {
+		rows, err := tx.QueryContext(ctx, `SELECT id, granted_cu FROM cu_batches WHERE account_id = ?`, accountID)
+		if err != nil {
+			return 0, nil, 0, 0, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var bid string
+			var grant float64
+			if err := rows.Scan(&bid, &grant); err != nil {
+				return 0, nil, 0, 0, err
 			}
-		} else if netDelta > 0 {
-			// 向下兼容旧版快照（仅记录了 manual_batch_delta_cu 与 manual_batch_ids）。
-			trackedAdded = netDelta
+			if missing[bid] && grant > 0 && !math.IsNaN(grant) && !math.IsInf(grant, 0) {
+				trackedAdded = round4(trackedAdded + grant)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return 0, nil, 0, 0, err
 		}
 	}
 	pendingMicro := round4(math.Max(0, snap.PendingMicroDropCU))
@@ -667,7 +692,7 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 	remoteEndpoints map[string]bool,
 ) (*stoppedBillingCandidate, error) {
 	activeRows, err := tx.QueryContext(ctx, `SELECT gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(colab_endpoint,'') FROM pool_nodes
-		WHERE account_id=? AND source_type='colab' AND mode='live' AND status IN ('running','warm','orphan')`,
+		WHERE account_id=? AND source_type='colab' AND mode='live' AND (status IN ('running','warm','orphan') OR (status='stopped' AND verified_stopped=0))`,
 		accountID)
 	if err != nil {
 		return nil, err
@@ -875,9 +900,9 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, created_at, COALESCE(runtime_started_at, ''), COALESCE(colab_endpoint, '')
+		`SELECT id, gpu_type, cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, created_at, COALESCE(runtime_started_at, ''), COALESCE(colab_endpoint, ''), status
 		 FROM pool_nodes
-		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND (status IN ('running', 'warm', 'orphan') OR (status='stopped' AND verified_stopped=0))
 		 ORDER BY id ASC`,
 		accountID,
 	)
@@ -891,9 +916,11 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 		endpoint         string
 	}
 	activeNodes := make([]observedNode, 0)
+	unverifiedWithoutRoster := false
 	for rows.Next() {
 		var n observedNode
-		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &n.ZeroCUT4, &n.createdAt, &n.runtimeStartedAt, &n.endpoint); scanErr != nil {
+		var status string
+		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour, &n.ZeroCUT4, &n.createdAt, &n.runtimeStartedAt, &n.endpoint, &status); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -901,11 +928,22 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 		if remoteEndpoints != nil && !remoteEndpoints[strings.TrimSpace(n.endpoint)] {
 			continue
 		}
+		if status == "stopped" && remoteEndpoints == nil {
+			// Unverified stops remain in risk/burn-rate totals, but without
+			// a fresh roster they are not proven billable allocation owners.
+			if !colab.IsCPUAccelerator(n.GPUType) && !(n.ZeroCUT4 && n.CUPerHour <= 0) {
+				unverifiedWithoutRoster = true
+			}
+			continue
+		}
 		activeNodes = append(activeNodes, n)
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, err
+	}
+	if unverifiedWithoutRoster {
+		return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 	}
 	// 与燃速校准一致：同时存在常规计费卡（含 GPU 与张量处理器 TPU）时，无卡会话与 zero_cu_t4=1 免费 T4 均不分摊官方实扣；
 	// 仅当账号只跑免费 T4 而官方实际扣费时才允许归属免费 T4；
@@ -1337,7 +1375,22 @@ func allocateMultiCardDebit(
 							maxIdx = j
 						}
 					}
-					parts[maxIdx] = round4(math.Max(0, parts[maxIdx]-overflow))
+					take := min(parts[maxIdx], overflow)
+					parts[maxIdx] = round4(parts[maxIdx] - take)
+					overflow = round4(overflow - take)
+					// Rounding many tiny shares can overflow more than one
+					// part. Remove the entire remainder deterministically.
+					for _, j := range free[:pos] {
+						if overflow <= 0 {
+							break
+						}
+						if j == maxIdx {
+							continue
+						}
+						take = min(parts[j], overflow)
+						parts[j] = round4(parts[j] - take)
+						overflow = round4(overflow - take)
+					}
 					reSum := 0.0
 					for _, j := range free[:pos] {
 						reSum = round4(reSum + parts[j])
