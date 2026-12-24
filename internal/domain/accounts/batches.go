@@ -382,22 +382,44 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
 			return err
 		}
+		var exists int
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM cu_batches WHERE id = ? AND account_id = ?`,
+			cleanBatch, cleanAcc,
+		).Scan(&exists); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return scanErr
+		}
+
+		// 先执行到期清零与手工到期释放，再重读最新的 cu_total_granted 与待删批次 granted_cu，
+		// 避免删批事务内并发触发的 ReleaseManualExpiry 扣减被过期前的旧值覆写。
 		balBefore, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now)
 		if err != nil {
 			return err
 		}
-		// Expiry processing may shrink this batch or others in the same
-		// transaction. Re-read both amounts after it, never overwrite the
-		// resulting cumulative grant with a pre-expiry value.
 		var curTotalGranted float64
-		if err := tx.QueryRowContext(ctx, `SELECT cu_total_granted FROM accounts WHERE id = ?`, cleanAcc).Scan(&curTotalGranted); err != nil {
-			return err
-		}
-		if err := tx.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`, cleanBatch, cleanAcc).Scan(&deletedGranted); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT cu_total_granted FROM accounts WHERE id = ?`,
+			cleanAcc,
+		).Scan(&curTotalGranted); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
 				return ErrNotFound
 			}
-			return err
+			return scanErr
+		}
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`,
+			cleanBatch, cleanAcc,
+		).Scan(&deletedGranted); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return scanErr
 		}
 		res, delErr := tx.ExecContext(ctx, `DELETE FROM cu_batches WHERE id = ? AND account_id = ?`, cleanBatch, cleanAcc)
 		if delErr != nil {

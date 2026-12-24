@@ -22,10 +22,13 @@ plan() {
 entry=$(awk '/^## 安装到 VPS/{vps=1;next} vps && /^```bash$/{getline;print;exit}' "$doc")
 readme_entry() {
   [[ $entry == 'curl -fsSL https://github.com/yys9253462-gif/colab-fleet/raw/main/i | bash' && -s $root/i ]] &&
-    grep -q 'releases/latest/download/install.sh' "$root/i"
+    grep -Fq 'https://github.com/yys9253462-gif/colab-fleet/releases' "$root/i" &&
+    grep -Fq 'SHA256SUMS.txt' "$root/i" &&
+    grep -Fq 'sha256sum --check' "$root/i" &&
+    ! grep -Fq 'releases/latest/download/install.sh' "$root/i"
 }
 short_entry() (
-  # 只执行经过上面固定字符串校验的命令，模拟两次下载和 sudo，不修改系统。
+  # 只执行经过上面固定字符串校验的命令，模拟标签锁定、摘要校验与 sudo 启动，不修改系统。
   readme_entry || exit 1
   export root work
   mkdir bin
@@ -37,25 +40,54 @@ if [[ $* == '-fsSL https://github.com/yys9253462-gif/colab-fleet/raw/main/i' ]];
   cat "$root/i"
   exit
 fi
-[[ $* == *'https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh'* ]]
-while [[ $# -gt 1 && $1 != -o ]]; do shift; done
-[[ $1 == -o && $2 == /tmp/colab-fleet.* && -f $2 ]]
-echo "$2" >target
-printf '%s\n' '[[ -t 0 ]] || exit 9' 'echo entered >>calls' 'exec bash "$work/menu.sh" --dry-run' >"$2"
+if [[ $* == *'--head'* && $* == *'https://github.com/yys9253462-gif/colab-fleet/releases/latest'* ]]; then
+  printf '302 https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.2.74'
+  exit
+fi
+url=''
+out=''
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -o ]]; then
+    out=$2
+    shift 2
+    continue
+  fi
+  if [[ $1 == https://* ]]; then url=$1; fi
+  shift
+done
+[[ -n $out && $out == /tmp/colab-fleet.*/* ]]
+tmp_dir=$(dirname "$out")
+printf '%s\n' "$tmp_dir" >target_dir
+payload=$'[[ -t 0 ]] || exit 9\necho entered >>calls\nexec bash "$work/menu.sh" --dry-run\n'
+if [[ $url == 'https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.2.74/SHA256SUMS.txt' ]]; then
+  sum=$(printf '%s' "$payload" | sha256sum | awk '{print $1}')
+  if [[ -f tamper ]]; then
+    sum='0000000000000000000000000000000000000000000000000000000000000000'
+  fi
+  printf '%s  install.sh\n' "$sum" >"$out"
+  exit
+fi
+[[ $url == 'https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.2.74/install.sh' ]]
+printf '%s' "$payload" >"$out"
 [[ ! -f interrupt ]] || exit 18
 FAKE
   cat >bin/sudo <<'FAKE'
 #!/bin/bash
-[[ $1 == bash && $2 == "$(<target)" && $# == 2 ]] || exit 8
-exec "$@"
+dir=$(<target_dir)
+[[ $# == 6 && $1 == bash && $2 == "$dir/install.sh" && $3 == --repo && $4 == yys9253462-gif/colab-fleet && $5 == --tag && $6 == v2.2.74 ]] || exit 8
+exec bash "$2"
 FAKE
   chmod 700 bin/curl bin/sudo
   export PATH="$work/bin:/usr/bin:/bin"
   printf '1\ny\npanel.example.test\n\n\n' | timeout 8 script -qec "$entry" /dev/null >output || exit 1
-  grep -q '操作 install.*域名 panel.example.test' output && [[ ! -e $(<target) ]] || exit 1
+  grep -q '操作 install.*域名 panel.example.test' output && [[ ! -e $(<target_dir) ]] || exit 1
+  touch tamper
+  if timeout 8 script -qec "$entry" /dev/null </dev/null >output; then exit 1; fi
+  [[ ! -e $(<target_dir) ]] || exit 1
+  rm -f tamper
   touch interrupt
   if timeout 8 script -qec "$entry" /dev/null </dev/null >output; then exit 1; fi
-  [[ ! -e $(<target) ]] || exit 1
+  [[ ! -e $(<target_dir) ]] || exit 1
   touch cutoff
   if timeout 8 script -qec "$entry" /dev/null </dev/null >output; then exit 1; fi
   [[ $(wc -l <calls) == 1 ]]

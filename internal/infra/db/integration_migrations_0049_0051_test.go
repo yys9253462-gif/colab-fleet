@@ -35,10 +35,14 @@ func integratedMigrationSources(t *testing.T) (fs.FS, int) {
 			t.Fatalf("migration gap or duplicate: expected %04d, got %s", version, entry.Name())
 		}
 	}
-	if version < 50 {
+	if version < 51 {
 		t.Fatalf("missing integrated migrations: %d", version)
 	}
-	for _, name := range []string{"0049_colab_public_runtime_identity.sql", "0050_gateway_image_job_receipts.sql"} {
+	for _, name := range []string{
+		"0049_cu_batch_expiry_confirmed_backfill.sql",
+		"0050_colab_public_runtime_identity.sql",
+		"0051_gateway_image_job_receipts.sql",
+	} {
 		if _, err := fs.Stat(files, name); err != nil {
 			t.Fatal(err)
 		}
@@ -157,15 +161,22 @@ func TestIntegratedMigrationsUpgradeFrom48SQLite(t *testing.T) {
 		t.Fatalf("apply 0049: %v, %v", result, e)
 	}
 	assertIntegratedMigrationState(t, conn, 49)
-	if !integratedTableExists(t, conn, "colab_public_runtime_links") || integratedTableExists(t, conn, "gateway_image_job_receipts") {
-		t.Fatal("0049 DDL was not isolated to runtime identity")
+	if integratedTableExists(t, conn, "colab_public_runtime_links") || integratedTableExists(t, conn, "gateway_image_job_receipts") {
+		t.Fatal("0049 backfill must not create 0050/0051 tables")
 	}
 	if result, e := provider.UpTo(ctx, 50); e != nil || len(result) != 1 {
 		t.Fatalf("apply 0050: %v, %v", result, e)
 	}
 	assertIntegratedMigrationState(t, conn, 50)
+	if !integratedTableExists(t, conn, "colab_public_runtime_links") || integratedTableExists(t, conn, "gateway_image_job_receipts") {
+		t.Fatal("0050 DDL was not isolated to runtime identity")
+	}
+	if result, e := provider.UpTo(ctx, 51); e != nil || len(result) != 1 {
+		t.Fatalf("apply 0051: %v, %v", result, e)
+	}
+	assertIntegratedMigrationState(t, conn, 51)
 	if !integratedTableExists(t, conn, "gateway_image_job_receipts") {
-		t.Fatal("0050 receipt table missing")
+		t.Fatal("0051 receipt table missing")
 	}
 	if _, err = conn.ExecContext(ctx, "INSERT INTO colab_public_runtime_links(account_id,endpoint,runtime_id,owner_hash,updated_at) VALUES(?,?,?,?,?)", "fixture-account", "fixture-endpoint", "fixture-runtime", "fixture-owner", stamp); err != nil {
 		t.Fatal(err)
@@ -204,7 +215,11 @@ func TestIntegratedMigrationsUpgradeFrom48SQLite(t *testing.T) {
 
 func TestIntegratedMigrationDDLPostgresDialectSource(t *testing.T) {
 	files, _ := integratedMigrationSources(t)
-	for _, name := range []string{"0049_colab_public_runtime_identity.sql", "0050_gateway_image_job_receipts.sql"} {
+	for _, name := range []string{
+		"0049_cu_batch_expiry_confirmed_backfill.sql",
+		"0050_colab_public_runtime_identity.sql",
+		"0051_gateway_image_job_receipts.sql",
+	} {
 		data, err := fs.ReadFile(files, name)
 		if err != nil {
 			t.Fatal(err)
@@ -218,5 +233,32 @@ func TestIntegratedMigrationDDLPostgresDialectSource(t *testing.T) {
 				t.Fatalf("%s: %v", name, err)
 			}
 		}
+	}
+}
+
+// TestIntegratedMigrationRejectsOutOfOrderGap 验证 Goose 默认严格顺序模式下，
+// 若历史库已跳号写入 50/51 绝不允许偷偷补插低编号 49（防止静默乱序破坏）。
+func TestIntegratedMigrationRejectsOutOfOrderGap(t *testing.T) {
+	files, _ := integratedMigrationSources(t)
+	ctx := t.Context()
+	conn, err := sql.Open("sqlite", buildSQLiteDSN(filepath.Join(t.TempDir(), "gap.db"), false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetMaxOpenConns(1)
+	defer conn.Close()
+	provider, err := goose.NewProvider(goose.DialectSQLite3, conn, files, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = provider.UpTo(ctx, 48); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(ctx, `INSERT INTO goose_db_version(version_id, is_applied) VALUES (50, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	st := &Store{SQL: conn, Dialect: DialectSQLite}
+	if err = st.Migrate(ctx); err == nil {
+		t.Fatal("已存在 50 号跳过 49 号时，Migrate 必须拒绝补插低编号迁移")
 	}
 }

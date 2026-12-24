@@ -24,8 +24,8 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
-// BillablePoolNodeSQL 筛选当前仍按计算单元计费的云端节点，调用方另按运行模式限定范围。
-const BillablePoolNodeSQL = `source_type = 'colab' AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`
+// BillablePoolNodeSQL 筛选当前仍按计算单元计费或存在未确认停机计费风险的云端节点，调用方另按运行模式限定范围。
+const BillablePoolNodeSQL = `source_type = 'colab' AND (status IN ('running', 'warm', 'orphan') OR (status = 'stopped' AND COALESCE(verified_stopped, 0) = 0)) AND cu_per_hour > 0`
 
 // Service 承载账单统计、审计日志、系统设置、新手向导、就绪体检与脱敏备份恢复业务。
 type Service struct {

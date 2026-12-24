@@ -122,7 +122,11 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
 	exec("UPDATE pool_nodes SET cu_per_hour=300")
 	exec("UPDATE cu_batches SET remaining_cu=0.0001")
 	check(5, 0.0001, 300, 0.0001)
-	exec("UPDATE pool_nodes SET status='stopped'")
+	// 未确认停机（verified_stopped=0）仍存在云端计费风险，必须保留燃速与续航风险。
+	exec("UPDATE pool_nodes SET status='stopped', verified_stopped=0")
+	check(5, 0.0001, 300, 0.0001)
+	// 仅在云端确认停机（verified_stopped=1）后燃速清零且无续航折算。
+	exec("UPDATE pool_nodes SET verified_stopped=1")
 	check(5, 0.0001, 0, nil)
 
 	// 演练模式不混用真实账号余额折算虚拟续航，estimated_runway_hours 必须为 nil。

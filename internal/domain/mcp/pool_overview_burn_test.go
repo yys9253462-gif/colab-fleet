@@ -14,14 +14,14 @@ func TestPoolOverviewMatchesLedgerForBillableNodes(t *testing.T) {
 	ctx := context.Background()
 	store, router, _, key, _ := setupMCPTest(t)
 	ledgerSvc := ledger.NewService(store, nil, core.Settings{Mode: core.ModeLive})
-	// 夹具另有两张运行中的云端卡，各 12.35 CU/h。自有、停机及其他模式节点即使有标称费率也不计入。
+	// 夹具另有两张运行中的云端卡，各 12.35 CU/h。自有、已确认停机及其他模式节点即使有标称费率也不计入。
 	_, err := store.SQL.ExecContext(ctx, `INSERT INTO pool_nodes
-		(id, name, source_type, gpu_type, status, mode, cu_per_hour, last_heartbeat_at, created_at, updated_at) VALUES
-		('warm','热池','colab','T4','warm','live',1.5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-		('orphan','游离卡','colab','T4','orphan','live',2.3456,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-		('ssh','自有主机','ssh','T4','running','live',100,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-		('stopped','已停卡','colab','T4','stopped','live',200,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-		('simulation','演练卡','colab','T4','orphan','simulation',300,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
+		(id, name, source_type, gpu_type, status, verified_stopped, mode, cu_per_hour, last_heartbeat_at, created_at, updated_at) VALUES
+		('warm','热池','colab','T4','warm',0,'live',1.5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+		('orphan','游离卡','colab','T4','orphan',0,'live',2.3456,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+		('ssh','自有主机','ssh','T4','running',0,'live',100,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+		('stopped','已停卡','colab','T4','stopped',1,'live',200,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+		('simulation','演练卡','colab','T4','orphan',0,'simulation',300,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +91,15 @@ func TestPoolOverviewMatchesLedgerForBillableNodes(t *testing.T) {
 		}
 	}
 	t.Run("运行与游离并存", func(t *testing.T) { check(t, "live", 28.5456, 3, 1) })
-	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET status='stopped' WHERE source_type='colab' AND mode='live'`); err != nil {
+	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET status='stopped' WHERE source_type='colab' AND mode='live' AND id<>'stopped'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("未确认停机云卡保留计费燃速", func(t *testing.T) { check(t, "live", 28.5456, 1, 0) })
+	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET verified_stopped=1 WHERE source_type='colab' AND mode='live'`); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("全部云卡已停但账号仍有旧费率", func(t *testing.T) { check(t, "live", 0, 1, 0) })
-	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET status='orphan', cu_per_hour=0.0005 WHERE id='orphan'`); err != nil {
+	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET status='orphan', verified_stopped=0, cu_per_hour=0.0005 WHERE id='orphan'`); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("只剩低费率游离卡", func(t *testing.T) { check(t, "live", 0.0005, 1, 0) })
