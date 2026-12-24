@@ -78,9 +78,11 @@ func (b *colabRuntimeBridge) readPublicRuntimeIdentity(ctx context.Context, acco
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var ownerHash, email string
+	var releasedInt int
 	err = b.store.SQL.QueryRowContext(ctx, `SELECT l.runtime_id,l.owner_hash,l.released,a.email
         FROM colab_public_runtime_links l JOIN accounts a ON a.id=l.account_id
-        WHERE l.account_id=? AND l.endpoint=?`, accountID, endpoint).Scan(&runtimeID, &ownerHash, &released, &email)
+        WHERE l.account_id=? AND l.endpoint=?`, accountID, endpoint).Scan(&runtimeID, &ownerHash, &releasedInt, &email)
+	released = releasedInt != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, false, nil
 	}

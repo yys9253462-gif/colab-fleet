@@ -92,6 +92,76 @@ func (s *Service) readImageJobReceipt(ctx context.Context, id string) (*imageJob
 	return &j, nil
 }
 
+const (
+	// 终态生图回执默认保留 7 天且上限 5000 条，防止长期运行导致回执表无限膨胀；
+	// 所有非终态与未确认态（queued/running/cancelling/uncertain）均受保护，严禁自动裁剪。
+	defaultImageReceiptRetention     = 7 * 24 * time.Hour
+	defaultImageReceiptMaxTerminal   = 5000
+	defaultImageReceiptPruneInterval = 10 * time.Minute
+)
+
+func (s *Service) pruneImageJobReceipts(ctx context.Context, now time.Time, retention time.Duration, maxTerminal int) (int64, error) {
+	if s == nil || s.store == nil || s.store.SQL == nil {
+		return 0, nil
+	}
+	if retention <= 0 {
+		retention = defaultImageReceiptRetention
+	}
+	if maxTerminal <= 0 {
+		maxTerminal = defaultImageReceiptMaxTerminal
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cutoff := now.UTC().Add(-retention).Format(time.RFC3339Nano)
+	var totalDeleted int64
+	err := db.RunWithRetry(pruneCtx, 3, func() error {
+		totalDeleted = 0
+		tx, err := s.store.SQL.BeginTx(pruneCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		resAge, err := tx.ExecContext(pruneCtx, `DELETE FROM gateway_image_job_receipts
+            WHERE status IN ('completed', 'failed', 'cancelled')
+              AND updated_at < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		if n, err := resAge.RowsAffected(); err == nil {
+			totalDeleted += n
+		}
+		resCap, err := tx.ExecContext(pruneCtx, `DELETE FROM gateway_image_job_receipts
+            WHERE status IN ('completed', 'failed', 'cancelled')
+              AND id NOT IN (
+                  SELECT id FROM gateway_image_job_receipts
+                  WHERE status IN ('completed', 'failed', 'cancelled')
+                  ORDER BY updated_at DESC, id DESC
+                  LIMIT ?
+              )`, maxTerminal)
+		if err != nil {
+			return err
+		}
+		if n, err := resCap.RowsAffected(); err == nil {
+			totalDeleted += n
+		}
+		return tx.Commit()
+	})
+	return totalDeleted, err
+}
+
+func (m *imageJobManager) maybePruneReceipts(now time.Time) {
+	m.budgetMu.Lock()
+	if !m.receiptPruneAt.IsZero() && now.Sub(m.receiptPruneAt) < defaultImageReceiptPruneInterval {
+		m.budgetMu.Unlock()
+		return
+	}
+	m.receiptPruneAt = now
+	m.budgetMu.Unlock()
+	if _, err := m.svc.pruneImageJobReceipts(context.Background(), now, defaultImageReceiptRetention, defaultImageReceiptMaxTerminal); err != nil {
+		slog.Warn("定期裁剪过期生图终态回执失败（不影响当前任务回执）", "error", err)
+	}
+}
+
 func (m *imageJobManager) persistTerminalLocked(j *imageJobRecord, statusCode int) {
 	if err := m.svc.saveImageJobReceipt(j, statusCode); err != nil {
 		slog.Error("Image job terminal receipt unavailable", "job_id", j.id)
@@ -102,7 +172,9 @@ func (m *imageJobManager) persistTerminalLocked(j *imageJobRecord, statusCode in
 		j.errCode = "job_receipt_unavailable"
 		j.errText = "Job terminal state was not durably recorded; do not automatically resubmit."
 		j.stage = "Terminal receipt unavailable"
+		return
 	}
+	m.maybePruneReceipts(j.updatedAt)
 }
 
 func (m *imageJobManager) lookup(ctx context.Context, id string) (*imageJobRecord, error) {
