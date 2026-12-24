@@ -123,6 +123,22 @@ func TestGatewayImageAuthCacheAndReceiptsRegression(t *testing.T) {
 	if again.Header().Get("X-Nexus-Cache") != "HIT" || hits.Load() != 2 {
 		t.Fatalf("cache failed, hits=%d", hits.Load())
 	}
+	var localHits int
+	if err := svc.store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM gateway_requests WHERE key_id=? AND node_id IS NULL AND status_code=200`, a.Key.ID).Scan(&localHits); err != nil || localHits != 1 {
+		t.Fatalf("sync cache hit falsely attributed to node: %d err=%v", localHits, err)
+	}
+	cachedJobResp := gatewayJobRequest(t, router, http.MethodPost, "/v1/images/jobs", a.RawKey, input)
+	if cachedJobResp.Code != 200 || cachedJobResp.Header().Get("X-Nexus-Cache") != "HIT" {
+		t.Fatalf("async cache hit failed: %d %s", cachedJobResp.Code, cachedJobResp.Body.String())
+	}
+	cachedJob := gatewayJobDecode(t, cachedJobResp)
+	if !cachedJob.Cached || cachedJob.NodeID == "" {
+		t.Fatalf("cache receipt lost source: %+v", cachedJob)
+	}
+	if err := svc.store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM gateway_requests WHERE id=? AND node_id IS NULL AND status_code=200`, "gwr-"+cachedJob.JobID).Scan(&localHits); err != nil || localHits != 1 {
+		t.Fatalf("async cache hit falsely attributed to node: %d err=%v", localHits, err)
+	}
+
 	input["style"] = "B"
 	changed := gatewayJobRequest(t, router, http.MethodPost, "/v1/images/generations", a.RawKey, input)
 	if changed.Code != 200 || !strings.Contains(changed.Body.String(), "orgA/model:B") || changed.Header().Get("X-Nexus-Cache") != "MISS" {

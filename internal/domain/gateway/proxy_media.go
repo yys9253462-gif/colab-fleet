@@ -152,7 +152,7 @@ func (s *Service) handleJSONMediaForward(
 		imageCacheKey = buildImageCacheKey(mode, key.ID, targets[0], payload, imageDelivery)
 		if hit, ok := s.getImageCache(imageCacheKey); ok {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: protocol, Model: modelName, NodeID: hit.nodeID, KeyID: key.ID,
+				Protocol: protocol, Model: modelName, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(mode),
 				LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 			})

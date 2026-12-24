@@ -45,6 +45,10 @@ func (s *Service) saveImageJobReceiptWithContext(parent context.Context, j *imag
 			entry := GatewayRequestLog{ID: "gwr-" + j.id, Protocol: "openai-image", Model: j.model, NodeID: j.nodeID,
 				KeyID: j.keyID, Mode: string(j.mode), RoutingStrategy: j.strategy, StatusCode: statusCode,
 				ErrorMessage: j.errCode, LatencyMS: j.updatedAt.Sub(j.createdAt).Milliseconds(), CreatedAt: j.updatedAt.UTC().Format(time.RFC3339Nano)}
+			// Cached results are gateway-local requests, not a new node inference.
+			if j.cached {
+				entry.NodeID = ""
+			}
 			if entry.RoutingStrategy == "" {
 				entry.RoutingStrategy = DefaultRoutingStrategy
 			}
