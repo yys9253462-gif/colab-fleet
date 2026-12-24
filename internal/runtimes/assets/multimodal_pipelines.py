@@ -73,10 +73,15 @@ def _apply_diffusers_cpu_offload(pipe: Any, load_opts: Dict[str, Any]) -> None:
     else:
         pipe.to("cuda")
 
-def _load_pipeline_locked():
+def _load_pipeline_locked(run_control=None):
     global _PIPELINE, _PIPELINE_KIND, _PIPELINE_CLS_NAME, _MODEL_INDEX_META, _LOAD_ERROR, _FALLBACK_NOTE, _VOXCPM_LORA_READY, _BUILTIN_PE_ENABLED
     if _PIPELINE is not None:
-        return _PIPELINE, _PIPELINE_KIND
+        if not (_PIPELINE_KIND.startswith("comfy_") and not _comfy_pipe_alive(_PIPELINE)):
+            return _PIPELINE, _PIPELINE_KIND
+        if not _stop_comfy_proc(_PIPELINE.proc):
+            raise RuntimeError("旧 ComfyUI 进程仍未确认退出")
+        _PIPELINE = None
+        _LOAD_ERROR = None
     print(f"[星穹多模态] 开始 loading model 权重进入显存：{MODEL_ID} ({MODALITY})...", flush=True)
     try:
         if MODALITY in {"image", "video"}:
@@ -95,7 +100,10 @@ def _load_pipeline_locked():
             is_gguf_2512 = MODALITY == "image" and (PIPELINE_KIND_HINT == "qwen_image_2512_gguf" or MODEL_ID.lower() == "unsloth/qwen-image-2512-gguf")
             modular_img_kind = "" if (comfy_img_kind or is_gguf_2512) else (_detect_modular_image_kind(PIPELINE_KIND_HINT, idx_cls, MODEL_ID) if MODALITY == "image" else "")
             if comfy_img_kind:
-                _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_img_kind, MODEL_DIR)
+                if run_control is None:
+                    _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_img_kind, MODEL_DIR)
+                else:
+                    _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_img_kind, MODEL_DIR, run_control=run_control)
             elif is_gguf_2512:
                 _PIPELINE, _PIPELINE_KIND = _load_l4_gguf_image_pipeline(MODEL_DIR, dtype, torch)
             elif is_minimax_modular:
@@ -437,6 +445,9 @@ def _build_torch_generator(seed: Optional[int]) -> Any:
 
 
 class _ImgReq(BaseModel):
+    # 仅由受信任网关转发的内部作业关联字段；外部网关先删除客户端同名字段。
+    nexus_job_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{24}$")
+    nexus_timeout_seconds: Optional[int] = Field(default=None, ge=1, le=1800)
     model: str = MODEL_ID
     prompt: str = Field(..., min_length=1, max_length=8000)
     size: str = DEFAULT_RESOLUTION

@@ -56,7 +56,10 @@ _GPU_THREAD_ID: Optional[int] = None
 
 
 # 排队上限：GPU 串行执行，积压过多时请求线程会耗尽线程池并拖垮健康探针，超限直接返回 429。
-_MAX_PENDING = max(1, int(os.environ.get("NEXUS_MM_MAX_PENDING", "6") or "6"))
+try:
+    _MAX_PENDING = max(1, min(32, int(os.environ.get("NEXUS_MM_MAX_PENDING", "6") or "6")))
+except ValueError:
+    _MAX_PENDING = 6
 _PENDING = 0
 _PENDING_LOCK = threading.Lock()
 _CURRENT_TASK_STARTED_AT: Optional[float] = None

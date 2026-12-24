@@ -164,6 +164,8 @@ def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
     import contextlib
 
     lid = (lora_id or "").strip()
+    if globals().get("_OMNI_CACHE_POISONED", False):
+        raise HTTPException(status_code=503, detail="OmniVoice 适配器状态无法确认，请重启该模型服务后重试")
     if not lid:
         return _OMNI_PEFT.disable_adapter() if _OMNI_PEFT is not None else contextlib.nullcontext()
     d = _trained_dir(lid, "adapter_model.safetensors")
@@ -174,10 +176,16 @@ def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
     rel_gpu = globals().get("_release_gpu_memory")
     newly_loaded = False
     if _OMNI_PEFT is None:
-        peft_inst = PeftModel.from_pretrained(pipe, str(d), adapter_name=lid)
+        try:
+            peft_inst = PeftModel.from_pretrained(pipe, str(d), adapter_name=lid)
+        except Exception:
+            # PEFT 加载失败可能已原位修改基座；不继续叠加载荷。
+            globals()["_OMNI_CACHE_POISONED"] = True
+            raise
         try:
             peft_inst.set_adapter(lid)
         except Exception:
+            globals()["_OMNI_CACHE_POISONED"] = True
             try:
                 peft_inst.delete_adapter(lid)
             except Exception:
@@ -188,18 +196,30 @@ def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
         return contextlib.nullcontext()
     if lid not in _OMNI_ADAPTERS:
         while len(_OMNI_ADAPTERS) >= 3:
-            old = _OMNI_ADAPTERS.pop(0)
+            old = _OMNI_ADAPTERS[0]
             try:
                 _OMNI_PEFT.delete_adapter(old)
+                remaining = getattr(_OMNI_PEFT, "peft_config", None)
+                if isinstance(remaining, dict) and old in remaining:
+                    raise RuntimeError("PEFT adapter still resident after delete")
             except Exception:
-                pass
+                # 未确认释放则禁止加载下一音色，否则真实显存驻留数失控。
+                globals()["_OMNI_CACHE_POISONED"] = True
+                raise HTTPException(status_code=503, detail="OmniVoice 适配器释放未确认，请重启模型服务")
+            _OMNI_ADAPTERS.pop(0)
             if callable(rel_gpu):
                 rel_gpu()
-        _OMNI_PEFT.load_adapter(str(d), adapter_name=lid)
+        try:
+            _OMNI_PEFT.load_adapter(str(d), adapter_name=lid)
+        except Exception:
+            # load_adapter 可在抛错前部分加载；状态不明时禁止后续叠加。
+            globals()["_OMNI_CACHE_POISONED"] = True
+            raise
         newly_loaded = True
     try:
         _OMNI_PEFT.set_adapter(lid)
     except Exception:
+        globals()["_OMNI_CACHE_POISONED"] = True
         if newly_loaded:
             try:
                 _OMNI_PEFT.delete_adapter(lid)
@@ -214,13 +234,18 @@ def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
 
 def _qwen_trained_pipe(lora_id: str) -> Any:
     """加载 Qwen3-TTS 训练出的完整模型（辅助文件复用当前部署的同系列模型，换基座时自动更新失效软链）。"""
+    # 缓存命中也复核权重仍在，避免远端清理后继续使用已删除的音色。
+    try:
+        d = _trained_dir(lora_id, "model.safetensors")
+        if not (d / "config.json").is_file():
+            raise HTTPException(status_code=409, detail="lora_missing")
+    except Exception:
+        _QWEN_TRAINED.pop(lora_id, None)
+        raise
     if lora_id in _QWEN_TRAINED:
         pipe = _QWEN_TRAINED.pop(lora_id)
         _QWEN_TRAINED[lora_id] = pipe
         return pipe
-    d = _trained_dir(lora_id, "model.safetensors")
-    if not (d / "config.json").is_file():
-        raise HTTPException(status_code=409, detail="lora_missing")
     base = Path(MODEL_DIR)
     for name in ("vocab.json", "merges.txt", "tokenizer_config.json", "preprocessor_config.json", "generation_config.json", "speech_tokenizer"):
         src, dst = base / name, d / name
@@ -248,7 +273,7 @@ def _qwen_trained_pipe(lora_id: str) -> Any:
         try:
             tot_mem = torch.cuda.get_device_properties(0).total_memory if hasattr(torch.cuda, "get_device_properties") else 0
             free_mem = torch.cuda.mem_get_info(0)[0] if hasattr(torch.cuda, "mem_get_info") else tot_mem
-            if (tot_mem and tot_mem < 20 * 1024**3) or (free_mem and free_mem < 10 * 1024**3):
+            if (tot_mem and tot_mem < 20 * 1024**3) or (free_mem < 10 * 1024**3 and (tot_mem or hasattr(torch.cuda, "mem_get_info"))):
                 capacity = 1
         except Exception:
             capacity = 1

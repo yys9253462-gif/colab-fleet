@@ -22,7 +22,7 @@ cut = src.index("app = FastAPI(")
 head = src[:cut]
 # 截取 flagships 与 _build_image_call_kwargs 逻辑块
 f_start = src.index("def _is_bnb_quantized_diffusers(")
-f_end = src.index("def _load_pipeline_locked():")
+f_end = src.index("def _load_pipeline_locked(")
 flagships_src = src[f_start:f_end]
 b_start = src.index("def _build_image_call_kwargs(")
 b_end = src.index("@app.post(\"/v1/images/generations\")")

@@ -1,18 +1,162 @@
+# 网关关联的图像作业状态只在本节点私有服务内存中维护。
+_IMAGE_JOB_LOCK = threading.Lock()
+_IMAGE_JOBS: Dict[str, Any] = {}
+_COMFY_RECOVERY_LOCK = threading.Lock()
+_COMFY_RECOVERY_LAST = 0.0
+_COMFY_RECOVERY_ACTIVE = False
+_COMFY_RECOVERY_NEEDED = False
+
+
+class _ImageRunControl:
+    def __init__(self, timeout: int, status: str = "queued"):
+        self.deadline = time.monotonic() + timeout
+        self.cancel_event = threading.Event()
+        self.status = status
+        self.stop_unknown = False
+        self.unknown_proc = None
+        self.touched = time.monotonic()
+
+    def check(self) -> None:
+        if self.cancel_event.is_set():
+            raise HTTPException(status_code=409, detail="图像任务已取消")
+        if time.monotonic() >= self.deadline:
+            raise HTTPException(status_code=408, detail="图像任务执行超时")
+
+
+def _prune_image_jobs_locked() -> None:
+    now = time.monotonic()
+    for key, job in list(_IMAGE_JOBS.items()):
+        if job.status == "unknown" and job.unknown_proc is not None:
+            try:
+                if job.unknown_proc.poll() is not None:
+                    job.status = "stopped"
+                    job.stop_unknown = False
+                    job.touched = now
+            except Exception:
+                pass
+        if job.status in {"stopped", "cancelled", "not_found"} and now - job.touched > 1800:
+            _IMAGE_JOBS.pop(key, None)
+
+
+def _register_image_job(req: Any) -> Any:
+    job_id = getattr(req, "nexus_job_id", None)
+    if not job_id:
+        return None
+    with _IMAGE_JOB_LOCK:
+        _prune_image_jobs_locked()
+        if job_id in _IMAGE_JOBS:
+            job = _IMAGE_JOBS[job_id]
+            if job.status == "not_found":
+                # 取消请求先于生图请求到达：阻止迟到的远程提交。
+                job.status = "cancelled"
+                job.touched = time.monotonic()
+            raise HTTPException(status_code=409, detail="图像任务已登记或已取消")
+        if len(_IMAGE_JOBS) >= 256:
+            raise HTTPException(status_code=429, detail="图像任务状态表已满，请稍后重试")
+        job = _ImageRunControl(getattr(req, "nexus_timeout_seconds", None) or 1800)
+        _IMAGE_JOBS[job_id] = job
+        return job
+
+
+@app.post("/v1/images/jobs/{job_id}/cancel")
+async def cancel_image_job(job_id: str):
+    import re
+    if not re.fullmatch(r"[a-f0-9]{24}", job_id):
+        raise HTTPException(status_code=422, detail="无效图像任务标识")
+    with _IMAGE_JOB_LOCK:
+        _prune_image_jobs_locked()
+        job = _IMAGE_JOBS.get(job_id)
+        if job is None:
+            # 未知不等于已停止；记录取消屏障以拒绝可能迟到的提交。
+            if len(_IMAGE_JOBS) < 256:
+                _IMAGE_JOBS[job_id] = _ImageRunControl(1800, "not_found")
+            else:
+                raise HTTPException(status_code=429, detail="图像任务状态表已满")
+            return {"job_id": job_id, "status": "not_found", "stopped": False}
+        if job.status == "not_found":
+            return {"job_id": job_id, "status": "not_found", "stopped": False}
+        job.cancel_event.set()
+        if job.status == "unknown" and job.unknown_proc is not None:
+            try:
+                if job.unknown_proc.poll() is not None:
+                    job.stop_unknown = False
+                    job.status = "stopped"
+            except Exception:
+                pass
+        job.touched = time.monotonic()
+        if job.status == "queued":
+            job.status = "cancelled"
+        stopped = job.status in {"cancelled", "stopped"} and not job.stop_unknown
+        return {"job_id": job_id, "status": "cancelled" if stopped else "cancelling", "stopped": stopped}
+
+
+def _run_registered_image(req: Any, job: Any) -> Any:
+    if job is None:
+        return _gen_images_impl(req)
+    with _IMAGE_JOB_LOCK:
+        job.check()
+        job.status = "running"
+    try:
+        result = _gen_images_impl(req, job)
+        job.check()
+        return result
+    finally:
+        with _IMAGE_JOB_LOCK:
+            job.status = "unknown" if job.stop_unknown else "stopped"
+            job.touched = time.monotonic()
+
+
+def _schedule_comfy_recovery() -> None:
+    global _COMFY_RECOVERY_LAST, _COMFY_RECOVERY_ACTIVE, _COMFY_RECOVERY_NEEDED
+    with _COMFY_RECOVERY_LOCK:
+        _COMFY_RECOVERY_NEEDED = True
+        if _COMFY_RECOVERY_ACTIVE or time.monotonic() - _COMFY_RECOVERY_LAST < 30.0:
+            return
+        _COMFY_RECOVERY_LAST = time.monotonic()
+        _COMFY_RECOVERY_ACTIVE = True
+    def recover():
+        global _COMFY_RECOVERY_ACTIVE, _COMFY_RECOVERY_NEEDED
+        try:
+            with _LOCK:
+                _load_pipeline_locked()
+            with _COMFY_RECOVERY_LOCK:
+                _COMFY_RECOVERY_NEEDED = False
+        except Exception as exc:
+            print(f"[星穹多模态] ComfyUI 恢复未成功：{type(exc).__name__}", flush=True)
+        finally:
+            with _COMFY_RECOVERY_LOCK:
+                _COMFY_RECOVERY_ACTIVE = False
+    try:
+        _GPU_EXECUTOR.submit(recover)
+    except Exception:
+        with _COMFY_RECOVERY_LOCK:
+            _COMFY_RECOVERY_ACTIVE = False
+
+
 @app.get("/health")
 async def health():  # 异步：不占用推理请求所在的线程池，队列积压时探针仍能及时响应
     started = globals().get("_CURRENT_TASK_STARTED_AT")
+    alive = globals().get("_comfy_pipe_alive")
+    comfy_dead = bool(_PIPELINE is not None and _PIPELINE_KIND.startswith("comfy_") and callable(alive) and not alive(_PIPELINE))
+    recovering = comfy_dead or globals().get("_COMFY_RECOVERY_NEEDED", False)
+    if recovering:
+        schedule = globals().get("_schedule_comfy_recovery")
+        if callable(schedule):
+            schedule()
     in_flight_s = round(max(0.0, time.monotonic() - started), 1) if isinstance(started, (int, float)) else 0.0
     payload = {
-        "status": "ok" if (_PIPELINE is not None or not EAGER_LOAD) else ("error" if _LOAD_ERROR else "loading"),
+        "status": "loading" if recovering else ("ok" if (_PIPELINE is not None or not EAGER_LOAD) else ("error" if _LOAD_ERROR else "loading")),
         "model": MODEL_ID,
         "modality": MODALITY,
-        "loaded": _PIPELINE is not None,
+        "loaded": _PIPELINE is not None and not recovering,
         "backend": _PIPELINE_KIND or MODALITY,
         "load_error": _LOAD_ERROR,
         "fallback": _FALLBACK_NOTE or None,
         "builtin_pe_enabled": globals().get("_BUILTIN_PE_ENABLED"),
         "in_flight_seconds": in_flight_s,
     }
+    if recovering:
+        return JSONResponse(status_code=503, content=payload)
     if EAGER_LOAD:
         if _LOAD_ERROR:
             return JSONResponse(status_code=500, content=payload)
@@ -116,17 +260,26 @@ def gen_images(req: _ImgReq) -> Any:
     norm_fmt = (req.response_format or "b64_json").strip().lower()
     if norm_fmt not in {"b64_json", "url"}:
         raise HTTPException(status_code=422, detail="不支持的 response_format（仅支持 b64_json 或 url）")
+    job = _register_image_job(req)
     try:
-        return _run_on_gpu_thread(_gen_images_impl, req)
+        if job is None:
+            return _run_on_gpu_thread(_gen_images_impl, req)
+        return _run_on_gpu_thread(_run_registered_image, req, job)
     except HTTPException:
         raise
     except Exception as exc:
         err_text = f"{type(exc).__name__}: {str(exc)[:400]}"
         print(f"[星穹多模态] 图像推理异常：{err_text}", flush=True)
         return JSONResponse(status_code=500, content={"error": {"message": err_text}})
+    finally:
+        if job is not None:
+            with _IMAGE_JOB_LOCK:
+                if job.status == "queued":
+                    job.status = "stopped"
+                    job.touched = time.monotonic()
 
 
-def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
+def _gen_images_impl(req: _ImgReq, run_control: Any = None) -> Dict[str, Any]:
     w, h = _parse_wh(req.size)
     if req.width is not None:
         w = _align_multiple(req.width, 16, lo=256, hi=2048)
@@ -137,14 +290,18 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
     raw_imgs: List[Tuple[Any, str]] = []
     pe_skipped = False
     with _LOCK:
-        pipe, pipe_kind = _load_pipeline_locked()
+        if run_control is not None:
+            run_control.check()
+        pipe, pipe_kind = _load_pipeline_locked() if run_control is None else _load_pipeline_locked(run_control)
         call_kw = _build_image_call_kwargs(
             pipe, req.prompt, w, h,
             req_steps=req_steps, req_guidance_scale=req.guidance_scale, req_seed=req.seed,
             req_negative_prompt=req.negative_prompt, req_true_cfg_scale=req.true_cfg_scale,
             req_enhance_prompt=req.enhance_prompt, pipe_kind=pipe_kind,
         )
-        is_flux3 = pipe_kind in {"modular_flux3_distilled", "modular_flux3"}
+        if run_control is not None and pipe_kind.startswith("comfy_"):
+            call_kw["run_control"] = run_control
+        is_flux3 = pipe_kind in {"modular_flux3_distilled", "modular_flux3", "comfy_flux3_klein"}
         # 对齐 FLUX.3 扩写：显式 enhance_prompt=False 时临时摘除 prompt_upsampler 防二次改写；
         # 显式 enhance_prompt=True 但内置扩写器已关闭时打标回报，不再静默双向跳过。
         saved_order = None
@@ -161,8 +318,12 @@ def _gen_images_impl(req: _ImgReq) -> Dict[str, Any]:
             infer_ctx_fn = None
         try:
             for _i in range(req.n):
+                if run_control is not None:
+                    run_control.check()
                 with (infer_ctx_fn() if callable(infer_ctx_fn) else nullcontext()):
                     out = pipe(**call_kw)
+                if run_control is not None:
+                    run_control.check()
                 img, revised_prompt = _extract_image_and_revised_prompt(out, req.prompt)
                 if img is None or not hasattr(img, "save"):
                     raise HTTPException(status_code=502, detail="生图模型未返回有效图像对象")

@@ -123,41 +123,85 @@ print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","goog
       _cf_base="${NEXUS_RUN_DIR}/repos"
       mkdir -m 700 -p "$_cf_base" 2>/dev/null || true
     fi
-    export NEXUS_COMFYUI_DIR="${_cf_base}/ComfyUI"
     _cf_ref="${NEXUS_IMAGE_REF_COMFYUI:-9e2af42e81a5e005aa369e19a37f42cc5cf0fe12}"
-    if [ ! -f "$NEXUS_COMFYUI_DIR/main.py" ] || [ "$(git -C "$NEXUS_COMFYUI_DIR" rev-parse HEAD 2>/dev/null || true)" != "$_cf_ref" ]; then
+    if [[ ! "$_cf_ref" =~ ^[a-f0-9]{40}$ ]]; then
+      echo "[星穹多模态] 错误：ComfyUI 修订号无效" >&2; exit 1
+    fi
+    # 修订版本独立目录，失败/并发安装不得删除已可运行的旧引擎。
+    export NEXUS_COMFYUI_DIR="${_cf_base}/ComfyUI-${_cf_ref}"
+    if [ ! -f "$NEXUS_COMFYUI_DIR/main.py" ] || [ -L "$NEXUS_COMFYUI_DIR" ] || [ "$(git -C "$NEXUS_COMFYUI_DIR" rev-parse HEAD 2>/dev/null || true)" != "$_cf_ref" ]; then
+      if [ -e "$NEXUS_COMFYUI_DIR" ] || [ -L "$NEXUS_COMFYUI_DIR" ]; then
+        echo "[星穹多模态] 错误：固定 ComfyUI 引擎目录异常，拒绝覆盖；请检查隔离目录" >&2; exit 1
+      fi
       echo "[星穹多模态] 正在拉取固定修订版 ComfyUI 无头渲染引擎（${_cf_ref:0:12}）..."
-      rm -rf "$NEXUS_COMFYUI_DIR" 2>/dev/null || true
       _cf_tmp="$(mktemp -d "${_cf_base}/.comfy.XXXXXX")"
-      if GIT_TERMINAL_PROMPT=0 timeout 300 git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git "$_cf_tmp" \
-        && GIT_TERMINAL_PROMPT=0 timeout 180 git -C "$_cf_tmp" fetch --depth 1 origin "$_cf_ref" \
-        && git -C "$_cf_tmp" checkout --detach FETCH_HEAD; then
-        mv -f "$_cf_tmp" "$NEXUS_COMFYUI_DIR"
+      if GIT_TERMINAL_PROMPT=0 timeout 300 git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git "$_cf_tmp"         && GIT_TERMINAL_PROMPT=0 timeout 180 git -C "$_cf_tmp" fetch --depth 1 origin "$_cf_ref"         && git -C "$_cf_tmp" checkout --detach FETCH_HEAD         && [ "$(git -C "$_cf_tmp" rev-parse HEAD)" = "$_cf_ref" ]         && [ -f "$_cf_tmp/main.py" ]; then
+        if ! mv -T "$_cf_tmp" "$NEXUS_COMFYUI_DIR" 2>/dev/null; then
+          rm -rf -- "$_cf_tmp" 2>/dev/null || true
+          # 另一个启动者可能先发布了相同的完整版本。
+          [ ! -L "$NEXUS_COMFYUI_DIR" ] && [ -f "$NEXUS_COMFYUI_DIR/main.py" ]             && [ "$(git -C "$NEXUS_COMFYUI_DIR" rev-parse HEAD)" = "$_cf_ref" ] || { echo "[星穹多模态] 错误：发布 ComfyUI 引擎失败" >&2; exit 1; }
+        fi
       else
-        rm -rf "$_cf_tmp" 2>/dev/null || true
+        rm -rf -- "$_cf_tmp" 2>/dev/null || true
         echo "[星穹多模态] 错误：拉取 ComfyUI 无头引擎失败" >&2
         exit 1
       fi
     fi
-    if ! "$NEXUS_MM_PY" -c "import comfy_kitchen, comfy_aimdo, comfyui_frontend_package, aiohttp, yarl, torchsde, alembic, sqlalchemy, kornia, spandrel, blake3, simpleeval, av, pydantic_settings, psutil" >/dev/null 2>&1; then
+    # 与固定修订版 requirements.txt 对齐；无头模式无需非核心 OpenGL 组件。
+    _cf_specs=("comfyui-frontend-package==1.62.3" "comfyui-workflow-templates==0.11.144" "comfyui-embedded-docs==0.5.21"
+      "comfy-kitchen==0.2.45" "comfy-aimdo==0.6.2" torch torchvision torchsde "numpy>=1.25.0" einops
+      "transformers>=4.50.3" "tokenizers>=0.22.2" sentencepiece "safetensors>=0.4.2"
+      "aiohttp>=3.11.8" "yarl>=1.18.0" pyyaml "Pillow>=10.1.0" scipy tqdm psutil alembic "SQLAlchemy>=2.0.0"
+      filelock "av>=17.1.0" requests "simpleeval>=1.0.0" blake3 "kornia>=0.7.1" spandrel "pydantic~=2.0" "pydantic-settings~=2.0")
+    _nexus_cf_deps_ok() {
+      "$NEXUS_MM_PY" - "${_cf_specs[@]}" <<'__NEXUS_CF_VERIFY__'
+import importlib, importlib.metadata as md, sys
+from packaging.requirements import Requirement
+imports = {"comfyui-frontend-package": "comfyui_frontend_package", "comfyui-workflow-templates": "comfyui_workflow_templates",
+           "comfyui-embedded-docs": "comfyui_embedded_docs", "comfy-kitchen": "comfy_kitchen", "comfy-aimdo": "comfy_aimdo",
+           "pyyaml": "yaml", "pillow": "PIL", "sqlalchemy": "sqlalchemy", "pydantic-settings": "pydantic_settings"}
+failed = []
+for raw in sys.argv[1:]:
+    req = Requirement(raw)
+    try:
+        ver = md.version(req.name)
+        if not req.specifier.contains(ver, prereleases=True):
+            raise ValueError(f"version={ver}")
+        importlib.import_module(imports.get(req.name.lower(), req.name.lower().replace("-", "_")))
+    except Exception as exc:
+        failed.append(f"{raw}: {type(exc).__name__}")
+if failed:
+    print("[星穹多模态] ComfyUI 依赖待修复：" + ", ".join(failed), file=sys.stderr)
+    sys.exit(1)
+__NEXUS_CF_VERIFY__
+    }
+    if ! _nexus_cf_deps_ok; then
       echo "[星穹多模态] 正在补装 ComfyUI 无头运行依赖与 comfy-kitchen INT8/W4A8 内核（保护宿主 CUDA torch）..."
       _cf_cfile="$(mktemp "${NEXUS_RUN_DIR}/.cf_c.XXXXXX")"
-      "$NEXUS_MM_PY" - "$_cf_cfile" <<'__NEXUS_CF_C__' 2>/dev/null || true
+      if ! "$NEXUS_MM_PY" - "$_cf_cfile" <<'__NEXUS_CF_C__'
 import importlib.metadata as md, sys
 lines = []
+# Torch 及 torchvision 必须已通过阶段 A.5 装配，不允许 pip 借机下载/更换 CUDA wheel。
 for n in ("torch", "torchvision", "torchaudio"):
     try:
         v = md.version(n)
         if v: lines.append(f"{n}=={v}")
-    except Exception: pass
-if lines: open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    except md.PackageNotFoundError:
+        if n != "torchaudio": raise
+if not all(any(line.startswith(n + "==") for line in lines) for n in ("torch", "torchvision")):
+    raise RuntimeError("torch/torchvision 版本约束缺失")
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
 __NEXUS_CF_C__
-      "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 -q --upgrade-strategy only-if-needed -c "$_cf_cfile" \
-        "comfyui-frontend-package==1.62.3" "comfyui-workflow-templates==0.11.144" "comfyui-embedded-docs==0.5.21" \
-        "comfy-kitchen==0.2.45" "comfy-aimdo==0.6.2" torchsde "aiohttp>=3.11.8" "yarl>=1.18.0" \
-        psutil alembic "SQLAlchemy>=2.0.0" "av>=17.1.0" "simpleeval>=1.0.0" blake3 "kornia>=0.7.1" spandrel "pydantic-settings~=2.0"
-      rm -f -- "$_cf_cfile" 2>/dev/null || true
+      then
+        rm -f -- "$_cf_cfile"; echo "[星穹多模态] 错误：无法锁定 CUDA torch 依赖" >&2; exit 1
+      fi
+      if ! "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 2 -q --upgrade-strategy only-if-needed -c "$_cf_cfile" "${_cf_specs[@]}"; then
+        rm -f -- "$_cf_cfile"; echo "[星穹多模态] 错误：ComfyUI 依赖安装失败" >&2; exit 1
+      fi
+      rm -f -- "$_cf_cfile"
     fi
+    _nexus_cf_deps_ok || { echo "[星穹多模态] 错误：ComfyUI 依赖版本/导入复检失败，拒绝启动" >&2; exit 1; }
     if [ "$NEXUS_TORCH_CUDA_BEFORE" = "1" ]; then
       "$NEXUS_MM_PY" -c 'import sys,torch; assert torch.cuda.is_available() and (not sys.argv[1] or torch.__version__==sys.argv[1])' "${NEXUS_TORCH_VER:-}" || { echo "[星穹多模态] 严重拦截：安装 ComfyUI 依赖后 torch CUDA 异常！" >&2; exit 1; }
     fi
