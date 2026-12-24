@@ -12,7 +12,7 @@ import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias, maskEmail, maskSensitive } from "@/shared/utils/format";
+import { maskAccountAlias, maskEmail, maskSensitive, maskPrivacyText, redactOAuthCode } from "@/shared/utils/format";
 import { clearPendingOAuth, currentLoginMarker, savePendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
 
 type PKCEStartInputBody = components["schemas"]["PKCEStartInputBody"];
@@ -80,6 +80,15 @@ const form = reactive({
   proxy_url: "",
   note: ""
 });
+
+function displayOAuthMessage(text?: string): string {
+  const safe = redactOAuthCode(text, authCode.value);
+  return maskPrivacyText(safe, ui.privacyMask, [
+    { value: props.account?.alias ?? form.alias, kind: "alias" },
+    { value: props.account?.email ?? form.email, kind: "email" },
+    { value: form.proxy_url, kind: "user" }
+  ]);
+}
 
 const proxiesQuery = useQuery({
   queryKey: ["proxies-overview"],
@@ -182,8 +191,8 @@ const startMutation = useMutation({
   onError: (err) => {
     if (err?.name === "AbortError") return;
     const msg = err instanceof Error ? err.message : "生成授权链接失败";
-    stepError.value = msg;
-    ui.notify("error", "生成授权链接失败", msg);
+    stepError.value = redactOAuthCode(msg, authCode.value);
+    ui.notify("error", "生成授权链接失败", displayOAuthMessage(stepError.value));
   }
 });
 
@@ -225,8 +234,8 @@ const exchangeMutation = useMutation({
   onError: (err) => {
     if (err?.name === "AbortError") return;
     const msg = err instanceof Error ? err.message : "换取加密凭据失败";
-    stepError.value = msg;
-    ui.notify("error", "换取加密凭据失败", msg);
+    stepError.value = redactOAuthCode(msg, authCode.value);
+    ui.notify("error", "换取加密凭据失败", displayOAuthMessage(stepError.value));
   }
 });
 
@@ -275,7 +284,7 @@ function backToStepOne(): void {
       class="auth-body mb-4 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-rose-700 dark:text-rose-300"
     >
       <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
-      <span>{{ stepError }}</span>
+      <span>{{ displayOAuthMessage(stepError) }}</span>
     </div>
 
     <!-- 第一步 -->
@@ -394,7 +403,7 @@ function backToStepOne(): void {
           <LoaderCircle v-if="cliCheck.isPending.value" class="h-4 w-4 animate-spin" aria-hidden="true" />
           {{ cliCheck.isPending.value ? "正在验证…" : "验证服务器上的原生命令行授权" }}
         </button>
-        <p v-if="cliCheck.data.value || cliCheck.error.value" class="mt-2 text-nexus-muted" role="status">{{ cliCheck.data.value?.message || cliCheck.error.value?.message }}</p>
+        <p v-if="cliCheck.data.value || cliCheck.error.value" class="mt-2 text-nexus-muted" role="status">{{ displayOAuthMessage(cliCheck.data.value?.message || cliCheck.error.value?.message) }}</p>
       </details>
     </div>
 
@@ -432,13 +441,15 @@ function backToStepOne(): void {
           <KeyRound aria-hidden="true" />
           <span>粘贴回调授权码（或包含 code= 的回调完整链接） <span class="text-rose-500">*</span></span>
         </label>
-        <textarea
+        <input
           id="oauth-code"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
           aria-required="true"
           :aria-invalid="codeInvalid"
           :aria-describedby="codeInvalid ? 'oauth-step-error' : undefined"
           v-model="authCode"
-          rows="3"
           placeholder="4/0A... 或直接粘贴浏览器地址栏完整链接"
           class="nexus-input p-3 font-mono"
           :class="codeInvalid ? 'border-rose-500 ring-2 ring-rose-500/20' : ''"
@@ -457,7 +468,7 @@ function backToStepOne(): void {
       </div>
       <h4 class="mt-3 text-base font-semibold">{{ account ? "原账号的授权已更新" : startResult?.mode === "simulation" ? "演练账号绑定完成" : "账号授权已保存" }}</h4>
       <p class="mt-1 text-xs text-nexus-muted">
-        {{ !account && startResult?.mode === "simulation" ? "已添加演练账号。" : exchangeMutation.data.value?.res.message }}
+        {{ !account && startResult?.mode === "simulation" ? "已添加演练账号。" : displayOAuthMessage(exchangeMutation.data.value?.res.message) }}
       </p>
     </div>
 

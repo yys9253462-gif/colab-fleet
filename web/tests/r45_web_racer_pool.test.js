@@ -1,3 +1,4 @@
+import * as stopReceipts from "../src/shared/api/stopReceipts.ts";
 // 波次 2A（16/18）前端抢卡、账号、代理、显卡池、在线模型部署与配方模块全量 20 项修复专属行为回归测试
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -103,6 +104,7 @@ function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/api/stopReceipts") return stopReceipts;
       if (name === "./manualSync") return manualSync;
       if (name === "./accountPlans") return accountPlans;
       if (name === "./gpuEligibility" || name === "../accounts/gpuEligibility") return gpuEligibility;

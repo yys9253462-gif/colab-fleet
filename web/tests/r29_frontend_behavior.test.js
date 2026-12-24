@@ -1,3 +1,4 @@
+import * as stopReceipts from "../src/shared/api/stopReceipts.ts";
 // 本轮第一波高危前端链路真实行为级单元测试（覆盖 E-01~E-08、VER-E03、VER-E09、VER-E11 及核心 P2）
 // 全程真实加载并执行源码模块、Vue 组合逻辑与编译后的真实模板渲染，不依赖源码文本正则扫字。
 import test from "node:test";
@@ -67,6 +68,7 @@ function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/api/stopReceipts") return stopReceipts;
       if (name === "@/shared/utils/safeStorage") {
         if (globals.localStorage || globals.sessionStorage || globals.window) {
           const sandboxWin = globals.window ?? {
@@ -665,7 +667,8 @@ test("E-02：GpuPoolPage、ProxySubscriptionModal 与 ProxiesPage 吐司回执�
           "@/shared/api/client": {
             ApiError: FakeApiError,
             apiFetch: async (url) => {
-              if (url.endsWith("/stop")) return { message: "节点「秘境独占A100」(198.51.100.77) 已停机", settled_cu: 1.5, cascaded_deployments: 1 };
+              if (url.endsWith("/stop")) return { ok: true, node_id: poolNode.id, status: "stopped", verified_stopped: true, message: "节点「秘境独占A100」(198.51.100.77) 已停机", settled_cu: 1.5, cascaded_deployments: 1 };
+              if (url === "/api/pool/nodes") return { items: [{ ...poolNode, status: "stopped", verified_stopped: true }] };
               if (url.endsWith("/keep-alive")) return { message: "已关闭 秘境独占A100 自动保活" };
               return { message: "已删除 秘境独占A100 (rootops@198.51.100.77)" };
             }
@@ -1603,6 +1606,7 @@ test("E-07：TuningReconfigureModal 与 MediaTuningFields 加载音色库且打�
 });
 
 test("E-08：DeploymentsPage 按服务端 updated_at 合并且终态不复活、按 ID 增量探活、冷启防归零且卸载不反向失效", async () => {
+  let stopReceiptSent = false;
   const recentData = vue.ref({
     items: [
       { id: "dep-stopped", node_id: "node-1", mode: "live", status: "stopped", model_name: "ModelA", created_at: "2026-12-14T08:00:00Z", updated_at: "2026-12-14T08:10:00Z" },
@@ -1687,9 +1691,13 @@ test("E-08：DeploymentsPage 按服务端 updated_at 合并且终态不复活、
               if (url.endsWith("/live-status")) {
                 const id = decodeURIComponent(url.split("/")[4]);
                 probedIds.push(id);
+                if (stopReceiptSent && id === "dep-live-1") return { deployment_id: id, stage: "stopped", ready: false, process_alive: false };
                 return { stage: "ready", stage_label: "已就绪", ready: true };
               }
-              if (url.endsWith("/stop")) return { message: "已下线" };
+              if (url.endsWith("/stop")) {
+                stopReceiptSent = true;
+                return { ok: true, deployment_id: "dep-live-1", current_status: "stopped", already_stopped: false, message: "已下线" };
+              }
               return {};
             }
           },

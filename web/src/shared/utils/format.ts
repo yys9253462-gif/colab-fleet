@@ -305,6 +305,7 @@ const PRIVACY_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const PRIVACY_COLAB_ENDPOINT_RE = /\bm-(?:s|hm|tpu|gpu)-[A-Za-z0-9_-]{4,}\b/g;
 const PRIVACY_URL_RE = /\b(?:https?|wss?|socks5h?|socks4|ssh):\/\/[^\s'"<>（）()「」【】，。；]+/gi;
 const PRIVACY_IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const PRIVACY_IPV6_RE = /(?<![A-Za-z0-9_:])(?:[0-9a-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?![A-Za-z0-9_:])/gi;
 const PRIVACY_QUOTED_ENTITY_RE = /(账号|节点|订阅|主机|自有主机|显卡|独立代理|代理)「([^」]{1,120})」/g;
 
 function maskUrlForPrivacy(rawUrl: string): string {
@@ -319,6 +320,27 @@ function maskUrlForPrivacy(rawUrl: string): string {
   }
 }
 
+// 用户主动查看密钥的专用控件不经过此函数；错误、日志与全局通知不能泄露可直接使用的凭据。
+export function redactUiSecrets(text: string | null | undefined): string {
+  if (!text) return "";
+  return text
+    .replace(/(\bBearer\s+)[^\s"',;，；<>）)]+/gi, "$1***")
+    .replace(/((?:["']?)(?:refresh[_-]?token|access[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|password|private[_-]?key|authorization|token)(?:["']?)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;，；<>）)]+)/gi, "$1***")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{6,}|hf_[A-Za-z0-9]{6,}|ya29\.[A-Za-z0-9._-]{6,}|gh[a-z]_[A-Za-z0-9_-]{6,})\b/gi, "***")
+    .replace(/(\b(?:https?|wss?|socks5h?|socks4|ssh):\/\/)[^\s/@<>"']+@/gi, "$1***@");
+}
+
+function maskIpv6Literal(value: string): string {
+  if (value === "::1" || value === "::") return value;
+  try {
+    // 验证真实 IPv6，不能误遮盖正常时间 12:34:56 或版本号。
+    new URL("http://[" + value + "]/");
+    return "[IPv6已隐藏]";
+  } catch {
+    return value;
+  }
+}
+
 /**
  * 面向日志正文、吐司回执与错误提示的统一录屏隐私脱敏管道
  */
@@ -329,7 +351,7 @@ export function maskPrivacyText(
 ): string {
   if (!text) return "";
   if (!enabled) return text;
-  let out = text;
+  let out = redactUiSecrets(text);
 
   // 先按长度降序替换调用方已知的账号别名、节点名、订阅名、主机与用户名
   const normalized = targets
@@ -362,6 +384,7 @@ export function maskPrivacyText(
   out = out.replace(PRIVACY_URL_RE, (m) => maskUrlForPrivacy(m));
   out = out.replace(PRIVACY_EMAIL_RE, (m) => maskEmail(m, true));
   out = out.replace(PRIVACY_COLAB_ENDPOINT_RE, (m) => maskSensitive(m, true, 4, 2));
+  out = out.replace(PRIVACY_IPV6_RE, maskIpv6Literal);
   out = out.replace(PRIVACY_IPV4_RE, (m) => (m === "127.0.0.1" || m === "0.0.0.0" ? m : maskSensitive(m, true, 3, 2)));
   out = out.replace(PRIVACY_QUOTED_ENTITY_RE, (full, prefix: string, inner: string) => {
     if (inner.includes("****")) return full;
@@ -369,6 +392,27 @@ export function maskPrivacyText(
   });
 
   return out;
+}
+
+/** At the final toast boundary secrets are always removed; screen-recording privacy additionally masks identifiers. */
+export function safeToastText(text: string | undefined, privacy: boolean): string {
+  return privacy ? maskPrivacyText(text, true) : redactUiSecrets(text);
+}
+
+/** OAuth 回调是一次性凭据，即使关闭录屏遮罩，也不能在错误回执中回显。 */
+export function redactOAuthCode(message: string | undefined, rawCode: string): string {
+  let out = redactUiSecrets(message);
+  const raw = rawCode.trim();
+  const candidates = [raw];
+  try {
+    const code = new URL(raw).searchParams.get("code");
+    if (code) candidates.push(code, encodeURIComponent(code));
+  } catch { /* 支持直接粘贴授权码 */ }
+  for (const value of candidates) {
+    if (value.length >= 4) out = out.split(value).join("***");
+  }
+  // 对后端回显的完整回调链接再做兜底，不影响普通错误码 error_code。
+  return out.replace(/([?&]code=)[^&\s"'<>,，；]+/gi, "$1***");
 }
 
 /**

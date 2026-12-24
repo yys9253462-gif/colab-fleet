@@ -10,7 +10,7 @@ import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDateTime, maskAccountAlias, maskEmail, maskPrivacyText } from "@/shared/utils/format";
+import { formatDateTime, maskAccountAlias, maskEmail, maskPrivacyText, redactOAuthCode } from "@/shared/utils/format";
 import { currentLoginMarker, loginChangedEvent } from "@/shared/utils/pendingOAuth";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -125,8 +125,16 @@ function commandStyleOf(id: string, command: unknown): Draft["commandStyle"] | u
   return match && match[1] === id && !command.includes("..") ? "service" : undefined;
 }
 
+function displayCLIMessage(text: string): string {
+  return maskPrivacyText(redactOAuthCode(text, authCode.value), ui.privacyMask, [
+    { value: alias.value, kind: "alias" },
+    { value: props.reauthorizeAccount?.alias, kind: "alias" },
+    { value: props.reauthorizeAccount?.email, kind: "email" }
+  ]);
+}
+
 function setMessage(text: string, tone: "info" | "warn" = "warn"): void {
-  feedback.value = text;
+  feedback.value = redactOAuthCode(text, authCode.value);
   feedbackTone.value = tone;
 }
 
@@ -763,7 +771,7 @@ onBeforeUnmount(() => {
           <input
             id="cli-auth-code"
             v-model="authCode"
-            type="text"
+            type="password"
             class="nexus-input font-mono"
             placeholder="粘贴谷歌页面显示的一次性授权码（如 4/0A...）或完整回调链接"
             autocomplete="off"
@@ -830,7 +838,7 @@ onBeforeUnmount(() => {
       >
         <Info v-if="feedbackTone === 'info' && !statusError" class="mt-0.5 h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
         <AlertCircle v-else class="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" aria-hidden="true" />
-        <span>{{ feedback || statusError }}</span>
+        <span>{{ displayCLIMessage(feedback || statusError) }}</span>
       </p>
     </form>
 

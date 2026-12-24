@@ -342,5 +342,13 @@ export async function apiFetch<T>(
     }
   }
 
+  // 管理面非只读请求通常返回 JSON 操作回执。空壳 2xx 不能被当成写入成功；
+  // 明确无内容的 HTTP 204/205 仍兼容。高风险调用还须验证回执字段与目标。
+  const method = (options.method || "GET").toUpperCase();
+  if (path.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(method) &&
+      res.status !== 204 && res.status !== 205 &&
+      (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length === 0)) {
+    throw new ApiError(res.status, "接口未返回有效操作回执，执行结果尚未确认，请刷新状态后核对");
+  }
   return (parsed ?? {}) as T;
 }

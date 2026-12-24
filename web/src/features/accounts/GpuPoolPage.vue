@@ -20,12 +20,13 @@ import { stopConflict, stopPayload, type StopConflict, type StopIntent } from ".
 import { isDiscoveredCloud, missingCloudReadings } from "./remoteNode";
 import { useAccountSummary, usePoolNodes, useInvalidatePoolData } from "./poolQueries";
 
+import { stopAndVerifyNode, UnconfirmedStopError } from "@/shared/api/stopReceipts";
+
 const NodeResetModal = defineAsyncComponent(lazyModule("NodeResetModal", () => import("./NodeResetModal.vue")));
 const SshNodeModal = defineAsyncComponent(lazyModule("SshNodeModal", () => import("./SshNodeModal.vue")));
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type UpdateNodeRequest = components["schemas"]["UpdateNodeRequest"];
-type StopNodeResult = components["schemas"]["StopNodeResult"];
 type ReconcileNodeResult = components["schemas"]["ReconcileNodeResult"];
 type KeepAliveToggleResult = components["schemas"]["KeepAliveToggleResult"];
 type HeartbeatResult = components["schemas"]["HeartbeatResult"];
@@ -186,10 +187,7 @@ async function reconcileNode(node: PoolNodeOut) {
 
 const stopNodeMutation = useMutation({
   mutationFn: ({ node, intent }: { node: PoolNodeOut; intent: StopIntent }) =>
-    apiFetch<StopNodeResult>(`/api/pool/nodes/${encodeURIComponent(node.id)}/stop`, {
-      method: "POST",
-      body: stopPayload(intent)
-    }),
+    stopAndVerifyNode(apiFetch, node, stopPayload(intent)),
   onSuccess: (res, { node }) => {
     pendingStopNode.value = null;
     protectedStop.value = null;
@@ -211,6 +209,10 @@ const stopNodeMutation = useMutation({
     }
     if (err instanceof ApiError && err.status === 409) {
       ui.notify("error", "显卡未释放", maskNodeText(err.detail, node) || err.detail);
+      return;
+    }
+    if (err instanceof UnconfirmedStopError || (err instanceof ApiError && (err.status === 0 || (err.status >= 200 && err.status < 300) || err.status >= 500))) {
+      ui.notify("info", "释放结果尚待确认", err.message);
       return;
     }
     notifyNodeError(err, node, "释放");

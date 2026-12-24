@@ -9,6 +9,7 @@ import { AlertCircle, ArrowRight, CheckCircle2, Cpu, Info, X } from "lucide-vue-
 import { sanitizeRedirectPath } from "@/app/router";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { clearSessionDrafts } from "@/shared/utils/sessionDrafts";
+import { safeToastText } from "@/shared/utils/format";
 import { useUiStore, type ToastMessage } from "@/shared/stores/uiStore";
 
 const auth = useAuthStore();
@@ -38,6 +39,8 @@ function redirectToLogin() {
 function resetSessionUi() {
   ui.closeAllUtilityModals();
   ui.mobileNavOpen = false;
+  // 切换会话时不要让上一会话的通知遗留在登录页或新工作区。
+  for (const item of ui.toasts || []) ui.dismissToast(item.id);
   clearSessionDrafts();
 }
 
@@ -78,7 +81,12 @@ async function reconnect() {
   }
 }
 
-const visibleToasts = computed(() => ui.toasts.slice(-2));
+const visibleToasts = computed(() => ui.toasts.slice(-2).map(item => ({
+  ...item,
+  title: safeToastText(item.title, ui.privacyMask),
+  detail: safeToastText(item.detail, ui.privacyMask),
+  action: item.action ? { ...item.action, label: safeToastText(item.action.label, ui.privacyMask) } : undefined
+})));
 
 const toastContainerClass = computed(() => {
   // 批次弹窗关闭后保持原提示位置，避免通知跳到下一张账号卡的操作栏上。

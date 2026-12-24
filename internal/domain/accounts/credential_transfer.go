@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -75,7 +76,7 @@ type CredentialImportOutput struct {
 	Created     int                    `json:"created"`
 	Skipped     int                    `json:"skipped"`
 	Failed      int                    `json:"failed"`
-	OAuthClient string                 `json:"oauth_client" enum:"none,saved,same,different" doc:"none=文件不含客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新"`
+	OAuthClient string                 `json:"oauth_client" enum:"none,saved,same,different,pending" doc:"none=无需采用客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新；pending=客户端尚未确认保存，可重试补齐"`
 	Warnings    []string               `json:"warnings" nullable:"false"`
 }
 
@@ -628,10 +629,21 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 	if err != nil {
 		return CredentialImportOutput{}, err
 	}
-	if out.Created > 0 && needClient && payload.OAuthClient != nil && strings.TrimSpace(payload.OAuthClient.ClientID) != "" {
+	// 已提交的账号不可因为客户端写入失败而无法补救。重复导入时仅接受与本机
+	// 已导入的网页刷新凭据一致的跳过项，不能仅凭相同邮箱安装无关客户端。
+	if !needClient && out.Skipped > 0 && payload.OAuthClient != nil {
+		for i, item := range out.Items {
+			if item.Result == "skipped" && i < len(payload.Accounts) && s.matchesTransferOAuthRetry(ctx, payload.Accounts[i]) {
+				needClient = true
+				break
+			}
+		}
+	}
+	if needClient && payload.OAuthClient != nil && strings.TrimSpace(payload.OAuthClient.ClientID) != "" {
 		state, err := s.adoptTransferOAuthClient(ctx, *payload.OAuthClient)
 		if err != nil {
-			out.Warnings = append(out.Warnings, "保存谷歌 OAuth 客户端失败："+err.Error())
+			out.OAuthClient = "pending"
+			out.Warnings = append(out.Warnings, "账号已导入，但谷歌 OAuth 客户端尚未确认保存。请重新导入同一迁移文件补齐客户端，不会覆盖已存在账号或客户端；如果本机已有不同或损坏的配置，请先核实。")
 		} else {
 			out.OAuthClient = state
 		}
@@ -639,6 +651,7 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 			out.Warnings = append(out.Warnings, "本机配置的谷歌 OAuth 客户端与原服务器不同。网页授权方式接入的账号在本机可能无法刷新令牌，需要重新授权，或把本机 .env 的 COLAB_NEXUS_GOOGLE_CLIENT_ID / SECRET 改成原服务器的值。")
 		}
 	} else if needClient {
+		out.OAuthClient = "pending"
 		out.Warnings = append(out.Warnings, "迁移文件不含谷歌 OAuth 客户端。网页授权方式接入的账号需要本机配置同一组客户端 ID 和密钥后才能刷新令牌。")
 	}
 	if out.Created > 0 {
@@ -651,6 +664,32 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 	return out, nil
 }
 
+// matchesTransferOAuthRetry 仅在现有账号仍持有同一刷新凭据时允许重复文件补齐客户端。
+func (s *Service) matchesTransferOAuthRetry(ctx context.Context, acc transferAccount) bool {
+	if !acc.needsTransferClient() || s.vault == nil {
+		return false
+	}
+	email, err := sanitizeEmail(acc.Email)
+	if err != nil {
+		return false
+	}
+	refresh, _ := acc.Credentials["refresh_token"].(string)
+	if strings.TrimSpace(refresh) == "" {
+		return false
+	}
+	var count int
+	var encrypted string
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(credentials_encrypted), '') FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))`, email).Scan(&count, &encrypted); err != nil || count != 1 || encrypted == "" {
+		return false
+	}
+	var stored map[string]any
+	if err := s.vault.DecryptJSON(encrypted, &stored); err != nil {
+		return false
+	}
+	savedRefresh, _ := stored["refresh_token"].(string)
+	return subtle.ConstantTimeCompare([]byte(refresh), []byte(savedRefresh)) == 1
+}
+
 // adoptTransferOAuthClient 本机未配置谷歌 OAuth 客户端时保存迁移文件里的客户端（加密存入系统设置）。
 func (s *Service) adoptTransferOAuthClient(ctx context.Context, client transferOAuthClient) (string, error) {
 	inType := strings.ToLower(strings.TrimSpace(client.ClientType))
@@ -661,9 +700,14 @@ func (s *Service) adoptTransferOAuthClient(ctx context.Context, client transferO
 	}
 	inID := strings.TrimSpace(client.ClientID)
 	inSecret := strings.TrimSpace(client.ClientSecret)
-
-	cfg := s.resolveOAuthConfig(ctx)
-	if current := strings.TrimSpace(cfg.ClientID); current != "" {
+	if inID == "" {
+		return "", fmt.Errorf("%w：迁移文件中的 OAuth 客户端编号为空", ErrInvalidInput)
+	}
+	compare := func(cfg colab.OAuthConfig) string {
+		current := strings.TrimSpace(cfg.ClientID)
+		if current == "" {
+			return ""
+		}
 		curType := strings.ToLower(strings.TrimSpace(cfg.ClientType))
 		if curType == "" {
 			curType = "web"
@@ -674,12 +718,18 @@ func (s *Service) adoptTransferOAuthClient(ctx context.Context, client transferO
 		}
 		sameSecret := strings.TrimSpace(cfg.ClientSecret) == inSecret || (curType == "desktop" && normInType == "desktop")
 		if current == inID && curType == normInType && sameSecret {
-			return "same", nil
+			return "same"
 		}
-		return "different", nil
+		return "different"
+	}
+	if state := compare(s.resolveOAuthConfig(ctx)); state != "" {
+		return state, nil
 	}
 	secretEnc := ""
 	if inSecret != "" {
+		if s.vault == nil {
+			return "", fmt.Errorf("%w：加密保险库尚未就绪", ErrConflict)
+		}
 		enc, err := s.vault.Encrypt(inSecret)
 		if err != nil {
 			return "", err
@@ -693,13 +743,28 @@ func (s *Service) adoptTransferOAuthClient(ctx context.Context, client transferO
 	if err != nil {
 		return "", err
 	}
+	var inserted bool
 	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(ctx, `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('google_oauth_client', ?, ?)
-			ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`, string(raw), formatISOUTC(s.now()))
-		return execErr
+		// 无配置只允许创建，绝不以读到空配置为理由覆写并发保存的客户端。
+		res, execErr := s.store.SQL.ExecContext(ctx, `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('google_oauth_client', ?, ?)
+			ON CONFLICT (key) DO NOTHING`, string(raw), formatISOUTC(s.now()))
+		if execErr != nil {
+			return execErr
+		}
+		n, rowsErr := res.RowsAffected()
+		inserted = n == 1
+		return rowsErr
 	})
 	if err != nil {
 		return "", err
 	}
-	return "saved", nil
+	// 无论谁赢得插入，重新读取实际生效的配置；冲突或不可读的现有记录不得被覆盖。
+	state := compare(s.resolveOAuthConfig(ctx))
+	if inserted && state == "same" {
+		return "saved", nil
+	}
+	if state == "" {
+		return "", fmt.Errorf("%w：本机 OAuth 客户端配置尚无法确认，已保留现有记录", ErrConflict)
+	}
+	return state, nil
 }

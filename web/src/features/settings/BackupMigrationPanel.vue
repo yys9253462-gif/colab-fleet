@@ -11,7 +11,7 @@ import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { triggerBlobDownload } from "@/shared/utils/download";
-import { formatDateTime } from "@/shared/utils/format";
+import { formatDateTime, safeToastText } from "@/shared/utils/format";
 import { clearSessionDrafts } from "@/shared/utils/sessionDrafts";
 import MigrationCommandPanel from "./MigrationCommandPanel.vue";
 
@@ -148,7 +148,10 @@ function validateBackupText(raw: string): void {
   }
   if (SENSITIVE_FIELD_RE.test(clean)) {
     sensitiveWarning.value =
-      "检测到快照文本中疑似包含未脱敏凭据或密钥字段：恢复接口仅采纳合规配置项，但请勿将此文件公开发送或上传至公开仓库。";
+      "检测到快照文本中疑似包含未脱敏凭据或密钥字段，已隐藏原文并阻止恢复，请改用脱敏配置快照。";
+    importRawText.value = "";
+    parseError.value = "所选快照疑含明文凭据，已阻止提交。";
+    return;
   }
   try {
     const obj = JSON.parse(clean) as Partial<RedactedBackupSnapshot>;
@@ -159,6 +162,7 @@ function validateBackupText(raw: string): void {
     if (obj.redacted !== true) {
       parseError.value =
         "安全拦截：该文件未显式标注脱敏标记（redacted: true），为防止明文凭据意外导入，仅接受系统导出的合规脱敏快照。";
+      importRawText.value = "";
       return;
     }
     parsedSnapshot.value = obj as RedactedBackupSnapshot;
@@ -183,8 +187,9 @@ function loadBackupFile(file: File): void {
     activeReader = null;
     readingFile.value = false;
     const text = String(reader.result || "");
-    importRawText.value = text;
+    // 选择文件时先校验。非法/疑含明文文件不进入可见文本区域。
     validateBackupText(text);
+    if (parsedSnapshot.value && !parseError.value) importRawText.value = text;
   };
   function readFailed() {
     if (activeReader !== reader) return;
@@ -233,7 +238,10 @@ function clearImportDraft(): void {
 onBeforeUnmount(clearImportDraft);
 
 function editImportText(event: Event): void {
-  const text = (event.target as HTMLTextAreaElement).value;
+  const target = event.target as HTMLTextAreaElement;
+  const text = target.value;
+  // 隐私模式不保留输入框原文；支持选择文件和完整粘贴，不把敏感文本显示在录屏。
+  if (ui.privacyMask) target.value = "";
   clearImportDraft();
   importRawText.value = text;
   if (!text.trim()) return;
@@ -246,12 +254,19 @@ function editImportText(event: Event): void {
   }, 250);
 }
 
+function pastePrivateBackup(event: ClipboardEvent): void {
+  const text = event.clipboardData?.getData("text/plain") ?? "";
+  clearImportDraft();
+  validateBackupText(text);
+  if (parsedSnapshot.value && !parseError.value) importRawText.value = text;
+}
+
 function requestRestore(): void {
   if (validateTimer !== null) {
     cancelValidateTimer();
     validateBackupText(importRawText.value);
   }
-  if (readingFile.value || validatingText.value || !parsedSnapshot.value || parseError.value || restoreMutation.isPending.value) return;
+  if (readingFile.value || validatingText.value || !parsedSnapshot.value || parseError.value || sensitiveWarning.value || restoreMutation.isPending.value) return;
   restoreSelection.value = { snapshot: parsedSnapshot.value, filename: importFileName.value };
 }
 
@@ -260,8 +275,8 @@ const restorePreviewBullets = computed(() => {
   if (!selection) return [];
   const snap = selection.snapshot;
   const list = [
-    selection.filename ? `所选文件「${selection.filename}」` : "来源为粘贴的快照文本",
-    `快照版本：${snap.schema_version}（导出于 ${formatDateTime(snap.exported_at)} · 已脱敏认证）`,
+    selection.filename ? (ui.privacyMask ? "已选择快照文件（隐私模式已隐藏文件名）" : `所选文件「${selection.filename}」`) : "来源为粘贴的快照文本",
+    `快照版本：${snap.schema_version}（导出于 ${formatDateTime(snap.exported_at)} · 已标记脱敏）`,
     `自定义模型配方：${snap.custom_recipes?.length ?? 0} 款（内置官方配方自动跳过保护）`,
     `抢卡策略预设：${snap.racer_presets?.length ?? 0} 条`,
     `系统设置与网关路由策略：${snap.settings || snap.gateway_config ? "将单事务原子写入" : "无变更"}`
@@ -347,7 +362,7 @@ const restoreWarnings = computed(() => {
             <div v-if="exportedSnapshot.warnings?.length" role="status">
               <div class="font-semibold">本次导出跳过 {{ exportedSnapshot.warnings.length }} 项</div>
               <ul class="list-disc space-y-1 break-words pl-4">
-                <li v-for="warning in exportedSnapshot.warnings" :key="warning">{{ warning }}</li>
+                <li v-for="warning in exportedSnapshot.warnings" :key="warning">{{ safeToastText(warning, ui.privacyMask) }}</li>
               </ul>
             </div>
           </div>
@@ -410,6 +425,7 @@ const restoreWarnings = computed(() => {
           :class="isDraggingFile ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border-strong/60 bg-nexus-elevated/35'"
         >
           <textarea
+            v-if="!ui.privacyMask"
             :value="importRawText"
             aria-label="脱敏备份 JSON 内容"
             rows="4"
@@ -417,12 +433,23 @@ const restoreWarnings = computed(() => {
             class="nexus-input min-h-32 border-0 bg-transparent p-3 font-mono text-xs leading-relaxed focus:bg-transparent"
             @input="editImportText"
           />
+          <textarea
+            v-else
+            value=""
+            aria-label="脱敏备份 JSON 内容"
+            rows="4"
+            placeholder="隐私模式：请选择文件或粘贴完整 JSON。内容将隐藏，仅展示校验摘要。"
+            class="nexus-input min-h-32 border-0 bg-transparent p-3 font-mono text-xs leading-relaxed"
+            @paste.prevent="pastePrivateBackup"
+            @input="editImportText"
+          />
+          <p v-if="ui.privacyMask && parsedSnapshot" class="px-3 py-2 text-xs text-nexus-muted">快照内容已隐藏，校验摘要见下方。</p>
           <div
             v-if="importFileName"
             class="backup-file flex items-center gap-1.5 border-t border-nexus-border/70 px-3 py-1.5 text-[11px] text-nexus-muted"
           >
             <FileJson class="h-3.5 w-3.5 text-sky-500" />
-            <span class="font-mono">{{ importFileName }}</span>
+            <span class="font-mono">{{ ui.privacyMask ? "已选择快照文件（隐私模式已隐藏文件名）" : importFileName }}</span>
           </div>
         </div>
 
@@ -437,7 +464,7 @@ const restoreWarnings = computed(() => {
               快照校验通过 · 导入内容预览
             </span>
             <div class="flex flex-wrap items-center gap-1.5">
-              <StatusBadge tone="success" label="已脱敏认证" size="xs" />
+              <StatusBadge tone="success" label="已标记脱敏" size="xs" />
               <StatusBadge tone="info" :label="`版本 ${parsedSnapshot.schema_version}`" size="xs" />
             </div>
           </div>
@@ -494,7 +521,7 @@ const restoreWarnings = computed(() => {
           <div class="flex items-start gap-2 text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0" />
             <div class="min-w-0 flex-1 space-y-1.5">
-              <div class="font-semibold">{{ lastRestoreResult.message }}</div>
+              <div class="font-semibold">{{ safeToastText(lastRestoreResult.message, ui.privacyMask) }}</div>
               <div class="backup-counts">
                 <div class="rounded-lg bg-nexus-surface/90 px-2 py-1 text-nexus-text num-tabular">
                   自定义配方 <strong>{{ lastRestoreResult.restored_recipes_count }}</strong> 款
@@ -515,7 +542,7 @@ const restoreWarnings = computed(() => {
                 class="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
               >
                 <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-                <span>{{ warn }}</span>
+                <span>{{ safeToastText(warn, ui.privacyMask) }}</span>
               </div>
               <div class="flex flex-wrap items-center gap-2 pt-0.5">
                 <button

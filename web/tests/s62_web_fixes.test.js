@@ -29,6 +29,7 @@ function execModule(code, imports = {}, globals = {}) {
     exports: exportsObj,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/utils/format") return formatUtil;
       if (name === "lucide-vue-next") return stubIcon;
       if (name.endsWith(".css") || name.endsWith(".vue")) return {};
       throw new Error("测试未提供依赖：" + name);

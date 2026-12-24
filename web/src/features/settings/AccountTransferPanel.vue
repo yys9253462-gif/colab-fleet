@@ -182,7 +182,12 @@ async function doImport() {
     if (out.oauth_client === "saved") affected.push("accounts-oauth-config", "system-settings");
     await Promise.all(affected.map(key => qc.invalidateQueries({ queryKey: [key] })));
     if (!currentSession()) return;
-    ui.notify(out.failed ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, disposed ? "可到账号页核对结果" : "详情见下方导入结果");
+    const clientPending = String(out.oauth_client) === "pending";
+    const partial = out.failed > 0 || out.oauth_client === "different" || clientPending;
+    const detail = clientPending ? "账号已保存，谷歌 OAuth 客户端尚未确认保存。请核对并重试同一迁移文件。" :
+      out.oauth_client === "different" ? "本机 OAuth 客户端不同，请重新核对网页授权。" :
+      disposed ? "可到账号页核对结果" : "详情见下方导入结果";
+    ui.notify(partial ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, detail);
   } catch (err) {
     if (currentSession()) ui.notify("error", "导入账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
   } finally {
@@ -198,7 +203,8 @@ const oauthLabel: Record<string, string> = {
   none: "迁移文件不含谷歌 OAuth 客户端",
   saved: "本机原先未配置谷歌 OAuth 客户端，已保存迁移文件中的客户端",
   same: "本机的谷歌 OAuth 客户端与原服务器一致",
-  different: "本机的谷歌 OAuth 客户端与原服务器不同"
+  different: "本机的谷歌 OAuth 客户端与原服务器不同",
+  pending: "谷歌 OAuth 客户端尚未确认保存，请核对配置；如迁移文件包含客户端，可重新导入同一文件补齐"
 };
 </script>
 

@@ -1,3 +1,4 @@
+import * as stopReceipts from "../src/shared/api/stopReceipts.ts";
 // 第 54 轮前端行为回归测试公用装载器（支持单文件组件脚本运行与服务端渲染断言）
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -104,6 +105,7 @@ export function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/api/stopReceipts") return stopReceipts;
       if (name === "@/shared/utils/safeStorage") return safeStorageUtil;
       if (name === "lucide-vue-next") return iconProxy;
       if (name.endsWith(".css")) return {};

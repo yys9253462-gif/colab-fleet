@@ -8,6 +8,7 @@ import { useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Activity, ChevronLeft, ChevronRight, Layers, RefreshCw, Rocket, Search, Trash2, X } from "lucide-vue-next";
 import { ApiError, apiFetch, resolveApiUrl } from "@/shared/api/client";
+import { stopAndVerifyDeployment, UnconfirmedStopError } from "@/shared/api/stopReceipts";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
@@ -991,14 +992,14 @@ function updateKeepAlive(node: PoolNodeOut, enabled: boolean, intervalSeconds: n
 }
 
 const stopMutation = useMutation({
-  mutationFn: (depId: string) =>
-    apiFetch<{ message: string }>(`/api/recipes/deployments/${encodeURIComponent(depId)}/stop`, { method: "POST" }),
+  mutationFn: (depId: string) => stopAndVerifyDeployment(apiFetch, depId),
   onSuccess: (res, depId) => {
     clearFreshKey(depId);
     autoProbedIds.delete(depId);
     discardProbe(depId);
     stopTarget.value = null;
-    ui.notify("success", deploymentMessage(depId, res.message) || "模型已安全下线停服");
+    ui.notify(res.current_status === "stopped" ? "success" : "info",
+      deploymentMessage(depId, res.message) || (res.current_status === "stopped" ? "模型已确认下线" : "模型已处于失败终态"));
     void (async () => {
       // 先取消旧在途部署查询并同步收敛两路缓存，防止迟到旧活跃查询把刚停服模型复活或残留计数。
       await queryClient.cancelQueries({ queryKey: ["recipe-deployments"] });
@@ -1009,7 +1010,7 @@ const stopMutation = useMutation({
           const hadActive = (old.items || []).some((d) => d.id === depId && isActiveStatus(d.status));
           return {
             ...old,
-            items: (old.items || []).map((d) => (d.id === depId ? { ...d, status: "stopped", gateway_access: undefined } : d)),
+            items: (old.items || []).map((d) => (d.id === depId ? { ...d, status: res.current_status, gateway_access: undefined } : d)),
             running_count:
               hadActive && old.running_count !== undefined
                 ? Math.max(0, old.running_count - 1)
@@ -1024,7 +1025,19 @@ const stopMutation = useMutation({
       ]);
     })();
   },
-  onError: (err, id) => ui.notify("error", "下线模型失败", deploymentMessage(id, err instanceof Error ? err.message : undefined))
+  onError: (err, id) => {
+    if (err?.name === "AbortError") return;
+    stopTarget.value = null;
+    if (err instanceof UnconfirmedStopError || (err instanceof ApiError && (err.status === 0 || (err.status >= 200 && err.status < 300) || err.status >= 500))) {
+      ui.notify("info", "模型下线结果尚待确认", deploymentMessage(id, err.message));
+    } else {
+      ui.notify("error", "下线模型失败", deploymentMessage(id, err instanceof Error ? err.message : undefined));
+    }
+    // 即使回执无效，远端可能已执行；重新读取，绝不伪造停服状态。
+    void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
+  }
 });
 
 const pruneMutation = useMutation({
