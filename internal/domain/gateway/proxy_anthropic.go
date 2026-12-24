@@ -89,7 +89,9 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	mode := string(s.RuntimeMode(r.Context()))
+	sampledMode := s.RuntimeMode(r.Context())
+	r = r.WithContext(withSampledMode(r.Context(), sampledMode))
+	mode := string(sampledMode)
 	cfg, _ := s.GetConfig(r.Context())
 	affinityKey := extractChatAffinityKey(r.Header, payload)
 	if affinityKey == "" {

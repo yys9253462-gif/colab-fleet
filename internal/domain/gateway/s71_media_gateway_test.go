@@ -113,6 +113,11 @@ func TestS71ImageAsyncQueueSSEWSCacheCancelAndFileURL(t *testing.T) {
 
 	pngB64 := base64.StdEncoding.EncodeToString(testTinyPNG)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cancel") {
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/images/jobs/"), "/cancel")
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": id, "status": "cancelled", "stopped": true})
+			return
+		}
 		bodyBytes, _ := io.ReadAll(r.Body)
 		var req map[string]any
 		_ = json.Unmarshal(bodyBytes, &req)
@@ -256,9 +261,27 @@ func TestS71ImageAsyncQueueSSEWSCacheCancelAndFileURL(t *testing.T) {
 	var canceledSnap ImageJobSnapshot
 	_ = json.NewDecoder(cancelResp.Body).Decode(&canceledSnap)
 	cancelResp.Body.Close()
-	if cancelResp.StatusCode != http.StatusOK || canceledSnap.Status != "cancelled" {
+	if cancelResp.StatusCode != http.StatusOK || (canceledSnap.Status != "cancelled" && canceledSnap.Status != "cancelling") {
 		t.Fatalf("取消生图任务失败: code=%d snap=%+v", cancelResp.StatusCode, canceledSnap)
 	}
+	deadline := time.Now().Add(5 * time.Second)
+	for canceledSnap.Status == "cancelling" && time.Now().Before(deadline) {
+		req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+cancelTarget.StatusURL, nil)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&canceledSnap)
+		resp.Body.Close()
+		if canceledSnap.Status == "cancelling" {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if canceledSnap.Status != "cancelled" {
+		t.Fatalf("cancel terminal state not confirmed: %+v", canceledSnap)
+	}
+
 }
 
 // TestS71AudioStreamingSplittingQueueAndCoresident 验证语音网关：

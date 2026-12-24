@@ -46,7 +46,12 @@ func (s *Service) verifyGatewayKeyCore(ctx context.Context, rawKey string, allow
 			return GatewayKey{}, ErrKeyUnauthorized
 		}
 	}
-	keyHash := core.HashToken(clean)
+	return s.verifyGatewayKeyHash(ctx, core.HashToken(clean), allowedScopes, consumeRPM)
+}
+
+// verifyGatewayKeyHash is internal only. Queued work retains the accepted hash in memory,
+// so rotation, revocation and scope updates can be checked without retaining plaintext.
+func (s *Service) verifyGatewayKeyHash(ctx context.Context, keyHash string, allowedScopes []string, consumeRPM bool) (GatewayKey, error) {
 	var item GatewayKey
 	var scopesJSON, allowedJSON string
 	var enabled int

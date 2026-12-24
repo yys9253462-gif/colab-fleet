@@ -171,7 +171,9 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	mode := string(s.RuntimeMode(r.Context()))
+	sampledMode := s.RuntimeMode(r.Context())
+	r = r.WithContext(withSampledMode(r.Context(), sampledMode))
+	mode := string(sampledMode)
 	cfg, _ := s.GetConfig(r.Context())
 	affinityKey := extractChatAffinityKey(r.Header, normPayload)
 	targets, strategy, rErr := s.resolveModelTargetsWithAffinity(r.Context(), cfg, modelName, "chat", key.AllowedModels, affinityKey)

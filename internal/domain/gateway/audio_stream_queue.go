@@ -468,93 +468,109 @@ func isAudioStreamRequested(payload map[string]any, r *http.Request) bool {
 
 // streamSegmentedAudioSpeech 实现首包优先的语音流式边生成边播：首句合成完毕立刻刷出流式 WAV/PCM 首帧。
 func (s *Service) streamSegmentedAudioSpeech(
-	w http.ResponseWriter,
-	r *http.Request,
-	target RouteTarget,
-	baseForward map[string]any,
-	chunks []string,
-	cloneVoice *resolvedVoice,
-	attemptTimeout time.Duration,
-	coresident bool,
-	started time.Time,
-) error {
-	flusher, _ := w.(http.Flusher)
+	w http.ResponseWriter, r *http.Request, target RouteTarget, baseForward map[string]any, chunks []string,
+	cloneVoice *resolvedVoice, attemptTimeout time.Duration, coresident bool, started time.Time,
+) (sent bool, streamErr error) {
 	rawPCMOnly := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "audio/pcm")
-	headerWritten := false
 	var firstMeta parsedWAVPCM
-
-	for idx, chunk := range chunks {
-		if r.Context().Err() != nil {
-			return r.Context().Err()
+	delivered := 0
+	// Trailers explicitly distinguish normal EOF and partial output without
+	// corrupting the audio stream with a JSON error or replaying on a backup.
+	defer func() {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		if sent {
+			status := "completed"
+			if streamErr != nil || delivered != len(chunks) {
+				status = "interrupted"
+			}
+			w.Header().Set("X-Nexus-Audio-Stream-Status", status)
+			w.Header().Set("X-Nexus-Audio-Delivered-Chunks", strconv.Itoa(delivered))
 		}
-		partPayload := cloneShallowMap(baseForward)
-		partPayload["input"] = chunk
-		delete(partPayload, "stream")
-		body, respHdr, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", partPayload, attemptTimeout)
+	}()
+	write := func(b []byte) error {
+		refreshStreamDeadline(w)
+		n, err := w.Write(b)
+		if err == nil && n != len(b) {
+			return errors.New("short audio stream write")
+		}
+		return err
+	}
+	for _, chunk := range chunks {
+		if err := r.Context().Err(); err != nil {
+			return sent, err
+		}
+		part := cloneShallowMap(baseForward)
+		part["input"] = chunk
+		delete(part, "stream")
+		body, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "Audio synthesis engine", part, attemptTimeout)
 		if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
 			if pushErr != nil {
 				err = pushErr
 			} else {
-				body, respHdr, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", partPayload, attemptTimeout)
+				body, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "Audio synthesis engine", part, attemptTimeout)
 			}
 		}
 		if err != nil {
-			if headerWritten {
-				return nil
-			}
-			return err
+			return sent, err
 		}
-		parsed, isWAV := extractLinearWAVPCM(body)
-		if !headerWritten {
-			copyPassthroughHeaders(w.Header(), respHdr)
+		pcm, isWAV := extractLinearWAVPCM(body)
+		if !sent {
+			// If the runtime did not return an interoperable PCM WAV, never
+			// stream only its first segment as a successful complete result.
+			if !isWAV && (len(chunks) > 1 || rawPCMOnly) {
+				return false, &UpstreamStatusError{StatusCode: http.StatusUnprocessableEntity, Message: "Segmented audio requires a compatible PCM WAV response", ErrorCode: "unsupported_audio_stream_format", ErrorType: "invalid_request_error"}
+			}
+			copyPassthroughHeaders(w.Header(), h)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 			w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
 			w.Header().Set("X-Nexus-Audio-Stream", "1")
 			w.Header().Set("X-Nexus-Audio-Chunks", strconv.Itoa(len(chunks)))
 			w.Header().Set("X-Nexus-TTFA-Ms", strconv.FormatInt(max(int64(1), time.Since(started).Milliseconds()), 10))
+			w.Header().Set("Trailer", "X-Nexus-Audio-Stream-Status, X-Nexus-Audio-Delivered-Chunks")
 			if coresident {
 				w.Header().Set("X-Nexus-Audio-Coresident", "1")
 			}
-			if rawPCMOnly && isWAV {
-				w.Header().Set("Content-Type", fmt.Sprintf("audio/pcm;rate=%d;channels=%d", parsed.sampleRate, parsed.numChannels))
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(parsed.pcm)
-			} else if isWAV {
-				firstMeta = parsed
-				w.Header().Set("Content-Type", "audio/wav")
-				w.WriteHeader(http.StatusOK)
-				// 流式 WAV 头部采用未知总长度标记 0xFFFFFFFF，确保浏览器与播放器首包立即起播
-				_, _ = w.Write(buildWAVHeader(firstMeta, 0xffffffff))
-				_, _ = w.Write(parsed.pcm)
+			if isWAV {
+				firstMeta = pcm
+				if rawPCMOnly {
+					w.Header().Set("Content-Type", fmt.Sprintf("audio/pcm;rate=%d;channels=%d", pcm.sampleRate, pcm.numChannels))
+				} else {
+					w.Header().Set("Content-Type", "audio/wav")
+				}
 			} else {
-				ct := respHdr.Get("Content-Type")
+				ct := h.Get("Content-Type")
 				if ct == "" {
-					ct = "audio/wav"
+					ct = "application/octet-stream"
 				}
 				w.Header().Set("Content-Type", ct)
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(body)
-				if flusher != nil {
-					flusher.Flush()
+			}
+			w.WriteHeader(http.StatusOK)
+			sent = true
+			if isWAV && !rawPCMOnly {
+				if err = write(buildWAVHeader(firstMeta, 0xffffffff)); err != nil {
+					return sent, err
 				}
-				return nil
 			}
-			headerWritten = true
-			if flusher != nil {
-				flusher.Flush()
-			}
-			continue
+		} else if !isWAV || pcm.sampleRate != firstMeta.sampleRate || pcm.numChannels != firstMeta.numChannels ||
+			pcm.bitsPerSample != firstMeta.bitsPerSample || pcm.audioFormat != firstMeta.audioFormat || pcm.blockAlign != firstMeta.blockAlign {
+			return true, errors.New("Audio stream segment format changed; response interrupted")
 		}
-		if isWAV && idx > 0 {
-			if !rawPCMOnly && (parsed.sampleRate != firstMeta.sampleRate || parsed.numChannels != firstMeta.numChannels || parsed.bitsPerSample != firstMeta.bitsPerSample) {
-				break
-			}
-			_, _ = w.Write(parsed.pcm)
-			if flusher != nil {
-				flusher.Flush()
-			}
+		if isWAV {
+			err = write(pcm.pcm)
+		} else {
+			err = write(body)
+		}
+		if err != nil {
+			return sent, err
+		}
+		delivered++
+		if err = flushStream(w); err != nil {
+			return sent, err
 		}
 	}
-	return nil
+	if delivered != len(chunks) {
+		return sent, errors.New("Audio stream incomplete")
+	}
+	return sent, nil
 }

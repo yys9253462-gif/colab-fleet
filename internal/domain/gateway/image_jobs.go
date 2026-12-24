@@ -6,14 +6,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,14 +27,17 @@ import (
 )
 
 const (
-	defaultImageFileCacheMaxBytes int64 = 128 << 20 // 128 MiB 图片文件回传缓存上限
-	defaultImageFileTTL                 = 30 * time.Minute
-	defaultImageResultCacheMax          = 64
-	defaultImageResultCacheTTL          = 30 * time.Minute
-	defaultImageJobQueueMax             = 32
-	defaultImageJobWorkers              = 2
-	defaultImageJobRetainMax            = 128
-	defaultImageJobRetainTTL            = 30 * time.Minute
+	defaultImageFileCacheMaxBytes   int64 = 128 << 20 // 128 MiB 图片文件回传缓存上限
+	defaultImageFileTTL                   = 30 * time.Minute
+	defaultImageResultCacheMax            = 64
+	defaultImageResultCacheMaxBytes int64 = 128 << 20
+	defaultImageJobRetainedBytes    int64 = 128 << 20
+	defaultImageQueuedBytes         int64 = 32 << 20
+	defaultImageResultCacheTTL            = 30 * time.Minute
+	defaultImageJobQueueMax               = 32
+	defaultImageJobWorkers                = 2
+	defaultImageJobRetainMax              = 128
+	defaultImageJobRetainTTL              = 30 * time.Minute
 )
 
 var safeImageFileTokenRe = regexp.MustCompile(`^[a-f0-9]{32}\.(png|jpg|jpeg|webp)$`)
@@ -176,10 +181,12 @@ type cachedImageResult struct {
 }
 
 type imageResultCache struct {
-	mu      sync.Mutex
-	max     int
-	ttl     time.Duration
-	entries map[string]*cachedImageResult
+	mu         sync.Mutex
+	max        int
+	ttl        time.Duration
+	entries    map[string]*cachedImageResult
+	maxBytes   int64
+	totalBytes int64
 }
 
 func newImageResultCache(maxEntries int, ttl time.Duration) *imageResultCache {
@@ -190,9 +197,10 @@ func newImageResultCache(maxEntries int, ttl time.Duration) *imageResultCache {
 		ttl = defaultImageResultCacheTTL
 	}
 	return &imageResultCache{
-		max:     maxEntries,
-		ttl:     ttl,
-		entries: make(map[string]*cachedImageResult),
+		max:      maxEntries,
+		ttl:      ttl,
+		maxBytes: defaultImageResultCacheMaxBytes,
+		entries:  make(map[string]*cachedImageResult),
 	}
 }
 
@@ -208,76 +216,104 @@ func (c *imageResultCache) get(key string) (*cachedImageResult, bool) {
 		return nil, false
 	}
 	if now.Sub(ent.createdAt) > c.ttl {
-		delete(c.entries, key)
+		c.removeLocked(key)
 		return nil, false
 	}
 	ent.lastUsedAt = now
 	cp := *ent
-	cp.body = append([]byte(nil), ent.body...)
+	// Cached body is immutable; readers must not mutate it. Avoid allocating a
+	// second full-size response for each hit.
 	return &cp, true
 }
 
+func (c *imageResultCache) removeLocked(key string) {
+	if ent, ok := c.entries[key]; ok {
+		c.totalBytes -= int64(len(ent.body))
+		delete(c.entries, key)
+	}
+}
+
+func (c *imageResultCache) remove(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeLocked(key)
+}
+
 func (c *imageResultCache) put(key string, ent cachedImageResult) {
-	if key == "" || len(ent.body) == 0 {
+	if key == "" || len(ent.body) == 0 || int64(len(ent.body)) > c.maxBytes {
 		return
 	}
 	now := time.Now()
 	ent.key = key
 	ent.createdAt = now
 	ent.lastUsedAt = now
-	ent.body = append([]byte(nil), ent.body...)
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k, v := range c.entries {
 		if now.Sub(v.createdAt) > c.ttl {
-			delete(c.entries, k)
+			c.removeLocked(k)
 		}
 	}
-	for len(c.entries) >= c.max {
+	c.removeLocked(key)
+	for len(c.entries) >= c.max || c.totalBytes+int64(len(ent.body)) > c.maxBytes {
 		var oldestKey string
 		var oldestAt time.Time
 		for k, v := range c.entries {
 			if oldestKey == "" || v.lastUsedAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.lastUsedAt
+				oldestKey, oldestAt = k, v.lastUsedAt
 			}
 		}
 		if oldestKey == "" {
-			break
+			return
 		}
-		delete(c.entries, oldestKey)
+		c.removeLocked(oldestKey)
 	}
+	ent.body = append([]byte(nil), ent.body...)
 	c.entries[key] = &ent
+	c.totalBytes += int64(len(ent.body))
 }
 
-// buildImageCacheKey 仅为携带显式 seed 且未要求禁用缓存的生图请求生成规范化缓存键，避免随机抽卡误复用。
-func buildImageCacheKey(mode core.RuntimeMode, modelName string, payload map[string]any, delivery string) string {
+// prepareImageForward keeps all effective upstream fields, strips internal
+// gateway controls, and prevents clients from supplying runtime job identifiers.
+func prepareImageForward(payload map[string]any, target RouteTarget) map[string]any {
+	forward := cloneShallowMap(payload)
+	for _, k := range []string{"async", "timeout_seconds", "no_cache", "cache_control", "delivery", "nexus_job_id", "nexus_timeout_seconds"} {
+		delete(forward, k)
+	}
+	forward["model"] = target.ModelName
+	ApplyTuningToImagePayload(forward, target.Tuning)
+	return forward
+}
+
+// buildImageCacheKey isolates keys, selected deployments and every effective
+// upstream parameter. Prompt enhancement can be nondeterministic or invoke a
+// second model; such results must not be cached even with an explicit seed.
+func buildImageCacheKey(mode core.RuntimeMode, keyID string, target RouteTarget, payload map[string]any, delivery string) string {
+	if keyID == "" || target.DeploymentID == "" {
+		return ""
+	}
 	if noCache, ok := payload["no_cache"].(bool); ok && noCache {
 		return ""
 	}
 	if cc, ok := payload["cache_control"].(string); ok && strings.Contains(strings.ToLower(cc), "no-store") {
 		return ""
 	}
-	rawSeed, hasSeed := payload["seed"]
-	if !hasSeed || rawSeed == nil {
+	if payload["seed"] == nil {
 		return ""
 	}
-	fields := []string{
-		"prompt", "negative_prompt", "size", "width", "height",
-		"steps", "num_inference_steps", "guidance_scale", "true_cfg_scale",
-		"seed", "n", "response_format", "enhance_prompt",
+	forward := prepareImageForward(payload, target)
+	if forward["seed"] == nil {
+		return ""
 	}
-	sort.Strings(fields)
+	if b, ok := forward["enhance_prompt"].(bool); ok && b {
+		return ""
+	}
+	if m, ok := forward["prompt_enhancer_model"].(string); ok && strings.TrimSpace(m) != "" {
+		return ""
+	}
 	norm := map[string]any{
-		"_mode":     string(mode),
-		"_model":    strings.ToLower(strings.TrimSpace(modelName)),
-		"_delivery": delivery,
-	}
-	for _, k := range fields {
-		if v, ok := payload[k]; ok && v != nil {
-			norm[k] = v
-		}
+		"mode": string(mode), "key_id": keyID, "deployment_id": target.DeploymentID, "node_id": target.NodeID,
+		"model": target.ModelName, "delivery": delivery, "tuning": target.Tuning, "payload": forward,
 	}
 	raw, err := json.Marshal(norm)
 	if err != nil {
@@ -285,6 +321,38 @@ func buildImageCacheKey(mode core.RuntimeMode, modelName string, payload map[str
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// getImageCache rejects a cached file response if any linked artifact has
+// expired or has been evicted by the independent byte-bounded file store.
+func imageFileReferencesPresent(files *imageFileStore, body []byte) bool {
+	var doc struct {
+		Data []struct {
+			URL string `json:"url"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return false
+	}
+	for _, item := range doc.Data {
+		if name, found := strings.CutPrefix(item.URL, "/v1/images/files/"); found {
+			if _, ok := files.get(name); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+func (s *Service) getImageCache(key string) (*cachedImageResult, bool) {
+	hit, ok := s.imageCache.get(key)
+	if !ok {
+		return nil, false
+	}
+	if hit.delivery == "file_url" && !imageFileReferencesPresent(s.imageFiles, hit.body) {
+		s.imageCache.remove(key)
+		return nil, false
+	}
+	return hit, true
 }
 
 // rewriteImageBodyToFileURLs 将上游生图响应中的 base64 图像转存至安全文件缓存并替换为轻量文件链接。
@@ -362,33 +430,39 @@ type ImageJobSnapshot struct {
 }
 
 type imageJobRecord struct {
-	mu            sync.Mutex
-	id            string
-	keyID         string
-	model         string
-	mode          core.RuntimeMode
-	payload       map[string]any
-	cacheKey      string
-	delivery      string
-	timeout       time.Duration
-	status        string
-	stage         string
-	progress      int
-	queuePosition int
-	nodeID        string
-	cached        bool
-	errText       string
-	errCode       string
-	resultBody    []byte
-	createdAt     time.Time
-	updatedAt     time.Time
-	cancel        context.CancelFunc
-	subs          map[chan ImageJobSnapshot]struct{}
+	mu             sync.Mutex
+	id             string
+	keyID          string
+	keyHash        string
+	strategy       string
+	payloadBytes   int64
+	resultBytes    int64
+	dispatchTarget *RouteTarget
+	imageFiles     *imageFileStore
+	model          string
+	mode           core.RuntimeMode
+	payload        map[string]any
+	delivery       string
+	timeout        time.Duration
+	status         string
+	stage          string
+	progress       int
+	queuePosition  int
+	nodeID         string
+	cached         bool
+	errText        string
+	errCode        string
+	resultBody     []byte
+	createdAt      time.Time
+	updatedAt      time.Time
+	cancel         context.CancelFunc
+	subs           map[chan ImageJobSnapshot]struct{}
 }
 
-func (j *imageJobRecord) isTerminalLocked() bool {
-	return j.status == "completed" || j.status == "failed" || j.status == "cancelled"
+func imageJobTerminalStatus(status string) bool {
+	return status == "completed" || status == "failed" || status == "cancelled" || status == "uncertain"
 }
+func (j *imageJobRecord) isTerminalLocked() bool { return imageJobTerminalStatus(j.status) }
 
 func (j *imageJobRecord) snapshotLocked() ImageJobSnapshot {
 	snap := ImageJobSnapshot{
@@ -411,8 +485,14 @@ func (j *imageJobRecord) snapshotLocked() ImageJobSnapshot {
 		WSURL:         "/v1/images/jobs/" + j.id + "/ws",
 		CancelURL:     "/v1/images/jobs/" + j.id + "/cancel",
 	}
-	if len(j.resultBody) > 0 {
-		snap.Result = append(json.RawMessage(nil), j.resultBody...)
+	if j.status == "completed" && len(j.resultBody) > 0 {
+		if j.delivery == "file_url" && j.imageFiles != nil && !imageFileReferencesPresent(j.imageFiles, j.resultBody) {
+			snap.ErrorCode = "result_expired"
+			snap.Stage = "Result artifact expired"
+		} else {
+			// Results are immutable after publication.
+			snap.Result = json.RawMessage(j.resultBody)
+		}
 	}
 	return snap
 }
@@ -455,15 +535,19 @@ func (j *imageJobRecord) subscribe() (ImageJobSnapshot, chan ImageJobSnapshot, f
 }
 
 type imageJobManager struct {
-	svc        *Service
-	mu         sync.Mutex
-	jobs       map[string]*imageJobRecord
-	queue      chan *imageJobRecord
-	maxWorkers int
-	started    bool
-	closed     bool
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	svc            *Service
+	mu             sync.Mutex
+	jobs           map[string]*imageJobRecord
+	queue          chan *imageJobRecord
+	maxWorkers     int
+	started        bool
+	closed         bool
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
+	budgetMu       sync.Mutex
+	queuedBytes    int64
+	retainedBytes  int64
+	receiptPruneAt time.Time
 }
 
 func newImageJobManager(svc *Service, queueMax, workers int) *imageJobManager {
@@ -493,6 +577,53 @@ func (m *imageJobManager) ensureStartedLocked() {
 	}
 }
 
+func (m *imageJobManager) reservePayload(j *imageJobRecord) bool {
+	b, err := json.Marshal(j.payload)
+	if err != nil {
+		return false
+	}
+	n := int64(len(b))
+	m.budgetMu.Lock()
+	defer m.budgetMu.Unlock()
+	if m.queuedBytes+n > defaultImageQueuedBytes {
+		return false
+	}
+	m.queuedBytes += n
+	j.payloadBytes = n
+	return true
+}
+
+// Caller holds the job lock (or job is not yet published).
+func (m *imageJobManager) releasePayload(j *imageJobRecord) {
+	m.budgetMu.Lock()
+	defer m.budgetMu.Unlock()
+	m.queuedBytes -= j.payloadBytes
+	j.payloadBytes = 0
+	j.payload = nil
+	j.keyHash = ""
+}
+
+func (m *imageJobManager) reserveResult(j *imageJobRecord, body []byte) bool {
+	m.budgetMu.Lock()
+	defer m.budgetMu.Unlock()
+	n := int64(len(body))
+	if m.retainedBytes+n > defaultImageJobRetainedBytes {
+		return false
+	}
+	m.retainedBytes += n
+	j.resultBytes = n
+	j.resultBody = body
+	return true
+}
+
+func (m *imageJobManager) releaseResult(j *imageJobRecord) {
+	m.budgetMu.Lock()
+	defer m.budgetMu.Unlock()
+	m.retainedBytes -= j.resultBytes
+	j.resultBytes = 0
+	j.resultBody = nil
+}
+
 func (m *imageJobManager) close() {
 	m.mu.Lock()
 	if m.closed {
@@ -501,84 +632,123 @@ func (m *imageJobManager) close() {
 	}
 	m.closed = true
 	close(m.stopCh)
+	var queued []*imageJobRecord
+	// Signal all running workers before any potentially slow receipt writes.
 	for _, j := range m.jobs {
 		j.mu.Lock()
-		if j.cancel != nil {
-			j.cancel()
-		}
-		if !j.isTerminalLocked() {
+		if j.status == "queued" {
 			j.status = "cancelled"
-			j.stage = "网关停机已取消"
+			j.stage = "Gateway shutdown before dispatch"
 			j.errCode = "gateway_shutdown"
-			j.errText = "网关正在关闭，生图任务已取消"
 			j.updatedAt = time.Now()
+			m.releasePayload(j)
+			queued = append(queued, j)
+		} else if !j.isTerminalLocked() {
+			j.status = "cancelling"
+			j.stage = "Confirming remote cancellation"
+			j.errCode = "gateway_shutdown"
+			j.updatedAt = time.Now()
+			if j.cancel != nil {
+				j.cancel()
+			}
 			j.notifyLocked()
 		}
 		j.mu.Unlock()
 	}
 	m.mu.Unlock()
+	// Bound receipt persistence for all never-dispatched jobs together.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, j := range queued {
+		j.mu.Lock()
+		if err := m.svc.saveImageJobReceiptWithContext(ctx, j, 499); err != nil {
+			j.status = "uncertain"
+			j.errCode = "job_receipt_unavailable"
+			j.stage = "Shutdown receipt unavailable"
+		}
+		j.notifyLocked()
+		j.mu.Unlock()
+	}
 	m.wg.Wait()
 }
 
 func (m *imageJobManager) pruneLocked(now time.Time) {
 	for id, j := range m.jobs {
 		j.mu.Lock()
-		term := j.isTerminalLocked()
-		upd := j.updatedAt
-		j.mu.Unlock()
-		if term && now.Sub(upd) > defaultImageJobRetainTTL {
+		if j.isTerminalLocked() && now.Sub(j.updatedAt) > defaultImageJobRetainTTL {
+			m.releaseResult(j)
 			delete(m.jobs, id)
 		}
-	}
-	if len(m.jobs) <= defaultImageJobRetainMax {
-		return
-	}
-	var oldestID string
-	var oldestAt time.Time
-	for id, j := range m.jobs {
-		j.mu.Lock()
-		term := j.isTerminalLocked()
-		upd := j.updatedAt
 		j.mu.Unlock()
-		if term && (oldestID == "" || upd.Before(oldestAt)) {
-			oldestID = id
-			oldestAt = upd
-		}
 	}
-	if oldestID != "" {
+	for len(m.jobs) >= defaultImageJobRetainMax {
+		oldestID := ""
+		var oldestAt time.Time
+		for id, j := range m.jobs {
+			j.mu.Lock()
+			if j.isTerminalLocked() && (oldestID == "" || j.updatedAt.Before(oldestAt)) {
+				oldestID = id
+				oldestAt = j.updatedAt
+			}
+			j.mu.Unlock()
+		}
+		if oldestID == "" {
+			break
+		}
+		j := m.jobs[oldestID]
+		j.mu.Lock()
+		m.releaseResult(j)
+		j.mu.Unlock()
 		delete(m.jobs, oldestID)
 	}
+	if now.Sub(m.receiptPruneAt) > 10*time.Minute {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if _, err := m.svc.store.SQL.ExecContext(ctx, `DELETE FROM gateway_image_job_receipts WHERE updated_at<?`, now.Add(-30*24*time.Hour).UTC().Format(time.RFC3339Nano)); err == nil {
+			m.receiptPruneAt = now
+		}
+		cancel()
+	}
 }
 
-func (m *imageJobManager) submit(job *imageJobRecord) (ImageJobSnapshot, bool) {
+func (m *imageJobManager) submit(j *imageJobRecord) (ImageJobSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
-		return ImageJobSnapshot{}, false
+	if m.closed || len(m.queue) >= cap(m.queue) {
+		return ImageJobSnapshot{}, ErrImageQueueFull
 	}
+	m.pruneLocked(time.Now())
+	if len(m.jobs) >= defaultImageJobRetainMax || !m.reservePayload(j) {
+		return ImageJobSnapshot{}, ErrImageQueueFull
+	}
+	if err := m.svc.saveImageJobReceipt(j, 0); err != nil {
+		m.releasePayload(j)
+		return ImageJobSnapshot{}, err
+	}
+	j.imageFiles = m.svc.imageFiles
+	j.queuePosition = len(m.queue) + 1
+	snap := j.snapshotLocked()
+	m.jobs[j.id] = j
 	m.ensureStartedLocked()
-	m.pruneLocked(time.Now())
-	select {
-	case m.queue <- job:
-		job.mu.Lock()
-		job.queuePosition = len(m.queue)
-		snap := job.snapshotLocked()
-		job.mu.Unlock()
-		m.jobs[job.id] = job
-		return snap, true
-	default:
-		return ImageJobSnapshot{}, false
-	}
+	m.queue <- j
+	return snap, nil
 }
 
-func (m *imageJobManager) storeCompleted(job *imageJobRecord) ImageJobSnapshot {
+var ErrImageQueueFull = errors.New("image job queue or retention budget full")
+
+func (m *imageJobManager) storeCompleted(j *imageJobRecord, body []byte) (ImageJobSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(time.Now())
-	m.jobs[job.id] = job
-	job.mu.Lock()
-	defer job.mu.Unlock()
-	return job.snapshotLocked()
+	if m.closed || len(m.jobs) >= defaultImageJobRetainMax || !m.reserveResult(j, body) {
+		return ImageJobSnapshot{}, ErrImageQueueFull
+	}
+	j.imageFiles = m.svc.imageFiles
+	if err := m.svc.saveImageJobReceipt(j, 200); err != nil {
+		m.releaseResult(j)
+		return ImageJobSnapshot{}, err
+	}
+	m.jobs[j.id] = j
+	return j.snapshotLocked(), nil
 }
 
 func (m *imageJobManager) get(id string) (*imageJobRecord, bool) {
@@ -588,27 +758,41 @@ func (m *imageJobManager) get(id string) (*imageJobRecord, bool) {
 	return j, ok
 }
 
-func (m *imageJobManager) cancelJob(id, keyID string) (ImageJobSnapshot, int, string) {
-	j, ok := m.get(id)
-	if !ok {
-		return ImageJobSnapshot{}, http.StatusNotFound, "生图任务不存在或已过期"
+func (m *imageJobManager) cancelJob(ctx context.Context, id string, key GatewayKey) (ImageJobSnapshot, int, string) {
+	j, err := m.lookup(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ImageJobSnapshot{}, http.StatusNotFound, "Image job not found"
+	}
+	if err != nil {
+		return ImageJobSnapshot{}, http.StatusServiceUnavailable, "Image job receipt unavailable"
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if keyID != "" && j.keyID != "" && j.keyID != keyID {
-		return ImageJobSnapshot{}, http.StatusForbidden, "无权取消其他密钥创建的生图任务"
+	if !imageJobAccessAllowed(key, j) {
+		return ImageJobSnapshot{}, http.StatusForbidden, "Image job access denied"
 	}
 	if j.isTerminalLocked() {
 		return j.snapshotLocked(), http.StatusOK, ""
 	}
-	j.status = "cancelled"
-	j.stage = "已取消"
-	j.queuePosition = 0
-	j.errCode = "job_cancelled"
-	j.errText = "生图任务已由客户端主动取消"
-	j.updatedAt = time.Now()
-	if j.cancel != nil {
-		j.cancel()
+	if j.status == "queued" {
+		j.status = "cancelled"
+		j.stage = "Cancelled before dispatch"
+		j.errCode = "job_cancelled"
+		j.updatedAt = time.Now()
+		j.queuePosition = 0
+		m.releasePayload(j)
+		m.persistTerminalLocked(j, 499)
+	} else {
+		j.status = "cancelling"
+		j.stage = "Confirming remote cancellation"
+		j.errCode = "job_cancel_requested"
+		j.updatedAt = time.Now()
+		if err := m.svc.saveImageJobReceipt(j, 0); err != nil {
+			slog.Warn("Image cancellation receipt not persisted", "job_id", j.id)
+		}
+		if j.cancel != nil {
+			j.cancel()
+		}
 	}
 	j.notifyLocked()
 	return j.snapshotLocked(), http.StatusOK, ""
@@ -628,179 +812,352 @@ func (m *imageJobManager) workerLoop() {
 	}
 }
 
-func (m *imageJobManager) runJob(job *imageJobRecord) {
-	job.mu.Lock()
-	if job.status == "cancelled" {
-		job.mu.Unlock()
+func (m *imageJobManager) runJob(j *imageJobRecord) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
 		return
 	}
-	runCtx, cancel := context.WithTimeout(withSampledMode(context.Background(), job.mode), job.timeout)
-	job.cancel = cancel
-	job.status = "running"
-	job.stage = "正在调度算力节点生成图像"
-	job.progress = 15
-	job.queuePosition = 0
-	job.updatedAt = time.Now()
-	job.notifyLocked()
-	job.mu.Unlock()
+	j.mu.Lock()
+	m.mu.Unlock()
+	if j.isTerminalLocked() {
+		j.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithTimeout(withSampledMode(context.Background(), j.mode), j.timeout)
+	j.cancel = cancel
+	j.status = "running"
+	j.stage = "Scheduling image generation"
+	j.progress = 15
+	j.queuePosition = 0
+	j.updatedAt = time.Now()
+	if err := m.svc.saveImageJobReceipt(j, 0); err != nil {
+		j.status = "uncertain"
+		j.errCode = "job_receipt_unavailable"
+		j.stage = "Dispatch refused: receipt unavailable"
+		m.releasePayload(j)
+		j.notifyLocked()
+		j.mu.Unlock()
+		cancel()
+		return
+	}
+	j.notifyLocked()
+	j.mu.Unlock()
 	defer cancel()
 
-	// 定时推进运行态进度心跳，驱动 SSE/WebSocket 及时回显执行耗时与状态
-	doneTick := make(chan struct{})
+	progressDone := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-doneTick:
+			case <-progressDone:
 				return
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				job.mu.Lock()
-				if job.status == "running" {
-					if job.progress < 90 {
-						job.progress += 5
+				j.mu.Lock()
+				if j.status == "running" {
+					if j.progress < 90 {
+						j.progress += 5
 					}
-					job.updatedAt = time.Now()
-					job.notifyLocked()
+					j.updatedAt = time.Now()
+					j.notifyLocked()
 				}
-				job.mu.Unlock()
+				j.mu.Unlock()
 			}
 		}
 	}()
+	out := m.svc.executeImageGeneration(runCtx, j)
+	close(progressDone)
 
-	body, nodeID, errCode, errMsg := m.svc.executeImageGeneration(runCtx, job.keyID, job.model, job.mode, job.payload, job.delivery, job.timeout)
-	close(doneTick)
-
-	job.mu.Lock()
-	defer job.mu.Unlock()
-	if job.status == "cancelled" {
-		return
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	m.releasePayload(j)
+	j.nodeID = out.nodeID
+	j.updatedAt = time.Now()
+	j.errCode = out.errCode
+	j.errText = out.errMsg
+	statusCode := out.code
+	switch {
+	case out.uncertain:
+		j.status = "uncertain"
+		j.stage = "Remote image generation outcome unconfirmed"
+	case out.errCode == "":
+		j.status = "completed"
+		j.stage = "Completed"
+		j.progress = 100
+		statusCode = 200
+		if !m.reserveResult(j, out.body) {
+			j.errCode = "result_retention_full"
+			j.errText = "The generation completed but its result cannot be retained."
+			j.stage = "Completed; result not retained"
+		} else if out.cacheKey != "" {
+			m.svc.imageCache.put(out.cacheKey, cachedImageResult{body: out.body, nodeID: j.nodeID, mode: string(j.mode), delivery: j.delivery})
+		}
+	case out.errCode == "job_cancelled":
+		j.status = "cancelled"
+		j.stage = "Cancellation confirmed"
+	default:
+		j.status = "failed"
+		j.stage = "Image generation failed"
 	}
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && errCode == "" {
-		errCode = "image_job_timeout"
-		errMsg = "生图异步任务执行超时，已终止释放节点"
-	}
-	if errMsg != "" {
-		job.status = "failed"
-		job.stage = "生成失败"
-		job.nodeID = nodeID
-		job.errCode = errCode
-		job.errText = errMsg
-		job.updatedAt = time.Now()
-		job.notifyLocked()
-		return
-	}
-	job.status = "completed"
-	job.stage = "生成完成"
-	job.progress = 100
-	job.nodeID = nodeID
-	job.resultBody = body
-	job.updatedAt = time.Now()
-	if job.cacheKey != "" {
-		m.svc.imageCache.put(job.cacheKey, cachedImageResult{
-			body:     body,
-			nodeID:   nodeID,
-			mode:     string(job.mode),
-			delivery: job.delivery,
-		})
-	}
-	job.notifyLocked()
+	m.persistTerminalLocked(j, statusCode)
+	j.notifyLocked()
 }
 
-// executeImageGeneration 供异步生图任务复用路由、熔断、文件链接回传与演练逻辑。
-func (s *Service) executeImageGeneration(
-	ctx context.Context,
-	keyID, modelName string,
-	mode core.RuntimeMode,
-	payload map[string]any,
-	delivery string,
-	timeout time.Duration,
-) (body []byte, nodeID, errCode, errMsg string) {
-	cfg, _ := s.GetConfig(ctx)
-	targets, _, rErr := s.resolveModelTargetsWithConfig(ctx, cfg, modelName, "image", nil)
-	if rErr != nil {
-		return nil, "", "route_error", rErr.Error()
+type imageExecutionResult struct {
+	body                              []byte
+	nodeID, errCode, errMsg, cacheKey string
+	code                              int
+	uncertain                         bool
+}
+
+// A queued job must revalidate the exact accepted hash and original canonical
+// model. It cannot silently broaden to another model or switch live/simulation.
+func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord) imageExecutionResult {
+	fail := func(code int, errCode, msg, node string) imageExecutionResult {
+		if errCode == "" {
+			errCode = "image_job_failed"
+		}
+		return imageExecutionResult{nodeID: node, errCode: errCode, errMsg: msg, code: code}
 	}
-	if mode == core.ModeSimulation {
+	cancelled := func(target *RouteTarget) imageExecutionResult {
+		node := ""
+		if target != nil {
+			node = target.NodeID
+		}
+		if target != nil && !s.confirmImageRuntimeCancellation(*target, j.id) {
+			code := 499
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				code = 504
+			}
+			return imageExecutionResult{nodeID: node, errCode: "job_cancel_unconfirmed", errMsg: "Remote cancellation could not be confirmed; do not automatically resubmit.", code: code, uncertain: true}
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fail(504, "image_job_timeout", "Image job timed out", node)
+		}
+		return fail(499, "job_cancelled", "Image job cancellation confirmed", node)
+	}
+	if ctx.Err() != nil {
+		return cancelled(nil)
+	}
+	key, kErr := s.verifyGatewayKeyHash(ctx, j.keyHash, []string{"images"}, false)
+	if kErr != nil || !imageJobAccessAllowed(key, j) {
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
+		if errors.Is(kErr, ErrKeyVerifyUnavailable) {
+			return fail(503, "job_auth_unavailable", "Image job authorization unavailable", "")
+		}
+		return fail(403, "job_auth_changed", "Image job authorization no longer permits dispatch", "")
+	}
+	mode, mErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
+	if mErr != nil {
+		return fail(503, "job_mode_unavailable", "Image job mode unavailable", "")
+	}
+	if mode != j.mode {
+		return fail(409, "job_mode_changed", "Image job mode changed after submission", "")
+	}
+	enhanceCtx := ctx
+	if model := key.restrictedModel(); model != "" {
+		enhanceCtx = context.WithValue(ctx, fixedBindingContextKey{}, fixedBinding{model: model, mode: key.FixedMode})
+	}
+	ctx = context.WithValue(ctx, fixedBindingContextKey{}, fixedBinding{model: j.model, mode: string(j.mode)})
+	cfg, cErr := s.GetConfig(ctx)
+	if cErr != nil {
+		return fail(503, "job_config_unavailable", "Image job configuration unavailable", "")
+	}
+	targets, _, rErr := s.resolveModelTargetsWithConfig(ctx, cfg, j.model, "image", key.AllowedModels)
+	if rErr != nil {
+		return fail(503, "route_error", rErr.Error(), "")
+	}
+	if j.mode == core.ModeSimulation {
 		target := targets[0]
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
 		raw, _ := json.Marshal(map[string]any{
-			"created":      time.Now().Unix(),
-			"data":         []any{simulationMediaItem("image", modelName)},
+			"created": time.Now().Unix(), "data": []any{simulationMediaItem("image", j.model)},
 			"x_nexus_meta": map[string]any{"node_id": target.NodeID, "mode": string(core.ModeSimulation), "modality": "image"},
 		})
-		if delivery == "file_url" {
+		if j.delivery == "file_url" {
 			raw, _ = s.rewriteImageBodyToFileURLs(raw)
 		}
-		return raw, target.NodeID, "", ""
+		return imageExecutionResult{body: raw, nodeID: target.NodeID, code: 200,
+			cacheKey: buildImageCacheKey(j.mode, key.ID, target, j.payload, j.delivery)}
 	}
-
 	releaseBudget, ok := s.acquireMediaResponseBudget(mediaImageAudioReserveBytes)
 	if !ok {
-		return nil, "", "media_backpressure", "媒体生成响应内存背压保护已触发，请稍后重试"
+		return fail(503, "media_backpressure", "Image response memory backpressure", "")
 	}
 	defer releaseBudget()
-
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
-	var lastErr error
 	var lastNode string
 	attempted := 0
-	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
-		if ctx.Err() != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return nil, lastNode, "image_job_timeout", "生图异步任务执行超时"
-			}
-			return nil, lastNode, "job_cancelled", "生图异步任务已取消"
+	var enhanceMemo imagePromptEnhanceMemo
+	for _, target := range targets {
+		if attempted >= maxAttempts {
+			break
 		}
-		target := targets[i]
-		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, timeout)
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
+		// A queued request may have waited while this key was changed.
+		// Check before each actual dispatch, not merely at admission.
+		current, kErr := s.verifyGatewayKeyHash(ctx, j.keyHash, []string{"images"}, false)
+		currentMode, modeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
+		if kErr != nil || !imageJobAccessAllowed(current, j) || modeErr != nil || currentMode != j.mode {
+			if ctx.Err() != nil {
+				return cancelled(nil)
+			}
+			return fail(403, "job_auth_or_mode_changed", "Image job authorization or mode changed before dispatch", lastNode)
+		}
+		deadline, hasDeadline := ctx.Deadline()
+		remaining := j.timeout
+		if hasDeadline {
+			remaining = time.Until(deadline)
+		}
+		if remaining <= 0 {
+			return cancelled(nil)
+		}
+		cbTok, cbOK := s.tryAcquireCircuitAttempt(target.NodeID, remaining)
 		if !cbOK {
 			continue
 		}
 		attempted++
 		lastNode = target.NodeID
-		forward := cloneShallowMap(payload)
-		delete(forward, "async")
-		delete(forward, "timeout_seconds")
-		delete(forward, "no_cache")
-		delete(forward, "cache_control")
-		delete(forward, "delivery")
-		if strings.TrimSpace(target.ModelName) != "" {
-			forward["model"] = target.ModelName
+		forward := prepareImageForward(j.payload, target)
+		origPrompt, expandedPrompt, enhancerModel := s.maybeEnhanceImagePromptCached(enhanceCtx, cfg, current, target, forward, &enhanceMemo)
+		postEnhanceKey, authErr := s.verifyGatewayKeyHash(ctx, j.keyHash, []string{"images"}, false)
+		postMode, modeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
+		if authErr != nil || !imageJobAccessAllowed(postEnhanceKey, j) || modeErr != nil || postMode != j.mode {
+			s.releaseCircuitProbe(cbTok)
+			if ctx.Err() != nil {
+				return cancelled(nil)
+			}
+			return fail(403, "job_auth_or_mode_changed", "Image job authorization or mode changed before dispatch", lastNode)
 		}
-		ApplyTuningToImagePayload(forward, target.Tuning)
-		resBody, _, callErr := func() ([]byte, http.Header, error) {
+		if hasDeadline {
+			remaining = time.Until(deadline)
+		}
+		if remaining <= 0 {
+			s.releaseCircuitProbe(cbTok)
+			return cancelled(nil)
+		}
+		forward["nexus_job_id"] = strings.TrimPrefix(j.id, "imgjob-")
+		forward["nexus_timeout_seconds"] = min(1800, max(1, int((remaining+time.Second-1)/time.Second)))
+		j.mu.Lock()
+		if ctx.Err() != nil || j.status == "cancelling" {
+			j.mu.Unlock()
+			s.releaseCircuitProbe(cbTok)
+			return cancelled(nil)
+		}
+		j.dispatchTarget = &target
+		j.nodeID = target.NodeID
+		j.updatedAt = time.Now()
+		if err := s.saveImageJobReceipt(j, 0); err != nil {
+			j.dispatchTarget = nil
+			j.mu.Unlock()
+			s.releaseCircuitProbe(cbTok)
+			return fail(503, "job_receipt_unavailable", "Image dispatch refused: receipt unavailable", target.NodeID)
+		}
+		j.mu.Unlock()
+		body, _, callErr := func() ([]byte, http.Header, error) {
 			rel := s.beginNodeInFlight(target.NodeID)
 			defer rel()
-			return s.postJSONToTarget(ctx, target, "/v1/images/generations", "图像生成引擎", forward, timeout)
+			return s.postJSONToTarget(ctx, target, "/v1/images/generations", "Image generation engine", forward, remaining)
 		}()
 		if callErr == nil {
+			if expandedPrompt != "" {
+				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
+			}
 			s.recordNodeSuccessWithToken(cbTok)
 			s.recordDeploymentSuccess(deploymentCircuitKey(target))
-			if delivery == "file_url" {
-				resBody, _ = s.rewriteImageBodyToFileURLs(resBody)
+			if j.delivery == "file_url" {
+				body, _ = s.rewriteImageBodyToFileURLs(body)
 			}
-			return resBody, target.NodeID, "", ""
+			return imageExecutionResult{body: body, nodeID: target.NodeID, code: 200,
+				cacheKey: buildImageCacheKey(j.mode, key.ID, target, j.payload, j.delivery)}
 		}
-		lastErr = callErr
+		if ctx.Err() != nil {
+			s.releaseCircuitProbe(cbTok)
+			return cancelled(&target)
+		}
 		var upErr *UpstreamStatusError
 		if errors.As(callErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
 			if upErr.ShouldTripDeployment {
 				s.recordDeploymentEngineFailure(ctx, deploymentCircuitKey(target), target.NodeID, upErr.Message)
-				if upErr.ShouldFailover && i+1 < len(targets) && attempted < maxAttempts {
+			}
+			// Explicit application failure is not an ambiguous transport
+			// failure. Only retry a declared engine error after cancellation
+			// has confirmed there is no outstanding GPU job.
+			if upErr.ShouldFailover {
+				if !s.confirmImageRuntimeCancellation(target, j.id) {
+					return imageExecutionResult{nodeID: target.NodeID, errCode: "job_upstream_unconfirmed", errMsg: "Remote generation outcome unconfirmed; do not automatically resubmit.", code: upErr.StatusCode, uncertain: true}
+				}
+				if attempted < maxAttempts {
 					continue
 				}
 			}
-			return nil, target.NodeID, upErr.ErrorCode, upErr.Message
+			return fail(upErr.StatusCode, upErr.ErrorCode, upErr.Message, target.NodeID)
 		}
 		s.recordNodeFailureWithToken(ctx, cbTok, callErr.Error())
+		if !s.confirmImageRuntimeCancellation(target, j.id) {
+			return imageExecutionResult{nodeID: target.NodeID, errCode: "job_upstream_unconfirmed",
+				errMsg: "Upstream generation outcome unconfirmed; do not automatically resubmit.", code: 502, uncertain: true}
+		}
+		// Runtime confirmed termination; only now is another candidate safe.
 	}
-	if lastErr != nil {
-		return nil, lastNode, "upstream_unavailable", lastErr.Error()
+	return fail(503, "no_healthy_nodes", "No healthy image generation candidate", lastNode)
+}
+
+// Confirm cancellation of precisely the runtime job that was dispatched.
+// An HTTP disconnect alone, unsupported endpoint, malformed reply, or unknown
+// status is not evidence that GPU work has stopped.
+func (s *Service) confirmImageRuntimeCancellation(target RouteTarget, id string) bool {
+	id = strings.TrimPrefix(id, "imgjob-")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	base, err := s.resolveEndpoint(ctx, target)
+	if err != nil {
+		return false
 	}
-	return nil, lastNode, "no_healthy_nodes", "图像生成引擎全部候选节点不可用"
+	for ctx.Err() == nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/images/jobs/"+id+"/cancel", nil)
+		if err != nil {
+			return false
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return false
+		}
+		var result struct {
+			JobID   string `json:"job_id"`
+			Status  string `json:"status"`
+			Stopped bool   `json:"stopped"`
+		}
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decErr != nil || result.JobID != id {
+			return false
+		}
+		if result.Status == "cancelled" && result.Stopped {
+			return true
+		}
+		if result.Status != "cancelling" && result.Status != "not_found" {
+			return false
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+	return false
 }
 
 func newRandomJobID() string {
@@ -838,12 +1195,21 @@ func (s *Service) handleCreateImageJob(w http.ResponseWriter, r *http.Request) {
 	if r == nil {
 		return
 	}
-	payload, err := readJSONMap(w, r)
+	payload, err := readJSONMapUseNumber(w, r)
 	if err != nil {
 		writeJSONBodyReadError(w, "openai", err)
 		return
 	}
 	s.submitAsyncImageJob(w, r, key, payload, started)
+}
+
+func imageJobAdmissionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrImageQueueFull) {
+		w.Header().Set("Retry-After", "5")
+		writeOpenAIError(w, http.StatusTooManyRequests, "Image job queue or retention budget full", "rate_limit_error", "image_queue_full")
+		return
+	}
+	writeOpenAIError(w, http.StatusServiceUnavailable, "Image job receipt unavailable; request not dispatched", "server_error", "job_receipt_unavailable")
 }
 
 func (s *Service) submitAsyncImageJob(w http.ResponseWriter, r *http.Request, key GatewayKey, payload map[string]any, started time.Time) {
@@ -855,77 +1221,57 @@ func (s *Service) submitAsyncImageJob(w http.ResponseWriter, r *http.Request, ke
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-image", started) {
 		return
 	}
-	cfg, _ := s.GetConfig(r.Context())
-	mode := s.RuntimeMode(r.Context())
+	cfg, err := s.GetConfig(r.Context())
+	if err != nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "Image job configuration unavailable", "server_error", "job_config_unavailable")
+		return
+	}
+	mode, err := core.ReadRuntimeMode(r.Context(), s.store.Reader(), s.defaultMode)
+	if err != nil || (key.FixedMode != "" && key.FixedMode != string(mode)) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "Image job mode unavailable or changed", "server_error", "job_mode_unavailable")
+		return
+	}
 	r = r.WithContext(withSampledMode(r.Context(), mode))
-	if _, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "image", key.AllowedModels); rErr != nil {
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "image", key.AllowedModels)
+	if rErr != nil {
 		if rErr == ErrModelNotAllowed {
 			s.rejectModelNotAllowed(w, r, key, modelName, "openai-image", started)
 			return
 		}
 		code := writeRouteError(w, rErr)
-		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-image", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
-			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
-		})
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-image", Model: modelName, KeyID: key.ID, RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error()})
 		return
 	}
-
+	target := targets[0]
 	delivery := resolveImageDeliveryMode(payload, true)
-	cacheKey := buildImageCacheKey(mode, modelName, payload, delivery)
+	cacheKey := buildImageCacheKey(mode, key.ID, target, payload, delivery)
 	now := time.Now()
-	if hit, ok := s.imageCache.get(cacheKey); ok {
-		job := &imageJobRecord{
-			id:         newRandomJobID(),
-			keyID:      key.ID,
-			model:      modelName,
-			mode:       mode,
-			delivery:   delivery,
-			status:     "completed",
-			stage:      "命中结果缓存",
-			progress:   100,
-			nodeID:     hit.nodeID,
-			cached:     true,
-			resultBody: hit.body,
-			createdAt:  now,
-			updatedAt:  now,
+	if hit, ok := s.getImageCache(cacheKey); ok {
+		j := &imageJobRecord{id: newRandomJobID(), keyID: key.ID, model: target.ModelName, mode: mode, strategy: strategy, delivery: delivery,
+			status: "completed", stage: "Result cache hit", progress: 100, nodeID: hit.nodeID, cached: true, createdAt: now, updatedAt: now}
+		snap, err := s.imageJobs.storeCompleted(j, hit.body)
+		if err != nil {
+			imageJobAdmissionError(w, err)
+			return
 		}
-		snap := s.imageJobs.storeCompleted(job)
 		w.Header().Set("X-Nexus-Cache", "HIT")
 		w.Header().Set("X-Nexus-Image-Delivery", delivery)
 		writeJSON(w, http.StatusOK, snap)
 		return
 	}
-
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "image")
 	if rawTO, ok := payload["timeout_seconds"]; ok && rawTO != nil {
 		if sec, valid := extractStrictInt64(rawTO); valid && sec >= 1 && sec <= 1800 {
-			customTO := time.Duration(sec) * time.Second
-			if customTO < timeout {
-				timeout = customTO
-			}
+			timeout = min(timeout, time.Duration(sec)*time.Second)
 		}
 	}
-	job := &imageJobRecord{
-		id:        newRandomJobID(),
-		keyID:     key.ID,
-		model:     modelName,
-		mode:      mode,
-		payload:   cloneShallowMap(payload),
-		cacheKey:  cacheKey,
-		delivery:  delivery,
-		timeout:   timeout,
-		status:    "queued",
-		stage:     "已进入生图异步队列",
-		progress:  5,
-		createdAt: now,
-		updatedAt: now,
-	}
-	snap, accepted := s.imageJobs.submit(job)
-	if !accepted {
-		w.Header().Set("Retry-After", "5")
-		writeOpenAIError(w, http.StatusTooManyRequests, "生图异步队列已满，请稍后重试", "rate_limit_error", "image_queue_full")
+	j := &imageJobRecord{id: newRandomJobID(), keyID: key.ID, keyHash: core.HashToken(strings.TrimSpace(extractGatewayAPIKeyForProtocol(r, "openai-image"))),
+		model: target.ModelName, mode: mode, strategy: strategy, payload: cloneShallowMap(payload), delivery: delivery, timeout: timeout,
+		status: "queued", stage: "Queued", progress: 5, createdAt: now, updatedAt: now}
+	snap, err := s.imageJobs.submit(j)
+	if err != nil {
+		imageJobAdmissionError(w, err)
 		return
 	}
 	w.Header().Set("X-Nexus-Cache", "MISS")
@@ -934,18 +1280,22 @@ func (s *Service) submitAsyncImageJob(w http.ResponseWriter, r *http.Request, ke
 }
 
 func (s *Service) handleGetImageJob(w http.ResponseWriter, r *http.Request) {
-	key, r := s.authenticateV1(w, r, "images", "openai-image")
+	key, r := s.authenticateV1JobControl(w, r)
 	if r == nil {
 		return
 	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "id"))
-	job, ok := s.imageJobs.get(jobID)
-	if !ok {
+	job, lookupErr := s.imageJobs.lookup(r.Context(), jobID)
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "Image job receipt unavailable", "server_error", "job_receipt_unavailable")
+		return
+	}
+	if job == nil {
 		writeOpenAIError(w, http.StatusNotFound, "生图任务不存在或已过期", "not_found_error", "image_job_not_found")
 		return
 	}
 	job.mu.Lock()
-	if key.ID != "" && job.keyID != "" && job.keyID != key.ID {
+	if !imageJobAccessAllowed(key, job) {
 		job.mu.Unlock()
 		writeOpenAIError(w, http.StatusForbidden, "无权访问其他密钥创建的生图任务", "permission_error", "image_job_forbidden")
 		return
@@ -956,12 +1306,12 @@ func (s *Service) handleGetImageJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleCancelImageJob(w http.ResponseWriter, r *http.Request) {
-	key, r := s.authenticateV1(w, r, "images", "openai-image")
+	key, r := s.authenticateV1JobControl(w, r)
 	if r == nil {
 		return
 	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "id"))
-	snap, code, errMsg := s.imageJobs.cancelJob(jobID, key.ID)
+	snap, code, errMsg := s.imageJobs.cancelJob(r.Context(), jobID, key)
 	if errMsg != "" {
 		writeOpenAIError(w, code, errMsg, "invalid_request_error", "image_job_cancel_failed")
 		return
@@ -970,18 +1320,22 @@ func (s *Service) handleCancelImageJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleImageJobSSE(w http.ResponseWriter, r *http.Request) {
-	key, r := s.authenticateV1(w, r, "images", "openai-image")
+	key, r := s.authenticateV1JobControl(w, r)
 	if r == nil {
 		return
 	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "id"))
-	job, ok := s.imageJobs.get(jobID)
-	if !ok {
+	job, lookupErr := s.imageJobs.lookup(r.Context(), jobID)
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "Image job receipt unavailable", "server_error", "job_receipt_unavailable")
+		return
+	}
+	if job == nil {
 		writeOpenAIError(w, http.StatusNotFound, "生图任务不存在或已过期", "not_found_error", "image_job_not_found")
 		return
 	}
 	job.mu.Lock()
-	if key.ID != "" && job.keyID != "" && job.keyID != key.ID {
+	if !imageJobAccessAllowed(key, job) {
 		job.mu.Unlock()
 		writeOpenAIError(w, http.StatusForbidden, "无权订阅其他密钥创建的生图任务", "permission_error", "image_job_forbidden")
 		return
@@ -1013,7 +1367,7 @@ func (s *Service) handleImageJobSSE(w http.ResponseWriter, r *http.Request) {
 
 	initSnap, ch, unsub := job.subscribe()
 	defer unsub()
-	if !writeEvt(initSnap) || initSnap.Status == "completed" || initSnap.Status == "failed" || initSnap.Status == "cancelled" {
+	if !writeEvt(initSnap) || imageJobTerminalStatus(initSnap.Status) {
 		return
 	}
 	heartbeat := time.NewTicker(15 * time.Second)
@@ -1031,7 +1385,7 @@ func (s *Service) handleImageJobSSE(w http.ResponseWriter, r *http.Request) {
 			if !writeEvt(snap) {
 				return
 			}
-			if snap.Status == "completed" || snap.Status == "failed" || snap.Status == "cancelled" {
+			if imageJobTerminalStatus(snap.Status) {
 				return
 			}
 		}
@@ -1046,18 +1400,22 @@ func (s *Service) handleImageJobWS(w http.ResponseWriter, r *http.Request) {
 			r.Header.Set("Authorization", "Bearer "+qTok)
 		}
 	}
-	key, r := s.authenticateV1(w, r, "images", "openai-image")
+	key, r := s.authenticateV1JobControl(w, r)
 	if r == nil {
 		return
 	}
 	jobID := strings.TrimSpace(chi.URLParam(r, "id"))
-	job, ok := s.imageJobs.get(jobID)
-	if !ok {
+	job, lookupErr := s.imageJobs.lookup(r.Context(), jobID)
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "Image job receipt unavailable", "server_error", "job_receipt_unavailable")
+		return
+	}
+	if job == nil {
 		writeOpenAIError(w, http.StatusNotFound, "生图任务不存在或已过期", "not_found_error", "image_job_not_found")
 		return
 	}
 	job.mu.Lock()
-	if key.ID != "" && job.keyID != "" && job.keyID != key.ID {
+	if !imageJobAccessAllowed(key, job) {
 		job.mu.Unlock()
 		writeOpenAIError(w, http.StatusForbidden, "无权订阅其他密钥创建的生图任务", "permission_error", "image_job_forbidden")
 		return
@@ -1086,7 +1444,7 @@ func (s *Service) handleImageJobWS(w http.ResponseWriter, r *http.Request) {
 	if err := sendSnap(initSnap); err != nil {
 		return
 	}
-	if initSnap.Status == "completed" || initSnap.Status == "failed" || initSnap.Status == "cancelled" {
+	if imageJobTerminalStatus(initSnap.Status) {
 		_ = conn.Close(websocket.StatusNormalClosure, initSnap.Status)
 		return
 	}
@@ -1098,7 +1456,7 @@ func (s *Service) handleImageJobWS(w http.ResponseWriter, r *http.Request) {
 			if err := sendSnap(snap); err != nil {
 				return
 			}
-			if snap.Status == "completed" || snap.Status == "failed" || snap.Status == "cancelled" {
+			if imageJobTerminalStatus(snap.Status) {
 				_ = conn.Close(websocket.StatusNormalClosure, snap.Status)
 				return
 			}

@@ -836,6 +836,9 @@ func (a *Application) Close() error {
 	}
 
 	runDrain(a.workerWG.Wait)
+	if a.Gateway != nil {
+		runDrain(a.Gateway.Close)
+	}
 	if a.Pool != nil {
 		runDrain(a.Pool.WaitRemoteNodeProbes)
 	}

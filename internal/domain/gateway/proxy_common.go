@@ -178,6 +178,19 @@ func (s *Service) authenticateV1AnyModelScope(w http.ResponseWriter, r *http.Req
 	return s.authenticateV1Scopes(w, r, allModelInferenceScopes, protocol, false)
 }
 
+func (s *Service) authenticateV1JobControl(w http.ResponseWriter, r *http.Request) (GatewayKey, *http.Request) {
+	key, req := s.authenticateV1Scopes(w, r, []string{"images"}, "openai-image", false)
+	if req == nil {
+		return key, nil
+	}
+	if allowed, wait := s.allowRPM("image-job-control:"+key.ID, 120); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		writeOpenAIError(w, http.StatusTooManyRequests, "Image job control rate limit exceeded", "rate_limit_error", "image_job_control_rate_limited")
+		return GatewayKey{}, nil
+	}
+	return key, req
+}
+
 func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, allowedScopes []string, protocol string, consumeRPM bool) (GatewayKey, *http.Request) {
 	rawKey := extractGatewayAPIKeyForProtocol(r, protocol)
 	var (

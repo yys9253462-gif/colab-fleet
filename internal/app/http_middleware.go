@@ -668,7 +668,9 @@ func (l *v1InvalidKeyLimiter) evictLocked(now time.Time) {
 }
 
 func v1AllowedMethodsForPath(p string) string {
-	if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") {
+	if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") ||
+		strings.HasPrefix(p, "/v1/images/files/") ||
+		(strings.HasPrefix(p, "/v1/images/jobs/") && !strings.HasSuffix(p, "/cancel")) {
 		return "GET, OPTIONS"
 	}
 	return "POST, OPTIONS"
@@ -682,6 +684,10 @@ func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Ha
 		if a == nil || !strings.HasPrefix(r.URL.Path, "/v1/") {
 			next.ServeHTTP(w, r)
 			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Add("Vary", "Origin")
 		}
 		if r.Method == http.MethodOptions {
 			allow := v1AllowedMethodsForPath(r.URL.Path)

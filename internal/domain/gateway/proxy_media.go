@@ -59,7 +59,13 @@ func (s *Service) handleJSONMediaForward(
 	if r == nil {
 		return
 	}
-	payload, err := readJSONMap(w, r)
+	var payload map[string]any
+	var err error
+	if modality == "image" {
+		payload, err = readJSONMapUseNumber(w, r)
+	} else {
+		payload, err = readJSONMap(w, r)
+	}
 	if err != nil {
 		writeJSONBodyReadError(w, "openai", err)
 		return
@@ -143,8 +149,8 @@ func (s *Service) handleJSONMediaForward(
 	imageCacheKey := ""
 	if modality == "image" {
 		imageDelivery = resolveImageDeliveryMode(payload, false)
-		imageCacheKey = buildImageCacheKey(mode, modelName, payload, imageDelivery)
-		if hit, ok := s.imageCache.get(imageCacheKey); ok {
+		imageCacheKey = buildImageCacheKey(mode, key.ID, targets[0], payload, imageDelivery)
+		if hit, ok := s.getImageCache(imageCacheKey); ok {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: hit.nodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(mode),
@@ -191,8 +197,7 @@ func (s *Service) handleJSONMediaForward(
 	// 请求级生图扩词记忆：客户端请求开启扩词时提前在多卡重试循环之外执行一次，并在取消后立即短路跳过生图节点调用。
 	var enhanceMemo imagePromptEnhanceMemo
 	if modality == "image" && len(targets) > 0 {
-		preForward := cloneShallowMap(payload)
-		ApplyTuningToImagePayload(preForward, targets[0].Tuning)
+		preForward := prepareImageForward(payload, targets[0])
 		_, _, _ = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, targets[0], preForward, &enhanceMemo)
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: protocol, Model: modelName, NodeID: targets[0].NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
@@ -230,7 +235,7 @@ func (s *Service) handleJSONMediaForward(
 		}
 		var origPrompt, expandedPrompt, enhancerModel string
 		if modality == "image" {
-			ApplyTuningToImagePayload(forward, target.Tuning)
+			forward = prepareImageForward(payload, target)
 			origPrompt, expandedPrompt, enhancerModel = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, target, forward, &enhanceMemo)
 			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
@@ -264,6 +269,9 @@ func (s *Service) handleJSONMediaForward(
 					body = rewritten
 					w.Header().Set("X-Nexus-Image-Delivery", "file_url")
 				}
+			}
+			if modality == "image" {
+				imageCacheKey = buildImageCacheKey(mode, key.ID, target, payload, imageDelivery)
 			}
 			if modality == "image" && imageCacheKey != "" {
 				s.imageCache.put(imageCacheKey, cachedImageResult{
@@ -619,6 +627,9 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	maxAttempts := min(len(prepared), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "audio")
 	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
+	workCtx, workCancel := context.WithDeadline(r.Context(), failoverDeadline)
+	defer workCancel()
+	workReq := r.WithContext(workCtx)
 
 	var lastErr error
 	var lastUpErr *UpstreamStatusError
@@ -680,11 +691,15 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		}
 		streamRequested := isAudioStreamRequested(payload, r)
 		chunks := splitTTSSentences(toStringOrEmpty(forward["input"]), target.ModelName, streamRequested)
+		// Non-WAV formats cannot be concatenated safely. Synthesize the full text once.
+		if f, ok := forward["response_format"].(string); ok && strings.TrimSpace(f) != "" && !strings.EqualFold(f, "wav") {
+			chunks = []string{toStringOrEmpty(forward["input"])}
+		}
 		ttsPriority := 20
 		if !streamRequested && utf8.RuneCountInString(inputText) > defaultTTSSplitThresholdRunes {
 			ttsPriority = 15
 		}
-		releaseSched, coresident, schedErr := s.audioSched.acquire(r.Context(), target.NodeID, "tts", ttsPriority)
+		releaseSched, coresident, schedErr := s.audioSched.acquire(workCtx, target.NodeID, "tts", ttsPriority)
 		if schedErr != nil {
 			s.releaseCircuitProbe(cbTok)
 			if errors.Is(schedErr, ErrAudioQueueFull) {
@@ -706,11 +721,11 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if streamRequested && len(chunks) > 0 {
-			streamErr := func() error {
+			sentHeader, streamErr := func() (bool, error) {
 				defer releaseSched()
 				release := s.beginNodeInFlight(target.NodeID)
 				defer release()
-				return s.streamSegmentedAudioSpeech(w, r, target, forward, chunks, cloneVoice, attemptTimeout, coresident, started)
+				return s.streamSegmentedAudioSpeech(w, workReq, target, forward, chunks, cloneVoice, attemptTimeout, coresident, started)
 			}()
 			if streamErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
@@ -722,6 +737,23 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
+			if sentHeader {
+				code := http.StatusBadGateway
+				if r.Context().Err() != nil {
+					code = 499
+				} else if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+					code = http.StatusGatewayTimeout
+				}
+				var upErr *UpstreamStatusError
+				if code == http.StatusBadGateway && errors.As(streamErr, &upErr) && upErr.ShouldTripCircuit {
+					s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+				} else {
+					s.releaseCircuitProbe(cbTok)
+				}
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					RoutingStrategy: strategy, StatusCode: code, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "Audio stream interrupted"})
+				return
+			}
 			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 			}) {
@@ -729,6 +761,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lastErr = streamErr
+			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+				s.releaseCircuitProbe(cbTok)
+				break
+			}
 			var upErr *UpstreamStatusError
 			if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 				s.releaseCircuitProbe(cbTok)
@@ -747,19 +783,24 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			if len(chunks) > 1 {
 				segs := make([][]byte, 0, len(chunks))
 				var lastHdr http.Header
+				var segmentBytes int64
 				for _, segText := range chunks {
 					part := cloneShallowMap(forward)
 					part["input"] = segText
-					b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
-					if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
+					b, h, err := s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+					if pushErr, retried := s.retryAfterLoraPush(workCtx, err, cloneVoice, target); retried {
 						if pushErr != nil {
 							err = pushErr
 						} else {
-							b, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+							b, h, err = s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
 						}
 					}
 					if err != nil {
 						return nil, h, err
+					}
+					segmentBytes += int64(len(b))
+					if segmentBytes > mediaImageAudioReserveBytes/2 {
+						return nil, h, &UpstreamStatusError{StatusCode: http.StatusBadGateway, ErrorCode: "audio_segment_response_too_large", ErrorType: "upstream_model_error", Message: "Accumulated audio segments exceed memory budget"}
 					}
 					lastHdr = h
 					segs = append(segs, b)
@@ -771,14 +812,14 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 					lastHdr.Set("X-Nexus-Audio-Chunks", fmt.Sprintf("%d", len(segs)))
 					return merged, lastHdr, nil
 				}
-				// 非标准 WAV 或采样率变动时回退原始单次全文合成
+				return nil, lastHdr, &UpstreamStatusError{StatusCode: http.StatusBadGateway, ErrorCode: "audio_segment_format_mismatch", ErrorType: "upstream_model_error", Message: "Audio segment formats do not match; synthesis not repeated"}
 			}
-			b, h, err := s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
-			if pushErr, retried := s.retryAfterLoraPush(r.Context(), err, cloneVoice, target); retried {
+			b, h, err := s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
+			if pushErr, retried := s.retryAfterLoraPush(workCtx, err, cloneVoice, target); retried {
 				if pushErr != nil {
 					err = pushErr
 				} else {
-					b, h, err = s.postJSONToTarget(r.Context(), target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
+					b, h, err = s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
 				}
 			}
 			return b, h, err
@@ -814,6 +855,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lastErr = callErr
+		if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+			s.releaseCircuitProbe(cbTok)
+			break
+		}
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
@@ -842,6 +887,12 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
+	if errors.Is(workCtx.Err(), context.DeadlineExceeded) && r.Context().Err() == nil {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID, RoutingStrategy: strategy, StatusCode: http.StatusGatewayTimeout, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "Audio request budget exceeded"})
+		setGatewayAttemptHeaders(w, lastNodeID, string(mode))
+		writeOpenAIError(w, http.StatusGatewayTimeout, "Audio request budget exceeded", "server_error", "audio_timeout")
+		return
+	}
 	if attempted == 0 && skippedByCircuit > 0 {
 		code := writeRouteError(w, ErrNoHealthyNodes)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
