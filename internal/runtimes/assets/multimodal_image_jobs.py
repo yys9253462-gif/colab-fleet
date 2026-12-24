@@ -194,5 +194,3 @@ async def list_models() -> Dict[str, Any]:
         "object": "list",
         "data": [{"id": MODEL_ID, "object": "model", "created": int(time.time()), "owned_by": "colab-nexus"}],
     }
-
-
