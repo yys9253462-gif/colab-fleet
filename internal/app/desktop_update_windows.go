@@ -510,6 +510,17 @@ func downloadDesktopRelease(ctx context.Context, tag string, dst *os.File) (stri
 		if _, err := hex.DecodeString(digest); !ok || err != nil || len(digest) != 64 || a.Size < 1 || a.Size > 256<<20 {
 			return "", errors.New("Windows 发行文件缺少有效的大小或 SHA-256")
 		}
+		oldExe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		oldSize, err := desktopFileSize(oldExe, false)
+		if err != nil {
+			return "", err
+		}
+		if err = checkDesktopDiskSpace(filepath.Dir(dst.Name()), uint64(a.Size)+oldSize+desktopDiskReserve, desktopAvailableBytes); err != nil {
+			return "", err
+		}
 		res, err := desktopGet(ctx, "https://github.com/"+officialFleetRepository+"/releases/download/"+tag+"/"+desktopAsset)
 		if err != nil {
 			return "", err
@@ -574,6 +585,9 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	renewedUntil, err = renewPanelRacesSuspension(ctx, store)
 	if err != nil {
 		return fmt.Errorf("续期已挂起抢卡任务租约失败：%w", err)
+	}
+	if err := checkDesktopBackupSpace(s.DataDir, target); err != nil {
+		return err
 	}
 	backup, err := os.MkdirTemp(filepath.Join(s.DataDir, "desktop-updates"), "backup-*")
 	if err != nil {

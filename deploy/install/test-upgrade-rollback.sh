@@ -9,6 +9,7 @@ source <(sed -n '/^check_database() {$/,/^}$/p; /^rollback_database() {$/,/^}$/p
   sed 's|/var/backups/colab-nexus-v2|$backup_dir|g')
 service=fixture.service mode=live port=12345 repo=example/test action=upgrade tag=v2.0.0
 require_managed(){ :; }
+guard_managed_database(){ :; } # 独立测试覆盖实际配置门禁；本用例只运行隔离升级流程。
 base_tools(){ :; }
 fetch_binary(){ :; }
 ip_upgrade_ready(){ return 1; }

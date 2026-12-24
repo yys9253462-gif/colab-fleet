@@ -15,6 +15,7 @@ source <(sed -n '/^process_panel_update()/,/^}$/p' "$script" | sed "s@/run/colab
 say() { printf '%s\n' "$*"; }
 die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
 require_managed() { :; }
+guard_managed_database(){ :; } # 专用 Python 测试覆盖真实配置门禁。
 saved() { case "$1" in repo) echo "$repo";; tag) echo v1.0.0;; panel-updates) echo 1;; port) echo 8765;; mode) echo simulation;; esac; }
 read_update_request() { echo "$requested_tag"; }
 update_result() { printf '%s\n' "$1" > "$tmp/result"; printf '%s\n' "${3:-}" > "$tmp/message"; }

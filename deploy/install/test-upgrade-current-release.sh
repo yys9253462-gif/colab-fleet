@@ -28,6 +28,7 @@ source <(sed -n '/^saved()/p; /^save()/p' "$script")
 say(){ printf '%s\n' "$*"; }
 die(){ printf '测试安装器：%s\n' "$*" >&2; exit 1; }
 require_managed(){ [[ -f $conf/managed ]] || die '夹具未初始化'; }
+guard_managed_database(){ :; } # 专用 Python 测试覆盖真实配置门禁。
 base_tools(){ :; }
 health(){ [[ $health_ok == 1 && $(cat "$state/running") == "$1" ]]; }
 wait_health(){ health "$1"; }

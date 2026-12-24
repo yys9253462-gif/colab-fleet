@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# colab-fleet-upgrade-protocol: final-snapshot-v1
 # 星穹算力台 VPS 安装与维护。支持 Debian / Ubuntu、systemd 和 GitHub Releases。
 set -euo pipefail
 umask 077
@@ -759,6 +760,13 @@ cleanup() {
   if [[ ${upgrade_phase:-none} != none ]]; then
     local saved_tag_val=''
     if declare -F saved >/dev/null 2>&1; then saved_tag_val=$(saved tag 2>/dev/null || true); fi
+    # 新版已健康但首次安全菜单尚未落盘时，中断仍按切换验证失败处理。
+    # 持锁回滚原版本，避免新版失去启动凭据后在下次重启失败。
+    if [[ ${upgrade_phase} == post-health && -n ${tmp:-} ]] &&
+       grep -Fxq '# colab-fleet-upgrade-protocol: final-snapshot-v1' "$tmp/install.sh" 2>/dev/null &&
+       ! grep -Fxq '# colab-fleet-upgrade-protocol: final-snapshot-v1' "$app/install.sh" 2>/dev/null; then
+      upgrade_phase=switched
+    fi
     if [[ ${upgrade_phase} != switched && ${upgrade_phase} != rolling_back && -n ${upgrade_validation_fd:-} ]]; then
       exec {upgrade_validation_fd}<&- 2>/dev/null || true
       upgrade_validation_fd=''
@@ -838,6 +846,7 @@ cleanup() {
         say "新版已通过健康检查，但升级收尾被中断，请检查 ${app:-/opt/colab-nexus-v2}/install.sh 与 ${conf:-/etc/colab-nexus-v2}/tag 状态。" >&2
         ;;
     esac
+    if [[ -n ${app:-} ]]; then rm -f -- "$app/.upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new" 2>/dev/null || true; fi
     upgrade_phase=none
   fi
   rm -f -- "${caddy_validate_tmp:-}" "${caddy_stage:-}" "${site_stage:-}" 2>/dev/null || true
@@ -3021,6 +3030,108 @@ fresh_install() {
   die "首次启动失败。请用 journalctl -u $service -n 50 查日志、ss -lnt 检查端口。处理后执行 sudo systemctl enable --now $service，或用 --remove 后重装以重新选端口，原数据会保留。"
 }
 
+guard_managed_database() {
+  # 自动维护仅支持官方默认 SQLite。禁止误用残留默认库检查、备份或回滚。
+  # 只比对必要键，不输出环境变量值或连接串。无法确定生效配置时按失败关闭。
+  python3 -I - "$app" "$data" "$service" <<'PY'
+import os, pathlib, re, shlex, subprocess, sys
+
+app, data, service = sys.argv[1:]
+expected = {
+    "COLAB_NEXUS_DATA_DIR": data,
+    "COLAB_NEXUS_DB_PATH": str(pathlib.Path(data) / "nexus_v2.db"),
+    "COLAB_NEXUS_DATABASE_URL": "",
+}
+
+def reject():
+    sys.exit("安装器：无法确认服务使用官方默认 SQLite 数据库（可能存在自定义数据库、环境文件或启动方式）。本次未切换程序；请按实际配置备份并手工升级。")
+
+def prop(name):
+    return subprocess.check_output(
+        ["systemctl", "show", "-p", name, "--value", service],
+        stderr=subprocess.DEVNULL, text=True, timeout=10,
+    ).strip()
+
+def inspect(values, *, required_data=False):
+    for key, expected_value in expected.items():
+        if key in values and values[key] != expected_value:
+            reject()
+    if required_data and values.get("COLAB_NEXUS_DATA_DIR") != data:
+        reject()
+
+def env_pairs(items):
+    result = {}
+    for part in items:
+        if "=" in part:
+            key, value = part.split("=", 1)
+            if key in expected:
+                if key in result and result[key] != value:
+                    reject()
+                result[key] = value
+    return result
+
+def dotenv_pairs(path):
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+        reject()
+    result = {}
+    with path.open(encoding="utf-8-sig") as stream:
+        for raw in stream:
+            line = raw.strip()
+            if line.startswith("export ") or line.startswith("export\t"):
+                line = line[len("export"):].strip()
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if not sep or key not in expected:
+                continue
+            # 只接受可判定的默认值；不执行 shell 或展开变量。
+            value = value.strip()
+            if value.startswith(('"', "'")):
+                m = re.fullmatch(r"""(['"])(.*?)\1\s*(?:#.*)?""", value)
+                if not m:
+                    reject()
+                value = m.group(2)
+            elif value.startswith("#"):
+                value = ""
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+            if key in result and result[key] != value:
+                reject()
+            result[key] = value
+    return result
+
+try:
+    if prop("WorkingDirectory") != app or prop("EnvironmentFiles") or prop("PassEnvironment"):
+        reject()
+    unset = shlex.split(prop("UnsetEnvironment"))
+    if any(v.split("=", 1)[0] in expected for v in unset):
+        reject()
+    start = prop("ExecStart")
+    if start.count("path=") != 1 or not re.search(
+        r"(?:^|[ {;])path=" + re.escape(app + "/colab-nexus") + r"\s*;", start
+    ) or not re.search(r"argv\[\]=" + re.escape(app + "/colab-nexus serve") + r"\s*;", start):
+        reject()
+    inspect(env_pairs(shlex.split(prop("Environment"))), required_data=True)
+    # .env 可能在服务进程内载入，不一定反映在 /proc 初始环境中。
+    inspect(dotenv_pairs(pathlib.Path(app) / ".env"))
+    pid = prop("MainPID")
+    if not re.fullmatch(r"0|[1-9][0-9]*", pid):
+        reject()
+    if pid != "0":
+        proc = pathlib.Path("/proc") / pid
+        if os.readlink(proc / "cwd") != app or os.readlink(proc / "exe") != app + "/colab-nexus":
+            reject()
+        with (proc / "environ").open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            reject()
+        inspect(env_pairs(os.fsdecode(raw).split("\0")), required_data=True)
+except (OSError, ValueError, subprocess.SubprocessError):
+    reject()
+PY
+}
+
 check_database() {
   local fallback_mode=''
   if declare -F saved >/dev/null 2>&1 && [[ -n ${conf:-} ]]; then
@@ -3593,6 +3704,7 @@ PY
 }
 upgrade() {
   require_managed; base_tools
+  guard_managed_database || exit 1
   [[ $repo == "$(saved repo)" && $port == "$(saved port)" && $mode == "$(saved mode)" ]] || die '升级应沿用已安装来源、端口与模式'
   local verified_installed=0 target_menu="$tmp/install.sh"
   fetch_binary check-installed
@@ -3889,10 +4001,16 @@ PY
     switch_error='无法停止旧服务'
   elif ! pause_races=stopped check_database "$dest/nexus_v2.db"; then
     switch_error='停止旧服务后的最终数据库快照未通过检查'
+  elif ! { [[ ! -L $app/.upgrade-final-snapshot.new && ! -L $app/.upgrade-final-snapshot ]] &&
+           stat -c '%d:%i' "$app/colab-nexus.new" > "$tmp/upgrade-final-snapshot" &&
+           install -m 0644 "$tmp/upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new" &&
+           mv -fT "$app/.upgrade-final-snapshot.new" "$app/.upgrade-final-snapshot"; }; then
+    switch_error='无法写入最终快照升级验证凭据'
   elif ! { upgrade_phase=switching; mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; }; then
     switch_error='无法替换程序文件'
   fi
   if [[ -n $switch_error ]]; then
+    rm -f -- "$app/.upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new" || true
     exec {validation_fd}<&-
     upgrade_validation_fd=''
     rm -f -- "$app/colab-nexus.new" || true
@@ -3922,6 +4040,7 @@ PY
     upgrade_dest=$dest
     upgrade_unit_refreshed=$unit_refreshed
     rollback_switched_upgrade explicit "$(saved tag)" || true
+    rm -f -- "$app/.upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new" || true
     validation_fd=${upgrade_validation_fd:-}
     die "${upgrade_rb_fail_msg:-升级失败，请核对备份 $dest}"
   fi
@@ -3930,10 +4049,23 @@ PY
   if ! install -m 0755 "$tmp/install.sh" "$app/install.sh.new" || ! mv -fT "$app/install.sh.new" "$app/install.sh"; then
     rm -f -- "$app/install.sh.new" || true
     finalize_failed=1
+    # 首次跨越安全协议时，候选程序下次正常启动依赖新版菜单标记。
+    # 若菜单仍是旧版，不能在释放锁后宣告新版可用；先按现有快照原样回滚。
+    if grep -Fxq '# colab-fleet-upgrade-protocol: final-snapshot-v1' "$tmp/install.sh" &&
+       ! grep -Fxq '# colab-fleet-upgrade-protocol: final-snapshot-v1' "$app/install.sh"; then
+      upgrade_phase=rolling_back
+      upgrade_rollback_active=0 upgrade_rb_stopped=0 upgrade_rb_db_done=0 upgrade_rb_db_msg=''
+      upgrade_rb_unit_done=0 upgrade_rb_bin_done=0 upgrade_rb_fail_msg=''
+      upgrade_dest=$dest upgrade_unit_refreshed=$unit_refreshed
+      rollback_switched_upgrade explicit "$(saved tag)" || true
+      rm -f -- "$app/.upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new" || true
+      die "安全升级菜单未落盘，${upgrade_rb_fail_msg:-已停止升级，请核对备份 $dest}"
+    fi
   fi
   if ! save tag "$tag"; then
     finalize_failed=1
   fi
+  rm -f -- "$app/.upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new" || true
   exec {validation_fd}<&-
   upgrade_validation_fd=''
   pause_races=approved check_database || say '已通过升级验证，抢卡将按原租约恢复。'
@@ -4200,6 +4332,7 @@ PY
     local latest
     latest=$(latest_release_tag "$official_repo") || exit 1
     [[ $latest == "$tag" ]] || die '官方最新正式版已变化，请重新检查更新。'
+    guard_managed_database || exit 1
     pause_races=preflight check_database
     upgrade
     sync_panel_updates
@@ -4596,7 +4729,7 @@ PY
   rm -f "$unit"; systemctl daemon-reload
   if [[ -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]]; then rm -f "$menu_cmd"; fi
   for dir in "$app/cli" "$app/cli-bootstrap" "$app/python"; do rm -rf --one-file-system -- "$dir"; done
-  rm -f "$app/colab-nexus" "$app/colab-nexus.new" "$app/colab-nexus.recovery" "$app/install.sh" "$app/install.sh.new"
+  rm -f "$app/colab-nexus" "$app/colab-nexus.new" "$app/colab-nexus.recovery" "$app/install.sh" "$app/install.sh.new" "$app/.upgrade-final-snapshot" "$app/.upgrade-final-snapshot.new"
   if [[ $action == purge && -d $app ]]; then
     purge_retained_app clean || say "目录 $app 含其他文件，已保留。"
   else

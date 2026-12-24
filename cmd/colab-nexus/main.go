@@ -216,6 +216,9 @@ func serveOnListenerWithOptions(parent context.Context, settings core.Settings, 
 		defer stop()
 	}
 
+	if err := validateManagedVPSStartup(settings); err != nil {
+		return err
+	}
 	application, err := app.New(ctx, settings)
 	if err != nil {
 		return fmt.Errorf("应用初始化失败: %w", err)

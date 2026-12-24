@@ -475,5 +475,74 @@ class TestS54P278VerifyProjectInstallerCoverage(unittest.TestCase):
         self.assertEqual(missing_win, [], f"verify-project.py 遗漏 Windows 测试脚本：{missing_win}")
 
 
+
+class ManagedDatabaseGateTests(unittest.TestCase):
+    def test_compose_resource_budgets_configurable(self):
+        single = (REPO_ROOT / "deploy/docker-compose.yml").read_text(encoding="utf-8")
+        scaled = (REPO_ROOT / "deploy/docker-compose.scaled.yml").read_text(encoding="utf-8")
+        for source in (single, scaled):
+            self.assertIn('mem_limit: "${NEXUS_PANEL_MEMORY_LIMIT:-2g}"', source)
+            self.assertIn('cpus: "${NEXUS_PANEL_CPU_LIMIT:-2.0}"', source)
+        for role in ("PG", "REDIS", "PROXY"):
+            self.assertIn("NEXUS_" + role + "_MEMORY_LIMIT", scaled)
+            self.assertIn("NEXUS_" + role + "_CPU_LIMIT", scaled)
+
+    def test_real_gate_rejects_alternate_database_or_unverifiable_service(self):
+        import shlex
+        import subprocess
+        from unittest import mock
+        import sys
+        text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        body = text.split("guard_managed_database() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            app = str(Path(directory) / "app")
+            data = str(Path(directory) / "data")
+            Path(app).mkdir()
+            props = {
+                "WorkingDirectory": app,
+                "EnvironmentFiles": "",
+                "PassEnvironment": "",
+                "UnsetEnvironment": "",
+                "ExecStart": "{ path=" + app + "/colab-nexus ; argv[]=" + app + "/colab-nexus serve ; }",
+                "Environment": "COLAB_NEXUS_DATA_DIR=" + shlex.quote(data),
+                "MainPID": "0",
+            }
+            def check():
+                with mock.patch.object(subprocess, "check_output", side_effect=lambda args, **kw: props[args[3]]):
+                    with mock.patch.object(sys, "argv", ["gate", app, data, "fixture.service"]):
+                        exec(compile(body, "<managed_gate>", "exec"), {"__name__": "__main__"})
+            check()
+            dotenv = Path(app) / ".env"
+            dotenv.write_text("COLAB_NEXUS_DATABASE_URL=postgres://PUBLIC_FIXTURE_ONLY.invalid/db\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as error:
+                check()
+            self.assertNotIn("PUBLIC_FIXTURE_ONLY", str(error.exception))
+            dotenv.write_text("COLAB_NEXUS_DB_PATH=other.db\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                check()
+            dotenv.write_text("COLAB_NEXUS_DB_PATH=" + str(Path(data) / "nexus_v2.db") + "\n", encoding="utf-8")
+            check()
+            dotenv.unlink()
+            props["Environment"] += " COLAB_NEXUS_DATABASE_URL=postgres://fixture.invalid/db"
+            with self.assertRaises(SystemExit):
+                check()
+            props["Environment"] = "COLAB_NEXUS_DATA_DIR=" + shlex.quote(data)
+            props["EnvironmentFiles"] = "/custom.env"
+            with self.assertRaises(SystemExit):
+                check()
+            props["EnvironmentFiles"] = ""
+            props["ExecStart"] = "{ path=/custom/wrapper ; argv[]=/custom/wrapper ; }"
+            with self.assertRaises(SystemExit):
+                check()
+        upgrade = text.split("\nupgrade() {\n", 1)[1].split("\nenable_panel_updates() {", 1)[0]
+        self.assertLess(upgrade.index("guard_managed_database || exit 1"), upgrade.index("pause_races=request"))
+        panel = text.split("\nprocess_panel_update() {\n", 1)[1].split("\n# 仅允许卸载", 1)[0]
+        self.assertLess(panel.index("guard_managed_database || exit 1"), panel.index("pause_races=preflight check_database"))
+        self.assertLess(upgrade.index("pause_races=stopped check_database"), upgrade.index('stat -c \'%d:%i\' "$app/colab-nexus.new"'))
+        finalize = upgrade.split("upgrade_phase=post-health", 1)[1]
+        self.assertLess(finalize.index("rollback_switched_upgrade explicit"), finalize.index('save tag "$tag"'))
+        self.assertIn("安全升级菜单未落盘", finalize)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

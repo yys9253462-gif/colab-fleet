@@ -27,6 +27,8 @@ x-panel: &panel
     dockerfile: deploy/Dockerfile
   image: colab-nexus-v2:latest
   cap_drop: [ALL]
+  mem_limit: "${NEXUS_PANEL_MEMORY_LIMIT:-2g}"
+  cpus: "${NEXUS_PANEL_CPU_LIMIT:-2.0}"
   security_opt: ["no-new-privileges:true"]
   logging: *default-logging
   restart: unless-stopped
@@ -35,6 +37,8 @@ x-panel: &panel
 services:
   postgres:
     image: postgres:17-alpine
+    mem_limit: "${NEXUS_PG_MEMORY_LIMIT:-1g}"
+    cpus: "${NEXUS_PG_CPU_LIMIT:-2.0}"
     security_opt: ["no-new-privileges:true"]
     logging: *default-logging
     restart: unless-stopped
@@ -52,6 +56,8 @@ services:
 
   redis:
     image: redis:7-alpine
+    mem_limit: "${NEXUS_REDIS_MEMORY_LIMIT:-768m}"
+    cpus: "${NEXUS_REDIS_CPU_LIMIT:-1.0}"
     security_opt: ["no-new-privileges:true"]
     logging: *default-logging
     restart: unless-stopped
@@ -118,6 +124,8 @@ services:
     environment:
       NEXUS_FRONT_PROXY: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"
     image: caddy:2-alpine
+    mem_limit: "${NEXUS_PROXY_MEMORY_LIMIT:-256m}"
+    cpus: "${NEXUS_PROXY_CPU_LIMIT:-1.0}"
     restart: unless-stopped
     depends_on:
       gateway:

@@ -6,6 +6,8 @@ services:
       dockerfile: deploy/Dockerfile
     image: colab-nexus-v2:latest
     cap_drop: [ALL]
+    mem_limit: "${NEXUS_PANEL_MEMORY_LIMIT:-2g}"
+    cpus: "${NEXUS_PANEL_CPU_LIMIT:-2.0}"
     security_opt: ["no-new-privileges:true"]
     logging:
       driver: json-file

@@ -192,6 +192,7 @@ func ApplyDesktopUpdate(args []string) error {
 	if err == nil {
 		managed.release()
 		approveDesktopSuspendedRaces(data)
+		finalizeDesktopBackup(helper, tag)
 		return state("succeeded", "桌面版已更新并通过就绪检查。")
 	}
 	managed.terminate()
