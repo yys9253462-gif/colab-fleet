@@ -14,8 +14,8 @@ func TestR33SettlementMixedTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO pool_nodes(id,name,account_id,gpu_type,status,cu_per_hour,last_heartbeat_at,created_at,updated_at,stopped_at) VALUES
- ('old','old','a','T4','stopped',10,'','2026-12-10 00:00:00','2026-12-10 03:00:00','2026-12-10T01:00:00Z')`)
+	_, err = tx.Exec(`INSERT INTO pool_nodes(id,name,account_id,gpu_type,status,verified_stopped,cu_per_hour,last_heartbeat_at,created_at,updated_at,stopped_at) VALUES
+ ('old','old','a','T4','stopped',1,10,'','2026-12-10 00:00:00','2026-12-10 03:00:00','2026-12-10T01:00:00Z')`)
 	if err != nil {
 		t.Fatal(err)
 	}
