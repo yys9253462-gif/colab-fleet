@@ -3101,9 +3101,33 @@ def dotenv_pairs(path):
             result[key] = value
     return result
 
+def parse_env_files(raw):
+    files = []
+    for line in raw.splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        m = re.fullmatch(r"(.+?)\s*\(ignore_errors=(yes|no)\)", entry)
+        if m:
+            path_str, ignore = m.group(1).strip(), m.group(2) == "yes"
+        else:
+            path_str, ignore = entry, False
+        if not path_str or not pathlib.Path(path_str).is_absolute() or any(ch in path_str for ch in ("*", "?", "[")):
+            reject()
+        files.append((pathlib.Path(path_str), ignore))
+    return files
+
 try:
-    if prop("WorkingDirectory") != app or prop("EnvironmentFiles") or prop("PassEnvironment"):
+    if prop("WorkingDirectory") != app or prop("PassEnvironment"):
         reject()
+    for ef_path, ef_ignore in parse_env_files(prop("EnvironmentFiles")):
+        if ef_path.is_symlink():
+            reject()
+        if not ef_path.exists():
+            if ef_ignore:
+                continue
+            reject()
+        inspect(dotenv_pairs(ef_path))
     unset = shlex.split(prop("UnsetEnvironment"))
     if any(v.split("=", 1)[0] in expected for v in unset):
         reject()

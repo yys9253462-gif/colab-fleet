@@ -530,6 +530,20 @@ class ManagedDatabaseGateTests(unittest.TestCase):
             props["EnvironmentFiles"] = "/custom.env"
             with self.assertRaises(SystemExit):
                 check()
+            # 合法常规 EnvironmentFile（例如官方 drop-in 凭据与网页授权文件）未覆写数据库键时应放行，覆写外置库或通配符则严格拦截。
+            safe_env = Path(directory) / "web-oauth.env"
+            safe_env.write_text("COLAB_NEXUS_GOOGLE_CLIENT_ID=FAKE-CID-TEST-ONLY\n", encoding="utf-8")
+            props["EnvironmentFiles"] = f"{safe_env} (ignore_errors=no)\n"
+            check()
+            bad_env = Path(directory) / "pg-override.env"
+            bad_env.write_text("COLAB_NEXUS_DATABASE_URL=postgres://PUBLIC_ENVFILE_SECRET.invalid/db\n", encoding="utf-8")
+            props["EnvironmentFiles"] = f"{safe_env} (ignore_errors=no)\n{bad_env} (ignore_errors=no)\n"
+            with self.assertRaises(SystemExit) as ef_err:
+                check()
+            self.assertNotIn("PUBLIC_ENVFILE_SECRET", str(ef_err.exception))
+            props["EnvironmentFiles"] = f"{directory}/*.env (ignore_errors=yes)\n"
+            with self.assertRaises(SystemExit):
+                check()
             props["EnvironmentFiles"] = ""
             props["ExecStart"] = "{ path=/custom/wrapper ; argv[]=/custom/wrapper ; }"
             with self.assertRaises(SystemExit):
