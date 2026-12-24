@@ -1009,6 +1009,9 @@ func (s *Service) postJSONToTargetWithLimit(
 		return nil, nil, errors.New(formatUpstreamConnError(label, err))
 	}
 	if resp.StatusCode >= 400 {
+		if upErr := classifyImageTerminationUnconfirmed(path, resp.StatusCode, raw); upErr != nil {
+			return nil, resp.Header, upErr
+		}
 		return nil, resp.Header, ClassifyUpstreamHTTPStatus(label, resp.StatusCode, raw)
 	}
 	format, _ := payload["response_format"].(string)
@@ -1020,6 +1023,26 @@ func (s *Service) postJSONToTargetWithLimit(
 		resp.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
 	return raw, resp.Header, nil
+}
+
+const imageTerminationUnconfirmedCode = "image_termination_unconfirmed"
+
+// Only the explicitly structured image-runtime marker is special. Do not
+// interpret ordinary 500/503 messages or other modalities as cancellation receipts.
+func classifyImageTerminationUnconfirmed(path string, status int, raw []byte) *UpstreamStatusError {
+	if path != "/v1/images/generations" || status != http.StatusInternalServerError {
+		return nil
+	}
+	var envelope struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Error.Code != imageTerminationUnconfirmedCode {
+		return nil
+	}
+	return &UpstreamStatusError{StatusCode: status, ErrorType: "upstream_model_error",
+		ErrorCode: imageTerminationUnconfirmedCode, Message: "Remote image termination unconfirmed; do not resubmit."}
 }
 
 // copyPassthroughHeaders 透传上游自定义元数据响应头（如 X-Nexus-*、X-Video-*、Content-Disposition）。

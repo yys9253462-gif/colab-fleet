@@ -384,3 +384,117 @@ func TestGatewayImageCancelUnknownRuntimeAndShutdownReceipt(t *testing.T) {
 		}
 	}
 }
+
+// The runtime has definitely lost its termination receipt. Even a response
+// body which resembles a retryable fatal engine error may not start a backup.
+func TestS74ImageTerminationUnconfirmedNoFailover(t *testing.T) {
+	var primaryHits, backupHits, cancelHits atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/cancel") {
+			cancelHits.Add(1)
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/images/jobs/"), "/cancel")
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": id, "status": "cancelled", "stopped": true})
+			return
+		}
+		primaryHits.Add(1)
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		switch p["prompt"] {
+		case "marker":
+			w.WriteHeader(500)
+			// Must override fatal-500 string heuristics using the exact code.
+			_, _ = w.Write([]byte(`{"error":{"code":"image_termination_unconfirmed","message":"CUDA error, remote termination unconfirmed"}}`))
+		case "ordinary500":
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte(`{"error":{"message":"ordinary image_termination_unconfirmed string"}}`))
+		default:
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"message":"ordinary unavailable"}}`))
+		}
+	}))
+	defer primary.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"b64_json": base64.StdEncoding.EncodeToString(testTinyPNG)}}})
+	}))
+	defer backup.Close()
+	svc, router, raw := setupS71GatewayMux(t, primary.URL, "org/image", "openai-image")
+	addGatewayFixtureDeployment(t, svc, "backup", "org/image", backup.URL)
+	strategy := "failover"
+	if _, err := svc.UpdateConfig(context.Background(), GatewayConfigPatchInput{RoutingStrategy: &strategy}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.SQL.Exec("UPDATE recipe_deployments SET created_at=? WHERE id='dep-s71'", "2099-12-31T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/v1/images/generations", "/v1/images/jobs"} {
+		rec := gatewayJobRequest(t, router, http.MethodPost, path, raw, map[string]any{"model": "org/image", "prompt": "marker"})
+		if path == "/v1/images/generations" {
+			if rec.Code != 500 || !strings.Contains(rec.Body.String(), imageTerminationUnconfirmedCode) {
+				t.Fatalf("sync status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		} else {
+			if rec.Code != 202 {
+				t.Fatalf("async submit=%d %s", rec.Code, rec.Body.String())
+			}
+			j := gatewayJobDecode(t, rec)
+			done := gatewayJobWait(t, router, raw, j.JobID)
+			if done.Status != "uncertain" || done.ErrorCode != imageTerminationUnconfirmedCode {
+				t.Fatalf("async incorrectly confirmed: %+v", done)
+			}
+			var code int
+			if err := svc.store.Reader().QueryRowContext(context.Background(), "SELECT status_code FROM gateway_requests WHERE id=?", "gwr-"+j.JobID).Scan(&code); err != nil || code != 500 {
+				t.Fatalf("audit=%d err=%v", code, err)
+			}
+			receipt, err := svc.readImageJobReceipt(context.Background(), j.JobID)
+			if err != nil || receipt.status != "uncertain" || receipt.errCode != imageTerminationUnconfirmedCode {
+				t.Fatalf("receipt=%+v err=%v", receipt, err)
+			}
+		}
+	}
+	if primaryHits.Load() != 2 || backupHits.Load() != 0 || cancelHits.Load() != 0 {
+		t.Fatalf("marker reissued: primary=%d backup=%d cancel=%d", primaryHits.Load(), backupHits.Load(), cancelHits.Load())
+	}
+
+	// Merely mentioning the code is not a structured marker; retain the
+	// previous ordinary application error behavior.
+	ordinary := gatewayJobDecode(t, gatewayJobRequest(t, router, http.MethodPost, "/v1/images/jobs", raw, map[string]any{"model": "org/image", "prompt": "ordinary500"}))
+	done := gatewayJobWait(t, router, raw, ordinary.JobID)
+	if done.Status != "failed" || done.ErrorCode == imageTerminationUnconfirmedCode || backupHits.Load() != 0 {
+		t.Fatalf("ordinary500 changed: %+v", done)
+	}
+
+	// A genuine 503 is not the special marker; after the existing cancellation
+	// confirmation, async failover to a healthy backup still works.
+	ordinary = gatewayJobDecode(t, gatewayJobRequest(t, router, http.MethodPost, "/v1/images/jobs", raw, map[string]any{"model": "org/image", "prompt": "ordinary503"}))
+	done = gatewayJobWait(t, router, raw, ordinary.JobID)
+	if done.Status != "completed" || backupHits.Load() != 1 || cancelHits.Load() != 1 {
+		t.Fatalf("ordinary503 behavior changed: %+v backup=%d cancel=%d", done, backupHits.Load(), cancelHits.Load())
+	}
+}
+
+func TestS74ImageTerminationMarkerExactClassification(t *testing.T) {
+	exact := []byte(`{"error":{"code":"image_termination_unconfirmed","message":"CUDA error"}}`)
+	got := classifyImageTerminationUnconfirmed("/v1/images/generations", 500, exact)
+	if got == nil || got.ErrorCode != imageTerminationUnconfirmedCode || got.ShouldFailover || got.ShouldTripCircuit || got.ShouldTripDeployment {
+		t.Fatalf("unsafe classification: %+v", got)
+	}
+	for _, tt := range []struct {
+		path   string
+		status int
+		body   []byte
+	}{
+		{"/v1/images/generations", 503, exact},
+		{"/v1/videos/generations", 500, exact},
+		{"/v1/images/generations", 500, []byte(`{"error":{"message":"image_termination_unconfirmed"}}`)},
+		{"/v1/images/generations", 500, []byte(`{"code":"image_termination_unconfirmed"}`)},
+		{"/v1/images/generations", 500, []byte(`{"error":{"code":"image_termination_unconfirmed_suffix"}}`)},
+	} {
+		if classifyImageTerminationUnconfirmed(tt.path, tt.status, tt.body) != nil {
+			t.Fatalf("ordinary response misclassified: %+v", tt)
+		}
+	}
+}

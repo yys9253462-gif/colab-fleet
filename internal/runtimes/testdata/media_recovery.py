@@ -24,6 +24,7 @@ tree = ast.parse(payload["source"])
 wanted = {
     "_find_subdir_weight", "_clean_comfy_outputs", "_ComfyImageOutput", "_ComfyBridgePipe",
     "_comfy_pipe_alive", "_stop_comfy_proc", "_ImageRunControl", "_prune_image_jobs_locked",
+    "_ComfyTerminationUnconfirmed", "_comfy_stop_unconfirmed", "_image_termination_unconfirmed_response", "gen_images",
     "_register_image_job", "cancel_image_job", "_run_registered_image", "health",
     "_load_pipeline_locked", "_omnivoice_adapter",
 }
@@ -62,7 +63,7 @@ class Proc:
         self.returncode = -9
     def wait(self, timeout): return self.returncode
 clock=FakeClock()
-scope = dict(globals(), app=App(), time=clock, _cf_secrets=secrets, _cf_uparse=urllib.parse,
+scope = dict(globals(), _ImgReq=Any, app=App(), time=clock, _cf_secrets=secrets, _cf_uparse=urllib.parse,
              _cf_rand=types.SimpleNamespace(randint=lambda a,b:3), _COMFY_PROC=None, DEFAULT_STEPS=8,
              _IMAGE_JOB_LOCK=threading.Lock(), _IMAGE_JOBS={}, _OMNI_PEFT=None, _OMNI_ADAPTERS=[],
              _PIPELINE=None, _PIPELINE_KIND="", _LOAD_ERROR=None, _FALLBACK_NOTE="", EAGER_LOAD=True,
@@ -166,7 +167,7 @@ print("LOST_SUBMIT_ACK_STOPS_CHILD_OK")
 reset(cancel=True,stop_ack=False)
 control=scope["_ImageRunControl"](100)
 pipe=make_pipe(fail=True)
-expect_failure(lambda:pipe("fixture",run_control=control), RuntimeError)
+expect_failure(lambda:pipe("fixture",run_control=control), scope["_ComfyTerminationUnconfirmed"])
 assert control.stop_unknown and pipe.stop_unknown and not scope["_comfy_pipe_alive"](pipe)
 control.status="unknown"
 scope["_IMAGE_JOBS"]["a"*24]=control
@@ -176,6 +177,11 @@ pipe.proc.returncode=-9
 snap=asyncio.run(scope["cancel_image_job"]("a"*24))
 assert snap["stopped"] is True, snap
 print("UNKNOWN_STOP_RECONCILIATION_OK")
+reset(stop_ack=False)
+pipe=make_pipe(fail=True)
+expect_failure(lambda:pipe._run_graph(graph(),timeout_s=0.5),scope["_ComfyTerminationUnconfirmed"])
+assert pipe.stop_unknown
+print("SYNCHRONOUS_UNKNOWN_STOP_TYPED_OK")
 
 reset(output=True)
 pipe=make_pipe()
@@ -212,6 +218,50 @@ late=types.SimpleNamespace(nexus_job_id="d"*24,nexus_timeout_seconds=20)
 assert not asyncio.run(scope["cancel_image_job"](late.nexus_job_id))["stopped"]
 expect_failure(lambda:scope["_register_image_job"](late),HTTPException)
 print("QUEUED_RUNNING_LATE_CANCEL_OK")
+
+# Return a structured termination marker through the actual production endpoint.
+# HTTPException, generic exceptions and synchronous unregistered work all use
+# the same contract when remote termination cannot be verified.
+scope["_run_on_gpu_thread"]=lambda fn,*args:fn(*args)
+def unconfirmed_response(exc, job_id):
+    def fake_gen(req, job):
+        job.stop_unknown=True
+        job.unknown_proc=Proc(fail=True)
+        raise exc
+    scope["_gen_images_impl"]=fake_gen
+    req=types.SimpleNamespace(nexus_job_id=job_id,nexus_timeout_seconds=20,response_format="b64_json")
+    reply=scope["gen_images"](req)
+    assert reply["code"]==500 and reply["error"]["code"]=="image_termination_unconfirmed", reply
+    assert not asyncio.run(scope["cancel_image_job"](job_id))["stopped"]
+unconfirmed_response(HTTPException(status_code=408,detail="synthetic timeout"),"e"*24)
+unconfirmed_response(RuntimeError("synthetic engine error"),"f"*24)
+
+def fake_sync(req):
+    raise scope["_ComfyTerminationUnconfirmed"]("synthetic stop unconfirmed")
+scope["_gen_images_impl"]=fake_sync
+sync_req=types.SimpleNamespace(nexus_job_id=None,response_format="b64_json")
+reply=scope["gen_images"](sync_req)
+assert reply["code"]==500 and reply["error"]["code"]=="image_termination_unconfirmed"
+def ordinary_sync(req):
+    raise RuntimeError("ordinary failure")
+scope["_gen_images_impl"]=ordinary_sync
+reply=scope["gen_images"](sync_req)
+assert reply["code"]==500 and "code" not in reply["error"]
+def ordinary_http(req):
+    raise HTTPException(status_code=408,detail="ordinary timeout")
+scope["_gen_images_impl"]=ordinary_http
+assert expect_failure(lambda:scope["gen_images"](sync_req),HTTPException).status_code==408
+print("TERMINATION_UNCONFIRMED_ENDPOINT_MARKER_OK")
+
+
+# Unconfirmed cached process must not be replaced or falsely marked stopped.
+pipe=make_pipe(fail=True)
+pipe.stop_unknown=True
+scope.update(_PIPELINE=pipe,_PIPELINE_KIND="comfy_flux3_klein")
+control=scope["_ImageRunControl"](100)
+expect_failure(lambda:scope["_load_pipeline_locked"](control),scope["_ComfyTerminationUnconfirmed"])
+assert control.stop_unknown and control.unknown_proc is pipe.proc
+print("UNCLEAN_CACHED_PIPE_MARKER_OK")
 
 # Process death must be unhealthy and cached pipe must not be reused.
 pipe=make_pipe()

@@ -1120,11 +1120,15 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 			return imageExecutionResult{body: body, nodeID: target.NodeID, code: 200,
 				cacheKey: buildImageCacheKey(j.mode, key.ID, target, j.payload, j.delivery)}
 		}
+		var upErr *UpstreamStatusError
+		if errors.As(callErr, &upErr) && upErr.ErrorCode == imageTerminationUnconfirmedCode {
+			s.releaseCircuitProbe(cbTok)
+			return imageExecutionResult{nodeID: target.NodeID, errCode: upErr.ErrorCode, errMsg: upErr.Message, code: upErr.StatusCode, uncertain: true}
+		}
 		if ctx.Err() != nil {
 			s.releaseCircuitProbe(cbTok)
 			return cancelled(&target)
 		}
-		var upErr *UpstreamStatusError
 		if errors.As(callErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
 			if upErr.ShouldTripDeployment {

@@ -180,6 +180,17 @@ class _ComfyImageOutput:
         self.prompt = revised_prompt or None
 
 
+class _ComfyTerminationUnconfirmed(RuntimeError):
+    """Comfy work or process termination is not verified; do not resubmit."""
+
+
+def _comfy_stop_unconfirmed(run_control: Any, proc: Any) -> _ComfyTerminationUnconfirmed:
+    if run_control is not None:
+        run_control.stop_unknown = True
+        run_control.unknown_proc = proc
+    return _ComfyTerminationUnconfirmed("Remote image termination unconfirmed; do not resubmit.")
+
+
 class _ComfyBridgePipe:
     def __init__(self, kind: str, base_url: str, proc: Any, weights: Dict[str, str], log_path: Path, out_dir: Optional[Path] = None):
         self.kind = kind
@@ -284,11 +295,7 @@ class _ComfyBridgePipe:
                 terminal = stopped
                 if not stopped:
                     self.stop_unknown = True
-                    if run_control is not None:
-                        run_control.stop_unknown = True
-                        run_control.unknown_proc = self.proc
-                if not stopped:
-                    raise RuntimeError("ComfyUI 任务终止未确认，节点需恢复后重试")
+                    raise _comfy_stop_unconfirmed(run_control, self.proc) from None
             raise
         finally:
             # 终态或已确认停止后清理本任务输出及历史，不保留用户图片副本。
@@ -382,7 +389,7 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
             raise RuntimeError("ComfyUI 私有输出/临时目录权限异常")
     _clean_comfy_outputs(out_dir)
     if _COMFY_PROC is not None and not _stop_comfy_proc():
-        raise RuntimeError("旧 ComfyUI 进程仍未确认退出，拒绝重复启动")
+        raise _comfy_stop_unconfirmed(run_control, _COMFY_PROC)
     inner_port = _pick_comfy_loopback_port(SERVER_PORT)
     yaml_path = run_dir / f"comfy_paths_{SERVER_PORT}.yaml"
     yaml_text = (
@@ -419,8 +426,7 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
                 run_control.check()
             except Exception:
                 if not _stop_comfy_proc(proc):
-                    run_control.stop_unknown = True
-                    run_control.unknown_proc = proc
+                    raise _comfy_stop_unconfirmed(run_control, proc) from None
                 raise
         if proc.poll() is not None:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:] if log_path.is_file() else ""
@@ -433,7 +439,6 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
             return _ComfyBridgePipe(comfy_kind, base_url, proc, weights, log_path, out_dir), comfy_kind
         except Exception:
             time.sleep(1.0)
-    if not _stop_comfy_proc(proc) and run_control is not None:
-        run_control.stop_unknown = True
-        run_control.unknown_proc = proc
+    if not _stop_comfy_proc(proc):
+        raise _comfy_stop_unconfirmed(run_control, proc)
     raise RuntimeError("等待无头 ComfyUI 引擎就绪超时")

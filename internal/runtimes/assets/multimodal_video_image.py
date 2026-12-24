@@ -78,6 +78,13 @@ def _build_image_call_kwargs(
     return kw if pipe_kind.startswith("modular_") else _filter_kwargs_for_callable(pipe.__call__, kw)
 
 
+def _image_termination_unconfirmed_response() -> Any:
+    return JSONResponse(status_code=500, content={"error": {
+        "code": "image_termination_unconfirmed",
+        "message": "Remote image termination unconfirmed; do not resubmit.",
+    }})
+
+
 @app.post("/v1/images/generations")
 def gen_images(req: _ImgReq) -> Any:
     if MODALITY != "image":
@@ -91,8 +98,14 @@ def gen_images(req: _ImgReq) -> Any:
             return _run_on_gpu_thread(_gen_images_impl, req)
         return _run_on_gpu_thread(_run_registered_image, req, job)
     except HTTPException:
+        if job is not None and job.stop_unknown:
+            return _image_termination_unconfirmed_response()
         raise
+    except _ComfyTerminationUnconfirmed:
+        return _image_termination_unconfirmed_response()
     except Exception as exc:
+        if job is not None and job.stop_unknown:
+            return _image_termination_unconfirmed_response()
         err_text = f"{type(exc).__name__}: {str(exc)[:400]}"
         print(f"[星穹多模态] 图像推理异常：{err_text}", flush=True)
         return JSONResponse(status_code=500, content={"error": {"message": err_text}})

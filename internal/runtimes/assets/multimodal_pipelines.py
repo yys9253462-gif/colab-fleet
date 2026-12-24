@@ -79,7 +79,7 @@ def _load_pipeline_locked(run_control=None):
         if not (_PIPELINE_KIND.startswith("comfy_") and not _comfy_pipe_alive(_PIPELINE)):
             return _PIPELINE, _PIPELINE_KIND
         if not _stop_comfy_proc(_PIPELINE.proc):
-            raise RuntimeError("旧 ComfyUI 进程仍未确认退出")
+            raise _comfy_stop_unconfirmed(run_control, _PIPELINE.proc)
         _PIPELINE = None
         _LOAD_ERROR = None
     print(f"[星穹多模态] 开始 loading model 权重进入显存：{MODEL_ID} ({MODALITY})...", flush=True)
