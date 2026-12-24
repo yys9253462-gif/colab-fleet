@@ -139,7 +139,18 @@ print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","goog
         exit 1
       fi
     fi
-    if ! "$NEXUS_MM_PY" -c "import comfy_kitchen, comfy_aimdo, comfyui_frontend_package, aiohttp, yarl, torchsde, alembic, sqlalchemy, kornia, spandrel, blake3, simpleeval, av, pydantic_settings, psutil" >/dev/null 2>&1; then
+    if ! "$NEXUS_MM_PY" - <<'__NEXUS_CF_CHK__' >/dev/null 2>&1
+import importlib.metadata as md, sys
+import comfy_kitchen, comfy_aimdo, comfyui_frontend_package, comfyui_workflow_templates, comfyui_embedded_docs, aiohttp, yarl, torchsde, alembic, sqlalchemy, kornia, spandrel, blake3, simpleeval, av, pydantic_settings, psutil
+for pkg, want in (
+    ("comfyui-frontend-package", "1.62.3"),
+    ("comfyui-workflow-templates", "0.11.144"),
+    ("comfyui-embedded-docs", "0.5.21"),
+):
+    if md.version(pkg) != want:
+        sys.exit(1)
+__NEXUS_CF_CHK__
+    then
       echo "[星穹多模态] 正在补装 ComfyUI 无头运行依赖与 comfy-kitchen INT8/W4A8 内核（保护宿主 CUDA torch）..."
       _cf_cfile="$(mktemp "${NEXUS_RUN_DIR}/.cf_c.XXXXXX")"
       "$NEXUS_MM_PY" - "$_cf_cfile" <<'__NEXUS_CF_C__' 2>/dev/null || true

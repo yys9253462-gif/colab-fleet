@@ -134,14 +134,33 @@ func updateManualBatchSnapshotTx(ctx context.Context, tx *sql.Tx, accountID stri
 	}
 	snap.ManualBatchDeltaCU = round4(snap.ManualBatchDeltaCU + delta)
 	if addedBatchID != "" {
+		if snap.ManualBatchAmounts == nil {
+			snap.ManualBatchAmounts = make(map[string]float64)
+		}
+		// 若旧版快照已有 manual_batch_ids 但缺失对应的 manual_batch_amounts 条目，先按库内 granted_cu 回填，
+		// 避免追加新批后旧批金额映射缺失导致对账撤回漏计。
+		for _, prevID := range snap.ManualBatchIDs {
+			if prevID == "" || prevID == addedBatchID {
+				continue
+			}
+			if _, exists := snap.ManualBatchAmounts[prevID]; exists {
+				continue
+			}
+			var prevGranted float64
+			if qErr := tx.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`, prevID, accountID).Scan(&prevGranted); qErr == nil && prevGranted > 0 && !math.IsNaN(prevGranted) && !math.IsInf(prevGranted, 0) {
+				snap.ManualBatchAmounts[prevID] = round4(prevGranted)
+			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return qErr
+			}
+		}
 		if !slices.Contains(snap.ManualBatchIDs, addedBatchID) {
 			snap.ManualBatchIDs = append(snap.ManualBatchIDs, addedBatchID)
 		}
 		if addedAmt := round4(delta); addedAmt > 0 {
-			if snap.ManualBatchAmounts == nil {
-				snap.ManualBatchAmounts = make(map[string]float64)
-			}
 			snap.ManualBatchAmounts[addedBatchID] = addedAmt
+		}
+		if len(snap.ManualBatchAmounts) == 0 {
+			snap.ManualBatchAmounts = nil
 		}
 	}
 	if deletedBatchID != "" {
@@ -182,14 +201,28 @@ func manualBatchStateTx(ctx context.Context, tx *sql.Tx, accountID string) (floa
 	netDelta := round4(snap.ManualBatchDeltaCU)
 	trackedAdded := 0.0
 	if len(snap.ManualBatchIDs) > 0 {
-		if len(snap.ManualBatchAmounts) > 0 {
-			for _, bid := range snap.ManualBatchIDs {
-				if amt := snap.ManualBatchAmounts[bid]; amt > 0 && !math.IsNaN(amt) && !math.IsInf(amt, 0) {
+		for _, bid := range snap.ManualBatchIDs {
+			if bid == "" {
+				continue
+			}
+			if amt, ok := snap.ManualBatchAmounts[bid]; ok {
+				if amt > 0 && !math.IsNaN(amt) && !math.IsInf(amt, 0) {
 					trackedAdded = round4(trackedAdded + amt)
 				}
+				continue
 			}
-		} else if netDelta > 0 {
-			// 向下兼容旧版快照（仅记录了 manual_batch_delta_cu 与 manual_batch_ids）。
+			// 向下兼容缺失 manual_batch_amounts 映射的旧版快照：优先从 cu_batches 读取该手工批的当前授信额，
+			// 避免同周期叠加删除存量官批（netDelta<=0）或追加第二笔手工批时漏算旧手工批。
+			var batchGranted float64
+			qErr := tx.QueryRowContext(ctx, `SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`, bid, accountID).Scan(&batchGranted)
+			if qErr == nil && batchGranted > 0 && !math.IsNaN(batchGranted) && !math.IsInf(batchGranted, 0) {
+				trackedAdded = round4(trackedAdded + round4(batchGranted))
+			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return 0, nil, 0, 0, qErr
+			}
+		}
+		if trackedAdded == 0 && len(snap.ManualBatchAmounts) == 0 && netDelta > 0 {
+			// 兜底兼容：若快照有 manual_batch_ids 但对应批次已不存在，沿用旧净变动。
 			trackedAdded = netDelta
 		}
 	}
@@ -309,10 +342,10 @@ func reconcileSampledCUBalanceTx(
 					curBal, _ = batches.Totals(0)
 					diff = round4(target - curBal)
 				}
-				// 同步缩减未印证手工批的 granted_cu 并记录撤回额以扣减账号 cu_total_granted，
-				// 避免累计授信永久虚高及后续手工删批时双减。
+				// 同步缩减未印证手工批的 granted_cu 并记录实际缩减额以扣减账号 cu_total_granted，
+				// 使 accounts.cu_total_granted 与 cu_batches.granted_cu 严格一致，避免后续删批双减或虚高。
 				shrunk := batches.ShrinkGrantedIDs(unwind, manualIDs)
-				unwoundManualGrant = max(deducted, shrunk)
+				unwoundManualGrant = shrunk
 				excludeRestoreIDs = manualIDs
 				if officialGain > 0 {
 					manualRemNow := batches.RemainingByIDs(manualIDs)

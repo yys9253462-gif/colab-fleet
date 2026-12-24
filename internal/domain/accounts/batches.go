@@ -305,10 +305,31 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 		}
 		defer tx.Rollback()
 
+		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
+			return err
+		}
+		var exists int
+		if scanErr := tx.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM cu_batches WHERE id = ? AND account_id = ?`,
+			cleanBatch, cleanAcc,
+		).Scan(&exists); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return scanErr
+		}
+
+		// 先执行到期清零与手工到期释放，再重读最新的 cu_total_granted 与待删批次 granted_cu，
+		// 避免删批事务内并发触发的 ReleaseManualExpiry 扣减被过期前的旧值覆写。
+		balBefore, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now)
+		if err != nil {
+			return err
+		}
 		var curTotalGranted float64
 		if scanErr := tx.QueryRowContext(
 			ctx,
-			`SELECT cu_total_granted FROM accounts WHERE id = ?`+s.accountWriteLock(),
+			`SELECT cu_total_granted FROM accounts WHERE id = ?`,
 			cleanAcc,
 		).Scan(&curTotalGranted); scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
@@ -316,7 +337,6 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 			}
 			return scanErr
 		}
-
 		if scanErr := tx.QueryRowContext(
 			ctx,
 			`SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`,
@@ -326,11 +346,6 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 				return ErrNotFound
 			}
 			return scanErr
-		}
-
-		balBefore, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now)
-		if err != nil {
-			return err
 		}
 		res, delErr := tx.ExecContext(ctx, `DELETE FROM cu_batches WHERE id = ? AND account_id = ?`, cleanBatch, cleanAcc)
 		if delErr != nil {
