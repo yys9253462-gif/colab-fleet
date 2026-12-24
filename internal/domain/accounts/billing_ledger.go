@@ -892,6 +892,27 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 	delayedCard *stoppedBillingCandidate,
 	remoteEndpoints map[string]bool,
 ) (float64, error) {
+	// An unresolved public create may have charged this account before its
+	// receipt is available. Also cover the gap between durable endpoint binding
+	// and local node registration. Alias rows for one runtime are evidence of
+	// the same identity; a registered unreleased endpoint satisfies that group.
+	// Retired mappings alone are not active billing candidates.
+	var unresolvedPublicRuntime bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM colab_public_runtime_links l
+		WHERE l.account_id=? AND (l.pending_create=1 OR (l.released=0 AND NOT EXISTS (
+			SELECT 1 FROM colab_public_runtime_links mapped
+			JOIN pool_nodes n ON n.account_id=mapped.account_id AND n.colab_endpoint=mapped.endpoint
+			WHERE mapped.account_id=l.account_id AND mapped.runtime_id=l.runtime_id
+				AND mapped.released=0 AND n.source_type='colab' AND n.mode='live'
+		)))
+	)`, accountID).Scan(&unresolvedPublicRuntime); err != nil {
+		return 0, err
+	}
+	if unresolvedPublicRuntime {
+		return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+	}
+
 	var alias string
 	_ = tx.QueryRowContext(ctx, `SELECT alias FROM accounts WHERE id = ?`, accountID).Scan(&alias)
 	if strings.TrimSpace(alias) == "" {
