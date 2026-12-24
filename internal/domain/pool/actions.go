@@ -218,10 +218,10 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 				return err
 			}
 
-			if node.Mode == string(core.ModeLive) && node.AccountID != nil && *node.AccountID != "" {
-				if err := RecalculateAccountBurnRateInTx(ctx, tx, *node.AccountID, node.Mode, nowISO); err != nil {
-					return err
-				}
+		}
+		if (changed == 1 || confirmed == 1) && node.Mode == string(core.ModeLive) && node.AccountID != nil && *node.AccountID != "" {
+			if err := RecalculateAccountBurnRateInTx(ctx, tx, *node.AccountID, node.Mode, nowISO); err != nil {
+				return err
 			}
 		}
 

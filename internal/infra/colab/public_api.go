@@ -493,7 +493,7 @@ func publicRuntimeSpecFor(accelerator string, highMem bool) publicRuntimeSpec {
 	return spec
 }
 
-func (c *Client) publicAssign(ctx context.Context, token string, options AssignOptions) (*AssignResult, error) {
+func (c *Client) publicAssign(ctx context.Context, token string, options AssignOptions) (result *AssignResult, retErr error) {
 	spec := publicRuntimeSpecFor(options.Accelerator, options.HighMem)
 	var catalog struct {
 		Specs []struct {
@@ -515,6 +515,19 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		return nil, fmt.Errorf("%w: %s", ErrAcceleratorRejected, spec.Accelerator)
 	}
 	id := "nexus-" + uuid.NewString()
+	if err := options.Receipt.recordPublicCreateIntent(id, true); err != nil {
+		return nil, err
+	}
+	// No POST until both the DB intent and the review claim are durable.
+	safeNoCreate := true
+	defer func() {
+		if safeNoCreate {
+			if closeErr := options.Receipt.recordPublicCreateIntent(id, false); closeErr != nil {
+				result = nil
+				retErr = errors.Join(retErr, closeErr)
+			}
+		}
+	}()
 	query := url.Values{"runtimeId": {id}, "requestId": {uuid.NewString()}}
 	if err := options.Receipt.record(id, ""); err != nil {
 		return nil, err
@@ -529,6 +542,7 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		timeout = 45 * time.Second
 	}
 	postCtx, cancelPost := allocationReceiptContext(ctx, timeout)
+	safeNoCreate = false
 	postErr := c.publicRequestWithReceipt(postCtx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op, options.Receipt)
 	cancelPost()
 	if err := postErr; err != nil {
@@ -536,12 +550,15 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		if errors.As(err, &apiErr) && !apiErr.unstructuredBody && !errors.Is(err, ErrInvalidAllocationReply) &&
 			((apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
 				(options.Receipt.canReview() && apiErr.publicUnavailable && errors.Is(err, ErrNoCapacity))) {
+			safeNoCreate = true
 			return nil, err
 		}
 		if options.Receipt.canReview() {
 			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
 		}
-		return nil, c.abandonPublicCreate(token, id, op, err)
+		cleanupErr := c.abandonPublicCreate(token, id, op, err)
+		safeNoCreate = !errors.Is(cleanupErr, ErrRuntimeCleanupUnconfirmed)
+		return nil, cleanupErr
 	}
 	// 只要非明确失败的回执且携带后台操作名（含同步 done=true 完成路径），均须落盘操作名，
 	// 防止紧随其后的取消、最终一致性 404 或连接属性不全转入复核时缺失 claim.Operation 而跳过 PublicOperationPending 防护。
@@ -558,22 +575,29 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		if options.Receipt.canReview() {
 			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
 		}
-		return nil, c.abandonPublicCreate(token, id, op, err)
+		cleanupErr := c.abandonPublicCreate(token, id, op, err)
+		safeNoCreate = !errors.Is(cleanupErr, ErrRuntimeCleanupUnconfirmed)
+		return nil, cleanupErr
 	}
 	op, err := c.waitPublicOperation(ctx, token, op)
 	if err != nil {
 		if options.Receipt.canReview() {
 			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
 		}
-		return nil, c.abandonPublicCreate(token, id, op, err)
+		cleanupErr := c.abandonPublicCreate(token, id, op, err)
+		safeNoCreate = !errors.Is(cleanupErr, ErrRuntimeCleanupUnconfirmed)
+		return nil, cleanupErr
 	}
 	if op.Error != nil {
 		if !op.hasValidError() {
 			if options.Receipt.canReview() {
 				return nil, errors.Join(ErrInvalidAllocationReply, ErrRuntimeCleanupUnconfirmed)
 			}
-			return nil, c.abandonPublicCreate(token, id, op, ErrInvalidAllocationReply)
+			cleanupErr := c.abandonPublicCreate(token, id, op, ErrInvalidAllocationReply)
+			safeNoCreate = !errors.Is(cleanupErr, ErrRuntimeCleanupUnconfirmed)
+			return nil, cleanupErr
 		}
+		safeNoCreate = true
 		return nil, op.operationError()
 	}
 	var runtime publicRuntime
@@ -581,14 +605,18 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		if options.Receipt.canReview() {
 			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
 		}
-		return nil, c.abandonPublicCreate(token, id, op, err)
+		cleanupErr := c.abandonPublicCreate(token, id, op, err)
+		safeNoCreate = !errors.Is(cleanupErr, ErrRuntimeCleanupUnconfirmed)
+		return nil, cleanupErr
 	}
 	assignment, err := runtime.assignment()
 	if err != nil || assignment.Endpoint != id || assignment.Accelerator != spec.Accelerator || assignment.RuntimeProxyInfo.URL == "" || assignment.RuntimeProxyInfo.Token == "" || assignment.RuntimeProxyInfo.TokenExpiresInSeconds <= 0 {
 		if options.Receipt.canReview() {
 			return nil, ErrRuntimeCleanupUnconfirmed
 		}
-		return nil, c.abandonPublicCreate(token, id, op, errors.New("Colab 新运行时的标识、加速器或连接信息与请求不符"))
+		cleanupErr := c.abandonPublicCreate(token, id, op, errors.New("Colab 新运行时的标识、加速器或连接信息与请求不符"))
+		safeNoCreate = !errors.Is(cleanupErr, ErrRuntimeCleanupUnconfirmed)
+		return nil, cleanupErr
 	}
 	return &AssignResult{
 		Endpoint:         id,

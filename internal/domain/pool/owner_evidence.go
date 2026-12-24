@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -214,6 +215,34 @@ func (s *Service) unlocatedWinners(ctx context.Context, nodes []NodeOut) ([]Unlo
 	const maxUnlocatedWinners = 100
 	out := make([]UnlocatedWinner, 0, min(len(notices), maxUnlocatedWinners))
 	seen := map[[2]string]bool{}
+	// Public create intents survive process exit, finite tasks, and the
+	// seven-day audit notice window. They are never cleared just because a
+	// legacy inventory does not yet contain the asynchronous runtime.
+	if s.effectiveMode(ctx) == core.ModeLive {
+		rows, err := s.store.Reader().QueryContext(ctx, `SELECT l.account_id,l.runtime_id,l.updated_at,COALESCE(a.alias,'')
+            FROM colab_public_runtime_links l JOIN accounts a ON a.id=l.account_id
+            WHERE l.pending_create=1 ORDER BY l.updated_at DESC,l.runtime_id LIMIT ?`, maxUnlocatedWinners)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var n UnlocatedWinner
+			if err := rows.Scan(&n.AccountID, &n.Endpoint, &n.CreatedAt, &n.AccountAlias); err != nil {
+				return nil, err
+			}
+			n.NoticeID = "pci-" + n.Endpoint
+			n.SourceType = "public_create_intent"
+			n.Phase = "unknown_create"
+			n.Kind = "public"
+			out = append(out, n)
+			seen[[2]string{n.AccountID, n.Endpoint}] = true
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		rows.Close()
+	}
 	for _, n := range notices {
 		if len(out) >= maxUnlocatedWinners {
 			break
@@ -269,6 +298,51 @@ func (s *Service) acknowledgeWinner(ctx context.Context, id string) error {
 			return err
 		}
 		now := s.nowUTC()
+		if strings.HasPrefix(id, "pci-") {
+			if mode != core.ModeLive {
+				return ErrNodeNotFound
+			}
+			rtID := strings.TrimPrefix(id, "pci-")
+			if !strings.HasPrefix(rtID, "nexus-") || !isRealCloudEndpoint(rtID) {
+				return ErrNodeNotFound
+			}
+			// An acknowledgement is an operator's explicit manual review,
+			// not a stop request. Don't allow it while requests may still be
+			// issuing from an active task.
+			var running bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks
+                WHERE mode='live' AND status IN ('pending','running'))`).Scan(&running); err != nil {
+				return err
+			}
+			if running {
+				return fmt.Errorf("%w: 请先停止抢卡任务并核对公开运行时", ErrNodeStateConflict)
+			}
+			var accountID string
+			err := tx.QueryRowContext(ctx, `SELECT account_id FROM colab_public_runtime_links
+                WHERE runtime_id=? AND endpoint=? AND pending_create=1`, rtID, rtID).Scan(&accountID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNodeNotFound
+			}
+			if err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE colab_public_runtime_links SET pending_create=0,updated_at=?
+                WHERE account_id=? AND runtime_id=? AND pending_create=1`, now.Format(time.RFC3339Nano), accountID, rtID)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrNodeNotFound
+			}
+			if err := writeAuditInTx(ctx, tx, "admin", "pool.public_create_intent_reviewed", rtID, "ok", "管理员手动核对公开创建回执（未发送停卡请求）", map[string]any{"account_id": accountID, "mode": string(mode)}, now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 		records, err := pendingWinnerNotices(ctx, tx, string(mode), "", now)
 		if err != nil {
 			return err

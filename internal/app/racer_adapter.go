@@ -169,7 +169,7 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 			skipCardAttempts(req, racer.AcceleratorPriority(req.GPUPriority), 0, "账号连接准备未完成，未发出显卡申请")
 			return nil, normalizeAccountPrepareErr(ctx, clientErr)
 		}
-		allocated, err = allocateWithColabClient(ctx, cli, tok, req)
+		allocated, err = allocateWithColabClientWithHooks(ctx, cli, tok, req, b.publicAllocationHooks(ctx, req.AccountID))
 	}
 	if err == nil && allocated != nil && allocated.GPUType == "A100" {
 		b.measureAllocatedA100(ctx, req, profile, allocated)
@@ -217,6 +217,10 @@ func normalizeAccountPrepareErr(ctx context.Context, err error) error {
 }
 
 func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string, req racer.AllocateRequest) (*racer.AllocateResult, error) {
+	return allocateWithColabClientWithHooks(ctx, cli, tok, req, cliAllocateHooks{})
+}
+
+func allocateWithColabClientWithHooks(ctx context.Context, cli *colab.Client, tok string, req racer.AllocateRequest, hooks cliAllocateHooks) (*racer.AllocateResult, error) {
 	ctx = colab.WithCLIAllocationShutdown(ctx, req.Shutdown)
 	accels := racer.AcceleratorPriority(req.GPUPriority)
 	var (
@@ -240,6 +244,7 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 			kind = "public"
 		}
 		claim := attempt.trackClaim(req, racer.ReviewClaim{Kind: kind, NotebookHash: nbh, Accelerator: accel})
+		attempt.receipt.PublicCreateIntent = hooks.onPublicIntent
 		assignRes, assignErr := cli.Assign(ctx, tok, colab.AssignOptions{
 			NotebookHash: nbh, Variant: "GPU", Accelerator: accel, HighMem: false, Receipt: &attempt.receipt,
 		})
@@ -254,6 +259,18 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 			}
 			// 即使同毫秒 ctx 恰好已被其他胜出路取消，也必须返回已拿到的 assignRes 交由上层立刻补释并计入重复释放统计！
 			req.WebRound.Assigned(req.AccountID, assignRes.Endpoint)
+			if cli.UsesPublicAPI() && hooks.onPublicRuntime != nil {
+				pubID := strings.TrimSpace(assignRes.PublicRuntimeID)
+				if pubID == "" {
+					pubID = assignRes.Endpoint
+				}
+				if e := hooks.onPublicRuntime(assignRes.Endpoint, pubID); e != nil {
+					req.WebRound.Incomplete(req.AccountID)
+					e = errors.Join(colab.ErrRuntimeCleanupUnconfirmed, e)
+					attempt.failed(e, false)
+					return nil, e
+				}
+			}
 			if err := claim.confirm(req, assignRes.Endpoint); err != nil {
 				attempt.failed(err, false)
 				return nil, err
@@ -377,7 +394,11 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 			return false, racer.ErrInPool
 		}
 		for _, ep := range eps {
-			if pubID := strings.TrimSpace(b.lookupPublicRuntimeID(ctx, req.AccountID, ep)); pubID != "" && strings.EqualFold(pubID, targetEP) {
+			pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, ep)
+			if identityErr != nil {
+				return false, identityErr
+			}
+			if pubID != "" && strings.EqualFold(pubID, targetEP) {
 				return false, racer.ErrInPool
 			}
 		}
@@ -393,12 +414,15 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 			if err != nil {
 				return false, err
 			}
+			pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, req.ColabEndpoint)
+			if identityErr != nil {
+				return false, identityErr
+			}
 			stopErr := profile.StopAdopted(ctx, req.ColabEndpoint, email)
 			if isCLIIdentityMismatchErr(stopErr) {
 				b.EvictAccountCLICache(req.AccountID)
 				return false, stopErr
 			}
-			pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 			if pubID != "" {
 				if profile.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-") {
 					return b.deleteAndConfirmPublicRuntime(ctx, profile, req.AccountID, req.ColabEndpoint, pubID, true, stopErr)
@@ -412,7 +436,6 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 			if stopErr != nil {
 				return false, stopErr
 			}
-			b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 			return true, nil
 		}
 	}

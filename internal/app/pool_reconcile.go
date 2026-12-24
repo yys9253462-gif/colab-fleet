@@ -20,7 +20,11 @@ func (b *colabRuntimeBridge) ConfirmRuntimeAbsent(ctx context.Context, accountID
 		return false, err
 	}
 	if profile != nil {
-		if pubID := b.lookupPublicRuntimeID(ctx, accountID, endpoint); pubID != "" {
+		pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, accountID, endpoint)
+		if identityErr != nil {
+			return false, identityErr
+		}
+		if pubID != "" {
 			if profile.QuotaProject() == "" {
 				return false, fmt.Errorf("云端实例关联公开运行时 %s，但账号当前缺少有效配额项目，无法确认已离线", pubID)
 			}

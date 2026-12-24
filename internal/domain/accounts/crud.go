@@ -332,6 +332,11 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			return scanErr
 		}
 		emailChanged := input.Email != nil && !strings.EqualFold(strings.TrimSpace(*input.Email), strings.TrimSpace(email))
+		if emailChanged || len(input.CredentialsJSON) > 0 {
+			if err := checkPendingPublicCreateTx(ctx, tx, accountID); err != nil {
+				return err
+			}
+		}
 		if cliManaged && (len(input.CredentialsJSON) > 0 || emailChanged) {
 			return fmt.Errorf("%w：CLI 账号身份由原生授权环境管理", ErrConflict)
 		}

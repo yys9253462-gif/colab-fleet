@@ -43,14 +43,15 @@ type ReviewSnapshot struct {
 	BillingConflict error    `json:"-"` // 仅区分本轮清单少列和空清单仍在计费，不保存上游错误。
 	Registered      []string `json:"-"` // 当前账号显卡池已登记的端点，仅用于同步基线、避免重复认领。
 
-	BoundClaims []ReviewClaim `json:"-"` // 与 Owned 一一对应，持久化后才能入池或退卡。
-	Owner       string        // 登记身份的不可逆摘要，重绑其他账号时不能继承所有权。
-	Kind        string
-	Endpoints   []string
-	Rate        float64
-	Uncertain   bool
-	UsageLagged bool              `json:"-"` // 官方命令行用量滞后于会话清单时为真，禁止据此直接解除待核对隔离或充当稳定基线证据。
-	Owned       []*AllocateResult `json:"-"`
+	ClosedPublicRuntimeIDs []string      `json:"-"`
+	BoundClaims            []ReviewClaim `json:"-"` // 与 Owned 一一对应，持久化后才能入池或退卡。
+	Owner                  string        // 登记身份的不可逆摘要，重绑其他账号时不能继承所有权。
+	Kind                   string
+	Endpoints              []string
+	Rate                   float64
+	Uncertain              bool
+	UsageLagged            bool              `json:"-"` // 官方命令行用量滞后于会话清单时为真，禁止据此直接解除待核对隔离或充当稳定基线证据。
+	Owned                  []*AllocateResult `json:"-"`
 
 	// 仅进程内存传递的新鲜预检快照（严禁序列化进 review_json），供同轮并发批组 10 秒内免重复冷启复用。
 	VerifiedAt    time.Time                         `json:"-"`

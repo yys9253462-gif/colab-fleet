@@ -288,6 +288,8 @@ func TestCL64_B03_09_AdoptedCLIReleaseWithDoubleCheckDisabled(t *testing.T) {
 
 	var deleteHits atomic.Int32
 	var getAbsentHits atomic.Int32
+	var remainsOnline atomic.Bool
+	remainsOnline.Store(true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -302,6 +304,10 @@ func TestCL64_B03_09_AdoptedCLIReleaseWithDoubleCheckDisabled(t *testing.T) {
 			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1beta/runtimes/"+pubID:
 			getAbsentHits.Add(1)
+			if remainsOnline.Load() {
+				_, _ = w.Write([]byte(`{"name":"runtimes/nexus-cl64-adopted-rt","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"G4"}}`))
+				return
+			}
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"not found"}}`))
 		default:
@@ -347,9 +353,33 @@ func TestCL64_B03_09_AdoptedCLIReleaseWithDoubleCheckDisabled(t *testing.T) {
 	if deleteHits.Load() != 1 || getAbsentHits.Load() != 0 {
 		t.Fatalf("期望执行 1 次 DELETE 且 0 次 404 核验：delete=%d getAbsent=%d", deleteHits.Load(), getAbsentHits.Load())
 	}
-	if left := bridge.lookupPublicRuntimeID(t.Context(), "acc-cli-rt", adoptedEP); left != "" {
-		t.Fatalf("释放成功后应清理旁路映射，实际残留=%q", left)
+	if left := bridge.lookupPublicRuntimeID(t.Context(), "acc-cli-rt", adoptedEP); left != pubID {
+		t.Fatalf("unchecked deletion lost identity: %q", left)
 	}
+	// New bridge and no sidecar: only the persisted database identity remains.
+	sidecarPath := filepath.Join(dir, cliPublicRuntimesSidecarName)
+	if err := os.Remove(sidecarPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	bridge = newColabRuntimeBridge(app.Store, app.Vault, app.Accounts, app.Tunnels)
+	if left := bridge.lookupPublicRuntimeID(t.Context(), "acc-cli-rt", adoptedEP); left != pubID {
+		t.Fatalf("restart lost public identity: %q", left)
+	}
+	req := pool.ReleaseRuntimeRequest{Mode: "live", AccountID: "acc-cli-rt", NodeID: "node-cl64-adopted", ColabEndpoint: adoptedEP, EnforceDoubleCheck: true}
+	if yes, err := bridge.ReleaseRuntime(t.Context(), req); yes || err == nil {
+		t.Fatalf("DELETE accepted but runtime still online verified=%v err=%v", yes, err)
+	}
+	if left := bridge.lookupPublicRuntimeID(t.Context(), "acc-cli-rt", adoptedEP); left != pubID {
+		t.Fatalf("lost unverified identity %q", left)
+	}
+	remainsOnline.Store(false)
+	if yes, err := bridge.ReleaseRuntime(t.Context(), req); !yes || err != nil {
+		t.Fatalf("final structured 404 verified=%v err=%v", yes, err)
+	}
+	if left := bridge.lookupPublicRuntimeID(t.Context(), "acc-cli-rt", adoptedEP); left != "" {
+		t.Fatalf("verified delete retained active mapping %q", left)
+	}
+
 }
 
 // TestCL64_B03_12_LoadTunnelOptsForceRefreshKeepsKnownNameAndVerifiesPublicOnline 验证 B03-12：

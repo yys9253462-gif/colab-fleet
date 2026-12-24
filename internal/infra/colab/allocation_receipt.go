@@ -28,15 +28,16 @@ type CLIPreflightSnapshot struct {
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
 	// 仅不限轮数的抢卡任务启用。创建前落盘身份线索，失败必须阻断创建。
-	ReviewEndpoints     []string                               `json:"-"`
-	ReviewRate          float64                                `json:"-"`
-	Preflight           *CLIPreflightSnapshot                  `json:"-"`
-	RouteLatencyMs      int                                    `json:"-"`
-	RecordClaim         func(endpoint, operation string) error `json:"-"`
-	LateReleases        []CLIListedSession                     `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
-	CleanupWarning      string                                 // 归属确认之外的额外风险，不包含实例标识
-	StopRetry           bool                                   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
-	TimedOut            bool                                   // 已发出的 CLI 分配超时，核对结果另行判定
+	ReviewEndpoints     []string                                   `json:"-"`
+	ReviewRate          float64                                    `json:"-"`
+	Preflight           *CLIPreflightSnapshot                      `json:"-"`
+	RouteLatencyMs      int                                        `json:"-"`
+	RecordClaim         func(endpoint, operation string) error     `json:"-"`
+	PublicCreateIntent  func(runtimeID string, pending bool) error `json:"-"`
+	LateReleases        []CLIListedSession                         `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
+	CleanupWarning      string                                     // 归属确认之外的额外风险，不包含实例标识
+	StopRetry           bool                                       // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
+	TimedOut            bool                                       // 已发出的 CLI 分配超时，核对结果另行判定
 	Started             bool
 	HTTPStatus          int
 	HTTPComplete        bool   // 创建回执状态码和响应体均读取完整；仅看到响应头不能确定拒绝。
@@ -107,6 +108,24 @@ func (r *AllocationReceipt) record(endpoint, operation string) error {
 	if err := r.RecordClaim(endpoint, operation); err != nil {
 		r.StopRetry = true
 		if !r.Started && (errors.Is(err, ErrAllocationSuspended) || errors.Is(err, ErrAllocationClaimBusy)) {
+			return err
+		}
+		return errors.Join(ErrRuntimeCleanupUnconfirmed, err)
+	}
+	return nil
+}
+
+// recordPublicCreateIntent is independent of review checkpoints so finite
+// requests are protected from a response being lost or the process exiting.
+func (r *AllocationReceipt) recordPublicCreateIntent(runtimeID string, pending bool) error {
+	if r == nil || r.PublicCreateIntent == nil {
+		return nil
+	}
+	if err := r.PublicCreateIntent(runtimeID, pending); err != nil {
+		r.StopRetry = true
+		// A rejected gate proves this POST has not started. It does not
+		// create a second unknown receipt for the account.
+		if pending && errors.Is(err, ErrAllocationClaimBusy) {
 			return err
 		}
 		return errors.Join(ErrRuntimeCleanupUnconfirmed, err)

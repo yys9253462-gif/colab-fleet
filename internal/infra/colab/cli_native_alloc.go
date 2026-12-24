@@ -1274,6 +1274,20 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 	beforePersist sessionBeforePersistFunc,
 ) (session *CLIListedSession, sentPost bool, fallback bool, outToken string, err error) {
 	defer lease.release()
+	var intentID string
+	defer func() {
+		// sentPost=false is the existing definitive no-allocation contract
+		// (including successful verified cleanup); retain unknown/successful
+		// intents for bridge adoption or explicit reconciliation.
+		if intentID != "" && !sentPost {
+			if closeErr := receipt.recordPublicCreateIntent(intentID, false); closeErr != nil {
+				session = nil
+				sentPost = true
+				fallback = false
+				err = errors.Join(err, closeErr)
+			}
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, false, false, token, err
 	}
@@ -1367,6 +1381,10 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 		return op, sent, sentAt, postCtxErr, postErr
 	}
 
+	if err := receipt.recordPublicCreateIntent(runtimeID, true); err != nil {
+		return nil, false, false, token, err
+	}
+	intentID = runtimeID
 	if err := receipt.record(runtimeID, ""); err != nil {
 		return nil, false, false, token, err
 	}
@@ -1387,7 +1405,15 @@ func (p *CLIProfile) nativeAssignSessionAsync(
 			return nil, false, false, token, rErr
 		}
 		token = refreshed
+		if closeErr := receipt.recordPublicCreateIntent(intentID, false); closeErr != nil {
+			return nil, true, false, token, closeErr
+		}
+		intentID = ""
 		runtimeID = "nexus-" + uuid.NewString()
+		if err := receipt.recordPublicCreateIntent(runtimeID, true); err != nil {
+			return nil, false, false, token, err
+		}
+		intentID = runtimeID
 		if err := receipt.record(runtimeID, ""); err != nil {
 			return nil, false, false, token, err
 		}

@@ -97,7 +97,7 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			preflightUncertain = true
 		}
 		priorEndpoints, baseClaimed := buildPublicOpKnownSets(req, &out)
-		checkOp := func(opCtx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error) {
+		claimedEndpoints := func() map[string]string {
 			claimed := make(map[string]string, len(baseClaimed)+len(out.Owned))
 			for ep, tag := range baseClaimed {
 				claimed[ep] = tag
@@ -114,21 +114,43 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 					claimed[ep] = tag
 				}
 			}
-			return profile.CheckPublicOperationWithKnown(opCtx, opName, runtimeID, priorEndpoints, claimed)
+			return claimed
 		}
+		checkOp := func(opCtx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error) {
+			return profile.CheckPublicOperationWithKnown(opCtx, opName, runtimeID, priorEndpoints, claimedEndpoints())
+		}
+		readRuntime := func(opCtx context.Context, runtimeID string) (*colab.ListedAssignment, error) {
+			return profile.ReadPublicRuntimeWithKnown(opCtx, runtimeID, priorEndpoints, claimedEndpoints())
+		}
+		var identityErr error
 		if err = reviewCLIWithOpChecker(ctx, req, &out, rows, info, cliPublicOpChecker{
 			checkOp:       checkOp,
+			readRuntime:   readRuntime,
 			confirmAbsent: profile.ConfirmPublicRuntimeAbsent,
 			rememberPubID: func(ep, rtID string) {
-				b.rememberPublicRuntimeID(ctx, req.AccountID, ep, rtID)
+				if e := b.rememberPublicRuntimeID(ctx, req.AccountID, ep, rtID); e != nil {
+					identityErr = errors.Join(identityErr, e)
+					out.Uncertain = true
+				}
 			},
 			lookupPubID: func(ep string) string {
-				return b.lookupPublicRuntimeID(ctx, req.AccountID, ep)
+				id, e := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, ep)
+				if e != nil {
+					identityErr = errors.Join(identityErr, e)
+					out.Uncertain = true
+				}
+				return id
 			},
 			localSessions:      localSnap,
 			preflightUncertain: preflightUncertain,
 		}); err != nil {
 			return out, err
+		}
+		if identityErr != nil {
+			// Do not expose recovered cards for release using incomplete
+			// identity evidence or an unpersisted mapping.
+			out.Owned = nil
+			return out, identityErr
 		}
 		if !out.Uncertain && !out.UsageLagged && info != nil && !info.BalanceUnavailable {
 			out.VerifiedAt = time.Now().UTC()
@@ -139,6 +161,35 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 		}
 	} else if err = reviewWeb(ctx, cli, token, req, &out); err != nil {
 		return out, err
+	}
+	// Persist terminal evidence or a recovered public runtime before the
+	// task is allowed to act on the review; a failed write stays uncertain.
+	for _, id := range out.ClosedPublicRuntimeIDs {
+		if strings.HasPrefix(id, "nexus-") {
+			if e := b.setPublicCreateIntent(ctx, req.AccountID, id, false); e != nil {
+				out.Uncertain = true
+				return out, e
+			}
+		}
+	}
+	if profile == nil && cli.UsesPublicAPI() {
+		for _, card := range out.Owned {
+			if card != nil && strings.HasPrefix(card.ColabEndpoint, "nexus-") {
+				if e := b.rememberPublicRuntimeID(ctx, req.AccountID, card.ColabEndpoint, card.ColabEndpoint); e != nil {
+					out.Uncertain = true
+					out.Owned = nil
+					return out, e
+				}
+			}
+		}
+		for _, cl := range req.Claims {
+			if !cl.Resolved && strings.HasPrefix(cl.Endpoint, "nexus-") && inRegistered(&out, cl.Endpoint) {
+				if e := b.rememberPublicRuntimeID(ctx, req.AccountID, cl.Endpoint, cl.Endpoint); e != nil {
+					out.Uncertain = true
+					return out, e
+				}
+			}
+		}
 	}
 	// 本地登记仅用于归属保护。派发前的清单必须与云端可见实例一一对应。
 	slices.Sort(out.Endpoints)
@@ -302,28 +353,34 @@ func registeredHasPublicRuntimeID(registered []string, pubID string, lookup func
 }
 
 func matchCLIRowToClaim(req racer.ReviewRequest, used []bool, row colab.CLIListedSession, lookupPubID func(string) string) int {
-	return slices.IndexFunc(req.Claims, func(c racer.ReviewClaim) bool {
+	for i, c := range req.Claims {
+		if i < len(used) && used[i] {
+			continue
+		}
 		if c.Resolved || c.Kind != "cli" {
-			return false
+			continue
 		}
 		if c.Endpoint != "" {
 			if strings.EqualFold(strings.TrimSpace(c.Endpoint), strings.TrimSpace(row.Endpoint)) && (row.Name == "" || c.Name == "" || row.Name == c.Name) {
-				return true
+				return i
 			}
 			// 异步公开接口创建中途若线索曾暂记 nexus- 运行时编号，而云端实际返回真实隧道端点，
 			// 唯一 UUID 会话名精确命中或旁路映射一致时允许认领。
 			if strings.HasPrefix(strings.TrimSpace(c.Endpoint), "nexus-") {
 				if row.Name != "" && row.Name == c.Name {
-					return true
+					return i
 				}
 				if lookupPubID != nil && strings.EqualFold(strings.TrimSpace(lookupPubID(row.Endpoint)), strings.TrimSpace(c.Endpoint)) {
-					return true
+					return i
 				}
 			}
-			return false
+			continue
 		}
-		return row.Name != "" && row.Name == c.Name
-	})
+		if row.Name != "" && row.Name == c.Name {
+			return i
+		}
+	}
+	return -1
 }
 
 // buildPublicOpKnownSets 为 CheckPublicOperationWithKnown 构造已知老卡与已占端点集合。
@@ -362,6 +419,7 @@ func cliUsageLagged(info *colab.CCUInfo, rowCount int) bool {
 
 type cliPublicOpChecker struct {
 	checkOp            func(ctx context.Context, opName, runtimeID string) (colab.PublicOperationStatus, *colab.ListedAssignment, error)
+	readRuntime        func(ctx context.Context, runtimeID string) (*colab.ListedAssignment, error)
 	confirmAbsent      func(ctx context.Context, runtimeID string) (bool, error)
 	rememberPubID      func(endpoint, runtimeID string)
 	lookupPubID        func(endpoint string) string
@@ -422,7 +480,7 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 		if inRegistered(out, row.Endpoint) {
 			if idx := matchCLIRowToClaim(req, used, row, checker.lookupPubID); idx >= 0 && !used[idx] {
 				origEP := strings.TrimSpace(req.Claims[idx].Endpoint)
-				if strings.HasPrefix(origEP, "nexus-") && !strings.EqualFold(origEP, strings.TrimSpace(row.Endpoint)) && checker.rememberPubID != nil {
+				if strings.HasPrefix(origEP, "nexus-") && checker.rememberPubID != nil {
 					checker.rememberPubID(row.Endpoint, origEP)
 				}
 				used[idx] = true
@@ -449,7 +507,7 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 		// 若线索此前暂记了公开异步运行时编号（nexus-*），在清单经会话名认领到真实隧道端点时，
 		// 必须同步回填端点→公开运行时编号映射，确保后续释放与兜底回收不丢失公开运行时身份。
 		origEP := strings.TrimSpace(req.Claims[i].Endpoint)
-		if strings.HasPrefix(origEP, "nexus-") && !strings.EqualFold(origEP, strings.TrimSpace(row.Endpoint)) && checker.rememberPubID != nil {
+		if strings.HasPrefix(origEP, "nexus-") && checker.rememberPubID != nil {
 			checker.rememberPubID(row.Endpoint, origEP)
 		}
 		used[i] = true
@@ -466,12 +524,8 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 		return (a != "" && slices.Contains(out.Endpoints, a)) || (b != "" && slices.Contains(out.Endpoints, b))
 	}
 	for i, c := range req.Claims {
-		if used[i] || c.Resolved || c.Kind != "cli" || strings.TrimSpace(c.Operation) == "" {
+		if used[i] || c.Resolved || c.Kind != "cli" {
 			continue
-		}
-		if checker.checkOp == nil {
-			out.Uncertain = true
-			break
 		}
 		claimEP := strings.TrimSpace(c.Endpoint)
 		runtimeID := claimEP
@@ -480,12 +534,41 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 				runtimeID = pub
 			}
 		}
-		state, item, opErr := checker.checkOp(ctx, c.Operation, runtimeID)
+		missingOperation := strings.TrimSpace(c.Operation) == ""
+		var state colab.PublicOperationStatus
+		var item *colab.ListedAssignment
+		var opErr error
+		if missingOperation {
+			// The generated runtime ID was persisted before POST. A lost
+			// response cannot be interpreted as a failed create. Only public
+			// runtime lookup can recover it; even a direct 404 is not terminal
+			// proof of an unknown create still pending on Google's side.
+			if !strings.HasPrefix(runtimeID, "nexus-") {
+				continue
+			}
+			if checker.readRuntime == nil {
+				out.Uncertain = true
+				continue
+			}
+			item, opErr = checker.readRuntime(ctx, runtimeID)
+			if opErr != nil || item == nil {
+				out.Uncertain = true
+				continue
+			}
+			state = colab.PublicOperationStatusSucceeded
+		} else {
+			if checker.checkOp == nil {
+				out.Uncertain = true
+				continue
+			}
+			state, item, opErr = checker.checkOp(ctx, c.Operation, runtimeID)
+		}
 		if opErr != nil {
 			if isPublicOperationNotFoundErr(opErr) && !withinPublicOpConsistencyWindow(c, time.Now().UTC()) &&
 				runtimeID != "" && !inOriginal(req, runtimeID) && !inOriginal(req, claimEP) && checker.confirmAbsent != nil {
 				absent, absErr := checker.confirmAbsent(ctx, runtimeID)
 				if absErr == nil && absent && !endpointListed(claimEP, runtimeID) {
+					out.ClosedPublicRuntimeIDs = append(out.ClosedPublicRuntimeIDs, runtimeID)
 					continue
 				}
 			}
@@ -494,6 +577,9 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 		}
 		switch state {
 		case colab.PublicOperationStatusFailed:
+			if runtimeID != "" {
+				out.ClosedPublicRuntimeIDs = append(out.ClosedPublicRuntimeIDs, runtimeID)
+			}
 			continue
 		case colab.PublicOperationStatusPending:
 			out.Uncertain = true
@@ -512,7 +598,7 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 				// 若该异步卡已被提前纳管入池（位于 out.Registered 或其旁路映射指向同一公开运行时编号），
 				// 同步补齐旁路映射并消费线索，绝不纳入 out.Owned 也不因与 Baseline 重叠误置 Uncertain 死锁。
 				if inRegistered(out, item.Endpoint) || registeredHasPublicRuntimeID(out.Registered, pubID, checker.lookupPubID) {
-					if pubID != "" && checker.rememberPubID != nil && !strings.HasPrefix(strings.TrimSpace(item.Endpoint), "nexus-") {
+					if pubID != "" && checker.rememberPubID != nil {
 						checker.rememberPubID(item.Endpoint, pubID)
 					}
 					if inRegistered(out, item.Endpoint) && !slices.Contains(out.Endpoints, item.Endpoint) {
@@ -565,6 +651,8 @@ func reviewCLIWithOpChecker(ctx context.Context, req racer.ReviewRequest, out *r
 			// 窗口内或清单仍可见时保持 Uncertain，超窗且结构化 404 时安全收敛防止永久卡死。
 			if runtimeID == "" || withinPublicOpConsistencyWindow(c, time.Now().UTC()) || endpointListed(claimEP, runtimeID) {
 				out.Uncertain = true
+			} else {
+				out.ClosedPublicRuntimeIDs = append(out.ClosedPublicRuntimeIDs, runtimeID)
 			}
 		default:
 			out.Uncertain = true
@@ -738,7 +826,10 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 				return err
 			}
 			if item == nil {
-				if claim.Operation == "" {
+				if strings.TrimSpace(claim.Operation) == "" {
+					// An absent GET cannot prove a create with a missing
+					// operation response has finished. Keep the claim open.
+					out.Uncertain = true
 					continue
 				}
 				state, e := cli.PublicOperationState(ctx, token, claim.Operation)
@@ -751,6 +842,7 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 							return recheckErr
 						}
 						if recheckItem == nil {
+							out.ClosedPublicRuntimeIDs = append(out.ClosedPublicRuntimeIDs, claim.Endpoint)
 							continue
 						}
 						item = recheckItem
@@ -760,6 +852,7 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 				} else {
 					switch state {
 					case colab.PublicOperationStatusFailed:
+						out.ClosedPublicRuntimeIDs = append(out.ClosedPublicRuntimeIDs, claim.Endpoint)
 						continue
 					case colab.PublicOperationStatusPending:
 						out.Uncertain = true
@@ -777,6 +870,8 @@ func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, re
 							// 超窗且清单亦未见时允许结合引擎稳定空读收敛，防止已删实例永久死锁隔离。
 							if seen[claim.Endpoint] || withinPublicOpConsistencyWindow(claim, time.Now().UTC()) {
 								out.Uncertain = true
+							} else {
+								out.ClosedPublicRuntimeIDs = append(out.ClosedPublicRuntimeIDs, claim.Endpoint)
 							}
 							continue
 						}

@@ -219,7 +219,7 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 			return nil, PoolStats{}, scanErr
 		}
 		node.ServerNow = serverNowISO
-		if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan") &&
+		if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan" || (node.Status == "stopped" && !node.VerifiedStopped)) &&
 			node.CUPerHour > 0 && node.AccountID != nil && *node.AccountID != "" {
 			if detail, ok := runwayOverview.AccountDetails[*node.AccountID]; ok && detail.CurrentRunwayHours != nil {
 				v := *detail.CurrentRunwayHours
@@ -251,7 +251,7 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 		case "orphan":
 			stats.OrphanNodes++
 		}
-		if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan") && node.CUPerHour > 0 {
+		if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan" || (node.Status == "stopped" && !node.VerifiedStopped)) && node.CUPerHour > 0 {
 			stats.ActiveBillingNodes++
 			stats.TotalBurnRatePerHr += node.CUPerHour
 		}
@@ -383,7 +383,7 @@ func (s *Service) getNodeSnapshot(ctx context.Context, nodeID string) (NodeOut, 
 	applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], node.Mode)
 	now := s.nowUTC()
 	node.ServerNow = now.Format(time.RFC3339)
-	if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan") &&
+	if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan" || (node.Status == "stopped" && !node.VerifiedStopped)) &&
 		node.CUPerHour > 0 && node.AccountID != nil && *node.AccountID != "" {
 		if runwayOverview, rErr := ledger.ComputePoolRunwayOverview(ctx, s.store.Reader(), node.Mode, now); rErr == nil {
 			if detail, ok := runwayOverview.AccountDetails[*node.AccountID]; ok && detail.CurrentRunwayHours != nil {

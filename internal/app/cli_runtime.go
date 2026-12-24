@@ -244,15 +244,16 @@ func (b *colabRuntimeBridge) withPublicRuntimeSidecarLock(dir string, fn func())
 	fn()
 }
 
-func (b *colabRuntimeBridge) rememberPublicRuntimeID(ctx context.Context, accountID, endpoint, publicRuntimeID string) {
-	if b == nil {
-		return
+func (b *colabRuntimeBridge) rememberPublicRuntimeID(ctx context.Context, accountID, endpoint, publicRuntimeID string) error {
+	acc, ep, rtID := strings.TrimSpace(accountID), strings.TrimSpace(endpoint), strings.TrimSpace(publicRuntimeID)
+	if b == nil || acc == "" || ep == "" || rtID == "" {
+		return errors.New("invalid public runtime identity")
 	}
-	acc := strings.TrimSpace(accountID)
-	ep := strings.TrimSpace(endpoint)
-	rtID := strings.TrimSpace(publicRuntimeID)
-	if acc == "" || ep == "" || rtID == "" {
-		return
+	// Do not report a successful allocation until its identity is durable.
+	// The CLI sidecar is retained for native alias cleanup and compatibility,
+	// but cannot be the sole source of truth.
+	if err := b.persistPublicRuntimeIdentity(ctx, acc, ep, rtID); err != nil {
+		return fmt.Errorf("%w: cannot persist public runtime %s: %w", colab.ErrRuntimeCleanupUnconfirmed, rtID, err)
 	}
 	dir := b.lookupNativeCLIDirDetached(ctx, acc)
 	b.withPublicRuntimeSidecarLock(dir, func() {
@@ -260,72 +261,47 @@ func (b *colabRuntimeBridge) rememberPublicRuntimeID(ctx context.Context, accoun
 			b.publicRuntimeIDs = make(map[string]string)
 		}
 		b.publicRuntimeIDs[publicRuntimeCacheKey(acc, ep)] = rtID
-		// 持锁同步写入账号私有 CLI 目录旁路文件（0600 权限，防符号链接，不污染官方 sessions.json），确保跨重启仍可兜底释放。
 		if dir != "" {
 			b.updatePublicRuntimeSidecarLocked(dir, ep, rtID, false)
 		}
 	})
+	return nil
 }
 
+// Convenience for non-destructive display/telemetry callers. Release and
+// identity-sensitive review use lookupPublicRuntimeIDChecked instead.
 func (b *colabRuntimeBridge) lookupPublicRuntimeID(ctx context.Context, accountID, endpoint string) string {
-	if b == nil {
-		return ""
-	}
-	acc := strings.TrimSpace(accountID)
-	ep := strings.TrimSpace(endpoint)
-	if acc == "" || ep == "" {
-		return ""
-	}
-	key := publicRuntimeCacheKey(acc, ep)
-	b.publicRuntimeMu.Lock()
-	rtID := b.publicRuntimeIDs[key]
-	b.publicRuntimeMu.Unlock()
-	if rtID != "" {
-		return rtID
-	}
-	dir := b.lookupNativeCLIDirDetached(ctx, acc)
-	if dir != "" {
-		var resolved string
-		b.withPublicRuntimeSidecarLock(dir, func() {
-			if cached := b.publicRuntimeIDs[key]; cached != "" {
-				resolved = cached
-				return
-			}
-			if fromDisk := b.readPublicRuntimeSidecarLocked(dir, ep); fromDisk != "" {
-				if b.publicRuntimeIDs == nil {
-					b.publicRuntimeIDs = make(map[string]string)
-				}
-				b.publicRuntimeIDs[key] = fromDisk
-				resolved = fromDisk
-			}
-		})
-		if resolved != "" {
-			return resolved
-		}
-	}
-	// 当公开异步接口未返回独立隧道端点而直接以 nexus- 运行时编号作为端点时，其本身即为公开运行时编号。
-	if strings.HasPrefix(ep, "nexus-") {
-		return ep
-	}
-	return ""
+	id, _ := b.lookupPublicRuntimeIDChecked(ctx, accountID, endpoint)
+	return id
 }
 
-func (b *colabRuntimeBridge) forgetPublicRuntimeID(ctx context.Context, accountID, endpoint string) {
-	if b == nil {
-		return
+func (b *colabRuntimeBridge) forgetPublicRuntimeID(ctx context.Context, accountID, endpoint string) error {
+	rtID, err := b.lookupPublicRuntimeIDChecked(ctx, accountID, endpoint)
+	if err != nil {
+		return err
 	}
-	acc := strings.TrimSpace(accountID)
-	ep := strings.TrimSpace(endpoint)
-	if acc == "" || ep == "" {
-		return
+	return b.forgetPublicRuntimeIDIfMatch(ctx, accountID, endpoint, rtID)
+}
+
+func (b *colabRuntimeBridge) forgetPublicRuntimeIDIfMatch(ctx context.Context, accountID, endpoint, expectedID string) error {
+	acc, ep := strings.TrimSpace(accountID), strings.TrimSpace(endpoint)
+	if b == nil || acc == "" || ep == "" || expectedID == "" {
+		return nil
+	}
+	if err := b.retirePublicRuntimeIdentity(ctx, acc, ep, expectedID); err != nil {
+		return err
 	}
 	dir := b.lookupNativeCLIDirDetached(ctx, acc)
 	b.withPublicRuntimeSidecarLock(dir, func() {
-		delete(b.publicRuntimeIDs, publicRuntimeCacheKey(acc, ep))
-		if dir != "" {
+		key := publicRuntimeCacheKey(acc, ep)
+		if b.publicRuntimeIDs[key] == expectedID {
+			delete(b.publicRuntimeIDs, key)
+		}
+		if dir != "" && b.readPublicRuntimeSidecarLocked(dir, ep) == expectedID {
 			b.updatePublicRuntimeSidecarLocked(dir, ep, "", true)
 		}
 	})
+	return nil
 }
 
 func (b *colabRuntimeBridge) readPublicRuntimeSidecar(dir, endpoint string) string {
@@ -756,15 +732,23 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 }
 
 type cliAllocateHooks struct {
-	onPublicRuntime func(endpoint, publicRuntimeID string)
+	onPublicRuntime func(endpoint, publicRuntimeID string) error
+	onPublicIntent  func(runtimeID string, pending bool) error
+}
+
+func (b *colabRuntimeBridge) publicAllocationHooks(ctx context.Context, accountID string) cliAllocateHooks {
+	return cliAllocateHooks{
+		onPublicRuntime: func(endpoint, runtimeID string) error {
+			return b.rememberPublicRuntimeID(ctx, accountID, endpoint, runtimeID)
+		},
+		onPublicIntent: func(runtimeID string, pending bool) error {
+			return b.setPublicCreateIntent(ctx, accountID, runtimeID, pending)
+		},
+	}
 }
 
 func (b *colabRuntimeBridge) allocateCLIWithBridge(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string) (*racer.AllocateResult, error) {
-	hooks := cliAllocateHooks{
-		onPublicRuntime: func(endpoint, publicRuntimeID string) {
-			b.rememberPublicRuntimeID(ctx, req.AccountID, endpoint, publicRuntimeID)
-		},
-	}
+	hooks := b.publicAllocationHooks(ctx, req.AccountID)
 	return allocateCLIForIdentityWithHooks(ctx, cli, req, registeredEmail, hooks)
 }
 
@@ -901,6 +885,7 @@ func allocateCLIForIdentityWithHooks(ctx context.Context, cli *colab.CLIProfile,
 		attempt.receipt.RouteLatencyMs = req.RouteLatencyMs
 		name := "nexus-" + uuid.NewString()
 		claim := attempt.trackClaim(req, racer.ReviewClaim{Kind: "cli", Name: name, Accelerator: accel})
+		attempt.receipt.PublicCreateIntent = hooks.onPublicIntent
 		var session *colab.CLIListedSession
 		var err error
 		var officialRate float64
@@ -975,10 +960,19 @@ func allocateCLIForIdentityWithHooks(ctx context.Context, cli *colab.CLIProfile,
 		if err != nil {
 			return nil, err
 		}
-		if pubID := strings.TrimSpace(session.PublicRuntimeID); pubID != "" && hooks.onPublicRuntime != nil {
-			hooks.onPublicRuntime(session.Endpoint, pubID)
-		} else if pubID := strings.TrimSpace(attempt.receipt.PublicRuntimeID); pubID != "" && hooks.onPublicRuntime != nil {
-			hooks.onPublicRuntime(session.Endpoint, pubID)
+		pubID := strings.TrimSpace(session.PublicRuntimeID)
+		if pubID == "" {
+			pubID = strings.TrimSpace(attempt.receipt.PublicRuntimeID)
+		}
+		if pubID != "" && hooks.onPublicRuntime != nil {
+			if err := hooks.onPublicRuntime(session.Endpoint, pubID); err != nil {
+				// The pre-POST claim still records the public ID. Never
+				// convert this to a successful winner or retry a different card.
+				req.WebRound.Incomplete(req.AccountID)
+				err = errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
+				attempt.failed(err, false)
+				return nil, err
+			}
 		}
 		if err := claim.confirm(req, session.Endpoint); err != nil {
 			attempt.failed(err, false)
@@ -1072,12 +1066,15 @@ func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.C
 	if err != nil {
 		return false, fmt.Errorf("%w: 无法核对显卡所属账号与端点，请先同步账号", pool.ErrStopNotVerified)
 	}
+	pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, req.ColabEndpoint)
+	if identityErr != nil {
+		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, identityErr)
+	}
 	stopErr := cli.StopAdopted(ctx, req.ColabEndpoint, email)
 	if isCLIIdentityMismatchErr(stopErr) {
 		b.EvictAccountCLICache(req.AccountID)
 		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
 	}
-	pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 	if pubID != "" {
 		if cli.QuotaProject() != "" || strings.HasPrefix(strings.TrimSpace(req.ColabEndpoint), "nexus-") {
 			var priorErr error
@@ -1096,7 +1093,6 @@ func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.C
 	if stopErr != nil {
 		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, stopErr)
 	}
-	b.forgetPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 	// cli.StopAdopted 已在单次锁内完成邮箱核验、停卡与二次用量离线复核，返回已核验停机状态。
 	return true, nil
 }

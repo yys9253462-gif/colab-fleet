@@ -351,10 +351,21 @@ func TestRecheckingUnverifiedReleaseDoesNotSettleAgain(t *testing.T) {
 	if res := env.doJSON(t, http.MethodDelete, "/api/pool/nodes/node-recheck", nil, true); res.Code != http.StatusConflict {
 		t.Fatalf("unverified release must remain available for recheck, deletion returned %d", res.Code)
 	}
+	var rate float64
+	if err := env.store.SQL.QueryRowContext(ctx, "SELECT burn_rate_per_hour FROM accounts WHERE id='acc-recheck'").Scan(&rate); err != nil || rate != 5 {
+		t.Fatalf("unverified node omitted from burn rate: %v err=%v", rate, err)
+	}
+	_, stats, err := env.svc.ListNodes(ctx, "", "")
+	if err != nil || stats.ActiveBillingNodes != 1 || stats.TotalBurnRatePerHr != 5 {
+		t.Fatalf("unverified billing node missing: %+v err=%v", stats, err)
+	}
 	env.op.releaseVerified = true
 	second, err := env.svc.StopNode(ctx, "node-recheck", StopNodeRequest{}, "test")
 	if err != nil || !second.VerifiedStopped || second.SettledCU != 0 || !strings.Contains(second.Message, "运行时已释放") {
 		t.Fatalf("confirmation must not repeat billing: %+v err=%v", second, err)
+	}
+	if err := env.store.SQL.QueryRowContext(ctx, "SELECT burn_rate_per_hour FROM accounts WHERE id='acc-recheck'").Scan(&rate); err != nil || rate != 0 {
+		t.Fatalf("verified stop did not clear burn risk: %v err=%v", rate, err)
 	}
 	var entries int
 	if err := env.store.SQL.QueryRow("SELECT COUNT(*) FROM ledger_records WHERE node_id = ?", "node-recheck").Scan(&entries); err != nil || entries != 1 {

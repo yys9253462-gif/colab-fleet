@@ -283,6 +283,40 @@ func TestS58P03ReviewCLIOperationConvergence(t *testing.T) {
 			}
 		}
 	})
+	t.Run("unknown POST response with no operation cannot close on old inventory", func(t *testing.T) {
+		const pendingID = "nexus-p03-no-operation"
+		const realEP = "gpu-g4-s-p03-no-operation"
+		if err := a.bridge.setPublicCreateIntent(ctx, accID, pendingID, true); err != nil {
+			t.Fatal(err)
+		}
+		req := racer.ReviewRequest{Mode: string(core.ModeLive), AccountID: accID, Baseline: baseline, SkipMeasure: true,
+			Claims: []racer.ReviewClaim{{Kind: "cli", Name: "nexus-no-op-session", Endpoint: pendingID, Accelerator: "G4", ObservedAt: time.Now().Add(-10 * time.Minute)}}}
+		// Explicit 404 plus an empty legacy inventory is still uncertain:
+		// an operation whose response was lost may be pending.
+		snap, err := a.bridge.ReviewAllocation(ctx, req)
+		if err != nil || !snap.Uncertain || len(snap.Owned) != 0 {
+			t.Fatalf("unknown create reconciled by empty inventory: %+v err=%v", snap, err)
+		}
+		var pending int
+		if err := a.Store.SQL.QueryRowContext(ctx, "SELECT pending_create FROM colab_public_runtime_links WHERE account_id=? AND runtime_id=? AND endpoint=?", accID, pendingID, pendingID).Scan(&pending); err != nil || pending != 1 {
+			t.Fatalf("pending intent lost pending=%d err=%v", pending, err)
+		}
+		mu.Lock()
+		rtResp[pendingID] = http.StatusOK
+		rtBodies[pendingID] = `{"name":"runtimes/nexus-p03-no-operation","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"G4","shape":"SHAPE_STANDARD"},"connectionInfo":{"endpoint":"gpu-g4-s-p03-no-operation","url":"https://runtime.example.invalid","token":"FAKE-TEST-ONLY","expireTime":"2099-01-01T00:00:00Z"}}`
+		mu.Unlock()
+		snap, err = a.bridge.ReviewAllocation(ctx, req)
+		if err != nil || len(snap.Owned) != 1 || snap.Owned[0].ColabEndpoint != realEP {
+			t.Fatalf("could not recover late public runtime: %+v err=%v", snap, err)
+		}
+		if got := a.bridge.lookupPublicRuntimeID(ctx, accID, realEP); got != pendingID {
+			t.Fatalf("late runtime identity=%q", got)
+		}
+		if err := a.Store.SQL.QueryRowContext(ctx, "SELECT pending_create FROM colab_public_runtime_links WHERE account_id=? AND runtime_id=? AND endpoint=?", accID, pendingID, pendingID).Scan(&pending); err != nil || pending != 0 {
+			t.Fatalf("located runtime still anonymous pending=%d err=%v", pending, err)
+		}
+	})
+
 }
 
 // TestS58P04ReleaseNoFalseStopRequiresPublicDeleteAndStructured404 验证审查项 P0-4（app 侧防假停机闭环）：

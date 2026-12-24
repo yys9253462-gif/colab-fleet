@@ -666,12 +666,44 @@ func (p *CLIProfile) checkPublicOperationWithKnown(
 		return state, nil, nil
 	}
 
+	item, getErr := p.readPublicRuntimeWithKnown(ctx, pubClient, token, cleanID, priorEndpoints, claimedEndpoints)
+	return PublicOperationStatusSucceeded, item, getErr
+}
+
+// ReadPublicRuntimeWithKnown recovers a pre-recorded runtime ID even when
+// the create POST response (and operation name) never arrived. It never
+// invokes a creation or deletion API; only a structured 404 means absent.
+func (p *CLIProfile) ReadPublicRuntimeWithKnown(ctx context.Context, runtimeID string, priorEndpoints map[string]bool, claimedEndpoints map[string]string) (*ListedAssignment, error) {
+	if p == nil {
+		return nil, errors.New("CLI runtime profile unavailable")
+	}
+	cleanID := strings.TrimSpace(runtimeID)
+	if !publicResourceSegment.MatchString(cleanID) {
+		return nil, ErrInvalidAllocationReply
+	}
+	hc, cleanup, err := p.buildNativeHTTPClient(nil, 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	pubClient, err := NewClient(ClientOptions{PublicV1Beta: true, BaseURL: gcpColabPublicBaseURL, QuotaProject: p.QuotaProject(), HTTPClient: hc, Timeout: 20 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	token, err := p.nativeAccessToken(ctx, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return p.readPublicRuntimeWithKnown(ctx, pubClient, token, cleanID, priorEndpoints, claimedEndpoints)
+}
+
+func (p *CLIProfile) readPublicRuntimeWithKnown(ctx context.Context, pubClient *Client, token, cleanID string, priorEndpoints map[string]bool, claimedEndpoints map[string]string) (*ListedAssignment, error) {
 	var runtime publicRuntime
 	getErr := pubClient.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+cleanID, nil, token, nil, &runtime)
 	if getErr != nil && isNativeHTTP401(getErr) {
 		refreshed, rErr := p.nativeAccessToken(ctx, nil, true)
 		if rErr != nil {
-			return PublicOperationStatusSucceeded, nil, rErr
+			return nil, rErr
 		}
 		token = refreshed
 		getErr = pubClient.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+cleanID, nil, token, nil, &runtime)
@@ -679,16 +711,16 @@ func (p *CLIProfile) checkPublicOperationWithKnown(
 	if getErr != nil {
 		var apiErr *APIError
 		if errors.As(getErr, &apiErr) && apiErr.publicNotFound {
-			return PublicOperationStatusSucceeded, nil, nil
+			return nil, nil
 		}
-		return PublicOperationStatusSucceeded, nil, classifyNativeTransportErr(ctx, nil, getErr)
+		return nil, classifyNativeTransportErr(ctx, nil, getErr)
 	}
 	item, parseErr := runtime.assignmentWithRuntimeID()
 	if parseErr != nil {
-		return PublicOperationStatusSucceeded, nil, parseErr
+		return nil, parseErr
 	}
 	if item.PublicRuntimeID != cleanID {
-		return PublicOperationStatusSucceeded, nil, errors.New("Colab 查询运行时标识不匹配")
+		return nil, errors.New("Colab 查询运行时标识不匹配")
 	}
 	if !cliEndpointValue.MatchString(item.Endpoint) {
 		item.Endpoint = cleanID
@@ -703,5 +735,5 @@ func (p *CLIProfile) checkPublicOperationWithKnown(
 		}
 		item.Endpoint, item.RuntimeProxyInfo = p.resolveTunnelEndpointForPublicRuntimeWithCtx(ctx, true, nil, token, cleanID, item, allowUniqueNew, isKnown)
 	}
-	return PublicOperationStatusSucceeded, &item, nil
+	return &item, nil
 }

@@ -576,24 +576,25 @@ func (s *Service) isAccountEligibleForStaggerWave(ctx context.Context, mode, acc
 	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var (
-		role, status              string
-		cuBalance                 float64
-		balanceReported, cli, pub bool
-		occupiedGPUs              int
+		role, status                             string
+		cuBalance                                float64
+		balanceReported, cli, pub, pendingPublic bool
+		occupiedGPUs                             int
 	)
 	err := s.store.Reader().QueryRowContext(
 		qCtx,
 		`SELECT role, status, cu_balance, `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
 		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode=?),
-		        `+accounts.OccupiedGPUCountSQL+`
-		 FROM accounts WHERE id=?`,
+		        `+accounts.OccupiedGPUCountSQL+`,
+            EXISTS(SELECT 1 FROM colab_public_runtime_links l WHERE l.account_id=accounts.id AND l.pending_create=1)
+         FROM accounts WHERE id=?`,
 		mode, mode, accID,
-	).Scan(&role, &status, &cuBalance, &balanceReported, &cli, &pub, &occupiedGPUs)
+	).Scan(&role, &status, &cuBalance, &balanceReported, &cli, &pub, &occupiedGPUs, &pendingPublic)
 	if err != nil {
-		// 仅当账号记录已不存在时踢出；瞬时读库超时维持本波放行由原有容错接管。
-		return !errors.Is(err, sql.ErrNoRows)
+		// Live 必须取得最新账户及未决创建闸门；读库失败时不继续真实申请。
+		return mode != string(core.ModeLive) && !errors.Is(err, sql.ErrNoRows)
 	}
-	if status != "active" || role == "storage" {
+	if status != "active" || role == "storage" || (mode == string(core.ModeLive) && pendingPublic) {
 		return false
 	}
 	if occupiedGPUs > 0 && (!explicitAccounts || !cli || pub) {
@@ -624,8 +625,9 @@ func (s *Service) loadEligibleAccountsWithReader(
 		ctx,
 		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
 		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode=?),
-		        `+accounts.OccupiedGPUCountSQL+`, colab_entitlements
-			 FROM accounts ORDER BY created_at ASC, id`, mode, mode,
+		        `+accounts.OccupiedGPUCountSQL+`, colab_entitlements,
+               EXISTS(SELECT 1 FROM colab_public_runtime_links l WHERE l.account_id=accounts.id AND l.pending_create=1)
+             FROM accounts ORDER BY created_at ASC, id`, mode, mode,
 	)
 	if err != nil {
 		return nil, skipped, err
@@ -650,16 +652,21 @@ func (s *Service) loadEligibleAccountsWithReader(
 
 	for rows.Next() {
 		var a candidateAccount
-		var balanceReported, managedCLI, publicGrant bool
+		var balanceReported, managedCLI, publicGrant, pendingPublic bool
 		var occupiedGPUs int
 		var entitlements string
-		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &managedCLI, &publicGrant, &occupiedGPUs, &entitlements); scanErr != nil {
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &managedCLI, &publicGrant, &occupiedGPUs, &entitlements, &pendingPublic); scanErr != nil {
 			return nil, skipped, scanErr
 		}
 		if len(filterSet) > 0 {
 			if _, ok := filterSet[a.id]; !ok {
 				continue
 			}
+		}
+		if mode == string(core.ModeLive) && pendingPublic {
+			skipped.occupied = true
+			skipped.skip(a.alias, "存在未确认的公开异步创建请求，请先在显卡池核对实例")
+			continue
 		}
 		if occupiedGPUs > 0 {
 			if len(filterSet) == 0 || vacancy == nil || !managedCLI || publicGrant {

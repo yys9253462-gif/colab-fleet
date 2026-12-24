@@ -426,7 +426,7 @@ func RecalculateAccountBurnRateInTx(ctx context.Context, tx *sql.Tx, accountID, 
 		`SELECT COALESCE(SUM(cu_per_hour), 0.0)
 		 FROM pool_nodes
 		 WHERE account_id = ? AND source_type = 'colab' AND mode = ?
-		   AND status IN ('running', 'warm', 'orphan')`,
+		   AND (status IN ('running', 'warm', 'orphan') OR (status='stopped' AND verified_stopped=0))`,
 		accountID, mode,
 	).Scan(&burnRate); err != nil {
 		return err

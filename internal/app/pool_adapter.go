@@ -61,7 +61,13 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 	if err != nil {
 		return false, err
 	}
-	return releaseAssignedRuntime(ctx, cli, tok, req.ColabEndpoint, req.EnforceDoubleCheck)
+	verified, releaseErr := releaseAssignedRuntime(ctx, cli, tok, req.ColabEndpoint, req.EnforceDoubleCheck)
+	if releaseErr == nil && verified && cli.UsesPublicAPI() {
+		if e := b.forgetPublicRuntimeIDIfMatch(ctx, req.AccountID, req.ColabEndpoint, req.ColabEndpoint); e != nil {
+			return false, fmt.Errorf("%w: cannot retire verified public runtime identity: %w", pool.ErrStopNotVerified, e)
+		}
+	}
+	return verified, releaseErr
 }
 
 // deleteAndConfirmPublicRuntime 持账号锁经公开接口按 runtimeID 删卡并同步清理 sessions.json，
@@ -80,7 +86,8 @@ func (b *colabRuntimeBridge) deleteAndConfirmPublicRuntime(
 		return false, fmt.Errorf("%w：公开接口兜底停机失败：%w", pool.ErrStopNotVerified, delErr)
 	}
 	if !enforceDoubleCheck {
-		b.forgetPublicRuntimeID(ctx, accountID, endpoint)
+		// HTTP 200 is acceptance, not proof the public runtime has stopped.
+		// Preserve the identity so a later recheck can use the public API.
 		return false, nil
 	}
 	pubAbsent, pubCheckErr := profile.ConfirmPublicRuntimeAbsent(ctx, pubID)
@@ -97,18 +104,23 @@ func (b *colabRuntimeBridge) deleteAndConfirmPublicRuntime(
 	if !absent {
 		return false, fmt.Errorf("%w：公开接口停机后云端清单仍可见该实例", pool.ErrStopNotVerified)
 	}
-	b.forgetPublicRuntimeID(ctx, accountID, endpoint)
+	if err := b.forgetPublicRuntimeIDIfMatch(ctx, accountID, endpoint, pubID); err != nil {
+		return false, fmt.Errorf("%w: cannot retire verified public runtime identity: %w", pool.ErrStopNotVerified, err)
+	}
 	return true, nil
 }
 
 // releaseCLIVerifiedWithFallback 在常规单锁按隧道端点停机后，若该实例关联有公开异步接口运行时编号（旁路映射或 nexus- 前缀），
 // 绝不凭旧清单未见而直接假停机，必须经 DeletePublicRuntimeWithEndpoint 与 ConfirmPublicRuntimeAbsent 结构化 404 核验通过后方才清理映射。
 func (b *colabRuntimeBridge) releaseCLIVerifiedWithFallback(ctx context.Context, profile *colab.CLIProfile, registeredEmail string, req pool.ReleaseRuntimeRequest) (bool, error) {
+	pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, req.AccountID, req.ColabEndpoint)
+	if identityErr != nil {
+		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, identityErr)
+	}
 	verified, relErr := releaseCLIVerified(ctx, profile, registeredEmail, req)
 	if errors.Is(relErr, colab.ErrCLIIdentityMismatch) {
 		return verified, relErr
 	}
-	pubID := b.lookupPublicRuntimeID(ctx, req.AccountID, req.ColabEndpoint)
 	if pubID == "" {
 		return verified, relErr
 	}

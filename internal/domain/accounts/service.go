@@ -861,7 +861,21 @@ func stringPtrToNull(p *string) sql.NullString {
 }
 
 // checkActiveCloudCardsTx 在写事务内核查账号名下是否仍有未释放或待复核的云端显卡。
+func checkPendingPublicCreateTx(ctx context.Context, tx *sql.Tx, accountID string) error {
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM colab_public_runtime_links WHERE account_id=? AND pending_create=1)", accountID).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return fmt.Errorf("%w: 账号存在尚未核实的公开异步显卡申请，请先在显卡池核对", ErrConflict)
+	}
+	return nil
+}
+
 func checkActiveCloudCardsTx(ctx context.Context, tx *sql.Tx, accountID, alias, action string) error {
+	if err := checkPendingPublicCreateTx(ctx, tx, accountID); err != nil {
+		return err
+	}
 	var activeCloudCards int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM pool_nodes
