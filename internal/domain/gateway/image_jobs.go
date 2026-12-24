@@ -410,7 +410,7 @@ func (s *Service) rewriteImageBodyToFileURLs(rawBody []byte) ([]byte, bool) {
 type ImageJobSnapshot struct {
 	JobID         string          `json:"job_id"`
 	Model         string          `json:"model"`
-	Status        string          `json:"status"` // queued | running | completed | failed | cancelled
+	Status        string          `json:"status"` // queued | running | cancelling | completed | failed | cancelled | uncertain
 	Stage         string          `json:"stage"`
 	Progress      int             `json:"progress"`
 	QueuePosition int             `json:"queue_position"`
@@ -824,7 +824,7 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 		j.mu.Unlock()
 		return
 	}
-	runCtx, cancel := context.WithTimeout(withSampledMode(context.Background(), j.mode), j.timeout)
+	runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), j.mode), j.createdAt.Add(j.timeout))
 	j.cancel = cancel
 	j.status = "running"
 	j.stage = "Scheduling image generation"
@@ -873,6 +873,15 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// Cancellation during pre-dispatch key/config/route reads has no remote
+	// side effect. Do not mislabel a cancelled query as a route failure.
+	if out.errCode != "" && j.dispatchTarget == nil && runCtx.Err() != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			out = imageExecutionResult{errCode: "image_job_timeout", errMsg: "Image job timed out before dispatch", code: 504}
+		} else {
+			out = imageExecutionResult{errCode: "job_cancelled", errMsg: "Image job cancelled before dispatch", code: 499}
+		}
+	}
 	m.releasePayload(j)
 	j.nodeID = out.nodeID
 	j.updatedAt = time.Now()
@@ -892,8 +901,6 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 			j.errCode = "result_retention_full"
 			j.errText = "The generation completed but its result cannot be retained."
 			j.stage = "Completed; result not retained"
-		} else if out.cacheKey != "" {
-			m.svc.imageCache.put(out.cacheKey, cachedImageResult{body: out.body, nodeID: j.nodeID, mode: string(j.mode), delivery: j.delivery})
 		}
 	case out.errCode == "job_cancelled":
 		j.status = "cancelled"
@@ -903,6 +910,9 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 		j.stage = "Image generation failed"
 	}
 	m.persistTerminalLocked(j, statusCode)
+	if j.status == "completed" && len(j.resultBody) > 0 && out.cacheKey != "" {
+		m.svc.imageCache.put(out.cacheKey, cachedImageResult{body: j.resultBody, nodeID: j.nodeID, mode: string(j.mode), delivery: j.delivery})
+	}
 	j.notifyLocked()
 }
 
@@ -954,6 +964,9 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 	}
 	mode, mErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
 	if mErr != nil {
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
 		return fail(503, "job_mode_unavailable", "Image job mode unavailable", "")
 	}
 	if mode != j.mode {
@@ -966,10 +979,16 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 	ctx = context.WithValue(ctx, fixedBindingContextKey{}, fixedBinding{model: j.model, mode: string(j.mode)})
 	cfg, cErr := s.GetConfig(ctx)
 	if cErr != nil {
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
 		return fail(503, "job_config_unavailable", "Image job configuration unavailable", "")
 	}
 	targets, _, rErr := s.resolveModelTargetsWithConfig(ctx, cfg, j.model, "image", key.AllowedModels)
 	if rErr != nil {
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
 		return fail(503, "route_error", rErr.Error(), "")
 	}
 	if j.mode == core.ModeSimulation {
@@ -989,6 +1008,9 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 	}
 	releaseBudget, ok := s.acquireMediaResponseBudget(mediaImageAudioReserveBytes)
 	if !ok {
+		if ctx.Err() != nil {
+			return cancelled(nil)
+		}
 		return fail(503, "media_backpressure", "Image response memory backpressure", "")
 	}
 	defer releaseBudget()
@@ -1053,7 +1075,6 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 			s.releaseCircuitProbe(cbTok)
 			return cancelled(nil)
 		}
-		j.dispatchTarget = &target
 		j.nodeID = target.NodeID
 		j.updatedAt = time.Now()
 		if err := s.saveImageJobReceipt(j, 0); err != nil {
@@ -1062,6 +1083,25 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 			s.releaseCircuitProbe(cbTok)
 			return fail(503, "job_receipt_unavailable", "Image dispatch refused: receipt unavailable", target.NodeID)
 		}
+		j.mu.Unlock()
+		// Receipt writes can block; check current authorization one final time
+		// before handing a request to the upstream transport.
+		finalKey, finalAuthErr := s.verifyGatewayKeyHash(ctx, j.keyHash, []string{"images"}, false)
+		finalMode, finalModeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
+		if finalAuthErr != nil || !imageJobAccessAllowed(finalKey, j) || finalModeErr != nil || finalMode != j.mode {
+			s.releaseCircuitProbe(cbTok)
+			if ctx.Err() != nil {
+				return cancelled(nil)
+			}
+			return fail(403, "job_auth_or_mode_changed", "Image job authorization or mode changed before dispatch", lastNode)
+		}
+		j.mu.Lock()
+		if ctx.Err() != nil || j.status == "cancelling" {
+			j.mu.Unlock()
+			s.releaseCircuitProbe(cbTok)
+			return cancelled(nil)
+		}
+		j.dispatchTarget = &target
 		j.mu.Unlock()
 		body, _, callErr := func() ([]byte, http.Header, error) {
 			rel := s.beginNodeInFlight(target.NodeID)
@@ -1098,6 +1138,9 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 					return imageExecutionResult{nodeID: target.NodeID, errCode: "job_upstream_unconfirmed", errMsg: "Remote generation outcome unconfirmed; do not automatically resubmit.", code: upErr.StatusCode, uncertain: true}
 				}
 				if attempted < maxAttempts {
+					j.mu.Lock()
+					j.dispatchTarget = nil
+					j.mu.Unlock()
 					continue
 				}
 			}
@@ -1109,6 +1152,12 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 				errMsg: "Upstream generation outcome unconfirmed; do not automatically resubmit.", code: 502, uncertain: true}
 		}
 		// Runtime confirmed termination; only now is another candidate safe.
+		j.mu.Lock()
+		j.dispatchTarget = nil
+		j.mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return cancelled(nil)
 	}
 	return fail(503, "no_healthy_nodes", "No healthy image generation candidate", lastNode)
 }
@@ -1260,7 +1309,7 @@ func (s *Service) submitAsyncImageJob(w http.ResponseWriter, r *http.Request, ke
 		writeJSON(w, http.StatusOK, snap)
 		return
 	}
-	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "image")
+	timeout := min(EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "image"), 1800*time.Second)
 	if rawTO, ok := payload["timeout_seconds"]; ok && rawTO != nil {
 		if sec, valid := extractStrictInt64(rawTO); valid && sec >= 1 && sec <= 1800 {
 			timeout = min(timeout, time.Duration(sec)*time.Second)
