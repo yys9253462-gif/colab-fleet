@@ -444,26 +444,6 @@ def _build_torch_generator(seed: Optional[int]) -> Any:
         return None
 
 
-class _ImgReq(BaseModel):
-    # 仅由受信任网关转发的内部作业关联字段；外部网关先删除客户端同名字段。
-    nexus_job_id: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{24}$")
-    nexus_timeout_seconds: Optional[int] = Field(default=None, ge=1, le=1800)
-    model: str = MODEL_ID
-    prompt: str = Field(..., min_length=1, max_length=8000)
-    size: str = DEFAULT_RESOLUTION
-    n: int = Field(default=1, ge=1, le=4)
-    response_format: str = "b64_json"
-    width: Optional[int] = Field(default=None, ge=256, le=2048)
-    height: Optional[int] = Field(default=None, ge=256, le=2048)
-    num_inference_steps: Optional[int] = Field(default=None, ge=1, le=200)
-    steps: Optional[int] = Field(default=None, ge=1, le=200)
-    guidance_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
-    true_cfg_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
-    negative_prompt: Optional[str] = Field(default=None, max_length=4000)
-    enhance_prompt: Optional[bool] = Field(default=None)
-    seed: Optional[int] = Field(default=None, ge=0, le=2147483647)
-
-
 class _VidReq(BaseModel):
     model: str = MODEL_ID
     prompt: str = Field(..., min_length=1, max_length=8000)
@@ -501,7 +481,6 @@ class _AudReq(BaseModel):
     lora_id: Optional[str] = Field(default=None, pattern=r"^voice-[a-f0-9]{12}$")
 
 
-_ImgReq.model_rebuild(_types_namespace=globals())
 _VidReq.model_rebuild(_types_namespace=globals())
 _AudReq.model_rebuild(_types_namespace=globals())
 

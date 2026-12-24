@@ -117,7 +117,9 @@ print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","goog
     fi
   fi
   # 阶段 A.6：Comfy-Org 单文件 INT8-ConvRot / W4A8 生图模型按需准备无头 ComfyUI 与 comfy-kitchen 内核（严禁触碰 CUDA torch）
-  if [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_ming_image" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_flux3_klein" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "ming_image" ]; then
+  # 与 Python _detect_comfy_image_kind 保持一致，未填写 pipeline hint 的模型仓库也必须安装本引擎。
+  _cf_repo_low="${NEXUS_MM_REPO,,}"
+  if [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_ming_image" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_flux3_klein" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "ming_image" ] || [[ "$_cf_repo_low" == *comfy-org/ming-image* || "$_cf_repo_low" == *flux-3-image-klein-comfy* ]]; then
     _cf_base="/opt/nexus-repos"
     if ! _nexus_mm_dir_usable "$_cf_base" 2>/dev/null; then
       _cf_base="${NEXUS_RUN_DIR}/repos"
