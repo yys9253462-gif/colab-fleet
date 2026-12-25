@@ -45,6 +45,11 @@ func TestS78L4UncensoredCatalogVRAMBudgetAndScriptGuards(t *testing.T) {
 		"model-devstral-small2-24b-abliterated-gguf":   {"Q4_K_M", 19.2, "L4-24GB", false, "on"},
 		"model-gemma4-12b-heretic-gguf":                {"Q6_K", 11.2, "T4-16GB", false, "on"},
 		"model-ornith-15-9b-uncensored-gguf":           {"Q8_0", 11.6, "T4-16GB", false, "on"},
+		// 同期补齐 L4 混合 KV + 单槽 + 64K + 视觉/MoE 参数的 4 款既有 L4 无审查配方
+		"model-qwen38-27b-abliterated-gguf":            {"Q4_K_M", 19.4, "L4-24GB", false, ""},
+		"model-inkling2-mini-uncensored-gguf":          {"IQ4_XS", 16.0, "L4-24GB", true, "off"},
+		"model-gemma4-26b-a4b-heretic-gguf":            {"Q4_K_M", 17.3, "L4-24GB", true, "off"},
+		"model-glm47-flash-abliterated-gguf":           {"Q4_K_M", 19.2, "L4-24GB", true, ""},
 	}
 
 	for id, want := range wantRecipes {
@@ -66,6 +71,12 @@ func TestS78L4UncensoredCatalogVRAMBudgetAndScriptGuards(t *testing.T) {
 		}
 		if src, _ := rec.WorkflowJSON["l4_speed_source"].(string); src != "estimated" {
 			t.Errorf("%s 速度来源必须为 estimated，实际 %q", id, src)
+		}
+		if ps, _ := rec.WorkflowJSON["parallel_slots"].(string); ps != "1" {
+			t.Errorf("%s 工作流 parallel_slots 必须固定为 \"1\"，实际 %q", id, ps)
+		}
+		if kv, _ := rec.WorkflowJSON["kv_cache_type"].(string); kv != "q8_0_q4_0" && kv != "auto_128k_q4" {
+			t.Errorf("%s 工作流必须配置混合 KV 量化（q8_0_q4_0 或 auto_128k_q4），实际 %q", id, kv)
 		}
 		if ledger, _ := rec.WorkflowJSON["vram_ledger"].(string); !strings.Contains(ledger, "KV(") {
 			t.Errorf("%s 显存账缺少 KV(...) 明细，实际 %q", id, ledger)

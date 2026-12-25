@@ -281,9 +281,12 @@ func modelGGUFAuxMemory(rec RecipeOut, params map[string]any, quantTag string) (
 		case "unsloth/qwen3.8-27b-gguf", "radixark/daisyrose-27b-gguf":
 			diskGiB += 0.87
 			vramGiB += 1.25
-		case "unsloth/gemma-4-26b-a4b-it-gguf":
+		case "unsloth/gemma-4-26b-a4b-it-gguf", "llmfan46/gemma-4-26b-a4b-it-ultra-uncensored-heretic-gguf":
 			diskGiB += 1.11
 			vramGiB += 1.50
+		case "atomicchat/inkling-2-mini-uncensored-gguf":
+			diskGiB += 0.60
+			vramGiB += 0.95 // 0.60 GiB mmproj-F16 + 0.35 GiB 视觉编码缓冲
 		case "llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf":
 			diskGiB += 0.84
 			vramGiB += 1.24 // 0.84 GiB mmproj-BF16 + 0.40 GiB 视觉编码缓冲
