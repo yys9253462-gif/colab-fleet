@@ -29,9 +29,10 @@ test("S79-01 G4 Blackwell NVFP4 标签、加速徽章汇总与中文选项映射
   assert.match(est.formatAdvancedOptionLabel("kv_cache_dtype", "nvfp4"), /G4 Blackwell/);
   assert.match(est.formatAdvancedOptionLabel("spec_mode", "mtp"), /MTP/);
   assert.match(est.formatAdvancedOptionLabel("flashinfer_autotune", "max_throughput"), /极限吞吐/);
+  assert.match(est.formatAdvancedOptionLabel("moe_backend", "b12x"), /b12x/);
 
-  // G4 原生 NVFP4 配方在卡片上显示「G4 估算」而非笼统的「大卡估算」
-  const g4Meta = est.extractL4RecipeMeta({
+  // G4 原生配方在卡片上分别准确显示「G4 估算」与「G4 实测」（绝不错标成 L4 实测）
+  const g4EstMeta = est.extractL4RecipeMeta({
     default_gpu: "G4-Blackwell-96GB",
     workflow_json: {
       l4_speed_source: "estimated",
@@ -40,16 +41,27 @@ test("S79-01 G4 Blackwell NVFP4 标签、加速徽章汇总与中文选项映射
       vram_ledger: "NVFP4 GPU权重 23.09G + FP8 KV(200K 2.76G) + 开销 3.40G"
     }
   });
-  assert.equal(g4Meta.speedSourceTag, "G4 估算");
+  assert.equal(g4EstMeta.speedSourceTag, "G4 估算");
 
-  // describeVllmAcceleration 汇总 G4 原生 NVFP4 + FP8 KV + MTP 投机 + 极限吞吐
+  const g4MeasMeta = est.extractL4RecipeMeta({
+    default_gpu: "G4-Blackwell-96GB",
+    workflow_json: {
+      l4_speed_source: "measured",
+      l4_speed_label: "G4 实测 231–242 tok/s",
+      l4_tier_status: "large_gpu_only",
+      vram_ledger: "实测 GPU 权重 23.33G + FP8 KV"
+    }
+  });
+  assert.equal(g4MeasMeta.speedSourceTag, "G4 实测");
+
+  // describeVllmAcceleration 汇总 G4 原生 NVFP4 + FP8 KV + MTP 投机 + b12x 内核 + 极限吞吐
   const summary = est.describeVllmAcceleration(
     {
       default_quant: "nvfp4",
       model_repo: "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
       workflow_json: { engine: "vllm", quantization: "nvfp4", kv_cache_dtype: "fp8", spec_mode: "mtp", spec_draft_n_max: 2 }
     },
-    { kv_cache_dtype: "nvfp4", spec_mode: "mtp", spec_draft_n_max: 3, flashinfer_autotune: "max_throughput" },
+    { kv_cache_dtype: "nvfp4", spec_mode: "mtp", spec_draft_n_max: 3, flashinfer_autotune: "max_throughput", moe_backend: "b12x" },
     "G4-Blackwell-96GB"
   );
   assert.ok(summary);
@@ -58,6 +70,7 @@ test("S79-01 G4 Blackwell NVFP4 标签、加速徽章汇总与中文选项映射
   assert.ok(labels.some((l) => l.includes("NVFP4 键值缓存")));
   assert.ok(labels.some((l) => l.includes("MTP 投机解码 ×3")));
   assert.ok(labels.some((l) => l.includes("前缀缓存")));
+  assert.ok(labels.some((l) => l.includes("Blackwell b12x")));
   assert.ok(labels.some((l) => l.includes("极限吞吐")));
 
   // G4 上使用默认 BF16 + auto 缓存时给出明确中文提速建议

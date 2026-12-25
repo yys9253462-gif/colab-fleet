@@ -28,7 +28,6 @@ const Qwen4NVFP4Revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
 const Qwen4AbliteratedNVFP4Model = "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated"
 const Qwen4AbliteratedNVFP4Revision = "e0eb70d36f6607602cb8c8c709c8edb9ef282dc3"
 const qwen4TokJSONSHAv1 = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
-const qwen4TokJSONSHAv2 = "1db19f990396f040a361947bda643c36b90acbca6b453d997e85881a922d5636"
 
 // qwen4CompatTokenizerRevision 仅放行已逐字节核对 tokenizer-compat 五文件 SHA-256 的内置 Qwen4 仓库，
 // 绝不将此兼容词表套用到未核对的第三方同名社区仓库。
@@ -39,9 +38,9 @@ func qwen4CompatTokenizerRevision(modelID string) (repo, rev, tokJSONSHA string,
 	case strings.EqualFold(modelID, Qwen4OfficialFP8Model):
 		return Qwen4OfficialFP8Model, Qwen4OfficialFP8Revision, qwen4TokJSONSHAv1, true
 	case strings.EqualFold(modelID, Qwen4NVFP4Model):
-		return Qwen4NVFP4Model, Qwen4NVFP4Revision, qwen4TokJSONSHAv2, true
+		return Qwen4NVFP4Model, Qwen4NVFP4Revision, qwen4TokJSONSHAv1, true
 	case strings.EqualFold(modelID, Qwen4AbliteratedNVFP4Model):
-		return Qwen4AbliteratedNVFP4Model, Qwen4AbliteratedNVFP4Revision, qwen4TokJSONSHAv2, true
+		return Qwen4AbliteratedNVFP4Model, Qwen4AbliteratedNVFP4Revision, qwen4TokJSONSHAv1, true
 	default:
 		return "", "", "", false
 	}
@@ -83,6 +82,10 @@ type VLLMParams struct {
 	SpecDraftNMax int
 	// FlashInferAutotune 可选核函数调优模式（""/fast_start 默认极速冷启，max_throughput 开启自调优换取极限吞吐）。
 	FlashInferAutotune string
+	// MaxNumSeqs 可选最大并发解码序列数（0 表示启动器安全默认 64，显式范围 1..1024，防止 Mamba/GDN 混合架构超块崩毁）。
+	MaxNumSeqs int
+	// MoEBackend 可选 vLLM MoE 计算后端覆盖（""/auto 默认，支持 b12x 等白名单后端以避开不兼容核函数）。
+	MoEBackend string
 }
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
@@ -487,6 +490,19 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	default:
 		return "", fmt.Errorf("flashinfer_autotune 仅支持 fast_start/max_throughput，实际: %q", p.FlashInferAutotune)
 	}
+	if p.MaxNumSeqs < 0 || p.MaxNumSeqs > 1024 {
+		return "", fmt.Errorf("vLLM max_num_seqs 越界（允许 0 表示安全默认或 1..1024）: %d", p.MaxNumSeqs)
+	}
+	maxSeqsStr := ""
+	if p.MaxNumSeqs > 0 {
+		maxSeqsStr = strconv.Itoa(p.MaxNumSeqs)
+	}
+	moeBackend := strings.ToLower(strings.TrimSpace(p.MoEBackend))
+	switch moeBackend {
+	case "", "auto", "b12x", "flashinfer_trtllm", "flashinfer_cutlass", "flashinfer_cutedsl", "triton", "batched_triton", "marlin":
+	default:
+		return "", fmt.Errorf("vLLM moe_backend 非法: %q", p.MoEBackend)
+	}
 	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
 	if strings.EqualFold(strings.TrimSpace(p.SelectedQuant), Qwen4NativeKVProfile) {
 		if !strings.EqualFold(modelID, Qwen4NativeKVModel) {
@@ -542,6 +558,8 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{SPEC_MODE}}", specMode,
 		"{{SPEC_DRAFT_N_MAX}}", specNStr,
 		"{{FLASHINFER_AUTOTUNE}}", autotuneMode,
+		"{{MAX_NUM_SEQS}}", maxSeqsStr,
+		"{{MOE_BACKEND}}", moeBackend,
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
 		"{{WEIGHT_PROGRESS}}", strings.TrimRight(withHFRetry.Replace(mustReadAsset("vllm_weight_progress.py")), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),

@@ -418,6 +418,8 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.SpecDraftNMax, err = strconv.Atoi(rawVal)
 	case "flashinfer_autotune":
 		w.FlashInferAutotune, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "moe_backend":
+		w.MoEBackend, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "n_cpu_moe":
 		w.NCPUMoE, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "mmproj":

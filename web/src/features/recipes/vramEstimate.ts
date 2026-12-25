@@ -348,7 +348,7 @@ export function extractL4RecipeMeta(recipe?: { default_gpu?: string; workflow_js
   const isLargeOnly = l4TierStatus === "large_gpu_only";
   const isG4Default = (recipe?.default_gpu || "").trim().toUpperCase().includes("G4");
   const speedSourceTag = speedSource === "measured"
-    ? "L4 实测"
+    ? (isLargeOnly ? (isG4Default ? "G4 实测" : "大卡实测") : "L4 实测")
     : speedSource === "estimated"
     ? (isLargeOnly ? (isG4Default ? "G4 估算" : "大卡估算") : "L4 估算")
     : "";
@@ -370,6 +370,13 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
   flashinfer_autotune: {
     fast_start: "极速冷启动（跳过核函数自调优 · 默认）",
     max_throughput: "极限吞吐（开启 FlashInfer 自调优 · 长跑推荐）"
+  },
+  moe_backend: {
+    auto: "自动选择最佳专家内核（默认）",
+    b12x: "Blackwell 原生 b12x 内核（绕开 Marlin PTX · G4 专属）",
+    flashinfer_trtllm: "FlashInfer TRT-LLM 专家内核",
+    flashinfer_cutlass: "FlashInfer CUTLASS 专家内核",
+    triton: "Triton 通用专家内核"
   }
 };
 
@@ -399,6 +406,7 @@ export function describeVllmAcceleration(
   const specMode = String(formParams.spec_mode ?? wf.spec_mode ?? "").trim().toLowerCase();
   const specN = Number(formParams.spec_draft_n_max ?? wf.spec_draft_n_max ?? 2) || 2;
   const autotune = String(formParams.flashinfer_autotune ?? wf.flashinfer_autotune ?? "fast_start").trim().toLowerCase();
+  const moeBackend = String(formParams.moe_backend ?? wf.moe_backend ?? "").trim().toLowerCase();
   const isG4 = /G4|BLACKWELL|PRO\s*6000/i.test(gpuType || "");
 
   const badges: VllmAccelerationSummary["badges"] = [];
@@ -427,6 +435,9 @@ export function describeVllmAcceleration(
   }
 
   badges.push({ label: "前缀缓存自动开启", tone: "sky" });
+  if (moeBackend === "b12x") {
+    badges.push({ label: "Blackwell b12x 原生专家核", tone: "emerald" });
+  }
   if (autotune === "max_throughput") {
     badges.push({ label: "FlashInfer 极限吞吐自调优", tone: "amber" });
   }
@@ -514,6 +525,7 @@ export function resolveUncensoredLoRAInfo(recipe?: {
   const fullModelRouteMap: Record<string, string> = {
     "qwen/qwen4-35b-a3b-fp8": "已有去审查整模型版，推荐走整模型路线（OpenUncensored/Qwen4-35B-A3B-Uncensored、satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated 或 GGUF 版）；当前 vLLM FP8 不支持动态 LoRA",
     "radixark/qwen4-35b-a3b-nvfp4": "已有同架构 G4 原生无审查 NVFP4 整模型版，推荐直接部署 satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
+    "unsloth/qwen3.6-35b-a3b-nvfp4-fast": "已有同架构 G4 原生无审查 NVFP4 整模型版，推荐直接部署 AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4",
     "nvidia/qwen3.6-35b-a3b-nvfp4": "已有同架构 G4 原生无审查 NVFP4 整模型版，推荐直接部署 AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4",
     "meta-models/muse-glimmer-1.5-30b": "已有去审查整模型版，推荐走整模型路线（AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF），或改用 GGUF 版开启 LoRA",
     "qwen/qwen3.8-27b-fp8": "已有去审查整模型版，推荐走整模型路线（hletrd/Qwen3.8-27B-Uncensored-GGUF），或改用 GGUF 版开启 LoRA",

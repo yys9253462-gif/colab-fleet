@@ -171,6 +171,7 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 	case "google/gemma-4-31b-it",
 		"mradermacher/gemma-4-31b-it-ara-heretic-gguf",
 		"bartowski/thedrummer_artemis-31b-v1.2-gguf",
+		"kakrotto/gemma-4-31b-it-uncensored-heretic-fp8",
 		"aeon-7/gemma-4-31b-it-deckard-heretic-uncensored-nvfp4": // 842da379、fc33534a、72c9a54c、b6d9414f
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 4, 512), slidingBytesPerToken: attentionBytes(50, 16, 256), slidingWindow: 1024}
 	case "culturerevolt/gemma-4-12b-heretic-abliterated-gguf": // ca1e60be：48 层（8 全局单头×512 + 40 滑窗 1024 8×256，无共享层）
@@ -200,6 +201,7 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 	case "openbmb/minicpm-v-4.7-35b-a3b-gguf",
 		"llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf",
 		"atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf",
+		"unsloth/qwen3.6-35b-a3b-nvfp4-fast",
 		"nvidia/qwen3.6-35b-a3b-nvfp4",
 		"aeon-7/qwen3.6-35b-a3b-heretic-nvfp4": // adc779c0、9d913f7d、e9a10697、1355db6a、0cd2beff：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}

@@ -33,34 +33,61 @@ def _dedup(items):
     return tuple(out)
 
 
+def _check_local_mtp_weights(model_dir, model_id):
+    """纯本地检查权重索引或单文件 safetensors 头部是否保留 mtp.* 张量；无本地权重元数据时返回 None。"""
+    idx_cands, st_cands = [], []
+    if model_dir is not None:
+        p = model_dir / "model.safetensors.index.json"
+        if p.is_file(): idx_cands.append(p)
+        st_cands.extend(sorted(model_dir.glob("*.safetensors"))[:2])
+    elif model_id:
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            for fn in ("model.safetensors.index.json", "model.safetensors"):
+                hit = try_to_load_from_cache(repo_id=model_id, filename=fn)
+                if isinstance(hit, str) and hit: (idx_cands if fn.endswith(".json") else st_cands).append(Path(hit))
+        except Exception:
+            pass
+    for fp in idx_cands:
+        try:
+            if fp.is_file() and fp.stat().st_size <= 32 * 1024 * 1024:
+                wm = json.loads(fp.read_text(encoding="utf-8", errors="ignore")).get("weight_map")
+                if isinstance(wm, dict) and wm: return any("mtp" in k.lower() for k in wm)
+        except Exception:
+            continue
+    for fp in st_cands:
+        try:
+            if fp.is_file() and fp.stat().st_size >= 16:
+                with fp.open("rb") as fh:
+                    hlen = int.from_bytes(fh.read(8), "little")
+                    if 2 <= hlen <= 16 * 1024 * 1024:
+                        hdr = json.loads(fh.read(hlen).decode("utf-8", errors="ignore"))
+                        if isinstance(hdr, dict) and hdr: return any("mtp" in k.lower() for k in hdr if k != "__metadata__")
+        except Exception:
+            continue
+    return None
+
+
 def _detect_local_mtp_layers(model_id):
-    """仅读取本地目录或 HF 本地缓存的 config.json 判断是否内置 MTP 预测层，绝不发起联网下载。"""
-    candidates = []
+    """仅读取本地目录或 HF 本地缓存的 config.json 与权重元数据判断是否内置真实 MTP 预测层，绝不发起联网下载。"""
+    candidates, model_dir = [], None
     if model_id:
         p = Path(model_id)
-        if p.is_dir():
-            candidates.append(p / "config.json")
+        if p.is_dir(): model_dir = p; candidates.append(p / "config.json")
         else:
             try:
                 from huggingface_hub import try_to_load_from_cache
-
                 hit = try_to_load_from_cache(repo_id=model_id, filename="config.json")
-                if isinstance(hit, str) and hit:
-                    candidates.append(Path(hit))
+                if isinstance(hit, str) and hit: candidates.append(Path(hit))
             except Exception:
                 pass
     for fp in candidates:
         try:
-            if not fp.is_file() or fp.stat().st_size > 4 * 1024 * 1024:
-                continue
+            if not fp.is_file() or fp.stat().st_size > 4 * 1024 * 1024: continue
             obj = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
             tc = obj.get("text_config") if isinstance(obj.get("text_config"), dict) else {}
-            best = 0
-            for src in (tc, obj):
-                for key in ("num_nextn_predict_layers", "mtp_num_hidden_layers"):
-                    v = src.get(key)
-                    if isinstance(v, int) and v > best:
-                        best = v
+            best = max([v for src in (tc, obj) for k in ("num_nextn_predict_layers", "mtp_num_hidden_layers") if isinstance((v := src.get(k)), int)] or [0])
+            if best > 0 and _check_local_mtp_weights(model_dir, model_id) is False: return 0
             return best
         except Exception:
             continue
@@ -144,7 +171,8 @@ def _family_candidates(low):
         t_cands = ("qwen4", "qwen3_coder", "hermes") if "coder" in repo else ("qwen4", "hermes", "qwen3_xml", "qwen3_coder")
         want_prefix = True
     elif re.search(r"qwen[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", repo) or "qwq" in repo:
-        r_cands = ("qwen3", "deepseek_r1")
+        # Qwen3-Coder 非思考模型不输出 <think>，默认不挂载思考解析器以免正文被误分流为空。
+        r_cands = () if ("coder" in repo and "think" not in repo and "reason" not in repo) else ("qwen3", "deepseek_r1")
         t_cands = ("qwen3_coder", "hermes") if "coder" in repo else ("hermes", "qwen3_xml", "qwen3_coder")
         want_prefix = True
     elif re.search(r"qwen[-_]?2(?:\.[0-9]+)?(?:\b|[^0-9])", repo):
@@ -211,6 +239,8 @@ def _probe_main():
     spec_mode = (os.environ.get("NEXUS_VLLM_SPEC_MODE") or "").strip().lower()
     spec_n_raw = (os.environ.get("NEXUS_VLLM_SPEC_N") or "").strip()
     autotune_mode = (os.environ.get("NEXUS_VLLM_AUTOTUNE") or "").strip().lower()
+    max_seqs_raw = (os.environ.get("NEXUS_VLLM_MAX_NUM_SEQS") or "").strip()
+    moe_backend = (os.environ.get("NEXUS_VLLM_MOE_BACKEND") or "").strip().lower()
 
     help_err = ""
     try:
@@ -353,17 +383,30 @@ def _probe_main():
         if "--kv-cache-dtype" not in quant_flags and "--kv-cache-dtype" not in extra_args:
             flags.extend(["--kv-cache-dtype", kv_dtype])
             if kv_dtype == "nvfp4" and re.search(r"qwen[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
-                if "--attention-config.indexer_kv_dtype" in help_txt and "--attention-config.indexer_kv_dtype" not in quant_flags:
+                has_idx = "--attention-config.indexer_kv_dtype" in help_txt or "--attention-config" in help_txt
+                if has_idx and "--attention-config.indexer_kv_dtype" not in quant_flags and "indexer_kv_dtype" not in extra_args:
                     flags.extend(["--attention-config.indexer_kv_dtype", "fp8"])
             print(f"[缓存加速] 已启用 vLLM 键值缓存量化：--kv-cache-dtype {kv_dtype}", file=sys.stderr)
 
+    # 显式下发安全 --max-num-seqs（默认 64），杜绝 vLLM 在 96GB 大卡上默认 1024 撞爆混合 Mamba/GDN 缓存块上限。
+    if "--max-num-seqs" in help_txt and "--max-num-seqs" not in quant_flags and "--max-num-seqs" not in extra_args:
+        eff_seqs = int(max_seqs_raw) if (max_seqs_raw.isdigit() and 1 <= int(max_seqs_raw) <= 1024) else 64
+        flags.extend(["--max-num-seqs", str(eff_seqs)])
+
+    allowed_moe = {"b12x", "flashinfer_trtllm", "flashinfer_cutlass", "flashinfer_cutedsl", "triton", "batched_triton", "marlin"}
+    if moe_backend in allowed_moe and "--moe-backend" in help_txt and "--moe-backend" not in extra_args:
+        flags.extend(["--moe-backend", moe_backend])
+        print(f"[核函数后端] 已指定 vLLM MoE 计算后端：--moe-backend {moe_backend}", file=sys.stderr)
+
     spec_json = ""
-    if spec_mode in ("mtp", "auto") and "--speculative-config" in help_txt and "--speculative-config" not in extra_args:
+    if moe_backend == "b12x" and spec_mode in ("mtp", "auto"):
+        print("[投机解码] 当前已启用 Blackwell b12x 专家后端，为兼容未量化 MTP 层已自动跳过投机解码", file=sys.stderr)
+    elif spec_mode in ("mtp", "auto") and "--speculative-config" in help_txt and "--speculative-config" not in extra_args:
         spec_n = int(spec_n_raw) if spec_n_raw.isdigit() and 1 <= int(spec_n_raw) <= 8 else 2
         mtp_layers = _detect_local_mtp_layers(model_id)
         if spec_mode == "mtp":
             if mtp_layers == 0:
-                print("[投机解码] 检测到当前模型配置不含原生 MTP 预测层，已自动跳过以防启动失败", file=sys.stderr)
+                print("[投机解码] 检测到当前模型配置或权重不含原生 MTP 预测层，已自动跳过以防启动失败", file=sys.stderr)
             else:
                 spec_json = f'{{"method":"mtp","num_speculative_tokens":{spec_n}}}'
                 print(f"[投机解码] 已启用原生 MTP 投机解码（num_speculative_tokens={spec_n}）", file=sys.stderr)

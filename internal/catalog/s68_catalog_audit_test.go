@@ -148,12 +148,12 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-qwen4-35b-a3b-nvfp4":               {30.0, 47.0, "G4-Blackwell-96GB", "nvfp4", 204800},
 		"model-muse-glimmer-15-30b-nvfp4":         {22.7, 19.0, "G4-Blackwell-96GB", "nvfp4", 409600},
 		"model-qwen3-coder-next-nvfp4":            {49.8, 48.0, "G4-Blackwell-96GB", "nvfp4", 131072},
-		"model-qwen36-35b-a3b-nvfp4":              {26.9, 25.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-qwen36-35b-a3b-nvfp4":              {27.2, 25.0, "G4-Blackwell-96GB", "nvfp4", 131072},
 		"model-nemotron35-lightning-30b-nvfp4":    {24.2, 23.0, "G4-Blackwell-96GB", "nvfp4", 204800},
 		"model-qwen4-35b-a3b-abliterated-nvfp4":   {29.3, 46.0, "G4-Blackwell-96GB", "nvfp4", 204800},
 		"model-qwen36-35b-a3b-heretic-nvfp4":      {26.8, 25.0, "G4-Blackwell-96GB", "nvfp4", 131072},
 		"model-qwen38-27b-abliterated-nvfp4":      {27.5, 22.0, "G4-Blackwell-96GB", "nvfp4", 131072},
-		"model-gemma4-31b-heretic-nvfp4":          {28.6, 22.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-gemma4-31b-heretic-nvfp4":          {41.5, 35.0, "G4-Blackwell-96GB", "fp8", 131072},
 
 		// uncensored.yaml + uncensored_l4.yaml（25 款）
 		"model-qwen4-35b-a3b-uncensored-gguf":             {34.7, 36.0, "A100-40GB", "gguf_q4", 0},

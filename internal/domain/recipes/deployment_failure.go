@@ -53,6 +53,10 @@ var probeFailureRules = []struct {
 	reason  string
 }{
 	{regexp.MustCompile(`(?i)cuda out of memory|torch\.outofmemoryerror|cuda error:\s*oom\b|hip out of memory`), "显存不足，推理引擎无法分配显存。"},
+	{regexp.MustCompile(`(?i)max_num_seqs[^\n{};]{0,120}exceeds available mamba cache blocks`), "并发序列上限超过当前可用 Mamba/线性注意力状态缓存块数，请调低并发上限（max_num_seqs）或启用 FP8/NVFP4 键值缓存后重试。"},
+	{regexp.MustCompile(`(?i)mtp speculative decoding needs the checkpoint[^\n{};]{0,120}mtp\.\*[^\n{};]{0,120}weights`), "当前量化权重未保留原生投机解码（mtp.*）预测头，请将投机解码设为关闭（off）后重试。"},
+	{regexp.MustCompile(`(?i)modelopt currently only supports:[^\n{};]{0,240}quantizations in vllm`), "该模型仓库使用的量化封装格式暂不被当前 vLLM 版本支持，请换用兼容的标准 NVFP4/FP8 配方。"},
+	{regexp.MustCompile(`(?i)cudaerrorunsupportedptxversion|provided ptx was compiled with an unsupported toolchain`), "显卡驱动版本低于当前核函数编译工具链要求（PTX 版本不兼容），请切换兼容计算后端（如 Blackwell b12x）或使用原生全量化配方。"},
 	{regexp.MustCompile(`(?i)free memory on device[^,\n{};]{0,100}less than[^,\n{};]{0,100}gpu memory utilization`), "可用显存低于引擎配置的显存占用目标。"},
 	{regexp.MustCompile(`(?i)no space left on device|disk quota exceeded|磁盘空间不足拦截`), "磁盘空间不足。"},
 	{regexp.MustCompile(`(?i)address already in use|eaddrinuse|errno 98\b`), "端口已被占用。"},
@@ -171,8 +175,10 @@ func deploymentFailureEvidenceLines(p LiveProbeParsed) (string, []string) {
 	if len(src) == 0 {
 		src = p.Logs
 	}
-	cleaned := make([]string, 0, len(src))
-	for _, line := range src {
+	// 优先用 limitProbeLogs 保留远端探针放在「--- 日志末尾 ---」之前的根因异常行，防止被尾部冗长进程退出堆栈切掉。
+	trimmedSrc := limitProbeLogs(src)
+	cleaned := make([]string, 0, len(trimmedSrc))
+	for _, line := range trimmedSrc {
 		if c := sanitizeFailureTailLine(line); c != "" {
 			cleaned = append(cleaned, c)
 		}

@@ -73,6 +73,8 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		SpecMode:           extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
 		SpecDraftNMax:      specDraftNMax,
 		FlashInferAutotune: extractStringParam(mergedParams, recipe.WorkflowJSON, "flashinfer_autotune", ""),
+		MaxNumSeqs:         extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
+		MoEBackend:         extractStringParam(mergedParams, recipe.WorkflowJSON, "moe_backend", ""),
 	})
 	if err != nil {
 		return "", err

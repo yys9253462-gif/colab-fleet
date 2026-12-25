@@ -145,6 +145,14 @@ var vllmWeightProfiles = map[string]vllmWeightProfile{
 		BaseOverheadGiB: 3.60,
 		IsVLM:           false,
 	},
+	"unsloth/qwen3.6-35b-a3b-nvfp4-fast": {
+		// Unsloth 91 万下载 Qwen3.6-35B-A3B 多模态 MoE 原生 NVFP4（A6 实测加载 22.10 GiB，拆分文本 20.60 GiB + 视觉 1.50 GiB）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  20.60,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
 	"nvidia/qwen3.6-35b-a3b-nvfp4": {
 		// NVIDIA ModelOpt 官方 250 万下载 MoE NVFP4，全仓实测 21.82 GiB（文本 20.32 GiB + 视觉 1.50 GiB）。
 		DefaultQuant:    "nvfp4",
@@ -175,6 +183,14 @@ var vllmWeightProfiles = map[string]vllmWeightProfile{
 		TextWeightsGiB:  17.65,
 		VisionAudioGiB:  1.50,
 		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
+	"kakrotto/gemma-4-31b-it-uncensored-heretic-fp8": {
+		// Gemma 4 31B Heretic 无审查多模态 FP8（compressed-tensors，A6 实测加载 31.92 GiB，文本 30.42 GiB + 视觉 1.50 GiB）。
+		DefaultQuant:    "fp8",
+		TextWeightsGiB:  30.42,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.60,
 		IsVLM:           true,
 	},
 	"aeon-7/gemma-4-31b-it-deckard-heretic-uncensored-nvfp4": {

@@ -102,6 +102,7 @@ type WorkflowSpec struct {
 	SpecMode           string   `json:"spec_mode,omitempty"`
 	SpecDraftNMax      int      `json:"spec_draft_n_max,omitempty"`
 	FlashInferAutotune string   `json:"flashinfer_autotune,omitempty"`
+	MoEBackend         string   `json:"moe_backend,omitempty"`
 	NCPUMoE         string   `json:"n_cpu_moe,omitempty"`
 	MMProj          string   `json:"mmproj,omitempty"`
 	UncensoredLoRA  string   `json:"uncensored_lora,omitempty"`
@@ -201,6 +202,9 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.FlashInferAutotune != "" {
 		m["flashinfer_autotune"] = w.FlashInferAutotune
+	}
+	if w.MoEBackend != "" {
+		m["moe_backend"] = w.MoEBackend
 	}
 	if w.NCPUMoE != "" {
 		m["n_cpu_moe"] = w.NCPUMoE

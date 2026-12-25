@@ -50,11 +50,16 @@ models:
       quantization: "bf16"
       kv_cache_dtype: "auto"
       max_model_len: 131072
+      max_num_seqs: 64
       spec_mode: "mtp"
       spec_draft_n_max: 2
       flashinfer_autotune: "fast_start"
       tool_call_parser: "qwen4"
       reasoning_parser: "qwen4"
+      l4_speed_source: "measured"
+      l4_speed_label: "G4 实测 192–199 tok/s（原版无损 BF16 + MTP）"
+      l4_ttft_label: "实测首字 ~0.04s"
+      l4_tier_status: "large_gpu_only"
       packages: ["vllm"]
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 > /tmp/nexus_qwen4_unc_vllm_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_unc_vllm_{port}.log"
     extracted_params:
@@ -62,6 +67,7 @@ models:
       - {key: "quantization", label: "权重与缓存精度", type: "select", default: "bf16", options: ["bf16", "bf16_nvfp4_kv", "fp8"]}
       - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "auto", options: ["auto", "fp8", "nvfp4"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "max_num_seqs", label: "最大并发序列数（防 Mamba 超块）", type: "number", default: 64}
       - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
       - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
