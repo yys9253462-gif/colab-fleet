@@ -17,8 +17,8 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=26、uncensored=25、image=20、video=8、audio=27）。
-const ExpectedBuiltinCount = 106
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=32、uncensored=29、image=20、video=8、audio=27）。
+const ExpectedBuiltinCount = 116
 
 const (
 	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
@@ -30,6 +30,7 @@ const (
 var manifestOrder = []string{
 	"models/llm.yaml",
 	"models/llm_l4.yaml",
+	"models/g4_blackwell.yaml",
 	"models/uncensored.yaml",
 	"models/uncensored_l4.yaml",
 	"models/image.yaml",
@@ -56,7 +57,7 @@ var validEngines = map[Engine]bool{
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 106 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 116 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -182,7 +183,7 @@ func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 106 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 116 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())

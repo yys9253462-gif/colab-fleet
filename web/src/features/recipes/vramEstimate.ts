@@ -230,6 +230,7 @@ export function emptyCardFit(
 export const QUANT_LABELS: Record<string, string> = {
   bf16: "原版无损 BF16（高精度推荐大卡）",
   bf16_nvfp4_kv: "BF16 权重 + NVFP4 缓存（G4 长上下文）",
+  nvfp4: "原生四比特 NVFP4（G4 Blackwell 硬件满血加速）",
   fp16: "半精度 FP16（通用加速）",
   fp8: "八比特 FP8（显存减半接近无损）",
   int8: "八比特 INT8（节省显存）",
@@ -307,6 +308,7 @@ export function formatCompactQuantTag(raw?: string | null): string {
   if (!clean) return "";
   const lower = clean.toLowerCase();
   if (lower === "bf16") return "BF16";
+  if (lower === "nvfp4") return "NVFP4";
   if (lower === "fp16") return "FP16";
   if (lower === "fp8") return "FP8";
   if (lower === "int8") return "INT8";
@@ -344,12 +346,98 @@ export function extractL4RecipeMeta(recipe?: { default_gpu?: string; workflow_js
   const licenseWarning = typeof wf.license_warning === "string" ? wf.license_warning.trim() : "";
   if (!speedSource && !speedLabel && !vramLedger && !l4TierStatus && !licenseWarning) return null;
   const isLargeOnly = l4TierStatus === "large_gpu_only";
+  const isG4Default = (recipe?.default_gpu || "").trim().toUpperCase().includes("G4");
   const speedSourceTag = speedSource === "measured"
     ? "L4 实测"
     : speedSource === "estimated"
-    ? (isLargeOnly ? "大卡估算" : "L4 估算")
+    ? (isLargeOnly ? (isG4Default ? "G4 估算" : "大卡估算") : "L4 估算")
     : "";
   return { speedSource, speedSourceTag, speedLabel, ttftLabel, vramLedger, l4TierStatus, licenseWarning };
+}
+
+const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
+  kv_cache_dtype: {
+    auto: "原精度自动（默认 BF16/FP16 缓存）",
+    fp8: "FP8 键值缓存（显存减半 · L4/A100/H100/G4）",
+    nvfp4: "NVFP4 键值缓存（G4 Blackwell 专属极限省显存）"
+  },
+  spec_mode: {
+    mtp: "开启 MTP 原生投机解码（无损提速约 1.5–2.2×）",
+    dflash: "开启 DFlash2 无损投机解码",
+    auto: "自动探测投机解码（按模型原生能力启停）",
+    off: "关闭投机解码（裸跑原速）"
+  },
+  flashinfer_autotune: {
+    fast_start: "极速冷启动（跳过核函数自调优 · 默认）",
+    max_throughput: "极限吞吐（开启 FlashInfer 自调优 · 长跑推荐）"
+  }
+};
+
+/** 将下拉选项枚举值转为中文易读标签，未命中则原样保留。 */
+export function formatAdvancedOptionLabel(key: string, opt: string): string {
+  const byKey = ADVANCED_OPTION_LABELS[key];
+  if (byKey && byKey[opt]) return byKey[opt];
+  return opt;
+}
+
+export interface VllmAccelerationSummary {
+  badges: Array<{ label: string; tone: "emerald" | "sky" | "amber" | "neutral" }>;
+  g4Tip: string;
+}
+
+/** 汇总 vLLM 部署向导当前生效的硬件与推理加速项，帮助用户一眼看清 G4 Blackwell / MTP / KV 缓存加速状态。 */
+export function describeVllmAcceleration(
+  recipe: { default_quant?: string; model_repo?: string; workflow_json?: Record<string, unknown> | null } | null | undefined,
+  formParams: Record<string, unknown>,
+  gpuType?: string | null
+): VllmAccelerationSummary | null {
+  if (!isVllmRecipe(recipe)) return null;
+  const wf = recipe?.workflow_json || {};
+  const quant = String(formParams.quantization ?? wf.quantization ?? recipe?.default_quant ?? "").trim().toLowerCase();
+  const repo = String(formParams.model_id ?? wf.model_id ?? recipe?.model_repo ?? "").trim().toLowerCase();
+  const kvDtype = String(formParams.kv_cache_dtype ?? wf.kv_cache_dtype ?? "auto").trim().toLowerCase();
+  const specMode = String(formParams.spec_mode ?? wf.spec_mode ?? "").trim().toLowerCase();
+  const specN = Number(formParams.spec_draft_n_max ?? wf.spec_draft_n_max ?? 2) || 2;
+  const autotune = String(formParams.flashinfer_autotune ?? wf.flashinfer_autotune ?? "fast_start").trim().toLowerCase();
+  const isG4 = /G4|BLACKWELL|PRO\s*6000/i.test(gpuType || "");
+
+  const badges: VllmAccelerationSummary["badges"] = [];
+  if (quant === "nvfp4" || /(?:^|[^a-z0-9])nvfp4(?:$|[^a-z0-9])/i.test(repo)) {
+    badges.push({ label: "原生 NVFP4 硬件四比特", tone: "emerald" });
+  } else if (quant === "fp8" || /(?:^|[^a-z0-9])fp8(?:$|[^a-z0-9])/i.test(repo)) {
+    badges.push({ label: "FP8 权重加速", tone: "emerald" });
+  } else if (quant === "bf16_nvfp4_kv") {
+    badges.push({ label: "BF16 权重 + NVFP4 缓存", tone: "emerald" });
+  } else {
+    badges.push({ label: "BF16 原版无损", tone: "neutral" });
+  }
+
+  if (quant !== "bf16_nvfp4_kv") {
+    if (kvDtype === "nvfp4") {
+      badges.push({ label: "NVFP4 键值缓存（G4 专属）", tone: "emerald" });
+    } else if (kvDtype === "fp8") {
+      badges.push({ label: "FP8 键值缓存（省 ~45% KV）", tone: "sky" });
+    }
+  }
+
+  if (specMode === "mtp") {
+    badges.push({ label: `MTP 投机解码 ×${specN}`, tone: "emerald" });
+  } else if (specMode === "auto") {
+    badges.push({ label: "MTP 投机自动探测", tone: "sky" });
+  }
+
+  badges.push({ label: "前缀缓存自动开启", tone: "sky" });
+  if (autotune === "max_throughput") {
+    badges.push({ label: "FlashInfer 极限吞吐自调优", tone: "amber" });
+  }
+
+  let g4Tip = "";
+  if (isG4 && quant === "bf16" && (kvDtype === "" || kvDtype === "auto")) {
+    g4Tip = "当前已选 G4 Blackwell 96GB：可将键值缓存切为 FP8 / NVFP4 释放长上下文显存，或切 FP8 权重/原生 NVFP4 配方进一步提速。";
+  } else if (isG4 && autotune !== "max_throughput") {
+    g4Tip = "G4 长时间满载推理可在下方将「核函数自调优模式」切为极限吞吐以榨干 Blackwell 算力。";
+  }
+  return { badges, g4Tip };
 }
 
 export interface UncensoredLoRAUiInfo {
@@ -424,7 +512,9 @@ export function resolveUncensoredLoRAInfo(recipe?: {
 
   // 不可开：优先注明已有去审查整模型版路线，其余统一标「无可用 LoRA」
   const fullModelRouteMap: Record<string, string> = {
-    "qwen/qwen4-35b-a3b-fp8": "已有去审查整模型版，推荐走整模型路线（OpenUncensored/Qwen4-35B-A3B-Uncensored 或 GGUF 版）；当前 vLLM FP8 不支持动态 LoRA",
+    "qwen/qwen4-35b-a3b-fp8": "已有去审查整模型版，推荐走整模型路线（OpenUncensored/Qwen4-35B-A3B-Uncensored、satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated 或 GGUF 版）；当前 vLLM FP8 不支持动态 LoRA",
+    "radixark/qwen4-35b-a3b-nvfp4": "已有同架构 G4 原生无审查 NVFP4 整模型版，推荐直接部署 satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
+    "nvidia/qwen3.6-35b-a3b-nvfp4": "已有同架构 G4 原生无审查 NVFP4 整模型版，推荐直接部署 AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4",
     "meta-models/muse-glimmer-1.5-30b": "已有去审查整模型版，推荐走整模型路线（AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF），或改用 GGUF 版开启 LoRA",
     "qwen/qwen3.8-27b-fp8": "已有去审查整模型版，推荐走整模型路线（hletrd/Qwen3.8-27B-Uncensored-GGUF），或改用 GGUF 版开启 LoRA",
     "google/gemma-4-e4b-it": "无可用 LoRA；已有去审查整模型版，推荐走整模型路线（llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF）",

@@ -61,7 +61,7 @@ test("S70-01 配方页支持 L4 实测与估算来源区分、显存分项账解
   assert.equal(est.extractL4RecipeMeta({ workflow_json: { engine: "vllm" } }), null);
 });
 
-test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与显存账且同步 106 款文案", () => {
+test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与显存账且同步 116 款文案", () => {
   const card = readSrc("features/recipes/RecipeCard.vue");
   const drawer = readSrc("features/recipes/ModelCompareDrawer.vue");
   assert.match(card, /extractL4RecipeMeta/);
@@ -75,6 +75,6 @@ test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与�
     "features/onboarding/KeyboardShortcutsModal.vue",
     "features/settings/MigrationCommandPanel.vue"
   ]) {
-    assert.match(readSrc(rel), /106\s*款/, `${rel} 必须同步为 106 款内置配方`);
+    assert.match(readSrc(rel), /116\s*款/, `${rel} 必须同步为 116 款内置配方`);
   }
 });

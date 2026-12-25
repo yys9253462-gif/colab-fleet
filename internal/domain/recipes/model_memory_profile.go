@@ -70,6 +70,25 @@ func kvAttnScaleForLlama(rec RecipeOut, params map[string]any, contextTokens int
 	}
 }
 
+func kvAttnScaleForVLLM(rec RecipeOut, params map[string]any, repo string) float64 {
+	if ResolveAdapter(rec).EngineKind() != "vllm" {
+		return 1.0
+	}
+	// 旧 Qwen4 专属 bf16_nvfp4_kv 已按实测 7500 字节/词元单独口径校准，不重复缩放。
+	if strings.EqualFold(repo, runtimes.Qwen4NativeKVModel) && usesQwen4NativeKV(rec, params) {
+		return 1.0
+	}
+	kvDtype := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "kv_cache_dtype", "")))
+	switch kvDtype {
+	case "fp8":
+		return 0.55 // FP8 键值缓存含缩放因子约占 BF16 的 55%
+	case "nvfp4":
+		return 0.32 // Blackwell 原生 NVFP4 键值缓存含块缩放约占 BF16 的 32%
+	default:
+		return 1.0
+	}
+}
+
 func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequences int) (float64, bool) {
 	if contextTokens <= 0 || sequences <= 0 {
 		return 0, false
@@ -89,7 +108,7 @@ func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequen
 		// llama-kv-cache-iswa.cpp 为滑窗预留一次默认微批 512 个位置，再向上对齐 256。
 		activeWindow = math.Ceil(math.Min(contextSize, float64(layout.slidingWindow+512))/256) * 256
 	}
-	attnScale := kvAttnScaleForLlama(rec, params, contextTokens)
+	attnScale := kvAttnScaleForLlama(rec, params, contextTokens) * kvAttnScaleForVLLM(rec, params, repo)
 	size := (contextSize*float64(layout.fullBytesPerToken)+activeWindow*float64(layout.slidingBytesPerToken))*attnScale +
 		float64(layout.fixedBytesPerSeq)
 	return size * float64(sequences) / (1 << 30), true
@@ -151,7 +170,8 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		p = cacheLayout{fullBytesPerToken: attentionBytes(4, 2, 512), slidingBytesPerToken: attentionBytes(20, 2, 256), slidingWindow: 512}
 	case "google/gemma-4-31b-it",
 		"mradermacher/gemma-4-31b-it-ara-heretic-gguf",
-		"bartowski/thedrummer_artemis-31b-v1.2-gguf": // 842da379、fc33534a、72c9a54c
+		"bartowski/thedrummer_artemis-31b-v1.2-gguf",
+		"aeon-7/gemma-4-31b-it-deckard-heretic-uncensored-nvfp4": // 842da379、fc33534a、72c9a54c、b6d9414f
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 4, 512), slidingBytesPerToken: attentionBytes(50, 16, 256), slidingWindow: 1024}
 	case "culturerevolt/gemma-4-12b-heretic-abliterated-gguf": // ca1e60be：48 层（8 全局单头×512 + 40 滑窗 1024 8×256，无共享层）
 		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 1, 512), slidingBytesPerToken: attentionBytes(40, 8, 256), slidingWindow: 1024}
@@ -159,30 +179,39 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		// 24 个物理层中 [6,18) 总共运行三遍，每遍保留自己的 KV 与短卷积历史。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 8, 128), slidingBytesPerToken: attentionBytes(40, 8, 128), slidingWindow: 1024,
 			fixedBytesPerSeq: 48 * 3 * (2*8*128 + 2*2304) * 4}
-	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf":
+	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf",
+		"redhatai/qwen3-coder-next-nvfp4":
 		p = cacheLayout{fullBytesPerToken: attentionBytes(12, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(36, 4096, 16, 128)}
 	case "qwen/qwen3.8-27b-fp8", "qwen/qwen3.6-27b", "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf",
-		"unsloth/qwen3.8-27b-gguf", "radixark/daisyrose-27b-gguf", "hletrd/qwen3.8-27b-uncensored-gguf": // c3a462cc、1cda14dd、4af51b35、2d4e6ad9、6734f6b7
+		"unsloth/qwen3.8-27b-gguf", "radixark/daisyrose-27b-gguf", "hletrd/qwen3.8-27b-uncensored-gguf",
+		"sakamakismile/huihui-qwen3.8-27b-abliterated-nvfp4": // c3a462cc、1cda14dd、4af51b35、2d4e6ad9、6734f6b7、36276309
 		p = cacheLayout{fullBytesPerToken: attentionBytes(16, 4, 256), fixedBytesPerSeq: recurrentCacheBytes(48, 6144, 16, 128)}
 	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf",
 		"mradermacher/ornith-1.5-9b-uncensored-gguf": // a713868a、6fd9d4f9：8 全注意力（4×256）+ 24 线性 GatedDeltaNet
 		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 4, 256), fixedBytesPerSeq: recurrentCacheBytes(24, 4096, 16, 128)}
+	case "nvidia/nvidia-nemotron-3-super-120b-a12b-nvfp4": // ff433f54：8 个注意力层（2×128）、40 个 Mamba2 层（128头×64维=8192）
+		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 2, 128), fixedBytesPerSeq: recurrentCacheBytes(40, 8192, 8, 128)}
 	case "nvidia/nvidia-nemotron-3-nano-30b-a3b-bf16",
+		"nvidia/nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4",
 		"netprojects/nemotron-labs-cascade-3-30b-a3b-gguf",
 		"unsloth/nemotron-3-nano-30b-a3b-gguf",
-		"synthetic0x/nemotron-labs-cascade-3-30b-a3b-heretic-gguf": // bf77c317、93edfed3、9ad8b366、7f8e0574：6 个注意力层、23 个 Mamba2 层
+		"synthetic0x/nemotron-labs-cascade-3-30b-a3b-heretic-gguf": // bf77c317、bee75962、93edfed3、9ad8b366、7f8e0574：6 个注意力层、23 个 Mamba2 层
 		p = cacheLayout{fullBytesPerToken: attentionBytes(6, 2, 128), fixedBytesPerSeq: recurrentCacheBytes(23, 4096, 8, 128)}
 	case "openbmb/minicpm-v-4.7-35b-a3b-gguf",
 		"llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf",
-		"atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf": // adc779c0、9d913f7d、e9a10697：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
+		"atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf",
+		"nvidia/qwen3.6-35b-a3b-nvfp4",
+		"aeon-7/qwen3.6-35b-a3b-heretic-nvfp4": // adc779c0、9d913f7d、e9a10697、1355db6a、0cd2beff：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
 	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf":
 		// llama_memory_hybrid_idx 在每个注意力层为每个位置并排存放原键和池化索引键。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256) + 10*2*128*2, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
-	case "qwen/qwen4-35b-a3b-fp8", "openuncensored/qwen4-35b-a3b-uncensored": // 96ea0a85、0b86787a
+	case "qwen/qwen4-35b-a3b-fp8", "openuncensored/qwen4-35b-a3b-uncensored",
+		"radixark/qwen4-35b-a3b-nvfp4", "satellitedown/qwen4-35b-a3b-nvfp4-abliterated": // 96ea0a85、0b86787a、b5e5f103、e0eb70d3
 		// 按瑞典 A6 887,808 词元实测极限校准（含 QSA 索引块对齐与 PagedAttention 页碎片，24,576 字节/词元），杜绝 900K 在 G4 误放行。
 		p = cacheLayout{fullBytesPerToken: 24576, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128) + 10*4*(128*2+3*8)}
-	case "meta-models/muse-glimmer-1.5-30b", "meta-models/muse-glimmer-1.5-30b-gguf",
+	case "meta-models/muse-glimmer-1.5-30b", "meta-models/muse-glimmer-1.5-30b-nvfp4",
+		"meta-models/muse-glimmer-1.5-30b-gguf",
 		"unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
 		// 52 层中 13 层全注意力、39 层滑窗 2048，每层 2 个 KV 头、头维 128。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(13, 2, 128), slidingBytesPerToken: attentionBytes(39, 2, 128), slidingWindow: 2048}

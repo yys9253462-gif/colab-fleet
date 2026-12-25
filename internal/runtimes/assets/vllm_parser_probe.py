@@ -33,6 +33,40 @@ def _dedup(items):
     return tuple(out)
 
 
+def _detect_local_mtp_layers(model_id):
+    """仅读取本地目录或 HF 本地缓存的 config.json 判断是否内置 MTP 预测层，绝不发起联网下载。"""
+    candidates = []
+    if model_id:
+        p = Path(model_id)
+        if p.is_dir():
+            candidates.append(p / "config.json")
+        else:
+            try:
+                from huggingface_hub import try_to_load_from_cache
+
+                hit = try_to_load_from_cache(repo_id=model_id, filename="config.json")
+                if isinstance(hit, str) and hit:
+                    candidates.append(Path(hit))
+            except Exception:
+                pass
+    for fp in candidates:
+        try:
+            if not fp.is_file() or fp.stat().st_size > 4 * 1024 * 1024:
+                continue
+            obj = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+            tc = obj.get("text_config") if isinstance(obj.get("text_config"), dict) else {}
+            best = 0
+            for src in (tc, obj):
+                for key in ("num_nextn_predict_layers", "mtp_num_hidden_layers"):
+                    v = src.get(key)
+                    if isinstance(v, int) and v > best:
+                        best = v
+            return best
+        except Exception:
+            continue
+    return None
+
+
 def _read_local_chat_template(model_id, explicit_tpl):
     """仅读取本地已存在的模板或 HF 本地缓存，绝不发起联网下载。"""
     candidates = []
@@ -172,6 +206,11 @@ def _probe_main():
     skip_reasoning = disable_reason or ("--reasoning-parser" in extra_args)
     skip_tool = disable_tool or ("--tool-call-parser" in extra_args) or ("--enable-auto-tool-choice" in extra_args)
     skip_prefix = ("--enable-prefix-caching" in extra_args) or ("--no-enable-prefix-caching" in extra_args)
+    quant_flags = (os.environ.get("NEXUS_VLLM_QUANT_FLAGS") or "").strip()
+    kv_dtype = (os.environ.get("NEXUS_VLLM_KV_DTYPE") or "").strip().lower()
+    spec_mode = (os.environ.get("NEXUS_VLLM_SPEC_MODE") or "").strip().lower()
+    spec_n_raw = (os.environ.get("NEXUS_VLLM_SPEC_N") or "").strip()
+    autotune_mode = (os.environ.get("NEXUS_VLLM_AUTOTUNE") or "").strip().lower()
 
     help_err = ""
     try:
@@ -305,8 +344,32 @@ def _probe_main():
 
     if not skip_prefix and want_prefix and "--enable-prefix-caching" in help_txt:
         flags.append("--enable-prefix-caching")
-    if "--disable-flashinfer-autotune" in help_txt and "--disable-flashinfer-autotune" not in extra_args:
+    if autotune_mode == "max_throughput":
+        print("[核函数调优] 已开启极限吞吐模式（保留 FlashInfer 核函数自调优）", file=sys.stderr)
+    elif "--disable-flashinfer-autotune" in help_txt and "--disable-flashinfer-autotune" not in extra_args:
         flags.append("--disable-flashinfer-autotune")
+
+    if kv_dtype in ("fp8", "nvfp4") and "--kv-cache-dtype" in help_txt:
+        if "--kv-cache-dtype" not in quant_flags and "--kv-cache-dtype" not in extra_args:
+            flags.extend(["--kv-cache-dtype", kv_dtype])
+            if kv_dtype == "nvfp4" and re.search(r"qwen[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+                if "--attention-config.indexer_kv_dtype" in help_txt and "--attention-config.indexer_kv_dtype" not in quant_flags:
+                    flags.extend(["--attention-config.indexer_kv_dtype", "fp8"])
+            print(f"[缓存加速] 已启用 vLLM 键值缓存量化：--kv-cache-dtype {kv_dtype}", file=sys.stderr)
+
+    spec_json = ""
+    if spec_mode in ("mtp", "auto") and "--speculative-config" in help_txt and "--speculative-config" not in extra_args:
+        spec_n = int(spec_n_raw) if spec_n_raw.isdigit() and 1 <= int(spec_n_raw) <= 8 else 2
+        mtp_layers = _detect_local_mtp_layers(model_id)
+        if spec_mode == "mtp":
+            if mtp_layers == 0:
+                print("[投机解码] 检测到当前模型配置不含原生 MTP 预测层，已自动跳过以防启动失败", file=sys.stderr)
+            else:
+                spec_json = f'{{"method":"mtp","num_speculative_tokens":{spec_n}}}'
+                print(f"[投机解码] 已启用原生 MTP 投机解码（num_speculative_tokens={spec_n}）", file=sys.stderr)
+        elif mtp_layers is not None and mtp_layers >= 1:
+            spec_json = f'{{"method":"mtp","num_speculative_tokens":{spec_n}}}'
+            print(f"[投机解码] 自动识别到模型内置 {mtp_layers} 层 MTP 预测头，已开启原生投机加速（num_speculative_tokens={spec_n}）", file=sys.stderr)
 
     note = ""
     if help_err:
@@ -319,7 +382,7 @@ def _probe_main():
         f"[解析器探测] 模型={model_id or 'unknown'} 思考解析器={pr or '无'} 工具解析器={pt or '无'}{note}",
         file=sys.stderr,
     )
-    return " ".join(flags)
+    return " ".join(flags), spec_json
 
 
 _saved_fd1 = None
@@ -334,9 +397,10 @@ try:
 except Exception:
     _saved_fd1 = None
 
+_RESULT, _SPEC_JSON = "", ""
 try:
     with contextlib.redirect_stdout(sys.stderr):
-        _RESULT = _probe_main()
+        _RESULT, _SPEC_JSON = _probe_main()
 finally:
     if _saved_fd1 is not None:
         try:
@@ -349,25 +413,37 @@ finally:
         finally:
             os.close(_saved_fd1)
 
+
+def _write_secure_out(path_str, content):
+    _p = Path(path_str)
+    _uid = os.getuid() if hasattr(os, "getuid") else None
+    _parent_ok = _p.is_absolute() and not _p.is_symlink() and not any(par.is_symlink() for par in _p.parents)
+    if _parent_ok and _uid is not None and _p.parent.exists():
+        _pst = _p.parent.lstat()
+        if _pst.st_uid != _uid or (_pst.st_mode & 0o022) != 0:
+            _parent_ok = False
+    if _parent_ok:
+        _flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        _fd = os.open(str(_p), _flags, 0o600)
+        with os.fdopen(_fd, "wb") as _fh:
+            _st = os.fstat(_fh.fileno())
+            if not stat.S_ISREG(_st.st_mode) or (_uid is not None and _st.st_uid != _uid):
+                raise OSError("结果文件非当前用户普通文件")
+            _fh.write(((content + "\n") if content else "").encode("utf-8"))
+
+
 _OUT_FILE = (os.environ.get("NEXUS_VLLM_PARSER_OUT") or "").strip()
 if _OUT_FILE:
     try:
-        _p = Path(_OUT_FILE)
-        _uid = os.getuid() if hasattr(os, "getuid") else None
-        _parent_ok = _p.is_absolute() and not _p.is_symlink() and not any(par.is_symlink() for par in _p.parents)
-        if _parent_ok and _uid is not None and _p.parent.exists():
-            _pst = _p.parent.lstat()
-            if _pst.st_uid != _uid or (_pst.st_mode & 0o022) != 0:
-                _parent_ok = False
-        if _parent_ok:
-            _flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-            _fd = os.open(str(_p), _flags, 0o600)
-            with os.fdopen(_fd, "wb") as _fh:
-                _st = os.fstat(_fh.fileno())
-                if not stat.S_ISREG(_st.st_mode) or (_uid is not None and _st.st_uid != _uid):
-                    raise OSError("结果文件非当前用户普通文件")
-                _fh.write(((_RESULT + "\n") if _RESULT else "").encode("utf-8"))
+        _write_secure_out(_OUT_FILE, _RESULT)
     except Exception as _exc:
         print(f"[解析器探测] 写入结果文件失败（{type(_exc).__name__}）", file=sys.stderr)
 elif _RESULT:
     print(_RESULT, file=_OUT)
+
+_SPEC_FILE = (os.environ.get("NEXUS_VLLM_SPEC_OUT") or "").strip()
+if _SPEC_FILE and _SPEC_JSON:
+    try:
+        _write_secure_out(_SPEC_FILE, _SPEC_JSON)
+    except Exception as _exc:
+        print(f"[投机解码] 写入参数文件失败（{type(_exc).__name__}）", file=sys.stderr)

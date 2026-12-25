@@ -199,7 +199,7 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		OperationID: "get-recipes",
 		Method:      http.MethodGet,
 		Path:        "/api/recipes",
-		Summary:     "获取 106 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+		Summary:     "获取 116 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
 		Tags:        []string{"配方广场"},
 	}, func(ctx context.Context, input *listRecipesInput) (*listRecipesOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {

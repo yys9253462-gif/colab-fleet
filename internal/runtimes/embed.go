@@ -23,17 +23,27 @@ const Qwen4NativeKVModel = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
 const Qwen4NativeKVRevision = "0b86787a3396095bc19ab2746ac58040ee53cc01"
 const Qwen4OfficialFP8Model = "Qwen/Qwen4-35B-A3B-FP8"
 const Qwen4OfficialFP8Revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+const Qwen4NVFP4Model = "RadixArk/Qwen4-35B-A3B-NVFP4"
+const Qwen4NVFP4Revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+const Qwen4AbliteratedNVFP4Model = "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated"
+const Qwen4AbliteratedNVFP4Revision = "e0eb70d36f6607602cb8c8c709c8edb9ef282dc3"
+const qwen4TokJSONSHAv1 = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+const qwen4TokJSONSHAv2 = "1db19f990396f040a361947bda643c36b90acbca6b453d997e85881a922d5636"
 
 // qwen4CompatTokenizerRevision 仅放行已逐字节核对 tokenizer-compat 五文件 SHA-256 的内置 Qwen4 仓库，
 // 绝不将此兼容词表套用到未核对的第三方同名社区仓库。
-func qwen4CompatTokenizerRevision(modelID string) (repo, rev string, ok bool) {
+func qwen4CompatTokenizerRevision(modelID string) (repo, rev, tokJSONSHA string, ok bool) {
 	switch {
 	case strings.EqualFold(modelID, Qwen4NativeKVModel):
-		return Qwen4NativeKVModel, Qwen4NativeKVRevision, true
+		return Qwen4NativeKVModel, Qwen4NativeKVRevision, qwen4TokJSONSHAv1, true
 	case strings.EqualFold(modelID, Qwen4OfficialFP8Model):
-		return Qwen4OfficialFP8Model, Qwen4OfficialFP8Revision, true
+		return Qwen4OfficialFP8Model, Qwen4OfficialFP8Revision, qwen4TokJSONSHAv1, true
+	case strings.EqualFold(modelID, Qwen4NVFP4Model):
+		return Qwen4NVFP4Model, Qwen4NVFP4Revision, qwen4TokJSONSHAv2, true
+	case strings.EqualFold(modelID, Qwen4AbliteratedNVFP4Model):
+		return Qwen4AbliteratedNVFP4Model, Qwen4AbliteratedNVFP4Revision, qwen4TokJSONSHAv2, true
 	default:
-		return "", "", false
+		return "", "", "", false
 	}
 }
 
@@ -65,6 +75,14 @@ type VLLMParams struct {
 	TrustRemoteCode bool
 	// EstimatedDiskGB 模型预计所需磁盘空间（GB），用于部署前自动水位检查与跨引擎旧缓存回收。
 	EstimatedDiskGB float64
+	// KVCacheDtype 可选 vLLM 键值缓存精度（""/auto 默认，fp8 适配 L4/A100/H100/G4，nvfp4 为 G4 Blackwell 专属）。
+	KVCacheDtype string
+	// SpecMode 可选 vLLM 原生投机解码模式（""/off 关闭，auto 自动探测，mtp 启用多词元预测头）。
+	SpecMode string
+	// SpecDraftNMax 可选 MTP 投机单步草稿词元数（0 表示按默认 2，显式范围 1..8）。
+	SpecDraftNMax int
+	// FlashInferAutotune 可选核函数调优模式（""/fast_start 默认极速冷启，max_throughput 开启自调优换取极限吞吐）。
+	FlashInferAutotune string
 }
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
@@ -444,6 +462,31 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	if reasoningParser != "" && !safeParserNameRe.MatchString(reasoningParser) {
 		return "", fmt.Errorf("reasoning_parser 含非法字符: %q", p.ReasoningParser)
 	}
+	kvCacheDtype := strings.ToLower(strings.TrimSpace(p.KVCacheDtype))
+	switch kvCacheDtype {
+	case "", "auto", "fp8", "nvfp4":
+	default:
+		return "", fmt.Errorf("kv_cache_dtype 仅支持 auto/fp8/nvfp4，实际: %q", p.KVCacheDtype)
+	}
+	specMode := strings.ToLower(strings.TrimSpace(p.SpecMode))
+	switch specMode {
+	case "", "auto", "mtp", "off":
+	default:
+		return "", fmt.Errorf("vLLM spec_mode 仅支持 auto/mtp/off，实际: %q", p.SpecMode)
+	}
+	if p.SpecDraftNMax < 0 || p.SpecDraftNMax > 8 {
+		return "", fmt.Errorf("vLLM spec_draft_n_max 越界（允许 0 表示自动或 1..8）: %d", p.SpecDraftNMax)
+	}
+	specNStr := ""
+	if p.SpecDraftNMax > 0 {
+		specNStr = strconv.Itoa(p.SpecDraftNMax)
+	}
+	autotuneMode := strings.ToLower(strings.TrimSpace(p.FlashInferAutotune))
+	switch autotuneMode {
+	case "", "fast_start", "max_throughput":
+	default:
+		return "", fmt.Errorf("flashinfer_autotune 仅支持 fast_start/max_throughput，实际: %q", p.FlashInferAutotune)
+	}
 	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
 	if strings.EqualFold(strings.TrimSpace(p.SelectedQuant), Qwen4NativeKVProfile) {
 		if !strings.EqualFold(modelID, Qwen4NativeKVModel) {
@@ -475,10 +518,11 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	// 仅适配已逐字节核对过 tokenizer-compat 词表的内置 Qwen4 仓库（禁用远端代码时自动启用标准 HF 快速分词器）；
 	// 绝不把该词表套用到未核对的同名社区模型；若调用方显式开启 TrustRemoteCode 则保留原生 Python 分词器路径。
 	tokenizerSetup := ""
-	if compatRepo, compatRev, ok := qwen4CompatTokenizerRevision(modelID); ok && !p.TrustRemoteCode {
+	if compatRepo, compatRev, tokJSONSHA, ok := qwen4CompatTokenizerRevision(modelID); ok && !p.TrustRemoteCode {
 		qwen4Replacer := strings.NewReplacer(
 			"{{QWEN4_COMPAT_REPO}}", compatRepo,
 			"{{QWEN4_COMPAT_REVISION}}", compatRev,
+			"{{QWEN4_TOKENIZER_JSON_SHA}}", tokJSONSHA,
 		)
 		tokenizerSetup = qwen4Replacer.Replace(withHFRetry.Replace(mustReadAsset("qwen4_tokenizer.sh")))
 	}
@@ -494,6 +538,10 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{MAX_MODEL_LEN}}", strconv.Itoa(maxLen),
 		"{{SELECTED_QUANT}}", normQuant,
 		"{{QUANT_FLAGS}}", quantFlags,
+		"{{KV_CACHE_DTYPE}}", kvCacheDtype,
+		"{{SPEC_MODE}}", specMode,
+		"{{SPEC_DRAFT_N_MAX}}", specNStr,
+		"{{FLASHINFER_AUTOTUNE}}", autotuneMode,
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
 		"{{WEIGHT_PROGRESS}}", strings.TrimRight(withHFRetry.Replace(mustReadAsset("vllm_weight_progress.py")), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),

@@ -9686,6 +9686,10 @@
             "description": "附带当前模式在线节点容量",
             "type": "boolean"
           },
+          "kv_cache_dtype": {
+            "description": "可选 vLLM 键值缓存精度（auto/fp8/nvfp4）",
+            "type": "string"
+          },
           "model_id": {
             "description": "本次部署实际使用的模型仓库",
             "type": "string"
@@ -16525,7 +16529,7 @@
             "description": "Error"
           }
         },
-        "summary": "获取 106 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+        "summary": "获取 116 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
         "tags": [
           "配方广场"
         ]

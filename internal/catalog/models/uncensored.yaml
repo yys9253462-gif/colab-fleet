@@ -48,7 +48,11 @@ models:
       port: 8000
       health_path: "/v1/models"
       quantization: "bf16"
+      kv_cache_dtype: "auto"
       max_model_len: 131072
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
       tool_call_parser: "qwen4"
       reasoning_parser: "qwen4"
       packages: ["vllm"]
@@ -56,7 +60,11 @@ models:
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "OpenUncensored/Qwen4-35B-A3B-Uncensored"}
       - {key: "quantization", label: "权重与缓存精度", type: "select", default: "bf16", options: ["bf16", "bf16_nvfp4_kv", "fp8"]}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "auto", options: ["auto", "fp8", "nvfp4"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-muse-glimmer-15-30b-uncensored-gguf"
     name: "Muse Glimmer 1.5 30B 无审查版（L4 实测 DFlash2 零拒答）"
@@ -366,14 +374,18 @@ models:
       port: 8000
       health_path: "/v1/models"
       quantization: "fp8"
+      kv_cache_dtype: "auto"
       max_model_len: 8192
+      flashinfer_autotune: "fast_start"
       tool_call_parser: "hermes"
       packages: ["vllm"]
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser hermes > /tmp/nexus_dolphin_venice_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_dolphin_venice_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "dphn/Dolphin-Mistral-24B-Venice-Edition"}
       - {key: "quantization", label: "量化方式", type: "select", default: "fp8", options: ["fp8", "bf16"]}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "auto", options: ["auto", "fp8", "nvfp4"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 8192}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen3-coder-next-uncensored-gguf"
     name: "Qwen3-Coder-Next 80B 无审查版（代码推理旗舰）"

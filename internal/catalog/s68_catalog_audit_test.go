@@ -12,8 +12,8 @@ import (
 // TestS68CatalogFull74CalibrationAndGuard 严格校验全 74 款内置模型的显存、磁盘、规范显卡档位、
 // 真机物理显存安全上限（通用 92% / vLLM 90% 池）、悬崖死锁区零命中与第四章全量校准基准。
 func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
-	if ExpectedBuiltinCount != 106 {
-		t.Fatalf("内置模型预期总数必须保持 106，实际为 %d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 116 {
+		t.Fatalf("内置模型预期总数必须保持 116，实际为 %d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
@@ -25,8 +25,8 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 
 	// 1. 验证五大分类精确计数，不删减既有模型 ID。
 	wantCategoryCounts := map[Category]int{
-		CategoryLLM:        26,
-		CategoryUncensored: 25,
+		CategoryLLM:        32,
+		CategoryUncensored: 29,
 		CategoryImage:      20,
 		CategoryVideo:      8,
 		CategoryAudio:      27,
@@ -143,6 +143,17 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-ministral3-14b-reasoning-gguf":     {11.5, 9.5, "T4-16GB", "gguf_q4", 0},
 		"model-gpt-oss-120b-gguf":                 {61.0, 63.0, "A100-80GB", "gguf_q4", 0},
 		"model-nemotron3-nano-30b-a3b-bf16":       {62.5, 63.5, "A100-80GB", "bf16", 16384},
+		// g4_blackwell.yaml（G4 Blackwell 96GB 原生 NVFP4 旗舰 6 款 + 无审查 4 款）
+		"model-nemotron3-super-120b-nvfp4":        {79.1, 79.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-qwen4-35b-a3b-nvfp4":               {30.0, 47.0, "G4-Blackwell-96GB", "nvfp4", 204800},
+		"model-muse-glimmer-15-30b-nvfp4":         {22.7, 19.0, "G4-Blackwell-96GB", "nvfp4", 409600},
+		"model-qwen3-coder-next-nvfp4":            {49.8, 48.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-qwen36-35b-a3b-nvfp4":              {26.9, 25.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-nemotron35-lightning-30b-nvfp4":    {24.2, 23.0, "G4-Blackwell-96GB", "nvfp4", 204800},
+		"model-qwen4-35b-a3b-abliterated-nvfp4":   {29.3, 46.0, "G4-Blackwell-96GB", "nvfp4", 204800},
+		"model-qwen36-35b-a3b-heretic-nvfp4":      {26.8, 25.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-qwen38-27b-abliterated-nvfp4":      {27.5, 22.0, "G4-Blackwell-96GB", "nvfp4", 131072},
+		"model-gemma4-31b-heretic-nvfp4":          {28.6, 22.0, "G4-Blackwell-96GB", "nvfp4", 131072},
 
 		// uncensored.yaml + uncensored_l4.yaml（25 款）
 		"model-qwen4-35b-a3b-uncensored-gguf":             {34.7, 36.0, "A100-40GB", "gguf_q4", 0},
@@ -418,8 +429,8 @@ func TestS68EmbeddedYAMLFilesLineLimitAndPureLF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 9 {
-		t.Fatalf("预期 9 份内嵌 YAML 文件，实际 %d 份", len(files))
+	if len(files) != 10 {
+		t.Fatalf("预期 10 份内嵌 YAML 文件，实际 %d 份", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {

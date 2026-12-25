@@ -261,7 +261,7 @@ async function handleSubmit() {
           <p class="mb-4 text-lg font-semibold">混合显卡与多模态模型工作台</p>
           <div class="brand-capabilities text-xs text-blue-100">
             <span><Zap />六档显卡</span>
-            <span><Blocks />106 款配方</span>
+            <span><Blocks />116 款配方</span>
             <span><Network />统一网关</span>
           </div>
         </div>

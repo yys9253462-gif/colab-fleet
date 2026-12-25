@@ -102,6 +102,89 @@ var vllmWeightProfiles = map[string]vllmWeightProfile{
 		BaseOverheadGiB: 3.20,
 		IsVLM:           false,
 	},
+	// 2026-12 G4 Blackwell 96GB 原生 NVFP4 旗舰与无审查大模型（10 款，逐仓实测 safetensors 精确体积）
+	"nvidia/nvidia-nemotron-3-super-120b-a12b-nvfp4": {
+		// NVIDIA 官方 120B-A12B LatentMoE+Mamba2，实测 17 片 74.80 GiB，纯文本自带 MTP。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  74.80,
+		VisionAudioGiB:  0,
+		BaseOverheadGiB: 3.60,
+		IsVLM:           false,
+	},
+	"radixark/qwen4-35b-a3b-nvfp4": {
+		// 全仓实测 43.66 GiB，其中约 19.82 GiB 为卸载内存的 FP8 PLE/n-gram 词表，常驻 GPU 约 23.84 GiB。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  23.84,
+		VisionAudioGiB:  0,
+		CPUOffloadedGiB: 19.82,
+		BaseOverheadGiB: 3.40,
+		IsVLM:           false,
+	},
+	"satellitedown/qwen4-35b-a3b-nvfp4-abliterated": {
+		// 全仓实测 42.91 GiB，实测独立分片 model-fp8-mtp-ple.safetensors 为 19.82 GiB（卸载内存），常驻 GPU 23.09 GiB。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  23.09,
+		VisionAudioGiB:  0,
+		CPUOffloadedGiB: 19.82,
+		BaseOverheadGiB: 3.40,
+		IsVLM:           false,
+	},
+	"meta-models/muse-glimmer-1.5-30b-nvfp4": {
+		// Meta 官方 QAT NVFP4 全仓实测 16.21 GiB（拆分文本主干 14.71 GiB + 视觉编码器 1.50 GiB）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  14.71,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.60,
+		IsVLM:           true,
+	},
+	"redhatai/qwen3-coder-next-nvfp4": {
+		// RedHatAI 官方 80B 代码巨模 NVFP4 全仓实测 44.30 GiB（纯文本）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  44.30,
+		VisionAudioGiB:  0,
+		BaseOverheadGiB: 3.60,
+		IsVLM:           false,
+	},
+	"nvidia/qwen3.6-35b-a3b-nvfp4": {
+		// NVIDIA ModelOpt 官方 250 万下载 MoE NVFP4，全仓实测 21.82 GiB（文本 20.32 GiB + 视觉 1.50 GiB）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  20.32,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
+	"nvidia/nvidia-nemotron-3.5-lightning-30b-a3b-nvfp4": {
+		// NVIDIA 官方 1M 混合 Mamba2+MoE NVFP4，全仓实测 20.08 GiB（纯文本自带 MTP）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  20.08,
+		VisionAudioGiB:  0,
+		BaseOverheadGiB: 3.40,
+		IsVLM:           false,
+	},
+	"aeon-7/qwen3.6-35b-a3b-heretic-nvfp4": {
+		// AEON-7 多模态无审查 Heretic NVFP4，全仓实测 21.75 GiB（文本 20.25 GiB + 视觉 1.50 GiB）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  20.25,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
+	"sakamakismile/huihui-qwen3.8-27b-abliterated-nvfp4": {
+		// Huihui Qwen3.8-27B 精准层去审查多模态 NVFP4，全仓实测 19.15 GiB（文本 17.65 GiB + 视觉 1.50 GiB）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  17.65,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.50,
+		IsVLM:           true,
+	},
+	"aeon-7/gemma-4-31b-it-deckard-heretic-uncensored-nvfp4": {
+		// Gemma 4 31B DECKARD Heretic 无审查 NVFP4-AWQ，全仓实测 19.05 GiB（文本 17.55 GiB + 视觉 1.50 GiB）。
+		DefaultQuant:    "nvfp4",
+		TextWeightsGiB:  17.55,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.60,
+		IsVLM:           true,
+	},
 }
 
 // modelVLLMWeightAndOverhead 查询内置 vLLM 模型在指定量化档位下的常驻 GPU 权重与引擎基础开销（GiB）。

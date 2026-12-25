@@ -16,7 +16,8 @@ import {
   Rocket,
   Server,
   ShieldCheck,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Zap
 } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
@@ -33,6 +34,8 @@ import {
   CONTEXT_PRESETS,
   VRAM_SAFE_FRACTION,
   calcMinVramGbForRacer,
+  describeVllmAcceleration,
+  formatAdvancedOptionLabel,
   formatQuantLabel,
   isVllmRecipe,
   matchesContextPreset,
@@ -168,9 +171,20 @@ const uncensoredLoraEnabled = computed({
     formParams.uncensored_lora = checked ? "on" : "off";
   }
 });
+const VLLM_ACCEL_PARAM_KEYS = new Set(["kv_cache_dtype", "spec_mode", "spec_draft_n_max", "flashinfer_autotune"]);
+const vllmAccelParams = computed(() =>
+  isVllmRecipe(props.recipe) ? extractedParams.value.filter((p) => VLLM_ACCEL_PARAM_KEYS.has(p.key)) : []
+);
+const vllmAccelSummary = computed(() =>
+  describeVllmAcceleration(props.recipe, formParams, chosenNode.value?.gpu_type || props.recipe?.default_gpu)
+);
 const otherParams = computed(() =>
   extractedParams.value.filter(
-    (p) => p.key !== quantParam.value?.key && p.key !== contextParam.value?.key && p.key !== "uncensored_lora"
+    (p) =>
+      p.key !== quantParam.value?.key &&
+      p.key !== contextParam.value?.key &&
+      p.key !== "uncensored_lora" &&
+      !(isVllmRecipe(props.recipe) && VLLM_ACCEL_PARAM_KEYS.has(p.key))
   )
 );
 
@@ -181,6 +195,7 @@ const estimateRequest = computed(() => {
   const framesRaw = Number(formParams.frames ?? formParams.num_frames);
   const memUtilRaw = Number(formParams.gpu_memory_utilization);
   const resolutionRaw = String(formParams.resolution ?? "").trim();
+  const kvCacheDtypeRaw = String(formParams.kv_cache_dtype ?? "").trim().toLowerCase();
   return {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
@@ -189,6 +204,7 @@ const estimateRequest = computed(() => {
     ...(Number.isFinite(gpuLayersRaw) && gpuLayersRaw > 0 ? { gpu_layers: Math.round(gpuLayersRaw) } : {}),
     ...(Number.isFinite(framesRaw) && framesRaw > 0 ? { frames: Math.round(framesRaw) } : {}),
     ...(Number.isFinite(memUtilRaw) && memUtilRaw > 0.05 && memUtilRaw <= 0.99 ? { gpu_memory_utilization: memUtilRaw } : {}),
+    ...(kvCacheDtypeRaw && kvCacheDtypeRaw !== "auto" ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
     include_node_capacity: true
@@ -1052,6 +1068,57 @@ function goRacer(): void {
         </div>
 
         <div
+          v-if="vllmAccelSummary"
+          class="space-y-2.5 rounded-xl border border-sky-500/30 bg-sky-500/5 px-3.5 py-3 text-[11px]"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+              <Zap class="h-3.5 w-3.5 text-sky-500" />
+              G4 / vLLM 推理加速引擎
+            </span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-for="b in vllmAccelSummary.badges"
+                :key="b.label"
+                class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  b.tone === 'emerald'
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : b.tone === 'sky'
+                    ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                    : b.tone === 'amber'
+                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                    : 'bg-slate-500/12 text-slate-600 dark:text-slate-300'
+                "
+              >{{ b.label }}</span>
+            </div>
+          </div>
+          <p v-if="vllmAccelSummary.g4Tip" class="leading-relaxed text-nexus-secondary">
+            {{ vllmAccelSummary.g4Tip }}
+          </p>
+          <div v-if="vllmAccelParams.length > 0" class="grid grid-cols-1 gap-2.5 pt-0.5 sm:grid-cols-2">
+            <label v-for="p in vllmAccelParams" :key="p.key" class="block space-y-1">
+              <span class="font-medium text-nexus-muted">{{ p.label || p.key }}</span>
+              <select
+                v-if="p.options && p.options.length > 0"
+                v-model="formParams[p.key]"
+                class="nexus-select bg-nexus-bg py-1.5"
+              >
+                <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
+              </select>
+              <input
+                v-else
+                v-model="formParams[p.key]"
+                :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                min="1"
+                max="8"
+                class="nexus-input bg-nexus-bg py-1.5 font-mono"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div
           v-if="uncensoredLoraInfo"
           class="space-y-1.5 rounded-xl border px-3.5 py-2.5 text-[11px]"
           :class="uncensoredLoraInfo.available ? 'border-nexus-border bg-nexus-elevated/80 text-nexus-text' : 'border-nexus-border/70 bg-nexus-elevated/40 text-nexus-muted opacity-75'"
@@ -1124,7 +1191,7 @@ function goRacer(): void {
                   v-model="formParams[p.key]"
                   class="nexus-select bg-nexus-surface py-1.5"
                 >
-                  <option v-for="opt in p.options" :key="opt" :value="opt">{{ opt }}</option>
+                  <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
                 </select>
                 <input
                   v-else

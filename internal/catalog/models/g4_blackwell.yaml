@@ -1,0 +1,412 @@
+# 星穹算力台二代内置模型清单：G4 Blackwell 96GB 原生 NVFP4 旗舰与无审查专精（10 款：通用旗舰 6 款 + 无审查 4 款）
+models:
+  - id: "model-nemotron3-super-120b-nvfp4"
+    name: "Nemotron-3 Super 120B-A12B（G4 专属原生 NVFP4 + MTP 巨模）"
+    category: "llm"
+    description: "NVIDIA 官方 120B 总参 / 12B 激活 LatentMoE + Mamba2 混合巨模原生 NVFP4 满血版（实测 74.80 GiB、256K 上下文、自带 MTP 预测头）。单卡 G4 Blackwell 96GB 默认 128K + FP8 键值缓存 + MTP 投机解码稳跑约 79.1 GiB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 79.1
+    estimated_disk_gb: 79
+    model_repo: "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
+    license_name: "NVIDIA-Nemotron-Open"
+    params_b: 120
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4巨模"
+    source_url: "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "deepseek_r1"
+      trust_remote_code: true
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 70–115 tok/s（原生 NVFP4 + MTP）"
+      l4_ttft_label: "估算首字 ~0.6s"
+      vram_ledger: "NVFP4 权重 74.80G + FP8 KV(128K 0.71G) + 开销 3.60G → 128K 79.1G（G4 专属）"
+      l4_tier_status: "large_gpu_only"
+      license_warning: "NVIDIA Nemotron 开放模型许可（商用需核对条款）"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser deepseek_r1 > /tmp/nexus_nemotron_super_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_nemotron_super_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-nvfp4"
+    name: "Qwen4-35B-A3B NVFP4 极速满血版（G4 原生 4 比特 + MTP）"
+    category: "llm"
+    description: "RadixArk 开源 Qwen4-35B-A3B 原生 ModelOpt NVFP4 满血版（Apache-2.0，全仓 43.66 GiB，约 19.8 GiB n-gram 词表自动卸载内存，GPU 常驻仅 23.84 GiB，自带完整验签兼容分词器与原生 MTP 预测层），G4 96GB 默认 200K + FP8 缓存 + MTP 仅占 30.0 GiB，可直拉 1M 上下文。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 30.0
+    estimated_disk_gb: 47
+    model_repo: "RadixArk/Qwen4-35B-A3B-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4极速"
+    source_url: "https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "RadixArk/Qwen4-35B-A3B-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 204800
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "qwen4"
+      reasoning_parser: "qwen4"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 180–280 tok/s（原生 NVFP4 + MTP）"
+      l4_ttft_label: "估算首字 ~0.3s"
+      vram_ledger: "NVFP4 GPU权重 23.84G（词表内存卸载）+ FP8 KV(200K 2.76G) + 开销 3.40G → 200K 30.0G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 > /tmp/nexus_qwen4_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "RadixArk/Qwen4-35B-A3B-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 204800}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-muse-glimmer-15-30b-nvfp4"
+    name: "Muse Glimmer 1.5 30B NVFP4（Meta 官方 Blackwell 极速版）"
+    category: "llm"
+    description: "Meta 官方量化感知蒸馏 Muse Glimmer 1.5 30B 原生 NVFP4（Apache-2.0，全仓仅 16.21 GiB 含视觉编码器，原生 1M 上下文与四档思考）。G4 96GB 默认 400K + FP8 缓存仅占 22.7 GiB，单流速度与并发吞吐远超 BF16 原版。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 22.7
+    estimated_disk_gb: 19
+    model_repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 30
+    default_quant: "nvfp4"
+    release_label: "2026-12 Meta官方"
+    source_url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 409600
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "muse_glimmer"
+      reasoning_parser: "muse_glimmer"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 90–140 tok/s（Meta 官方 QAT NVFP4）"
+      l4_ttft_label: "估算首字 ~0.4s"
+      vram_ledger: "NVFP4 权重 14.71G + 视觉 1.50G + FP8 KV(400K 2.84G) + 开销 3.60G → 400K 22.7G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer > /tmp/nexus_glimmer_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_glimmer_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "meta-models/Muse-Glimmer-1.5-30B-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 409600}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen3-coder-next-nvfp4"
+    name: "Qwen3-Coder-Next 80B NVFP4（RedHat 官方代码巨模极速版）"
+    category: "llm"
+    description: "RedHatAI 官方验证 vLLM 80B 代码编程巨模原生 NVFP4（Apache-2.0，实测 44.30 GiB，46 万下载，256K 上下文），G4 96GB 默认 128K + FP8 键值缓存仅占 49.8 GiB，专为代码仓库重构与自主智能体打造。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 49.8
+    estimated_disk_gb: 48
+    model_repo: "RedHatAI/Qwen3-Coder-Next-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 79.7
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4编程王"
+    source_url: "https://huggingface.co/RedHatAI/Qwen3-Coder-Next-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "RedHatAI/Qwen3-Coder-Next-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "qwen3"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 110–170 tok/s（80B MoE 原生 NVFP4）"
+      l4_ttft_label: "估算首字 ~0.5s"
+      vram_ledger: "NVFP4 权重 44.30G + FP8 KV(128K 1.88G) + 开销 3.60G → 128K 49.8G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 > /tmp/nexus_qwen3_coder_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen3_coder_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "RedHatAI/Qwen3-Coder-Next-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen36-35b-a3b-nvfp4"
+    name: "Qwen3.6-35B-A3B NVFP4（NVIDIA 官方 250 万下载 MoE + MTP）"
+    category: "llm"
+    description: "NVIDIA ModelOpt 官方发布 250 万下载 Qwen3.6-35B-A3B 多模态混合专家原生 NVFP4（Apache-2.0，实测 21.82 GiB 含视觉编码器，自带原生 MTP 预测层），G4 96GB 默认 128K + FP8 缓存 + MTP 仅占 26.9 GiB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 26.9
+    estimated_disk_gb: 25
+    model_repo: "nvidia/Qwen3.6-35B-A3B-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "nvfp4"
+    release_label: "2026-12 250万下"
+    source_url: "https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "nvidia/Qwen3.6-35B-A3B-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "hermes"
+      reasoning_parser: "qwen3"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 180–260 tok/s（原生 NVFP4 + MTP）"
+      l4_ttft_label: "估算首字 ~0.3s"
+      vram_ledger: "NVFP4 权重 20.32G + 视觉 1.50G + FP8 KV(128K 1.56G) + 开销 3.50G → 128K 26.9G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 > /tmp/nexus_qwen36_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen36_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "nvidia/Qwen3.6-35B-A3B-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-nemotron35-lightning-30b-nvfp4"
+    name: "Nemotron-3.5 Lightning 30B-A3B NVFP4（1M 极速 + MTP）"
+    category: "llm"
+    description: "NVIDIA 官方 72 万下载 Mamba2 + MoE 混合超长上下文极速版（OpenMDW-1.1，实测 20.08 GiB，原生 1M 上下文、仅 6 个注意力层且自带 MTP 预测头），G4 96GB 默认 200K + FP8 缓存 + MTP 仅占 24.2 GiB，极适合超大项目与高并发。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 24.2
+    estimated_disk_gb: 23
+    model_repo: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+    license_name: "OpenMDW-1.1"
+    params_b: 30
+    default_quant: "nvfp4"
+    release_label: "2026-12 1M极速"
+    source_url: "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 204800
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "deepseek_r1"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 220–340 tok/s（Mamba2+NVFP4+MTP）"
+      l4_ttft_label: "估算首字 ~0.25s"
+      vram_ledger: "NVFP4 权重 20.08G + FP8 KV(200K 0.69G) + 开销 3.40G → 200K 24.2G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser deepseek_r1 > /tmp/nexus_nemotron35_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_nemotron35_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 204800}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-abliterated-nvfp4"
+    name: "Qwen4-35B-A3B 无审查 NVFP4 极速版（G4 原生 4 比特 + MTP）"
+    category: "uncensored"
+    description: "低拒答 v3 精确去拒绝层 Qwen4-35B-A3B 原生 ModelOpt NVFP4 满血版（Apache-2.0，全仓 42.91 GiB，19.82 GiB PLE 词表自动卸载内存，GPU 常驻仅 23.09 GiB，自带验签兼容分词器与原生 MTP 预测层），比原版 BF16 省 57+ GiB 显存、带宽降为 1/4，G4 可直拉 1M 上下文。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 29.3
+    estimated_disk_gb: 46
+    model_repo: "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4无审查王"
+    source_url: "https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 204800
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "qwen4"
+      reasoning_parser: "qwen4"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 180–280 tok/s（原生 NVFP4 + MTP）"
+      l4_ttft_label: "估算首字 ~0.3s"
+      vram_ledger: "NVFP4 GPU权重 23.09G（词表内存卸载）+ FP8 KV(200K 2.76G) + 开销 3.40G → 200K 29.3G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 > /tmp/nexus_qwen4_unc_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_unc_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 204800}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen36-35b-a3b-heretic-nvfp4"
+    name: "Qwen3.6-35B-A3B Heretic 无审查 NVFP4（G4 多模态 + MTP）"
+    category: "uncensored"
+    description: "AEON-7 开源 Qwen3.6-35B-A3B Heretic 零拒答多模态原生 NVFP4（Apache-2.0，实测 21.75 GiB 保留完整视觉能力与原生 MTP 预测层），G4 96GB 默认 128K + FP8 缓存 + MTP 仅占 26.8 GiB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 26.8
+    estimated_disk_gb: 25
+    model_repo: "AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4多模态"
+    source_url: "https://huggingface.co/AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "hermes"
+      reasoning_parser: "qwen3"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 180–260 tok/s（原生 NVFP4 + MTP）"
+      l4_ttft_label: "估算首字 ~0.3s"
+      vram_ledger: "NVFP4 权重 20.25G + 视觉 1.50G + FP8 KV(128K 1.56G) + 开销 3.50G → 128K 26.8G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 > /tmp/nexus_qwen36_heretic_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen36_heretic_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AEON-7/Qwen3.6-35B-A3B-heretic-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen38-27b-abliterated-nvfp4"
+    name: "Qwen3.8-27B Huihui 去审查 NVFP4（G4 稠密多模态 + MTP）"
+    category: "uncensored"
+    description: "基于 Huihui-AI 456 万下载 Qwen3.8-27B 精准层去审查版的原生 NVFP4 W4A4 多模态权重（Apache-2.0，实测 19.15 GiB 含视觉与原生 MTP 预测层），G4 96GB 默认 128K + FP8 缓存 + MTP 仅占 27.5 GiB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 27.5
+    estimated_disk_gb: 22
+    model_repo: "sakamakismile/Huihui-Qwen3.8-27B-abliterated-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 27.8
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4稠密"
+    source_url: "https://huggingface.co/sakamakismile/Huihui-Qwen3.8-27B-abliterated-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "sakamakismile/Huihui-Qwen3.8-27B-abliterated-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "hermes"
+      reasoning_parser: "qwen3"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 95–145 tok/s（27B 稠密 NVFP4 + MTP）"
+      l4_ttft_label: "估算首字 ~0.4s"
+      vram_ledger: "NVFP4 权重 17.65G + 视觉 1.50G + FP8 KV(128K 4.84G) + 开销 3.50G → 128K 27.5G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 > /tmp/nexus_qwen38_unc_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen38_unc_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "sakamakismile/Huihui-Qwen3.8-27B-abliterated-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-31b-heretic-nvfp4"
+    name: "Gemma 4 31B DECKARD Heretic 无审查 NVFP4（G4 视觉旗舰）"
+    category: "uncensored"
+    description: "Gemma 4 31B 稠密多模态无审查 DECKARD Heretic 原生 ModelOpt NVFP4-AWQ 版（Apache-2.0，实测 19.05 GiB 保留完整图文理解，256K 上下文），G4 96GB 默认 128K + FP8 缓存仅占 28.6 GiB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 28.6
+    estimated_disk_gb: 22
+    model_repo: "AEON-7/Gemma-4-31B-it-DECKARD-HERETIC-Uncensored-NVFP4"
+    license_name: "Apache-2.0"
+    params_b: 31.3
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4视觉无审"
+    source_url: "https://huggingface.co/AEON-7/Gemma-4-31B-it-DECKARD-HERETIC-Uncensored-NVFP4"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "AEON-7/Gemma-4-31B-it-DECKARD-HERETIC-Uncensored-NVFP4"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "nvfp4"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "gemma4"
+      reasoning_parser: "gemma4"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4 估算 75–110 tok/s（31B 稠密原生 NVFP4）"
+      l4_ttft_label: "估算首字 ~0.45s"
+      vram_ledger: "NVFP4 权重 17.55G + 视觉 1.50G + FP8 KV(128K 5.93G) + 开销 3.60G → 128K 28.6G"
+      l4_tier_status: "large_gpu_only"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 > /tmp/nexus_gemma4_31b_heretic_nvfp4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_gemma4_31b_heretic_nvfp4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AEON-7/Gemma-4-31B-it-DECKARD-HERETIC-Uncensored-NVFP4"}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}

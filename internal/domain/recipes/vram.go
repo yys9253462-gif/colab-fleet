@@ -250,6 +250,9 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	if req.GPUMemoryUtilization > 0.05 && req.GPUMemoryUtilization <= 0.99 {
 		params["gpu_memory_utilization"] = req.GPUMemoryUtilization
 	}
+	if strings.TrimSpace(req.KVCacheDtype) != "" {
+		params["kv_cache_dtype"] = strings.ToLower(strings.TrimSpace(req.KVCacheDtype))
+	}
 	if strings.TrimSpace(req.UncensoredLoRA) != "" {
 		params["uncensored_lora"] = strings.ToLower(strings.TrimSpace(req.UncensoredLoRA))
 	}
@@ -284,10 +287,16 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 	}
 
 	quantTag := ""
+	kvDtype := ""
 	if rec != nil {
 		quantTag = strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "quant_tag", ""))
+		kvDtype = strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "kv_cache_dtype", "")))
 	} else if params != nil {
 		quantTag = strings.TrimSpace(toString(params["quant_tag"]))
+		kvDtype = strings.ToLower(strings.TrimSpace(toString(params["kv_cache_dtype"])))
+	}
+	if isVLLMEngine && kvDtype == "nvfp4" && !supportsBlackwellNVFP4GPU(gpuType) {
+		return fmt.Sprintf("显卡架构不兼容拦截：%s 非 Blackwell 架构，硬件不支持 vLLM NVFP4 键值缓存（请切换 FP8 键值缓存、原精度或改用 G4-Blackwell-96GB）", gpuType)
 	}
 	allQuantLow := strings.ToLower(cleanQuant + " " + quantTag + " " + targetModel)
 	if (strings.Contains(allQuantLow, "nvfp4") || isNativeNVFP4Repo(targetModel)) && !supportsBlackwellNVFP4GPU(gpuType) {
@@ -295,6 +304,9 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 	}
 	if isBelowSM80GPU(gpuType) {
 		if isVLLMEngine {
+			if kvDtype == "fp8" {
+				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 vLLM FP8 键值缓存，请改用 auto 原精度或换用 L4-24GB/A100/G4 显卡", gpuType)
+			}
 			if isNativeFP8Repo(targetModel) {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持原生 FP8 模型「%s」，建议改选 GGUF 量化模型或换用 L4-24GB/A100/G4 显卡", gpuType, targetModel)
 			}

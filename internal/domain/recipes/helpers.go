@@ -63,7 +63,8 @@ var paramLabelMap = map[string]string{
 	"model_id": "开源模型仓库标识", "quantization": "动态量化方式", "quant_tag": "GGUF 量化档位",
 	"max_model_len": "最大上下文长度", "ctx_size": "上下文窗口大小", "ngl": "显卡卸载层数",
 	"parallel_slots": "并发推理槽位", "flash_attn": "闪存注意力开关",
-	"kv_cache_type": "KV 缓存量化精度", "spec_dflash": "DFlash 投机加速",
+	"kv_cache_type": "KV 缓存量化精度", "kv_cache_dtype": "vLLM 键值缓存精度",
+	"spec_dflash": "DFlash 投机加速", "flashinfer_autotune": "核函数自调优模式",
 	"spec_mode": "投机解码模式", "spec_draft_n_max": "投机单步最大词元",
 	"n_cpu_moe": "MoE 专家内存卸载层", "mmproj": "视觉投影开关", "uncensored_lora": "无审查 LoRA 开关",
 	"reasoning_format": "思考解析格式", "reasoning_effort": "默认思考强度", "reasoning_budget": "思考词元预算",
@@ -381,6 +382,12 @@ func validateMediaNumericParams(params map[string]any) error {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q8_0_q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "kv_cache_dtype", []string{"auto", "fp8", "nvfp4"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "flashinfer_autotune", []string{"fast_start", "max_throughput"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "spec_dflash", []string{"auto", "on", "off"}); err != nil {

@@ -1634,7 +1634,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 106 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 116 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;
@@ -6661,6 +6661,8 @@ export interface components {
             gpu_memory_utilization?: number;
             /** @description 附带当前模式在线节点容量 */
             include_node_capacity?: boolean;
+            /** @description 可选 vLLM 键值缓存精度（auto/fp8/nvfp4） */
+            kv_cache_dtype?: string;
             /** @description 本次部署实际使用的模型仓库 */
             model_id?: string;
             /**

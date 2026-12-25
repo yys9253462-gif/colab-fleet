@@ -144,8 +144,13 @@ const vramBarClass = computed(() => {
         class="inline-flex items-center rounded-md border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-800 dark:text-rose-300"
       >{{ l4Meta.licenseWarning }}</span>
       <span
-        v-if="l4Meta?.l4TierStatus === 'large_gpu_only'"
-        title="默认显存超过 L4 24GB 可用上限（22.5GB），请使用 A100/G4 大卡运行"
+        v-if="recipe.default_quant === 'nvfp4'"
+        title="Blackwell 原生 4 比特张量核心满血格式，仅支持 G4-Blackwell-96GB（SM120）及 Blackwell 架构显卡"
+        class="inline-flex items-center rounded-md border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:text-sky-300"
+      >G4 原生 NVFP4</span>
+      <span
+        v-if="l4Meta?.l4TierStatus === 'large_gpu_only' && (isL4LargeGpuOnly || recipe.default_quant !== 'nvfp4')"
+        title="默认显存或硬件架构超出 L4 24GB 范围，请使用 A100/G4 大卡运行"
         class="inline-flex items-center rounded-md border border-slate-500/35 bg-slate-500/12 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-300"
       >大卡专属 · L4 不可用</span>
       <span

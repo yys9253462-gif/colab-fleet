@@ -410,10 +410,14 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.ParallelSlots, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "kv_cache_type":
 		w.KVCacheType, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "kv_cache_dtype":
+		w.KVCacheDtype, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "spec_mode":
 		w.SpecMode, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "spec_draft_n_max":
 		w.SpecDraftNMax, err = strconv.Atoi(rawVal)
+	case "flashinfer_autotune":
+		w.FlashInferAutotune, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "n_cpu_moe":
 		w.NCPUMoE, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "mmproj":

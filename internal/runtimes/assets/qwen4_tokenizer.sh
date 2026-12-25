@@ -14,7 +14,7 @@ import tempfile
 REPO = "{{QWEN4_COMPAT_REPO}}"
 REVISION = "{{QWEN4_COMPAT_REVISION}}"
 FILES = {
-    "tokenizer-compat/tokenizer.json": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "tokenizer-compat/tokenizer.json": "{{QWEN4_TOKENIZER_JSON_SHA}}",
     "tokenizer-compat/tokenizer_config.json": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
     "tokenizer-compat/chat_template.jinja": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
     "tokenizer-compat/vocab.json": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42",

@@ -52,19 +52,27 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	}
 	toolParser := extractStringParam(mergedParams, wfForParser, "tool_call_parser", "")
 	reasoningParser := extractStringParam(mergedParams, wfForParser, "reasoning_parser", "")
+	specDraftNMax, err := parseLlamaSpecDraftNMax(mergedParams, recipe.WorkflowJSON)
+	if err != nil {
+		return "", err
+	}
 	script, err := runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
-		CardStart:       started,
-		ModelID:         modelID,
-		Port:            port,
-		MaxModelLen:     maxLen,
-		SelectedQuant:   quant,
-		Packages:        pkgs,
-		HFEndpoint:      hfEndpoint,
-		HFToken:         hfToken,
-		ToolCallParser:  toolParser,
-		ReasoningParser: reasoningParser,
-		TrustRemoteCode: extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
-		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
+		CardStart:          started,
+		ModelID:            modelID,
+		Port:               port,
+		MaxModelLen:        maxLen,
+		SelectedQuant:      quant,
+		Packages:           pkgs,
+		HFEndpoint:         hfEndpoint,
+		HFToken:            hfToken,
+		ToolCallParser:     toolParser,
+		ReasoningParser:    reasoningParser,
+		TrustRemoteCode:    extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		EstimatedDiskGB:    estimateRequiredDiskGB(recipe, mergedParams),
+		KVCacheDtype:       extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_dtype", ""),
+		SpecMode:           extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
+		SpecDraftNMax:      specDraftNMax,
+		FlashInferAutotune: extractStringParam(mergedParams, recipe.WorkflowJSON, "flashinfer_autotune", ""),
 	})
 	if err != nil {
 		return "", err
