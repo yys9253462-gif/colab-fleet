@@ -17,8 +17,8 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=26、uncensored=14、image=20、video=8、audio=27）。
-const ExpectedBuiltinCount = 95
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=26、uncensored=25、image=20、video=8、audio=27）。
+const ExpectedBuiltinCount = 106
 
 const (
 	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
@@ -31,6 +31,7 @@ var manifestOrder = []string{
 	"models/llm.yaml",
 	"models/llm_l4.yaml",
 	"models/uncensored.yaml",
+	"models/uncensored_l4.yaml",
 	"models/image.yaml",
 	"models/image_l4.yaml",
 	"models/video.yaml",
@@ -55,7 +56,7 @@ var validEngines = map[Engine]bool{
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 95 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 106 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -181,7 +182,7 @@ func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 95 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 106 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
@@ -322,7 +323,28 @@ func validateBuiltinInvariants(cat *Catalog) error {
 			return fmt.Errorf("model-funasr-sensevoice-small 许可证须标明 FunASR v1.1 有条件商用，不得标 MIT/Apache，实际 %q", sv.LicenseName)
 		}
 	}
-	for _, warnID := range []string{"model-fish-s2-pro", "model-yue2-3b", "model-minimax-music3", "model-minimax-music3-l4", "model-funasr-sensevoice-small"} {
+	for _, l4UncID := range []string{
+		"model-nemotron-cascade3-30b-a3b-heretic-gguf",
+		"model-minicpm5-15b-a25b-abliterated-gguf",
+		"model-lfm25-24b-a2b-uncensored-gguf",
+		"model-qwen36-35b-a3b-uncensored-gguf",
+		"model-minicpm-v47-35b-a3b-uncensored-gguf",
+		"model-qwen3-coder-30b-a3b-abliterated-gguf",
+		"model-gemma4-31b-ara-heretic-gguf",
+		"model-artemis-31b-v12-gguf",
+		"model-devstral-small2-24b-abliterated-gguf",
+		"model-gemma4-12b-heretic-gguf",
+		"model-ornith-15-9b-uncensored-gguf",
+	} {
+		spec, ok := cat.Get(l4UncID)
+		if !ok || spec.Category != CategoryUncensored || spec.DefaultGPU != "L4-24GB" {
+			return fmt.Errorf("缺少 L4 无审查专精配方 %s 或分类/默认显卡异常", l4UncID)
+		}
+		if spec.Workflow.L4SpeedSource != "estimated" {
+			return fmt.Errorf("L4 无审查新增配方 %s 未经真机实测必须标注 l4_speed_source=estimated，实际 %q", l4UncID, spec.Workflow.L4SpeedSource)
+		}
+	}
+	for _, warnID := range []string{"model-fish-s2-pro", "model-yue2-3b", "model-minimax-music3", "model-minimax-music3-l4", "model-funasr-sensevoice-small", "model-lfm25-24b-a2b-uncensored-gguf"} {
 		if spec, ok := cat.Get(warnID); ok && strings.TrimSpace(spec.Workflow.LicenseWarning) == "" {
 			return fmt.Errorf("模型 %s 必须声明非空 license_warning 许可证/商用门槛警示", warnID)
 		}

@@ -37,7 +37,7 @@ const actionShortcuts: ShortcutRow[] = [
   {
     keys: [isMac ? "⌘" : "Ctrl", "K"],
     label: "全局超级指令面板",
-    desc: "秒搜 95 款模型、在线节点、账号与全部工具",
+    desc: "秒搜 106 款模型、在线节点、账号与全部工具",
     run: () => {
       emit("update:open", false);
       ui.openCommandPalette();

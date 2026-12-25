@@ -92,12 +92,15 @@ func TestS62AudioControlsInstructionsAndYAMLFixes(t *testing.T) {
 	t.Run("YAML校验拒绝NaN与Inf与负参数量及双端口冲突", func(t *testing.T) {
 		mkFS := func(llm string) fstest.MapFS {
 			return fstest.MapFS{
-				"models/llm.yaml":        {Data: []byte(llm)},
-				"models/llm_l4.yaml":     {Data: []byte("models:\n")},
-				"models/uncensored.yaml": {Data: []byte("models:\n")},
-				"models/image.yaml":      {Data: []byte("models:\n")},
-				"models/video.yaml":      {Data: []byte("models:\n")},
-				"models/audio.yaml":      {Data: []byte("models:\n")},
+				"models/llm.yaml":           {Data: []byte(llm)},
+				"models/llm_l4.yaml":        {Data: []byte("models:\n")},
+				"models/uncensored.yaml":    {Data: []byte("models:\n")},
+				"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
+				"models/image.yaml":         {Data: []byte("models:\n")},
+				"models/image_l4.yaml":      {Data: []byte("models:\n")},
+				"models/video.yaml":         {Data: []byte("models:\n")},
+				"models/audio.yaml":         {Data: []byte("models:\n")},
+				"models/audio_l4.yaml":      {Data: []byte("models:\n")},
 			}
 		}
 		nanYAML := `models:

@@ -52,6 +52,7 @@ func TestAuditAllModelsYAMLSecurityBaseline(t *testing.T) {
 		"models/llm.yaml",
 		"models/llm_l4.yaml",
 		"models/uncensored.yaml",
+		"models/uncensored_l4.yaml",
 		"models/image.yaml",
 		"models/image_l4.yaml",
 		"models/video.yaml",

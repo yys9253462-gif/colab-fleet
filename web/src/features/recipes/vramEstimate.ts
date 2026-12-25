@@ -244,6 +244,7 @@ export const QUANT_LABELS: Record<string, string> = {
   "UD-Q4_K_XL": "UD-Q4_K_XL 动态高精度四比特档",
   "INT4-Q4_K": "INT4-Q4_K 官方量化主权重（Meta 三件套）",
   IQ4_NL: "IQ4_NL 非线性四比特档（24G L4 专配）",
+  MXFP4: "MXFP4 微缩放四比特档（低显存高速）",
   "LayerFit-IQ4_NL": "LayerFit-IQ4_NL 逐层校准四比特档",
   "UD-IQ4_XS": "UD-IQ4_XS 动态极省四比特档",
   Q5_K: "Q5_K 高质量五比特均衡档",
@@ -431,8 +432,10 @@ export function resolveUncensoredLoRAInfo(recipe?: {
     "unsloth/glm-4.7-flash-gguf": "无可用 LoRA；已有去审查整模型版，推荐走整模型路线（mradermacher/Huihui-GLM-4.7-Flash-abliterated-GGUF）",
     "unsloth/gpt-oss-20b-gguf": "无合规实核 GGUF LoRA；已有去审查整模型版，推荐走整模型路线（bartowski/huihui-ai_Huihui-gpt-oss-20b-BF16-abliterated-GGUF）",
     "unsloth/inkling-2-mini-gguf": "无可用 GGUF LoRA；已有去审查整模型版，推荐走整模型路线（AtomicChat/Inkling-2-Mini-Uncensored-GGUF）",
-    "openbmb/minicpm-v-4.7-35b-a3b-gguf": "无可用 LoRA（社区为去审查整模型路线，如 AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF）",
-    "google/gemma-4-31b-it": "无可用同底座 LoRA（社区 LoRA 为衍生底座，LoRA 不可跨底座通用）"
+    "netprojects/nemotron-labs-cascade-3-30b-a3b-gguf": "无可用 LoRA；已有 L4 去审查整模型版，推荐走整模型路线（synthetic0x/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-GGUF）",
+    "openbmb/minicpm5-15b-a2.5b-gguf": "无可用 LoRA；已有 L4 去审查整模型版，推荐走整模型路线（SC117/MiniCPM5-15B-A2.5B-abliterated-FIT-GGUF）",
+    "openbmb/minicpm-v-4.7-35b-a3b-gguf": "无可用 LoRA；已有 L4 去审查整模型版，推荐走整模型路线（AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF）",
+    "google/gemma-4-31b-it": "无可用同底座 LoRA（社区 LoRA 为衍生底座，不可跨底座）；已有 L4 去审查整模型版，推荐走整模型路线（mradermacher/gemma-4-31B-it-ARA-heretic-GGUF）"
   };
   const reason = fullModelRouteMap[repo] || "无可用 LoRA（未核实到同底座且同引擎可加载的无审查 LoRA，LoRA 不可跨底座通用）";
   const hasFullRoute = reason.includes("整模型路线");

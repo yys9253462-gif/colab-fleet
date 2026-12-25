@@ -14,8 +14,8 @@ import (
 // LLM 无审查 LoRA 显存账增量以及 ASR+TTS 同卡常驻显存护栏。
 func TestS71L4MediaRecipesAndCorrections(t *testing.T) {
 	cat := catalog.MustLoad()
-	if cat.Len() != 95 {
-		t.Fatalf("内置配方总数应为 95，实际 %d", cat.Len())
+	if cat.Len() != 106 {
+		t.Fatalf("内置配方总数应为 106，实际 %d", cat.Len())
 	}
 
 	// 1. FLUX 3 Image Klein 默认官方 int8-convrot + 必填 W4A8 upsampler + 官方固定 16 步

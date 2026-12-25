@@ -12,8 +12,8 @@ import (
 // TestS68CatalogFull74CalibrationAndGuard 严格校验全 74 款内置模型的显存、磁盘、规范显卡档位、
 // 真机物理显存安全上限（通用 92% / vLLM 90% 池）、悬崖死锁区零命中与第四章全量校准基准。
 func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
-	if ExpectedBuiltinCount != 95 {
-		t.Fatalf("内置模型预期总数必须保持 95，实际为 %d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 106 {
+		t.Fatalf("内置模型预期总数必须保持 106，实际为 %d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
@@ -26,7 +26,7 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 	// 1. 验证五大分类精确计数，不删减既有模型 ID。
 	wantCategoryCounts := map[Category]int{
 		CategoryLLM:        26,
-		CategoryUncensored: 14,
+		CategoryUncensored: 25,
 		CategoryImage:      20,
 		CategoryVideo:      8,
 		CategoryAudio:      27,
@@ -144,7 +144,7 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-gpt-oss-120b-gguf":                 {61.0, 63.0, "A100-80GB", "gguf_q4", 0},
 		"model-nemotron3-nano-30b-a3b-bf16":       {62.5, 63.5, "A100-80GB", "bf16", 16384},
 
-		// uncensored.yaml（14 款）
+		// uncensored.yaml + uncensored_l4.yaml（25 款）
 		"model-qwen4-35b-a3b-uncensored-gguf":             {34.7, 36.0, "A100-40GB", "gguf_q4", 0},
 		"model-qwen4-35b-a3b-uncensored":                  {71.0, 114.0, "G4-Blackwell-96GB", "bf16", 131072},
 		"model-muse-glimmer-15-30b-uncensored-gguf":       {18.3, 19.0, "L4-24GB", "Q4_K_M", 0},
@@ -159,6 +159,17 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-qwen3-coder-next-uncensored-gguf":          {48.5, 50.5, "A100-80GB", "gguf_q4", 0},
 		"model-glm47-flash-abliterated-gguf":              {19.0, 18.5, "L4-24GB", "gguf_q4", 0},
 		"model-gpt-oss-20b-abliterated-gguf":              {12.5, 12.5, "T4-16GB", "gguf_q4", 0},
+		"model-nemotron-cascade3-30b-a3b-heretic-gguf":    {18.0, 19.5, "L4-24GB", "IQ4_NL", 0},
+		"model-minicpm5-15b-a25b-abliterated-gguf":        {16.3, 17.0, "L4-24GB", "Q8_0", 0},
+		"model-lfm25-24b-a2b-uncensored-gguf":             {15.6, 17.0, "L4-24GB", "Q4_K_M", 0},
+		"model-qwen36-35b-a3b-uncensored-gguf":            {19.9, 21.0, "L4-24GB", "Q4_K_S", 0},
+		"model-minicpm-v47-35b-a3b-uncensored-gguf":       {20.1, 21.5, "L4-24GB", "IQ4_XS", 0},
+		"model-qwen3-coder-30b-a3b-abliterated-gguf":      {19.3, 19.5, "L4-24GB", "Q4_K_M", 0},
+		"model-gemma4-31b-ara-heretic-gguf":               {20.1, 18.5, "L4-24GB", "IQ4_XS", 0},
+		"model-artemis-31b-v12-gguf":                      {19.3, 19.0, "L4-24GB", "IQ4_XS", 0},
+		"model-devstral-small2-24b-abliterated-gguf":      {19.0, 16.0, "L4-24GB", "Q4_K_M", 0},
+		"model-gemma4-12b-heretic-gguf":                   {10.9, 11.0, "L4-24GB", "Q6_K", 0},
+		"model-ornith-15-9b-uncensored-gguf":              {11.4, 11.0, "L4-24GB", "Q8_0", 0},
 
 		// image.yaml + image_l4.yaml（20 款）
 		"model-minimax-h3-image":         {74.0, 138.0, "G4-Blackwell-96GB", "bf16", 0},
@@ -407,8 +418,8 @@ func TestS68EmbeddedYAMLFilesLineLimitAndPureLF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 8 {
-		t.Fatalf("预期 8 份内嵌 YAML 文件，实际 %d 份", len(files))
+	if len(files) != 9 {
+		t.Fatalf("预期 9 份内嵌 YAML 文件，实际 %d 份", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {

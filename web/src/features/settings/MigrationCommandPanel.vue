@@ -51,7 +51,7 @@ const activeMigrateCommand = computed(() => {
     </div>
 
     <p class="text-xs leading-relaxed text-nexus-muted">
-      二代单文件内核内置一键迁移命令 <code class="font-mono">migrate-v1</code>，以只读方式读取一代数据目录（将命令中的路径替换为实际的一代 <code class="font-mono">data</code> 目录，内含 <code class="font-mono">nexus.db</code> 与加密密钥目录），自动重加密迁移并保护二代 95 款内置模型。推荐先勾选空跑预检核对条数，确认无误后再取消勾选执行正式写入。
+      二代单文件内核内置一键迁移命令 <code class="font-mono">migrate-v1</code>，以只读方式读取一代数据目录（将命令中的路径替换为实际的一代 <code class="font-mono">data</code> 目录，内含 <code class="font-mono">nexus.db</code> 与加密密钥目录），自动重加密迁移并保护二代 106 款内置模型。推荐先勾选空跑预检核对条数，确认无误后再取消勾选执行正式写入。
     </p>
 
     <div class="ops-code" :class="{ writing: !migrateDryRun }">

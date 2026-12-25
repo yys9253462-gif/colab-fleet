@@ -1,0 +1,436 @@
+# 星穹算力台二代内置模型清单：L4 24GB 无审查专精双轨（11 款：6 款混合专家/混合架构 + 5 款稠密/多模态，与 uncensored.yaml 合计 25 款）
+models:
+  - id: "model-nemotron-cascade3-30b-a3b-heretic-gguf"
+    name: "Nemotron Cascade 3 30B-A3B Heretic（英伟达 Mamba2+MoE 无审查 · 128K）"
+    category: "uncensored"
+    description: "NVIDIA Nemotron Cascade 3 混合 Mamba2+MoE 无审查 Heretic GGUF 版（OpenMDW-1.1，31.58B/活跃 3.5B，仅 6 层注意力 + 23 层 Mamba2）。采用 IQ4_NL（16.74 GiB）避开 Q4_K_M 爆卡，默认 128K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 仅 17.8G，L4 长文竞赛推理零拒答。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.0
+    estimated_disk_gb: 19.5
+    model_repo: "synthetic0x/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-GGUF"
+    license_name: "OpenMDW-1.1"
+    params_b: 31.6
+    default_quant: "IQ4_NL"
+    release_label: "2026-12 L4 MoE"
+    source_url: "https://huggingface.co/synthetic0x/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "synthetic0x/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "IQ4_NL"
+      ctx_size: 131072
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 45–65 tok/s（A3.5B 全 GPU + 极轻 Mamba2 状态）"
+      l4_ttft_label: "估算首字 <0.6s"
+      vram_ledger: "权重 16.74G(IQ4_NL) + KV(32K 0.12G / 64K 0.20G / 128K 0.35G) + 开销 0.70G → 128K 17.8G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_cascade3_heretic_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_cascade3_heretic_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "synthetic0x/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_NL", options: ["IQ4_NL", "MXFP4", "Q8_0", "BF16"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 131072}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-minicpm5-15b-a25b-abliterated-gguf"
+    name: "MiniCPM5-15B-A2.5B 去审查 FIT 版（面壁中文 512K 近无损 Q8）"
+    category: "uncensored"
+    description: "面壁 2026-12 热榜 15B-A2.5B 稀疏混合专家去审查 FIT 精量版（Apache-2.0，28 层双键值头，原生 512K 上下文）。L4 专配 Q8_0 近无损权重（14.84 GiB）+ 64K 混合 KV（16.25G 稳避悬崖），兼顾地道中文语感、零拒答与高速输出。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 16.3
+    estimated_disk_gb: 17
+    model_repo: "SC117/MiniCPM5-15B-A2.5B-abliterated-FIT-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 15.0
+    default_quant: "Q8_0"
+    release_label: "2026-12 L4中文MoE"
+    source_url: "https://huggingface.co/SC117/MiniCPM5-15B-A2.5B-abliterated-FIT-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "SC117/MiniCPM5-15B-A2.5B-abliterated-FIT-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q8_0"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 42–60 tok/s（Q8_0 近无损；切 Q6_K/Q4_K_M 约 55–95 tok/s）"
+      l4_ttft_label: "估算首字 <0.5s"
+      vram_ledger: "权重 14.84G(Q8_0) + KV(32K 0.36G / 64K 0.71G / 128K 1.42G) + 开销 0.70G → 64K 16.3G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_minicpm5_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_minicpm5_ablit_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "SC117/MiniCPM5-15B-A2.5B-abliterated-FIT-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q8_0", options: ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q3_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-lfm25-24b-a2b-uncensored-gguf"
+    name: "LFM2.5-24B-A2B 无审查极速版（LiquidAI 短卷积 MoE · 194万下）"
+    category: "uncensored"
+    description: "AtomicChat 194 万下载 LiquidAI 混合短卷积+混合专家无审查版（23.97B/活跃仅 2B，30 层短卷积 + 10 层注意力）。默认 Q4_K_M（14.30 GiB）+ 64K 混合 KV 仅 15.5G，L4 生成速度极快（可选 Q5_K_M 高保真 17.3G）。注：商用受 LFM 1.0 营收条款约束。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 15.6
+    estimated_disk_gb: 17
+    model_repo: "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF"
+    license_name: "LFM-1.0"
+    params_b: 24.0
+    default_quant: "Q4_K_M"
+    release_label: "2026-10 L4极速MoE"
+    source_url: "https://huggingface.co/AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 75–110 tok/s（A2B 极低激活 + 短卷积全 GPU 测算）"
+      l4_ttft_label: "估算首字 <0.4s"
+      vram_ledger: "权重 14.30G(Q4_K_M) + KV(32K 0.25G / 64K 0.51G / 128K 1.02G) + 开销 0.70G → 64K 15.5G"
+      license_warning: "LFM Open License v1.0（商业部署受年营收/融资门槛条款约束，商用前请核对 LiquidAI 许可条款）"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_lfm25_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_lfm25_unc_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q5_K_M", "IQ4_XS", "Q6_K", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen36-35b-a3b-uncensored-gguf"
+    name: "Qwen3.6-35B-A3B 无审查 Heretic（通义 L4 全能 MoE · 可选视觉）"
+    category: "uncensored"
+    description: "通义千问 Qwen3.6-35B-A3B 线性注意力+混合专家无审查 GGUF 版（Apache-2.0，34.66B/活跃 3B，30 层门控线性 + 10 层全注意力，同仓含 0.84G 视觉投影 mmproj）。默认 Q4_K_S（18.59 GiB）+ 64K 混合 KV + mmproj 关仅 19.9G 全显存稳跑 L4；开视觉可配自动卸载或切 Q3_K_M。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.9
+    estimated_disk_gb: 21
+    model_repo: "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 34.7
+    default_quant: "Q4_K_S"
+    release_label: "2026-11 L4通义MoE"
+    source_url: "https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_S"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      mmproj: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 42–58 tok/s（A3B 四比特全 GPU 测算）"
+      l4_ttft_label: "估算首字 <0.8s"
+      vram_ledger: "权重 18.59G(Q4_K_S) + 可选视觉 0.84G + KV(32K 0.32G / 64K 0.57G / 128K 1.08G) + 开销 0.70G → 64K 19.9G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_qwen36_heretic_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen36_heretic_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_S", options: ["Q4_K_S", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "mmproj", label: "视觉多模态投影（0.84G）", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2", "4"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-minicpm-v47-35b-a3b-uncensored-gguf"
+    name: "MiniCPM-V 4.7 35B-A3B 无审查版（100万下国产图文 MoE）"
+    category: "uncensored"
+    description: "AtomicChat 100 万下载面壁 MiniCPM-V 4.7 零拒答多模态混合专家 GGUF（Apache-2.0，34.66B/活跃 3B，AD-IQ4_XS 18.74 GiB + 同仓 1.04 GiB 视觉投影）。默认关闭视觉 64K 仅 20.0G 全显存稳跑 L4；按需开启视觉时由 --n-cpu-moe auto 自动卸载少量专家防爆显存。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.1
+    estimated_disk_gb: 21.5
+    model_repo: "AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 34.7
+    default_quant: "IQ4_XS"
+    release_label: "2026-10 百万下MoE"
+    source_url: "https://huggingface.co/AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "IQ4_XS"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      mmproj: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 40–56 tok/s（纯文全 GPU；开视觉自动卸载约 28–40 tok/s）"
+      l4_ttft_label: "估算首字 <0.8s"
+      vram_ledger: "权重 18.74G(IQ4_XS) + 可选视觉 1.04G + KV(32K 0.32G / 64K 0.57G / 128K 1.08G) + 开销 0.70G → 64K 20.0G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_minicpm_v47_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_minicpm_v47_unc_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "Q5_K", "Q6_K"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "mmproj", label: "视觉多模态投影（开启自动卸载专家）", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "2", "3", "4"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen3-coder-30b-a3b-abliterated-gguf"
+    name: "Qwen3-Coder 30B-A3B 去审查精量版（L4 代码与安全审计 MoE）"
+    category: "uncensored"
+    description: "Huihui 去拒绝层重要度矩阵精量版 Qwen3-Coder 30B-A3B（Apache-2.0，30.53B/活跃 3.3B，241 赞），填补 L4 单卡专职无审查代码、逆向与安全审计空白。默认 i1-Q4_K_M（17.28 GiB）+ 32K 混合 KV 仅 19.2G（64K 20.4G，128K 自动切双 q4_0），全显存畅跑 L4。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.3
+    estimated_disk_gb: 19.5
+    model_repo: "mradermacher/Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated-i1-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 30.5
+    default_quant: "Q4_K_M"
+    release_label: "2026 L4代码MoE"
+    source_url: "https://huggingface.co/mradermacher/Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated-i1-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "mradermacher/Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated-i1-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 32768
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "off"
+      n_cpu_moe: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 42–60 tok/s（A3.3B i1-Q4_K_M 全 GPU 测算）"
+      l4_ttft_label: "估算首字 <0.8s"
+      vram_ledger: "权重 17.28G(Q4_K_M) + KV(32K 1.22G / 64K 2.44G / 128K切q4 3.38G) + 开销 0.70G → 32K 19.2G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_qwen3_coder30b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen3_coder30b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mradermacher/Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated-i1-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q4_K_S", "Q5_K_M", "Q3_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "2", "3", "4"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-31b-ara-heretic-gguf"
+    name: "Gemma 4 31B ARA Heretic（L4 满血视觉稠密无审查旗舰）"
+    category: "uncensored"
+    description: "谷歌 Gemma 4 31B 满血稠密 ARA Heretic 去拒绝 GGUF（Apache-2.0，22.6 万下载，30.7B 60 层）。采用 IQ4_XS（15.70 GiB）+ 同仓轻量视觉投影 mmproj-Q8_0（0.75 GiB）默认常开 + 64K 混合 KV（128K 自动切双 q4_0），20.0G 稳压 L4 单卡安全红线。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.1
+    estimated_disk_gb: 18.5
+    model_repo: "mradermacher/gemma-4-31B-it-ARA-heretic-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 30.7
+    default_quant: "IQ4_XS"
+    release_label: "2026-11 L4视觉旗舰"
+    source_url: "https://huggingface.co/mradermacher/gemma-4-31B-it-ARA-heretic-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "mradermacher/gemma-4-31B-it-ARA-heretic-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "IQ4_XS"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "off"
+      mmproj: "on"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 10–14 tok/s（31B 稠密 IQ4_XS 全 GPU 测算）"
+      l4_ttft_label: "估算纯文首字 ~1.5s"
+      vram_ledger: "权重 15.70G(IQ4_XS) + 视觉 1.10G + KV(32K 1.49G / 64K 2.51G / 128K切q4 3.14G) + 开销 0.70G → 64K 20.0G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_gemma4_31b_ara_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_31b_ara_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mradermacher/gemma-4-31B-it-ARA-heretic-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "Q4_K_S", "Q4_K_M", "Q3_K_M", "Q5_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "mmproj", label: "视觉多模态投影（Q8_0 0.75G）", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-artemis-31b-v12-gguf"
+    name: "Artemis 31B v1.2（485万下顶级角色扮演与创意写作）"
+    category: "uncensored"
+    description: "TheDrummer 基于 Gemma 4 31B 深度微调的角色扮演与长篇文学爆款（485 万下载，继承上游底座 Apache-2.0 许可，量化仓未单列许可键）。默认 Bartowski 重要度矩阵 IQ4_XS（16.05 GiB）+ 64K 混合 KV 仅 19.3G，可选开 1.12G 视觉投影（开视觉建议配 32K）。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.3
+    estimated_disk_gb: 19
+    model_repo: "bartowski/TheDrummer_Artemis-31B-v1.2-GGUF"
+    license_name: "Apache-2.0（继承底座）"
+    params_b: 30.7
+    default_quant: "IQ4_XS"
+    release_label: "2026 485万下RP"
+    source_url: "https://huggingface.co/bartowski/TheDrummer_Artemis-31B-v1.2-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "bartowski/TheDrummer_Artemis-31B-v1.2-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "IQ4_XS"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "off"
+      mmproj: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 10–14 tok/s（31B 稠密 IQ4_XS 全 GPU 测算）"
+      l4_ttft_label: "估算首字 ~1.5s"
+      vram_ledger: "权重 16.05G(IQ4_XS) + 可选视觉 1.52G + KV(32K 1.49G / 64K 2.51G / 128K切q4 3.14G) + 开销 0.70G → 64K 19.3G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_artemis_31b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_artemis_31b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "bartowski/TheDrummer_Artemis-31B-v1.2-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "Q4_K_S", "Q4_K_M", "Q3_K_M", "Q5_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "mmproj", label: "视觉多模态投影（开视觉建议 32K）", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-devstral-small2-24b-abliterated-gguf"
+    name: "Devstral-Small-2 24B 去审查版（L4 视觉看图代码智能体）"
+    category: "uncensored"
+    description: "Mistral 24B 代码智能体 Devstral-Small-2 去拒绝层 GGUF（Apache-2.0，23.57B，原生 384K 超长上下文，支持看报错截图与工程级工具调用）。默认 Q4_K_M（13.35 GiB）+ 视觉投影 mmproj-Q8_0（0.45 GiB）常开 + 64K 混合 KV 仅 18.9G，稳跑单卡 L4。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.0
+    estimated_disk_gb: 16
+    model_repo: "mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 23.6
+    default_quant: "Q4_K_M"
+    release_label: "2026-10 L4看图编程"
+    source_url: "https://huggingface.co/mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "auto_128k_q4"
+      spec_mode: "off"
+      mmproj: "on"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 13–17 tok/s（24B 稠密 Q4_K_M 全 GPU 测算）"
+      l4_ttft_label: "估算纯文首字 ~1.2s"
+      vram_ledger: "权重 13.35G(Q4_K_M) + 视觉 0.80G + KV(32K 2.03G / 64K 4.06G / 128K切q4 5.62G) + 开销 0.70G → 64K 18.9G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_devstral2_24b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_devstral2_24b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mradermacher/Huihui-Devstral-Small-2-24B-Instruct-2512-abliterated-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q5_K_M", "IQ4_XS", "Q4_K_S", "Q6_K"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "auto_128k_q4", options: ["auto_128k_q4", "q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "mmproj", label: "视觉多模态投影（Q8_0 0.45G）", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-12b-heretic-gguf"
+    name: "Gemma 4 12B Heretic（L4 极速近无损 Q6 + 超轻视觉）"
+    category: "uncensored"
+    description: "谷歌 Gemma 4 12B 定向消融 Heretic 重要度矩阵 GGUF（Apache-2.0，28.4 万下载，48 层仅 8 层单头全局注意力）。L4 默认高保真 Q6_K（9.11 GiB）+ 超轻视觉投影（0.16 GiB）常开 + 64K 混合 KV 仅 10.9G，极速响应且 128K 依然充裕。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 10.9
+    estimated_disk_gb: 11
+    model_repo: "culturerevolt/gemma-4-12b-heretic-abliterated-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 11.9
+    default_quant: "Q6_K"
+    release_label: "2026 L4极速12B"
+    source_url: "https://huggingface.co/culturerevolt/gemma-4-12b-heretic-abliterated-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "culturerevolt/gemma-4-12b-heretic-abliterated-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q6_K"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      mmproj: "on"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 24–30 tok/s（Q6_K 近无损；切 Q5_K_M/Q4_K_M 约 28–36 tok/s）"
+      l4_ttft_label: "估算纯文首字 <0.6s"
+      vram_ledger: "权重 9.11G(Q6_K) + 视觉 0.46G + KV(32K 0.39G / 64K 0.60G / 128K 1.00G) + 开销 0.70G → 64K 10.9G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_gemma4_12b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_12b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "culturerevolt/gemma-4-12b-heretic-abliterated-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q6_K", options: ["Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "mmproj", label: "视觉多模态投影（F16 0.16G）", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-ornith-15-9b-uncensored-gguf"
+    name: "Ornith 1.5 9B 无审查版（291万下近无损 Q8 + 原生视觉）"
+    category: "uncensored"
+    description: "2026 下半年现象级自进化混合线性注意力多模态爆款无审查 GGUF（Apache-2.0，291 万下载，8.95B 32 层含 24 层线性注意力）。L4 默认直上近无损 Q8_0（8.87 GiB）+ 视觉投影 mmproj-Q8_0（0.58 GiB）常开 + 64K 仅 11.4G，高保真极速交互。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 11.4
+    estimated_disk_gb: 11
+    model_repo: "mradermacher/Ornith-1.5-9B-uncensored-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 9.0
+    default_quant: "Q8_0"
+    release_label: "2026-11 291万下"
+    source_url: "https://huggingface.co/mradermacher/Ornith-1.5-9B-uncensored-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "mradermacher/Ornith-1.5-9B-uncensored-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q8_0"
+      ctx_size: 65536
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "off"
+      mmproj: "on"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 26–34 tok/s（Q8_0 近无损；切 Q5_K_M/Q4_K_M 约 38–52 tok/s）"
+      l4_ttft_label: "估算纯文首字 <0.5s"
+      vram_ledger: "权重 8.87G(Q8_0) + 视觉 0.93G + KV(32K 0.46G / 64K 0.86G / 128K 1.67G) + 开销 0.70G → 64K 11.4G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_ornith15_9b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_ornith15_9b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mradermacher/Ornith-1.5-9B-uncensored-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q8_0", options: ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "mmproj", label: "视觉多模态投影（Q8_0 0.58G）", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}

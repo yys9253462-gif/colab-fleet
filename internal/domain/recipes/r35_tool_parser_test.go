@@ -13,7 +13,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
-// TestR35AllBuiltinLLMRecipesIncludeToolCallConfig 逐款核验全部 40 款内置大语言模型配方的工具调用配置与启动命令。
+// TestR35AllBuiltinLLMRecipesIncludeToolCallConfig 逐款核验全部 51 款内置大语言模型配方的工具调用配置与启动命令。
 func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 	cat := catalog.MustLoad()
 	var llmCount, vllmCount, llamaCount int
@@ -64,8 +64,8 @@ func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 			t.Errorf("大语言模型配方 %s 使用了非预期引擎 %q", spec.ID, spec.Workflow.Engine)
 		}
 	}
-	if llmCount != 40 || vllmCount != 10 || llamaCount != 30 {
-		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d（预期 40 / 10 / 30）", llmCount, vllmCount, llamaCount)
+	if llmCount != 51 || vllmCount != 10 || llamaCount != 41 {
+		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d（预期 51 / 10 / 41）", llmCount, vllmCount, llamaCount)
 	}
 }
 

@@ -130,12 +130,17 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		p = cacheLayout{fullBytesPerToken: attentionBytes(12, 8, 64), slidingBytesPerToken: attentionBytes(12, 8, 64), slidingWindow: 128}
 	case "deepseek-ai/deepseek-r1-0528-qwen3-8b": // 6e8885a6
 		p.fullBytesPerToken = attentionBytes(36, 8, 128)
-	case "dphn/dolphin-mistral-24b-venice-edition", "mistralai/ministral-3-14b-reasoning-2512-gguf": // b23ff40b
+	case "dphn/dolphin-mistral-24b-venice-edition", "mistralai/ministral-3-14b-reasoning-2512-gguf",
+		"mradermacher/huihui-devstral-small-2-24b-instruct-2512-abliterated-gguf": // b23ff40b、1e859532
 		p.fullBytesPerToken = attentionBytes(40, 8, 128)
 	case "thaurock-z/deepseek-r1-distill-llama-70b-abliterated-gguf":
 		p.fullBytesPerToken = attentionBytes(80, 8, 128)
-	case "openbmb/minicpm5-15b-a2.5b-gguf":
+	case "openbmb/minicpm5-15b-a2.5b-gguf", "sc117/minicpm5-15b-a2.5b-abliterated-fit-gguf":
 		p.fullBytesPerToken = attentionBytes(28, 2, 128)
+	case "atomicchat/lfm2.5-24b-a2b-uncensored-gguf": // b0f357bb：10 层全注意力（8 头×64 维）+ 30 层短卷积（L_cache=3，hidden=2048）
+		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 8, 64), fixedBytesPerSeq: 30 * 3 * 2048 * 4}
+	case "mradermacher/huihui-qwen3-coder-30b-a3b-instruct-abliterated-i1-gguf": // 1fa96afc：48 层全注意力（4 KV 头×128 维）
+		p.fullBytesPerToken = attentionBytes(48, 4, 128)
 	case "unsloth/glm-4.7-flash-gguf", "mradermacher/huihui-glm-4.7-flash-abliterated-gguf":
 		// llama.cpp 的 MLA 缓存只存 K（512 维压缩潜变量与 64 维位置键）。
 		p.fullBytesPerToken = 47 * (512 + 64) * 2
@@ -144,8 +149,12 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 	case "google/gemma-4-e4b-it", "llmfan46/gemma-4-e4b-it-ultra-uncensored-heretic-gguf": // 4ecc2ba6
 		// 后 18 层复用前层 KV，只有前 24 层独立分配。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(4, 2, 512), slidingBytesPerToken: attentionBytes(20, 2, 256), slidingWindow: 512}
-	case "google/gemma-4-31b-it": // 842da379
+	case "google/gemma-4-31b-it",
+		"mradermacher/gemma-4-31b-it-ara-heretic-gguf",
+		"bartowski/thedrummer_artemis-31b-v1.2-gguf": // 842da379、fc33534a、72c9a54c
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 4, 512), slidingBytesPerToken: attentionBytes(50, 16, 256), slidingWindow: 1024}
+	case "culturerevolt/gemma-4-12b-heretic-abliterated-gguf": // ca1e60be：48 层（8 全局单头×512 + 40 滑窗 1024 8×256，无共享层）
+		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 1, 512), slidingBytesPerToken: attentionBytes(40, 8, 256), slidingWindow: 1024}
 	case "unsloth/inkling-2-mini-gguf", "atomicchat/inkling-2-mini-uncensored-gguf":
 		// 24 个物理层中 [6,18) 总共运行三遍，每遍保留自己的 KV 与短卷积历史。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 8, 128), slidingBytesPerToken: attentionBytes(40, 8, 128), slidingWindow: 1024,
@@ -155,13 +164,17 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 	case "qwen/qwen3.8-27b-fp8", "qwen/qwen3.6-27b", "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf",
 		"unsloth/qwen3.8-27b-gguf", "radixark/daisyrose-27b-gguf", "hletrd/qwen3.8-27b-uncensored-gguf": // c3a462cc、1cda14dd、4af51b35、2d4e6ad9、6734f6b7
 		p = cacheLayout{fullBytesPerToken: attentionBytes(16, 4, 256), fixedBytesPerSeq: recurrentCacheBytes(48, 6144, 16, 128)}
-	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf":
+	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf",
+		"mradermacher/ornith-1.5-9b-uncensored-gguf": // a713868a、6fd9d4f9：8 全注意力（4×256）+ 24 线性 GatedDeltaNet
 		p = cacheLayout{fullBytesPerToken: attentionBytes(8, 4, 256), fixedBytesPerSeq: recurrentCacheBytes(24, 4096, 16, 128)}
 	case "nvidia/nvidia-nemotron-3-nano-30b-a3b-bf16",
 		"netprojects/nemotron-labs-cascade-3-30b-a3b-gguf",
-		"unsloth/nemotron-3-nano-30b-a3b-gguf": // bf77c317、93edfed3、9ad8b366：6 个注意力层、23 个 Mamba2 层
+		"unsloth/nemotron-3-nano-30b-a3b-gguf",
+		"synthetic0x/nemotron-labs-cascade-3-30b-a3b-heretic-gguf": // bf77c317、93edfed3、9ad8b366、7f8e0574：6 个注意力层、23 个 Mamba2 层
 		p = cacheLayout{fullBytesPerToken: attentionBytes(6, 2, 128), fixedBytesPerSeq: recurrentCacheBytes(23, 4096, 8, 128)}
-	case "openbmb/minicpm-v-4.7-35b-a3b-gguf": // adc779c0：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
+	case "openbmb/minicpm-v-4.7-35b-a3b-gguf",
+		"llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf",
+		"atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf": // adc779c0、9d913f7d、e9a10697：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
 	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf":
 		// llama_memory_hybrid_idx 在每个注意力层为每个位置并排存放原键和池化索引键。
@@ -271,6 +284,27 @@ func modelGGUFAuxMemory(rec RecipeOut, params map[string]any, quantTag string) (
 		case "unsloth/gemma-4-26b-a4b-it-gguf":
 			diskGiB += 1.11
 			vramGiB += 1.50
+		case "llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf":
+			diskGiB += 0.84
+			vramGiB += 1.24 // 0.84 GiB mmproj-BF16 + 0.40 GiB 视觉编码缓冲
+		case "atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf":
+			diskGiB += 1.04
+			vramGiB += 1.44 // 1.04 GiB mmproj-BF16 + 0.40 GiB 视觉编码缓冲
+		case "mradermacher/gemma-4-31b-it-ara-heretic-gguf":
+			diskGiB += 0.75
+			vramGiB += 1.10 // 0.75 GiB mmproj-Q8_0 + 0.35 GiB 视觉编码缓冲
+		case "bartowski/thedrummer_artemis-31b-v1.2-gguf":
+			diskGiB += 1.12
+			vramGiB += 1.52 // 1.12 GiB mmproj-bf16 + 0.40 GiB 视觉编码缓冲
+		case "mradermacher/huihui-devstral-small-2-24b-instruct-2512-abliterated-gguf":
+			diskGiB += 0.45
+			vramGiB += 0.80 // 0.45 GiB mmproj-Q8_0 + 0.35 GiB 视觉编码缓冲
+		case "culturerevolt/gemma-4-12b-heretic-abliterated-gguf":
+			diskGiB += 0.16
+			vramGiB += 0.46 // 0.16 GiB mmproj-f16 + 0.30 GiB 视觉编码缓冲
+		case "mradermacher/ornith-1.5-9b-uncensored-gguf":
+			diskGiB += 0.58
+			vramGiB += 0.93 // 0.58 GiB mmproj-Q8_0 + 0.35 GiB 视觉编码缓冲
 		}
 	}
 	if uncLoRA := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "uncensored_lora", ""))); uncLoRA == "on" {
@@ -323,11 +357,14 @@ func modelTotalLayers(repo string) int {
 		return 36
 	case "unsloth/gpt-oss-20b-gguf", "bartowski/huihui-ai_huihui-gpt-oss-20b-bf16-abliterated-gguf":
 		return 24
-	case "mistralai/ministral-3-14b-reasoning-2512-gguf":
+	case "mistralai/ministral-3-14b-reasoning-2512-gguf",
+		"mradermacher/huihui-devstral-small-2-24b-instruct-2512-abliterated-gguf",
+		"atomicchat/lfm2.5-24b-a2b-uncensored-gguf":
 		return 40
 	case "thaurock-z/deepseek-r1-distill-llama-70b-abliterated-gguf":
 		return 80
-	case "openbmb/minicpm5-15b-a2.5b-gguf":
+	case "openbmb/minicpm5-15b-a2.5b-gguf",
+		"sc117/minicpm5-15b-a2.5b-abliterated-fit-gguf":
 		return 28
 	case "unsloth/glm-4.7-flash-gguf", "mradermacher/huihui-glm-4.7-flash-abliterated-gguf":
 		return 47
@@ -337,20 +374,29 @@ func modelTotalLayers(repo string) int {
 		return 42
 	case "unsloth/inkling-2-mini-gguf", "atomicchat/inkling-2-mini-uncensored-gguf":
 		return 24
-	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf":
+	case "unsloth/qwen3-coder-next-gguf", "llmfan46/qwen3-coder-next-uncensored-heretic-gguf",
+		"mradermacher/huihui-qwen3-coder-30b-a3b-instruct-abliterated-i1-gguf",
+		"culturerevolt/gemma-4-12b-heretic-abliterated-gguf":
 		return 48
+	case "mradermacher/gemma-4-31b-it-ara-heretic-gguf",
+		"bartowski/thedrummer_artemis-31b-v1.2-gguf":
+		return 60
 	case "huihui-ai/huihui-qwen3.8-27b-abliterated-gguf", "unsloth/qwen3.8-27b-gguf",
 		"radixark/daisyrose-27b-gguf", "hletrd/qwen3.8-27b-uncensored-gguf":
 		return 64
-	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf":
+	case "mradermacher/deepseek-v4-pro-qwen3.5-9b-uncensored-heretic-gguf",
+		"mradermacher/ornith-1.5-9b-uncensored-gguf":
 		return 32
 	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf",
-		"openbmb/minicpm-v-4.7-35b-a3b-gguf":
+		"openbmb/minicpm-v-4.7-35b-a3b-gguf",
+		"llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf",
+		"atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf":
 		return 40
 	case "meta-models/muse-glimmer-1.5-30b-gguf", "unsloth/muse-glimmer-1.5-30b-gguf",
 		"atomicchat/muse-glimmer-1.5-30b-uncensored-gguf",
 		"netprojects/nemotron-labs-cascade-3-30b-a3b-gguf",
-		"unsloth/nemotron-3-nano-30b-a3b-gguf":
+		"unsloth/nemotron-3-nano-30b-a3b-gguf",
+		"synthetic0x/nemotron-labs-cascade-3-30b-a3b-heretic-gguf":
 		return 52
 	default:
 		return 0

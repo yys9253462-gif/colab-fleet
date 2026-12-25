@@ -8,12 +8,12 @@ import (
 // TestS67MuseGlimmer15CatalogInvariants 验证 v2.2.67 新增的 3 款 Muse Glimmer 1.5 模型（正版 vLLM 无损、正版 GGUF、无审查 GGUF）
 // 规格、分类、仓库标识、解析器与内置总数 ExpectedBuiltinCount==74 严格对齐。
 func TestS67MuseGlimmer15CatalogInvariants(t *testing.T) {
-	if ExpectedBuiltinCount != 95 {
-		t.Fatalf("ExpectedBuiltinCount 应为 95，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 106 {
+		t.Fatalf("ExpectedBuiltinCount 应为 106，实际=%d", ExpectedBuiltinCount)
 	}
 	cat := MustLoad()
-	if got := cat.Len(); got != 95 {
-		t.Fatalf("内置模型总数应为 95，实际=%d", got)
+	if got := cat.Len(); got != 106 {
+		t.Fatalf("内置模型总数应为 106，实际=%d", got)
 	}
 
 	vllmSpec, ok := cat.Get("model-muse-glimmer-15-30b")
@@ -61,8 +61,8 @@ func TestS67MuseGlimmer15CatalogInvariants(t *testing.T) {
 			uncCount++
 		}
 	}
-	if llmCount != 26 || uncCount != 14 {
-		t.Fatalf("分类计数异常：期望 llm=26、uncensored=14，实际 llm=%d、uncensored=%d", llmCount, uncCount)
+	if llmCount != 26 || uncCount != 25 {
+		t.Fatalf("分类计数异常：期望 llm=26、uncensored=25，实际 llm=%d、uncensored=%d", llmCount, uncCount)
 	}
 	if !slices.Contains(vllmSpec.Workflow.Packages, "vllm") {
 		t.Fatalf("model-muse-glimmer-15-30b 缺少 vllm 依赖声明: %v", vllmSpec.Workflow.Packages)

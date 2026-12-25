@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：无审查大语言模型（14 款，含 Qwen4-35B-A3B 默认无损 bf16、Muse Glimmer 1.5 与 hletrd Qwen3.8-27B 无审查版）
+# 星穹算力台二代内置模型清单：无审查大语言模型主清单（14 款，与 uncensored_l4.yaml 合计 25 款；含 Qwen4-35B-A3B 默认无损 bf16、Muse Glimmer 1.5 与 hletrd Qwen3.8-27B 无审查版）
 models:
   - id: "model-qwen4-35b-a3b-uncensored-gguf"
     name: "Qwen4-35B-A3B 无审查版（GGUF Q4 量化）"
