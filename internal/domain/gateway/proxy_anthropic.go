@@ -10,7 +10,6 @@ import (
 	"maps"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +19,7 @@ import (
 const (
 	anthropicToolChoiceNoneSystemPrompt = "当前轮次禁止调用任何工具，请仅基于已有上下文直接用自然语言回答，不要输出任何工具调用。"
 	anthropicToolImageFallbackNotice    = "[工具返回了图片内容，但当前在线模型以纯文本模式运行，已自动降级为文本占位继续执行]"
+	openaiUserImageFallbackNotice       = "[该消息附带的图片已由网关自动剥离：当前在线模型以纯文本模式运行，不支持视觉输入，请勿猜测图片内容；如需看图请在部署向导开启视觉模式或切换至视觉多模态模型]"
 )
 
 type anthropicRequestError struct {
@@ -39,6 +39,7 @@ type anthropicTranslationResult struct {
 	forbidAllTools      bool
 	disableParallel     bool
 	hasToolResultImages bool
+	hasImages           bool
 }
 
 func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -180,15 +181,28 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		if isStream {
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
-				var releaseOnce sync.Once
-				releaseInFlight := func() { releaseOnce.Do(release) }
+				released := false
+				releaseInFlight := func() {
+					if !released {
+						released = true
+						release()
+					}
+				}
 				defer releaseInFlight()
 				sh, err := s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, oaiPayload, translated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
-				if err != nil && !sh && translated.hasToolResultImages {
+				if err != nil && !sh && translated.hasImages {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
 						if fbPayload := getFallbackPayload(); fbPayload != nil {
+							if released {
+								release = s.beginNodeInFlight(target.NodeID)
+								released = false
+							}
+							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
 							sh, err = s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+							if err != nil && !sh {
+								w.Header().Del("X-Nexus-Media-Fallback")
+							}
 						}
 					}
 				}
@@ -228,13 +242,17 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				release := s.beginNodeInFlight(target.NodeID)
 				defer release()
 				resp, err := s.callOpenAIForAnthropic(r.Context(), target, activePayload, attemptTimeout)
-				if err != nil && translated.hasToolResultImages {
+				if err != nil && translated.hasImages {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
 						if fbPayload := getFallbackPayload(); fbPayload != nil {
 							activePayload = fbPayload
 							activeMeta = *fallbackTranslated
+							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
 							resp, err = s.callOpenAIForAnthropic(r.Context(), target, activePayload, attemptTimeout)
+							if err != nil {
+								w.Header().Del("X-Nexus-Media-Fallback")
+							}
 						}
 					}
 				}
@@ -430,9 +448,12 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 				continue
 			}
 			role, _ := mm["role"].(string)
-			converted, hasImg := translateAnthropicMessage(role, mm["content"], stripToolResultImages)
-			if hasImg {
+			converted, hasToolImg, hasAnyImg := translateAnthropicMessage(role, mm["content"], stripToolResultImages)
+			if hasToolImg {
 				res.hasToolResultImages = true
+			}
+			if hasAnyImg {
+				res.hasImages = true
 			}
 			msgs = append(msgs, converted...)
 		}
@@ -1002,13 +1023,13 @@ func translateAnthropicImageBlock(bm map[string]any) (map[string]any, bool) {
 	}
 }
 
-func translateAnthropicMessage(role string, rawContent any, stripToolResultImages bool) ([]any, bool) {
+func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([]any, bool, bool) {
 	if s, ok := rawContent.(string); ok {
-		return []any{map[string]any{"role": role, "content": s}}, false
+		return []any{map[string]any{"role": role, "content": s}}, false, false
 	}
 	blocks, ok := rawContent.([]any)
 	if !ok {
-		return []any{map[string]any{"role": role, "content": ""}}, false
+		return []any{map[string]any{"role": role, "content": ""}}, false, false
 	}
 
 	textChunks := make([]string, 0, len(blocks))
@@ -1016,6 +1037,7 @@ func translateAnthropicMessage(role string, rawContent any, stripToolResultImage
 	multimodalParts := make([]any, 0, len(blocks))
 	hasImage := false
 	hasToolResultImages := false
+	hasUserImages := false
 	toolCalls := make([]any, 0)
 	toolResults := make([]any, 0)
 	for _, b := range blocks {
@@ -1038,8 +1060,14 @@ func translateAnthropicMessage(role string, rawContent any, stripToolResultImage
 			}
 		case "image":
 			if imgPart, ok := translateAnthropicImageBlock(bm); ok {
-				hasImage = true
-				multimodalParts = append(multimodalParts, imgPart)
+				hasUserImages = true
+				if stripImages {
+					textChunks = append(textChunks, openaiUserImageFallbackNotice)
+					multimodalParts = append(multimodalParts, map[string]any{"type": "text", "text": openaiUserImageFallbackNotice})
+				} else {
+					hasImage = true
+					multimodalParts = append(multimodalParts, imgPart)
+				}
 			}
 		case "tool_use":
 			name := strings.TrimSpace(anthropicStringField(bm, "name"))
@@ -1070,7 +1098,7 @@ func translateAnthropicMessage(role string, rawContent any, stripToolResultImage
 			}
 			if len(images) > 0 {
 				hasToolResultImages = true
-				if stripToolResultImages {
+				if stripImages {
 					if strings.TrimSpace(contentText) == "" {
 						contentText = anthropicToolImageFallbackNotice
 					} else {
@@ -1115,7 +1143,7 @@ func translateAnthropicMessage(role string, rawContent any, stripToolResultImage
 		}
 		out = append(out, msg)
 	}
-	return out, hasToolResultImages
+	return out, hasToolResultImages, hasToolResultImages || hasUserImages
 }
 
 // repairAnthropicOpenAIToolMessages 校验并兜底修复跨消息的 tool_calls 与 role:"tool" 配对，

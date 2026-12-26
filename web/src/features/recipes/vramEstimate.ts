@@ -377,6 +377,10 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
     flashinfer_trtllm: "FlashInfer TRT-LLM 专家内核",
     flashinfer_cutlass: "FlashInfer CUTLASS 专家内核",
     triton: "Triton 通用专家内核"
+  },
+  vision_mode: {
+    off: "关闭视觉（纯文本极速模式 · 省约 2.64 GiB 显存）",
+    on: "开启原生视觉看图（加载 Qwen4 视觉分支 · 约 +2.64 GiB 显存）"
   }
 };
 
@@ -407,6 +411,7 @@ export function describeVllmAcceleration(
   const specN = Number(formParams.spec_draft_n_max ?? wf.spec_draft_n_max ?? 2) || 2;
   const autotune = String(formParams.flashinfer_autotune ?? wf.flashinfer_autotune ?? "fast_start").trim().toLowerCase();
   const moeBackend = String(formParams.moe_backend ?? wf.moe_backend ?? "").trim().toLowerCase();
+  const visionMode = String(formParams.vision_mode ?? wf.vision_mode ?? "").trim().toLowerCase();
   const isG4 = /G4|BLACKWELL|PRO\s*6000/i.test(gpuType || "");
 
   const badges: VllmAccelerationSummary["badges"] = [];
@@ -440,6 +445,11 @@ export function describeVllmAcceleration(
   }
   if (autotune === "max_throughput") {
     badges.push({ label: "FlashInfer 极限吞吐自调优", tone: "amber" });
+  }
+  if (visionMode === "on") {
+    badges.push({ label: "原生视觉看图（+2.64 GiB）", tone: "emerald" });
+  } else if (visionMode === "off") {
+    badges.push({ label: "纯文本极速（可切视觉）", tone: "neutral" });
   }
 
   let g4Tip = "";

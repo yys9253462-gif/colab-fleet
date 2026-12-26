@@ -203,10 +203,18 @@ var vllmWeightProfiles = map[string]vllmWeightProfile{
 	},
 }
 
+// qwen4VisionWeightsGiB 为四款 Qwen4-35B-A3B 仓库实测的 333 个 BF16 视觉编码器张量体积（893,142,496 字节 ≈ 0.8318 GiB，向上取整 0.84 GiB）。
+// qwen4VisionOverheadGiB 为取消 --language-model-only 后 vLLM 视觉编码器预检与图像前向激活工作区缓冲。
+const (
+	qwen4VisionWeightsGiB  = 0.84
+	qwen4VisionOverheadGiB = 1.80
+)
+
 // modelVLLMWeightAndOverhead 查询内置 vLLM 模型在指定量化档位下的常驻 GPU 权重与引擎基础开销（GiB）。
 // 在线切换量化档位时仅按二进制字节比缩放文本主干，保持多模态视觉/音频编码器权重独立不被误缩放。
 func modelVLLMWeightAndOverhead(rec RecipeOut, params map[string]any, quant string) (weightGiB, overheadGiB float64, ok bool) {
-	prof, found := vllmWeightProfiles[memoryProfileRepo(rec, params)]
+	repo := memoryProfileRepo(rec, params)
+	prof, found := vllmWeightProfiles[repo]
 	if !found {
 		return 0, 0, false
 	}
@@ -230,5 +238,14 @@ func modelVLLMWeightAndOverhead(rec RecipeOut, params map[string]any, quant stri
 	default:
 		textW = prof.TextWeightsGiB * (reqFactor / baseFactor)
 	}
-	return textW + prof.VisionAudioGiB, prof.BaseOverheadGiB, true
+	visionW := prof.VisionAudioGiB
+	overhead := prof.BaseOverheadGiB
+	if visionW == 0 && runtimes.IsVerifiedQwen4VisionRepo(repo) {
+		visionMode := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "vision_mode", "")))
+		if visionMode == "on" {
+			visionW = qwen4VisionWeightsGiB
+			overhead += qwen4VisionOverheadGiB
+		}
+	}
+	return textW + visionW, overhead, true
 }

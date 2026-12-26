@@ -74,6 +74,7 @@ models:
       flashinfer_autotune: "fast_start"
       tool_call_parser: "qwen4"
       reasoning_parser: "qwen4"
+      vision_mode: "off"
       l4_speed_source: "measured"
       l4_speed_label: "G4 实测 252–263 tok/s（原生 NVFP4 + MTP）"
       l4_ttft_label: "实测首字 ~0.03s"
@@ -89,6 +90,7 @@ models:
       - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
       - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "vision_mode", label: "多模态视觉看图（Qwen4 原生视觉）", type: "select", default: "off", options: ["off", "on"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-muse-glimmer-15-30b-nvfp4"
     name: "Muse Glimmer 1.5 30B NVFP4（Meta 官方 Blackwell 极速版）"
@@ -285,6 +287,7 @@ models:
       flashinfer_autotune: "fast_start"
       tool_call_parser: "qwen4"
       reasoning_parser: "qwen4"
+      vision_mode: "off"
       l4_speed_source: "measured"
       l4_speed_label: "G4 实测 231–242 tok/s（原生 NVFP4 + MTP）"
       l4_ttft_label: "实测首字 ~0.03s"
@@ -300,6 +303,7 @@ models:
       - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
       - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "vision_mode", label: "多模态视觉看图（Qwen4 原生视觉）", type: "select", default: "off", options: ["off", "on"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen36-35b-a3b-heretic-nvfp4"
     name: "Qwen3.6-35B-A3B Heretic 无审查 NVFP4（G4 多模态极速版）"

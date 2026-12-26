@@ -6680,6 +6680,8 @@ export interface components {
             resolution?: string;
             /** @description 可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用） */
             uncensored_lora?: string;
+            /** @description 可选 vLLM 多模态视觉看图开关（off/on，开启时加载 Qwen4 原生视觉分支并计入视觉显存） */
+            vision_mode?: string;
         };
         VRAMMatrixResponse: {
             advice: string;

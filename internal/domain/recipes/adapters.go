@@ -56,6 +56,11 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	if err != nil {
 		return "", err
 	}
+	visionMode := strings.ToLower(strings.TrimSpace(extractStringParam(mergedParams, recipe.WorkflowJSON, "vision_mode", "")))
+	trustRemote := extractBoolParam(recipe.WorkflowJSON, "trust_remote_code")
+	if visionMode == "on" && !runtimes.IsVerifiedQwen4VisionRepo(modelID) && !trustRemote {
+		return "", fmt.Errorf("%w: 模型仓库 %s 不在已核验的 Qwen4 原生视觉白名单内，禁止开启 vision_mode", ErrBadRequest, modelID)
+	}
 	script, err := runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
 		CardStart:          started,
 		ModelID:            modelID,
@@ -67,7 +72,7 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		HFToken:            hfToken,
 		ToolCallParser:     toolParser,
 		ReasoningParser:    reasoningParser,
-		TrustRemoteCode:    extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		TrustRemoteCode:    trustRemote,
 		EstimatedDiskGB:    estimateRequiredDiskGB(recipe, mergedParams),
 		KVCacheDtype:       extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_dtype", ""),
 		SpecMode:           extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
@@ -75,6 +80,7 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		FlashInferAutotune: extractStringParam(mergedParams, recipe.WorkflowJSON, "flashinfer_autotune", ""),
 		MaxNumSeqs:         extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
 		MoEBackend:         extractStringParam(mergedParams, recipe.WorkflowJSON, "moe_backend", ""),
+		VisionMode:         visionMode,
 	})
 	if err != nil {
 		return "", err

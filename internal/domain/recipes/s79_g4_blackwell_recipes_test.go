@@ -209,3 +209,77 @@ func TestS80FailureDiagnosticsAndRootCausePreservation(t *testing.T) {
 		t.Fatalf("未命中规则的兜底日志把分隔行之前的根因异常截丢了:\n%s", joined)
 	}
 }
+
+// TestS81VLLMEmptyCardTight90To92GuardAlignment 验证前后端 92% 安全红线统一：
+// 1. 空卡 G4（95.59 GB）部署 800K 无审查 Qwen4（87.01 GB，处于 90%=86.03 与 92%=87.94 之间）无需强制覆盖即可直接放行，
+//    并自动在渲染脚本注入 NEXUS_VLLM_GPU_MEM_UTIL="0.95" 避免远端撞 0.90 默认池；
+// 2. 超过 92% 红线（如 1M 上下文）、显式压低 gpu_memory_utilization 或同卡已有占用时，仍严格触发 ErrVRAMBlocked 防爆。
+func TestS81VLLMEmptyCardTight90To92GuardAlignment(t *testing.T) {
+	ctx := context.Background()
+	svc, store, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
+	rec, err := svc.GetRecipe(ctx, "model-qwen4-35b-a3b-uncensored")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g4ID := "node-g4-tight-800k"
+	insertTestNode(t, store, g4ID, "竞速胜出 G4-Blackwell-96GB（A6）", "G4-Blackwell-96GB", 95.59, 236, "simulation", core.UTCNowISO())
+
+	params800k := map[string]any{
+		"quantization":   "bf16",
+		"kv_cache_dtype": "auto",
+		"max_model_len":  819200,
+		"spec_mode":      "mtp",
+		"max_num_seqs":   64,
+		"port":           8000,
+	}
+	req800k := EstimateDynamicVRAMGBForTarget(rec, params800k, 95.59)
+	if !(req800k > 95.59*VLLMDefaultMemUtil && req800k <= 95.59*VRAMHardLimitRatio) {
+		t.Fatalf("测试前提应落于 90%%~92%% 紧凑区，实际 req=%.2f", req800k)
+	}
+
+	// 1. 空卡无需 force_override 直接放行并自动补全 0.95 显存池
+	dep, err := svc.DeployRecipe(ctx, RecipeDeployRequest{
+		RecipeID:      rec.ID,
+		NodeID:        &g4ID,
+		Params:        params800k,
+		ForceOverride: false,
+	}, "", "admin")
+	if err != nil {
+		t.Fatalf("空卡 90%%~92%% 紧凑区间不应再被 90%% 拦回逼勾强制覆盖，实际报错: %v", err)
+	}
+	if dep.ID == "" {
+		t.Fatal("预期返回有效部署记录")
+	}
+	renderParams, boosted := withAutoTightVLLMMemUtil(95.59, 0, req800k, rec, params800k)
+	if !boosted {
+		t.Fatal("空卡 90%%~92%% 紧凑区应自动提升 gpu_memory_utilization 至 0.95")
+	}
+	script, err := RenderDeployScriptWithEnv(rec, renderParams, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(script, `NEXUS_VLLM_GPU_MEM_UTIL="0.95"`) {
+		t.Fatal("空卡 90%%~92%% 紧凑部署脚本应透传 NEXUS_VLLM_GPU_MEM_UTIL=\"0.95\"")
+	}
+
+	// 2. 超过 92% 红线（1M 上下文）必须依然硬拦
+	emptyG4 := candidateNode{ID: g4ID, Name: "A6", GPUType: "G4-Blackwell-96GB", SourceType: "colab", VRAMTotalGB: 95.59, DiskTotalGB: 236}
+	params1M := map[string]any{"quantization": "bf16", "kv_cache_dtype": "auto", "max_model_len": 1048576}
+	if err := checkNodeResourceGuard(emptyG4, rec, params1M, 0, false); err == nil {
+		t.Fatal("超过 92%% 安全红线的 1M BF16 仍必须拦截")
+	}
+
+	// 3. 显式压低 gpu_memory_utilization=0.80 必须严格按 0.80 拦截
+	paramsLowUtil := map[string]any{"quantization": "bf16", "kv_cache_dtype": "auto", "max_model_len": 819200, "gpu_memory_utilization": 0.80}
+	if err := checkNodeResourceGuard(emptyG4, rec, paramsLowUtil, req800k, false); err == nil {
+		t.Fatal("显式指定 gpu_memory_utilization=0.80 时必须严格按 0.80 拦截")
+	}
+
+	// 4. 同卡已有占用时仍严格守住混部防爆拦截
+	busyG4 := emptyG4
+	busyG4.OccupiedVRAMGB = 12.0
+	if err := checkNodeResourceGuard(busyG4, rec, params800k, req800k, false); err == nil {
+		t.Fatal("同卡已有占用时混部 vLLM 仍必须触发防爆拦截")
+	}
+}

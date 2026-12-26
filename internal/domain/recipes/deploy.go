@@ -245,7 +245,13 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("核对开卡时间失败: %w", err)
 	}
-	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken, started)
+	deployUsable := EffectiveNodeUsableVRAMGB(node.GPUType, node.SourceType, node.VRAMTotalGB)
+	deployOccupied := maxFloat(0, node.OccupiedVRAMGB)
+	if req.ReplaceExisting {
+		deployOccupied = maxFloat(0, node.ReplaceOccupiedVRAMGB)
+	}
+	renderParams, _ := withAutoTightVLLMMemUtil(deployUsable, deployOccupied, requiredVRAMGB, rec, mergedParams)
+	script, err := RenderDeployScriptWithEnv(rec, renderParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("%w: 渲染部署脚本失败: %v", ErrBadRequest, err)
 	}

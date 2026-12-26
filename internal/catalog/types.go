@@ -103,7 +103,8 @@ type WorkflowSpec struct {
 	SpecDraftNMax      int      `json:"spec_draft_n_max,omitempty"`
 	FlashInferAutotune string   `json:"flashinfer_autotune,omitempty"`
 	MoEBackend         string   `json:"moe_backend,omitempty"`
-	NCPUMoE         string   `json:"n_cpu_moe,omitempty"`
+	VisionMode         string   `json:"vision_mode,omitempty"`
+	NCPUMoE            string   `json:"n_cpu_moe,omitempty"`
 	MMProj          string   `json:"mmproj,omitempty"`
 	UncensoredLoRA  string   `json:"uncensored_lora,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
@@ -298,6 +299,9 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.TrustRemoteCode {
 		m["trust_remote_code"] = true
+	}
+	if w.VisionMode != "" {
+		m["vision_mode"] = w.VisionMode
 	}
 	if w.StartCommand != "" {
 		m["start_command"] = w.StartCommand

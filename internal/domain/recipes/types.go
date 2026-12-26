@@ -40,6 +40,7 @@ type VRAMMatrixRequest struct {
 	GPUMemoryUtilization    float64 `json:"gpu_memory_utilization,omitempty" doc:"可选 vLLM 显存预留池占比（0.05~0.99）"`
 	KVCacheDtype            string  `json:"kv_cache_dtype,omitempty" doc:"可选 vLLM 键值缓存精度（auto/fp8/nvfp4）"`
 	UncensoredLoRA          string  `json:"uncensored_lora,omitempty" doc:"可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）"`
+	VisionMode              string  `json:"vision_mode,omitempty" doc:"可选 vLLM 多模态视觉看图开关（off/on，开启时加载 Qwen4 原生视觉分支并计入视觉显存）"`
 }
 
 // VRAMBreakdown 描述显存需求的分项明细。

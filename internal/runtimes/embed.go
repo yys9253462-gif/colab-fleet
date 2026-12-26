@@ -46,6 +46,12 @@ func qwen4CompatTokenizerRevision(modelID string) (repo, rev, tokJSONSHA string,
 	}
 }
 
+// IsVerifiedQwen4VisionRepo 判断目标模型是否属于内置已逐仓核验具备完整视觉分支（333 张量 BF16 约 0.83 GiB）的 Qwen4 多模态仓库。
+func IsVerifiedQwen4VisionRepo(modelID string) bool {
+	_, _, _, ok := qwen4CompatTokenizerRevision(modelID)
+	return ok
+}
+
 var (
 	safePipelineKind = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
@@ -86,6 +92,8 @@ type VLLMParams struct {
 	MaxNumSeqs int
 	// MoEBackend 可选 vLLM MoE 计算后端覆盖（""/auto 默认，支持 b12x 等白名单后端以避开不兼容核函数）。
 	MoEBackend string
+	// VisionMode 可选 vLLM 多模态视觉看图开关（""/off 默认纯文本兼容词表，on 仅对已核验 Qwen4 仓库启用原生视觉处理器与远端代码信任）。
+	VisionMode string
 }
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
@@ -503,6 +511,16 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	default:
 		return "", fmt.Errorf("vLLM moe_backend 非法: %q", p.MoEBackend)
 	}
+	visionMode := strings.ToLower(strings.TrimSpace(p.VisionMode))
+	switch visionMode {
+	case "", "off", "on":
+	default:
+		return "", fmt.Errorf("vLLM vision_mode 仅支持 off/on，实际: %q", p.VisionMode)
+	}
+	if visionMode == "on" && !IsVerifiedQwen4VisionRepo(modelID) && !p.TrustRemoteCode {
+		return "", fmt.Errorf("vision_mode=on 仅允许内置已核验的 Qwen4 多模态仓库自动启用原生视觉处理器，拒绝未核验仓库: %q", modelID)
+	}
+	effectiveTrustRemote := p.TrustRemoteCode || (visionMode == "on" && IsVerifiedQwen4VisionRepo(modelID))
 	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
 	if strings.EqualFold(strings.TrimSpace(p.SelectedQuant), Qwen4NativeKVProfile) {
 		if !strings.EqualFold(modelID, Qwen4NativeKVModel) {
@@ -531,20 +549,22 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 
 	// 预检和旁路清单查询在独立的 Python 进程中执行，共用同一套匿名优先和授权重试规则。
 	withHFRetry := strings.NewReplacer("# __NEXUS_HF_RETRY__", mustReadAsset("vllm_hf_retry.py"))
-	// 仅适配已逐字节核对过 tokenizer-compat 词表的内置 Qwen4 仓库（禁用远端代码时自动启用标准 HF 快速分词器）；
-	// 绝不把该词表套用到未核对的同名社区模型；若调用方显式开启 TrustRemoteCode 则保留原生 Python 分词器路径。
+	// 仅适配已逐字节核对过 tokenizer-compat 词表的内置 Qwen4 仓库（禁用远端代码且未开启视觉模式时自动启用标准 HF 快速分词器）；
+	// 绝不把该词表套用到未核对的同名社区模型；若调用方显式开启 TrustRemoteCode 或对内置 Qwen4 开启 vision_mode=on，则保留原生多模态视觉与 Python 分词器路径。
 	tokenizerSetup := ""
-	if compatRepo, compatRev, tokJSONSHA, ok := qwen4CompatTokenizerRevision(modelID); ok && !p.TrustRemoteCode {
+	if compatRepo, compatRev, tokJSONSHA, ok := qwen4CompatTokenizerRevision(modelID); ok && !effectiveTrustRemote {
 		qwen4Replacer := strings.NewReplacer(
 			"{{QWEN4_COMPAT_REPO}}", compatRepo,
 			"{{QWEN4_COMPAT_REVISION}}", compatRev,
 			"{{QWEN4_TOKENIZER_JSON_SHA}}", tokJSONSHA,
 		)
 		tokenizerSetup = qwen4Replacer.Replace(withHFRetry.Replace(mustReadAsset("qwen4_tokenizer.sh")))
+	} else if visionMode == "on" && IsVerifiedQwen4VisionRepo(modelID) {
+		tokenizerSetup = `echo "[多模态视觉] 已启用 Qwen4 原生视觉看图模式（--trust-remote-code + Qwen4VLProcessor，已解除纯文本限制）"`
 	}
 
 	trustFlag := ""
-	if p.TrustRemoteCode {
+	if effectiveTrustRemote {
 		trustFlag = "--trust-remote-code"
 	}
 
@@ -567,7 +587,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{TOOL_CALL_PARSER}}", toolParser,
 		"{{REASONING_PARSER}}", reasoningParser,
 		"{{REQUIRE_BNB}}", bnbFlag,
-		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
+		"{{TRUST_REMOTE_CODE}}", boolFlag(effectiveTrustRemote),
 		"{{TRUST_REMOTE_CODE_FLAG}}", trustFlag,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),

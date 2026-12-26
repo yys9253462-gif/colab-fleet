@@ -25,6 +25,7 @@ models:
       flashinfer_autotune: "fast_start"
       tool_call_parser: "qwen4"
       reasoning_parser: "qwen4"
+      vision_mode: "off"
       packages: ["vllm"]
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 > /tmp/nexus_qwen4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_{port}.log"
     extracted_params:
@@ -34,6 +35,7 @@ models:
       - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
       - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "vision_mode", label: "多模态视觉看图（Qwen4 原生视觉）", type: "select", default: "off", options: ["off", "on"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen4-35b-a3b-gguf"
     name: "Qwen4-35B-A3B GGUF（4116万下全网热榜第一 · A100 Q4_K_M）"

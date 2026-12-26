@@ -256,6 +256,9 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	if strings.TrimSpace(req.UncensoredLoRA) != "" {
 		params["uncensored_lora"] = strings.ToLower(strings.TrimSpace(req.UncensoredLoRA))
 	}
+	if strings.TrimSpace(req.VisionMode) != "" {
+		params["vision_mode"] = strings.ToLower(strings.TrimSpace(req.VisionMode))
+	}
 	return params
 }
 

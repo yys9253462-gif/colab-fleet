@@ -206,6 +206,17 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	failoverDeadline := started.Add(computeFailoverBudget(failoverBase, maxAttempts))
 
+	var imageFallbackOnce sync.Once
+	var imageFallbackPayload map[string]any
+	getImageFallbackPayload := func() map[string]any {
+		imageFallbackOnce.Do(func() {
+			if fb, stripped := stripOpenAIChatImages(normPayload); stripped > 0 {
+				imageFallbackPayload = fb
+			}
+		})
+		return imageFallbackPayload
+	}
+
 	var lastErr error
 	var lastNodeID string
 	var lastUpErr *UpstreamStatusError
@@ -243,10 +254,32 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if isStream {
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
-				var releaseOnce sync.Once
-				releaseInFlight := func() { releaseOnce.Do(release) }
+				released := false
+				releaseInFlight := func() {
+					if !released {
+						released = true
+						release()
+					}
+				}
 				defer releaseInFlight()
-				return s.forwardChatStreamWithHooks(w, r, key, target, strategy, normPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+				sh, err := s.forwardChatStreamWithHooks(w, r, key, target, strategy, normPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+				if err != nil && !sh {
+					var upErr *UpstreamStatusError
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
+						if fbPayload := getImageFallbackPayload(); fbPayload != nil {
+							if released {
+								release = s.beginNodeInFlight(target.NodeID)
+								released = false
+							}
+							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
+							sh, err = s.forwardChatStreamWithHooks(w, r, key, target, strategy, fbPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+							if err != nil && !sh {
+								w.Header().Del("X-Nexus-Media-Fallback")
+							}
+						}
+					}
+				}
+				return sh, err
 			}()
 			if sErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
@@ -278,10 +311,32 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		} else {
 			sErr := func() error {
 				release := s.beginNodeInFlight(target.NodeID)
-				var releaseOnce sync.Once
-				releaseInFlight := func() { releaseOnce.Do(release) }
+				released := false
+				releaseInFlight := func() {
+					if !released {
+						released = true
+						release()
+					}
+				}
 				defer releaseInFlight()
-				return s.forwardChatUnaryWithHooks(w, r, key, target, strategy, normPayload, policy, attemptTimeout, started, releaseInFlight)
+				err := s.forwardChatUnaryWithHooks(w, r, key, target, strategy, normPayload, policy, attemptTimeout, started, releaseInFlight)
+				if err != nil {
+					var upErr *UpstreamStatusError
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
+						if fbPayload := getImageFallbackPayload(); fbPayload != nil {
+							if released {
+								release = s.beginNodeInFlight(target.NodeID)
+								released = false
+							}
+							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
+							err = s.forwardChatUnaryWithHooks(w, r, key, target, strategy, fbPayload, policy, attemptTimeout, started, releaseInFlight)
+							if err != nil {
+								w.Header().Del("X-Nexus-Media-Fallback")
+							}
+						}
+					}
+				}
+				return err
 			}()
 			if sErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
@@ -362,6 +417,137 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	})
 	setGatewayAttemptHeaders(w, lastNodeID, mode)
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
+}
+
+// isOpenAIImageContentPart 判断 OpenAI 对话消息内容块是否为图片输入项。
+func isOpenAIImageContentPart(part map[string]any) bool {
+	if part == nil {
+		return false
+	}
+	typ := strings.ToLower(strings.TrimSpace(asString(part["type"])))
+	return typ == "image_url" || typ == "image" || typ == "input_image" || part["image_url"] != nil
+}
+
+// stripOpenAIChatImages 在纯文本上游拒收图片时构造不修改原请求体的降级副本：
+// 将所有消息中的图片块替换为清晰的中文纯文本占位说明（区分工具返回图与用户消息图），
+// 若剥离后该消息不含其他非文本媒体块则自动展平为纯文本字符串，避免严苛模板报错并保住长会话上下文。
+func stripOpenAIChatImages(origPayload map[string]any) (map[string]any, int) {
+	rawMsgs, ok := origPayload["messages"].([]any)
+	if !ok || len(rawMsgs) == 0 {
+		return nil, 0
+	}
+	var newMsgs []any
+	totalStripped := 0
+	for idx, rawMsg := range rawMsgs {
+		mm, ok := rawMsg.(map[string]any)
+		if !ok {
+			if newMsgs != nil {
+				newMsgs[idx] = rawMsg
+			}
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(mm["role"])))
+		notice := openaiUserImageFallbackNotice
+		if role == "tool" || role == "function" {
+			notice = anthropicToolImageFallbackNotice
+		}
+		var replacedContent any
+		msgStripped := 0
+		switch content := mm["content"].(type) {
+		case []any:
+			hasImg := false
+			for _, part := range content {
+				if pm, ok := part.(map[string]any); ok && isOpenAIImageContentPart(pm) {
+					hasImg = true
+					break
+				}
+			}
+			if !hasImg {
+				if newMsgs != nil {
+					newMsgs[idx] = rawMsg
+				}
+				continue
+			}
+			textChunks := make([]string, 0, len(content))
+			newParts := make([]any, 0, len(content))
+			hasOtherMedia := false
+			pendingImgs := 0
+			flushImages := func() {
+				if pendingImgs <= 0 {
+					return
+				}
+				label := notice
+				if pendingImgs > 1 {
+					label = fmt.Sprintf("%s（共跳过 %d 张图片）", notice, pendingImgs)
+				}
+				textChunks = append(textChunks, label)
+				newParts = append(newParts, map[string]any{"type": "text", "text": label})
+				pendingImgs = 0
+			}
+			for _, part := range content {
+				switch p := part.(type) {
+				case string:
+					flushImages()
+					if p != "" {
+						textChunks = append(textChunks, p)
+						newParts = append(newParts, map[string]any{"type": "text", "text": p})
+					}
+				case map[string]any:
+					if isOpenAIImageContentPart(p) {
+						msgStripped++
+						pendingImgs++
+						continue
+					}
+					flushImages()
+					typ := strings.ToLower(strings.TrimSpace(asString(p["type"])))
+					if typ == "text" || (typ == "" && p["text"] != nil && p["audio_url"] == nil && p["video_url"] == nil && p["input_audio"] == nil) {
+						if t := asString(p["text"]); t != "" {
+							textChunks = append(textChunks, t)
+							newParts = append(newParts, map[string]any{"type": "text", "text": t})
+						}
+					} else {
+						hasOtherMedia = true
+						newParts = append(newParts, p)
+					}
+				default:
+					flushImages()
+					hasOtherMedia = true
+					newParts = append(newParts, p)
+				}
+			}
+			flushImages()
+			if !hasOtherMedia {
+				replacedContent = strings.Join(textChunks, "\n")
+			} else {
+				replacedContent = newParts
+			}
+		case map[string]any:
+			if isOpenAIImageContentPart(content) {
+				msgStripped = 1
+				replacedContent = notice
+			}
+		}
+		if msgStripped == 0 {
+			if newMsgs != nil {
+				newMsgs[idx] = rawMsg
+			}
+			continue
+		}
+		if newMsgs == nil {
+			newMsgs = make([]any, len(rawMsgs))
+			copy(newMsgs[:idx], rawMsgs[:idx])
+		}
+		clonedMsg := cloneShallowMap(mm)
+		clonedMsg["content"] = replacedContent
+		newMsgs[idx] = clonedMsg
+		totalStripped += msgStripped
+	}
+	if totalStripped == 0 {
+		return nil, 0
+	}
+	cloned := cloneShallowMap(origPayload)
+	cloned["messages"] = newMsgs
+	return cloned, totalStripped
 }
 
 func (s *Service) buildChatUpstreamRequest(

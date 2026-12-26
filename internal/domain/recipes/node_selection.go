@@ -269,6 +269,30 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 	return rows.Err()
 }
 
+// vllmTightAutoMemUtil 为空卡处于 90%~92% 紧凑可用区间时自动提升的 vLLM 显存池比例，
+// 确保前端 92% 紧凑放行与远端引擎实际启动池完全对齐，不再被默认 0.90 误拦或冷启爆池。
+const vllmTightAutoMemUtil = 0.95
+
+// withAutoTightVLLMMemUtil 在目标为空卡且模型需求落于 90%~92% 紧凑区、且用户/配方未显式设置 gpu_memory_utilization 时，
+// 返回注入 gpu_memory_utilization=0.95 的渲染参数副本，供远端启动脚本显式下发 --gpu-memory-utilization 0.95。
+func withAutoTightVLLMMemUtil(usableVRAM, occupied, needVRAM float64, rec RecipeOut, params map[string]any) (map[string]any, bool) {
+	if ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) || occupied > 0 {
+		return params, false
+	}
+	if _, explicit := parseExplicitVLLMMemUtil(params, rec.WorkflowJSON); explicit {
+		return params, false
+	}
+	if needVRAM <= usableVRAM*VLLMDefaultMemUtil || needVRAM > usableVRAM*VRAMHardLimitRatio {
+		return params, false
+	}
+	cloned := make(map[string]any, len(params)+1)
+	for k, v := range params {
+		cloned[k] = v
+	}
+	cloned["gpu_memory_utilization"] = vllmTightAutoMemUtil
+	return cloned, true
+}
+
 func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string]any, requiredVRAMGB float64, forceOverride bool) error {
 	// 1. 硬件架构不兼容门禁：严禁任何路径通过 force_override 绕过，确保前后端与远端启动器规则完全一致。
 	if _, err := adaptGPUArchitecture(node.GPUType, rec, params, forceOverride); err != nil {
@@ -286,19 +310,33 @@ func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string
 	occupied := maxFloat(0, node.OccupiedVRAMGB)
 	engine := ResolveAdapter(rec).EngineKind()
 
-	// 2. 整卡预留池引擎（vLLM 默认 90% / Drama-3 82%）专属物理池门禁：
-	// 同时核验「单模型不超过有效显存池」与「卡上空余物理显存足够引擎启动分配整池」，杜绝放行即爆显存。
+	// 2. 整卡预留池引擎（vLLM / Drama-3 82%）专属物理池门禁：
+	// 空卡且未显式压低 gpu_memory_utilization 时与前端 92% 安全红线保持完全一致（90%~92% 紧凑区放行并由部署链路自动下发 0.95 显存池），
+	// 彻底消除“顶部显存条判紧凑可用 → 点下确认后被 90% 二次拦回逼勾强制覆盖”的割裂体验；
+	// 显式指定 gpu_memory_utilization 或同卡混部（occupied > 0）仍严格按池上限防爆。
 	if engine == string(catalog.EngineVLLM) {
-		util := resolveVLLMMemUtil(rec, params)
+		explicitUtil, hasExplicit := parseExplicitVLLMMemUtil(params, rec.WorkflowJSON)
+		util := VLLMDefaultMemUtil
+		if hasExplicit {
+			util = explicitUtil
+		}
 		poolBudget := usableVRAM * util
 		freePhysical := maxFloat(0, usableVRAM-occupied)
-		if needVRAM > poolBudget {
-			return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 的 vLLM 显存池上限 %.2f GB（真机可用 %.2f GB × %.0f%%）",
-				ErrVRAMBlocked, needVRAM, node.Name, poolBudget, usableVRAM, util*100.0)
-		}
-		if occupied > 0 && freePhysical < poolBudget {
-			return fmt.Errorf("%w: vLLM 引擎启动需独占 %.2f GB 显存池（真机 %.2f GB × %.0f%%），但节点 %s 扣除同卡已占 %.2f GB 后仅剩 %.2f GB（请勾选替换已有部署或调低 gpu_memory_utilization）",
-				ErrVRAMBlocked, poolBudget, usableVRAM, util*100.0, node.Name, occupied, freePhysical)
+		if occupied == 0 && !hasExplicit {
+			safeVRAM := usableVRAM * VRAMHardLimitRatio
+			if needVRAM > safeVRAM {
+				return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 安全上限 %.2f GB（真机可用 %.2f GB × 92%%）",
+					ErrVRAMBlocked, needVRAM, node.Name, safeVRAM, usableVRAM)
+			}
+		} else {
+			if needVRAM > poolBudget {
+				return fmt.Errorf("%w: 模型预计显存 %.2f GB 超过节点 %s 的 vLLM 显存池上限 %.2f GB（真机可用 %.2f GB × %.0f%%）",
+					ErrVRAMBlocked, needVRAM, node.Name, poolBudget, usableVRAM, util*100.0)
+			}
+			if occupied > 0 && freePhysical < poolBudget {
+				return fmt.Errorf("%w: vLLM 引擎启动需独占 %.2f GB 显存池（真机 %.2f GB × %.0f%%），但节点 %s 扣除同卡已占 %.2f GB 后仅剩 %.2f GB（请勾选替换已有部署或调低 gpu_memory_utilization）",
+					ErrVRAMBlocked, poolBudget, usableVRAM, util*100.0, node.Name, occupied, freePhysical)
+			}
 		}
 	} else if isDrama3SM80Only(rec, params) {
 		poolBudget := usableVRAM * Drama3PoolFraction

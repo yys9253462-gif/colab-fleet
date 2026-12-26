@@ -468,7 +468,8 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("核对开卡时间失败: %w", err)
 	}
-	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken, started)
+	reconfigRenderParams, _ := withAutoTightVLLMMemUtil(guardUsable, maxFloat(0, guardNode.OccupiedVRAMGB), requiredVRAMGB, rec, mergedParams)
+	script, err := RenderDeployScriptWithEnv(rec, reconfigRenderParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 重新渲染启动脚本失败: %v", ErrBadRequest, err)
 	}

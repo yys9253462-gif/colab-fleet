@@ -171,7 +171,7 @@ const uncensoredLoraEnabled = computed({
     formParams.uncensored_lora = checked ? "on" : "off";
   }
 });
-const VLLM_ACCEL_PARAM_KEYS = new Set(["kv_cache_dtype", "spec_mode", "spec_draft_n_max", "flashinfer_autotune"]);
+const VLLM_ACCEL_PARAM_KEYS = new Set(["kv_cache_dtype", "spec_mode", "spec_draft_n_max", "flashinfer_autotune", "vision_mode"]);
 const vllmAccelParams = computed(() =>
   isVllmRecipe(props.recipe) ? extractedParams.value.filter((p) => VLLM_ACCEL_PARAM_KEYS.has(p.key)) : []
 );
@@ -196,6 +196,7 @@ const estimateRequest = computed(() => {
   const memUtilRaw = Number(formParams.gpu_memory_utilization);
   const resolutionRaw = String(formParams.resolution ?? "").trim();
   const kvCacheDtypeRaw = String(formParams.kv_cache_dtype ?? "").trim().toLowerCase();
+  const visionModeRaw = String(formParams.vision_mode ?? "").trim().toLowerCase();
   return {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
@@ -207,6 +208,7 @@ const estimateRequest = computed(() => {
     ...(kvCacheDtypeRaw && kvCacheDtypeRaw !== "auto" ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
+    ...(visionModeRaw === "on" || visionModeRaw === "off" ? { vision_mode: visionModeRaw } : {}),
     include_node_capacity: true
   };
 });
@@ -295,13 +297,32 @@ function mergeCapacityLock(node: PoolNodeOut): PoolNodeOut {
   return node;
 }
 
+function explicitVllmMemUtil(): number | null {
+  if (!isVllmRecipe(props.recipe)) return null;
+  const raw = formParams.gpu_memory_utilization ?? props.recipe?.workflow_json?.gpu_memory_utilization;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0.05 && n <= 0.99) return n;
+  return null;
+}
+
 function fitsWithExisting(nodeId: string): boolean {
   const cap = capacityById.value.get(nodeId);
   const node = props.nodes.find(n => n.id === nodeId);
   const budget = budgetFor(node);
   const diskEval = evaluateDiskBudget(effectiveDiskGb.value, node, CLOUD_DISK_SAFE_LIMIT_GB, cap?.disk_limit_gb);
-  return Boolean(!budget.block && !diskEval.exceeds && cap && cap.total_vram_gb > 0 &&
-    cap.occupied_vram_gb + budget.required <= cap.total_vram_gb * VRAM_SAFE_FRACTION);
+  if (budget.block || diskEval.exceeds || !cap || cap.total_vram_gb <= 0) return false;
+  if (isVllmRecipe(props.recipe)) {
+    const expUtil = explicitVllmMemUtil();
+    const poolUtil = expUtil ?? 0.9;
+    if (cap.occupied_vram_gb > 0) {
+      const freePhysical = Math.max(0, cap.total_vram_gb - cap.occupied_vram_gb);
+      return budget.required <= cap.total_vram_gb * poolUtil && freePhysical >= cap.total_vram_gb * poolUtil;
+    }
+    const emptyLimit = expUtil !== null ? cap.total_vram_gb * expUtil : cap.total_vram_gb * VRAM_SAFE_FRACTION;
+    return budget.required <= emptyLimit;
+  }
+  return cap.occupied_vram_gb + budget.required <= cap.total_vram_gb * VRAM_SAFE_FRACTION;
 }
 
 function needsOccupancyCheck(node: PoolNodeOut) {
@@ -360,10 +381,25 @@ const vramStatus = computed(() => {
   const modeNote = effectiveOccupiedGb.value > 0
     ? `共需约 ${req.toFixed(2)} GB（已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB${coresidentExtra} + 本模型 ${dynamicVramGb.value} GB）`
     : `当前配置需约 ${dynamicVramGb.value} GB`;
-  if (req > total * VRAM_SAFE_FRACTION) {
+  const isVllm = isVllmRecipe(props.recipe);
+  const expUtil = explicitVllmMemUtil();
+  const safeRatio = isVllm && expUtil !== null ? expUtil : VRAM_SAFE_FRACTION;
+  const safeLimit = total * safeRatio;
+  if (isVllm && effectiveOccupiedGb.value > 0) {
+    const poolUtil = expUtil ?? 0.9;
+    const poolBudget = total * poolUtil;
+    const freePhysical = Math.max(0, total - effectiveOccupiedGb.value);
+    if (dynamicVramGb.value > poolBudget || freePhysical < poolBudget) {
+      return {
+        level: "blocked" as const,
+        text: `vLLM 混部显存池不足：需独占 ${poolBudget.toFixed(2)} GB 显存池（${(poolUtil * 100).toFixed(0)}%），扣除同卡已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB 后仅剩 ${freePhysical.toFixed(2)} GB（请切换替换模式或调低显存利用率）`
+      };
+    }
+  }
+  if (req > safeLimit) {
     return {
       level: "blocked" as const,
-      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${(total * VRAM_SAFE_FRACTION).toFixed(2)} GB）`
+      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${safeLimit.toFixed(2)} GB）`
     };
   }
   if (chosenNode.value && needsOccupancyCheck(chosenNode.value)) {
@@ -380,7 +416,7 @@ const vramStatus = computed(() => {
   }
   return {
     level: "safe" as const,
-    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(total * VRAM_SAFE_FRACTION - req).toFixed(1)} GB`
+    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(safeLimit - req).toFixed(1)} GB`
   };
 });
 

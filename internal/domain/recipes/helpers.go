@@ -66,7 +66,7 @@ var paramLabelMap = map[string]string{
 	"kv_cache_type": "KV 缓存量化精度", "kv_cache_dtype": "vLLM 键值缓存精度",
 	"spec_dflash": "DFlash 投机加速", "flashinfer_autotune": "核函数自调优模式",
 	"spec_mode": "投机解码模式", "spec_draft_n_max": "投机单步最大词元",
-	"n_cpu_moe": "MoE 专家内存卸载层", "mmproj": "视觉投影开关", "uncensored_lora": "无审查 LoRA 开关",
+	"n_cpu_moe": "MoE 专家内存卸载层", "mmproj": "视觉投影开关", "uncensored_lora": "无审查 LoRA 开关", "vision_mode": "多模态视觉看图",
 	"reasoning_format": "思考解析格式", "reasoning_effort": "默认思考强度", "reasoning_budget": "思考词元预算",
 	"port": "服务监听端口", "steps": "推理步数", "frames": "生成帧数", "fps": "视频帧率",
 	"resolution": "输出分辨率", "voice": "默认音色或曲风",
@@ -406,6 +406,9 @@ func validateMediaNumericParams(params map[string]any) error {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "uncensored_lora", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "vision_mode", []string{"off", "on"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "sage_attention", []string{"on", "off", "force", "auto"}); err != nil {

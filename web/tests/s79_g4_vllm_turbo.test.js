@@ -90,4 +90,6 @@ test("S79-02 DeployWizardModal 将 vLLM/G4 加速面板显式呈现并把 kv_cac
   assert.match(wizard, /kv_cache_dtype:\s*kvCacheDtypeRaw/);
   assert.match(wizard, /formatAdvancedOptionLabel/);
   assert.match(card, /G4 原生 NVFP4/);
+  assert.match(wizard, /explicitVllmMemUtil/);
+  assert.match(wizard, /vLLM 混部显存池不足/);
 });
