@@ -52,6 +52,19 @@ const initialAuthType = computed<"key" | "password">(() =>
 const sshAuthType = ref<"key" | "password">(initialAuthType.value);
 const sshCredential = ref("");
 const showPassword = ref(false);
+const revealHostInPrivacy = ref(false);
+const revealUserInPrivacy = ref(false);
+const maskHostInput = computed(() => ui.privacyMask && !revealHostInPrivacy.value);
+const maskUserInput = computed(() => ui.privacyMask && !revealUserInPrivacy.value);
+watch(
+  () => ui.privacyMask,
+  (masked) => {
+    if (masked) {
+      revealHostInPrivacy.value = false;
+      revealUserInPrivacy.value = false;
+    }
+  }
+);
 const keyFileName = ref("");
 const keyFileInputRef = ref<HTMLInputElement | null>(null);
 
@@ -78,6 +91,8 @@ function syncFromNode(node: PoolNodeOut): void {
   sshAuthType.value = node.ssh_auth_type === "key" ? "key" : "password";
   sshCredential.value = "";
   showPassword.value = false;
+  revealHostInPrivacy.value = false;
+  revealUserInPrivacy.value = false;
   keyFileName.value = "";
   fieldErrors.name = "";
   fieldErrors.ssh_host = "";
@@ -380,11 +395,24 @@ function submit(): void {
 
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div class="col-span-2">
-              <label for="edit-ssh-host" class="block text-xs font-semibold text-nexus-secondary">主机地址</label>
+              <div class="flex items-center justify-between gap-2">
+                <label for="edit-ssh-host" class="block text-xs font-semibold text-nexus-secondary">主机地址</label>
+                <button
+                  v-if="ui.privacyMask"
+                  type="button"
+                  class="inline-flex items-center gap-1 text-[11px] text-nexus-accent hover:underline"
+                  @click="revealHostInPrivacy = !revealHostInPrivacy"
+                >
+                  <EyeOff v-if="revealHostInPrivacy" class="h-3 w-3" aria-hidden="true" />
+                  <Eye v-else class="h-3 w-3" aria-hidden="true" />
+                  {{ revealHostInPrivacy ? "隐藏" : "临时显示" }}
+                </button>
+              </div>
               <input
                 id="edit-ssh-host"
                 v-model="sshHost"
-                type="text"
+                :type="maskHostInput ? 'password' : 'text'"
+                autocomplete="off"
                 autocapitalize="off"
                 spellcheck="false"
                 :aria-invalid="Boolean(fieldErrors.ssh_host)"
@@ -410,11 +438,24 @@ function submit(): void {
               <p v-if="fieldErrors.ssh_port" role="alert" class="mt-1 text-xs text-rose-700 dark:text-rose-300">{{ fieldErrors.ssh_port }}</p>
             </div>
             <div>
-              <label for="edit-ssh-user" class="block text-xs font-semibold text-nexus-secondary">登录用户名</label>
+              <div class="flex items-center justify-between gap-1">
+                <label for="edit-ssh-user" class="block text-xs font-semibold text-nexus-secondary">登录用户名</label>
+                <button
+                  v-if="ui.privacyMask"
+                  type="button"
+                  class="inline-flex items-center gap-0.5 text-[11px] text-nexus-accent hover:underline"
+                  @click="revealUserInPrivacy = !revealUserInPrivacy"
+                >
+                  <EyeOff v-if="revealUserInPrivacy" class="h-3 w-3" aria-hidden="true" />
+                  <Eye v-else class="h-3 w-3" aria-hidden="true" />
+                  {{ revealUserInPrivacy ? "隐藏" : "显示" }}
+                </button>
+              </div>
               <input
                 id="edit-ssh-user"
                 v-model="sshUser"
-                type="text"
+                :type="maskUserInput ? 'password' : 'text'"
+                autocomplete="off"
                 autocapitalize="off"
                 spellcheck="false"
                 :aria-invalid="Boolean(fieldErrors.ssh_user)"

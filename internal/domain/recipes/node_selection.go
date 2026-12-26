@@ -273,16 +273,22 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 // 确保前端 92% 紧凑放行与远端引擎实际启动池完全对齐，不再被默认 0.90 误拦或冷启爆池。
 const vllmTightAutoMemUtil = 0.95
 
-// withAutoTightVLLMMemUtil 在目标为空卡且模型需求落于 90%~92% 紧凑区、且用户/配方未显式设置 gpu_memory_utilization 时，
-// 返回注入 gpu_memory_utilization=0.95 的渲染参数副本，供远端启动脚本显式下发 --gpu-memory-utilization 0.95。
-func withAutoTightVLLMMemUtil(usableVRAM, occupied, needVRAM float64, rec RecipeOut, params map[string]any) (map[string]any, bool) {
-	if ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) || occupied > 0 {
+// withAutoTightVLLMMemUtil 在目标为空卡、用户/配方未显式设置 gpu_memory_utilization 且模型需求超过 90% 默认池时，
+// 返回注入 gpu_memory_utilization=0.95 的渲染参数副本，供远端启动脚本下发 --gpu-memory-utilization 0.95 并同步落库。
+// 未勾选强制覆盖时仅对 90%~92% 紧凑区生效；勾选强制覆盖（forceOverride=true）时将自动提池上界放宽至超 92%（封顶 0.95），
+// 避免强覆启动 92%~95% 视觉或长上下文 vLLM 配方时退回默认 0.90 冷启爆池。
+func withAutoTightVLLMMemUtil(usableVRAM, occupied, needVRAM float64, rec RecipeOut, params map[string]any, forceOverride ...bool) (map[string]any, bool) {
+	if usableVRAM <= 0 || ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) || occupied > 0 {
 		return params, false
 	}
 	if _, explicit := parseExplicitVLLMMemUtil(params, rec.WorkflowJSON); explicit {
 		return params, false
 	}
-	if needVRAM <= usableVRAM*VLLMDefaultMemUtil || needVRAM > usableVRAM*VRAMHardLimitRatio {
+	if needVRAM <= usableVRAM*VLLMDefaultMemUtil {
+		return params, false
+	}
+	isForce := len(forceOverride) > 0 && forceOverride[0]
+	if !isForce && needVRAM > usableVRAM*VRAMHardLimitRatio {
 		return params, false
 	}
 	cloned := make(map[string]any, len(params)+1)

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 申请方式、竞速配置和任务回放共享同一份页面状态。
-import { computed, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, reactive, ref, watch } from "vue";
+import { lazyModule } from "@/shared/lazyModule";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -18,10 +19,8 @@ import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
 import RacerLogTerminal from "./RacerLogTerminal.vue";
-import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerAccountPicker from "./RacerAccountPicker.vue";
-import HardwareRecheck from "../accounts/HardwareRecheck.vue";
 import { deniedFamilies, findProG4RiskAccounts, gpuEligibility, isProG4RiskAccount } from "../accounts/gpuEligibility";
 import { useAccountSync } from "../accounts/poolQueries";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
@@ -30,7 +29,11 @@ import { GPU_TIERS, filterAcceptableGpuTiers, pruneUnavailableRegions, resolveGp
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
 import { useRacerConcurrency } from "./useRacerConcurrency";
-import ZeroCUT4Form from "./ZeroCUT4Form.vue";
+
+// 低频弹窗与二级场景子面板异步分包按需加载，显著压缩抢卡主路由首包体积
+const RacerPresetsModal = defineAsyncComponent(lazyModule("RacerPresetsModal", () => import("./RacerPresetsModal.vue")));
+const ZeroCUT4Form = defineAsyncComponent(lazyModule("ZeroCUT4Form", () => import("./ZeroCUT4Form.vue")));
+const HardwareRecheck = defineAsyncComponent(lazyModule("HardwareRecheck", () => import("../accounts/HardwareRecheck.vue")));
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
 type Account = components["schemas"]["AccountOut"];
@@ -103,6 +106,9 @@ watch(
     const picked = Array.isArray(rawAccount) ? rawAccount[0] : rawAccount;
     if (typeof picked === "string" && picked.trim()) {
       zeroCUInitialAccountId.value = picked.trim();
+      const cleanQuery = { ...route.query };
+      delete cleanQuery.account;
+      void router.replace({ query: cleanQuery });
     }
   },
   { immediate: true }
@@ -1395,6 +1401,7 @@ function deployWonTask(task: RacerTaskOut): void {
     </div>
 
     <RacerPresetsModal
+      v-if="presetModalOpen"
       v-model:open="presetModalOpen"
       :gpu-tiers="form.gpuPriority"
       :min-vram-gb="minVramGB"

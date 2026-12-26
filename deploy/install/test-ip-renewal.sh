@@ -1242,6 +1242,72 @@ test_s55_m27_06_implicit_auto_rollback_on_failure() (
     { echo 'S55 M27-06 反向保护 2 失败：首次开启自动续期失败时未保留首次配置' >&2; exit 1; }
   echo '通过 S55 M27-06 旧版隐式 auto 切换失败三处回滚分支均清理坏策略，且保留损坏原文件与首签语义'
 )
+test_s84_bug05_docker_dualstack_ipv6_port80_detection() (
+  # S84 BUG-05：验证 suggest_relay_listen 与 preflight_caddy_docker_containers 均能识别双栈 [::]:80-> 与 :::80-> 容器端口映射，
+  # 同时拒绝 UDP 80、非 80 端口（如 [::]:8080->）与仅回环绑定。
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  local bin_dir="$lab/bin"
+  local sock="$lab/docker.sock"
+  mkdir -p "$bin_dir"
+  # 创建真实 Unix 域套接字满足 [[ -S $sock && ! -L $sock ]] 检查。
+  python3 -I - "$sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.close()
+PY
+  cat >"$bin_dir/docker" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+if [[ $1 == ps ]]; then
+  printf '%s\n' "${FAKE_DOCKER_PS:-}"
+elif [[ $1 == inspect ]]; then
+  if [[ $* == *'.NetworkSettings.Networks'* ]]; then
+    printf '172.28.0.1\n'
+  elif [[ $* == *'.State.Pid'* ]]; then
+    printf '4242\n'
+  fi
+fi
+STUB
+  chmod 0755 "$bin_dir/docker"
+
+  source <(sed -n '
+    /^suggest_relay_listen() {$/,/^}$/p
+    /^preflight_caddy_docker_containers() {$/,/^}$/p
+  ' "$src")
+  local docker_sock="$sock" public_ip=198.51.100.10
+  local PATH="$bin_dir:$PATH"
+  local probed_pid=''
+  preflight_caddy_admin_in_netns() { probed_pid=$1; return 0; }
+
+  local mapping got
+  for mapping in '[::]:80->80/tcp' ':::80->80/tcp' '0.0.0.0:80->80/tcp'; do
+    FAKE_DOCKER_PS="deadbeef1234 ${mapping}"
+    export FAKE_DOCKER_PS
+    got=$(suggest_relay_listen)
+    [[ $got == '172.28.0.1:18080' ]] ||
+      { echo "S84 BUG-05 失败：suggest_relay_listen 未识别 ${mapping}，实际=${got}" >&2; exit 1; }
+    probed_pid=''
+    preflight_caddy_docker_containers ||
+      { echo "S84 BUG-05 失败：preflight_caddy_docker_containers 未识别 ${mapping}" >&2; exit 1; }
+    [[ $probed_pid == '4242' ]] ||
+      { echo "S84 BUG-05 失败：未探测预期容器 PID=4242，实际=${probed_pid}" >&2; exit 1; }
+  done
+
+  for mapping in '[::]:8080->80/tcp' '[::]:80->80/udp' '127.0.0.1:80->80/tcp'; do
+    FAKE_DOCKER_PS="deadbeef1234 ${mapping}"
+    export FAKE_DOCKER_PS
+    got=$(suggest_relay_listen)
+    [[ $got == '127.0.0.1:18080' ]] ||
+      { echo "S84 BUG-05 失败：suggest_relay_listen 误匹配了 ${mapping}，实际=${got}" >&2; exit 1; }
+    if preflight_caddy_docker_containers; then
+      echo "S84 BUG-05 失败：preflight_caddy_docker_containers 误匹配了 ${mapping}" >&2; exit 1
+    fi
+  done
+  echo '通过 S84 BUG-05 Docker 80 端口容器探测支持双栈 [::]:80-> 与 :::80-> 并拒绝非 80/UDP 映射'
+)
 if [[ ${2:-} == --nginx-only ]]; then
   test_host_nginx_challenge
   test_s54_p1_45_ip_validation_preflight_and_rollback
@@ -1249,6 +1315,7 @@ if [[ ${2:-} == --nginx-only ]]; then
   test_s55_m27_04_preflight_catches_http_exception
   test_s55_m27_05_caddy_preflight_requires_nonempty_http_servers
   test_s55_m27_06_implicit_auto_rollback_on_failure
+  test_s84_bug05_docker_dualstack_ipv6_port80_detection
   exit 0
 fi
 binary=$(realpath "$2")
@@ -1543,3 +1610,4 @@ test_s55_m27_01_webroot_dir_mode_under_umask_077
 test_s55_m27_04_preflight_catches_http_exception
 test_s55_m27_05_caddy_preflight_requires_nonempty_http_servers
 test_s55_m27_06_implicit_auto_rollback_on_failure
+test_s84_bug05_docker_dualstack_ipv6_port80_detection

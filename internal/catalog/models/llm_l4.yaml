@@ -131,6 +131,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口（128K 贴边建议 ≤32K）", type: "number", default: 16384}
       - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
       - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2", "4"]}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-nemotron-cascade3-30b-a3b-gguf"
@@ -246,6 +247,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
       - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
       - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off"]}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-gemma4-26b-a4b-q5-gguf"
@@ -285,6 +287,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
       - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
       - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2"]}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-gguf"
@@ -327,6 +330,7 @@ models:
       - {key: "spec_mode", label: "投机解码开关（MTP）", type: "select", default: "mtp", options: ["mtp", "off"]}
       - {key: "spec_draft_n_max", label: "MTP 单步最大草稿词元", type: "number", default: 1}
       - {key: "mmproj", label: "视觉多模态投影", type: "select", default: "off", options: ["off", "on"]}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-inkling2-mini-gguf"

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pressly/goose/v3"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // TestPostgresLiveMigrations0048To0051AndQueries 在设置 COLAB_TEST_POSTGRES_URL 时连接真实外部关系库，
@@ -66,11 +67,19 @@ func TestPostgresLiveMigrations0048To0051AndQueries(t *testing.T) {
 		t.Fatalf("插入测试审计记录失败：%v", err)
 	}
 
-	// 2. 逐级升 49 -> 50 -> 51
-	for _, v := range []int64{49, 50, 51} {
+	// 2. 逐级升 49 -> 50 -> 51 -> 52
+	for _, v := range []int64{49, 50, 51, 52} {
 		if _, err := provider.UpTo(ctx, v); err != nil {
 			t.Fatalf("真实外部关系库升至 %04d 失败：%v", v, err)
 		}
+	}
+
+	// 2.1 验证 BUG-01：强类型 PostgreSQL 执行 core.AccountBalanceReportedSQL 不抛类型错误
+	var reportedCount int
+	if err := store.SQL.QueryRowContext(ctx,
+		"SELECT COUNT(1) FROM accounts WHERE "+core.AccountBalanceReportedSQL,
+	).Scan(&reportedCount); err != nil || reportedCount != 1 {
+		t.Fatalf("真实外部关系库执行 AccountBalanceReportedSQL 失败：count=%d err=%v", reportedCount, err)
 	}
 
 	// 3. 校验 0049 在真实 PostgreSQL 下的精确回填与跨数组陷阱拦截
@@ -162,7 +171,7 @@ func TestPostgresLiveMigrations0048To0051AndQueries(t *testing.T) {
 		t.Fatalf("外部关系库裁剪后期望剩 2 条（pg-old-uncertain 与 pg-new-done），实际 %d，err=%v", cnt, err)
 	}
 
-	// 6. 验证真实外部关系库回退 51 -> 48 再重升至 51（幂等无损）
+	// 6. 验证真实外部关系库回退 52 -> 48 再重升至 52（幂等无损）
 	if _, err := provider.DownTo(ctx, 48); err != nil {
 		t.Fatalf("真实外部关系库回退至 48 失败：%v", err)
 	}
@@ -171,10 +180,10 @@ func TestPostgresLiveMigrations0048To0051AndQueries(t *testing.T) {
 		t.Fatalf("回退后版本号异常：ver=%d err=%v", ver, err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("回退后重升至 51 失败：%v", err)
+		t.Fatalf("回退后重升至 52 失败：%v", err)
 	}
 	ver, err = provider.GetDBVersion(ctx)
-	if err != nil || ver != 51 {
+	if err != nil || ver != 52 {
 		t.Fatalf("重升后版本号异常：ver=%d err=%v", ver, err)
 	}
 	var statusList []*goose.MigrationResult

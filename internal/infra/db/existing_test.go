@@ -85,7 +85,7 @@ func verifyExistingAccess(t *testing.T, path, dsn string) {
 }
 
 func TestOpenExistingPostgres(t *testing.T) {
-	if _, err := OpenExisting(context.Background(), "", "postgres://user:do-not-display@localhost:%xx/db", true); err == nil || strings.Contains(err.Error(), "do-not-display") {
+	if _, err := OpenExisting(context.Background(), "", "postgres://user:FAKE-do-not-display@localhost:%xx/db", true); err == nil || strings.Contains(err.Error(), "FAKE-do-not-display") {
 		t.Fatal("malformed DSN accepted or leaked")
 	}
 	dsn := os.Getenv("NEXUS_TEST_OPEN_EXISTING_PG_DSN")

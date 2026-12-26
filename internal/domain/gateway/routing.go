@@ -585,6 +585,9 @@ func (s *Service) PruneStaleNodeStates(activeNodeIDs map[string]struct{}, now ti
 		}
 	}
 	s.circuitMu.Unlock()
+	if s.audioSched != nil {
+		s.audioSched.pruneStale(activeNodeIDs, now)
+	}
 	return prunedInFlight, prunedCircuits
 }
 

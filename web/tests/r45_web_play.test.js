@@ -71,6 +71,8 @@ function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/lazyModule") return { lazyModule: (_n, load) => load };
+      if (name === "@/shared/stores/authStore") return { useAuthStore: () => vue.reactive({ runtimeMode: "live" }) };
       if (name === "lucide-vue-next") return iconProxy;
       if (name.endsWith(".css")) return {};
       if (name.endsWith(".vue")) return passthroughComponent(name.split("/").pop());

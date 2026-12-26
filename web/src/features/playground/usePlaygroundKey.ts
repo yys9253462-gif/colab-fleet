@@ -23,6 +23,13 @@ export function usePlaygroundKey(
     safeSession.removeItem(MANUAL);
   }
 
+  /** 运行模式切换时完整清理内存中的手填密钥、一次性入场密钥与已失效快照记录，杜绝跨模式串用 */
+  function resetForModeSwitch() {
+    useDeploymentKey();
+    incoming.value = null;
+    retired.value = new WeakMap<object, string>();
+  }
+
   // 旧版把专属密钥和手填值写入同一个槽。只在精确匹配已知专属密钥时迁移。
   if (stored && !safeSession.getItem(MANUAL)) {
     watch(deployments, list => {
@@ -116,6 +123,7 @@ export function usePlaygroundKey(
     apiKeyInput,
     invalidateKey,
     receiveDeploymentKey,
+    resetForModeSwitch,
     syncDeploymentKeyTab,
     useDeploymentKey,
     usingDeploymentKey: computed(() => manual.value === null && !!deploymentKey.value),

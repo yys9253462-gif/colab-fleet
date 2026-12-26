@@ -35,13 +35,14 @@ func integratedMigrationSources(t *testing.T) (fs.FS, int) {
 			t.Fatalf("migration gap or duplicate: expected %04d, got %s", version, entry.Name())
 		}
 	}
-	if version < 51 {
+	if version < 52 {
 		t.Fatalf("missing integrated migrations: %d", version)
 	}
 	for _, name := range []string{
 		"0049_cu_batch_expiry_confirmed_backfill.sql",
 		"0050_colab_public_runtime_identity.sql",
 		"0051_gateway_image_job_receipts.sql",
+		"0052_s84_receipt_and_index_optimization.sql",
 	} {
 		if _, err := fs.Stat(files, name); err != nil {
 			t.Fatal(err)
@@ -219,6 +220,7 @@ func TestIntegratedMigrationDDLPostgresDialectSource(t *testing.T) {
 		"0049_cu_batch_expiry_confirmed_backfill.sql",
 		"0050_colab_public_runtime_identity.sql",
 		"0051_gateway_image_job_receipts.sql",
+		"0052_s84_receipt_and_index_optimization.sql",
 	} {
 		data, err := fs.ReadFile(files, name)
 		if err != nil {

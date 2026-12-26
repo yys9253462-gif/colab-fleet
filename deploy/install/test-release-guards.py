@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -406,11 +407,35 @@ class ComposeAndCaddyGuards(unittest.TestCase):
         self.assertIn("trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}", gw_caddy)
         self.assertIn("header_up -X-Real-IP", gw_caddy)
         self.assertIn("health_uri /api/ready", gw_caddy)
-        self.assertIn("redis-cli -e ping", compose)
+        self.assertIn("$$(redis-cli -e ping)", compose)
 
         svc_tpl = (REPO_ROOT / "deploy/colab-nexus-v2.service.template").read_text(encoding="utf-8")
         self.assertIn("COLAB_NEXUS_TRUST_PROXY_HEADERS", svc_tpl)
         self.assertIn("COLAB_NEXUS_TRUSTED_PROXIES", svc_tpl)
+
+    def test_s84_bug02_compose_forbids_unescaped_command_substitution(self):
+        # Docker Compose v2 对未转义单 $( 执行环境变量插值并直接报语法错，内联命令替换必须写作 $$(。
+        unescaped_cmd_sub = re.compile(r"(?<!\$)(?:\$\$)*\$\(")
+        # 守卫正则自身阳性/阴性对照，确保不会写废。
+        self.assertIsNotNone(unescaped_cmd_sub.search('test "$(redis-cli -e ping)" = PONG'))
+        self.assertIsNotNone(unescaped_cmd_sub.search('echo "$$$(date)"'))
+        self.assertIsNone(unescaped_cmd_sub.search('test "$$(redis-cli -e ping)" = PONG'))
+        self.assertIsNone(unescaped_cmd_sub.search('escaped_pass=$$(printf "%s" "$$REDISCLI_AUTH")'))
+
+        compose_files = sorted((REPO_ROOT / "deploy").glob("docker-compose*.yml"))
+        self.assertGreaterEqual(len(compose_files), 2)
+        for path in compose_files:
+            content = path.read_text(encoding="utf-8")
+            bad_lines = [
+                f"{lineno}: {line.strip()}"
+                for lineno, line in enumerate(content.splitlines(), start=1)
+                if unescaped_cmd_sub.search(line)
+            ]
+            self.assertEqual(
+                bad_lines,
+                [],
+                f"{path.relative_to(REPO_ROOT).as_posix()} 存在未转义的单 $( 命令替换（须写作 $$(）：{bad_lines}",
+            )
 
     def test_dockerfile_version_arg_and_proxy_bypass_healthcheck(self):
         dockerfile = (REPO_ROOT / "deploy/Dockerfile").read_text(encoding="utf-8")

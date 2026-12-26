@@ -76,7 +76,7 @@ function Build-LocalBinary {
     }
     $savedCgo = [System.Environment]::GetEnvironmentVariable("CGO_ENABLED", "Process")
     [System.Environment]::SetEnvironmentVariable("CGO_ENABLED", "0", "Process")
-    $tmpBin = "$BinPath.tmp"
+    $tmpBin = "$BinPath.tmp.$PID"
     Push-Location $RepoRoot
     try {
         & go build -trimpath -tags $BuildTags -ldflags "-s -w" -o $tmpBin ./cmd/colab-nexus

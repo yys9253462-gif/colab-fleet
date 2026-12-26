@@ -44,7 +44,8 @@ type selfLoopDetector struct {
 	probedAt        time.Time
 	probedSuccess   bool
 	probing         bool
-	probeFunc       func() []netip.Addr
+	stopped         bool
+	probeFunc       func(ctx context.Context) []netip.Addr
 	resolver        func(ctx context.Context, host string) ([]netip.Addr, error)
 	asyncHotPath    bool // 生产系统 DNS 走非阻塞后台刷新；单测注入 resolver 保持同步可观测
 	rootCtx         context.Context
@@ -148,7 +149,7 @@ func (d *selfLoopDetector) hostPublicIPSet() map[netip.Addr]struct{} {
 func (d *selfLoopDetector) triggerBackgroundProbe() {
 	now := time.Now().UTC()
 	d.mu.Lock()
-	if !d.shouldRefreshEgressLocked(now) {
+	if d.stopped || d.rootCtx.Err() != nil || !d.shouldRefreshEgressLocked(now) {
 		d.mu.Unlock()
 		return
 	}
@@ -157,18 +158,22 @@ func (d *selfLoopDetector) triggerBackgroundProbe() {
 	if probeFn == nil {
 		probeFn = probePublicEgressIP
 	}
+	rootCtx := d.rootCtx
+	d.workerWG.Add(1)
 	d.mu.Unlock()
 
 	go func() {
-		ips := probeFn()
+		defer d.workerWG.Done()
+		ips := probeFn(rootCtx)
 		finishedAt := time.Now().UTC()
 		d.mu.Lock()
 		d.probing = false
-		d.probedAt = finishedAt
 		if len(ips) > 0 {
+			d.probedAt = finishedAt
 			d.probedIPs = ips
 			d.probedSuccess = true
-		} else {
+		} else if rootCtx.Err() == nil {
+			d.probedAt = finishedAt
 			d.probedSuccess = false
 		}
 		d.mu.Unlock()
@@ -204,8 +209,14 @@ func (d *selfLoopDetector) resolveHostCached(rawHost string) []netip.Addr {
 
 func (d *selfLoopDetector) ensureAsyncWorkers() {
 	d.asyncWorkerOnce.Do(func() {
+		d.mu.Lock()
+		if d.stopped || d.rootCtx.Err() != nil {
+			d.mu.Unlock()
+			return
+		}
+		d.workerWG.Add(asyncResolveConcurrency)
+		d.mu.Unlock()
 		for i := 0; i < asyncResolveConcurrency; i++ {
-			d.workerWG.Add(1)
 			go func() {
 				defer d.workerWG.Done()
 				for {
@@ -236,6 +247,9 @@ func (d *selfLoopDetector) waitWorkers() {
 	if d == nil {
 		return
 	}
+	d.mu.Lock()
+	d.stopped = true
+	d.mu.Unlock()
 	d.workerWG.Wait()
 }
 
@@ -442,16 +456,27 @@ func detectLocalPublicInterfaceIPs() []netip.Addr {
 	return out
 }
 
-func probePublicEgressIP() []netip.Addr {
+func probePublicEgressIP(parentCtx context.Context) []netip.Addr {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return nil
+	}
+	transport := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: 2 * time.Second,
-		Transport: &http.Transport{
-			Proxy:             nil,
-			DisableKeepAlives: true,
-		},
+		Timeout:   2 * time.Second,
+		Transport: transport,
 	}
 	for _, endpoint := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if parentCtx.Err() != nil {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			cancel()

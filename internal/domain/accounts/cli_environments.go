@@ -426,6 +426,7 @@ func PrepareRegisteredCLIRefreshStaging(dir string) (string, func(), error) {
 	}
 	_ = os.Chmod(stagingDir, 0o700)
 	cleanup := func() {
+		colab.PurgeCLIProfileRuntimeState(stagingDir)
 		_ = os.RemoveAll(stagingDir)
 	}
 	return stagingDir, cleanup, nil
@@ -1644,12 +1645,17 @@ func (s *Service) removeCLIProfile(id string) error {
 	if err != nil {
 		return err
 	}
+	dir := filepath.Join(root, id)
 	handle, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
 	defer handle.Close()
-	return handle.RemoveAll(id)
+	if err := handle.RemoveAll(id); err != nil {
+		return err
+	}
+	colab.PurgeCLIProfileRuntimeState(dir)
+	return nil
 }
 
 func (s *Service) cleanupCLIEnvironments(ctx context.Context) error {

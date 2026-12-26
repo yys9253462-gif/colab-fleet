@@ -543,4 +543,37 @@ chmod 0600 lab/conf/ip-acme/.ipcert.lock
 run purge
 verify_gone
 echo '通过：S65 S64-A33-03 存在 .ipcert.lock 时普通卸载与彻底卸载均零残留放行'
+
+# S84 BUG-06（1）：残留升级快照 .upgrade-final-snapshot(.new) 常规文件允许彻底卸载，符号链接仍必须拦截。
+fresh
+printf 'snap\n' >lab/app/.upgrade-final-snapshot
+printf 'snap-new\n' >lab/app/.upgrade-final-snapshot.new
+run purge
+verify_gone
+fresh
+ln -s /etc/hostname lab/app/.upgrade-final-snapshot
+if run purge; then
+  echo 'S84 BUG-06 失败：符号链接形态的 .upgrade-final-snapshot 未被 purge_layout 拦截' >&2
+  failed=1
+fi
+verify_kept
+
+# S84 BUG-06（2）：update_result 写入 status.json 异常时必须回收临时文件，不在 $update_state 留下 tmp* 残留。
+bad_updater=$(mktemp -d "$work/updater-fail.XXXXXX")
+mkdir -p "$bad_updater/status.json"
+if (
+  update_state="$bad_updater"
+  source <(sed -n '/^update_result() {$/,/^}$/p' "$src")
+  update_result failed v2.2.81 '测试写入失败回收'
+) >/dev/null 2>&1; then
+  echo 'S84 BUG-06 失败：status.json 为目录时 update_result 竟未报错' >&2
+  failed=1
+fi
+leftover_tmps=$(find "$bad_updater" -maxdepth 1 -type f | wc -l)
+if [[ $leftover_tmps != 0 ]]; then
+  echo "S84 BUG-06 失败：update_result 失败后残留 ${leftover_tmps} 个临时文件" >&2
+  failed=1
+fi
+rm -rf -- "$bad_updater"
+echo '通过：S84 BUG-06 彻底卸载放行常规升级快照并拦截软链，且 update_result 异常路径零临时文件残留'
 ((failed == 0))

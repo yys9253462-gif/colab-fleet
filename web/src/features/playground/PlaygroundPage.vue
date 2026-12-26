@@ -24,13 +24,13 @@ import {
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
+import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { formatLatencyMs, formatShortTime } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import ChatPanel from "./ChatPanel.vue";
 import type { PlaygroundArchiveResult } from "./archiveResult";
-import PlaygroundHistory from "./PlaygroundHistory.vue";
 import {
   audioCapabilities,
   deploymentAudioProtocol,
@@ -71,6 +71,7 @@ const TranscriptionPanel = defineAsyncComponent({
 });
 const GatewayKeysDrawer = defineAsyncComponent(lazyModule("GatewayKeysDrawer", () => import("./GatewayKeysDrawer.vue")));
 const GatewayCurlTesterModal = defineAsyncComponent(lazyModule("GatewayCurlTesterModal", () => import("./GatewayCurlTesterModal.vue")));
+const PlaygroundHistory = defineAsyncComponent(lazyModule("PlaygroundHistory", () => import("./PlaygroundHistory.vue")));
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PlaygroundTask = components["schemas"]["PlaygroundTask"];
@@ -100,6 +101,7 @@ const TAB_LABEL_MAP: Record<ActiveTab, string> = {
 
 const route = useRoute();
 const router = useRouter();
+const auth = useAuthStore();
 const ui = useUiStore();
 const draftStore = useDraftStore();
 const queryClient = useQueryClient();
@@ -299,8 +301,29 @@ const selectedImageNodeInfo = computed<{ vramGb: number | null; gpuType: string 
   return { vramGb: inferVramFromGpuLabel(dep.node_name), gpuType: null };
 });
 
-const { apiKeyInput, invalidateKey, receiveDeploymentKey, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
+const { apiKeyInput, invalidateKey, receiveDeploymentKey, resetForModeSwitch, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
   usePlaygroundKey(onlineDeployments, currentTabOnlineDeps, computed(() => selectedModel.value.trim()), activeTab);
+
+// 原地切换真实云端 ↔ 仿真演练运行模式时，立即清空内存密钥与瞬态上下文，并由工作区容器 key 重建销毁五模态 KeepAlive 缓存与对象链接
+watch(
+  () => auth.runtimeMode,
+  (nextMode, prevMode) => {
+    if (!prevMode || nextMode === prevMode) return;
+    if (typeof resetForModeSwitch === "function") {
+      resetForModeSwitch();
+    } else {
+      useDeploymentKey();
+    }
+    pingResult.value = null;
+    keyEditorOpen.value = false;
+    prefillPrompt.value = null;
+    prefillLang.value = null;
+    lockedLaunchModel.value = "";
+    lockedLaunchId.value = "";
+    customModelMode.value = false;
+    selectedModel.value = "";
+  }
+);
 
 function followSelectedModel() {
   useDeploymentKey();
@@ -951,10 +974,11 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       </div>
     </div>
 
-    <!-- 五模态专属工作区 -->
+    <!-- 五模态专属工作区（按运行模式重建，确保切模式时完整卸载 KeepAlive 缓存并释放流式请求与对象链接） -->
     <p v-if="unavailableModel" role="status" class="nexus-card rounded-xl p-4 text-sm">
       该模型尚未就绪或已停服，请选择运行中的部署。
     </p>
+    <div :key="auth.runtimeMode">
     <KeepAlive>
     <ChatPanel
       v-if="!unavailableModel && activeTab === 'chat'"
@@ -1021,6 +1045,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     />
 
     </KeepAlive>
+    </div>
 
     <!-- 历史归档记录（支持一键复用复测） -->
     <PlaygroundHistory

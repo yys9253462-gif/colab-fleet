@@ -354,8 +354,11 @@ NEXUS_MISSING_PKGS=$("$NEXUS_MM_PY" - {{INSTALL_PKGS}} <<'__NEXUS_MM_PKG_CHK__'
 import importlib.metadata as md, os, re, sys
 missing = []
 for pkg in sys.argv[1:]:
-    # chatterbox-tts 硬锁 torch==2.6.0，延后交由 AUDIO_ENV_SETUP 先装 Blackwell CUDA torch 后 --no-deps 安装。
-    if os.environ.get("NEXUS_MM_ENV_PROFILE") == "chatterbox" and re.split(r"[\[<>=!~;\s]", pkg, maxsplit=1)[0].lower() == "chatterbox-tts":
+    pkg_name = re.split(r"[\[<>=!~;\s]", pkg, maxsplit=1)[0].lower()
+    # chatterbox-tts 硬锁 torch==2.6.0，kokoro 处于无宿主机包严格隔离环境；两者均延后交由 AUDIO_ENV_SETUP 先装匹配 CUDA torch 后再安装。
+    if os.environ.get("NEXUS_MM_ENV_PROFILE") == "chatterbox" and pkg_name == "chatterbox-tts":
+        continue
+    if os.environ.get("NEXUS_MM_ENV_PROFILE") == "kokoro" and pkg_name == "kokoro":
         continue
     # 含可选扩展 [extra] 的依赖保守走安装检查，防止漏装扩展子依赖；其余按包名与版本约束精确核验。
     if "[" in pkg:
@@ -388,17 +391,6 @@ if [ -n "${NEXUS_MISSING_PKGS:-}" ]; then
     "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed $NEXUS_MISSING_PKGS
   else
     _nexus_uv_pip_install $NEXUS_MISSING_PKGS
-  fi
-fi
-
-# BUG-V2-P3-04：Kokoro 启动前主动预检并安装英文词法包 en_core_web_sm，杜绝运行期临时调 spacy/uv 崩盘
-if [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
-  if ! "$NEXUS_MM_PY" -c "import en_core_web_sm" >/dev/null 2>&1; then
-    echo "[星穹多模态] 正在为 Kokoro 预装英文词法包 en_core_web_sm..."
-    NEXUS_SPACY_MM=$("$NEXUS_MM_PY" -c "import spacy; p=spacy.__version__.split('.'); print(f'{p[0]}.{p[1]}.0')" 2>/dev/null || echo "3.8.0")
-    "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --no-deps "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-${NEXUS_SPACY_MM}/en_core_web_sm-${NEXUS_SPACY_MM}-py3-none-any.whl" \
-      || "$NEXUS_MM_PY" -m spacy download en_core_web_sm \
-      || true
   fi
 fi
 

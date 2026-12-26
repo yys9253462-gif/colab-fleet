@@ -1,11 +1,13 @@
 package colab
 
 import (
+	"container/list"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -448,6 +450,29 @@ func (s *cliNativeAuthState) loadLocked(home string) (*cliOAuthCreds, string, bo
 	return nil, "", false, errors.New("未检测到可用的官方命令行明文凭据")
 }
 
+// PurgeCLIProfileRuntimeState 释放指定官方命令行账号目录对应的全部进程级运行态缓存、限流桶与目录锁，
+// 供账号删除及过期环境目录清理时回收内存，防止长期运行后全局映射只增不减。
+func PurgeCLIProfileRuntimeState(cliHome string) {
+	clean := strings.TrimSpace(cliHome)
+	if clean == "" {
+		return
+	}
+	clean = filepath.Clean(clean)
+	if v, ok := cliNativeAuthCache.LoadAndDelete(clean); ok {
+		if st, ok := v.(*cliNativeAuthState); ok && st != nil {
+			st.cacheMu.Lock()
+			st.path = ""
+			st.modTime = time.Time{}
+			st.size = 0
+			st.creds = nil
+			st.cacheMu.Unlock()
+		}
+	}
+	defaultCLIAsyncQuotaLimiter.deleteHome(clean)
+	cliSessionsFileLocks.Delete(clean)
+	cliSidecarFileLocks.Delete(clean)
+}
+
 // nativeTransportEnabled 判断当前官方命令行账号环境是否启用原生 Go HTTP/2 直连引擎。
 // 在开关未关闭、非网页 ADC 模式、且磁盘存在合法明文钥匙串凭据时自动启用；
 // 假命令行测试环境或系统级加密钥匙串自动无缝回退官方 Python 子进程。
@@ -462,8 +487,113 @@ func (p *CLIProfile) nativeTransportEnabled() bool {
 	return err == nil
 }
 
-// sharedNativeTransports 缓存本机直连及各默认代理的长连接 HTTP/2 Transport，避免重复 TCP/TLS 握手。
-var sharedNativeTransports sync.Map // key -> *http.Transport
+const defaultMaxSharedNativeTransports = 64
+
+// sharedNativeTransportMaxEntries 控制共享原生 HTTP/2 传输层有界 LRU 缓存容量上限（默认 64）。
+var sharedNativeTransportMaxEntries = defaultMaxSharedNativeTransports
+
+type nativeTransportLRUEntry struct {
+	key string
+	tr  *http.Transport
+}
+
+type nativeTransportLRU struct {
+	mu      sync.Mutex
+	order   *list.List
+	entries map[string]*list.Element
+}
+
+func newNativeTransportLRU() *nativeTransportLRU {
+	return &nativeTransportLRU{
+		order:   list.New(),
+		entries: make(map[string]*list.Element),
+	}
+}
+
+func (c *nativeTransportLRU) get(key string) (*http.Transport, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	c.order.MoveToFront(elem)
+	return elem.Value.(*nativeTransportLRUEntry).tr, true
+}
+
+func (c *nativeTransportLRU) putOrGet(key string, tr *http.Transport) *http.Transport {
+	var toClose []*http.Transport
+	c.mu.Lock()
+	if c.order == nil {
+		c.order = list.New()
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*list.Element)
+	}
+	if elem, exists := c.entries[key]; exists {
+		c.order.MoveToFront(elem)
+		actual := elem.Value.(*nativeTransportLRUEntry).tr
+		c.mu.Unlock()
+		if tr != nil && tr != actual {
+			tr.CloseIdleConnections()
+		}
+		return actual
+	}
+	elem := c.order.PushFront(&nativeTransportLRUEntry{key: key, tr: tr})
+	c.entries[key] = elem
+	limit := sharedNativeTransportMaxEntries
+	if limit <= 0 {
+		limit = defaultMaxSharedNativeTransports
+	}
+	for c.order.Len() > limit {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		ent := oldest.Value.(*nativeTransportLRUEntry)
+		c.order.Remove(oldest)
+		delete(c.entries, ent.key)
+		if ent.tr != nil {
+			toClose = append(toClose, ent.tr)
+		}
+	}
+	c.mu.Unlock()
+	for _, oldTr := range toClose {
+		oldTr.CloseIdleConnections()
+	}
+	return tr
+}
+
+func (c *nativeTransportLRU) size() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+func (c *nativeTransportLRU) clear() {
+	var toClose []*http.Transport
+	c.mu.Lock()
+	for k, elem := range c.entries {
+		if ent, ok := elem.Value.(*nativeTransportLRUEntry); ok && ent.tr != nil {
+			toClose = append(toClose, ent.tr)
+		}
+		delete(c.entries, k)
+	}
+	if c.order != nil {
+		c.order.Init()
+	}
+	c.mu.Unlock()
+	for _, tr := range toClose {
+		tr.CloseIdleConnections()
+	}
+}
+
+// sharedNativeTransports 有界 LRU 缓存本机直连及各默认代理的长连接 HTTP/2 Transport，
+// 避免重复 TCP/TLS 握手，并在超出容量淘汰时主动关闭旧传输层空闲连接。
+var sharedNativeTransports = newNativeTransportLRU()
 
 func (p *CLIProfile) resolveDefaultProxyForNative() (string, error) {
 	if p.directOnly {
@@ -514,10 +644,8 @@ func (p *CLIProfile) buildNativeHTTPClient(dial DialContextFunc, timeout time.Du
 		return nil, nil, err
 	}
 	cacheKey := fmt.Sprintf("direct=%t|proxy=%s|test=%t", p.directOnly, tunnelProxyDigest(proxyURL), nativeDisablePinnedDialForTest)
-	var tr *http.Transport
-	if cached, ok := sharedNativeTransports.Load(cacheKey); ok {
-		tr = cached.(*http.Transport)
-	} else {
+	tr, ok := sharedNativeTransports.get(cacheKey)
+	if !ok {
 		var hc *http.Client
 		if nativeDisablePinnedDialForTest && proxyURL == "" {
 			nd := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 15 * time.Second}
@@ -544,11 +672,7 @@ func (p *CLIProfile) buildNativeHTTPClient(dial DialContextFunc, timeout time.Du
 				tr.DialContext = newPinnedSafeDialContext(nd)
 			}
 		}
-		actual, loaded := sharedNativeTransports.LoadOrStore(cacheKey, tr)
-		if loaded {
-			tr.CloseIdleConnections()
-			tr = actual.(*http.Transport)
-		}
+		tr = sharedNativeTransports.putOrGet(cacheKey, tr)
 	}
 	hc := &http.Client{
 		Transport: tr,
@@ -668,6 +792,8 @@ func (p *CLIProfile) nativeAccessToken(ctx context.Context, dial DialContextFunc
 		return "", err
 	}
 
+	prevRefreshToken := creds.RefreshToken
+	rotatedRefreshToken := refreshed.RefreshToken != "" && refreshed.RefreshToken != prevRefreshToken
 	creds.Token = refreshed.AccessToken
 	if refreshed.RefreshToken != "" {
 		creds.RefreshToken = refreshed.RefreshToken
@@ -677,14 +803,26 @@ func (p *CLIProfile) nativeAccessToken(ctx context.Context, dial DialContextFunc
 	}
 	creds.Expiry = refreshed.ExpiresAt.UTC()
 
-	// 原子写回磁盘，确保官方 colab ssh / colab stop 与面板共用同一份最新令牌。
-	state.cacheMu.Lock()
-	if info, writeErr := writeCLICredsAtomic(credPath, isLegacyJSON, creds); writeErr == nil && info != nil {
-		state.path = credPath
-		state.isLegacyJSON = isLegacyJSON
-		state.modTime = info.ModTime().UTC()
-		state.size = info.Size()
+	// 原子写回磁盘严格在 cacheMu 锁外执行（外层已由 refreshSem 串行化），避免最多 600ms 文件锁重试睡眠阻塞读路径；
+	// 仅在写盘成功后更新内存缓存与文件元信息，防止写盘失败时静默覆写内存缓存造成凭据失步。
+	info, writeErr := writeCLICredsAtomic(credPath, isLegacyJSON, creds)
+	if writeErr != nil || info == nil {
+		errDesc := "写回凭据文件返回空文件信息"
+		if writeErr != nil {
+			errDesc = RedactSecrets(writeErr.Error())
+		}
+		log.Printf("[星穹二代] 官方命令行刷新访问令牌后写回凭据文件失败（已脱敏，未覆写内存缓存）：%s", errDesc)
+		if rotatedRefreshToken {
+			return "", fmt.Errorf("官方命令行刷新令牌已轮换但写回凭据文件失败：%s", errDesc)
+		}
+		return creds.Token, nil
 	}
+
+	state.cacheMu.Lock()
+	state.path = credPath
+	state.isLegacyJSON = isLegacyJSON
+	state.modTime = info.ModTime().UTC()
+	state.size = info.Size()
 	state.creds = creds.clone()
 	state.cacheMu.Unlock()
 	return creds.Token, nil

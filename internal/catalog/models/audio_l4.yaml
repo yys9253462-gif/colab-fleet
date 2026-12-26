@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：L4 高并发、ASR+TTS 共卡与旗舰音乐语音档（13 款，与 audio.yaml 合计 27 款）
+# 星穹算力台二代内置模型清单：L4 高并发、ASR+TTS 共卡与旗舰音乐语音档（13 款，含 2 款标为 large_gpu_only 的 A100 对照旗舰，与 audio.yaml 合计 27 款）
 models:
   - id: "model-faster-whisper-large-v3-turbo"
     name: "faster-whisper Large V3 Turbo（L4 CTranslate2 极速转写）"
@@ -36,7 +36,7 @@ models:
     category: "audio"
     description: "Zyphra 38.1 万下载 Apache-2.0 新一代低延迟高表现力语音合成与克隆模型（已跳过 web/* 与 gguf/* 冗余），L4 上兼顾极速首包与多路并发，且可与 ASR 模型常驻共卡。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 5.5
+    estimated_vram_gb: 12.5
     estimated_disk_gb: 19
     model_repo: "Zyphra/ZONOS3-Mini"
     license_name: "Apache-2.0"
@@ -56,7 +56,7 @@ models:
       co_resident_group: "tts"
       l4_speed_source: "measured"
       l4_speed_label: "Colab L4 实测：英文短句合成 11.35s（显存 11.92 GiB，L4 0.65 显存配额；估算并发 4~6 路）"
-      vram_ledger: "主权重 1.69 GiB + 自编码声码器/KV 缓冲 3.8 GiB → 约 5.5 GiB（磁盘 16 GB，已跳过 web/* 与 gguf/*）"
+      vram_ledger: "主权重 1.69 GiB + SGLang Omni 0.65 显存池与声码器缓冲 → Colab L4 实测 11.92 GiB，标称 12.5 GiB（磁盘 19 GB，已跳过 web/* 与 gguf/*）"
       packages: ["huggingface_hub"]
       ignore_patterns: ["web/*", "gguf/*"]
       start_command: "echo '由平台级 SGLang Omni（zonos3_mini 原生流式）统一拉起 127.0.0.1:{port}'"
@@ -66,9 +66,9 @@ models:
   - id: "model-ming-30-tts"
     name: "Ming-3.0-tts 0.5B（MIT 轻量级方言情感配音）"
     category: "audio"
-    description: "蚂蚁 inclusionAI MIT 开源 0.5B 轻量级情感与指令配音模型（官方仓 inclusionAI/Ming-3.0-tts-0.5B，2.80 GiB），L4 上可与 ASR 同卡常驻。注：官方仅在 H800 实测过，L4 速度、首包与并发均为估算。"
+    description: "蚂蚁 inclusionAI MIT 开源 0.5B 轻量级情感与指令配音模型（官方仓 inclusionAI/Ming-3.0-tts-0.5B，2.80 GiB），Colab L4 实测中文短句合成 11.47s、显存 14.05 GiB（可与轻量 ASR 同卡常驻，并发路数为估算）。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 5.5
+    estimated_vram_gb: 15
     estimated_disk_gb: 4.5
     model_repo: "inclusionAI/Ming-3.0-tts-0.5B"
     license_name: "MIT"
@@ -88,7 +88,7 @@ models:
       co_resident_group: "tts"
       l4_speed_source: "measured"
       l4_speed_label: "Colab L4 实测：中文短句合成 11.47s（显存 14.05 GiB，L4 静态显存封顶 0.35；估算并发 4~6 路）"
-      vram_ledger: "权重 2.80 GiB + DiT/Codec 缓冲 2.7 GiB → 约 5.5 GiB（适合 L4 共卡常驻）"
+      vram_ledger: "权重 2.80 GiB + SGLang Omni 静态显存池与 DiT/Codec 缓冲 → Colab L4 实测 14.05 GiB，标称 15.0 GiB（可与轻量 ASR 共卡常驻）"
       packages: ["huggingface_hub"]
       start_command: "echo '由平台级 SGLang Omni（ming3_tts 原生流式）统一拉起 127.0.0.1:{port}'"
     extracted_params:

@@ -163,10 +163,8 @@ func (w *requestLogWriter) run(s *Service) {
 }
 
 // FlushRequestLogs 停机时停止接收新异步日志并写完队列中剩余的计量日志（最多等待 timeout，超时取消在途写库防关库竞态）。
+// 异步生图队列收敛统一归属 Service.CloseWithContext，避免在此处突破调用方设定的刷盘超时预算。
 func (s *Service) FlushRequestLogs(timeout time.Duration) {
-	if s != nil && s.imageJobs != nil {
-		s.imageJobs.close()
-	}
 	w := s.logWriter
 	if w == nil {
 		return

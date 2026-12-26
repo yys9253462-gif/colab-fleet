@@ -486,7 +486,7 @@ func (s *Service) pendingStoppedDelayedAccounts(ctx context.Context, now time.Ti
 		INNER JOIN accounts a ON a.id = p.account_id
 		WHERE a.status = 'active'
 		  AND a.role IN ('compute', 'hybrid')
-		  AND COALESCE(a.sync_balance_unavailable, 0) = 0
+		  AND COALESCE(a.sync_balance_unavailable, FALSE) = FALSE
 		  AND p.source_type = 'colab'
 		  AND p.mode = 'live'
 		  AND p.status = 'stopped'

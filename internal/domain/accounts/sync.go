@@ -246,6 +246,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 	if err != nil {
 		return nil, err
 	}
+	defer source.closeIdle()
 	profileDir, publicV1Beta := source.profileDir, source.publicV1Beta
 	colabClient, accessToken := source.client, source.access
 

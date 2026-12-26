@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 func TestAuditYAMLIndent(t *testing.T) {
@@ -261,5 +264,92 @@ func TestAuditCatalogWorkflowParamConsistencyAndQuantOptions(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestAuditOPT6UncensoredLoRAAndMeasuredVRAMAndVideoL4Parity 固化三项跨层一致性守门：
+// 1）凡 runtimes.LookupUncensoredLoRA 覆盖的内置 GGUF 配方均同时在 workflow 与 extracted_params 声明 uncensored_lora；
+// 2）凡 l4_speed_label 标注实测显存数值的内置配方，实测值不得高出标称 estimated_vram_gb 逾 2.5 GiB；
+// 3）video.yaml 全部 L4 视频模型补齐 l4_speed_source/l4_speed_label/vram_ledger，Gemma 4 31B 历史编号注明原生 FP8。
+func TestAuditOPT6UncensoredLoRAAndMeasuredVRAMAndVideoL4Parity(t *testing.T) {
+	cat := MustLoad()
+	if cat.Len() != ExpectedBuiltinCount {
+		t.Fatalf("内置配方总数必须维持 %d，实际 %d", ExpectedBuiltinCount, cat.Len())
+	}
+
+	// 1. 无审查 LoRA 白名单覆盖的全部内置 GGUF 配方必须同步暴露前端开关控件
+	matchedLoRA := 0
+	for _, m := range cat.All() {
+		if m.Workflow.Engine != string(EngineLlamaServer) {
+			continue
+		}
+		if _, supported := runtimes.LookupUncensoredLoRA(m.ModelRepo); !supported {
+			continue
+		}
+		matchedLoRA++
+		wfMap := m.Workflow.ToMap()
+		if _, ok := wfMap["uncensored_lora"]; !ok {
+			t.Errorf("内置 GGUF 配方 %s（仓库 %s）在 LookupUncensoredLoRA 白名单内，但 workflow 漏配 uncensored_lora", m.ID, m.ModelRepo)
+		}
+		foundParam := false
+		for _, p := range m.ExtractedParams {
+			if p.Key == "uncensored_lora" {
+				foundParam = true
+				if !slices.Contains(p.Options, "off") || !slices.Contains(p.Options, "on") {
+					t.Errorf("配方 %s 的 uncensored_lora 控件 options 必须包含 off 与 on，实际 %v", m.ID, p.Options)
+				}
+			}
+		}
+		if !foundParam {
+			t.Errorf("内置 GGUF 配方 %s（仓库 %s）具备已核验无审查 LoRA，但 extracted_params 漏暴露 uncensored_lora 控件", m.ID, m.ModelRepo)
+		}
+	}
+	if matchedLoRA < 7 {
+		t.Fatalf("预期至少核验 7 款支持无审查 LoRA 的内置 GGUF 配方，实际仅命中 %d 款", matchedLoRA)
+	}
+
+	// 2. 实测显存口径守门：l4_speed_label 中标注的显存实测数值不得超出 estimated_vram_gb 逾 2.5 GiB
+	measuredVRAMRe := regexp.MustCompile(`(?:显存|峰值)\s*([0-9]+(?:\.[0-9]+)?)\s*(GiB|GB)`)
+	checkedMeasured := 0
+	for _, m := range cat.All() {
+		label := strings.TrimSpace(m.Workflow.L4SpeedLabel)
+		if label == "" {
+			continue
+		}
+		match := measuredVRAMRe.FindStringSubmatch(label)
+		if match == nil {
+			continue
+		}
+		val, err := strconv.ParseFloat(match[1], 64)
+		if err != nil {
+			continue
+		}
+		measuredGiB := val
+		if strings.EqualFold(match[2], "GB") {
+			// 十进制 GB 换算为二进制 GiB（1 GB ≈ 0.93132 GiB）
+			measuredGiB = val * 1e9 / (1024 * 1024 * 1024)
+		}
+		checkedMeasured++
+		if measuredGiB-m.EstimatedVRAMGB > 2.5 {
+			t.Errorf("配方 %s 实测显存（%.2f GiB，来自 %q）超出标称 estimated_vram_gb（%.2f GiB）逾 2.5 GiB",
+				m.ID, measuredGiB, label, m.EstimatedVRAMGB)
+		}
+	}
+	if checkedMeasured < 4 {
+		t.Fatalf("预期至少命中 4 款含显存实测标注的配方，实际仅 %d 款", checkedMeasured)
+	}
+
+	// 3. OPT-2：video.yaml 四款 L4 视频模型必须齐备 L4 速度与显存账本元数据；g4_blackwell Gemma4 31B 须注明历史编号与原生 FP8
+	for _, vid := range []string{"model-wan22-ti2v-5b", "model-kandinsky5-t2v-lite", "model-ltx-video-2b", "model-wan21-t2v-13b"} {
+		m, ok := cat.Get(vid)
+		if !ok {
+			t.Fatalf("内置目录缺少 L4 视频模型 %s", vid)
+		}
+		if strings.TrimSpace(m.Workflow.L4SpeedSource) == "" || strings.TrimSpace(m.Workflow.L4SpeedLabel) == "" || strings.TrimSpace(m.Workflow.VRAMLedger) == "" {
+			t.Errorf("L4 视频模型 %s 缺失 l4_speed_source/l4_speed_label/vram_ledger 元数据", vid)
+		}
+	}
+	if gm, ok := cat.Get("model-gemma4-31b-heretic-nvfp4"); !ok || !strings.Contains(gm.Description, "保留历史编号") || !strings.Contains(gm.Description, "原生 FP8") {
+		t.Errorf("model-gemma4-31b-heretic-nvfp4 描述应显式注明保留历史编号与原生 FP8")
 	}
 }

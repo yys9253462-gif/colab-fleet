@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// AccountBalanceReportedSQL 判断账号是否具有已确认的计算单元余额（同步排除 sync_balance_unavailable=1 的未上报账号）。
-const AccountBalanceReportedSQL = `COALESCE(accounts.sync_balance_unavailable, 0) = 0
+// AccountBalanceReportedSQL 判断账号是否具有已确认的计算单元余额（同步排除 sync_balance_unavailable=TRUE 的未上报账号）。
+const AccountBalanceReportedSQL = `COALESCE(accounts.sync_balance_unavailable, FALSE) = FALSE
   AND NOT EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
   AND NOT EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id AND e.balance_synced=0)`
 

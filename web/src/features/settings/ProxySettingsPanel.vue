@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref, watch } from "vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import VpsReverseProxyBuilder from "@/features/onboarding/VpsReverseProxyBuilder.vue";
-import { AlertTriangle, LockKeyhole, Trash2 } from "lucide-vue-next";
+import { AlertTriangle, Eye, EyeOff, LockKeyhole, Trash2 } from "lucide-vue-next";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
@@ -12,6 +12,14 @@ const ui = useUiStore();
 const { query, proxyInput, hfTokenInput, clearProxy, clearHFToken, busy } = useSettingsDraft();
 const confirmClear = ref(false);
 const confirmClearHF = ref(false);
+const revealProxyInPrivacy = ref(false);
+const maskProxyInput = computed(() => ui.privacyMask && !revealProxyInPrivacy.value);
+watch(
+  () => ui.privacyMask,
+  (masked) => {
+    if (masked) revealProxyInPrivacy.value = false;
+  }
+);
 function clearDefault() {
   if (busy.value) return;
   clearProxy.mutate(undefined, { onSuccess: () => { confirmClear.value = false; } });
@@ -28,19 +36,33 @@ function clearDefaultHF() {
       <div class="proxy-field">
         <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <label for="settings-proxy">全局默认出口代理（留空则保持现值不变）</label>
-          <button
-            v-if="query.data.value?.has_default_proxy"
-            type="button"
-            class="proxy-clear"
-            :disabled="busy" @click="confirmClear = true"
-          >
-            <Trash2 aria-hidden="true" />清空已存代理
-          </button>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="ui.privacyMask"
+              type="button"
+              class="inline-flex items-center gap-1 text-nexus-accent hover:underline"
+              @click="revealProxyInPrivacy = !revealProxyInPrivacy"
+            >
+              <EyeOff v-if="revealProxyInPrivacy" class="h-3.5 w-3.5" aria-hidden="true" />
+              <Eye v-else class="h-3.5 w-3.5" aria-hidden="true" />
+              {{ revealProxyInPrivacy ? "隐藏" : "临时显示" }}
+            </button>
+            <button
+              v-if="query.data.value?.has_default_proxy"
+              type="button"
+              class="proxy-clear"
+              :disabled="busy" @click="confirmClear = true"
+            >
+              <Trash2 aria-hidden="true" />清空已存代理
+            </button>
+          </div>
         </div>
         <input
           id="settings-proxy"
           v-model="proxyInput"
-          type="text"
+          :type="maskProxyInput ? 'password' : 'text'"
+          autocomplete="off"
+          spellcheck="false"
           :disabled="busy"
           placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
           class="nexus-input font-mono"

@@ -105,6 +105,8 @@ function runTranspiled(code, imports = {}, globals = {}) {
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
       if (name === "@/shared/api/stopReceipts") return stopReceipts;
+      if (name === "@/shared/lazyModule") return { lazyModule: (_n, load) => load };
+      if (name === "@/shared/stores/authStore") return { useAuthStore: () => vue.reactive({ runtimeMode: "live" }) };
       if (name === "./manualSync") return manualSync;
       if (name === "./accountPlans") return accountPlans;
       if (name === "./gpuEligibility" || name === "../accounts/gpuEligibility") return gpuEligibility;

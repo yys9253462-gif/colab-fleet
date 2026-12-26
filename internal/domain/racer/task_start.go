@@ -528,7 +528,7 @@ func (s *Service) runningAccountSetsWithReader(ctx context.Context, reader taskH
 	guard, ids := s.executionGuard()
 	rows, err := reader.QueryContext(
 		ctx,
-		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND `+guard,
+		`SELECT id, COALESCE(account_ids_json, '') FROM racer_tasks WHERE mode = ? AND `+guard,
 		append([]any{mode}, ids...)...,
 	)
 	if err != nil {
@@ -537,13 +537,22 @@ func (s *Service) runningAccountSetsWithReader(ctx context.Context, reader taskH
 	defer rows.Close()
 	var sets []map[string]struct{}
 	for rows.Next() {
-		var rawJSON string
-		if err := rows.Scan(&rawJSON); err != nil {
+		var taskID, rawJSON string
+		if err := rows.Scan(&taskID, &rawJSON); err != nil {
 			return nil, err
 		}
+		trimmed := strings.TrimSpace(rawJSON)
+		if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+			sets = append(sets, nil)
+			continue
+		}
 		var existing []string
-		if err := json.Unmarshal([]byte(rawJSON), &existing); err != nil {
-			return nil, err
+		if err := json.Unmarshal([]byte(trimmed), &existing); err != nil {
+			// 单条脏数据的 account_ids_json 损坏时不得以解析错误阻断整个模式发起新任务；
+			// 记录脱敏告警并按保守全池占用语义处理，防止同账号并发双扣。
+			log.Printf("[星穹二代] 未结清抢卡任务 %s 的 account_ids_json 损坏，已按保守全池占用处理防止并发冲突", taskID)
+			sets = append(sets, nil)
+			continue
 		}
 		sets = append(sets, normalizeAccountIDSet(existing))
 	}

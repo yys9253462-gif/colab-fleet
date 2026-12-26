@@ -15,6 +15,7 @@ import {
   defaultVramGb,
   emptyCardFit,
   matchesRecipeGpuTier,
+  nvfp4Unavailable,
   type RecipeGpuTierFilter
 } from "./vramEstimate";
 
@@ -242,7 +243,15 @@ export function useRecipeFilters(
   });
 
   function guideArchitectureBlockReason(recipe: RecipeOut, gpuType?: string): string {
-    if (!gpuType || !isBelowSM80Gpu(gpuType)) return "";
+    if (!gpuType) return "";
+    const modelRef =
+      typeof recipe.workflow_json?.model_id === "string" && recipe.workflow_json.model_id.trim()
+        ? recipe.workflow_json.model_id.trim()
+        : recipe.model_repo || recipe.id || "";
+    if (nvfp4Unavailable(recipe.default_quant, gpuType, modelRef)) {
+      return "仅支持 G4 Blackwell 显卡（NVFP4 不兼容）";
+    }
+    if (!isBelowSM80Gpu(gpuType)) return "";
     const sig = `${recipe.id} ${recipe.model_repo || ""} ${recipe.name || ""}`;
     if (/drama[-_]?3/i.test(sig)) return "需算力 ≥ 8.0 显卡（不兼容）";
     if (isVllmRecipe(recipe) && /fp8/i.test(`${recipe.default_quant || ""} ${recipe.model_repo || ""}`)) {

@@ -28,6 +28,7 @@ type prebuiltAsset struct {
 	gz          []byte
 	contentType string
 	etag        string
+	gzEtag      string
 }
 
 const minGzipBytes = 512
@@ -137,10 +138,12 @@ func buildAssetCache(sub fs.FS) map[string]*prebuiltAsset {
 			return nil
 		}
 		sum := sha256.Sum256(raw)
-		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		hashHex := hex.EncodeToString(sum[:8])
+		etag := `"` + hashHex + `"`
 		ct := detectAssetContentType(p, raw)
 
 		var gz []byte
+		var gzEtag string
 		if len(raw) >= minGzipBytes && isCompressibleAsset(p) {
 			var buf bytes.Buffer
 			gw, gwErr := gzip.NewWriterLevel(&buf, gzip.BestCompression)
@@ -148,6 +151,8 @@ func buildAssetCache(sub fs.FS) map[string]*prebuiltAsset {
 				if _, wErr := gw.Write(raw); wErr == nil && gw.Close() == nil {
 					if buf.Len() < len(raw) {
 						gz = buf.Bytes()
+						// RFC 9110 §8.8.3.3：gzip 压缩表示与未压缩表示字节序列不同，改用带编码后缀的弱 ETag 避免强比较串用。
+						gzEtag = `W/"` + hashHex + `-gz"`
 					}
 				}
 			}
@@ -157,6 +162,7 @@ func buildAssetCache(sub fs.FS) map[string]*prebuiltAsset {
 			gz:          gz,
 			contentType: ct,
 			etag:        etag,
+			gzEtag:      gzEtag,
 		}
 		return nil
 	})
@@ -173,21 +179,33 @@ func servePrebuiltAsset(w http.ResponseWriter, r *http.Request, asset *prebuiltA
 		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
 	} else if strings.HasPrefix(strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/"), "assets/") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		// dist 根目录其他静态资源（非 index.html、非哈希 assets/）显式下发 1 小时可校验缓存，避免依赖浏览器启发式缓存。
+		w.Header().Set("Cache-Control", "public, max-age=3600")
 	}
-	w.Header().Set("ETag", asset.etag)
 	if len(asset.gz) > 0 {
 		w.Header().Add("Vary", "Accept-Encoding")
 	}
 
-	if matchIfNoneMatch(r.Header.Get("If-None-Match"), asset.etag) {
+	useGzip := len(asset.gz) > 0 && acceptsGzip(r.Header.Get("Accept-Encoding"))
+	selectedETag := asset.etag
+	body := asset.raw
+	if useGzip && asset.gzEtag != "" {
+		selectedETag = asset.gzEtag
+		body = asset.gz
+	}
+	w.Header().Set("ETag", selectedETag)
+
+	if matchIfNoneMatch(r.Header.Get("If-None-Match"), selectedETag) {
+		if useGzip {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
-	body := asset.raw
-	if len(asset.gz) > 0 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+	if useGzip {
 		w.Header().Set("Content-Encoding", "gzip")
-		body = asset.gz
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
@@ -264,9 +282,10 @@ func matchIfNoneMatch(header, etag string) bool {
 	if strings.TrimSpace(header) == "" || etag == "" {
 		return false
 	}
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
 	for _, item := range strings.Split(header, ",") {
 		cand := strings.TrimSpace(item)
-		if cand == "*" || cand == etag || strings.TrimPrefix(cand, "W/") == etag {
+		if cand == "*" || cand == etag || strings.TrimPrefix(cand, "W/") == target {
 			return true
 		}
 	}

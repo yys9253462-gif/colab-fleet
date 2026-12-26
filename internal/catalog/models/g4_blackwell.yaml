@@ -390,10 +390,11 @@ models:
       - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  # 说明：保留历史编号 model-gemma4-31b-heretic-nvfp4 以兼容已有部署记录，实际权重为原生 FP8（替代不兼容 vLLM 的 NVFP4-AWQ 仓）。
   - id: "model-gemma4-31b-heretic-nvfp4"
     name: "Gemma 4 31B Heretic 无审查 FP8（G4 视觉旗舰 · 实测通关）"
     category: "uncensored"
-    description: "Gemma 4 31B 稠密多模态无审查 Heretic 标准 compressed-tensors FP8 版（Apache-2.0 免门禁，替代不兼容 vLLM 的 NVFP4-AWQ 仓；G4 真机实测权重 31.92 GiB、可用 KV 61.18 GiB、128K 并发 5.0x、实测 40–41 tok/s、首字 0.05s，同时兼容 A100-80GB / H100-80GB）。"
+    description: "Gemma 4 31B 稠密多模态无审查 Heretic 标准 compressed-tensors FP8 版（保留历史编号 model-gemma4-31b-heretic-nvfp4 兼容已部署记录，实际权重为原生 FP8；Apache-2.0 免门禁，替代不兼容 vLLM 的 NVFP4-AWQ 仓；G4 真机实测权重 31.92 GiB、可用 KV 61.18 GiB、128K 并发 5.0x、实测 40–41 tok/s、首字 0.05s，同时兼容 A100-80GB / H100-80GB）。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 41.5
     estimated_disk_gb: 35

@@ -1,9 +1,31 @@
 # 星穹算力台二代：无头 ComfyUI 本地桥接引擎（专供 Comfy-Org/Ming-Image 与 black-forest-labs/flux-3-image-klein-comfy 单文件 INT8-ConvRot + W4A8 路线）
-import atexit as _cf_atexit, random as _cf_rand, socket as _cf_sock, subprocess as _cf_subp
+import atexit as _cf_atexit, ctypes as _cf_ctypes, random as _cf_rand, signal as _cf_sig, socket as _cf_sock, subprocess as _cf_subp
 import urllib.error as _cf_uerr, urllib.parse as _cf_uparse, urllib.request as _cf_ureq
 import secrets as _cf_secrets
 
 _COMFY_PROC = None
+_COMFY_PID_FILE: Optional[Path] = None
+
+
+def _comfy_pdeathsig_preexec() -> None:
+    """在 Linux 上为无头 ComfyUI 子进程绑定 PR_SET_PDEATHSIG(SIGTERM)，防止外层被 SIGKILL 后显存孤儿泄漏。"""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        _cf_ctypes.CDLL("libc.so.6").prctl(1, int(_cf_sig.SIGTERM))
+    except Exception:
+        pass
+
+
+def _write_comfy_pid_file(pid_path: Path, pid: int) -> None:
+    try:
+        if pid_path.is_symlink():
+            pid_path.unlink()
+        fd = os.open(str(pid_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(f"{int(pid)}\n")
+    except Exception:
+        pass
 _COMFY_FLUX3_PUP_SYS = (
     "You are a visual prompt upsampler for FLUX 3 Image Klein. Expand the user's request into one vivid, "
     "concrete scene caption describing subjects, composition, typography, materials, lighting, palette, and camera framing. "
@@ -357,11 +379,19 @@ def _stop_comfy_proc(expected: Any = None) -> bool:
     stopped = proc.poll() is not None
     if stopped and proc is _COMFY_PROC:
         _COMFY_PROC = None
+        pid_file = globals().get("_COMFY_PID_FILE")
+        if pid_file is not None:
+            try:
+                if not pid_file.is_symlink():
+                    pid_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            globals()["_COMFY_PID_FILE"] = None
     return stopped
 
 
 def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any = None) -> Tuple[Any, str]:
-    global _COMFY_PROC, _BUILTIN_PE_ENABLED
+    global _COMFY_PROC, _COMFY_PID_FILE, _BUILTIN_PE_ENABLED
     if run_control is not None:
         run_control.check()
     _assert_non_blackwell_nvfp4_blocked(L4_QUANT_TAG, MODEL_ID)
@@ -412,9 +442,15 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
     if L4_FAST_FP8_MATMUL in {"on", "1", "true", "auto"}:
         cmd.extend(["--fast", "fp8_matrix_mult"])
     print(f"[星穹多模态] 正在拉起本地无头 ComfyUI 引擎（kind={comfy_kind}，内环端口={inner_port}，权重={weights}）...", flush=True)
+    popen_kw: Dict[str, Any] = {"cwd": str(comfy_dir), "stderr": _cf_subp.STDOUT}
+    if os.name == "posix" and sys.platform.startswith("linux"):
+        popen_kw["preexec_fn"] = _comfy_pdeathsig_preexec
     with open(log_path, "ab") as log_fh:
-        proc = _cf_subp.Popen(cmd, cwd=str(comfy_dir), stdout=log_fh, stderr=_cf_subp.STDOUT)
+        proc = _cf_subp.Popen(cmd, stdout=log_fh, **popen_kw)
     _COMFY_PROC = proc
+    pid_path = run_dir / f"nexus_comfy_{SERVER_PORT}.pid"
+    _write_comfy_pid_file(pid_path, proc.pid)
+    _COMFY_PID_FILE = pid_path
     _cf_atexit.register(_stop_comfy_proc)
     base_url = f"http://127.0.0.1:{inner_port}"
     deadline = time.monotonic() + 180.0

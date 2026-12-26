@@ -9,44 +9,46 @@ _F_NF_NB = _F_NF | _O_NB
 _F_DIR = os.O_RDONLY | _O_DIR | _F_NF
 _USE_DIR_FD = os.name == "posix" and os.open in os.supports_dir_fd and _O_NF != 0 and _O_DIR != 0
 _MAX_BYTES = 10 * 1024 * 1024
-_VC, _PE, _NR, _TL = "VERSION_CONFLICT", "PATH_ESCAPE", "目标不是普通文件", "IN_PLACE_FILE_TOO_LARGE"
+_SPACE_CHECK_MIN, _SPACE_RESERVE = 1024 * 1024, 4 * 1024 * 1024
+_VC, _PE, _NR, _TL, _DL = "VERSION_CONFLICT", "PATH_ESCAPE", "目标不是普通文件", "IN_PLACE_FILE_TOO_LARGE", "DISK_SPACE_LOW"
 
+def _check_free_space(target, length, in_place=False):
+  if length < _SPACE_CHECK_MIN: return
+  need = max(length + _SPACE_RESERVE, length * 2 if in_place else 0)
+  try:
+    if isinstance(target, int) and hasattr(os, "fstatvfs"):
+      s = os.fstatvfs(target); av = s.f_bavail * s.f_frsize
+    elif isinstance(target, str) and hasattr(os, "statvfs"):
+      s = os.statvfs(target); av = s.f_bavail * s.f_frsize
+    else:
+      import shutil; av = shutil.disk_usage(target).free
+  except Exception: return
+  if av < need: raise SystemExit(_DL)
 
-def format_mtime(ts):
-  return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-def _emit(length, etag, mtime):
-  print(json.dumps({"size": length, "etag": etag, "modified_at": mtime}))
+def format_mtime(ts): return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _emit(length, etag, mtime): print(json.dumps({"size": length, "etag": etag, "modified_at": mtime}))
 
 def _write_all(dst, block):
   mv = memoryview(block)
   while mv:
     n = dst.write(mv)
-    if n is None or n <= 0:
-      raise OSError("文件未完整写入")
+    if n is None or n <= 0: raise OSError("文件未完整写入")
     mv = mv[n:]
 
 def copy_complete(src, dst, max_bytes=None):
-  src.seek(0)
-  dst.seek(0)
-  copied = 0
+  src.seek(0); dst.seek(0); copied = 0
   while True:
     step = 262144
     if max_bytes is not None:
       rem = max_bytes - copied
-      if rem < 0:
-        raise SystemExit(_TL)
+      if rem < 0: raise SystemExit(_TL)
       step = min(step, rem + 1)
     block = src.read(step)
-    if not block:
-      break
+    if not block: break
     copied += len(block)
-    if max_bytes is not None and copied > max_bytes:
-      raise SystemExit(_TL)
+    if max_bytes is not None and copied > max_bytes: raise SystemExit(_TL)
     _write_all(dst, block)
-  dst.truncate()
-  dst.flush()
-  os.fsync(dst.fileno())
+  dst.truncate(); dst.flush(); os.fsync(dst.fileno())
 
 
 def _write_staged_fd(fd, length):
@@ -55,23 +57,16 @@ def _write_staged_fd(fd, length):
     rem = length
     while rem:
       block = sys.stdin.buffer.read(min(rem, 262144))
-      if not block:
-        raise OSError("文件未完整写入")
-      _write_all(staged, block)
-      h.update(block)
-      rem -= len(block)
-    staged.flush()
-    new_st = os.fstat(staged.fileno())
-    os.fsync(staged.fileno())
+      if not block: raise OSError("文件未完整写入")
+      _write_all(staged, block); h.update(block); rem -= len(block)
+    staged.flush(); new_st = os.fstat(staged.fileno()); os.fsync(staged.fileno())
   return h.hexdigest(), new_st
-
 
 def _needs_in_place(old_st, new_st):
   return old_st.st_nlink > 1 or (old_st.st_uid, old_st.st_gid) != (new_st.st_uid, new_st.st_gid) or bool(old_st.st_mode & (stat.S_ISUID | stat.S_ISGID))
 
 def _may_need_in_place(st):
-  if st.st_nlink > 1 or bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID)):
-    return True
+  if st.st_nlink > 1 or bool(st.st_mode & (stat.S_ISUID | stat.S_ISGID)): return True
   return hasattr(os, "geteuid") and hasattr(os, "getegid") and (st.st_uid, st.st_gid) != (os.geteuid(), os.getegid())
 
 def _hash_fd(fd):
@@ -79,45 +74,33 @@ def _hash_fd(fd):
   h, total = hashlib.sha256(), 0
   while True:
     chunk = os.read(fd, 262144)
-    if not chunk:
-      break
+    if not chunk: break
     total += len(chunk)
-    if total > _MAX_BYTES:
-      return None
+    if total > _MAX_BYTES: return None
     h.update(chunk)
   return h.hexdigest()
 
-
 def _hash_path(path):
-  with open(path, "rb") as f:
-    return _hash_fd(f.fileno())
+  with open(path, "rb") as f: return _hash_fd(f.fileno())
 
 def _check_ver(st, hash_fn, etag, mtime):
-  if mtime and format_mtime(st.st_mtime) != mtime:
-    raise SystemExit(_VC)
+  if mtime and format_mtime(st.st_mtime) != mtime: raise SystemExit(_VC)
   if etag:
     cur = hash_fn()
-    if cur is None or cur.lower() != etag.lower():
-      raise SystemExit(_VC)
+    if cur is None or cur.lower() != etag.lower(): raise SystemExit(_VC)
 
 def _close_fds(fds):
   for fd in fds:
-    try:
-      os.close(fd)
-    except OSError:
-      pass
+    try: os.close(fd)
+    except OSError: pass
 
 
 def _push_symlink(root_real, stack, parts, dest):
   if os.path.isabs(dest):
-    # 严禁对绝对符号链接目标提前词法折叠上级目录段，须按原分段逐级解析并由句柄栈兜底防越界。
     r_segs = [p for p in root_real.split("/") if p]
     d_segs = [p for p in dest.split("/") if p and p != "."]
-    if len(d_segs) < len(r_segs) or d_segs[:len(r_segs)] != r_segs:
-      raise SystemExit(_PE)
-    _close_fds(stack[1:])
-    del stack[1:]
-    parts[:0] = d_segs[len(r_segs):]
+    if len(d_segs) < len(r_segs) or d_segs[:len(r_segs)] != r_segs: raise SystemExit(_PE)
+    _close_fds(stack[1:]); del stack[1:]; parts[:0] = d_segs[len(r_segs):]
   else:
     parts[:0] = [p for p in dest.split("/") if p]
 
@@ -332,7 +315,7 @@ def _save_with_dir_fd(root, rel, length, etag, mtime):
       if st.st_size > _MAX_BYTES and _may_need_in_place(st):
         raise SystemExit(_TL)
       had_old = True
-
+    _check_free_space(pfd, length, had_old and _may_need_in_place(st))
     tfd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _F_NF, 0o600 if had_old else 0o640, dir_fd=pfd)
     new_etag, new_st = _write_staged_fd(tfd, length)
     if etag == "new":
@@ -412,79 +395,53 @@ def _save_with_dir_fd(root, rel, length, etag, mtime):
 
 
 def _save_fallback(root, rel, length, etag, mtime):
-  if etag == "new" and mtime:
-    raise SystemExit(_VC)
+  if etag == "new" and mtime: raise SystemExit(_VC)
   req_old = etag not in ("", "new") or bool(mtime)
-  joined = os.path.join(root, rel)
-  pfx = root.rstrip(os.sep) + os.sep
-  # 先核验真实边界再探存在性，避免暴露工作区外路径侧信道。
+  joined = os.path.join(root, rel); pfx = root.rstrip(os.sep) + os.sep
   p_real = os.path.realpath(os.path.dirname(joined))
-  if p_real != root and not p_real.startswith(pfx):
-    raise SystemExit(_PE)
+  if p_real != root and not p_real.startswith(pfx): raise SystemExit(_PE)
   if etag == "new":
     target = os.path.join(p_real, os.path.basename(joined))
-    if target == root or not target.startswith(pfx):
-      raise SystemExit(_PE)
-    if os.path.lexists(target):
-      raise SystemExit(_VC)
+    if target == root or not target.startswith(pfx): raise SystemExit(_PE)
+    if os.path.lexists(target): raise SystemExit(_VC)
   else:
     target = os.path.realpath(joined)
-    if target == root or not target.startswith(pfx):
-      raise SystemExit(_PE)
-
+    if target == root or not target.startswith(pfx): raise SystemExit(_PE)
   parent = os.path.dirname(target)
-  try:
-    old = os.stat(target)
-  except FileNotFoundError:
-    old = None
+  try: old = os.stat(target)
+  except FileNotFoundError: old = None
   if old is not None:
-    if not stat.S_ISREG(old.st_mode):
-      raise SystemExit(_NR)
-    if etag == "new":
-      raise SystemExit(_VC)
-    if old.st_size > _MAX_BYTES and _may_need_in_place(old):
-      raise SystemExit(_TL)
+    if not stat.S_ISREG(old.st_mode): raise SystemExit(_NR)
+    if etag == "new": raise SystemExit(_VC)
+    if old.st_size > _MAX_BYTES and _may_need_in_place(old): raise SystemExit(_TL)
     _check_ver(old, lambda: _hash_path(target), etag, mtime)
   else:
-    if req_old:
-      raise SystemExit(_VC)
+    if req_old: raise SystemExit(_VC)
     os.makedirs(parent, exist_ok=True)
-
+  _check_free_space(parent, length, old is not None and _may_need_in_place(old))
   tmp = os.path.join(parent, ".nexus-edit-" + uuid.uuid4().hex)
   fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if old else 0o640)
   try:
     new_etag, new_st = _write_staged_fd(fd, length)
     if etag == "new":
-      _publish(tmp, target, True)
-      _emit(length, new_etag, format_mtime(os.stat(target).st_mtime))
-      return
-    try:
-      latest = os.stat(target)
-    except FileNotFoundError:
-      latest = None
+      _publish(tmp, target, True); _emit(length, new_etag, format_mtime(os.stat(target).st_mtime)); return
+    try: latest = os.stat(target)
+    except FileNotFoundError: latest = None
     if latest is None:
-      if req_old:
-        raise SystemExit(_VC)
-      _publish(tmp, target, False)
-      final_mt = format_mtime(os.stat(target).st_mtime)
+      if req_old: raise SystemExit(_VC)
+      _publish(tmp, target, False); final_mt = format_mtime(os.stat(target).st_mtime)
     else:
-      if not stat.S_ISREG(latest.st_mode):
-        raise SystemExit(_NR)
+      if not stat.S_ISREG(latest.st_mode): raise SystemExit(_NR)
       _check_ver(latest, lambda: _hash_path(target), etag, mtime)
       if _needs_in_place(latest, new_st):
-        if latest.st_size > _MAX_BYTES:
-          raise SystemExit(_TL)
+        if latest.st_size > _MAX_BYTES: raise SystemExit(_TL)
         final_mt = update_inode(target, tmp)
       else:
-        os.chmod(tmp, stat.S_IMODE(latest.st_mode))
-        os.replace(tmp, target)
-        final_mt = format_mtime(os.stat(target).st_mtime)
+        os.chmod(tmp, stat.S_IMODE(latest.st_mode)); os.replace(tmp, target); final_mt = format_mtime(os.stat(target).st_mtime)
     _emit(length, new_etag, final_mt)
   finally:
-    try:
-      os.unlink(tmp)
-    except FileNotFoundError:
-      pass
+    try: os.unlink(tmp)
+    except FileNotFoundError: pass
 
 
 def save_file(root_b64, path_b64, length, expected_etag="", expected_mtime=""):

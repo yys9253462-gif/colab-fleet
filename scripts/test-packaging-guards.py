@@ -394,5 +394,82 @@ class PackagingGuards(unittest.TestCase):
         self.assertIn("http://[::1]:8765", res_v6.stdout)
         self.assertNotIn("[[::1]]", res_v6.stdout)
 
+    def test_s84_bug03_secret_scanner_blocks_tail_bypass_and_new_credentials(self):
+        m = script("export-public-source.py")
+        # 1) 4 组原 tail 切片绕过对抗样本必须全部拦截（包括含 _ / - 尾部的真实格式密钥）。
+        tail_bypass_samples = (
+            ("sk-nexus-tail-underscore", "key = '" + "sk-nexus-" + "AbCdEf1234567890GhIjKlMn_12" + "'\n"),
+            ("aiza-tail-hyphen", "key = '" + "AIza" + "SyD4x9K2mPqR7vW8nL3cF5hJ6tB1zX-a1" + "'\n"),
+            ("aiza-tail-underscore", "key = '" + "AIza" + "SyD4x9K2mPqR7vW8nL3cF5hJ6tB1zX_1a" + "'\n"),
+            ("aiza-39char-tail-hyphen", "key = '" + "AIza" + "SyD4x9K2mPqR7vW8nL3cF5hJ6tB1zX99-a1" + "'\n"),
+            ("sk-proj-tail-underscore", "key = '" + "sk-proj-" + "AbCdEf1234567890GhIjKlMnOpQr_xy" + "'\n"),
+        )
+        for label, sample in tail_bypass_samples:
+            with self.subTest(bypass=label):
+                with self.assertRaisesRegex(ValueError, "敏感|凭据"):
+                    m.scan_sensitive_content("scripts/demo.py", sample.encode("utf-8"))
+
+        # 2) 新增高频凭据类型与加密私钥块必须全部拦截。
+        new_credential_samples = (
+            ("google-oauth-secret", "sec = '" + "GOCSPX-" + "9kL2mN4pQ6rS8tU0vW2xY4zA6bC8" + "'\n"),
+            ("google-access-token", "tok = '" + "ya29." + "a0AfH6SMBx9K2mPqR7vW8nL3cF5hJ6tB1zX" + "'\n"),
+            ("google-refresh-token", "ref = '" + "1//" + "0e9K2mPqR7vW8nL3cF5hJ6tB1zX4yA8bC2dE" + "'\n"),
+            ("nexus-session-token", "s = '" + "nxs_" + "9kL2mN4pQ6rS8tU0vW2xY4zA6bC8dE0fG" + "'\n"),
+            ("nexus-stream-ticket", "t = '" + "nxt_" + "9kL2mN4pQ6rS8tU0vW2xY4zA6bC8dE0fG" + "'\n"),
+            ("aws-sts-asia", "k = '" + "ASIA" + "9K2MPQR7VW8NL3CF" + "'\n"),
+            ("postgres-dsn-pass", "url = '" + "postgres://" + "nexus:RealPass9876@db.prod.internal:5432/colab'\n"),
+            ("postgresql-dsn-pass", "url = '" + "postgresql://" + "nexus:RealPass9876@db.prod.internal:5432/colab'\n"),
+            ("redis-dsn-pass", "url = '" + "redis://" + ":RealRedisPass98@10.0.0.5:6379/0'\n"),
+            ("rediss-dsn-pass", "url = '" + "rediss://" + "admin:RealRedisPass98@10.0.0.5:6379/0'\n"),
+            (
+                "encrypted-privkey",
+                "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----\n" + ("M" * 68 + "\n") * 2 + "-----END " + "ENCRYPTED PRIVATE KEY-----\n",
+            ),
+        )
+        for label, sample in new_credential_samples:
+            with self.subTest(cred=label):
+                with self.assertRaisesRegex(ValueError, "敏感|凭据|私钥"):
+                    m.scan_sensitive_content("deploy/config.txt", sample.encode("utf-8"))
+
+        # 3) 合法占位符与环境变量插值连接串必须放行，防止假阳性。
+        allowed_samples = (
+            "k = '" + "sk-nexus-" + "x" * 24 + "'\n",
+            "url = 'redis://:${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}@redis:6379/0'\n",
+            "url = 'postgres://nexus@postgres:5432/colab_nexus?sslmode=disable'\n",
+            "url = 'postgres://nexus:FAKE-PASS-TEST-ONLY@127.0.0.1:5432/db'\n",
+        )
+        for sample in allowed_samples:
+            m.scan_sensitive_content("deploy/example.txt", sample.encode("utf-8"))
+
+    def test_s84_opt04_script_dedup_race_pid_and_single_pass_zip(self):
+        # 1) build-release.ps1 去掉冗余的 pnpm run typecheck（build 已内含 vue-tsc）。
+        build_ps = source("build-release.ps1")
+        self.assertNotIn('"run", "typecheck"', build_ps)
+        self.assertIn('"run", "build"', build_ps)
+
+        # 2) verify-project.py 并发竞态检测覆盖全仓 ./...(含 ./deploy/windows)。
+        verify_py = source("verify-project.py")
+        self.assertNotIn('("./internal/...", "./cmd/...")', verify_py)
+        self.assertIn('("./...",)', verify_py)
+
+        # 3) start.ps1 临时编译产物文件名附带进程号 $PID 防止并发踩踏。
+        start_ps = source("start.ps1")
+        self.assertIn('$tmpBin = "$BinPath.tmp.$PID"', start_ps)
+        self.assertNotIn('$tmpBin = "$BinPath.tmp"\n', start_ps)
+
+        # 4) package-third-party.py 单趟打开模块 ZIP 同时计算 h1 哈希并提取法律声明。
+        m = script("package-third-party.py")
+        with tempfile.TemporaryDirectory() as td:
+            mod_zip = Path(td) / "demo.zip"
+            with zipfile.ZipFile(mod_zip, "w") as z:
+                z.writestr("example.com/demo@v1.0.0/", b"")
+                z.writestr("example.com/demo@v1.0.0/LICENSE", b"MIT License\n")
+                z.writestr("example.com/demo@v1.0.0/main.go", b"package demo\n")
+            with patch.object(m.zipfile, "ZipFile", wraps=m.zipfile.ZipFile) as spy_zip:
+                got_hash, legal = m.inspect_go_module_zip(mod_zip, "v1.0.0")
+                self.assertEqual(spy_zip.call_count, 1, "inspect_go_module_zip 应仅打开一次模块 ZIP")
+            self.assertEqual(got_hash, m.compute_go_zip_dirhash(mod_zip))
+            self.assertEqual(legal, [("LICENSE", b"MIT License\n")])
+
 if __name__=="__main__":
     unittest.main()

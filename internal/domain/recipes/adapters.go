@@ -854,7 +854,7 @@ func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlacehol
 		presetTip := "填写网关地址与密钥，将要朗读的文本放在 input 字段。"
 		lowModel := strings.ToLower(strings.TrimSpace(modelName))
 		switch {
-		case strings.Contains(lowModel, "minimax-music3") || strings.Contains(lowModel, "ace-step1.5") || strings.Contains(lowModel, "yue2-3b"):
+		case strings.Contains(lowModel, "minimax-music3") || strings.Contains(lowModel, "ace-step") || strings.Contains(lowModel, "acestep") || strings.Contains(lowModel, "yue2-3b"):
 			payload["input"] = "[Verse]\n夜风轻拂霓虹海岸线\n[Chorus]\n迎接清晨第一束曙光"
 			payload["voice"] = "pop ballad, warm female vocal, acoustic guitar, 95 BPM"
 			outFile = "music.wav"

@@ -2,7 +2,7 @@
 // 新建与编辑谷歌算力账号表单弹窗（禁用浏览器原生英文气泡，全中文行内校验标红与契约对齐）
 import { computed, reactive, ref, watch } from "vue";
 import { useMutation } from "@tanstack/vue-query";
-import { LoaderCircle, LockKeyhole, Save, UserPen, UserPlus } from "lucide-vue-next";
+import { Eye, EyeOff, LoaderCircle, LockKeyhole, Save, UserPen, UserPlus } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
@@ -32,6 +32,19 @@ const emit = defineEmits<{
 
 const ui = useUiStore();
 const isEdit = computed(() => props.editing !== null);
+const revealEmailInPrivacy = ref(false);
+const revealProxyInPrivacy = ref(false);
+const maskEmailInput = computed(() => ui.privacyMask && !revealEmailInPrivacy.value);
+const maskProxyInput = computed(() => ui.privacyMask && !revealProxyInPrivacy.value);
+watch(
+  () => ui.privacyMask,
+  (masked) => {
+    if (masked) {
+      revealEmailInPrivacy.value = false;
+      revealProxyInPrivacy.value = false;
+    }
+  }
+);
 
 const form = reactive({
   alias: "",
@@ -111,6 +124,8 @@ watch(
     dialogGeneration.value += 1;
     if (!isOpen) return;
     clearFieldErrors();
+    revealEmailInPrivacy.value = false;
+    revealProxyInPrivacy.value = false;
     form.googleAI = acc ? manualPlan(acc) : "auto";
     if (acc) {
       form.alias = acc.alias;
@@ -256,16 +271,29 @@ function handleSubmit(): void {
           </p>
         </div>
         <div class="min-w-0">
-          <div class="field-label">
-            <label for="acc-email-input">谷歌邮箱</label>
-            <span v-if="emailLocked" class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-muted">
-              <LockKeyhole class="h-3 w-3" aria-hidden="true" />只读
-            </span>
+          <div class="field-label flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              <label for="acc-email-input">谷歌邮箱</label>
+              <span v-if="emailLocked" class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-muted">
+                <LockKeyhole class="h-3 w-3" aria-hidden="true" />只读
+              </span>
+            </div>
+            <button
+              v-if="ui.privacyMask"
+              type="button"
+              class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-accent hover:underline"
+              @click="revealEmailInPrivacy = !revealEmailInPrivacy"
+            >
+              <EyeOff v-if="revealEmailInPrivacy" class="h-3 w-3" aria-hidden="true" />
+              <Eye v-else class="h-3 w-3" aria-hidden="true" />
+              {{ revealEmailInPrivacy ? "隐藏" : "临时显示" }}
+            </button>
           </div>
           <input
             id="acc-email-input"
             v-model="form.email"
-            type="email"
+            :type="maskEmailInput ? 'password' : 'email'"
+            autocomplete="off"
             :readonly="emailLocked"
             aria-required="true"
             :aria-invalid="Boolean(fieldErrors.email)"
@@ -369,21 +397,35 @@ function handleSubmit(): void {
       </div>
 
       <div>
-        <div class="field-label">
+        <div class="field-label flex flex-wrap items-center justify-between gap-2">
           <label for="acc-proxy">专属出口代理<span class="font-normal text-nexus-muted">（可选{{ isEdit ? "，留空保持原配置" : "" }}）</span>
           </label>
-          <label
-            v-if="isEdit && editing?.proxy_url_masked"
-            class="account-check inline-flex cursor-pointer items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300"
-          >
-            <input v-model="form.clear_proxy" type="checkbox" class="h-4 w-4 rounded accent-amber-600" />
-            <span>清空当前已存代理</span>
-          </label>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="ui.privacyMask"
+              type="button"
+              class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-accent hover:underline"
+              @click="revealProxyInPrivacy = !revealProxyInPrivacy"
+            >
+              <EyeOff v-if="revealProxyInPrivacy" class="h-3 w-3" aria-hidden="true" />
+              <Eye v-else class="h-3 w-3" aria-hidden="true" />
+              {{ revealProxyInPrivacy ? "隐藏" : "临时显示" }}
+            </button>
+            <label
+              v-if="isEdit && editing?.proxy_url_masked"
+              class="account-check inline-flex cursor-pointer items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300"
+            >
+              <input v-model="form.clear_proxy" type="checkbox" class="h-4 w-4 rounded accent-amber-600" />
+              <span>清空当前已存代理</span>
+            </label>
+          </div>
         </div>
         <input
           id="acc-proxy"
           v-model="form.proxy_url"
-          type="text"
+          :type="maskProxyInput ? 'password' : 'text'"
+          autocomplete="off"
+          spellcheck="false"
           :disabled="form.clear_proxy"
           :placeholder="editing?.proxy_url_masked ? `已绑定 ${maskSensitive(editing.proxy_url_masked, ui.privacyMask)}` : 'socks5://127.0.0.1:7890'"
           class="nexus-input font-mono disabled:opacity-50"

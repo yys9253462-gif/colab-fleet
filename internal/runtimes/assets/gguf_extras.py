@@ -72,8 +72,8 @@ def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selecto
         mmproj_file = select_mmproj_file(repo_files, preferred_quant, file_sizes=size_map or None)
     return draft_file, draft_kind, mmproj_file
 
-def download_safe_lora(dl_fn, cache_root_path, lora_repo, lora_file, my_uid=None):
-    """按严格白名单拉取可选无审查 LoRA 适配器并校验无符号链接与路径越界。"""
+def download_safe_lora(dl_fn, cache_root_path, lora_repo, lora_file, my_uid=None, retry_dl_fn=None):
+    """按严格白名单拉取可选无审查 LoRA 适配器（带 429/Xet 自动退避与回退 HTTP 重试）并校验无符号链接与路径越界。"""
     repo, fname = (lora_repo or "").strip(), (lora_file or "").strip()
     if not repo or not fname:
         return ""
@@ -91,10 +91,29 @@ def download_safe_lora(dl_fn, cache_root_path, lora_repo, lora_file, my_uid=None
         raise ValueError("LoRA 缓存目录安全校验失败")
     if my_uid is not None and lora_dir.lstat().st_uid != my_uid:
         raise ValueError("LoRA 缓存目录属主异常")
-    pat = _ext_glob.escape(fname) if any(c in fname for c in "*?[") else fname
-    dl_fn(repo_id=repo, allow_patterns=[pat], local_dir=str(lora_dir), max_workers=2)
+    retry_fn = retry_dl_fn or globals().get("_download_gguf_with_retry")
+    if callable(retry_fn):
+        retry_fn(dl_fn, repo, [fname], lora_dir)
+    else:
+        pat = _ext_glob.escape(fname) if any(c in fname for c in "*?[") else fname
+        dl_fn(repo_id=repo, allow_patterns=[pat], local_dir=str(lora_dir), max_workers=2)
     raw_f = lora_dir / fname
     res_f = raw_f.resolve()
     if raw_f.is_symlink() or not res_f.is_file() or _ext_os.path.commonpath([str(lora_dir.resolve()), str(res_f)]) != str(lora_dir.resolve()):
         raise RuntimeError(f"LoRA 权重安全落盘校验失败: {fname}")
     return str(res_f)
+
+
+def calc_main_weight_bytes(target_dir, main_files):
+    """累计主模型全部分片在本地磁盘的真实字节总数（跳过软链与越界文件），保护四道显存防爆守卫。"""
+    t_res = _ExtPath(target_dir).resolve()
+    total = 0
+    for rel in main_files or ():
+        raw_p = _ExtPath(target_dir) / rel
+        with _ext_cl.suppress(OSError, ValueError):
+            if raw_p.is_symlink():
+                continue
+            res_p = raw_p.resolve()
+            if res_p.is_file() and _ext_os.path.commonpath([str(t_res), str(res_p)]) == str(t_res):
+                total += int(res_p.lstat().st_size)
+    return total

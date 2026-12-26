@@ -4,7 +4,7 @@
 用法: python voice_train.py <prep|train|status|export|cancel|cleanup> <任务目录> [JSON 参数]
 每个子命令最后输出一行 __NEXUS_TRAIN__{json}，供控制面解析。训练代码固定到已验证的官方提交。
 """
-import contextlib, errno, json, math, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import contextlib, errno, json, math, os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time
 from pathlib import Path, PurePath
 
 MARK, DL_LOCK_NAME = "__NEXUS_TRAIN__", ".nexus_download.lock"
@@ -17,7 +17,7 @@ def _is_safe_home_dir(h_norm, my_uid, check_owner=True):
         return False
     if check_owner and my_uid is not None:
         try:
-            return hp.lstat().st_uid == my_uid
+            return os.lstat(h_norm).st_uid == my_uid
         except OSError:
             return False
     return True
@@ -74,7 +74,7 @@ def _default_lora_cache(env=None, uid=None):
     h_norm = (src.get("HOME") or "").rstrip("/")
     hp = Path(h_norm) if h_norm else None
     if hp is not None and hp.is_absolute() and ".." not in hp.parts and not h_norm.startswith("//") and hp not in (Path("/"), Path("/tmp")) and not any(os.path.islink(str(p)) for p in (hp, *hp.parents)) and os.path.isdir(h_norm):
-        if uid is not None or my_uid is None or hp.lstat().st_uid == my_uid:
+        if uid is not None or my_uid is None or os.lstat(h_norm).st_uid == my_uid:
             return hp / ".cache" / "colab-nexus" / "voice_loras"
     return Path(f"/tmp/colab-nexus-voice-loras-{my_uid if my_uid is not None else 0}")
 
@@ -94,8 +94,45 @@ def resolve_lora_cache(env=None, create=False, uid=None):
         os.chmod(chain[-1], 0o700)
     return chain[-1]
 
+def _open_lock_nofollow(lock_path):
+    """以 O_NOFOLLOW + 0600 原子打开排他锁文件并校验普通文件与属主，阻断共享主机软链截断。"""
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (uid is not None and (st.st_uid != uid or (st.st_mode & 0o022) != 0)):
+            raise RuntimeError(f"锁文件类型、属主或权限异常: {lock_path}")
+        return os.fdopen(fd, "a+")
+    except BaseException:
+        os.close(fd); raise
+
+def _is_safe_train_root_candidate(cand, my_uid):
+    raw = str(cand or "").strip()
+    norm = raw.rstrip("/\\") if len(raw) > 1 else raw
+    p = PurePath(norm) if norm else None
+    if p is None or not p.is_absolute() or ".." in p.parts or norm.startswith("//") or norm in ("/", "/tmp") or any(os.path.islink(str(a)) for a in (p, *p.parents)):
+        return False
+    if os.path.exists(norm):
+        if not os.path.isdir(norm): return False
+        if my_uid is not None:
+            st = os.lstat(norm)
+            if st.st_uid != my_uid or (st.st_mode & 0o022) != 0: return False
+        return os.access(norm, os.W_OK)
+    par = str(p.parent)
+    return os.path.isdir(par) and not os.path.islink(par) and os.access(par, os.W_OK)
+
+def _resolve_train_root(env=None, uid=None):
+    """优先使用合法 NEXUS_TRAIN_ROOT 或可写的 /content/nexus_train，非 root 自有主机无权写 /content 时自动回退 $HOME/.cache/colab-nexus/train。"""
+    src, my_uid = (os.environ if env is None else env), (uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else None))
+    custom = (src.get("NEXUS_TRAIN_ROOT") or "").strip().rstrip("/")
+    if custom and _is_safe_train_root_candidate(custom, my_uid): return Path(custom)
+    if _is_safe_train_root_candidate("/content/nexus_train", my_uid): return Path("/content/nexus_train")
+    h_norm = (src.get("HOME") or "").strip().rstrip("/")
+    if _is_safe_home_dir(h_norm, my_uid, check_owner=(uid is None)): return Path(h_norm) / ".cache" / "colab-nexus" / "train"
+    return Path(f"/tmp/colab-nexus-train-{my_uid if my_uid is not None else 0}")
+
 _DEFAULT_LORA_CACHE = _default_lora_cache()
-LORA_CACHE, SRC_ROOT, SR = _DEFAULT_LORA_CACHE, Path("/content/nexus_train"), 24000
+LORA_CACHE, SRC_ROOT, SR = _DEFAULT_LORA_CACHE, _resolve_train_root(), 24000
 EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿️]")
 REPOS = {
     "voxcpm2": ("https://github.com/OpenBMB/VoxCPM.git", "300e4260b509066151d623dc9c0aa922cf82232b", "_voxcpm_src"),
@@ -180,18 +217,14 @@ def cmd_prep(job, args):
 
 def ensure_repo(model):
     url, commit, name = REPOS[model]
-    SRC_ROOT.mkdir(parents=True, exist_ok=True)
+    SRC_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     repo, marker = SRC_ROOT / name, SRC_ROOT / name / ".nexus_commit"
+    try: import fcntl
+    except ImportError: fcntl = None
+    lock_fh = _open_lock_nofollow(SRC_ROOT / f".{name}.lock") if fcntl is not None else None
     try:
-        import fcntl
-    except ImportError:
-        fcntl = None
-    lock_fh = open(str(SRC_ROOT / f".{name}.lock"), "a") if fcntl is not None else None
-    try:
-        if lock_fh is not None:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-        if marker.is_file() and marker.read_text().strip() == commit:
-            return repo
+        if lock_fh is not None: fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        if marker.is_file() and marker.read_text().strip() == commit: return repo
         tmp, git_env = Path(tempfile.mkdtemp(prefix=f"{name}.tmp-", dir=str(SRC_ROOT))), {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         try:
             run = lambda *a: subprocess.run(list(a), cwd=tmp, env=git_env, check=True, capture_output=True, text=True, timeout=600)
@@ -200,25 +233,19 @@ def ensure_repo(model):
             (tmp / ".nexus_commit").write_text(commit)
             bak = None
             if repo.exists() or repo.is_symlink():
-                bak = SRC_ROOT / f".{name}.bak-{os.getpid()}"
-                shutil.rmtree(bak, ignore_errors=True); repo.rename(bak)
-            try:
-                tmp.rename(repo)
+                bak = SRC_ROOT / f".{name}.bak-{os.getpid()}"; shutil.rmtree(bak, ignore_errors=True); repo.rename(bak)
+            try: tmp.rename(repo)
             except BaseException:
-                if bak is not None and bak.exists() and not repo.exists():
-                    bak.rename(repo)
+                if bak is not None and bak.exists() and not repo.exists(): bak.rename(repo)
                 raise
-            if bak is not None:
-                shutil.rmtree(bak, ignore_errors=True)
+            if bak is not None: shutil.rmtree(bak, ignore_errors=True)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True); raise
         return repo
     finally:
         if lock_fh is not None:
-            try:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-            finally:
-                lock_fh.close()
+            try: fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            finally: lock_fh.close()
 
 def find_model_dir(*names):
     my_uid, roots = (os.getuid() if hasattr(os, "getuid") else None), [CACHE]
@@ -235,39 +262,28 @@ def find_model_dir(*names):
 
 def resolve_job_audio(job, raw_audio):
     """严格校验清单音频相对路径：禁止绝对路径、路径穿越、软链逃逸，确保解析后严格落于任务目录内。"""
-    if not isinstance(raw_audio, str):
-        fail("训练清单包含非法音频路径类型")
-    rel = raw_audio.strip()
-    rel_p = Path(rel)
+    if not isinstance(raw_audio, str): fail("训练清单包含非法音频路径类型")
+    rel = raw_audio.strip(); rel_p = Path(rel)
     if not rel or "\x00" in rel or rel.startswith(("/", "\\")) or rel_p.is_absolute() or ".." in rel_p.parts:
         fail("训练清单包含越界或非法的音频路径")
     job_real, cur = Path(job).resolve(), Path(job)
     for part in rel_p.parts:
         cur = cur / part
-        if cur.is_symlink():
-            fail("训练清单音频路径包含非法符号链接")
+        if cur.is_symlink(): fail("训练清单音频路径包含非法符号链接")
     cand_real = cur.resolve()
-    try:
-        inside = os.path.commonpath([str(job_real), str(cand_real)]) == str(job_real)
-    except ValueError:
-        inside = False
-    if not inside or cand_real == job_real:
-        fail("训练清单包含越界或非法的音频路径")
+    try: inside = os.path.commonpath([str(job_real), str(cand_real)]) == str(job_real)
+    except ValueError: inside = False
+    if not inside or cand_real == job_real: fail("训练清单包含越界或非法的音频路径")
     return cand_real
 
 def parse_learning_rate(args, default, lo=1e-7, hi=1.0):
     """严格校验学习率为合理区间内的有限正数，阻断 NaN/Inf/非正/布尔值写入配置与命令。"""
     raw = args.get("learning_rate") if isinstance(args, dict) else None
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return float(default)
-    if isinstance(raw, bool):
-        fail("学习率必须是合理区间内的有限正数")
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        fail("学习率必须是合理区间内的有限正数")
-    if not math.isfinite(val) or val < lo or val > hi:
-        fail("学习率必须是合理区间内的有限正数")
+    if raw is None or (isinstance(raw, str) and not raw.strip()): return float(default)
+    if isinstance(raw, bool): fail("学习率必须是合理区间内的有限正数")
+    try: val = float(raw)
+    except (TypeError, ValueError): fail("学习率必须是合理区间内的有限正数")
+    if not math.isfinite(val) or val < lo or val > hi: fail("学习率必须是合理区间内的有限正数")
     return val
 
 def proc_alive(job):
@@ -277,8 +293,7 @@ def proc_alive(job):
         runner, quoted_runner = str(job / "runner.sh"), shlex.quote(str(job / "runner.sh"))
         owns = "nexus_train_job" in argv and (runner in argv or any(f"bash {quoted_runner} nexus_train_job" in arg or f'bash "{runner}" nexus_train_job' in arg for arg in argv))
         return pid if owns and group_member(pid, pid) is not None else 0
-    except Exception:
-        return 0
+    except Exception: return 0
 
 def group_member(pid, group):
     """返回独立训练会话中活进程的启动时刻，排除僵尸/已死及截断 stat 行。"""
@@ -292,25 +307,18 @@ def live_group(group):
     return {e.name: born for e in Path("/proc").iterdir() if e.name.isdigit() and (born := group_member(e.name, group)) is not None}
 
 def stop_members(ticket, allow_relay=False):
-    if not ticket or ticket["boot"] != Path("/proc/sys/kernel/random/boot_id").read_text():
-        return {}
+    if not ticket or ticket["boot"] != Path("/proc/sys/kernel/random/boot_id").read_text(): return {}
     members = live_group(ticket["group"])
-    if not members:
-        return {}
+    if not members: return {}
     known = ticket.get("members") or {}
-    if any(known.get(pid) == born for pid, born in members.items()):
-        return members
-    if allow_relay and (borns := [b for b in known.values() if isinstance(b, int)]) and all(born >= min(borns) for born in members.values()):
-        return members
+    if any(known.get(pid) == born for pid, born in members.items()): return members
+    if allow_relay and (borns := [b for b in known.values() if isinstance(b, int)]) and all(born >= min(borns) for born in members.values()): return members
     raise RuntimeError("无法核实当前进程组是否仍属于原训练任务")
 
 def write_json_atomic(path, obj):
-    p = Path(path)
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(json.dumps(obj)); tmp.replace(p)
-    except BaseException:
-        tmp.unlink(missing_ok=True); raise
+    p = Path(path); tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try: tmp.write_text(json.dumps(obj)); tmp.replace(p)
+    except BaseException: tmp.unlink(missing_ok=True); raise
 
 def write_stop_ticket(job, ticket):
     write_json_atomic(job / "stop_requested", ticket)
@@ -364,7 +372,7 @@ def stop_stage(job, stage, token):
     if stage not in ("prep", "export") or not re.fullmatch("[a-zA-Z0-9-]{1,64}", token):
         fail("无法核对原任务的阶段标识")
     prefix = job / f".{stage}-{token}"
-    with open(str(prefix) + ".lock", "a") as lock:
+    with _open_lock_nofollow(str(prefix) + ".lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX); Path(str(prefix) + ".cancel").touch()
         marker = Path(str(prefix) + ".json")
         if not marker.exists():
@@ -379,7 +387,7 @@ def run_stage(job, stage, token, script):
     if stage not in ("prep", "export") or not re.fullmatch("[a-zA-Z0-9-]{1,64}", token):
         fail("阶段参数无效")
     prefix = job / f".{stage}-{token}"
-    with open(str(prefix) + ".lock", "a") as lock:
+    with _open_lock_nofollow(str(prefix) + ".lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if Path(str(prefix) + ".cancel").exists():
             fail("该任务已取消")
@@ -422,16 +430,12 @@ def load_manifest(job):
 @contextlib.contextmanager
 def train_lock(job):
     """对训练启动与取消路径加排他文件锁，阻断依赖安装窗口的取消屏障竞态。"""
-    try:
-        import fcntl
-    except ImportError:
-        yield; return
-    with open(str(job / ".train.lock"), "a") as lock:
+    try: import fcntl
+    except ImportError: yield; return
+    with _open_lock_nofollow(job / ".train.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+        try: yield
+        finally: fcntl.flock(lock, fcntl.LOCK_UN)
 
 def train_cancelled(job):
     return (job / ".train.cancel").exists() or (job / "stop_requested").exists()

@@ -306,6 +306,16 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 		return fmt.Sprintf("显卡架构不兼容拦截：%s 非 Blackwell 架构，硬件不支持 NVFP4 量化格式（L4/A100/H100 请改选 INT8-convrot / FP8 / GGUF Q4/IQ4 档位）", gpuType)
 	}
 	if isBelowSM80GPU(gpuType) {
+		// 顶层拦截全部 SGLang Omni / vLLM Omni 高并发语音配方（无论 FP8 还是 BF16），
+		// 与远端 multimodal_audio_setup.sh 的 Compute Capability >= 8.0 硬拦截完全对齐，彻底堵死 T4 漏放行。
+		var wf map[string]any
+		if rec != nil {
+			wf = rec.WorkflowJSON
+		}
+		audioBackend := strings.ToLower(strings.TrimSpace(extractStringParam(params, wf, "audio_backend", "")))
+		if isSGLangOmniPipelineOrModel(targetModel, params, wf) || audioBackend == "sglang-omni" || audioBackend == "vllm-omni" {
+			return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 SGLang Omni / vLLM Omni 高并发语音引擎（需 Compute Capability >= 8.0），请换用 L4-24GB/A100/G4 显卡或改选 T4 兼容档位", gpuType)
+		}
 		if isVLLMEngine {
 			if kvDtype == "fp8" {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 vLLM FP8 键值缓存，请改用 auto 原精度或换用 L4-24GB/A100/G4 显卡", gpuType)
@@ -317,11 +327,7 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 vLLM FP8 量化（且新版 vLLM 已移除 bitsandbytes 降级路径），建议改选 GGUF 量化模型、切换 fp16 精度或换用 L4-24GB/A100/G4 显卡", gpuType)
 			}
 		} else if strings.EqualFold(cleanQuant, "fp8") || strings.EqualFold(quantTag, "fp8") {
-			audioBackend := ""
-			if rec != nil {
-				audioBackend = strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "audio_backend", "")))
-			}
-			if audioBackend == "vllm-omni" || audioBackend == "sglang-omni" || strings.Contains(strings.ToLower(targetModel), "-fp8") {
+			if strings.Contains(strings.ToLower(targetModel), "-fp8") {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 FP8 加速内核，请换用 L4-24GB/A100/G4 显卡或改选 T4 兼容档位", gpuType)
 			}
 		}
@@ -383,8 +389,10 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	var targetModel string
 	var isVLLMEngine bool
 	vllmUtil := VLLMDefaultMemUtil
+	hasExplicitVLLMUtil := false
 	if req.GPUMemoryUtilization > 0.05 && req.GPUMemoryUtilization <= 0.99 {
 		vllmUtil = roundTo(req.GPUMemoryUtilization, 4)
+		hasExplicitVLLMUtil = true
 	}
 
 	if useRecipeBaseline {
@@ -396,7 +404,13 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		targetModel = resolveModelName(*rec, recipeParams)
 		isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
 		if isVLLMEngine {
-			vllmUtil = resolveVLLMMemUtil(*rec, recipeParams)
+			if explicitUtil, ok := parseExplicitVLLMMemUtil(recipeParams, rec.WorkflowJSON); ok {
+				vllmUtil = explicitUtil
+				hasExplicitVLLMUtil = true
+			} else {
+				vllmUtil = VLLMDefaultMemUtil
+				hasExplicitVLLMUtil = false
+			}
 		}
 	} else {
 		bytesFactor, quantKey := resolveQuantBytesFactor(req.Quantization)
@@ -442,8 +456,15 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		limitRatio := VRAMHardLimitRatio
 		limitLabel := "92% 安全上限"
 		if isVLLMEngine {
-			limitRatio = vllmUtil
-			limitLabel = fmt.Sprintf("vLLM %.0f%% 显存池上限", vllmUtil*100.0)
+			if hasExplicitVLLMUtil {
+				limitRatio = vllmUtil
+				limitLabel = fmt.Sprintf("vLLM %.0f%% 显存池上限", vllmUtil*100.0)
+			} else {
+				// 空卡未显式指定 gpu_memory_utilization 时与实际部署门禁（node_selection.go）严格对齐至 92% 安全线，
+				// 90%~92% 紧凑区间标为 tight 并在部署时自动提池至 0.95，消除前后端口径分裂。
+				limitRatio = VRAMHardLimitRatio
+				limitLabel = "空卡 vLLM 92% 安全上限（90%~92% 自动提池至 0.95）"
+			}
 		}
 		safeLimit := usableVRAM * limitRatio
 		archBlock := checkGPUArchitectureBlock(tier.GPUType, rec, recipeParams, targetModel, isVLLMEngine, req.Quantization)
@@ -459,6 +480,10 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			status = "blocked"
 			reason = fmt.Sprintf("预计显存 %.2f GB 超出 %s 真机物理%s（%.2f / %.2f GiB），存在爆显存风险，硬拦截",
 				tierRequired, tier.GPUType, limitLabel, safeLimit, usableVRAM)
+		case isVLLMEngine && !hasExplicitVLLMUtil && tierRequired > usableVRAM*VLLMDefaultMemUtil:
+			status = "tight"
+			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 处于空卡紧凑区（90%%~92%%，剩余 %.2f / %.2f GiB），部署时将自动提池至 0.95", percent, headroom, usableVRAM)
+			safeAlts = append(safeAlts, tier.GPUType)
 		case tierRequired > usableVRAM*VRAMTightRatio:
 			status = "tight"
 			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 偏紧（剩余 %.2f / %.2f GiB），建议降低上下文或启用量化", percent, headroom, usableVRAM)

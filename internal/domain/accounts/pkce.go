@@ -193,6 +193,7 @@ func (s *Service) startOAuthPKCE(ctx context.Context, input PKCEStartInputBody, 
 		if clientErr != nil {
 			return nil, clientErr
 		}
+		defer closeIdleIfSupported(oauthClient)
 		authURL, err = oauthClient.BuildAuthURL(state, pkcePair.CodeChallenge, cleanEmail)
 		if err != nil {
 			return nil, err
@@ -399,6 +400,7 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 		if clientErr != nil {
 			return nil, clientErr
 		}
+		defer closeIdleIfSupported(oauthClient)
 		tok, exErr := oauthClient.ExchangeCode(ctx, code, verifier)
 		if exErr != nil {
 			return nil, fmt.Errorf("%w：谷歌授权换证失败，请重新发起授权", ErrInvalidInput)
@@ -621,6 +623,7 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 	if err != nil {
 		return "", false, err
 	}
+	defer closeIdleIfSupported(oauthClient)
 	refreshed, err := oauthClient.RefreshToken(ctx, refreshTok, creds.TokenURI, effectiveClientID, effectiveClientSecret)
 	if err != nil {
 		return "", false, err

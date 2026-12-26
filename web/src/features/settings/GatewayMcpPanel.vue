@@ -7,6 +7,7 @@ import { ArrowRight, Bot, KeyRound, Lock, RefreshCw, ShieldAlert, ShieldCheck, S
 import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import { safeSession } from "@/shared/utils/safeStorage";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskSensitive } from "@/shared/utils/format";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -143,8 +144,8 @@ const activeClientMeta = computed(
   () => MCP_CLIENT_TABS.find((t) => t.id === activeClient.value) ?? MCP_CLIENT_TABS[0]
 );
 
-function buildClientConfigObject(authValue: string): Record<string, unknown> {
-  const url = effectiveEndpoint.value;
+function buildClientConfigObject(authValue: string, endpointUrl = effectiveEndpoint.value): Record<string, unknown> {
+  const url = endpointUrl;
   const authHeader = `Bearer ${authValue}`;
   if (activeClient.value === "claude") {
     return {
@@ -209,10 +210,17 @@ function buildClientConfigObject(authValue: string): Record<string, unknown> {
 
 const effectiveKey = computed(() => customApiKey.value.trim() || KEY_PLACEHOLDER);
 
+const displayEndpoint = computed(() => maskSensitive(effectiveEndpoint.value, ui.privacyMask, 12, 6));
 const displayKey = computed(() => ui.privacyMask && customApiKey.value.trim() ? "••••••••" : effectiveKey.value);
-const displayConfig = computed(() => JSON.stringify(buildClientConfigObject(displayKey.value), null, 2));
+const displayConfig = computed(() =>
+  JSON.stringify(
+    buildClientConfigObject(displayKey.value, ui.privacyMask ? displayEndpoint.value : effectiveEndpoint.value),
+    null,
+    2
+  )
+);
 const mcpConfigJson = computed(() =>
-  JSON.stringify(buildClientConfigObject(effectiveKey.value), null, 2)
+  JSON.stringify(buildClientConfigObject(effectiveKey.value, effectiveEndpoint.value), null, 2)
 );
 
 const mcpTools = computed(() => mcpSnippetQuery.data.value?.tools ?? []);
@@ -323,8 +331,11 @@ const writeControlTools = computed(() => {
             </div>
           </div>
           <div class="mcp-endpoint">
-            <span class="min-w-0 break-all font-mono font-semibold text-sky-700 dark:text-sky-400">
-              {{ effectiveEndpoint }}
+            <span
+              class="min-w-0 break-all font-mono font-semibold text-sky-700 dark:text-sky-400"
+              :title="ui.privacyMask ? undefined : effectiveEndpoint"
+            >
+              {{ displayEndpoint }}
             </span>
             <CopyButton
               :text="effectiveEndpoint"
@@ -454,13 +465,13 @@ const writeControlTools = computed(() => {
           </div>
           <div class="space-y-0.5">
             <div class="text-nexus-muted">端点地址（URL）</div>
-            <div class="truncate font-mono font-semibold text-sky-700 dark:text-sky-400" :title="effectiveEndpoint">
-              {{ effectiveEndpoint }}
+            <div class="truncate font-mono font-semibold text-sky-700 dark:text-sky-400" :title="ui.privacyMask ? undefined : effectiveEndpoint">
+              {{ displayEndpoint }}
             </div>
           </div>
           <div class="space-y-0.5">
             <div class="text-nexus-muted">请求头（Headers）</div>
-            <div class="truncate font-mono text-nexus-text" :title="`Authorization: Bearer ${displayKey}`">
+            <div class="truncate font-mono text-nexus-text" :title="ui.privacyMask ? undefined : `Authorization: Bearer ${displayKey}`">
               Authorization: Bearer {{ displayKey }}
             </div>
           </div>

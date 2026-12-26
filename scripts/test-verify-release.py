@@ -362,6 +362,28 @@ class Verification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "trimpath"):
             vr.check_go_buildinfo(vr.AMD64, legacy_data, "2.1.0", previous=False)
 
+    def test_s84_bug03_verify_release_rescans_source_archive_for_secrets(self):
+        secret_cases = (
+            ("tail-bypass-sk-nexus", b"k = 'sk-nexus-" + b"AbCdEf1234567890GhIjKlMn_12'\n"),
+            ("google-oauth-secret", b"s = 'GOCSPX-" + b"9kL2mN4pQ6rS8tU0vW2xY4zA6bC8'\n"),
+            ("pg-dsn-with-pass", b"url = 'postgres://" + b"nexus:RealPass9876@db.prod:5432/app'\n"),
+            (
+                "encrypted-privkey",
+                b"-----BEGIN " + b"ENCRYPTED PRIVATE KEY-----\n" + (b"M" * 68 + b"\n") * 2 + b"-----END " + b"ENCRYPTED PRIVATE KEY-----\n",
+            ),
+        )
+        for label, payload in secret_cases:
+            with self.subTest(label=label):
+                folder = self.root / ("s84-secret-" + label)
+                release(folder, self.version, 2)
+                with zipfile.ZipFile(folder / vr.SOURCE, "a") as archive:
+                    zi = zipfile.ZipInfo(f"colab-fleet-{self.version}/scripts/leaked.py")
+                    zi.external_attr = (stat.S_IFREG | 0o644) << 16
+                    archive.writestr(zi, payload)
+                write_manifest(folder)
+                with self.assertRaisesRegex(ValueError, "敏感|凭据|私钥"):
+                    vr.verify(folder, self.version)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

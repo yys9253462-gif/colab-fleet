@@ -685,14 +685,11 @@ func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Ha
 			next.ServeHTTP(w, r)
 			return
 		}
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Add("Vary", "Origin")
-		}
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if r.Method == http.MethodOptions {
 			allow := v1AllowedMethodsForPath(r.URL.Path)
 			w.Header().Set("Allow", allow)
-			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if origin != "" {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
 				w.Header().Set("Access-Control-Allow-Methods", allow)
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version, X-Request-ID")
@@ -702,6 +699,16 @@ func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Ha
 				w.Header().Add("Vary", "Access-Control-Request-Headers")
 			}
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Add("Vary", "Origin")
+		}
+		// 免密钥只读图片文件直出路由采用 128 位随机能力令牌访问，不走网关密钥鉴权，
+		// 必须脱离无效密钥暴力破解 20 槽并发限流器，避免画廊并行加载图片误伤同源 /v1/* 正常接口返 429。
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/v1/images/files/") {
+			next.ServeHTTP(w, r)
 			return
 		}
 		if a.v1KeyLimiter == nil {

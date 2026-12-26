@@ -54,17 +54,32 @@ def _is_reparse_or_link(path: Path) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
-def compute_go_zip_dirhash(zip_path: Path) -> str:
-    """按 Go 官方 dirhash.Hash1 规范重算模块 ZIP 目录哈希，跳过 '/' 结尾的目录条目。"""
+def inspect_go_module_zip(zip_path: Path, version: str | None = None) -> tuple[str, list[tuple[str, bytes]]]:
+    """单趟读取 Go 模块 ZIP：按 dirhash.Hash1 规范重算目录哈希（跳过 '/' 目录条目），并按需同步提取法律声明文本。"""
     hashes = hashlib.sha256()
+    legal_files: list[tuple[str, bytes]] = []
+    ver_marker = f"@{version}/" if version is not None else None
     with zipfile.ZipFile(zip_path) as module:
         for member in sorted(module.namelist()):
             if member.endswith("/"):
                 continue
+            parts = member.split(ver_marker, 1) if ver_marker is not None else ()
+            capture_legal = len(parts) == 2 and is_legal_file(parts[1])
             with module.open(member) as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if capture_legal:
+                    data = stream.read()
+                    digest = hashlib.sha256(data).hexdigest()
+                    legal_files.append((parts[1], data))
+                else:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
             hashes.update(f"{digest}  {member}\n".encode())
-    return "h1:" + base64.b64encode(hashes.digest()).decode()
+    return "h1:" + base64.b64encode(hashes.digest()).decode(), legal_files
+
+
+def compute_go_zip_dirhash(zip_path: Path) -> str:
+    """按 Go 官方 dirhash.Hash1 规范重算模块 ZIP 目录哈希，跳过 '/' 结尾的目录条目。"""
+    dirhash, _ = inspect_go_module_zip(zip_path)
+    return dirhash
 
 
 def add(archive, name, data, compressed=True):
@@ -132,16 +147,12 @@ def collect_go(archive, buf, build_dir):
             raise RuntimeError(f"源码、go.sum 与发行程序的版本不一致 {name}@{version}")
         src = Path(item["Zip"])
         buf.append(f"\nGo 模块 {name} {version}\nhttps://pkg.go.dev/{name}@{version}\n{expected}\n")
-        with zipfile.ZipFile(src) as module:
-            # 重算 Go 官方 h1 目录哈希，保证附件复制的实际字节对应 go.sum，并跳过目录条目。
-            if compute_go_zip_dirhash(src) != expected:
-                raise RuntimeError(f"模块缓存校验失败 {name}@{version}")
-            for member in sorted(module.namelist()):
-                if member.endswith("/"):
-                    continue
-                parts = member.split(f"@{version}/", 1)
-                if len(parts) == 2 and is_legal_file(parts[1]):
-                    notice(buf, parts[1], module.read(member))
+        # 单趟打开模块 ZIP，同时重算 Go 官方 h1 目录哈希并提取法律声明，避免重复解压读取。
+        actual_hash, legal_files = inspect_go_module_zip(src, version)
+        if actual_hash != expected:
+            raise RuntimeError(f"模块缓存校验失败 {name}@{version}")
+        for legal_name, legal_data in legal_files:
+            notice(buf, legal_name, legal_data)
         add(archive, f"go-modules/{name}@{version}.zip", src, compressed=False)
     return len(modules)
 

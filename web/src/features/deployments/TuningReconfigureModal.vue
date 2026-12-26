@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nodeBudget } from "../recipes/vramEstimate";
-// 全四大模态免重启热调优与保密钥原位重建双页签弹窗（补齐 4K/8K~1M 上下文、重配显存红绿灯预检、严守后端真实量化选项与跨模态字段隔离）
-import { computed, reactive, ref, watch } from "vue";
+// 全四大模态免重启热调优与保密钥原位重建双页签弹窗（补齐 4K/8K~1M 上下文、视觉/缓存/显存池参数同步、vLLM 混部显存门禁对齐、严守后端真实量化选项与跨模态字段隔离）
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import {
   AlertTriangle,
   ChevronDown,
@@ -24,8 +24,11 @@ import { audioCapabilities, deploymentAudioProtocol, validSpeaker } from "../pla
 import {
   CONTEXT_PRESETS,
   VRAM_SAFE_FRACTION,
+  evaluateVramGuard,
+  formatAdvancedOptionLabel,
   formatQuantLabel,
-  matchesContextPreset
+  matchesContextPreset,
+  parseExplicitVllmMemUtil
 } from "../recipes/vramEstimate";
 import { describeEstimate, useVramMatrix } from "../recipes/useVramMatrix";
 import { CLOUD_DISK_SAFE_LIMIT_GB, evaluateDiskBudget, isSshNode } from "../recipes/nodeSource";
@@ -34,6 +37,14 @@ type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type RuntimeTuningConfig = components["schemas"]["RuntimeTuningConfig"];
 type ReconfigureRes = components["schemas"]["DeploymentReconfigureResponse"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
+type RecipeOut = components["schemas"]["RecipeOut"];
+
+interface ExtractedParamOption {
+  key: string;
+  label?: string;
+  options?: string[];
+  default?: unknown;
+}
 
 const CHAT_PRESETS = [
   { k: "coding" as const, t: "精准写代码", s: "低温 · 开深思" },
@@ -126,10 +137,86 @@ const realQuantOptions = computed<string[]>(() => {
   return cleaned;
 });
 
+const isVllmDeployment = computed(() => (props.deployment?.engine_type || "").trim().toLowerCase() === "vllm");
+
+const recipeDetail = ref<RecipeOut | null>(null);
+let recipeFetchCtrl: AbortController | null = null;
+
+function cancelRecipeFetch(): void {
+  if (recipeFetchCtrl) {
+    recipeFetchCtrl.abort();
+    recipeFetchCtrl = null;
+  }
+}
+
+onBeforeUnmount(() => {
+  cancelRecipeFetch();
+});
+
+const recipeExtractedParams = computed<ExtractedParamOption[]>(() => {
+  const raw = recipeDetail.value?.extracted_params;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      key: String(item.key || ""),
+      label: typeof item.label === "string" ? item.label : undefined,
+      options: Array.isArray(item.options) ? item.options.map(String) : undefined,
+      default: item.default
+    }))
+    .filter((p) => Boolean(p.key));
+});
+
+const reconfigQuant = ref("");
+const reconfigCtx = ref<number | null>(null);
+const reconfigVisionMode = ref("");
+const reconfigKvCacheDtype = ref("");
+const reconfigUncensoredLora = ref("");
+const reconfigGpuMemUtil = ref<string | number>("");
+const reconfigGpuLayers = ref<string | number>("");
+const gpuLayersParamKey = ref("gpu_layers");
+
+const origQuant = ref("");
+const origCtx = ref<number | null>(null);
+const origVisionMode = ref("");
+const origKvCacheDtype = ref("");
+const origUncensoredLora = ref("");
+const origGpuMemUtil = ref("");
+const origGpuLayers = ref("");
+
+const visionModeOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "vision_mode")?.options;
+  const base = declared && declared.length > 0 ? declared : origVisionMode.value ? ["off", "on"] : [];
+  if (origVisionMode.value && !base.includes(origVisionMode.value)) {
+    return [...base, origVisionMode.value];
+  }
+  return base;
+});
+
+const kvCacheDtypeOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "kv_cache_dtype")?.options;
+  const base = declared && declared.length > 0 ? declared : origKvCacheDtype.value ? ["fp8", "nvfp4", "auto"] : [];
+  if (origKvCacheDtype.value && !base.includes(origKvCacheDtype.value)) {
+    return [...base, origKvCacheDtype.value];
+  }
+  return base;
+});
+
+const supportsGpuLayersReconfig = computed(() =>
+  Boolean(origGpuLayers.value) ||
+  recipeExtractedParams.value.some((p) => p.key === "gpu_layers" || p.key === "n_gpu_layers" || p.key === "ngl")
+);
+
 const hasReconfigureTab = computed(() => {
   const dep = props.deployment;
   if (!dep || protocol.value !== "openai-chat") return false;
-  return Boolean(dep.context_param_key || (dep.quant_param_key && realQuantOptions.value.length > 0));
+  return Boolean(
+    dep.context_param_key ||
+    (dep.quant_param_key && realQuantOptions.value.length > 0) ||
+    visionModeOptions.value.length > 0 ||
+    kvCacheDtypeOptions.value.length > 0 ||
+    isVllmDeployment.value
+  );
 });
 
 const isMiniMaxH3 = computed(() => /minimax[-_]?h3/i.test(props.deployment?.model_name || ""));
@@ -156,20 +243,81 @@ watch(
   { flush: "sync" }
 );
 
-const reconfigQuant = ref("");
-const reconfigCtx = ref<number | null>(null);
-const origQuant = ref("");
-const origCtx = ref<number | null>(null);
+function parseLocalMemUtil(raw: unknown): number | null {
+  if (typeof parseExplicitVllmMemUtil === "function") {
+    return parseExplicitVllmMemUtil({ gpu_memory_utilization: raw }, recipeDetail.value?.workflow_json);
+  }
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0.05 && n <= 0.99 ? n : null;
+}
+
+const effectiveReconfigMemUtil = computed<number | null>(() => {
+  if (!isVllmDeployment.value) return null;
+  const clean = String(reconfigGpuMemUtil.value ?? "").trim();
+  if (clean !== "") {
+    const n = Number(clean);
+    return Number.isFinite(n) && n > 0.05 && n <= 0.99 ? n : null;
+  }
+  return parseLocalMemUtil(undefined);
+});
+
+function formatReconfigOption(key: string, opt: string): string {
+  return typeof formatAdvancedOptionLabel === "function" ? formatAdvancedOptionLabel(key, opt) : opt;
+}
+
+watch(
+  () => [props.open, activeTab.value, props.deployment?.recipe_id] as const,
+  async ([isOpen, tab, recipeId]) => {
+    cancelRecipeFetch();
+    if (!isOpen || tab !== "reconfigure" || !recipeId) return;
+    if (recipeDetail.value?.id === recipeId) return;
+    const ctrl = new AbortController();
+    recipeFetchCtrl = ctrl;
+    try {
+      const detail = await apiFetch<RecipeOut>(`/api/recipes/${encodeURIComponent(recipeId)}`, { signal: ctrl.signal });
+      if (!ctrl.signal.aborted && detail && detail.id === recipeId) {
+        recipeDetail.value = detail;
+        // 配方声明了视觉模式或键值缓存精度且原部署未显式落键时，按配方默认值补齐预检显示
+        const wf = (detail.workflow_json || {}) as Record<string, unknown>;
+        if (!reconfigVisionMode.value && typeof wf.vision_mode === "string" && wf.vision_mode.trim()) {
+          origVisionMode.value = wf.vision_mode.trim().toLowerCase();
+          reconfigVisionMode.value = origVisionMode.value;
+        }
+        if (!reconfigKvCacheDtype.value && typeof wf.kv_cache_dtype === "string" && wf.kv_cache_dtype.trim()) {
+          origKvCacheDtype.value = wf.kv_cache_dtype.trim().toLowerCase();
+          reconfigKvCacheDtype.value = origKvCacheDtype.value;
+        }
+      }
+    } catch {
+      /* 配方详情拉取失败不影响基于部署现存参数的显存预检与重配 */
+    } finally {
+      if (recipeFetchCtrl === ctrl) recipeFetchCtrl = null;
+    }
+  }
+);
 
 const estimateRequest = computed(() => {
   const dep = props.deployment;
   if (!props.open || activeTab.value !== "reconfigure" || !hasReconfigureTab.value || !dep) return null;
+  const visionRaw = reconfigVisionMode.value.trim().toLowerCase();
+  const kvRaw = reconfigKvCacheDtype.value.trim().toLowerCase();
+  const loraRaw = reconfigUncensoredLora.value.trim().toLowerCase();
+  const memUtil = effectiveReconfigMemUtil.value;
+  const gpuLayersClean = String(reconfigGpuLayers.value ?? "").trim();
+  const gpuLayersNum = gpuLayersClean ? Number(gpuLayersClean) : NaN;
   return {
     recipe_id: dep.recipe_id,
     model_id: dep.model_name,
     reconfigure_deployment_id: dep.id,
     context_length: reconfigCtx.value || undefined,
     quantization: reconfigQuant.value || undefined,
+    ...(visionRaw === "on" || visionRaw === "off" ? { vision_mode: visionRaw } : {}),
+    ...(kvRaw ? { kv_cache_dtype: kvRaw } : {}),
+    ...(loraRaw === "on" || loraRaw === "off" ? { uncensored_lora: loraRaw } : {}),
+    ...(memUtil !== null ? { gpu_memory_utilization: memUtil } : {}),
+    ...(Number.isFinite(gpuLayersNum) && gpuLayersNum > 0 ? { gpu_layers: Math.round(gpuLayersNum) } : {}),
     include_node_capacity: true
   };
 });
@@ -210,13 +358,61 @@ const reconfigVramCheck = computed(() => {
   const capacity = reconfigNodeCapacity.value;
   if (!response || !capacity || capacity.total_vram_gb <= 0) return null;
   const total = capacity.total_vram_gb;
-  const required = currentBudget.value.required + capacity.occupied_vram_gb;
-  const limit = total * VRAM_SAFE_FRACTION;
-  const level = hardwareBlocked.value || required > limit ? "blocked" : required > total * 0.78 ? "tight" : "safe";
-  const note = level === "blocked" ? "超出安全线" : level === "tight" ? "显存紧凑" : "显存充足";
-  const text = hardwareBlocked.value || `${describeEstimate(response)} ${currentBudget.value.required} GB，同卡其他占用 ${capacity.occupied_vram_gb.toFixed(2)} GB。${note}（安全线 ${limit.toFixed(2)} GB）`;
+  const modelNeed = currentBudget.value.required;
+  const occupied = Math.max(0, capacity.occupied_vram_gb || 0);
+  const guard = typeof evaluateVramGuard === "function"
+    ? evaluateVramGuard({
+        totalVramGb: total,
+        requiredVramGb: modelNeed,
+        occupiedVramGb: occupied,
+        isVllm: isVllmDeployment.value,
+        explicitVllmMemUtil: effectiveReconfigMemUtil.value
+      })
+    : {
+        ok: modelNeed + occupied <= total * VRAM_SAFE_FRACTION,
+        poolBlocked: false,
+        poolRequiredExceeded: false,
+        poolFreeInsufficient: false,
+        safeLimitExceeded: modelNeed + occupied > total * VRAM_SAFE_FRACTION,
+        safeLinePercent: 92,
+        safeLineLabel: "92% 安全红线",
+        physicalSafeLimitGb: total * VRAM_SAFE_FRACTION,
+        effectiveLimitGb: total * VRAM_SAFE_FRACTION,
+        vllmPoolUtil: null,
+        vllmPoolBudgetGb: null,
+        freePhysicalGb: Math.max(0, total - occupied),
+        totalRequiredGb: modelNeed + occupied,
+        tight: modelNeed + occupied <= total * VRAM_SAFE_FRACTION && (modelNeed + occupied) / total > 0.78
+      };
+  const required = guard.totalRequiredGb;
+  const level = hardwareBlocked.value || !guard.ok ? "blocked" : guard.tight ? "tight" : "safe";
+  let text = hardwareBlocked.value || "";
+  if (!text) {
+    if (guard.poolBlocked && guard.vllmPoolBudgetGb !== null && guard.vllmPoolUtil !== null) {
+      const poolPct = Math.round(guard.vllmPoolUtil * 100);
+      if (guard.poolRequiredExceeded) {
+        text = `${describeEstimate(response)} ${modelNeed} GB，超过 vLLM 显存池上限 ${guard.vllmPoolBudgetGb.toFixed(2)} GB（${poolPct}%），同卡其他占用 ${occupied.toFixed(2)} GB。请降低参数或调整显存池利用率`;
+      } else {
+        text = `vLLM 混部显存池不足：需独占 ${guard.vllmPoolBudgetGb.toFixed(2)} GB 显存池（${poolPct}%），扣除同卡其他占用 ${occupied.toFixed(2)} GB 后仅剩 ${guard.freePhysicalGb.toFixed(2)} GB（请调低显存池利用率或勾选强制覆盖）`;
+      }
+    } else {
+      const note = level === "blocked" ? "超出安全线" : level === "tight" ? "显存紧凑" : "显存充足";
+      const limitLabel = guard.vllmPoolUtil !== null && occupied === 0
+        ? `vLLM 显存池上限 ${guard.effectiveLimitGb.toFixed(2)} GB，${Math.round(guard.vllmPoolUtil * 100)}%`
+        : `安全线 ${guard.effectiveLimitGb.toFixed(2)} GB`;
+      text = `${describeEstimate(response)} ${modelNeed} GB，同卡其他占用 ${occupied.toFixed(2)} GB。${note}（${limitLabel}）`;
+    }
+  }
   const percent = Math.round((required / total) * 1000) / 10;
-  return { level, text, total, required, percent };
+  return {
+    level,
+    text,
+    total,
+    required,
+    percent,
+    safeLinePercent: guard.safeLinePercent,
+    safeLineLabel: guard.safeLineLabel
+  };
 });
 const reconfigVramExceeded = computed(() => !hardwareBlocked.value && reconfigVramCheck.value?.level === "blocked");
 const reconfigDiskExceeded = computed(() => !hardwareBlocked.value && Boolean(reconfigDiskCheck.value?.exceeds));
@@ -263,8 +459,36 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
   origQuant.value = dep.quant_param_key && params[dep.quant_param_key] ? String(params[dep.quant_param_key]) : "";
   origCtx.value =
     dep.context_param_key && Number(params[dep.context_param_key]) > 0 ? Number(params[dep.context_param_key]) : null;
+  origVisionMode.value = typeof params.vision_mode === "string" ? params.vision_mode.trim().toLowerCase() : "";
+  origKvCacheDtype.value = typeof params.kv_cache_dtype === "string" ? params.kv_cache_dtype.trim().toLowerCase() : "";
+  origUncensoredLora.value = typeof params.uncensored_lora === "string" ? params.uncensored_lora.trim().toLowerCase() : "";
+  origGpuMemUtil.value =
+    params.gpu_memory_utilization !== undefined && params.gpu_memory_utilization !== null && String(params.gpu_memory_utilization).trim() !== ""
+      ? String(params.gpu_memory_utilization).trim()
+      : "";
+  if (params.gpu_layers !== undefined && params.gpu_layers !== null && String(params.gpu_layers).trim() !== "") {
+    gpuLayersParamKey.value = "gpu_layers";
+    origGpuLayers.value = String(params.gpu_layers).trim();
+  } else if (params.n_gpu_layers !== undefined && params.n_gpu_layers !== null && String(params.n_gpu_layers).trim() !== "") {
+    gpuLayersParamKey.value = "n_gpu_layers";
+    origGpuLayers.value = String(params.n_gpu_layers).trim();
+  } else if (params.ngl !== undefined && params.ngl !== null && String(params.ngl).trim() !== "") {
+    gpuLayersParamKey.value = "ngl";
+    origGpuLayers.value = String(params.ngl).trim();
+  } else {
+    gpuLayersParamKey.value = "gpu_layers";
+    origGpuLayers.value = "";
+  }
   reconfigQuant.value = origQuant.value;
   reconfigCtx.value = origCtx.value;
+  reconfigVisionMode.value = origVisionMode.value;
+  reconfigKvCacheDtype.value = origKvCacheDtype.value;
+  reconfigUncensoredLora.value = origUncensoredLora.value;
+  reconfigGpuMemUtil.value = origGpuMemUtil.value;
+  reconfigGpuLayers.value = origGpuLayers.value;
+  if (recipeDetail.value?.id !== dep.recipe_id) {
+    recipeDetail.value = null;
+  }
   forceOverrideReconfig.value = false;
 }
 
@@ -340,7 +564,15 @@ function numOrUndef(raw: string | number): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-const reconfigDirty = computed(() => reconfigQuant.value !== origQuant.value || reconfigCtx.value !== origCtx.value);
+const reconfigDirty = computed(
+  () =>
+    reconfigQuant.value !== origQuant.value ||
+    reconfigCtx.value !== origCtx.value ||
+    reconfigVisionMode.value !== origVisionMode.value ||
+    reconfigKvCacheDtype.value !== origKvCacheDtype.value ||
+    String(reconfigGpuMemUtil.value ?? "").trim() !== origGpuMemUtil.value ||
+    String(reconfigGpuLayers.value ?? "").trim() !== origGpuLayers.value
+);
 
 async function handleSave(): Promise<void> {
   const dep = props.deployment;
@@ -427,6 +659,32 @@ async function handleSave(): Promise<void> {
       const params: Record<string, unknown> = {};
       if (dep.quant_param_key && reconfigQuant.value) params[dep.quant_param_key] = reconfigQuant.value;
       if (dep.context_param_key && reconfigCtx.value) params[dep.context_param_key] = reconfigCtx.value;
+      if (reconfigVisionMode.value && (reconfigVisionMode.value !== origVisionMode.value || origVisionMode.value)) {
+        params.vision_mode = reconfigVisionMode.value;
+      }
+      if (reconfigKvCacheDtype.value && (reconfigKvCacheDtype.value !== origKvCacheDtype.value || origKvCacheDtype.value)) {
+        params.kv_cache_dtype = reconfigKvCacheDtype.value;
+      }
+      const cleanMemUtil = String(reconfigGpuMemUtil.value ?? "").trim();
+      if (cleanMemUtil !== origGpuMemUtil.value) {
+        if (cleanMemUtil === "") {
+          params.gpu_memory_utilization = "";
+        } else {
+          const parsedUtil = Number(cleanMemUtil);
+          if (!Number.isFinite(parsedUtil) || parsedUtil <= 0.05 || parsedUtil > 0.99) {
+            throw new Error("vLLM 显存池利用率须在 0.06 ~ 0.99 之间，留空将跟随默认策略");
+          }
+          params.gpu_memory_utilization = parsedUtil;
+        }
+      }
+      const cleanGpuLayers = String(reconfigGpuLayers.value ?? "").trim();
+      if (cleanGpuLayers !== origGpuLayers.value && cleanGpuLayers !== "") {
+        const parsedLayers = Number(cleanGpuLayers);
+        if (!Number.isInteger(parsedLayers) || parsedLayers < 1 || parsedLayers > 999) {
+          throw new Error("显卡卸载层数须为 1 ~ 999 之间的整数");
+        }
+        params[gpuLayersParamKey.value] = parsedLayers;
+      }
       submitted = true;
       const res = await apiFetch<ReconfigureRes>(
         `/api/recipes/deployments/${encodeURIComponent(dep.id)}/reconfigure`,
@@ -721,11 +979,15 @@ const engineBadgeLabel = computed(() => {
                 "
                 :style="{ width: `${Math.min(100, Math.max(4, reconfigVramCheck.percent))}%` }"
               />
-              <span class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500" style="left: 92%" title="92% 安全红线" />
+              <span
+                class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500"
+                :style="{ left: `${reconfigVramCheck.safeLinePercent}%` }"
+                :title="reconfigVramCheck.safeLineLabel"
+              />
             </div>
             <div class="flex flex-wrap items-center justify-between gap-x-2 font-mono text-[11px]">
               <span>重配预计占 {{ reconfigVramCheck.percent.toFixed(1) }}%（{{ reconfigVramCheck.required.toFixed(2) }} / {{ reconfigVramCheck.total.toFixed(2) }} GB）</span>
-              <span>92% 安全红线</span>
+              <span>{{ reconfigVramCheck.safeLineLabel }}</span>
             </div>
           </div>
           <div
@@ -780,6 +1042,52 @@ const engineBadgeLabel = computed(() => {
               <div class="mt-0.5 text-[11px] text-nexus-muted">{{ formatQuantLabel(q) }}</div>
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
+          class="grid grid-cols-1 gap-3 sm:grid-cols-2"
+        >
+          <label v-if="visionModeOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">原生视觉看图开关</span>
+            <select v-model="reconfigVisionMode" class="nexus-select">
+              <option v-for="opt in visionModeOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("vision_mode", opt) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="kvCacheDtypeOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">键值缓存精度（KV Cache）</span>
+            <select v-model="reconfigKvCacheDtype" class="nexus-select">
+              <option v-for="opt in kvCacheDtypeOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("kv_cache_dtype", opt) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="isVllmDeployment" class="space-y-1">
+            <span class="tuning-label">显存池利用率（0.06 ~ 0.99，留空跟默认）</span>
+            <input
+              v-model="reconfigGpuMemUtil"
+              type="number"
+              step="0.05"
+              min="0.06"
+              max="0.99"
+              placeholder="空卡默认 92% · 混部默认 90%"
+              class="nexus-input font-mono"
+            />
+          </label>
+          <label v-if="supportsGpuLayersReconfig" class="space-y-1">
+            <span class="tuning-label">显卡卸载层数（选填）</span>
+            <input
+              v-model="reconfigGpuLayers"
+              type="number"
+              step="1"
+              min="1"
+              max="999"
+              placeholder="跟随当前配置"
+              class="nexus-input font-mono"
+            />
+          </label>
         </div>
 
         <div v-if="deployment?.context_param_key" class="space-y-1.5">

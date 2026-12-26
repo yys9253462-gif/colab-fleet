@@ -178,6 +178,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		attemptStarted := time.Now()
 		if isStream {
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
@@ -192,16 +193,18 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				sh, err := s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, oaiPayload, translated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
 				if err != nil && !sh && translated.hasImages {
 					var upErr *UpstreamStatusError
-					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
-						if fbPayload := getFallbackPayload(); fbPayload != nil {
-							if released {
-								release = s.beginNodeInFlight(target.NodeID)
-								released = false
-							}
-							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
-							sh, err = s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
-							if err != nil && !sh {
-								w.Header().Del("X-Nexus-Media-Fallback")
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedStatusError(upErr) {
+						if retryHeaderTimeout, ok := remainingImageFallbackTimeout(r.Context(), attemptStarted, attemptHeaderTimeout, failoverDeadline, maxAttempts > 1); ok {
+							if fbPayload := getFallbackPayload(); fbPayload != nil {
+								if released {
+									release = s.beginNodeInFlight(target.NodeID)
+									released = false
+								}
+								w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
+								sh, err = s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, retryHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+								if err != nil && !sh {
+									w.Header().Del("X-Nexus-Media-Fallback")
+								}
 							}
 						}
 					}
@@ -244,14 +247,16 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				resp, err := s.callOpenAIForAnthropic(r.Context(), target, activePayload, attemptTimeout)
 				if err != nil && translated.hasImages {
 					var upErr *UpstreamStatusError
-					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
-						if fbPayload := getFallbackPayload(); fbPayload != nil {
-							activePayload = fbPayload
-							activeMeta = *fallbackTranslated
-							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
-							resp, err = s.callOpenAIForAnthropic(r.Context(), target, activePayload, attemptTimeout)
-							if err != nil {
-								w.Header().Del("X-Nexus-Media-Fallback")
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedStatusError(upErr) {
+						if retryTimeout, ok := remainingImageFallbackTimeout(r.Context(), attemptStarted, attemptTimeout, failoverDeadline, maxAttempts > 1); ok {
+							if fbPayload := getFallbackPayload(); fbPayload != nil {
+								activePayload = fbPayload
+								activeMeta = *fallbackTranslated
+								w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
+								resp, err = s.callOpenAIForAnthropic(r.Context(), target, activePayload, retryTimeout)
+								if err != nil {
+									w.Header().Del("X-Nexus-Media-Fallback")
+								}
 							}
 						}
 					}
@@ -1040,6 +1045,16 @@ func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([
 	hasUserImages := false
 	toolCalls := make([]any, 0)
 	toolResults := make([]any, 0)
+	pendingStrippedUserImgs := 0
+	flushStrippedUserImages := func() {
+		if pendingStrippedUserImgs <= 0 {
+			return
+		}
+		label := formatStrippedImageFallbackNotice(openaiUserImageFallbackNotice, pendingStrippedUserImgs)
+		textChunks = append(textChunks, label)
+		multimodalParts = append(multimodalParts, map[string]any{"type": "text", "text": label})
+		pendingStrippedUserImgs = 0
+	}
 	for _, b := range blocks {
 		bm, ok := b.(map[string]any)
 		if !ok {
@@ -1054,6 +1069,7 @@ func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([
 		case "text":
 			if t, ok := bm["text"].(string); ok {
 				if t != "" {
+					flushStrippedUserImages()
 					textChunks = append(textChunks, t)
 					multimodalParts = append(multimodalParts, map[string]any{"type": "text", "text": t})
 				}
@@ -1062,14 +1078,14 @@ func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([
 			if imgPart, ok := translateAnthropicImageBlock(bm); ok {
 				hasUserImages = true
 				if stripImages {
-					textChunks = append(textChunks, openaiUserImageFallbackNotice)
-					multimodalParts = append(multimodalParts, map[string]any{"type": "text", "text": openaiUserImageFallbackNotice})
+					pendingStrippedUserImgs++
 				} else {
 					hasImage = true
 					multimodalParts = append(multimodalParts, imgPart)
 				}
 			}
 		case "tool_use":
+			flushStrippedUserImages()
 			name := strings.TrimSpace(anthropicStringField(bm, "name"))
 			if name == "" {
 				continue
@@ -1087,6 +1103,7 @@ func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([
 				},
 			})
 		case "tool_result":
+			flushStrippedUserImages()
 			tid := strings.TrimSpace(anthropicStringField(bm, "tool_use_id"))
 			contentText, images := extractAnthropicToolResultContent(bm["content"])
 			if isErr, _ := bm["is_error"].(bool); isErr {
@@ -1099,10 +1116,11 @@ func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([
 			if len(images) > 0 {
 				hasToolResultImages = true
 				if stripImages {
+					toolNotice := formatStrippedImageFallbackNotice(anthropicToolImageFallbackNotice, len(images))
 					if strings.TrimSpace(contentText) == "" {
-						contentText = anthropicToolImageFallbackNotice
+						contentText = toolNotice
 					} else {
-						contentText += "\n" + anthropicToolImageFallbackNotice
+						contentText += "\n" + toolNotice
 					}
 				} else {
 					if strings.TrimSpace(contentText) == "" {
@@ -1123,6 +1141,7 @@ func translateAnthropicMessage(role string, rawContent any, stripImages bool) ([
 			})
 		}
 	}
+	flushStrippedUserImages()
 
 	out := make([]any, 0, len(toolResults)+1)
 	if len(toolResults) > 0 {

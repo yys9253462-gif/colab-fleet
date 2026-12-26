@@ -135,6 +135,7 @@ func (b *MemoryBus) Publish(_ context.Context, topic string, payload []byte) err
 		Payload:   append([]byte(nil), payload...),
 		Timestamp: time.Now().UTC(),
 	}
+	prio := classifyEventPriority(ev.Topic, ev.Payload)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed {
@@ -143,7 +144,7 @@ func (b *MemoryBus) Publish(_ context.Context, topic string, payload []byte) err
 	subs := b.subscribers[cleanTopic]
 	for _, sub := range subs {
 		// 单向优先队列保底投递：严格保证并发消费者 FIFO 顺序，绝不让普通高频日志顶掉受保护/高危/控制事件。
-		sub.pipe.enqueue(ev, func(dropped Event, protected bool) {
+		sub.pipe.enqueueWithPriority(ev, prio, func(dropped Event, protected bool) {
 			b.discarded.Add(1)
 			if protected && shouldLogThrottled(&b.lastProtectedWarnSec, 10) {
 				slog.Warn("内存事件总线慢消费者积压严重，被迫淘汰受保护事件", "topic", dropped.Topic, "discarded_total", b.discarded.Load())

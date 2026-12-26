@@ -47,20 +47,36 @@ SENSITIVE_DOC_CONFIG_WORDS = re.compile(
     r"(?:^|[._-])(?:env|secret|secrets|credential|credentials|private|passwd|password|apikey|api[-_]?key)(?:[._-]|$)",
     re.I,
 )
-_PRIVKEY_BEGIN = b"-----BEGIN " + b"(?:RSA |EC |DSA |OPENSSH |PGP )?" + b"PRIVATE KEY-----"
+_PRIVKEY_BEGIN = b"-----BEGIN " + b"(?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?" + b"PRIVATE KEY-----"
 _PRIVKEY_RE = re.compile(_PRIVKEY_BEGIN)
 _CONTENT_SECRET_PATTERNS = (
-    ("Google接口密钥", re.compile(rb"AIza[0-9A-Za-z_-]{35}")),
-    ("GitHub令牌", re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
-    ("GitHub细粒度令牌", re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
-    ("AWS访问密钥", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
-    ("HuggingFace令牌", re.compile(rb"\bhf_[A-Za-z0-9]{20,}\b")),
-    ("接口密钥", re.compile(rb"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{24,}\b")),
+    ("Google接口密钥", re.compile(rb"AIza(?P<body>[0-9A-Za-z_-]{30,})")),
+    ("Google OAuth客户端密钥", re.compile(rb"\bGOCSPX-(?P<body>[A-Za-z0-9_-]{20,})\b")),
+    ("Google访问令牌", re.compile(rb"\bya29\.(?P<body>[A-Za-z0-9_-][A-Za-z0-9._-]{19,})")),
+    ("Google刷新令牌", re.compile(rb"(?<![A-Za-z0-9_/-])1//(?P<body>[A-Za-z0-9_-]{20,})")),
+    ("星穹会话令牌", re.compile(rb"\bnxs_(?P<body>[A-Za-z0-9_-]{20,})\b")),
+    ("星穹流票据", re.compile(rb"\bnxt_(?P<body>[A-Za-z0-9_-]{20,})\b")),
+    ("GitHub令牌", re.compile(rb"\bgh[pousr]_(?P<body>[A-Za-z0-9]{20,})\b")),
+    ("GitHub细粒度令牌", re.compile(rb"\bgithub_pat_(?P<body>[A-Za-z0-9_]{22,})\b")),
+    ("AWS访问密钥", re.compile(rb"\bAKIA(?P<body>[0-9A-Z]{16})\b")),
+    ("AWS临时访问密钥", re.compile(rb"\bASIA(?P<body>[0-9A-Z]{16})\b")),
+    ("HuggingFace令牌", re.compile(rb"\bhf_(?P<body>[A-Za-z0-9]{20,})\b")),
+    ("星穹网关密钥", re.compile(rb"\bsk-nexus-(?P<body>[A-Za-z0-9_-]{20,})\b")),
+    ("分类接口密钥", re.compile(rb"\bsk-(?:proj|live|test)-(?P<body>[A-Za-z0-9_-]{20,})\b")),
+    ("接口密钥", re.compile(rb"\bsk-(?!(?:proj|live|test|nexus)-)(?P<body>[A-Za-z0-9_-]{24,})\b")),
+    (
+        "带口令连接串",
+        re.compile(
+            rb"\b(?:postgres(?:ql)?|rediss?)://[^/\s:@'\"`]*:(?P<body>[^/\s@'\"`${}<>]{4,})@[^\s'\"`]+"
+        ),
+    ),
 )
 _PLACEHOLDER_HINTS = re.compile(
-    rb"(?:fake|dummy|example|sample|placeholder|invalid|test[-_]?only|test\d|0000|xxxx|abcdef)",
+    rb"(?:fake|dummy|example|sample|placeholder|invalid|test[-_]?only|test\d|0000|xxxx|abcdefgh)",
     re.I,
 )
+# 仅在单元测试路径下额外放行明确小写顺序十六进制测试夹具（如 abcdef1234），绝不向生产源码放宽。
+_TEST_ONLY_PLACEHOLDER_HINTS = re.compile(rb"(?:_abcdef[0-9]{4}\b|abcdef0123)")
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
@@ -111,11 +127,14 @@ def scan_sensitive_content(name: str, data: bytes) -> None:
     for label, pattern in _CONTENT_SECRET_PATTERNS:
         for m in pattern.finditer(data):
             token = m.group(0)
+            body = m.group("body")
             if _PLACEHOLDER_HINTS.search(token):
                 continue
-            # 放行全同字符或纯顺序占位符（如 hf_xxxxxxxx... / hf_abcdef...）
-            tail = token.split(b"_", 1)[-1].split(b"-", 1)[-1]
-            if len(set(tail.lower())) <= 3:
+            if is_test and _TEST_ONLY_PLACEHOLDER_HINTS.search(body):
+                continue
+            # 仅当「前缀之后的完整随机主体」长度 >= 8 且去重字符数 <= 3 时按全同/极低熵占位符放行，
+            # 彻底封堵对任意位置的 _/- 做 split 切片导致的真实密钥绕过漏洞。
+            if len(body) >= 8 and len(set(body.lower())) <= 3:
                 continue
             raise ValueError(f"公开源码内容命中敏感凭据（{label}）：{name}")
 

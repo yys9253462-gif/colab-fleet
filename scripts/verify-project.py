@@ -539,7 +539,7 @@ def verify(browser=False, *, browser_all=False, race=False, installer=False):
                 print(f"检测到可用 C 编译器：{compiler}，启用 CGO_ENABLED=1 执行竞态检测", flush=True)
                 race_stats = run_go_test_with_summary(
                     "Go 并发竞态检测",
-                    ("./internal/...", "./cmd/..."),
+                    ("./...",),
                     race=True,
                     env=race_env,
                 )

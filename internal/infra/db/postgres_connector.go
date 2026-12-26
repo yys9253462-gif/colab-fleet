@@ -31,13 +31,13 @@ func (c *rebindingConn) Prepare(query string) (driver.Stmt, error) {
 }
 
 func (c *rebindingConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	return c.Conn.PrepareContext(ctx, RebindQuery(DialectPostgres, query))
+	return c.Conn.PrepareContext(ctx, rebindDriverQuery(query))
 }
 
 func (c *rebindingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	return c.Conn.ExecContext(ctx, RebindQuery(DialectPostgres, query), args)
+	return c.Conn.ExecContext(ctx, rebindDriverQuery(query), args)
 }
 
 func (c *rebindingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	return c.Conn.QueryContext(ctx, RebindQuery(DialectPostgres, query), args)
+	return c.Conn.QueryContext(ctx, rebindDriverQuery(query), args)
 }

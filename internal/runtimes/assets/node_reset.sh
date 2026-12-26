@@ -29,7 +29,7 @@ for _i in 1 2 3 4 5 6 7 8; do
   NEXUS_ANCESTORS="$NEXUS_ANCESTORS$_p "
 done
 _nexus_uid=$(id -u 2>/dev/null || echo "")
-NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$)'
+NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|comfy_paths_[0-9]+[.]yaml|comfy_out_[0-9]+|comfy_tmp_[0-9]+|sglang|(^|[/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$)'
 if [ "$NEXUS_KILL_TRAINING" = "1" ]; then
   NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/nexus_train/train-"
 fi
@@ -52,7 +52,7 @@ if os.path.isfile(proc_stat):
         pass
 clk = max(1, os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
 out = []
-for path in sorted(glob.glob(os.path.join(rdir, "nexus_port_*.pid"))):
+for path in sorted(glob.glob(os.path.join(rdir, "nexus_port_*.pid")) + glob.glob(os.path.join(rdir, "nexus_comfy_*.pid"))):
     try:
         lst = os.lstat(path)
         if not stat.S_ISREG(lst.st_mode) or (uid is not None and lst.st_uid != uid):
@@ -97,7 +97,7 @@ print(" ".join(out))
 __NEXUS_PID_CHK__
 )
   elif [ "$(uname -s 2>/dev/null || true)" != "Linux" ]; then
-    for _pf in "$NEXUS_RUN_DIR"/nexus_port_*.pid; do
+    for _pf in "$NEXUS_RUN_DIR"/nexus_port_*.pid "$NEXUS_RUN_DIR"/nexus_comfy_*.pid; do
       [ ! -L "$_pf" ] && [ -f "$_pf" ] && [ -O "$_pf" ] || continue
       IFS= read -r _rpid < "$_pf" 2>/dev/null || true
       _rpid=$(printf '%s' "${_rpid:-}" | tr -d ' \t\r\n')
@@ -194,9 +194,9 @@ fi
 # 进程清杀完毕即刻上报 __NEXUS_RESET_KILLED__，防止后续清理数十 GB 缓存超时或失败导致已死部署漏回写停服。
 echo "__NEXUS_RESET_KILLED__:${NEXUS_KILLED}"
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args "${NEXUS_RUN_DIR}"/.audio_c.* "${NEXUS_RUN_DIR}"/.sgl_ov.* "${NEXUS_RUN_DIR}"/.vllm_c.* 2>/dev/null || true
-  # 仅重置时清理已停止引擎的私有副本和未完成暂存。
-  rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs 2>/dev/null || true
+  rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_draft_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_draft_kind_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_mmproj_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_lora_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_weight_bytes_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_comfy_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args "${NEXUS_RUN_DIR}"/nexus_vllm_spec_*.json "${NEXUS_RUN_DIR}"/sgl_*_*.yaml "${NEXUS_RUN_DIR}"/comfy_paths_*.yaml "${NEXUS_RUN_DIR}"/.audio_c.* "${NEXUS_RUN_DIR}"/.sgl_ov.* "${NEXUS_RUN_DIR}"/.vllm_c.* 2>/dev/null || true
+  # 仅重置时清理已停止引擎的私有副本、ComfyUI 临时产出和未完成暂存。
+  rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs "$NEXUS_RUN_DIR"/comfy_out_* "$NEXUS_RUN_DIR"/comfy_tmp_* 2>/dev/null || true
   rm -rf "${NEXUS_RUN_DIR}"/probe.* "${NEXUS_RUN_DIR}"/whl.* "${NEXUS_RUN_DIR}"/asr_tmp 2>/dev/null || true
 fi
 # 历史 /tmp 文件严格校验非软链且属于当前用户才删除，防止超级用户或共享主机跨用户误删。

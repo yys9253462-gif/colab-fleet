@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：L4 极速优化与轻量生图模型（10 款，与 image.yaml 合计 20 款）
+# 星穹算力台二代内置模型清单：L4 极速优化与轻量生图模型（10 款，含 1 款标为 large_gpu_only 的 A100 对照模型，与 image.yaml 合计 20 款）
 models:
   - id: "model-ming-image-02-design"
     name: "Ming-Image-0.2-Design（MIT 平面设计 L4 实测旗舰）"

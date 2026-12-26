@@ -149,6 +149,20 @@ func AsyncQuotaRemaining(home string) time.Duration {
 	return defaultCLIAsyncQuotaLimiter.remaining(home, cliAsyncQuotaNow())
 }
 
+func (l *cliAsyncQuotaLimiter) deleteHome(home string) {
+	key := normalizeAsyncQuotaHome(home)
+	if key == "" {
+		return
+	}
+	if val, ok := l.byHome.LoadAndDelete(key); ok {
+		if st, ok := val.(*cliAsyncQuotaState); ok && st != nil {
+			st.mu.Lock()
+			st.nextAllowedAt = time.Time{}
+			st.mu.Unlock()
+		}
+	}
+}
+
 func (l *cliAsyncQuotaLimiter) reset() {
 	l.byHome.Range(func(key, val any) bool {
 		if st, ok := val.(*cliAsyncQuotaState); ok {

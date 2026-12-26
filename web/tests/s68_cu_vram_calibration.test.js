@@ -40,6 +40,7 @@ function execModule(code, imports = {}, globals = {}, currentRel = "index.ts", c
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
       if (name === "vue") return vue;
+      if (name === "@/shared/lazyModule") return { lazyModule: (_n, load) => load };
       if (name === "lucide-vue-next") return stubIcon;
       if (name.endsWith(".css") || name.endsWith(".vue")) return {};
       const rel = resolveSrcRel(currentRel, name);
@@ -595,9 +596,10 @@ test("S68-05：matchesRecipeGpuTier 对齐真机 92%/90% 上限，去抢大卡 m
 
   // 21.5 GB 多模态模型超过 L4 真机 92% 线（20.69 GiB），不得再命中 L4 快筛
   assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 21.5, default_gpu: "A100-40GB" }, "l4"), false);
-  // 20.5 GB 常规模型符合 L4 92%（20.69 GiB），但 vLLM 90% 上限为 20.24 GiB 故不得命中
+  // 20.5 GB 常规模型与空卡 vLLM 均对齐后端与向导统一的 92% 安全线（20.69 GiB），20.8 GB 则超线拦截
   assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 20.5, default_gpu: "L4-24GB" }, "l4"), true);
-  assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 20.5, default_gpu: "L4-24GB", workflow_json: { engine: "vllm" } }, "l4"), false);
+  assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 20.5, default_gpu: "L4-24GB", workflow_json: { engine: "vllm" } }, "l4"), true);
+  assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 20.8, default_gpu: "L4-24GB", workflow_json: { engine: "vllm" } }, "l4"), false);
   // 14.5 GB 超过 T4 真机 92%（13.80 GiB），不得命中 T4 快筛
   assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 14.5, default_gpu: "L4-24GB" }, "t4"), false);
   assert.equal(matchesRecipeGpuTier({ estimated_vram_gb: 13.5, default_gpu: "T4-16GB" }, "t4"), true);

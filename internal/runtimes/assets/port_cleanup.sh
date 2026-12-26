@@ -35,71 +35,80 @@ if command -v ss >/dev/null 2>&1; then
   _nexus_ss_out=$(ss -H -ltnp "sport = :${NEXUS_CLEAN_PORT}" 2>/dev/null | awk '{ while (match($0, /pid=[0-9]+/)) { print substr($0, RSTART+4, RLENGTH-4); $0 = substr($0, RSTART+RLENGTH) } }' | tr '\n' ' ' || true)
   _nexus_listen_pids="$_nexus_listen_pids $_nexus_ss_out"
 fi
-# 以 O_NOFOLLOW 安全读取四大启动器写入的端口进程号文件，并经 /proc/<pid>/stat 启动时刻与非僵尸态防复用，覆盖尚未绑定端口的自定义 exec 启动进程。
-_nexus_file_pid=""
+# 以 O_NOFOLLOW 安全读取四大启动器与无头 ComfyUI 写入的端口进程号文件，并经 /proc/<pid>/stat 启动时刻与非僵尸态防复用，覆盖尚未绑定端口或外层被强杀的孤儿进程。
+_nexus_file_pids=""
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   _nexus_pid_file="${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid"
+  _nexus_comfy_pid_file="${NEXUS_RUN_DIR}/nexus_comfy_${NEXUS_CLEAN_PORT}.pid"
   if command -v python3 >/dev/null 2>&1; then
-    _nexus_file_pid=$(python3 - "$_nexus_pid_file" <<'__NEXUS_PID_CHK__' 2>/dev/null || true
+    _nexus_file_pids=$(python3 - "$_nexus_pid_file" "$_nexus_comfy_pid_file" <<'__NEXUS_PID_CHK__' 2>/dev/null || true
 import os, stat, sys
-path = sys.argv[1]
 uid = os.getuid() if hasattr(os, "getuid") else None
-try:
-    lst = os.lstat(path)
-    if not stat.S_ISREG(lst.st_mode) or (uid is not None and lst.st_uid != uid):
-        sys.exit(0)
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-except OSError:
-    sys.exit(0)
-try:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > 64 or (uid is not None and st.st_uid != uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
-        sys.exit(0)
-    raw = os.read(fd, 32)
-except OSError:
-    sys.exit(0)
-finally:
-    os.close(fd)
-try:
-    s = raw.decode("ascii").strip()
-except UnicodeDecodeError:
-    sys.exit(0)
-if not (s.isascii() and s.isdigit()) or len(s) > 7:
-    sys.exit(0)
-pid = int(s)
-if pid <= 1 or pid > 4194304:
-    sys.exit(0)
-proc_stat = "/proc/stat"
+proc_stat, btime = "/proc/stat", 0
 if os.path.isfile(proc_stat):
-    btime = 0
     try:
         with open(proc_stat, encoding="ascii", errors="ignore") as f:
             for ln in f:
                 if ln.startswith("btime "):
                     btime = int(ln.split()[1]); break
+    except (OSError, ValueError):
+        pass
+clk = max(1, os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+out = []
+for path in sys.argv[1:]:
+    try:
+        lst = os.lstat(path)
+        if not stat.S_ISREG(lst.st_mode) or (uid is not None and lst.st_uid != uid):
+            continue
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        continue
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 64 or (uid is not None and st.st_uid != uid) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+            continue
+        raw = os.read(fd, 32)
+    except OSError:
+        continue
+    finally:
+        os.close(fd)
+    try:
+        s = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        continue
+    if not (s.isascii() and s.isdigit()) or len(s) > 7:
+        continue
+    pid = int(s)
+    if pid <= 1 or pid > 4194304:
+        continue
+    if os.path.isfile(proc_stat):
         pdir = f"/proc/{pid}"
-        pst = os.lstat(pdir)
-        if not stat.S_ISDIR(pst.st_mode) or (uid is not None and pst.st_uid != uid):
-            sys.exit(0)
-        with open(f"{pdir}/stat", "rb") as sf:
-            fields = sf.read().rsplit(b")", 1)[1].split()
-        if not fields or fields[0] in (b"Z", b"X", b"x"):
-            sys.exit(0)
-        clk = max(1, os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
-        if btime > 0 and len(fields) > 19 and btime + int(fields[19]) / clk > st.st_mtime + 2.0:
-            sys.exit(0)
-    except (OSError, ValueError, IndexError):
-        sys.exit(0)
-print(pid)
+        try:
+            pst = os.lstat(pdir)
+            if not stat.S_ISDIR(pst.st_mode) or (uid is not None and pst.st_uid != uid):
+                continue
+            with open(f"{pdir}/stat", "rb") as sf:
+                fields = sf.read().rsplit(b")", 1)[1].split()
+            if not fields or fields[0] in (b"Z", b"X", b"x"):
+                continue
+            if btime > 0 and len(fields) > 19 and btime + int(fields[19]) / clk > st.st_mtime + 2.0:
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+    out.append(str(pid))
+print(" ".join(out))
 __NEXUS_PID_CHK__
 )
-  elif [ "$(uname -s 2>/dev/null || true)" != "Linux" ] && [ ! -L "$_nexus_pid_file" ] && [ -f "$_nexus_pid_file" ] && [ -O "$_nexus_pid_file" ]; then
-    IFS= read -r _nexus_raw_pid < "$_nexus_pid_file" 2>/dev/null || true
-    _nexus_raw_pid=$(printf '%s' "${_nexus_raw_pid:-}" | tr -d ' \t\r\n')
-    case "$_nexus_raw_pid" in
-      ''|0|1|*[!0-9]*) _nexus_file_pid="" ;;
-      *) _nexus_file_pid="$_nexus_raw_pid" ;;
-    esac
+  elif [ "$(uname -s 2>/dev/null || true)" != "Linux" ]; then
+    for _pf in "$_nexus_pid_file" "$_nexus_comfy_pid_file"; do
+      [ ! -L "$_pf" ] && [ -f "$_pf" ] && [ -O "$_pf" ] || continue
+      IFS= read -r _nexus_raw_pid < "$_pf" 2>/dev/null || true
+      _nexus_raw_pid=$(printf '%s' "${_nexus_raw_pid:-}" | tr -d ' \t\r\n')
+      case "$_nexus_raw_pid" in
+        ''|0|1|*[!0-9]*) ;;
+        *) _nexus_file_pids="$_nexus_file_pids $_nexus_raw_pid" ;;
+      esac
+    done
   fi
 fi
 # 使用宽行参数一次性采集全量进程快照，既防窄伪终端截断长路径又零管道子进程自匹配风险。
@@ -110,7 +119,7 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
   -v self="$NEXUS_SELF" \
   -v port="$NEXUS_CLEAN_PORT" \
   -v lpids=" $_nexus_listen_pids " \
-  -v fpid="$_nexus_file_pid" \
+  -v fpids=" $_nexus_file_pids " \
   '
   NF >= 4 {
     p_uid = $1; pid = $2; ppid = $3
@@ -127,7 +136,9 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
     matched = 0
     if (index(lpids, " " pid " ")) {
       matched = 1
-    } else if (fpid != "" && pid == fpid) {
+    } else if (index(fpids, " " pid " ")) {
+      matched = 1
+    } else if (cmd ~ ("(comfy_paths_" port "\\.yaml|comfy_out_" port "|comfy_tmp_" port ")([^0-9A-Za-z_]|$)")) {
       matched = 1
     } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
       pat = "(--port[= ]*" port "|-p[= ]*" port "|:" port "|_" port "\\.sh|_" port "\\.py)([^0-9]|$)"
@@ -218,7 +229,27 @@ for _nexus_old in "/tmp/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_gguf_
   if [ ! -L "$_nexus_old" ] && [ -O "$_nexus_old" ]; then rm -f -- "$_nexus_old" || true; fi
 done
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  # 模型路径登记随端口一并删除，否则已停模型的缓存会被低磁盘回收一直当作在用而跳过。
-  rm -f -- "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" "${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_CLEAN_PORT}.args" "${NEXUS_RUN_DIR}/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" 2>/dev/null || true
+  # 模型路径登记、草稿/投影/LoRA/ComfyUI 辅助登记文件随端口一并删除，防止已停模型缓存被清盘误判在用或残留堆积。
+  rm -f -- \
+    "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" \
+    "${NEXUS_RUN_DIR}/nexus_comfy_${NEXUS_CLEAN_PORT}.pid" \
+    "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_CLEAN_PORT}.args" \
+    "${NEXUS_RUN_DIR}/nexus_vllm_spec_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_gguf_draft_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_gguf_draft_kind_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_gguf_mmproj_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_gguf_lora_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_gguf_weight_bytes_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/comfy_paths_${NEXUS_CLEAN_PORT}.yaml" \
+    "${NEXUS_RUN_DIR}/nexus_comfy_${NEXUS_CLEAN_PORT}.log" 2>/dev/null || true
+  for _sgl_f in "${NEXUS_RUN_DIR}"/sgl_*_"${NEXUS_CLEAN_PORT}".yaml; do
+    [ ! -L "$_sgl_f" ] && [ -f "$_sgl_f" ] && [ -O "$_sgl_f" ] && rm -f -- "$_sgl_f" 2>/dev/null || true
+  done
+  for _cd in "${NEXUS_RUN_DIR}/comfy_out_${NEXUS_CLEAN_PORT}" "${NEXUS_RUN_DIR}/comfy_tmp_${NEXUS_CLEAN_PORT}"; do
+    [ ! -L "$_cd" ] && [ -d "$_cd" ] && [ -O "$_cd" ] && rm -rf -- "$_cd" 2>/dev/null || true
+  done
 fi
 echo "__NEXUS_PORT_GUARD_DONE__"

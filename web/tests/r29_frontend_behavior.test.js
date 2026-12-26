@@ -69,6 +69,8 @@ function runTranspiled(code, imports = {}, globals = {}) {
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
       if (name === "@/shared/api/stopReceipts") return stopReceipts;
+      if (name === "@/shared/lazyModule") return { lazyModule: (_n, load) => load };
+      if (name === "@/shared/stores/authStore") return { useAuthStore: () => vue.reactive({ runtimeMode: "live" }) };
       if (name === "@/shared/utils/safeStorage") {
         if (globals.localStorage || globals.sessionStorage || globals.window) {
           const sandboxWin = globals.window ?? {
@@ -878,7 +880,7 @@ test("VER-E03：ProxyNodesTable 渲染移动端卡片与桌面端表格时，订
         "features/proxies/ProxyNodesTable.vue",
         [
           "ui", "selectedRegion", "statusFilter", "localSubId", "sortByLatency", "searchKeyword",
-          "regionCardsExpanded", "showAllRegionsMobile", "pageSize", "page", "MOBILE_REGION_COLLAPSE_LIMIT",
+          "regionCardsExpanded", "showAllRegionsMobile", "pageSize", "page", "isDesktopViewport", "MOBILE_REGION_COLLAPSE_LIMIT",
           "subNameById", "tabFailedCount", "tabDisabledCount", "filteredNodes", "failedNodes",
           "failedEnabledNodes", "failedCount", "hasAnyFilter", "totalPages", "pagedNodes",
           "setSubFilter", "goPage", "resetAllFilters", "regionHealthPercent", "selectRegionCard", "protocolBadgeMeta"
@@ -919,9 +921,31 @@ test("VER-E03：ProxyNodesTable 渲染移动端卡片与桌面端表格时，订
     assert.ok(!html.includes("日本线"), "不得泄露明文订阅名");
     assert.ok(!html.includes("东京高速专线"), "不得泄露长明文订阅名");
     assert.ok(!html.includes(doubleShort), `检测到双重打码回归：出现了 ${doubleShort}`);
-    // 下拉选项 + 移动端卡片 + 桌面端表格均展示单次打码后的订阅名（共 3 处）
-    const matches = html.split(expectedShort).length - 1;
-    assert.ok(matches >= 3, `移动端卡片与桌面表格均应保留单次打码订阅名 ${expectedShort}，实际仅命中 ${matches} 处`);
+    // 单轨渲染（桌面端）：下拉选项 + 桌面表格共 2 处，且不挂载重复移动端卡片
+    const desktopMatches = html.split(expectedShort).length - 1;
+    assert.equal(desktopMatches, 2, `桌面单轨应仅在下拉与表格展示单次打码订阅名 ${expectedShort}，实际 ${desktopMatches} 处`);
+    assert.ok(!html.includes("node-mobile-card"), "桌面单轨不得同时渲染移动端卡片 DOM");
+
+    // 切至移动端视口单轨渲染：下拉选项 + 移动端卡片共 2 处，且不挂载重复桌面表格
+    setup.isDesktopViewport.value = false;
+    const mobileHtml = await renderSfcWithSetup(
+      "features/proxies/ProxyNodesTable.vue",
+      { ...setup, ...propsData, ...formatUtil, ChevronUp: iconStub, ChevronDown: iconStub, emit: () => {} },
+      propsData,
+      {
+        EmptyState: passthroughComponent("EmptyState"),
+        RegionFlag: passthroughComponent("RegionFlag"),
+        StatusBadge: passthroughComponent("StatusBadge"),
+        ArrowUpDown: iconStub, ChevronDown: iconStub, ChevronLeft: iconStub, ChevronRight: iconStub,
+        ChevronUp: iconStub, Globe2: iconStub, Server: iconStub, Timer: iconStub, X: iconStub,
+        Power: iconStub, PowerOff: iconStub, Search: iconStub, Sparkles: iconStub, Trash2: iconStub, Wifi: iconStub
+      }
+    );
+    assert.ok(!mobileHtml.includes("日本线"), "移动端不得泄露明文订阅名");
+    assert.ok(!mobileHtml.includes(doubleShort), `移动端检测到双重打码回归：${doubleShort}`);
+    const mobileMatches = mobileHtml.split(expectedShort).length - 1;
+    assert.equal(mobileMatches, 2, `移动端单轨应仅在下拉与卡片展示单次打码订阅名 ${expectedShort}，实际 ${mobileMatches} 处`);
+    assert.ok(!mobileHtml.includes("<table"), "移动端单轨不得同时渲染桌面端表格 DOM");
   } finally {
     scope.stop();
   }

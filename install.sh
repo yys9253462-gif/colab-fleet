@@ -255,7 +255,7 @@ suggest_relay_listen() {
           sub(/^[^[:space:]]+[[:space:]]*/, "")
           n = split($0, items, /[[:space:],]+/)
           for (i = 1; i <= n; i++) {
-            if (items[i] ~ /\/tcp$/ && (index(items[i], "0.0.0.0:80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1))) {
+            if (items[i] ~ /\/tcp$/ && (index(items[i], "0.0.0.0:80->") == 1 || index(items[i], "[::]:80->") == 1 || index(items[i], ":::80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1))) {
               print id
               exit
             }
@@ -1906,7 +1906,7 @@ preflight_caddy_docker_containers() {
         sub(/^[^[:space:]]+[[:space:]]*/, "")
         n = split($0, items, /[[:space:],]+/)
         for (i = 1; i <= n; i++) {
-          if (items[i] ~ /\/tcp$/ && (index(items[i], "0.0.0.0:80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1))) {
+          if (items[i] ~ /\/tcp$/ && (index(items[i], "0.0.0.0:80->") == 1 || index(items[i], "[::]:80->") == 1 || index(items[i], ":::80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1))) {
             if (!seen[id]++ && count < 8) {
               print id
               count++
@@ -4269,12 +4269,22 @@ directory, status, tag, message = sys.argv[1:]
 record = dict(status=clean(status), tag=clean(tag), message=clean(message),
               updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
               boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
-    json.dump(record, file, ensure_ascii=False)
-    file.flush()
-    os.fchmod(file.fileno(), 0o644)
-    os.fsync(file.fileno())
-os.replace(file.name, Path(directory)/"status.json")
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
+        tmp_path = file.name
+        json.dump(record, file, ensure_ascii=False)
+        file.flush()
+        os.fchmod(file.fileno(), 0o644)
+        os.fsync(file.fileno())
+    os.replace(tmp_path, Path(directory)/"status.json")
+    tmp_path = None
+finally:
+    if tmp_path:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 PY
 }
 
@@ -4463,7 +4473,10 @@ for folder, known in [
 ]:
     if folder == app and os.path.isdir(folder):
         for entry in os.scandir(folder):
-            if entry.name == ".env" or re.fullmatch(r"colab-nexus\.bak-[A-Za-z0-9._-]+", entry.name):
+            if (
+                entry.name in {".env", ".upgrade-final-snapshot", ".upgrade-final-snapshot.new"}
+                or re.fullmatch(r"colab-nexus\.bak-[A-Za-z0-9._-]+", entry.name)
+            ):
                 st = os.lstat(entry.path)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     sys.exit(f"{folder} 中的保留文件 {entry.name} 类型异常或为符号链接，请先核对并移出。")

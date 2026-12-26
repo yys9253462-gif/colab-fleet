@@ -51,7 +51,7 @@ func OpenExisting(ctx context.Context, dbPath, databaseURL string, readOnly bool
 			q.Add("_pragma", "query_only(ON)")
 			// 对干净停服态（不存在 -shm 且不存在非空 -wal）的 WAL 库以 immutable=1 只读打开，
 			// 杜绝 SQLite 凭空新建 -shm/-wal 造成零写盘违约或 root 属主污染（S64-A32-01）。
-			if canOpenSQLiteReadOnlyImmutable(abs) {
+			if CanOpenSQLiteReadOnlyImmutable(abs) {
 				q.Set("immutable", "1")
 			}
 		} else {
@@ -81,18 +81,26 @@ func OpenExisting(ctx context.Context, dbPath, databaseURL string, readOnly bool
 	return store, nil
 }
 
-// canOpenSQLiteReadOnlyImmutable 判断目标 SQLite 库是否处于干净已检查点停服态（无 -shm 且无非空 -wal），
-// 在此状态下可安全开启 immutable=1 实现严格零落盘只读访问。
-func canOpenSQLiteReadOnlyImmutable(absPath string) bool {
-	_, shmErr := os.Lstat(absPath + "-shm")
+// CanOpenSQLiteReadOnlyImmutable 判断目标 SQLite 库是否处于干净已检查点停服态（无 -shm 且无非空 -wal），
+// 在此状态下可安全开启 immutable=1 实现严格零落盘只读访问（支持 0555 只读目录与只读挂载卷）。
+func CanOpenSQLiteReadOnlyImmutable(dbPath string) bool {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return false
+	}
+	_, shmErr := os.Lstat(abs + "-shm")
 	if !errors.Is(shmErr, os.ErrNotExist) {
 		return false
 	}
-	walInfo, walErr := os.Lstat(absPath + "-wal")
+	walInfo, walErr := os.Lstat(abs + "-wal")
 	if errors.Is(walErr, os.ErrNotExist) {
 		return true
 	}
 	return walErr == nil && walInfo.Mode().IsRegular() && walInfo.Size() == 0
+}
+
+func canOpenSQLiteReadOnlyImmutable(absPath string) bool {
+	return CanOpenSQLiteReadOnlyImmutable(absPath)
 }
 
 // SQLiteHasUnmergedWALWithoutSHM 检测 SQLite 库是否存在非空 -wal 但缺少 -shm（异常断电残留），

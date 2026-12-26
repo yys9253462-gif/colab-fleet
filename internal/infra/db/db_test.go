@@ -144,10 +144,10 @@ func TestPostgresDriverRegisteredAndDSNValidation(t *testing.T) {
 	}
 	badDSNs := []string{
 		"",
-		"mysql://root:pass@127.0.0.1:3306/db",
+		"mysql://root:FAKE-PASS-TEST-ONLY@127.0.0.1:3306/db",
 		"postgres:///no_host_db",
-		"postgres://user:pass@127.0.0.1:99999/db",
-		"postgres://user:pass@127.0.0.1:5432/db\nnewline",
+		"postgres://user:FAKE-PASS-TEST-ONLY@127.0.0.1:99999/db",
+		"postgres://user:FAKE-PASS-TEST-ONLY@127.0.0.1:5432/db\nnewline",
 	}
 	for _, bad := range badDSNs {
 		if _, err := ValidatePostgresDSN(bad); !errors.Is(err, ErrInvalidPostgresDSN) {

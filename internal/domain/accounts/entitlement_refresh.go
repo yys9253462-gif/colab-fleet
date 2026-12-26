@@ -21,6 +21,10 @@ type accountSource struct {
 	publicV1Beta                     bool
 }
 
+func (a accountSource) closeIdle() {
+	closeIdleIfSupported(a.client)
+}
+
 // 余额同步和权益更新共用原有的身份校验、账号环境及代理选择。
 func (s *Service) accountSource(ctx context.Context, accountID, email string, verifyOwner bool) (accountSource, error) {
 	profileDir, err := s.NativeCLIProfile(ctx, accountID)
@@ -49,6 +53,7 @@ func (s *Service) accountSource(ctx context.Context, accountID, email string, ve
 				if e != nil {
 					return accountSource{}, fmt.Errorf("%w：无法验证当前登记邮箱，请重新授权", ErrConflict)
 				}
+				defer closeIdleIfSupported(oauth)
 				check, done := context.WithTimeout(ctx, 6*time.Second)
 				id, e := oauth.FetchUserInfo(check, accessToken)
 				done()
@@ -177,6 +182,9 @@ func (s *Service) refreshAccountRights(ctx context.Context, id string, waiting b
 	}
 	probe := !waiting && cache.subscriptionDueForProject(s.now(), activeQuota)
 	source, err := s.accountSource(ctx, id, email, cache.VerifyOwner)
+	if err == nil {
+		defer source.closeIdle()
+	}
 	var info *colab.CCUInfo
 	if err == nil {
 		if probe {

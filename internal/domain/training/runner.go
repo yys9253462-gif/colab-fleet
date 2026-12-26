@@ -17,34 +17,176 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
+// pythonEnvSafetyPrelude 生成远端虚拟环境父目录、解释器逐跳防符号链接与属主/权限校验函数，
+// 与 recipes/adapters.go 保持同等安全基线，彻底消除多用户共享主机上的本地提权与锁文件截断风险。
+const pythonEnvSafetyPrelude = `_nexus_train_dir_usable() {
+  local d="$1" p=""
+  [ -n "$d" ] && [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ] && [ -w "$d" ] || return 1
+  p="$(ls -ld -- "$d" 2>/dev/null | awk '{print $1}')"
+  case "$p" in ?????w*|????????w*) return 1 ;; esac
+  return 0
+}
+_nexus_train_py_safe() {
+  local root="$1" py="$1/bin/python"
+  [ ! -L "$root" ] && [ -d "$root" ] && [ -O "$root" ] || return 1
+  [ ! -L "$root/bin" ] && [ -d "$root/bin" ] && [ -O "$root/bin" ] || return 1
+  [ ! -L "$root/pyvenv.cfg" ] && [ -f "$root/pyvenv.cfg" ] || return 1
+  [ -x "$py" ] || return 1
+  python3 - "$root" "$py" <<'__NEXUS_TRAIN_PY_CHK__'
+import os, stat, sys
+from pathlib import Path
+root, py = Path(sys.argv[1]), Path(sys.argv[2])
+uid = os.getuid() if hasattr(os, "getuid") else None
+for d in (root, root / "bin"):
+    if d.is_symlink() or not d.is_dir(): sys.exit(1)
+    st = d.lstat()
+    if uid is not None and (st.st_uid != uid or (st.st_mode & 0o022) != 0): sys.exit(1)
+cur = py
+for _ in range(16):
+    lst = cur.lstat()
+    if uid is not None and lst.st_uid not in (0, uid): sys.exit(1)
+    if not stat.S_ISLNK(lst.st_mode): break
+    nxt = Path(os.readlink(cur))
+    cur = nxt if nxt.is_absolute() else (cur.parent / nxt)
+else:
+    sys.exit(1)
+real_py, real_root, host_py = py.resolve(), root.resolve(), Path(sys.executable).resolve()
+st_r, st_rp = real_py.stat(), real_py.parent.lstat()
+if not real_py.is_file() or not os.access(real_py, os.X_OK): sys.exit(1)
+if uid is not None and (st_r.st_uid not in (0, uid) or (st_r.st_mode & 0o002) != 0): sys.exit(1)
+if uid is not None and (st_rp.st_uid not in (0, uid) or (st_rp.st_mode & 0o002) != 0): sys.exit(1)
+in_venv = real_root in real_py.parents
+trusted_sys = real_py == host_py or (real_py.name.startswith("python") and str(real_py).startswith(("/usr/", "/bin/", "/opt/", str(Path.home() / ".local/share/uv/"))))
+sys.exit(0 if (in_venv or trusted_sys) else 1)
+__NEXUS_TRAIN_PY_CHK__
+}
+_nexus_train_pick_env_base() {
+  if [ ! -L "/opt/nexus-envs" ]; then
+    if [ ! -e "/opt/nexus-envs" ]; then
+      mkdir -m 700 -p "/opt/nexus-envs" 2>/dev/null || true
+    fi
+    if _nexus_train_dir_usable "/opt/nexus-envs"; then
+      printf '%s' "/opt/nexus-envs"
+      return 0
+    fi
+  fi
+  local _th="${HOME:-}"
+  while [ "$_th" != "/" ] && [ "${_th%/}" != "$_th" ]; do _th="${_th%/}"; done
+  if [ -z "$_th" ] || [ "$_th" = "/" ] || [ -L "$_th" ] || [ ! -d "$_th" ] || [ ! -O "$_th" ]; then
+    return 1
+  fi
+  local fb="$_th/.local/opt/nexus-envs"
+  for _td in "$_th/.local" "$_th/.local/opt" "$fb"; do
+    [ ! -L "$_td" ] || return 1
+    [ -e "$_td" ] || mkdir -m 700 "$_td" 2>/dev/null || true
+    [ ! -L "$_td" ] && [ -d "$_td" ] && [ -O "$_td" ] || return 1
+  done
+  chmod 700 "$fb" 2>/dev/null || true
+  _nexus_train_dir_usable "$fb" || return 1
+  printf '%s' "$fb"
+}
+`
+
 // pythonCmd 选定节点上的 Python：整理录音用独立的转写环境（首次自动创建），训练与导出用所选模型的部署环境。
 func pythonCmd(sub string, spec ModelSpec) string {
 	if sub == "status" || sub == "cancel" || sub == "cleanup" {
 		return "PY=python3"
 	}
 	if sub == "prep" {
-		return `E=/opt/nexus-envs/nexus-asr; [ -w /opt/nexus-envs ] || E="$HOME/.local/opt/nexus-envs/nexus-asr"; PY="$E/bin/python"
-if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
-  mkdir -p "$(dirname "$E")" >"$call/asr.log" 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境父目录失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
-  _install_asr() {
-    if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
-      [ ! -L "$E" ] || { echo "安全拦截：语音识别环境路径为符号链接" >>"$call/asr.log"; return 1; }
-      if [ -e "$E" ]; then
-        [ -d "$E" ] && [ -O "$E" ] && rm -rf -- "$E" >>"$call/asr.log" 2>&1 || return 1
-      fi
-      (command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >>"$call/asr.log" 2>&1) \
-        && (uv venv -q --clear --python 3.11 "$E" >>"$call/asr.log" 2>&1 || uv venv -q --python 3.11 "$E" >>"$call/asr.log" 2>&1) \
-        && uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >>"$call/asr.log" 2>&1
-    fi
-  }
-  if command -v flock >/dev/null 2>&1; then
-    ( flock -x 9; _install_asr ) 9>"${E}.lock"
-  else
-    _install_asr
-  fi || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
+		return pythonEnvSafetyPrelude + `ENV_BASE="$(_nexus_train_pick_env_base)" || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建或校验语音识别环境父目录失败（疑似符号链接或权限异常）\"}"; exit 0; }
+E="${ENV_BASE}/nexus-asr"; PY="$E/bin/python"; LOCK="${ENV_BASE}/.nexus-asr.lock"
+if ! (_nexus_train_py_safe "$E" && "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1); then
+  _nexus_asr_install_body='
+set -e
+if _nexus_train_py_safe "$E" && "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
+  exit 0
+fi
+[ ! -L "$E" ] || { echo "安全拦截：语音识别环境路径为符号链接" >>"$call/asr.log"; exit 1; }
+if [ -e "$E" ]; then
+  [ -d "$E" ] && [ -O "$E" ] && rm -rf -- "$E" >>"$call/asr.log" 2>&1 || exit 1
+fi
+(command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >>"$call/asr.log" 2>&1)
+(uv venv -q --clear --python 3.11 "$E" >>"$call/asr.log" 2>&1 || uv venv -q --python 3.11 "$E" >>"$call/asr.log" 2>&1)
+chmod 700 "$E" "$E/bin" 2>/dev/null || true
+_nexus_train_py_safe "$E" || { echo "安全拦截：新建语音识别虚拟环境权限或解释器校验失败" >>"$call/asr.log"; exit 1; }
+_cu_idx=""
+_cap=""
+if command -v nvidia-smi >/dev/null 2>&1; then
+  _cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d " \r" || true)"
+  case "$_cap" in
+    12.*|13.*) _cu_idx="https://download.pytorch.org/whl/cu130 https://download.pytorch.org/whl/cu128" ;;
+    *)
+      _cu_ver="$(python3 -c "import torch; print(torch.version.cuda or \"\")" 2>/dev/null || true)"
+      [ -n "$_cu_ver" ] || _cu_ver="$(nvidia-smi 2>/dev/null | sed -n "s/.*CUDA Version:[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p" | head -n 1 || true)"
+      case "$_cu_ver" in
+        13.*) _cu_tag="cu130" ;;
+        12.8*|12.9*) _cu_tag="cu128" ;;
+        12.6*|12.7*) _cu_tag="cu126" ;;
+        12.4*|12.5*) _cu_tag="cu124" ;;
+        12.1*|12.2*|12.3*) _cu_tag="cu121" ;;
+        11.8*) _cu_tag="cu118" ;;
+        *) _cu_tag="cu124" ;;
+      esac
+      _cu_idx="https://download.pytorch.org/whl/${_cu_tag} https://download.pytorch.org/whl/cu128 https://download.pytorch.org/whl/cu124"
+      ;;
+  esac
+fi
+_torch_ok=0
+for _idx in $_cu_idx; do
+  if uv pip install -q --python "$PY" --index-url "$_idx" --extra-index-url https://pypi.org/simple --index-strategy first-index torch torchaudio >>"$call/asr.log" 2>&1; then
+    _torch_ok=1; break
+  fi
+done
+if [ "$_torch_ok" != "1" ]; then
+  _nexus_train_py_safe "$E" && uv pip install -q --python "$PY" torch torchaudio >>"$call/asr.log" 2>&1
+fi
+_tc="$call/.torch_pin.txt"
+"$PY" -c "import importlib.metadata as m; print(\"\n\".join(f\"{p}=={m.version(p)}\" for p in (\"torch\", \"torchaudio\")))" > "$_tc" 2>/dev/null || rm -f -- "$_tc"
+if [ -s "$_tc" ]; then
+  _nexus_train_py_safe "$E" && uv pip install -q --python "$PY" -c "$_tc" funasr librosa soundfile >>"$call/asr.log" 2>&1
+else
+  _nexus_train_py_safe "$E" && uv pip install -q --python "$PY" funasr librosa soundfile >>"$call/asr.log" 2>&1
+fi
+rm -f -- "$_tc" 2>/dev/null || true
+'
+  export E PY call
+  export NEXUS_TRAIN_ASR_PRELUDE="$(declare -f _nexus_train_dir_usable _nexus_train_py_safe)"
+  export NEXUS_TRAIN_ASR_BODY="$_nexus_asr_install_body"
+  python3 - "$LOCK" <<'__NEXUS_ASR_LOCK__'
+import fcntl, os, shutil, stat, subprocess, sys
+lock_path = sys.argv[1]
+uid = os.getuid() if hasattr(os, "getuid") else None
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or (uid is not None and (st.st_uid != uid or (st.st_mode & 0o022) != 0)):
+        sys.stderr.write("安全拦截：语音识别环境锁文件属主或权限异常\n")
+        sys.exit(1)
+    script = os.environ.get("NEXUS_TRAIN_ASR_PRELUDE", "") + "\n" + os.environ.get("NEXUS_TRAIN_ASR_BODY", "")
+    if shutil.which("flock"):
+        os.set_inheritable(fd, True)
+        wrapped = f"flock -x {fd}\n" + script
+        sys.exit(subprocess.call(["bash", "-e", "-c", wrapped], pass_fds=(fd,)))
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    sys.exit(subprocess.call(["bash", "-e", "-c", script]))
+finally:
+    os.close(fd)
+__NEXUS_ASR_LOCK__
+  _asr_rc=$?
+  unset NEXUS_TRAIN_ASR_PRELUDE NEXUS_TRAIN_ASR_BODY
+  if [ "$_asr_rc" -ne 0 ] || ! _nexus_train_py_safe "$E"; then
+    echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0
+  fi
 fi`
 	}
-	return `PY=/opt/nexus-envs/` + spec.Env + `/bin/python; [ -x "$PY" ] || PY="$HOME/.local/opt/nexus-envs/` + spec.Env + `/bin/python"; [ -x "$PY" ] || { echo "` + resultMark + `{\"ok\":false,\"error\":\"这张卡上没有 ` + spec.Label + ` 运行环境，请先部署 ` + spec.Label + `\"}"; exit 0; }`
+	return pythonEnvSafetyPrelude + `PY=""
+for _cand_root in "/opt/nexus-envs/` + spec.Env + `" "$HOME/.local/opt/nexus-envs/` + spec.Env + `"; do
+  if _nexus_train_py_safe "$_cand_root"; then
+    PY="${_cand_root}/bin/python"
+    break
+  fi
+done
+[ -n "$PY" ] || { echo "` + resultMark + `{\"ok\":false,\"error\":\"这张卡上没有通过安全校验的 ` + spec.Label + ` 运行环境，请先部署 ` + spec.Label + `\"}"; exit 0; }`
 }
 
 func shellQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'" }

@@ -292,6 +292,14 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
     echo "[星穹音频] 正在为 Kokoro Python 3.12 隔离环境安装 kokoro（带 CUDA torch 约束保护）..."
     _nexus_audio_pip_install kokoro soundfile fastapi uvicorn huggingface_hub
   fi
+  # Kokoro 依赖安装完毕后再预检安装英文词法包 en_core_web_sm，杜绝运行期临时调 spacy/uv 崩盘且确保不先于 CUDA torch 抢装依赖。
+  if ! "$NEXUS_MM_PY" -c 'import en_core_web_sm' >/dev/null 2>&1; then
+    echo "[星穹多模态] 正在为 Kokoro 预装英文词法包 en_core_web_sm..."
+    NEXUS_SPACY_MM=$("$NEXUS_MM_PY" -c "import spacy; p=spacy.__version__.split('.'); print(f'{p[0]}.{p[1]}.0')" 2>/dev/null || echo "3.8.0")
+    "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --no-deps "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-${NEXUS_SPACY_MM}/en_core_web_sm-${NEXUS_SPACY_MM}-py3-none-any.whl" \
+      || "$NEXUS_MM_PY" -m spacy download en_core_web_sm \
+      || true
+  fi
 elif [ "$NEXUS_MM_ENV_PROFILE" = "indextts25" ]; then
   _nexus_ensure_isolated_cuda_torch "torch torchaudio"
   export NEXUS_INDEXTTS_DIR="${_NEXUS_REPOS_BASE}/index-tts"

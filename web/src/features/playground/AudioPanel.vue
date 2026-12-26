@@ -70,7 +70,7 @@ const { selection, editorText, speakerGroups, designs, customAllowed, customLabe
 // 默认中性留空，不覆盖在线模型热调设置的默认语速、步数、随机种子与音频格式
 const speedInput = ref<number | "">("");
 const stepsInput = ref<number | "">("");
-const seedInput = ref("");
+const seedInput = ref<string | number>("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
 const instructionsInput = ref("");
 const DIALECT_PRESETS = [
@@ -98,7 +98,7 @@ const hasOverride = computed(() =>
     (capabilities.value.instructions === "dialect" && instructionsInput.value.trim()) ||
     (capabilities.value.speed && speedInput.value !== "") ||
     (capabilities.value.steps && stepsInput.value !== "") ||
-    (capabilities.value.seed && seedInput.value.trim() !== "") ||
+    (capabilities.value.seed && String(seedInput.value ?? "").trim() !== "") ||
     (!capabilities.value.builtin && responseFormat.value)
   )
 );
@@ -371,18 +371,18 @@ async function generateAudio(): Promise<void> {
     return;
   }
 
-  const parsedSpeed = capabilities.value.speed && speedInput.value !== "" ? speedInput.value : undefined;
+  const parsedSpeed = capabilities.value.speed && String(speedInput.value ?? "").trim() !== "" ? Number(speedInput.value) : undefined;
   const requestedFormat = !capabilities.value.builtin ? responseFormat.value : "";
   if (parsedSpeed !== undefined && (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.25 || parsedSpeed > 4.0)) {
     errorText.value = "语速倍率须在 0.25 ~ 4.0 之间，留空将跟随在线热调默认。";
     return;
   }
-  const parsedSteps = capabilities.value.steps && stepsInput.value !== "" ? Number(stepsInput.value) : undefined;
+  const parsedSteps = capabilities.value.steps && String(stepsInput.value ?? "").trim() !== "" ? Number(stepsInput.value) : undefined;
   if (parsedSteps !== undefined && (!Number.isInteger(parsedSteps) || parsedSteps < 1 || parsedSteps > 200)) {
     errorText.value = "采样步数须为 1 ~ 200 之间的整数，留空将跟随模型默认。";
     return;
   }
-  const cleanSeed = capabilities.value.seed ? seedInput.value.trim() : "";
+  const cleanSeed = capabilities.value.seed ? String(seedInput.value ?? "").trim() : "";
   let parsedSeed: number | undefined;
   if (cleanSeed) {
     if (!/^\d+$/.test(cleanSeed)) {

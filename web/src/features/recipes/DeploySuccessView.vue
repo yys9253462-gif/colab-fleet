@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskSensitive } from "@/shared/utils/format";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ArrowRight, RotateCcw } from "lucide-vue-next";
@@ -222,7 +223,7 @@ function handleDiagnosisAction(kind: string): void {
             <CopyButton :text="deployment.gateway_access.base_url" toast-target="接口地址" size="xs" />
           </div>
           <div class="break-all font-mono font-semibold text-nexus-text">
-            {{ deployment.gateway_access.base_url }}
+            {{ maskSensitive(deployment.gateway_access.base_url, ui.privacyMask, 12, 6) }}
           </div>
         </div>
 

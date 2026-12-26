@@ -445,12 +445,26 @@ def cmd_cleanup(job, args):
             fail("准备或导出阶段仍在运行，拒绝清理任务目录")
     shutil.rmtree(job, ignore_errors=True); emit({"ok": True})
 
+def _allowed_train_roots():
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    roots = {Path("/content/nexus_train"), SRC_ROOT, _resolve_train_root()}
+    h_norm = (os.environ.get("HOME") or "").strip().rstrip("/")
+    if _is_safe_home_dir(h_norm, my_uid):
+        roots.add(Path(h_norm) / ".cache" / "colab-nexus" / "train")
+    roots.add(Path(f"/tmp/colab-nexus-train-{my_uid if my_uid is not None else 0}"))
+    return {str(r).rstrip("/") for r in roots}
+
 def main():
+    global SRC_ROOT
     if len(sys.argv) < 3:
         fail("参数不足")
-    cmd, job = sys.argv[1], Path(sys.argv[2])
-    if not re.fullmatch(r"/content/nexus_train/train-[a-z0-9]{6,32}", str(job)):
+    raw_job = sys.argv[2].rstrip("/")
+    cmd, job = sys.argv[1], Path(raw_job)
+    if not raw_job.startswith("/") or ".." in job.parts or not re.fullmatch(r"train-[a-z0-9]{6,32}", job.name) or str(job.parent).rstrip("/") not in _allowed_train_roots():
         fail("任务目录不合法")
+    if any(os.path.islink(str(a)) for a in (job.parent, *job.parent.parents)):
+        fail("任务目录父链存在非法符号链接")
+    SRC_ROOT = job.parent
     try:
         args = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
         if cmd == "cancel" and args and args.get("verify_idle"):

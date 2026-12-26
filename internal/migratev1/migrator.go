@@ -142,20 +142,30 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		srcVault = core.NewVaultWithSecret(filepath.Join(srcDir, "vault"), v1Secret)
 	}
 
-	// 只读方式打开一代库（采用 url.URL 安全编码路径，确保兼容含特殊字符路径且零修改源目录任何字节）。
+	// 只读方式打开一代库（采用 url.URL 安全编码路径，统一启用 query_only(ON)，
+	// 且对干净停服 WAL 库附加 immutable=1，确保兼容只读备份卷与 0555 只读目录且零修改源目录任何字节）。
 	srcSlash := filepath.ToSlash(srcDBPath)
 	if !strings.HasPrefix(srcSlash, "/") {
 		srcSlash = "/" + srcSlash
 	}
+	srcQuery := url.Values{
+		"mode":    {"ro"},
+		"_pragma": {"busy_timeout(5000)", "query_only(ON)"},
+	}
+	if db.CanOpenSQLiteReadOnlyImmutable(srcDBPath) {
+		srcQuery.Set("immutable", "1")
+	}
 	srcURL := url.URL{
 		Scheme:   "file",
 		Path:     srcSlash,
-		RawQuery: url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)"}}.Encode(),
+		RawQuery: srcQuery.Encode(),
 	}
 	srcDB, err := sql.Open("sqlite", srcURL.String())
 	if err != nil {
 		return nil, fmt.Errorf("只读打开一代数据库失败: %w", err)
 	}
+	srcDB.SetMaxOpenConns(1)
+	srcDB.SetMaxIdleConns(1)
 	defer srcDB.Close()
 	if pingErr := srcDB.PingContext(ctx); pingErr != nil {
 		return nil, fmt.Errorf("只读探测一代数据库失败（若源库处于 WAL 模式且目录不可写，请先复制源目录或执行检查点后重试）: %w", pingErr)

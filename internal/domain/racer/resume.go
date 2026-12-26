@@ -29,8 +29,9 @@ const resumableSQL = "max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL AN
 // Owned 仅由 reviewCheckpoint 以紧凑 JSON 写入。恢复有确定胜卡的手停任务时必须保留 cancelled，绝不恢复新申请。
 const PendingWinnerSQL = `review_json LIKE '%"Owned":{%' AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL`
 
-// PendingReviewClaimsSQL 匹配无待登记胜卡但 review_json 仍可能含未闭合创建线索、人工核对端点或退卡后未结清隔离态的未结清不限轮数任务。
-const PendingReviewClaimsSQL = `(review_json LIKE '%"Claims":[{%' OR review_json LIKE '%"ManualEndpoint":"%' OR review_json LIKE '%"PostCreateReview":true%' OR review_json LIKE '%"ReleasedAt":"%' OR review_json LIKE '%"release-grace"%') AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL`
+// PendingReviewClaimsSQL 匹配无待登记胜卡但 review_json 非空非空对象（可能含未闭合创建线索、人工核对端点、
+// 退卡后未结清隔离态或已截断/损坏检查点，交由 Go 层 json.Unmarshal 与 openReviewAccountsAt 精确判定）的未结清不限轮数任务。
+const PendingReviewClaimsSQL = `TRIM(COALESCE(review_json,'')) NOT IN ('', '{}', 'null') AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL`
 
 const recoverySQL = "(" + resumableSQL + " OR (status='cancelled' AND " + PendingWinnerSQL + "))"
 
@@ -602,7 +603,7 @@ func (s *Service) releaseDeadRecheckOwner(ctx context.Context, taskID, ownerID, 
 			SET owner_id='', owner_heartbeat_at=NULL,
 			    suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
 			WHERE id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL
-			  AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=?`,
+			  AND COALESCE(owner_id,'')=? AND COALESCE(owner_heartbeat_at,'')=?`,
 			taskID, ownerID, beat)
 		return execErr
 	}); relErr != nil {
@@ -628,7 +629,7 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 	active, modeErr := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
 	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id,COALESCE(status,''),COALESCE(mode,''),COALESCE(owner_id,''),COALESCE(owner_heartbeat_at,''),COALESCE(review_json,''),COALESCE(created_at,'') FROM racer_tasks
 	    WHERE status IN ('succeeded','cancelled') AND finished_at IS NULL AND NOT (`+recoverySQL+`)
-	      AND (review_json LIKE '%"Claims"%' OR review_json LIKE '%"ManualEndpoint"%' OR review_json LIKE '%"PostCreateReview":true%' OR review_json LIKE '%"ReleasedAt":"%' OR review_json LIKE '%"release-grace"%')`)
+	      AND TRIM(COALESCE(review_json,'')) NOT IN ('', '{}', 'null')`)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -686,7 +687,7 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 			finErr := db.RunWithRetry(ctx, 5, func() error {
 				r, execErr := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=?, owner_id='', owner_heartbeat_at=NULL,
 					suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
-					WHERE id=? AND owner_id=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
+					WHERE id=? AND COALESCE(owner_id,'')=? AND status IN ('succeeded','cancelled') AND finished_at IS NULL AND review_json=?`,
 					core.UTCNowISO(), t.id, t.ownerID, t.raw)
 				if execErr != nil {
 					return execErr
@@ -784,7 +785,7 @@ func (s *Service) settleRestartedReviews(ctx context.Context, startup bool) (n i
 			claimErr := db.RunWithRetry(budgetCtx, 5, func() error {
 				res, execErr := s.store.SQL.ExecContext(budgetCtx, `UPDATE racer_tasks
 					SET owner_id=?, owner_heartbeat_at=?
-					WHERE id=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=?
+					WHERE id=? AND COALESCE(owner_id,'')=? AND COALESCE(owner_heartbeat_at,'')=?
 					  AND status=? AND finished_at IS NULL AND review_json=? AND NOT (`+PendingWinnerSQL+`)`,
 					claimOwner, claimBeat, t.id, t.ownerID, t.beat, t.status, t.raw)
 				if execErr != nil {

@@ -201,6 +201,16 @@ func NewService(store *db.Store, vault *core.Vault, lock bus.DistLock, settings 
 	return svc
 }
 
+// closeIdleIfSupported 在短生命周期外部客户端实现空闲连接关闭接口时立即回收连接池，避免空闲 HTTP/2 连接滞留。
+func closeIdleIfSupported(client any) {
+	if client == nil {
+		return
+	}
+	if closer, ok := client.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 func (s *Service) now() time.Time {
 	return s.clock().UTC()
 }
@@ -753,11 +763,17 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		if err := s.cleanupExpiredCLIEnvironment(cleanupCtx, profile); err != nil {
 			s.writeAuditLog(ctx, actor, "account.profile_cleanup", accountID, "warning", "账号已删除，凭据目录等待下一次回收", nil)
 		}
+		if dir, dirErr := checkedCLIProfile(s.settings.DataDir, profile); dirErr == nil {
+			colab.PurgeCLIProfileRuntimeState(dir)
+		}
 	}
 	for _, envID := range expiredReauthEnvs {
 		_, _ = s.CancelCLIWebLogin(cleanupCtx, envID)
 		if cleanErr := s.cleanupExpiredCLIEnvironment(cleanupCtx, envID); cleanErr != nil {
 			slog.Warn("删除账号后回收已过期定向重授权环境目录暂未完成，将等待下一次清理", "account_id", accountID, "environment_id", envID, "error", colab.RedactSecrets(cleanErr.Error()))
+		}
+		if dir, dirErr := checkedCLIProfile(s.settings.DataDir, envID); dirErr == nil {
+			colab.PurgeCLIProfileRuntimeState(dir)
 		}
 	}
 	s.writeAuditLog(ctx, actor, "account.delete", accountID, "ok", fmt.Sprintf("删除账号「%s」", deletedAlias), nil)

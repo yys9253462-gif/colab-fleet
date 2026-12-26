@@ -238,6 +238,7 @@ func MultimodalServerSource() string {
 	parts := []string{
 		mustReadAsset("torch_compat.py"),
 		mustReadAsset("multimodal_core.py"),
+		mustReadAsset("multimodal_model_view.py"),
 		mustReadAsset("multimodal_image_flagships.py"),
 		mustReadAsset("multimodal_audio_flagships.py"),
 		mustReadAsset("multimodal_l4_opts.py"),
@@ -583,6 +584,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
 		"{{WEIGHT_PROGRESS}}", strings.TrimRight(withHFRetry.Replace(mustReadAsset("vllm_weight_progress.py")), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
+		"{{VLLM_FA_PROBE}}", strings.TrimRight(mustReadAsset("vllm_fa_probe.sh"), "\n"),
 		"{{PARSER_PROBE}}", strings.TrimRight(mustReadAsset("vllm_parser_probe.py"), "\n"),
 		"{{TOOL_CALL_PARSER}}", toolParser,
 		"{{REASONING_PARSER}}", reasoningParser,
@@ -676,9 +678,9 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	}
 	kvCacheType := strings.ToLower(strings.TrimSpace(p.KVCacheType))
 	switch kvCacheType {
-	case "", "auto", "off", "none", "q8_0", "q8_0_q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16":
+	case "", "auto", "off", "none", "q8_0", "q8_0_q4_0", "q8_0/q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16":
 	default:
-		return "", fmt.Errorf("kv_cache_type 仅支持 auto/off/none/q8_0/q8_0_q4_0/auto_128k_q4/q4_0/q4_1/f16/bf16，实际: %q", p.KVCacheType)
+		return "", fmt.Errorf("kv_cache_type 仅支持 auto/off/none/q8_0/q8_0_q4_0/q8_0/q4_0/auto_128k_q4/q4_0/q4_1/f16/bf16，实际: %q", p.KVCacheType)
 	}
 	specDFlash := strings.ToLower(strings.TrimSpace(p.SpecDFlash))
 	switch specDFlash {
@@ -767,6 +769,7 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
 		"{{GGUF_RESOLVER_PY}}", mustReadAsset("gguf_extras.py")+"\n"+mustReadAsset("gguf_resolver.py"),
+		"{{GGUF_VRAM_GUARD}}", mustReadAsset("gguf_vram_guard.sh"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
 		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),

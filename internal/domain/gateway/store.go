@@ -409,9 +409,15 @@ func (s *Service) acquireMediaResponseBudget(reserveBytes int64) (func(), bool) 
 
 // Close 优雅停止后台异步生图队列工作协程与在途任务，避免停机或测试退出泄漏协程。
 func (s *Service) Close() {
+	_ = s.CloseWithContext(context.Background())
+}
+
+// CloseWithContext 在给定上下文预算内优雅停止异步生图队列并等待收尾收敛。
+func (s *Service) CloseWithContext(ctx context.Context) error {
 	if s != nil && s.imageJobs != nil {
-		s.imageJobs.close()
+		return s.imageJobs.closeWithContext(ctx)
 	}
+	return nil
 }
 
 // RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。

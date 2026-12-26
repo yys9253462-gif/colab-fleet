@@ -10,6 +10,7 @@ import (
 const (
 	routeCacheTTL        = 15 * time.Second
 	routeCacheMaxEntries = 512
+	routeCacheMaxNodeGen = 2048
 )
 
 type resolvedRoute struct {
@@ -23,20 +24,25 @@ type resolvedRoute struct {
 
 // routeCache 缓存部署到隧道参数与远端端口的解析结果。命中后仍经 TunnelManager 建立或复用转发，
 // 隧道失效时转发报错、调用方回退完整解析并清除该节点缓存；节点被显式失效时同步清除并递增节点代际版本号，
-// 防止慢请求在缓存失效后把旧凭据或旧配置回写进缓存。
+// 防止慢请求在缓存失效后把旧凭据或旧配置回写进缓存；当失效节点代际键超过上限时推进全局代际 allGen 并重建映射防内存慢漏。
 type routeCache struct {
 	mu      sync.Mutex
 	entries map[string]resolvedRoute
+	allGen  uint64
 	nodeGen map[string]uint64
+}
+
+func (c *routeCache) currentGenLocked(nodeID string) uint64 {
+	if c.nodeGen == nil {
+		return c.allGen
+	}
+	return c.allGen + c.nodeGen[nodeID]
 }
 
 func (c *routeCache) gen(nodeID string) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.nodeGen == nil {
-		return 0
-	}
-	return c.nodeGen[nodeID]
+	return c.currentGenLocked(nodeID)
 }
 
 func (c *routeCache) get(key string) (resolvedRoute, bool) {
@@ -62,11 +68,7 @@ func (c *routeCache) put(key, nodeID string, r resolvedRoute) {
 func (c *routeCache) putIfGen(key, nodeID string, expectedGen uint64, r resolvedRoute) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var current uint64
-	if c.nodeGen != nil {
-		current = c.nodeGen[nodeID]
-	}
-	if current != expectedGen {
+	if c.currentGenLocked(nodeID) != expectedGen {
 		return false
 	}
 	c.putLocked(key, nodeID, r)
@@ -112,9 +114,21 @@ func (c *routeCache) dropNode(nodeID string) {
 		c.nodeGen = make(map[string]uint64)
 	}
 	c.nodeGen[nodeID]++
+	now := time.Now()
 	for k, v := range c.entries {
-		if v.nodeID == nodeID {
+		if v.nodeID == nodeID || now.After(v.expiresAt) {
 			delete(c.entries, k)
 		}
+	}
+	if len(c.nodeGen) > routeCacheMaxNodeGen {
+		var maxNodeGen uint64
+		for _, g := range c.nodeGen {
+			if g > maxNodeGen {
+				maxNodeGen = g
+			}
+		}
+		// 整体推进全局基线代际超过压实前所有节点的最高代际，确保在途慢解析绝不发生代际倒退或误回写旧凭据，同时回收全部历史节点键。
+		c.allGen += maxNodeGen + 1
+		c.nodeGen = make(map[string]uint64)
 	}
 }

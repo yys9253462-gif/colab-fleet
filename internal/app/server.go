@@ -837,7 +837,15 @@ func (a *Application) Close() error {
 
 	runDrain(a.workerWG.Wait)
 	if a.Gateway != nil {
-		runDrain(a.Gateway.Close)
+		runDrain(func() {
+			if drainBudget > 0 {
+				gwCtx, gwCancel := context.WithTimeout(context.Background(), drainBudget)
+				defer gwCancel()
+				_ = a.Gateway.CloseWithContext(gwCtx)
+				return
+			}
+			a.Gateway.Close()
+		})
 	}
 	if a.Pool != nil {
 		runDrain(a.Pool.WaitRemoteNodeProbes)
@@ -905,8 +913,15 @@ func (a *Application) Close() error {
 		}
 	}
 
-	// 阶段二：关库前刷盘排队中的网关与模型上下文协议异步计量日志。
+	// 阶段二：若阶段一并行排水触及上限，先在受控预算内再等一次异步生图队列收尾，再刷盘计量日志，防止关隧道/关库竞态。
 	if a.Gateway != nil {
+		if gwWait := capBudget(1500*time.Millisecond, 1000*time.Millisecond); gwWait > 0 {
+			gwCtx, gwCancel := context.WithTimeout(context.Background(), gwWait)
+			if err := a.Gateway.CloseWithContext(gwCtx); err != nil {
+				log.Printf("[星穹二代] 异步生图队列收尾等待达到 %v 上限，继续推进日志刷盘与资源关闭", gwWait)
+			}
+			gwCancel()
+		}
 		if flushWait := capBudget(closeLogFlushTimeout, 1000*time.Millisecond); flushWait > 0 {
 			a.Gateway.FlushRequestLogs(flushWait)
 		} else if rem := capBudget(closeLogFlushTimeout, 0); rem > 0 {

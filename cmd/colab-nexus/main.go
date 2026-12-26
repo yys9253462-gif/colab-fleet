@@ -380,6 +380,20 @@ func runMigrateV1WithStdin(args []string, stdin io.Reader) error {
 	}
 
 	ctx := context.Background()
+	// 无论是否传入 --dry-run，若一代源库存在未合并 WAL 或活跃 -shm（无法以 immutable=1 零落盘打开），
+	// 在类 Unix 环境下必须先过跨用户属主护栏，严防以 root 演练/迁移在非特权源目录新建 root:root 属主的 -shm 文件。
+	if srcAbs, absErr := filepath.Abs(cleanFrom); absErr == nil {
+		srcDB := filepath.Join(srcAbs, "nexus.db")
+		if _, statErr := os.Lstat(srcDB); statErr == nil && !db.CanOpenSQLiteReadOnlyImmutable(srcDB) {
+			guardCmd := "migrate-v1"
+			if *dryRun {
+				guardCmd = "migrate-v1 --dry-run"
+			}
+			if err := guardCrossUserWriteOwnership(guardCmd, srcDB, srcDB+"-wal", srcDB+"-shm", srcAbs); err != nil {
+				return err
+			}
+		}
+	}
 	var dstStore *db.Store
 	var dstVault *core.Vault
 	// 严格零写盘红线：--dry-run 演练绝不初始化目标库或主密钥；

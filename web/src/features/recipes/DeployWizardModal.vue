@@ -35,10 +35,12 @@ import {
   VRAM_SAFE_FRACTION,
   calcMinVramGbForRacer,
   describeVllmAcceleration,
+  evaluateVramGuard,
   formatAdvancedOptionLabel,
   formatQuantLabel,
   isVllmRecipe,
   matchesContextPreset,
+  parseExplicitVllmMemUtil,
   recommendedRacerTiersForVram,
   resolveUncensoredLoRAInfo
 } from "./vramEstimate";
@@ -205,7 +207,7 @@ const estimateRequest = computed(() => {
     ...(Number.isFinite(gpuLayersRaw) && gpuLayersRaw > 0 ? { gpu_layers: Math.round(gpuLayersRaw) } : {}),
     ...(Number.isFinite(framesRaw) && framesRaw > 0 ? { frames: Math.round(framesRaw) } : {}),
     ...(Number.isFinite(memUtilRaw) && memUtilRaw > 0.05 && memUtilRaw <= 0.99 ? { gpu_memory_utilization: memUtilRaw } : {}),
-    ...(kvCacheDtypeRaw && kvCacheDtypeRaw !== "auto" ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
+    ...(kvCacheDtypeRaw ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
     ...(visionModeRaw === "on" || visionModeRaw === "off" ? { vision_mode: visionModeRaw } : {}),
@@ -299,11 +301,7 @@ function mergeCapacityLock(node: PoolNodeOut): PoolNodeOut {
 
 function explicitVllmMemUtil(): number | null {
   if (!isVllmRecipe(props.recipe)) return null;
-  const raw = formParams.gpu_memory_utilization ?? props.recipe?.workflow_json?.gpu_memory_utilization;
-  if (raw === undefined || raw === null || raw === "") return null;
-  const n = Number(raw);
-  if (Number.isFinite(n) && n > 0.05 && n <= 0.99) return n;
-  return null;
+  return parseExplicitVllmMemUtil(formParams, props.recipe?.workflow_json);
 }
 
 function fitsWithExisting(nodeId: string): boolean {
@@ -312,17 +310,13 @@ function fitsWithExisting(nodeId: string): boolean {
   const budget = budgetFor(node);
   const diskEval = evaluateDiskBudget(effectiveDiskGb.value, node, CLOUD_DISK_SAFE_LIMIT_GB, cap?.disk_limit_gb);
   if (budget.block || diskEval.exceeds || !cap || cap.total_vram_gb <= 0) return false;
-  if (isVllmRecipe(props.recipe)) {
-    const expUtil = explicitVllmMemUtil();
-    const poolUtil = expUtil ?? 0.9;
-    if (cap.occupied_vram_gb > 0) {
-      const freePhysical = Math.max(0, cap.total_vram_gb - cap.occupied_vram_gb);
-      return budget.required <= cap.total_vram_gb * poolUtil && freePhysical >= cap.total_vram_gb * poolUtil;
-    }
-    const emptyLimit = expUtil !== null ? cap.total_vram_gb * expUtil : cap.total_vram_gb * VRAM_SAFE_FRACTION;
-    return budget.required <= emptyLimit;
-  }
-  return cap.occupied_vram_gb + budget.required <= cap.total_vram_gb * VRAM_SAFE_FRACTION;
+  return evaluateVramGuard({
+    totalVramGb: cap.total_vram_gb,
+    requiredVramGb: budget.required,
+    occupiedVramGb: cap.occupied_vram_gb,
+    isVllm: isVllmRecipe(props.recipe),
+    explicitVllmMemUtil: explicitVllmMemUtil()
+  }).ok;
 }
 
 function needsOccupancyCheck(node: PoolNodeOut) {
@@ -369,37 +363,46 @@ const vramSegments = computed(() => {
 
 const chosenBudget = computed(() => budgetFor(chosenNode.value));
 const hardwareBlocked = computed(() => chosenNode.value && chosenBudget.value.block);
-const vramStatus = computed(() => {
+const chosenVramGuard = computed(() => {
   if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
+  return evaluateVramGuard({
+    totalVramGb: capacity.value.total_vram_gb,
+    requiredVramGb: dynamicVramGb.value,
+    occupiedVramGb: effectiveOccupiedGb.value,
+    isVllm: isVllmRecipe(props.recipe),
+    explicitVllmMemUtil: explicitVllmMemUtil()
+  });
+});
+
+const vramStatus = computed(() => {
+  if (!capacity.value || capacity.value.total_vram_gb <= 0 || !chosenVramGuard.value) return null;
   if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
   const total = capacity.value.total_vram_gb;
   const req = effectiveTotalNeededGb.value;
-  const ratio = req / total;
+  const guard = chosenVramGuard.value;
   const coresidentExtra = capacity.value.coresident_audio_reserve_gb && capacity.value.coresident_audio_reserve_gb > 0
     ? `（含 ASR+TTS 共卡护栏缓冲 +${capacity.value.coresident_audio_reserve_gb.toFixed(1)} GB）`
     : "";
   const modeNote = effectiveOccupiedGb.value > 0
     ? `共需约 ${req.toFixed(2)} GB（已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB${coresidentExtra} + 本模型 ${dynamicVramGb.value} GB）`
     : `当前配置需约 ${dynamicVramGb.value} GB`;
-  const isVllm = isVllmRecipe(props.recipe);
-  const expUtil = explicitVllmMemUtil();
-  const safeRatio = isVllm && expUtil !== null ? expUtil : VRAM_SAFE_FRACTION;
-  const safeLimit = total * safeRatio;
-  if (isVllm && effectiveOccupiedGb.value > 0) {
-    const poolUtil = expUtil ?? 0.9;
-    const poolBudget = total * poolUtil;
-    const freePhysical = Math.max(0, total - effectiveOccupiedGb.value);
-    if (dynamicVramGb.value > poolBudget || freePhysical < poolBudget) {
+  if (guard.poolBlocked && guard.vllmPoolBudgetGb !== null && guard.vllmPoolUtil !== null) {
+    const poolPct = Math.round(guard.vllmPoolUtil * 100);
+    if (guard.poolRequiredExceeded) {
       return {
         level: "blocked" as const,
-        text: `vLLM 混部显存池不足：需独占 ${poolBudget.toFixed(2)} GB 显存池（${(poolUtil * 100).toFixed(0)}%），扣除同卡已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB 后仅剩 ${freePhysical.toFixed(2)} GB（请切换替换模式或调低显存利用率）`
+        text: `vLLM 混部显存池不足：本模型预计需 ${dynamicVramGb.value} GB，超出单进程 ${guard.vllmPoolBudgetGb.toFixed(2)} GB 显存池（${poolPct}%）（请调高显存利用率或切换替换模式）`
       };
     }
-  }
-  if (req > safeLimit) {
     return {
       level: "blocked" as const,
-      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${safeLimit.toFixed(2)} GB）`
+      text: `vLLM 混部显存池不足：需独占 ${guard.vllmPoolBudgetGb.toFixed(2)} GB 显存池（${poolPct}%），扣除同卡已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB 后仅剩 ${guard.freePhysicalGb.toFixed(2)} GB（请切换替换模式或调低显存利用率）`
+    };
+  }
+  if (!guard.ok) {
+    return {
+      level: "blocked" as const,
+      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${guard.effectiveLimitGb.toFixed(2)} GB）`
     };
   }
   if (chosenNode.value && needsOccupancyCheck(chosenNode.value)) {
@@ -408,7 +411,7 @@ const vramStatus = computed(() => {
       text: `请先核实原面板上的模型和实际显存占用。当前配置预计需要 ${dynamicVramGb.value} GB，其他面板的占用可能未计入。`
     };
   }
-  if (ratio > 0.78) {
+  if (guard.tight) {
     return {
       level: "tight" as const,
       text: `显存紧凑可用：${modeNote} / 共 ${total.toFixed(2)} GB（余 ${(total - req).toFixed(1)} GB）`
@@ -416,7 +419,7 @@ const vramStatus = computed(() => {
   }
   return {
     level: "safe" as const,
-    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(safeLimit - req).toFixed(1)} GB`
+    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(guard.effectiveLimitGb - req).toFixed(1)} GB`
   };
 });
 
@@ -914,13 +917,13 @@ function goRacer(): void {
               />
               <span
                 class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500"
-                style="left: 92%"
-                title="92% 安全红线"
+                :style="{ left: `${chosenVramGuard?.safeLinePercent ?? 92}%` }"
+                :title="chosenVramGuard?.safeLineLabel || '92% 安全红线'"
               />
             </div>
             <div class="flex items-center justify-between font-mono text-[10px] opacity-85">
               <span>预计占 {{ vramSegments.totalPct.toFixed(0) }}%（{{ effectiveTotalNeededGb.toFixed(2) }} / {{ vramSegments.total.toFixed(2) }} GB）</span>
-              <span>92% 安全红线</span>
+              <span>{{ chosenVramGuard?.safeLineLabel || "92% 安全红线" }}</span>
             </div>
           </div>
 

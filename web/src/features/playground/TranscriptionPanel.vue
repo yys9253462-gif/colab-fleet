@@ -59,7 +59,20 @@ watch(
 );
 
 watch(
-  () => [props.apiKey, props.model] as const,
+  () => props.model,
+  (next, prev) => {
+    // 切换顶部转写模型时立即中止在途转写请求并复位计时，防止旧模型延迟返回覆盖新模型视图
+    if (next !== prev) {
+      cancelTranscribe(false);
+      elapsedSec.value = 0;
+    }
+    errorGuide.value = null;
+    error.value = "";
+  }
+);
+
+watch(
+  () => props.apiKey,
   () => {
     errorGuide.value = null;
     error.value = "";

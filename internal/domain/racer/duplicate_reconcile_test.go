@@ -202,8 +202,24 @@ func TestReconcileReleasedPeerScopeAndLateSync(t *testing.T) {
 		(SELECT status FROM recipe_deployments WHERE id='dep') FROM pool_nodes`).Scan(&total, &peers, &dep); err != nil {
 		t.Fatal(err)
 	}
+	// BUG-06/OPT-03：node-adopt-peer 上存在活跃 running 部署，必须受活跃部署防线保护不被误删；
+	// 同轮无活跃业务的 node-colab-peer 与 node-orphan-peer 应正常清理。
+	if total != 9 || peers != 1 || dep != "running" {
+		t.Fatalf("活跃部署保护期间剩余节点 %d，多余卡 %d，部署状态 %s", total, peers, dep)
+	}
+	// 部署停止后再次回收，node-adopt-peer 即可正常清理。
+	if _, err := env.store.SQL.Exec("UPDATE recipe_deployments SET status='stopped' WHERE id='dep'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.svc.reconcileReleasedPeer(ctx, started, res); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*),SUM(CASE WHEN id IN ('node-colab-peer','node-adopt-peer','node-orphan-peer') THEN 1 ELSE 0 END),
+		(SELECT status FROM recipe_deployments WHERE id='dep') FROM pool_nodes`).Scan(&total, &peers, &dep); err != nil {
+		t.Fatal(err)
+	}
 	if total != 8 || peers != 0 || dep != "stopped" {
-		t.Fatalf("剩余节点 %d，多余卡 %d，部署状态 %s", total, peers, dep)
+		t.Fatalf("部署停止后剩余节点 %d，多余卡 %d，部署状态 %s", total, peers, dep)
 	}
 
 	// 无对应本地节点时，仍需要挡住请求早于退卡、落库晚于退卡的旧清单。
@@ -258,11 +274,14 @@ func TestLegacyWebReleasedPeerOnlyRemovesCurrentSync(t *testing.T) {
 	start := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	at := start.Format(time.RFC3339)
 	insertPeerNode(t, env, "node-colab-peer", "acc-r1", "live", "ep", "", at)
-	insertPeerNode(t, env, "node-colab-old", "acc-r1", "live", "ep", "", start.Add(-time.Second).Format(time.RFC3339))
+	// 比 start 早 2 秒的同轮时钟偏差卡位于 ±5 秒容差窗内，应一并清理；
+	// 比 start 早 10 秒的本轮前存量旧卡超出 5 秒容差窗，必须保留。
+	insertPeerNode(t, env, "node-colab-skew", "acc-r1", "live", "ep", "", start.Add(-2*time.Second).Format(time.RFC3339))
+	insertPeerNode(t, env, "node-colab-old", "acc-r1", "live", "ep", "", start.Add(-10*time.Second).Format(time.RFC3339))
 	insertPeerNode(t, env, "node-colab-other", "other", "live", "ep", "", at)
 	insertPeerNode(t, env, "node-colab-win", "acc-r1", "live", "winner", "", at)
 	insertPeerNode(t, env, "node-colab-cli", "acc-r1", "live", "ep", "distinct-cli", at)
-	if _, err := env.store.SQL.Exec("UPDATE accounts SET burn_rate_per_hour=8 WHERE id='acc-r1'"); err != nil {
+	if _, err := env.store.SQL.Exec("UPDATE accounts SET burn_rate_per_hour=10 WHERE id='acc-r1'"); err != nil {
 		t.Fatal(err)
 	}
 	res := &AllocateResult{Mode: "live", AccountID: "acc-r1", ColabEndpoint: "ep"}
@@ -271,7 +290,7 @@ func TestLegacyWebReleasedPeerOnlyRemovesCurrentSync(t *testing.T) {
 	}
 	var peers, remaining, charges int
 	var burn float64
-	if err := env.store.Reader().QueryRow(`SELECT (SELECT COUNT(*) FROM pool_nodes WHERE id='node-colab-peer'),
+	if err := env.store.Reader().QueryRow(`SELECT (SELECT COUNT(*) FROM pool_nodes WHERE id IN ('node-colab-peer','node-colab-skew')),
 		(SELECT COUNT(*) FROM pool_nodes), (SELECT COUNT(*) FROM ledger_records), burn_rate_per_hour
 		FROM accounts WHERE id='acc-r1'`).Scan(&peers, &remaining, &charges, &burn); err != nil {
 		t.Fatal(err)

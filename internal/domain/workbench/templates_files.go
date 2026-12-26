@@ -521,6 +521,8 @@ func classifyRemoteFileError(opLabel string, out ExecOutput, execErr error) erro
 			return fmt.Errorf("%w: 目标文件超过 10 MB 在线原地覆盖上限，请改用终端命令行处理大文件", ErrFileTooLarge)
 		case strings.Contains(rawStderr, "FILE_TOO_LARGE"):
 			return fmt.Errorf("%w: 远端文件体积超出 10 MB 在线处理上限", ErrFileTooLarge)
+		case strings.Contains(rawStderr, "DISK_SPACE_LOW"):
+			return fmt.Errorf("%w: 远端目标分区剩余磁盘空间不足，无法安全写入该文件，请清理节点空间后重试", ErrRemoteFileIO)
 		case strings.Contains(rawStderr, "PATH_ESCAPE"):
 			return fmt.Errorf("%w: %s失败：路径越出允许工作区范围", ErrInvalidInput, opLabel)
 		case strings.Contains(rawStderr, "FILE_NOT_FOUND") || strings.Contains(rawStderr, "NOT_FOUND"):

@@ -64,6 +64,7 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen4-35B-A3B-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q3_K_XL", "IQ2_XXS", "Q5_K_M"]}
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-muse-glimmer-15-30b"
     name: "Muse Glimmer 1.5 30B（Meta 原版无损 vLLM 旗舰）"

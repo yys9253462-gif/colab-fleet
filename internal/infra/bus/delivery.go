@@ -41,37 +41,43 @@ func redisPubSubBufSizeForTopic(topic string) int {
 	return defaultRedisPubSubBufSize
 }
 
-// IsProtectedEvent 判断给定事件是否属于控制指令、终态事件或高危告警（含 F-03 算力池扣费/失联告警与抢卡控制主题）。
-// 受保护事件在慢消费者通道满载时不会被后续普通日志/进度事件顶掉。
-func IsProtectedEvent(topic string, payload []byte) bool {
-	switch topic {
-	case TopicClusterControl, "racer.history.cleared", "racer.winner.settled":
-		return true
-	}
-	kind := extractEventType(payload)
-	switch kind {
-	case "winner_locked", "task_cancelled", "task_failed",
-		"release_unconfirmed", "review_alert", "racer_wait_alert",
-		"unlocated_assignment", "keep_alive_session_gone",
-		"done", "failed", "cancelled", "completed", "error", "stopped":
-		return true
-	default:
-		return false
-	}
+const (
+	eventPriorityNormal    uint8 = 0 // 普通日志/进度事件
+	eventPriorityProtected uint8 = 1 // 受保护终态事件
+	eventPriorityHighAlert uint8 = 2 // 控制指令与高危告警事件
+)
+
+type queuedEvent struct {
+	ev   Event
+	prio uint8
 }
 
-func isHighPriorityAlertEvent(topic string, payload []byte) bool {
+// classifyEventPriority 在加锁入队前一次性完成事件优先级分类，避免慢消费者淘汰时在持锁区间重复反序列化 JSON。
+func classifyEventPriority(topic string, payload []byte) uint8 {
 	switch topic {
 	case TopicClusterControl, "racer.history.cleared", "racer.winner.settled":
-		return true
+		return eventPriorityHighAlert
 	}
 	switch extractEventType(payload) {
 	case "release_unconfirmed", "review_alert", "racer_wait_alert",
 		"unlocated_assignment", "keep_alive_session_gone":
-		return true
+		return eventPriorityHighAlert
+	case "winner_locked", "task_cancelled", "task_failed",
+		"done", "failed", "cancelled", "completed", "error", "stopped":
+		return eventPriorityProtected
 	default:
-		return false
+		return eventPriorityNormal
 	}
+}
+
+// IsProtectedEvent 判断给定事件是否属于控制指令、终态事件或高危告警（含 F-03 算力池扣费/失联告警与抢卡控制主题）。
+// 受保护事件在慢消费者通道满载时不会被后续普通日志/进度事件顶掉。
+func IsProtectedEvent(topic string, payload []byte) bool {
+	return classifyEventPriority(topic, payload) >= eventPriorityProtected
+}
+
+func isHighPriorityAlertEvent(topic string, payload []byte) bool {
+	return classifyEventPriority(topic, payload) >= eventPriorityHighAlert
 }
 
 func extractEventType(payload []byte) string {
@@ -95,7 +101,7 @@ func extractEventType(payload []byte) string {
 type priorityPipe struct {
 	mu        sync.Mutex
 	out       chan Event
-	pending   []Event
+	pending   []queuedEvent
 	bufCap    int
 	inFlight  bool
 	closed    bool
@@ -113,7 +119,7 @@ func newPriorityPipe(totalCap int) *priorityPipe {
 	bufCap := totalCap - outCap
 	p := &priorityPipe{
 		out:      make(chan Event, outCap),
-		pending:  make([]Event, 0, min(bufCap, 64)),
+		pending:  make([]queuedEvent, 0, min(bufCap, 64)),
 		bufCap:   bufCap,
 		notify:   make(chan struct{}, 1),
 		stopCh:   make(chan struct{}),
@@ -128,6 +134,12 @@ func (p *priorityPipe) channel() <-chan Event {
 }
 
 func (p *priorityPipe) enqueue(ev Event, onDiscard func(dropped Event, protected bool)) {
+	prio := classifyEventPriority(ev.Topic, ev.Payload)
+	p.enqueueWithPriority(ev, prio, onDiscard)
+}
+
+func (p *priorityPipe) enqueueWithPriority(ev Event, prio uint8, onDiscard func(dropped Event, protected bool)) {
+	item := queuedEvent{ev: ev, prio: prio}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -147,9 +159,9 @@ func (p *priorityPipe) enqueue(ev Event, onDiscard func(dropped Event, protected
 		maxPending--
 	}
 	if len(p.pending) < maxPending {
-		p.pending = append(p.pending, ev)
+		p.pending = append(p.pending, item)
 	} else {
-		p.evictAndAppendLocked(ev, maxPending, onDiscard)
+		p.evictAndAppendLocked(item, maxPending, onDiscard)
 	}
 	p.mu.Unlock()
 
@@ -159,51 +171,51 @@ func (p *priorityPipe) enqueue(ev Event, onDiscard func(dropped Event, protected
 	}
 }
 
-func (p *priorityPipe) evictAndAppendLocked(ev Event, maxPending int, onDiscard func(dropped Event, protected bool)) {
+func (p *priorityPipe) evictAndAppendLocked(item queuedEvent, maxPending int, onDiscard func(dropped Event, protected bool)) {
 	if maxPending <= 0 {
 		if onDiscard != nil {
-			onDiscard(ev, IsProtectedEvent(ev.Topic, ev.Payload))
+			onDiscard(item.ev, item.prio >= eventPriorityProtected)
 		}
 		return
 	}
-	// 优先淘汰队列中最旧的非受保护普通事件，保全全部终态/高危/控制事件。
+	// 优先淘汰队列中最旧的非受保护普通事件，保全全部终态/高危/控制事件（纯字节整数比较，锁内零 JSON 解析）。
 	dropIdx := -1
-	for i, item := range p.pending {
-		if !IsProtectedEvent(item.Topic, item.Payload) {
+	for i := range p.pending {
+		if p.pending[i].prio == eventPriorityNormal {
 			dropIdx = i
 			break
 		}
 	}
 	if dropIdx >= 0 {
-		dropped := p.pending[dropIdx]
+		dropped := p.pending[dropIdx].ev
 		if onDiscard != nil {
 			onDiscard(dropped, false)
 		}
 		copy(p.pending[dropIdx:], p.pending[dropIdx+1:])
-		p.pending[len(p.pending)-1] = ev
+		p.pending[len(p.pending)-1] = item
 		return
 	}
 	// 队列全部为受保护事件：若新事件普通则直接丢弃，绝不顶掉任何受保护事件。
-	if !IsProtectedEvent(ev.Topic, ev.Payload) {
+	if item.prio == eventPriorityNormal {
 		if onDiscard != nil {
-			onDiscard(ev, false)
+			onDiscard(item.ev, false)
 		}
 		return
 	}
 	// 队列与新事件均受保护：优先淘汰最旧的非高危受保护事件，尽量保全控制指令与高危扣费/失联告警。
 	dropIdx = 0
-	for i, item := range p.pending {
-		if !isHighPriorityAlertEvent(item.Topic, item.Payload) {
+	for i := range p.pending {
+		if p.pending[i].prio < eventPriorityHighAlert {
 			dropIdx = i
 			break
 		}
 	}
-	dropped := p.pending[dropIdx]
+	dropped := p.pending[dropIdx].ev
 	if onDiscard != nil {
 		onDiscard(dropped, true)
 	}
 	copy(p.pending[dropIdx:], p.pending[dropIdx+1:])
-	p.pending[len(p.pending)-1] = ev
+	p.pending[len(p.pending)-1] = item
 }
 
 func (p *priorityPipe) pump() {
@@ -224,15 +236,15 @@ func (p *priorityPipe) pump() {
 				continue
 			}
 		}
-		ev := p.pending[0]
+		head := p.pending[0]
 		copy(p.pending, p.pending[1:])
-		p.pending[len(p.pending)-1] = Event{}
+		p.pending[len(p.pending)-1] = queuedEvent{}
 		p.pending = p.pending[:len(p.pending)-1]
 		p.inFlight = true
 		p.mu.Unlock()
 
 		select {
-		case p.out <- ev:
+		case p.out <- head.ev:
 			p.mu.Lock()
 			if len(p.pending) == 0 {
 				p.inFlight = false
@@ -242,8 +254,8 @@ func (p *priorityPipe) pump() {
 			// 停机/退订瞬间将未发出的队头事件放回 pending 队头，由 close() 尽量非阻塞冲刷至 out 后关闭通道。
 			p.mu.Lock()
 			p.inFlight = false
-			restored := make([]Event, 0, len(p.pending)+1)
-			restored = append(restored, ev)
+			restored := make([]queuedEvent, 0, len(p.pending)+1)
+			restored = append(restored, head)
 			restored = append(restored, p.pending...)
 			p.pending = restored
 			p.mu.Unlock()
@@ -268,7 +280,7 @@ func (p *priorityPipe) close() {
 		p.mu.Unlock()
 		for _, item := range remaining {
 			select {
-			case p.out <- item:
+			case p.out <- item.ev:
 			default:
 				// 消费者已放弃读取导致 out 仍满时立即停止，绝不阻塞退订或泄漏协程。
 				goto doneFlush

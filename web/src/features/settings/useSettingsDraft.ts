@@ -79,6 +79,23 @@ function createSettingsDraft(enabled: Ref<boolean>) {
     return patch;
   });
   const dirty = computed(() => Object.keys(changes.value).length > 0);
+  const changedSections = computed<string[]>(() => {
+    const patch = changes.value;
+    const sections: string[] = [];
+    if ("mode" in patch || "site_title" in patch || "privacy_mask_default" in patch) {
+      sections.push("站点设置");
+    }
+    if ("keep_alive_default_interval_seconds" in patch || "billing_reconcile_interval_seconds" in patch) {
+      sections.push("显卡与保活");
+    }
+    if ("default_proxy_url" in patch) {
+      sections.push("默认出口代理");
+    }
+    if ("hf_token" in patch) {
+      sections.push("门禁访问令牌");
+    }
+    return sections;
+  });
 
   const save = useMutation({
     mutationFn: async () => {
@@ -142,7 +159,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   });
 
   const busy = computed(() => save.isPending.value || clearProxy.isPending.value || clearHFToken.isPending.value);
-  return { query, form, dirty, proxyInput, hfTokenInput, save, reset, clearProxy, clearHFToken, busy };
+  return { query, form, dirty, changedSections, proxyInput, hfTokenInput, save, reset, clearProxy, clearHFToken, busy };
 }
 
 const draftKey: InjectionKey<ReturnType<typeof createSettingsDraft>> = Symbol("设置草稿");

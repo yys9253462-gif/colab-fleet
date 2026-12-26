@@ -20,8 +20,10 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 const (
@@ -604,7 +606,11 @@ func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Servic
 		return conn.Write(writeCtx, websocket.MessageText, raw)
 	}
 
+	var revokeAuditOnce sync.Once
 	expired := func() {
+		revokeAuditOnce.Do(func() {
+			svc.recordTerminalRevokeAudit(ctx, node, sessionHash, "session_active", "管理员会话失效或被吊销，交互终端已强制断开")
+		})
 		_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效，终端已断开，请重新登录"})
 		closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
 	}
@@ -1540,18 +1546,57 @@ func (svc *Service) serveRegisteredTerminal(ctx context.Context, conn *websocket
 	svc.serveAcquiredTerminal(ctx, conn, node, reg, verifySession)
 }
 
+// recordTerminalRevokeAudit 在交互终端因管理员会话失效或被显式吊销强断时写入结构化审计记录，
+// 全程最佳努力且仅留存脱敏会话指纹前缀，绝不阻塞关闭帧或暴露会话令牌原文。
+func (svc *Service) recordTerminalRevokeAudit(ctx context.Context, node NodeTarget, sessionHash, stage, detail string) {
+	if svc == nil || svc.store == nil || svc.store.SQL == nil {
+		return
+	}
+	fp := strings.TrimSpace(sessionHash)
+	if len(fp) > 12 {
+		fp = fp[:12]
+	}
+	metaBytes, _ := json.Marshal(map[string]string{
+		"node_id":             node.ID,
+		"node_name":           node.Name,
+		"stage":               stage,
+		"session_fingerprint": fp,
+	})
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	id := "aud-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	_ = db.RunWithRetry(auditCtx, 2, func() error {
+		_, err := svc.store.SQL.ExecContext(auditCtx, `
+INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+VALUES (?, 'admin', 'workbench.terminal.revoked', ?, 'revoked', ?, ?, ?)`,
+			id, "node:"+node.ID, detail, string(metaBytes), core.UTCNowISO())
+		return err
+	})
+}
+
 func (svc *Service) serveAcquiredTerminal(ctx context.Context, conn *websocket.Conn, node NodeTarget, reg *terminalRegistration, verifySession func(context.Context) (bool, error)) {
 	defer svc.releaseTerminalSlot(reg)
 	// 读协程依赖连接上下文。吊销只发信号，先完成错误帧和短超时关闭握手，再结束读协程。
 	check, cancel := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
 	ok, err := verifySession(check)
 	cancel()
+	revokedBeforeStart := false
 	select {
 	case <-reg.revoked:
 		ok, err = false, nil
+		revokedBeforeStart = true
 	default:
 	}
 	if !ok || err != nil {
+		if err == nil {
+			stage := "handshake_invalid"
+			detail := "交互终端接入复核会话已失效，已拒绝并断开连接"
+			if revokedBeforeStart {
+				stage = "handshake_revoked"
+				detail = "交互终端接入前会话被吊销，已强制断开连接"
+			}
+			svc.recordTerminalRevokeAudit(ctx, node, reg.sessionHash, stage, detail)
+		}
 		code, message := websocket.StatusPolicyViolation, "管理员会话已失效，请重新登录"
 		if err != nil {
 			code, message = websocket.StatusTryAgainLater, "会话校验暂时不可用，请稍后重试"

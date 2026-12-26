@@ -52,12 +52,155 @@ type Budget = {
 
 const HARDWARE_BLOCK_REASON_RE = /原生 FP8|NVFP4|显卡架构不兼容|架构不兼容拦截|GPTQ-Marlin|Compute Capability|sm_?80|算力\s*<\s*8/i;
 
-/** 识别配方是否使用 vLLM 引擎（vLLM 默认按真机可用显存 × 90% 预占池做门禁） */
+/** 识别配方是否使用 vLLM 引擎（同卡混部默认按真机可用显存 × 90% 预占池做门禁，空卡默认与 92% 物理安全线统一） */
 export function isVllmRecipe(recipe?: { workflow_json?: Record<string, unknown> | null } | null): boolean {
   const engine = typeof recipe?.workflow_json?.engine === "string"
     ? recipe.workflow_json.engine.trim().toLowerCase()
     : "";
   return engine === "vllm";
+}
+
+/** 解析显式配置的 vLLM 显存利用率（(0.05, 0.99] 有效，未配置或无效返回 null） */
+export function parseExplicitVllmMemUtil(
+  params?: Record<string, unknown> | null,
+  workflowJson?: Record<string, unknown> | null
+): number | null {
+  const raw = params?.gpu_memory_utilization ?? workflowJson?.gpu_memory_utilization;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0.05 && n <= 0.99 ? n : null;
+}
+
+export interface VramGuardInput {
+  totalVramGb: number;
+  requiredVramGb: number;
+  occupiedVramGb?: number;
+  isVllm?: boolean;
+  explicitVllmMemUtil?: number | null;
+}
+
+export interface VramGuardEvaluation {
+  ok: boolean;
+  /** 是否因 vLLM 同卡混部显存池（默认 90% 或显式利用率）超限/剩余物理显存不足而被拦截 */
+  poolBlocked: boolean;
+  /** 单进程 vLLM 模型需求超出其显存池预算 */
+  poolRequiredExceeded: boolean;
+  /** 同卡扣除已有占用后剩余物理显存不足以预占 vLLM 显存池 */
+  poolFreeInsufficient: boolean;
+  /** 整卡物理总占用（已有 + 本模型）或空卡单模型是否超出安全线 */
+  safeLimitExceeded: boolean;
+  /** 显存条红线刻度百分比（0~100） */
+  safeLinePercent: number;
+  /** 显存条红线刻度文案 */
+  safeLineLabel: string;
+  /** 整卡物理安全上限（真机可用显存 × 92%） */
+  physicalSafeLimitGb: number;
+  /** 当前生效安全上限（空卡显式 vLLM 利用率为池上限，其余为整卡 92% 物理安全上限） */
+  effectiveLimitGb: number;
+  /** 启用 vLLM 显存池门禁时的利用率（0~1），未启用为 null */
+  vllmPoolUtil: number | null;
+  /** 启用 vLLM 显存池门禁时的单进程池预算（GB），未启用为 null */
+  vllmPoolBudgetGb: number | null;
+  /** 扣除同卡已有占用后的剩余物理显存（GB） */
+  freePhysicalGb: number;
+  /** 总物理显存需求（同卡已有 + 本模型） */
+  totalRequiredGb: number;
+  /** 是否处于紧凑预警区间（未超限但总占比 > 78%） */
+  tight: boolean;
+}
+
+/**
+ * 与后端 checkNodeResourceGuard 完全同源的显存安全门禁判定：
+ * - 非 vLLM：occupied + required <= total × 92%
+ * - vLLM 空卡且未显式指定 gpu_memory_utilization：required <= total × 92%（与后端 90%~92% 紧凑放行口径一致）
+ * - vLLM 空卡且显式指定 gpu_memory_utilization：required <= total × expUtil，红线同步至 expUtil%
+ * - vLLM 同卡混部（occupied > 0）：按 poolUtil = expUtil ?? 0.90 校验 required <= poolBudget 且 freePhysical >= poolBudget，
+ *   且物理总占用 occupied + required <= total × 92%（绝不拿总占用去与单进程低利用率显存池做错误二次比对）
+ */
+export function evaluateVramGuard(input: VramGuardInput): VramGuardEvaluation {
+  const total = Math.max(0, Number(input.totalVramGb) || 0);
+  const required = Math.max(0, Number(input.requiredVramGb) || 0);
+  const occupied = Math.max(0, Number(input.occupiedVramGb) || 0);
+  const totalRequiredGb = occupied + required;
+  const freePhysicalGb = Math.max(0, total - occupied);
+  const physicalSafeLimitGb = total * VRAM_SAFE_FRACTION;
+  const hasExplicit =
+    typeof input.explicitVllmMemUtil === "number" &&
+    Number.isFinite(input.explicitVllmMemUtil) &&
+    input.explicitVllmMemUtil > 0.05 &&
+    input.explicitVllmMemUtil <= 0.99;
+
+  if (input.isVllm) {
+    if (occupied > 0) {
+      const poolUtil = hasExplicit ? input.explicitVllmMemUtil! : VLLM_SAFE_FRACTION;
+      const poolBudget = total * poolUtil;
+      const poolRequiredExceeded = required > poolBudget;
+      const poolFreeInsufficient = freePhysicalGb < poolBudget;
+      const poolBlocked = poolRequiredExceeded || poolFreeInsufficient;
+      const safeLimitExceeded = totalRequiredGb > physicalSafeLimitGb;
+      const ok = !poolBlocked && !safeLimitExceeded;
+      const poolPct = Math.round(poolUtil * 100);
+      return {
+        ok,
+        poolBlocked,
+        poolRequiredExceeded,
+        poolFreeInsufficient,
+        safeLimitExceeded,
+        safeLinePercent: Math.round(VRAM_SAFE_FRACTION * 100),
+        safeLineLabel: `92% 物理红线（vLLM 池 ${poolPct}%）`,
+        physicalSafeLimitGb,
+        effectiveLimitGb: physicalSafeLimitGb,
+        vllmPoolUtil: poolUtil,
+        vllmPoolBudgetGb: poolBudget,
+        freePhysicalGb,
+        totalRequiredGb,
+        tight: ok && total > 0 && totalRequiredGb / total > 0.78
+      };
+    }
+
+    if (hasExplicit) {
+      const poolUtil = input.explicitVllmMemUtil!;
+      const poolBudget = total * poolUtil;
+      const poolPct = Math.round(poolUtil * 1000) / 10;
+      const safeLimitExceeded = required > poolBudget;
+      const ok = !safeLimitExceeded;
+      return {
+        ok,
+        poolBlocked: false,
+        poolRequiredExceeded: safeLimitExceeded,
+        poolFreeInsufficient: false,
+        safeLimitExceeded,
+        safeLinePercent: Math.max(5, Math.min(99, poolPct)),
+        safeLineLabel: `${Math.round(poolUtil * 100)}% 显存池上限`,
+        physicalSafeLimitGb,
+        effectiveLimitGb: poolBudget,
+        vllmPoolUtil: poolUtil,
+        vllmPoolBudgetGb: poolBudget,
+        freePhysicalGb,
+        totalRequiredGb,
+        tight: ok && total > 0 && totalRequiredGb / total > 0.78
+      };
+    }
+  }
+
+  const safeLimitExceeded = totalRequiredGb > physicalSafeLimitGb;
+  const ok = !safeLimitExceeded;
+  return {
+    ok,
+    poolBlocked: false,
+    poolRequiredExceeded: false,
+    poolFreeInsufficient: false,
+    safeLimitExceeded,
+    safeLinePercent: Math.round(VRAM_SAFE_FRACTION * 100),
+    safeLineLabel: "92% 安全红线",
+    physicalSafeLimitGb,
+    effectiveLimitGb: physicalSafeLimitGb,
+    vllmPoolUtil: null,
+    vllmPoolBudgetGb: null,
+    freePhysicalGb,
+    totalRequiredGb,
+    tight: ok && total > 0 && totalRequiredGb / total > 0.78
+  };
 }
 
 /** 识别算力低于 Ampere sm_80 的旧卡（如 T4 / V100 / P100 / P4 / K80 / RTX 20xx / Quadro RTX x000） */
@@ -158,23 +301,21 @@ export function nodeBudget(
   return { required, block, allowForceOverride: !block, diskLimitGb: null as number | null };
 }
 
-/** 计算「去抢大卡」传入抢卡页的最低物理显存门槛（正确除以 0.92 / vLLM 0.90，消除 23 GB 仍推荐 L4 的死循环） */
-export function calcMinVramGbForRacer(requiredVramGb: number, isVllm = false): number {
+/** 计算「去抢大卡」传入抢卡页的最低物理显存门槛（统一按空卡 92% 安全线折算，与后端空卡放行口径一致） */
+export function calcMinVramGbForRacer(requiredVramGb: number, _isVllm = false): number {
   const req = Number(requiredVramGb);
   if (!Number.isFinite(req) || req <= 0) return 0;
-  const fraction = isVllm ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
-  return Math.max(0, Math.min(128, Math.ceil(req / fraction)));
+  return Math.max(0, Math.min(128, Math.ceil(req / VRAM_SAFE_FRACTION)));
 }
 
-/** 按包 A 真机物理可用显存 × 安全系数筛选可稳跑该显存需求的抢卡候选档位（按费率与显存阶梯排序） */
+/** 按包 A 真机物理可用显存 × 空卡 92% 安全系数筛选可稳跑该显存需求的抢卡候选档位（按费率与显存阶梯排序） */
 export function recommendedRacerTiersForVram(
   requiredVramGb: number,
   fallbackGpu?: string | null,
-  isVllm = false
+  _isVllm = false
 ): string[] {
   const req = Math.max(0, Number(requiredVramGb) || 0);
-  const fraction = isVllm ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
-  const fitting = CANONICAL_GPU_VRAM_TIERS.filter((spec) => spec.usableVramGb * fraction >= req - 1e-6);
+  const fitting = CANONICAL_GPU_VRAM_TIERS.filter((spec) => spec.usableVramGb * VRAM_SAFE_FRACTION >= req - 1e-6);
   if (fitting.length === 0) {
     return ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"];
   }
@@ -201,8 +342,8 @@ export function emptyCardFit(
   if (options.hardwareBlockReason) {
     return { fits: false, level: "blocked", tone: "danger", label: options.hardwareBlockReason } as const;
   }
-  const fraction = options.isVllm ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
-  const limit = total * fraction;
+  // 空卡统一对齐后端与部署向导的 92% 安全线；同卡已有占用时对 vLLM 仍遵循 90% 混部显存池规则
+  const limit = total * VRAM_SAFE_FRACTION;
   if (required > limit) {
     return {
       fits: false,
@@ -214,7 +355,12 @@ export function emptyCardFit(
   const used = typeof options.usedVramGb === "number" && Number.isFinite(options.usedVramGb) && options.usedVramGb > 0
     ? options.usedVramGb
     : 0;
-  if (used > 0 && used + required > limit) {
+  const needsReplace = used > 0 && (
+    options.isVllm
+      ? !evaluateVramGuard({ totalVramGb: total, requiredVramGb: required, occupiedVramGb: used, isVllm: true }).ok
+      : used + required > limit
+  );
+  if (needsReplace) {
     return {
       fits: true,
       level: "tight",
@@ -747,13 +893,13 @@ export interface RecipeGpuTierOption {
 
 export const RECIPE_GPU_TIER_OPTIONS: readonly RecipeGpuTierOption[] = [
   { key: "all", label: "全部档位", hint: "展示当前分类下全部显存阶梯模型" },
-  { key: "t4", label: "T4 16 GB", hint: "符合 T4 真机安全线（常规 ≤ 13.8 GiB，vLLM ≤ 13.5 GiB）" },
-  { key: "l4", label: "L4 24 GB", hint: "符合 L4 真机安全线（常规 ≤ 20.69 GiB，vLLM ≤ 20.24 GiB）" },
-  { key: "a100", label: "A100 40 GB+", hint: "需大于 L4 安全线且在 A100 80G 真机安全线内（≤ 72.82 GiB，vLLM ≤ 71.24 GiB）" },
-  { key: "g4", label: "G4 96 GB", hint: "大于 36.42 GiB 或推荐使用 G4，且在 G4 真机安全线内（≤ 87.94 GiB）" }
+  { key: "t4", label: "T4 16 GB", hint: "符合 T4 真机空卡 92% 安全线（≤ 13.80 GiB）" },
+  { key: "l4", label: "L4 24 GB", hint: "符合 L4 真机空卡 92% 安全线（≤ 20.69 GiB）" },
+  { key: "a100", label: "A100 40 GB+", hint: "需大于 L4 安全线且在 A100 80G 真机 92% 安全线内（≤ 72.82 GiB）" },
+  { key: "g4", label: "G4 96 GB", hint: "大于 36.42 GiB 或推荐使用 G4，且在 G4 真机 92% 安全线内（≤ 87.94 GiB）" }
 ] as const;
 
-// 严格按包 A 真机物理可用显存 × 0.92（vLLM × 0.90）过滤，彻底消灭命中快筛即标红的误露出。
+// 严格按包 A 真机物理可用显存 × 0.92 空卡安全线过滤（与后端空卡放行及卡片 92% 红线完全一致）。
 export function matchesRecipeGpuTier(
   recipe: RecipeMemory & { default_gpu?: string; workflow_json?: Record<string, unknown> },
   tier: RecipeGpuTierFilter
@@ -761,7 +907,7 @@ export function matchesRecipeGpuTier(
   if (tier === "all") return true;
   const vram = defaultVramGb(recipe);
   const gpu = (recipe.default_gpu || "").toUpperCase();
-  const fraction = isVllmRecipe(recipe) ? VLLM_SAFE_FRACTION : VRAM_SAFE_FRACTION;
+  const fraction = VRAM_SAFE_FRACTION;
   const t4Limit = 15.0 * fraction;
   const l4Limit = 22.49 * fraction;
   const a10040Limit = 39.59 * fraction;

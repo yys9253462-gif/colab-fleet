@@ -4,7 +4,7 @@ import { useSettingsDraft } from "./useSettingsDraft";
 import { formatDateTime } from "@/shared/utils/format";
 
 defineProps<{ title: string; kind?: "compute" | "proxy" }>();
-const { query, dirty, save, reset, busy } = useSettingsDraft();
+const { query, dirty, changedSections, save, reset, busy } = useSettingsDraft();
 </script>
 
 <template>
@@ -32,7 +32,9 @@ const { query, dirty, save, reset, busy } = useSettingsDraft();
     <template v-else>
       <fieldset :disabled="busy" class="min-w-0 flex-1 space-y-4"><slot /></fieldset>
       <div class="draft-actions">
-        <span v-if="dirty" role="status" class="mr-auto rounded-md bg-amber-500/10 px-2 py-1 text-amber-800 dark:text-amber-300">有未保存改动</span>
+        <span v-if="dirty" role="status" class="mr-auto rounded-md bg-amber-500/10 px-2 py-1 text-amber-800 dark:text-amber-300">
+          有未保存改动{{ changedSections.length ? `（含：${changedSections.join("、")}）` : "" }}
+        </span>
         <span v-else class="draft-hint">站点、显卡保活和默认代理共用一份草稿</span>
         <button v-if="dirty" type="button" :disabled="busy" class="nexus-btn-secondary" @click="reset">
           <RotateCcw class="h-3.5 w-3.5" />还原更改

@@ -247,9 +247,11 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
   );
 
   // 支持通过路由查询参数（?gpu=&account=&accounts=&region=）直达预选，消费后清理 URL 避免刷新重复覆盖
+  // 当通过零额度试开 T4 深链（zero_cu_t4=1&account=...）进入时，由零额度表单独占消费 account 参数，绝不串扰多区域抢卡草稿。
   watch(
-    () => [route.query.gpu, route.query.account, route.query.accounts, route.query.region] as const,
-    ([rawGpu, rawAccount, rawAccounts, rawRegion]) => {
+    () => [route.query.zero_cu_t4, route.query.gpu, route.query.account, route.query.accounts, route.query.region] as const,
+    ([rawZeroCU, rawGpu, rawAccount, rawAccounts, rawRegion]) => {
+      if (rawZeroCU === "1") return;
       const gpuList = parseQueryList(rawGpu)
         .map((g) => resolveGpuTierId(g))
         .filter((g): g is string => Boolean(g));

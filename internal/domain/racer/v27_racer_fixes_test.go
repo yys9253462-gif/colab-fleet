@@ -608,7 +608,7 @@ func TestV27StartTaskClusterLockAndTxRecheckCoversQueued(t *testing.T) {
 			if advLockIdx < 0 && strings.Contains(u, "PG_ADVISORY_XACT_LOCK(1852143734, 1)") {
 				advLockIdx = i
 			}
-			if advLockIdx >= 0 && recheckIdx < 0 && strings.Contains(u, "SELECT ACCOUNT_IDS_JSON FROM RACER_TASKS") && strings.Contains(u, "'QUEUED'") {
+			if advLockIdx >= 0 && recheckIdx < 0 && strings.Contains(u, "ACCOUNT_IDS_JSON") && strings.Contains(u, "FROM RACER_TASKS") && strings.Contains(u, "'QUEUED'") {
 				recheckIdx = i
 			}
 			if insertIdx < 0 && strings.Contains(u, "INSERT INTO RACER_TASKS") {

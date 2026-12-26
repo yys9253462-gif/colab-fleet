@@ -41,6 +41,8 @@ type Store struct {
 	DSN     string
 	// ReadSQL 为 SQLite 只读连接池（WAL 下可与唯一写连接并行读）；为空时 Reader() 回退到 SQL。
 	ReadSQL *sql.DB
+	// driverAutoRebind 标记底层连接池是否已在驱动边界（rebindingConn）自动执行占位符改写。
+	driverAutoRebind bool
 }
 
 // Reader 返回只读查询应使用的连接池：SQLite 下走独立只读池，使网关密钥校验、路由等热路径读

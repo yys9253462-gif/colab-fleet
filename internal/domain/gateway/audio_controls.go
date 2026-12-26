@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -21,13 +23,39 @@ const (
 	maxAudioSeed              = math.MaxInt32
 )
 
-// extractStrictInt64 严格提取 JSON 整数值，拒绝字符串数字、小数、布尔、非有限浮点与越界大数。
+// extractStrictInt64 严格提取 JSON 整数值，兼容 json.Number 与整值浮点，拒绝字符串数字、小数、科学计数、布尔、非有限浮点与越界大数。
 func extractStrictInt64(raw any) (int64, bool) {
 	switch n := raw.(type) {
 	case int:
 		return int64(n), true
 	case int64:
 		return n, true
+	case json.Number:
+		s := strings.TrimSpace(n.String())
+		if s == "" {
+			return 0, false
+		}
+		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return v, true
+		}
+		// 仅兼容纯十进制零小数部分字面量（如 30.0），严格拒绝非零小数、科学计数法与溢出大数。
+		if !strings.ContainsAny(s, "eE") {
+			if intPart, fracPart, ok := strings.Cut(s, "."); ok && intPart != "" && fracPart != "" {
+				allZero := true
+				for i := 0; i < len(fracPart); i++ {
+					if fracPart[i] != '0' {
+						allZero = false
+						break
+					}
+				}
+				if allZero {
+					if v, err := strconv.ParseInt(intPart, 10, 64); err == nil {
+						return v, true
+					}
+				}
+			}
+		}
+		return 0, false
 	case float64:
 		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
 			return 0, false

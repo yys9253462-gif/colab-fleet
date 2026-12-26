@@ -218,6 +218,8 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "audio")
 	failoverDeadline := started.Add(computeFailoverBudget(timeout, maxAttempts))
+	workCtx, workCancel := context.WithDeadline(r.Context(), failoverDeadline)
+	defer workCancel()
 
 	var lastErr error
 	var lastUpErr *UpstreamStatusError
@@ -242,7 +244,10 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 		attempted++
 		lastNodeID = target.NodeID
-		releaseSched, coresident, schedErr := s.audioSched.acquire(r.Context(), target.NodeID, "asr", 10)
+		attemptDeadline := time.Now().Add(attemptTimeout)
+		acquireCtx, acquireCancel := context.WithDeadline(workCtx, attemptDeadline)
+		releaseSched, coresident, schedErr := s.audioSched.acquire(acquireCtx, target.NodeID, "asr", 10)
+		acquireCancel()
 		if schedErr != nil {
 			s.releaseCircuitProbe(cbTok)
 			if errors.Is(schedErr, ErrAudioQueueFull) {
@@ -261,13 +266,26 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 				return
 			}
 			lastErr = schedErr
+			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+				break
+			}
+			continue
+		}
+		remainingTimeout := time.Until(attemptDeadline)
+		if remainingTimeout <= 0 {
+			releaseSched()
+			s.releaseCircuitProbe(cbTok)
+			lastErr = context.DeadlineExceeded
+			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+				break
+			}
 			continue
 		}
 		respBody, respCT, respHdr, callErr := func() ([]byte, string, http.Header, error) {
 			defer releaseSched()
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			return s.forwardTranscriptionToTarget(r.Context(), target, header, file, r.MultipartForm.Value, normalizedFormat, normalizedLang, attemptTimeout)
+			return s.forwardTranscriptionToTarget(workCtx, target, header, file, r.MultipartForm.Value, normalizedFormat, normalizedLang, remainingTimeout)
 		}()
 		if callErr == nil && coresident {
 			w.Header().Set("X-Nexus-Audio-Coresident", "1")
@@ -324,6 +342,17 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+	}
+
+	if (errors.Is(workCtx.Err(), context.DeadlineExceeded) || errors.Is(lastErr, context.DeadlineExceeded)) && r.Context().Err() == nil {
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, StatusCode: http.StatusGatewayTimeout, Mode: string(core.ModeLive),
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "语音转写排队或请求预算超时",
+		})
+		setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
+		writeOpenAIError(w, http.StatusGatewayTimeout, "语音转写排队或请求预算超时", "server_error", "audio_timeout")
+		return
 	}
 
 	if attempted == 0 && skippedByCircuit > 0 {

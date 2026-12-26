@@ -221,10 +221,10 @@ if Path("/tmp").is_dir() and not Path("/tmp").is_symlink() and Path("/tmp") not 
 
 for sdir in scan_dirs:
     pid_dirs = [sdir] + [d for d in priv_run_dirs if d != sdir]
-    for pat in ("nexus_mm_path_*.txt", "nexus_gguf_path_*.txt"):
+    for pat in ("nexus_mm_path_*.txt", "nexus_gguf_path_*.txt", "nexus_gguf_lora_*.txt", "nexus_gguf_draft_*.txt", "nexus_gguf_mmproj_*.txt"):
         with contextlib.suppress(OSError):
             for pf in sdir.glob(pat):
-                m = re.fullmatch(r"nexus_(?:mm|gguf)_path_(\d+)\.txt", pf.name)
+                m = re.fullmatch(r"nexus_(?:mm_path|gguf_(?:path|lora|draft|mmproj))_(\d+)\.txt", pf.name)
                 if not m or not _is_owned_reg(pf) or not _port_is_active(int(m.group(1)), pid_dirs):
                     continue
                 with contextlib.suppress(OSError):
@@ -240,13 +240,19 @@ for sdir in scan_dirs:
                     _protect_model_id(mid)
 
 def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=(), allow_pats=()):
-    """按实际会拉取的文件估算远端体积：GGUF 桶或多量化 .gguf 仓严禁累加全仓（只下载单个量化档位），多模态仓严格按 allow_patterns 白名单与 ignore_patterns 黑名单过滤。"""
+    """按实际会拉取的文件估算远端体积：GGUF 桶或多量化 .gguf 仓严禁累加全仓（只下载单个量化档位），多模态仓严格按 allow_patterns 白名单与 ignore_patterns 黑名单过滤；含顶层 safetensors 权重仓自动忽略 original/* 与冗余旧格式大文件。"""
     if is_gguf or not siblings:
         return 0
     gguf_cnt = 0
     tot = 0
     allows = [p.strip() for p in (allow_pats or ()) if p and p.strip()]
     pats = [p.strip() for p in (ignore_pats or ()) if p and p.strip()]
+    has_std_safetensors = any(
+        (str(getattr(_s, "rfilename", None) or "").strip().lower().endswith(".safetensors")
+         and not str(getattr(_s, "rfilename", None) or "").strip().lower().startswith("original/"))
+        for _s in siblings
+    )
+    auto_redundant_pats = ("original/*", "*.gguf", "*.onnx", "*.msgpack", "*.h5", "flax_model*", "tf_model*", "*.bin", "*.pt", "*.pth", "consolidated.*") if (has_std_safetensors and not allows) else ()
     for _sib in siblings:
         fn = str(getattr(_sib, "rfilename", None) or "").strip()
         if fn and allows:
@@ -257,9 +263,11 @@ def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=(), allow_pats=
             gguf_cnt += 1
             if gguf_cnt > 1:
                 return 0
-        if fn and pats:
+        if fn and (pats or auto_redundant_pats):
             base = fn.rsplit("/", 1)[-1]
             if any(fnmatch.fnmatch(fn, pat) or fnmatch.fnmatch(base, pat) for pat in pats):
+                continue
+            if auto_redundant_pats and any(fnmatch.fnmatch(fn.lower(), pat) or fnmatch.fnmatch(base.lower(), pat) for pat in auto_redundant_pats):
                 continue
         _sz = getattr(_sib, "size", None)
         if _sz is None and isinstance(getattr(_sib, "lfs", None), dict):

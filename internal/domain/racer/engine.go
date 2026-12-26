@@ -1363,11 +1363,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			lastSlotsRefresh = s.nowUTC()
 			continue
 		}
-		if len(targets) == 0 && !includeDirect {
+		if len(targets) == 0 && !staggerWaitingInitial && !includeDirect {
 			failureReason = "所选地区当前没有可用代理，已按设置停止申请。请在「代理节点池」检查线路，或重新选择可用地区。"
 			break
 		}
-		if len(targets) == 0 {
+		if len(targets) == 0 && !staggerWaitingInitial {
 			directAccounts := eligible
 			if stagger != nil {
 				directAccounts = initialDec.picked
@@ -1379,6 +1379,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 		if continuous != nil {
 			continuous.lastWait = ""
+		}
+		// 错峰新一轮开窗全员尚在冷却时，不白耗轮次计数也不输出空目标派发日志，直接交由波次定时器唤醒发车。
+		if staggerWaitingInitial {
+			attempt--
 		}
 		roundStarted = time.Now().UTC()
 		formatRouteSummary := func(waveTargets []DispatchTarget) string {
@@ -1396,12 +1400,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			return strings.Join(routeSummaries, " / ")
 		}
-		if stagger != nil {
-			emit("probe", fmt.Sprintf("第 %d 轮（错峰第 %d/%d 波，波距约 %s）：派发 %d 路申请（%s）",
-				attempt, initialDec.waveSlot, initialDec.totalWaves, formatWaveStepCN(initialDec.step), len(targets), formatRouteSummary(targets)),
-				"", "", "", attempt)
-		} else {
-			emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s）", attempt, len(targets), formatRouteSummary(targets)), "", "", "", attempt)
+		if !staggerWaitingInitial {
+			if stagger != nil {
+				emit("probe", fmt.Sprintf("第 %d 轮（错峰第 %d/%d 波，波距约 %s）：派发 %d 路申请（%s）",
+					attempt, initialDec.waveSlot, initialDec.totalWaves, formatWaveStepCN(initialDec.step), len(targets), formatRouteSummary(targets)),
+					"", "", "", attempt)
+			} else {
+				emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s）", attempt, len(targets), formatRouteSummary(targets)), "", "", "", attempt)
+			}
 		}
 
 		roundCtx, roundCancel := context.WithCancel(taskCtx)
@@ -1483,7 +1489,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 
 		// 退卡不能阻塞首胜取消或其他出口的回执。所有释放结束后才保存任务终态。
-		reap := func(card *AllocateResult, kind, reason string) {
+		reap := func(card *AllocateResult, kind, reason string, downgradeReclaim bool) {
 			pendingReleases++
 			if card != nil && card.AccountID != "" {
 				accPendingReleases[card.AccountID]++
@@ -1495,7 +1501,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if snapStarted.IsZero() {
 				snapStarted = taskStarted
 			}
-			isDowngrade := kind == "downgrade_rejected"
+			isDowngrade := downgradeReclaim || kind == "downgrade_rejected"
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -2300,17 +2306,17 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				out.res.AllocatedRegion = regionLabel
 			}
 			if taskCtx.Err() != nil && (continuous == nil || out.rejection != "") {
-				reap(out.res, "cancelled_runtime_released", "已确认释放取消时刚创建的运行时。")
+				reap(out.res, "cancelled_runtime_released", "已确认释放取消时刚创建的运行时。", out.rejection != "")
 				return
 			}
 
 			// 首胜后的回执只按重复卡回收，不能让迟到卡的型号或显存验证结果改变本轮终态。
 			if roundCancelled {
-				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」迟到的多余显卡已自动释放并复核", out.target.Account.alias))
+				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」迟到的多余显卡已自动释放并复核", out.target.Account.alias), false)
 				return
 			}
 			if unconfirmed > 0 && roundCtx.Err() != nil && out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0 {
-				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」的迟到 A100 已自动释放并复核", out.target.Account.alias))
+				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」的迟到 A100 已自动释放并复核", out.target.Account.alias), false)
 				return
 			}
 			if continuous != nil && !cannotIdentify(out.res) {
@@ -2336,7 +2342,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						_, _ = hardwarePenalty(out.res, regionLabel, &out.target, "显卡型号或显存暂时无法核实")
 					}
 				}
-				reap(out.res, "downgrade_rejected", fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason))
+				reap(out.res, "downgrade_rejected", fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason), true)
 				return
 			}
 

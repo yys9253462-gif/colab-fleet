@@ -11,18 +11,55 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// saveImageJobReceipt stores only a non-replayable receipt. The terminal
-// gateway audit row is idempotent and committed in the same transaction.
-// Caller holds the job lock (or is preparing a new, unpublished job).
+// imageJobReceiptData 为异步生图回执的不可变值副本，供释放任务互斥锁后安全落库，避免在锁内执行数据库同步写入。
+type imageJobReceiptData struct {
+	id        string
+	keyID     string
+	model     string
+	mode      core.RuntimeMode
+	strategy  string
+	status    string
+	nodeID    string
+	delivery  string
+	cached    bool
+	errCode   string
+	createdAt time.Time
+	updatedAt time.Time
+}
+
+func (j *imageJobRecord) receiptSnapshotLocked() imageJobReceiptData {
+	return imageJobReceiptData{
+		id:        j.id,
+		keyID:     j.keyID,
+		model:     j.model,
+		mode:      j.mode,
+		strategy:  j.strategy,
+		status:    j.status,
+		nodeID:    j.nodeID,
+		delivery:  j.delivery,
+		cached:    j.cached,
+		errCode:   j.errCode,
+		createdAt: j.createdAt,
+		updatedAt: j.updatedAt,
+	}
+}
+
+// saveImageJobReceipt 仅落盘不可重放的任务回执，并在同一事务中幂等写入终态网关审计流水。
+// 调用方须持有任务锁或正在准备尚未对外发布的任务记录。
 func (s *Service) saveImageJobReceipt(j *imageJobRecord, statusCode int) error {
-	return s.saveImageJobReceiptWithContext(context.Background(), j, statusCode)
+	return s.saveImageJobReceiptDataWithContext(context.Background(), j.receiptSnapshotLocked(), statusCode)
 }
 
 func (s *Service) saveImageJobReceiptWithContext(parent context.Context, j *imageJobRecord, statusCode int) error {
+	return s.saveImageJobReceiptDataWithContext(parent, j.receiptSnapshotLocked(), statusCode)
+}
+
+// saveImageJobReceiptDataWithContext 在不持有任务内存锁的情况下按值副本落盘回执与终态审计记录。
+func (s *Service) saveImageJobReceiptDataWithContext(parent context.Context, d imageJobReceiptData, statusCode int) error {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	cached := 0
-	if j.cached {
+	if d.cached {
 		cached = 1
 	}
 	return db.RunWithRetry(ctx, 3, func() error {
@@ -36,17 +73,17 @@ func (s *Service) saveImageJobReceiptWithContext(parent context.Context, j *imag
             VALUES(?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET status=excluded.status,node_id=excluded.node_id,
             error_code=excluded.error_code,updated_at=excluded.updated_at`,
-			j.id, j.keyID, j.model, string(j.mode), j.status, j.nodeID, j.delivery, cached, j.errCode,
-			j.createdAt.UTC().Format(time.RFC3339Nano), j.updatedAt.UTC().Format(time.RFC3339Nano))
+			d.id, d.keyID, d.model, string(d.mode), d.status, d.nodeID, d.delivery, cached, d.errCode,
+			d.createdAt.UTC().Format(time.RFC3339Nano), d.updatedAt.UTC().Format(time.RFC3339Nano))
 		if err != nil {
 			return err
 		}
 		if statusCode != 0 {
-			entry := GatewayRequestLog{ID: "gwr-" + j.id, Protocol: "openai-image", Model: j.model, NodeID: j.nodeID,
-				KeyID: j.keyID, Mode: string(j.mode), RoutingStrategy: j.strategy, StatusCode: statusCode,
-				ErrorMessage: j.errCode, LatencyMS: j.updatedAt.Sub(j.createdAt).Milliseconds(), CreatedAt: j.updatedAt.UTC().Format(time.RFC3339Nano)}
-			// Cached results are gateway-local requests, not a new node inference.
-			if j.cached {
+			entry := GatewayRequestLog{ID: "gwr-" + d.id, Protocol: "openai-image", Model: d.model, NodeID: d.nodeID,
+				KeyID: d.keyID, Mode: string(d.mode), RoutingStrategy: d.strategy, StatusCode: statusCode,
+				ErrorMessage: d.errCode, LatencyMS: d.updatedAt.Sub(d.createdAt).Milliseconds(), CreatedAt: d.updatedAt.UTC().Format(time.RFC3339Nano)}
+			// 缓存命中属于网关本地返回，不归因为单卡节点的推理调用。
+			if d.cached {
 				entry.NodeID = ""
 			}
 			if entry.RoutingStrategy == "" {
@@ -150,6 +187,16 @@ func (s *Service) pruneImageJobReceipts(ctx context.Context, now time.Time, rete
 }
 
 func (m *imageJobManager) maybePruneReceipts(now time.Time) {
+	if m == nil || m.svc == nil || m.svc.store == nil || m.svc.store.SQL == nil {
+		return
+	}
+	if m.stopCh != nil {
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
+	}
 	m.budgetMu.Lock()
 	if !m.receiptPruneAt.IsZero() && now.Sub(m.receiptPruneAt) < defaultImageReceiptPruneInterval {
 		m.budgetMu.Unlock()
@@ -162,19 +209,34 @@ func (m *imageJobManager) maybePruneReceipts(now time.Time) {
 	}
 }
 
-func (m *imageJobManager) persistTerminalLocked(j *imageJobRecord, statusCode int) {
-	if err := m.svc.saveImageJobReceipt(j, statusCode); err != nil {
-		slog.Error("Image job terminal receipt unavailable", "job_id", j.id)
-		// Do not report a durably confirmed terminal result if its receipt
-		// failed. The prior nonterminal row remains for recovery.
+// persistTerminal 在释放任务内存锁 j.mu 后，通过单任务回执写锁 j.receiptMu 串行持久化终态回执；
+// 若写库失败则按契约释放结果缓存并改置为 uncertain，随后再通知订阅方，绝不提前对外确认未落盘终态。
+func (m *imageJobManager) persistTerminal(j *imageJobRecord, statusCode int) {
+	j.receiptMu.Lock()
+	j.mu.Lock()
+	snap := j.receiptSnapshotLocked()
+	j.mu.Unlock()
+
+	err := m.svc.saveImageJobReceiptDataWithContext(context.Background(), snap, statusCode)
+	j.receiptMu.Unlock()
+
+	if err != nil {
+		slog.Error("异步生图终态回执落盘失败，已降级为未确认态", "job_id", snap.id, "error", err)
+		j.mu.Lock()
 		m.releaseResult(j)
 		j.status = "uncertain"
 		j.errCode = "job_receipt_unavailable"
 		j.errText = "Job terminal state was not durably recorded; do not automatically resubmit."
 		j.stage = "Terminal receipt unavailable"
+		j.receiptSeq++
+		j.notifyLocked()
+		j.mu.Unlock()
 		return
 	}
-	m.maybePruneReceipts(j.updatedAt)
+	j.mu.Lock()
+	j.notifyLocked()
+	j.mu.Unlock()
+	m.maybePruneReceipts(snap.updatedAt)
 }
 
 func (m *imageJobManager) lookup(ctx context.Context, id string) (*imageJobRecord, error) {

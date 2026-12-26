@@ -463,14 +463,17 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 	}, false)
 }
 
+const proxyAdapterMaxNodeGen = 2048
+
 // proxyRegionAdapter 将 proxies.Service 适配至 racer.RegionDialerProvider 与 racer.MultiSlotRegionProvider（懒建连零泄漏 + 同国多备胎热切 + 订阅刷新主动驱逐/僵尸拨号器自动重建）。
 type proxyRegionAdapter struct {
 	svc *proxies.Service
 
-	mu         sync.Mutex
-	allGen     uint64
-	nodeGen    map[string]uint64
-	activeByID map[string]map[*managedProxyDialer]struct{}
+	mu          sync.Mutex
+	allGen      uint64
+	nodeGen     map[string]uint64
+	activeByID  map[string]map[*managedProxyDialer]struct{}
+	openingByID map[string]int
 	// openNodeOverride 仅供同包单测替换底层按节点建连逻辑，生产留空并统一调用 svc.DialNodeByID。
 	openNodeOverride func(ctx context.Context, nodeID string) (*proxies.RegionDialer, error)
 }
@@ -478,9 +481,37 @@ type proxyRegionAdapter struct {
 // NewProxyRegionAdapter 构造支持按节点主动驱逐与失效自愈的抢卡区域代理适配器，便于在应用总控层接入订阅刷新与跨副本失效广播。
 func NewProxyRegionAdapter(svc *proxies.Service) *proxyRegionAdapter {
 	return &proxyRegionAdapter{
-		svc:        svc,
-		nodeGen:    make(map[string]uint64),
-		activeByID: make(map[string]map[*managedProxyDialer]struct{}),
+		svc:         svc,
+		nodeGen:     make(map[string]uint64),
+		activeByID:  make(map[string]map[*managedProxyDialer]struct{}),
+		openingByID: make(map[string]int),
+	}
+}
+
+func (a *proxyRegionAdapter) beginOpening(nodeID string) func() {
+	clean := strings.TrimSpace(nodeID)
+	if a == nil || clean == "" {
+		return func() {}
+	}
+	a.mu.Lock()
+	if a.openingByID == nil {
+		a.openingByID = make(map[string]int)
+	}
+	a.openingByID[clean]++
+	a.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			if a.openingByID != nil {
+				if n := a.openingByID[clean] - 1; n <= 0 {
+					delete(a.openingByID, clean)
+				} else {
+					a.openingByID[clean] = n
+				}
+			}
+			a.mu.Unlock()
+		})
 	}
 }
 
@@ -511,6 +542,18 @@ func (a *proxyRegionAdapter) EvictProxyNodes(nodeIDs ...string) int {
 			victims = append(victims, m)
 		}
 	}
+	// 当已驱逐历史节点代数键超过上限时，清理所有无活跃拨号器且无在途建连的离线旧键，防止长期轮换订阅引发内存慢漏。
+	if len(a.nodeGen) > proxyAdapterMaxNodeGen {
+		for id := range a.nodeGen {
+			if _, keep := seen[id]; keep {
+				continue
+			}
+			if len(a.activeByID[id]) > 0 || a.openingByID[id] > 0 {
+				continue
+			}
+			delete(a.nodeGen, id)
+		}
+	}
 	a.mu.Unlock()
 
 	closedCount := 0
@@ -530,10 +573,15 @@ func (a *proxyRegionAdapter) EvictAllProxyNodes() int {
 	var victims []*managedProxyDialer
 
 	a.mu.Lock()
-	a.allGen++
-	if a.nodeGen == nil {
-		a.nodeGen = make(map[string]uint64)
+	var maxNodeGen uint64
+	for _, g := range a.nodeGen {
+		if g > maxNodeGen {
+			maxNodeGen = g
+		}
 	}
+	// 将全局代数整体抬升到高于任意既有节点局部代数，并清空旧 nodeGen 键，既保证全量活跃拨号器必感知失效又彻底回收历史节点键。
+	a.allGen += maxNodeGen + 1
+	a.nodeGen = make(map[string]uint64)
 	for _, set := range a.activeByID {
 		for m := range set {
 			victims = append(victims, m)
@@ -633,6 +681,8 @@ func (a *proxyRegionAdapter) wrapManagedDialer(nodeID string, rd *proxies.Region
 
 func (a *proxyRegionAdapter) openManagedDialer(ctx context.Context, nodeID string) (*managedProxyDialer, error) {
 	cleanID := strings.TrimSpace(nodeID)
+	endOpening := a.beginOpening(cleanID)
+	defer endOpening()
 	// 若建连期间恰好发生订阅更新驱逐（节点代数推进）或底层句柄已关闭，最多自动按新配置重拉一次；
 	// 两次均失效时拒绝放行陈旧或关闭句柄，显式报错通知上层重试或切备胎。
 	for attempt := 0; attempt < 2; attempt++ {
@@ -735,6 +785,9 @@ func (m *managedProxyDialer) rebuildIfStale(ctx context.Context, failedRD *proxi
 	if oldToClose != nil {
 		_ = oldToClose.Close()
 	}
+
+	endOpening := m.adapter.beginOpening(m.nodeID)
+	defer endOpening()
 
 	for attempt := 0; attempt < 2; attempt++ {
 		m.mu.Lock()

@@ -68,7 +68,7 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 			return []string{"huggingface_hub"}
 		case "moss_tts":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "accelerate", "safetensors", "soundfile"}
-		case "cosyvoice3", "indextts25", "acestep15", "yue2":
+		case "cosyvoice3", "indextts25", "acestep15", "acestep15_xl_turbo", "yue2":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
 		case "qwen_tts", "qwen3_tts", "qwen_tts_base":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "qwen-tts"}
@@ -76,9 +76,7 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "voxcpm"}
 		case "omnivoice":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "omnivoice"}
-		case "kokoro":
-			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "kokoro"}
-		case "chatterbox":
+		case "kokoro", "chatterbox":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
 		case "f5_tts":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "f5-tts"}
@@ -107,9 +105,7 @@ func InferAudioHubSpec(repoID string) (pipelineKind string, packages []string) {
 		return kind, []string{"voxcpm", "soundfile"}
 	case "omnivoice":
 		return kind, []string{"omnivoice", "soundfile"}
-	case "kokoro":
-		return kind, []string{"kokoro", "soundfile"}
-	case "chatterbox":
+	case "kokoro", "chatterbox":
 		return kind, []string{"soundfile"}
 	case "f5_tts":
 		return kind, []string{"f5-tts", "soundfile"}

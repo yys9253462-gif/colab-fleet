@@ -720,6 +720,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			lastErr = schedErr
 			continue
 		}
+		var attemptErr error
 		if streamRequested && len(chunks) > 0 {
 			sentHeader, streamErr := func() (bool, error) {
 				defer releaseSched()
@@ -754,99 +755,83 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 					RoutingStrategy: strategy, StatusCode: code, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "Audio stream interrupted"})
 				return
 			}
-			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
-			}) {
-				s.releaseCircuitProbe(cbTok)
-				return
-			}
-			lastErr = streamErr
-			if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-				s.releaseCircuitProbe(cbTok)
-				break
-			}
-			var upErr *UpstreamStatusError
-			if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
-				s.releaseCircuitProbe(cbTok)
-				lastUpErr = upErr
-				writeUpstreamStatusError(w, upErr)
-				return
-			}
-			s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
-			continue
-		}
-		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
-			defer releaseSched()
-			release := s.beginNodeInFlight(target.NodeID)
-			defer release()
-			delete(forward, "stream")
-			if len(chunks) > 1 {
-				segs := make([][]byte, 0, len(chunks))
-				var lastHdr http.Header
-				var segmentBytes int64
-				for _, segText := range chunks {
-					part := cloneShallowMap(forward)
-					part["input"] = segText
-					b, h, err := s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
-					if pushErr, retried := s.retryAfterLoraPush(workCtx, err, cloneVoice, target); retried {
-						if pushErr != nil {
-							err = pushErr
-						} else {
-							b, h, err = s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+			// 首帧响应头尚未发出，统一落入下方非熔断审计/追踪头/音色切换与部署级故障转移收尾逻辑。
+			attemptErr = streamErr
+		} else {
+			body, respHeaders, callErr := func() ([]byte, http.Header, error) {
+				defer releaseSched()
+				release := s.beginNodeInFlight(target.NodeID)
+				defer release()
+				delete(forward, "stream")
+				if len(chunks) > 1 {
+					segs := make([][]byte, 0, len(chunks))
+					var lastHdr http.Header
+					var segmentBytes int64
+					for _, segText := range chunks {
+						part := cloneShallowMap(forward)
+						part["input"] = segText
+						b, h, err := s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+						if pushErr, retried := s.retryAfterLoraPush(workCtx, err, cloneVoice, target); retried {
+							if pushErr != nil {
+								err = pushErr
+							} else {
+								b, h, err = s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", part, attemptTimeout)
+							}
 						}
+						if err != nil {
+							return nil, h, err
+						}
+						segmentBytes += int64(len(b))
+						if segmentBytes > mediaImageAudioReserveBytes/2 {
+							return nil, h, &UpstreamStatusError{StatusCode: http.StatusBadGateway, ErrorCode: "audio_segment_response_too_large", ErrorType: "upstream_model_error", Message: "Accumulated audio segments exceed memory budget"}
+						}
+						lastHdr = h
+						segs = append(segs, b)
 					}
-					if err != nil {
-						return nil, h, err
+					if merged, ok := stitchWAVSegments(segs); ok {
+						if lastHdr == nil {
+							lastHdr = make(http.Header)
+						}
+						lastHdr.Set("X-Nexus-Audio-Chunks", fmt.Sprintf("%d", len(segs)))
+						return merged, lastHdr, nil
 					}
-					segmentBytes += int64(len(b))
-					if segmentBytes > mediaImageAudioReserveBytes/2 {
-						return nil, h, &UpstreamStatusError{StatusCode: http.StatusBadGateway, ErrorCode: "audio_segment_response_too_large", ErrorType: "upstream_model_error", Message: "Accumulated audio segments exceed memory budget"}
-					}
-					lastHdr = h
-					segs = append(segs, b)
+					return nil, lastHdr, &UpstreamStatusError{StatusCode: http.StatusBadGateway, ErrorCode: "audio_segment_format_mismatch", ErrorType: "upstream_model_error", Message: "Audio segment formats do not match; synthesis not repeated"}
 				}
-				if merged, ok := stitchWAVSegments(segs); ok {
-					if lastHdr == nil {
-						lastHdr = make(http.Header)
+				b, h, err := s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
+				if pushErr, retried := s.retryAfterLoraPush(workCtx, err, cloneVoice, target); retried {
+					if pushErr != nil {
+						err = pushErr
+					} else {
+						b, h, err = s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
 					}
-					lastHdr.Set("X-Nexus-Audio-Chunks", fmt.Sprintf("%d", len(segs)))
-					return merged, lastHdr, nil
 				}
-				return nil, lastHdr, &UpstreamStatusError{StatusCode: http.StatusBadGateway, ErrorCode: "audio_segment_format_mismatch", ErrorType: "upstream_model_error", Message: "Audio segment formats do not match; synthesis not repeated"}
+				return b, h, err
+			}()
+			if callErr == nil && coresident {
+				w.Header().Set("X-Nexus-Audio-Coresident", "1")
 			}
-			b, h, err := s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
-			if pushErr, retried := s.retryAfterLoraPush(workCtx, err, cloneVoice, target); retried {
-				if pushErr != nil {
-					err = pushErr
-				} else {
-					b, h, err = s.postJSONToTarget(workCtx, target, "/v1/audio/speech", "语音与音乐合成引擎", forward, attemptTimeout)
+			if callErr == nil {
+				s.recordNodeSuccessWithToken(cbTok)
+				s.recordDeploymentSuccess(deploymentCircuitKey(target))
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+					Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
+					LatencyMS: time.Since(started).Milliseconds(),
+				})
+				copyPassthroughHeaders(w.Header(), respHeaders)
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				ct := respHeaders.Get("Content-Type")
+				if ct == "" {
+					ct = "audio/wav"
 				}
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("X-Nexus-Node-Id", target.NodeID)
+				w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(body)
+				return
 			}
-			return b, h, err
-		}()
-		if callErr == nil && coresident {
-			w.Header().Set("X-Nexus-Audio-Coresident", "1")
-		}
-		if callErr == nil {
-			s.recordNodeSuccessWithToken(cbTok)
-			s.recordDeploymentSuccess(deploymentCircuitKey(target))
-			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
-				LatencyMS: time.Since(started).Milliseconds(),
-			})
-			copyPassthroughHeaders(w.Header(), respHeaders)
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			ct := respHeaders.Get("Content-Type")
-			if ct == "" {
-				ct = "audio/wav"
-			}
-			w.Header().Set("Content-Type", ct)
-			w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-			w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(body)
-			return
+			attemptErr = callErr
 		}
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
@@ -854,7 +839,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			s.releaseCircuitProbe(cbTok)
 			return
 		}
-		lastErr = callErr
+		lastErr = attemptErr
 		if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
 			s.releaseCircuitProbe(cbTok)
 			break
@@ -864,7 +849,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			s.releaseCircuitProbe(cbTok)
 			lastUpErr = upErr
 			// 大权重触发后台上传（voice_uploading）或单卡同步权重推送失败（voice_push_failed）且仍有备节点时，
-			// 跳过熔断继续尝试池内已缓存权重的备节点。
+			// 跳过熔断继续尝试池内已缓存权重的备节点（流式首帧前与非流式共用一致逻辑）。
 			if (upErr.ErrorCode == "voice_uploading" || upErr.ErrorCode == "voice_push_failed") && i+1 < len(prepared) && attempted < maxAttempts {
 				continue
 			}

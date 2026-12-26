@@ -97,6 +97,37 @@ func (a *audioScheduler) getOrCreateLocked(nodeID string) *audioNodeSlot {
 	return slot
 }
 
+// pruneStale 回收已下线、无在途与排队请求且超出 10 分钟共卡记忆窗口的音频节点槽位，防止长期换卡内存慢漏。
+func (a *audioScheduler) pruneStale(activeNodeIDs map[string]struct{}, now time.Time) int {
+	if a == nil {
+		return 0
+	}
+	const coresidentWindow = 10 * time.Minute
+	pruned := 0
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for nid, slot := range a.nodes {
+		if _, active := activeNodeIDs[nid]; active {
+			continue
+		}
+		if slot == nil {
+			delete(a.nodes, nid)
+			pruned++
+			continue
+		}
+		if slot.active > 0 || slot.activeTTS > 0 || slot.activeASR > 0 || len(slot.waiters) > 0 {
+			continue
+		}
+		if (!slot.seenTTSAt.IsZero() && now.Sub(slot.seenTTSAt) <= coresidentWindow) ||
+			(!slot.seenASRAt.IsZero() && now.Sub(slot.seenASRAt) <= coresidentWindow) {
+			continue
+		}
+		delete(a.nodes, nid)
+		pruned++
+	}
+	return pruned
+}
+
 func (slot *audioNodeSlot) isCoresidentLocked(now time.Time) bool {
 	const window = 10 * time.Minute
 	hasTTS := slot.activeTTS > 0 || (!slot.seenTTSAt.IsZero() && now.Sub(slot.seenTTSAt) <= window)

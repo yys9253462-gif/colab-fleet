@@ -49,6 +49,10 @@ function execModule(code, imports = {}, globals = {}) {
     exports: exportsObj,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "@/shared/utils/format") {
+        return execModule(readSrc("shared/utils/format.ts"), imports, globals);
+      }
+      if (name === "@/shared/lazyModule") return { lazyModule: (_n, load) => load };
       if (name === "lucide-vue-next") return stubIcon;
       if (name.endsWith(".css") || name.endsWith(".vue")) return {};
       throw new Error("测试未提供模块依赖: " + name);

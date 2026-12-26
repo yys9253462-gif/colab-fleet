@@ -388,6 +388,10 @@ func TestMatchCaddyListenPort(t *testing.T) {
 		{"0.0.0.0:80", 1},
 		{"[::]:80", 1},
 		{"tcp/:80", 1},
+		{"tcp4/0.0.0.0:80", 1},
+		{"tcp6/[::]:80", 0},
+		{"tcp6/:80", 0},
+		{"TCP6/[::]:80", 0},
 		{"127.0.0.1:80", 0},
 		{":443", 0},
 		{"1.2.3.4:80", 0},
@@ -396,6 +400,24 @@ func TestMatchCaddyListenPort(t *testing.T) {
 		if got := matchCaddyListenPort(tc.raw, testIP, "80"); got != tc.want {
 			t.Errorf("监听地址 %q 期望 %d，实际 %d", tc.raw, tc.want, got)
 		}
+	}
+}
+
+func TestS84Bug07FindCaddyHTTPServerSkipsTCP6OnlyServer(t *testing.T) {
+	servers := map[string]caddyServerMeta{
+		"srv0": {Listen: []string{"tcp6/[::]:80"}, Routes: []json.RawMessage{}},
+		"srv1": {Listen: []string{"tcp4/0.0.0.0:80"}, Routes: []json.RawMessage{}},
+	}
+	name, hasRoutes := findCaddyHTTPServer(servers, testIP, "80")
+	if name != "srv1" || !hasRoutes {
+		t.Fatalf("BUG-07 findCaddyHTTPServer 应跳过纯 IPv6 的 tcp6/[::]:80（srv0）并选中 srv1，实际 name=%q hasRoutes=%v", name, hasRoutes)
+	}
+
+	onlyV6 := map[string]caddyServerMeta{
+		"srv0": {Listen: []string{"tcp6/[::]:80"}, Routes: []json.RawMessage{}},
+	}
+	if name, _ := findCaddyHTTPServer(onlyV6, testIP, "80"); name != "" {
+		t.Fatalf("仅存在纯 IPv6 监听服务时不应误选为 IPv4 通配服务，实际选中 %q", name)
 	}
 }
 

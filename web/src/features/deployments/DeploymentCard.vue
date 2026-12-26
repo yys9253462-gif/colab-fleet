@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 单张在线模型部署卡片子组件（全模态语义图标与精准文案、安全剪贴板兜底、动态就绪边线、保活周期快切、就地重签与高亮日志终端）
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { lazyModule } from "@/shared/lazyModule";
 import {
   Activity,
   AudioLines,
@@ -37,7 +38,9 @@ import { copyToClipboard, formatDeploymentNode, formatShortTime, maskDeploymentT
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
-import ClientConnectDrawer from "./ClientConnectDrawer.vue";
+const ClientConnectDrawer = defineAsyncComponent(
+  lazyModule("ClientConnectDrawer", () => import("./ClientConnectDrawer.vue"))
+);
 import FixedKeySwitch from "./FixedKeySwitch.vue";
 import ModelSpeedReadout from "./ModelSpeedReadout.vue";
 import NodeAccountPoints from "../accounts/NodeAccountPoints.vue";

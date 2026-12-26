@@ -652,7 +652,10 @@ func TestCL64LiveBug10VLLM036BitsAndBytesAutoFallback(t *testing.T) {
 	}
 	raw := mustReadAsset("vllm_launcher.sh")
 	startIdx := strings.Index(raw, `if [ "$NEXUS_GPU_SM_RC" -eq 20 ]; then`)
-	endIdx := strings.Index(raw, `# 阶段 D：`)
+	endIdx := strings.Index(raw, `{{VLLM_FA_PROBE}}`)
+	if endIdx < 0 {
+		endIdx = strings.Index(raw, `# 阶段 D：`)
+	}
 	if startIdx < 0 || endIdx <= startIdx {
 		t.Fatalf("未在 vllm_launcher.sh 中定位到阶段 C 量化自愈区段")
 	}

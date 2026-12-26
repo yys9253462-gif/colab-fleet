@@ -104,10 +104,11 @@ func (s *Service) persistWinnerNode(
 			if req.MaxAttempts == 0 && !req.ZeroCUT4 {
 				guard = "(" + guard + " OR (status='cancelled' AND finished_at IS NULL AND max_attempts=0 AND zero_cu_t4=0 AND owner_id<>''))"
 			}
-			// 若首胜后仍有被中断创建请求待延迟补查，保留 finished_at 为 NULL 以维持集群执行权续租与跨副本清理保护，
-			// 待补查释放与告警日志全部落盘后再由最终 persistTaskState 写入结束时间。
+			// 若首胜后仍有被中断创建请求待延迟补查，或已存在未决复核、绑定失败、释放失败卡片待写入未定位计费审计，
+			// 保留 finished_at 为 NULL 以维持集群执行权续租、跨副本清理保护、终态日志更新与重启补查兜底，
+			// 待补查释放、未定位审计与终态日志全部落盘后再由最终 persistTaskState 写入结束时间。
 			var winnerFinishedAt any = nowISO
-			if len(w.delayedWeb) > 0 {
+			if len(w.delayedWeb) > 0 || len(w.unresolvedReviews) > 0 || len(w.bindFailedReviews) > 0 || len(w.releaseFailedCards) > 0 {
 				winnerFinishedAt = nil
 			}
 			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?,review_json=COALESCE(NULLIF(?,''),review_json)

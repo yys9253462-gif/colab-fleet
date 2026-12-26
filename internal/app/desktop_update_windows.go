@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -460,8 +461,12 @@ func desktopGet(ctx context.Context, url string) (*http.Response, error) {
 }
 
 type desktopIdleTimeoutReader struct {
-	rc      io.ReadCloser
-	timeout time.Duration
+	rc       io.ReadCloser
+	timeout  time.Duration
+	mu       sync.Mutex
+	timer    *time.Timer
+	timedOut atomic.Bool
+	closed   bool
 }
 
 func newDesktopIdleTimeoutReader(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
@@ -472,15 +477,49 @@ func newDesktopIdleTimeoutReader(rc io.ReadCloser, timeout time.Duration) io.Rea
 }
 
 func (r *desktopIdleTimeoutReader) Read(p []byte) (int, error) {
-	timer := time.AfterFunc(r.timeout, func() { _ = r.rc.Close() })
+	if r.timedOut.Load() {
+		return 0, errors.New("下载发行文件连接停滞超时，请检查网络后重试")
+	}
+	r.mu.Lock()
+	if !r.closed {
+		if r.timer == nil {
+			r.timer = time.AfterFunc(r.timeout, func() {
+				r.timedOut.Store(true)
+				_ = r.rc.Close()
+			})
+		} else {
+			r.timer.Reset(r.timeout)
+		}
+	}
+	r.mu.Unlock()
+
 	n, err := r.rc.Read(p)
-	if !timer.Stop() && err != nil {
+
+	r.mu.Lock()
+	stopped := true
+	if r.timer != nil {
+		stopped = r.timer.Stop()
+		if !stopped {
+			// 回调已触发，丢弃该句柄避免后续错误复用。
+			r.timer = nil
+		}
+	}
+	r.mu.Unlock()
+
+	if (!stopped || r.timedOut.Load()) && err != nil {
 		return n, errors.New("下载发行文件连接停滞超时，请检查网络后重试")
 	}
 	return n, err
 }
 
 func (r *desktopIdleTimeoutReader) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	if r.timer != nil {
+		r.timer.Stop()
+		r.timer = nil
+	}
+	r.mu.Unlock()
 	return r.rc.Close()
 }
 

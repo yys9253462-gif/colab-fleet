@@ -135,8 +135,22 @@ func TestV2276SyncDefersNewEndpointDuringActiveLiveRace(t *testing.T) {
 			t.Fatalf("通配空数组 pending 实机任务期间不得提前纳管，实得行数=%d", count)
 		}
 
-		// 将该任务改为 cancelled，并插入他号活跃实机任务 + 本号模拟模式任务，均不应再阻塞本号正常自动纳管。
+		// 仅标 cancelled 但 finished_at 仍为空属于手停排空收尾窗，必须继续拦截同步抢先纳管（BUG-02）。
 		if _, err := store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled' WHERE id='race-v2276-wild'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.SyncAccount(ctx, acc.ID, "scheduler"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM pool_nodes WHERE account_id=? AND colab_endpoint='ep-wild-a100'`, acc.ID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("手停排空收尾窗（cancelled 且 finished_at 为空）期间不得提前纳管，实得行数=%d", count)
+		}
+
+		// 写入 finished_at 彻底结清该任务，并插入他号活跃实机任务 + 本号模拟模式任务，均不应再阻塞本号正常自动纳管。
+		if _, err := store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id='race-v2276-wild'`, formatISOUTC(now)); err != nil {
 			t.Fatal(err)
 		}
 		accJSON, _ := json.Marshal([]string{acc.ID})

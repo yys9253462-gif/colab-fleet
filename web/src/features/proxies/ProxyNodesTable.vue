@@ -80,6 +80,24 @@ const pageSize = ref<number>(25);
 const page = ref(1);
 const tableSectionRef = ref<HTMLElement | null>(null);
 
+// 单轨断点监听：桌面端与移动端按视口宽度二选一挂载，彻底消除双倍 DOM 树响应式开销
+const DESKTOP_MEDIA_QUERY = "(min-width: 768px)";
+const desktopMql =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia(DESKTOP_MEDIA_QUERY)
+    : null;
+const isDesktopViewport = ref(desktopMql ? desktopMql.matches : true);
+const handleViewportChange = (ev: MediaQueryListEvent) => {
+  isDesktopViewport.value = ev.matches;
+};
+if (desktopMql) {
+  if (typeof desktopMql.addEventListener === "function") {
+    desktopMql.addEventListener("change", handleViewportChange);
+  } else if (typeof desktopMql.addListener === "function") {
+    desktopMql.addListener(handleViewportChange);
+  }
+}
+
 watch(
   () => props.initialStatus,
   (next) => {
@@ -115,6 +133,13 @@ watch(searchKeyword, (val) => {
 });
 onBeforeUnmount(() => {
   window.clearTimeout(searchTimer);
+  if (desktopMql) {
+    if (typeof desktopMql.removeEventListener === "function") {
+      desktopMql.removeEventListener("change", handleViewportChange);
+    } else if (typeof desktopMql.removeListener === "function") {
+      desktopMql.removeListener(handleViewportChange);
+    }
+  }
 });
 
 const subNameById = computed<Record<string, string>>(() => {
@@ -176,16 +201,20 @@ const hasAnyFilter = computed(
     Boolean(searchKeyword.value.trim())
 );
 
-const totalPages = computed(() => {
-  if (pageSize.value <= 0) return 1;
-  return Math.max(1, Math.ceil(filteredNodes.value.length / pageSize.value));
+const MAX_PAGE_SIZE = 200;
+
+const effectivePageSize = computed(() => {
+  const raw = Number(pageSize.value);
+  if (!Number.isFinite(raw) || raw <= 0) return MAX_PAGE_SIZE;
+  return Math.min(MAX_PAGE_SIZE, Math.max(1, Math.round(raw)));
 });
 
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredNodes.value.length / effectivePageSize.value)));
+
 const pagedNodes = computed(() => {
-  if (pageSize.value <= 0) return filteredNodes.value;
   const safePage = Math.min(page.value, totalPages.value);
-  const start = (safePage - 1) * pageSize.value;
-  return filteredNodes.value.slice(start, start + pageSize.value);
+  const start = (safePage - 1) * effectivePageSize.value;
+  return filteredNodes.value.slice(start, start + effectivePageSize.value);
 });
 
 watch([selectedRegion, localSubId, statusFilter, debouncedKeyword, sortByLatency, pageSize], () => {
@@ -508,8 +537,8 @@ function protocolBadgeMeta(raw: string) {
       />
 
       <template v-else>
-        <!-- 手机与窄平板：零横滚高密度指尖卡片视图（<768px） -->
-        <div class="space-y-2.5 md:hidden">
+        <!-- 手机与窄平板：零横滚高密度指尖卡片视图（<768px 单轨渲染） -->
+        <div v-if="!isDesktopViewport" class="space-y-2.5">
           <div
             v-for="node in pagedNodes"
             :key="node.id"
@@ -603,8 +632,8 @@ function protocolBadgeMeta(raw: string) {
           </div>
         </div>
 
-        <!-- 平板及桌面端五列高清明细表（≥768px） -->
-        <div class="node-table hidden min-w-0 overflow-x-auto rounded-xl md:block">
+        <!-- 平板及桌面端五列高清明细表（≥768px 单轨渲染） -->
+        <div v-else class="node-table min-w-0 overflow-x-auto rounded-xl">
           <table class="w-full text-left text-xs [overflow-wrap:anywhere]">
             <thead>
               <tr class="border-b border-nexus-border bg-nexus-elevated/75 text-nexus-secondary [&>th]:py-3">
@@ -719,7 +748,7 @@ function protocolBadgeMeta(raw: string) {
             <option :value="25">25 条/页</option>
             <option :value="50">50 条/页</option>
             <option :value="100">100 条/页</option>
-            <option :value="0">显示全部</option>
+            <option :value="200">200 条/页</option>
           </select>
         </div>
         <div v-if="totalPages > 1" class="flex flex-wrap items-center gap-1.5">

@@ -61,7 +61,9 @@ BINARY_TARGETS = {
     ARM64: ("linux", "arm64"),
 }
 # 仅复用受信的本地导出规则，绝不从待验目录或 ZIP 加载脚本。
-is_public = runpy.run_path(str(Path(__file__).with_name("export-public-source.py")))["is_public"]
+_export_rules = runpy.run_path(str(Path(__file__).with_name("export-public-source.py")))
+is_public = _export_rules["is_public"]
+scan_sensitive_content = _export_rules["scan_sensitive_content"]
 
 
 @dataclass(frozen=True)
@@ -164,6 +166,10 @@ def check_source(folder, version, sums, repo, commit, *, previous=False):
                  "LICENSE", "install.sh", "deploy/windows/start.cmd", "deploy/windows/使用说明.txt"}
                 <= files, "项目源码 ZIP 缺少必要文件")
         if not previous:
+            # 复用公开源码内容脱敏扫描器对归档内全部非二进制文件执行二次复检，封堵凭据外泄盲区。
+            for rel_name in sorted(files):
+                require(z.getinfo(prefix + rel_name).file_size <= 64 << 20, f"单个项目源码文件过大 {rel_name}")
+                scan_sensitive_content(rel_name, z.read(prefix + rel_name))
             try:
                 pkg_meta = json.loads(z.read(prefix + "web/package.json").decode("utf-8-sig"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:

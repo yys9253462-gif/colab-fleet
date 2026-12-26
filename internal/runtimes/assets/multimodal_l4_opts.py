@@ -206,7 +206,11 @@ def _apply_l4_fast_partial_residency(pipe: Any, free_gb: float, torch_mod: Any) 
     if backbone is None or not te_names:
         return False
     dit_gb = (_module_param_bytes(backbone) + _module_param_bytes(vae)) / (1024 ** 3)
-    if dit_gb <= 0.5 or dit_gb > max(14.5, free_gb - 6.0):
+    max_te_gb = max((_module_param_bytes(getattr(pipe, n, None)) for n in te_names), default=0) / (1024 ** 3)
+    # 必须同时满足常驻主干上限（<=14.5 GiB）与为最大单块待卸载文本编码器预留足够执行空间（>= max(6.0, max_te_gb + 2.5) GiB），
+    # 防止在 L4 首张推理将整块文本编码器搬入显存时触发 CUDA OOM。
+    safe_dit_cap = min(14.5, free_gb - max(6.0, max_te_gb + 2.5))
+    if dit_gb <= 0.5 or dit_gb > safe_dit_cap:
         return False
     try:
         from accelerate import cpu_offload
@@ -216,7 +220,7 @@ def _apply_l4_fast_partial_residency(pipe: Any, free_gb: float, torch_mod: Any) 
         for tn in te_names:
             cpu_offload(getattr(pipe, tn), execution_device=torch_mod.device("cuda:0"))
         print(
-            f"[星穹多模态] 已启用 L4 极速部分常驻：DiT+VAE（{dit_gb:.2f} GiB）直驻 GPU，仅卸载 {', '.join(te_names)}（剩余显存余量约 {free_gb - dit_gb:.1f} GiB）",
+            f"[星穹多模态] 已启用 L4 极速部分常驻：DiT+VAE（{dit_gb:.2f} GiB）直驻 GPU，仅卸载 {', '.join(te_names)}（最大文本编码器 {max_te_gb:.2f} GiB，剩余显存余量约 {free_gb - dit_gb:.1f} GiB）",
             flush=True,
         )
         return True

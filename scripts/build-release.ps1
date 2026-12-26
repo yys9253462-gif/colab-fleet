@@ -362,7 +362,7 @@ if (-not $SkipOpenAPI) {
 # 步骤 2：前端强类型检查与生产构建（产物自动编译期内嵌进 Go 单二进制）
 if (-not $SkipWeb) {
     Write-Stage "步骤 2/4：执行 Vue 3 强类型检查与生产资源打包"
-    Invoke-Checked -WorkDir $WebDir -FilePath "pnpm" -Arguments @("run", "typecheck")
+    # web/package.json 的 build 脚本已内含 vue-tsc --noEmit && vite build，无需重复执行 typecheck。
     Invoke-Checked -WorkDir $WebDir -FilePath "pnpm" -Arguments @("run", "build")
     if ($PublicRelease -and -not $DryRun -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
         Assert-CleanGitWorkTree -FailureMessage '步骤 2 前端构建后工作树产生意外变更，请先核对并保持工作树干净后再执行公开发行构建。'

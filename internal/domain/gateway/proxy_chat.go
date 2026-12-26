@@ -251,6 +251,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		attemptStarted := time.Now()
 		if isStream {
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
@@ -265,16 +266,18 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				sh, err := s.forwardChatStreamWithHooks(w, r, key, target, strategy, normPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
 				if err != nil && !sh {
 					var upErr *UpstreamStatusError
-					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
-						if fbPayload := getImageFallbackPayload(); fbPayload != nil {
-							if released {
-								release = s.beginNodeInFlight(target.NodeID)
-								released = false
-							}
-							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
-							sh, err = s.forwardChatStreamWithHooks(w, r, key, target, strategy, fbPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
-							if err != nil && !sh {
-								w.Header().Del("X-Nexus-Media-Fallback")
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedStatusError(upErr) {
+						if retryHeaderTimeout, ok := remainingImageFallbackTimeout(r.Context(), attemptStarted, attemptHeaderTimeout, failoverDeadline, maxAttempts > 1); ok {
+							if fbPayload := getImageFallbackPayload(); fbPayload != nil {
+								if released {
+									release = s.beginNodeInFlight(target.NodeID)
+									released = false
+								}
+								w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
+								sh, err = s.forwardChatStreamWithHooks(w, r, key, target, strategy, fbPayload, policy, retryHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+								if err != nil && !sh {
+									w.Header().Del("X-Nexus-Media-Fallback")
+								}
 							}
 						}
 					}
@@ -322,16 +325,18 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				err := s.forwardChatUnaryWithHooks(w, r, key, target, strategy, normPayload, policy, attemptTimeout, started, releaseInFlight)
 				if err != nil {
 					var upErr *UpstreamStatusError
-					if errors.As(err, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
-						if fbPayload := getImageFallbackPayload(); fbPayload != nil {
-							if released {
-								release = s.beginNodeInFlight(target.NodeID)
-								released = false
-							}
-							w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
-							err = s.forwardChatUnaryWithHooks(w, r, key, target, strategy, fbPayload, policy, attemptTimeout, started, releaseInFlight)
-							if err != nil {
-								w.Header().Del("X-Nexus-Media-Fallback")
+					if errors.As(err, &upErr) && isUpstreamImageUnsupportedStatusError(upErr) {
+						if retryTimeout, ok := remainingImageFallbackTimeout(r.Context(), attemptStarted, attemptTimeout, failoverDeadline, maxAttempts > 1); ok {
+							if fbPayload := getImageFallbackPayload(); fbPayload != nil {
+								if released {
+									release = s.beginNodeInFlight(target.NodeID)
+									released = false
+								}
+								w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
+								err = s.forwardChatUnaryWithHooks(w, r, key, target, strategy, fbPayload, policy, retryTimeout, started, releaseInFlight)
+								if err != nil {
+									w.Header().Del("X-Nexus-Media-Fallback")
+								}
 							}
 						}
 					}
@@ -419,6 +424,52 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
 }
 
+// isUpstreamImageUnsupportedStatusError 优先按结构化错误码 image_not_supported 短路判定拒图，
+// 避免长报错信息受脱敏截断影响，并回退文本特征匹配。
+func isUpstreamImageUnsupportedStatusError(upErr *UpstreamStatusError) bool {
+	if upErr == nil {
+		return false
+	}
+	if upErr.ErrorCode == "image_not_supported" {
+		return true
+	}
+	return isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message)
+}
+
+// remainingImageFallbackTimeout 计算纯文本拒图二次重试的剩余超时预算：
+// 1）若客户端已取消则拒绝重试；
+// 2）严格扣减首轮耗时，保证同节点两轮总耗时不超过本轮单节点预算（同时不击穿半开熔断探针窗口）；
+// 3）多候选节点时额外受 failoverDeadline 共享总预算约束，无剩余预算时不强行超支。
+func remainingImageFallbackTimeout(
+	ctx context.Context,
+	attemptStarted time.Time,
+	attemptBudget time.Duration,
+	failoverDeadline time.Time,
+	multiTarget bool,
+) (time.Duration, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, false
+	}
+	rem := attemptBudget - time.Since(attemptStarted)
+	if multiTarget {
+		if totalRem := time.Until(failoverDeadline); totalRem < rem {
+			rem = totalRem
+		}
+	}
+	if rem <= 0 {
+		return 0, false
+	}
+	return rem, true
+}
+
+// formatStrippedImageFallbackNotice 统一开放对话与克劳德双通道的纯文本拒图多图合并计数口径。
+func formatStrippedImageFallbackNotice(baseNotice string, count int) string {
+	if count > 1 {
+		return fmt.Sprintf("%s（共跳过 %d 张图片）", baseNotice, count)
+	}
+	return baseNotice
+}
+
 // isOpenAIImageContentPart 判断 OpenAI 对话消息内容块是否为图片输入项。
 func isOpenAIImageContentPart(part map[string]any) bool {
 	if part == nil {
@@ -476,10 +527,7 @@ func stripOpenAIChatImages(origPayload map[string]any) (map[string]any, int) {
 				if pendingImgs <= 0 {
 					return
 				}
-				label := notice
-				if pendingImgs > 1 {
-					label = fmt.Sprintf("%s（共跳过 %d 张图片）", notice, pendingImgs)
-				}
+				label := formatStrippedImageFallbackNotice(notice, pendingImgs)
 				textChunks = append(textChunks, label)
 				newParts = append(newParts, map[string]any{"type": "text", "text": label})
 				pendingImgs = 0

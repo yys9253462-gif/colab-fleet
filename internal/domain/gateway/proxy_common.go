@@ -939,6 +939,91 @@ const (
 	mediaCtxOther
 )
 
+func isMediaBlockKind(kind string) bool {
+	switch kind {
+	case "image", "input_image", "image_url",
+		"audio", "input_audio", "audio_url",
+		"video", "input_video", "video_url",
+		"file", "input_file", "document":
+		return true
+	default:
+		return false
+	}
+}
+
+// looksLikeRemoteMediaRef 识别伪装在 data/file_data 字段中的远端协议头或 UNC 路径，
+// 同时放行纯 base64 数据（包含 JPEG 常见的 /9j/ 开头）与合法 data: 内联数据。
+func looksLikeRemoteMediaRef(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || isInlineMediaURL(trimmed) {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, prefix := range []string{
+		"http://", "https://", "file://", "file:", "ftp://", "ftps://",
+		"ws://", "wss://", "gopher://", "dict://", "s3://", "gs://", "smb://", `\\`,
+	} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	if idx := strings.Index(low, "://"); idx > 0 && idx <= 24 {
+		validScheme := true
+		for i := 0; i < idx; i++ {
+			c := low[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+				validScheme = false
+				break
+			}
+		}
+		if validScheme {
+			return true
+		}
+	}
+	return false
+}
+
+// isInlineMediaRefValue 递归校验媒体块的位置引用字段，仅允许空值或 data: 内联数据，拦截外链与本地路径。
+func isInlineMediaRefValue(val any) bool {
+	if val == nil {
+		return true
+	}
+	switch ev := val.(type) {
+	case string:
+		return strings.TrimSpace(ev) == "" || isInlineMediaURL(ev)
+	case map[string]any:
+		for _, subKey := range []string{
+			"url", "file_url", "media_url", "image_url", "audio_url", "video_url",
+			"path", "audio_path", "file_path", "image_path", "video_path",
+			"image", "audio", "video",
+		} {
+			if sv, exists := ev[subKey]; exists && sv != nil {
+				if !isInlineMediaRefValue(sv) {
+					return false
+				}
+			}
+		}
+		for _, dataKey := range []string{"data", "file_data"} {
+			if dv, exists := ev[dataKey]; exists && dv != nil {
+				s, ok := dv.(string)
+				if !ok || looksLikeRemoteMediaRef(s) {
+					return false
+				}
+			}
+		}
+		return true
+	case []any:
+		for _, item := range ev {
+			if !isInlineMediaRefValue(item) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func inlineMediaOnly(value any) bool {
 	return inlineMediaOnlyCtx(value, mediaCtxRoot)
 }
@@ -961,6 +1046,10 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 	case map[string]any:
 		kind := strings.ToLower(strings.TrimSpace(asString(v["type"])))
 		role := strings.ToLower(strings.TrimSpace(asString(v["role"])))
+		inMediaBlock := isMediaBlockKind(kind) ||
+			(ctx == mediaCtxMessageContentBlock &&
+				kind != "text" && kind != "tool_use" && kind != "tool_result" &&
+				kind != "thinking" && kind != "redacted_thinking")
 		for k, elem := range v {
 			lk := strings.ToLower(k)
 			switch lk {
@@ -985,7 +1074,7 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 				if ctx == mediaCtxMessageItem && (role == "tool" || role == "function") {
 					if obj, ok := elem.(map[string]any); ok {
 						objTyp := strings.ToLower(strings.TrimSpace(asString(obj["type"])))
-						if objTyp != "image_url" && objTyp != "audio_url" && objTyp != "video_url" && objTyp != "image" {
+						if !isMediaBlockKind(objTyp) {
 							continue
 						}
 					}
@@ -996,7 +1085,7 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 				if ctx == mediaCtxMessageContentBlock && kind == "tool_use" {
 					continue
 				}
-			case "image_url", "audio_url", "video_url":
+			case "image_url", "audio_url", "video_url", "file_url":
 				if elem == nil {
 					continue
 				}
@@ -1006,6 +1095,23 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 				}
 				if s, ok := url.(string); !ok || !isInlineMediaURL(s) {
 					return false
+				}
+			case "url", "media_url", "image", "input_image", "audio", "input_audio",
+				"video", "input_video", "file", "input_file", "document",
+				"path", "file_path", "image_path", "video_path":
+				// 媒体内容块（image/input_image/audio/video/file/document 等）或消息内容块上下文中直带外链/路径时强制仅允许 data: 内联数据。
+				if inMediaBlock && elem != nil {
+					if !isInlineMediaRefValue(elem) {
+						return false
+					}
+				}
+			case "data", "file_data":
+				if inMediaBlock && elem != nil {
+					if s, ok := elem.(string); ok {
+						if looksLikeRemoteMediaRef(s) {
+							return false
+						}
+					}
 				}
 			case "audio_path", "ref_audio", "spk_audio_prompt":
 				// 封堵语音合成/克隆参考音频路径类字段绕过内联数据防线（拦截 http/https/file/本地绝对或相对路径及畸形非字符串值）。
@@ -1078,6 +1184,13 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 							}
 						} else {
 							return false
+						}
+					}
+					if typ != "text" {
+						if rawData, hasData := source["data"]; hasData && rawData != nil {
+							if s, ok := rawData.(string); ok && looksLikeRemoteMediaRef(s) {
+								return false
+							}
 						}
 					}
 				}

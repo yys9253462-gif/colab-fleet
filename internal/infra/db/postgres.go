@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -389,9 +390,10 @@ func OpenPostgresWithOptions(ctx context.Context, dsn string, opts PostgresPoolO
 	}
 
 	store := &Store{
-		SQL:     conn,
-		Dialect: DialectPostgres,
-		DSN:     masked,
+		SQL:              conn,
+		Dialect:          DialectPostgres,
+		DSN:              masked,
+		driverAutoRebind: true,
 	}
 	if !opts.SkipMigrate {
 		if err := store.Migrate(ctx); err != nil {
@@ -407,17 +409,150 @@ func OpenAuto(ctx context.Context, dbPath, databaseURL string) (*Store, error) {
 	return Open(ctx, dbPath, databaseURL)
 }
 
-// Rebind 按当前数据库连接方言自动转换位置参数占位符（SQLite 保留 ?，PostgreSQL 转为 $1/$2/...）。
+// Rebind 按当前数据库连接方言转换位置参数占位符（SQLite 保留 ?，PostgreSQL 转为 $1/$2/...）。
+//
+// Deprecated: 所有经由 Open / OpenPostgres / OpenPostgresWithOptions / OpenExisting 打开的 PostgreSQL 连接，
+// 已在驱动边界（rebindingConn）自动执行一次占位符改写（? -> $1、?? -> ?）。
+// 调用方必须直接向 store.SQL / store.Reader() 传递原始 ? / ?? 语句，严禁手工预调用 Rebind 或 RebindQuery；
+// 对已启用驱动层自动改写的 Store，本方法直接原样透传以杜绝二次改写破坏 ?? 字面量问号。
 func (s *Store) Rebind(query string) string {
-	if s == nil {
+	if s == nil || s.driverAutoRebind {
 		return query
 	}
 	return RebindQuery(s.Dialect, query)
 }
 
+// rebindDriverQuery 供 PostgreSQL 驱动边界（rebindingConn）统一调用：
+// 若语句在词法顶层已包含 PostgreSQL 原生位置参数（$1/$2/...），说明调用方已手工改写或直接传入原生 PG 语句，
+// 此时原样透传避免将字面量问号（如 JSONB 键存在运算符 ?）破坏性地二次替换为 $1。
+func rebindDriverQuery(query string) string {
+	if !strings.ContainsRune(query, '?') {
+		return query
+	}
+	if hasBarePostgresParam(query) {
+		return query
+	}
+	return RebindQuery(DialectPostgres, query)
+}
+
+// hasBarePostgresParam 检查 SQL 词法顶层（严格跳过字符串、转义串、美元引用、双引号标识符与单行/嵌套块注释）
+// 是否已存在 PostgreSQL 位置参数占位符（如 $1、$2）。
+func hasBarePostgresParam(query string) bool {
+	if !strings.ContainsRune(query, '$') {
+		return false
+	}
+	inSingleQuote := false
+	inEscapeQuote := false
+	inDoubleQuote := false
+	inLineComment := false
+	blockCommentDepth := 0
+	dollarTag := ""
+
+	for i := 0; i < len(query); i++ {
+		ch := query[i]
+		next := byte(0)
+		if i+1 < len(query) {
+			next = query[i+1]
+		}
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if blockCommentDepth > 0 {
+			if ch == '/' && next == '*' {
+				blockCommentDepth++
+				i++
+				continue
+			}
+			if ch == '*' && next == '/' {
+				blockCommentDepth--
+				i++
+				continue
+			}
+			continue
+		}
+		if dollarTag != "" {
+			if strings.HasPrefix(query[i:], dollarTag) {
+				i += len(dollarTag) - 1
+				dollarTag = ""
+			}
+			continue
+		}
+		if inEscapeQuote {
+			if ch == '\\' && i+1 < len(query) {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if next == '\'' {
+					i++
+				} else {
+					inEscapeQuote = false
+				}
+			}
+			continue
+		}
+		if inSingleQuote {
+			if ch == '\'' {
+				if next == '\'' {
+					i++
+				} else {
+					inSingleQuote = false
+				}
+			}
+			continue
+		}
+		if inDoubleQuote {
+			if ch == '"' {
+				if next == '"' {
+					i++
+				} else {
+					inDoubleQuote = false
+				}
+			}
+			continue
+		}
+		switch {
+		case ch == '-' && next == '-':
+			inLineComment = true
+			i++
+		case ch == '/' && next == '*':
+			blockCommentDepth = 1
+			i++
+		case (ch == 'E' || ch == 'e') && next == '\'' && (i == 0 || !isSQLIdentChar(query[i-1])):
+			inEscapeQuote = true
+			i++
+		case ch == '$':
+			if tag, ok := matchDollarQuoteTag(query, i); ok {
+				dollarTag = tag
+				i += len(tag) - 1
+				continue
+			}
+			leftOK := i == 0 || !isSQLIdentChar(query[i-1])
+			if leftOK && next >= '1' && next <= '9' {
+				j := i + 2
+				for j < len(query) && query[j] >= '0' && query[j] <= '9' {
+					j++
+				}
+				if j == len(query) || (!isSQLIdentChar(query[j]) && query[j] != '$') {
+					return true
+				}
+			}
+		case ch == '\'':
+			inSingleQuote = true
+		case ch == '"':
+			inDoubleQuote = true
+		}
+	}
+	return false
+}
+
 // RebindQuery 将标准问号（?）占位符按目标方言安全转换为 $1, $2, ...，
 // 严格跳过单引号字符串、PostgreSQL 扩展转义串（E'...'）、美元引用（$$...$$ / $tag$...$tag$）、
 // 双引号标识符以及 SQL 单行与嵌套块注释内的问号字符，并支持将 ?? 转义为字面量问号 ?。
+// 注意：所有经 Store.SQL 执行的 PostgreSQL 查询均已由驱动层自动改写，禁止在传入 Store.SQL 前重复手工调用本函数。
 func RebindQuery(dialect Dialect, query string) string {
 	if dialect != DialectPostgres || !strings.ContainsRune(query, '?') {
 		return query
@@ -662,10 +797,40 @@ func ValidateDialectCompatibility(dialect Dialect, query string) error {
 			return fmt.Errorf("%w：%s", ErrDialectIncompatible, scalarFn.hint)
 		}
 	}
+	if col, bad := hasBooleanColumnIntegerMix(normalized); bad {
+		return fmt.Errorf("%w：PostgreSQL 强类型 BOOLEAN 列 %s 禁止与整型 0/1 混用，请改用 TRUE/FALSE", ErrDialectIncompatible, col)
+	}
 	if hasUnaliasedFromSubquery(upper) {
 		return fmt.Errorf("%w：PostgreSQL 要求 FROM (...) 派生子查询必须声明别名（如 AS sub）", ErrDialectIncompatible)
 	}
 	return nil
+}
+
+const knownBoolColsGroup = `(SYNC_BALANCE_UNAVAILABLE|VRAM_USED_OBSERVED|GPU_UTIL_OBSERVED|SAMPLE_AVAILABLE)`
+
+var (
+	reBoolColCoalesceInt = regexp.MustCompile(`COALESCE\s*\(\s*(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?` + knownBoolColsGroup + `\s*,\s*[01]\b`)
+	reBoolColCoalesceCmp = regexp.MustCompile(`COALESCE\s*\(\s*(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?` + knownBoolColsGroup + `\s*,[^)]*\)\s*(?:=|!=|<>)\s*[01]\b`)
+	reIntCmpBoolCoalesce = regexp.MustCompile(`\b[01]\s*(?:=|!=|<>)\s*COALESCE\s*\(\s*(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?` + knownBoolColsGroup + `\b`)
+	reBoolColCmpInt      = regexp.MustCompile(`(?:^|[^A-Z0-9_])(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?` + knownBoolColsGroup + `\s*(?:=|!=|<>)\s*[01]\b`)
+	reIntCmpBoolCol      = regexp.MustCompile(`\b[01]\s*(?:=|!=|<>)\s*(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?` + knownBoolColsGroup + `\b`)
+)
+
+// hasBooleanColumnIntegerMix 静态检测已知 PostgreSQL BOOLEAN 列是否与整型字面量 0/1 混用，
+// 拦截 SQLite 弱类型习惯写法（如 COALESCE(accounts.sync_balance_unavailable, 0) = 0）逃逸至外置 PostgreSQL。
+func hasBooleanColumnIntegerMix(normalized string) (string, bool) {
+	for _, re := range []*regexp.Regexp{
+		reBoolColCoalesceInt,
+		reBoolColCoalesceCmp,
+		reIntCmpBoolCoalesce,
+		reBoolColCmpInt,
+		reIntCmpBoolCol,
+	} {
+		if m := re.FindStringSubmatch(normalized); len(m) >= 2 {
+			return strings.ToLower(m[1]), true
+		}
+	}
+	return "", false
 }
 
 // stripSQLLiteralsAndComments 剥离 SQL 单/双引号字面量、扩展转义串、美元引用与单行/嵌套块注释，保留词法空白与括号结构供静态方言核查使用。

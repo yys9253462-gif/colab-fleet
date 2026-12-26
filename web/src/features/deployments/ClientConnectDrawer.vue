@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskSensitive } from "@/shared/utils/format";
 // 在线模型客户端接入指南抽屉子组件（内置 Cherry Studio / ChatBox / Cursor 分步填表 + 横向无裁切深色终端命令与 Python 示例）
 import { computed, ref, watch } from "vue";
 import { BookOpen, Code2, Info, KeyRound, Terminal } from "lucide-vue-next";
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 }>();
 
 const baseUrl = computed(() => props.deployment.gateway_access?.base_url || props.defaultBaseUrl);
+const displayBaseUrl = computed(() => maskSensitive(baseUrl.value, ui.privacyMask, 12, 6));
 const modelName = computed(() => props.deployment.model_name);
 const protocol = computed(() =>
   deploymentAudioProtocol(props.deployment.gateway_access?.protocol, props.deployment.tuning_protocol || "openai-chat")
@@ -73,6 +75,13 @@ const examples = computed(() => {
 });
 
 const snippet = computed(() => (activeClient.value === "curl" ? examples.value.curl : activeClient.value === "powershell" ? examples.value.powershell : examples.value.python));
+const displaySnippet = computed(() => {
+  let code = snippet.value;
+  if (!ui.privacyMask) return code;
+  if (activeApiKey.value) code = code.replaceAll(activeApiKey.value, "••••••••");
+  if (baseUrl.value) code = code.replaceAll(baseUrl.value, displayBaseUrl.value);
+  return code;
+});
 const ended = computed(() => ["failed", "stopped"].includes(props.deployment.status));
 const keyUnavailable = computed(() => props.deployment.gateway_access?.key_unavailable_reason || "");
 const activeApiKey = computed(() => ended.value || keyUnavailable.value ? "" : props.freshKey || props.deployment.gateway_access?.api_key || "");
@@ -82,7 +91,7 @@ const guideSteps = computed(() => {
   if (activeClient.value === "cherry") {
     return [
       "打开 Cherry Studio → 左下角「设置」→「模型服务」→ 点击「添加自定义服务商」，类型选「OpenAI 兼容」。",
-      `在「API 地址」栏粘贴：${baseUrl.value}（注意保留末尾 /v1）。`,
+      `在「API 地址」栏粘贴：${displayBaseUrl.value}（注意保留末尾 /v1）。`,
       activeApiKey.value ? "可从下方复制密钥，粘贴到「API 密钥」栏。" : "请先在「试验场」的「密钥」中确认可用的密钥。",
       `点击「添加模型」并填入模型标识：${modelName.value}，保存后点击「检查连通性」即可对话。`
     ];
@@ -90,14 +99,14 @@ const guideSteps = computed(() => {
   if (activeClient.value === "chatbox") {
     return [
       "打开 ChatBox → 左下角「设置」→「模型提供方」→ 选择「添加自定义提供方（OpenAI API 兼容）」。",
-      `在「API 域名」填入：${baseUrl.value}，「API 路径」保持 /chat/completions。`,
+      `在「API 域名」填入：${displayBaseUrl.value}，「API 路径」保持 /chat/completions。`,
       "在「API 密钥」填入专属密钥，点击「新建模型」并填入下方模型标识。",
       "保存设置后即可在左侧新建对话窗口并选中该自托管模型。"
     ];
   }
   return [
     "打开 Cursor → 右上角齿轮「Settings」→「Models」→ 展开「OpenAI API Key」设置区。",
-    `开启「Override OpenAI Base URL」并填入：${baseUrl.value}。`,
+    `开启「Override OpenAI Base URL」并填入：${displayBaseUrl.value}。`,
     "在上方「OpenAI API Key」栏填入模型专属密钥并点击验证。",
     `在「Model Names」点击「+ Add model」填入：${modelName.value}，勾选启用即可在编程对话框选用。`
   ];
@@ -161,7 +170,7 @@ const guideSteps = computed(() => {
       </ol>
       <div class="connect-fields grid gap-2 pt-1">
         <div>
-          <span class="truncate font-mono text-[11px] text-nexus-secondary" :title="baseUrl">{{ baseUrl }}</span>
+          <span class="truncate font-mono text-[11px] text-nexus-secondary" :title="ui.privacyMask ? undefined : baseUrl">{{ displayBaseUrl }}</span>
           <CopyButton :text="baseUrl" label="地址" toast-target="接口地址" size="xs" />
         </div>
         <div>
@@ -212,7 +221,7 @@ const guideSteps = computed(() => {
       </div>
       <div class="max-h-52 w-full max-w-full overflow-auto p-3" tabindex="0" role="region" aria-label="调用示例">
         <HighlightedCodeBlock
-          :code="ui.privacyMask && activeApiKey ? snippet.replaceAll(activeApiKey, '••••••••') : snippet"
+          :code="displaySnippet"
           :lang="activeClient === 'curl' ? 'bash' : activeClient"
           :show-line-numbers="activeClient === 'python'"
         />

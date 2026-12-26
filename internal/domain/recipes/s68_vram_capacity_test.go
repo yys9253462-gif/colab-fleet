@@ -320,13 +320,37 @@ func TestS68VLLMWeightsQwen4KVGGUFOverheadAndNGL(t *testing.T) {
 		t.Errorf("同构 Qwen4 官仓 FP8 (%.2f) 与无审查切 FP8 (%.2f) 差距应 <= 4 GiB", matQ4FP8.RequiredVRAMGB, q4UncAsFP8)
 	}
 
-	// 2. Qwen4 无审查版 KV 校准：128K BF16 阻断 A100-80GB 推 G4；900K BF16 拦截 G4；1M NVFP4 放行 G4
+	// 2. Qwen4 无审查版 KV 校准：128K BF16（71.26 GiB = A100-80GB 90.03%）在空卡 92% 新口径下为 tight 紧凑可用（部署自动提池 0.95）；
+	// 显式传 0.90 池上限或 262K BF16 超 92% 时必须硬阻断 A100-80GB 并推荐 G4-Blackwell-96GB；900K BF16 拦截 G4
 	matQ4128, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{RecipeID: q4Unc.ID, ContextLength: 131072, Quantization: "bf16", ExtraOverheadGB: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if matQ4128.RecommendedGPU == nil || *matQ4128.RecommendedGPU != "G4-Blackwell-96GB" {
-		t.Errorf("Qwen4 无审查 128K BF16 必须阻断 A100-80GB 贴顶并推荐 G4-Blackwell-96GB，实际 %.2f GiB 推荐 %v", matQ4128.RequiredVRAMGB, matQ4128.RecommendedGPU)
+	var a100TightFound bool
+	for _, tier := range matQ4128.Tiers {
+		if tier.GPUType == "A100-80GB" {
+			a100TightFound = true
+			if tier.Status != "tight" {
+				t.Errorf("Qwen4 无审查 128K BF16（%.2f GiB）在空卡 A100-80GB 90%%~92%% 紧凑区应为 tight，实际 %s", matQ4128.RequiredVRAMGB, tier.Status)
+			}
+		}
+	}
+	if !a100TightFound {
+		t.Fatal("矩阵缺少 A100-80GB 档位")
+	}
+	matQ4128Explicit90, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{RecipeID: q4Unc.ID, ContextLength: 131072, Quantization: "bf16", ExtraOverheadGB: 2, GPUMemoryUtilization: 0.90})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matQ4128Explicit90.RecommendedGPU == nil || *matQ4128Explicit90.RecommendedGPU != "G4-Blackwell-96GB" {
+		t.Errorf("显式 90%% 显存池下 Qwen4 无审查 128K BF16 必须阻断 A100-80GB 并推荐 G4-Blackwell-96GB，实际 %.2f GiB 推荐 %v", matQ4128Explicit90.RequiredVRAMGB, matQ4128Explicit90.RecommendedGPU)
+	}
+	matQ4256, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{RecipeID: q4Unc.ID, ContextLength: 262144, Quantization: "bf16", ExtraOverheadGB: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matQ4256.RecommendedGPU == nil || *matQ4256.RecommendedGPU != "G4-Blackwell-96GB" {
+		t.Errorf("Qwen4 无审查 256K BF16 超 92%% 红线必须阻断 A100-80GB 并推荐 G4-Blackwell-96GB，实际 %.2f GiB 推荐 %v", matQ4256.RequiredVRAMGB, matQ4256.RecommendedGPU)
 	}
 	matQ4900, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{RecipeID: q4Unc.ID, ContextLength: 900000, Quantization: "bf16", ExtraOverheadGB: 2})
 	if err != nil {

@@ -83,7 +83,32 @@ function detectChannelBadge(message: string): DisplayLogChannelBadge | undefined
 }
 
 const liveLines = ref<DisplayLogLine[]>([]);
+// 维护 uid -> 下标索引与帧级批处理队列：常态递增日志 O(1) 尾部追加，批量合并高频 SSE 事件减少响应式重算
+const liveLineIndex = new Map<string, number>();
+let pendingLineBatch: Array<{ entry: Partial<RacerLogEntry>; fallbackType: string }> = [];
+let flushRafId: number | null = null;
 let nextInsertOrder = 1;
+
+function compareDisplayLines(a: DisplayLogLine, b: DisplayLogLine): number {
+  if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+  if (a.seq > 0 && b.seq > 0 && a.seq !== b.seq) return a.seq - b.seq;
+  return a.insertOrder - b.insertOrder;
+}
+
+function rebuildLiveLineIndex(list: DisplayLogLine[]): void {
+  liveLineIndex.clear();
+  for (let i = 0; i < list.length; i += 1) {
+    liveLineIndex.set(list[i].uid, i);
+  }
+}
+
+function cancelPendingFlush(): void {
+  if (flushRafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    window.cancelAnimationFrame(flushRafId);
+  }
+  flushRafId = null;
+  pendingLineBatch = [];
+}
 const filterKeyword = ref("");
 const outcomeLabels = {
   pending: "待核对",
@@ -118,6 +143,7 @@ const tickTimer = window.setInterval(() => {
 
 onBeforeUnmount(() => {
   window.clearInterval(tickTimer);
+  cancelPendingFlush();
 });
 
 const elapsedText = computed(() => {
@@ -132,11 +158,7 @@ const elapsedText = computed(() => {
 });
 
 function sortLinesStable(list: DisplayLogLine[]): void {
-  list.sort((a, b) => {
-    if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
-    if (a.seq > 0 && b.seq > 0 && a.seq !== b.seq) return a.seq - b.seq;
-    return a.insertOrder - b.insertOrder;
-  });
+  list.sort(compareDisplayLines);
 }
 
 function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType = "info"): DisplayLogLine | undefined {
@@ -167,18 +189,61 @@ function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType
   };
 }
 
-function pushLine(entry: Partial<RacerLogEntry>, fallbackType: string): void {
-  const line = toLine(entry, nextInsertOrder++, fallbackType);
-  if (!line) return;
-  const index = liveLines.value.findIndex(item => item.uid === line.uid);
-  if (index >= 0) {
-    if (liveLines.value[index].seq >= line.seq) return;
-    liveLines.value[index] = line;
-  } else {
-    liveLines.value.push(line);
+function flushPendingLines(): void {
+  flushRafId = null;
+  if (pendingLineBatch.length === 0) return;
+  const batch = pendingLineBatch;
+  pendingLineBatch = [];
+
+  const list = liveLines.value.slice();
+  let needsSort = false;
+  let changed = false;
+
+  for (const item of batch) {
+    const line = toLine(item.entry, nextInsertOrder++, item.fallbackType);
+    if (!line) continue;
+    const existingIdx = liveLineIndex.get(line.uid);
+    if (existingIdx !== undefined && list[existingIdx]?.uid === line.uid) {
+      if (list[existingIdx].seq >= line.seq) continue;
+      list[existingIdx] = line;
+      needsSort = true;
+      changed = true;
+    } else {
+      const tail = list[list.length - 1];
+      if (!tail || compareDisplayLines(tail, line) <= 0) {
+        liveLineIndex.set(line.uid, list.length);
+        list.push(line);
+      } else {
+        list.push(line);
+        needsSort = true;
+      }
+      changed = true;
+    }
   }
-  sortLinesStable(liveLines.value);
-  if (liveLines.value.length > 400) liveLines.value.shift();
+
+  if (!changed) return;
+  if (needsSort) {
+    sortLinesStable(list);
+  }
+  if (list.length > 400) {
+    list.splice(0, list.length - 400);
+    needsSort = true;
+  }
+  if (needsSort) {
+    rebuildLiveLineIndex(list);
+  }
+  liveLines.value = list;
+}
+
+function pushLine(entry: Partial<RacerLogEntry>, fallbackType: string): void {
+  pendingLineBatch.push({ entry, fallbackType });
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    if (flushRafId === null) {
+      flushRafId = window.requestAnimationFrame(flushPendingLines);
+    }
+    return;
+  }
+  flushPendingLines();
 }
 
 // 父组件按模式重建终端。来自已替换会话的迟到撤销不能注销新会话。
@@ -225,12 +290,17 @@ const stream = useEventStream<Partial<RacerLogEntry>>({
 });
 
 const scopedLines = computed(() => {
+  const seeds = props.seedLogs ?? [];
+  if (seeds.length === 0) {
+    if (!props.taskId) return liveLines.value;
+    return liveLines.value.filter((line) => line.taskId === props.taskId);
+  }
   const lines = new Map<string, DisplayLogLine>();
   const keepNewest = (line: DisplayLogLine) => {
     const previous = lines.get(line.uid);
     if (!previous || line.seq > previous.seq) lines.set(line.uid, line);
   };
-  for (const [index, entry] of (props.seedLogs ?? []).entries()) {
+  for (const [index, entry] of seeds.entries()) {
     if (props.taskId && entry.task_id && entry.task_id !== props.taskId) continue;
     const line = toLine(entry, index);
     if (line) keepNewest(line);
@@ -401,8 +471,33 @@ function maskLogBody(raw: string): string {
   return masked;
 }
 
+// 按脱敏策略签名缓存单条日志脱敏结果，避免高频推送、关键词筛选与滚动重绘重复执行全量正则替换
+const maskedBodyCache = new Map<string, string>();
+let lastMaskSignature = "";
+
+function currentMaskSignature(): string {
+  if (!ui.privacyMask) return "plain";
+  const targets = props.privacyTargets ?? [];
+  return "mask:" + targets.map((t) => `${t.kind}:${t.value}`).join("\u001f");
+}
+
+function getCachedMaskedBody(line: DisplayLogLine): string {
+  const sig = currentMaskSignature();
+  if (sig !== lastMaskSignature) {
+    maskedBodyCache.clear();
+    lastMaskSignature = sig;
+  }
+  const key = `${line.uid}\u0000${line.seq}\u0000${line.message}`;
+  const cached = maskedBodyCache.get(key);
+  if (cached !== undefined) return cached;
+  const computedBody = maskLogBody(line.message);
+  if (maskedBodyCache.size >= 1200) maskedBodyCache.clear();
+  maskedBodyCache.set(key, computedBody);
+  return computedBody;
+}
+
 function renderLogMessage(line: DisplayLogLine, includeWinDuration: boolean): string {
-  const message = maskLogBody(line.message) + (line.repeatCount > 1 ? ` · 累计 ${line.repeatCount} 次` : "");
+  const message = getCachedMaskedBody(line) + (line.repeatCount > 1 ? ` · 累计 ${line.repeatCount} 次` : "");
   if (!includeWinDuration) return message;
   // 全部日志可能混合多个任务，仅为对应的胜出事件补上计时。
   const elapsed = line.taskId && (line.type === "winner_locked" || line.type === "won")
@@ -425,6 +520,9 @@ watch(
   () => props.clearToken,
   (token, prev) => {
     if (token !== undefined && token !== prev) {
+      cancelPendingFlush();
+      liveLineIndex.clear();
+      maskedBodyCache.clear();
       liveLines.value = [];
     }
   }

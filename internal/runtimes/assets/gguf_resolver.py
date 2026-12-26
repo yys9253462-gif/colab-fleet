@@ -88,23 +88,18 @@ def dir_bytes(root_path):
 def _safe_existing_bytes(target_dir, file_items):
     """按选定文件清单统计真实已落盘物理字节：拦截父目录软链逃逸，精确校对体积并按 st_blocks 防稀疏虚抵。"""
     target_res = _safe_resolve(target_dir)
-    if target_res is None:
-        return 0
+    if target_res is None: return 0
     t_str, total = str(target_res), 0
     for rf, expected_sz in file_items:
         norm = str(rf or "").strip().replace("\\", "/")
-        if not norm or norm.startswith("/") or ".." in norm.split("/"):
-            continue
+        if not norm or norm.startswith("/") or ".." in norm.split("/"): continue
         cur, bad = target_dir, False
         for part in (s for s in norm.split("/") if s and s != "."):
             cur = cur / part
             try:
-                if cur.is_symlink():
-                    bad = True; break
-            except OSError:
-                bad = True; break
-        if bad or (fp_res := _safe_resolve(cur)) is None:
-            continue
+                if cur.is_symlink(): bad = True; break
+            except OSError: bad = True; break
+        if bad or (fp_res := _safe_resolve(cur)) is None: continue
         with contextlib.suppress(OSError, ValueError):
             if os.path.commonpath([t_str, str(fp_res)]) == t_str:
                 st = cur.lstat()
@@ -193,7 +188,7 @@ def _read_pid_file(pidf, my_uid):
 def _stale_path_file(pf, my_uid, proc_root="/proc"):
     """端口未监听且同端口进程已退出/僵尸/PID复用或 PID 文件无效时为停服残留；读不到监听表时保守视为在用。"""
     try:
-        m, tables = re.match(r"nexus_(?:mm|gguf)_path_(\d+)\.txt$", pf.name), [Path(proc_root, "net", n) for n in ("tcp", "tcp6")]
+        m, tables = re.match(r"nexus_(?:mm_path|gguf_(?:path|lora|draft|mmproj))_(\d+)\.txt$", pf.name), [Path(proc_root, "net", n) for n in ("tcp", "tcp6")]
         rows = [r.split() for t in tables if t.is_file() for r in t.read_text(encoding="ascii", errors="ignore").splitlines()[1:]]
         if not m or not any(t.is_file() for t in tables) or any(len(r) > 3 and r[3] == "0A" and r[1].upper().endswith(":%04X" % int(m.group(1))) for r in rows):
             return False
@@ -231,11 +226,12 @@ def active_protected_dirs(cache_root, path_glob):
     search_dirs = ([Path(run_dir)] if run_dir else []) + (
         [Path(home) / ".cache" / "colab-nexus" / "run"] if (home and home != "/tmp" and not _has_symlink_in_chain(home) and os.path.isdir(home)) else []
     ) + ([Path(f"/tmp/colab-nexus-run-{my_uid}")] if my_uid is not None else []) + [Path("/tmp")]
+    globs = (path_glob,) if isinstance(path_glob, str) else tuple(path_glob)
     for sdir in search_dirs:
         try:
             if _has_symlink_in_chain(sdir) or not sdir.is_dir() or (sdir != Path("/tmp") and my_uid is not None and sdir.lstat().st_uid != my_uid):
                 continue
-            entries = list(sdir.glob(path_glob))
+            entries = [pf for g in globs for pf in sdir.glob(g)]
         except (OSError, RuntimeError):
             continue
         for pf in entries:
@@ -398,6 +394,7 @@ def main():
             else: print(f"[星穹GGUF][警告] 仓库元数据查询失败（{type(exc).__name__}: {str(exc)[:120]}），将回退列表查询并启用保守防爆盘体检", flush=True)
     if not repo_files: repo_files = list(api.list_repo_files(repo_id=repo_id))
     entry_file, selected_files, label = select_gguf_files(repo_files, quant_tag, file_sizes=size_map or None)
+    main_files = list(selected_files)
     if not entry_file or not selected_files:
         raise ValueError(f"仓库 {repo_id} 未找到任何可用的主模型 .gguf 权重文件（已自动过滤 mmproj/patch/draft/lora/.key）")
     draft_pf, draft_kf, mmproj_pf = (os.environ.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_DRAFT_KIND_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_MMPROJ_PATH_FILE") or "").strip()
@@ -427,10 +424,11 @@ def main():
     free_bytes = shutil.disk_usage(str(target_dir)).free
     if need_threshold > 0 and free_bytes < need_threshold:
         ensure_safe_cache_root(cache_root_path, my_uid=my_uid, create=False)
-        protected = active_protected_dirs(cache_root, "nexus_gguf_path_*.txt")
+        gguf_globs = ("nexus_gguf_path_*.txt", "nexus_gguf_lora_*.txt", "nexus_gguf_draft_*.txt", "nexus_gguf_mmproj_*.txt")
+        protected = active_protected_dirs(cache_root, gguf_globs)
         if (t_res := _safe_resolve(target_dir)) is not None: protected.add(t_res)
         same_dev_legacy = legacy_root is not None and legacy_root.stat().st_dev == target_dir.stat().st_dev
-        others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), "nexus_gguf_path_*.txt"))] if same_dev_legacy else [])
+        others, roots = [], [(cache_root_path, protected)] + ([(legacy_root, active_protected_dirs(str(legacy_root), gguf_globs))] if same_dev_legacy else [])
         for root_dir, root_protected in roots:
             if (root_resolved := _safe_resolve(root_dir)) is None: continue
             try: sub_entries = list(root_dir.iterdir())
@@ -479,6 +477,8 @@ def main():
     if t_res is None or local_entry is None or entry_raw.is_symlink() or not local_entry.is_file() or os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res):
         raise RuntimeError(f"模型权重下载完成后校验失败: {entry_raw}")
     _write_path_file_atomic(path_file, str(local_entry), my_uid=my_uid)
+    if (wbytes_pf := (os.environ.get("NEXUS_GGUF_WEIGHT_BYTES_FILE") or "").strip()) and (calc_fn := globals().get("calc_main_weight_bytes")):
+        _write_path_file_atomic(wbytes_pf, str(calc_fn(target_dir, main_files)), my_uid=my_uid)
     def _emit_aux(pf, rel, msg):
         raw_p, res_p = target_dir / rel, _safe_resolve(target_dir / rel)
         if pf and rel and res_p is not None and not raw_p.is_symlink() and res_p.is_file() and os.path.commonpath([str(t_res), str(res_p)]) == str(t_res):
@@ -488,7 +488,7 @@ def main():
     _emit_aux(mmproj_pf, mmproj_file, "视觉投影权重就绪")
     lora_pf, lora_repo, lora_file = (os.environ.get("NEXUS_GGUF_LORA_PATH_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_LORA_REPO") or "").strip(), (os.environ.get("NEXUS_GGUF_LORA_FILE") or "").strip()
     if lora_pf and lora_repo and lora_file and (lora_fn := globals().get("download_safe_lora")):
-        if (local_lora := lora_fn(snapshot_download, cache_root_path, lora_repo, lora_file, my_uid=my_uid)):
+        if (local_lora := lora_fn(snapshot_download, cache_root_path, lora_repo, lora_file, my_uid=my_uid, retry_dl_fn=_download_gguf_with_retry)):
             _write_path_file_atomic(lora_pf, local_lora, my_uid=my_uid); print(f"[星穹GGUF] 可选无审查 LoRA 适配器就绪：{local_lora}", flush=True)
     print(f"[星穹GGUF] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{local_entry}", flush=True)
 if __name__ == "__main__": main()

@@ -49,7 +49,7 @@ func (s *Service) reconcileReleasedPeerWithMode(ctx context.Context, roundStarte
 			if downgradeReclaim {
 				ids, err = pool.RemoveReclaimedDowngradeNodesInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, result.RuntimeID, roundStarted)
 			} else {
-				ids, err = pool.RemoveReleasedPeerInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, sessionName, roundStarted)
+				ids, err = pool.RemoveReleasedPeerWithAltInTxWithIDs(ctx, tx, result.AccountID, result.ColabEndpoint, result.RuntimeID, sessionName, roundStarted)
 			}
 			if err != nil {
 				return err

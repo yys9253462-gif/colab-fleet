@@ -104,8 +104,8 @@ const size = ref("");
 const steps = ref<number | null>(null);
 const count = ref<number | null>(null);
 const negativePrompt = ref("");
-const guidanceScale = ref("");
-const seed = ref("");
+const guidanceScale = ref<string | number>("");
+const seed = ref<string | number>("");
 const enhancePrompt = ref(false);
 const enhancerModel = ref("");
 const advancedOpen = ref(false);
@@ -130,7 +130,7 @@ const flux3BuiltinEnhancerDisabled = computed(
 const hasOnlineChatModels = computed(() => (props.onlineChatModels?.length || 0) > 0);
 const hasOverride = computed(() => Boolean(
   size.value || steps.value !== null || count.value !== null ||
-  negativePrompt.value.trim() || guidanceScale.value.trim() || seed.value.trim() || enhancePrompt.value
+  negativePrompt.value.trim() || String(guidanceScale.value ?? "").trim() || String(seed.value ?? "").trim() || enhancePrompt.value
 ));
 
 const stepOptions = computed(() => {
@@ -171,7 +171,7 @@ watch(
       seed.value = Number.isFinite(sd) && sd >= 0 && sd <= MAX_SEED_INT32 ? String(Math.round(sd)) : "";
       enhancePrompt.value = p.params.enhance_prompt === true;
       enhancerModel.value = typeof p.params.prompt_enhancer_model === "string" ? p.params.prompt_enhancer_model.trim() : "";
-      if (negativePrompt.value || guidanceScale.value || seed.value) {
+      if (negativePrompt.value || String(guidanceScale.value ?? "").trim() || String(seed.value ?? "").trim()) {
         advancedOpen.value = true;
       }
     }
@@ -298,7 +298,7 @@ async function generateImage(): Promise<void> {
   }
 
   const cleanNeg = negativePrompt.value.trim();
-  const cleanGs = guidanceScale.value.trim();
+  const cleanGs = String(guidanceScale.value ?? "").trim();
   let parsedGs: number | undefined;
   if (cleanGs) {
     const gsNum = Number(cleanGs);
@@ -308,7 +308,7 @@ async function generateImage(): Promise<void> {
     }
     parsedGs = gsNum;
   }
-  const cleanSeed = seed.value.trim();
+  const cleanSeed = String(seed.value ?? "").trim();
   let parsedSeed: number | undefined;
   if (cleanSeed) {
     if (!/^\d+$/.test(cleanSeed)) {

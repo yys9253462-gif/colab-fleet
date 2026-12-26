@@ -651,11 +651,16 @@ func findCaddyHTTPServer(servers map[string]caddyServerMeta, ip, port string) (s
 }
 
 // 返回 2 表示精确绑定该公网 IP，1 表示通配监听目标端口，0 表示不匹配。
+// 本包仅面向公网 IPv4 签发短期证书，显式纯 IPv6 监听前缀（tcp6/）不接收 IPv4 流量，直接返回 0。
 func matchCaddyListenPort(raw, ip, port string) int {
 	addr := strings.TrimSpace(raw)
-	for _, prefix := range []string{"tcp/", "tcp4/", "tcp6/"} {
-		if trimmed, ok := strings.CutPrefix(addr, prefix); ok {
-			addr = trimmed
+	lower := strings.ToLower(addr)
+	if strings.HasPrefix(lower, "tcp6/") {
+		return 0
+	}
+	for _, prefix := range []string{"tcp/", "tcp4/"} {
+		if strings.HasPrefix(lower, prefix) {
+			addr = addr[len(prefix):]
 			break
 		}
 	}
