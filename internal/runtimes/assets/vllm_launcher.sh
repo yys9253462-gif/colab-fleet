@@ -15,13 +15,13 @@ if [ -z "${MAX_JOBS:-}" ]; then
 fi
 export MAX_JOBS FLASHINFER_NVCC_THREADS="${FLASHINFER_NVCC_THREADS:-2}" VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
 export NEXUS_CHECK_MODEL_ID="{{MODEL_ID}}"
-export NEXUS_VLLM_PORT="{{PORT}}"
+export NEXUS_VLLM_PORT="{{PORT}}"{{GPU_MEM_UTIL_ENV}}
 export NEXUS_VLLM_MAX_LEN="{{MAX_MODEL_LEN}}"
 export NEXUS_VLLM_SELECTED_QUANT="{{SELECTED_QUANT}}" NEXUS_VLLM_QUANT_FLAGS="{{QUANT_FLAGS}}" NEXUS_REQUIRE_BNB="{{REQUIRE_BNB}}"
 export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
 export NEXUS_VLLM_TOOL_PARSER="{{TOOL_CALL_PARSER}}"
 export NEXUS_VLLM_REASONING_PARSER="{{REASONING_PARSER}}"
-export NEXUS_VLLM_KV_DTYPE="{{KV_CACHE_DTYPE}}" NEXUS_VLLM_SPEC_MODE="{{SPEC_MODE}}" NEXUS_VLLM_SPEC_N="{{SPEC_DRAFT_N_MAX}}" NEXUS_VLLM_AUTOTUNE="{{FLASHINFER_AUTOTUNE}}" NEXUS_VLLM_MAX_NUM_SEQS="{{MAX_NUM_SEQS}}" NEXUS_VLLM_MOE_BACKEND="{{MOE_BACKEND}}"
+export NEXUS_VLLM_KV_DTYPE="{{KV_CACHE_DTYPE}}" NEXUS_VLLM_SPEC_MODE="{{SPEC_MODE}}" NEXUS_VLLM_SPEC_N="{{SPEC_DRAFT_N_MAX}}" NEXUS_VLLM_AUTOTUNE="{{FLASHINFER_AUTOTUNE}}" NEXUS_VLLM_MAX_NUM_SEQS="{{MAX_NUM_SEQS}}" NEXUS_VLLM_MOE_BACKEND="{{MOE_BACKEND}}" NEXUS_VLLM_VISION_MODE="{{VISION_MODE}}"
 export NEXUS_REQUIRED_DISK_GB="{{REQUIRED_DISK_GB}}" NEXUS_CURRENT_REPO="{{MODEL_ID}}"
 {{HF_ENV}}
 if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
@@ -406,8 +406,15 @@ __NEXUS_MAX_LEN_CLAMP__
   fi
 fi
 
-NEXUS_VLLM_TOKENIZER_ARGS=()
+NEXUS_VLLM_TOKENIZER_ARGS=() NEXUS_VLLM_TEXT_ONLY="0"
 {{TOKENIZER_SETUP}}
+# 开启视觉看图且非纯文本兼容模式时，按能力探测禁用无用视频分支（统一标准 JSON，兼容 vLLM 0.7~0.36+），防止显存探测构造假视频帧诱发爆显存
+if [ "${NEXUS_VLLM_VISION_MODE:-}" = "on" ] && [ "${NEXUS_VLLM_TEXT_ONLY:-0}" != "1" ]; then
+  if python3 -c 'from vllm.engine.arg_utils import EngineArgs as A; import sys; sys.exit(0 if "limit_mm_per_prompt" in getattr(A, "__dataclass_fields__", {}) else 1)' >/dev/null 2>&1 || python3 -m vllm.entrypoints.openai.api_server --help 2>/dev/null | grep -q -- "--limit-mm-per-prompt"; then
+    NEXUS_VLLM_TOKENIZER_ARGS+=(--limit-mm-per-prompt '{"video":0}')
+    echo "[多模态视觉] 已禁用无用视频输入分支（--limit-mm-per-prompt '{\"video\":0}'），防止启动显存探测构造高分辨率假视频帧诱发爆显存"
+  fi
+fi
 # 阶段 C：旧架构显卡（sm < 8.0，如 T4）自动切换 float16 并拦截不支持的 FP8
 NEXUS_GPU_SM_RC=0
 python3 - <<'__NEXUS_GPU_CAP_CHECK__' || NEXUS_GPU_SM_RC=$?
@@ -451,7 +458,30 @@ case "${NEXUS_VLLM_PARSER_ARGS:-}" in *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PAR
 [ "${#NEXUS_VLLM_SPEC_ARGS[@]}" -gt 0 ] && echo "[投机解码] 最终生效参数：${NEXUS_VLLM_SPEC_ARGS[*]}" || true
 NEXUS_VLLM_TRUST_ARGS="{{TRUST_REMOTE_CODE_FLAG}}"
 NEXUS_VLLM_MEM_UTIL_ARGS=""
-if [[ "${NEXUS_VLLM_GPU_MEM_UTIL:-}" =~ ^0\.[0-9]{1,4}$ ]] && awk -v v="$NEXUS_VLLM_GPU_MEM_UTIL" 'BEGIN{exit !(v+0>0.05 && v+0<=0.99)}'; then NEXUS_VLLM_MEM_UTIL_ARGS="--gpu-memory-utilization $NEXUS_VLLM_GPU_MEM_UTIL"; fi
+if [ -n "${NEXUS_VLLM_GPU_MEM_UTIL:-}" ]; then
+  if [[ "$NEXUS_VLLM_GPU_MEM_UTIL" =~ ^0\.[0-9]{1,4}$ ]] && awk -v v="$NEXUS_VLLM_GPU_MEM_UTIL" 'BEGIN{exit !(v+0>0.05 && v+0<=0.99)}'; then
+    NEXUS_VLLM_MEM_UTIL_ARGS="--gpu-memory-utilization $NEXUS_VLLM_GPU_MEM_UTIL"
+  fi
+elif [[ "${NEXUS_VLLM_AUTO_MEM_UTIL:-}" =~ ^0\.[0-9]{1,4}$ ]] && awk -v v="$NEXUS_VLLM_AUTO_MEM_UTIL" 'BEGIN{exit !(v+0>0.05 && v+0<=0.99)}'; then
+  if python3 - <<'__NEXUS_VLLM_EXT_KV_PROBE__' >/dev/null 2>&1
+import importlib.util as iu, sys
+try:
+    if iu.find_spec("vllm.v1.worker.extensible_kv_cache") is not None: sys.exit(0)
+except Exception: pass
+try:
+    from vllm.engine.arg_utils import EngineArgs
+    f = getattr(EngineArgs, "__dataclass_fields__", {}).get("gpu_memory_utilization")
+    if f is not None and f.default is None: sys.exit(0)
+except Exception: pass
+sys.exit(1)
+__NEXUS_VLLM_EXT_KV_PROBE__
+  then
+    echo "[显存调优] 检测到当前 vLLM 支持动态可扩展键值缓存（extensible_kv_cache），跳过 ${NEXUS_VLLM_AUTO_MEM_UTIL} 人工封顶以满额保留额外 2~3 GiB 空闲显存"
+  else
+    NEXUS_VLLM_MEM_UTIL_ARGS="--gpu-memory-utilization $NEXUS_VLLM_AUTO_MEM_UTIL"
+    echo "[显存调优] 当前为旧版静态显存池 vLLM，已自动下发 --gpu-memory-utilization ${NEXUS_VLLM_AUTO_MEM_UTIL} 兜底防爆池"
+  fi
+fi
 # 阶段 F：[阶段 3/4 启动引擎拉取权重与加载显存] 在后台 runner 中直接 exec 启动 vLLM OpenAI 兼容服务端
 echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_ALL ))s，正在启动 vLLM 服务..."
 python3 -u - "$$" <<'__NEXUS_WEIGHT_PROGRESS__' 2>/dev/null &

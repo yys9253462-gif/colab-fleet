@@ -12,6 +12,7 @@ SHM_ROOT_DEFAULT = Path("/dev/shm/colab-nexus-strata-shm")
 SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.(?P<ext>gguf|strata)$", re.IGNORECASE)
 PART_RE = re.compile(r"^(?P<full>.+\.strata)\.part-(?P<suf>[a-z]{2})$", re.IGNORECASE)
 DRAFT_RE = re.compile(r"(?:^|[/_.-])(?:dmtp\d*|mtp|dflash\d*|dfly[\d.]*|dspark|draft|eagle)(?:$|[/_.-])", re.IGNORECASE)
+MTP_RT_RE = re.compile(r"(?:^|/)strata/rt/.+", re.IGNORECASE)
 ENGRAM_RE = re.compile(r"(?:^|[/_.-])engram(?:$|[/_.-])", re.IGNORECASE)
 VISION_RE = re.compile(r"(?:^|[/_.-])(?:mmproj|vision|projector)(?:$|[/_.-])", re.IGNORECASE)
 EXCLUDE_MAIN_RE = re.compile(r"(?:^|[/_.-])(?:imatrix|lora|adapter|patch|vocab|key)(?:$|[/_.-])", re.IGNORECASE)
@@ -20,21 +21,17 @@ FALLBACK_VARIANTS = ("IQ2_S", "IQ2_CH", "SQ-96", "IQ1_S", "CHiPS-Compact", "Comp
 
 
 def _safe_resolve(path):
-    try:
+    with contextlib.suppress(OSError, RuntimeError):
         return Path(path).resolve()
-    except (OSError, RuntimeError):
-        return None
-
+    return None
 
 def _has_symlink_in_chain(path):
     for cur in (Path(path), *Path(path).parents):
         try:
-            if cur.is_symlink():
-                return True
+            if cur.is_symlink(): return True
         except OSError:
             return True
     return False
-
 
 def resolve_default_cache_dir(env=None, uid=None):
     """返回统一 Strata 模型缓存根：$HOME/.cache/colab-nexus/strata_models，非安全家目录回退 /tmp 私有目录。"""
@@ -50,11 +47,9 @@ def resolve_default_cache_dir(env=None, uid=None):
     u = my_uid if my_uid is not None else 0
     return Path(f"/tmp/colab-nexus-strata-models-{u}") if (uid is not None or os.name == "posix") else Path(tempfile.gettempdir()) / f"colab-nexus-strata-models-{u}"
 
-
 def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
     raw = str(raw_path or "").strip()
-    if not raw:
-        raise ValueError("Strata 模型缓存根目录为空")
+    if not raw: raise ValueError("Strata 模型缓存根目录为空")
     norm = raw.rstrip("/\\") if len(raw) > 1 else raw
     root = Path(norm)
     if not root.is_absolute() or ".." in root.parts or norm.startswith("//") or root in (Path("/"), Path("/tmp")):
@@ -62,75 +57,56 @@ def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
     uid = my_uid if my_uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
     chain = list(reversed((root, *root.parents)))
     for anc in chain:
-        if anc.is_symlink():
-            raise ValueError(f"模型缓存路径存在非法符号链接: {anc}")
+        if anc.is_symlink(): raise ValueError(f"模型缓存路径存在非法符号链接: {anc}")
         if anc != root and anc.exists() and uid is not None and (anc.lstat().st_mode & 0o1000) == 0 and (anc.lstat().st_mode & 0o002) != 0:
             raise ValueError(f"模型缓存父目录允许他人写入: {anc}")
     if create:
         for d in (p for p in chain if not p.exists()):
-            if d.is_symlink():
-                raise ValueError(f"模型缓存目录存在符号链接: {d}")
+            if d.is_symlink(): raise ValueError(f"模型缓存目录存在符号链接: {d}")
             d.mkdir(mode=0o700, exist_ok=True)
-            if os.name == "posix":
-                os.chmod(d, 0o700)
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("模型缓存根目录不存在或非合法目录")
+            if os.name == "posix": os.chmod(d, 0o700)
+    if root.is_symlink() or not root.is_dir(): raise ValueError("模型缓存根目录不存在或非合法目录")
     if uid is not None:
         st = root.lstat()
-        if st.st_uid != uid or (st.st_mode & 0o022) != 0:
-            raise ValueError("模型缓存根目录属主或权限异常")
+        if st.st_uid != uid or (st.st_mode & 0o022) != 0: raise ValueError("模型缓存根目录属主或权限异常")
     return root
 
-
 def open_dir_lock(d):
-    try:
-        import fcntl
-    except ImportError:
-        return None
+    try: import fcntl
+    except ImportError: return None
     fd = os.open(str(Path(d) / DL_LOCK_NAME), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    try: fcntl.flock(fd, fcntl.LOCK_EX)
     except OSError:
         os.close(fd)
         raise
     return fd
 
-
 def _write_file_atomic(dest_path, text, my_uid=None):
     pf = Path(dest_path)
-    if _has_symlink_in_chain(pf.parent) or pf.is_symlink():
-        raise ValueError(f"输出文件存在符号链接: {pf}")
+    if _has_symlink_in_chain(pf.parent) or pf.is_symlink(): raise ValueError(f"输出文件存在符号链接: {pf}")
     if my_uid is not None and pf.parent.exists():
         st_p = pf.parent.lstat()
-        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0:
-            raise ValueError("输出文件父目录属主或权限异常")
+        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0: raise ValueError("输出文件父目录属主或权限异常")
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(dir=str(pf.parent), prefix=f".{pf.name}.", suffix=".tmp", delete=False) as tf:
             tmp_path = tf.name
-            if os.name == "posix":
-                os.chmod(tmp_path, 0o600)
+            if os.name == "posix": os.chmod(tmp_path, 0o600)
             tf.write(text.encode("utf-8"))
         os.replace(tmp_path, pf)
         tmp_path = None
     finally:
         if tmp_path:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-
+            with contextlib.suppress(OSError): os.unlink(tmp_path)
 
 def _norm_repo_files(repo_files):
     return sorted({p for raw in (repo_files or []) if (p := str(raw or "").strip().replace("\\", "/")) and not p.startswith("/") and ".." not in p.split("/")})
 
-
 def _match_variant(text, variant, strict=True):
     vl, low = (variant or "").strip().lower(), (text or "").lower()
-    if not vl:
-        return False
-    if any(c in vl for c in "*?["):
-        return fnmatch.fnmatch(low, vl) or fnmatch.fnmatch(low.rsplit("/", 1)[-1], vl)
+    if not vl: return False
+    if any(c in vl for c in "*?["): return fnmatch.fnmatch(low, vl) or fnmatch.fnmatch(low.rsplit("/", 1)[-1], vl)
     return bool(re.search(r"(?:^|[^a-z0-9])" + re.escape(vl) + r"(?:$|[^a-z0-9])", low)) if strict else (vl in low)
-
 
 def _is_tok_or_cfg(rel_path):
     low = rel_path.lower()
@@ -138,10 +114,13 @@ def _is_tok_or_cfg(rel_path):
 
 
 def select_strata_files(repo_files, variant="", spec_mode="auto", vision_mode="off", file_sizes=None):
-    """按变体筛选主权重（支持多片 GGUF 共享分片拉齐、Ling32 .strata.part-aa/ab 分卷及同仓 Engram-IQ4_NL/草稿/视觉）。"""
+    """按变体筛选主权重（支持多片共享分片拉齐、分卷拼接、同仓 Engram/草稿/视觉，优先 strata/rt/* 免下无用 mtp-*.gguf）。"""
     clean = _norm_repo_files(repo_files)
     tok_files = [p for p in clean if _is_tok_or_cfg(p)]
-    draft_files = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and DRAFT_RE.search(p)]
+    rt_files = [p for p in clean if MTP_RT_RE.fullmatch(p)]
+    has_rt_dir = any(p.lower().endswith("/dense.bin") for p in rt_files)
+    raw_drafts = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and DRAFT_RE.search(p)]
+    draft_files = rt_files if has_rt_dir else raw_drafts
     vision_files = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and VISION_RE.search(p)]
     engram_files = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and ENGRAM_RE.search(p) and not SHARD_RE.fullmatch(p)]
     part_groups = {}
@@ -206,34 +185,67 @@ def select_companion_files(comp_files, spec_mode="auto", vision_mode="off"):
     return list(dict.fromkeys(picked))
 
 
-def plan_shm_offload(files, size_map, disk_free_bytes, shm_free_bytes, avail_ram_bytes, min_disk_headroom_gb=30.0, min_ram_headroom_gb=65.0):
-    """当超大模型（如 763B）总字节逼近根盘可用空间，且 /dev/shm 与宿主机内存充裕时，规划最多 2 个非首片大主干分片分载至 /dev/shm。"""
+def plan_shm_offload(files, size_map, disk_free_bytes, shm_free_bytes, avail_ram_bytes, min_disk_headroom_gb=30.0, min_ram_headroom_gb=65.0, existing_files=None):
+    """按净新增磁盘需求规划 /dev/shm 分载：已落盘文件绝不重复计容或搬移；含超大 Engram 查表时优先全落盘保护页缓存，真缺盘才最小必要分载。"""
     gib = 1024 ** 3
-    total_b = sum(int(size_map.get(f, 0)) for f in files)
-    if total_b <= 0 or (disk_free_bytes - total_b) >= int(min_disk_headroom_gb * gib):
+    exist_set = set(existing_files or ())
+    net_new_b = sum(int(size_map.get(f, 0)) for f in files if f not in exist_set)
+    # 识别超大查表文件（命中 ENGRAM_RE 且 >=50 GiB，或 7 分片内嵌 103 GiB 查表分片 >=80 GiB）
+    engram_b = sum(sz for f in files if (sz := int(size_map.get(f, 0))) and ((ENGRAM_RE.search(f) and sz >= int(50.0 * gib)) or sz >= int(80.0 * gib)))
+    has_huge_engram = engram_b >= int(50.0 * gib)
+    eff_disk_gb = min(float(min_disk_headroom_gb), 12.0) if has_huge_engram else float(min_disk_headroom_gb)
+    eff_ram_gb = max(float(min_ram_headroom_gb), (engram_b / gib) + 35.0) if has_huge_engram else float(min_ram_headroom_gb)
+    if net_new_b <= 0 or (disk_free_bytes - net_new_b) >= int(eff_disk_gb * gib):
         return [], list(files)
-    if shm_free_bytes < int(30.0 * gib) or avail_ram_bytes < int((min_ram_headroom_gb + 30.0) * gib):
+    max_off = min(int(shm_free_bytes * 0.85), max(0, avail_ram_bytes - int(eff_ram_gb * gib)))
+    if shm_free_bytes < int(15.0 * gib) or max_off < int(15.0 * gib):
         return [], list(files)
-    # 仅挑选可软链的非首片（idx >= 2）GGUF 路由专家分片（不搬分片 1、不搬 103G Engram、不搬元数据）
+    # 仅挑选尚未落盘、可软链的非首片（idx >= 2）GGUF 路由专家分片（不搬已落盘文件、分片 1、103G Engram、元数据）
     cands = []
     for f in files:
+        if f in exist_set:
+            continue
         if (m := SHARD_RE.fullmatch(f)) and int(m.group("idx")) >= 2 and not ENGRAM_RE.search(f):
             sz = int(size_map.get(f, 0))
             if int(15.0 * gib) <= sz <= int(50.0 * gib):
                 cands.append((int(m.group("idx")), sz, f))
+    deficit = int(eff_disk_gb * gib) - (disk_free_bytes - net_new_b)
+    if has_huge_engram and (single_fit := [c for c in cands if deficit <= c[1] <= max_off]):
+        single_fit.sort(key=lambda x: (x[1], x[0]))
+        picked = single_fit[0][2]
+        return [picked], [f for f in files if f != picked]
     cands.sort(key=lambda x: (-x[1], -x[0]))
     offload, off_bytes = [], 0
-    max_off = min(int(shm_free_bytes * 0.85), max(0, avail_ram_bytes - int(min_ram_headroom_gb * gib)))
     for _idx, sz, f in cands:
         if len(offload) >= 2:
             break
         if off_bytes + sz <= max_off:
             offload.append(f)
             off_bytes += sz
-            if (disk_free_bytes - (total_b - off_bytes)) >= int(min_disk_headroom_gb * gib):
+            if (disk_free_bytes - (net_new_b - off_bytes)) >= int(eff_disk_gb * gib):
                 break
     off_set = set(offload)
     return offload, [f for f in files if f not in off_set]
+
+
+def check_disk_headroom(disk_files, size_map, disk_free_bytes, existing_files=None, comp_need_bytes=0, min_buffer_gb=10.0, shm_free_bytes=0):
+    """下载前硬磁盘预检：核算分载后待新增落盘字节与临时安全余量，装不下立即报清晰中文错误终止，避免下到 80% 爆盘。"""
+    gib = 1024 ** 3
+    exist_set = set(existing_files or ())
+    net_new_b = sum(int(size_map.get(f, 0)) for f in disk_files if f not in exist_set) + max(0, int(comp_need_bytes or 0))
+    if net_new_b <= 0 or disk_free_bytes < 0:
+        return
+    need_b = net_new_b + int(float(min_buffer_gb) * gib)
+    if disk_free_bytes < need_b:
+        raise RuntimeError(
+            f"磁盘空间不足（下载前硬预检拦截）：分载规划后仍需新增落盘 {net_new_b / gib:.1f} GiB + 临时下载安全缓冲 {float(min_buffer_gb):.1f} GiB"
+            f"（共需 {need_b / gib:.1f} GiB），当前根盘可用仅 {disk_free_bytes / gib:.1f} GiB（/dev/shm 可用 {max(0, shm_free_bytes) / gib:.1f} GiB）。"
+            f"请清理旧缓存、更换更大磁盘节点，或对 763B 模型选用 /dev/shm ≥ 75 GiB 的大内存云卡后重试。"
+        )
+
+
+def _shm_available():
+    return os.name == "posix" and Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)
 
 
 def join_strata_parts(target_dir, full_rel, part_rels):
@@ -339,9 +351,7 @@ def decide_low_ram(low_ram_mode, avail_ram_gb, min_ram_gb=0.0, low_ram_min_gb=0.
 
 def _find_tokenizer_path(model_dir):
     base = Path(model_dir)
-    if (base / "tokenizer").is_dir():
-        return str((base / "tokenizer").resolve())
-    return str(base.resolve())
+    return str((base / "tokenizer").resolve()) if (base / "tokenizer").is_dir() else str(base.resolve())
 
 
 def cmd_resolve():
@@ -373,27 +383,40 @@ def cmd_resolve():
         if companion_repo:
             print(f"[Strata 下载] 正在检索伴生仓库 {companion_repo}（分词器/草稿件）...", flush=True)
             comp_files, comp_sizes = _repo_metadata(HfApi, companion_repo)
-            comp_selected = select_companion_files(comp_files, spec_mode=spec_mode, vision_mode=vision_mode)
-        # 若分卷已在上次部署拼接为完整成品文件，剔除原始 .part-* 避免二次重载重复拉取数十 GB
+            main_set = set(main_selected)
+            comp_selected = [f for f in select_companion_files(comp_files, spec_mode=spec_mode, vision_mode=vision_mode) if f not in main_set]
+        # 若分卷已拼接为完整成品文件，剔除原始 .part-* 避免二次重载重复拉取数十 GB
         part_rels_all = [f for f in main_selected if (pm := PART_RE.fullmatch(f)) and pm.group("full") == entry_file]
         need_join = bool(part_rels_all)
         if part_rels_all:
-            expected_joined = sum(int(size_map.get(f, 0)) for f in part_rels_all)
-            joined_path = target_dir / entry_file
+            expected_joined, joined_path = sum(int(size_map.get(f, 0)) for f in part_rels_all), target_dir / entry_file
             if joined_path.is_file() and not joined_path.is_symlink() and joined_path.stat().st_size > 0 and (expected_joined <= 0 or joined_path.stat().st_size >= expected_joined):
-                main_selected = [f for f in main_selected if f not in part_rels_all]
-                need_join = False
-        # 检查是否需要大内存 /dev/shm 分载（仅在根盘余量吃紧且 /dev/shm 与宿主机内存宽裕时自动触发）
-        shm_files, disk_main_files, shm_dir_used = [], list(main_selected), ""
-        if os.name == "posix" and Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
+                main_selected, need_join = [f for f in main_selected if f not in part_rels_all], False
+        # 统计已在 target_dir 完整落盘的常规非软链文件，避免重载误判缺盘并把现成权重搬进 /dev/shm 饿死 Engram 页缓存
+        existing_on_disk = set()
+        for rf in main_selected:
+            fp = target_dir / rf
+            if fp.is_symlink() and not fp.exists():
+                with contextlib.suppress(OSError):
+                    fp.unlink()
+            elif not rf.endswith(".incomplete") and fp.is_file() and not fp.is_symlink():
+                exp_sz = int(size_map.get(rf, 0))
+                with contextlib.suppress(OSError):
+                    if (st_sz := int(fp.lstat().st_size)) and (st_sz >= exp_sz if exp_sz > 0 else st_sz > 0):
+                        existing_on_disk.add(rf)
+        comp_need_b = sum(int(comp_sizes.get(rf, 0)) for rf in comp_selected if not ((target_dir / rf).is_file() and not (target_dir / rf).is_symlink()))
+        # 按净新增磁盘需求规划 /dev/shm 分载并做下载前硬磁盘预检
+        shm_files, disk_main_files, shm_dir_used, raw_disk_free, shm_free = [], list(main_selected), "", -1, 0
+        with contextlib.suppress(OSError):
+            raw_disk_free = shutil.disk_usage(str(target_dir)).free
+        if raw_disk_free >= 0 and _shm_available():
             with contextlib.suppress(OSError):
-                disk_free = shutil.disk_usage(str(target_dir)).free
                 shm_free = shutil.disk_usage("/dev/shm").free
                 avail_ram_b = int(detect_available_ram_gb() * (1024 ** 3))
-                shm_files, disk_main_files = plan_shm_offload(main_selected, size_map, disk_free, shm_free, avail_ram_b)
+                shm_files, disk_main_files = plan_shm_offload(main_selected, size_map, max(0, raw_disk_free - comp_need_b), shm_free, avail_ram_b, existing_files=existing_on_disk)
+        check_disk_headroom(disk_main_files, size_map, raw_disk_free, existing_files=existing_on_disk, comp_need_bytes=comp_need_b, min_buffer_gb=10.0, shm_free_bytes=shm_free)
         total_bytes = sum(int(size_map.get(f, 0)) for f in main_selected) + sum(int(comp_sizes.get(f, 0)) for f in comp_selected)
-        tracked_files, stop_evt = list(dict.fromkeys(main_selected + comp_selected)), threading.Event()
-        shm_sub = None
+        tracked_files, stop_evt, shm_sub = list(dict.fromkeys(main_selected + comp_selected)), threading.Event(), None
         if shm_files:
             shm_root = ensure_safe_cache_root(os.environ.get("NEXUS_STRATA_SHM_DIR") or str(SHM_ROOT_DEFAULT), my_uid=my_uid, create=True)
             shm_sub = shm_root / safe_slug
@@ -403,11 +426,7 @@ def cmd_resolve():
             shm_dir_used = str(shm_sub)
             print(f"[Strata 分载] 检测到超大权重且 /dev/shm 内存盘宽裕，自动分载 {len(shm_files)} 个主分片至内存盘：{', '.join(shm_files)}", flush=True)
         def _cur_bytes():
-            tot = 0
-            for rf in tracked_files:
-                fp = (shm_sub / rf) if (shm_sub is not None and rf in shm_files) else (target_dir / rf)
-                if fp.is_file() and not fp.is_symlink():
-                    tot += int(fp.lstat().st_size)
+            tot = sum(int(fp.lstat().st_size) for rf in tracked_files if (fp := ((shm_sub / rf) if (shm_sub is not None and rf in shm_files) else (target_dir / rf))).is_file() and not fp.is_symlink())
             for base_d in filter(None, (target_dir, shm_sub)):
                 dl_dir = base_d / ".cache" / "huggingface" / "download"
                 if dl_dir.is_dir() and not dl_dir.is_symlink():
@@ -447,10 +466,12 @@ def cmd_resolve():
             raise RuntimeError(f"主权重下载完成后校验失败: {entry_file}")
         all_drafts = [p for p in tracked_files if DRAFT_RE.search(p) and (target_dir / p).is_file()]
         dmtp5 = next((str((target_dir / p).resolve()) for p in all_drafts if "dmtp5" in p.lower()), "")
+        rt_dense = next((p for p in tracked_files if MTP_RT_RE.fullmatch(p) and p.lower().endswith("/dense.bin") and (target_dir / p).is_file()), "")
+        mtp_dir = str((target_dir / rt_dense).parent.resolve()) if rt_dense else ""
         engram_f = next((str((target_dir / p).resolve()) for p in tracked_files if ENGRAM_RE.search(p) and (target_dir / p).is_file()), "")
         manifest = {
             "model_dir": str(t_real), "main_file": str(local_entry), "tokenizer": _find_tokenizer_path(t_real),
-            "engram_file": engram_f, "dmtp5_file": dmtp5,
+            "engram_file": engram_f, "dmtp5_file": dmtp5, "mtp_dir": mtp_dir,
             "draft_file": dmtp5 or (str((target_dir / all_drafts[0]).resolve()) if all_drafts else ""),
             "mmproj_file": next((str((target_dir / p).resolve()) for p in vision_files if (target_dir / p).is_file()), ""),
             "shm_dir": shm_dir_used, "files": tracked_files,

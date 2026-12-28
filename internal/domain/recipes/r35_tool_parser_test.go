@@ -66,8 +66,8 @@ func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("渲染内置 Strata 配方 %s 启动脚本失败: %v", spec.ID, err)
 			}
-			if !strings.Contains(script, `STRATA_BIND="127.0.0.1"`) || !strings.Contains(script, `--parallel 1`) {
-				t.Errorf("内置 Strata 配方 %s 渲染脚本未固化 127.0.0.1 回环绑定与单槽 --parallel 1", spec.ID)
+			if !strings.Contains(script, `STRATA_BIND="127.0.0.1"`) || !strings.Contains(script, `export NEXUS_STRATA_PARALLEL="1"`) || !strings.Contains(script, `--parallel "$NEXUS_STRATA_PARALLEL"`) {
+				t.Errorf("内置 Strata 配方 %s 渲染脚本未固化 127.0.0.1 回环绑定与默认单槽并发透传", spec.ID)
 			}
 		default:
 			t.Errorf("大语言模型配方 %s 使用了非预期引擎 %q", spec.ID, spec.Workflow.Engine)

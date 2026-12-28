@@ -296,7 +296,9 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
   if ! "$NEXUS_MM_PY" -c 'import en_core_web_sm' >/dev/null 2>&1; then
     echo "[星穹多模态] 正在为 Kokoro 预装英文词法包 en_core_web_sm..."
     NEXUS_SPACY_MM=$("$NEXUS_MM_PY" -c "import spacy; p=spacy.__version__.split('.'); print(f'{p[0]}.{p[1]}.0')" 2>/dev/null || echo "3.8.0")
-    "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --no-deps "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-${NEXUS_SPACY_MM}/en_core_web_sm-${NEXUS_SPACY_MM}-py3-none-any.whl" \
+    _en_whl="https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-${NEXUS_SPACY_MM}/en_core_web_sm-${NEXUS_SPACY_MM}-py3-none-any.whl"
+    { declare -F _nexus_uv_pip_install >/dev/null 2>&1 && _nexus_uv_pip_install --no-deps "$_en_whl"; } \
+      || "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --no-deps "$_en_whl" \
       || "$NEXUS_MM_PY" -m spacy download en_core_web_sm \
       || true
   fi

@@ -61,7 +61,7 @@ var strataProfilesByID = map[string]strataRuntimeProfile{
 		KVBytesPerTokenF16:   48000,
 		MinRAMGB:             38.0,
 		LowRAMMinGB:          31.0,
-		CompanionDiskGB:      1.5,
+		CompanionDiskGB:      0.0,
 		TableDiskGB:          0.0,
 	},
 	"model-qwen38-flash-next-125b-strata": {
@@ -89,7 +89,7 @@ var strataProfilesByID = map[string]strataRuntimeProfile{
 		KVBytesPerTokenF16:   72000,
 		MinRAMGB:             46.0,
 		LowRAMMinGB:          28.0,
-		CompanionDiskGB:      7.5,
+		CompanionDiskGB:      0.8,
 		TableDiskGB:          28.8,
 	},
 	"model-hy41-flash-155b-strata": {
@@ -142,7 +142,7 @@ var strataProfilesByID = map[string]strataRuntimeProfile{
 		MaxHotPoolVRAMGB:     74.0,
 		DraftVRAMGB:          8.0,
 		RuntimeOverheadGB:    2.0,
-		KVBytesPerTokenF16:   78000,
+		KVBytesPerTokenF16:   1850,
 		MinRAMGB:             145.0,
 		LowRAMMinGB:          135.0,
 		CompanionDiskGB:      8.5,
@@ -152,11 +152,11 @@ var strataProfilesByID = map[string]strataRuntimeProfile{
 		Family:               "dsv41",
 		ResidentCoreVRAMGB:   10.5,
 		MinHotPoolVRAMGB:     62.0,
-		DefaultHotPoolVRAMGB: 72.5,
+		DefaultHotPoolVRAMGB: 65.5,
 		MaxHotPoolVRAMGB:     75.0,
 		DraftVRAMGB:          8.0,
 		RuntimeOverheadGB:    2.0,
-		KVBytesPerTokenF16:   78000,
+		KVBytesPerTokenF16:   1850,
 		MinRAMGB:             150.0,
 		LowRAMMinGB:          140.0,
 		CompanionDiskGB:      0.0,
@@ -248,6 +248,56 @@ func strataKVScale(kvType string) float64 {
 	}
 }
 
+// parseStrataParallelSlots 解析 Strata 并发槽位数（仅放行白名单整数 1..4，缺省或非法输入强收敛为 1，严防命令注入）。
+func parseStrataParallelSlots(params, wf map[string]any) int {
+	for _, src := range []map[string]any{params, wf} {
+		if src == nil {
+			continue
+		}
+		raw, exists := src["parallel_slots"]
+		if !exists || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case int:
+			if v >= 1 && v <= 4 {
+				return v
+			}
+			return 1
+		case int64:
+			if v >= 1 && v <= 4 {
+				return int(v)
+			}
+			return 1
+		case float64:
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v && v >= 1 && v <= 4 {
+				return int(v)
+			}
+			return 1
+		case string:
+			clean := strings.TrimSpace(v)
+			if clean == "" {
+				continue
+			}
+			switch clean {
+			case "1":
+				return 1
+			case "2":
+				return 2
+			case "3":
+				return 3
+			case "4":
+				return 4
+			default:
+				return 1
+			}
+		default:
+			return 1
+		}
+	}
+	return 1
+}
+
 // strataRecipeMemory 独立核算 Strata 热专家缓存池 + 常驻非专家主干 + 上下文 KV + 运行开销，
 // 彻底防止 95B~125B 稀疏模型跌入 unknownRecipeMemory 按 paramsB * factor 倒推 50~100 GiB 显存误杀 L4/A100-40G。
 func strataRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDelta, targetVRAMGB float64) (VRAMBreakdown, string) {
@@ -289,11 +339,12 @@ func strataRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDe
 		visionVRAM = 1.2
 	}
 
+	effectiveSlots := max(max(1, batch), parseStrataParallelSlots(params, rec.WorkflowJSON))
 	var kvGiB float64
-	if archKV, ok := modelKVCacheGiB(rec, params, ctxTokens, max(1, batch)); ok {
+	if archKV, ok := modelKVCacheGiB(rec, params, ctxTokens, effectiveSlots); ok {
 		kvGiB = archKV
 	} else {
-		kvGiB = float64(ctxTokens) * prof.KVBytesPerTokenF16 * strataKVScale(kvType) * float64(max(1, batch)) / (1 << 30)
+		kvGiB = float64(ctxTokens) * prof.KVBytesPerTokenF16 * strataKVScale(kvType) * float64(effectiveSlots) / (1 << 30)
 	}
 
 	overhead := math.Max(0.8, prof.RuntimeOverheadGB+extraDelta)

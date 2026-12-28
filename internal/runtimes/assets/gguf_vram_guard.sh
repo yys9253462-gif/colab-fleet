@@ -1,22 +1,23 @@
   # 统一采集显卡显存、主模型（累计多分片总字节）与配套 DFlash 草稿权重体积，供无损投机加速与并发槽位决策共享。
   _nexus_gguf_total_weight_bytes() {
     local entry="$1"
-    local total=0 fsz=0 b="" suf="" tot_str="" tot_n=0 idx=1 shard=""
+    local total=0 fsz=0 b="" of_tok="" suf="" tot_str="" tot_n=0 idx=1 shard=""
     if [ -z "$entry" ] || [ ! -f "$entry" ]; then
       printf '0'
       return 0
     fi
-    # 识别标准 llama.cpp 多分片命名（*-NNNNN-of-MMMMM.gguf），遍历同模型全部分片累加真实字节数，
+    # 识别标准 llama.cpp 多分片命名（*-NNNNN-of-MMMMM.gguf，兼容大小写 -OF-），遍历同模型全部分片累加真实字节数，
     # 彻底防止仅统计首分片导致 DFlash、双槽、mmproj 与 --n-cpu-moe auto 四道显存防爆守卫被击穿。
-    if [[ "$entry" =~ ^(.*)-[0-9]{5}-[Oo][Ff]-([0-9]{5})(\.[Gg][Gg][Uu][Ff])$ ]]; then
+    if [[ "$entry" =~ ^(.*)-[0-9]{5}-([Oo][Ff])-([0-9]{5})(\.[Gg][Gg][Uu][Ff])$ ]]; then
       b="${BASH_REMATCH[1]}"
-      tot_str="${BASH_REMATCH[2]}"
-      suf="${BASH_REMATCH[3]}"
+      of_tok="${BASH_REMATCH[2]}"
+      tot_str="${BASH_REMATCH[3]}"
+      suf="${BASH_REMATCH[4]}"
       tot_n=$((10#$tot_str))
       if [ "$tot_n" -ge 1 ] && [ "$tot_n" -le 256 ]; then
         idx=1
         while [ "$idx" -le "$tot_n" ]; do
-          shard="$(printf '%s-%05d-of-%s%s' "$b" "$idx" "$tot_str" "$suf")"
+          shard="$(printf '%s-%05d-%s-%s%s' "$b" "$idx" "$of_tok" "$tot_str" "$suf")"
           if [ -f "$shard" ] && [ ! -L "$shard" ]; then
             fsz="$(stat -c%s "$shard" 2>/dev/null || wc -c < "$shard" 2>/dev/null || echo 0)"
             fsz="${fsz//[^0-9]/}"
@@ -50,6 +51,18 @@
   _w_bytes="${_w_bytes//[^0-9]/}"
   : "${_w_bytes:=0}"
   _w_mib=$(( _w_bytes / 1048576 ))
+  _host_offload_mib="${NEXUS_LLAMA_HOST_OFFLOAD_MIB:-0}"
+  _host_offload_mib="${_host_offload_mib//[^0-9]/}"
+  : "${_host_offload_mib:=0}"
+  if [ "$_host_offload_mib" -gt 0 ] && [ "$_w_mib" -gt 0 ]; then
+    _raw_w_mib="$_w_mib"
+    if [ "$_w_mib" -gt "$_host_offload_mib" ]; then
+      _w_mib=$(( _w_mib - _host_offload_mib ))
+    else
+      _w_mib=0
+    fi
+    echo "[星穹GGUF] 已扣除常驻系统内存词表分片 ${_host_offload_mib} MiB（磁盘权重 ${_raw_w_mib} MiB -> 显存驻留口径 ${_w_mib} MiB）"
+  fi
   _draft_mib=0; _mmproj_mib=0
   if [ -n "$LOCAL_DRAFT" ]; then
     _draft_bytes="${NEXUS_LLAMA_MOCK_DRAFT_BYTES:-$(stat -c%s "$LOCAL_DRAFT" 2>/dev/null || wc -c < "$LOCAL_DRAFT" 2>/dev/null || echo 0)}"

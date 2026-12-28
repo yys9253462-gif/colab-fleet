@@ -48,8 +48,9 @@ func TestS85StrataRenderAndSecurityGuards(t *testing.T) {
 		`export STRATA_NO_ACQUIRE="1"`,
 		`export STRATA_BIND="127.0.0.1"`,
 		`export STRATA_RESIDENT_PIN="0"`,
-		`--host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel 1 --offline --plan --output json`,
-		`exec "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel 1 --offline --ready-file "$READY_FILE"`,
+		`export NEXUS_STRATA_PARALLEL="1"`,
+		`--host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --plan --output json`,
+		`exec "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --ready-file "$READY_FILE"`,
 		`unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH`,
 		`[阶段 1/4]`, `[阶段 2/4]`, `[阶段 3/4]`, `[阶段 4/4]`,
 		`nexus_strata_runner_`, `nexus_port_${NEXUS_STRATA_PORT}.pid`,
@@ -502,8 +503,8 @@ with tempfile.TemporaryDirectory() as td:
     qprof = json.loads(q_prof_file.read_text(encoding="utf-8"))
     assert "--pack" in qprof["args"] and "--native" in qprof["args"] and str(q_s1.resolve()) in qprof["args"], qprof["args"]
     assert "--ple-gguf" in qprof["args"] and str(q_s2.resolve()) in qprof["args"], qprof["args"]
-    assert "--expert-profile" in qprof["args"] and "--spec" in qprof["args"] and "--mmap-experts" in qprof["args"] and "--resident-experts" not in qprof["args"], qprof["args"]
-    assert "--kv" in qprof["args"] and "q4_0" in qprof["args"] and qprof["drafting"] == "off", qprof
+    assert "--expert-profile" in qprof["args"] and "--spec" not in qprof["args"] and "--spec-min-p" not in qprof["args"] and "--mmap-experts" in qprof["args"] and "--resident-experts" not in qprof["args"], qprof["args"]
+    assert "--kv" in qprof["args"] and "int8" in qprof["args"] and "q4_0" not in qprof["args"] and qprof["drafting"] == "off", qprof
     assert (q_dir / ".strata_pack_iq2_xs" / "experts.bin").is_file() and qprof["tokenizer"].endswith("tokenizer"), qprof
 
 print("STRATA_RESOLVER_OK")

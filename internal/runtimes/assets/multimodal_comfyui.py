@@ -1,5 +1,5 @@
 # 星穹算力台二代：无头 ComfyUI 本地桥接引擎（专供 Comfy-Org/Ming-Image 与 black-forest-labs/flux-3-image-klein-comfy 单文件 INT8-ConvRot + W4A8 路线）
-import atexit as _cf_atexit, ctypes as _cf_ctypes, random as _cf_rand, signal as _cf_sig, socket as _cf_sock, subprocess as _cf_subp
+import atexit as _cf_atexit, ctypes as _cf_ctypes, random as _cf_rand, signal as _cf_sig, socket as _cf_sock, subprocess as _cf_subp, sys as _cf_sys
 import urllib.error as _cf_uerr, urllib.parse as _cf_uparse, urllib.request as _cf_ureq
 import secrets as _cf_secrets
 
@@ -7,14 +7,23 @@ _COMFY_PROC = None
 _COMFY_PID_FILE: Optional[Path] = None
 
 
+_CF_PRCTL = None
+if _cf_sys.platform.startswith("linux"):
+    try:
+        _cf_prctl_fn = _cf_ctypes.CDLL("libc.so.6").prctl
+        _cf_prctl_fn.argtypes = [_cf_ctypes.c_int, _cf_ctypes.c_ulong, _cf_ctypes.c_ulong, _cf_ctypes.c_ulong, _cf_ctypes.c_ulong]
+        _CF_PRCTL = _cf_prctl_fn
+    except Exception:
+        _CF_PRCTL = None
+
+
 def _comfy_pdeathsig_preexec() -> None:
     """在 Linux 上为无头 ComfyUI 子进程绑定 PR_SET_PDEATHSIG(SIGTERM)，防止外层被 SIGKILL 后显存孤儿泄漏。"""
-    if not sys.platform.startswith("linux"):
-        return
-    try:
-        _cf_ctypes.CDLL("libc.so.6").prctl(1, int(_cf_sig.SIGTERM))
-    except Exception:
-        pass
+    if _CF_PRCTL is not None:
+        try:
+            _CF_PRCTL(1, int(_cf_sig.SIGTERM), 0, 0, 0)
+        except Exception:
+            pass
 
 
 def _write_comfy_pid_file(pid_path: Path, pid: int) -> None:

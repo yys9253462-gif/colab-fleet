@@ -220,6 +220,11 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 					poolCap = estimatePoolReserveCapGB(rec, params, gb, nodeUsable)
 					// 无论该预留池部署处于 starting/downloading 还是 running，共存口径一律计入整卡预留池，彻底堵死并发双 OOM。
 					effectiveOcc = maxFloat(gb, poolCap)
+					if ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM) {
+						if _, hasExplicit := parseExplicitVLLMMemUtil(params, rec.WorkflowJSON); !hasExplicit {
+							acc.unboundedVLLMCount++
+						}
+					}
 				}
 				acc.knownTotal += effectiveOcc
 				if depID == excludeID {
@@ -305,6 +310,7 @@ type nodeCapAccum struct {
 	remainingKnown      float64 // 除被排除部署外其余活跃部署的有效占用（含预留池）
 	excludedKnown       float64 // 被排除部署的单序列动态估值
 	excludedPoolCap     float64 // 被排除预留池部署的可回收预留上限
+	unboundedVLLMCount  int     // 未显式指定 gpu_memory_utilization 的活跃 vLLM 部署数（可动态满额吃空卡空闲显存或自动提池至 0.95）
 	excludedFound       bool
 	excludedIsVLLM      bool
 	excludedUnknown     bool
@@ -341,8 +347,16 @@ func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 	isSSH := strings.EqualFold(strings.TrimSpace(node.SourceType), "ssh")
 	externalReserve := 0.0
 	if isSSH && !acc.anyUnknown {
-		// acc.knownTotal 已计入所有 vLLM/Drama-3 预留池上限；超出部分必为非本站外部进程占用，替换与重配时严守保留。
-		externalReserve = roundTo(maxFloat(0, measured-acc.knownTotal), 2)
+		// acc.knownTotal 已计入所有 vLLM/Drama-3/Strata 预留池上限；
+		// 当自有主机仅存在唯一活跃部署且为未显式指定 gpu_memory_utilization 的 vLLM 时，
+		// 新版可扩展动态缓存引擎可满额占用热后空闲显存（可达 100%），旧版紧凑区也会自动提池至 0.95，
+		// 因此单部署全量回收上限按整卡可用显存核算，避免把 90%~100% 差值误算成非本站外部程序占用；
+		// 若显式指定了 gpu_memory_utilization（如混部 0.45）或存在多部署共存，仍严格按 acc.knownTotal 保留外部占用。
+		reclaimCap := acc.knownTotal
+		if acc.totalActiveDeps == 1 && acc.unboundedVLLMCount == 1 {
+			reclaimCap = maxFloat(reclaimCap, usableTotal)
+		}
+		externalReserve = roundTo(maxFloat(0, measured-reclaimCap), 2)
 	}
 	// 全量替换会清理节点上全部活跃本站部署；自有主机保留非本站外部程序显存占用。
 	node.ReplaceOccupiedVRAMGB = externalReserve

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -180,6 +181,13 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		lastNodeID = target.NodeID
 		attemptStarted := time.Now()
 		if isStream {
+			var halfOpenConfirmed atomic.Bool
+			onStreamHealthy := func() {
+				if cbTok.isHalfOpenProbe && halfOpenConfirmed.CompareAndSwap(false, true) {
+					s.recordNodeSuccessWithToken(cbTok)
+				}
+				s.recordDeploymentSuccess(depKey)
+			}
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
 				released := false
@@ -190,7 +198,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 					}
 				}
 				defer releaseInFlight()
-				sh, err := s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, oaiPayload, translated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+				sh, err := s.forwardAnthropicStreamWithCallbacks(w, r, key, target, strategy, modelName, oaiPayload, translated, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight, onStreamHealthy)
 				if err != nil && !sh && translated.hasImages {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && isUpstreamImageUnsupportedStatusError(upErr) {
@@ -201,7 +209,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 									released = false
 								}
 								w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
-								sh, err = s.forwardAnthropicStreamWithHooks(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, retryHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+								sh, err = s.forwardAnthropicStreamWithCallbacks(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, retryHeaderTimeout, streamIdleTimeout, started, releaseInFlight, onStreamHealthy)
 								if err != nil && !sh {
 									w.Header().Del("X-Nexus-Media-Fallback")
 								}
@@ -212,28 +220,41 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				return sh, err
 			}()
 			if sErr == nil {
-				s.recordNodeSuccessWithToken(cbTok)
+				if !halfOpenConfirmed.Load() {
+					s.recordNodeSuccessWithToken(cbTok)
+				}
 				s.recordDeploymentSuccess(depKey)
 				return
 			}
 			lastErr = sErr
 			if sentHeader {
 				// 响应头已发出，绝不重发响应；按状态分级仅对 502/504 计入节点熔断、对引擎致命 500 仅计入部署级隔离，422/499 绝不熔断。
+				// 若半开探针已凭首有效帧提前闭合恢复健康，则流中途 499/422 保持健康闭合态，流中途 502/504 计入新健康周期故障。
 				var upErr *UpstreamStatusError
 				if errors.As(sErr, &upErr) {
 					switch {
 					case upErr.ShouldTripCircuit:
-						s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+						if halfOpenConfirmed.Load() {
+							s.RecordNodeFailure(r.Context(), target.NodeID, upErr.Message)
+						} else {
+							s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+						}
 					case upErr.ShouldTripDeployment:
-						s.releaseCircuitProbe(cbTok)
+						if !halfOpenConfirmed.Load() {
+							s.releaseCircuitProbe(cbTok)
+						}
 						s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
 					case upErr.StatusCode == http.StatusInternalServerError:
-						s.releaseCircuitProbe(cbTok)
+						if !halfOpenConfirmed.Load() {
+							s.releaseCircuitProbe(cbTok)
+						}
 						_ = s.recordDeploymentGeneric500(r.Context(), depKey, target.NodeID, upErr.Message, len(targets) > 1)
 					default:
-						s.releaseCircuitProbe(cbTok)
+						if !halfOpenConfirmed.Load() {
+							s.releaseCircuitProbe(cbTok)
+						}
 					}
-				} else {
+				} else if !halfOpenConfirmed.Load() {
 					s.releaseCircuitProbe(cbTok)
 				}
 				return

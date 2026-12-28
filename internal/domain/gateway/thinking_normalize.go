@@ -399,13 +399,33 @@ func normalizeChatThinkingPayload(payload map[string]any, engineType string) {
 		}
 	}
 
-	// 4.6 Strata 引擎专用收口：保留原生 reasoning_budget_tokens（显式关闭思考时置 0），
-	// 并裁剪 vLLM 专属 chat_template_kwargs、enable_thinking 与冗余 reasoning_budget，防止严格校验服务端拒收。
+	// 4.6 Strata 引擎专用收口：
+	// 真机实测（strata-control 0.2.44 http_api.py:419）证实：Strata 将 reasoning_budget_tokens=0 视为不限预算，
+	// 真正关闭思考必须传 reasoning_effort="none" 且绝不能发 reasoning_budget_tokens=0；
+	// 非关闭思考时仅透传正整数 reasoning_budget_tokens（清理 <=0 或非法值避免误传），并保留有效的 reasoning_effort；
+	// 同时裁剪 vLLM 专属 chat_template_kwargs、enable_thinking、reasoning_budget 与 thinking 防止严格校验拒收。
 	if normalizeEngineType(engineType) == "strata" {
-		if explicitDisable {
-			payload["reasoning_budget_tokens"] = 0
-		} else if hasBudget && budget >= -1 && !hasBudgetTokens {
-			payload["reasoning_budget_tokens"] = budget
+		strataDisable := explicitDisable || isDisableEffortValue(trimmedTopEffort) || isDisableEffortValue(trimmedCTKEffort)
+		if strataDisable {
+			payload["reasoning_effort"] = "none"
+			delete(payload, "reasoning_budget_tokens")
+		} else {
+			posBudget := 0
+			if hasBudgetTokens && budgetTokens > 0 {
+				posBudget = budgetTokens
+			} else if hasBudget && budget > 0 {
+				posBudget = budget
+			}
+			if posBudget > 0 {
+				payload["reasoning_budget_tokens"] = posBudget
+			} else {
+				delete(payload, "reasoning_budget_tokens")
+			}
+			if trimmedTopEffort != "" {
+				payload["reasoning_effort"] = trimmedTopEffort
+			} else if trimmedCTKEffort != "" && posBudget == 0 {
+				payload["reasoning_effort"] = trimmedCTKEffort
+			}
 		}
 		delete(payload, "chat_template_kwargs")
 		delete(payload, "enable_thinking")

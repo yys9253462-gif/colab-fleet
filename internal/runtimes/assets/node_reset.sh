@@ -31,7 +31,7 @@ done
 _nexus_uid=$(id -u 2>/dev/null || echo "")
 NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_custom_runner_|nexus_asr_server_|comfy_paths_[0-9]+[.]yaml|comfy_out_[0-9]+|comfy_tmp_[0-9]+|sglang|(^|[/[:space:]])(sgl-omni|ollama|uvicorn|strata(-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$)'
 if [ "$NEXUS_KILL_TRAINING" = "1" ]; then
-  NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/nexus_train/train-"
+  NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/(nexus_train|colab-nexus/train|colab-nexus-train-[0-9]+)/train-"
 fi
 # 删除前先以 O_NOFOLLOW 安全读取端口进程号文件，并经 /proc/<pid>/stat 启动时刻与非僵尸态防复用，覆盖命令行不含关键字的自定义推理进程。
 _nexus_file_pids=""
@@ -116,7 +116,7 @@ NEXUS_ROOTS=$(printf '%s\n' "$_nexus_ps_tbl" | awk -v uid="$_nexus_uid" -v anc="
     lcmd = tolower(cmd)
     # 守护黑名单与训练保护置于 PID 文件匹配与进程正则之前，确保任何路径都不误杀宿主守护或进行中的训练进程。
     if (lcmd ~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd|nginx|caddy|apache2|httpd|dockerd|containerd|systemd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) next
-    if (kill_train != "1" && lcmd ~ /(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|\/nexus_train\/train-)/) next
+    if (kill_train != "1" && lcmd ~ /(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|\/(nexus_train|colab-nexus\/train|colab-nexus-train-[0-9]+)\/train-)/) next
     if (index(fpids, " " $2 " ")) {
       print $2
       next
@@ -149,7 +149,7 @@ if [ "$NEXUS_KILL_ALL_GPU" = "1" ] && command -v nvidia-smi >/dev/null 2>&1; the
     case "$gpid" in ''|*[!0-9]*) continue ;; esac
     case "$NEXUS_ANCESTORS" in *" $gpid "*) continue ;; esac
     gargs=$(ps -o args= -p "$gpid" 2>/dev/null || true)
-    if [ "$NEXUS_KILL_TRAINING" != "1" ] && printf '%s' "$gargs" | grep -qiE '(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/nexus_train/train-)'; then
+    if [ "$NEXUS_KILL_TRAINING" != "1" ] && printf '%s' "$gargs" | grep -qiE '(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/(nexus_train|colab-nexus/train|colab-nexus-train-[0-9]+)/train-)'; then
       echo "[重置] 跳过进行中的训练进程 $gpid：${gargs%% *}"
       continue
     fi

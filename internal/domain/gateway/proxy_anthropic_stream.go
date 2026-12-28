@@ -181,6 +181,23 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 	started time.Time,
 	onBeforeLog func(),
 ) (bool, error) {
+	return s.forwardAnthropicStreamWithCallbacks(w, r, key, target, strategy, modelName, oaiPayload, meta, headerTimeout, idleTimeout, started, onBeforeLog, nil)
+}
+
+func (s *Service) forwardAnthropicStreamWithCallbacks(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy, modelName string,
+	oaiPayload map[string]any,
+	meta anthropicTranslationResult,
+	headerTimeout time.Duration,
+	idleTimeout time.Duration,
+	started time.Time,
+	onBeforeLog func(),
+	onStreamHealthy func(),
+) (bool, error) {
 	resp, cancelStream, err := s.openUpstreamStream(r.Context(), headerTimeout, func(upCtx context.Context) (*http.Request, error) {
 		return s.buildChatUpstreamRequest(upCtx, target, oaiPayload)
 	})
@@ -262,7 +279,7 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 		refreshStreamDeadline(w)
 		w.WriteHeader(http.StatusOK)
 		headerSent = true
-		return writeSSEEvent("message_start", map[string]any{
+		ok := writeSSEEvent("message_start", map[string]any{
 			"type": "message_start",
 			"message": map[string]any{
 				"id": msgID, "type": "message", "role": "assistant", "model": modelName,
@@ -270,6 +287,10 @@ func (s *Service) forwardAnthropicStreamWithHooks(
 				"usage": map[string]any{"input_tokens": promptTok, "output_tokens": 0},
 			},
 		})
+		if ok && onStreamHealthy != nil {
+			onStreamHealthy()
+		}
+		return ok
 	}
 	emit := func(eventName string, data map[string]any) bool {
 		if writeFailed {

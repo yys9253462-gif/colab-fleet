@@ -486,9 +486,9 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 				limitLabel = fmt.Sprintf("vLLM %.0f%% 显存池上限", vllmUtil*100.0)
 			} else {
 				// 空卡未显式指定 gpu_memory_utilization 时与实际部署门禁（node_selection.go）严格对齐至 92% 安全线，
-				// 90%~92% 紧凑区间标为 tight 并在部署时自动提池至 0.95，消除前后端口径分裂。
+				// 90%~92% 紧凑区间标为 tight（动态可扩展缓存引擎满额利用空闲显存，旧版静态池引擎自动提池至 0.95），消除前后端口径分裂。
 				limitRatio = VRAMHardLimitRatio
-				limitLabel = "空卡 vLLM 92% 安全上限（90%~92% 自动提池至 0.95）"
+				limitLabel = "空卡 vLLM 92% 安全上限（动态引擎满额利用空闲显存，旧版自动提池至 0.95）"
 			}
 		}
 		safeLimit := usableVRAM * limitRatio
@@ -537,7 +537,7 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			safeAlts = append(safeAlts, tier.GPUType)
 		case isVLLMEngine && !hasExplicitVLLMUtil && tierRequired > usableVRAM*VLLMDefaultMemUtil:
 			status = "tight"
-			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 处于空卡紧凑区（90%%~92%%，剩余 %.2f / %.2f GiB），部署时将自动提池至 0.95", percent, headroom, usableVRAM)
+			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 处于空卡紧凑区（90%%~92%%，剩余 %.2f / %.2f GiB），动态可扩展缓存引擎将自动满额利用空闲显存，旧版静态池引擎将自动提池至 0.95", percent, headroom, usableVRAM)
 			safeAlts = append(safeAlts, tier.GPUType)
 		case tierRequired > usableVRAM*VRAMTightRatio:
 			status = "tight"

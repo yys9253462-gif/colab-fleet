@@ -253,6 +253,13 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		lastNodeID = target.NodeID
 		attemptStarted := time.Now()
 		if isStream {
+			var halfOpenConfirmed atomic.Bool
+			onStreamHealthy := func() {
+				if cbTok.isHalfOpenProbe && halfOpenConfirmed.CompareAndSwap(false, true) {
+					s.recordNodeSuccessWithToken(cbTok)
+				}
+				s.recordDeploymentSuccess(depKey)
+			}
 			sentHeader, sErr := func() (bool, error) {
 				release := s.beginNodeInFlight(target.NodeID)
 				released := false
@@ -263,7 +270,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 					}
 				}
 				defer releaseInFlight()
-				sh, err := s.forwardChatStreamWithHooks(w, r, key, target, strategy, normPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+				sh, err := s.forwardChatStreamWithCallbacks(w, r, key, target, strategy, normPayload, policy, attemptHeaderTimeout, streamIdleTimeout, started, releaseInFlight, onStreamHealthy)
 				if err != nil && !sh {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && isUpstreamImageUnsupportedStatusError(upErr) {
@@ -274,7 +281,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 									released = false
 								}
 								w.Header().Set("X-Nexus-Media-Fallback", "image-stripped")
-								sh, err = s.forwardChatStreamWithHooks(w, r, key, target, strategy, fbPayload, policy, retryHeaderTimeout, streamIdleTimeout, started, releaseInFlight)
+								sh, err = s.forwardChatStreamWithCallbacks(w, r, key, target, strategy, fbPayload, policy, retryHeaderTimeout, streamIdleTimeout, started, releaseInFlight, onStreamHealthy)
 								if err != nil && !sh {
 									w.Header().Del("X-Nexus-Media-Fallback")
 								}
@@ -285,28 +292,41 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				return sh, err
 			}()
 			if sErr == nil {
-				s.recordNodeSuccessWithToken(cbTok)
+				if !halfOpenConfirmed.Load() {
+					s.recordNodeSuccessWithToken(cbTok)
+				}
 				s.recordDeploymentSuccess(depKey)
 				return
 			}
 			lastErr = sErr
 			if sentHeader {
 				// 响应头已发往客户端，绝不重发响应；按状态分级仅对 502/504 计入节点熔断、对引擎致命 500 仅计入部署级隔离，422/499 绝不熔断。
+				// 若半开探针已凭首有效词元提前闭合恢复健康，则流中途 499/422 保持健康闭合态，流中途 502/504 计入新健康周期故障。
 				var upErr *UpstreamStatusError
 				if errors.As(sErr, &upErr) {
 					switch {
 					case upErr.ShouldTripCircuit:
-						s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+						if halfOpenConfirmed.Load() {
+							s.RecordNodeFailure(r.Context(), target.NodeID, upErr.Message)
+						} else {
+							s.recordNodeFailureWithToken(r.Context(), cbTok, upErr.Message)
+						}
 					case upErr.ShouldTripDeployment:
-						s.releaseCircuitProbe(cbTok)
+						if !halfOpenConfirmed.Load() {
+							s.releaseCircuitProbe(cbTok)
+						}
 						s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
 					case upErr.StatusCode == http.StatusInternalServerError:
-						s.releaseCircuitProbe(cbTok)
+						if !halfOpenConfirmed.Load() {
+							s.releaseCircuitProbe(cbTok)
+						}
 						_ = s.recordDeploymentGeneric500(r.Context(), depKey, target.NodeID, upErr.Message, len(targets) > 1)
 					default:
-						s.releaseCircuitProbe(cbTok)
+						if !halfOpenConfirmed.Load() {
+							s.releaseCircuitProbe(cbTok)
+						}
 					}
-				} else {
+				} else if !halfOpenConfirmed.Load() {
 					s.releaseCircuitProbe(cbTok)
 				}
 				return
@@ -801,6 +821,23 @@ func (s *Service) forwardChatStreamWithHooks(
 	started time.Time,
 	onBeforeLog func(),
 ) (bool, error) {
+	return s.forwardChatStreamWithCallbacks(w, r, key, target, strategy, origPayload, policy, headerTimeout, idleTimeout, started, onBeforeLog, nil)
+}
+
+func (s *Service) forwardChatStreamWithCallbacks(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy string,
+	origPayload map[string]any,
+	policy chatToolPolicy,
+	headerTimeout time.Duration,
+	idleTimeout time.Duration,
+	started time.Time,
+	onBeforeLog func(),
+	onStreamHealthy func(),
+) (bool, error) {
 	resp, cancelStream, err := s.openUpstreamStream(r.Context(), headerTimeout, func(upCtx context.Context) (*http.Request, error) {
 		return s.buildChatUpstreamRequest(upCtx, target, origPayload)
 	})
@@ -868,7 +905,13 @@ func (s *Service) forwardChatStreamWithHooks(
 		}
 		preHeaderLines = nil
 		preHeaderBytes = 0
-		return flushStream(w)
+		if fErr := flushStream(w); fErr != nil {
+			return fErr
+		}
+		if onStreamHealthy != nil {
+			onStreamHealthy()
+		}
+		return nil
 	}
 
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)

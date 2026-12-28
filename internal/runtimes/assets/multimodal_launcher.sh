@@ -55,6 +55,9 @@ _NEXUS_STEP="init"
 _nexus_mm_on_exit() { local _rc=$?; [ -n "${_NEXUS_AUDIO_TMP_FILES:-}" ] && rm -f -- $_NEXUS_AUDIO_TMP_FILES 2>/dev/null || true; _nexus_env_lock_release 2>/dev/null || true; [ "$_rc" -eq 0 ] || echo "[星穹多模态] 启动脚本异常退出（退出码=${_rc}，阶段=${_NEXUS_STEP:-unknown}）" >&2; }
 trap _nexus_mm_on_exit EXIT
 {{DISK_RECLAIM_BLOCK}}
+if [ "${NEXUS_MM_ENV_PROFILE:-}" = "sglang-omni" ] && [ ! -d "/opt/nexus-envs/sglang-omni" ] && [ ! -d "${HOME:-}/.local/opt/nexus-envs/sglang-omni" ]; then
+  NEXUS_REQUIRED_DISK_GB="$(awk -v r="${NEXUS_REQUIRED_DISK_GB:-0}" 'BEGIN{printf "%.1f", r+10.0}')"
+fi
 _NEXUS_STEP="disk_reclaim"; _nexus_disk_reclaim
 
 # 按引擎家族准备独立隔离虚拟环境，彻底防跨引擎依赖冲突

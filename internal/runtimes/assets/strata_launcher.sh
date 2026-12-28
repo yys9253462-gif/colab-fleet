@@ -15,6 +15,11 @@ export NEXUS_STRATA_KV="{{KV_CACHE_TYPE}}"
 export NEXUS_STRATA_LOW_RAM="{{LOW_RAM_MODE}}"
 export NEXUS_STRATA_SPEC_MODE="{{SPEC_MODE}}"
 export NEXUS_STRATA_VISION_MODE="{{VISION_MODE}}"
+export NEXUS_STRATA_PARALLEL="{{PARALLEL_SLOTS}}"
+case "${NEXUS_STRATA_PARALLEL:-1}" in
+  1|2|3|4) ;;
+  *) export NEXUS_STRATA_PARALLEL="1" ;;
+esac
 export NEXUS_STRATA_MIN_RAM_GB="{{MIN_RAM_GB}}"
 export NEXUS_STRATA_LOW_RAM_MIN_GB="{{LOW_RAM_MIN_GB}}"
 export NEXUS_REQUIRED_DISK_GB="{{REQUIRED_DISK_GB}}"
@@ -151,12 +156,16 @@ if [ ! -f "$NEXUS_STRATA_PROFILE_FILE" ] || [ -L "$NEXUS_STRATA_PROFILE_FILE" ];
   echo "[星穹Strata] 错误：未生成合法 profile.json" >&2
   exit 1
 fi
-"$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel 1 --offline --plan --output json
+case "${NEXUS_STRATA_PARALLEL:-1}" in
+  1|2|3|4) ;;
+  *) export NEXUS_STRATA_PARALLEL="1" ;;
+esac
+"$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --plan --output json
 
-echo "[阶段 4/4] 正在载入模型并启动 Strata 本地回环服务（127.0.0.1:${NEXUS_STRATA_PORT}）..."
+echo "[阶段 4/4] 正在载入模型并启动 Strata 本地回环服务（127.0.0.1:${NEXUS_STRATA_PORT}，并发槽位=${NEXUS_STRATA_PARALLEL}）..."
 trap - EXIT
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
-exec "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel 1 --offline --ready-file "$READY_FILE"
+exec "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --ready-file "$READY_FILE"
 __NEXUS_STRATA_RUNNER__
 chmod 700 "$RUNNER_TMP" && mv -f "$RUNNER_TMP" "$RUNNER_SCRIPT" && RUNNER_TMP=""
 trap - EXIT

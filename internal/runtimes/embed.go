@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -96,6 +97,13 @@ type VLLMParams struct {
 	MoEBackend string
 	// VisionMode 可选 vLLM 多模态视觉看图开关（""/off 默认纯文本兼容词表，on 仅对已核验 Qwen4 仓库启用原生视觉处理器与远端代码信任）。
 	VisionMode string
+	// GPUMemoryUtilization 可选用户或配方显式指定的 vLLM 显存预留池占比（0 表示未显式指定；合法范围 (0.05, 0.99]）。
+	// 显式指定时导出 NEXUS_VLLM_GPU_MEM_UTIL 并在远端严格下发 --gpu-memory-utilization，永不跳过。
+	GPUMemoryUtilization float64
+	// AutoMemUtilFallback 可选平台空卡自动提池兜底比例（0 表示未触发；合法范围 (0.05, 0.99]，通常为 0.95）。
+	// 仅在未显式指定 GPUMemoryUtilization 时生效，导出 NEXUS_VLLM_AUTO_MEM_UTIL 供远端按引擎缓存机制决策：
+	// 新版动态可扩展缓存引擎（extensible_kv_cache）跳过封顶以满额保留空闲显存，旧版静态池引擎则下发该兜底值。
+	AutoMemUtilFallback float64
 }
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
@@ -136,6 +144,9 @@ type LlamaParams struct {
 	NCPUMoE string
 	// TotalLayers 可选物理层数提示（供 --n-cpu-moe auto 精确估算单层专家体积，0 表示回落默认 40 层）。
 	TotalLayers int
+	// HostOffloadMiB 可选已知常驻系统内存而不占显存的分片体积（MiB，0 表示无，1..131072），
+	// 供远端 gguf_vram_guard.sh 扣除如 Unsloth Qwen4 PLE 词表分片，防止误卸载专家层或误跳投机加速。
+	HostOffloadMiB int
 	// MMProj 可选多模态视觉投影开关（""/off 关闭，on/auto 开启）。
 	MMProj string
 	// UncensoredLoRA 可选官方 Glimmer INT4 无审查 LoRA 叠加开关（""/off 关闭，on 挂载白名单 LoRA）。
@@ -185,14 +196,15 @@ type StrataParams struct {
 	CardStart       time.Time
 	ModelID         string
 	ModelAlias      string
-	Family          string // 白名单：nemochonk | qwen38
+	Family          string // 白名单：nemochonk | qwen38 | hy4 | ling32 | dsv41
 	Variant         string
 	CompanionRepo   string
 	Port            int
 	CtxSize         int
+	ParallelSlots   int // 可选并发槽位数（白名单 1..4，缺省或越界值强收敛为 1）
 	KVCacheType     string
 	LowRAMMode      string // 白名单：auto | on | off
-	SpecMode        string // 白名单：auto | on | off | mtp | dmtp5 | dflash2
+	SpecMode        string // 白名单：auto | on | off | mtp | dmtp5 | dflash2 | dfly2.1 | dspark
 	VisionMode      string // 白名单：off | on
 	MinRAMGB        float64
 	LowRAMMinGB     float64
@@ -544,6 +556,18 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	if visionMode == "on" && !IsVerifiedQwen4VisionRepo(modelID) && !p.TrustRemoteCode {
 		return "", fmt.Errorf("vision_mode=on 仅允许内置已核验的 Qwen4 多模态仓库自动启用原生视觉处理器，拒绝未核验仓库: %q", modelID)
 	}
+	gpuMemUtilEnv := ""
+	if p.GPUMemoryUtilization != 0 {
+		if math.IsNaN(p.GPUMemoryUtilization) || math.IsInf(p.GPUMemoryUtilization, 0) || p.GPUMemoryUtilization <= 0.05 || p.GPUMemoryUtilization > 0.99 {
+			return "", fmt.Errorf("vLLM gpu_memory_utilization 越界（允许 0 表示默认或 (0.05, 0.99]）: %v", p.GPUMemoryUtilization)
+		}
+		gpuMemUtilEnv = fmt.Sprintf("\nexport NEXUS_VLLM_GPU_MEM_UTIL=\"%s\"", strconv.FormatFloat(p.GPUMemoryUtilization, 'f', -1, 64))
+	} else if p.AutoMemUtilFallback != 0 {
+		if math.IsNaN(p.AutoMemUtilFallback) || math.IsInf(p.AutoMemUtilFallback, 0) || p.AutoMemUtilFallback <= 0.05 || p.AutoMemUtilFallback > 0.99 {
+			return "", fmt.Errorf("vLLM auto_mem_util_fallback 越界（允许 0 表示不启用或 (0.05, 0.99]）: %v", p.AutoMemUtilFallback)
+		}
+		gpuMemUtilEnv = fmt.Sprintf("\nexport NEXUS_VLLM_AUTO_MEM_UTIL=\"%s\"", strconv.FormatFloat(p.AutoMemUtilFallback, 'f', -1, 64))
+	}
 	effectiveTrustRemote := p.TrustRemoteCode || (visionMode == "on" && IsVerifiedQwen4VisionRepo(modelID))
 	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
 	if strings.EqualFold(strings.TrimSpace(p.SelectedQuant), Qwen4NativeKVProfile) {
@@ -595,6 +619,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	r := strings.NewReplacer(
 		"{{MODEL_ID}}", modelID,
 		"{{PORT}}", strconv.Itoa(port),
+		"{{GPU_MEM_UTIL_ENV}}", gpuMemUtilEnv,
 		"{{MAX_MODEL_LEN}}", strconv.Itoa(maxLen),
 		"{{SELECTED_QUANT}}", normQuant,
 		"{{QUANT_FLAGS}}", quantFlags,
@@ -604,6 +629,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{FLASHINFER_AUTOTUNE}}", autotuneMode,
 		"{{MAX_NUM_SEQS}}", maxSeqsStr,
 		"{{MOE_BACKEND}}", moeBackend,
+		"{{VISION_MODE}}", visionMode,
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
 		"{{WEIGHT_PROGRESS}}", strings.TrimRight(withHFRetry.Replace(mustReadAsset("vllm_weight_progress.py")), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
@@ -741,6 +767,13 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	if p.TotalLayers > 0 {
 		totalLayersStr = strconv.Itoa(p.TotalLayers)
 	}
+	if p.HostOffloadMiB < 0 || p.HostOffloadMiB > 131072 {
+		return "", fmt.Errorf("host_offload_mib 越界（允许 0..131072）: %d", p.HostOffloadMiB)
+	}
+	hostOffloadMiBStr := ""
+	if p.HostOffloadMiB > 0 {
+		hostOffloadMiBStr = strconv.Itoa(p.HostOffloadMiB)
+	}
 	mmproj := strings.ToLower(strings.TrimSpace(p.MMProj))
 	switch mmproj {
 	case "", "off", "on", "auto":
@@ -785,6 +818,7 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{SPEC_DRAFT_N_MAX}}", specDraftNMaxStr,
 		"{{N_CPU_MOE}}", nCPUMoE,
 		"{{TOTAL_LAYERS}}", totalLayersStr,
+		"{{HOST_OFFLOAD_MIB}}", hostOffloadMiBStr,
 		"{{MMPROJ}}", mmproj,
 		"{{LORA_REPO}}", loraRepo,
 		"{{LORA_FILE}}", loraFile,
@@ -851,6 +885,10 @@ func RenderStrataLauncher(p StrataParams) (string, error) {
 	if ctxSize < 256 || ctxSize > 1048576 {
 		return "", fmt.Errorf("strata ctx_size 越界（允许 256..1048576）: %d", ctxSize)
 	}
+	parallelSlots := p.ParallelSlots
+	if parallelSlots < 1 || parallelSlots > 4 {
+		parallelSlots = 1
+	}
 	kvCacheType := strings.ToLower(strings.TrimSpace(p.KVCacheType))
 	switch kvCacheType {
 	case "", "auto", "int8", "q4_0", "k8v4", "fp16", "fp8", "fp4", "q8_0", "bf16":
@@ -914,6 +952,7 @@ func RenderStrataLauncher(p StrataParams) (string, error) {
 		"{{COMPANION_REPO}}", companionRepo,
 		"{{PORT}}", strconv.Itoa(port),
 		"{{CTX_SIZE}}", strconv.Itoa(ctxSize),
+		"{{PARALLEL_SLOTS}}", strconv.Itoa(parallelSlots),
 		"{{KV_CACHE_TYPE}}", kvCacheType,
 		"{{LOW_RAM_MODE}}", lowRAMMode,
 		"{{SPEC_MODE}}", specMode,

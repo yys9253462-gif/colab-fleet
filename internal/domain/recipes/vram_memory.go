@@ -151,6 +151,12 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 	"model-fish-s2-pro": {
 		ResidentThresholdGB: 36.0, ResidentVRAMGB: 22.0,
 	},
+	"model-zonos3-mini": {
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 18.0,
+	},
+	"model-ming-30-tts": {
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 19.5,
+	},
 	"model-drama-3-int4": {
 		PoolFraction: Drama3PoolFraction, PoolFloorGB: 64.0, FixedWeightsGB: 22.40,
 	},
@@ -191,6 +197,8 @@ var multimodalRepoToID = map[string]string{
 	"minimaxai/minimax-music3":                             "model-minimax-music3",
 	"ace-music/acestep-v15-xl-turbo":                       "model-acestep-1.5-xl-turbo",
 	"fishaudio/s2-pro":                                     "model-fish-s2-pro",
+	"zyphra/zonos3-mini":                                   "model-zonos3-mini",
+	"inclusionai/ming-3.0-tts-0.5b":                        "model-ming-30-tts",
 	"fishaudio/drama-3-int4":                               "model-drama-3-int4",
 }
 

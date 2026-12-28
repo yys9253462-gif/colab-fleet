@@ -61,38 +61,36 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	if visionMode == "on" && !runtimes.IsVerifiedQwen4VisionRepo(modelID) && !trustRemote {
 		return "", fmt.Errorf("%w: 模型仓库 %s 不在已核验的 Qwen4 原生视觉白名单内，禁止开启 vision_mode", ErrBadRequest, modelID)
 	}
-	script, err := runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
-		CardStart:          started,
-		ModelID:            modelID,
-		Port:               port,
-		MaxModelLen:        maxLen,
-		SelectedQuant:      quant,
-		Packages:           pkgs,
-		HFEndpoint:         hfEndpoint,
-		HFToken:            hfToken,
-		ToolCallParser:     toolParser,
-		ReasoningParser:    reasoningParser,
-		TrustRemoteCode:    trustRemote,
-		EstimatedDiskGB:    estimateRequiredDiskGB(recipe, mergedParams),
-		KVCacheDtype:       extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_dtype", ""),
-		SpecMode:           extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
-		SpecDraftNMax:      specDraftNMax,
-		FlashInferAutotune: extractStringParam(mergedParams, recipe.WorkflowJSON, "flashinfer_autotune", ""),
-		MaxNumSeqs:         extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
-		MoEBackend:         extractStringParam(mergedParams, recipe.WorkflowJSON, "moe_backend", ""),
-		VisionMode:         visionMode,
-	})
-	if err != nil {
-		return "", err
-	}
-	if util, ok := parseExplicitVLLMMemUtil(mergedParams, recipe.WorkflowJSON); ok {
-		formatted := strconv.FormatFloat(util, 'f', -1, 64)
-		anchor := fmt.Sprintf("export NEXUS_VLLM_PORT=\"%d\"\n", port)
-		if strings.Contains(script, anchor) {
-			script = strings.Replace(script, anchor, anchor+fmt.Sprintf("export NEXUS_VLLM_GPU_MEM_UTIL=\"%s\"\n", formatted), 1)
+	explicitMemUtil, hasExplicitMemUtil := parseExplicitVLLMMemUtil(mergedParams, recipe.WorkflowJSON)
+	autoMemUtilFallback := 0.0
+	if !hasExplicitMemUtil {
+		if autoUtil, ok := parseAutoTightVLLMMemUtil(mergedParams); ok {
+			autoMemUtilFallback = autoUtil
 		}
 	}
-	return script, nil
+	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
+		CardStart:            started,
+		ModelID:              modelID,
+		Port:                 port,
+		MaxModelLen:          maxLen,
+		SelectedQuant:        quant,
+		Packages:             pkgs,
+		HFEndpoint:           hfEndpoint,
+		HFToken:              hfToken,
+		ToolCallParser:       toolParser,
+		ReasoningParser:      reasoningParser,
+		TrustRemoteCode:      trustRemote,
+		EstimatedDiskGB:      estimateRequiredDiskGB(recipe, mergedParams),
+		KVCacheDtype:         extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_dtype", ""),
+		SpecMode:             extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
+		SpecDraftNMax:        specDraftNMax,
+		FlashInferAutotune:   extractStringParam(mergedParams, recipe.WorkflowJSON, "flashinfer_autotune", ""),
+		MaxNumSeqs:           extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
+		MoEBackend:           extractStringParam(mergedParams, recipe.WorkflowJSON, "moe_backend", ""),
+		VisionMode:           visionMode,
+		GPUMemoryUtilization: explicitMemUtil,
+		AutoMemUtilFallback:  autoMemUtilFallback,
+	})
 }
 
 // GGUFAdapter 负责 llama-server GGUF 量化推理引擎脚本渲染。
@@ -148,6 +146,7 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		SpecDraftNMax:   specDraftNMax,
 		NCPUMoE:         extractStringParam(mergedParams, recipe.WorkflowJSON, "n_cpu_moe", ""),
 		TotalLayers:     modelTotalLayers(strings.ToLower(strings.TrimSpace(modelID))),
+		HostOffloadMiB:  modelGGUFHostOffloadMiB(recipe, mergedParams, quantTag),
 		MMProj:          extractStringParam(mergedParams, recipe.WorkflowJSON, "mmproj", ""),
 		UncensoredLoRA:  extractStringParam(mergedParams, recipe.WorkflowJSON, "uncensored_lora", ""),
 	})
@@ -178,6 +177,7 @@ func (StrataAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 		CompanionRepo:   extractStringParam(mergedParams, recipe.WorkflowJSON, "companion_repo", ""),
 		Port:            port,
 		CtxSize:         ctxSize,
+		ParallelSlots:   parseStrataParallelSlots(mergedParams, recipe.WorkflowJSON),
 		KVCacheType:     extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_type", ""),
 		LowRAMMode:      extractStringParam(mergedParams, recipe.WorkflowJSON, "low_ram_mode", "auto"),
 		SpecMode:        extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", "auto"),

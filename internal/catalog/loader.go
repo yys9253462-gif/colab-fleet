@@ -452,7 +452,7 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		{"model-hy41-flash-155b-uncensored-strata", CategoryUncensored, "hy4", "estimated"},
 		{"model-ling-32-air-104b-strata", CategoryLLM, "ling32", "measured"},
 		{"model-deepseek-v41-flash-763b-strata", CategoryLLM, "dsv41", "measured"},
-		{"model-deepseek-v41-flash-763b-uncensored-strata", CategoryUncensored, "dsv41", "estimated"},
+		{"model-deepseek-v41-flash-763b-uncensored-strata", CategoryUncensored, "dsv41", "measured"},
 	} {
 		spec, ok := cat.Get(st.id)
 		if !ok || spec.Category != st.cat || spec.Workflow.Engine != string(EngineStrata) || spec.Workflow.StrataFamily != st.family {

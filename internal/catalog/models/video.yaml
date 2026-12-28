@@ -139,6 +139,7 @@ models:
       health_path: "/health"
       frames: 49
       fps: 24
+      steps: 30
       l4_tier_status: "ready"
       l4_speed_source: "estimated"
       l4_speed_label: "L4 估算：49 帧 24fps CPU 卸载约 70~110s（估算单路）"
@@ -149,6 +150,7 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"}
       - {key: "frames", label: "生成帧数", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "steps", label: "去噪步数", type: "number", default: 30}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-kandinsky5-t2v-lite"
     name: "Kandinsky-5.0 T2V Lite（2026-10 轻快 5 秒高清视频）"
@@ -171,6 +173,7 @@ models:
       health_path: "/health"
       frames: 49
       fps: 24
+      steps: 30
       l4_tier_status: "ready"
       l4_speed_source: "estimated"
       l4_speed_label: "L4 估算：49 帧 768×512 轻快出片约 45~75s（估算单路）"
@@ -182,6 +185,7 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"}
       - {key: "frames", label: "生成帧数", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "steps", label: "去噪步数", type: "number", default: 30}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-ltx-video-2b"
     name: "LTX-Video 2B（173万下极速轻量视频）"
@@ -204,6 +208,7 @@ models:
       health_path: "/health"
       frames: 49
       fps: 24
+      steps: 30
       l4_tier_status: "ready"
       l4_speed_source: "estimated"
       l4_speed_label: "L4 估算：49 帧 24fps 极速出片约 25~45s（估算单路）"
@@ -215,6 +220,7 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Lightricks/LTX-Video"}
       - {key: "frames", label: "生成帧数", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "steps", label: "去噪步数", type: "number", default: 30}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan21-t2v-13b"
     name: "Wan2.1 T2V-1.3B（24G 轻量入门文生视频）"
@@ -237,6 +243,7 @@ models:
       health_path: "/health"
       frames: 49
       fps: 16
+      steps: 30
       l4_tier_status: "ready"
       l4_speed_source: "estimated"
       l4_speed_label: "L4 估算：49 帧 16fps 轻量出片约 40~65s（估算单路）"
@@ -247,4 +254,5 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"}
       - {key: "frames", label: "生成帧数", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 16}
+      - {key: "steps", label: "去噪步数", type: "number", default: 30}
       - {key: "port", label: "服务端口", type: "number", default: 8200}

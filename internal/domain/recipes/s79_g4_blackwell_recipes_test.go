@@ -212,7 +212,7 @@ func TestS80FailureDiagnosticsAndRootCausePreservation(t *testing.T) {
 
 // TestS81VLLMEmptyCardTight90To92GuardAlignment 验证前后端 92% 安全红线统一：
 // 1. 空卡 G4（95.59 GB）部署 800K 无审查 Qwen4（87.01 GB，处于 90%=86.03 与 92%=87.94 之间）无需强制覆盖即可直接放行，
-//    并自动在渲染脚本注入 NEXUS_VLLM_GPU_MEM_UTIL="0.95" 避免远端撞 0.90 默认池；
+//    并自动在渲染脚本注入 NEXUS_VLLM_AUTO_MEM_UTIL="0.95"（新版动态可扩展缓存跳过封顶，旧版静态池兜底提池）；
 // 2. 超过 92% 红线（如 1M 上下文）、显式压低 gpu_memory_utilization 或同卡已有占用时，仍严格触发 ErrVRAMBlocked 防爆。
 func TestS81VLLMEmptyCardTight90To92GuardAlignment(t *testing.T) {
 	ctx := context.Background()
@@ -259,8 +259,11 @@ func TestS81VLLMEmptyCardTight90To92GuardAlignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(script, `NEXUS_VLLM_GPU_MEM_UTIL="0.95"`) {
-		t.Fatal("空卡 90%%~92%% 紧凑部署脚本应透传 NEXUS_VLLM_GPU_MEM_UTIL=\"0.95\"")
+	if !strings.Contains(script, `NEXUS_VLLM_AUTO_MEM_UTIL="0.95"`) {
+		t.Fatal("空卡 90%%~92%% 紧凑部署脚本应透传 NEXUS_VLLM_AUTO_MEM_UTIL=\"0.95\"")
+	}
+	if strings.Contains(script, `export NEXUS_VLLM_GPU_MEM_UTIL=`) {
+		t.Fatal("空卡自动提池不得冒充用户显式导出 NEXUS_VLLM_GPU_MEM_UTIL")
 	}
 
 	// 2. 超过 92% 红线（1M 上下文）必须依然硬拦

@@ -468,19 +468,14 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("核对开卡时间失败: %w", err)
 	}
-	reconfigRenderParams, autoBoosted := withAutoTightVLLMMemUtil(guardUsable, maxFloat(0, guardNode.OccupiedVRAMGB), requiredVRAMGB, rec, mergedParams, req.ForceOverride)
-	if autoBoosted {
-		// 同步回写生效显存池比例至 mergedParams，避免后续自有主机容量核算按 0.90 误把 5% 差值记为非本站外部程序占用。
-		mergedParams = reconfigRenderParams
-	}
 	strataAutoLowRAM := false
 	strataAutoLowRAMNote := ""
-	if strataParams, autoLow, ramNote := withAutoStrataLowRAM(guardNode, rec, reconfigRenderParams); autoLow {
-		reconfigRenderParams = strataParams
+	if strataParams, autoLow, ramNote := withAutoStrataLowRAM(guardNode, rec, mergedParams); autoLow {
 		mergedParams = strataParams
 		strataAutoLowRAM = true
 		strataAutoLowRAMNote = ramNote
 	}
+	reconfigRenderParams, autoBoosted := withAutoTightVLLMMemUtil(guardUsable, maxFloat(0, guardNode.OccupiedVRAMGB), requiredVRAMGB, rec, mergedParams, req.ForceOverride)
 	script, err := RenderDeployScriptWithEnv(rec, reconfigRenderParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 重新渲染启动脚本失败: %v", ErrBadRequest, err)
@@ -492,9 +487,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	}
 	if autoBoosted {
 		if requiredVRAMGB > guardUsable*vllmTightAutoMemUtil {
-			logs = append(logs, fmt.Sprintf("[%s] [显存提示] 强制覆盖重配预计显存 %.2f GB 超出空卡 95%%（%.2f GB），已自动将 vLLM 显存池封顶提升至 0.95 并落库", core.UTCNowISO(), requiredVRAMGB, guardUsable*vllmTightAutoMemUtil))
+			logs = append(logs, fmt.Sprintf("[%s] [显存提示] 强制覆盖重配预计显存 %.2f GB 超出空卡 95%%（%.2f GB），动态可扩展缓存引擎将自动满额利用空闲显存，旧版静态池引擎将自动提池至 0.95", core.UTCNowISO(), requiredVRAMGB, guardUsable*vllmTightAutoMemUtil))
 		} else {
-			logs = append(logs, fmt.Sprintf("[%s] [显存调优] 空卡 vLLM 重配处于紧凑区，已自动将 gpu_memory_utilization 提升至 0.95 并同步落库", core.UTCNowISO()))
+			logs = append(logs, fmt.Sprintf("[%s] [显存调优] 空卡 vLLM 重配处于紧凑区，动态可扩展缓存引擎将自动满额利用空闲显存，旧版静态池引擎将自动提池至 0.95", core.UTCNowISO()))
 		}
 	}
 	if strataAutoLowRAM {

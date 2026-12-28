@@ -130,7 +130,7 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
     sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", cmd)
     lcmd = tolower(cmd)
     # 全部路径（含监听 PID、PID 文件与进程正则）统一优先执行训练与守护进程黑名单校验，绝不误杀系统或训练进程。
-    if (lcmd ~ /(nexus_train_job|voice_train[.]py)/ || lcmd ~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd|nginx|caddy|apache2|httpd|dockerd|containerd|systemd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
+    if (lcmd ~ /(nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|\/(nexus_train|colab-nexus\/train|colab-nexus-train-[0-9]+)\/train-)/ || lcmd ~ /(^|[\/[:space:]])(sshd|jupyter([-a-z0-9_]*)?|ipykernel([_a-z0-9]*)?|colab[-_]fileshim|colab[-_]kernel[-_]launcher|google[-_]guest[-_]agent|google[-_]osconfig[-_]agent|google[-_]fluentd|nginx|caddy|apache2|httpd|dockerd|containerd|systemd)([[:space:]:]|$)|(^|[[:space:]])\/(opt\/google|datalab)\/|-m[[:space:]]+(ipykernel|jupyter|colab_kernel_launcher)([._[:space:]]|$)/) {
       next
     }
     matched = 0
@@ -273,9 +273,12 @@ __NEXUS_SHM_CLEAN__
     "${NEXUS_RUN_DIR}/nexus_gguf_weight_bytes_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/comfy_paths_${NEXUS_CLEAN_PORT}.yaml" \
     "${NEXUS_RUN_DIR}/nexus_comfy_${NEXUS_CLEAN_PORT}.log" 2>/dev/null || true
+  _nexus_had_noglob=0
+  case "$-" in *f*) _nexus_had_noglob=1; set +f ;; esac
   for _sgl_f in "${NEXUS_RUN_DIR}"/sgl_*_"${NEXUS_CLEAN_PORT}".yaml; do
     [ ! -L "$_sgl_f" ] && [ -f "$_sgl_f" ] && [ -O "$_sgl_f" ] && rm -f -- "$_sgl_f" 2>/dev/null || true
   done
+  [ "$_nexus_had_noglob" = "1" ] && set -f || true
   for _cd in "${NEXUS_RUN_DIR}/comfy_out_${NEXUS_CLEAN_PORT}" "${NEXUS_RUN_DIR}/comfy_tmp_${NEXUS_CLEAN_PORT}"; do
     [ ! -L "$_cd" ] && [ -d "$_cd" ] && [ -O "$_cd" ] && rm -rf -- "$_cd" 2>/dev/null || true
   done

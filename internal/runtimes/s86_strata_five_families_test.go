@@ -189,7 +189,7 @@ e_a, s_a, _, _, _ = rns["select_strata_files"](dsv_atomic, variant="GSQ-RCO-IQ1_
 assert e_a.endswith("IQ1_M-00001-of-00007.gguf") and len(s_a) == 7
 assert not any("Engram-Q2_K" in x or "DSpark" in x for x in s_a)
 
-# 2C. /dev/shm 智能分载规划：5分片与7分片均优先挑最大两片可分载路由专家，绝不搬首片与103G Engram
+# 2C. /dev/shm 智能分载规划（含 Engram 页缓存保护）：盘足 >=12 GiB 优先全落盘不分载，真缺盘时最小必要分载且绝不搬首片与 103G Engram
 gib = 1024 ** 3
 sz_5 = {
     "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf": int(0.01 * gib),
@@ -200,16 +200,12 @@ sz_5 = {
     "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf": int(103.0 * gib),
     "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf": int(7.92 * gib),
 }
-# 根盘 235 GiB 时搬最大 1 片即可保留 64 GiB 余量，节省 22.9 GiB 内存给 Engram 页缓存
-off5_1, disk5_1 = rns["plan_shm_offload"](dsv_ista, sz_5, int(235 * gib), int(87 * gib), int(174 * gib))
-assert off5_1 == ["DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00004-of-00005.gguf"], off5_1
-assert "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" in disk5_1
-# 根盘 200 GiB 较紧时自动搬最大 2 片保足 30 GiB 安全余量
+# 根盘 235 GiB（全落盘后仍余 27.37 GiB >= 12 GiB）时优先全落盘不分载，保护 103G Engram 页缓存
+off5_full, disk5_full = rns["plan_shm_offload"](dsv_ista, sz_5, int(235 * gib), int(87 * gib), int(174 * gib))
+assert off5_full == [] and "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" in disk5_full, off5_full
+# 根盘 200 GiB 真缺盘（差 7.63 GiB，目标余 12 GiB）时最小必要分载 1 片即可（余 15.28 GiB），绝不搬 2 片饿死 Engram
 off5, disk5 = rns["plan_shm_offload"](dsv_ista, sz_5, int(200 * gib), int(87 * gib), int(174 * gib))
-assert set(off5) == {
-    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00004-of-00005.gguf",
-    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00005-of-00005.gguf",
-}, off5
+assert off5 == ["DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00005-of-00005.gguf"], off5
 assert "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" in disk5
 # 磁盘非常充裕（400 GiB）时不触发分载
 off_none, _ = rns["plan_shm_offload"](dsv_ista, sz_5, int(400 * gib), int(87 * gib), int(174 * gib))
@@ -224,11 +220,9 @@ sz_7 = {
     "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00006-of-00007.gguf": int(29.88 * gib),
     "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00007-of-00007.gguf": int(21.54 * gib),
 }
+# 7 分片 205 GiB 真缺盘时仅搬最省内存的 1 片（29.88 GiB，盘余 19.3 GiB >= 12 GiB），绝不搬 2 片吃掉 61 GiB RAM
 off7, disk7 = rns["plan_shm_offload"](s_a, sz_7, int(205 * gib), int(87 * gib), int(174 * gib))
-assert set(off7) == {
-    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00004-of-00007.gguf",
-    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00005-of-00007.gguf",
-}, off7
+assert off7 == ["DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00006-of-00007.gguf"], off7
 assert "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00007.gguf" in disk7
 
 # 2D. 三大家族 profiler 实跑：hy4 / ling32 / dsv41

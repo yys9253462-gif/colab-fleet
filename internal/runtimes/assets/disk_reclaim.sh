@@ -180,20 +180,89 @@ model_roots = [
     Path("/tmp/nexus_strata_models"),
 ]
 if my_uid is not None:
-    model_roots.append(Path(f"/tmp/colab-nexus-strata-models-{my_uid}"))
+    model_roots.extend([
+        Path(f"/tmp/colab-nexus-mm-models-{my_uid}"),
+        Path(f"/tmp/colab-nexus-gguf-models-{my_uid}"),
+        Path(f"/tmp/colab-nexus-strata-models-{my_uid}"),
+    ])
 resolved_roots = {r for root in model_roots if _is_owned_dir(root) and (r := _safe_res(root)) is not None}
 
-# 估算当前目标模型已缓存字节数，避免已命中缓存的大模型被误判缺盘。
+# 估算当前目标模型已缓存字节数（兼容新版 huggingface_hub 顶层共享 hub/blobs/<xx>/<hash> 软链架构），避免已命中缓存的大模型被误判缺盘。
+hf_hub_res = _safe_res(hf_hub)
+hf_shared_blobs_res = _safe_res(hf_hub / "blobs") if _is_owned_dir(hf_hub / "blobs") else None
+
+def _hf_repo_cached_bytes(repo_dir):
+    tot = _tree_bytes(repo_dir)
+    if hf_shared_blobs_res is None:
+        return tot
+    seen_targets = set()
+    blobs_d = repo_dir / "blobs"
+    if _is_owned_dir(blobs_d):
+        with contextlib.suppress(OSError):
+            for entry in blobs_d.iterdir():
+                if not entry.is_symlink():
+                    continue
+                tgt = _safe_res(entry)
+                if tgt is None or tgt in seen_targets:
+                    continue
+                if os.path.commonpath([str(hf_shared_blobs_res), str(tgt)]) != str(hf_shared_blobs_res):
+                    continue
+                if _is_owned_reg(tgt):
+                    seen_targets.add(tgt)
+                    tot += tgt.lstat().st_size
+    return tot
+
+def _gc_orphan_hf_shared_blobs():
+    """仅回收不再被任何存活 HF 仓库目录（models--*/datasets--*/spaces--*）引用的孤儿共享 blob，绝不伤害当前或共存模型缓存。"""
+    if hf_hub_res is None or not _is_owned_dir(hf_hub / "blobs"):
+        return 0
+    s_blobs = _safe_res(hf_hub / "blobs")
+    if s_blobs is None or s_blobs.parent != hf_hub_res:
+        return 0
+    live = set()
+    with contextlib.suppress(OSError):
+        for rd in hf_hub.iterdir():
+            if not _is_owned_dir(rd) or not rd.name.startswith(("models--", "datasets--", "spaces--")):
+                continue
+            bd = rd / "blobs"
+            if not _is_owned_dir(bd):
+                continue
+            for entry in bd.iterdir():
+                if entry.is_symlink():
+                    tgt = _safe_res(entry)
+                    if tgt is not None and os.path.commonpath([str(s_blobs), str(tgt)]) == str(s_blobs):
+                        live.add(tgt)
+    freed = 0
+    for root_d, _, files in os.walk(str(s_blobs), followlinks=False):
+        for fn in files:
+            if fn.endswith((".incomplete", ".lock")):
+                continue
+            fp = Path(root_d, fn)
+            if not _is_owned_reg(fp):
+                continue
+            fp_res = _safe_res(fp)
+            if fp_res is None or fp_res in live:
+                continue
+            with contextlib.suppress(OSError):
+                sz = fp.lstat().st_size
+                fp.unlink()
+                freed += sz
+    return freed
+
 existing_bytes = 0
 protected = set()
+if hf_shared_blobs_res is not None:
+    protected.add(hf_shared_blobs_res)
 for root in model_roots:
     if not _is_owned_dir(root):
         continue
+    r_res = _safe_res(root)
+    is_hf_hub = (hf_hub_res is not None and r_res == hf_hub_res)
     for cand_name in filter(None, {slug, hf_dir_name}):
         cd = root / cand_name
         if _is_owned_dir(cd) and (r := _safe_res(cd)) is not None:
             protected.add(r)
-            existing_bytes += _tree_bytes(cd)
+            existing_bytes += (_hf_repo_cached_bytes(cd) if is_hf_hub else _tree_bytes(cd))
 
 def _protect_path_under_roots(raw_path):
     cand = _safe_res(raw_path) if raw_path else None
@@ -340,7 +409,7 @@ for pkg_cache in _pkg_cands:
             free_bytes = shutil.disk_usage(str(probe_path)).free
             print(f"[磁盘预检] 已清理临时工具缓存 {pkg_cache.name}（约 {sz / (1024 ** 3):.1f} GB），现剩 {free_bytes / (1024 ** 3):.1f} GB", flush=True)
 
-# 2. 按最旧优先安全清理同分区非当前、非活跃、未持锁的旧模型缓存目录。
+# 2. 按最旧优先安全清理同分区非当前、非活跃、未持锁的旧模型缓存目录（HF Hub 仅允许清理 models--*/datasets--*/spaces--*，严禁整删共享 blobs/.locks 系统目录）。
 if free_bytes < need_threshold:
     cands = []
     for root in model_roots:
@@ -349,26 +418,38 @@ if free_bytes < need_threshold:
         r_res = _safe_res(root)
         if r_res is None:
             continue
+        is_hf_hub = (hf_hub_res is not None and r_res == hf_hub_res)
         with contextlib.suppress(OSError):
             for d in root.iterdir():
                 if not _is_owned_dir(d):
+                    continue
+                if is_hf_hub and not d.name.startswith(("models--", "datasets--", "spaces--")):
                     continue
                 d_res = _safe_res(d)
                 if d_res is None or d_res.parent != r_res or d_res in protected:
                     continue
                 if d.lstat().st_dev != target_dev or _is_locked(d):
                     continue
-                cands.append((d.lstat().st_mtime, d))
+                cands.append((d.lstat().st_mtime, d, is_hf_hub))
     cands.sort(key=lambda item: item[0])
-    for _, old_dir in cands:
+    removed_hf_repo = False
+    for _, old_dir, is_hf_repo in cands:
         if free_bytes >= need_threshold:
             break
         if _is_locked(old_dir):
             continue
-        sz = _tree_bytes(old_dir)
+        sz = _hf_repo_cached_bytes(old_dir) if is_hf_repo else _tree_bytes(old_dir)
         shutil.rmtree(old_dir, ignore_errors=True)
+        if is_hf_repo:
+            removed_hf_repo = True
+            _gc_orphan_hf_shared_blobs()
         free_bytes = shutil.disk_usage(str(probe_path)).free
         print(f"[磁盘预检] 已回收旧模型缓存 {old_dir.name}（约 {sz / (1024 ** 3):.1f} GB），现剩 {free_bytes / (1024 ** 3):.1f} GB", flush=True)
+    if free_bytes < need_threshold and not removed_hf_repo:
+        orphan_freed = _gc_orphan_hf_shared_blobs()
+        if orphan_freed > 0:
+            free_bytes = shutil.disk_usage(str(probe_path)).free
+            print(f"[磁盘预检] 已清理无引用的孤儿共享权重对象（约 {orphan_freed / (1024 ** 3):.1f} GB），现剩 {free_bytes / (1024 ** 3):.1f} GB", flush=True)
 
 if free_bytes < need_threshold:
     print(f"[磁盘预检] 磁盘空间不足拦截：模型预计尚需约 {need_threshold / (1024 ** 3):.1f} GB（标称 {req_gb:.1f} GB），自动回收旧缓存后云卡仍仅剩 {free_bytes / (1024 ** 3):.1f} GB，已提前中止避免爆盘。", file=sys.stderr, flush=True)

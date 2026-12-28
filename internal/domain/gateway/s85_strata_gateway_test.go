@@ -100,15 +100,18 @@ func TestS85StrataUpstreamPayloadSanitizationAndReasoningPreservation(t *testing
 		t.Errorf("标准 temperature 应保留 0.6，实际=%#v", payloadOn["temperature"])
 	}
 
-	// 场景 B：关闭思考 → reasoning_budget_tokens=0 且无 chat_template_kwargs
+	// 场景 B：关闭思考 → reasoning_effort="none" 且绝不发 reasoning_budget_tokens=0（Strata 将 0 视为不限预算）
 	payloadOff := map[string]any{
 		"model":    "NemoChonk-Nano-95B",
 		"messages": []any{map[string]any{"role": "user", "content": "你好"}},
 		"thinking": map[string]any{"type": "disabled"},
 	}
 	ApplyTuningToChatPayloadWithEngine(payloadOff, nil, "strata")
-	if got, ok := payloadOff["reasoning_budget_tokens"].(int); !ok || got != 0 {
-		t.Errorf("Strata 关闭思考应映射为 reasoning_budget_tokens=0，实际=%#v", payloadOff["reasoning_budget_tokens"])
+	if got, ok := payloadOff["reasoning_effort"].(string); !ok || got != "none" {
+		t.Errorf("Strata 关闭思考应映射为 reasoning_effort=\"none\"，实际=%#v", payloadOff["reasoning_effort"])
+	}
+	if _, exists := payloadOff["reasoning_budget_tokens"]; exists {
+		t.Errorf("Strata 关闭思考严禁下发 reasoning_budget_tokens=0，实际=%#v", payloadOff["reasoning_budget_tokens"])
 	}
 	if _, exists := payloadOff["chat_template_kwargs"]; exists {
 		t.Errorf("Strata 关闭思考不应携带 chat_template_kwargs")

@@ -20,6 +20,7 @@ models:
       port: 8000
       kv_cache_dtype: "auto"
       max_model_len: 16384
+      max_num_seqs: 64
       spec_mode: "mtp"
       spec_draft_n_max: 2
       flashinfer_autotune: "fast_start"
@@ -32,6 +33,7 @@ models:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen4-35B-A3B-FP8"}
       - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "auto", options: ["auto", "fp8", "nvfp4"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "max_num_seqs", label: "最大并发序列数（防 Mamba 超块）", type: "number", default: 64}
       - {key: "spec_mode", label: "原生投机解码（MTP）", type: "select", default: "mtp", options: ["mtp", "auto", "off"]}
       - {key: "spec_draft_n_max", label: "MTP 单步预测词元数", type: "number", default: 2}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}

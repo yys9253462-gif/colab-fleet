@@ -240,8 +240,8 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		p = cacheLayout{fullBytesPerToken: 60000}
 	case "ista-daslab/deepseek-v4.1-flash-1214-gsq-rco-gguf",
 		"atomicchat/deepseek-v4.1-flash-1214-uncensored-gsq-rco-gguf":
-		// Strata DeepSeek-V4.1-Flash-1214 763.2B MLA 注意力（F16 口径约 78 KB/词元，配合 int8 32K 约 1.28 GiB）。
-		p = cacheLayout{fullBytesPerToken: 78000}
+		// Strata DeepSeek-V4.1-Flash-1214 763.2B 真实 MLA 压缩 KV（F16 基准 1850 字节/词元，int8 0.55 下 32K≈0.03 GiB、400K≈0.39 GiB、400K×2≈0.78 GiB、1M≈0.99 GiB）。
+		p = cacheLayout{fullBytesPerToken: 1850}
 	default:
 		return cacheLayout{}, false
 	}
@@ -256,13 +256,28 @@ func modelGGUFHostOffloadBytes(repo, upperTag string) uint64 {
 	}
 	switch upperTag {
 	case "IQ1_M", "IQ1_S", "UD-IQ1_M", "UD-IQ1_S", "IQ2_XXS", "Q2_K", "Q2_K_XL",
-		"IQ3_XXS", "IQ3_S", "Q3_K_XL", "IQ4_XS", "IQ4_NL", "Q4_K_S", "Q4_K_M", "Q4_K_XL", "UD-Q4_K_XL":
+		"IQ3_XXS", "IQ3_S", "Q3_K_XL", "IQ4_XS", "UD-IQ4_XS", "IQ4_NL", "UD-IQ4_NL",
+		"Q4_K_S", "UD-Q4_K_S", "Q4_K_M", "UD-Q4_K_M", "Q4_K_XL", "UD-Q4_K_XL":
 		return 11520258240 // 10.7291 GiB（00002-of-00002 PLE 词表）
-	case "Q5_K", "Q5_K_M", "Q5_K_S":
+	case "Q5_K", "Q5_K_M", "UD-Q5_K_M", "Q5_K_S":
 		return 15360344256 // 14.3054 GiB
 	default:
 		return 0
 	}
+}
+
+// modelGGUFHostOffloadMiB 返回已知默认驻留系统内存而不占显存的分片体积（MiB，向下取整），
+// 透传给远端 gguf_vram_guard.sh 在评估 --n-cpu-moe auto、投机草稿、双槽与视觉投影显存余量时扣除。
+func modelGGUFHostOffloadMiB(rec RecipeOut, params map[string]any, quantTag string) int {
+	repo, tag, diskBytes, ok := resolveGGUFWeightBytes(rec, params, quantTag)
+	if !ok {
+		return 0
+	}
+	offload := modelGGUFHostOffloadBytes(repo, tag)
+	if offload == 0 || offload >= diskBytes {
+		return 0
+	}
+	return int(offload >> 20)
 }
 
 func resolveGGUFWeightBytes(rec RecipeOut, params map[string]any, quantTag string) (repo, upperTag string, diskBytes uint64, ok bool) {

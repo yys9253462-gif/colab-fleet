@@ -192,6 +192,7 @@ if [[ ! -d "$NEXUS_QWEN4_DIR" || "$NEXUS_QWEN4_DIR" == *$'\n'* ]]; then
   exit 1
 fi
 # vLLM 的 auto 会按模型架构切回原生 Qwen4 编码器，需要同时指定 hf 模式和本地模板。
+NEXUS_VLLM_TEXT_ONLY="1"
 NEXUS_VLLM_TOKENIZER_ARGS=(--tokenizer "$NEXUS_QWEN4_DIR" --tokenizer-mode hf
   --chat-template "$NEXUS_QWEN4_DIR/chat_template.jinja" --language-model-only)
 echo "[分词器预检] Qwen4 兼容分词器、中文编解码和对话模板检查通过（文本模式）。"

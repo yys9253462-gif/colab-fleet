@@ -39,14 +39,14 @@ models:
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "q8_0", options: ["q8_0", "int8", "q4_0", "fp16", "auto"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "q8_0", options: ["q8_0", "q4_0", "bf16"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "off", options: ["off", "auto", "dmtp5"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-nemochonk-nano-95b-uncensored-strata"
     name: "NemoChonk Nano 95B-A7B 去审查 Strata（CHiPS 消融版 · L4 整卡独占）"
     category: "uncensored"
-    description: "NemoChonk Nano 95B-A7B 去审查消融版（CHiPS-Compact 压缩档），复用官方 strata-engine 分词器与草稿伴生仓，免门禁直拉；常规模式需 38 GiB 内存、低内存模式可降至 31 GiB，无外置查表文件，L4 估算 45～60 词元/秒，需整卡独占运行。"
+    description: "NemoChonk Nano 95B-A7B 去审查消融版（Compact 压缩档 35.53 GiB），主仓已自带逐字节一致的分词器与 DMTP5 草稿文件，免重复拉取伴生仓；常规模式需 38 GiB 内存、低内存模式可降至 31 GiB，无外置查表文件，L4 估算 45～60 词元/秒，需整卡独占运行。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 20.4
     estimated_disk_gb: 43
@@ -63,18 +63,17 @@ models:
       port: 8000
       health_path: "/health"
       strata_family: "nemochonk"
-      strata_variant: "CHiPS-Compact"
-      companion_repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"
+      strata_variant: "Compact"
       min_ram_gb: 38
       low_ram_min_gb: 31
-      companion_disk_gb: 1.5
+      companion_disk_gb: 0
       table_disk_gb: 0
       ctx_size: 32768
       kv_cache_type: "q8_0"
       low_ram_mode: "auto"
       spec_mode: "off"
       l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算 45～60 词元/秒（去审查消融版，复用官方分词器与草稿伴生仓）"
+      l4_speed_label: "L4 估算 45～60 词元/秒（去审查消融版，主仓自带分词器与 DMTP5 草稿）"
       l4_ttft_label: "L4 估算首字 <0.5 秒"
       vram_ledger: "热专家池+常驻主干 18.6G + KV(32K q8_0 约 0.8G) + 开销 1.0G → L4 约 20.4G（常规内存 38G / 低内存 31G）"
       license_warning: "遵循 Mistral 5 Ecosystem Open-Weight License，请合规使用社区去审查消融权重"
@@ -82,7 +81,7 @@ models:
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "q8_0", options: ["q8_0", "int8", "q4_0", "fp16", "auto"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "q8_0", options: ["q8_0", "q4_0", "bf16"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "off", options: ["off", "auto", "dmtp5"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
@@ -124,14 +123,14 @@ models:
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "q8_0", "q4_0", "fp16", "auto"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "on", "off", "mtp", "dflash2"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-qwen38-flash-next-125b-uncensored-strata"
     name: "Qwen3.8-Flash-Next 125B 去审查 Strata（GSQ-RCO 社区消融版）"
     category: "uncensored"
-    description: "通义千问 3.8 Flash Next 125B 社区去审查消融 Strata 版（SC117 GSQ-RCO IQ2_XS，含 28.8 GB 外置查表与 7.5 GB 伴生组件，总磁盘约 78 GB）。A100/G4 估算 55～95 词元/秒，常规模式需 46 GiB 内存；L4-24GB 可自动切换低内存模式（最低 28 GiB），需整卡独占运行。"
+    description: "通义千问 3.8 Flash Next 125B 社区去审查消融 Strata 版（SC117 GSQ-RCO IQ2_XS，含 26.8 GiB 外置查表与 0.77 GiB strata/rt 运行时草稿目录，自动跳过无用 mtp-*.gguf，总磁盘约 70 GB）。A100/G4 估算 55～95 词元/秒，常规模式需 46 GiB 内存；L4-24GB 可自动切换低内存模式（最低 28 GiB），需整卡独占运行。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 34.0
     estimated_disk_gb: 78
@@ -151,7 +150,7 @@ models:
       strata_variant: "IQ2_XS"
       min_ram_gb: 46
       low_ram_min_gb: 28
-      companion_disk_gb: 7.5
+      companion_disk_gb: 0.8
       table_disk_gb: 28.8
       ctx_size: 32768
       kv_cache_type: "int8"
@@ -166,7 +165,7 @@ models:
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "q8_0", "q4_0", "fp16", "auto"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "on", "off", "mtp", "dflash2"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
@@ -293,14 +292,14 @@ models:
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "strata-engine/Ling-3.2-Air-Strata"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "q8_0", "fp16", "auto"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "mtp", "off"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-deepseek-v41-flash-763b-strata"
     name: "DeepSeek-V4.1-Flash-1214 763B Strata（G4 实测 35~42 词元/秒 · 单卡巨兽）"
     category: "llm"
-    description: "G4-Blackwell-96GB 单卡真机实测 35.0～42.3 词元/秒、热首字 0.90 秒（DSpark-3 接受率 53%～70%，87.5% 专家驻显存、12.5% 驻内存零读盘）。深度求索 DeepSeek-V4.1-Flash-1214 763.2B 超大稀疏旗舰 Strata 专调版（ISTA-DASLab GSQ-RCO-IQ1_S 五分片 96.7 GiB + Engram-IQ4_NL 查表 103.0 GiB + DSpark-3 草稿 7.9 GiB，MIT 自由商用），全量 217 GB，高内存云卡自动经 /dev/shm 分载路由分片，根盘仅落盘约 158 GB，常规需 145 GiB 内存，需 G4 整卡独占运行。"
+    description: "G4-Blackwell-96GB 单卡真机实测 35.0～42.3 词元/秒、热首字 0.90 秒（DSpark-3 接受率 53%～70%，87.5% 专家驻显存、12.5% 驻内存零读盘）。深度求索 DeepSeek-V4.1-Flash-1214 763.2B 超大稀疏旗舰 Strata 专调版（ISTA-DASLab GSQ-RCO-IQ1_S 五分片 96.7 GiB + Engram-IQ4_NL 查表 103.0 GiB + DSpark-3 草稿 7.9 GiB，MIT 自由商用），全量 208 GiB；磁盘充裕时优先全落盘保护 103G Engram 页缓存，盘紧时依赖 /dev/shm ≥ 75 GiB 自动分载路由分片使根盘实占约 158 GB，常规需 145 GiB 内存，需 G4 整卡独占运行。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 86.0
     estimated_disk_gb: 158
@@ -323,6 +322,7 @@ models:
       companion_disk_gb: 8.5
       table_disk_gb: 103.0
       ctx_size: 32768
+      parallel_slots: "1"
       kv_cache_type: "int8"
       low_ram_mode: "auto"
       spec_mode: "auto"
@@ -330,19 +330,20 @@ models:
       l4_speed_source: "measured"
       l4_speed_label: "G4-96GB 真机实测 35.0～42.3 词元/秒、热首字 0.90 秒（763B+103G Engram+DSpark-3，需 G4 整卡独占）"
       l4_ttft_label: "G4-96GB 真机实测首字 0.90～1.42 秒"
-      vram_ledger: "主干+热专家池 76.0G + DSpark-3 8.0G + KV/开销 2.0G → G4-96G 约 86.0G（常规内存 145G / /dev/shm 分载 ~60G，根盘实占 ~158G）"
+      vram_ledger: "主干+热专家池 76.0G + DSpark-3 8.0G + MLA KV(32K int8 约 0.03G / 400K×2 约 0.78G / 1M 约 0.99G) + 开销 2.0G → G4-96G 约 86.0G（常规内存 145G；盘足优先全落盘护 Engram 页缓存，盘紧按需 /dev/shm 分载根盘实占 ~158G）"
       packages: ["huggingface_hub"]
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "q8_0", "fp16", "auto"]}
+      - {key: "parallel_slots", label: "并发槽位（400K×2 仅多占 0.38 GiB 显存，可防止客户端后台标题生成阻塞主对话）", type: "select", default: "1", options: ["1", "2"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "dspark", "off"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-deepseek-v41-flash-763b-uncensored-strata"
-    name: "DeepSeek-V4.1-Flash-1214 763B 去审查 Strata（GSQ-RCO IQ1_M · 无审查巨兽）"
+    name: "DeepSeek-V4.1-Flash-1214 763B 去审查 Strata（G4 实测 29~42 词元/秒 · 无审查巨兽）"
     category: "uncensored"
-    description: "深度求索 DeepSeek-V4.1-Flash-1214 763.2B 社区去审查 Strata 专调版（AtomicChat GSQ-RCO-IQ1_M 七分片内嵌 103.0 GiB Engram-IQ4_NL，全量 216 GiB，MIT 协议）。在 G4-Blackwell-96GB 等大内存云卡自动经 /dev/shm 分载约 60.7 GiB 路由分片，默认关闭 DSpark 根盘实占约 158 GB，常规需 150 GiB 内存，需 G4 整卡独占运行。"
+    description: "G4-Blackwell-96GB 单卡真机实测 28.8～42.1 词元/秒、零思考首字 0.38～0.57 秒，支持 400K 双并发与 1M 满上下文。深度求索 DeepSeek-V4.1-Flash-1214 763.2B 社区去审查 Strata 专调版（AtomicChat GSQ-RCO-IQ1_M 七分片 216 GiB 内嵌 103.0 GiB Engram-IQ4_NL + 仓内自带 7.92 GiB DSpark 草稿接受率 56%～75.6%，仓库实占 216+8=224 GiB，伴生盘 0 GiB，MIT 协议）。磁盘充裕时优先全落盘保护 103 GiB Engram 页缓存，磁盘吃紧时依赖 /dev/shm ≥ 75 GiB 按需分载路由分片使根盘实占压至约 158 GB，常规需 150 GiB 内存，需 G4 整卡独占运行。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 86.0
     estimated_disk_gb: 158
@@ -365,20 +366,22 @@ models:
       companion_disk_gb: 0
       table_disk_gb: 103.0
       ctx_size: 32768
+      parallel_slots: "1"
       kv_cache_type: "int8"
       low_ram_mode: "auto"
-      spec_mode: "off"
+      spec_mode: "dspark"
       l4_tier_status: "large_gpu_only"
-      l4_speed_source: "estimated"
-      l4_speed_label: "G4-96GB 估算 22～38 词元/秒（763B 去审查 IQ1_M，需 G4 整卡独占）"
-      l4_ttft_label: "G4-96GB 估算首字 1.5～4.5 秒"
-      vram_ledger: "主干+热专家池 83.0G + KV(32K int8 约 1.0G) + 开销 2.0G → G4-96G 约 86.0G（常规内存 150G / /dev/shm 分载 ~60.7G，根盘实占 ~158G）"
+      l4_speed_source: "measured"
+      l4_speed_label: "G4-96GB 真机实测 28.8～42.1 词元/秒、零思考首字 0.38～0.57 秒，支持 400K 双并发与 1M 满上下文"
+      l4_ttft_label: "G4-96GB 真机实测零思考首字 0.38～0.57 秒"
+      vram_ledger: "主干+热专家池 76.0G + 仓内 DSpark 8.0G + MLA KV(32K int8 约 0.03G / 400K×2 约 0.78G / 1M 约 0.99G) + 开销 2.0G → G4-96G 约 86.0G（常规内存 150G；仓库实占 216+8=224 GiB，伴生 0G，盘足优先全落盘护 Engram 页缓存，盘紧需 /dev/shm ≥ 75 GiB 分载压至 ~158G）"
       license_warning: "遵循 MIT 协议，请合规使用社区去审查消融权重"
       packages: ["huggingface_hub"]
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF"}
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
-      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "q8_0", "fp16", "auto"]}
+      - {key: "parallel_slots", label: "并发槽位（400K×2 仅多占 0.38 GiB 显存，可防止客户端后台标题生成阻塞主对话）", type: "select", default: "1", options: ["1", "2"]}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
-      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "off", options: ["off", "dspark", "auto"]}
+      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "dspark", options: ["dspark", "auto", "off"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}

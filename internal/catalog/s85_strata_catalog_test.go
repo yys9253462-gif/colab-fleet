@@ -53,9 +53,9 @@ func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
 		},
 		"model-nemochonk-nano-95b-uncensored-strata": {
 			cat: CategoryUncensored, gpu: "L4-24GB", paramsB: 95.2, vram: 20.4, disk: 43,
-			family: "nemochonk", variant: "CHiPS-Compact",
-			repo: "Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata", companion: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
-			minRAM: 38, lowRAM: 31, compDisk: 1.5, tableDisk: 0,
+			family: "nemochonk", variant: "Compact",
+			repo: "Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata", companion: "",
+			minRAM: 38, lowRAM: 31, compDisk: 0, tableDisk: 0,
 			ctxSize: 32768, kvType: "q8_0", lowMode: "auto", specMode: "off",
 			speedSrc: "estimated", licenseSub: "Mistral 5 Ecosystem Open-Weight License",
 		},
@@ -71,7 +71,7 @@ func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
 			cat: CategoryUncensored, gpu: "A100-40GB", paramsB: 125.0, vram: 34.0, disk: 78,
 			family: "qwen38", variant: "IQ2_XS",
 			repo: "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF", companion: "",
-			minRAM: 46, lowRAM: 28, compDisk: 7.5, tableDisk: 28.8,
+			minRAM: 46, lowRAM: 28, compDisk: 0.8, tableDisk: 28.8,
 			ctxSize: 32768, kvType: "int8", lowMode: "auto", specMode: "auto",
 			speedSrc: "estimated", licenseSub: "Qwen Community License 1.0",
 		},
@@ -112,8 +112,8 @@ func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
 			family: "dsv41", variant: "GSQ-RCO-IQ1_M",
 			repo: "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF", companion: "",
 			minRAM: 150, lowRAM: 140, compDisk: 0, tableDisk: 103.0,
-			ctxSize: 32768, kvType: "int8", lowMode: "auto", specMode: "off",
-			speedSrc: "estimated", licenseSub: "MIT",
+			ctxSize: 32768, kvType: "int8", lowMode: "auto", specMode: "dspark",
+			speedSrc: "measured", licenseSub: "MIT",
 		},
 	}
 

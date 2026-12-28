@@ -133,8 +133,12 @@ func (s *Service) tryAcquireCircuitAttempt(nodeID string, probeTTL time.Duration
 	if nodeID == "" {
 		return circuitAttemptToken{}, true
 	}
+	const maxHalfOpenProbeTTL = 5 * time.Minute
 	if probeTTL <= 0 {
 		probeTTL = 30 * time.Second
+	} else if probeTTL > maxHalfOpenProbeTTL {
+		// 防止长超时配置（如 1800s/3600s）将半开单探针租约锁死数十分钟导致全节点 503 no_healthy_nodes。
+		probeTTL = maxHalfOpenProbeTTL
 	}
 	now := time.Now()
 	s.circuitMu.Lock()

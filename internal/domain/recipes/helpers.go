@@ -340,11 +340,15 @@ func maxFloat(a, b float64) float64 {
 	return b
 }
 
-// validateNoSensitiveParams 拦截通过开放 params 映射误传的敏感凭据键，防止明文落库 params_json 并随列表回显。
+// validateNoSensitiveParams 拦截通过开放 params 映射误传的敏感凭据键及平台内部保留键，防止明文落库 params_json 或外部伪造内部渲染信号。
 func validateNoSensitiveParams(params map[string]any) error {
 	for k := range params {
+		clean := strings.TrimSpace(k)
+		if strings.HasPrefix(strings.ToLower(clean), "__nexus_") {
+			return fmt.Errorf("%w: 参数 %q 属于平台内部保留字段，禁止通过外部请求传入", ErrBadRequest, clean)
+		}
 		if isSensitiveKey(k) {
-			return fmt.Errorf("%w: 参数 %q 属于敏感凭据字段，严禁通过 params 传入；如需配置访问令牌请使用专用安全字段", ErrBadRequest, strings.TrimSpace(k))
+			return fmt.Errorf("%w: 参数 %q 属于敏感凭据字段，严禁通过 params 传入；如需配置访问令牌请使用专用安全字段", ErrBadRequest, clean)
 		}
 	}
 	return nil
@@ -408,7 +412,7 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "low_ram_mode", []string{"auto", "on", "off"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "strata_family", []string{"nemochonk", "qwen38"}); err != nil {
+	if err := validateLlamaEnumParam(params, "strata_family", []string{"nemochonk", "qwen38", "hy4", "ling32", "dsv41"}); err != nil {
 		return err
 	}
 	if _, err := parseLlamaSpecDraftNMax(params, nil); err != nil {
@@ -453,7 +457,7 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "stream_chunked", []string{"on", "off"}); err != nil {
 		return err
 	}
-	if err := checkIntRange("max_num_seqs", 1, 64); err != nil {
+	if err := checkIntRange("max_num_seqs", 1, 1024); err != nil {
 		return err
 	}
 	return nil

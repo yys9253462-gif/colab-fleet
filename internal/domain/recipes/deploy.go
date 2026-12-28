@@ -250,20 +250,18 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	if req.ReplaceExisting {
 		deployOccupied = maxFloat(0, node.ReplaceOccupiedVRAMGB)
 	}
-	renderParams, autoBoosted := withAutoTightVLLMMemUtil(deployUsable, deployOccupied, requiredVRAMGB, rec, mergedParams, req.ForceOverride)
-	if autoBoosted {
-		// 将自动注入生效的 0.95 显存池比例同步回写 mergedParams，确保意图与 params_json 账实一致，防止自有主机误扣 5% 外部占用。
-		mergedParams = renderParams
-		if requiredVRAMGB > deployUsable*vllmTightAutoMemUtil {
-			logs = append(logs, fmt.Sprintf("[%s] [显存提示] 强制覆盖部署预计显存 %.2f GB 超出空卡 95%%（%.2f GB），已自动将 vLLM 显存池封顶提升至 0.95 并落库", core.UTCNowISO(), requiredVRAMGB, deployUsable*vllmTightAutoMemUtil))
-		} else {
-			logs = append(logs, fmt.Sprintf("[%s] [显存调优] 空卡 vLLM 显存需求处于紧凑区，已自动将 gpu_memory_utilization 提升至 0.95 并同步落库", core.UTCNowISO()))
-		}
-	}
-	if strataParams, autoLowRAM, ramNote := withAutoStrataLowRAM(node, rec, renderParams); autoLowRAM {
-		renderParams = strataParams
+	if strataParams, autoLowRAM, ramNote := withAutoStrataLowRAM(node, rec, mergedParams); autoLowRAM {
 		mergedParams = strataParams
 		logs = append(logs, fmt.Sprintf("[%s] %s", core.UTCNowISO(), ramNote))
+	}
+	renderParams, autoBoosted := withAutoTightVLLMMemUtil(deployUsable, deployOccupied, requiredVRAMGB, rec, mergedParams, req.ForceOverride)
+	if autoBoosted {
+		// 严禁把平台空卡自动提池写死进 mergedParams["gpu_memory_utilization"]，保持落库参数纯净以防污染二次重配或在动态可扩展缓存引擎上人为封顶。
+		if requiredVRAMGB > deployUsable*vllmTightAutoMemUtil {
+			logs = append(logs, fmt.Sprintf("[%s] [显存提示] 强制覆盖部署预计显存 %.2f GB 超出空卡 95%%（%.2f GB），动态可扩展缓存引擎将自动满额利用空闲显存，旧版静态池引擎将自动提池至 0.95", core.UTCNowISO(), requiredVRAMGB, deployUsable*vllmTightAutoMemUtil))
+		} else {
+			logs = append(logs, fmt.Sprintf("[%s] [显存调优] 空卡 vLLM 显存需求处于紧凑区，动态可扩展缓存引擎将自动满额利用空闲显存，旧版静态池引擎将自动提池至 0.95", core.UTCNowISO()))
+		}
 	}
 	script, err := RenderDeployScriptWithEnv(rec, renderParams, hfEndpoint, hfToken, started)
 	if err != nil {

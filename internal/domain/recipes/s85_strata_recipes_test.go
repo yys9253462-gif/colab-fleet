@@ -359,7 +359,8 @@ func TestS85StrataAdapterViewFailureDiagAndSpeedTelemetry(t *testing.T) {
 		`NEXUS_STRATA_VARIANT="GSQ-RCO-IQ2_S"`,
 		`NEXUS_STRATA_COMPANION_REPO="strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata"`,
 		`NEXUS_STRATA_ALIAS="ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"`,
-		`--parallel 1`,
+		`NEXUS_STRATA_PARALLEL="1"`,
+		`--parallel "$NEXUS_STRATA_PARALLEL"`,
 	} {
 		if !strings.Contains(script, wantSub) {
 			t.Errorf("Strata 渲染脚本缺少片段 %s", wantSub)

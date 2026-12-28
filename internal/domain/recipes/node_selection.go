@@ -283,14 +283,32 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 	return rows.Err()
 }
 
-// vllmTightAutoMemUtil 为空卡处于 90%~92% 紧凑可用区间时自动提升的 vLLM 显存池比例，
-// 确保前端 92% 紧凑放行与远端引擎实际启动池完全对齐，不再被默认 0.90 误拦或冷启爆池。
+// vllmTightAutoMemUtil 为空卡处于 90%~92% 紧凑可用区间（或强覆超 90%）时，
+// 为旧版静态显存池 vLLM 提供的自动提池兜底比例；新版动态可扩展缓存引擎将在启动器侧跳过该人工封顶以满额保留空闲显存。
 const vllmTightAutoMemUtil = 0.95
 
+// vllmAutoTightMemUtilRenderKey 为部署/重配渲染脚本时的内部内存态透传键，严禁写入数据库 params_json。
+const vllmAutoTightMemUtilRenderKey = "__nexus_auto_vllm_mem_util"
+
+// parseAutoTightVLLMMemUtil 读取仅存在于渲染参数副本中的平台自动提池兜底比例（与用户输入严格隔离）。
+func parseAutoTightVLLMMemUtil(params map[string]any) (float64, bool) {
+	if params == nil {
+		return 0, false
+	}
+	raw, ok := params[vllmAutoTightMemUtilRenderKey]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	if f, okF := toFloat(raw); okF && !isNonFiniteFloat(f) && f > 0.05 && f <= 0.99 {
+		return roundTo(f, 4), true
+	}
+	return 0, false
+}
+
 // withAutoTightVLLMMemUtil 在目标为空卡、用户/配方未显式设置 gpu_memory_utilization 且模型需求超过 90% 默认池时，
-// 返回注入 gpu_memory_utilization=0.95 的渲染参数副本，供远端启动脚本下发 --gpu-memory-utilization 0.95 并同步落库。
-// 未勾选强制覆盖时仅对 90%~92% 紧凑区生效；勾选强制覆盖（forceOverride=true）时将自动提池上界放宽至超 92%（封顶 0.95），
-// 避免强覆启动 92%~95% 视觉或长上下文 vLLM 配方时退回默认 0.90 冷启爆池。
+// 返回带有内部自动提池兜底标记（vllmAutoTightMemUtilRenderKey=0.95）的渲染参数副本，绝不写入 gpu_memory_utilization 冒充用户输入。
+// 未勾选强制覆盖时仅对 90%~92% 紧凑区生效；勾选强制覆盖（forceOverride=true）时将自动提池上界放宽至超 92%（兜底 0.95），
+// 远端启动器会自动识别引擎版本：动态可扩展缓存引擎跳过 0.95 封顶满额吃空闲显存，旧版静态池引擎下发 0.95 防冷启爆池。
 func withAutoTightVLLMMemUtil(usableVRAM, occupied, needVRAM float64, rec RecipeOut, params map[string]any, forceOverride ...bool) (map[string]any, bool) {
 	if usableVRAM <= 0 || ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) || occupied > 0 {
 		return params, false
@@ -309,7 +327,7 @@ func withAutoTightVLLMMemUtil(usableVRAM, occupied, needVRAM float64, rec Recipe
 	for k, v := range params {
 		cloned[k] = v
 	}
-	cloned["gpu_memory_utilization"] = vllmTightAutoMemUtil
+	cloned[vllmAutoTightMemUtilRenderKey] = vllmTightAutoMemUtil
 	return cloned, true
 }
 

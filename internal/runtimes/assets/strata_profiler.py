@@ -120,7 +120,10 @@ def _build_nemochonk_profile(install_meta, manifest, cfg):
     build_of, resolve_b = getattr(nf, "build_of_file", None), getattr(nf, "resolve_build", None)
     build = (build_of(main_file) if callable(build_of) else None) or (resolve_b(cfg["variant"]) if callable(resolve_b) and cfg["variant"] else None) or getattr(nf, "DEFAULT_BUILD", "Compact")
     kv_formats = getattr(nf, "KV_FORMATS", ("bf16", "q8_0", "q4_0"))
-    kv_val = cfg["kv_cache_type"] if cfg["kv_cache_type"] in kv_formats else getattr(nf, "DEFAULT_KV", "bf16")
+    # 兼容历史配置中传入 int8/auto/fp16：映射到等价 q8_0/bf16，避免静默回退 bf16 导致 KV 显存翻倍
+    raw_kv = (cfg["kv_cache_type"] or "").strip().lower()
+    mapped_kv = {"int8": "q8_0", "auto": "q8_0", "fp16": "bf16"}.get(raw_kv, raw_kv)
+    kv_val = mapped_kv if mapped_kv in kv_formats else getattr(nf, "DEFAULT_KV", "bf16")
     vram_gb = detect_gpu_vram_gb()
     gpus = [{"index": 0, "vram_gb": vram_gb}] if vram_gb > 0 else []
     avail_ram = float(cfg.get("avail_ram_gb") or 0.0)
@@ -156,8 +159,12 @@ def _build_nemochonk_profile(install_meta, manifest, cfg):
 def _build_qwen38_profile(install_meta, manifest, cfg):
     main_file, model_dir = manifest["main_file"], manifest["model_dir"]
     ctrl_dir = Path(install_meta.get("ctrl_dir") or "")
-    draft_file = manifest.get("draft_file") or ""
-    use_draft = bool(draft_file and Path(draft_file).is_file() and cfg["spec_mode"] != "off")
+    # 识别真实运行时草稿目录（例如 SC117 仓内的 strata/rt/{dense.bin,dense.txt,draft_vocab.bin,experts.bin}）
+    cand_mtp = (manifest.get("mtp_dir") or "").strip() or str(Path(model_dir) / "strata" / "rt")
+    has_mtp_dir = bool(cand_mtp and (Path(cand_mtp) / "dense.bin").is_file())
+    spec_mode = (cfg.get("spec_mode") or "auto").strip().lower()
+    spec_enabled = spec_mode != "off"
+    use_mtp = bool(spec_enabled and has_mtp_dir and spec_mode != "dflash2")
     pack_dir = _run_iq_pack(ctrl_dir, model_dir, main_file, cfg["variant"], cfg["use_low_ram"], extra_experts_bin=True) if str(ctrl_dir) else None
     shards = [str((Path(model_dir) / rf).resolve()) for rf in (manifest.get("files") or []) if (Path(model_dir) / rf).is_file() and rf.lower().endswith(".gguf") and not DRAFT_RE.search(rf) and not VISION_RE.search(rf) and not EXCLUDE_MAIN_RE.search(rf)]
     ple_file = next((s for s in reversed(shards) if s != main_file), "") if len(shards) == 2 else ""
@@ -167,18 +174,32 @@ def _build_qwen38_profile(install_meta, manifest, cfg):
     exp_prof = ctrl_dir / "data" / "expert-profile.bin"
     if str(ctrl_dir) and exp_prof.is_file():
         args.extend(["--expert-profile", str(exp_prof)])
-    args.extend(["--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"])
+    args.extend(["--expert-cache", "auto", "--prefill", "auto"])
+    # 仅在未关闭投机解码时启用草稿或文本前瞻；切 spec_mode=off 时彻底不传 --mtp / --spec / --spec-min-p
+    if use_mtp:
+        args.extend(["--mtp", str(Path(cand_mtp).resolve()), "--spec", "4", "--spec-min-p", "0.5"])
+    elif spec_enabled:
+        args.extend(["--spec", "4", "--spec-min-p", "0.5"])
     if cfg["ctx_size"] > 0:
         args.extend(["--max-context", str(cfg["ctx_size"])])
-    kv = cfg["kv_cache_type"] or ("int8" if cfg["ctx_size"] > 8192 else "fp16")
-    if kv and kv != "auto":
-        args.extend(["--kv", kv])
+    # qwen4exp 引擎仅原生支持 int8/fp16，将历史残留 q8_0/q4_0/bf16 安全映射防拒收报错
+    raw_kv = (cfg["kv_cache_type"] or "").strip().lower()
+    if raw_kv in ("int8", "fp16"):
+        kv = raw_kv
+    elif raw_kv in ("q8_0", "q4_0", "fp8", "k8v4"):
+        kv = "int8"
+    elif raw_kv == "bf16":
+        kv = "fp16"
+    else:
+        kv = "int8" if cfg["ctx_size"] > 8192 else "fp16"
+    args.extend(["--kv", kv])
     args.append("--mmap-experts" if cfg["use_low_ram"] else "--resident-experts")
     tok_dir = str(pack_dir / "tokenizer") if (pack_dir is not None and (pack_dir / "tokenizer" / "vocab.json").is_file()) else manifest["tokenizer"]
+    drafting_val = "mtp" if use_mtp else "off"
     return {
         "exe": install_meta["engine_bin"], "args": args, "cwd": model_dir, "tokenizer": tok_dir,
         "model_name": cfg["alias"], "arch": "qwen4exp", "log": cfg["engine_log"], "lib_dirs": [install_meta["engine_dir"]],
-        "port": int(cfg["port"]), "drafting": "on" if use_draft else "off", "family": "qwen38", "backend": "cuda",
+        "port": int(cfg["port"]), "drafting": drafting_val, "family": "qwen38", "backend": "cuda",
     }
 
 
@@ -205,6 +226,8 @@ def _build_hy4_profile(install_meta, manifest, cfg):
             s.mtp, s.drafting, s.dfly_model = "off", "off", None
         elif cfg["spec_mode"] == "mtp":
             s.mtp, s.drafting, s.dfly_model = "on", "mtp", None
+        # 原厂 strata_control/hy4_flash.py:435-436 与 settings.py:182 约定：
+        # --resident-experts 为显存/内存互斥拆分存储（省主机 RAM），默认无此标志才在主机内存保留全量副本
         if cfg["use_low_ram"]:
             s.resident_experts = True
         card = {"vendor": "nvidia", "index": 0, "name": "NVIDIA GPU", "vram_gb": vram_gb, "driver": True, "uma": False}
@@ -306,7 +329,7 @@ def _build_dsv41_profile(install_meta, manifest, cfg):
     fam, fit = importlib.import_module("strata_control.dsv41_family"), importlib.import_module("strata_control.dsv41_fit")
     build = fam.build_of_file(main_file) or fam.resolve_build(cfg["variant"]) or fam.DEFAULT_BUILD
     args = fit.launch_plan(
-        Path(main_file), vram_gb, avail_ram, build=build, context=cfg["ctx_size"], parallel=1,
+        Path(main_file), vram_gb, avail_ram, build=build, context=cfg["ctx_size"], parallel=cfg.get("parallel", 1),
         engram_path=Path(engram_file) if engram_file else None, dspark_path=Path(dspark_file) if use_dspark else None,
         mmproj_path=Path(mmproj_file) if use_vision else None, dspark=use_dspark, vision=use_vision,
         data_dir=Path(model_dir),
@@ -337,11 +360,14 @@ def cmd_build_profile():
     use_low_ram = decide_low_ram(os.environ.get("NEXUS_STRATA_LOW_RAM") or "auto", avail_ram, min_ram, low_ram_min)
     if avail_ram > 0 and low_ram_min > 0 and avail_ram < low_ram_min:
         print(f"[Strata 内存告警] 当前可用系统内存 {avail_ram:.1f} GiB 低于低内存下限 {low_ram_min:.1f} GiB，可能触发 no host memory 失败", flush=True)
+    raw_parallel = (os.environ.get("NEXUS_STRATA_PARALLEL") or "1").strip()
+    parallel_slots = int(raw_parallel) if raw_parallel in ("1", "2", "3", "4") else 1
     cfg = {
         "alias": (os.environ.get("NEXUS_STRATA_ALIAS") or os.environ.get("NEXUS_STRATA_REPO") or "strata-model").strip(),
         "variant": (os.environ.get("NEXUS_STRATA_VARIANT") or "").strip(),
         "port": int((os.environ.get("NEXUS_STRATA_PORT") or "8000").strip()),
         "ctx_size": int((os.environ.get("NEXUS_STRATA_CTX") or "32768").strip() or "32768"),
+        "parallel": parallel_slots,
         "kv_cache_type": (os.environ.get("NEXUS_STRATA_KV") or "").strip().lower(),
         "spec_mode": (os.environ.get("NEXUS_STRATA_SPEC_MODE") or "auto").strip().lower(),
         "vision_mode": (os.environ.get("NEXUS_STRATA_VISION_MODE") or "off").strip().lower(),
@@ -360,7 +386,7 @@ def cmd_build_profile():
         raise ValueError(f"不支持生成 profile 的 Strata 家族: {family!r}")
     profile = builders[family](install_meta, manifest, cfg)
     _write_file_atomic(os.environ["NEXUS_STRATA_PROFILE_FILE"], json.dumps(profile, ensure_ascii=False, indent=2) + "\n", my_uid=os.getuid() if hasattr(os, "getuid") else None)
-    print(f"[Strata 配置] profile.json 已生成（家族={family}，可用内存={avail_ram:.1f} GiB，低内存={use_low_ram}，草稿={profile.get('drafting')}）", flush=True)
+    print(f"[Strata 配置] profile.json 已生成（家族={family}，并发={parallel_slots}，可用内存={avail_ram:.1f} GiB，低内存={use_low_ram}，草稿={profile.get('drafting')}）", flush=True)
 
 
 if __name__ == "__main__":

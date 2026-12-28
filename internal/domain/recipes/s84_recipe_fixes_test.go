@@ -11,11 +11,11 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
-// TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence 覆盖 P1-1 两类缺陷：
-// 1）空卡 A100-40GB 强覆部署超 92% 的 Qwen4-FP8 视觉模型必须自动注入 gpu_memory_utilization=0.95；
-// 2）初次部署与原地重配均须将自动注入的 0.95 同步写入 recipe_deployments.params_json，
-//
-//	确保自有 SSH 主机实测 95% 占用时外部占用核算为 0，不再白扣 5% 配额。
+// TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence 覆盖 P1-1 并对齐 v2.2.84 动态可扩展缓存语义：
+// 1）空卡 A100-40GB 强覆部署超 92% 的 Qwen4-FP8 视觉模型必须触发平台自动提池信号（不污染 gpu_memory_utilization），
+//    渲染脚本导出 NEXUS_VLLM_AUTO_MEM_UTIL="0.95"（而不伪装成用户显式 NEXUS_VLLM_GPU_MEM_UTIL）；
+// 2）初次部署与原地重配均保持 params_json 洁净（不写死 0.95），同时自有 SSH 主机单部署未显式限池的 vLLM 在实测 95% 乃至满额占用时，
+//    容量核算外部残留仍为 0，不再白扣 5% 配额。
 func TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence(t *testing.T) {
 	ctx := context.Background()
 	svc, store, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
@@ -37,24 +37,30 @@ func TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence(t *testing.T) {
 		t.Fatalf("测试前提应大于 92%% 红线（%.2f GiB），实际 %.2f GiB", 39.56*VRAMHardLimitRatio, needVision)
 	}
 	if _, boosted := withAutoTightVLLMMemUtil(39.56, 0, needVision, rec, visionParams, false); boosted {
-		t.Fatal("未勾选 forceOverride 且超出 92% 红线时不应自动注入 0.95")
+		t.Fatal("未勾选 forceOverride 且超出 92% 红线时不应触发自动提池")
 	}
 	boostedParams, boosted := withAutoTightVLLMMemUtil(39.56, 0, needVision, rec, visionParams, true)
 	if !boosted {
-		t.Fatalf("强制覆盖空卡超 92%%（%.2f / 39.56 GiB）时必须自动注入 gpu_memory_utilization=0.95", needVision)
+		t.Fatalf("强制覆盖空卡超 92%%（%.2f / 39.56 GiB）时必须触发空卡自动提池兜底", needVision)
 	}
-	if util, ok := parseExplicitVLLMMemUtil(boostedParams, rec.WorkflowJSON); !ok || util != vllmTightAutoMemUtil {
-		t.Fatalf("注入后显存池比例应为 0.95，实际 ok=%v util=%.4f", ok, util)
+	if _, explicit := parseExplicitVLLMMemUtil(boostedParams, rec.WorkflowJSON); explicit {
+		t.Fatalf("平台自动提池严禁写入 gpu_memory_utilization 冒充用户输入，实际 boostedParams=%#v", boostedParams)
+	}
+	if util, ok := parseAutoTightVLLMMemUtil(boostedParams); !ok || util != vllmTightAutoMemUtil {
+		t.Fatalf("自动提池兜底比例应为 0.95，实际 ok=%v util=%.4f", ok, util)
 	}
 	script, err := RenderDeployScriptWithEnv(rec, boostedParams, "", "")
 	if err != nil {
 		t.Fatalf("渲染脚本失败: %v", err)
 	}
-	if !strings.Contains(script, `NEXUS_VLLM_GPU_MEM_UTIL="0.95"`) {
-		t.Fatal("强制覆盖空卡 vLLM 脚本必须下发 NEXUS_VLLM_GPU_MEM_UTIL=\"0.95\"")
+	if !strings.Contains(script, `NEXUS_VLLM_AUTO_MEM_UTIL="0.95"`) {
+		t.Fatal("强制覆盖空卡 vLLM 脚本必须导出 NEXUS_VLLM_AUTO_MEM_UTIL=\"0.95\"")
+	}
+	if strings.Contains(script, `export NEXUS_VLLM_GPU_MEM_UTIL=`) {
+		t.Fatal("空卡自动提池不得导出用户显式环境变量 NEXUS_VLLM_GPU_MEM_UTIL")
 	}
 
-	// 2. 自有 SSH 主机部署 + 落库 params_json + 容量核算零误扣验证
+	// 2. 自有 SSH 主机部署 + 保持 params_json 洁净 + 容量核算零误扣验证
 	sshNodeID := "node-ssh-a100-40-p11"
 	now := core.UTCNowISO()
 	if _, err := store.SQL.ExecContext(ctx, `INSERT INTO pool_nodes (
@@ -82,8 +88,11 @@ func TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawParams), &persisted); err != nil {
 		t.Fatalf("解析落库 params_json 失败: %v", err)
 	}
-	if gotUtil, ok := parseExplicitVLLMMemUtil(persisted, nil); !ok || gotUtil != vllmTightAutoMemUtil {
-		t.Fatalf("自动注入的 gpu_memory_utilization=0.95 必须同步落库 params_json，实际 raw=%s", rawParams)
+	if _, ok := persisted["gpu_memory_utilization"]; ok {
+		t.Fatalf("平台自动提池严禁污染落库 params_json['gpu_memory_utilization']，实际 raw=%s", rawParams)
+	}
+	if _, ok := persisted[vllmAutoTightMemUtilRenderKey]; ok {
+		t.Fatalf("内部渲染信号键不得泄露落库 params_json，实际 raw=%s", rawParams)
 	}
 
 	// 模拟显卡实测占用 0.95 * 39.56 = 37.58 GiB，自有主机替换与单卡重配核算的外部残留必须为 0
@@ -99,7 +108,7 @@ func TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence(t *testing.T) {
 		if c.ID == sshNodeID {
 			found = true
 			if c.ReplaceOccupiedVRAMGB > 0.05 {
-				t.Fatalf("落库 0.95 后自有主机替换模式不应误计 5%% 外部占用，实际 ReplaceOccupiedVRAMGB=%.2f", c.ReplaceOccupiedVRAMGB)
+				t.Fatalf("自有主机空卡单部署 vLLM 实测 95%% 时替换模式不应误计外部占用，实际 ReplaceOccupiedVRAMGB=%.2f", c.ReplaceOccupiedVRAMGB)
 			}
 		}
 	}
@@ -107,7 +116,7 @@ func TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence(t *testing.T) {
 		t.Fatal("未找到待验证的自有主机节点")
 	}
 
-	// 3. 原地重配路径同样验证：先降回普通部署，再强覆重配为 vision_mode=on 且不传 gpu_memory_utilization，确认同步落库 0.95
+	// 3. 原地重配路径同样验证：先降回普通部署，再强覆重配为 vision_mode=on 且不传 gpu_memory_utilization，确认仍不污染 params_json
 	if _, err := store.SQL.ExecContext(ctx, `UPDATE recipe_deployments SET params_json = '{"quantization":"fp8","max_model_len":16384,"vision_mode":"off","port":8000}' WHERE id = ?`, dep.ID); err != nil {
 		t.Fatalf("重置测试部署参数失败: %v", err)
 	}
@@ -130,8 +139,11 @@ func TestS84P1_1_AutoTightVLLMMemUtilForceOverrideAndPersistence(t *testing.T) {
 	}
 	var reconfPersisted map[string]any
 	_ = json.Unmarshal([]byte(reconfRaw), &reconfPersisted)
-	if gotUtil, ok := parseExplicitVLLMMemUtil(reconfPersisted, nil); !ok || gotUtil != vllmTightAutoMemUtil {
-		t.Fatalf("原地重配自动注入的 0.95 必须同步落库 params_json，实际 raw=%s", reconfRaw)
+	if _, ok := reconfPersisted["gpu_memory_utilization"]; ok {
+		t.Fatalf("原地重配自动提池同样不得污染 params_json['gpu_memory_utilization']，实际 raw=%s", reconfRaw)
+	}
+	if _, ok := reconfPersisted[vllmAutoTightMemUtilRenderKey]; ok {
+		t.Fatalf("原地重配内部渲染信号键不得泄露落库 params_json，实际 raw=%s", reconfRaw)
 	}
 }
 
