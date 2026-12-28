@@ -41,6 +41,15 @@ type VRAMMatrixRequest struct {
 	KVCacheDtype            string  `json:"kv_cache_dtype,omitempty" doc:"可选 vLLM 键值缓存精度（auto/fp8/nvfp4）"`
 	UncensoredLoRA          string  `json:"uncensored_lora,omitempty" doc:"可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）"`
 	VisionMode              string  `json:"vision_mode,omitempty" doc:"可选 vLLM 多模态视觉看图开关（off/on，开启时加载 Qwen4 原生视觉分支并计入视觉显存）"`
+	LowRAMMode              string  `json:"low_ram_mode,omitempty" doc:"可选 Strata 低内存专家映射模式（auto/on/off）"`
+}
+
+// DiskBreakdown 描述多组件推理引擎（如 Strata）的磁盘空间分项明细（单位 GB）。
+type DiskBreakdown struct {
+	WeightsGB   float64 `json:"weights_gb"`
+	TableGB     float64 `json:"table_gb"`
+	CompanionGB float64 `json:"companion_gb"`
+	EngineGB    float64 `json:"engine_gb"`
 }
 
 // VRAMBreakdown 描述显存需求的分项明细。
@@ -61,6 +70,10 @@ type GPUTierEvaluation struct {
 	VRAMRatio    float64 `json:"vram_ratio"`
 	VRAMPercent  float64 `json:"vram_percent"`
 	HeadroomGB   float64 `json:"headroom_gb"`
+	TypicalRAMGB float64 `json:"typical_ram_gb,omitempty"`
+	RAMPercent   float64 `json:"ram_percent,omitempty"`
+	RAMBlocked   bool    `json:"ram_blocked,omitempty"`
+	RAMReason    string  `json:"ram_reason,omitempty"`
 	Status       string  `json:"status"` // safe | tight | blocked
 	Reason       string  `json:"reason"`
 }
@@ -72,6 +85,10 @@ type VRAMMatrixResponse struct {
 	Input            VRAMMatrixRequest   `json:"input"`
 	RequiredVRAMGB   float64             `json:"required_vram_gb"`
 	Breakdown        VRAMBreakdown       `json:"breakdown"`
+	RequiredRAMGB    float64             `json:"required_ram_gb,omitempty"`
+	LowRAMMinGB      float64             `json:"low_ram_min_gb,omitempty"`
+	RAMModeUsed      string              `json:"ram_mode_used,omitempty"`
+	DiskBreakdown    *DiskBreakdown      `json:"disk_breakdown,omitempty"`
 	DiskLimitGB      float64             `json:"disk_limit_gb"`
 	EstimatedDiskGB  float64             `json:"estimated_disk_gb"`
 	DiskExceeded     bool                `json:"disk_exceeded"`
@@ -99,6 +116,10 @@ type RecipeOut struct {
 	ReleaseLabel    string           `json:"release_label"`
 	SourceURL       string           `json:"source_url"`
 	RequiresHFToken bool             `json:"requires_hf_token,omitempty" doc:"该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议"`
+	EstimatedRAMGB  float64          `json:"estimated_ram_gb,omitempty" doc:"常规模式预计所需主机系统内存，单位 GiB"`
+	MinRAMGB        float64          `json:"min_ram_gb,omitempty" doc:"支持低内存映射模式时的最低主机系统内存门槛，单位 GiB"`
+	SupportsLowRAM  bool             `json:"supports_low_ram,omitempty" doc:"是否支持自动或手动切换低内存专家映射模式"`
+	ExclusiveGPU    bool             `json:"exclusive_gpu,omitempty" doc:"是否为整卡独占引擎（禁止与同卡其他模型混部）"`
 	WorkflowJSON    map[string]any   `json:"workflow_json"`
 	ExtractedParams []map[string]any `json:"extracted_params"`
 	CreatedAt       string           `json:"created_at"`
@@ -210,6 +231,10 @@ type RecipeExportResponse struct {
 	ReleaseLabel    string           `json:"release_label"`
 	SourceURL       string           `json:"source_url"`
 	RequiresHFToken bool             `json:"requires_hf_token,omitempty" doc:"该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议"`
+	EstimatedRAMGB  float64          `json:"estimated_ram_gb,omitempty" doc:"常规模式预计所需主机系统内存，单位 GiB"`
+	MinRAMGB        float64          `json:"min_ram_gb,omitempty" doc:"支持低内存映射模式时的最低主机系统内存门槛，单位 GiB"`
+	SupportsLowRAM  bool             `json:"supports_low_ram,omitempty" doc:"是否支持自动或手动切换低内存专家映射模式"`
+	ExclusiveGPU    bool             `json:"exclusive_gpu,omitempty" doc:"是否为整卡独占引擎（禁止与同卡其他模型混部）"`
 	WorkflowJSON    map[string]any   `json:"workflow_json"`
 	ExtractedParams []map[string]any `json:"extracted_params"`
 }

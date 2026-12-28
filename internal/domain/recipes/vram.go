@@ -259,6 +259,9 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	if strings.TrimSpace(req.VisionMode) != "" {
 		params["vision_mode"] = strings.ToLower(strings.TrimSpace(req.VisionMode))
 	}
+	if strings.TrimSpace(req.LowRAMMode) != "" {
+		params["low_ram_mode"] = strings.ToLower(strings.TrimSpace(req.LowRAMMode))
+	}
 	return params
 }
 
@@ -287,6 +290,9 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 	}
 	if drama3Blocked && isBelowSM80GPU(gpuType) {
 		return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 Fish Audio Drama 3 INT4（GPTQ-Marlin 需 Compute Capability >= 8.0），请更换算力 >= 8.0 且显存充足的显卡（如 A100-80GB / G4-Blackwell-96GB）", gpuType)
+	}
+	if rec != nil && isStrataRecipe(*rec) && isBelowSM80GPU(gpuType) {
+		return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0 且系统内存不足）硬件不支持 Strata 稀疏专家引擎（需 Ampere sm_80 及以上显卡与充足主机内存），请更换 L4-24GB / A100 / H100 / G4 显卡", gpuType)
 	}
 
 	quantTag := ""
@@ -433,11 +439,30 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		}
 	}
 	requiredVRAMGB := breakdown.totalGB()
+	isStrataEngine := useRecipeBaseline && rec != nil && isStrataRecipe(*rec)
+	var diskBreakdown *DiskBreakdown
+	var requiredRAMGB, lowRAMMinGB float64
+	var ramModeUsed string
+	if isStrataEngine {
+		dbk, _ := strataDiskBreakdown(*rec, recipeParams)
+		diskBreakdown = &dbk
+		minRAM, lowMin := strataRAMFloorBounds(*rec, recipeParams)
+		lowRAMMinGB = lowMin
+		lowMode := strings.ToLower(strings.TrimSpace(extractStringParam(recipeParams, rec.WorkflowJSON, "low_ram_mode", "auto")))
+		if lowMode == "on" {
+			requiredRAMGB = lowMin
+			ramModeUsed = "low_ram"
+		} else {
+			requiredRAMGB = minRAM
+			ramModeUsed = "resident"
+		}
+	}
 	diskExceeded := req.EstimatedDiskGB > DiskLimitGB
 
 	tiers := DefaultGPUTiers()
 	tiersOut := make([]GPUTierEvaluation, 0, len(tiers))
 	safeAlts := make([]string, 0, len(tiers))
+	strataResidentAlts := make([]string, 0, len(tiers))
 
 	for _, tier := range tiers {
 		usableVRAM := tier.UsableVRAMGB
@@ -469,6 +494,26 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		safeLimit := usableVRAM * limitRatio
 		archBlock := checkGPUArchitectureBlock(tier.GPUType, rec, recipeParams, targetModel, isVLLMEngine, req.Quantization)
 
+		typicalRAM := colab.UsableRAMForGPU(tier.GPUType)
+		var ramPercent float64
+		var ramBlocked bool
+		var ramReason string
+		var tierStrataRAM strataRAMEval
+		var tierDiskBlocked bool
+		var tierDiskLimit float64
+		if isStrataEngine {
+			tierStrataRAM = resolveStrataRAMRequirement(*rec, recipeParams, typicalRAM)
+			ramBlocked = tierStrataRAM.Blocked
+			ramReason = tierStrataRAM.Reason
+			if typicalRAM > 0 && tierStrataRAM.RequiredRAMGB > 0 {
+				ramPercent = roundTo((tierStrataRAM.RequiredRAMGB/typicalRAM)*100.0, 1)
+			}
+			tierDiskLimit = maxFloat(0, colab.UsableDiskForGPU(tier.GPUType)-strataColabSystemDiskReserveGB)
+			if tierDiskLimit > 0 && req.EstimatedDiskGB > tierDiskLimit {
+				tierDiskBlocked = true
+			}
+		}
+
 		var status, reason string
 		switch {
 		case archBlock != "":
@@ -476,10 +521,20 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		case diskExceeded:
 			status = "blocked"
 			reason = fmt.Sprintf("预计磁盘占用 %.1f GB 超出协作笔记本安全上限 %.0f GB，已触发硬拦截", req.EstimatedDiskGB, DiskLimitGB)
+		case tierDiskBlocked:
+			status = "blocked"
+			reason = fmt.Sprintf("Strata 预计磁盘 %.1f GB 超出 %s 扣除系统占位后的可用磁盘上限 %.1f GB，硬拦截", req.EstimatedDiskGB, tier.GPUType, tierDiskLimit)
+		case ramBlocked:
+			status = "blocked"
+			reason = ramReason
 		case tierRequired > safeLimit:
 			status = "blocked"
 			reason = fmt.Sprintf("预计显存 %.2f GB 超出 %s 真机物理%s（%.2f / %.2f GiB），存在爆显存风险，硬拦截",
 				tierRequired, tier.GPUType, limitLabel, safeLimit, usableVRAM)
+		case isStrataEngine && tierStrataRAM.AutoSwitched:
+			status = "tight"
+			reason = fmt.Sprintf("显存热专家池占用 %.1f%%（%.2f / %.2f GiB），%s", percent, tierRequired, usableVRAM, ramReason)
+			safeAlts = append(safeAlts, tier.GPUType)
 		case isVLLMEngine && !hasExplicitVLLMUtil && tierRequired > usableVRAM*VLLMDefaultMemUtil:
 			status = "tight"
 			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 处于空卡紧凑区（90%%~92%%，剩余 %.2f / %.2f GiB），部署时将自动提池至 0.95", percent, headroom, usableVRAM)
@@ -488,13 +543,19 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			status = "tight"
 			reason = fmt.Sprintf("真机物理显存占用率 %.1f%% 偏紧（剩余 %.2f / %.2f GiB），建议降低上下文或启用量化", percent, headroom, usableVRAM)
 			safeAlts = append(safeAlts, tier.GPUType)
+			if isStrataEngine && !tierStrataRAM.AutoSwitched {
+				strataResidentAlts = append(strataResidentAlts, tier.GPUType)
+			}
 		default:
 			status = "safe"
 			reason = fmt.Sprintf("预计占真机空卡显存 %.1f%%，低于%s（%.2f GiB），卡上剩余 %.2f GiB", percent, limitLabel, safeLimit, headroom)
 			safeAlts = append(safeAlts, tier.GPUType)
+			if isStrataEngine && !tierStrataRAM.AutoSwitched {
+				strataResidentAlts = append(strataResidentAlts, tier.GPUType)
+			}
 		}
 
-		tiersOut = append(tiersOut, GPUTierEvaluation{
+		eval := GPUTierEvaluation{
 			GPUType:      tier.GPUType,
 			Label:        tier.Label,
 			Architecture: tier.Architecture,
@@ -506,11 +567,21 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			HeadroomGB:   headroom,
 			Status:       status,
 			Reason:       reason,
-		})
+		}
+		if isStrataEngine {
+			eval.TypicalRAMGB = typicalRAM
+			eval.RAMPercent = ramPercent
+			eval.RAMBlocked = ramBlocked
+			eval.RAMReason = ramReason
+		}
+		tiersOut = append(tiersOut, eval)
 	}
 
 	var recommended *string
-	if len(safeAlts) > 0 {
+	if isStrataEngine && len(strataResidentAlts) > 0 {
+		first := strataResidentAlts[0]
+		recommended = &first
+	} else if len(safeAlts) > 0 {
 		first := safeAlts[0]
 		recommended = &first
 	}
@@ -539,6 +610,10 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		EstimateBasis:    basis,
 		RequiredVRAMGB:   requiredVRAMGB,
 		Breakdown:        breakdown,
+		RequiredRAMGB:    requiredRAMGB,
+		LowRAMMinGB:      lowRAMMinGB,
+		RAMModeUsed:      ramModeUsed,
+		DiskBreakdown:    diskBreakdown,
 		DiskLimitGB:      DiskLimitGB,
 		EstimatedDiskGB:  req.EstimatedDiskGB,
 		DiskExceeded:     diskExceeded,

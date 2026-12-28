@@ -260,6 +260,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			logs = append(logs, fmt.Sprintf("[%s] [显存调优] 空卡 vLLM 显存需求处于紧凑区，已自动将 gpu_memory_utilization 提升至 0.95 并同步落库", core.UTCNowISO()))
 		}
 	}
+	if strataParams, autoLowRAM, ramNote := withAutoStrataLowRAM(node, rec, renderParams); autoLowRAM {
+		renderParams = strataParams
+		mergedParams = strataParams
+		logs = append(logs, fmt.Sprintf("[%s] %s", core.UTCNowISO(), ramNote))
+	}
 	script, err := RenderDeployScriptWithEnv(rec, renderParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("%w: 渲染部署脚本失败: %v", ErrBadRequest, err)

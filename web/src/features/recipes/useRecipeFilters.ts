@@ -5,17 +5,20 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { formatNodeLabel } from "@/shared/utils/format";
 import { safeLocal } from "@/shared/utils/safeStorage";
-import { resolveEffectiveNodeVramGb } from "@/shared/utils/gpuTiers";
+import { resolveEffectiveNodeVramGb, resolveNodeRamTelemetry } from "@/shared/utils/gpuTiers";
 import {
   computeRecipeRecommendRank,
+  evaluateRamGuard,
   extractRecipeCapabilityBadges,
   isBelowSM80Gpu,
+  isStrataRecipe,
   isTranscriptionRecipe,
   isVllmRecipe,
   defaultVramGb,
   emptyCardFit,
   matchesRecipeGpuTier,
   nvfp4Unavailable,
+  recipeRamBounds,
   type RecipeGpuTierFilter
 } from "./vramEstimate";
 
@@ -252,6 +255,7 @@ export function useRecipeFilters(
       return "仅支持 G4 Blackwell 显卡（NVFP4 不兼容）";
     }
     if (!isBelowSM80Gpu(gpuType)) return "";
+    if (isStrataRecipe(recipe)) return "Strata 需算力 ≥ 8.0 且大内存显卡（不兼容）";
     const sig = `${recipe.id} ${recipe.model_repo || ""} ${recipe.name || ""}`;
     if (/drama[-_]?3/i.test(sig)) return "需算力 ≥ 8.0 显卡（不兼容）";
     if (isVllmRecipe(recipe) && /fp8/i.test(`${recipe.default_quant || ""} ${recipe.model_repo || ""}`)) {
@@ -269,11 +273,45 @@ export function useRecipeFilters(
     if (typeof recipeOrRequired === "number") {
       return emptyCardFit(recipeOrRequired, total, { usedVramGb: used });
     }
-    return emptyCardFit(defaultVramGb(recipeOrRequired), total, {
+    const baseFit = emptyCardFit(defaultVramGb(recipeOrRequired), total, {
       isVllm: isVllmRecipe(recipeOrRequired),
       usedVramGb: used,
       hardwareBlockReason: guideArchitectureBlockReason(recipeOrRequired, node?.gpu_type)
     });
+    if (!node) return baseFit;
+    const ramBounds = recipeRamBounds(recipeOrRequired);
+    if (ramBounds.estimatedRamGb > 0 || isStrataRecipe(recipeOrRequired)) {
+      const nodeRam = resolveNodeRamTelemetry(node);
+      if (nodeRam.availGb > 0 || nodeRam.totalGb > 0) {
+        const ramEval = evaluateRamGuard({
+          availRamGb: nodeRam.availGb > 0 ? nodeRam.availGb : nodeRam.totalGb,
+          totalRamGb: nodeRam.totalGb,
+          estimatedRamGb: ramBounds.estimatedRamGb,
+          minRamGb: ramBounds.minRamGb,
+          supportsLowRam: ramBounds.supportsLowRam,
+          lowRamMode: typeof recipeOrRequired.workflow_json?.low_ram_mode === "string"
+            ? recipeOrRequired.workflow_json.low_ram_mode
+            : "auto"
+        });
+        if (ramEval.blocked) {
+          return {
+            fits: false,
+            level: "blocked",
+            tone: "danger",
+            label: `系统内存不足（需 ≥${ramEval.requiredRamGb} GiB）`
+          } as const;
+        }
+        if (baseFit.fits && baseFit.level === "safe" && ramEval.autoSwitched) {
+          return {
+            fits: true,
+            level: "tight",
+            tone: "warning",
+            label: "内存偏紧 · 自动低内存"
+          } as const;
+        }
+      }
+    }
+    return baseFit;
   }
 
   // 预构建全量配方检索索引，避免每次按键重复运行 55+ 次能力标签正则
@@ -284,9 +322,14 @@ export function useRecipeFilters(
         .map((b) => b.label)
         .join(" ");
       const asrHint = isTranscriptionRecipe(r) ? "语音转写 语音识别 asr whisper sensevoice" : "";
+      const engineName = typeof r.workflow_json?.engine === "string" ? r.workflow_json.engine : "";
+      const strataFamily = typeof r.workflow_json?.strata_family === "string" ? r.workflow_json.strata_family : "";
+      const strataVariant = typeof r.workflow_json?.strata_variant === "string" ? r.workflow_json.strata_variant : "";
+      const strataHint = isStrataRecipe(r) ? "strata 混合分层 稀疏大专家 查表" : "";
+      const paramRounded = r.params_b > 0 ? `${Math.round(r.params_b)}b` : "";
       map.set(
         r.id,
-        `${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${capLabels} ${asrHint} ${defaultVramGb(r)}g ${r.params_b}b`.toLowerCase()
+        `${r.id} ${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${engineName} ${strataFamily} ${strataVariant} ${strataHint} ${capLabels} ${asrHint} ${defaultVramGb(r)}g ${r.params_b}b ${paramRounded}`.toLowerCase()
       );
     }
     return map;

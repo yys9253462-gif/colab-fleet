@@ -154,6 +154,39 @@
 .node-balance :deep(summary) { font-size: var(--gpu-small); }
 .node-balance :deep(summary:hover) { color: var(--nexus-accent); }
 .node-balance :deep(details p) { overflow-wrap: anywhere; }
+.host-subtelemetry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .375rem 1.25rem;
+  margin: 0 var(--node-pad) .625rem;
+  padding: .45rem .75rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .625rem;
+  background: color-mix(in srgb, var(--node-color) 4%, var(--nexus-elevated));
+  font-size: var(--gpu-small);
+  min-width: 0;
+}
+.subtelemetry-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .3rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.subtelemetry-item svg {
+  height: 1.05em;
+  width: 1.05em;
+  flex-shrink: 0;
+  color: var(--node-color);
+}
+.subtelemetry-label { color: var(--nexus-muted); }
+.subtelemetry-item strong {
+  color: var(--nexus-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .node-runtime {
   display: flex;
   flex-wrap: wrap;

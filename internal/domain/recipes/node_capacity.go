@@ -24,8 +24,15 @@ type VRAMNodeCapacity struct {
 	RequiredVRAMGB           float64 `json:"required_vram_gb"`
 	CoresidentAudioReserveGB float64 `json:"coresident_audio_reserve_gb,omitempty"`
 	DiskLimitGB              float64 `json:"disk_limit_gb"`
-	HardwareBlockReason   string  `json:"hardware_block_reason,omitempty"`
-	AllowForceOverride    bool    `json:"allow_force_override"`
+	HardwareBlockReason      string  `json:"hardware_block_reason,omitempty"`
+	AllowForceOverride       bool    `json:"allow_force_override"`
+	RAMTotalGB               float64 `json:"ram_total_gb,omitempty"`
+	RAMAvailGB               float64 `json:"ram_avail_gb,omitempty"`
+	RAMObserved              bool    `json:"ram_observed,omitempty"`
+	RequiredRAMGB            float64 `json:"required_ram_gb,omitempty"`
+	RAMBlockReason           string  `json:"ram_block_reason,omitempty"`
+	CoexistBlockedReason     string  `json:"coexist_blocked_reason,omitempty"`
+	ExclusiveGPU             bool    `json:"exclusive_gpu,omitempty"`
 }
 
 func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest, rec *RecipeOut, resp VRAMMatrixResponse) (VRAMMatrixResponse, error) {
@@ -90,8 +97,10 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 	}
 
 	targetAudioRole := ""
+	targetIsStrata := false
 	if rec != nil {
 		targetAudioRole = classifyAudioCoresidentRole(*rec)
+		targetIsStrata = isStrataRecipe(*rec)
 	}
 	for _, n := range nodes {
 		usableVRAM := EffectiveNodeUsableVRAMGB(n.GPUType, n.SourceType, n.VRAMTotalGB)
@@ -105,6 +114,20 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 			coresidentReserve = 1.5
 		}
 		hwBlock := checkGPUArchitectureBlock(n.GPUType, rec, recipeParams, targetModel, isVLLMEngine, effectiveInput.Quantization)
+		var reqRAM float64
+		var ramBlock, coexistBlock string
+		if targetIsStrata && rec != nil {
+			ramEval := resolveStrataRAMRequirement(*rec, recipeParams, effectiveNodeAvailRAMGB(n))
+			reqRAM = ramEval.RequiredRAMGB
+			if ramEval.Blocked {
+				ramBlock = ramEval.Reason
+			}
+			if n.ActiveDepCount > 0 || n.OccupiedVRAMGB > 0 {
+				coexistBlock = fmt.Sprintf("Strata 需整卡独占，禁止与节点 %s 已有活跃部署或占卡进程混部，请勾选「替换已有部署」或更换空闲显卡", n.Name)
+			}
+		} else if n.HasActiveStrata {
+			coexistBlock = fmt.Sprintf("节点 %s 当前正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡", n.Name)
+		}
 		resp.NodeCapacities = append(resp.NodeCapacities, VRAMNodeCapacity{
 			NodeID:                   n.ID,
 			TotalVRAMGB:              n.VRAMTotalGB,
@@ -114,9 +137,16 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 			LockHolder:               n.LockHolder,
 			RequiredVRAMGB:           nodeRequired,
 			CoresidentAudioReserveGB: coresidentReserve,
-			DiskLimitGB:              roundTo(effectiveNodeDiskLimitGB(n), 1),
+			DiskLimitGB:              roundTo(effectiveNodeDiskLimitForRecipe(n, rec), 1),
 			HardwareBlockReason:      hwBlock,
 			AllowForceOverride:       hwBlock == "",
+			RAMTotalGB:               roundTo(n.RAMTotalGB, 1),
+			RAMAvailGB:               roundTo(n.RAMAvailGB, 1),
+			RAMObserved:              n.RAMObserved,
+			RequiredRAMGB:            reqRAM,
+			RAMBlockReason:           ramBlock,
+			CoexistBlockedReason:     coexistBlock,
+			ExclusiveGPU:             targetIsStrata || n.HasActiveStrata,
 		})
 	}
 	return resp, nil
@@ -130,6 +160,7 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 // queryCapacityNodes 的 excludeLocked 为 true 时（自动选卡）排除已被独占认领（lock_holder 非空）的节点。
 func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeID string, excludeLocked bool) ([]candidateNode, error) {
 	query := `SELECT n.id, n.name, n.gpu_type, COALESCE(n.source_type, 'colab'), n.vram_total_gb, COALESCE(n.vram_used_gb,0),
+	COALESCE(n.ram_total_gb, 0), COALESCE(n.ram_avail_gb, 0), COALESCE(n.ram_observed, FALSE),
 	n.disk_total_gb, COALESCE(n.disk_used_gb,0), n.status, n.mode, n.created_at, TRIM(COALESCE(n.lock_holder,'')),
 	COALESCE(d.id,''), COALESCE(d.params_json,'{}'), COALESCE(r.id,''), COALESCE(r.category,''),
 	COALESCE(r.builtin,0), COALESCE(r.estimated_vram_gb,0), COALESCE(r.model_repo,''),
@@ -161,6 +192,7 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 		var rec RecipeOut
 		var depID, paramsJSON, workflowJSON, defaultsJSON string
 		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.SourceType, &n.VRAMTotalGB, &n.VRAMUsedGB,
+			&n.RAMTotalGB, &n.RAMAvailGB, &n.RAMObserved,
 			&n.DiskTotalGB, &n.DiskUsedGB, &n.Status, &n.Mode, &n.CreatedAt, &n.LockHolder, &depID, &paramsJSON, &rec.ID, &rec.Category,
 			&rec.Builtin, &rec.EstimatedVRAMGB, &rec.ModelRepo, &rec.ParamsB, &rec.DefaultQuant, &workflowJSON, &defaultsJSON); err != nil {
 			return nil, err
@@ -202,6 +234,9 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 					if isPoolReserve {
 						acc.remainingHasVLLM = true
 					}
+					if isStrataRecipe(rec) {
+						current.HasActiveStrata = true
+					}
 					switch classifyAudioCoresidentRole(rec) {
 					case "asr":
 						current.HasActiveASR = true
@@ -229,14 +264,18 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 	return nodes, rows.Err()
 }
 
-// isPoolReservingEngine 识别按整卡比例预留显存缓存池的引擎（vLLM 默认预留 ~90%、drama3_sglang_omni 预留 62%+20%=82%）。
+// isPoolReservingEngine 识别按整卡比例预留或整卡独占显存池的引擎（vLLM 默认 90%、Drama-3 82%、Strata 整卡独占）。
 // 显式接收部署 params，避免自定义配方通过 params 覆写 model_id/pipeline_kind 为 Drama-3 时被漏判（P2-2）；
 // 对未声明 workflow_json.engine 的裸非内置自定义记录不妄加 90% 整卡预留池，保持轻量自定义测试与模型共存兼容。
 func isPoolReservingEngine(rec RecipeOut, params map[string]any) bool {
 	if isDrama3SM80Only(rec, params) {
 		return true
 	}
-	if ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) {
+	eng := ResolveAdapter(rec).EngineKind()
+	if eng == string(catalog.EngineStrata) {
+		return true
+	}
+	if eng != string(catalog.EngineVLLM) {
 		return false
 	}
 	if rec.Builtin {
@@ -245,10 +284,13 @@ func isPoolReservingEngine(rec RecipeOut, params map[string]any) bool {
 	return strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "engine", ""), string(catalog.EngineVLLM))
 }
 
-// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/Drama-3）单实例在显卡上的最大可回收预留上限（GiB）。
+// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/Drama-3/Strata）单实例在显卡上的最大可回收预留上限（GiB）。
 func estimatePoolReserveCapGB(rec RecipeOut, params map[string]any, knownGB, usableVRAMGB float64) float64 {
 	if usableVRAMGB <= 0 {
 		return knownGB
+	}
+	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineStrata) {
+		return roundTo(maxFloat(knownGB, usableVRAMGB), 2)
 	}
 	if isDrama3SM80Only(rec, params) {
 		return roundTo(maxFloat(knownGB, usableVRAMGB*Drama3PoolFraction), 2)

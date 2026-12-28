@@ -46,8 +46,22 @@ func engineTimings(deploymentID string, response map[string]any) nativeTimings {
 }
 
 func phaseTPS(fields map[string]any, phase string) *float64 {
-	count, _ := jsonFloat64(fields[phase+"_n"])
-	ms, _ := jsonFloat64(fields[phase+"_ms"])
+	rawCount, hasCount := fields[phase+"_n"]
+	rawMS, hasMS := fields[phase+"_ms"]
+	// 兼容 Strata 等仅返回 prompt_per_second / predicted_per_second 而省略 _n/_ms 的原生计时格式；
+	// 只要 _n 或 _ms 任一存在，则严格按原有计数与耗时口径校验，杜绝 0ms 或缓存全命中伪速率。
+	if !hasCount && !hasMS {
+		if raw, exists := fields[phase+"_per_second"]; exists && raw != nil {
+			v, ok := jsonFloat64(raw)
+			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				return nil
+			}
+			return &v
+		}
+		return nil
+	}
+	count, _ := jsonFloat64(rawCount)
+	ms, _ := jsonFloat64(rawMS)
 	if !(count >= 1 && count == math.Trunc(count) && ms > 0) || math.IsInf(count, 0) || math.IsInf(ms, 0) {
 		return nil
 	}

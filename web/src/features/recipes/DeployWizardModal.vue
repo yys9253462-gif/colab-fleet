@@ -32,15 +32,20 @@ import DeploySuccessView from "./DeploySuccessView.vue";
 import FixedKeySwitch from "../deployments/FixedKeySwitch.vue";
 import {
   CONTEXT_PRESETS,
+  RAM_SAFE_FRACTION,
   VRAM_SAFE_FRACTION,
   calcMinVramGbForRacer,
   describeVllmAcceleration,
+  evaluateRamGuard,
   evaluateVramGuard,
   formatAdvancedOptionLabel,
   formatQuantLabel,
+  isStrataRecipe,
   isVllmRecipe,
+  lookupTypicalRamGbForGpu,
   matchesContextPreset,
   parseExplicitVllmMemUtil,
+  recipeRamBounds,
   recommendedRacerTiersForVram,
   resolveUncensoredLoRAInfo
 } from "./vramEstimate";
@@ -174,6 +179,11 @@ const uncensoredLoraEnabled = computed({
   }
 });
 const VLLM_ACCEL_PARAM_KEYS = new Set(["kv_cache_dtype", "spec_mode", "spec_draft_n_max", "flashinfer_autotune", "vision_mode"]);
+const STRATA_CONFIG_PARAM_KEYS = new Set(["low_ram_mode", "kv_cache_type", "spec_mode"]);
+const isStrata = computed(() => typeof isStrataRecipe === "function" && isStrataRecipe(props.recipe));
+const strataConfigParams = computed(() =>
+  isStrata.value ? extractedParams.value.filter((p) => STRATA_CONFIG_PARAM_KEYS.has(p.key)) : []
+);
 const vllmAccelParams = computed(() =>
   isVllmRecipe(props.recipe) ? extractedParams.value.filter((p) => VLLM_ACCEL_PARAM_KEYS.has(p.key)) : []
 );
@@ -186,7 +196,8 @@ const otherParams = computed(() =>
       p.key !== quantParam.value?.key &&
       p.key !== contextParam.value?.key &&
       p.key !== "uncensored_lora" &&
-      !(isVllmRecipe(props.recipe) && VLLM_ACCEL_PARAM_KEYS.has(p.key))
+      !(isVllmRecipe(props.recipe) && VLLM_ACCEL_PARAM_KEYS.has(p.key)) &&
+      !(isStrata.value && STRATA_CONFIG_PARAM_KEYS.has(p.key))
   )
 );
 
@@ -199,6 +210,7 @@ const estimateRequest = computed(() => {
   const resolutionRaw = String(formParams.resolution ?? "").trim();
   const kvCacheDtypeRaw = String(formParams.kv_cache_dtype ?? "").trim().toLowerCase();
   const visionModeRaw = String(formParams.vision_mode ?? "").trim().toLowerCase();
+  const lowRamModeRaw = String(formParams.low_ram_mode ?? "").trim().toLowerCase();
   return {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
@@ -211,6 +223,7 @@ const estimateRequest = computed(() => {
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
     ...(visionModeRaw === "on" || visionModeRaw === "off" ? { vision_mode: visionModeRaw } : {}),
+    ...(lowRamModeRaw === "auto" || lowRamModeRaw === "on" || lowRamModeRaw === "off" ? { low_ram_mode: lowRamModeRaw } : {}),
     include_node_capacity: true
   };
 });
@@ -304,12 +317,81 @@ function explicitVllmMemUtil(): number | null {
   return parseExplicitVllmMemUtil(formParams, props.recipe?.workflow_json);
 }
 
+function resolveNodeRamForGuard(node?: PoolNodeOut | null, cap?: Partial<VRAMNodeCapacity> | null) {
+  const observed = Boolean(cap?.ram_observed ?? node?.ram_observed);
+  const capTotal = Number(cap?.ram_total_gb ?? 0);
+  const capAvail = Number(cap?.ram_avail_gb ?? 0);
+  const nodeTotal = Number(node?.ram_total_gb ?? 0);
+  const nodeAvail = Number(node?.ram_avail_gb ?? 0);
+  const totalGb = Number.isFinite(capTotal) && capTotal > 0
+    ? capTotal
+    : Number.isFinite(nodeTotal) && nodeTotal > 0
+    ? nodeTotal
+    : 0;
+  let availGb = 0;
+  if (observed) {
+    availGb = Number.isFinite(capAvail) && capAvail > 0
+      ? capAvail
+      : Number.isFinite(nodeAvail) && nodeAvail > 0
+      ? nodeAvail
+      : 0;
+  } else if (Number.isFinite(capAvail) && capAvail > 0) {
+    availGb = capAvail;
+  } else if (Number.isFinite(nodeAvail) && nodeAvail > 0) {
+    availGb = nodeAvail;
+  } else if (isSshNode(node) && totalGb > 0) {
+    availGb = totalGb;
+  } else {
+    const typical = typeof lookupTypicalRamGbForGpu === "function" ? lookupTypicalRamGbForGpu(node?.gpu_type) : 0;
+    availGb = typical > 0 ? typical : totalGb;
+  }
+  const effectiveTotalGb = totalGb > 0 ? totalGb : availGb;
+  return { totalGb: effectiveTotalGb, availGb, observed };
+}
+
+function isExclusiveCoexistBlockedForNode(nodeId: string, cap?: Partial<VRAMNodeCapacity> | null): string {
+  const backendReason = (cap?.coexist_blocked_reason || "").trim();
+  if (backendReason) return backendReason;
+  const hasBusy = Boolean(cap?.active_deployments) || (Number(cap?.occupied_vram_gb || 0) > 0) || activeModelByNode.value.has(nodeId);
+  if (!hasBusy) return "";
+  if (isStrata.value || Boolean(props.recipe?.exclusive_gpu) || Boolean(cap?.exclusive_gpu)) {
+    return "Strata 混合分层引擎需整卡独占显存与系统内存，禁止同卡混部；请选择「替换旧模型」或「改用空闲显卡」";
+  }
+  return "";
+}
+
+function nodeRamBlockedReason(node?: PoolNodeOut | null, cap?: Partial<VRAMNodeCapacity> | null): string {
+  const backendReason = (cap?.ram_block_reason || "").trim();
+  if (backendReason) return backendReason;
+  if (!node || !props.recipe) return "";
+  const bounds = typeof recipeRamBounds === "function"
+    ? recipeRamBounds(props.recipe)
+    : { estimatedRamGb: 0, minRamGb: 0, supportsLowRam: false, exclusiveGpu: false };
+  const requiredHint = Number(cap?.required_ram_gb ?? estimate.value?.required_ram_gb ?? bounds.estimatedRamGb ?? 0);
+  if (!isStrata.value && requiredHint <= 0 && bounds.estimatedRamGb <= 0) return "";
+  const ram = resolveNodeRamForGuard(node, cap);
+  if (ram.availGb <= 0 && ram.totalGb <= 0) return "";
+  if (typeof evaluateRamGuard !== "function") return "";
+  const mode = String(formParams.low_ram_mode ?? props.recipe.workflow_json?.low_ram_mode ?? "auto");
+  const evalRes = evaluateRamGuard({
+    availRamGb: ram.availGb > 0 ? ram.availGb : ram.totalGb,
+    totalRamGb: ram.totalGb,
+    estimatedRamGb: bounds.estimatedRamGb > 0 ? bounds.estimatedRamGb : requiredHint,
+    minRamGb: Number(estimate.value?.low_ram_min_gb ?? bounds.minRamGb ?? requiredHint),
+    supportsLowRam: bounds.supportsLowRam,
+    lowRamMode: mode
+  });
+  return evalRes.blocked ? evalRes.reason : "";
+}
+
 function fitsWithExisting(nodeId: string): boolean {
   const cap = capacityById.value.get(nodeId);
   const node = props.nodes.find(n => n.id === nodeId);
   const budget = budgetFor(node);
   const diskEval = evaluateDiskBudget(effectiveDiskGb.value, node, CLOUD_DISK_SAFE_LIMIT_GB, cap?.disk_limit_gb);
   if (budget.block || diskEval.exceeds || !cap || cap.total_vram_gb <= 0) return false;
+  if (isExclusiveCoexistBlockedForNode(nodeId, cap)) return false;
+  if (nodeRamBlockedReason(node, cap)) return false;
   return evaluateVramGuard({
     totalVramGb: cap.total_vram_gb,
     requiredVramGb: budget.required,
@@ -349,7 +431,14 @@ const idleFitNode = computed(() => onlineNodes.value.find(n => !isExclusivelyLoc
   !capacityById.value.get(n.id)?.active_deployments && !activeModelByNode.value.has(n.id) &&
   !needsOccupancyCheck(n) && fitsWithExisting(n.id)
 ));
-const canCoexistOnBusyNode = computed(() => fitsWithExisting(selectedNodeId.value));
+const coexistBlockedReason = computed(() => {
+  if (!chosenNode.value || !chosenNodeBusyModel.value) return "";
+  return isExclusiveCoexistBlockedForNode(chosenNode.value.id, capacity.value);
+});
+const canCoexistOnBusyNode = computed(() => !coexistBlockedReason.value && fitsWithExisting(selectedNodeId.value));
+const coexistBlockedByExclusive = computed(
+  () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "coexist" && Boolean(coexistBlockedReason.value)
+);
 const effectiveOccupiedGb = computed(() => chosenNodeBusyModel.value && busyStrategy.value === "replace"
   ? capacity.value?.replace_occupied_vram_gb ?? 0 : capacity.value?.occupied_vram_gb ?? 0);
 const effectiveTotalNeededGb = computed(() => effectiveOccupiedGb.value + dynamicVramGb.value);
@@ -423,14 +512,88 @@ const vramStatus = computed(() => {
   };
 });
 
+const ramStatus = computed(() => {
+  if (!chosenNode.value || !capacity.value || !props.recipe) return null;
+  const bounds = typeof recipeRamBounds === "function"
+    ? recipeRamBounds(props.recipe)
+    : { estimatedRamGb: 0, minRamGb: 0, supportsLowRam: false, exclusiveGpu: false };
+  const capReqRam = Number(capacity.value.required_ram_gb ?? 0);
+  const estReqRam = Number(estimate.value?.required_ram_gb ?? 0);
+  const backendRamBlock = (capacity.value.ram_block_reason || "").trim();
+  const hasRamSignal = isStrata.value || capReqRam > 0 || estReqRam > 0 || bounds.estimatedRamGb > 0 || Boolean(backendRamBlock);
+  if (!hasRamSignal) return null;
+
+  const nodeRam = resolveNodeRamForGuard(chosenNode.value, capacity.value);
+  const estMin = bounds.estimatedRamGb > 0 ? bounds.estimatedRamGb : (estReqRam > 0 ? estReqRam : capReqRam);
+  const lowMin = Number(estimate.value?.low_ram_min_gb ?? 0) > 0
+    ? Number(estimate.value!.low_ram_min_gb)
+    : bounds.minRamGb > 0
+    ? bounds.minRamGb
+    : estMin;
+  const currentMode = String(formParams.low_ram_mode ?? props.recipe.workflow_json?.low_ram_mode ?? "auto").trim().toLowerCase();
+  const guard = typeof evaluateRamGuard === "function"
+    ? evaluateRamGuard({
+        availRamGb: nodeRam.availGb > 0 ? nodeRam.availGb : nodeRam.totalGb,
+        totalRamGb: nodeRam.totalGb,
+        estimatedRamGb: estMin,
+        minRamGb: lowMin,
+        supportsLowRam: bounds.supportsLowRam || lowMin < estMin,
+        lowRamMode: currentMode
+      })
+    : null;
+
+  const requiredRamGb = capReqRam > 0 ? capReqRam : (guard?.requiredRamGb ?? estReqRam);
+  const availRamGb = nodeRam.availGb > 0 ? nodeRam.availGb : nodeRam.totalGb;
+  const totalRamGb = nodeRam.totalGb > 0 ? nodeRam.totalGb : availRamGb;
+  const safeAvailRamGb = Math.round(availRamGb * (typeof RAM_SAFE_FRACTION === "number" ? RAM_SAFE_FRACTION : 0.9) * 10) / 10;
+  const blocked = Boolean(backendRamBlock) || Boolean(guard?.blocked);
+  const modeUsed = estimate.value?.ram_mode_used || guard?.ramModeUsed || "resident";
+  const level: "safe" | "tight" | "blocked" = blocked
+    ? "blocked"
+    : guard?.autoSwitched || modeUsed === "low_ram" || (availRamGb > 0 && requiredRamGb / availRamGb > 0.78)
+    ? "tight"
+    : "safe";
+  const text = backendRamBlock || guard?.reason || (
+    blocked
+      ? `主机系统内存不足：需 ${requiredRamGb.toFixed(1)} GiB，当前安全可用 ${safeAvailRamGb.toFixed(1)} GiB`
+      : `系统内存绿灯通过：需 ${requiredRamGb.toFixed(1)} GiB，安全可用 ${safeAvailRamGb.toFixed(1)} GiB`
+  );
+  const percent = availRamGb > 0 ? Math.min(100, Math.round((requiredRamGb / availRamGb) * 1000) / 10) : 100;
+  const canSwitchLowRam = blocked && (bounds.supportsLowRam || lowMin < estMin) && currentMode !== "on" && safeAvailRamGb + 1e-6 >= lowMin;
+  return {
+    level,
+    blocked,
+    text,
+    requiredRamGb,
+    availRamGb,
+    totalRamGb,
+    safeAvailRamGb,
+    observed: nodeRam.observed,
+    modeUsed,
+    lowMin,
+    percent,
+    canSwitchLowRam
+  };
+});
+
+const ramBlocked = computed(() => Boolean(ramStatus.value?.blocked));
+const diskBreakdown = computed(() => estimate.value?.disk_breakdown ?? null);
+const diskMeterPercent = computed(() => {
+  const limit = chosenNodeDiskBudget.value.referenceLimitGb;
+  if (!limit || limit <= 0) return null;
+  return Math.min(100, Math.round((effectiveDiskGb.value / limit) * 1000) / 10);
+});
+
 const blockedByVram = computed(() =>
   Boolean(hardwareBlocked.value) ||
+  Boolean(ramBlocked.value) ||
+  Boolean(coexistBlockedByExclusive.value) ||
   (vramStatus.value?.level === "blocked" && !forceOverride.value) ||
   (Boolean(chosenNodeDiskBudget.value?.exceeds) && !forceOverride.value)
 );
-const vramOnlyBlocked = computed(() => !hardwareBlocked.value && vramStatus.value?.level === "blocked");
-const diskBlocked = computed(() => !hardwareBlocked.value && Boolean(chosenNodeDiskBudget.value?.exceeds));
-const allowForceOverrideForChosen = computed(() => !hardwareBlocked.value && chosenBudget.value.allowForceOverride);
+const vramOnlyBlocked = computed(() => !hardwareBlocked.value && !ramBlocked.value && vramStatus.value?.level === "blocked");
+const diskBlocked = computed(() => !hardwareBlocked.value && !ramBlocked.value && Boolean(chosenNodeDiskBudget.value?.exceeds));
+const allowForceOverrideForChosen = computed(() => !hardwareBlocked.value && !ramBlocked.value && chosenBudget.value.allowForceOverride);
 // 手动选择被独占认领的显卡时，后端按显式指定复核，需管理员确认会与独占作业争抢显存。
 const chosenNodeLockHolder = computed(() => chosenNode.value?.lock_holder?.trim() || "");
 const chosenNodeLocked = computed(() => isExclusivelyLocked(chosenNode.value));
@@ -623,11 +786,27 @@ function formatNodeOption(n: PoolNodeOut): string {
   const busy = activeModelByNode.value.get(n.id);
   const statusTag = isExclusivelyLocked(n) ? "[已独占]" : needsOccupancyCheck(n) ? "[占用待核实]"
     : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
-  return `${srcTag}${statusTag} ${formatNodeLabel(n, ui.privacyMask)} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
+  const vramGb = (cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1);
+  const rawRamTotal = Number(cap?.ram_total_gb ?? n.ram_total_gb ?? 0);
+  const rawRamAvail = Number(cap?.ram_avail_gb ?? n.ram_avail_gb ?? 0);
+  const displayRam = Number.isFinite(rawRamTotal) && rawRamTotal > 0
+    ? rawRamTotal
+    : Number.isFinite(rawRamAvail) && rawRamAvail > 0
+    ? rawRamAvail
+    : 0;
+  const capacityText = displayRam > 0
+    ? `${vramGb}G显存 · ${Math.round(displayRam)}G内存`
+    : `${vramGb} GB`;
+  return `${srcTag}${statusTag} ${formatNodeLabel(n, ui.privacyMask)} (${capacityText})`;
+}
+
+function switchToLowRamMode(): void {
+  formParams.low_ram_mode = "on";
+  deployError.value = "";
 }
 
 async function handleSubmit(): Promise<void> {
-  if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value || blockedByKey.value) return;
+  if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value || ramBlocked.value || coexistBlockedByExclusive.value || blockedByKey.value) return;
   if (needsLockedConfirm.value) {
     deployError.value = "所选显卡已被独占认领，请先勾选确认或改选其他显卡";
     return;
@@ -725,8 +904,13 @@ function goRacer(): void {
     // 优先采用顶层显存需求并按安全系数（常规 0.92 / vLLM 0.90）折算最低物理显存，终结 23 GB 仍推荐 L4 的死循环
     const required = estimate.value.required_vram_gb || dynamicVramGb.value;
     const vllm = isVllmRecipe(props.recipe);
-    const targetVram = calcMinVramGbForRacer(required, vllm);
-    const gpuTiers = recommendedRacerTiersForVram(required, props.recipe.default_gpu, vllm);
+    const strata = isStrata.value;
+    const targetVram = Math.max(strata ? 24 : 0, calcMinVramGbForRacer(required, vllm));
+    let gpuTiers = recommendedRacerTiersForVram(required, props.recipe.default_gpu, vllm);
+    if (strata) {
+      gpuTiers = gpuTiers.filter((t) => !/^T4/i.test(t));
+      if (gpuTiers.length === 0) gpuTiers = ["A100-40GB", "G4-Blackwell-96GB", "A100-80GB"];
+    }
     draftStore.setRacerDraft({
       gpuTiers,
       minVramGb: targetVram,
@@ -834,7 +1018,9 @@ function goRacer(): void {
               </span>
               <span class="text-[10px] text-nexus-muted">
                 {{
-                  canCoexistOnBusyNode
+                  coexistBlockedReason
+                    ? coexistBlockedReason
+                    : canCoexistOnBusyNode
                     ? `合计预估占用在 92% 安全线以内`
                     : `合并占用超 92% 红线，需选择替换模式`
                 }}
@@ -882,7 +1068,7 @@ function goRacer(): void {
             <div class="flex items-center gap-2">
               <ShieldCheck v-if="vramStatus.level === 'safe'" class="h-4 w-4 shrink-0" />
               <AlertTriangle v-else class="h-4 w-4 shrink-0" />
-              <span>{{ vramStatus.text }}</span>
+              <span><strong v-if="isStrata">显存（热专家池）· </strong>{{ vramStatus.text }}</span>
             </div>
             <button
               v-if="vramStatus.level === 'blocked'"
@@ -934,6 +1120,73 @@ function goRacer(): void {
           </label>
         </div>
 
+        <!-- 系统内存（冷专家池）三联预检条（Strata 引擎硬拦截，不可误点小内存卡） -->
+        <div
+          v-if="ramStatus"
+          data-testid="strata-ram-budget"
+          class="space-y-2 rounded-xl border px-3.5 py-3"
+          :class="
+            ramStatus.level === 'blocked'
+              ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              : ramStatus.level === 'tight'
+              ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+          "
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <ShieldCheck v-if="ramStatus.level === 'safe'" class="h-4 w-4 shrink-0" />
+              <AlertTriangle v-else class="h-4 w-4 shrink-0" />
+              <span><strong>系统内存（冷专家池）· </strong>{{ ramStatus.text }}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-if="ramStatus.canSwitchLowRam"
+                type="button"
+                class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+                @click="switchToLowRamMode"
+              >
+                切换低内存模式（最低 {{ ramStatus.lowMin.toFixed(1) }} GiB）
+              </button>
+              <button
+                v-if="ramStatus.blocked"
+                type="button"
+                class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+                @click="goRacer"
+              >
+                去抢大内存显卡 →
+              </button>
+            </div>
+          </div>
+          <div class="space-y-1">
+            <div class="relative flex h-2 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
+              <div
+                class="h-full transition-all duration-300"
+                :class="
+                  ramStatus.level === 'blocked'
+                    ? 'bg-rose-500'
+                    : ramStatus.level === 'tight'
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-500'
+                "
+                :style="{ width: `${Math.min(100, Math.max(4, ramStatus.percent))}%` }"
+                title="模型预计所需主机系统内存"
+              />
+              <span
+                class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500"
+                style="left: 90%"
+                title="90% 系统内存安全红线（保留 10% 给系统内核与页缓存）"
+              />
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] opacity-85">
+              <span>
+                预计需 {{ ramStatus.requiredRamGb.toFixed(1) }} GiB / 安全可用 {{ ramStatus.safeAvailRamGb.toFixed(1) }} GiB（总 {{ ramStatus.totalRamGb.toFixed(1) }} GiB · {{ ramStatus.observed ? "实测" : "规格估算" }}）
+              </span>
+              <span>{{ ramStatus.modeUsed === "low_ram" ? "低内存映射模式 · 90% 红线" : "常规常驻模式 · 90% 红线" }}</span>
+            </div>
+          </div>
+        </div>
+
         <label class="block space-y-1.5">
           <span class="font-medium text-nexus-text">目标算力节点（优先锁定显存充裕的空闲显卡）</span>
           <select :value="selectedNodeId" class="nexus-select w-full truncate bg-nexus-bg"
@@ -975,7 +1228,25 @@ function goRacer(): void {
           </div>
           <div class="flex items-start gap-1.5 leading-relaxed">
             <HardDrive class="mt-0.5 h-3.5 w-3.5 shrink-0" :class="chosenNodeDiskBudget.exceeds ? 'text-rose-500' : 'text-emerald-500'" />
-            <span>{{ chosenNodeDiskBudget.message }}</span>
+            <span><strong v-if="isStrata || diskBreakdown">磁盘（含伴生/查表）· </strong>{{ chosenNodeDiskBudget.message }}</span>
+          </div>
+          <div v-if="(isStrata || diskBreakdown) && diskMeterPercent !== null" class="space-y-1 pt-0.5" data-testid="strata-disk-breakdown">
+            <div class="relative flex h-1.5 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
+              <div
+                class="h-full transition-all duration-300"
+                :class="chosenNodeDiskBudget.exceeds ? 'bg-rose-500' : diskMeterPercent > 80 ? 'bg-amber-400' : 'bg-emerald-500'"
+                :style="{ width: `${Math.min(100, Math.max(4, diskMeterPercent))}%` }"
+              />
+            </div>
+            <div v-if="diskBreakdown" class="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] opacity-85">
+              <span>
+                主权重 {{ diskBreakdown.weights_gb.toFixed(1) }} GB
+                <template v-if="diskBreakdown.table_gb > 0"> · 外置查表 {{ diskBreakdown.table_gb.toFixed(1) }} GB（固态盘直读）</template>
+                <template v-if="diskBreakdown.companion_gb > 0"> · 伴生组件 {{ diskBreakdown.companion_gb.toFixed(1) }} GB</template>
+                · 引擎 {{ diskBreakdown.engine_gb.toFixed(1) }} GB
+              </span>
+              <span>{{ effectiveDiskGb.toFixed(1) }} / {{ chosenNodeDiskBudget.referenceLimitGb?.toFixed(1) }} GB</span>
+            </div>
           </div>
           <label
             v-if="diskBlocked && !vramOnlyBlocked && allowForceOverrideForChosen"
@@ -1103,6 +1374,40 @@ function goRacer(): void {
                 {{ ctx.label }}
               </button>
             </div>
+          </div>
+        </div>
+
+        <div
+          v-if="isStrata && strataConfigParams.length > 0"
+          data-testid="strata-config-section"
+          class="space-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-500/5 px-3.5 py-3 text-[11px]"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+              <Zap class="h-3.5 w-3.5 text-indigo-500" />
+              Strata 混合分层引擎配置（整卡独占 · 禁同卡混部）
+            </span>
+            <span class="rounded-md bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+              热专家显存 + 冷专家内存
+            </span>
+          </div>
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <label v-for="p in strataConfigParams" :key="p.key" class="block space-y-1">
+              <span class="font-medium text-nexus-muted">{{ p.label || p.key }}</span>
+              <select
+                v-if="p.options && p.options.length > 0"
+                v-model="formParams[p.key]"
+                class="nexus-select bg-nexus-bg py-1.5"
+              >
+                <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
+              </select>
+              <input
+                v-else
+                v-model="formParams[p.key]"
+                type="text"
+                class="nexus-input bg-nexus-bg py-1.5 font-mono"
+              />
+            </label>
           </div>
         </div>
 
@@ -1263,7 +1568,7 @@ function goRacer(): void {
       <button
         v-if="onlineNodes.length > 0"
         type="button"
-        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm || needsLockedConfirm || blockedByKey"
+        :disabled="deploying || !vramStatus || blockedByVram || ramBlocked || coexistBlockedByExclusive || needsReplaceConfirm || needsLockedConfirm || blockedByKey"
         class="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
         :class="chosenNodeBusyModel && busyStrategy === 'replace' ? 'bg-amber-600 hover:bg-amber-500' : 'nexus-btn-primary'"
         @click="void handleSubmit()"
@@ -1280,6 +1585,10 @@ function goRacer(): void {
             ? (loading ? "正在核算显存…" : "等待显存估算")
             : hardwareBlocked
             ? "所选显卡与当前精度不兼容"
+            : ramBlocked
+            ? "系统内存不足（请切低内存或换大内存卡）"
+            : coexistBlockedByExclusive
+            ? "Strata 禁止同卡混部（请选择替换或空闲卡）"
             : blockedByVram && vramOnlyBlocked && diskBlocked
             ? "显存与磁盘均超上限（请换卡或勾选覆盖）"
             : blockedByVram && diskBlocked && !vramOnlyBlocked

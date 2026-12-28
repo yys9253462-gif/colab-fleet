@@ -23,9 +23,13 @@ func parseModelsYAML(src, filename string) ([]ModelSpec, error) {
 			if cur.Workflow.ServicePort == 0 && cur.Workflow.Port > 0 {
 				cur.Workflow.ServicePort = cur.Workflow.Port
 			}
-			if strings.TrimSpace(cur.Workflow.HealthPath) == "" &&
-				(cur.Workflow.Engine == string(EngineVLLM) || cur.Workflow.Engine == string(EngineLlamaServer)) {
-				cur.Workflow.HealthPath = "/v1/models"
+			if strings.TrimSpace(cur.Workflow.HealthPath) == "" {
+				switch cur.Workflow.Engine {
+				case string(EngineVLLM), string(EngineLlamaServer):
+					cur.Workflow.HealthPath = "/v1/models"
+				case string(EngineStrata):
+					cur.Workflow.HealthPath = "/health"
+				}
 			}
 			models = append(models, *cur)
 			cur = nil
@@ -422,6 +426,22 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.MoEBackend, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "n_cpu_moe":
 		w.NCPUMoE, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "strata_family":
+		w.StrataFamily, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "strata_variant":
+		w.StrataVariant, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "companion_repo":
+		w.CompanionRepo, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "min_ram_gb":
+		w.MinRAMGB, err = strconv.ParseFloat(rawVal, 64)
+	case "low_ram_min_gb":
+		w.LowRAMMinGB, err = strconv.ParseFloat(rawVal, 64)
+	case "companion_disk_gb":
+		w.CompanionDiskGB, err = strconv.ParseFloat(rawVal, 64)
+	case "table_disk_gb":
+		w.TableDiskGB, err = strconv.ParseFloat(rawVal, 64)
+	case "low_ram_mode":
+		w.LowRAMMode, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "mmproj":
 		w.MMProj, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "uncensored_lora":

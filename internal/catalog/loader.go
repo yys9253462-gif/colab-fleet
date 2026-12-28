@@ -17,20 +17,23 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=32、uncensored=29、image=20、video=8、audio=27）。
-const ExpectedBuiltinCount = 116
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=37、uncensored=33、image=20、video=8、audio=27）。
+const ExpectedBuiltinCount = 125
 
 const (
 	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
 	builtinVRAMHardLimitRatio = 0.92
 	// builtinVLLMPoolLimitRatio 为 vLLM 引擎在默认云卡真机物理可用显存上的预留池上限比例（90%）。
 	builtinVLLMPoolLimitRatio = 0.90
+	// builtinStrataRAMLimitRatio 为 Strata 引擎在默认云卡真机可用系统内存上的安全红线比例（90%）。
+	builtinStrataRAMLimitRatio = 0.90
 )
 
 var manifestOrder = []string{
 	"models/llm.yaml",
 	"models/llm_l4.yaml",
 	"models/g4_blackwell.yaml",
+	"models/strata.yaml",
 	"models/uncensored.yaml",
 	"models/uncensored_l4.yaml",
 	"models/image.yaml",
@@ -51,13 +54,14 @@ var validCategories = map[Category]bool{
 var validEngines = map[Engine]bool{
 	EngineVLLM:           true,
 	EngineLlamaServer:    true,
+	EngineStrata:         true,
 	EngineDiffusersImage: true,
 	EngineDiffusersVideo: true,
 	EngineTTSServer:      true,
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 116 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 125 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -143,6 +147,56 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 	if !SupportsTuningProtocol(m.Protocol()) {
 		return fmt.Errorf("%s 模型 %s 推导协议不受支持: %s", sourceFile, m.ID, m.Protocol())
 	}
+	if m.Workflow.Engine == string(EngineStrata) {
+		if err := validateStrataWorkflowFields(m, sourceFile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateStrataWorkflowFields 严格校验 Strata 引擎配方的家族、档位、伴生仓及系统内存与磁盘分项元数据。
+func validateStrataWorkflowFields(m ModelSpec, sourceFile string) error {
+	fam := strings.ToLower(strings.TrimSpace(m.Workflow.StrataFamily))
+	switch fam {
+	case "nemochonk", "qwen38", "hy4", "ling32", "dsv41":
+	default:
+		return fmt.Errorf("%s 模型 %s 的 strata_family 仅支持 nemochonk/qwen38/hy4/ling32/dsv41，实际: %q", sourceFile, m.ID, m.Workflow.StrataFamily)
+	}
+	if strings.TrimSpace(m.Workflow.StrataVariant) == "" {
+		return fmt.Errorf("%s 模型 %s 缺少必填 strata_variant 权重档位标识", sourceFile, m.ID)
+	}
+	if comp := strings.TrimSpace(m.Workflow.CompanionRepo); comp != "" && !strings.Contains(comp, "/") {
+		return fmt.Errorf("%s 模型 %s 的 companion_repo 仓名非法: %q", sourceFile, m.ID, comp)
+	}
+	lowMode := strings.ToLower(strings.TrimSpace(m.Workflow.LowRAMMode))
+	if lowMode != "" && lowMode != "auto" && lowMode != "on" && lowMode != "off" {
+		return fmt.Errorf("%s 模型 %s 的 low_ram_mode 仅支持 auto/on/off，实际: %q", sourceFile, m.ID, m.Workflow.LowRAMMode)
+	}
+	for name, val := range map[string]float64{
+		"min_ram_gb":        m.Workflow.MinRAMGB,
+		"low_ram_min_gb":    m.Workflow.LowRAMMinGB,
+		"companion_disk_gb": m.Workflow.CompanionDiskGB,
+		"table_disk_gb":     m.Workflow.TableDiskGB,
+	} {
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Errorf("%s 模型 %s 字段 %s 必须为有限数值", sourceFile, m.ID, name)
+		}
+	}
+	if m.Workflow.MinRAMGB <= 0 {
+		return fmt.Errorf("%s 模型 %s 的 min_ram_gb 必须大于 0，实际: %.2f", sourceFile, m.ID, m.Workflow.MinRAMGB)
+	}
+	if m.Workflow.LowRAMMinGB < 0 || m.Workflow.LowRAMMinGB > m.Workflow.MinRAMGB {
+		return fmt.Errorf("%s 模型 %s 的 low_ram_min_gb（%.2f）必须满足 0 <= low_ram_min_gb <= min_ram_gb（%.2f）",
+			sourceFile, m.ID, m.Workflow.LowRAMMinGB, m.Workflow.MinRAMGB)
+	}
+	if m.Workflow.CompanionDiskGB < 0 || m.Workflow.TableDiskGB < 0 {
+		return fmt.Errorf("%s 模型 %s 的 companion_disk_gb 与 table_disk_gb 不得为负数", sourceFile, m.ID)
+	}
+	if m.Workflow.CompanionDiskGB+m.Workflow.TableDiskGB > m.EstimatedDiskGB {
+		return fmt.Errorf("%s 模型 %s 的伴生与查表磁盘之和（%.2f GB）超出 estimated_disk_gb（%.2f GB）",
+			sourceFile, m.ID, m.Workflow.CompanionDiskGB+m.Workflow.TableDiskGB, m.EstimatedDiskGB)
+	}
 	return nil
 }
 
@@ -180,10 +234,36 @@ func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
 				m.ID, m.Workflow.Engine, m.EstimatedVRAMGB, tier.CanonicalTier, realLimit, nominalLimit)
 		}
 	}
+	if m.Workflow.Engine == string(EngineStrata) {
+		if m.DefaultGPU == "T4-16GB" {
+			return fmt.Errorf("Strata 模型 %s 禁止将默认显卡设为 T4-16GB（算力不足且系统内存仅 12 GiB）", m.ID)
+		}
+		if m.Workflow.MinRAMGB <= 0 || m.Workflow.LowRAMMinGB < 0 || m.Workflow.LowRAMMinGB > m.Workflow.MinRAMGB {
+			return fmt.Errorf("Strata 模型 %s 内存红线字段非法: min_ram_gb=%.2f low_ram_min_gb=%.2f",
+				m.ID, m.Workflow.MinRAMGB, m.Workflow.LowRAMMinGB)
+		}
+		usableRAM := colab.UsableRAMForGPU(m.DefaultGPU)
+		if usableRAM <= 0 {
+			return fmt.Errorf("Strata 模型 %s 默认显卡 %s 缺少有效系统内存基线", m.ID, m.DefaultGPU)
+		}
+		requiredRAM := m.Workflow.MinRAMGB
+		if strings.EqualFold(strings.TrimSpace(m.Workflow.LowRAMMode), "on") && m.Workflow.LowRAMMinGB > 0 {
+			requiredRAM = m.Workflow.LowRAMMinGB
+		}
+		if maxRAM := usableRAM * builtinStrataRAMLimitRatio; requiredRAM > maxRAM+eps {
+			return fmt.Errorf("Strata 模型 %s 所需系统内存 %.2f GiB 超出默认卡 %s 安全上限 %.2f GiB（基线 %.2f GiB × 90%%）",
+				m.ID, requiredRAM, m.DefaultGPU, maxRAM, usableRAM)
+		}
+		usableDisk := colab.UsableDiskForGPU(m.DefaultGPU)
+		if usableDisk <= 0 || m.EstimatedDiskGB > usableDisk+eps {
+			return fmt.Errorf("Strata 模型 %s 预计磁盘 %.2f GB 超出默认卡 %s 可用磁盘上限 %.2f GB",
+				m.ID, m.EstimatedDiskGB, m.DefaultGPU, usableDisk)
+		}
+	}
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 116 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 125 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
@@ -356,6 +436,30 @@ func validateBuiltinInvariants(cat *Catalog) error {
 			if strings.Contains(qLow, "nvfp4") {
 				return fmt.Errorf("L4 默认配方 %s 禁止使用 Blackwell 专有 NVFP4 格式", m.ID)
 			}
+		}
+	}
+	for _, st := range []struct {
+		id     string
+		cat    Category
+		family string
+		source string
+	}{
+		{"model-nemochonk-nano-95b-strata", CategoryLLM, "nemochonk", "measured"},
+		{"model-nemochonk-nano-95b-uncensored-strata", CategoryUncensored, "nemochonk", "estimated"},
+		{"model-qwen38-flash-next-125b-strata", CategoryLLM, "qwen38", "measured"},
+		{"model-qwen38-flash-next-125b-uncensored-strata", CategoryUncensored, "qwen38", "estimated"},
+		{"model-hy41-flash-155b-strata", CategoryLLM, "hy4", "measured"},
+		{"model-hy41-flash-155b-uncensored-strata", CategoryUncensored, "hy4", "estimated"},
+		{"model-ling-32-air-104b-strata", CategoryLLM, "ling32", "measured"},
+		{"model-deepseek-v41-flash-763b-strata", CategoryLLM, "dsv41", "measured"},
+		{"model-deepseek-v41-flash-763b-uncensored-strata", CategoryUncensored, "dsv41", "estimated"},
+	} {
+		spec, ok := cat.Get(st.id)
+		if !ok || spec.Category != st.cat || spec.Workflow.Engine != string(EngineStrata) || spec.Workflow.StrataFamily != st.family {
+			return fmt.Errorf("缺少 Strata 核心王牌配方 %s 或分类/引擎/家族异常", st.id)
+		}
+		if spec.Workflow.L4SpeedSource != st.source {
+			return fmt.Errorf("Strata 配方 %s 速度来源必须为 %q，实际 %q", st.id, st.source, spec.Workflow.L4SpeedSource)
 		}
 	}
 	return nil

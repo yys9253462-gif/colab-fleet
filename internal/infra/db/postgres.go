@@ -806,7 +806,7 @@ func ValidateDialectCompatibility(dialect Dialect, query string) error {
 	return nil
 }
 
-const knownBoolColsGroup = `(SYNC_BALANCE_UNAVAILABLE|VRAM_USED_OBSERVED|GPU_UTIL_OBSERVED|SAMPLE_AVAILABLE)`
+const knownBoolColsGroup = `(SYNC_BALANCE_UNAVAILABLE|VRAM_USED_OBSERVED|GPU_UTIL_OBSERVED|SAMPLE_AVAILABLE|RAM_OBSERVED)`
 
 var (
 	reBoolColCoalesceInt = regexp.MustCompile(`COALESCE\s*\(\s*(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?` + knownBoolColsGroup + `\s*,\s*[01]\b`)

@@ -13,11 +13,17 @@ const sourceLabel = computed(() => {
     case "llamacpp_metrics": return "llama.cpp · 引擎累计均值";
     case "llamacpp_response": return "llama.cpp · 最近一次有计时的请求";
     case "vllm_metrics": return "vLLM · 引擎累计均值";
+    case "strata_metrics":
+    case "strata_timings":
+      return "Strata · 引擎累计均值";
+    case "strata_response": return "Strata · 最近请求计时";
     default: return sample.value ? "引擎统计" : "暂无数据";
   }
 });
 
-const fromResponse = computed(() => sample.value?.source === "llamacpp_response");
+const fromResponse = computed(() =>
+  sample.value?.source === "llamacpp_response" || sample.value?.source === "strata_response"
+);
 const sourceHint = computed(() => {
   if (fromResponse.value) return "最近一次成功请求中，引擎返回的生成速度与提示词处理速度";
   if (sample.value) return "引擎记录的各阶段 token 数除以对应阶段的累计处理耗时";

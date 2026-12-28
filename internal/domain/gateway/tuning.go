@@ -211,6 +211,9 @@ func isUpstreamEngineFatal500(lowReason, lowRaw string) bool {
 			"bus error",
 			"engine died",
 			"worker died",
+			"panicked at",
+			"strata_engine",
+			"no host memory",
 			"nan logits",
 			"logits nan",
 			"logprob: null",
@@ -624,7 +627,7 @@ func ApplyTuningToChatPayloadWithEngine(payload map[string]any, tuning *RuntimeT
 	setFloat("temperature", tuning.Temperature)
 	setFloat("top_p", tuning.TopP)
 	setFloat("presence_penalty", tuning.PresencePenalty)
-	if tuning.TopK != nil {
+	if tuning.TopK != nil && normalizeEngineType(engineType) != "strata" {
 		if ov || payload["top_k"] == nil {
 			payload["top_k"] = *tuning.TopK
 		}

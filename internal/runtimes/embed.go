@@ -57,9 +57,11 @@ var (
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
 	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:(?:===|==|>=|<=|!=|~=|(?:\<|\>))[A-Za-z0-9.*+_-]{1,32}(?:,(?:===|==|>=|<=|!=|~=|(?:\<|\>))[A-Za-z0-9.*+_-]{1,32})*)?$`)
 	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
-	safeLogFileRe    = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|custom)_([1-9][0-9]{0,4})\.log$`)
-	safeIgnoreRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
-	safeParserNameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
+	safeLogFileRe       = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|strata|custom)_([1-9][0-9]{0,4})\.log$`)
+	safeIgnoreRe        = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
+	safeParserNameRe    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
+	safeStrataVariantRe = regexp.MustCompile(`^[A-Za-z0-9*?_][A-Za-z0-9._/*?-]{0,95}$`)
+	safeRepoPairRe      = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 )
 
 // VLLMParams 描述渲染 vLLM 启动脚本所需的强类型参数。
@@ -176,6 +178,27 @@ type MultimodalParams struct {
 	AudioBackend    string
 	MaxNumSeqs      int
 	StreamChunked   string
+}
+
+// StrataParams 描述渲染锁版本安全 Strata 无头远端启动脚本所需的强类型参数。
+type StrataParams struct {
+	CardStart       time.Time
+	ModelID         string
+	ModelAlias      string
+	Family          string // 白名单：nemochonk | qwen38
+	Variant         string
+	CompanionRepo   string
+	Port            int
+	CtxSize         int
+	KVCacheType     string
+	LowRAMMode      string // 白名单：auto | on | off
+	SpecMode        string // 白名单：auto | on | off | mtp | dmtp5 | dflash2
+	VisionMode      string // 白名单：off | on
+	MinRAMGB        float64
+	LowRAMMinGB     float64
+	EstimatedDiskGB float64
+	HFEndpoint      string
+	HFToken         string
 }
 
 // HealthProbeParams 描述渲染远端模型存活与显卡遥测探针脚本的参数。
@@ -777,6 +800,138 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	return r.Replace(mustReadAsset("llama_launcher.sh")) + "\n", nil
 }
 
+// RenderStrataLauncher 渲染锁版本受审 Strata 无头安全部署启动脚本（严格校验并消毒全部参数）。
+func RenderStrataLauncher(p StrataParams) (string, error) {
+	modelID, err := sanitizeArgToken(p.ModelID, "model_id")
+	if err != nil || modelID == "" {
+		return "", fmt.Errorf("model_id 非法或为空: %v", err)
+	}
+	modelAlias := modelID
+	if strings.TrimSpace(p.ModelAlias) != "" {
+		modelAlias, err = sanitizeArgToken(p.ModelAlias, "model_alias")
+		if err != nil || strings.Contains(modelAlias, ",") {
+			return "", fmt.Errorf("model_alias 含非法字符或逗号: %q", p.ModelAlias)
+		}
+	}
+	family := strings.ToLower(strings.TrimSpace(p.Family))
+	switch family {
+	case "nemochonk", "qwen38", "hy4", "ling32", "dsv41":
+	default:
+		return "", fmt.Errorf("strata family 仅支持白名单 nemochonk/qwen38/hy4/ling32/dsv41，实际: %q", p.Family)
+	}
+	variant, err := SanitizeShellValue(p.Variant, "variant")
+	if err != nil {
+		return "", err
+	}
+	if variant != "" {
+		if strings.HasPrefix(variant, "-") || strings.Contains(variant, "..") || !safeStrataVariantRe.MatchString(variant) {
+			return "", fmt.Errorf("strata variant 含非法字符或路径穿越: %q", p.Variant)
+		}
+	}
+	companionRepo, err := sanitizeArgToken(p.CompanionRepo, "companion_repo")
+	if err != nil {
+		return "", err
+	}
+	if companionRepo != "" {
+		if strings.Contains(companionRepo, "..") || !safeRepoPairRe.MatchString(companionRepo) {
+			return "", fmt.Errorf("companion_repo 仅允许合法 org/repo 仓库标识: %q", p.CompanionRepo)
+		}
+	}
+	port := p.Port
+	if port == 0 {
+		port = 8000
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("strata 监听端口越界（允许 1..65535）: %d", port)
+	}
+	ctxSize := p.CtxSize
+	if ctxSize <= 0 {
+		ctxSize = 32768
+	}
+	if ctxSize < 256 || ctxSize > 1048576 {
+		return "", fmt.Errorf("strata ctx_size 越界（允许 256..1048576）: %d", ctxSize)
+	}
+	kvCacheType := strings.ToLower(strings.TrimSpace(p.KVCacheType))
+	switch kvCacheType {
+	case "", "auto", "int8", "q4_0", "k8v4", "fp16", "fp8", "fp4", "q8_0", "bf16":
+	default:
+		return "", fmt.Errorf("strata kv_cache_type 不在白名单内: %q", p.KVCacheType)
+	}
+	lowRAMMode := strings.ToLower(strings.TrimSpace(p.LowRAMMode))
+	if lowRAMMode == "" {
+		lowRAMMode = "auto"
+	}
+	switch lowRAMMode {
+	case "auto", "on", "off":
+	default:
+		return "", fmt.Errorf("strata low_ram_mode 仅支持 auto/on/off，实际: %q", p.LowRAMMode)
+	}
+	specMode := strings.ToLower(strings.TrimSpace(p.SpecMode))
+	if specMode == "" {
+		specMode = "auto"
+	}
+	switch specMode {
+	case "auto", "on", "off", "mtp", "dmtp5", "dflash2", "dfly2.1", "dspark":
+	default:
+		return "", fmt.Errorf("strata spec_mode 仅支持 auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark，实际: %q", p.SpecMode)
+	}
+	visionMode := strings.ToLower(strings.TrimSpace(p.VisionMode))
+	if visionMode == "" {
+		visionMode = "off"
+	}
+	switch visionMode {
+	case "off", "on":
+	default:
+		return "", fmt.Errorf("strata vision_mode 仅支持 off/on，实际: %q", p.VisionMode)
+	}
+	for name, val := range map[string]float64{
+		"min_ram_gb":        p.MinRAMGB,
+		"low_ram_min_gb":    p.LowRAMMinGB,
+		"estimated_disk_gb": p.EstimatedDiskGB,
+	} {
+		if !(val >= 0 && val <= 100000) {
+			return "", fmt.Errorf("strata 参数 %s 越界或非有限数值: %v", name, val)
+		}
+	}
+	hfEndpoint, err := SanitizeHTTPSURL(p.HFEndpoint)
+	if err != nil {
+		return "", err
+	}
+	hfToken, err := SanitizeShellValue(p.HFToken, "hf_token")
+	if err != nil {
+		return "", err
+	}
+	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
+	if err != nil {
+		return "", err
+	}
+	withHFRetry := strings.NewReplacer("# __NEXUS_HF_RETRY__", mustReadAsset("vllm_hf_retry.py"))
+	r := strings.NewReplacer(
+		"{{MODEL_ID}}", modelID,
+		"{{MODEL_ALIAS}}", modelAlias,
+		"{{FAMILY}}", family,
+		"{{VARIANT}}", variant,
+		"{{COMPANION_REPO}}", companionRepo,
+		"{{PORT}}", strconv.Itoa(port),
+		"{{CTX_SIZE}}", strconv.Itoa(ctxSize),
+		"{{KV_CACHE_TYPE}}", kvCacheType,
+		"{{LOW_RAM_MODE}}", lowRAMMode,
+		"{{SPEC_MODE}}", specMode,
+		"{{VISION_MODE}}", visionMode,
+		"{{MIN_RAM_GB}}", formatDiskGB(p.MinRAMGB),
+		"{{LOW_RAM_MIN_GB}}", formatDiskGB(p.LowRAMMinGB),
+		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
+		"{{HF_ENDPOINT}}", hfEndpoint,
+		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
+		"{{STRATA_INSTALLER_PY}}", mustReadAsset("strata_installer.py"),
+		"{{STRATA_RESOLVER_PY}}", withHFRetry.Replace(mustReadAsset("strata_resolver.py")),
+		"{{STRATA_PROFILER_PY}}", mustReadAsset("strata_profiler.py"),
+		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
+	)
+	return r.Replace(mustReadAsset("strata_launcher.sh")) + "\n", nil
+}
+
 // RenderMultimodalLauncher 渲染图像/音画视频/语音与音乐多模态推理服务安全启动脚本。
 func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	modality := strings.ToLower(strings.TrimSpace(p.Modality))
@@ -936,7 +1091,7 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 		}
 	}
 	speedEngine := p.SpeedEngine
-	if (speedEngine != "llama-server" && speedEngine != "vllm") || len(p.SpeedModel) == 0 || len(p.SpeedModel) > 512 {
+	if (speedEngine != "llama-server" && speedEngine != "vllm" && speedEngine != "strata") || len(p.SpeedModel) == 0 || len(p.SpeedModel) > 512 {
 		speedEngine = ""
 	}
 	speedModel := ""

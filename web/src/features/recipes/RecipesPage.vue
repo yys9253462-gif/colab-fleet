@@ -5,7 +5,7 @@ import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
 import { formatDeploymentNode, formatNodeLabel } from "@/shared/utils/format";
-// 模型配方广场主页面（116 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
+// 模型配方广场主页面（125 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
 import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -47,7 +47,7 @@ import {
   VRAM_SAFE_FRACTION,
   triggerJsonDownload
 } from "./vramEstimate";
-import { resolveEffectiveNodeVramGb } from "@/shared/utils/gpuTiers";
+import { resolveEffectiveNodeVramGb, resolveNodeRamTelemetry } from "@/shared/utils/gpuTiers";
 import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";
 import RecipeFilterBar from "./RecipeFilterBar.vue";
 import {
@@ -202,6 +202,12 @@ const maxActiveVramGb = computed(() =>
       )
     : 0
 );
+
+const maxActiveRamGb = computed(() => {
+  if (!currentGuideNode.value) return 0;
+  const ram = resolveNodeRamTelemetry(currentGuideNode.value);
+  return ram.availGb > 0 ? ram.availGb : ram.totalGb;
+});
 
 const {
   controls, onlyFitCurrentGpu, recentCustomId, starredSet, filteredRecipes, getVramFit,
@@ -592,6 +598,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
       v-model:open="compareOpen"
       :models="comparedModels"
       :max-active-vram-gb="maxActiveVramGb"
+      :max-active-ram-gb="maxActiveRamGb"
       @deploy="(r) => { compareOpen = false; openDeployWizard(r); }"
       @race="goRaceForRecipe"
       @remove="(id) => { compareIds = compareIds.filter((x) => x !== id); }"

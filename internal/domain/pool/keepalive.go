@@ -15,6 +15,7 @@ import (
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -436,7 +437,8 @@ func (s *Service) executeKeepAliveForNode(
 				     lock_holder = NULL, locked_at = NULL,
 				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 				     gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
- vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+				     ram_avail_gb = 0.0, ram_observed = FALSE,
 				     last_keep_alive_error = '云端会话已终止回收', heartbeat_failed_at=NULL, gpu_temperature_c=NULL, updated_at = ?
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=?
 				   AND status IN ('running','warm') AND heartbeat_revision=? AND colab_presence_revision-keep_alive_count=?
@@ -618,12 +620,18 @@ func (s *Service) executeKeepAliveForNode(
 			}
 		}
 		hb.TokenRefreshed = adopt && token != ""
-		err = tx.QueryRowContext(ctx, `SELECT last_keep_alive_at, vram_total_gb, vram_used_gb, gpu_util_percent,
-			gpu_temperature_c, disk_total_gb, disk_used_gb FROM pool_nodes WHERE id=?`, nodeID).Scan(
-			&hb.LastKeepAliveAt, &hb.VRAMTotalGB, &hb.VRAMUsedGB, &hb.GPUUtilPercent,
-			&hb.GPUTemperatureC, &hb.DiskTotalGB, &hb.DiskUsedGB)
+		var rowSourceType, rowGPUType string
+		err = tx.QueryRowContext(ctx, `SELECT source_type, gpu_type, last_keep_alive_at, vram_total_gb, vram_used_gb, gpu_util_percent,
+			gpu_temperature_c, disk_total_gb, disk_used_gb, ram_total_gb, ram_avail_gb, ram_observed FROM pool_nodes WHERE id=?`, nodeID).Scan(
+			&rowSourceType, &rowGPUType, &hb.LastKeepAliveAt, &hb.VRAMTotalGB, &hb.VRAMUsedGB, &hb.GPUUtilPercent,
+			&hb.GPUTemperatureC, &hb.DiskTotalGB, &hb.DiskUsedGB, &hb.RAMTotalGB, &hb.RAMAvailGB, &hb.RAMObserved)
 		if err != nil {
 			return err
+		}
+		if rowSourceType == "colab" && !hb.RAMObserved && hb.RAMTotalGB <= 0 {
+			if usableRAM := colab.UsableRAMForGPU(rowGPUType); usableRAM > 0 {
+				hb.RAMTotalGB = usableRAM
+			}
 		}
 		return tx.Commit()
 	})
@@ -659,9 +667,10 @@ func (times *heartbeatTimes) advance(now time.Time) {
 }
 
 func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket, gpuBaseline int64, times heartbeatTimes, sessionOnly bool, res KeepAliveResult, encProxyToken string) error {
-	// df 可以单独成功。缺少 GPU 总量时用 NULL 保留已保存的 GPU 观测，完整采样的零值照常写入。
-	var gpuTotal, gpuUsed, gpuUtil, temp, diskTotal any
+	// df 与系统内存可独立成功。缺少 GPU 总量或未观测到系统内存时用 NULL 保留已有观测，绝不用 0 覆盖已有观测值；完整采样的零值照常写入。
+	var gpuTotal, gpuUsed, gpuUtil, temp, diskTotal, ramTotal, ramAvail any
 	var diskUsed float64
+	ramObserved := false
 	if sample := res.Telemetry; sample != nil {
 		if total := RoundFloat(sample.VRAMTotalGB, 2); total > 0 {
 			gpuTotal = total
@@ -675,6 +684,20 @@ func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket,
 		if total := RoundFloat(sample.DiskTotalGB, 2); total > 0 {
 			diskTotal = total
 			diskUsed = min(diskUsed, total)
+		}
+		if sample.RAMObserved {
+			if total := RoundFloat(sample.RAMTotalGB, 2); total > 0 {
+				avail := RoundFloat(sample.RAMAvailGB, 2)
+				if avail < 0 {
+					avail = 0
+				}
+				if avail > total {
+					avail = total
+				}
+				ramTotal = total
+				ramAvail = avail
+				ramObserved = true
+			}
 		}
 	}
 	if gpuTotal != nil {
@@ -699,6 +722,8 @@ func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket,
 		vram_used_observed=vram_used_observed OR ?, gpu_util_observed=gpu_util_observed OR ?,
 		disk_total_gb=COALESCE(?,disk_total_gb),
 		disk_used_gb=CASE WHEN ? THEN ? WHEN ? THEN CASE WHEN disk_total_gb>0 AND disk_total_gb<? THEN disk_total_gb ELSE ? END ELSE disk_used_gb END,
+		ram_total_gb=COALESCE(?,ram_total_gb), ram_avail_gb=COALESCE(?,ram_avail_gb),
+		ram_observed=ram_observed OR ?,
 		proxy_url=CASE WHEN ?<>'' THEN ? ELSE proxy_url END,
 		proxy_token_encrypted=CASE WHEN ?<>'' THEN ? ELSE proxy_token_encrypted END,
 		proxy_token_expires_at=CASE WHEN ?<>'' THEN ? ELSE proxy_token_expires_at END
@@ -706,6 +731,7 @@ func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket,
 		ticket, ticket, ticket, times.updated, ticket, ticket, sessionOnly && res.Telemetry == nil,
 		gpuTotal, gpuUsed, gpuUtil, temp, gpuUsed != nil, gpuUtil != nil,
 		diskTotal, diskTotal != nil, diskUsed, diskUsed > 0, diskUsed, diskUsed,
+		ramTotal, ramAvail, ramObserved,
 		res.ProxyURL, res.ProxyURL, encProxyToken, encProxyToken, res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt, nodeID)
 	return err
 }

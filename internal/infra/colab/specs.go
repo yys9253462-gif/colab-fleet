@@ -21,7 +21,7 @@ const (
 	DefaultMaxRateRatio = 1.6
 )
 
-// GPUSpec 描述单档谷歌协作笔记本或自有显卡的标准硬件、真实物理可用显存与权威计算单元参考费率规格。
+// GPUSpec 描述单档谷歌协作笔记本或自有显卡的标准硬件、真实物理可用显存/内存/磁盘与权威计算单元参考费率规格。
 type GPUSpec struct {
 	Label           string  `json:"label"`
 	CanonicalTier   string  `json:"canonical_tier"`
@@ -29,7 +29,9 @@ type GPUSpec struct {
 	AcceleratorKind string  `json:"accelerator_kind"`
 	VRAMGB          float64 `json:"vram_gb"`
 	UsableVRAMGB    float64 `json:"usable_vram_gb"`
+	UsableRAMGB     float64 `json:"usable_ram_gb"`
 	DiskGB          float64 `json:"disk_gb"`
+	UsableDiskGB    float64 `json:"usable_disk_gb"`
 	CUPerHour       float64 `json:"cu_per_hour"`
 	MinRateRatio    float64 `json:"min_rate_ratio"`
 	MaxRateRatio    float64 `json:"max_rate_ratio"`
@@ -44,7 +46,9 @@ var (
 		AcceleratorKind: AcceleratorKindGPU,
 		VRAMGB:          16.0,
 		UsableVRAMGB:    15.00,
+		UsableRAMGB:     12.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    175.0,
 		CUPerHour:       1.32,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -57,7 +61,9 @@ var (
 		AcceleratorKind: AcceleratorKindGPU,
 		VRAMGB:          24.0,
 		UsableVRAMGB:    22.49,
+		UsableRAMGB:     50.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       2.73,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -70,7 +76,9 @@ var (
 		AcceleratorKind: AcceleratorKindGPU,
 		VRAMGB:          40.0,
 		UsableVRAMGB:    39.59,
+		UsableRAMGB:     80.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       11.77,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -83,7 +91,9 @@ var (
 		AcceleratorKind: AcceleratorKindGPU,
 		VRAMGB:          80.0,
 		UsableVRAMGB:    79.15,
+		UsableRAMGB:     160.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       14.50,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -96,7 +106,9 @@ var (
 		AcceleratorKind: AcceleratorKindGPU,
 		VRAMGB:          80.0,
 		UsableVRAMGB:    79.15,
+		UsableRAMGB:     160.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       19.60,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -109,7 +121,9 @@ var (
 		AcceleratorKind: AcceleratorKindGPU,
 		VRAMGB:          96.0,
 		UsableVRAMGB:    95.59,
+		UsableRAMGB:     170.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       12.35,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -122,7 +136,9 @@ var (
 		AcceleratorKind: AcceleratorKindTPU,
 		VRAMGB:          16.0,
 		UsableVRAMGB:    16.00,
+		UsableRAMGB:     45.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       2.00,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -135,7 +151,9 @@ var (
 		AcceleratorKind: AcceleratorKindTPU,
 		VRAMGB:          32.0,
 		UsableVRAMGB:    32.00,
+		UsableRAMGB:     90.0,
 		DiskGB:          195.0,
+		UsableDiskGB:    195.0,
 		CUPerHour:       3.50,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -148,7 +166,9 @@ var (
 		AcceleratorKind: AcceleratorKindSSH,
 		VRAMGB:          24.0,
 		UsableVRAMGB:    24.00,
+		UsableRAMGB:     32.0,
 		DiskGB:          500.0,
+		UsableDiskGB:    450.0,
 		CUPerHour:       0.0,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -161,7 +181,9 @@ var (
 		AcceleratorKind: AcceleratorKindCPU,
 		VRAMGB:          0.0,
 		UsableVRAMGB:    0.0,
+		UsableRAMGB:     0.0,
 		DiskGB:          0.0,
+		UsableDiskGB:    0.0,
 		CUPerHour:       0.0,
 		MinRateRatio:    DefaultMinRateRatio,
 		MaxRateRatio:    DefaultMaxRateRatio,
@@ -297,6 +319,22 @@ func DefaultCURateForGPU(name string) float64 {
 func UsableVRAMForGPU(name string) float64 {
 	if spec, ok := LookupGPUSpec(name); ok {
 		return spec.UsableVRAMGB
+	}
+	return 0.0
+}
+
+// UsableRAMForGPU 返回指定硬件档位在谷歌协作笔记本真机上的保守可用系统内存基线（GiB）；未知或无卡返回 0。
+func UsableRAMForGPU(name string) float64 {
+	if spec, ok := LookupGPUSpec(name); ok {
+		return spec.UsableRAMGB
+	}
+	return 0.0
+}
+
+// UsableDiskForGPU 返回指定硬件档位在谷歌协作笔记本真机上的保守净可用磁盘容量基线（GiB）；未知或无卡返回 0。
+func UsableDiskForGPU(name string) float64 {
+	if spec, ok := LookupGPUSpec(name); ok {
+		return spec.UsableDiskGB
 	}
 	return 0.0
 }

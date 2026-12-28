@@ -138,6 +138,7 @@ const realQuantOptions = computed<string[]>(() => {
 });
 
 const isVllmDeployment = computed(() => (props.deployment?.engine_type || "").trim().toLowerCase() === "vllm");
+const isStrataDeployment = computed(() => (props.deployment?.engine_type || "").trim().toLowerCase().includes("strata"));
 
 const recipeDetail = ref<RecipeOut | null>(null);
 let recipeFetchCtrl: AbortController | null = null;
@@ -171,6 +172,7 @@ const reconfigQuant = ref("");
 const reconfigCtx = ref<number | null>(null);
 const reconfigVisionMode = ref("");
 const reconfigKvCacheDtype = ref("");
+const reconfigLowRamMode = ref("");
 const reconfigUncensoredLora = ref("");
 const reconfigGpuMemUtil = ref<string | number>("");
 const reconfigGpuLayers = ref<string | number>("");
@@ -180,6 +182,7 @@ const origQuant = ref("");
 const origCtx = ref<number | null>(null);
 const origVisionMode = ref("");
 const origKvCacheDtype = ref("");
+const origLowRamMode = ref("");
 const origUncensoredLora = ref("");
 const origGpuMemUtil = ref("");
 const origGpuLayers = ref("");
@@ -202,6 +205,19 @@ const kvCacheDtypeOptions = computed<string[]>(() => {
   return base;
 });
 
+const lowRamModeOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "low_ram_mode")?.options;
+  const base = declared && declared.length > 0
+    ? declared
+    : isStrataDeployment.value || origLowRamMode.value
+    ? ["auto", "on", "off"]
+    : [];
+  if (origLowRamMode.value && !base.includes(origLowRamMode.value)) {
+    return [...base, origLowRamMode.value];
+  }
+  return base;
+});
+
 const supportsGpuLayersReconfig = computed(() =>
   Boolean(origGpuLayers.value) ||
   recipeExtractedParams.value.some((p) => p.key === "gpu_layers" || p.key === "n_gpu_layers" || p.key === "ngl")
@@ -215,7 +231,9 @@ const hasReconfigureTab = computed(() => {
     (dep.quant_param_key && realQuantOptions.value.length > 0) ||
     visionModeOptions.value.length > 0 ||
     kvCacheDtypeOptions.value.length > 0 ||
-    isVllmDeployment.value
+    lowRamModeOptions.value.length > 0 ||
+    isVllmDeployment.value ||
+    isStrataDeployment.value
   );
 });
 
@@ -289,6 +307,10 @@ watch(
           origKvCacheDtype.value = wf.kv_cache_dtype.trim().toLowerCase();
           reconfigKvCacheDtype.value = origKvCacheDtype.value;
         }
+        if (!reconfigLowRamMode.value && typeof wf.low_ram_mode === "string" && wf.low_ram_mode.trim()) {
+          origLowRamMode.value = wf.low_ram_mode.trim().toLowerCase();
+          reconfigLowRamMode.value = origLowRamMode.value;
+        }
       }
     } catch {
       /* 配方详情拉取失败不影响基于部署现存参数的显存预检与重配 */
@@ -303,6 +325,7 @@ const estimateRequest = computed(() => {
   if (!props.open || activeTab.value !== "reconfigure" || !hasReconfigureTab.value || !dep) return null;
   const visionRaw = reconfigVisionMode.value.trim().toLowerCase();
   const kvRaw = reconfigKvCacheDtype.value.trim().toLowerCase();
+  const lowRamRaw = reconfigLowRamMode.value.trim().toLowerCase();
   const loraRaw = reconfigUncensoredLora.value.trim().toLowerCase();
   const memUtil = effectiveReconfigMemUtil.value;
   const gpuLayersClean = String(reconfigGpuLayers.value ?? "").trim();
@@ -315,6 +338,7 @@ const estimateRequest = computed(() => {
     quantization: reconfigQuant.value || undefined,
     ...(visionRaw === "on" || visionRaw === "off" ? { vision_mode: visionRaw } : {}),
     ...(kvRaw ? { kv_cache_dtype: kvRaw } : {}),
+    ...(lowRamRaw === "auto" || lowRamRaw === "on" || lowRamRaw === "off" ? { low_ram_mode: lowRamRaw } : {}),
     ...(loraRaw === "on" || loraRaw === "off" ? { uncensored_lora: loraRaw } : {}),
     ...(memUtil !== null ? { gpu_memory_utilization: memUtil } : {}),
     ...(Number.isFinite(gpuLayersNum) && gpuLayersNum > 0 ? { gpu_layers: Math.round(gpuLayersNum) } : {}),
@@ -414,15 +438,44 @@ const reconfigVramCheck = computed(() => {
     safeLineLabel: guard.safeLineLabel
   };
 });
-const reconfigVramExceeded = computed(() => !hardwareBlocked.value && reconfigVramCheck.value?.level === "blocked");
-const reconfigDiskExceeded = computed(() => !hardwareBlocked.value && Boolean(reconfigDiskCheck.value?.exceeds));
+const reconfigRamCheck = computed(() => {
+  const capacity = reconfigNodeCapacity.value;
+  const response = estimate.value;
+  if (!capacity && !response) return null;
+  const required = Number(capacity?.required_ram_gb ?? response?.required_ram_gb ?? 0);
+  const blockReason = (capacity?.ram_block_reason || "").trim();
+  if (!isStrataDeployment.value && required <= 0 && !blockReason) return null;
+  const total = Number(capacity?.ram_total_gb ?? props.hostNode?.ram_total_gb ?? 0);
+  const avail = Number(capacity?.ram_avail_gb ?? props.hostNode?.ram_avail_gb ?? total);
+  const observed = Boolean(capacity?.ram_observed ?? props.hostNode?.ram_observed);
+  const safeAvail = Math.round(Math.max(0, avail) * 0.9 * 10) / 10;
+  const blocked = Boolean(blockReason) || (safeAvail > 0 && required > safeAvail + 1e-6);
+  const modeUsed = response?.ram_mode_used || (reconfigLowRamMode.value === "on" ? "low_ram" : "resident");
+  const level: "safe" | "tight" | "blocked" = blocked
+    ? "blocked"
+    : modeUsed === "low_ram" || (avail > 0 && required / avail > 0.78)
+    ? "tight"
+    : "safe";
+  const text = blockReason || (
+    blocked
+      ? `主机系统内存不足：需 ${required.toFixed(1)} GiB，当前安全可用 ${safeAvail.toFixed(1)} GiB，请将低内存模式切换为 on`
+      : modeUsed === "low_ram"
+      ? `系统内存预检通过（低内存模式 · 需 ${required.toFixed(1)} GiB，安全可用 ${safeAvail.toFixed(1)} GiB）`
+      : `系统内存预检通过（常规常驻 · 需 ${required.toFixed(1)} GiB，安全可用 ${safeAvail.toFixed(1)} GiB）`
+  );
+  return { level, blocked, text, required, avail, total, safeAvail, observed, modeUsed };
+});
+const reconfigRamBlocked = computed(() => Boolean(reconfigRamCheck.value?.blocked));
+const reconfigVramExceeded = computed(() => !hardwareBlocked.value && !reconfigRamBlocked.value && reconfigVramCheck.value?.level === "blocked");
+const reconfigDiskExceeded = computed(() => !hardwareBlocked.value && !reconfigRamBlocked.value && Boolean(reconfigDiskCheck.value?.exceeds));
 const reconfigNeedsOverride = computed(() =>
   !hardwareBlocked.value &&
+  !reconfigRamBlocked.value &&
   currentBudget.value.allowForceOverride &&
   (reconfigVramExceeded.value || reconfigDiskExceeded.value)
 );
 const reconfigBlocked = computed(() => activeTab.value === "reconfigure" &&
-  (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || ((reconfigVramExceeded.value || reconfigDiskExceeded.value) && !forceOverrideReconfig.value)));
+  (Boolean(hardwareBlocked.value) || Boolean(reconfigRamBlocked.value) || !reconfigVramCheck.value || ((reconfigVramExceeded.value || reconfigDiskExceeded.value) && !forceOverrideReconfig.value)));
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
   applyingChatPreset = true;
@@ -461,6 +514,11 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
     dep.context_param_key && Number(params[dep.context_param_key]) > 0 ? Number(params[dep.context_param_key]) : null;
   origVisionMode.value = typeof params.vision_mode === "string" ? params.vision_mode.trim().toLowerCase() : "";
   origKvCacheDtype.value = typeof params.kv_cache_dtype === "string" ? params.kv_cache_dtype.trim().toLowerCase() : "";
+  origLowRamMode.value = typeof params.low_ram_mode === "string" && params.low_ram_mode.trim()
+    ? params.low_ram_mode.trim().toLowerCase()
+    : isStrataDeployment.value
+    ? "auto"
+    : "";
   origUncensoredLora.value = typeof params.uncensored_lora === "string" ? params.uncensored_lora.trim().toLowerCase() : "";
   origGpuMemUtil.value =
     params.gpu_memory_utilization !== undefined && params.gpu_memory_utilization !== null && String(params.gpu_memory_utilization).trim() !== ""
@@ -483,6 +541,7 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
   reconfigCtx.value = origCtx.value;
   reconfigVisionMode.value = origVisionMode.value;
   reconfigKvCacheDtype.value = origKvCacheDtype.value;
+  reconfigLowRamMode.value = origLowRamMode.value;
   reconfigUncensoredLora.value = origUncensoredLora.value;
   reconfigGpuMemUtil.value = origGpuMemUtil.value;
   reconfigGpuLayers.value = origGpuLayers.value;
@@ -570,6 +629,7 @@ const reconfigDirty = computed(
     reconfigCtx.value !== origCtx.value ||
     reconfigVisionMode.value !== origVisionMode.value ||
     reconfigKvCacheDtype.value !== origKvCacheDtype.value ||
+    reconfigLowRamMode.value !== origLowRamMode.value ||
     String(reconfigGpuMemUtil.value ?? "").trim() !== origGpuMemUtil.value ||
     String(reconfigGpuLayers.value ?? "").trim() !== origGpuLayers.value
 );
@@ -665,6 +725,9 @@ async function handleSave(): Promise<void> {
       if (reconfigKvCacheDtype.value && (reconfigKvCacheDtype.value !== origKvCacheDtype.value || origKvCacheDtype.value)) {
         params.kv_cache_dtype = reconfigKvCacheDtype.value;
       }
+      if (reconfigLowRamMode.value && (reconfigLowRamMode.value !== origLowRamMode.value || origLowRamMode.value)) {
+        params.low_ram_mode = reconfigLowRamMode.value;
+      }
       const cleanMemUtil = String(reconfigGpuMemUtil.value ?? "").trim();
       if (cleanMemUtil !== origGpuMemUtil.value) {
         if (cleanMemUtil === "") {
@@ -720,6 +783,7 @@ const modalTitle = computed(() => {
 
 const engineBadgeLabel = computed(() => {
   const raw = (props.deployment?.engine_type || protocol.value || "").toLowerCase();
+  if (raw.includes("strata")) return "Strata 混合分层引擎";
   if (raw.includes("vllm")) return "高速对话推理引擎";
   if (raw.includes("llama") || raw.includes("gguf")) return "量化推理引擎";
   if (raw.includes("video")) return "视频扩散引擎";
@@ -991,6 +1055,22 @@ const engineBadgeLabel = computed(() => {
             </div>
           </div>
           <div
+            v-if="reconfigRamCheck"
+            data-testid="reconfig-ram-check"
+            class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px]"
+            :class="
+              reconfigRamCheck.level === 'blocked'
+                ? 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                : reconfigRamCheck.level === 'tight'
+                ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+            "
+          >
+            <ShieldCheck v-if="reconfigRamCheck.level === 'safe'" class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <AlertTriangle v-else class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{{ reconfigRamCheck.text }}</span>
+          </div>
+          <div
             v-if="reconfigDiskCheck?.exceeds"
             role="alert"
             class="flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-300"
@@ -1045,9 +1125,17 @@ const engineBadgeLabel = computed(() => {
         </div>
 
         <div
-          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
+          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || lowRamModeOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
           class="grid grid-cols-1 gap-3 sm:grid-cols-2"
         >
+          <label v-if="lowRamModeOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">Strata 低内存专家映射模式（low_ram_mode）</span>
+            <select v-model="reconfigLowRamMode" class="nexus-select">
+              <option v-for="opt in lowRamModeOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("low_ram_mode", opt) }}
+              </option>
+            </select>
+          </label>
           <label v-if="visionModeOptions.length > 0" class="space-y-1">
             <span class="tuning-label">原生视觉看图开关</span>
             <select v-model="reconfigVisionMode" class="nexus-select">
@@ -1140,6 +1228,8 @@ const engineBadgeLabel = computed(() => {
             ? "保存并立即热生效（零中断）"
             : hardwareBlocked
             ? "当前显卡不支持此精度，请切换精度"
+            : reconfigRamBlocked
+            ? "系统内存不足，请切换低内存模式"
             : !reconfigVramCheck
             ? (loading ? "正在核算显存…" : "等待显存估算")
             : reconfigBlocked && reconfigVramExceeded && reconfigDiskExceeded

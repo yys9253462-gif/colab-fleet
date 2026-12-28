@@ -20,6 +20,9 @@ type candidateNode struct {
 	SourceType            string
 	VRAMTotalGB           float64
 	VRAMUsedGB            float64
+	RAMTotalGB            float64
+	RAMAvailGB            float64
+	RAMObserved           bool
 	DiskTotalGB           float64
 	DiskUsedGB            float64
 	Status                string
@@ -33,6 +36,7 @@ type candidateNode struct {
 	HasUnknownActiveDep   bool
 	HasActiveASR          bool
 	HasActiveTTS          bool
+	HasActiveStrata       bool
 }
 
 type nodeSelectionPlan struct {
@@ -86,8 +90,10 @@ func evaluateCandidateForDeploy(node candidateNode, rec RecipeOut, baseParams ma
 	}
 	evalNode := node
 	if replaceExisting {
-		// 替换模式下将清掉该节点全部活跃旧部署，核算时采用替换后保留占用，且放行同端口替换
+		// 替换模式下将清掉该节点全部活跃旧部署，核算时采用替换后保留占用，解除旧部署计数与 Strata 独占标记并放行同端口替换
 		evalNode.OccupiedVRAMGB = node.ReplaceOccupiedVRAMGB
+		evalNode.ActiveDepCount = 0
+		evalNode.HasActiveStrata = false
 	}
 	if err := checkNodeResourceGuard(evalNode, rec, trialParams, requiredVRAMGB, forceOverride); err != nil {
 		return nodeSelectionPlan{}, err
@@ -221,13 +227,21 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 			ErrVRAMBlocked, rec.Name, displayVRAM, displayDisk)
 	}
 
-	// 铁律排序：空闲卡绝对优先（active_dep_count ASC）→ 最小够用显存（VRAMTotalGB ASC）→ 最新上线卡（CreatedAt DESC）
+	// 铁律排序：空闲卡绝对优先（active_dep_count ASC）→ 最小够用显存（VRAMTotalGB ASC）→ Strata 同显存高内存优先（RAMAvailGB DESC）→ 最新上线卡（CreatedAt DESC）
+	isStrata := isStrataRecipe(rec)
 	sort.SliceStable(suitable, func(i, j int) bool {
 		if suitable[i].node.ActiveDepCount != suitable[j].node.ActiveDepCount {
 			return suitable[i].node.ActiveDepCount < suitable[j].node.ActiveDepCount
 		}
 		if suitable[i].node.VRAMTotalGB != suitable[j].node.VRAMTotalGB {
 			return suitable[i].node.VRAMTotalGB < suitable[j].node.VRAMTotalGB
+		}
+		if isStrata {
+			ramI := effectiveNodeAvailRAMGB(suitable[i].node)
+			ramJ := effectiveNodeAvailRAMGB(suitable[j].node)
+			if ramI != ramJ {
+				return ramI > ramJ
+			}
 		}
 		return suitable[i].node.CreatedAt > suitable[j].node.CreatedAt
 	})
@@ -299,11 +313,53 @@ func withAutoTightVLLMMemUtil(usableVRAM, occupied, needVRAM float64, rec Recipe
 	return cloned, true
 }
 
+// withAutoStrataLowRAM 在 Strata 配方采用 low_ram_mode=auto 且目标节点可用系统内存不足常规常驻模式但满足低内存下限时，
+// 自动将 low_ram_mode 收敛为 "on" 并返回新的参数副本与中文日志，确保渲染脚本与落库 params_json 账实一致。
+func withAutoStrataLowRAM(node candidateNode, rec RecipeOut, params map[string]any) (map[string]any, bool, string) {
+	if !isStrataRecipe(rec) {
+		return params, false, ""
+	}
+	curMode := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "low_ram_mode", "auto")))
+	if curMode != "" && curMode != "auto" {
+		return params, false, ""
+	}
+	availRAM := effectiveNodeAvailRAMGB(node)
+	eval := resolveStrataRAMRequirement(rec, params, availRAM)
+	if !eval.AutoSwitched {
+		return params, false, ""
+	}
+	cloned := cloneParamsMap(params)
+	cloned["low_ram_mode"] = "on"
+	note := fmt.Sprintf("[内存调优] 目标节点 %s 安全可用内存 %.1f GiB 不足常规模式 %.1f GiB（满足低内存下限 %.1f GiB），已自动将 low_ram_mode 收敛为 on 并同步落库",
+		node.Name, eval.SafeAvailRAM, eval.MinRAMGB, eval.LowRAMMinGB)
+	return cloned, true, note
+}
+
 func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string]any, requiredVRAMGB float64, forceOverride bool) error {
 	// 1. 硬件架构不兼容门禁：严禁任何路径通过 force_override 绕过，确保前后端与远端启动器规则完全一致。
 	if _, err := adaptGPUArchitecture(node.GPUType, rec, params, forceOverride); err != nil {
 		return err
 	}
+
+	engine := ResolveAdapter(rec).EngineKind()
+	occupied := maxFloat(0, node.OccupiedVRAMGB)
+
+	// 1.5 双向整卡独占禁混部守卫（Strata 严禁与任何活跃部署同卡混部；替换旧部署请勾选 replace_existing）：
+	// 无论部署 Strata 到已有活跃部署的卡，还是向已跑 Strata 的卡混部其他任意模型，均立即拦截并引导替换旧部署或换空闲卡。
+	if engine == string(catalog.EngineStrata) {
+		if node.ActiveDepCount > 0 {
+			return fmt.Errorf("%w: Strata 稀疏专家引擎需要整卡独占显存与主机内存，禁止与节点 %s 上已有 %d 个活跃部署混部，请勾选「替换已有部署」或更换空闲显卡",
+				ErrConflict, node.Name, node.ActiveDepCount)
+		}
+		if occupied > 0 && !forceOverride {
+			return fmt.Errorf("%w: Strata 稀疏专家引擎需要整卡独占，检测到节点 %s 存在 %.2f GB 外部占卡显存，请释放占卡进程或更换空闲显卡",
+				ErrConflict, node.Name, occupied)
+		}
+	} else if node.HasActiveStrata {
+		return fmt.Errorf("%w: 节点 %s 当前正运行整卡独占的 Strata 模型，禁止向该卡混部其他模型，请勾选「替换已有部署」或更换空闲显卡",
+			ErrConflict, node.Name)
+	}
+
 	if forceOverride {
 		return nil
 	}
@@ -313,8 +369,6 @@ func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string
 	if needVRAM <= 0 {
 		needVRAM = EstimateDynamicVRAMGBForTarget(rec, params, usableVRAM)
 	}
-	occupied := maxFloat(0, node.OccupiedVRAMGB)
-	engine := ResolveAdapter(rec).EngineKind()
 
 	// 2. 整卡预留池引擎（vLLM / Drama-3 82%）专属物理池门禁：
 	// 空卡且未显式压低 gpu_memory_utilization 时与前端 92% 安全红线保持完全一致（90%~92% 紧凑区放行并由部署链路自动下发 0.95 显存池），
@@ -365,8 +419,16 @@ func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string
 		}
 	}
 
-	// 3. 云卡与自有主机统一磁盘安全上限校验。
-	diskCap := effectiveNodeDiskLimitGB(node)
+	// 2.5 Strata 系统内存三联硬拦截（实测 RAMAvailGB 留 10% 余量，未观测云卡回退 UsableRAMForGPU * 0.90）：
+	if engine == string(catalog.EngineStrata) {
+		ramEval := resolveStrataRAMRequirement(rec, params, effectiveNodeAvailRAMGB(node))
+		if ramEval.Blocked {
+			return fmt.Errorf("%w: 节点 %s %s", ErrVRAMBlocked, node.Name, ramEval.Reason)
+		}
+	}
+
+	// 3. 云卡与自有主机统一磁盘安全上限校验（Strata 额外扣除云卡系统盘基础占位防 195 GB 红线击穿）。
+	diskCap := effectiveNodeDiskLimitForRecipe(node, &rec)
 	needDisk := estimateRequiredDiskGB(rec, params)
 	if needDisk > diskCap {
 		return fmt.Errorf("%w: 模型预计磁盘 %.1f GB 超过节点 %s 可用磁盘安全上限 %.1f GB",

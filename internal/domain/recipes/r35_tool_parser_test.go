@@ -16,7 +16,7 @@ import (
 // TestR35AllBuiltinLLMRecipesIncludeToolCallConfig 逐款核验全部 51 款内置大语言模型配方的工具调用配置与启动命令。
 func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 	cat := catalog.MustLoad()
-	var llmCount, vllmCount, llamaCount int
+	var llmCount, vllmCount, llamaCount, strataCount int
 	for _, spec := range cat.All() {
 		if spec.Category != catalog.CategoryLLM && spec.Category != catalog.CategoryUncensored {
 			continue
@@ -60,12 +60,21 @@ func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 			if !strings.Contains(script, `export NEXUS_GGUF_DISABLE_JINJA="0"`) || !strings.Contains(script, `"--jinja"`) {
 				t.Errorf("内置 GGUF 配方 %s 渲染脚本未默认开启 --jinja", spec.ID)
 			}
+		case string(catalog.EngineStrata):
+			strataCount++
+			script, err := RenderDeployScript(rec, nil, "")
+			if err != nil {
+				t.Fatalf("渲染内置 Strata 配方 %s 启动脚本失败: %v", spec.ID, err)
+			}
+			if !strings.Contains(script, `STRATA_BIND="127.0.0.1"`) || !strings.Contains(script, `--parallel 1`) {
+				t.Errorf("内置 Strata 配方 %s 渲染脚本未固化 127.0.0.1 回环绑定与单槽 --parallel 1", spec.ID)
+			}
 		default:
 			t.Errorf("大语言模型配方 %s 使用了非预期引擎 %q", spec.ID, spec.Workflow.Engine)
 		}
 	}
-	if llmCount != 61 || vllmCount != 20 || llamaCount != 41 {
-		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d（预期 61 / 20 / 41）", llmCount, vllmCount, llamaCount)
+	if llmCount != 70 || vllmCount != 20 || llamaCount != 41 || strataCount != 9 {
+		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d strata=%d（预期 70 / 20 / 41 / 9）", llmCount, vllmCount, llamaCount, strataCount)
 	}
 }
 

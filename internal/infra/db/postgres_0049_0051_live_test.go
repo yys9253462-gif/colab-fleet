@@ -67,8 +67,8 @@ func TestPostgresLiveMigrations0048To0051AndQueries(t *testing.T) {
 		t.Fatalf("插入测试审计记录失败：%v", err)
 	}
 
-	// 2. 逐级升 49 -> 50 -> 51 -> 52
-	for _, v := range []int64{49, 50, 51, 52} {
+	// 2. 逐级升 49 -> 50 -> 51 -> 52 -> 53
+	for _, v := range []int64{49, 50, 51, 52, 53} {
 		if _, err := provider.UpTo(ctx, v); err != nil {
 			t.Fatalf("真实外部关系库升至 %04d 失败：%v", v, err)
 		}
@@ -171,7 +171,7 @@ func TestPostgresLiveMigrations0048To0051AndQueries(t *testing.T) {
 		t.Fatalf("外部关系库裁剪后期望剩 2 条（pg-old-uncertain 与 pg-new-done），实际 %d，err=%v", cnt, err)
 	}
 
-	// 6. 验证真实外部关系库回退 52 -> 48 再重升至 52（幂等无损）
+	// 6. 验证真实外部关系库回退 53 -> 48 再重升至 53（幂等无损）
 	if _, err := provider.DownTo(ctx, 48); err != nil {
 		t.Fatalf("真实外部关系库回退至 48 失败：%v", err)
 	}
@@ -180,10 +180,10 @@ func TestPostgresLiveMigrations0048To0051AndQueries(t *testing.T) {
 		t.Fatalf("回退后版本号异常：ver=%d err=%v", ver, err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("回退后重升至 52 失败：%v", err)
+		t.Fatalf("回退后重升至 53 失败：%v", err)
 	}
 	ver, err = provider.GetDBVersion(ctx)
-	if err != nil || ver != 52 {
+	if err != nil || ver != 53 {
 		t.Fatalf("重升后版本号异常：ver=%d err=%v", ver, err)
 	}
 	var statusList []*goose.MigrationResult

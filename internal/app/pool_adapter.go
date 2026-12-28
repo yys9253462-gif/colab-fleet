@@ -165,13 +165,15 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 		var vramTotal float64
 		usedVRAM := 2.4
 		usedDisk := 28.0
+		ramTotal := 50.0
 		if b.store != nil && b.store.SQL != nil && strings.TrimSpace(req.NodeID) != "" {
-			var origVRAMTotal, origVRAMUsed, origDiskTotal, origDiskUsed float64
+			var gpuType string
+			var origVRAMTotal, origVRAMUsed, origDiskTotal, origDiskUsed, origRAMTotal float64
 			if qErr := b.store.Reader().QueryRowContext(
 				ctx,
-				`SELECT vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb FROM pool_nodes WHERE id = ?`,
+				`SELECT gpu_type, vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb, ram_total_gb FROM pool_nodes WHERE id = ?`,
 				req.NodeID,
-			).Scan(&origVRAMTotal, &origVRAMUsed, &origDiskTotal, &origDiskUsed); qErr == nil {
+			).Scan(&gpuType, &origVRAMTotal, &origVRAMUsed, &origDiskTotal, &origDiskUsed, &origRAMTotal); qErr == nil {
 				vramTotal = origVRAMTotal
 				if origVRAMUsed > usedVRAM {
 					usedVRAM = origVRAMUsed
@@ -185,14 +187,26 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 				if origDiskTotal > 0 && usedDisk > origDiskTotal {
 					usedDisk = origDiskTotal
 				}
+				if origRAMTotal > 0 {
+					ramTotal = origRAMTotal
+				} else if specRAM := colab.UsableRAMForGPU(gpuType); specRAM > 0 {
+					ramTotal = specRAM
+				} else {
+					ramTotal = 32.0
+				}
 			}
 		}
-		// 演练 GPU 采样沿用节点的显存规格，磁盘总量保留原值。
+		ramAvail := pool.RoundFloat(ramTotal*0.85, 2)
+		if ramAvail > ramTotal {
+			ramAvail = ramTotal
+		}
+		// 演练 GPU 采样沿用节点的显存规格，磁盘总量保留原值，同时按节点显卡档位返回模拟主机内存观测。
 		return pool.KeepAliveResult{
 			Alive: true,
 			Telemetry: &pool.TelemetrySnapshot{
 				VRAMTotalGB: vramTotal, VRAMUsedGB: usedVRAM,
 				GPUUtilPercent: 8.0, GPUTemperatureC: &temp, DiskTotalGB: 0, DiskUsedGB: usedDisk,
+				RAMTotalGB: ramTotal, RAMAvailGB: ramAvail, RAMObserved: true,
 			},
 		}, nil
 	}
@@ -414,6 +428,9 @@ func poolTelemetry(raw *colab.NodeTelemetry) *pool.TelemetrySnapshot {
 		GPUTemperatureC: raw.GPUTemperatureC,
 		DiskTotalGB:     raw.DiskTotalGB,
 		DiskUsedGB:      raw.DiskUsedGB,
+		RAMTotalGB:      raw.RAMTotalGB,
+		RAMAvailGB:      raw.RAMAvailGB,
+		RAMObserved:     raw.RAMObserved,
 	}
 }
 

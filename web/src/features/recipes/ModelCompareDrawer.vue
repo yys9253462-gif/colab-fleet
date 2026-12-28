@@ -16,13 +16,16 @@ import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import {
+  RAM_SAFE_FRACTION,
   extractL4RecipeMeta,
   extractRecipeCapabilityBadges,
   defaultVramGb,
   emptyCardFit,
   formatQuantLabel,
+  isStrataRecipe,
   isTranscriptionRecipe,
   isVllmRecipe,
+  recipeRamBounds,
   splitRecipeTitle
 } from "./vramEstimate";
 
@@ -35,9 +38,22 @@ const props = withDefaults(
     open: boolean;
     models: RecipeOut[];
     maxActiveVramGb?: number;
+    maxActiveRamGb?: number;
   }>(),
-  { maxActiveVramGb: 0 }
+  { maxActiveVramGb: 0, maxActiveRamGb: 0 }
 );
+
+const hasAnyRamRequirement = computed(() =>
+  props.models.some((m) => isStrataRecipe(m) || recipeRamBounds(m).estimatedRamGb > 0)
+);
+
+function isRamExceededForCompare(item: RecipeOut): boolean {
+  const refRam = Number(props.maxActiveRamGb) || 0;
+  if (refRam <= 0) return false;
+  const bounds = recipeRamBounds(item);
+  const floor = bounds.supportsLowRam ? bounds.minRamGb : bounds.estimatedRamGb;
+  return floor > 0 && refRam * RAM_SAFE_FRACTION + 1e-6 < floor;
+}
 
 const emit = defineEmits<{
   (e: "update:open", value: boolean): void;
@@ -217,6 +233,25 @@ const gridColsClass = computed(() => {
                 </dt>
                 <dd class="font-mono font-semibold text-nexus-text tabular-nums">
                   {{ defaultVramGb(item) }} GB
+                </dd>
+              </div>
+              <div v-if="hasAnyRamRequirement" class="flex items-center justify-between gap-2" data-testid="compare-ram-row">
+                <dt class="inline-flex items-center gap-1 text-nexus-muted">
+                  <Layers class="h-3.5 w-3.5 text-indigo-500" />
+                  预计系统内存（RAM）
+                </dt>
+                <dd
+                  class="text-right font-mono font-semibold tabular-nums"
+                  :class="isRamExceededForCompare(item) ? 'text-rose-600 dark:text-rose-400' : 'text-nexus-text'"
+                >
+                  <template v-if="recipeRamBounds(item).estimatedRamGb > 0">
+                    {{ recipeRamBounds(item).estimatedRamGb }} GiB
+                    <span
+                      v-if="recipeRamBounds(item).supportsLowRam && recipeRamBounds(item).minRamGb < recipeRamBounds(item).estimatedRamGb"
+                      class="block text-[10px] font-normal text-nexus-muted"
+                    >低内存最低 {{ recipeRamBounds(item).minRamGb }} GiB</span>
+                  </template>
+                  <span v-else class="font-sans text-[11px] font-normal text-nexus-muted">常规内存即可</span>
                 </dd>
               </div>
               <div class="flex items-center justify-between gap-2">

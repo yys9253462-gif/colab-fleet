@@ -44,10 +44,13 @@ def table(port):
 source={
     "/api/status":{"started":"2026-12-01T06:00:00Z"},
     "/api/contents/tmp":[data(s) for s in ["nexus_mm_path_8200.txt","nexus_mm_runner_8200.sh",
+     "nexus_strata_path_8300.txt","nexus_strata_runner_8300.sh",
+     "nexus_strata_path_8301.txt","nexus_strata_runner_8301.sh",
      "nexus_model_8000.json","nexus_model_8188.json","nexus_model_8070.json","nexus_model_8090.json"]],
-    "/api/contents/proc/net/tcp":table(8200)+table(8000)+table(8070),
+    "/api/contents/proc/net/tcp":table(8200)+table(8300)+table(8000)+table(8070),
     "/api/contents/proc/net/tcp6":table(8188),
     "/api/contents/tmp/nexus_mm_path_8200.txt":"/tmp/nexus_mm_models/MiniMaxAI_MiniMax-H3",
+    "/api/contents/tmp/nexus_strata_path_8300.txt":"/tmp/nexus_strata_models/DeepSeek-V4-Strata",
     "/api/contents/tmp/nexus_model_8000.json":json.dumps(dict(model="Demo/Chat",runtime_started_at="2026-12-01T06:01:00Z")),
     "/api/contents/tmp/nexus_model_8070.json":"{bad",
     "/api/contents/tmp/nexus_model_8188.json":json.dumps(dict(model="Demo/Image"))
@@ -88,7 +91,7 @@ print(json.dumps(observe("unit-test")))
 		t.Fatalf("隔离读取失败 %s", out)
 	}
 	got, err := parseObservation(string(out))
-	if err != nil || strings.Join(got.Models, ",") != "Demo/Chat,Demo/Image" || strings.Join(got.Slugs, ",") != "MiniMaxAI_MiniMax-H3" || got.StartedAt.Sub(got.EstimatedAt).Seconds() != 60 {
+	if err != nil || strings.Join(got.Models, ",") != "Demo/Chat,Demo/Image" || strings.Join(got.Slugs, ",") != "MiniMaxAI_MiniMax-H3,DeepSeek-V4-Strata" || got.StartedAt.Sub(got.EstimatedAt).Seconds() != 60 {
 		t.Fatalf("未按端口识别有效模型或开卡回执 %+v %v", got, err)
 	}
 }

@@ -147,6 +147,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			     gpu_revision=gpu_revision+1, gpu_sample_revision=gpu_revision+1,
 			     heartbeat_revision=heartbeat_revision+1, heartbeat_sample_revision=heartbeat_revision+1, heartbeat_result_revision=heartbeat_revision+1,
 			     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+			     ram_avail_gb = 0.0, ram_observed = FALSE,
 			     gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 			     updated_at = ?
 			 WHERE id = ? AND mode = ? AND status <> 'stopped'`+stopGuard+`
@@ -912,21 +913,23 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return tx.Commit()
 					}
 				}
-				// 插入时核对序号，避免旧清单把已退的副卡作为新实例再次纳管。
+				// 插入时核对序号，避免旧清单把已退的副卡作为新实例再次纳管；已知云卡同步写入保守可用内存规格基线（ram_observed=FALSE，待首次实测覆写）。
+				estRAMTotal := RoundFloat(colab.UsableRAMForGPU(gpuType), 2)
 				insert, execErr := tx.ExecContext(
 					ctx,
 					`INSERT INTO pool_nodes (
 						id, name, note, source_type, account_id, gpu_type,
 						vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
+						ram_total_gb, ram_avail_gb, ram_observed,
 						gpu_util_percent, cu_per_hour, status, endpoint_url, colab_endpoint, cli_session_name,
 						keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at, allocated_region,
 						mode, verified_stopped, last_heartbeat_at, created_at, updated_at, runtime_started_at
-					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
+					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, ?, 0.0, FALSE, 0.0, ?, 'running', ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
 					  FROM accounts WHERE id=? AND status='active' AND (? OR sync_applied_revision=?) AND NOT EXISTS (
 						SELECT 1 FROM pool_nodes WHERE account_id = ? AND TRIM(COALESCE(colab_endpoint, '')) = ? AND mode = ?
 						AND source_type='colab' AND status IN ('running', 'warm', 'orphan')
 					  )`,
-					effNewID, nodeName, acc.id, gpuType, vram, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
+					effNewID, nodeName, acc.id, gpuType, vram, estRAMTotal, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
 					defaultKeepAliveInterval, itemNowISO, regionArg, activeMode, itemNowISO, effCreatedISO, itemNowISO, effRuntimeStart,
 					acc.id, activeMode != string(core.ModeLive), acc.revision, acc.id, ep, activeMode,
 				)

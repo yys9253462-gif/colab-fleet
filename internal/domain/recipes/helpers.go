@@ -40,6 +40,7 @@ func scanRecipeRow(sc rowScanner) (RecipeOut, error) {
 		out.WorkflowJSON = map[string]any{}
 	}
 	out.RequiresHFToken = extractBoolParam(out.WorkflowJSON, "gated_access")
+	populateStrataRecipeDerivedFields(&out)
 	out.ExtractedParams = []map[string]any{}
 	_ = json.Unmarshal([]byte(epRaw), &out.ExtractedParams)
 	if out.ExtractedParams == nil {
@@ -57,6 +58,8 @@ var nonFormWorkflowKeys = map[string]bool{
 	"l4_speed_label": true, "l4_speed_source": true, "l4_ttft_label": true, "vram_ledger": true,
 	"l4_tier_status": true, "license_warning": true, "fixed_sigmas": true, "co_resident_group": true,
 	"lora_repo": true, "lora_weight_name": true, "batch_size": true,
+	"strata_family": true, "strata_variant": true, "companion_repo": true,
+	"min_ram_gb": true, "low_ram_min_gb": true, "companion_disk_gb": true, "table_disk_gb": true,
 }
 
 var paramLabelMap = map[string]string{
@@ -65,6 +68,8 @@ var paramLabelMap = map[string]string{
 	"parallel_slots": "并发推理槽位", "flash_attn": "闪存注意力开关",
 	"kv_cache_type": "KV 缓存量化精度", "kv_cache_dtype": "vLLM 键值缓存精度",
 	"moe_backend": "MoE 专家计算后端",
+	"low_ram_mode": "低内存专家映射模式", "strata_variant": "Strata 权重档位",
+	"strata_family": "Strata 引擎家族", "companion_repo": "伴生组件仓库",
 	"spec_dflash": "DFlash 投机加速", "flashinfer_autotune": "核函数自调优模式",
 	"spec_mode": "投机解码模式", "spec_draft_n_max": "投机单步最大词元",
 	"n_cpu_moe": "MoE 专家内存卸载层", "mmproj": "视觉投影开关", "uncensored_lora": "无审查 LoRA 开关", "vision_mode": "多模态视觉看图",
@@ -382,7 +387,7 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "reasoning_effort", []string{"low", "medium", "high", "xhigh", "minimal", "none"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q8_0_q4_0", "q8_0/q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16"}); err != nil {
+	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q8_0_q4_0", "q8_0/q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16", "int8", "k8v4", "fp16", "fp8", "fp4"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "kv_cache_dtype", []string{"auto", "fp8", "nvfp4"}); err != nil {
@@ -397,7 +402,13 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "spec_dflash", []string{"auto", "on", "off"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "spec_mode", []string{"auto", "dflash", "mtp", "off"}); err != nil {
+	if err := validateLlamaEnumParam(params, "spec_mode", []string{"auto", "on", "dflash", "dflash2", "dfly2.1", "dspark", "mtp", "dmtp5", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "low_ram_mode", []string{"auto", "on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "strata_family", []string{"nemochonk", "qwen38"}); err != nil {
 		return err
 	}
 	if _, err := parseLlamaSpecDraftNMax(params, nil); err != nil {

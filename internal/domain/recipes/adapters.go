@@ -153,6 +153,43 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	})
 }
 
+// StrataAdapter 负责 Strata 稀疏大专家推理引擎安全部署脚本渲染。
+type StrataAdapter struct{}
+
+// EngineKind 返回适配器对应的引擎标识。
+func (StrataAdapter) EngineKind() string { return string(catalog.EngineStrata) }
+
+// RenderScript 生成锁版本安全 Strata 无头远端启动脚本。
+func (StrataAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return (StrataAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
+}
+
+func (StrataAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
+	modelID := resolveModelName(recipe, mergedParams)
+	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
+	ctxSize := extractIntParam(mergedParams, recipe.WorkflowJSON, "ctx_size", 32768)
+	minRAM, lowRAMMin := strataRAMFloorBounds(recipe, mergedParams)
+	return runtimes.RenderStrataLauncher(runtimes.StrataParams{
+		CardStart:       started,
+		ModelID:         modelID,
+		ModelAlias:      modelID,
+		Family:          extractStringParam(mergedParams, recipe.WorkflowJSON, "strata_family", ""),
+		Variant:         extractStringParam(mergedParams, recipe.WorkflowJSON, "strata_variant", recipe.DefaultQuant),
+		CompanionRepo:   extractStringParam(mergedParams, recipe.WorkflowJSON, "companion_repo", ""),
+		Port:            port,
+		CtxSize:         ctxSize,
+		KVCacheType:     extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_type", ""),
+		LowRAMMode:      extractStringParam(mergedParams, recipe.WorkflowJSON, "low_ram_mode", "auto"),
+		SpecMode:        extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", "auto"),
+		VisionMode:      extractStringParam(mergedParams, recipe.WorkflowJSON, "vision_mode", "off"),
+		MinRAMGB:        minRAM,
+		LowRAMMinGB:     lowRAMMin,
+		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
+		HFEndpoint:      hfEndpoint,
+		HFToken:         hfToken,
+	})
+}
+
 // DiffusersAdapter 负责图像与视频（含 MiniMax-H3 音画同生）Diffusers 引擎脚本渲染。
 type DiffusersAdapter struct {
 	Modality string // "image" | "video"
@@ -652,6 +689,7 @@ func shouldUseCustomStartCommand(recipe RecipeOut) bool {
 	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
 	switch eng {
 	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
+		string(catalog.EngineStrata),
 		string(catalog.EngineDiffusersImage), "image",
 		string(catalog.EngineDiffusersVideo), "video-diffusers", "video",
 		string(catalog.EngineTTSServer), "audio":
@@ -683,6 +721,8 @@ func ResolveAdapter(recipe RecipeOut) DeployAdapter {
 		return VLLMAdapter{}
 	case string(catalog.EngineLlamaServer), "gguf", "llama.cpp":
 		return GGUFAdapter{}
+	case string(catalog.EngineStrata):
+		return StrataAdapter{}
 	case string(catalog.EngineDiffusersImage), "image":
 		return DiffusersAdapter{Modality: "image"}
 	case string(catalog.EngineDiffusersVideo), "video-diffusers", "video":

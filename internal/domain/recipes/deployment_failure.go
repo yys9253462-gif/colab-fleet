@@ -21,7 +21,7 @@ var (
 	kvUpperBound     = regexp.MustCompile(`(?i)(?:estimated maximum model length is\s+|maximum number of tokens that can be stored in KV cache\s*\()([0-9]{1,9})\b`)
 	tokenizerFailure = regexp.MustCompile(`(?i)\[分词器(?:预检|检查)失败\]|(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer|you need to have sentencepiece or tiktoken installed to convert`)
 	// 常规 INFO/DEBUG 引擎日志与参数字典回显（例如 vLLM startup.py 的 non-default args: {...}）严禁参与故障归档匹配。
-	benignDiagnosticLine  = regexp.MustCompile(`(?i)^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b|\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+/\d+)\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang)\b`)
+	benignDiagnosticLine  = regexp.MustCompile(`(?i)^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b|\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+/\d+|Strata\s*(?:配置|下载))\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang|strata(?:-[a-z0-9_]+)?)\b|^\s*exec\s+(?:[^ \t]+/)?strata(?:-[a-z0-9_]+)?\b`)
 	engineArgsObjectDump  = regexp.MustCompile(`\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(`)
 	explicitExceptionLine = regexp.MustCompile(`(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:`)
 	loopbackAddrRedactor  = regexp.MustCompile(`(?i)\b(?:https?://)?(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d{1,5})?\b`)
@@ -79,6 +79,10 @@ var probeFailureRules = []struct {
 	{regexp.MustCompile(`(?i)(?:ensurepip[^\n]{0,80}non-zero exit status|创建独立隔离虚拟环境失败)`), "目标节点 Python 虚拟环境初始化失败（ensurepip/venv 异常），请确认节点已安装 uv 或切换兼容环境后重试。"},
 	{regexp.MustCompile(`(?i)(?:requires\s+--jinja|failed\s+to\s+parse\s+chat\s+template|error\s+rendering\s+chat\s+template|\bchat[_ ]template\b[^,\n{};]{0,80}\b(?:does\s+not\s+support|not\s+supported|invalid|syntax\s+error)\b)`), "聊天模板或 Jinja 工具调用配置异常，请检查模型内嵌模板或切换兼容模板后重试。"},
 	{regexp.MustCompile(`(?i)oomkilled|out of memory: killed process`), "系统内存不足，进程被系统终止。"},
+	{regexp.MustCompile(`(?i)no host memory|insufficient host memory|out of host ram|cannot allocate memory|std::bad_alloc|mmap[^\n{};]{0,60}failed|failed to mmap|mlock[^\n{};]{0,60}failed`), "主机系统内存不足或专家内存映射失败，请开启低内存模式（low_ram_mode=on）或更换更高内存云卡后重试。"},
+	{regexp.MustCompile(`(?i)glibc_2\.\d+\s+not\s+found|too old for strata|driver[^\n{};]{0,60}(?:too old|below\s*580|version[^\n{};]{0,30}580)|libcudart\.so[^\n{};]{0,60}not found|unsupported sm_|unsupported architecture`), "节点显卡驱动过旧或系统运行库（glibc）与当前 Strata 预编译版本不兼容，请更换兼容云卡档位或升级节点驱动后重试。"},
+	{regexp.MustCompile(`(?i)o_direct|direct\s*i/?o[^\n{};]{0,60}failed|invalid argument[^\n{};]{0,60}pread|engram[^\n{};]{0,60}(?:not found|failed|corrupt)|unsupported\s+engram\.embed\.weight\s+dtype|lut[^\n{};]{0,60}(?:not found|corrupt|invalid)`), "固态硬盘查表文件加载、量化格式不兼容或直接读取（O_DIRECT）初始化失败，请确认 Engram 为 IQ4_NL/Q8_0 格式并检查缓存完整性后重试。"},
+	{regexp.MustCompile(`(?i)sha256\s+mismatch|checksum\s+mismatch|corrupt[^\n{};]{0,40}(?:gguf|strata)|truncated\s+file|权重下载完成后校验失败`), "Strata 二进制包或模型权重校验失败（疑似下载中断损坏），请重置节点清理缓存后重新部署。"},
 	// 通用缺包报错优先级低于精确依赖冲突/Python版本/架构规则，防止尾部通用 pip 报错遮蔽上游精确根因。
 	{regexp.MustCompile(`(?i)no matching distribution found`), "引擎依赖安装或导入失败。"},
 }

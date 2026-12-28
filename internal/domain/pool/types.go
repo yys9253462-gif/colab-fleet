@@ -38,7 +38,7 @@ var (
 	ErrStopNotVerified = errors.New("云端运行时停费二次复核未确认停止，为防止幽灵计费已拒绝标记停机")
 )
 
-// TelemetrySnapshot 描述显卡与磁盘实时遥测快照。
+// TelemetrySnapshot 描述显卡、磁盘与主机系统内存实时遥测快照。
 type TelemetrySnapshot struct {
 	VRAMTotalGB     float64  `json:"vram_total_gb" doc:"显卡总显存（GB）"`
 	VRAMUsedGB      float64  `json:"vram_used_gb" doc:"显卡已用显存（GB）"`
@@ -47,6 +47,9 @@ type TelemetrySnapshot struct {
 	GPUTemperatureC *float64 `json:"gpu_temperature_c,omitempty" doc:"显卡实时温度（摄氏度）"`
 	DiskTotalGB     float64  `json:"disk_total_gb" doc:"磁盘总容量（GB）"`
 	DiskUsedGB      float64  `json:"disk_used_gb" doc:"磁盘已用容量（GB）"`
+	RAMTotalGB      float64  `json:"ram_total_gb" doc:"主机系统总内存（GiB）"`
+	RAMAvailGB      float64  `json:"ram_avail_gb" doc:"主机系统可用内存（GiB）"`
+	RAMObserved     bool     `json:"ram_observed" doc:"是否已完成远端系统内存实测"`
 }
 
 // NodeOut 为混合算力池单节点对外脱敏视图（绝不包含明文私钥、SSH 密码或代理令牌）。
@@ -55,6 +58,7 @@ type NodeOut struct {
 	vramUsedObserved         bool
 	gpuUtilObserved          bool
 	remoteEligible           bool
+	ramTotalStored           float64
 	ID                       string   `json:"id" doc:"节点唯一编号"`
 	Name                     string   `json:"name" doc:"节点展示名称"`
 	Note                     string   `json:"note" doc:"节点备注"`
@@ -68,6 +72,9 @@ type NodeOut struct {
 	VRAMPercent              float64  `json:"vram_percent" doc:"显存使用率百分比（0~100）"`
 	DiskTotalGB              float64  `json:"disk_total_gb" doc:"磁盘总容量（GB）"`
 	DiskUsedGB               float64  `json:"disk_used_gb" doc:"磁盘已用容量（GB）"`
+	RAMTotalGB               float64  `json:"ram_total_gb" doc:"主机系统总内存（GiB）"`
+	RAMAvailGB               float64  `json:"ram_avail_gb" doc:"主机系统可用内存（GiB）"`
+	RAMObserved              bool     `json:"ram_observed" doc:"是否已完成远端系统内存实测（为假时表示未实测或云卡规格估算）"`
 	GPUUtilPercent           float64  `json:"gpu_util_percent" doc:"显卡核心利用率百分比（0~100）"`
 	GPUTemperatureC          *float64 `json:"gpu_temperature_c,omitempty" doc:"显卡核心温度（摄氏度）"`
 	CUPerHour                float64  `json:"cu_per_hour" doc:"每小时算力消耗速率（CU/h）"`
@@ -128,6 +135,7 @@ type CreateSSHNodeRequest struct {
 	GPUType       string  `json:"gpu_type" minLength:"1" maxLength:"64" doc:"显卡型号，如 RTX-4090 / A100-80GB"`
 	VRAMTotalGB   float64 `json:"vram_total_gb" minimum:"1" maximum:"1024" doc:"总显存容量（GB）"`
 	DiskTotalGB   float64 `json:"disk_total_gb,omitempty" minimum:"1" maximum:"100000" doc:"磁盘容量（GB）"`
+	RAMTotalGB    float64 `json:"ram_total_gb,omitempty" minimum:"0" maximum:"16384" doc:"主机系统总内存（GiB，可选，省略或为 0 时待首次心跳实测填充）"`
 	SSHHost       string  `json:"ssh_host" minLength:"1" maxLength:"255" doc:"安全外壳服务器主机或地址"`
 	SSHPort       int     `json:"ssh_port,omitempty" minimum:"1" maximum:"65535" doc:"安全外壳端口，默认 22"`
 	SSHUser       string  `json:"ssh_user" minLength:"1" maxLength:"64" doc:"登录用户名"`
@@ -142,6 +150,7 @@ type UpdateNodeRequest struct {
 	GPUType         *string  `json:"gpu_type,omitempty" maxLength:"64" doc:"更新显卡型号（仅限 SSH 节点）"`
 	VRAMTotalGB     *float64 `json:"vram_total_gb,omitempty" doc:"更新总显存容量（GB）"`
 	VRAMUsedGB      *float64 `json:"vram_used_gb,omitempty" doc:"更新当前已用显存（GB）"`
+	RAMTotalGB      *float64 `json:"ram_total_gb,omitempty" doc:"更新主机系统总内存容量（GiB）"`
 	GPUUtilPercent  *float64 `json:"gpu_util_percent,omitempty" doc:"更新显卡利用率（0~100）"`
 	GPUTemperatureC *float64 `json:"gpu_temperature_c,omitempty" doc:"更新显卡温度（摄氏度）"`
 	SSHHost         *string  `json:"ssh_host,omitempty" maxLength:"255" doc:"更新安全外壳主机"`
@@ -212,6 +221,9 @@ type HeartbeatResult struct {
 	GPUTemperatureC *float64 `json:"gpu_temperature_c,omitempty" doc:"显卡核心温度（摄氏度）"`
 	DiskTotalGB     float64  `json:"disk_total_gb" doc:"磁盘总容量（GB）"`
 	DiskUsedGB      float64  `json:"disk_used_gb" doc:"磁盘已用容量（GB）"`
+	RAMTotalGB      float64  `json:"ram_total_gb" doc:"主机系统总内存（GiB）"`
+	RAMAvailGB      float64  `json:"ram_avail_gb" doc:"主机系统可用内存（GiB）"`
+	RAMObserved     bool     `json:"ram_observed" doc:"是否已完成远端系统内存实测"`
 	ErrorMessage    string   `json:"error_message,omitempty" doc:"失败时的脱敏错误原因"`
 	Message         string   `json:"message" doc:"中文操作回执"`
 }

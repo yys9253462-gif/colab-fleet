@@ -7,16 +7,22 @@ type VRAMNodeCapacity = components["schemas"]["VRAMNodeCapacity"];
 type RecipeMemory = Pick<RecipeOut, "estimated_vram_gb" | "default_vram_gb">;
 export const VRAM_SAFE_FRACTION = 0.92;
 export const VLLM_SAFE_FRACTION = 0.9;
+export const RAM_SAFE_FRACTION = 0.9;
 
 // 零运行时外部导入：与 shared/utils/gpuTiers.ts 及后端包 A 规范表保持 100% 数值一致（由 S68 单测强断言同源）
 export const CANONICAL_GPU_VRAM_TIERS = [
-  { tier: "T4-16GB", shortName: "T4", alias: "T4", vramGb: 16, usableVramGb: 15.0, cuPerHour: 1.32 },
-  { tier: "L4-24GB", shortName: "L4", alias: "L4", vramGb: 24, usableVramGb: 22.49, cuPerHour: 2.73 },
-  { tier: "A100-40GB", shortName: "A100-40G", alias: "A100", vramGb: 40, usableVramGb: 39.59, cuPerHour: 11.77 },
-  { tier: "G4-Blackwell-96GB", shortName: "G4-96G", alias: "G4", vramGb: 96, usableVramGb: 95.59, cuPerHour: 12.35 },
-  { tier: "A100-80GB", shortName: "A100-80G", alias: undefined as string | undefined, vramGb: 80, usableVramGb: 79.15, cuPerHour: 14.5 },
-  { tier: "H100-80GB", shortName: "H100", alias: "H100", vramGb: 80, usableVramGb: 79.15, cuPerHour: 19.6 }
+  { tier: "T4-16GB", shortName: "T4", alias: "T4", vramGb: 16, usableVramGb: 15.0, typicalRamGb: 12.0, cuPerHour: 1.32 },
+  { tier: "L4-24GB", shortName: "L4", alias: "L4", vramGb: 24, usableVramGb: 22.49, typicalRamGb: 50.0, cuPerHour: 2.73 },
+  { tier: "A100-40GB", shortName: "A100-40G", alias: "A100", vramGb: 40, usableVramGb: 39.59, typicalRamGb: 80.0, cuPerHour: 11.77 },
+  { tier: "G4-Blackwell-96GB", shortName: "G4-96G", alias: "G4", vramGb: 96, usableVramGb: 95.59, typicalRamGb: 170.0, cuPerHour: 12.35 },
+  { tier: "A100-80GB", shortName: "A100-80G", alias: undefined as string | undefined, vramGb: 80, usableVramGb: 79.15, typicalRamGb: 160.0, cuPerHour: 14.5 },
+  { tier: "H100-80GB", shortName: "H100", alias: "H100", vramGb: 80, usableVramGb: 79.15, typicalRamGb: 160.0, cuPerHour: 19.6 }
 ] as const;
+
+/** 查询规范显卡档位的典型可用主机系统内存（GiB，与后端 colab.UsableRAMForGPU 保持一致） */
+export function lookupTypicalRamGbForGpu(raw?: string | null): number {
+  return lookupCanonicalGpuTier(raw)?.typicalRamGb ?? 0;
+}
 
 function lookupCanonicalGpuTier(raw?: string | null) {
   const norm = (raw || "").trim().toUpperCase().replace(/^NVIDIA\s+/, "");
@@ -58,6 +64,242 @@ export function isVllmRecipe(recipe?: { workflow_json?: Record<string, unknown> 
     ? recipe.workflow_json.engine.trim().toLowerCase()
     : "";
   return engine === "vllm";
+}
+
+/** 识别配方是否使用 Strata 稀疏大专家混合分层引擎（需显存 + 系统内存 + 磁盘三联预检且整卡独占） */
+export function isStrataRecipe(recipe?: { workflow_json?: Record<string, unknown> | null } | null): boolean {
+  const engine = typeof recipe?.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  return engine === "strata";
+}
+
+export interface RecipeRamBounds {
+  /** 常规常驻模式所需主机系统内存（GiB） */
+  estimatedRamGb: number;
+  /** 支持低内存专家映射模式时的最低系统内存下限（GiB） */
+  minRamGb: number;
+  /** 是否支持自动或手动切换低内存专家映射模式 */
+  supportsLowRam: boolean;
+  /** 是否为整卡独占引擎（禁止与同卡其他模型混部） */
+  exclusiveGpu: boolean;
+}
+
+/** 统一解析配方的主机系统内存上下限与整卡独占属性（优先读取 RecipeOut 派生字段，兼容回退 workflow_json） */
+export function recipeRamBounds(recipe?: {
+  estimated_ram_gb?: number | null;
+  min_ram_gb?: number | null;
+  supports_low_ram?: boolean | null;
+  exclusive_gpu?: boolean | null;
+  workflow_json?: Record<string, unknown> | null;
+} | null): RecipeRamBounds {
+  const wf = recipe?.workflow_json;
+  const wfMinRam = Number(wf?.min_ram_gb ?? 0);
+  const wfLowRam = Number(wf?.low_ram_min_gb ?? 0);
+  const rawEst = Number(recipe?.estimated_ram_gb ?? 0);
+  const rawMin = Number(recipe?.min_ram_gb ?? 0);
+  const estimatedRamGb = Number.isFinite(rawEst) && rawEst > 0
+    ? Math.round(rawEst * 10) / 10
+    : Number.isFinite(wfMinRam) && wfMinRam > 0
+    ? Math.round(wfMinRam * 10) / 10
+    : 0;
+  const candidateLow = Number.isFinite(rawMin) && rawMin > 0
+    ? Math.round(rawMin * 10) / 10
+    : Number.isFinite(wfLowRam) && wfLowRam > 0
+    ? Math.round(wfLowRam * 10) / 10
+    : estimatedRamGb;
+  const minRamGb = estimatedRamGb > 0 ? Math.min(estimatedRamGb, candidateLow > 0 ? candidateLow : estimatedRamGb) : candidateLow;
+  const supportsLowRam = Boolean(recipe?.supports_low_ram) || (estimatedRamGb > 0 && minRamGb > 0 && minRamGb < estimatedRamGb);
+  const exclusiveGpu = Boolean(recipe?.exclusive_gpu) || isStrataRecipe(recipe);
+  return { estimatedRamGb, minRamGb, supportsLowRam, exclusiveGpu };
+}
+
+export interface RamGuardInput {
+  /** 节点当前可用系统内存（GiB，未扣 10% 系统余量） */
+  availRamGb: number;
+  /** 节点总物理系统内存（GiB，用于占比展示） */
+  totalRamGb?: number;
+  /** 常规常驻模式所需系统内存（GiB） */
+  estimatedRamGb: number;
+  /** 低内存映射模式最低内存门槛（GiB） */
+  minRamGb?: number;
+  /** 是否支持低内存专家映射模式 */
+  supportsLowRam?: boolean;
+  /** 低内存专家映射模式：auto / on / off */
+  lowRamMode?: string | null;
+}
+
+export interface RamGuardEvaluation {
+  ok: boolean;
+  blocked: boolean;
+  tight: boolean;
+  autoSwitched: boolean;
+  level: "safe" | "tight" | "blocked";
+  ramModeUsed: "resident" | "low_ram";
+  requiredRamGb: number;
+  safeAvailRamGb: number;
+  totalRamGb: number;
+  percent: number;
+  reason: string;
+}
+
+/**
+ * 与后端 resolveStrataRAMRequirement 完全同源的系统内存三联门禁判定：
+ * - 节点可用内存保留 10% 给系统内核与页缓存（safeAvail = avail * 0.90）；
+ * - low_ram_mode=on：校验 safeAvail >= lowMin；
+ * - low_ram_mode=off：校验 safeAvail >= estMin（不足时提示可切换 auto/on）；
+ * - low_ram_mode=auto：优先常规常驻，不足且满足 lowMin 时自动收敛低内存并标为 tight，仍不足则硬拦截。
+ */
+export function evaluateRamGuard(input: RamGuardInput): RamGuardEvaluation {
+  const estMin = Math.max(0, Math.round((Number(input.estimatedRamGb) || 0) * 10) / 10);
+  const rawLow = Math.max(0, Math.round((Number(input.minRamGb) || 0) * 10) / 10);
+  const lowMin = rawLow > 0 && rawLow < estMin ? rawLow : estMin;
+  const supportsLow = Boolean(input.supportsLowRam) || (lowMin > 0 && lowMin < estMin);
+  const avail = Math.max(0, Number(input.availRamGb) || 0);
+  const total = Math.max(avail, Number(input.totalRamGb) || 0);
+  const safeAvailRamGb = Math.round(avail * RAM_SAFE_FRACTION * 10) / 10;
+  const eps = 1e-6;
+
+  if (estMin <= 0 && lowMin <= 0) {
+    return {
+      ok: true,
+      blocked: false,
+      tight: false,
+      autoSwitched: false,
+      level: "safe",
+      ramModeUsed: "resident",
+      requiredRamGb: 0,
+      safeAvailRamGb,
+      totalRamGb: total,
+      percent: 0,
+      reason: "无特殊系统内存门槛"
+    };
+  }
+
+  const mode = (input.lowRamMode || "auto").trim().toLowerCase();
+  const calcPct = (req: number) => (avail > 0 ? Math.round((req / avail) * 1000) / 10 : total > 0 ? Math.round((req / total) * 1000) / 10 : 100);
+
+  if (mode === "on") {
+    const req = lowMin;
+    const pct = calcPct(req);
+    if (safeAvailRamGb + eps < req) {
+      const gap = Math.round((req - safeAvailRamGb) * 10) / 10;
+      return {
+        ok: false,
+        blocked: true,
+        tight: false,
+        autoSwitched: false,
+        level: "blocked",
+        ramModeUsed: "low_ram",
+        requiredRamGb: req,
+        safeAvailRamGb,
+        totalRamGb: total,
+        percent: pct,
+        reason: `主机系统内存不足：已开启低内存模式仍需至少 ${req.toFixed(1)} GiB，当前安全可用仅 ${safeAvailRamGb.toFixed(1)} GiB（缺口 ${gap.toFixed(1)} GiB），请更换大内存显卡`
+      };
+    }
+    return {
+      ok: true,
+      blocked: false,
+      tight: true,
+      autoSwitched: false,
+      level: "tight",
+      ramModeUsed: "low_ram",
+      requiredRamGb: req,
+      safeAvailRamGb,
+      totalRamGb: total,
+      percent: pct,
+      reason: `已启用低内存专家映射模式（需 ${req.toFixed(1)} GiB，安全可用 ${safeAvailRamGb.toFixed(1)} GiB）`
+    };
+  }
+
+  if (mode === "off") {
+    const req = estMin;
+    const pct = calcPct(req);
+    if (safeAvailRamGb + eps < req) {
+      const gap = Math.round((req - safeAvailRamGb) * 10) / 10;
+      const hint = supportsLow && safeAvailRamGb + eps >= lowMin
+        ? `；可切换低内存模式（最低 ${lowMin.toFixed(1)} GiB）或更换大内存显卡`
+        : "，请更换大内存显卡";
+      return {
+        ok: false,
+        blocked: true,
+        tight: false,
+        autoSwitched: false,
+        level: "blocked",
+        ramModeUsed: "resident",
+        requiredRamGb: req,
+        safeAvailRamGb,
+        totalRamGb: total,
+        percent: pct,
+        reason: `主机系统内存不足：常规常驻模式需 ${req.toFixed(1)} GiB，当前安全可用仅 ${safeAvailRamGb.toFixed(1)} GiB（缺口 ${gap.toFixed(1)} GiB）${hint}`
+      };
+    }
+    const tight = avail > 0 && req / avail > 0.78;
+    return {
+      ok: true,
+      blocked: false,
+      tight,
+      autoSwitched: false,
+      level: tight ? "tight" : "safe",
+      ramModeUsed: "resident",
+      requiredRamGb: req,
+      safeAvailRamGb,
+      totalRamGb: total,
+      percent: pct,
+      reason: `常规内存常驻模式（需 ${req.toFixed(1)} GiB，安全可用 ${safeAvailRamGb.toFixed(1)} GiB）`
+    };
+  }
+
+  // auto 模式
+  if (safeAvailRamGb + eps >= estMin) {
+    const pct = calcPct(estMin);
+    const tight = avail > 0 && estMin / avail > 0.78;
+    return {
+      ok: true,
+      blocked: false,
+      tight,
+      autoSwitched: false,
+      level: tight ? "tight" : "safe",
+      ramModeUsed: "resident",
+      requiredRamGb: estMin,
+      safeAvailRamGb,
+      totalRamGb: total,
+      percent: pct,
+      reason: `常规内存常驻模式就绪（需 ${estMin.toFixed(1)} GiB，安全可用 ${safeAvailRamGb.toFixed(1)} GiB）`
+    };
+  }
+
+  if (supportsLow && safeAvailRamGb + eps >= lowMin) {
+    return {
+      ok: true,
+      blocked: false,
+      tight: true,
+      autoSwitched: true,
+      level: "tight",
+      ramModeUsed: "low_ram",
+      requiredRamGb: lowMin,
+      safeAvailRamGb,
+      totalRamGb: total,
+      percent: calcPct(lowMin),
+      reason: `系统内存低于常规 ${estMin.toFixed(1)} GiB（安全可用 ${safeAvailRamGb.toFixed(1)} GiB），将自动切换低内存模式（最低 ${lowMin.toFixed(1)} GiB）`
+    };
+  }
+
+  const gap = Math.round((lowMin - safeAvailRamGb) * 10) / 10;
+  return {
+    ok: false,
+    blocked: true,
+    tight: false,
+    autoSwitched: false,
+    level: "blocked",
+    ramModeUsed: supportsLow ? "low_ram" : "resident",
+    requiredRamGb: lowMin,
+    safeAvailRamGb,
+    totalRamGb: total,
+    percent: calcPct(lowMin),
+    reason: `主机系统内存不足：最低需 ${lowMin.toFixed(1)} GiB，当前安全可用仅 ${safeAvailRamGb.toFixed(1)} GiB（缺口 ${gap.toFixed(1)} GiB），请更换大内存显卡`
+  };
 }
 
 /** 解析显式配置的 vLLM 显存利用率（(0.05, 0.99] 有效，未配置或无效返回 null） */
@@ -409,6 +651,16 @@ export const QUANT_LABELS: Record<string, string> = {
   IQ3_XXS: "IQ3_XXS 超极限三比特压缩档",
   Q2_K_XL: "Q2_K_XL 动态二比特极限压缩档",
   IQ2_XXS: "IQ2_XXS 极限二比特实验档",
+  IQ2_XS: "IQ2_XS 极稀疏二比特旗舰压缩档（Strata 百亿推荐）",
+  IQ2_CH: "IQ2_CH 稀疏通道混合二比特档（Strata 混元推荐）",
+  IQ2_S: "IQ2_S 稀疏二比特均衡压缩档（Strata）",
+  "GSQ-RCO-IQ2_S": "GSQ-RCO-IQ2_S 稀疏大专家校准二比特档（Strata 推荐）",
+  "GSQ-RCO-IQ1_S": "GSQ-RCO-IQ1_S 稀疏一比特级联校准档（Strata 763B G4 推荐）",
+  "GSQ-RCO-IQ1_M": "GSQ-RCO-IQ1_M 稀疏一比特加强校准档（Strata 763B 去审查）",
+  "CHiPS-Compact": "CHiPS-Compact 消融压缩档（Strata 去审查推荐）",
+  "SQ-64": "SQ-64 标量量化档（Strata）",
+  "SQ-96": "SQ-96 高精度标量量化档（Strata 百灵推荐）",
+  Q2_0: "Q2_0 紧凑二比特档（Strata）",
   Q2_K: "Q2_K 二比特实验压缩档",
   "int8-convrot": "INT8-ConvRot 官方旋转八比特量化（L4 推荐）",
   comfy_int8_w4a8: "Comfy-Org INT8 + W4A8 组合路线（L4 推荐）",
@@ -463,6 +715,10 @@ export function formatCompactQuantTag(raw?: string | null): string {
   if (lower === "gptq") return "GPTQ";
   if (lower === "bitsandbytes") return "BNB4";
   if (lower === "gguf_q4") return "GGUF Q4";
+  if (lower === "gsq-rco-iq2_s") return "GSQ-RCO-IQ2_S";
+  if (lower === "chips-compact") return "CHiPS-Compact";
+  if (lower === "iq2_xs") return "IQ2_XS";
+  if (lower === "iq2_s") return "IQ2_S";
   return clean.toUpperCase().slice(0, 12);
 }
 
@@ -493,10 +749,11 @@ export function extractL4RecipeMeta(recipe?: { default_gpu?: string; workflow_js
   if (!speedSource && !speedLabel && !vramLedger && !l4TierStatus && !licenseWarning) return null;
   const isLargeOnly = l4TierStatus === "large_gpu_only";
   const isG4Default = (recipe?.default_gpu || "").trim().toUpperCase().includes("G4");
+  const isG4Label = /^G4\b/i.test(speedLabel);
   const speedSourceTag = speedSource === "measured"
-    ? (isLargeOnly ? (isG4Default ? "G4 实测" : "大卡实测") : "L4 实测")
+    ? (isG4Label || (isLargeOnly && isG4Default) ? "G4 实测" : isLargeOnly ? "大卡实测" : "L4 实测")
     : speedSource === "estimated"
-    ? (isLargeOnly ? (isG4Default ? "G4 估算" : "大卡估算") : "L4 估算")
+    ? (isG4Label || (isLargeOnly && isG4Default) ? "G4 估算" : isLargeOnly ? "大卡估算" : "L4 估算")
     : "";
   return { speedSource, speedSourceTag, speedLabel, ttftLabel, vramLedger, l4TierStatus, licenseWarning };
 }
@@ -510,8 +767,25 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
   spec_mode: {
     mtp: "开启 MTP 原生投机解码（无损提速约 1.5–2.2×）",
     dflash: "开启 DFlash2 无损投机解码",
+    dflash2: "开启 DFlash2 无损投机解码（Strata 伴生草稿）",
+    dmtp5: "开启 DMTP-5 稀疏投机解码（NemoChonk 伴生草稿）",
+    "dfly2.1": "开启 DFly 2.1 无损投机解码（混元 Hy4.1 伴生草稿）",
+    dspark: "开启 DSpark-3 专家投机解码（DeepSeek-V4.1 伴生草稿）",
+    on: "开启原生投机解码",
     auto: "自动探测投机解码（按模型原生能力启停）",
     off: "关闭投机解码（裸跑原速）"
+  },
+  low_ram_mode: {
+    auto: "自动按内存切换（推荐 · 内存偏紧时自动降级低内存）",
+    on: "低内存专家映射模式（省系统内存 · 吞吐略有下降）",
+    off: "常规常驻模式（全冷专家常驻内存 · 满速）"
+  },
+  kv_cache_type: {
+    q8_0: "Q8_0 八比特键值缓存（推荐均衡）",
+    int8: "INT8 八比特键值缓存（长上下文推荐）",
+    q4_0: "Q4_0 四比特键值缓存（极限省显存）",
+    fp16: "FP16 半精度键值缓存（原精度）",
+    auto: "自动选择键值缓存精度"
   },
   flashinfer_autotune: {
     fast_start: "极速冷启动（跳过核函数自调优 · 默认）",
@@ -899,24 +1173,46 @@ export const RECIPE_GPU_TIER_OPTIONS: readonly RecipeGpuTierOption[] = [
   { key: "g4", label: "G4 96 GB", hint: "大于 36.42 GiB 或推荐使用 G4，且在 G4 真机 92% 安全线内（≤ 87.94 GiB）" }
 ] as const;
 
-// 严格按包 A 真机物理可用显存 × 0.92 空卡安全线过滤（与后端空卡放行及卡片 92% 红线完全一致）。
+// 严格按包 A 真机物理可用显存 × 0.92 空卡安全线 + 各档典型系统内存过滤（防止高内存 Strata 配方误推给 12 GiB 内存 T4 卡）。
 export function matchesRecipeGpuTier(
-  recipe: RecipeMemory & { default_gpu?: string; workflow_json?: Record<string, unknown> },
+  recipe: RecipeMemory & {
+    default_gpu?: string;
+    estimated_ram_gb?: number | null;
+    min_ram_gb?: number | null;
+    supports_low_ram?: boolean | null;
+    workflow_json?: Record<string, unknown>;
+  },
   tier: RecipeGpuTierFilter
 ): boolean {
   if (tier === "all") return true;
   const vram = defaultVramGb(recipe);
   const gpu = (recipe.default_gpu || "").toUpperCase();
   const fraction = VRAM_SAFE_FRACTION;
+  const strata = isStrataRecipe(recipe);
+  const ramBounds = recipeRamBounds(recipe);
+  const floorRamGb = ramBounds.supportsLowRam ? ramBounds.minRamGb : ramBounds.estimatedRamGb;
+  const tierRamCap = (typicalRamGb: number) =>
+    floorRamGb <= 0 || typicalRamGb * RAM_SAFE_FRACTION >= floorRamGb - 1e-6;
+
   const t4Limit = 15.0 * fraction;
   const l4Limit = 22.49 * fraction;
   const a10040Limit = 39.59 * fraction;
   const a10080Limit = 79.15 * fraction;
   const g4Limit = 95.59 * fraction;
-  if (tier === "t4") return vram <= t4Limit;
-  if (tier === "l4") return vram <= l4Limit;
-  if (tier === "a100") return (vram > l4Limit && vram <= a10080Limit) || (/(A100|H100)/.test(gpu) && vram <= a10080Limit);
-  if (tier === "g4") return (vram > a10040Limit || /(G4|BLACKWELL|96G)/.test(gpu)) && vram <= g4Limit;
+
+  if (tier === "t4") {
+    if (strata) return false;
+    return vram <= t4Limit && tierRamCap(12.0);
+  }
+  if (tier === "l4") {
+    return vram <= l4Limit && tierRamCap(50.0);
+  }
+  if (tier === "a100") {
+    return ((vram > l4Limit && vram <= a10080Limit) || (/(A100|H100)/.test(gpu) && vram <= a10080Limit)) && tierRamCap(160.0);
+  }
+  if (tier === "g4") {
+    return (vram > a10040Limit || /(G4|BLACKWELL|96G)/.test(gpu)) && vram <= g4Limit && tierRamCap(170.0);
+  }
   return true;
 }
 
@@ -1030,6 +1326,12 @@ export function extractRecipeCapabilityBadges(recipe: {
     return badges;
   }
 
+  if (isStrataRecipe(recipe)) {
+    pushBadge("混合分层", "indigo");
+    if (/(95b|104b|125b|155b|763b|百亿|千亿|稀疏|大专家|nemochonk|qwen3\.8|hy4|ling|deepseek)/i.test(haystack)) {
+      pushBadge("稀疏大专家", "sky");
+    }
+  }
   if (/(coder|代码|编程|开发|sql)/.test(haystack)) pushBadge("代码推理", "indigo");
   if (/(thinking|qwq|deepseek-r1|r1-|深度思考|慢思考|逻辑推理|数学推理|reasoning)/.test(haystack)) {
     pushBadge("深度思考", "sky");

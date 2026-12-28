@@ -19,6 +19,8 @@ export interface DeploymentDiagnosis {
     | "chat_template"
     | "multimodal_arch_compat"
     | "cuda_arch"
+    | "strata_driver_compat"
+    | "strata_integrity"
     | "host_oom"
     | "terminated"
     | "generic_fail";
@@ -207,16 +209,43 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
     actionLabel: "切换夜间引擎自愈重部署"
   },
   {
-    code: "host_oom",
-    pattern: /(系统内存不足，进程被系统终止|oomkilled|out of memory: killed process|cannot\s+allocate\s+memory)/i,
-    title: "宿主机系统内存不足",
-    summary: "启动日志报告系统内存不足，请核对主机可用内存和容器内存限制。",
+    code: "strata_driver_compat",
+    pattern:
+      /(节点显卡驱动过旧或系统运行库.*strata|too\s+old\s+for\s+strata|glibc_2\.\d+\s+not\s+found|\bglibc_2\.\d+|driver[^\n{};]{0,60}(?:too\s+old|below\s*580|version[^\n{};]{0,30}580)|libcudart\.so[^\n{};]{0,60}not\s+found)/i,
+    title: "节点驱动或系统运行库过旧（不兼容 Strata）",
+    summary: "当前节点的 NVIDIA 显卡驱动或系统基础运行库（GLIBC）版本低于 Strata 预编译引擎的最低要求。",
     suggestions: [
-      "改选体积更小的 4bit 量化或 GGUF 版本降低加载期内存峰值。",
-      "若同节点运行多个大模型，建议先下线旧模型释放内存后重部署。"
+      "云端协作卡请换用驱动较新的 L4 / A100 / G4 节点重新部署。",
+      "自有主机请升级 NVIDIA 驱动至支持 CUDA 12/13 的新版本并确认系统 GLIBC 满足运行要求。"
     ],
     actionKind: "redeploy",
-    actionLabel: "换轻量量化重部署"
+    actionLabel: "更换兼容节点重部署"
+  },
+  {
+    code: "strata_integrity",
+    pattern:
+      /(固态硬盘查表文件加载(?:、量化格式不兼容)?或直接读取|Strata\s*二进制包或模型权重校验失败|o_direct|direct\s*i\/?o[^\n{};]{0,60}failed|invalid\s+argument[^\n{};]{0,60}pread|engram[^\n{};]{0,60}(?:not\s+found|failed|corrupt)|unsupported\s+engram\.embed\.weight\s+dtype|lut[^\n{};]{0,60}(?:not\s+found|corrupt|invalid)|sha256\s+mismatch|checksum\s+mismatch|corrupt[^\n{};]{0,40}(?:gguf|strata)|truncated\s+file|权重下载完成后校验失败)/i,
+    title: "Strata 查表文件或权重校验损坏",
+    summary: "外置查表文件（LUT/Engram）读取失败，或预编译引擎包/模型权重 SHA-256 校验未通过（疑似下载中断或磁盘直读不兼容）。",
+    suggestions: [
+      "前往「远端工作台」清理残缺缓存或重置显卡后重新部署，完整重新拉取权重与查表。",
+      "若在特殊网络文件系统上持续触发 O_DIRECT 直读失败，请换用本地 NVMe/SSD 磁盘节点。"
+    ],
+    actionKind: "workbench",
+    actionLabel: "去工作台清理缓存"
+  },
+  {
+    code: "host_oom",
+    pattern:
+      /(主机系统内存不足或专家内存映射失败|系统内存不足，进程被系统终止|oomkilled|out of memory: killed process|no\s+host\s+memory|insufficient\s+host\s+memory|out\s+of\s+host\s+ram|cannot\s+allocate\s+memory|std::bad_alloc|mmap[^\n{};]{0,60}failed|failed\s+to\s+mmap|mlock[^\n{};]{0,60}failed)/i,
+    title: "宿主机系统内存不足",
+    summary: "宿主机可用系统内存不足以装载模型专家池或权重映射，触发内存分配失败或被系统终止。",
+    suggestions: [
+      "若部署 Strata 混合分层模型，请在部署向导将「低内存专家映射模式（low_ram_mode）」切换为 on，或更换更大内存的云卡（A100/G4/大内存自有主机）。",
+      "也可改选体积更小的 4bit 量化或 GGUF 版本，或先下线同节点上的旧模型释放系统内存后重部署。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "切低内存或换大内存卡"
   },
   {
     code: "terminated",
@@ -236,10 +265,10 @@ const NON_BLOCKING_PREFLIGHT = /\[自检警告\].*不阻塞启动|\[自检提示
 // 引擎常规 INFO/DEBUG 日志、启动参数字典回显（如 vLLM startup.py 的 non-default args: {...}）
 // 以及平台托管脚本的正向阶段播报绝不构成报错，必须前置排除杜绝误报。
 const INFO_OR_DEBUG_LOG = /^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b/;
-const STARTUP_CONFIG_DUMP = /\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+\/\d+)\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang)\b|^\s*(?:Collecting|Using cached|Downloading|Successfully installed|Requirement already satisfied)\b/;
+const STARTUP_CONFIG_DUMP = /\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+\/\d+|Strata\s*(?:配置|下载|启动|预检))\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang|strata(?:-[a-z0-9_]+)?)\b|^\s*exec\s+(?:[^ \t]+\/)?strata(?:-[a-z0-9_]+)?\b|^\s*(?:Collecting|Using cached|Downloading|Successfully installed|Requirement already satisfied)\b/;
 const ENGINE_ARGS_OBJECT_DUMP = /\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(/;
 const EXPLICIT_EXCEPTION_PREFIX = /(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:/;
-const HEALTHY_ENGINE_PROGRESS = /^\s*(?:\([^)]+\)\s+)?INFO\b.*(?:\[(?:vllm|kernel|model_runner|gpu_model_runner|weight_utils|core|engine|multiproc_executor|worker|loader|api_server|launcher|startup)\.py:\d+\]|Loading\s+(?:model|weights|checkpoint)|Model\s+loading\s+took|Capturing\s+CUDA|Application\s+startup\s+complete|Uvicorn\s+running|Started\s+server\s+process)|^\s*\[(?:阶段\s*[234]\/4|自检通过)\]|正在启动\s+(?:vLLM|SGLang|llama-server)/i;
+const HEALTHY_ENGINE_PROGRESS = /^\s*(?:\([^)]+\)\s+)?INFO\b.*(?:\[(?:vllm|kernel|model_runner|gpu_model_runner|weight_utils|core|engine|multiproc_executor|worker|loader|api_server|launcher|startup)\.py:\d+\]|Loading\s+(?:model|weights|checkpoint)|Model\s+loading\s+took|Capturing\s+CUDA|Application\s+startup\s+complete|Uvicorn\s+running|Started\s+server\s+process)|^\s*\[(?:阶段\s*[234]\/4|自检通过|Strata\s*(?:配置|下载|启动|就绪))\]|正在启动\s+(?:vLLM|SGLang|llama-server|Strata|strata(?:-[a-z0-9_]+)?)|strata(?:-[a-z0-9_]+)?[^\n]{0,80}(?:listening\s+on|ready|loaded\s+model|server\s+started)/i;
 const TOKENIZER_PREFLIGHT = /\[分词器(?:预检|检查)失败\]|^\[部署诊断\] 分词器初始化失败/;
 const TOKENIZER_ROOT = /(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer/i;
 const TOKENIZER_CONVERSION = /you need to have sentencepiece or tiktoken installed to convert/i;

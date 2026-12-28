@@ -473,6 +473,14 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		// 同步回写生效显存池比例至 mergedParams，避免后续自有主机容量核算按 0.90 误把 5% 差值记为非本站外部程序占用。
 		mergedParams = reconfigRenderParams
 	}
+	strataAutoLowRAM := false
+	strataAutoLowRAMNote := ""
+	if strataParams, autoLow, ramNote := withAutoStrataLowRAM(guardNode, rec, reconfigRenderParams); autoLow {
+		reconfigRenderParams = strataParams
+		mergedParams = strataParams
+		strataAutoLowRAM = true
+		strataAutoLowRAMNote = ramNote
+	}
 	script, err := RenderDeployScriptWithEnv(rec, reconfigRenderParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 重新渲染启动脚本失败: %v", ErrBadRequest, err)
@@ -488,6 +496,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		} else {
 			logs = append(logs, fmt.Sprintf("[%s] [显存调优] 空卡 vLLM 重配处于紧凑区，已自动将 gpu_memory_utilization 提升至 0.95 并同步落库", core.UTCNowISO()))
 		}
+	}
+	if strataAutoLowRAM {
+		logs = append(logs, fmt.Sprintf("[%s] %s", core.UTCNowISO(), strataAutoLowRAMNote))
 	}
 
 	newDepID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
@@ -555,7 +566,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			if !oldKilled && port == oldPort && !strings.EqualFold(strings.TrimSpace(modelName), strings.TrimSpace(dep.ModelName)) {
 				probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				hp := "/v1/models"
-				if dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(modelName, mergedParams, rec.WorkflowJSON) {
+				if ResolveAdapter(rec).EngineKind() == string(catalog.EngineStrata) || (dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(modelName, mergedParams, rec.WorkflowJSON)) {
 					hp = "/health"
 				}
 				if pScript, pErr := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{Port: port, HealthPath: hp}); pErr == nil {

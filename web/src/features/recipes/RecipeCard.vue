@@ -13,8 +13,10 @@ import {
   extractRecipeCapabilityBadges,
   formatCompactQuantTag,
   isFlagshipRecipe,
+  isStrataRecipe,
   defaultVramGb,
   isTranscriptionRecipe,
+  recipeRamBounds,
   splitRecipeTitle
 } from "./vramEstimate";
 
@@ -52,6 +54,9 @@ const titleParts = computed(() => splitRecipeTitle(props.recipe.name));
 const capabilityBadges = computed(() => extractRecipeCapabilityBadges(props.recipe));
 const isAsrRecipe = computed(() => isTranscriptionRecipe(props.recipe));
 const isFlagship = computed(() => isFlagshipRecipe(props.recipe));
+const isStrata = computed(() => isStrataRecipe(props.recipe));
+const ramBounds = computed(() => recipeRamBounds(props.recipe));
+const showRamTriple = computed(() => isStrata.value || ramBounds.value.estimatedRamGb > 0);
 const compactQuantTag = computed(() => formatCompactQuantTag(props.recipe.default_quant));
 const l4Meta = computed(() => extractL4RecipeMeta(props.recipe));
 const isL4LargeGpuOnly = computed(
@@ -139,6 +144,16 @@ const vramBarClass = computed(() => {
         <Sparkles class="h-3 w-3" />旗舰
       </span>
       <span
+        v-if="isStrata"
+        title="Strata 混合分层引擎：热专家驻留显存 + 冷专家常驻内存 + 整卡独占运行（禁止同卡混部）"
+        class="inline-flex items-center rounded-md border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800 dark:text-indigo-300"
+      >Strata 混合分层</span>
+      <span
+        v-if="showRamTriple && compactQuantTag"
+        :title="`默认权重精度档位：${recipe.default_quant || compactQuantTag}`"
+        class="inline-flex items-center rounded-md border border-nexus-border bg-nexus-elevated px-1.5 py-0.5 font-mono text-[10px] font-medium text-nexus-secondary"
+      >{{ compactQuantTag }}</span>
+      <span
         v-if="l4Meta?.licenseWarning"
         :title="l4Meta.licenseWarning"
         class="inline-flex items-center rounded-md border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-800 dark:text-rose-300"
@@ -182,7 +197,22 @@ const vramBarClass = computed(() => {
     <p :title="recipe.description" class="model-description line-clamp-2">{{ recipe.description }}</p>
 
     <div class="resource-estimate" :data-level="fitLevel" role="group" aria-label="资源预估">
-      <dl class="specs num-tabular text-nexus-muted">
+      <dl v-if="showRamTriple" class="specs num-tabular text-nexus-muted" data-testid="strata-triple-specs">
+        <div title="热专家池与常驻主干预估显存（需整卡独占）">
+          <dt>显存</dt><dd>{{ defaultVramGb(recipe) }} GB</dd>
+        </div>
+        <div :title="ramBounds.supportsLowRam ? `常规常驻需 ${ramBounds.estimatedRamGb} GiB 系统内存，低内存模式最低 ${ramBounds.minRamGb} GiB` : `预计需 ${ramBounds.estimatedRamGb} GiB 系统内存`">
+          <dt>内存</dt>
+          <dd>
+            {{ ramBounds.estimatedRamGb }} GB
+            <span v-if="ramBounds.supportsLowRam && ramBounds.minRamGb < ramBounds.estimatedRamGb" class="block text-[10px] font-normal text-nexus-muted">低至 {{ ramBounds.minRamGb }}G</span>
+          </dd>
+        </div>
+        <div title="含主权重、伴生组件与外置查表的预计磁盘占用">
+          <dt>磁盘</dt><dd>{{ recipe.estimated_disk_gb }} GB</dd>
+        </div>
+      </dl>
+      <dl v-else class="specs num-tabular text-nexus-muted">
         <div title="默认参数预估显存">
           <dt>显存</dt><dd>{{ defaultVramGb(recipe) }} GB</dd>
         </div>

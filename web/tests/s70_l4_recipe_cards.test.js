@@ -58,10 +58,15 @@ test("S70-01 配方页支持 L4 实测与估算来源区分、显存分项账解
   });
   assert.equal(estimated.speedSource, "estimated");
   assert.equal(estimated.speedSourceTag, "L4 估算");
+  const g4Measured = est.extractL4RecipeMeta({
+    default_gpu: "A100-40GB",
+    workflow_json: { engine: "strata", l4_speed_source: "measured", l4_speed_label: "G4-96GB 真机实测 255～256 词元/秒" }
+  });
+  assert.equal(g4Measured.speedSourceTag, "G4 实测");
   assert.equal(est.extractL4RecipeMeta({ workflow_json: { engine: "vllm" } }), null);
 });
 
-test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与显存账且同步 116 款文案", () => {
+test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与显存账且同步 125 款文案", () => {
   const card = readSrc("features/recipes/RecipeCard.vue");
   const drawer = readSrc("features/recipes/ModelCompareDrawer.vue");
   assert.match(card, /extractL4RecipeMeta/);
@@ -75,6 +80,6 @@ test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与�
     "features/onboarding/KeyboardShortcutsModal.vue",
     "features/settings/MigrationCommandPanel.vue"
   ]) {
-    assert.match(readSrc(rel), /116\s*款/, `${rel} 必须同步为 116 款内置配方`);
+    assert.match(readSrc(rel), /125\s*款/, `${rel} 必须同步为 125 款内置配方`);
   }
 });

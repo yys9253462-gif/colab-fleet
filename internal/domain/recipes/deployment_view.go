@@ -195,6 +195,34 @@ func deriveTuningParamMeta(out *RecipeDeploymentOut, rec RecipeOut) {
 		if len(out.AvailableQuantOptions) == 0 {
 			out.AvailableQuantOptions = []string{"Q4_K_M", "Q4_K_S", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0"}
 		}
+	case string(catalog.EngineStrata):
+		if out.ContextParamKey == nil {
+			ck := "ctx_size"
+			out.ContextParamKey = &ck
+		}
+		// 若配方未显式声明多档 strata_variant 选项，保持 QuantParamKey 为空，防止前端展示无关量化下拉项。
+		if p, ok := paramByKey["strata_variant"]; ok {
+			var opts []string
+			switch rawOpts := p["options"].(type) {
+			case []any:
+				for _, raw := range rawOpts {
+					if s := strings.TrimSpace(toString(raw)); s != "" {
+						opts = append(opts, s)
+					}
+				}
+			case []string:
+				for _, raw := range rawOpts {
+					if s := strings.TrimSpace(raw); s != "" {
+						opts = append(opts, s)
+					}
+				}
+			}
+			if len(opts) > 0 {
+				qk := "strata_variant"
+				out.QuantParamKey = &qk
+				out.AvailableQuantOptions = opts
+			}
+		}
 	}
 }
 

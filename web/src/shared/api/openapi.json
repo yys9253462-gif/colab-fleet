@@ -1975,6 +1975,13 @@
             "maxLength": 300,
             "type": "string"
           },
+          "ram_total_gb": {
+            "description": "主机系统总内存（GiB，可选，省略或为 0 时待首次心跳实测填充）",
+            "format": "double",
+            "maximum": 16384,
+            "minimum": 0,
+            "type": "number"
+          },
           "ssh_auth_type": {
             "description": "认证方式：password 或 key",
             "type": "string"
@@ -2837,6 +2844,34 @@
         ],
         "type": "object"
       },
+      "DiskBreakdown": {
+        "additionalProperties": false,
+        "properties": {
+          "companion_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "engine_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "table_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "weights_gb": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "weights_gb",
+          "table_gb",
+          "companion_gb",
+          "engine_gb"
+        ],
+        "type": "object"
+      },
       "DriveStatus": {
         "additionalProperties": false,
         "properties": {
@@ -3134,11 +3169,25 @@
           "label": {
             "type": "string"
           },
+          "ram_blocked": {
+            "type": "boolean"
+          },
+          "ram_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "ram_reason": {
+            "type": "string"
+          },
           "reason": {
             "type": "string"
           },
           "status": {
             "type": "string"
+          },
+          "typical_ram_gb": {
+            "format": "double",
+            "type": "number"
           },
           "usable_vram_gb": {
             "format": "double",
@@ -3979,6 +4028,20 @@
             "description": "本次心跳是否探测成功",
             "type": "boolean"
           },
+          "ram_avail_gb": {
+            "description": "主机系统可用内存（GiB）",
+            "format": "double",
+            "type": "number"
+          },
+          "ram_observed": {
+            "description": "是否已完成远端系统内存实测",
+            "type": "boolean"
+          },
+          "ram_total_gb": {
+            "description": "主机系统总内存（GiB）",
+            "format": "double",
+            "type": "number"
+          },
           "session_gone": {
             "description": "云端会话是否已终止回收",
             "type": "boolean"
@@ -4016,6 +4079,9 @@
           "gpu_util_percent",
           "disk_total_gb",
           "disk_used_gb",
+          "ram_total_gb",
+          "ram_avail_gb",
+          "ram_observed",
           "message"
         ],
         "type": "object"
@@ -5991,6 +6057,20 @@
             "description": "节点备注",
             "type": "string"
           },
+          "ram_avail_gb": {
+            "description": "主机系统可用内存（GiB）",
+            "format": "double",
+            "type": "number"
+          },
+          "ram_observed": {
+            "description": "是否已完成远端系统内存实测（为假时表示未实测或云卡规格估算）",
+            "type": "boolean"
+          },
+          "ram_total_gb": {
+            "description": "主机系统总内存（GiB）",
+            "format": "double",
+            "type": "number"
+          },
           "remote_models": {
             "description": "同一云端实例只读识别的模型名称，不提供本地部署权限",
             "items": {
@@ -6090,6 +6170,9 @@
           "vram_percent",
           "disk_total_gb",
           "disk_used_gb",
+          "ram_total_gb",
+          "ram_avail_gb",
+          "ram_observed",
           "gpu_util_percent",
           "cu_per_hour",
           "zero_cu_t4",
@@ -7127,9 +7210,18 @@
             "format": "double",
             "type": "number"
           },
+          "estimated_ram_gb": {
+            "description": "常规模式预计所需主机系统内存，单位 GiB",
+            "format": "double",
+            "type": "number"
+          },
           "estimated_vram_gb": {
             "format": "double",
             "type": "number"
+          },
+          "exclusive_gpu": {
+            "description": "是否为整卡独占引擎（禁止与同卡其他模型混部）",
+            "type": "boolean"
           },
           "exported_at": {
             "type": "string"
@@ -7146,6 +7238,11 @@
           },
           "license_name": {
             "type": "string"
+          },
+          "min_ram_gb": {
+            "description": "支持低内存映射模式时的最低主机系统内存门槛，单位 GiB",
+            "format": "double",
+            "type": "number"
           },
           "model_repo": {
             "type": "string"
@@ -7175,6 +7272,10 @@
           },
           "source_url": {
             "type": "string"
+          },
+          "supports_low_ram": {
+            "description": "是否支持自动或手动切换低内存专家映射模式",
+            "type": "boolean"
           },
           "workflow_json": {
             "additionalProperties": {},
@@ -7339,9 +7440,18 @@
             "format": "double",
             "type": "number"
           },
+          "estimated_ram_gb": {
+            "description": "常规模式预计所需主机系统内存，单位 GiB",
+            "format": "double",
+            "type": "number"
+          },
           "estimated_vram_gb": {
             "format": "double",
             "type": "number"
+          },
+          "exclusive_gpu": {
+            "description": "是否为整卡独占引擎（禁止与同卡其他模型混部）",
+            "type": "boolean"
           },
           "extracted_params": {
             "items": {
@@ -7358,6 +7468,11 @@
           },
           "license_name": {
             "type": "string"
+          },
+          "min_ram_gb": {
+            "description": "支持低内存映射模式时的最低主机系统内存门槛，单位 GiB",
+            "format": "double",
+            "type": "number"
           },
           "model_repo": {
             "type": "string"
@@ -7378,6 +7493,10 @@
           },
           "source_url": {
             "type": "string"
+          },
+          "supports_low_ram": {
+            "description": "是否支持自动或手动切换低内存专家映射模式",
+            "type": "boolean"
           },
           "updated_at": {
             "type": "string"
@@ -9487,6 +9606,11 @@
             "maxLength": 300,
             "type": "string"
           },
+          "ram_total_gb": {
+            "description": "更新主机系统总内存容量（GiB）",
+            "format": "double",
+            "type": "number"
+          },
           "ssh_auth_type": {
             "description": "更新安全外壳认证方式",
             "type": "string"
@@ -9690,6 +9814,10 @@
             "description": "可选 vLLM 键值缓存精度（auto/fp8/nvfp4）",
             "type": "string"
           },
+          "low_ram_mode": {
+            "description": "可选 Strata 低内存专家映射模式（auto/on/off）",
+            "type": "string"
+          },
           "model_id": {
             "description": "本次部署实际使用的模型仓库",
             "type": "string"
@@ -9735,6 +9863,9 @@
           "breakdown": {
             "$ref": "#/components/schemas/VRAMBreakdown"
           },
+          "disk_breakdown": {
+            "$ref": "#/components/schemas/DiskBreakdown"
+          },
           "disk_exceeded": {
             "type": "boolean"
           },
@@ -9753,6 +9884,10 @@
           "input": {
             "$ref": "#/components/schemas/VRAMMatrixRequest"
           },
+          "low_ram_min_gb": {
+            "format": "double",
+            "type": "number"
+          },
           "node_capacities": {
             "items": {
               "$ref": "#/components/schemas/VRAMNodeCapacity"
@@ -9762,11 +9897,18 @@
               "null"
             ]
           },
+          "ram_mode_used": {
+            "type": "string"
+          },
           "recommended_gpu": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "required_ram_gb": {
+            "format": "double",
+            "type": "number"
           },
           "required_vram_gb": {
             "format": "double",
@@ -9816,6 +9958,9 @@
           "allow_force_override": {
             "type": "boolean"
           },
+          "coexist_blocked_reason": {
+            "type": "string"
+          },
           "coresident_audio_reserve_gb": {
             "format": "double",
             "type": "number"
@@ -9823,6 +9968,9 @@
           "disk_limit_gb": {
             "format": "double",
             "type": "number"
+          },
+          "exclusive_gpu": {
+            "type": "boolean"
           },
           "hardware_block_reason": {
             "type": "string"
@@ -9837,7 +9985,25 @@
             "format": "double",
             "type": "number"
           },
+          "ram_avail_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "ram_block_reason": {
+            "type": "string"
+          },
+          "ram_observed": {
+            "type": "boolean"
+          },
+          "ram_total_gb": {
+            "format": "double",
+            "type": "number"
+          },
           "replace_occupied_vram_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "required_ram_gb": {
             "format": "double",
             "type": "number"
           },
@@ -16533,7 +16699,7 @@
             "description": "Error"
           }
         },
-        "summary": "获取 116 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+        "summary": "获取 125 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
         "tags": [
           "配方广场"
         ]

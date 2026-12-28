@@ -166,6 +166,7 @@ func (s *Service) nowISO() string {
 const nodeSelectColumns = `
 	SELECT n.id, n.name, n.note, n.source_type, n.account_id, COALESCE(a.alias, ''),
 	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.vram_used_observed, n.gpu_util_observed,n.gpu_sample_revision, n.disk_total_gb, n.disk_used_gb,
+	       n.ram_total_gb, n.ram_avail_gb, n.ram_observed,
 	       n.gpu_util_percent, n.gpu_temperature_c, n.cu_per_hour, COALESCE(n.zero_cu_t4, 0) != 0, n.status, n.lock_holder, n.locked_at,
 	       n.warm_ttl_seconds, n.idle_seconds, n.endpoint_url,
 	       n.ssh_host, n.ssh_port, n.ssh_user, n.ssh_auth_type, n.ssh_credential_encrypted,
@@ -415,6 +416,7 @@ func (s *Service) scanNodeRowWithCred(rows *sql.Rows) (NodeOut, string, error) {
 	err := rows.Scan(
 		&n.ID, &n.Name, &n.Note, &n.SourceType, &accountID, &n.AccountAlias,
 		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.vramUsedObserved, &n.gpuUtilObserved, &n.gpuSampleRevision, &n.DiskTotalGB, &n.DiskUsedGB,
+		&n.RAMTotalGB, &n.RAMAvailGB, &n.RAMObserved,
 		&n.GPUUtilPercent, &n.GPUTemperatureC, &n.CUPerHour, &n.ZeroCUT4, &n.Status, &lockHolder, &lockedAt,
 		&n.WarmTTLSeconds, &n.IdleSeconds, &endpointURL,
 		&sshHost, &n.SSHPort, &sshUser, &sshAuthType, &sshCredEnc,
@@ -426,6 +428,13 @@ func (s *Service) scanNodeRowWithCred(rows *sql.Rows) (NodeOut, string, error) {
 	)
 	if err != nil {
 		return NodeOut{}, "", err
+	}
+	n.ramTotalStored = n.RAMTotalGB
+	// 未完成远端系统内存实测的云端显卡若库内总内存为 0，则按权威规格表展示保守可用内存基线，同时保持 RAMObserved=false。
+	if n.SourceType == "colab" && !n.RAMObserved && n.RAMTotalGB <= 0 {
+		if usableRAM := colab.UsableRAMForGPU(n.GPUType); usableRAM > 0 {
+			n.RAMTotalGB = usableRAM
+		}
 	}
 	n.AccountID = nullStrPtr(accountID)
 	n.VerifiedStopped = verifiedInt == 1
@@ -493,6 +502,10 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 	if diskGB <= 0 {
 		diskGB = 200
 	}
+	if math.IsNaN(req.RAMTotalGB) || math.IsInf(req.RAMTotalGB, 0) || req.RAMTotalGB < 0 || req.RAMTotalGB > 16384 {
+		return NodeOut{}, fmt.Errorf("%w: 主机系统总内存必须在 0~16384 GiB 之间", ErrInvalidInput)
+	}
+	ramTotalGB := RoundFloat(req.RAMTotalGB, 2)
 
 	encCred, err := s.vault.Encrypt(cred)
 	if err != nil {
@@ -542,12 +555,13 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 			`INSERT INTO pool_nodes (
 				id, name, note, source_type, account_id, gpu_type,
 				vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
+				ram_total_gb, ram_avail_gb, ram_observed,
 				gpu_util_percent, cu_per_hour, status, stopped_at, endpoint_url,
 				ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_credential_encrypted,
 				mode, verified_stopped, last_keep_alive_error, last_heartbeat_at, created_at, updated_at
-			) VALUES (?, ?, ?, 'ssh', NULL, ?, ?, 0.0, ?, 0.0, 0.0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, 'ssh', NULL, ?, ?, 0.0, ?, 0.0, ?, 0.0, FALSE, 0.0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
 			nodeID, name, strings.TrimSpace(req.Note), gpu,
-			RoundFloat(req.VRAMTotalGB, 2), RoundFloat(diskGB, 2),
+			RoundFloat(req.VRAMTotalGB, 2), RoundFloat(diskGB, 2), ramTotalGB,
 			initialStatus, initialStoppedAt, endpoint, host, port, user, authType, encCred,
 			activeMode, initialProbeErr, nowISO, nowISO, nowISO,
 		)
@@ -983,6 +997,16 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		}
 		sets = append(sets, "vram_used_gb = ?", "vram_used_observed = TRUE")
 		args = append(args, roundedUsed)
+	}
+	if req.RAMTotalGB != nil {
+		if math.IsNaN(*req.RAMTotalGB) || math.IsInf(*req.RAMTotalGB, 0) || *req.RAMTotalGB <= 0 || *req.RAMTotalGB > 16384 {
+			return NodeOut{}, fmt.Errorf("%w: 主机系统总内存必须在 1~16384 GiB 之间", ErrInvalidInput)
+		}
+		roundedRAM := RoundFloat(*req.RAMTotalGB, 2)
+		if roundedRAM != RoundFloat(existing.ramTotalStored, 2) {
+			sets = append(sets, "ram_total_gb = ?", "ram_avail_gb = CASE WHEN ram_avail_gb > ? THEN ? ELSE ram_avail_gb END")
+			args = append(args, roundedRAM, roundedRAM, roundedRAM)
+		}
 	}
 	if req.GPUUtilPercent != nil {
 		if math.IsNaN(*req.GPUUtilPercent) || math.IsInf(*req.GPUUtilPercent, 0) || *req.GPUUtilPercent < 0 || *req.GPUUtilPercent > 100 {

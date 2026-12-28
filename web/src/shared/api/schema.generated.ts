@@ -1634,7 +1634,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 116 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 125 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;
@@ -3239,6 +3239,11 @@ export interface components {
             name: string;
             /** @description 节点备注 */
             note?: string;
+            /**
+             * Format: double
+             * @description 主机系统总内存（GiB，可选，省略或为 0 时待首次心跳实测填充）
+             */
+            ram_total_gb?: number;
             /** @description 认证方式：password 或 key */
             ssh_auth_type: string;
             /** @description 登录口令或私钥内容（入库即加密） */
@@ -3566,6 +3571,16 @@ export interface components {
             /** Format: int64 */
             remaining_count: number;
         };
+        DiskBreakdown: {
+            /** Format: double */
+            companion_gb: number;
+            /** Format: double */
+            engine_gb: number;
+            /** Format: double */
+            table_gb: number;
+            /** Format: double */
+            weights_gb: number;
+        };
         DriveStatus: {
             /** @description 需要在浏览器打开并同意授权的谷歌链接 */
             auth_url?: string;
@@ -3709,8 +3724,14 @@ export interface components {
             /** Format: double */
             headroom_gb: number;
             label: string;
+            ram_blocked?: boolean;
+            /** Format: double */
+            ram_percent?: number;
+            ram_reason?: string;
             reason: string;
             status: string;
+            /** Format: double */
+            typical_ram_gb?: number;
             /** Format: double */
             usable_vram_gb: number;
             /** Format: double */
@@ -4143,6 +4164,18 @@ export interface components {
             node_id: string;
             /** @description 本次心跳是否探测成功 */
             ok: boolean;
+            /**
+             * Format: double
+             * @description 主机系统可用内存（GiB）
+             */
+            ram_avail_gb: number;
+            /** @description 是否已完成远端系统内存实测 */
+            ram_observed: boolean;
+            /**
+             * Format: double
+             * @description 主机系统总内存（GiB）
+             */
+            ram_total_gb: number;
             /** @description 云端会话是否已终止回收 */
             session_gone: boolean;
             /** @description 是否成功刷新并落库最新运行时代理令牌 */
@@ -5005,6 +5038,18 @@ export interface components {
             name: string;
             /** @description 节点备注 */
             note: string;
+            /**
+             * Format: double
+             * @description 主机系统可用内存（GiB）
+             */
+            ram_avail_gb: number;
+            /** @description 是否已完成远端系统内存实测（为假时表示未实测或云卡规格估算） */
+            ram_observed: boolean;
+            /**
+             * Format: double
+             * @description 主机系统总内存（GiB）
+             */
+            ram_total_gb: number;
             /** @description 同一云端实例只读识别的模型名称，不提供本地部署权限 */
             remote_models?: string[] | null;
             /** @description 最近一次成功观测远端实例的时间（UTC） */
@@ -5541,13 +5586,25 @@ export interface components {
             description: string;
             /** Format: double */
             estimated_disk_gb: number;
+            /**
+             * Format: double
+             * @description 常规模式预计所需主机系统内存，单位 GiB
+             */
+            estimated_ram_gb?: number;
             /** Format: double */
             estimated_vram_gb: number;
+            /** @description 是否为整卡独占引擎（禁止与同卡其他模型混部） */
+            exclusive_gpu?: boolean;
             exported_at: string;
             extracted_params: {
                 [key: string]: unknown;
             }[] | null;
             license_name: string;
+            /**
+             * Format: double
+             * @description 支持低内存映射模式时的最低主机系统内存门槛，单位 GiB
+             */
+            min_ram_gb?: number;
             model_repo: string;
             name: string;
             /** Format: double */
@@ -5559,6 +5616,8 @@ export interface components {
             schema_version: string;
             source_recipe_id: string;
             source_url: string;
+            /** @description 是否支持自动或手动切换低内存专家映射模式 */
+            supports_low_ram?: boolean;
             workflow_json: {
                 [key: string]: unknown;
             };
@@ -5634,13 +5693,25 @@ export interface components {
             description: string;
             /** Format: double */
             estimated_disk_gb: number;
+            /**
+             * Format: double
+             * @description 常规模式预计所需主机系统内存，单位 GiB
+             */
+            estimated_ram_gb?: number;
             /** Format: double */
             estimated_vram_gb: number;
+            /** @description 是否为整卡独占引擎（禁止与同卡其他模型混部） */
+            exclusive_gpu?: boolean;
             extracted_params: {
                 [key: string]: unknown;
             }[] | null;
             id: string;
             license_name: string;
+            /**
+             * Format: double
+             * @description 支持低内存映射模式时的最低主机系统内存门槛，单位 GiB
+             */
+            min_ram_gb?: number;
             model_repo: string;
             name: string;
             /** Format: double */
@@ -5649,6 +5720,8 @@ export interface components {
             /** @description 该模型仓库是否为 HuggingFace 门禁模型，部署前需配置访问令牌并在官网同意协议 */
             requires_hf_token?: boolean;
             source_url: string;
+            /** @description 是否支持自动或手动切换低内存专家映射模式 */
+            supports_low_ram?: boolean;
             updated_at: string;
             workflow_json: {
                 [key: string]: unknown;
@@ -6542,6 +6615,11 @@ export interface components {
             name?: string;
             /** @description 更新节点备注 */
             note?: string;
+            /**
+             * Format: double
+             * @description 更新主机系统总内存容量（GiB）
+             */
+            ram_total_gb?: number;
             /** @description 更新安全外壳认证方式 */
             ssh_auth_type?: string;
             /** @description 更新安全外壳凭据（入库即加密） */
@@ -6663,6 +6741,8 @@ export interface components {
             include_node_capacity?: boolean;
             /** @description 可选 vLLM 键值缓存精度（auto/fp8/nvfp4） */
             kv_cache_dtype?: string;
+            /** @description 可选 Strata 低内存专家映射模式（auto/on/off） */
+            low_ram_mode?: string;
             /** @description 本次部署实际使用的模型仓库 */
             model_id?: string;
             /**
@@ -6686,6 +6766,7 @@ export interface components {
         VRAMMatrixResponse: {
             advice: string;
             breakdown: components["schemas"]["VRAMBreakdown"];
+            disk_breakdown?: components["schemas"]["DiskBreakdown"];
             disk_exceeded: boolean;
             /** Format: double */
             disk_limit_gb: number;
@@ -6694,8 +6775,13 @@ export interface components {
             /** Format: double */
             estimated_disk_gb: number;
             input: components["schemas"]["VRAMMatrixRequest"];
+            /** Format: double */
+            low_ram_min_gb?: number;
             node_capacities?: components["schemas"]["VRAMNodeCapacity"][] | null;
+            ram_mode_used?: string;
             recommended_gpu: string | null;
+            /** Format: double */
+            required_ram_gb?: number;
             /** Format: double */
             required_vram_gb: number;
             safe_alternatives: string[] | null;
@@ -6705,17 +6791,27 @@ export interface components {
             /** Format: int64 */
             active_deployments: number;
             allow_force_override: boolean;
+            coexist_blocked_reason?: string;
             /** Format: double */
             coresident_audio_reserve_gb?: number;
             /** Format: double */
             disk_limit_gb: number;
+            exclusive_gpu?: boolean;
             hardware_block_reason?: string;
             lock_holder: string;
             node_id: string;
             /** Format: double */
             occupied_vram_gb: number;
             /** Format: double */
+            ram_avail_gb?: number;
+            ram_block_reason?: string;
+            ram_observed?: boolean;
+            /** Format: double */
+            ram_total_gb?: number;
+            /** Format: double */
             replace_occupied_vram_gb: number;
+            /** Format: double */
+            required_ram_gb?: number;
             /** Format: double */
             required_vram_gb: number;
             /** Format: double */

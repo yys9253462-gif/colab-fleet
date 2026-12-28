@@ -251,6 +251,8 @@ func memoryParamKeys(rec RecipeOut) (contextKey, quantKey string) {
 	switch ResolveAdapter(rec).EngineKind() {
 	case "llama-server":
 		return "ctx_size", "quant_tag"
+	case string(catalog.EngineStrata):
+		return "ctx_size", "strata_variant"
 	case "custom":
 		cmd := toString(rec.WorkflowJSON["start_command"])
 		for _, key := range []string{"max_model_len", "ctx_size", "context_length"} {
@@ -407,6 +409,9 @@ func recipeMemoryForTargetVRAM(rec RecipeOut, params map[string]any, batch int, 
 		// 非文本模型按双态直驻/卸载与分辨率帧数激活建模；换仓不谎报文本通用估算 "generic"。
 		return multimodalRecipeMemory(rec, params, base, extraDelta, targetVRAMGB, modelChanged), basis
 	}
+	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineStrata) {
+		return strataRecipeMemory(rec, params, batch, extraDelta, targetVRAMGB)
+	}
 	if rec.ParamsB <= 0 {
 		return staticRecipeMemory(base, extraDelta), basis
 	}
@@ -525,7 +530,7 @@ func isRecognizedQuantValue(q string) bool {
 		"q4_k_m", "q4_k_s", "q4_k_xl", "q4_k", "int4-q4_k", "ud-q4_k_m", "ud-q4_k_s", "ud-q4_k_xl",
 		"iq4_xs", "iq4_nl", "layerfit-iq4_nl", "ud-iq4_xs", "ud-iq4_nl",
 		"q3_k_m", "q3_k_s", "q3_k_xl", "iq3_s", "iq3_xxs",
-		"q2_k", "q2_k_xl", "iq2_xxs",
+		"q2_k", "q2_k_xl", "iq2_xxs", "iq2_xs", "iq2_s", "gsq-rco-iq2_s", "chips-compact",
 		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m",
 		"f16", "mxfp4", "nvfp4",
 		"int8-convrot", "w4a8", "comfy_int8_w4a8", "gguf_q8_0", "int8_offload", "faster-whisper":
@@ -538,7 +543,12 @@ func isRecognizedQuantValue(q string) bool {
 // 防止切换高档位（如 Q8_0 / BF16）时控制面与远端磁盘清理仍沿用低档位静态值误放行或免清理爆盘。
 func estimateRequiredDiskGB(rec RecipeOut, params map[string]any) float64 {
 	base := maxFloat(0, rec.EstimatedDiskGB)
-	if ResolveAdapter(rec).EngineKind() != "llama-server" {
+	engine := ResolveAdapter(rec).EngineKind()
+	if engine == string(catalog.EngineStrata) {
+		_, total := strataDiskBreakdown(rec, params)
+		return maxFloat(base, total)
+	}
+	if engine != "llama-server" {
 		return base
 	}
 	merged := mergeRecipeParams(rec, params)

@@ -18,12 +18,13 @@ func speedSourceMatchesEngine(speed *DeploymentInferenceSpeed, engine string) bo
 		return false
 	}
 	return (speed.Source == "llamacpp_metrics" && engine == string(catalog.EngineLlamaServer)) ||
-		(speed.Source == "vllm_metrics" && engine == string(catalog.EngineVLLM))
+		(speed.Source == "vllm_metrics" && engine == string(catalog.EngineVLLM)) ||
+		((speed.Source == "strata_metrics" || speed.Source == "strata_timings") && engine == string(catalog.EngineStrata))
 }
 
 func parseInferenceSpeed(raw string) *DeploymentInferenceSpeed {
 	fields := strings.Split(raw, ",")
-	if len(fields) != 3 || (fields[0] != "llamacpp_metrics" && fields[0] != "vllm_metrics") {
+	if len(fields) != 3 || (fields[0] != "llamacpp_metrics" && fields[0] != "vllm_metrics" && fields[0] != "strata_metrics" && fields[0] != "strata_timings") {
 		return nil
 	}
 	rate := func(field string) *float64 {
@@ -41,6 +42,10 @@ func parseInferenceSpeed(raw string) *DeploymentInferenceSpeed {
 }
 
 func (s *Service) latestLlamaResponseSpeed(ctx context.Context, deploymentID string) *DeploymentInferenceSpeed {
+	return s.latestResponseSpeed(ctx, deploymentID, "llamacpp_response")
+}
+
+func (s *Service) latestResponseSpeed(ctx context.Context, deploymentID, source string) *DeploymentInferenceSpeed {
 	var sample DeploymentInferenceSpeed
 	err := s.store.Reader().QueryRowContext(ctx, `SELECT timings_prompt_tps, timings_generation_tps, timings_observed_at
 		FROM gateway_requests WHERE timings_deployment_id = ?
@@ -64,7 +69,7 @@ func (s *Service) latestLlamaResponseSpeed(ctx context.Context, deploymentID str
 	if sample.PromptTokensPerSecond == nil && sample.GenerationTokensPerSecond == nil {
 		return nil
 	}
-	sample.Source = "llamacpp_response"
+	sample.Source = source
 	return &sample
 }
 

@@ -6,7 +6,9 @@ import { AlertTriangle, ArrowRight, Calculator, CheckCircle2, Cpu, HardDrive, Sh
 import {
   CONTEXT_PRESETS,
   calcMinVramGbForRacer,
+  formatAdvancedOptionLabel,
   formatQuantLabel,
+  isStrataRecipe,
   isVllmRecipe,
   matchesContextPreset
 } from "./vramEstimate";
@@ -85,12 +87,15 @@ const form = reactive({
   context_length: 16384,
   batch_size: 1,
   extra_overhead_gb: 2,
-  estimated_disk_gb: 34
+  estimated_disk_gb: 34,
+  low_ram_mode: "auto"
 });
 
 const recipe = ref<RecipeOut | null>(null);
 const quantParam = computed(() => recipe.value?.extracted_params?.find(p => /quant/i.test(String(p.key))));
 const contextParam = computed(() => recipe.value?.extracted_params?.find(p => /context|max_model_len|ctx/i.test(String(p.key))));
+const lowRamParam = computed(() => recipe.value?.extracted_params?.find(p => String(p.key) === "low_ram_mode"));
+const isStrata = computed(() => isStrataRecipe(recipe.value) || (result.value?.required_ram_gb ?? 0) > 0);
 const quantOptions = computed(() => {
   if (!recipe.value) return QUANT_OPTIONS;
   const options = quantParam.value?.options;
@@ -104,6 +109,8 @@ watch(() => [props.open, props.initial] as const, ([open, initial]) => {
   form.model_params_b = initial?.params_b ?? 27.8;
   form.estimated_disk_gb = initial?.estimated_disk_gb ?? 34;
   form.quantization = initial ? String(quantParam.value?.default || initial.default_quant || "") : "fp8";
+  const wfLowRam = typeof initial?.workflow_json?.low_ram_mode === "string" ? initial.workflow_json.low_ram_mode : "";
+  form.low_ram_mode = String(lowRamParam.value?.default || wfLowRam || "auto");
   const rawCtx = initial ? Number(contextParam.value?.default) || 0 : 16384;
   const matchedPreset = CONTEXT_PRESETS.find((p) => matchesContextPreset(rawCtx, p));
   form.context_length = matchedPreset ? matchedPreset.value : rawCtx;
@@ -114,7 +121,8 @@ const matrixRequest = computed(() => {
   if (recipe.value) return {
     recipe_id: recipe.value.id,
     quantization: quantParam.value ? form.quantization || undefined : undefined,
-    context_length: form.context_length || undefined
+    context_length: form.context_length || undefined,
+    ...(isStrataRecipe(recipe.value) || lowRamParam.value ? { low_ram_mode: form.low_ram_mode || "auto" } : {})
   };
   return {
     model_params_b: Math.max(0.5, Number(form.model_params_b) || 7),
@@ -144,7 +152,7 @@ function tierStatusMeta(tier: GPUTierEvaluation): {
   if (tier.status === "blocked") {
     return {
       tone: "danger",
-      label: "超限拦截",
+      label: tier.ram_blocked ? "内存超限拦截" : "超限拦截",
       barClass: "bg-rose-500",
       topBorderClass: "border-t-2 border-t-rose-500/75"
     };
@@ -203,7 +211,13 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
           {{ p.label }}
         </button>
       </div>
-      <p class="text-xs text-nexus-muted">显存按整模型加载到 GPU 估算。部分层卸载到 CPU、自定义图像或视频分辨率的实际占用需实测。</p>
+      <div
+        v-if="isStrata"
+        class="rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-indigo-900 dark:text-indigo-200"
+      >
+        <strong>Strata 混合分层架构：</strong>热专家驻留显存 + 冷专家常驻内存 + 查表放固态盘；需同步核对显存、主机系统内存与磁盘三联预算，且运行期间须整卡独占（禁止同卡混部）。
+      </div>
+      <p v-else class="text-xs text-nexus-muted">显存按整模型加载到 GPU 估算。部分层卸载到 CPU、自定义图像或视频分辨率的实际占用需实测。</p>
 
       <!-- 输入参数栏 -->
       <form
@@ -222,7 +236,15 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             class="nexus-input bg-nexus-surface py-1.5 font-mono tabular-nums"
           />
         </label>
-        <label class="space-y-1 sm:col-span-2">
+        <label v-if="isStrata || lowRamParam" class="space-y-1 sm:col-span-2">
+          <span class="block text-nexus-muted">Strata 内存专家映射模式</span>
+          <select v-model="form.low_ram_mode" class="nexus-select bg-nexus-surface py-1.5">
+            <option v-for="opt in ['auto', 'on', 'off']" :key="opt" :value="opt">
+              {{ formatAdvancedOptionLabel("low_ram_mode", opt) }}
+            </option>
+          </select>
+        </label>
+        <label v-else class="space-y-1 sm:col-span-2">
           <span class="block text-nexus-muted">量化精度</span>
           <select
             v-if="!recipe || quantParam"
@@ -279,11 +301,11 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
 
       <!-- 核算结果总览 -->
       <template v-if="result">
-        <div class="matrix-summary grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="matrix-summary grid grid-cols-1 gap-3" :class="isStrata ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'">
           <div class="rounded-xl border border-nexus-border bg-nexus-surface p-3.5 text-xs">
             <div class="flex items-center gap-1.5 text-nexus-muted">
               <Cpu class="h-3.5 w-3.5 text-sky-500" />
-              总计预估显存
+              {{ isStrata ? "显存账（热专家池）" : "总计预估显存" }}
             </div>
             <div class="mt-1 font-mono text-xl font-bold text-nexus-text tabular-nums">
               {{ result.required_vram_gb }} GB
@@ -293,6 +315,31 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
               权重 {{ result.breakdown.weights_gb }} GB · 缓存
               {{ result.breakdown.kv_cache_gb }} GB · 开销
               {{ result.breakdown.runtime_overhead_gb }} GB
+            </div>
+          </div>
+
+          <div v-if="isStrata" class="rounded-xl border border-indigo-500/35 bg-indigo-500/5 p-3.5 text-xs">
+            <div class="flex items-center gap-1.5 text-nexus-muted">
+              <Cpu class="h-3.5 w-3.5 text-indigo-500" />
+              系统内存账（冷专家池）
+            </div>
+            <div class="mt-1 flex flex-wrap items-center gap-2">
+              <span class="font-mono text-xl font-bold text-nexus-text tabular-nums">
+                {{ (result.required_ram_gb ?? 0).toFixed(1) }} GiB
+              </span>
+              <StatusBadge
+                :tone="result.ram_mode_used === 'low_ram' ? 'warning' : 'info'"
+                :label="result.ram_mode_used === 'low_ram' ? '低内存映射' : '常规常驻'"
+                size="xs"
+              />
+            </div>
+            <div class="mt-1 text-[11px] text-nexus-muted tabular-nums">
+              <template v-if="result.low_ram_min_gb && result.low_ram_min_gb < (result.required_ram_gb ?? 0)">
+                低内存模式可降至 {{ result.low_ram_min_gb.toFixed(1) }} GiB（预留 10% 系统安全余量）
+              </template>
+              <template v-else>
+                节点安全可用系统内存需不低于该值（扣除 10% 系统内核预留）
+              </template>
             </div>
           </div>
 
@@ -311,7 +358,13 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
                 size="xs"
               />
             </div>
-            <div class="mt-1 text-[11px] text-nexus-muted">
+            <div v-if="result.disk_breakdown" class="mt-1 text-[11px] text-nexus-muted tabular-nums">
+              主权重 {{ result.disk_breakdown.weights_gb.toFixed(1) }}G
+              <template v-if="result.disk_breakdown.table_gb > 0"> · 固态盘查表 {{ result.disk_breakdown.table_gb.toFixed(1) }}G</template>
+              <template v-if="result.disk_breakdown.companion_gb > 0"> · 伴生 {{ result.disk_breakdown.companion_gb.toFixed(1) }}G</template>
+              · 引擎 {{ result.disk_breakdown.engine_gb.toFixed(1) }}G
+            </div>
+            <div v-else class="mt-1 text-[11px] text-nexus-muted">
               云端单盘常规可用约 236 GB（安全红线 195 GB）；自有大容量主机不受此限
             </div>
           </div>
@@ -368,7 +421,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
 
             <div class="space-y-1">
               <div class="flex items-center justify-between font-mono text-[11px] tabular-nums">
-                <span class="text-nexus-muted">显存占比</span>
+                <span class="text-nexus-muted">{{ isStrata ? "热专家显存占比" : "显存占比" }}</span>
                 <span class="font-semibold text-nexus-text">{{ tier.vram_percent.toFixed(1) }}%</span>
               </div>
               <div class="tier-meter h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
@@ -378,6 +431,28 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
                   :style="{ width: `${Math.min(100, Math.max(0, tier.vram_percent))}%` }"
                 />
               </div>
+            </div>
+
+            <div v-if="tier.typical_ram_gb && tier.typical_ram_gb > 0" class="space-y-1" data-testid="tier-ram-meter">
+              <div class="flex items-center justify-between font-mono text-[11px] tabular-nums">
+                <span class="text-nexus-muted">系统内存（典型 {{ tier.typical_ram_gb.toFixed(0) }} GiB）</span>
+                <span
+                  class="font-semibold"
+                  :class="tier.ram_blocked ? 'text-rose-600 dark:text-rose-400' : 'text-nexus-text'"
+                >
+                  {{ tier.ram_blocked ? "内存超限拦截" : `${(tier.ram_percent ?? 0).toFixed(1)}%` }}
+                </span>
+              </div>
+              <div class="tier-meter h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                <div
+                  class="h-full rounded-full transition-all"
+                  :class="tier.ram_blocked ? 'bg-rose-500' : (tier.ram_percent ?? 0) > 80 ? 'bg-amber-500' : 'bg-indigo-500'"
+                  :style="{ width: `${Math.min(100, Math.max(0, tier.ram_percent ?? 0))}%` }"
+                />
+              </div>
+              <p v-if="tier.ram_reason && tier.ram_reason !== tier.reason" class="text-[10px] leading-snug text-nexus-muted">
+                {{ tier.ram_reason }}
+              </p>
             </div>
 
             <p class="text-[11px] leading-relaxed text-nexus-muted">

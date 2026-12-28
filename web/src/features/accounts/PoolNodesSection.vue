@@ -299,6 +299,50 @@ function nodeStatusMeta(node: PoolNodeOut): { label: string; tone: StatusTone; p
   return { label: node.source_type === "ssh" ? "已停用" : "已停止", tone: "neutral", pulse: false };
 }
 
+function estimateTypicalRamGbByGpu(gpuType?: string | null): number {
+  const norm = (gpuType || "").trim().toUpperCase().replace(/^NVIDIA\s+/, "");
+  if (!norm) return 0;
+  if (norm.includes("BLACKWELL") || /\bG4\b|^G4[-_/]/.test(norm)) return 170;
+  if (norm.includes("H100")) return 160;
+  if (norm.includes("A100")) return norm.includes("80") ? 160 : 80;
+  if (/\bL4\b|^L4[-_/]/.test(norm)) return 50;
+  if (/\bT4\b|^T4[-_/]/.test(norm)) return 12;
+  if (norm.includes("V6E")) return 90;
+  if (norm.includes("V5E") || norm.includes("V5P") || norm.includes("V2-8") || norm.includes("V28")) return 45;
+  return 0;
+}
+
+function formatNodeRamLine(node: PoolNodeOut): string {
+  const total = Number(node.ram_total_gb || 0);
+  const avail = Number(node.ram_avail_gb || 0);
+  if (node.ram_observed && total > 0 && Number.isFinite(avail)) {
+    return `${avail.toFixed(1)} / ${total.toFixed(1)} GiB`;
+  }
+  if (total > 0) {
+    if (Number.isFinite(avail) && avail > 0) {
+      return `${avail.toFixed(1)} / ${total.toFixed(1)} GiB（规格估算）`;
+    }
+    return `约 ${total.toFixed(1)} GiB（规格估算）`;
+  }
+  if (node.source_type !== "ssh") {
+    const typical = estimateTypicalRamGbByGpu(node.gpu_type);
+    if (typical > 0) return `约 ${typical} GiB（规格估算）`;
+  }
+  return "待心跳采集";
+}
+
+function formatNodeDiskLine(node: PoolNodeOut): string {
+  const total = Number(node.disk_total_gb || 0);
+  const used = Number(node.disk_used_gb || 0);
+  if (total > 0 && Number.isFinite(used)) {
+    return `${used.toFixed(1)} / ${total.toFixed(1)} GB`;
+  }
+  if (total > 0) {
+    return `总量 ${total.toFixed(1)} GB`;
+  }
+  return "待心跳采集";
+}
+
 function formatNodeMetaLine(node: PoolNodeOut): string {
   const parts: string[] = [];
   if (node.source_type === "ssh") {
@@ -504,6 +548,19 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               <dd>{{ node.last_heartbeat_at ? formatShortTime(node.last_heartbeat_at) : "暂无记录" }}</dd>
             </div>
           </dl>
+        </div>
+
+        <div v-if="node.status === 'running' || node.status === 'warm'" class="host-subtelemetry" data-testid="node-ram-disk-bar">
+          <span class="subtelemetry-item" :title="node.ram_observed ? '已通过远端心跳实测主机系统内存（可用 / 总量）' : '尚未收到远端实测，暂按规格估算显示'">
+            <Server aria-hidden="true" />
+            <span class="subtelemetry-label">系统内存</span>
+            <strong>{{ formatNodeRamLine?.(node) ?? (node.ram_observed && node.ram_total_gb > 0 ? `${node.ram_avail_gb.toFixed(1)} / ${node.ram_total_gb.toFixed(1)} GiB` : node.ram_total_gb > 0 ? `约 ${node.ram_total_gb.toFixed(1)} GiB（规格估算）` : '待心跳采集') }}</strong>
+          </span>
+          <span class="subtelemetry-item" title="节点磁盘占用（已用 / 总量）">
+            <HardDrive aria-hidden="true" />
+            <span class="subtelemetry-label">磁盘</span>
+            <strong>{{ formatNodeDiskLine?.(node) ?? (node.disk_total_gb > 0 && Number.isFinite(node.disk_used_gb) ? `${node.disk_used_gb.toFixed(1)} / ${node.disk_total_gb.toFixed(1)} GB` : '待心跳采集') }}</strong>
+          </span>
         </div>
 
         <div v-if="node.status === 'running' || node.status === 'warm'" class="node-runtime">

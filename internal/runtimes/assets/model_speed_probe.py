@@ -26,6 +26,8 @@ SAMPLE = re.compile(r'(\w+:\w+)(?:\{(.*)\})?\s+(\S+)(?:\s+\d+)?')
 def served_models(data):
     if not isinstance(data, dict):
         return []
+    if data.get("loaded") is False:
+        return []
     if isinstance(data.get("data"), list):
         ids = [item.get("id") for item in data["data"][:10] if isinstance(item, dict)]
     else:
@@ -33,6 +35,32 @@ def served_models(data):
     # 模型清单与探针共用逐行协议，控制字符和字段分隔符不能进入标记行。
     return [v for v in ids if isinstance(v, str) and 0 < len(v) <= 512
             and v.isprintable() and v.strip() == v and "," not in v]
+
+
+def _fmt_pos_rate(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
+        return format(float(val), ".10g")
+    return ""
+
+
+def extract_strata_timings(data):
+    """兼容识别 Strata 响应体中与 llama.cpp 对齐的 timings 速度统计字段。"""
+    if not isinstance(data, dict):
+        return "", ""
+    t = data.get("timings")
+    if not isinstance(t, dict):
+        return "", ""
+    gen = _fmt_pos_rate(t.get("predicted_per_second"))
+    if not gen:
+        pn, pms = t.get("predicted_n"), t.get("predicted_ms")
+        if isinstance(pn, (int, float)) and isinstance(pms, (int, float)) and pn > 0 and pms > 0:
+            gen = _fmt_pos_rate(float(pn) / (float(pms) / 1000.0))
+    pre = _fmt_pos_rate(t.get("prompt_per_second"))
+    if not pre:
+        rn, rms = t.get("prompt_n"), t.get("prompt_ms")
+        if isinstance(rn, (int, float)) and isinstance(rms, (int, float)) and rn > 0 and rms > 0:
+            pre = _fmt_pos_rate(float(rn) / (float(rms) / 1000.0))
+    return gen, pre
 
 
 def parse_labels(raw):
@@ -372,14 +400,29 @@ def run_semantic_probe(port, model, metrics_body=""):
 
 def main():
     with open(os.environ["NEXUS_RESP_FILE"], encoding="utf-8") as f:
-        ids = served_models(json.loads(f.read(65536)))
+        doc = json.loads(f.read(65536))
+    ids = served_models(doc)
     if ids:
         print("__NEXUS_SERVED_MODELS__:" + ",".join(ids), flush=True)
     engine = os.environ["NEXUS_SPEED_ENGINE"]
-    if engine not in ("llama-server", "vllm"):
+    if engine not in ("llama-server", "vllm", "strata"):
         return
     model = base64.b64decode(os.environ["NEXUS_SPEED_MODEL"]).decode("utf-8")
     if model not in ids or (engine == "llama-server" and ids != [model]):
+        return
+    if engine == "strata":
+        gen, pre = extract_strata_timings(doc)
+        if gen or pre:
+            print(f"__NEXUS_SPEED__:strata_timings,{gen},{pre}")
+            return
+        port = int(os.environ["NEXUS_SPEED_PORT"])
+        body = read_metrics(port)
+        for cand_eng in ("vllm", "llama-server"):
+            groups = metric_groups(body, cand_eng, model)
+            gen, pre = rate(groups, cand_eng, "decode"), rate(groups, cand_eng, "prefill")
+            if gen or pre:
+                print(f"__NEXUS_SPEED__:strata_metrics,{gen},{pre}")
+                return
         return
     port = int(os.environ["NEXUS_SPEED_PORT"])
     body = read_metrics(port)

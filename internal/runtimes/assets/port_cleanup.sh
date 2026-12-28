@@ -140,8 +140,8 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
       matched = 1
     } else if (cmd ~ ("(comfy_paths_" port "\\.yaml|comfy_out_" port "|comfy_tmp_" port ")([^0-9A-Za-z_]|$)")) {
       matched = 1
-    } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
-      pat = "(--port[= ]*" port "|-p[= ]*" port "|:" port "|_" port "\\.sh|_" port "\\.py)([^0-9]|$)"
+    } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn|strata(-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
+      pat = "(--port[= ]*" port "|-p[= ]*" port "|:" port "|_" port "\\.sh|_" port "\\.py|_" port "\\.json)([^0-9]|$)"
       if (cmd ~ pat) {
         matched = 1
       }
@@ -225,11 +225,33 @@ if [ ! -L "$_nexus_meta" ] && [ -O "$_nexus_meta" ]; then
 elif [ -e "$_nexus_meta" ] || [ -L "$_nexus_meta" ]; then
   echo "[提示] 已跳过其他用户的模型清单或符号链接" >&2
 fi
-for _nexus_old in "/tmp/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt"; do
+for _nexus_old in "/tmp/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_strata_path_${NEXUS_CLEAN_PORT}.txt"; do
   if [ ! -L "$_nexus_old" ] && [ -O "$_nexus_old" ]; then rm -f -- "$_nexus_old" || true; fi
 done
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  # 模型路径登记、草稿/投影/LoRA/ComfyUI 辅助登记文件随端口一并删除，防止已停模型缓存被清盘误判在用或残留堆积。
+  # 清理本端口独占的 /dev/shm Strata 内存盘分载目录（无其他活跃端口 manifest 引用时回收，防内存盘泄露）。
+  if [ -f "${NEXUS_RUN_DIR}/nexus_strata_manifest_${NEXUS_CLEAN_PORT}.json" ] && [ ! -L "${NEXUS_RUN_DIR}/nexus_strata_manifest_${NEXUS_CLEAN_PORT}.json" ]; then
+    python3 - "${NEXUS_RUN_DIR}" "${NEXUS_CLEAN_PORT}" <<'__NEXUS_SHM_CLEAN__' 2>/dev/null || true
+import json, pathlib, shutil, sys
+rdir, port = pathlib.Path(sys.argv[1]), sys.argv[2]
+mf = rdir / f"nexus_strata_manifest_{port}.json"
+shm_root = pathlib.Path("/dev/shm/colab-nexus-strata-shm").resolve()
+try:
+    shm_raw = (json.loads(mf.read_text(encoding="utf-8")).get("shm_dir") or "").strip()
+except Exception:
+    shm_raw = ""
+if shm_raw:
+    cand = pathlib.Path(shm_raw)
+    if not cand.is_symlink() and cand.is_dir() and cand.resolve().parent == shm_root:
+        in_use = any(
+            other.name != mf.name and not other.is_symlink() and (json.loads(other.read_text(encoding="utf-8")).get("shm_dir") or "").strip() == shm_raw
+            for other in rdir.glob("nexus_strata_manifest_*.json")
+        )
+        if not in_use:
+            shutil.rmtree(cand, ignore_errors=True)
+__NEXUS_SHM_CLEAN__
+  fi
+  # 模型路径登记、草稿/投影/LoRA/Strata/ComfyUI 辅助登记文件随端口一并删除，防止已停模型缓存被清盘误判在用或残留堆积。
   rm -f -- \
     "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" \
     "${NEXUS_RUN_DIR}/nexus_comfy_${NEXUS_CLEAN_PORT}.pid" \
@@ -237,6 +259,12 @@ if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS
     "${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_CLEAN_PORT}.args" \
     "${NEXUS_RUN_DIR}/nexus_vllm_spec_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_strata_path_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_strata_profile_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_strata_manifest_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_strata_install_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_strata_ready_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_strata_engine_${NEXUS_CLEAN_PORT}.log" \
     "${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/nexus_gguf_draft_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/nexus_gguf_draft_kind_${NEXUS_CLEAN_PORT}.txt" \

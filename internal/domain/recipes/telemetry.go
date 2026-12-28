@@ -112,11 +112,14 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 
 	recWF := s.recipeWorkflowForProbe(ctx, dep.RecipeID)
 	healthPath := "/v1/models"
-	if dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(dep.ModelName, dep.Params, recWF) {
+	if dep.EngineType == string(catalog.EngineStrata) || (dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(dep.ModelName, dep.Params, recWF)) {
 		healthPath = "/health"
 	}
 	var speedEngine string
-	if dep.TuningProtocol == string(catalog.ProtocolChat) && (dep.EngineType == string(catalog.EngineLlamaServer) || dep.EngineType == string(catalog.EngineVLLM)) {
+	if dep.TuningProtocol == string(catalog.ProtocolChat) &&
+		(dep.EngineType == string(catalog.EngineLlamaServer) ||
+			dep.EngineType == string(catalog.EngineVLLM) ||
+			dep.EngineType == string(catalog.EngineStrata)) {
 		speedEngine = dep.EngineType
 	}
 	expectedLog := expectedLogFileForDeployment(dep, port)
@@ -324,6 +327,8 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			speed = parsed.InferenceSpeed
 		} else if speedEngine == string(catalog.EngineLlamaServer) {
 			speed = s.latestLlamaResponseSpeed(ctx, dep.ID)
+		} else if speedEngine == string(catalog.EngineStrata) {
+			speed = s.latestResponseSpeed(ctx, dep.ID, "strata_response")
 		}
 	}
 	// 状态未跃迁（升级前已在线或已失败的历史记录）不补写 ready_at，否则首次探活会把耗时记成"升级至今"。

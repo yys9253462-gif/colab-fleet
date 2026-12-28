@@ -36,6 +36,8 @@ func normalizeEngineType(raw string) string {
 	switch low {
 	case "llama-server", "llama.cpp", "llama_cpp", "gguf":
 		return "llama-server"
+	case "strata":
+		return "strata"
 	case "vllm":
 		return "vllm"
 	case "sglang":
@@ -395,6 +397,20 @@ func normalizeChatThinkingPayload(payload map[string]any, engineType string) {
 		if ctk != nil && strings.EqualFold(strings.TrimSpace(ctkEffort), "none") {
 			ctk["reasoning_effort"] = "low"
 		}
+	}
+
+	// 4.6 Strata 引擎专用收口：保留原生 reasoning_budget_tokens（显式关闭思考时置 0），
+	// 并裁剪 vLLM 专属 chat_template_kwargs、enable_thinking 与冗余 reasoning_budget，防止严格校验服务端拒收。
+	if normalizeEngineType(engineType) == "strata" {
+		if explicitDisable {
+			payload["reasoning_budget_tokens"] = 0
+		} else if hasBudget && budget >= -1 && !hasBudgetTokens {
+			payload["reasoning_budget_tokens"] = budget
+		}
+		delete(payload, "chat_template_kwargs")
+		delete(payload, "enable_thinking")
+		delete(payload, "reasoning_budget")
+		delete(payload, "thinking")
 	}
 }
 

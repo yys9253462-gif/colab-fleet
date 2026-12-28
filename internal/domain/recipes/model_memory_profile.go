@@ -36,6 +36,9 @@ func memoryProfileRepo(rec RecipeOut, params map[string]any) string {
 	}
 	repo := strings.ToLower(activeModel)
 	engine := ResolveAdapter(rec).EngineKind()
+	if engine == "strata" {
+		return repo
+	}
 	if strings.HasSuffix(repo, "-gguf") {
 		if engine == "llama-server" {
 			return repo
@@ -109,6 +112,9 @@ func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequen
 		activeWindow = math.Ceil(math.Min(contextSize, float64(layout.slidingWindow+512))/256) * 256
 	}
 	attnScale := kvAttnScaleForLlama(rec, params, contextTokens) * kvAttnScaleForVLLM(rec, params, repo)
+	if ResolveAdapter(rec).EngineKind() == "strata" {
+		attnScale *= strataKVScale(extractStringParam(params, rec.WorkflowJSON, "kv_cache_type", "q8_0"))
+	}
 	size := (contextSize*float64(layout.fullBytesPerToken)+activeWindow*float64(layout.slidingBytesPerToken))*attnScale +
 		float64(layout.fixedBytesPerSeq)
 	return size * float64(sequences) / (1 << 30), true
@@ -217,6 +223,25 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		"unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
 		// 52 层中 13 层全注意力、39 层滑窗 2048，每层 2 个 KV 头、头维 128。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(13, 2, 128), slidingBytesPerToken: attentionBytes(39, 2, 128), slidingWindow: 2048}
+	case "ista-daslab/nemochonk-nano-95b-a7b-preview-gsq-rco-gguf",
+		"kujirachan/nemochonk-nano-95b-a7b-preview-chips-abliterated-strata":
+		// Strata NemoChonk 95B-A7B 稀疏大专家（F16 口径约 48 KB/词元，配合 q8_0 32K 约 0.78 GiB）。
+		p = cacheLayout{fullBytesPerToken: 48000}
+	case "ista-daslab/qwen3.8-flash-next-gsq-rco-gguf",
+		"sc117/qwen3.8-flash-next-gsq-rco-abliterated-gguf":
+		// Strata Qwen3.8 Flash Next 125B 混合注意力（F16 口径约 72 KB/词元，配合 int8 32K 约 1.21 GiB）。
+		p = cacheLayout{fullBytesPerToken: 72000}
+	case "angelslim/hy4.1-flash-gguf",
+		"kujirachan/hy4.1-flash-chips-abliterated-gguf":
+		// Strata 混元 Hy4.1-Flash 155.5B 稀疏专家（F16 口径约 64 KB/词元，配合 int8 32K 约 1.05 GiB）。
+		p = cacheLayout{fullBytesPerToken: 64000}
+	case "strata-engine/ling-3.2-air-strata":
+		// Strata 百灵 Ling-3.2-Air 104B-A7.4B 稀疏专家（F16 口径约 60 KB/词元，配合 int8 32K 约 0.98 GiB）。
+		p = cacheLayout{fullBytesPerToken: 60000}
+	case "ista-daslab/deepseek-v4.1-flash-1214-gsq-rco-gguf",
+		"atomicchat/deepseek-v4.1-flash-1214-uncensored-gsq-rco-gguf":
+		// Strata DeepSeek-V4.1-Flash-1214 763.2B MLA 注意力（F16 口径约 78 KB/词元，配合 int8 32K 约 1.28 GiB）。
+		p = cacheLayout{fullBytesPerToken: 78000}
 	default:
 		return cacheLayout{}, false
 	}

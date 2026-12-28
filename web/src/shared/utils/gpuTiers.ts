@@ -20,6 +20,8 @@ export interface GpuTierSpec {
   usableVramGb: number;
   /** 按真机可用显存 × 92% 核算的安全可用显存上限（GiB） */
   safeVramGb: number;
+  /** 云端典型可用系统内存（GiB，与后端 colab.UsableRAMForGPU 保持同源） */
+  typicalRamGb?: number;
   /** 唯一权威基准参考费率（计算单元/时） */
   cuPerHour: number;
   /** 典型推荐场景 */
@@ -40,6 +42,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 16,
     usableVramGb: 15.0,
     safeVramGb: round2(15.0 * GPU_SAFE_VRAM_FRACTION), // 13.80 GiB
+    typicalRamGb: 12.0,
     cuPerHour: 1.32,
     scene: "7B~9B 量化 / 拟真语音 / 轻量绘图"
   },
@@ -52,6 +55,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 24,
     usableVramGb: 22.49,
     safeVramGb: round2(22.49 * GPU_SAFE_VRAM_FRACTION), // 20.69 GiB
+    typicalRamGb: 50.0,
     cuPerHour: 2.73,
     scene: "14B~27B 量化 / 旗舰生图 / 轻视频"
   },
@@ -64,6 +68,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 40,
     usableVramGb: 39.59,
     safeVramGb: round2(39.59 * GPU_SAFE_VRAM_FRACTION), // 36.42 GiB
+    typicalRamGb: 80.0,
     cuPerHour: 11.77,
     scene: "32B 满血推理 / 高速对话与视频"
   },
@@ -76,6 +81,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 96,
     usableVramGb: 95.59,
     safeVramGb: round2(95.59 * GPU_SAFE_VRAM_FRACTION), // 87.94 GiB
+    typicalRamGb: 170.0,
     cuPerHour: 12.35,
     scene: "96G 巨显存高性价比 / 70B+ 与旗舰视频"
   },
@@ -87,6 +93,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 80,
     usableVramGb: 79.15,
     safeVramGb: round2(79.15 * GPU_SAFE_VRAM_FRACTION), // 72.82 GiB
+    typicalRamGb: 160.0,
     cuPerHour: 14.5,
     scene: "70B 量化 / 长上下文满血对话"
   },
@@ -99,6 +106,7 @@ export const GPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 80,
     usableVramGb: 79.15,
     safeVramGb: round2(79.15 * GPU_SAFE_VRAM_FRACTION), // 72.82 GiB
+    typicalRamGb: 160.0,
     cuPerHour: 19.6,
     scene: "FP8 极速吞吐 / 高并发旗舰推理"
   }
@@ -115,6 +123,7 @@ export const TPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 16,
     usableVramGb: 16.0,
     safeVramGb: round2(16.0 * GPU_SAFE_VRAM_FRACTION), // 14.72 GiB
+    typicalRamGb: 45.0,
     cuPerHour: 2.0,
     scene: "轻量张量加速推理与微调"
   },
@@ -127,6 +136,7 @@ export const TPU_TIER_SPECS: readonly GpuTierSpec[] = [
     vramGb: 32,
     usableVramGb: 32.0,
     safeVramGb: round2(32.0 * GPU_SAFE_VRAM_FRACTION), // 29.44 GiB
+    typicalRamGb: 90.0,
     cuPerHour: 3.5,
     scene: "新一代高带宽张量加速推理与训练"
   }
@@ -187,6 +197,53 @@ export function resolveEffectiveNodeVramGb(
   }
   if (Number.isFinite(reported) && reported > 0) return reported;
   return lookupHardwareTierSpec(gpuType)?.usableVramGb ?? 0;
+}
+
+export interface NodeRamTelemetry {
+  /** 主机系统总内存（GiB），0 表示未知 */
+  totalGb: number;
+  /** 主机当前可用内存（GiB），未观测时按规格或总内存估算 */
+  availGb: number;
+  /** 是否已完成远端心跳实测 */
+  observed: boolean;
+  /** 是否来自云卡典型规格估算 */
+  isSpecEstimate: boolean;
+}
+
+/** 统一解析节点主机系统内存遥测（与后端 effectiveNodeAvailRAMGB 口径保持 100% 一致） */
+export function resolveNodeRamTelemetry(node?: {
+  gpu_type?: string | null;
+  source_type?: string | null;
+  ram_total_gb?: number | null;
+  ram_avail_gb?: number | null;
+  ram_observed?: boolean | null;
+} | null): NodeRamTelemetry {
+  if (!node) return { totalGb: 0, availGb: 0, observed: false, isSpecEstimate: false };
+  const total = Number(node.ram_total_gb || 0);
+  const avail = Number(node.ram_avail_gb || 0);
+  const observed = Boolean(node.ram_observed);
+  const isSsh = (node.source_type || "").trim().toLowerCase() === "ssh";
+  if (observed) {
+    const safeAvail = Number.isFinite(avail) && avail > 0 ? round2(avail) : 0;
+    const safeTotal = Number.isFinite(total) && total > 0 ? round2(total) : safeAvail;
+    return { totalGb: safeTotal, availGb: safeAvail, observed: true, isSpecEstimate: false };
+  }
+  if (Number.isFinite(avail) && avail > 0) {
+    const safeTotal = Number.isFinite(total) && total > 0 ? round2(total) : round2(avail);
+    return { totalGb: safeTotal, availGb: round2(avail), observed: false, isSpecEstimate: !isSsh };
+  }
+  if (isSsh && Number.isFinite(total) && total > 0) {
+    return { totalGb: round2(total), availGb: round2(total), observed: false, isSpecEstimate: false };
+  }
+  const specRam = lookupHardwareTierSpec(node.gpu_type)?.typicalRamGb ?? 0;
+  if (!isSsh && specRam > 0) {
+    const safeTotal = Number.isFinite(total) && total > 0 ? round2(total) : specRam;
+    return { totalGb: safeTotal, availGb: specRam, observed: false, isSpecEstimate: true };
+  }
+  if (Number.isFinite(total) && total > 0) {
+    return { totalGb: round2(total), availGb: round2(total), observed: false, isSpecEstimate: !isSsh };
+  }
+  return { totalGb: 0, availGb: 0, observed: false, isSpecEstimate: false };
 }
 
 // 账号卡片四档主力显卡预计续航微型速览（精选 4 档最具代表性的梯队）

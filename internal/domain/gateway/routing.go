@@ -814,6 +814,9 @@ func parseDeploymentRuntimeHints(modelName, paramsRaw, workflowRaw string, wf ma
 	}
 	if wf != nil {
 		engineType = normalizeEngineType(workflowString(wf, "engine"))
+		if engineType == "" && strings.TrimSpace(workflowString(wf, "strata_family")) != "" {
+			engineType = "strata"
+		}
 	}
 	readParallel := func(m map[string]any) (slots int, declared bool) {
 		if m == nil {
@@ -857,8 +860,8 @@ func parseDeploymentRuntimeHints(modelName, paramsRaw, workflowRaw string, wf ma
 	if engineType == "" && strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), "gguf") {
 		engineType = "llama-server"
 	}
-	// llama-server 启动器默认单槽串行（-np 1），未显式声明多槽时按单槽标记，供 cache_aware 及时溢出。
-	if parallelSlots <= 0 && engineType == "llama-server" {
+	// llama-server 启动器默认单槽串行（-np 1），Strata 固定单槽防多并发打穿热专家缓存与触发上游双队列竞态（#12038）。
+	if parallelSlots <= 0 && (engineType == "llama-server" || engineType == "strata") {
 		parallelSlots = 1
 	}
 	return engineType, parallelSlots
@@ -1061,6 +1064,7 @@ func isManagedSpeechTargetWithWF(t RouteTarget, recipeID string, recipeBuiltin i
 	case string(catalog.EngineTTSServer), string(catalog.EngineAudioServer), "audio":
 		return true
 	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
+		string(catalog.EngineStrata),
 		string(catalog.EngineDiffusersImage), "image",
 		string(catalog.EngineDiffusersVideo), "video-diffusers", "video":
 		return false

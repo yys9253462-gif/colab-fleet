@@ -1,4 +1,4 @@
-// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 116 款全模态模型声明式清单。
+// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 120 款全模态模型声明式清单。
 package catalog
 
 import (
@@ -49,6 +49,7 @@ type Engine string
 const (
 	EngineVLLM           Engine = "vllm"
 	EngineLlamaServer    Engine = "llama-server"
+	EngineStrata         Engine = "strata"
 	EngineDiffusersImage Engine = "diffusers-image"
 	EngineDiffusersVideo Engine = "diffusers-video"
 	EngineTTSServer      Engine = "tts-server"
@@ -105,6 +106,14 @@ type WorkflowSpec struct {
 	MoEBackend         string   `json:"moe_backend,omitempty"`
 	VisionMode         string   `json:"vision_mode,omitempty"`
 	NCPUMoE            string   `json:"n_cpu_moe,omitempty"`
+	StrataFamily       string   `json:"strata_family,omitempty"`
+	StrataVariant      string   `json:"strata_variant,omitempty"`
+	CompanionRepo      string   `json:"companion_repo,omitempty"`
+	MinRAMGB           float64  `json:"min_ram_gb,omitempty"`
+	LowRAMMinGB        float64  `json:"low_ram_min_gb,omitempty"`
+	CompanionDiskGB    float64  `json:"companion_disk_gb,omitempty"`
+	TableDiskGB        float64  `json:"table_disk_gb,omitempty"`
+	LowRAMMode         string   `json:"low_ram_mode,omitempty"`
 	MMProj          string   `json:"mmproj,omitempty"`
 	UncensoredLoRA  string   `json:"uncensored_lora,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
@@ -209,6 +218,30 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.NCPUMoE != "" {
 		m["n_cpu_moe"] = w.NCPUMoE
+	}
+	if w.StrataFamily != "" {
+		m["strata_family"] = w.StrataFamily
+	}
+	if w.StrataVariant != "" {
+		m["strata_variant"] = w.StrataVariant
+	}
+	if w.CompanionRepo != "" {
+		m["companion_repo"] = w.CompanionRepo
+	}
+	if w.MinRAMGB > 0 {
+		m["min_ram_gb"] = w.MinRAMGB
+	}
+	if w.LowRAMMinGB > 0 {
+		m["low_ram_min_gb"] = w.LowRAMMinGB
+	}
+	if w.CompanionDiskGB > 0 {
+		m["companion_disk_gb"] = w.CompanionDiskGB
+	}
+	if w.TableDiskGB > 0 {
+		m["table_disk_gb"] = w.TableDiskGB
+	}
+	if w.LowRAMMode != "" {
+		m["low_ram_mode"] = w.LowRAMMode
 	}
 	if w.MMProj != "" {
 		m["mmproj"] = w.MMProj
@@ -397,6 +430,8 @@ func ResolveProtocol(category, engine string) Protocol {
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	cat := strings.ToLower(strings.TrimSpace(category))
 	switch eng {
+	case string(EngineStrata):
+		return ProtocolChat
 	case string(EngineDiffusersImage):
 		return ProtocolImage
 	case string(EngineDiffusersVideo), "video-diffusers":

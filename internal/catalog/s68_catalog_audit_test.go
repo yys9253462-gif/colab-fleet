@@ -12,8 +12,8 @@ import (
 // TestS68CatalogFull74CalibrationAndGuard 严格校验全 74 款内置模型的显存、磁盘、规范显卡档位、
 // 真机物理显存安全上限（通用 92% / vLLM 90% 池）、悬崖死锁区零命中与第四章全量校准基准。
 func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
-	if ExpectedBuiltinCount != 116 {
-		t.Fatalf("内置模型预期总数必须保持 116，实际为 %d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 125 {
+		t.Fatalf("内置模型预期总数必须保持 125，实际为 %d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
@@ -25,8 +25,8 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 
 	// 1. 验证五大分类精确计数，不删减既有模型 ID。
 	wantCategoryCounts := map[Category]int{
-		CategoryLLM:        32,
-		CategoryUncensored: 29,
+		CategoryLLM:        37,
+		CategoryUncensored: 33,
 		CategoryImage:      20,
 		CategoryVideo:      8,
 		CategoryAudio:      27,
@@ -154,6 +154,17 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-qwen36-35b-a3b-heretic-nvfp4":      {26.8, 25.0, "G4-Blackwell-96GB", "nvfp4", 131072},
 		"model-qwen38-27b-abliterated-nvfp4":      {27.5, 22.0, "G4-Blackwell-96GB", "nvfp4", 131072},
 		"model-gemma4-31b-heretic-nvfp4":          {41.5, 35.0, "G4-Blackwell-96GB", "fp8", 131072},
+
+		// strata.yaml（Strata 稀疏大专家引擎全五大家族 9 款：5 款通用 + 4 款去审查）
+		"model-nemochonk-nano-95b-strata":                {20.4, 39.0, "L4-24GB", "GSQ-RCO-IQ2_S", 0},
+		"model-nemochonk-nano-95b-uncensored-strata":     {20.4, 43.0, "L4-24GB", "CHiPS-Compact", 0},
+		"model-qwen38-flash-next-125b-strata":            {34.0, 78.0, "A100-40GB", "IQ2_XS", 0},
+		"model-qwen38-flash-next-125b-uncensored-strata": {34.0, 78.0, "A100-40GB", "IQ2_XS", 0},
+		"model-hy41-flash-155b-strata":                   {35.0, 128.0, "A100-40GB", "IQ2_CH", 0},
+		"model-hy41-flash-155b-uncensored-strata":        {35.0, 128.0, "A100-40GB", "IQ2_CH", 0},
+		"model-ling-32-air-104b-strata":                  {34.5, 125.0, "A100-40GB", "SQ-96", 0},
+		"model-deepseek-v41-flash-763b-strata":           {86.0, 158.0, "G4-Blackwell-96GB", "GSQ-RCO-IQ1_S", 0},
+		"model-deepseek-v41-flash-763b-uncensored-strata": {86.0, 158.0, "G4-Blackwell-96GB", "GSQ-RCO-IQ1_M", 0},
 
 		// uncensored.yaml + uncensored_l4.yaml（25 款）
 		"model-qwen4-35b-a3b-uncensored-gguf":             {34.7, 36.0, "A100-40GB", "gguf_q4", 0},
@@ -429,8 +440,8 @@ func TestS68EmbeddedYAMLFilesLineLimitAndPureLF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 10 {
-		t.Fatalf("预期 10 份内嵌 YAML 文件，实际 %d 份", len(files))
+	if len(files) != 11 {
+		t.Fatalf("预期 11 份内嵌 YAML 文件，实际 %d 份", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {
