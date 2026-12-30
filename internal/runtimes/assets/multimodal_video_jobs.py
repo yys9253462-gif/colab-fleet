@@ -23,7 +23,11 @@ class _VidReq(BaseModel):
     negative_prompt: Optional[str] = Field(default=None, max_length=4000)
     enhance_prompt: Optional[bool] = Field(default=None)
     seed: Optional[int] = Field(default=None, ge=0, le=2147483647)
-    image_url: Optional[str] = Field(default=None, max_length=2048)
+    size: Optional[str] = Field(default=None, max_length=64)
+    image_url: Optional[str] = Field(default=None, max_length=14_500_000)
+    image: Optional[str] = Field(default=None, max_length=14_500_000)
+    last_image_url: Optional[str] = Field(default=None, max_length=14_500_000)
+    last_image: Optional[str] = Field(default=None, max_length=14_500_000)
 
 
 _VidReq.model_rebuild(_types_namespace=globals())
@@ -45,6 +49,9 @@ class _VideoRunControl:
         self.total_steps = 0
         self.progress = 0.0
         self.stage = status
+        self.original_prompt = ""
+        self.enhanced_prompt = ""
+        self.prompt_rewrite_mode = ""
         self.touched = time.monotonic()
 
     def check(self) -> None:
@@ -214,7 +221,7 @@ async def get_video_job_status(job_id: str) -> Dict[str, Any]:
         job = _VIDEO_JOBS.get(job_id)
         if job is None or job.status == "not_found":
             raise HTTPException(status_code=404, detail="视频任务不存在或已过期")
-        return {
+        payload: Dict[str, Any] = {
             "job_id": job_id,
             "status": job.status,
             "stage": job.stage,
@@ -222,6 +229,13 @@ async def get_video_job_status(job_id: str) -> Dict[str, Any]:
             "total_steps": job.total_steps,
             "progress": job.progress,
         }
+        if job.original_prompt:
+            payload["original_prompt"] = job.original_prompt
+        if job.enhanced_prompt:
+            payload["enhanced_prompt"] = job.enhanced_prompt
+        if job.prompt_rewrite_mode:
+            payload["prompt_rewrite_mode"] = job.prompt_rewrite_mode
+        return payload
 
 
 def _run_registered_video(req: Any, job: Any) -> Any:

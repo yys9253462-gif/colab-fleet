@@ -265,6 +265,23 @@ const audioDeployment = computed(() => {
   );
   return unique ? first : null;
 });
+const videoDeployment = computed(() => {
+  if (activeTab.value !== "video") return undefined;
+  const model = selectedModel.value.trim().toLowerCase();
+  const available = currentTabOnlineDeps.value;
+  const exact = available.filter((dep) => dep.model_name.trim().toLowerCase() === model);
+  const matches =
+    exact.length || model.includes("/") || !model
+      ? exact
+      : available.filter((dep) => dep.model_name.trim().toLowerCase().endsWith("/" + model));
+  const first = matches[0];
+  if (!first) return undefined;
+  // 多张卡部署同一视频配方可唯一确定图生/尾帧能力；同名不同配方（如 Comfy-Org/Wan-2.2 同挂 5B 与 A14B）返回 null 走保守策略。
+  const unique = matches.every(
+    (dep) => dep.recipe_id === first.recipe_id && dep.model_name.trim().toLowerCase() === first.model_name.trim().toLowerCase()
+  );
+  return unique ? first : null;
+});
 const unavailableModel = computed(
   () =>
     !selectedDep.value &&
@@ -1010,6 +1027,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       v-else-if="!unavailableModel && activeTab === 'video'"
       :model="selectedModel"
       :api-key="apiKeyInput"
+      :recipe-id="videoDeployment === null ? null : videoDeployment?.recipe_id"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-prompt="prefillPrompt"
       @request-quick-key="handleRequestQuickKey"

@@ -6,18 +6,18 @@ guides:
     speed_verified: true
     measured_summary: "G4-96GB实测：原生音画MP4真机出片42.86s（占74 GiB）"
     recommended_gpus: ["G4-Blackwell-96GB"]
-    best_for: ["原生音画同步", "影视级有声短片", "G4顶配大片"]
-    why_choose: "开源稀缺的原生音画同步影视旗舰，一步出画面+音效配音，已瘦身至134GB稳装Colab盘。"
-    avoid_when: "纯G4专属且强制>=124帧，排除美/欧/英/韩及商业托管须授权；网关当前仅文生不支持图生视频。"
+    best_for: ["原生音画同步", "首尾帧图生视频", "中文同卡改写"]
+    why_choose: "开源稀缺原生音画同步旗舰，零额外下载支持首/尾帧图生视频，内置Qwen3-VL同卡自动改写中文为英文脚本。"
+    avoid_when: "纯G4专属且强制>=124帧（下载134GB），排除美/欧/英/韩及商业托管须授权；L4卡请选Wan2.2 5B。"
   - id: "model-ltx25-diffusers"
     tier: "recommended"
     badge: "A100音画8步旗舰"
     commercial_use: "conditional"
     speed_verified: false
     recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
-    best_for: ["A100音画视频", "免门禁8步有声", "22B高效大片"]
-    why_choose: "22B音画一体免门禁，官方8步蒸馏，49帧实测显存37.66GiB，A100-80GB即可跑有声视频。"
-    avoid_when: "纯大卡专属（L4/A100-40G不可用）；年营收>=1000万美元须授权；49帧完整耗时未测且暂不支持参考图。"
+    best_for: ["A100音画视频", "首帧图生有声", "免门禁8步大片"]
+    why_choose: "22B音画一体免门禁，8步蒸馏零额外下载支持首帧图生视频，49帧显存37.66GiB，A100即可跑有声片。"
+    avoid_when: "纯大卡专属且不支持尾帧；未内置中文改写器建议用英文提示词；年营收>=1000万美元须授权，完整耗时未测。"
   - id: "model-wan22-t2v-a14b"
     tier: "recommended"
     badge: "A100电影双专家"
@@ -43,9 +43,9 @@ guides:
     speed_verified: true
     measured_summary: "L4实测：49帧4步热18s（16.07 GiB）；G4实测4.23s"
     recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
-    best_for: ["L4商用首选视频", "24fps丝滑短片", "可选720p输出"]
-    why_choose: "Apache-2.0无门槛商用，48通道VAE+4步闪电仅18秒出24fps流畅片，速度画质最均衡。"
-    avoid_when: "无原生音轨且T4不可用；注意当前平台视频网关仅开放文生视频，暂不支持传参考图生视频。"
+    best_for: ["L4商用首选视频", "首帧图生视频", "24fps丝滑短片"]
+    why_choose: "Apache-2.0无门槛商用，4步18秒出24fps流畅片，原生中英文并支持首帧图生视频，速度画质最均衡。"
+    avoid_when: "无原生音轨、仅支持首帧不支持尾帧且T4不可用；要原生音画同步或首尾双帧请选G4上的MiniMax-H3。"
   - id: "model-kandinsky5-t2v-lite"
     tier: "specialized"
     badge: "MIT超低显存视频"
@@ -63,9 +63,9 @@ guides:
     speed_verified: true
     measured_summary: "L4实测：49帧8步热5s（9.71 GiB）；G4实测1.11s"
     recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
-    best_for: ["5秒分镜草片", "批量提示词试错", "极速创意预览"]
-    why_choose: "L4实测全场最快：49帧24fps热出片仅5秒、显存不足10GiB，反复试提示词几乎零等待。"
-    avoid_when: "仅1.9B小参数，复杂人物动作稳定性弱于LTX 13B与Wan2.2；商用须核对LTX年营收门槛且无音轨。"
+    best_for: ["5秒分镜草片", "极速首帧图生", "批量提示词试错"]
+    why_choose: "L4实测全场最快：49帧24fps热出片仅5秒、显存不足10GiB，支持首帧图生视频，创意试错零等待。"
+    avoid_when: "仅1.9B且不支持尾帧，T5底座推荐英文提示词；复杂动作弱于LTX 13B，商用须核对营收门槛且无音轨。"
   - id: "model-wan21-t2v-13b"
     tier: "legacy"
     badge: "上代1.3B轻量入门"
@@ -103,6 +103,6 @@ guides:
     speed_verified: true
     measured_summary: "L4实测：49帧8步热11s（冷30s），显存18.29 GiB"
     recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
-    best_for: ["L4高画质速出", "13B清晰短片", "支持97帧24fps"]
-    why_choose: "13B FP8 8步蒸馏在L4仅11秒出49帧（可选97帧），速度与画质比在L4中名列前茅。"
-    avoid_when: "无音轨、768×512画幅偏小且占18.29GiB不宜混部；商用须核阅LTX年营收门槛，无门槛首选Wan2.2 5B。"
+    best_for: ["L4高画质速出", "13B首帧图生", "支持97帧24fps"]
+    why_choose: "13B FP8 8步蒸馏在L4仅11秒出49帧（可选97帧），支持首帧图生视频，速度画质比在L4名列前茅。"
+    avoid_when: "无音轨不支持尾帧，T5底座推荐英文提示词，占18.29GiB不宜混部；商用须核对营收门槛，无门槛选Wan2.2 5B。"

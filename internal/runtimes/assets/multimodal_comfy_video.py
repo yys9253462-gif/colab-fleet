@@ -231,8 +231,12 @@ def _build_comfy_video_graph(
     weights: Dict[str, str],
     cfg: Optional[float] = None,
     neg_prompt: str = "",
+    start_image_name: str = "",
 ) -> Dict[str, Any]:
-    """生成全部 7 套 ComfyUI @ 9e2af42e 零插件原生视频节点图。"""
+    """生成全部 7 套 ComfyUI @ 9e2af42e 零插件原生视频节点图（支持 Wan2.2 5B 与 LTXV 首帧图生）。"""
+    if start_image_name and kind not in {"comfy_wan22_5b", "comfy_ltx_video_2b", "comfy_ltx_video_13b"}:
+        exc_cls = globals().get("HTTPException")
+        raise (exc_cls(status_code=422, detail=f"当前 ComfyUI 视频引擎（{kind}）仅支持文生视频，不支持参考图输入") if exc_cls else ValueError(f"引擎 {kind} 不支持参考图"))
     raw_sig = globals().get("L4_FIXED_SIGMAS_RAW") or ""
     eff_cfg = float(cfg) if cfg is not None else 1.0
     neg = (neg_prompt or "").strip()
@@ -294,8 +298,11 @@ def _build_comfy_video_graph(
         g["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["4", 0], "text": prompt}}
         g["6"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["4", 0], "text": neg}}
         g["30"] = {"class_type": "VAELoader", "inputs": {"vae_name": weights["vae"]}}
-        # 48 通道隐空间严格使用 Wan22ImageToVideoLatent（省略 start_image 即纯文生视频）
+        # 48 通道隐空间严格使用 Wan22ImageToVideoLatent（首帧原始 IMAGE 直连，严禁经过 VAEEncode）
         g["7"] = {"class_type": "Wan22ImageToVideoLatent", "inputs": {"vae": ["30", 0], "width": ew, "height": eh, "length": elen, "batch_size": 1}}
+        if start_image_name:
+            g["15"] = {"class_type": "LoadImage", "inputs": {"image": start_image_name}}
+            g["7"]["inputs"]["start_image"] = ["15", 0]
         g["10"] = {
             "class_type": "KSampler",
             "inputs": {
@@ -415,6 +422,11 @@ def _build_comfy_video_graph(
             "class_type": "SamplerCustomAdvanced",
             "inputs": {"noise": ["8", 0], "guider": ["6", 0], "sampler": ["7", 0], "sigmas": ["10", 0], "latent_image": ["9", 0]},
         }
+        if start_image_name:
+            g["15"] = {"class_type": "LoadImage", "inputs": {"image": start_image_name}}
+            g["16"] = {"class_type": "LTXVPreprocess", "inputs": {"image": ["15", 0], "img_compression": 35}}
+            g["17"] = {"class_type": "LTXVImgToVideoInplace", "inputs": {"vae": ["1", 2], "image": ["16", 0], "latent": ["9", 0], "strength": 1.0, "bypass": False}}
+            g["11"]["inputs"]["latent_image"] = ["17", 0]
         prefix = "nexus_ltx2b" if kind == "comfy_ltx_video_2b" else "nexus_ltx13b"
         _comfy_add_video_decode_save(g, ["11", 0], "", fps or 24.0, prefix, vae_ref=["1", 2])
         return g

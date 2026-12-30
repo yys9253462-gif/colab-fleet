@@ -192,12 +192,21 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
     eff_steps = max(1, int(req_steps)) if req_steps is not None else max(1, int(DEFAULT_STEPS))
     eff_req_w, eff_req_h = req.width, req.height
-    if (eff_req_w is None or eff_req_h is None) and req.resolution:
-        res_w, res_h = _parse_optional_wh(req.resolution)
+    raw_res_str = req.resolution or getattr(req, "size", None)
+    if (eff_req_w is None or eff_req_h is None) and raw_res_str:
+        res_w, res_h = _parse_optional_wh(raw_res_str)
         if eff_req_w is None and res_w is not None:
             eff_req_w = res_w
         if eff_req_h is None and res_h is not None:
             eff_req_h = res_h
+    has_explicit_wh = (eff_req_w is not None) or (eff_req_h is not None)
+    dec_img_fn = globals().get("_decode_video_request_images")
+    first_img, last_img = dec_img_fn(req) if callable(dec_img_fn) else (None, None)
+    has_any_ref = (first_img is not None) or (last_img is not None)
+    orig_prompt = req.prompt
+    eff_prompt = orig_prompt
+    req_enhance = getattr(req, "enhance_prompt", None)
+    rewrite_mode = ""
     neg = (req.negative_prompt or "").strip() if getattr(req, "negative_prompt", None) else ""
     vid_gen = _build_torch_generator(req.seed)
     actual_frames = req_frames
@@ -221,9 +230,9 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
             w, h = _resolve_video_wh(eff_req_w, eff_req_h, fw, fh, w_mult, lo=256, hi=1920)
             eff_fps = int(req.fps) if ("fps" in fields_set or int(req.fps) != int(DEFAULT_FPS)) else def_fps
             comfy_out = pipe(
-                prompt=req.prompt, width=w, height=h, num_frames=actual_frames, fps=eff_fps,
+                prompt=eff_prompt, width=w, height=h, num_frames=actual_frames, fps=eff_fps,
                 num_inference_steps=eff_steps, seed=req.seed, guidance_scale=req.guidance_scale,
-                negative_prompt=neg, run_control=run_control,
+                negative_prompt=neg, run_control=run_control, first_image=first_img, last_image=last_img,
             )
             raw_mp4 = getattr(comfy_out, "mp4_bytes", None)
             if not isinstance(raw_mp4, (bytes, bytearray)) or len(raw_mp4) < 64:
@@ -235,12 +244,31 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
                     if req_steps is not None and req_steps < 2:
                         raise HTTPException(status_code=422, detail="MiniMax-H3 视频生成至少需要 2 个推理步数")
                     eff_steps = max(2, eff_steps)
-                    actual_frames = _align_minimax_frames(req_frames)
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 960, 544, 32, lo=256, hi=1920)
+                    actual_frames = _align_minimax_frames(min(req_frames, 345))
+                    rw_fn = globals().get("maybe_rewrite_minimax_h3_prompt")
+                    if callable(rw_fn):
+                        eff_prompt, rewrite_mode = rw_fn(
+                            pipe, orig_prompt, enhance_prompt=req_enhance,
+                            first_image=first_img, last_image=last_img, aligned_frames=actual_frames,
+                        )
+                    else:
+                        rewrite_mode = "off" if req_enhance is False else "skipped"
                     h3_kw: Dict[str, Any] = {
-                        "prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h,
+                        "prompt": eff_prompt, "num_frames": actual_frames,
                         "num_inference_steps": eff_steps, "output": ["videos", "audio", "sampling_rate"],
                     }
+                    if first_img is not None:
+                        h3_kw["image"] = first_img
+                    if last_img is not None:
+                        h3_kw["last_image"] = last_img
+                    # 带首/尾帧且用户未显式指定宽高时省略 width/height，避免 960x544 强行拉伸竖图
+                    if (not has_any_ref) or has_explicit_wh:
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 960, 544, 32, lo=256, hi=1920)
+                        h3_kw["width"] = w
+                        h3_kw["height"] = h
+                    else:
+                        ref_im = first_img or last_img
+                        w, h = int(getattr(ref_im, "width", 960)), int(getattr(ref_im, "height", 544))
                     if req.guidance_scale is not None:
                         h3_kw["guidance_scale"] = float(req.guidance_scale)
                     if neg:
@@ -250,106 +278,87 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
                     out = pipe(**h3_kw)
                     vids = out["videos"] if isinstance(out, dict) else getattr(out, "videos", None)
                     frames = _extract_video_frames(out, vids)
+                    if has_any_ref and not has_explicit_wh and callable(globals().get("_infer_video_frame_wh")):
+                        w, h = _infer_video_frame_wh(frames, w, h)
                     audio_track = _norm_audio_track(out.get("audio") if isinstance(out, dict) else getattr(out, "audio", None))
                     audio_sr = _parse_audio_sr(out.get("sampling_rate") if isinstance(out, dict) else getattr(out, "sampling_rate", None), 24000)
-                elif cls_name == "LTX2Pipeline" or "ltx-2" in low_id:
-                    actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                    raw_kw: Dict[str, Any] = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "frame_rate": float(req.fps)}
-                    if any(tok in low_id for tok in ("ltx-2.5", "distilled")):
-                        g_val = float(req.guidance_scale) if req.guidance_scale is not None else 1.0
-                        raw_kw.update({"guidance_scale": g_val, "audio_guidance_scale": g_val, "stg_scale": 0.0, "audio_stg_scale": 0.0, "modality_scale": 1.0, "audio_modality_scale": 1.0})
-                        if eff_steps == 8:
-                            try:
-                                from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
-                                if "sigmas" in _filter_kwargs_for_callable(pipe.__call__, {"sigmas": []}):
-                                    raw_kw["sigmas"] = list(DISTILLED_SIGMA_VALUES)
-                                else:
+                else:
+                    prep_fn = globals().get("_prepare_diffusers_video_pipe")
+                    active_pipe = prep_fn(pipe, cls_name, low_id, first_img, last_img) if callable(prep_fn) else pipe
+                    raw_kw: Dict[str, Any] = {"prompt": eff_prompt}
+                    if cls_name == "LTX2Pipeline" or "ltx-2" in low_id:
+                        actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "frame_rate": float(req.fps)})
+                        if any(tok in low_id for tok in ("ltx-2.5", "distilled")):
+                            g_val = float(req.guidance_scale) if req.guidance_scale is not None else 1.0
+                            raw_kw.update({"guidance_scale": g_val, "audio_guidance_scale": g_val, "stg_scale": 0.0, "audio_stg_scale": 0.0, "modality_scale": 1.0, "audio_modality_scale": 1.0})
+                            if eff_steps == 8:
+                                try:
+                                    from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
+                                    if "sigmas" in _filter_kwargs_for_callable(active_pipe.__call__, {"sigmas": []}):
+                                        raw_kw["sigmas"] = list(DISTILLED_SIGMA_VALUES)
+                                    else:
+                                        raw_kw["num_inference_steps"] = eff_steps
+                                except Exception:
                                     raw_kw["num_inference_steps"] = eff_steps
-                            except Exception:
+                            else:
                                 raw_kw["num_inference_steps"] = eff_steps
                         else:
                             raw_kw["num_inference_steps"] = eff_steps
-                    else:
-                        raw_kw["num_inference_steps"] = eff_steps
+                            if req.guidance_scale is not None:
+                                raw_kw["guidance_scale"] = float(req.guidance_scale)
+                            if neg:
+                                raw_kw["negative_prompt"] = neg
+                    elif cls_name == "LTXPipeline" or ("ltx-video" in low_id and "ltx-2" not in low_id):
+                        actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
                         if req.guidance_scale is not None:
                             raw_kw["guidance_scale"] = float(req.guidance_scale)
                         if neg:
                             raw_kw["negative_prompt"] = neg
+                    elif cls_name == "Kandinsky5T2VPipeline" or "kandinsky-5" in low_id:
+                        actual_frames = _align_mod_plus_one(req_frames, 4, 9, 121)
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps,
+                                       "guidance_scale": float(req.guidance_scale) if req.guidance_scale is not None else 5.0})
+                        if neg:
+                            raw_kw["negative_prompt"] = neg
+                    elif cls_name == "HeliosPyramidPipeline" or "helios" in low_id:
+                        actual_frames = _align_mod_plus_one(req_frames, 4, 9, 241)
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 640, 384, 16, lo=256, hi=1280)
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
+                    elif cls_name == "WanPipeline" or "wan2." in low_id:
+                        actual_frames = _align_mod_plus_one(req_frames, 4, 9, 161)
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 832, 480, 16, lo=256, hi=1280)
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
+                        if req.guidance_scale is not None:
+                            raw_kw["guidance_scale"] = float(req.guidance_scale)
+                        if neg:
+                            raw_kw["negative_prompt"] = neg
+                    else:
+                        actual_frames = req_frames
+                        w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 16, lo=256, hi=2048)
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
+                        if req.guidance_scale is not None:
+                            raw_kw["guidance_scale"] = float(req.guidance_scale)
+                        if neg:
+                            raw_kw["negative_prompt"] = neg
+                    if first_img is not None:
+                        raw_kw["image"] = first_img
+                    if last_img is not None:
+                        raw_kw["last_image"] = last_img
                     if vid_gen is not None:
                         raw_kw["generator"] = vid_gen
                     if step_cb is not None:
                         raw_kw["callback_on_step_end"] = step_cb
-                    out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
+                    out = active_pipe(**_filter_kwargs_for_callable(active_pipe.__call__, raw_kw))
                     frames = _extract_video_frames(out)
-                    audio_track = _norm_audio_track(getattr(out, "audio", None))
-                    voc_cfg = getattr(getattr(pipe, "vocoder", None), "config", None)
-                    audio_sr = _parse_audio_sr(getattr(voc_cfg, "output_sampling_rate", None), 24000)
-                elif cls_name == "LTXPipeline" or ("ltx-video" in low_id and "ltx-2" not in low_id):
-                    actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                    raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
-                    if req.guidance_scale is not None:
-                        raw_kw["guidance_scale"] = float(req.guidance_scale)
-                    if neg:
-                        raw_kw["negative_prompt"] = neg
-                    if vid_gen is not None:
-                        raw_kw["generator"] = vid_gen
-                    if step_cb is not None:
-                        raw_kw["callback_on_step_end"] = step_cb
-                    out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                    frames = _extract_video_frames(out)
-                elif cls_name == "Kandinsky5T2VPipeline" or "kandinsky-5" in low_id:
-                    actual_frames = _align_mod_plus_one(req_frames, 4, 9, 121)
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                    raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps,
-                              "guidance_scale": float(req.guidance_scale) if req.guidance_scale is not None else 5.0}
-                    if neg:
-                        raw_kw["negative_prompt"] = neg
-                    if vid_gen is not None:
-                        raw_kw["generator"] = vid_gen
-                    if step_cb is not None:
-                        raw_kw["callback_on_step_end"] = step_cb
-                    out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                    frames = _extract_video_frames(out)
-                elif cls_name == "HeliosPyramidPipeline" or "helios" in low_id:
-                    actual_frames = _align_mod_plus_one(req_frames, 4, 9, 241)
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 640, 384, 16, lo=256, hi=1280)
-                    raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
-                    if vid_gen is not None:
-                        raw_kw["generator"] = vid_gen
-                    if step_cb is not None:
-                        raw_kw["callback_on_step_end"] = step_cb
-                    out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                    frames = _extract_video_frames(out)
-                elif cls_name == "WanPipeline" or "wan2." in low_id:
-                    actual_frames = _align_mod_plus_one(req_frames, 4, 9, 161)
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 832, 480, 16, lo=256, hi=1280)
-                    raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
-                    if req.guidance_scale is not None:
-                        raw_kw["guidance_scale"] = float(req.guidance_scale)
-                    if neg:
-                        raw_kw["negative_prompt"] = neg
-                    if vid_gen is not None:
-                        raw_kw["generator"] = vid_gen
-                    if step_cb is not None:
-                        raw_kw["callback_on_step_end"] = step_cb
-                    out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                    frames = _extract_video_frames(out)
-                else:
-                    actual_frames = req_frames
-                    w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 16, lo=256, hi=2048)
-                    raw_kw = {"prompt": req.prompt, "num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps}
-                    if req.guidance_scale is not None:
-                        raw_kw["guidance_scale"] = float(req.guidance_scale)
-                    if neg:
-                        raw_kw["negative_prompt"] = neg
-                    if vid_gen is not None:
-                        raw_kw["generator"] = vid_gen
-                    if step_cb is not None:
-                        raw_kw["callback_on_step_end"] = step_cb
-                    out = pipe(**_filter_kwargs_for_callable(pipe.__call__, raw_kw))
-                    frames = _extract_video_frames(out)
+                    if cls_name == "LTX2Pipeline" or "ltx-2" in low_id:
+                        audio_track = _norm_audio_track(getattr(out, "audio", None))
+                        voc_cfg = getattr(getattr(active_pipe, "vocoder", None), "config", None)
+                        audio_sr = _parse_audio_sr(getattr(voc_cfg, "output_sampling_rate", None), 24000)
         if run_control is not None:
             run_control.check()
 
@@ -371,7 +380,15 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
         entry["video_path"] = saved_path
     if drop_flag:
         entry["audio_dropped"] = True
-    return {
+    enhanced_out = eff_prompt if (eff_prompt and eff_prompt != orig_prompt) else ""
+    if not rewrite_mode and req_enhance is not None:
+        rewrite_mode = "off" if req_enhance is False else "skipped"
+    emit_rewrite_meta = bool(rewrite_mode) or bool(enhanced_out)
+    if run_control is not None and emit_rewrite_meta:
+        run_control.original_prompt = orig_prompt
+        run_control.enhanced_prompt = enhanced_out
+        run_control.prompt_rewrite_mode = rewrite_mode
+    resp: Dict[str, Any] = {
         "id": f"vid-{uuid.uuid4().hex[:12]}",
         "object": "video.generation",
         "created": int(time.time()),
@@ -379,3 +396,9 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
         "status": "completed",
         "data": [entry],
     }
+    if emit_rewrite_meta:
+        resp["original_prompt"] = orig_prompt
+        resp["prompt_rewrite_mode"] = rewrite_mode
+        if enhanced_out:
+            resp["enhanced_prompt"] = enhanced_out
+    return resp

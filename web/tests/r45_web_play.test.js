@@ -89,6 +89,7 @@ function loadTs(rel, imports = {}, globals = {}) {
 const audioCapsMod = loadTs("features/playground/audioCapabilities.ts", {
   "./kokoroSpeakers": loadTs("features/playground/kokoroSpeakers.ts")
 });
+const videoCapsMod = loadTs("features/playground/videoCapabilities.ts");
 
 function loadSfcSetup(rel, extraExportNames, imports = {}, globals = {}) {
   const raw = readSrc(rel);
@@ -1052,7 +1053,8 @@ test("P2-11（音频与视频）：音频内置模型忽略回填与发送 respo
         "@/shared/utils/friendlyErrors": { translateHttpError: () => "err", translateNetworkError: (e) => String(e) },
         "./archiveResult": { archiveNodeId: () => undefined },
         "./downloadName": { buildReadableDownloadName: () => "v.mp4" },
-        "./errorGuidance": errorGuidanceMod
+        "./errorGuidance": errorGuidanceMod,
+        "./videoCapabilities": videoCapsMod
       },
       {
         window: { setInterval: () => 1, clearInterval: () => {} },

@@ -20,6 +20,7 @@ import {
 const audioCaps = loadTs("features/playground/audioCapabilities.ts", {
   "./kokoroSpeakers": loadTs("features/playground/kokoroSpeakers.ts")
 });
+const videoCaps = loadTs("features/playground/videoCapabilities.ts");
 
 const readRepo = (rel) => readFileSync(new URL("../../" + rel, import.meta.url), "utf8");
 
@@ -571,7 +572,8 @@ test("S90-05：VideoPanel 优先异步建单+SSE 进度+直连 MP4、支持远�
           "@/shared/utils/friendlyErrors": { translateHttpError: (_s, _p, r) => r, translateNetworkError: (e) => String(e) },
           "./archiveResult": { archiveNodeId: () => undefined },
           "./downloadName": { buildReadableDownloadName: () => "video.mp4" },
-          "./errorGuidance": errorGuidance
+          "./errorGuidance": errorGuidance,
+          "./videoCapabilities": videoCaps
         },
         {
           URL: { createObjectURL: () => "blob:sync-mp4", revokeObjectURL() {} },
@@ -920,10 +922,10 @@ test("S90-07：TranscriptionPanel 支持 JSON/SRT/VTT/verbose_json 四格式切�
 });
 
 // =========================================================================
-// 8. 全站 136 款 / 13 份清单 / 56 份脚本计数一致性守卫（含防 130 款旧文案回退）
+// 8. 全站 136 款 / 13 份清单 / 57 份脚本计数一致性守卫（含防 130 款旧文案回退）
 // =========================================================================
 
-test("S90-08：全站 5 份界面、4 份核心文档与测试全面同步 136 款 / 13 份清单 / 56 份脚本且零残留 130 款", () => {
+test("S90-08：全站 5 份界面、4 份核心文档与测试全面同步 136 款 / 13 份清单 / 57 份脚本且零残留 130 款", () => {
   for (const rel of [
     "features/auth/LoginPage.vue",
     "features/onboarding/CommandPaletteModal.vue",
@@ -955,7 +957,7 @@ test("S90-08：全站 5 份界面、4 份核心文档与测试全面同步 136 �
   assert.match(arch, /`llm`\s*37、`uncensored`\s*33、`image`\s*25、`video`\s*11、`audio`\s*30/);
 
   const handoff = readRepo("docs/DEVELOPER_HANDOFF.md");
-  assert.match(handoff, /共\s*56\s*份脚本/);
+  assert.match(handoff, /共\s*57\s*份脚本/);
   assert.match(handoff, /\*\*136 款\*\*/);
   assert.match(handoff, /共\s*13\s*份\s*YAML\s*清单/);
   assert.match(handoff, /audio_l4_plus\.yaml/);

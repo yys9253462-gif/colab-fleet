@@ -344,6 +344,7 @@ func MultimodalServerSource() string {
 		mustReadAsset("multimodal_pipelines.py"),
 		mustReadAsset("multimodal_image_jobs.py"),
 		mustReadAsset("multimodal_video_jobs.py"),
+		mustReadAsset("multimodal_video_i2v.py"),
 		mustReadAsset("multimodal_video_infer.py"),
 		mustReadAsset("multimodal_video_image.py"),
 		mustReadAsset("multimodal_voices.py"),

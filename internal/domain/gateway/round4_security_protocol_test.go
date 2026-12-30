@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -260,11 +261,12 @@ func TestRateLimit429RetryAfterHeaderAndKeyIDAudit(t *testing.T) {
 	}
 }
 
-// TestPostV1EndpointsPayloadTooLarge413 验证全部 6 个 JSON POST 数据面与 multipart 音频转写超限时优雅返回标准 413。
+// TestPostV1EndpointsPayloadTooLarge413 验证非视频 JSON 接口严守 4 MiB 413 上限、视频双接口放行 >4 MiB 且 <=32 MiB 并拦截 >32 MiB 返 413，以及 multipart 音频转写超限返 413。
 func TestPostV1EndpointsPayloadTooLarge413(t *testing.T) {
 	ctx := context.Background()
 	store := openRound4GatewayStore(t, "gw_r4_413.db")
 	svc := gateway.NewService(store, gateway.WithDefaultMode(core.ModeSimulation))
+	t.Cleanup(func() { svc.Close() })
 	keyRes, err := svc.CreateKey(ctx, gateway.GatewayKeyCreateInput{
 		Name:         "超大包 413 压测密钥",
 		Scopes:       []string{"chat", "messages", "embeddings", "images", "videos", "audio"},
@@ -274,10 +276,27 @@ func TestPostV1EndpointsPayloadTooLarge413(t *testing.T) {
 		t.Fatalf("签发测试密钥失败: %v", err)
 	}
 
+	// 种一条演练模式视频部署，验证合法 >4 MiB 且 <=32 MiB 的图生视频载荷能够放行。
+	now := core.UTCNowISO()
+	if _, err := store.SQL.Exec(`INSERT INTO pool_nodes (
+		id, name, source_type, gpu_type, vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
+		gpu_util_percent, cu_per_hour, status, mode, verified_stopped, endpoint_url, last_heartbeat_at, created_at, updated_at
+	) VALUES ('n-r4-vid-sim', '演练视频节点', 'colab', 'G4-Blackwell-96GB', 96, 10, 195, 20, 10, 12.35, 'running', 'simulation', 0, 'http://127.0.0.1:18099', ?, ?, ?)`,
+		now, now, now); err != nil {
+		t.Fatalf("写入演练视频节点失败: %v", err)
+	}
+	if _, err := store.SQL.Exec(`INSERT INTO recipe_deployments (
+		id, recipe_id, recipe_name, node_id, node_name, status, access_url, model_name,
+		gateway_base_url, gateway_endpoint_url, gateway_protocol, mode, created_at
+	) VALUES ('dep-r4-vid-sim', 'model-minimax-h3', 'MiniMax-H3', 'n-r4-vid-sim', '演练视频节点', 'running', 'http://127.0.0.1:18099', 'MiniMaxAI/MiniMax-H3', 'http://127.0.0.1:18099', 'http://127.0.0.1:18099', 'openai-video', 'simulation', ?)`,
+		now); err != nil {
+		t.Fatalf("写入演练视频部署失败: %v", err)
+	}
+
 	router := chi.NewRouter()
 	gateway.MountV1Routes(router, svc)
 
-	// 构造 4 MiB + 128 KiB 超限 JSON
+	// 1. 构造 4 MiB + 128 KiB 超限 JSON，确认全部 5 个非视频接口仍严守 4 MiB 上限返回 413。
 	oversizedPad := strings.Repeat("a", 4*1024*1024+128*1024)
 	bigJSON := []byte(`{"model":"test","pad":"` + oversizedPad + `"}`)
 
@@ -289,7 +308,6 @@ func TestPostV1EndpointsPayloadTooLarge413(t *testing.T) {
 		{"/v1/messages", true},
 		{"/v1/embeddings", false},
 		{"/v1/images/generations", false},
-		{"/v1/videos/generations", false},
 		{"/v1/audio/speech", false},
 	}
 	for _, ep := range jsonEndpoints {
@@ -318,6 +336,56 @@ func TestPostV1EndpointsPayloadTooLarge413(t *testing.T) {
 			if inner["code"] != "payload_too_large" {
 				t.Fatalf("OpenAI %s 413 错误码应为 payload_too_large，实际 %+v", ep.path, errObj)
 			}
+		}
+	}
+
+	// 2. 验证视频同步与异步接口放行合法 >4 MiB 且 <=32 MiB 请求体（约 4.7 MiB 内联 PNG 参考图）。
+	rawPNG := make([]byte, 3500*1024)
+	copy(rawPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	validMediumVideoBody, err := json.Marshal(map[string]any{
+		"model":     "MiniMaxAI/MiniMax-H3",
+		"prompt":    "海面日出航拍",
+		"image_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG),
+	})
+	if err != nil || len(validMediumVideoBody) <= 4*1024*1024 || len(validMediumVideoBody) > 32*1024*1024 {
+		t.Fatalf("测试视频载荷体积应位于 (4 MiB, 32 MiB]，实际 %d 字节 err=%v", len(validMediumVideoBody), err)
+	}
+	for _, tc := range []struct {
+		path     string
+		wantCode int
+	}{
+		{"/v1/videos/generations", http.StatusOK},
+		{"/v1/videos/jobs", http.StatusAccepted},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(validMediumVideoBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+keyRes.RawKey)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("POST %s 合法 >4 MiB 且 <=32 MiB 视频载荷应返 %d，实际 %d body=%s", tc.path, tc.wantCode, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. 验证视频同步与异步接口拦截 >32 MiB（32 MiB + 128 KiB）超限载荷返回 413。
+	oversizedVideoPad := strings.Repeat("b", 32*1024*1024+128*1024)
+	bigVideoJSON := []byte(`{"model":"MiniMaxAI/MiniMax-H3","pad":"` + oversizedVideoPad + `"}`)
+	for _, path := range []string{"/v1/videos/generations", "/v1/videos/jobs"} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(bigVideoJSON))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+keyRes.RawKey)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s 超 32 MiB 载荷应返 413 Payload Too Large，实际 %d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var errObj map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &errObj); err != nil {
+			t.Fatalf("POST %s 的 413 响应不是合法 JSON: %v", path, err)
+		}
+		inner, _ := errObj["error"].(map[string]any)
+		if inner["code"] != "payload_too_large" {
+			t.Fatalf("POST %s 413 错误码应为 payload_too_large，实际 %+v", path, errObj)
 		}
 	}
 

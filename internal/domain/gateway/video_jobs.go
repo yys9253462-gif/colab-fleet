@@ -28,7 +28,7 @@ const (
 	defaultVideoFileCacheMaxBytes  int64 = 512 << 20 // 512 MiB 磁盘落盘视频暂存配额上限（不占进程堆内存）
 	defaultVideoSingleFileMaxBytes int64 = 128 << 20 // 128 MiB 单段视频文件上限
 	defaultVideoFileTTL                  = 30 * time.Minute
-	defaultVideoQueuedBytes        int64 = 16 << 20 // 16 MiB 排队请求参数内存上限
+	defaultVideoQueuedBytes        int64 = 64 << 20 // 64 MiB 排队请求参数内存上限（适配首尾双帧内联参考图异步队列）
 	defaultVideoJobRetainedBytes   int64 = 8 << 20  // 8 MiB 轻量化元信息结果上限（不含 Base64，零内存膨胀）
 	defaultVideoJobQueueMax              = 16
 	defaultVideoJobWorkers               = 2
@@ -249,52 +249,60 @@ func (st *videoFileStore) close() {
 
 // VideoJobSnapshot 表示对外暴露的视频异步长任务实时状态快照（供轮询与 SSE 推送共用）。
 type VideoJobSnapshot struct {
-	JobID         string          `json:"job_id"`
-	Model         string          `json:"model"`
-	Status        string          `json:"status"` // queued | running | cancelling | completed | failed | cancelled | uncertain
-	Stage         string          `json:"stage"`
-	Progress      int             `json:"progress"`
-	QueuePosition int             `json:"queue_position"`
-	NodeID        string          `json:"node_id,omitempty"`
-	VideoURL      string          `json:"video_url,omitempty"`
-	Error         string          `json:"error,omitempty"`
-	ErrorCode     string          `json:"error_code,omitempty"`
-	ElapsedMS     int64           `json:"elapsed_ms"`
-	CreatedAt     string          `json:"created_at"`
-	UpdatedAt     string          `json:"updated_at"`
-	StatusURL     string          `json:"status_url"`
-	EventsURL     string          `json:"events_url"`
-	CancelURL     string          `json:"cancel_url"`
-	Result        json.RawMessage `json:"result,omitempty"`
+	JobID             string          `json:"job_id"`
+	Model             string          `json:"model"`
+	Status            string          `json:"status"` // queued | running | cancelling | completed | failed | cancelled | uncertain
+	Stage             string          `json:"stage"`
+	Progress          int             `json:"progress"`
+	QueuePosition     int             `json:"queue_position"`
+	NodeID            string          `json:"node_id,omitempty"`
+	VideoURL          string          `json:"video_url,omitempty"`
+	OriginalPrompt    string          `json:"original_prompt,omitempty"`
+	EnhancedPrompt    string          `json:"enhanced_prompt,omitempty"`
+	PromptRewriteMode string          `json:"prompt_rewrite_mode,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	ErrorCode         string          `json:"error_code,omitempty"`
+	ElapsedMS         int64           `json:"elapsed_ms"`
+	CreatedAt         string          `json:"created_at"`
+	UpdatedAt         string          `json:"updated_at"`
+	StatusURL         string          `json:"status_url"`
+	EventsURL         string          `json:"events_url"`
+	CancelURL         string          `json:"cancel_url"`
+	Result            json.RawMessage `json:"result,omitempty"`
 }
 
 type videoJobRecord struct {
-	mu             sync.Mutex
-	id             string
-	keyID          string
-	keyHash        string
-	strategy       string
-	payloadBytes   int64
-	resultBytes    int64
-	dispatchTarget *RouteTarget
-	videoFiles     *videoFileStore
-	model          string
-	mode           core.RuntimeMode
-	payload        map[string]any
-	timeout        time.Duration
-	status         string
-	stage          string
-	progress       int
-	queuePosition  int
-	nodeID         string
-	videoURL       string
-	errText        string
-	errCode        string
-	resultBody     []byte
-	createdAt      time.Time
-	updatedAt      time.Time
-	cancel         context.CancelFunc
-	subs           map[chan VideoJobSnapshot]struct{}
+	mu                sync.Mutex
+	id                string
+	keyID             string
+	keyHash           string
+	strategy          string
+	payloadBytes      int64
+	resultBytes       int64
+	dispatchTarget    *RouteTarget
+	videoFiles        *videoFileStore
+	model             string
+	mode              core.RuntimeMode
+	payload           map[string]any
+	hasFirstFrame     bool
+	hasLastFrame      bool
+	timeout           time.Duration
+	status            string
+	stage             string
+	progress          int
+	queuePosition     int
+	nodeID            string
+	videoURL          string
+	originalPrompt    string
+	enhancedPrompt    string
+	promptRewriteMode string
+	errText           string
+	errCode           string
+	resultBody        []byte
+	createdAt         time.Time
+	updatedAt         time.Time
+	cancel            context.CancelFunc
+	subs              map[chan VideoJobSnapshot]struct{}
 }
 
 func videoJobTerminalStatus(status string) bool {
@@ -332,22 +340,25 @@ func videoFileReferencePresent(files *videoFileStore, videoURL string) bool {
 
 func (j *videoJobRecord) snapshotLocked() VideoJobSnapshot {
 	snap := VideoJobSnapshot{
-		JobID:         j.id,
-		Model:         j.model,
-		Status:        j.status,
-		Stage:         j.stage,
-		Progress:      j.progress,
-		QueuePosition: j.queuePosition,
-		NodeID:        j.nodeID,
-		VideoURL:      j.videoURL,
-		Error:         j.errText,
-		ErrorCode:     j.errCode,
-		ElapsedMS:     max(int64(0), time.Since(j.createdAt).Milliseconds()),
-		CreatedAt:     j.createdAt.UTC().Format(time.RFC3339),
-		UpdatedAt:     j.updatedAt.UTC().Format(time.RFC3339),
-		StatusURL:     "/v1/videos/jobs/" + j.id,
-		EventsURL:     "/v1/videos/jobs/" + j.id + "/events",
-		CancelURL:     "/v1/videos/jobs/" + j.id + "/cancel",
+		JobID:             j.id,
+		Model:             j.model,
+		Status:            j.status,
+		Stage:             j.stage,
+		Progress:          j.progress,
+		QueuePosition:     j.queuePosition,
+		NodeID:            j.nodeID,
+		VideoURL:          j.videoURL,
+		OriginalPrompt:    j.originalPrompt,
+		EnhancedPrompt:    j.enhancedPrompt,
+		PromptRewriteMode: j.promptRewriteMode,
+		Error:             j.errText,
+		ErrorCode:         j.errCode,
+		ElapsedMS:         max(int64(0), time.Since(j.createdAt).Milliseconds()),
+		CreatedAt:         j.createdAt.UTC().Format(time.RFC3339),
+		UpdatedAt:         j.updatedAt.UTC().Format(time.RFC3339),
+		StatusURL:         "/v1/videos/jobs/" + j.id,
+		EventsURL:         "/v1/videos/jobs/" + j.id + "/events",
+		CancelURL:         "/v1/videos/jobs/" + j.id + "/cancel",
 	}
 	if j.status == "completed" && len(j.resultBody) > 0 {
 		if j.videoURL != "" && j.videoFiles != nil && !videoFileReferencePresent(j.videoFiles, j.videoURL) {
@@ -750,6 +761,9 @@ func (m *videoJobManager) runJob(j *videoJobRecord) {
 	m.releasePayload(j)
 	j.nodeID = out.nodeID
 	j.videoURL = out.videoURL
+	j.originalPrompt = out.originalPrompt
+	j.enhancedPrompt = out.enhancedPrompt
+	j.promptRewriteMode = out.promptRewriteMode
 	j.updatedAt = now
 	j.errCode = out.errCode
 	j.errText = out.errMsg
@@ -798,13 +812,49 @@ func (m *videoJobManager) runJob(j *videoJobRecord) {
 }
 
 type videoExecutionResult struct {
-	body      []byte
-	videoURL  string
-	nodeID    string
-	errCode   string
-	errMsg    string
-	code      int
-	uncertain bool
+	body              []byte
+	videoURL          string
+	originalPrompt    string
+	enhancedPrompt    string
+	promptRewriteMode string
+	nodeID            string
+	errCode           string
+	errMsg            string
+	code              int
+	uncertain         bool
+}
+
+// sanitizeVideoPromptMetaField 清洗并校验视频提示词改写元数据文本，杜绝任何内联 data: 媒体 Base64 意外泄漏至任务快照。
+func sanitizeVideoPromptMetaField(raw any) string {
+	s, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	if strings.Contains(low, "data:image/") || strings.Contains(low, "data:video/") || strings.Contains(low, "data:audio/") {
+		return ""
+	}
+	return trimmed
+}
+
+// extractVideoPromptRewriteMeta 从上游视频 JSON 响应顶层提取原始提示词、改写后提示词与改写模式元数据。
+func extractVideoPromptRewriteMeta(rawBody []byte) (originalPrompt, enhancedPrompt, rewriteMode string) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", "", ""
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(trimmed, &doc); err != nil || doc == nil {
+		return "", "", ""
+	}
+	originalPrompt = sanitizeVideoPromptMetaField(doc["original_prompt"])
+	enhancedPrompt = sanitizeVideoPromptMetaField(doc["enhanced_prompt"])
+	rewriteMode = sanitizeVideoPromptMetaField(doc["prompt_rewrite_mode"])
+	return originalPrompt, enhancedPrompt, rewriteMode
 }
 
 func prepareVideoForward(payload map[string]any, target RouteTarget) map[string]any {
@@ -853,6 +903,14 @@ func (s *Service) rewriteVideoBodyToFileURL(rawBody []byte, respCT string) ([]by
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return rawBody, "", false
 	}
+	// 纵深防泄漏：若上游意外回显输入参考图字段（可能含原始图片 Base64），在落入任务快照 result 前强制剥离。
+	strippedRef := false
+	for _, refKey := range []string{"image_url", "image", "last_image_url", "last_image"} {
+		if _, exists := doc[refKey]; exists {
+			delete(doc, refKey)
+			strippedRef = true
+		}
+	}
 	dataList, ok := doc["data"].([]any)
 	if !ok || len(dataList) == 0 {
 		return rawBody, "", false
@@ -863,6 +921,12 @@ func (s *Service) rewriteVideoBodyToFileURL(rawBody []byte, respCT string) ([]by
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
+		}
+		for _, refKey := range []string{"image_url", "image", "last_image_url", "last_image"} {
+			if _, exists := m[refKey]; exists {
+				delete(m, refKey)
+				strippedRef = true
+			}
 		}
 		var b64Raw string
 		if sVal, ok := m["b64_json"].(string); ok && strings.TrimSpace(sVal) != "" {
@@ -896,7 +960,7 @@ func (s *Service) rewriteVideoBodyToFileURL(rawBody []byte, respCT string) ([]by
 		}
 		rewrittenAny = true
 	}
-	if !rewrittenAny {
+	if !rewrittenAny && !strippedRef {
 		return rawBody, firstURL, firstURL != ""
 	}
 	doc["data"] = dataList
@@ -904,7 +968,7 @@ func (s *Service) rewriteVideoBodyToFileURL(rawBody []byte, respCT string) ([]by
 	if err != nil {
 		return rawBody, "", false
 	}
-	return out, firstURL, true
+	return out, firstURL, firstURL != "" || rewrittenAny
 }
 
 func (s *Service) executeVideoGeneration(ctx context.Context, j *videoJobRecord) videoExecutionResult {
@@ -975,6 +1039,15 @@ func (s *Service) executeVideoGeneration(ctx context.Context, j *videoJobRecord)
 			return cancelled(nil)
 		}
 		return fail(http.StatusServiceUnavailable, "route_error", rErr.Error(), "")
+	}
+	targets, cErr = compatibleVideoTargets(targets, j.hasFirstFrame, j.hasLastFrame)
+	if cErr != nil {
+		errCode := "video_image_unsupported"
+		var ve *videoValidationError
+		if errors.As(cErr, &ve) && ve.Code != "" {
+			errCode = ve.Code
+		}
+		return fail(http.StatusUnprocessableEntity, errCode, cErr.Error(), "")
 	}
 
 	if j.mode == core.ModeSimulation {
@@ -1078,7 +1151,16 @@ func (s *Service) executeVideoGeneration(ctx context.Context, j *videoJobRecord)
 			if !stored {
 				return fail(http.StatusBadGateway, "invalid_video_artifact", "上游返回的视频数据无法解析为安全视频文件", target.NodeID)
 			}
-			return videoExecutionResult{body: rewritten, videoURL: videoURL, nodeID: target.NodeID, code: http.StatusOK}
+			origPrompt, enhPrompt, rwMode := extractVideoPromptRewriteMeta(rewritten)
+			return videoExecutionResult{
+				body:              rewritten,
+				videoURL:          videoURL,
+				originalPrompt:    origPrompt,
+				enhancedPrompt:    enhPrompt,
+				promptRewriteMode: rwMode,
+				nodeID:            target.NodeID,
+				code:              http.StatusOK,
+			}
 		}
 		if ctx.Err() != nil {
 			s.releaseCircuitProbe(cbTok)
@@ -1213,7 +1295,7 @@ func (s *Service) handleCreateVideoJob(w http.ResponseWriter, r *http.Request) {
 	if r == nil {
 		return
 	}
-	payload, err := readJSONMapUseNumber(w, r)
+	payload, err := readVideoJSONMap(w, r)
 	if err != nil {
 		writeJSONBodyReadError(w, "openai", err)
 		return
@@ -1241,6 +1323,15 @@ func (s *Service) submitAsyncVideoJob(w http.ResponseWriter, r *http.Request, ke
 		return
 	}
 	r = r.WithContext(withSampledMode(r.Context(), mode))
+	videoMedia, vErr := normalizeAndValidateVideoPayload(payload)
+	if vErr != nil {
+		code := writeVideoValidationError(w, vErr)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-video", Model: modelName, KeyID: key.ID, RoutingStrategy: cfg.RoutingStrategy,
+			StatusCode: code, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: vErr.Error(),
+		})
+		return
+	}
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "video", key.AllowedModels)
 	if rErr != nil {
 		if rErr == ErrModelNotAllowed {
@@ -1251,6 +1342,15 @@ func (s *Service) submitAsyncVideoJob(w http.ResponseWriter, r *http.Request, ke
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-video", Model: modelName, KeyID: key.ID, RoutingStrategy: strategy,
 			StatusCode: code, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
+		})
+		return
+	}
+	targets, cErr := compatibleVideoTargets(targets, videoMedia.HasFirstFrame, videoMedia.HasLastFrame)
+	if cErr != nil {
+		code := writeVideoValidationError(w, cErr)
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: "openai-video", Model: modelName, KeyID: key.ID, RoutingStrategy: strategy,
+			StatusCode: code, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cErr.Error(),
 		})
 		return
 	}
@@ -1274,19 +1374,21 @@ func (s *Service) submitAsyncVideoJob(w http.ResponseWriter, r *http.Request, ke
 	}
 	now := time.Now()
 	j := &videoJobRecord{
-		id:        newRandomVideoJobID(),
-		keyID:     key.ID,
-		keyHash:   core.HashToken(strings.TrimSpace(extractGatewayAPIKeyForProtocol(r, "openai-video"))),
-		model:     target.ModelName,
-		mode:      mode,
-		strategy:  strategy,
-		payload:   cloneShallowMap(payload),
-		timeout:   timeout,
-		status:    "queued",
-		stage:     "视频任务已入队等待调度",
-		progress:  5,
-		createdAt: now,
-		updatedAt: now,
+		id:            newRandomVideoJobID(),
+		keyID:         key.ID,
+		keyHash:       core.HashToken(strings.TrimSpace(extractGatewayAPIKeyForProtocol(r, "openai-video"))),
+		model:         target.ModelName,
+		mode:          mode,
+		strategy:      strategy,
+		payload:       cloneShallowMap(payload),
+		hasFirstFrame: videoMedia.HasFirstFrame,
+		hasLastFrame:  videoMedia.HasLastFrame,
+		timeout:       timeout,
+		status:        "queued",
+		stage:         "视频任务已入队等待调度",
+		progress:      5,
+		createdAt:     now,
+		updatedAt:     now,
 	}
 	snap, submitErr := s.videoJobs.submit(j)
 	if submitErr != nil {

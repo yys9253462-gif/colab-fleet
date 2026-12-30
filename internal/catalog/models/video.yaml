@@ -3,7 +3,7 @@ models:
   - id: "model-minimax-h3"
     name: "MiniMax-H3（2026 音画同步视频旗舰）"
     category: "video"
-    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰（当前平台网关仅开放文生音画视频，暂不支持 image_url 参考图或首尾帧），已通过精准分支裁剪跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，坚持 G4 Blackwell 96GB 大卡专属。"
+    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰，原生兼容文生视频与首帧/尾帧参考图（FL2VA/I2VA/L2VA，零额外下载），并支持同卡复用内置 Qwen3-VL 将中文提示词自动改写为三段式英文结构化脚本（零额外显存）；已精准跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，坚持 G4 Blackwell 96GB 大卡专属。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 74
     estimated_disk_gb: 145
@@ -37,7 +37,7 @@ models:
   - id: "model-ltx25-diffusers"
     name: "LTX-2.5 FP8（22B 公开免门控音画视频）"
     category: "video"
-    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（实证 22B 参数，标准 LTX2Pipeline，免 HF_TOKEN），已精准跳过根目录 4 个共 76.64 GB 冗余单文件与样本图，实测仅需下载 66.20 GB，49 帧实测峰值 37.66 GiB，官方 8 步蒸馏，坚持 A100 80GB / G4 96GB 大卡专属。"
+    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（实证 22B 参数，免 HF_TOKEN，零额外下载支持文生与首帧参考图生视频；官方未内置中文改写器，推荐英文提示词），已精准跳过根目录 4 个共 76.64 GB 冗余单文件与样本图，实测仅需下载 66.20 GB，49 帧实测峰值 37.66 GiB，官方 8 步蒸馏，坚持 A100 80GB / G4 96GB 大卡专属。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 39
     estimated_disk_gb: 74
@@ -127,9 +127,9 @@ models:
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan22-ti2v-5b"
-    name: "Wan2.2 TI2V-5B 4步闪电（L4 24GB 轻量文生视频）"
+    name: "Wan2.2 TI2V-5B 4步闪电（L4 24GB 轻量文生与首帧图生）"
     category: "video"
-    description: "阿里通义万相 Apache-2.0 轻量视频引擎升级 ComfyUI 原生 4 步极速路线（当前平台网关仅开放文生视频，暂不支持 image_url 参考图）：主仓 FP16 DiT + INT8 UMT5 + 48 通道专用 Wan2.2 VAE 搭配 FastWan 4 步 LoRA 总重 16.54 GiB，4 步 CFG=1.0 较旧版提速 5~10 倍。"
+    description: "阿里通义万相 Apache-2.0 轻量视频引擎升级 ComfyUI 原生 4 步极速路线，已打通首帧参考图生视频与文生视频（含 Diffusers bf16 回退档，UMT5 原生支持中英文）：主仓 FP16 DiT + INT8 UMT5 + 48 通道专用 Wan2.2 VAE 搭配 FastWan 4 步 LoRA 总重 16.54 GiB，4 步 CFG=1.0 较旧版提速 5~10 倍。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 16.0
     estimated_disk_gb: 20
@@ -221,7 +221,7 @@ models:
   - id: "model-ltx-video-2b"
     name: "LTX-Video 2B 0.9.8 蒸馏（8步极速轻量视频）"
     category: "video"
-    description: "Lightricks LTX-Video 升级至 ComfyUI 原生 0.9.8-distilled 8 步蒸馏整包（5.91 GiB）+ T5-XXL FP8 编码器（4.80 GiB）总重仅 10.71 GiB，固化官方 8 步 sigma 表与 CFG=1.0，49 帧（8k+1 网格）单卡 L4 极速出片。"
+    description: "Lightricks LTX-Video 升级至 ComfyUI 原生 0.9.8-distilled 8 步蒸馏整包（5.91 GiB）+ T5-XXL FP8 编码器（4.80 GiB）总重仅 10.71 GiB，已打通首帧参考图生视频（含 Diffusers bf16 回退档，T5 英文底座推荐英文提示词），固化官方 8 步 sigma 表与 CFG=1.0，49 帧（8k+1 网格）单卡 L4 极速出片。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 12.0
     estimated_disk_gb: 13
@@ -407,7 +407,7 @@ models:
   - id: "model-ltx-video-13b-distilled"
     name: "LTX-Video 13B 0.9.8 FP8 蒸馏（L4 8步高画质）"
     category: "video"
-    description: "Lightricks 免门禁 13B 0.9.8 FP8 蒸馏高画质纯视频旗舰：单文件整包 14.62 GiB 搭配 T5-XXL FP8 编码器 4.80 GiB（总重 19.42 GiB），ComfyUI 原生固化 8 步 sigma 表与 CFG=1.0，支持 49/97 帧（8k+1 网格）24fps，单卡 L4 稳跑高质感短片。"
+    description: "Lightricks 免门禁 13B 0.9.8 FP8 蒸馏高画质视频旗舰：单文件整包 14.62 GiB 搭配 T5-XXL FP8 编码器 4.80 GiB（总重 19.42 GiB），已打通首帧参考图生视频（T5 英文底座推荐英文提示词），ComfyUI 原生固化 8 步 sigma 表与 CFG=1.0，支持 49/97 帧（8k+1 网格）24fps，单卡 L4 稳跑高质感短片。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 18.5
     estimated_disk_gb: 23

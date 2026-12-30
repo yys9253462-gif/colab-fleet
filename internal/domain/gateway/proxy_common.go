@@ -25,7 +25,10 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
-const maxV1JSONBodyBytes = 4 * 1024 * 1024 // 4 MiB 单次推理请求体保护上限
+const (
+	maxV1JSONBodyBytes    = 4 << 20  // 4 MiB 常规单次推理请求体保护上限（守护非视频 /v1/* 接口）
+	maxVideoJSONBodyBytes = 32 << 20 // 32 MiB 视频生成与异步任务请求体保护上限（容纳首尾双帧内联参考图）
+)
 
 // validateRequestModelName 统一校验全部 /v1/* 请求中的 model 字段：
 // 必须为非空字符串、字节长度 <= MaxRequestModelBytes 且不含 NUL（\x00）或控制字符。
@@ -611,16 +614,22 @@ func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
 // readJSONMap 通过标准 http.MaxBytesReader 限制单次 JSON 请求体 <= 4 MiB，超限时显式返回 ErrPayloadTooLarge 以输出 413。
 // 保持 float64 默认解码行为以兼容媒体/音频参数校验调用方。
 func readJSONMap(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
-	return readJSONMapInternal(w, r, false)
+	return readJSONMapWithLimit(w, r, maxV1JSONBodyBytes, false)
 }
 
 // readJSONMapUseNumber 在对话与 Anthropic 入口使用 json.Decoder.UseNumber() 解码，避免超过 53 位的 64 位整数（如雪花 ID）经 float64 舍入丢精度。
 func readJSONMapUseNumber(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
-	return readJSONMapInternal(w, r, true)
+	return readJSONMapWithLimit(w, r, maxV1JSONBodyBytes, true)
 }
 
-func readJSONMapInternal(w http.ResponseWriter, r *http.Request, useNumber bool) (map[string]any, error) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxV1JSONBodyBytes)
+// readVideoJSONMap 仅供视频同步生成（/v1/videos/generations）与视频异步任务（/v1/videos/jobs）使用，
+// 允许携带首尾双帧内联参考图（上限 32 MiB），并启用 UseNumber 保留 64 位随机种子精度。
+func readVideoJSONMap(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
+	return readJSONMapWithLimit(w, r, maxVideoJSONBodyBytes, true)
+}
+
+func readJSONMapWithLimit(w http.ResponseWriter, r *http.Request, maxBytes int64, useNumber bool) (map[string]any, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -1107,9 +1116,16 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 				if ctx == mediaCtxMessageContentBlock && kind == "tool_use" {
 					continue
 				}
-			case "image_url", "audio_url", "video_url", "file_url":
+			case "image_url", "last_image_url", "audio_url", "video_url", "file_url":
 				if elem == nil {
 					continue
+				}
+				// 请求根层级允许空字符串 image_url / last_image_url 交由后续视频参数校验器按未传处理，
+				// 非空字符串与对象值仍严格限定 data: 内联协议以防 SSRF/本地路径读取。
+				if ctx == mediaCtxRoot && (lk == "image_url" || lk == "last_image_url") {
+					if s, ok := elem.(string); ok && strings.TrimSpace(s) == "" {
+						continue
+					}
 				}
 				url := elem
 				if obj, ok := elem.(map[string]any); ok {
@@ -1118,7 +1134,14 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 				if s, ok := url.(string); !ok || !isInlineMediaURL(s) {
 					return false
 				}
-			case "url", "media_url", "image", "input_image", "audio", "input_audio",
+			case "image", "last_image":
+				// 请求根层级（如视频首尾帧别名 image / last_image）或媒体内容块出现非空引用时，严格拦截外链与本地路径。
+				if (ctx == mediaCtxRoot || inMediaBlock) && elem != nil {
+					if !isInlineMediaRefValue(elem) {
+						return false
+					}
+				}
+			case "url", "media_url", "input_image", "audio", "input_audio",
 				"video", "input_video", "file", "input_file", "document",
 				"path", "file_path", "image_path", "video_path":
 				// 媒体内容块（image/input_image/audio/video/file/document 等）或消息内容块上下文中直带外链/路径时强制仅允许 data: 内联数据。

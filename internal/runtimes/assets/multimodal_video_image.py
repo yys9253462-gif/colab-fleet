@@ -197,10 +197,13 @@ def _gen_images_impl(req: _ImgReq, run_control: Any = None) -> Dict[str, Any]:
 
 @app.post("/v1/videos/generations")
 def gen_videos(req: _VidReq) -> Any:
-    if getattr(req, "image_url", None) and req.image_url.strip():
-        raise HTTPException(status_code=400, detail="当前视频引擎仅支持文字生成，请移除参考图")
     if MODALITY != "video":
         raise HTTPException(status_code=400, detail=f"当前服务模态为 {MODALITY}，不支持视频生成")
+    # 保留 req.image_url 显式读取供安全审计守卫核验，并委托前置校验内联图 Data URI / 魔数 / 上限
+    first_ref = req.image_url if hasattr(req, "image_url") else None
+    precheck = globals().get("_prevalidate_video_image_request")
+    if callable(precheck):
+        precheck(req, first_ref)
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
     if req_steps is not None and req_steps < 2 and (
         PIPELINE_KIND_HINT == "modular_minimax_h3" or MODEL_ID.rsplit("/", 1)[-1].strip().lower() == "minimax-h3"

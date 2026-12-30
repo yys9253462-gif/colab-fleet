@@ -939,7 +939,7 @@ func (s *Service) loadActiveDeploymentsWithMetrics(ctx context.Context, needLate
 		        COALESCE(n.cu_per_hour, 0.0), COALESCE(n.account_id, ''), COALESCE(a.cu_balance, 0.0),
 		        COALESCE(d.runtime_tuning_json, '{}'),
 		        COALESCE(d.params_json, '{}'),
-		        COALESCE(r.id, ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''),
+		        COALESCE(NULLIF(r.id, ''), NULLIF(d.recipe_id, ''), ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''),
 		        COALESCE(r.workflow_json, '{}')
 		 FROM recipe_deployments d
 		 INNER JOIN pool_nodes n ON n.id = d.node_id
@@ -985,6 +985,7 @@ func (s *Service) loadActiveDeploymentsWithMetrics(ctx context.Context, needLate
 			continue
 		}
 		t.Modality = protocolToModality(t.GatewayProtocol)
+		t.RecipeID = strings.TrimSpace(recipeID)
 		var wf map[string]any
 		if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
 			_ = json.Unmarshal([]byte(trimmed), &wf)

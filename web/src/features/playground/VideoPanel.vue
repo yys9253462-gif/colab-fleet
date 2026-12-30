@@ -3,12 +3,14 @@ import { modelFetch } from "./modelFetch";
 import ModelMark from "../recipes/ModelMark.vue";
 import PreviewMark from "./PreviewMark.vue";
 import "./playgroundMedia.css";
-// 视频生成试验场面板（Blob 上限 8 段自动淘汰释放、卸载防漏、分级排障补救、直播裸 MP4 与可读命名下载）
+// 视频生成试验场面板（首尾帧参考图安全压缩、内置中文自动改写、改写对比折叠区、Blob 上限 8 段自动淘汰与可读命名下载）
 import { computed, onDeactivated, onBeforeUnmount, ref, watch } from "vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import {
+  ArrowLeftRight,
   Clock,
   Download,
+  ImagePlus,
   KeyRound,
   RefreshCw,
   Rocket,
@@ -16,6 +18,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  UploadCloud,
   X
 } from "lucide-vue-next";
 import { resolveApiUrl } from "@/shared/api/client";
@@ -33,6 +36,29 @@ import {
   sanitizeMediaMime,
   type PlaygroundErrorGuide
 } from "./errorGuidance";
+import {
+  buildVideoFrameOptions,
+  formatVideoRewriteModeLabel,
+  hasChinesePrompt,
+  shouldShowVideoRewriteDetails,
+  videoCapabilities,
+  videoRewriteModeTone
+} from "./videoCapabilities";
+
+interface FrameReferenceImage {
+  /** 标准 data:image/(png|jpeg|webp);base64,... 数据地址（直用于预览与发包，零 Blob 泄漏） */
+  dataUrl: string;
+  /** 原始文件名 */
+  name: string;
+  /** 缩放后像素宽度（无图形上下文时为 0） */
+  width: number;
+  /** 缩放后像素高度（无图形上下文时为 0） */
+  height: number;
+  /** 解码后近似字节体积 */
+  bytes: number;
+  /** 是否在客户端触发过缩放或压缩 */
+  compressed: boolean;
+}
 
 interface VideoOutputItem {
   id: string;
@@ -40,6 +66,11 @@ interface VideoOutputItem {
   isBlob: boolean;
   model: string;
   prompt: string;
+  originalPrompt?: string;
+  enhancedPrompt?: string;
+  promptRewriteMode?: string;
+  hasFirstFrame?: boolean;
+  hasLastFrame?: boolean;
   meta: string;
   asyncStatus?: string;
   taskId?: string;
@@ -51,6 +82,9 @@ interface VideoResultEntry {
   frames?: number;
   fps?: number;
   mime_type?: string;
+  original_prompt?: string;
+  enhanced_prompt?: string;
+  prompt_rewrite_mode?: string;
 }
 
 interface VideoJobSnapshot {
@@ -68,10 +102,16 @@ interface VideoJobSnapshot {
   status_url?: string;
   events_url?: string;
   cancel_url?: string;
+  original_prompt?: string;
+  enhanced_prompt?: string;
+  prompt_rewrite_mode?: string;
   data?: VideoResultEntry[];
   result?: {
     video_url?: string;
     url?: string;
+    original_prompt?: string;
+    enhanced_prompt?: string;
+    prompt_rewrite_mode?: string;
     data?: VideoResultEntry[];
   } | null;
 }
@@ -79,6 +119,15 @@ interface VideoJobSnapshot {
 const MAX_VIDEOS = 8;
 const SAFE_VIDEO_FILE_PATH_RE = /^\/v1\/videos\/files\/[A-Za-z0-9._-]+$/;
 const VIDEO_JOB_TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "uncertain"]);
+
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+const ALLOWED_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
+const MAX_FRAME_EDGE_PX = 1920;
+const SOFT_COMPRESS_BYTES = 8 * 1024 * 1024;
+const MAX_FRAME_BYTES = 10 * 1024 * 1024;
+const MAX_RAW_IMAGE_BYTES = 32 * 1024 * 1024;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 const BASE_FPS_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 16, label: "16 帧/秒" },
@@ -101,6 +150,8 @@ const SAMPLE_PROMPTS = [
 const props = defineProps<{
   model: string;
   apiKey: string;
+  recipeId?: string | null;
+  pipelineKind?: string | null;
   issuingKey?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
 }>();
@@ -119,6 +170,16 @@ const frames = ref<number | null>(null);
 const fps = ref<number | null>(null);
 const steps = ref<number | "">("");
 const resolution = ref("");
+// 内置中文改写开关（仅在 builtinPromptRewrite=true 时显示，默认开启）
+const enhancePromptEnabled = ref(true);
+// 首尾帧参考图状态
+const firstFrameImage = ref<FrameReferenceImage | null>(null);
+const lastFrameImage = ref<FrameReferenceImage | null>(null);
+const activeDropSlot = ref<"first" | "last" | null>(null);
+const imageError = ref("");
+const firstFrameInputRef = ref<HTMLInputElement | null>(null);
+const lastFrameInputRef = ref<HTMLInputElement | null>(null);
+
 const loading = ref(false);
 const elapsedSec = ref(0);
 const activeJobId = ref("");
@@ -132,25 +193,56 @@ const videos = ref<VideoOutputItem[]>([]);
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
 let isUnmounted = false;
+const frameLoadSeq = { first: 0, last: 0 };
 
-const isMiniMaxH3 = computed(() => /minimax[-_]?h3/i.test(props.model || ""));
-const isLtxVideo = computed(() => /\bltx/i.test(props.model || ""));
+const videoCaps = computed(() => videoCapabilities(props.model, props.recipeId, props.pipelineKind));
+const isMiniMaxH3 = computed(() => videoCaps.value.minFrames >= 124);
 const minSteps = computed(() => (isMiniMaxH3.value ? 2 : 1));
-const hasOverride = computed(() => Boolean(frames.value !== null || fps.value !== null || steps.value !== "" || resolution.value));
+const hasOverride = computed(() =>
+  Boolean(
+    frames.value !== null ||
+      fps.value !== null ||
+      steps.value !== "" ||
+      resolution.value ||
+      (videoCaps.value.builtinPromptRewrite && !enhancePromptEnabled.value)
+  )
+);
 
-const frameOptions = computed(() => {
-  // 仅 MiniMax-H3 显示 124 帧起，其余模型按标准 49 / 81 / 97 / 121 帧展示
-  const base = isMiniMaxH3.value ? [124, 192] : [49, 81, 97, 121];
-  if (frames.value !== null && !base.includes(frames.value)) {
-    return [...base, frames.value].sort((a, b) => a - b);
+const frameOptions = computed(() => buildVideoFrameOptions(videoCaps.value, frames.value));
+const frameGridHint = computed(() => videoCaps.value.frameGridHint);
+
+const promptHasChinese = computed(() => hasChinesePrompt(promptText.value));
+const languageBadge = computed(() => {
+  if (videoCaps.value.builtinPromptRewrite) {
+    return {
+      tone: "rewrite" as const,
+      label: "内置中文自动改写（零额外显卡）"
+    };
   }
-  return base;
+  if (videoCaps.value.nativeChinese) {
+    return {
+      tone: "native" as const,
+      label: "原生支持中英文"
+    };
+  }
+  return {
+    tone: "english" as const,
+    label: "推荐英文提示词"
+  };
 });
 
-const frameGridHint = computed(() => {
-  if (isMiniMaxH3.value) return "MiniMax-H3 最低 124 帧（17k+5 时空网格）";
-  if (isLtxVideo.value) return "LTX 系列遵循 8k+1 网格（推荐 49 / 97 / 121 帧）";
-  return "Wan / 混元 / Kandinsky 遵循 4k+1 网格（推荐 49 / 81 / 121 帧）";
+const showEnglishPromptNotice = computed(
+  () => !videoCaps.value.builtinPromptRewrite && !videoCaps.value.nativeChinese && promptHasChinese.value
+);
+
+const videoGenerationMode = computed(() => {
+  if (!videoCaps.value.supportsFirstFrame) return "纯文生";
+  const hasFirst = Boolean(firstFrameImage.value);
+  const hasLast = Boolean(videoCaps.value.supportsLastFrame && lastFrameImage.value);
+  if (hasFirst && hasLast) return "首尾帧过渡";
+  if (hasFirst) return "首帧图生";
+  if (hasLast) return "尾帧图生";
+  return "纯文生";
 });
 
 const fpsOptions = computed(() => {
@@ -169,6 +261,315 @@ const resolutionOptions = computed(() => {
   }
   return list;
 });
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const hasB1 = i + 1 < bytes.length;
+    const hasB2 = i + 2 < bytes.length;
+    const b1 = hasB1 ? bytes[i + 1] : 0;
+    const b2 = hasB2 ? bytes[i + 2] : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    out += BASE64_ALPHABET[(triplet >> 18) & 63];
+    out += BASE64_ALPHABET[(triplet >> 12) & 63];
+    out += hasB1 ? BASE64_ALPHABET[(triplet >> 6) & 63] : "=";
+    out += hasB2 ? BASE64_ALPHABET[triplet & 63] : "=";
+  }
+  return out;
+}
+
+function resolveCanonicalImageMime(file: File): string {
+  const rawMime = (file.type || "").split(";", 1)[0].trim().toLowerCase();
+  if (rawMime === "image/jpg") return "image/jpeg";
+  if (ALLOWED_IMAGE_MIMES.has(rawMime)) return rawMime;
+  const ext = (file.name || "").split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "png") return "image/png";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "webp") return "image/webp";
+  return "";
+}
+
+function isAllowedFrameImageFile(file: File): boolean {
+  const rawMime = (file.type || "").split(";", 1)[0].trim().toLowerCase();
+  const name = (file.name || "").trim();
+  const extOk = ALLOWED_IMAGE_EXT_RE.test(name);
+  if (rawMime) {
+    if (!ALLOWED_IMAGE_MIMES.has(rawMime)) return false;
+    const hasExt = /\.[a-z0-9]{1,10}$/i.test(name);
+    return !hasExt || extOk;
+  }
+  return extOk;
+}
+
+function estimateBase64DataUrlBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) return 0;
+  const b64 = dataUrl.slice(comma + 1).replace(/\s+/g, "");
+  if (!b64) return 0;
+  let padding = 0;
+  if (b64.endsWith("==")) padding = 2;
+  else if (b64.endsWith("=")) padding = 1;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+async function readFileAsDataUrl(file: File, canonicalMime: string): Promise<string> {
+  if (typeof FileReader !== "undefined") {
+    const rawUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+      reader.onerror = () => reject(new Error("读取参考图失败，请重新选择图片"));
+      reader.readAsDataURL(file);
+    });
+    const normalized = rawUrl
+      .replace(/^data:image\/jpg;base64,/i, "data:image/jpeg;base64,")
+      .replace(/^data:(?:application\/octet-stream)?;base64,/i, `data:${canonicalMime};base64,`);
+    if (SAFE_IMAGE_DATA_URL_RE.test(normalized)) {
+      return normalized;
+    }
+    throw new Error("参考图编码格式不受支持，仅允许 PNG / JPEG / WebP 图片");
+  }
+  if (typeof file.arrayBuffer === "function") {
+    const buf = await file.arrayBuffer();
+    const b64 = bytesToBase64(new Uint8Array(buf));
+    return `data:${canonicalMime};base64,${b64}`;
+  }
+  throw new Error("当前环境不支持读取本地参考图");
+}
+
+function loadHtmlImage(dataUrl: string): Promise<HTMLImageElement | null> {
+  if (typeof Image === "undefined" || typeof document === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function renderCompressedDataUrl(
+  img: HTMLImageElement,
+  targetW: number,
+  targetH: number,
+  preferredMime: string
+): { dataUrl: string; width: number; height: number; bytes: number } | null {
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  if (!canvas || typeof canvas.getContext !== "function") return null;
+  const tryDraw = (w: number, h: number, mime: string, quality?: number) => {
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const out = quality !== undefined ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+    if (!SAFE_IMAGE_DATA_URL_RE.test(out)) return null;
+    return { dataUrl: out, width: w, height: h, bytes: estimateBase64DataUrlBytes(out) };
+  };
+
+  const candidates: Array<{ scale: number; mime: string; quality?: number }> = [];
+  if (preferredMime === "image/png") {
+    candidates.push({ scale: 1, mime: "image/png" });
+  }
+  candidates.push(
+    { scale: 1, mime: "image/webp", quality: 0.9 },
+    { scale: 1, mime: "image/jpeg", quality: 0.9 },
+    { scale: 1, mime: "image/jpeg", quality: 0.82 },
+    { scale: 1, mime: "image/jpeg", quality: 0.72 },
+    { scale: 0.75, mime: "image/jpeg", quality: 0.78 },
+    { scale: 0.55, mime: "image/jpeg", quality: 0.72 }
+  );
+
+  let smallest: { dataUrl: string; width: number; height: number; bytes: number } | null = null;
+  for (const cand of candidates) {
+    const w = Math.max(1, Math.round(targetW * cand.scale));
+    const h = Math.max(1, Math.round(targetH * cand.scale));
+    const attempt = tryDraw(w, h, cand.mime, cand.quality);
+    if (!attempt) continue;
+    if (!smallest || attempt.bytes < smallest.bytes) {
+      smallest = attempt;
+    }
+    if (attempt.bytes <= SOFT_COMPRESS_BYTES) {
+      return attempt;
+    }
+  }
+  return smallest;
+}
+
+async function processFrameImageFile(file: File): Promise<FrameReferenceImage> {
+  if (!isAllowedFrameImageFile(file)) {
+    throw new Error("仅支持 PNG / JPEG / WebP 参考图，已拦截不受支持的文件类型");
+  }
+  if (!file.size) {
+    throw new Error("参考图文件为空，请重新选择图片");
+  }
+  if (file.size > MAX_RAW_IMAGE_BYTES) {
+    throw new Error("原始参考图超过 32 MiB，请先压缩或裁剪后再上传");
+  }
+  const canonicalMime = resolveCanonicalImageMime(file);
+  if (!canonicalMime) {
+    throw new Error("无法识别参考图格式，请使用 PNG / JPEG / WebP 图片");
+  }
+
+  const rawDataUrl = await readFileAsDataUrl(file, canonicalMime);
+  const rawBytes = estimateBase64DataUrlBytes(rawDataUrl);
+  const img = await loadHtmlImage(rawDataUrl);
+
+  if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    const maxEdge = Math.max(img.naturalWidth, img.naturalHeight);
+    const needsResize = maxEdge > MAX_FRAME_EDGE_PX;
+    const needsCompress = rawBytes > SOFT_COMPRESS_BYTES;
+    if (needsResize || needsCompress) {
+      const ratio = needsResize ? MAX_FRAME_EDGE_PX / maxEdge : 1;
+      const targetW = Math.max(1, Math.round(img.naturalWidth * ratio));
+      const targetH = Math.max(1, Math.round(img.naturalHeight * ratio));
+      const compressed = renderCompressedDataUrl(img, targetW, targetH, canonicalMime);
+      if (compressed && compressed.bytes <= MAX_FRAME_BYTES) {
+        return {
+          dataUrl: compressed.dataUrl,
+          name: file.name || "参考图",
+          width: compressed.width,
+          height: compressed.height,
+          bytes: compressed.bytes,
+          compressed: true
+        };
+      }
+      throw new Error("参考图压缩后仍超过 10 MiB 安全上限，请换用更小分辨率图片");
+    }
+    if (rawBytes > MAX_FRAME_BYTES) {
+      throw new Error("参考图体积超过 10 MiB 安全上限，请压缩后再上传");
+    }
+    return {
+      dataUrl: rawDataUrl,
+      name: file.name || "参考图",
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      bytes: rawBytes,
+      compressed: false
+    };
+  }
+
+  if (rawBytes > MAX_FRAME_BYTES) {
+    throw new Error("参考图体积超过 10 MiB 安全上限，请压缩后再上传");
+  }
+  return {
+    dataUrl: rawDataUrl,
+    name: file.name || "参考图",
+    width: 0,
+    height: 0,
+    bytes: rawBytes,
+    compressed: false
+  };
+}
+
+async function applyFrameImage(slot: "first" | "last", file?: File | null): Promise<void> {
+  imageError.value = "";
+  if (!file) return;
+  if (slot === "first" && !videoCaps.value.supportsFirstFrame) {
+    imageError.value = "当前模型为纯文生视频，不支持首帧参考图输入";
+    return;
+  }
+  if (slot === "last" && !videoCaps.value.supportsLastFrame) {
+    imageError.value = "当前模型不支持尾帧参考图输入";
+    return;
+  }
+  const token = ++frameLoadSeq[slot];
+  try {
+    const processed = await processFrameImageFile(file);
+    if (isUnmounted || frameLoadSeq[slot] !== token) return;
+    if (slot === "first" && !videoCaps.value.supportsFirstFrame) return;
+    if (slot === "last" && !videoCaps.value.supportsLastFrame) return;
+    if (slot === "first") {
+      firstFrameImage.value = processed;
+    } else {
+      lastFrameImage.value = processed;
+    }
+    if (processed.compressed) {
+      ui.notify(
+        "info",
+        `已自动缩放并压缩${slot === "first" ? "首帧" : "尾帧"}参考图`,
+        `${processed.width}×${processed.height} · ${formatBytes(processed.bytes)}`
+      );
+    }
+  } catch (err) {
+    if (isUnmounted || frameLoadSeq[slot] !== token) return;
+    imageError.value = err instanceof Error ? err.message : "参考图处理失败，请重试";
+    if (slot === "first" && firstFrameInputRef.value) firstFrameInputRef.value.value = "";
+    if (slot === "last" && lastFrameInputRef.value) lastFrameInputRef.value.value = "";
+  }
+}
+
+function chooseFrameFile(slot: "first" | "last", ev: Event): void {
+  const input = ev.target as HTMLInputElement;
+  const selected = input.files?.[0];
+  input.value = "";
+  if (selected) void applyFrameImage(slot, selected);
+}
+
+function clearFrameImage(slot: "first" | "last"): void {
+  frameLoadSeq[slot] += 1;
+  imageError.value = "";
+  if (slot === "first") {
+    firstFrameImage.value = null;
+    if (firstFrameInputRef.value) firstFrameInputRef.value.value = "";
+  } else {
+    lastFrameImage.value = null;
+    if (lastFrameInputRef.value) lastFrameInputRef.value.value = "";
+  }
+}
+
+function swapFrameImages(): void {
+  if (!videoCaps.value.supportsLastFrame) return;
+  if (!firstFrameImage.value && !lastFrameImage.value) return;
+  frameLoadSeq.first += 1;
+  frameLoadSeq.last += 1;
+  imageError.value = "";
+  const prevFirst = firstFrameImage.value;
+  firstFrameImage.value = lastFrameImage.value;
+  lastFrameImage.value = prevFirst;
+  ui.notify("info", "已互换首帧与尾帧参考图");
+}
+
+function handleFrameDrop(slot: "first" | "last", ev: DragEvent): void {
+  activeDropSlot.value = null;
+  const dropped = ev.dataTransfer?.files?.[0];
+  if (dropped) void applyFrameImage(slot, dropped);
+}
+
+function handleFrameDragLeave(slot: "first" | "last"): void {
+  if (activeDropSlot.value === slot) activeDropSlot.value = null;
+}
+
+function handlePasteImage(ev: ClipboardEvent): void {
+  if (!videoCaps.value.supportsFirstFrame) return;
+  const dt = ev.clipboardData;
+  if (!dt) return;
+  let pastedFile: File | null = null;
+  if (dt.files && dt.files.length > 0) {
+    for (const f of Array.from(dt.files)) {
+      if ((f.type || "").toLowerCase().startsWith("image/") || ALLOWED_IMAGE_EXT_RE.test(f.name || "")) {
+        pastedFile = f;
+        break;
+      }
+    }
+  }
+  if (!pastedFile && dt.items) {
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === "file" && (item.type || "").toLowerCase().startsWith("image/")) {
+        pastedFile = item.getAsFile();
+        if (pastedFile) break;
+      }
+    }
+  }
+  if (!pastedFile) return;
+  ev.preventDefault();
+  const targetSlot: "first" | "last" =
+    firstFrameImage.value && videoCaps.value.supportsLastFrame && !lastFrameImage.value ? "last" : "first";
+  void applyFrameImage(targetSlot, pastedFile);
+}
 
 watch(
   () => props.prefillPrompt?.id,
@@ -190,6 +591,9 @@ watch(
       const rawRes = typeof p.params.resolution === "string" ? p.params.resolution.trim().toLowerCase() : "";
       resolution.value =
         BASE_RESOLUTION_OPTIONS.some((o) => o.value === rawRes) || RESOLUTION_PATTERN.test(rawRes) ? rawRes : "";
+      if (videoCaps.value.builtinPromptRewrite) {
+        enhancePromptEnabled.value = p.params.enhance_prompt !== false;
+      }
     }
   },
   { immediate: true }
@@ -200,6 +604,7 @@ watch(
   () => {
     errorGuide.value = null;
     errorText.value = "";
+    imageError.value = "";
   }
 );
 
@@ -208,6 +613,28 @@ watch(
   (next, prev) => {
     if (prev && prev.trim() && next !== prev && (abortCtrl || activeJobId.value)) {
       cancelGenerate();
+    }
+  }
+);
+
+watch(
+  () => [videoCaps.value.supportsFirstFrame, videoCaps.value.supportsLastFrame] as const,
+  ([canFirst, canLast]) => {
+    if (!canFirst && (firstFrameImage.value || lastFrameImage.value)) {
+      frameLoadSeq.first += 1;
+      frameLoadSeq.last += 1;
+      firstFrameImage.value = null;
+      lastFrameImage.value = null;
+      if (firstFrameInputRef.value) firstFrameInputRef.value.value = "";
+      if (lastFrameInputRef.value) lastFrameInputRef.value.value = "";
+      imageError.value = "";
+      ui.notify("info", "当前模型为纯文生视频，已自动清空不兼容的参考图");
+    } else if (!canLast && lastFrameImage.value) {
+      frameLoadSeq.last += 1;
+      lastFrameImage.value = null;
+      if (lastFrameInputRef.value) lastFrameInputRef.value.value = "";
+      imageError.value = "";
+      ui.notify("info", "当前模型不支持尾帧参考图，已自动清空尾帧图片");
     }
   }
 );
@@ -251,6 +678,7 @@ function resetNeutral(): void {
   fps.value = null;
   steps.value = "";
   resolution.value = "";
+  enhancePromptEnabled.value = true;
 }
 
 function reusePrompt(text: string): void {
@@ -323,6 +751,52 @@ function resolvePlayableVideoUrl(rawUrl: string): string {
     return clean;
   }
   return "";
+}
+
+function extractPromptRewriteInfo(
+  source: {
+    original_prompt?: string;
+    enhanced_prompt?: string;
+    prompt_rewrite_mode?: string;
+    data?: VideoResultEntry[];
+    result?: {
+      original_prompt?: string;
+      enhanced_prompt?: string;
+      prompt_rewrite_mode?: string;
+      data?: VideoResultEntry[];
+    } | null;
+  },
+  fallbackPrompt: string
+): {
+  originalPrompt?: string;
+  enhancedPrompt?: string;
+  promptRewriteMode?: string;
+} {
+  const firstEntry = source.result?.data?.[0] || source.data?.[0];
+  const rawOriginal = (
+    source.original_prompt ||
+    source.result?.original_prompt ||
+    firstEntry?.original_prompt ||
+    ""
+  ).trim();
+  const rawEnhanced = (
+    source.enhanced_prompt ||
+    source.result?.enhanced_prompt ||
+    firstEntry?.enhanced_prompt ||
+    ""
+  ).trim();
+  const rawMode = (
+    source.prompt_rewrite_mode ||
+    source.result?.prompt_rewrite_mode ||
+    firstEntry?.prompt_rewrite_mode ||
+    ""
+  ).trim();
+  if (!rawEnhanced && !rawMode) return {};
+  return {
+    originalPrompt: rawOriginal || fallbackPrompt,
+    enhancedPrompt: rawEnhanced || undefined,
+    promptRewriteMode: rawMode || undefined
+  };
 }
 
 function extractVideoOutputFromSnapshot(snap: VideoJobSnapshot): {
@@ -511,6 +985,13 @@ async function pollVideoJobUntilTerminal(
   return lastSnap || { status: "failed", error: "异步视频渲染轮询超时，请稍后重试" };
 }
 
+function formatFrameSourceTag(v: VideoOutputItem): string {
+  if (v.hasFirstFrame && v.hasLastFrame) return "首尾帧过渡";
+  if (v.hasFirstFrame) return "首帧图生";
+  if (v.hasLastFrame) return "尾帧图生";
+  return "";
+}
+
 async function generateVideo(): Promise<void> {
   const prompt = promptText.value.trim();
   const model = props.model.trim();
@@ -546,6 +1027,14 @@ async function generateVideo(): Promise<void> {
     return;
   }
 
+  const caps = videoCaps.value;
+  const firstFrameUrl = caps.supportsFirstFrame ? firstFrameImage.value?.dataUrl || "" : "";
+  const lastFrameUrl = caps.supportsLastFrame ? lastFrameImage.value?.dataUrl || "" : "";
+  const hasFirstFrame = Boolean(firstFrameUrl);
+  const hasLastFrame = Boolean(lastFrameUrl);
+  // 内置改写开关：支持改写且关闭时显式传 enhance_prompt: false；开启时省略交由后端自动判定中文改写；不支持改写模型严禁携带该字段
+  const explicitEnhanceFalse = caps.builtinPromptRewrite && !enhancePromptEnabled.value;
+
   loading.value = true;
   errorText.value = "";
   resetJobProgress();
@@ -557,14 +1046,30 @@ async function generateVideo(): Promise<void> {
 
   try {
     const requestedFrames = frames.value !== null && isMiniMaxH3.value ? Math.max(124, frames.value) : frames.value;
-    const params = {
+    const samplingParams = {
       ...(requestedFrames !== null ? { frames: requestedFrames } : {}),
       ...(fps.value !== null ? { fps: fps.value } : {}),
       ...(requestedSteps !== undefined ? { steps: requestedSteps } : {}),
       ...(resolution.value ? { resolution: resolution.value } : {})
     };
+    // 归档参数与发包载荷物理隔离：严禁把参考图 Base64 写入 archive 事件
+    const archiveParams: Record<string, unknown> = {
+      ...samplingParams,
+      ...(hasFirstFrame ? { has_first_frame: true } : {}),
+      ...(hasLastFrame ? { has_last_frame: true } : {}),
+      ...(explicitEnhanceFalse ? { enhance_prompt: false } : {})
+    };
+    const requestPayload: Record<string, unknown> = {
+      model,
+      prompt,
+      ...samplingParams,
+      ...(samplingParams.frames !== undefined ? { num_frames: samplingParams.frames } : {}),
+      ...(hasFirstFrame ? { image_url: firstFrameUrl } : {}),
+      ...(hasLastFrame ? { last_image_url: lastFrameUrl } : {}),
+      ...(explicitEnhanceFalse ? { enhance_prompt: false } : {})
+    };
     const authHeader = `Bearer ${props.apiKey.trim()}`;
-    const reqBody = JSON.stringify({ model, prompt, ...params, num_frames: params.frames });
+    const reqBody = JSON.stringify(requestPayload);
 
     // 优先对接新异步视频队列 POST /v1/videos/jobs；遇旧后端 404/405/501 自动平滑回退同步接口
     const jobRes = await modelFetch(
@@ -626,11 +1131,23 @@ async function generateVideo(): Promise<void> {
       if (!media) {
         throw new Error("异步视频任务已完成，但未返回有效的 MP4 文件链接或视频数据");
       }
+      const rewriteInfo = extractPromptRewriteInfo(snap, prompt);
       const resultLabel = simulatedJob ? "演练样片（未调用真实模型）" : "直链 MP4 异步成片";
       const meta = simulatedJob
         ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
         : `${media.entry?.frames ? `${media.entry.frames} 帧 · ` : ""}${media.entry?.fps ? `${media.entry.fps} 帧/秒 · ` : ""}直链 MP4 · 耗时 ${elapsedSec.value} 秒`;
-      pushVideoWithCap({ id: `vid-${Date.now()}`, url: media.videoUrl, isBlob: media.isBlob, model, prompt, meta, taskId: jobId || undefined });
+      pushVideoWithCap({
+        id: `vid-${Date.now()}`,
+        url: media.videoUrl,
+        isBlob: media.isBlob,
+        model,
+        prompt,
+        ...rewriteInfo,
+        hasFirstFrame,
+        hasLastFrame,
+        meta,
+        taskId: jobId || undefined
+      });
       ui.notify("success", simulatedJob ? "已取得演练样片" : "视频渲染完成", meta);
       emit("archive", {
         model,
@@ -638,7 +1155,7 @@ async function generateVideo(): Promise<void> {
         prompt,
         outputText: simulatedJob ? meta : `${resultLabel}（${meta}）`,
         params: {
-          ...params,
+          ...archiveParams,
           ...(simulatedJob ? { mode: "simulation" } : {})
         }
       });
@@ -683,7 +1200,16 @@ async function generateVideo(): Promise<void> {
       const videoUrl = URL.createObjectURL(blob);
       const resultLabel = simulated ? "演练样片（未调用真实模型）" : "直出 MP4 视频流";
       const meta = `${resultLabel} · ${formatBytes(blob.size)} · 耗时 ${elapsedSec.value} 秒`;
-      pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob: true, model, prompt, meta });
+      pushVideoWithCap({
+        id: `vid-${Date.now()}`,
+        url: videoUrl,
+        isBlob: true,
+        model,
+        prompt,
+        hasFirstFrame,
+        hasLastFrame,
+        meta
+      });
       ui.notify("success", simulated ? "已取得演练样片" : "视频渲染完成", meta);
       emit("archive", {
         model,
@@ -691,7 +1217,7 @@ async function generateVideo(): Promise<void> {
         prompt,
         outputText: meta,
         params: {
-          ...params,
+          ...archiveParams,
           ...(simulated ? { mode: "simulation" } : {})
         }
       });
@@ -708,7 +1234,10 @@ async function generateVideo(): Promise<void> {
       message?: string;
       url?: string;
       video_url?: string;
-      data?: Array<{ b64_json?: string; url?: string; frames?: number; fps?: number; mime_type?: string }>;
+      original_prompt?: string;
+      enhanced_prompt?: string;
+      prompt_rewrite_mode?: string;
+      data?: VideoResultEntry[];
     };
 
     const first = parsed.data?.[0];
@@ -727,6 +1256,8 @@ async function generateVideo(): Promise<void> {
           isBlob: false,
           model,
           prompt,
+          hasFirstFrame,
+          hasLastFrame,
           meta: parsed.message ? `${meta} · ${parsed.message}` : meta,
           asyncStatus: parsed.status || "处理中",
           taskId
@@ -758,11 +1289,22 @@ async function generateVideo(): Promise<void> {
       throw new Error("服务端返回的视频地址协议不受支持，已拦截");
     }
 
+    const rewriteInfo = extractPromptRewriteInfo(parsed, prompt);
     const resultLabel = simulated ? "演练样片（未调用真实模型）" : "生成 MP4 视频";
     const meta = simulated
       ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
       : `${first?.frames ? `${first.frames} 帧 · ` : ""}${first?.fps ? `${first.fps} 帧/秒 · ` : ""}耗时 ${elapsedSec.value} 秒`;
-    pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob, model, prompt, meta });
+    pushVideoWithCap({
+      id: `vid-${Date.now()}`,
+      url: videoUrl,
+      isBlob,
+      model,
+      prompt,
+      ...rewriteInfo,
+      hasFirstFrame,
+      hasLastFrame,
+      meta
+    });
     ui.notify("success", simulated ? "已取得演练样片" : "视频渲染完成", meta);
     emit("archive", {
       model,
@@ -770,7 +1312,7 @@ async function generateVideo(): Promise<void> {
       prompt,
       outputText: simulated ? meta : `${resultLabel}（${meta}）`,
       params: {
-        ...params,
+        ...archiveParams,
         ...(simulated ? { mode: "simulation" } : {})
       }
     });
@@ -807,7 +1349,7 @@ onDeactivated(() => {
 
 <template>
   <div class="media-workspace" data-mode="video">
-    <div class="media-settings nexus-card">
+    <div class="media-settings nexus-card" @paste="handlePasteImage">
       <div class="media-head">
         <span class="media-title"><ModelMark kind="video" />视频时长与采样参数</span>
         <button
@@ -880,9 +1422,175 @@ onDeactivated(() => {
         </label>
       </div>
 
+      <!-- 首帧 / 尾帧参考图输入区（按当前模型能力自动切换单槽/双槽/纯文生轻提示） -->
+      <div v-if="videoCaps.supportsFirstFrame" class="space-y-2" data-testid="video-ref-section">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-xs font-semibold text-nexus-secondary">
+              {{ videoCaps.supportsLastFrame ? "首尾帧参考图（可选）" : "首帧参考图（可选）" }}
+            </span>
+            <span
+              data-testid="video-mode-badge"
+              class="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+            >
+              {{ videoGenerationMode }}
+            </span>
+          </div>
+          <button
+            v-if="videoCaps.supportsLastFrame && (firstFrameImage || lastFrameImage)"
+            type="button"
+            class="inline-flex min-h-8 items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2 py-0.5 text-[11px] font-medium text-nexus-secondary hover:border-amber-500/45 hover:text-nexus-text"
+            @click="swapFrameImages"
+          >
+            <ArrowLeftRight class="h-3 w-3" />
+            互换首尾帧
+          </button>
+        </div>
+
+        <div class="video-ref-grid" :class="{ dual: videoCaps.supportsLastFrame }">
+          <!-- 首帧参考图槽位 -->
+          <div
+            class="video-frame-slot"
+            :class="{ dragging: activeDropSlot === 'first', 'has-image': Boolean(firstFrameImage) }"
+            data-testid="first-frame-slot"
+            @dragover.prevent="activeDropSlot = 'first'"
+            @dragleave="handleFrameDragLeave('first')"
+            @drop.prevent="handleFrameDrop('first', $event)"
+          >
+            <input
+              ref="firstFrameInputRef"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              aria-label="选择首帧参考图"
+              class="sr-only"
+              @change="chooseFrameFile('first', $event)"
+            />
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold text-nexus-text">首帧参考图</span>
+              <button
+                v-if="firstFrameImage"
+                type="button"
+                aria-label="清除首帧参考图"
+                class="inline-flex min-h-7 items-center gap-0.5 rounded-md border border-nexus-border bg-nexus-surface px-1.5 py-0.5 text-[10px] text-nexus-muted hover:border-rose-500/45 hover:text-rose-600 dark:hover:text-rose-300"
+                @click="clearFrameImage('first')"
+              >
+                <X class="h-3 w-3" />
+                清除
+              </button>
+            </div>
+            <template v-if="firstFrameImage">
+              <img :src="firstFrameImage.dataUrl" alt="首帧参考图预览" class="video-frame-thumb" />
+              <div class="flex flex-wrap items-center justify-between gap-1 text-[10px] text-nexus-muted">
+                <span class="truncate font-mono" :title="firstFrameImage.name">
+                  {{ firstFrameImage.width && firstFrameImage.height ? `${firstFrameImage.width}×${firstFrameImage.height}` : firstFrameImage.name }}
+                </span>
+                <span class="shrink-0 font-mono tabular-nums">
+                  {{ formatBytes(firstFrameImage.bytes) }}{{ firstFrameImage.compressed ? " · 已压缩" : "" }}
+                </span>
+              </div>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="flex min-h-[5.5rem] w-full flex-col items-center justify-center gap-1 rounded-lg bg-nexus-surface/70 px-2 py-3 text-center text-[11px] text-nexus-secondary transition hover:bg-nexus-surface hover:text-nexus-text"
+              @click="firstFrameInputRef?.click()"
+            >
+              <ImagePlus class="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              <span class="font-medium">点击选图 / 拖拽 / 粘贴</span>
+              <span class="text-[10px] text-nexus-muted">支持 PNG / JPEG / WebP，自动缩至 ≤1920 像素</span>
+            </button>
+          </div>
+
+          <!-- 尾帧参考图槽位（仅 MiniMax-H3 等支持尾帧模型展示） -->
+          <div
+            v-if="videoCaps.supportsLastFrame"
+            class="video-frame-slot"
+            :class="{ dragging: activeDropSlot === 'last', 'has-image': Boolean(lastFrameImage) }"
+            data-testid="last-frame-slot"
+            @dragover.prevent="activeDropSlot = 'last'"
+            @dragleave="handleFrameDragLeave('last')"
+            @drop.prevent="handleFrameDrop('last', $event)"
+          >
+            <input
+              ref="lastFrameInputRef"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              aria-label="选择尾帧参考图"
+              class="sr-only"
+              @change="chooseFrameFile('last', $event)"
+            />
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold text-nexus-text">尾帧参考图（可选）</span>
+              <button
+                v-if="lastFrameImage"
+                type="button"
+                aria-label="清除尾帧参考图"
+                class="inline-flex min-h-7 items-center gap-0.5 rounded-md border border-nexus-border bg-nexus-surface px-1.5 py-0.5 text-[10px] text-nexus-muted hover:border-rose-500/45 hover:text-rose-600 dark:hover:text-rose-300"
+                @click="clearFrameImage('last')"
+              >
+                <X class="h-3 w-3" />
+                清除
+              </button>
+            </div>
+            <template v-if="lastFrameImage">
+              <img :src="lastFrameImage.dataUrl" alt="尾帧参考图预览" class="video-frame-thumb" />
+              <div class="flex flex-wrap items-center justify-between gap-1 text-[10px] text-nexus-muted">
+                <span class="truncate font-mono" :title="lastFrameImage.name">
+                  {{ lastFrameImage.width && lastFrameImage.height ? `${lastFrameImage.width}×${lastFrameImage.height}` : lastFrameImage.name }}
+                </span>
+                <span class="shrink-0 font-mono tabular-nums">
+                  {{ formatBytes(lastFrameImage.bytes) }}{{ lastFrameImage.compressed ? " · 已压缩" : "" }}
+                </span>
+              </div>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="flex min-h-[5.5rem] w-full flex-col items-center justify-center gap-1 rounded-lg bg-nexus-surface/70 px-2 py-3 text-center text-[11px] text-nexus-secondary transition hover:bg-nexus-surface hover:text-nexus-text"
+              @click="lastFrameInputRef?.click()"
+            >
+              <UploadCloud class="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              <span class="font-medium">添加尾帧实现首尾过渡</span>
+              <span class="text-[10px] text-nexus-muted">支持单尾帧或首尾帧联合控制</span>
+            </button>
+          </div>
+        </div>
+
+        <p
+          v-if="imageError"
+          role="alert"
+          class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          {{ imageError }}
+        </p>
+      </div>
+      <p
+        v-else-if="props.model.trim()"
+        role="note"
+        data-testid="video-t2v-only-note"
+        class="rounded-lg border border-nexus-border bg-nexus-bg/80 px-2.5 py-1.5 text-[11px] text-nexus-muted"
+      >
+        当前模型为纯文生视频，不支持参考图输入
+      </p>
+
       <div class="space-y-1.5">
         <div class="prompt-title">
-          <span class="font-medium text-nexus-text">画面与运镜描述</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-medium text-nexus-text">画面与运镜描述</span>
+            <span
+              data-testid="video-lang-badge"
+              class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+              :class="
+                languageBadge.tone === 'rewrite'
+                  ? 'border border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : languageBadge.tone === 'native'
+                  ? 'border border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                  : 'border border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300'
+              "
+            >
+              {{ languageBadge.label }}
+            </span>
+          </div>
           <div class="flex gap-1">
             <button
               v-for="sp in SAMPLE_PROMPTS"
@@ -903,6 +1611,40 @@ onDeactivated(() => {
           @keydown.ctrl.enter.prevent="void generateVideo()"
           @keydown.meta.enter.prevent="void generateVideo()"
         />
+
+        <!-- 仅内置改写器模型展示智能改写中文提示词开关 -->
+        <div
+          v-if="videoCaps.builtinPromptRewrite"
+          data-testid="video-rewrite-toggle-box"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-[11px]"
+        >
+          <label class="inline-flex cursor-pointer items-center gap-2 font-medium text-nexus-text">
+            <input
+              v-model="enhancePromptEnabled"
+              type="checkbox"
+              aria-label="智能改写中文提示词"
+              class="h-4 w-4 rounded border-nexus-border accent-emerald-600 focus:ring-emerald-500 dark:accent-emerald-400"
+            />
+            <span>智能改写中文提示词</span>
+          </label>
+          <span class="text-[10px] text-nexus-secondary">
+            {{
+              enhancePromptEnabled
+                ? "检测到中文时自动原地转为结构化英文提示词（零额外显存）"
+                : "已关闭自动改写，本次将按原提示词直出"
+            }}
+          </span>
+        </div>
+
+        <!-- 偏向英文提示词的模型检测到中文时给出温和非阻断提醒 -->
+        <p
+          v-if="showEnglishPromptNotice"
+          role="note"
+          data-testid="video-english-prompt-notice"
+          class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+        >
+          当前模型更擅长理解英文提示词，中文输入仍可直接提交，若画面动作不够准确建议改用简明英文描述。
+        </p>
       </div>
 
       <div v-if="loading" class="space-y-2 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-800 dark:text-sky-200">
@@ -1008,7 +1750,15 @@ onDeactivated(() => {
           class="media-result space-y-2.5"
         >
           <div class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted dark:text-slate-400">
-            <span class="truncate font-mono tabular-nums">{{ v.meta }}</span>
+            <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span class="truncate font-mono tabular-nums">{{ v.meta }}</span>
+              <span
+                v-if="formatFrameSourceTag(v)"
+                class="shrink-0 rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+              >
+                {{ formatFrameSourceTag(v) }}
+              </span>
+            </div>
             <button
               type="button"
               title="移除该视频并释放内存"
@@ -1039,6 +1789,69 @@ onDeactivated(() => {
             </div>
           </div>
           <p class="line-clamp-2 text-[11px] text-nexus-muted dark:text-slate-400">{{ v.prompt }}</p>
+
+          <!-- 原生折叠提示词改写对比区（仅在存在改写结果或有意义的改写状态时展示，空 skipped 不渲染） -->
+          <details
+            v-if="shouldShowVideoRewriteDetails(v)"
+            class="video-rewrite-details"
+            data-testid="video-rewrite-details"
+          >
+            <summary>
+              <span>提示词改写对比</span>
+              <span
+                class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                :class="
+                  videoRewriteModeTone(v.promptRewriteMode) === 'success'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : videoRewriteModeTone(v.promptRewriteMode) === 'warning'
+                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                    : 'bg-slate-500/15 text-nexus-secondary'
+                "
+              >
+                {{ formatVideoRewriteModeLabel(v.promptRewriteMode) }}
+              </span>
+            </summary>
+            <div class="video-rewrite-body text-[11px]">
+              <p
+                v-if="v.promptRewriteMode === 'fallback'"
+                class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-200"
+              >
+                内置改写器本次未能产出有效结构化结果，已温和回退并直接使用原始提示词直出视频。
+              </p>
+              <p
+                v-else-if="v.promptRewriteMode === 'off' && !v.enhancedPrompt"
+                class="rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1.5 text-nexus-secondary"
+              >
+                已按您的设置关闭内置中文自动改写，本次直接使用原始提示词生成视频。
+              </p>
+              <p
+                v-else-if="v.promptRewriteMode === 'skipped_english' && !v.enhancedPrompt"
+                class="rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1.5 text-nexus-secondary"
+              >
+                检测到提示词为英文，已直接按英文原词生成，未额外触发中文改写。
+              </p>
+              <p
+                v-else-if="v.promptRewriteMode === 'skipped' && !v.enhancedPrompt"
+                class="rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1.5 text-nexus-secondary"
+              >
+                本次未触发内置提示词改写，已直接使用原始提示词生成视频。
+              </p>
+              <div class="space-y-1">
+                <span class="block text-[10px] font-semibold text-nexus-muted">原始提示词</span>
+                <p class="whitespace-pre-wrap break-words rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5 text-nexus-text">
+                  {{ v.originalPrompt || v.prompt }}
+                </p>
+              </div>
+              <div v-if="v.enhancedPrompt" class="space-y-1">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">改写后英文结构化提示词</span>
+                  <CopyButton :text="v.enhancedPrompt" label="复制改写词" toast-target="改写后提示词" size="xs" />
+                </div>
+                <pre class="whitespace-pre-wrap break-words rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-nexus-text">{{ v.enhancedPrompt }}</pre>
+              </div>
+            </div>
+          </details>
+
           <div class="flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-nexus-muted dark:text-slate-400">
             <button
               type="button"

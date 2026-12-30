@@ -367,7 +367,7 @@ def _build_comfy_graph(
 
 def _build_comfy_launch_args(
     comfy_kind: str, repo_id: str, comfy_dir: Path, inner_port: int, yaml_path: Path, out_dir: Path, tmp_dir: Path,
-    *, py_exe: str = "", cc_major: Optional[int] = None, has_sage: Optional[bool] = None,
+    *, in_dir: Optional[Path] = None, py_exe: str = "", cc_major: Optional[int] = None, has_sage: Optional[bool] = None,
 ) -> Tuple[List[str], Dict[str, Any]]:
     """构造无头 ComfyUI 安全启动参数并记录真实生效的 L4 加速标志（严禁 fp16_accumulation，Qwen 阻断黑图参数）。"""
     import sys as _sys
@@ -376,6 +376,8 @@ def _build_comfy_launch_args(
         "--listen", "127.0.0.1", "--port", str(inner_port), "--disable-auto-launch", "--disable-metadata",
         "--extra-model-paths-config", str(yaml_path), "--output-directory", str(out_dir), "--temp-directory", str(tmp_dir),
     ]
+    if in_dir is not None:
+        cmd.extend(["--input-directory", str(in_dir)])
     if cc_major is None:
         try:
             import torch as _ct

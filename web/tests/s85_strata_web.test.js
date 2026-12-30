@@ -1040,10 +1040,10 @@ test("S85-06：调优弹窗 Strata 徽标与 low_ram_mode 重配、测速标签�
 });
 
 // =========================================================================
-// 7. 136 款配方、56 份内嵌脚本与 0053 迁移文案/文档全仓一致性校验
+// 7. 136 款配方、57 份内嵌脚本与 0053 迁移文案/文档全仓一致性校验
 // =========================================================================
 
-test("S85-07：全站 136 款配方文案、分类分布、56 份脚本与 0053 迁移文档完整同步", () => {
+test("S85-07：全站 136 款配方文案、分类分布、57 份脚本与 0053 迁移文档完整同步", () => {
   for (const rel of [
     "features/auth/LoginPage.vue",
     "features/onboarding/CommandPaletteModal.vue",
@@ -1080,7 +1080,7 @@ test("S85-07：全站 136 款配方文案、分类分布、56 份脚本与 0053 
 
   const handoff = readRepo("docs/DEVELOPER_HANDOFF.md");
   assert.match(handoff, /\*\*136 款\*\*/);
-  assert.match(handoff, /共\s*56\s*份脚本/);
+  assert.match(handoff, /共\s*57\s*份脚本/);
   assert.match(handoff, /共\s*13\s*份\s*YAML\s*清单/);
   assert.match(handoff, /audio_l4_plus\.yaml/);
   assert.match(handoff, /multimodal_image_quant\.py/);

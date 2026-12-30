@@ -57,7 +57,7 @@ var (
 	ErrNoHealthyNodes          = errors.New("当前没有健康可用的推理节点，请检查节点在线状态或熔断冷却")
 	ErrPlaygroundNotFound      = errors.New("试验场任务记录不存在")
 	ErrResponseTooLarge        = errors.New("上游响应体积超出网关安全上限，已中止接收以防截断损坏")
-	ErrPayloadTooLarge         = errors.New("请求体体积超出单次推理安全上限（4 MiB）")
+	ErrPayloadTooLarge         = errors.New("请求体体积超出单次推理安全上限")
 	ErrUpstreamRedirectBlocked = errors.New("出于防内网探测安全策略，网关已禁止上游 HTTP 重定向")
 )
 
@@ -259,7 +259,8 @@ type RouteTarget struct {
 	AccountBalance    float64
 	AvgLatencyMS      float64
 	EngineType        string  // 推断或声明的上游推理引擎（如 llama-server / vllm / sglang-omni）
-	PipelineKind      string  // 配方或部署声明的管线标识（如 voxcpm2_sglang_omni / dots_tts_sglang_omni / zonos3_mini）
+	RecipeID          string  // 配方唯一编号（如 model-wan22-ti2v-5b / model-wan22-t2v-a14b-l4-4step），用于同仓多配方能力消歧
+	PipelineKind      string  // 配方或部署声明的管线标识（如 comfy_wan22_5b / voxcpm2_sglang_omni / zonos3_mini）
 	AudioBackend      string  // 音频部署声明的后端类型（如 sglang-omni / faster-whisper / native）
 	MaxNumSeqs        int     // 部署配置的最大并发请求路数（0 表示未声明走默认护栏）
 	ParallelSlots     int     // 部署并行槽位数（0 表示未声明走默认策略，1 表示单槽严格串行）

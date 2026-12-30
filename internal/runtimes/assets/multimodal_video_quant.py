@@ -393,7 +393,8 @@ def _load_modular_minimax_h3_locked(model_dir: str, dtype: Any, torch_mod: Any) 
     _localize_modular_model_index(model_dir)
     manager = ComponentsManager()
     pipe = ModularPipeline.from_pretrained(model_dir, components_manager=manager, trust_remote_code=TRUST_REMOTE_CODE)
-    pipe.load_components(workflow="t2va", dtype=dtype)
+    # 共享根 transformer/ 零额外下载，加载 fl2va 工作流以同时支持 t2va / i2va / l2va / fl2va
+    pipe.load_components(workflow="fl2va", dtype=dtype)
     _assert_pipeline_components_ready(pipe, "modular_minimax_h3", model_dir)
     placement = "cpu"
     if torch_mod.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):

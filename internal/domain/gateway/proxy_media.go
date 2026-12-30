@@ -66,9 +66,12 @@ func (s *Service) handleJSONMediaForward(
 	}
 	var payload map[string]any
 	var err error
-	if modality == "image" {
+	switch modality {
+	case "image":
 		payload, err = readJSONMapUseNumber(w, r)
-	} else {
+	case "video":
+		payload, err = readVideoJSONMap(w, r)
+	default:
 		payload, err = readJSONMap(w, r)
 	}
 	if err != nil {
@@ -100,6 +103,20 @@ func (s *Service) handleJSONMediaForward(
 	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
 	mode := s.RuntimeMode(r.Context())
 	r = r.WithContext(withSampledMode(r.Context(), mode))
+	var videoMedia videoMediaRefs
+	if modality == "video" {
+		var vErr error
+		videoMedia, vErr = normalizeAndValidateVideoPayload(payload)
+		if vErr != nil {
+			code := writeVideoValidationError(w, vErr)
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+				Protocol: protocol, Model: modelName, KeyID: key.ID,
+				RoutingStrategy: cfg.RoutingStrategy, StatusCode: code, Mode: string(mode),
+				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: vErr.Error(),
+			})
+			return
+		}
+	}
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, modality, key.AllowedModels)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
@@ -114,12 +131,24 @@ func (s *Service) handleJSONMediaForward(
 		})
 		return
 	}
+	if modality == "video" {
+		var cErr error
+		targets, cErr = compatibleVideoTargets(targets, videoMedia.HasFirstFrame, videoMedia.HasLastFrame)
+		if cErr != nil {
+			code := writeVideoValidationError(w, cErr)
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+				Protocol: protocol, Model: modelName, KeyID: key.ID,
+				RoutingStrategy: strategy, StatusCode: code, Mode: string(mode),
+				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cErr.Error(),
+			})
+			return
+		}
+	}
 
 	if mode == core.ModeSimulation {
 		target := targets[0]
 		if modality == "video" {
-			forward := cloneShallowMap(payload)
-			ApplyTuningToVideoPayload(forward, target.Tuning)
+			forward := prepareVideoForward(payload, target)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 					Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
@@ -255,7 +284,14 @@ func (s *Service) handleJSONMediaForward(
 				return
 			}
 		} else {
-			ApplyTuningToVideoPayload(forward, target.Tuning)
+			forward = prepareVideoForward(payload, target)
+			// 同步视频转发同样剥离客户端可能伪造的内部调度控制键（含大小写变体），与异步队列 prepareVideoForward 保持同源安全护栏。
+			for k := range forward {
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "nexus_job_id", "nexus_timeout_seconds":
+					delete(forward, k)
+				}
+			}
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
 				s.releaseCircuitProbe(cbTok)
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,

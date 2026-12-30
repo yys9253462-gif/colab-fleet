@@ -137,6 +137,77 @@
   background: rgb(var(--studio-tint) / .08);
 }
 .media-workspace .recording-drop svg { color: var(--studio-color); }
+.media-workspace .video-ref-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .625rem;
+  min-width: 0;
+}
+.media-workspace .video-ref-grid.dual {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.media-workspace .video-frame-slot {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  min-width: 0;
+  padding: .625rem;
+  border: 1px dashed var(--nexus-border-strong);
+  border-radius: .875rem;
+  background: rgb(var(--studio-tint) / .04);
+  transition: border-color .16s, background-color .16s;
+}
+.media-workspace .video-frame-slot.dragging,
+.media-workspace .video-frame-slot:focus-within {
+  border-color: var(--studio-color);
+  background: rgb(var(--studio-tint) / .09);
+}
+.media-workspace .video-frame-slot.has-image {
+  border-style: solid;
+  border-color: rgb(var(--studio-tint) / .35);
+}
+.media-workspace .video-frame-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: .5rem;
+  background: var(--nexus-bg);
+}
+.media-workspace .video-rewrite-details {
+  min-width: 0;
+  border: 1px solid var(--nexus-border);
+  border-radius: .75rem;
+  background: var(--nexus-bg);
+  overflow: hidden;
+}
+.media-workspace .video-rewrite-details summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .5rem .75rem;
+  font-size: calc(.75rem * var(--nexus-font-scale));
+  font-weight: 600;
+  color: var(--nexus-secondary);
+}
+.media-workspace .video-rewrite-details summary::-webkit-details-marker { display: none; }
+.media-workspace .video-rewrite-details[open] summary {
+  border-bottom: 1px solid var(--nexus-border);
+  color: var(--nexus-text);
+}
+.media-workspace .video-rewrite-body {
+  display: grid;
+  gap: .625rem;
+  padding: .75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@container media-form (max-width: 24rem) {
+  .media-workspace .video-ref-grid.dual { grid-template-columns: minmax(0, 1fr); }
+}
 .media-stage .media-result-head {
   border-bottom: 1px solid var(--nexus-border);
   padding-bottom: .75rem;

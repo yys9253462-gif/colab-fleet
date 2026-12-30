@@ -113,8 +113,8 @@ def _comfy_stop_unconfirmed(run_control: Any, proc: Any) -> _ComfyTerminationUnc
 
 
 class _ComfyBridgePipe:
-    def __init__(self, kind: str, base_url: str, proc: Any, weights: Dict[str, str], log_path: Path, out_dir: Optional[Path] = None):
-        self.kind, self.base_url, self.proc, self.weights, self.log_path, self.out_dir = kind, base_url, proc, weights, log_path, out_dir
+    def __init__(self, kind: str, base_url: str, proc: Any, weights: Dict[str, str], log_path: Path, out_dir: Optional[Path] = None, in_dir: Optional[Path] = None):
+        self.kind, self.base_url, self.proc, self.weights, self.log_path, self.out_dir, self.in_dir = kind, base_url, proc, weights, log_path, out_dir, in_dir
         self.stop_unknown, self.client_id = False, f"nexus-{os.getpid()}"
 
     def _cancel_prompt(self, pid: str) -> bool:
@@ -225,10 +225,14 @@ class _ComfyBridgePipe:
         if self.kind in (globals().get("_COMFY_VIDEO_KINDS") or ()):
             def_vs = (globals().get("_COMFY_VIDEO_DEFAULT_STEPS") or {}).get(self.kind, 4)
             steps = max(1, int(num_inference_steps if num_inference_steps is not None else (DEFAULT_STEPS or def_vs)))
-            v_frames = int(kwargs.get("num_frames") or DEFAULT_FRAMES)
-            v_fps = float(kwargs.get("fps") or DEFAULT_FPS)
-            graph = _build_comfy_video_graph(self.kind, int(width), int(height), v_frames, v_fps, steps, eff_seed, prompt, self.weights, cfg=eff_cfg, neg_prompt=neg)
-            return _ComfyVideoOutput(self._run_graph(graph, timeout_s=900.0, run_control=run_control, expect_video=True), prompt)
+            v_frames, v_fps = int(kwargs.get("num_frames") or DEFAULT_FRAMES), float(kwargs.get("fps") or DEFAULT_FPS)
+            in_fn, rm_fn = globals().get("_comfy_prepare_video_input"), globals().get("_comfy_cleanup_video_input")
+            start_name, start_path = in_fn(getattr(self, "in_dir", None), kwargs.get("first_image"), kwargs.get("last_image"), self.kind) if callable(in_fn) else ("", None)
+            try:
+                graph = _build_comfy_video_graph(self.kind, int(width), int(height), v_frames, v_fps, steps, eff_seed, prompt, self.weights, cfg=eff_cfg, neg_prompt=neg, start_image_name=start_name)
+                return _ComfyVideoOutput(self._run_graph(graph, timeout_s=900.0, run_control=run_control, expect_video=True), prompt)
+            finally:
+                if start_path is not None and callable(rm_fn): rm_fn(start_path)
         w, h = max(256, min(2048, (int(width) // 16) * 16)), max(256, min(2048, (int(height) // 16) * 16))
         def_steps = (globals().get("_COMFY_DEFAULT_STEPS") or {}).get(self.kind, 16 if self.kind == "comfy_flux3_klein" else 12)
         steps = max(1, int(num_inference_steps if num_inference_steps is not None else (DEFAULT_STEPS or def_steps)))
@@ -277,12 +281,13 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
     comfy_dir = _locate_comfy_repo_dir()
     run_dir = Path((os.environ.get("NEXUS_RUN_DIR") or "/tmp").strip() or "/tmp")
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out_dir, tmp_dir, link_root = run_dir / f"comfy_out_{SERVER_PORT}", run_dir / f"comfy_tmp_{SERVER_PORT}", run_dir / f"comfy_models_{SERVER_PORT}"
-    for d in (out_dir, tmp_dir, link_root):
+    out_dir, tmp_dir, link_root, in_dir = run_dir / f"comfy_out_{SERVER_PORT}", run_dir / f"comfy_tmp_{SERVER_PORT}", run_dir / f"comfy_models_{SERVER_PORT}", run_dir / f"comfy_in_{SERVER_PORT}"
+    for d in (out_dir, tmp_dir, link_root, in_dir):
         d.mkdir(mode=0o700, exist_ok=True)
         if d.is_symlink() or not d.is_dir() or (hasattr(os, "getuid") and (d.stat().st_uid != os.getuid() or d.stat().st_mode & 0o022)):
-            raise RuntimeError("ComfyUI 私有输出/临时/模型链接目录权限异常")
+            raise RuntimeError("ComfyUI 私有输出/输入/临时/模型链接目录权限异常")
     _clean_comfy_outputs(out_dir)
+    if callable(globals().get("_clean_comfy_inputs")): globals()["_clean_comfy_inputs"](in_dir)
     mapped_dir = _prepare_comfy_model_links(model_dir, link_root)
     if callable(globals().get("_prepare_comfy_video_checkpoint_links")):
         _prepare_comfy_video_checkpoint_links(model_dir, mapped_dir)
@@ -300,7 +305,7 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
         encoding="utf-8",
     )
     log_path = run_dir / f"nexus_comfy_{SERVER_PORT}.log"
-    cmd, launch_flags = _build_comfy_launch_args(comfy_kind, MODEL_ID, comfy_dir, inner_port, yaml_path, out_dir, tmp_dir)
+    cmd, launch_flags = _build_comfy_launch_args(comfy_kind, MODEL_ID, comfy_dir, inner_port, yaml_path, out_dir, tmp_dir, in_dir=in_dir)
     print(f"[星穹多模态] 正在拉起本地无头 ComfyUI 引擎（kind={comfy_kind}，内环端口={inner_port}，加速={json.dumps(launch_flags, ensure_ascii=False)}）...", flush=True)
     popen_kw: Dict[str, Any] = {"cwd": str(comfy_dir), "stderr": _cf_subp.STDOUT}
     if os.name == "posix" and sys.platform.startswith("linux"):
@@ -329,7 +334,7 @@ def _load_comfy_image_pipeline(comfy_kind: str, model_dir: str, run_control: Any
             _L4_RUNTIME_FLAGS.clear()
             _L4_RUNTIME_FLAGS.update(launch_flags)
             print(f"[星穹多模态] 无头 ComfyUI 引擎就绪（{base_url}，upsampler={_BUILTIN_PE_ENABLED}）", flush=True)
-            return _ComfyBridgePipe(comfy_kind, base_url, proc, weights, log_path, out_dir), comfy_kind
+            return _ComfyBridgePipe(comfy_kind, base_url, proc, weights, log_path, out_dir, in_dir), comfy_kind
         except Exception: time.sleep(1.0)
     if not _stop_comfy_proc(proc): raise _comfy_stop_unconfirmed(run_control, proc)
     raise RuntimeError("等待无头 ComfyUI 引擎就绪超时")
