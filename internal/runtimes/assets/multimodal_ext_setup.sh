@@ -32,6 +32,67 @@ _atomic_write(site_dir / "_nexus_torch_compat.py", compat_src)
 _atomic_write(site_dir / "nexus_torch_compat.pth", "import _nexus_torch_compat\n")
 __NEXUS_TORCH_COMPAT_INSTALL__
 fi
+# 阶段 A.4.5：定义多仓辅助权重 / 配套底座 / LoRA 预下载函数（顶层定义供图像/视频/音频三模态共用，清除 HF_TOKEN 前调用消除门禁 401）
+_nexus_mm_predownload_aux() {
+  local _aux_spec="${NEXUS_MM_AUX_REPOS:-}" _base_repo="${NEXUS_MM_BASE_REPO:-}" _lora_repo="${NEXUS_MM_LORA_REPO:-}"
+  [ -n "${_aux_spec}${_base_repo}${_lora_repo}" ] || return 0
+  [ -n "${NEXUS_MM_LOCAL_DIR:-}" ] && [ -d "${NEXUS_MM_LOCAL_DIR}" ] || return 0
+  echo "[星穹多模态] 正在带令牌预拉辅助仓/底座/LoRA 权重（落盘至本地模型目录子目录）..."
+  _nexus_run_aux_py() {
+    "$NEXUS_MM_PY" - <<'__NEXUS_MM_AUX_DL__'
+import os, re, sys
+from pathlib import Path
+from huggingface_hub import hf_hub_download, snapshot_download
+
+local_dir = Path(os.environ["NEXUS_MM_LOCAL_DIR"])
+main_repo = (os.environ.get("NEXUS_MM_REPO") or "").strip()
+aux_raw = (os.environ.get("NEXUS_MM_AUX_REPOS") or "").strip()
+base_repo = (os.environ.get("NEXUS_MM_BASE_REPO") or "").strip()
+lora_repo = (os.environ.get("NEXUS_MM_LORA_REPO") or "").strip()
+lora_weight = (os.environ.get("NEXUS_MM_LORA_WEIGHT") or "").strip()
+
+if aux_raw:
+    aux_root = local_dir / "_aux_repos"
+    aux_root.mkdir(parents=True, exist_ok=True)
+    for entry in [x.strip() for x in aux_raw.split("||") if x.strip()]:
+        if "::" not in entry:
+            continue
+        repo_id, rel_path = entry.split("::", 1)
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id)
+        dest = aux_root / slug
+        dest.mkdir(parents=True, exist_ok=True)
+        if not (dest / rel_path).is_file():
+            print(f"[星穹多模态] 拉取辅助仓文件：{repo_id}::{rel_path}", flush=True)
+            hf_hub_download(repo_id=repo_id, filename=rel_path, local_dir=str(dest))
+
+if base_repo and base_repo.lower() != main_repo.lower():
+    base_dir = local_dir / "_aux_base"
+    if not ((base_dir / "model_index.json").is_file() and (base_dir / "transformer" / "config.json").is_file()):
+        base_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[星穹多模态] 预拉配套底座非主干组件：{base_repo}", flush=True)
+        snapshot_download(
+            repo_id=base_repo,
+            local_dir=str(base_dir),
+            ignore_patterns=["transformer/*.safetensors", "transformer/*.bin", "transformer/*.pt", "transformer/*.pth", "transformer/*.index.json", "*.gguf", "*.ckpt"],
+        )
+
+if lora_repo:
+    lora_dir = local_dir / "_aux_lora"
+    lora_dir.mkdir(parents=True, exist_ok=True)
+    if lora_weight:
+        if not (lora_dir / lora_weight).is_file():
+            print(f"[星穹多模态] 预拉加速 LoRA：{lora_repo}::{lora_weight}", flush=True)
+            hf_hub_download(repo_id=lora_repo, filename=lora_weight, local_dir=str(lora_dir))
+    elif not any(lora_dir.rglob("*.safetensors")):
+        print(f"[星穹多模态] 预拉加速 LoRA 仓库：{lora_repo}", flush=True)
+        snapshot_download(repo_id=lora_repo, local_dir=str(lora_dir), allow_patterns=["*.safetensors", "*.json"])
+__NEXUS_MM_AUX_DL__
+  }
+  if ! _nexus_run_aux_py; then
+    echo "[星穹多模态] 警告：辅助权重预拉异常，关闭 XET/HF Transfer 降并发重试一次..." >&2
+    HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=0 HF_XET_HIGH_PERFORMANCE=0 _nexus_run_aux_py || { echo "[星穹多模态] 错误：辅助权重预拉失败" >&2; return 1; }
+  fi
+}
 # 阶段 A.5：防毒视觉/音频扩展安全补装（BUG-90，锁定 NEXUS_TORCH_VER 配套版本并严禁覆盖降级 CUDA torch）
 if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ]; then
   NEXUS_EXT_NEEDED="torchvision"
@@ -116,10 +177,10 @@ print(" ".join(p for p,m in (("sentencepiece","sentencepiece"),("protobuf","goog
       "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed $NEXUS_MM_TOK_MISS || _nexus_uv_pip_install $NEXUS_MM_TOK_MISS || true
     fi
   fi
-  # 阶段 A.6：Comfy-Org 单文件 INT8-ConvRot / W4A8 生图模型按需准备无头 ComfyUI 与 comfy-kitchen 内核（严禁触碰 CUDA torch）
-  # 与 Python _detect_comfy_image_kind 保持一致，未填写 pipeline hint 的模型仓库也必须安装本引擎。
+  # 阶段 A.6：Comfy-Org 单文件 INT8-ConvRot / W4A8 / FP8 生图模型按需准备无头 ComfyUI 与 comfy-kitchen 内核（严禁触碰 CUDA torch）
+  # 泛化支持全部 comfy_* 管线类型，并保留未填 pipeline hint 时的官方单仓 Comfy 识别。
   _cf_repo_low="${NEXUS_MM_REPO,,}"
-  if [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_ming_image" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "comfy_flux3_klein" ] || [ "$NEXUS_MM_PIPELINE_KIND" = "ming_image" ] || [[ "$_cf_repo_low" == *comfy-org/ming-image* || "$_cf_repo_low" == *flux-3-image-klein-comfy* ]]; then
+  if [[ "${NEXUS_MM_PIPELINE_KIND:-}" == comfy_* ]] || [ "${NEXUS_MM_PIPELINE_KIND:-}" = "ming_image" ] || [[ "$_cf_repo_low" == *comfy-org/ming-image* || "$_cf_repo_low" == *flux-3-image-klein-comfy* || "$_cf_repo_low" == *comfy-org/qwen-image-2.1* || "$_cf_repo_low" == *comfy-org/z-image* || "$_cf_repo_low" == *comfy-org/krea-2* || "$_cf_repo_low" == *ideogram-4.6-dev-comfy* || "$_cf_repo_low" == *flux.2-klein-9b-kv-fp8* || "$_cf_repo_low" == *flux.2-klein-9b-fp8* || "$_cf_repo_low" == *p-image-oss-comfy* || "$_cf_repo_low" == *comfy-org/moss-image* || "$_cf_repo_low" == *lodestones/kromoss* || "$_cf_repo_low" == *comfy-org/chroma1-hd* ]]; then
     _cf_base="/opt/nexus-repos"
     if ! _nexus_mm_dir_usable "$_cf_base" 2>/dev/null; then
       _cf_base="${NEXUS_RUN_DIR}/repos"
@@ -207,5 +268,45 @@ __NEXUS_CF_C__
     if [ "$NEXUS_TORCH_CUDA_BEFORE" = "1" ]; then
       "$NEXUS_MM_PY" -c 'import sys,torch; assert torch.cuda.is_available() and (not sys.argv[1] or torch.__version__==sys.argv[1])' "${NEXUS_TORCH_VER:-}" || { echo "[星穹多模态] 严重拦截：安装 ComfyUI 依赖后 torch CUDA 异常！" >&2; exit 1; }
     fi
+  fi
+  # 阶段 A.7：按需带 torch 约束安全补装可选加速库（sageattention / torchao），失败优雅降级绝不阻断启动
+  _acc_pkgs=()
+  _acc_sage="${NEXUS_MM_SAGE_ATTENTION:-}"
+  _acc_qtag="${NEXUS_MM_QUANT_TAG:-}"
+  _acc_is_qwen="0"
+  [[ "${_cf_repo_low:-}" == *qwen-image* || "${_cf_repo_low:-}" == *qwen_image* || "${NEXUS_MM_PIPELINE_KIND:-}" == *qwen_image* ]] && _acc_is_qwen="1"
+  if [ "$_acc_sage" = "force" ] || { { [ "$_acc_sage" = "on" ] || [ "$_acc_sage" = "auto" ]; } && [ "$_acc_is_qwen" = "0" ]; }; then
+    if ! "$NEXUS_MM_PY" -c 'import importlib.util as u, sys; sys.exit(0 if u.find_spec("sageattention") else 1)' 2>/dev/null; then
+      _acc_sm="$("$NEXUS_MM_PY" -c 'import torch; print(torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0)' 2>/dev/null || echo 0)"
+      if [ "$_acc_sage" = "force" ] || [ "$_acc_sm" -ge 8 ] 2>/dev/null; then
+        _acc_pkgs+=("sageattention")
+      fi
+    fi
+  fi
+  if [[ "${NEXUS_MM_PIPELINE_KIND:-}" != comfy_* ]] && { [ "$_acc_qtag" = "fp8" ] || [ "$_acc_qtag" = "fp8_torchao" ]; }; then
+    if ! "$NEXUS_MM_PY" -c 'import importlib.util as u, sys; sys.exit(0 if u.find_spec("torchao") else 1)' 2>/dev/null; then
+      _acc_pkgs+=("torchao")
+    fi
+  fi
+  if [ "${#_acc_pkgs[@]}" -gt 0 ]; then
+    echo "[星穹多模态] 正在按需补装可选生图加速库（${_acc_pkgs[*]}，带 torch 版本锁防覆盖）..."
+    _acc_cfile="$(mktemp "${NEXUS_RUN_DIR}/.acc_c.XXXXXX")"
+    if "$NEXUS_MM_PY" - "$_acc_cfile" <<'__NEXUS_ACC_C__'
+import importlib.metadata as md, sys
+lines = []
+for n in ("torch", "torchvision", "torchaudio"):
+    try:
+        v = md.version(n)
+        if v: lines.append(f"{n}=={v}")
+    except md.PackageNotFoundError:
+        pass
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+__NEXUS_ACC_C__
+    then
+      "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 120 --retries 1 -q --upgrade-strategy only-if-needed -c "$_acc_cfile" "${_acc_pkgs[@]}" \
+        || echo "[星穹多模态] 提示：可选加速库（${_acc_pkgs[*]}）补装未成功，服务端将自动回退原生路径" >&2
+    fi
+    rm -f -- "$_acc_cfile"
   fi
 fi

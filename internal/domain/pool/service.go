@@ -26,14 +26,15 @@ const TopicPoolEvents = "pool.events"
 
 // Service 承载混合算力池领域全部业务逻辑。
 type Service struct {
-	store    *db.Store
-	vault    *core.Vault
-	bus      bus.EventBus
-	distLock bus.DistLock
-	mode     core.RuntimeMode
-	operator ColabRuntimeOperator
-	nowFunc  func() time.Time
-	remote   atomic.Pointer[remoteNodeCache]
+	store      *db.Store
+	vault      *core.Vault
+	bus        bus.EventBus
+	distLock   bus.DistLock
+	mode       core.RuntimeMode
+	operator   ColabRuntimeOperator
+	nowFunc    func() time.Time
+	remote     atomic.Pointer[remoteNodeCache]
+	autoVerify *autoVerifyManager
 
 	onNodeInvalidated       func(nodeID string)
 	onNodeDeleted           func(ctx context.Context, node NodeOut)
@@ -58,15 +59,17 @@ func NewService(
 	if operator == nil {
 		operator = defaultLocalOperator{}
 	}
-	return &Service{
-		store:    store,
-		vault:    vault,
-		bus:      eventBus,
-		distLock: distLock,
-		mode:     mode,
-		operator: operator,
-		nowFunc:  func() time.Time { return time.Now().UTC() },
+	svc := &Service{
+		store:      store,
+		vault:      vault,
+		bus:        eventBus,
+		distLock:   distLock,
+		mode:       mode,
+		operator:   operator,
+		nowFunc:    func() time.Time { return time.Now().UTC() },
+		autoVerify: newAutoVerifyManager(),
 	}
+	return svc
 }
 
 // SetNowFunc 注入自定义时钟（专供单元测试验证防重扣窗口与保活退避）。
@@ -1436,9 +1439,12 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		ev := map[string]any{"node_id": node.ID, "status": "stopped", "removed": true, "forced": true}
 		if unverifiedForceRisk {
 			ev["unverified_billing_risk"] = true
-			ev["message"] = fmt.Sprintf("已强制移除未确认停机云卡「%s」，云端可能仍在计费，请核对官方会话", node.Name)
+			ev["message"] = fmt.Sprintf("已强制移除未确认停机云卡「%s」，云端可能仍在计费，已启动自动云端核对", node.Name)
 		}
 		s.publishPoolEvent(ctx, ev)
+		if unverifiedForceRisk && nodeAccountID != "" {
+			s.NotifyUnlocatedVerifyRequested(ctx, []string{nodeAccountID}, "pool_force_delete")
+		}
 	}
 	return nil
 }

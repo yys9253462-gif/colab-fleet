@@ -348,8 +348,8 @@ sys.modules["funasr.utils.postprocess_utils"] = funasr_pp
 
 scope["load_asr_engine"]("FunAudioLLM/SenseVoiceSmall", False, False, env={})
 scope["load_asr_engine"]("FunAudioLLM/SenseVoiceSmall", False, True, env={"NEXUS_FUNASR_HUB": "ms"})
-assert auto_calls[0] == {"model": "FunAudioLLM/SenseVoiceSmall", "hub": "hf", "trust_remote_code": False, "device": "cpu"}, auto_calls[0]
-assert auto_calls[1] == {"model": "FunAudioLLM/SenseVoiceSmall", "hub": "ms", "trust_remote_code": False, "device": "cuda:0"}, auto_calls[1]
+assert auto_calls[0] == {"model": "FunAudioLLM/SenseVoiceSmall", "hub": "hf", "vad_model": "fsmn-vad", "vad_kwargs": {"max_single_segment_time": 30000}, "trust_remote_code": False, "device": "cpu"}, auto_calls[0]
+assert auto_calls[1] == {"model": "FunAudioLLM/SenseVoiceSmall", "hub": "ms", "vad_model": "fsmn-vad", "vad_kwargs": {"max_single_segment_time": 30000}, "trust_remote_code": False, "device": "cuda:0"}, auto_calls[1]
 
 # 6. SenseVoice 缺包时输出清晰中文启动诊断日志
 def missing_modelscope(**kw):

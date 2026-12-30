@@ -1035,10 +1035,10 @@ test("S85-06：调优弹窗 Strata 徽标与 low_ram_mode 重配、测速标签�
 });
 
 // =========================================================================
-// 7. 125 款配方与 0053 迁移文案/文档全仓一致性校验
+// 7. 136 款配方、56 份内嵌脚本与 0053 迁移文案/文档全仓一致性校验
 // =========================================================================
 
-test("S85-07：全站 125 款配方文案、分类分布与 0053 迁移文档完整同步", () => {
+test("S85-07：全站 136 款配方文案、分类分布、56 份脚本与 0053 迁移文档完整同步", () => {
   for (const rel of [
     "features/auth/LoginPage.vue",
     "features/onboarding/CommandPaletteModal.vue",
@@ -1049,25 +1049,38 @@ test("S85-07：全站 125 款配方文案、分类分布与 0053 迁移文档完
     const content = readSrc(rel);
     assert.doesNotMatch(content, /116\s*款/, `${rel} 不得残留旧文案 116 款`);
     assert.doesNotMatch(content, /120\s*款/, `${rel} 不得残留旧文案 120 款`);
-    assert.match(content, /125\s*款/, `${rel} 必须更新为 125 款`);
+    assert.doesNotMatch(content, /125\s*款/, `${rel} 不得残留旧文案 125 款`);
+    assert.doesNotMatch(content, /130\s*款/, `${rel} 不得残留旧文案 130 款`);
+    assert.match(content, /136\s*款/, `${rel} 必须更新为 136 款`);
   }
 
   const readme = readRepo("README.md");
-  assert.match(readme, /125\s*款内置配方/);
+  assert.doesNotMatch(readme, /130\s*款内置配方/);
+  assert.match(readme, /136\s*款内置配方/);
 
   const addGuide = readRepo("docs/ADD_MODEL_GUIDE.md");
-  assert.match(addGuide, /ExpectedBuiltinCount\s*=\s*125/);
+  assert.match(addGuide, /ExpectedBuiltinCount\s*=\s*136/);
   assert.match(addGuide, /llm=37/);
   assert.match(addGuide, /uncensored=33/);
+  assert.match(addGuide, /image=25/);
+  assert.match(addGuide, /video=11/);
+  assert.match(addGuide, /audio=30/);
   assert.match(addGuide, /strata\.yaml/);
+  assert.match(addGuide, /image_l4_plus\.yaml/);
+  assert.match(addGuide, /audio_l4_plus\.yaml/);
 
   const arch = readRepo("docs/ARCHITECTURE_V2.md");
-  assert.match(arch, /125\s*款\s*YAML\s*配方/);
-  assert.match(arch, /`llm`\s*37、`uncensored`\s*33、`image`\s*20、`video`\s*8、`audio`\s*27/);
+  assert.match(arch, /136\s*款\s*YAML\s*配方/);
+  assert.match(arch, /`llm`\s*37、`uncensored`\s*33、`image`\s*25、`video`\s*11、`audio`\s*30/);
 
   const handoff = readRepo("docs/DEVELOPER_HANDOFF.md");
-  assert.match(handoff, /\*\*125 款\*\*/);
-  assert.match(handoff, /共\s*48\s*份脚本/);
+  assert.match(handoff, /\*\*136 款\*\*/);
+  assert.match(handoff, /共\s*56\s*份脚本/);
+  assert.match(handoff, /共\s*13\s*份\s*YAML\s*清单/);
+  assert.match(handoff, /audio_l4_plus\.yaml/);
+  assert.match(handoff, /multimodal_image_quant\.py/);
+  assert.match(handoff, /multimodal_comfy_graphs\.py/);
+  assert.match(handoff, /multimodal_comfy_video\.py/);
   assert.match(handoff, /共\s*53\s*份迁移/);
   assert.match(handoff, /0053_node_ram_telemetry\.sql/);
   assert.match(handoff, /\*\*`0054`\*\*/);

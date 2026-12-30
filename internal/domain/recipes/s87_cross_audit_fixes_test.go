@@ -39,13 +39,20 @@ func TestS87CrossAuditParamWhitelistsAndVideoDefaultSteps(t *testing.T) {
 		t.Fatalf("model-qwen4-35b-a3b-fp8 默认 max_num_seqs 应为 64，实际=%d", got)
 	}
 
-	for _, vid := range []string{"model-wan22-ti2v-5b", "model-kandinsky5-t2v-lite", "model-ltx-video-2b", "model-wan21-t2v-13b"} {
+	// 4 款 L4 视频配方默认已升级为 ComfyUI 蒸馏加速档（4/8/16 步），切回原版非蒸馏 Diffusers 路线时仍须保持 steps >= 20 防糊片。
+	for vid, fallbackTag := range map[string]string{
+		"model-wan22-ti2v-5b":       "bf16",
+		"model-kandinsky5-t2v-lite": "diffusers_sft",
+		"model-ltx-video-2b":        "diffusers_bf16",
+		"model-wan21-t2v-13b":       "diffusers_fp32",
+	} {
 		rec, err := svc.GetRecipe(ctx, vid)
 		if err != nil {
 			t.Fatalf("读取视频配方 %s 失败: %v", vid, err)
 		}
-		if steps := extractIntParam(nil, rec.WorkflowJSON, "steps", 0); steps < 20 {
-			t.Fatalf("非蒸馏视频配方 %s 默认 steps 应 >=20 防糊片，实际=%d", vid, steps)
+		route, ok := resolveVideoQuantRouteForRecipe(rec, map[string]any{"quant_tag": fallbackTag})
+		if !ok || route.DefaultSteps < 20 {
+			t.Fatalf("视频配方 %s 的非蒸馏 Diffusers 回退路线 %s 默认 steps 应 >=20 防糊片，实际 ok=%v steps=%d", vid, fallbackTag, ok, route.DefaultSteps)
 		}
 	}
 }

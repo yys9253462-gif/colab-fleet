@@ -258,7 +258,10 @@ type RouteTarget struct {
 	CUPerHour         float64
 	AccountBalance    float64
 	AvgLatencyMS      float64
-	EngineType        string  // 推断或声明的上游推理引擎（如 llama-server / vllm）
+	EngineType        string  // 推断或声明的上游推理引擎（如 llama-server / vllm / sglang-omni）
+	PipelineKind      string  // 配方或部署声明的管线标识（如 voxcpm2_sglang_omni / dots_tts_sglang_omni / zonos3_mini）
+	AudioBackend      string  // 音频部署声明的后端类型（如 sglang-omni / faster-whisper / native）
+	MaxNumSeqs        int     // 部署配置的最大并发请求路数（0 表示未声明走默认护栏）
 	ParallelSlots     int     // 部署并行槽位数（0 表示未声明走默认策略，1 表示单槽严格串行）
 	GenerationTPS     float64 // 近期实测解码速率（词元/秒，来自 gateway_requests.timings_generation_tps）
 	Tuning            *RuntimeTuning

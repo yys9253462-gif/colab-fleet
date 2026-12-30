@@ -100,9 +100,11 @@ func TestS62AudioControlsInstructionsAndYAMLFixes(t *testing.T) {
 				"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 				"models/image.yaml":         {Data: []byte("models:\n")},
 				"models/image_l4.yaml":      {Data: []byte("models:\n")},
+				"models/image_l4_plus.yaml": {Data: []byte("models:\n")},
 				"models/video.yaml":         {Data: []byte("models:\n")},
 				"models/audio.yaml":         {Data: []byte("models:\n")},
 				"models/audio_l4.yaml":      {Data: []byte("models:\n")},
+				"models/audio_l4_plus.yaml": {Data: []byte("models:\n")},
 			}
 		}
 		nanYAML := `models:
@@ -179,19 +181,25 @@ func TestS62AudioControlsInstructionsAndYAMLFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("全部27款内置音频配方均在AudioControls或ASR协议全集覆盖", func(t *testing.T) {
+	t.Run("全部30款内置音频配方均在AudioControls或ASR能力矩阵全集覆盖", func(t *testing.T) {
 		cat := MustLoad()
 		audioSpecs := cat.ByCategory("audio")
-		if len(audioSpecs) != 27 {
-			t.Fatalf("音频分类应有 27 款模型，实际 %d", len(audioSpecs))
+		if len(audioSpecs) != 30 {
+			t.Fatalf("音频分类应有 30 款模型，实际 %d", len(audioSpecs))
 		}
 		for _, spec := range audioSpecs {
 			if spec.Protocol() == ProtocolAudioTranscriptions {
+				if !BuiltinASRControlsForSpec(spec).Known {
+					t.Errorf("内置语音转写模型 %s (%s) 未在 BuiltinASRControls 中登记", spec.ID, spec.ModelRepo)
+				}
 				continue
 			}
 			ctrl := BuiltinAudioControls(spec.ModelRepo)
 			if !ctrl.IsKnown() {
 				t.Errorf("内置音频合成模型 %s (%s) 未在 BuiltinAudioControls 中登记", spec.ID, spec.ModelRepo)
+			}
+			if !BuiltinAudioControlsForSpec(spec).IsKnown() {
+				t.Errorf("内置音频合成模型 %s (%s) 未在 BuiltinAudioControlsForSpec 中登记", spec.ID, spec.ModelRepo)
 			}
 		}
 	})

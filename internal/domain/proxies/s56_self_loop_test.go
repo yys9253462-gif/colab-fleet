@@ -10,7 +10,7 @@ import (
 )
 
 func TestS56SelfLoopProxyDetectionAndStaleTestSummary(t *testing.T) {
-	hostIP := "13.63.71.232"
+	hostIP := "198.51.100.10"
 	env := setupTestEnv(t,
 		proxies.WithHostPublicIPs(hostIP),
 		proxies.WithHostResolver(func(_ context.Context, host string) ([]netip.Addr, error) {
@@ -18,7 +18,7 @@ func TestS56SelfLoopProxyDetectionAndStaleTestSummary(t *testing.T) {
 			case "rd1.example.com":
 				return []netip.Addr{netip.MustParseAddr(hostIP)}, nil
 			case "us1.example.com":
-				return []netip.Addr{netip.MustParseAddr("52.15.85.12")}, nil
+				return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
 			default:
 				return nil, nil
 			}

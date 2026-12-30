@@ -27,11 +27,13 @@ type multimodalRuntimeProfile struct {
 	DefaultFrames       int
 	ResDeltaPerMP       float64
 	FrameDeltaPer48     float64
+	DefaultMaxNumSeqs   int
+	PerSeqDeltaGB       float64
 }
 
 // multimodalRuntimeProfiles 覆盖全部大卡直驻切换、比例预占池与动态分辨率/帧数多模态模型（按 recipe.ID 与小写仓库双键检索）。
 var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
-	// 图像模型（17 款：14 款大卡直驻/阶跃 + 3 款高分辨增量）
+	// 图像模型（25 款：覆盖全部存量升级与 5 款 2026 T1 L4 生图旗舰）
 	"model-minimax-h3-image": {
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.0,
 	},
@@ -59,15 +61,23 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
 	},
 	"model-krea2-raw": {
-		ResidentThresholdGB: 59.2, ResidentVRAMGB: 40.0,
+		ResidentThresholdGB: 34.0, ResidentVRAMGB: 20.5,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.0,
 	},
+	"model-krea2-turbo": {
+		ResidentThresholdGB: 34.0, ResidentVRAMGB: 20.5,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
+	},
 	"model-ideogram-46-dev": {
-		ResidentThresholdGB: 62.6, ResidentVRAMGB: 42.0,
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 21.5,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.0,
 	},
 	"model-ernie-image": {
 		ResidentThresholdGB: 53.2, ResidentVRAMGB: 36.0,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
+	},
+	"model-ernie-image-turbo": {
+		ResidentThresholdGB: 42.0, ResidentVRAMGB: 28.5,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
 	},
 	"model-qwen-image-2512": {
@@ -75,23 +85,23 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.5,
 	},
 	"model-qwen-image-21-turbo": {
-		ResidentThresholdGB: 54.4, ResidentVRAMGB: 37.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
 	},
 	"model-qwen-image-21": {
-		ResidentThresholdGB: 55.4, ResidentVRAMGB: 38.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 2.0,
 	},
 	"model-flux2-klein-4b": {
 		ResidentThresholdGB: 29.8, ResidentVRAMGB: 19.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.5,
 	},
+	"model-flux2-klein-9b-kv": {
+		ResidentThresholdGB: 29.0, ResidentVRAMGB: 20.5,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.5,
+	},
 	"model-z-image-turbo": {
-		ResidentThresholdGB: 55.0, ResidentVRAMGB: 31.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.6,
 	},
 	"model-z-image-base": {
-		ResidentThresholdGB: 36.6, ResidentVRAMGB: 25.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
 	},
 	"model-glm-image": {
@@ -103,13 +113,19 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
 	},
 	"model-chroma1-hd": {
-		ResidentThresholdGB: 47.0, ResidentVRAMGB: 32.0,
 		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.8,
+	},
+	"model-p-image-oss": {
+		ResidentThresholdGB: 36.0, ResidentVRAMGB: 22.0,
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.6,
+	},
+	"model-moss-image-kromoss": {
+		DefaultPixels: 1024 * 1024, ResDeltaPerMP: 1.6,
 	},
 	"model-sdxl-turbo": {
 		DefaultPixels: 512 * 512, ResDeltaPerMP: 1.5,
 	},
-	// 视频模型（8 款：4 款大卡直驻 + 全 8 款长帧/高分辨增量）
+	// 视频模型（11 款：4 款大卡专属 + 7 款 L4 极速路线，含全部 3 款 2026 T1 L4 新增视频旗舰）
 	"model-minimax-h3": {
 		DefaultPixels: 960 * 544, DefaultFrames: 124, ResDeltaPerMP: 5.0, FrameDeltaPer48: 5.5,
 	},
@@ -123,22 +139,27 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 		DefaultPixels: 640 * 384, DefaultFrames: 49, ResDeltaPerMP: 4.0, FrameDeltaPer48: 4.0,
 	},
 	"model-wan22-ti2v-5b": {
-		ResidentThresholdGB: 57.0, ResidentVRAMGB: 29.0,
 		DefaultPixels: 832 * 480, DefaultFrames: 49, ResDeltaPerMP: 3.0, FrameDeltaPer48: 3.5,
 	},
 	"model-kandinsky5-t2v-lite": {
-		ResidentThresholdGB: 41.6, ResidentVRAMGB: 29.0,
 		DefaultPixels: 768 * 512, DefaultFrames: 49, ResDeltaPerMP: 3.0, FrameDeltaPer48: 3.5,
 	},
 	"model-ltx-video-2b": {
-		ResidentThresholdGB: 48.4, ResidentVRAMGB: 22.0,
 		DefaultPixels: 768 * 512, DefaultFrames: 49, ResDeltaPerMP: 2.5, FrameDeltaPer48: 3.0,
 	},
 	"model-wan21-t2v-13b": {
-		ResidentThresholdGB: 49.1, ResidentVRAMGB: 22.0,
 		DefaultPixels: 832 * 480, DefaultFrames: 49, ResDeltaPerMP: 2.5, FrameDeltaPer48: 3.0,
 	},
-	// 音频与音乐特殊模型
+	"model-wan22-t2v-a14b-l4-4step": {
+		DefaultPixels: 832 * 480, DefaultFrames: 49, ResDeltaPerMP: 3.5, FrameDeltaPer48: 3.5,
+	},
+	"model-hunyuan-video-15-l4": {
+		DefaultPixels: 848 * 480, DefaultFrames: 49, ResDeltaPerMP: 3.5, FrameDeltaPer48: 3.5,
+	},
+	"model-ltx-video-13b-distilled": {
+		DefaultPixels: 768 * 512, DefaultFrames: 49, ResDeltaPerMP: 3.0, FrameDeltaPer48: 3.0,
+	},
+	// 音频与音乐特殊及 L4 并发模型（覆盖全部新增 3 款语音配方及升级后的 SGLang Omni / Diffusers 音频档）
 	"model-minimax-music3": {
 		ResidentThresholdGB: 38.0, ResidentVRAMGB: 28.0,
 	},
@@ -146,16 +167,41 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 		ResidentThresholdGB: 38.0, ResidentVRAMGB: 26.0,
 	},
 	"model-acestep-1.5-xl-turbo": {
-		ResidentThresholdGB: 36.0, ResidentVRAMGB: 24.5,
+		// 已升级官方 Diffusers BF16 全家桶（10.34 GiB），L4 即全直驻 15.0 GiB，大卡无需额外卸载翻倍
+		ResidentThresholdGB: 0, ResidentVRAMGB: 15.0,
 	},
 	"model-fish-s2-pro": {
 		ResidentThresholdGB: 36.0, ResidentVRAMGB: 22.0,
+		DefaultMaxNumSeqs: 2, PerSeqDeltaGB: 0.35,
 	},
 	"model-zonos3-mini": {
 		ResidentThresholdGB: 36.0, ResidentVRAMGB: 18.0,
+		DefaultMaxNumSeqs: 6, PerSeqDeltaGB: 0.25,
 	},
 	"model-ming-30-tts": {
 		ResidentThresholdGB: 36.0, ResidentVRAMGB: 19.5,
+		DefaultMaxNumSeqs: 6, PerSeqDeltaGB: 0.25,
+	},
+	"model-voxcpm2-l4": {
+		DefaultMaxNumSeqs: 8, PerSeqDeltaGB: 0.25,
+	},
+	"model-qwen3-tts-l4": {
+		DefaultMaxNumSeqs: 8, PerSeqDeltaGB: 0.20,
+	},
+	"model-cosyvoice3-l4": {
+		DefaultMaxNumSeqs: 8, PerSeqDeltaGB: 0.18,
+	},
+	"model-dots-tts-mf": {
+		DefaultMaxNumSeqs: 8, PerSeqDeltaGB: 0.22,
+	},
+	"model-qwen3-tts-06b-l4": {
+		DefaultMaxNumSeqs: 12, PerSeqDeltaGB: 0.12,
+	},
+	"model-fun-asr-nano-2512": {
+		DefaultMaxNumSeqs: 8, PerSeqDeltaGB: 0.10,
+	},
+	"model-faster-whisper-large-v3-turbo": {
+		DefaultMaxNumSeqs: 8, PerSeqDeltaGB: 0.08,
 	},
 	"model-drama-3-int4": {
 		PoolFraction: Drama3PoolFraction, PoolFloorGB: 64.0, FixedWeightsGB: 22.40,
@@ -163,57 +209,75 @@ var multimodalRuntimeProfiles = map[string]multimodalRuntimeProfile{
 }
 
 var multimodalRepoToID = map[string]string{
-	"minimaxai/minimax-h3-image":                           "model-minimax-h3-image",
-	"black-forest-labs/flux-3-image-klein-comfy":           "model-flux3-image-klein",
-	"black-forest-labs/flux-3-image-klein":                 "model-flux3-image-klein-bf16",
-	"comfy-org/ming-image":                                 "model-ming-image-02-design",
-	"unsloth/qwen-image-2512-gguf":                         "model-qwen-image-2512-l4-gguf",
-	"unsloth/z-image-turbo-fp8":                            "model-z-image-turbo",
-	"comfy-org/qwen-image-2.1":                             "model-qwen-image-21-turbo",
-	"black-forest-labs/flux.2-dev":                         "model-flux2-dev",
-	"diffusers/flux.2-dev-bnb-4bit":                        "model-flux2-dev-4bit",
-	"krea/krea-2-raw":                                      "model-krea2-raw",
-	"ideogram-ai/ideogram-4.6-dev":                         "model-ideogram-46-dev",
-	"baidu/ernie-image":                                    "model-ernie-image",
-	"qwen/qwen-image-2512":                                 "model-qwen-image-2512",
-	"qwen/qwen-image-2.1-turbo":                            "model-qwen-image-21-turbo",
-	"qwen/qwen-image-2.1":                                  "model-qwen-image-21",
-	"black-forest-labs/flux.2-klein-4b":                    "model-flux2-klein-4b",
-	"tongyi-mai/z-image-turbo":                             "model-z-image-turbo",
-	"tongyi-mai/z-image":                                   "model-z-image-base",
-	"zai-org/glm-image":                                    "model-glm-image",
-	"meituan-longcat/longcat-image":                        "model-longcat-image",
-	"lodestones/chroma1-hd":                                "model-chroma1-hd",
-	"stabilityai/sdxl-turbo":                               "model-sdxl-turbo",
-	"minimaxai/minimax-h3":                                 "model-minimax-h3",
-	"unsloth/ltx-2.5-fp8":                                  "model-ltx25-diffusers",
-	"wan-ai/wan2.2-t2v-a14b-diffusers":                     "model-wan22-t2v-a14b",
-	"bestwishysh/helios-distilled":                         "model-helios-distilled",
-	"wan-ai/wan2.2-ti2v-5b-diffusers":                      "model-wan22-ti2v-5b",
-	"kandinskylab/kandinsky-5.0-t2v-lite-sft-5s-diffusers": "model-kandinsky5-t2v-lite",
-	"lightricks/ltx-video":                                 "model-ltx-video-2b",
-	"wan-ai/wan2.1-t2v-1.3b-diffusers":                     "model-wan21-t2v-13b",
-	"minimaxai/minimax-music-3":                            "model-minimax-music3",
-	"minimaxai/minimax-music3":                             "model-minimax-music3",
-	"ace-music/acestep-v15-xl-turbo":                       "model-acestep-1.5-xl-turbo",
-	"fishaudio/s2-pro":                                     "model-fish-s2-pro",
-	"zyphra/zonos3-mini":                                   "model-zonos3-mini",
-	"inclusionai/ming-3.0-tts-0.5b":                        "model-ming-30-tts",
-	"fishaudio/drama-3-int4":                               "model-drama-3-int4",
+	"minimaxai/minimax-h3-image":                            "model-minimax-h3-image",
+	"black-forest-labs/flux-3-image-klein-comfy":            "model-flux3-image-klein",
+	"black-forest-labs/flux-3-image-klein":                  "model-flux3-image-klein-bf16",
+	"comfy-org/ming-image":                                  "model-ming-image-02-design",
+	"unsloth/qwen-image-2512-gguf":                          "model-qwen-image-2512-l4-gguf",
+	"unsloth/z-image-turbo-fp8":                             "model-z-image-turbo",
+	"comfy-org/qwen-image-2.1":                              "model-qwen-image-21-turbo",
+	"comfy-org/krea-2":                                      "model-krea2-raw",
+	"ideogram-ai/ideogram-4.6-dev-comfy":                    "model-ideogram-46-dev",
+	"comfy-org/z-image-turbo":                               "model-z-image-turbo",
+	"comfy-org/z-image":                                     "model-z-image-base",
+	"comfy-org/chroma1-hd":                                  "model-chroma1-hd",
+	"baidu/ernie-image-turbo":                               "model-ernie-image-turbo",
+	"black-forest-labs/flux.2-klein-9b-kv-fp8":              "model-flux2-klein-9b-kv",
+	"prunaai/p-image-oss-comfy":                             "model-p-image-oss",
+	"comfy-org/moss-image":                                  "model-moss-image-kromoss",
+	"black-forest-labs/flux.2-dev":                          "model-flux2-dev",
+	"diffusers/flux.2-dev-bnb-4bit":                         "model-flux2-dev-4bit",
+	"krea/krea-2-raw":                                       "model-krea2-raw",
+	"ideogram-ai/ideogram-4.6-dev":                          "model-ideogram-46-dev",
+	"baidu/ernie-image":                                     "model-ernie-image",
+	"qwen/qwen-image-2512":                                  "model-qwen-image-2512",
+	"qwen/qwen-image-2.1-turbo":                             "model-qwen-image-21-turbo",
+	"qwen/qwen-image-2.1":                                   "model-qwen-image-21",
+	"black-forest-labs/flux.2-klein-4b":                     "model-flux2-klein-4b",
+	"tongyi-mai/z-image-turbo":                              "model-z-image-turbo",
+	"tongyi-mai/z-image":                                    "model-z-image-base",
+	"zai-org/glm-image":                                     "model-glm-image",
+	"meituan-longcat/longcat-image":                         "model-longcat-image",
+	"lodestones/chroma1-hd":                                 "model-chroma1-hd",
+	"stabilityai/sdxl-turbo":                                "model-sdxl-turbo",
+	"minimaxai/minimax-h3":                                  "model-minimax-h3",
+	"unsloth/ltx-2.5-fp8":                                   "model-ltx25-diffusers",
+	"wan-ai/wan2.2-t2v-a14b-diffusers":                      "model-wan22-t2v-a14b",
+	"bestwishysh/helios-distilled":                          "model-helios-distilled",
+	"wan-ai/wan2.2-ti2v-5b-diffusers":                       "model-wan22-ti2v-5b",
+	"comfy-org/wan-2.2":                                     "model-wan22-ti2v-5b",
+	"comfy-org/hunyuan-video-1.5":                           "model-hunyuan-video-15-l4",
+	"kandinskylab/kandinsky-5.0-t2v-lite-sft-5s-diffusers":  "model-kandinsky5-t2v-lite",
+	"kandinskylab/kandinsky-5.0-t2v-lite-distilled16steps-5s": "model-kandinsky5-t2v-lite",
+	"lightricks/ltx-video":                                  "model-ltx-video-2b",
+	"wan-ai/wan2.1-t2v-1.3b-diffusers":                      "model-wan21-t2v-13b",
+	"comfy-org/wan-2.1":                                     "model-wan21-t2v-13b",
+	"minimaxai/minimax-music-3":                             "model-minimax-music3",
+	"minimaxai/minimax-music3":                              "model-minimax-music3",
+	"ace-music/acestep-v15-xl-turbo":                        "model-acestep-1.5-xl-turbo",
+	"ace-music/acestep-v15-xl-turbo-diffusers":              "model-acestep-1.5-xl-turbo",
+	"fishaudio/s2-pro":                                      "model-fish-s2-pro",
+	"zyphra/zonos3-mini":                                    "model-zonos3-mini",
+	"inclusionai/ming-3.0-tts-0.5b":                         "model-ming-30-tts",
+	"funaudiollm/fun-asr-nano-2512-hf":                      "model-fun-asr-nano-2512",
+	"dots-studio/dots.tts-mf":                               "model-dots-tts-mf",
+	"qwen/qwen3-tts-12hz-0.6b-base":                         "model-qwen3-tts-06b-l4",
+	"mobiuslabsgmbh/faster-whisper-large-v3-turbo":          "model-faster-whisper-large-v3-turbo",
+	"fishaudio/drama-3-int4":                                "model-drama-3-int4",
 }
 
 func lookupMultimodalProfile(rec RecipeOut, params map[string]any) (multimodalRuntimeProfile, bool) {
 	if isDrama3SM80Only(rec, params) {
 		return multimodalRuntimeProfiles["model-drama-3-int4"], true
 	}
+	if prof, ok := multimodalRuntimeProfiles[strings.TrimSpace(rec.ID)]; ok {
+		return prof, true
+	}
 	modelLow := strings.ToLower(strings.TrimSpace(resolveModelName(rec, params)))
 	if id, ok := multimodalRepoToID[modelLow]; ok {
 		if prof, exists := multimodalRuntimeProfiles[id]; exists {
 			return prof, true
 		}
-	}
-	if prof, ok := multimodalRuntimeProfiles[strings.TrimSpace(rec.ID)]; ok {
-		return prof, true
 	}
 	return multimodalRuntimeProfile{}, false
 }
@@ -259,9 +323,25 @@ func memoryParamKeys(rec RecipeOut) (contextKey, quantKey string) {
 	switch ResolveAdapter(rec).EngineKind() {
 	case "llama-server":
 		return "ctx_size", "quant_tag"
+	case string(catalog.EngineDiffusersImage), string(catalog.EngineDiffusersVideo):
+		return "max_model_len", "quant_tag"
+	case string(catalog.EngineTTSServer), string(catalog.EngineAudioServer):
+		if hasParamOrWorkflowKey(rec, "quant_tag") {
+			return "max_num_seqs", "quant_tag"
+		}
+		return "max_num_seqs", "quantization"
 	case string(catalog.EngineStrata):
 		return "ctx_size", "strata_variant"
 	case "custom":
+		if _, _, managed := resolveManagedASREngine(rec); managed {
+			if hasParamOrWorkflowKey(rec, "compute_type") {
+				return "max_num_seqs", "compute_type"
+			}
+			if hasParamOrWorkflowKey(rec, "quant_tag") {
+				return "max_num_seqs", "quant_tag"
+			}
+			return "max_num_seqs", "quantization"
+		}
 		cmd := toString(rec.WorkflowJSON["start_command"])
 		for _, key := range []string{"max_model_len", "ctx_size", "context_length"} {
 			if strings.Contains(cmd, "{"+key+"}") {
@@ -276,12 +356,30 @@ func memoryParamKeys(rec RecipeOut) (contextKey, quantKey string) {
 	return contextKey, quantKey
 }
 
+func hasParamOrWorkflowKey(rec RecipeOut, key string) bool {
+	if rec.WorkflowJSON != nil {
+		if _, ok := rec.WorkflowJSON[key]; ok {
+			return true
+		}
+	}
+	for _, p := range rec.ExtractedParams {
+		if strings.EqualFold(strings.TrimSpace(toString(p["key"])), key) {
+			return true
+		}
+	}
+	return false
+}
+
 func recipeMemoryDefaults(rec RecipeOut) (int, string) {
 	defaults := mergeRecipeParams(rec, nil)
 	contextKey, quantKey := memoryParamKeys(rec)
-	ctx := extractIntParam(defaults, rec.WorkflowJSON, contextKey, 16384)
+	ctxFallback := 16384
+	if contextKey == "max_num_seqs" {
+		ctxFallback = 0
+	}
+	ctx := extractIntParam(defaults, rec.WorkflowJSON, contextKey, ctxFallback)
 	quantDefault := rec.DefaultQuant
-	if quantKey == "quant_tag" {
+	if quantKey == "quant_tag" && ResolveAdapter(rec).EngineKind() == string(catalog.EngineLlamaServer) {
 		quantDefault = "Q4_K_M"
 	}
 	return ctx, extractStringParam(defaults, rec.WorkflowJSON, quantKey, quantDefault)
@@ -349,14 +447,86 @@ func multimodalRecipeMemory(rec RecipeOut, params map[string]any, base, extraDel
 		return memoryBreakdown(weights, kv, overhead)
 	}
 
-	// 2. 区分小卡卸载态与大卡自动整卡直驻态（或 FLUX-3 >=34G 启用 9B 扩写器）
+	// 2. 区分小卡卸载态与大卡自动整卡直驻态（或 FLUX-3 >=34G 启用 9B 扩写器），
+	// 生图与视频多档位配方优先读取量化路线决议器返回的动态显存与直驻阈值。
 	effectiveBase := base
-	if hasProf && prof.ResidentThresholdGB > 0 && targetVRAMGB >= prof.ResidentThresholdGB {
-		effectiveBase = maxFloat(effectiveBase, prof.ResidentVRAMGB)
+	residentThreshold := prof.ResidentThresholdGB
+	residentVRAM := prof.ResidentVRAMGB
+	adapterKind := ResolveAdapter(rec).EngineKind()
+	if !modelChanged && adapterKind == string(catalog.EngineDiffusersImage) {
+		if route, ok := resolveImageQuantRouteForRecipe(rec, params); ok {
+			if route.VRAMGB > 0 {
+				effectiveBase = route.VRAMGB
+			}
+			residentThreshold = route.ResidentThresholdGB
+			residentVRAM = route.ResidentVRAMGB
+		}
+	} else if !modelChanged && adapterKind == string(catalog.EngineDiffusersVideo) {
+		if route, ok := resolveVideoQuantRouteForRecipe(rec, params); ok {
+			if route.VRAMGB > 0 {
+				effectiveBase = route.VRAMGB
+			}
+			residentThreshold = route.ResidentThresholdGB
+			residentVRAM = route.ResidentVRAMGB
+		}
+	}
+	if residentThreshold > 0 && targetVRAMGB >= residentThreshold {
+		effectiveBase = maxFloat(effectiveBase, residentVRAM)
+	}
+
+	// 2.5 音频与语音转写动态显存重算：联动 max_num_seqs 并发槽位与 quant_tag / compute_type 精度档位。
+	cat := strings.ToLower(strings.TrimSpace(rec.Category))
+	if cat == "audio" && !modelChanged {
+		defSeqs := prof.DefaultMaxNumSeqs
+		if defSeqs <= 0 {
+			defSeqs = extractIntParam(nil, rec.WorkflowJSON, "max_num_seqs", 0)
+		}
+		perSeqDelta := prof.PerSeqDeltaGB
+		if perSeqDelta <= 0 && (defSeqs > 0 || isSGLangOmniPipelineOrModel(resolveModelName(rec, params), params, rec.WorkflowJSON)) {
+			perSeqDelta = 0.20
+		}
+		if defSeqs > 0 && perSeqDelta > 0 {
+			curSeqs := extractIntParam(params, rec.WorkflowJSON, "max_num_seqs", defSeqs)
+			if curSeqs > 0 && curSeqs != defSeqs {
+				delta := float64(curSeqs-defSeqs) * perSeqDelta
+				floorVRAM := maxFloat(2.0, roundTo(effectiveBase*0.65, 2))
+				effectiveBase = maxFloat(floorVRAM, roundTo(effectiveBase+delta, 2))
+			}
+		}
+		// CTranslate2 faster-whisper compute_type 或显式音频量化档位联动显存核算
+		audioQuant := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "compute_type", "")))
+		if audioQuant == "" {
+			audioQuant = strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "quant_tag", "")))
+		}
+		if audioQuant == "" {
+			audioQuant = strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "quantization", "")))
+		}
+		defAudioQuant := strings.ToLower(strings.TrimSpace(rec.DefaultQuant))
+		if audioQuant != "" && audioQuant != defAudioQuant {
+			switch audioQuant {
+			case "int8_float16", "int8":
+				if strings.Contains(strings.ToLower(rec.ID+rec.ModelRepo), "faster-whisper") {
+					effectiveBase = maxFloat(1.8, roundTo(effectiveBase-0.6, 2))
+				} else if !isSGLangOmniPipelineOrModel(resolveModelName(rec, params), params, rec.WorkflowJSON) {
+					effectiveBase = maxFloat(2.0, roundTo(effectiveBase*0.85, 2))
+				}
+			case "float32", "fp32":
+				if strings.Contains(strings.ToLower(rec.ID+rec.ModelRepo), "faster-whisper") {
+					effectiveBase = roundTo(effectiveBase+1.5, 2)
+				}
+			case "bf16_offload", "int8_offload":
+				if defAudioQuant == "bf16" || defAudioQuant == "fp16" {
+					effectiveBase = maxFloat(2.0, roundTo(effectiveBase*0.75, 2))
+				}
+			case "bf16", "fp16":
+				if defAudioQuant == "bf16_offload" || defAudioQuant == "int8_offload" {
+					effectiveBase = roundTo(effectiveBase*1.30, 2)
+				}
+			}
+		}
 	}
 
 	// 3. 动态激活峰值增量（高分辨率 / 超长帧数 / 多张批量出图）
-	cat := strings.ToLower(strings.TrimSpace(rec.Category))
 	defPixels := prof.DefaultPixels
 	resDeltaPerMP := prof.ResDeltaPerMP
 	defFrames := prof.DefaultFrames
@@ -410,6 +580,11 @@ func recipeMemoryForTargetVRAM(rec RecipeOut, params map[string]any, batch int, 
 	params = mergeRecipeParams(rec, params)
 	defaultModel := resolveModelName(rec, mergeRecipeParams(rec, nil))
 	modelChanged := !strings.EqualFold(resolveModelName(rec, params), defaultModel)
+	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineDiffusersImage) {
+		modelChanged = !isImageRouteModelRepo(rec, rawModelName(rec, params))
+	} else if ResolveAdapter(rec).EngineKind() == string(catalog.EngineDiffusersVideo) {
+		modelChanged = !isVideoRouteModelRepo(rec, rawModelName(rec, params))
+	}
 	basis := "recipe_baseline"
 
 	switch strings.ToLower(strings.TrimSpace(rec.Category)) {
@@ -541,7 +716,13 @@ func isRecognizedQuantValue(q string) bool {
 		"q2_k", "q2_k_xl", "iq2_xxs", "iq2_xs", "iq2_s", "gsq-rco-iq2_s", "chips-compact",
 		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m",
 		"f16", "mxfp4", "nvfp4",
-		"int8-convrot", "w4a8", "comfy_int8_w4a8", "gguf_q8_0", "int8_offload", "faster-whisper":
+		"int8-convrot", "int8_convrot", "w4a8", "w4a8_int8", "comfy_int8_w4a8", "fp8_mixed",
+		"q4_k_m_4step", "q4_k_m_8step", "int8_dmd_8step", "int8_sft_25step",
+		"fp16_4step", "bf16_4step", "bf16_16step", "bf16_distilled_8step",
+		"fp8_4step", "fp8_cfg_distilled", "fp8_distilled_8step",
+		"diffusers_sft", "diffusers_bf16", "diffusers_fp32", "bf16_offload",
+		"float16", "int8_float16", "bfloat16", "float32", "fp32",
+		"gguf_q8_0", "int8_offload", "faster-whisper":
 		return true
 	}
 	return false
@@ -555,6 +736,24 @@ func estimateRequiredDiskGB(rec RecipeOut, params map[string]any) float64 {
 	if engine == string(catalog.EngineStrata) {
 		_, total := strataDiskBreakdown(rec, params)
 		return maxFloat(base, total)
+	}
+	if engine == string(catalog.EngineDiffusersImage) {
+		merged := mergeRecipeParams(rec, params)
+		if isImageRouteModelRepo(rec, rawModelName(rec, merged)) {
+			if route, ok := resolveImageQuantRouteForRecipe(rec, merged); ok && route.DiskGB > 0 {
+				return route.DiskGB
+			}
+		}
+		return base
+	}
+	if engine == string(catalog.EngineDiffusersVideo) {
+		merged := mergeRecipeParams(rec, params)
+		if isVideoRouteModelRepo(rec, rawModelName(rec, merged)) {
+			if route, ok := resolveVideoQuantRouteForRecipe(rec, merged); ok && route.DiskGB > 0 {
+				return route.DiskGB
+			}
+		}
+		return base
 	}
 	if engine != "llama-server" {
 		return base
@@ -607,12 +806,14 @@ func isSGLangOmniPipelineOrModel(model string, params, workflow map[string]any) 
 	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, workflow, "pipeline_kind", "")))
 	switch pk {
 	case "zonos3_mini", "ming3_tts", "fish_s2_pro",
-		"voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "cosyvoice3_sglang_omni":
+		"voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "qwen3_tts_06b_sglang_omni",
+		"cosyvoice3_sglang_omni", "dots_tts_sglang_omni", "fun_asr_nano_sglang_omni":
 		return true
 	}
 	low := strings.ToLower(strings.TrimSpace(model))
 	return strings.Contains(low, "zonos3") || strings.Contains(low, "ming-3.0-tts") ||
-		strings.Contains(low, "fishaudio/s2-pro") || strings.HasSuffix(low, "/s2-pro")
+		strings.Contains(low, "fishaudio/s2-pro") || strings.HasSuffix(low, "/s2-pro") ||
+		strings.Contains(low, "dots.tts")
 }
 
 // recipeWorkflowForProbe 按 recipeID 查找对应配方工作流定义，

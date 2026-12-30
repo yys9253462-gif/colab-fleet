@@ -42,20 +42,24 @@ func TestS68CanonicalGPUTiersFromColabTruthAndNoCliffDeadlock(t *testing.T) {
 	}
 
 	// 曾撞真机 92% 悬崖的模型：在真机 L4 (22.49×0.92=20.69) 与 T4 (15.00×0.92=13.80) 上必须被矩阵阻断，不再误推 L4/T4
+	// 其中 model-qwen-image-21 默认档已升级为 L4 稳跑的 comfy_int8_w4a8（16.5 GiB），切回 bf16（23.5 GiB）时仍须在 L4 阻断。
 	svc, _, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
 	ctx := context.Background()
 	cliffCases := []struct {
 		recipeID    string
+		quant       string
 		blockedTier string
 	}{
-		{"model-flux2-dev-4bit", "L4-24GB"},
-		{"model-qwen-image-21", "L4-24GB"},
-		{"model-moss-tts-v1.5", "L4-24GB"},
-		{"model-acestep-1.5", "T4-16GB"},
+		{"model-flux2-dev-4bit", "", "L4-24GB"},
+		{"model-qwen-image-21", "bf16", "L4-24GB"},
+		{"model-glm-image", "", "L4-24GB"},
+		{"model-moss-tts-v1.5", "", "L4-24GB"},
+		{"model-acestep-1.5", "", "T4-16GB"},
 	}
 	for _, tc := range cliffCases {
 		mat, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{
 			RecipeID:        tc.recipeID,
+			Quantization:    tc.quant,
 			BatchSize:       1,
 			ExtraOverheadGB: 2,
 		})

@@ -79,7 +79,8 @@ func isPrequantizedRepo(modelID, _ string) bool {
 func adaptGPUArchitecture(gpuType string, rec RecipeOut, params map[string]any, _ bool) (string, error) {
 	isVLLM := ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM)
 	targetModel := resolveModelName(rec, params)
-	quant := extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant)
+	_, quantKey := memoryParamKeys(rec)
+	quant := extractStringParam(params, rec.WorkflowJSON, quantKey, rec.DefaultQuant)
 	if reason := checkGPUArchitectureBlock(gpuType, &rec, params, targetModel, isVLLM, quant); reason != "" {
 		return "", fmt.Errorf("%w: %s", ErrBadRequest, reason)
 	}
@@ -255,6 +256,10 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		logs = append(logs, fmt.Sprintf("[%s] %s", core.UTCNowISO(), ramNote))
 	}
 	renderParams, autoBoosted := withAutoTightVLLMMemUtil(deployUsable, deployOccupied, requiredVRAMGB, rec, mergedParams, req.ForceOverride)
+	if coParams, coActive := withAutoCoresidentFlag(node, req.ReplaceExisting, renderParams); coActive {
+		renderParams = coParams
+		logs = append(logs, fmt.Sprintf("[%s] [同卡共驻护栏] 检测到节点 %s 已有其他活跃 ASR/TTS 部署，已自动导出 NEXUS_MM_CO_RESIDENT=1 触发安全降池", core.UTCNowISO(), node.Name))
+	}
 	if autoBoosted {
 		// 严禁把平台空卡自动提池写死进 mergedParams["gpu_memory_utilization"]，保持落库参数纯净以防污染二次重配或在动态可扩展缓存引擎上人为封顶。
 		if requiredVRAMGB > deployUsable*vllmTightAutoMemUtil {

@@ -606,13 +606,17 @@ export NEXUS_VLLM_VISION_MODE=%q
 				},
 			},
 			{
-				name:      "voxcpm2_sglang_omni不盲塞未核实阶段参数防启动报错",
-				gpuMiB:    "97887",
-				kind:      "voxcpm2_sglang_omni",
-				repo:      "openbmb/VoxCPM2",
-				maxSeqs:   "8",
-				wantParts: []string{"--config ", "sgl_voxcpm2_8090.yaml"},
-				forbid:    []string{"--tts_engine."},
+				name:    "G4_96G下voxcpm2_sglang_omni按实证tts_engine阶段动态封顶0.14并透传并发8",
+				gpuMiB:  "97887",
+				kind:    "voxcpm2_sglang_omni",
+				repo:    "openbmb/VoxCPM2",
+				maxSeqs: "8",
+				wantParts: []string{
+					"--config ", "sgl_voxcpm2_8090.yaml",
+					"--tts_engine.engine.mem_fraction_static 0.14",
+					"--tts_engine.engine.max_running_requests 8",
+					"--tts_engine.engine.cuda_graph_max_bs 8",
+				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

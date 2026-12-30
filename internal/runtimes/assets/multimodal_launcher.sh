@@ -434,6 +434,9 @@ fi
 [ "$_dl_rc" -eq 0 ] || { echo "[星穹多模态] 权重下载异常退出（最终退出码=${_dl_rc}）" >&2; exit "$_dl_rc"; }
 NEXUS_MM_LOCAL_DIR="$(cat "$NEXUS_MM_PATH_FILE")"; export NEXUS_MM_LOCAL_DIR
 [ -n "$NEXUS_MM_LOCAL_DIR" ] && [ -d "$NEXUS_MM_LOCAL_DIR" ] || { echo "[星穹多模态] 错误：未能获取有效本地模型权重目录" >&2; exit 1; }
+if [ -n "${NEXUS_MM_AUX_REPOS:-}${NEXUS_MM_BASE_REPO:-}${NEXUS_MM_LORA_REPO:-}" ] && declare -F _nexus_mm_predownload_aux >/dev/null 2>&1; then
+  _NEXUS_STEP="aux_download"; _nexus_mm_predownload_aux
+fi
 
 # 阶段 B.5：前沿 Diffusers 模块化管线专属组件自检（含 MiniMaxMusic3ConditionEncoder）
 _nexus_diffusers_preflight() {

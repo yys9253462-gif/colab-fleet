@@ -11,8 +11,8 @@ import (
 // 3. P2-054 / A23-06：ValidateInferenceSteps 兼容 MiniMax-H3 短名与组织前缀镜像仓；
 // 4. M-AUD-12：ACE-Music/Ace-Step1.5 规范仓名（含新旧兼容）、Kandinsky-5.0 忽略冗余权重、SDXL-Turbo 去除无效 *.bin、WorkflowSpec.TrustRemoteCode 解析与导出、ExpectedBuiltinCount==74（v2.2.67 扩容 3 款 Muse Glimmer 1.5）。
 func TestS65CatalogFixesAndModelAudit12(t *testing.T) {
-	if ExpectedBuiltinCount != 125 {
-		t.Fatalf("ExpectedBuiltinCount 应为 125，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 136 {
+		t.Fatalf("ExpectedBuiltinCount 应为 136，实际=%d", ExpectedBuiltinCount)
 	}
 	cat := MustLoad()
 	if got := cat.Len(); got != ExpectedBuiltinCount {
@@ -63,11 +63,9 @@ func TestS65CatalogFixesAndModelAudit12(t *testing.T) {
 	if !ok {
 		t.Fatal("内置目录缺少 model-kandinsky5-t2v-lite")
 	}
-	joinedKand := strings.Join(kand.Workflow.IgnorePatterns, ",")
-	for _, pat := range []string{"*.h5", "*.bin", "*.msgpack"} {
-		if !strings.Contains(joinedKand, pat) {
-			t.Errorf("Kandinsky-5.0 缺少冗余忽略模式 %s，实际 %v", pat, kand.Workflow.IgnorePatterns)
-		}
+	joinedKandAllow := strings.Join(kand.Workflow.AllowPatterns, ",")
+	if !strings.Contains(joinedKandAllow, "model/kandinsky5lite_t2v_distilled16steps_5s.safetensors") {
+		t.Errorf("Kandinsky-5.0 升级 ComfyUI 后应通过 allow_patterns 精确锁定 16 步蒸馏权重，实际 %v", kand.Workflow.AllowPatterns)
 	}
 
 	sdxl, ok := cat.Get("model-sdxl-turbo")
@@ -89,16 +87,16 @@ func TestS65CatalogFixesAndModelAudit12(t *testing.T) {
 			t.Fatalf("Chatterbox 初始 packages 不得再裸列 chatterbox-tts（需交由 AUDIO_ENV_SETUP 先装 Blackwell CUDA torch），实际 %v", chatter.Workflow.Packages)
 		}
 	}
-	// LIVE-BUG-05：ChatterboxMultilingualTTS.from_local 必需 ve.pt / s3gen.pt / t3_mtl23ls_v2.safetensors / t3_mtl23ls_v3.safetensors，绝不得被 ignore_patterns 误排
+	// LIVE-BUG-05（S90 升级裁剪）：ChatterboxMultilingualTTS v3 必需 ve.pt / s3gen.pt / t3_mtl23ls_v3.safetensors / conds.pt 绝不得被误排，冗余 v2 权重跳过省 2.0 GiB
 	chatterIgn := strings.Join(chatter.Workflow.IgnorePatterns, ",")
-	for _, mustKeep := range []string{"ve.pt", "s3gen.pt", "t3_mtl23ls_v2.safetensors", "t3_mtl23ls_v3.safetensors", "conds.pt"} {
+	for _, mustKeep := range []string{"ve.pt", "s3gen.pt", "t3_mtl23ls_v3.safetensors", "conds.pt"} {
 		for _, pat := range chatter.Workflow.IgnorePatterns {
 			if pat == mustKeep {
 				t.Fatalf("LIVE-BUG-05：Chatterbox 多语言版必需文件 %s 不得出现在 ignore_patterns 中（当前=%s）", mustKeep, chatterIgn)
 			}
 		}
 	}
-	for _, mustSkip := range []string{"s3gen.safetensors", "t3_cfg.safetensors", "ve.safetensors", "t3_23lang.safetensors"} {
+	for _, mustSkip := range []string{"s3gen.safetensors", "t3_cfg.safetensors", "ve.safetensors", "t3_23lang.safetensors", "t3_mtl23ls_v2.safetensors"} {
 		if !strings.Contains(chatterIgn, mustSkip) {
 			t.Errorf("LIVE-BUG-05：Chatterbox 应继续跳过英文版或冗余副本 %s（当前=%s）", mustSkip, chatterIgn)
 		}

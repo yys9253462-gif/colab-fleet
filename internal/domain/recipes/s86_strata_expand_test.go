@@ -16,8 +16,8 @@ func TestS86StrataExpandedNineModelsMatrixAndDiag(t *testing.T) {
 	svc, _, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
 
 	cat := catalog.MustLoad()
-	if cat.Len() != 125 {
-		t.Fatalf("扩容后内置配方总数应为 125，实际 %d", cat.Len())
+	if cat.Len() != 136 {
+		t.Fatalf("扩容后内置配方总数应为 136，实际 %d", cat.Len())
 	}
 	if len(cat.ByCategory("llm")) != 37 || len(cat.ByCategory("uncensored")) != 33 {
 		t.Fatalf("分类分布异常: llm=%d uncensored=%d", len(cat.ByCategory("llm")), len(cat.ByCategory("uncensored")))

@@ -1,9 +1,9 @@
-# 星穹算力台二代内置模型清单：视频与音画同生模型（8 款，含 MiniMax-H3 最小 124 帧下限）
+# 星穹算力台二代内置模型清单：视频与音画同生模型（11 款：4 款大卡专属 + 7 款 L4 极速 ComfyUI 原生路线）
 models:
   - id: "model-minimax-h3"
     name: "MiniMax-H3（2026 音画同步视频旗舰）"
     category: "video"
-    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰（当前平台网关仅开放文生音画视频，暂不支持 image_url 参考图或首尾帧），已通过精准分支裁剪跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，适配 G4 Blackwell 96GB。"
+    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰（当前平台网关仅开放文生音画视频，暂不支持 image_url 参考图或首尾帧），已通过精准分支裁剪跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，坚持 G4 Blackwell 96GB 大卡专属。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 74
     estimated_disk_gb: 145
@@ -24,24 +24,26 @@ models:
       pipeline_kind: "modular_minimax_h3"
       frames: 124
       fps: 24
+      l4_tier_status: "large_gpu_only"
+      license_warning: "MiniMax-H3 社区许可（排除美/欧/英/韩地区，对外商业托管或高营收须另签授权）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
       ignore_patterns: ["FL2VA/*", "Ref2VA/*", "transformer_ref/*", "assets/*", "docs/*", "scripts/*"]
       start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "MiniMaxAI/MiniMax-H3"}
-      - {key: "frames", label: "生成帧数", type: "number", default: 124}
+      - {key: "frames", label: "生成帧数（>=124 帧）", type: "number", default: 124}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-ltx25-diffusers"
-    name: "LTX-2.5 FP8（公开免门控音画视频）"
+    name: "LTX-2.5 FP8（22B 公开免门控音画视频）"
     category: "video"
-    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（标准 LTX2Pipeline，免 HF_TOKEN），已精准跳过根目录 4 个共 76.64 GB 冗余单文件（LTX-2.5-*.safetensors）与样本图，实测仅需下载 66.20 GB，49 帧实测峰值 37.66 GiB，推荐 A100 80GB / G4 96GB 稳跑并暴露标准视频生成接口。"
+    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（实证 22B 参数，标准 LTX2Pipeline，免 HF_TOKEN），已精准跳过根目录 4 个共 76.64 GB 冗余单文件与样本图，实测仅需下载 66.20 GB，49 帧实测峰值 37.66 GiB，官方 8 步蒸馏，坚持 A100 80GB / G4 96GB 大卡专属。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 39
     estimated_disk_gb: 74
     model_repo: "unsloth/LTX-2.5-FP8"
     license_name: "LTX-2.x-Community"
-    params_b: 19
+    params_b: 22
     default_quant: "fp8"
     release_label: "2026-11 免门控"
     source_url: "https://huggingface.co/unsloth/LTX-2.5-FP8"
@@ -51,20 +53,24 @@ models:
       model_id: "unsloth/LTX-2.5-FP8"
       port: 8200
       health_path: "/health"
+      steps: 8
       frames: 49
       fps: 24
+      l4_tier_status: "large_gpu_only"
+      license_warning: "LTX-2.x 社区许可（年营收达到或超过 1000 万美元须申请商业授权）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
       ignore_patterns: ["LTX-2.5-*.safetensors", "samples/*"]
       start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/LTX-2.5-FP8"}
-      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "steps", label: "官方蒸馏步数（8步）", type: "number", default: 8}
+      - {key: "frames", label: "生成帧数（8k+1）", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan22-t2v-a14b"
-    name: "Wan2.2 T2V-A14B（通义万相电影级双专家旗舰）"
+    name: "Wan2.2 T2V-A14B（A100 全精度电影级双专家旗舰）"
     category: "video"
-    description: "阿里通义万相 Apache-2.0 高低噪双专家 MoE 电影级画质文生视频旗舰（14.3B，实测 117.53 GB），动态物理光影质感极强，适配 A100 80GB / G4 96GB。"
+    description: "阿里通义万相 Apache-2.0 高低噪双专家 MoE 电影级画质文生视频全精度旗舰（14.3B，实测 117.53 GB），动态物理光影质感极强，坚持 A100 80GB / G4 96GB 大卡专属（L4 24GB 4 步极速档请选 model-wan22-t2v-a14b-l4-4step）。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 38
     estimated_disk_gb: 128
@@ -82,6 +88,7 @@ models:
       health_path: "/health"
       frames: 49
       fps: 16
+      l4_tier_status: "large_gpu_only"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
@@ -90,9 +97,9 @@ models:
       - {key: "fps", label: "视频帧率", type: "number", default: 16}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-helios-distilled"
-    name: "Helios-Distilled 14B（实时长视频生成爆款）"
+    name: "Helios-Distilled 14B（A100 实时长视频生成爆款）"
     category: "video"
-    description: "Apache-2.0 开源 14B 蒸馏实时长视频生成引擎（原生 HeliosPyramidPipeline，自动加载 float32 VAE 防伪影），已精准跳过 53.3 GB ODE 分支仅需 74.97 GB，适配 A100 80GB。"
+    description: "Apache-2.0 开源 14B 蒸馏实时长视频生成引擎（原生 HeliosPyramidPipeline，自动加载 float32 VAE 防伪影），已精准跳过 53.3 GB ODE 分支仅需 74.97 GB，坚持 A100 80GB 大卡专属。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 38
     estimated_disk_gb: 82
@@ -110,6 +117,7 @@ models:
       health_path: "/health"
       frames: 49
       fps: 24
+      l4_tier_status: "large_gpu_only"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
       ignore_patterns: ["transformer_ode/*"]
       start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
@@ -119,86 +127,109 @@ models:
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan22-ti2v-5b"
-    name: "Wan2.2 TI2V-5B Diffusers（单卡 24G 轻量文生视频）"
+    name: "Wan2.2 TI2V-5B 4步闪电（L4 24GB 轻量文生视频）"
     category: "video"
-    description: "阿里通义万相 Apache-2.0 轻量级视频引擎（5B，标准 Diffusers 管线，实测 31.85 GB；当前平台网关仅开放文生视频，暂不支持 image_url 参考图），L4 24GB 启用 CPU 卸载无压力运行并暴露标准视频接口。"
+    description: "阿里通义万相 Apache-2.0 轻量视频引擎升级 ComfyUI 原生 4 步极速路线（当前平台网关仅开放文生视频，暂不支持 image_url 参考图）：主仓 FP16 DiT + INT8 UMT5 + 48 通道专用 Wan2.2 VAE 搭配 FastWan 4 步 LoRA 总重 16.54 GiB，4 步 CFG=1.0 较旧版提速 5~10 倍。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18.5
-    estimated_disk_gb: 36
-    model_repo: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    estimated_vram_gb: 16.0
+    estimated_disk_gb: 20
+    model_repo: "Comfy-Org/Wan-2.2"
     license_name: "Apache-2.0"
     params_b: 5
-    default_quant: "bf16"
-    release_label: "2026 精选"
-    source_url: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    default_quant: "fp16_4step"
+    release_label: "2026 L4 4步轻量"
+    source_url: "https://huggingface.co/Comfy-Org/Wan-2.2"
     supports_tuning: true
     workflow:
       engine: "diffusers-video"
-      model_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+      model_id: "Comfy-Org/Wan-2.2"
       port: 8200
       health_path: "/health"
+      pipeline_kind: "comfy_wan22_5b"
+      quant_tag: "fp16_4step"
+      resolution: "832x480"
+      steps: 4
+      guidance_scale: "1.0"
       frames: 49
       fps: 24
-      steps: 30
+      sage_attention: "on"
+      vae_tiling: "on"
+      teacache: "off"
       l4_tier_status: "ready"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：49 帧 24fps CPU 卸载约 70~110s（估算单路）"
-      vram_ledger: "5B DiT 权重约 9.8 GiB + 文本编码器/3D VAE 分时卸载 + 视频潜变量缓冲 → L4 峰值约 18.5 GiB"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 4步 热出片 18s（纯推理 17.19s）/ 冷 40s，稳态显存 16.07 GiB（48ch VAE，24fps，零黑帧）"
+      vram_ledger: "5B FP16 DiT 9.31 GiB + UMT5 INT8 5.30 GiB + 48通道 Wan2.2 VAE 1.31 GiB + FastWan 4步 LoRA 0.62 GiB = 总重 16.54 GiB → Colab L4 实测稳态 16.07 GiB"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
+      allow_patterns: ["split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors", "split_files/text_encoders/umt5_xxl_int8_convrot.safetensors", "split_files/vae/wan2.2_vae.safetensors"]
+      aux_repos: ["Kijai/WanVideo_comfy::FastWan/Wan2_2_5B_FastWanFullAttn_lora_rank_128_bf16.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI Wan2.2 5B 4步）统一拉起 127.0.0.1:{port}'"
     extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"}
-      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/Wan-2.2"}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "fp16_4step", options: ["fp16_4step", "bf16"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "832x480", options: ["832x480", "1280x704"]}
+      - {key: "frames", label: "生成帧数（4k+1）", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
-      - {key: "steps", label: "去噪步数", type: "number", default: 30}
+      - {key: "steps", label: "推理步数（4步闪电）", type: "number", default: 4}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-kandinsky5-t2v-lite"
-    name: "Kandinsky-5.0 T2V Lite（2026-10 轻快 5 秒高清视频）"
+    name: "Kandinsky-5.0 T2V Lite 16步蒸馏（MIT 轻快高清视频）"
     category: "video"
-    description: "Kandinsky 实验室 2026-10 MIT 开源轻快高清文生视频模型（2.0B，瘦身后实测 22.24 GB，原生 Kandinsky5T2VPipeline，支持至 121 帧 768×512），单卡 L4 24GB 流畅出片。"
+    description: "Kandinsky 实验室 MIT 免门禁 16 步蒸馏文生视频模型升级 ComfyUI 原生零插件路线：主仓 2B 蒸馏权重（4.26 GiB）拼装 FP8 Qwen2.5-VL-7B、CLIP-L 与 Hunyuan VAE 总重仅 13.69 GiB（可选切换 Diffusers SFT 路线），16 步 CFG=1.0 单卡 L4 流畅出片。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18
-    estimated_disk_gb: 26
-    model_repo: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
+    estimated_vram_gb: 15.5
+    estimated_disk_gb: 16
+    model_repo: "kandinskylab/Kandinsky-5.0-T2V-Lite-distilled16steps-5s"
     license_name: "MIT"
     params_b: 2
-    default_quant: "bf16"
-    release_label: "2026-10 最新"
-    source_url: "https://huggingface.co/kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
+    default_quant: "bf16_16step"
+    release_label: "2026-10 MIT 16步"
+    source_url: "https://huggingface.co/kandinskylab/Kandinsky-5.0-T2V-Lite-distilled16steps-5s"
     supports_tuning: true
     workflow:
       engine: "diffusers-video"
-      model_id: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
+      model_id: "kandinskylab/Kandinsky-5.0-T2V-Lite-distilled16steps-5s"
       port: 8200
       health_path: "/health"
+      pipeline_kind: "comfy_kandinsky5_lite"
+      quant_tag: "bf16_16step"
+      resolution: "768x512"
+      steps: 16
+      guidance_scale: "1.0"
       frames: 49
       fps: 24
-      steps: 30
+      sage_attention: "on"
+      vae_tiling: "on"
+      teacache: "off"
       l4_tier_status: "ready"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：49 帧 768×512 轻快出片约 45~75s（估算单路）"
-      vram_ledger: "2B DiT 权重约 4.2 GiB + 多模态编码器/VAE 卸载 + 帧序列激活缓冲 → L4 峰值约 18.0 GiB"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 16步 热出片 59s（纯推理 57.53s）/ 冷 68s，稳态显存 6.69 GiB（24fps，零黑帧）"
+      vram_ledger: "2B 16步蒸馏 DiT 4.26 GiB + Qwen2.5-VL-7B FP8 8.74 GiB + CLIP-L 0.23 GiB + Hunyuan VAE BF16 0.46 GiB = 总重 13.69 GiB → Colab L4 实测稳态 6.69 GiB（标称 15.5 GiB 留余量）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
-      ignore_patterns: ["*.h5", "*.bin", "*.msgpack"]
-      start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
+      allow_patterns: ["model/kandinsky5lite_t2v_distilled16steps_5s.safetensors"]
+      aux_repos: ["Comfy-Org/Hunyuan-Video-1.5::split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "comfyanonymous/flux_text_encoders::clip_l.safetensors", "Comfy-Org/HunyuanVideo_repackaged::split_files/vae/hunyuan_video_vae_bf16.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI Kandinsky-5.0 16步）统一拉起 127.0.0.1:{port}'"
     extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"}
-      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "kandinskylab/Kandinsky-5.0-T2V-Lite-distilled16steps-5s"}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "bf16_16step", options: ["bf16_16step", "diffusers_sft"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "768x512"}
+      - {key: "frames", label: "生成帧数（4k+1）", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
-      - {key: "steps", label: "去噪步数", type: "number", default: 30}
+      - {key: "steps", label: "推理步数（16步蒸馏）", type: "number", default: 16}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-ltx-video-2b"
-    name: "LTX-Video 2B（173万下极速轻量视频）"
+    name: "LTX-Video 2B 0.9.8 蒸馏（8步极速轻量视频）"
     category: "video"
-    description: "Lightricks 经典 173 万下载实时极速视频引擎（1.9B），已跳过 210 GB 历史单文件仅需拉取 26.47 GB 标准目录，单卡 L4 24GB 极速出片。"
+    description: "Lightricks LTX-Video 升级至 ComfyUI 原生 0.9.8-distilled 8 步蒸馏整包（5.91 GiB）+ T5-XXL FP8 编码器（4.80 GiB）总重仅 10.71 GiB，固化官方 8 步 sigma 表与 CFG=1.0，49 帧（8k+1 网格）单卡 L4 极速出片。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 15.5
-    estimated_disk_gb: 30
+    estimated_vram_gb: 12.0
+    estimated_disk_gb: 13
     model_repo: "Lightricks/LTX-Video"
     license_name: "LTX-Community"
     params_b: 1.9
-    default_quant: "bf16"
-    release_label: "2026 极速视频"
+    default_quant: "bf16_distilled_8step"
+    release_label: "2026 L4 8步极速"
     source_url: "https://huggingface.co/Lightricks/LTX-Video"
     supports_tuning: true
     workflow:
@@ -206,53 +237,219 @@ models:
       model_id: "Lightricks/LTX-Video"
       port: 8200
       health_path: "/health"
+      pipeline_kind: "comfy_ltx_video_2b"
+      quant_tag: "bf16_distilled_8step"
+      resolution: "768x512"
+      steps: 8
+      guidance_scale: "1.0"
+      fixed_sigmas: "1.0,0.9937,0.9875,0.9812,0.975,0.9094,0.725,0.4219,0.0"
       frames: 49
       fps: 24
-      steps: 30
+      sage_attention: "on"
+      vae_tiling: "on"
+      teacache: "off"
       l4_tier_status: "ready"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：49 帧 24fps 极速出片约 25~45s（估算单路）"
-      vram_ledger: "1.9B DiT 权重约 3.9 GiB + T5 编码器分时卸载 + 时空 VAE 缓冲 → L4 峰值约 15.5 GiB"
+      license_warning: "LTX-Community 社区许可（商用前须核阅官方年营收授权门槛）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 8步 热出片 5s（纯推理 4.19s）/ 冷 16s，稳态显存 9.71 GiB（768×512@24fps，零黑帧）"
+      vram_ledger: "0.9.8 2B 蒸馏整包 5.91 GiB + T5-XXL FP8 4.80 GiB = 总重 10.71 GiB → Colab L4 实测稳态 9.71 GiB（标称 12.0 GiB 留余量）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
-      ignore_patterns: ["ltx-video-*.safetensors", "ltxv-*.safetensors", "media/*"]
-      start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
+      allow_patterns: ["ltxv-2b-0.9.8-distilled.safetensors"]
+      aux_repos: ["comfyanonymous/flux_text_encoders::t5xxl_fp8_e4m3fn_scaled.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI LTX-Video 2B 8步）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Lightricks/LTX-Video"}
-      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "bf16_distilled_8step", options: ["bf16_distilled_8step", "diffusers_bf16"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "768x512"}
+      - {key: "frames", label: "生成帧数（8k+1）", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 24}
-      - {key: "steps", label: "去噪步数", type: "number", default: 30}
+      - {key: "steps", label: "官方蒸馏步数（8步）", type: "number", default: 8}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
       - {key: "port", label: "服务端口", type: "number", default: 8200}
   - id: "model-wan21-t2v-13b"
-    name: "Wan2.1 T2V-1.3B（24G 轻量入门文生视频）"
+    name: "Wan2.1 T2V-1.3B 4步闪电（L4 全常驻极速入门）"
     category: "video"
-    description: "阿里通义万相 44.2 万下载 Apache-2.0 超轻量入门文生视频引擎（1.4B，实测 26.94 GB），推荐 L4 24GB 稳跑防低内存宿主机强杀，轻松一键体验 AI 视频生成。"
+    description: "阿里通义万相 Apache-2.0 超轻量入门文生视频引擎升级 ComfyUI 原生 4 步路线：BF16 DiT（2.64 GiB）+ UMT5 INT8（5.30 GiB）+ Wan2.1 VAE（0.24 GiB）+ Self-Forcing 4 步 LoRA（0.08 GiB）总重仅 8.26 GiB，L4 24GB 全组件常驻极速出片。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 15
-    estimated_disk_gb: 31
-    model_repo: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+    estimated_vram_gb: 11.5
+    estimated_disk_gb: 11
+    model_repo: "Comfy-Org/Wan-2.1"
     license_name: "Apache-2.0"
     params_b: 1.4
-    default_quant: "bf16"
-    release_label: "2026 轻量入门"
-    source_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+    default_quant: "bf16_4step"
+    release_label: "2026 L4全常驻4步"
+    source_url: "https://huggingface.co/Comfy-Org/Wan-2.1"
     supports_tuning: true
     workflow:
       engine: "diffusers-video"
-      model_id: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+      model_id: "Comfy-Org/Wan-2.1"
       port: 8200
       health_path: "/health"
+      pipeline_kind: "comfy_wan21_13b"
+      quant_tag: "bf16_4step"
+      resolution: "832x480"
+      steps: 4
+      guidance_scale: "1.0"
       frames: 49
       fps: 16
-      steps: 30
+      sage_attention: "on"
+      vae_tiling: "on"
+      teacache: "off"
       l4_tier_status: "ready"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：49 帧 16fps 轻量出片约 40~65s（估算单路）"
-      vram_ledger: "1.4B DiT 权重约 2.9 GiB + UMT5 文本编码器卸载 + 3D VAE 缓冲 → L4 峰值约 15.0 GiB"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 4步 热出片 21s（纯推理 19.47s）/ 冷 31s，稳态显存 8.50 GiB（832×480@16fps，零黑帧）"
+      vram_ledger: "1.3B BF16 DiT 2.64 GiB + UMT5 INT8 5.30 GiB + Wan2.1 VAE 0.24 GiB + Self-Forcing 4步 LoRA 0.08 GiB = 总重 8.26 GiB → Colab L4 实测稳态 8.50 GiB（标称 11.5 GiB 留余量）"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态视频引擎统一拉起 127.0.0.1:{port}'"
+      allow_patterns: ["split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors", "split_files/text_encoders/umt5_xxl_int8_convrot.safetensors", "split_files/vae/wan_2.1_vae.safetensors"]
+      aux_repos: ["Kijai/WanVideo_comfy::LoRAs/Wan2_1_self_forcing_1_3B/Wan2_1_self_forcing_dmd_1_3B_lora_rank_32_fp16.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI Wan2.1 1.3B 4步全常驻）统一拉起 127.0.0.1:{port}'"
     extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"}
-      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/Wan-2.1"}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "bf16_4step", options: ["bf16_4step", "diffusers_fp32"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "832x480"}
+      - {key: "frames", label: "生成帧数（4k+1）", type: "number", default: 49}
       - {key: "fps", label: "视频帧率", type: "number", default: 16}
-      - {key: "steps", label: "去噪步数", type: "number", default: 30}
+      - {key: "steps", label: "推理步数（4步闪电）", type: "number", default: 4}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-wan22-t2v-a14b-l4-4step"
+    name: "Wan2.2 T2V-A14B L4 4步闪电（Apache-2.0 电影双专家）"
+    category: "video"
+    description: "阿里通义万相 Apache-2.0 免门禁 14B 高低噪双专家 L4 专属下放旗舰：Comfy-Org/Wan-2.2 单仓 6 文件（双 FP8 专家各 13.31 GiB + LightX2V 4 步双 LoRA 各 1.14 GiB + UMT5 INT8 + Wan2.1 VAE 共 34.44 GiB），ComfyUI 单专家轮驻稳压 19.0 GiB，4 步 CFG=1.0 较 30 步提速 15~20 倍。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.0
+    estimated_disk_gb: 38
+    model_repo: "Comfy-Org/Wan-2.2"
+    license_name: "Apache-2.0"
+    params_b: 14.3
+    default_quant: "fp8_4step"
+    release_label: "2026 L4电影4步"
+    source_url: "https://huggingface.co/Comfy-Org/Wan-2.2"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Comfy-Org/Wan-2.2"
+      port: 8200
+      health_path: "/health"
+      pipeline_kind: "comfy_wan22_a14b_4step"
+      quant_tag: "fp8_4step"
+      resolution: "832x480"
+      steps: 4
+      guidance_scale: "1.0"
+      frames: 49
+      fps: 16
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      vae_tiling: "on"
+      teacache: "off"
+      l4_tier_status: "ready"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 4步 热出片 65s（纯推理 64.17s）/ 冷 150s，稳态显存 17.17 GiB（14B MoE FP8 4步，16fps，零黑帧）"
+      vram_ledger: "高/低噪 14B FP8 双专家各 13.31 GiB（单专家轮驻）+ LightX2V 双 LoRA 2.28 GiB + UMT5 INT8 5.30 GiB + VAE 0.24 GiB = 单仓 34.44 GiB → Colab L4 实测稳态 17.17 GiB"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      allow_patterns: ["split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors", "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors", "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors", "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors", "split_files/text_encoders/umt5_xxl_int8_convrot.safetensors", "split_files/vae/wan_2.1_vae.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI Wan2.2 A14B FP8 4步双专家）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/Wan-2.2"}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "fp8_4step", options: ["fp8_4step"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "832x480"}
+      - {key: "frames", label: "生成帧数（49/81 可选，4k+1）", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 16}
+      - {key: "steps", label: "推理步数（4步闪电）", type: "number", default: 4}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-hunyuan-video-15-l4"
+    name: "HunyuanVideo-1.5 480p L4 4步（腾讯混元写实光影）"
+    category: "video"
+    description: "腾讯混元 8.3B 物理流体与写实光影视频旗舰免门禁 L4 专属版：Comfy-Org/Hunyuan-Video-1.5 单仓 5 文件（480p FP16 DiT 15.51 GiB + LightX2V 4 步 LoRA 0.32 GiB + Qwen2.5-VL-7B FP8 + byT5 + 32 通道 VAE 共 27.33 GiB），4 步 CFG=1.0 稳压 19.5 GiB。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.5
+    estimated_disk_gb: 31
+    model_repo: "Comfy-Org/Hunyuan-Video-1.5"
+    license_name: "Tencent-Hunyuan-Community"
+    params_b: 8.3
+    default_quant: "fp16_4step"
+    release_label: "2026 L4写实4步"
+    source_url: "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Comfy-Org/Hunyuan-Video-1.5"
+      port: 8200
+      health_path: "/health"
+      pipeline_kind: "comfy_hunyuan15_4step"
+      quant_tag: "fp16_4step"
+      resolution: "848x480"
+      steps: 4
+      guidance_scale: "1.0"
+      frames: 49
+      fps: 24
+      sage_attention: "on"
+      vae_tiling: "on"
+      teacache: "off"
+      l4_tier_status: "ready"
+      license_warning: "腾讯混元社区许可（排除欧/英/韩地区，月活超 1 亿须另签商业授权）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 4步 热出片 45s（纯推理 43.71s）/ 冷 98s，稳态显存 14.46 GiB（848×480@24fps，零黑帧）"
+      vram_ledger: "480p FP16 DiT 15.51 GiB + LightX2V 4步 LoRA 0.32 GiB + Qwen2.5-VL FP8 8.74 GiB + byT5 0.41 GiB + 32通道 VAE 2.35 GiB = 单仓 27.33 GiB → Colab L4 实测稳态 14.46 GiB"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      allow_patterns: ["split_files/diffusion_models/hunyuanvideo1.5_480p_t2v_fp16.safetensors", "split_files/loras/hunyuanvideo1.5_t2v_480p_lightx2v_4step_lora_rank_32_bf16.safetensors", "split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors", "split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors", "split_files/vae/hunyuanvideo15_vae_fp16.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI HunyuanVideo-1.5 4步）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/Hunyuan-Video-1.5"}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "fp16_4step", options: ["fp16_4step", "fp8_cfg_distilled"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "848x480"}
+      - {key: "frames", label: "生成帧数（49/81 可选，4k+1）", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "steps", label: "推理步数（4步闪电）", type: "number", default: 4}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-ltx-video-13b-distilled"
+    name: "LTX-Video 13B 0.9.8 FP8 蒸馏（L4 8步高画质）"
+    category: "video"
+    description: "Lightricks 免门禁 13B 0.9.8 FP8 蒸馏高画质纯视频旗舰：单文件整包 14.62 GiB 搭配 T5-XXL FP8 编码器 4.80 GiB（总重 19.42 GiB），ComfyUI 原生固化 8 步 sigma 表与 CFG=1.0，支持 49/97 帧（8k+1 网格）24fps，单卡 L4 稳跑高质感短片。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.5
+    estimated_disk_gb: 23
+    model_repo: "Lightricks/LTX-Video"
+    license_name: "LTX-Community"
+    params_b: 13
+    default_quant: "fp8_distilled_8step"
+    release_label: "2026 L4 8步13B"
+    source_url: "https://huggingface.co/Lightricks/LTX-Video"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Lightricks/LTX-Video"
+      port: 8200
+      health_path: "/health"
+      pipeline_kind: "comfy_ltx_video_13b"
+      quant_tag: "fp8_distilled_8step"
+      resolution: "768x512"
+      steps: 8
+      guidance_scale: "1.0"
+      fixed_sigmas: "1.0,0.9937,0.9875,0.9812,0.975,0.9094,0.725,0.4219,0.0"
+      frames: 49
+      fps: 24
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      vae_tiling: "on"
+      teacache: "off"
+      l4_tier_status: "ready"
+      license_warning: "LTX-Community 社区许可（商用前须核阅官方年营收授权门槛）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：49帧 8步 热出片 11s（纯推理 10.17s）/ 冷 30s，稳态显存 18.29 GiB（13B FP8 8步，24fps，零黑帧）"
+      vram_ledger: "13B 0.9.8 FP8 蒸馏整包 14.62 GiB + T5-XXL FP8 4.80 GiB = 总重 19.42 GiB → Colab L4 实测稳态 18.29 GiB"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      allow_patterns: ["ltxv-13b-0.9.8-distilled-fp8.safetensors"]
+      aux_repos: ["comfyanonymous/flux_text_encoders::t5xxl_fp8_e4m3fn_scaled.safetensors"]
+      start_command: "echo '由平台级多模态视频引擎（无头 ComfyUI LTX-Video 13B FP8 8步）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Lightricks/LTX-Video"}
+      - {key: "quant_tag", label: "量化与加速路线", type: "string", default: "fp8_distilled_8step", options: ["fp8_distilled_8step"]}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "768x512"}
+      - {key: "frames", label: "生成帧数（49/97 可选，8k+1）", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "steps", label: "官方蒸馏步数（8步）", type: "number", default: 8}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
       - {key: "port", label: "服务端口", type: "number", default: 8200}

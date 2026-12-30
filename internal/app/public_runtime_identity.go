@@ -256,3 +256,13 @@ func (b *colabRuntimeBridge) setPublicCreateIntent(ctx context.Context, accountI
 		return tx.Commit()
 	})
 }
+
+// PersistPublicRuntimeMapping 满足 pool.PublicIntentVerifier：确认公开创建意向已对应真实在池或新纳管端点，持久化映射并清零 pending_create。
+func (b *colabRuntimeBridge) PersistPublicRuntimeMapping(ctx context.Context, accountID, endpoint, runtimeID string) error {
+	return b.persistPublicRuntimeIdentity(ctx, strings.TrimSpace(accountID), strings.TrimSpace(endpoint), strings.TrimSpace(runtimeID))
+}
+
+// RetirePublicRuntimeIntent 满足 pool.PublicIntentVerifier：在满宽限窗且连续结构化 404 确认无云端实例后，将公开创建意向标记为已退场（pending_create=0, released=1）。
+func (b *colabRuntimeBridge) RetirePublicRuntimeIntent(ctx context.Context, accountID, endpoint, runtimeID string) error {
+	return b.retirePublicRuntimeIdentity(ctx, strings.TrimSpace(accountID), strings.TrimSpace(endpoint), strings.TrimSpace(runtimeID))
+}

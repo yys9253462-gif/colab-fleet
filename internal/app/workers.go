@@ -100,6 +100,8 @@ func (a *Application) StartWorkers(ctx context.Context) {
 	if a.Pool != nil {
 		a.launchWorker(func() { a.Pool.StartKeepAliveWorker(workerCtx, 30*time.Second) })
 		log.Println("算力池节点自动保活后台协程已启动")
+		a.launchWorker(func() { a.Pool.StartUnlocatedVerifier(workerCtx) })
+		log.Println("算力池未定位云端实例全自动核对后台协程已启动")
 	}
 	if a.Recipes != nil {
 		a.launchWorker(func() { a.Recipes.RunStartingWatcher(workerCtx) })

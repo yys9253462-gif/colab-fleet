@@ -12,22 +12,32 @@ interface AudioControls {
   trainFamily?: "voxcpm2" | "omnivoice" | "qwen3tts";
   /** 是否通过独立 instructions 字段传递音色描述（voice）或方言/风格指令（dialect） */
   instructions?: "voice" | "dialect";
+  /** 是否固定走 SGLang Omni 高并发后端（禁用训练音色 lora_id 与非法 steps） */
+  sglangOmni?: boolean;
 }
 
 const builtin: Record<string, AudioControls> = {
   "openbmb/voxcpm2": { voice: "none", speed: false, clone: true, trainFamily: "voxcpm2" },
   "qwen/qwen3-tts-12hz-1.7b-base": { voice: "none", speed: false, clone: true, requiresClone: true },
+  "qwen/qwen3-tts-12hz-0.6b-base": { voice: "none", speed: false, clone: true, requiresClone: true, sglangOmni: true },
   "qwen/qwen3-tts-12hz-1.7b-customvoice": { voice: "qwen", speed: false, trainFamily: "qwen3tts" },
   "k2-fsa/omnivoice": { voice: "description", speed: true, clone: true, trainFamily: "omnivoice" },
   "qwen/qwen3-tts-12hz-1.7b-voicedesign": { voice: "description", speed: false, trainFamily: "qwen3tts" },
   "funaudiollm/fun-cosyvoice3-0.5b-2512": { voice: "none", speed: false, clone: true, requiresClone: true, instructions: "dialect" },
   "indexteam/indextts-2.5": { voice: "none", speed: true, clone: true, requiresClone: true },
   "openmoss-team/moss-tts-v1.5": { voice: "description", speed: false, clone: true, instructions: "voice" },
-  "fishaudio/drama-3-int4": { voice: "none", speed: false, clone: true },
+  "fishaudio/drama-3-int4": { voice: "none", speed: false, clone: true, sglangOmni: true },
+  "fishaudio/s2-pro": { voice: "none", speed: false, clone: true, sglangOmni: true },
+  "zyphra/zonos3-mini": { voice: "none", speed: false, clone: true, sglangOmni: true },
+  "inclusionai/ming-3.0-tts-0.5b": { voice: "none", speed: false, clone: true, sglangOmni: true },
+  "dots-studio/dots.tts-mf": { voice: "none", speed: false, clone: true, sglangOmni: true },
   "resembleai/chatterbox": { voice: "none", speed: false, clone: true },
   "swivid/f5-tts": { voice: "none", speed: true },
   "minimaxai/minimax-music3": { voice: "style", speed: false },
   "ace-step/ace-step1.5": { voice: "style", speed: false },
+  "ace-music/ace-step1.5": { voice: "style", speed: false },
+  "ace-music/acestep-v15-xl-turbo": { voice: "style", speed: false },
+  "ace-music/acestep-v15-xl-turbo-diffusers": { voice: "style", speed: false },
   "m-a-p/yue2-3b": { voice: "style", speed: false },
   "hexgrad/kokoro-82m": { voice: "kokoro", speed: true }
 };
@@ -43,7 +53,9 @@ const TRANSCRIPTION_PROTOCOLS = new Set([
 
 const SPEECH_PROTOCOLS = new Set(["audio-speech", "openai-audio-speech"]);
 
-const TRANSCRIPTION_MODEL_PATTERN = /(whisper|qwen3[-_]?asr|paraformer|sensevoice|\basr\b|语音转写|自动语音识别)/i;
+const TRANSCRIPTION_MODEL_PATTERN = /(whisper|qwen3[-_]?asr|fun[-_]?asr|paraformer|sensevoice|\basr\b|语音转写|自动语音识别)/i;
+
+const SGLANG_OMNI_RECIPE_PATTERN = /(?:^model-(?:voxcpm2|qwen3-tts|cosyvoice3|qwen3-tts-06b)-l4$|-sglang-omni$|drama-3|zonos3|ming-30-tts|fish-s2-pro|dots-tts)/i;
 
 /** 判断网关协议是否属于语音识别转写（ASR，兼容单复数命名） */
 export function isTranscriptionProtocol(protocol?: string | null): boolean {
@@ -64,18 +76,23 @@ export function audioCapabilities(model: string, protocol: string, recipeId?: st
   const onlyTranscription = isTranscriptionProtocol(protocol) || (!controls && isTranscriptionModelName(name));
   const onlySpeech = SPEECH_PROTOCOLS.has((protocol || "").trim().toLowerCase());
   const music = controls?.voice === "style";
+  const isSglangOmni = Boolean(controls?.sglangOmni) || SGLANG_OMNI_RECIPE_PATTERN.test((recipeId || "").trim());
   return {
     builtin: Boolean(controls),
     speech: !onlyTranscription,
     transcription: onlyTranscription || (!controls && !onlySpeech && Boolean(name)),
     music,
-    steps: !controls || (music && controls !== builtin["m-a-p/yue2-3b"]) || controls === builtin["openbmb/voxcpm2"],
+    lyrics: music,
+    duration: music,
+    sglangOmni: isSglangOmni,
+    steps: !controls || (music && controls !== builtin["m-a-p/yue2-3b"]) || (!isSglangOmni && controls === builtin["openbmb/voxcpm2"]),
     seed: !controls || music,
     voice: controls?.voice ?? "description",
     speed: controls?.speed ?? true,
     clone: Boolean(controls?.clone),
     requiresClone: Boolean(controls?.requiresClone),
-    trainFamily: controls?.trainFamily ?? "",
+    // SGLang Omni 高并发后端不支持训练音色（lora_id）热加载，显式清空 trainFamily 防误发
+    trainFamily: isSglangOmni ? "" : (controls?.trainFamily ?? ""),
     instructions: (controls?.instructions ?? "") as "" | "voice" | "dialect"
   };
 }

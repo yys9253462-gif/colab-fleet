@@ -2838,16 +2838,18 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		log.Printf("[星穹二代] 持久化抢卡任务 %s 终态（%s）失败：%v", taskID, finalStatus, err)
 	}
 	if mode == string(core.ModeLive) && len(probedAccounts) > 0 && !s.IsShuttingDown() {
+		ids := make([]string, 0, len(probedAccounts))
+		for id := range probedAccounts {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		// 实机任务结清后秒级唤醒显卡池未定位自动核对协程，让活跃建卡在途态（in_flight）立即转入核对闭环。
+		s.publishUnlocatedVerifyRequested(context.Background(), ids, taskID, "racer_task_finished")
 		s.mu.RLock()
 		hookCtxFn := s.onTaskFinishedCtx
 		hookFn := s.onTaskFinished
 		s.mu.RUnlock()
 		if hookCtxFn != nil || hookFn != nil {
-			ids := make([]string, 0, len(probedAccounts))
-			for id := range probedAccounts {
-				ids = append(ids, id)
-			}
-			sort.Strings(ids)
 			hookCtx := s.shutdownContext()
 			// 兜底：任何一路"已在谷歌侧建出但本站没锁住"的运行时，都会在这里被发现并纳管为正常卡，不会悄悄计费。
 			// 全部在 tasksWG 监管下执行，绝不再派生脱离 tasksWG 的匿名协程。

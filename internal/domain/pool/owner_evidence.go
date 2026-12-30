@@ -44,6 +44,7 @@ type UnlocatedWinner struct {
 	SourceType      string `json:"source_type,omitempty" doc:"告警来源类型"`
 	Phase           string `json:"phase,omitempty" doc:"告警产生阶段"`
 	Kind            string `json:"kind,omitempty" doc:"账号渠道类型"`
+	VerifyStatus    string `json:"verify_status,omitempty" doc:"当前后台自动核对状态（只读透传，保持旧列表契约向后兼容）"`
 }
 
 type winnerNotice struct {
@@ -55,7 +56,65 @@ type winnerNotice struct {
 	SessionName    string `json:"session_name"`
 	CLISessionName string `json:"cli_session_name"`
 	Accelerator    string `json:"accelerator"`
+	AutoVerifyHint string `json:"auto_verify_hint"`
+	TaskID         string `json:"task_id"`
+	NodeID         string `json:"node_id"`
 	rawEndpoint    string
+}
+
+// pendingPublicCreateIntent 表示 colab_public_runtime_links 中尚未闭环的公开异步创建意向记录。
+type pendingPublicCreateIntent struct {
+	AccountID    string
+	AccountAlias string
+	Endpoint     string
+	RuntimeID    string
+	OwnerHash    string
+	UpdatedAt    string
+}
+
+// pendingPublicCreateIntents 查询待闭环的公开异步创建意向（pending_create=1）；account 为空时返回全量。
+func pendingPublicCreateIntents(ctx context.Context, reader noticeReader, account string, limit int) ([]pendingPublicCreateIntent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	q := `SELECT l.account_id, l.endpoint, l.runtime_id, COALESCE(l.owner_hash,''), l.updated_at, COALESCE(a.alias,'')
+		FROM colab_public_runtime_links l
+		JOIN accounts a ON a.id = l.account_id
+		WHERE l.pending_create = 1`
+	var args []any
+	if cleanAcc := strings.TrimSpace(account); cleanAcc != "" {
+		q += ` AND l.account_id = ?`
+		args = append(args, cleanAcc)
+	}
+	q += ` ORDER BY l.updated_at DESC, l.runtime_id LIMIT ?`
+	args = append(args, limit)
+	rows, err := reader.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var intents []pendingPublicCreateIntent
+	for rows.Next() {
+		var item pendingPublicCreateIntent
+		if err := rows.Scan(&item.AccountID, &item.Endpoint, &item.RuntimeID, &item.OwnerHash, &item.UpdatedAt, &item.AccountAlias); err != nil {
+			return nil, err
+		}
+		intents = append(intents, item)
+	}
+	return intents, rows.Err()
+}
+
+func (p pendingPublicCreateIntent) asUnlocatedWinner() UnlocatedWinner {
+	return UnlocatedWinner{
+		NoticeID:     "pci-" + p.RuntimeID,
+		Endpoint:     p.RuntimeID,
+		CreatedAt:    p.UpdatedAt,
+		AccountID:    p.AccountID,
+		AccountAlias: p.AccountAlias,
+		SourceType:   "public_create_intent",
+		Phase:        "unknown_create",
+		Kind:         "public",
+	}
 }
 
 // isRealCloudEndpoint 判断端点是否为可用于云端精确比对的真实端点标识，
@@ -215,33 +274,17 @@ func (s *Service) unlocatedWinners(ctx context.Context, nodes []NodeOut) ([]Unlo
 	const maxUnlocatedWinners = 100
 	out := make([]UnlocatedWinner, 0, min(len(notices), maxUnlocatedWinners))
 	seen := map[[2]string]bool{}
-	// Public create intents survive process exit, finite tasks, and the
-	// seven-day audit notice window. They are never cleared just because a
-	// legacy inventory does not yet contain the asynchronous runtime.
+	// 公开异步创建意向跨进程重启与 7 天审计窗口持久化保存，绝不因旧清单暂缺而静默丢弃。
 	if s.effectiveMode(ctx) == core.ModeLive {
-		rows, err := s.store.Reader().QueryContext(ctx, `SELECT l.account_id,l.runtime_id,l.updated_at,COALESCE(a.alias,'')
-            FROM colab_public_runtime_links l JOIN accounts a ON a.id=l.account_id
-            WHERE l.pending_create=1 ORDER BY l.updated_at DESC,l.runtime_id LIMIT ?`, maxUnlocatedWinners)
+		intents, err := pendingPublicCreateIntents(ctx, s.store.Reader(), "", maxUnlocatedWinners)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var n UnlocatedWinner
-			if err := rows.Scan(&n.AccountID, &n.Endpoint, &n.CreatedAt, &n.AccountAlias); err != nil {
-				return nil, err
-			}
-			n.NoticeID = "pci-" + n.Endpoint
-			n.SourceType = "public_create_intent"
-			n.Phase = "unknown_create"
-			n.Kind = "public"
+		for _, intent := range intents {
+			n := intent.asUnlocatedWinner()
 			out = append(out, n)
 			seen[[2]string{n.AccountID, n.Endpoint}] = true
 		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		rows.Close()
 	}
 	for _, n := range notices {
 		if len(out) >= maxUnlocatedWinners {
@@ -284,6 +327,26 @@ func acknowledgeNotice(ctx context.Context, tx *sql.Tx, n UnlocatedWinner, actor
 	_, err := tx.ExecContext(ctx, `INSERT INTO audit_logs(id,actor,action,resource,status,detail,created_at)
  VALUES(?,?,'pool.winner_reviewed',?,'ok',?,?) ON CONFLICT(id) DO NOTHING`, "wack-"+n.NoticeID, actor, n.NoticeID, reason, at.UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+func acknowledgeNoticeWithMeta(ctx context.Context, tx *sql.Tx, n UnlocatedWinner, actor, reason string, meta map[string]any, at time.Time) (bool, error) {
+	rawMeta := ""
+	if len(meta) > 0 {
+		if b, err := json.Marshal(meta); err == nil {
+			rawMeta = string(b)
+		}
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO audit_logs(id,actor,action,resource,status,detail,metadata_json,created_at)
+ VALUES(?,?,'pool.winner_reviewed',?,'ok',?,?,?) ON CONFLICT(id) DO NOTHING`,
+		"wack-"+n.NoticeID, actor, n.NoticeID, reason, rawMeta, at.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 func (s *Service) acknowledgeWinner(ctx context.Context, id string) error {
@@ -651,4 +714,279 @@ func ResolveWinnerNoticesForEndpoint(ctx context.Context, tx *sql.Tx, mode, acco
 		}
 	}
 	return nil
+}
+
+// AutoVerifyActor 标识由后端全自动云端核对引擎写入的审计执行者。
+const AutoVerifyActor = "system_auto_verify"
+
+// AutoResolveAccountNoticesInTx 在写事务内严格校验账号活跃态、登记邮箱未换绑、owner 归属摘要、
+// 换绑时间边界（loadEmailChangeBoundary）与外联前冻结截止时刻（noticeBeforeCutoff），
+// 按目标 noticeIDs 集合一次性核销符合条件的历史未定位告警（含标签型告警），绝不连坐关闭外联期间新写告警。
+func AutoResolveAccountNoticesInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	dialect db.Dialect,
+	mode, accountID, expectedEmail string,
+	noticeIDs []string,
+	observedAt time.Time,
+	at time.Time,
+	reason string,
+	baseMeta map[string]any,
+	requireNoActiveRace bool,
+) (int, error) {
+	accountID = strings.TrimSpace(accountID)
+	expectedEmail = strings.TrimSpace(expectedEmail)
+	if mode == "" || accountID == "" || expectedEmail == "" || len(noticeIDs) == 0 {
+		return 0, nil
+	}
+	accQuery := `SELECT status, email, COALESCE(alias, '') FROM accounts WHERE id = ?`
+	if dialect == db.DialectPostgres {
+		accQuery += ` FOR UPDATE`
+	}
+	var curStatus, curEmail, curAlias string
+	err := tx.QueryRowContext(ctx, accQuery, accountID).Scan(&curStatus, &curEmail, &curAlias)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	curEmail = strings.TrimSpace(curEmail)
+	if curStatus != "active" || curEmail == "" || !strings.EqualFold(curEmail, expectedEmail) {
+		return 0, nil
+	}
+	if requireNoActiveRace && mode == string(core.ModeLive) {
+		raceActive, raceErr := AccountHasActiveLiveRaceInTx(ctx, tx, accountID)
+		if raceErr != nil {
+			return 0, raceErr
+		}
+		if raceActive {
+			return 0, nil
+		}
+	}
+	targetSet := make(map[string]bool, len(noticeIDs))
+	for _, id := range noticeIDs {
+		if clean := strings.TrimSpace(id); clean != "" {
+			targetSet[clean] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return 0, nil
+	}
+	entries, err := pendingWinnerNotices(ctx, tx, mode, accountID, observedAt)
+	if err != nil {
+		return 0, err
+	}
+	var candidates []winnerNotice
+	needBoundary := false
+	for _, n := range entries {
+		if !targetSet[n.NoticeID] {
+			continue
+		}
+		candidates = append(candidates, n)
+		if n.Owner == "" {
+			needBoundary = true
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+	var changed time.Time
+	if needBoundary {
+		changed, err = loadEmailChangeBoundary(ctx, tx, accountID, observedAt)
+		if err != nil {
+			return 0, err
+		}
+	}
+	ownerHash := core.HashToken(strings.ToLower(curEmail))
+	resolved := 0
+	for _, n := range candidates {
+		stamp, parseErr := time.Parse(time.RFC3339Nano, n.CreatedAt)
+		if parseErr != nil {
+			if parsed, ok := core.ParseUTCTimestamp(n.CreatedAt); ok {
+				stamp = parsed
+			} else {
+				continue
+			}
+		}
+		// 严守外联前截止时刻冻结（红线 3）：仅关闭严格早于 observedAt 的历史告警，绝不连坐误关外联期间新写告警。
+		if !noticeBeforeCutoff(n.CreatedAt, stamp, observedAt) {
+			continue
+		}
+		// 严守邮箱归属与换绑边界（红线 4）：owner 不匹配或无 owner 且早于等于换绑时刻的旧告警绝不自动关闭。
+		if n.Owner != "" && n.Owner != ownerHash {
+			continue
+		}
+		if n.Owner == "" && !stamp.After(changed) {
+			continue
+		}
+		meta := make(map[string]any, len(baseMeta)+6)
+		for k, v := range baseMeta {
+			meta[k] = v
+		}
+		meta["mode"] = mode
+		meta["account_id"] = accountID
+		if curAlias != "" {
+			meta["account_alias"] = curAlias
+		}
+		meta["notice_id"] = n.NoticeID
+		meta["verified_at"] = at.UTC().Format(time.RFC3339)
+		if n.Endpoint != "" {
+			meta["notice_endpoint"] = n.Endpoint
+		}
+		inserted, ackErr := acknowledgeNoticeWithMeta(ctx, tx, n.UnlocatedWinner, AutoVerifyActor, reason, meta, at)
+		if ackErr != nil {
+			return resolved, ackErr
+		}
+		if inserted {
+			resolved++
+		}
+	}
+	return resolved, nil
+}
+
+// recentAutoVerifiedGroups 读取最近 window（默认 10 分钟）内由全自动核对引擎完成的核销记录，
+// 按账号聚合为安心回执分组（进程重启后仍可从库内恢复，无需新建表）。
+func recentAutoVerifiedGroups(ctx context.Context, reader noticeReader, mode string, now time.Time, window time.Duration) (map[string]AccountVerificationGroup, error) {
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	cutoff := now.UTC().Add(-window)
+	dateFloor := cutoff.Add(-24 * time.Hour).Format("2006-01-02")
+	rows, err := reader.QueryContext(ctx, `SELECT id, action, resource, detail, COALESCE(metadata_json,''), created_at
+		FROM audit_logs
+		WHERE actor = ?
+		  AND action IN ('pool.winner_reviewed', 'pool.public_create_intent_verified')
+		  AND created_at >= ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT 300`, AutoVerifyActor, dateFloor)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type recMeta struct {
+		Mode             string  `json:"mode"`
+		AccountID        string  `json:"account_id"`
+		AccountAlias     string  `json:"account_alias"`
+		NoticeID         string  `json:"notice_id"`
+		VerifyOutcome    string  `json:"verify_outcome"`
+		VerifiedAt       string  `json:"verified_at"`
+		ResolvedEndpoint string  `json:"resolved_endpoint"`
+		ResolvedNodeID   string  `json:"resolved_node_id"`
+		Summary          string  `json:"summary"`
+		CloudActiveCount int     `json:"cloud_active_count"`
+		CloudRate        float64 `json:"cloud_rate"`
+		AutoAction       string  `json:"auto_action"`
+	}
+	type agg struct {
+		group     AccountVerificationGroup
+		latestAt  time.Time
+		seenIDs   map[string]bool
+		outcomes  map[string]bool
+		detailMsg string
+	}
+	byAccount := make(map[string]*agg)
+	for rows.Next() {
+		var id, action, resource, detail, rawMeta, createdAt string
+		if scanErr := rows.Scan(&id, &action, &resource, &detail, &rawMeta, &createdAt); scanErr != nil {
+			return nil, scanErr
+		}
+		ts, ok := core.ParseUTCTimestamp(createdAt)
+		if !ok || ts.Before(cutoff) {
+			continue
+		}
+		var m recMeta
+		if strings.TrimSpace(rawMeta) == "" || json.Unmarshal([]byte(rawMeta), &m) != nil {
+			continue
+		}
+		if m.Mode != mode || strings.TrimSpace(m.AccountID) == "" {
+			continue
+		}
+		accID := strings.TrimSpace(m.AccountID)
+		outcome := strings.TrimSpace(m.VerifyOutcome)
+		switch outcome {
+		case VerifyStatusResolvedClear, VerifyStatusResolvedAdopted, VerifyStatusResolvedStopped:
+		default:
+			outcome = VerifyStatusResolvedClear
+		}
+		entry := byAccount[accID]
+		if entry == nil {
+			entry = &agg{
+				group: AccountVerificationGroup{
+					AccountID:    accID,
+					AccountAlias: strings.TrimSpace(m.AccountAlias),
+					Status:       outcome,
+				},
+				latestAt:  ts,
+				seenIDs:   make(map[string]bool),
+				outcomes:  make(map[string]bool),
+				detailMsg: strings.TrimSpace(m.Summary),
+			}
+			if entry.detailMsg == "" {
+				entry.detailMsg = strings.TrimSpace(detail)
+			}
+			byAccount[accID] = entry
+		}
+		if ts.After(entry.latestAt) {
+			entry.latestAt = ts
+			entry.group.Status = outcome
+			if strings.TrimSpace(m.Summary) != "" {
+				entry.detailMsg = strings.TrimSpace(m.Summary)
+			} else if strings.TrimSpace(detail) != "" {
+				entry.detailMsg = strings.TrimSpace(detail)
+			}
+		}
+		if entry.group.AccountAlias == "" && strings.TrimSpace(m.AccountAlias) != "" {
+			entry.group.AccountAlias = strings.TrimSpace(m.AccountAlias)
+		}
+		entry.outcomes[outcome] = true
+		nid := strings.TrimSpace(m.NoticeID)
+		if nid == "" {
+			nid = strings.TrimSpace(resource)
+		}
+		if nid != "" && !entry.seenIDs[nid] {
+			entry.seenIDs[nid] = true
+			entry.group.NoticeIDs = append(entry.group.NoticeIDs, nid)
+			entry.group.NoticeCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	// 为缺失别名的历史回执补查账号当前别名。
+	aliasMap := make(map[string]string)
+	for accID, entry := range byAccount {
+		if entry.group.AccountAlias == "" {
+			var alias string
+			if qErr := reader.QueryRowContext(ctx, `SELECT COALESCE(alias,'') FROM accounts WHERE id=?`, accID).Scan(&alias); qErr == nil {
+				aliasMap[accID] = strings.TrimSpace(alias)
+			}
+		}
+	}
+
+	out := make(map[string]AccountVerificationGroup, len(byAccount))
+	for accID, entry := range byAccount {
+		if entry.group.AccountAlias == "" {
+			entry.group.AccountAlias = aliasMap[accID]
+		}
+		tsISO := entry.latestAt.UTC().Format(time.RFC3339)
+		entry.group.LastVerifiedAt = &tsISO
+		if entry.detailMsg != "" {
+			entry.group.Summary = entry.detailMsg
+		} else {
+			switch entry.group.Status {
+			case VerifyStatusResolvedAdopted:
+				entry.group.Summary = "已自动核对：云端实例已定位并纳管入显卡池"
+			case VerifyStatusResolvedStopped:
+				entry.group.Summary = "已自动核对：已定位冗余计费实例并双查停机止费"
+			default:
+				entry.group.Summary = "已自动核对：云端无对应运行中实例，确认未扣费"
+			}
+		}
+		out[accID] = entry.group
+	}
+	return out, nil
 }

@@ -199,7 +199,7 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		OperationID: "get-recipes",
 		Method:      http.MethodGet,
 		Path:        "/api/recipes",
-		Summary:     "获取 125 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+		Summary:     "获取 136 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
 		Tags:        []string{"配方广场"},
 	}, func(ctx context.Context, input *listRecipesInput) (*listRecipesOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -399,6 +399,8 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		RecipeID                string  `query:"recipe_id" doc:"可选配方编号，传入时自动回填对应参数量、量化与磁盘需求"`
 		ModelParamsB            float64 `query:"model_params_b" doc:"模型参数量（单位：十亿，留空则自动回填或使用默认 14）"`
 		Quantization            string  `query:"quantization" doc:"量化精度（留空则自动回填或使用默认 int8）"`
+		QuantTag                string  `query:"quant_tag" doc:"可选量化与加速路线标签（用于视频/图像/音频路线联动）"`
+		MaxNumSeqs              int     `query:"max_num_seqs" doc:"可选最大并发流式路数（用于音频并发显存重算）"`
 		ContextLength           int     `query:"context_length" doc:"最大上下文长度（留空则自动回填或使用默认 8192）"`
 		BatchSize               int     `query:"batch_size" default:"1"`
 		ExtraOverheadGB         float64 `query:"extra_overhead_gb" default:"2"`
@@ -421,6 +423,8 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 			RecipeID:                input.RecipeID,
 			ModelParamsB:            input.ModelParamsB,
 			Quantization:            input.Quantization,
+			QuantTag:                input.QuantTag,
+			MaxNumSeqs:              input.MaxNumSeqs,
 			ContextLength:           input.ContextLength,
 			BatchSize:               input.BatchSize,
 			ExtraOverheadGB:         input.ExtraOverheadGB,

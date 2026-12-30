@@ -28,8 +28,12 @@ func inferAudioPipelineKind(repoID string, packages []string) string {
 		return "indextts25"
 	case strings.Contains(sig, "moss-tts"):
 		return "moss_tts"
+	case strings.Contains(sig, "acestep-v15-xl-turbo-diffusers"), strings.Contains(sig, "ace-step-v15-xl-turbo-diffusers"):
+		return "acestep15_xl_turbo_diffusers"
 	case strings.Contains(sig, "ace-step"), strings.Contains(sig, "acestep"):
 		return "acestep15"
+	case strings.Contains(sig, "dots.tts"), strings.Contains(sig, "dots-tts"):
+		return "dots_tts_sglang_omni"
 	case strings.Contains(sig, "yue2"):
 		return "yue2"
 	case strings.Contains(sig, "drama-3"):
@@ -64,7 +68,7 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 			effKind = inferAudioPipelineKind(modelID, nil)
 		}
 		switch effKind {
-		case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro", "voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "cosyvoice3_sglang_omni":
+		case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro", "voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "qwen3_tts_06b_sglang_omni", "cosyvoice3_sglang_omni", "dots_tts_sglang_omni", "fun_asr_nano_sglang_omni":
 			return []string{"huggingface_hub"}
 		case "moss_tts":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "accelerate", "safetensors", "soundfile"}
@@ -80,7 +84,7 @@ func defaultMultimodalPackages(modality, pipeKind, modelID string) []string {
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile"}
 		case "f5_tts":
 			return []string{"fastapi", "uvicorn", "huggingface_hub", "soundfile", "f5-tts"}
-		case "modular_minimax_music3":
+		case "modular_minimax_music3", "acestep15_xl_turbo_diffusers":
 			return append(pkgs, "transformers", "accelerate", "soundfile", "diffusers", "safetensors", "einops", "sentencepiece", "protobuf")
 		default:
 			return append(pkgs, "transformers", "accelerate", "soundfile")

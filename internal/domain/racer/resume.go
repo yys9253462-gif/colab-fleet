@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -1486,15 +1487,16 @@ func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sou
 		}
 	}
 	type notice struct {
-		account      string
-		accountAlias string
-		endpoint     string
-		isLabel      bool
-		claimLabel   string
-		kind         string
-		sessionName  string
-		accelerator  string
-		owner        string
+		account        string
+		accountAlias   string
+		endpoint       string
+		isLabel        bool
+		claimLabel     string
+		kind           string
+		sessionName    string
+		accelerator    string
+		owner          string
+		autoVerifyHint string
 	}
 	var notices []notice
 	for _, item := range left {
@@ -1515,14 +1517,15 @@ func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sou
 			seenEndpoint[fc.endpoint] = true
 			added++
 			notices = append(notices, notice{
-				account:      id,
-				accountAlias: alias,
-				endpoint:     fc.endpoint,
-				isLabel:      false,
-				kind:         fc.kind,
-				sessionName:  fc.sessionName,
-				accelerator:  fc.accelerator,
-				owner:        owner,
+				account:        id,
+				accountAlias:   alias,
+				endpoint:       fc.endpoint,
+				isLabel:        false,
+				kind:           fc.kind,
+				sessionName:    fc.sessionName,
+				accelerator:    fc.accelerator,
+				owner:          owner,
+				autoVerifyHint: "release_failed",
 			})
 		}
 		if r != nil {
@@ -1537,14 +1540,15 @@ func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sou
 					seenEndpoint[ep] = true
 					added++
 					notices = append(notices, notice{
-						account:      id,
-						accountAlias: alias,
-						endpoint:     ep,
-						isLabel:      false,
-						kind:         strings.TrimSpace(cl.Kind),
-						sessionName:  strings.TrimSpace(cl.Name),
-						accelerator:  strings.TrimSpace(cl.Accelerator),
-						owner:        owner,
+						account:        id,
+						accountAlias:   alias,
+						endpoint:       ep,
+						isLabel:        false,
+						kind:           strings.TrimSpace(cl.Kind),
+						sessionName:    strings.TrimSpace(cl.Name),
+						accelerator:    strings.TrimSpace(cl.Accelerator),
+						owner:          owner,
+						autoVerifyHint: "post_cancel_grace",
 					})
 					continue
 				}
@@ -1555,37 +1559,40 @@ func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sou
 				seenLabel[label] = true
 				added++
 				notices = append(notices, notice{
-					account:      id,
-					accountAlias: alias,
-					endpoint:     "",
-					isLabel:      true,
-					claimLabel:   label,
-					kind:         strings.TrimSpace(cl.Kind),
-					sessionName:  strings.TrimSpace(cl.Name),
-					accelerator:  strings.TrimSpace(cl.Accelerator),
-					owner:        owner,
+					account:        id,
+					accountAlias:   alias,
+					endpoint:       "",
+					isLabel:        true,
+					claimLabel:     label,
+					kind:           strings.TrimSpace(cl.Kind),
+					sessionName:    strings.TrimSpace(cl.Name),
+					accelerator:    strings.TrimSpace(cl.Accelerator),
+					owner:          owner,
+					autoVerifyHint: "post_cancel_grace",
 				})
 			}
 			if ep := strings.TrimSpace(r.ManualEndpoint); ep != "" && !seenEndpoint[ep] {
 				seenEndpoint[ep] = true
 				added++
 				notices = append(notices, notice{
-					account:      id,
-					accountAlias: alias,
-					endpoint:     ep,
-					isLabel:      false,
-					owner:        owner,
+					account:        id,
+					accountAlias:   alias,
+					endpoint:       ep,
+					isLabel:        false,
+					owner:          owner,
+					autoVerifyHint: "post_cancel_grace",
 				})
 			}
 		}
 		if added == 0 {
 			notices = append(notices, notice{
-				account:      id,
-				accountAlias: alias,
-				endpoint:     "",
-				isLabel:      true,
-				claimLabel:   "未定位的创建请求",
-				owner:        owner,
+				account:        id,
+				accountAlias:   alias,
+				endpoint:       "",
+				isLabel:        true,
+				claimLabel:     "未定位的创建请求",
+				owner:          owner,
+				autoVerifyHint: "post_cancel_grace",
 			})
 		}
 	}
@@ -1657,11 +1664,13 @@ func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sou
 		existRows.Close()
 		for _, n := range notices {
 			meta := map[string]any{
-				"account_id":  n.account,
-				"endpoint":    n.endpoint,
-				"mode":        mode,
-				"phase":       "restart_peer_recheck",
-				"source_type": sourceType,
+				"account_id":       n.account,
+				"endpoint":         n.endpoint,
+				"mode":             mode,
+				"phase":            "restart_peer_recheck",
+				"source_type":      sourceType,
+				"task_id":          taskID,
+				"auto_verify_hint": n.autoVerifyHint,
 			}
 			if n.accountAlias != "" {
 				meta["account_alias"] = n.accountAlias
@@ -1782,9 +1791,18 @@ func (s *Service) settleRecheckWithAlerts(ctx context.Context, taskID, mode, sou
 	if err != nil {
 		return 0, err
 	}
-	// 仅在数据库事务成功提交且确由本轮结清后向事件流广播 review_alert，避免失败重入或并发竞争发出重复/幽灵告警。
+	// 仅在数据库事务成功提交且确由本轮结清后向事件流广播 review_alert，并即时唤醒显卡池自动核对协程。
 	if shouldPublish {
 		s.publishTaskEvent(ctx, committedEv, false)
+		if mode == string(core.ModeLive) {
+			accIDs := make([]string, 0, len(left))
+			for _, item := range left {
+				if id := strings.TrimSpace(item.accountID); id != "" {
+					accIDs = append(accIDs, id)
+				}
+			}
+			s.publishUnlocatedVerifyRequested(ctx, accIDs, taskID, sourceType)
+		}
 	}
 	return done, nil
 }
@@ -1804,15 +1822,16 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 		}
 	}
 	type notice struct {
-		account      string
-		accountAlias string
-		endpoint     string
-		isLabel      bool
-		claimLabel   string
-		kind         string
-		sessionName  string
-		accelerator  string
-		owner        string
+		account        string
+		accountAlias   string
+		endpoint       string
+		isLabel        bool
+		claimLabel     string
+		kind           string
+		sessionName    string
+		accelerator    string
+		owner          string
+		autoVerifyHint string
 	}
 	var notices []notice
 	for _, item := range left {
@@ -1833,14 +1852,15 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 			seenEndpoint[fc.endpoint] = true
 			added++
 			notices = append(notices, notice{
-				account:      id,
-				accountAlias: alias,
-				endpoint:     fc.endpoint,
-				isLabel:      false,
-				kind:         fc.kind,
-				sessionName:  fc.sessionName,
-				accelerator:  fc.accelerator,
-				owner:        owner,
+				account:        id,
+				accountAlias:   alias,
+				endpoint:       fc.endpoint,
+				isLabel:        false,
+				kind:           fc.kind,
+				sessionName:    fc.sessionName,
+				accelerator:    fc.accelerator,
+				owner:          owner,
+				autoVerifyHint: "release_failed",
 			})
 		}
 		if r != nil {
@@ -1855,14 +1875,15 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 					seenEndpoint[ep] = true
 					added++
 					notices = append(notices, notice{
-						account:      id,
-						accountAlias: alias,
-						endpoint:     ep,
-						isLabel:      false,
-						kind:         strings.TrimSpace(cl.Kind),
-						sessionName:  strings.TrimSpace(cl.Name),
-						accelerator:  strings.TrimSpace(cl.Accelerator),
-						owner:        owner,
+						account:        id,
+						accountAlias:   alias,
+						endpoint:       ep,
+						isLabel:        false,
+						kind:           strings.TrimSpace(cl.Kind),
+						sessionName:    strings.TrimSpace(cl.Name),
+						accelerator:    strings.TrimSpace(cl.Accelerator),
+						owner:          owner,
+						autoVerifyHint: "post_cancel_grace",
 					})
 					continue
 				}
@@ -1873,43 +1894,46 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 				seenLabel[label] = true
 				added++
 				notices = append(notices, notice{
-					account:      id,
-					accountAlias: alias,
-					endpoint:     "",
-					isLabel:      true,
-					claimLabel:   label,
-					kind:         strings.TrimSpace(cl.Kind),
-					sessionName:  strings.TrimSpace(cl.Name),
-					accelerator:  strings.TrimSpace(cl.Accelerator),
-					owner:        owner,
+					account:        id,
+					accountAlias:   alias,
+					endpoint:       "",
+					isLabel:        true,
+					claimLabel:     label,
+					kind:           strings.TrimSpace(cl.Kind),
+					sessionName:    strings.TrimSpace(cl.Name),
+					accelerator:    strings.TrimSpace(cl.Accelerator),
+					owner:          owner,
+					autoVerifyHint: "post_cancel_grace",
 				})
 			}
 			if ep := strings.TrimSpace(r.ManualEndpoint); ep != "" && !seenEndpoint[ep] {
 				seenEndpoint[ep] = true
 				added++
 				notices = append(notices, notice{
-					account:      id,
-					accountAlias: alias,
-					endpoint:     ep,
-					isLabel:      false,
-					owner:        owner,
+					account:        id,
+					accountAlias:   alias,
+					endpoint:       ep,
+					isLabel:        false,
+					owner:          owner,
+					autoVerifyHint: "post_cancel_grace",
 				})
 			}
 		}
 		if added == 0 {
 			notices = append(notices, notice{
-				account:      id,
-				accountAlias: alias,
-				endpoint:     "",
-				isLabel:      true,
-				claimLabel:   "未定位的创建请求",
-				owner:        owner,
+				account:        id,
+				accountAlias:   alias,
+				endpoint:       "",
+				isLabel:        true,
+				claimLabel:     "未定位的创建请求",
+				owner:          owner,
+				autoVerifyHint: "post_cancel_grace",
 			})
 		}
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return db.RunWithRetry(writeCtx, 5, func() error {
+	err := db.RunWithRetry(writeCtx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(writeCtx, nil)
 		if err != nil {
 			return err
@@ -1957,11 +1981,13 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 		existRows.Close()
 		for _, n := range notices {
 			meta := map[string]any{
-				"account_id":  n.account,
-				"endpoint":    n.endpoint,
-				"mode":        mode,
-				"phase":       "post_winner_recheck",
-				"source_type": "post_winner_recheck",
+				"account_id":       n.account,
+				"endpoint":         n.endpoint,
+				"mode":             mode,
+				"phase":            "post_winner_recheck",
+				"source_type":      "post_winner_recheck",
+				"task_id":          taskID,
+				"auto_verify_hint": n.autoVerifyHint,
 			}
 			if n.accountAlias != "" {
 				meta["account_alias"] = n.accountAlias
@@ -2013,6 +2039,56 @@ func (s *Service) writePostWinnerUnlocatedAudits(ctx context.Context, taskID, mo
 		}
 		return tx.Commit()
 	})
+	if err != nil {
+		return err
+	}
+	if mode == string(core.ModeLive) {
+		accIDs := make([]string, 0, len(left))
+		for _, item := range left {
+			if id := strings.TrimSpace(item.accountID); id != "" {
+				accIDs = append(accIDs, id)
+			}
+		}
+		s.publishUnlocatedVerifyRequested(ctx, accIDs, taskID, "post_winner_recheck")
+	}
+	return nil
+}
+
+// publishUnlocatedVerifyRequested 向 TopicPoolEvents 广播未定位自动核对即时唤醒事件，秒级触发后台核对。
+func (s *Service) publishUnlocatedVerifyRequested(ctx context.Context, accountIDs []string, taskID, reason string) {
+	if s == nil || s.bus == nil || len(accountIDs) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(accountIDs))
+	clean := make([]string, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id = strings.TrimSpace(id); id != "" && !seen[id] {
+			seen[id] = true
+			clean = append(clean, id)
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+	slices.Sort(clean)
+	payload := map[string]any{
+		"type":        pool.EventUnlocatedVerifyRequested,
+		"account_ids": clean,
+		"task_id":     strings.TrimSpace(taskID),
+		"reason":      strings.TrimSpace(reason),
+	}
+	if len(clean) == 1 {
+		payload["account_id"] = clean[0]
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := s.bus.Publish(pubCtx, pool.TopicPoolEvents, raw); err != nil {
+		log.Printf("[星穹二代] 发布未定位自动核对唤醒事件失败（任务=%s）：%s", taskID, SanitizeErrorText(err.Error(), 120))
+	}
 }
 
 // restartClaimLabel 为未闭合线索给出可核对的标识：已知端点优先，其次 CLI 会话名，均不含凭据。

@@ -176,6 +176,7 @@ async def health():  # 异步：不占用推理请求所在的线程池，队列
         "load_error": _LOAD_ERROR,
         "fallback": _FALLBACK_NOTE or None,
         "builtin_pe_enabled": globals().get("_BUILTIN_PE_ENABLED"),
+        "l4_runtime_flags": dict(globals().get("_L4_RUNTIME_FLAGS") or {}),
         "in_flight_seconds": in_flight_s,
     }
     if recovering:

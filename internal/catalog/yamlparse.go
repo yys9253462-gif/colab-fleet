@@ -396,6 +396,8 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.GPULayers, err = strconv.Atoi(rawVal)
 	case "steps":
 		w.Steps, err = strconv.Atoi(rawVal)
+	case "guidance_scale":
+		w.GuidanceScale, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "frames":
 		w.Frames, err = strconv.Atoi(rawVal)
 	case "fps":
@@ -482,6 +484,10 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.LoRARepo, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "lora_weight_name":
 		w.LoRAWeightName, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "base_repo":
+		w.BaseRepo, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "aux_repos":
+		w.AuxRepos, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
 	case "fixed_sigmas":
 		w.FixedSigmas, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "audio_backend":

@@ -37,6 +37,8 @@ type VRAMMatrixRequest struct {
 	GPULayers               *int    `json:"gpu_layers,omitempty" doc:"可选 llama-server 显卡卸载层数（-ngl）"`
 	Resolution              string  `json:"resolution,omitempty" doc:"可选生图或视频分辨率（如 1024x1024）"`
 	Frames                  int     `json:"frames,omitempty" doc:"可选视频生成帧数"`
+	MaxNumSeqs              int     `json:"max_num_seqs,omitempty" doc:"可选最大并发流式路数（用于 SGLang Omni 等并发音频模型动态显存重算）"`
+	QuantTag                string  `json:"quant_tag,omitempty" doc:"可选量化与加速路线标签（用于视频/图像/音频量化路线显存与磁盘动态联动）"`
 	GPUMemoryUtilization    float64 `json:"gpu_memory_utilization,omitempty" doc:"可选 vLLM 显存预留池占比（0.05~0.99）"`
 	KVCacheDtype            string  `json:"kv_cache_dtype,omitempty" doc:"可选 vLLM 键值缓存精度（auto/fp8/nvfp4）"`
 	UncensoredLoRA          string  `json:"uncensored_lora,omitempty" doc:"可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）"`

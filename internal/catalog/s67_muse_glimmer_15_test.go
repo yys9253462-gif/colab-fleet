@@ -8,12 +8,12 @@ import (
 // TestS67MuseGlimmer15CatalogInvariants 验证 v2.2.67 新增的 3 款 Muse Glimmer 1.5 模型（正版 vLLM 无损、正版 GGUF、无审查 GGUF）
 // 规格、分类、仓库标识、解析器与内置总数 ExpectedBuiltinCount==74 严格对齐。
 func TestS67MuseGlimmer15CatalogInvariants(t *testing.T) {
-	if ExpectedBuiltinCount != 125 {
-		t.Fatalf("ExpectedBuiltinCount 应为 125，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 136 {
+		t.Fatalf("ExpectedBuiltinCount 应为 136，实际=%d", ExpectedBuiltinCount)
 	}
 	cat := MustLoad()
-	if got := cat.Len(); got != 125 {
-		t.Fatalf("内置模型总数应为 125，实际=%d", got)
+	if got := cat.Len(); got != 136 {
+		t.Fatalf("内置模型总数应为 136，实际=%d", got)
 	}
 
 	vllmSpec, ok := cat.Get("model-muse-glimmer-15-30b")

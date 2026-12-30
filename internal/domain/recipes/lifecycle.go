@@ -225,7 +225,9 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 	if targetModel == "" {
 		targetModel = dep.ModelName
 	}
-	controls := catalog.BuiltinAudioControls(targetModel)
+	audioBackend := extractStringParam(dep.Params, recipe.WorkflowJSON, "audio_backend", "")
+	pipeKind := extractStringParam(dep.Params, recipe.WorkflowJSON, "pipeline_kind", "")
+	controls := catalog.BuiltinAudioControlsForBackend(targetModel, audioBackend, pipeKind)
 	if !isManagedBuiltinAudioTuning(recipe, controls) {
 		return nil
 	}
@@ -476,6 +478,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		strataAutoLowRAMNote = ramNote
 	}
 	reconfigRenderParams, autoBoosted := withAutoTightVLLMMemUtil(guardUsable, maxFloat(0, guardNode.OccupiedVRAMGB), requiredVRAMGB, rec, mergedParams, req.ForceOverride)
+	if coParams, coActive := withAutoCoresidentFlag(guardNode, false, reconfigRenderParams); coActive {
+		reconfigRenderParams = coParams
+	}
 	script, err := RenderDeployScriptWithEnv(rec, reconfigRenderParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 重新渲染启动脚本失败: %v", ErrBadRequest, err)

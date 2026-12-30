@@ -1,0 +1,236 @@
+# 星穹算力台二代内置模型清单：2026 T1 L4 优胜生图扩展清单（5 款，与 image.yaml 10 款、image_l4.yaml 10 款合计 25 款）
+models:
+  - id: "model-krea2-turbo"
+    name: "Krea-2 Turbo INT8（2026 免门禁 8 步原片摄影极速旗舰）"
+    category: "image"
+    description: "Krea-2 8 步极速蒸馏摄影写实旗舰，采用 Comfy-Org/Krea-2 免门禁官方 INT8-ConvRot 三件套（17.33 GiB），8 步 CFG=1.0 去塑料感原片光影，Colab L4 实测 1MP 8 步热出图 15.5s。许可为 krea-2-community-license 非商用社区许可。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 17.5
+    estimated_disk_gb: 20
+    model_repo: "Comfy-Org/Krea-2"
+    license_name: "krea-2-community-license"
+    params_b: 12
+    default_quant: "int8_convrot"
+    release_label: "2026 8步极速"
+    source_url: "https://huggingface.co/Comfy-Org/Krea-2"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Comfy-Org/Krea-2"
+      port: 8188
+      health_path: "/health"
+      pipeline_kind: "comfy_krea2_turbo"
+      quant_tag: "int8_convrot"
+      resolution: "1024x1024"
+      steps: 8
+      guidance_scale: "1.0"
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "off"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      license_warning: "非商用社区许可（krea-2-community-license · 免门禁）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测 1MP 8步热 15.5s（冷 27.8s），实测显存 16.9 GiB"
+      vram_ledger: "DiT Turbo INT8 12.57 GiB + Qwen3-VL-4B INT8 4.52 GiB(卸载) + VAE 0.24 GiB = 总重 17.33 GiB → Colab L4 实测 16.9 GiB（登记 17.5 GiB 留余量）"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      allow_patterns: ["diffusion_models/krea2_turbo_int8_convrot.safetensors", "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "vae/qwen_image_vae.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎（无头 ComfyUI INT8-ConvRot）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/Krea-2"}
+      - {key: "quant_tag", label: "量化路线", type: "string", default: "int8_convrot", options: ["int8_convrot"]}
+      - {key: "steps", label: "官方推荐步数（8步）", type: "number", default: 8}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "torch_compile", label: "torch.compile 图编译（可选）", type: "string", default: "off", options: ["off", "on"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-ernie-image-turbo"
+    name: "ERNIE-Image-Turbo（百度 Apache-2.0 8 步中文海报极速王）"
+    category: "image"
+    description: "百度 Apache-2.0 商用免门禁 8 步 DMD+RL 蒸馏旗舰（29.47 GiB，原生 Diffusers 路线），中文海报排版与指令遵循大幅领先；默认走在线 torchao FP8 部分常驻 + 关闭内置 7B 提示词扩写（可按需回切 BF16 或开启扩写），Colab L4 实测 1MP 8 步热出图 25.2s。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 15.5
+    estimated_disk_gb: 34
+    model_repo: "baidu/ERNIE-Image-Turbo"
+    license_name: "Apache-2.0"
+    params_b: 8
+    default_quant: "fp8"
+    release_label: "2026 Apache 8步"
+    source_url: "https://huggingface.co/baidu/ERNIE-Image-Turbo"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "baidu/ERNIE-Image-Turbo"
+      port: 8188
+      health_path: "/health"
+      quant_tag: "fp8"
+      resolution: "1024x1024"
+      steps: 8
+      guidance_scale: "1.0"
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      prompt_upsampler: "off"
+      sage_attention: "on"
+      fast_fp8_matmul: "off"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测 1MP 8步 FP8 关扩写热 25.2s（冷 47.5s），实测显存 12.8 GiB（BF16 含扩写实测 63.4s）"
+      vram_ledger: "DiT FP8 7.48 GiB + VAE 0.16 GiB(L4 部分常驻) + TE 7.17 GiB(分时卸载) + 扩写器 7.14 GiB(默认关闭可按需开) → Colab L4 实测 12.8 GiB（登记 15.5 GiB 留余量；BF16 档约 19.0 GiB）"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "baidu/ERNIE-Image-Turbo"}
+      - {key: "quant_tag", label: "量化路线（在线 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
+      - {key: "prompt_upsampler", label: "内置 7B 提示词扩写", type: "string", default: "off", options: ["off", "on"]}
+      - {key: "steps", label: "官方蒸馏步数（8步）", type: "number", default: 8}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-flux2-klein-9b-kv"
+    name: "FLUX.2 [klein] 9B-KV FP8（黑森林免门禁 4 步极速甜点档）"
+    category: "image"
+    description: "黑森林免门禁 9B FP8 蒸馏甜点档（支持多图 KV 缓存架构），主仓 9.14 GiB DiT 自动拼装 Comfy-Org 免门禁 Qwen3-8B FP8 编码器与 VAE（总重 17.52 GiB），官方固定 4 步 CFG=1.0 极速出图。注意虽免门禁但许可条款为非商用。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.0
+    estimated_disk_gb: 20
+    model_repo: "black-forest-labs/FLUX.2-klein-9b-kv-fp8"
+    license_name: "flux-non-commercial-license"
+    params_b: 9
+    default_quant: "fp8"
+    release_label: "2026 4步甜点"
+    source_url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-9b-kv-fp8"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "black-forest-labs/FLUX.2-klein-9b-kv-fp8"
+      port: 8188
+      health_path: "/health"
+      pipeline_kind: "comfy_flux2_klein_9b"
+      quant_tag: "fp8"
+      resolution: "1024x1024"
+      steps: 4
+      guidance_scale: "1.0"
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "on"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      license_warning: "非商用许可（flux-non-commercial-license · 免门禁）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测 1MP 4步热 8.5s（冷 18.0s），实测显存 17.8 GiB"
+      vram_ledger: "DiT FP8 9.14 GiB + Qwen3-8B FP8 8.07 GiB(卸载) + VAE 0.31 GiB = 总重 17.52 GiB → Colab L4 实测 17.8 GiB（按 18.0 GiB 登记留余量；大卡全驻约 20.5 GiB）"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      allow_patterns: ["flux-2-klein-9b-kv-fp8.safetensors"]
+      aux_repos: ["Comfy-Org/Flux-2-Klein-9B::split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors", "Comfy-Org/Flux-2-Klein-9B::split_files/vae/flux2-vae.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎（无头 ComfyUI FP8 4步）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/FLUX.2-klein-9b-kv-fp8"}
+      - {key: "quant_tag", label: "量化路线", type: "string", default: "fp8", options: ["fp8"]}
+      - {key: "steps", label: "官方固定步数（4步）", type: "number", default: 4}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "encoder_offload", label: "编码器分时卸载（关可全直驻）", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-p-image-oss"
+    name: "P-Image-OSS W4A8（MiniMax-H3 基因 L4 8 步 2K 满血版）"
+    category: "image"
+    description: "PrunaAI 面向 L4 深度精简的 MiniMax-H3 同源免门禁旗舰：以 4B W4A8 编码器（3.33 GiB）替代 32B 巨型编码器，搭配 W4A8 DiT（12.44 GiB）与 INT8 3D-VAE（2.93 GiB）共 18.70 GiB（默认不拉可选扩写器），固化官方 8 步 sigma 表，L4 24GB 稳跑 1MP~2K。对外商业托管或年营收超 100 万美元需申请授权。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19
+    estimated_disk_gb: 22
+    model_repo: "PrunaAI/P-Image-OSS-Comfy"
+    license_name: "minimax-h3-community-license"
+    params_b: 33.1
+    default_quant: "w4a8_int8"
+    release_label: "2026-11 H3基因L4"
+    source_url: "https://huggingface.co/PrunaAI/P-Image-OSS-Comfy"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "PrunaAI/P-Image-OSS-Comfy"
+      port: 8188
+      health_path: "/health"
+      pipeline_kind: "comfy_p_image_oss"
+      quant_tag: "w4a8_int8"
+      resolution: "1024x1024"
+      steps: 8
+      guidance_scale: "1.0"
+      batch_size: 1
+      fixed_sigmas: "1.0,0.984753,0.967905,0.951688,0.925372,0.881923,0.810083,0.528718,0.0"
+      vae_tiling: "on"
+      encoder_offload: "on"
+      sage_attention: "on"
+      fast_fp8_matmul: "off"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      license_warning: "MiniMax-H3 社区许可（免门禁 · 对外商业托管或年营收超 100 万美元需授权）"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测 1MP 8步热 7.2s（冷 20.2s），实测显存 17.6 GiB"
+      vram_ledger: "DiT W4A8 12.44 GiB + 4B TE W4A8 3.33 GiB(卸载) + 3D-VAE INT8 2.93 GiB = 总重 18.70 GiB → Colab L4 实测 17.6 GiB（登记 19.0 GiB 留余量）"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      allow_patterns: ["diffusion_models/p-image-oss_w4a8.safetensors", "text_encoders/p-image-oss_text_encoder_w4a8.safetensors", "vae/p-image-oss_vae_int8_convrot.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎（无头 ComfyUI W4A8+INT8 5D-VAE）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "PrunaAI/P-Image-OSS-Comfy"}
+      - {key: "quant_tag", label: "量化路线", type: "string", default: "w4a8_int8", options: ["w4a8_int8"]}
+      - {key: "steps", label: "官方固定步数（固化8步sigma）", type: "number", default: 8}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-moss-image-kromoss"
+    name: "MOSS-Image + 8步 DMD（Apache-2.0 布局控图全直驻极速档）"
+    category: "image"
+    description: "复旦 OpenMOSS 团队 Apache-2.0 商用免门禁布局控图爆款（支持中英排版与精确空间构图），Comfy-Org/MOSS-Image 三件套叠加 8 步 DMD 极速 LoRA 总重仅 13.22 GiB，L4 24GB 全组件常驻零卸载；亦可在参数中切换 25 步 SFT 原版路线。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 15.5
+    estimated_disk_gb: 16
+    model_repo: "Comfy-Org/MOSS-Image"
+    license_name: "Apache-2.0"
+    params_b: 5.0
+    default_quant: "int8_dmd_8step"
+    release_label: "2026-11 Apache 8步"
+    source_url: "https://huggingface.co/Comfy-Org/MOSS-Image"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Comfy-Org/MOSS-Image"
+      port: 8188
+      health_path: "/health"
+      pipeline_kind: "comfy_moss_image"
+      quant_tag: "int8_dmd_8step"
+      resolution: "1024x1024"
+      steps: 8
+      guidance_scale: "1.0"
+      batch_size: 1
+      vae_tiling: "on"
+      encoder_offload: "off"
+      sage_attention: "on"
+      fast_fp8_matmul: "off"
+      torch_compile: "off"
+      teacache: "off"
+      l4_tier_status: "ready"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测 1MP 8步 DMD 热 7.7s（冷 19.2s），实测显存 10.1 GiB"
+      vram_ledger: "DiT INT8 5.04 GiB + Qwen3.5-9B W4A8 6.84 GiB + VAE 0.23 GiB + DMD LoRA 1.11 GiB = 总重 13.22 GiB 全直驻 → Colab L4 实测 10.1 GiB（登记 15.5 GiB 留高分辨率余量）"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      allow_patterns: ["diffusion_models/moss_image_sft_int8_convrot.safetensors", "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors", "vae/flux2-vae_small.safetensors"]
+      aux_repos: ["lodestones/MOSS-Image-SFT-8-steps-dmd::lora.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎（无头 ComfyUI INT8 + 8步 DMD）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Comfy-Org/MOSS-Image"}
+      - {key: "quant_tag", label: "路线切换（8步 DMD / 25步 SFT）", type: "string", default: "int8_dmd_8step", options: ["int8_dmd_8step", "int8_sft_25step"]}
+      - {key: "steps", label: "采样步数（DMD 8步 / SFT 25步）", type: "number", default: 8}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "sage_attention", label: "SageAttention 加速", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "torch_compile", label: "torch.compile 图编译（可选）", type: "string", default: "off", options: ["off", "on"]}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}

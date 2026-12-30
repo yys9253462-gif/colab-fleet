@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -17,8 +18,8 @@ import (
 //go:embed models/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=37、uncensored=33、image=20、video=8、audio=27）。
-const ExpectedBuiltinCount = 125
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=37、uncensored=33、image=25、video=11、audio=30）。
+const ExpectedBuiltinCount = 136
 
 const (
 	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
@@ -38,9 +39,11 @@ var manifestOrder = []string{
 	"models/uncensored_l4.yaml",
 	"models/image.yaml",
 	"models/image_l4.yaml",
+	"models/image_l4_plus.yaml",
 	"models/video.yaml",
 	"models/audio.yaml",
 	"models/audio_l4.yaml",
+	"models/audio_l4_plus.yaml",
 }
 
 var validCategories = map[Category]bool{
@@ -61,7 +64,7 @@ var validEngines = map[Engine]bool{
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 125 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 136 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -150,6 +153,47 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 	if m.Workflow.Engine == string(EngineStrata) {
 		if err := validateStrataWorkflowFields(m, sourceFile); err != nil {
 			return err
+		}
+	}
+	if err := validateOptionalWorkflowExtFields(m, sourceFile); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateOptionalWorkflowExtFields 校验 guidance_scale、base_repo 与 aux_repos 三个扩展工作流字段格式。
+func validateOptionalWorkflowExtFields(m ModelSpec, sourceFile string) error {
+	if rawGS := strings.TrimSpace(m.Workflow.GuidanceScale); rawGS != "" {
+		gv, err := strconv.ParseFloat(rawGS, 64)
+		if err != nil || math.IsNaN(gv) || math.IsInf(gv, 0) || gv < 0 || gv > 30 {
+			return fmt.Errorf("%s 模型 %s 的 guidance_scale 必须为 [0, 30] 范围内的有限数值字符串，实际: %q", sourceFile, m.ID, m.Workflow.GuidanceScale)
+		}
+	}
+	if base := strings.TrimSpace(m.Workflow.BaseRepo); base != "" {
+		parts := strings.Split(base, "/")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || strings.ContainsAny(base, " \t\r\n") || strings.Contains(base, "..") {
+			return fmt.Errorf("%s 模型 %s 的 base_repo 仓名非法: %q", sourceFile, m.ID, m.Workflow.BaseRepo)
+		}
+	}
+	for _, entry := range m.Workflow.AuxRepos {
+		trimmed := strings.TrimSpace(entry)
+		segs := strings.Split(trimmed, "::")
+		if len(segs) != 2 {
+			return fmt.Errorf("%s 模型 %s 的 aux_repos 条目必须满足 repo_id::relative_path 格式，实际: %q", sourceFile, m.ID, entry)
+		}
+		repoID := strings.TrimSpace(segs[0])
+		relPath := strings.TrimSpace(segs[1])
+		repoParts := strings.Split(repoID, "/")
+		if len(repoParts) != 2 || strings.TrimSpace(repoParts[0]) == "" || strings.TrimSpace(repoParts[1]) == "" || strings.ContainsAny(repoID, " \t\r\n") || strings.Contains(repoID, "..") {
+			return fmt.Errorf("%s 模型 %s 的 aux_repos 仓库标识非法: %q", sourceFile, m.ID, entry)
+		}
+		if relPath == "" || strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, "\\") || strings.Contains(relPath, "\\") || strings.ContainsAny(relPath, " \t\r\n") {
+			return fmt.Errorf("%s 模型 %s 的 aux_repos 相对路径非法: %q", sourceFile, m.ID, entry)
+		}
+		for _, pSeg := range strings.Split(relPath, "/") {
+			if pSeg == "" || pSeg == "." || pSeg == ".." {
+				return fmt.Errorf("%s 模型 %s 的 aux_repos 相对路径含非法段: %q", sourceFile, m.ID, entry)
+			}
 		}
 	}
 	return nil
@@ -263,7 +307,7 @@ func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 125 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 136 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
@@ -359,26 +403,98 @@ func validateBuiltinInvariants(cat *Catalog) error {
 			return fmt.Errorf("缺少核心 2026 语音/音乐旗舰 %s 或协议异常", audID)
 		}
 	}
-	for _, asrID := range []string{"model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b", "model-funasr-sensevoice-small", "model-faster-whisper-large-v3-turbo"} {
+	for _, asrID := range []string{
+		"model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b",
+		"model-funasr-sensevoice-small", "model-faster-whisper-large-v3-turbo",
+		"model-fun-asr-nano-2512",
+	} {
 		spec, ok := cat.Get(asrID)
 		if !ok || spec.Protocol() != ProtocolAudioTranscriptions {
 			return fmt.Errorf("缺少核心 2026 语音转写旗舰 %s 或协议异常", asrID)
 		}
 	}
-	for _, imgL4ID := range []string{"model-flux3-image-klein-bf16", "model-ming-image-02-design", "model-qwen-image-2512-l4-gguf"} {
+	for _, vidL4 := range []struct {
+		id       string
+		kind     string
+		steps    int
+		needWarn bool
+	}{
+		{"model-wan22-t2v-a14b-l4-4step", "comfy_wan22_a14b_4step", 4, false},
+		{"model-hunyuan-video-15-l4", "comfy_hunyuan15_4step", 4, true},
+		{"model-ltx-video-13b-distilled", "comfy_ltx_video_13b", 8, true},
+		{"model-wan22-ti2v-5b", "comfy_wan22_5b", 4, false},
+		{"model-kandinsky5-t2v-lite", "comfy_kandinsky5_lite", 16, false},
+		{"model-ltx-video-2b", "comfy_ltx_video_2b", 8, true},
+		{"model-wan21-t2v-13b", "comfy_wan21_13b", 4, false},
+	} {
+		spec, ok := cat.Get(vidL4.id)
+		if !ok || spec.Protocol() != ProtocolVideo || spec.DefaultGPU != "L4-24GB" {
+			return fmt.Errorf("缺少 L4 视频配方 %s 或协议/默认显卡异常", vidL4.id)
+		}
+		if spec.Workflow.PipelineKind != vidL4.kind || spec.Workflow.Steps != vidL4.steps || spec.Workflow.L4SpeedSource != "measured" {
+			return fmt.Errorf("L4 视频配方 %s 管线/步数/速度来源异常: kind=%q steps=%d src=%q",
+				vidL4.id, spec.Workflow.PipelineKind, spec.Workflow.Steps, spec.Workflow.L4SpeedSource)
+		}
+		if vidL4.needWarn && strings.TrimSpace(spec.Workflow.LicenseWarning) == "" {
+			return fmt.Errorf("L4 视频配方 %s 必须声明非空 license_warning", vidL4.id)
+		}
+	}
+	if ltx25, ok := cat.Get("model-ltx25-diffusers"); !ok || ltx25.ParamsB != 22 || ltx25.Workflow.Steps != 8 || ltx25.Workflow.L4TierStatus != "large_gpu_only" {
+		return fmt.Errorf("model-ltx25-diffusers 必须更正为 22B、8 步且保持 large_gpu_only")
+	}
+	for _, imgL4ID := range []string{
+		"model-flux3-image-klein-bf16",
+		"model-ming-image-02-design",
+		"model-qwen-image-2512-l4-gguf",
+		"model-krea2-turbo",
+		"model-ernie-image-turbo",
+		"model-flux2-klein-9b-kv",
+		"model-p-image-oss",
+		"model-moss-image-kromoss",
+	} {
 		spec, ok := cat.Get(imgL4ID)
 		if !ok || spec.Protocol() != ProtocolImage {
 			return fmt.Errorf("缺少 L4 生图配方 %s 或协议异常", imgL4ID)
+		}
+		if spec.DefaultGPU != "L4-24GB" {
+			return fmt.Errorf("L4 生图配方 %s 默认显卡必须为 L4-24GB，实际 %q", imgL4ID, spec.DefaultGPU)
 		}
 	}
 	for _, audL4ID := range []string{
 		"model-zonos3-mini", "model-ming-30-tts", "model-acestep-1.5-xl-turbo",
 		"model-minimax-music3-l4", "model-fish-s2-pro",
 		"model-voxcpm2-l4", "model-qwen3-tts-l4", "model-cosyvoice3-l4",
+		"model-dots-tts-mf", "model-qwen3-tts-06b-l4",
 	} {
 		spec, ok := cat.Get(audL4ID)
 		if !ok || spec.Protocol() != ProtocolAudio {
 			return fmt.Errorf("缺少 L4 语音/音乐配方 %s 或协议异常", audL4ID)
+		}
+	}
+	for _, sglBF16ID := range []string{"model-voxcpm2-l4", "model-qwen3-tts-l4", "model-cosyvoice3-l4"} {
+		if spec, ok := cat.Get(sglBF16ID); ok {
+			if !strings.EqualFold(spec.DefaultQuant, "bf16") || !strings.EqualFold(spec.Workflow.Quantization, "bf16") {
+				return fmt.Errorf("SGLang Omni 配方 %s 必须诚实标注 bf16（禁止虚标 fp8），实际 default_quant=%q workflow.quantization=%q",
+					sglBF16ID, spec.DefaultQuant, spec.Workflow.Quantization)
+			}
+		}
+	}
+	if idx25, ok := cat.Get("model-indextts-2.5"); ok && idx25.LicenseName != "Bilibili-Model-License" {
+		return fmt.Errorf("model-indextts-2.5 许可证必须更正为 Bilibili-Model-License，实际 %q", idx25.LicenseName)
+	}
+	if funASR, ok := cat.Get("model-fun-asr-nano-2512"); ok {
+		if funASR.Workflow.PipelineKind != "fun_asr_nano" || funASR.DefaultGPU != "L4-24GB" || funASR.Workflow.GatedAccess || funASR.LicenseName != "Apache-2.0" {
+			return fmt.Errorf("model-fun-asr-nano-2512 必须为免门禁 Apache-2.0 L4 fun_asr_nano 配方")
+		}
+	}
+	if dots, ok := cat.Get("model-dots-tts-mf"); ok {
+		if dots.Workflow.PipelineKind != "dots_tts_sglang_omni" || dots.Workflow.AudioBackend != "sglang-omni" || dots.DefaultGPU != "L4-24GB" || dots.Workflow.GatedAccess {
+			return fmt.Errorf("model-dots-tts-mf 必须为免门禁 L4 SGLang Omni 配方")
+		}
+	}
+	if q06, ok := cat.Get("model-qwen3-tts-06b-l4"); ok {
+		if q06.Workflow.PipelineKind != "qwen3_tts_06b_sglang_omni" || q06.Workflow.AudioBackend != "sglang-omni" || q06.DefaultGPU != "L4-24GB" || q06.Workflow.GatedAccess {
+			return fmt.Errorf("model-qwen3-tts-06b-l4 必须为免门禁 L4 SGLang Omni 配方")
 		}
 	}
 	if flux3, ok := cat.Get("model-flux3-image-klein"); ok {
@@ -397,6 +513,19 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		const wantSigmas = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568"
 		if qwen21t.Workflow.FixedSigmas != wantSigmas || !strings.EqualFold(qwen21t.Workflow.SageAttention, "off") || strings.TrimSpace(qwen21t.Workflow.LicenseWarning) == "" {
 			return fmt.Errorf("model-qwen-image-21-turbo 必须固化官方 8 步 sigma 表、默认关闭 SageAttention 防黑图并明标非商用许可")
+		}
+	}
+	if pImg, ok := cat.Get("model-p-image-oss"); ok {
+		const wantPSigmas = "1.0,0.984753,0.967905,0.951688,0.925372,0.881923,0.810083,0.528718,0.0"
+		if pImg.Workflow.Steps != 8 || pImg.Workflow.FixedSigmas != wantPSigmas || pImg.Workflow.GatedAccess || strings.TrimSpace(pImg.Workflow.LicenseWarning) == "" {
+			return fmt.Errorf("model-p-image-oss 必须固定 8 步与官方 sigma 表、免门禁并明标社区营收授权警示")
+		}
+	}
+	for _, m := range cat.models {
+		if m.Category == CategoryImage && strings.Contains(strings.ToLower(m.ID), "qwen-image") {
+			if !strings.EqualFold(strings.TrimSpace(m.Workflow.SageAttention), "off") {
+				return fmt.Errorf("Qwen-Image 系列生图配方 %s 必须默认关闭 SageAttention 防黑图，实际 %q", m.ID, m.Workflow.SageAttention)
+			}
 		}
 	}
 	if sv, ok := cat.Get("model-funasr-sensevoice-small"); ok {
@@ -425,14 +554,29 @@ func validateBuiltinInvariants(cat *Catalog) error {
 			return fmt.Errorf("L4 无审查新增配方 %s 未经真机实测必须标注 l4_speed_source=estimated，实际 %q", l4UncID, spec.Workflow.L4SpeedSource)
 		}
 	}
-	for _, warnID := range []string{"model-fish-s2-pro", "model-yue2-3b", "model-minimax-music3", "model-minimax-music3-l4", "model-funasr-sensevoice-small", "model-lfm25-24b-a2b-uncensored-gguf"} {
+	for _, warnID := range []string{
+		"model-fish-s2-pro", "model-yue2-3b", "model-minimax-music3", "model-minimax-music3-l4",
+		"model-funasr-sensevoice-small", "model-drama-3-int4", "model-indextts-2.5",
+		"model-minimax-h3", "model-ltx25-diffusers", "model-hunyuan-video-15-l4",
+		"model-ltx-video-13b-distilled", "model-ltx-video-2b",
+		"model-lfm25-24b-a2b-uncensored-gguf",
+		"model-minimax-h3-image", "model-krea2-raw", "model-krea2-turbo",
+		"model-ideogram-46-dev", "model-flux2-klein-9b-kv", "model-p-image-oss", "model-qwen-image-21",
+	} {
 		if spec, ok := cat.Get(warnID); ok && strings.TrimSpace(spec.Workflow.LicenseWarning) == "" {
 			return fmt.Errorf("模型 %s 必须声明非空 license_warning 许可证/商用门槛警示", warnID)
 		}
 	}
 	for _, m := range cat.models {
 		if m.DefaultGPU == "L4-24GB" {
-			qLow := strings.ToLower(m.DefaultQuant + " " + m.Workflow.Quantization + " " + m.Workflow.QuantTag + " " + m.ModelRepo)
+			qLow := strings.ToLower(strings.Join([]string{
+				m.DefaultQuant,
+				m.Workflow.Quantization,
+				m.Workflow.QuantTag,
+				m.ModelRepo,
+				strings.Join(m.Workflow.AllowPatterns, " "),
+				strings.Join(m.Workflow.AuxRepos, " "),
+			}, " "))
 			if strings.Contains(qLow, "nvfp4") {
 				return fmt.Errorf("L4 默认配方 %s 禁止使用 Blackwell 专有 NVFP4 格式", m.ID)
 			}

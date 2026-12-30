@@ -234,7 +234,22 @@ func validateVRAMMatrixNumbers(req VRAMMatrixRequest) error {
 // buildMatrixRecipeParams 根据矩阵请求构造与部署/重配口径完全一致的参数字典。
 func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]any {
 	contextKey, quantKey := memoryParamKeys(rec)
-	params := map[string]any{quantKey: req.Quantization, contextKey: req.ContextLength}
+	quantVal := strings.TrimSpace(req.Quantization)
+	if strings.TrimSpace(req.QuantTag) != "" {
+		if quantKey == "quant_tag" || quantVal == "" {
+			quantVal = strings.TrimSpace(req.QuantTag)
+		}
+	}
+	params := map[string]any{quantKey: quantVal}
+	if contextKey != "max_num_seqs" && req.ContextLength > 0 {
+		params[contextKey] = req.ContextLength
+	}
+	if strings.TrimSpace(req.QuantTag) != "" {
+		params["quant_tag"] = strings.TrimSpace(req.QuantTag)
+	}
+	if req.MaxNumSeqs > 0 {
+		params["max_num_seqs"] = req.MaxNumSeqs
+	}
 	if strings.TrimSpace(req.ModelID) != "" {
 		params["model_id"] = strings.TrimSpace(req.ModelID)
 	}
@@ -332,8 +347,52 @@ func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string
 			if strings.EqualFold(cleanQuant, "fp8") {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 vLLM FP8 量化（且新版 vLLM 已移除 bitsandbytes 降级路径），建议改选 GGUF 量化模型、切换 fp16 精度或换用 L4-24GB/A100/G4 显卡", gpuType)
 			}
-		} else if strings.EqualFold(cleanQuant, "fp8") || strings.EqualFold(quantTag, "fp8") {
-			if strings.Contains(strings.ToLower(targetModel), "-fp8") {
+		} else if rec != nil && ResolveAdapter(*rec).EngineKind() == string(catalog.EngineDiffusersImage) {
+			effectiveQuant := ""
+			if params != nil {
+				effectiveQuant = strings.TrimSpace(toString(params["quant_tag"]))
+			}
+			if effectiveQuant == "" {
+				effectiveQuant = cleanQuant
+			}
+			defaultQuant := extractStringParam(nil, rec.WorkflowJSON, "quant_tag", rec.DefaultQuant)
+			if effectiveQuant == "" {
+				effectiveQuant = defaultQuant
+			}
+			route, hasRoute := resolveImageQuantRouteByID(rec.ID, defaultQuant, effectiveQuant)
+			effectiveLow := strings.ToLower(effectiveQuant)
+			if (hasRoute && route.RequiresFP8GPU) || strings.Contains(effectiveLow, "fp8") {
+				displayQuant := effectiveQuant
+				if displayQuant == "" {
+					displayQuant = "fp8"
+				}
+				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持当前生图量化路线「%s」依赖的 FP8 加速或混合精度内核，请换用 L4-24GB/A100/G4 显卡或改选 BF16/FP16 兼容档位", gpuType, displayQuant)
+			}
+		} else if rec != nil && ResolveAdapter(*rec).EngineKind() == string(catalog.EngineDiffusersVideo) {
+			effectiveQuant := ""
+			if params != nil {
+				effectiveQuant = strings.TrimSpace(toString(params["quant_tag"]))
+			}
+			if effectiveQuant == "" {
+				effectiveQuant = cleanQuant
+			}
+			defaultQuant := extractStringParam(nil, rec.WorkflowJSON, "quant_tag", rec.DefaultQuant)
+			if effectiveQuant == "" {
+				effectiveQuant = defaultQuant
+			}
+			route, hasRoute := resolveVideoQuantRouteByID(rec.ID, defaultQuant, effectiveQuant)
+			if (hasRoute && route.RequiresFP8GPU) || isVideoFP8QuantTag(effectiveQuant) {
+				displayQuant := effectiveQuant
+				if displayQuant == "" {
+					displayQuant = "fp8"
+				}
+				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持当前视频量化路线「%s」依赖的 FP8 加速内核，请换用 L4-24GB/A100/G4 显卡或改选 BF16/FP16 兼容档位", gpuType, displayQuant)
+			}
+		} else if isVideoFP8QuantTag(cleanQuant) || isVideoFP8QuantTag(quantTag) {
+			if strings.Contains(strings.ToLower(targetModel), "-fp8") ||
+				strings.EqualFold(cleanQuant, "fp8_4step") || strings.EqualFold(quantTag, "fp8_4step") ||
+				strings.EqualFold(cleanQuant, "fp8_cfg_distilled") || strings.EqualFold(quantTag, "fp8_cfg_distilled") ||
+				strings.EqualFold(cleanQuant, "fp8_distilled_8step") || strings.EqualFold(quantTag, "fp8_distilled_8step") {
 				return fmt.Sprintf("显卡架构不兼容拦截：%s（算力 < 8.0）硬件不支持 FP8 加速内核，请换用 L4-24GB/A100/G4 显卡或改选 T4 兼容档位", gpuType)
 			}
 		}
@@ -362,7 +421,11 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			req.ContextLength = defaultCtx
 		}
 		if strings.TrimSpace(req.Quantization) == "" {
-			req.Quantization = defaultQuant
+			if strings.TrimSpace(req.QuantTag) != "" {
+				req.Quantization = strings.TrimSpace(req.QuantTag)
+			} else {
+				req.Quantization = defaultQuant
+			}
 		}
 		if !userSpecifiedDisk {
 			req.EstimatedDiskGB = rec.EstimatedDiskGB

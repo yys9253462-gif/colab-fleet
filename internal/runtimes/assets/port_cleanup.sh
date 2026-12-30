@@ -279,7 +279,7 @@ __NEXUS_SHM_CLEAN__
     [ ! -L "$_sgl_f" ] && [ -f "$_sgl_f" ] && [ -O "$_sgl_f" ] && rm -f -- "$_sgl_f" 2>/dev/null || true
   done
   [ "$_nexus_had_noglob" = "1" ] && set -f || true
-  for _cd in "${NEXUS_RUN_DIR}/comfy_out_${NEXUS_CLEAN_PORT}" "${NEXUS_RUN_DIR}/comfy_tmp_${NEXUS_CLEAN_PORT}"; do
+  for _cd in "${NEXUS_RUN_DIR}/comfy_out_${NEXUS_CLEAN_PORT}" "${NEXUS_RUN_DIR}/comfy_tmp_${NEXUS_CLEAN_PORT}" "${NEXUS_RUN_DIR}/comfy_models_${NEXUS_CLEAN_PORT}"; do
     [ ! -L "$_cd" ] && [ -d "$_cd" ] && [ -O "$_cd" ] && rm -rf -- "$_cd" 2>/dev/null || true
   done
 fi

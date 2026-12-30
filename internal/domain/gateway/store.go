@@ -260,10 +260,12 @@ type Service struct {
 	onConfigUpdated func()
 	onCircuitReset  func(nodeID string)
 
-	// 生图长任务异步队列/文件回传/确定性缓存 + 语音并发排队与 ASR/TTS 共卡调度护栏
+	// 生图与视频长任务异步队列/文件回传/确定性缓存 + 语音并发排队与 ASR/TTS 共卡调度护栏
 	imageFiles *imageFileStore
 	imageCache *imageResultCache
 	imageJobs  *imageJobManager
+	videoFiles *videoFileStore
+	videoJobs  *videoJobManager
 	audioSched *audioScheduler
 }
 
@@ -317,9 +319,11 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		speedCache:            make(map[string]nodeLatencyCacheEntry),
 		imageFiles:            newImageFileStore(defaultImageFileCacheMaxBytes, defaultImageFileTTL),
 		imageCache:            newImageResultCache(defaultImageResultCacheMax, defaultImageResultCacheTTL),
+		videoFiles:            newVideoFileStore(defaultVideoFileCacheMaxBytes, defaultVideoFileTTL),
 		audioSched:            newAudioScheduler(defaultAudioNodeMaxConcurrent, defaultAudioCoresidentMax, defaultAudioQueueLimit),
 	}
 	s.imageJobs = newImageJobManager(s, defaultImageJobQueueMax, defaultImageJobWorkers)
+	s.videoJobs = newVideoJobManager(s, defaultVideoJobQueueMax, defaultVideoJobWorkers)
 	for i := range s.rpmShards {
 		s.rpmShards[i].windows = make(map[string]*rpmRingBuffer)
 	}
@@ -412,12 +416,26 @@ func (s *Service) Close() {
 	_ = s.CloseWithContext(context.Background())
 }
 
-// CloseWithContext 在给定上下文预算内优雅停止异步生图队列并等待收尾收敛。
+// CloseWithContext 在给定上下文预算内优雅停止异步生图与视频队列并清理磁盘临时视频缓存。
 func (s *Service) CloseWithContext(ctx context.Context) error {
-	if s != nil && s.imageJobs != nil {
-		return s.imageJobs.closeWithContext(ctx)
+	if s == nil {
+		return nil
 	}
-	return nil
+	var firstErr error
+	if s.imageJobs != nil {
+		if err := s.imageJobs.closeWithContext(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.videoJobs != nil {
+		if err := s.videoJobs.closeWithContext(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.videoFiles != nil {
+		s.videoFiles.close()
+	}
+	return firstErr
 }
 
 // RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。

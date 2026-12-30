@@ -178,6 +178,9 @@ func (s *Service) authenticateV1AnyModelScope(w http.ResponseWriter, r *http.Req
 	return s.authenticateV1Scopes(w, r, allModelInferenceScopes, protocol, false)
 }
 
+// MinAudioTimeoutSeconds 音频合成、语音转写与 L4 音乐生成模态强制保底超时秒数（300 秒，防长转写、长分句合成与卸载音乐 504）。
+const MinAudioTimeoutSeconds = 300
+
 func (s *Service) authenticateV1JobControl(w http.ResponseWriter, r *http.Request) (GatewayKey, *http.Request) {
 	key, req := s.authenticateV1Scopes(w, r, []string{"images"}, "openai-image", false)
 	if req == nil {
@@ -185,7 +188,21 @@ func (s *Service) authenticateV1JobControl(w http.ResponseWriter, r *http.Reques
 	}
 	if allowed, wait := s.allowRPM("image-job-control:"+key.ID, 120); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(wait))
-		writeOpenAIError(w, http.StatusTooManyRequests, "Image job control rate limit exceeded", "rate_limit_error", "image_job_control_rate_limited")
+		writeOpenAIError(w, http.StatusTooManyRequests, "生图任务控制接口请求过于频繁，请稍后重试", "rate_limit_error", "image_job_control_rate_limited")
+		return GatewayKey{}, nil
+	}
+	return key, req
+}
+
+// authenticateV1VideoJobControl 校验视频异步任务控制面接口（查询/SSE/取消）的密钥作用域与独立控制面限流，不消耗推理 RPM。
+func (s *Service) authenticateV1VideoJobControl(w http.ResponseWriter, r *http.Request) (GatewayKey, *http.Request) {
+	key, req := s.authenticateV1Scopes(w, r, []string{"videos"}, "openai-video", false)
+	if req == nil {
+		return key, nil
+	}
+	if allowed, wait := s.allowRPM("video-job-control:"+key.ID, 120); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		writeOpenAIError(w, http.StatusTooManyRequests, "视频任务控制接口请求过于频繁，请稍后重试", "rate_limit_error", "video_job_control_rate_limited")
 		return GatewayKey{}, nil
 	}
 	return key, req
@@ -335,7 +352,8 @@ func writeUpstreamStatusError(w http.ResponseWriter, upErr *UpstreamStatusError)
 	writeOpenAIError(w, upErr.StatusCode, upErr.Message, errType, errCode)
 }
 
-// EffectiveUpstreamTimeout 计算各模态实际生效的上游超时时长：视频与图像模态均强制保底 >= 600 秒。
+// EffectiveUpstreamTimeout 计算各模态实际生效的上游超时时长：
+// 视频与图像模态强制保底 >= 600 秒，音频模态（含合成与转写）强制保底 >= 300 秒。
 func EffectiveUpstreamTimeout(cfgTimeoutSec int, modality string) time.Duration {
 	sec := max(5, cfgTimeoutSec)
 	switch strings.ToLower(strings.TrimSpace(modality)) {
@@ -346,6 +364,10 @@ func EffectiveUpstreamTimeout(cfgTimeoutSec int, modality string) time.Duration 
 	case "image":
 		if sec < MinImageTimeoutSeconds {
 			sec = MinImageTimeoutSeconds
+		}
+	case "audio", "audio-speech", "audio-transcriptions":
+		if sec < MinAudioTimeoutSeconds {
+			sec = MinAudioTimeoutSeconds
 		}
 	}
 	return time.Duration(sec) * time.Second

@@ -1,0 +1,107 @@
+# 星穹算力台二代内置模型清单：2026 T1 L4 语音扩展清单（3 款 Apache-2.0 免门禁旗舰，与 audio.yaml 14 款、audio_l4.yaml 13 款合计 30 款）
+models:
+  - id: "model-fun-asr-nano-2512"
+    name: "Fun-ASR-Nano-2512（Apache-2.0 中英方言转写 · 共卡新王）"
+    category: "audio"
+    description: "阿里通义 2026-12 Apache-2.0 商用免门禁端到端轻量语音识别旗舰（0.83B / 1.56 GiB BF16，彻底摆脱 SenseVoice 署名条款约束），中文/方言/噪声与热词识别表现突出，仅占 3.5 GiB 显存，原生 transformers 严守 trust_remote_code=False，L4 与 TTS 同卡常驻绝配。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 3.5
+    estimated_disk_gb: 4
+    model_repo: "FunAudioLLM/Fun-ASR-Nano-2512-hf"
+    license_name: "Apache-2.0"
+    params_b: 0.83
+    default_quant: "bf16"
+    release_label: "2026-12 Apache ASR"
+    source_url: "https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf"
+    supports_tuning: true
+    workflow:
+      engine: "transformers-audio"
+      gateway_protocol: "audio-transcriptions"
+      pipeline_kind: "fun_asr_nano"
+      model_id: "FunAudioLLM/Fun-ASR-Nano-2512-hf"
+      port: 8090
+      health_path: "/health"
+      co_resident_group: "asr"
+      l4_tier_status: "ready"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：显存 1.94 GiB（BF16，零远端代码执行），中英文 json/srt 转写 2.52~4.31s"
+      vram_ledger: "BF16 权重 1.56 GiB + 编码器与解码缓冲 → Colab L4 实测 1.94 GiB（标称 3.5 GiB 留余量）"
+      packages: ["huggingface_hub", "transformers>=5.17.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
+      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，fun_asr_nano 原生分支，trust_remote_code=False）统一拉起'"
+    extracted_params:
+      - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "FunAudioLLM/Fun-ASR-Nano-2512-hf"}
+      - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
+  - id: "model-dots-tts-mf"
+    name: "dots.tts-mf（Apache-2.0 4步 MeanFlow 真流式克隆）"
+    category: "audio"
+    description: "小红书 dots-studio Apache-2.0 免门禁无离散码本连续隐空间 4 步 MeanFlow 真流式语音合成旗舰（2.20B / 4.81 GiB BF16），由 SGLang Omni 原生拉起（latent_engine 显存池封顶 0.30 / 共卡 0.26 + CUDA Graph 8/8 + max_num_seqs=8），支持亚秒级流式首包与参考音克隆（须同时提供参考录音与文本），不支持 lora_id。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 16.0
+    estimated_disk_gb: 8
+    model_repo: "dots-studio/dots.tts-mf"
+    license_name: "Apache-2.0"
+    params_b: 2.2
+    default_quant: "bf16"
+    release_label: "2026 4步真流式"
+    source_url: "https://huggingface.co/dots-studio/dots.tts-mf"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      pipeline_kind: "dots_tts_sglang_omni"
+      audio_backend: "sglang-omni"
+      model_id: "dots-studio/dots.tts-mf"
+      port: 8090
+      health_path: "/v1/models"
+      quantization: "bf16"
+      max_num_seqs: 8
+      stream_chunked: "on"
+      co_resident_group: "tts"
+      l4_tier_status: "ready"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：显存 15.9 GiB（latent_engine 0.30），4步均流克隆直连首包 215ms（经网关 1.23s，直连总 1.48s）"
+      vram_ledger: "BF16 权重 4.81 GiB + SGLang Omni latent_engine 0.30 池（共卡 0.26，8路）与声码缓冲 → Colab L4 实测 15.9 GiB，标称 16.0 GiB"
+      packages: ["huggingface_hub"]
+      start_command: "echo '由平台级 SGLang Omni（dots_tts_sglang_omni 4步 MeanFlow 流式）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "dots-studio/dots.tts-mf"}
+      - {key: "quantization", label: "运行精度（BF16）", type: "string", default: "bf16", options: ["bf16"]}
+      - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 8}
+      - {key: "stream_chunked", label: "真流式增量出声", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-qwen3-tts-06b-l4"
+    name: "Qwen3-TTS 0.6B Base L4 并发档（Apache-2.0 轻量流式克隆）"
+    category: "audio"
+    description: "通义千问 Apache-2.0 免门禁 0.6B 轻量级 12Hz 流式零样本声音克隆高并发档（实证 0.92B / 2.34 GiB BF16），由 SGLang Omni 原生拉起（qwen3_tts_0_6b.yaml + 显存池封顶 0.25 + max_num_seqs=12，图批同步 12/12），L4 实测显存 10.1 GiB，适合超高并发克隆及与 ASR 同卡常驻；不支持 lora_id。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 10.5
+    estimated_disk_gb: 5
+    model_repo: "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+    license_name: "Apache-2.0"
+    params_b: 0.92
+    default_quant: "bf16"
+    release_label: "2026 L4轻量克隆"
+    source_url: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      pipeline_kind: "qwen3_tts_06b_sglang_omni"
+      audio_backend: "sglang-omni"
+      model_id: "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+      port: 8090
+      health_path: "/v1/models"
+      quantization: "bf16"
+      max_num_seqs: 12
+      stream_chunked: "on"
+      co_resident_group: "tts"
+      l4_tier_status: "ready"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：显存 10.1 GiB，原生真流式克隆节点直连首包 102ms（经网关 843ms，总 1.30~2.92s，并发/图批 12/12）"
+      vram_ledger: "BF16 权重 2.34 GiB + SGLang Omni 0.25 批池(12路)与 12Hz 声码器缓冲 → Colab L4 实测 10.1 GiB，标称 10.5 GiB"
+      packages: ["huggingface_hub"]
+      start_command: "echo '由平台级 SGLang Omni（qwen3_tts_06b_sglang_omni 轻量流式克隆）统一拉起 127.0.0.1:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-0.6B-Base"}
+      - {key: "quantization", label: "运行精度（BF16）", type: "string", default: "bf16", options: ["bf16"]}
+      - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 12}
+      - {key: "stream_chunked", label: "真流式增量出声", type: "string", default: "on", options: ["on", "off"]}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}

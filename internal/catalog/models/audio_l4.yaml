@@ -1,9 +1,9 @@
-# 星穹算力台二代内置模型清单：L4 高并发、ASR+TTS 共卡与旗舰音乐语音档（13 款，含 2 款标为 large_gpu_only 的 A100 对照旗舰，与 audio.yaml 合计 27 款）
+# 星穹算力台二代内置模型清单：L4 高并发、ASR+TTS 共卡与旗舰音乐语音档（13 款，与 audio.yaml 14 款、audio_l4_plus.yaml 3 款合计 30 款）
 models:
   - id: "model-faster-whisper-large-v3-turbo"
     name: "faster-whisper Large V3 Turbo（L4 CTranslate2 极速转写）"
     category: "audio"
-    description: "CTranslate2 量化加速版 Whisper Large V3 Turbo（官方社区仓 mobiuslabsgmbh/faster-whisper-large-v3-turbo，1.51 GiB，MIT，与 deepdml/faster-whisper-large-v3-turbo-ct2 等价，非 Systran）。相比 HF 原生提速数倍且仅占 3 GiB，L4 高并发转写及 ASR+TTS 共卡常驻首选。"
+    description: "CTranslate2 量化加速版 Whisper Large V3 Turbo（官方社区仓 mobiuslabsgmbh/faster-whisper-large-v3-turbo，1.51 GiB，MIT，与 deepdml/faster-whisper-large-v3-turbo-ct2 等价，非 Systran）。支持 BatchedInferencePipeline 批处理并发与 float16/int8_float16 精度切换，仅占 3 GiB，L4 高并发转写及 ASR+TTS 共卡常驻首选。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 3
     estimated_disk_gb: 2.5
@@ -24,12 +24,13 @@ models:
       health_path: "/health"
       co_resident_group: "asr"
       l4_speed_source: "measured"
-      l4_speed_label: "Colab L4 实测：短音频转写 1.97s（CTranslate2 FP16；估算并发 6~8 路，极适合与 TTS 同卡常驻）"
-      vram_ledger: "CTranslate2 FP16 权重 1.51 GiB + VAD/解码缓冲 1.5 GiB → 约 3.0 GiB"
+      l4_speed_label: "Colab L4 实测：显存 1.72 GiB，3秒音频全 4 格式（json/srt/vtt/verbose_json）2.23~3.40s，同卡共驻零爆显存"
+      vram_ledger: "CTranslate2 FP16 权重 1.51 GiB + VAD/批处理解码缓冲 → Colab L4 实测 1.72 GiB（标称 3.0 GiB 留余量）"
       packages: ["huggingface_hub", "faster-whisper", "ctranslate2", "nvidia-cublas-cu12", "nvidia-cudnn-cu12", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，faster-whisper CTranslate2 分支）统一拉起'"
+      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，faster-whisper CTranslate2 批处理分支）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "mobiuslabsgmbh/faster-whisper-large-v3-turbo"}
+      - {key: "compute_type", label: "计算精度（CTranslate2）", type: "string", default: "float16", options: ["float16", "int8_float16"]}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
   - id: "model-zonos3-mini"
     name: "ZONOS3-Mini（Apache-2.0 L4 极速低延迟配音克隆）"
@@ -56,9 +57,9 @@ models:
       co_resident_group: "tts"
       l4_speed_source: "measured"
       l4_speed_label: "Colab L4 实测：英文短句合成 11.35s（显存 11.92 GiB，L4 0.65 显存配额；估算并发 4~6 路）"
-      vram_ledger: "主权重 1.69 GiB + SGLang Omni 0.65 显存池与声码器缓冲 → Colab L4 实测 11.92 GiB，标称 12.5 GiB（磁盘 19 GB，已跳过 web/* 与 gguf/*）"
+      vram_ledger: "主权重 1.69 GiB + SGLang Omni 0.65 显存池与声码器缓冲 → Colab L4 实测 11.92 GiB，标称 12.5 GiB（已跳过冗余子目录再省 2.36 GiB）"
       packages: ["huggingface_hub"]
-      ignore_patterns: ["web/*", "gguf/*"]
+      ignore_patterns: ["web/*", "gguf/*", "lm/zonos3_mini/*", "autoencoder/heads/keep2_plain/*"]
       start_command: "echo '由平台级 SGLang Omni（zonos3_mini 原生流式）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Zyphra/ZONOS3-Mini"}
@@ -66,13 +67,13 @@ models:
   - id: "model-ming-30-tts"
     name: "Ming-3.0-tts 0.5B（MIT 轻量级方言情感配音）"
     category: "audio"
-    description: "蚂蚁 inclusionAI MIT 开源 0.5B 轻量级情感与指令配音模型（官方仓 inclusionAI/Ming-3.0-tts-0.5B，2.80 GiB），Colab L4 实测中文短句合成 11.47s、显存 14.05 GiB（可与轻量 ASR 同卡常驻，并发路数为估算）。"
+    description: "蚂蚁 inclusionAI MIT 开源轻量级情感与指令配音模型（官方仓 inclusionAI/Ming-3.0-tts-0.5B，含 LLM+DiT+Codec 实证 1.48B / 2.80 GiB），Colab L4 实测中文短句合成 11.47s、显存 14.05 GiB（可与轻量 ASR 同卡常驻，并发路数为估算）。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 15
     estimated_disk_gb: 4.5
     model_repo: "inclusionAI/Ming-3.0-tts-0.5B"
     license_name: "MIT"
-    params_b: 0.5
+    params_b: 1.48
     default_quant: "bf16"
     release_label: "2026 MIT轻量"
     source_url: "https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B"
@@ -97,14 +98,14 @@ models:
   - id: "model-voxcpm2-l4"
     name: "VoxCPM2 L4 并发档（SGLang Omni 流式高吞吐）"
     category: "audio"
-    description: "面壁 Apache-2.0 VoxCPM2 的 L4 专属高并发流式档（SGLang Omni 连续批处理流式后端 + max_num_seqs=8，需 sm_80+，T4 不可用）。L4 核心价值在于高并发流式合成与 ASR+TTS 同卡常驻；单路低成本仍保留原 T4 档。"
+    description: "面壁 Apache-2.0 VoxCPM2 的 L4 专属高并发流式档（SGLang Omni BF16 连续批处理真流式 + max_num_seqs=8，显存封顶 0.45，需 sm_80+，T4 不可用）。支持参考音克隆与真流式首包，不支持专属训练音色 lora_id（训练音色请用 T4 原生单路档）。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 11.5
+    estimated_vram_gb: 13.0
     estimated_disk_gb: 8
     model_repo: "openbmb/VoxCPM2"
     license_name: "Apache-2.0"
     params_b: 2.3
-    default_quant: "fp8"
+    default_quant: "bf16"
     release_label: "2026 L4高并发"
     source_url: "https://huggingface.co/openbmb/VoxCPM2"
     supports_tuning: true
@@ -115,31 +116,31 @@ models:
       port: 8090
       health_path: "/v1/models"
       audio_backend: "sglang-omni"
-      quantization: "fp8"
+      quantization: "bf16"
       max_num_seqs: 8
       stream_chunked: "on"
       co_resident_group: "tts"
       l4_speed_source: "measured"
-      l4_speed_label: "Colab L4 实测：中文短句合成 3.58s（显存 12.17 GiB，SGLang Omni 流式；估算并发 6~8 路）"
-      vram_ledger: "权重 2.6 GiB + SGLang Omni 批池(8路) 6.5 GiB + 声码器缓冲 2.4 GiB → 约 11.5 GiB"
+      l4_speed_label: "Colab L4 实测：显存 12.39 GiB（与 faster-whisper 共驻总 11.38 GiB），原生真流式短句首包 415ms / 克隆首包 1.36s（总 2.85s）"
+      vram_ledger: "BF16 权重 4.62 GiB + SGLang Omni 0.45 批池(8路)与声码器缓冲 → Colab L4 实测 12.39 GiB（共驻总 11.38 GiB），标称 13.0 GiB"
       packages: ["huggingface_hub"]
-      start_command: "echo '由平台级 SGLang Omni（VoxCPM2 L4 流式并发档）统一拉起 127.0.0.1:{port}'"
+      start_command: "echo '由平台级 SGLang Omni（VoxCPM2 L4 BF16 流式并发档）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/VoxCPM2"}
-      - {key: "quantization", label: "精度开关（L4 支持 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
+      - {key: "quantization", label: "运行精度（SGLang 实跑 BF16）", type: "string", default: "bf16", options: ["bf16"]}
       - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 8}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-qwen3-tts-l4"
     name: "Qwen3-TTS 1.7B L4 并发档（SGLang Omni 流式高吞吐）"
     category: "audio"
-    description: "通义千问 Apache-2.0 Qwen3-TTS 的 L4 高并发流式档（SGLang Omni 连续批处理流式后端 + max_num_seqs=12，需 sm_80+），适合批量情感配音及与 faster-whisper / SenseVoice 同卡常驻；T4 单路档完整保留。"
+    description: "通义千问 Apache-2.0 Qwen3-TTS 的 L4 高并发流式档（SGLang Omni BF16 连续批处理真流式 + max_num_seqs=8，图批同步 8/8，显存封顶 0.35，需 sm_80+），适合批量情感配音及与 faster-whisper / Fun-ASR-Nano 同卡常驻；CustomVoice 仅用内置音色，不支持 lora_id 或克隆。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 10.5
+    estimated_vram_gb: 12.0
     estimated_disk_gb: 6.5
     model_repo: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
     license_name: "Apache-2.0"
     params_b: 1.9
-    default_quant: "fp8"
+    default_quant: "bf16"
     release_label: "2026 L4高并发"
     source_url: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
     supports_tuning: true
@@ -150,31 +151,31 @@ models:
       port: 8090
       health_path: "/v1/models"
       audio_backend: "sglang-omni"
-      quantization: "fp8"
-      max_num_seqs: 12
+      quantization: "bf16"
+      max_num_seqs: 8
       stream_chunked: "on"
       co_resident_group: "tts"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.10~0.18、首包 ~130~240ms、估算并发 8~12 路（SGLang Omni 流式；均估算）"
-      vram_ledger: "权重 2.3 GiB + SGLang Omni 批池(12路) 6.0 GiB + 声码器缓冲 2.2 GiB → 约 10.5 GiB"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：显存 11.7 GiB（与 faster-whisper 共驻总 13.6 GiB），原生真流式首包 704ms（总 3.08s，并发/图批 8/8）"
+      vram_ledger: "BF16 权重 4.21 GiB + SGLang Omni 0.35 批池(8路)与 12Hz 声码器缓冲 → Colab L4 实测 11.7 GiB（共驻总 13.6 GiB），标称 12.0 GiB"
       packages: ["huggingface_hub"]
-      start_command: "echo '由平台级 SGLang Omni（Qwen3-TTS L4 流式并发档）统一拉起 127.0.0.1:{port}'"
+      start_command: "echo '由平台级 SGLang Omni（Qwen3-TTS L4 BF16 流式并发档）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
-      - {key: "quantization", label: "精度开关（L4 支持 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
-      - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 12}
+      - {key: "quantization", label: "运行精度（SGLang 实跑 BF16）", type: "string", default: "bf16", options: ["bf16"]}
+      - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 8}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-cosyvoice3-l4"
-    name: "Fun-CosyVoice3 L4 并发档（SGLang Omni 流式高吞吐）"
+    name: "Fun-CosyVoice3 L4 并发档（SGLang Omni 高吞吐）"
     category: "audio"
-    description: "阿里通义 Apache-2.0 CosyVoice3 方言克隆的 L4 高并发流式档（SGLang Omni 连续批处理流式后端 + max_num_seqs=12，需 sm_80+），发挥 L4 高并发与 ASR+TTS 共卡常驻价值；T4 单路档完整保留。"
+    description: "阿里通义 Apache-2.0 CosyVoice3 方言克隆的 L4 高并发档（SGLang Omni BF16 连续批处理 + max_num_seqs=8，图批同步 8/8，显存封顶 0.35，需 sm_80+）。诚实口径：受流匹配整句声码架构限制，需整句声码完成后吐出首帧，长文本依赖网关分句流式提速；不支持 lora_id。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 10.0
+    estimated_vram_gb: 12.0
     estimated_disk_gb: 8.5
     model_repo: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
     license_name: "Apache-2.0"
     params_b: 0.5
-    default_quant: "fp8"
+    default_quant: "bf16"
     release_label: "2026 L4高并发"
     source_url: "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
     supports_tuning: true
@@ -185,71 +186,71 @@ models:
       port: 8090
       health_path: "/v1/models"
       audio_backend: "sglang-omni"
-      quantization: "fp8"
-      max_num_seqs: 12
+      quantization: "bf16"
+      max_num_seqs: 8
       stream_chunked: "on"
       co_resident_group: "tts"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：RTF ~0.12~0.22、首包 ~150~260ms、估算并发 8~12 路（SGLang Omni 流式；均估算）"
-      vram_ledger: "LLM + Flow/声码器 3.2 GiB + SGLang Omni 批池(12路) 4.8 GiB + 缓冲 2.0 GiB → 约 10.0 GiB"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：显存 9.7 GiB（空闲 9.2 GiB），分句流式热首包 2.63s / 总 3.13s（整句流匹配声码，并发/图批 8/8）"
+      vram_ledger: "BF16 权重 6.29 GiB + SGLang Omni 0.35 批池(8路)与 Flow/声码器缓冲 → Colab L4 实测 9.7 GiB（空闲 9.2 GiB），标称 12.0 GiB"
       packages: ["huggingface_hub"]
       ignore_patterns: ["llm.rl.pt", "speech_tokenizer_v3.batch.onnx", "asset/*"]
-      start_command: "echo '由平台级 SGLang Omni（Fun-CosyVoice3 L4 流式并发档）统一拉起 127.0.0.1:{port}'"
+      start_command: "echo '由平台级 SGLang Omni（Fun-CosyVoice3 L4 BF16 并发档）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"}
-      - {key: "quantization", label: "精度开关（L4 支持 FP8）", type: "string", default: "fp8", options: ["fp8", "bf16"]}
-      - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 12}
+      - {key: "quantization", label: "运行精度（SGLang 实跑 BF16）", type: "string", default: "bf16", options: ["bf16"]}
+      - {key: "max_num_seqs", label: "最大并发流式路数", type: "number", default: 8}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
   - id: "model-acestep-1.5-xl-turbo"
-    name: "ACE-Step 1.5 XL Turbo（MIT 4.99B L4 降档/卸载版）"
+    name: "ACE-Step 1.5 XL Turbo（MIT BF16 Diffusers 8步直驻）"
     category: "audio"
-    description: "ACE-Step MIT 商用友好 4.99B XL Turbo 8 步作曲旗舰（18.58 GiB 权重）。重要口径：含 planner 全精度官方需 ≥24GB，本 L4 档已自动启用 INT8 权重与分时 CPU 卸载并降档/关闭常驻 planner 以稳守 20.69 GiB 安全线；完整 planner 直驻请用 A100 40GB+。"
+    description: "ACE-Step MIT 商用友好 4.99B XL Turbo 8 步作曲旗舰重磅换仓至官方 Diffusers BF16 全家桶（ACE-Music/acestep-v15-xl-turbo-diffusers，仅 10.34 GiB 较旧仓省 8.24 GiB 磁盘），内置 DiT/条件编码/Qwen3 TE/VAE 直接 BF16 全直驻 L4（无需 INT8 强量化与二次联网）。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 19.5
-    estimated_disk_gb: 23
-    model_repo: "ACE-Music/acestep-v15-xl-turbo"
+    estimated_vram_gb: 15.0
+    estimated_disk_gb: 13
+    model_repo: "ACE-Music/acestep-v15-xl-turbo-diffusers"
     license_name: "MIT"
     params_b: 4.99
-    default_quant: "int8_offload"
-    release_label: "2026 MIT 4.99B音乐"
-    source_url: "https://huggingface.co/ACE-Music/acestep-v15-xl-turbo"
+    default_quant: "bf16"
+    release_label: "2026 MIT BF16直驻"
+    source_url: "https://huggingface.co/ACE-Music/acestep-v15-xl-turbo-diffusers"
     supports_tuning: true
     workflow:
       engine: "tts-server"
-      pipeline_kind: "acestep15_xl_turbo"
-      quant_tag: "int8_offload"
-      model_id: "ACE-Music/acestep-v15-xl-turbo"
+      pipeline_kind: "acestep15_xl_turbo_diffusers"
+      quant_tag: "bf16"
+      model_id: "ACE-Music/acestep-v15-xl-turbo-diffusers"
       port: 8090
       health_path: "/health"
       steps: 8
       co_resident_group: "music"
       l4_speed_source: "measured"
-      l4_speed_label: "Colab L4 实测：30s 完整歌曲 8步约 20.0s、估算单路（含 planner 全精度需 ≥24GB，L4 已 INT8+卸载）"
-      vram_ledger: "XL DiT INT8/卸载 11.5~16.5 GiB + 声码器/缓冲 3.0 GiB（L4 卸载关闭 planner 峰值约 19.5 GiB）"
-      packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态音频引擎（acestep15_xl_turbo L4 卸载档）统一拉起 127.0.0.1:{port}'"
+      l4_speed_label: "Colab L4 实测：显存 12.80 GiB 直驻 L4，15秒 48kHz 立体声中文歌唱冷 4.98s / 热 3.95s（RTF 0.26）"
+      vram_ledger: "Diffusers BF16 全家桶 10.34 GiB（DiT 7.77 + 条件 1.14 + Qwen3 TE 1.11 + VAE 0.31 GiB）→ Colab L4 实测直驻 12.80 GiB（标称 15.0 GiB）"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "soundfile", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态音频引擎（acestep15_xl_turbo_diffusers 原生 AceStepPipeline BF16 直驻）统一拉起 127.0.0.1:{port}'"
     extracted_params:
-      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ACE-Music/acestep-v15-xl-turbo"}
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ACE-Music/acestep-v15-xl-turbo-diffusers"}
       - {key: "steps", label: "推理步数（Turbo 推荐 8 步）", type: "number", default: 8}
       - {key: "port", label: "音乐服务端口", type: "number", default: 8090}
   - id: "model-minimax-music3-l4"
-    name: "MiniMax-Music3 L4 降档版（分时卸载 · 商用须署名）"
+    name: "MiniMax-Music3 L4 降档版（BF16 分时卸载 · 商用须署名）"
     category: "audio"
-    description: "MiniMax-Music3 的 L4 24GB 降档卸载版（跳过 26.8 GB 冗余）。重要口径：原版全精度需 ≥24GB，L4 档通过自动 CPU 分时卸载/降档运行（速度较 A100 直驻慢）。商用须显著展示 MiniMax 名称且受年营收 2000 万美元商业门槛约束。"
+    description: "MiniMax-Music3（实证约 11.2B）的 L4 24GB BF16 分时卸载版（跳过 26.8 GB 冗余仅拉 26.56 GB）。重要口径：原版全精度需 ≥24GB，L4 档通过 Diffusers 自动 CPU 分时卸载运行（无 INT8 量化，速度较 A100 直驻慢）。商用须显著展示 MiniMax 名称且受年营收 2000 万美元门槛约束。"
     default_gpu: "L4-24GB"
     estimated_vram_gb: 19.5
     estimated_disk_gb: 31
     model_repo: "MiniMaxAI/MiniMax-Music3"
     license_name: "MiniMax-Music3-Community"
-    params_b: 2.43
-    default_quant: "int8_offload"
-    release_label: "2026 L4降档卸载"
+    params_b: 11.2
+    default_quant: "bf16_offload"
+    release_label: "2026 L4分时卸载"
     source_url: "https://huggingface.co/MiniMaxAI/MiniMax-Music3"
     supports_tuning: true
     workflow:
       engine: "tts-server"
       pipeline_kind: "modular_minimax_music3"
-      quant_tag: "int8_offload"
+      quant_tag: "bf16_offload"
       model_id: "MiniMaxAI/MiniMax-Music3"
       port: 8090
       health_path: "/health"
@@ -327,13 +328,13 @@ models:
   - id: "model-yue2-3b"
     name: "YuE2-3B（48kHz 立体声完整歌曲 · 非商用警示）"
     category: "audio"
-    description: "multimodal-art-projection 开源 48kHz 立体声歌曲模型（6.80 GiB 权重，AR-NAR 架构，L4 24GB 全精度 BF16 运行）。警告：权重为 CC-BY-NC-4.0，仅限非商用！"
+    description: "multimodal-art-projection 开源 48kHz 立体声歌曲模型（实证 3.63B，主仓 6.80 GiB + 伴生 m-a-p/YuE2-Vae 0.49 GiB 预拉入本地，L4 24GB 全精度 BF16 运行）。警告：权重为 CC-BY-NC-4.0，仅限非商用！"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 18
+    estimated_vram_gb: 15.5
     estimated_disk_gb: 11
     model_repo: "m-a-p/YuE2-3B"
     license_name: "CC-BY-NC-4.0（权重）"
-    params_b: 3
+    params_b: 3.63
     default_quant: "bf16"
     release_label: "2026-09 非商用作曲"
     source_url: "https://huggingface.co/m-a-p/YuE2-3B"
@@ -346,10 +347,11 @@ models:
       health_path: "/health"
       co_resident_group: "music"
       license_warning: "非商用许可（CC-BY-NC-4.0）"
-      l4_speed_source: "estimated"
-      l4_speed_label: "L4 估算：30s 立体声歌曲约 35~60s、估算单路（L4 全精度 BF16）"
-      vram_ledger: "BF16 权重 6.80 GiB + AR-NAR 序列 KV/声码器缓冲 11.2 GiB → L4 约 18.0 GiB"
+      l4_speed_source: "measured"
+      l4_speed_label: "Colab L4 实测：磁盘 7.3 GB（含预拉 5 文件 YuE2-Vae），43秒完整人声+伴奏歌曲 57.64s（空闲回落 0.67 GiB）"
+      vram_ledger: "主仓 BF16 权重 6.80 GiB + 伴生 YuE2-Vae 0.49 GiB（实测磁盘 7.3 GB）→ L4 全精度推理后空闲回落 0.67 GiB（标称峰值 15.5 GiB）"
       packages: ["huggingface_hub", "soundfile", "fastapi", "uvicorn"]
+      aux_repos: ["m-a-p/YuE2-Vae::config.json", "m-a-p/YuE2-Vae::model.safetensors", "m-a-p/YuE2-Vae::modeling_vae.py", "m-a-p/YuE2-Vae::preprocessor_config.json", "m-a-p/YuE2-Vae::weights_manifest.json"]
       start_command: "echo '由平台级多模态音频引擎（yue2 隔离环境）统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "m-a-p/YuE2-3B"}
@@ -357,13 +359,13 @@ models:
   - id: "model-moss-tts-v1.5"
     name: "MOSS-TTS v1.5（31 语种长篇有声书韵律旗舰）"
     category: "audio"
-    description: "OpenMOSS Apache-2.0 长篇朗读旗舰（15.83 GB，支持 `[pause 3.2s]` 显式停顿与参考录音克隆），显存需求 25 GiB 超 L4 22.5GB，推荐 A100 40GB。"
+    description: "OpenMOSS Apache-2.0 长篇朗读旗舰（实证 8.49B / 15.83 GB，支持 `[pause 3.2s]` 显式停顿与参考录音克隆），显存需求 25 GiB 超 L4 22.5GB，推荐 A100 40GB。"
     default_gpu: "A100-40GB"
     estimated_vram_gb: 25
     estimated_disk_gb: 22
     model_repo: "OpenMOSS-Team/MOSS-TTS-v1.5"
     license_name: "Apache-2.0"
-    params_b: 8
+    params_b: 8.49
     default_quant: "bf16"
     release_label: "2026-11 长篇旗舰"
     source_url: "https://huggingface.co/OpenMOSS-Team/MOSS-TTS-v1.5"
@@ -378,7 +380,7 @@ models:
       l4_tier_status: "large_gpu_only"
       l4_speed_source: "estimated"
       l4_speed_label: "A100-40G 估算：RTF ~0.25~0.4、估算并发 2~3 路（超 22.5GB L4 不可用）"
-      vram_ledger: "8B BF16 权重 15.83 GiB + 音频码本/长上下文 KV 缓冲 9.2 GiB → 约 25 GiB（A100 40GB）"
+      vram_ledger: "8.49B BF16 权重 15.83 GiB + 音频码本/长上下文 KV 缓冲 9.2 GiB → 约 25 GiB（A100 40GB）"
       packages: ["huggingface_hub", "accelerate", "safetensors", "soundfile", "fastapi", "uvicorn"]
       start_command: "echo '由平台级多模态音频引擎（moss-tts 隔离环境，transformers>=5.0）统一拉起 127.0.0.1:{port}'"
     extracted_params:
@@ -387,7 +389,7 @@ models:
   - id: "model-drama-3-int4"
     name: "Fish Audio Drama 3 INT4（83 语种多角色广播剧配音）"
     category: "audio"
-    description: "Fish Audio 35B MoE 多角色广播剧配音旗舰 INT4 版（22.4 GB 权重，SGLang Omni 预占 82% 显存，GPTQ-Marlin 需 sm_80+），大卡专属（A100 80GB / G4 96GB）。"
+    description: "Fish Audio 35B MoE 多角色广播剧配音旗舰 INT4 版（22.4 GB 权重，SGLang Omni 预占 82% 显存，GPTQ-Marlin 需 sm_80+），大卡专属（A100 80GB / G4 96GB）。许可限制年营收<50万美元且严禁托管 API 服务。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 64
     estimated_disk_gb: 28
@@ -401,11 +403,13 @@ models:
     workflow:
       engine: "tts-server"
       pipeline_kind: "drama3_sglang_omni"
+      audio_backend: "sglang-omni"
       model_id: "fishaudio/drama-3-int4"
       port: 8090
       health_path: "/v1/models"
       co_resident_group: "tts"
       l4_tier_status: "large_gpu_only"
+      license_warning: "社区许可限年营收<50万美元且严禁托管API服务"
       l4_speed_source: "estimated"
       l4_speed_label: "A100-80G/G4 估算：多角色广播剧并发 4~8 路（均估算；超 22.5GB L4 不可用）"
       vram_ledger: "INT4 权重 22.4 GiB + SGLang Omni 82% 显存池 → 约 64 GiB（大卡专属）"

@@ -871,6 +871,35 @@ func parseDeploymentRuntimeHints(modelName, paramsRaw, workflowRaw string, wf ma
 	return engineType, parallelSlots
 }
 
+// parseDeploymentAudioRuntimeHints 从部署 params_json（优先）与配方 workflow_json 提取管线类型、音频后端与最大并发路数。
+func parseDeploymentAudioRuntimeHints(paramsRaw string, wf map[string]any) (pipelineKind, audioBackend string, maxNumSeqs int) {
+	var params map[string]any
+	if trimmed := strings.TrimSpace(paramsRaw); trimmed != "" && trimmed != "{}" {
+		_ = json.Unmarshal([]byte(trimmed), &params)
+	}
+	pickStr := func(key string) string {
+		if s := strings.TrimSpace(workflowString(params, key)); s != "" {
+			return s
+		}
+		return strings.TrimSpace(workflowString(wf, key))
+	}
+	pipelineKind = pickStr("pipeline_kind")
+	audioBackend = pickStr("audio_backend")
+	for _, m := range []map[string]any{params, wf} {
+		if m == nil {
+			continue
+		}
+		for _, k := range []string{"max_num_seqs", "max_running_requests"} {
+			if v, ok := m[k]; ok && v != nil {
+				if n, valid := parseOptionalInt(v); valid && n > 0 {
+					return pipelineKind, audioBackend, n
+				}
+			}
+		}
+	}
+	return pipelineKind, audioBackend, 0
+}
+
 // loadActiveDeployments 查询当前模式下全部在线运行中且绑定健康节点的部署记录（保持旧签名，加载平均延迟供外部调用方使用）。
 func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, error) {
 	return s.loadActiveDeploymentsWithMetrics(ctx, true, false)
@@ -960,11 +989,12 @@ func (s *Service) loadActiveDeploymentsWithMetrics(ctx context.Context, needLate
 		if trimmed := strings.TrimSpace(workflowRaw); trimmed != "" && trimmed != "{}" {
 			_ = json.Unmarshal([]byte(trimmed), &wf)
 		}
+		t.EngineType, t.ParallelSlots = parseDeploymentRuntimeHints(t.ModelName, paramsRaw, workflowRaw, wf)
+		t.PipelineKind, t.AudioBackend, t.MaxNumSeqs = parseDeploymentAudioRuntimeHints(paramsRaw, wf)
 		if t.Modality == "audio" {
 			t.builtinAudio = isManagedSpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
 			t.builtinSpeechOnly = isBuiltinLegacySpeechTargetWithWF(t, recipeID, recipeBuiltin, recipeCategory, wf)
 		}
-		t.EngineType, t.ParallelSlots = parseDeploymentRuntimeHints(t.ModelName, paramsRaw, workflowRaw, wf)
 		if avgMap != nil {
 			t.AvgLatencyMS = avgMap[t.NodeID]
 		}
@@ -1035,7 +1065,7 @@ func isManagedSpeechTargetWithWF(t RouteTarget, recipeID string, recipeBuiltin i
 	if requestedProtocolModality(t.GatewayProtocol) == "audio-transcriptions" {
 		return false
 	}
-	if !catalog.BuiltinAudioControls(t.ModelName).IsKnown() {
+	if !catalog.BuiltinAudioControlsForBackend(t.ModelName, t.AudioBackend, t.PipelineKind).IsKnown() {
 		return false
 	}
 	declaredProto := catalog.NormalizeDeclaredProtocol(workflowString(wf, "gateway_protocol"))

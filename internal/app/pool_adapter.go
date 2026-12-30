@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,14 +13,18 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-// 编译期护栏（X3-05）：确保 colabRuntimeBridge 始终满足算力池主接口、带用量清单扫描与单卡离线二次核验契约。
+// 编译期护栏（X3-05）：确保 colabRuntimeBridge 始终满足算力池主接口、带用量清单扫描、单卡离线二次核验与非阻塞公开意向自动核对契约。
 var (
 	_ pool.ColabRuntimeOperator = (*colabRuntimeBridge)(nil)
+	_ pool.PublicIntentVerifier = (*colabRuntimeBridge)(nil)
 	_ interface {
 		ScanRemoteInventory(ctx context.Context, accountID string) ([]pool.RemoteAssignment, *colab.CCUInfo, error)
 	} = (*colabRuntimeBridge)(nil)
 	_ interface {
 		ConfirmRuntimeAbsent(ctx context.Context, accountID, endpoint string) (bool, error)
+	} = (*colabRuntimeBridge)(nil)
+	_ interface {
+		TryConfirmRuntimeAbsent(ctx context.Context, accountID, endpoint string) (bool, error)
 	} = (*colabRuntimeBridge)(nil)
 )
 
@@ -516,4 +521,220 @@ func (b *colabRuntimeBridge) scanRemoteInventory(ctx context.Context, accountID 
 	defer cancel()
 	info, err := cli.GetCCUInfo(checkCtx, tok)
 	return out, info, err
+}
+
+// tryAcquireCLILease 以严格非阻塞方式抢占账号 .nexus-operation.lock 文件锁（红线 2）：
+// 若账号正被抢卡或手动停卡占用，立即返回 colab.ErrCLIProfileBusy，绝不阻塞等待。
+func (b *colabRuntimeBridge) tryAcquireCLILease(ctx context.Context, accountID string) (func(), error) {
+	if b.accounts == nil {
+		return nil, errors.New("账号服务未初始化")
+	}
+	dir, err := b.accounts.NativeCLIProfile(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return func() {}, nil
+	}
+	lease, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(dir, ".nexus-operation.lock"))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, colab.ErrCLIProfileBusy
+	}
+	return func() { _ = lease.Close() }, nil
+}
+
+// ProbePublicCreateIntent 满足 pool.PublicIntentVerifier：在严格非阻塞文件锁租约内复用公开异步运行时读取接口，
+// 按已知在池端点集合精准探查 pending_create=1 对应的云端实例是否已建成，结构化 404 返回 (nil, nil)，锁忙立即返回 ErrCLIProfileBusy。
+func (b *colabRuntimeBridge) ProbePublicCreateIntent(ctx context.Context, accountID, runtimeID string) (*pool.RemoteAssignment, error) {
+	acc := strings.TrimSpace(accountID)
+	rtID := strings.TrimSpace(runtimeID)
+	if acc == "" || rtID == "" {
+		return nil, errors.New("缺少账号编号或公开运行时标识")
+	}
+	profile, err := b.accountCLIUnverifiedFast(ctx, acc)
+	if err != nil {
+		return nil, err
+	}
+	if profile != nil {
+		if profile.QuotaProject() == "" {
+			return nil, errors.New("账号当前缺少有效配额项目，无法经公开接口核对公开创建意向")
+		}
+		managed, mErr := b.reviewPoolEndpoints(ctx, acc)
+		if mErr != nil {
+			return nil, mErr
+		}
+		prior := make(map[string]bool, len(managed))
+		for _, ep := range managed {
+			prior[ep] = true
+		}
+		unlock, leaseErr := b.tryAcquireCLILease(ctx, acc)
+		if leaseErr != nil {
+			return nil, leaseErr
+		}
+		defer unlock()
+		item, rErr := profile.ReadPublicRuntimeWithKnown(ctx, rtID, prior, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if item == nil {
+			return nil, nil
+		}
+		if strings.TrimSpace(item.Endpoint) == "" {
+			item.Endpoint = rtID
+		}
+		rem, ok := remoteAssignmentFromListed(*item, true)
+		if !ok {
+			return nil, nil
+		}
+		if strings.TrimSpace(rem.CLISessionName) == "" {
+			rem.CLISessionName = rtID
+		}
+		return &rem, nil
+	}
+	cli, tok, err := b.newColabClientForAccount(ctx, acc, nil)
+	if err != nil {
+		return nil, err
+	}
+	var item *colab.ListedAssignment
+	if cli.UsesPublicAPI() {
+		item, err = cli.GetAssignment(ctx, tok, rtID)
+	} else {
+		item, err = confirmedAssignment(ctx, cli, tok, rtID)
+	}
+	if err != nil || item == nil {
+		return nil, err
+	}
+	rem, ok := remoteAssignmentFromListed(*item, cli.UsesPublicAPI())
+	if !ok {
+		return nil, nil
+	}
+	return &rem, nil
+}
+
+// ConfirmPublicIntentAbsent 满足 pool.PublicIntentVerifier：全程严格非阻塞租约（绝不走阻塞 p.lock），
+// 先以 TryScanInventory 核验登录邮箱一致且常规分配清单不含该 ID，再于非阻塞锁内经公开接口确认结构化 404。
+func (b *colabRuntimeBridge) ConfirmPublicIntentAbsent(ctx context.Context, accountID, runtimeID string) (bool, error) {
+	acc := strings.TrimSpace(accountID)
+	rtID := strings.TrimSpace(runtimeID)
+	if acc == "" || rtID == "" {
+		return false, errors.New("缺少账号编号或公开运行时标识")
+	}
+	profile, err := b.accountCLIUnverifiedFast(ctx, acc)
+	if err != nil {
+		return false, err
+	}
+	if profile != nil {
+		if profile.QuotaProject() == "" {
+			return false, errors.New("账号当前缺少有效配额项目，无法确认公开运行时已缺失")
+		}
+		email, mailErr := b.registeredCLIEmail(ctx, acc)
+		if mailErr != nil {
+			return false, mailErr
+		}
+		rows, _, scanErr := profile.TryScanInventory(ctx, email)
+		if errors.Is(scanErr, colab.ErrCLIIdentityMismatch) {
+			b.EvictAccountCLICache(acc)
+		}
+		if scanErr != nil {
+			return false, scanErr
+		}
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r.Endpoint), rtID) || strings.EqualFold(strings.TrimSpace(r.Name), rtID) {
+				return false, nil
+			}
+		}
+		unlock, leaseErr := b.tryAcquireCLILease(ctx, acc)
+		if leaseErr != nil {
+			return false, leaseErr
+		}
+		defer unlock()
+		item, pubErr := profile.ReadPublicRuntimeWithKnown(ctx, rtID, nil, nil)
+		if pubErr != nil {
+			return false, pubErr
+		}
+		return item == nil, nil
+	}
+	cli, tok, err := b.newColabClientForAccount(ctx, acc, nil)
+	if err != nil {
+		return false, err
+	}
+	return confirmRuntimeAbsent(ctx, cli, tok, rtID)
+}
+
+// TryConfirmRuntimeAbsent 为后台自动核对提供严格非阻塞的单端点离线确认（红线 2）：
+// 锁忙立即返回 colab.ErrCLIProfileBusy，绝不阻塞正在进行的抢卡或手动停卡操作。
+func (b *colabRuntimeBridge) TryConfirmRuntimeAbsent(ctx context.Context, accountID, endpoint string) (bool, error) {
+	acc := strings.TrimSpace(accountID)
+	ep := strings.TrimSpace(endpoint)
+	if b.accounts == nil || acc == "" || ep == "" {
+		return false, errors.New("缺少可核实的账号或云端实例")
+	}
+	profile, err := b.accountCLIUnverifiedFast(ctx, acc)
+	if err != nil {
+		return false, err
+	}
+	if profile != nil {
+		pubID, identityErr := b.lookupPublicRuntimeIDChecked(ctx, acc, ep)
+		if identityErr != nil {
+			return false, identityErr
+		}
+		if pubID != "" {
+			if profile.QuotaProject() == "" {
+				return false, fmt.Errorf("云端实例关联公开运行时 %s，但账号当前缺少有效配额项目，无法确认已离线", pubID)
+			}
+			unlock, leaseErr := b.tryAcquireCLILease(ctx, acc)
+			if leaseErr != nil {
+				return false, leaseErr
+			}
+			item, pubErr := profile.ReadPublicRuntimeWithKnown(ctx, pubID, nil, nil)
+			unlock()
+			if pubErr != nil {
+				return false, pubErr
+			}
+			if item != nil {
+				return false, nil
+			}
+		}
+		email, mailErr := b.registeredCLIEmail(ctx, acc)
+		if mailErr != nil {
+			return false, mailErr
+		}
+		rows, info, scanErr := profile.TryScanInventory(ctx, email)
+		if errors.Is(scanErr, colab.ErrCLIIdentityMismatch) {
+			b.EvictAccountCLICache(acc)
+		}
+		if scanErr != nil {
+			return false, scanErr
+		}
+		for _, r := range rows {
+			if strings.EqualFold(strings.TrimSpace(r.Endpoint), ep) {
+				return false, nil
+			}
+		}
+		if !legacyCLIAbsenceEndorsed(pubID, profile.UsesWebADC(), info, len(rows)) {
+			return false, nil
+		}
+		return true, nil
+	}
+	client, token, err := b.newColabClientForAccount(ctx, acc, nil)
+	if err != nil {
+		return false, err
+	}
+	return confirmRuntimeAbsent(ctx, client, token, ep)
+}
+
+// legacyCLIAbsenceEndorsed 守住传统旧通道端点的防假安全门禁（红线 5）：
+// 仅当已获公开接口结构化 404（pubID != ""），或传统通道非 WebADC 且具备完整一致的谷歌官方用量背书时才允许判定离线。
+func legacyCLIAbsenceEndorsed(pubID string, usesWebADC bool, info *colab.CCUInfo, listedCount int) bool {
+	if strings.TrimSpace(pubID) != "" {
+		return true
+	}
+	if usesWebADC || info == nil || info.BalanceUnavailable {
+		return false
+	}
+	return colab.UnlocatedBilling(info, listedCount) == nil && info.AssignmentsCount == listedCount
 }

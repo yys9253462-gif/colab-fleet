@@ -95,8 +95,13 @@ def _load_modular_image_pipeline(modular_kind: str, model_dir: str, dtype: Any, 
     )
     is_flux3 = modular_kind in {"modular_flux3_distilled", "modular_flux3"}
     disable_pe = (os.environ.get("NEXUS_MM_DISABLE_BUILTIN_PE") or "").strip().lower() in {"1", "true", "yes"}
-    upsampler_req = (os.environ.get("NEXUS_MM_PROMPT_UPSAMPLER") or "").strip().lower() in {"required", "w4a8_required"}
-    if is_flux3 and (disable_pe or (not upsampler_req and free_gb > 0.0 and free_gb < 34.0)):
+    pup_mode = (globals().get("L4_PROMPT_UPSAMPLER") or os.environ.get("NEXUS_MM_PROMPT_UPSAMPLER") or "auto").strip().lower() or "auto"
+    skip_upsampler = (
+        disable_pe
+        or pup_mode == "off"
+        or (pup_mode in {"auto", ""} and free_gb > 0.0 and free_gb < 34.0)
+    )
+    if is_flux3 and skip_upsampler:
         if _pop_flux3_prompt_upsampler(pipe):
             _FALLBACK_NOTE = "当前显存档位或配置已关闭 FLUX.3 内置 9B 提示词扩写器，已直连核心生图主干"
             print(f"[星穹多模态] {_FALLBACK_NOTE}", flush=True)
@@ -118,7 +123,19 @@ def _load_modular_image_pipeline(modular_kind: str, model_dir: str, dtype: Any, 
     _assert_pipeline_components_ready(pipe, modular_kind, model_dir)
     if is_flux3:
         _BUILTIN_PE_ENABLED = _has_flux3_prompt_upsampler(pipe)
-    if torch_mod.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
+    cc_major = 0
+    if torch_mod.cuda.is_available():
+        try:
+            cc_major = int(torch_mod.cuda.get_device_capability(0)[0])
+        except Exception:
+            cc_major = 0
+    fin_fn = globals().get("_finalize_image_pipeline")
+    if callable(fin_fn):
+        fin_fn(
+            pipe, MODEL_ID, dtype, free_gb, cc_major,
+            kind=modular_kind, model_dir=model_dir, is_modular=True, manager=manager, torch_mod=torch_mod,
+        )
+    elif torch_mod.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
         margin = "12GB" if modular_kind == "modular_minimax_h3_image" else "8GB"
         manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin=margin)
     return pipe, modular_kind
@@ -143,7 +160,7 @@ def _load_bnb_diffusers_pipeline(diff_cls: Any, model_dir: str, dtype: Any, torc
     san_view = globals().get("_sanitized_model_dir_for_null_components")
     view_ctx = san_view(model_dir, list(opt_kw.keys())) if callable(san_view) else _nc(model_dir)
     with view_ctx as eff_dir:
-        # 42GB+ 显存（A100-80GB / G4-96GB）直驻显卡高速推理；L4/A100-40GB 走 balanced 自动分摊或模型 CPU 卸载
+        # 42GB+ 显存（A100-80GB / G4-96GB）依次尝试整卡与均衡映射；<42GB 显卡（L4 / A100-40GB）直接走模型级 CPU 卸载，跳过 balanced
         if torch_mod.cuda.is_available() and free_gb >= 42.0:
             try:
                 return _invoke_diffusers_from_pretrained(loader_cls, eff_dir, dtype, dict(opt_kw, device_map="cuda"))
@@ -151,7 +168,6 @@ def _load_bnb_diffusers_pipeline(diff_cls: Any, model_dir: str, dtype: Any, torc
                 print(f"[星穹多模态] bnb-4bit 整卡加载回退均衡映射：{type(exc).__name__}: {exc}", flush=True)
                 del exc
                 _release_gpu_for_retry(torch_mod)
-        if torch_mod.cuda.is_available():
             try:
                 return _invoke_diffusers_from_pretrained(loader_cls, eff_dir, dtype, dict(opt_kw, device_map="balanced"))
             except Exception as bal_exc:
@@ -169,6 +185,20 @@ def _repo_name_tokens(low_id: str) -> set:
     return {t for t in repo.replace("_", "-").replace(".", "-").split("-") if t}
 
 
+def _ernie_prompt_upsampler_policy(low_id: str, free_gb: float = 0.0) -> Tuple[bool, bool, str]:
+    """解析 ERNIE-Image 家族内置 7B 提示词扩写策略，返回 (是否加载pe组件, 默认推理use_pe, 模式标签)。"""
+    disable_env = (os.environ.get("NEXUS_MM_DISABLE_BUILTIN_PE") or "").strip().lower() in {"1", "true", "yes"}
+    raw_mode = (globals().get("L4_PROMPT_UPSAMPLER") or os.environ.get("NEXUS_MM_PROMPT_UPSAMPLER") or "auto").strip().lower() or "auto"
+    if disable_env or raw_mode == "off":
+        return False, False, "off"
+    if raw_mode in {"on", "required"}:
+        return True, True, "on"
+    eff_free = float(free_gb or globals().get("_L4_DETECTED_FREE_GB") or 0.0)
+    if "turbo" in _repo_name_tokens(low_id) and 0.0 < eff_free < 28.0:
+        return True, False, "auto_off_on_l4_turbo"
+    return True, True, "auto"
+
+
 def _build_flagship_image_kwargs(
     cls_name: str,
     low_id: str,
@@ -183,7 +213,8 @@ def _build_flagship_image_kwargs(
 ) -> Optional[Dict[str, Any]]:
     """为 2026 开源旗舰与模块化生图模型构造精确对齐源码签名的推理参数字典。"""
     neg = (req_negative_prompt or "").strip() if req_negative_prompt is not None else ""
-    eff_cfg = req_true_cfg_scale if req_true_cfg_scale is not None else req_guidance_scale
+    def_cfg_fn = globals().get("_parse_default_guidance_scale")
+    eff_cfg = req_true_cfg_scale if req_true_cfg_scale is not None else (req_guidance_scale if req_guidance_scale is not None else (def_cfg_fn() if callable(def_cfg_fn) else None))
     repo_tokens = _repo_name_tokens(low_id)
 
     if pipe_kind == "modular_minimax_h3_image" or cls_name == "MiniMaxH3ImageModularPipeline" or low_id == "minimaxai/minimax-h3-image":
@@ -279,12 +310,25 @@ def _build_flagship_image_kwargs(
         return kw
 
     if cls_name == "ErnieImagePipeline" or "ernie-image" in low_id:
+        pol_fn = globals().get("_ernie_prompt_upsampler_policy")
+        if callable(pol_fn):
+            load_pe, def_use_pe, _pe_mode = pol_fn(low_id)
+        else:
+            raw_pup = (globals().get("L4_PROMPT_UPSAMPLER") or os.environ.get("NEXUS_MM_PROMPT_UPSAMPLER") or "auto").strip().lower()
+            load_pe = raw_pup != "off"
+            def_use_pe = load_pe and not (raw_pup in {"", "auto"} and "turbo" in repo_tokens and 0.0 < float(globals().get("_L4_DETECTED_FREE_GB") or 0.0) < 28.0)
+        if req_enhance_prompt is False:
+            use_pe = False
+        elif req_enhance_prompt is True:
+            use_pe = bool(load_pe)
+        else:
+            use_pe = bool(def_use_pe) and (globals().get("_BUILTIN_PE_ENABLED") is not False)
         kw = {
             "width": _align_multiple(w, 16, lo=256, hi=2048),
             "height": _align_multiple(h, 16, lo=256, hi=2048),
             "num_inference_steps": max(1, req_steps if req_steps is not None else DEFAULT_STEPS),
-            "guidance_scale": float(eff_cfg) if eff_cfg is not None else 4.0,
-            "use_pe": req_enhance_prompt is not False,
+            "guidance_scale": float(eff_cfg) if eff_cfg is not None else (1.0 if "turbo" in repo_tokens else 4.0),
+            "use_pe": use_pe,
         }
         if neg:
             kw["negative_prompt"] = neg

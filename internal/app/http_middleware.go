@@ -670,7 +670,9 @@ func (l *v1InvalidKeyLimiter) evictLocked(now time.Time) {
 func v1AllowedMethodsForPath(p string) string {
 	if p == "/v1/models" || strings.HasPrefix(p, "/v1/models/") ||
 		strings.HasPrefix(p, "/v1/images/files/") ||
-		(strings.HasPrefix(p, "/v1/images/jobs/") && !strings.HasSuffix(p, "/cancel")) {
+		strings.HasPrefix(p, "/v1/videos/files/") ||
+		(strings.HasPrefix(p, "/v1/images/jobs/") && !strings.HasSuffix(p, "/cancel")) ||
+		(strings.HasPrefix(p, "/v1/videos/jobs/") && !strings.HasSuffix(p, "/cancel")) {
 		return "GET, OPTIONS"
 	}
 	return "POST, OPTIONS"
@@ -705,9 +707,10 @@ func (a *Application) v1InvalidKeyRateLimitMiddleware(next http.Handler) http.Ha
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Add("Vary", "Origin")
 		}
-		// 免密钥只读图片文件直出路由采用 128 位随机能力令牌访问，不走网关密钥鉴权，
-		// 必须脱离无效密钥暴力破解 20 槽并发限流器，避免画廊并行加载图片误伤同源 /v1/* 正常接口返 429。
-		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/v1/images/files/") {
+		// 免密钥只读图片与视频文件直出路由采用 128 位随机能力令牌访问，不走网关密钥鉴权，
+		// 必须脱离无效密钥暴力破解 20 槽并发限流器，避免画廊与视频播放器并行加载误伤同源 /v1/* 正常接口返 429。
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(strings.HasPrefix(r.URL.Path, "/v1/images/files/") || strings.HasPrefix(r.URL.Path, "/v1/videos/files/")) {
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -22,13 +22,13 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 		t.Fatalf("预期加载 %d 款内置模型，实际为 %d 款", ExpectedBuiltinCount, cat.Len())
 	}
 
-	// 验证五大分类精确分布（音频分类包含 14 款语音合成/克隆/音乐 + 4 款开源语音转写 ASR）
+	// 验证五大分类精确分布（视频 11 款、音频 30 款含 24 款合成/音乐 + 6 款开源语音转写 ASR）
 	wantCounts := map[string]int{
 		"llm":        37,
 		"uncensored": 33,
-		"image":      20,
-		"video":      8,
-		"audio":      27,
+		"image":      25,
+		"video":      11,
+		"audio":      30,
 	}
 	for catName, want := range wantCounts {
 		got := len(cat.ByCategory(catName))
@@ -129,8 +129,8 @@ func TestEmbeddedYAMLFilesPureLFAndUnder500Lines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 11 {
-		t.Fatalf("预期 11 份分类 YAML 文件，实际 %d", len(files))
+	if len(files) != 13 {
+		t.Fatalf("预期 13 份分类 YAML 文件，实际 %d", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {
@@ -193,11 +193,13 @@ func TestLoadFromFSNegativeRejections(t *testing.T) {
 			"models/strata.yaml":        {Data: []byte("models:\n")},
 			"models/uncensored.yaml":    {Data: []byte("models:\n")},
 			"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
-			"models/image.yaml":      {Data: []byte("models:\n")},
-			"models/image_l4.yaml":   {Data: []byte("models:\n")},
-			"models/video.yaml":      {Data: []byte("models:\n")},
-			"models/audio.yaml":      {Data: []byte("models:\n")},
-			"models/audio_l4.yaml":   {Data: []byte("models:\n")},
+			"models/image.yaml":         {Data: []byte("models:\n")},
+			"models/image_l4.yaml":      {Data: []byte("models:\n")},
+			"models/image_l4_plus.yaml": {Data: []byte("models:\n")},
+			"models/video.yaml":         {Data: []byte("models:\n")},
+			"models/audio.yaml":         {Data: []byte("models:\n")},
+			"models/audio_l4.yaml":      {Data: []byte("models:\n")},
+			"models/audio_l4_plus.yaml": {Data: []byte("models:\n")},
 		}
 		m[overrideFile] = &fstest.MapFile{Data: []byte(content)}
 		return m

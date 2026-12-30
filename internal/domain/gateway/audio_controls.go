@@ -169,7 +169,7 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 	if !ok {
 		speed = 1
 	}
-	controls := catalog.BuiltinAudioControls(t.ModelName)
+	controls := catalog.BuiltinAudioControlsForBackend(t.ModelName, t.AudioBackend, t.PipelineKind)
 	if err := controls.ValidateInstructions(instStr); err != nil {
 		return err
 	}
@@ -200,7 +200,7 @@ func compatibleAudioTuning(t RouteTarget) *RuntimeTuning {
 		return t.Tuning
 	}
 	cfg := *t.Tuning
-	controls := catalog.BuiltinAudioControls(t.ModelName)
+	controls := catalog.BuiltinAudioControlsForBackend(t.ModelName, t.AudioBackend, t.PipelineKind)
 	if !strings.EqualFold(strings.TrimSpace(cfg.ResponseFormat), "wav") {
 		cfg.ResponseFormat = ""
 	}

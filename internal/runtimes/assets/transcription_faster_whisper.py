@@ -54,7 +54,7 @@ def resolve_faster_whisper_compute_type(cuda, env=None):
 
 
 def load_faster_whisper_engine(mid, cuda, env=None):
-    """加载 faster-whisper（CTranslate2）模型，支持 mobiuslabsgmbh / deepdml 官方 CT2 仓库。"""
+    """加载 faster-whisper（CTranslate2）模型，启用 num_workers=2 与 BatchedInferencePipeline 批处理加速。"""
     if cuda:
         _preload_cuda12_runtime_libs()
     try:
@@ -70,21 +70,62 @@ def load_faster_whisper_engine(mid, cuda, env=None):
 
     device = "cuda" if cuda else "cpu"
     compute_type = resolve_faster_whisper_compute_type(cuda, env)
-    print(f"[语音转写] 正在加载 faster-whisper 模型 {mid}（设备={device}，精度={compute_type}）...", flush=True)
-    engine = WhisperModel(mid, device=device, compute_type=compute_type)
+    nw_fn = globals().get("resolve_fw_num_workers")
+    num_workers = nw_fn(env) if callable(nw_fn) else 2
+    vad_fn = globals().get("resolve_fw_vad_filter")
+    vad_enabled, vad_status = vad_fn(env) if callable(vad_fn) else (True, "enabled")
+    beam_fn = globals().get("resolve_fw_beam_size")
+    beam_size = beam_fn(env) if callable(beam_fn) else 1
+    print(f"[语音转写] 正在加载 faster-whisper 模型 {mid}（设备={device}，精度={compute_type}，线程={num_workers}）...", flush=True)
+    try:
+        base_model = WhisperModel(mid, device=device, compute_type=compute_type, num_workers=num_workers)
+    except TypeError:
+        base_model = WhisperModel(mid, device=device, compute_type=compute_type)
+    pipe_fn = globals().get("build_faster_whisper_pipeline")
+    engine, eff_batch = pipe_fn(base_model, env) if callable(pipe_fn) else (base_model, 1)
+    rt_info = globals().get("_ASR_RUNTIME_INFO")
+    if isinstance(rt_info, dict):
+        rt_info.update({
+            "engine": "faster_whisper",
+            "compute_type": compute_type,
+            "vad_enabled": bool(vad_enabled),
+            "vad_status": str(vad_status),
+            "beam_size": int(beam_size),
+            "batch_size": int(eff_batch),
+            "num_workers": int(num_workers),
+        })
     return engine, None
 
 
-def run_faster_whisper_infer(engine, data, sample_rate, language=None):
-    """使用 faster-whisper 执行 VAD 过滤与贪心快速解码，返回 (完整文本, 时间戳分段列表)。"""
-    kw = {"beam_size": 1, "vad_filter": True}
+def run_faster_whisper_infer(engine, data, sample_rate, language=None, env=None):
+    """使用 faster-whisper 执行环境变量可控的批处理、VAD 过滤与解码，返回 (完整文本, 时间戳分段列表)。"""
+    vad_fn = globals().get("resolve_fw_vad_filter")
+    beam_fn = globals().get("resolve_fw_beam_size")
+    batch_fn = globals().get("resolve_fw_batch_size")
+    vad_enabled, _vad_status = vad_fn(env) if callable(vad_fn) else (True, "enabled")
+    beam_size = beam_fn(env) if callable(beam_fn) else 1
+    batch_size = batch_fn(env) if callable(batch_fn) else 16
+    kw = {"beam_size": beam_size, "vad_filter": vad_enabled}
+    if batch_size > 1 and type(engine).__name__ == "BatchedInferencePipeline":
+        kw["batch_size"] = batch_size
     if language:
         kw["language"] = language
     try:
         segments_iter, _info = engine.transcribe(data, **kw)
     except TypeError:
-        kw.pop("vad_filter", None)
-        segments_iter, _info = engine.transcribe(data, **kw)
+        kw.pop("batch_size", None)
+        try:
+            segments_iter, _info = engine.transcribe(data, **kw)
+        except TypeError:
+            kw.pop("vad_filter", None)
+            segments_iter, _info = engine.transcribe(data, **kw)
+    except Exception as exc:
+        # 运行期 onnxruntime 异常时优雅降级关闭 VAD 重试一次，避免整次转写报错
+        if kw.get("vad_filter") and ("onnx" in f"{type(exc).__name__} {exc}".lower() or "vad" in str(exc).lower()):
+            kw["vad_filter"] = False
+            segments_iter, _info = engine.transcribe(data, **kw)
+        else:
+            raise
     parts = []
     chunks = []
     for seg in segments_iter:

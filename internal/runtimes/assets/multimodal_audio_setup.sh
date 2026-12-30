@@ -331,6 +331,7 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "acestep15" ]; then
   fi
   export PYTHONPATH="${NEXUS_ACESTEP_DIR}:${PYTHONPATH:-}"
 elif [ "$NEXUS_MM_ENV_PROFILE" = "yue2" ]; then
+  _nexus_ensure_isolated_cuda_torch "torch torchaudio"
   export NEXUS_YUE2_DIR="${_NEXUS_REPOS_BASE}/YuE"
   _nexus_clone_repo_safe "https://github.com/multimodal-art-projection/YuE.git" "$NEXUS_YUE2_DIR" "0" "" "${NEXUS_AUDIO_REF_YUE2:-1116bea76032bee5668e5f097294d082fa0b84f0}"
   if ! "$NEXUS_MM_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from yue2 import YuE2Pipeline' "$NEXUS_YUE2_DIR/src" >/dev/null 2>&1; then
@@ -401,12 +402,12 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "sglang-omni" ]; then
         "descript-audiotools==0.7.2" "descript-audio-codec==1.0.0"
     fi
   fi
-  if [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_sglang_omni" ] || [ "${NEXUS_MM_PIPELINE_KIND:-}" = "cosyvoice3_sglang_omni" ]; then
+  if [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_sglang_omni" ] || [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_06b_sglang_omni" ] || [ "${NEXUS_MM_PIPELINE_KIND:-}" = "cosyvoice3_sglang_omni" ]; then
     if [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] && command -v apt-get >/dev/null 2>&1 && ! command -v sox >/dev/null 2>&1; then
       (DEBIAN_FRONTEND=noninteractive timeout 120 apt-get update -qq && DEBIAN_FRONTEND=noninteractive timeout 180 apt-get install -y --no-install-recommends -qq sox libsox-fmt-all) || true
     fi
   fi
-  if [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_sglang_omni" ] && ! "$NEXUS_MM_PY" -c 'import qwen_tts, sox, einops' >/dev/null 2>&1; then
+  if { [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_sglang_omni" ] || [ "${NEXUS_MM_PIPELINE_KIND:-}" = "qwen3_tts_06b_sglang_omni" ]; } && ! "$NEXUS_MM_PY" -c 'import qwen_tts, sox, einops' >/dev/null 2>&1; then
     echo "[星穹音频] 为 SGLang Omni Qwen3-TTS 补装轻量扩展（sox/einops/qwen-tts==0.1.1，--no-deps 保护 torch）..."
     _nexus_uv_pip_install --no-deps sox einops "qwen-tts==0.1.1" || _nexus_run_timeout 300 "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input --prefer-binary --no-deps sox einops "qwen-tts==0.1.1"
   elif [ "${NEXUS_MM_PIPELINE_KIND:-}" = "cosyvoice3_sglang_omni" ]; then

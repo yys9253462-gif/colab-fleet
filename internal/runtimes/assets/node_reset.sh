@@ -196,7 +196,7 @@ echo "__NEXUS_RESET_KILLED__:${NEXUS_KILLED}"
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_strata_* "${NEXUS_RUN_DIR}"/nexus_gguf_draft_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_draft_kind_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_mmproj_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_lora_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_weight_bytes_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_comfy_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args "${NEXUS_RUN_DIR}"/nexus_vllm_spec_*.json "${NEXUS_RUN_DIR}"/sgl_*_*.yaml "${NEXUS_RUN_DIR}"/comfy_paths_*.yaml "${NEXUS_RUN_DIR}"/.audio_c.* "${NEXUS_RUN_DIR}"/.sgl_ov.* "${NEXUS_RUN_DIR}"/.vllm_c.* "${NEXUS_RUN_DIR}"/.nexus_strata_res_*.py 2>/dev/null || true
   # 仅重置时清理已停止引擎的私有副本、ComfyUI 临时产出和未完成暂存。
-  rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs "$NEXUS_RUN_DIR"/comfy_out_* "$NEXUS_RUN_DIR"/comfy_tmp_* 2>/dev/null || true
+  rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs "$NEXUS_RUN_DIR"/comfy_out_* "$NEXUS_RUN_DIR"/comfy_tmp_* "$NEXUS_RUN_DIR"/comfy_models_* 2>/dev/null || true
   rm -rf "${NEXUS_RUN_DIR}"/probe.* "${NEXUS_RUN_DIR}"/whl.* "${NEXUS_RUN_DIR}"/asr_tmp 2>/dev/null || true
 fi
 # 历史 /tmp 文件严格校验非软链且属于当前用户才删除，防止超级用户或共享主机跨用户误删。

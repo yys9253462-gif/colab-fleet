@@ -3,9 +3,9 @@ import { modelFetch } from "./modelFetch";
 import ModelMark from "../recipes/ModelMark.vue";
 import PreviewMark from "./PreviewMark.vue";
 import "./playgroundMedia.css";
-// 语音识别转写试验场面板（统一紧凑字号、支持拖拽上传、本地音频试听条、实时耗时取消与一键复制转写文本）
-import { onDeactivated, onBeforeUnmount, ref, watch } from "vue";
-import { FileAudio2, KeyRound, Mic, RefreshCw, Rocket, Square, UploadCloud, X } from "lucide-vue-next";
+// 语音识别转写试验场面板（支持拖拽上传、本地音频试听条、JSON/SRT/VTT/详细时间戳格式切换、一键复制与字幕下载）
+import { computed, onDeactivated, onBeforeUnmount, ref, watch } from "vue";
+import { Download, FileAudio2, KeyRound, Mic, RefreshCw, Rocket, Square, UploadCloud, X } from "lucide-vue-next";
 import { resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatBytes } from "@/shared/utils/format";
@@ -32,11 +32,29 @@ const emit = defineEmits<{
   (e: "go-deploy"): void;
 }>();
 
+type TranscriptionResponseFormat = "json" | "srt" | "vtt" | "verbose_json";
+
+const RESPONSE_FORMAT_OPTIONS: ReadonlyArray<{
+  value: TranscriptionResponseFormat;
+  label: string;
+  ext: string;
+  mime: string;
+}> = [
+  { value: "json", label: "JSON（默认）", ext: "txt", mime: "text/plain;charset=utf-8" },
+  { value: "srt", label: "SRT 字幕", ext: "srt", mime: "text/plain;charset=utf-8" },
+  { value: "vtt", label: "VTT 字幕", ext: "vtt", mime: "text/vtt;charset=utf-8" },
+  { value: "verbose_json", label: "详细时间戳（verbose_json）", ext: "json", mime: "application/json;charset=utf-8" }
+];
+
 const ui = useUiStore();
 const file = ref<File | null>(null);
 const previewUrl = ref("");
 const dragging = ref(false);
 const language = ref("");
+const responseFormat = ref<TranscriptionResponseFormat>("json");
+const resultFormat = ref<TranscriptionResponseFormat>("json");
+const rawResultPayload = ref("");
+const lastSourceName = ref("");
 const loading = ref(false);
 const elapsedSec = ref(0);
 const text = ref<string | null>(null);
@@ -44,6 +62,19 @@ const error = ref("");
 const errorGuide = ref<PlaygroundErrorGuide | null>(null);
 const simulated = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
+
+const canDownloadSubtitle = computed(
+  () => Boolean(text.value) && (resultFormat.value === "srt" || resultFormat.value === "vtt" || resultFormat.value === "verbose_json")
+);
+const downloadButtonLabel = computed(() => {
+  if (resultFormat.value === "srt") return "下载 .srt 字幕";
+  if (resultFormat.value === "vtt") return "下载 .vtt 字幕";
+  return "下载 .json 时间戳";
+});
+const copyButtonLabel = computed(() => {
+  if (resultFormat.value === "srt" || resultFormat.value === "vtt") return "复制字幕";
+  return "复制文稿";
+});
 
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
@@ -144,11 +175,44 @@ function previewMime(selection: File): string {
   return "audio/" + (aliases[ext] || ext);
 }
 
+function formatSegmentTime(sec: unknown): string {
+  const num = Number(sec);
+  if (!Number.isFinite(num) || num < 0) return "00:00.00";
+  const mins = Math.floor(num / 60);
+  const rem = num - mins * 60;
+  return `${String(mins).padStart(2, "0")}:${rem.toFixed(2).padStart(5, "0")}`;
+}
+
+function downloadTranscript(): void {
+  const payload =
+    resultFormat.value === "verbose_json"
+      ? rawResultPayload.value || text.value || ""
+      : text.value || "";
+  if (!payload) return;
+  const opt = RESPONSE_FORMAT_OPTIONS.find((item) => item.value === resultFormat.value) || RESPONSE_FORMAT_OPTIONS[0];
+  const baseName = (lastSourceName.value || "星穹转写字幕")
+    .replace(/\.[^.]+$/, "")
+    .replace(/[\\/:*?"<>|]+/g, "_")
+    .trim() || "星穹转写字幕";
+  const filename = `${baseName}.${opt.ext}`;
+  const blob = new Blob([payload], { type: opt.mime });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  ui.notify("success", `已下载 ${filename}`);
+}
+
 function applyFile(selection?: File | null): void {
   cancelTranscribe(false);
   error.value = "";
   errorGuide.value = null;
   text.value = null;
+  rawResultPayload.value = "";
   revokePreview();
   file.value = null;
   if (!selection) return;
@@ -191,7 +255,7 @@ async function transcribe(): Promise<void> {
     error.value = "请先在顶部选定或手动输入兼容语音转写的模型标识（如 whisper）。";
     errorGuide.value = {
       kind: "no_model",
-      hint: "模型广场已内置 Qwen3-ASR、Whisper-Large-v3-Turbo 与 SenseVoice 语音识别配方，点击右侧直达部署。",
+      hint: "模型广场已内置 Fun-ASR-Nano、faster-whisper、Qwen3-ASR、Whisper-Large-v3-Turbo 与 SenseVoice 语音识别配方，点击右侧直达部署。",
       action: "deploy_model",
       actionLabel: "去广场部署模型"
     };
@@ -207,10 +271,11 @@ async function transcribe(): Promise<void> {
     };
     return;
   }
+  const requestedFormat = responseFormat.value;
   const form = new FormData();
   form.append("file", file.value);
   form.append("model", model);
-  form.append("response_format", "json");
+  form.append("response_format", requestedFormat);
   const requestedLanguage = language.value.trim();
   if (requestedLanguage) form.append("language", requestedLanguage);
   const filename = file.value.name;
@@ -218,6 +283,7 @@ async function transcribe(): Promise<void> {
   loading.value = true;
   error.value = "";
   text.value = null;
+  rawResultPayload.value = "";
   startTimer();
   const controller = new AbortController();
   abortCtrl = controller;
@@ -234,24 +300,55 @@ async function transcribe(): Promise<void> {
     lastHttpStatus = res.status;
     const raw = await res.text();
     if (abortCtrl !== controller) return;
-    let parsed: { text?: unknown } | null = null;
+    let parsed: {
+      text?: unknown;
+      segments?: Array<{ start?: number; end?: number; text?: string }>;
+    } | null = null;
     try {
-      parsed = JSON.parse(raw) as { text?: unknown };
+      parsed = JSON.parse(raw) as {
+        text?: unknown;
+        segments?: Array<{ start?: number; end?: number; text?: string }>;
+      };
     } catch {
-      /* 非 JSON 错误保留原文交由翻译 */
+      /* 非 JSON 响应（如 SRT / VTT 字幕纯文本或非 JSON 错误）保留原文处理 */
     }
     if (!res.ok) throw new Error(translateHttpError(res.status, parsed, raw));
-    if (typeof parsed?.text !== "string") throw new Error("转写响应缺少文本字段。");
-    text.value = parsed.text;
+
+    let displayText = "";
+    if (requestedFormat === "srt" || requestedFormat === "vtt") {
+      displayText = typeof parsed?.text === "string" ? parsed.text : raw;
+      rawResultPayload.value = displayText;
+    } else if (requestedFormat === "verbose_json") {
+      if (!parsed || (typeof parsed.text !== "string" && !Array.isArray(parsed.segments))) {
+        throw new Error("详细时间戳响应缺少有效结构字段。");
+      }
+      rawResultPayload.value = JSON.stringify(parsed, null, 2);
+      if (Array.isArray(parsed.segments) && parsed.segments.length > 0) {
+        displayText = parsed.segments
+          .map((seg) => `[${formatSegmentTime(seg.start)} → ${formatSegmentTime(seg.end)}] ${(seg.text || "").trim()}`)
+          .join("\n");
+      } else {
+        displayText = typeof parsed.text === "string" ? parsed.text : rawResultPayload.value;
+      }
+    } else {
+      if (typeof parsed?.text !== "string") throw new Error("转写响应缺少文本字段。");
+      displayText = parsed.text;
+      rawResultPayload.value = displayText;
+    }
+
+    resultFormat.value = requestedFormat;
+    lastSourceName.value = filename;
+    text.value = displayText;
     simulated.value = res.headers.get("X-Nexus-Mode") === "simulation";
     ui.notify("success", simulated.value ? "已完成演练转写" : "语音转写完成", `耗时 ${elapsedSec.value} 秒`);
     emit("archive", {
       model,
       nodeId: archiveNodeId(res),
       prompt: filename,
-      outputText: simulated.value ? "演练转写（未调用真实模型）" + parsed.text : parsed.text,
+      outputText: simulated.value ? "演练转写（未调用真实模型）" + displayText : displayText,
       params: {
         operation: "transcription",
+        response_format: requestedFormat,
         ...(requestedLanguage ? { language: requestedLanguage } : {}),
         ...(simulated.value ? { mode: "simulation" } : {})
       }
@@ -348,14 +445,28 @@ onDeactivated(() => {
         <audio ref="mediaElements" v-if="previewUrl" :src="previewUrl" controls class="w-full" />
       </div>
 
-      <label class="block space-y-1">
-        <span class="text-nexus-muted">录音语言代码（选填）</span>
-        <input
-          v-model="language"
-          class="nexus-input bg-nexus-bg font-mono"
-          placeholder="例如 zh 或 en，留空自动识别语种"
-        />
-      </label>
+      <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <label class="block space-y-1">
+          <span class="text-nexus-muted">录音语言代码（选填）</span>
+          <input
+            v-model="language"
+            class="nexus-input bg-nexus-bg font-mono"
+            placeholder="例如 zh 或 en，留空自动识别语种"
+          />
+        </label>
+        <label class="block space-y-1">
+          <span class="text-nexus-muted">输出格式（response_format）</span>
+          <select
+            v-model="responseFormat"
+            data-testid="transcription-format-select"
+            class="nexus-select bg-nexus-bg"
+          >
+            <option v-for="opt in RESPONSE_FORMAT_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+      </div>
 
       <div
         v-if="error"
@@ -428,14 +539,27 @@ onDeactivated(() => {
         </div>
       </div>
       <div v-else class="flex h-full flex-col space-y-3" aria-live="polite">
-        <div class="flex items-center justify-between gap-2 border-b border-nexus-border pb-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-2.5">
           <div class="flex items-center gap-2">
             <span class="font-semibold text-nexus-text">{{ simulated ? "演练转写（未调用真实模型）" : "语音转写文稿" }}</span>
+            <span class="rounded bg-nexus-elevated px-1.5 py-0.5 font-mono text-[10px] uppercase text-nexus-muted">{{ resultFormat }}</span>
             <span class="font-mono text-[11px] tabular-nums text-nexus-muted">{{ text.length }} 字</span>
           </div>
-          <CopyButton v-if="text" :text="text" label="复制文稿" toast-target="转写文稿" size="xs" />
+          <div class="flex items-center gap-1.5">
+            <CopyButton v-if="text" :text="text" :label="copyButtonLabel" toast-target="转写结果" size="xs" />
+            <button
+              v-if="canDownloadSubtitle"
+              type="button"
+              data-testid="download-subtitle-btn"
+              class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2 py-1 text-[11px] font-medium text-nexus-text hover:border-sky-500/50"
+              @click="downloadTranscript"
+            >
+              <Download class="h-3 w-3" />
+              {{ downloadButtonLabel }}
+            </button>
+          </div>
         </div>
-        <div class="transcription-result">
+        <div class="transcription-result whitespace-pre-wrap" :class="resultFormat !== 'json' ? 'font-mono text-xs' : ''">
           {{ text || "未识别到有效语音内容。" }}
         </div>
       </div>

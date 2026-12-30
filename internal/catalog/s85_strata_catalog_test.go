@@ -10,15 +10,15 @@ import (
 // TestS85StrataBuiltinCatalogFourFlagships 验证首批 4 款免门禁 Strata 王牌配方的全部元数据、
 // 协议推导、默认健康路径、实测/估算速度口径以及 ToMap 透传一致性。
 func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
-	if ExpectedBuiltinCount != 125 {
-		t.Fatalf("ExpectedBuiltinCount 应升级为 125，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 136 {
+		t.Fatalf("ExpectedBuiltinCount 应升级为 136，实际=%d", ExpectedBuiltinCount)
 	}
 	if got := ResolveProtocol(string(CategoryLLM), string(EngineStrata)); got != ProtocolChat {
 		t.Fatalf("EngineStrata 协议推导应为 %s，实际=%s", ProtocolChat, got)
 	}
 	cat := MustLoad()
-	if cat.Len() != 125 {
-		t.Fatalf("内置目录总数应为 125，实际=%d", cat.Len())
+	if cat.Len() != 136 {
+		t.Fatalf("内置目录总数应为 136，实际=%d", cat.Len())
 	}
 
 	type wantStrata struct {
@@ -246,9 +246,11 @@ func TestS85StrataYAMLDefaultHealthPathAndGuardRejections(t *testing.T) {
 		"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 		"models/image.yaml":         {Data: []byte("models:\n")},
 		"models/image_l4.yaml":      {Data: []byte("models:\n")},
+		"models/image_l4_plus.yaml": {Data: []byte("models:\n")},
 		"models/video.yaml":         {Data: []byte("models:\n")},
 		"models/audio.yaml":         {Data: []byte("models:\n")},
 		"models/audio_l4.yaml":      {Data: []byte("models:\n")},
+		"models/audio_l4_plus.yaml": {Data: []byte("models:\n")},
 	}
 	if _, err := LoadFromFS(badFamilyFS, false); err == nil || !strings.Contains(err.Error(), "strata_family") {
 		t.Fatalf("非法 strata_family 必须被拒，实际 err=%v", err)

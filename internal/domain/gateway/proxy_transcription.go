@@ -246,7 +246,9 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		lastNodeID = target.NodeID
 		attemptDeadline := time.Now().Add(attemptTimeout)
 		acquireCtx, acquireCancel := context.WithDeadline(workCtx, attemptDeadline)
-		releaseSched, coresident, schedErr := s.audioSched.acquire(acquireCtx, target.NodeID, "asr", 10)
+		releaseSched, coresident, schedErr := s.audioSched.acquireWithLimit(
+			acquireCtx, target.NodeID, "asr", 10, resolveAudioTargetMaxConcurrent(target),
+		)
 		acquireCancel()
 		if schedErr != nil {
 			s.releaseCircuitProbe(cbTok)

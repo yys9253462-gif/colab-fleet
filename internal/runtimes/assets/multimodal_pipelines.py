@@ -97,25 +97,35 @@ def _load_pipeline_locked(run_control=None):
                 or MODEL_ID.lower() == "minimaxai/minimax-h3"
             )
             comfy_img_kind = _detect_comfy_image_kind(PIPELINE_KIND_HINT, MODEL_ID) if (MODALITY == "image" and callable(globals().get("_detect_comfy_image_kind"))) else ""
-            is_gguf_2512 = MODALITY == "image" and (PIPELINE_KIND_HINT == "qwen_image_2512_gguf" or MODEL_ID.lower() == "unsloth/qwen-image-2512-gguf")
-            modular_img_kind = "" if (comfy_img_kind or is_gguf_2512) else (_detect_modular_image_kind(PIPELINE_KIND_HINT, idx_cls, MODEL_ID) if MODALITY == "image" else "")
-            if comfy_img_kind:
+            comfy_vid_kind = _detect_comfy_video_kind(PIPELINE_KIND_HINT, MODEL_ID) if (MODALITY == "video" and callable(globals().get("_detect_comfy_video_kind"))) else ""
+            comfy_kind = comfy_img_kind or comfy_vid_kind
+            is_gguf_2512 = MODALITY == "image" and (
+                PIPELINE_KIND_HINT in {"qwen_image_2512_gguf", "diffusers_gguf"}
+                or MODEL_ID.lower() == "unsloth/qwen-image-2512-gguf"
+                or ((globals().get("L4_QUANT_TAG") or "").startswith("gguf") and os.path.isdir(MODEL_DIR) and any(Path(MODEL_DIR).rglob("*.gguf")))
+            )
+            modular_img_kind = "" if (comfy_kind or is_gguf_2512) else (_detect_modular_image_kind(PIPELINE_KIND_HINT, idx_cls, MODEL_ID) if MODALITY == "image" else "")
+            if comfy_kind:
                 if run_control is None:
-                    _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_img_kind, MODEL_DIR)
+                    _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_kind, MODEL_DIR)
                 else:
-                    _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_img_kind, MODEL_DIR, run_control=run_control)
+                    _PIPELINE, _PIPELINE_KIND = _load_comfy_image_pipeline(comfy_kind, MODEL_DIR, run_control=run_control)
             elif is_gguf_2512:
                 _PIPELINE, _PIPELINE_KIND = _load_l4_gguf_image_pipeline(MODEL_DIR, dtype, torch)
             elif is_minimax_modular:
-                from diffusers import ComponentsManager, ModularPipeline
-                _localize_modular_model_index(MODEL_DIR)
-                manager = ComponentsManager()
-                pipe = ModularPipeline.from_pretrained(MODEL_DIR, components_manager=manager, trust_remote_code=TRUST_REMOTE_CODE)
-                pipe.load_components(workflow="t2va", dtype=dtype)
-                _assert_pipeline_components_ready(pipe, "modular_minimax_h3", MODEL_DIR)
-                if torch.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
-                    manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
-                _PIPELINE, _PIPELINE_KIND = pipe, "modular_minimax_h3"
+                load_h3 = globals().get("_load_modular_minimax_h3_locked")
+                if callable(load_h3):
+                    _PIPELINE, _PIPELINE_KIND = load_h3(MODEL_DIR, dtype, torch)
+                else:
+                    from diffusers import ComponentsManager, ModularPipeline
+                    _localize_modular_model_index(MODEL_DIR)
+                    manager = ComponentsManager()
+                    pipe = ModularPipeline.from_pretrained(MODEL_DIR, components_manager=manager, trust_remote_code=TRUST_REMOTE_CODE)
+                    pipe.load_components(workflow="t2va", dtype=dtype)
+                    _assert_pipeline_components_ready(pipe, "modular_minimax_h3", MODEL_DIR)
+                    if torch.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
+                        manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
+                    _PIPELINE, _PIPELINE_KIND = pipe, "modular_minimax_h3"
             elif modular_img_kind:
                 pipe, mod_kind = _load_modular_image_pipeline(modular_img_kind, MODEL_DIR, dtype, torch)
                 _PIPELINE = pipe
@@ -125,20 +135,12 @@ def _load_pipeline_locked(run_control=None):
 
                 pipe = _load_bnb_diffusers_pipeline(DiffusionPipeline, MODEL_DIR, dtype, torch)
                 _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
-                if torch.cuda.is_available():
-                    free_gb = 0.0
-                    try:
-                        free_gb = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
-                    except Exception:
-                        free_gb = 0.0
-                    vae = getattr(pipe, "vae", None)
-                    if vae is not None and (free_gb == 0.0 or free_gb < 32.0):
-                        for fn_name in ("enable_slicing", "enable_tiling"):
-                            fn = getattr(vae, fn_name, None)
-                            if callable(fn):
-                                try: fn()
-                                except Exception: pass
-                    _release_gpu_memory()
+                cc_major, free_gb = _detect_gpu_cc_and_free_gb(torch) if callable(globals().get("_detect_gpu_cc_and_free_gb")) else (0, 0.0)
+                if callable(globals().get("_finalize_image_pipeline")):
+                    _finalize_image_pipeline(
+                        pipe, MODEL_ID, dtype, free_gb, cc_major,
+                        kind="bnb_diffusers", model_dir=MODEL_DIR, is_prequantized=True, torch_mod=torch,
+                    )
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "diffusers"
             else:
@@ -157,58 +159,71 @@ def _load_pipeline_locked(run_control=None):
 
                 empty_opt_kw = _collect_empty_optional_component_overrides(MODEL_DIR, _diffusers_mod, extra_load_kw)
                 extra_load_kw.update(empty_opt_kw)
+                null_comp_keys = list(empty_opt_kw.keys())
+                is_ernie_img = (idx_cls == "ErnieImagePipeline" or "ernie-image" in MODEL_ID.lower())
+                cc_major, free_gb = (_detect_gpu_cc_and_free_gb(torch) if (MODALITY == "image" and callable(globals().get("_detect_gpu_cc_and_free_gb"))) else (0, 0.0))
+                if free_gb > 0.0:
+                    globals()["_L4_DETECTED_FREE_GB"] = float(free_gb)
+                ernie_load_pe, ernie_def_pe, ernie_pe_mode = (
+                    _ernie_prompt_upsampler_policy(MODEL_ID.lower(), free_gb)
+                    if (is_ernie_img and callable(globals().get("_ernie_prompt_upsampler_policy")))
+                    else (True, True, "auto")
+                )
+                if is_ernie_img and not ernie_load_pe:
+                    for _pk in ("pe", "pe_tokenizer", "prompt_enhancer"):
+                        if _pk in _MODEL_INDEX_META or _pk in {"pe", "pe_tokenizer"}:
+                            extra_load_kw[_pk] = None
+                            if _pk not in null_comp_keys:
+                                null_comp_keys.append(_pk)
+                    print("[星穹多模态] ERNIE-Image 已关闭内置 7B 提示词扩写（prompt_upsampler=off），跳过加载 pe/pe_tokenizer 省下约 7.14 GiB 权重与推理耗时", flush=True)
                 load_opts = _resolve_diffusers_load_options(MODEL_ID, idx_cls, dtype, torch, MODEL_DIR)
                 if 0.0 < float(load_opts.get("sys_ram_gb") or 0.0) <= 20.0:
                     load_opts["low_cpu_mem_usage"] = True
                 loader_cls = _resolve_diffusers_loader_cls(_diffusers_mod, DiffusionPipeline, idx_cls)
-                with _sanitized_model_dir_for_null_components(MODEL_DIR, list(empty_opt_kw.keys())) as eff_model_dir:
+                with _sanitized_model_dir_for_null_components(MODEL_DIR, null_comp_keys) as eff_model_dir:
                     pipe = _load_diffusers_with_spiece_recovery(loader_cls, eff_model_dir, load_opts, extra_load_kw)
-                if torch.cuda.is_available():
+                _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
+                if MODALITY == "image" and callable(globals().get("_finalize_image_pipeline")):
+                    _finalize_image_pipeline(
+                        pipe, MODEL_ID, dtype, free_gb, cc_major,
+                        kind="diffusers", model_dir=MODEL_DIR, load_opts=load_opts, torch_mod=torch,
+                    )
+                elif MODALITY == "video" and callable(globals().get("_finalize_video_pipeline")):
+                    _finalize_video_pipeline(
+                        pipe, MODEL_ID, dtype, free_gb, cc_major,
+                        kind="diffusers_video", model_dir=MODEL_DIR, load_opts=load_opts, torch_mod=torch,
+                    )
+                elif torch.cuda.is_available():
                     free_gb = 0.0
                     try:
                         free_gb = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
                     except Exception:
                         free_gb = 0.0
                     disk_gb = _effective_weight_size_gb(MODEL_DIR, prefer_fp16=bool(load_opts["prefer_fp16_variant"])) if os.path.isdir(MODEL_DIR) else 0.0
-                    # SDXL 半精度变体（约 6.5 GB）在免费 T4（15 GB 显存 / 12.7 GB 内存）优先直接驻留 GPU 释放 CPU 内存防 OOM；
-                    # 其余大模型按充裕阈值（> 1.6 倍权重且富余 12GB）决定整卡驻留或自动 CPU 卸载
-                    sdxl_fit_gpu = bool(
-                        load_opts["is_sdxl"]
-                        and load_opts["prefer_fp16_variant"]
-                        and disk_gb > 0
-                        and free_gb >= disk_gb + 4.5
-                    )
-                    if sdxl_fit_gpu or (disk_gb > 0 and free_gb > max(disk_gb * 1.6 + 6.0, disk_gb + 12.0)):
+                    if disk_gb > 0 and free_gb > max(disk_gb * 1.6 + 6.0, disk_gb + 12.0):
                         try:
                             pipe.to("cuda")
                         except RuntimeError as gpu_exc:
                             if "out of memory" in str(gpu_exc).lower() and (hasattr(pipe, "enable_sequential_cpu_offload") or hasattr(pipe, "enable_model_cpu_offload")):
-                                print(f"[星穹多模态] GPU 直接驻留遇显存吃紧，自动回退 CPU 卸载：{gpu_exc}", flush=True)
                                 _release_gpu_memory()
                                 _apply_diffusers_cpu_offload(pipe, load_opts)
                             else:
                                 raise
                     else:
-                        fast_res = globals().get("_apply_l4_fast_partial_residency")
-                        if not (MODALITY == "image" and callable(fast_res) and fast_res(pipe, free_gb, torch)):
-                            _apply_diffusers_cpu_offload(pipe, load_opts)
-                    if load_opts["is_sdxl"] or free_gb < 24.0 or (0.0 < load_opts["sys_ram_gb"] <= 20.0):
-                        if hasattr(pipe, "enable_attention_slicing"):
-                            pipe.enable_attention_slicing()
-                    # 大显存旗舰卡（>=32GB）生图关闭强制分块解码，保留单次整帧无接缝高保真画质；视频与中小显存卡继续启用防 OOM
+                        _apply_diffusers_cpu_offload(pipe, load_opts)
                     vae = getattr(pipe, "vae", None)
-                    if vae is not None and (MODALITY == "video" or load_opts["is_sdxl"] or free_gb < 32.0):
+                    if vae is not None:
                         if hasattr(vae, "enable_slicing"):
                             vae.enable_slicing()
                         if hasattr(vae, "enable_tiling"):
                             vae.enable_tiling()
                     gc.collect()
                     _release_gpu_memory()
-                _assert_pipeline_components_ready(pipe, "diffusers", MODEL_DIR)
-                if callable(globals().get("_apply_l4_image_optimizations")):
-                    _apply_l4_image_optimizations(pipe, MODEL_ID, "diffusers")
-                if idx_cls == "ErnieImagePipeline" or "ernie-image" in MODEL_ID.lower():
-                    _BUILTIN_PE_ENABLED = True
+                if is_ernie_img:
+                    pe_loaded = (getattr(pipe, "pe", None) is not None or getattr(pipe, "prompt_enhancer", None) is not None)
+                    _BUILTIN_PE_ENABLED = bool(pe_loaded and ernie_def_pe)
+                    if isinstance(globals().get("_L4_RUNTIME_FLAGS"), dict):
+                        globals()["_L4_RUNTIME_FLAGS"]["prompt_upsampler"] = ernie_pe_mode if pe_loaded else "off"
                 _PIPELINE = pipe
                 _PIPELINE_KIND = "diffusers"
         else:
@@ -221,42 +236,29 @@ def _load_pipeline_locked(run_control=None):
                 or idx_cls == "MiniMaxMusic3ModularPipeline"
                 or "minimax-music" in low_id
             )
+            detect_acestep_df = globals().get("_detect_acestep_diffusers_kind")
+            acestep_df_kind = "" if is_minimax_music else (detect_acestep_df(PIPELINE_KIND_HINT, MODEL_ID, idx_cls) if callable(detect_acestep_df) else "")
             detect_flagship = globals().get("_detect_audio_flagship_kind")
             detect_l4_audio = globals().get("_detect_l4_audio_kind")
-            l4_audio_kind = "" if is_minimax_music else (detect_l4_audio(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_l4_audio) else "")
-            flagship_audio_kind = "" if (is_minimax_music or l4_audio_kind) else (detect_flagship(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_flagship) else "")
-            if is_minimax_music:
-                import torch
-                from diffusers import ComponentsManager, ModularPipeline
-
-                dtype = _pick_torch_dtype()
-                _localize_modular_model_index(MODEL_DIR)
-                manager = ComponentsManager()
-                pipe = ModularPipeline.from_pretrained(
-                    MODEL_DIR,
-                    components_manager=manager,
-                    trust_remote_code=TRUST_REMOTE_CODE,
-                )
-                pipe.load_components(dtype=dtype)
-                if torch.cuda.is_available():
-                    free_gb = 0.0
-                    try:
-                        free_gb = torch.cuda.mem_get_info(0)[0] / (1024 ** 3)
-                    except Exception:
-                        free_gb = 0.0
-                    # MiniMax-Music3 全量显存约 23 GB：显存充裕（>= 38 GB 如 96GB/80GB 旗舰卡）直接整卡驻留提速防超时，否则自动 CPU 卸载
-                    if free_gb >= 38.0 and hasattr(pipe, "to"):
-                        try:
-                            pipe.to("cuda")
-                        except Exception as music_gpu_exc:
-                            print(f"[星穹多模态] MiniMax-Music3 整卡驻留回退 CPU 自动卸载：{type(music_gpu_exc).__name__}: {music_gpu_exc}", flush=True)
-                            if hasattr(manager, "enable_auto_cpu_offload"):
-                                manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="6GB")
-                    elif hasattr(manager, "enable_auto_cpu_offload"):
+            l4_audio_kind = "" if (is_minimax_music or acestep_df_kind) else (detect_l4_audio(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_l4_audio) else "")
+            flagship_audio_kind = "" if (is_minimax_music or acestep_df_kind or l4_audio_kind) else (detect_flagship(PIPELINE_KIND_HINT, MODEL_ID) if callable(detect_flagship) else "")
+            if acestep_df_kind and callable(globals().get("_load_acestep_diffusers_locked")):
+                _PIPELINE, _PIPELINE_KIND = _load_acestep_diffusers_locked(MODEL_DIR)
+            elif is_minimax_music:
+                load_m3 = globals().get("_load_minimax_music_locked")
+                if callable(load_m3):
+                    _PIPELINE, _PIPELINE_KIND = load_m3(MODEL_DIR)
+                else:
+                    import torch
+                    from diffusers import ComponentsManager, ModularPipeline
+                    _localize_modular_model_index(MODEL_DIR)
+                    manager = ComponentsManager()
+                    pipe = ModularPipeline.from_pretrained(MODEL_DIR, components_manager=manager, trust_remote_code=TRUST_REMOTE_CODE)
+                    pipe.load_components(dtype=_pick_torch_dtype())
+                    if torch.cuda.is_available() and hasattr(manager, "enable_auto_cpu_offload"):
                         manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="6GB")
-                _assert_pipeline_components_ready(pipe, "modular_minimax_music3", MODEL_DIR)
-                _PIPELINE = pipe
-                _PIPELINE_KIND = "modular_minimax_music3"
+                    _assert_pipeline_components_ready(pipe, "modular_minimax_music3", MODEL_DIR)
+                    _PIPELINE, _PIPELINE_KIND = pipe, "modular_minimax_music3"
             elif l4_audio_kind:
                 _PIPELINE, _PIPELINE_KIND = _load_l4_audio_flagship_locked(l4_audio_kind)
             elif flagship_audio_kind:
@@ -410,6 +412,8 @@ def _load_pipeline_locked(run_control=None):
                     trust_remote_code=TRUST_REMOTE_CODE,
                 )
                 _PIPELINE_KIND = "transformers_tts"
+        if MODALITY == "audio" and callable(globals().get("_update_audio_l4_runtime_flags")) and _PIPELINE_KIND not in {"acestep15_xl_turbo_diffusers", "modular_minimax_music3"}:
+            _update_audio_l4_runtime_flags(_PIPELINE_KIND)
         _LOAD_ERROR = None
         print(f"[星穹多模态] 模型加载完成并就绪：backend={_PIPELINE_KIND} class={_PIPELINE_CLS_NAME or '-'}", flush=True)
         return _PIPELINE, _PIPELINE_KIND
@@ -444,25 +448,6 @@ def _build_torch_generator(seed: Optional[int]) -> Any:
         return None
 
 
-class _VidReq(BaseModel):
-    model: str = MODEL_ID
-    prompt: str = Field(..., min_length=1, max_length=8000)
-    frames: int = Field(default=DEFAULT_FRAMES, ge=8, le=362)
-    num_frames: Optional[int] = Field(default=None, ge=8, le=362)
-    fps: int = Field(default=DEFAULT_FPS, ge=4, le=60)
-    width: Optional[int] = Field(default=None, ge=256, le=2048)
-    height: Optional[int] = Field(default=None, ge=256, le=2048)
-    resolution: Optional[str] = None
-    num_inference_steps: Optional[int] = Field(default=None, ge=1, le=200)
-    steps: Optional[int] = Field(default=None, ge=1, le=200)
-    guidance_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
-    true_cfg_scale: Optional[float] = Field(default=None, ge=0.0, le=30.0)
-    negative_prompt: Optional[str] = Field(default=None, max_length=4000)
-    enhance_prompt: Optional[bool] = Field(default=None)
-    seed: Optional[int] = Field(default=None, ge=0, le=2147483647)
-    image_url: Optional[str] = Field(default=None, max_length=2048)
-
-
 class _AudReq(BaseModel):
     model: str = MODEL_ID
     input: str = Field(..., min_length=1, max_length=8000)
@@ -470,6 +455,10 @@ class _AudReq(BaseModel):
     instructions: Optional[str] = Field(default=None, max_length=2000)
     language: Optional[str] = Field(default=None, max_length=32)
     response_format: Optional[str] = "wav"
+    stream: bool = Field(default=False)
+    stream_format: Optional[str] = Field(default="audio")
+    duration: Optional[float] = Field(default=None, ge=5.0, le=240.0)
+    audio_duration: Optional[float] = Field(default=None, ge=5.0, le=240.0)
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
     steps: Optional[int] = Field(default=None, ge=1, le=200)
     num_inference_steps: Optional[int] = Field(default=None, ge=1, le=200)
@@ -481,6 +470,5 @@ class _AudReq(BaseModel):
     lora_id: Optional[str] = Field(default=None, pattern=r"^voice-[a-f0-9]{12}$")
 
 
-_VidReq.model_rebuild(_types_namespace=globals())
 _AudReq.model_rebuild(_types_namespace=globals())
 

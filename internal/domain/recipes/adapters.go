@@ -208,6 +208,79 @@ func (d DiffusersAdapter) RenderScript(recipe RecipeOut, mergedParams map[string
 	return d.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
+// mmCoResidentRenderKey 为部署/重配渲染脚本时的内部内存态同卡共驻信号键，严禁写入数据库 params_json。
+const mmCoResidentRenderKey = "__nexus_mm_co_resident"
+
+func parseCoResidentFlag(mergedParams, wf map[string]any) bool {
+	check := func(m map[string]any, key string) (bool, bool) {
+		if m == nil {
+			return false, false
+		}
+		raw, exists := m[key]
+		if !exists || raw == nil {
+			return false, false
+		}
+		switch v := raw.(type) {
+		case bool:
+			return v, true
+		case string:
+			low := strings.ToLower(strings.TrimSpace(v))
+			switch low {
+			case "1", "true", "on", "yes":
+				return true, true
+			case "0", "false", "off", "no":
+				return false, true
+			}
+		case int:
+			return v != 0, true
+		case int64:
+			return v != 0, true
+		case float64:
+			return v != 0, true
+		}
+		return false, false
+	}
+	if v, ok := check(mergedParams, mmCoResidentRenderKey); ok {
+		return v
+	}
+	if v, ok := check(mergedParams, "co_resident"); ok {
+		return v
+	}
+	if v, ok := check(wf, "co_resident"); ok {
+		return v
+	}
+	return false
+}
+
+// withAutoCoresidentFlag 当目标节点保留已有活跃 ASR/TTS 部署同卡共驻时，返回带有内部共驻标记的渲染参数副本，
+// 自动向 SGLang Omni / 多模态启动脚本导出 NEXUS_MM_CO_RESIDENT="1" 触发安全降池，且绝不写入落库 params_json。
+func withAutoCoresidentFlag(node candidateNode, replaceExisting bool, params map[string]any) (map[string]any, bool) {
+	if replaceExisting || (!node.HasActiveASR && !node.HasActiveTTS) {
+		return params, false
+	}
+	cloned := cloneParamsMap(params)
+	cloned[mmCoResidentRenderKey] = true
+	return cloned, true
+}
+
+func resolveImageRouteToggle(mergedParams, wf map[string]any, key, routeVal string) string {
+	userVal := ""
+	if mergedParams != nil {
+		userVal = strings.TrimSpace(toString(mergedParams[key]))
+	}
+	wfDefault := ""
+	if wf != nil {
+		wfDefault = strings.TrimSpace(toString(wf[key]))
+	}
+	if userVal != "" && !strings.EqualFold(userVal, wfDefault) {
+		return userVal
+	}
+	if strings.TrimSpace(routeVal) != "" {
+		return strings.TrimSpace(routeVal)
+	}
+	return extractStringParam(mergedParams, wf, key, "")
+}
+
 func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	defaultPort := 8188
 	defaultRes := "1024x1024"
@@ -215,8 +288,98 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		defaultPort = 8200
 		defaultRes = ""
 	}
-	modelID := resolveModelName(recipe, mergedParams)
+	rawModel := rawModelName(recipe, mergedParams)
+	modelID := rawModel
+	pipelineKind := extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", "")
+	allowPatterns := extractStringSlice(recipe.WorkflowJSON, "allow_patterns")
+	ignorePatterns := extractStringSlice(recipe.WorkflowJSON, "ignore_patterns")
+	baseRepo := extractStringParam(mergedParams, recipe.WorkflowJSON, "base_repo", "")
+	auxRepos := extractStringSlice(recipe.WorkflowJSON, "aux_repos")
+	loraRepo := extractStringParam(mergedParams, recipe.WorkflowJSON, "lora_repo", "")
+	loraWeightName := extractStringParam(mergedParams, recipe.WorkflowJSON, "lora_weight_name", "")
+	guidanceScale := extractStringParam(mergedParams, recipe.WorkflowJSON, "guidance_scale", "")
+	fixedSigmas := extractStringParam(mergedParams, recipe.WorkflowJSON, "fixed_sigmas", "")
+	sageAttention := extractStringParam(mergedParams, recipe.WorkflowJSON, "sage_attention", "")
+	fastFP8Matmul := extractStringParam(mergedParams, recipe.WorkflowJSON, "fast_fp8_matmul", "")
+	vaeTiling := extractStringParam(mergedParams, recipe.WorkflowJSON, "vae_tiling", "")
+	vaeSlicing := extractStringParam(mergedParams, recipe.WorkflowJSON, "vae_slicing", "")
+	encoderOffload := extractStringParam(mergedParams, recipe.WorkflowJSON, "encoder_offload", "")
+	teaCache := extractStringParam(mergedParams, recipe.WorkflowJSON, "teacache", "")
+	torchCompile := extractStringParam(mergedParams, recipe.WorkflowJSON, "torch_compile", "")
+	quantTag := extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", "")
+	streamChunked := extractStringParam(mergedParams, recipe.WorkflowJSON, "stream_chunked", "")
+	maxNumSeqs := extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0)
+
+	recipeDefaultSteps := extractIntParam(nil, recipe.WorkflowJSON, "steps", 8)
+	userSteps := 0
+	if mergedParams != nil {
+		userSteps = toInt(mergedParams["steps"])
+	}
 	steps := extractIntParam(mergedParams, recipe.WorkflowJSON, "steps", 8)
+
+	if d.Modality == "image" && isImageRouteModelRepo(recipe, rawModel) {
+		if route, ok := resolveImageQuantRouteForRecipe(recipe, mergedParams); ok {
+			if route.ModelRepo != "" {
+				modelID = route.ModelRepo
+			}
+			pipelineKind = route.PipelineKind
+			allowPatterns = route.AllowPatterns
+			ignorePatterns = route.IgnorePatterns
+			baseRepo = route.BaseRepo
+			auxRepos = route.AuxRepos
+			loraRepo = route.LoRARepo
+			loraWeightName = route.LoRAWeightName
+			if route.QuantTag != "" {
+				quantTag = route.QuantTag
+			}
+			if route.DefaultSteps > 0 && (userSteps <= 0 || userSteps == recipeDefaultSteps) {
+				steps = route.DefaultSteps
+			}
+			guidanceScale = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "guidance_scale", route.GuidanceScale)
+			sageAttention = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "sage_attention", route.SageAttention)
+			fastFP8Matmul = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "fast_fp8_matmul", route.FastFP8Matmul)
+			encoderOffload = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "encoder_offload", route.EncoderOffload)
+			teaCache = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "teacache", route.TeaCache)
+		}
+	} else if d.Modality == "video" && isVideoRouteModelRepo(recipe, rawModel) {
+		if route, ok := resolveVideoQuantRouteForRecipe(recipe, mergedParams); ok {
+			if route.ModelRepo != "" {
+				modelID = route.ModelRepo
+			}
+			pipelineKind = route.PipelineKind
+			allowPatterns = route.AllowPatterns
+			ignorePatterns = route.IgnorePatterns
+			baseRepo = route.BaseRepo
+			auxRepos = route.AuxRepos
+			loraRepo = route.LoRARepo
+			loraWeightName = route.LoRAWeightName
+			if route.QuantTag != "" {
+				quantTag = route.QuantTag
+			}
+			if route.DefaultSteps > 0 && (userSteps <= 0 || userSteps == recipeDefaultSteps) {
+				steps = route.DefaultSteps
+			}
+			guidanceScale = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "guidance_scale", route.GuidanceScale)
+			// 路线显式定义 fixed_sigmas（含空串清空蒸馏 sigma 表）：仅在用户显式覆盖了不同于工作流默认的值时才保留用户输入。
+			userSigmas := ""
+			if mergedParams != nil {
+				userSigmas = strings.TrimSpace(toString(mergedParams["fixed_sigmas"]))
+			}
+			wfSigmas := strings.TrimSpace(toString(recipe.WorkflowJSON["fixed_sigmas"]))
+			if userSigmas != "" && !strings.EqualFold(userSigmas, wfSigmas) {
+				fixedSigmas = userSigmas
+			} else {
+				fixedSigmas = strings.TrimSpace(route.FixedSigmas)
+			}
+			sageAttention = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "sage_attention", route.SageAttention)
+			fastFP8Matmul = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "fast_fp8_matmul", route.FastFP8Matmul)
+			vaeTiling = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "vae_tiling", route.VAETiling)
+			vaeSlicing = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "vae_slicing", route.VAESlicing)
+			encoderOffload = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "encoder_offload", route.EncoderOffload)
+			teaCache = resolveImageRouteToggle(mergedParams, recipe.WorkflowJSON, "teacache", route.TeaCache)
+		}
+	}
+
 	if err := catalog.ValidateInferenceSteps(modelID, steps); err != nil {
 		return "", err
 	}
@@ -231,33 +394,40 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		}
 	}
 	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
-		Modality:        d.Modality,
-		CardStart:       started,
-		ModelID:         modelID,
-		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
-		Port:            extractPort(mergedParams, recipe.WorkflowJSON, defaultPort),
-		Steps:           steps,
-		Frames:          frames,
-		FPS:             extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 24),
-		Resolution:      extractStringParam(mergedParams, recipe.WorkflowJSON, "resolution", defaultRes),
-		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
-		AllowPatterns:   extractStringSlice(recipe.WorkflowJSON, "allow_patterns"),
-		IgnorePatterns:  extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
-		HFEndpoint:      hfEndpoint,
-		HFToken:         hfToken,
-		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
-		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
-		SageAttention:   extractStringParam(mergedParams, recipe.WorkflowJSON, "sage_attention", ""),
-		FastFP8Matmul:   extractStringParam(mergedParams, recipe.WorkflowJSON, "fast_fp8_matmul", ""),
-		TorchCompile:    extractStringParam(mergedParams, recipe.WorkflowJSON, "torch_compile", ""),
-		TeaCache:        extractStringParam(mergedParams, recipe.WorkflowJSON, "teacache", ""),
-		VAETiling:       extractStringParam(mergedParams, recipe.WorkflowJSON, "vae_tiling", ""),
-		EncoderOffload:  extractStringParam(mergedParams, recipe.WorkflowJSON, "encoder_offload", ""),
-		PromptUpsampler: extractStringParam(mergedParams, recipe.WorkflowJSON, "prompt_upsampler", ""),
-		QuantTag:        extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", ""),
-		FixedSigmas:     extractStringParam(mergedParams, recipe.WorkflowJSON, "fixed_sigmas", ""),
-		LoRARepo:        extractStringParam(mergedParams, recipe.WorkflowJSON, "lora_repo", ""),
-		LoRAWeightName:  extractStringParam(mergedParams, recipe.WorkflowJSON, "lora_weight_name", ""),
+		Modality:             d.Modality,
+		CardStart:            started,
+		ModelID:              modelID,
+		PipelineKind:         pipelineKind,
+		Port:                 extractPort(mergedParams, recipe.WorkflowJSON, defaultPort),
+		Steps:                steps,
+		Frames:               frames,
+		FPS:                  extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 24),
+		Resolution:           extractStringParam(mergedParams, recipe.WorkflowJSON, "resolution", defaultRes),
+		Packages:             extractStringSlice(recipe.WorkflowJSON, "packages"),
+		AllowPatterns:        allowPatterns,
+		IgnorePatterns:       ignorePatterns,
+		BaseRepo:             baseRepo,
+		AuxRepos:             auxRepos,
+		DefaultGuidanceScale: guidanceScale,
+		HFEndpoint:           hfEndpoint,
+		HFToken:              hfToken,
+		TrustRemoteCode:      recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		EstimatedDiskGB:      estimateRequiredDiskGB(recipe, mergedParams),
+		SageAttention:        sageAttention,
+		FastFP8Matmul:        fastFP8Matmul,
+		TorchCompile:         torchCompile,
+		TeaCache:             teaCache,
+		VAETiling:            vaeTiling,
+		VAESlicing:           vaeSlicing,
+		EncoderOffload:       encoderOffload,
+		PromptUpsampler:      extractStringParam(mergedParams, recipe.WorkflowJSON, "prompt_upsampler", ""),
+		QuantTag:             quantTag,
+		FixedSigmas:          fixedSigmas,
+		LoRARepo:             loraRepo,
+		LoRAWeightName:       loraWeightName,
+		MaxNumSeqs:           maxNumSeqs,
+		StreamChunked:        streamChunked,
+		CoResident:           parseCoResidentFlag(mergedParams, recipe.WorkflowJSON),
 	})
 }
 
@@ -274,23 +444,27 @@ func (AudioAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, 
 
 func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
-		Modality:        "audio",
-		CardStart:       started,
-		ModelID:         resolveModelName(recipe, mergedParams),
-		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
-		Port:            extractPort(mergedParams, recipe.WorkflowJSON, 8090),
-		Steps:           extractIntParam(mergedParams, recipe.WorkflowJSON, "steps", 8),
-		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
-		AllowPatterns:   extractStringSlice(recipe.WorkflowJSON, "allow_patterns"),
-		IgnorePatterns:  extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
-		HFEndpoint:      hfEndpoint,
-		HFToken:         hfToken,
-		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
-		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
-		QuantTag:        extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", "")),
-		AudioBackend:    extractStringParam(mergedParams, recipe.WorkflowJSON, "audio_backend", ""),
-		MaxNumSeqs:      extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
-		StreamChunked:   extractStringParam(mergedParams, recipe.WorkflowJSON, "stream_chunked", ""),
+		Modality:             "audio",
+		CardStart:            started,
+		ModelID:              resolveModelName(recipe, mergedParams),
+		PipelineKind:         extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
+		Port:                 extractPort(mergedParams, recipe.WorkflowJSON, 8090),
+		Steps:                extractIntParam(mergedParams, recipe.WorkflowJSON, "steps", 8),
+		Packages:             extractStringSlice(recipe.WorkflowJSON, "packages"),
+		AllowPatterns:        extractStringSlice(recipe.WorkflowJSON, "allow_patterns"),
+		IgnorePatterns:       extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
+		BaseRepo:             extractStringParam(mergedParams, recipe.WorkflowJSON, "base_repo", ""),
+		AuxRepos:             extractStringSlice(recipe.WorkflowJSON, "aux_repos"),
+		DefaultGuidanceScale: extractStringParam(mergedParams, recipe.WorkflowJSON, "guidance_scale", ""),
+		HFEndpoint:           hfEndpoint,
+		HFToken:              hfToken,
+		TrustRemoteCode:      recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+		EstimatedDiskGB:      estimateRequiredDiskGB(recipe, mergedParams),
+		QuantTag:             extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", "")),
+		AudioBackend:         extractStringParam(mergedParams, recipe.WorkflowJSON, "audio_backend", ""),
+		MaxNumSeqs:           extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
+		StreamChunked:        extractStringParam(mergedParams, recipe.WorkflowJSON, "stream_chunked", ""),
+		CoResident:           parseCoResidentFlag(mergedParams, recipe.WorkflowJSON),
 	})
 }
 
@@ -322,6 +496,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 		return "sensevoice", "funasr modelscope huggingface_hub", true
 	case "qwen3_asr":
 		return "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate", true
+	case "fun_asr_nano":
+		return "fun_asr_nano", "huggingface_hub 'transformers>=5.17.0' accelerate soundfile", true
 	}
 	sourceID := strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "source_recipe_id", ""))
 	for _, id := range []string{recipe.ID, sourceID} {
@@ -334,6 +510,8 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 			return "sensevoice", "funasr modelscope huggingface_hub", true
 		case "model-qwen3-asr-1.7b", "model-qwen3-asr-0.6b":
 			return "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate", true
+		case "model-fun-asr-nano-2512":
+			return "fun_asr_nano", "huggingface_hub 'transformers>=5.17.0' accelerate soundfile", true
 		}
 	}
 	if !recipe.Builtin && strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"])) != "" {
@@ -342,7 +520,7 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 	proto := declaredGatewayProtocol(recipe.WorkflowJSON)
 	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
 	if (proto == catalog.ProtocolAudioTranscriptions || proto == catalog.ProtocolAudio) && eng == "transformers-audio" {
-		_, asrEngine, asrDeps, _ := managedASRSpecForRepo(resolveModelName(recipe, nil))
+		_, asrEngine, asrDeps, _ := managedASRSpecForRepo(rawModelName(recipe, nil))
 		return asrEngine, asrDeps, true
 	}
 	return "", "", false
@@ -385,6 +563,20 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 		if hasDisallowedControl(pySrc, true) {
 			return "", fmt.Errorf("内置语音转写服务端脚本包含非法控制字符，已拦截")
 		}
+		asrEnvBlock, envErr := runtimes.RenderTranscriptionEnvBlock(runtimes.TranscriptionParams{
+			ComputeType:   extractStringParam(mergedParams, recipe.WorkflowJSON, "compute_type", ""),
+			VADFilter:     extractStringParam(mergedParams, recipe.WorkflowJSON, "vad_filter", ""),
+			BeamSize:      extractIntParam(mergedParams, recipe.WorkflowJSON, "beam_size", 0),
+			BatchSize:     extractIntParam(mergedParams, recipe.WorkflowJSON, "batch_size", 0),
+			MaxConcurrent: extractIntParam(mergedParams, recipe.WorkflowJSON, "max_concurrent", 0),
+		})
+		if envErr != nil {
+			return "", fmt.Errorf("%w: %v", ErrBadRequest, envErr)
+		}
+		coResExport := ""
+		if parseCoResidentFlag(mergedParams, recipe.WorkflowJSON) {
+			coResExport = "export NEXUS_MM_CO_RESIDENT=\"1\"\n"
+		}
 		asrDelim := randomHeredocDelimiter("NEXUS_ASR_CODE_", pySrc)
 		verifyMods := "fastapi, uvicorn, numpy, soundfile, huggingface_hub, transformers, accelerate"
 		extraVerCheck := ""
@@ -395,13 +587,18 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 			extraVerCheck = "; import glob, os, sys, torch; assert (not torch.cuda.is_available()) or os.path.exists('/usr/local/cuda/lib64/libcublas.so.12') or any(glob.glob(os.path.join(p, 'nvidia/cublas/lib/libcublas.so.12*')) for p in sys.path if p)"
 		} else if asrEngine == "qwen3_asr" {
 			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 13)"
+		} else if asrEngine == "fun_asr_nano" {
+			extraVerCheck = "; v=tuple(int(x) for x in transformers.__version__.split('.')[:2] if x.isdigit()); assert v >= (5, 17)"
 		}
 		renderedCmd = "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"\n" +
+			asrEnvBlock + "\n" +
+			coResExport +
 			fmt.Sprintf("export NEXUS_REQUIRED_DISK_GB=\"%.1f\"\n", estimateRequiredDiskGB(recipe, mergedParams)) +
 			"export NEXUS_CURRENT_REPO=\"$MODEL_ID\"\n" +
 			runtimes.DiskReclaimScript() + "\n" +
 			"_nexus_disk_reclaim\n" +
-			"command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
+			"command -v ffmpeg >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq ffmpeg || true)\n" +
+			"command -v ffmpeg >/dev/null 2>&1 || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
 			"_nexus_asr_dir_usable() {\n" +
 			"  local d=\"$1\"\n" +
 			"  [ -n \"$d\" ] && [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ -O \"$d\" ] && [ -w \"$d\" ]\n" +
@@ -792,7 +989,7 @@ func RenderDeployScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hf
 	return adapter.RenderScript(recipe, mergedParams, hfEndpoint)
 }
 
-func resolveModelName(recipe RecipeOut, params map[string]any) string {
+func rawModelName(recipe RecipeOut, params map[string]any) string {
 	for _, k := range []string{"model_id", "model_name"} {
 		if v := strings.TrimSpace(toString(params[k])); v != "" {
 			return v
@@ -809,6 +1006,21 @@ func resolveModelName(recipe RecipeOut, params map[string]any) string {
 		return strings.TrimSpace(recipe.ModelRepo)
 	}
 	return recipe.ID
+}
+
+func resolveModelName(recipe RecipeOut, params map[string]any) string {
+	raw := rawModelName(recipe, params)
+	if isDiffusersImageRecipe(recipe) && isImageRouteModelRepo(recipe, raw) {
+		if route, ok := resolveImageQuantRouteForRecipe(recipe, params); ok && route.ModelRepo != "" {
+			return route.ModelRepo
+		}
+	}
+	if isDiffusersVideoRecipe(recipe) && isVideoRouteModelRepo(recipe, raw) {
+		if route, ok := resolveVideoQuantRouteForRecipe(recipe, params); ok && route.ModelRepo != "" {
+			return route.ModelRepo
+		}
+	}
+	return raw
 }
 
 func resolveProtocolAndScopes(recipe RecipeOut) (protocol string, scopes []string) {

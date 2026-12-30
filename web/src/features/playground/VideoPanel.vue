@@ -45,7 +45,40 @@ interface VideoOutputItem {
   taskId?: string;
 }
 
+interface VideoResultEntry {
+  b64_json?: string;
+  url?: string;
+  frames?: number;
+  fps?: number;
+  mime_type?: string;
+}
+
+interface VideoJobSnapshot {
+  job_id?: string;
+  id?: string;
+  status?: string;
+  stage?: string;
+  progress?: number;
+  queue_position?: number;
+  node_id?: string;
+  error?: string;
+  message?: string;
+  video_url?: string;
+  url?: string;
+  status_url?: string;
+  events_url?: string;
+  cancel_url?: string;
+  data?: VideoResultEntry[];
+  result?: {
+    video_url?: string;
+    url?: string;
+    data?: VideoResultEntry[];
+  } | null;
+}
+
 const MAX_VIDEOS = 8;
+const SAFE_VIDEO_FILE_PATH_RE = /^\/v1\/videos\/files\/[A-Za-z0-9._-]+$/;
+const VIDEO_JOB_TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "uncertain"]);
 
 const BASE_FPS_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 16, label: "16 帧/秒" },
@@ -88,6 +121,10 @@ const steps = ref<number | "">("");
 const resolution = ref("");
 const loading = ref(false);
 const elapsedSec = ref(0);
+const activeJobId = ref("");
+const jobStatusText = ref("");
+const jobProgress = ref<number | null>(null);
+const jobQueuePos = ref<number | null>(null);
 const errorText = ref("");
 const errorGuide = ref<PlaygroundErrorGuide | null>(null);
 const videos = ref<VideoOutputItem[]>([]);
@@ -97,15 +134,23 @@ let abortCtrl: AbortController | null = null;
 let isUnmounted = false;
 
 const isMiniMaxH3 = computed(() => /minimax[-_]?h3/i.test(props.model || ""));
+const isLtxVideo = computed(() => /\bltx/i.test(props.model || ""));
 const minSteps = computed(() => (isMiniMaxH3.value ? 2 : 1));
 const hasOverride = computed(() => Boolean(frames.value !== null || fps.value !== null || steps.value !== "" || resolution.value));
 
 const frameOptions = computed(() => {
-  const base = isMiniMaxH3.value ? [124, 192] : [25, 49, 81, 124];
+  // 仅 MiniMax-H3 显示 124 帧起，其余模型按标准 49 / 81 / 97 / 121 帧展示
+  const base = isMiniMaxH3.value ? [124, 192] : [49, 81, 97, 121];
   if (frames.value !== null && !base.includes(frames.value)) {
     return [...base, frames.value].sort((a, b) => a - b);
   }
   return base;
+});
+
+const frameGridHint = computed(() => {
+  if (isMiniMaxH3.value) return "MiniMax-H3 最低 124 帧（17k+5 时空网格）";
+  if (isLtxVideo.value) return "LTX 系列遵循 8k+1 网格（推荐 49 / 97 / 121 帧）";
+  return "Wan / 混元 / Kandinsky 遵循 4k+1 网格（推荐 49 / 81 / 121 帧）";
 });
 
 const fpsOptions = computed(() => {
@@ -161,11 +206,8 @@ watch(
 watch(
   () => props.model,
   (next, prev) => {
-    if (prev && prev.trim() && next !== prev && abortCtrl) {
-      abortCtrl.abort();
-      abortCtrl = null;
-      stopTimer();
-      loading.value = false;
+    if (prev && prev.trim() && next !== prev && (abortCtrl || activeJobId.value)) {
+      cancelGenerate();
     }
   }
 );
@@ -239,14 +281,234 @@ function stopTimer(): void {
   }
 }
 
+function resetJobProgress(): void {
+  activeJobId.value = "";
+  jobStatusText.value = "";
+  jobProgress.value = null;
+  jobQueuePos.value = null;
+}
+
+function applyJobSnapshot(snap: VideoJobSnapshot): void {
+  const st = (snap.status || "").trim().toLowerCase();
+  const stage = (snap.stage || "").trim();
+  const prog = typeof snap.progress === "number" && Number.isFinite(snap.progress)
+    ? Math.max(0, Math.min(100, Math.round(snap.progress)))
+    : null;
+  const qpos = typeof snap.queue_position === "number" && Number.isFinite(snap.queue_position) && snap.queue_position > 0
+    ? Math.round(snap.queue_position)
+    : null;
+  jobProgress.value = prog;
+  jobQueuePos.value = qpos;
+  if (st === "queued" || st === "pending") {
+    jobStatusText.value = qpos ? `队列排队中（第 ${qpos} 位）` : "队列排队等待显卡调度";
+  } else if (st === "cancelling") {
+    jobStatusText.value = "正在通知远端显卡中止推理...";
+  } else if (st === "running" || st === "processing" || st === "in_progress") {
+    const stageDesc = stage || "显卡逐帧渲染中";
+    jobStatusText.value = prog !== null ? `${stageDesc} · ${prog}%` : stageDesc;
+  } else if (st === "completed") {
+    jobStatusText.value = "渲染完成，正在加载 MP4 视频流";
+  } else if (stage) {
+    jobStatusText.value = stage;
+  }
+}
+
+function resolvePlayableVideoUrl(rawUrl: string): string {
+  const clean = rawUrl.trim();
+  if (!clean) return "";
+  if (SAFE_VIDEO_FILE_PATH_RE.test(clean)) {
+    return resolveApiUrl(clean);
+  }
+  if (isSafeHttpUrl(clean)) {
+    return clean;
+  }
+  return "";
+}
+
+function extractVideoOutputFromSnapshot(snap: VideoJobSnapshot): {
+  videoUrl: string;
+  isBlob: boolean;
+  entry?: VideoResultEntry;
+} | null {
+  const firstEntry = snap.result?.data?.[0] || snap.data?.[0];
+  const rawDirect =
+    snap.video_url ||
+    snap.result?.video_url ||
+    firstEntry?.url ||
+    snap.result?.url ||
+    snap.url ||
+    "";
+  if (rawDirect.trim()) {
+    if (/^data:/i.test(rawDirect.trim())) {
+      return {
+        videoUrl: decodeBase64ToBlobUrl(rawDirect, "video/mp4", "video"),
+        isBlob: true,
+        entry: firstEntry
+      };
+    }
+    const safeUrl = resolvePlayableVideoUrl(rawDirect);
+    if (!safeUrl) {
+      throw new Error("服务端返回的视频地址协议不受支持，已安全拦截");
+    }
+    return { videoUrl: safeUrl, isBlob: false, entry: firstEntry };
+  }
+  if (firstEntry?.b64_json) {
+    const declaredMime = firstEntry.mime_type?.trim();
+    if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
+      throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+    }
+    return {
+      videoUrl: decodeBase64ToBlobUrl(firstEntry.b64_json, declaredMime || "video/mp4", "video"),
+      isBlob: true,
+      entry: firstEntry
+    };
+  }
+  return null;
+}
+
+async function cancelRemoteVideoJob(jobId: string): Promise<void> {
+  const key = props.apiKey.trim();
+  if (!jobId || !key) return;
+  try {
+    await modelFetch(
+      resolveApiUrl(`/v1/videos/jobs/${encodeURIComponent(jobId)}/cancel`),
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}` }
+      },
+      15_000
+    );
+  } catch {
+    // 远端取消兜底静默，避免网络波动阻塞界面恢复
+  }
+}
+
 function cancelGenerate(): void {
+  const jobId = activeJobId.value;
+  resetJobProgress();
+  if (jobId) {
+    void cancelRemoteVideoJob(jobId);
+  }
   if (abortCtrl) {
     abortCtrl.abort();
     abortCtrl = null;
-    if (!isUnmounted) ui.notify("info", "已中止视频生成等待");
+    if (!isUnmounted) {
+      ui.notify("info", jobId ? "已通知远端显卡中止视频渲染任务" : "已中止视频生成等待");
+    }
   }
   stopTimer();
   loading.value = false;
+}
+
+async function subscribeVideoJobEvents(
+  eventsPath: string,
+  authHeader: string,
+  signal: AbortSignal
+): Promise<VideoJobSnapshot | null> {
+  try {
+    const sseRes = await modelFetch(
+      resolveApiUrl(eventsPath),
+      {
+        method: "GET",
+        headers: {
+          Accept: "text/event-stream",
+          Authorization: authHeader
+        },
+        signal
+      },
+      20 * 60_000
+    );
+    if (!sseRes.ok || !sseRes.body || typeof sseRes.body.getReader !== "function") {
+      return null;
+    }
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let latest: VideoJobSnapshot | null = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (signal.aborted || isUnmounted) return latest;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          const snap = JSON.parse(payload) as VideoJobSnapshot;
+          latest = snap;
+          applyJobSnapshot(snap);
+          if (VIDEO_JOB_TERMINAL_STATES.has((snap.status || "").trim().toLowerCase())) {
+            try {
+              await reader.cancel();
+            } catch {
+              /* 忽略流关闭异常 */
+            }
+            return snap;
+          }
+        } catch {
+          /* 忽略非 JSON 心跳数据帧 */
+        }
+      }
+    }
+    return latest;
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return null;
+  }
+}
+
+async function pollVideoJobUntilTerminal(
+  statusPath: string,
+  authHeader: string,
+  signal: AbortSignal
+): Promise<VideoJobSnapshot> {
+  let lastSnap: VideoJobSnapshot | null = null;
+  for (let round = 0; round < 600; round += 1) {
+    if (signal.aborted || isUnmounted) {
+      throw new DOMException("已中止轮询", "AbortError");
+    }
+    const res = await modelFetch(
+      resolveApiUrl(statusPath),
+      {
+        method: "GET",
+        headers: { Authorization: authHeader },
+        signal
+      },
+      30_000
+    );
+    if (!res.ok) {
+      const rawErr = await res.text();
+      let parsedErr: Record<string, unknown> | null = null;
+      try {
+        parsedErr = JSON.parse(rawErr) as Record<string, unknown>;
+      } catch {
+        parsedErr = null;
+      }
+      throw new Error(translateHttpError(res.status, parsedErr, rawErr, statusPath));
+    }
+    const snap = (await res.json()) as VideoJobSnapshot;
+    lastSnap = snap;
+    applyJobSnapshot(snap);
+    if (VIDEO_JOB_TERMINAL_STATES.has((snap.status || "").trim().toLowerCase())) {
+      return snap;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, 1500);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("已中止轮询", "AbortError"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  return lastSnap || { status: "failed", error: "异步视频渲染轮询超时，请稍后重试" };
 }
 
 async function generateVideo(): Promise<void> {
@@ -286,6 +548,8 @@ async function generateVideo(): Promise<void> {
 
   loading.value = true;
   errorText.value = "";
+  resetJobProgress();
+  jobStatusText.value = "正在提交视频渲染任务...";
   startTimer();
   const controller = new AbortController();
   abortCtrl = controller;
@@ -299,14 +563,97 @@ async function generateVideo(): Promise<void> {
       ...(requestedSteps !== undefined ? { steps: requestedSteps } : {}),
       ...(resolution.value ? { resolution: resolution.value } : {})
     };
+    const authHeader = `Bearer ${props.apiKey.trim()}`;
+    const reqBody = JSON.stringify({ model, prompt, ...params, num_frames: params.frames });
 
+    // 优先对接新异步视频队列 POST /v1/videos/jobs；遇旧后端 404/405/501 自动平滑回退同步接口
+    const jobRes = await modelFetch(
+      resolveApiUrl("/v1/videos/jobs"),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader
+        },
+        body: reqBody,
+        signal: controller.signal
+      },
+      2 * 60_000
+    );
+
+    if (jobRes.status !== 404 && jobRes.status !== 405 && jobRes.status !== 501) {
+      lastHttpStatus = jobRes.status;
+      const simulatedJob = jobRes.headers.get("X-Nexus-Mode") === "simulation";
+      const rawJob = await jobRes.text();
+      if (isUnmounted || controller.signal.aborted) return;
+      if (!jobRes.ok) {
+        let parsedErr: Record<string, unknown> | null = null;
+        try {
+          parsedErr = JSON.parse(rawJob) as Record<string, unknown>;
+        } catch {
+          parsedErr = null;
+        }
+        throw new Error(translateHttpError(jobRes.status, parsedErr, rawJob, "/v1/videos/jobs"));
+      }
+      let snap = JSON.parse(rawJob) as VideoJobSnapshot;
+      const jobId = (snap.job_id || snap.id || "").trim();
+      if (jobId) activeJobId.value = jobId;
+      applyJobSnapshot(snap);
+
+      const statusPath = (snap.status_url || (jobId ? `/v1/videos/jobs/${encodeURIComponent(jobId)}` : "")).trim();
+      const eventsPath = (snap.events_url || (jobId ? `/v1/videos/jobs/${encodeURIComponent(jobId)}/events` : "")).trim();
+      const initialState = (snap.status || "").trim().toLowerCase();
+      if (jobId && !VIDEO_JOB_TERMINAL_STATES.has(initialState)) {
+        const sseSnap = eventsPath ? await subscribeVideoJobEvents(eventsPath, authHeader, controller.signal) : null;
+        if (isUnmounted || controller.signal.aborted) return;
+        if (sseSnap) snap = sseSnap;
+        if (!VIDEO_JOB_TERMINAL_STATES.has((snap.status || "").trim().toLowerCase()) && statusPath) {
+          snap = await pollVideoJobUntilTerminal(statusPath, authHeader, controller.signal);
+          if (isUnmounted || controller.signal.aborted) return;
+        }
+      }
+
+      const finalState = (snap.status || "").trim().toLowerCase();
+      if (finalState === "cancelled") {
+        ui.notify("info", "远端视频渲染任务已取消");
+        return;
+      }
+      if (finalState === "failed" || finalState === "uncertain") {
+        throw new Error(snap.error || snap.message || "远端视频渲染失败，请稍后重试");
+      }
+
+      const media = extractVideoOutputFromSnapshot(snap);
+      if (!media) {
+        throw new Error("异步视频任务已完成，但未返回有效的 MP4 文件链接或视频数据");
+      }
+      const resultLabel = simulatedJob ? "演练样片（未调用真实模型）" : "直链 MP4 异步成片";
+      const meta = simulatedJob
+        ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
+        : `${media.entry?.frames ? `${media.entry.frames} 帧 · ` : ""}${media.entry?.fps ? `${media.entry.fps} 帧/秒 · ` : ""}直链 MP4 · 耗时 ${elapsedSec.value} 秒`;
+      pushVideoWithCap({ id: `vid-${Date.now()}`, url: media.videoUrl, isBlob: media.isBlob, model, prompt, meta, taskId: jobId || undefined });
+      ui.notify("success", simulatedJob ? "已取得演练样片" : "视频渲染完成", meta);
+      emit("archive", {
+        model,
+        nodeId: snap.node_id || archiveNodeId(jobRes),
+        prompt,
+        outputText: simulatedJob ? meta : `${resultLabel}（${meta}）`,
+        params: {
+          ...params,
+          ...(simulatedJob ? { mode: "simulation" } : {})
+        }
+      });
+      return;
+    }
+
+    // 兼容回退路径：旧后端尚无 /v1/videos/jobs 时平滑回退同步 /v1/videos/generations
+    jobStatusText.value = "当前后端使用同步通道，正在渲染视频...";
     const res = await modelFetch(resolveApiUrl("/v1/videos/generations"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${props.apiKey.trim()}`
+        Authorization: authHeader
       },
-      body: JSON.stringify({ model, prompt, ...params, num_frames: params.frames }),
+      body: reqBody,
       signal: controller.signal
     }, 20 * 60_000);
 
@@ -402,6 +749,8 @@ async function generateVideo(): Promise<void> {
     } else if (/^data:/i.test(directUrl.trim())) {
       videoUrl = decodeBase64ToBlobUrl(directUrl, "video/mp4", "video");
       isBlob = true;
+    } else if (SAFE_VIDEO_FILE_PATH_RE.test(directUrl.trim())) {
+      videoUrl = resolveApiUrl(directUrl.trim());
     } else if (isSafeHttpUrl(directUrl)) {
       videoUrl = directUrl.trim();
     } else {
@@ -437,6 +786,7 @@ async function generateVideo(): Promise<void> {
   } finally {
     if (abortCtrl === controller) {
       stopTimer();
+      resetJobProgress();
       abortCtrl = null;
       loading.value = false;
     }
@@ -477,7 +827,10 @@ onDeactivated(() => {
       <div class="space-y-1.5">
         <span class="block text-nexus-muted">
           视频帧数
-          <span v-if="isMiniMaxH3" class="text-amber-600 dark:text-amber-400">· MiniMax-H3 最低 124 帧</span>
+          <span
+            class="ml-1"
+            :class="isMiniMaxH3 ? 'text-amber-600 dark:text-amber-400' : 'text-sky-700 dark:text-sky-300'"
+          >· {{ frameGridHint }}</span>
         </span>
         <div class="media-chips frame-count" role="group" aria-label="视频帧数">
           <button
@@ -552,8 +905,19 @@ onDeactivated(() => {
         />
       </div>
 
-      <div v-if="loading" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 dark:text-sky-300">
-        正在逐帧渲染视频，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒（通常需 30 秒 ~ 4 分钟，请勿刷新页面）
+      <div v-if="loading" class="space-y-2 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-800 dark:text-sky-200">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span>
+            {{ jobStatusText || "正在逐帧渲染视频" }}，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒
+          </span>
+          <span v-if="activeJobId" class="font-mono text-[10px] opacity-80">任务 {{ activeJobId.slice(0, 12) }}</span>
+        </div>
+        <div v-if="jobProgress !== null" class="h-1.5 w-full overflow-hidden rounded-full bg-sky-500/20">
+          <div
+            class="h-full rounded-full bg-sky-600 transition-all duration-300 dark:bg-sky-400"
+            :style="{ width: `${jobProgress}%` }"
+          />
+        </div>
       </div>
 
       <div

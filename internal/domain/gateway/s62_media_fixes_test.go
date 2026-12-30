@@ -91,7 +91,8 @@ func TestS62AudioSpeechStripsPrivateRefFieldsAndAllowsInstructions(t *testing.T)
 		return rec, got, upstreamHits.Load() - before
 	}
 
-	// 1. 内置 Drama-3 与自定义上游：合法内联形态的 references/ref_audio/spk_audio_prompt 必须被彻底剥离。
+	// 1. 内置 Drama-3 与自定义上游：ref_audio/spk_audio_prompt 必须被彻底剥离；
+	//    非 SGLang 自定义上游同时剥离 references，而 SGLang Omni（Drama-3）仅对合法内联 data:audio/* 的 references 做安全规范化透传。
 	inlineB64 := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(respWAV)
 	for _, model := range []string{"fishaudio/drama-3-int4", "custom/s62-tts"} {
 		body := fmt.Sprintf(
@@ -100,7 +101,11 @@ func TestS62AudioSpeechStripsPrivateRefFieldsAndAllowsInstructions(t *testing.T)
 		)
 		rec, got, hits := postSpeech(body)
 		if rec.Code == http.StatusOK {
-			for _, forbidden := range []string{"references", "ref_audio", "spk_audio_prompt"} {
+			forbiddenFields := []string{"ref_audio", "spk_audio_prompt"}
+			if model == "custom/s62-tts" {
+				forbiddenFields = append(forbiddenFields, "references")
+			}
+			for _, forbidden := range forbiddenFields {
 				if _, exists := got[forbidden]; exists {
 					t.Fatalf("模型 %s 透传了客户端私有字段 %s: %#v", model, forbidden, got)
 				}

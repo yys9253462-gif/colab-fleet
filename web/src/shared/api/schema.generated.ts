@@ -1044,6 +1044,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pool/cloud-verifications/{account_id}/adopt-instance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 将自动核对发现的云端运行中实例一键纳管进显卡池 */
+        post: operations["post-pool-cloud-verification-adopt-instance"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pool/cloud-verifications/{account_id}/recheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 立即打破退避并执行指定账号一次去重云端自动核对 */
+        post: operations["post-pool-cloud-verification-recheck"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pool/cloud-verifications/{account_id}/stop-instance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 对自动核对发现的云端未入池计费实例执行一键双查停机止费 */
+        post: operations["post-pool-cloud-verification-stop-instance"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/pool/nodes": {
         parameters: {
             query?: never;
@@ -1634,7 +1685,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 125 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 136 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;
@@ -2728,6 +2779,43 @@ export interface components {
             /** @description 新的订阅档位 */
             tier?: string;
         };
+        AccountVerificationGroup: {
+            /** @description 所属账号别名（不含邮箱） */
+            account_alias?: string;
+            /** @description 所属谷歌账号编号 */
+            account_id: string;
+            /**
+             * Format: int64
+             * @description 当前已连续完成的核对次数
+             */
+            checks_completed: number;
+            /**
+             * Format: int64
+             * @description 确认无扣费所需的目标核对次数
+             */
+            checks_required: number;
+            /** @description 核对查明的真实云端运行中实例列表 */
+            discovered_instances?: components["schemas"]["DiscoveredCloudInstance"][] | null;
+            /** @description 可展开查看的未定位线索明细 */
+            items?: components["schemas"]["UnlocatedWinner"][] | null;
+            /** @description 最近一次云端自动核对完成时间（UTC） */
+            last_verified_at?: string;
+            /** @description 下一次计划自动复核时间（UTC） */
+            next_retry_at?: string;
+            /**
+             * Format: int64
+             * @description 本账号合并的待核对或已核对线索条数
+             */
+            notice_count: number;
+            /** @description 关联的未定位提示编号列表 */
+            notice_ids?: string[] | null;
+            /** @description 自动核对状态：in_flight/verifying/found_running/resolved_clear/resolved_adopted/resolved_stopped/verify_error/needs_attention */
+            status: string;
+            /** @description 面向用户的明确简体中文核对结论 */
+            summary: string;
+            /** @description 最近一次核对失败的脱敏中文原因 */
+            verify_error?: string;
+        };
         AcknowledgeWinnerOutputBody: {
             ok: boolean;
         };
@@ -3173,6 +3261,40 @@ export interface components {
             /** @description 是否终止现有托管进程并重新生成新的谷歌授权链接 */
             force_restart?: boolean;
         };
+        CloudVerifyAdoptInstanceRequest: {
+            /** @description 需要纳管进显卡池的云端真实端点标识 */
+            endpoint: string;
+        };
+        CloudVerifyAdoptInstanceResult: {
+            /** @description 已纳管的云端真实端点标识 */
+            endpoint: string;
+            /** @description 操作完成后该账号的最新自动核对状态 */
+            group: components["schemas"]["AccountVerificationGroup"];
+            /** @description 简体中文操作回执 */
+            message: string;
+            /** @description 新登记或已在池中的算力节点编号 */
+            node_id: string;
+            /** @description 是否成功纳管进显卡池 */
+            ok: boolean;
+        };
+        CloudVerifyStopInstanceRequest: {
+            /** @description 可选的官方命令行会话名称 */
+            cli_session_name?: string;
+            /** @description 需要停机止费的云端真实端点标识 */
+            endpoint: string;
+        };
+        CloudVerifyStopInstanceResult: {
+            /** @description 已停机的云端真实端点标识 */
+            endpoint: string;
+            /** @description 操作完成后该账号的最新自动核对状态 */
+            group: components["schemas"]["AccountVerificationGroup"];
+            /** @description 简体中文操作回执 */
+            message: string;
+            /** @description 是否已确认停机止费 */
+            ok: boolean;
+            /** @description 是否已通过停费二次复核确认 */
+            verified_stopped: boolean;
+        };
         ConfirmBatchExpiryOutputBody: {
             /** Format: double */
             active_balance: number;
@@ -3570,6 +3692,26 @@ export interface components {
             protected_active_count: number;
             /** Format: int64 */
             remaining_count: number;
+        };
+        DiscoveredCloudInstance: {
+            /** @description 关联的官方命令行会话名称 */
+            cli_session_name?: string;
+            /**
+             * Format: double
+             * @description 每小时算力消耗速率（CU/h）
+             */
+            cu_per_hour: number;
+            /** @description 云端真实运行时端点标识 */
+            endpoint: string;
+            /** @description 识别到的显卡型号档位 */
+            gpu_type: string;
+            /** @description 推断的云端机房地区标签 */
+            region?: string;
+            /**
+             * Format: double
+             * @description 显卡总显存容量（GB）
+             */
+            vram_total_gb: number;
         };
         DiskBreakdown: {
             /** Format: double */
@@ -4475,6 +4617,8 @@ export interface components {
             total: number;
         };
         ListNodesOutputBody: {
+            /** @description 按账号聚合的云端实例全自动核对状态与待处理实例 */
+            cloud_verifications?: components["schemas"]["AccountVerificationGroup"][] | null;
             /** @description 显卡池节点列表 */
             items: components["schemas"]["PoolNodeOut"][] | null;
             /** @description 全局显卡池规模与燃烧率汇总 */
@@ -4484,7 +4628,7 @@ export interface components {
              * @description 符合条件的节点数量
              */
             total: number;
-            /** @description 未完成登记的胜卡端点，不计为在用节点 */
+            /** @description 未完成登记的胜卡端点（兼容旧字段），不计为在用节点 */
             unlocated_winners?: components["schemas"]["UnlocatedWinner"][] | null;
         };
         ListPresetsOutputBody: {
@@ -6589,6 +6733,8 @@ export interface components {
             phase?: string;
             /** @description 告警来源类型 */
             source_type?: string;
+            /** @description 当前后台自动核对状态（只读透传，保持旧列表契约向后兼容） */
+            verify_status?: string;
         };
         UpdateNodeInput: {
             /** @description 是否启用该代理节点 */
@@ -6743,6 +6889,11 @@ export interface components {
             kv_cache_dtype?: string;
             /** @description 可选 Strata 低内存专家映射模式（auto/on/off） */
             low_ram_mode?: string;
+            /**
+             * Format: int64
+             * @description 可选最大并发流式路数（用于 SGLang Omni 等并发音频模型动态显存重算）
+             */
+            max_num_seqs?: number;
             /** @description 本次部署实际使用的模型仓库 */
             model_id?: string;
             /**
@@ -6750,6 +6901,8 @@ export interface components {
              * @description 模型参数量（单位：十亿；未传时按配方回填或默认 14）
              */
             model_params_b?: number;
+            /** @description 可选量化与加速路线标签（用于视频/图像/音频量化路线显存与磁盘动态联动） */
+            quant_tag?: string;
             /** @description 量化精度（fp16/bf16/fp8/int8/int4/gguf_q4；未传时按配方回填或默认 int8） */
             quantization?: string;
             /** @description 可选模型配方编号，传入时自动回填对应参数量、量化精度与磁盘需求 */
@@ -9607,6 +9760,119 @@ export interface operations {
             };
         };
     };
+    "post-pool-cloud-verification-adopt-instance": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 目标谷歌账号编号 */
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudVerifyAdoptInstanceRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudVerifyAdoptInstanceResult"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "post-pool-cloud-verification-recheck": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 目标谷歌账号编号 */
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountVerificationGroup"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "post-pool-cloud-verification-stop-instance": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 目标谷歌账号编号 */
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudVerifyStopInstanceRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CloudVerifyStopInstanceResult"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
     "get-pool-nodes": {
         parameters: {
             query?: {
@@ -11746,6 +12012,10 @@ export interface operations {
                 model_params_b?: number;
                 /** @description 量化精度（留空则自动回填或使用默认 int8） */
                 quantization?: string;
+                /** @description 可选量化与加速路线标签（用于视频/图像/音频路线联动） */
+                quant_tag?: string;
+                /** @description 可选最大并发流式路数（用于音频并发显存重算） */
+                max_num_seqs?: number;
                 /** @description 最大上下文长度（留空则自动回填或使用默认 8192） */
                 context_length?: number;
                 batch_size?: number;

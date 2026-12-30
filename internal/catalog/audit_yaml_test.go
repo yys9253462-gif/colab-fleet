@@ -60,9 +60,11 @@ func TestAuditAllModelsYAMLSecurityBaseline(t *testing.T) {
 		"models/uncensored_l4.yaml",
 		"models/image.yaml",
 		"models/image_l4.yaml",
+		"models/image_l4_plus.yaml",
 		"models/video.yaml",
 		"models/audio.yaml",
 		"models/audio_l4.yaml",
+		"models/audio_l4_plus.yaml",
 	}
 	if len(files) != len(expectedFiles) {
 		t.Fatalf("预期审计 %d 份模型清单文件，实际仅加载 %d 份", len(expectedFiles), len(files))
@@ -124,9 +126,12 @@ func TestAudioControlsCustomVoiceValidation(t *testing.T) {
 		"IndexTeam/IndexTTS-2.5":               true,
 		"OpenMOSS-Team/MOSS-TTS-v1.5":          true,
 		"fishaudio/drama-3-int4":               true,
-		"ACE-Music/Ace-Step1.5":                false,
-		"ACE-Step/Ace-Step1.5":                 false,
-		"m-a-p/YuE2-3B":                        false,
+		"ACE-Music/Ace-Step1.5":                  false,
+		"ACE-Step/Ace-Step1.5":                   false,
+		"ACE-Music/acestep-v15-xl-turbo-diffusers": false,
+		"m-a-p/YuE2-3B":                          false,
+		"dots-studio/dots.tts-mf":                true,
+		"Qwen/Qwen3-TTS-12Hz-0.6B-Base":          true,
 		"k2-fsa/OmniVoice":                     true,
 		"hexgrad/Kokoro-82M":                   false,
 		"MiniMaxAI/MiniMax-Music3":             false,

@@ -20,10 +20,11 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	}
 	type listNodesOutput struct {
 		Body struct {
-			UnlocatedWinners []UnlocatedWinner `json:"unlocated_winners,omitempty" doc:"未完成登记的胜卡端点，不计为在用节点"`
-			Items            []NodeOut         `json:"items" doc:"显卡池节点列表"`
-			Total            int               `json:"total" doc:"符合条件的节点数量"`
-			Stats            PoolStats         `json:"stats" doc:"全局显卡池规模与燃烧率汇总"`
+			UnlocatedWinners   []UnlocatedWinner          `json:"unlocated_winners,omitempty" doc:"未完成登记的胜卡端点（兼容旧字段），不计为在用节点"`
+			CloudVerifications []AccountVerificationGroup `json:"cloud_verifications,omitempty" doc:"按账号聚合的云端实例全自动核对状态与待处理实例"`
+			Items              []NodeOut                  `json:"items" doc:"显卡池节点列表"`
+			Total              int                        `json:"total" doc:"符合条件的节点数量"`
+			Stats              PoolStats                  `json:"stats" doc:"全局显卡池规模与燃烧率汇总"`
 		}
 	}
 	huma.Register(api, huma.Operation{
@@ -45,10 +46,16 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		out.Body.Total = len(items)
 		out.Body.Stats = stats
 		if input.SourceType == "" && input.Status == "" {
-			out.Body.UnlocatedWinners, err = svc.unlocatedWinners(ctx, items)
+			winners, err := svc.unlocatedWinners(ctx, items)
 			if err != nil {
 				return nil, huma.Error500InternalServerError("读取待核对胜卡失败")
 			}
+			groups, err := svc.ListCloudVerifications(ctx, items, winners)
+			if err != nil {
+				return nil, huma.Error500InternalServerError("读取云端自动核对状态失败")
+			}
+			out.Body.UnlocatedWinners = winners
+			out.Body.CloudVerifications = groups
 		}
 		return out, nil
 	})
@@ -334,6 +341,80 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 			return nil, huma.Error500InternalServerError("游离卡扫描执行失败")
 		}
 		return &scanOrphansOutput{Body: res}, nil
+	})
+
+	type recheckVerificationInput struct {
+		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+		AccountID     string `path:"account_id" maxLength:"128" doc:"目标谷歌账号编号"`
+	}
+	type recheckVerificationOutput struct {
+		Body AccountVerificationGroup
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "post-pool-cloud-verification-recheck",
+		Method:      http.MethodPost,
+		Path:        "/api/pool/cloud-verifications/{account_id}/recheck",
+		Summary:     "立即打破退避并执行指定账号一次去重云端自动核对",
+		Tags:        []string{"显卡池"},
+	}, func(ctx context.Context, input *recheckVerificationInput) (*recheckVerificationOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		group, err := svc.RecheckAccountVerification(ctx, input.AccountID)
+		if err != nil {
+			return nil, mapPoolError(err)
+		}
+		return &recheckVerificationOutput{Body: group}, nil
+	})
+
+	type stopDiscoveredInput struct {
+		Authorization string                         `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+		AccountID     string                         `path:"account_id" maxLength:"128" doc:"目标谷歌账号编号"`
+		Body          CloudVerifyStopInstanceRequest `json:"body"`
+	}
+	type stopDiscoveredOutput struct {
+		Body CloudVerifyStopInstanceResult
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "post-pool-cloud-verification-stop-instance",
+		Method:      http.MethodPost,
+		Path:        "/api/pool/cloud-verifications/{account_id}/stop-instance",
+		Summary:     "对自动核对发现的云端未入池计费实例执行一键双查停机止费",
+		Tags:        []string{"显卡池"},
+	}, func(ctx context.Context, input *stopDiscoveredInput) (*stopDiscoveredOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		res, err := svc.StopDiscoveredCloudInstance(ctx, input.AccountID, input.Body, "admin")
+		if err != nil {
+			return nil, mapPoolError(err)
+		}
+		return &stopDiscoveredOutput{Body: res}, nil
+	})
+
+	type adoptDiscoveredInput struct {
+		Authorization string                          `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+		AccountID     string                          `path:"account_id" maxLength:"128" doc:"目标谷歌账号编号"`
+		Body          CloudVerifyAdoptInstanceRequest `json:"body"`
+	}
+	type adoptDiscoveredOutput struct {
+		Body CloudVerifyAdoptInstanceResult
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "post-pool-cloud-verification-adopt-instance",
+		Method:      http.MethodPost,
+		Path:        "/api/pool/cloud-verifications/{account_id}/adopt-instance",
+		Summary:     "将自动核对发现的云端运行中实例一键纳管进显卡池",
+		Tags:        []string{"显卡池"},
+	}, func(ctx context.Context, input *adoptDiscoveredInput) (*adoptDiscoveredOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		res, err := svc.AdoptDiscoveredCloudInstance(ctx, input.AccountID, input.Body, "admin")
+		if err != nil {
+			return nil, mapPoolError(err)
+		}
+		return &adoptDiscoveredOutput{Body: res}, nil
 	})
 }
 

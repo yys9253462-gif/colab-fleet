@@ -1,4 +1,4 @@
-// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 120 款全模态模型声明式清单。
+// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 136 款全模态模型声明式清单。
 package catalog
 
 import (
@@ -90,6 +90,7 @@ type WorkflowSpec struct {
 	CtxSize         int      `json:"ctx_size,omitempty"`
 	GPULayers       int      `json:"gpu_layers,omitempty"`
 	Steps           int      `json:"steps,omitempty"`
+	GuidanceScale   string   `yaml:"guidance_scale" json:"guidance_scale,omitempty"`
 	Frames          int      `json:"frames,omitempty"`
 	FPS             int      `json:"fps,omitempty"`
 	Resolution      string   `json:"resolution,omitempty"`
@@ -134,6 +135,8 @@ type WorkflowSpec struct {
 	BatchSize       int      `json:"batch_size,omitempty"`
 	LoRARepo        string   `json:"lora_repo,omitempty"`
 	LoRAWeightName  string   `json:"lora_weight_name,omitempty"`
+	BaseRepo        string   `yaml:"base_repo" json:"base_repo,omitempty"`
+	AuxRepos        []string `yaml:"aux_repos" json:"aux_repos,omitempty"`
 	FixedSigmas     string   `json:"fixed_sigmas,omitempty"`
 	AudioBackend    string   `json:"audio_backend,omitempty"`
 	MaxNumSeqs      int      `json:"max_num_seqs,omitempty"`
@@ -173,6 +176,9 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.Steps > 0 {
 		m["steps"] = w.Steps
+	}
+	if w.GuidanceScale != "" {
+		m["guidance_scale"] = w.GuidanceScale
 	}
 	if w.Frames > 0 {
 		m["frames"] = w.Frames
@@ -302,6 +308,12 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.LoRAWeightName != "" {
 		m["lora_weight_name"] = w.LoRAWeightName
+	}
+	if w.BaseRepo != "" {
+		m["base_repo"] = w.BaseRepo
+	}
+	if len(w.AuxRepos) > 0 {
+		m["aux_repos"] = append([]string(nil), w.AuxRepos...)
 	}
 	if w.FixedSigmas != "" {
 		m["fixed_sigmas"] = w.FixedSigmas

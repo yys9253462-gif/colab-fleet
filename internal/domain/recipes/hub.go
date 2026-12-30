@@ -549,6 +549,11 @@ func isQwen3ASRRepo(repoID string) bool {
 	return strings.Contains(low, "qwen3-asr") || strings.Contains(low, "qwen3_asr") || strings.Contains(low, "qwen_asr")
 }
 
+func isFunASRNanoRepo(repoID string) bool {
+	low := strings.ToLower(strings.TrimSpace(repoID))
+	return strings.Contains(low, "fun-asr-nano") || strings.Contains(low, "fun_asr_nano")
+}
+
 // managedASRSpecForRepo 按模型仓库名统一推导托管语音转写流水线、引擎名与依赖列表，
 // 供社区导入、配方克隆与部署适配器共用，避免三处口径漂移。
 func managedASRSpecForRepo(repoID string) (pipeKind, engine, deps string, pkgs []string) {
@@ -557,6 +562,9 @@ func managedASRSpecForRepo(repoID string) (pipeKind, engine, deps string, pkgs [
 	case strings.Contains(low, "faster-whisper") || strings.Contains(low, "faster_whisper") || strings.Contains(low, "-ct2"):
 		return "faster_whisper_asr", "faster_whisper", "faster-whisper ctranslate2 huggingface_hub",
 			[]string{"huggingface_hub", "faster-whisper", "ctranslate2", "soundfile", "fastapi", "uvicorn", "python-multipart"}
+	case isFunASRNanoRepo(low):
+		return "fun_asr_nano", "fun_asr_nano", "huggingface_hub 'transformers>=5.17.0' accelerate soundfile",
+			[]string{"huggingface_hub", "transformers>=5.17.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}
 	case isQwen3ASRRepo(low):
 		return "qwen3_asr", "qwen3_asr", "huggingface_hub 'transformers>=5.13.0' accelerate",
 			[]string{"huggingface_hub", "transformers>=5.13.0", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"}
@@ -583,7 +591,7 @@ func isHubASRModel(repoID, pipelineTag string, tags []string) bool {
 		}
 	}
 	lowRepo := strings.ToLower(strings.TrimSpace(repoID))
-	return strings.Contains(lowRepo, "whisper") || strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr") || isQwen3ASRRepo(lowRepo)
+	return strings.Contains(lowRepo, "whisper") || strings.Contains(lowRepo, "sensevoice") || strings.Contains(lowRepo, "funasr") || isQwen3ASRRepo(lowRepo) || isFunASRNanoRepo(lowRepo)
 }
 
 func buildHubWorkflowWithMeta(repoID, category, quant string, isGGUF bool, pipelineTag string, tags []string) map[string]any {

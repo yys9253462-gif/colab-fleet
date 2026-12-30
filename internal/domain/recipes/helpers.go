@@ -58,6 +58,7 @@ var nonFormWorkflowKeys = map[string]bool{
 	"l4_speed_label": true, "l4_speed_source": true, "l4_ttft_label": true, "vram_ledger": true,
 	"l4_tier_status": true, "license_warning": true, "fixed_sigmas": true, "co_resident_group": true,
 	"lora_repo": true, "lora_weight_name": true, "batch_size": true,
+	"allow_patterns": true, "base_repo": true, "aux_repos": true, "guidance_scale": true,
 	"strata_family": true, "strata_variant": true, "companion_repo": true,
 	"min_ram_gb": true, "low_ram_min_gb": true, "companion_disk_gb": true, "table_disk_gb": true,
 }
@@ -78,9 +79,12 @@ var paramLabelMap = map[string]string{
 	"resolution": "输出分辨率", "voice": "默认音色或曲风",
 	"sage_attention": "SageAttention 注意力加速", "fast_fp8_matmul": "FP8 矩阵乘加速（--fast）",
 	"torch_compile": "torch.compile 图编译（可选）", "teacache": "TeaCache 跨步缓存（可选）",
-	"vae_tiling": "VAE 分块解码防爆显存", "encoder_offload": "文本编码器分时卸载",
+	"vae_tiling": "VAE 分块解码防爆显存", "vae_slicing": "VAE 切片解码省显存", "encoder_offload": "文本编码器分时卸载",
 	"prompt_upsampler": "提示词扩写器模式", "audio_backend": "音频推理引擎后端",
 	"max_num_seqs": "最大流式并发路数", "stream_chunked": "流式分块首包加速",
+	"compute_type": "计算精度（CTranslate2）", "vad_filter": "语音活动检测（VAD）",
+	"beam_size": "解码束宽", "batch_size": "批处理大小", "max_concurrent": "最大并发转写数",
+	"co_resident": "同卡共驻降池护栏",
 }
 
 func extractTunableParams(wf map[string]any) []map[string]any {
@@ -315,8 +319,8 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 	if cfg.ResponseFormat != nil {
 		rf := strings.ToLower(strings.TrimSpace(*cfg.ResponseFormat))
 		if proto == "audio-transcriptions" {
-			if rf != "json" && rf != "text" && rf != "srt" && rf != "vtt" {
-				return fmt.Errorf("%w: 语音转写 response_format 仅支持 json、text、srt 或 vtt", ErrBadRequest)
+			if rf != "json" && rf != "verbose_json" && rf != "text" && rf != "srt" && rf != "vtt" {
+				return fmt.Errorf("%w: 语音转写 response_format 仅支持 json、verbose_json、text、srt 或 vtt", ErrBadRequest)
 			}
 		} else if rf != "wav" && rf != "mp3" {
 			return fmt.Errorf("%w: response_format 仅支持 wav 或 mp3", ErrBadRequest)
@@ -442,10 +446,13 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "teacache", []string{"on", "off"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "vae_tiling", []string{"on", "off"}); err != nil {
+	if err := validateLlamaEnumParam(params, "vae_tiling", []string{"on", "off", "auto"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "encoder_offload", []string{"on", "off"}); err != nil {
+	if err := validateLlamaEnumParam(params, "vae_slicing", []string{"on", "off", "auto"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "encoder_offload", []string{"on", "off", "auto"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "prompt_upsampler", []string{"on", "off", "required", "w4a8_required", "w4a8"}); err != nil {
@@ -455,6 +462,24 @@ func validateMediaNumericParams(params map[string]any) error {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "stream_chunked", []string{"on", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "compute_type", []string{"float16", "int8_float16", "int8", "bfloat16", "float32"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "vad_filter", []string{"on", "off", "auto"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "co_resident", []string{"on", "off", "auto", "true", "false", "1", "0"}); err != nil {
+		return err
+	}
+	if err := checkIntRange("beam_size", 1, 10); err != nil {
+		return err
+	}
+	if err := checkIntRange("batch_size", 1, 64); err != nil {
+		return err
+	}
+	if err := checkIntRange("max_concurrent", 1, 16); err != nil {
 		return err
 	}
 	if err := checkIntRange("max_num_seqs", 1, 1024); err != nil {

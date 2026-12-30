@@ -323,6 +323,83 @@ type ColabRuntimeOperator interface {
 	ScanRemoteAssignments(ctx context.Context, accountID string) ([]RemoteAssignment, error)
 }
 
+// PublicIntentVerifier 定义公开异步创建意向（pci-nexus-*）精确探查、缺失确认与状态收尾的可选扩展接口。
+// 未实现该接口的轻量单测桩不受影响，且绝不会在缺少结构化 404 证据时误清 pending_create。
+type PublicIntentVerifier interface {
+	ProbePublicCreateIntent(ctx context.Context, accountID, runtimeID string) (*RemoteAssignment, error)
+	ConfirmPublicIntentAbsent(ctx context.Context, accountID, runtimeID string) (bool, error)
+	PersistPublicRuntimeMapping(ctx context.Context, accountID, endpoint, runtimeID string) error
+	RetirePublicRuntimeIntent(ctx context.Context, accountID, endpoint, runtimeID string) error
+}
+
+// 自动核对五态状态机枚举值（按账号聚合返回给前端面板与动态轮询）。
+const (
+	VerifyStatusInFlight        = "in_flight"
+	VerifyStatusVerifying       = "verifying"
+	VerifyStatusFoundRunning    = "found_running"
+	VerifyStatusResolvedClear   = "resolved_clear"
+	VerifyStatusResolvedAdopted = "resolved_adopted"
+	VerifyStatusResolvedStopped = "resolved_stopped"
+	VerifyStatusVerifyError     = "verify_error"
+	VerifyStatusNeedsAttention  = "needs_attention"
+)
+
+// DiscoveredCloudInstance 描述后台自动核对查明的真实云端运行中（尚未入池）计费实例。
+type DiscoveredCloudInstance struct {
+	Endpoint       string  `json:"endpoint" doc:"云端真实运行时端点标识"`
+	GPUType        string  `json:"gpu_type" doc:"识别到的显卡型号档位"`
+	VRAMTotalGB    float64 `json:"vram_total_gb" doc:"显卡总显存容量（GB）"`
+	CUPerHour      float64 `json:"cu_per_hour" doc:"每小时算力消耗速率（CU/h）"`
+	Region         string  `json:"region,omitempty" doc:"推断的云端机房地区标签"`
+	CLISessionName string  `json:"cli_session_name,omitempty" doc:"关联的官方命令行会话名称"`
+}
+
+// AccountVerificationGroup 描述按账号聚合的未定位云端实例全自动核对状态、进度与可操作实例清单。
+type AccountVerificationGroup struct {
+	AccountID           string                    `json:"account_id" doc:"所属谷歌账号编号"`
+	AccountAlias        string                    `json:"account_alias,omitempty" doc:"所属账号别名（不含邮箱）"`
+	Status              string                    `json:"status" doc:"自动核对状态：in_flight/verifying/found_running/resolved_clear/resolved_adopted/resolved_stopped/verify_error/needs_attention"`
+	NoticeCount         int                       `json:"notice_count" doc:"本账号合并的待核对或已核对线索条数"`
+	NoticeIDs           []string                  `json:"notice_ids,omitempty" doc:"关联的未定位提示编号列表"`
+	Items               []UnlocatedWinner         `json:"items,omitempty" doc:"可展开查看的未定位线索明细"`
+	ChecksCompleted     int                       `json:"checks_completed" doc:"当前已连续完成的核对次数"`
+	ChecksRequired      int                       `json:"checks_required" doc:"确认无扣费所需的目标核对次数"`
+	LastVerifiedAt      *string                   `json:"last_verified_at,omitempty" doc:"最近一次云端自动核对完成时间（UTC）"`
+	NextRetryAt         *string                   `json:"next_retry_at,omitempty" doc:"下一次计划自动复核时间（UTC）"`
+	VerifyError         string                    `json:"verify_error,omitempty" doc:"最近一次核对失败的脱敏中文原因"`
+	Summary             string                    `json:"summary" doc:"面向用户的明确简体中文核对结论"`
+	DiscoveredInstances []DiscoveredCloudInstance `json:"discovered_instances,omitempty" doc:"核对查明的真实云端运行中实例列表"`
+}
+
+// CloudVerifyStopInstanceRequest 对自动核对定位到的云端运行实例执行一键停机止费的请求体。
+type CloudVerifyStopInstanceRequest struct {
+	Endpoint       string `json:"endpoint" minLength:"1" maxLength:"201" doc:"需要停机止费的云端真实端点标识"`
+	CLISessionName string `json:"cli_session_name,omitempty" maxLength:"128" doc:"可选的官方命令行会话名称"`
+}
+
+// CloudVerifyStopInstanceResult 一键停机止费回执及该账号最新核对分组状态。
+type CloudVerifyStopInstanceResult struct {
+	OK              bool                     `json:"ok" doc:"是否已确认停机止费"`
+	VerifiedStopped bool                     `json:"verified_stopped" doc:"是否已通过停费二次复核确认"`
+	Endpoint        string                   `json:"endpoint" doc:"已停机的云端真实端点标识"`
+	Message         string                   `json:"message" doc:"简体中文操作回执"`
+	Group           AccountVerificationGroup `json:"group" doc:"操作完成后该账号的最新自动核对状态"`
+}
+
+// CloudVerifyAdoptInstanceRequest 将自动核对定位到的云端运行实例一键纳管进显卡池的请求体。
+type CloudVerifyAdoptInstanceRequest struct {
+	Endpoint string `json:"endpoint" minLength:"1" maxLength:"201" doc:"需要纳管进显卡池的云端真实端点标识"`
+}
+
+// CloudVerifyAdoptInstanceResult 一键纳管进显卡池回执及该账号最新核对分组状态。
+type CloudVerifyAdoptInstanceResult struct {
+	OK       bool                     `json:"ok" doc:"是否成功纳管进显卡池"`
+	NodeID   string                   `json:"node_id" doc:"新登记或已在池中的算力节点编号"`
+	Endpoint string                   `json:"endpoint" doc:"已纳管的云端真实端点标识"`
+	Message  string                   `json:"message" doc:"简体中文操作回执"`
+	Group    AccountVerificationGroup `json:"group" doc:"操作完成后该账号的最新自动核对状态"`
+}
+
 // RoundFloat 按指定小数位四舍五入。
 func RoundFloat(val float64, decimals int) float64 {
 	if math.IsNaN(val) || math.IsInf(val, 0) {

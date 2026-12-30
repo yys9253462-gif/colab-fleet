@@ -179,12 +179,14 @@ def resolve_sensevoice_hub(env=None):
     return "ms" if raw in ("ms", "modelscope") else "hf"
 
 def load_asr_engine(mid, whisper, cuda, env=None):
-    """按引擎类型加载语音转写模型；支持 whisper / faster_whisper / sensevoice / qwen3_asr 四路分发。"""
+    """按引擎类型加载语音转写模型；支持 whisper / faster_whisper / sensevoice / qwen3_asr / fun_asr_nano 五路分发。"""
     mode = resolve_asr_mode(whisper, env)
     if mode == "faster_whisper":
         return load_faster_whisper_engine(mid, cuda, env)
     if mode == "qwen3_asr":
         return load_qwen3_asr_engine(mid, cuda)
+    if mode == "fun_asr_nano" and callable(globals().get("load_fun_asr_nano_engine")):
+        return load_fun_asr_nano_engine(mid, cuda)
     device = "cuda:0" if cuda else "cpu"
     if mode == "whisper":
         try:
@@ -196,25 +198,20 @@ def load_asr_engine(mid, whisper, cuda, env=None):
             print(msg, file=sys.stderr, flush=True)
             raise RuntimeError(msg) from exc
         print(f"[语音转写] 正在加载 Whisper 模型 {mid}（设备={device}）...", flush=True)
+        rt_info = globals().get("_ASR_RUNTIME_INFO")
+        if isinstance(rt_info, dict):
+            rt_info.update({"engine": "whisper", "compute_type": "float16" if cuda else "float32", "vad_enabled": False, "vad_status": "none"})
         return pipeline("automatic-speech-recognition", model=mid, device=0 if cuda else -1, torch_dtype=torch.float16 if cuda else torch.float32), None
     hub = resolve_sensevoice_hub(env)
     try:
+        if callable(globals().get("load_sensevoice_with_vad")):
+            return load_sensevoice_with_vad(mid, hub, device)
         from funasr import AutoModel
         from funasr.utils.postprocess_utils import rich_transcription_postprocess
     except ModuleNotFoundError as exc:
-        missing = exc.name or "funasr"
-        msg = f"[语音转写][启动失败] SenseVoice 缺少运行依赖 {missing}，请安装：python3 -m pip install funasr huggingface_hub modelscope"
-        print(msg, file=sys.stderr, flush=True)
-        raise RuntimeError(msg) from exc
-    print(f"[语音转写] 正在加载 SenseVoice 模型 {mid}（下载源 hub={hub}，设备={device}）...", flush=True)
-    try:
-        engine = AutoModel(model=mid, hub=hub, trust_remote_code=False, device=device)
-    except ModuleNotFoundError as exc:
-        missing = exc.name or "huggingface_hub"
-        msg = f"[语音转写][启动失败] SenseVoice 从 hub={hub} 加载模型 {mid} 缺少运行依赖 {missing}，请安装：python3 -m pip install {missing} huggingface_hub modelscope"
-        print(msg, file=sys.stderr, flush=True)
-        raise RuntimeError(msg) from exc
-    return engine, rich_transcription_postprocess
+        msg = f"[语音转写][启动失败] SenseVoice 缺少运行依赖 {exc.name or 'funasr'}，请安装：python3 -m pip install funasr huggingface_hub modelscope"
+        print(msg, file=sys.stderr, flush=True); raise RuntimeError(msg) from exc
+    return AutoModel(model=mid, hub=hub, trust_remote_code=False, device=device), rich_transcription_postprocess
 
 def stamp(seconds, vtt):
     total = max(0, round(seconds * 1000))
@@ -398,6 +395,8 @@ def transcribe_upload(stream, response_format, mid, whisper, engine, postprocess
                         text, chunks = run_faster_whisper_infer(engine, data, SAMPLE_RATE, language=lang or None)
                     elif mode == "qwen3_asr":
                         text, chunks = run_qwen3_asr_infer(engine, data, SAMPLE_RATE, language=lang or None)
+                    elif mode == "fun_asr_nano" and callable(globals().get("run_fun_asr_nano_infer")):
+                        text, chunks = run_fun_asr_nano_infer(engine, data, SAMPLE_RATE, language=lang or None)
                     elif mode == "whisper":
                         w_kw = {"return_timestamps": timed or len(data) > 480000}
                         if lang:
@@ -414,7 +413,8 @@ def transcribe_upload(stream, response_format, mid, whisper, engine, postprocess
                             raise err_type(502, "语音转写模型返回了无效结构")
                         text, chunks = (result.get("text") or "").strip(), result.get("chunks")
                     else:
-                        output = engine.generate(input=data, cache={}, language=lang or "auto", use_itn=True)
+                        sv_fn = globals().get("run_sensevoice_infer")
+                        output = sv_fn(engine, postprocess, data, lang) if callable(sv_fn) else engine.generate(input=data, cache={}, language=lang or "auto", use_itn=True)
                         if output and (not isinstance(output, (list, tuple)) or not isinstance(output[0], dict)):
                             raise err_type(502, "语音转写模型返回了无效结构")
                         text, chunks = (postprocess(output[0].get("text", "")) if output else ""), None
@@ -457,7 +457,7 @@ def serve():
                 except ValueError:
                     pass
             return await call_next(request)
-    app.get("/health")(lambda: {"status": "ok", "model": mid})
+    app.get("/health")(lambda: build_asr_health_payload(mid, whisper, max_concurrent) if callable(globals().get("build_asr_health_payload")) else {"status": "ok", "model": mid})
 
     @app.post("/v1/audio/transcriptions")
     async def asr(file: UploadFile = File(...), model: str = Form(mid), response_format: str = Form("json"), language: str = Form("")):
@@ -471,24 +471,19 @@ def serve():
             raise
         except Exception as exc:
             import traceback
-            traceback.print_exc(file=sys.stderr)
-            sys.stderr.flush()
+            traceback.print_exc(file=sys.stderr); sys.stderr.flush()
             raise HTTPException(500, f"语音转写内部异常（{type(exc).__name__}: {str(exc)[:300]}）") from exc
         finally:
             try:
-                if hasattr(file, "close"):
-                    await file.close()
-            except Exception:
-                pass
+                if hasattr(file, "close"): await file.close()
+            except Exception: pass
             finally:
                 sem.release()
         if fmt in ("srt", "vtt"):
             vtt = fmt == "vtt"
             return PlainTextResponse(subtitle(text, duration, chunks, vtt), media_type="text/vtt" if vtt else "application/x-subrip")
-        if fmt == "text":
-            return PlainTextResponse(text)
-        if fmt == "verbose_json":
-            return verbose_payload(text, duration, chunks, mid, language=lang)
+        if fmt == "text": return PlainTextResponse(text)
+        if fmt == "verbose_json": return verbose_payload(text, duration, chunks, mid, language=lang)
         return {"text": text, "model": mid}
     # 对齐全仓推理引擎隧道隔离基线，严格绑定本机回环地址 127.0.0.1。
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ["PORT"]))

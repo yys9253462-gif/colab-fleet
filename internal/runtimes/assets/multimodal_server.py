@@ -129,6 +129,20 @@ def gen_audio(req: _AudReq) -> Any:
         raise HTTPException(status_code=400, detail=f"当前服务模态为 {MODALITY}，不支持语音合成")
     raw_fmt = req.response_format
     norm_fmt = "wav" if raw_fmt is None or raw_fmt == "" else raw_fmt.strip().lower()
+    want_stream = bool(getattr(req, "stream", False))
+    if want_stream:
+        if norm_fmt not in {"wav", "pcm"}:
+            raise HTTPException(status_code=422, detail="流式音频仅支持 response_format=wav 或 pcm")
+        stream_fn = globals().get("_create_audio_streaming_response")
+        if callable(stream_fn):
+            try:
+                return stream_fn(req, norm_fmt)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                err_text = f"{type(exc).__name__}: {str(exc)[:400]}"
+                print(f"[星穹多模态] 音频流式推理异常：{err_text}", flush=True)
+                return JSONResponse(status_code=500, content={"error": {"message": err_text}})
     if norm_fmt != "wav":
         raise HTTPException(status_code=422, detail="该内置音频运行时仅支持 response_format=wav")
     try:
@@ -212,6 +226,8 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
     _validate_audio_request(kind, req, req_steps, has_ref, has_custom_voice)
     if ref_path is None and has_ref:
         ref_path = _reference_wav_path(req)
+    if kind == "acestep15_xl_turbo_diffusers" and callable(globals().get("_run_acestep_diffusers_infer")):
+        return _run_acestep_diffusers_infer(pipe, req, req_steps)
     l4_audio_fn = globals().get("_run_l4_audio_flagship_inner")
     if callable(l4_audio_fn):
         l4_out = l4_audio_fn(pipe, kind, req, req_steps, ref_path, ref_text)
@@ -345,10 +361,12 @@ def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Opti
             lyrics_text = raw_text
         else:
             lyrics_text = f"[verse]\n{raw_text}"
+        raw_dur = getattr(req, "audio_duration", None) or getattr(req, "duration", None)
+        eff_dur = max(5.0, min(240.0, float(raw_dur))) if raw_dur is not None else 30.0
         music_kw: Dict[str, Any] = {
             "prompt": music_prompt,
             "lyrics": lyrics_text,
-            "audio_duration": 30.0,
+            "audio_duration": eff_dur,
             "output": "audios",
         }
         if req_steps is not None:

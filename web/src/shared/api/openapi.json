@@ -634,6 +634,93 @@
         },
         "type": "object"
       },
+      "AccountVerificationGroup": {
+        "additionalProperties": false,
+        "properties": {
+          "account_alias": {
+            "description": "所属账号别名（不含邮箱）",
+            "type": "string"
+          },
+          "account_id": {
+            "description": "所属谷歌账号编号",
+            "type": "string"
+          },
+          "checks_completed": {
+            "description": "当前已连续完成的核对次数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "checks_required": {
+            "description": "确认无扣费所需的目标核对次数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "discovered_instances": {
+            "description": "核对查明的真实云端运行中实例列表",
+            "items": {
+              "$ref": "#/components/schemas/DiscoveredCloudInstance"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "items": {
+            "description": "可展开查看的未定位线索明细",
+            "items": {
+              "$ref": "#/components/schemas/UnlocatedWinner"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "last_verified_at": {
+            "description": "最近一次云端自动核对完成时间（UTC）",
+            "type": "string"
+          },
+          "next_retry_at": {
+            "description": "下一次计划自动复核时间（UTC）",
+            "type": "string"
+          },
+          "notice_count": {
+            "description": "本账号合并的待核对或已核对线索条数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "notice_ids": {
+            "description": "关联的未定位提示编号列表",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "自动核对状态：in_flight/verifying/found_running/resolved_clear/resolved_adopted/resolved_stopped/verify_error/needs_attention",
+            "type": "string"
+          },
+          "summary": {
+            "description": "面向用户的明确简体中文核对结论",
+            "type": "string"
+          },
+          "verify_error": {
+            "description": "最近一次核对失败的脱敏中文原因",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "status",
+          "notice_count",
+          "checks_completed",
+          "checks_required",
+          "summary"
+        ],
+        "type": "object"
+      },
       "AcknowledgeWinnerOutputBody": {
         "additionalProperties": false,
         "properties": {
@@ -1798,6 +1885,107 @@
         },
         "type": "object"
       },
+      "CloudVerifyAdoptInstanceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "description": "需要纳管进显卡池的云端真实端点标识",
+            "maxLength": 201,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "CloudVerifyAdoptInstanceResult": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "description": "已纳管的云端真实端点标识",
+            "type": "string"
+          },
+          "group": {
+            "$ref": "#/components/schemas/AccountVerificationGroup",
+            "description": "操作完成后该账号的最新自动核对状态"
+          },
+          "message": {
+            "description": "简体中文操作回执",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "新登记或已在池中的算力节点编号",
+            "type": "string"
+          },
+          "ok": {
+            "description": "是否成功纳管进显卡池",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "node_id",
+          "endpoint",
+          "message",
+          "group"
+        ],
+        "type": "object"
+      },
+      "CloudVerifyStopInstanceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "cli_session_name": {
+            "description": "可选的官方命令行会话名称",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "需要停机止费的云端真实端点标识",
+            "maxLength": 201,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "CloudVerifyStopInstanceResult": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "description": "已停机的云端真实端点标识",
+            "type": "string"
+          },
+          "group": {
+            "$ref": "#/components/schemas/AccountVerificationGroup",
+            "description": "操作完成后该账号的最新自动核对状态"
+          },
+          "message": {
+            "description": "简体中文操作回执",
+            "type": "string"
+          },
+          "ok": {
+            "description": "是否已确认停机止费",
+            "type": "boolean"
+          },
+          "verified_stopped": {
+            "description": "是否已通过停费二次复核确认",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "verified_stopped",
+          "endpoint",
+          "message",
+          "group"
+        ],
+        "type": "object"
+      },
       "ConfirmBatchExpiryOutputBody": {
         "additionalProperties": false,
         "properties": {
@@ -2841,6 +3029,44 @@
           "protected_active_count",
           "remaining_count",
           "message"
+        ],
+        "type": "object"
+      },
+      "DiscoveredCloudInstance": {
+        "additionalProperties": false,
+        "properties": {
+          "cli_session_name": {
+            "description": "关联的官方命令行会话名称",
+            "type": "string"
+          },
+          "cu_per_hour": {
+            "description": "每小时算力消耗速率（CU/h）",
+            "format": "double",
+            "type": "number"
+          },
+          "endpoint": {
+            "description": "云端真实运行时端点标识",
+            "type": "string"
+          },
+          "gpu_type": {
+            "description": "识别到的显卡型号档位",
+            "type": "string"
+          },
+          "region": {
+            "description": "推断的云端机房地区标签",
+            "type": "string"
+          },
+          "vram_total_gb": {
+            "description": "显卡总显存容量（GB）",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "endpoint",
+          "gpu_type",
+          "vram_total_gb",
+          "cu_per_hour"
         ],
         "type": "object"
       },
@@ -4733,6 +4959,16 @@
       "ListNodesOutputBody": {
         "additionalProperties": false,
         "properties": {
+          "cloud_verifications": {
+            "description": "按账号聚合的云端实例全自动核对状态与待处理实例",
+            "items": {
+              "$ref": "#/components/schemas/AccountVerificationGroup"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "items": {
             "description": "显卡池节点列表",
             "items": {
@@ -4753,7 +4989,7 @@
             "type": "integer"
           },
           "unlocated_winners": {
-            "description": "未完成登记的胜卡端点，不计为在用节点",
+            "description": "未完成登记的胜卡端点（兼容旧字段），不计为在用节点",
             "items": {
               "$ref": "#/components/schemas/UnlocatedWinner"
             },
@@ -9549,6 +9785,10 @@
           "source_type": {
             "description": "告警来源类型",
             "type": "string"
+          },
+          "verify_status": {
+            "description": "当前后台自动核对状态（只读透传，保持旧列表契约向后兼容）",
+            "type": "string"
           }
         },
         "required": [
@@ -9818,6 +10058,11 @@
             "description": "可选 Strata 低内存专家映射模式（auto/on/off）",
             "type": "string"
           },
+          "max_num_seqs": {
+            "description": "可选最大并发流式路数（用于 SGLang Omni 等并发音频模型动态显存重算）",
+            "format": "int64",
+            "type": "integer"
+          },
           "model_id": {
             "description": "本次部署实际使用的模型仓库",
             "type": "string"
@@ -9826,6 +10071,10 @@
             "description": "模型参数量（单位：十亿；未传时按配方回填或默认 14）",
             "format": "double",
             "type": "number"
+          },
+          "quant_tag": {
+            "description": "可选量化与加速路线标签（用于视频/图像/音频量化路线显存与磁盘动态联动）",
+            "type": "string"
           },
           "quantization": {
             "description": "量化精度（fp16/bf16/fp8/int8/int4/gguf_q4；未传时按配方回填或默认 int8）",
@@ -14422,6 +14671,185 @@
         ]
       }
     },
+    "/api/pool/cloud-verifications/{account_id}/adopt-instance": {
+      "post": {
+        "operationId": "post-pool-cloud-verification-adopt-instance",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "目标谷歌账号编号",
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "description": "目标谷歌账号编号",
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudVerifyAdoptInstanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudVerifyAdoptInstanceResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "将自动核对发现的云端运行中实例一键纳管进显卡池",
+        "tags": [
+          "显卡池"
+        ]
+      }
+    },
+    "/api/pool/cloud-verifications/{account_id}/recheck": {
+      "post": {
+        "operationId": "post-pool-cloud-verification-recheck",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "目标谷歌账号编号",
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "description": "目标谷歌账号编号",
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountVerificationGroup"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "立即打破退避并执行指定账号一次去重云端自动核对",
+        "tags": [
+          "显卡池"
+        ]
+      }
+    },
+    "/api/pool/cloud-verifications/{account_id}/stop-instance": {
+      "post": {
+        "operationId": "post-pool-cloud-verification-stop-instance",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "目标谷歌账号编号",
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "description": "目标谷歌账号编号",
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudVerifyStopInstanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloudVerifyStopInstanceResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "对自动核对发现的云端未入池计费实例执行一键双查停机止费",
+        "tags": [
+          "显卡池"
+        ]
+      }
+    },
     "/api/pool/nodes": {
       "get": {
         "operationId": "get-pool-nodes",
@@ -16699,7 +17127,7 @@
             "description": "Error"
           }
         },
-        "summary": "获取 125 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+        "summary": "获取 136 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
         "tags": [
           "配方广场"
         ]
@@ -17903,6 +18331,27 @@
             "schema": {
               "description": "量化精度（留空则自动回填或使用默认 int8）",
               "type": "string"
+            }
+          },
+          {
+            "description": "可选量化与加速路线标签（用于视频/图像/音频路线联动）",
+            "explode": false,
+            "in": "query",
+            "name": "quant_tag",
+            "schema": {
+              "description": "可选量化与加速路线标签（用于视频/图像/音频路线联动）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选最大并发流式路数（用于音频并发显存重算）",
+            "explode": false,
+            "in": "query",
+            "name": "max_num_seqs",
+            "schema": {
+              "description": "可选最大并发流式路数（用于音频并发显存重算）",
+              "format": "int64",
+              "type": "integer"
             }
           },
           {

@@ -35,11 +35,17 @@ import {
   RAM_SAFE_FRACTION,
   VRAM_SAFE_FRACTION,
   calcMinVramGbForRacer,
+  describeAudioAcceleration,
+  describeImageAcceleration,
+  describeVideoAcceleration,
   describeVllmAcceleration,
   evaluateRamGuard,
   evaluateVramGuard,
   formatAdvancedOptionLabel,
   formatQuantLabel,
+  isAudioRecipe,
+  isDiffusersImageRecipe,
+  isDiffusersVideoRecipe,
   isStrataRecipe,
   isVllmRecipe,
   lookupTypicalRamGbForGpu,
@@ -180,7 +186,63 @@ const uncensoredLoraEnabled = computed({
 });
 const VLLM_ACCEL_PARAM_KEYS = new Set(["kv_cache_dtype", "spec_mode", "spec_draft_n_max", "flashinfer_autotune", "vision_mode"]);
 const STRATA_CONFIG_PARAM_KEYS = new Set(["low_ram_mode", "kv_cache_type", "spec_mode"]);
+// L4 生图加速引擎卡片优先展示的核心控制项（仅渲染当前配方实际声明支持的字段）
+const IMAGE_ACCEL_PARAM_ORDER = [
+  "quant_tag",
+  "sage_attention",
+  "teacache",
+  "torch_compile",
+  "vae_tiling",
+  "encoder_offload",
+  "fast_fp8_matmul",
+  "prompt_upsampler"
+] as const;
+const IMAGE_ACCEL_PARAM_KEYS = new Set<string>(IMAGE_ACCEL_PARAM_ORDER);
+// L4 视频加速引擎卡片优先展示的核心控制项（仅渲染当前配方实际声明支持的字段）
+const VIDEO_ACCEL_PARAM_ORDER = [
+  "quant_tag",
+  "sage_attention",
+  "teacache",
+  "vae_tiling",
+  "encoder_offload",
+  "fast_fp8_matmul",
+  "torch_compile"
+] as const;
+const VIDEO_ACCEL_PARAM_KEYS = new Set<string>(VIDEO_ACCEL_PARAM_ORDER);
+// L4 语音并发与流式引擎卡片优先展示的核心控制项（仅渲染当前配方实际声明支持的字段）
+const AUDIO_ACCEL_PARAM_ORDER = [
+  "quantization",
+  "quant_tag",
+  "compute_type",
+  "max_num_seqs",
+  "stream_chunked"
+] as const;
+const AUDIO_ACCEL_PARAM_KEYS = new Set<string>(AUDIO_ACCEL_PARAM_ORDER);
+const IMAGE_PARAM_FALLBACK_LABELS: Record<string, string> = {
+  quant_tag: "量化与加速路线",
+  quantization: "量化精度档位",
+  sage_attention: "注意力加速（SageAttention）",
+  teacache: "步间特征缓存（TeaCache）",
+  torch_compile: "计算图编译优化（torch.compile）",
+  vae_tiling: "解码分块防爆显存（VAE 分块）",
+  encoder_offload: "文本编码器分时卸载",
+  fast_fp8_matmul: "快速 FP8 矩阵乘加速",
+  prompt_upsampler: "内置提示词扩写器",
+  guidance_scale: "引导系数（CFG）",
+  max_num_seqs: "最大并发路数（max_num_seqs）",
+  compute_type: "转写计算精度（compute_type）",
+  stream_chunked: "分块实时流式（stream_chunked）"
+};
 const isStrata = computed(() => typeof isStrataRecipe === "function" && isStrataRecipe(props.recipe));
+const isDiffusersImage = computed(
+  () => typeof isDiffusersImageRecipe === "function" && isDiffusersImageRecipe(props.recipe)
+);
+const isDiffusersVideo = computed(
+  () => typeof isDiffusersVideoRecipe === "function" && isDiffusersVideoRecipe(props.recipe)
+);
+const isAudio = computed(
+  () => typeof isAudioRecipe === "function" && isAudioRecipe(props.recipe)
+);
 const strataConfigParams = computed(() =>
   isStrata.value ? extractedParams.value.filter((p) => STRATA_CONFIG_PARAM_KEYS.has(p.key)) : []
 );
@@ -190,6 +252,62 @@ const vllmAccelParams = computed(() =>
 const vllmAccelSummary = computed(() =>
   describeVllmAcceleration(props.recipe, formParams, chosenNode.value?.gpu_type || props.recipe?.default_gpu)
 );
+const imageAccelParams = computed(() => {
+  if (!isDiffusersImage.value) return [];
+  const byKey = new Map(extractedParams.value.map((p) => [p.key, p]));
+  const ordered: ExtractedParam[] = [];
+  for (const key of IMAGE_ACCEL_PARAM_ORDER) {
+    const found = byKey.get(key);
+    if (found) ordered.push(found);
+  }
+  return ordered;
+});
+const imageAccelSummary = computed(() =>
+  typeof describeImageAcceleration === "function"
+    ? describeImageAcceleration(props.recipe, formParams, chosenNode.value?.gpu_type || props.recipe?.default_gpu)
+    : null
+);
+const videoAccelParams = computed(() => {
+  if (!isDiffusersVideo.value) return [];
+  const byKey = new Map(extractedParams.value.map((p) => [p.key, p]));
+  const ordered: ExtractedParam[] = [];
+  for (const key of VIDEO_ACCEL_PARAM_ORDER) {
+    const found = byKey.get(key);
+    if (found) ordered.push(found);
+  }
+  return ordered;
+});
+const videoAccelSummary = computed(() =>
+  typeof describeVideoAcceleration === "function"
+    ? describeVideoAcceleration(props.recipe, formParams, chosenNode.value?.gpu_type || props.recipe?.default_gpu)
+    : null
+);
+const audioAccelParams = computed(() => {
+  if (!isAudio.value) return [];
+  const byKey = new Map(extractedParams.value.map((p) => [p.key, p]));
+  const ordered: ExtractedParam[] = [];
+  for (const key of AUDIO_ACCEL_PARAM_ORDER) {
+    const found = byKey.get(key);
+    if (found) ordered.push(found);
+  }
+  return ordered;
+});
+const audioAccelSummary = computed(() =>
+  typeof describeAudioAcceleration === "function"
+    ? describeAudioAcceleration(props.recipe, formParams, chosenNode.value?.gpu_type || props.recipe?.default_gpu)
+    : null
+);
+const showTopQuantParam = computed(() => {
+  if (!quantParam.value) return false;
+  const key = quantParam.value.key;
+  if (isDiffusersImage.value && key === "quant_tag") return false;
+  if (isDiffusersVideo.value && key === "quant_tag") return false;
+  if (isAudio.value && (key === "quant_tag" || key === "quantization")) return false;
+  return true;
+});
+function imageParamLabel(param: ExtractedParam): string {
+  return param.label || IMAGE_PARAM_FALLBACK_LABELS[param.key] || param.key;
+}
 const otherParams = computed(() =>
   extractedParams.value.filter(
     (p) =>
@@ -197,7 +315,10 @@ const otherParams = computed(() =>
       p.key !== contextParam.value?.key &&
       p.key !== "uncensored_lora" &&
       !(isVllmRecipe(props.recipe) && VLLM_ACCEL_PARAM_KEYS.has(p.key)) &&
-      !(isStrata.value && STRATA_CONFIG_PARAM_KEYS.has(p.key))
+      !(isStrata.value && STRATA_CONFIG_PARAM_KEYS.has(p.key)) &&
+      !(isDiffusersImage.value && IMAGE_ACCEL_PARAM_KEYS.has(p.key)) &&
+      !(isDiffusersVideo.value && VIDEO_ACCEL_PARAM_KEYS.has(p.key)) &&
+      !(isAudio.value && AUDIO_ACCEL_PARAM_KEYS.has(p.key))
   )
 );
 
@@ -207,18 +328,29 @@ const estimateRequest = computed(() => {
   const gpuLayersRaw = Number(formParams.gpu_layers ?? formParams.n_gpu_layers ?? formParams.ngl);
   const framesRaw = Number(formParams.frames ?? formParams.num_frames);
   const memUtilRaw = Number(formParams.gpu_memory_utilization);
+  const maxNumSeqsRaw = Number(formParams.max_num_seqs);
   const resolutionRaw = String(formParams.resolution ?? "").trim();
   const kvCacheDtypeRaw = String(formParams.kv_cache_dtype ?? "").trim().toLowerCase();
   const visionModeRaw = String(formParams.vision_mode ?? "").trim().toLowerCase();
   const lowRamModeRaw = String(formParams.low_ram_mode ?? "").trim().toLowerCase();
-  return {
+  const quantTagRaw = String(formParams.quant_tag ?? "").trim();
+  const computeTypeRaw = String(formParams.compute_type ?? "").trim();
+  const quantValueRaw = quantParam.value
+    ? String(formParams[quantParam.value.key] || "").trim()
+    : quantTagRaw || String(formParams.quantization || "").trim() || computeTypeRaw;
+  const payload: Partial<components["schemas"]["VRAMMatrixRequest"]> & {
+    max_num_seqs?: number;
+    quant_tag?: string;
+  } = {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
-    quantization: quantParam.value ? String(formParams[quantParam.value.key] || "") || undefined : undefined,
+    quantization: quantValueRaw || undefined,
     context_length: contextParam.value ? Number(formParams[contextParam.value.key]) || undefined : undefined,
     ...(Number.isFinite(gpuLayersRaw) && gpuLayersRaw > 0 ? { gpu_layers: Math.round(gpuLayersRaw) } : {}),
     ...(Number.isFinite(framesRaw) && framesRaw > 0 ? { frames: Math.round(framesRaw) } : {}),
     ...(Number.isFinite(memUtilRaw) && memUtilRaw > 0.05 && memUtilRaw <= 0.99 ? { gpu_memory_utilization: memUtilRaw } : {}),
+    ...(Number.isFinite(maxNumSeqsRaw) && maxNumSeqsRaw > 0 ? { max_num_seqs: Math.round(maxNumSeqsRaw) } : {}),
+    ...(quantTagRaw ? { quant_tag: quantTagRaw } : {}),
     ...(kvCacheDtypeRaw ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
@@ -226,6 +358,7 @@ const estimateRequest = computed(() => {
     ...(lowRamModeRaw === "auto" || lowRamModeRaw === "on" || lowRamModeRaw === "off" ? { low_ram_mode: lowRamModeRaw } : {}),
     include_node_capacity: true
   };
+  return payload;
 });
 const { result: estimate, updatedAt: estimateUpdatedAt, requestedAt: estimateRequestedAt, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
 const capacityById = computed(
@@ -686,6 +819,171 @@ watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
   }
 });
 
+function parseValidPort(value: unknown): number | null {
+  if (typeof value === "boolean" || value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+}
+
+function defaultPortForRecipe(recipe: RecipeOut | null, paramsList: ExtractedParam[]): number {
+  for (const key of ["port", "service_port"]) {
+    const param = paramsList.find((p) => p.key === key);
+    const fromParam = parseValidPort(param?.default);
+    if (fromParam !== null) return fromParam;
+  }
+  const wf = recipe?.workflow_json;
+  if (wf && typeof wf === "object") {
+    const fromWf = parseValidPort(wf.port) ?? parseValidPort(wf.service_port);
+    if (fromWf !== null) return fromWf;
+  }
+  const proto = String(wf?.gateway_protocol || "").trim().toLowerCase();
+  const engine = String(wf?.engine || "").trim().toLowerCase();
+  const cat = String(recipe?.category || "").trim().toLowerCase();
+  if (proto === "image-generations" || engine === "diffusers-image" || cat === "image") return 8188;
+  if (proto === "video-generations" || engine === "diffusers-video" || cat === "video") return 8200;
+  if (
+    proto === "audio" ||
+    proto === "audio-speech" ||
+    proto === "audio-transcriptions" ||
+    engine === "tts-server" ||
+    engine === "transformers-audio" ||
+    cat === "audio"
+  ) {
+    return 8090;
+  }
+  return 8000;
+}
+
+function extractActiveDeploymentPort(dep: RecipeDeploymentOut): number | null {
+  const params = dep.params && typeof dep.params === "object" ? dep.params : null;
+  if (params) {
+    const fromParams = parseValidPort(params.port) ?? parseValidPort(params.service_port);
+    if (fromParams !== null) return fromParams;
+  }
+  const rawUrl = String(dep.access_url || "").trim();
+  if (rawUrl) {
+    const m = rawUrl.match(/^https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(?:[/?#]|$)/i);
+    if (m) {
+      const fromUrl = parseValidPort(m[1]);
+      if (fromUrl !== null) return fromUrl;
+    }
+  }
+  const proto = String(dep.gateway_access?.protocol || dep.tuning_protocol || "").trim().toLowerCase();
+  const engine = String(dep.engine_type || "").trim().toLowerCase();
+  if (proto === "image-generations" || engine === "diffusers-image") return 8188;
+  if (proto === "video-generations" || engine === "diffusers-video") return 8200;
+  if (
+    proto === "audio" ||
+    proto === "audio-speech" ||
+    proto === "audio-transcriptions" ||
+    engine === "tts-server" ||
+    engine === "transformers-audio"
+  ) {
+    return 8090;
+  }
+  return 8000;
+}
+
+function pickFirstAvailablePort(basePort: number, occupied: Set<number>): number {
+  let candidate = basePort;
+  while (occupied.has(candidate) && candidate < 65535) {
+    candidate += 1;
+  }
+  if (!occupied.has(candidate)) return candidate;
+  for (let p = 1024; p < basePort; p += 1) {
+    if (!occupied.has(p)) return p;
+  }
+  return basePort;
+}
+
+const portParamKey = computed<"port" | "service_port">(() => {
+  if (extractedParams.value.some((p) => p.key === "port")) return "port";
+  if (extractedParams.value.some((p) => p.key === "service_port")) return "service_port";
+  const wf = props.recipe?.workflow_json;
+  if (wf && typeof wf === "object" && parseValidPort(wf.service_port) !== null && parseValidPort(wf.port) === null) {
+    return "service_port";
+  }
+  return "port";
+});
+const hasExplicitPortParam = computed(() =>
+  extractedParams.value.some((p) => p.key === "port" || p.key === "service_port")
+);
+const recipeDefaultPort = computed(() => defaultPortForRecipe(props.recipe, extractedParams.value));
+
+// 按目标节点汇总活跃部署（排除已停服/失败）已占用的服务端口集合，口径与后端端口冲突护栏完全一致
+const activeOccupiedPortsByNode = computed(() => {
+  const byNode = new Map<string, Set<number>>();
+  const nodeModeById = new Map<string, string>(props.nodes.map((n) => [n.id, n.mode || ""]));
+  for (const dep of props.activeDeployments) {
+    const st = (dep.status || "").toLowerCase();
+    if (st === "stopped" || st === "failed") continue;
+    const nodeMode = nodeModeById.get(dep.node_id) || "";
+    if (nodeMode && dep.mode && dep.mode !== nodeMode) continue;
+    const port = extractActiveDeploymentPort(dep);
+    if (port === null) continue;
+    const set = byNode.get(dep.node_id) || new Set<number>();
+    set.add(port);
+    byNode.set(dep.node_id, set);
+  }
+  return byNode;
+});
+
+const chosenNodeOccupiedPorts = computed<Set<number>>(() => {
+  if (!selectedNodeId.value) return new Set<number>();
+  return activeOccupiedPortsByNode.value.get(selectedNodeId.value) ?? new Set<number>();
+});
+
+const portManuallyEdited = ref(false);
+let applyingAutoPort = false;
+let resettingFormParams = false;
+const autoPortAvoidance = ref<{ defaultPort: number; assignedPort: number; occupiedPorts: number[] } | null>(null);
+
+function syncAutoPortAvoidance(): void {
+  if (!props.open || !props.recipe || deployResult.value) return;
+  if (portManuallyEdited.value) {
+    autoPortAvoidance.value = null;
+    return;
+  }
+  const basePort = recipeDefaultPort.value;
+  const key = portParamKey.value;
+  const willReplace = Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace";
+  const occupied = chosenNodeOccupiedPorts.value;
+  const needsAvoid = !willReplace && occupied.size > 0 && occupied.has(basePort);
+  const targetPort = needsAvoid ? pickFirstAvailablePort(basePort, occupied) : basePort;
+  const avoided = needsAvoid && targetPort !== basePort;
+
+  applyingAutoPort = true;
+  try {
+    if (avoided) {
+      formParams[key] = targetPort;
+      if (key === "port" && Object.prototype.hasOwnProperty.call(formParams, "service_port")) {
+        formParams.service_port = targetPort;
+      } else if (key === "service_port" && Object.prototype.hasOwnProperty.call(formParams, "port")) {
+        formParams.port = targetPort;
+      }
+      autoPortAvoidance.value = {
+        defaultPort: basePort,
+        assignedPort: targetPort,
+        occupiedPorts: Array.from(occupied).sort((a, b) => a - b)
+      };
+    } else {
+      if (hasExplicitPortParam.value) {
+        formParams[key] = basePort;
+        if (key === "port" && Object.prototype.hasOwnProperty.call(formParams, "service_port")) {
+          formParams.service_port = basePort;
+        } else if (key === "service_port" && Object.prototype.hasOwnProperty.call(formParams, "port")) {
+          formParams.port = basePort;
+        }
+      } else {
+        delete formParams[key];
+      }
+      autoPortAvoidance.value = null;
+    }
+  } finally {
+    applyingAutoPort = false;
+  }
+}
+
 watch(
   () => [props.open, props.recipe?.id] as const,
   ([isOpen], _prev, onCleanup) => {
@@ -718,20 +1016,49 @@ watch(
     } else {
       savedHfTokenInfo.value = { hasToken: false, masked: "", hasEnv: false };
     }
-    for (const k of Object.keys(formParams)) delete formParams[k];
-    for (const p of extractedParams.value) {
-      if (p.type === "boolean") {
-        formParams[p.key] = p.default === true || p.default === "true" || p.default === "1";
-      } else if (p.default !== undefined && p.default !== null) {
-        formParams[p.key] = p.default;
+    resettingFormParams = true;
+    try {
+      for (const k of Object.keys(formParams)) delete formParams[k];
+      for (const p of extractedParams.value) {
+        if (p.type === "boolean") {
+          formParams[p.key] = p.default === true || p.default === "true" || p.default === "1";
+        } else if (p.default !== undefined && p.default !== null) {
+          formParams[p.key] = p.default;
+        }
       }
+      portManuallyEdited.value = false;
+      autoPortAvoidance.value = null;
+    } finally {
+      resettingFormParams = false;
     }
     selectedNodeId.value = props.preferredNodeId || "";
     hasExplicitTarget = Boolean(selectedNodeId.value);
     mustReselectNode.value = false;
     strategyInitializedNodeId = "";
+    syncAutoPortAvoidance();
   },
   { immediate: true }
+);
+
+// 监听用户手动修改端口：绝不覆盖用户主动输入的自定义端口号
+watch(
+  () => [formParams.port, formParams.service_port] as const,
+  (nextVal, prevVal) => {
+    if (!props.open || !props.recipe || applyingAutoPort || resettingFormParams) return;
+    if (prevVal && nextVal[0] === prevVal[0] && nextVal[1] === prevVal[1]) return;
+    portManuallyEdited.value = true;
+    autoPortAvoidance.value = null;
+  },
+  { flush: "sync" }
+);
+
+// 切换目标节点、混部/替换策略或节点活跃部署变化时自动避让已占端口
+watch(
+  [selectedNodeId, busyStrategy, chosenNodeBusyModel, chosenNodeOccupiedPorts],
+  () => {
+    syncAutoPortAvoidance();
+  },
+  { flush: "sync" }
 );
 
 // 和服务端 resolveModelName 保持一致，允许在高级参数中修改实际模型标识。
@@ -804,6 +1131,63 @@ function switchToLowRamMode(): void {
   formParams.low_ram_mode = "on";
   deployError.value = "";
 }
+
+function applyRecommendedImageSteps(): void {
+  const rec = imageAccelSummary.value?.recommendedSteps;
+  if (typeof rec === "number" && rec > 0) {
+    formParams.steps = rec;
+  }
+}
+
+function applyRecommendedVideoSteps(): void {
+  const rec = videoAccelSummary.value?.recommendedSteps;
+  if (typeof rec === "number" && rec > 0) {
+    formParams.steps = rec;
+  }
+}
+
+// 切换生图或视频 quant_tag 路线时联动同步建议步数（仅在用户尚未手改自定义步数时自动更新，避免覆盖手工输入）
+watch(
+  () => formParams.quant_tag,
+  (nextQuant, prevQuant) => {
+    if (!props.open || !props.recipe) return;
+    const nextStr = String(nextQuant ?? "").trim();
+    const prevStr = String(prevQuant ?? "").trim();
+    if (!nextStr || !prevStr || nextStr === prevStr) return;
+    const gpu = chosenNode.value?.gpu_type || props.recipe.default_gpu;
+    if (isDiffusersImage.value && typeof describeImageAcceleration === "function") {
+      const prevSummary = describeImageAcceleration(props.recipe, { ...formParams, quant_tag: prevStr }, gpu);
+      const nextSummary = describeImageAcceleration(props.recipe, { ...formParams, quant_tag: nextStr }, gpu);
+      const nextSteps = nextSummary?.recommendedSteps;
+      const prevSteps = prevSummary?.recommendedSteps ?? Number(props.recipe.workflow_json?.steps ?? 0);
+      const curSteps = Number(formParams.steps ?? 0);
+      if (
+        typeof nextSteps === "number" &&
+        nextSteps > 0 &&
+        extractedParams.value.some((p) => p.key === "steps") &&
+        (!curSteps || curSteps === prevSteps)
+      ) {
+        formParams.steps = nextSteps;
+      }
+      return;
+    }
+    if (isDiffusersVideo.value && typeof describeVideoAcceleration === "function") {
+      const prevSummary = describeVideoAcceleration(props.recipe, { ...formParams, quant_tag: prevStr }, gpu);
+      const nextSummary = describeVideoAcceleration(props.recipe, { ...formParams, quant_tag: nextStr }, gpu);
+      const nextSteps = nextSummary?.recommendedSteps;
+      const prevSteps = prevSummary?.recommendedSteps ?? Number(props.recipe.workflow_json?.steps ?? 0);
+      const curSteps = Number(formParams.steps ?? 0);
+      if (
+        typeof nextSteps === "number" &&
+        nextSteps > 0 &&
+        extractedParams.value.some((p) => p.key === "steps") &&
+        (!curSteps || curSteps === prevSteps)
+      ) {
+        formParams.steps = nextSteps;
+      }
+    }
+  }
+);
 
 async function handleSubmit(): Promise<void> {
   if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value || ramBlocked.value || coexistBlockedByExclusive.value || blockedByKey.value) return;
@@ -1050,6 +1434,14 @@ function goRacer(): void {
             <input v-model="confirmReplaceBusy" type="checkbox" class="h-4 w-4 accent-amber-600" />
             <span>我已知晓并确认自动停用该卡上的旧模型以腾出显存</span>
           </label>
+          <div
+            v-if="autoPortAvoidance && busyStrategy === 'coexist'"
+            data-testid="auto-port-avoidance-notice"
+            class="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-[11px] text-emerald-900 dark:text-emerald-200"
+          >
+            <span class="rounded-md bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">端口自动避让</span>
+            <span>同卡混部已自动避让已占端口，当前分配端口 <strong class="font-mono">{{ autoPortAvoidance.assignedPort }}</strong>（默认 <code class="font-mono">{{ autoPortAvoidance.defaultPort }}</code> 已占用）</span>
+          </div>
         </div>
 
         <!-- 显存评估与可视化分段进度条（含 92% 红线刻度） -->
@@ -1200,6 +1592,14 @@ function goRacer(): void {
           <input v-model="confirmLockedNode" type="checkbox" class="h-4 w-4 accent-amber-600" />
           <span>该显卡正被「{{ chosenNodeLockHolder }}」独占使用，我确认仍要部署（可能与其争抢显存）</span>
         </label>
+        <div
+          v-if="autoPortAvoidance && (!chosenNodeBusyModel || busyStrategy !== 'coexist')"
+          data-testid="auto-port-avoidance-notice"
+          class="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-900 dark:text-emerald-200"
+        >
+          <span class="rounded-md bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">端口自动避让</span>
+          <span>同卡混部已自动避让已占端口，当前分配端口 <strong class="font-mono">{{ autoPortAvoidance.assignedPort }}</strong>（默认 <code class="font-mono">{{ autoPortAvoidance.defaultPort }}</code> 已占用）</span>
+        </div>
 
         <!-- 承载节点来源与磁盘预算提示条（自有主机取消 195 GB 云盘红线误判与计费焦虑） -->
         <div
@@ -1342,8 +1742,8 @@ function goRacer(): void {
           </label>
         </div>
 
-        <div v-if="quantParam || contextParam" class="inference-options grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label v-if="quantParam" class="block space-y-1.5">
+        <div v-if="showTopQuantParam || contextParam" class="inference-options grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label v-if="showTopQuantParam && quantParam" class="block space-y-1.5">
             <span class="font-medium text-nexus-text">{{ quantParam.label || "模型精度与量化档位" }}</span>
             <select
               v-if="quantParam.options && quantParam.options.length > 0"
@@ -1374,6 +1774,266 @@ function goRacer(): void {
                 {{ ctx.label }}
               </button>
             </div>
+          </div>
+        </div>
+
+        <div
+          v-if="imageAccelSummary"
+          data-testid="image-accel-section"
+          class="space-y-2.5 rounded-xl border border-violet-500/30 bg-violet-500/5 px-3.5 py-3 text-[11px]"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+              <Zap class="h-3.5 w-3.5 text-violet-500" />
+              L4 生图加速引擎
+            </span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-for="b in imageAccelSummary.badges"
+                :key="b.label"
+                class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  b.tone === 'emerald'
+                    ? 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                    : b.tone === 'sky'
+                    ? 'bg-sky-500/12 text-sky-800 dark:text-sky-300'
+                    : b.tone === 'amber'
+                    ? 'bg-amber-500/15 text-amber-900 dark:text-amber-300'
+                    : b.tone === 'rose'
+                    ? 'bg-rose-500/15 text-rose-800 dark:text-rose-300'
+                    : 'bg-slate-500/12 text-slate-700 dark:text-slate-300'
+                "
+              >{{ b.label }}</span>
+            </div>
+          </div>
+          <div
+            v-if="imageAccelSummary.stepHint"
+            data-testid="image-step-hint"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-500/20 bg-violet-500/8 px-2.5 py-1.5 text-nexus-text"
+          >
+            <span class="leading-relaxed">{{ imageAccelSummary.stepHint }}</span>
+            <button
+              v-if="
+                imageAccelSummary.recommendedSteps &&
+                extractedParams.some((p) => p.key === 'steps') &&
+                Number(formParams.steps) !== imageAccelSummary.recommendedSteps
+              "
+              type="button"
+              class="shrink-0 rounded-md bg-violet-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-violet-500"
+              @click="applyRecommendedImageSteps"
+            >
+              套用 {{ imageAccelSummary.recommendedSteps }} 步
+            </button>
+          </div>
+          <div v-if="imageAccelSummary.warnings.length > 0" class="space-y-1">
+            <p
+              v-for="warn in imageAccelSummary.warnings"
+              :key="warn"
+              class="flex items-start gap-1.5 leading-relaxed text-amber-800 dark:text-amber-200"
+            >
+              <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{{ warn }}</span>
+            </p>
+          </div>
+          <div v-if="imageAccelSummary.tips.length > 0" class="space-y-1">
+            <p
+              v-for="tip in imageAccelSummary.tips"
+              :key="tip"
+              class="leading-relaxed text-nexus-secondary"
+            >
+              {{ tip }}
+            </p>
+          </div>
+          <div v-if="imageAccelParams.length > 0" class="grid grid-cols-1 gap-2.5 pt-0.5 sm:grid-cols-2">
+            <label v-for="p in imageAccelParams" :key="p.key" class="block space-y-1">
+              <span class="font-medium text-nexus-muted">{{ imageParamLabel(p) }}</span>
+              <select
+                v-if="p.options && p.options.length > 0"
+                v-model="formParams[p.key]"
+                class="nexus-select bg-nexus-bg py-1.5"
+              >
+                <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
+              </select>
+              <input
+                v-else
+                v-model="formParams[p.key]"
+                :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                class="nexus-input bg-nexus-bg py-1.5 font-mono"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div
+          v-if="videoAccelSummary"
+          data-testid="video-accel-section"
+          class="space-y-2.5 rounded-xl border border-sky-500/35 bg-sky-500/8 px-3.5 py-3 text-[11px] dark:border-sky-400/35 dark:bg-sky-950/35"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+              <Zap class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              L4 视频加速引擎
+            </span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-for="b in videoAccelSummary.badges"
+                :key="b.label"
+                class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  b.tone === 'emerald'
+                    ? 'bg-emerald-500/15 text-emerald-900 dark:text-emerald-200'
+                    : b.tone === 'sky'
+                    ? 'bg-sky-500/15 text-sky-900 dark:text-sky-200'
+                    : b.tone === 'amber'
+                    ? 'bg-amber-500/18 text-amber-950 dark:text-amber-200'
+                    : b.tone === 'rose'
+                    ? 'bg-rose-500/18 text-rose-900 dark:text-rose-200'
+                    : 'bg-slate-500/15 text-slate-800 dark:text-slate-200'
+                "
+              >{{ b.label }}</span>
+            </div>
+          </div>
+          <div
+            v-if="videoAccelSummary.stepHint"
+            data-testid="video-step-hint"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1.5 text-nexus-text dark:border-sky-400/25 dark:bg-sky-900/30"
+          >
+            <span class="leading-relaxed">{{ videoAccelSummary.stepHint }}</span>
+            <button
+              v-if="
+                videoAccelSummary.recommendedSteps &&
+                extractedParams.some((p) => p.key === 'steps') &&
+                Number(formParams.steps) !== videoAccelSummary.recommendedSteps
+              "
+              type="button"
+              class="shrink-0 rounded-md bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-500"
+              @click="applyRecommendedVideoSteps"
+            >
+              套用 {{ videoAccelSummary.recommendedSteps }} 步
+            </button>
+          </div>
+          <p
+            v-if="videoAccelSummary.frameGridHint"
+            data-testid="video-frame-grid-hint"
+            class="rounded-lg border border-nexus-border bg-nexus-surface/80 px-2.5 py-1.5 leading-relaxed text-nexus-text"
+          >
+            {{ videoAccelSummary.frameGridHint }}
+          </p>
+          <div v-if="videoAccelSummary.warnings.length > 0" class="space-y-1">
+            <p
+              v-for="warn in videoAccelSummary.warnings"
+              :key="warn"
+              class="flex items-start gap-1.5 leading-relaxed text-amber-900 dark:text-amber-200"
+            >
+              <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{{ warn }}</span>
+            </p>
+          </div>
+          <div v-if="videoAccelSummary.tips.length > 0" class="space-y-1">
+            <p
+              v-for="tip in videoAccelSummary.tips"
+              :key="tip"
+              class="leading-relaxed text-nexus-secondary"
+            >
+              {{ tip }}
+            </p>
+          </div>
+          <div v-if="videoAccelParams.length > 0" class="grid grid-cols-1 gap-2.5 pt-0.5 sm:grid-cols-2">
+            <label v-for="p in videoAccelParams" :key="p.key" class="block space-y-1">
+              <span class="font-medium text-nexus-muted">{{ imageParamLabel(p) }}</span>
+              <select
+                v-if="p.options && p.options.length > 0"
+                v-model="formParams[p.key]"
+                class="nexus-select bg-nexus-bg py-1.5"
+              >
+                <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
+              </select>
+              <input
+                v-else
+                v-model="formParams[p.key]"
+                :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                class="nexus-input bg-nexus-bg py-1.5 font-mono"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div
+          v-if="audioAccelSummary"
+          data-testid="audio-accel-section"
+          class="space-y-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/8 px-3.5 py-3 text-[11px] dark:border-emerald-400/35 dark:bg-emerald-950/30"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+              <Zap class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              L4 语音并发与流式引擎
+            </span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-for="b in audioAccelSummary.badges"
+                :key="b.label"
+                class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  b.tone === 'emerald'
+                    ? 'bg-emerald-500/15 text-emerald-900 dark:text-emerald-200'
+                    : b.tone === 'sky'
+                    ? 'bg-sky-500/15 text-sky-900 dark:text-sky-200'
+                    : b.tone === 'amber'
+                    ? 'bg-amber-500/18 text-amber-950 dark:text-amber-200'
+                    : b.tone === 'rose'
+                    ? 'bg-rose-500/18 text-rose-900 dark:text-rose-200'
+                    : 'bg-slate-500/15 text-slate-800 dark:text-slate-200'
+                "
+              >{{ b.label }}</span>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 gap-1.5 rounded-lg border border-nexus-border bg-nexus-surface/80 px-2.5 py-2 text-nexus-text sm:grid-cols-2">
+            <div><span class="text-nexus-muted">并发策略：</span><span class="font-medium">{{ audioAccelSummary.concurrencyLabel }}</span></div>
+            <div><span class="text-nexus-muted">流式模式：</span><span class="font-medium">{{ audioAccelSummary.streamingLabel }}</span></div>
+            <div class="sm:col-span-2">
+              <span class="text-nexus-muted">同卡常驻：</span>
+              <span
+                class="font-medium"
+                :class="audioAccelSummary.supportsCoResident ? 'text-emerald-800 dark:text-emerald-300' : 'text-amber-900 dark:text-amber-200'"
+              >{{ audioAccelSummary.coResidentHint }}</span>
+            </div>
+          </div>
+          <div v-if="audioAccelSummary.warnings.length > 0" class="space-y-1">
+            <p
+              v-for="warn in audioAccelSummary.warnings"
+              :key="warn"
+              class="flex items-start gap-1.5 leading-relaxed text-amber-900 dark:text-amber-200"
+            >
+              <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{{ warn }}</span>
+            </p>
+          </div>
+          <div v-if="audioAccelSummary.tips.length > 0" class="space-y-1">
+            <p
+              v-for="tip in audioAccelSummary.tips"
+              :key="tip"
+              class="leading-relaxed text-nexus-secondary"
+            >
+              {{ tip }}
+            </p>
+          </div>
+          <div v-if="audioAccelParams.length > 0" class="grid grid-cols-1 gap-2.5 pt-0.5 sm:grid-cols-2">
+            <label v-for="p in audioAccelParams" :key="p.key" class="block space-y-1">
+              <span class="font-medium text-nexus-muted">{{ imageParamLabel(p) }}</span>
+              <select
+                v-if="p.options && p.options.length > 0"
+                v-model="formParams[p.key]"
+                class="nexus-select bg-nexus-bg py-1.5"
+              >
+                <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
+              </select>
+              <input
+                v-else
+                v-model="formParams[p.key]"
+                :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                class="nexus-input bg-nexus-bg py-1.5 font-mono"
+              />
+            </label>
           </div>
         </div>
 
@@ -1529,7 +2189,13 @@ function goRacer(): void {
                 </span>
               </label>
               <label v-else class="block space-y-1">
-                <span class="text-nexus-muted">{{ p.label || p.key }}</span>
+                <span class="flex items-center justify-between gap-2 text-nexus-muted">
+                  <span>{{ p.label || p.key }}</span>
+                  <span
+                    v-if="autoPortAvoidance && p.key === portParamKey"
+                    class="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                  >已避让 {{ autoPortAvoidance.defaultPort }}→{{ autoPortAvoidance.assignedPort }}</span>
+                </span>
                 <select
                   v-if="p.options && p.options.length > 0"
                   v-model="formParams[p.key]"

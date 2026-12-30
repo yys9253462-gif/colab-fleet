@@ -180,6 +180,7 @@ type MultimodalParams struct {
 	TorchCompile    string
 	TeaCache        string
 	VAETiling       string
+	VAESlicing      string
 	EncoderOffload  string
 	PromptUpsampler string
 	QuantTag        string
@@ -189,6 +190,14 @@ type MultimodalParams struct {
 	AudioBackend    string
 	MaxNumSeqs      int
 	StreamChunked   string
+	// CoResident 标记当前部署是否与同卡其他活跃 ASR/TTS 节点服务共驻，启用时向 SGLang Omni / 多模态脚本导出 NEXUS_MM_CO_RESIDENT="1" 触发安全降池。
+	CoResident bool
+	// BaseRepo 可选配套底座仓库（用于 GGUF 单文件生图装配，导出为 NEXUS_MM_BASE_REPO）。
+	BaseRepo string
+	// AuxRepos 可选多仓辅助权重清单（每项格式 "repo_id::relative_path"，以 "||" 拼接导出为 NEXUS_MM_AUX_REPOS）。
+	AuxRepos []string
+	// DefaultGuidanceScale 可选配方级默认引导系数（空串表未设，"0"/"1.0"/"4.0" 原样透传为 NEXUS_MM_DEFAULT_GUIDANCE_SCALE）。
+	DefaultGuidanceScale string
 }
 
 // StrataParams 描述渲染锁版本安全 Strata 无头远端启动脚本所需的强类型参数。
@@ -211,6 +220,56 @@ type StrataParams struct {
 	EstimatedDiskGB float64
 	HFEndpoint      string
 	HFToken         string
+}
+
+// TranscriptionParams 描述语音转写服务运行时优化环境变量参数（经白名单校验后安全导出至启动脚本）。
+type TranscriptionParams struct {
+	ComputeType   string // 白名单："" | float16 | int8_float16 | int8 | bfloat16 | float32
+	VADFilter     string // 白名单："" | on | off | auto
+	BeamSize      int    // 允许 0（默认 1）或 1..10
+	BatchSize     int    // 允许 0（默认 16）或 1..64
+	MaxConcurrent int    // 允许 0（默认 2）或 1..16
+}
+
+// RenderTranscriptionEnvBlock 校验并渲染语音转写服务的环境变量导出片段。
+func RenderTranscriptionEnvBlock(p TranscriptionParams) (string, error) {
+	computeType, err := sanitizeL4Toggle(p.ComputeType, "compute_type", "float16", "int8_float16", "int8", "bfloat16", "float32")
+	if err != nil {
+		return "", err
+	}
+	vadFilter, err := sanitizeL4Toggle(p.VADFilter, "vad_filter", "on", "off", "auto")
+	if err != nil {
+		return "", err
+	}
+	if p.BeamSize < 0 || p.BeamSize > 10 {
+		return "", fmt.Errorf("beam_size 越界（允许 0 表示默认或 1..10）: %d", p.BeamSize)
+	}
+	if p.BatchSize < 0 || p.BatchSize > 64 {
+		return "", fmt.Errorf("batch_size 越界（允许 0 表示默认或 1..64）: %d", p.BatchSize)
+	}
+	if p.MaxConcurrent < 0 || p.MaxConcurrent > 16 {
+		return "", fmt.Errorf("max_concurrent 越界（允许 0 表示默认或 1..16）: %d", p.MaxConcurrent)
+	}
+	beamStr := ""
+	if p.BeamSize > 0 {
+		beamStr = strconv.Itoa(p.BeamSize)
+	}
+	batchStr := ""
+	if p.BatchSize > 0 {
+		batchStr = strconv.Itoa(p.BatchSize)
+	}
+	concStr := ""
+	if p.MaxConcurrent > 0 {
+		concStr = strconv.Itoa(p.MaxConcurrent)
+	}
+	lines := []string{
+		fmt.Sprintf("export NEXUS_FW_COMPUTE_TYPE=%q", computeType),
+		fmt.Sprintf("export NEXUS_FW_VAD_FILTER=%q", vadFilter),
+		fmt.Sprintf("export NEXUS_FW_BEAM_SIZE=%q", beamStr),
+		fmt.Sprintf("export NEXUS_FW_BATCH_SIZE=%q", batchStr),
+		fmt.Sprintf("export NEXUS_ASR_MAX_CONCURRENT=%q", concStr),
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
 // HealthProbeParams 描述渲染远端模型存活与显卡遥测探针脚本的参数。
@@ -277,11 +336,18 @@ func MultimodalServerSource() string {
 		mustReadAsset("multimodal_image_flagships.py"),
 		mustReadAsset("multimodal_audio_flagships.py"),
 		mustReadAsset("multimodal_l4_opts.py"),
+		mustReadAsset("multimodal_image_quant.py"),
+		mustReadAsset("multimodal_video_quant.py"),
+		mustReadAsset("multimodal_comfy_graphs.py"),
+		mustReadAsset("multimodal_comfy_video.py"),
 		mustReadAsset("multimodal_comfyui.py"),
 		mustReadAsset("multimodal_pipelines.py"),
 		mustReadAsset("multimodal_image_jobs.py"),
+		mustReadAsset("multimodal_video_jobs.py"),
+		mustReadAsset("multimodal_video_infer.py"),
 		mustReadAsset("multimodal_video_image.py"),
 		mustReadAsset("multimodal_voices.py"),
+		mustReadAsset("multimodal_audio_stream.py"),
 		mustReadAsset("multimodal_server.py"),
 	}
 	return strings.Join(parts, "\n") + "\n"
@@ -413,7 +479,7 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 		effKind = inferAudioPipelineKind(repoID, packages)
 	}
 	switch effKind {
-	case "modular_minimax_music3":
+	case "modular_minimax_music3", "acestep15_xl_turbo_diffusers":
 		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, soundfile, einops"
 	case "cosyvoice3":
 		return "cosyvoice3", "cosyvoice.cli.cosyvoice, cosyvoice.dataset.processor, pyworld, pyarrow, wetext, fastapi, uvicorn, soundfile"
@@ -425,7 +491,7 @@ func ResolveMultimodalEnvProfile(modality, repoID string, packages []string, pip
 		return "acestep15", "acestep.inference, fastapi, uvicorn, soundfile"
 	case "yue2":
 		return "yue2", "yue2, fastapi, uvicorn, soundfile"
-	case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro", "voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "cosyvoice3_sglang_omni":
+	case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro", "voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "qwen3_tts_06b_sglang_omni", "cosyvoice3_sglang_omni", "dots_tts_sglang_omni", "fun_asr_nano_sglang_omni":
 		return "sglang-omni", "huggingface_hub, torch"
 	case "qwen_tts", "qwen3_tts", "qwen_tts_base":
 		return "qwen-tts", "qwen_tts, fastapi, uvicorn, soundfile"
@@ -1053,7 +1119,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		default:
 			if modality == "audio" {
 				switch inferred := inferAudioPipelineKind(modelID, nil); inferred {
-				case "modular_minimax_music3", "cosyvoice3", "indextts25", "moss_tts", "acestep15", "yue2", "drama3_sglang_omni":
+				case "modular_minimax_music3", "cosyvoice3", "indextts25", "moss_tts", "acestep15", "acestep15_xl_turbo_diffusers", "yue2", "drama3_sglang_omni", "dots_tts_sglang_omni":
 					pipeKind = inferred
 				}
 			}
@@ -1240,9 +1306,16 @@ func LookupUncensoredLoRA(modelID string) (UncensoredLoRASpec, bool) {
 	}
 }
 
-// TranscriptionServer 返回全部内置语音识别引擎（Whisper / faster-whisper / SenseVoice / Qwen3-ASR）共用的字幕服务。
+// TranscriptionServer 返回全部内置语音识别引擎（Whisper / faster-whisper / SenseVoice / Qwen3-ASR / Fun-ASR-Nano）共用的字幕服务。
 func TranscriptionServer() string {
-	return mustReadAsset("torch_compat.py") + "\n" + mustReadAsset("transcription_qwen3.py") + "\n" + mustReadAsset("transcription_faster_whisper.py") + "\n" + mustReadAsset("transcription_server.py") + "\n"
+	parts := []string{
+		mustReadAsset("torch_compat.py"),
+		mustReadAsset("transcription_opts.py"),
+		mustReadAsset("transcription_qwen3.py"),
+		mustReadAsset("transcription_faster_whisper.py"),
+		mustReadAsset("transcription_server.py"),
+	}
+	return strings.Join(parts, "\n") + "\n"
 }
 
 func sanitizeL4Toggle(val, field string, allowed ...string) (string, error) {
@@ -1275,15 +1348,19 @@ func renderMultimodalL4EnvBlock(p MultimodalParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	vaeTiling, err := sanitizeL4Toggle(p.VAETiling, "vae_tiling", "on", "off")
+	vaeTiling, err := sanitizeL4Toggle(p.VAETiling, "vae_tiling", "on", "off", "auto")
 	if err != nil {
 		return "", err
 	}
-	encOffload, err := sanitizeL4Toggle(p.EncoderOffload, "encoder_offload", "on", "off")
+	vaeSlicing, err := sanitizeL4Toggle(p.VAESlicing, "vae_slicing", "on", "off", "auto")
 	if err != nil {
 		return "", err
 	}
-	upsampler, err := sanitizeL4Toggle(p.PromptUpsampler, "prompt_upsampler", "on", "off", "required", "w4a8_required", "w4a8")
+	encOffload, err := sanitizeL4Toggle(p.EncoderOffload, "encoder_offload", "on", "off", "auto")
+	if err != nil {
+		return "", err
+	}
+	upsampler, err := sanitizeL4Toggle(p.PromptUpsampler, "prompt_upsampler", "on", "off", "auto", "required", "w4a8_required", "w4a8")
 	if err != nil {
 		return "", err
 	}
@@ -1318,6 +1395,42 @@ func renderMultimodalL4EnvBlock(p MultimodalParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	baseRepo, err := sanitizeArgToken(p.BaseRepo, "base_repo")
+	if err != nil {
+		return "", err
+	}
+	if baseRepo != "" && !safeRepoPairRe.MatchString(baseRepo) {
+		return "", fmt.Errorf("base_repo 须为标准 owner/repo 格式，实际: %q", p.BaseRepo)
+	}
+	auxCleaned := make([]string, 0, len(p.AuxRepos))
+	for _, rawSpec := range p.AuxRepos {
+		spec := strings.TrimSpace(rawSpec)
+		if spec == "" {
+			continue
+		}
+		if strings.Contains(spec, "||") {
+			return "", fmt.Errorf("aux_repos 项不得包含分隔符 ||: %q", rawSpec)
+		}
+		repoPart, relPart, ok := strings.Cut(spec, "::")
+		if !ok || !safeRepoPairRe.MatchString(repoPart) {
+			return "", fmt.Errorf("aux_repos 项须为 owner/repo::relative_path 格式: %q", rawSpec)
+		}
+		safeRel, rErr := sanitizeArgToken(relPart, "aux_repos.path")
+		if rErr != nil || safeRel == "" || strings.HasPrefix(safeRel, "/") || hasDotDotSegment(safeRel) || strings.Contains(safeRel, "::") {
+			return "", fmt.Errorf("aux_repos 相对路径非法: %q", rawSpec)
+		}
+		auxCleaned = append(auxCleaned, repoPart+"::"+safeRel)
+	}
+	defGuidance := strings.TrimSpace(p.DefaultGuidanceScale)
+	if defGuidance != "" {
+		if _, gErr := sanitizeArgToken(defGuidance, "default_guidance_scale"); gErr != nil {
+			return "", gErr
+		}
+		val, pErr := strconv.ParseFloat(defGuidance, 64)
+		if pErr != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0.0 || val > 30.0 {
+			return "", fmt.Errorf("default_guidance_scale 须为 0..30 合法浮点值，实际: %q", p.DefaultGuidanceScale)
+		}
+	}
 	lines := []string{
 		fmt.Sprintf("export NEXUS_MM_SAGE_ATTENTION=%q", sage),
 		fmt.Sprintf("export NEXUS_MM_FAST_FP8_MATMUL=%q", fastFP8),
@@ -1333,6 +1446,15 @@ func renderMultimodalL4EnvBlock(p MultimodalParams) (string, error) {
 		fmt.Sprintf("export NEXUS_MM_AUDIO_BACKEND=%q", audioBackend),
 		fmt.Sprintf("export NEXUS_MM_MAX_NUM_SEQS=%q", strconv.Itoa(p.MaxNumSeqs)),
 		fmt.Sprintf("export NEXUS_MM_STREAM_CHUNKED=%q", streamChunked),
+		fmt.Sprintf("export NEXUS_MM_BASE_REPO=%q", baseRepo),
+		fmt.Sprintf("export NEXUS_MM_AUX_REPOS=%q", strings.Join(auxCleaned, "||")),
+		fmt.Sprintf("export NEXUS_MM_DEFAULT_GUIDANCE_SCALE=%q", defGuidance),
+	}
+	if vaeSlicing != "" {
+		lines = append(lines, fmt.Sprintf("export NEXUS_MM_VAE_SLICING=%q", vaeSlicing))
+	}
+	if p.CoResident {
+		lines = append(lines, `export NEXUS_MM_CO_RESIDENT="1"`)
 	}
 	return strings.Join(lines, "\n"), nil
 }

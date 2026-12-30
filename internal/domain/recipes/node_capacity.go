@@ -269,11 +269,70 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 	return nodes, rows.Err()
 }
 
-// isPoolReservingEngine 识别按整卡比例预留或整卡独占显存池的引擎（vLLM 默认 90%、Drama-3 82%、Strata 整卡独占）。
-// 显式接收部署 params，避免自定义配方通过 params 覆写 model_id/pipeline_kind 为 Drama-3 时被漏判（P2-2）；
+// isSGLangOmniPoolReserving 识别全部按显存池比例预留整卡显存的 SGLang Omni 引擎与模型
+// （含全部 *_sglang_omni 引擎/管线、sglang-omni 后端及 Drama-3 / ZONOS3-Mini / Ming-3.0-tts /
+// Fish S2-Pro / VoxCPM2 L4 / Qwen3-TTS L4 / CosyVoice3 L4 / dots.tts-mf / Fun-ASR-Nano SGLang 档），
+// 防止其启动期尚未打满显存遥测时与 ASR 或其他大模型并发混部触发双 OOM。
+func isSGLangOmniPoolReserving(rec RecipeOut, params map[string]any) bool {
+	model := resolveModelName(rec, params)
+	if isSGLangOmniPipelineOrModel(model, params, rec.WorkflowJSON) {
+		return true
+	}
+	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "pipeline_kind", "")))
+	if strings.HasSuffix(pk, "_sglang_omni") || pk == "sglang_omni" || pk == "sglang-omni" {
+		return true
+	}
+	eng := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "engine", "")))
+	if eng == "sglang-omni" || eng == "sglang_omni" || strings.HasSuffix(eng, "_sglang_omni") {
+		return true
+	}
+	lowModel := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(lowModel, "dots.tts")
+}
+
+// resolveSGLangOmniPoolFraction 返回各 SGLang Omni 显存池模型在单卡可用显存中的保守预留比例，
+// 优先尊重参数/工作流显式声明的 mem_fraction_static 或 gpu_memory_fraction，未声明时按实证 L4 封顶比例兜底。
+func resolveSGLangOmniPoolFraction(rec RecipeOut, params map[string]any) float64 {
+	if isDrama3SM80Only(rec, params) {
+		return Drama3PoolFraction
+	}
+	for _, key := range []string{"mem_fraction_static", "gpu_memory_fraction"} {
+		frac := extractFloatParam(params, key)
+		if frac <= 0 {
+			frac = extractFloatParam(rec.WorkflowJSON, key)
+		}
+		if frac > 0.05 && frac <= 0.98 {
+			return frac
+		}
+	}
+	pk := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "pipeline_kind", "")))
+	lowModel := strings.ToLower(strings.TrimSpace(resolveModelName(rec, params)))
+	switch {
+	case pk == "zonos3_mini" || strings.Contains(lowModel, "zonos3"):
+		return 0.65
+	case pk == "fish_s2_pro" || strings.Contains(lowModel, "fishaudio/s2-pro") || strings.HasSuffix(lowModel, "/s2-pro"):
+		return 0.55
+	case pk == "voxcpm2_sglang_omni":
+		return 0.45
+	case pk == "qwen3_tts_06b_sglang_omni":
+		return 0.25
+	case pk == "qwen3_tts_sglang_omni" || pk == "cosyvoice3_sglang_omni" || pk == "ming3_tts" || strings.Contains(lowModel, "ming-3.0-tts"):
+		return 0.35
+	case pk == "dots_tts_sglang_omni" || strings.Contains(lowModel, "dots.tts"):
+		return 0.30
+	case pk == "fun_asr_nano_sglang_omni":
+		return 0.30
+	default:
+		// 未知自定义 *_sglang_omni 引擎保守按 55% 显存池预留核算，严防启动期低估引发共卡双 OOM。
+		return 0.55
+	}
+}
+
+// isPoolReservingEngine 识别按整卡比例预留或整卡独占显存池的引擎（vLLM 默认 90%、全部 SGLang Omni 显存池模型、Strata 整卡独占）。
+// 显式接收部署 params，避免自定义配方通过 params 覆写 model_id/pipeline_kind/audio_backend 时被漏判（P2-2）；
 // 对未声明 workflow_json.engine 的裸非内置自定义记录不妄加 90% 整卡预留池，保持轻量自定义测试与模型共存兼容。
 func isPoolReservingEngine(rec RecipeOut, params map[string]any) bool {
-	if isDrama3SM80Only(rec, params) {
+	if isDrama3SM80Only(rec, params) || isSGLangOmniPoolReserving(rec, params) {
 		return true
 	}
 	eng := ResolveAdapter(rec).EngineKind()
@@ -289,7 +348,7 @@ func isPoolReservingEngine(rec RecipeOut, params map[string]any) bool {
 	return strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "engine", ""), string(catalog.EngineVLLM))
 }
 
-// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/Drama-3/Strata）单实例在显卡上的最大可回收预留上限（GiB）。
+// estimatePoolReserveCapGB 估算整卡预留池引擎（vLLM/SGLang Omni/Strata）单实例在显卡上的最大可回收预留上限（GiB）。
 func estimatePoolReserveCapGB(rec RecipeOut, params map[string]any, knownGB, usableVRAMGB float64) float64 {
 	if usableVRAMGB <= 0 {
 		return knownGB
@@ -299,6 +358,10 @@ func estimatePoolReserveCapGB(rec RecipeOut, params map[string]any, knownGB, usa
 	}
 	if isDrama3SM80Only(rec, params) {
 		return roundTo(maxFloat(knownGB, usableVRAMGB*Drama3PoolFraction), 2)
+	}
+	if isSGLangOmniPoolReserving(rec, params) {
+		frac := resolveSGLangOmniPoolFraction(rec, params)
+		return roundTo(maxFloat(knownGB, usableVRAMGB*frac), 2)
 	}
 	util := resolveVLLMMemUtil(rec, params)
 	return roundTo(maxFloat(knownGB, usableVRAMGB*util), 2)

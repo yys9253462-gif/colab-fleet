@@ -19,7 +19,7 @@ func TestS62SelfLoopListRegionCandidatesDoesNotHoldDBCursorDuringDNS(t *testing.
 	var dnsCalled atomic.Int32
 
 	env = newPhase2ProxyEnv(t,
-		WithHostPublicIPs("13.63.71.232"),
+		WithHostPublicIPs("198.51.100.10"),
 		WithHostResolver(func(_ context.Context, host string) ([]netip.Addr, error) {
 			dnsCalled.Add(1)
 			// 在 DNS 回调期间向 SQLite 唯一主连接（MaxOpenConns=1）发起查询：
@@ -31,9 +31,9 @@ func TestS62SelfLoopListRegionCandidatesDoesNotHoldDBCursorDuringDNS(t *testing.
 				dbProbeErr.Store(err)
 			}
 			if host == "loop.example.com" {
-				return []netip.Addr{netip.MustParseAddr("13.63.71.232")}, nil
+				return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
 			}
-			return []netip.Addr{netip.MustParseAddr("52.15.85.12")}, nil
+			return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
 		}),
 	)
 
@@ -78,7 +78,7 @@ func TestS62SelfLoopListRegionCandidatesDoesNotHoldDBCursorDuringDNS(t *testing.
 func TestS62SelfLoopResolveCacheNoClearCliffAbove256(t *testing.T) {
 	var calls atomic.Int32
 	det := newSelfLoopDetector(serviceConfig{
-		hostPublicIPs: []string{"13.63.71.232"},
+		hostPublicIPs: []string{"198.51.100.10"},
 		hostResolver: func(_ context.Context, host string) ([]netip.Addr, error) {
 			calls.Add(1)
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
@@ -115,7 +115,7 @@ func TestS62SelfLoopPublicEgressIPExcludesCGNATAndTUN(t *testing.T) {
 			t.Fatalf("保留或虚拟网段地址 %s 不应被误判为宿主机公网出口 IP", raw)
 		}
 	}
-	if !isPublicEgressIP(netip.MustParseAddr("13.63.71.232")) {
+	if !isPublicEgressIP(netip.MustParseAddr("93.184.216.34")) {
 		t.Fatal("合法公网 IPv4 应被判定为有效公网出口 IP")
 	}
 }
@@ -140,7 +140,7 @@ func TestS62SelfLoopProbeFailureUsesShortBackoff(t *testing.T) {
 
 	// 上次探测成功且仅过 3 分钟 -> 维持 30 分钟冷却不重复外探。
 	det.mu.Lock()
-	det.probedIPs = []netip.Addr{netip.MustParseAddr("13.63.71.232")}
+	det.probedIPs = []netip.Addr{netip.MustParseAddr("198.51.100.10")}
 	det.probedSuccess = true
 	det.probedAt = now.Add(-3 * time.Minute)
 	needRetryAfterSuccess := det.shouldRefreshEgressLocked(now)
@@ -155,14 +155,14 @@ func TestS62SelfLoopProbeFailureUsesShortBackoff(t *testing.T) {
 func TestS62SelfLoopHotPathNonBlockingAndAsyncRefresh(t *testing.T) {
 	done := make(chan struct{}, 1)
 	det := newSelfLoopDetector(serviceConfig{
-		hostPublicIPs: []string{"13.63.71.232"},
+		hostPublicIPs: []string{"198.51.100.10"},
 		hostResolver: func(_ context.Context, host string) ([]netip.Addr, error) {
 			time.Sleep(120 * time.Millisecond)
 			select {
 			case done <- struct{}{}:
 			default:
 			}
-			return []netip.Addr{netip.MustParseAddr("13.63.71.232")}, nil
+			return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
 		},
 	})
 	det.asyncHotPath = true

@@ -4,9 +4,9 @@
 _AUDIO_CLONE_KINDS = frozenset({"voxcpm", "omnivoice", "chatterbox", "qwen_tts_base", "cosyvoice3", "indextts25", "moss_tts"})
 _AUDIO_SPEED_KINDS = frozenset({"kokoro", "f5_tts", "omnivoice", "indextts25"})
 _AUDIO_DEFAULT_VOICE_KINDS = frozenset({"voxcpm", "f5_tts", "chatterbox", "transformers_tts", "qwen_tts_base", "indextts25"})
-_AUDIO_STEPS_KINDS = frozenset({"voxcpm", "modular_minimax_music3", "acestep15"})
-_AUDIO_SEED_KINDS = frozenset({"modular_minimax_music3", "acestep15", "yue2"})
-_AUDIO_MUSIC_KINDS = frozenset({"modular_minimax_music3", "acestep15", "yue2"})
+_AUDIO_STEPS_KINDS = frozenset({"voxcpm", "modular_minimax_music3", "acestep15", "acestep15_xl_turbo_diffusers"})
+_AUDIO_SEED_KINDS = frozenset({"modular_minimax_music3", "acestep15", "acestep15_xl_turbo_diffusers", "yue2"})
+_AUDIO_MUSIC_KINDS = frozenset({"modular_minimax_music3", "acestep15", "acestep15_xl_turbo_diffusers", "yue2"})
 _AUDIO_REQUIRED_REF_KINDS = frozenset({"qwen_tts_base", "cosyvoice3", "indextts25"})
 _MOSS_LANG_CODES = frozenset({
     "auto", "zh", "zh-cn", "zh-tw", "zh-hk", "en", "en-us", "en-gb", "ja", "ko", "fr", "de", "es", "it",
@@ -101,6 +101,11 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
         if repo_root is not None:
             _ensure_sys_path([repo_root / "third_party" / "Matcha-TTS", repo_root])
         from cosyvoice.cli.cosyvoice import AutoModel as CosyAutoModel
+        if cuda:
+            try:
+                return CosyAutoModel(model_dir=MODEL_DIR, fp16=True), "cosyvoice3"
+            except TypeError:
+                pass
         return CosyAutoModel(model_dir=MODEL_DIR), "cosyvoice3"
 
     if flagship_kind == "indextts25":
@@ -196,7 +201,32 @@ def _load_audio_flagship_locked(flagship_kind: str) -> Tuple[Any, str]:
         if repo_root is not None:
             _ensure_sys_path([repo_root / "src", repo_root])
         from yue2 import YuE2Pipeline
-        return YuE2Pipeline.from_pretrained(MODEL_DIR, device=device), "yue2"
+        # 优先读取预下载落盘在 _aux_repos 下的本地 YuE2-Vae，彻底避免清除令牌后隐式联网拉取
+        local_vae = None
+        aux_root = Path(MODEL_DIR) / "_aux_repos"
+        if aux_root.is_dir():
+            for cand in sorted(aux_root.iterdir()):
+                if cand.is_dir() and "yue2" in cand.name.lower() and "vae" in cand.name.lower():
+                    local_vae = str(cand)
+                    break
+        yue_kw: Dict[str, Any] = {"device": device}
+        if local_vae:
+            try:
+                params = inspect.signature(YuE2Pipeline.from_pretrained).parameters
+                for vk in ("vae_path", "vae_model_path", "vae_dir", "vae_repo_id"):
+                    if vk in params:
+                        yue_kw[vk] = local_vae
+                        break
+                else:
+                    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        yue_kw["vae_path"] = local_vae
+            except (TypeError, ValueError):
+                yue_kw["vae_path"] = local_vae
+            os.environ.setdefault("YUE2_VAE_PATH", local_vae)
+        try:
+            return YuE2Pipeline.from_pretrained(MODEL_DIR, **yue_kw), "yue2"
+        except TypeError:
+            return YuE2Pipeline.from_pretrained(MODEL_DIR, device=device), "yue2"
 
     raise RuntimeError(f"未知的前沿音频模型类型：{flagship_kind}")
 
@@ -395,8 +425,10 @@ def _run_audio_flagship_inner(
     if kind == "acestep15":
         from acestep.inference import GenerationConfig, GenerationParams, generate_music
         music_prompt, lyrics_text = _extract_music_prompt_and_lyrics(req, "warm modern pop arrangement, clear vocals, clean stereo master")
+        raw_dur = getattr(req, "audio_duration", None) or getattr(req, "duration", None)
+        eff_dur = max(5.0, min(240.0, float(raw_dur))) if raw_dur is not None else 30.0
         p_kw: Dict[str, Any] = {
-            "caption": music_prompt, "lyrics": lyrics_text, "duration": 30.0,
+            "caption": music_prompt, "lyrics": lyrics_text, "duration": eff_dur,
             "inference_steps": max(1, int(req_steps)) if req_steps is not None else 8,
             "seed": int(req.seed) if req.seed is not None else -1,
         }

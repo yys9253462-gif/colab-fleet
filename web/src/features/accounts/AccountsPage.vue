@@ -26,6 +26,7 @@ import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { isAccountCooling } from "../racer/racerAccounts";
 import { gpuEligibility, preferredRaceTier } from "./gpuEligibility";
+import * as poolQueries from "./poolQueries";
 import { syncAllKey, useAccountSummary, useAccountSync, useInvalidatePoolData } from "./poolQueries";
 import { setSyncDeadline, syncWaitSeconds } from "./manualSync";
 
@@ -50,6 +51,7 @@ const router = useRouter();
 const ui = useUiStore();
 const draftStore = useDraftStore();
 const accountsQuery = useAccountSummary(60_000);
+const poolNodesQuery = typeof poolQueries.usePoolNodes === "function" ? poolQueries.usePoolNodes(60_000, true) : null;
 const invalidateAll = useInvalidatePoolData();
 
 function parseAccountFilterQuery(raw: unknown): AccountCardFilter {
@@ -463,7 +465,11 @@ function viewNodesForAccount(acc: AccountOut): void {
       </div>
     </header>
 
-    <InventoryWarning :accounts="accounts" />
+    <InventoryWarning
+      :accounts="accounts"
+      :winners="poolNodesQuery?.data.value?.unlocated_winners ?? []"
+      :verifications="poolNodesQuery?.data.value?.cloud_verifications ?? []"
+    />
 
     <AccountOverview :summary="accountsQuery.data.value" :loading="accountsQuery.isLoading.value" />
 

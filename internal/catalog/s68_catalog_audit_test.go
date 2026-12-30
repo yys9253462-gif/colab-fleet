@@ -12,8 +12,8 @@ import (
 // TestS68CatalogFull74CalibrationAndGuard 严格校验全 74 款内置模型的显存、磁盘、规范显卡档位、
 // 真机物理显存安全上限（通用 92% / vLLM 90% 池）、悬崖死锁区零命中与第四章全量校准基准。
 func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
-	if ExpectedBuiltinCount != 125 {
-		t.Fatalf("内置模型预期总数必须保持 125，实际为 %d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 136 {
+		t.Fatalf("内置模型预期总数必须保持 136，实际为 %d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
@@ -27,9 +27,9 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 	wantCategoryCounts := map[Category]int{
 		CategoryLLM:        37,
 		CategoryUncensored: 33,
-		CategoryImage:      20,
-		CategoryVideo:      8,
-		CategoryAudio:      27,
+		CategoryImage:      25,
+		CategoryVideo:      11,
+		CategoryAudio:      30,
 	}
 	for c, want := range wantCategoryCounts {
 		if got := len(cat.ByCategory(string(c))); got != want {
@@ -193,48 +193,56 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-gemma4-12b-heretic-gguf":                   {10.9, 11.0, "L4-24GB", "Q6_K", 0},
 		"model-ornith-15-9b-uncensored-gguf":              {11.4, 11.0, "L4-24GB", "Q8_0", 0},
 
-		// image.yaml + image_l4.yaml（20 款）
+		// image.yaml + image_l4.yaml + image_l4_plus.yaml（25 款）
 		"model-minimax-h3-image":         {74.0, 138.0, "G4-Blackwell-96GB", "bf16", 0},
 		"model-flux3-image-klein":        {15.0, 21.0, "L4-24GB", "int8-convrot", 0},
 		"model-flux3-image-klein-bf16":   {18.0, 24.0, "L4-24GB", "bf16", 0},
 		"model-ming-image-02-design":     {20.3, 21.0, "L4-24GB", "int8-convrot", 0},
-		"model-qwen-image-2512-l4-gguf":  {18.0, 32.0, "L4-24GB", "Q4_K_M", 0},
+		"model-qwen-image-2512-l4-gguf":  {18.5, 34.0, "L4-24GB", "Q4_K_M_4step", 0},
 		"model-flux2-dev":                {68.0, 116.0, "A100-80GB", "bf16", 0},
-		"model-flux2-dev-4bit":           {34.0, 36.0, "A100-40GB", "int4", 0},
-		"model-krea2-raw":                {26.0, 38.0, "A100-40GB", "bf16", 0},
-		"model-ideogram-46-dev":          {26.0, 40.0, "A100-40GB", "bf16", 0},
+		"model-flux2-dev-4bit":           {24.0, 36.0, "A100-40GB", "int4", 0},
+		"model-krea2-raw":                {17.5, 20.0, "L4-24GB", "int8_convrot", 0},
+		"model-ideogram-46-dev":          {15.0, 22.0, "L4-24GB", "int8_convrot", 0},
 		"model-ernie-image":              {19.0, 34.0, "L4-24GB", "bf16", 0},
 		"model-qwen-image-2512":          {43.0, 60.0, "A100-80GB", "bf16", 0},
-		"model-qwen-image-21-turbo":      {19.5, 34.0, "L4-24GB", "bf16", 0},
-		"model-qwen-image-21":            {23.5, 36.0, "A100-40GB", "bf16", 0},
+		"model-qwen-image-21-turbo":      {16.5, 16.0, "L4-24GB", "comfy_int8_w4a8", 0},
+		"model-qwen-image-21":            {16.5, 16.0, "L4-24GB", "comfy_int8_w4a8", 0},
 		"model-flux2-klein-4b":           {12.0, 18.0, "T4-16GB", "bf16", 0},
-		"model-z-image-turbo":            {15.5, 34.0, "L4-24GB", "fp8", 0},
-		"model-z-image-base":             {17.5, 23.0, "L4-24GB", "bf16", 0},
+		"model-z-image-turbo":            {15.0, 14.0, "L4-24GB", "int8_convrot", 0},
+		"model-z-image-base":             {15.0, 14.0, "L4-24GB", "int8_convrot", 0},
 		"model-glm-image":                {25.0, 38.0, "A100-40GB", "bf16", 0},
 		"model-longcat-image":            {18.5, 32.0, "L4-24GB", "bf16", 0},
-		"model-chroma1-hd":               {20.0, 30.0, "L4-24GB", "bf16", 0},
-		"model-sdxl-turbo":               {9.5, 9.5, "T4-16GB", "fp16", 0},
+		"model-chroma1-hd":               {16.5, 16.0, "L4-24GB", "fp8_mixed", 0},
+		"model-sdxl-turbo":               {9.0, 8.0, "T4-16GB", "fp16", 0},
+		"model-krea2-turbo":              {17.5, 20.0, "L4-24GB", "int8_convrot", 0},
+		"model-ernie-image-turbo":        {15.5, 34.0, "L4-24GB", "fp8", 0},
+		"model-flux2-klein-9b-kv":        {18.0, 20.0, "L4-24GB", "fp8", 0},
+		"model-p-image-oss":              {19.0, 22.0, "L4-24GB", "w4a8_int8", 0},
+		"model-moss-image-kromoss":       {15.5, 16.0, "L4-24GB", "int8_dmd_8step", 0},
 
-		// video.yaml（8 款）
-		"model-minimax-h3":          {74.0, 145.0, "G4-Blackwell-96GB", "bf16", 0},
-		"model-ltx25-diffusers":     {39.0, 74.0, "A100-80GB", "fp8", 0},
-		"model-wan22-t2v-a14b":      {38.0, 128.0, "A100-80GB", "bf16", 0},
-		"model-helios-distilled":    {38.0, 82.0, "A100-80GB", "bf16", 0},
-		"model-wan22-ti2v-5b":       {18.5, 36.0, "L4-24GB", "bf16", 0},
-		"model-kandinsky5-t2v-lite": {18.0, 26.0, "L4-24GB", "bf16", 0},
-		"model-ltx-video-2b":        {15.5, 30.0, "L4-24GB", "bf16", 0},
-		"model-wan21-t2v-13b":       {15.0, 31.0, "L4-24GB", "bf16", 0},
+		// video.yaml（11 款）
+		"model-minimax-h3":              {74.0, 145.0, "G4-Blackwell-96GB", "bf16", 0},
+		"model-ltx25-diffusers":         {39.0, 74.0, "A100-80GB", "fp8", 0},
+		"model-wan22-t2v-a14b":          {38.0, 128.0, "A100-80GB", "bf16", 0},
+		"model-helios-distilled":        {38.0, 82.0, "A100-80GB", "bf16", 0},
+		"model-wan22-ti2v-5b":           {16.0, 20.0, "L4-24GB", "fp16_4step", 0},
+		"model-kandinsky5-t2v-lite":     {15.5, 16.0, "L4-24GB", "bf16_16step", 0},
+		"model-ltx-video-2b":            {12.0, 13.0, "L4-24GB", "bf16_distilled_8step", 0},
+		"model-wan21-t2v-13b":           {11.5, 11.0, "L4-24GB", "bf16_4step", 0},
+		"model-wan22-t2v-a14b-l4-4step": {19.0, 38.0, "L4-24GB", "fp8_4step", 0},
+		"model-hunyuan-video-15-l4":     {19.5, 31.0, "L4-24GB", "fp16_4step", 0},
+		"model-ltx-video-13b-distilled": {18.5, 23.0, "L4-24GB", "fp8_distilled_8step", 0},
 
-		// audio.yaml + audio_l4.yaml（27 款）
+		// audio.yaml + audio_l4.yaml + audio_l4_plus.yaml（30 款）
 		"model-voxcpm2":                       {7.5, 8.0, "T4-16GB", "bf16", 0},
-		"model-voxcpm2-l4":                    {11.5, 8.0, "L4-24GB", "fp8", 0},
+		"model-voxcpm2-l4":                    {13.0, 8.0, "L4-24GB", "bf16", 0},
 		"model-qwen3-tts-customvoice":         {6.5, 6.5, "T4-16GB", "bf16", 0},
-		"model-qwen3-tts-l4":                  {10.5, 6.5, "L4-24GB", "fp8", 0},
+		"model-qwen3-tts-l4":                  {12.0, 6.5, "L4-24GB", "bf16", 0},
 		"model-omnivoice":                     {4.5, 5.0, "T4-16GB", "fp16", 0},
 		"model-qwen3-tts-voicedesign":         {6.5, 6.5, "T4-16GB", "bf16", 0},
 		"model-chatterbox-mtl":                {6.5, 7.0, "T4-16GB", "fp32", 0},
 		"model-minimax-music3":                {28.0, 31.0, "A100-40GB", "bf16", 0},
-		"model-minimax-music3-l4":             {19.5, 31.0, "L4-24GB", "int8_offload", 0},
+		"model-minimax-music3-l4":             {19.5, 31.0, "L4-24GB", "bf16_offload", 0},
 		"model-kokoro-82m":                    {2.5, 2.0, "T4-16GB", "fp32", 0},
 		"model-whisper-large-v3-turbo":        {4.0, 3.0, "T4-16GB", "fp16", 0},
 		"model-faster-whisper-large-v3-turbo": {3.0, 2.5, "L4-24GB", "faster-whisper", 0},
@@ -245,14 +253,17 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-qwen3-asr-1.7b":                {7.0, 6.0, "T4-16GB", "fp16", 0},
 		"model-qwen3-asr-0.6b":                {3.5, 2.5, "T4-16GB", "fp16", 0},
 		"model-cosyvoice3-0.5b":               {7.0, 8.5, "T4-16GB", "fp32", 0},
-		"model-cosyvoice3-l4":                 {10.0, 8.5, "L4-24GB", "fp8", 0},
+		"model-cosyvoice3-l4":                 {12.0, 8.5, "L4-24GB", "bf16", 0},
 		"model-indextts-2.5":                  {9.5, 10.0, "T4-16GB", "bf16", 0},
 		"model-moss-tts-v1.5":                 {25.0, 22.0, "A100-40GB", "bf16", 0},
 		"model-acestep-1.5":                   {15.5, 13.0, "L4-24GB", "bf16", 0},
-		"model-acestep-1.5-xl-turbo":          {19.5, 23.0, "L4-24GB", "int8_offload", 0},
-		"model-yue2-3b":                       {18.0, 11.0, "L4-24GB", "bf16", 0},
+		"model-acestep-1.5-xl-turbo":          {15.0, 13.0, "L4-24GB", "bf16", 0},
+		"model-yue2-3b":                       {15.5, 11.0, "L4-24GB", "bf16", 0},
 		"model-drama-3-int4":                  {64.0, 28.0, "A100-80GB", "int4", 0},
 		"model-funasr-sensevoice-small":       {3.0, 2.0, "T4-16GB", "fp32", 0},
+		"model-fun-asr-nano-2512":             {3.5, 4.0, "L4-24GB", "bf16", 0},
+		"model-dots-tts-mf":                   {16.0, 8.0, "L4-24GB", "bf16", 0},
+		"model-qwen3-tts-06b-l4":              {10.5, 5.0, "L4-24GB", "bf16", 0},
 	}
 
 	if len(expected) != ExpectedBuiltinCount {
@@ -308,8 +319,8 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		}
 	}
 	if kand, ok := cat.Get("model-kandinsky5-t2v-lite"); ok {
-		if strings.Contains(kand.Description, "27.01") || !strings.Contains(kand.Description, "22.24") {
-			t.Errorf("model-kandinsky5-t2v-lite 描述应同步瘦身后实测体积 22.24 GB: %s", kand.Description)
+		if strings.Contains(kand.Description, "27.01") || !strings.Contains(kand.Description, "13.69") {
+			t.Errorf("model-kandinsky5-t2v-lite 描述应同步 ComfyUI 16步蒸馏总重 13.69 GiB: %s", kand.Description)
 		}
 	}
 	if wan21, ok := cat.Get("model-wan21-t2v-13b"); ok {
@@ -440,8 +451,8 @@ func TestS68EmbeddedYAMLFilesLineLimitAndPureLF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 11 {
-		t.Fatalf("预期 11 份内嵌 YAML 文件，实际 %d 份", len(files))
+	if len(files) != 13 {
+		t.Fatalf("预期 13 份内嵌 YAML 文件，实际 %d 份", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {

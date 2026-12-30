@@ -37,6 +37,7 @@ interface AudioOutputItem {
   meta: string;
   model: string;
   isMusic: boolean;
+  ttfbMs?: number;
 }
 
 const MAX_AUDIOS = 12;
@@ -71,8 +72,13 @@ const { selection, editorText, speakerGroups, designs, customAllowed, customLabe
 const speedInput = ref<number | "">("");
 const stepsInput = ref<number | "">("");
 const seedInput = ref<string | number>("");
+const durationInput = ref<number | "">("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
 const instructionsInput = ref("");
+// 语音合成默认开启实时流式边收边播（音乐生成固定整曲无损渲染，不受该开关影响）
+const streamEnabled = ref(true);
+const liveTtfbMs = ref<number | null>(null);
+const streamingReceiving = ref(false);
 const DIALECT_PRESETS = [
   { label: "四川话", text: "请用四川话自然流畅地朗读" },
   { label: "粤语", text: "请用粤语自然亲切地朗读" },
@@ -88,6 +94,7 @@ const audios = ref<AudioOutputItem[]>([]);
 
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
+let liveAudioCtx: AudioContext | null = null;
 let isUnmounted = false;
 let applyingPrefill = false;
 let pendingHydrationPrefill: { id: number; text: string; params?: Record<string, unknown> } | null = null;
@@ -98,10 +105,172 @@ const hasOverride = computed(() =>
     (capabilities.value.instructions === "dialect" && instructionsInput.value.trim()) ||
     (capabilities.value.speed && speedInput.value !== "") ||
     (capabilities.value.steps && stepsInput.value !== "") ||
+    (capabilities.value.duration && durationInput.value !== "") ||
     (capabilities.value.seed && String(seedInput.value ?? "").trim() !== "") ||
     (!capabilities.value.builtin && responseFormat.value)
   )
 );
+
+function formatTtfbLabel(ms: number): string {
+  const safe = Math.max(1, Math.round(ms));
+  return safe >= 1000 ? `${(safe / 1000).toFixed(2)} 秒` : `${safe} 毫秒`;
+}
+
+function stopLiveStreamAudio(): void {
+  if (liveAudioCtx) {
+    try {
+      void liveAudioCtx.close();
+    } catch {
+      /* 忽略已关闭上下文异常 */
+    }
+    liveAudioCtx = null;
+  }
+}
+
+/** 修正流式 WAV 占位头（0xFFFFFFFF 或 0）的 RIFF/data 字节长度，保证浏览器解码、拖动与下载完全合法 */
+function fixStreamingWavHeader(raw: Uint8Array): Uint8Array {
+  if (raw.byteLength < 44) return raw;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (
+    view.getUint32(0, false) !== 0x52494646 ||
+    view.getUint32(8, false) !== 0x57415645
+  ) {
+    return raw;
+  }
+  const riffSize = view.getUint32(4, true);
+  let offset = 12;
+  let dataSizeOffset = -1;
+  while (offset + 8 <= raw.byteLength) {
+    const chunkId = view.getUint32(offset, false);
+    const chunkSize = view.getUint32(offset + 4, true);
+    if (chunkId === 0x64617461) {
+      dataSizeOffset = offset + 4;
+      break;
+    }
+    if (chunkSize === 0xffffffff || offset + 8 + chunkSize > raw.byteLength) break;
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+  const needFixRiff = riffSize === 0xffffffff || riffSize === 0;
+  const needFixData =
+    dataSizeOffset >= 0 &&
+    (view.getUint32(dataSizeOffset, true) === 0xffffffff || view.getUint32(dataSizeOffset, true) === 0);
+  if (!needFixRiff && !needFixData) return raw;
+
+  const fixed = new Uint8Array(raw);
+  const outView = new DataView(fixed.buffer, fixed.byteOffset, fixed.byteLength);
+  outView.setUint32(4, Math.max(0, fixed.byteLength - 8), true);
+  if (dataSizeOffset >= 0) {
+    const payloadBytes = Math.max(0, fixed.byteLength - (dataSizeOffset + 4));
+    outView.setUint32(dataSizeOffset, payloadBytes, true);
+  }
+  return fixed;
+}
+
+/** 轻量级 PCM16 流式边收边播调度器（仅在浏览器支持 AudioContext 且为标准 PCM16 WAV 时启播，失败静默降级） */
+function createLiveWavStreamer() {
+  let headerParsed = false;
+  let audioFormat = 0;
+  let channels = 1;
+  let sampleRate = 24000;
+  let bitsPerSample = 16;
+  let dataOffset = 44;
+  let headerBuf = new Uint8Array(0);
+  let leftover = new Uint8Array(0);
+  let nextPlayTime = 0;
+
+  function ensureContext(): AudioContext | null {
+    if (liveAudioCtx) return liveAudioCtx;
+    const AudioCtxCtor =
+      typeof AudioContext !== "undefined"
+        ? AudioContext
+        : typeof window !== "undefined"
+        ? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+    if (!AudioCtxCtor) return null;
+    try {
+      liveAudioCtx = new AudioCtxCtor({ sampleRate });
+      nextPlayTime = liveAudioCtx.currentTime + 0.04;
+      return liveAudioCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  function schedulePcm16(pcmBytes: Uint8Array): void {
+    if (audioFormat !== 1 || bitsPerSample !== 16 || channels < 1) return;
+    const frameBytes = channels * 2;
+    const combined = new Uint8Array(leftover.byteLength + pcmBytes.byteLength);
+    combined.set(leftover, 0);
+    combined.set(pcmBytes, leftover.byteLength);
+    const usableBytes = Math.floor(combined.byteLength / frameBytes) * frameBytes;
+    leftover = combined.slice(usableBytes);
+    if (usableBytes <= 0) return;
+
+    const ctx = ensureContext();
+    if (!ctx) return;
+    const frameCount = usableBytes / frameBytes;
+    try {
+      const audioBuf = ctx.createBuffer(channels, frameCount, sampleRate);
+      const view = new DataView(combined.buffer, combined.byteOffset, usableBytes);
+      for (let ch = 0; ch < channels; ch += 1) {
+        const chData = audioBuf.getChannelData(ch);
+        for (let i = 0; i < frameCount; i += 1) {
+          const sample = view.getInt16((i * channels + ch) * 2, true);
+          chData[i] = sample / 32768;
+        }
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTime);
+      src.start(startAt);
+      nextPlayTime = startAt + audioBuf.duration;
+    } catch {
+      /* 忽略流式排播异常，收完后由完整音频控件兜底播放 */
+    }
+  }
+
+  function feed(chunk: Uint8Array): void {
+    if (!chunk.byteLength) return;
+    if (!headerParsed) {
+      const merged = new Uint8Array(headerBuf.byteLength + chunk.byteLength);
+      merged.set(headerBuf, 0);
+      merged.set(chunk, headerBuf.byteLength);
+      headerBuf = merged;
+      if (headerBuf.byteLength < 44) return;
+      const view = new DataView(headerBuf.buffer, headerBuf.byteOffset, headerBuf.byteLength);
+      if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) {
+        headerParsed = true;
+        audioFormat = 0;
+        return;
+      }
+      audioFormat = view.getUint16(20, true);
+      channels = view.getUint16(22, true);
+      sampleRate = view.getUint32(24, true);
+      bitsPerSample = view.getUint16(34, true);
+      let off = 12;
+      dataOffset = 44;
+      while (off + 8 <= headerBuf.byteLength) {
+        if (view.getUint32(off, false) === 0x64617461) {
+          dataOffset = off + 8;
+          break;
+        }
+        const sz = view.getUint32(off + 4, true);
+        if (sz === 0xffffffff || off + 8 + sz > headerBuf.byteLength) break;
+        off += 8 + sz + (sz % 2);
+      }
+      headerParsed = true;
+      if (headerBuf.byteLength > dataOffset) {
+        schedulePcm16(headerBuf.slice(dataOffset));
+      }
+      headerBuf = new Uint8Array(0);
+      return;
+    }
+    schedulePcm16(chunk);
+  }
+
+  return { feed };
+}
 
 function applyPrefill(p: { id: number; text: string; params?: Record<string, unknown> }): void {
   if (!capabilities.value.speech) return;
@@ -121,6 +290,9 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
       const st = Number(p.params.steps);
       stepsInput.value =
         capabilities.value.steps && Number.isInteger(st) && st >= 1 && st <= 200 ? st : "";
+      const dur = Number(p.params.audio_duration ?? p.params.duration);
+      durationInput.value =
+        capabilities.value.duration && Number.isFinite(dur) && dur >= 5 && dur <= 240 ? Math.round(dur) : "";
       const sd = Number(p.params.seed);
       seedInput.value =
         capabilities.value.seed && Number.isInteger(sd) && sd >= 0 && sd <= MAX_SEED_INT32
@@ -143,7 +315,7 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
 
 // 用户一旦主动编辑台词、音色或音频参数，立刻放弃尚未消费的异步水合预填，避免后台刷新覆写草稿
 watch(
-  [inputText, selection, editorText, instructionsInput, speedInput, stepsInput, seedInput, responseFormat],
+  [inputText, selection, editorText, instructionsInput, speedInput, stepsInput, durationInput, seedInput, responseFormat],
   () => {
     if (!applyingPrefill && pendingHydrationPrefill) {
       pendingHydrationPrefill = null;
@@ -183,8 +355,11 @@ watch(
     if (!isInitialMount && prevModel.trim() && prevModel !== nextModel && abortCtrl) {
       abortCtrl.abort();
       abortCtrl = null;
+      stopLiveStreamAudio();
       stopTimer();
       loading.value = false;
+      liveTtfbMs.value = null;
+      streamingReceiving.value = false;
     }
 
     pendingHydrationPrefill = null;
@@ -192,6 +367,7 @@ watch(
     instructionsInput.value = "";
     speedInput.value = "";
     stepsInput.value = "";
+    durationInput.value = "";
     seedInput.value = "";
     responseFormat.value = "";
   },
@@ -280,11 +456,14 @@ function stopTimer(): void {
 }
 
 function cancelGenerate(): void {
+  stopLiveStreamAudio();
   if (abortCtrl) {
     abortCtrl.abort();
     if (!isUnmounted) ui.notify("info", "已取消本次音频合成");
     abortCtrl = null;
   }
+  liveTtfbMs.value = null;
+  streamingReceiving.value = false;
   stopTimer();
   loading.value = false;
 }
@@ -294,6 +473,7 @@ function resetNeutral(): void {
   instructionsInput.value = "";
   speedInput.value = "";
   stepsInput.value = "";
+  durationInput.value = "";
   seedInput.value = "";
   responseFormat.value = "";
 }
@@ -382,6 +562,12 @@ async function generateAudio(): Promise<void> {
     errorText.value = "采样步数须为 1 ~ 200 之间的整数，留空将跟随模型默认。";
     return;
   }
+  const parsedDuration =
+    capabilities.value.duration && String(durationInput.value ?? "").trim() !== "" ? Number(durationInput.value) : undefined;
+  if (parsedDuration !== undefined && (!Number.isFinite(parsedDuration) || parsedDuration < 5 || parsedDuration > 240)) {
+    errorText.value = "歌曲时长须在 5 ~ 240 秒之间，留空将遵循模型默认时长。";
+    return;
+  }
   const cleanSeed = capabilities.value.seed ? String(seedInput.value ?? "").trim() : "";
   let parsedSeed: number | undefined;
   if (cleanSeed) {
@@ -398,8 +584,13 @@ async function generateAudio(): Promise<void> {
   }
 
   const isMusic = capabilities.value.music;
+  const useStream = !isMusic && streamEnabled.value;
+
+  stopLiveStreamAudio();
   loading.value = true;
   errorText.value = "";
+  liveTtfbMs.value = null;
+  streamingReceiving.value = false;
   startTimer();
   const controller = new AbortController();
   abortCtrl = controller;
@@ -418,9 +609,11 @@ async function generateAudio(): Promise<void> {
     if (requestedFormat) body.response_format = requestedFormat;
     if (parsedSpeed !== undefined) body.speed = parsedSpeed;
     if (parsedSteps !== undefined) body.steps = parsedSteps;
+    if (parsedDuration !== undefined) body.audio_duration = parsedDuration;
     if (parsedSeed !== undefined) body.seed = parsedSeed;
     if (speech.voice) body.voice = speech.voice;
     if (resolvedInstructions) body.instructions = resolvedInstructions;
+    if (useStream) body.stream = true;
 
     const res = await modelFetch(resolveApiUrl("/v1/audio/speech"), {
       method: "POST",
@@ -445,11 +638,68 @@ async function generateAudio(): Promise<void> {
       throw new Error(translateHttpError(res.status, parsedErr, raw, "/v1/audio/speech"));
     }
 
-    const rawBlob = await res.blob();
+    const headerContentType = (res.headers.get("content-type") || "").toLowerCase();
+    let rawBlob: Blob;
+    let ttfbMs: number | undefined;
+    let usedStreamingBody = false;
+
+    if (useStream && res.body && typeof res.body.getReader === "function") {
+      usedStreamingBody = true;
+      streamingReceiving.value = true;
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      const isWavStream = !headerContentType.includes("mpeg") && !headerContentType.includes("mp3");
+      const livePlayer = isWavStream ? createLiveWavStreamer() : null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (isUnmounted || abortCtrl !== controller) {
+          stopLiveStreamAudio();
+          try {
+            await reader.cancel();
+          } catch {
+            /* 忽略中止关闭异常 */
+          }
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          if (ttfbMs === undefined) {
+            ttfbMs = Math.max(1, Math.round(performance.now() - started));
+            liveTtfbMs.value = ttfbMs;
+          }
+          chunks.push(value);
+          totalBytes += value.byteLength;
+          livePlayer?.feed(value);
+        }
+      }
+      if (isUnmounted || abortCtrl !== controller) {
+        stopLiveStreamAudio();
+        return;
+      }
+      const merged = new Uint8Array(totalBytes);
+      let cursor = 0;
+      for (const c of chunks) {
+        merged.set(c, cursor);
+        cursor += c.byteLength;
+      }
+      const finalizedBytes = isWavStream ? fixStreamingWavHeader(merged) : merged;
+      rawBlob = new Blob([finalizedBytes.buffer as ArrayBuffer], {
+        type: headerContentType || "audio/wav"
+      });
+    } else {
+      rawBlob = await res.blob();
+      if (useStream) {
+        ttfbMs = Math.max(1, Math.round(performance.now() - started));
+        liveTtfbMs.value = ttfbMs;
+      }
+    }
+
     if (isUnmounted || abortCtrl !== controller) return;
     await verifyAudio(rawBlob);
     if (isUnmounted || abortCtrl !== controller) return;
-    const contentType = (res.headers.get("content-type") || rawBlob.type || "").toLowerCase();
+    const contentType = (headerContentType || rawBlob.type || "").toLowerCase();
     const isMP3 =
       contentType.includes("mpeg") ||
       contentType.includes("mp3") ||
@@ -462,9 +712,12 @@ async function generateAudio(): Promise<void> {
     const elapsed = ((performance.now() - started) / 1000).toFixed(2);
     const simulated = res.headers.get("X-Nexus-Mode") === "simulation";
     const resultLabel = simulated ? "示例音频（未调用真实模型）" : "音频合成完成";
-    const meta = `${simulated ? resultLabel + " · " : ""}${ext.toUpperCase()} · ${formatBytes(blob.size)} · 耗时 ${elapsed} 秒`;
+    const streamBadge = useStream
+      ? `${usedStreamingBody ? "流式" : "整包回退"} · 首包 TTFB ${formatTtfbLabel(ttfbMs ?? 1)} · `
+      : "";
+    const meta = `${simulated ? resultLabel + " · " : ""}${streamBadge}${ext.toUpperCase()} · ${formatBytes(blob.size)} · 总耗时 ${elapsed} 秒`;
 
-    pushAudioWithCap({ id: `aud-${Date.now()}`, url, text: input, ext, meta, model, isMusic });
+    pushAudioWithCap({ id: `aud-${Date.now()}`, url, text: input, ext, meta, model, isMusic, ttfbMs });
     ui.notify("success", simulated ? "已取得示例音频" : resultLabel, meta);
     emit("archive", {
       model,
@@ -476,8 +729,10 @@ async function generateAudio(): Promise<void> {
         ...(resolvedInstructions ? { instructions: resolvedInstructions } : {}),
         ...(parsedSpeed !== undefined ? { speed: parsedSpeed } : {}),
         ...(parsedSteps !== undefined ? { steps: parsedSteps } : {}),
+        ...(parsedDuration !== undefined ? { audio_duration: parsedDuration } : {}),
         ...(parsedSeed !== undefined ? { seed: parsedSeed } : {}),
         ...(requestedFormat ? { response_format: requestedFormat } : {}),
+        ...(useStream ? { stream: true, ttfb_ms: ttfbMs } : {}),
         ...(simulated ? { mode: "simulation" } : {})
       }
     });
@@ -492,6 +747,7 @@ async function generateAudio(): Promise<void> {
     }
   } finally {
     if (abortCtrl === controller) {
+      streamingReceiving.value = false;
       stopTimer();
       abortCtrl = null;
       loading.value = false;
@@ -510,6 +766,7 @@ onBeforeUnmount(() => {
 const mediaElements = ref<HTMLMediaElement[]>([]);
 onDeactivated(() => {
   voiceLibraryOpen.value = false;
+  stopLiveStreamAudio();
   for (const media of mediaElements.value) media.pause();
 });
 </script>
@@ -627,6 +884,9 @@ onDeactivated(() => {
         <p v-else-if="libraryEnabled && libraryState === 'ready' && !compatible.length" class="text-[11px] text-nexus-muted">
           {{ capabilities.clone ? "点「管理音色」上传参考录音，即可选用自己的声音。" : "训练完成的兼容音色会出现在这里。" }}
         </p>
+        <p v-if="capabilities.sglangOmni" class="text-[11px] text-sky-700 dark:text-sky-300">
+          当前为 SGLang Omni 高并发真流式档，支持参考录音克隆与亚秒级首包，暂不支持专属训练音色（LoRA）。
+        </p>
       </div>
 
       <div v-if="capabilities.instructions === 'dialect'" class="space-y-1.5">
@@ -681,6 +941,18 @@ onDeactivated(() => {
             class="nexus-input py-1.5 font-mono"
           />
         </label>
+        <label v-if="capabilities.duration" class="space-y-1">
+          <span class="text-nexus-muted">歌曲时长（5~240 秒，选填）</span>
+          <input
+            v-model="durationInput"
+            type="number"
+            step="1"
+            min="5"
+            max="240"
+            placeholder="留空跟默认"
+            class="nexus-input py-1.5 font-mono"
+          />
+        </label>
         <label v-if="capabilities.seed" class="space-y-1">
           <span class="text-nexus-muted">随机种子 Seed（选填）</span>
           <input
@@ -704,8 +976,29 @@ onDeactivated(() => {
         </label>
       </div>
 
-      <div v-if="loading" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 dark:text-sky-300">
-        推理显卡正在合成高清音频，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒...
+      <label
+        v-if="!capabilities.music"
+        class="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 text-[11px] text-nexus-text dark:border-emerald-400/30 dark:bg-emerald-950/30"
+      >
+        <div class="space-y-0.5">
+          <span class="font-semibold">实时流式边收边播（stream）</span>
+          <p class="text-[10px] text-nexus-muted">默认开启并记录首包响应耗时（TTFB），兼容流式 WAV 与整包自动回退</p>
+        </div>
+        <input
+          v-model="streamEnabled"
+          type="checkbox"
+          data-testid="audio-stream-toggle"
+          class="h-4 w-4 shrink-0 rounded accent-emerald-600"
+        />
+      </label>
+
+      <div v-if="loading" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-800 dark:text-sky-200">
+        <template v-if="liveTtfbMs !== null">
+          已收到首包（首包响应耗时 TTFB <strong class="font-mono">{{ formatTtfbLabel(liveTtfbMs) }}</strong>），{{ streamingReceiving ? "正在实时边收边播剩余音频流" : "正在整理可下载音频" }}，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒...
+        </template>
+        <template v-else>
+          推理显卡正在{{ capabilities.music ? "编曲并渲染整首歌曲" : streamEnabled ? "流式合成高清语音" : "合成高清音频" }}，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒...
+        </template>
       </div>
 
       <div

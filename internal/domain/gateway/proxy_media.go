@@ -37,6 +37,11 @@ func MountV1Routes(r chi.Router, svc *Service) {
 	r.Post("/v1/images/jobs/{id}/cancel", svc.handleCancelImageJob)
 	r.Get("/v1/images/files/{filename}", svc.handleServeImageFile)
 	r.Post("/v1/videos/generations", svc.handleVideosGenerations)
+	r.Post("/v1/videos/jobs", svc.handleCreateVideoJob)
+	r.Get("/v1/videos/jobs/{id}", svc.handleGetVideoJob)
+	r.Get("/v1/videos/jobs/{id}/events", svc.handleVideoJobSSE)
+	r.Post("/v1/videos/jobs/{id}/cancel", svc.handleCancelVideoJob)
+	r.Get("/v1/videos/files/{filename}", svc.handleServeVideoFile)
 	r.Post("/v1/audio/speech", svc.handleAudioSpeech)
 	r.Post("/v1/audio/transcriptions", svc.handleAudioTranscriptions)
 }
@@ -78,6 +83,12 @@ func (s *Service) handleJSONMediaForward(
 	if modality == "image" {
 		if asyncFlag, ok := payload["async"].(bool); ok && asyncFlag {
 			s.submitAsyncImageJob(w, r, key, payload, started)
+			return
+		}
+	}
+	if modality == "video" {
+		if asyncFlag, ok := payload["async"].(bool); ok && asyncFlag {
+			s.submitAsyncVideoJob(w, r, key, payload, started)
 			return
 		}
 	}
@@ -479,6 +490,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	type preparedSpeechTarget struct {
 		target     RouteTarget
 		cloneVoice *resolvedVoice
+		clientRefs []clientAudioReference
 		payload    map[string]any
 	}
 	voiceLookupCache := make(map[string]*resolvedVoice)
@@ -498,19 +510,36 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return v, nil
 	}
 
+	parsedClientRefs, hasClientRefs, clientRefErr := parseClientSGLangReferences(payload)
 	prepared := make([]preparedSpeechTarget, 0, len(targets))
 	var cloneUnsupportedMsg string
+	var sglangLoraRejected bool
 	var paramUnsupportedErr error
+	clientPassedLoraID := hasNonEmptyLoraIDField(payload)
+	streamRequested := isAudioStreamRequested(payload, r)
 	cleanClientVoice := strings.TrimSpace(clientVoice)
+targetLoop:
 	for _, t := range targets {
+		isSGLang := isSGLangOmniSpeechTarget(t)
+		if clientPassedLoraID && isSGLang {
+			sglangLoraRejected = true
+			continue
+		}
 		effVoice := effectiveTargetVoice(clientVoice, t.Tuning)
 		var cloneVoice *resolvedVoice
 		var vErr error
-		controls := catalog.BuiltinAudioControls(t.ModelName)
-		// 仅内置及平台托管语音合成（tts-server）部署联查本地「我的音色」库，自定义启动命令或非内置家族模型直接透传原生音色名，防止重名误封杀 422。
-		if t.builtinAudio {
+		controls := catalog.BuiltinAudioControlsForBackend(t.ModelName, t.AudioBackend, t.PipelineKind)
+		// 仅内置、平台托管语音合成（tts-server）及支持克隆的 SGLang Omni 部署联查本地「我的音色」库，
+		// 自定义启动命令或非内置家族模型直接透传原生音色名，防止重名误封杀 422。
+		if t.builtinAudio || isSGLang {
 			// 支持自由描述且不支持克隆的内置模型，曲风不应作为本地音色名查询。
-			if controls.SupportsCustomVoice() || !controls.AcceptsVoice(effVoice) {
+			shouldLookup := false
+			if controls.IsKnown() {
+				shouldLookup = controls.SupportsCustomVoice() || !controls.AcceptsVoice(effVoice)
+			} else if isSGLang && isSGLangOmniCloneCapable(t) && strings.TrimSpace(effVoice) != "" && !isDefaultSpeechVoiceAlias(effVoice) {
+				shouldLookup = true
+			}
+			if shouldLookup {
 				cloneVoice, vErr = lookupTargetVoice(effVoice)
 			}
 			// 若过时热调音色既不被内置音色接受又不在本地音色库中（随后会被 compatibleAudioTuning 丢弃），
@@ -529,17 +558,46 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
 			return
 		}
+		var candClientRefs []clientAudioReference
 		if cloneVoice != nil {
+			if isSGLang && cloneVoice.kind == "lora" {
+				sglangLoraRejected = true
+				continue
+			}
 			supported, msg := targetSupportsCustomVoice(t, cloneVoice, modelName)
 			if !supported {
 				cloneUnsupportedMsg = msg
 				continue
 			}
+		} else if isSGLang && hasClientRefs {
+			// 外部 API 直传 references 安全透传（仅限 SGLang Omni 支持克隆的模型，且严格限定合法内联音频 data: URI；命中「我的音色」时以音色库优先）。
+			if clientRefErr != nil {
+				paramUnsupportedErr = clientRefErr
+				continue
+			}
+			if !isSGLangOmniCloneCapable(t) || (controls.IsKnown() && !controls.Clone) {
+				cloneUnsupportedMsg = fmt.Sprintf("模型 %s 的当前检查点不支持参考音克隆，请改用 Base 克隆档或其他支持克隆的 SGLang Omni 配方", modelName)
+				continue
+			}
+			if controls.RequiresRefText {
+				for _, ref := range parsedClientRefs {
+					if strings.TrimSpace(ref.Text) == "" {
+						cloneUnsupportedMsg = fmt.Sprintf("模型 %s 声音克隆必须同时提供参考录音与参考文本，请在 references 中补填参考文本 text 字段后重试", modelName)
+						continue targetLoop
+					}
+				}
+			}
+			candClientRefs = parsedClientRefs
 		}
 		checkPayload := cloneShallowMap(payload)
-		// 统一剥离客户端传入的全部私有参考音频/训练音色字段（含 Drama-3 references、ref_audio、spk_audio_prompt），
-		// 仅允许后续由网关按已登记克隆/训练音色安全写入。
+		// 统一剥离客户端传入的全部私有参考音频/训练音色字段（含 SGLang references、ref_audio、ref_text、spk_audio_prompt、lora_id），
+		// 仅允许后续由网关按已登记音色或已校验规范化的安全内联 references 写入上游载荷。
 		stripPrivateAudioReferenceFields(checkPayload)
+		for k := range checkPayload {
+			if strings.EqualFold(strings.TrimSpace(k), "ref_text") {
+				delete(checkPayload, k)
+			}
+		}
 		// 显式空字符串 response_format 视作未指定：在注入热调前删键，既不阻断热调默认格式注入，
 		// 也避免保留空串键透传内置引擎触发 422（非空纯空白串仍保留由 validateSpeechTarget 报错拦截）。
 		if rawFmt, ok := checkPayload["response_format"].(string); ok && rawFmt == "" {
@@ -556,17 +614,36 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if cloneVoice != nil {
 			delete(checkPayload, "voice") // 克隆或训练音色由参考录音/权重决定声音，按默认音色通过参数校验
 		}
-		if vErr := validateSpeechTarget(t, checkPayload); vErr != nil {
+		validatePayload := checkPayload
+		// 原生增量真流式后端（SGLang Omni 流式 TTS 与内置 Kokoro）在 stream=true 时同时支持 wav 与 pcm，
+		// 校验内置其余参数时对合法流式 pcm 放行，其余非流式或非支持后端仍严守 wav 护栏。
+		if streamRequested && supportsNativeAudioStreaming(t) {
+			if rf, ok := checkPayload["response_format"].(string); ok && strings.EqualFold(rf, "pcm") {
+				validatePayload = cloneShallowMap(checkPayload)
+				validatePayload["response_format"] = "wav"
+			}
+		}
+		if vErr := validateSpeechTarget(t, validatePayload); vErr != nil {
 			paramUnsupportedErr = vErr
 			continue
 		}
 		prepared = append(prepared, preparedSpeechTarget{
 			target:     t,
 			cloneVoice: cloneVoice,
+			clientRefs: candClientRefs,
 			payload:    checkPayload,
 		})
 	}
 	if len(prepared) == 0 {
+		if sglangLoraRejected {
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+				Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+				RoutingStrategy: strategy, StatusCode: http.StatusBadRequest, Mode: string(mode),
+				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errSGLangOmniLoraUnsupported,
+			})
+			writeOpenAIError(w, http.StatusBadRequest, errSGLangOmniLoraUnsupported, "invalid_request_error", "sglang_omni_lora_unsupported")
+			return
+		}
 		if cloneUnsupportedMsg != "" {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cloneUnsupportedMsg})
@@ -672,34 +749,65 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		}
 		if cloneVoice != nil {
 			forward["voice"] = "default"
-			if cloneVoice.kind == "lora" {
-				forward["lora_id"] = cloneVoice.id
-			} else if strings.Contains(strings.ToLower(target.ModelName), "drama-3") {
+			if isSGLangOmniSpeechTarget(target) {
+				// 严格按 sglang-omni 契约组装 references 数组（严禁再发 ref_audio / reference_audio_b64 / reference_text / lora_id）。
 				refEntry := map[string]any{
 					"audio_path": "data:audio/wav;base64," + getCloneAudioB64(cloneVoice),
 				}
-				if cloneVoice.refText != "" {
-					refEntry["text"] = cloneVoice.refText
+				if cleanRefText := strings.TrimSpace(cloneVoice.refText); cleanRefText != "" {
+					refEntry["text"] = cleanRefText
 				}
 				forward["references"] = []map[string]any{refEntry}
+				delete(forward, "ref_audio")
+				delete(forward, "ref_text")
+				delete(forward, "reference_audio_b64")
+				delete(forward, "reference_text")
+				delete(forward, "lora_id")
+			} else if cloneVoice.kind == "lora" {
+				forward["lora_id"] = cloneVoice.id
 			} else {
 				forward["reference_audio_b64"] = getCloneAudioB64(cloneVoice)
 				if cloneVoice.refText != "" {
 					forward["reference_text"] = cloneVoice.refText
 				}
 			}
+		} else if len(cand.clientRefs) > 0 && isSGLangOmniSpeechTarget(target) {
+			refs := make([]map[string]any, 0, len(cand.clientRefs))
+			for _, ref := range cand.clientRefs {
+				entry := map[string]any{
+					"audio_path": ref.AudioPath,
+				}
+				if ref.Text != "" {
+					entry["text"] = ref.Text
+				}
+				refs = append(refs, entry)
+			}
+			forward["references"] = refs
+			delete(forward, "ref_audio")
+			delete(forward, "ref_text")
+			delete(forward, "reference_audio_b64")
+			delete(forward, "reference_text")
+			delete(forward, "lora_id")
 		}
-		streamRequested := isAudioStreamRequested(payload, r)
-		chunks := splitTTSSentences(toStringOrEmpty(forward["input"]), target.ModelName, streamRequested)
-		// Non-WAV formats cannot be concatenated safely. Synthesize the full text once.
-		if f, ok := forward["response_format"].(string); ok && strings.TrimSpace(f) != "" && !strings.EqualFold(f, "wav") {
-			chunks = []string{toStringOrEmpty(forward["input"])}
+		inputForTarget := strings.TrimSpace(toStringOrEmpty(forward["input"]))
+		useNativeStream := streamRequested &&
+			supportsNativeAudioStreaming(target) &&
+			utf8.RuneCountInString(inputForTarget) <= defaultTTSSplitThresholdRunes
+		var chunks []string
+		if !useNativeStream {
+			chunks = splitTTSSentences(toStringOrEmpty(forward["input"]), target.ModelName, streamRequested)
+			// 非 WAV 格式无法安全拼接音频帧，改为整段单次合成。
+			if f, ok := forward["response_format"].(string); ok && strings.TrimSpace(f) != "" && !strings.EqualFold(f, "wav") {
+				chunks = []string{toStringOrEmpty(forward["input"])}
+			}
 		}
 		ttsPriority := 20
 		if !streamRequested && utf8.RuneCountInString(inputText) > defaultTTSSplitThresholdRunes {
 			ttsPriority = 15
 		}
-		releaseSched, coresident, schedErr := s.audioSched.acquire(workCtx, target.NodeID, "tts", ttsPriority)
+		releaseSched, coresident, schedErr := s.audioSched.acquireWithLimit(
+			workCtx, target.NodeID, "tts", ttsPriority, resolveAudioTargetMaxConcurrent(target),
+		)
 		if schedErr != nil {
 			s.releaseCircuitProbe(cbTok)
 			if errors.Is(schedErr, ErrAudioQueueFull) {
@@ -721,11 +829,14 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		var attemptErr error
-		if streamRequested && len(chunks) > 0 {
+		if streamRequested && (useNativeStream || len(chunks) > 0) {
 			sentHeader, streamErr := func() (bool, error) {
 				defer releaseSched()
 				release := s.beginNodeInFlight(target.NodeID)
 				defer release()
+				if useNativeStream {
+					return s.streamNativeAudioSpeech(w, workReq, target, forward, attemptTimeout, coresident, started)
+				}
 				return s.streamSegmentedAudioSpeech(w, workReq, target, forward, chunks, cloneVoice, attemptTimeout, coresident, started)
 			}()
 			if streamErr == nil {
@@ -923,20 +1034,139 @@ func effectiveTargetVoice(clientVoice string, tune *RuntimeTuning) string {
 	return voice
 }
 
+const errSGLangOmniLoraUnsupported = "当前高并发 SGLang Omni 引擎暂不支持专属训练音色热加载，请改用单路原生配方（如 VoxCPM2 原生档）"
+
+// clientAudioReference 表示经网关校验并规范化的外部 API 裸传内联参考音频项。
+type clientAudioReference struct {
+	AudioPath string
+	Text      string
+}
+
+// isSafeInlineAudioDataURI 限定客户端裸传参考音频仅允许 data:audio/* 或 data:application/octet-stream 内联数据，
+// 严防外链、本地路径或非音频 MIME（如 data:text/html）绕过安全防线。
+func isSafeInlineAudioDataURI(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !isInlineMediaURL(trimmed) {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	return strings.HasPrefix(low, "data:audio/") || strings.HasPrefix(low, "data:application/octet-stream")
+}
+
+// parseClientSGLangReferences 解析并规范化外部 API 裸传的 references 数组：
+// 兼容 audio 与 audio_path 两种字段名，统一映射为上游标准 audio_path 并保留可选 text；
+// 仅接收安全内联音频数据，拒绝外链、本地路径、非字符串或畸形结构。
+func parseClientSGLangReferences(payload map[string]any) ([]clientAudioReference, bool, error) {
+	var rawVal any
+	found := false
+	for k, v := range payload {
+		if strings.EqualFold(strings.TrimSpace(k), "references") && v != nil {
+			rawVal = v
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, false, nil
+	}
+	rawList, ok := rawVal.([]any)
+	if !ok {
+		return nil, true, errors.New("参数 references 必须为合法参考音频数组")
+	}
+	if len(rawList) == 0 {
+		return nil, false, nil
+	}
+	if len(rawList) > 32 {
+		return nil, true, errors.New("参数 references 项数超出上限（最多 32 项）")
+	}
+	out := make([]clientAudioReference, 0, len(rawList))
+	for _, item := range rawList {
+		obj, ok := item.(map[string]any)
+		if !ok || obj == nil {
+			return nil, true, errors.New("references 数组中每一项均须为对象")
+		}
+		var audioRaw any
+		if v, exists := obj["audio_path"]; exists && v != nil {
+			audioRaw = v
+		} else if v, exists := obj["audio"]; exists && v != nil {
+			audioRaw = v
+		}
+		audioStr, ok := audioRaw.(string)
+		audioStr = strings.TrimSpace(audioStr)
+		if !ok || !isSafeInlineAudioDataURI(audioStr) {
+			return nil, true, errors.New("references 项必须提供合法内联音频（data:audio/...）的 audio_path 或 audio 字段")
+		}
+		var textStr string
+		if rawText, exists := obj["text"]; exists && rawText != nil {
+			s, ok := rawText.(string)
+			if !ok {
+				return nil, true, errors.New("references 项的 text 字段必须为字符串类型")
+			}
+			textStr = strings.TrimSpace(s)
+		}
+		out = append(out, clientAudioReference{
+			AudioPath: audioStr,
+			Text:      textStr,
+		})
+	}
+	return out, true, nil
+}
+
+// hasNonEmptyLoraIDField 检测客户端请求 JSON 中是否显式传入了非空 lora_id 字段（含大小写变体）。
+func hasNonEmptyLoraIDField(payload map[string]any) bool {
+	for k, v := range payload {
+		if !strings.EqualFold(strings.TrimSpace(k), "lora_id") || v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			if strings.TrimSpace(s) != "" {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isDefaultSpeechVoiceAlias(voice string) bool {
+	switch strings.ToLower(strings.TrimSpace(voice)) {
+	case "", "default", "alloy", "nova", "shimmer", "echo", "onyx", "fable":
+		return true
+	default:
+		return false
+	}
+}
+
 // targetSupportsCustomVoice 判断目标部署是否支持指定的克隆或训练自定义音色。
 func targetSupportsCustomVoice(t RouteTarget, v *resolvedVoice, modelName string) (bool, string) {
 	if v == nil {
 		return true, ""
 	}
 	isLora := v.kind == "lora"
-	ctrl := catalog.BuiltinAudioControls(t.ModelName)
+	ctrl := catalog.BuiltinAudioControlsForBackend(t.ModelName, t.AudioBackend, t.PipelineKind)
+	if isSGLangOmniSpeechTarget(t) {
+		if isLora {
+			return false, errSGLangOmniLoraUnsupported
+		}
+		if !isSGLangOmniCloneCapable(t) || (ctrl.IsKnown() && !ctrl.Clone) {
+			return false, fmt.Sprintf("模型 %s 的当前检查点不支持参考音克隆，请改用 Base 克隆档或其他支持克隆的 SGLang Omni 配方", modelName)
+		}
+		if ctrl.RequiresRefText && strings.TrimSpace(v.refText) == "" {
+			return false, fmt.Sprintf("模型 %s 声音克隆必须同时提供参考录音与参考文本，请先为音色「%s」补填参考文本后重试", modelName, v.name)
+		}
+		return true, ""
+	}
 	if t.builtinAudio && ((isLora && ctrl.TrainFamily != "" && ctrl.TrainFamily == v.trainModel) || (!isLora && ctrl.Clone)) {
+		if !isLora && ctrl.RequiresRefText && strings.TrimSpace(v.refText) == "" {
+			return false, fmt.Sprintf("模型 %s 声音克隆必须同时提供参考录音与参考文本，请先为音色「%s」补填参考文本后重试", modelName, v.name)
+		}
 		return true, ""
 	}
 	if isLora {
 		return false, fmt.Sprintf("「%s」是用 %s 训练的音色，只能用 %s 合成，当前模型是 %s", v.name, catalog.TrainModelLabel(v.trainModel), catalog.TrainModelLabel(v.trainModel), modelName)
 	}
-	return false, fmt.Sprintf("模型 %s 不支持克隆音色「%s」，请改用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、Drama-3、OmniVoice 或 Chatterbox 部署", modelName, v.name)
+	return false, fmt.Sprintf("模型 %s 不支持克隆音色「%s」，请改用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、Drama-3、ZONOS3-Mini、Ming-3.0-tts、Fish S2-Pro、dots.tts-mf、OmniVoice 或 Chatterbox 部署", modelName, v.name)
 }
 
 func (s *Service) postJSONToTarget(

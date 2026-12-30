@@ -46,12 +46,12 @@ def _release_asr_gpu_memory():
 
 
 def resolve_asr_mode(whisper_or_mode=None, env=None):
-    """兼容旧布尔值（True=whisper/False=sensevoice）与四路字符串模式（whisper|faster_whisper|sensevoice|qwen3_asr）。"""
+    """兼容旧布尔值（True=whisper/False=sensevoice）与五路字符串模式（whisper|faster_whisper|sensevoice|qwen3_asr|fun_asr_nano）。"""
     if isinstance(whisper_or_mode, bool):
         return "whisper" if whisper_or_mode else "sensevoice"
     if isinstance(whisper_or_mode, str) and whisper_or_mode.strip():
         val = whisper_or_mode.strip().lower()
-        if val in ("whisper", "faster_whisper", "sensevoice", "qwen3_asr"):
+        if val in ("whisper", "faster_whisper", "sensevoice", "qwen3_asr", "fun_asr_nano"):
             return val
     src = os.environ if env is None else env
     raw = (src.get("NEXUS_ASR") or "whisper").strip().lower()
@@ -59,13 +59,15 @@ def resolve_asr_mode(whisper_or_mode=None, env=None):
         return "faster_whisper"
     if raw in ("qwen3_asr", "qwen3-asr", "qwen_asr"):
         return "qwen3_asr"
+    if raw in ("fun_asr_nano", "fun-asr-nano", "funasr_nano"):
+        return "fun_asr_nano"
     if raw == "sensevoice":
         return "sensevoice"
     return "whisper"
 
 
 def load_qwen3_asr_engine(mid, cuda):
-    """使用原生 transformers AutoProcessor + AutoModelForMultimodalLM 加载 Qwen3-ASR-hf（无需开启远端代码）。"""
+    """使用原生 transformers AutoProcessor + AutoModelForMultimodalLM 加载 Qwen3-ASR-hf（CUDA 开启 sdpa，无需远端代码）。"""
     try:
         import torch
         from transformers import AutoModelForMultimodalLM, AutoProcessor
@@ -79,17 +81,26 @@ def load_qwen3_asr_engine(mid, cuda):
 
     device = "cuda:0" if cuda else "cpu"
     dtype = (torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16) if cuda else torch.float32
-    print(f"[语音转写] 正在加载 Qwen3-ASR 模型 {mid}（设备={device}，精度={dtype}）...", flush=True)
+    print(f"[语音转写] 正在加载 Qwen3-ASR 模型 {mid}（设备={device}，精度={dtype}，attn=sdpa）...", flush=True)
     processor = AutoProcessor.from_pretrained(mid)
+    load_kw = {"device_map": device, "dtype": dtype}
+    if cuda:
+        load_kw["attn_implementation"] = "sdpa"
     try:
-        model = AutoModelForMultimodalLM.from_pretrained(mid, device_map=device, dtype=dtype)
+        model = AutoModelForMultimodalLM.from_pretrained(mid, **load_kw)
     except TypeError as exc:
         err_l = str(exc).lower()
-        if "dtype" in err_l or "unexpected keyword" in err_l:
-            model = AutoModelForMultimodalLM.from_pretrained(mid, device_map=device, torch_dtype=dtype)
+        if any(k in err_l for k in ("dtype", "attn_implementation", "unexpected keyword")):
+            try:
+                model = AutoModelForMultimodalLM.from_pretrained(mid, device_map=device, dtype=dtype)
+            except TypeError:
+                model = AutoModelForMultimodalLM.from_pretrained(mid, device_map=device, torch_dtype=dtype)
         else:
             raise
     model.eval()
+    rt_info = globals().get("_ASR_RUNTIME_INFO")
+    if isinstance(rt_info, dict):
+        rt_info.update({"engine": "qwen3_asr", "compute_type": str(dtype).replace("torch.", ""), "vad_enabled": False, "vad_status": "energy_chunked"})
     return (processor, model), "qwen3_asr"
 
 
@@ -196,23 +207,41 @@ def run_qwen3_asr_infer(engine, data, sr, language=None):
         inputs = None
         output_ids = None
         try:
-            tdir = resolve_private_temp_dir()
-            with tempfile.NamedTemporaryFile(dir=str(tdir), prefix="qwen_asr_", suffix=".wav", delete=False) as tf:
-                tmp_wav = tf.name
-                if os.name == "posix":
-                    os.chmod(tmp_wav, 0o600)
-            sf.write(tmp_wav, seg_data, sr_i, format="WAV", subtype="PCM_16")
-            req_kw = {"audio": tmp_wav}
-            if clean_lang:
-                try:
-                    sig = _inspect.signature(processor.apply_transcription_request)
-                    params = sig.parameters
-                    if "language" in params or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                        req_kw["language"] = clean_lang
-                except (TypeError, ValueError):
-                    pass
+            try:
+                import numpy as _qnp
+                mem_audio = _qnp.asarray(seg_data, dtype=_qnp.float32).reshape(-1)
+            except Exception:
+                mem_audio = seg_data
+            extra_kw = {}
+            try:
+                sig = _inspect.signature(processor.apply_transcription_request)
+                params = sig.parameters
+                has_vkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if clean_lang and ("language" in params or has_vkw):
+                    extra_kw["language"] = clean_lang
+                if "sampling_rate" in params:
+                    extra_kw["sampling_rate"] = sr_i
+                elif "processor_kwargs" in params:
+                    extra_kw["processor_kwargs"] = {"return_tensors": "pt", "audio_kwargs": {"sampling_rate": sr_i}}
+            except (TypeError, ValueError):
+                if clean_lang:
+                    extra_kw["language"] = clean_lang
             with _infer_ctx():
-                inputs = _move_inputs(processor.apply_transcription_request(**req_kw), model)
+                try:
+                    # 优先直接传递内存 numpy 数组免除临时 WAV 磁盘中转；仅在旧处理器拒收数组时优雅回落私有临时文件
+                    raw_in = processor.apply_transcription_request(audio=mem_audio, **extra_kw)
+                except (TypeError, ValueError, OSError):
+                    tdir = resolve_private_temp_dir()
+                    with tempfile.NamedTemporaryFile(dir=str(tdir), prefix="qwen_asr_", suffix=".wav", delete=False) as tf:
+                        tmp_wav = tf.name
+                        if os.name == "posix":
+                            os.chmod(tmp_wav, 0o600)
+                    sf.write(tmp_wav, seg_data, sr_i, format="WAV", subtype="PCM_16")
+                    fb_kw = {"audio": tmp_wav}
+                    if "language" in extra_kw:
+                        fb_kw["language"] = extra_kw["language"]
+                    raw_in = processor.apply_transcription_request(**fb_kw)
+                inputs = _move_inputs(raw_in, model)
                 output_ids = model.generate(**inputs, max_new_tokens=512)
                 prompt_len = inputs["input_ids"].shape[1]
                 generated_ids = output_ids[:, prompt_len:]

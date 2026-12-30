@@ -19,8 +19,8 @@ func TestS79G4BlackwellNVFP4CatalogAndVLLMTurbo(t *testing.T) {
 	svc, _, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
 
 	cat := catalog.MustLoad()
-	if cat.Len() != 125 {
-		t.Fatalf("内置配方总数应为 125，实际 %d", cat.Len())
+	if cat.Len() != 136 {
+		t.Fatalf("内置配方总数应为 136，实际 %d", cat.Len())
 	}
 
 	type wantG4 struct {

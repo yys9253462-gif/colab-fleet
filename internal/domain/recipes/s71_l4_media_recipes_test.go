@@ -14,8 +14,8 @@ import (
 // LLM 无审查 LoRA 显存账增量以及 ASR+TTS 同卡常驻显存护栏。
 func TestS71L4MediaRecipesAndCorrections(t *testing.T) {
 	cat := catalog.MustLoad()
-	if cat.Len() != 125 {
-		t.Fatalf("内置配方总数应为 125，实际 %d", cat.Len())
+	if cat.Len() != 136 {
+		t.Fatalf("内置配方总数应为 136，实际 %d", cat.Len())
 	}
 
 	// 1. FLUX 3 Image Klein 默认官方 int8-convrot + 必填 W4A8 upsampler + 官方固定 16 步
@@ -41,15 +41,18 @@ func TestS71L4MediaRecipesAndCorrections(t *testing.T) {
 			ming.Workflow.Steps, ming.Workflow.L4SpeedSource, ming.Workflow.L4SpeedLabel, ming.Workflow.VRAMLedger)
 	}
 
-	// 3. Z-Image Turbo 分引擎步数与社区 FP8 说明；Qwen-Image-2.1 Turbo 固定 8 步 sigma + 防黑图 + 非商用
+	// 3. Z-Image Turbo 升级为默认 Comfy INT8 8 步（并经量化路由保留 Diffusers BF16 9 步）；Qwen-Image-2.1 Turbo 默认 Comfy INT8+W4A8 + 固定 8 步 sigma + 防黑图 + 非商用
 	zTurbo, _ := cat.Get("model-z-image-turbo")
-	if zTurbo.Workflow.Steps != 9 || !strings.Contains(zTurbo.Description, "ComfyUI") || !strings.Contains(zTurbo.Description, "unsloth/Z-Image-Turbo-FP8") {
-		t.Fatalf("Z-Image Turbo 分引擎与社区 FP8 口径不符: steps=%d desc=%q", zTurbo.Workflow.Steps, zTurbo.Description)
+	if zTurbo.ModelRepo != "Comfy-Org/Z-Image-Turbo" || zTurbo.Workflow.PipelineKind != "comfy_z_image_turbo" || zTurbo.Workflow.Steps != 8 || !strings.Contains(zTurbo.Description, "ComfyUI") || !strings.Contains(zTurbo.Description, "Diffusers") {
+		t.Fatalf("Z-Image Turbo 升级后 Comfy 默认 8 步与双引擎口径不符: repo=%q pk=%q steps=%d desc=%q", zTurbo.ModelRepo, zTurbo.Workflow.PipelineKind, zTurbo.Workflow.Steps, zTurbo.Description)
+	}
+	if zBF16, okRoute := ResolveImageQuantRoute(&zTurbo, "bf16"); !okRoute || zBF16.ModelRepo != "Tongyi-MAI/Z-Image-Turbo" || zBF16.DefaultSteps != 9 || zBF16.GuidanceScale != "0.0" {
+		t.Fatalf("Z-Image Turbo 的 bf16 路由应映射至 Tongyi-MAI/Z-Image-Turbo 9 步 guidance=0.0，实际 ok=%v route=%+v", okRoute, zBF16)
 	}
 	qwen21t, _ := cat.Get("model-qwen-image-21-turbo")
 	const wantSigmas = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568"
-	if qwen21t.Workflow.FixedSigmas != wantSigmas || qwen21t.Workflow.SageAttention != "off" || qwen21t.Workflow.LicenseWarning == "" {
-		t.Fatalf("Qwen-Image-2.1 Turbo 固定 sigma / SageAttention 防黑图 / 非商用警示异常: %+v", qwen21t.Workflow)
+	if qwen21t.ModelRepo != "Comfy-Org/Qwen-Image-2.1" || qwen21t.Workflow.PipelineKind != "comfy_qwen_image_21_turbo" || qwen21t.Workflow.QuantTag != "comfy_int8_w4a8" || qwen21t.Workflow.FixedSigmas != wantSigmas || qwen21t.Workflow.SageAttention != "off" || qwen21t.Workflow.LicenseWarning == "" {
+		t.Fatalf("Qwen-Image-2.1 Turbo Comfy INT8+W4A8 / 固定 sigma / SageAttention 防黑图 / 非商用警示异常: repo=%q wf=%+v", qwen21t.ModelRepo, qwen21t.Workflow)
 	}
 
 	// 4. MiniMax-H3-Image 大卡专属不下放；SenseVoice FunASR v1.1；Qwen3-ASR 2.35B；faster-whisper mobiuslabsgmbh；Fish S2 24GB 级
@@ -62,8 +65,8 @@ func TestS71L4MediaRecipesAndCorrections(t *testing.T) {
 		t.Fatalf("SenseVoice-Small 许可证须标明 FunASR v1.1 有条件商用，实际 lic=%q warn=%q", sv.LicenseName, sv.Workflow.LicenseWarning)
 	}
 	qasr, _ := cat.Get("model-qwen3-asr-1.7b")
-	if qasr.ParamsB < 2.3 || qasr.EstimatedVRAMGB < 7.0 {
-		t.Fatalf("Qwen3-ASR 1.7B 须按实际 2.35B 重算显存账，实际 params=%.2f vram=%.2f", qasr.ParamsB, qasr.EstimatedVRAMGB)
+	if qasr.ParamsB < 2.0 || qasr.EstimatedVRAMGB < 7.0 {
+		t.Fatalf("Qwen3-ASR 1.7B 须按 HF 实测 2.04B 重算显存账，实际 params=%.2f vram=%.2f", qasr.ParamsB, qasr.EstimatedVRAMGB)
 	}
 	fw, _ := cat.Get("model-faster-whisper-large-v3-turbo")
 	if fw.ModelRepo != "mobiuslabsgmbh/faster-whisper-large-v3-turbo" || fw.Workflow.PipelineKind != "faster_whisper_asr" {

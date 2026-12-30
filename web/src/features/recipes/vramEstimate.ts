@@ -74,6 +74,41 @@ export function isStrataRecipe(recipe?: { workflow_json?: Record<string, unknown
   return engine === "strata";
 }
 
+/** 识别配方是否使用多模态生图引擎（diffusers-image，覆盖原生 Diffusers 与无头 ComfyUI 加速路线） */
+export function isDiffusersImageRecipe(recipe?: {
+  category?: string;
+  workflow_json?: Record<string, unknown> | null;
+} | null): boolean {
+  const engine = typeof recipe?.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  return engine === "diffusers-image";
+}
+
+/** 识别配方是否使用视频生成引擎（diffusers-video，覆盖原生 Diffusers 与 ComfyUI 视频加速路线） */
+export function isDiffusersVideoRecipe(recipe?: {
+  category?: string;
+  workflow_json?: Record<string, unknown> | null;
+} | null): boolean {
+  const engine = typeof recipe?.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  if (engine === "diffusers-video") return true;
+  return !engine && (recipe?.category || "").trim().toLowerCase() === "video";
+}
+
+/** 识别配方是否使用语音合成、语音转写或音乐生成引擎（tts-server / transformers-audio） */
+export function isAudioRecipe(recipe?: {
+  category?: string;
+  workflow_json?: Record<string, unknown> | null;
+} | null): boolean {
+  const engine = typeof recipe?.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  if (engine === "tts-server" || engine === "transformers-audio") return true;
+  return !engine && (recipe?.category || "").trim().toLowerCase() === "audio";
+}
+
 export interface RecipeRamBounds {
   /** 常规常驻模式所需主机系统内存（GiB） */
   estimatedRamGb: number;
@@ -452,6 +487,12 @@ export function isBelowSM80Gpu(gpu?: string | null): boolean {
   return /\b(T4|V100|P100|P40|P4|K80|M60|TITAN\s+RTX|GTX\s*1\d{3}|RTX\s*20\d{2}|QUADRO\s+RTX\s*[4568]000)\b|^T4[-_/]|^V100[-_/]|^P100[-_/]/.test(upper);
 }
 
+/** 识别显卡是否属于 G4 Blackwell 架构（仅该架构原生支持 NVFP4 硬件四比特精度） */
+function isBlackwellGpu(gpu?: string | null): boolean {
+  const name = gpu?.trim().toUpperCase().replace(/^NVIDIA /, "") || "";
+  return ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name) || name.includes("BLACKWELL");
+}
+
 /** 与后端显卡架构判定一致：全引擎拦截非 Blackwell 显卡运行 NVFP4，同时校验 Qwen4 bf16_nvfp4_kv 缓存档。 */
 export function nvfp4Unavailable(quant?: string, gpu?: string, modelId?: string) {
   const qLow = (quant || "").trim().toLowerCase();
@@ -459,9 +500,7 @@ export function nvfp4Unavailable(quant?: string, gpu?: string, modelId?: string)
   const isNativeKV = qLow === "bf16_nvfp4_kv";
   const isAnyNVFP4 = isNativeKV || qLow.includes("nvfp4") || mLow.includes("nvfp4");
   if (!isAnyNVFP4) return false;
-  const name = gpu?.trim().toUpperCase().replace(/^NVIDIA /, "") || "";
-  const isG4 = ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name) || name.includes("BLACKWELL");
-  if (!isG4) return true;
+  if (!isBlackwellGpu(gpu)) return true;
   if (isNativeKV && mLow && !/qwen4.*35b.*uncensored/i.test(mLow)) {
     return true;
   }
@@ -533,7 +572,11 @@ export function nodeBudget(
   const block = blocked
     ? tier!.reason
     : nvfp4Unavailable(effectiveQuant, gpu, estimate?.input?.model_id)
-    ? "NVFP4 缓存仅适用于指定的 Qwen4 配方和 G4 Blackwell 显卡"
+    ? (
+      isBlackwellGpu(gpu)
+        ? "NVFP4 键值缓存档位仅适用于指定的 Qwen4 配方"
+        : "当前显卡非 Blackwell 架构，严禁使用 NVFP4 精度，请切换 INT8-ConvRot / FP8 / GGUF 档位"
+    )
     : "";
   const tierTotal = (tier?.usable_vram_gb && tier.usable_vram_gb > 0 ? tier.usable_vram_gb : tier?.vram_gb) ?? 0;
   const required =
@@ -663,9 +706,31 @@ export const QUANT_LABELS: Record<string, string> = {
   Q2_0: "Q2_0 紧凑二比特档（Strata）",
   Q2_K: "Q2_K 二比特实验压缩档",
   "int8-convrot": "INT8-ConvRot 官方旋转八比特量化（L4 推荐）",
-  comfy_int8_w4a8: "Comfy-Org INT8 + W4A8 组合路线（L4 推荐）",
+  int8_convrot: "INT8-ConvRot 官方旋转八比特量化（L4 推荐）",
+  comfy_int8_w4a8: "ComfyUI INT8 + W4A8 组合直驻路线（L4 推荐）",
+  w4a8_int8: "W4A8 + INT8 精简核（L4 推荐）",
+  fp8_mixed: "FP8 混合低精度量化（L4 全常驻推荐）",
+  Q4_K_M_4step: "GGUF Q4_K_M + 4步闪电 LoRA（L4 极速推荐）",
+  Q4_K_M_8step: "GGUF Q4_K_M + 8步闪电 LoRA（均衡画质）",
+  int8_dmd_8step: "INT8-ConvRot + 8步 DMD 极速 LoRA（L4 推荐）",
+  int8_sft_25step: "INT8-ConvRot + 25步原版精绘（高细节）",
+  bnb_nf4: "NF4 四比特预量化（bitsandbytes）",
   gguf_q8_0: "社区 GGUF Q8_0 八比特档",
   int8_offload: "INT8 降档 + 分时 CPU 卸载（L4 适配）",
+  bf16_offload: "BF16 原精度 + 分时 CPU 卸载（L4 适配）",
+  fp8_4step: "FP8 + 4步闪电（L4 极速视频推荐）",
+  fp16_4step: "FP16 + 4步闪电直出（L4 极速视频推荐）",
+  bf16_4step: "BF16 + 4步闪电全常驻（L4 轻量视频推荐）",
+  bf16_16step: "BF16 16步蒸馏路线（L4 极速推荐）",
+  bf16_distilled_8step: "BF16 8步蒸馏直出（L4 极速推荐）",
+  fp8_distilled_8step: "FP8 8步蒸馏直出（L4 高画质推荐）",
+  fp8_cfg_distilled: "FP8 CFG 蒸馏档（轻显存备选）",
+  diffusers_sft: "原版 Diffusers SFT 路线（兼容回退）",
+  diffusers_bf16: "原版 Diffusers BF16 路线（兼容回退）",
+  diffusers_fp32: "原版 Diffusers FP32 路线（兼容回退）",
+  fp32: "全精度 FP32（原生无量化）",
+  float16: "半精度 FP16（高吞吐推荐）",
+  int8_float16: "混合八比特 INT8+FP16（共卡极限省显存）",
   "faster-whisper": "CTranslate2 faster-whisper 极速量化"
 };
 
@@ -801,13 +866,133 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
   vision_mode: {
     off: "关闭视觉（纯文本极速模式 · 省约 2.64 GiB 显存）",
     on: "开启原生视觉看图（加载 Qwen4 视觉分支 · 约 +2.64 GiB 显存）"
+  },
+  quant_tag: {
+    comfy_int8_w4a8: "ComfyUI INT8+W4A8 直驻（L4 极速推荐）",
+    int8_convrot: "INT8-ConvRot 核（L4 极速推荐）",
+    "int8-convrot": "INT8-ConvRot 核（L4 极速推荐）",
+    w4a8_int8: "W4A8+INT8 精简核（L4 推荐）",
+    fp8: "FP8 低精度（显存减半加速）",
+    fp8_mixed: "FP8 低精度混合直驻（L4 推荐）",
+    fp8_4step: "FP8 + 4步闪电（L4 极速视频推荐）",
+    fp16_4step: "4步闪电直出（FP16 极速推荐）",
+    bf16_4step: "BF16 + 4步闪电（L4 全常驻推荐）",
+    bf16_16step: "16步蒸馏路线（BF16 极速推荐）",
+    bf16_distilled_8step: "8步蒸馏直出（BF16 极速推荐）",
+    fp8_distilled_8step: "FP8 + 8步蒸馏直出（L4 高画质推荐）",
+    fp8_cfg_distilled: "FP8 CFG 蒸馏档（轻显存备选）",
+    diffusers_sft: "原版 Diffusers SFT 路线（兼容回退）",
+    diffusers_bf16: "原版 Diffusers BF16 路线（兼容回退）",
+    diffusers_fp32: "原版 Diffusers FP32 路线（兼容回退）",
+    bf16_offload: "BF16 原精度 + 分时 CPU 卸载（L4 适配）",
+    int8_offload: "INT8 降档 + 分时 CPU 卸载（L4 适配）",
+    Q4_K_M: "GGUF Q4_K_M 均衡四比特档",
+    Q4_K_M_4step: "GGUF Q4 + 4步闪电（L4 极速推荐）",
+    Q4_K_M_8step: "GGUF Q4 + 8步闪电（均衡画质）",
+    int8_dmd_8step: "INT8 + 8步 DMD 极速（L4 推荐）",
+    int8_sft_25step: "INT8 + 25步原版精绘（高细节）",
+    gguf_q8_0: "社区 GGUF Q8_0 八比特档",
+    bnb_nf4: "NF4 四比特预量化",
+    fp16: "半精度 FP16（通用轻量加速）",
+    bf16: "原版 BF16（无损高精度推荐大卡）",
+    fp32: "全精度 FP32（原生无量化）",
+    "faster-whisper": "CTranslate2 批处理转写量化"
+  },
+  quantization: {
+    bf16: "原版 BF16（真实无损精度 · SGLang Omni 推荐）",
+    fp16: "半精度 FP16（通用轻量加速）",
+    fp8: "八比特 FP8（低显存加速）",
+    int8: "八比特 INT8（节省显存）",
+    int4: "四比特 INT4（极省显存）",
+    fp32: "全精度 FP32（原生无量化）",
+    bf16_offload: "BF16 + 分时 CPU 卸载（L4 适配）",
+    int8_offload: "INT8 + 分时 CPU 卸载（L4 适配）",
+    "faster-whisper": "CTranslate2 批处理转写量化"
+  },
+  compute_type: {
+    float16: "半精度 FP16（高吞吐默认推荐）",
+    int8_float16: "混合八比特 INT8+FP16（共卡极限省显存）",
+    int8: "纯八比特 INT8（极低显存占用）",
+    bfloat16: "脑浮点 BF16（L4/A100 原生兼容）",
+    float32: "全精度 FP32（最高精度）"
+  },
+  stream_chunked: {
+    on: "开启分块实时流式（亚秒级首包推荐）",
+    off: "关闭实时流式（整句生成后一次返回）",
+    auto: "自动按后端能力启用流式输出"
+  },
+  max_num_seqs: {
+    "1": "1 路（单路独享最低显存）",
+    "2": "2 路（轻量并发）",
+    "4": "4 路（常规并发）",
+    "6": "6 路（中等并发）",
+    "8": "8 路（L4 推荐高并发）",
+    "12": "12 路（L4 满血高并发）",
+    "16": "16 路（轻量模型超高并发）"
+  },
+  audio_backend: {
+    "sglang-omni": "SGLang Omni 高并发真流式引擎",
+    "faster-whisper": "CTranslate2 批处理转写引擎",
+    diffusers: "Diffusers BF16 直驻引擎",
+    native: "原生单路推理引擎"
+  },
+  sage_attention: {
+    on: "开启（SM80+ 注意力核提速）",
+    off: "关闭（兼容优先 · Qwen 系列防黑图默认）",
+    auto: "自动探测（L4/A100/G4 自动开，T4 自动跳过）",
+    force: "强制开启（跳过 Qwen 防黑图护栏 · 仅调试用）"
+  },
+  fast_fp8_matmul: {
+    on: "开启（快速 FP8 矩阵乘 · Ada/Hopper/Blackwell）",
+    off: "关闭（标准矩阵计算 · 防黑图与兼容优先）",
+    auto: "自动按显卡架构启用"
+  },
+  torch_compile: {
+    off: "关闭（免首次编译等待 · 推荐默认）",
+    on: "开启（图编译提速 · 首次出图需预热约 1~3 分钟）"
+  },
+  teacache: {
+    off: "关闭（完整步数采样 · 低步数蒸馏默认防崩图）",
+    on: "开启（跨步缓存提速 · 仅建议 20+ 步非蒸馏）",
+    auto: "自动按步数判定（低步数蒸馏自动禁用）"
+  },
+  vae_tiling: {
+    on: "开启 VAE 分块解码（2K 高清防爆显存 · 推荐）",
+    off: "关闭 VAE 分块（大卡整图无接缝直解）",
+    auto: "自动按分辨率与显存切换"
+  },
+  encoder_offload: {
+    on: "开启编码器分时卸载（文本编码后回落内存 · L4 省显存）",
+    off: "关闭卸载（全组件常驻显存 · 连续出图更快）",
+    auto: "自动按显存余量决定常驻或卸载"
+  },
+  prompt_upsampler: {
+    w4a8_required: "内置 W4A8 提示词扩写（官方必需）",
+    required: "内置提示词扩写（官方必需）",
+    auto: "自动按显存启停扩写器（小卡防爆显存自动跳过）",
+    on: "开启内置提示词扩写（丰富画面细节）",
+    off: "关闭内置扩写（直出原始提示词 · 更省显存）"
+  },
+  guidance_scale: {
+    "0": "0.0（无引导蒸馏单通）",
+    "0.0": "0.0（无引导蒸馏单通）",
+    "1": "1.0（蒸馏直出引导系数 · 推荐）",
+    "1.0": "1.0（蒸馏直出引导系数 · 推荐）",
+    "1.5": "1.5（轻度引导系数）",
+    "1.75": "1.75（平衡负向词引导系数）",
+    "2.5": "2.5（中等写实引导系数）",
+    "3.5": "3.5（标准写实引导系数）",
+    "4": "4.0（高保真精细引导系数）",
+    "4.0": "4.0（高保真精细引导系数）"
   }
 };
 
-/** 将下拉选项枚举值转为中文易读标签，未命中则原样保留。 */
+/** 将下拉选项枚举值转为中文易读标签，未命中则按量化表兜底或原样保留。 */
 export function formatAdvancedOptionLabel(key: string, opt: string): string {
   const byKey = ADVANCED_OPTION_LABELS[key];
   if (byKey && byKey[opt]) return byKey[opt];
+  if ((key === "quant_tag" || key === "quantization") && QUANT_LABELS[opt]) return QUANT_LABELS[opt];
+  if (key === "max_num_seqs" && /^\d+$/.test(opt.trim())) return `${opt.trim()} 路并发`;
   return opt;
 }
 
@@ -879,6 +1064,663 @@ export function describeVllmAcceleration(
     g4Tip = "G4 长时间满载推理可在下方将「核函数自调优模式」切为极限吞吐以榨干 Blackwell 算力。";
   }
   return { badges, g4Tip };
+}
+
+export interface ImageAccelerationBadge {
+  label: string;
+  tone: "emerald" | "sky" | "amber" | "rose" | "neutral";
+}
+
+export interface ImageQuantStepSuggestion {
+  recommendedSteps: number;
+  hint: string;
+}
+
+export interface ImageAccelerationSummary {
+  /** 当前量化/引擎路线中文名称 */
+  routeLabel: string;
+  /** 加速项与安全护栏中文徽章列表 */
+  badges: ImageAccelerationBadge[];
+  /** 性能与编译预热等操作提示 */
+  tips: string[];
+  /** 防黑图、防崩图与架构兼容警示项 */
+  warnings: string[];
+  /** 随量化路线联动的步数建议中文说明 */
+  stepHint: string;
+  /** 当前量化路线对应的推荐采样步数（无特殊联动时为 null） */
+  recommendedSteps: number | null;
+}
+
+/** 按生图模型与当前选中的 quant_tag 推导联动步数建议（如 Z-Image-Turbo 8/9 步、Qwen-Image-2512 4/8 步、MOSS 8/25 步）。 */
+export function resolveImageQuantStepSuggestion(
+  recipe: {
+    id?: string;
+    name?: string;
+    model_repo?: string;
+    default_quant?: string;
+    workflow_json?: Record<string, unknown> | null;
+  } | null | undefined,
+  quantTag?: string | null
+): ImageQuantStepSuggestion | null {
+  if (!recipe) return null;
+  const wf = recipe.workflow_json || {};
+  const qLow = String(quantTag ?? wf.quant_tag ?? recipe.default_quant ?? "").trim().toLowerCase();
+  const sig = `${recipe.id || ""} ${recipe.name || ""} ${recipe.model_repo || ""} ${String(wf.model_id || "")} ${String(wf.pipeline_kind || "")}`.toLowerCase();
+
+  if (/z[-_ ]?image[-_ ]?turbo/.test(sig)) {
+    if (qLow === "int8_convrot" || qLow === "int8-convrot") {
+      return {
+        recommendedSteps: 8,
+        hint: "当前 ComfyUI INT8-ConvRot 路线建议 8 步（CFG=1.0），切原版 BF16 走 Diffusers 9 步"
+      };
+    }
+    if (qLow === "fp8" || qLow === "gguf_q8_0") {
+      return {
+        recommendedSteps: 9,
+        hint: "当前 Diffusers 量化路线建议 9 步（无引导 guidance=0.0），ComfyUI 路线对应 8 步"
+      };
+    }
+    return {
+      recommendedSteps: 9,
+      hint: "当前原版 BF16（Diffusers）路线建议 9 步（guidance=0.0），切 INT8-ConvRot 核对应 8 步"
+    };
+  }
+
+  if (/z[-_ ]?image(?!.*turbo)/i.test(sig) && !/turbo/.test(sig)) {
+    if (qLow === "int8_convrot" || qLow === "int8-convrot") {
+      return {
+        recommendedSteps: 25,
+        hint: "当前 ComfyUI INT8-ConvRot 路线建议 25 步（CFG=4.0），切原版 BF16 走 Diffusers 30 步"
+      };
+    }
+    if (qLow === "bf16") {
+      return {
+        recommendedSteps: 30,
+        hint: "当前原版 BF16（Diffusers）路线建议 30 步（CFG=4.0），切 INT8-ConvRot 核对应 25 步"
+      };
+    }
+  }
+
+  if (/chroma1[-_ ]?hd/i.test(sig)) {
+    if (qLow === "fp8_mixed") {
+      return {
+        recommendedSteps: 26,
+        hint: "当前 ComfyUI FP8mixed 三仓路线建议 26 步（CFG=3.5），切原版 BF16 对应 28 步"
+      };
+    }
+    if (qLow === "bf16") {
+      return {
+        recommendedSteps: 28,
+        hint: "当前原版 BF16（Diffusers）路线建议 28 步（CFG=3.5），切 FP8mixed 核对应 26 步"
+      };
+    }
+  }
+
+  if (qLow === "q4_k_m_4step") {
+    return {
+      recommendedSteps: 4,
+      hint: "当前 GGUF Q4 + 4步闪电 LoRA 路线建议 4 步（极速直出，切 8步档可增细节）"
+    };
+  }
+  if (qLow === "q4_k_m_8step") {
+    return {
+      recommendedSteps: 8,
+      hint: "当前 GGUF Q4 + 8步闪电 LoRA 路线建议 8 步（均衡细节，切 4步档可翻倍提速）"
+    };
+  }
+
+  if (qLow === "int8_dmd_8step") {
+    return {
+      recommendedSteps: 8,
+      hint: "当前 INT8 + 8步 DMD 极速路线建议 8 步（CFG=1.0，切原版 SFT 路线为 25 步）"
+    };
+  }
+  if (qLow === "int8_sft_25step") {
+    return {
+      recommendedSteps: 25,
+      hint: "当前 INT8 + 25步原版精绘路线建议 25 步（CFG=2.5，切 8步 DMD 档极速出图）"
+    };
+  }
+
+  if (/qwen[-_ ]?image[-_ ]?2\.?1(?!.*turbo)/i.test(sig) && !/turbo/.test(sig)) {
+    if (qLow === "comfy_int8_w4a8") {
+      return {
+        recommendedSteps: 25,
+        hint: "当前 ComfyUI INT8+W4A8 直驻路线建议 25 步（L4 全常驻，切 BF16 为 40 步）"
+      };
+    }
+    if (qLow === "bf16") {
+      return {
+        recommendedSteps: 40,
+        hint: "当前原版 BF16 路线建议 40 步（高精慢绘，切 ComfyUI INT8+W4A8 为 25 步）"
+      };
+    }
+  }
+
+  if (/qwen[-_ ]?image[-_ ]?2\.?1.*turbo/i.test(sig)) {
+    return {
+      recommendedSteps: 8,
+      hint: "固化官方 8 步时间步表（切量化路线时步数保持 8 步不变）"
+    };
+  }
+
+  return null;
+}
+
+/** 将生图量化标识映射为精炼的中文路线名称与徽章色调。 */
+function resolveImageQuantRoute(rawQuant: string): { label: string; tone: ImageAccelerationBadge["tone"] } {
+  const clean = rawQuant.trim();
+  const qLow = clean.toLowerCase();
+  if (qLow === "comfy_int8_w4a8") return { label: "ComfyUI INT8+W4A8 直驻", tone: "emerald" };
+  if (qLow === "int8_convrot" || qLow === "int8-convrot") return { label: "INT8-ConvRot 核", tone: "emerald" };
+  if (qLow === "w4a8_int8") return { label: "W4A8+INT8 精简核", tone: "emerald" };
+  if (qLow === "fp8" || qLow === "fp8_mixed") return { label: "FP8 低精度", tone: "emerald" };
+  if (qLow === "q4_k_m_4step") return { label: "GGUF Q4 + 4步闪电", tone: "emerald" };
+  if (qLow === "q4_k_m_8step") return { label: "GGUF Q4 + 8步闪电", tone: "emerald" };
+  if (qLow === "q4_k_m") return { label: "GGUF Q4 量化", tone: "emerald" };
+  if (qLow === "int8_dmd_8step") return { label: "INT8 + 8步 DMD 极速", tone: "emerald" };
+  if (qLow === "int8_sft_25step") return { label: "INT8 + 25步精绘", tone: "sky" };
+  if (qLow === "gguf_q8_0") return { label: "GGUF Q8_0 量化", tone: "emerald" };
+  if (qLow === "bnb_nf4" || qLow === "int4" || qLow === "bitsandbytes") return { label: "NF4 四比特量化", tone: "sky" };
+  if (qLow === "fp16") return { label: "半精度 FP16", tone: "sky" };
+  if (!qLow || qLow === "bf16") return { label: "原版 BF16", tone: "neutral" };
+  if (qLow.includes("nvfp4")) return { label: "NVFP4 四比特", tone: "amber" };
+  return { label: `${clean} 路线`, tone: "neutral" };
+}
+
+/** 汇总 diffusers-image 生图配方的量化路线、SageAttention、TeaCache、VAE 分块、编码器卸载与编译预热状态。 */
+export function describeImageAcceleration(
+  recipe: {
+    id?: string;
+    name?: string;
+    category?: string;
+    default_quant?: string;
+    model_repo?: string;
+    workflow_json?: Record<string, unknown> | null;
+  } | null | undefined,
+  formParams: Record<string, unknown>,
+  gpuType?: string | null
+): ImageAccelerationSummary | null {
+  if (!isDiffusersImageRecipe(recipe)) return null;
+  const wf = recipe?.workflow_json || {};
+  const rawQuant = String(formParams.quant_tag ?? wf.quant_tag ?? recipe?.default_quant ?? "bf16").trim();
+  const qLow = rawQuant.toLowerCase();
+  const route = resolveImageQuantRoute(rawQuant);
+  const stepSuggestion = resolveImageQuantStepSuggestion(recipe, rawQuant);
+
+  const sig = `${recipe?.id || ""} ${recipe?.name || ""} ${recipe?.model_repo || ""} ${String(wf.model_id || "")} ${String(wf.pipeline_kind || "")}`.toLowerCase();
+  const isQwenImage = /qwen[-_ ]?image/.test(sig);
+  const isZImageBase =
+    (recipe?.id || "").trim().toLowerCase() === "model-z-image-base" ||
+    String(wf.pipeline_kind || "").trim().toLowerCase() === "comfy_z_image";
+  const isBelowSm80 = isBelowSM80Gpu(gpuType);
+
+  const sageRaw = String(formParams.sage_attention ?? wf.sage_attention ?? "off").trim().toLowerCase();
+  const teacacheRaw = String(formParams.teacache ?? wf.teacache ?? "off").trim().toLowerCase();
+  const vaeTilingRaw = String(formParams.vae_tiling ?? wf.vae_tiling ?? "on").trim().toLowerCase();
+  const encoderOffloadRaw = String(formParams.encoder_offload ?? wf.encoder_offload ?? "on").trim().toLowerCase();
+  const torchCompileRaw = String(formParams.torch_compile ?? wf.torch_compile ?? "off").trim().toLowerCase();
+  const fastFp8Raw = String(formParams.fast_fp8_matmul ?? wf.fast_fp8_matmul ?? "off").trim().toLowerCase();
+
+  const defaultSteps = Number(wf.steps ?? 0) || 0;
+  const formSteps = Number(formParams.steps ?? 0) || 0;
+  const effectiveSteps = stepSuggestion?.recommendedSteps ?? (formSteps > 0 ? formSteps : defaultSteps);
+  const isDistilledLowSteps = effectiveSteps > 0 && effectiveSteps <= 12;
+
+  const badges: ImageAccelerationBadge[] = [{ label: route.label, tone: route.tone }];
+  const tips: string[] = [];
+  const warnings: string[] = [];
+
+  // 1. SageAttention 状态与防黑图 / T4 SM75 护栏
+  if (isQwenImage) {
+    if (sageRaw === "force") {
+      badges.push({ label: "SageAttention 强制开启（黑图风险）", tone: "rose" });
+      warnings.push("Qwen-Image 系列已强制开启 SageAttention，可能触发全黑图异常；若成图异常请立即改回关闭。");
+    } else {
+      badges.push({ label: "Qwen 防黑图已默认关闭", tone: "amber" });
+      warnings.push("Qwen-Image 系列开启 SageAttention 易出全黑图，护栏已默认关闭以保障成图稳定。");
+    }
+  } else if (isZImageBase && (sageRaw === "off" || sageRaw === "force" || qLow !== "bf16")) {
+    if (sageRaw === "force") {
+      badges.push({ label: "SageAttention 强制开启（黑图风险）", tone: "rose" });
+      warnings.push("Z-Image 原版在 L4 25 步 CFG=4.0 下强制开启 SageAttention 易触发 NaN 全黑图；若成图异常请立即改回关闭。");
+    } else {
+      badges.push({ label: "Z-Image 原版防黑图已默认关闭", tone: "amber" });
+      warnings.push("Z-Image 原版（25 步 CFG=4.0）开启 SageAttention 1.0.6 会触发 NaN 全黑图，护栏已默认关闭以保障成图稳定。");
+    }
+  } else if (isBelowSm80) {
+    badges.push({ label: "SageAttention · T4/SM75 自动跳过", tone: sageRaw === "off" ? "neutral" : "amber" });
+    warnings.push("当前显卡为 T4 / SM75（算力低于 SM80），启动时将自动跳过 SageAttention 并回退标准注意力内核。");
+  } else if (sageRaw === "on" || sageRaw === "force") {
+    badges.push({ label: "SageAttention 加速已开启", tone: "emerald" });
+  } else if (sageRaw === "auto") {
+    badges.push({ label: "SageAttention 自动加速（SM80+）", tone: "sky" });
+  } else {
+    badges.push({ label: "SageAttention 已关闭", tone: "neutral" });
+  }
+
+  // 2. 低算力显卡与 FP8 / 快速 FP8 矩阵乘提示
+  if (isBelowSm80 && (qLow === "fp8" || qLow === "fp8_mixed")) {
+    warnings.push("当前显卡算力低于 SM80，不支持 FP8 低精度生图，请切换 BF16 / FP16 或改用 L4 及以上显卡。");
+  } else if (!isQwenImage && !isBelowSm80 && fastFp8Raw === "on") {
+    badges.push({ label: "快速 FP8 矩阵乘", tone: "emerald" });
+  }
+
+  // 3. TeaCache 步间缓存护栏与提速提示
+  if (isDistilledLowSteps) {
+    badges.push({ label: "低步数蒸馏禁用防崩图", tone: "amber" });
+    if (teacacheRaw === "on") {
+      warnings.push(`当前路线仅需 ${effectiveSteps} 步（≤ 12 步蒸馏模型），开启 TeaCache 极易糊图或崩图，运行时护栏将自动禁用。`);
+    } else {
+      tips.push(`当前为低步数蒸馏模型（${effectiveSteps} 步），已默认禁用 TeaCache 防止崩图。`);
+    }
+  } else if (effectiveSteps >= 20) {
+    if (teacacheRaw === "on") {
+      badges.push({ label: "TeaCache 步间缓存提速已开启", tone: "emerald" });
+      tips.push(`当前为 ${effectiveSteps} 步非蒸馏精绘，已开启 TeaCache 可选步间缓存提速。`);
+    } else {
+      badges.push({ label: "TeaCache 可选缓存提速", tone: "sky" });
+      tips.push(`当前为 ${effectiveSteps} 步非蒸馏模型，可按需开启 TeaCache 步间缓存进一步提速。`);
+    }
+  } else if (teacacheRaw === "on") {
+    badges.push({ label: "TeaCache 步间缓存已开启", tone: "sky" });
+  }
+
+  // 4. VAE 分块与编码器分时卸载状态
+  if (vaeTilingRaw === "off") {
+    badges.push({ label: "VAE 整图直解", tone: "sky" });
+  } else {
+    badges.push({ label: "VAE 分块防爆显存", tone: "sky" });
+  }
+
+  if (encoderOffloadRaw === "off") {
+    badges.push({ label: "编码器全常驻显存", tone: "emerald" });
+  } else {
+    badges.push({ label: "编码器分时卸载", tone: "sky" });
+  }
+
+  // 5. torch.compile 图编译与首次预热提示
+  if (torchCompileRaw === "on") {
+    badges.push({ label: "torch.compile 图编译（需首次预热）", tone: "amber" });
+    tips.push("已开启 torch.compile 图编译优化：首次冷启动与首张出图需额外预热约 1~3 分钟，预热完成后连续出图显著提速。");
+  } else {
+    badges.push({ label: "torch.compile 关闭（免首次预热）", tone: "neutral" });
+  }
+
+  return {
+    routeLabel: route.label,
+    badges,
+    tips,
+    warnings,
+    stepHint: stepSuggestion?.hint || "",
+    recommendedSteps: stepSuggestion?.recommendedSteps ?? null
+  };
+}
+
+export interface VideoAccelerationSummary {
+  /** 当前视频量化/蒸馏路线中文名称 */
+  routeLabel: string;
+  /** 视频加速项、护栏与时空网格徽章列表 */
+  badges: ImageAccelerationBadge[];
+  /** 操作建议与性能说明 */
+  tips: string[];
+  /** 硬件架构兼容、低步数缓存或尾帧爆显存警示 */
+  warnings: string[];
+  /** 当前模型家族帧数时空网格说明 */
+  frameGridHint: string;
+  /** 随视频量化/蒸馏路线联动的建议步数说明 */
+  stepHint: string;
+  /** 当前路线对应的推荐采样步数（无特殊联动时为 null） */
+  recommendedSteps: number | null;
+}
+
+/** 按视频模型与当前选中的量化/蒸馏标识推导建议步数与中文提示。 */
+export function resolveVideoQuantStepSuggestion(
+  recipe: {
+    id?: string;
+    name?: string;
+    model_repo?: string;
+    default_quant?: string;
+    workflow_json?: Record<string, unknown> | null;
+  } | null | undefined,
+  quantTag?: string | null
+): ImageQuantStepSuggestion | null {
+  if (!recipe) return null;
+  const wf = recipe.workflow_json || {};
+  const qLow = String(quantTag ?? wf.quant_tag ?? recipe.default_quant ?? "").trim().toLowerCase();
+  if (qLow === "fp8_4step") {
+    return { recommendedSteps: 4, hint: "当前 FP8 + 4步闪电 ComfyUI 路线建议 4 步（CFG=1.0，单专家轮驻稳压 L4 显存）" };
+  }
+  if (qLow === "fp16_4step") {
+    return { recommendedSteps: 4, hint: "当前 4步闪电直出路线建议 4 步（CFG=1.0，切原版 BF16 / CFG 蒸馏档对应更高步数）" };
+  }
+  if (qLow === "bf16_4step") {
+    return { recommendedSteps: 4, hint: "当前 BF16 + 4步闪电全常驻路线建议 4 步（CFG=1.0，轻量全驻留极速出片）" };
+  }
+  if (qLow === "bf16_distilled_8step" || qLow === "fp8_distilled_8step") {
+    return { recommendedSteps: 8, hint: "当前 8步蒸馏路线固化官方 0.9.8 蒸馏时间步表（建议 8 步、CFG=1.0）" };
+  }
+  if (qLow === "bf16_16step") {
+    return { recommendedSteps: 16, hint: "当前 16步蒸馏路线建议 16 步（CFG=1.0，切原版 Diffusers SFT 路线为 30 步）" };
+  }
+  if (qLow === "fp8_cfg_distilled") {
+    return { recommendedSteps: 16, hint: "当前 FP8 CFG 蒸馏档建议 16~20 步（可按需开启步间缓存提速）" };
+  }
+  if (qLow === "diffusers_sft" || qLow === "diffusers_bf16" || qLow === "diffusers_fp32") {
+    return { recommendedSteps: 30, hint: "当前原版 Diffusers 兼容路线建议 30 步（切 ComfyUI 蒸馏档可大幅提速）" };
+  }
+  return null;
+}
+
+/** 将视频量化/蒸馏标识映射为精炼的中文路线名称与徽章色调。 */
+function resolveVideoQuantRoute(rawQuant: string): { label: string; tone: ImageAccelerationBadge["tone"] } {
+  const clean = rawQuant.trim();
+  const qLow = clean.toLowerCase();
+  if (qLow === "fp8_4step") return { label: "FP8 + 4步闪电", tone: "emerald" };
+  if (qLow === "fp16_4step") return { label: "4步闪电直出", tone: "emerald" };
+  if (qLow === "bf16_4step") return { label: "BF16 + 4步闪电", tone: "emerald" };
+  if (qLow === "bf16_distilled_8step") return { label: "8步蒸馏", tone: "emerald" };
+  if (qLow === "fp8_distilled_8step") return { label: "FP8 + 8步蒸馏", tone: "emerald" };
+  if (qLow === "bf16_16step") return { label: "16步蒸馏", tone: "emerald" };
+  if (qLow === "fp8_cfg_distilled") return { label: "FP8 CFG 蒸馏", tone: "sky" };
+  if (qLow === "diffusers_sft" || qLow === "diffusers_bf16" || qLow === "diffusers_fp32") {
+    return { label: "原版 Diffusers 兼容", tone: "neutral" };
+  }
+  if (qLow === "fp8" || qLow === "fp8_mixed") return { label: "FP8 低精度", tone: "emerald" };
+  if (qLow === "fp16") return { label: "半精度 FP16", tone: "sky" };
+  if (!qLow || qLow === "bf16") return { label: "原版 BF16", tone: "neutral" };
+  return { label: `${clean} 路线`, tone: "neutral" };
+}
+
+/** 汇总视频生成配方的量化/蒸馏路线、SageAttention、3D-VAE 分块、低步数禁 TeaCache 与帧数网格状态。 */
+export function describeVideoAcceleration(
+  recipe: {
+    id?: string;
+    name?: string;
+    category?: string;
+    default_quant?: string;
+    model_repo?: string;
+    workflow_json?: Record<string, unknown> | null;
+  } | null | undefined,
+  formParams: Record<string, unknown>,
+  gpuType?: string | null
+): VideoAccelerationSummary | null {
+  if (!isDiffusersVideoRecipe(recipe)) return null;
+  const wf = recipe?.workflow_json || {};
+  const rawQuant = String(formParams.quant_tag ?? wf.quant_tag ?? recipe?.default_quant ?? "bf16").trim();
+  const qLow = rawQuant.toLowerCase();
+  const route = resolveVideoQuantRoute(rawQuant);
+  const stepSuggestion = resolveVideoQuantStepSuggestion(recipe, rawQuant);
+
+  const sig = `${recipe?.id || ""} ${recipe?.name || ""} ${recipe?.model_repo || ""} ${String(wf.model_id || "")} ${String(wf.pipeline_kind || "")}`.toLowerCase();
+  const isMiniMaxH3 = /minimax[-_]?h3/.test(sig);
+  const isLtx = /\bltx/.test(sig);
+  const isBelowSm80 = isBelowSM80Gpu(gpuType);
+
+  const sageRaw = String(formParams.sage_attention ?? wf.sage_attention ?? (isMiniMaxH3 ? "off" : "on")).trim().toLowerCase();
+  const teacacheRaw = String(formParams.teacache ?? wf.teacache ?? "off").trim().toLowerCase();
+  const vaeTilingRaw = String(formParams.vae_tiling ?? wf.vae_tiling ?? "on").trim().toLowerCase();
+  const fastFp8Raw = String(formParams.fast_fp8_matmul ?? wf.fast_fp8_matmul ?? "off").trim().toLowerCase();
+  const encoderOffloadRaw = String(formParams.encoder_offload ?? wf.encoder_offload ?? "auto").trim().toLowerCase();
+
+  const defaultSteps = Number(wf.steps ?? 0) || 0;
+  const formSteps = Number(formParams.steps ?? 0) || 0;
+  const effectiveSteps = stepSuggestion?.recommendedSteps ?? (formSteps > 0 ? formSteps : defaultSteps);
+  const isLowStepDistill = effectiveSteps > 0 && effectiveSteps <= 12;
+
+  const badges: ImageAccelerationBadge[] = [{ label: route.label, tone: route.tone }];
+  const tips: string[] = [];
+  const warnings: string[] = [];
+
+  // 1. SageAttention 与低算力 SM75 护栏
+  if (isBelowSm80) {
+    badges.push({ label: "SageAttention · T4/SM75 自动跳过", tone: "amber" });
+    warnings.push("当前显卡算力低于 SM80，启动时将自动跳过 SageAttention 并回退标准注意力内核。");
+  } else if (sageRaw === "on" || sageRaw === "force") {
+    badges.push({ label: "SageAttention 加速已开启", tone: "emerald" });
+  } else if (sageRaw === "auto") {
+    badges.push({ label: "SageAttention 自动加速（SM80+）", tone: "sky" });
+  } else {
+    badges.push({ label: "SageAttention 已关闭", tone: "neutral" });
+  }
+
+  if (isBelowSm80 && qLow.includes("fp8")) {
+    warnings.push("当前显卡算力低于 SM80，不支持 FP8 量化视频推理，请切换 BF16 / FP16 或改用 L4 及以上显卡。");
+  } else if (!isBelowSm80 && fastFp8Raw === "on") {
+    badges.push({ label: "快速 FP8 矩阵乘", tone: "emerald" });
+  }
+
+  // 2. 3D-VAE 分块防尾帧爆显存
+  if (vaeTilingRaw === "off") {
+    badges.push({ label: "3D-VAE 整帧直解", tone: "amber" });
+    warnings.push("已关闭 3D-VAE 分块解码：49~124 帧尾段解码激活峰值高，在 24GB 显卡上易触发尾帧爆显存。");
+  } else {
+    badges.push({ label: "3D-VAE 分块防尾帧爆显存", tone: "sky" });
+  }
+
+  // 3. 低步数蒸馏禁 TeaCache
+  if (isLowStepDistill) {
+    badges.push({ label: "低步数蒸馏禁 TeaCache", tone: "amber" });
+    if (teacacheRaw === "on") {
+      warnings.push(`当前为 ${effectiveSteps} 步极速蒸馏视频模型，开启 TeaCache 极易导致画面静止、色块或严重掉帧，运行时将强制禁用。`);
+    } else {
+      tips.push(`当前为 ${effectiveSteps} 步蒸馏路线，已默认禁用 TeaCache 保障帧间连贯与画质稳定。`);
+    }
+  } else if (effectiveSteps >= 16) {
+    if (teacacheRaw === "on") {
+      badges.push({ label: "TeaCache 步间缓存已开启", tone: "emerald" });
+    } else {
+      badges.push({ label: "TeaCache 可选缓存提速", tone: "sky" });
+    }
+  }
+
+  if (encoderOffloadRaw === "on") {
+    badges.push({ label: "编码器分时卸载", tone: "sky" });
+  }
+
+  // 4. 帧数时空网格提示（Wan/混元/Kandinsky 4k+1、LTX 8k+1、MiniMax-H3 >=124）
+  let frameGridHint = "";
+  if (isMiniMaxH3) {
+    badges.push({ label: "帧数网格 >=124（17k+5）", tone: "amber" });
+    frameGridHint = "MiniMax-H3 音画同步模型须满足 >=124 帧（17k+5 时空网格，推荐 124 / 192 帧），低于 124 帧将无法正常出片。";
+  } else if (isLtx) {
+    badges.push({ label: "帧数网格 8k+1", tone: "sky" });
+    frameGridHint = "LTX 系列须遵循 8k+1 时空帧数网格（推荐 49 / 97 / 121 帧），违背网格易导致尾帧循环异常。";
+  } else {
+    badges.push({ label: "帧数网格 4k+1", tone: "sky" });
+    frameGridHint = "Wan / 混元 / Kandinsky 须遵循 4k+1 时空帧数网格（推荐 49 / 81 / 121 帧），违背网格易引发尾帧撕裂。";
+  }
+
+  return {
+    routeLabel: route.label,
+    badges,
+    tips,
+    warnings,
+    frameGridHint,
+    stepHint: stepSuggestion?.hint || "",
+    recommendedSteps: stepSuggestion?.recommendedSteps ?? null
+  };
+}
+
+export interface AudioAccelerationSummary {
+  /** 推理引擎中文名称 */
+  engineLabel: string;
+  /** 并发路数中文说明 */
+  concurrencyLabel: string;
+  /** 流式首包模式中文说明 */
+  streamingLabel: string;
+  /** 同卡常驻（ASR+TTS 共卡 vs 音乐独占）中文说明 */
+  coResidentHint: string;
+  /** 是否为音乐生成模型 */
+  isMusic: boolean;
+  /** 是否推荐支持 ASR+TTS 同卡常驻 */
+  supportsCoResident: boolean;
+  /** 语音加速与并发/共卡护栏徽章列表 */
+  badges: ImageAccelerationBadge[];
+  /** 操作建议 */
+  tips: string[];
+  /** 独占与兼容警示 */
+  warnings: string[];
+}
+
+/** 汇总语音合成、语音转写与音乐生成配方的推理引擎、并发路数、流式首包模式与同卡常驻策略。 */
+export function describeAudioAcceleration(
+  recipe: {
+    id?: string;
+    name?: string;
+    category?: string;
+    default_quant?: string;
+    estimated_vram_gb?: number | null;
+    model_repo?: string;
+    workflow_json?: Record<string, unknown> | null;
+  } | null | undefined,
+  formParams: Record<string, unknown>,
+  gpuType?: string | null
+): AudioAccelerationSummary | null {
+  if (!isAudioRecipe(recipe)) return null;
+  const wf = recipe?.workflow_json || {};
+  const engine = String(wf.engine ?? "").trim().toLowerCase();
+  const audioBackend = String(formParams.audio_backend ?? wf.audio_backend ?? "").trim().toLowerCase();
+  const pipelineKind = String(wf.pipeline_kind ?? "").trim().toLowerCase();
+  const coGroup = String(wf.co_resident_group ?? "").trim().toLowerCase();
+  const quantTag = String(formParams.quant_tag ?? formParams.quantization ?? wf.quant_tag ?? wf.quantization ?? recipe?.default_quant ?? "").trim().toLowerCase();
+  const computeType = String(formParams.compute_type ?? wf.compute_type ?? "").trim().toLowerCase();
+  const streamChunked = String(formParams.stream_chunked ?? wf.stream_chunked ?? "on").trim().toLowerCase();
+  const sig = `${recipe?.id || ""} ${recipe?.name || ""} ${recipe?.model_repo || ""} ${pipelineKind}`.toLowerCase();
+
+  const isMusic =
+    coGroup === "music" ||
+    /acestep|ace-step|minimax[-_]?music|yue2/.test(sig);
+  const isAsr =
+    engine === "transformers-audio" ||
+    coGroup === "asr" ||
+    /whisper|sensevoice|qwen3[-_]?asr|fun[-_]?asr/.test(sig);
+  const isSglangOmni =
+    audioBackend === "sglang-omni" ||
+    /sglang_omni|zonos3|ming3_tts|fish_s2_pro|dots_tts|drama3/.test(pipelineKind) ||
+    /(?:^model-(?:voxcpm2|qwen3-tts|cosyvoice3|qwen3-tts-06b)-l4$|drama-3|zonos3|ming-30-tts|fish-s2-pro|dots-tts)/i.test(recipe?.id || "");
+  const isFasterWhisper =
+    audioBackend === "faster-whisper" ||
+    pipelineKind === "faster_whisper_asr" ||
+    quantTag === "faster-whisper";
+  const isCosyVoice3 = /cosyvoice3/.test(sig);
+  const isKokoro = /kokoro/.test(sig);
+  const isBelowSm80 = isBelowSM80Gpu(gpuType);
+
+  let engineLabel = "原生单路";
+  let engineTone: ImageAccelerationBadge["tone"] = "neutral";
+  if (isSglangOmni) {
+    engineLabel = "SGLang Omni 高并发真流式";
+    engineTone = "emerald";
+  } else if (isFasterWhisper) {
+    engineLabel = "CTranslate2 批处理转写";
+    engineTone = "emerald";
+  } else if (isMusic) {
+    engineLabel = quantTag.includes("offload") ? "Diffusers 分时卸载音乐" : "Diffusers BF16 音乐直驻";
+    engineTone = quantTag.includes("offload") ? "amber" : "sky";
+  }
+
+  const maxSeqsRaw = Number(formParams.max_num_seqs ?? wf.max_num_seqs ?? 0);
+  const maxSeqs = Number.isFinite(maxSeqsRaw) && maxSeqsRaw > 0 ? Math.round(maxSeqsRaw) : 0;
+
+  let concurrencyLabel = "单路串行（原生隔离）";
+  if (maxSeqs > 0) {
+    concurrencyLabel = `最高 ${maxSeqs} 路并发（max_num_seqs=${maxSeqs}）`;
+  } else if (isFasterWhisper) {
+    concurrencyLabel = "批处理 16 路并发转写（CT2）";
+  } else if (isMusic) {
+    concurrencyLabel = "单曲独占队列（防显存抖动）";
+  }
+
+  let streamingLabel = "网关分句拼接流式";
+  if (isMusic) {
+    streamingLabel = "整曲无损渲染输出（WAV）";
+  } else if (isAsr) {
+    streamingLabel = "分段批处理转写（支持 JSON / SRT / VTT 字幕）";
+  } else if (isSglangOmni && isCosyVoice3) {
+    streamingLabel = "整句流匹配声码（首包慢于 Qwen3 / VoxCPM2）";
+  } else if (isSglangOmni) {
+    streamingLabel = streamChunked === "off"
+      ? "整句合并返回（已手动关闭分块流式）"
+      : "原生逐帧真流式首包（亚秒级 TTFB）";
+  } else if (isKokoro) {
+    streamingLabel = "内置生成器流式分块（边生成边播）";
+  }
+
+  const badges: ImageAccelerationBadge[] = [{ label: engineLabel, tone: engineTone }];
+  const tips: string[] = [];
+  const warnings: string[] = [];
+
+  if (maxSeqs > 0) {
+    badges.push({ label: `并发 ${maxSeqs} 路`, tone: "sky" });
+  } else if (isFasterWhisper) {
+    badges.push({ label: "CT2 批处理转写", tone: "sky" });
+  } else if (isMusic) {
+    badges.push({ label: "单曲独占", tone: "amber" });
+  } else {
+    badges.push({ label: "原生单路", tone: "neutral" });
+  }
+
+  if (isFasterWhisper) {
+    const ctLabel = computeType === "int8_float16" ? "INT8+FP16 极省显存" : "FP16 高吞吐";
+    badges.push({ label: `计算精度 ${ctLabel}`, tone: "sky" });
+  }
+
+  if (!isMusic && !isAsr) {
+    if (isSglangOmni && !isCosyVoice3 && streamChunked !== "off") {
+      badges.push({ label: "真流式亚秒级首包", tone: "emerald" });
+    } else if (isSglangOmni && isCosyVoice3) {
+      badges.push({ label: "整句流匹配声码", tone: "sky" });
+    } else if (isKokoro) {
+      badges.push({ label: "分块流式首包", tone: "sky" });
+    } else {
+      badges.push({ label: "分句拼接流式", tone: "sky" });
+    }
+  } else if (isAsr) {
+    badges.push({ label: "SRT / VTT 字幕直出", tone: "sky" });
+  }
+
+  const estVram = Number(recipe?.estimated_vram_gb ?? 0) || 0;
+  const isLargeOnly = String(wf.l4_tier_status ?? "").trim().toLowerCase() === "large_gpu_only";
+  let supportsCoResident = false;
+  let coResidentHint = "";
+  if (isMusic) {
+    supportsCoResident = false;
+    coResidentHint = "建议独占单卡、勿与语音共卡（音乐扩散与声码显存峰值高，且网关已保底 300 秒长超时）。";
+    badges.push({ label: "建议独占单卡 · 勿与语音共卡", tone: "amber" });
+    warnings.push("音乐生成模型建议独占单卡、勿与语音共卡，避免长曲渲染触发同卡显存溢出或排队超时。");
+  } else if (isLargeOnly || estVram >= 17 || /fish[-_]?s2[-_]?pro/.test(sig)) {
+    supportsCoResident = false;
+    coResidentHint = "显存占用接近单卡安全红线，建议单卡独占部署，避免与重型 ASR / TTS 同卡常驻。";
+    badges.push({ label: "高显存 · 建议单卡独占", tone: "amber" });
+  } else {
+    supportsCoResident = true;
+    coResidentHint = "支持 ASR + TTS 同卡常驻（总显存稳压 L4 20.69 GiB 安全线即可双服务共存，网关自动对共卡并发折减保底）。";
+    badges.push({ label: "支持 ASR+TTS 同卡常驻", tone: "emerald" });
+  }
+
+  if (isSglangOmni && !isAsr) {
+    tips.push("SGLang Omni 高并发档支持参考录音克隆与真流式首包，暂不支持专属训练音色（LoRA）热加载；需训练音色请选用原生单路配方。");
+    if (isBelowSm80) {
+      warnings.push("当前显卡算力低于 SM80（T4），SGLang Omni 高并发档建议部署在 L4 / A100 / G4 等 SM80+ 显卡上。");
+    }
+  } else if (!isMusic && !isAsr && /voxcpm2|omnivoice|qwen3-tts/.test(sig)) {
+    tips.push("当前原生单路档支持专属训练音色（LoRA）热加载，适合精细音色定制与低成本部署。");
+  } else if (isAsr) {
+    tips.push("语音识别支持在试验场直接切换 JSON、SRT 字幕、VTT 字幕与详细时间戳（verbose_json）格式并一键下载。");
+  }
+
+  return {
+    engineLabel,
+    concurrencyLabel,
+    streamingLabel,
+    coResidentHint,
+    isMusic,
+    supportsCoResident,
+    badges,
+    tips,
+    warnings
+  };
 }
 
 export interface UncensoredLoRAUiInfo {

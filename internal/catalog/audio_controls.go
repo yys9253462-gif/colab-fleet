@@ -18,7 +18,31 @@ type AudioControls struct {
 	Instructions bool
 	// TrainFamily 可加载哪一类训练音色（voxcpm2 / omnivoice / qwen3tts），空表示不支持。
 	TrainFamily string
-	voice       string
+	// SGLangOmni 标识当前能力矩阵是否对应 SGLang Omni 后端（强制禁用 lora_id 与 steps）。
+	SGLangOmni bool
+	// NativeStream 标识后端是否支持原生字节级增量流式出声（区别于整句声码后吐帧）。
+	NativeStream bool
+	// RequiresRefText 标识参考音克隆时后端强制要求同时提供参考录音与对应文本（如 dots.tts-mf）。
+	RequiresRefText bool
+	voice           string
+}
+
+// ASRControls 描述内置语音转写（ASR）运行时的精确推理与批处理能力矩阵。
+type ASRControls struct {
+	// Known 标识是否为已知内置语音转写模型。
+	Known bool
+	// Engine 对应的底层转写引擎标识（faster_whisper_asr / whisper_asr / qwen3_asr / sensevoice_asr / fun_asr_nano）。
+	Engine string
+	// ComputeTypes 支持的计算精度选项（如 float16 / int8_float16 / bf16）。
+	ComputeTypes []string
+	// SupportsVAD 是否启用或支持人声活动检测长音频切分（Silero VAD / fsmn-vad）。
+	SupportsVAD bool
+	// SupportsBatched 是否支持批处理并行加速。
+	SupportsBatched bool
+	// SupportsHotwords 是否支持原生热词/提示词偏置（如 Fun-ASR-Nano）。
+	SupportsHotwords bool
+	// SupportsSGLangOmni 是否具备官方 SGLang Omni 高并发后端适配。
+	SupportsSGLangOmni bool
 }
 
 // CustomVoiceSpec 描述已保存在「我的音色」（voice_profiles）中的自定义或训练音色元信息。
@@ -76,6 +100,9 @@ func (c AudioControls) ValidateCustomVoice(custom CustomVoiceSpec) error {
 	if kind == "lora" {
 		trainFamily := strings.ToLower(strings.TrimSpace(custom.TrainModel))
 		if c.TrainFamily == "" || trainFamily == "" || !strings.EqualFold(c.TrainFamily, trainFamily) {
+			if c.SGLangOmni {
+				return fmt.Errorf("当前高并发 SGLang Omni 引擎暂不支持专属训练音色「%s」热加载，请改用原生单路配方部署", name)
+			}
 			label := TrainModelLabel(trainFamily)
 			if label == "" {
 				return fmt.Errorf("当前模型不支持训练音色「%s」", name)
@@ -85,7 +112,7 @@ func (c AudioControls) ValidateCustomVoice(custom CustomVoiceSpec) error {
 		return nil
 	}
 	if !c.Clone {
-		return fmt.Errorf("当前模型不支持克隆音色「%s」，请改用 VoxCPM2、Qwen3-TTS Base、CosyVoice3、IndexTTS-2.5、MOSS-TTS、Drama-3、OmniVoice 或 Chatterbox 部署", name)
+		return fmt.Errorf("当前模型不支持克隆音色「%s」，请改用 VoxCPM2、Qwen3-TTS Base（1.7B/0.6B）、CosyVoice3、IndexTTS-2.5、MOSS-TTS、Drama-3、ZONOS3-Mini、Ming-3.0-tts、Fish S2 Pro、dots.tts-mf、OmniVoice 或 Chatterbox 部署", name)
 	}
 	return nil
 }
@@ -172,35 +199,119 @@ func (c AudioControls) validateVoiceWithCustom(voice string, resolveCustom func(
 	return nil
 }
 
+// IsSGLangOmniAudioBackend 判断给定后端名或管线标识是否属于 SGLang Omni 语音引擎。
+func IsSGLangOmniAudioBackend(audioBackend, pipelineKind string) bool {
+	if strings.EqualFold(strings.TrimSpace(audioBackend), "sglang-omni") {
+		return true
+	}
+	pk := strings.ToLower(strings.TrimSpace(pipelineKind))
+	if strings.HasSuffix(pk, "_sglang_omni") {
+		return true
+	}
+	switch pk {
+	case "drama3_sglang_omni", "zonos3_mini", "ming3_tts", "fish_s2_pro",
+		"voxcpm2_sglang_omni", "qwen3_tts_sglang_omni", "qwen3_tts_06b_sglang_omni",
+		"cosyvoice3_sglang_omni", "dots_tts_sglang_omni":
+		return true
+	default:
+		return false
+	}
+}
+
+// applySGLangOmniAudioConstraints 针对 SGLang Omni 锁版协议统一收口真实能力：
+// 1. 禁用专属训练音色（lora_id）与推理步数（steps），避免前端或网关透传无效字段；
+// 2. 区分原生增量流式声码（如 VoxCPM2/Qwen3-TTS/ZONOS3/Ming3/Fish S2/dots.tts-mf）与整句流匹配声码（CosyVoice3）。
+func applySGLangOmniAudioConstraints(ctrl AudioControls, model, pipelineKind string) AudioControls {
+	ctrl.SGLangOmni = true
+	ctrl.TrainFamily = ""
+	ctrl.Steps = false
+	lowModel := strings.ToLower(strings.TrimSpace(model))
+	lowPK := strings.ToLower(strings.TrimSpace(pipelineKind))
+	switch {
+	case strings.Contains(lowPK, "cosyvoice3") || strings.Contains(lowModel, "cosyvoice3"):
+		ctrl.Clone = true
+		ctrl.Instructions = true
+		ctrl.NativeStream = false
+	case strings.Contains(lowPK, "dots_tts") || strings.Contains(lowModel, "dots.tts-mf"):
+		ctrl.Clone = true
+		ctrl.RequiresRefText = true
+		ctrl.NativeStream = true
+	case strings.Contains(lowPK, "qwen3_tts_06b") || strings.Contains(lowModel, "qwen3-tts-12hz-0.6b-base"):
+		ctrl.Clone = true
+		ctrl.NativeStream = true
+	case strings.Contains(lowPK, "qwen3_tts") || strings.Contains(lowModel, "customvoice"):
+		// CustomVoice 检查点在 SGLang Omni 中不支持参考音克隆（传 references 会 400），仅用内置说话人。
+		ctrl.Clone = false
+		ctrl.voice = "qwen"
+		ctrl.NativeStream = true
+	default:
+		ctrl.NativeStream = true
+	}
+	return ctrl
+}
+
+// BuiltinAudioControlsForBackend 结合仓库名、audio_backend 与 pipeline_kind 返回精确语音/音乐控制能力矩阵。
+func BuiltinAudioControlsForBackend(model, audioBackend, pipelineKind string) AudioControls {
+	ctrl := BuiltinAudioControls(model)
+	if !ctrl.IsKnown() && strings.TrimSpace(pipelineKind) != "" {
+		ctrl = BuiltinAudioControls(pipelineKind)
+	}
+	if !ctrl.IsKnown() {
+		return AudioControls{}
+	}
+	if IsSGLangOmniAudioBackend(audioBackend, pipelineKind) {
+		return applySGLangOmniAudioConstraints(ctrl, model, pipelineKind)
+	}
+	return ctrl
+}
+
+// BuiltinAudioControlsForSpec 按完整模型声明返回精确的语音/音乐合成控制能力矩阵（自动区分原生 T4 档与 L4 SGLang Omni 档）。
+func BuiltinAudioControlsForSpec(spec ModelSpec) AudioControls {
+	if spec.Protocol() == ProtocolAudioTranscriptions {
+		return AudioControls{}
+	}
+	return BuiltinAudioControlsForBackend(spec.ModelRepo, spec.Workflow.AudioBackend, spec.Workflow.PipelineKind)
+}
+
 func BuiltinAudioControls(model string) AudioControls {
 	switch strings.ToLower(strings.TrimSpace(model)) {
 	case "hexgrad/kokoro-82m", "kokoro-82m":
-		return AudioControls{Speed: true, voice: "kokoro"}
+		return AudioControls{Speed: true, NativeStream: true, voice: "kokoro"}
 	case "qwen/qwen3-tts-12hz-1.7b-customvoice", "qwen3-tts-12hz-1.7b-customvoice":
 		return AudioControls{voice: "qwen", TrainFamily: "qwen3tts"}
+	case "model-qwen3-tts-l4", "qwen3_tts_sglang_omni":
+		return AudioControls{voice: "qwen", SGLangOmni: true, NativeStream: true}
 	case "qwen/qwen3-tts-12hz-1.7b-voicedesign", "qwen3-tts-12hz-1.7b-voicedesign":
 		return AudioControls{voice: "description", TrainFamily: "qwen3tts"}
 	case "qwen/qwen3-tts-12hz-1.7b-base", "qwen3-tts-12hz-1.7b-base":
 		return AudioControls{Clone: true}
+	case "qwen/qwen3-tts-12hz-0.6b-base", "qwen3-tts-12hz-0.6b-base", "model-qwen3-tts-06b-l4", "qwen3_tts_06b_sglang_omni":
+		return AudioControls{Clone: true, SGLangOmni: true, NativeStream: true}
 	case "funaudiollm/fun-cosyvoice3-0.5b-2512", "fun-cosyvoice3-0.5b-2512":
 		// CosyVoice3 远端推理层强制要求参考录音（_AUDIO_REQUIRED_REF_KINDS），方言/风格指令经独立 instructions 传入，不得放行无录音任意描述文本（A23-05）。
 		return AudioControls{Clone: true, Instructions: true}
+	case "model-cosyvoice3-l4", "cosyvoice3_sglang_omni":
+		return AudioControls{Clone: true, Instructions: true, SGLangOmni: true, NativeStream: false}
 	case "indexteam/indextts-2.5", "indextts-2.5":
 		return AudioControls{Speed: true, Clone: true}
 	case "openmoss-team/moss-tts-v1.5", "moss-tts-v1.5":
 		return AudioControls{Clone: true, Instructions: true, voice: "description"}
-	case "ace-music/ace-step1.5", "ace-step/ace-step1.5", "ace-step1.5", "ace-music/acestep-v15-xl-turbo", "acestep-v15-xl-turbo":
+	case "ace-music/ace-step1.5", "ace-step/ace-step1.5", "ace-step1.5",
+		"ace-music/acestep-v15-xl-turbo", "acestep-v15-xl-turbo",
+		"ace-music/acestep-v15-xl-turbo-diffusers", "acestep-v15-xl-turbo-diffusers":
 		return AudioControls{Steps: true, Seed: true, voice: "description"}
 	case "m-a-p/yue2-3b", "yue2-3b":
 		return AudioControls{Seed: true, voice: "description"}
-	case "fishaudio/drama-3-int4", "drama-3-int4":
-		return AudioControls{Clone: true}
-	case "fishaudio/s2-pro", "s2-pro":
-		return AudioControls{Clone: true, Seed: true}
-	case "zyphra/zonos3-mini", "zonos3-mini":
-		return AudioControls{Speed: true, Clone: true, Seed: true}
-	case "inclusionai/ming-3.0-tts-0.5b", "ming-3.0-tts-0.5b":
-		return AudioControls{Clone: true, Instructions: true}
+	case "fishaudio/drama-3-int4", "drama-3-int4", "model-drama-3-int4", "drama3_sglang_omni":
+		return AudioControls{Clone: true, SGLangOmni: true, NativeStream: true}
+	case "fishaudio/s2-pro", "s2-pro", "model-fish-s2-pro", "fish_s2_pro":
+		return AudioControls{Clone: true, Seed: true, SGLangOmni: true, NativeStream: true}
+	case "zyphra/zonos3-mini", "zonos3-mini", "model-zonos3-mini", "zonos3_mini":
+		return AudioControls{Speed: true, Clone: true, Seed: true, SGLangOmni: true, NativeStream: true}
+	case "inclusionai/ming-3.0-tts-0.5b", "ming-3.0-tts-0.5b", "model-ming-30-tts", "ming3_tts":
+		return AudioControls{Clone: true, Instructions: true, SGLangOmni: true, NativeStream: true}
+	case "dots-studio/dots.tts-mf", "dots.tts-mf", "model-dots-tts-mf", "dots_tts_sglang_omni":
+		return AudioControls{Clone: true, SGLangOmni: true, NativeStream: true, RequiresRefText: true}
 	case "k2-fsa/omnivoice", "omnivoice":
 		return AudioControls{Speed: true, Clone: true, voice: "description", TrainFamily: "omnivoice"}
 	case "minimaxai/minimax-music3", "minimax-music3":
@@ -212,9 +323,75 @@ func BuiltinAudioControls(model string) AudioControls {
 		return AudioControls{Speed: true}
 	case "openbmb/voxcpm2", "voxcpm2":
 		return AudioControls{Steps: true, Clone: true, TrainFamily: "voxcpm2"}
+	case "model-voxcpm2-l4", "voxcpm2_sglang_omni":
+		return AudioControls{Clone: true, SGLangOmni: true, NativeStream: true}
 	default:
 		return AudioControls{}
 	}
+}
+
+// BuiltinASRControls 返回全部 6 款内置语音转写（ASR）模型的精确能力矩阵。
+func BuiltinASRControls(model string) ASRControls {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "faster-whisper-large-v3-turbo", "model-faster-whisper-large-v3-turbo", "faster_whisper_asr":
+		return ASRControls{
+			Known:           true,
+			Engine:          "faster_whisper_asr",
+			ComputeTypes:    []string{"float16", "int8_float16"},
+			SupportsVAD:     true,
+			SupportsBatched: true,
+		}
+	case "openai/whisper-large-v3-turbo", "whisper-large-v3-turbo", "model-whisper-large-v3-turbo", "whisper_asr":
+		return ASRControls{
+			Known:           true,
+			Engine:          "whisper_asr",
+			ComputeTypes:    []string{"fp16"},
+			SupportsBatched: true,
+		}
+	case "qwen/qwen3-asr-1.7b-hf", "qwen3-asr-1.7b-hf", "model-qwen3-asr-1.7b":
+		return ASRControls{
+			Known:              true,
+			Engine:             "qwen3_asr",
+			ComputeTypes:       []string{"fp16", "bf16"},
+			SupportsSGLangOmni: true,
+		}
+	case "qwen/qwen3-asr-0.6b-hf", "qwen3-asr-0.6b-hf", "model-qwen3-asr-0.6b":
+		return ASRControls{
+			Known:              true,
+			Engine:             "qwen3_asr",
+			ComputeTypes:       []string{"fp16", "bf16"},
+			SupportsSGLangOmni: true,
+		}
+	case "funaudiollm/sensevoicesmall", "sensevoicesmall", "model-funasr-sensevoice-small", "sensevoice_asr":
+		return ASRControls{
+			Known:       true,
+			Engine:      "sensevoice_asr",
+			ComputeTypes: []string{"fp32"},
+			SupportsVAD: true,
+		}
+	case "funaudiollm/fun-asr-nano-2512-hf", "fun-asr-nano-2512-hf", "model-fun-asr-nano-2512", "fun_asr_nano":
+		return ASRControls{
+			Known:              true,
+			Engine:             "fun_asr_nano",
+			ComputeTypes:       []string{"bf16", "fp16"},
+			SupportsVAD:        true,
+			SupportsHotwords:   true,
+			SupportsSGLangOmni: true,
+		}
+	default:
+		return ASRControls{}
+	}
+}
+
+// BuiltinASRControlsForSpec 按模型声明返回内置语音转写能力矩阵。
+func BuiltinASRControlsForSpec(spec ModelSpec) ASRControls {
+	if spec.Protocol() != ProtocolAudioTranscriptions {
+		return ASRControls{}
+	}
+	if ctrl := BuiltinASRControls(spec.ModelRepo); ctrl.Known {
+		return ctrl
+	}
+	return BuiltinASRControls(spec.Workflow.PipelineKind)
 }
 
 var kokoroSpeakers = regexp.MustCompile(`^[a-z]{2}_[a-z0-9]+(,[a-z]{2}_[a-z0-9]+)*$`)
