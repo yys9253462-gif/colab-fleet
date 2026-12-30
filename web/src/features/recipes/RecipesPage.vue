@@ -5,8 +5,8 @@ import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
 import { formatDeploymentNode, formatNodeLabel } from "@/shared/utils/format";
-// 模型配方广场主页面（136 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
-import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
+// 模型配方广场主页面（136 款全模态旗舰置顶排序、智能选型决策台、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
@@ -45,11 +45,14 @@ import {
   isVllmRecipe,
   recommendedRacerTiersForVram,
   VRAM_SAFE_FRACTION,
-  triggerJsonDownload
+  triggerJsonDownload,
+  type RecipeGpuTierFilter
 } from "./vramEstimate";
 import { resolveEffectiveNodeVramGb, resolveNodeRamTelemetry } from "@/shared/utils/gpuTiers";
 import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";
 import RecipeFilterBar from "./RecipeFilterBar.vue";
+import RecipeRecommendationDeck from "./RecipeRecommendationDeck.vue";
+import type { RecipeWithGuide } from "./recipeGuide";
 import {
   isSshNode,
   isExclusivelyLocked,
@@ -58,7 +61,7 @@ import {
   nodeSourceShortLabel
 } from "./nodeSource";
 
-type RecipeOut = components["schemas"]["RecipeOut"];
+type RecipeOut = RecipeWithGuide;
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 
@@ -213,6 +216,62 @@ const {
   controls, onlyFitCurrentGpu, recentCustomId, starredSet, filteredRecipes, getVramFit,
   handlePickCapability, toggleStar, resetAllFilters
 } = useRecipeFilters(recipes, currentGuideNode, selectedGuideNodeId);
+
+const highlightedRecipeId = ref("");
+let highlightTimer: number | null = null;
+
+function clearHighlightTimer(): void {
+  if (highlightTimer !== null && typeof window !== "undefined") {
+    window.clearTimeout(highlightTimer);
+    highlightTimer = null;
+  }
+}
+
+onBeforeUnmount(() => {
+  clearHighlightTimer();
+});
+
+// 点击决策台「定位卡片」：清除可能遮挡该卡片的筛选并平滑滚动到卡片施加 1.8 秒柔光高亮
+async function locateRecipeCard(rec: RecipeOut): Promise<void> {
+  const alreadyVisible = filteredRecipes.value.some((item) => item.id === rec.id);
+  if (!alreadyVisible) {
+    resetAllFilters();
+    if (rec.category && rec.category !== "all") {
+      controls.activeCategory.value = rec.category;
+    }
+  }
+  highlightedRecipeId.value = rec.id;
+  clearHighlightTimer();
+  await nextTick();
+  if (typeof document !== "undefined") {
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(rec.id)
+        : rec.id.replace(/["\\]/g, "\\$&");
+    const targetEl = document.querySelector<HTMLElement>(`[data-recipe-id="${escapedId}"]`);
+    targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  if (typeof window !== "undefined") {
+    highlightTimer = window.setTimeout(() => {
+      if (highlightedRecipeId.value === rec.id) {
+        highlightedRecipeId.value = "";
+      }
+      highlightTimer = null;
+    }, 1800);
+  }
+}
+
+function applyDeckGpuTier(tier: RecipeGpuTierFilter): void {
+  controls.gpuTierFilter.value = tier;
+  const labelMap: Record<RecipeGpuTierFilter, string> = {
+    all: "全部档位",
+    t4: "T4 16GB",
+    l4: "L4 24GB",
+    a100: "A100 40/80GB",
+    g4: "G4 96GB / H100"
+  };
+  ui.notify("info", `已按显卡档位「${labelMap[tier]}」筛选全量模型列表`);
+}
 
 // 打开部署向导时主动拉取最新节点缓存，避免停留期间外部独占锁变化未及时同步
 function openDeployWizard(rec: RecipeOut): void {
@@ -445,6 +504,21 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
       </div>
     </header>
 
+    <RecipeRecommendationDeck
+      v-if="recipes.length > 0"
+      :recipes="recipes"
+      :active-category="controls.activeCategory.value"
+      :online-gpu-type="currentGuideNode?.gpu_type || ''"
+      :online-node-label="currentGuideNode ? formatNodeLabel(currentGuideNode, ui.privacyMask) : ''"
+      :active-list-gpu-tier="controls.gpuTierFilter.value"
+      :is-searching="Boolean(controls.searchQuery.value.trim())"
+      :only-starred="controls.onlyStarred.value"
+      :only-custom="controls.onlyCustom.value"
+      @deploy="openDeployWizard"
+      @locate="locateRecipeCard"
+      @apply-gpu-tier="applyDeckGpuTier"
+    />
+
     <RecipeFilterBar
       :controls="controls"
       :initial-loading="recipesQuery.isLoading.value && recipes.length === 0"
@@ -577,6 +651,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
         :compared="compareIds.includes(rec.id)"
         :compare-full="compareIds.length >= MAX_COMPARE_MODELS"
         :cloning="cloneMutation.isPending.value"
+        :highlighted="highlightedRecipeId === rec.id"
         @matrix="openMatrixFor"
         @clone="requestCloneRecipe"
         @export="(r) => exportMutation.mutate(r)"

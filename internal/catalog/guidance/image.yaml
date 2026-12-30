@@ -1,0 +1,242 @@
+guides:
+  - id: "model-minimax-h3-image"
+    tier: "flagship"
+    badge: "G4顶配生图王"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["顶配视觉创作", "复杂中英构图", "6步直出旗舰"]
+    why_choose: "免门禁33B扩散配32B多模态编码器，6步直出画质稳居开源顶层，已裁剪64GiB冗余权重。"
+    avoid_when: "74GiB显存纯G4专属，L4/A100跑不动；年营收超百万美元或对外托管须授权；L4请改选同源P-Image-OSS。"
+  - id: "model-flux3-image-klein"
+    tier: "specialized"
+    badge: "黑森林三代L4档"
+    commercial_use: "non_commercial"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["体验三代架构", "自带提示词扩写", "L4固定16步"]
+    why_choose: "官方INT8压缩三件套叠加9B提示词扩写器，15GiB显存即可在L4尝鲜黑森林三代。"
+    avoid_when: "须配置HF门禁令牌且非商用，L4出图耗时仅为估算未实测；免折腾或商用请直选Z-Image-Turbo。"
+  - id: "model-flux2-dev"
+    tier: "specialized"
+    badge: "32B无损光影标杆"
+    commercial_use: "non_commercial"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["大卡写实光影", "艺术摄影精修", "非商用无损原版"]
+    why_choose: "32B完整BF16主干配24B编码器，光影层次与写实细节仍是黑森林原版天花板。"
+    avoid_when: "须HF门禁令牌且非商用，占68GiB显存与116GB磁盘，L4/A100-40G不可用；商用大卡请选Qwen-Image 2512。"
+  - id: "model-flux2-dev-4bit"
+    tier: "specialized"
+    badge: "免禁32B量化档"
+    commercial_use: "non_commercial"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["免令牌32B体验", "A100-40G写实", "非商用光影测试"]
+    why_choose: "HF官方4位量化免门禁版，免去协议审批流程，A100-40GB起步即可体验32B主干。"
+    avoid_when: "仍为非商用许可，留2K余量标24GiB不开放L4；4位量化微损细节且1MP速度未实测。"
+  - id: "model-krea2-raw"
+    tier: "specialized"
+    badge: "原片摄影慢速精绘"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图28步热89.6s（冷102.8s），显存16.9 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["胶片原片质感", "去塑料感人像", "非商用慢速精绘"]
+    why_choose: "免门禁官方INT8非蒸馏28步原片档，皮肤纹理与自然光影极度真实。"
+    avoid_when: "L4实测热等89.6秒极慢且非商用！日常写实强烈改选同仓8步Krea-2 Turbo（15.5秒快近6倍）。"
+  - id: "model-ideogram-46-dev"
+    tier: "specialized"
+    badge: "门禁海报排版标杆"
+    commercial_use: "non_commercial"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["英文平面海报", "标志字体设计", "非商用排版评测"]
+    why_choose: "Ideogram 4.6官方INT8套件内置魔法扩词微调，12步直出英文海报与标志文字极准。"
+    avoid_when: "须HF门禁令牌、非商用且L4未真机测速；免门禁商用平面设计请直选实测通过的Ming-Image-0.2-Design。"
+  - id: "model-ernie-image"
+    tier: "specialized"
+    badge: "百度非蒸馏扩写版"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["自带中文扩写", "商业精细配图", "28步非蒸馏"]
+    why_choose: "百度Apache-2.0无门槛商用免门禁，内置7B中文扩写器自动丰富描述，支持在线FP8降显存。"
+    avoid_when: "28步非蒸馏偏慢且占19GiB、L4尚未实测；日常商用中文出图请直选L4实测25.2秒的ERNIE-Image-Turbo。"
+  - id: "model-qwen-image-2512"
+    tier: "recommended"
+    badge: "20B商用中文旗舰"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["大卡商用海报", "复杂中文长句", "20B无损高精"]
+    why_choose: "通义20B全精度Apache-2.0免门禁旗舰，复杂中文指令与汉字渲染准确度位居商用前列。"
+    avoid_when: "需43GiB显存与60GB磁盘，L4/A100-40G不可用，默认50步偏慢且须关SageAttention防黑图。"
+  - id: "model-qwen-image-21-turbo"
+    tier: "recommended"
+    badge: "通义8步中文极速"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图8步热10.6s（冷24.2s），显存11.9 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["个人中文海报", "高速汉字排版", "科研创意出图"]
+    why_choose: "13.27GiB全直驻零卸载，固定8步仅10.6秒（提速8.5倍），中文文字锐利清晰。"
+    avoid_when: "Qwen-Research非商用研究许可严禁商用！须保持SageAttention关闭防黑图；商用请换Ming-Image或ERNIE-Turbo。"
+  - id: "model-qwen-image-21"
+    tier: "specialized"
+    badge: "通义25步中文精绘"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图25步热26.9s（冷48.5s），显存11.9 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["非商用字形精绘", "复杂背景细节", "25步科研对照"]
+    why_choose: "同仓INT8+W4A8全直驻仅11.9GiB，25步非蒸馏在复杂细节与字体边缘上略胜Turbo版。"
+    avoid_when: "Qwen-Research非商用许可，比8步Turbo慢2.5倍，日常非商用体验首选10.6秒的Qwen-Image 2.1 Turbo。"
+  - id: "model-ming-image-02-design"
+    tier: "flagship"
+    badge: "MIT平面设计王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1MP 12步热12.2s（16.7G）；2K 50~55s（21.8GB）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["商业平面海报", "中英文字排版", "L4实测2K高清"]
+    why_choose: "蚂蚁MIT无门槛商用免门禁，1MP仅12.2秒、2K真机实测稳跑，平面构图与文字排版顶尖。"
+    avoid_when: "2K峰值20.3GiB贴近L4上限不宜同卡混部；偏纯自然摄影而非平面设计时可搭配Z-Image-Turbo。"
+  - id: "model-flux3-image-klein-bf16"
+    tier: "specialized"
+    badge: "三代BF16原精度"
+    commercial_use: "non_commercial"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["BF16画质对照", "大卡无量化评测", "非商用质量档"]
+    why_choose: "保留原生BF16扩散主干减少量化折损，官方固定16步，适合做原精度画质基线对照。"
+    avoid_when: "须HF门禁令牌、非商用且未实测；L4防爆显存会自动跳过17.5GiB扩写器，L4首选INT8默认档。"
+  - id: "model-qwen-image-2512-l4-gguf"
+    tier: "specialized"
+    badge: "20B旗舰L4压入档"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图4步热43.0s（冷88.9s；旧8步57.0s）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4跑20B大底座", "商用复杂中文", "4步闪电量化"]
+    why_choose: "Apache-2.0商用免门禁，以Q4_K_M量化+4步闪电微调把20B巨模压进L4稳跑。"
+    avoid_when: "需分时卸载15.45GiB编码器且落盘34GB，实测43秒偏慢；L4日常商用请直选9.9秒的Z-Image-Turbo。"
+  - id: "model-z-image-turbo"
+    tier: "flagship"
+    badge: "L4商用综合首推"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图8步热9.9s（冷26.4s），显存11.5 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4商用闭眼选", "高频批量配图", "写实通用人像"]
+    why_choose: "Apache-2.0无门槛商用免门禁，11.5GiB全直驻零卸载，9.9秒热出图画质稳定最均衡。"
+    avoid_when: "T4 16GB不可用（按15GiB避开T4死锁线）；做复杂长文案海报时文字排版略逊Ming-Image-0.2-Design。"
+  - id: "model-flux2-klein-4b"
+    tier: "flagship"
+    badge: "T4商用极速王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图4步热9.0s（冷9.7s），显存11.0 GiB"
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4真1024高清", "低成本商用配图", "4步极速出图"]
+    why_choose: "Apache-2.0无门槛商用免门禁，T4 16GB唯一能稳出1024高清的现代DiT极速模型。"
+    avoid_when: "仅3.9B体量，复杂多人物和精细汉字不及L4旗舰；在T4上比L4略慢，有L4预算建议升级Z-Image-Turbo。"
+  - id: "model-z-image-base"
+    tier: "specialized"
+    badge: "通义非蒸馏写实档"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图25步热40.1s（冷48.0s），显存11.5 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["商用高精精修", "完整CFG控图", "单图细节打磨"]
+    why_choose: "Apache-2.0全直驻仅11.5GiB，25步非蒸馏光影与指令遵循更扎实，已关SageAttention零黑图。"
+    avoid_when: "实测40.1秒比Turbo档慢4倍，批量出图效率低，日常九成场景直接选Z-Image-Turbo即可。"
+  - id: "model-glm-image"
+    tier: "recommended"
+    badge: "智谱长指令海报王"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["超长中文指令", "多元素信息图", "A100商用海报"]
+    why_choose: "智谱MIT无门槛商用，自回归视觉语言+扩散混合架构，长段复杂中文描述极少漏画元素。"
+    avoid_when: "需25GiB显存突破L4上限且缺量化版，L4完全不可用；默认50步较慢且未做A100实测。"
+  - id: "model-longcat-image"
+    tier: "specialized"
+    badge: "美团摄影慢速档"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图28步BF16热88.0s（冷155.1s）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["生活感中文摄影", "慢速离线批处理", "Apache商用影调"]
+    why_choose: "美团Apache-2.0无门槛商用免门禁，中文生活摄影质感自然，支持手动切换在线FP8提速。"
+    avoid_when: "L4默认BF16全卸载实测热等88秒、冷启155秒非常慢！日常商用写实首选9.9秒的Z-Image-Turbo。"
+  - id: "model-chroma1-hd"
+    tier: "specialized"
+    badge: "开放高美学艺术档"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图26步热57.4s（冷62.7s），显存13.6 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["艺术插画原画", "高审美自由风", "Apache商用美术"]
+    why_choose: "Apache-2.0无门槛商用，FP8主干+T5全直驻仅13.6GiB，艺术构图与色彩审美独具辨识度。"
+    avoid_when: "26步实测57.4秒偏慢且不擅长精准中文文字排版，追求快出图或海报请选Z-Image/Ming-Image。"
+  - id: "model-sdxl-turbo"
+    tier: "legacy"
+    badge: "512老画质草图档"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：512方图4步热2.1s（冷3.1s），显存9.1 GiB"
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["2秒低清草图", "极省显存连通测", "旧版兼容参考"]
+    why_choose: "仅需9GiB显存与6.5GB磁盘，2.1秒极速出图，入门门槛全场最低。"
+    avoid_when: "上代UNet默认仅512px老画质、细节文字远逊2026新模型，且Stability非商用！T4正经出图选FLUX.2 [klein] 4B。"
+  - id: "model-krea2-turbo"
+    tier: "recommended"
+    badge: "L4原片摄影速出"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图8步热15.5s（冷27.8s），显存16.9 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["个人写实人像", "去AI塑料感摄影", "8步高速原片"]
+    why_choose: "免门禁官方INT8 8步蒸馏，15.5秒直出真实胶片光影，速度比Krea-2 Raw快近6倍。"
+    avoid_when: "krea-2-community-license非商用严禁商用！商用写实人像请换Z-Image-Turbo或P-Image-OSS。"
+  - id: "model-ernie-image-turbo"
+    tier: "recommended"
+    badge: "百度8步中文商用"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：FP8 8步热25.2s（12.8G）；BF16扩写63.4s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["商业中文海报", "国风传统文化", "强中文指令生图"]
+    why_choose: "百度Apache-2.0无门槛商用免门禁，中文语义理解扎实，默认FP8仅占12.8GiB实测25.2秒。"
+    avoid_when: "比Z-Image/MOSS慢约2~3倍；若切BF16并开启内置7B扩写，实测耗时将涨至63.4秒。"
+  - id: "model-flux2-klein-9b-kv"
+    tier: "recommended"
+    badge: "黑森林9B免禁4步"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图4步热8.5s（冷18.0s），显存17.8 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["个人欧美写实", "免令牌4步速出", "9B高质感体验"]
+    why_choose: "无需HF门禁令牌，L4实测4步热出图仅8.5秒，9B体量细节明显强于4B轻量版。"
+    avoid_when: "虽免门禁但仍属非商用许可！商用项目请改选Apache-2.0的Z-Image-Turbo或FLUX.2 [klein] 4B。"
+  - id: "model-p-image-oss"
+    tier: "flagship"
+    badge: "L4最快H3基因王"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图8步热7.2s（冷20.2s），显存17.6 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4最快顶级画质", "H3同源质感", "7秒高频出图"]
+    why_choose: "MiniMax-H3同源33B基因经W4A8精简下放L4，免门禁8步仅7.2秒，速度与质感双顶流。"
+    avoid_when: "受MiniMax社区许可约束：年营收超百万美元或对外商业托管须授权；无门槛商用请选Z-Image-Turbo。"
+  - id: "model-moss-image-kromoss"
+    tier: "recommended"
+    badge: "Apache极速控图"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：1024方图8步热7.7s（冷19.2s），显存10.1 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["精准空间构图", "商用中英排版", "超轻全直驻快出"]
+    why_choose: "复旦Apache-2.0无门槛商用，仅占10.1GiB全直驻却能7.7秒出图，配Qwen3.5-9B控图极准。"
+    avoid_when: "默认8步偏重构图效率，极致材质可手动切25步SFT但会变慢；纯写实皮肤质感略逊P-Image-OSS。"

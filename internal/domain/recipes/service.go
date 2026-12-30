@@ -264,7 +264,24 @@ func (s *Service) Catalog() *catalog.Catalog {
 	return s.cat
 }
 
-// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 83 款内置模型）。
+// attachRecipeGuide 为官方内置配方从编译期只读目录深拷贝挂载选型导购信息，自定义与克隆配方保持 nil。
+func (s *Service) attachRecipeGuide(rec *RecipeOut) {
+	if rec == nil {
+		return
+	}
+	if !rec.Builtin || s == nil || s.cat == nil {
+		rec.Guide = nil
+		return
+	}
+	spec, ok := s.cat.Get(rec.ID)
+	if !ok || spec.Guide == nil {
+		rec.Guide = nil
+		return
+	}
+	rec.Guide = spec.Guide.Clone()
+}
+
+// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 136 款内置模型）。
 func (s *Service) ListRecipes(ctx context.Context, category string) ([]RecipeOut, error) {
 	var cnt int
 	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE builtin = 1`).Scan(&cnt); err == nil && cnt < catalog.ExpectedBuiltinCount {
@@ -299,6 +316,7 @@ FROM recipes`
 		if scanErr != nil {
 			return nil, scanErr
 		}
+		s.attachRecipeGuide(&item)
 		items = append(items, item)
 	}
 	return items, rows.Err()
@@ -319,6 +337,7 @@ FROM recipes WHERE id = ?`, strings.TrimSpace(recipeID))
 		}
 		return RecipeOut{}, fmt.Errorf("查询模型配方失败: %w", err)
 	}
+	s.attachRecipeGuide(&item)
 	return item, nil
 }
 

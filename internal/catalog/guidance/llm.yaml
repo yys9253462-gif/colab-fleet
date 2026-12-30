@@ -1,0 +1,347 @@
+guides:
+  - id: "model-qwen4-35b-a3b-fp8"
+    tier: "flagship"
+    badge: "40G卡多模态首推"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测纯文227.0词元/秒、开启视觉识图157.7词元/秒"
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["多并发接口", "中英通用旗舰", "可选视觉看图"]
+    why_choose: "官方八比特混合专家模型，单张A100-40GB即可满速跑并发接口并按需开原生看图，协议自由商用。"
+    avoid_when: "T4和L4小卡放不下（请改选L4专调版）；已有G4-96GB时优先换更快的原生NVFP4版。"
+  - id: "model-qwen4-35b-a3b-gguf"
+    tier: "specialized"
+    badge: "40G省盘可挂无审"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB"]
+    best_for: ["单人极速对话", "省磁盘部署", "可选无审查插件"]
+    why_choose: "四比特量化仅占35.5G磁盘且支持一键挂载无审查插件，适合A100-40GB单人省盘体验千问四代。"
+    avoid_when: "L4-24GB装不下此档（请改选L4专属IQ4_XS版）；A100多人高并发优先选官方八比特vLLM版。"
+  - id: "model-muse-glimmer-15-30b"
+    tier: "flagship"
+    badge: "80G原版无损旗舰"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["无损精度推理", "复杂智能体", "代码与多模态"]
+    why_choose: "Meta最新30B稠密原版无损BF16旗舰，原生四档思考与百万级上下文，80G大卡不妥协质量首选。"
+    avoid_when: "原精度占56G起不适配L4小卡；L4请选官方三件套量化版，G4追求400K高并发可选原生NVFP4版。"
+  - id: "model-qwen38-27b-fp8"
+    tier: "recommended"
+    badge: "40G省盘稠密旗舰"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["精细写作分析", "视觉代码推理", "省磁盘多并发"]
+    why_choose: "原生八比特稠密27B多模态旗舰，仅31.5G磁盘即可在A100-40GB满速跑并发接口与256K长文。"
+    avoid_when: "稠密结构吐字慢于同卡混合专家模型；追求极致响应速度或最新代际优先选Qwen4-35B-A3B FP8。"
+  - id: "model-qwen36-27b"
+    tier: "legacy"
+    badge: "前代3.6兼容旧档"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["旧项目兼容", "常规长文分析"]
+    why_choose: "支持在线八比特量化的成熟27B稠密版本，适合需要固定复现旧版提示词行为的兼容业务。"
+    avoid_when: "需下载56G原版权重且默认仅8K窗口，日常新部署请直接换更省盘更新的Qwen3.8-27B FP8。"
+  - id: "model-qwen3-coder-next-gguf"
+    tier: "specialized"
+    badge: "80G专精80B写码"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB"]
+    best_for: ["自主写码重构", "终端编程助手", "32K长代码"]
+    why_choose: "80B专业编程与代码重构大模型，A100-80GB单卡即可满血跑32K上下文，处理复杂工程改动极稳。"
+    avoid_when: "需48G显存不适配40G及以下小卡；拥有G4-96GB时请直接换实测130词元/秒以上的NVFP4版。"
+  - id: "model-gemma4-31b-it"
+    tier: "recommended"
+    badge: "80G谷歌无损多模态"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["科学数学推理", "图文视觉问答", "原精度高质量"]
+    why_choose: "谷歌Apache-2.0原版无损31B图文多模态旗舰，数理逻辑与视觉问答功底扎实，80G卡高精优选。"
+    avoid_when: "BF16需64G显存门槛高；中小卡日常使用请改选L4真机实测高速版Gemma 4 26B-A4B。"
+  - id: "model-gemma4-e4b-it"
+    tier: "specialized"
+    badge: "L4全模态音图并发"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["图文音全模态", "L4高并发接口", "轻量原精度"]
+    why_choose: "L4单卡即可原精度跑并发服务的全模态轻量款，同时能听音频、看图片与处理常规对话。"
+    avoid_when: "仅8B体量却占18.5G显存，纯文字推理深度远不如同卡26B~35B混合专家模型；T4卡装不下。"
+  - id: "model-minicpm5-15b-a25b-gguf"
+    tier: "flagship"
+    badge: "免费T4全能首选"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["免费T4主力", "中文日常对话", "低显存长文"]
+    why_choose: "总参15B仅激活2.5B的2026年底新锐混合专家模型，仅占10.5G显存，在免费T4上吐字最顺滑。"
+    avoid_when: "复杂多步数学与大型工程代码不如大卡模型；若有L4-24GB优先升级Gemma 4 26B或Qwen4 L4版。"
+  - id: "model-glm47-flash-gguf"
+    tier: "recommended"
+    badge: "L4智谱中文优选"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["中文写作润色", "工具调用助手", "MIT自由商用"]
+    why_choose: "智谱31B激活3B高速混合专家模型，中文表达自然、函数调用均衡且MIT零门槛商用，L4稳跑。"
+    avoid_when: "T4卡放不下且本款在L4尚未真机测速；需要已实测极速体验优先选Gemma 4 26B速度档。"
+  - id: "model-deepseek-r1-qwen3-8b"
+    tier: "specialized"
+    badge: "L4并发深度思考"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["多用户思考接口", "数学逻辑推导", "MIT自由商用"]
+    why_choose: "深度求索官方蒸馏深度思考模型，L4上走vLLM引擎便于多人并发调用标准思考链接口。"
+    avoid_when: "19.8G显存只跑8B小模型，单人对话性价比远不如同卡26B~95B强模型；长上下文需A100以上。"
+  - id: "model-gpt-oss-20b-gguf"
+    tier: "recommended"
+    badge: "T4强逻辑推理优选"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4逻辑推理", "函数工具调用", "英文与代码"]
+    why_choose: "OpenAI开源20.9B混合专家推理模型，12.5G显存能塞进免费T4，逻辑拆解与工具调用很稳。"
+    avoid_when: "在T4上显存余量较紧（12.5G逼近13.8G安全线），中文日常对话优先选更宽裕的MiniCPM5。"
+  - id: "model-ministral3-14b-reasoning-gguf"
+    tier: "specialized"
+    badge: "T4稠密思维链专精"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["英文思维链推理", "纯逻辑解题", "小盘轻部署"]
+    why_choose: "Mistral官方纯净14B稠密推理模型，仅占9.5G磁盘，适合T4上专注英文逻辑解题的轻量场景。"
+    avoid_when: "14B稠密结构在T4上吐字比混合专家慢不少，中文综合体验优先选MiniCPM5或OpenAI 20B。"
+  - id: "model-gpt-oss-120b-gguf"
+    tier: "recommended"
+    badge: "80G单卡120B推理"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["120B复杂推理", "严格结构化输出", "128K长文"]
+    why_choose: "OpenAI开源120B混合专家巨模，A100-80GB单卡全层稳跑，结构化输出与长文工具调用扎实。"
+    avoid_when: "需61G显存且未记录纯解码速度；G4追求百词元级高并发优先看Nemotron-3 Super 120B。"
+  - id: "model-nemotron3-nano-30b-a3b-bf16"
+    tier: "legacy"
+    badge: "80G旧版原精兜底"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["旧工作流兼容", "原精度状态空间"]
+    why_choose: "英伟达原生BF16混合状态空间模型，仅用于验证旧版Nemotron-3原精度长上下文基线。"
+    avoid_when: "30B模型却占62.5G显存且需核对商用条款，80G卡日常优先换Muse Glimmer 1.5或G4闪电版。"
+  - id: "model-muse-glimmer-15-30b-official-gguf"
+    tier: "recommended"
+    badge: "L4视觉128K三件套"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4图文多模态", "128K超长对话", "智能体强思考"]
+    why_choose: "Meta官方四比特三件套自带看图、投机加速与128K窗口，单卡L4全能体验极强且无门槛商用。"
+    avoid_when: "本档L4尚未真机测速，且占19.7G贴近红线；纯文本省显存可选Unsloth纯文轻省版。"
+  - id: "model-muse-glimmer-15-30b-gguf"
+    tier: "recommended"
+    badge: "L4轻省纯文投机版"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4纯文深度思考", "代码与智能体", "多量化可选"]
+    why_choose: "默认关视觉省出2.3G显存，自动挂DFlash2投机加速并开放多档量化，L4纯文本跑30B稠密首选。"
+    avoid_when: "本档L4尚未真机测速且默认不开看图；需要开箱识图与128K窗口请直接选Meta官方三件套版。"
+  - id: "model-qwen4-35b-a3b-l4-gguf"
+    tier: "recommended"
+    badge: "L4千问四代中文强推"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4中文主力", "千问4代尝鲜", "可选无审查插件"]
+    why_choose: "把10.7G词表巧妙驻留内存，让35B激活3B千问四代塞进单卡L4并支持无审查插件，中文实力顶尖。"
+    avoid_when: "占20.5G紧贴L4红线、默认仅16K窗口（拉到128K会卸载降速）；要稳跑64K实测高速选Gemma 4 26B。"
+  - id: "model-nemotron-cascade3-30b-a3b-gguf"
+    tier: "recommended"
+    badge: "L4长文低缓存黑马"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4超长上下文", "长文档总结", "低显存高速"]
+    why_choose: "Mamba2混合架构让128K上下文缓存仅增0.68G，18G显存稳跑单卡L4，极适合超长文本处理。"
+    avoid_when: "英伟达开放许可商用须核对条款且L4未测速；切勿手动切Q4_K_M档（24.5G会直接爆L4显存）。"
+  - id: "model-nemotron3-nano-30b-a3b-gguf"
+    tier: "legacy"
+    badge: "L4旧代长文替代档"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["旧版长文兼容", "架构对比测试"]
+    why_choose: "英伟达早期30B混合长文量化版，保留用于对比测试或承接既有Nemotron-3 Nano提示词。"
+    avoid_when: "已被同架构更新且更省显存的Nemotron Cascade 3 30B-A3B替代，日常长文请优先选Cascade 3。"
+  - id: "model-gemma4-26b-a4b-gguf"
+    tier: "flagship"
+    badge: "L4实测高速全能王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4-24GB真机实测56.1词元/秒、首字1.13秒，显存约17.1G"
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4日常盲选主力", "64K高速对话", "可开无审查插件"]
+    why_choose: "L4真机实测飙到56.1词元/秒，仅占17.1G显存自带64K窗口且Apache-2.0自由商用，最省心主力。"
+    avoid_when: "默认仅加载纯文本权重不支持看图；需要识图选Glimmer三件套或MiniCPM-V，追求极精代码选Q5档。"
+  - id: "model-gemma4-26b-a4b-q5-gguf"
+    tier: "specialized"
+    badge: "L4五比特高精专精"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["高保真代码生成", "细节敏感写作", "近无损量化"]
+    why_choose: "五比特高精度档保留更细腻的代码与文风质量，适合对四比特量化失真敏感的进阶用户。"
+    avoid_when: "占20.6G紧贴L4红线、默认仅16K窗口且L4未测速；日常90%场景优先选实测56.1词元/秒的Q4速度档。"
+  - id: "model-qwen38-27b-gguf"
+    tier: "specialized"
+    badge: "L4稠密投机精写"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["中文精细写作", "稠密深度推理", "128K自动省显存"]
+    why_choose: "27B稠密底座外挂MTP草稿提速，64K/128K自动切轻缓存，适合偏好稠密扎实文笔的L4用户。"
+    avoid_when: "稠密结构在L4估算仅16~24词元/秒较慢且未实测；看重流式打字快感优先选Gemma 4 26B或Qwen4 L4。"
+  - id: "model-inkling2-mini-gguf"
+    tier: "recommended"
+    badge: "L4高口碑稀疏思考"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["深度思考推理", "代码问题排查", "低显存快吐字"]
+    why_choose: "千万级下载高口碑26B稀疏混合专家，仅17.6G显存就能兼顾强思维链与高吞吐，自由商用。"
+    avoid_when: "本档L4尚未真机测速，默认32K窗口；需要L4已验证实测速度优先选Gemma 4 26B或NemoChonk 95B。"
+  - id: "model-daisyrose-27b-gguf"
+    tier: "legacy"
+    badge: "L4小众慢速试跑档"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["混合注意力尝鲜", "慢速精写实验"]
+    why_choose: "开源27B混合线性注意力候选版，适合想横向对比不同长文架构文风的极客尝鲜。"
+    avoid_when: "无投机加速在L4估算仅10~14词元/秒偏慢且生态小众，日常请改选Qwen3.8-27B或Glimmer三件套。"
+  - id: "model-minicpm-v47-35b-a3b-gguf"
+    tier: "specialized"
+    badge: "L4中文高速视觉"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["中文看图识字", "图表文档理解", "L4高速视觉"]
+    why_choose: "35B激活3B视觉混合专家配4倍压缩视觉模块，专为L4高速中文看图、截图解析与表格识别打造。"
+    avoid_when: "显存占20.2G较紧且L4未测速；纯文本聊天无需为视觉模块买单，直接选Gemma 4 26B更快更省。"
+  - id: "model-nemochonk-nano-95b-strata"
+    tier: "flagship"
+    badge: "L4实测95B破壁王"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "L4-24GB实测57~67词元/秒、首字0.27秒、显存约20.4G"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["L4跑95B巨模", "单人极速深推", "无查表轻磁盘"]
+    why_choose: "凭Strata引擎在单卡L4实测飙出57~67词元/秒跑95B巨模，知识面与推理深度跨档领先同卡小模型。"
+    avoid_when: "须整卡独占且需34G常规/28G低内存主机内存，T4禁跑；Mistral生态许可商用前须核对授权。"
+  - id: "model-qwen38-flash-next-125b-strata"
+    tier: "recommended"
+    badge: "125B千问稀疏强推"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "G4-96GB实测182.0~223.1词元/秒、首字0.10秒、显存38.1G"
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["125B中文大模", "40G卡跨档主力", "G4超快单路"]
+    why_choose: "125B稀疏通义千问旗舰，G4实测破200词元/秒，A100-40GB常规内存稳跑，L4亦可切低内存降级。"
+    avoid_when: "须整卡独占、占78G磁盘与46G常规内存（L4需低内存28G）；社区许可规模商用须核对条款。"
+  - id: "model-hy41-flash-155b-strata"
+    tier: "specialized"
+    badge: "155B混元稀疏专精"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "G4-96GB实测32.7~34.8词元/秒、热首字0.48秒"
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["155B混元体系", "中文长文知识", "大盘深度对话"]
+    why_choose: "腾讯混元155B超大参数稀疏专家，中文语料底蕴厚实，A100-40GB与G4均可整卡独占部署。"
+    avoid_when: "磁盘高达128G、需64G常规内存且G4仅33~35词元/秒偏慢；追求高性价比千亿模型优先选百灵104B。"
+  - id: "model-ling-32-air-104b-strata"
+    tier: "flagship"
+    badge: "MIT千亿极速王牌"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测255.2~256.3词元/秒、首字0.08秒、全驻88.8G"
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["MIT千亿商用", "中文综合主力", "G4满血255词元"]
+    why_choose: "蚂蚁百灵104B稀疏王牌无外置查表、MIT零门槛商用，G4实测255词元/秒，A100-40GB亦能稳跑。"
+    avoid_when: "须整卡独占、需125G磁盘与56G常规内存（L4需自动切34G低内存模式），不支持多模型同卡混部。"
+  - id: "model-deepseek-v41-flash-763b-strata"
+    tier: "flagship"
+    badge: "G4单卡763B终极王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB单卡实测35.0~42.3词元/秒、热首字0.90秒、显存约86G"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["763B顶级智商", "1M百万长文", "MIT自由商用"]
+    why_choose: "单张G4即可跑出40词元/秒的763B深度求索巨兽，支持1M满上下文与MIT商用，复杂难题天花板。"
+    avoid_when: "仅G4-96GB可跑，需整卡独占、145G常规内存及158G以上可用盘；日常轻量高频交互选Qwen4 NVFP4。"
+  - id: "model-nemotron3-super-120b-nvfp4"
+    tier: "recommended"
+    badge: "G4高速120B并发"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "G4-96GB实测122~140词元/秒、首字0.06秒、128K并发7.2倍"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["120B高并发接口", "深度逻辑推理", "免大内存巨模"]
+    why_choose: "免Strata大内存依赖，纯vLLM在G4上把120B巨模飙到140词元/秒并支持7.2倍128K并发。"
+    avoid_when: "仅限G4 Blackwell显卡，占79.1G显存且英伟达许可商用须核对条款；要MIT自由商用选百灵或763B。"
+  - id: "model-qwen4-35b-a3b-nvfp4"
+    tier: "flagship"
+    badge: "G4全能闪电第一王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测252~263词元/秒、首字0.03秒、200K并发23.2倍"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4综合首选主力", "200K~1M长文", "可选原生看图"]
+    why_choose: "G4必装全能王：千问四代强智商配260词元/秒闪电吐字、200K并发23倍、可选看图且无门槛商用。"
+    avoid_when: "原生NVFP4仅支持G4 Blackwell显卡（L4/A100/H100硬拦截）；非G4卡请改选FP8或L4 GGUF版。"
+  - id: "model-muse-glimmer-15-30b-nvfp4"
+    tier: "specialized"
+    badge: "G4稠密400K视觉专精"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测62~64词元/秒、首字0.08秒、400K并发24.3倍"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["400K图文长文", "稠密稳定智能体", "四档深度思考"]
+    why_choose: "Meta官方量化感知蒸馏四比特版，仅16.7G权重就在G4开出400K窗口24倍并发与原生看图能力。"
+    avoid_when: "仅限G4显卡且30B稠密速度（64词元/秒）慢于混合专家；纯求极速响应优先选Qwen4或Qwen3.6 NVFP4。"
+  - id: "model-qwen3-coder-next-nvfp4"
+    tier: "specialized"
+    badge: "G4专业80B写码王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测130~133词元/秒、首字0.03秒、128K并发28.1倍"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["编辑器代码补全", "大型仓库重构", "编码智能体"]
+    why_choose: "RedHat官方验证80B编程巨模，G4实测133词元/秒非思考直出代码不啰嗦，28倍并发稳接编辑器。"
+    avoid_when: "仅限G4显卡且已禁用思考模式，不适合需要深度思维链或闲聊写作；通用任务请选Qwen4 NVFP4。"
+  - id: "model-qwen36-35b-a3b-nvfp4"
+    tier: "recommended"
+    badge: "G4全站最快364词元"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测298~364词元/秒、首字0.03秒、128K并发37.9倍"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["极致吞吐并发", "高频智能体调用", "省盘多模态"]
+    why_choose: "全站实测速度天花板（飙至364词元/秒、37.9倍并发），自带视觉且仅25G磁盘，跑批与高频调用极爽。"
+    avoid_when: "仅限G4显卡且底座为3.6代略早于千问四代；日常主力追求最新综合能力优先选Qwen4 NVFP4。"
+  - id: "model-nemotron35-lightning-30b-nvfp4"
+    tier: "specialized"
+    badge: "G4百万文97倍并发王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测272~274词元/秒、首字0.02秒、200K并发97.3倍"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["超高并发网关", "200K~1M长文检索", "7.9秒极速冷启"]
+    why_choose: "7.9秒冷启、首字0.02秒、200K上下文竟达97.3倍并发且OpenMDW-1.1宽松商用，高并发网关神兵。"
+    avoid_when: "仅限G4 Blackwell显卡；中文细腻创作与多模态看图能力不如同卡Qwen4-35B-A3B NVFP4。"

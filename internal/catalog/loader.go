@@ -15,7 +15,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-//go:embed models/*.yaml
+//go:embed models/*.yaml guidance/*.yaml
 var embeddedModelsFS embed.FS
 
 // ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=37、uncensored=33、image=25、video=11、audio=30）。
@@ -107,6 +107,13 @@ func LoadFromFS(fsys fs.FS, enforceBuiltinRules bool) (*Catalog, error) {
 	cat := &Catalog{models: all, byID: byID}
 	if enforceBuiltinRules {
 		if err := validateBuiltinInvariants(cat); err != nil {
+			return nil, err
+		}
+		if err := loadAndValidateGuidance(cat, fsys, true); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := loadAndValidateGuidance(cat, fsys, false); err != nil {
 			return nil, err
 		}
 	}
@@ -692,7 +699,7 @@ WHERE recipes.builtin = 1`
 	})
 }
 
-// EmbeddedFiles 返回全部内嵌模型清单路径与字节内容（供静态与行尾检查单测使用）。
+// EmbeddedFiles 返回全部内嵌模型清单路径与字节内容（供静态与行尾检查单测使用，恒定返回 13 份模型清单）。
 func EmbeddedFiles() (map[string][]byte, error) {
 	out := make(map[string][]byte, len(manifestOrder))
 	for _, relPath := range manifestOrder {
@@ -701,6 +708,19 @@ func EmbeddedFiles() (map[string][]byte, error) {
 			return nil, err
 		}
 		out[relPath] = raw
+	}
+	return out, nil
+}
+
+// EmbeddedGuidanceFiles 返回全部内嵌选型导购清单路径与字节内容（供导购单测与审计使用，恒定返回 5 份导购清单）。
+func EmbeddedGuidanceFiles() (map[string][]byte, error) {
+	out := make(map[string][]byte, len(guidanceManifestOrder))
+	for _, spec := range guidanceManifestOrder {
+		raw, err := fs.ReadFile(embeddedModelsFS, spec.Path)
+		if err != nil {
+			return nil, err
+		}
+		out[spec.Path] = raw
 	}
 	return out, nil
 }

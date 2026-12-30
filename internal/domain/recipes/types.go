@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 )
 
 // 领域错误哨兵，供路由层映射精准 HTTP 状态码与中文提示。
@@ -122,10 +124,11 @@ type RecipeOut struct {
 	MinRAMGB        float64          `json:"min_ram_gb,omitempty" doc:"支持低内存映射模式时的最低主机系统内存门槛，单位 GiB"`
 	SupportsLowRAM  bool             `json:"supports_low_ram,omitempty" doc:"是否支持自动或手动切换低内存专家映射模式"`
 	ExclusiveGPU    bool             `json:"exclusive_gpu,omitempty" doc:"是否为整卡独占引擎（禁止与同卡其他模型混部）"`
-	WorkflowJSON    map[string]any   `json:"workflow_json"`
-	ExtractedParams []map[string]any `json:"extracted_params"`
-	CreatedAt       string           `json:"created_at"`
-	UpdatedAt       string           `json:"updated_at"`
+	WorkflowJSON    map[string]any          `json:"workflow_json"`
+	ExtractedParams []map[string]any        `json:"extracted_params"`
+	Guide           *catalog.SelectionGuide `json:"guide,omitempty" doc:"官方内置模型的结构化选型导购信息（自定义与克隆配方省略）"`
+	CreatedAt       string                  `json:"created_at"`
+	UpdatedAt       string                  `json:"updated_at"`
 }
 
 // RecipeImportRequest 表示用户粘贴导入自定义模型工作流的请求体（兼容直接粘贴导出信封 JSON）。

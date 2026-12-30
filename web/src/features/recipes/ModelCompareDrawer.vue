@@ -28,8 +28,14 @@ import {
   recipeRamBounds,
   splitRecipeTitle
 } from "./vramEstimate";
+import {
+  resolveCommercialMeta,
+  resolveGuideSpeedMeta,
+  resolveGuideTierMeta,
+  type RecipeWithGuide
+} from "./recipeGuide";
 
-type RecipeOut = components["schemas"]["RecipeOut"];
+type RecipeOut = RecipeWithGuide;
 
 const MAX_COLAB_DISK_GB = 195;
 
@@ -95,6 +101,29 @@ function resolveModalityMeta(item: RecipeOut): ModalityMeta {
 
 function evaluateFit(recipe: RecipeOut) {
   return emptyCardFit(defaultVramGb(recipe), props.maxActiveVramGb, { isVllm: isVllmRecipe(recipe) });
+}
+
+function compareTierBadgeClass(policyOrTier: string): string {
+  if (policyOrTier === "flagship") {
+    return "border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300";
+  }
+  if (policyOrTier === "recommended") {
+    return "border-indigo-500/35 bg-indigo-500/12 text-indigo-800 dark:text-indigo-300";
+  }
+  if (policyOrTier === "specialized") {
+    return "border-cyan-500/35 bg-cyan-500/12 text-cyan-800 dark:text-cyan-300";
+  }
+  return "border-slate-500/35 bg-slate-500/12 text-slate-700 dark:text-slate-300";
+}
+
+function compareCommercialBadgeClass(policy: string): string {
+  if (policy === "friendly") {
+    return "border-emerald-500/35 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300";
+  }
+  if (policy === "conditional") {
+    return "border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300";
+  }
+  return "border-rose-500/35 bg-rose-500/12 text-rose-800 dark:text-rose-300";
 }
 
 const minVramId = computed(() => {
@@ -226,6 +255,43 @@ const gridColsClass = computed(() => {
 
             <!-- 核心参数对照表 -->
             <dl class="space-y-2 rounded-xl border border-nexus-border bg-nexus-surface p-3">
+              <div
+                v-if="resolveGuideTierMeta(item)"
+                class="flex items-center justify-between gap-2 border-b border-dashed border-nexus-border pb-2"
+                data-testid="compare-guide-tier"
+              >
+                <dt class="shrink-0 text-nexus-muted">推荐分级</dt>
+                <dd class="flex flex-wrap items-center justify-end gap-1.5 text-right">
+                  <span
+                    class="inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold"
+                    :class="compareTierBadgeClass(resolveGuideTierMeta(item)!.tier)"
+                  >
+                    {{ resolveGuideTierMeta(item)!.label }}
+                  </span>
+                  <span v-if="item.guide?.badge" class="text-[11px] font-medium text-nexus-text">
+                    {{ item.guide.badge }}
+                  </span>
+                </dd>
+              </div>
+              <div
+                v-if="resolveCommercialMeta(item)"
+                class="flex items-center justify-between gap-2"
+                data-testid="compare-guide-commercial"
+              >
+                <dt class="shrink-0 text-nexus-muted">商用合规</dt>
+                <dd class="flex flex-wrap items-center justify-end gap-1.5 text-right">
+                  <span
+                    class="inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold"
+                    :class="compareCommercialBadgeClass(resolveCommercialMeta(item)!.policy)"
+                    :title="resolveCommercialMeta(item)!.title"
+                  >
+                    {{ resolveCommercialMeta(item)!.label }}
+                  </span>
+                  <span v-if="item.license_name" class="max-w-[10rem] truncate font-mono text-[10px] text-nexus-muted" :title="item.license_name">
+                    {{ item.license_name }}
+                  </span>
+                </dd>
+              </div>
               <div class="flex items-center justify-between gap-2">
                 <dt class="inline-flex items-center gap-1 text-nexus-muted">
                   <Cpu class="h-3.5 w-3.5 text-sky-500" />
@@ -293,20 +359,35 @@ const gridColsClass = computed(() => {
                 <dt class="text-nexus-muted">推荐显卡</dt>
                 <dd class="font-mono text-[11px] font-medium text-nexus-text">{{ item.default_gpu }}</dd>
               </div>
-              <div v-if="extractL4RecipeMeta(item)" class="space-y-1 border-t border-dashed border-nexus-border pt-2">
+              <div
+                v-if="resolveGuideSpeedMeta(item) || extractL4RecipeMeta(item)"
+                class="space-y-1 border-t border-dashed border-nexus-border pt-2"
+                data-testid="compare-guide-speed"
+              >
                 <div class="flex items-start justify-between gap-2">
                   <dt class="shrink-0 text-nexus-muted">
-                    {{ extractL4RecipeMeta(item)?.speedSourceTag || "L4 速度" }}
+                    {{ resolveGuideSpeedMeta(item)?.pillLabel || extractL4RecipeMeta(item)?.speedSourceTag || "实测 / 速度口径" }}
                   </dt>
                   <dd class="text-right text-[11px] font-medium text-nexus-text">
-                    {{ extractL4RecipeMeta(item)?.speedLabel }}
-                    <span v-if="extractL4RecipeMeta(item)?.ttftLabel" class="block text-[10px] text-nexus-muted">
-                      {{ extractL4RecipeMeta(item)?.ttftLabel }}
+                    <span
+                      v-if="resolveGuideSpeedMeta(item)?.summaryText"
+                      :class="resolveGuideSpeedMeta(item)?.verified ? 'text-emerald-700 dark:text-emerald-300' : 'text-nexus-text'"
+                    >
+                      {{ resolveGuideSpeedMeta(item)?.summaryText }}
                     </span>
+                    <template v-else-if="extractL4RecipeMeta(item)">
+                      {{ extractL4RecipeMeta(item)?.speedLabel }}
+                      <span v-if="extractL4RecipeMeta(item)?.ttftLabel" class="block text-[10px] text-nexus-muted">
+                        {{ extractL4RecipeMeta(item)?.ttftLabel }}
+                      </span>
+                    </template>
                   </dd>
                 </div>
-                <div v-if="extractL4RecipeMeta(item)?.vramLedger" class="text-[10px] leading-relaxed text-nexus-muted">
-                  显存账：{{ extractL4RecipeMeta(item)?.vramLedger }}
+                <div
+                  v-if="resolveGuideSpeedMeta(item)?.vramLedger || extractL4RecipeMeta(item)?.vramLedger"
+                  class="text-[10px] leading-relaxed text-nexus-muted"
+                >
+                  显存账：{{ resolveGuideSpeedMeta(item)?.vramLedger || extractL4RecipeMeta(item)?.vramLedger }}
                 </div>
               </div>
               <div class="flex items-center justify-between gap-2">
@@ -329,7 +410,21 @@ const gridColsClass = computed(() => {
               </span>
             </div>
 
-            <p class="line-clamp-3 text-[11px] leading-relaxed text-nexus-muted">
+            <div
+              v-if="item.guide?.why_choose || item.guide?.avoid_when"
+              class="space-y-1.5 rounded-xl border border-nexus-border bg-nexus-surface/80 p-2.5 text-[11px] leading-relaxed"
+              data-testid="compare-guide-advice"
+            >
+              <p v-if="item.guide?.why_choose" class="text-nexus-text">
+                <span class="mr-1.5 inline-block rounded bg-nexus-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-nexus-accent">为什么选它</span>
+                {{ item.guide.why_choose }}
+              </p>
+              <p v-if="item.guide?.avoid_when" class="border-l-2 border-amber-500/60 pl-2 text-nexus-secondary">
+                <span class="mr-1 font-semibold text-amber-800 dark:text-amber-300">避坑 / 替代：</span>
+                {{ item.guide.avoid_when }}
+              </p>
+            </div>
+            <p v-else class="line-clamp-3 text-[11px] leading-relaxed text-nexus-muted">
               {{ item.description }}
             </p>
           </div>

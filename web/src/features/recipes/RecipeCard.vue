@@ -19,8 +19,14 @@ import {
   recipeRamBounds,
   splitRecipeTitle
 } from "./vramEstimate";
+import {
+  resolveCommercialMeta,
+  resolveGuideSpeedMeta,
+  resolveGuideTierMeta,
+  type RecipeWithGuide
+} from "./recipeGuide";
 
-type RecipeOut = components["schemas"]["RecipeOut"];
+type RecipeOut = RecipeWithGuide;
 
 const props = defineProps<{
   recipe: RecipeOut;
@@ -34,6 +40,7 @@ const props = defineProps<{
   compared?: boolean;
   compareFull?: boolean;
   cloning?: boolean;
+  highlighted?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -59,6 +66,21 @@ const ramBounds = computed(() => recipeRamBounds(props.recipe));
 const showRamTriple = computed(() => isStrata.value || ramBounds.value.estimatedRamGb > 0);
 const compactQuantTag = computed(() => formatCompactQuantTag(props.recipe.default_quant));
 const l4Meta = computed(() => extractL4RecipeMeta(props.recipe));
+const guideTierMeta = computed(() => resolveGuideTierMeta(props.recipe));
+const guideTier = computed(() => guideTierMeta.value?.tier ?? "");
+const guideBadge = computed(() => (props.recipe.guide?.badge || "").trim());
+const commercialMeta = computed(() => resolveCommercialMeta(props.recipe));
+const guideSpeedMeta = computed(() => resolveGuideSpeedMeta(props.recipe));
+const guideWhyChoose = computed(() => (props.recipe.guide?.why_choose || "").trim());
+const guideAvoidWhen = computed(() => (props.recipe.guide?.avoid_when || "").trim());
+const hasGuideSummary = computed(() => Boolean(guideWhyChoose.value || guideAvoidWhen.value));
+const displaySceneChips = computed<string[]>(() => {
+  const bestFor = props.recipe.guide?.best_for;
+  if (Array.isArray(bestFor) && bestFor.length > 0) {
+    return bestFor.filter((item) => typeof item === "string" && item.trim().length > 0).slice(0, 3);
+  }
+  return capabilityBadges.value.map((b) => b.label);
+});
 const isL4LargeGpuOnly = computed(
   () => l4Meta.value?.l4TierStatus === "large_gpu_only" && (Number(props.referenceVramGb) || 0) > 0 && (Number(props.referenceVramGb) || 0) <= 24.5
 );
@@ -81,8 +103,15 @@ const vramBarClass = computed(() => {
 <template>
   <article
     class="recipe-card nexus-card-hover"
+    :data-recipe-id="recipe.id"
     :data-kind="isAsrRecipe ? 'transcription' : recipe.category"
-    :class="{ 'is-compared': compared, 'is-starred': starred, 'is-l4-large-only': isL4LargeGpuOnly }"
+    :class="{
+      'is-compared': compared,
+      'is-starred': starred,
+      'is-l4-large-only': isL4LargeGpuOnly,
+      'is-highlighted': highlighted,
+      'is-tier-flagship': guideTier === 'flagship'
+    }"
   >
     <header class="recipe-heading">
       <span class="recipe-emblem">
@@ -140,9 +169,32 @@ const vramBarClass = computed(() => {
 
     <div class="model-tags">
       <span class="category-tag">{{ displayCategoryLabel }}</span>
-      <span v-if="isFlagship" title="同类模型中的旗舰推荐" class="flagship">
+      <span
+        v-if="guideTierMeta"
+        data-testid="guide-tier-badge"
+        class="guide-tier-badge"
+        :class="guideTierMeta.className"
+        :title="`选型推荐分级：${guideTierMeta.label}`"
+      >
+        <Sparkles v-if="guideTierMeta.tier === 'flagship'" class="h-3 w-3" />
+        {{ guideTierMeta.label }}
+      </span>
+      <span v-else-if="isFlagship" title="同类模型中的旗舰推荐" class="flagship">
         <Sparkles class="h-3 w-3" />旗舰
       </span>
+      <span
+        v-if="guideBadge"
+        data-testid="guide-badge"
+        class="guide-badge"
+        :title="guideBadge"
+      >{{ guideBadge }}</span>
+      <span
+        v-if="commercialMeta"
+        data-testid="guide-commercial-badge"
+        class="guide-commercial-badge"
+        :class="commercialMeta.className"
+        :title="commercialMeta.title"
+      >{{ commercialMeta.label }}</span>
       <span
         v-if="isStrata"
         title="Strata 混合分层引擎：热专家驻留显存 + 冷专家常驻内存 + 整卡独占运行（禁止同卡混部）"
@@ -154,7 +206,7 @@ const vramBarClass = computed(() => {
         class="inline-flex items-center rounded-md border border-nexus-border bg-nexus-elevated px-1.5 py-0.5 font-mono text-[10px] font-medium text-nexus-secondary"
       >{{ compactQuantTag }}</span>
       <span
-        v-if="l4Meta?.licenseWarning"
+        v-if="!commercialMeta && l4Meta?.licenseWarning"
         :title="l4Meta.licenseWarning"
         class="inline-flex items-center rounded-md border border-rose-500/35 bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-800 dark:text-rose-300"
       >{{ l4Meta.licenseWarning }}</span>
@@ -175,13 +227,13 @@ const vramBarClass = computed(() => {
       >需 HF 令牌</span>
       <span v-if="!recipe.builtin" class="text-nexus-accent">自定义</span>
       <button
-        v-for="cap in capabilityBadges"
-        :key="cap.label"
+        v-for="chip in displaySceneChips"
+        :key="chip"
         type="button"
-        :title="`点击一键筛选所有「${cap.label}」模型`"
+        :title="`点击一键筛选所有「${chip}」模型`"
         class="capability"
-        @click="emit('pick-capability', cap.label)"
-      >{{ cap.label }}</button>
+        @click="emit('pick-capability', chip)"
+      >{{ chip }}</button>
       <button
         v-if="(runningCount || 0) > 0"
         type="button"
@@ -194,7 +246,15 @@ const vramBarClass = computed(() => {
       </button>
     </div>
 
-    <p :title="recipe.description" class="model-description line-clamp-2">{{ recipe.description }}</p>
+    <div v-if="hasGuideSummary" class="guide-summary" :title="recipe.description">
+      <p v-if="guideWhyChoose" data-testid="guide-why-choose" class="guide-why-choose line-clamp-2">
+        <span class="guide-inline-tag is-why">推荐</span>{{ guideWhyChoose }}
+      </p>
+      <p v-if="guideAvoidWhen" data-testid="guide-avoid-when" class="guide-avoid-when line-clamp-2">
+        <span class="guide-inline-tag is-avoid">注意</span>{{ guideAvoidWhen }}
+      </p>
+    </div>
+    <p v-else :title="recipe.description" class="model-description line-clamp-2">{{ recipe.description }}</p>
 
     <div class="resource-estimate" :data-level="fitLevel" role="group" aria-label="资源预估">
       <dl v-if="showRamTriple" class="specs num-tabular text-nexus-muted" data-testid="strata-triple-specs">
@@ -237,19 +297,19 @@ const vramBarClass = computed(() => {
           <StatusBadge :tone="fitTone" dot :label="fitLabel" size="xs" />
         </span>
       </div>
-      <div v-if="l4Meta" class="l4-telemetry" aria-label="L4 推理速度与显存分项账">
-        <div v-if="l4Meta.speedLabel || l4Meta.speedSourceTag" class="l4-speed-row">
+      <div v-if="guideSpeedMeta" class="l4-telemetry" aria-label="推理速度与显存分项账">
+        <div v-if="guideSpeedMeta.summaryText || guideSpeedMeta.pillLabel" class="l4-speed-row">
           <span
-            v-if="l4Meta.speedSourceTag"
+            v-if="guideSpeedMeta.pillLabel"
             class="l4-source-pill"
-            :class="l4Meta.speedSource === 'measured' ? 'is-measured' : 'is-estimated'"
-          >{{ l4Meta.speedSourceTag }}</span>
-          <span class="l4-speed-text" :title="[l4Meta.speedLabel, l4Meta.ttftLabel].filter(Boolean).join(' · ')">
-            {{ l4Meta.speedLabel }}<template v-if="l4Meta.ttftLabel"> · {{ l4Meta.ttftLabel }}</template>
+            :class="guideSpeedMeta.verified ? 'is-measured' : 'is-estimated'"
+          >{{ guideSpeedMeta.pillLabel }}</span>
+          <span class="l4-speed-text" :title="guideSpeedMeta.summaryText">
+            {{ guideSpeedMeta.summaryText }}
           </span>
         </div>
-        <p v-if="l4Meta.vramLedger" class="l4-ledger-text" :title="l4Meta.vramLedger">
-          显存账：{{ l4Meta.vramLedger }}
+        <p v-if="guideSpeedMeta.vramLedger" class="l4-ledger-text line-clamp-1" :title="guideSpeedMeta.vramLedger">
+          显存账：{{ guideSpeedMeta.vramLedger }}
         </p>
       </div>
     </div>

@@ -20,6 +20,7 @@ import {
 
 const REPO_ROOT = new URL("../../", import.meta.url);
 const readRepo = (rel) => readFileSync(new URL(rel, REPO_ROOT), "utf8");
+const recipeGuide = loadTs("features/recipes/recipeGuide.ts", { "./vramEstimate": vramEstimate });
 
 const NEMOCHONK_RECIPE = {
   id: "model-nemochonk-nano-95b-strata",
@@ -274,13 +275,16 @@ test("S85-02：RecipeCard 针对 Strata 渲染混合分层徽标与显存/内存
         "features/recipes/RecipeCard.vue",
         [
           "titleParts", "capabilityBadges", "isAsrRecipe", "isFlagship", "isStrata",
-          "ramBounds", "showRamTriple", "compactQuantTag", "l4Meta", "isL4LargeGpuOnly",
-          "displayCategoryLabel", "vramPercent", "vramBarClass"
+          "ramBounds", "showRamTriple", "compactQuantTag", "l4Meta",
+          "guideTierMeta", "guideTier", "guideBadge", "commercialMeta", "guideSpeedMeta",
+          "guideWhyChoose", "guideAvoidWhen", "hasGuideSummary", "displaySceneChips",
+          "isL4LargeGpuOnly", "displayCategoryLabel", "vramPercent", "vramBarClass"
         ],
         {
           vue,
           "@/shared/utils/safeUrl": { safeHref: (u) => u || "" },
-          "./vramEstimate": vramEstimate
+          "./vramEstimate": vramEstimate,
+          "./recipeGuide": recipeGuide
         },
         { defineProps: () => props, defineEmits: () => () => {} }
       ));
@@ -664,14 +668,15 @@ test("S85-04：VramMatrixModal 与 ModelCompareDrawer 完整渲染 Strata 混合
         "features/recipes/ModelCompareDrawer.vue",
         [
           "MAX_COLAB_DISK_GB", "hasAnyRamRequirement", "isRamExceededForCompare",
-          "resolveModalityMeta", "evaluateFit", "minVramId", "maxParamId", "gridColsClass"
+          "resolveModalityMeta", "evaluateFit", "compareTierBadgeClass", "compareCommercialBadgeClass",
+          "minVramId", "maxParamId", "gridColsClass"
         ],
-        { vue, "./vramEstimate": vramEstimate },
+        { vue, "./vramEstimate": vramEstimate, "./recipeGuide": recipeGuide },
         { withDefaults: (d) => d, defineProps: () => compareProps, defineEmits: () => () => {} }
       ));
       return await renderSfcWithSetup(
         "features/recipes/ModelCompareDrawer.vue",
-        { ...setup, ...compareProps, ...vramEstimate, emit: () => {} },
+        { ...setup, ...compareProps, ...vramEstimate, ...recipeGuide, emit: () => {} },
         compareProps,
         {
           ModalDialog: passthroughComponent("ModalDialog"),

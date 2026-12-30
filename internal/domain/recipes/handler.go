@@ -90,7 +90,7 @@ func buildRecipesWeakETag(rev uint64, category string) string {
 	if normCat == "" {
 		normCat = "all"
 	}
-	return fmt.Sprintf(`W/"recipes-r%d-%s"`, rev, normCat)
+	return fmt.Sprintf(`W/"recipes-g1-r%d-%s"`, rev, normCat)
 }
 
 func etagMatchesIfNoneMatch(headerVal, currentETag string) bool {

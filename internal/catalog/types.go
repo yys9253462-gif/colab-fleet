@@ -365,26 +365,57 @@ func (w WorkflowSpec) EffectivePort() int {
 	return 8000
 }
 
+// SelectionGuide 描述单个内置模型的结构化选型导购信息（用于配方广场智能选型与对比）。
+type SelectionGuide struct {
+	Tier            string   `json:"tier" enum:"flagship,recommended,specialized,legacy" doc:"推荐分级：flagship 首推王者、recommended 强力推荐、specialized 场景专精、legacy 兼容兜底"`
+	Badge           string   `json:"badge" doc:"简短定位标签（1~12 字，例如「L4 综合首选」）"`
+	BestFor         []string `json:"best_for" nullable:"false" doc:"核心适用场景短标签列表（1~3 项去重，单项不超过 12 字）"`
+	WhyChoose       string   `json:"why_choose" doc:"一句话通俗推荐理由（不超过 80 字）"`
+	AvoidWhen       string   `json:"avoid_when" doc:"诚实避坑提醒或更优替代建议（不超过 80 字）"`
+	CommercialUse   string   `json:"commercial_use" enum:"friendly,conditional,non_commercial" doc:"商用合规分级：friendly 无门槛商用、conditional 有条件商用、non_commercial 仅限非商用"`
+	SpeedVerified   bool     `json:"speed_verified" doc:"是否具备真机实测速度证据"`
+	MeasuredSummary string   `json:"measured_summary,omitempty" doc:"真机实测速度与显存摘要（仅 speed_verified 为真时填写，不超过 60 字）"`
+	RecommendedGPUs []string `json:"recommended_gpus" nullable:"false" doc:"推荐云端显卡规范档位列表（至少 1 项，必含默认显卡）"`
+}
+
+// Clone 返回选型导购信息的深拷贝，避免调用方修改只读目录中的内部切片。
+func (g *SelectionGuide) Clone() *SelectionGuide {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	if g.BestFor != nil {
+		cp.BestFor = make([]string, len(g.BestFor))
+		copy(cp.BestFor, g.BestFor)
+	}
+	if g.RecommendedGPUs != nil {
+		cp.RecommendedGPUs = make([]string, len(g.RecommendedGPUs))
+		copy(cp.RecommendedGPUs, g.RecommendedGPUs)
+	}
+	return &cp
+}
+
 // ModelSpec 表示内置模型目录中的单条完整声明式模型定义。
 type ModelSpec struct {
-	ID              string       `json:"id"`
-	Name            string       `json:"name"`
-	Category        Category     `json:"category"`
-	Description     string       `json:"description"`
-	DefaultGPU      string       `json:"default_gpu"`
-	EstimatedVRAMGB float64      `json:"estimated_vram_gb"`
-	EstimatedDiskGB float64      `json:"estimated_disk_gb"`
-	ModelRepo       string       `json:"model_repo"`
-	LicenseName     string       `json:"license_name"`
-	ParamsB         float64      `json:"params_b"`
-	DefaultQuant    string       `json:"default_quant"`
-	ReleaseLabel    string       `json:"release_label"`
-	SourceURL       string       `json:"source_url"`
-	SupportsTuning  bool         `json:"supports_tuning"`
-	MinFrames       int          `json:"min_frames,omitempty"`
-	HasAudio        bool         `json:"has_audio,omitempty"`
-	Workflow        WorkflowSpec `json:"workflow"`
-	ExtractedParams []ParamSpec  `json:"extracted_params"`
+	ID              string          `json:"id"`
+	Name            string          `json:"name"`
+	Category        Category        `json:"category"`
+	Description     string          `json:"description"`
+	DefaultGPU      string          `json:"default_gpu"`
+	EstimatedVRAMGB float64         `json:"estimated_vram_gb"`
+	EstimatedDiskGB float64         `json:"estimated_disk_gb"`
+	ModelRepo       string          `json:"model_repo"`
+	LicenseName     string          `json:"license_name"`
+	ParamsB         float64         `json:"params_b"`
+	DefaultQuant    string          `json:"default_quant"`
+	ReleaseLabel    string          `json:"release_label"`
+	SourceURL       string          `json:"source_url"`
+	SupportsTuning  bool            `json:"supports_tuning"`
+	MinFrames       int             `json:"min_frames,omitempty"`
+	HasAudio        bool            `json:"has_audio,omitempty"`
+	Workflow        WorkflowSpec    `json:"workflow"`
+	ExtractedParams []ParamSpec     `json:"extracted_params"`
+	Guide           *SelectionGuide `json:"guide,omitempty"`
 }
 
 // NormalizeDeclaredProtocol 将声明式工作流中的协议别名归一化为标准网关协议常量。
@@ -479,10 +510,19 @@ type Catalog struct {
 	byID   map[string]int
 }
 
+func cloneModelSpecGuide(m ModelSpec) ModelSpec {
+	if m.Guide != nil {
+		m.Guide = m.Guide.Clone()
+	}
+	return m
+}
+
 // All 返回按清单顺序排列的全部内置模型副本。
 func (c *Catalog) All() []ModelSpec {
 	out := make([]ModelSpec, len(c.models))
-	copy(out, c.models)
+	for i, m := range c.models {
+		out[i] = cloneModelSpecGuide(m)
+	}
 	return out
 }
 
@@ -497,7 +537,7 @@ func (c *Catalog) Get(id string) (ModelSpec, bool) {
 	if !ok {
 		return ModelSpec{}, false
 	}
-	return c.models[idx], true
+	return cloneModelSpecGuide(c.models[idx]), true
 }
 
 // ByCategory 按分类筛选内置模型；传入空串或 all 返回全部。
@@ -509,7 +549,7 @@ func (c *Catalog) ByCategory(category string) []ModelSpec {
 	out := make([]ModelSpec, 0, len(c.models))
 	for _, m := range c.models {
 		if strings.ToLower(string(m.Category)) == cat {
-			out = append(out, m)
+			out = append(out, cloneModelSpecGuide(m))
 		}
 	}
 	return out

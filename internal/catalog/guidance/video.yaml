@@ -1,0 +1,108 @@
+guides:
+  - id: "model-minimax-h3"
+    tier: "flagship"
+    badge: "G4音画同步顶配王"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "G4-96GB实测：原生音画MP4真机出片42.86s（占74 GiB）"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["原生音画同步", "影视级有声短片", "G4顶配大片"]
+    why_choose: "开源稀缺的原生音画同步影视旗舰，一步出画面+音效配音，已瘦身至134GB稳装Colab盘。"
+    avoid_when: "纯G4专属且强制>=124帧，排除美/欧/英/韩及商业托管须授权；网关当前仅文生不支持图生视频。"
+  - id: "model-ltx25-diffusers"
+    tier: "recommended"
+    badge: "A100音画8步旗舰"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["A100音画视频", "免门禁8步有声", "22B高效大片"]
+    why_choose: "22B音画一体免门禁，官方8步蒸馏，49帧实测显存37.66GiB，A100-80GB即可跑有声视频。"
+    avoid_when: "纯大卡专属（L4/A100-40G不可用）；年营收>=1000万美元须授权；49帧完整耗时未测且暂不支持参考图。"
+  - id: "model-wan22-t2v-a14b"
+    tier: "recommended"
+    badge: "A100电影双专家"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["大卡无损电影片", "物理光影动态", "Apache商用大片"]
+    why_choose: "通义万相Apache-2.0全精度14.3B双专家MoE，无量化折损，动态物理与电影质感顶级。"
+    avoid_when: "占38GiB显存与128GB磁盘，纯大卡专属且无音轨、16fps，49帧耗时未测；L4请选4步下放版。"
+  - id: "model-helios-distilled"
+    tier: "specialized"
+    badge: "A100长视频蒸馏"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["大卡长镜头探索", "防伪影商用视频", "14B金字塔蒸馏"]
+    why_choose: "Apache-2.0免门禁14B蒸馏引擎，自动float32 VAE防伪影，已砍53GB冗余分支。"
+    avoid_when: "纯大卡专属（38GiB显存+82GB磁盘）、无音轨，标准长视频耗时尚未实测；常规大片首选Wan2.2 A14B。"
+  - id: "model-wan22-ti2v-5b"
+    tier: "flagship"
+    badge: "L4商用视频首推"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：49帧4步热18s（16.07 GiB）；G4实测4.23s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4商用首选视频", "24fps丝滑短片", "可选720p输出"]
+    why_choose: "Apache-2.0无门槛商用，48通道VAE+4步闪电仅18秒出24fps流畅片，速度画质最均衡。"
+    avoid_when: "无原生音轨且T4不可用；注意当前平台视频网关仅开放文生视频，暂不支持传参考图生视频。"
+  - id: "model-kandinsky5-t2v-lite"
+    tier: "specialized"
+    badge: "MIT超低显存视频"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：49帧16步热59s（6.69 GiB）；G4实测7.94s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["MIT宽松商用", "超低显存留余量", "24fps稳态出片"]
+    why_choose: "MIT免门禁2B蒸馏，L4稳态显存仅6.69GiB全场最低，24fps零黑帧稳定出片。"
+    avoid_when: "虽省显存但16步热出片需59秒，速度不如18秒的Wan2.2 5B与11秒的LTX 13B，仅768x512无音轨。"
+  - id: "model-ltx-video-2b"
+    tier: "specialized"
+    badge: "L4五秒草片极速"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "L4实测：49帧8步热5s（9.71 GiB）；G4实测1.11s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["5秒分镜草片", "批量提示词试错", "极速创意预览"]
+    why_choose: "L4实测全场最快：49帧24fps热出片仅5秒、显存不足10GiB，反复试提示词几乎零等待。"
+    avoid_when: "仅1.9B小参数，复杂人物动作稳定性弱于LTX 13B与Wan2.2；商用须核对LTX年营收门槛且无音轨。"
+  - id: "model-wan21-t2v-13b"
+    tier: "legacy"
+    badge: "上代1.3B轻量入门"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：49帧4步热21s（8.50 GiB）；G4实测4.92s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["11GB超省盘入门", "Apache超轻视频", "旧代兼容参考"]
+    why_choose: "Apache-2.0免门禁全常驻仅8.5GiB显存与11GB磁盘，4步闪电21秒稳定出片。"
+    avoid_when: "属上代Wan2.1架构且仅16fps，同门二代Wan2.2 TI2V-5B实测18秒还更快、24fps画质强一档。"
+  - id: "model-wan22-t2v-a14b-l4-4step"
+    tier: "recommended"
+    badge: "L4电影双专家4步"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：49帧4步热65s（冷150s），显存17.17 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4跑14B电影质感", "物理动态大片", "Apache商用精出"]
+    why_choose: "通义Apache-2.0 14B双专家FP8轮驻+4步LoRA成功下放L4，稳压17.17GiB输出电影质感。"
+    avoid_when: "热65秒/冷150秒偏慢、占38GB磁盘且16fps无音轨；求快请改选18秒Wan2.2 5B或11秒LTX 13B。"
+  - id: "model-hunyuan-video-15-l4"
+    tier: "recommended"
+    badge: "混元写实物理4步"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "L4实测：49帧4步热45s（冷98s），显存14.46 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["写实光影短片", "流体物理特效", "24fps精细动态"]
+    why_choose: "腾讯混元8.3B免门禁单仓4步下放L4，实测仅占14.46GiB，24fps物理流体光影自然。"
+    avoid_when: "热45秒/冷98秒偏慢、无音轨；许可排除欧/英/韩且月活超1亿须授权，海外商用请选Wan2.2。"
+  - id: "model-ltx-video-13b-distilled"
+    tier: "recommended"
+    badge: "L4十一秒高画质"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "L4实测：49帧8步热11s（冷30s），显存18.29 GiB"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4高画质速出", "13B清晰短片", "支持97帧24fps"]
+    why_choose: "13B FP8 8步蒸馏在L4仅11秒出49帧（可选97帧），速度与画质比在L4中名列前茅。"
+    avoid_when: "无音轨、768×512画幅偏小且占18.29GiB不宜混部；商用须核阅LTX年营收门槛，无门槛首选Wan2.2 5B。"

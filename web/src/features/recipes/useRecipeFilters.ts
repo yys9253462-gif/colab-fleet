@@ -21,10 +21,100 @@ import {
   recipeRamBounds,
   type RecipeGpuTierFilter
 } from "./vramEstimate";
+import type { RecipeWithGuide, SelectionGuide } from "./recipeGuide";
 
-type RecipeOut = components["schemas"]["RecipeOut"];
+type RecipeOut = RecipeWithGuide;
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 const STARRED_STORAGE_KEY = "nexus_v2_starred_recipes";
+
+export type RecipeSortBy = "default" | "vram_asc" | "vram_desc" | "params_desc" | "name_asc" | "newest";
+
+const CATEGORY_MAIN_ORDER: Record<string, number> = {
+  llm: 0,
+  uncensored: 1,
+  image: 2,
+  video: 3,
+  audio: 4,
+  custom: 5
+};
+
+function readGuide(rec: RecipeOut): SelectionGuide | null {
+  return rec.guide && typeof rec.guide === "object" ? rec.guide : null;
+}
+
+function guideTierSortWeight(rec: RecipeOut): number {
+  const tier = readGuide(rec)?.tier;
+  if (tier === "flagship") return 0;
+  if (tier === "recommended") return 1;
+  if (!tier) return 2; // 无导购自定义/旧模拟桩位于强推与场景专精之间
+  if (tier === "specialized") return 3;
+  if (tier === "legacy") return 4;
+  return 2;
+}
+
+function isRecipeRecommended(rec: RecipeOut): boolean {
+  const tier = readGuide(rec)?.tier;
+  return tier === "flagship" || tier === "recommended";
+}
+
+function isRecipeVerifiedSpeed(rec: RecipeOut): boolean {
+  const guide = readGuide(rec);
+  if (guide) return guide.speed_verified === true;
+  const rawSource = typeof rec.workflow_json?.l4_speed_source === "string"
+    ? rec.workflow_json.l4_speed_source.trim().toLowerCase()
+    : "";
+  return rawSource === "measured";
+}
+
+function isRecipeCommercialFriendly(rec: RecipeOut): boolean {
+  return readGuide(rec)?.commercial_use === "friendly";
+}
+
+function buildGuideSearchTerms(rec: RecipeOut): string {
+  const guide = readGuide(rec);
+  const parts: string[] = [];
+  if (rec.license_name) parts.push(rec.license_name);
+  if (guide) {
+    if (guide.badge) parts.push(guide.badge);
+    if (Array.isArray(guide.best_for) && guide.best_for.length > 0) parts.push(guide.best_for.join(" "));
+    if (guide.why_choose) parts.push(guide.why_choose);
+    if (guide.avoid_when) parts.push(guide.avoid_when);
+    if (guide.measured_summary) parts.push(guide.measured_summary);
+    if (Array.isArray(guide.recommended_gpus) && guide.recommended_gpus.length > 0) {
+      parts.push(guide.recommended_gpus.join(" "));
+    }
+    if (guide.tier === "flagship") parts.push("首推 首推王者 旗舰 推荐");
+    else if (guide.tier === "recommended") parts.push("强推 强力推荐 推荐");
+    else if (guide.tier === "specialized") parts.push("专精 场景专精");
+    else if (guide.tier === "legacy") parts.push("兜底 兼容兜底");
+
+    if (guide.commercial_use === "friendly") parts.push("商用 可商用 无门槛商用 商用友好");
+    else if (guide.commercial_use === "conditional") parts.push("有条件商用 社区许可 商用条件");
+    else if (guide.commercial_use === "non_commercial") parts.push("非商用 仅非商用 研究许可");
+  }
+  if (isRecipeVerifiedSpeed(rec)) {
+    parts.push("真机实测 实测 实测速度");
+  }
+  return parts.join(" ");
+}
+
+function recipeRecencyScore(rec: RecipeOut): number {
+  const createdMs = rec.created_at ? Date.parse(rec.created_at) : NaN;
+  const rel = (rec.release_label || "").trim();
+  const ym = rel.match(/(20\d{2})\D{0,2}(\d{1,2})/);
+  let releaseMs = NaN;
+  if (ym) {
+    const year = Number(ym[1]);
+    const month = Math.min(12, Math.max(1, Number(ym[2])));
+    releaseMs = Date.UTC(year, month - 1, 28);
+  } else {
+    const yOnly = rel.match(/(20\d{2})/);
+    if (yOnly) releaseMs = Date.UTC(Number(yOnly[1]), 0, 1);
+  }
+  if (!rec.builtin && Number.isFinite(createdMs)) return createdMs;
+  if (Number.isFinite(releaseMs)) return releaseMs;
+  return Number.isFinite(createdMs) ? createdMs : 0;
+}
 
 const BASE_CATEGORY_TABS = [
   { key: "all", label: "全部最新" },
@@ -72,6 +162,9 @@ export function useRecipeFilters(
   const sceneFilter = ref<NoviceSceneFilter>("all");
   const onlyStarred = ref(false);
   const onlyCustom = ref(false);
+  const onlyRecommended = ref(false);
+  const onlyVerifiedSpeed = ref(false);
+  const onlyCommercialFriendly = ref(false);
   const mobileFiltersOpen = ref(false);
   const activeAdvancedFilterCount = computed(() => {
     let n = 0;
@@ -79,6 +172,9 @@ export function useRecipeFilters(
     if (onlyStarred.value) n += 1;
     if (onlyCustom.value) n += 1;
     if (sceneFilter.value !== "all") n += 1;
+    if (onlyRecommended.value) n += 1;
+    if (onlyVerifiedSpeed.value) n += 1;
+    if (onlyCommercialFriendly.value) n += 1;
     return n;
   });
   const recentCustomId = ref("");
@@ -86,7 +182,7 @@ export function useRecipeFilters(
   const searchQuery = ref("");
   const debouncedSearch = ref("");
   const searchInputRef = ref<HTMLInputElement | null>(null);
-  const sortBy = ref<"default" | "vram_asc" | "vram_desc" | "params_desc">("default");
+  const sortBy = ref<RecipeSortBy>("default");
   const onlyFitCurrentGpu = ref(false);
 
   let searchTimer: number | null = null;
@@ -327,15 +423,19 @@ export function useRecipeFilters(
       const strataVariant = typeof r.workflow_json?.strata_variant === "string" ? r.workflow_json.strata_variant : "";
       const strataHint = isStrataRecipe(r) ? "strata 混合分层 稀疏大专家 查表" : "";
       const paramRounded = r.params_b > 0 ? `${Math.round(r.params_b)}b` : "";
+      const guideTerms = buildGuideSearchTerms(r);
       map.set(
         r.id,
-        `${r.id} ${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${engineName} ${strataFamily} ${strataVariant} ${strataHint} ${capLabels} ${asrHint} ${defaultVramGb(r)}g ${r.params_b}b ${paramRounded}`.toLowerCase()
+        `${r.id} ${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${engineName} ${strataFamily} ${strataVariant} ${strataHint} ${capLabels} ${asrHint} ${guideTerms} ${defaultVramGb(r)}g ${r.params_b}b ${paramRounded}`.toLowerCase()
       );
     }
     return map;
   });
 
   const customRecipesCount = computed(() => recipes.value.filter((r) => !r.builtin).length);
+  const recommendedCount = computed(() => categoryFiltered.value.filter(isRecipeRecommended).length);
+  const verifiedSpeedCount = computed(() => categoryFiltered.value.filter(isRecipeVerifiedSpeed).length);
+  const commercialFriendlyCount = computed(() => categoryFiltered.value.filter(isRecipeCommercialFriendly).length);
 
   const filteredRecipes = computed(() => {
     const q = debouncedSearch.value.trim().toLowerCase();
@@ -353,6 +453,15 @@ export function useRecipeFilters(
       list = list.filter((r) => ["image", "video", "audio"].includes(r.category));
     } else if (sceneFilter.value === "asr") {
       list = list.filter((r) => isTranscriptionRecipe(r));
+    }
+    if (onlyRecommended.value) {
+      list = list.filter(isRecipeRecommended);
+    }
+    if (onlyVerifiedSpeed.value) {
+      list = list.filter(isRecipeVerifiedSpeed);
+    }
+    if (onlyCommercialFriendly.value) {
+      list = list.filter(isRecipeCommercialFriendly);
     }
     if (onlyStarred.value) {
       list = list.filter((r) => starredSet.value.has(r.id));
@@ -378,13 +487,29 @@ export function useRecipeFilters(
       sorted.sort((a, b) => defaultVramGb(b) - defaultVramGb(a));
     } else if (sortBy.value === "params_desc") {
       sorted.sort((a, b) => (b.params_b || 0) - (a.params_b || 0) || defaultVramGb(b) - defaultVramGb(a));
+    } else if (sortBy.value === "name_asc") {
+      sorted.sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true, sensitivity: "base" }));
+    } else if (sortBy.value === "newest") {
+      sorted.sort((a, b) => {
+        const scoreDiff = recipeRecencyScore(b) - recipeRecencyScore(a);
+        if (scoreDiff !== 0) return scoreDiff;
+        const createdDiff = (Date.parse(b.created_at || "") || 0) - (Date.parse(a.created_at || "") || 0);
+        if (createdDiff !== 0) return createdDiff;
+        return computeRecipeRecommendRank(a) - computeRecipeRecommendRank(b);
+      });
     } else {
-      // 推荐默认排序：刚新建/克隆的自定义副本 > 收藏星标置顶 > 旗舰大语言模型优先
+      // 推荐优先排序：新建/克隆 > 星标收藏 > 分级权重（首推 > 强推 > 自定义/无导购 > 专精 > 兜底）> 同级真机实测优先 > 赛道主序 > 原细排
       sorted.sort((a, b) => {
         const recentDiff = (b.id === recentCustomId.value ? 1 : 0) - (a.id === recentCustomId.value ? 1 : 0);
         if (recentDiff !== 0) return recentDiff;
         const starDiff = (starredSet.value.has(b.id) ? 1 : 0) - (starredSet.value.has(a.id) ? 1 : 0);
         if (starDiff !== 0) return starDiff;
+        const tierDiff = guideTierSortWeight(a) - guideTierSortWeight(b);
+        if (tierDiff !== 0) return tierDiff;
+        const verifiedDiff = (isRecipeVerifiedSpeed(b) ? 1 : 0) - (isRecipeVerifiedSpeed(a) ? 1 : 0);
+        if (verifiedDiff !== 0) return verifiedDiff;
+        const catDiff = (CATEGORY_MAIN_ORDER[a.category] ?? 6) - (CATEGORY_MAIN_ORDER[b.category] ?? 6);
+        if (catDiff !== 0) return catDiff;
         return computeRecipeRecommendRank(a) - computeRecipeRecommendRank(b);
       });
     }
@@ -407,6 +532,9 @@ export function useRecipeFilters(
     activeCategory.value = "all";
     gpuTierFilter.value = "all";
     sceneFilter.value = "all";
+    onlyRecommended.value = false;
+    onlyVerifiedSpeed.value = false;
+    onlyCommercialFriendly.value = false;
     onlyStarred.value = false;
     onlyCustom.value = false;
     onlyFitCurrentGpu.value = false;
@@ -414,8 +542,10 @@ export function useRecipeFilters(
 
   return {
     controls: {
-      activeCategory, gpuTierFilter, sceneFilter, onlyStarred, onlyCustom, mobileFiltersOpen,
+      activeCategory, gpuTierFilter, sceneFilter, onlyStarred, onlyCustom,
+      onlyRecommended, onlyVerifiedSpeed, onlyCommercialFriendly, mobileFiltersOpen,
       activeAdvancedFilterCount, visibleCategoryTabs, categoryCounts, gpuTierCounts, customRecipesCount,
+      recommendedCount, verifiedSpeedCount, commercialFriendlyCount,
       starredIds, searchInputRef, searchQuery, sortBy, handleSearchEscape, toggleSceneFilter
     },
     onlyFitCurrentGpu, recentCustomId, starredSet, filteredRecipes, getVramFit,

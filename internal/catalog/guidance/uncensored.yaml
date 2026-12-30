@@ -1,0 +1,307 @@
+guides:
+  - id: "model-qwen4-35b-a3b-abliterated-nvfp4"
+    tier: "flagship"
+    badge: "大卡极速多模态王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测231~242词元/秒，首字0.03s；开视觉232/200.5词元/秒"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4综合无审查主力", "200K长文高并发", "可选原生视觉看图"]
+    why_choose: "精确去拒绝+原生NVFP4+MTP投机，仅29.3G显存即达23~38倍并发，中英逻辑与看图全能，Apache-2.0自由商用。"
+    avoid_when: "非Blackwell显卡（T4/L4/A100/H100）会被硬拦截；追求完全零量化误差时改选原版无损BF16。"
+  - id: "model-qwen4-35b-a3b-uncensored"
+    tier: "flagship"
+    badge: "原版无损满血旗舰"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测192~199词元/秒（BF16+MTP），首字0.04s；800K开视觉144词元/秒"
+    recommended_gpus: ["G4-Blackwell-96GB", "A100-80GB", "H100-80GB"]
+    best_for: ["零量化损耗极致文笔", "800K超长文档分析", "生产级无审查看图"]
+    why_choose: "原生无审查BF16无损满血权重，保留完整思考与工具调用，20B词表自动卸载内存，G4可直拉800K并实测跑通视觉。"
+    avoid_when: "占71G显存与114G磁盘；80G卡跑BF16贴线需切FP8，G4追求更高吞吐并发直接选原生NVFP4版。"
+  - id: "model-deepseek-v41-flash-763b-uncensored-strata"
+    tier: "flagship"
+    badge: "单卡763B智商顶"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB单卡实测28.8~42.1词元/秒，零思考首字0.38~0.57s，支持1M长文"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["超高难度复杂推理", "深度长文无审查创作", "百万字上下文分析"]
+    why_choose: "单卡可跑的763B稀疏无审查巨兽（IQ1_M消融+103G Engram查表），MIT自由商用，智商上限断层领先。"
+    avoid_when: "仅G4-96GB整卡独占（其余卡硬拦截），常规需150G内存（低内存140G）、全仓224G（盘紧/dev/shm分载压至158G）。"
+  - id: "model-muse-glimmer-15-30b-uncensored-gguf"
+    tier: "flagship"
+    badge: "中卡实测综合首选"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测33.6~46.2词元/秒（DFlash2），关思考首字1.24s；裸跑14.8词元/秒"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["L4综合无审查主力", "四档思考可控对话", "工具调用日常助手"]
+    why_choose: "216万下载零拒答整模型，L4唯一真机实测破40词元/秒的30B稠密款（无损DFlash2提速3倍），64K仅18.3G自由商用。"
+    avoid_when: "本配方不含视觉看图；偏爱极致角色扮演文风选Artemis，在G4大卡上Qwen4 NVFP4速度高出5倍以上。"
+  - id: "model-qwen4-35b-a3b-uncensored-gguf"
+    tier: "flagship"
+    badge: "中大卡全网人气王"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["40G卡无审查主力", "中文写作与逻辑推理", "量化跨卡稳跑"]
+    why_choose: "429万下载全网人气第一Qwen4无审查整模型，IQ4_XS占34.7G精准吃满A100-40GB，兼顾思考链与中文智商，自由商用。"
+    avoid_when: "超L4-24GB红线（L4改选Qwen3.6-35B或大语言Qwen4 L4版开无审查插件）；G4请直接用实测231+词元NVFP4版。"
+  - id: "model-qwen3-coder-next-uncensored-gguf"
+    tier: "flagship"
+    badge: "80B代码安全王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测144.58词元/秒，对话响应0.32s（A100-80GB未单测）"
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["安全审计逆向分析", "复杂工程代码重构", "无限制代码生成"]
+    why_choose: "80B级Heretic去拒绝代码推理旗舰（64万下载、Apache-2.0），48.5G显存稳跑80G/G4卡，漏洞与工程分析远超小模型。"
+    avoid_when: "需48.5G显存与50.5G磁盘，T4/L4/A100-40GB放不下（L4写码选Qwen3-Coder 30B）；非文学角色扮演强项。"
+  - id: "model-deepseek-v4-pro-qwen35-9b-uncensored-gguf"
+    tier: "flagship"
+    badge: "入门卡思考首选"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB", "A100-40GB"]
+    best_for: ["免费T4深度思考", "中文逻辑无审查问答", "低成本秒级拉起"]
+    why_choose: "136万下载DeepSeek-V4蒸馏+Qwen3.5 9.7B零拒答整模型，仅7.5G显存，T4轻松跑16K思考链且中文流畅，自由商用。"
+    avoid_when: "不支持视觉看图（T4看图选Gemma 4 12B或Ornith 1.5 9B）；有L4及以上显卡时30B/35B级智商显著更强。"
+  - id: "model-qwen38-27b-abliterated-nvfp4"
+    tier: "recommended"
+    badge: "大卡稠密文笔旗舰"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测80~96词元/秒（27B稠密NVFP4+MTP），首字0.04s，128K 13.5倍并发"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4中文长文润色", "稠密逻辑推理", "128K多模态看图"]
+    why_choose: "基于Huihui 456万下载口碑Qwen3.8-27B稠密去审查版，NVFP4+MTP补齐速度短板并保留完整视觉，仅27.5G自由商用。"
+    avoid_when: "仅限G4 Blackwell硬件支持（非Blackwell硬拦截）；追求极限吞吐与200K+并发优先选Qwen4 NVFP4。"
+  - id: "model-qwen36-35b-a3b-heretic-nvfp4"
+    tier: "recommended"
+    badge: "大卡高并发无审查"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测164~165词元/秒（原生W4A4 NVFP4），首字0.02s，128K 46.4倍并发"
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4高并发多模态", "Heretic去拒绝风格", "低磁盘大卡部署"]
+    why_choose: "AEON-7 Heretic零拒答多模态原生NVFP4，磁盘仅25G（较Qwen4省近半）、128K并发高达46.4倍且首字极快，自由商用。"
+    avoid_when: "仅限G4 Blackwell；该仓缺MTP权重默认关投机解码，单路速度与代际能力略逊Qwen4 NVFP4（实测231+词元/秒）。"
+  - id: "model-gemma4-31b-heretic-nvfp4"
+    tier: "recommended"
+    badge: "大卡看图视觉主力"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "G4-96GB实测40~41词元/秒（31B稠密原生FP8），首字0.05s，可用KV 61.18G"
+    recommended_gpus: ["G4-Blackwell-96GB", "A100-80GB", "H100-80GB"]
+    best_for: ["80G/G4跨卡看图", "英文多语细腻写作", "免门禁原生FP8"]
+    why_choose: "虽保留历史编号含nvfp4，实为免门禁原生FP8权重（41.5G），兼容A100-80GB/H100/G4，自带强视觉与思考解析，自由商用。"
+    avoid_when: "占41.5G显存拦截T4/L4/A100-40GB；31B稠密吞吐（40词元/秒）远低于Qwen MoE，纯中文写作不如Qwen系。"
+  - id: "model-glm47-flash-abliterated-gguf"
+    tier: "recommended"
+    badge: "智谱中文高速专家"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4中文自然对话", "公文与故事创作", "64K~128K高速长文"]
+    why_choose: "智谱GLM-4.7-Flash（31.2B/活跃3B）去拒绝版，MIT最宽松商用，MLA缓存极省显存（64K 19G/128K 20.3G），中文流畅。"
+    avoid_when: "不支持视觉看图且未经L4真机测速；严密逻辑与复杂代码略逊专用代码模型或Muse Glimmer/Qwen4。"
+  - id: "model-qwen36-35b-a3b-uncensored-gguf"
+    tier: "recommended"
+    badge: "通义全能中卡专家"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4中文全能无审查", "长文综合分析", "按需开启图文看图"]
+    why_choose: "通义Qwen3.6 35B-A3B线性注意力+MoE零拒答版，64K关视觉仅19.9G全显存稳跑L4，同仓附0.84G视觉按需开，自由商用。"
+    avoid_when: "19.9G贴近L4安全线，开视觉须触发专家卸载或降档Q3_K_M；尚未经L4真机测速。"
+  - id: "model-gemma4-26b-a4b-heretic-gguf"
+    tier: "recommended"
+    badge: "中卡高速创作专家"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4角色扮演写作", "多语种创意生成", "低显存可选看图"]
+    why_choose: "谷歌26B-A4B MoE Heretic去拒绝版，64K仅占17.0G（L4留白充裕不爆卡），自带可选1.11G视觉投影且激活流畅，自由商用。"
+    avoid_when: "本整模型仓未经L4真机测速；中文地道度略逊智谱/通义系，硬核中文编程不如Qwen3-Coder。"
+  - id: "model-nemotron-cascade3-30b-a3b-heretic-gguf"
+    tier: "recommended"
+    badge: "超长文高速逻辑王"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4 128K超长文", "数学竞赛逻辑推理", "长文档无审查总结"]
+    why_choose: "英伟达Mamba2+MoE零拒答版，128K超大窗口KV仅0.35G、总显存仅18.0G，OpenMDW-1.1宽松开放商用。"
+    avoid_when: "不支持视觉看图且L4未测速；默认IQ4_NL（勿盲切Q4_K_M会爆L4）；中文文学润色不如国产系与Artemis。"
+  - id: "model-minicpm5-15b-a25b-abliterated-gguf"
+    tier: "recommended"
+    badge: "面壁近无损中文快"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4高保真中文写作", "原生512K超长文本", "Q8近无损无审查"]
+    why_choose: "面壁15B-A2.5B稀疏MoE去审查版，L4直上Q8_0近无损权重仍仅占16.3G，原生512K上下文且中文语感极佳，自由商用。"
+    avoid_when: "不支持视觉看图且未真机测速；15B总参上限在超复杂推理与冷门知识面不如30B+/70B+大模型。"
+  - id: "model-qwen3-coder-30b-a3b-abliterated-gguf"
+    tier: "recommended"
+    badge: "中卡专职代码审计"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4单卡代码生成", "安全审计脚本编写", "逆向思路分析"]
+    why_choose: "Huihui重要度矩阵i1-Q4_K_M去拒绝版Qwen3-Coder 30B-A3B，填补L4高速无审查专职写码空白（32K仅19.3G），自由商用。"
+    avoid_when: "不支持看报错截图（需看图写码改选Devstral 24B）；默认32K窗口，超长仓需手动扩窗；L4未实测。"
+  - id: "model-artemis-31b-v12-gguf"
+    tier: "recommended"
+    badge: "顶级角色扮演文学"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["长篇互动小说创作", "深度角色扮演RP", "细腻情绪描写"]
+    why_choose: "TheDrummer基于Gemma 4 31B深度微调的485万下载现象级RP爆款，IQ4_XS仅19.3G稳跑L4 64K，人设持久力顶尖。"
+    avoid_when: "31B稠密L4估算仅10~14词元/秒偏慢且未实测；开1.12G视觉须缩窗32K；严苛企业商用前宜复核上游许可；非代码强项。"
+  - id: "model-qwen38-27b-abliterated-gguf"
+    tier: "recommended"
+    badge: "高口碑稠密中文版"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4稠密中文创作", "细腻指令遵循", "稳健去拒绝体验"]
+    why_choose: "Huihui-AI 456万下载口碑去拒绝整模型，Q4_K_M仅19.2G稳跑L4 64K（128K自动双q4_0），稠密稳定性高于小MoE，自由商用。"
+    avoid_when: "L4估算仅10~14词元/秒且无MTP加速（求快优先Glimmer 1.5，G4直选实测80+词元NVFP4版）；不含视觉投影。"
+  - id: "model-gemma4-12b-heretic-gguf"
+    tier: "recommended"
+    badge: "入门近无损看图王"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB", "A100-40GB"]
+    best_for: ["T4高保真多模态", "L4极速轻占混部", "图文无审查对话"]
+    why_choose: "定向消融Heretic配默认高保真Q6_K与超轻0.16G视觉常开，64K仅占10.9G稳吃T4与L4，128K依然充裕，Apache-2.0自由商用。"
+    avoid_when: "12B稠密复杂推理深度不及30B+模型；T4与L4均未经真机测速。"
+  - id: "model-ornith-15-9b-uncensored-gguf"
+    tier: "recommended"
+    badge: "九十亿高精多模态"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB", "A100-40GB"]
+    best_for: ["T4近无损Q8看图", "L4极速图文交互", "低显存多模态助手"]
+    why_choose: "291万下载自进化混合线性注意力多模态爆款，直上近无损Q8_0+原生视觉常开仅11.4G，稳吃T4/L4且64K极省缓存，自由商用。"
+    avoid_when: "9B级知识广度与硬核工程编程不及27B/35B大模型；未经真机测速。"
+  - id: "model-nemochonk-nano-95b-uncensored-strata"
+    tier: "specialized"
+    badge: "95B稀疏中卡独占"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "G4-96GB实测210.0词元/秒（DMTP5），零思考生效"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["L4越级跑95B巨模", "英文大参数无审查", "免伴生仓轻部署"]
+    why_choose: "Strata CHiPS消融版（主仓自带分词器与DMTP5草稿免下伴生仓），显存20.4G即可在L4跑95B，G4实测飙破210词元/秒。"
+    avoid_when: "须整卡独占禁混部、T4硬拦截，常规需38G内存（低内存31G）、43G盘；Mistral 5许可商用须核对；L4未实测。"
+  - id: "model-qwen38-flash-next-125b-uncensored-strata"
+    tier: "specialized"
+    badge: "125B通义稀疏专家"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["125B通义无审查", "40G+大卡中文创作", "千亿稀疏逻辑推理"]
+    why_choose: "SC117 GSQ-RCO-IQ2_XS社区消融Strata版，自动跳过无用6.73G草稿，A100-40GB常规稳跑125B级通义底座。"
+    avoid_when: "整卡独占禁混部、T4禁跑，常规需46G内存（L4自动切低内存28G降速）、78G盘；2比特精度略弱于4比特；社区许可商用须核对。"
+  - id: "model-hy41-flash-155b-uncensored-strata"
+    tier: "specialized"
+    badge: "155B混元中文大模"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["155B混元中文语感", "大参数百科无审查", "长文深度创作"]
+    why_choose: "CHiPS消融Strata 155.5B稀疏版，复用官方DFly2.1草稿，中文语境与大参数百科容量突出。"
+    avoid_when: "整卡独占、T4禁跑，常规需64G内存（L4低内存34G降速）、总盘128G下载耗时久；吞吐偏慢且遵循腾讯混元社区许可。"
+  - id: "model-lfm25-24b-a2b-uncensored-gguf"
+    tier: "specialized"
+    badge: "中卡极限吐字速王"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB"]
+    best_for: ["L4极限吐字低延迟", "实时快聊高频生成", "15.6G省显存MoE"]
+    why_choose: "194万下载LiquidAI短卷积+注意力MoE（仅激活2B），64K仅占15.6G却拥有L4全场最快估算吐字速度。"
+    avoid_when: "仅2B激活参数，深度逻辑编程与中文文笔弱于30B+级；LFM-1.0受营收/融资门槛约束商用须核对；L4未实测。"
+  - id: "model-minicpm-v47-35b-a3b-uncensored-gguf"
+    tier: "specialized"
+    badge: "国产图文多模态版"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4国产中文识图", "OCR表格图解分析", "图文混合无审查"]
+    why_choose: "100万下载面壁MiniCPM-V 4.7 35B-A3B零拒答版，国产视觉基因强，64K关视觉20.1G、开视觉自动卸载不爆L4，自由商用。"
+    avoid_when: "20.1G紧贴L4红线，开1.04G视觉会触发专家卸载降速且未实测；纯文本无审查直接选Glimmer/GLM-4.7/Qwen3.6。"
+  - id: "model-gemma4-31b-ara-heretic-gguf"
+    tier: "specialized"
+    badge: "中卡满血看图稠密"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4高精多模态识图", "图像细节深度解析", "无审查图文长文"]
+    why_choose: "谷歌Gemma 4 31B稠密ARA Heretic去拒绝版，默认常开Q8_0视觉且64K压在20.1G安全线内，看图精细度居L4前列，自由商用。"
+    avoid_when: "31B稠密L4估算仅10~14词元/秒偏慢且20.1G贴线、未实测；大卡请直接选实测40词元/秒的原生FP8版。"
+  - id: "model-devstral-small2-24b-abliterated-gguf"
+    tier: "specialized"
+    badge: "看报错图代码助手"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["贴报错截图调试", "前端截图还原写码", "工具调用代码代理"]
+    why_choose: "Mistral Devstral-Small-2 24B去拒绝版，原生384K长窗且默认常开0.45G视觉（64K 19.0G），兼顾看图与工程编程，自由商用。"
+    avoid_when: "24B稠密L4估算仅13~17词元/秒且未实测，纯文写码慢于Qwen3-Coder 30B；中文自然对话表现一般。"
+  - id: "model-inkling2-mini-uncensored-gguf"
+    tier: "specialized"
+    badge: "省显存循环推理版"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4低显存深度推理", "可选视觉高吞吐", "无审查问答助手"]
+    why_choose: "293万下载循环层稀疏MoE零拒答版，64K仅占15.7G（L4留白极大）且同仓带0.60G可选视觉投影，Apache-2.0自由商用。"
+    avoid_when: "默认IQ4_XS量化偏激进且循环架构小众，中文文笔与生态成熟度不如Glimmer/Qwen/GLM系；L4未实测。"
+  - id: "model-qwen38-27b-hletrd-uncensored-gguf"
+    tier: "specialized"
+    badge: "稠密中文可选看图"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["27B稠密中文底座", "按需开启Q8看图", "无审查精写对照"]
+    why_choose: "hletrd微调路线Qwen3.8-27B，较Huihui版额外自带0.59G可选Q8_0视觉，64K 19.5G（128K自动双q4_0），自由商用。"
+    avoid_when: "与Huihui 27B高度重叠但口碑验证更少、未经真机测速，且L4估算仅10~14词元/秒偏慢；纯文本优先Huihui版或Glimmer。"
+  - id: "model-gpt-oss-20b-abliterated-gguf"
+    tier: "specialized"
+    badge: "入门卡英文强推理"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB", "A100-40GB"]
+    best_for: ["免费T4英文强推理", "OpenAI思考风格", "无审查逻辑拆解"]
+    why_choose: "Bartowski精量Huihui去拒绝OpenAI 20B，12.5G显存压线稳跑免费T4-16GB并具备深度思考，Apache-2.0自由商用。"
+    avoid_when: "12.5G在T4余量偏紧不宜拉高上下文且未测速；不支持视觉看图，中文自然度弱于DeepSeek-V4-Pro 9B。"
+  - id: "model-dolphin-mistral-24b-venice"
+    tier: "legacy"
+    badge: "经典海豚怀旧原仓"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["海豚Venice怀旧", "英文干脆直答", "旧指令模板兼容"]
+    why_choose: "Eric Hartford经典无审查微调原仓（vLLM FP8 28G），英文指令执行干脆无思考废话，Apache-2.0自由商用。"
+    avoid_when: "需A100-40GB与48.5G盘、默认仅8K窗且无思考链、中文显著偏弱；同档已被Qwen4 35B-A3B全面超越。"
+  - id: "model-deepseek-v41-flash-abliterated-gguf"
+    tier: "legacy"
+    badge: "旧代70B蒸馏版"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["老Llama70B兼容", "经典R1蒸馏风格"]
+    why_choose: "39.6G单片70B稠密去拒绝GGUF，稳跑A100-80GB，适合明确需要经典Llama-70B R1风格的老工作流兼容，自由商用。"
+    avoid_when: "避坑：虽沿用旧编号，实为老代DeepSeek-R1-Distill-Llama-70B，占46.5G已落伍，80G/G4请直选Qwen4或763B。"
+  - id: "model-gemma4-e4b-heretic-gguf"
+    tier: "legacy"
+    badge: "超低显存极速兜底"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["6.5G残余显存混部", "T4秒级轻量测试", "超低门槛应急对话"]
+    why_choose: "体积仅4.97G、显存仅6.5G，T4几乎零压力秒级启动，适合极低显存应急无审查，Apache-2.0自由商用。"
+    avoid_when: "默认仅8K窗口、8B级智商上限偏低；同在T4已有更强的DeepSeek-V4-Pro 9B及近无损看图款Gemma 4 12B/Ornith 9B。"

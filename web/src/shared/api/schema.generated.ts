@@ -5849,6 +5849,8 @@ export interface components {
             extracted_params: {
                 [key: string]: unknown;
             }[] | null;
+            /** @description 官方内置模型的结构化选型导购信息（自定义与克隆配方省略） */
+            guide?: components["schemas"]["SelectionGuide"];
             id: string;
             license_name: string;
             /**
@@ -6161,6 +6163,32 @@ export interface components {
             /** Format: int64 */
             idx: number;
             text: string;
+        };
+        SelectionGuide: {
+            /** @description 诚实避坑提醒或更优替代建议（不超过 80 字） */
+            avoid_when: string;
+            /** @description 简短定位标签（1~12 字，例如「L4 综合首选」） */
+            badge: string;
+            /** @description 核心适用场景短标签列表（1~3 项去重，单项不超过 12 字） */
+            best_for: string[];
+            /**
+             * @description 商用合规分级：friendly 无门槛商用、conditional 有条件商用、non_commercial 仅限非商用
+             * @enum {string}
+             */
+            commercial_use: "friendly" | "conditional" | "non_commercial";
+            /** @description 真机实测速度与显存摘要（仅 speed_verified 为真时填写，不超过 60 字） */
+            measured_summary?: string;
+            /** @description 推荐云端显卡规范档位列表（至少 1 项，必含默认显卡） */
+            recommended_gpus: string[];
+            /** @description 是否具备真机实测速度证据 */
+            speed_verified: boolean;
+            /**
+             * @description 推荐分级：flagship 首推王者、recommended 强力推荐、specialized 场景专精、legacy 兼容兜底
+             * @enum {string}
+             */
+            tier: "flagship" | "recommended" | "specialized" | "legacy";
+            /** @description 一句话通俗推荐理由（不超过 80 字） */
+            why_choose: string;
         };
         SessionItem: {
             /** @description 创建时间 */

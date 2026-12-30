@@ -1,0 +1,287 @@
+guides:
+  - id: "model-voxcpm2"
+    tier: "recommended"
+    badge: "T4单路+训练音色"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4中文方言克隆", "加载训练LoRA音色", "单路商用配音"]
+    why_choose: "面壁Apache-2.0商用，支持中文与9大方言克隆，且原生支持加载专属LoRA训练音色。"
+    avoid_when: "仅原生单路无高并发流式；L4上若不加载训练LoRA，请直接改选首包415ms的VoxCPM2 L4并发档。"
+  - id: "model-qwen3-tts-customvoice"
+    tier: "specialized"
+    badge: "T4单路内置9音色"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4情感旁白配音", "加载微调说话人", "内置9音色单路"]
+    why_choose: "通义Apache-2.0商用，内置9个高表现力中文情感说话人，支持加载qwen3tts微调音色。"
+    avoid_when: "不支持参考录音克隆且仅单路未测速；L4高并发内置音色请直选实测首包704ms的Qwen3-TTS L4并发档。"
+  - id: "model-omnivoice"
+    tier: "specialized"
+    badge: "600语非商用克隆"
+    commercial_use: "non_commercial"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["600+冷门语种", "属性组合捏音色", "超轻非商用研究"]
+    why_choose: "仅0.61B占4.5GiB极轻，覆盖600+语种并支持耳语年龄指令、克隆与LoRA训练，极易共卡。"
+    avoid_when: "警告：权重CC-BY-NC-4.0严禁商用！商业多语配音请换Apache-2.0的VoxCPM2或Qwen3-TTS。"
+  - id: "model-qwen3-tts-voicedesign"
+    tier: "specialized"
+    badge: "一句话捏专属音色"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["无录音文字捏声", "定制角色人设", "商用声音设计"]
+    why_choose: "通义Apache-2.0商用，无需参考录音即可用自然语言描述捏出指定年龄情绪音色，支持共卡。"
+    avoid_when: "不支持上传录音克隆真人声音且未做L4/T4测速；要3秒录音克隆真人请换Qwen3-TTS Base或VoxCPM2。"
+  - id: "model-chatterbox-mtl"
+    tier: "legacy"
+    badge: "已停更23语旧克隆"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["旧项目迁移兼容", "MIT 23语备选"]
+    why_choose: "ResembleAI MIT商用许可，支持23语种克隆与情绪表现，6.5GiB可在T4运行。"
+    avoid_when: "官方已停止维护且默认FP32速度偏慢、未做默认卡测速，新项目请直接选VoxCPM2 L4或ZONOS3-Mini。"
+  - id: "model-minimax-music3"
+    tier: "recommended"
+    badge: "大卡带唱腔歌曲王"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["人声唱腔全曲", "大卡流行编曲", "全精度不降档"]
+    why_choose: "11.2B全精度直驻人声唱腔自然饱满，已跳26.8GB冗余，A100-40GB起步免卸载直跑。"
+    avoid_when: "需28GiB显存（L4不可用）且严禁与ASR/TTS共卡；商用须展示MiniMax名且年营收<2000万美元。"
+  - id: "model-kokoro-82m"
+    tier: "flagship"
+    badge: "超轻共卡配音神器"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：权重347MiB，真流式首包1.99s/总3.36s（G4 1.24s）"
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4低成本配音", "ASR+TTS黄金共卡", "54音色极速旁白"]
+    why_choose: "Apache-2.0商用，仅82M/2.5GiB显存内置54音色，原生真流式支持调语速，共卡零压力。"
+    avoid_when: "不支持参考录音克隆与方言指令，情感张力弱于大参数档；要克隆真人声请选VoxCPM2 L4或0.6B L4。"
+  - id: "model-whisper-large-v3-turbo"
+    tier: "legacy"
+    badge: "T4原生99语转写"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4 99语种字幕", "原生生态排障", "SRT/VTT导出"]
+    why_choose: "OpenAI MIT无门槛商用，99语种与字幕生态成熟，占4GiB可在T4上与TTS共卡。"
+    avoid_when: "L4上速度并发远不如CTranslate2版！只要有L4请直选实测1.72GiB的faster-whisper Large V3 Turbo。"
+  - id: "model-qwen3-tts-base"
+    tier: "specialized"
+    badge: "T4单路3秒克隆"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4 1.7B克隆", "3秒录音复刻", "单路商用语音"]
+    why_choose: "通义Apache-2.0商用，1.7B底座零样本相似度高，6.5GiB可在T4单路运行并与ASR共卡。"
+    avoid_when: "无内置发音人（必传参考录音）且仅单路未测速；L4并发克隆请改选Qwen3-TTS 0.6B L4或VoxCPM2 L4。"
+  - id: "model-qwen3-asr-1.7b"
+    tier: "recommended"
+    badge: "高精度22方言转写"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：显存4.19 GiB，中英文json/srt转写2.50~4.34s"
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["22种中文方言", "30语种高精转写", "T4/L4共卡识别"]
+    why_choose: "通义Apache-2.0无门槛商用，实测4.19GiB内存直传免落盘，重口音方言准度强，可与TTS共卡。"
+    avoid_when: "泛99语种高并发转写略逊faster-whisper（1.72GiB）；极省显存中文热词共卡也可看Fun-ASR-Nano。"
+  - id: "model-qwen3-asr-0.6b"
+    tier: "specialized"
+    badge: "T4超轻方言转写"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4紧显存共卡", "52语种方言轻识", "2.5GB超省盘"]
+    why_choose: "通义Apache-2.0商用，仅0.78B/3.5GiB显存与2.5GB磁盘，覆盖30语+22方言，T4共卡很轻。"
+    avoid_when: "尚未做默认卡速度实测且精度略逊1.7B版；L4优先选已实测的Fun-ASR-Nano-2512或Qwen3-ASR 1.7B。"
+  - id: "model-cosyvoice3-0.5b"
+    tier: "specialized"
+    badge: "T4单路18方言克隆"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4粤语川话克隆", "18+方言指令控腔", "单路商用配音"]
+    why_choose: "通义Apache-2.0商用，0.5B小体量专精18+中文方言克隆与instructions风格指令，T4可跑。"
+    avoid_when: "强制传参考录音、不支持无录音直出且仅单路未测速；有L4请直换实测8路并发的CosyVoice3 L4档。"
+  - id: "model-indextts-2.5"
+    tier: "specialized"
+    badge: "B站拼音纠音克隆"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["多音字拼音纠音", "情感音色解耦", "有声书精细控速"]
+    why_choose: "B站开源专精情感解耦克隆，支持按拼音精准纠错多音字与语速控制，兼容T4/L4。"
+    avoid_when: "占9.5GiB偏重且未测速；Bilibili许可限月活>1亿或年营收>10亿须授权且禁训竞品，常规首选VoxCPM2。"
+  - id: "model-funasr-sensevoice-small"
+    tier: "recommended"
+    badge: "T4超轻情感转写"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "L4实测：显存1.19 GiB，中英转写2.21~2.88s（G4 713ms）"
+    recommended_gpus: ["T4-16GB", "L4-24GB"]
+    best_for: ["T4最轻中文转写", "情感与事件检测", "长音频VAD切分"]
+    why_choose: "仅234M实测占1.19GiB（全场最轻ASR），配fsmn-vad防30秒截断且识别笑声情绪，极适合T4共卡。"
+    avoid_when: "FunASR v1.1虽放行商用但须保留SenseVoiceSmall原名与署名；免署名纯商用L4请选Fun-ASR-Nano-2512。"
+  - id: "model-faster-whisper-large-v3-turbo"
+    tier: "flagship"
+    badge: "99语极速共卡ASR"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：显存1.72 GiB，全4格式转写2.23~3.40s（共卡实测）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["99语高精度字幕", "批处理高并发", "L4共卡转写王"]
+    why_choose: "MIT无门槛商用，CTranslate2批处理+VAD仅占1.72GiB，已真机实测与VoxCPM2/Qwen3-TTS共卡零爆显存。"
+    avoid_when: "强中文方言与领域专有名词热词识别略逊Fun-ASR-Nano-2512；纯中文热词场景建议改选或搭配Fun-ASR-Nano。"
+  - id: "model-zonos3-mini"
+    tier: "recommended"
+    badge: "L4多语表现力克隆"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：11.92 GiB短句11.35s；G4实测6.29s（12.1 GiB）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["英文多语表现力", "克隆+语速+种子", "Apache流式配音"]
+    why_choose: "Zyphra Apache-2.0商用，SGLang Omni原生真流式，兼备克隆、调语速与固定种子能力，可与轻ASR共卡。"
+    avoid_when: "L4实测短句11.35s慢于VoxCPM2 L4（2.85s）和0.6B L4；T4不可用（需sm_80+），不支持训练LoRA。"
+  - id: "model-ming-30-tts"
+    tier: "recommended"
+    badge: "MIT情感指令克隆"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：14.05 GiB中文短句11.47s；G4实测0.36s（18.8 GiB）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["MIT商用指令配音", "克隆+方言情绪", "G4亚秒级极速"]
+    why_choose: "蚂蚁MIT无门槛商用，SGLang Omni原生流式，同时支持克隆与instructions指令，G4实测仅0.36秒。"
+    avoid_when: "L4单句11.47s偏慢且占14.05GiB（共卡仅适合配1~2GiB轻ASR）；T4不可用，不支持训练LoRA。"
+  - id: "model-voxcpm2-l4"
+    tier: "flagship"
+    badge: "L4流式克隆全能王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：12.39G真流式首包415ms/克隆1.36s（共驻11.38G）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["L4商用流式克隆", "中文9方言配音", "ASR+TTS黄金共卡"]
+    why_choose: "Apache-2.0商用，SGLang Omni 8路真流式首包415ms，已实测与faster-whisper共卡总占仅11.38GiB。"
+    avoid_when: "需sm_80+（T4不可用）；不支持加载专属训练LoRA（lora_id），需加载训练音色请切回VoxCPM2原生单路档。"
+  - id: "model-qwen3-tts-l4"
+    tier: "recommended"
+    badge: "L4八路内置配音"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：11.7G真流式首包704ms/总3.08s（8路；共驻13.6G）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["免克隆批量配音", "9大官方情感音色", "8路流式共卡"]
+    why_choose: "通义Apache-2.0商用，8路并发真流式首包704ms，已实测与faster-whisper共驻总占13.6GiB稳如磐石。"
+    avoid_when: "CustomVoice在SGLang Omni中禁传参考音克隆（会报400）且不支持lora_id，T4不可用；要克隆选0.6B L4。"
+  - id: "model-cosyvoice3-l4"
+    tier: "recommended"
+    badge: "L4八路方言克隆"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：9.7 GiB，分句流式热首包2.63s/总3.13s（8路）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["18+中文方言并发", "轻显存8路克隆", "方言情绪指令"]
+    why_choose: "通义Apache-2.0商用，SGLang Omni 8路并发实测仅占9.7GiB（最轻L4并发克隆档），轻松与ASR共卡。"
+    avoid_when: "受整句流匹配声码限制非字节级真流式（首包2.63s慢于VoxCPM2），强需参考录音，不支持T4与lora_id。"
+  - id: "model-acestep-1.5-xl-turbo"
+    tier: "flagship"
+    badge: "L4商用作曲极速王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：12.80 GiB全直驻，15s中文歌曲热3.95s（RTF 0.26）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["商业短视频配乐", "48kHz中文歌唱", "4秒极速AI作曲"]
+    why_choose: "MIT无门槛商用，官方Diffusers BF16全家桶直驻L4，8步仅3.95秒出48kHz立体声中文歌。"
+    avoid_when: "音乐模型严禁与ASR/TTS共卡混部，也不支持按句流式播报；要完整5Hz长曲规划可看标准版ACE-Step 1.5。"
+  - id: "model-minimax-music3-l4"
+    tier: "specialized"
+    badge: "L4卸载降档歌曲"
+    commercial_use: "conditional"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB"]
+    best_for: ["L4尝鲜人声唱腔", "单路离线出歌", "无A100折中方案"]
+    why_choose: "通过CPU分时卸载把11.2B音乐大模型压入L4，免换A100即可体验MiniMax流行唱腔。"
+    avoid_when: "单路卸载需等约1分钟且占19.5GiB（严禁共卡），商用须署名且年营收<2000万美元；L4商用首选ACE-Step XL Turbo。"
+  - id: "model-fish-s2-pro"
+    tier: "specialized"
+    badge: "24G级高拟真非商"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：显存15.62 GiB，中文短句9.92s（L4贴边占卡）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["科研高拟真语音", "真人呼吸感克隆", "个人非商用体验"]
+    why_choose: "4.56B双自回归声学表现极具真人呼吸感与情绪细腻度，L4 24GB实测稳跑零爆显存。"
+    avoid_when: "严厉警告：Fish-Audio-Research-NC严禁商用！标称19.5GiB贴边占卡不宜共卡；商用请选VoxCPM2 L4。"
+  - id: "model-acestep-1.5"
+    tier: "specialized"
+    badge: "MIT规划编曲标准"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["5Hz长曲结构规划", "完整副歌编排", "MIT商业编曲"]
+    why_choose: "MIT无门槛商用，保留Turbo DiT+5Hz规划LM双引擎，复杂段落与副歌编曲结构更完整。"
+    avoid_when: "音乐模型严禁与ASR/TTS共卡且L4未做标准测速；追求L4实测3.95秒直驻稳出曲请首选ACE-Step XL Turbo。"
+  - id: "model-yue2-3b"
+    tier: "specialized"
+    badge: "非商用完整全曲"
+    commercial_use: "non_commercial"
+    speed_verified: true
+    measured_summary: "L4实测：磁盘7.3GB，43秒完整人声+伴奏歌曲57.64s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["学术音乐研究", "48kHz人声伴奏", "个人长段歌曲"]
+    why_choose: "全精度BF16搭配预拉本地YuE2-Vae，L4单卡可产出43秒带完整段落的立体声人声歌曲。"
+    avoid_when: "警告：权重CC-BY-NC-4.0严禁商用！实测近1分钟（57.64s）远慢于ACE-Step XL Turbo，严禁与ASR/TTS共卡。"
+  - id: "model-moss-tts-v1.5"
+    tier: "recommended"
+    badge: "A100长篇有声书王"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["商业长篇有声书", "精准停顿控韵律", "31语种播客朗读"]
+    why_choose: "OpenMOSS Apache-2.0商用8.49B旗舰，原生支持[pause 3.2s]显式停顿标签、克隆与指令控制。"
+    avoid_when: "需25GiB显存突破L4上限（L4不可用），A100速率尚未标准实测；L4日常配音请选VoxCPM2 L4。"
+  - id: "model-drama-3-int4"
+    tier: "specialized"
+    badge: "大卡多角色广播剧"
+    commercial_use: "conditional"
+    speed_verified: true
+    measured_summary: "G4-96GB实测：单路合成4.11~6.75s，显存67.0 GiB"
+    recommended_gpus: ["A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["多角色广播剧", "83语种影视对白", "大卡强情绪演播"]
+    why_choose: "35B MoE INT4超大语音模型，多角色情绪张力与83语种表现独一档，G4真机已验证出声。"
+    avoid_when: "64GiB纯A100-80G/G4专属（多路并发仅为估算）；许可严苛（年营收<50万美元且严禁对外托管API！）。"
+  - id: "model-fun-asr-nano-2512"
+    tier: "flagship"
+    badge: "中文热词共卡新王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：显存1.94 GiB，中英文json/srt转写2.52~4.31s"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["商用中文方言识别", "专有名词热词偏置", "L4中文共卡新王"]
+    why_choose: "通义2026-12 Apache-2.0彻底无署名商用，仅1.94GiB零远端代码，支持热词+VAD，L4中文共卡绝配。"
+    avoid_when: "默认BF16面向L4（T4请改选SenseVoice或Qwen3-ASR）；需99种冷门外语请搭配faster-whisper。"
+  - id: "model-dots-tts-mf"
+    tier: "recommended"
+    badge: "4步均流亚秒克隆"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：15.9 GiB，直连首包215ms/总1.48s（网关1.23s）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["亚秒级实时克隆", "4步连续隐空间", "商用低延迟对话"]
+    why_choose: "小红书Apache-2.0商用，无离散码本4步MeanFlow真流式，8路并发直连首包仅215ms音质通透。"
+    avoid_when: "强制同时传参考录音+对应文本（缺文本报错），占15.9GiB较重（共卡仅配轻ASR），不支持T4与lora_id。"
+  - id: "model-qwen3-tts-06b-l4"
+    tier: "flagship"
+    badge: "12路百毫秒克隆王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测：10.1 GiB，直连首包102ms/网关843ms（12路）"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "G4-Blackwell-96GB"]
+    best_for: ["12路超高并发克隆", "AI客服百毫秒首包", "轻显存共卡首选"]
+    why_choose: "通义Apache-2.0商用，12路最高并发+直连102ms极速首包，实测仅占10.1GiB轻松与ASR同卡常驻。"
+    avoid_when: "0.92B轻量体量，极端戏剧化情感略逊2.3B VoxCPM2；需sm_80+（T4不可用）且不支持lora_id。"

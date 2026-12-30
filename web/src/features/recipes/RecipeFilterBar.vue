@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { Brain, Code2, Feather, Images, Mic, ChevronDown, ChevronUp, Cpu, Layers, Search, SlidersHorizontal, Star, X } from "lucide-vue-next";
+import {
+  Brain, CheckCircle2, ChevronDown, ChevronUp, Code2, Cpu, Feather, Images, Layers, Mic,
+  Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, X
+} from "lucide-vue-next";
 import RecipeCategoryIcon from "./RecipeCategoryIcon.vue";
 import type { NoviceSceneFilter, useRecipeFilters } from "./useRecipeFilters";
 import { RECIPE_GPU_TIER_OPTIONS } from "./vramEstimate";
@@ -12,8 +15,10 @@ const props = defineProps<{
 const emit = defineEmits<{ compare: []; clear: [] }>();
 
 const {
-  activeCategory, gpuTierFilter, sceneFilter, onlyStarred, onlyCustom, mobileFiltersOpen,
+  activeCategory, gpuTierFilter, sceneFilter, onlyStarred, onlyCustom,
+  onlyRecommended, onlyVerifiedSpeed, onlyCommercialFriendly, mobileFiltersOpen,
   activeAdvancedFilterCount, visibleCategoryTabs, categoryCounts, gpuTierCounts, customRecipesCount,
+  recommendedCount, verifiedSpeedCount, commercialFriendlyCount,
   starredIds, searchInputRef, searchQuery, sortBy, handleSearchEscape, toggleSceneFilter
 } = props.controls;
 
@@ -50,8 +55,8 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
             v-model="searchQuery"
             type="text"
             aria-label="搜索模型配方"
-            placeholder="搜模型名、标签或显存"
-            title="搜索模型名、仓库、标签或显存，按 / 聚焦"
+            placeholder="搜模型名、场景、速度或商用条件（如 中文海报 / 克隆 / 商用）"
+            title="搜索模型名、仓库、适用场景、实测速度或商用条件，按 / 聚焦"
             aria-keyshortcuts="/"
             class="nexus-input min-h-11 pl-9 pr-7 sm:min-h-9"
             @keydown.escape="handleSearchEscape"
@@ -68,10 +73,12 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
           </button>
         </div>
         <select v-model="sortBy" aria-label="排序方式" class="nexus-select min-h-11 min-w-0 flex-1 sm:min-h-9 sm:w-auto sm:flex-none">
-          <option value="default">旗舰推荐置顶</option>
-          <option value="params_desc">参数量从大到小</option>
+          <option value="default">推荐优先（默认）</option>
           <option value="vram_asc">显存从小到大</option>
           <option value="vram_desc">显存从大到小</option>
+          <option value="params_desc">参数量从大到小</option>
+          <option value="name_asc">名称顺序 A→Z</option>
+          <option value="newest">最新收录优先</option>
         </select>
         <button type="button" class="nexus-btn-secondary min-h-11 sm:hidden"
           :aria-expanded="mobileFiltersOpen" aria-controls="recipe-advanced"
@@ -99,6 +106,39 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
           <button v-for="sc in NOVICE_SCENE_CHIPS" :key="sc.key" type="button"
             :title="sc.hint" :aria-pressed="sceneFilter === sc.key" @click="toggleSceneFilter(sc.key)">
             <component :is="sc.icon" aria-hidden="true" />{{ sc.label }}
+          </button>
+        </div>
+        <div class="filter-row guide-picks" role="group" aria-label="选型快筛">
+          <span class="filter-label"><Sparkles />选型快筛</span>
+          <button
+            type="button"
+            data-testid="filter-only-recommended"
+            title="只看推荐分级为首推王者与强力推荐的主力模型"
+            :aria-pressed="onlyRecommended"
+            @click="onlyRecommended = !onlyRecommended"
+          >
+            <Sparkles class="guide-icon-rec" aria-hidden="true" />
+            仅看首推/强推 <span class="num-tabular">{{ recommendedCount }}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="filter-only-verified"
+            title="只看具备真机实测速度记录的模型"
+            :aria-pressed="onlyVerifiedSpeed"
+            @click="onlyVerifiedSpeed = !onlyVerifiedSpeed"
+          >
+            <CheckCircle2 class="guide-icon-verified" aria-hidden="true" />
+            仅看真机实测 <span class="num-tabular">{{ verifiedSpeedCount }}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="filter-only-commercial"
+            title="只看无门槛商用友好（Apache-2.0 / MIT / OpenMDW 等）模型"
+            :aria-pressed="onlyCommercialFriendly"
+            @click="onlyCommercialFriendly = !onlyCommercialFriendly"
+          >
+            <ShieldCheck class="guide-icon-commercial" aria-hidden="true" />
+            仅看商用友好 <span class="num-tabular">{{ commercialFriendlyCount }}</span>
           </button>
         </div>
         <div class="filter-row personal">
@@ -171,7 +211,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
 .filter-body {
   display: grid;
   grid-template-columns: 1fr minmax(26rem, 37%);
-  grid-template-areas: "tiers query" "scenes personal";
+  grid-template-areas: "tiers query" "scenes personal" "guide-picks guide-picks";
   gap: .625rem 1rem;
   padding: 1rem var(--gutter);
 }
@@ -193,6 +233,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
 #recipe-advanced { display: contents; }
 .tiers { grid-area: tiers; }
 .scenes { grid-area: scenes; }
+.guide-picks { grid-area: guide-picks; }
 .personal { grid-area: personal; justify-content: flex-end; }
 .filter-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .filter-row svg { width: .95rem; height: .95rem; flex: none; }
@@ -213,10 +254,16 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
   border-radius: 9px;
   padding: .25rem .75rem;
 }
-.tiers button, .personal button {
+.tiers button, .personal button, .guide-picks button {
   background: var(--nexus-card-bg);
   border-color: var(--nexus-border);
 }
+.guide-picks .guide-icon-rec { color: #d97706; }
+.guide-picks .guide-icon-verified { color: #059669; }
+.guide-picks .guide-icon-commercial { color: #0284c7; }
+html.dark .guide-picks .guide-icon-rec { color: #fbbf24; }
+html.dark .guide-picks .guide-icon-verified { color: #34d399; }
+html.dark .guide-picks .guide-icon-commercial { color: #38bdf8; }
 .filter-row .num-tabular {
   padding-left: .375rem;
   border-left: 1px solid var(--nexus-border);
@@ -246,7 +293,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
 @container (max-width: 70rem) {
   .filter-body {
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "query personal" "tiers tiers" "scenes scenes";
+    grid-template-areas: "query personal" "tiers tiers" "scenes scenes" "guide-picks guide-picks";
   }
   .model-types button { min-height: 3.5rem; font-size: var(--nexus-label-size); }
   .type-count { padding-inline: .375rem; }
@@ -268,7 +315,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
   .has-custom button:nth-child(n+5) { grid-column: span 4; }
 }
 @container (max-width: 46rem) {
-  .filter-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: "query" "tiers" "scenes" "personal"; }
+  .filter-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: "query" "tiers" "scenes" "guide-picks" "personal"; }
   .filter-label { width: 100%; justify-content: flex-start; }
   .personal { justify-content: flex-start; }
   .model-types, .has-custom { grid-template-columns: repeat(3, minmax(0, 1fr)); }
