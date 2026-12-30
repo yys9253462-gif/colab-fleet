@@ -1,8 +1,97 @@
+<div align="center">
+
 # 星穹算力台二代 · Colab Fleet
 
-用中文面板管理 Colab 账号和自有显卡主机，从 136 款内置配方部署模型（涵盖大语言模型、无审查模型、25 款图像、11 款视频、30 款语音与音乐及转写），通过兼容 OpenAI 和 Anthropic 的网关调用（默认采用 `cache_aware` 缓存亲和智能路由，支持多卡自动溢出与故障切换）。面板也支持语音克隆、模型训练和算力账单。
+**多账号混合算力调度 · 136 款全模态模型一键部署 · 兼容 OpenAI / Anthropic 智能网关**
 
-新安装默认使用**真实模式**。安装面板和设置口令不会申请显卡。[最新正式版发行说明与下载](https://github.com/yys9253462-gif/colab-fleet/releases/latest)
+[![最新正式版](https://img.shields.io/github/v/release/yys9253462-gif/colab-fleet?display_name=tag&color=2563eb&label=最新正式版)](https://github.com/yys9253462-gif/colab-fleet/releases/latest)
+[![开源协议](https://img.shields.io/badge/许可证-GPL--3.0--or--later-16a34a)](LICENSE)
+[![Go 版本](https://img.shields.io/badge/后端-Go%201.26%2B%20单二进制-00add8)](docs/ARCHITECTURE_V2.md)
+[![前端栈](https://img.shields.io/badge/前端-Vue%203%20%2B%20TypeScript-42b883)](docs/ARCHITECTURE_V2.md)
+[![支持平台](https://img.shields.io/badge/平台-Linux%20x64%2FARM64%20%7C%20Windows%20x64%20%7C%20Docker-475569)](#安装到-vps)
+
+用中文面板统一纳管多 Google Colab 账号与自有显卡主机，从 **136 款内置配方**一键部署模型（涵盖 37 款大语言模型、33 款无审查模型、25 款图像、11 款视频、30 款语音与音乐及转写），并通过兼容 OpenAI 与 Anthropic 的统一网关调用。
+
+[实拍预览](#控制台实拍预览) · [核心能力](#核心能力) · [下载 Windows 版](#下载-windows-版) · [安装到 VPS](#安装到-vps) · [Docker 部署](#使用-docker-compose-安装) · [最新正式版下载](https://github.com/yys9253462-gif/colab-fleet/releases/latest)
+
+<br />
+
+<img src="docs/screenshots/recipes-plaza.png" alt="星穹算力台二代 · 智能模型配方广场实拍" width="100%" />
+
+</div>
+
+> 新安装默认使用**真实模式**；安装面板与设置管理员口令不会自动申请显卡，也不会产生云端算力扣费。
+
+---
+
+## 核心能力
+
+- **混合算力统一池化与防漏扣费**：同一面板纳管多 Colab 账号（支持 `G4-Blackwell 96GB`、`H100`、`A100`、`L4`、`T4`）与自有 Linux GPU 服务器；实时监测显存占用、算力负载、核心温度、系统内存与磁盘余量，支持多区域并发抢卡、空闲自动销卡、定时保活以及云端未定位实例全自动核对。
+- **136 款内置配方与智能选型广场**：覆盖通用对话、无审查推理、生图、视频与语音/转写/音乐 5 大赛道，内置结构化选型导购、智能选型决策台与三枚快筛（首推旗舰 / 真机实测 / 商用友好），部署前自动核算显存安全红线、磁盘空间与显卡架构兼容。
+- **多推理引擎统一编排**：集成 `vLLM`、`llama.cpp`、`Strata`（全五大家族异构流式推理，将千亿级专家模型下放到单张 24GB/96GB 显卡）、`ComfyUI`、`Diffusers` 与 `vLLM-Omni / SGLang-Omni`，自动下发最优化量化档位、加速内核与卸载策略。
+- **首尾帧图生视频与同卡中文自动改写**：`MiniMax-H3`（首尾双帧 `FL2VA`）、`Wan2.2 TI2V-5B`、`LTX-Video 2B/13B`、`LTX-2.5 FP8` 五款视频模型**零额外下载**直通参考图生视频；`MiniMax-H3` 原生复用自带 `Qwen3-VL` 同卡原地将中文提示词改写为三段式英文脚本（零额外显卡、零额外权重下载）。
+- **企业级统一接口网关**：兼容 OpenAI 与 Anthropic 协议，默认 `cache_aware` 缓存亲和智能路由，支持多卡自动溢出、故障切换、长任务异步渲染队列与服务端事件推送（SSE）、多密钥分模型鉴权及严格内联媒体安全校验。
+- **全流程运维与双主题工作台**：内置网关试验场、语音克隆、模型微调训练、远端文件工作台、实时日志终端与算力账单对账；浅色/深色双主题适配桌面端与移动端。
+
+---
+
+## 控制台实拍预览
+
+> 以下截图均实拍自 `v2.2.87` 真实运行环境（无演示假数据，已隐藏隐私信息）。点击图片可查看高清原图。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/recipes-plaza.png" alt="智能模型配方广场（浅色主题）" /><br />
+      <sub><b>智能模型配方广场（浅色）</b> · 136 款模型导购、决策台与三枚快筛</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/recipes-dark.png" alt="智能模型配方广场（深色主题）" /><br />
+      <sub><b>智能模型配方广场（深色）</b> · 低眩光深色主题与高对比徽标</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gpu-pool.png" alt="显卡池混合算力实时监控" /><br />
+      <sub><b>显卡池监控</b> · 实时显存、算力负载、核心温度、磁盘与自动销卡倒计时</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/racer.png" alt="多区域并发抢卡与实时事件流" /><br />
+      <sub><b>多区域并发抢卡</b> · 6 档显卡优先级、快捷场景与实时事件流终端</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/playground-video-i2v.png" alt="网关试验场 · 视频首尾帧参考图与同卡中文自动改写" width="92%" /><br />
+  <sub><b>网关试验场（视频生成）</b> · 首帧/尾帧参考图上传、模式自动识别与 MiniMax-H3 同卡中文自动改写</sub>
+</p>
+
+---
+
+## 136 款内置配方一览
+
+| 赛道 | 数量 | 核心推理后端 | 典型代表与特色能力 |
+| --- | :---: | --- | --- |
+| **大语言模型** | 37 款 | `vLLM` / `llama.cpp` / `Strata` | L4 24GB 极速 MoE 配方、G4 96GB 原生 FP8/NVFP4、Strata 千亿模型异构流式推理 |
+| **无审查模型** | 33 款 | `llama.cpp` / `vLLM` / `Strata` | 涵盖整模型去审查与对应底座 LoRA 开关，覆盖 L4 速度档至 G4 满血旗舰 |
+| **图像生成** | 25 款 | `ComfyUI` / `Diffusers` | L4 24GB 真机实测调优（FLUX.3 Klein、Z-Image Turbo、Ming-Image、Qwen-Image 等） |
+| **视频生成** | 11 款 | `ComfyUI` / `Diffusers` | 5 款零额外下载图生视频（含 `MiniMax-H3` 首尾双帧 `FL2VA` 与同卡中文自动改写） |
+| **语音·转写·音乐** | 30 款 | `vLLM-Omni` / `SGLang-Omni` / `Diffusers` | 流式低首包 TTS、声音克隆、高并发共卡 ASR 与全精度音乐生成 |
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  C["客户端 / SDK / 浏览器试验场"] --> GW["统一接口网关\nOpenAI & Anthropic · 缓存亲和路由 · 异步队列"]
+  GW --> POOL["混合算力池\n多区域并发抢卡 Colab 云卡 + 自有 GPU 主机"]
+  POOL --> ENG["多模态推理引擎\nvLLM · llama.cpp · Strata · ComfyUI · Diffusers · Omni"]
+  GW --> OBS["运维与可观测\n算力账单 · 远端工作台 · 模型训练 · 自动保活与核对"]
+```
+
+---
 
 ## 下载 Windows 版
 

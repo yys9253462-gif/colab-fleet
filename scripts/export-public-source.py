@@ -23,6 +23,8 @@ ROOT_FILES = {
     "go.mod", "go.sum", "i", "install.sh", "THIRD-PARTY-NOTICES.md",
 }
 PUBLIC_DOCS = {"docs/ADD_MODEL_GUIDE.md", "docs/ARCHITECTURE_V2.md", "docs/MIGRATION_FROM_V1.md"}
+PUBLIC_DOC_IMAGE_DIR = "docs/screenshots"
+PUBLIC_DOC_IMAGE_EXTENSIONS = {".png", ".webp"}
 SOURCE_DIRS = {"cmd", "internal", "web", "deploy", "scripts"}
 SOURCE_EXTENSIONS = {
     ".go", ".vue", ".ts", ".js", ".css", ".html", ".json", ".yaml", ".yml",
@@ -145,6 +147,16 @@ def is_public(name):
         raise ValueError("提交中存在不安全的路径")
     if name in ROOT_FILES or name in PUBLIC_DOCS or name in SPECIAL_FILES:
         return True
+    if len(path.parts) == 3 and path.parts[0] == "docs" and path.parts[1] == "screenshots":
+        if any(part.startswith(".") for part in path.parts):
+            raise ValueError(f"请先审查文档截图目录中的隐藏文件：{name}")
+        base = path.name
+        for pat in SENSITIVE_FILENAME_PATTERNS:
+            if pat.search(base):
+                raise ValueError(f"命中敏感文件名黑名单，禁止进入公开源码：{name}")
+        if path.suffix.lower() in PUBLIC_DOC_IMAGE_EXTENSIONS:
+            return True
+        raise ValueError(f"请先审查文档截图目录中的新增文件类型：{name}")
     if path.parts[0] not in SOURCE_DIRS:
         return False
     if any(part.startswith(".") or part in {"node_modules", "dist", "__pycache__"} for part in path.parts):

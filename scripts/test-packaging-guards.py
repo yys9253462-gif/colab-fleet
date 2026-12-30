@@ -225,6 +225,21 @@ class PackagingGuards(unittest.TestCase):
         # 明确假值占位符必须放行。
         m.scan_sensitive_content("internal/core/redact_test.go", ("k = '" + "ghp_" + "FAKEGITHUBTOKEN77776666" + "'\n").encode("utf-8"))
         # 确认当前仓库全部已跟踪公开文件零误杀（涵盖 s55_m2601_backup_env_pwd_empty_test.go 等合法命名）。
+        self.assertTrue(m.is_public("docs/screenshots/recipes-plaza.png"))
+        self.assertFalse(m.is_public("docs/DEVELOPER_HANDOFF.md"))
+        self.assertFalse(m.is_public("docs/CODEX_PROGRESS.md"))
+        for bad_shot in (
+            "docs/screenshots/.hidden.png",
+            "docs/screenshots/prod.env.png",
+            "docs/screenshots/notes.md",
+            "docs/screenshots/sub/a.png",
+        ):
+            with self.subTest(bad_shot=bad_shot):
+                if bad_shot == "docs/screenshots/sub/a.png":
+                    self.assertFalse(m.is_public(bad_shot))
+                else:
+                    with self.assertRaisesRegex(ValueError, "隐藏|敏感|黑名单|文件类型"):
+                        m.is_public(bad_shot)
         if (m.ROOT / ".git").exists():
             entries = m.public_entries("HEAD")
             self.assertGreater(len(entries), 1500)
