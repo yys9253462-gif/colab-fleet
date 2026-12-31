@@ -128,6 +128,9 @@ func usesQwen4NativeKV(rec RecipeOut, params map[string]any) bool {
 }
 
 func supportsBlackwellNVFP4GPU(gpu string) bool {
+	if supportsBasaltSM120GPU(gpu) {
+		return true
+	}
 	label := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(gpu)), "NVIDIA ")
 	if label == "" {
 		return false
@@ -135,9 +138,72 @@ func supportsBlackwellNVFP4GPU(gpu string) bool {
 	if label == "G4-BLACKWELL-96GB" || label == "G4" || strings.Contains(label, "BLACKWELL") {
 		return true
 	}
-	for _, tok := range []string{"B100", "B200", "B300", "GB200", "GB300", "RTX 50", "RTX50", "PRO 6000"} {
+	for _, tok := range []string{"B100", "B200", "B300", "GB200", "GB300", "B40", "RTX 50", "RTX50", "PRO 6000"} {
 		if strings.Contains(label, tok) {
 			return true
+		}
+	}
+	return false
+}
+
+// isDataCenterSM100GPU 识别数据中心 SM100/SM103 Blackwell（B100/B200/B300/GB200/GB300/B40），
+// 与 Basalt v0.12.0 仅支持消费级/工作站 SM120/SM121（compute_cap >= 12.0）严格区分。
+func isDataCenterSM100GPU(label string) bool {
+	for _, tok := range []string{"GB300", "GB200", "B300", "B200", "B100", "B40", "SM100", "SM_100", "SM103", "SM_103"} {
+		if hasGPUModelToken(label, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGPUModelToken(label, tok string) bool {
+	idx := 0
+	for {
+		pos := strings.Index(label[idx:], tok)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(tok)
+		prevOK := start == 0 || !isASCIIAlphaNum(label[start-1])
+		nextOK := end == len(label) || !isASCIIAlphaNum(label[end])
+		if prevOK && nextOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// supportsBasaltSM120GPU 严格判定目标显卡是否属于 Basalt v0.12.0 合法架构 SM120/SM121（compute_cap >= 12.0）：
+// 仅放行 G4 / RTX PRO 6000 / RTX 50 系列（5090/5080/5070/5060 等）/ GB10 / DGX Spark / 显式 SM120/SM121；
+// 硬拒绝数据中心 SM100/SM103（B100/B200/B300/GB200/GB300/B40）、空串与泛词 "Blackwell"。
+func supportsBasaltSM120GPU(gpu string) bool {
+	label := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(gpu)), "NVIDIA ")
+	if label == "" || isDataCenterSM100GPU(label) {
+		return false
+	}
+	if label == "G4-BLACKWELL-96GB" || label == "G4" || hasGPUModelToken(label, "G4") {
+		return true
+	}
+	for _, tok := range []string{"RTX PRO 6000", "PRO 6000", "SM120", "SM_120", "SM121", "SM_121", "GB10", "DGX SPARK"} {
+		if strings.Contains(label, tok) {
+			return true
+		}
+	}
+	for _, pfx := range []string{"RTX 50", "RTX50"} {
+		if pos := strings.Index(label, pfx); pos >= 0 {
+			rest := label[pos+len(pfx):]
+			if len(rest) >= 2 && rest[0] >= '0' && rest[0] <= '9' && rest[1] >= '0' && rest[1] <= '9' {
+				return true
+			}
+			if rest == "" || rest[0] == ' ' || rest[0] == '-' {
+				return true
+			}
 		}
 	}
 	return false

@@ -15,12 +15,15 @@ import (
 
 // VRAMNodeCapacity 对应单卡在共存或替换部署后仍需保留的显存及后端唯一权威准入裁决字段。
 type VRAMNodeCapacity struct {
-	NodeID                string  `json:"node_id"`
-	TotalVRAMGB           float64 `json:"total_vram_gb"`
-	OccupiedVRAMGB        float64 `json:"occupied_vram_gb"`
-	ReplaceOccupiedVRAMGB float64 `json:"replace_occupied_vram_gb"`
-	ActiveDeployments     int     `json:"active_deployments"`
-	LockHolder            string  `json:"lock_holder"`
+	NodeID                   string  `json:"node_id"`
+	TotalVRAMGB              float64 `json:"total_vram_gb"`
+	EffectiveVRAMGB          float64 `json:"effective_vram_gb"`
+	NominalVRAMGB            float64 `json:"nominal_vram_gb,omitempty"`
+	VRAMMeasured             bool    `json:"vram_measured"`
+	OccupiedVRAMGB           float64 `json:"occupied_vram_gb"`
+	ReplaceOccupiedVRAMGB    float64 `json:"replace_occupied_vram_gb"`
+	ActiveDeployments        int     `json:"active_deployments"`
+	LockHolder               string  `json:"lock_holder"`
 	RequiredVRAMGB           float64 `json:"required_vram_gb"`
 	CoresidentAudioReserveGB float64 `json:"coresident_audio_reserve_gb,omitempty"`
 	DiskLimitGB              float64 `json:"disk_limit_gb"`
@@ -105,7 +108,7 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 		targetIsBasalt = isBasaltRecipe(*rec)
 	}
 	for _, n := range nodes {
-		usableVRAM := EffectiveNodeUsableVRAMGB(n.GPUType, n.SourceType, n.VRAMTotalGB)
+		usableVRAM := roundTo(EffectiveNodeUsableVRAMGB(n.GPUType, n.SourceType, n.VRAMTotalGB), 2)
 		nodeRequired := resp.RequiredVRAMGB
 		if useRecipeBaseline && rec != nil {
 			b, _ := recipeMemoryForTargetVRAM(*rec, recipeParams, effectiveInput.BatchSize, effectiveInput.ExtraOverheadGB, usableVRAM)
@@ -125,19 +128,22 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 				ramBlock = ramEval.Reason
 			}
 			if n.ActiveDepCount > 0 || n.OccupiedVRAMGB > 0 {
-				coexistBlock = fmt.Sprintf("Strata 需整卡独占，禁止与节点 %s 已有活跃部署或占卡进程混部，请勾选「替换已有部署」或更换空闲显卡", n.Name)
+				coexistBlock = "Strata 需整卡独占，禁止与当前节点已有活跃部署或占卡进程混部，请勾选「替换已有部署」或更换空闲显卡"
 			}
 		} else if targetIsBasalt && rec != nil {
 			reqRAM, _, _ = basaltRAMRequirement(*rec, recipeParams)
 			if n.HasActiveStrata {
-				coexistBlock = fmt.Sprintf("节点 %s 当前正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡", n.Name)
+				coexistBlock = "当前节点正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡"
 			}
 		} else if n.HasActiveStrata {
-			coexistBlock = fmt.Sprintf("节点 %s 当前正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡", n.Name)
+			coexistBlock = "当前节点正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡"
 		}
 		resp.NodeCapacities = append(resp.NodeCapacities, VRAMNodeCapacity{
 			NodeID:                   n.ID,
-			TotalVRAMGB:              n.VRAMTotalGB,
+			TotalVRAMGB:              usableVRAM,
+			EffectiveVRAMGB:          usableVRAM,
+			NominalVRAMGB:            roundTo(n.VRAMTotalGB, 2),
+			VRAMMeasured:             n.VRAMObserved,
 			OccupiedVRAMGB:           roundTo(n.OccupiedVRAMGB+coresidentReserve, 2),
 			ReplaceOccupiedVRAMGB:    n.ReplaceOccupiedVRAMGB,
 			ActiveDeployments:        n.ActiveDepCount,
@@ -166,7 +172,7 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 
 // queryCapacityNodes 的 excludeLocked 为 true 时（自动选卡）排除已被独占认领（lock_holder 非空）的节点。
 func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeID string, excludeLocked bool) ([]candidateNode, error) {
-	query := `SELECT n.id, n.name, n.gpu_type, COALESCE(n.source_type, 'colab'), n.vram_total_gb, COALESCE(n.vram_used_gb,0),
+	query := `SELECT n.id, n.name, n.gpu_type, COALESCE(n.source_type, 'colab'), n.vram_total_gb, COALESCE(n.vram_used_gb,0), COALESCE(n.vram_used_observed, FALSE),
 	COALESCE(n.ram_total_gb, 0), COALESCE(n.ram_avail_gb, 0), COALESCE(n.ram_observed, FALSE),
 	n.disk_total_gb, COALESCE(n.disk_used_gb,0), n.status, n.mode, n.created_at, TRIM(COALESCE(n.lock_holder,'')),
 	COALESCE(d.id,''), COALESCE(d.params_json,'{}'), COALESCE(r.id,''), COALESCE(r.category,''),
@@ -198,7 +204,7 @@ func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeI
 		var n candidateNode
 		var rec RecipeOut
 		var depID, paramsJSON, workflowJSON, defaultsJSON string
-		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.SourceType, &n.VRAMTotalGB, &n.VRAMUsedGB,
+		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.SourceType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.VRAMObserved,
 			&n.RAMTotalGB, &n.RAMAvailGB, &n.RAMObserved,
 			&n.DiskTotalGB, &n.DiskUsedGB, &n.Status, &n.Mode, &n.CreatedAt, &n.LockHolder, &depID, &paramsJSON, &rec.ID, &rec.Category,
 			&rec.Builtin, &rec.EstimatedVRAMGB, &rec.ModelRepo, &rec.ParamsB, &rec.DefaultQuant, &workflowJSON, &defaultsJSON); err != nil {

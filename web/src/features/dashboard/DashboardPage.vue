@@ -37,7 +37,7 @@ import type { components } from "@/shared/api/schema.generated";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import DashboardMetric from "./DashboardMetric.vue";
 import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
-import { needsReleaseCheck } from "@/features/accounts/nodeRelease";
+import { isFreeZeroCuT4Node, needsReleaseCheck } from "@/features/accounts/nodeRelease";
 import { missingCloudReadings } from "@/features/accounts/remoteNode";
 import MiniLineChart, { type ChartDataPoint } from "@/shared/components/MiniLineChart.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
@@ -52,7 +52,11 @@ import QuickStartChecklist from "@/features/onboarding/QuickStartChecklist.vue";
 import type { PreflightReport } from "@/features/onboarding/HealthCheckModal.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
-type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"];
+type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"] & {
+  today_official_consumed_cu?: number;
+  today_estimated_consumed_cu?: number;
+  today_includes_estimate?: boolean;
+};
 type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
@@ -255,6 +259,11 @@ const fleetPanelSubtitle = computed(() => {
 
 const todayConsumed = computed(() => ledgerQuery.data.value?.today_consumed_cu ?? 0);
 const windowConsumed = computed(() => ledgerQuery.data.value?.window_consumed_cu ?? 0);
+const todayIncludesEstimate = computed(() => {
+  if (isSimulationMode.value) return false;
+  const s = ledgerQuery.data.value;
+  return Boolean(s?.today_includes_estimate) || (typeof s?.today_estimated_consumed_cu === "number" && s.today_estimated_consumed_cu > 0);
+});
 
 const chartVariant = ref<"line" | "bar">("line");
 const chartViews = [
@@ -747,7 +756,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         :icon="Activity"
         :amount="todayConsumed.toFixed(2)"
         unit="计算单元"
-        :note="`近 30 天累计 ${formatCu(windowConsumed, 2)}`"
+        :note="todayIncludesEstimate
+          ? `含待核对停机估算 · 近 30 天累计 ${formatCu(windowConsumed, 2)}`
+          : `近 30 天累计 ${formatCu(windowConsumed, 2)}`"
         :loading="ledgerQuery.isLoading.value"
         to="/ledger"
       />
@@ -963,7 +974,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
               />
               <p>
                 <template v-if="node.source_type === 'ssh'">{{ formatNodeSubtitle(node) }} · 自有主机不消耗计算单元</template>
-                <template v-else-if="node.zero_cu_t4 === true || (node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || '').trim()))">
+                <template v-else-if="isFreeZeroCuT4Node(node)">
                   {{ formatNodeSubtitle(node) }} · 免费 T4（零计算单元） · 闲置 {{ formatDuration(node.idle_seconds) }}
                 </template>
                 <template v-else>{{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}</template>

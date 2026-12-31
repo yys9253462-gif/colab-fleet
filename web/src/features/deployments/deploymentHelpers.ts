@@ -69,3 +69,91 @@ export function resolveCardTelemetry(
     sourceLabel: hasLiveVram ? "实时遥测" : node ? "节点快照" : ""
   };
 }
+
+// 在线模型页空态文案与操作分发（区分“搜索筛选无匹配”与“全局确实无运行中模型”，零外部导入避免破坏 Node 直载）
+export type DeploymentStatusTab = "active" | "failed" | "ended" | "all";
+
+export interface DeploymentsEmptyStateInput {
+  statusFilter: DeploymentStatusTab;
+  searchQuery: string;
+  hasRemoteNodes: boolean;
+  runningCount: number;
+  currentTabUnfilteredCount: number;
+}
+
+export interface DeploymentsEmptyStateView {
+  isFilteredEmpty: boolean;
+  title: string;
+  description: string;
+  primaryLabel: string;
+  primaryAction: "clear-search" | "go-recipes" | "show-all";
+  secondaryLabel?: string;
+  secondaryAction?: "go-recipes";
+}
+
+export function resolveDeploymentsEmptyState(
+  input: DeploymentsEmptyStateInput
+): DeploymentsEmptyStateView {
+  const cleanSearch = input.searchQuery.trim();
+  const runningCount = Math.max(0, Math.round(Number(input.runningCount) || 0));
+  const tabCount = Math.max(0, Math.round(Number(input.currentTabUnfilteredCount) || 0));
+
+  if (cleanSearch) {
+    if (input.statusFilter === "active") {
+      return {
+        isFilteredEmpty: true,
+        title: "没有匹配的在线模型",
+        description:
+          runningCount > 0
+            ? `搜索「${cleanSearch}」未匹配到结果，可清空筛选条件查看全部 ${runningCount} 个运行中模型。`
+            : `搜索「${cleanSearch}」未匹配到运行中的在线模型，可清空筛选条件重新查看。`,
+        primaryLabel: "清空筛选条件",
+        primaryAction: "clear-search",
+        secondaryLabel: "前往模型配方广场",
+        secondaryAction: "go-recipes"
+      };
+    }
+    return {
+      isFilteredEmpty: true,
+      title: "没有匹配的模型部署记录",
+      description:
+        tabCount > 0
+          ? `搜索「${cleanSearch}」未匹配到结果，可清空筛选条件查看当前分类下的全部 ${tabCount} 条记录。`
+          : `搜索「${cleanSearch}」未匹配到任何模型部署记录，可清空筛选条件重新查看。`,
+      primaryLabel: "清空筛选条件",
+      primaryAction: "clear-search",
+      secondaryLabel: "前往模型配方广场",
+      secondaryAction: "go-recipes"
+    };
+  }
+
+  if (input.statusFilter !== "active") {
+    const descByTab: Record<Exclude<DeploymentStatusTab, "active">, string> = {
+      failed: "当前没有失败状态的模型部署记录。",
+      ended: "当前没有已结束的历史模型部署记录。",
+      all: input.hasRemoteNodes
+        ? "异地显卡的模型会自动同步，查看和操作原部署请回到原面板。"
+        : "从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。"
+    };
+    return {
+      isFilteredEmpty: false,
+      title: "暂无匹配的模型部署记录",
+      description: descByTab[input.statusFilter],
+      primaryLabel: input.statusFilter === "all" ? "前往模型配方广场" : "查看全部部署",
+      primaryAction: input.statusFilter === "all" ? "go-recipes" : "show-all",
+      ...(input.statusFilter === "all"
+        ? {}
+        : { secondaryLabel: "前往模型配方广场", secondaryAction: "go-recipes" as const })
+    };
+  }
+
+  return {
+    isFilteredEmpty: false,
+    title: input.hasRemoteNodes ? "本面板暂无运行中的模型" : "当前没有运行中的在线模型",
+    description: input.hasRemoteNodes
+      ? "异地显卡的模型会自动同步，查看和操作原部署请回到原面板。"
+      : "从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。",
+    primaryLabel: "前往模型配方广场",
+    primaryAction: "go-recipes"
+  };
+}

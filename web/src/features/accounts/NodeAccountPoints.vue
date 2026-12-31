@@ -76,7 +76,7 @@ function formatRunway(account?: AccountPoints): string {
           <template v-if="account.estimateDetail">{{ account.estimateDetail }}</template>
           <template v-else-if="account.estimateNote === '待核对费率'">部分在用显卡的费率尚待核对。</template>
           <template v-else-if="account.estimated == null">批次到期或卡的起始时间不明确时，请重新同步账号余额。</template>
-          <template v-else>可用时长按后端权威续航口径并结合已确认到期批次估算。</template>
+          <template v-else>可用时长按预计可用计算点与当前合计费率同源估算，并结合已确认到期批次。</template>
           <template v-if="account.hasUnconfirmedExpiry"> 含到期日待确认批次，未含未知到期日风险。</template>
           <template v-if="(account.unverifiedStoppedCount ?? 0) > 0"> 另有 {{ account.unverifiedStoppedCount }} 张待复核停机云卡仍可能产生费用。</template>
         </template>

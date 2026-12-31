@@ -382,7 +382,9 @@ function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): vo
   draftStore.setRacerDraft({
     gpuTiers: [chosenTier],
     accountIds: [account.id],
-    sourceLabel: `账号「${maskAccountAlias(account.alias, ui.privacyMask)}」· ${chosenTier}`
+    sourceAccountId: account.id,
+    sourceAccountAlias: account.alias,
+    sourceGpuTier: chosenTier
   });
   void router.push("/racer");
 }

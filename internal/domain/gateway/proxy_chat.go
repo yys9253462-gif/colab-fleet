@@ -192,7 +192,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if mode == string(core.ModeSimulation) {
-		s.serveSimulationChat(w, r, key, targets[0], strategy, normPayload, isStream, started)
+		s.serveSimulationChat(w, r, key, targets[0], strategy, normPayload, policy, isStream, started)
 		return
 	}
 
@@ -1243,6 +1243,7 @@ func (s *Service) serveSimulationChat(
 	target RouteTarget,
 	strategy string,
 	payload map[string]any,
+	policy chatToolPolicy,
 	isStream bool,
 	started time.Time,
 ) {
@@ -1251,19 +1252,30 @@ func (s *Service) serveSimulationChat(
 	if promptTok == 0 {
 		promptTok = 8
 	}
-	reasoningTxt := "正在离线演练模式下分析推理意图并构造结构化回答。"
+	reasoningTxt := "正在离线演练模式下分析推理意图并构造结构化回答（不调用上游模型，不执行真实工具）。"
 	contentTxt := fmt.Sprintf("【星穹演练回显】模型 %s 已由节点 %s 完成响应。", modelName, target.NodeID)
-	policy := extractChatToolPolicy(payload)
 	simToolName := ""
-	if policy.forcedAnyTool {
-		simToolName = policy.forcedToolName
-		if simToolName == "" {
-			simToolName = firstDeclaredToolName(payload)
+	simArgsJSON := "{}"
+	if policy.toolChoiceMode != "none" && policy.forcedAnyTool {
+		cand := strings.TrimSpace(policy.forcedToolName)
+		if cand == "" {
+			cand = firstDeclaredToolName(payload)
+		}
+		if cand != "" && policy.isAllowedName(cand) {
+			simToolName = cand
+			var schema map[string]any
+			if policy.toolSchemas != nil {
+				schema = policy.toolSchemas[cand]
+			}
+			inputObj := buildSimulationToolInput(schema)
+			if rawArgs, err := marshalJSONNoEscape(inputObj); err == nil && len(rawArgs) > 0 {
+				simArgsJSON = string(rawArgs)
+			}
 		}
 	}
 	compTok := estimateTokens(reasoningTxt + contentTxt)
 	if simToolName != "" {
-		compTok = estimateTokens(reasoningTxt + simToolName + "{}")
+		compTok = estimateTokens(reasoningTxt + simToolName + simArgsJSON)
 	}
 	chatID := "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 
@@ -1278,17 +1290,26 @@ func (s *Service) serveSimulationChat(
 		finishReason := "stop"
 		if simToolName != "" {
 			msg["content"] = ""
-			msg["tool_calls"] = []any{
-				map[string]any{
-					"id":   newToolCallID(),
-					"type": "function",
-					"function": map[string]any{
-						"name":      simToolName,
-						"arguments": "{}",
+			if policy.legacyFunctionMode {
+				// 旧版 functions/function_call 协议在演练模式下严格回写 message.function_call 与 finish_reason="function_call"。
+				msg["function_call"] = map[string]any{
+					"name":      simToolName,
+					"arguments": simArgsJSON,
+				}
+				finishReason = "function_call"
+			} else {
+				msg["tool_calls"] = []any{
+					map[string]any{
+						"id":   newToolCallID(),
+						"type": "function",
+						"function": map[string]any{
+							"name":      simToolName,
+							"arguments": simArgsJSON,
+						},
 					},
-				},
+				}
+				finishReason = "tool_calls"
 			}
-			finishReason = "tool_calls"
 		}
 		resp := map[string]any{
 			"id":      chatID,
@@ -1332,7 +1353,25 @@ func (s *Service) serveSimulationChat(
 	w.WriteHeader(http.StatusOK)
 
 	var chunks []map[string]any
-	if simToolName != "" {
+	if simToolName != "" && policy.legacyFunctionMode {
+		chunks = []map[string]any{
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "reasoning": reasoningTxt}, "finish_reason": nil}},
+			},
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"function_call": map[string]any{
+					"name": simToolName, "arguments": simArgsJSON,
+				}}, "finish_reason": nil}},
+			},
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "function_call"}},
+				"usage":   map[string]any{"prompt_tokens": promptTok, "completion_tokens": compTok, "total_tokens": promptTok + compTok},
+			},
+		}
+	} else if simToolName != "" {
 		tcID := newToolCallID()
 		chunks = []map[string]any{
 			{
@@ -1343,7 +1382,7 @@ func (s *Service) serveSimulationChat(
 				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
 				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{
 					"index": 0, "id": tcID, "type": "function",
-					"function": map[string]any{"name": simToolName, "arguments": "{}"},
+					"function": map[string]any{"name": simToolName, "arguments": simArgsJSON},
 				}}}, "finish_reason": nil}},
 			},
 			{

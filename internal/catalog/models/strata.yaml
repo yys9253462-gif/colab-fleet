@@ -125,7 +125,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
-      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "on", "off", "mtp", "dflash2"]}
+      - {key: "spec_mode", label: "投机解码模式（native 索引包要求 --spec>=2，不支持关闭）", type: "select", default: "auto", options: ["auto", "on", "mtp", "dflash2"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-qwen38-flash-next-125b-uncensored-strata"
     name: "Qwen3.8-Flash-Next 125B 去审查 Strata（GSQ-RCO 社区消融版）"
@@ -167,7 +167,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
-      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "on", "off", "mtp", "dflash2"]}
+      - {key: "spec_mode", label: "投机解码模式（native 索引包要求 --spec>=2，不支持关闭）", type: "select", default: "auto", options: ["auto", "on", "mtp", "dflash2"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-hy41-flash-155b-strata"
     name: "混元 Hy4.1-Flash 155B Strata（G4 实测 33~35 词元/秒 · 腾讯稀疏大专家）"
@@ -294,7 +294,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
-      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "mtp", "off"]}
+      - {key: "spec_mode", label: "投机解码模式（native 索引包要求 --spec>=2，不支持关闭）", type: "select", default: "auto", options: ["auto", "mtp"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-deepseek-v41-flash-763b-strata"
     name: "DeepSeek-V4.1-Flash-1214 763B Strata（G4 实测 35~42 词元/秒 · 单卡巨兽）"
@@ -425,7 +425,7 @@ models:
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
-      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "mtp", "off"]}
+      - {key: "spec_mode", label: "投机解码模式（native 索引包要求 --spec>=2，不支持关闭）", type: "select", default: "auto", options: ["auto", "mtp"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}
   - id: "model-qwen4-35b-a3b-uncensored-strata"
     name: "Qwen4-35B-A3B 去审查 Strata（L4 准无损 UD-Q6_K · 可选 8-bit）"
@@ -467,5 +467,5 @@ models:
       - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
-      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "mtp", "off"]}
+      - {key: "spec_mode", label: "投机解码模式（native 索引包要求 --spec>=2，不支持关闭）", type: "select", default: "auto", options: ["auto", "mtp"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}

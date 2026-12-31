@@ -413,7 +413,9 @@ type videoJobManager struct {
 	svc           *Service
 	mu            sync.Mutex
 	jobs          map[string]*videoJobRecord
-	queue         chan *videoJobRecord
+	queueMax      int
+	pending       []*videoJobRecord
+	wakeCh        chan struct{}
 	maxWorkers    int
 	started       bool
 	closed        bool
@@ -436,10 +438,46 @@ func newVideoJobManager(svc *Service, queueMax, workers int) *videoJobManager {
 	return &videoJobManager{
 		svc:        svc,
 		jobs:       make(map[string]*videoJobRecord),
-		queue:      make(chan *videoJobRecord, queueMax),
+		queueMax:   queueMax,
+		pending:    make([]*videoJobRecord, 0, queueMax),
+		wakeCh:     make(chan struct{}, 1),
 		maxWorkers: workers,
 		closedDone: make(chan struct{}),
 		stopCh:     make(chan struct{}),
+	}
+}
+
+func (m *videoJobManager) signalWorkerLocked() {
+	if m.wakeCh == nil {
+		return
+	}
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// removePendingLocked 从有界待执行切片中移除指定排队任务，释放真实队列名额（调用方须持有 m.mu）。
+func (m *videoJobManager) removePendingLocked(target *videoJobRecord) bool {
+	for idx, item := range m.pending {
+		if item == target {
+			copy(m.pending[idx:], m.pending[idx+1:])
+			m.pending[len(m.pending)-1] = nil
+			m.pending = m.pending[:len(m.pending)-1]
+			return true
+		}
+	}
+	return false
+}
+
+// refreshQueuePositionsLocked 按当前有效等待顺序刷新剩余排队项位次（调用方须持有 m.mu 且不得持有任意任务锁）。
+func (m *videoJobManager) refreshQueuePositionsLocked() {
+	for idx, item := range m.pending {
+		item.mu.Lock()
+		if item.status == "queued" {
+			item.queuePosition = idx + 1
+		}
+		item.mu.Unlock()
 	}
 }
 
@@ -513,6 +551,10 @@ func (m *videoJobManager) closeWithContext(ctx context.Context) error {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
+		for i := range m.pending {
+			m.pending[i] = nil
+		}
+		m.pending = nil
 		if m.stopCh != nil {
 			close(m.stopCh)
 		}
@@ -526,6 +568,7 @@ func (m *videoJobManager) closeWithContext(ctx context.Context) error {
 				j.status = "cancelled"
 				j.stage = "网关停机前已取消排队任务"
 				j.errCode = "gateway_shutdown"
+				j.queuePosition = 0
 				j.updatedAt = now
 				m.releasePayload(j)
 				j.notifyLocked()
@@ -594,7 +637,7 @@ func (m *videoJobManager) pruneLocked(now time.Time) {
 func (m *videoJobManager) submit(j *videoJobRecord) (VideoJobSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || len(m.queue) >= cap(m.queue) {
+	if m.closed || len(m.pending) >= m.queueMax {
 		return VideoJobSnapshot{}, ErrVideoQueueFull
 	}
 	m.pruneLocked(time.Now())
@@ -602,11 +645,12 @@ func (m *videoJobManager) submit(j *videoJobRecord) (VideoJobSnapshot, error) {
 		return VideoJobSnapshot{}, ErrVideoQueueFull
 	}
 	j.videoFiles = m.svc.videoFiles
-	j.queuePosition = len(m.queue) + 1
+	j.queuePosition = len(m.pending) + 1
 	snap := j.snapshotLocked()
 	m.jobs[j.id] = j
+	m.pending = append(m.pending, j)
 	m.ensureStartedLocked()
-	m.queue <- j
+	m.signalWorkerLocked()
 	return snap, nil
 }
 
@@ -618,23 +662,29 @@ func (m *videoJobManager) get(id string) (*videoJobRecord, bool) {
 }
 
 func (m *videoJobManager) cancelJob(id string, key GatewayKey) (VideoJobSnapshot, core.RuntimeMode, int, string) {
-	j, ok := m.get(id)
+	m.mu.Lock()
+	j, ok := m.jobs[strings.TrimSpace(id)]
 	if !ok || j == nil {
+		m.mu.Unlock()
 		return VideoJobSnapshot{}, "", http.StatusNotFound, "视频任务不存在或已过期"
 	}
 	j.mu.Lock()
 	if !videoJobAccessAllowed(key, j) {
 		j.mu.Unlock()
+		m.mu.Unlock()
 		return VideoJobSnapshot{}, "", http.StatusForbidden, "无权取消其他密钥创建的视频任务"
 	}
 	jobMode := j.mode
 	if j.isTerminalLocked() {
 		snap := j.snapshotLocked()
 		j.mu.Unlock()
+		m.mu.Unlock()
 		return snap, jobMode, http.StatusOK, ""
 	}
 	now := time.Now()
 	if j.status == "queued" {
+		// 排队中取消：先在 m.mu -> j.mu 统一锁序下立即从待执行队列移除并归还排队名额，杜绝僵尸占位触发 429。
+		m.removePendingLocked(j)
 		j.status = "cancelled"
 		j.stage = "任务派发前已取消"
 		j.errCode = "job_cancelled"
@@ -644,14 +694,24 @@ func (m *videoJobManager) cancelJob(id string, key GatewayKey) (VideoJobSnapshot
 		m.releasePayload(j)
 		j.notifyLocked()
 		snap := j.snapshotLocked()
+		model := j.model
+		keyID := j.keyID
+		strategy := j.strategy
+		mode := j.mode
+		createdAt := j.createdAt
+		errCode := j.errCode
 		j.mu.Unlock()
+		m.refreshQueuePositionsLocked()
+		m.mu.Unlock()
 		m.svc.LogRequest(context.Background(), GatewayRequestLog{
-			Protocol: "openai-video", Model: j.model, KeyID: j.keyID,
-			RoutingStrategy: j.strategy, StatusCode: 499, Mode: string(j.mode),
-			LatencyMS: now.Sub(j.createdAt).Milliseconds(), ErrorMessage: j.errCode,
+			Protocol: "openai-video", Model: model, KeyID: keyID,
+			RoutingStrategy: strategy, StatusCode: 499, Mode: string(mode),
+			LatencyMS: now.Sub(createdAt).Milliseconds(), ErrorMessage: errCode,
 		})
 		return snap, jobMode, http.StatusOK, ""
 	}
+	// 非排队状态不再改动 pending 切片，立即释放全局管理锁 m.mu。
+	m.mu.Unlock()
 	j.status = "cancelling"
 	j.stage = "正在通知远端节点中断显卡推理"
 	j.errCode = "job_cancel_requested"
@@ -684,41 +744,62 @@ func (m *videoJobManager) cancelJob(id string, key GatewayKey) (VideoJobSnapshot
 	return snap, jobMode, http.StatusOK, ""
 }
 
-func (m *videoJobManager) workerLoop() {
-	defer m.wg.Done()
+func (m *videoJobManager) dequeueAndClaim() (*videoJobRecord, context.Context, context.CancelFunc) {
 	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, nil, nil
+		}
+		if len(m.pending) > 0 {
+			job := m.pending[0]
+			copy(m.pending[0:], m.pending[1:])
+			m.pending[len(m.pending)-1] = nil
+			m.pending = m.pending[:len(m.pending)-1]
+			if len(m.pending) > 0 {
+				m.signalWorkerLocked()
+			}
+			job.mu.Lock()
+			if job.isTerminalLocked() {
+				job.mu.Unlock()
+				m.refreshQueuePositionsLocked()
+				m.mu.Unlock()
+				continue
+			}
+			runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), job.mode), job.createdAt.Add(job.timeout))
+			job.cancel = cancel
+			job.status = "running"
+			job.stage = "正在调度显卡节点生成视频"
+			job.progress = 10
+			job.queuePosition = 0
+			job.updatedAt = time.Now()
+			job.notifyLocked()
+			job.mu.Unlock()
+			m.refreshQueuePositionsLocked()
+			m.mu.Unlock()
+			return job, runCtx, cancel
+		}
+		m.mu.Unlock()
 		select {
 		case <-m.stopCh:
-			return
-		case job := <-m.queue:
-			if job != nil {
-				m.runJob(job)
-			}
+			return nil, nil, nil
+		case <-m.wakeCh:
 		}
 	}
 }
 
-func (m *videoJobManager) runJob(j *videoJobRecord) {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return
+func (m *videoJobManager) workerLoop() {
+	defer m.wg.Done()
+	for {
+		job, runCtx, cancel := m.dequeueAndClaim()
+		if job == nil {
+			return
+		}
+		m.runClaimedJob(job, runCtx, cancel)
 	}
-	j.mu.Lock()
-	m.mu.Unlock()
-	if j.isTerminalLocked() {
-		j.mu.Unlock()
-		return
-	}
-	runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), j.mode), j.createdAt.Add(j.timeout))
-	j.cancel = cancel
-	j.status = "running"
-	j.stage = "正在调度显卡节点生成视频"
-	j.progress = 10
-	j.queuePosition = 0
-	j.updatedAt = time.Now()
-	j.notifyLocked()
-	j.mu.Unlock()
+}
+
+func (m *videoJobManager) runClaimedJob(j *videoJobRecord, runCtx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 
 	progressDone := make(chan struct{})
@@ -1162,11 +1243,21 @@ func (s *Service) executeVideoGeneration(ctx context.Context, j *videoJobRecord)
 				code:              http.StatusOK,
 			}
 		}
+		var upErr *UpstreamStatusError
+		if errors.As(callErr, &upErr) && upErr.ErrorCode == videoTerminationUnconfirmedCode {
+			s.releaseCircuitProbe(cbTok)
+			return videoExecutionResult{
+				nodeID:    target.NodeID,
+				errCode:   upErr.ErrorCode,
+				errMsg:    upErr.Message,
+				code:      upErr.StatusCode,
+				uncertain: true,
+			}
+		}
 		if ctx.Err() != nil {
 			s.releaseCircuitProbe(cbTok)
 			return cancelled(&target)
 		}
-		var upErr *UpstreamStatusError
 		if errors.As(callErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
 			if upErr.ShouldTripDeployment {

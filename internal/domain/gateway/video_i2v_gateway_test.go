@@ -140,10 +140,30 @@ func TestVideoI2VSyncAndAsyncNormalizationAndRewritePassthrough(t *testing.T) {
 	if firstCaptured["enhance_prompt"] != true {
 		t.Fatalf("enhance_prompt=true 未透传上游: %v", firstCaptured["enhance_prompt"])
 	}
-	for k := range firstCaptured {
+	for k, v := range firstCaptured {
 		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "nexus_job_id" || lk == "nexus_timeout_seconds" {
-			t.Fatalf("同步视频转发未剥离客户端伪造的内部控制键 %q: val=%v", k, firstCaptured[k])
+		if lk == "nexus_job_id" {
+			// 同步视频必须先剥离客户端伪造值，再由网关生成受控 24 位十六进制内部作业标识供中断核实使用。
+			if k != "nexus_job_id" {
+				t.Fatalf("同步视频转发残留大小写变体伪造键 %q: val=%v", k, v)
+			}
+			gotID, ok := v.(string)
+			if !ok || len(gotID) != 24 || gotID == "forged-client-job-id" || gotID == "forged-mixed-case-id" {
+				t.Fatalf("同步视频 nexus_job_id 未替换为网关受控 24 位十六进制标识: val=%v", v)
+			}
+			for _, ch := range gotID {
+				if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+					t.Fatalf("同步视频 nexus_job_id 含非法字符: val=%q", gotID)
+				}
+			}
+		}
+		if lk == "nexus_timeout_seconds" {
+			if k != "nexus_timeout_seconds" {
+				t.Fatalf("同步视频转发残留大小写变体超时键 %q: val=%v", k, v)
+			}
+			if gotSec, ok := v.(float64); !ok || gotSec <= 0 || gotSec == 99999 || gotSec > 3600 {
+				t.Fatalf("同步视频 nexus_timeout_seconds 未替换为网关受控预算值: val=%v", v)
+			}
 		}
 	}
 

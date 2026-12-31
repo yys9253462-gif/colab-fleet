@@ -42,10 +42,11 @@ var (
 	_ RenewingLocker    = (*RedisBus)(nil)
 	_ LeaseLocker       = (*MemoryBus)(nil)
 	_ LeaseLocker       = (*RedisBus)(nil)
-	_ ReadySubscriber   = (*MemoryBus)(nil)
-	_ ReadySubscriber   = (*RedisBus)(nil)
-	_ SharedRateCounter = (*RedisBus)(nil)
-	_ DiscardedCounter  = (*MemoryBus)(nil)
+	_ ReadySubscriber          = (*MemoryBus)(nil)
+	_ ReadySubscriber          = (*RedisBus)(nil)
+	_ SharedRateCounter        = (*RedisBus)(nil)
+	_ SharedSlidingRateLimiter = (*RedisBus)(nil)
+	_ DiscardedCounter         = (*MemoryBus)(nil)
 	_ DiscardedCounter  = (*RedisBus)(nil)
 	_ ReconnectNotifier = (*RedisBus)(nil)
 )
@@ -109,6 +110,58 @@ end
 return {count, pttl}
 `)
 
+// allowSlidingWindowScript 使用 Redis 服务端时钟与有序集合（ZSET）实现跨实例原子滑动窗口限流：
+// 1）首行调用 redis.replicate_commands() 兼容 Redis 5/6 非确定性 TIME 后写操作；
+// 2）若服务端时钟短时回拨落后于集合内最新样本时间戳，取 max(nowMs, maxMs) 保护已消耗配额不被清零或提前释放；
+// 3）按严格开区间 (-inf, effNow - window) 淘汰过期记录，与网关进程内环形滑动窗口 evictBefore(< cutoff) 语义完全一致；
+// 4）超限时按 rank = count - limit 定位需过期的最旧有效样本计算精确 Retry-After（支持配额动态下调），且拒绝请求不入集合；
+// 5）允许时写入唯一成员并刷新键过期时间，保证空闲键自动回收。
+var allowSlidingWindowScript = redis.NewScript(`
+if redis.replicate_commands then
+	redis.replicate_commands()
+end
+local now = redis.call("TIME")
+local nowMs = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+local window = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local nonce = ARGV[3]
+local effNow = nowMs
+local latest = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
+if latest and latest[2] then
+	local maxMs = tonumber(latest[2])
+	if maxMs and maxMs > effNow then
+		effNow = maxMs
+	end
+end
+local cutoff = effNow - window
+local cutoffBound = "(" .. string.format("%.0f", cutoff)
+redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", cutoffBound)
+local count = tonumber(redis.call("ZCARD", KEYS[1]))
+if count >= limit then
+	local rank = count - limit
+	local oldest = redis.call("ZRANGE", KEYS[1], rank, rank, "WITHSCORES")
+	local waitMs = window
+	if oldest and oldest[2] then
+		local oldestMs = tonumber(oldest[2])
+		if oldestMs then
+			waitMs = (oldestMs + window) - effNow
+		end
+	end
+	if waitMs < 1 then
+		waitMs = 1
+	end
+	if waitMs > window then
+		waitMs = window
+	end
+	redis.call("PEXPIRE", KEYS[1], window)
+	return {0, waitMs}
+end
+local member = string.format("%.0f", effNow) .. ":" .. nonce
+redis.call("ZADD", KEYS[1], effNow, member)
+redis.call("PEXPIRE", KEYS[1], window)
+return {1, 0}
+`)
+
 // RedisBus 基于 go-redis/v9 实现跨实例实时事件广播与原子分布式互斥锁。
 type RedisBus struct {
 	client        redis.UniversalClient
@@ -116,6 +169,10 @@ type RedisBus struct {
 	ownsClient    bool
 	reconnectBase time.Duration
 	reconnectMax  time.Duration
+
+	slideNonceOnce sync.Once
+	slideNonceTag  string
+	slideSeq       atomic.Uint64
 
 	discarded             atomic.Uint64
 	reconnects            atomic.Uint64
@@ -848,6 +905,55 @@ func (b *RedisBus) IncrWindow(ctx context.Context, key string, window time.Durat
 		remMs = 1
 	}
 	return vals[0], time.Duration(remMs) * time.Millisecond, nil
+}
+
+// AllowSlidingWindow 实现跨实例原子精确滑动窗口限流，与网关本地环形滑动窗口保持一致的准入与 Retry-After 语义。
+func (b *RedisBus) AllowSlidingWindow(ctx context.Context, key string, limit int, window time.Duration) (bool, time.Duration, error) {
+	if b == nil || b.client == nil || b.isClosed() {
+		return false, 0, fmt.Errorf("无法执行滑动窗口限流：%w", ErrBusClosed)
+	}
+	cleanKey := strings.TrimSpace(key)
+	if cleanKey == "" {
+		return false, 0, errors.New("滑动窗口限流键名不能为空")
+	}
+	if limit <= 0 {
+		return false, 0, errors.New("滑动窗口限流配额必须大于 0")
+	}
+	win := window.Milliseconds()
+	if win <= 0 {
+		return false, 0, errors.New("滑动窗口时长必须大于等于 1 毫秒")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	b.slideNonceOnce.Do(func() {
+		tok, err := generateLockToken()
+		if err != nil || len(tok) < 12 {
+			b.slideNonceTag = fmt.Sprintf("n%d", time.Now().UnixNano())
+			return
+		}
+		b.slideNonceTag = tok[:12]
+	})
+	nonce := fmt.Sprintf("%s-%d", b.slideNonceTag, b.slideSeq.Add(1))
+	fullKey := fmt.Sprintf("%s:rate:slide:v1:%s:%d", b.prefix, cleanKey, win)
+	vals, err := allowSlidingWindowScript.Run(ctx, b.client, []string{fullKey}, win, limit, nonce).Int64Slice()
+	if err != nil {
+		return false, 0, err
+	}
+	if len(vals) != 2 {
+		return false, 0, errors.New("滑动窗口限流返回格式异常")
+	}
+	if vals[0] == 1 {
+		return true, 0, nil
+	}
+	waitMs := vals[1]
+	if waitMs < 1 {
+		waitMs = 1
+	}
+	if waitMs > win {
+		waitMs = win
+	}
+	return false, time.Duration(waitMs) * time.Millisecond, nil
 }
 
 // releaseLockByToken 执行 Lua 令牌比对原子解锁，返回本次是否真正删除了锁键。

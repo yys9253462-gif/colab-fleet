@@ -522,13 +522,14 @@ func shouldSkipBurnRateCalibration(nodes []rateNode, officialRate float64, hasRe
 	return officialRate < lowTotal-1e-9 || officialRate > highTotal+1e-9
 }
 
-// splitBillableRateNodes 将常规计费卡（含 GPU 与张量处理器 TPU）、0 CU 免费 T4 与无卡（CPU/None）会话分层拆分。
+// splitBillableRateNodes 将常规计费卡（含 GPU、张量处理器 TPU 以及已被官方校准为正费率的原 0 CU T4）、
+// 当前仍免费（cu_per_hour<=0）的 0 CU T4 与无卡（CPU/None）会话分层拆分，绝不凭历史来源标志将已校准正费率节点强制当免费清零。
 func splitBillableRateNodes(nodes []rateNode) (billable, zeroT4, cpu []rateNode) {
 	for _, n := range nodes {
 		switch {
 		case colab.IsCPUAccelerator(n.GPUType):
 			cpu = append(cpu, n)
-		case n.ZeroCUT4:
+		case n.ZeroCUT4 && n.CUPerHour <= 0:
 			zeroT4 = append(zeroT4, n)
 		default:
 			billable = append(billable, n)

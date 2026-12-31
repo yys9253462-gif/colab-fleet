@@ -112,13 +112,25 @@ def detect_primary_gpu():
                 if cap is not None or drv is not None: return cap, drv, name
     return None, None, ""
 
+SM100_GPU_RE = re.compile(r"(?:^|[^a-z0-9])(?:g?b[123]00|b40|sm_?10[03])(?:$|[^a-z0-9])", re.IGNORECASE)
+SM120_GPU_RE = re.compile(r"(?:^|[^a-z0-9])(?:g4|rtx\s*pro\s*6000|pro\s*6000|rtx\s*50\d{2}|rtx50\d{2}|rtx\s*50|gb10|dgx\s*spark|sm_?12[01])(?:$|[^a-z0-9])", re.IGNORECASE)
+
+def is_sm120_gpu_name(gpu_name):
+    """严格判定显卡型号名是否属于 SM120/SM121 Blackwell（硬拒绝 B100/B200/B300/GB200/GB300/B40 及泛词 Blackwell）。"""
+    label = str(gpu_name or "").strip()
+    if not label or SM100_GPU_RE.search(label):
+        return False
+    return bool(SM120_GPU_RE.search(label))
+
 def check_hardware_gate(compute_cap, driver_ver, gpu_name=""):
-    """强制校验 Blackwell 架构门槛（compute_cap >= 12.0，不符退出码 78）与驱动门槛（>= 580.95.05）。"""
-    label = gpu_name or "未知显卡"
+    """强制校验 SM120/SM121 Blackwell 架构门槛（compute_cap >= 12.0，硬拒 SM100/103 B/GB 系列，退出码 78）与驱动门槛（>= 580.95.05）。"""
+    label = str(gpu_name or "").strip() or "未知显卡"
+    if SM100_GPU_RE.search(label):
+        raise ArchIncompatibleError(f"架构不兼容：检测到主卡 {label} 属于数据中心 SM100/SM103 架构（B100/B200/B300/GB200/GB300/B40），Basalt v0.12.0 仅支持 SM120/SM121（compute_cap >= 12.0，如 G4/RTX PRO 6000/RTX 50 系列），请改用 Strata 或 GGUF 配方")
     if compute_cap is None:
-        raise ArchIncompatibleError("架构不兼容：未检测到可用的 NVIDIA Blackwell 显卡，Basalt v0.12.0 严格要求 compute_cap >= 12.0（sm_120/sm_121），请改用 G4 Blackwell 云卡或换用 Strata/GGUF 配方")
+        raise ArchIncompatibleError("架构不兼容：未检测到可用的 NVIDIA SM120/SM121 显卡，Basalt v0.12.0 严格要求 compute_cap >= 12.0（sm_120/sm_121），请改用 G4 Blackwell 云卡或换用 Strata/GGUF 配方")
     if compute_cap < MIN_COMPUTE_CAP:
-        raise ArchIncompatibleError(f"架构不兼容：检测到主卡 {label} 计算能力为 {compute_cap[0]}.{compute_cap[1]}（低于 Blackwell 门槛 12.0 / sm_120），Basalt v0.12.0 仅支持 NVIDIA Blackwell（G4/sm_120/sm_121）显卡，请改用 Strata 或 GGUF 配方")
+        raise ArchIncompatibleError(f"架构不兼容：检测到主卡 {label} 计算能力为 {compute_cap[0]}.{compute_cap[1]}（低于 SM120 门槛 12.0 / sm_120），Basalt v0.12.0 仅支持 NVIDIA SM120/SM121 Blackwell（G4/RTX PRO 6000/RTX 50 系列）显卡，请改用 Strata 或 GGUF 配方")
     if driver_ver is None:
         raise DriverIncompatibleError("驱动不兼容：未检测到 NVIDIA 显卡驱动，Basalt v0.12.0 要求 Linux 驱动版本 >= 580.95.05（too old for Basalt），请升级驱动或更换云卡")
     if driver_ver < MIN_DRIVER_VERSION:

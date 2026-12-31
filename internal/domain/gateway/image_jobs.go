@@ -41,7 +41,7 @@ const (
 )
 
 var (
-	safeImageFileTokenRe  = regexp.MustCompile(`^[a-f0-9]{32}\.(png|jpg|jpeg|webp)$`)
+	safeImageFileTokenRe   = regexp.MustCompile(`^[a-f0-9]{32}\.(png|jpg|jpeg|webp|gif)$`)
 	imageJobWSPingInterval = 20 * time.Second
 )
 
@@ -85,13 +85,16 @@ func detectSafeRasterFormat(raw []byte) (ext, mime string, ok bool) {
 	if len(raw) >= 12 && bytes.Equal(raw[:4], []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP")) {
 		return "webp", "image/webp", true
 	}
+	if len(raw) >= 6 && (bytes.Equal(raw[:6], []byte("GIF87a")) || bytes.Equal(raw[:6], []byte("GIF89a"))) {
+		return "gif", "image/gif", true
+	}
 	return "", "", false
 }
 
 func (st *imageFileStore) put(raw []byte) (filename, contentType string, err error) {
 	ext, mime, ok := detectSafeRasterFormat(raw)
 	if !ok {
-		return "", "", errors.New("上游返回的图片数据不是受支持的安全栅格格式（PNG/JPEG/WebP）")
+		return "", "", errors.New("上游返回的图片数据不是受支持的安全栅格格式（PNG/JPEG/WebP/GIF）")
 	}
 	if int64(len(raw)) > st.maxBytes {
 		return "", "", errors.New("单张生成图片超过文件缓存体积上限")
@@ -276,12 +279,14 @@ func (c *imageResultCache) put(key string, ent cachedImageResult) {
 	c.totalBytes += int64(len(ent.body))
 }
 
-// prepareImageForward keeps all effective upstream fields, strips internal
-// gateway controls, and prevents clients from supplying runtime job identifiers.
+// prepareImageForward 保留有效上游生图字段，并大小写不敏感剥离内部网关控制键与客户端伪造的作业标识。
 func prepareImageForward(payload map[string]any, target RouteTarget) map[string]any {
 	forward := cloneShallowMap(payload)
-	for _, k := range []string{"async", "timeout_seconds", "no_cache", "cache_control", "delivery", "nexus_job_id", "nexus_timeout_seconds"} {
-		delete(forward, k)
+	for k := range forward {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "async", "timeout_seconds", "no_cache", "cache_control", "delivery", "nexus_job_id", "nexus_timeout_seconds":
+			delete(forward, k)
+		}
 	}
 	forward["model"] = target.ModelName
 	ApplyTuningToImagePayload(forward, target.Tuning)
@@ -356,6 +361,143 @@ func (s *Service) getImageCache(key string) (*cachedImageResult, bool) {
 		return nil, false
 	}
 	return hit, true
+}
+
+// normalizeAsyncImageResult 在异步生图发布终态前，将上游合法 JSON 或安全裸栅格图二进制
+// 统一规范化为可序列化的标准 JSON 信封：
+// - delivery=file_url：裸图与内联 b64_json/data:image 均写入受限文件缓存并返回有效 /v1/images/files/<name> 链接；
+// - delivery=b64_json：裸图自动封装为 {"created":...,"data":[{"b64_json":...,"mime_type":...}]}，杜绝裸字节进入 json.RawMessage；
+// - 若格式非法、被禁止 MIME 或文件存储写入失败，返回明确错误码，绝不伪造 completed 或误报 result_expired。
+func (s *Service) normalizeAsyncImageResult(rawBody []byte, respCT, delivery string) ([]byte, string, string) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		return nil, "invalid_image_artifact", "上游返回了空的图像生成响应"
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(respCT, ";", 2)[0]))
+	if isForbiddenMarkupMIME(mediaType) {
+		return nil, "invalid_image_artifact", "上游返回了被禁止的可执行标记文档类型"
+	}
+
+	// 场景一：上游直接返回安全裸栅格图二进制流（如 image/png）
+	if trimmed[0] != '{' {
+		if looksLikeExecutableMarkup(trimmed) {
+			return nil, "invalid_image_artifact", "上游返回的裸响应内容包含被禁止的标记文档"
+		}
+		if mediaType != "" && mediaType != "application/octet-stream" && !isSafeMediaMIME(mediaType, "image") {
+			return nil, "invalid_image_artifact", "上游返回的裸图像 Content-Type 不在安全白名单内"
+		}
+		_, mime, ok := detectSafeRasterFormat(rawBody)
+		if !ok {
+			return nil, "invalid_image_artifact", "上游返回的裸图像字节未通过安全栅格格式校验"
+		}
+		if delivery == "file_url" {
+			fname, storedMIME, err := s.imageFiles.put(rawBody)
+			if err != nil {
+				return nil, "image_file_store_failed", "生成图像落盘至文件缓存失败：" + err.Error()
+			}
+			wrapped, err := json.Marshal(map[string]any{
+				"created": time.Now().Unix(),
+				"data": []any{
+					map[string]any{
+						"url":       "/v1/images/files/" + fname,
+						"mime_type": storedMIME,
+					},
+				},
+			})
+			if err != nil {
+				return nil, "image_result_encode_failed", "构造图像文件链接响应失败"
+			}
+			return wrapped, "", ""
+		}
+		wrapped, err := json.Marshal(map[string]any{
+			"created": time.Now().Unix(),
+			"data": []any{
+				map[string]any{
+					"b64_json":  base64.StdEncoding.EncodeToString(rawBody),
+					"mime_type": mime,
+				},
+			},
+		})
+		if err != nil {
+			return nil, "image_result_encode_failed", "构造图像 Base64 响应失败"
+		}
+		return wrapped, "", ""
+	}
+
+	// 场景二：标准 JSON 响应
+	if !json.Valid(trimmed) {
+		return nil, "invalid_image_artifact", "上游返回的图像 JSON 响应格式非法"
+	}
+	if delivery != "file_url" {
+		return trimmed, "", ""
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return nil, "invalid_image_artifact", "上游返回的图像 JSON 响应无法解析"
+	}
+	dataList, ok := doc["data"].([]any)
+	if !ok || len(dataList) == 0 {
+		return nil, "invalid_image_artifact", "上游返回的图像 JSON 缺少有效 data 条目"
+	}
+	sawInline := false
+	rewrittenAny := false
+	storeFailed := false
+	var firstStoreErr error
+	for idx, item := range dataList {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		var b64Raw string
+		if sVal, ok := m["b64_json"].(string); ok && strings.TrimSpace(sVal) != "" {
+			b64Raw = strings.TrimSpace(sVal)
+		} else if uVal, ok := m["url"].(string); ok && strings.HasPrefix(strings.ToLower(strings.TrimSpace(uVal)), "data:image/") {
+			if _, after, found := strings.Cut(uVal, ","); found {
+				b64Raw = strings.TrimSpace(after)
+			}
+		}
+		if b64Raw == "" {
+			continue
+		}
+		sawInline = true
+		decoded, err := base64.StdEncoding.DecodeString(b64Raw)
+		if err != nil {
+			storeFailed = true
+			if firstStoreErr == nil {
+				firstStoreErr = err
+			}
+			continue
+		}
+		fname, storedMIME, err := s.imageFiles.put(decoded)
+		if err != nil {
+			storeFailed = true
+			if firstStoreErr == nil {
+				firstStoreErr = err
+			}
+			continue
+		}
+		m["url"] = "/v1/images/files/" + fname
+		m["mime_type"] = storedMIME
+		delete(m, "b64_json")
+		dataList[idx] = m
+		rewrittenAny = true
+	}
+	if storeFailed && !rewrittenAny {
+		errMsg := "生成图像转存至文件缓存失败"
+		if firstStoreErr != nil {
+			errMsg += "：" + firstStoreErr.Error()
+		}
+		return nil, "image_file_store_failed", errMsg
+	}
+	if sawInline && rewrittenAny {
+		doc["data"] = dataList
+		out, err := json.Marshal(doc)
+		if err != nil {
+			return nil, "image_result_encode_failed", "序列化图像文件链接结果失败"
+		}
+		return out, "", ""
+	}
+	return trimmed, "", ""
 }
 
 // rewriteImageBodyToFileURLs 将上游生图响应中的 base64 图像转存至安全文件缓存并替换为轻量文件链接。
@@ -436,6 +578,7 @@ type imageJobRecord struct {
 	mu             sync.Mutex
 	receiptMu      sync.Mutex // 单任务回执持久化顺序锁；严格位于 mu 之外，避免持内存锁执行同步写库阻塞查询与订阅
 	receiptSeq     uint64
+	finalizing     bool // 内部态：正在落盘终态回执，期间对外快照保持非终态且绝不暴露结果，确保单调可见
 	id             string
 	keyID          string
 	keyHash        string
@@ -543,7 +686,9 @@ type imageJobManager struct {
 	svc            *Service
 	mu             sync.Mutex
 	jobs           map[string]*imageJobRecord
-	queue          chan *imageJobRecord
+	queueMax       int
+	pending        []*imageJobRecord
+	wakeCh         chan struct{}
 	maxWorkers     int
 	started        bool
 	closed         bool
@@ -567,10 +712,46 @@ func newImageJobManager(svc *Service, queueMax, workers int) *imageJobManager {
 	return &imageJobManager{
 		svc:        svc,
 		jobs:       make(map[string]*imageJobRecord),
-		queue:      make(chan *imageJobRecord, queueMax),
+		queueMax:   queueMax,
+		pending:    make([]*imageJobRecord, 0, queueMax),
+		wakeCh:     make(chan struct{}, 1),
 		maxWorkers: workers,
 		closedDone: make(chan struct{}),
 		stopCh:     make(chan struct{}),
+	}
+}
+
+func (m *imageJobManager) signalWorkerLocked() {
+	if m.wakeCh == nil {
+		return
+	}
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// removePendingLocked 从有界待执行队列中移除指定任务，立即释放真实等待名额（调用方须持有 m.mu）。
+func (m *imageJobManager) removePendingLocked(target *imageJobRecord) bool {
+	for idx, item := range m.pending {
+		if item == target {
+			copy(m.pending[idx:], m.pending[idx+1:])
+			m.pending[len(m.pending)-1] = nil
+			m.pending = m.pending[:len(m.pending)-1]
+			return true
+		}
+	}
+	return false
+}
+
+// refreshQueuePositionsLocked 按有效等待顺序刷新全部排队中任务的队列位次（调用方须持有 m.mu 且不得持有任意任务锁）。
+func (m *imageJobManager) refreshQueuePositionsLocked() {
+	for idx, item := range m.pending {
+		item.mu.Lock()
+		if item.status == "queued" {
+			item.queuePosition = idx + 1
+		}
+		item.mu.Unlock()
 	}
 }
 
@@ -645,6 +826,10 @@ func (m *imageJobManager) closeWithContext(ctx context.Context) error {
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
 		m.closed = true
+		for i := range m.pending {
+			m.pending[i] = nil
+		}
+		m.pending = nil
 		if m.stopCh != nil {
 			close(m.stopCh)
 		}
@@ -657,18 +842,25 @@ func (m *imageJobManager) closeWithContext(ctx context.Context) error {
 		}
 		var queued []shutdownQueuedItem
 		now := time.Now()
-		// 先向全部在途工作协程发出取消信号，再在锁外执行可能较慢的回执写库。
+		// 先向全部在途工作协程发出取消信号；对排队中任务先置 cancelling + finalizing，
+		// 仅在停机回执成功落库后再对外发布 cancelled，落库失败则发布 uncertain，严守单调可见性契约。
 		for _, j := range m.jobs {
 			j.mu.Lock()
-			if j.status == "queued" {
-				j.status = "cancelled"
-				j.stage = "Gateway shutdown before dispatch"
+			if j.status == "queued" && !j.finalizing {
+				j.status = "cancelling"
+				j.stage = "网关停机中，正在持久化取消回执"
 				j.errCode = "gateway_shutdown"
+				j.queuePosition = 0
 				j.updatedAt = now
+				j.finalizing = true
 				j.receiptSeq++
 				m.releasePayload(j)
-				queued = append(queued, shutdownQueuedItem{job: j, data: j.receiptSnapshotLocked()})
-			} else if !j.isTerminalLocked() {
+				receiptData := j.receiptSnapshotLocked()
+				receiptData.status = "cancelled"
+				receiptData.errCode = "gateway_shutdown"
+				receiptData.updatedAt = now
+				queued = append(queued, shutdownQueuedItem{job: j, data: receiptData})
+			} else if !j.isTerminalLocked() && !j.finalizing {
 				j.status = "cancelling"
 				j.stage = "Confirming remote cancellation"
 				j.errCode = "gateway_shutdown"
@@ -689,19 +881,11 @@ func (m *imageJobManager) closeWithContext(ctx context.Context) error {
 			receiptCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			for _, item := range queued {
-				j := item.job
-				j.receiptMu.Lock()
-				err := m.svc.saveImageJobReceiptDataWithContext(receiptCtx, item.data, 499)
-				j.receiptMu.Unlock()
-				j.mu.Lock()
-				if err != nil {
-					j.status = "uncertain"
-					j.errCode = "job_receipt_unavailable"
-					j.stage = "Shutdown receipt unavailable"
-					j.receiptSeq++
-				}
-				j.notifyLocked()
-				j.mu.Unlock()
+				m.finishPreparedTerminal(
+					item.job, receiptCtx, item.data,
+					"Gateway shutdown before dispatch", "gateway_shutdown", "", 0, 499,
+					"Shutdown receipt unavailable",
+				)
 			}
 			m.wg.Wait()
 		}()
@@ -752,7 +936,7 @@ func (m *imageJobManager) pruneLocked(now time.Time) {
 func (m *imageJobManager) submit(j *imageJobRecord) (ImageJobSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || len(m.queue) >= cap(m.queue) {
+	if m.closed || len(m.pending) >= m.queueMax {
 		return ImageJobSnapshot{}, ErrImageQueueFull
 	}
 	m.pruneLocked(time.Now())
@@ -764,11 +948,12 @@ func (m *imageJobManager) submit(j *imageJobRecord) (ImageJobSnapshot, error) {
 		return ImageJobSnapshot{}, err
 	}
 	j.imageFiles = m.svc.imageFiles
-	j.queuePosition = len(m.queue) + 1
+	j.queuePosition = len(m.pending) + 1
 	snap := j.snapshotLocked()
 	m.jobs[j.id] = j
+	m.pending = append(m.pending, j)
 	m.ensureStartedLocked()
-	m.queue <- j
+	m.signalWorkerLocked()
 	return snap, nil
 }
 
@@ -804,7 +989,86 @@ func (m *imageJobManager) get(id string) (*imageJobRecord, bool) {
 }
 
 func (m *imageJobManager) cancelJob(ctx context.Context, id string, key GatewayKey) (ImageJobSnapshot, int, string) {
-	j, err := m.lookup(ctx, id)
+	cleanID := strings.TrimSpace(id)
+	m.mu.Lock()
+	j, inMem := m.jobs[cleanID]
+	if inMem && j != nil {
+		j.mu.Lock()
+		if !imageJobAccessAllowed(key, j) {
+			j.mu.Unlock()
+			m.mu.Unlock()
+			return ImageJobSnapshot{}, http.StatusForbidden, "Image job access denied"
+		}
+		if j.isTerminalLocked() || j.finalizing {
+			// 已达终态或正在原子落盘终态回执：严禁重复覆盖或提前暴露未落盘终态，直接返回当前单调快照。
+			snap := j.snapshotLocked()
+			j.mu.Unlock()
+			m.mu.Unlock()
+			return snap, http.StatusOK, ""
+		}
+		if j.status == "queued" {
+			// 先在 m.mu -> j.mu 统一锁序下立即从待执行队列移除并归还排队名额，
+			// 再将对外可见态保持为非终态 cancelling + finalizing=true，直到回执成功落库才发布 cancelled。
+			now := time.Now()
+			m.removePendingLocked(j)
+			j.status = "cancelling"
+			j.stage = "正在持久化取消回执"
+			j.errCode = "job_cancel_requested"
+			j.queuePosition = 0
+			j.updatedAt = now
+			j.finalizing = true
+			j.receiptSeq++
+			m.releasePayload(j)
+			receiptData := j.receiptSnapshotLocked()
+			receiptData.status = "cancelled"
+			receiptData.errCode = "job_cancelled"
+			receiptData.updatedAt = now
+			j.mu.Unlock()
+			m.refreshQueuePositionsLocked()
+			m.mu.Unlock()
+
+			m.finishPreparedTerminal(
+				j, context.Background(), receiptData,
+				"Cancelled before dispatch", "job_cancelled", "", 0, 499,
+				"Terminal receipt unavailable",
+			)
+			j.mu.Lock()
+			snap := j.snapshotLocked()
+			j.mu.Unlock()
+			return snap, http.StatusOK, ""
+		}
+		// 非排队态不再修改 pending 队列，立即释放全局锁 m.mu。
+		m.mu.Unlock()
+		j.status = "cancelling"
+		j.stage = "Confirming remote cancellation"
+		j.errCode = "job_cancel_requested"
+		j.updatedAt = time.Now()
+		j.receiptSeq++
+		seq := j.receiptSeq
+		receiptData := j.receiptSnapshotLocked()
+		cancelFn := j.cancel
+		j.notifyLocked()
+		snap := j.snapshotLocked()
+		j.mu.Unlock()
+
+		if cancelFn != nil {
+			cancelFn()
+		}
+		j.receiptMu.Lock()
+		j.mu.Lock()
+		stillCurrent := j.receiptSeq == seq && !j.finalizing && !j.isTerminalLocked()
+		j.mu.Unlock()
+		if stillCurrent {
+			if err := m.svc.saveImageJobReceiptDataWithContext(context.Background(), receiptData, 0); err != nil {
+				slog.Warn("生图任务取消中回执落盘失败", "job_id", receiptData.id, "error", err)
+			}
+		}
+		j.receiptMu.Unlock()
+		return snap, http.StatusOK, ""
+	}
+	m.mu.Unlock()
+
+	j, err := m.svc.readImageJobReceipt(ctx, cleanID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ImageJobSnapshot{}, http.StatusNotFound, "Image job not found"
 	}
@@ -812,105 +1076,78 @@ func (m *imageJobManager) cancelJob(ctx context.Context, id string, key GatewayK
 		return ImageJobSnapshot{}, http.StatusServiceUnavailable, "Image job receipt unavailable"
 	}
 	j.mu.Lock()
+	defer j.mu.Unlock()
 	if !imageJobAccessAllowed(key, j) {
-		j.mu.Unlock()
 		return ImageJobSnapshot{}, http.StatusForbidden, "Image job access denied"
 	}
-	if j.isTerminalLocked() {
-		snap := j.snapshotLocked()
-		j.mu.Unlock()
-		return snap, http.StatusOK, ""
-	}
-	if j.status == "queued" {
-		j.status = "cancelled"
-		j.stage = "Cancelled before dispatch"
-		j.errCode = "job_cancelled"
-		j.updatedAt = time.Now()
-		j.queuePosition = 0
-		j.receiptSeq++
-		m.releasePayload(j)
-		j.mu.Unlock()
+	return j.snapshotLocked(), http.StatusOK, ""
+}
 
-		// 释放任务内存锁后再同步持久化终态回执，避免写库阻塞同任务状态查询与订阅。
-		m.persistTerminal(j, 499)
-		j.mu.Lock()
-		snap := j.snapshotLocked()
-		j.mu.Unlock()
-		return snap, http.StatusOK, ""
-	}
-	j.status = "cancelling"
-	j.stage = "Confirming remote cancellation"
-	j.errCode = "job_cancel_requested"
-	j.updatedAt = time.Now()
-	j.receiptSeq++
-	seq := j.receiptSeq
-	receiptData := j.receiptSnapshotLocked()
-	cancelFn := j.cancel
-	j.notifyLocked()
-	snap := j.snapshotLocked()
-	j.mu.Unlock()
-
-	if cancelFn != nil {
-		cancelFn()
-	}
-	j.receiptMu.Lock()
-	j.mu.Lock()
-	stillCurrent := j.receiptSeq == seq && !j.isTerminalLocked()
-	j.mu.Unlock()
-	if stillCurrent {
-		if err := m.svc.saveImageJobReceiptDataWithContext(context.Background(), receiptData, 0); err != nil {
-			slog.Warn("生图任务取消中回执落盘失败", "job_id", receiptData.id, "error", err)
+func (m *imageJobManager) dequeueAndClaim() (*imageJobRecord, context.Context, context.CancelFunc, uint64, imageJobReceiptData) {
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, nil, nil, 0, imageJobReceiptData{}
+		}
+		if len(m.pending) > 0 {
+			job := m.pending[0]
+			copy(m.pending[0:], m.pending[1:])
+			m.pending[len(m.pending)-1] = nil
+			m.pending = m.pending[:len(m.pending)-1]
+			if len(m.pending) > 0 {
+				m.signalWorkerLocked()
+			}
+			job.mu.Lock()
+			if job.isTerminalLocked() || job.finalizing {
+				job.mu.Unlock()
+				m.refreshQueuePositionsLocked()
+				m.mu.Unlock()
+				continue
+			}
+			runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), job.mode), job.createdAt.Add(job.timeout))
+			job.cancel = cancel
+			job.status = "running"
+			job.stage = "Scheduling image generation"
+			job.progress = 15
+			job.queuePosition = 0
+			job.updatedAt = time.Now()
+			job.receiptSeq++
+			startSeq := job.receiptSeq
+			startReceipt := job.receiptSnapshotLocked()
+			job.mu.Unlock()
+			m.refreshQueuePositionsLocked()
+			m.mu.Unlock()
+			return job, runCtx, cancel, startSeq, startReceipt
+		}
+		m.mu.Unlock()
+		select {
+		case <-m.stopCh:
+			return nil, nil, nil, 0, imageJobReceiptData{}
+		case <-m.wakeCh:
 		}
 	}
-	j.receiptMu.Unlock()
-	return snap, http.StatusOK, ""
 }
 
 func (m *imageJobManager) workerLoop() {
 	defer m.wg.Done()
 	for {
-		select {
-		case <-m.stopCh:
+		job, runCtx, cancel, startSeq, startReceipt := m.dequeueAndClaim()
+		if job == nil {
 			return
-		case job := <-m.queue:
-			if job != nil {
-				m.runJob(job)
-			}
 		}
+		m.runClaimedJob(job, runCtx, cancel, startSeq, startReceipt)
 	}
 }
 
-func (m *imageJobManager) runJob(j *imageJobRecord) {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return
-	}
-	j.mu.Lock()
-	m.mu.Unlock()
-	if j.isTerminalLocked() {
-		j.mu.Unlock()
-		return
-	}
-	runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), j.mode), j.createdAt.Add(j.timeout))
-	j.cancel = cancel
-	j.status = "running"
-	j.stage = "Scheduling image generation"
-	j.progress = 15
-	j.queuePosition = 0
-	j.updatedAt = time.Now()
-	j.receiptSeq++
-	startSeq := j.receiptSeq
-	startReceipt := j.receiptSnapshotLocked()
-	j.mu.Unlock()
-
+func (m *imageJobManager) runClaimedJob(j *imageJobRecord, runCtx context.Context, cancel context.CancelFunc, startSeq uint64, startReceipt imageJobReceiptData) {
 	// 在释放任务内存锁后持久化运行态回执，保证查询与取消不被数据库锁忙阻塞。
 	j.receiptMu.Lock()
 	startErr := m.svc.saveImageJobReceiptDataWithContext(context.Background(), startReceipt, 0)
 	j.receiptMu.Unlock()
 	if startErr != nil {
 		j.mu.Lock()
-		if !j.isTerminalLocked() {
+		if !j.isTerminalLocked() && !j.finalizing {
 			j.status = "uncertain"
 			j.errCode = "job_receipt_unavailable"
 			j.stage = "Dispatch refused: receipt unavailable"
@@ -923,7 +1160,7 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 		return
 	}
 	j.mu.Lock()
-	if j.receiptSeq == startSeq && j.status == "running" {
+	if j.receiptSeq == startSeq && j.status == "running" && !j.finalizing {
 		j.notifyLocked()
 	}
 	j.mu.Unlock()
@@ -941,7 +1178,7 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 				return
 			case <-ticker.C:
 				j.mu.Lock()
-				if j.status == "running" {
+				if j.status == "running" && !j.finalizing {
 					if j.progress < 90 {
 						j.progress += 5
 					}
@@ -955,8 +1192,10 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 	out := m.svc.executeImageGeneration(runCtx, j)
 	close(progressDone)
 
+	// 先在锁内计算目标终态与回执副本并置 finalizing=true，但对外保持非终态且绝不暴露结果；
+	// 仅在锁外数据库终态回执持久化成功后，才原子对外发布 completed/failed/cancelled/uncertain 与结果，
+	// 持久化失败则直接单调发布 uncertain，彻底消除 GET/SSE/WS 提前观测未落盘终态的竞态。
 	j.mu.Lock()
-	// 派发前在查密钥/读配置/路由阶段的取消不会产生远端副作用，不得误标为路由故障。
 	if out.errCode != "" && j.dispatchTarget == nil && runCtx.Err() != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			out = imageExecutionResult{errCode: "image_job_timeout", errMsg: "Image job timed out before dispatch", code: 504}
@@ -965,38 +1204,56 @@ func (m *imageJobManager) runJob(j *imageJobRecord) {
 		}
 	}
 	m.releasePayload(j)
-	j.nodeID = out.nodeID
-	j.updatedAt = time.Now()
-	j.errCode = out.errCode
-	j.errText = out.errMsg
-	j.receiptSeq++
+	now := time.Now()
+	targetStatus := "failed"
+	targetStage := "Image generation failed"
+	targetProgress := j.progress
+	targetErrCode := out.errCode
+	targetErrText := out.errMsg
 	statusCode := out.code
 	switch {
 	case out.uncertain:
-		j.status = "uncertain"
-		j.stage = "Remote image generation outcome unconfirmed"
+		targetStatus = "uncertain"
+		targetStage = "Remote image generation outcome unconfirmed"
 	case out.errCode == "":
-		j.status = "completed"
-		j.stage = "Completed"
-		j.progress = 100
+		targetStatus = "completed"
+		targetStage = "Completed"
+		targetProgress = 100
 		statusCode = 200
+		// 预先扣占结果内存配额；由于此时 j.status 仍为非终态，snapshotLocked 绝不会提前暴露 resultBody。
 		if !m.reserveResult(j, out.body) {
-			j.errCode = "result_retention_full"
-			j.errText = "The generation completed but its result cannot be retained."
-			j.stage = "Completed; result not retained"
+			targetErrCode = "result_retention_full"
+			targetErrText = "The generation completed but its result cannot be retained."
+			targetStage = "Completed; result not retained"
 		}
 	case out.errCode == "job_cancelled":
-		j.status = "cancelled"
-		j.stage = "Cancellation confirmed"
+		targetStatus = "cancelled"
+		targetStage = "Cancellation confirmed"
 	default:
-		j.status = "failed"
-		j.stage = "Image generation failed"
+		targetStatus = "failed"
+		targetStage = "Image generation failed"
 	}
+	j.finalizing = true
+	j.stage = "正在持久化终态回执"
+	if j.progress < 95 && targetStatus == "completed" {
+		j.progress = 95
+	}
+	j.updatedAt = now
+	j.receiptSeq++
+	receiptData := j.receiptSnapshotLocked()
+	receiptData.status = targetStatus
+	receiptData.nodeID = out.nodeID
+	receiptData.errCode = targetErrCode
+	receiptData.updatedAt = now
 	j.mu.Unlock()
 
-	m.persistTerminal(j, statusCode)
+	committed := m.finishPreparedTerminal(
+		j, context.Background(), receiptData,
+		targetStage, targetErrCode, targetErrText, targetProgress, statusCode,
+		"Terminal receipt unavailable",
+	)
 
-	if out.cacheKey != "" {
+	if committed && out.cacheKey != "" {
 		j.mu.Lock()
 		canCache := j.status == "completed" && len(j.resultBody) > 0
 		cachedEntry := cachedImageResult{body: j.resultBody, nodeID: j.nodeID, mode: string(j.mode), delivery: j.delivery}
@@ -1202,21 +1459,26 @@ func (s *Service) executeImageGeneration(ctx context.Context, j *imageJobRecord)
 		}
 		j.dispatchTarget = &target
 		j.mu.Unlock()
-		body, _, callErr := func() ([]byte, http.Header, error) {
+		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
 			rel := s.beginNodeInFlight(target.NodeID)
 			defer rel()
 			return s.postJSONToTarget(ctx, target, "/v1/images/generations", "Image generation engine", forward, remaining)
 		}()
 		if callErr == nil {
-			if expandedPrompt != "" {
-				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
-			}
 			s.recordNodeSuccessWithToken(cbTok)
 			s.recordDeploymentSuccess(deploymentCircuitKey(target))
-			if j.delivery == "file_url" {
-				body, _ = s.rewriteImageBodyToFileURLs(body)
+			respCT := ""
+			if respHeaders != nil {
+				respCT = respHeaders.Get("Content-Type")
 			}
-			return imageExecutionResult{body: body, nodeID: target.NodeID, code: 200,
+			normBody, normErrCode, normErrMsg := s.normalizeAsyncImageResult(body, respCT, j.delivery)
+			if normErrCode != "" {
+				return fail(http.StatusBadGateway, normErrCode, normErrMsg, target.NodeID)
+			}
+			if expandedPrompt != "" {
+				normBody = patchEnhancedRevisedPrompt(normBody, origPrompt, expandedPrompt, enhancerModel)
+			}
+			return imageExecutionResult{body: normBody, nodeID: target.NodeID, code: 200,
 				cacheKey: buildImageCacheKey(j.mode, key.ID, target, j.payload, j.delivery)}
 		}
 		var upErr *UpstreamStatusError

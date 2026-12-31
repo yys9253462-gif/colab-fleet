@@ -38,7 +38,68 @@ export function resolveServerNowMs(nodes: readonly Node[]): number | null {
   return latest;
 }
 
-// 账号账面余额已经反映停卡结算。优先消费后端权威续航与服务端时间戳，避免本地时钟偏移与起点混用。
+/** 结合已确认批次到期时间轴，基于预计可用计算点与当前燃速推算算术自洽的续航小时数 */
+function computeBatchAwareRunwayHours(
+  account: Account,
+  estimatedCu: number,
+  rate: number,
+  nowMs: number
+): { hours: number; truncatedByBatchExpiry: boolean } {
+  if (!Number.isFinite(estimatedCu) || estimatedCu <= 0 || !Number.isFinite(rate) || rate <= 0) {
+    return { hours: 0, truncatedByBatchExpiry: false };
+  }
+  const linearHours = estimatedCu / rate;
+  const confirmedBatches = (account.batches ?? [])
+    .filter((b) => b.expiry_confirmed !== false && validAmount(b.remaining_cu) && b.remaining_cu > 0)
+    .map((b) => ({
+      remaining: b.remaining_cu,
+      expiresAt: Date.parse(b.expires_at)
+    }))
+    .filter((b) => Number.isFinite(b.expiresAt) && b.expiresAt > nowMs)
+    .sort((a, b) => a.expiresAt - b.expiresAt);
+
+  if (confirmedBatches.length === 0) {
+    return { hours: linearHours, truncatedByBatchExpiry: false };
+  }
+
+  // 先按先到期优先将账面扣减到与当前 estimatedCu 对齐
+  const totalConfirmed = confirmedBatches.reduce((sum, b) => sum + b.remaining, 0);
+  let preDeduct = Math.max(0, totalConfirmed - estimatedCu);
+  const pools = confirmedBatches.map((b) => {
+    const cut = Math.min(b.remaining, preDeduct);
+    preDeduct -= cut;
+    return { remaining: b.remaining - cut, expiresAt: b.expiresAt };
+  });
+  // 若存在未确认到期日余额（无硬到期截断），置于末尾按无期限处理
+  const unconfirmedRemainder = Math.max(0, estimatedCu - pools.reduce((sum, b) => sum + b.remaining, 0));
+  if (unconfirmedRemainder > 1e-6) {
+    pools.push({ remaining: unconfirmedRemainder, expiresAt: Number.POSITIVE_INFINITY });
+  }
+
+  let cursorMs = nowMs;
+  let totalHours = 0;
+  let truncated = false;
+  for (const pool of pools) {
+    if (pool.remaining <= 1e-9) continue;
+    if (pool.expiresAt <= cursorMs) {
+      truncated = true;
+      continue;
+    }
+    const maxRunHours = (pool.expiresAt - cursorMs) / 3_600_000;
+    const neededHours = pool.remaining / rate;
+    if (neededHours <= maxRunHours) {
+      totalHours += neededHours;
+      cursorMs += neededHours * 3_600_000;
+    } else {
+      totalHours += maxRunHours;
+      cursorMs = pool.expiresAt;
+      truncated = true;
+    }
+  }
+  return { hours: Math.max(0, totalHours), truncatedByBatchExpiry: truncated };
+}
+
+// 账号账面余额已经反映停卡结算。优先消费后端权威续航与服务端时间戳，但当后端旧观测窗导致续航与本地已知开卡口径明显冲突时按一致口径回算。
 function summarize(
   account: Account,
   active: Node[],
@@ -110,6 +171,7 @@ function summarize(
   const elapsedHours = Math.max(0, elapsedMs) / 3_600_000;
   let consumed = 0;
   let hasStartGap = false;
+  let hasCardStartedAfterObserved = false;
   for (const node of active) {
     if (node.cu_per_hour === 0 && (isFreeZeroCuT4Node(node) || isZeroCuNonGpuNode(node))) continue;
     const { at: started, exact } = nodeStartInfo(node, now);
@@ -130,6 +192,9 @@ function summarize(
       }
       continue;
     }
+    if (started > observedAt) {
+      hasCardStartedAfterObserved = true;
+    }
     consumed += node.cu_per_hour * Math.max(0, now - Math.max(observedAt, started)) / 3_600_000;
   }
 
@@ -142,11 +207,29 @@ function summarize(
   }
 
   if (rate > 0) {
-    if (backendRunway !== null) {
-      result.runwayHours = Math.max(0, backendRunway - elapsedHours);
-    } else if (result.estimated !== null) {
-      const hours = result.estimated / rate;
-      if (Number.isFinite(hours)) result.runwayHours = hours;
+    const adjustedBackendRunway = backendRunway !== null ? Math.max(0, backendRunway - elapsedHours) : null;
+    const localEval =
+      !hasStartGap && result.estimated !== null
+        ? computeBatchAwareRunwayHours(account, result.estimated, rate, now)
+        : null;
+
+    if (adjustedBackendRunway !== null) {
+      // 当已知每张卡的精确开卡起点且预计可用 CU > 0 时，若后端续航为 0（旧余额观测窗夸大在途消耗）
+      // 或新开卡晚于余额观测且后端续航与一致口径差距明显（且非已确认批次到期导致），优先采用一致口径回算续航。
+      const backendZeroConflict = Boolean(localEval && result.estimated! > 0 && adjustedBackendRunway <= 0);
+      const newCardWindowConflict = Boolean(
+        localEval &&
+          hasCardStartedAfterObserved &&
+          !localEval.truncatedByBatchExpiry &&
+          localEval.hours - adjustedBackendRunway > 0.05
+      );
+      if (backendZeroConflict || newCardWindowConflict) {
+        result.runwayHours = localEval!.hours;
+      } else {
+        result.runwayHours = adjustedBackendRunway;
+      }
+    } else if (localEval) {
+      if (Number.isFinite(localEval.hours)) result.runwayHours = localEval.hours;
     }
   }
   return result;

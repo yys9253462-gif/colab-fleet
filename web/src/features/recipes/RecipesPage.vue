@@ -43,7 +43,9 @@ import {
   calcMinVramGbForRacer,
   defaultVramGb,
   isBasaltRecipe,
+  isDeploymentReadyForExperience,
   isVllmRecipe,
+  partitionRecipeDeployments,
   recommendedRacerTiersForVram,
   VRAM_SAFE_FRACTION,
   triggerJsonDownload,
@@ -140,9 +142,35 @@ const busyNodeMap = computed(() => {
   return m;
 });
 
+const isReadyDep = (dep: RecipeDeploymentOut): boolean => {
+  if (typeof isDeploymentReadyForExperience === "function") {
+    return isDeploymentReadyForExperience(dep);
+  }
+  const st = (dep.status || "").trim().toLowerCase();
+  if (st === "ready") return true;
+  if (st === "running" || st === "deployed") {
+    return dep.mode === "simulation" || Boolean((dep.ready_at || "").trim());
+  }
+  return false;
+};
+
 const runningDepsByRecipe = computed(() => {
   const m = new Map<string, RecipeDeploymentOut[]>();
   for (const d of activeDeployments.value) {
+    if (!isReadyDep(d)) continue;
+    const key = d.recipe_id || d.model_name;
+    if (!key) continue;
+    const list = m.get(key) || [];
+    list.push(d);
+    m.set(key, list);
+  }
+  return m;
+});
+
+const startingDepsByRecipe = computed(() => {
+  const m = new Map<string, RecipeDeploymentOut[]>();
+  for (const d of activeDeployments.value) {
+    if (isReadyDep(d)) continue;
     const key = d.recipe_id || d.model_name;
     if (!key) continue;
     const list = m.get(key) || [];
@@ -156,11 +184,25 @@ function getRunningDepsForRecipe(rec: RecipeOut): RecipeDeploymentOut[] {
   return runningDepsByRecipe.value.get(rec.id) || [];
 }
 
+function getStartingDepsForRecipe(rec: RecipeOut): RecipeDeploymentOut[] {
+  return startingDepsByRecipe.value.get(rec.id) || [];
+}
+
+function openProgressRecipe(rec: RecipeOut): void {
+  const starting = getStartingDepsForRecipe(rec);
+  const first = starting[0];
+  if (first) {
+    void router.push({ path: "/deployments", query: { deploymentId: first.id } });
+    return;
+  }
+  void router.push("/deployments");
+}
+
 function openRunningRecipe(rec: RecipeOut): void {
   const running = getRunningDepsForRecipe(rec);
   const first = running[0];
   if (!first) {
-    void router.push("/deployments");
+    openProgressRecipe(rec);
     return;
   }
   const tab = playgroundModality(first.gateway_access?.protocol, first.tuning_protocol, first.model_name);
@@ -172,7 +214,7 @@ function openRunningRecipe(rec: RecipeOut): void {
     nodeId: first.node_id,
     sourceLabel: "模型广场运行中直达"
   });
-  void router.push({ path: "/playground", query: { tab, model: first.model_name } });
+  void router.push({ path: "/playground", query: { tab, model: first.model_name, deploymentId: first.id } });
 }
 
 function guidePriority(node: PoolNodeOut) {
@@ -649,6 +691,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
         :fit-label="getVramFit(rec).label"
         :reference-vram-gb="maxActiveVramGb"
         :running-count="getRunningDepsForRecipe(rec).length"
+        :starting-count="getStartingDepsForRecipe(rec).length"
         :starred="starredSet.has(rec.id)"
         :compared="compareIds.includes(rec.id)"
         :compare-full="compareIds.length >= MAX_COMPARE_MODELS"
@@ -659,6 +702,7 @@ function refreshAfterDeploy(dep: RecipeDeploymentOut, replaced: string[]): void 
         @export="(r) => exportMutation.mutate(r)"
         @deploy="openDeployWizard"
         @open-running="openRunningRecipe"
+        @open-progress="openProgressRecipe"
         @pick-capability="handlePickCapability"
         @race="goRaceForRecipe"
         @edit="(r) => { editingRecipe = r; importInitialTab = 'manual'; importOpen = true; }"

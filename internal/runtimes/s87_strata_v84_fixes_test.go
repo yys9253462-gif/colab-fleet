@@ -353,16 +353,18 @@ with tempfile.TemporaryDirectory() as td:
     qp_on = json.loads(prof_q.read_text(encoding="utf-8"))
     assert "--mtp" in qp_on["args"] and str(q_rt.resolve()) in qp_on["args"] and "--spec" in qp_on["args"] and qp_on["drafting"] == "mtp", qp_on
     assert "--kv" in qp_on["args"] and "int8" in qp_on["args"] and "q8_0" not in qp_on["args"], qp_on["args"]
-    # spec_mode=off -> 彻底关闭，绝不传 --mtp / --spec / --spec-min-p 且 drafting="off"
-    with patch.dict(pns, {"detect_gpu_vram_gb": lambda: 39.59, "detect_available_ram_gb": lambda: 80.0}), patch.dict(os.environ, {
-        "NEXUS_STRATA_INSTALL_META": str(meta_q), "NEXUS_STRATA_MANIFEST_FILE": str(man_q), "NEXUS_STRATA_PROFILE_FILE": str(prof_q),
-        "NEXUS_STRATA_FAMILY": "qwen38", "NEXUS_STRATA_VARIANT": "IQ2_XS", "NEXUS_STRATA_ALIAS": "Qwen3.8-SC117",
-        "NEXUS_STRATA_PORT": "8014", "NEXUS_STRATA_CTX": "32768", "NEXUS_STRATA_KV": "int8", "NEXUS_STRATA_SPEC_MODE": "off",
-        "NEXUS_STRATA_ENGINE_LOG": str(td_p / "q.log"),
-    }):
-        pns["cmd_build_profile"]()
-    qp_off = json.loads(prof_q.read_text(encoding="utf-8"))
-    assert "--mtp" not in qp_off["args"] and "--spec" not in qp_off["args"] and "--spec-min-p" not in qp_off["args"] and qp_off["drafting"] == "off", qp_off
+    # spec_mode=off -> native IQ 索引包受引擎契约限制必须硬拒绝，绝不静默篡改或无 --spec 启动
+    try:
+        with patch.dict(pns, {"detect_gpu_vram_gb": lambda: 39.59, "detect_available_ram_gb": lambda: 80.0}), patch.dict(os.environ, {
+            "NEXUS_STRATA_INSTALL_META": str(meta_q), "NEXUS_STRATA_MANIFEST_FILE": str(man_q), "NEXUS_STRATA_PROFILE_FILE": str(prof_q),
+            "NEXUS_STRATA_FAMILY": "qwen38", "NEXUS_STRATA_VARIANT": "IQ2_XS", "NEXUS_STRATA_ALIAS": "Qwen3.8-SC117",
+            "NEXUS_STRATA_PORT": "8014", "NEXUS_STRATA_CTX": "32768", "NEXUS_STRATA_KV": "int8", "NEXUS_STRATA_SPEC_MODE": "off",
+            "NEXUS_STRATA_ENGINE_LOG": str(td_p / "q.log"),
+        }):
+            pns["cmd_build_profile"]()
+        raise AssertionError("qwen38 native IQ 包传入 spec_mode=off 未被拒绝")
+    except ValueError as e:
+        assert "--spec >= 2" in str(e), e
 
     # 2C. nemochonk KV 归一化：老参数 int8/auto 映射为 q8_0，绝不静默回退 bf16 翻倍显存
     nc_kv_seen = []

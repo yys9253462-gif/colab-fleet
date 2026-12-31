@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -408,12 +409,31 @@ func (s *Service) warnSharedRateDegraded(err error) {
 	}
 }
 
+func (s *Service) rpmNow() time.Time {
+	if s != nil && s.rpmNowFn != nil {
+		return s.rpmNowFn()
+	}
+	return time.Now()
+}
+
+func clampRetryAfterSeconds(wait time.Duration) int {
+	retrySec := int(math.Ceil(wait.Seconds()))
+	if retrySec < 1 {
+		return 1
+	}
+	if retrySec > 60 {
+		return 60
+	}
+	return retrySec
+}
+
 func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 	if limit <= 0 {
 		return true, 0
 	}
+	now := s.rpmNow()
 	if s.sharedRate != nil {
-		nowNano := time.Now().UnixNano()
+		nowNano := now.UnixNano()
 		downUntil := s.sharedRateDownUntil.Load()
 		shouldCall := false
 		isProbe := false
@@ -428,10 +448,20 @@ func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 		}
 		if shouldCall {
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			n, remaining, err := s.sharedRate.IncrWindow(ctx, "gwkey:"+keyID, time.Minute)
+			var allowed bool
+			var remaining time.Duration
+			var err error
+			if sliding, ok := s.sharedRate.(bus.SharedSlidingRateLimiter); ok {
+				// 优先走跨实例原子精确滑动窗口，与进程内环形滑动窗口保持完全一致的准入与 Retry-After 语义。
+				allowed, remaining, err = sliding.AllowSlidingWindow(ctx, "gwkey:"+keyID, limit, time.Minute)
+			} else {
+				var n int64
+				n, remaining, err = s.sharedRate.IncrWindow(ctx, "gwkey:"+keyID, time.Minute)
+				allowed = n <= int64(limit)
+			}
 			cancel()
 			if err != nil {
-				s.sharedRateDownUntil.Store(time.Now().Add(20 * time.Second).UnixNano())
+				s.sharedRateDownUntil.Store(s.rpmNow().Add(20 * time.Second).UnixNano())
 				s.warnSharedRateDegraded(err)
 			} else if isProbe {
 				s.sharedRateDownUntil.Store(0)
@@ -440,15 +470,8 @@ func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 				s.sharedRateProbing.Store(false)
 			}
 			if err == nil {
-				if n > int64(limit) {
-					retrySec := int(math.Ceil(remaining.Seconds()))
-					if retrySec < 1 {
-						retrySec = 1
-					}
-					if retrySec > 60 {
-						retrySec = 60
-					}
-					return false, retrySec
+				if !allowed {
+					return false, clampRetryAfterSeconds(remaining)
 				}
 				return true, 0
 			}
@@ -456,7 +479,6 @@ func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 		}
 	}
 
-	now := time.Now()
 	nowNano := now.UnixNano()
 	cutoffNano := now.Add(-time.Minute).UnixNano()
 
@@ -529,14 +551,7 @@ func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 			s.rpmMu.Unlock()
 		}
 		wait := time.Unix(0, oldestNano).Add(time.Minute).Sub(now)
-		retrySec := int(math.Ceil(wait.Seconds()))
-		if retrySec < 1 {
-			retrySec = 1
-		}
-		if retrySec > 60 {
-			retrySec = 60
-		}
-		return false, retrySec
+		return false, clampRetryAfterSeconds(wait)
 	}
 
 	ring.push(nowNano, limit)

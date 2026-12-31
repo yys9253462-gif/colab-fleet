@@ -1308,16 +1308,11 @@ func normalizeChatHistoryMessages(rawMsgs []any) ([]any, string, string) {
 					out = append(out, downgradeOrphanToolMessage(orphan))
 				}
 			} else {
-				matched, remaining, extras := alignToolResponsesWithPending(group, pending)
-				for _, m := range matched {
+				// 严格按前序 assistant.tool_calls 的原始声明顺序逐槽输出：
+				// 已匹配槽位原位保留真实回执，缺失槽位原位补取消/缺失占位，多余/重复项统一在闭环后降级为孤儿。
+				ordered, extras := alignToolResponsesWithPending(group, pending)
+				for _, m := range ordered {
 					out = append(out, m)
-				}
-				for _, p := range remaining {
-					out = append(out, map[string]any{
-						"role":         "tool",
-						"tool_call_id": p.id,
-						"content":      "[工具调用已取消或未返回结果]",
-					})
 				}
 				for _, ex := range extras {
 					out = append(out, downgradeOrphanToolMessage(ex))
@@ -1490,7 +1485,7 @@ func extractPendingCalls(tcs []any) []pendingToolCall {
 	return out
 }
 
-func alignToolResponsesWithPending(group []map[string]any, pending []pendingToolCall) (matched []map[string]any, remaining []pendingToolCall, extras []map[string]any) {
+func alignToolResponsesWithPending(group []map[string]any, pending []pendingToolCall) (ordered []map[string]any, extras []map[string]any) {
 	knownIDs := make(map[string]struct{}, len(pending))
 	for _, p := range pending {
 		knownIDs[p.id] = struct{}{}
@@ -1556,14 +1551,67 @@ func alignToolResponsesWithPending(group []map[string]any, pending []pendingTool
 		}
 	}
 
+	ordered = make([]map[string]any, 0, len(pending))
 	for idx, p := range pending {
 		if assigned[idx] != nil {
-			matched = append(matched, assigned[idx])
+			ordered = append(ordered, assigned[idx])
 		} else {
-			remaining = append(remaining, p)
+			ordered = append(ordered, map[string]any{
+				"role":         "tool",
+				"tool_call_id": p.id,
+				"content":      "[工具调用已取消或未返回结果]",
+			})
 		}
 	}
-	return matched, remaining, extras
+	return ordered, extras
+}
+
+// buildSimulationToolInput 根据工具参数 schema 生成明确标注演练且符合基本类型契约的合成参数对象：
+// 零参或无必填字段返回空对象 {}，存在必填字段时按声明类型构造最小占位值（不执行真实工具）。
+func buildSimulationToolInput(schema map[string]any) map[string]any {
+	out := map[string]any{}
+	if len(schema) == 0 {
+		return out
+	}
+	rawReq, ok := schema["required"].([]any)
+	if !ok || len(rawReq) == 0 {
+		return out
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, item := range rawReq {
+		fieldName := strings.TrimSpace(asString(item))
+		if fieldName == "" {
+			continue
+		}
+		var fieldSchema map[string]any
+		if props != nil {
+			fieldSchema, _ = props[fieldName].(map[string]any)
+		}
+		out[fieldName] = buildSimulationSchemaValue(fieldSchema)
+	}
+	return out
+}
+
+func buildSimulationSchemaValue(schema map[string]any) any {
+	if schema == nil {
+		return "simulation"
+	}
+	if enumVals, ok := schema["enum"].([]any); ok && len(enumVals) > 0 {
+		return enumVals[0]
+	}
+	typ := strings.ToLower(strings.TrimSpace(asString(schema["type"])))
+	switch typ {
+	case "integer", "number":
+		return 0
+	case "boolean":
+		return false
+	case "array":
+		return []any{}
+	case "object":
+		return map[string]any{}
+	default:
+		return "simulation"
+	}
 }
 
 func downgradeOrphanToolMessage(msg map[string]any) map[string]any {

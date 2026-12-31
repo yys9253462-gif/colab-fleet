@@ -156,6 +156,9 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 	mergedParams := mergeRecipeParams(rec, reqParams)
 	normalizeBasaltDeployParams(rec, mergedParams)
+	if err := validateStrataNativeSpecMode(rec, mergedParams); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
 	syncExplicitServicePort(reqParams, mergedParams)
 	if rawFrames, ok := mergedParams["frames"]; ok && rawFrames != nil {
 		if f, okF := toFloat(rawFrames); okF && f == float64(int(f)) {

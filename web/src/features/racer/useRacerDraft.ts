@@ -152,8 +152,52 @@ function parseQueryList(raw: unknown): string[] {
   return Array.from(new Set(items));
 }
 
+export interface RacerDraftSourceMeta {
+  baseLabel?: string;
+  accountId?: string;
+  accountAlias?: string;
+  gpuTier?: string;
+  parts: string[];
+}
+
+function maskAliasInline(alias: string, privacyMask: boolean): string {
+  if (!privacyMask) return alias;
+  const letters = Array.from(alias);
+  if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
+  return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
+}
+
+const QUOTED_ENTITY_INLINE_RE = /(账号筛选|账号|节点|订阅|主机|自有主机|显卡|独立代理|代理)「([^」]{1,120})」/g;
+
+/** 根据实时录屏隐私开关动态渲染抢卡来源提示条，绝不把未掩码账号别名写死到展示字符串中 */
+export function formatRacerDraftSourceBanner(
+  meta: RacerDraftSourceMeta | null | undefined,
+  privacyMask: boolean
+): string {
+  if (!meta) return "";
+  let baseLabel = "";
+  const alias = (meta.accountAlias || "").trim();
+  const gpuTier = (meta.gpuTier || "").trim();
+  if (alias) {
+    const safeAlias = maskAliasInline(alias, privacyMask);
+    baseLabel = gpuTier ? `账号「${safeAlias}」· ${gpuTier}` : `账号「${safeAlias}」`;
+  } else {
+    const rawBase = (meta.baseLabel || "").trim() || "来源页面快捷直达";
+    baseLabel = privacyMask
+      ? rawBase.replace(QUOTED_ENTITY_INLINE_RE, (full, prefix: string, inner: string) =>
+          inner.includes("****") ? full : `${prefix}「${maskAliasInline(inner, true)}」`
+        )
+      : rawBase;
+  }
+  const parts = Array.isArray(meta.parts) ? meta.parts.filter(Boolean) : [];
+  return parts.length > 0 ? `${baseLabel}（已预填：${parts.join(" · ")}）` : baseLabel;
+}
+
 // 保留当前表单，分别消费跨页草稿和地址栏参数；地区与保活偏好独立持久化。
-export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
+export function useRacerDraft(
+  singleMode: Readonly<Ref<boolean>>,
+  privacyMask?: Readonly<Ref<boolean>>
+) {
   const router = useRouter();
   const route = useRoute();
   const draftStore = useDraftStore();
@@ -162,7 +206,14 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
   const hasSavedRegionCodes = Array.isArray(initialPrefs?.regionCodes);
   const hadSavedNonEmptyRegions = ref(initialRegionCodes.length > 0);
 
-  const draftSourceBanner = ref("");
+  const draftSourceMeta = ref<RacerDraftSourceMeta | null>(null);
+  const draftSourceBanner = computed<string>({
+    get: () => formatRacerDraftSourceBanner(draftSourceMeta.value, Boolean(privacyMask?.value)),
+    set: (val: string) => {
+      const clean = (val || "").trim();
+      draftSourceMeta.value = clean ? { baseLabel: clean, parts: [] } : null;
+    }
+  });
   const singleAccount = ref("");
   const singleGpu = ref("T4-16GB");
   const autoSelectedRegionsDone = ref(hasSavedRegionCodes);
@@ -240,8 +291,13 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
         form.multiRegionEnabled = true;
         parts.push(`探测区域 ${form.regionCodes.join(" / ")}`);
       }
-      const baseLabel = draft.sourceLabel || "来源页面快捷直达";
-      draftSourceBanner.value = parts.length > 0 ? `${baseLabel}（已预填：${parts.join(" · ")}）` : baseLabel;
+      draftSourceMeta.value = {
+        baseLabel: draft.sourceLabel,
+        accountId: draft.sourceAccountId,
+        accountAlias: draft.sourceAccountAlias,
+        gpuTier: draft.sourceGpuTier,
+        parts
+      };
     },
     { immediate: true }
   );
@@ -275,7 +331,10 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
         form.multiRegionEnabled = true;
         parts.push(`探测区域 ${regionList.join(" / ")}`);
       }
-      draftSourceBanner.value = `快捷直达预填完成（${parts.join(" · ")}）`;
+      draftSourceMeta.value = {
+        baseLabel: "快捷直达预填完成",
+        parts
+      };
 
       const cleanQuery = { ...route.query };
       delete cleanQuery.gpu;
@@ -310,6 +369,7 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
     form,
     singleAccount,
     singleGpu,
+    draftSourceMeta,
     draftSourceBanner,
     autoSelectedRegionsDone,
     hadSavedNonEmptyRegions,

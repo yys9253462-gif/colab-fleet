@@ -37,9 +37,35 @@ var (
 )
 
 type audioLaneWaiter struct {
-	kind     string // "tts" | "asr"
-	priority int    // 数值越大优先级越高（短 TTS 首包优先于长 ASR）
-	ready    chan struct{}
+	deploymentKey string // 所属部署标识（缺省按 kind 隔离，杜绝同节点不同部署上限串扰）
+	kind          string // "tts" | "asr"
+	priority      int    // 数值越大优先级越高（短 TTS 首包优先于长 ASR）
+	maxConcurrent int    // 入队时目标部署的有效单路并发上限
+	coresidentMax int    // 入队时目标部署的共卡折减并发上限
+	ready         chan struct{}
+}
+
+func (w *audioLaneWaiter) effectiveLimit(coresident bool) int {
+	if coresident {
+		return min(w.maxConcurrent, w.coresidentMax)
+	}
+	return w.maxConcurrent
+}
+
+type audioDeploymentState struct {
+	kind          string
+	active        int
+	waiters       int
+	maxConcurrent int
+	coresidentMax int
+	queueLimit    int
+}
+
+func (d *audioDeploymentState) effectiveLimit(coresident bool) int {
+	if coresident {
+		return min(d.maxConcurrent, d.coresidentMax)
+	}
+	return d.maxConcurrent
 }
 
 type audioNodeSlot struct {
@@ -49,6 +75,7 @@ type audioNodeSlot struct {
 	activeTTS     int
 	activeASR     int
 	waiters       []*audioLaneWaiter
+	deployments   map[string]*audioDeploymentState
 	maxConcurrent int
 	coresidentMax int
 	queueLimit    int
@@ -57,7 +84,8 @@ type audioNodeSlot struct {
 // audioScheduler 维护单卡/共卡音频调度护栏：
 // 1) 有界并发与有界排队（队列满返回 ErrAudioQueueFull -> 429 + Retry-After）；
 // 2) 自动感知同一物理节点近期同时承接 ASR 与 TTS 流量，收紧共卡并发上限防瞬时 OOM；
-// 3) 共卡争用时优先放行 TTS 首包请求，防止长音频转写把实时语音播报饿死。
+// 3) 按部署维度隔离有效并发上限，清除参数立即回落默认值，禁止高上限部署覆写放宽同节点低上限部署；
+// 4) 共卡争用时优先放行 TTS 首包请求，防止长音频转写把实时语音播报饿死。
 type audioScheduler struct {
 	mu            sync.Mutex
 	nodes         map[string]*audioNodeSlot
@@ -92,13 +120,116 @@ func (a *audioScheduler) getOrCreateLocked(nodeID string) *audioNodeSlot {
 	slot, ok := a.nodes[key]
 	if !ok {
 		slot = &audioNodeSlot{
+			deployments:   make(map[string]*audioDeploymentState),
 			maxConcurrent: a.maxConcurrent,
 			coresidentMax: a.coresidentMax,
 			queueLimit:    a.queueLimit,
 		}
 		a.nodes[key] = slot
+	} else if slot.deployments == nil {
+		slot.deployments = make(map[string]*audioDeploymentState)
 	}
 	return slot
+}
+
+func (a *audioScheduler) resolveEffectiveBounds(configuredMaxConcurrent int) (maxConc, coMax, qLimit int) {
+	if configuredMaxConcurrent <= 0 {
+		return a.maxConcurrent, a.coresidentMax, a.queueLimit
+	}
+	if configuredMaxConcurrent > maxAudioNodeMaxConcurrent {
+		configuredMaxConcurrent = maxAudioNodeMaxConcurrent
+	}
+	maxConc = configuredMaxConcurrent
+	coMax = max(1, configuredMaxConcurrent/2)
+	qLimit = max(a.queueLimit, configuredMaxConcurrent*2)
+	return maxConc, coMax, qLimit
+}
+
+func normalizeAudioDeploymentKey(deploymentKey, kind string) string {
+	depKey := strings.TrimSpace(deploymentKey)
+	if depKey != "" {
+		return depKey
+	}
+	if strings.EqualFold(strings.TrimSpace(kind), "tts") {
+		return "kind:tts"
+	}
+	return "kind:asr"
+}
+
+func (a *audioScheduler) getOrUpdateDeploymentLocked(slot *audioNodeSlot, depKey, kind string, configuredMaxConcurrent int) *audioDeploymentState {
+	maxConc, coMax, qLimit := a.resolveEffectiveBounds(configuredMaxConcurrent)
+	dep, ok := slot.deployments[depKey]
+	if !ok {
+		dep = &audioDeploymentState{kind: kind}
+		slot.deployments[depKey] = dep
+	}
+	dep.kind = kind
+	dep.maxConcurrent = maxConc
+	dep.coresidentMax = coMax
+	dep.queueLimit = qLimit
+	return dep
+}
+
+func (a *audioScheduler) cleanupDeploymentLocked(slot *audioNodeSlot, depKey string) {
+	dep, ok := slot.deployments[depKey]
+	if ok && dep != nil && dep.active == 0 && dep.waiters == 0 {
+		delete(slot.deployments, depKey)
+	}
+}
+
+// canAdmitLocked 同时校验两层保守容量护栏：
+// 1）部署级上限：该部署自身在途数必须低于其有效上限（共驻时取折减上限）；
+// 2）节点总并发/共驻预算：节点总在途数必须低于该目标所允许的有效上限，防止同卡混部或配置缩容时超额放行。
+func (a *audioScheduler) canAdmitLocked(slot *audioNodeSlot, dep *audioDeploymentState, waiter *audioLaneWaiter, coresident bool) bool {
+	if dep == nil {
+		return false
+	}
+	effLimit := dep.effectiveLimit(coresident)
+	if waiter != nil {
+		// 若该部署后续已缩容，已排队项立即服从缩小后的新上限；同时绝不突破入队时自身有效上限。
+		effLimit = min(effLimit, waiter.effectiveLimit(coresident))
+	}
+	if effLimit <= 0 {
+		effLimit = 1
+	}
+	return dep.active < effLimit && slot.active < effLimit
+}
+
+// wakeEligibleLocked 按优先级顺序扫描等待队列，仅放行同时通过部署级上限与节点总并发预算的等待项，
+// 避免单个低上限部署阻塞同卡高上限部署，亦严禁高上限部署放宽低上限部署的串行约束。
+func (a *audioScheduler) wakeEligibleLocked(slot *audioNodeSlot, now time.Time) {
+	coresident := slot.isCoresidentLocked(now)
+	for i := 0; i < len(slot.waiters); {
+		w := slot.waiters[i]
+		dep := slot.deployments[w.deploymentKey]
+		if dep == nil {
+			dep = &audioDeploymentState{
+				kind:          w.kind,
+				maxConcurrent: w.maxConcurrent,
+				coresidentMax: w.coresidentMax,
+				queueLimit:    a.queueLimit,
+			}
+			slot.deployments[w.deploymentKey] = dep
+		}
+		if !a.canAdmitLocked(slot, dep, w, coresident) {
+			i++
+			continue
+		}
+		slot.waiters = append(slot.waiters[:i], slot.waiters[i+1:]...)
+		if dep.waiters > 0 {
+			dep.waiters--
+		}
+		slot.active++
+		dep.active++
+		if w.kind == "tts" {
+			slot.activeTTS++
+		} else {
+			slot.activeASR++
+		}
+		close(w.ready)
+		// 放行后共驻状态可能已变化，刷新后再检查后续等待项。
+		coresident = slot.isCoresidentLocked(now)
+	}
 }
 
 // pruneStale 回收已下线、无在途与排队请求且超出 10 分钟共卡记忆窗口的音频节点槽位，防止长期换卡内存慢漏。
@@ -163,50 +294,60 @@ func resolveAudioTargetMaxConcurrent(t RouteTarget) int {
 }
 
 func (a *audioScheduler) acquire(ctx context.Context, nodeID, kind string, priority int) (release func(), coresident bool, err error) {
-	return a.acquireWithLimit(ctx, nodeID, kind, priority, 0)
+	return a.acquireForDeployment(ctx, nodeID, "", kind, priority, 0)
 }
 
 // acquireWithLimit 按目标部署实际 max_num_seqs 动态扩展单卡并发上限（缺省回退默认 4，最高 16）；
 // 同卡与 ASR 共存时按半折减并继续保持 TTS 首包高优先级防饿死。
 func (a *audioScheduler) acquireWithLimit(ctx context.Context, nodeID, kind string, priority, configuredMaxConcurrent int) (release func(), coresident bool, err error) {
+	return a.acquireForDeployment(ctx, nodeID, "", kind, priority, configuredMaxConcurrent)
+}
+
+// acquireForDeployment 按物理节点与目标部署两层容量护栏申请并发槽位：
+// 清除部署并发参数（configuredMaxConcurrent<=0）时立即恢复调度器默认值与队列上限，
+// 且不同部署各自维护独立上限与等待者约束，严禁高上限部署覆写放宽同节点低上限部署。
+func (a *audioScheduler) acquireForDeployment(ctx context.Context, nodeID, deploymentKey, kind string, priority, configuredMaxConcurrent int) (release func(), coresident bool, err error) {
 	if a == nil {
 		return func() {}, false, nil
 	}
+	depKey := normalizeAudioDeploymentKey(deploymentKey, kind)
 	now := time.Now()
 	a.mu.Lock()
 	slot := a.getOrCreateLocked(nodeID)
-	if configuredMaxConcurrent > 0 {
-		if configuredMaxConcurrent > maxAudioNodeMaxConcurrent {
-			configuredMaxConcurrent = maxAudioNodeMaxConcurrent
-		}
-		slot.maxConcurrent = configuredMaxConcurrent
-		slot.coresidentMax = max(1, configuredMaxConcurrent/2)
-		if wantQueue := configuredMaxConcurrent * 2; wantQueue > slot.queueLimit {
-			slot.queueLimit = wantQueue
-		}
-	}
+	dep := a.getOrUpdateDeploymentLocked(slot, depKey, kind, configuredMaxConcurrent)
 	if kind == "tts" {
 		slot.seenTTSAt = now
 	} else {
 		slot.seenASRAt = now
 	}
 	coresident = slot.isCoresidentLocked(now)
-	limit := slot.effectiveLimitLocked(now)
-	if slot.active < limit && len(slot.waiters) == 0 {
+	// 当无同节点排队项（防插队饿死）且同时满足部署级上限与节点总预算时立即放行。
+	if len(slot.waiters) == 0 && a.canAdmitLocked(slot, dep, nil, coresident) {
 		slot.active++
+		dep.active++
 		if kind == "tts" {
 			slot.activeTTS++
 		} else {
 			slot.activeASR++
 		}
 		a.mu.Unlock()
-		return a.makeRelease(nodeID, kind), coresident, nil
+		return a.makeRelease(nodeID, depKey, kind), coresident, nil
 	}
-	if len(slot.waiters) >= slot.queueLimit {
+	// 队列上限严格服从当前目标部署的有效队列上限，清除配置缩容后立即生效，杜绝只扩不缩。
+	if len(slot.waiters) >= dep.queueLimit || dep.waiters >= dep.queueLimit {
+		a.cleanupDeploymentLocked(slot, depKey)
 		a.mu.Unlock()
 		return nil, coresident, ErrAudioQueueFull
 	}
-	waiter := &audioLaneWaiter{kind: kind, priority: priority, ready: make(chan struct{})}
+	waiter := &audioLaneWaiter{
+		deploymentKey: depKey,
+		kind:          kind,
+		priority:      priority,
+		maxConcurrent: dep.maxConcurrent,
+		coresidentMax: dep.coresidentMax,
+		ready:         make(chan struct{}),
+	}
+	dep.waiters++
 	// 按优先级插入（同优先级 FIFO），确保共卡场景下短 TTS 优先抢占首个空闲槽位
 	inserted := false
 	for idx, existing := range slot.waiters {
@@ -226,23 +367,30 @@ func (a *audioScheduler) acquireWithLimit(ctx context.Context, nodeID, kind stri
 		a.mu.Lock()
 		coresident = slot.isCoresidentLocked(time.Now())
 		a.mu.Unlock()
-		return a.makeRelease(nodeID, kind), coresident, nil
+		return a.makeRelease(nodeID, depKey, kind), coresident, nil
 	case <-ctx.Done():
 		a.mu.Lock()
 		removed := false
 		for idx, w := range slot.waiters {
 			if w == waiter {
 				slot.waiters = append(slot.waiters[:idx], slot.waiters[idx+1:]...)
+				if d := slot.deployments[depKey]; d != nil && d.waiters > 0 {
+					d.waiters--
+				}
 				removed = true
 				break
 			}
+		}
+		if removed {
+			a.cleanupDeploymentLocked(slot, depKey)
+			a.wakeEligibleLocked(slot, time.Now())
 		}
 		a.mu.Unlock()
 		if !removed {
 			// 在取消竞态窗口内已被唤醒并计入 active，立刻归还槽位杜绝泄漏
 			select {
 			case <-waiter.ready:
-				a.makeRelease(nodeID, kind)()
+				a.makeRelease(nodeID, depKey, kind)()
 			default:
 			}
 		}
@@ -250,7 +398,7 @@ func (a *audioScheduler) acquireWithLimit(ctx context.Context, nodeID, kind stri
 	}
 }
 
-func (a *audioScheduler) makeRelease(nodeID, kind string) func() {
+func (a *audioScheduler) makeRelease(nodeID, depKey, kind string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -260,24 +408,17 @@ func (a *audioScheduler) makeRelease(nodeID, kind string) func() {
 			if slot.active > 0 {
 				slot.active--
 			}
+			if dep := slot.deployments[depKey]; dep != nil && dep.active > 0 {
+				dep.active--
+			}
 			if kind == "tts" && slot.activeTTS > 0 {
 				slot.activeTTS--
 			} else if kind != "tts" && slot.activeASR > 0 {
 				slot.activeASR--
 			}
 			now := time.Now()
-			limit := slot.effectiveLimitLocked(now)
-			for slot.active < limit && len(slot.waiters) > 0 {
-				next := slot.waiters[0]
-				slot.waiters = slot.waiters[1:]
-				slot.active++
-				if next.kind == "tts" {
-					slot.activeTTS++
-				} else {
-					slot.activeASR++
-				}
-				close(next.ready)
-			}
+			a.wakeEligibleLocked(slot, now)
+			a.cleanupDeploymentLocked(slot, depKey)
 		})
 	}
 }

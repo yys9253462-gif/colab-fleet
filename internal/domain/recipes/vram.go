@@ -4,6 +4,7 @@ package recipes
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -237,6 +238,12 @@ func validateVRAMMatrixNumbers(req VRAMMatrixRequest) error {
 func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]any {
 	contextKey, quantKey := memoryParamKeys(rec)
 	quantVal := strings.TrimSpace(req.Quantization)
+	if strings.TrimSpace(req.BasaltVariant) != "" && (quantKey == "basalt_variant" || quantVal == "") {
+		quantVal = normalizeBasaltVariant(req.BasaltVariant)
+	}
+	if strings.TrimSpace(req.StrataVariant) != "" && (quantKey == "strata_variant" || quantVal == "") {
+		quantVal = strings.TrimSpace(req.StrataVariant)
+	}
 	if strings.TrimSpace(req.QuantTag) != "" {
 		if quantKey == "quant_tag" || quantVal == "" {
 			quantVal = strings.TrimSpace(req.QuantTag)
@@ -248,6 +255,9 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	}
 	if strings.TrimSpace(req.QuantTag) != "" {
 		params["quant_tag"] = strings.TrimSpace(req.QuantTag)
+	}
+	if strings.TrimSpace(req.StrataVariant) != "" {
+		params["strata_variant"] = strings.TrimSpace(req.StrataVariant)
 	}
 	if req.MaxNumSeqs > 0 {
 		params["max_num_seqs"] = req.MaxNumSeqs
@@ -274,7 +284,11 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 		params["uncensored_lora"] = strings.ToLower(strings.TrimSpace(req.UncensoredLoRA))
 	}
 	if strings.TrimSpace(req.VisionMode) != "" {
-		params["vision_mode"] = strings.ToLower(strings.TrimSpace(req.VisionMode))
+		vm := strings.ToLower(strings.TrimSpace(req.VisionMode))
+		if isBasaltRecipe(rec) {
+			vm = normalizeBasaltVisionMode(vm)
+		}
+		params["vision_mode"] = vm
 	}
 	if strings.TrimSpace(req.LowRAMMode) != "" {
 		params["low_ram_mode"] = strings.ToLower(strings.TrimSpace(req.LowRAMMode))
@@ -289,20 +303,137 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 		params["basalt_ple_io"] = normalizeBasaltPLEIO(req.BasaltPLEIO)
 	}
 	if strings.TrimSpace(req.KVCacheType) != "" {
-		params["kv_cache_type"] = strings.ToLower(strings.TrimSpace(req.KVCacheType))
+		kv := strings.ToLower(strings.TrimSpace(req.KVCacheType))
+		if isBasaltRecipe(rec) {
+			kv = normalizeBasaltKVCache(kv)
+		}
+		params["kv_cache_type"] = kv
 	}
 	if strings.TrimSpace(req.ParallelSlots) != "" {
 		params["parallel_slots"] = strings.TrimSpace(req.ParallelSlots)
 	}
+	if strings.TrimSpace(req.SpecMode) != "" {
+		params["spec_mode"] = strings.ToLower(strings.TrimSpace(req.SpecMode))
+	}
 	return params
+}
+
+// overlayMatrixRequestOnDeployment 将既有部署的生效运行参数作为基线，叠加矩阵请求中显式传入的变更字段，
+// 确保重配预检与 lifecycle.go 原地重配 100% 同源，未修改字段绝不回落到配方默认值。
+func overlayMatrixRequestOnDeployment(req VRAMMatrixRequest, rec RecipeOut, existing map[string]any) VRAMMatrixRequest {
+	if len(existing) == 0 {
+		return req
+	}
+	contextKey, quantKey := memoryParamKeys(rec)
+	if strings.TrimSpace(req.ModelID) == "" {
+		if m := strings.TrimSpace(toString(existing["model_id"])); m != "" {
+			req.ModelID = m
+		}
+	}
+	if req.ContextLength <= 0 && contextKey != "max_num_seqs" {
+		if ctxVal := extractIntParam(existing, nil, contextKey, 0); ctxVal > 0 {
+			req.ContextLength = ctxVal
+		}
+	}
+	if strings.TrimSpace(req.BasaltVariant) == "" {
+		if v := strings.TrimSpace(toString(existing["basalt_variant"])); v != "" {
+			req.BasaltVariant = normalizeBasaltVariant(v)
+		}
+	}
+	if strings.TrimSpace(req.StrataVariant) == "" {
+		if v := strings.TrimSpace(toString(existing["strata_variant"])); v != "" {
+			req.StrataVariant = v
+		}
+	}
+	if strings.TrimSpace(req.QuantTag) == "" {
+		if v := strings.TrimSpace(toString(existing["quant_tag"])); v != "" {
+			req.QuantTag = v
+		}
+	}
+	if strings.TrimSpace(req.Quantization) == "" {
+		switch {
+		case quantKey == "basalt_variant" && strings.TrimSpace(req.BasaltVariant) != "":
+			req.Quantization = strings.TrimSpace(req.BasaltVariant)
+		case quantKey == "strata_variant" && strings.TrimSpace(req.StrataVariant) != "":
+			req.Quantization = strings.TrimSpace(req.StrataVariant)
+		case quantKey == "quant_tag" && strings.TrimSpace(req.QuantTag) != "":
+			req.Quantization = strings.TrimSpace(req.QuantTag)
+		default:
+			if v := strings.TrimSpace(toString(existing[quantKey])); v != "" {
+				req.Quantization = v
+			}
+		}
+	}
+	if req.GPULayers == nil {
+		if raw, ok := existing["gpu_layers"]; ok && raw != nil {
+			if f, okF := toFloat(raw); okF && !isNonFiniteFloat(f) {
+				v := int(f)
+				req.GPULayers = &v
+			}
+		}
+	}
+	if strings.TrimSpace(req.Resolution) == "" {
+		req.Resolution = strings.TrimSpace(toString(existing["resolution"]))
+	}
+	if req.Frames <= 0 {
+		if f := extractIntParam(existing, nil, "frames", 0); f > 0 {
+			req.Frames = f
+		}
+	}
+	if req.MaxNumSeqs <= 0 {
+		if ms := extractIntParam(existing, nil, "max_num_seqs", 0); ms > 0 {
+			req.MaxNumSeqs = ms
+		}
+	}
+	if req.GPUMemoryUtilization <= 0 {
+		if u, ok := parseExplicitVLLMMemUtil(existing, nil); ok {
+			req.GPUMemoryUtilization = u
+		}
+	}
+	if strings.TrimSpace(req.KVCacheDtype) == "" {
+		req.KVCacheDtype = strings.ToLower(strings.TrimSpace(toString(existing["kv_cache_dtype"])))
+	}
+	if strings.TrimSpace(req.KVCacheType) == "" {
+		req.KVCacheType = strings.ToLower(strings.TrimSpace(toString(existing["kv_cache_type"])))
+	}
+	if strings.TrimSpace(req.ParallelSlots) == "" {
+		if ps := strings.TrimSpace(toString(existing["parallel_slots"])); ps != "" {
+			req.ParallelSlots = ps
+		} else if mr := strings.TrimSpace(toString(existing["max_running"])); mr != "" {
+			req.ParallelSlots = mr
+		}
+	}
+	if strings.TrimSpace(req.UncensoredLoRA) == "" {
+		req.UncensoredLoRA = strings.ToLower(strings.TrimSpace(toString(existing["uncensored_lora"])))
+	}
+	if strings.TrimSpace(req.VisionMode) == "" {
+		req.VisionMode = strings.ToLower(strings.TrimSpace(toString(existing["vision_mode"])))
+	}
+	if strings.TrimSpace(req.LowRAMMode) == "" {
+		req.LowRAMMode = strings.ToLower(strings.TrimSpace(toString(existing["low_ram_mode"])))
+	}
+	if strings.TrimSpace(req.BasaltDrafter) == "" {
+		if v := strings.TrimSpace(toString(existing["basalt_drafter"])); v != "" {
+			req.BasaltDrafter = normalizeBasaltDrafter(v)
+		}
+	}
+	if strings.TrimSpace(req.BasaltPLEIO) == "" {
+		if v := strings.TrimSpace(toString(existing["basalt_ple_io"])); v != "" {
+			req.BasaltPLEIO = normalizeBasaltPLEIO(v)
+		}
+	}
+	if strings.TrimSpace(req.SpecMode) == "" {
+		req.SpecMode = strings.ToLower(strings.TrimSpace(toString(existing["spec_mode"])))
+	}
+	return req
 }
 
 // checkGPUArchitectureBlock 统一裁定某显卡架构能否运行目标模型/量化组合（与部署/重配门禁、矩阵与单节点容量同源）：
 // 硬件架构拦截一律不可被 force_override 绕过，返回非空中文阻断原因。
 func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string]any, targetModel string, isVLLMEngine bool, quant string) string {
 	isBasalt := (rec != nil && isBasaltRecipe(*rec)) || strings.Contains(strings.ToLower(strings.TrimSpace(targetModel)), "-basalt")
-	if isBasalt && !supportsBlackwellNVFP4GPU(gpuType) {
-		return fmt.Sprintf("Basalt 引擎仅支持 NVIDIA Blackwell 架构（G4-Blackwell-96GB / sm_120），当前显卡 %s 架构不兼容，不可强制覆盖", gpuType)
+	if isBasalt && !supportsBasaltSM120GPU(gpuType) {
+		return fmt.Sprintf("Basalt 引擎仅支持 NVIDIA SM120/SM121 Blackwell 架构（G4-Blackwell-96GB / RTX PRO 6000 / RTX 50 系列，compute_cap >= 12.0，不支持数据中心 SM100/SM103 如 B100/B200/B300/GB200/GB300/B40），当前显卡 %s 架构不兼容，不可强制覆盖", gpuType)
 	}
 
 	cleanQuant := strings.TrimSpace(quant)
@@ -443,9 +574,14 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			req.ContextLength = defaultCtx
 		}
 		if strings.TrimSpace(req.Quantization) == "" {
-			if strings.TrimSpace(req.QuantTag) != "" {
+			switch {
+			case strings.TrimSpace(req.BasaltVariant) != "":
+				req.Quantization = normalizeBasaltVariant(req.BasaltVariant)
+			case strings.TrimSpace(req.StrataVariant) != "":
+				req.Quantization = strings.TrimSpace(req.StrataVariant)
+			case strings.TrimSpace(req.QuantTag) != "":
 				req.Quantization = strings.TrimSpace(req.QuantTag)
-			} else {
+			default:
 				req.Quantization = defaultQuant
 			}
 		}
@@ -714,24 +850,32 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	}
 }
 
-// EvaluateVRAMMatrixWithRecipe 支持按可选 recipe_id 自动补齐参数量、量化精度、上下文与磁盘占用后再核算六档显存矩阵。
+// EvaluateVRAMMatrixWithRecipe 支持按可选 recipe_id 自动补齐参数量、量化精度、上下文与磁盘占用后再核算六档显存矩阵；
+// 当传入 reconfigure_deployment_id 时，先加载该部署既有生效运行参数作为基线再叠加请求显式字段，与原地重配 100% 同源。
 func (s *Service) EvaluateVRAMMatrixWithRecipe(ctx context.Context, req VRAMMatrixRequest) (VRAMMatrixResponse, error) {
 	if err := validateVRAMMatrixNumbers(req); err != nil {
 		return VRAMMatrixResponse{}, err
 	}
 	req.RecipeID = strings.TrimSpace(req.RecipeID)
 	req.ReconfigureDeploymentID = strings.TrimSpace(req.ReconfigureDeploymentID)
-	if req.RecipeID == "" && req.ReconfigureDeploymentID != "" {
+	var existingDepParams map[string]any
+	if req.ReconfigureDeploymentID != "" {
 		mode := s.currentMode(ctx)
-		var rid string
-		err := s.store.Reader().QueryRowContext(ctx, "SELECT recipe_id FROM recipe_deployments WHERE id = ? AND mode = ?", req.ReconfigureDeploymentID, mode).Scan(&rid)
+		var rid, paramsJSON string
+		err := s.store.Reader().QueryRowContext(ctx, "SELECT recipe_id, COALESCE(params_json, '{}') FROM recipe_deployments WHERE id = ? AND mode = ?", req.ReconfigureDeploymentID, mode).Scan(&rid, &paramsJSON)
 		if errors.Is(err, sql.ErrNoRows) {
 			return VRAMMatrixResponse{}, ErrNotFound
 		}
 		if err != nil {
 			return VRAMMatrixResponse{}, err
 		}
-		req.RecipeID = strings.TrimSpace(rid)
+		rid = strings.TrimSpace(rid)
+		if req.RecipeID == "" {
+			req.RecipeID = rid
+		} else if req.RecipeID != rid {
+			return VRAMMatrixResponse{}, fmt.Errorf("%w: 重配部署与所选配方不匹配", ErrBadRequest)
+		}
+		_ = json.Unmarshal([]byte(paramsJSON), &existingDepParams)
 	}
 	var recipe *RecipeOut
 	if req.RecipeID != "" {
@@ -740,6 +884,9 @@ func (s *Service) EvaluateVRAMMatrixWithRecipe(ctx context.Context, req VRAMMatr
 			return VRAMMatrixResponse{}, err
 		}
 		recipe = &rec
+		if len(existingDepParams) > 0 {
+			req = overlayMatrixRequestOnDeployment(req, rec, existingDepParams)
+		}
 	}
 	resp := evaluateMemoryMatrix(req, recipe)
 	return s.withNodeCapacities(ctx, req, recipe, resp)

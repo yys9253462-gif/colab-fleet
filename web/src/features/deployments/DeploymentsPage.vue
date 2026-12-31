@@ -23,7 +23,7 @@ import DeploymentCard from "./DeploymentCard.vue";
 import OnlineNodesBanner, { type MergedNodeStatus } from "./OnlineNodesBanner.vue";
 const DeployProgressPanel = defineAsyncComponent(lazyModule("DeployProgressPanel", () => import("../recipes/DeployProgressPanel.vue")));
 const TuningReconfigureModal = defineAsyncComponent(lazyModule("TuningReconfigureModal", () => import("./TuningReconfigureModal.vue")));
-import { buildParamBadges, resolveCardTelemetry } from "./deploymentHelpers";
+import { buildParamBadges, resolveCardTelemetry, resolveDeploymentsEmptyState } from "./deploymentHelpers";
 import { isDeploymentKeyPending, sameModel, syncDeploymentKeys } from "./deploymentKeySync";
 import { isExclusivelyLocked, isSshNode } from "../recipes/nodeSource";
 import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";
@@ -357,9 +357,9 @@ const progressId = ref("");
 const progressTarget = computed(() => {
   const dep = deployments.value.find(d => d.id === progressId.value);
   if (!dep) return null;
-  const { id, status, created_at, ready_at, elapsed_seconds, model_name, logs, node_id, node_name, mode } = dep;
+  const { id, status, created_at, ready_at, elapsed_seconds, model_name, logs, node_id, node_name, mode, engine_type } = dep;
   return {
-    deployment: { id, status, created_at, ready_at, elapsed_seconds, model_name, logs, node_id, node_name, mode },
+    deployment: { id, status, created_at, ready_at, elapsed_seconds, model_name, logs, node_id, node_name, mode, engine_type },
     host: hostNodeFor(dep),
     name: dep.recipe_name || model_name,
     nodeName: displayNode(dep),
@@ -474,6 +474,74 @@ const filteredDeployments = computed(() => {
   if (!q) return base;
   return base.filter((d) => `${d.model_name} ${d.recipe_name} ${displayNode(d)} ${d.id}`.toLowerCase().includes(q));
 });
+const unfilteredCurrentTabCount = computed(() => {
+  if (statusFilter.value === "active") return Math.max(totalRunningCount.value, activeDeployments.value.length) + remoteModels.value.length;
+  if (statusFilter.value === "failed") return Math.max(totalFailedCount.value, failedDeployments.value.length);
+  if (statusFilter.value === "ended") return Math.max(totalEndedCount.value, endedDeployments.value.length);
+  return Math.max(totalAllCount.value, allTabDeployments.value.length) + remoteModels.value.length;
+});
+
+const deploymentsEmptyState = computed(() => {
+  const input = {
+    statusFilter: statusFilter.value,
+    searchQuery: debouncedSearch.value,
+    hasRemoteNodes: hasRemoteNodes.value,
+    runningCount: Math.max(totalRunningCount.value, activeDeployments.value.length) + remoteModels.value.length,
+    currentTabUnfilteredCount: unfilteredCurrentTabCount.value
+  };
+  if (typeof resolveDeploymentsEmptyState === "function") {
+    return resolveDeploymentsEmptyState(input);
+  }
+  const cleanSearch = input.searchQuery.trim();
+  if (cleanSearch) {
+    return {
+      isFilteredEmpty: true,
+      title: input.statusFilter === "active" ? "没有匹配的在线模型" : "没有匹配的模型部署记录",
+      description:
+        input.statusFilter === "active" && input.runningCount > 0
+          ? `搜索「${cleanSearch}」未匹配到结果，可清空筛选条件查看全部 ${input.runningCount} 个运行中模型。`
+          : `搜索「${cleanSearch}」未匹配到结果，可清空筛选条件重新查看。`,
+      primaryLabel: "清空筛选条件",
+      primaryAction: "clear-search" as const,
+      secondaryLabel: "前往模型配方广场",
+      secondaryAction: "go-recipes" as const
+    };
+  }
+  return {
+    isFilteredEmpty: false,
+    title: input.statusFilter !== "active" ? "暂无匹配的模型部署记录" : input.hasRemoteNodes ? "本面板暂无运行中的模型" : "当前没有运行中的在线模型",
+    description: input.hasRemoteNodes
+      ? "异地显卡的模型会自动同步，查看和操作原部署请回到原面板。"
+      : "从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。",
+    primaryLabel: "前往模型配方广场",
+    primaryAction: "go-recipes" as const
+  };
+});
+
+function clearSearchFilter(): void {
+  searchQuery.value = "";
+  debouncedSearch.value = "";
+}
+
+function handleEmptyPrimaryAction(): void {
+  const act = deploymentsEmptyState.value.primaryAction;
+  if (act === "clear-search") {
+    clearSearchFilter();
+    return;
+  }
+  if (act === "show-all") {
+    statusFilter.value = "all";
+    return;
+  }
+  void router.push("/recipes");
+}
+
+function handleEmptySecondaryAction(): void {
+  if (deploymentsEmptyState.value.secondaryAction === "go-recipes") {
+    void router.push("/recipes");
+  }
+}
+
 const currentTabTotalCount = computed(() => {
   if (debouncedSearch.value.trim()) return filteredDeployments.value.length;
   if (statusFilter.value === "active") return totalRunningCount.value;
@@ -1067,7 +1135,7 @@ function goPlayground(dep: RecipeDeploymentOut): void {
     apiKey: freshKeyMap[dep.id] || dep.gateway_access?.api_key || undefined,
     sourceLabel: "我的在线模型直达"
   });
-  void router.push({ path: "/playground", query: { tab, model: dep.model_name } });
+  void router.push({ path: "/playground", query: { tab, model: dep.model_name, deploymentId: dep.id } });
 }
 
 function handleNavigateFix(routePath: "/workbench" | "/settings", dep: RecipeDeploymentOut): void {
@@ -1298,12 +1366,12 @@ function refreshAll(): void {
     <EmptyState
       v-else-if="filteredDeployments.length === 0 && !remoteMatches.length"
       illustration="models"
-      :title="statusFilter !== 'active' ? '暂无匹配的模型部署记录' : hasRemoteNodes ? '本面板暂无运行中的模型' : '当前没有运行中的在线模型'"
-      :description="hasRemoteNodes
-        ? '异地显卡的模型会自动同步，查看和操作原部署请回到原面板。'
-        : '从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。'"
-      primary-label="前往模型配方广场"
-      @primary="void router.push('/recipes')"
+      :title="deploymentsEmptyState.title"
+      :description="deploymentsEmptyState.description"
+      :primary-label="deploymentsEmptyState.primaryLabel"
+      :secondary-label="deploymentsEmptyState.secondaryLabel"
+      @primary="handleEmptyPrimaryAction"
+      @secondary="handleEmptySecondaryAction"
     />
 
     <div v-else-if="filteredDeployments.length" class="space-y-4">

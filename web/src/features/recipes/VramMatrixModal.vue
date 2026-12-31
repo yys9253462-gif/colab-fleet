@@ -10,6 +10,7 @@ import {
   formatAdvancedOptionLabel,
   formatQuantLabel,
   isBasaltRecipe,
+  isBasaltSm120Gpu,
   isBlackwellGpu,
   isStrataRecipe,
   isVllmRecipe,
@@ -39,8 +40,12 @@ const emit = defineEmits<{
 const router = useRouter();
 const draftStore = useDraftStore();
 
+function supportsBasaltTier(gpuType?: string | null): boolean {
+  return typeof isBasaltSm120Gpu === "function" ? isBasaltSm120Gpu(gpuType) : isBlackwellGpu(gpuType);
+}
+
 function goRaceForTier(tier: GPUTierEvaluation): void {
-  if (isBasalt.value && !isBlackwellGpu(tier.gpu_type)) return;
+  if (isBasalt.value && !supportsBasaltTier(tier.gpu_type)) return;
   // 按该档位真机物理可用显存减去余量核算实际需求，并按安全系数折算最低物理显存（封顶至单档显存与 128 GB 上限）
   const tierUsable = tier.usable_vram_gb > 0 ? tier.usable_vram_gb : tier.vram_gb;
   const tierRequired =
@@ -104,7 +109,9 @@ const form = reactive({
 });
 
 const recipe = ref<RecipeOut | null>(null);
-const quantParam = computed(() => recipe.value?.extracted_params?.find(p => /quant|basalt_variant/i.test(String(p.key))));
+const quantParam = computed(() =>
+  recipe.value?.extracted_params?.find((p) => /quant|basalt_variant|strata_variant/i.test(String(p.key)))
+);
 const contextParam = computed(() => recipe.value?.extracted_params?.find(p => /context|max_model_len|ctx/i.test(String(p.key))));
 const lowRamParam = computed(() => recipe.value?.extracted_params?.find(p => String(p.key) === "low_ram_mode"));
 const isStrata = computed(() => isStrataRecipe(recipe.value) || (result.value?.required_ram_gb ?? 0) > 0);
@@ -165,7 +172,7 @@ function applyPreset(p: (typeof QUICK_PRESETS)[number]): void {
 }
 
 function isBasaltArchUnsupportedTier(tier: GPUTierEvaluation): boolean {
-  return isBasalt.value && !isBlackwellGpu(tier.gpu_type);
+  return isBasalt.value && !supportsBasaltTier(tier.gpu_type);
 }
 
 function tierStatusMeta(tier: GPUTierEvaluation): {

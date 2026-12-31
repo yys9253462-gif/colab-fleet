@@ -2447,7 +2447,7 @@
         "additionalProperties": false,
         "properties": {
           "consumed_cu": {
-            "description": "当日累计消耗计算单元（CU）",
+            "description": "当日累计净消耗计算单元（CU；真实模式下等于官方已确认净消耗与本地停机暂估/冲回净额之和）",
             "format": "double",
             "type": "number"
           },
@@ -2460,6 +2460,16 @@
             "format": "double",
             "type": "number"
           },
+          "estimated_consumed_cu": {
+            "description": "当日仍属本地停机暂估或估算冲回待官方对账净额（演练模式下为 0）",
+            "format": "double",
+            "type": "number"
+          },
+          "official_consumed_cu": {
+            "description": "当日谷歌官方对账已确认消耗计算单元（演练模式下为 0）",
+            "format": "double",
+            "type": "number"
+          },
           "records_count": {
             "description": "当日流水笔数",
             "format": "int64",
@@ -2469,6 +2479,8 @@
         "required": [
           "date",
           "consumed_cu",
+          "official_consumed_cu",
+          "estimated_consumed_cu",
           "duration_minutes",
           "records_count"
         ],
@@ -4735,6 +4747,10 @@
             "description": "关联账号编号",
             "type": "string"
           },
+          "accounting_category": {
+            "description": "统计口径分类：official_confirmed/local_stop_estimate/estimate_offset/balance_adjustment/simulation",
+            "type": "string"
+          },
           "balance_adjustment_cu": {
             "description": "账号余额调整（带符号的 CU 差额，单独列示）",
             "format": "double",
@@ -4824,6 +4840,10 @@
             "description": "统计生成时间",
             "type": "string"
           },
+          "consumption_basis_note": {
+            "description": "当前统计口径中文说明（明示官方已确认与本地停机估算区分）",
+            "type": "string"
+          },
           "daily_curve": {
             "description": "连续近 N 天每日算力消耗曲线（空日补零）",
             "items": {
@@ -4879,7 +4899,21 @@
             "type": "number"
           },
           "today_consumed_cu": {
-            "description": "今日（UTC）当前口径累计已耗计算单元",
+            "description": "今日（UTC）当前口径累计净已耗计算单元（真实模式下包含官方已确认实扣与本地停机暂估/冲回净额）",
+            "format": "double",
+            "type": "number"
+          },
+          "today_estimated_consumed_cu": {
+            "description": "今日（UTC）仍属本地停机暂估或估算冲回待官方对账部分的净额（演练模式下为 0）",
+            "format": "double",
+            "type": "number"
+          },
+          "today_includes_estimate": {
+            "description": "今日汇总是否包含待官方对账的本地停机暂估或估算冲回差额",
+            "type": "boolean"
+          },
+          "today_official_consumed_cu": {
+            "description": "今日（UTC）谷歌官方对账已确认净消耗计算单元（演练模式下为 0）",
             "format": "double",
             "type": "number"
           },
@@ -4908,6 +4942,9 @@
           "mode",
           "days",
           "today_consumed_cu",
+          "today_official_consumed_cu",
+          "today_estimated_consumed_cu",
+          "today_includes_estimate",
           "window_consumed_cu",
           "total_consumed_cu",
           "live_total_cu",
@@ -10209,6 +10246,14 @@
             "description": "可选生图或视频分辨率（如 1024x1024）",
             "type": "string"
           },
+          "spec_mode": {
+            "description": "可选投机解码模式（auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark）",
+            "type": "string"
+          },
+          "strata_variant": {
+            "description": "可选 Strata 权重量化档位（如 UD-Q6_K/UD-Q8_K_XL）",
+            "type": "string"
+          },
           "uncensored_lora": {
             "description": "可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）",
             "type": "string"
@@ -10335,6 +10380,10 @@
             "format": "double",
             "type": "number"
           },
+          "effective_vram_gb": {
+            "format": "double",
+            "type": "number"
+          },
           "exclusive_gpu": {
             "type": "boolean"
           },
@@ -10346,6 +10395,10 @@
           },
           "node_id": {
             "type": "string"
+          },
+          "nominal_vram_gb": {
+            "format": "double",
+            "type": "number"
           },
           "occupied_vram_gb": {
             "format": "double",
@@ -10380,11 +10433,16 @@
           "total_vram_gb": {
             "format": "double",
             "type": "number"
+          },
+          "vram_measured": {
+            "type": "boolean"
           }
         },
         "required": [
           "node_id",
           "total_vram_gb",
+          "effective_vram_gb",
+          "vram_measured",
           "occupied_vram_gb",
           "replace_occupied_vram_gb",
           "active_deployments",
@@ -18524,6 +18582,16 @@
             }
           },
           {
+            "description": "可选 Strata 权重量化档位",
+            "explode": false,
+            "in": "query",
+            "name": "strata_variant",
+            "schema": {
+              "description": "可选 Strata 权重量化档位",
+              "type": "string"
+            }
+          },
+          {
             "description": "可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）",
             "explode": false,
             "in": "query",
@@ -18554,12 +18622,52 @@
             }
           },
           {
+            "description": "可选 vLLM 键值缓存精度",
+            "explode": false,
+            "in": "query",
+            "name": "kv_cache_dtype",
+            "schema": {
+              "description": "可选 vLLM 键值缓存精度",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选视觉模式（off/on/dynamic）",
+            "explode": false,
+            "in": "query",
+            "name": "vision_mode",
+            "schema": {
+              "description": "可选视觉模式（off/on/dynamic）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选低内存模式（auto/on/off）",
+            "explode": false,
+            "in": "query",
+            "name": "low_ram_mode",
+            "schema": {
+              "description": "可选低内存模式（auto/on/off）",
+              "type": "string"
+            }
+          },
+          {
             "description": "可选并发推理路数",
             "explode": false,
             "in": "query",
             "name": "parallel_slots",
             "schema": {
               "description": "可选并发推理路数",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选投机解码模式",
+            "explode": false,
+            "in": "query",
+            "name": "spec_mode",
+            "schema": {
+              "description": "可选投机解码模式",
               "type": "string"
             }
           }

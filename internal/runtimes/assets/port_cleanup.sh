@@ -265,6 +265,9 @@ __NEXUS_SHM_CLEAN__
     "${NEXUS_RUN_DIR}/nexus_strata_install_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_strata_ready_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_strata_engine_${NEXUS_CLEAN_PORT}.log" \
+    "${NEXUS_RUN_DIR}/nexus_strata_attempt_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_strata_stage_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_strata_exit_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/nexus_basalt_path_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/nexus_basalt_config_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_basalt_manifest_${NEXUS_CLEAN_PORT}.json" \

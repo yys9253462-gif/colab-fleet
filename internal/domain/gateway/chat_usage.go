@@ -53,17 +53,21 @@ func reportedChatCounts(usage map[string]any) (int, int) {
 }
 
 // streamUsageTracker 统一 OpenAI 与 Anthropic 双协议流式用量合并与回退估算：
-// 1）保留上游在流尾（之后再无输出帧）明确返回的精确 0；
-// 2）若上游仅在中间帧报 completion_tokens:0 占位，而后续帧又实际吐出了新文本/工具（lastOutputFrame > compObservedFrame），自动回退字符估算。
+// 1）保留上游在流尾（之后再无输出帧）明确返回的精确值（含精确 0 与精确正值）；
+// 2）若上游在中途帧上报了 completion_tokens（不论为 0 或正值），但后续帧仍继续吐出新文本/思考/工具增量
+//    且流尾未给出更新的最终用量（lastOutputFrame > compObservedFrame），绝不把陈旧中途值当最终用量，
+//    保留已观测下界并与输出字符估算取非递减最大估算值，同时记录用量来源语义。
 type streamUsageTracker struct {
-	prompt            int
-	comp              int
-	hasDirectPrompt   bool
-	hasDirectComp     bool
-	hasResolvedPrompt bool
-	hasResolvedComp   bool
-	compObservedFrame int
-	lastOutputFrame   int
+	prompt                 int
+	comp                   int
+	hasDirectPrompt        bool
+	hasDirectComp          bool
+	hasResolvedPrompt      bool
+	hasResolvedComp        bool
+	compObservedFrame      int
+	lastOutputFrame        int
+	compSource             string // "provider_final" | "estimated_after_stale_midstream" | "estimated_missing"
+	observedCompLowerBound int
 }
 
 func newStreamUsageTracker(initialPrompt int) streamUsageTracker {
@@ -91,14 +95,17 @@ func (u *streamUsageTracker) observe(usage map[string]any, frameSeq int) {
 		u.hasResolvedPrompt = true
 	}
 	if ct >= 0 {
-		u.comp = ct
-		u.hasDirectComp = true
-		u.hasResolvedComp = true
-		u.compObservedFrame = frameSeq
+		// 对累计输出词元保持非递减，防止上游乱序/尾帧陈旧低值覆写先前已观测的更高下界。
+		if !u.hasDirectComp || ct >= u.comp {
+			u.comp = ct
+			u.hasDirectComp = true
+			u.hasResolvedComp = true
+			u.compObservedFrame = frameSeq
+		}
 	}
 	if ct < 0 && total >= 0 && u.hasResolvedPrompt && total >= u.prompt {
 		derived := total - u.prompt
-		if !u.hasDirectComp || derived > u.comp {
+		if !u.hasDirectComp || derived >= u.comp {
 			u.comp = derived
 			u.hasResolvedComp = true
 			u.compObservedFrame = frameSeq
@@ -112,21 +119,41 @@ func (u *streamUsageTracker) observe(usage map[string]any, frameSeq int) {
 	}
 }
 
-func (u *streamUsageTracker) resolve(origPayload map[string]any, accRunes int) (int, int) {
-	prompt := u.prompt
+// resolveDetailed 返回汇总后的输入/输出词元、输出用量来源标记及已观测下界。
+func (u *streamUsageTracker) resolveDetailed(origPayload map[string]any, accRunes int) (prompt int, comp int, source string, lowerBound int) {
+	prompt = u.prompt
 	if !u.hasResolvedPrompt && prompt < 0 {
 		prompt = estimateChatPromptTokens(origPayload)
 	}
-	comp := u.comp
-	staleMidStreamZero := u.hasResolvedComp && comp == 0 && accRunes > 0 && u.lastOutputFrame > u.compObservedFrame
-	if !u.hasResolvedComp || comp < 0 || staleMidStreamZero {
+	comp = u.comp
+	staleMidStream := u.hasResolvedComp && accRunes > 0 && u.lastOutputFrame > u.compObservedFrame
+	switch {
+	case !u.hasResolvedComp || comp < 0:
+		source = "estimated_missing"
 		if accRunes > 0 {
 			comp = max(1, (accRunes+2)/3)
 		} else {
 			comp = 0
 		}
+	case staleMidStream:
+		// 中途出现 completion_tokens（包括 0 与正值）后仍有后续输出且未收到新终态 usage：
+		// 保留已观测值作为可信下界，并与当前累计输出字符估算取较大值。
+		source = "estimated_after_stale_midstream"
+		lowerBound = max(0, comp)
+		est := max(1, (accRunes+2)/3)
+		comp = max(lowerBound, est)
+	default:
+		source = "provider_final"
+		lowerBound = max(0, comp)
 	}
-	return max(0, prompt), max(0, comp)
+	u.compSource = source
+	u.observedCompLowerBound = lowerBound
+	return max(0, prompt), max(0, comp), source, lowerBound
+}
+
+func (u *streamUsageTracker) resolve(origPayload map[string]any, accRunes int) (int, int) {
+	prompt, comp, _, _ := u.resolveDetailed(origPayload, accRunes)
+	return prompt, comp
 }
 
 func unaryChatUsage(request, response map[string]any) (int, int) {

@@ -31,7 +31,7 @@ type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
 const props = defineProps<{
-  deployment: Pick<RecipeDeploymentOut, "id" | "status" | "created_at" | "ready_at" | "elapsed_seconds" | "model_name" | "logs" | "mode" | "node_id" | "node_name">;
+  deployment: Pick<RecipeDeploymentOut, "id" | "status" | "created_at" | "ready_at" | "elapsed_seconds" | "model_name" | "logs" | "mode" | "node_id" | "node_name"> & { engine_type?: string | null };
   hostNode?: PoolNodeOut | null;
   protocol: string;
   liveStatus?: LiveStatus | null;
@@ -80,7 +80,12 @@ const isFailed = computed(() => isDeploymentFailure(props.deployment.status, liv
 // 实时根据日志与状态生成中文排障诊断卡（就绪后不再显示）
 const diagnosis = computed(() => {
   if (isReady.value || isStopped.value || waitingForProbe.value) return null;
-  return diagnoseDeploymentLogs(logLines.value, isFailed.value ? "failed" : liveStatus.value?.stage, CONTEXT_PRESETS);
+  return diagnoseDeploymentLogs(
+    logLines.value,
+    isFailed.value ? "failed" : liveStatus.value?.stage,
+    CONTEXT_PRESETS,
+    { engineType: props.deployment.engine_type }
+  );
 });
 const failureTailLines = computed<string[]>(() => (isFailed.value ? diagnosis.value?.remoteTailLines ?? [] : []));
 const failureTailPlainText = computed(() => failureTailLines.value.join("\n"));

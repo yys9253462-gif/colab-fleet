@@ -129,7 +129,8 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		}
 	}
 	expectedLog := expectedLogFileForDeployment(dep, port)
-	semanticProbe := speedEngine == string(catalog.EngineLlamaServer) && s.semanticProbeDue(dep.ID, dep.Status, nowTime)
+	semanticSupported := speedEngine == string(catalog.EngineLlamaServer) || speedEngine == string(catalog.EngineStrata) || speedEngine == "strata-q4-lite"
+	semanticProbe := semanticSupported && s.semanticProbeDue(dep.ID, dep.Status, nowTime)
 	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
 		Port:            port,
 		HealthPath:      healthPath,
@@ -199,9 +200,13 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 				nextStatus = "failed"
 			}
 		case isOnlineStatus && stage != "unknown":
-			// 满载推流/长推理时端口探活可能偶发超时（HTTP 000）或繁忙（非 200）；只要远端进程仍存活，连续未响应满 3 次前绝不降级路由状态
-			// 若端口已返回 HTTP 200 但未报告目标模型身份（unidentified service），仍按安全防线切回 starting 等待身份确认
-			if parsed.ProcessAlive && parsed.HTTPCode != 200 {
+			// 引擎明确进入崩溃重载（HTTP 503 或语义探活报告 reloading）时立即切回 starting 隔离旧就绪态，绝不继续按可用放行；
+			// 其余满载推流/长推理偶发超时（HTTP 000）或普通非 200 且进程仍存活时，保持连续 3 次防抖策略。
+			if parsed.HTTPCode == 503 || (parsed.SemanticStatus == "skip" && strings.EqualFold(parsed.SemanticReason, "reloading")) {
+				shouldResetFails = true
+				shouldResetSemanticFails = true
+				nextStatus = "starting"
+			} else if parsed.ProcessAlive && parsed.HTTPCode != 200 {
 				deferFailDecision = true
 			} else {
 				shouldResetFails = true
@@ -633,6 +638,9 @@ func classifyLiveStage(p LiveProbeParsed, expectedModel string, customEngine boo
 					if p.SemanticStatus == "fail" {
 						return "failed", "推理语义异常", false, semanticFailureHint(p)
 					}
+					if p.SemanticStatus == "skip" && strings.EqualFold(p.SemanticReason, "reloading") {
+						return "loading", "引擎重载中", false, "检测到推理引擎正在自动重载恢复中，暂不可用，请稍候完成就绪校验。"
+					}
 					return "ready", "已就绪", true, fmt.Sprintf("端口已报告目标模型「%s」。", expectedModel)
 				}
 			}
@@ -691,11 +699,11 @@ const (
 )
 
 // isDefinitiveSemanticCrash 判断语义探活失败原因是否属于确凿不可自愈的推理引擎或数值崩塌。
-// 确凿崩溃（peg_native_500 / nan_logits / nan_collapse / degenerate_repeat / garbage_repeat）立即拦截；
+// 确凿崩溃（peg_native_500 / nan_logits / nan_collapse / degenerate_repeat / garbage_repeat / resident_bf16_error / prefill_400）立即拦截；
 // 一般性瞬时错误（http_500 / empty_output / embedded_error / invalid_json）在运行态受连续失败耐受保护防误杀。
 func isDefinitiveSemanticCrash(reason string) bool {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "peg_native_500", "nan_logits", "nan_collapse", "degenerate_repeat", "garbage_repeat":
+	case "peg_native_500", "nan_logits", "nan_collapse", "degenerate_repeat", "garbage_repeat", "resident_bf16_error", "prefill_400":
 		return true
 	default:
 		return false
@@ -741,15 +749,17 @@ var (
 	semanticProbeLast = make(map[semanticProbeKey]time.Time)
 )
 
-// semanticProbeDue 控制 llama-server 语义探活触发频率：启动就绪门禁阶段或已有待复检瞬时失败时实时放行，在线健康态按 120 秒低频抽检以防干扰业务槽位。
+// semanticProbeDue 控制 llama-server 与 Strata 语义探活触发频率：启动就绪门禁阶段或已有待复检瞬时失败时实时放行，在线健康态按 120 秒低频抽检以防干扰业务槽位。
 func (s *Service) semanticProbeDue(depID, status string, now time.Time) bool {
-	if status != "running" && status != "deployed" {
-		return true
-	}
 	pendingRecheck := s.peekSemanticFailure(depID) > 0
 	key := semanticProbeKey{svc: s, depID: depID}
 	semanticProbeMu.Lock()
 	defer semanticProbeMu.Unlock()
+	if status != "running" && status != "deployed" {
+		// 启动就绪门禁实时放行并记录时间戳，防止首检刚过且立即转入 running 态时紧接着重复触发第二条短推理。
+		semanticProbeLast[key] = now
+		return true
+	}
 	if !pendingRecheck {
 		if last, ok := semanticProbeLast[key]; ok && now.Sub(last) < semanticProbeCooldown {
 			return false
@@ -788,6 +798,16 @@ func parseSemanticProbeLine(raw string, out *LiveProbeParsed) {
 func semanticFailureHint(p LiveProbeParsed) string {
 	detail := strings.TrimSpace(p.SemanticDetail)
 	switch p.SemanticReason {
+	case "resident_bf16_error":
+		if detail != "" {
+			return fmt.Sprintf("推理语义探活失败（Strata 驻留 BF16 权重契约错误）：%s。节点虽响应 /health 但首条短推理预填充报 HTTP 400，请确认 STRATA_HC_Q8=0 与索引包完整性后重建部署。", detail)
+		}
+		return "推理语义探活失败（Strata 驻留 BF16 权重契约错误）：节点虽响应 /health 但首条短推理预填充报 HTTP 400，请确认 STRATA_HC_Q8=0 后重建部署。"
+	case "prefill_400":
+		if detail != "" {
+			return fmt.Sprintf("推理语义探活失败（短推理预填充 HTTP 400）：%s。节点虽响应健康检查但无法完成真实对话推理，请检查引擎日志。", detail)
+		}
+		return "推理语义探活失败（短推理预填充 HTTP 400）：节点虽响应健康检查但无法完成真实对话推理，请检查引擎日志。"
 	case "peg_native_500":
 		if detail != "" {
 			return fmt.Sprintf("推理语义探活失败（peg-native HTTP 500 崩塌）：%s。节点虽响应 /v1/models 但推理已异常，建议重建部署或调整推理格式。", detail)

@@ -355,8 +355,12 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
   }
   if (isFreeZeroCuT4Node(node)) {
     parts.push("免费 T4（零计算单元）");
-  } else {
+  } else if (typeof node.cu_per_hour === "number" && Number.isFinite(node.cu_per_hour) && node.cu_per_hour > 0) {
     parts.push(formatCuRate(node.cu_per_hour));
+  } else if (typeof node.cu_per_hour === "number" && Number.isFinite(node.cu_per_hour) && node.cu_per_hour === 0) {
+    parts.push(formatCuRate(0));
+  } else {
+    parts.push("费率待核实");
   }
   if (!isDiscoveredCloud(node)) parts.push(`闲置 ${formatDuration(node.idle_seconds)}`);
   if (node.ssh_host) {

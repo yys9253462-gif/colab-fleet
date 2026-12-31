@@ -47,10 +47,12 @@ type VRAMMatrixRequest struct {
 	VisionMode              string  `json:"vision_mode,omitempty" doc:"可选多模态视觉看图开关（vLLM 支持 off/on，Basalt 支持 off/dynamic 且兼容 on）"`
 	LowRAMMode              string  `json:"low_ram_mode,omitempty" doc:"可选 Strata 低内存专家映射模式（auto/on/off）"`
 	BasaltVariant           string  `json:"basalt_variant,omitempty" doc:"可选 Basalt 权重档位（NVFP4/MXFP8）"`
+	StrataVariant           string  `json:"strata_variant,omitempty" doc:"可选 Strata 权重量化档位（如 UD-Q6_K/UD-Q8_K_XL）"`
 	BasaltDrafter           string  `json:"basalt_drafter,omitempty" doc:"可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）"`
 	BasaltPLEIO             string  `json:"basalt_ple_io,omitempty" doc:"可选 Basalt PLE 词表读取模式（ram/direct）"`
 	KVCacheType             string  `json:"kv_cache_type,omitempty" doc:"可选 KV 缓存量化精度（如 int8/fp16/nvfp4/q8_0_q4_0）"`
 	ParallelSlots           string  `json:"parallel_slots,omitempty" doc:"可选并发推理路数（如 1/2/4/8）"`
+	SpecMode                string  `json:"spec_mode,omitempty" doc:"可选投机解码模式（auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark）"`
 }
 
 // DiskBreakdown 描述多组件推理引擎（如 Strata）的磁盘空间分项明细（单位 GB）。

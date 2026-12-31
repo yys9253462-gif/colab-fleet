@@ -240,10 +240,17 @@ export function lookupBasaltVariantSpec(variant?: string | null): BasaltVariantS
   return null;
 }
 
-/** 计算 Basalt 变体在不同上下文、并发槽位与 PLE 挂载策略下的精确显存预算 */
+/** 计算 Basalt 变体在不同上下文、并发槽位、KV 缓存精度、视觉开关与 PLE 挂载策略下的精确显存预算 */
 export function estimateBasaltVramBudget(
   variant?: string | null,
-  options: { ctxSize?: number; parallelSlots?: number; pleIo?: string | null } = {}
+  options: {
+    ctxSize?: number;
+    parallelSlots?: number;
+    pleIo?: string | null;
+    kvCacheType?: string | null;
+    visionMode?: string | null;
+    drafter?: string | null;
+  } = {}
 ): {
   variant: "NVFP4" | "MXFP8";
   weightsGb: number;
@@ -256,16 +263,24 @@ export function estimateBasaltVramBudget(
   const ctx = Math.max(8192, Number(options.ctxSize) || 131072);
   const slots = Math.max(1, Math.min(16, Math.round(Number(options.parallelSlots) || 4)));
   const pleIo = (options.pleIo || "ram").trim().toLowerCase();
-  // 基线配置（131072 上下文、int8 KV、4 并发槽位）对齐规范值：NVFP4 36.0 GiB（含 3.98 GiB KV+运行时），MXFP8 62.0 GiB
-  // Basalt v0.12.0 官方 ple-io 仅支持 ram（锁内存极速）与 direct（SSD 4KiB 直读），均不额外占用显存
+  const kvType = (options.kvCacheType || "int8").trim().toLowerCase();
+  const visionMode = (options.visionMode || "off").trim().toLowerCase();
+  const drafter = (options.drafter || "dflash2").trim().toLowerCase();
+
+  // 基线配置（131072 上下文、int8 KV、4 并发槽位、vision off、dflash2）严格对齐规范值：
+  // NVFP4 36.0 GiB（含 3.98 GiB KV+运行时），MXFP8 62.0 GiB
   const baseOverheadGb = Math.round((spec.estimatedVramGb - spec.weightsGb) * 100) / 100;
-  const kvScale = (ctx / 131072) * (0.55 + 0.45 * (slots / 4));
+  const kvTypeFactor = kvType === "fp16" || kvType === "bf16" ? 2.0 : kvType === "nvfp4" || kvType === "fp4" ? 0.55 : 1.0;
+  const kvScale = (ctx / 131072) * (0.55 + 0.45 * (slots / 4)) * kvTypeFactor;
   const kvAndRuntimeGb = Math.max(1.8, Math.round((1.4 + Math.max(0, baseOverheadGb - 1.4) * kvScale) * 100) / 100);
+  const visionExtraGb = visionMode === "dynamic" || visionMode === "on" ? 1.1 : 0;
+  const drafterDeltaGb = drafter === "off" ? -0.6 : 0;
+  const effectiveWeightsGb = Math.max(1.0, Math.round((spec.weightsGb + visionExtraGb + drafterDeltaGb) * 100) / 100);
   const pleVramGb = pleIo === "direct" || pleIo === "ram" ? 0 : 0;
-  const totalVramGb = Math.round((spec.weightsGb + kvAndRuntimeGb + pleVramGb) * 100) / 100;
+  const totalVramGb = Math.round((effectiveWeightsGb + kvAndRuntimeGb + pleVramGb) * 100) / 100;
   return {
     variant: spec.variant,
-    weightsGb: spec.weightsGb,
+    weightsGb: effectiveWeightsGb,
     kvAndRuntimeGb,
     pleVramGb,
     totalVramGb,
@@ -764,7 +779,91 @@ export function isBelowSM80Gpu(gpu?: string | null): boolean {
   return /\b(T4|V100|P100|P40|P4|K80|M60|TITAN\s+RTX|GTX\s*1\d{3}|RTX\s*20\d{2}|QUADRO\s+RTX\s*[4568]000)\b|^T4[-_/]|^V100[-_/]|^P100[-_/]/.test(upper);
 }
 
-/** 识别显卡是否属于 NVIDIA Blackwell 架构（含 G4-Blackwell-96GB / B200 / RTX 50 系列 / sm_120，仅该架构支持 Basalt 与原生 NVFP4） */
+export interface AuthoritativeNodeVram {
+  /** 用于安全门禁与容量条的权威有效可用显存（GiB） */
+  effectiveVramGb: number;
+  /** 原始上报或规格标称显存（GiB） */
+  rawTotalVramGb: number;
+  /** 是否已完成物理探针实测；false 表示暂按保守有效容量核算，待实测确认 */
+  observed: boolean;
+}
+
+/**
+ * 统一核算节点的权威有效可用显存（消除云卡名义容量 24.0 GB 与实测 22.49 GB 往返导致的绿灯翻红灯）：
+ * 1. 优先消费后端矩阵显式返回的 effective_vram_gb；
+ * 2. 若后端暂未下发 effective_vram_gb，则对非自有主机（云端卡）按 CANONICAL_GPU_VRAM_TIERS 保守收敛（如 L4 22.49 GB），
+ *    若物理实测值低于规范上限则取更保守的实测值；
+ * 3. 同时明确标记 observed，未取得物理实测时在 UI 中标注「待实测确认」。
+ */
+export function resolveAuthoritativeNodeVram(
+  node?: {
+    gpu_type?: string | null;
+    source_type?: string | null;
+    vram_total_gb?: number | null;
+    vram_observed?: boolean | null;
+    vram_measured?: boolean | null;
+  } | null,
+  cap?: (Partial<VRAMNodeCapacity> & {
+    effective_vram_gb?: number | null;
+    nominal_vram_gb?: number | null;
+    vram_observed?: boolean | null;
+    vram_measured?: boolean | null;
+  }) | null
+): AuthoritativeNodeVram {
+  const capRawTotal = Number(cap?.total_vram_gb ?? 0);
+  const nodeRawTotal = Number(node?.vram_total_gb ?? 0);
+  const rawTotalVramGb =
+    Number.isFinite(capRawTotal) && capRawTotal > 0
+      ? capRawTotal
+      : Number.isFinite(nodeRawTotal) && nodeRawTotal > 0
+      ? nodeRawTotal
+      : 0;
+
+  const capEffective = Number(cap?.effective_vram_gb ?? 0);
+  const isSsh = (node?.source_type || "").trim().toLowerCase() === "ssh";
+  const spec = !isSsh ? lookupCanonicalGpuTier(node?.gpu_type) : undefined;
+
+  let effectiveVramGb = 0;
+  if (Number.isFinite(capEffective) && capEffective > 0) {
+    effectiveVramGb = capEffective;
+    // 若本地实测值严格低于规范/汇报值且为正，取更保守者
+    if (rawTotalVramGb > 0 && rawTotalVramGb < effectiveVramGb) {
+      effectiveVramGb = rawTotalVramGb;
+    }
+  } else if (spec && spec.usableVramGb > 0) {
+    // 云端协作卡在名义规格（如 L4 24.0 GB）与实测（22.49 GB）之间一律按保守有效容量核算
+    effectiveVramGb =
+      rawTotalVramGb > 0 && rawTotalVramGb <= spec.usableVramGb ? rawTotalVramGb : spec.usableVramGb;
+  } else {
+    effectiveVramGb = rawTotalVramGb > 0 ? rawTotalVramGb : (lookupCanonicalGpuTier(node?.gpu_type)?.usableVramGb ?? 0);
+  }
+
+  let observed: boolean;
+  if (typeof cap?.vram_measured === "boolean") {
+    observed = cap.vram_measured;
+  } else if (typeof cap?.vram_observed === "boolean") {
+    observed = cap.vram_observed;
+  } else if (typeof node?.vram_measured === "boolean") {
+    observed = node.vram_measured;
+  } else if (typeof node?.vram_observed === "boolean") {
+    observed = node.vram_observed;
+  } else if (isSsh) {
+    observed = rawTotalVramGb > 0;
+  } else if (spec && spec.usableVramGb > 0) {
+    // 云端卡若仍是名义标称整数（高于真机可用上限），说明尚未经探针物理实测
+    observed = rawTotalVramGb > 0 && rawTotalVramGb <= spec.usableVramGb + 0.05;
+  } else {
+    observed = rawTotalVramGb > 0;
+  }
+
+  return {
+    effectiveVramGb: Math.round(Math.max(0, effectiveVramGb) * 100) / 100,
+    rawTotalVramGb: Math.round(Math.max(0, rawTotalVramGb) * 100) / 100,
+    observed
+  };
+}
+
+/** 识别显卡是否属于广义 NVIDIA Blackwell 架构家族（含数据中心 B200/B300/GB200/GB300 与桌面/工作站 G4/RTX 50，供通用 NVFP4 判断） */
 export function isBlackwellGpu(gpu?: string | null): boolean {
   const name = gpu?.trim().toUpperCase().replace(/^NVIDIA\s+/, "") || "";
   if (!name) return false;
@@ -774,22 +873,84 @@ export function isBlackwellGpu(gpu?: string | null): boolean {
   ) {
     return true;
   }
-  return /\bG4\b|^G4[-_/]|\b(?:G?B(?:100|200|300))\b|\bRTX\s*50\d{2}\b|\bRTX\s*50\b|\bSM_?12[01]\b/.test(name);
+  return /\bG4\b|^G4[-_/]|\b(?:G?B(?:100|200|300)|B40)\b|\bRTX\s*50\d{2}\b|\bRTX\s*50\b|\bSM_?12[01]\b/.test(name);
 }
 
-/** 校验目标节点显卡是否满足 Basalt 引擎的 Blackwell 硬门槛（非 Blackwell 一律硬拦截且不可强制覆盖） */
+/** 识别数据中心 Blackwell（SM100 / SM103：B100 / B200 / B300 / GB200 / GB300 / B40），其计算能力为 10.0/10.3，不满足 Basalt >= 12.0 门槛 */
+const DATACENTER_BLACKWELL_SM100_RE = /\b(?:G?B(?:100|200|300)|B40|SM_?10[03])\b/i;
+
+/** 严格识别满足 Basalt v0.12.0 硬门槛（SM120 / SM121，计算能力 >= 12.0）的目标显卡，绝不把裸泛词 Blackwell 或 B100/B200/B300/GB200/GB300/B40 当成 SM120 放行 */
+export function isBasaltSm120Gpu(gpu?: string | null, computeCapability?: number | null): boolean {
+  if (typeof computeCapability === "number" && Number.isFinite(computeCapability) && computeCapability > 0) {
+    return computeCapability >= 12.0;
+  }
+  const name = gpu?.trim().toUpperCase().replace(/^NVIDIA\s+/, "") || "";
+  if (!name) return false;
+  // 先显式拦截数据中心 Blackwell SM100/103（即使名字里带有 Blackwell 字样也必须拒绝）
+  if (DATACENTER_BLACKWELL_SM100_RE.test(name)) return false;
+  // 仅放行明确的 SM120 / SM121 型号：G4 / RTX PRO 6000 / RTX 50xx / SM120 / SM121 / DGX Spark / GB10
+  return (
+    name === "G4" ||
+    name === "G4-BLACKWELL-96GB" ||
+    /\bG4\b|^G4[-_/]/.test(name) ||
+    /\bRTX\s+PRO\s+6000\b/.test(name) ||
+    /\bRTX\s*50(?:90|80|70|60|50|\d{2})\b/.test(name) ||
+    /\bRTX\s*50\b/.test(name) ||
+    /\bSM_?12[01]\b/.test(name) ||
+    /\b(?:GB10|DGX\s*SPARK)\b/.test(name)
+  );
+}
+
+const BASALT_DATACENTER_BLACKWELL_BLOCK_REASON =
+  "Basalt 引擎依赖 NVIDIA Blackwell 架构（sm_120 / 算力 ≥ 12.0），数据中心卡 B100/B200/B300/GB200/GB300/B40 为 SM100/SM103（算力 10.0/10.3），当前显卡不兼容且不可强制覆盖";
+
+const BASALT_UNKNOWN_GPU_BLOCK_REASON =
+  "未能确认目标显卡计算架构，Basalt 引擎依赖 NVIDIA Blackwell 架构（sm_120 / 算力 ≥ 12.0），仅支持 G4-Blackwell-96GB、RTX PRO 6000 或 RTX 50 系列，当前不可强制覆盖";
+
+/** 校验目标节点显卡是否满足 Basalt 引擎的 SM120（算力 >= 12.0）硬门槛（未知显卡、非 SM120 及数据中心 B200/B300/GB200/GB300 一律硬拦截且不可强制覆盖） */
 export function checkBasaltNodeCompatibility(
   recipe?: { workflow_json?: Record<string, unknown> | null } | null,
-  gpu?: string | null
+  gpu?: string | null,
+  computeCapability?: number | null
 ): { compatible: boolean; blockReason: string; allowForceOverride: boolean } {
   if (!isBasaltRecipe(recipe)) {
     return { compatible: true, blockReason: "", allowForceOverride: true };
   }
-  if (!gpu?.trim()) {
+  if (typeof computeCapability === "number" && Number.isFinite(computeCapability) && computeCapability > 0) {
+    if (computeCapability >= 12.0) {
+      return { compatible: true, blockReason: "", allowForceOverride: true };
+    }
+    return {
+      compatible: false,
+      blockReason: `Basalt 引擎依赖 NVIDIA Blackwell 架构（sm_120 / 算力 ≥ 12.0），当前显卡计算能力为 ${computeCapability.toFixed(1)}，不兼容且不可强制覆盖`,
+      allowForceOverride: false
+    };
+  }
+  const cleanGpu = (gpu || "").trim();
+  if (!cleanGpu) {
+    return {
+      compatible: false,
+      blockReason: BASALT_UNKNOWN_GPU_BLOCK_REASON,
+      allowForceOverride: false
+    };
+  }
+  if (isBasaltSm120Gpu(cleanGpu)) {
     return { compatible: true, blockReason: "", allowForceOverride: true };
   }
-  if (isBlackwellGpu(gpu)) {
-    return { compatible: true, blockReason: "", allowForceOverride: true };
+  if (DATACENTER_BLACKWELL_SM100_RE.test(cleanGpu)) {
+    return {
+      compatible: false,
+      blockReason: BASALT_DATACENTER_BLACKWELL_BLOCK_REASON,
+      allowForceOverride: false
+    };
+  }
+  // 裸泛词 "Blackwell" 无法确认是 SM120 还是 SM100，必须拦截并提示待确认
+  if (/blackwell/i.test(cleanGpu)) {
+    return {
+      compatible: false,
+      blockReason: BASALT_UNKNOWN_GPU_BLOCK_REASON,
+      allowForceOverride: false
+    };
   }
   return {
     compatible: false,
@@ -851,10 +1012,11 @@ export function nodeBudget(
     (estimate?.input?.engine || "").trim().toLowerCase() === "basalt" ||
     /basalt/i.test(estimate?.input?.recipe_id || "") ||
     /basalt/i.test(estimate?.input?.model_id || "");
-  const basaltHardBlock =
-    inferredBasalt && Boolean(gpu?.trim()) && !isBlackwellGpu(gpu)
-      ? BASALT_BLACKWELL_BLOCK_REASON
-      : "";
+  const basaltCompat =
+    inferredBasalt && Boolean(gpu?.trim())
+      ? checkBasaltNodeCompatibility({ workflow_json: { engine: "basalt" } }, gpu)
+      : { compatible: true, blockReason: "", allowForceOverride: true };
+  const basaltHardBlock = !basaltCompat.compatible ? basaltCompat.blockReason : "";
 
   if (nodeCapacity) {
     const backendBlock = (nodeCapacity.hardware_block_reason || "").trim();
@@ -2784,4 +2946,581 @@ export function triggerJsonDownload(filename: string, data: unknown): void {
   a.click();
   document.body.removeChild(a);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// =========================================================================
+// 部署向导、显存矩阵预检与原位重配的统一参数映射纯函数（零外部运行时依赖）
+// 覆盖 Basalt / Strata / GGUF / vLLM 全引擎，支持 matrixParams.ts 独立导出单测
+// =========================================================================
+
+export interface MatrixExtractedParamLike {
+  key: string;
+  label?: string;
+  type?: string;
+  default?: unknown;
+  options?: string[];
+}
+
+export type ExtendedVRAMMatrixRequest = Partial<components["schemas"]["VRAMMatrixRequest"]> & {
+  max_num_seqs?: number;
+  quant_tag?: string;
+  basalt_variant?: string;
+  basalt_drafter?: string;
+  basalt_ple_io?: string;
+  kv_cache_type?: string;
+  parallel_slots?: string;
+  strata_variant?: string;
+};
+
+export type NormalizedEngineKind = "basalt" | "strata" | "vllm" | "llama-server" | "other";
+
+/** 识别配方或部署所使用的规范引擎类别 */
+export function resolveMatrixEngineKind(
+  recipeOrEngine?:
+    | string
+    | {
+        id?: string | null;
+        name?: string | null;
+        engine_type?: string | null;
+        workflow_json?: Record<string, unknown> | null;
+      }
+    | null
+): NormalizedEngineKind {
+  if (!recipeOrEngine) return "other";
+  const raw =
+    typeof recipeOrEngine === "string"
+      ? recipeOrEngine
+      : String(recipeOrEngine.workflow_json?.engine ?? recipeOrEngine.engine_type ?? "");
+  const eng = raw.trim().toLowerCase();
+  if (eng.includes("basalt")) return "basalt";
+  if (eng.includes("strata")) return "strata";
+  if (eng === "vllm" || eng.includes("vllm")) return "vllm";
+  if (eng.includes("llama") || eng.includes("gguf")) return "llama-server";
+  return "other";
+}
+
+/** 归一化多模态视觉开关（完整保留 Basalt 支持的 dynamic，绝不裁掉合法值） */
+export function normalizeVisionMode(raw: unknown): "off" | "on" | "dynamic" | undefined {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  if (clean === "off" || clean === "on" || clean === "dynamic") {
+    return clean;
+  }
+  return undefined;
+}
+
+/** 归一化 Strata 低内存专家映射模式 */
+export function normalizeLowRamMode(raw: unknown): "auto" | "on" | "off" | undefined {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  if (clean === "auto" || clean === "on" || clean === "off") {
+    return clean;
+  }
+  return undefined;
+}
+
+/** 归一化正整数并发槽位（字符串形式发送给矩阵接口，如 "1" / "4" / "8"） */
+export function normalizeParallelSlots(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const clean = String(raw).trim();
+  if (!clean) return undefined;
+  const num = Number(clean);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return String(Math.round(num));
+}
+
+const QUANT_PARAM_KEY_PRIORITY = [
+  "basalt_variant",
+  "strata_variant",
+  "gguf_quant",
+  "quant_variant",
+  "quant_tag",
+  "quantization",
+  "compute_type"
+] as const;
+
+/** 从配方提取参数列表中定位量化/权重变体参数项（覆盖 basalt_variant / strata_variant / gguf_quant / quant_variant 等） */
+export function findRecipeQuantParam<T extends MatrixExtractedParamLike>(
+  extractedParams: readonly T[] | null | undefined,
+  recipe?: Pick<RecipeOut, "workflow_json"> | null
+): T | null {
+  if (!Array.isArray(extractedParams) || extractedParams.length === 0) return null;
+  const engine = resolveMatrixEngineKind(recipe);
+  const byKey = new Map(extractedParams.map((p) => [p.key.trim().toLowerCase(), p]));
+  if (engine === "basalt" && byKey.has("basalt_variant")) {
+    return byKey.get("basalt_variant") ?? null;
+  }
+  if (engine === "strata" && byKey.has("strata_variant")) {
+    return byKey.get("strata_variant") ?? null;
+  }
+  for (const key of QUANT_PARAM_KEY_PRIORITY) {
+    if (byKey.has(key)) return byKey.get(key) ?? null;
+  }
+  return (
+    extractedParams.find((p) => /quant|strata_variant|basalt_variant/i.test(p.key)) ?? null
+  );
+}
+
+/** 从表单参数、配方默认值与工作流中按引擎优先级提取有效量化档位 */
+export function resolveEffectiveQuantization(
+  params: Record<string, unknown>,
+  recipe?: (Partial<RecipeOut> & {
+    basalt_variant?: string;
+    workflow_json?: Record<string, unknown> | null;
+  }) | null,
+  quantParamKey?: string | null
+): string {
+  const wf = (recipe?.workflow_json ?? {}) as Record<string, unknown>;
+  const engine = resolveMatrixEngineKind(recipe);
+
+  const pickNonEmpty = (...candidates: unknown[]): string => {
+    for (const item of candidates) {
+      const s = String(item ?? "").trim();
+      if (s) return s;
+    }
+    return "";
+  };
+
+  if (engine === "basalt") {
+    return pickNonEmpty(
+      params.basalt_variant,
+      quantParamKey ? params[quantParamKey] : undefined,
+      params.quantization,
+      recipe?.basalt_variant,
+      wf.basalt_variant,
+      recipe?.default_quant,
+      "NVFP4"
+    );
+  }
+  if (engine === "strata") {
+    return pickNonEmpty(
+      params.strata_variant,
+      quantParamKey ? params[quantParamKey] : undefined,
+      params.quant_variant,
+      params.quantization,
+      wf.strata_variant,
+      recipe?.default_quant
+    );
+  }
+  return pickNonEmpty(
+    quantParamKey ? params[quantParamKey] : undefined,
+    params.gguf_quant,
+    params.quant_variant,
+    params.strata_variant,
+    params.quant_tag,
+    params.quantization,
+    params.compute_type,
+    wf.gguf_quant,
+    wf.quant_variant,
+    wf.strata_variant,
+    wf.quant_tag,
+    wf.quantization,
+    recipe?.default_quant
+  );
+}
+
+export interface BuildDeployMatrixInput {
+  recipe: Partial<RecipeOut> & {
+    id: string;
+    basalt_variant?: string;
+    basalt_drafter?: string;
+    basalt_ple_io?: string;
+    workflow_json?: Record<string, unknown> | null;
+  };
+  formParams: Record<string, unknown>;
+  quantParamKey?: string | null;
+  contextParamKey?: string | null;
+  uncensoredLoraEnabled?: boolean;
+  includeNodeCapacity?: boolean;
+}
+
+/** 构造部署向导的显存矩阵预检请求，确保 Basalt / Strata / GGUF / vLLM 所有显存相关字段与最终提交完全一致 */
+export function buildDeployMatrixRequest(input: BuildDeployMatrixInput): ExtendedVRAMMatrixRequest {
+  const { recipe, formParams, quantParamKey, contextParamKey, uncensoredLoraEnabled } = input;
+  const wf = (recipe.workflow_json ?? {}) as Record<string, unknown>;
+  const engine = resolveMatrixEngineKind(recipe);
+  const isBasalt = engine === "basalt";
+  const isVllm = engine === "vllm";
+
+  const gpuLayersRaw = Number(formParams.gpu_layers ?? formParams.n_gpu_layers ?? formParams.ngl);
+  const framesRaw = Number(formParams.frames ?? formParams.num_frames);
+  const memUtilRaw = Number(formParams.gpu_memory_utilization);
+  const maxNumSeqsRaw = Number(formParams.max_num_seqs);
+  const resolutionRaw = String(formParams.resolution ?? "").trim();
+  const quantTagRaw = String(formParams.quant_tag ?? "").trim();
+
+  // 明确区分 vLLM 的 kv_cache_dtype 与 Basalt / Strata / GGUF 的 kv_cache_type
+  const kvCacheDtypeRaw = String(formParams.kv_cache_dtype ?? (isVllm ? wf.kv_cache_dtype ?? "" : ""))
+    .trim()
+    .toLowerCase();
+  const kvCacheTypeRaw = String(
+    formParams.kv_cache_type ?? (!isVllm ? wf.kv_cache_type ?? "" : "")
+  )
+    .trim()
+    .toLowerCase();
+
+  // 保留 dynamic 视觉模式（不再把 dynamic 截断丢弃）
+  const visionMode = normalizeVisionMode(formParams.vision_mode ?? wf.vision_mode);
+  const lowRamMode = normalizeLowRamMode(formParams.low_ram_mode ?? wf.low_ram_mode);
+  const parallelSlots = normalizeParallelSlots(formParams.parallel_slots ?? wf.parallel_slots);
+
+  const basaltVariantRaw = isBasalt
+    ? String(
+        formParams.basalt_variant ?? recipe.basalt_variant ?? wf.basalt_variant ?? recipe.default_quant ?? "NVFP4"
+      ).trim()
+    : "";
+  const basaltDrafterRaw = isBasalt
+    ? String(formParams.basalt_drafter ?? recipe.basalt_drafter ?? wf.basalt_drafter ?? "dflash2").trim()
+    : "";
+  const basaltPleIoRaw = isBasalt
+    ? String(formParams.basalt_ple_io ?? recipe.basalt_ple_io ?? wf.basalt_ple_io ?? "ram").trim()
+    : "";
+
+  const quantValueRaw = resolveEffectiveQuantization(formParams, recipe, quantParamKey);
+  const ctxSource = contextParamKey
+    ? formParams[contextParamKey]
+    : formParams.ctx_size ?? formParams.max_model_len ?? formParams.context_length ?? wf.ctx_size ?? wf.max_model_len;
+  const ctxNum = Number(ctxSource);
+
+  const strataVariantRaw =
+    engine === "strata"
+      ? String(formParams.strata_variant ?? (quantParamKey === "strata_variant" ? formParams[quantParamKey] : undefined) ?? wf.strata_variant ?? "").trim()
+      : "";
+
+  return {
+    recipe_id: recipe.id,
+    model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
+    quantization: quantValueRaw || undefined,
+    context_length: Number.isFinite(ctxNum) && ctxNum > 0 ? Math.round(ctxNum) : undefined,
+    ...(Number.isFinite(gpuLayersRaw) && gpuLayersRaw > 0 ? { gpu_layers: Math.round(gpuLayersRaw) } : {}),
+    ...(Number.isFinite(framesRaw) && framesRaw > 0 ? { frames: Math.round(framesRaw) } : {}),
+    ...(Number.isFinite(memUtilRaw) && memUtilRaw > 0.05 && memUtilRaw <= 0.99
+      ? { gpu_memory_utilization: memUtilRaw }
+      : {}),
+    ...(Number.isFinite(maxNumSeqsRaw) && maxNumSeqsRaw > 0 ? { max_num_seqs: Math.round(maxNumSeqsRaw) } : {}),
+    ...(quantTagRaw ? { quant_tag: quantTagRaw } : {}),
+    ...(kvCacheDtypeRaw ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
+    ...(kvCacheTypeRaw ? { kv_cache_type: kvCacheTypeRaw } : {}),
+    ...(parallelSlots ? { parallel_slots: parallelSlots } : {}),
+    ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
+    ...(uncensoredLoraEnabled ? { uncensored_lora: "on" } : {}),
+    ...(visionMode ? { vision_mode: visionMode } : {}),
+    ...(lowRamMode ? { low_ram_mode: lowRamMode } : {}),
+    ...(basaltVariantRaw ? { basalt_variant: basaltVariantRaw } : {}),
+    ...(strataVariantRaw ? { strata_variant: strataVariantRaw } : {}),
+    ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
+    ...(basaltPleIoRaw ? { basalt_ple_io: basaltPleIoRaw } : {}),
+    include_node_capacity: input.includeNodeCapacity ?? true
+  };
+}
+
+export interface ReconfigFormState {
+  quant: string;
+  ctx: number | null;
+  visionMode: string;
+  kvCacheDtype: string;
+  kvCacheType: string;
+  parallelSlots: string;
+  lowRamMode: string;
+  basaltDrafter: string;
+  basaltPleIo: string;
+  uncensoredLora: string;
+  gpuMemUtil: string | number;
+  gpuLayers: string | number;
+  gpuLayersParamKey: string;
+}
+
+/** 从已有部署记录提取原位重配弹窗初始状态：Basalt 量化仅使用唯一权威字段 quant，并完整继承 kv_cache_type / parallel_slots / vision_mode（含 dynamic）等 */
+export function extractReconfigureInitialState(
+  dep: Pick<
+    components["schemas"]["RecipeDeploymentOut"],
+    "engine_type" | "quant_param_key" | "context_param_key" | "params"
+  >
+): ReconfigFormState {
+  const params = ((dep.params || {}) as Record<string, unknown>);
+  const engine = resolveMatrixEngineKind(dep);
+  const isBasalt = engine === "basalt";
+  const isStrata = engine === "strata";
+
+  // 唯一权威量化状态：Basalt 优先读取 basalt_variant / quant_param_key，不再分裂两套状态
+  const rawQuant = isBasalt
+    ? String(
+        params.basalt_variant ??
+          (dep.quant_param_key ? params[dep.quant_param_key] : undefined) ??
+          "NVFP4"
+      ).trim()
+    : dep.quant_param_key && params[dep.quant_param_key] != null
+    ? String(params[dep.quant_param_key]).trim()
+    : String(
+        params.strata_variant ?? params.gguf_quant ?? params.quant_variant ?? params.quantization ?? ""
+      ).trim();
+
+  const ctxRaw =
+    dep.context_param_key && Number(params[dep.context_param_key]) > 0
+      ? Number(params[dep.context_param_key])
+      : null;
+
+  const visionMode = normalizeVisionMode(params.vision_mode) ?? "";
+  const kvCacheDtype =
+    typeof params.kv_cache_dtype === "string" ? params.kv_cache_dtype.trim().toLowerCase() : "";
+  const kvCacheType =
+    typeof params.kv_cache_type === "string" ? params.kv_cache_type.trim().toLowerCase() : "";
+  const parallelSlots = normalizeParallelSlots(params.parallel_slots) ?? "";
+
+  const lowRamMode =
+    normalizeLowRamMode(params.low_ram_mode) ?? (isStrata ? "auto" : "");
+  const basaltDrafter =
+    typeof params.basalt_drafter === "string" && params.basalt_drafter.trim()
+      ? params.basalt_drafter.trim().toLowerCase()
+      : isBasalt
+      ? "dflash2"
+      : "";
+  const basaltPleIo =
+    typeof params.basalt_ple_io === "string" && params.basalt_ple_io.trim()
+      ? params.basalt_ple_io.trim().toLowerCase()
+      : isBasalt
+      ? "ram"
+      : "";
+  const uncensoredLora =
+    typeof params.uncensored_lora === "string" ? params.uncensored_lora.trim().toLowerCase() : "";
+
+  const gpuMemUtil =
+    params.gpu_memory_utilization !== undefined &&
+    params.gpu_memory_utilization !== null &&
+    String(params.gpu_memory_utilization).trim() !== ""
+      ? String(params.gpu_memory_utilization).trim()
+      : "";
+
+  let gpuLayersParamKey = "gpu_layers";
+  let gpuLayers = "";
+  if (params.gpu_layers !== undefined && params.gpu_layers !== null && String(params.gpu_layers).trim() !== "") {
+    gpuLayersParamKey = "gpu_layers";
+    gpuLayers = String(params.gpu_layers).trim();
+  } else if (
+    params.n_gpu_layers !== undefined &&
+    params.n_gpu_layers !== null &&
+    String(params.n_gpu_layers).trim() !== ""
+  ) {
+    gpuLayersParamKey = "n_gpu_layers";
+    gpuLayers = String(params.n_gpu_layers).trim();
+  } else if (params.ngl !== undefined && params.ngl !== null && String(params.ngl).trim() !== "") {
+    gpuLayersParamKey = "ngl";
+    gpuLayers = String(params.ngl).trim();
+  }
+
+  return {
+    quant: rawQuant,
+    ctx: ctxRaw,
+    visionMode,
+    kvCacheDtype,
+    kvCacheType,
+    parallelSlots,
+    lowRamMode,
+    basaltDrafter,
+    basaltPleIo,
+    uncensoredLora,
+    gpuMemUtil,
+    gpuLayers,
+    gpuLayersParamKey
+  };
+}
+
+export interface BuildReconfigureMatrixInput {
+  deployment: Pick<
+    components["schemas"]["RecipeDeploymentOut"],
+    "id" | "recipe_id" | "model_name" | "engine_type" | "quant_param_key" | "context_param_key" | "params"
+  >;
+  state: ReconfigFormState;
+  effectiveMemUtil: number | null;
+  includeNodeCapacity?: boolean;
+}
+
+/** 构造原位重配弹窗的显存矩阵请求：继承已有部署有效参数并叠加用户草稿，杜绝回落配方默认值导致估值失真 */
+export function buildReconfigureMatrixRequest(
+  input: BuildReconfigureMatrixInput
+): ExtendedVRAMMatrixRequest {
+  const { deployment, state, effectiveMemUtil } = input;
+  const engine = resolveMatrixEngineKind(deployment);
+  const isBasalt = engine === "basalt";
+  const depParams = ((deployment.params || {}) as Record<string, unknown>);
+
+  const canonicalQuant = state.quant.trim();
+  const visionMode = normalizeVisionMode(state.visionMode || depParams.vision_mode);
+  const kvDtypeRaw = String(state.kvCacheDtype || depParams.kv_cache_dtype || "").trim().toLowerCase();
+  const kvTypeRaw = String(state.kvCacheType || depParams.kv_cache_type || "").trim().toLowerCase();
+  const parallelSlots = normalizeParallelSlots(state.parallelSlots || depParams.parallel_slots);
+  const lowRamMode = normalizeLowRamMode(state.lowRamMode || depParams.low_ram_mode);
+  const loraRaw = String(state.uncensoredLora || depParams.uncensored_lora || "").trim().toLowerCase();
+  const gpuLayersClean = String(state.gpuLayers ?? "").trim();
+  const gpuLayersNum = gpuLayersClean ? Number(gpuLayersClean) : NaN;
+  const basaltVariantRaw = isBasalt ? canonicalQuant : "";
+  const strataVariantRaw = engine === "strata" ? canonicalQuant : "";
+  const basaltDrafterRaw = isBasalt ? String(state.basaltDrafter || depParams.basalt_drafter || "").trim() : "";
+  const basaltPleIoRaw = isBasalt ? String(state.basaltPleIo || depParams.basalt_ple_io || "").trim() : "";
+
+  return {
+    recipe_id: deployment.recipe_id,
+    model_id: deployment.model_name,
+    reconfigure_deployment_id: deployment.id,
+    context_length: state.ctx || undefined,
+    quantization: canonicalQuant || undefined,
+    ...(visionMode ? { vision_mode: visionMode } : {}),
+    ...(kvDtypeRaw ? { kv_cache_dtype: kvDtypeRaw } : {}),
+    ...(kvTypeRaw ? { kv_cache_type: kvTypeRaw } : {}),
+    ...(parallelSlots ? { parallel_slots: parallelSlots } : {}),
+    ...(lowRamMode ? { low_ram_mode: lowRamMode } : {}),
+    ...(loraRaw === "on" || loraRaw === "off" ? { uncensored_lora: loraRaw } : {}),
+    ...(basaltVariantRaw ? { basalt_variant: basaltVariantRaw } : {}),
+    ...(strataVariantRaw ? { strata_variant: strataVariantRaw } : {}),
+    ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
+    ...(basaltPleIoRaw ? { basalt_ple_io: basaltPleIoRaw } : {}),
+    ...(effectiveMemUtil !== null ? { gpu_memory_utilization: effectiveMemUtil } : {}),
+    ...(Number.isFinite(gpuLayersNum) && gpuLayersNum > 0 ? { gpu_layers: Math.round(gpuLayersNum) } : {}),
+    include_node_capacity: input.includeNodeCapacity ?? true
+  };
+}
+
+export interface BuildReconfigureSubmitInput {
+  deployment: Pick<
+    components["schemas"]["RecipeDeploymentOut"],
+    "engine_type" | "quant_param_key" | "context_param_key"
+  >;
+  current: ReconfigFormState;
+  original: ReconfigFormState;
+}
+
+/** 构造原位重配保存提交载荷：保证 Basalt 量化唯一权威写入、KV 精度 / 并发槽位 / dynamic 视觉与预检 100% 一致 */
+export function buildReconfigureSubmitParams(
+  input: BuildReconfigureSubmitInput
+): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
+  const { deployment, current, original } = input;
+  const engine = resolveMatrixEngineKind(deployment);
+  const isBasalt = engine === "basalt";
+  const params: Record<string, unknown> = {};
+
+  const canonicalQuant = current.quant.trim();
+  if (canonicalQuant) {
+    if (deployment.quant_param_key) {
+      params[deployment.quant_param_key] = canonicalQuant;
+    }
+    if (isBasalt) {
+      // Basalt 量化与 quant_param_key 同源，绝不再被另一套独立状态覆写
+      params.basalt_variant = canonicalQuant;
+    }
+  }
+  if (deployment.context_param_key && current.ctx) {
+    params[deployment.context_param_key] = current.ctx;
+  }
+  const curVision = normalizeVisionMode(current.visionMode);
+  const origVision = normalizeVisionMode(original.visionMode);
+  if (curVision && (curVision !== origVision || Boolean(origVision))) {
+    params.vision_mode = curVision;
+  }
+  const curKvDtype = current.kvCacheDtype.trim().toLowerCase();
+  const origKvDtype = original.kvCacheDtype.trim().toLowerCase();
+  if (curKvDtype && (curKvDtype !== origKvDtype || Boolean(origKvDtype))) {
+    params.kv_cache_dtype = curKvDtype;
+  }
+  const curKvType = current.kvCacheType.trim().toLowerCase();
+  const origKvType = original.kvCacheType.trim().toLowerCase();
+  if (curKvType && (curKvType !== origKvType || Boolean(origKvType))) {
+    params.kv_cache_type = curKvType;
+  }
+  const curSlots = normalizeParallelSlots(current.parallelSlots);
+  const origSlots = normalizeParallelSlots(original.parallelSlots);
+  if (curSlots && (curSlots !== origSlots || Boolean(origSlots))) {
+    params.parallel_slots = curSlots;
+  }
+  const curLowRam = normalizeLowRamMode(current.lowRamMode);
+  const origLowRam = normalizeLowRamMode(original.lowRamMode);
+  if (curLowRam && (curLowRam !== origLowRam || Boolean(origLowRam))) {
+    params.low_ram_mode = curLowRam;
+  }
+  if (isBasalt) {
+    const curDrafter = current.basaltDrafter.trim().toLowerCase();
+    const origDrafter = original.basaltDrafter.trim().toLowerCase();
+    if (curDrafter && (curDrafter !== origDrafter || Boolean(origDrafter))) {
+      params.basalt_drafter = curDrafter;
+    }
+    const curPleIo = current.basaltPleIo.trim().toLowerCase();
+    const origPleIo = original.basaltPleIo.trim().toLowerCase();
+    if (curPleIo && (curPleIo !== origPleIo || Boolean(origPleIo))) {
+      params.basalt_ple_io = curPleIo;
+    }
+  }
+
+  const cleanMemUtil = String(current.gpuMemUtil ?? "").trim();
+  if (cleanMemUtil !== String(original.gpuMemUtil ?? "").trim()) {
+    if (cleanMemUtil === "") {
+      params.gpu_memory_utilization = "";
+    } else {
+      const parsedUtil = Number(cleanMemUtil);
+      if (!Number.isFinite(parsedUtil) || parsedUtil <= 0.05 || parsedUtil > 0.99) {
+        return { ok: false, error: "vLLM 显存池利用率须在 0.06 ~ 0.99 之间，留空将跟随默认策略" };
+      }
+      params.gpu_memory_utilization = parsedUtil;
+    }
+  }
+
+  const cleanGpuLayers = String(current.gpuLayers ?? "").trim();
+  if (cleanGpuLayers !== String(original.gpuLayers ?? "").trim() && cleanGpuLayers !== "") {
+    const parsedLayers = Number(cleanGpuLayers);
+    if (!Number.isInteger(parsedLayers) || parsedLayers < 1 || parsedLayers > 999) {
+      return { ok: false, error: "显卡卸载层数须为 1 ~ 999 之间的整数" };
+    }
+    params[current.gpuLayersParamKey || "gpu_layers"] = parsedLayers;
+  }
+
+  return { ok: true, params };
+}
+
+// =========================================================================
+// 模型配方广场部署就绪态与启动中态分拣（杜绝把仍在拉取/加载中的部署误标“运行中 · 去体验”）
+// =========================================================================
+
+const DEPLOYMENT_STARTING_STATUSES = new Set([
+  "deploying",
+  "starting",
+  "loading",
+  "downloading",
+  "pulling",
+  "compiling",
+  "pending",
+  "initializing",
+  "installing",
+  "probing",
+  "reconfiguring"
+]);
+
+/** 判断某条活跃部署是否已经真正就绪可推理体验（仅 ready 或已取得就绪观察的 running/deployed 返回 true） */
+export function isDeploymentReadyForExperience(
+  dep?: { status?: string | null; ready_at?: string | null; mode?: string | null } | null
+): boolean {
+  if (!dep) return false;
+  const st = (dep.status || "").trim().toLowerCase();
+  if (!st || st === "stopped" || st === "failed" || st === "error") return false;
+  if (DEPLOYMENT_STARTING_STATUSES.has(st)) return false;
+  if (st === "ready") return true;
+  if (st === "running" || st === "deployed") {
+    if ((dep.mode || "").trim().toLowerCase() === "simulation") return true;
+    return Boolean((dep.ready_at || "").trim());
+  }
+  return false;
+}
+
+/** 将某配方的全部活跃部署拆分为「已就绪可体验」与「启动中/加载中」两组（排除 stopped/failed/error） */
+export function partitionRecipeDeployments<
+  T extends { status?: string | null; ready_at?: string | null; mode?: string | null }
+>(deps: readonly T[] | null | undefined): { ready: T[]; starting: T[] } {
+  const ready: T[] = [];
+  const starting: T[] = [];
+  if (!Array.isArray(deps)) return { ready, starting };
+  for (const dep of deps) {
+    const st = (dep?.status || "").trim().toLowerCase();
+    if (!st || st === "stopped" || st === "failed" || st === "error") continue;
+    if (isDeploymentReadyForExperience(dep)) {
+      ready.push(dep);
+    } else {
+      starting.push(dep);
+    }
+  }
+  return { ready, starting };
 }

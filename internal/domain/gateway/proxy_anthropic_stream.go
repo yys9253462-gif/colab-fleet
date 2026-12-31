@@ -1327,6 +1327,8 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			streamUpErr = nil
 		}
 	} else {
+		// 流尾收口前递增帧号：若此前仅在中途上报过 usage，流尾刷出的暂存文本或工具增量将被识别为更新输出帧。
+		frameSeq++
 		// 流尾收口：闭合所有活跃及排队工具块，按序刷出暂存文本与未闭合标签扫描残余，最后闭合末块。
 		flushAnthropicStreamTail(
 			func() { closeToolBlocksWithLength(isLengthTruncated) },
@@ -1454,9 +1456,41 @@ func (s *Service) writeAnthropicUnary(
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 		idx++
 	}
-	emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "text", "text": ""}})
-	emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "text_delta", "text": text}})
-	emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
+	if text != "" || len(toolUses) == 0 {
+		emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "text", "text": ""}})
+		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "text_delta", "text": text}})
+		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
+		idx++
+	}
+	for _, tu := range toolUses {
+		tuID := strings.TrimSpace(anthropicStringField(tu, "id"))
+		tuName := strings.TrimSpace(anthropicStringField(tu, "name"))
+		inputObj := normalizeAnthropicToolInputObject(tu["input"])
+		rawInput, _ := marshalJSONNoEscape(inputObj)
+		if len(rawInput) == 0 {
+			rawInput = []byte("{}")
+		}
+		emit("content_block_start", map[string]any{
+			"type":  "content_block_start",
+			"index": idx,
+			"content_block": map[string]any{
+				"type":  "tool_use",
+				"id":    tuID,
+				"name":  tuName,
+				"input": map[string]any{},
+			},
+		})
+		emit("content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": idx,
+			"delta": map[string]any{
+				"type":         "input_json_delta",
+				"partial_json": string(rawInput),
+			},
+		})
+		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
+		idx++
+	}
 	emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil}, "usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok}})
 	emit("message_stop", map[string]any{"type": "message_stop"})
 	if writeFailed {

@@ -209,34 +209,70 @@ func (m *imageJobManager) maybePruneReceipts(now time.Time) {
 	}
 }
 
-// persistTerminal 在释放任务内存锁 j.mu 后，通过单任务回执写锁 j.receiptMu 串行持久化终态回执；
-// 若写库失败则按契约释放结果缓存并改置为 uncertain，随后再通知订阅方，绝不提前对外确认未落盘终态。
-func (m *imageJobManager) persistTerminal(j *imageJobRecord, statusCode int) {
+// finishPreparedTerminal 在不持有任务内存锁 j.mu 的条件下，通过单任务回执顺序锁 j.receiptMu 先落盘终态回执；
+// 落盘成功后再原子发布目标终态并通知订阅者；落盘失败则释放预占结果并单调发布 uncertain，
+// 确保外部 GET/SSE/WS 与重复取消绝不会在持久化成功前提前观察到未落盘的终态或结果。
+func (m *imageJobManager) finishPreparedTerminal(
+	j *imageJobRecord,
+	parentCtx context.Context,
+	snap imageJobReceiptData,
+	targetStage, targetErrCode, targetErrText string,
+	targetProgress, statusCode int,
+	failStage string,
+) bool {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if failStage == "" {
+		failStage = "Terminal receipt unavailable"
+	}
 	j.receiptMu.Lock()
-	j.mu.Lock()
-	snap := j.receiptSnapshotLocked()
-	j.mu.Unlock()
-
-	err := m.svc.saveImageJobReceiptDataWithContext(context.Background(), snap, statusCode)
+	err := m.svc.saveImageJobReceiptDataWithContext(parentCtx, snap, statusCode)
 	j.receiptMu.Unlock()
 
 	if err != nil {
-		slog.Error("异步生图终态回执落盘失败，已降级为未确认态", "job_id", snap.id, "error", err)
+		slog.Error("异步生图终态回执落盘失败，已单调发布未确认态", "job_id", snap.id, "error", err)
 		j.mu.Lock()
 		m.releaseResult(j)
+		j.finalizing = false
 		j.status = "uncertain"
+		j.nodeID = snap.nodeID
 		j.errCode = "job_receipt_unavailable"
 		j.errText = "Job terminal state was not durably recorded; do not automatically resubmit."
-		j.stage = "Terminal receipt unavailable"
+		j.stage = failStage
+		j.updatedAt = snap.updatedAt
 		j.receiptSeq++
 		j.notifyLocked()
 		j.mu.Unlock()
-		return
+		return false
 	}
+
 	j.mu.Lock()
+	j.finalizing = false
+	j.status = snap.status
+	j.nodeID = snap.nodeID
+	j.stage = targetStage
+	j.progress = targetProgress
+	j.errCode = targetErrCode
+	j.errText = targetErrText
+	j.updatedAt = snap.updatedAt
+	j.receiptSeq++
 	j.notifyLocked()
 	j.mu.Unlock()
 	m.maybePruneReceipts(snap.updatedAt)
+	return true
+}
+
+// persistTerminal 兼容保留入口：以当前任务状态为目标执行先落库再通知的终态提交。
+func (m *imageJobManager) persistTerminal(j *imageJobRecord, statusCode int) {
+	j.mu.Lock()
+	snap := j.receiptSnapshotLocked()
+	stage := j.stage
+	errCode := j.errCode
+	errText := j.errText
+	progress := j.progress
+	j.mu.Unlock()
+	m.finishPreparedTerminal(j, context.Background(), snap, stage, errCode, errText, progress, statusCode, "Terminal receipt unavailable")
 }
 
 func (m *imageJobManager) lookup(ctx context.Context, id string) (*imageJobRecord, error) {

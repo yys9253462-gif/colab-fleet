@@ -35,8 +35,11 @@ func (e *anthropicRequestError) Error() string {
 type anthropicTranslationResult struct {
 	payload             map[string]any
 	allowedToolNames    map[string]struct{}
+	orderedToolNames    []string
 	toolSchemas         map[string]map[string]any
 	zeroParamTools      map[string]struct{}
+	toolChoiceMode      string // auto / none / required / named / ""
+	forcedToolName      string
 	forbidAllTools      bool
 	disableParallel     bool
 	hasToolResultImages bool
@@ -116,9 +119,39 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 
 	if mode == string(core.ModeSimulation) {
+		thinking := "正在离线演练模式下分析 Anthropic 消息协议上下文（不调用上游模型，不执行真实工具）。"
 		text := fmt.Sprintf("【星穹 Anthropic 演练回显】模型 %s 已由节点 %s 完成回答。", modelName, targets[0].NodeID)
-		thinking := "正在基于 Anthropic 消息协议分析上下文。"
-		s.writeAnthropicUnary(w, r, key, targets[0], strategy, modelName, thinking, text, nil, "end_turn", 12, estimateTokens(text), isStream, started, nativeTimings{})
+		var toolUses []map[string]any
+		stopReason := "end_turn"
+		if !translated.forbidAllTools && (translated.toolChoiceMode == "named" || translated.toolChoiceMode == "required") {
+			simToolName := translated.forcedToolName
+			if simToolName == "" && len(translated.orderedToolNames) > 0 {
+				simToolName = translated.orderedToolNames[0]
+			}
+			if _, allowed := translated.allowedToolNames[simToolName]; simToolName != "" && allowed {
+				var schema map[string]any
+				if translated.toolSchemas != nil {
+					schema = translated.toolSchemas[simToolName]
+				}
+				inputObj := buildSimulationToolInput(schema)
+				toolUses = []map[string]any{
+					{
+						"type":  "tool_use",
+						"id":    "toolu_sim_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
+						"name":  simToolName,
+						"input": inputObj,
+					},
+				}
+				text = ""
+				stopReason = "tool_use"
+			}
+		}
+		outTok := estimateTokens(text)
+		if len(toolUses) > 0 {
+			rawTU, _ := marshalJSONNoEscape(toolUses)
+			outTok = max(1, estimateTokens(string(rawTU)))
+		}
+		s.writeAnthropicUnary(w, r, key, targets[0], strategy, modelName, thinking, text, toolUses, stopReason, 12, outTok, isStream, started, nativeTimings{})
 		return
 	}
 
@@ -518,6 +551,14 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 			res.allowedToolNames = validToolNames
 			res.toolSchemas = toolSchemas
 			res.zeroParamTools = zeroParamTools
+			res.orderedToolNames = make([]string, 0, len(oaiTools))
+			for _, item := range oaiTools {
+				tm, _ := item.(map[string]any)
+				fn, _ := tm["function"].(map[string]any)
+				if fnName := strings.TrimSpace(asString(fn["name"])); fnName != "" {
+					res.orderedToolNames = append(res.orderedToolNames, fnName)
+				}
+			}
 		}
 	}
 
@@ -525,6 +566,18 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 	if tcErr != nil {
 		res.payload = out
 		return res, tcErr
+	}
+
+	switch tc := tcVal.(type) {
+	case string:
+		res.toolChoiceMode = tc
+	case map[string]any:
+		if fn, ok := tc["function"].(map[string]any); ok {
+			if name := strings.TrimSpace(asString(fn["name"])); name != "" {
+				res.toolChoiceMode = "named"
+				res.forcedToolName = name
+			}
+		}
 	}
 
 	if len(validToolNames) > 0 {

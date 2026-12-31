@@ -284,6 +284,65 @@ export function maskDeploymentText(
 }
 
 /**
+ * 面向部署向导/重配弹窗的节点容量与同卡混部禁用原因脱敏：
+ * 录屏隐私开启时将后端诊断文本中的原始节点名精准替换为与下拉选项一致的匿名节点标签（或“当前节点”），
+ * 并兜底清除其余节点别名、账号别名与连接端点，完整保留硬件独占/混部保护语义。
+ */
+export function maskNodeGuardReason(
+  reason: string | null | undefined,
+  privacy: boolean,
+  host?: PoolNode | null,
+  allNodes?: ReadonlyArray<PoolNode> | null
+): string {
+  const raw = (reason ?? "").trim();
+  if (!raw || !privacy) return raw;
+  let out = raw;
+  const fallbackLabel = host ? formatNodeLabel(host, true) : "当前节点";
+
+  // 1. 先按长度降序将当前节点及池内已知节点的原始名称替换为一致的匿名节点标签
+  const candidates: PoolNode[] = [];
+  if (host) candidates.push(host);
+  if (Array.isArray(allNodes)) {
+    for (const item of allNodes) {
+      if (item && (!host || item.id !== host.id || item.mode !== host.mode)) {
+        candidates.push(item);
+      }
+    }
+  }
+  const namedNodes = candidates
+    .map((node) => ({ node, rawName: (node.name || "").trim() }))
+    .filter((entry) => entry.rawName.length > 0)
+    .sort((a, b) => b.rawName.length - a.rawName.length);
+
+  for (const { node, rawName } of namedNodes) {
+    if (out.includes(rawName)) {
+      out = out.split(rawName).join(formatNodeLabel(node, true));
+    }
+  }
+
+  // 2. 兜底处理后端旧字符串中残留的“节点 <未知原始名> 当前正运行/已有活跃部署”等结构
+  out = out.replace(
+    /(节点\s+)([^\s，。；、（）()「」【】]+)(\s*(?:当前|已有|正在|上|存在))/g,
+    (full, prefix: string, captured: string, suffix: string) => {
+      if (captured === "当前节点" || /^.+\s+#\d+$/.test(captured) || captured.includes("***")) {
+        return full;
+      }
+      return `${prefix}${fallbackLabel}${suffix}`;
+    }
+  );
+
+  // 3. 收集全部节点的账号别名、SSH 主机/用户与 Colab 端点做最终脱敏扫描
+  const extraTargets: PrivacyMaskTarget[] = [];
+  for (const node of candidates) {
+    if (node.account_alias?.trim()) extraTargets.push({ value: node.account_alias, kind: "alias" });
+    if (node.ssh_user?.trim()) extraTargets.push({ value: node.ssh_user, kind: "user" });
+    if (node.ssh_host?.trim()) extraTargets.push({ value: node.ssh_host, kind: "sensitive" });
+    if (node.colab_endpoint?.trim()) extraTargets.push({ value: node.colab_endpoint, kind: "sensitive" });
+  }
+  return maskPrivacyText(out, true, extraTargets);
+}
+
+/**
  * 邮箱地址专用脱敏打码（保留前缀首尾字符与域名）
  */
 export function maskEmail(email: string | null | undefined, enabled = true): string {
@@ -306,7 +365,7 @@ const PRIVACY_COLAB_ENDPOINT_RE = /\bm-(?:s|hm|tpu|gpu)-[A-Za-z0-9_-]{4,}\b/g;
 const PRIVACY_URL_RE = /\b(?:https?|wss?|socks5h?|socks4|ssh):\/\/[^\s'"<>（）()「」【】，。；]+/gi;
 const PRIVACY_IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const PRIVACY_IPV6_RE = /(?<![A-Za-z0-9_:])(?:[0-9a-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?![A-Za-z0-9_:])/gi;
-const PRIVACY_QUOTED_ENTITY_RE = /(账号|节点|订阅|主机|自有主机|显卡|独立代理|代理)「([^」]{1,120})」/g;
+const PRIVACY_QUOTED_ENTITY_RE = /(账号筛选|账号|节点|订阅|主机|自有主机|显卡|独立代理|代理)「([^」]{1,120})」/g;
 
 function maskUrlForPrivacy(rawUrl: string): string {
   try {

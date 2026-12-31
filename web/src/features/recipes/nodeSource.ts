@@ -150,20 +150,22 @@ export function evaluateDiskBudget(
   };
 }
 
-/** 返回节点计费与托管说明（准确区分自有主机、免费 0 计算单元 T4 与按时计费云卡） */
+/** 返回节点计费与托管说明（准确区分自有主机、当前零计算单元免费 T4 与已校准正费率云卡） */
 export function nodeBillingHint(node?: NodeSourceLike | null): string {
   if (isSshNode(node)) return "零计算单元 · 自有托管常驻";
-  const rate = Number(node?.cu_per_hour ?? Number.NaN);
+  const hasNumericRate = typeof node?.cu_per_hour === "number" && Number.isFinite(node.cu_per_hour);
+  const rate = hasNumericRate ? (node!.cu_per_hour as number) : Number.NaN;
+  if (hasNumericRate && rate > 0) {
+    return `云端按时计费 · 约 ${rate.toFixed(2)} 计算单元/时`;
+  }
   const isFreeT4 =
-    node?.zero_cu_t4 === true ||
-    (rate === 0 && /\bT4\b|^T4[-_/]/i.test((node?.gpu_type || "").trim()));
+    hasNumericRate &&
+    rate <= 0 &&
+    (node?.zero_cu_t4 === true || (rate === 0 && /\bT4\b|^T4[-_/]/i.test((node?.gpu_type || "").trim())));
   if (isFreeT4) return "免费 T4 会话 · 零计算单元（不按时计费）";
   const gpuUpper = (node?.gpu_type || "").trim().toUpperCase();
-  if (rate === 0 && (gpuUpper === "" || gpuUpper === "CPU" || gpuUpper === "NONE" || gpuUpper === "VARIANT_CPU")) {
+  if (hasNumericRate && rate === 0 && (gpuUpper === "" || gpuUpper === "CPU" || gpuUpper === "NONE" || gpuUpper === "VARIANT_CPU")) {
     return "免费会话 · 零计算单元";
-  }
-  if (Number.isFinite(rate) && rate > 0) {
-    return `云端按时计费 · 约 ${rate.toFixed(2)} 计算单元/时`;
   }
   return "云端计费（费率待同步）";
 }

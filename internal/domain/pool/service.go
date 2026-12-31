@@ -1303,22 +1303,31 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 				return err
 			}
 		}
-		var delStoppedAt, delEp, delStatus string
-		var delVerified bool
+		var delStoppedAt, delEp, delStatus, delGPUType, delCreatedAt, delRuntimeStartedAt string
+		var delCUPerHour float64
+		var delVerified, delZeroCUT4 bool
 		var delErr error
 		if force {
 			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes
 				WHERE id = ? AND mode = ? AND source_type = ? AND COALESCE(account_id, '') = ?
-				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped, status`,
-				node.ID, activeMode, node.SourceType, nodeAccountID).Scan(&delStoppedAt, &delEp, &delVerified, &delStatus)
+				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped, status,
+				          COALESCE(gpu_type, ''), cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(created_at, ''), COALESCE(runtime_started_at, '')`,
+				node.ID, activeMode, node.SourceType, nodeAccountID).Scan(
+				&delStoppedAt, &delEp, &delVerified, &delStatus,
+				&delGPUType, &delCUPerHour, &delZeroCUT4, &delCreatedAt, &delRuntimeStartedAt,
+			)
 		} else {
 			delErr = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes
 				WHERE id = ? AND mode = ? AND source_type = ? AND COALESCE(account_id, '') = ?
 				AND (lock_holder IS NULL OR TRIM(lock_holder) = '')
 				AND NOT EXISTS (SELECT 1 FROM training_jobs WHERE node_id = pool_nodes.id AND status IN ('preparing', 'training', 'saving') AND finished_at = '')
 				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))
-				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped, status`,
-				node.ID, activeMode, node.SourceType, nodeAccountID).Scan(&delStoppedAt, &delEp, &delVerified, &delStatus)
+				RETURNING COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, '')), verified_stopped, status,
+				          COALESCE(gpu_type, ''), cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(created_at, ''), COALESCE(runtime_started_at, '')`,
+				node.ID, activeMode, node.SourceType, nodeAccountID).Scan(
+				&delStoppedAt, &delEp, &delVerified, &delStatus,
+				&delGPUType, &delCUPerHour, &delZeroCUT4, &delCreatedAt, &delRuntimeStartedAt,
+			)
 		}
 		if errors.Is(delErr, sql.ErrNoRows) {
 			var exists bool
@@ -1348,22 +1357,13 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 					return err
 				}
 			}
-			meta := map[string]any{
-				"force":            true,
-				"source_type":      node.SourceType,
-				"status":           delStatus,
-				"verified_stopped": delVerified,
-				"account_missing":  node.AccountMissing,
-				"mode":             node.Mode,
-			}
-			if nodeAccountID != "" {
-				meta["account_id"] = nodeAccountID
-			}
-			if delEp != "" {
-				meta["colab_endpoint"] = delEp
-			}
-			if delVerified && strings.TrimSpace(delStoppedAt) != "" {
-				meta["stopped_at"] = strings.TrimSpace(delStoppedAt)
+			meta := buildDeletedCloudNodeAuditMeta(node.Mode, nodeAccountID, delEp, delStoppedAt, delVerified, delGPUType, delCUPerHour, delZeroCUT4, delCreatedAt, delRuntimeStartedAt)
+			meta["force"] = true
+			meta["source_type"] = node.SourceType
+			meta["status"] = delStatus
+			meta["account_missing"] = node.AccountMissing
+			if !delVerified {
+				delete(meta, "stopped_at")
 			}
 			// 若强制移除了尚未确认停机且所属账号仍存在的实机云卡，写入可核销待核对提示防幽灵扣费假安全。
 			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && !delVerified && !node.AccountMissing && nodeAccountID != "" {
@@ -1413,17 +1413,7 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			}
 			var meta map[string]any
 			if node.SourceType == "colab" {
-				meta = map[string]any{
-					"mode":             node.Mode,
-					"verified_stopped": delVerified,
-					"stopped_at":       strings.TrimSpace(delStoppedAt),
-				}
-				if nodeAccountID != "" {
-					meta["account_id"] = nodeAccountID
-				}
-				if delEp != "" {
-					meta["colab_endpoint"] = delEp
-				}
+				meta = buildDeletedCloudNodeAuditMeta(node.Mode, nodeAccountID, delEp, delStoppedAt, delVerified, delGPUType, delCUPerHour, delZeroCUT4, delCreatedAt, delRuntimeStartedAt)
 			}
 			if err := recordNodeRemovalWithMetaInTx(ctx, tx, actor, node.ID, node.Name, node.SourceType, meta, nowISO); err != nil {
 				return err
@@ -1447,6 +1437,42 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		}
 	}
 	return nil
+}
+
+// buildDeletedCloudNodeAuditMeta 构造已删除云端节点的只读对账归因快照：
+// 将「从显卡池列表隐藏已停机记录」与「72 小时对账窗口内的延迟实扣归因证据」分离，
+// 保障用户单删、批量清空或自动清理后，延迟到账的谷歌官方扣费仍能按完整生命周期与费率准确归因。
+func buildDeletedCloudNodeAuditMeta(
+	mode, accountID, endpoint, stoppedAt string,
+	verifiedStopped bool,
+	gpuType string,
+	cuPerHour float64,
+	zeroCUT4 bool,
+	createdAt, runtimeStartedAt string,
+) map[string]any {
+	meta := map[string]any{
+		"mode":             mode,
+		"verified_stopped": verifiedStopped,
+		"gpu_type":         strings.TrimSpace(gpuType),
+		"cu_per_hour":      RoundFloat(cuPerHour, 4),
+		"zero_cu_t4":       zeroCUT4,
+	}
+	if cleanStop := strings.TrimSpace(stoppedAt); cleanStop != "" {
+		meta["stopped_at"] = cleanStop
+	}
+	if cleanAcc := strings.TrimSpace(accountID); cleanAcc != "" {
+		meta["account_id"] = cleanAcc
+	}
+	if cleanEp := strings.TrimSpace(endpoint); cleanEp != "" {
+		meta["colab_endpoint"] = cleanEp
+	}
+	if cleanCreated := strings.TrimSpace(createdAt); cleanCreated != "" {
+		meta["created_at"] = cleanCreated
+	}
+	if cleanRT := strings.TrimSpace(runtimeStartedAt); cleanRT != "" {
+		meta["runtime_started_at"] = cleanRT
+	}
+	return meta
 }
 
 func recordNodeRemovalWithMetaInTx(ctx context.Context, tx *sql.Tx, actor, nodeID, name, sourceType string, meta map[string]any, nowISO string) error {
@@ -1531,10 +1557,13 @@ func (s *Service) clearStoppedNodesInModeBefore(ctx context.Context, mode string
 					continue
 				}
 			}
-			var name, accID, ep, stoppedAt string
+			var name, accID, ep, stoppedAt, gpuType, createdAt, runtimeStartedAt string
+			var cuPerHour float64
+			var zeroCUT4 bool
 			err := tx.QueryRowContext(ctx, "DELETE FROM pool_nodes WHERE "+eligible+
-				" RETURNING name, COALESCE(account_id,''), TRIM(COALESCE(colab_endpoint,'')), COALESCE(NULLIF(stopped_at,''), updated_at)",
-				id, mode).Scan(&name, &accID, &ep, &stoppedAt)
+				" RETURNING name, COALESCE(account_id,''), TRIM(COALESCE(colab_endpoint,'')), COALESCE(NULLIF(stopped_at,''), updated_at), "+
+				"COALESCE(gpu_type,''), cu_per_hour, COALESCE(zero_cu_t4,0) != 0, COALESCE(created_at,''), COALESCE(runtime_started_at,'')",
+				id, mode).Scan(&name, &accID, &ep, &stoppedAt, &gpuType, &cuPerHour, &zeroCUT4, &createdAt, &runtimeStartedAt)
 			if err == sql.ErrNoRows {
 				continue
 			}
@@ -1542,19 +1571,9 @@ func (s *Service) clearStoppedNodesInModeBefore(ctx context.Context, mode string
 				return err
 			}
 			accID = strings.TrimSpace(accID)
-			meta := map[string]any{
-				"mode":             mode,
-				"verified_stopped": true,
-				"stopped_at":       strings.TrimSpace(stoppedAt),
-			}
-			if accID != "" {
-				meta["account_id"] = accID
-				if mode == string(core.ModeLive) {
-					affectedAccounts = append(affectedAccounts, accID)
-				}
-			}
-			if ep != "" {
-				meta["colab_endpoint"] = ep
+			meta := buildDeletedCloudNodeAuditMeta(mode, accID, ep, stoppedAt, true, gpuType, cuPerHour, zeroCUT4, createdAt, runtimeStartedAt)
+			if accID != "" && mode == string(core.ModeLive) {
+				affectedAccounts = append(affectedAccounts, accID)
 			}
 			if err := recordNodeRemovalWithMetaInTx(ctx, tx, actor, id, name, "colab", meta, nowISO); err != nil {
 				return err

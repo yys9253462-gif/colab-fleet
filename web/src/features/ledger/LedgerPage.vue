@@ -35,10 +35,16 @@ import { formatCu, formatCuRate, formatRunwayHoursText, maskAccountAlias } from 
 import { handleTabListKeydown } from "@/shared/utils/useTabKeyboard";
 import AuditLogsTable from "./AuditLogsTable.vue";
 import LedgerRecordsTable from "./LedgerRecordsTable.vue";
-import { formatLedgerAmount, ledgerRecordParams, type LedgerGpuFilter } from "./ledgerRecords";
+import {
+  formatLedgerAmount,
+  ledgerRecordParams,
+  resolveLedgerTodaySummaryMeta,
+  type LedgerGpuFilter,
+  type LedgerSummaryWithEstimate
+} from "./ledgerRecords";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
-type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"];
+type LedgerSummaryOut = LedgerSummaryWithEstimate;
 type AuditExportOut = components["schemas"]["AuditExportOut"];
 type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
 
@@ -174,6 +180,24 @@ const poolTotalRemaining = computed(
 );
 const dispatchableRemaining = computed(() => summary.value?.dispatchable_cu_remaining);
 
+const todaySummaryMeta = computed(() => {
+  if (typeof resolveLedgerTodaySummaryMeta === "function") {
+    return resolveLedgerTodaySummaryMeta(summary.value, mode.value);
+  }
+  if (mode.value === "simulation") {
+    return { caption: "仿真演练 · 按 UTC 统计", breakdownText: "", includesEstimate: false };
+  }
+  const est = Number(summary.value?.today_estimated_consumed_cu ?? 0);
+  const includesEst = Boolean(summary.value?.today_includes_estimate) || (Number.isFinite(est) && est > 0);
+  return {
+    caption: includesEst
+      ? "本地净记账（含待官方核对的停机估算） · 按 UTC 统计"
+      : "本地净记账（含停机估算，以官方核对为准） · 按 UTC 统计",
+    breakdownText: "",
+    includesEstimate: includesEst
+  };
+});
+
 const curveData = computed<ChartDataPoint[]>(() =>
   (summary.value?.daily_curve ?? []).map((pt) => ({
     label: pt.date.slice(5),
@@ -262,14 +286,27 @@ async function exportLedgerCsv(): Promise<void> {
   }, 120000);
   try {
     const qs = ledgerRecordParams(mode.value, days.value, drillAccountId.value, drillGpuType.value);
-    const scope = [mode.value === "live" ? "真实云端" : "仿真演练", `近 ${days.value} 天`];
-    if (drillAccountId.value) {
-      const alias = filterableAccounts.value.find(item => item.account_id === drillAccountId.value)?.account_alias;
-      scope.push(`账号筛选「${maskAccountAlias(alias || drillAccountId.value, ui.privacyMask)}」`);
-    }
-    if (drillGpuType.value !== "") {
-      scope.push(`显卡筛选「${drillGpuType.value ?? "未关联显卡"}」`);
-    }
+    const snapshotMode = mode.value;
+    const snapshotDays = days.value;
+    const snapshotAccountId = drillAccountId.value;
+    const alias = snapshotAccountId
+      ? filterableAccounts.value.find(item => item.account_id === snapshotAccountId)?.account_alias
+      : undefined;
+    const snapshotGpuType = drillGpuType.value;
+    // 在导出回执渲染当下实时读取 ui.privacyMask，避免发起导出到返回期间开启隐私保护后残留未掩码别名
+    const buildExportScope = () => {
+      const scope = [
+        snapshotMode === "live" ? "真实云端（本地净记账，含待核对估算）" : "仿真演练",
+        `近 ${snapshotDays} 天`
+      ];
+      if (snapshotAccountId) {
+        scope.push(`账号筛选「${maskAccountAlias(alias || snapshotAccountId, ui.privacyMask)}」`);
+      }
+      if (snapshotGpuType !== "") {
+        scope.push(`显卡筛选「${snapshotGpuType ?? "未关联显卡"}」`);
+      }
+      return scope;
+    };
     const filename = `算力账单-${mode.value}-${days.value}天${hasLedgerFilters.value ? "-已筛选" : ""}-${todayStamp()}.csv`;
     const headers: Record<string, string> = {};
     const token = getStoredToken();
@@ -315,10 +352,10 @@ async function exportLedgerCsv(): Promise<void> {
       ui.notify(
         partial ? "info" : "success",
         partial ? "中文算力账单已部分导出" : "中文算力账单已导出",
-        `${scope.join(" · ")}。${counts}${partial ? "请收窄筛选范围后分批导出。" : ""}`
+        `${buildExportScope().join(" · ")}。${counts}${partial ? "请收窄筛选范围后分批导出。" : ""}`
       );
     } else {
-      ui.notify("info", "中文算力账单已导出", `${scope.join(" · ")}。服务未提供行数统计，请核对下载记录。`);
+      ui.notify("info", "中文算力账单已导出", `${buildExportScope().join(" · ")}。服务未提供行数统计，请核对下载记录。`);
     }
   } catch (err) {
     if (isUnmounted) return;
@@ -454,8 +491,8 @@ const pruneMutation = useMutation({
       title="双口径对账与账单留档说明"
       summary="切换计量口径和统计时间，点击消耗分布可筛选对应流水。"
       :tips="[
-        '真实云端与仿真演练分别统计，演练消耗不计入真实账单。',
-        '账单 CSV 按当前口径、天数及筛选条件导出。清理历史前，请核对备份是否覆盖待清理的流水。'
+        '真实云端与仿真演练分别统计，演练消耗不计入真实账单；真实云端汇总与曲线为本地净记账（含停机估算与同步冲回），最终实扣以官方同步对账为准。',
+        '账单 CSV 按当前口径、天数及筛选条件导出（包含官方确认与待官方核对的估算明细）。清理历史前，请核对备份是否覆盖待清理的流水。'
       ]"
     />
 
@@ -472,7 +509,8 @@ const pruneMutation = useMutation({
         <span class="metric-label"><span><Flame aria-hidden="true" /></span>今日已耗算力</span>
         <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ formatLedgerAmount(summary?.today_consumed_cu ?? 0) }}</strong>计算单元</span>
-        <span class="metric-detail">{{ mode === 'live' ? '真实云端实扣' : '仿真演练' }} · 按 UTC 统计</span>
+        <span class="metric-detail" data-testid="ledger-today-caption">{{ todaySummaryMeta.caption }}</span>
+        <span v-if="!summaryPending && todaySummaryMeta.breakdownText" class="metric-detail" data-testid="ledger-today-breakdown">{{ todaySummaryMeta.breakdownText }}</span>
       </div>
       <div class="metric-card nexus-card-hover window">
         <span class="metric-label"><span><Activity aria-hidden="true" /></span>近 {{ days }} 天窗口消耗</span>
@@ -493,7 +531,7 @@ const pruneMutation = useMutation({
         <div class="analysis-heading">
           <div>
             <h3><span class="section-icon"><Activity aria-hidden="true" /></span>近 {{ days }} 天每日算力消耗趋势</h3>
-            <p>{{ mode === "live" ? "真实云端" : "仿真演练" }} · 按 UTC 自然日统计{{ chartVariant === 'bar' ? '，高亮标出峰值日' : '' }}</p>
+            <p>{{ mode === "live" ? "真实云端本地净记账（含停机估算与同步冲回，以官方对账为准）" : "仿真演练" }} · 按 UTC 自然日统计{{ chartVariant === 'bar' ? '，高亮标出峰值日' : '' }}</p>
           </div>
           <div
             role="tablist"

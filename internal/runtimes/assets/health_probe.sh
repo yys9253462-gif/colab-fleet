@@ -176,10 +176,11 @@ if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "405" ]; then
     fi
   } || true
 fi
-# 兼容 Strata /health 就绪契约：未完成模型载入（"loaded": false）时绝不误报 200 就绪，loaded: true 时正常放行。
+# 兼容 Strata /health 就绪契约：未完成模型载入（"loaded": false）或引擎崩溃重载中（reloading/loading/unhealthy/ready:false）绝不误报 200 就绪。
 if [ "$HTTP_CODE" = "200" ] && [ -n "$RESP_BODY" ]; then
-  case "$(printf '%s' "$RESP_BODY" | tr -d ' \t\r\n')" in
-    *'"loaded":false'*) HTTP_CODE="503" ;;
+  _nexus_compact_health=$(printf '%s' "$RESP_BODY" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+  case "$_nexus_compact_health" in
+    *'"loaded":false'*|*'"reloading":true'*|*'"ready":false'*|*'"engine_alive":false'*|*'"status":"loading"'*|*'"status":"reloading"'*|*'"status":"restarting"'*|*'"status":"starting"'*|*'"status":"error"'*|*'"status":"unhealthy"'*) HTTP_CODE="503" ;;
   esac
 fi
 echo "__NEXUS_HTTP__:${HTTP_CODE}"
@@ -235,6 +236,25 @@ fi
 echo "__NEXUS_LOG_START__"
 if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LOG_FILE" ] && [ -O "$LOG_FILE" ]; then
   if [ "$PROC_ALIVE" = "0" ] && [ "$HTTP_CODE" != "200" ]; then
+    # Strata 独立引擎日志与退出回执按当次部署尝试绑定（mtime 校验杜绝串读同端口旧部署残留）
+    _STRATA_DIR="${LOG_FILE%/*}"
+    _STRATA_ATTEMPT_FILE="${_STRATA_DIR}/nexus_strata_attempt_${PORT}.txt"
+    _STRATA_EXIT_FILE="${_STRATA_DIR}/nexus_strata_exit_${PORT}.txt"
+    _STRATA_ENG_LOG=""
+    _STRATA_ATTEMPT_ID=""
+    case "${LOG_FILE##*/}" in
+      nexus_strata_${PORT}.log)
+        if _nexus_readable_log "$_STRATA_ATTEMPT_FILE"; then
+          _STRATA_ATTEMPT_ID=$(head -n 1 "$_STRATA_ATTEMPT_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)
+        fi
+        _cand_eng="${_STRATA_DIR}/nexus_strata_engine_${PORT}.log"
+        if _nexus_readable_log "$_cand_eng"; then
+          if [ -z "$_STRATA_ATTEMPT_ID" ] || ! _nexus_readable_log "$_STRATA_ATTEMPT_FILE" || [ ! "$_cand_eng" -ot "$_STRATA_ATTEMPT_FILE" ]; then
+            _STRATA_ENG_LOG="$_cand_eng"
+          fi
+        fi
+        ;;
+    esac
     # vLLM 的分词器原因位于多行异常中间。保留一条内层原因，避免被后续各进程的退出报错挤出十行窗口。
     ERR_HITS=$(awk '
       /^[[:space:]]*(\([^)]+\)[[:space:]]+)?(INFO|DEBUG)([[:space:]:]|$)|non-default args:[[:space:]]*\{|^[[:space:]]*\[(自检通过|分词器检查通过|解析器探测)\]|^[[:space:]]*\[自检警告\].*不阻塞启动|^[[:space:]]*\[自检提示\].*按默认启动/ { next }
@@ -243,8 +263,8 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
       /Engine core initialization failed/ { next }
       {
         low = tolower($0)
-        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|ValidationError|AcceleratorError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|RepositoryNotFoundError|401 Client Error|403 Client Error|404 Client Error|429 Too Many Requests|Too Many Requests|CAS Client Error|File reconstruction error|No space left|Address already in use|Errno 98|显卡不兼容|架构不兼容|硬件不兼容|磁盘空间不足拦截|门控模型拦截|转写需要|未找到.*sgl-?omni|CUDA 异常|依赖解析失败|ResolutionImpossible|启动脚本异常退出|权重下载异常退出|Python[[:space:]]*版本不兼容|需要[[:space:]]*Python[[:space:]]*3\.|虚拟环境.*失败|独立隔离环境|FAILED/ ||
-            low ~ /cuda out of memory|hip out of memory|no host memory|cannot allocate memory|glibc_2\.|too old for strata|too old for basalt|libcublas\.so\.13|sm_120|checksum mismatch|exceeds available mamba cache blocks|mtp speculative decoding needs|modelopt currently only supports|provided ptx was compiled with an unsupported toolchain|repository not found|429 too many requests|too many requests|cas client error|file reconstruction error|rate limit exceeded|requires a different python|unsupported python version|compute capability|gptq[-_ ]?marlin|ffmpeg.*(not found|is required)|sgl-?omni.*not found|torch\.cuda\.is_available\(\)|found no nvidia driver|cuda initialization|dealing-with-dependency-conflicts|no solution found when resolving|conflicting dependencies|no such option:|ensurepip|invalid choice|unrecognized arguments:|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
+        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|ValidationError|AcceleratorError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|RepositoryNotFoundError|401 Client Error|403 Client Error|404 Client Error|429 Too Many Requests|Too Many Requests|CAS Client Error|File reconstruction error|No space left|Address already in use|Errno 98|显卡不兼容|架构不兼容|硬件不兼容|磁盘空间不足拦截|门控模型拦截|转写需要|未找到.*sgl-?omni|CUDA 异常|依赖解析失败|ResolutionImpossible|启动脚本异常退出|权重下载异常退出|Python[[:space:]]*版本不兼容|需要[[:space:]]*Python[[:space:]]*3\.|虚拟环境.*失败|独立隔离环境|\[Strata 配置错误\]|\[星穹退出\]|FAILED/ ||
+            low ~ /cuda out of memory|hip out of memory|no host memory|cannot allocate memory|glibc_2\.|too old for strata|too old for basalt|libcublas\.so\.13|sm_120|checksum mismatch|exceeds available mamba cache blocks|mtp speculative decoding needs|modelopt currently only supports|provided ptx was compiled with an unsupported toolchain|repository not found|429 too many requests|too many requests|cas client error|file reconstruction error|rate limit exceeded|requires a different python|unsupported python version|compute capability|gptq[-_ ]?marlin|ffmpeg.*(not found|is required)|sgl-?omni.*not found|torch\.cuda\.is_available\(\)|found no nvidia driver|cuda initialization|dealing-with-dependency-conflicts|no solution found when resolving|conflicting dependencies|no such option:|ensurepip|invalid choice|unrecognized arguments:|unknown option|is a native \(iq\) pack|needs --native|needs the profile-filled vram expert tier|no vram is left for the expert cache|is not a resident bf16 tensor|hc_attn_up|engine stopped unexpectedly|engine-death|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
           lines[n % 10] = $0; n++
         }
       }
@@ -254,10 +274,22 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
         for (i = (n > limit ? n - limit : 0); i < n; i++) print lines[i % 10]
         if (root) print root
       }
-    ' "$LOG_FILE" 2>/dev/null || true)
+    ' "$LOG_FILE" ${_STRATA_ENG_LOG:+"$_STRATA_ENG_LOG"} 2>/dev/null || true)
+    if [ -n "$_STRATA_ATTEMPT_ID" ] && _nexus_readable_log "$_STRATA_EXIT_FILE"; then
+      _ex_aid=$(awk -F= '$1=="attempt_id"{print $2}' "$_STRATA_EXIT_FILE" 2>/dev/null | head -n 1 || true)
+      if [ "$_ex_aid" = "$_STRATA_ATTEMPT_ID" ] && ! printf '%s\n' "$ERR_HITS" | grep -q '\[星穹退出\]'; then
+        _ex_line=$(awk -F= '{printf "%s=%s ", $1, $2}' "$_STRATA_EXIT_FILE" 2>/dev/null || true)
+        [ -n "$_ex_line" ] && echo "[星穹退出] ${_ex_line% }"
+      fi
+    fi
     if [ -n "$ERR_HITS" ]; then
       printf '%s\n' "$ERR_HITS"
       echo "--- 日志末尾 ---"
+    fi
+    if [ -n "$_STRATA_ENG_LOG" ]; then
+      echo "--- 引擎日志末尾 ---"
+      tail -c 16384 "$_STRATA_ENG_LOG" 2>/dev/null | tail -n 30 | tr '\r' '\n' | tail -n 15 || true
+      echo "--- 运行日志末尾 ---"
     fi
     tail -c 32768 "$LOG_FILE" 2>/dev/null | tail -n 40 | tr '\r' '\n' | tail -n 20 || true
   else

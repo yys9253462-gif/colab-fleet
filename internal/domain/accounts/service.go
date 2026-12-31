@@ -456,11 +456,9 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 	var currentRunway *float64
 	if effBurnRate > 0 && balanceReported {
 		bs, _ := cu.Load(ctx, reader, id, now)
-		inflight := 0.0
-		if mode == string(core.ModeLive) && observedAt.Valid {
-			inflight = cu.EstimateInflightCU(observedAt.String, effBurnRate, now)
+		if detail, rErr := ledger.ComputeAccountRunway(ctx, reader, id, mode, bs, bal, observedAt.String, effBurnRate, balanceReported, now); rErr == nil {
+			currentRunway = detail.CurrentRunwayHours
 		}
-		currentRunway = cu.RunwayHoursWithBatches(bs, bal, effBurnRate, inflight, now)
 	}
 	item := &AccountOut{
 		ActiveGPUCount:       activeGPUCount,
@@ -570,11 +568,9 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 	var currentRunway *float64
 	if effBurnRate > 0 && balanceReported {
 		bs, _ := cu.Load(ctx, exec, id, now)
-		inflight := 0.0
-		if mode == string(core.ModeLive) && observedAt.Valid {
-			inflight = cu.EstimateInflightCU(observedAt.String, effBurnRate, now)
+		if detail, rErr := ledger.ComputeAccountRunway(ctx, exec, id, mode, bs, bal, observedAt.String, effBurnRate, balanceReported, now); rErr == nil {
+			currentRunway = detail.CurrentRunwayHours
 		}
-		currentRunway = cu.RunwayHoursWithBatches(bs, bal, effBurnRate, inflight, now)
 	}
 	item := &AccountOut{
 		ActiveGPUCount:       activeGPUCount,

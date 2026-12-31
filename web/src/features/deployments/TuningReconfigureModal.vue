@@ -15,7 +15,7 @@ import {
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDeploymentNode, maskDeploymentText } from "@/shared/utils/format";
+import { formatDeploymentNode, maskDeploymentText, maskNodeGuardReason } from "@/shared/utils/format";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import MediaTuningFields from "./MediaTuningFields.vue";
@@ -24,11 +24,16 @@ import { audioCapabilities, deploymentAudioProtocol, validSpeaker } from "../pla
 import {
   CONTEXT_PRESETS,
   VRAM_SAFE_FRACTION,
+  buildReconfigureMatrixRequest,
+  buildReconfigureSubmitParams,
   evaluateVramGuard,
+  extractReconfigureInitialState,
   formatAdvancedOptionLabel,
   formatQuantLabel,
   matchesContextPreset,
-  parseExplicitVllmMemUtil
+  normalizeVisionMode,
+  parseExplicitVllmMemUtil,
+  resolveAuthoritativeNodeVram
 } from "../recipes/vramEstimate";
 import { describeEstimate, useVramMatrix } from "../recipes/useVramMatrix";
 import { CLOUD_DISK_SAFE_LIMIT_GB, evaluateDiskBudget, isSshNode } from "../recipes/nodeSource";
@@ -173,8 +178,9 @@ const reconfigQuant = ref("");
 const reconfigCtx = ref<number | null>(null);
 const reconfigVisionMode = ref("");
 const reconfigKvCacheDtype = ref("");
+const reconfigKvCacheType = ref("");
+const reconfigParallelSlots = ref("");
 const reconfigLowRamMode = ref("");
-const reconfigBasaltVariant = ref("");
 const reconfigBasaltDrafter = ref("");
 const reconfigBasaltPleIo = ref("");
 const reconfigUncensoredLora = ref("");
@@ -186,17 +192,28 @@ const origQuant = ref("");
 const origCtx = ref<number | null>(null);
 const origVisionMode = ref("");
 const origKvCacheDtype = ref("");
+const origKvCacheType = ref("");
+const origParallelSlots = ref("");
 const origLowRamMode = ref("");
-const origBasaltVariant = ref("");
 const origBasaltDrafter = ref("");
 const origBasaltPleIo = ref("");
 const origUncensoredLora = ref("");
 const origGpuMemUtil = ref("");
 const origGpuLayers = ref("");
 
+// Basalt 量化唯一权威状态：reconfigBasaltVariant 双向代理至 reconfigQuant，根治双重量化控件互相覆盖冲突
+const reconfigBasaltVariant = computed<string>({
+  get: () => reconfigQuant.value,
+  set: (val: string) => {
+    reconfigQuant.value = val;
+  }
+});
+const origBasaltVariant = computed<string>(() => (isBasaltDeployment.value ? origQuant.value : ""));
+
 const visionModeOptions = computed<string[]>(() => {
   const declared = recipeExtractedParams.value.find((p) => p.key === "vision_mode")?.options;
-  const base = declared && declared.length > 0 ? declared : origVisionMode.value ? ["off", "on"] : [];
+  const fallback = isBasaltDeployment.value ? ["off", "dynamic"] : origVisionMode.value ? ["off", "on"] : [];
+  const base = declared && declared.length > 0 ? declared : fallback;
   if (origVisionMode.value && !base.includes(origVisionMode.value)) {
     return [...base, origVisionMode.value];
   }
@@ -208,6 +225,34 @@ const kvCacheDtypeOptions = computed<string[]>(() => {
   const base = declared && declared.length > 0 ? declared : origKvCacheDtype.value ? ["fp8", "nvfp4", "auto"] : [];
   if (origKvCacheDtype.value && !base.includes(origKvCacheDtype.value)) {
     return [...base, origKvCacheDtype.value];
+  }
+  return base;
+});
+
+const kvCacheTypeOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "kv_cache_type")?.options;
+  const fallback = isBasaltDeployment.value
+    ? ["int8", "fp16", "nvfp4"]
+    : origKvCacheType.value
+    ? [origKvCacheType.value]
+    : [];
+  const base = declared && declared.length > 0 ? declared : fallback;
+  if (origKvCacheType.value && !base.includes(origKvCacheType.value)) {
+    return [...base, origKvCacheType.value];
+  }
+  return base;
+});
+
+const parallelSlotsOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "parallel_slots")?.options;
+  const fallback = isBasaltDeployment.value
+    ? ["1", "2", "4", "8"]
+    : origParallelSlots.value
+    ? [origParallelSlots.value]
+    : [];
+  const base = declared && declared.length > 0 ? declared : fallback;
+  if (origParallelSlots.value && !base.includes(origParallelSlots.value)) {
+    return [...base, origParallelSlots.value];
   }
   return base;
 });
@@ -225,7 +270,12 @@ const lowRamModeOptions = computed<string[]>(() => {
   return base;
 });
 
+// 顶部通用量化按钮已覆盖 Basalt（quant_param_key === "basalt_variant"）时隐藏重复下拉框，避免双控件混淆
+const showGenericQuantSection = computed(() =>
+  Boolean(props.deployment?.quant_param_key && realQuantOptions.value.length > 0)
+);
 const basaltVariantOptions = computed<string[]>(() => {
+  if (showGenericQuantSection.value && isBasaltDeployment.value) return [];
   const declared = recipeExtractedParams.value.find((p) => p.key === "basalt_variant")?.options;
   const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltVariant.value ? ["NVFP4", "MXFP8"] : [];
   if (origBasaltVariant.value && !base.includes(origBasaltVariant.value)) {
@@ -265,6 +315,8 @@ const hasReconfigureTab = computed(() => {
     (dep.quant_param_key && realQuantOptions.value.length > 0) ||
     visionModeOptions.value.length > 0 ||
     kvCacheDtypeOptions.value.length > 0 ||
+    kvCacheTypeOptions.value.length > 0 ||
+    parallelSlotsOptions.value.length > 0 ||
     lowRamModeOptions.value.length > 0 ||
     isVllmDeployment.value ||
     isStrataDeployment.value ||
@@ -332,7 +384,7 @@ watch(
       const detail = await apiFetch<RecipeOut>(`/api/recipes/${encodeURIComponent(recipeId)}`, { signal: ctrl.signal });
       if (!ctrl.signal.aborted && detail && detail.id === recipeId) {
         recipeDetail.value = detail;
-        // 配方声明了视觉模式或键值缓存精度且原部署未显式落键时，按配方默认值补齐预检显示
+        // 配方声明了视觉模式、键值缓存精度或并发槽位且原部署未显式落键时，按配方默认值补齐预检显示（绝不覆盖已有部署的真实运行值）
         const wf = (detail.workflow_json || {}) as Record<string, unknown>;
         if (!reconfigVisionMode.value && typeof wf.vision_mode === "string" && wf.vision_mode.trim()) {
           origVisionMode.value = wf.vision_mode.trim().toLowerCase();
@@ -341,6 +393,14 @@ watch(
         if (!reconfigKvCacheDtype.value && typeof wf.kv_cache_dtype === "string" && wf.kv_cache_dtype.trim()) {
           origKvCacheDtype.value = wf.kv_cache_dtype.trim().toLowerCase();
           reconfigKvCacheDtype.value = origKvCacheDtype.value;
+        }
+        if (!reconfigKvCacheType.value && typeof wf.kv_cache_type === "string" && wf.kv_cache_type.trim()) {
+          origKvCacheType.value = wf.kv_cache_type.trim().toLowerCase();
+          reconfigKvCacheType.value = origKvCacheType.value;
+        }
+        if (!reconfigParallelSlots.value && wf.parallel_slots != null && String(wf.parallel_slots).trim()) {
+          origParallelSlots.value = String(wf.parallel_slots).trim();
+          reconfigParallelSlots.value = origParallelSlots.value;
         }
         if (!reconfigLowRamMode.value && typeof wf.low_ram_mode === "string" && wf.low_ram_mode.trim()) {
           origLowRamMode.value = wf.low_ram_mode.trim().toLowerCase();
@@ -355,31 +415,85 @@ watch(
   }
 );
 
+function currentReconfigFormState() {
+  return {
+    quant: reconfigQuant.value,
+    ctx: reconfigCtx.value,
+    visionMode: reconfigVisionMode.value,
+    kvCacheDtype: reconfigKvCacheDtype.value,
+    kvCacheType: reconfigKvCacheType.value,
+    parallelSlots: reconfigParallelSlots.value,
+    lowRamMode: reconfigLowRamMode.value,
+    basaltDrafter: reconfigBasaltDrafter.value,
+    basaltPleIo: reconfigBasaltPleIo.value,
+    uncensoredLora: reconfigUncensoredLora.value,
+    gpuMemUtil: reconfigGpuMemUtil.value,
+    gpuLayers: reconfigGpuLayers.value,
+    gpuLayersParamKey: gpuLayersParamKey.value
+  };
+}
+
+function originalReconfigFormState() {
+  return {
+    quant: origQuant.value,
+    ctx: origCtx.value,
+    visionMode: origVisionMode.value,
+    kvCacheDtype: origKvCacheDtype.value,
+    kvCacheType: origKvCacheType.value,
+    parallelSlots: origParallelSlots.value,
+    lowRamMode: origLowRamMode.value,
+    basaltDrafter: origBasaltDrafter.value,
+    basaltPleIo: origBasaltPleIo.value,
+    uncensoredLora: origUncensoredLora.value,
+    gpuMemUtil: origGpuMemUtil.value,
+    gpuLayers: origGpuLayers.value,
+    gpuLayersParamKey: gpuLayersParamKey.value
+  };
+}
+
 const estimateRequest = computed(() => {
   const dep = props.deployment;
   if (!props.open || activeTab.value !== "reconfigure" || !hasReconfigureTab.value || !dep) return null;
-  const visionRaw = reconfigVisionMode.value.trim().toLowerCase();
+  if (typeof buildReconfigureMatrixRequest === "function") {
+    return buildReconfigureMatrixRequest({
+      deployment: dep,
+      state: currentReconfigFormState(),
+      effectiveMemUtil: effectiveReconfigMemUtil.value,
+      includeNodeCapacity: true
+    });
+  }
+  const visionRaw =
+    typeof normalizeVisionMode === "function"
+      ? normalizeVisionMode(reconfigVisionMode.value) ?? ""
+      : reconfigVisionMode.value.trim().toLowerCase();
   const kvRaw = reconfigKvCacheDtype.value.trim().toLowerCase();
+  const kvTypeRaw = reconfigKvCacheType.value.trim().toLowerCase();
+  const slotsRaw = reconfigParallelSlots.value.trim();
   const lowRamRaw = reconfigLowRamMode.value.trim().toLowerCase();
   const loraRaw = reconfigUncensoredLora.value.trim().toLowerCase();
   const memUtil = effectiveReconfigMemUtil.value;
   const gpuLayersClean = String(reconfigGpuLayers.value ?? "").trim();
   const gpuLayersNum = gpuLayersClean ? Number(gpuLayersClean) : NaN;
-  const basaltVariantRaw = reconfigBasaltVariant.value.trim();
+  const canonicalQuant = reconfigQuant.value.trim();
+  const basaltVariantRaw = isBasaltDeployment.value ? canonicalQuant : "";
   const basaltDrafterRaw = reconfigBasaltDrafter.value.trim();
   const basaltPleIoRaw = reconfigBasaltPleIo.value.trim();
   const payload: Partial<components["schemas"]["VRAMMatrixRequest"]> & {
     basalt_variant?: string;
     basalt_drafter?: string;
     basalt_ple_io?: string;
+    kv_cache_type?: string;
+    parallel_slots?: string;
   } = {
     recipe_id: dep.recipe_id,
     model_id: dep.model_name,
     reconfigure_deployment_id: dep.id,
     context_length: reconfigCtx.value || undefined,
-    quantization: (isBasaltDeployment.value ? basaltVariantRaw : reconfigQuant.value) || undefined,
-    ...(visionRaw === "on" || visionRaw === "off" ? { vision_mode: visionRaw } : {}),
+    quantization: canonicalQuant || undefined,
+    ...(visionRaw === "on" || visionRaw === "off" || visionRaw === "dynamic" ? { vision_mode: visionRaw } : {}),
     ...(kvRaw ? { kv_cache_dtype: kvRaw } : {}),
+    ...(kvTypeRaw ? { kv_cache_type: kvTypeRaw } : {}),
+    ...(slotsRaw ? { parallel_slots: slotsRaw } : {}),
     ...(lowRamRaw === "auto" || lowRamRaw === "on" || lowRamRaw === "off" ? { low_ram_mode: lowRamRaw } : {}),
     ...(loraRaw === "on" || loraRaw === "off" ? { uncensored_lora: loraRaw } : {}),
     ...(basaltVariantRaw ? { basalt_variant: basaltVariantRaw } : {}),
@@ -401,12 +515,19 @@ const currentBudget = computed(() =>
   nodeBudget(
     estimate.value,
     props.hostNode?.gpu_type,
-    isBasaltDeployment.value ? reconfigBasaltVariant.value : reconfigQuant.value,
+    reconfigQuant.value,
     reconfigNodeCapacity.value,
     props.deployment?.engine_type ? { workflow_json: { engine: props.deployment.engine_type } } : null
   )
 );
-const hardwareBlocked = computed(() => currentBudget.value.block);
+const sanitizeReconfigReason = (raw: string): string => {
+  if (!raw) return "";
+  if (typeof maskNodeGuardReason === "function") {
+    return maskNodeGuardReason(raw, ui.privacyMask, props.hostNode);
+  }
+  return maskDeploymentText(raw, ui.privacyMask, props.hostNode, props.deployment);
+};
+const hardwareBlocked = computed(() => sanitizeReconfigReason(currentBudget.value.block));
 const reconfigDiskCheck = computed(() => {
   const need = Number(estimate.value?.estimated_disk_gb ?? 0);
   if (!Number.isFinite(need) || need <= 0) return null;
@@ -432,8 +553,18 @@ const errorAllowsForceOverride = computed(() =>
 const reconfigVramCheck = computed(() => {
   const response = estimate.value;
   const capacity = reconfigNodeCapacity.value;
-  if (!response || !capacity || capacity.total_vram_gb <= 0) return null;
-  const total = capacity.total_vram_gb;
+  if (!response || !capacity) return null;
+  const resolvedVram =
+    typeof resolveAuthoritativeNodeVram === "function"
+      ? resolveAuthoritativeNodeVram(props.hostNode, capacity)
+      : {
+          effectiveVramGb: capacity.total_vram_gb,
+          rawTotalVramGb: capacity.total_vram_gb,
+          observed: true
+        };
+  const total = resolvedVram.effectiveVramGb;
+  if (total <= 0) return null;
+  const vramObserveTag = resolvedVram.observed ? "" : "（按保守有效容量 · 待实测确认）";
   const modelNeed = currentBudget.value.required;
   const occupied = Math.max(0, capacity.occupied_vram_gb || 0);
   const guard = typeof evaluateVramGuard === "function"
@@ -476,7 +607,7 @@ const reconfigVramCheck = computed(() => {
       const limitLabel = guard.vllmPoolUtil !== null && occupied === 0
         ? `vLLM 显存池上限 ${guard.effectiveLimitGb.toFixed(2)} GB，${Math.round(guard.vllmPoolUtil * 100)}%`
         : `安全线 ${guard.effectiveLimitGb.toFixed(2)} GB`;
-      text = `${describeEstimate(response)} ${modelNeed} GB，同卡其他占用 ${occupied.toFixed(2)} GB。${note}（${limitLabel}）`;
+      text = `${describeEstimate(response)} ${modelNeed} GB，同卡其他占用 ${occupied.toFixed(2)} GB。${note}（${limitLabel}）${vramObserveTag}`;
     }
   }
   const percent = Math.round((required / total) * 1000) / 10;
@@ -484,6 +615,7 @@ const reconfigVramCheck = computed(() => {
     level,
     text,
     total,
+    observed: resolvedVram.observed,
     required,
     percent,
     safeLinePercent: guard.safeLinePercent,
@@ -508,12 +640,14 @@ const reconfigRamCheck = computed(() => {
     : modeUsed === "low_ram" || (avail > 0 && required / avail > 0.78)
     ? "tight"
     : "safe";
-  const text = blockReason || (
-    blocked
-      ? `主机系统内存不足：需 ${required.toFixed(1)} GiB，当前安全可用 ${safeAvail.toFixed(1)} GiB，请将低内存模式切换为 on`
-      : modeUsed === "low_ram"
-      ? `系统内存预检通过（低内存模式 · 需 ${required.toFixed(1)} GiB，安全可用 ${safeAvail.toFixed(1)} GiB）`
-      : `系统内存预检通过（常规常驻 · 需 ${required.toFixed(1)} GiB，安全可用 ${safeAvail.toFixed(1)} GiB）`
+  const text = sanitizeReconfigReason(
+    blockReason || (
+      blocked
+        ? `主机系统内存不足：需 ${required.toFixed(1)} GiB，当前安全可用 ${safeAvail.toFixed(1)} GiB，请将低内存模式切换为 on`
+        : modeUsed === "low_ram"
+        ? `系统内存预检通过（低内存模式 · 需 ${required.toFixed(1)} GiB，安全可用 ${safeAvail.toFixed(1)} GiB）`
+        : `系统内存预检通过（常规常驻 · 需 ${required.toFixed(1)} GiB，安全可用 ${safeAvail.toFixed(1)} GiB）`
+    )
   );
   return { level, blocked, text, required, avail, total, safeAvail, observed, modeUsed };
 });
@@ -560,56 +694,78 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
     applyingChatPreset = false;
   }
 
-  const params = (dep.params || {}) as Record<string, unknown>;
-  origQuant.value = dep.quant_param_key && params[dep.quant_param_key] ? String(params[dep.quant_param_key]) : "";
-  origCtx.value =
-    dep.context_param_key && Number(params[dep.context_param_key]) > 0 ? Number(params[dep.context_param_key]) : null;
-  origVisionMode.value = typeof params.vision_mode === "string" ? params.vision_mode.trim().toLowerCase() : "";
-  origKvCacheDtype.value = typeof params.kv_cache_dtype === "string" ? params.kv_cache_dtype.trim().toLowerCase() : "";
-  origLowRamMode.value = typeof params.low_ram_mode === "string" && params.low_ram_mode.trim()
-    ? params.low_ram_mode.trim().toLowerCase()
-    : isStrataDeployment.value
-    ? "auto"
-    : "";
-  origBasaltVariant.value = typeof params.basalt_variant === "string" && params.basalt_variant.trim()
-    ? params.basalt_variant.trim()
-    : isBasaltDeployment.value
-    ? "NVFP4"
-    : "";
-  origBasaltDrafter.value = typeof params.basalt_drafter === "string" && params.basalt_drafter.trim()
-    ? params.basalt_drafter.trim().toLowerCase()
-    : isBasaltDeployment.value
-    ? "dflash2"
-    : "";
-  origBasaltPleIo.value = typeof params.basalt_ple_io === "string" && params.basalt_ple_io.trim()
-    ? params.basalt_ple_io.trim().toLowerCase()
-    : isBasaltDeployment.value
-    ? "ram"
-    : "";
-  origUncensoredLora.value = typeof params.uncensored_lora === "string" ? params.uncensored_lora.trim().toLowerCase() : "";
-  origGpuMemUtil.value =
-    params.gpu_memory_utilization !== undefined && params.gpu_memory_utilization !== null && String(params.gpu_memory_utilization).trim() !== ""
-      ? String(params.gpu_memory_utilization).trim()
-      : "";
-  if (params.gpu_layers !== undefined && params.gpu_layers !== null && String(params.gpu_layers).trim() !== "") {
-    gpuLayersParamKey.value = "gpu_layers";
-    origGpuLayers.value = String(params.gpu_layers).trim();
-  } else if (params.n_gpu_layers !== undefined && params.n_gpu_layers !== null && String(params.n_gpu_layers).trim() !== "") {
-    gpuLayersParamKey.value = "n_gpu_layers";
-    origGpuLayers.value = String(params.n_gpu_layers).trim();
-  } else if (params.ngl !== undefined && params.ngl !== null && String(params.ngl).trim() !== "") {
-    gpuLayersParamKey.value = "ngl";
-    origGpuLayers.value = String(params.ngl).trim();
+  if (typeof extractReconfigureInitialState === "function") {
+    const init = extractReconfigureInitialState(dep);
+    origQuant.value = init.quant;
+    origCtx.value = init.ctx;
+    origVisionMode.value = init.visionMode;
+    origKvCacheDtype.value = init.kvCacheDtype;
+    origKvCacheType.value = init.kvCacheType;
+    origParallelSlots.value = init.parallelSlots;
+    origLowRamMode.value = init.lowRamMode;
+    origBasaltDrafter.value = init.basaltDrafter;
+    origBasaltPleIo.value = init.basaltPleIo;
+    origUncensoredLora.value = init.uncensoredLora;
+    origGpuMemUtil.value = String(init.gpuMemUtil ?? "");
+    gpuLayersParamKey.value = init.gpuLayersParamKey;
+    origGpuLayers.value = String(init.gpuLayers ?? "");
   } else {
-    gpuLayersParamKey.value = "gpu_layers";
-    origGpuLayers.value = "";
+    const params = (dep.params || {}) as Record<string, unknown>;
+    origQuant.value = isBasaltDeployment.value
+      ? String(params.basalt_variant ?? (dep.quant_param_key ? params[dep.quant_param_key] : undefined) ?? "NVFP4").trim()
+      : dep.quant_param_key && params[dep.quant_param_key]
+      ? String(params[dep.quant_param_key])
+      : "";
+    origCtx.value =
+      dep.context_param_key && Number(params[dep.context_param_key]) > 0 ? Number(params[dep.context_param_key]) : null;
+    origVisionMode.value = typeof params.vision_mode === "string" ? params.vision_mode.trim().toLowerCase() : "";
+    origKvCacheDtype.value = typeof params.kv_cache_dtype === "string" ? params.kv_cache_dtype.trim().toLowerCase() : "";
+    origKvCacheType.value = typeof params.kv_cache_type === "string" ? params.kv_cache_type.trim().toLowerCase() : "";
+    origParallelSlots.value =
+      params.parallel_slots !== undefined && params.parallel_slots !== null && String(params.parallel_slots).trim() !== ""
+        ? String(params.parallel_slots).trim()
+        : "";
+    origLowRamMode.value = typeof params.low_ram_mode === "string" && params.low_ram_mode.trim()
+      ? params.low_ram_mode.trim().toLowerCase()
+      : isStrataDeployment.value
+      ? "auto"
+      : "";
+    origBasaltDrafter.value = typeof params.basalt_drafter === "string" && params.basalt_drafter.trim()
+      ? params.basalt_drafter.trim().toLowerCase()
+      : isBasaltDeployment.value
+      ? "dflash2"
+      : "";
+    origBasaltPleIo.value = typeof params.basalt_ple_io === "string" && params.basalt_ple_io.trim()
+      ? params.basalt_ple_io.trim().toLowerCase()
+      : isBasaltDeployment.value
+      ? "ram"
+      : "";
+    origUncensoredLora.value = typeof params.uncensored_lora === "string" ? params.uncensored_lora.trim().toLowerCase() : "";
+    origGpuMemUtil.value =
+      params.gpu_memory_utilization !== undefined && params.gpu_memory_utilization !== null && String(params.gpu_memory_utilization).trim() !== ""
+        ? String(params.gpu_memory_utilization).trim()
+        : "";
+    if (params.gpu_layers !== undefined && params.gpu_layers !== null && String(params.gpu_layers).trim() !== "") {
+      gpuLayersParamKey.value = "gpu_layers";
+      origGpuLayers.value = String(params.gpu_layers).trim();
+    } else if (params.n_gpu_layers !== undefined && params.n_gpu_layers !== null && String(params.n_gpu_layers).trim() !== "") {
+      gpuLayersParamKey.value = "n_gpu_layers";
+      origGpuLayers.value = String(params.n_gpu_layers).trim();
+    } else if (params.ngl !== undefined && params.ngl !== null && String(params.ngl).trim() !== "") {
+      gpuLayersParamKey.value = "ngl";
+      origGpuLayers.value = String(params.ngl).trim();
+    } else {
+      gpuLayersParamKey.value = "gpu_layers";
+      origGpuLayers.value = "";
+    }
   }
   reconfigQuant.value = origQuant.value;
   reconfigCtx.value = origCtx.value;
   reconfigVisionMode.value = origVisionMode.value;
   reconfigKvCacheDtype.value = origKvCacheDtype.value;
+  reconfigKvCacheType.value = origKvCacheType.value;
+  reconfigParallelSlots.value = origParallelSlots.value;
   reconfigLowRamMode.value = origLowRamMode.value;
-  reconfigBasaltVariant.value = origBasaltVariant.value;
   reconfigBasaltDrafter.value = origBasaltDrafter.value;
   reconfigBasaltPleIo.value = origBasaltPleIo.value;
   reconfigUncensoredLora.value = origUncensoredLora.value;
@@ -699,8 +855,9 @@ const reconfigDirty = computed(
     reconfigCtx.value !== origCtx.value ||
     reconfigVisionMode.value !== origVisionMode.value ||
     reconfigKvCacheDtype.value !== origKvCacheDtype.value ||
+    reconfigKvCacheType.value !== origKvCacheType.value ||
+    reconfigParallelSlots.value !== origParallelSlots.value ||
     reconfigLowRamMode.value !== origLowRamMode.value ||
-    reconfigBasaltVariant.value !== origBasaltVariant.value ||
     reconfigBasaltDrafter.value !== origBasaltDrafter.value ||
     reconfigBasaltPleIo.value !== origBasaltPleIo.value ||
     String(reconfigGpuMemUtil.value ?? "").trim() !== origGpuMemUtil.value ||
@@ -789,46 +946,63 @@ async function handleSave(): Promise<void> {
       emit("updated", updated);
       emit("update:open", false);
     } else {
-      const params: Record<string, unknown> = {};
-      if (dep.quant_param_key && reconfigQuant.value) params[dep.quant_param_key] = reconfigQuant.value;
-      if (dep.context_param_key && reconfigCtx.value) params[dep.context_param_key] = reconfigCtx.value;
-      if (reconfigVisionMode.value && (reconfigVisionMode.value !== origVisionMode.value || origVisionMode.value)) {
-        params.vision_mode = reconfigVisionMode.value;
-      }
-      if (reconfigKvCacheDtype.value && (reconfigKvCacheDtype.value !== origKvCacheDtype.value || origKvCacheDtype.value)) {
-        params.kv_cache_dtype = reconfigKvCacheDtype.value;
-      }
-      if (reconfigLowRamMode.value && (reconfigLowRamMode.value !== origLowRamMode.value || origLowRamMode.value)) {
-        params.low_ram_mode = reconfigLowRamMode.value;
-      }
-      if (reconfigBasaltVariant.value && (reconfigBasaltVariant.value !== origBasaltVariant.value || origBasaltVariant.value)) {
-        params.basalt_variant = reconfigBasaltVariant.value;
-      }
-      if (reconfigBasaltDrafter.value && (reconfigBasaltDrafter.value !== origBasaltDrafter.value || origBasaltDrafter.value)) {
-        params.basalt_drafter = reconfigBasaltDrafter.value;
-      }
-      if (reconfigBasaltPleIo.value && (reconfigBasaltPleIo.value !== origBasaltPleIo.value || origBasaltPleIo.value)) {
-        params.basalt_ple_io = reconfigBasaltPleIo.value;
-      }
-      const cleanMemUtil = String(reconfigGpuMemUtil.value ?? "").trim();
-      if (cleanMemUtil !== origGpuMemUtil.value) {
-        if (cleanMemUtil === "") {
-          params.gpu_memory_utilization = "";
-        } else {
-          const parsedUtil = Number(cleanMemUtil);
-          if (!Number.isFinite(parsedUtil) || parsedUtil <= 0.05 || parsedUtil > 0.99) {
-            throw new Error("vLLM 显存池利用率须在 0.06 ~ 0.99 之间，留空将跟随默认策略");
+      let params: Record<string, unknown> = {};
+      if (typeof buildReconfigureSubmitParams === "function") {
+        const built = buildReconfigureSubmitParams({
+          deployment: dep,
+          current: currentReconfigFormState(),
+          original: originalReconfigFormState()
+        });
+        if (!built.ok) throw new Error(built.error);
+        params = built.params;
+      } else {
+        const canonicalQuant = reconfigQuant.value.trim();
+        if (canonicalQuant) {
+          if (dep.quant_param_key) params[dep.quant_param_key] = canonicalQuant;
+          if (isBasaltDeployment.value) params.basalt_variant = canonicalQuant;
+        }
+        if (dep.context_param_key && reconfigCtx.value) params[dep.context_param_key] = reconfigCtx.value;
+        if (reconfigVisionMode.value && (reconfigVisionMode.value !== origVisionMode.value || origVisionMode.value)) {
+          params.vision_mode = reconfigVisionMode.value;
+        }
+        if (reconfigKvCacheDtype.value && (reconfigKvCacheDtype.value !== origKvCacheDtype.value || origKvCacheDtype.value)) {
+          params.kv_cache_dtype = reconfigKvCacheDtype.value;
+        }
+        if (reconfigKvCacheType.value && (reconfigKvCacheType.value !== origKvCacheType.value || origKvCacheType.value)) {
+          params.kv_cache_type = reconfigKvCacheType.value;
+        }
+        if (reconfigParallelSlots.value && (reconfigParallelSlots.value !== origParallelSlots.value || origParallelSlots.value)) {
+          params.parallel_slots = reconfigParallelSlots.value;
+        }
+        if (reconfigLowRamMode.value && (reconfigLowRamMode.value !== origLowRamMode.value || origLowRamMode.value)) {
+          params.low_ram_mode = reconfigLowRamMode.value;
+        }
+        if (reconfigBasaltDrafter.value && (reconfigBasaltDrafter.value !== origBasaltDrafter.value || origBasaltDrafter.value)) {
+          params.basalt_drafter = reconfigBasaltDrafter.value;
+        }
+        if (reconfigBasaltPleIo.value && (reconfigBasaltPleIo.value !== origBasaltPleIo.value || origBasaltPleIo.value)) {
+          params.basalt_ple_io = reconfigBasaltPleIo.value;
+        }
+        const cleanMemUtil = String(reconfigGpuMemUtil.value ?? "").trim();
+        if (cleanMemUtil !== origGpuMemUtil.value) {
+          if (cleanMemUtil === "") {
+            params.gpu_memory_utilization = "";
+          } else {
+            const parsedUtil = Number(cleanMemUtil);
+            if (!Number.isFinite(parsedUtil) || parsedUtil <= 0.05 || parsedUtil > 0.99) {
+              throw new Error("vLLM 显存池利用率须在 0.06 ~ 0.99 之间，留空将跟随默认策略");
+            }
+            params.gpu_memory_utilization = parsedUtil;
           }
-          params.gpu_memory_utilization = parsedUtil;
         }
-      }
-      const cleanGpuLayers = String(reconfigGpuLayers.value ?? "").trim();
-      if (cleanGpuLayers !== origGpuLayers.value && cleanGpuLayers !== "") {
-        const parsedLayers = Number(cleanGpuLayers);
-        if (!Number.isInteger(parsedLayers) || parsedLayers < 1 || parsedLayers > 999) {
-          throw new Error("显卡卸载层数须为 1 ~ 999 之间的整数");
+        const cleanGpuLayers = String(reconfigGpuLayers.value ?? "").trim();
+        if (cleanGpuLayers !== origGpuLayers.value && cleanGpuLayers !== "") {
+          const parsedLayers = Number(cleanGpuLayers);
+          if (!Number.isInteger(parsedLayers) || parsedLayers < 1 || parsedLayers > 999) {
+            throw new Error("显卡卸载层数须为 1 ~ 999 之间的整数");
+          }
+          params[gpuLayersParamKey.value] = parsedLayers;
         }
-        params[gpuLayersParamKey.value] = parsedLayers;
       }
       submitted = true;
       const res = await apiFetch<ReconfigureRes>(
@@ -1133,7 +1307,7 @@ const engineBadgeLabel = computed(() => {
               />
             </div>
             <div class="flex flex-wrap items-center justify-between gap-x-2 font-mono text-[11px]">
-              <span>重配预计占 {{ reconfigVramCheck.percent.toFixed(1) }}%（{{ reconfigVramCheck.required.toFixed(2) }} / {{ reconfigVramCheck.total.toFixed(2) }} GB）</span>
+              <span>重配预计占 {{ reconfigVramCheck.percent.toFixed(1) }}%（{{ reconfigVramCheck.required.toFixed(2) }} / {{ reconfigVramCheck.total.toFixed(2) }} GB{{ reconfigVramCheck.observed ? "" : " · 待实测确认" }}）</span>
               <span>{{ reconfigVramCheck.safeLineLabel }}</span>
             </div>
           </div>
@@ -1208,7 +1382,7 @@ const engineBadgeLabel = computed(() => {
         </div>
 
         <div
-          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || lowRamModeOptions.length > 0 || basaltVariantOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
+          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || kvCacheTypeOptions.length > 0 || parallelSlotsOptions.length > 0 || lowRamModeOptions.length > 0 || basaltVariantOptions.length > 0 || basaltDrafterOptions.length > 0 || basaltPleIoOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
           class="grid grid-cols-1 gap-3 sm:grid-cols-2"
         >
           <label v-if="basaltVariantOptions.length > 0" class="space-y-1">
@@ -1256,6 +1430,22 @@ const engineBadgeLabel = computed(() => {
             <select v-model="reconfigKvCacheDtype" class="nexus-select">
               <option v-for="opt in kvCacheDtypeOptions" :key="opt" :value="opt">
                 {{ formatReconfigOption("kv_cache_dtype", opt) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="kvCacheTypeOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">键值缓存类型（kv_cache_type）</span>
+            <select v-model="reconfigKvCacheType" class="nexus-select">
+              <option v-for="opt in kvCacheTypeOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("kv_cache_type", opt) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="parallelSlotsOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">最大并发槽位（parallel_slots）</span>
+            <select v-model="reconfigParallelSlots" class="nexus-select">
+              <option v-for="opt in parallelSlotsOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("parallel_slots", opt) }}
               </option>
             </select>
           </label>

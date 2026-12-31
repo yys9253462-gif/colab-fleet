@@ -50,7 +50,8 @@ func TestS85StrataRenderAndSecurityGuards(t *testing.T) {
 		`export STRATA_RESIDENT_PIN="0"`,
 		`export NEXUS_STRATA_PARALLEL="1"`,
 		`--host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --plan --output json`,
-		`exec "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --ready-file "$READY_FILE"`,
+		`"$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --ready-file "$READY_FILE"`,
+		`_nexus_record_strata_exit`,
 		`unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH`,
 		`[阶段 1/4]`, `[阶段 2/4]`, `[阶段 3/4]`, `[阶段 4/4]`,
 		`nexus_strata_runner_`, `nexus_port_${NEXUS_STRATA_PORT}.pid`,
@@ -388,7 +389,8 @@ with tempfile.TemporaryDirectory() as td:
         for pat in allow_patterns:
             dst = pathlib.Path(local_dir) / pat
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(b"DATA:" + pat.encode())
+            payload = b"DATA:" + pat.encode()
+            dst.write_bytes(payload.ljust(1024, b"0"))
 
     fake_hub = types.SimpleNamespace(HfApi=FakeHfApi, snapshot_download=fake_snapshot)
     env = {
@@ -498,15 +500,15 @@ with tempfile.TemporaryDirectory() as td:
         "NEXUS_STRATA_LOW_RAM": "auto",
         "NEXUS_STRATA_MIN_RAM_GB": "64",
         "NEXUS_STRATA_LOW_RAM_MIN_GB": "24",
-        "NEXUS_STRATA_SPEC_MODE": "off",
+        "NEXUS_STRATA_SPEC_MODE": "auto",
         "NEXUS_STRATA_ENGINE_LOG": str(run_dir / "qwen_engine.log"),
     }):
         pns["cmd_build_profile"]()
     qprof = json.loads(q_prof_file.read_text(encoding="utf-8"))
     assert "--pack" in qprof["args"] and "--native" in qprof["args"] and str(q_s1.resolve()) in qprof["args"], qprof["args"]
     assert "--ple-gguf" in qprof["args"] and str(q_s2.resolve()) in qprof["args"], qprof["args"]
-    assert "--expert-profile" in qprof["args"] and "--spec" not in qprof["args"] and "--spec-min-p" not in qprof["args"] and "--mmap-experts" in qprof["args"] and "--resident-experts" not in qprof["args"], qprof["args"]
-    assert "--kv" in qprof["args"] and "int8" in qprof["args"] and "q4_0" not in qprof["args"] and qprof["drafting"] == "off", qprof
+    assert "--expert-profile" in qprof["args"] and "--spec" in qprof["args"] and "--prefill" in qprof["args"] and "--mmap-experts" in qprof["args"] and "--resident-experts" not in qprof["args"], qprof["args"]
+    assert "--kv" in qprof["args"] and "int8" in qprof["args"] and "q4_0" not in qprof["args"], qprof
     assert (q_dir / ".strata_pack_iq2_xs" / "experts.bin").is_file() and qprof["tokenizer"].endswith("tokenizer"), qprof
 
 print("STRATA_RESOLVER_OK")

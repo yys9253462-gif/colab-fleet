@@ -382,3 +382,11 @@ type SharedRateCounter interface {
 	// IncrWindow 对 key 在当前 window 窗口内计数加一，返回加一后的计数与窗口剩余时长。
 	IncrWindow(ctx context.Context, key string, window time.Duration) (count int64, remaining time.Duration, err error)
 }
+
+// SharedSlidingRateLimiter 提供跨实例原子的精确滑动窗口限流能力，与网关进程内环形滑动窗口保持一致的准入与 Retry-After 语义。
+type SharedSlidingRateLimiter interface {
+	// AllowSlidingWindow 判断 key 在最近 window 滑动窗口内是否允许本次请求（上限 limit）；
+	// 允许时原子记录本次请求并返回 allowed=true, retryAfter=0；
+	// 拒绝时不消耗配额，返回 allowed=false 与最早可重试等待时长 retryAfter。
+	AllowSlidingWindow(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, retryAfter time.Duration, err error)
+}

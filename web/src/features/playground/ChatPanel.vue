@@ -34,7 +34,7 @@ import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import ModelMark from "../recipes/ModelMark.vue";
 import ChatMarkdownView from "./ChatMarkdownView.vue";
 import ChatSamplingPanel from "./ChatSamplingPanel.vue";
-import { readChatReply, type ChatMessage } from "./chatReply";
+import { CHAT_MAX_TOKENS_MAX, CHAT_MAX_TOKENS_MIN, readChatReply, validateMaxTokensInput, type ChatMessage } from "./chatReply";
 import { formatToolArgs, useChatExport } from "./useChatExport";
 
 const QUICK_PROMPTS = [
@@ -311,10 +311,34 @@ function validateSendPreconditions(): ValidatedSendParams | null {
     errorText.value = "核采样（Top-P）须在 0 ~ 1 之间（不含 0），留空则跟随在线模型热调默认。";
     return null;
   }
-  const parsedMaxTokens = maxTokensInput.value === "" ? undefined : Math.round(Number(maxTokensInput.value));
-  if (parsedMaxTokens !== undefined && (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 1)) {
-    errorText.value = "最大输出词元数须为正整数，留空则不截断输出。";
-    return null;
+  let parsedMaxTokens: number | undefined;
+  if (typeof validateMaxTokensInput === "function") {
+    const maxTokensCheck = validateMaxTokensInput(maxTokensInput.value);
+    if (!maxTokensCheck.ok) {
+      errorText.value = maxTokensCheck.error;
+      return null;
+    }
+    parsedMaxTokens = maxTokensCheck.value;
+  } else {
+    const rawMaxTokensText = maxTokensInput.value === null || maxTokensInput.value === undefined ? "" : String(maxTokensInput.value).trim();
+    if (rawMaxTokensText !== "") {
+      const minLimit = typeof CHAT_MAX_TOKENS_MIN === "number" ? CHAT_MAX_TOKENS_MIN : 1;
+      const maxLimit = typeof CHAT_MAX_TOKENS_MAX === "number" ? CHAT_MAX_TOKENS_MAX : 131072;
+      const numVal = Number(rawMaxTokensText);
+      if (!Number.isFinite(numVal) || !Number.isInteger(numVal) || rawMaxTokensText.includes(".") || !/^[+-]?\d+$/.test(rawMaxTokensText)) {
+        errorText.value = `最大输出词元数须为正整数（不支持小数），范围 ${minLimit} ~ ${maxLimit}，留空则不截断输出。`;
+        return null;
+      }
+      if (numVal < minLimit) {
+        errorText.value = `最大输出词元数须为 ${minLimit} ~ ${maxLimit} 之间的正整数，留空则不截断输出。`;
+        return null;
+      }
+      if (numVal > maxLimit) {
+        errorText.value = `最大输出词元数不能超过 ${maxLimit}（当前输入 ${numVal}），请调低数值或留空遵循默认。`;
+        return null;
+      }
+      parsedMaxTokens = numVal;
+    }
   }
 
   return { model, requestKey, parsedTemp, parsedTopP, parsedMaxTokens };

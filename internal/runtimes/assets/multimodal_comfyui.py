@@ -156,8 +156,12 @@ class _ComfyBridgePipe:
             return max(0.01, min(cap, deadline - time.monotonic()))
 
         try:
+            # 先完成提交前最后一次取消/截止时间检查并计算合法超时，再标记已进入远端提交边界，
+            # 防止尚未向 ComfyUI 发起 /prompt 时误触发停止共享无头引擎。
+            submit_timeout = left(5.0)
+            prompt_payload = {"prompt": graph, "client_id": self.client_id}
             submitted = True
-            resp = _comfy_http_json(self.base_url, "/prompt", {"prompt": graph, "client_id": self.client_id}, timeout=left(5.0))
+            resp = _comfy_http_json(self.base_url, "/prompt", prompt_payload, timeout=submit_timeout)
             pid = str(resp.get("prompt_id") or "")
             if resp.get("node_errors"): raise RuntimeError(f"ComfyUI 节点参数校验失败：{json.dumps(resp['node_errors'], ensure_ascii=False)[:400]}")
             if not pid: raise RuntimeError("ComfyUI 未返回有效 prompt_id")

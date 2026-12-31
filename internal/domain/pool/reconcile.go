@@ -177,30 +177,24 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 			return tx.Commit()
 		}
 
-		// 演练模式停机卡或已处于 72 小时已确认停机态的记录：直接物理清理。
-		var name, delStoppedAt string
+		// 演练模式停机卡或已处于 72 小时已确认停机态的记录：直接物理清理，同时保留完整只读对账归因快照。
+		var name, delStoppedAt, delGPUType, delCreatedAt, delRuntimeStartedAt string
+		var delCUPerHour float64
+		var delZeroCUT4 bool
 		err = tx.QueryRowContext(ctx, `DELETE FROM pool_nodes WHERE id=? AND mode=? AND source_type='colab'
 			AND COALESCE(account_id,'')=? AND TRIM(COALESCE(colab_endpoint,''))=?
 			AND status=? AND verified_stopped=? AND created_at=? AND colab_presence_revision=?
-			RETURNING name, COALESCE(NULLIF(stopped_at, ''), updated_at)`,
-			id, mode, account, endpoint, state, verifiedInt, created, revision).Scan(&name, &delStoppedAt)
+			RETURNING name, COALESCE(NULLIF(stopped_at, ''), updated_at), COALESCE(gpu_type, ''), cu_per_hour, COALESCE(zero_cu_t4, 0) != 0, COALESCE(created_at, ''), COALESCE(runtime_started_at, '')`,
+			id, mode, account, endpoint, state, verifiedInt, created, revision).Scan(
+			&name, &delStoppedAt, &delGPUType, &delCUPerHour, &delZeroCUT4, &delCreatedAt, &delRuntimeStartedAt,
+		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w：核对期间显卡状态已变化，请刷新后重试", ErrNodeStateConflict)
 		}
 		if err != nil {
 			return err
 		}
-		delMeta := map[string]any{
-			"mode":             mode,
-			"verified_stopped": verified,
-			"stopped_at":       strings.TrimSpace(delStoppedAt),
-		}
-		if account != "" {
-			delMeta["account_id"] = account
-		}
-		if endpoint != "" {
-			delMeta["colab_endpoint"] = endpoint
-		}
+		delMeta := buildDeletedCloudNodeAuditMeta(mode, account, endpoint, delStoppedAt, verified, delGPUType, delCUPerHour, delZeroCUT4, delCreatedAt, delRuntimeStartedAt)
 		if err := recordNodeRemovalWithMetaInTx(ctx, tx, actor, id, name, source, delMeta, nowISO); err != nil {
 			return err
 		}

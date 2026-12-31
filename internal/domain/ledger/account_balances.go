@@ -104,13 +104,16 @@ const RunwayOwnerSQL = `COALESCE(pool_nodes.account_id, '') <> ''
 
 // AccountRunwayDetail 描述单个账号在当前运行模式下的四层统一续航明细。
 type AccountRunwayDetail struct {
-	AccountID            string
-	EffectiveBalance     float64
-	ActiveBurnRate       float64
-	CurrentRunwayHours   *float64
-	HasUnconfirmedExpiry bool
-	Dispatchable         bool
-	BalanceReported      bool
+	AccountID               string
+	EffectiveBalance        float64
+	InflightCU              float64
+	EstimatedAvailableCU    float64
+	ActiveBurnRate          float64
+	CurrentRunwayHours      *float64
+	HasUnconfirmedExpiry    bool
+	HasUnknownInflightStart bool
+	Dispatchable            bool
+	BalanceReported         bool
 }
 
 // PoolRunwayOverview 汇总全池与各账号的统一四层续航指标，供账号列表、账本汇总、算力池与智能体协议同源复用。
@@ -197,8 +200,9 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 	_ = batchRows.Close()
 
 	accBurn := make(map[string]float64)
+	accNodes := make(map[string][]cu.InflightNode)
 	nodeRows, err := reader.QueryContext(ctx, `
-		SELECT COALESCE(account_id, ''), cu_per_hour
+		SELECT id, COALESCE(account_id, ''), cu_per_hour, COALESCE(created_at, ''), COALESCE(runtime_started_at, '')
 		FROM pool_nodes
 		WHERE source_type = 'colab'
 		  AND mode = ?
@@ -208,9 +212,9 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 		return PoolRunwayOverview{}, err
 	}
 	for nodeRows.Next() {
-		var accID string
+		var nodeID, accID, createdAt, runtimeStartedAt string
 		var rate float64
-		if scanErr := nodeRows.Scan(&accID, &rate); scanErr != nil {
+		if scanErr := nodeRows.Scan(&nodeID, &accID, &rate, &createdAt, &runtimeStartedAt); scanErr != nil {
 			_ = nodeRows.Close()
 			return PoolRunwayOverview{}, scanErr
 		}
@@ -218,6 +222,12 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 		out.TotalBurnRate += rate
 		if accID != "" {
 			accBurn[accID] += rate
+			accNodes[accID] = append(accNodes[accID], cu.InflightNode{
+				ID:               nodeID,
+				CUPerHour:        rate,
+				RuntimeStartedAt: runtimeStartedAt,
+				CreatedAt:        createdAt,
+			})
 			if a, ok := accMap[accID]; ok && a.dispatchable {
 				out.RunwayNodeCount++
 				out.RunwayBurnRate += rate
@@ -236,44 +246,22 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 	for _, id := range accOrder {
 		a := accMap[id]
 		bs := batchesByAcc[id]
-		bs.Prepare(nowUTC)
-		activeBal, _ := bs.Totals(a.rawBalance)
-		hasUnconfirmed := bs.HasUnconfirmedExpiry()
-		burnRate := cu.Round(math.Max(0, accBurn[id]))
-
-		inflight := 0.0
-		if isLive && burnRate > 0 {
-			inflight = cu.EstimateInflightCU(a.lastObservedAt, burnRate, nowUTC)
-		}
-		var currentRunway *float64
-		var usableRunwayCU float64
-		if burnRate > 0 && a.reported {
-			currentRunway, usableRunwayCU = cu.ProjectRunwayWithBatches(bs, a.rawBalance, burnRate, inflight, nowUTC)
-		}
-
-		out.AccountDetails[id] = AccountRunwayDetail{
-			AccountID:            id,
-			EffectiveBalance:     activeBal,
-			ActiveBurnRate:       burnRate,
-			CurrentRunwayHours:   currentRunway,
-			HasUnconfirmedExpiry: hasUnconfirmed,
-			Dispatchable:         a.dispatchable,
-			BalanceReported:      a.reported,
-		}
+		detail, usableRunwayCU := evaluateAccountRunway(id, bs, a.rawBalance, a.lastObservedAt, accBurn[id], accNodes[id], a.reported, a.dispatchable, isLive, nowUTC)
+		out.AccountDetails[id] = detail
 
 		if a.dispatchable {
-			if burnRate > 0 {
-				activePoolEffBal += usableRunwayCU
-				activePoolBurn += burnRate
-				if isLive && currentRunway != nil {
-					v := *currentRunway
+			if detail.ActiveBurnRate > 0 {
+				if isLive && detail.CurrentRunwayHours != nil {
+					activePoolEffBal += usableRunwayCU
+					activePoolBurn += detail.ActiveBurnRate
+					v := *detail.CurrentRunwayHours
 					if out.MinActiveAccountRunwayHours == nil || v < *out.MinActiveAccountRunwayHours {
 						cp := v
 						out.MinActiveAccountRunwayHours = &cp
 					}
 				}
 			} else {
-				out.IdleStandbyCUBalance += activeBal
+				out.IdleStandbyCUBalance += detail.EffectiveBalance
 			}
 		}
 	}
@@ -285,6 +273,117 @@ func ComputePoolRunwayOverview(ctx context.Context, reader ledgerReader, mode st
 		out.ActivePoolRunwayHours = cu.RunwayHours(activePoolEffBal, activePoolBurn)
 	}
 	return out, nil
+}
+
+func evaluateAccountRunway(
+	accountID string,
+	batches cu.Batches,
+	rawBalance float64,
+	lastObservedAt string,
+	rawBurnRate float64,
+	nodes []cu.InflightNode,
+	balanceReported bool,
+	dispatchable bool,
+	isLive bool,
+	nowUTC time.Time,
+) (AccountRunwayDetail, float64) {
+	batches.Prepare(nowUTC)
+	activeBal, _ := batches.Totals(rawBalance)
+	hasUnconfirmed := batches.HasUnconfirmedExpiry()
+	burnRate := cu.Round(math.Max(0, rawBurnRate))
+
+	inflight := 0.0
+	hasUnknownStart := false
+	if isLive && burnRate > 0 {
+		if len(nodes) > 0 {
+			inflight, hasUnknownStart = cu.EstimateNodesInflightCU(lastObservedAt, nodes, nowUTC)
+		} else {
+			inflight = cu.EstimateInflightCU(lastObservedAt, burnRate, nowUTC)
+		}
+	}
+
+	var currentRunway *float64
+	var usableRunwayCU float64
+	estimatedAvail := activeBal
+	if burnRate > 0 && balanceReported {
+		if isLive && hasUnknownStart {
+			if activeBal <= 0 {
+				zero := 0.0
+				currentRunway = &zero
+				estimatedAvail = 0
+			}
+			// 存在观测后才发现且开卡时刻不明的云端卡且账面仍有余额时，明确返回未知续航（nil），
+			// 严禁把旧余额观测整段时长倒扣给不确定起点的新卡，提示用户同步余额刷新观测点。
+		} else {
+			currentRunway, usableRunwayCU = cu.ProjectRunwayWithBatches(batches, rawBalance, burnRate, inflight, nowUTC)
+			estimatedAvail = cu.Round(math.Max(0, activeBal-inflight))
+		}
+	}
+
+	return AccountRunwayDetail{
+		AccountID:               accountID,
+		EffectiveBalance:        activeBal,
+		InflightCU:              inflight,
+		EstimatedAvailableCU:    estimatedAvail,
+		ActiveBurnRate:          burnRate,
+		CurrentRunwayHours:      currentRunway,
+		HasUnconfirmedExpiry:    hasUnconfirmed,
+		HasUnknownInflightStart: hasUnknownStart,
+		Dispatchable:            dispatchable,
+		BalanceReported:         balanceReported,
+	}, usableRunwayCU
+}
+
+// ComputeAccountRunway 使用与全池 ComputePoolRunwayOverview 完全一致的逐卡起算窗口核算单账号在途消耗与当前续航，
+// 供账号详情接口复用，确保账号列表、账号详情、显卡池与账本汇总四端同源一致。
+func ComputeAccountRunway(
+	ctx context.Context,
+	reader ledgerReader,
+	accountID string,
+	mode string,
+	batches cu.Batches,
+	fallbackBalance float64,
+	lastObservedAt string,
+	fallbackBurnRate float64,
+	balanceReported bool,
+	now time.Time,
+) (AccountRunwayDetail, error) {
+	rows, err := reader.QueryContext(ctx, `
+		SELECT id, cu_per_hour, COALESCE(created_at, ''), COALESCE(runtime_started_at, '')
+		FROM pool_nodes
+		WHERE account_id = ?
+		  AND source_type = 'colab'
+		  AND mode = ?
+		  AND (status IN ('running', 'warm', 'orphan') OR (status = 'stopped' AND verified_stopped = 0))
+		  AND cu_per_hour > 0`, accountID, mode)
+	if err != nil {
+		return AccountRunwayDetail{}, err
+	}
+	var nodes []cu.InflightNode
+	var burnRate float64
+	for rows.Next() {
+		var n cu.InflightNode
+		if scanErr := rows.Scan(&n.ID, &n.CUPerHour, &n.CreatedAt, &n.RuntimeStartedAt); scanErr != nil {
+			_ = rows.Close()
+			return AccountRunwayDetail{}, scanErr
+		}
+		burnRate += n.CUPerHour
+		nodes = append(nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return AccountRunwayDetail{}, err
+	}
+	_ = rows.Close()
+
+	if burnRate <= 0 && fallbackBurnRate > 0 {
+		burnRate = fallbackBurnRate
+	}
+	detail, _ := evaluateAccountRunway(
+		accountID, batches, fallbackBalance, lastObservedAt, burnRate, nodes,
+		balanceReported, false, mode == string(core.ModeLive), now.UTC(),
+	)
+	return detail, nil
 }
 
 // QueryPoolRunwayBurnStats 在同一只读快照中查询全池活跃计费显卡总燃速与续航分母燃速，

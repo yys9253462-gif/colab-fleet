@@ -20,6 +20,7 @@ type candidateNode struct {
 	SourceType            string
 	VRAMTotalGB           float64
 	VRAMUsedGB            float64
+	VRAMObserved          bool
 	RAMTotalGB            float64
 	RAMAvailGB            float64
 	RAMObserved           bool

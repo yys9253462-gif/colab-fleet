@@ -25,6 +25,9 @@ export interface DeploymentDiagnosis {
     | "cuda_arch"
     | "strata_driver_compat"
     | "strata_integrity"
+    | "strata_native_spec_contract"
+    | "strata_expert_profile_vram"
+    | "strata_exit_status"
     | "host_oom"
     | "terminated"
     | "generic_fail";
@@ -42,12 +45,40 @@ interface DiagnosisRule {
   code: DeploymentDiagnosis["code"];
   pattern: RegExp;
   errorContext?: RegExp;
+  /** 仅限特定引擎触发（如 basalt），防止跨引擎误判 */
+  engineScope?: "basalt";
+  /** 仅限尚未退出且未就绪的启动加载阶段触发（failed/running 状态严禁触发） */
+  loadingOnly?: boolean;
   title: string;
   summary: string;
   suggestions: string[];
   actionKind: DiagnosisActionKind;
   actionLabel: string;
 }
+
+export interface DiagnoseLogsOptions {
+  /** 部署绑定的真实引擎类型（如 basalt / vllm / llama-server / strata） */
+  engineType?: string | null;
+}
+
+// 明确非 Basalt 引擎特征：若日志行带有其他引擎前缀或标识，绝不触发 Basalt 专属诊断
+const NON_BASALT_ENGINE_LINE_RE =
+  /(?:^|[\s[/(\-])(?:llama-server|llama\.cpp|vllm|sglang|strata(?:-[a-z0-9_]+)?|diffusers|comfyui|whisper|uvicorn|gunicorn)(?:[\s:)\]/,-]|$)/i;
+// 显式 Basalt 引擎日志特征
+const EXPLICIT_BASALT_LINE_RE = /\bbasalt\b|\[Basalt[^\]]*\]/i;
+// Basalt 纯能力宣传/正向信息行（无拒绝/失败/不支持语境），绝不能被误判为架构不兼容
+const BASALT_CAPABILITY_INFO_RE =
+  /\bbasalt\s+supports?\s+(?:nvidia\s+)?(?:blackwell|sm_?12[01])/i;
+// Basalt 真实架构拒绝/失败语境（排除纯能力说明）
+const BASALT_ARCH_FAILURE_CONTEXT_RE =
+  /(?:架构不兼容|不兼容|不支持|拒绝|not\s+supported|unsupported|incompatible|archincompatibleerror|compute\s+capability\s*\d+(?:\.\d+)?\s*<\s*12\.0|requires?\s+(?:nvidia\s+)?(?:blackwell|sm_?12[01]|compute\s+capability)|only\s+supports?\s+(?:nvidia\s+)?(?:blackwell|sm_?12[01])|exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)/i;
+// 显式退出码 78 信号（仅当目标部署引擎为 basalt 或同行含 Basalt 特征且不含他引擎时才归因 Basalt 架构拦截）
+const EXIT_CODE_78_RE = /(?:exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)/i;
+// 明确缺失/加载失败的 libcublas.so.13 信号（杜绝把正常 loaded libcublas.so.13 误判为缺库）
+const CUBLAS13_MISSING_RE =
+  /(?:libcublas(?:Lt)?\.so\.13[^\n{};]{0,80}(?:cannot\s+open|not\s+found|missing|no\s+such\s+file|failed\s+to\s+load|缺失|找不到)|(?:cannot\s+open|error\s+while\s+loading|missing|缺少|找不到)[^\n{};]{0,80}libcublas(?:Lt)?\.so\.13|nvidia-cublas-cu13[^\n{};]{0,60}(?:missing|not\s+found|failed|缺失))/i;
+// 明确成功加载动态库的健康日志（例如 llama-server: loaded libcublas.so.13）
+const LIB_LOADED_OK_RE = /\b(?:successfully\s+)?loaded\s+lib[a-z0-9_.-]+\.so(?:\.\d+)?/i;
 
 const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
@@ -111,8 +142,10 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "basalt_arch_compat",
+    engineScope: "basalt",
     pattern:
-      /(Basalt[^\n{};]{0,100}(?:Blackwell|sm_?12[01]|compute\s+capability|架构不兼容|不兼容|不支持|拒绝)|非\s*(?:SM120|Blackwell)\s*(?:架构)?(?:拒绝|不支持)|(?:requires?|only\s+supports?)\s+(?:NVIDIA\s+)?(?:Blackwell|sm_?12[01]|compute\s+capability\s*(?:>=?\s*)?12\.0)|exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)/i,
+      /(Basalt[^\n{};]{0,120}(?:架构不兼容|不兼容|不支持|拒绝|not\s+supported|unsupported|incompatible|archincompatibleerror|compute\s+capability\s*\d+(?:\.\d+)?\s*<\s*12\.0|requires?\s+(?:NVIDIA\s+)?(?:Blackwell|sm_?12[01]|compute\s+capability)|only\s+supports?\s+(?:NVIDIA\s+)?(?:Blackwell|sm_?12[01])|exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)|\[Basalt\s*预检\][^\n{};]{0,120}(?:<\s*12\.0|退出码\s*[:=]?\s*78\b|exit\s+(?:code|status)\s*[:=]?\s*78\b|拒绝|不支持|不兼容)|非\s*(?:SM120|Blackwell)\s*(?:架构)?(?:拒绝|不支持)|(?:requires?|only\s+supports?)\s+(?:NVIDIA\s+)?(?:Blackwell\s+sm_?12[01]|sm_?12[01]|compute\s+capability\s*(?:>=?\s*)?12\.0)|exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)/i,
+    errorContext: BASALT_ARCH_FAILURE_CONTEXT_RE,
     title: "显卡架构不兼容 Basalt（仅支持 Blackwell sm_120）",
     summary: "Basalt 推理引擎严格依赖 NVIDIA Blackwell 架构（sm_120 / 算力 ≥ 12.0），当前显卡架构不满足门槛，已按退出码 78 拒绝启动且不可强制覆盖。",
     suggestions: [
@@ -124,6 +157,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "basalt_driver_compat",
+    engineScope: "basalt",
     pattern:
       /((?:basalt|cuda\s*13)[^\n{};]{0,80}(?:driver|驱动)[^\n{};]{0,60}(?:580\.95(?:\.05)?|too\s+old|过旧|低于)|(?:nvidia\s+)?(?:driver|驱动)[^\n{};]{0,60}(?:below|低于|<)\s*580\.95(?:\.05)?|requires?\s+(?:nvidia\s+)?driver\s*(?:>=?\s*)?580\.95\.05)/i,
     title: "显卡驱动版本低于 Basalt 最低要求（需 ≥ 580.95.05）",
@@ -137,8 +171,8 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "basalt_cublas_missing",
-    pattern:
-      /(libcublas(?:Lt)?\.so\.13[^\n{};]{0,80}(?:cannot\s+open|not\s+found|missing|no\s+such\s+file|缺失|找不到)?|缺少\s*libcublas(?:Lt)?\.so\.13|nvidia-cublas-cu13[^\n{};]{0,60}(?:missing|not\s+found|failed|缺失))/i,
+    engineScope: "basalt",
+    pattern: CUBLAS13_MISSING_RE,
     title: "缺少 CUDA 13 动态库（libcublas.so.13）",
     summary: "Basalt 运行时未找到 CUDA 13 核心矩阵库 libcublas.so.13，动态链接加载失败。",
     suggestions: [
@@ -150,8 +184,10 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "basalt_loading_wait",
+    engineScope: "basalt",
+    loadingOnly: true,
     pattern:
-      /(basalt[^\n{};]{0,80}(?:http\s*503|status[=:\s]*503|health-loading|loading\s+weights)|\/health[^\n{};]{0,80}(?:http\s*503|status[=:\s]*503|503\s+service\s+unavailable)|(?:http\s*503|503\s+service\s+unavailable)[^\n{};]{0,80}(?:basalt|loading|权重加载|health-loading))/i,
+      /(basalt[^\n{};]{0,80}(?:http\s*503|status[=:\s]*503|503\s+service\s+unavailable|health-loading|loading\s+weights)|(?:http\s*503|status[=:\s]*503|503\s+service\s+unavailable)[^\n{};]{0,80}(?:basalt|health-loading)|\/health[^\n{};]{0,80}(?:http\s*503|status[=:\s]*503|503\s+service\s+unavailable)[^\n{};]{0,80}(?:basalt|health-loading))/i,
     title: "Basalt 权重加载阶段等待（HTTP 503 属正常探针响应）",
     summary: "Basalt 在加载 32~58 GiB 权重包及初始化 PLE 与 DFlash2 期间会主动对 /health 返回 HTTP 503，加载完毕后自动转为 HTTP 200 就绪。",
     suggestions: [
@@ -304,6 +340,43 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
     actionLabel: "切低内存或换大内存卡"
   },
   {
+    code: "strata_native_spec_contract",
+    pattern:
+      /(is\s+a\s+native\s*\(iq\)\s*pack|needs\s+--native[^\n{};]{0,120}--spec|Strata\s+native\s*(?:IQ\s*)?索引包[^\n{};]{0,120}--spec)/i,
+    title: "Strata native 索引包参数不满足引擎契约",
+    summary: "Strata native IQ 索引包（q4_lite / qwen38）受底层引擎硬约束必须启用 --spec >= 2 与合法 --prefill，不能关闭投机解码。",
+    suggestions: [
+      "请重新部署并将「投机解码模式（spec_mode）」保持为 auto 或 mtp，勿设为 off。",
+      "若需复核完整启动参数，请展开下方脱敏引擎与运行日志尾行。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "改选 auto/mtp 重部署"
+  },
+  {
+    code: "strata_expert_profile_vram",
+    pattern: /(needs\s+the\s+profile-filled\s+vram\s+expert\s+tier|no\s+vram\s+is\s+left\s+for\s+the\s+expert\s+cache)/i,
+    title: "Strata 缺少专家轮廓表或显存不足建热池",
+    summary: "Strata 引擎未能加载 --expert-profile 轮廓表，或剩余显存不足以分配 GPU 专家缓存池。",
+    suggestions: [
+      "请先清理同卡占用的其他模型，确保 Strata 整卡独占运行。",
+      "也可调低上下文窗口（如 32K）或改选更小量化档位后重新部署。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "调整配置重部署"
+  },
+  {
+    code: "strata_exit_status",
+    pattern: /(\[星穹退出\]|Strata\s+服务在阶段\s+[A-Za-z0-9_.-]+\s+异常退出)/i,
+    title: "Strata 服务进程异常退出",
+    summary: "已捕获 Strata 服务真实退出阶段、退出码与 cgroup 内存统计，未出现明确 OOM 击杀记录时不会武断归因内存不足。",
+    suggestions: [
+      "请查看下方同步归档的「引擎日志末尾」与「运行日志末尾」定位精准报错行。",
+      "如 cgroup_oom_kill > 0 则属于宿主机内存不足，请开启 low_ram_mode=on 或换更大内存卡。"
+    ],
+    actionKind: "workbench",
+    actionLabel: "查看远端日志与工作台"
+  },
+  {
     code: "terminated",
     pattern: /进程被强制终止|\bkilled\b|exit\s+(?:code|status)\s*[:=]?\s*137\b|\bsigkill\b/i,
     title: "模型进程被强制终止",
@@ -322,7 +395,9 @@ const NON_BLOCKING_PREFLIGHT = /\[自检警告\].*不阻塞启动|\[自检提示
 // 以及平台托管脚本的正向阶段播报绝不构成报错，必须前置排除杜绝误报。
 const INFO_OR_DEBUG_LOG = /^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b/;
 const STARTUP_CONFIG_DUMP = /\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+\/\d+|Strata\s*(?:配置|下载|启动|预检)|Basalt\s*(?:配置|下载|启动|预检通过))\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang|strata(?:-[a-z0-9_]+)?|basalt)\b|^\s*exec\s+(?:[^ \t]+\/)?(?:strata(?:-[a-z0-9_]+)?|basalt)\b|^\s*(?:Collecting|Using cached|Downloading|Successfully installed|Requirement already satisfied)\b/;
-const BASALT_CRITICAL_SIGNAL = /(?:exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b|libcublas(?:Lt)?\.so\.13|(?:below|低于|<)\s*580\.95(?:\.05)?|health-loading.*503|HTTP\s*503[^\n{};]{0,60}basalt|basalt[^\n{};]{0,60}503)/i;
+// 仅明确属于 Basalt / Strata 的真实阻断信号才可绕过常规 INFO/DEBUG 过滤，严禁裸 78 或正常 libcublas 加载绕过
+const BASALT_CRITICAL_SIGNAL =
+  /(?:\[Basalt\s*预检\][^\n{};]{0,120}(?:<\s*12\.0|78\b|拒绝|不支持)|basalt[^\n{};]{0,100}(?:exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)|libcublas(?:Lt)?\.so\.13[^\n{};]{0,80}(?:cannot\s+open|not\s+found|missing|no\s+such\s+file|缺失|找不到)|(?:cannot\s+open|error\s+while\s+loading|missing|缺少|找不到)[^\n{};]{0,80}libcublas(?:Lt)?\.so\.13|(?:below|低于|<)\s*580\.95(?:\.05)?|health-loading[^\n{};]{0,60}503|HTTP\s*503[^\n{};]{0,60}basalt|basalt[^\n{};]{0,60}503|\[星穹退出\]|\[Strata 配置错误\]|is\s+a\s+native\s*\(iq\)\s*pack|needs\s+the\s+profile-filled\s+vram\s+expert\s+tier)/i;
 const ENGINE_ARGS_OBJECT_DUMP = /\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(/;
 const EXPLICIT_EXCEPTION_PREFIX = /(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:/;
 const HEALTHY_ENGINE_PROGRESS = /^\s*(?:\([^)]+\)\s+)?INFO\b.*(?:\[(?:vllm|kernel|model_runner|gpu_model_runner|weight_utils|core|engine|multiproc_executor|worker|loader|api_server|launcher|startup)\.py:\d+\]|Loading\s+(?:model|weights|checkpoint)|Model\s+loading\s+took|Capturing\s+CUDA|Application\s+startup\s+complete|Uvicorn\s+running|Started\s+server\s+process)|^\s*\[(?:阶段\s*[234]\/4|自检通过|(?:Strata|Basalt)\s*(?:配置|下载|启动|就绪))\]|正在启动\s+(?:vLLM|SGLang|llama-server|Strata|Basalt|strata(?:-[a-z0-9_]+)?|basalt)|(?:strata(?:-[a-z0-9_]+)?|basalt)[^\n]{0,80}(?:listening\s+on|ready|loaded\s+model|server\s+started|health\s*200)/i;
@@ -485,15 +560,64 @@ export function extractFailureLogTail(logs?: readonly string[] | null, maxLines 
   return meaningful.slice(-Math.min(maxLines, 20));
 }
 
+function isBasaltRuleAllowedForLine(
+  rule: DiagnosisRule,
+  line: string,
+  engineScope: "basalt" | "other" | "unknown",
+  hasExplicitBasaltContext: boolean
+): boolean {
+  if (rule.engineScope !== "basalt") return true;
+  // 部署已明确绑定其他引擎（llama-server / vLLM / Strata 等）时，绝对禁止触发 Basalt 专属诊断
+  if (engineScope === "other") return false;
+  // 即使未传 engineType，日志行自身已明确标注非 Basalt 引擎或正常加载动态库时也绝不误判为 Basalt 故障
+  if (NON_BASALT_ENGINE_LINE_RE.test(line)) return false;
+  if (LIB_LOADED_OK_RE.test(line)) return false;
+  if (rule.code === "basalt_arch_compat") {
+    // 排除纯能力说明句（如 "Basalt supports Blackwell"）
+    if (BASALT_CAPABILITY_INFO_RE.test(line) && !BASALT_ARCH_FAILURE_CONTEXT_RE.test(line)) {
+      return false;
+    }
+    // 通用退出码 78 仅在明确 Basalt 引擎或 Basalt 语境下归因 Basalt 架构拒绝
+    if (EXIT_CODE_78_RE.test(line) && engineScope !== "basalt" && !EXPLICIT_BASALT_LINE_RE.test(line) && !hasExplicitBasaltContext) {
+      return false;
+    }
+  }
+  if (rule.code === "basalt_loading_wait") {
+    // 未显式指定 basalt 引擎时，503 等待行必须显式带有 basalt / health-loading 专属特征
+    if (engineScope !== "basalt" && !EXPLICIT_BASALT_LINE_RE.test(line) && !/health-loading/i.test(line)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** 从远端启动和运行日志尾部识别已知故障。 */
 export function diagnoseDeploymentLogs(
   logs?: string[] | null,
   status?: string,
-  presets: ContextPresets = []
+  presets: ContextPresets = [],
+  options?: DiagnoseLogsOptions
 ): DeploymentDiagnosis | null {
   const rawLines = Array.isArray(logs) ? logs.slice(-120) : [];
-  const lowerStatus = (status || "").toLowerCase();
+  const lowerStatus = (status || "").trim().toLowerCase();
   const statusFailed = lowerStatus === "failed" || lowerStatus === "error";
+  const statusHealthyOrEnded =
+    lowerStatus === "running" ||
+    lowerStatus === "ready" ||
+    lowerStatus === "deployed" ||
+    lowerStatus === "stopped";
+  const normalizedEngine = (options?.engineType || "").trim().toLowerCase();
+  const engineScope: "basalt" | "other" | "unknown" = !normalizedEngine
+    ? "unknown"
+    : normalizedEngine.includes("basalt")
+    ? "basalt"
+    : "other";
+  const hasExplicitBasaltContext =
+    engineScope === "basalt" ||
+    rawLines.some(
+      (line) => EXPLICIT_BASALT_LINE_RE.test(String(line || "")) && !NON_BASALT_ENGINE_LINE_RE.test(String(line || ""))
+    );
+
   const explicitTailLines = statusFailed ? extractFailureLogTail(rawLines, 25, false) : [];
   const withTail = (diag: DeploymentDiagnosis, lines = explicitTailLines): DeploymentDiagnosis =>
     lines.length > 0 ? { ...diag, remoteTailLines: lines } : diag;
@@ -524,24 +648,54 @@ export function diagnoseDeploymentLogs(
       deferredTokenizer = tokenizer;
     }
   }
-  for (const rule of DIAGNOSIS_RULES) {
-    // 进程仍存活（未退出）时，绝不把「进程被强制终止」类退出信号误判为当前故障。
-    if (!statusFailed && rule.code === "terminated") continue;
-    for (let i = candidateEntries.length - 1; i >= 0; i -= 1) {
-      const entry = candidateEntries[i];
-      const line = entry.line.trim();
-      if (!line) continue;
-      if (!statusFailed && hasHealthyProgressAfter(rawLines, entry.index)) continue;
-      if (rule.pattern.test(line) && (!rule.errorContext || rule.errorContext.test(line))) {
-        return withTail({
-          code: rule.code,
-          title: rule.title,
-          summary: rule.summary,
-          suggestions: rule.suggestions,
-          matchedLine: line.startsWith("[部署诊断]") ? "" : line.slice(0, 220),
-          actionKind: rule.actionKind,
-          actionLabel: rule.actionLabel
-        });
+
+  // 失败态优先诊断“最近一次健康推进之后”的新致命错误，防止早期已恢复/陈旧日志抢先遮蔽真实死因；
+  // 若最近健康推进之后无已知规则命中，再回退全量日志匹配。
+  let lastHealthyIdx = -1;
+  for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+    if (HEALTHY_ENGINE_PROGRESS.test(String(rawLines[i] || "").trim())) {
+      lastHealthyIdx = i;
+      break;
+    }
+  }
+  const scanPasses: ReadonlyArray<typeof candidateEntries> =
+    statusFailed && lastHealthyIdx >= 0
+      ? [
+          candidateEntries.filter((entry) => entry.index > lastHealthyIdx),
+          candidateEntries
+        ]
+      : [candidateEntries];
+
+  for (const entries of scanPasses) {
+    for (const rule of DIAGNOSIS_RULES) {
+      // 进程仍存活（未退出）时，绝不把「进程被强制终止」类退出信号误判为当前故障。
+      if (!statusFailed && rule.code === "terminated") continue;
+      // 加载等待类提示（如 Basalt HTTP 503）仅允许在非失败、非已运行/就绪的启动阶段出现
+      if (rule.loadingOnly && (statusFailed || statusHealthyOrEnded)) continue;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        const line = entry.line.trim();
+        if (!line) continue;
+        if (!statusFailed && hasHealthyProgressAfter(rawLines, entry.index)) continue;
+        if (!isBasaltRuleAllowedForLine(rule, line, engineScope, hasExplicitBasaltContext)) continue;
+        // 加载等待提示若后方已有明确异常/错误日志，视为陈旧加载提示并失效
+        if (rule.loadingOnly) {
+          const hasFatalAfter = entries
+            .slice(i + 1)
+            .some((later) => isErrorMessage(later.line));
+          if (hasFatalAfter) continue;
+        }
+        if (rule.pattern.test(line) && (!rule.errorContext || rule.errorContext.test(line))) {
+          return withTail({
+            code: rule.code,
+            title: rule.title,
+            summary: rule.summary,
+            suggestions: rule.suggestions,
+            matchedLine: line.startsWith("[部署诊断]") ? "" : line.slice(0, 220),
+            actionKind: rule.actionKind,
+            actionLabel: rule.actionLabel
+          });
+        }
       }
     }
   }

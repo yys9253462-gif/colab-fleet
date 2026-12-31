@@ -23,7 +23,7 @@ import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
-import { formatDeploymentNode, formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
+import { formatDeploymentNode, formatNodeLabel, maskDeploymentText, maskNodeGuardReason } from "@/shared/utils/format";
 import { safeHref } from "@/shared/utils/safeUrl";
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
@@ -34,6 +34,7 @@ import {
   CONTEXT_PRESETS,
   RAM_SAFE_FRACTION,
   VRAM_SAFE_FRACTION,
+  buildDeployMatrixRequest,
   calcMinVramGbForRacer,
   describeAudioAcceleration,
   describeImageAcceleration,
@@ -42,6 +43,7 @@ import {
   estimateBasaltVramBudget,
   evaluateRamGuard,
   evaluateVramGuard,
+  findRecipeQuantParam,
   formatAdvancedOptionLabel,
   formatQuantLabel,
   isAudioRecipe,
@@ -56,6 +58,7 @@ import {
   parseExplicitVllmMemUtil,
   recipeRamBounds,
   recommendedRacerTiersForVram,
+  resolveAuthoritativeNodeVram,
   resolveUncensoredLoRAInfo,
   type RecipeWithBasalt
 } from "./vramEstimate";
@@ -176,7 +179,11 @@ const extractedParams = computed<ExtractedParam[]>(() => {
     .filter((p) => Boolean(p.key));
 });
 
-const quantParam = computed(() => extractedParams.value.find((p) => /quant/i.test(p.key)) ?? null);
+const quantParam = computed(() =>
+  typeof findRecipeQuantParam === "function"
+    ? findRecipeQuantParam(extractedParams.value, props.recipe)
+    : extractedParams.value.find((p) => /quant|strata_variant|basalt_variant/i.test(p.key)) ?? null
+);
 const contextParam = computed(
   () => extractedParams.value.find((p) => /context|max_model_len|ctx/i.test(p.key)) ?? null
 );
@@ -293,9 +300,27 @@ const isDiffusersVideo = computed(
 const isAudio = computed(
   () => typeof isAudioRecipe === "function" && isAudioRecipe(props.recipe)
 );
-const strataConfigParams = computed(() =>
-  isStrata.value ? extractedParams.value.filter((p) => STRATA_CONFIG_PARAM_KEYS.has(p.key)) : []
-);
+const isStrataNativeIQPack = computed(() => {
+  if (!isStrata.value || !props.recipe) return false;
+  const wf = (props.recipe.workflow_json || {}) as Record<string, unknown>;
+  const fam = String(formParams.strata_family ?? wf.strata_family ?? "").trim().toLowerCase();
+  const variant = String(formParams.strata_variant ?? wf.strata_variant ?? props.recipe.default_quant ?? "").trim().toLowerCase();
+  return (fam === "q4_lite" || fam === "qwen38") && !variant.endsWith(".strata");
+});
+const strataConfigParams = computed(() => {
+  if (!isStrata.value) return [];
+  return extractedParams.value
+    .filter((p) => STRATA_CONFIG_PARAM_KEYS.has(p.key))
+    .map((p) => {
+      if (isStrataNativeIQPack.value && p.key === "spec_mode" && Array.isArray(p.options)) {
+        return {
+          ...p,
+          options: p.options.filter((opt) => String(opt).trim().toLowerCase() !== "off")
+        };
+      }
+      return p;
+    });
+});
 const basaltConfigParams = computed<ExtractedParam[]>(() => {
   if (!isBasalt.value) return [];
   const byKey = new Map(extractedParams.value.map((p) => [p.key, p]));
@@ -316,10 +341,21 @@ const basaltBudgetPreview = computed(() => {
   const wf = props.recipe?.workflow_json || {};
   const variant = String(formParams.basalt_variant ?? props.recipe?.basalt_variant ?? wf.basalt_variant ?? "NVFP4");
   const pleIo = String(formParams.basalt_ple_io ?? props.recipe?.basalt_ple_io ?? wf.basalt_ple_io ?? "ram");
+  const kvCacheType = String(formParams.kv_cache_type ?? wf.kv_cache_type ?? "int8");
+  const visionMode = String(formParams.vision_mode ?? wf.vision_mode ?? "off");
+  const drafter = String(formParams.basalt_drafter ?? props.recipe?.basalt_drafter ?? wf.basalt_drafter ?? "dflash2");
   const ctxKey = contextParam.value?.key;
   const ctxSize = Number((ctxKey ? formParams[ctxKey] : undefined) ?? wf.ctx_size ?? 131072) || 131072;
   const parallelSlots = Number(formParams.parallel_slots ?? wf.parallel_slots ?? 4) || 4;
-  return estimateBasaltVramBudget(variant, { ctxSize, parallelSlots, pleIo });
+  const local = estimateBasaltVramBudget(variant, { ctxSize, parallelSlots, pleIo, kvCacheType, visionMode, drafter });
+  const matrixTotal = estimate.value?.required_vram_gb;
+  if (typeof matrixTotal === "number" && Number.isFinite(matrixTotal) && matrixTotal > 0) {
+    return {
+      ...local,
+      totalVramGb: Math.round(matrixTotal * 100) / 100
+    };
+  }
+  return local;
 });
 const vllmAccelParams = computed(() =>
   isVllmRecipe(props.recipe) ? extractedParams.value.filter((p) => VLLM_ACCEL_PARAM_KEYS.has(p.key)) : []
@@ -402,36 +438,54 @@ const otherParams = computed(() =>
 const estimateRequest = computed(() => {
   const recipe = props.recipe;
   if (!props.open || !recipe || deployResult.value) return null;
+  if (typeof buildDeployMatrixRequest === "function") {
+    return buildDeployMatrixRequest({
+      recipe,
+      formParams,
+      quantParamKey: quantParam.value?.key ?? null,
+      contextParamKey: contextParam.value?.key ?? null,
+      uncensoredLoraEnabled: uncensoredLoraEnabled.value,
+      includeNodeCapacity: true
+    });
+  }
+  const wf = (recipe.workflow_json ?? {}) as Record<string, unknown>;
   const gpuLayersRaw = Number(formParams.gpu_layers ?? formParams.n_gpu_layers ?? formParams.ngl);
   const framesRaw = Number(formParams.frames ?? formParams.num_frames);
   const memUtilRaw = Number(formParams.gpu_memory_utilization);
   const maxNumSeqsRaw = Number(formParams.max_num_seqs);
   const resolutionRaw = String(formParams.resolution ?? "").trim();
   const kvCacheDtypeRaw = String(formParams.kv_cache_dtype ?? "").trim().toLowerCase();
-  const visionModeRaw = String(formParams.vision_mode ?? "").trim().toLowerCase();
-  const lowRamModeRaw = String(formParams.low_ram_mode ?? "").trim().toLowerCase();
+  const kvCacheTypeRaw = String(formParams.kv_cache_type ?? (!isVllmRecipe(recipe) ? wf.kv_cache_type ?? "" : "")).trim().toLowerCase();
+  const parallelSlotsRaw = String(formParams.parallel_slots ?? wf.parallel_slots ?? "").trim();
+  const visionModeRaw = String(formParams.vision_mode ?? wf.vision_mode ?? "").trim().toLowerCase();
+  const lowRamModeRaw = String(formParams.low_ram_mode ?? wf.low_ram_mode ?? "").trim().toLowerCase();
   const quantTagRaw = String(formParams.quant_tag ?? "").trim();
   const computeTypeRaw = String(formParams.compute_type ?? "").trim();
   const basaltVariantRaw = isBasalt.value
-    ? String(formParams.basalt_variant ?? recipe.basalt_variant ?? recipe.workflow_json?.basalt_variant ?? "NVFP4").trim()
+    ? String(formParams.basalt_variant ?? recipe.basalt_variant ?? wf.basalt_variant ?? "NVFP4").trim()
     : "";
   const basaltDrafterRaw = isBasalt.value
-    ? String(formParams.basalt_drafter ?? recipe.basalt_drafter ?? recipe.workflow_json?.basalt_drafter ?? "dflash2").trim()
+    ? String(formParams.basalt_drafter ?? recipe.basalt_drafter ?? wf.basalt_drafter ?? "dflash2").trim()
     : "";
   const basaltPleIoRaw = isBasalt.value
-    ? String(formParams.basalt_ple_io ?? recipe.basalt_ple_io ?? recipe.workflow_json?.basalt_ple_io ?? "ram").trim()
+    ? String(formParams.basalt_ple_io ?? recipe.basalt_ple_io ?? wf.basalt_ple_io ?? "ram").trim()
     : "";
   const quantValueRaw = isBasalt.value
     ? basaltVariantRaw
     : quantParam.value
     ? String(formParams[quantParam.value.key] || "").trim()
-    : quantTagRaw || String(formParams.quantization || "").trim() || computeTypeRaw;
+    : String(formParams.strata_variant || formParams.gguf_quant || formParams.quant_variant || "").trim() ||
+      quantTagRaw ||
+      String(formParams.quantization || "").trim() ||
+      computeTypeRaw;
   const payload: Partial<components["schemas"]["VRAMMatrixRequest"]> & {
     max_num_seqs?: number;
     quant_tag?: string;
     basalt_variant?: string;
     basalt_drafter?: string;
     basalt_ple_io?: string;
+    kv_cache_type?: string;
+    parallel_slots?: string;
   } = {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
@@ -443,9 +497,11 @@ const estimateRequest = computed(() => {
     ...(Number.isFinite(maxNumSeqsRaw) && maxNumSeqsRaw > 0 ? { max_num_seqs: Math.round(maxNumSeqsRaw) } : {}),
     ...(quantTagRaw ? { quant_tag: quantTagRaw } : {}),
     ...(kvCacheDtypeRaw ? { kv_cache_dtype: kvCacheDtypeRaw } : {}),
+    ...(kvCacheTypeRaw ? { kv_cache_type: kvCacheTypeRaw } : {}),
+    ...(parallelSlotsRaw ? { parallel_slots: parallelSlotsRaw } : {}),
     ...(resolutionRaw ? { resolution: resolutionRaw } : {}),
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
-    ...(visionModeRaw === "on" || visionModeRaw === "off" ? { vision_mode: visionModeRaw } : {}),
+    ...(visionModeRaw === "on" || visionModeRaw === "off" || visionModeRaw === "dynamic" ? { vision_mode: visionModeRaw } : {}),
     ...(lowRamModeRaw === "auto" || lowRamModeRaw === "on" || lowRamModeRaw === "off" ? { low_ram_mode: lowRamModeRaw } : {}),
     ...(basaltVariantRaw ? { basalt_variant: basaltVariantRaw } : {}),
     ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
@@ -576,9 +632,30 @@ function resolveNodeRamForGuard(node?: PoolNodeOut | null, cap?: Partial<VRAMNod
   return { totalGb: effectiveTotalGb, availGb, observed };
 }
 
+function sanitizeGuardReason(reason: string, node?: PoolNodeOut | null): string {
+  if (!reason) return "";
+  if (typeof maskNodeGuardReason === "function") {
+    return maskNodeGuardReason(reason, ui.privacyMask, node, props.nodes);
+  }
+  return maskDeploymentText(reason, ui.privacyMask, node);
+}
+
+function resolveNodeVramForGuard(node?: PoolNodeOut | null, cap?: Partial<VRAMNodeCapacity> | null) {
+  if (typeof resolveAuthoritativeNodeVram === "function") {
+    return resolveAuthoritativeNodeVram(node, cap);
+  }
+  const rawTotal = Number(cap?.total_vram_gb ?? node?.vram_total_gb ?? 0);
+  return {
+    effectiveVramGb: Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0,
+    rawTotalVramGb: Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0,
+    observed: true
+  };
+}
+
 function isExclusiveCoexistBlockedForNode(nodeId: string, cap?: Partial<VRAMNodeCapacity> | null): string {
+  const node = props.nodes.find((n) => n.id === nodeId) ?? null;
   const backendReason = (cap?.coexist_blocked_reason || "").trim();
-  if (backendReason) return backendReason;
+  if (backendReason) return sanitizeGuardReason(backendReason, node);
   const hasBusy = Boolean(cap?.active_deployments) || (Number(cap?.occupied_vram_gb || 0) > 0) || activeModelByNode.value.has(nodeId);
   if (!hasBusy) return "";
   if (isStrata.value || Boolean(props.recipe?.exclusive_gpu) || Boolean(cap?.exclusive_gpu)) {
@@ -589,7 +666,7 @@ function isExclusiveCoexistBlockedForNode(nodeId: string, cap?: Partial<VRAMNode
 
 function nodeRamBlockedReason(node?: PoolNodeOut | null, cap?: Partial<VRAMNodeCapacity> | null): string {
   const backendReason = (cap?.ram_block_reason || "").trim();
-  if (backendReason) return backendReason;
+  if (backendReason) return sanitizeGuardReason(backendReason, node);
   if (!node || !props.recipe) return "";
   const bounds = typeof recipeRamBounds === "function"
     ? recipeRamBounds(props.recipe)
@@ -608,7 +685,7 @@ function nodeRamBlockedReason(node?: PoolNodeOut | null, cap?: Partial<VRAMNodeC
     supportsLowRam: bounds.supportsLowRam,
     lowRamMode: mode
   });
-  return evalRes.blocked ? evalRes.reason : "";
+  return evalRes.blocked ? sanitizeGuardReason(evalRes.reason, node) : "";
 }
 
 function fitsWithExisting(nodeId: string): boolean {
@@ -616,11 +693,12 @@ function fitsWithExisting(nodeId: string): boolean {
   const node = props.nodes.find(n => n.id === nodeId);
   const budget = budgetFor(node);
   const diskEval = evaluateDiskBudget(effectiveDiskGb.value, node, CLOUD_DISK_SAFE_LIMIT_GB, cap?.disk_limit_gb);
-  if (budget.block || diskEval.exceeds || !cap || cap.total_vram_gb <= 0) return false;
+  const effectiveVram = resolveNodeVramForGuard(node, cap).effectiveVramGb;
+  if (budget.block || diskEval.exceeds || !cap || effectiveVram <= 0) return false;
   if (isExclusiveCoexistBlockedForNode(nodeId, cap)) return false;
   if (nodeRamBlockedReason(node, cap)) return false;
   return evaluateVramGuard({
-    totalVramGb: cap.total_vram_gb,
+    totalVramGb: effectiveVram,
     requiredVramGb: budget.required,
     occupiedVramGb: cap.occupied_vram_gb,
     isVllm: isVllmRecipe(props.recipe),
@@ -670,19 +748,30 @@ const effectiveOccupiedGb = computed(() => chosenNodeBusyModel.value && busyStra
   ? capacity.value?.replace_occupied_vram_gb ?? 0 : capacity.value?.occupied_vram_gb ?? 0);
 const effectiveTotalNeededGb = computed(() => effectiveOccupiedGb.value + dynamicVramGb.value);
 
+const chosenNodeVram = computed(() => resolveNodeVramForGuard(chosenNode.value, capacity.value));
 const vramSegments = computed(() => {
-  const total = capacity.value?.total_vram_gb || 1;
+  const total = chosenNodeVram.value.effectiveVramGb || 1;
   const existingPct = Math.min(100, (effectiveOccupiedGb.value / total) * 100);
   const newPct = Math.min(Math.max(0, 100 - existingPct), (dynamicVramGb.value / total) * 100);
-  return { total, existingPct, newPct, totalPct: Math.min(100, existingPct + newPct) };
+  return {
+    total,
+    observed: chosenNodeVram.value.observed,
+    existingPct,
+    newPct,
+    totalPct: Math.min(100, existingPct + newPct)
+  };
 });
 
 const chosenBudget = computed(() => budgetFor(chosenNode.value));
-const hardwareBlocked = computed(() => chosenNode.value && chosenBudget.value.block);
+const hardwareBlocked = computed(() =>
+  chosenNode.value && chosenBudget.value.block
+    ? sanitizeGuardReason(chosenBudget.value.block, chosenNode.value)
+    : ""
+);
 const chosenVramGuard = computed(() => {
-  if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
+  if (!capacity.value || chosenNodeVram.value.effectiveVramGb <= 0) return null;
   return evaluateVramGuard({
-    totalVramGb: capacity.value.total_vram_gb,
+    totalVramGb: chosenNodeVram.value.effectiveVramGb,
     requiredVramGb: dynamicVramGb.value,
     occupiedVramGb: effectiveOccupiedGb.value,
     isVllm: isVllmRecipe(props.recipe),
@@ -691,9 +780,10 @@ const chosenVramGuard = computed(() => {
 });
 
 const vramStatus = computed(() => {
-  if (!capacity.value || capacity.value.total_vram_gb <= 0 || !chosenVramGuard.value) return null;
+  if (!capacity.value || chosenNodeVram.value.effectiveVramGb <= 0 || !chosenVramGuard.value) return null;
   if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
-  const total = capacity.value.total_vram_gb;
+  const total = chosenNodeVram.value.effectiveVramGb;
+  const vramObserveTag = chosenNodeVram.value.observed ? "" : "（按保守有效容量 · 待实测确认）";
   const req = effectiveTotalNeededGb.value;
   const guard = chosenVramGuard.value;
   const coresidentExtra = capacity.value.coresident_audio_reserve_gb && capacity.value.coresident_audio_reserve_gb > 0
@@ -718,7 +808,7 @@ const vramStatus = computed(() => {
   if (!guard.ok) {
     return {
       level: "blocked" as const,
-      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${guard.effectiveLimitGb.toFixed(2)} GB）`
+      text: `显存超出安全红线：${modeNote}，所选显卡有效可用 ${total.toFixed(2)} GB${vramObserveTag}（安全线 ${guard.effectiveLimitGb.toFixed(2)} GB）`
     };
   }
   if (chosenNode.value && needsOccupancyCheck(chosenNode.value)) {
@@ -730,12 +820,12 @@ const vramStatus = computed(() => {
   if (guard.tight) {
     return {
       level: "tight" as const,
-      text: `显存紧凑可用：${modeNote} / 共 ${total.toFixed(2)} GB（余 ${(total - req).toFixed(1)} GB）`
+      text: `显存紧凑可用：${modeNote} / 有效可用 ${total.toFixed(2)} GB${vramObserveTag}（余 ${(total - req).toFixed(1)} GB）`
     };
   }
   return {
     level: "safe" as const,
-    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(guard.effectiveLimitGb - req).toFixed(1)} GB`
+    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(guard.effectiveLimitGb - req).toFixed(1)} GB${vramObserveTag}`
   };
 });
 
@@ -780,10 +870,13 @@ const ramStatus = computed(() => {
     : guard?.autoSwitched || modeUsed === "low_ram" || (availRamGb > 0 && requiredRamGb / availRamGb > 0.78)
     ? "tight"
     : "safe";
-  const text = backendRamBlock || guard?.reason || (
-    blocked
-      ? `主机系统内存不足：需 ${requiredRamGb.toFixed(1)} GiB，当前安全可用 ${safeAvailRamGb.toFixed(1)} GiB`
-      : `系统内存绿灯通过：需 ${requiredRamGb.toFixed(1)} GiB，安全可用 ${safeAvailRamGb.toFixed(1)} GiB`
+  const text = sanitizeGuardReason(
+    backendRamBlock || guard?.reason || (
+      blocked
+        ? `主机系统内存不足：需 ${requiredRamGb.toFixed(1)} GiB，当前安全可用 ${safeAvailRamGb.toFixed(1)} GiB`
+        : `系统内存绿灯通过：需 ${requiredRamGb.toFixed(1)} GiB，安全可用 ${safeAvailRamGb.toFixed(1)} GiB`
+    ),
+    chosenNode.value
   );
   const percent = availRamGb > 0 ? Math.min(100, Math.round((requiredRamGb / availRamGb) * 1000) / 10) : 100;
   const canSwitchLowRam = blocked && (bounds.supportsLowRam || lowMin < estMin) && currentMode !== "on" && safeAvailRamGb + 1e-6 >= lowMin;
@@ -1225,7 +1318,9 @@ function formatNodeOption(n: PoolNodeOut): string {
   const busy = activeModelByNode.value.get(n.id);
   const statusTag = isExclusivelyLocked(n) ? "[已独占]" : needsOccupancyCheck(n) ? "[占用待核实]"
     : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
-  const vramGb = (cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1);
+  const nodeVram = resolveNodeVramForGuard(n, cap);
+  const vramGb = (nodeVram.effectiveVramGb || n.vram_total_gb).toFixed(1);
+  const vramSuffix = nodeVram.observed ? "" : "待实测";
   const rawRamTotal = Number(cap?.ram_total_gb ?? n.ram_total_gb ?? 0);
   const rawRamAvail = Number(cap?.ram_avail_gb ?? n.ram_avail_gb ?? 0);
   const displayRam = Number.isFinite(rawRamTotal) && rawRamTotal > 0
@@ -1234,8 +1329,8 @@ function formatNodeOption(n: PoolNodeOut): string {
     ? rawRamAvail
     : 0;
   const capacityText = displayRam > 0
-    ? `${vramGb}G显存 · ${Math.round(displayRam)}G内存`
-    : `${vramGb} GB`;
+    ? `${vramGb}G显存${vramSuffix ? `(${vramSuffix})` : ""} · ${Math.round(displayRam)}G内存`
+    : `${vramGb} GB${vramSuffix ? `（${vramSuffix}）` : ""}`;
   return `${srcTag}${statusTag} ${formatNodeLabel(n, ui.privacyMask)} (${capacityText})`;
 }
 
@@ -1309,6 +1404,10 @@ async function handleSubmit(): Promise<void> {
   }
   if (needsReplaceConfirm.value) {
     deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
+    return;
+  }
+  if (isStrataNativeIQPack.value && String(formParams.spec_mode ?? "").trim().toLowerCase() === "off") {
+    deployError.value = "Strata native 索引包（q4_lite / qwen38）受底层引擎硬约束必须启用 --spec >= 2，不支持将投机解码设为 off（不会静默开启）；请改选 auto 或 mtp 后重试";
     return;
   }
   const submittedNode = chosenNode.value;
@@ -1531,7 +1630,7 @@ function goRacer(): void {
               class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
               @click="chooseNode(idleFitNode.id); confirmReplaceBusy = false"
             >
-              改用空闲大卡（{{ (capacityById.get(idleFitNode.id)?.total_vram_gb ?? idleFitNode.vram_total_gb).toFixed(1) }} GB）→
+              改用空闲大卡（{{ (typeof resolveNodeVramForGuard === 'function' ? resolveNodeVramForGuard(idleFitNode, capacityById.get(idleFitNode.id)).effectiveVramGb : (capacityById.get(idleFitNode.id)?.total_vram_gb ?? idleFitNode.vram_total_gb)).toFixed(1) }} GB）→
             </button>
           </div>
 
@@ -1652,7 +1751,7 @@ function goRacer(): void {
               />
             </div>
             <div class="flex items-center justify-between font-mono text-[10px] opacity-85">
-              <span>预计占 {{ vramSegments.totalPct.toFixed(0) }}%（{{ effectiveTotalNeededGb.toFixed(2) }} / {{ vramSegments.total.toFixed(2) }} GB）</span>
+              <span>预计占 {{ vramSegments.totalPct.toFixed(0) }}%（{{ effectiveTotalNeededGb.toFixed(2) }} / {{ vramSegments.total.toFixed(2) }} GB{{ vramSegments.observed === false ? " · 待实测确认" : "" }}）</span>
               <span>{{ chosenVramGuard?.safeLineLabel || "92% 安全红线" }}</span>
             </div>
           </div>

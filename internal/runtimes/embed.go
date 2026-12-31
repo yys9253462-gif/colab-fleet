@@ -998,6 +998,9 @@ func RenderStrataLauncher(p StrataParams) (string, error) {
 	default:
 		return "", fmt.Errorf("strata spec_mode 仅支持 auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark，实际: %q", p.SpecMode)
 	}
+	if (family == "q4_lite" || family == "qwen38") && specMode == "off" && !strings.HasSuffix(strings.ToLower(variant), ".strata") {
+		return "", fmt.Errorf("Strata native 索引包（%s）受底层引擎硬约束必须启用 --spec >= 2，不支持将 spec_mode 设为 off（不会静默开启）；请改选 auto 或 mtp 后重试", family)
+	}
 	visionMode := strings.ToLower(strings.TrimSpace(p.VisionMode))
 	if visionMode == "" {
 		visionMode = "off"
@@ -1343,7 +1346,7 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 		speedModel = base64.StdEncoding.EncodeToString([]byte(p.SpeedModel))
 	}
 	semanticFlag := "0"
-	if p.SemanticProbe && speedEngine == "llama-server" {
+	if p.SemanticProbe && (speedEngine == "llama-server" || speedEngine == "strata" || speedEngine == "strata-q4-lite") {
 		semanticFlag = "1"
 	}
 	r := strings.NewReplacer(

@@ -52,6 +52,9 @@ var probeFailureRules = []struct {
 	pattern *regexp.Regexp
 	reason  string
 }{
+	{regexp.MustCompile(`(?i)is\s+not\s+a\s+resident\s+bf16\s+tensor|hc_attn_up\.weight[^\n]{0,80}bf16`), "Strata 推理预填充触发驻留 BF16 张量契约错误（hc_attn_up.weight），请确认已设置 STRATA_HC_Q8=0 并重建索引包后重试。"},
+	{regexp.MustCompile(`(?i)is\s+a\s+native\s*\(iq\)\s*pack|needs\s+--native[^\n]*--spec|strata\s+native\s+iq\s*索引包[^\n]*--spec`), "Strata native 索引包启动参数不满足引擎契约（需 --native、--spec >= 2 与合法 --prefill），请将投机解码保持为 auto 或 mtp 后重试。"},
+	{regexp.MustCompile(`(?i)needs\s+the\s+profile-filled\s+vram\s+expert\s+tier|no\s+vram\s+is\s+left\s+for\s+the\s+expert\s+cache`), "Strata 引擎缺少热专家轮廓表（--expert-profile）或显存不足以建立专家缓存池，请核对显存余量并重试。"},
 	{regexp.MustCompile(`(?i)cuda out of memory|torch\.outofmemoryerror|cuda error:\s*oom\b|hip out of memory`), "显存不足，推理引擎无法分配显存。"},
 	{regexp.MustCompile(`(?i)max_num_seqs[^\n{};]{0,120}exceeds available mamba cache blocks`), "并发序列上限超过当前可用 Mamba/线性注意力状态缓存块数，请调低并发上限（max_num_seqs）或启用 FP8/NVFP4 键值缓存后重试。"},
 	{regexp.MustCompile(`(?i)mtp speculative decoding needs the checkpoint[^\n{};]{0,120}mtp\.\*[^\n{};]{0,120}weights`), "当前量化权重未保留原生投机解码（mtp.*）预测头，请将投机解码设为关闭（off）后重试。"},
@@ -146,6 +149,9 @@ func classifyDeploymentFailure(p LiveProbeParsed) (string, bool) {
 			}
 		}
 	}
+	if summary, ok := classifyStrataExitStatus(candidates); ok {
+		return summary, true
+	}
 	for _, rule := range secondaryFailureRules {
 		for _, line := range candidates {
 			if rule.pattern.MatchString(line) {
@@ -154,6 +160,25 @@ func classifyDeploymentFailure(p LiveProbeParsed) (string, bool) {
 		}
 	}
 	return "进程已退出，探针未捕获可确认的具体错误。", false
+}
+
+var strataExitStatusRe = regexp.MustCompile(`\[星穹退出\][^\n]*\bstage=([A-Za-z0-9_.-]+)[^\n]*\bexit_code=(-?\d+)[^\n]*\bsignal=([A-Za-z0-9_.-]+)[^\n]*\bcgroup_oom=([A-Za-z0-9_.-]+)[^\n]*\bcgroup_oom_kill=([A-Za-z0-9_.-]+)`)
+
+// classifyStrataExitStatus 解析 Strata 监督脚本落盘的退出状态回执：
+// 仅在 cgroup_oom_kill 为正整数时归因为 OOM，否则如实呈现退出阶段、退出码与信号，绝不把通用退出或 137 武断归因 OOM。
+func classifyStrataExitStatus(candidates []string) (string, bool) {
+	for _, line := range candidates {
+		m := strataExitStatusRe.FindStringSubmatch(line)
+		if len(m) != 6 {
+			continue
+		}
+		stage, exitCode, sig, cgOOM, cgKill := m[1], m[2], m[3], m[4], m[5]
+		if cgKill != "" && cgKill != "0" && cgKill != "unknown" {
+			return "系统内存不足，容器触发 cgroup OOM 终止（阶段=" + stage + "，退出码=" + exitCode + "，信号=" + sig + "，cgroup_oom_kill=" + cgKill + "）。", true
+		}
+		return "Strata 服务在阶段 " + stage + " 异常退出（退出码=" + exitCode + "，信号=" + sig + "，cgroup_oom=" + cgOOM + "，cgroup_oom_kill=" + cgKill + "），请查看脱敏引擎与运行日志定位具体原因。", true
+	}
+	return "", false
 }
 
 func deploymentFailureReason(p LiveProbeParsed) string {

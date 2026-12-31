@@ -29,10 +29,12 @@ var (
 
 // DailyCurvePoint 表示单个自然日（UTC）的算力消耗统计点。
 type DailyCurvePoint struct {
-	Date            string  `json:"date" doc:"自然日日期（YYYY-MM-DD）"`
-	ConsumedCU      float64 `json:"consumed_cu" doc:"当日累计消耗计算单元（CU）"`
-	DurationMinutes float64 `json:"duration_minutes" doc:"当日累计计费时长（分钟）"`
-	RecordsCount    int     `json:"records_count" doc:"当日流水笔数"`
+	Date                string  `json:"date" doc:"自然日日期（YYYY-MM-DD）"`
+	ConsumedCU          float64 `json:"consumed_cu" doc:"当日累计净消耗计算单元（CU；真实模式下等于官方已确认净消耗与本地停机暂估/冲回净额之和）"`
+	OfficialConsumedCU  float64 `json:"official_consumed_cu" doc:"当日谷歌官方对账已确认消耗计算单元（演练模式下为 0）"`
+	EstimatedConsumedCU float64 `json:"estimated_consumed_cu" doc:"当日仍属本地停机暂估或估算冲回待官方对账净额（演练模式下为 0）"`
+	DurationMinutes     float64 `json:"duration_minutes" doc:"当日累计计费时长（分钟）"`
+	RecordsCount        int     `json:"records_count" doc:"当日流水笔数"`
 }
 
 // AccountSpendStat 按账号分组的算力消耗统计。
@@ -55,7 +57,11 @@ type GPUSpendStat struct {
 type LedgerSummaryOut struct {
 	Mode                        string             `json:"mode" doc:"当前统计主口径：live 或 simulation"`
 	Days                        int                `json:"days" doc:"每日曲线窗口天数（默认 30）"`
-	TodayConsumedCU             float64            `json:"today_consumed_cu" doc:"今日（UTC）当前口径累计已耗计算单元"`
+	TodayConsumedCU             float64            `json:"today_consumed_cu" doc:"今日（UTC）当前口径累计净已耗计算单元（真实模式下包含官方已确认实扣与本地停机暂估/冲回净额）"`
+	TodayOfficialConsumedCU     float64            `json:"today_official_consumed_cu" doc:"今日（UTC）谷歌官方对账已确认净消耗计算单元（演练模式下为 0）"`
+	TodayEstimatedConsumedCU    float64            `json:"today_estimated_consumed_cu" doc:"今日（UTC）仍属本地停机暂估或估算冲回待官方对账部分的净额（演练模式下为 0）"`
+	TodayIncludesEstimate       bool               `json:"today_includes_estimate" doc:"今日汇总是否包含待官方对账的本地停机暂估或估算冲回差额"`
+	ConsumptionBasisNote        string             `json:"consumption_basis_note,omitempty" doc:"当前统计口径中文说明（明示官方已确认与本地停机估算区分）"`
 	WindowConsumedCU            float64            `json:"window_consumed_cu" doc:"近 N 天窗口内当前口径累计消耗"`
 	TotalConsumedCU             float64            `json:"total_consumed_cu" doc:"当前口径历史总消耗计算单元"`
 	LiveTotalCU                 float64            `json:"live_total_cu" doc:"真实云端（live）历史总消耗（严格独立口径）"`
@@ -85,6 +91,7 @@ type LedgerRecordOut struct {
 	DurationMinutes     float64 `json:"duration_minutes" doc:"计费时长（分钟）"`
 	CUConsumed          float64 `json:"cu_consumed" doc:"消耗计算单元（CU）"`
 	BalanceAdjustmentCU float64 `json:"balance_adjustment_cu,omitempty" doc:"账号余额调整（带符号的 CU 差额，单独列示）"`
+	AccountingCategory  string  `json:"accounting_category,omitempty" doc:"统计口径分类：official_confirmed/local_stop_estimate/estimate_offset/balance_adjustment/simulation"`
 	Mode                string  `json:"mode" doc:"口径模式：live 或 simulation"`
 	Note                string  `json:"note" doc:"中文备注"`
 	CreatedAt           string  `json:"created_at" doc:"记账时间"`

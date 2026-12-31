@@ -406,10 +406,15 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		ExtraOverheadGB         float64 `query:"extra_overhead_gb" default:"2"`
 		EstimatedDiskGB         float64 `query:"estimated_disk_gb" doc:"预计模型权重磁盘占用 GB（留空则自动回填或使用默认 35）"`
 		BasaltVariant           string  `query:"basalt_variant" doc:"可选 Basalt 权重档位（NVFP4/MXFP8）"`
+		StrataVariant           string  `query:"strata_variant" doc:"可选 Strata 权重量化档位"`
 		BasaltDrafter           string  `query:"basalt_drafter" doc:"可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）"`
 		BasaltPLEIO             string  `query:"basalt_ple_io" doc:"可选 Basalt PLE 词表读取模式（ram/direct）"`
 		KVCacheType             string  `query:"kv_cache_type" doc:"可选 KV 缓存量化精度"`
+		KVCacheDtype            string  `query:"kv_cache_dtype" doc:"可选 vLLM 键值缓存精度"`
+		VisionMode              string  `query:"vision_mode" doc:"可选视觉模式（off/on/dynamic）"`
+		LowRAMMode              string  `query:"low_ram_mode" doc:"可选低内存模式（auto/on/off）"`
 		ParallelSlots           string  `query:"parallel_slots" doc:"可选并发推理路数"`
+		SpecMode                string  `query:"spec_mode" doc:"可选投机解码模式"`
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "get-vram-matrix",
@@ -435,10 +440,15 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 			ExtraOverheadGB:         input.ExtraOverheadGB,
 			EstimatedDiskGB:         input.EstimatedDiskGB,
 			BasaltVariant:           input.BasaltVariant,
+			StrataVariant:           input.StrataVariant,
 			BasaltDrafter:           input.BasaltDrafter,
 			BasaltPLEIO:             input.BasaltPLEIO,
 			KVCacheType:             input.KVCacheType,
+			KVCacheDtype:            input.KVCacheDtype,
+			VisionMode:              input.VisionMode,
+			LowRAMMode:              input.LowRAMMode,
 			ParallelSlots:           input.ParallelSlots,
+			SpecMode:                input.SpecMode,
 		})
 		if err != nil {
 			return nil, mapServiceError(err)

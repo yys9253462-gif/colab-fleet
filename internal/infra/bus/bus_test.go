@@ -21,6 +21,7 @@ type miniRedisServer struct {
 	mu     sync.Mutex
 	kv     map[string]miniKVEntry
 	hashes map[string]miniHashEntry
+	zsets  map[string]miniZSetEntry
 	subs   map[string]map[*miniConn]struct{}
 	conns  map[*miniConn]struct{}
 	closed bool
@@ -58,6 +59,7 @@ func startMiniRedis(t *testing.T) *miniRedisServer {
 		ln:     ln,
 		kv:     map[string]miniKVEntry{},
 		hashes: map[string]miniHashEntry{},
+		zsets:  map[string]miniZSetEntry{},
 		subs:   map[string]map[*miniConn]struct{}{},
 		conns:  map[*miniConn]struct{}{},
 	}

@@ -219,7 +219,7 @@ const {
   hadSavedNonEmptyRegions,
   minVramGB,
   numericInputError
-} = useRacerDraft(singleMode);
+} = useRacerDraft(singleMode, computed(() => ui.privacyMask));
 
 function buildRequest(): StartRacerRequest {
   if (singleMode.value) {

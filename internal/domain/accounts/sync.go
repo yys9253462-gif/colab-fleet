@@ -469,18 +469,27 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 				if hasStoppedAt {
 					stoppedAtClearSQL = "stopped_at = CASE WHEN status='stopped' THEN '' ELSE stopped_at END,\n\t\t\t\t\t     "
 				}
-				// 未知新型加速卡的静态参考显存为 0，若在池节点已由保活探针测出真实总显存，同步时不得覆写归零；无卡 CPU 会话除外。
-				preserveUnknownVRAM := spec.VRAMGB <= 0 && !colab.IsCPUAccelerator(rt.Accelerator)
+				// 常规账号同步仅携带卡型名义显存规格，严禁用名义容量（如 24.0 GB）覆盖已实测或同卡型已有物理显存（如 22.49 GB）；
+				// 仅在无卡 CPU 会话、原显存 <= 0，或未实测且明确跨型号变更时才写入静态参考显存。
+				isCPU := colab.IsCPUAccelerator(rt.Accelerator)
+				isA100 := rt.Accelerator == "A100"
+				preserveUnknownVRAM := spec.VRAMGB <= 0 && !isCPU
 				// 对所有非无卡（非 CPU）且处于运行态的在池卡保留既有已校准 cu_per_hour，避免单次官方 officialRate==0 将常规 GPU 抹回静态表；
 				// 从 stopped 复活的新会话仍重置为当前权威参考费率，随后若收到有效 officialRate>0 再统一反写校准。
-				preserveCalibratedRate := !colab.IsCPUAccelerator(rt.Accelerator)
+				preserveCalibratedRate := !isCPU
 				update, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
 					 SET account_id = ?, gpu_type = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') THEN gpu_type ELSE ? END,
 					     vram_total_gb = CASE
-					         WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') AND vram_total_gb>0 THEN vram_total_gb
-					         WHEN ? AND vram_total_gb>0 THEN vram_total_gb
+					         WHEN ? THEN ?
+					         WHEN vram_total_gb > 0 AND (
+					             (? AND gpu_type IN ('A100-40GB','A100-80GB'))
+					             OR vram_used_observed
+					             OR gpu_type = ?
+					             OR gpu_type = ''
+					             OR ?
+					         ) THEN vram_total_gb
 					         ELSE ? END,
 					     created_at = CASE WHEN status='stopped' THEN ? ELSE created_at END,
 					     status = CASE WHEN status='stopped' THEN 'running' ELSE status END,
@@ -501,7 +510,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					     mode = 'live', verified_stopped = 0,
 					     last_heartbeat_at = ?, updated_at = ?
 					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status=? AND (status<>'stopped' OR verified_stopped=0)`,
-					accountID, rt.Accelerator == "A100", gpuLabel, rt.Accelerator == "A100", preserveUnknownVRAM, spec.VRAMGB, billingStartISO, preserveCalibratedRate, spec.CUPerHour, officialZeroRate,
+					accountID, isA100, gpuLabel, isCPU, spec.VRAMGB, isA100, gpuLabel, preserveUnknownVRAM, spec.VRAMGB, billingStartISO, preserveCalibratedRate, spec.CUPerHour, officialZeroRate,
 					ep, rt.CLISessionName,
 					proxyURL, proxyURL,
 					proxyURL, proxyURL,

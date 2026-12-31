@@ -714,8 +714,8 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 	}
 	accRevision = afterRevision
 
-	// 读取当前在池活跃云端节点（用于区分已在池 vs 未入池云卡）。
-	activePoolByEP, activePoolBySess, err := s.loadActivePoolMap(ctx, accountID)
+	// 读取当前在池活跃云端节点以及本地尚未确认停机（stopped + verified_stopped=0）的未决占用节点。
+	activePoolByEP, activePoolBySess, pendingStopByEP, err := s.loadActivePoolMap(ctx, accountID)
 	if err != nil {
 		return AccountVerificationGroup{}, err
 	}
@@ -734,6 +734,13 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 	var publicProbeErr error
 	var publicBusy bool
 	if len(ownedIntents) > 0 {
+		clearIntentObs := func(runtimeID string) {
+			mgr.mu.Lock()
+			if st := mgr.states[accountID]; st != nil {
+				delete(st.publicCleanObs, runtimeID)
+			}
+			mgr.mu.Unlock()
+		}
 		pubVerifier, hasPubVerifier := s.operator.(PublicIntentVerifier)
 		for _, intent := range ownedIntents {
 			if ctx.Err() != nil {
@@ -746,11 +753,7 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 					if err := s.completePublicIntentAdopted(ctx, pubVerifier, accountID, accAlias, mappedEP, intent.RuntimeID, nowAfterScan); err == nil {
 						adoptedCount++
 						lastResolvedEP = mappedEP
-						mgr.mu.Lock()
-						if st := mgr.states[accountID]; st != nil {
-							delete(st.publicCleanObs, intent.RuntimeID)
-						}
-						mgr.mu.Unlock()
+						clearIntentObs(intent.RuntimeID)
 					}
 				}
 				continue
@@ -759,11 +762,7 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 			if idx := slices.IndexFunc(remotes, func(rem RemoteAssignment) bool {
 				return strings.TrimSpace(rem.ColabEndpoint) == intent.RuntimeID || strings.TrimSpace(rem.CLISessionName) == intent.RuntimeID
 			}); idx >= 0 {
-				mgr.mu.Lock()
-				if st := mgr.states[accountID]; st != nil {
-					delete(st.publicCleanObs, intent.RuntimeID)
-				}
-				mgr.mu.Unlock()
+				clearIntentObs(intent.RuntimeID)
 				ep := strings.TrimSpace(remotes[idx].ColabEndpoint)
 				if ep != "" {
 					publicIntentByEP[ep] = intent
@@ -771,25 +770,27 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 				continue
 			}
 			if !hasPubVerifier {
+				// 无法探查证实缺失时，立即打断该意向的连续 404 计数，严禁跨未知轮次拼凑退场。
+				clearIntentObs(intent.RuntimeID)
 				continue
 			}
 			// 情况 3：通过 PublicIntentVerifier 探查公开运行时状态。
 			probed, pErr := pubVerifier.ProbePublicCreateIntent(ctx, accountID, intent.RuntimeID)
 			if errors.Is(pErr, colab.ErrCLIProfileBusy) {
+				// 通道忙碌无法证明缺失，必须独立打断该意向的连续 404 计数。
+				clearIntentObs(intent.RuntimeID)
 				publicBusy = true
 				continue
 			}
 			if pErr != nil {
+				// 单项探查异常（如 500/超时）必须立即清空对应意向的连续 404 证据，防止混合核对时被其他意向成功掩盖并跨错拼凑退场。
+				clearIntentObs(intent.RuntimeID)
 				publicProbeErr = pErr
 				continue
 			}
 			if probed != nil {
 				// 探查到实例在线：立即清零该 runtime_id 的连续 404 计数（红线 5 严禁跨越在线记录拼凑 2 次 404）。
-				mgr.mu.Lock()
-				if st := mgr.states[accountID]; st != nil {
-					delete(st.publicCleanObs, intent.RuntimeID)
-				}
-				mgr.mu.Unlock()
+				clearIntentObs(intent.RuntimeID)
 				ep := strings.TrimSpace(probed.ColabEndpoint)
 				if ep == "" {
 					ep = intent.RuntimeID
@@ -814,20 +815,20 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 			// probed == nil：结构化 404，调用 ConfirmPublicIntentAbsent 非阻塞二次确认缺失。
 			absent, absErr := pubVerifier.ConfirmPublicIntentAbsent(ctx, accountID, intent.RuntimeID)
 			if errors.Is(absErr, colab.ErrCLIProfileBusy) {
+				// 二次缺失确认遇通道忙碌不能证明缺失，独立打断该意向连续 404 计数。
+				clearIntentObs(intent.RuntimeID)
 				publicBusy = true
 				continue
 			}
 			if absErr != nil {
+				// 二次缺失确认异常同样必须立即清空该意向的连续 404 证据，严禁跨异常拼接 2 次 404 提前退场。
+				clearIntentObs(intent.RuntimeID)
 				publicProbeErr = absErr
 				continue
 			}
 			if !absent {
 				// 缺失确认未通过：立即清零连续 404 计数，防假安全拼凑。
-				mgr.mu.Lock()
-				if st := mgr.states[accountID]; st != nil {
-					delete(st.publicCleanObs, intent.RuntimeID)
-				}
-				mgr.mu.Unlock()
+				clearIntentObs(intent.RuntimeID)
 				continue
 			}
 			// 红线 5：公开创建意向必须满 120 秒且连续 2 次（间隔 >= 30 秒）结构化 404 方可退场清零。
@@ -845,17 +846,13 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 						clearedCount++
 						_ = s.recordPublicIntentVerifiedAudit(ctx, accountID, accAlias, intent.RuntimeID, "", VerifyStatusResolvedClear, "retire_public_intent",
 							"已自动核对（2/2）：公开创建意向经结构化 404 确认无云端实例，已自动清零", nowAfterScan)
-						mgr.mu.Lock()
-						if st := mgr.states[accountID]; st != nil {
-							delete(st.publicCleanObs, intent.RuntimeID)
-						}
-						mgr.mu.Unlock()
+						clearIntentObs(intent.RuntimeID)
 					}
 				}
 			}
 		}
 	}
-	if publicBusy {
+	if publicBusy && len(publicDiscovered) == 0 {
 		mgr.mu.Lock()
 		st := mgr.getOrCreateLocked(accountID)
 		st.status = VerifyStatusVerifying
@@ -957,13 +954,14 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 			ep := strings.TrimSpace(rem.ColabEndpoint)
 			sess := strings.TrimSpace(rem.CLISessionName)
 
-			// 情况①：归属「胜卡未完成登记」或「公开创建意向遗留」→ 自动安全纳管入显卡池。
+			// 情况①：归属「胜卡未完成登记」或「公开创建意向遗留」→ 自动安全纳管（若同端点存在未确认停机旧行则事务内原地复活，绝不重复插行双计燃速）。
 			pubIntent, isPubIntent := publicIntentByEP[ep]
 			winnerNoticeIDs := matchWinnerAdoptionNotices(ownedNotices, ep)
 			if isPubIntent || len(winnerNoticeIDs) > 0 {
-				nodeID, adoptErr := s.adoptRemoteAssignmentTx(ctx, accountID, accAlias, cleanEmail, accRevision, rem, observedAt, "system_auto_verify")
+				nodeID, adoptErr := s.adoptRemoteAssignmentTx(ctx, accountID, accAlias, cleanEmail, accRevision, rem, observedAt, AutoVerifyActor)
 				if adoptErr == nil && nodeID != "" {
 					activePoolByEP[ep] = true
+					delete(pendingStopByEP, ep)
 					adoptedCount++
 					lastResolvedEP = ep
 					lastAdoptedGPU = strings.TrimSpace(rem.GPUType)
@@ -1035,7 +1033,9 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 				}
 			}
 
-			// 情况③：无法 100% 证明归属败方的云端未入池计费卡，严禁盲杀业务卡，一律进入 found_running 交由用户一键拍板。
+			// 情况③：无法 100% 证明归属败方的云端未入池计费卡（含本地待核实停机但存在业务保护或来源不明的端点），
+			// 严禁盲杀业务卡，一律进入 found_running 交由用户一键拍板（手动纳管时事务内原地复活旧行、单计燃速）。
+			_ = pendingStopByEP[ep]
 			foundRunning = append(foundRunning, toDiscoveredCloudInstance(rem))
 		}
 	}
@@ -1563,45 +1563,111 @@ func (s *Service) AdoptDiscoveredCloudInstance(ctx context.Context, accountID st
 		return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("%w: 所属账号未处于活跃状态，无法纳管实例", ErrNodeStateConflict)
 	}
 
-	// 优先从状态机发现列表取元数据；若进程刚重启尚未缓存，则实时扫描云端确认该实例在线。
-	var target RemoteAssignment
-	foundMeta := false
+	// 发现缓存仅作界面展示与非关键字段提示，严禁替代实时云端存在核验；
+	// 每次手动纳管均须在冻结观察时刻后强制执行实时云端探测，防止将已释放实例凭陈旧缓存重新登记为运行中。
+	var cachedHint *DiscoveredCloudInstance
 	mgr := s.ensureAutoVerify()
 	mgr.mu.Lock()
 	if st := mgr.states[accountID]; st != nil {
 		for _, inst := range st.discoveredInstances {
 			if strings.TrimSpace(inst.Endpoint) == ep {
-				target = RemoteAssignment{
-					ColabEndpoint:  inst.Endpoint,
-					CLISessionName: inst.CLISessionName,
-					GPUType:        inst.GPUType,
-					VRAMTotalGB:    inst.VRAMTotalGB,
-					CUPerHour:      inst.CUPerHour,
-				}
-				foundMeta = true
+				cp := inst
+				cachedHint = &cp
 				break
 			}
 		}
 	}
 	mgr.mu.Unlock()
-	if !foundMeta {
-		remotes, scanErr := s.operator.ScanRemoteAssignments(ctx, accountID)
-		if scanErr != nil {
-			return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("核验待纳管云端实例失败：%s", SanitizeLogError(scanErr.Error(), 160))
+
+	observeStarted := s.nowUTC()
+	var remotes []RemoteAssignment
+	var scanErr error
+	if scanner, ok := s.operator.(inventoryScanner); ok {
+		remotes, _, scanErr = scanner.ScanRemoteInventory(ctx, accountID)
+	} else {
+		remotes, scanErr = s.operator.ScanRemoteAssignments(ctx, accountID)
+	}
+	if errors.Is(scanErr, colab.ErrCLIProfileBusy) {
+		return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("%w: 账号通道正在执行操作，暂无法实时核验该云端实例，请稍后重试", ErrNodeStateConflict)
+	}
+	if scanErr != nil {
+		return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("实时核验待纳管云端实例失败，请刷新后重试：%s", SanitizeLogError(scanErr.Error(), 160))
+	}
+
+	var target RemoteAssignment
+	foundLive := false
+	for _, rem := range remotes {
+		if strings.TrimSpace(rem.ColabEndpoint) == ep {
+			target = rem
+			foundLive = true
+			break
 		}
-		for _, rem := range remotes {
-			if strings.TrimSpace(rem.ColabEndpoint) == ep {
-				target = rem
-				foundMeta = true
-				break
+	}
+	// 若常规清单未见该端点但存在关联的未结清公开创建意向，通过公开探查接口实时复核存在性。
+	if !foundLive {
+		if pubVerifier, ok := s.operator.(PublicIntentVerifier); ok {
+			intents, _ := pendingPublicCreateIntents(ctx, s.store.Reader(), accountID, 50)
+			for _, intent := range intents {
+				if strings.TrimSpace(intent.RuntimeID) != ep && strings.TrimSpace(intent.Endpoint) != ep {
+					continue
+				}
+				probed, pErr := pubVerifier.ProbePublicCreateIntent(ctx, accountID, intent.RuntimeID)
+				if errors.Is(pErr, colab.ErrCLIProfileBusy) {
+					return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("%w: 账号通道正在执行操作，暂无法实时核验该公开运行时，请稍后重试", ErrNodeStateConflict)
+				}
+				if pErr != nil {
+					return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("实时核验公开运行时失败，请刷新后重试：%s", SanitizeLogError(pErr.Error(), 160))
+				}
+				if probed != nil {
+					probedEP := strings.TrimSpace(probed.ColabEndpoint)
+					if probedEP == "" {
+						probedEP = intent.RuntimeID
+						probed.ColabEndpoint = probedEP
+					}
+					if probedEP == ep {
+						target = *probed
+						foundLive = true
+						break
+					}
+				}
 			}
 		}
-		if !foundMeta {
-			return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("%w: 云端当前未发现端点 %s，可能已自动释放", ErrNodeNotFound, ep)
+	}
+	if !foundLive {
+		// 实时核验确认该实例已不在云端：立即清理过期缓存项并拒绝写入，避免陈旧发现把已释放实例登记为运行中。
+		mgr.mu.Lock()
+		if st := mgr.states[accountID]; st != nil && len(st.discoveredInstances) > 0 {
+			kept := make([]DiscoveredCloudInstance, 0, len(st.discoveredInstances))
+			for _, inst := range st.discoveredInstances {
+				if strings.TrimSpace(inst.Endpoint) != ep {
+					kept = append(kept, inst)
+				}
+			}
+			st.discoveredInstances = kept
+			if len(kept) == 0 && st.status == VerifyStatusFoundRunning {
+				st.status = VerifyStatusVerifying
+				st.summary = "云端实例状态已变化，请刷新或等待自动复核"
+			}
+		}
+		mgr.mu.Unlock()
+		return CloudVerifyAdoptInstanceResult{}, fmt.Errorf("%w: 云端实时核验未发现端点 %s，可能已自动释放，请刷新后复核", ErrNodeNotFound, ep)
+	}
+	if cachedHint != nil {
+		if strings.TrimSpace(target.CLISessionName) == "" {
+			target.CLISessionName = strings.TrimSpace(cachedHint.CLISessionName)
+		}
+		if strings.TrimSpace(target.GPUType) == "" {
+			target.GPUType = strings.TrimSpace(cachedHint.GPUType)
+		}
+		if target.VRAMTotalGB <= 0 && cachedHint.VRAMTotalGB > 0 {
+			target.VRAMTotalGB = cachedHint.VRAMTotalGB
+		}
+		if target.CUPerHour <= 0 && cachedHint.CUPerHour > 0 {
+			target.CUPerHour = cachedHint.CUPerHour
 		}
 	}
 
-	adoptStarted := s.nowUTC()
+	adoptStarted := observeStarted
 	nodeID, err := s.adoptRemoteAssignmentTx(ctx, accountID, accAlias, strings.TrimSpace(accEmail), accRevision, target, adoptStarted, actor)
 	if err != nil {
 		return CloudVerifyAdoptInstanceResult{}, err
@@ -2112,12 +2178,16 @@ func (s *Service) adoptRemoteAssignmentTx(
 			return fmt.Errorf("%w: 该账号当前正处于活跃抢卡或显存探测窗口，禁止抢先纳管新云端实例", ErrNodeStateConflict)
 		}
 
-		// 若已在活跃池中则直接幂等返回已有节点编号。
-		var existingID string
-		qErr := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes
+		// 统一活跃态与未确认停机态（stopped + verified_stopped=0）查询谓词：
+		// 已在运行态则直接幂等返回；处于未确认停机态则原地复活旧行，绝不插入第二条同端点计费节点导致账号燃速双计。
+		var existingID, existingName, existingStatus string
+		var existingPresenceRev int64
+		qErr := tx.QueryRowContext(ctx, `SELECT id, name, status, colab_presence_revision FROM pool_nodes
 			WHERE account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND mode='live'
-			  AND source_type='colab' AND status IN ('running','warm','orphan') LIMIT 1`, accountID, ep).Scan(&existingID)
-		if qErr == nil && existingID != "" {
+			  AND source_type='colab' AND (status IN ('running','warm','orphan') OR (status='stopped' AND verified_stopped=0))
+			ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END, updated_at DESC, id
+			LIMIT 1`, accountID, ep).Scan(&existingID, &existingName, &existingStatus, &existingPresenceRev)
+		if qErr == nil && existingID != "" && existingStatus != "stopped" {
 			adoptedID = existingID
 			if err := BindNodeOwner(ctx, tx, accountID, ep, curEmail); err != nil {
 				return err
@@ -2148,13 +2218,57 @@ func (s *Service) adoptRemoteAssignmentTx(
 		} else if stoppedDuring {
 			return fmt.Errorf("%w: 该端点刚刚已确认停机，请刷新后复核", ErrNodeStateConflict)
 		}
-		if expectedRevision > 0 && curRev != expectedRevision && actor == AutoVerifyActor {
-			return fmt.Errorf("%w: 账号同步版本已推进，暂缓按旧快照纳管", ErrNodeStateConflict)
+		if expectedRevision > 0 && curRev != expectedRevision {
+			return fmt.Errorf("%w: 账号同步版本已推进，暂缓按旧快照纳管，请刷新后重试", ErrNodeStateConflict)
 		}
 		if effRuntimeStart != "" {
 			if err := RecordRuntimeStart(ctx, tx, accountID, string(core.ModeLive), ep, start); err != nil {
 				return err
 			}
+		}
+
+		// 未确认停机的既有节点经可靠新鲜观察确认仍在云端运行时，按与巡检复活（actions.go）一致的语义原地恢复旧行：
+		// 重置本地计费起点 itemNowISO 防重复结算、保留人工保活选择、保留已有实测显存与开卡时间并重算单计燃速。
+		if qErr == nil && existingID != "" && existingStatus == "stopped" {
+			var revivedID string
+			revErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
+				SET status='running', stopped_at='', created_at=?, updated_at=?,
+				    last_heartbeat_at=?, keep_alive_enabled=COALESCE(keep_alive_manual, 1),
+				    heartbeat_failed_at=NULL, last_keep_alive_error=NULL,
+				    colab_presence_revision=colab_presence_revision+1,
+				    cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
+				    runtime_started_at=COALESCE(runtime_started_at, NULLIF(?, '')),
+				    vram_total_gb=CASE WHEN vram_total_gb>0 THEN vram_total_gb ELSE ? END,
+				    cu_per_hour=CASE WHEN cu_per_hour>0 THEN cu_per_hour ELSE ? END,
+				    endpoint_url=CASE WHEN ?<>'' THEN ? ELSE endpoint_url END
+				WHERE id=? AND account_id=? AND source_type='colab' AND mode='live'
+				  AND TRIM(COALESCE(colab_endpoint,''))=? AND status='stopped'
+				  AND verified_stopped=0 AND colab_presence_revision=?
+				RETURNING id`,
+				itemNowISO, itemNowISO, itemNowISO,
+				strings.TrimSpace(rem.CLISessionName), effRuntimeStart,
+				vram, rate, rem.EndpointURL, rem.EndpointURL,
+				existingID, accountID, ep, existingPresenceRev,
+			).Scan(&revivedID)
+			if errors.Is(revErr, sql.ErrNoRows) {
+				return fmt.Errorf("%w: 待复核节点状态已变化，请刷新后重试", ErrNodeStateConflict)
+			}
+			if revErr != nil {
+				return revErr
+			}
+			adoptedID = revivedID
+			if err := BindNodeOwner(ctx, tx, accountID, ep, curEmail); err != nil {
+				return err
+			}
+			if err := RecalculateAccountBurnRateInTx(ctx, tx, accountID, string(core.ModeLive), itemNowISO); err != nil {
+				return err
+			}
+			if err := writeAuditInTx(ctx, tx, actor, "pool.node_revived", adoptedID, "ok",
+				fmt.Sprintf("云端核对确认待复核节点「%s」（%s）仍在运行，已原地复活并恢复自动保活", existingName, ep),
+				map[string]any{"account_id": accountID, "colab_endpoint": ep, "gpu_type": gpuType, "mode": "live", "revived_from": "unverified_stopped"}, itemNowISO); err != nil {
+				return err
+			}
+			return tx.Commit()
 		}
 
 		insertRes, execErr := tx.ExecContext(ctx, `INSERT INTO pool_nodes (
@@ -2167,7 +2281,7 @@ func (s *Service) adoptRemoteAssignmentTx(
 			) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, ?, 0.0, FALSE, 0.0, ?, 'running', ?, ?, ?, 1, ?, ?, ?, 'live', 0, ?, ?, ?, NULLIF(?, '')
 			  FROM accounts WHERE id=? AND status='active' AND NOT EXISTS (
 				SELECT 1 FROM pool_nodes WHERE account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND mode='live'
-				  AND source_type='colab' AND status IN ('running','warm','orphan')
+				  AND source_type='colab' AND (status IN ('running','warm','orphan') OR (status='stopped' AND verified_stopped=0))
 			  )`,
 			effNewID, nodeName, accountID, gpuType, vram, estRAMTotal, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
 			defaultKeepAliveInterval, itemNowISO, regionArg, itemNowISO, effCreatedISO, itemNowISO, effRuntimeStart,
@@ -2180,9 +2294,11 @@ func (s *Service) adoptRemoteAssignmentTx(
 			return affErr
 		}
 		if aff == 0 {
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes
+			var fallbackStatus string
+			if err := tx.QueryRowContext(ctx, `SELECT id, status FROM pool_nodes
 				WHERE account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND mode='live'
-				  AND source_type='colab' AND status IN ('running','warm','orphan') LIMIT 1`, accountID, ep).Scan(&adoptedID); err != nil {
+				  AND source_type='colab' AND (status IN ('running','warm','orphan') OR (status='stopped' AND verified_stopped=0))
+				ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END, updated_at DESC, id LIMIT 1`, accountID, ep).Scan(&adoptedID, &fallbackStatus); err != nil || fallbackStatus == "stopped" {
 				return fmt.Errorf("%w: 纳管期间节点状态已变化，请刷新后重试", ErrNodeStateConflict)
 			}
 			return tx.Commit()
@@ -2265,20 +2381,28 @@ func (s *Service) advanceRevisionAndRecalcBurn(ctx context.Context, accountID st
 	})
 }
 
-func (s *Service) loadActivePoolMap(ctx context.Context, accountID string) (byEndpoint map[string]bool, bySession map[string]string, err error) {
+func (s *Service) loadActivePoolMap(ctx context.Context, accountID string) (byEndpoint map[string]bool, bySession map[string]string, pendingStopByEP map[string]bool, err error) {
 	byEndpoint = make(map[string]bool)
 	bySession = make(map[string]string)
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT TRIM(COALESCE(colab_endpoint,'')), TRIM(COALESCE(cli_session_name,''))
+	pendingStopByEP = make(map[string]bool)
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT TRIM(COALESCE(colab_endpoint,'')), TRIM(COALESCE(cli_session_name,'')), status
 		FROM pool_nodes
-		WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running','warm','orphan')`, accountID)
+		WHERE account_id = ? AND source_type = 'colab' AND mode = 'live'
+		  AND (status IN ('running','warm','orphan') OR (status = 'stopped' AND verified_stopped = 0))`, accountID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var ep, sess string
-		if scanErr := rows.Scan(&ep, &sess); scanErr != nil {
-			return nil, nil, scanErr
+		var ep, sess, status string
+		if scanErr := rows.Scan(&ep, &sess, &status); scanErr != nil {
+			return nil, nil, nil, scanErr
+		}
+		if status == "stopped" {
+			if ep != "" {
+				pendingStopByEP[ep] = true
+			}
+			continue
 		}
 		if ep != "" {
 			byEndpoint[ep] = true
@@ -2287,7 +2411,153 @@ func (s *Service) loadActivePoolMap(ctx context.Context, accountID string) (byEn
 			bySession[sess] = ep
 		}
 	}
-	return byEndpoint, bySession, rows.Err()
+	return byEndpoint, bySession, pendingStopByEP, rows.Err()
+}
+
+// DuplicateEndpointAuditItem 描述旧数据库中同一账号、同一云端端点同时存在多条计费占用行的保守审计结果。
+type DuplicateEndpointAuditItem struct {
+	AccountID           string
+	ColabEndpoint       string
+	ActiveNodeIDs       []string
+	UnverifiedStopIDs   []string
+	CurrentBurnRateSum  float64
+	ExpectedSingleRate  float64
+	CanConservativelyFix bool
+}
+
+// AuditDuplicateActiveEndpoints 只读巡检旧数据库中是否存在同账号同端点的重复计费占用行
+// （涵盖 running/warm/orphan 与 stopped+verified_stopped=0 并发重叠），绝不执行云端释放或账本退款修改。
+func (s *Service) AuditDuplicateActiveEndpoints(ctx context.Context) ([]DuplicateEndpointAuditItem, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, COALESCE(account_id,''), TRIM(COALESCE(colab_endpoint,'')), status, cu_per_hour
+		FROM pool_nodes
+		WHERE source_type = 'colab' AND mode = 'live'
+		  AND TRIM(COALESCE(account_id,'')) <> '' AND TRIM(COALESCE(colab_endpoint,'')) <> ''
+		  AND (status IN ('running','warm','orphan') OR (status = 'stopped' AND verified_stopped = 0))
+		ORDER BY account_id, colab_endpoint, CASE WHEN status='stopped' THEN 1 ELSE 0 END, updated_at DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type groupKey struct {
+		accountID string
+		endpoint  string
+	}
+	groups := make(map[groupKey]*DuplicateEndpointAuditItem)
+	order := make([]groupKey, 0)
+	for rows.Next() {
+		var id, accID, ep, status string
+		var rate float64
+		if scanErr := rows.Scan(&id, &accID, &ep, &status, &rate); scanErr != nil {
+			return nil, scanErr
+		}
+		k := groupKey{accountID: accID, endpoint: ep}
+		g := groups[k]
+		if g == nil {
+			g = &DuplicateEndpointAuditItem{AccountID: accID, ColabEndpoint: ep}
+			groups[k] = g
+			order = append(order, k)
+		}
+		if status == "stopped" {
+			g.UnverifiedStopIDs = append(g.UnverifiedStopIDs, id)
+		} else {
+			g.ActiveNodeIDs = append(g.ActiveNodeIDs, id)
+			if rate > g.ExpectedSingleRate {
+				g.ExpectedSingleRate = rate
+			}
+		}
+		g.CurrentBurnRateSum = RoundFloat(g.CurrentBurnRateSum+math.Max(0, rate), 4)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]DuplicateEndpointAuditItem, 0)
+	for _, k := range order {
+		g := groups[k]
+		if len(g.ActiveNodeIDs)+len(g.UnverifiedStopIDs) < 2 {
+			continue
+		}
+		g.CanConservativelyFix = len(g.ActiveNodeIDs) >= 1 && len(g.UnverifiedStopIDs) >= 1
+		out = append(out, *g)
+	}
+	return out, nil
+}
+
+// RepairDuplicateUnverifiedStoppedRows 对旧库中已产生「同账号同端点既有活跃运行行，又残留未确认停机旧行」的重复记录执行保守收敛：
+// 仅在同账号同端点已明确存在 running/warm/orphan 活跃行时，将冗余的旧 stopped+verified_stopped=0 行标记为已归档（verified_stopped=1）
+// 并重算账号燃速与记录审计；严禁直接释放云端实例、严禁删除历史记录或凭本地状态推断供应商退款。
+func (s *Service) RepairDuplicateUnverifiedStoppedRows(ctx context.Context, actor string) (int, error) {
+	items, err := s.AuditDuplicateActiveEndpoints(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if actor == "" {
+		actor = "system_repair"
+	}
+	repaired := 0
+	nowISO := s.nowISO()
+	for _, item := range items {
+		if !item.CanConservativelyFix {
+			continue
+		}
+		err := db.RunWithRetry(ctx, 4, func() error {
+			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			defer tx.Rollback()
+			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, item.AccountID); err != nil {
+				return err
+			}
+			var hasActive bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM pool_nodes
+				WHERE account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND mode='live'
+				  AND source_type='colab' AND status IN ('running','warm','orphan')
+			)`, item.AccountID, item.ColabEndpoint).Scan(&hasActive); err != nil {
+				return err
+			}
+			if !hasActive {
+				return tx.Commit()
+			}
+			res, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes
+				SET verified_stopped = 1, updated_at = ?
+				WHERE account_id=? AND TRIM(COALESCE(colab_endpoint,''))=? AND mode='live'
+				  AND source_type='colab' AND status = 'stopped' AND verified_stopped = 0`,
+				nowISO, item.AccountID, item.ColabEndpoint)
+			if execErr != nil {
+				return execErr
+			}
+			aff, _ := res.RowsAffected()
+			if aff == 0 {
+				return tx.Commit()
+			}
+			if err := RecalculateAccountBurnRateInTx(ctx, tx, item.AccountID, string(core.ModeLive), nowISO); err != nil {
+				return err
+			}
+			if err := writeAuditInTx(ctx, tx, actor, "pool.duplicate_endpoint_reconciled", item.ColabEndpoint, "ok",
+				fmt.Sprintf("已保守收敛端点 %s 的 %d 条历史重复未确认停机记录（保留原记录，未触碰云端实例与历史账本）", item.ColabEndpoint, aff),
+				map[string]any{
+					"account_id":          item.AccountID,
+					"colab_endpoint":      item.ColabEndpoint,
+					"active_node_ids":     item.ActiveNodeIDs,
+					"reconciled_stop_ids": item.UnverifiedStopIDs,
+					"reconciled_count":    aff,
+				}, nowISO); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			repaired += int(aff)
+			return nil
+		})
+		if err != nil {
+			return repaired, err
+		}
+	}
+	return repaired, nil
 }
 
 func (s *Service) findPooledEndpointForPublicIntent(ctx context.Context, accountID, runtimeID string, activePoolByEP map[string]bool) (string, bool) {

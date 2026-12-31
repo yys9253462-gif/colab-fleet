@@ -22,6 +22,12 @@ export interface RacerTargetDraft {
   accountIds?: string[];
   /** 预选多区域国家代码列表（如 ["US", "JP"]） */
   regionCodes?: string[];
+  /** 结构化来源账号编号（用于抢卡页按实时隐私状态渲染，绝不冻结未掩码文本） */
+  sourceAccountId?: string;
+  /** 结构化来源账号原始别名（仅驻留内存，渲染层随隐私开关实时脱敏） */
+  sourceAccountAlias?: string;
+  /** 结构化来源显卡档位标签 */
+  sourceGpuTier?: string;
   /** 跳转来源说明，便于目标页展示友好引导提示 */
   sourceLabel?: string;
   /** 创建时间戳（毫秒） */
@@ -83,11 +89,56 @@ function isExpired(createdAt: number): boolean {
   return Date.now() - createdAt > DRAFT_TTL_MS;
 }
 
+export interface PlaygroundPinnedDeployment {
+  /** 精确锁定的在线部署编号（非敏感身份，可安全跨刷新恢复） */
+  deploymentId: string;
+  /** 对应的模型标识 */
+  model: string;
+  /** 对应的试验场模态页签 */
+  tab: string;
+}
+
+const PINNED_PLAYGROUND_DEP_KEY = "nexus_v2_playground_pinned_deployment";
+
+function readStoragePinnedDeployment(): PlaygroundPinnedDeployment | null {
+  try {
+    if (typeof globalThis === "undefined" || !("sessionStorage" in globalThis) || !globalThis.sessionStorage) {
+      return null;
+    }
+    const raw = globalThis.sessionStorage.getItem(PINNED_PLAYGROUND_DEP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const deploymentId = typeof parsed.deploymentId === "string" ? parsed.deploymentId.trim() : "";
+    const model = typeof parsed.model === "string" ? parsed.model.trim() : "";
+    const tab = typeof parsed.tab === "string" ? parsed.tab.trim() : "";
+    return deploymentId && model ? { deploymentId, model, tab } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoragePinnedDeployment(val: PlaygroundPinnedDeployment | null): void {
+  try {
+    if (typeof globalThis === "undefined" || !("sessionStorage" in globalThis) || !globalThis.sessionStorage) {
+      return;
+    }
+    if (!val || !val.deploymentId.trim() || !val.model.trim()) {
+      globalThis.sessionStorage.removeItem(PINNED_PLAYGROUND_DEP_KEY);
+    } else {
+      globalThis.sessionStorage.setItem(PINNED_PLAYGROUND_DEP_KEY, JSON.stringify(val));
+    }
+  } catch {
+    /* 浏览器禁用存储时静默降级为内存态 */
+  }
+}
+
 export const useDraftStore = defineStore("draft", () => {
   const racerDraft = ref<RacerTargetDraft | null>(null);
   const deployNodeDraft = ref<DeployNodeDraft | null>(null);
   const playgroundDraft = ref<PlaygroundLaunchDraft | null>(null);
   const workbenchNodeDraft = ref<WorkbenchNodeDraft | null>(null);
+  const pinnedPlaygroundDeployment = ref<PlaygroundPinnedDeployment | null>(readStoragePinnedDeployment());
 
   const hasPendingRacerDraft = computed(
     () => racerDraft.value !== null && !isExpired(racerDraft.value.createdAt)
@@ -196,6 +247,29 @@ export const useDraftStore = defineStore("draft", () => {
   }
 
   /**
+   * 持久化试验场精确部署实例身份（仅存非敏感 deploymentId/model/tab，绝不存密钥，用于刷新后保持精准实例绑定）
+   */
+  function setPinnedPlaygroundDeployment(pinned: PlaygroundPinnedDeployment | null): void {
+    const clean =
+      pinned && pinned.deploymentId.trim() && pinned.model.trim()
+        ? {
+            deploymentId: pinned.deploymentId.trim(),
+            model: pinned.model.trim(),
+            tab: (pinned.tab || "").trim()
+          }
+        : null;
+    pinnedPlaygroundDeployment.value = clean;
+    writeStoragePinnedDeployment(clean);
+  }
+
+  /**
+   * 读取当前持久化的精确部署实例身份
+   */
+  function getPinnedPlaygroundDeployment(): PlaygroundPinnedDeployment | null {
+    return pinnedPlaygroundDeployment.value ?? readStoragePinnedDeployment();
+  }
+
+  /**
    * 清空全部待消费跨页草稿（切换运行模式或退出登录时调用）
    */
   function clearAllDrafts(): void {
@@ -203,6 +277,7 @@ export const useDraftStore = defineStore("draft", () => {
     deployNodeDraft.value = null;
     playgroundDraft.value = null;
     workbenchNodeDraft.value = null;
+    setPinnedPlaygroundDeployment(null);
   }
 
   return {
@@ -210,6 +285,7 @@ export const useDraftStore = defineStore("draft", () => {
     deployNodeDraft,
     playgroundDraft,
     workbenchNodeDraft,
+    pinnedPlaygroundDeployment,
     hasPendingRacerDraft,
     hasPendingDeployDraft,
     hasPendingPlaygroundDraft,
@@ -222,6 +298,8 @@ export const useDraftStore = defineStore("draft", () => {
     consumePlaygroundDraft,
     setWorkbenchNodeDraft,
     consumeWorkbenchNodeDraft,
+    setPinnedPlaygroundDeployment,
+    getPinnedPlaygroundDeployment,
     clearAllDrafts
   };
 });

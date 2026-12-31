@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -379,6 +380,48 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		}
 
 		out.ByGPU = finalizeGPUSpendStats(gpuMap)
+
+		// 4b. 真实模式下按同一只读快照将每日曲线与今日汇总拆分为官方已确认消耗与本地停机暂估/冲回净额。
+		if mode == string(core.ModeLive) {
+			estByDay := make(map[string]float64)
+			offByDay := make(map[string]float64)
+			err = querySummaryRows(
+				ctx,
+				tx,
+				`SELECT substr(`+utcTimelineKeySQL+`, 1, 10) AS day_key,
+				        COALESCE(SUM(CASE WHEN note LIKE ? OR note LIKE ? THEN cu_consumed ELSE 0.0 END), 0.0),
+				        COALESCE(SUM(CASE WHEN NOT (note LIKE ? OR note LIKE ?) THEN cu_consumed ELSE 0.0 END), 0.0)
+				 FROM ledger_records
+				 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
+				 GROUP BY day_key`,
+				func(rows *sql.Rows) error {
+					var dayKey string
+					var estCU, offCU float64
+					if scanErr := rows.Scan(&dayKey, &estCU, &offCU); scanErr != nil {
+						return scanErr
+					}
+					estByDay[dayKey] = RoundFloat(estCU, 4)
+					offByDay[dayKey] = RoundFloat(offCU, 4)
+					return nil
+				},
+				liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%",
+				liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%",
+				mode, startDate, endDate,
+			)
+			if err != nil {
+				return LedgerSummaryOut{}, fmt.Errorf("查询每日账单官方与暂估拆分失败: %w", err)
+			}
+			for i := range out.DailyCurve {
+				dKey := out.DailyCurve[i].Date
+				out.DailyCurve[i].OfficialConsumedCU = offByDay[dKey]
+				out.DailyCurve[i].EstimatedConsumedCU = estByDay[dKey]
+				if dKey == todayPrefix {
+					out.TodayOfficialConsumedCU = offByDay[dKey]
+					out.TodayEstimatedConsumedCU = estByDay[dKey]
+					out.TodayIncludesEstimate = math.Abs(estByDay[dKey]) > 0.00005
+				}
+			}
+		}
 	}
 
 	// 5. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
@@ -410,6 +453,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	if mode == string(core.ModeLive) && runwayOverview.RunwayNodeCount > 0 && runwayOverview.RunwayBurnRate > 0 {
 		out.EstimatedRunwayHours = runwayOverview.MinActiveAccountRunwayHours
 	}
+	out.ConsumptionBasisNote = buildConsumptionBasisNote(mode, out.TodayIncludesEstimate)
 	return out, nil
 }
 
@@ -548,7 +592,8 @@ func (s *Service) populateSummaryWindowPrecise(
 		return fmt.Errorf("查询每日账单曲线失败: %w", err)
 	}
 
-	// 1. 每日曲线与窗口净耗
+	// 1. 每日曲线与窗口净耗（同步拆分真实模式官方已确认与本地停机暂估/冲回净额）
+	isLive := mode == string(core.ModeLive)
 	dayMap := make(map[string]*DailyCurvePoint, days)
 	type accGroupKey struct {
 		accountID   string
@@ -565,6 +610,13 @@ func (s *Service) populateSummaryWindowPrecise(
 			dayMap[dayKey] = pt
 		}
 		pt.ConsumedCU += r.cuConsumed
+		if isLive {
+			if isLocalEstimateOrOffsetNote(r.note) {
+				pt.EstimatedConsumedCU += r.cuConsumed
+			} else {
+				pt.OfficialConsumedCU += r.cuConsumed
+			}
+		}
 		pt.DurationMinutes += r.durationMin
 		pt.RecordsCount++
 
@@ -597,15 +649,22 @@ func (s *Service) populateSummaryWindowPrecise(
 		dKey := startDay.AddDate(0, 0, i).Format("2006-01-02")
 		if pt, ok := dayMap[dKey]; ok {
 			rounded := DailyCurvePoint{
-				Date:            dKey,
-				ConsumedCU:      RoundFloat(pt.ConsumedCU, 4),
-				DurationMinutes: RoundFloat(pt.DurationMinutes, 2),
-				RecordsCount:    pt.RecordsCount,
+				Date:                dKey,
+				ConsumedCU:          RoundFloat(pt.ConsumedCU, 4),
+				OfficialConsumedCU:  RoundFloat(pt.OfficialConsumedCU, 4),
+				EstimatedConsumedCU: RoundFloat(pt.EstimatedConsumedCU, 4),
+				DurationMinutes:     RoundFloat(pt.DurationMinutes, 2),
+				RecordsCount:        pt.RecordsCount,
 			}
 			out.DailyCurve = append(out.DailyCurve, rounded)
 			out.WindowConsumedCU = RoundFloat(out.WindowConsumedCU+rounded.ConsumedCU, 4)
 			if dKey == todayPrefix {
 				out.TodayConsumedCU = rounded.ConsumedCU
+				if isLive {
+					out.TodayOfficialConsumedCU = rounded.OfficialConsumedCU
+					out.TodayEstimatedConsumedCU = rounded.EstimatedConsumedCU
+					out.TodayIncludesEstimate = math.Abs(rounded.EstimatedConsumedCU) > 0.00005
+				}
 			}
 		} else {
 			out.DailyCurve = append(out.DailyCurve, DailyCurvePoint{Date: dKey})
@@ -940,6 +999,7 @@ func (s *Service) listRecordsWithMaxLimit(
 			v := nodeID.String
 			r.NodeID = &v
 		}
+		r.AccountingCategory, _ = classifyLedgerRecord(r.Mode, r.Note, r.BalanceAdjustmentCU)
 		items = append(items, r)
 	}
 	return items, total, rows.Err()
@@ -952,10 +1012,11 @@ func (s *Service) ExportRecordsCSV(ctx context.Context, modeParam, accountID, gp
 }
 
 type ledgerCSV struct {
-	body     []byte
-	filename string
-	exported int
-	matched  int
+	body            []byte
+	filename        string
+	exported        int
+	matched         int
+	accountingBasis string
 }
 
 // 多次查询组成同一份导出时，PostgreSQL 需要可重复读，SQLite 的只读事务会固定 WAL 快照。
@@ -989,12 +1050,13 @@ func (s *Service) exportRecordsCSV(ctx context.Context, query ledgerRecordFilter
 	// 写入 UTF-8 BOM，确保 Excel 直接双击打开中文零乱码。
 	buf.Write([]byte{0xEF, 0xBB, 0xBF})
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"流水编号", "入账时间(UTC)", "所属账号", "显卡档位", "计费时长(分钟)", "消耗计算单元(CU)", "余额校准调整(CU)", "运行口径", "备注"})
+	_ = w.Write([]string{"流水编号", "入账时间(UTC)", "所属账号", "显卡档位", "计费时长(分钟)", "消耗计算单元(CU)", "余额校准调整(CU)", "运行口径", "统计口径分类", "备注"})
 	for _, r := range items {
 		alias := r.AccountAlias
 		if alias == "" && r.AccountID != nil {
 			alias = *r.AccountID
 		}
+		_, categoryLabel := classifyLedgerRecord(r.Mode, r.Note, r.BalanceAdjustmentCU)
 		_ = w.Write([]string{
 			sanitizeCSVCell(r.ID),
 			sanitizeCSVCell(r.CreatedAt),
@@ -1004,6 +1066,7 @@ func (s *Service) exportRecordsCSV(ctx context.Context, query ledgerRecordFilter
 			fmt.Sprintf("%.4f", r.CUConsumed),
 			fmt.Sprintf("%.4f", r.BalanceAdjustmentCU),
 			sanitizeCSVCell(r.Mode),
+			sanitizeCSVCell(categoryLabel),
 			sanitizeCSVCell(r.Note),
 		})
 	}
@@ -1012,7 +1075,11 @@ func (s *Service) exportRecordsCSV(ctx context.Context, query ledgerRecordFilter
 		return ledgerCSV{}, err
 	}
 	filename := fmt.Sprintf("colab-nexus-ledger-%s.csv", filter.now.Format("20060102"))
-	return ledgerCSV{body: buf.Bytes(), filename: filename, exported: len(items), matched: matched}, nil
+	basisHeader := "live:official_vs_local_estimate"
+	if filter.mode == string(core.ModeSimulation) {
+		basisHeader = "simulation:local_simulated"
+	}
+	return ledgerCSV{body: buf.Bytes(), filename: filename, exported: len(items), matched: matched, accountingBasis: basisHeader}, nil
 }
 
 func sanitizeCSVCell(v string) string {
@@ -1038,6 +1105,40 @@ const (
 	// settlementDedupWindow 与 pool 停机结算的最长回看窗口一致。
 	settlementDedupWindow = 72 * time.Hour
 )
+
+func isLocalEstimateOrOffsetNote(note string) bool {
+	return strings.HasPrefix(note, liveSettlementNotePrefix) ||
+		strings.HasPrefix(note, liveSettlementOffsetNotePrefix)
+}
+
+func classifyLedgerRecord(mode, note string, balanceAdj float64) (code, label string) {
+	if balanceAdj != 0 {
+		return "balance_adjustment", "账号余额调整（原因未确认）"
+	}
+	if mode == string(core.ModeSimulation) {
+		return "simulation", "仿真演练记账"
+	}
+	switch {
+	case strings.HasPrefix(note, liveSettlementNotePrefix):
+		return "local_stop_estimate", "本地停机估算（待官方对账）"
+	case strings.HasPrefix(note, liveSettlementOffsetNotePrefix):
+		return "estimate_offset", "停机估算冲回"
+	case strings.HasPrefix(note, liveBalanceSyncNotePrefix):
+		return "official_confirmed", "谷歌官方已确认实扣"
+	default:
+		return "official_confirmed", "官方或历史已确认记账"
+	}
+}
+
+func buildConsumptionBasisNote(mode string, todayIncludesEstimate bool) string {
+	if mode == string(core.ModeSimulation) {
+		return "仿真演练本地记账口径，不涉及谷歌云端真实扣费"
+	}
+	if todayIncludesEstimate {
+		return "真实模式本地净记账（含待官方对账的本地停机估算或冲回差额，已拆分官方已确认与本地暂估明细）"
+	}
+	return "真实模式官方对账已确认净消耗（每日曲线与导出明细均已区分官方实扣与本地停机估算）"
+}
 
 func isProtectedSettlementRecord(note string, balanceAdj float64) bool {
 	if balanceAdj != 0 {

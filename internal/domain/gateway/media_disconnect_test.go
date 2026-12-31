@@ -29,6 +29,13 @@ func TestMediaFailoverDistinguishesCallerCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/cancel") {
+					// 模拟远端运行时确认已中断该同步任务（stopped=true），允许网关按策略切换备用节点。
+					id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/images/jobs/"), "/cancel")
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"job_id":"`+id+`","status":"cancelled","stopped":true}`)
+					return
+				}
 				_, _ = io.Copy(io.Discard, r.Body)
 				if tc.callerCancels {
 					cancel()

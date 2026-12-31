@@ -26,7 +26,9 @@ SAMPLE = re.compile(r'(\w+:\w+)(?:\{(.*)\})?\s+(\S+)(?:\s+\d+)?')
 def served_models(data):
     if not isinstance(data, dict):
         return []
-    if data.get("loaded") is False:
+    if (data.get("loaded") is False or data.get("reloading") is True
+            or data.get("ready") is False or data.get("engine_alive") is False
+            or str(data.get("status") or "").strip().lower() in ("loading", "reloading", "restarting", "starting", "error", "unhealthy")):
         return []
     if isinstance(data.get("data"), list):
         ids = [item.get("id") for item in data["data"][:10] if isinstance(item, dict)]
@@ -257,9 +259,9 @@ def _slots_all_busy(port, metrics_body=""):
     return True if busy is None else busy
 
 
-def _post_semantic_chat(port, payload):
+def _post_semantic_chat(port, payload, timeout_s=6):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    with subprocess.Popen(["curl", "--noproxy", "*", "-sS", "--max-time", "6",
+    with subprocess.Popen(["curl", "--noproxy", "*", "-sS", "--max-time", str(int(timeout_s)),
                            "-X", "POST", "-H", "Content-Type: application/json",
                            "--data-binary", "@-", "--write-out", r"\n%{http_code}",
                            f"http://127.0.0.1:{port}/v1/chat/completions"],
@@ -323,8 +325,29 @@ def _is_degenerate_punctuation_repeat(text):
     return (not ch.isalnum()) or ch == "\ufffd"
 
 
-def run_semantic_probe(port, model, metrics_body=""):
-    if _slots_all_busy(port, metrics_body):
+def _strata_health_gate(health_doc):
+    if not isinstance(health_doc, dict):
+        return ""
+    if (health_doc.get("loaded") is False or health_doc.get("reloading") is True
+            or str(health_doc.get("status") or "").strip().lower() in ("loading", "reloading", "restarting", "starting")):
+        return "reloading"
+    for k in ("active_requests", "in_flight", "running_requests"):
+        v = health_doc.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return "busy"
+    if health_doc.get("busy") is True:
+        return "busy"
+    return ""
+
+
+def run_semantic_probe(port, model, metrics_body="", engine="llama-server", health_doc=None):
+    is_strata = engine in ("strata", "strata-q4-lite")
+    if is_strata:
+        st = _strata_health_gate(health_doc)
+        if st:
+            print(f"__NEXUS_SEMANTIC__:skip,{st}", flush=True)
+            return
+    elif _slots_all_busy(port, metrics_body):
         print("__NEXUS_SEMANTIC__:skip,busy", flush=True)
         return
     base_payload = {
@@ -334,20 +357,44 @@ def run_semantic_probe(port, model, metrics_body=""):
         "temperature": 0,
         "stream": False,
     }
-    rich_payload = dict(base_payload, logprobs=True, top_logprobs=1, cache_prompt=False)
-    code, body = _post_semantic_chat(port, rich_payload)
-    if code in ("400", "422"):
-        code, body = _post_semantic_chat(port, base_payload)
+    if is_strata:
+        code, body = _post_semantic_chat(port, base_payload, timeout_s=12)
+    else:
+        rich_payload = dict(base_payload, logprobs=True, top_logprobs=1, cache_prompt=False)
+        code, body = _post_semantic_chat(port, rich_payload, timeout_s=6)
+        if code in ("400", "422"):
+            code, body = _post_semantic_chat(port, base_payload, timeout_s=6)
     if code == "000":
         print("__NEXUS_SEMANTIC__:skip,timeout", flush=True)
         return
-    if code in ("429", "503"):
+    if code == "429":
         print("__NEXUS_SEMANTIC__:skip,busy", flush=True)
+        return
+    if code == "503":
+        msg = _extract_error_message(body)
+        low = msg.lower()
+        if any(k in low for k in ("restart", "reload", "stopped", "not loaded", "not ready", "loading", "engine-death", "engine died")):
+            print(f"__NEXUS_SEMANTIC__:skip,reloading,{msg}", flush=True)
+        else:
+            print("__NEXUS_SEMANTIC__:skip,busy", flush=True)
+        return
+    if code == "400":
+        msg = _extract_error_message(body)
+        low = msg.lower()
+        if "not a resident bf16 tensor" in low or "hc_attn_up" in low:
+            print(f"__NEXUS_SEMANTIC__:fail,resident_bf16_error,{msg}", flush=True)
+            return
+        if is_strata or any(k in low for k in ("prefill:", "engine stopped", "invalid_request_error")):
+            print(f"__NEXUS_SEMANTIC__:fail,prefill_400,{msg or 'HTTP 400'}", flush=True)
+            return
+        print(f"__NEXUS_SEMANTIC__:skip,http_{code}", flush=True)
         return
     if code == "500":
         msg = _extract_error_message(body)
         low = msg.lower()
-        if "peg-native" in low:
+        if "not a resident bf16 tensor" in low or "hc_attn_up" in low:
+            print(f"__NEXUS_SEMANTIC__:fail,resident_bf16_error,{msg}", flush=True)
+        elif "peg-native" in low:
             print(f"__NEXUS_SEMANTIC__:fail,peg_native_500,{msg}", flush=True)
         elif "nan logits" in low or "logits nan" in low or re.search(r"(?<![a-z0-9])nan(?![a-z0-9])", low):
             print(f"__NEXUS_SEMANTIC__:fail,nan_collapse,{msg}", flush=True)
@@ -365,7 +412,9 @@ def run_semantic_probe(port, model, metrics_body=""):
     if isinstance(doc, dict) and doc.get("error"):
         msg = _extract_error_message(body)
         low = msg.lower()
-        if "peg-native" in low:
+        if "not a resident bf16 tensor" in low or "hc_attn_up" in low:
+            reason = "resident_bf16_error"
+        elif "peg-native" in low:
             reason = "peg_native_500"
         elif "nan logits" in low or "logits nan" in low or re.search(r"(?<![a-z0-9])nan(?![a-z0-9])", low):
             reason = "nan_collapse"
@@ -410,24 +459,26 @@ def main():
     model = base64.b64decode(os.environ["NEXUS_SPEED_MODEL"]).decode("utf-8")
     if model not in ids or (engine == "llama-server" and ids != [model]):
         return
+    port = int(os.environ["NEXUS_SPEED_PORT"])
     if engine in ("strata", "strata-q4-lite", "basalt"):
         src_prefix = "basalt" if engine == "basalt" else "strata"
         gen, pre = extract_strata_timings(doc)
+        body = ""
         if gen or pre:
             print(f"__NEXUS_SPEED__:{src_prefix}_timings,{gen},{pre}")
-            return
-        port = int(os.environ["NEXUS_SPEED_PORT"])
-        body = read_metrics(port)
-        # 兼容 basalt:* / vllm:* / llamacpp:* 三类 Prometheus 速度指标前缀
-        norm_body = re.sub(r"(?m)^basalt:", "llamacpp:", body) if engine == "basalt" else body
-        for cand_eng, src_body in (("vllm", body), ("llama-server", body), ("llama-server", norm_body)):
-            groups = metric_groups(src_body, cand_eng, model)
-            gen, pre = rate(groups, cand_eng, "decode"), rate(groups, cand_eng, "prefill")
-            if gen or pre:
-                print(f"__NEXUS_SPEED__:{src_prefix}_metrics,{gen},{pre}")
-                return
+        else:
+            body = read_metrics(port)
+            # 兼容 basalt:* / vllm:* / llamacpp:* 三类 Prometheus 速度指标前缀
+            norm_body = re.sub(r"(?m)^basalt:", "llamacpp:", body) if engine == "basalt" else body
+            for cand_eng, src_body in (("vllm", body), ("llama-server", body), ("llama-server", norm_body)):
+                groups = metric_groups(src_body, cand_eng, model)
+                gen, pre = rate(groups, cand_eng, "decode"), rate(groups, cand_eng, "prefill")
+                if gen or pre:
+                    print(f"__NEXUS_SPEED__:{src_prefix}_metrics,{gen},{pre}")
+                    break
+        if engine in ("strata", "strata-q4-lite") and os.environ.get("NEXUS_SEMANTIC_PROBE") == "1":
+            run_semantic_probe(port, model, body, engine=engine, health_doc=doc)
         return
-    port = int(os.environ["NEXUS_SPEED_PORT"])
     body = read_metrics(port)
     groups = metric_groups(body, engine, model)
     generation, prompt = rate(groups, engine, "decode"), rate(groups, engine, "prefill")
@@ -435,7 +486,7 @@ def main():
         source = "llamacpp_metrics" if engine == "llama-server" else "vllm_metrics"
         print(f"__NEXUS_SPEED__:{source},{generation},{prompt}")
     if engine == "llama-server" and os.environ.get("NEXUS_SEMANTIC_PROBE") == "1":
-        run_semantic_probe(port, model, body)
+        run_semantic_probe(port, model, body, engine=engine, health_doc=doc)
 
 
 if __name__ == "__main__":

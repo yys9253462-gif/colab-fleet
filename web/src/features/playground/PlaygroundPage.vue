@@ -27,7 +27,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
-import { formatLatencyMs, formatShortTime } from "@/shared/utils/format";
+import { formatDeploymentNode, formatLatencyMs, formatShortTime } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import ChatPanel from "./ChatPanel.vue";
 import type { PlaygroundArchiveResult } from "./archiveResult";
@@ -124,7 +124,66 @@ watch(activeTab, () => {
 }, { flush: "sync" });
 const lockedLaunchModel = ref("");
 const lockedLaunchId = ref("");
+// 精确部署实例绑定（与 URL ?deploymentId= 及轻量非敏感会话草稿同步，刷新不丢失，且绝不持久化密钥）
+const PLAYGROUND_PINNED_DEP_KEY = "nexus_v2_playground_pinned_deployment";
+const selectedDeploymentId = ref("");
+const pinnedDeploymentModel = ref("");
 let prefillSeq = 0;
+
+// 当 selectedModel 改为与已锁实例不同的模型时，自动解除旧实例锁定（避免测试或外部改模型后仍卡在旧 deploymentId）
+watch(
+  () => selectedModel.value.trim(),
+  (nextModel) => {
+    if (
+      selectedDeploymentId.value &&
+      pinnedDeploymentModel.value &&
+      nextModel &&
+      nextModel !== pinnedDeploymentModel.value
+    ) {
+      selectedDeploymentId.value = "";
+      pinnedDeploymentModel.value = "";
+      persistPinnedDeployment("", "", activeTab.value);
+    }
+  },
+  { flush: "sync" }
+);
+
+function persistPinnedDeployment(depId: string, model: string, tab: ActiveTab): void {
+  const cleanId = depId.trim();
+  const cleanModel = model.trim();
+  const payload = cleanId && cleanModel ? { deploymentId: cleanId, model: cleanModel, tab } : null;
+  if (typeof draftStore.setPinnedPlaygroundDeployment === "function") {
+    draftStore.setPinnedPlaygroundDeployment(payload);
+    return;
+  }
+  try {
+    if (typeof globalThis !== "undefined" && "sessionStorage" in globalThis && globalThis.sessionStorage) {
+      if (!payload) globalThis.sessionStorage.removeItem(PLAYGROUND_PINNED_DEP_KEY);
+      else globalThis.sessionStorage.setItem(PLAYGROUND_PINNED_DEP_KEY, JSON.stringify(payload));
+    }
+  } catch { /* 存储不可用时忽略 */ }
+}
+
+function readPersistedPinnedDeployment(): { deploymentId: string; model: string; tab: string } | null {
+  if (typeof draftStore.getPinnedPlaygroundDeployment === "function") {
+    return draftStore.getPinnedPlaygroundDeployment();
+  }
+  try {
+    if (typeof globalThis === "undefined" || !("sessionStorage" in globalThis) || !globalThis.sessionStorage) {
+      return null;
+    }
+    const raw = globalThis.sessionStorage.getItem(PLAYGROUND_PINNED_DEP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const deploymentId = typeof parsed.deploymentId === "string" ? parsed.deploymentId.trim() : "";
+    const model = typeof parsed.model === "string" ? parsed.model.trim() : "";
+    const tab = typeof parsed.tab === "string" ? parsed.tab.trim() : "";
+    return deploymentId && model ? { deploymentId, model, tab } : null;
+  } catch {
+    return null;
+  }
+}
 
 const depsQuery = useQuery({ ...deploymentListQuery({ status: "active", limit: 200 }), staleTime: 0 });
 
@@ -165,16 +224,30 @@ function normalizeTabParam(raw: unknown, modelName = ""): ActiveTab | null {
   return null;
 }
 
-function syncUrlQuery(tab: ActiveTab, model: string, voiceId?: string): void {
+function syncUrlQuery(tab: ActiveTab, model: string, voiceId?: string, deploymentId?: string): void {
   const curTab = typeof route.query.tab === "string" ? route.query.tab : "";
   const curModel = typeof route.query.model === "string" ? route.query.model : "";
   const curVoiceId = typeof route.query.voiceId === "string" ? route.query.voiceId.trim() : "";
+  const curDeploymentId = typeof route.query.deploymentId === "string" ? route.query.deploymentId.trim() : "";
   const cleanModel = model.trim();
   const keepVoiceId = tab === "audio" || Boolean(lockedLaunchModel.value);
   const nextVoiceId = keepVoiceId ? (voiceId !== undefined ? voiceId.trim() : curVoiceId) : "";
-  if (curTab === tab && curModel === cleanModel && curVoiceId === nextVoiceId && !route.query.openKeys) return;
+  const nextDeploymentId = cleanModel
+    ? (deploymentId !== undefined ? deploymentId.trim() : selectedDeploymentId.value.trim())
+    : "";
+  persistPinnedDeployment(nextDeploymentId, cleanModel, tab);
+  if (
+    curTab === tab &&
+    curModel === cleanModel &&
+    curVoiceId === nextVoiceId &&
+    curDeploymentId === nextDeploymentId &&
+    !route.query.openKeys
+  ) {
+    return;
+  }
   const nextQuery: Record<string, string> = { tab };
   if (cleanModel) nextQuery.model = cleanModel;
+  if (nextDeploymentId) nextQuery.deploymentId = nextDeploymentId;
   if (nextVoiceId) nextQuery.voiceId = nextVoiceId;
   void router.replace({ path: "/playground", query: nextQuery });
 }
@@ -244,12 +317,48 @@ const currentTabOnlineDeps = computed(() =>
 const selectedDep = computed(() => {
   const cleanModel = selectedModel.value.trim();
   if (!cleanModel) return null;
+  const pinnedId = selectedDeploymentId.value.trim();
+  if (pinnedId) {
+    const pinnedMatch = onlineDeployments.value.find((d) => d.id === pinnedId);
+    if (pinnedMatch) {
+      // 若精确部署仍在且与当前选定模型一致，严格锁定该实例；若用户或程序把 selectedModel 改成了别的模型，按新模型匹配
+      if (pinnedMatch.model_name.trim() === cleanModel) return pinnedMatch;
+    } else if (!pinnedDeploymentModel.value || pinnedDeploymentModel.value === cleanModel) {
+      // 精确部署已下线且当前仍停留在原锁定模型，返回 null（绝不静默切换至同名其他实例）
+      return null;
+    }
+  }
   return (
     currentTabOnlineDeps.value.find((d) => d.model_name.trim() === cleanModel) ??
     onlineDeployments.value.find((d) => d.model_name.trim() === cleanModel) ??
     null
   );
 });
+
+const sameModelOnlineDeps = computed(() => {
+  const cleanModel = selectedModel.value.trim();
+  if (!cleanModel) return [];
+  return onlineDeployments.value.filter((d) => d.model_name.trim() === cleanModel);
+});
+
+function formatDeploymentInstanceLabel(dep: RecipeDeploymentOut): string {
+  const params = (dep.params || {}) as Record<string, unknown>;
+  const quant = dep.quant_param_key && params[dep.quant_param_key]
+    ? String(params[dep.quant_param_key]).trim()
+    : "";
+  const nodeLabel =
+    typeof formatDeploymentNode === "function"
+      ? formatDeploymentNode(dep, null, ui.privacyMask)
+      : dep.node_name || dep.node_id || "";
+  const parts = [quant, dep.engine_type?.trim(), nodeLabel].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : dep.id;
+}
+
+const selectedDepInstanceLabel = computed(() =>
+  selectedDep.value && selectedDeploymentId.value.trim()
+    ? formatDeploymentInstanceLabel(selectedDep.value)
+    : ""
+);
 const audioDeployment = computed(() => {
   const model = selectedModel.value.trim().toLowerCase();
   const available = currentTabOnlineDeps.value;
@@ -296,6 +405,40 @@ const modalityMismatchDep = computed(() => {
   return depTab !== activeTab.value ? selectedDep.value : null;
 });
 
+// 当用户指定了精确部署实例但该实例已停用/下线时，明确提示重新选择，绝不静默切换到同名其他部署
+const missingPinnedDeployment = computed(() => {
+  const pinnedId = selectedDeploymentId.value.trim();
+  if (!pinnedId || !depsQuery.isSuccess.value || depsQuery.isFetching.value) return false;
+  return !onlineDeployments.value.some((d) => d.id === pinnedId);
+});
+
+function clearPinnedDeployment(): void {
+  selectedDeploymentId.value = "";
+  pinnedDeploymentModel.value = "";
+  lockedLaunchId.value = "";
+  customModelMode.value = false;
+  syncUrlQuery(activeTab.value, selectedModel.value, undefined, "");
+}
+
+function selectSpecificDeployment(dep: RecipeDeploymentOut): void {
+  const cleanModel = dep.model_name.trim();
+  selectedDeploymentId.value = dep.id;
+  pinnedDeploymentModel.value = cleanModel;
+  selectedModel.value = cleanModel;
+  customModelMode.value = false;
+  const depTab = getDepTab(dep);
+  if (!(activeTab.value === "transcription" && depTab === "audio" && supportsTranscription(dep))) {
+    activeTab.value = depTab;
+  }
+  syncUrlQuery(activeTab.value, cleanModel, undefined, dep.id);
+}
+
+function handlePinnedDeploymentChange(event: Event): void {
+  const id = (event.target as HTMLSelectElement | null)?.value ?? "";
+  const target = sameModelOnlineDeps.value.find((d) => d.id === id);
+  if (target) selectSpecificDeployment(target);
+}
+
 function inferVramFromGpuLabel(label?: string | null): number | null {
   const m = String(label || "").match(/(?:^|[^0-9])(16|24|40|48|80|96)\s*GB\b/i);
   if (m) return Number(m[1]);
@@ -319,7 +462,13 @@ const selectedImageNodeInfo = computed<{ vramGb: number | null; gpuType: string 
 });
 
 const { apiKeyInput, invalidateKey, receiveDeploymentKey, resetForModeSwitch, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
-  usePlaygroundKey(onlineDeployments, currentTabOnlineDeps, computed(() => selectedModel.value.trim()), activeTab);
+  usePlaygroundKey(
+    onlineDeployments,
+    currentTabOnlineDeps,
+    computed(() => selectedModel.value.trim()),
+    activeTab,
+    selectedDeploymentId
+  );
 
 // 原地切换真实云端 ↔ 仿真演练运行模式时，立即清空内存密钥与瞬态上下文，并由工作区容器 key 重建销毁五模态 KeepAlive 缓存与对象链接
 watch(
@@ -337,6 +486,8 @@ watch(
     prefillLang.value = null;
     lockedLaunchModel.value = "";
     lockedLaunchId.value = "";
+    selectedDeploymentId.value = "";
+    persistPinnedDeployment("", "", activeTab.value);
     customModelMode.value = false;
     selectedModel.value = "";
   }
@@ -356,9 +507,12 @@ function applyLaunchContext(): void {
   const queryModel = typeof route.query.model === "string" ? route.query.model.trim() : "";
   const queryTabRaw = typeof route.query.tab === "string" ? route.query.tab.trim() : "";
   const queryVoiceId = typeof route.query.voiceId === "string" ? route.query.voiceId.trim() : "";
+  const queryDeploymentId = typeof route.query.deploymentId === "string" ? route.query.deploymentId.trim() : "";
+  const persistedPinned = readPersistedPinnedDeployment();
 
   if (draft) {
     const targetModel = (draft.model || queryModel).trim();
+    const targetDeploymentId = (draft.deploymentId || queryDeploymentId).trim();
     const resolvedTab =
       normalizeTabParam(queryTabRaw, targetModel) ??
       normalizeTabParam(draft.modality, targetModel) ??
@@ -367,7 +521,9 @@ function applyLaunchContext(): void {
     if (targetModel) {
       selectedModel.value = targetModel;
       lockedLaunchModel.value = targetModel;
-      lockedLaunchId.value = draft.deploymentId || "";
+      lockedLaunchId.value = targetDeploymentId;
+      selectedDeploymentId.value = targetDeploymentId;
+      pinnedDeploymentModel.value = targetDeploymentId ? targetModel : "";
     }
     const resolvedVoiceId = (draft.voiceId || queryVoiceId).trim();
     pendingLaunchVoiceId.value = resolvedVoiceId;
@@ -376,27 +532,42 @@ function applyLaunchContext(): void {
       prefillPrompt.value = { id: prefillSeq, text: draft.prompt || "", params: resolvedVoiceId ? { voice_selection: "saved:" + resolvedVoiceId } : undefined };
     }
     if (draft.apiKey && targetModel) {
-      receiveDeploymentKey(draft.deploymentId, targetModel, draft.apiKey);
+      receiveDeploymentKey(targetDeploymentId || undefined, targetModel, draft.apiKey);
       keyEditorOpen.value = false;
     }
     if (targetModel) {
       ui.notify("info", `已选择「${TAB_LABEL_MAP[resolvedTab]}」模型「${targetModel}」`,
         usingDeploymentKey.value ? "已使用该部署的专属密钥" : hasKey.value ? "保留当前标签页手动选择的密钥" : "可在上方选择网关密钥");
     }
-    syncUrlQuery(resolvedTab, targetModel, resolvedVoiceId);
-  } else if (queryTabRaw || queryModel || queryVoiceId) {
+    syncUrlQuery(resolvedTab, targetModel, resolvedVoiceId, targetDeploymentId);
+  } else if (queryTabRaw || queryModel || queryVoiceId || queryDeploymentId) {
     const resolvedTab =
       normalizeTabParam(queryTabRaw, queryModel) ??
       (isTranscriptionModelName(queryModel) ? "transcription" : activeTab.value);
     activeTab.value = resolvedTab;
+    const restoredDepId =
+      queryDeploymentId ||
+      (persistedPinned && (!queryModel || persistedPinned.model === queryModel) && (!queryTabRaw || persistedPinned.tab === resolvedTab)
+        ? persistedPinned.deploymentId
+        : "");
     if (queryModel) {
       selectedModel.value = queryModel;
       lockedLaunchModel.value = queryModel;
+      lockedLaunchId.value = restoredDepId;
+      selectedDeploymentId.value = restoredDepId;
+      pinnedDeploymentModel.value = restoredDepId ? queryModel : "";
+    } else if (restoredDepId) {
+      lockedLaunchId.value = restoredDepId;
+      selectedDeploymentId.value = restoredDepId;
+      pinnedDeploymentModel.value = persistedPinned?.model || "";
     }
     pendingLaunchVoiceId.value = queryVoiceId;
     if (queryVoiceId && resolvedTab === "audio") {
       prefillSeq += 1;
       prefillPrompt.value = { id: prefillSeq, text: "", params: { voice_selection: "saved:" + queryVoiceId } };
+    }
+    if (restoredDepId && !queryDeploymentId) {
+      syncUrlQuery(resolvedTab, selectedModel.value, queryVoiceId, restoredDepId);
     }
   }
 
@@ -411,16 +582,22 @@ onMounted(() => {
 });
 
 watch(
-  () => [route.query.tab, route.query.model, route.query.voiceId, route.query.openKeys] as const,
-  ([nextTab, nextModel, nextVoiceId, openKeys], prev) => {
+  () => [route.query.tab, route.query.model, route.query.voiceId, route.query.openKeys, route.query.deploymentId] as const,
+  ([nextTab, nextModel, nextVoiceId, openKeys, nextDeploymentId], prev) => {
     if (openKeys === "1") {
       keysDrawerOpen.value = true;
       syncUrlQuery(activeTab.value, selectedModel.value);
     }
     const cleanModel = typeof nextModel === "string" ? nextModel.trim() : "";
+    const cleanDepId = typeof nextDeploymentId === "string" ? nextDeploymentId.trim() : "";
     const resolvedTab = normalizeTabParam(nextTab, cleanModel);
     if (resolvedTab && resolvedTab !== activeTab.value) {
       activeTab.value = resolvedTab;
+    }
+    if (cleanDepId !== selectedDeploymentId.value) {
+      selectedDeploymentId.value = cleanDepId;
+      pinnedDeploymentModel.value = cleanDepId ? (cleanModel || selectedModel.value.trim()) : "";
+      if (cleanDepId) lockedLaunchId.value = cleanDepId;
     }
     if (cleanModel && cleanModel !== selectedModel.value) {
       selectedModel.value = cleanModel;
@@ -501,11 +678,25 @@ watch(
         return;
       }
       if (!depsQuery.isSuccess.value || depsQuery.isFetching.value) return;
+      // 指定精确部署实例下线时保持当前锁定态以明确提示用户重选，绝不静默切换到同名其他实例
+      if (typeof selectedDeploymentId !== "undefined" && selectedDeploymentId.value.trim()) {
+        lockedLaunchModel.value = "";
+        lockedLaunchId.value = "";
+        return;
+      }
       // 链接也可直达未列入本页的模型。首次未匹配时保留输入，已匹配后下线才切换。
       customModelMode.value = true;
       lockedLaunchModel.value = "";
       lockedLaunchId.value = "";
       return;
+    }
+
+    if (typeof selectedDeploymentId !== "undefined" && selectedDeploymentId.value.trim()) {
+      const stillAlive = onlineDeployments.value.some((d) => d.id === selectedDeploymentId.value.trim());
+      if (!stillAlive && depsQuery.isSuccess.value && !depsQuery.isFetching.value) {
+        // 精确实例已下线，交由页面提示条引导用户主动重选，严禁静默切到同名他卡
+        return;
+      }
     }
 
     if (customModelMode.value) return;
@@ -616,6 +807,8 @@ async function deleteTask(id: string): Promise<boolean> {
 function switchTab(tab: ActiveTab): void {
   if (activeTab.value === tab) return;
   lockedLaunchModel.value = "";
+  lockedLaunchId.value = "";
+  selectedDeploymentId.value = "";
   pendingLaunchVoiceId.value = "";
   prefillPrompt.value = null;
   prefillLang.value = null;
@@ -626,13 +819,15 @@ function switchTab(tab: ActiveTab): void {
   }
   const nextModel = tabDeps[0]?.model_name.trim() || "";
   selectedModel.value = nextModel;
-  syncUrlQuery(tab, nextModel, "");
+  syncUrlQuery(tab, nextModel, "", "");
 }
 
 function handleModelSelect(val: string): void {
   const prevModel = selectedModel.value.trim();
   const cleanVal = val.trim();
   lockedLaunchModel.value = "";
+  lockedLaunchId.value = "";
+  selectedDeploymentId.value = "";
   pendingLaunchVoiceId.value = "";
   prefillPrompt.value = null;
   selectedModel.value = cleanVal;
@@ -643,7 +838,7 @@ function handleModelSelect(val: string): void {
       activeTab.value = depTab;
     }
   }
-  syncUrlQuery(activeTab.value, cleanVal, cleanVal === prevModel ? undefined : "");
+  syncUrlQuery(activeTab.value, cleanVal, cleanVal === prevModel ? undefined : "", "");
 }
 
 function handleReuseTask(task: PlaygroundTask): void {
@@ -933,6 +1128,54 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         >
           完成收起
         </button>
+      </div>
+
+      <!-- 精确部署实例身份条 / 指定实例下线提醒条（区分模型集合自动路由与指定部署实例，刷新不丢身份） -->
+      <div
+        v-if="missingPinnedDeployment"
+        role="alert"
+        data-testid="pinned-deployment-missing"
+        class="notice-failure mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-800 dark:text-rose-200"
+      >
+        <span>
+          原指定的部署实例已停用或下线，未静默切换至同名其他实例；请重新选择可用部署或切回自动路由。
+        </span>
+        <button
+          type="button"
+          class="rounded-md bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500"
+          @click="clearPinnedDeployment"
+        >
+          切回自动路由 / 重新选择
+        </button>
+      </div>
+      <div
+        v-else-if="selectedDepInstanceLabel"
+        data-testid="pinned-deployment-banner"
+        class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1 text-[11px] text-sky-900 dark:text-sky-200"
+      >
+        <span>
+          已锁定指定部署实例：<strong>{{ selectedDepInstanceLabel }}</strong>（刷新后保持锁定，不退回同名随机匹配）
+        </span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <select
+            v-if="sameModelOnlineDeps.length > 1"
+            :value="selectedDeploymentId"
+            aria-label="切换同名模型的具体部署实例"
+            class="nexus-select min-h-7 py-0.5 text-[11px]"
+            @change="handlePinnedDeploymentChange"
+          >
+            <option v-for="dep in sameModelOnlineDeps" :key="dep.id" :value="dep.id">
+              {{ formatDeploymentInstanceLabel(dep) }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="rounded-md border border-sky-500/35 bg-nexus-surface px-2 py-0.5 font-medium text-sky-800 hover:bg-sky-500/15 dark:text-sky-200"
+            @click="clearPinnedDeployment"
+          >
+            切回自动路由
+          </button>
+        </div>
       </div>
 
       <!-- 极简按需提示条（仅在空态/跨模态/刚测通时单行呈现，平时零占高） -->

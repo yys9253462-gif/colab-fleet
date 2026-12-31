@@ -88,6 +88,112 @@ type stoppedBillingCandidate struct {
 	maxAllowed float64
 }
 
+type rawStoppedBillingRow struct {
+	id               string
+	gpuType          string
+	cuPerHour        float64
+	zeroCUT4         bool
+	createdAt        string
+	runtimeStartedAt string
+	stoppedAt        string
+}
+
+type deletedStoppedNodeAuditMeta struct {
+	AccountID        string  `json:"account_id"`
+	ColabEndpoint    string  `json:"colab_endpoint"`
+	Mode             string  `json:"mode"`
+	StoppedAt        string  `json:"stopped_at"`
+	VerifiedStopped  bool    `json:"verified_stopped"`
+	GPUType          string  `json:"gpu_type"`
+	CUPerHour        float64 `json:"cu_per_hour"`
+	ZeroCUT4         bool    `json:"zero_cu_t4"`
+	CreatedAt        string  `json:"created_at"`
+	RuntimeStartedAt string  `json:"runtime_started_at"`
+}
+
+func escapeBillingLikePattern(raw string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(raw)
+}
+
+// loadStoppedBillingRowsTx 双源读取同账号已确认停机（verified_stopped=1）的延迟实扣归因候选：
+// 1）仍在 pool_nodes 表中的已确认停机云端记录；
+// 2）已在 72 小时对账窗口内被用户单删或批量清理、但保留在 audit_logs（pool.node_deleted）中的只读归因快照。
+// 按节点编号去重，确保删除显卡池可见历史卡片后仍保留完整的延迟实扣归因证据，且不误扩大窗口或绕过多候选歧义护栏。
+func loadStoppedBillingRowsTx(ctx context.Context, tx *sql.Tx, accountID string, auditWindowStart time.Time) ([]rawStoppedBillingRow, error) {
+	stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
+	rows, err := tx.QueryContext(ctx, `SELECT id,gpu_type,cu_per_hour,COALESCE(zero_cu_t4,0)<>0,created_at,COALESCE(runtime_started_at,''),`+stopExpr+`
+ FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	var list []rawStoppedBillingRow
+	seenIDs := make(map[string]bool)
+	for rows.Next() {
+		var r rawStoppedBillingRow
+		if scanErr := rows.Scan(&r.id, &r.gpuType, &r.cuPerHour, &r.zeroCUT4, &r.createdAt, &r.runtimeStartedAt, &r.stoppedAt); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		list = append(list, r)
+		seenIDs[r.id] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	// 兜底读取持久化删除归因快照（提前 1 天下界兼容旧时区文本，精确时间窗仍由调用方统一过滤）。
+	auditSince := auditWindowStart.UTC().Add(-24 * time.Hour).Format("2006-01-02")
+	auditRows, err := tx.QueryContext(ctx, `SELECT resource, COALESCE(metadata_json, '') FROM audit_logs
+		WHERE action = 'pool.node_deleted'
+		  AND created_at >= ?
+		  AND metadata_json LIKE ? ESCAPE '\'
+		ORDER BY created_at DESC LIMIT 1000`,
+		auditSince, `%"account_id":"`+escapeBillingLikePattern(accountID)+`"%`)
+	if err != nil {
+		return nil, err
+	}
+	defer auditRows.Close()
+	for auditRows.Next() {
+		var nodeID, rawMeta string
+		if scanErr := auditRows.Scan(&nodeID, &rawMeta); scanErr != nil {
+			return nil, scanErr
+		}
+		nodeID = strings.TrimSpace(nodeID)
+		if nodeID == "" || seenIDs[nodeID] {
+			continue
+		}
+		var meta deletedStoppedNodeAuditMeta
+		if json.Unmarshal([]byte(rawMeta), &meta) != nil {
+			continue
+		}
+		if !meta.VerifiedStopped || strings.TrimSpace(meta.Mode) != "live" || strings.TrimSpace(meta.AccountID) != accountID {
+			continue
+		}
+		stoppedAt := strings.TrimSpace(meta.StoppedAt)
+		createdAt := strings.TrimSpace(meta.CreatedAt)
+		rtStart := strings.TrimSpace(meta.RuntimeStartedAt)
+		if createdAt == "" {
+			createdAt = rtStart
+		}
+		if stoppedAt == "" || createdAt == "" {
+			continue
+		}
+		seenIDs[nodeID] = true
+		list = append(list, rawStoppedBillingRow{
+			id:               nodeID,
+			gpuType:          strings.TrimSpace(meta.GPUType),
+			cuPerHour:        meta.CUPerHour,
+			zeroCUT4:         meta.ZeroCUT4,
+			createdAt:        createdAt,
+			runtimeStartedAt: rtStart,
+			stoppedAt:        stoppedAt,
+		})
+	}
+	return list, auditRows.Err()
+}
+
 // 同时兼容旧版同步审计的余额字段；缺失或未公开的余额不能当成 0。
 type officialBalanceSnapshot struct {
 	Amount      *float64 `json:"current_balance"`
@@ -738,37 +844,9 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 		return nil, nil
 	}
 
-	stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
-
 	elapsed := now.Sub(previousAt)
 
-	type rawStopRow struct {
-		id               string
-		gpuType          string
-		cuPerHour        float64
-		zeroCUT4         bool
-		createdAt        string
-		runtimeStartedAt string
-		stoppedAt        string
-	}
-	queryStopped := func(query string, args ...any) ([]rawStopRow, error) {
-		rows, err := tx.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var list []rawStopRow
-		for rows.Next() {
-			var r rawStopRow
-			if err := rows.Scan(&r.id, &r.gpuType, &r.cuPerHour, &r.zeroCUT4, &r.createdAt, &r.runtimeStartedAt, &r.stoppedAt); err != nil {
-				return nil, err
-			}
-			list = append(list, r)
-		}
-		return list, rows.Err()
-	}
-
-	buildCandidate := func(r rawStopRow, pendingReversed float64, includeElapsed bool) *stoppedBillingCandidate {
+	buildCandidate := func(r rawStoppedBillingRow, pendingReversed float64, includeElapsed bool) *stoppedBillingCandidate {
 		rate := r.cuPerHour
 		if rate <= 0 {
 			rate = fallbackDelayedBillingRate(r.gpuType)
@@ -813,14 +891,17 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 		}
 	}
 
-	// 旧库时间可能带偏移或空格，不能直接在 SQL 中按原文截断窗口。
-	all, err := queryStopped(`SELECT id,gpu_type,cu_per_hour,COALESCE(zero_cu_t4,0)<>0,created_at,COALESCE(runtime_started_at,''),`+stopExpr+`
- FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
+	// 旧库时间可能带偏移或空格，不能直接在 SQL 中按原文截断窗口；同时合并已删停机节点的只读归因快照。
+	windowStart := now.Add(-stoppedNodeSettlementWindow)
+	auditFloor := windowStart
+	if !previousAt.IsZero() && previousAt.Before(auditFloor) {
+		auditFloor = previousAt
+	}
+	all, err := loadStoppedBillingRowsTx(ctx, tx, accountID, auditFloor)
 	if err != nil {
 		return nil, err
 	}
-	var intervalRows, stoppedInIntervalRows, windowRows []rawStopRow
-	windowStart := now.Add(-stoppedNodeSettlementWindow)
+	var intervalRows, stoppedInIntervalRows, windowRows []rawStoppedBillingRow
 	for _, r := range all {
 		if colab.IsCPUAccelerator(r.gpuType) || (r.zeroCUT4 && r.cuPerHour <= 0) {
 			continue
@@ -861,7 +942,7 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 		id := e.node.String
 		pendingByNode[id] = round4(math.Max(0, pendingByNode[id]-e.amount))
 	}
-	var matchedByOffset []rawStopRow
+	var matchedByOffset []rawStoppedBillingRow
 	for _, r := range windowRows {
 		if pendingByNode[r.id] > LiveBalanceSyncLedgerMinDelta {
 			matchedByOffset = append(matchedByOffset, r)
@@ -983,7 +1064,8 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 	if unverifiedWithoutRoster {
 		return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 	}
-	// 与燃速校准一致：同时存在常规计费卡（含 GPU 与张量处理器 TPU）时，无卡会话与 zero_cu_t4=1 免费 T4 均不分摊官方实扣；
+	// 与燃速校准一致：同时存在常规计费卡（含 GPU、张量处理器 TPU 与已校准正费率的原 0 CU T4）时，
+	// 仅排除无卡会话与当前仍免费（cu_per_hour<=0）的 zero_cu_t4=1 T4；绝不凭来源标志剥夺正费率节点的分摊归属；
 	// 仅当账号只跑免费 T4 而官方实际扣费时才允许归属免费 T4；
 	// 若已通过 72 小时保护窗锁定停机计费卡，或当前仅有零燃速无卡会话，亦不让无卡会话抢占停机显卡归属。
 	billable := make([]observedNode, 0, len(activeNodes))
@@ -992,7 +1074,7 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 		if colab.IsCPUAccelerator(n.GPUType) {
 			continue
 		}
-		if n.ZeroCUT4 {
+		if n.ZeroCUT4 && n.CUPerHour <= 0 {
 			zeroT4Nodes = append(zeroT4Nodes, n)
 			continue
 		}
@@ -1052,35 +1134,27 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 			})
 			break
 		}
-		stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
 		var recentID, recentGPU, createdAt, runtimeStartedAt string
 		var recentRate float64
 		var candidateCount int
 		from, okFrom := parseISOUTC(previousISO)
 		to, okTo := parseISOUTC(nowISO)
-		recentRows, qErr := tx.QueryContext(ctx, `SELECT id,gpu_type,cu_per_hour,COALESCE(zero_cu_t4,0)<>0,created_at,COALESCE(runtime_started_at,''),`+stopExpr+` FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
+		auditFloor := from
+		if !okFrom && okTo {
+			auditFloor = to.Add(-stoppedNodeSettlementWindow)
+		}
+		recentList, qErr := loadStoppedBillingRowsTx(ctx, tx, accountID, auditFloor)
 		if qErr != nil {
 			return 0, qErr
 		}
-		for recentRows.Next() {
-			var id, gpu, created, rtStart, stamp string
-			var rate float64
-			var zeroCUT4 bool
-			if err := recentRows.Scan(&id, &gpu, &rate, &zeroCUT4, &created, &rtStart, &stamp); err != nil {
-				recentRows.Close()
-				return 0, err
-			}
-			if colab.IsCPUAccelerator(gpu) || (zeroCUT4 && rate <= 0) {
+		for _, r := range recentList {
+			if colab.IsCPUAccelerator(r.gpuType) || (r.zeroCUT4 && r.cuPerHour <= 0) {
 				continue
 			}
-			if at, ok := parseISOUTC(stamp); ok && okFrom && okTo && !at.Before(from) && !at.After(to) {
+			if at, ok := parseISOUTC(r.stoppedAt); ok && okFrom && okTo && !at.Before(from) && !at.After(to) {
 				candidateCount++
-				recentID, recentGPU, recentRate, createdAt, runtimeStartedAt = id, gpu, rate, created, rtStart
+				recentID, recentGPU, recentRate, createdAt, runtimeStartedAt = r.id, r.gpuType, r.cuPerHour, r.createdAt, r.runtimeStartedAt
 			}
-		}
-		recentRows.Close()
-		if err := recentRows.Err(); err != nil {
-			return 0, err
 		}
 		if candidateCount == 1 {
 			rate := officialRate

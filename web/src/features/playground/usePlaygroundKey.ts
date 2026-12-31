@@ -6,12 +6,13 @@ type Deployment = components["schemas"]["RecipeDeploymentOut"];
 const SESSION_KEY = "nexus_v2_playground_session_api_key";
 const MANUAL = "nexus_v2_playground_manual_key";
 
-// 页面只记住用户明确选择的会话密钥。部署专属密钥按当前模型从内存取，切换时不沿用。
+// 页面只记住用户明确选择的会话密钥。部署专属密钥按当前模型及精确部署编号从内存取，切换时不沿用。
 export function usePlaygroundKey(
   deployments: ComputedRef<Deployment[]>,
   compatible: ComputedRef<Deployment[]>,
   model: ComputedRef<string>,
-  tab: Readonly<Ref<string>>
+  tab: Readonly<Ref<string>>,
+  targetDeploymentId?: Readonly<Ref<string>>
 ) {
   const stored = safeSession.getItem(SESSION_KEY) || "";
   const manual = ref<string | null>(stored || (safeSession.getItem(MANUAL) === "empty" ? "" : null));
@@ -88,8 +89,9 @@ export function usePlaygroundKey(
     const name = model.value;
     if (!name) return "";
     const draft = incoming.value?.model === name && incoming.value.tab === tab.value ? incoming.value : null;
+    const pinnedId = (draft?.id || targetDeploymentId?.value || "").trim();
     const current = compatible.value.find(dep => {
-      if (dep.model_name.trim() !== name || (draft?.id && dep.id !== draft.id)) return false;
+      if (dep.model_name.trim() !== name || (pinnedId && dep.id !== pinnedId)) return false;
       const access = dep.gateway_access;
       return !!access?.api_key?.trim() && retired.value.get(access) !== access.api_key;
     });

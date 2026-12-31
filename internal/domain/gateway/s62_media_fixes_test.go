@@ -459,6 +459,13 @@ func TestS62ImagePromptEnhanceFullFixes(t *testing.T) {
 
 	var failFirstImg bool
 	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cancel") {
+			// 首卡返 502 后响应网关取消核实接口确认 stopped=true，允许按多卡策略切备卡。
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/images/jobs/"), "/cancel")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"job_id": id, "status": "cancelled", "stopped": true})
+			return
+		}
 		var p map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&p)
 		mu.Lock()

@@ -332,6 +332,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	targetModel := dep.ModelName
 	if engineChanged {
 		if recCheck, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil {
+			if err := validateStrataNativeSpecMode(recCheck, mergedParams); err != nil {
+				return DeploymentReconfigureResponse{}, err
+			}
 			targetModel = resolveModelName(recCheck, mergedParams)
 		}
 	}

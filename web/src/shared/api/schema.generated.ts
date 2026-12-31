@@ -3475,7 +3475,7 @@ export interface components {
         DailyCurvePoint: {
             /**
              * Format: double
-             * @description 当日累计消耗计算单元（CU）
+             * @description 当日累计净消耗计算单元（CU；真实模式下等于官方已确认净消耗与本地停机暂估/冲回净额之和）
              */
             consumed_cu: number;
             /** @description 自然日日期（YYYY-MM-DD） */
@@ -3485,6 +3485,16 @@ export interface components {
              * @description 当日累计计费时长（分钟）
              */
             duration_minutes: number;
+            /**
+             * Format: double
+             * @description 当日仍属本地停机暂估或估算冲回待官方对账净额（演练模式下为 0）
+             */
+            estimated_consumed_cu: number;
+            /**
+             * Format: double
+             * @description 当日谷歌官方对账已确认消耗计算单元（演练模式下为 0）
+             */
+            official_consumed_cu: number;
             /**
              * Format: int64
              * @description 当日流水笔数
@@ -4495,6 +4505,8 @@ export interface components {
             account_alias: string;
             /** @description 关联账号编号 */
             account_id?: string;
+            /** @description 统计口径分类：official_confirmed/local_stop_estimate/estimate_offset/balance_adjustment/simulation */
+            accounting_category?: string;
             /**
              * Format: double
              * @description 账号余额调整（带符号的 CU 差额，单独列示）
@@ -4540,6 +4552,8 @@ export interface components {
             by_gpu: components["schemas"]["GPUSpendStat"][] | null;
             /** @description 统计生成时间 */
             checked_at: string;
+            /** @description 当前统计口径中文说明（明示官方已确认与本地停机估算区分） */
+            consumption_basis_note?: string;
             /** @description 连续近 N 天每日算力消耗曲线（空日补零） */
             daily_curve: components["schemas"]["DailyCurvePoint"][] | null;
             /**
@@ -4586,9 +4600,21 @@ export interface components {
             simulation_total_cu: number;
             /**
              * Format: double
-             * @description 今日（UTC）当前口径累计已耗计算单元
+             * @description 今日（UTC）当前口径累计净已耗计算单元（真实模式下包含官方已确认实扣与本地停机暂估/冲回净额）
              */
             today_consumed_cu: number;
+            /**
+             * Format: double
+             * @description 今日（UTC）仍属本地停机暂估或估算冲回待官方对账部分的净额（演练模式下为 0）
+             */
+            today_estimated_consumed_cu: number;
+            /** @description 今日汇总是否包含待官方对账的本地停机暂估或估算冲回差额 */
+            today_includes_estimate: boolean;
+            /**
+             * Format: double
+             * @description 今日（UTC）谷歌官方对账已确认净消耗计算单元（演练模式下为 0）
+             */
+            today_official_consumed_cu: number;
             /**
              * Format: double
              * @description 当前口径历史总消耗计算单元
@@ -6961,6 +6987,10 @@ export interface components {
             reconfigure_deployment_id?: string;
             /** @description 可选生图或视频分辨率（如 1024x1024） */
             resolution?: string;
+            /** @description 可选投机解码模式（auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark） */
+            spec_mode?: string;
+            /** @description 可选 Strata 权重量化档位（如 UD-Q6_K/UD-Q8_K_XL） */
+            strata_variant?: string;
             /** @description 可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用） */
             uncensored_lora?: string;
             /** @description 可选多模态视觉看图开关（vLLM 支持 off/on，Basalt 支持 off/dynamic 且兼容 on） */
@@ -6999,10 +7029,14 @@ export interface components {
             coresident_audio_reserve_gb?: number;
             /** Format: double */
             disk_limit_gb: number;
+            /** Format: double */
+            effective_vram_gb: number;
             exclusive_gpu?: boolean;
             hardware_block_reason?: string;
             lock_holder: string;
             node_id: string;
+            /** Format: double */
+            nominal_vram_gb?: number;
             /** Format: double */
             occupied_vram_gb: number;
             /** Format: double */
@@ -7019,6 +7053,7 @@ export interface components {
             required_vram_gb: number;
             /** Format: double */
             total_vram_gb: number;
+            vram_measured: boolean;
         };
         VoiceCreateInput: {
             /** @description WAV 录音的 base64（3～30 秒） */
@@ -12074,14 +12109,24 @@ export interface operations {
                 estimated_disk_gb?: number;
                 /** @description 可选 Basalt 权重档位（NVFP4/MXFP8） */
                 basalt_variant?: string;
+                /** @description 可选 Strata 权重量化档位 */
+                strata_variant?: string;
                 /** @description 可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off） */
                 basalt_drafter?: string;
                 /** @description 可选 Basalt PLE 词表读取模式（ram/direct） */
                 basalt_ple_io?: string;
                 /** @description 可选 KV 缓存量化精度 */
                 kv_cache_type?: string;
+                /** @description 可选 vLLM 键值缓存精度 */
+                kv_cache_dtype?: string;
+                /** @description 可选视觉模式（off/on/dynamic） */
+                vision_mode?: string;
+                /** @description 可选低内存模式（auto/on/off） */
+                low_ram_mode?: string;
                 /** @description 可选并发推理路数 */
                 parallel_slots?: string;
+                /** @description 可选投机解码模式 */
+                spec_mode?: string;
             };
             header?: {
                 Authorization?: string;

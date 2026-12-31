@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -274,6 +278,7 @@ func (s *Service) handleJSONMediaForward(
 			forward["model"] = target.ModelName
 		}
 		var origPrompt, expandedPrompt, enhancerModel string
+		syncJobHex := ""
 		if modality == "image" {
 			forward = prepareImageForward(payload, target)
 			origPrompt, expandedPrompt, enhancerModel = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, target, forward, &enhanceMemo)
@@ -283,6 +288,10 @@ func (s *Service) handleJSONMediaForward(
 				s.releaseCircuitProbe(cbTok)
 				return
 			}
+			// 同步生图同样由网关生成内部任务标识与远端绑定，传输中断时可核实远端是否真正停止，防盲目切换造成重复推理。
+			syncJobHex = strings.TrimPrefix(newRandomJobID(), "imgjob-")
+			forward["nexus_job_id"] = syncJobHex
+			forward["nexus_timeout_seconds"] = min(1800, max(1, int((attemptTimeout+time.Second-1)/time.Second)))
 		} else {
 			forward = prepareVideoForward(payload, target)
 			// 同步视频转发同样剥离客户端可能伪造的内部调度控制键（含大小写变体），与异步队列 prepareVideoForward 保持同源安全护栏。
@@ -300,12 +309,16 @@ func (s *Service) handleJSONMediaForward(
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
 				return
 			}
+			// 同步视频由网关生成受控内部任务标识与当前上游绑定，兼容旧节点时未确认停止一律按未知处理。
+			syncJobHex = strings.TrimPrefix(newRandomVideoJobID(), "vidjob-")
+			forward["nexus_job_id"] = syncJobHex
+			forward["nexus_timeout_seconds"] = min(defaultVideoMaxTimeoutSeconds, max(1, int((attemptTimeout+time.Second-1)/time.Second)))
 		}
 
-		body, respHeaders, callErr := func() ([]byte, http.Header, error) {
+		body, respHeaders, remoteOutcome, resolvedBaseURL, callErr := func() ([]byte, http.Header, syncMediaRemoteState, string, error) {
 			release := s.beginNodeInFlight(target.NodeID)
 			defer release()
-			return s.postJSONToTarget(r.Context(), target, upstreamPath, label, forward, attemptTimeout)
+			return s.postJSONToTargetTracked(r.Context(), target, upstreamPath, label, forward, attemptTimeout)
 		}()
 		if callErr == nil {
 			if modality == "image" && expandedPrompt != "" {
@@ -352,19 +365,28 @@ func (s *Service) handleJSONMediaForward(
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
 			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
+			if remoteOutcome == syncMediaRemoteUncertain && resolvedBaseURL != "" && syncJobHex != "" {
+				// 客户端主动取消后异步通知已派发且未确认结束的远端节点尽早释放显卡，绝不阻断 499 返回亦不切备用节点。
+				go s.notifySyncMediaCancellation(resolvedBaseURL, modality, syncJobHex)
+			}
 			s.releaseCircuitProbe(cbTok)
 			return
 		}
 		lastErr = callErr
+		hasMoreTargets := i+1 < len(targets) && attempted < maxAttempts
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
 			lastUpErr = upErr
-			hasMoreTargets := i+1 < len(targets) && attempted < maxAttempts
 			if upErr.ShouldTripDeployment {
 				s.recordDeploymentEngineFailure(r.Context(), deploymentCircuitKey(target), target.NodeID, upErr.Message)
 				if upErr.ShouldFailover && hasMoreTargets {
-					continue
+					// 远端返回可重试的 500 引擎错误时，仅当先可靠核实远端任务已停止后才允许切备节点，防止显存孤儿并发。
+					if remoteOutcome == syncMediaRemoteNotDispatched || s.confirmSyncMediaCancellation(resolvedBaseURL, modality, syncJobHex) {
+						continue
+					}
+					s.writeSyncMediaTerminationUnconfirmed(w, r, started, protocol, modelName, target.NodeID, key.ID, strategy, upErr.StatusCode, modality)
+					return
 				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
@@ -378,6 +400,15 @@ func (s *Service) handleJSONMediaForward(
 		}
 		lastUpErr = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
+		if remoteOutcome == syncMediaRemoteUncertain {
+			// 已派发且未收到完整确定性 HTTP 响应（如连接中断、超时、EOF 或 502/503/504）：
+			// 仅当远端明确确认目标任务已停止（stopped=true）时才允许继续尝试下一候选节点；
+			// 核实失败、返回 unknown/404 或旧节点不支持取消接口时一律保守返回 uncertain，禁止盲目重投。
+			if !s.confirmSyncMediaCancellation(resolvedBaseURL, modality, syncJobHex) {
+				s.writeSyncMediaTerminationUnconfirmed(w, r, started, protocol, modelName, target.NodeID, key.ID, strategy, http.StatusBadGateway, modality)
+				return
+			}
+		}
 	}
 
 	if attempted == 0 && skippedByCircuit > 0 {
@@ -841,8 +872,8 @@ targetLoop:
 		if !streamRequested && utf8.RuneCountInString(inputText) > defaultTTSSplitThresholdRunes {
 			ttsPriority = 15
 		}
-		releaseSched, coresident, schedErr := s.audioSched.acquireWithLimit(
-			workCtx, target.NodeID, "tts", ttsPriority, resolveAudioTargetMaxConcurrent(target),
+		releaseSched, coresident, schedErr := s.audioSched.acquireForDeployment(
+			workCtx, target.NodeID, deploymentCircuitKey(target), "tts", ttsPriority, resolveAudioTargetMaxConcurrent(target),
 		)
 		if schedErr != nil {
 			s.releaseCircuitProbe(cbTok)
@@ -1220,6 +1251,19 @@ func (s *Service) postJSONToTarget(
 	return s.postJSONToTargetWithLimit(ctx, target, path, label, payload, timeout, maxRespBytes)
 }
 
+// syncMediaRemoteState 表示同步媒体请求相对远端执行面的确定性状态：
+// - syncMediaRemoteNotDispatched：在建立连接/发送请求前明确失败，远端必然未启动，可安全切换下一候选；
+// - syncMediaRemoteFinished：远端已完整返回 HTTP 响应（含完整 HTTP 200 脏响应/协议错误），该次同步处理已结束；
+// - syncMediaRemoteUncertain：请求可能已抵达远端，但发生连接断开、超时、EOF、响应体读取中断或 5xx 异常，
+//   在未通过远端取消接口可靠核实 stopped=true 前，严禁盲目切换其他候选节点。
+type syncMediaRemoteState uint8
+
+const (
+	syncMediaRemoteNotDispatched syncMediaRemoteState = iota
+	syncMediaRemoteFinished
+	syncMediaRemoteUncertain
+)
+
 func (s *Service) postJSONToTargetWithLimit(
 	ctx context.Context,
 	target RouteTarget,
@@ -1228,24 +1272,91 @@ func (s *Service) postJSONToTargetWithLimit(
 	timeout time.Duration,
 	maxRespBytes int64,
 ) ([]byte, http.Header, error) {
+	raw, hdr, _, _, err := s.postJSONToTargetWithLimitTracked(ctx, target, path, label, payload, timeout, maxRespBytes)
+	return raw, hdr, err
+}
+
+func (s *Service) postJSONToTargetTracked(
+	ctx context.Context,
+	target RouteTarget,
+	path, label string,
+	payload map[string]any,
+	timeout time.Duration,
+) ([]byte, http.Header, syncMediaRemoteState, string, error) {
+	var maxRespBytes int64 = 64 * 1024 * 1024
+	if path == "/v1/videos/generations" {
+		maxRespBytes = 128 * 1024 * 1024
+	}
+	return s.postJSONToTargetWithLimitTracked(ctx, target, path, label, payload, timeout, maxRespBytes)
+}
+
+// isPreDispatchDialError 判断错误是否明确发生在建立连接之前（拨号拒绝或域名解析失败），
+// 供未触发标准 httptrace 钩子的自定义传输层做保守兜底判定。
+func isPreDispatchDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return false
+}
+
+// postJSONToTargetWithLimitTracked 发送 JSON 请求并精确追踪远端任务状态（未派发 / 已完整结束 / 状态未确认），
+// 同时返回本次解析到的上游基础地址供同节点取消核实复用，避免重复触发端点解析。
+func (s *Service) postJSONToTargetWithLimitTracked(
+	ctx context.Context,
+	target RouteTarget,
+	path, label string,
+	payload map[string]any,
+	timeout time.Duration,
+	maxRespBytes int64,
+) ([]byte, http.Header, syncMediaRemoteState, string, error) {
 	upCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	baseURL, err := s.resolveEndpoint(upCtx, target)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, syncMediaRemoteNotDispatched, "", err
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, syncMediaRemoteNotDispatched, baseURL, err
 	}
-	req, err := http.NewRequestWithContext(upCtx, http.MethodPost, baseURL+path, bytes.NewReader(bodyBytes))
+	var sawGetConn atomic.Bool
+	var connectedOrWrote atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) {
+			sawGetConn.Store(true)
+		},
+		GotConn: func(httptrace.GotConnInfo) {
+			connectedOrWrote.Store(true)
+		},
+		WroteHeaders: func() {
+			connectedOrWrote.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			connectedOrWrote.Store(true)
+		},
+	}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(upCtx, trace), http.MethodPost, baseURL+path, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, syncMediaRemoteNotDispatched, baseURL, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, nil, errors.New(formatUpstreamConnError(label, err))
+		// 仅当标准传输层正向证明未获取连接，或错误本身明确为拨号/域名解析前失败时，才认定尚未派发；其余一律保守视为远端状态未确认。
+		definitelyNotDispatched := (sawGetConn.Load() && !connectedOrWrote.Load()) || (!sawGetConn.Load() && isPreDispatchDialError(err))
+		state := syncMediaRemoteUncertain
+		if definitelyNotDispatched {
+			state = syncMediaRemoteNotDispatched
+		}
+		return nil, nil, state, baseURL, errors.New(formatUpstreamConnError(label, err))
 	}
 	defer resp.Body.Close()
 
@@ -1255,31 +1366,43 @@ func (s *Service) postJSONToTargetWithLimit(
 	raw, err := readBodyWithLimit(resp.Body, maxRespBytes)
 	if err != nil {
 		if errors.Is(err, ErrResponseTooLarge) {
-			return nil, nil, fmt.Errorf("读取%s响应失败：%w", label, err)
+			return nil, nil, syncMediaRemoteUncertain, baseURL, fmt.Errorf("读取%s响应失败：%w", label, err)
 		}
-		return nil, nil, errors.New(formatUpstreamConnError(label, err))
+		return nil, nil, syncMediaRemoteUncertain, baseURL, errors.New(formatUpstreamConnError(label, err))
 	}
 	if resp.StatusCode >= 400 {
 		if upErr := classifyImageTerminationUnconfirmed(path, resp.StatusCode, raw); upErr != nil {
-			return nil, resp.Header, upErr
+			return nil, resp.Header, syncMediaRemoteUncertain, baseURL, upErr
 		}
-		return nil, resp.Header, ClassifyUpstreamHTTPStatus(label, resp.StatusCode, raw)
+		if upErr := classifyVideoTerminationUnconfirmed(path, resp.StatusCode, raw); upErr != nil {
+			return nil, resp.Header, syncMediaRemoteUncertain, baseURL, upErr
+		}
+		state := syncMediaRemoteFinished
+		if resp.StatusCode >= 500 {
+			state = syncMediaRemoteUncertain
+		}
+		return nil, resp.Header, state, baseURL, ClassifyUpstreamHTTPStatus(label, resp.StatusCode, raw)
 	}
 	format, _ := payload["response_format"].(string)
 	format = strings.ToLower(strings.TrimSpace(format))
 	if err := validateModelResponse(path, resp.Header.Get("Content-Type"), format, raw); err != nil {
-		return nil, resp.Header, err
+		// 远端已完整返回 HTTP 200 响应体但内容未通过协议校验（例如错配反代页或错误 MIME）：
+		// 该同步请求在远端已完整应答结束，允许按现有熔断/故障切换契约路由到健康备节点。
+		return nil, resp.Header, syncMediaRemoteFinished, baseURL, err
 	}
 	if path != "/v1/audio/speech" && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
 		resp.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
-	return raw, resp.Header, nil
+	return raw, resp.Header, syncMediaRemoteFinished, baseURL, nil
 }
 
-const imageTerminationUnconfirmedCode = "image_termination_unconfirmed"
+const (
+	imageTerminationUnconfirmedCode = "image_termination_unconfirmed"
+	videoTerminationUnconfirmedCode = "video_termination_unconfirmed"
+)
 
-// Only the explicitly structured image-runtime marker is special. Do not
-// interpret ordinary 500/503 messages or other modalities as cancellation receipts.
+// classifyImageTerminationUnconfirmed 仅识别图像运行时显式返回的结构化终止未确认标记；
+// 绝不把普通 500/503 文案或其他模态响应误判为终止未确认。
 func classifyImageTerminationUnconfirmed(path string, status int, raw []byte) *UpstreamStatusError {
 	if path != "/v1/images/generations" || status != http.StatusInternalServerError {
 		return nil
@@ -1292,8 +1415,133 @@ func classifyImageTerminationUnconfirmed(path string, status int, raw []byte) *U
 	if json.Unmarshal(raw, &envelope) != nil || envelope.Error.Code != imageTerminationUnconfirmedCode {
 		return nil
 	}
-	return &UpstreamStatusError{StatusCode: status, ErrorType: "upstream_model_error",
-		ErrorCode: imageTerminationUnconfirmedCode, Message: "Remote image termination unconfirmed; do not resubmit."}
+	return &UpstreamStatusError{
+		StatusCode: status,
+		ErrorType:  "upstream_model_error",
+		ErrorCode:  imageTerminationUnconfirmedCode,
+		Message:    "Remote image termination unconfirmed; do not resubmit.",
+	}
+}
+
+// classifyVideoTerminationUnconfirmed 仅识别视频运行时显式返回的结构化终止未确认标记；
+// 绝不因该标记触发自动切换候选节点或整机/部署熔断，同时保留机器可读错误码供同步与异步路径消费。
+func classifyVideoTerminationUnconfirmed(path string, status int, raw []byte) *UpstreamStatusError {
+	if path != "/v1/videos/generations" || status != http.StatusInternalServerError {
+		return nil
+	}
+	var envelope struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Error.Code != videoTerminationUnconfirmedCode {
+		return nil
+	}
+	return &UpstreamStatusError{
+		StatusCode: status,
+		ErrorType:  "upstream_model_error",
+		ErrorCode:  videoTerminationUnconfirmedCode,
+		Message:    "远端视频任务终止状态尚未核实，请勿重复提交。",
+	}
+}
+
+func syncMediaCancelPath(modality, jobHex string) string {
+	if modality == "video" {
+		return "/v1/videos/jobs/" + jobHex + "/cancel"
+	}
+	return "/v1/images/jobs/" + jobHex + "/cancel"
+}
+
+// notifySyncMediaCancellation 在同步客户端取消且请求已派发后，异步通知远端尽早中断显卡任务。
+func (s *Service) notifySyncMediaCancellation(baseURL, modality, jobHex string) {
+	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(jobHex) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+syncMediaCancelPath(modality, jobHex), nil)
+	if err != nil {
+		return
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+}
+
+// confirmSyncMediaCancellation 向已派发的远端节点轮询核实同步图像/视频任务是否已可靠停止；
+// 仅在收到 HTTP 200 且 job_id 精确匹配、status=="cancelled" 且 stopped==true 时返回 true。
+func (s *Service) confirmSyncMediaCancellation(baseURL, modality, jobHex string) bool {
+	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(jobHex) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cancelURL := baseURL + syncMediaCancelPath(modality, jobHex)
+	for ctx.Err() == nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cancelURL, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return false
+		}
+		var result struct {
+			JobID   string `json:"job_id"`
+			Status  string `json:"status"`
+			Stopped bool   `json:"stopped"`
+		}
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decErr != nil || result.JobID != jobHex {
+			return false
+		}
+		if result.Status == "cancelled" && result.Stopped {
+			return true
+		}
+		if result.Status != "cancelling" && result.Status != "not_found" {
+			return false
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+	return false
+}
+
+// writeSyncMediaTerminationUnconfirmed 在同步图像/视频已派发且无法核实远端已停止时写出结构化 uncertain 错误，
+// 明确告知调用方状态未确认并禁止盲目重投。
+func (s *Service) writeSyncMediaTerminationUnconfirmed(
+	w http.ResponseWriter,
+	r *http.Request,
+	started time.Time,
+	protocol, modelName, nodeID, keyID, strategy string,
+	statusCode int,
+	modality string,
+) {
+	if statusCode < 400 {
+		statusCode = http.StatusBadGateway
+	}
+	errCode := "job_upstream_unconfirmed"
+	msg := "远端图像任务终止状态未确认（uncertain），已中止自动切换节点以防重复推理，请勿盲目重复提交。"
+	if modality == "video" {
+		msg = "远端视频任务终止状态未确认（uncertain），已中止自动切换节点以防重复推理，请勿盲目重复提交。"
+	}
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+		Protocol: protocol, Model: modelName, NodeID: nodeID, KeyID: keyID,
+		RoutingStrategy: strategy, StatusCode: statusCode, Mode: string(core.ModeLive),
+		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: msg,
+	})
+	setGatewayAttemptHeaders(w, nodeID, string(core.ModeLive))
+	w.Header().Set("X-Nexus-Outcome", "uncertain")
+	writeOpenAIError(w, statusCode, msg, "upstream_error", errCode)
 }
 
 // copyPassthroughHeaders 透传上游自定义元数据响应头（如 X-Nexus-*、X-Video-*、Content-Disposition）。

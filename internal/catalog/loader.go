@@ -231,6 +231,20 @@ func validateStrataWorkflowFields(m ModelSpec, sourceFile string) error {
 	if lowMode != "" && lowMode != "auto" && lowMode != "on" && lowMode != "off" {
 		return fmt.Errorf("%s 模型 %s 的 low_ram_mode 仅支持 auto/on/off，实际: %q", sourceFile, m.ID, m.Workflow.LowRAMMode)
 	}
+	if fam == "q4_lite" || fam == "qwen38" {
+		if strings.EqualFold(strings.TrimSpace(m.Workflow.SpecMode), "off") {
+			return fmt.Errorf("%s 模型 %s 属于 Strata native 索引包家族（%s），引擎强制要求 --spec >= 2，禁止默认声明 spec_mode=off", sourceFile, m.ID, fam)
+		}
+		for _, ep := range m.ExtractedParams {
+			if strings.EqualFold(strings.TrimSpace(ep.Key), "spec_mode") {
+				for _, opt := range ep.Options {
+					if strings.EqualFold(strings.TrimSpace(opt), "off") {
+						return fmt.Errorf("%s 模型 %s 属于 Strata native 索引包家族（%s），extracted_params.spec_mode 禁止暴露不支持的 off 选项", sourceFile, m.ID, fam)
+					}
+				}
+			}
+		}
+	}
 	for name, val := range map[string]float64{
 		"min_ram_gb":        m.Workflow.MinRAMGB,
 		"low_ram_min_gb":    m.Workflow.LowRAMMinGB,

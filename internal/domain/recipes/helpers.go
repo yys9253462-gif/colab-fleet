@@ -634,3 +634,24 @@ func validateLlamaEnumParam(params map[string]any, key string, allowed []string)
 	}
 	return fmt.Errorf("%w: %s 仅支持 %s", ErrBadRequest, key, strings.Join(allowed, "/"))
 }
+
+// validateStrataNativeSpecMode 在部署与重配前置阶段强拦截 Strata native IQ 索引包（q4_lite/qwen38）关闭投机解码：
+// 底层 C++ 引擎对 native IQ 包硬要求 --spec >= 2，严禁静默覆盖用户已关闭的选项，必须明确返回 400 引导改选 auto/mtp。
+func validateStrataNativeSpecMode(rec RecipeOut, params map[string]any) error {
+	if ResolveAdapter(rec).EngineKind() != "strata" {
+		return nil
+	}
+	fam := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "strata_family", "")))
+	if fam != "q4_lite" && fam != "qwen38" {
+		return nil
+	}
+	variant := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "strata_variant", rec.DefaultQuant)))
+	if strings.HasSuffix(variant, ".strata") {
+		return nil
+	}
+	specMode := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "spec_mode", "auto")))
+	if specMode == "off" {
+		return fmt.Errorf("%w: Strata native 索引包（%s）受底层引擎硬约束必须启用 --spec >= 2，不支持将投机解码设为 off（不会静默开启）；请改选 auto 或 mtp 后重试", ErrBadRequest, fam)
+	}
+	return nil
+}

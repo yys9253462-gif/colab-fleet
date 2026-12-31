@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,52 @@ import (
 type miniHashEntry struct {
 	fields map[string]string
 	expire time.Time
+}
+
+type miniZSetEntry struct {
+	scores map[string]float64
+	expire time.Time
+}
+
+type miniZSetItem struct {
+	member string
+	score  float64
+}
+
+func sortedMiniZSetItems(scores map[string]float64) []miniZSetItem {
+	items := make([]miniZSetItem, 0, len(scores))
+	for m, sc := range scores {
+		items = append(items, miniZSetItem{member: m, score: sc})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].score != items[j].score {
+			return items[i].score < items[j].score
+		}
+		return items[i].member < items[j].member
+	})
+	return items
+}
+
+func parseMiniZSetBound(raw string) (val float64, exclusive bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false, errors.New("ZSET 分数边界不能为空")
+	}
+	if strings.HasPrefix(s, "(") {
+		exclusive = true
+		s = s[1:]
+	}
+	switch strings.ToLower(s) {
+	case "-inf":
+		return math.Inf(-1), exclusive, nil
+	case "+inf", "inf":
+		return math.Inf(1), exclusive, nil
+	}
+	f, pErr := strconv.ParseFloat(s, 64)
+	if pErr != nil {
+		return 0, false, fmt.Errorf("ERR min or max is not a float: %s", raw)
+	}
+	return f, exclusive, nil
 }
 
 type luaTokenKind int
@@ -820,6 +867,9 @@ func (s *miniRedisServer) purgeIfExpiredLocked(key string, now time.Time) {
 	if entry, ok := s.hashes[key]; ok && !entry.expire.IsZero() && !entry.expire.After(now) {
 		delete(s.hashes, key)
 	}
+	if entry, ok := s.zsets[key]; ok && !entry.expire.IsZero() && !entry.expire.After(now) {
+		delete(s.zsets, key)
+	}
 }
 
 // evalLuaScript 在持锁状态下原子执行客户端通过 EVAL 提交的 Lua 脚本，并校验 Redis 5/6 复制模式规则。
@@ -935,7 +985,7 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 ) (any, error) {
 	isWrite := false
 	switch cmd {
-	case "INCR", "DEL", "SET", "PEXPIRE", "HSET", "HINCRBY":
+	case "INCR", "DEL", "SET", "PEXPIRE", "HSET", "HINCRBY", "ZADD", "ZREMRANGEBYSCORE":
 		isWrite = true
 	}
 	if isWrite {
@@ -963,6 +1013,9 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 		if _, isHash := s.hashes[key]; isHash {
 			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
+		if _, isZSet := s.zsets[key]; isZSet {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
 		entry, ok := s.kv[key]
 		if !ok {
 			return false, nil
@@ -984,6 +1037,10 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 				delete(s.hashes, key)
 				deleted++
 			}
+			if _, ok := s.zsets[key]; ok {
+				delete(s.zsets, key)
+				deleted++
+			}
 		}
 		return deleted, nil
 
@@ -994,6 +1051,9 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 		key := args[0]
 		s.purgeIfExpiredLocked(key, now)
 		if _, isHash := s.hashes[key]; isHash {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isZSet := s.zsets[key]; isZSet {
 			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
 		entry := s.kv[key]
@@ -1019,6 +1079,9 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 		if _, isStr := s.kv[key]; isStr {
 			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
+		if _, isZSet := s.zsets[key]; isZSet {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
 		entry, ok := s.hashes[key]
 		if !ok {
 			return false, nil
@@ -1036,6 +1099,9 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 		key := args[0]
 		s.purgeIfExpiredLocked(key, now)
 		if _, isStr := s.kv[key]; isStr {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isZSet := s.zsets[key]; isZSet {
 			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
 		entry, ok := s.hashes[key]
@@ -1063,6 +1129,9 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 		}
 		s.purgeIfExpiredLocked(key, now)
 		if _, isStr := s.kv[key]; isStr {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isZSet := s.zsets[key]; isZSet {
 			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
 		entry, ok := s.hashes[key]
@@ -1110,6 +1179,15 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 			}
 			return float64(1), nil
 		}
+		if entry, ok := s.zsets[key]; ok {
+			if ms <= 0 {
+				delete(s.zsets, key)
+			} else {
+				entry.expire = now.Add(time.Duration(ms)*time.Millisecond + s.expireLag)
+				s.zsets[key] = entry
+			}
+			return float64(1), nil
+		}
 		return float64(0), nil
 
 	case "PTTL":
@@ -1138,7 +1216,168 @@ func (s *miniRedisServer) execRedisCmdInLuaLocked(
 			}
 			return float64(rem), nil
 		}
+		if entry, ok := s.zsets[key]; ok {
+			if entry.expire.IsZero() {
+				return float64(-1), nil
+			}
+			rem := entry.expire.Sub(now).Milliseconds()
+			if rem < 0 {
+				rem = 0
+			}
+			return float64(rem), nil
+		}
 		return float64(-2), nil
+
+	case "ZADD":
+		if len(args) < 3 || (len(args)-1)%2 != 0 {
+			return nil, errors.New("ZADD 参数数量错误")
+		}
+		key := args[0]
+		s.purgeIfExpiredLocked(key, now)
+		if _, isStr := s.kv[key]; isStr {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isHash := s.hashes[key]; isHash {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if s.zsets == nil {
+			s.zsets = map[string]miniZSetEntry{}
+		}
+		entry, ok := s.zsets[key]
+		if !ok || entry.scores == nil {
+			entry.scores = map[string]float64{}
+		}
+		var added float64
+		for i := 1; i+1 < len(args); i += 2 {
+			sc, pErr := strconv.ParseFloat(args[i], 64)
+			if pErr != nil {
+				return nil, errors.New("ERR value is not a valid float")
+			}
+			mem := args[i+1]
+			if _, exists := entry.scores[mem]; !exists {
+				added++
+			}
+			entry.scores[mem] = sc
+		}
+		s.zsets[key] = entry
+		return added, nil
+
+	case "ZCARD":
+		if len(args) != 1 {
+			return nil, errors.New("ZCARD 参数数量错误")
+		}
+		key := args[0]
+		s.purgeIfExpiredLocked(key, now)
+		if _, isStr := s.kv[key]; isStr {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isHash := s.hashes[key]; isHash {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		entry, ok := s.zsets[key]
+		if !ok {
+			return float64(0), nil
+		}
+		return float64(len(entry.scores)), nil
+
+	case "ZREMRANGEBYSCORE":
+		if len(args) != 3 {
+			return nil, errors.New("ZREMRANGEBYSCORE 参数数量错误")
+		}
+		key := args[0]
+		minVal, minEx, err := parseMiniZSetBound(args[1])
+		if err != nil {
+			return nil, err
+		}
+		maxVal, maxEx, err := parseMiniZSetBound(args[2])
+		if err != nil {
+			return nil, err
+		}
+		s.purgeIfExpiredLocked(key, now)
+		if _, isStr := s.kv[key]; isStr {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isHash := s.hashes[key]; isHash {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		entry, ok := s.zsets[key]
+		if !ok {
+			return float64(0), nil
+		}
+		var removed float64
+		for mem, sc := range entry.scores {
+			aboveMin := sc >= minVal
+			if minEx {
+				aboveMin = sc > minVal
+			}
+			belowMax := sc <= maxVal
+			if maxEx {
+				belowMax = sc < maxVal
+			}
+			if aboveMin && belowMax {
+				delete(entry.scores, mem)
+				removed++
+			}
+		}
+		if len(entry.scores) == 0 {
+			delete(s.zsets, key)
+		} else {
+			s.zsets[key] = entry
+		}
+		return removed, nil
+
+	case "ZRANGE", "ZREVRANGE":
+		if len(args) < 3 || len(args) > 4 {
+			return nil, fmt.Errorf("%s 参数数量错误", cmd)
+		}
+		key := args[0]
+		startIdx, err1 := strconv.Atoi(args[1])
+		stopIdx, err2 := strconv.Atoi(args[2])
+		if err1 != nil || err2 != nil {
+			return nil, errors.New("ERR value is not an integer or out of range")
+		}
+		withScores := len(args) == 4 && strings.EqualFold(args[3], "WITHSCORES")
+		s.purgeIfExpiredLocked(key, now)
+		if _, isStr := s.kv[key]; isStr {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		if _, isHash := s.hashes[key]; isHash {
+			return nil, errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		}
+		entry, ok := s.zsets[key]
+		if !ok || len(entry.scores) == 0 {
+			return []any{}, nil
+		}
+		items := sortedMiniZSetItems(entry.scores)
+		if cmd == "ZREVRANGE" {
+			for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+				items[i], items[j] = items[j], items[i]
+			}
+		}
+		n := len(items)
+		if startIdx < 0 {
+			startIdx = n + startIdx
+		}
+		if stopIdx < 0 {
+			stopIdx = n + stopIdx
+		}
+		if startIdx < 0 {
+			startIdx = 0
+		}
+		if stopIdx >= n {
+			stopIdx = n - 1
+		}
+		if startIdx > stopIdx || startIdx >= n {
+			return []any{}, nil
+		}
+		out := make([]any, 0, (stopIdx-startIdx+1)*2)
+		for i := startIdx; i <= stopIdx; i++ {
+			out = append(out, items[i].member)
+			if withScores {
+				out = append(out, strconv.FormatFloat(items[i].score, 'f', -1, 64))
+			}
+		}
+		return out, nil
 
 	default:
 		return nil, fmt.Errorf("测试服务端不支持的 Lua Redis 命令：%s", cmd)

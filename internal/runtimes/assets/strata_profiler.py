@@ -10,51 +10,36 @@ EXCLUDE_MAIN_RE = re.compile(r"(?:^|[/_.-])(?:imatrix|lora|adapter|patch|vocab|k
 def _has_symlink_in_chain(path):
     for cur in (Path(path), *Path(path).parents):
         try:
-            if cur.is_symlink():
-                return True
-        except OSError:
-            return True
+            if cur.is_symlink(): return True
+        except OSError: return True
     return False
-
 
 def _write_file_atomic(dest_path, text, my_uid=None):
     pf = Path(dest_path)
-    if _has_symlink_in_chain(pf.parent) or pf.is_symlink():
-        raise ValueError(f"输出文件存在符号链接: {pf}")
+    if _has_symlink_in_chain(pf.parent) or pf.is_symlink(): raise ValueError(f"输出文件存在符号链接: {pf}")
     if my_uid is not None and pf.parent.exists():
         st_p = pf.parent.lstat()
-        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0:
-            raise ValueError("输出文件父目录属主或权限异常")
+        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0: raise ValueError("输出文件父目录属主或权限异常")
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(dir=str(pf.parent), prefix=f".{pf.name}.", suffix=".tmp", delete=False) as tf:
             tmp_path = tf.name
-            if os.name == "posix":
-                os.chmod(tmp_path, 0o600)
+            if os.name == "posix": os.chmod(tmp_path, 0o600)
             tf.write(text.encode("utf-8"))
-        os.replace(tmp_path, pf)
-        tmp_path = None
+        os.replace(tmp_path, pf); tmp_path = None
     finally:
         if tmp_path:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-
+            with contextlib.suppress(OSError): os.unlink(tmp_path)
 
 def detect_available_ram_gb(proc_meminfo="/proc/meminfo", cgroup_v2_dir="/sys/fs/cgroup", cgroup_v1_dir="/sys/fs/cgroup/memory"):
     """读取宿主可用内存并按 cgroup v1/v2 上限钳位，防止容器虚报总内存。"""
     avail_b = total_b = 0
     with contextlib.suppress(OSError):
         for ln in Path(proc_meminfo).read_text(encoding="ascii", errors="ignore").splitlines():
-            if ln.startswith("MemAvailable:"):
-                avail_b = int(ln.split()[1]) * 1024
-            elif ln.startswith("MemTotal:"):
-                total_b = int(ln.split()[1]) * 1024
-    if avail_b <= 0:
-        avail_b = total_b
-    for max_p, cur_p in (
-        (Path(cgroup_v2_dir) / "memory.max", Path(cgroup_v2_dir) / "memory.current"),
-        (Path(cgroup_v1_dir) / "memory.limit_in_bytes", Path(cgroup_v1_dir) / "memory.usage_in_bytes"),
-    ):
+            if ln.startswith("MemAvailable:"): avail_b = int(ln.split()[1]) * 1024
+            elif ln.startswith("MemTotal:"): total_b = int(ln.split()[1]) * 1024
+    if avail_b <= 0: avail_b = total_b
+    for max_p, cur_p in ((Path(cgroup_v2_dir) / "memory.max", Path(cgroup_v2_dir) / "memory.current"), (Path(cgroup_v1_dir) / "memory.limit_in_bytes", Path(cgroup_v1_dir) / "memory.usage_in_bytes")):
         with contextlib.suppress(OSError, ValueError):
             if max_p.is_file() and cur_p.is_file() and (raw_max := max_p.read_text(encoding="ascii", errors="ignore").strip()).isdigit():
                 lim, cur = int(raw_max), int(cur_p.read_text(encoding="ascii", errors="ignore").strip())
@@ -63,71 +48,82 @@ def detect_available_ram_gb(proc_meminfo="/proc/meminfo", cgroup_v2_dir="/sys/fs
                     break
     return round(avail_b / (1024 ** 3), 2) if avail_b > 0 else 0.0
 
-
 def detect_gpu_vram_gb():
     """读取本机主 NVIDIA 显卡总显存（GiB），无卡或探测失败返回 0.0。"""
     with contextlib.suppress(Exception):
         res = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=8, check=False)
         for ln in (res.stdout or "").splitlines():
             tok = ln.strip().split(",")[0].strip()
-            if tok.replace(".", "", 1).isdigit():
-                mib = float(tok)
-                if mib > 0:
-                    return round(mib / 1024.0, 2)
+            if tok.replace(".", "", 1).isdigit() and (mib := float(tok)) > 0: return round(mib / 1024.0, 2)
     return 0.0
-
 
 def decide_low_ram(low_ram_mode, avail_ram_gb, min_ram_gb=0.0, low_ram_min_gb=0.0):
     """依据模式与真实可用系统内存裁决专家策略：True 使用低内存策略，False 使用常规常驻。"""
     mode = (low_ram_mode or "auto").strip().lower()
-    if mode == "on":
-        return True
-    if mode == "off":
-        return False
+    if mode == "on": return True
+    if mode == "off": return False
     return bool(avail_ram_gb > 0 and min_ram_gb > 0 and avail_ram_gb < min_ram_gb)
-
 
 def _call_with_accepted_kwargs(fn, candidate_kwargs):
     params = inspect.signature(fn).parameters
     accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     return fn(**{k: v for k, v in candidate_kwargs.items() if v is not None and (accepts_var or k in params)})
 
+def _verify_q4_lite_pack_bf16(pack_dir):
+    """核验 q4_lite 索引包包含 dense.bin 与 hc_attn_up.weight 驻留 BF16 条目（index kind=4）。"""
+    if pack_dir is None or not (idx_f := Path(pack_dir) / "index.txt").is_file(): return True
+    dense_f = Path(pack_dir) / "dense.bin"
+    if not dense_f.is_file() or dense_f.stat().st_size <= 0: return False
+    seen_hc_up = False
+    for ln in idx_f.read_text(encoding="utf-8", errors="ignore").splitlines():
+        cols = ln.split()
+        if len(cols) >= 3 and cols[0].endswith(".hc_attn_up.weight"):
+            seen_hc_up = True
+            if cols[2] != "4": return False
+    return seen_hc_up
 
-def _run_iq_pack(ctrl_dir, model_dir, main_file, variant, use_low_ram=False, extra_experts_bin=False, extra_flags=()):
+def _run_iq_pack(ctrl_dir, model_dir, main_file, variant, use_low_ram=False, extra_experts_bin=False, extra_flags=(), force_repack=False):
     iq_pack = ctrl_dir / "tools" / "iq_pack.py"
-    if not iq_pack.is_file():
-        return None
+    if not iq_pack.is_file(): return None
     tag = re.sub(r"[^a-z0-9._-]+", "_", (variant or "default").lower()).strip("_") or "default"
     pack_dir = Path(model_dir) / f".strata_pack_{tag}"
-    if pack_dir.is_symlink():
-        raise ValueError(f"Strata 索引目录存在非法符号链接: {pack_dir}")
+    if pack_dir.is_symlink(): raise ValueError(f"Strata 索引目录存在非法符号链接: {pack_dir}")
     pack_dir.mkdir(mode=0o700, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(pack_dir, 0o700)
+    if os.name == "posix": os.chmod(pack_dir, 0o700)
     flags = [str(f) for f in (extra_flags or ()) if f]
+    if force_repack:
+        for fn in ("native_experts.txt", "index.txt", "dense.bin"):
+            with contextlib.suppress(OSError): (pack_dir / fn).unlink()
     if not (pack_dir / "native_experts.txt").is_file() or not (pack_dir / "tokenizer" / "vocab.json").is_file():
         subprocess.run([sys.executable, str(iq_pack), "--gguf", main_file, "--out", str(pack_dir), *flags], check=True)
     if extra_experts_bin and use_low_ram and not (pack_dir / "experts.bin").is_file():
         subprocess.run([sys.executable, str(iq_pack), "--gguf", main_file, "--out", str(pack_dir), "--experts-bin", *flags], check=True)
     return pack_dir
 
-
 def _run_qwen4_split_gguf(ctrl_dir, model_dir, main_file, variant):
-    """仅在直连原生不可用时调用控制包 qwen4_split_gguf.py 生成单文件 trunk40 视图（严格文件输出路径，绝不传非法 --ple-gguf）。"""
     split_tool = ctrl_dir / "tools" / "qwen4_split_gguf.py"
-    if not split_tool.is_file():
-        return None
+    if not split_tool.is_file(): return None
     tag = re.sub(r"[^a-z0-9._-]+", "_", (variant or "default").lower()).strip("_") or "default"
-    trunk_file = Path(model_dir) / f".strata_trunk40_{tag}.gguf"
-    if trunk_file.is_symlink():
-        raise ValueError(f"Strata Qwen4 主干视图存在非法符号链接: {trunk_file}")
-    done_flag = Path(model_dir) / f".strata_trunk40_{tag}.done"
+    trunk_file, done_flag = Path(model_dir) / f".strata_trunk40_{tag}.gguf", Path(model_dir) / f".strata_trunk40_{tag}.done"
+    if trunk_file.is_symlink(): raise ValueError(f"Strata Qwen4 主干视图存在非法符号链接: {trunk_file}")
     if not done_flag.is_file() or not trunk_file.is_file():
-        print(f"[Strata 预处理] 分片元数据需兼容拆分，正在运行 qwen4_split_gguf.py -> {trunk_file.name}...", flush=True)
+        print(f"[Strata 预处理] 分片需兼容拆分 -> {trunk_file.name}...", flush=True)
         subprocess.run([sys.executable, str(split_tool), "--gguf", main_file, "--out", str(trunk_file)], check=True)
         _write_file_atomic(done_flag, "ok\n", my_uid=os.getuid() if hasattr(os, "getuid") else None)
     return str(trunk_file)
 
+def _validate_native_iq_args(args, family):
+    toks = [str(a) for a in (args or ())]
+    if "--pack" not in toks or "--native" not in toks:
+        return
+    val = lambda f: toks[toks.index(f) + 1].strip() if f in toks and toks.index(f) + 1 < len(toks) else ""
+    if not val("--native") or val("--native").startswith("--"):
+        raise ValueError(f"Strata native IQ 索引包（{family}）缺少有效 --native 权重路径")
+    raw_spec, raw_prefill = val("--spec"), val("--prefill").lower()
+    if not raw_spec.isdigit() or int(raw_spec) < 2:
+        raise ValueError(f"Strata native IQ 索引包（{family}）必须提供 --spec T（T >= 2），实际: {raw_spec!r}")
+    if raw_prefill != "auto" and (not raw_prefill.isdigit() or int(raw_prefill) <= 0):
+        raise ValueError(f"Strata native IQ 索引包（{family}）缺少合法 --prefill（auto 或正整数），实际: {raw_prefill!r}")
 
 def _build_q4_lite_profile(install_meta, manifest, cfg):
     """按 Strata v0.2.47 原厂 qwen4_family 契约生成 Qwen4-35B-A3B q4_lite profile.json（CUDA 优先直连原生零复制，兼容拆分兜底与 .strata 包）。"""
@@ -138,6 +134,8 @@ def _build_q4_lite_profile(install_meta, manifest, cfg):
     kv = raw_kv if raw_kv in ("int8", "fp16") else ("fp16" if raw_kv == "bf16" else "int8")
     spec_mode = (cfg.get("spec_mode") or "auto").strip().lower()
     spec_enabled = spec_mode != "off"
+    if not is_strata_pkg and not spec_enabled:
+        raise ValueError("Strata native IQ 索引包（q4_lite）受引擎契约限制必须提供 --spec >= 2，不支持 spec_mode=off（不会静默开启）")
     vram_gb, avail_ram = detect_gpu_vram_gb(), float(cfg.get("avail_ram_gb") or 0.0)
     shards = [str((Path(model_dir) / rf).resolve()) for rf in (manifest.get("files") or []) if (Path(model_dir) / rf).is_file() and rf.lower().endswith(".gguf") and not DRAFT_RE.search(rf) and not VISION_RE.search(rf) and not EXCLUDE_MAIN_RE.search(rf)]
     ple_file = next((s for s in reversed(shards) if s != main_file), "") if (not is_strata_pkg and len(shards) >= 2) else ""
@@ -153,6 +151,11 @@ def _build_q4_lite_profile(install_meta, manifest, cfg):
         pack_flags = ("--compat-bf16", "--direct-native") if direct_native else ("--compat-bf16",)
         print(f"[Strata 预处理] Qwen4 q4_lite 索引（direct_native={direct_native}）...", flush=True)
         pack_dir = _run_iq_pack(ctrl_dir, model_dir, trunk_file, cfg["variant"], False, extra_experts_bin=False, extra_flags=pack_flags)
+        if not _verify_q4_lite_pack_bf16(pack_dir):
+            print("[Strata 预处理] 检测到旧索引缺少驻留 BF16 hc_attn_up.weight 或 dense.bin 异常，自动重建索引...", flush=True)
+            pack_dir = _run_iq_pack(ctrl_dir, model_dir, trunk_file, cfg["variant"], False, extra_experts_bin=False, extra_flags=pack_flags, force_repack=True)
+            if not _verify_q4_lite_pack_bf16(pack_dir):
+                raise RuntimeError("Strata q4_lite 索引包缺少驻留 BF16 hc_attn_up.weight（index kind=4）或 dense.bin 为空，已阻断启动避免推理 prefill 400 崩溃")
     exp_prof_file = ""
     if not is_strata_pkg:
         prof_path = Path(model_dir) / getattr(q4f, "GGUF_PROFILE_FILE", "expert-profile-40x256.bin")
@@ -174,15 +177,6 @@ def _build_q4_lite_profile(install_meta, manifest, cfg):
                 "parallel": cfg.get("parallel", 1), "direct_native": direct_native,
             }.items() if k in inspect.signature(fn).parameters}
             args = [str(x) for x in fn(trunk_file, ple_file, **kw)]
-            if not spec_enabled:
-                out_args, idx = [], 0
-                while idx < len(args):
-                    if args[idx] in ("--spec", "--spec-min-p", "--spec-long-ctx"):
-                        idx += 2 if idx + 1 < len(args) and not args[idx + 1].startswith("--") else 1
-                        continue
-                    out_args.append(args[idx])
-                    idx += 1
-                args = out_args
     if not args:
         if is_strata_pkg:
             args = ["--model", main_file, "--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512", "--kv", kv, "--max-context", str(cfg["ctx_size"])]
@@ -199,14 +193,20 @@ def _build_q4_lite_profile(install_meta, manifest, cfg):
             args.extend(["--spec", "2"])
     if cfg["use_low_ram"] and "--mmap-experts" not in args:
         args.append("--mmap-experts")
+    _validate_native_iq_args(args, "q4_lite")
     tok_dir = str(pack_dir / "tokenizer") if (pack_dir is not None and ((pack_dir / "tokenizer" / "vocab.json").is_file() or (pack_dir / "tokenizer" / "tokenizer.json").is_file())) else manifest["tokenizer"]
-    return {
+    profile = {
         "exe": install_meta["engine_bin"], "args": args, "cwd": model_dir, "tokenizer": tok_dir,
         "model_name": cfg["alias"], "arch": getattr(q4f, "ARCH", "qwen4exp_q4_lite") if q4f else "qwen4exp_q4_lite",
         "log": cfg["engine_log"], "lib_dirs": [install_meta["engine_dir"]], "port": int(cfg["port"]),
         "drafting": "off", "family": getattr(q4f, "FAMILY", "qwen4-35b-a3b") if q4f else "qwen4-35b-a3b",
         "backend": "cuda",
     }
+    # 依据上游 Niko1221/Strata@v0.2.47（generate.cpp:6804/7838 与 prefill.cpp:6920/12362/13987）：
+    # GGUF 含 Q8_0 hc_* 且直连合并张量时，自动开启 STRATA_HC_Q8=1 会单边跳过 hc_attn_up BF16 加载致批量 prefill 400 崩溃，须显式设 STRATA_HC_Q8=0 保留驻留 BF16。
+    if not is_strata_pkg:
+        profile["env"] = {"STRATA_HC_Q8": "0"}
+    return profile
 
 
 def _build_nemochonk_profile(install_meta, manifest, cfg):
@@ -261,8 +261,9 @@ def _build_qwen38_profile(install_meta, manifest, cfg):
     cand_mtp = (manifest.get("mtp_dir") or "").strip() or str(Path(model_dir) / "strata" / "rt")
     has_mtp_dir = bool(cand_mtp and (Path(cand_mtp) / "dense.bin").is_file())
     spec_mode = (cfg.get("spec_mode") or "auto").strip().lower()
-    spec_enabled = spec_mode != "off"
-    use_mtp = bool(spec_enabled and has_mtp_dir and spec_mode != "dflash2")
+    if spec_mode == "off":
+        raise ValueError("Strata native IQ 索引包（qwen38）受引擎契约限制必须提供 --spec >= 2，不支持 spec_mode=off（不会静默开启）")
+    use_mtp = bool(has_mtp_dir and spec_mode != "dflash2")
     pack_dir = _run_iq_pack(ctrl_dir, model_dir, main_file, cfg["variant"], cfg["use_low_ram"], extra_experts_bin=True) if str(ctrl_dir) else None
     shards = [str((Path(model_dir) / rf).resolve()) for rf in (manifest.get("files") or []) if (Path(model_dir) / rf).is_file() and rf.lower().endswith(".gguf") and not DRAFT_RE.search(rf) and not VISION_RE.search(rf) and not EXCLUDE_MAIN_RE.search(rf)]
     ple_file = next((s for s in reversed(shards) if s != main_file), "") if len(shards) == 2 else ""
@@ -273,25 +274,16 @@ def _build_qwen38_profile(install_meta, manifest, cfg):
     if str(ctrl_dir) and exp_prof.is_file():
         args.extend(["--expert-profile", str(exp_prof)])
     args.extend(["--expert-cache", "auto", "--prefill", "auto"])
-    # 仅在未关闭投机解码时启用草稿或文本前瞻；切 spec_mode=off 时彻底不传 --mtp / --spec / --spec-min-p
     if use_mtp:
         args.extend(["--mtp", str(Path(cand_mtp).resolve()), "--spec", "4", "--spec-min-p", "0.5"])
-    elif spec_enabled:
+    else:
         args.extend(["--spec", "4", "--spec-min-p", "0.5"])
     if cfg["ctx_size"] > 0:
         args.extend(["--max-context", str(cfg["ctx_size"])])
-    # qwen4exp 引擎仅原生支持 int8/fp16，将历史残留 q8_0/q4_0/bf16 安全映射防拒收报错
+    _validate_native_iq_args(args, "qwen38")
     raw_kv = (cfg["kv_cache_type"] or "").strip().lower()
-    if raw_kv in ("int8", "fp16"):
-        kv = raw_kv
-    elif raw_kv in ("q8_0", "q4_0", "fp8", "k8v4"):
-        kv = "int8"
-    elif raw_kv == "bf16":
-        kv = "fp16"
-    else:
-        kv = "int8" if cfg["ctx_size"] > 8192 else "fp16"
-    args.extend(["--kv", kv])
-    args.append("--mmap-experts" if cfg["use_low_ram"] else "--resident-experts")
+    kv = raw_kv if raw_kv in ("int8", "fp16") else ("int8" if raw_kv in ("q8_0", "q4_0", "fp8", "k8v4") else ("fp16" if raw_kv == "bf16" else ("int8" if cfg["ctx_size"] > 8192 else "fp16")))
+    args.extend(["--kv", kv, "--mmap-experts" if cfg["use_low_ram"] else "--resident-experts"])
     tok_dir = str(pack_dir / "tokenizer") if (pack_dir is not None and (pack_dir / "tokenizer" / "vocab.json").is_file()) else manifest["tokenizer"]
     drafting_val = "mtp" if use_mtp else "off"
     return {

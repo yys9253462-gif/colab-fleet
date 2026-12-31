@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal } from "lucide-vue-next";
+import { CHAT_MAX_TOKENS_MAX, CHAT_MAX_TOKENS_MIN, validateMaxTokensInput } from "./chatReply";
 
 defineProps<{
   streaming: boolean;
@@ -25,6 +26,10 @@ const ROLE_PRESETS = [
 const hasCustomParams = computed(() =>
   [temperatureInput.value, topPInput.value, maxTokensInput.value].some((value) => value !== "")
 );
+const maxTokensError = computed(() => {
+  const res = validateMaxTokensInput(maxTokensInput.value);
+  return res.ok ? "" : res.error;
+});
 const activePresetKey = computed(() => {
   const cur = systemPrompt.value.trim();
   const matched = ROLE_PRESETS.find((p) => p.prompt === cur);
@@ -121,13 +126,25 @@ function resetNeutralParams(): void {
           <input
             v-model="maxTokensInput"
             type="number"
-            min="1"
-            max="131072"
+            inputmode="numeric"
+            step="1"
+            :min="CHAT_MAX_TOKENS_MIN"
+            :max="CHAT_MAX_TOKENS_MAX"
+            :aria-invalid="Boolean(maxTokensError)"
             placeholder="不截断"
             class="nexus-input num-tabular min-w-0 px-2"
+            :class="maxTokensError ? 'border-rose-500/70 focus:border-rose-500' : ''"
           />
         </label>
       </div>
+      <p
+        v-if="maxTokensError"
+        role="alert"
+        data-testid="max-tokens-error"
+        class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-rose-700 dark:text-rose-300"
+      >
+        {{ maxTokensError }}
+      </p>
 
       <div class="space-y-2">
         <span class="block font-medium text-nexus-secondary">系统指令</span>

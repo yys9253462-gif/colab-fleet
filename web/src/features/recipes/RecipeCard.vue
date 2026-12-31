@@ -37,6 +37,7 @@ const props = defineProps<{
   fitLabel: string;
   referenceVramGb?: number;
   runningCount?: number;
+  startingCount?: number;
   starred?: boolean;
   compared?: boolean;
   compareFull?: boolean;
@@ -50,6 +51,7 @@ const emit = defineEmits<{
   (e: "export", rec: RecipeOut): void;
   (e: "deploy", rec: RecipeOut): void;
   (e: "open-running", rec: RecipeOut): void;
+  (e: "open-progress", rec: RecipeOut): void;
   (e: "pick-capability", keyword: string): void;
   (e: "race", rec: RecipeOut): void;
   (e: "edit", rec: RecipeOut): void;
@@ -262,12 +264,34 @@ const vramBarClass = computed(() => {
       <button
         v-if="(runningCount || 0) > 0"
         type="button"
-        title="该模型已有在线实例运行中，点击直达体验避免重复部署"
+        data-testid="recipe-running-experience-btn"
+        title="该模型已有就绪在线实例运行中，点击直达体验避免重复部署"
         class="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-300"
         @click="emit('open-running', recipe)"
       >
         运行中{{ (runningCount || 0) > 1 ? ` ×${runningCount}` : "" }} · 去体验
         <ArrowRight class="h-3 w-3" />
+      </button>
+      <button
+        v-else-if="(startingCount || 0) > 0"
+        type="button"
+        data-testid="recipe-starting-progress-btn"
+        title="该模型正在拉取权重或加载中，尚未就绪推理，点击查看部署进度"
+        class="inline-flex items-center gap-1 rounded-md bg-amber-500/12 px-2 py-1 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+        @click="emit('open-progress', recipe)"
+      >
+        启动中 / 加载中{{ (startingCount || 0) > 1 ? ` ×${startingCount}` : "" }} · 查看进度
+        <ArrowRight class="h-3 w-3" />
+      </button>
+      <button
+        v-if="(runningCount || 0) > 0 && (startingCount || 0) > 0"
+        type="button"
+        data-testid="recipe-extra-starting-btn"
+        title="该配方另有正在部署启动中的实例，点击查看进度"
+        class="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+        @click="emit('open-progress', recipe)"
+      >
+        另有 {{ startingCount }} 个启动中
       </button>
     </div>
 

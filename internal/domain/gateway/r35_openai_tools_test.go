@@ -214,9 +214,9 @@ func TestR35OpenAIHistoryMessagesRepair(t *testing.T) {
 	// [2] assistant（旧版 function_call 升级为 tool_calls，content=""）
 	// [3] tool（legacy_fn，tool_call_id 与 [2] 一致，content 为 JSON 字符串）
 	// [4] assistant（3 个 tool_calls：c_first、自动补的 id、c_null_str，arguments 均规范为合法 JSON 对象串）
-	// [5] tool（补齐的 tool_b 回执，匹配第 2 个调用且在 [6] 前按序对齐）
-	// [6] tool（c_null_str 回执，匹配第 3 个调用）
-	// [7] tool（缺失的 c_first 自动补齐取消占位回执）
+	// [5] tool（缺失的 c_first 严格在原 0 号槽位自动补齐取消占位回执，符合议题 #32 原序对齐契约）
+	// [6] tool（补齐的 tool_b 回执，原位匹配第 2 个调用）
+	// [7] tool（c_null_str 回执，原位匹配第 3 个调用）
 	// [8] user（继续下一步）
 	if len(msgs) != 9 {
 		t.Fatalf("期望修复后 9 条消息，实际 %d 条: %+v", len(msgs), msgs)
@@ -249,18 +249,18 @@ func TestR35OpenAIHistoryMessagesRepair(t *testing.T) {
 	if tc4c["id"] != "c_null_str" || tc4c["type"] != "function" || tc4c["function"].(map[string]any)["arguments"] != "{}" {
 		t.Fatalf("历史字面量 null 字符串参数未归一为空对象: %+v", tc4c)
 	}
-	// 确认回执按序对齐：tool_b 配对 tc4b.id 并展平、c_null_str 配对、悬空的 c_first 自动补齐取消占位。
+	// 确认回执严格按前序 assistant.tool_calls 原序对齐：c_first 原位补齐取消占位、tool_b 配对 tc4b.id 并展平、c_null_str 配对。
 	m5 := msgs[5].(map[string]any)
 	m6 := msgs[6].(map[string]any)
 	m7 := msgs[7].(map[string]any)
-	if m5["role"] != "tool" || m5["tool_call_id"] != tc4b["id"] || m5["content"] != "结果B" {
-		t.Fatalf("缺失 tool_call_id 的 tool 回执未按 name 回填并展平: %+v", m5)
+	if m5["role"] != "tool" || m5["tool_call_id"] != "c_first" || !strings.Contains(m5["content"].(string), "已取消") {
+		t.Fatalf("悬空 tool_call 未在原 0 号槽位自动补齐取消占位回执: %+v", m5)
 	}
-	if m6["role"] != "tool" || m6["tool_call_id"] != "c_null_str" || m6["content"] != "结果C" {
-		t.Fatalf("c_null_str 回执配对异常: %+v", m6)
+	if m6["role"] != "tool" || m6["tool_call_id"] != tc4b["id"] || m6["content"] != "结果B" {
+		t.Fatalf("缺失 tool_call_id 的 tool 回执未按 name 回填并展平: %+v", m6)
 	}
-	if m7["role"] != "tool" || m7["tool_call_id"] != "c_first" || !strings.Contains(m7["content"].(string), "已取消") {
-		t.Fatalf("悬空 tool_call 未自动补齐取消占位回执: %+v", m7)
+	if m7["role"] != "tool" || m7["tool_call_id"] != "c_null_str" || m7["content"] != "结果C" {
+		t.Fatalf("c_null_str 回执配对异常: %+v", m7)
 	}
 }
 

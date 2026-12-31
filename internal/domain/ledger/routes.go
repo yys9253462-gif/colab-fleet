@@ -422,6 +422,9 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, export.filename))
 		w.Header().Set("X-Nexus-Exported-Rows", strconv.Itoa(export.exported))
 		w.Header().Set("X-Nexus-Matched-Rows", strconv.Itoa(export.matched))
+		if export.accountingBasis != "" {
+			w.Header().Set("X-Nexus-Accounting-Basis", export.accountingBasis)
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)

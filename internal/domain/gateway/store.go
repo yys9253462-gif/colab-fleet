@@ -234,6 +234,7 @@ type Service struct {
 	sharedRateLastWarn  atomic.Int64
 	rpmWindows          map[string][]time.Time
 	rpmLastSweep        time.Time
+	rpmNowFn            func() time.Time // 仅供离线时钟可控的滑动窗口对照回归使用；生产为空默认 time.Now()
 
 	lastUsedMu    sync.Mutex
 	lastUsedAt    map[string]time.Time

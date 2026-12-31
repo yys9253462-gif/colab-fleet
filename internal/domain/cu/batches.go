@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -79,6 +80,88 @@ func EstimateInflightCU(lastObservedAt string, burnRate float64, now time.Time) 
 		elapsed = 2 * time.Hour
 	}
 	return Round(elapsed.Hours() * rate)
+}
+
+// InflightNode 表示账号下单张正在计费（或尚未确认停机）的云端卡，用于逐卡核算上次官方观测至今的在途消耗。
+type InflightNode struct {
+	ID               string
+	CUPerHour        float64
+	RuntimeStartedAt string
+	CreatedAt        string
+}
+
+// ResolveNodeBillingStart 解析单张云端卡的计费起算时间，并标记该起点是否为可靠已知的开卡时刻：
+// 1）优先采用云端官方回执确认的 runtime_started_at（允许 1 分钟时钟容差，且不晚于本地建档时间 + 1 分钟）；
+// 2）其次对本站精确建档节点（node-race-* / node-adopt-*）采用本地 created_at；
+// 3）其余外部同步/游离发现节点仅返回本地建档时间且 exact=false。
+func ResolveNodeBillingStart(n InflightNode, now time.Time) (start time.Time, exact bool) {
+	nowUTC := now.UTC()
+	createdAt, hasCreated := core.ParseUTCTimestamp(n.CreatedAt)
+	if rtAt, ok := core.ParseUTCTimestamp(n.RuntimeStartedAt); ok {
+		if !rtAt.After(nowUTC.Add(time.Minute)) && (!hasCreated || !rtAt.After(createdAt.Add(time.Minute))) {
+			if rtAt.After(nowUTC) {
+				rtAt = nowUTC
+			}
+			return rtAt, true
+		}
+	}
+	if !hasCreated {
+		return time.Time{}, false
+	}
+	if createdAt.After(nowUTC) {
+		createdAt = nowUTC
+	}
+	if strings.HasPrefix(n.ID, "node-race-") || strings.HasPrefix(n.ID, "node-adopt-") {
+		return createdAt, true
+	}
+	return createdAt, false
+}
+
+// EstimateNodesInflightCU 逐卡汇总上次官方余额观测至今的在途未出账消耗（单卡在途窗口均受 2 小时上限保护）：
+// - 对拥有可靠起算时刻的云端卡，起算点取 max(上次官方观测时刻, 开卡起算时刻, 当前时刻-2小时)；
+// - 对在上次观测前即已建档的存量云端卡，起算点取 max(上次官方观测时刻, 当前时刻-2小时)；
+// - 对在上次观测之后才被外部发现且缺少官方开卡时间的云端卡（起点不明），返回 hasUnknownStart=true，
+//   同时仍按保守窗口 max(上次官方观测时刻, 当前时刻-2小时) 计入估算值，避免盲目乐观或将旧时段误扣给已知新卡。
+func EstimateNodesInflightCU(lastObservedAt string, nodes []InflightNode, now time.Time) (inflight float64, hasUnknownStart bool) {
+	obsAt, ok := core.ParseUTCTimestamp(lastObservedAt)
+	if !ok {
+		return 0, false
+	}
+	nowUTC := now.UTC()
+	if !nowUTC.After(obsAt) {
+		return 0, false
+	}
+	windowFloor := nowUTC.Add(-2 * time.Hour)
+	baseStart := obsAt
+	if windowFloor.After(baseStart) {
+		baseStart = windowFloor
+	}
+
+	var total float64
+	for _, n := range nodes {
+		rate := Round(n.CUPerHour)
+		if rate <= 0 {
+			continue
+		}
+		nodeStart, exact := ResolveNodeBillingStart(n, nowUTC)
+		effectiveStart := baseStart
+		switch {
+		case exact:
+			if nodeStart.After(effectiveStart) {
+				effectiveStart = nodeStart
+			}
+		case !nodeStart.IsZero() && !nodeStart.After(obsAt):
+			// 上次官方余额观测前已存在的卡，观测前的消耗已反映在官方余额中，本次窗口从 baseStart 起算无歧义。
+		default:
+			// 上次官方观测之后才被发现且缺乏官方/精确开卡时刻，真实开卡起点不明。
+			hasUnknownStart = true
+		}
+		elapsed := nowUTC.Sub(effectiveStart)
+		if elapsed > 0 {
+			total += elapsed.Hours() * rate
+		}
+	}
+	return Round(total), hasUnknownStart
 }
 
 // RunwayHoursWithBatches 结合 90 天批次到期硬截断与在途消耗估算，模拟账号或单卡按 burnRatePerHour 持续运行的真实可用时长（小时）。

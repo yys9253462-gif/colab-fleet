@@ -31,6 +31,7 @@ export STRATA_UPDATE_CHECK="0"
 export STRATA_NO_ACQUIRE="1"
 export STRATA_BIND="127.0.0.1"
 export STRATA_RESIDENT_PIN="0"
+if [ "${NEXUS_STRATA_FAMILY:-}" = "q4_lite" ]; then export STRATA_HC_Q8="${STRATA_HC_Q8:-0}"; fi
 
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
@@ -56,6 +57,7 @@ export STRATA_UPDATE_CHECK="0"
 export STRATA_NO_ACQUIRE="1"
 export STRATA_BIND="127.0.0.1"
 export STRATA_RESIDENT_PIN="0"
+if [ "${NEXUS_STRATA_FAMILY:-}" = "q4_lite" ]; then export STRATA_HC_Q8="${STRATA_HC_Q8:-0}"; fi
 if [ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]; then export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"; else export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-0}"; fi
 export HF_HUB_DOWNLOAD_TIMEOUT="60" HF_HUB_ETAG_TIMEOUT="15"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
@@ -69,7 +71,61 @@ export NEXUS_STRATA_MANIFEST_FILE="${NEXUS_RUN_DIR}/nexus_strata_manifest_${NEXU
 export NEXUS_STRATA_PROFILE_FILE="${NEXUS_RUN_DIR}/nexus_strata_profile_${NEXUS_STRATA_PORT}.json"
 export NEXUS_STRATA_ENGINE_LOG="${NEXUS_RUN_DIR}/nexus_strata_engine_${NEXUS_STRATA_PORT}.log"
 READY_FILE="${NEXUS_RUN_DIR}/nexus_strata_ready_${NEXUS_STRATA_PORT}.json"
-rm -f -- "$NEXUS_STRATA_INSTALL_META" "$NEXUS_STRATA_PATH_FILE" "$NEXUS_STRATA_MANIFEST_FILE" "$NEXUS_STRATA_PROFILE_FILE" "$READY_FILE"
+ATTEMPT_FILE="${NEXUS_RUN_DIR}/nexus_strata_attempt_${NEXUS_STRATA_PORT}.txt"
+STAGE_FILE="${NEXUS_RUN_DIR}/nexus_strata_stage_${NEXUS_STRATA_PORT}.txt"
+EXIT_FILE="${NEXUS_RUN_DIR}/nexus_strata_exit_${NEXUS_STRATA_PORT}.txt"
+NEXUS_ATTEMPT_ID="$(date -u +%Y%m%dT%H%M%SZ)_$$"
+NEXUS_STRATA_STAGE="1_install"
+_NEXUS_EXIT_WRITTEN=0
+_NEXUS_TERM_SIG=""
+_SRV_PID=""
+rm -f -- "$NEXUS_STRATA_INSTALL_META" "$NEXUS_STRATA_PATH_FILE" "$NEXUS_STRATA_MANIFEST_FILE" "$NEXUS_STRATA_PROFILE_FILE" "$READY_FILE" "$NEXUS_STRATA_ENGINE_LOG" "$EXIT_FILE" "$STAGE_FILE" "$ATTEMPT_FILE"
+printf '%s\n' "$NEXUS_ATTEMPT_ID" > "$ATTEMPT_FILE"
+printf '%s\n' "$NEXUS_STRATA_STAGE" > "$STAGE_FILE"
+echo "[星穹尝试] attempt_id=${NEXUS_ATTEMPT_ID} family=${NEXUS_STRATA_FAMILY} port=${NEXUS_STRATA_PORT}"
+
+_nexus_set_stage() {
+  NEXUS_STRATA_STAGE="$1"
+  printf '%s\n' "$1" > "$STAGE_FILE" 2>/dev/null || true
+}
+_nexus_read_cgroup_oom() {
+  _cg_oom="unknown"; _cg_kill="unknown"
+  if [ -r /sys/fs/cgroup/memory.events ]; then
+    _cg_oom="$(awk '$1=="oom"{print $2}' /sys/fs/cgroup/memory.events 2>/dev/null || echo unknown)"
+    _cg_kill="$(awk '$1=="oom_kill"{print $2}' /sys/fs/cgroup/memory.events 2>/dev/null || echo unknown)"
+  elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then
+    _cg_kill="$(awk '$1=="oom_kill"{print $2}' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null || echo unknown)"
+    _cg_oom="$_cg_kill"
+  fi
+  [ -n "${_cg_oom:-}" ] || _cg_oom="unknown"
+  [ -n "${_cg_kill:-}" ] || _cg_kill="unknown"
+}
+_nexus_record_strata_exit() {
+  [ "$_NEXUS_EXIT_WRITTEN" = "1" ] && return 0
+  _NEXUS_EXIT_WRITTEN=1
+  _rc="${1:-1}"
+  _sig="none"
+  if [ -n "${_NEXUS_TERM_SIG:-}" ]; then
+    _sig="$_NEXUS_TERM_SIG"
+  elif [ "$_rc" -gt 128 ] 2>/dev/null; then
+    _sig="SIG$((_rc - 128))"
+  fi
+  _ready_ok="0"; [ -f "$READY_FILE" ] && _ready_ok="1"
+  _nexus_read_cgroup_oom
+  _tmp_exit="${EXIT_FILE}.tmp.$$"
+  {
+    printf 'attempt_id=%s\n' "$NEXUS_ATTEMPT_ID"
+    printf 'stage=%s\n' "$NEXUS_STRATA_STAGE"
+    printf 'exit_code=%s\n' "$_rc"
+    printf 'signal=%s\n' "$_sig"
+    printf 'ready=%s\n' "$_ready_ok"
+    printf 'cgroup_oom=%s\n' "$_cg_oom"
+    printf 'cgroup_oom_kill=%s\n' "$_cg_kill"
+  } > "$_tmp_exit" 2>/dev/null && mv -f "$_tmp_exit" "$EXIT_FILE" 2>/dev/null || rm -f "$_tmp_exit" 2>/dev/null || true
+  if [ "$_rc" != "0" ]; then
+    echo "[星穹退出] attempt_id=${NEXUS_ATTEMPT_ID} stage=${NEXUS_STRATA_STAGE} exit_code=${_rc} signal=${_sig} ready=${_ready_ok} cgroup_oom=${_cg_oom} cgroup_oom_kill=${_cg_kill}"
+  fi
+}
 
 echo "[阶段 1/4] 正在校验驱动并按锁定版本安装 Strata 控制台与 ${NEXUS_STRATA_FAMILY} 引擎..."
 _st_lock="${NEXUS_RUN_DIR}/.nexus_strata_launcher.lock"
@@ -79,12 +135,14 @@ if [ -L "$_st_lock" ] || { [ -e "$_st_lock" ] && { [ ! -f "$_st_lock" ] || [ ! -
 fi
 _st_lock_fd_open=0
 _nexus_st_unlock() {
+  _trap_rc=$?
   if [ "$_st_lock_fd_open" = "1" ]; then
     flock -u 8 2>/dev/null || true
     exec 8>&- 2>/dev/null || true
     _st_lock_fd_open=0
   fi
   rm -f -- "${_RES_PY:-}" "${_PROF_PY:-}" 2>/dev/null || true
+  _nexus_record_strata_exit "$_trap_rc"
 }
 trap _nexus_st_unlock EXIT
 if command -v flock >/dev/null 2>&1; then
@@ -117,6 +175,7 @@ if [ -z "${STRATA_BIN:-}" ] || [ ! -x "$STRATA_BIN" ] || [ -z "${CTRL_PYTHON:-}"
   exit 1
 fi
 
+_nexus_set_stage "2_download"
 echo "[阶段 2/4] 正在准备下载加速组件并拉取主权重与伴生文件..."
 python3 -c "import huggingface_hub" >/dev/null 2>&1 || python3 -m pip install --disable-pip-version-check --no-input --prefer-binary --timeout 60 -q huggingface_hub || true
 if ! python3 -c "import hf_transfer" >/dev/null 2>&1; then
@@ -140,6 +199,7 @@ if [ -z "$LOCAL_MODEL_DIR" ] || [ ! -d "$LOCAL_MODEL_DIR" ]; then
   exit 1
 fi
 
+_nexus_set_stage "3_profile_plan"
 echo "[阶段 3/4] 正在生成 profile.json 并执行离线启动计划校验..."
 export STRATA_DATA_DIR="${NEXUS_RUN_DIR}/strata_data_${NEXUS_STRATA_PORT}"
 mkdir -p -m 700 "$STRATA_DATA_DIR"
@@ -162,10 +222,23 @@ case "${NEXUS_STRATA_PARALLEL:-1}" in
 esac
 "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --plan --output json
 
+_nexus_set_stage "4_serve_load"
 echo "[阶段 4/4] 正在载入模型并启动 Strata 本地回环服务（127.0.0.1:${NEXUS_STRATA_PORT}，并发槽位=${NEXUS_STRATA_PARALLEL}）..."
-trap - EXIT
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_TOKEN NEXUS_HF_AUTH
-exec "$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --ready-file "$READY_FILE"
+_nexus_fwd_sig() {
+  _NEXUS_TERM_SIG="SIG$1"
+  [ -n "${_SRV_PID:-}" ] && kill -"$1" "$_SRV_PID" 2>/dev/null || true
+}
+trap '_nexus_fwd_sig TERM' TERM
+trap '_nexus_fwd_sig INT' INT
+set +e
+"$STRATA_BIN" serve --profile "$NEXUS_STRATA_PROFILE_FILE" --host 127.0.0.1 --port "$NEXUS_STRATA_PORT" --parallel "$NEXUS_STRATA_PARALLEL" --offline --ready-file "$READY_FILE" &
+_SRV_PID=$!
+wait "$_SRV_PID"
+_SRV_RC=$?
+set -e
+_nexus_record_strata_exit "$_SRV_RC"
+exit "$_SRV_RC"
 __NEXUS_STRATA_RUNNER__
 chmod 700 "$RUNNER_TMP" && mv -f "$RUNNER_TMP" "$RUNNER_SCRIPT" && RUNNER_TMP=""
 trap - EXIT

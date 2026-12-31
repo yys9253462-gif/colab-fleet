@@ -234,7 +234,12 @@ const logsPlainText = computed(() => logLines.value.join("\n"));
 const diagnosis = computed(() => {
   if (props.active && (props.liveStatus?.ready || waitingForProbe.value)) return null;
   if (!props.active && (props.deployment.status || "").toLowerCase() === "stopped") return null;
-  return diagnoseDeploymentLogs(logLines.value, props.liveStatus?.stage === "failed" ? "failed" : props.deployment.status, CONTEXT_PRESETS);
+  return diagnoseDeploymentLogs(
+    logLines.value,
+    props.liveStatus?.stage === "failed" ? "failed" : props.deployment.status,
+    CONTEXT_PRESETS,
+    { engineType: props.deployment.engine_type }
+  );
 });
 const failureTailLines = computed<string[]>(() => diagnosis.value?.remoteTailLines ?? []);
 const failureTailPlainText = computed(() => failureTailLines.value.join("\n"));
@@ -264,7 +269,12 @@ const balanceRunsOutBeforeExpiry = computed(() => {
   const node = props.hostNode;
   const hours = props.accountPoints?.runwayHours;
   if (!node || node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return false;
-  if (node.zero_cu_t4 === true || (node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || "").trim()))) return false;
+  const isCurrentlyFreeZeroCuT4 =
+    typeof node.cu_per_hour === "number" &&
+    Number.isFinite(node.cu_per_hour) &&
+    node.cu_per_hour <= 0 &&
+    (node.zero_cu_t4 === true || (node.cu_per_hour === 0 && /\bT4\b|^T4[-_/]/i.test((node.gpu_type || "").trim())));
+  if (isCurrentlyFreeZeroCuT4) return false;
   if (hours == null || !Number.isFinite(hours) || hours < 0) return false;
   const nowMs = props.accountNowMs;
   const recorded = parseHostTimestampUtc(node.created_at);

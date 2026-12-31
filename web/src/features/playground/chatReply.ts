@@ -1,3 +1,59 @@
+export const CHAT_MAX_TOKENS_MIN = 1;
+export const CHAT_MAX_TOKENS_MAX = 131072;
+
+export type MaxTokensValidationResult =
+  | { ok: true; value: number | undefined }
+  | { ok: false; error: string };
+
+/**
+ * 严格校验最大输出词元数（max_tokens）：
+ * - 留空（"" / null / undefined）：合法，返回 undefined（遵循模型默认、不截断）
+ * - 合法值：必须为 [min, max] 区间内的纯正整数（绝不静默 Math.round 小数）
+ * - 超上限、小于最小值、负数、小数、科学计数法或非有限值：一律拒绝并给出清晰简体中文提示
+ */
+export function validateMaxTokensInput(
+  raw: string | number | null | undefined,
+  options: { min?: number; max?: number } = {}
+): MaxTokensValidationResult {
+  const min = options.min ?? CHAT_MAX_TOKENS_MIN;
+  const max = options.max ?? CHAT_MAX_TOKENS_MAX;
+
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  const text = String(raw).trim();
+  if (!text) {
+    return { ok: true, value: undefined };
+  }
+
+  const parsed = Number(text);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      error: `最大输出词元数须为 ${min} ~ ${max} 之间的正整数，留空则不截断输出。`
+    };
+  }
+  if (!Number.isInteger(parsed) || text.includes(".") || !/^[+-]?\d+$/.test(text)) {
+    return {
+      ok: false,
+      error: `最大输出词元数须为正整数（不支持小数），范围 ${min} ~ ${max}，留空则不截断输出。`
+    };
+  }
+  if (parsed < min) {
+    return {
+      ok: false,
+      error: `最大输出词元数须为 ${min} ~ ${max} 之间的正整数，留空则不截断输出。`
+    };
+  }
+  if (parsed > max) {
+    return {
+      ok: false,
+      error: `最大输出词元数不能超过 ${max}（当前输入 ${parsed}），请调低数值或留空遵循默认。`
+    };
+  }
+  return { ok: true, value: parsed };
+}
+
 interface ToolCallEntry {
   id: string;
   name: string;
