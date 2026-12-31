@@ -27,7 +27,7 @@ func parseModelsYAML(src, filename string) ([]ModelSpec, error) {
 				switch cur.Workflow.Engine {
 				case string(EngineVLLM), string(EngineLlamaServer):
 					cur.Workflow.HealthPath = "/v1/models"
-				case string(EngineStrata):
+				case string(EngineStrata), string(EngineBasalt):
 					cur.Workflow.HealthPath = "/health"
 				}
 			}
@@ -432,6 +432,12 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.StrataFamily, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "strata_variant":
 		w.StrataVariant, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "basalt_variant":
+		w.BasaltVariant, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "basalt_drafter":
+		w.BasaltDrafter, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "basalt_ple_io":
+		w.BasaltPleIO, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "companion_repo":
 		w.CompanionRepo, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "min_ram_gb":

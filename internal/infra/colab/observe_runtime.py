@@ -73,7 +73,7 @@ def discover(get):
     files = {f["name"] for f in entries if f.get("type") != "directory"}
     ports = set()
     for name in files:
-        match = re.fullmatch(r"nexus_(?:model_|(?:mm|gguf|strata)_path_)([1-9][0-9]{3,4})\.(?:json|txt)", name)
+        match = re.fullmatch(r"nexus_(?:model_|(?:mm|gguf|strata)_path_|basalt_path_)([1-9][0-9]{3,4})\.(?:json|txt)", name)
         if match and 1024 <= int(match[1]) <= 65535:
             ports.add(int(match[1]))
     if not ports:
@@ -102,7 +102,7 @@ def discover(get):
                 if isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", stamp):
                     starts.add(stamp)
             continue
-        for kind in ("mm", "gguf", "strata"):
+        for kind in (*("mm", "gguf", "strata"), "basalt"):
             filename = f"nexus_{kind}_path_{port}.txt"
             if filename not in files or f"nexus_{kind}_runner_{port}.sh" not in files:
                 continue

@@ -254,7 +254,7 @@ func (s *Service) recoverSingleDeployIntent(ctx context.Context, intent deployIn
 
 	recWF := s.recipeWorkflowForProbe(ctx, intent.RecipeID)
 	healthPath := "/v1/models"
-	if intent.Protocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(intent.ModelName, intent.Params, recWF) {
+	if intent.EngineType == string(catalog.EngineStrata) || intent.EngineType == string(catalog.EngineBasalt) || (intent.Protocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(intent.ModelName, intent.Params, recWF)) {
 		healthPath = "/health"
 	}
 	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{

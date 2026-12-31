@@ -354,6 +354,7 @@ const ENGINE_LABEL_MAP: Record<string, string> = {
   vllm: "高性能对话引擎",
   sglang: "高吞吐推理引擎",
   strata: "Strata 混合分层",
+  basalt: "Basalt Blackwell 引擎",
   llama_cpp: "轻量量化引擎",
   "llama.cpp": "轻量量化引擎",
   "diffusers-video": "视频生成引擎",

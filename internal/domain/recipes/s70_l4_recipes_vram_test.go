@@ -21,7 +21,7 @@ func TestS70L4SpeedRecipesCalibrationVRAMBudgetAndArchitectureGuards(t *testing.
 			"model-muse-glimmer-15-30b-official-gguf":   {"INT4-Q4_K", "estimated", 20.0},
 			"model-muse-glimmer-15-30b-gguf":            {"UD-Q4_K_XL", "estimated", 18.0},
 			"model-muse-glimmer-15-30b-uncensored-gguf": {"Q4_K_M", "measured", 19.0},
-			"model-qwen4-35b-a3b-l4-gguf":               {"IQ4_XS", "estimated", 20.69},
+			"model-qwen4-35b-a3b-l4-gguf":               {"UD-Q3_K_XL", "estimated", 20.69},
 			"model-nemotron-cascade3-30b-a3b-gguf":      {"IQ4_NL", "estimated", 19.0},
 			"model-nemotron3-nano-30b-a3b-gguf":         {"IQ4_NL", "estimated", 19.2},
 			"model-gemma4-26b-a4b-gguf":                 {"Q4_K_M", "measured", 18.0},
@@ -49,7 +49,7 @@ func TestS70L4SpeedRecipesCalibrationVRAMBudgetAndArchitectureGuards(t *testing.
 			if gotSrc, _ := rec.WorkflowJSON["l4_speed_source"].(string); gotSrc != want.speedSource {
 				t.Errorf("%s 速度来源标记应为 %q，实际 %q", id, want.speedSource, gotSrc)
 			}
-			if ledger, _ := rec.WorkflowJSON["vram_ledger"].(string); !strings.Contains(ledger, "KV(") {
+			if ledger, _ := rec.WorkflowJSON["vram_ledger"].(string); !strings.Contains(ledger, "KV(") && !strings.Contains(ledger, "混合 KV") {
 				t.Errorf("%s 缺少显存账 KV(32K/64K/128K) 明细，实际 %q", id, ledger)
 			}
 			mat, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{RecipeID: id, BatchSize: 1, ExtraOverheadGB: 2})
@@ -87,8 +87,8 @@ func TestS70L4SpeedRecipesCalibrationVRAMBudgetAndArchitectureGuards(t *testing.
 			t.Fatalf("Qwen4 L4 默认 16K 显存应 <= 20.69 GiB，实际 %.2f", rec.DefaultVRAMGB)
 		}
 		disk := estimateRequiredDiskGB(rec, nil)
-		if disk < 31.0 {
-			t.Fatalf("Qwen4 L4 磁盘预检必须含双片共 29.84 GiB，实际 %.2f GB", disk)
+		if disk < 30.0 {
+			t.Fatalf("Qwen4 L4 磁盘预检必须含双片共 28.76 GiB，实际 %.2f GB", disk)
 		}
 		vram128 := EstimateDynamicVRAMGB(rec, map[string]any{"ctx_size": 131072})
 		if vram128 <= rec.DefaultVRAMGB || vram128 > 22.6 {

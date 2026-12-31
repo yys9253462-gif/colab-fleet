@@ -36,7 +36,7 @@ func memoryProfileRepo(rec RecipeOut, params map[string]any) string {
 	}
 	repo := strings.ToLower(activeModel)
 	engine := ResolveAdapter(rec).EngineKind()
-	if engine == "strata" {
+	if engine == "strata" || engine == "basalt" {
 		return repo
 	}
 	if strings.HasSuffix(repo, "-gguf") {
@@ -112,8 +112,11 @@ func modelKVCacheGiB(rec RecipeOut, params map[string]any, contextTokens, sequen
 		activeWindow = math.Ceil(math.Min(contextSize, float64(layout.slidingWindow+512))/256) * 256
 	}
 	attnScale := kvAttnScaleForLlama(rec, params, contextTokens) * kvAttnScaleForVLLM(rec, params, repo)
-	if ResolveAdapter(rec).EngineKind() == "strata" {
+	switch ResolveAdapter(rec).EngineKind() {
+	case "strata":
 		attnScale *= strataKVScale(extractStringParam(params, rec.WorkflowJSON, "kv_cache_type", "q8_0"))
+	case "basalt":
+		attnScale *= basaltKVScale(extractStringParam(params, rec.WorkflowJSON, "kv_cache_type", "int8"))
 	}
 	size := (contextSize*float64(layout.fullBytesPerToken)+activeWindow*float64(layout.slidingBytesPerToken))*attnScale +
 		float64(layout.fixedBytesPerSeq)
@@ -211,9 +214,13 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		"nvidia/qwen3.6-35b-a3b-nvfp4",
 		"aeon-7/qwen3.6-35b-a3b-heretic-nvfp4": // adc779c0、9d913f7d、e9a10697、1355db6a、0cd2beff：qwen3_5_moe_text（10 层全注意力 + 30 层线性 GatedDeltaNet）
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256), fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
-	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf":
+	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf",
+		"sc117/qwen4-35b-a3b-abliterated-ud-gguf":
 		// llama_memory_hybrid_idx 在每个注意力层为每个位置并排存放原键和池化索引键。
 		p = cacheLayout{fullBytesPerToken: attentionBytes(10, 2, 256) + 10*2*128*2, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
+	case "jesdga/qwen4-35b-a3b-basalt", "sc117/qwen4-35b-a3b-abliterated-basalt":
+		// Basalt v0.12.0 原生 Qwen4-35B-A3B 混合注意力（10 层全注意力 + 30 层 GatedDeltaNet），128K int8×4 约 6.5 GiB。
+		p = cacheLayout{fullBytesPerToken: 24576, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128)}
 	case "qwen/qwen4-35b-a3b-fp8", "openuncensored/qwen4-35b-a3b-uncensored",
 		"radixark/qwen4-35b-a3b-nvfp4", "satellitedown/qwen4-35b-a3b-nvfp4-abliterated": // 96ea0a85、0b86787a、b5e5f103、e0eb70d3
 		// 按瑞典 A6 887,808 词元实测极限校准（含 QSA 索引块对齐与 PagedAttention 页碎片，24,576 字节/词元），杜绝 900K 在 G4 误放行。
@@ -249,18 +256,21 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 }
 
 // modelGGUFHostOffloadBytes 返回 llama.cpp 默认驻留系统内存（TENSOR_READ_LAZY / mmap）而不占显存的分片字节数。
-// 例如 Unsloth Qwen4-35B-A3B 的第 2 分片为 20B PLE/n-gram 词表（Q2~Q4 固定 10.73 GiB，Q5 固定 14.31 GiB）。
+// Unsloth 与 SC117 的 Qwen4-35B-A3B UD v3.5 第 2 分片为 20B PLE/n-gram 词表：
+// Q2~Q4 档固定 11520258240 B（≈10.73 GiB）、Q5 档固定 15360344256 B（≈14.31 GiB）、Q6~Q8 档固定 21760487616 B（≈20.27 GiB）。
 func modelGGUFHostOffloadBytes(repo, upperTag string) uint64 {
-	if repo != "unsloth/qwen4-35b-a3b-gguf" {
+	if repo != "unsloth/qwen4-35b-a3b-gguf" && repo != "sc117/qwen4-35b-a3b-abliterated-ud-gguf" {
 		return 0
 	}
 	switch upperTag {
-	case "IQ1_M", "IQ1_S", "UD-IQ1_M", "UD-IQ1_S", "IQ2_XXS", "Q2_K", "Q2_K_XL",
-		"IQ3_XXS", "IQ3_S", "Q3_K_XL", "IQ4_XS", "UD-IQ4_XS", "IQ4_NL", "UD-IQ4_NL",
+	case "IQ1_M", "IQ1_S", "UD-IQ1_M", "UD-IQ1_S", "IQ2_XXS", "Q2_K", "Q2_K_XL", "UD-Q2_K_XL",
+		"IQ3_XXS", "IQ3_S", "Q3_K_XL", "UD-Q3_K_XL", "IQ4_XS", "UD-IQ4_XS", "IQ4_NL", "UD-IQ4_NL",
 		"Q4_K_S", "UD-Q4_K_S", "Q4_K_M", "UD-Q4_K_M", "Q4_K_XL", "UD-Q4_K_XL":
 		return 11520258240 // 10.7291 GiB（00002-of-00002 PLE 词表）
-	case "Q5_K", "Q5_K_M", "UD-Q5_K_M", "Q5_K_S":
-		return 15360344256 // 14.3054 GiB
+	case "Q5_K", "Q5_K_M", "UD-Q5_K_M", "Q5_K_S", "Q5_K_XL", "UD-Q5_K_XL":
+		return 15360344256 // 14.3054 GiB（00002-of-00002 PLE 词表）
+	case "Q6_K", "UD-Q6_K", "Q6_K_XL", "UD-Q6_K_XL", "Q8_K_XL", "UD-Q8_K_XL", "Q8_0":
+		return 21760487616 // 20.2660 GiB（00002-of-00002 PLE 词表）
 	default:
 		return 0
 	}
@@ -296,8 +306,10 @@ func resolveGGUFWeightBytes(rec RecipeOut, params map[string]any, quantTag strin
 		switch tag {
 		case "BF16", "F16", "IQ1_M", "IQ1_S", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "IQ4_NL", "LAYERFIT-IQ4_NL",
 			"INT4-Q4_K", "Q4_K", "Q2_K", "Q2_K_XL", "Q3_K_M", "Q3_K_S", "Q3_K_XL",
-			"Q4_K_M", "Q4_K_S", "Q4_K_XL", "Q5_K", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0",
-			"UD-IQ1_M", "UD-IQ1_S", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-Q4_K_XL", "UD-Q5_K_M", "UD-Q6_K_XL", "MXFP4", "NVFP4":
+			"Q4_K_M", "Q4_K_S", "Q4_K_XL", "Q5_K", "Q5_K_M", "Q5_K_S", "Q5_K_XL", "Q6_K", "Q6_K_XL", "Q8_0", "Q8_K_XL",
+			"UD-IQ1_M", "UD-IQ1_S", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL",
+			"UD-Q4_K_M", "UD-Q4_K_S", "UD-Q4_K_XL", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "UD-Q8_K_XL",
+			"MXFP4", "NVFP4":
 			size = sizes["default"]
 		default:
 			return "", "", 0, false
@@ -462,6 +474,7 @@ func modelTotalLayers(repo string) int {
 		"mradermacher/ornith-1.5-9b-uncensored-gguf":
 		return 32
 	case "unsloth/qwen4-35b-a3b-gguf", "atomicchat/qwen4-35b-a3b-uncensored-gguf",
+		"sc117/qwen4-35b-a3b-abliterated-ud-gguf",
 		"openbmb/minicpm-v-4.7-35b-a3b-gguf",
 		"llmfan46/qwen3.6-35b-a3b-uncensored-heretic-gguf",
 		"atomicchat/minicpm-v-4.7-35b-a3b-uncensored-gguf":

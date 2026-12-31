@@ -1,4 +1,4 @@
-// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 136 款全模态模型声明式清单。
+// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 141 款全模态模型声明式清单。
 package catalog
 
 import (
@@ -50,6 +50,7 @@ const (
 	EngineVLLM           Engine = "vllm"
 	EngineLlamaServer    Engine = "llama-server"
 	EngineStrata         Engine = "strata"
+	EngineBasalt         Engine = "basalt"
 	EngineDiffusersImage Engine = "diffusers-image"
 	EngineDiffusersVideo Engine = "diffusers-video"
 	EngineTTSServer      Engine = "tts-server"
@@ -109,6 +110,9 @@ type WorkflowSpec struct {
 	NCPUMoE            string   `json:"n_cpu_moe,omitempty"`
 	StrataFamily       string   `json:"strata_family,omitempty"`
 	StrataVariant      string   `json:"strata_variant,omitempty"`
+	BasaltVariant      string   `yaml:"basalt_variant,omitempty" json:"basalt_variant,omitempty"`
+	BasaltDrafter      string   `yaml:"basalt_drafter,omitempty" json:"basalt_drafter,omitempty"`
+	BasaltPleIO        string   `yaml:"basalt_ple_io,omitempty" json:"basalt_ple_io,omitempty"`
 	CompanionRepo      string   `json:"companion_repo,omitempty"`
 	MinRAMGB           float64  `json:"min_ram_gb,omitempty"`
 	LowRAMMinGB        float64  `json:"low_ram_min_gb,omitempty"`
@@ -230,6 +234,15 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.StrataVariant != "" {
 		m["strata_variant"] = w.StrataVariant
+	}
+	if w.BasaltVariant != "" {
+		m["basalt_variant"] = w.BasaltVariant
+	}
+	if w.BasaltDrafter != "" {
+		m["basalt_drafter"] = w.BasaltDrafter
+	}
+	if w.BasaltPleIO != "" {
+		m["basalt_ple_io"] = w.BasaltPleIO
 	}
 	if w.CompanionRepo != "" {
 		m["companion_repo"] = w.CompanionRepo
@@ -473,7 +486,7 @@ func ResolveProtocol(category, engine string) Protocol {
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	cat := strings.ToLower(strings.TrimSpace(category))
 	switch eng {
-	case string(EngineStrata):
+	case string(EngineStrata), string(EngineBasalt):
 		return ProtocolChat
 	case string(EngineDiffusersImage):
 		return ProtocolImage

@@ -13,10 +13,10 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
-// TestR35AllBuiltinLLMRecipesIncludeToolCallConfig 逐款核验全部 51 款内置大语言模型配方的工具调用配置与启动命令。
+// TestR35AllBuiltinLLMRecipesIncludeToolCallConfig 逐款核验全部内置大语言模型配方的工具调用配置与启动命令。
 func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 	cat := catalog.MustLoad()
-	var llmCount, vllmCount, llamaCount, strataCount int
+	var llmCount, vllmCount, llamaCount, strataCount, basaltCount int
 	for _, spec := range cat.All() {
 		if spec.Category != catalog.CategoryLLM && spec.Category != catalog.CategoryUncensored {
 			continue
@@ -69,12 +69,21 @@ func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 			if !strings.Contains(script, `STRATA_BIND="127.0.0.1"`) || !strings.Contains(script, `export NEXUS_STRATA_PARALLEL="1"`) || !strings.Contains(script, `--parallel "$NEXUS_STRATA_PARALLEL"`) {
 				t.Errorf("内置 Strata 配方 %s 渲染脚本未固化 127.0.0.1 回环绑定与默认单槽并发透传", spec.ID)
 			}
+		case string(catalog.EngineBasalt):
+			basaltCount++
+			script, err := RenderDeployScript(rec, nil, "")
+			if err != nil {
+				t.Fatalf("渲染内置 Basalt 配方 %s 启动脚本失败: %v", spec.ID, err)
+			}
+			if !strings.Contains(script, `"host": "127.0.0.1"`) || !strings.Contains(script, `export NEXUS_BASALT_VARIANT="NVFP4"`) || !strings.Contains(script, `"health-loading": 503`) {
+				t.Errorf("内置 Basalt 配方 %s 渲染脚本未固化 127.0.0.1 回环、NVFP4 默认精度与 503 加载中探活契约", spec.ID)
+			}
 		default:
 			t.Errorf("大语言模型配方 %s 使用了非预期引擎 %q", spec.ID, spec.Workflow.Engine)
 		}
 	}
-	if llmCount != 70 || vllmCount != 20 || llamaCount != 41 || strataCount != 9 {
-		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d strata=%d（预期 70 / 20 / 41 / 9）", llmCount, vllmCount, llamaCount, strataCount)
+	if llmCount != 75 || vllmCount != 20 || llamaCount != 42 || strataCount != 11 || basaltCount != 2 {
+		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d strata=%d basalt=%d（预期 75 / 20 / 42 / 11 / 2）", llmCount, vllmCount, llamaCount, strataCount, basaltCount)
 	}
 }
 

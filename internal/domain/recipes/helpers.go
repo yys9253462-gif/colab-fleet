@@ -71,6 +71,8 @@ var paramLabelMap = map[string]string{
 	"moe_backend": "MoE 专家计算后端",
 	"low_ram_mode": "低内存专家映射模式", "strata_variant": "Strata 权重档位",
 	"strata_family": "Strata 引擎家族", "companion_repo": "伴生组件仓库",
+	"basalt_variant": "Basalt 权重档位", "basalt_drafter": "Basalt 内置投机解码器",
+	"basalt_ple_io": "PLE 词表读取模式", "max_running": "最大并发推理路数",
 	"spec_dflash": "DFlash 投机加速", "flashinfer_autotune": "核函数自调优模式",
 	"spec_mode": "投机解码模式", "spec_draft_n_max": "投机单步最大词元",
 	"n_cpu_moe": "MoE 专家内存卸载层", "mmproj": "视觉投影开关", "uncensored_lora": "无审查 LoRA 开关", "vision_mode": "多模态视觉看图",
@@ -395,7 +397,7 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "reasoning_effort", []string{"low", "medium", "high", "xhigh", "minimal", "none"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q8_0_q4_0", "q8_0/q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16", "int8", "k8v4", "fp16", "fp8", "fp4"}); err != nil {
+	if err := validateLlamaEnumParam(params, "kv_cache_type", []string{"auto", "off", "none", "q8_0", "q8_0_q4_0", "q8_0/q4_0", "auto_128k_q4", "q4_0", "q4_1", "f16", "bf16", "int8", "k8v4", "k8v5", "fp16", "fp8", "fp4", "nvfp4"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "kv_cache_dtype", []string{"auto", "fp8", "nvfp4"}); err != nil {
@@ -416,7 +418,16 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "low_ram_mode", []string{"auto", "on", "off"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "strata_family", []string{"nemochonk", "qwen38", "hy4", "ling32", "dsv41"}); err != nil {
+	if err := validateLlamaEnumParam(params, "strata_family", []string{"q4_lite", "nemochonk", "qwen38", "hy4", "ling32", "dsv41"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "basalt_variant", []string{"nvfp4", "mxfp8"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "basalt_drafter", []string{"dflash2", "dmtp", "mtp", "off"}); err != nil {
+		return err
+	}
+	if err := validateLlamaEnumParam(params, "basalt_ple_io", []string{"ram", "direct"}); err != nil {
 		return err
 	}
 	if _, err := parseLlamaSpecDraftNMax(params, nil); err != nil {
@@ -431,7 +442,7 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "uncensored_lora", []string{"on", "off"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "vision_mode", []string{"off", "on"}); err != nil {
+	if err := validateLlamaEnumParam(params, "vision_mode", []string{"off", "on", "dynamic"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "sage_attention", []string{"on", "off", "force", "auto"}); err != nil {
@@ -483,6 +494,9 @@ func validateMediaNumericParams(params map[string]any) error {
 		return err
 	}
 	if err := checkIntRange("max_num_seqs", 1, 1024); err != nil {
+		return err
+	}
+	if err := checkIntRange("max_running", 1, 32); err != nil {
 		return err
 	}
 	return nil

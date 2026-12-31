@@ -19,11 +19,11 @@ func TestS78L4UncensoredCatalogVRAMBudgetAndScriptGuards(t *testing.T) {
 	svc, _, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
 
 	cat := catalog.MustLoad()
-	if cat.Len() != 136 {
-		t.Fatalf("内置配方总数应为 136，实际 %d", cat.Len())
+	if cat.Len() != 141 {
+		t.Fatalf("内置配方总数应为 141，实际 %d", cat.Len())
 	}
-	if uncCount := len(cat.ByCategory("uncensored")); uncCount != 33 {
-		t.Fatalf("无审查分类总数应为 33，实际 %d", uncCount)
+	if uncCount := len(cat.ByCategory("uncensored")); uncCount != 36 {
+		t.Fatalf("无审查分类总数应为 36，实际 %d", uncCount)
 	}
 
 	type wantSpec struct {

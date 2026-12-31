@@ -305,3 +305,32 @@ guides:
     best_for: ["6.5G残余显存混部", "T4秒级轻量测试", "超低门槛应急对话"]
     why_choose: "体积仅4.97G、显存仅6.5G，T4几乎零压力秒级启动，适合极低显存应急无审查，Apache-2.0自由商用。"
     avoid_when: "默认仅8K窗口、8B级智商上限偏低；同在T4已有更强的DeepSeek-V4-Pro 9B及近无损看图款Gemma 4 12B/Ornith 9B。"
+  - id: "model-qwen4-35b-a3b-uncensored-l4-ud35"
+    tier: "flagship"
+    badge: "L4千问4无审查王"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4-24GB实测73.6词元/秒、首字1.95秒，实占显存18.8/22.5G全GPU零卸载，2分26秒就绪。"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB"]
+    best_for: ["L4无审查编程", "千问4代零拒答", "内置MTP提速"]
+    why_choose: "SC117消融版与正版Dynamic v3.5逐字节对齐，默认UD-Q3_K_XL实测L4飙出73.6词元/秒，Apache-2.0自由商用。"
+    avoid_when: "默认不含视觉投影；追求6/8比特更高保真度请选同系Strata版，追求多模态视觉看图请选Glimmer 1.5。"
+  - id: "model-qwen4-35b-a3b-uncensored-strata"
+    tier: "flagship"
+    badge: "L4千问高精无审查"
+    commercial_use: "friendly"
+    speed_verified: true
+    measured_summary: "L4实测UD-Q6_K生成55.6词元/秒、首字1.69秒，7513热专家缓存98.4%命中，零换页。"
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["L4高保真零拒答", "可选8比特准无损", "复杂代码与写作"]
+    why_choose: "Strata q4_lite让单卡L4稳跑UD-Q6_K（实测55.6词元/秒）与8比特准无损无审查千问4代，零换页自由商用。"
+    avoid_when: "须整卡独占且需34G常规内存（低内存24G）、54G盘，T4禁跑；省盘极速优先请选UD-Q3_K_XL直跑版。"
+  - id: "model-qwen4-35b-a3b-uncensored-basalt"
+    tier: "recommended"
+    badge: "G4单包无审查旗舰"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4单包零拒答", "128K四路并发", "内置视觉与DFlash2"]
+    why_choose: "SC117消融版封装Basalt单文件，32G NVFP4全内置PLE、视觉与DFlash 2，可选57.6G MXFP8准无损，自由商用。"
+    avoid_when: "仅支持Blackwell G4（L4/A100/H100架构不兼容已硬拦截），当前未真机实测；需实测231+词元选vLLM NVFP4版。"

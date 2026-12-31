@@ -7,9 +7,11 @@ import { formatNodeLabel } from "@/shared/utils/format";
 import { safeLocal } from "@/shared/utils/safeStorage";
 import { resolveEffectiveNodeVramGb, resolveNodeRamTelemetry } from "@/shared/utils/gpuTiers";
 import {
+  checkBasaltNodeCompatibility,
   computeRecipeRecommendRank,
   evaluateRamGuard,
   extractRecipeCapabilityBadges,
+  isBasaltRecipe,
   isBelowSM80Gpu,
   isStrataRecipe,
   isTranscriptionRecipe,
@@ -145,8 +147,39 @@ function readStarredIds(): string[] {
 }
 
 export type NoviceSceneFilter = "all" | "light16" | "coding" | "thinking" | "media" | "asr";
+export type RecipeEngineFilter = "all" | "llama-server" | "vllm" | "strata" | "basalt" | "media";
+export const RECIPE_ENGINE_FILTER_OPTIONS: readonly { key: RecipeEngineFilter; label: string; hint: string }[] = [
+  { key: "all", label: "全部引擎", hint: "展示全部推理引擎模型" },
+  { key: "llama-server", label: "llama.cpp", hint: "轻量量化 GGUF 与 Unsloth UD v3.5 引擎" },
+  { key: "vllm", label: "vLLM", hint: "高并发吞吐与原生 FP8/NVFP4 对话引擎" },
+  { key: "strata", label: "Strata 混合分层", hint: "稀疏大专家混合分层引擎（含 q4_lite 轻量核）" },
+  { key: "basalt", label: "Basalt Blackwell 引擎", hint: "NVIDIA Blackwell sm_120 专属原生加速引擎（NVFP4 / MXFP8）" },
+  { key: "media", label: "多模态音画", hint: "图像、视频与语音/音乐专用推理引擎" }
+] as const;
+
 const VALID_SCENE_KEYS = new Set<NoviceSceneFilter>(["light16", "coding", "thinking", "media", "asr"]);
+const VALID_ENGINE_KEYS = new Set<RecipeEngineFilter>(["all", "llama-server", "vllm", "strata", "basalt", "media"]);
 const VALID_CATEGORY_KEYS = new Set(["all", "llm", "uncensored", "image", "video", "audio", "custom"]);
+
+function resolveRecipeEngineKey(recipe: RecipeOut): Exclude<RecipeEngineFilter, "all"> {
+  const engine = typeof recipe.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  if (engine === "basalt") return "basalt";
+  if (engine === "strata") return "strata";
+  if (engine === "vllm") return "vllm";
+  if (engine === "llama-server" || engine === "llama.cpp" || engine === "llama_cpp") return "llama-server";
+  if (
+    engine === "diffusers-image" ||
+    engine === "diffusers-video" ||
+    engine === "tts-server" ||
+    engine === "transformers-audio" ||
+    ["image", "video", "audio"].includes(recipe.category)
+  ) {
+    return "media";
+  }
+  return "llama-server";
+}
 
 // 同一个筛选状态同时接收快捷入口、卡片标签和筛选栏输入。
 export function useRecipeFilters(
@@ -159,6 +192,7 @@ export function useRecipeFilters(
   const draftStore = useDraftStore();
   const activeCategory = ref<string>("all");
   const gpuTierFilter = ref<RecipeGpuTierFilter>("all");
+  const engineFilter = ref<RecipeEngineFilter>("all");
   const sceneFilter = ref<NoviceSceneFilter>("all");
   const onlyStarred = ref(false);
   const onlyCustom = ref(false);
@@ -169,6 +203,7 @@ export function useRecipeFilters(
   const activeAdvancedFilterCount = computed(() => {
     let n = 0;
     if (gpuTierFilter.value !== "all") n += 1;
+    if (engineFilter.value !== "all") n += 1;
     if (onlyStarred.value) n += 1;
     if (onlyCustom.value) n += 1;
     if (sceneFilter.value !== "all") n += 1;
@@ -274,6 +309,12 @@ export function useRecipeFilters(
       // 路由携带新分类或查询变更未指定场景时重置残留场景筛选，防止跨分区筛选交集恒为空
       sceneFilter.value = "all";
     }
+    const rawEngine = typeof route.query.engine === "string" ? route.query.engine.trim().toLowerCase() : "";
+    if (rawEngine && VALID_ENGINE_KEYS.has(rawEngine as RecipeEngineFilter)) {
+      engineFilter.value = rawEngine as RecipeEngineFilter;
+    } else if (fromRouteChange && rawEngine === "") {
+      engineFilter.value = "all";
+    }
     if (typeof route.query.search === "string") {
       const trimmed = route.query.search.trim();
       if (trimmed || fromRouteChange) {
@@ -306,7 +347,7 @@ export function useRecipeFilters(
   });
 
   watch(
-    () => [route.query.category, route.query.scene, route.query.search] as const,
+    () => [route.query.category, route.query.scene, route.query.engine, route.query.search] as const,
     () => {
       applyRouteFilterQuery(true);
     }
@@ -341,8 +382,27 @@ export function useRecipeFilters(
     return map;
   });
 
+  const engineCounts = computed<Record<RecipeEngineFilter, number>>(() => {
+    const map: Record<RecipeEngineFilter, number> = {
+      all: categoryFiltered.value.length,
+      "llama-server": 0,
+      vllm: 0,
+      strata: 0,
+      basalt: 0,
+      media: 0
+    };
+    for (const r of categoryFiltered.value) {
+      map[resolveRecipeEngineKey(r)] += 1;
+    }
+    return map;
+  });
+
   function guideArchitectureBlockReason(recipe: RecipeOut, gpuType?: string): string {
     if (!gpuType) return "";
+    if (isBasaltRecipe(recipe)) {
+      const compat = checkBasaltNodeCompatibility(recipe, gpuType);
+      if (!compat.compatible) return compat.blockReason;
+    }
     const modelRef =
       typeof recipe.workflow_json?.model_id === "string" && recipe.workflow_json.model_id.trim()
         ? recipe.workflow_json.model_id.trim()
@@ -421,12 +481,21 @@ export function useRecipeFilters(
       const engineName = typeof r.workflow_json?.engine === "string" ? r.workflow_json.engine : "";
       const strataFamily = typeof r.workflow_json?.strata_family === "string" ? r.workflow_json.strata_family : "";
       const strataVariant = typeof r.workflow_json?.strata_variant === "string" ? r.workflow_json.strata_variant : "";
-      const strataHint = isStrataRecipe(r) ? "strata 混合分层 稀疏大专家 查表" : "";
+      const strataHint = isStrataRecipe(r)
+        ? `strata 混合分层 稀疏大专家 查表 ${strataFamily === "q4_lite" ? "q4_lite 轻量核 qwen4" : ""}`
+        : "";
+      const basaltVariant = typeof r.workflow_json?.basalt_variant === "string" ? r.workflow_json.basalt_variant : "";
+      const basaltHint = isBasaltRecipe(r)
+        ? `basalt blackwell sm_120 g4 basalt引擎 dflash2 nvfp4 mxfp8 ${basaltVariant}`
+        : "";
+      const ud35Hint = /ud[-_ ]?v3\.5|ud-q[2-8]_k|abliterated-ud-gguf/i.test(`${r.id} ${r.name} ${r.model_repo} ${r.default_quant}`)
+        ? "ud v3.5 ud35 unsloth ple"
+        : "";
       const paramRounded = r.params_b > 0 ? `${Math.round(r.params_b)}b` : "";
       const guideTerms = buildGuideSearchTerms(r);
       map.set(
         r.id,
-        `${r.id} ${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${engineName} ${strataFamily} ${strataVariant} ${strataHint} ${capLabels} ${asrHint} ${guideTerms} ${defaultVramGb(r)}g ${r.params_b}b ${paramRounded}`.toLowerCase()
+        `${r.id} ${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${engineName} ${strataFamily} ${strataVariant} ${strataHint} ${basaltHint} ${ud35Hint} ${capLabels} ${asrHint} ${guideTerms} ${defaultVramGb(r)}g ${r.params_b}b ${paramRounded}`.toLowerCase()
       );
     }
     return map;
@@ -442,6 +511,9 @@ export function useRecipeFilters(
     let list = categoryFiltered.value;
     if (gpuTierFilter.value !== "all") {
       list = list.filter((r) => matchesRecipeGpuTier(r, gpuTierFilter.value));
+    }
+    if (engineFilter.value !== "all") {
+      list = list.filter((r) => resolveRecipeEngineKey(r) === engineFilter.value);
     }
     if (sceneFilter.value === "light16") {
       list = list.filter((r) => matchesRecipeGpuTier(r, "t4"));
@@ -531,6 +603,7 @@ export function useRecipeFilters(
     debouncedSearch.value = "";
     activeCategory.value = "all";
     gpuTierFilter.value = "all";
+    engineFilter.value = "all";
     sceneFilter.value = "all";
     onlyRecommended.value = false;
     onlyVerifiedSpeed.value = false;
@@ -542,9 +615,9 @@ export function useRecipeFilters(
 
   return {
     controls: {
-      activeCategory, gpuTierFilter, sceneFilter, onlyStarred, onlyCustom,
+      activeCategory, gpuTierFilter, engineFilter, sceneFilter, onlyStarred, onlyCustom,
       onlyRecommended, onlyVerifiedSpeed, onlyCommercialFriendly, mobileFiltersOpen,
-      activeAdvancedFilterCount, visibleCategoryTabs, categoryCounts, gpuTierCounts, customRecipesCount,
+      activeAdvancedFilterCount, visibleCategoryTabs, categoryCounts, gpuTierCounts, engineCounts, customRecipesCount,
       recommendedCount, verifiedSpeedCount, commercialFriendlyCount,
       starredIds, searchInputRef, searchQuery, sortBy, handleSearchEscape, toggleSceneFilter
     },

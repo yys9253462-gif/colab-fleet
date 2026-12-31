@@ -3,6 +3,7 @@ import type { components } from "@/shared/api/schema.generated";
 import {
   computeRecipeRecommendRank,
   extractL4RecipeMeta,
+  isBasaltRecipe,
   matchesRecipeGpuTier,
   nvfp4Unavailable,
   type RecipeGpuTierFilter
@@ -86,7 +87,7 @@ export const DECK_GPU_PERSPECTIVE_OPTIONS: readonly DeckGpuPerspectiveOption[] =
   { key: "t4", label: "T4 16GB", shortLabel: "T4 16GB", hint: "入门低成本卡（空卡安全线 ≤ 13.80 GiB，主机内存约 12 GiB）" },
   { key: "l4", label: "L4 24GB", shortLabel: "L4 24GB", hint: "性价比主力卡（空卡安全线 ≤ 20.69 GiB，支持高速流式与多数多模态）" },
   { key: "a100", label: "A100 40/80GB", shortLabel: "A100 40/80GB", hint: "专业大显存卡（40G/80G 并发主力与无损大参数）" },
-  { key: "g4", label: "G4 96GB / H100", shortLabel: "G4 96GB / H100", hint: "满血旗舰档（G4 原生 NVFP4 极速与 96G/80G 超大显存）" }
+  { key: "g4", label: "G4 96GB / H100", shortLabel: "G4 96GB / H100", hint: "满血旗舰档（G4 原生 NVFP4 / Basalt Blackwell 极速与 96G/80G 超大显存）" }
 ] as const;
 
 const DECK_CATEGORY_ORDER = ["llm", "uncensored", "image", "video", "audio"] as const;
@@ -102,7 +103,7 @@ const DECK_CATEGORY_LABELS: Record<string, string> = {
 
 /**
  * 五大模态 × 四档显卡「一键抄作业」真实调研场景首推槽位表
- * 所有模型 ID 与场景卖点均严格对齐全量 136 款清单实证核查结果。
+ * 所有模型 ID 与场景卖点均严格对齐全量 141 款清单实证核查结果。
  */
 export const CURATED_DECK_SLOTS: Readonly<
   Record<string, Readonly<Partial<Record<RecipeGpuTierFilter, readonly CuratedDeckSlot[]>>>>
@@ -444,6 +445,10 @@ function resolveNvfp4ModelRef(recipe: RecipeWithGuide): string {
 
 function matchesDeckGpuPerspective(recipe: RecipeWithGuide, tier: RecipeGpuTierFilter): boolean {
   if (tier === "all") return true;
+  // Basalt 引擎严格限定 G4 Blackwell 架构，非 G4 视角一律不透出
+  if (tier !== "g4" && isBasaltRecipe(recipe)) {
+    return false;
+  }
   // 非 Blackwell 视角一律先过 NVFP4 硬件门禁（传入 workflow_json.model_id 防误伤原生 FP8 的历史编号模型）
   if (tier !== "g4" && nvfp4Unavailable(recipe.default_quant, DECK_TIER_PROBE_GPU[tier], resolveNvfp4ModelRef(recipe))) {
     return false;

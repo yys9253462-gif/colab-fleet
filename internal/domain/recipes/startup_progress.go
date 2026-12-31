@@ -13,12 +13,14 @@ var (
 	compileTiming   = regexp.MustCompile(`(?i)\bcompiling\b.*\btook\s+\d`)
 	progressANSI    = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	httpStarted     = regexp.MustCompile("(?i)application startup complete|uvicorn running on|started server process")
-	startupDone     = regexp.MustCompile(`(?i)server is listening on|llama-server.*listening|strata.*listening|engine startup complete|服务端口已就绪|模型加载完成并就绪`)
-	captureProgress = regexp.MustCompile(`(?i)\bcapturing (?:cuda ?)?graphs?\b|捕获\s*CUDA\s*图`)
-	compileProgress = regexp.MustCompile(`(?i)\bcompiling\b|\b(?:torch\.compile|compilation)\s*(?:progress|:)|编译引擎|引擎编译`)
-	shardProgress   = regexp.MustCompile(`(?i)\bloading\s+(?:(?:safetensors|checkpoint|model|weight|gguf|pytorch|bin)\s+)*(?:shards?|checkpoints?|weights?)\b|加载(?:权重)?分片|正在加载权重`)
-	weightProgress  = regexp.MustCompile(`(?i)\[权重下载进度\]|\[下载进度\]|\bfetching\s+\d+\s+files?\b|\bdownloading\s+(?:model\s+)?weights?\b|(?:正在下载|正在拉取)(?:模型)?权重|下载权重|拉取权重进度|(?:\.safetensors|\.gguf|pytorch_model\.bin)\s*:?\s*\d+(?:\.\d+)?\s*%`)
-	loadModel       = regexp.MustCompile(`(?i)\b(?:starting to load model|loading model|loading pipeline components|load_tensors)\b|权重下载就绪|模型权重加载|正在载入模型|加载模型到显存`)
+	startupDone         = regexp.MustCompile(`(?i)server is listening on|llama-server.*listening|strata.*listening|basalt.*listening|engine startup complete|服务端口已就绪|模型加载完成并就绪`)
+	captureProgress     = regexp.MustCompile(`(?i)\bcapturing (?:cuda ?)?graphs?\b|捕获\s*CUDA\s*图`)
+	compileProgress     = regexp.MustCompile(`(?i)\bcompiling\b|\b(?:torch\.compile|compilation)\s*(?:progress|:)|编译引擎|引擎编译`)
+	shardProgress       = regexp.MustCompile(`(?i)\bloading\s+(?:(?:safetensors|checkpoint|model|weight|gguf|pytorch|bin)\s+)*(?:shards?|checkpoints?|weights?)\b|加载(?:权重)?分片|正在加载权重`)
+	weightProgress      = regexp.MustCompile(`(?i)\[权重下载进度\]|\[下载进度\]|\bfetching\s+\d+\s+files?\b|\bdownloading\s+(?:model\s+)?weights?\b|(?:正在下载|正在拉取)(?:模型)?权重|下载权重|拉取权重进度|(?:\.safetensors|\.gguf|\.basalt|pytorch_model\.bin)\s*:?\s*\d+(?:\.\d+)?\s*%`)
+	stageDownloadMarker = regexp.MustCompile(`(?i)\[阶段\s*2/4\]|\[Basalt\s*下载\]\s*正在检索仓库`)
+	stageLoadMarker     = regexp.MustCompile(`(?i)\[阶段\s*[34]/4\]|\[Basalt\s*下载\]\s*(?:模型包就绪|复用本地已完整落盘模型包)|正在载入\s*\.basalt\s*模型包|\[星穹Basalt\]\s*已生成配置`)
+	loadModel           = regexp.MustCompile(`(?i)\b(?:starting to load model|loading model|loading pipeline components|load_tensors)\b|权重下载就绪|模型权重加载|正在载入模型|加载模型到显存`)
 	badSource       = regexp.MustCompile(`(?i)\.whl\b|\b(?:pip|uv) install\b|installing collected packages|安装依赖|kv cache usage|compilation_config[=:]|download_dir[=:]`)
 	// 匹配带冒号的进度栏或行首数字，不能把 12:30:41 或 GPU memory 90% 当成进度。
 	progressPercent = regexp.MustCompile(`(?:^|[:：(（\s])([0-9]{1,3}(?:\.[0-9]+)?)\s*%`)
@@ -76,8 +78,11 @@ func latestStartupProgress(lines []string) *DeploymentStartupProgress {
 			}
 			return parseStageProgress(line, "downloading", unit)
 		}
-		if loadModel.MatchString(line) {
+		if stageLoadMarker.MatchString(line) || loadModel.MatchString(line) {
 			return &DeploymentStartupProgress{Phase: "loading"}
+		}
+		if stageDownloadMarker.MatchString(line) {
+			return &DeploymentStartupProgress{Phase: "downloading"}
 		}
 	}
 	return nil

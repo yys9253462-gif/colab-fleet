@@ -12,6 +12,7 @@ import {
   extractL4RecipeMeta,
   extractRecipeCapabilityBadges,
   formatCompactQuantTag,
+  isBasaltRecipe,
   isFlagshipRecipe,
   isStrataRecipe,
   defaultVramGb,
@@ -62,6 +63,18 @@ const capabilityBadges = computed(() => extractRecipeCapabilityBadges(props.reci
 const isAsrRecipe = computed(() => isTranscriptionRecipe(props.recipe));
 const isFlagship = computed(() => isFlagshipRecipe(props.recipe));
 const isStrata = computed(() => isStrataRecipe(props.recipe));
+const isBasalt = computed(() => typeof isBasaltRecipe === "function" && isBasaltRecipe(props.recipe));
+const strataFamily = computed(() =>
+  typeof props.recipe.workflow_json?.strata_family === "string"
+    ? props.recipe.workflow_json.strata_family.trim().toLowerCase()
+    : ""
+);
+const isUd35 = computed(() =>
+  !isBasalt.value &&
+  /ud[-_ ]?v3\.5|ud-q[2-8]_k|abliterated-ud-gguf/i.test(
+    `${props.recipe.id} ${props.recipe.name} ${props.recipe.model_repo || ""} ${props.recipe.default_quant || ""} ${props.recipe.description || ""}`
+  )
+);
 const ramBounds = computed(() => recipeRamBounds(props.recipe));
 const showRamTriple = computed(() => isStrata.value || ramBounds.value.estimatedRamGb > 0);
 const compactQuantTag = computed(() => formatCompactQuantTag(props.recipe.default_quant));
@@ -196,10 +209,22 @@ const vramBarClass = computed(() => {
         :title="commercialMeta.title"
       >{{ commercialMeta.label }}</span>
       <span
+        v-if="isBasalt"
+        data-testid="basalt-engine-badge"
+        title="Basalt Blackwell 引擎：原生 sm_120 硬件加速，内置 PLE + 视觉 + DFlash2，仅支持 G4-Blackwell-96GB"
+        class="inline-flex items-center rounded-md border border-cyan-500/40 bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-medium text-cyan-800 dark:text-cyan-300"
+      >Basalt Blackwell 引擎</span>
+      <span
         v-if="isStrata"
         title="Strata 混合分层引擎：热专家驻留显存 + 冷专家常驻内存 + 整卡独占运行（禁止同卡混部）"
         class="inline-flex items-center rounded-md border border-indigo-500/35 bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800 dark:text-indigo-300"
-      >Strata 混合分层</span>
+      >{{ strataFamily === "q4_lite" ? "Strata 混合分层 · q4_lite" : "Strata 混合分层" }}</span>
+      <span
+        v-if="isUd35"
+        data-testid="ud35-badge"
+        title="Unsloth Dynamic v3.5 量化：支持分档 PLE 驻留内存卸载，兼顾显存占用与高精度推理"
+        class="inline-flex items-center rounded-md border border-teal-500/35 bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-800 dark:text-teal-300"
+      >UD v3.5</span>
       <span
         v-if="showRamTriple && compactQuantTag"
         :title="`默认权重精度档位：${recipe.default_quant || compactQuantTag}`"

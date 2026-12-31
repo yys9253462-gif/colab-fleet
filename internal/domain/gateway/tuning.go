@@ -213,6 +213,7 @@ func isUpstreamEngineFatal500(lowReason, lowRaw string) bool {
 			"worker died",
 			"panicked at",
 			"strata_engine",
+			"basalt_engine",
 			"no host memory",
 			"nan logits",
 			"logits nan",

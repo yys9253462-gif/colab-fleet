@@ -24,8 +24,8 @@ func TestLoadAll53BuiltinModelsAndInvariants(t *testing.T) {
 
 	// 验证五大分类精确分布（视频 11 款、音频 30 款含 24 款合成/音乐 + 6 款开源语音转写 ASR）
 	wantCounts := map[string]int{
-		"llm":        37,
-		"uncensored": 33,
+		"llm":        39,
+		"uncensored": 36,
 		"image":      25,
 		"video":      11,
 		"audio":      30,
@@ -129,8 +129,8 @@ func TestEmbeddedYAMLFilesPureLFAndUnder500Lines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌 YAML 清单失败: %v", err)
 	}
-	if len(files) != 13 {
-		t.Fatalf("预期 13 份分类 YAML 文件，实际 %d", len(files))
+	if len(files) != 14 {
+		t.Fatalf("预期 14 份分类 YAML 文件，实际 %d", len(files))
 	}
 	for name, raw := range files {
 		if bytes.Contains(raw, []byte("\r")) {
@@ -191,6 +191,7 @@ func TestLoadFromFSNegativeRejections(t *testing.T) {
 			"models/llm_l4.yaml":        {Data: []byte("models:\n")},
 			"models/g4_blackwell.yaml":  {Data: []byte("models:\n")},
 			"models/strata.yaml":        {Data: []byte("models:\n")},
+			"models/basalt.yaml":        {Data: []byte("models:\n")},
 			"models/uncensored.yaml":    {Data: []byte("models:\n")},
 			"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 			"models/image.yaml":         {Data: []byte("models:\n")},

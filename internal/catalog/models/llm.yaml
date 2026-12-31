@@ -40,32 +40,41 @@ models:
       - {key: "vision_mode", label: "多模态视觉看图（Qwen4 原生视觉）", type: "select", default: "off", options: ["off", "on"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen4-35b-a3b-gguf"
-    name: "Qwen4-35B-A3B GGUF（4116万下全网热榜第一 · A100 Q4_K_M）"
+    name: "Qwen4-35B-A3B GGUF（Unsloth Dynamic v3.5 · A100 UD-Q4_K_XL + MTP）"
     category: "llm"
-    description: "Unsloth 精调 Qwen4-35B-A3B GGUF 量化版（实测 Q4_K_M 磁盘双片 32.77 GiB，其中 10.73 GiB PLE 词表常驻系统内存、GPU 权重 22.04 GiB，Apache-2.0），A100 40GB 及以上极速稳跑；单卡 L4 24GB 请选用专属「Qwen4-35B-A3B L4 极速版（IQ4_XS）」。"
+    description: "Unsloth Dynamic v3.5 精调 Qwen4-35B-A3B GGUF 量化版（Apache-2.0，UD-Q4_K_XL 磁盘双片 34.10 GiB，其中 23.37 GiB 主权重进显存、10.73 GiB PLE 词表驻留系统内存），内置原生 MTP 投机解码（n_max=2），A100 40GB 及以上极速稳跑；单卡 L4 24GB 请选用专属「Qwen4-35B-A3B L4 极速版（UD-Q3_K_XL）」。"
     default_gpu: "A100-40GB"
-    estimated_vram_gb: 24.5
-    estimated_disk_gb: 35.5
+    estimated_vram_gb: 25.2
+    estimated_disk_gb: 37
     model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
     license_name: "Apache-2.0"
     params_b: 35
-    default_quant: "gguf_q4"
-    release_label: "2026-12 热榜#1"
+    default_quant: "UD-Q4_K_XL"
+    release_label: "2026-12 UDv3.5"
     source_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
     supports_tuning: true
     workflow:
       engine: "llama-server"
       model_id: "unsloth/Qwen4-35B-A3B-GGUF"
       port: 8000
-      quant_tag: "Q4_K_M"
-      ctx_size: 16384
+      quant_tag: "UD-Q4_K_XL"
+      ctx_size: 32768
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
       uncensored_lora: "off"
+      l4_speed_source: "estimated"
+      l4_speed_label: "A100-40GB 估算高速输出（UD-Q4_K_XL + 内置 MTP，按带宽估算）"
+      vram_ledger: "主权重 23.37G(UD-Q4_K_XL) + 驻内存 PLE 10.73G + 32K 混合 KV 0.89G + 开销 0.94G → 32K 约 25.2G"
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_qwen4_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_gguf_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -fa on -ctk q8_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2 --jinja --reasoning-format auto > /tmp/nexus_qwen4_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_gguf_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen4-35B-A3B-GGUF"}
-      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q3_K_XL", "IQ2_XXS", "Q5_K_M"]}
-      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "quant_tag", label: "GGUF 量化档位（Unsloth Dynamic v3.5）", type: "select", default: "UD-Q4_K_XL", options: ["UD-Q4_K_XL", "UD-Q6_K", "UD-Q8_K_XL", "UD-Q3_K_XL", "Q4_K_M", "IQ4_XS"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
+      - {key: "spec_mode", label: "投机解码开关（内置 MTP）", type: "select", default: "mtp", options: ["mtp", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步最大草稿词元", type: "number", default: 2}
       - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-muse-glimmer-15-30b"

@@ -10,12 +10,12 @@ import (
 // TestS88L4ImageUpgrade25RecipesAndInvariants 全面验证第二阶段 L4 生图升级后的 25 款生图配方、
 // 新增 5 款 2026 T1 L4 生图配方、3 款下放 L4 配方、存量纠偏与全部强守卫不变量。
 func TestS88L4ImageUpgrade25RecipesAndInvariants(t *testing.T) {
-	if ExpectedBuiltinCount != 136 {
-		t.Fatalf("ExpectedBuiltinCount 应为 136，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 141 {
+		t.Fatalf("ExpectedBuiltinCount 应为 141，实际=%d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
-		t.Fatalf("加载 136 款内置模型清单失败: %v", err)
+		t.Fatalf("加载 141 款内置模型清单失败: %v", err)
 	}
 	images := cat.ByCategory(string(CategoryImage))
 	if len(images) != 25 {
@@ -242,6 +242,7 @@ func TestS88WorkflowExtFieldsParsingAndNegativeRejections(t *testing.T) {
 			"models/llm_l4.yaml":        {Data: []byte("models:\n")},
 			"models/g4_blackwell.yaml":  {Data: []byte("models:\n")},
 			"models/strata.yaml":        {Data: []byte("models:\n")},
+			"models/basalt.yaml":        {Data: []byte("models:\n")},
 			"models/uncensored.yaml":    {Data: []byte("models:\n")},
 			"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 			"models/image.yaml":         {Data: []byte(imgYAML)},

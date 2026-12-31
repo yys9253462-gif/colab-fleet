@@ -10,15 +10,15 @@ import (
 // TestS85StrataBuiltinCatalogFourFlagships 验证首批 4 款免门禁 Strata 王牌配方的全部元数据、
 // 协议推导、默认健康路径、实测/估算速度口径以及 ToMap 透传一致性。
 func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
-	if ExpectedBuiltinCount != 136 {
-		t.Fatalf("ExpectedBuiltinCount 应升级为 136，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 141 {
+		t.Fatalf("ExpectedBuiltinCount 应升级为 141，实际=%d", ExpectedBuiltinCount)
 	}
 	if got := ResolveProtocol(string(CategoryLLM), string(EngineStrata)); got != ProtocolChat {
 		t.Fatalf("EngineStrata 协议推导应为 %s，实际=%s", ProtocolChat, got)
 	}
 	cat := MustLoad()
-	if cat.Len() != 136 {
-		t.Fatalf("内置目录总数应为 136，实际=%d", cat.Len())
+	if cat.Len() != 141 {
+		t.Fatalf("内置目录总数应为 141，实际=%d", cat.Len())
 	}
 
 	type wantStrata struct {
@@ -114,6 +114,22 @@ func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
 			minRAM: 150, lowRAM: 140, compDisk: 0, tableDisk: 103.0,
 			ctxSize: 32768, kvType: "int8", lowMode: "auto", specMode: "dspark",
 			speedSrc: "measured", licenseSub: "MIT",
+		},
+		"model-qwen4-35b-a3b-strata": {
+			cat: CategoryLLM, gpu: "L4-24GB", paramsB: 35.0, vram: 20.4, disk: 54,
+			family: "q4_lite", variant: "UD-Q6_K",
+			repo: "unsloth/Qwen4-35B-A3B-GGUF", companion: "",
+			minRAM: 34, lowRAM: 24, compDisk: 0, tableDisk: 0,
+			ctxSize: 32768, kvType: "int8", lowMode: "auto", specMode: "auto",
+			speedSrc: "estimated", licenseSub: "Apache-2.0",
+		},
+		"model-qwen4-35b-a3b-uncensored-strata": {
+			cat: CategoryUncensored, gpu: "L4-24GB", paramsB: 35.0, vram: 20.4, disk: 54,
+			family: "q4_lite", variant: "UD-Q6_K",
+			repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", companion: "",
+			minRAM: 34, lowRAM: 24, compDisk: 0, tableDisk: 0,
+			ctxSize: 32768, kvType: "int8", lowMode: "auto", specMode: "auto",
+			speedSrc: "measured", licenseSub: "Apache-2.0",
 		},
 	}
 
@@ -242,6 +258,7 @@ func TestS85StrataYAMLDefaultHealthPathAndGuardRejections(t *testing.T) {
 		"models/llm_l4.yaml":        {Data: []byte("models:\n")},
 		"models/g4_blackwell.yaml":  {Data: []byte("models:\n")},
 		"models/strata.yaml":        {Data: []byte(strings.Replace(yamlSrc, `strata_family: "nemochonk"`, `strata_family: "deepseek_unknown"`, 1))},
+		"models/basalt.yaml":        {Data: []byte("models:\n")},
 		"models/uncensored.yaml":    {Data: []byte("models:\n")},
 		"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 		"models/image.yaml":         {Data: []byte("models:\n")},

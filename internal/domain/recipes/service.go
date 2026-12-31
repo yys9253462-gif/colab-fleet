@@ -281,7 +281,7 @@ func (s *Service) attachRecipeGuide(rec *RecipeOut) {
 	rec.Guide = spec.Guide.Clone()
 }
 
-// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 136 款内置模型）。
+// ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 141 款内置模型）。
 func (s *Service) ListRecipes(ctx context.Context, category string) ([]RecipeOut, error) {
 	var cnt int
 	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE builtin = 1`).Scan(&cnt); err == nil && cnt < catalog.ExpectedBuiltinCount {

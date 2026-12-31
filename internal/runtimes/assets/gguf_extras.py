@@ -52,6 +52,23 @@ def select_mmproj_file(repo_files, preferred_quant="", file_sizes=None):
     cands.sort(key=lambda it: (it[1] if it[1] > 0 else (1 << 60), len(it[0]), it[0].lower()))
     return next((p for tag in order for p, _ in cands if _ext_match_tag(p[:-5], tag)), cands[0][0])
 
+def has_builtin_qwen4_ud35_mtp(repo_id, preferred_quant="", repo_files=None):
+    """判断主模型是否为已原生内置 blk.40 MTP 的 Qwen4-35B-A3B Dynamic v3.5（UD-*）量化权重。"""
+    rid = (repo_id or "").strip().lower()
+    q = (preferred_quant or "").strip().lower()
+    files = [str(f or "").strip().replace("\\", "/") for f in (repo_files or ())]
+    is_q4 = ("qwen4-35b-a3b" in rid) or any("qwen4-35b-a3b" in f.lower() for f in files)
+    if not is_q4:
+        return False
+    if q.startswith("ud-"):
+        return True
+    if not q:
+        return False
+    # 兼容未写 UD- 前缀但同仓实际仅以 UD-<quant> 提供的 Dynamic v3.5 档位，同时排除显式非 UD 同名权重
+    has_ud_match = any(f.lower().endswith(".gguf") and _ext_match_tag(f[:-5], f"ud-{q}") for f in files)
+    has_plain_match = any(f.lower().endswith(".gguf") and _ext_match_tag(f[:-5], q) and not _ext_re.search(r"(?:^|[/_-])ud-", f.lower()) for f in files)
+    return has_ud_match and not has_plain_match
+
 def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selector):
     """根据环境变量场景开关统一决定配套草稿权重（dflash/mtp）与视觉投影权重（mmproj）。"""
     spec_mode = (env.get("NEXUS_LLAMA_SPEC_MODE") or "").strip().lower()
@@ -64,7 +81,9 @@ def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selecto
             if (df := dflash_selector(repo_files, preferred_quant, file_sizes=size_map or None)):
                 draft_file, draft_kind = df, "dflash"
         if not draft_file and spec_mode == "mtp":
-            if (mf := select_mtp_draft_file(repo_files, preferred_quant, file_sizes=size_map or None)):
+            if has_builtin_qwen4_ud35_mtp(env.get("NEXUS_GGUF_REPO") or "", preferred_quant, repo_files):
+                print("[星穹GGUF] 检测到 Qwen4-35B-A3B Dynamic v3.5（UD-*）已原生内置 blk.40 MTP，自动跳过冗余下载外部 MTP/mtp-*.gguf，将直接使用原生内置 MTP 投机解码", flush=True)
+            elif (mf := select_mtp_draft_file(repo_files, preferred_quant, file_sizes=size_map or None)):
                 draft_file, draft_kind = mf, "mtp"
     mmproj_req = (env.get("NEXUS_LLAMA_MMPROJ") or "off").strip().lower()
     mmproj_file = ""

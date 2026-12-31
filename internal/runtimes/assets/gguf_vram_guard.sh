@@ -100,12 +100,20 @@
       if [ "$_spec_mode" = "on" ] || [ "$_spec_mode" = "dflash" ] || [ "$_spec_mode" = "mtp" ]; then
         _dflash_min_headroom=512
       fi
-      if [ -n "$_gpu_free" ] && [ "$_w_mib" -gt 0 ]; then
+      _ncmoe_hint="$(printf '%s' "${NEXUS_LLAMA_N_CPU_MOE:-}" | tr '[:upper:]' '[:lower:]')"
+      if [ "$_dflash_type" = "draft-mtp" ] && [ -z "$LOCAL_DRAFT" ] && [ -n "$_ncmoe_hint" ] && [ "$_ncmoe_hint" != "off" ] && [ "$_ncmoe_hint" != "0" ]; then
+        # 原生内置 MTP（无外置 -md 文件）零新增权重显存占用，且 MoE 专家层由后续 --n-cpu-moe 按显存自动卸载兜底
+        _dflash_active=1
+      elif [ -n "$_gpu_free" ] && [ "$_w_mib" -gt 0 ]; then
         _dflash_headroom=$(( _gpu_free - _w_mib - _draft_mib ))
         if [ "$_dflash_headroom" -ge "$_dflash_min_headroom" ]; then
           _dflash_active=1
         else
-          echo "[星穹GGUF] 提示：显卡显存余量紧凑（扣除主/草稿权重后仅剩 ${_dflash_headroom} MiB），已自动跳过 DFlash 投机加速以保障主模型稳跑"
+          if [ "$_dflash_type" = "draft-mtp" ]; then
+            echo "[星穹GGUF] 提示：显卡显存余量紧凑（扣除主/草稿权重后仅剩 ${_dflash_headroom} MiB），已自动跳过 MTP 投机加速以保障主模型稳跑"
+          else
+            echo "[星穹GGUF] 提示：显卡显存余量紧凑（扣除主/草稿权重后仅剩 ${_dflash_headroom} MiB），已自动跳过 DFlash 投机加速以保障主模型稳跑"
+          fi
         fi
       else
         _dflash_active=1

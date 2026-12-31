@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：Strata 稀疏大专家引擎全五大家族 9 款免门禁王牌（5 款通用旗舰 + 4 款去审查版）
+# 星穹算力台二代内置模型清单：Strata 稀疏大专家引擎全六大家族 11 款免门禁王牌（6 款通用旗舰 + 5 款去审查版）
 models:
   - id: "model-nemochonk-nano-95b-strata"
     name: "NemoChonk Nano 95B-A7B Strata（L4 实测 57~67 词元/秒 · 稀疏大专家）"
@@ -384,4 +384,88 @@ models:
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
       - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
       - {key: "spec_mode", label: "投机解码模式", type: "select", default: "dspark", options: ["dspark", "auto", "off"]}
+      - {key: "port", label: "服务监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-strata"
+    name: "Qwen4-35B-A3B Strata（L4 准无损 UD-Q6_K · 可选 8-bit UD-Q8_K_XL）"
+    category: "llm"
+    description: "Strata v0.2.47（q4_lite 家族）异构流式版 Qwen4-35B-A3B（Apache-2.0，默认 UD-Q6_K 双片 47.45 GiB，可选 8-bit 准无损 UD-Q8_K_XL 59.06 GiB，在 L4 显存 + 50G 内存共 70.5 GiB 内零换页稳跑），自动控池稳守 L4 红线并支持原生投机加速，常规需 34 GiB 内存（低内存 24 GiB），需整卡独占运行。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.4
+    estimated_disk_gb: 54
+    model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 35.0
+    default_quant: "UD-Q6_K"
+    release_label: "2026-12 Strata 6/8bit"
+    source_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "strata"
+      model_id: "unsloth/Qwen4-35B-A3B-GGUF"
+      port: 8000
+      health_path: "/health"
+      strata_family: "q4_lite"
+      strata_variant: "UD-Q6_K"
+      min_ram_gb: 34
+      low_ram_min_gb: 24
+      companion_disk_gb: 0
+      table_disk_gb: 0
+      ctx_size: 32768
+      kv_cache_type: "int8"
+      low_ram_mode: "auto"
+      spec_mode: "auto"
+      l4_speed_source: "estimated"
+      l4_speed_label: "L4 估算 38–60 词元/秒（Strata q4_lite 异构热池 + 原生投机，基于架构估算）"
+      l4_ttft_label: "L4 估算首字 <0.6 秒"
+      vram_ledger: "热专家池+常驻主干 18.6G + KV(32K int8 约 0.8G) + 开销 1.0G → L4 约 20.4G（UD-Q6_K 47.45G / UD-Q8_K_XL 59.06G，L4+内存 70.5G 内零换页）"
+      packages: ["huggingface_hub"]
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen4-35B-A3B-GGUF"}
+      - {key: "strata_variant", label: "Strata 权重档位（UD-Q8_K_XL 准无损）", type: "select", default: "UD-Q6_K", options: ["UD-Q6_K", "UD-Q8_K_XL", "UD-Q4_K_XL", "UD-Q3_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
+      - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
+      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "mtp", "off"]}
+      - {key: "port", label: "服务监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-uncensored-strata"
+    name: "Qwen4-35B-A3B 去审查 Strata（L4 准无损 UD-Q6_K · 可选 8-bit）"
+    category: "uncensored"
+    description: "SC117 去审查消融版 Qwen4-35B-A3B 搭配 Strata v0.2.47（q4_lite 家族，Apache-2.0，默认 UD-Q6_K 47.45 GiB，可选 8-bit 准无损 UD-Q8_K_XL 59.06 GiB，L4 显存 + 50G 内存共 70.5 GiB 内零换页），兼顾高保真零拒答输出与异构热专家加速，常规需 34 GiB 内存（低内存 24 GiB），需整卡独占运行。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.4
+    estimated_disk_gb: 54
+    model_repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 35.0
+    default_quant: "UD-Q6_K"
+    release_label: "2026-12 Strata无审查"
+    source_url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "strata"
+      model_id: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+      port: 8000
+      health_path: "/health"
+      strata_family: "q4_lite"
+      strata_variant: "UD-Q6_K"
+      min_ram_gb: 34
+      low_ram_min_gb: 24
+      companion_disk_gb: 0
+      table_disk_gb: 0
+      ctx_size: 32768
+      kv_cache_type: "int8"
+      low_ram_mode: "auto"
+      spec_mode: "auto"
+      l4_speed_source: "measured"
+      l4_speed_label: "L4-24GB 真机实测 55.6 词元/秒（UD-Q6_K 47.45G + 7513 热专家显存缓存 98.4% 命中，提示词 80.8 词元/秒）"
+      l4_ttft_label: "L4-24GB 真机实测首字 1.69 秒"
+      vram_ledger: "热专家池+常驻主干 18.6G + KV(32K int8 约 0.8G) + 开销 1.0G → L4 约 20.4G（UD-Q6_K 47.45G / UD-Q8_K_XL 59.06G，L4+内存 70.5G 内零换页）"
+      packages: ["huggingface_hub"]
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"}
+      - {key: "strata_variant", label: "Strata 权重档位（UD-Q8_K_XL 准无损）", type: "select", default: "UD-Q6_K", options: ["UD-Q6_K", "UD-Q8_K_XL", "UD-Q4_K_XL", "UD-Q3_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口大小", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "auto"]}
+      - {key: "low_ram_mode", label: "低内存专家映射模式", type: "select", default: "auto", options: ["auto", "on", "off"]}
+      - {key: "spec_mode", label: "投机解码模式", type: "select", default: "auto", options: ["auto", "mtp", "off"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}

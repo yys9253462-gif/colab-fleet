@@ -1685,7 +1685,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 获取 136 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
+        /** 获取 141 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存） */
         get: operations["get-recipes"];
         put?: never;
         post?: never;
@@ -3629,6 +3629,12 @@ export interface components {
             vram_used_gb?: number;
         };
         DeploymentReconfigureRequest: {
+            /** @description 可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off，兼容顶层或 params 传入） */
+            basalt_drafter?: string;
+            /** @description 可选 Basalt PLE 词表读取模式（ram/direct，兼容顶层或 params 传入） */
+            basalt_ple_io?: string;
+            /** @description 可选 Basalt 权重档位（NVFP4/MXFP8，兼容顶层或 params 传入） */
+            basalt_variant?: string;
             force_override?: boolean;
             /** @description 门控模型可选 HuggingFace 访问令牌（仅用于本次远端拉取，绝不落库） */
             hf_token?: string;
@@ -5667,6 +5673,12 @@ export interface components {
             recipe_name: string;
         };
         RecipeDeployRequest: {
+            /** @description 可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off，兼容顶层或 params 传入） */
+            basalt_drafter?: string;
+            /** @description 可选 Basalt PLE 词表读取模式（ram/direct，兼容顶层或 params 传入） */
+            basalt_ple_io?: string;
+            /** @description 可选 Basalt 权重档位（NVFP4/MXFP8，兼容顶层或 params 传入） */
+            basalt_variant?: string;
             /** @description 是否已明确确认覆盖目标节点的独占认领锁 */
             confirm_locked_node?: boolean;
             /**
@@ -6874,6 +6886,12 @@ export interface components {
             weights_gb: number;
         };
         VRAMMatrixRequest: {
+            /** @description 可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off） */
+            basalt_drafter?: string;
+            /** @description 可选 Basalt PLE 词表读取模式（ram/direct） */
+            basalt_ple_io?: string;
+            /** @description 可选 Basalt 权重档位（NVFP4/MXFP8） */
+            basalt_variant?: string;
             /**
              * Format: int64
              * @description 并发批次大小
@@ -6915,6 +6933,8 @@ export interface components {
             include_node_capacity?: boolean;
             /** @description 可选 vLLM 键值缓存精度（auto/fp8/nvfp4） */
             kv_cache_dtype?: string;
+            /** @description 可选 KV 缓存量化精度（如 int8/fp16/nvfp4/q8_0_q4_0） */
+            kv_cache_type?: string;
             /** @description 可选 Strata 低内存专家映射模式（auto/on/off） */
             low_ram_mode?: string;
             /**
@@ -6929,6 +6949,8 @@ export interface components {
              * @description 模型参数量（单位：十亿；未传时按配方回填或默认 14）
              */
             model_params_b?: number;
+            /** @description 可选并发推理路数（如 1/2/4/8） */
+            parallel_slots?: string;
             /** @description 可选量化与加速路线标签（用于视频/图像/音频量化路线显存与磁盘动态联动） */
             quant_tag?: string;
             /** @description 量化精度（fp16/bf16/fp8/int8/int4/gguf_q4；未传时按配方回填或默认 int8） */
@@ -6941,7 +6963,7 @@ export interface components {
             resolution?: string;
             /** @description 可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用） */
             uncensored_lora?: string;
-            /** @description 可选 vLLM 多模态视觉看图开关（off/on，开启时加载 Qwen4 原生视觉分支并计入视觉显存） */
+            /** @description 可选多模态视觉看图开关（vLLM 支持 off/on，Basalt 支持 off/dynamic 且兼容 on） */
             vision_mode?: string;
         };
         VRAMMatrixResponse: {
@@ -12050,6 +12072,16 @@ export interface operations {
                 extra_overhead_gb?: number;
                 /** @description 预计模型权重磁盘占用 GB（留空则自动回填或使用默认 35） */
                 estimated_disk_gb?: number;
+                /** @description 可选 Basalt 权重档位（NVFP4/MXFP8） */
+                basalt_variant?: string;
+                /** @description 可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off） */
+                basalt_drafter?: string;
+                /** @description 可选 Basalt PLE 词表读取模式（ram/direct） */
+                basalt_ple_io?: string;
+                /** @description 可选 KV 缓存量化精度 */
+                kv_cache_type?: string;
+                /** @description 可选并发推理路数 */
+                parallel_slots?: string;
             };
             header?: {
                 Authorization?: string;

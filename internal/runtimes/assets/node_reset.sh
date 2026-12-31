@@ -29,7 +29,7 @@ for _i in 1 2 3 4 5 6 7 8; do
   NEXUS_ANCESTORS="$NEXUS_ANCESTORS$_p "
 done
 _nexus_uid=$(id -u 2>/dev/null || echo "")
-NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_custom_runner_|nexus_asr_server_|comfy_paths_[0-9]+[.]yaml|comfy_out_[0-9]+|comfy_tmp_[0-9]+|sglang|(^|[/[:space:]])(sgl-omni|ollama|uvicorn|strata(-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$)'
+NEXUS_PAT='vllm[.]entrypoints|llama-server|llama_cpp[.]server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_basalt_runner_|nexus_custom_runner_|nexus_asr_server_|comfy_paths_[0-9]+[.]yaml|comfy_out_[0-9]+|comfy_tmp_[0-9]+|sglang|(^|[/[:space:]])(sgl-omni|ollama|uvicorn|basalt|strata(-q4-lite|-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$)'
 if [ "$NEXUS_KILL_TRAINING" = "1" ]; then
   NEXUS_PAT="${NEXUS_PAT}|nexus_train_job|voice_train[.]py|omnivoice[.]cli[.]train|sft_nexus[.]py|train_voxcpm_finetune[.]py|/(nexus_train|colab-nexus/train|colab-nexus-train-[0-9]+)/train-"
 fi
@@ -194,13 +194,13 @@ fi
 # 进程清杀完毕即刻上报 __NEXUS_RESET_KILLED__，防止后续清理数十 GB 缓存超时或失败导致已死部署漏回写停服。
 echo "__NEXUS_RESET_KILLED__:${NEXUS_KILLED}"
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
-  rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_strata_* "${NEXUS_RUN_DIR}"/nexus_gguf_draft_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_draft_kind_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_mmproj_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_lora_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_weight_bytes_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_comfy_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args "${NEXUS_RUN_DIR}"/nexus_vllm_spec_*.json "${NEXUS_RUN_DIR}"/sgl_*_*.yaml "${NEXUS_RUN_DIR}"/comfy_paths_*.yaml "${NEXUS_RUN_DIR}"/.audio_c.* "${NEXUS_RUN_DIR}"/.sgl_ov.* "${NEXUS_RUN_DIR}"/.vllm_c.* "${NEXUS_RUN_DIR}"/.nexus_strata_res_*.py 2>/dev/null || true
+  rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_strata_* "${NEXUS_RUN_DIR}"/nexus_basalt_* "${NEXUS_RUN_DIR}"/nexus_gguf_draft_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_draft_kind_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_mmproj_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_lora_*.txt "${NEXUS_RUN_DIR}"/nexus_gguf_weight_bytes_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_comfy_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json "${NEXUS_RUN_DIR}"/nexus_vllm_parser_*.args "${NEXUS_RUN_DIR}"/nexus_vllm_spec_*.json "${NEXUS_RUN_DIR}"/sgl_*_*.yaml "${NEXUS_RUN_DIR}"/comfy_paths_*.yaml "${NEXUS_RUN_DIR}"/.audio_c.* "${NEXUS_RUN_DIR}"/.sgl_ov.* "${NEXUS_RUN_DIR}"/.vllm_c.* "${NEXUS_RUN_DIR}"/.nexus_strata_res_*.py "${NEXUS_RUN_DIR}"/.nexus_basalt_res_*.py 2>/dev/null || true
   # 仅重置时清理已停止引擎的私有副本、ComfyUI 临时产出和未完成暂存。
   rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs "$NEXUS_RUN_DIR"/comfy_out_* "$NEXUS_RUN_DIR"/comfy_tmp_* "$NEXUS_RUN_DIR"/comfy_models_* 2>/dev/null || true
   rm -rf "${NEXUS_RUN_DIR}"/probe.* "${NEXUS_RUN_DIR}"/whl.* "${NEXUS_RUN_DIR}"/asr_tmp 2>/dev/null || true
 fi
 # 历史 /tmp 文件严格校验非软链且属于当前用户才删除，防止超级用户或共享主机跨用户误删。
-for _lf in /tmp/nexus_*_runner_*.sh /tmp/nexus_mm_server_*.py /tmp/nexus_asr_server_*.py /tmp/nexus_vllm_*.log /tmp/nexus_gguf_*.log /tmp/nexus_mm_*.log /tmp/nexus_strata_*.log /tmp/nexus_custom_*.log /tmp/nexus_*_path_*.txt /tmp/nexus_strata_*; do
+for _lf in /tmp/nexus_*_runner_*.sh /tmp/nexus_mm_server_*.py /tmp/nexus_asr_server_*.py /tmp/nexus_vllm_*.log /tmp/nexus_gguf_*.log /tmp/nexus_mm_*.log /tmp/nexus_strata_*.log /tmp/nexus_basalt_*.log /tmp/nexus_custom_*.log /tmp/nexus_*_path_*.txt /tmp/nexus_strata_* /tmp/nexus_basalt_*; do
   [ -e "$_lf" ] || [ -L "$_lf" ] || continue
   if [ ! -L "$_lf" ] && [ -f "$_lf" ] && [ -O "$_lf" ]; then
     rm -f -- "$_lf" 2>/dev/null || true
@@ -230,7 +230,7 @@ if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then
     fi
   }
   if [ -n "$_nh" ]; then
-    for _cd in "$_nh/.cache/colab-nexus/mm_models" "$_nh/.cache/colab-nexus/gguf_models" "$_nh/.cache/colab-nexus/strata_models" "$_nh/.cache/uv" "$_nh/.cache/pip" "$_nh/.cache/huggingface/xet"; do
+    for _cd in "$_nh/.cache/colab-nexus/mm_models" "$_nh/.cache/colab-nexus/gguf_models" "$_nh/.cache/colab-nexus/strata_models" "$_nh/.cache/colab-nexus/basalt_models" "$_nh/.cache/uv" "$_nh/.cache/pip" "$_nh/.cache/huggingface/xet"; do
       if _nexus_safe_path "$_cd"; then
         _nexus_clean_cache_dir "$_cd"
       elif [ -e "$_cd" ] || [ -L "$_cd" ]; then
@@ -238,7 +238,7 @@ if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then
       fi
     done
   fi
-  for _cd in "/tmp/colab-nexus-mm-models-$(id -u)" "/tmp/colab-nexus-gguf-models-$(id -u)" "/tmp/colab-nexus-strata-models-$(id -u)" "/dev/shm/colab-nexus-strata-shm" /tmp/nexus_mm_models /tmp/nexus_gguf_models /tmp/nexus_strata_models /tmp/nexus-llama-dl-* /tmp/nexus-strata-dl-*; do
+  for _cd in "/tmp/colab-nexus-mm-models-$(id -u)" "/tmp/colab-nexus-gguf-models-$(id -u)" "/tmp/colab-nexus-strata-models-$(id -u)" "/tmp/colab-nexus-basalt-models-$(id -u)" "/dev/shm/colab-nexus-strata-shm" /tmp/nexus_mm_models /tmp/nexus_gguf_models /tmp/nexus_strata_models /tmp/nexus_basalt_models /tmp/nexus-llama-dl-* /tmp/nexus-strata-dl-* /tmp/nexus-basalt-dl-*; do
     _nexus_clean_cache_dir "$_cd"
   done
   for _lb in "/opt/nexus-llama" "${_nh:+$_nh/.local/opt/nexus-llama}"; do
@@ -253,7 +253,13 @@ if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then
       _nexus_clean_cache_dir "$_cd"
     done
   done
-  for _cd in "${NEXUS_MM_CACHE_DIR:-}" "${NEXUS_GGUF_CACHE_DIR:-}" "${NEXUS_STRATA_CACHE_DIR:-}"; do
+  for _bb in "/opt/nexus-basalt" "${_nh:+$_nh/.local/opt/nexus-basalt}"; do
+    [ -n "$_bb" ] && _nexus_safe_path "$_bb" && [ ! -L "$_bb" ] && [ -d "$_bb" ] && [ -O "$_bb" ] || continue
+    for _cd in "$_bb"/nexus-basalt-dl-*; do
+      _nexus_clean_cache_dir "$_cd"
+    done
+  done
+  for _cd in "${NEXUS_MM_CACHE_DIR:-}" "${NEXUS_GGUF_CACHE_DIR:-}" "${NEXUS_STRATA_CACHE_DIR:-}" "${NEXUS_BASALT_CACHE_DIR:-}"; do
     [ -n "$_cd" ] || continue
     if _nexus_safe_path "$_cd"; then
       _nexus_clean_cache_dir "$_cd"

@@ -140,7 +140,7 @@ PIDS=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
       matched = 1
     } else if (cmd ~ ("(comfy_paths_" port "\\.yaml|comfy_out_" port "|comfy_tmp_" port ")([^0-9A-Za-z_]|$)")) {
       matched = 1
-    } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn|strata(-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
+    } else if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_basalt_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn|basalt|strata(-q4-lite|-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
       pat = "(--port[= ]*" port "|-p[= ]*" port "|:" port "|_" port "\\.sh|_" port "\\.py|_" port "\\.json)([^0-9]|$)"
       if (cmd ~ pat) {
         matched = 1
@@ -225,7 +225,7 @@ if [ ! -L "$_nexus_meta" ] && [ -O "$_nexus_meta" ]; then
 elif [ -e "$_nexus_meta" ] || [ -L "$_nexus_meta" ]; then
   echo "[提示] 已跳过其他用户的模型清单或符号链接" >&2
 fi
-for _nexus_old in "/tmp/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_strata_path_${NEXUS_CLEAN_PORT}.txt"; do
+for _nexus_old in "/tmp/nexus_mm_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_strata_path_${NEXUS_CLEAN_PORT}.txt" "/tmp/nexus_basalt_path_${NEXUS_CLEAN_PORT}.txt"; do
   if [ ! -L "$_nexus_old" ] && [ -O "$_nexus_old" ]; then rm -f -- "$_nexus_old" || true; fi
 done
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
@@ -265,6 +265,10 @@ __NEXUS_SHM_CLEAN__
     "${NEXUS_RUN_DIR}/nexus_strata_install_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_strata_ready_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_strata_engine_${NEXUS_CLEAN_PORT}.log" \
+    "${NEXUS_RUN_DIR}/nexus_basalt_path_${NEXUS_CLEAN_PORT}.txt" \
+    "${NEXUS_RUN_DIR}/nexus_basalt_config_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_basalt_manifest_${NEXUS_CLEAN_PORT}.json" \
+    "${NEXUS_RUN_DIR}/nexus_basalt_install_${NEXUS_CLEAN_PORT}.json" \
     "${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/nexus_gguf_draft_${NEXUS_CLEAN_PORT}.txt" \
     "${NEXUS_RUN_DIR}/nexus_gguf_draft_kind_${NEXUS_CLEAN_PORT}.txt" \

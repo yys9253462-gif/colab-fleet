@@ -112,15 +112,21 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 
 	recWF := s.recipeWorkflowForProbe(ctx, dep.RecipeID)
 	healthPath := "/v1/models"
-	if dep.EngineType == string(catalog.EngineStrata) || (dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(dep.ModelName, dep.Params, recWF)) {
+	if dep.EngineType == string(catalog.EngineStrata) || dep.EngineType == string(catalog.EngineBasalt) || (dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(dep.ModelName, dep.Params, recWF)) {
 		healthPath = "/health"
 	}
 	var speedEngine string
-	if dep.TuningProtocol == string(catalog.ProtocolChat) &&
-		(dep.EngineType == string(catalog.EngineLlamaServer) ||
-			dep.EngineType == string(catalog.EngineVLLM) ||
-			dep.EngineType == string(catalog.EngineStrata)) {
-		speedEngine = dep.EngineType
+	if dep.TuningProtocol == string(catalog.ProtocolChat) {
+		switch dep.EngineType {
+		case string(catalog.EngineLlamaServer), string(catalog.EngineVLLM), string(catalog.EngineBasalt):
+			speedEngine = dep.EngineType
+		case string(catalog.EngineStrata):
+			if strings.EqualFold(extractStringParam(dep.Params, recWF, "strata_family", ""), "q4_lite") {
+				speedEngine = "strata-q4-lite"
+			} else {
+				speedEngine = string(catalog.EngineStrata)
+			}
+		}
 	}
 	expectedLog := expectedLogFileForDeployment(dep, port)
 	semanticProbe := speedEngine == string(catalog.EngineLlamaServer) && s.semanticProbeDue(dep.ID, dep.Status, nowTime)
@@ -327,8 +333,10 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			speed = parsed.InferenceSpeed
 		} else if speedEngine == string(catalog.EngineLlamaServer) {
 			speed = s.latestLlamaResponseSpeed(ctx, dep.ID)
-		} else if speedEngine == string(catalog.EngineStrata) {
+		} else if speedEngine == string(catalog.EngineStrata) || speedEngine == "strata-q4-lite" {
 			speed = s.latestResponseSpeed(ctx, dep.ID, "strata_response")
+		} else if speedEngine == string(catalog.EngineBasalt) {
+			speed = s.latestResponseSpeed(ctx, dep.ID, "basalt_response")
 		}
 	}
 	// 状态未跃迁（升级前已在线或已失败的历史记录）不补写 ready_at，否则首次探活会把耗时记成"升级至今"。
@@ -647,6 +655,9 @@ func classifyLiveStage(p LiveProbeParsed, expectedModel string, customEngine boo
 		case "compiling":
 			return "compiling", "编译引擎", false, "正在编译推理引擎，完成后还需确认服务就绪。"
 		}
+	}
+	if p.HTTPCode == 503 {
+		return "loading", "加载分片", false, "推理服务正在载入模型权重（HTTP 503 加载中），请稍候。"
 	}
 	return "starting", "启动中", false, "远端服务进程存活，正在完成初始化监听。"
 }

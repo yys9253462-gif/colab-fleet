@@ -98,9 +98,11 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 
 	targetAudioRole := ""
 	targetIsStrata := false
+	targetIsBasalt := false
 	if rec != nil {
 		targetAudioRole = classifyAudioCoresidentRole(*rec)
 		targetIsStrata = isStrataRecipe(*rec)
+		targetIsBasalt = isBasaltRecipe(*rec)
 	}
 	for _, n := range nodes {
 		usableVRAM := EffectiveNodeUsableVRAMGB(n.GPUType, n.SourceType, n.VRAMTotalGB)
@@ -124,6 +126,11 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 			}
 			if n.ActiveDepCount > 0 || n.OccupiedVRAMGB > 0 {
 				coexistBlock = fmt.Sprintf("Strata 需整卡独占，禁止与节点 %s 已有活跃部署或占卡进程混部，请勾选「替换已有部署」或更换空闲显卡", n.Name)
+			}
+		} else if targetIsBasalt && rec != nil {
+			reqRAM, _, _ = basaltRAMRequirement(*rec, recipeParams)
+			if n.HasActiveStrata {
+				coexistBlock = fmt.Sprintf("节点 %s 当前正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡", n.Name)
 			}
 		} else if n.HasActiveStrata {
 			coexistBlock = fmt.Sprintf("节点 %s 当前正运行整卡独占 Strata 模型，禁止混部其他模型，请勾选「替换已有部署」或更换空闲显卡", n.Name)

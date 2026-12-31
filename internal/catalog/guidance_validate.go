@@ -1,4 +1,4 @@
-// 包 catalog 的选型导购启动期 8 条强门禁校验器，确保 136 款模型导购数据真实、合规、零漂移。
+// 包 catalog 的选型导购启动期 8 条强门禁校验器，确保 141 款模型导购数据真实、合规、零漂移。
 package catalog
 
 import (
@@ -169,7 +169,7 @@ func loadAndValidateGuidance(cat *Catalog, fsys fs.FS, enforceBuiltinRules bool)
 		}
 	}
 
-	// 门禁 2（后半）：强制内置校验时必须实现 136/136 双向全覆盖
+	// 门禁 2（后半）：强制内置校验时必须实现全量双向覆盖
 	if enforceBuiltinRules {
 		var missing []string
 		for _, m := range cat.models {
@@ -287,6 +287,9 @@ func validateGuideRecommendedGPUs(m ModelSpec, g SelectionGuide, loc string) err
 		}
 		if m.Workflow.Engine == string(EngineStrata) && gpu == "T4-16GB" {
 			return fmt.Errorf("%s Strata 模型 %s 的 recommended_gpus 禁止包含 T4-16GB", loc, m.ID)
+		}
+		if m.Workflow.Engine == string(EngineBasalt) && gpu != "G4-Blackwell-96GB" {
+			return fmt.Errorf("%s Basalt 引擎模型 %s 的 recommended_gpus 仅允许 G4-Blackwell-96GB，禁止混入 %q", loc, m.ID, gpu)
 		}
 		if isTrueNVFP4Model(m) && gpu != "G4-Blackwell-96GB" {
 			return fmt.Errorf("%s 原生 NVFP4 模型 %s 的 recommended_gpus 仅允许 G4-Blackwell-96GB，禁止混入 %q", loc, m.ID, gpu)

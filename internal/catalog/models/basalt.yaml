@@ -1,0 +1,86 @@
+# 星穹算力台二代内置模型清单：Basalt v0.12.0 原生单包引擎（2 款：通用旗舰 1 款 + 去审查 1 款，严格 Blackwell G4 sm_120 专属）
+models:
+  - id: "model-qwen4-35b-a3b-basalt"
+    name: "Qwen4-35B-A3B Basalt（G4 Blackwell 专属 · 单文件 NVFP4/MXFP8 + DFlash 2）"
+    category: "llm"
+    description: "Basalt v0.12.0 原生单包引擎版通义千问 Qwen4-35B-A3B（Apache-2.0，默认 NVFP4 单文件 32.02 GiB 全内置 PLE 词表+视觉+MTP+DFlash 2 草稿头，可选 MXFP8 57.62 GiB 准 BF16 无损），默认 128K int8 KV + 4 路并发 + 内存直读 PLE。仅支持 Blackwell G4（sm_120），L4/A100 架构不兼容已硬拦截。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 36.0
+    estimated_disk_gb: 36
+    model_repo: "jesdga/Qwen4-35B-A3B-Basalt"
+    license_name: "Apache-2.0"
+    params_b: 35.0
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4 Basalt"
+    source_url: "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"
+    supports_tuning: true
+    workflow:
+      engine: "basalt"
+      model_id: "jesdga/Qwen4-35B-A3B-Basalt"
+      port: 8000
+      health_path: "/health"
+      basalt_variant: "NVFP4"
+      basalt_drafter: "dflash2"
+      basalt_ple_io: "ram"
+      ctx_size: 131072
+      kv_cache_type: "int8"
+      vision_mode: "off"
+      parallel_slots: "4"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4-96GB 估算极速（Basalt NVFP4 + 内置 DFlash 2，按 Blackwell 带宽估算；仅支持 sm_120）"
+      l4_ttft_label: "G4-96GB 估算首字 <0.1 秒"
+      vram_ledger: "NVFP4 主体显存约 26.5G（32.02G 单包全内置 PLE+视觉+MTP+DFlash2）+ 128K int8 KV×4 约 6.5G + 开销 3.0G → 约 36.0G（MXFP8 57.62G 准 BF16；仅支持 G4）"
+      packages: ["huggingface_hub"]
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "jesdga/Qwen4-35B-A3B-Basalt"}
+      - {key: "basalt_variant", label: "Basalt 权重档位（NVFP4 32G / MXFP8 57.6G 准 BF16）", type: "select", default: "NVFP4", options: ["NVFP4", "MXFP8"]}
+      - {key: "basalt_drafter", label: "内置投机解码器", type: "select", default: "dflash2", options: ["dflash2", "dmtp", "mtp", "off"]}
+      - {key: "basalt_ple_io", label: "PLE 词表读取模式", type: "select", default: "ram", options: ["ram", "direct"]}
+      - {key: "ctx_size", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "nvfp4"]}
+      - {key: "vision_mode", label: "多模态视觉看图（内置视觉模块）", type: "select", default: "off", options: ["off", "dynamic"]}
+      - {key: "parallel_slots", label: "最大并发推理路数", type: "select", default: "4", options: ["1", "2", "4", "8"]}
+      - {key: "port", label: "服务监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-uncensored-basalt"
+    name: "Qwen4-35B-A3B 去审查 Basalt（G4 Blackwell 专属 · NVFP4/MXFP8 + DFlash 2）"
+    category: "uncensored"
+    description: "SC117 去审查消融版 Qwen4-35B-A3B 封装为 Basalt v0.12.0 原生单包（Apache-2.0，默认 NVFP4 32.02 GiB 全内置 PLE+视觉+MTP+DFlash 2，可选 MXFP8 57.62 GiB 准 BF16 无损），默认 128K int8 KV + 4 路并发零拒答高速输出。仅支持 Blackwell G4（sm_120），L4/A100 架构不兼容已硬拦截。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 36.0
+    estimated_disk_gb: 36
+    model_repo: "SC117/Qwen4-35B-A3B-abliterated-Basalt"
+    license_name: "Apache-2.0"
+    params_b: 35.0
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4 Basalt"
+    source_url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-Basalt"
+    supports_tuning: true
+    workflow:
+      engine: "basalt"
+      model_id: "SC117/Qwen4-35B-A3B-abliterated-Basalt"
+      port: 8000
+      health_path: "/health"
+      basalt_variant: "NVFP4"
+      basalt_drafter: "dflash2"
+      basalt_ple_io: "ram"
+      ctx_size: 131072
+      kv_cache_type: "int8"
+      vision_mode: "off"
+      parallel_slots: "4"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4-96GB 估算极速（Basalt 无审查 NVFP4 + 内置 DFlash 2，按 Blackwell 带宽估算；仅支持 sm_120）"
+      l4_ttft_label: "G4-96GB 估算首字 <0.1 秒"
+      vram_ledger: "NVFP4 主体显存约 26.5G（32.02G 单包全内置 PLE+视觉+MTP+DFlash2）+ 128K int8 KV×4 约 6.5G + 开销 3.0G → 约 36.0G（MXFP8 57.62G 准 BF16；仅支持 G4）"
+      packages: ["huggingface_hub"]
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "SC117/Qwen4-35B-A3B-abliterated-Basalt"}
+      - {key: "basalt_variant", label: "Basalt 权重档位（NVFP4 32G / MXFP8 57.6G 准 BF16）", type: "select", default: "NVFP4", options: ["NVFP4", "MXFP8"]}
+      - {key: "basalt_drafter", label: "内置投机解码器", type: "select", default: "dflash2", options: ["dflash2", "dmtp", "mtp", "off"]}
+      - {key: "basalt_ple_io", label: "PLE 词表读取模式", type: "select", default: "ram", options: ["ram", "direct"]}
+      - {key: "ctx_size", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "nvfp4"]}
+      - {key: "vision_mode", label: "多模态视觉看图（内置视觉模块）", type: "select", default: "off", options: ["off", "dynamic"]}
+      - {key: "parallel_slots", label: "最大并发推理路数", type: "select", default: "4", options: ["1", "2", "4", "8"]}
+      - {key: "port", label: "服务监听端口", type: "number", default: 8000}

@@ -108,12 +108,12 @@ fi
 eval "$(python3 - "$NEXUS_STRATA_INSTALL_META" <<'__NEXUS_STRATA_META__'
 import json, shlex, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-for k, env_k in (("strata_bin", "STRATA_BIN"), ("ctrl_dir", "CTRL_DIR"), ("ctrl_python", "CTRL_PYTHON")):
+for k, env_k in (("strata_bin", "STRATA_BIN"), ("ctrl_dir", "CTRL_DIR"), ("ctrl_python", "CTRL_PYTHON"), ("engine_bin", "ENGINE_BIN")):
     print(f"{env_k}={shlex.quote(str(m[k]))}")
 __NEXUS_STRATA_META__
 )"
-if [ -z "${STRATA_BIN:-}" ] || [ ! -x "$STRATA_BIN" ] || [ -z "${CTRL_PYTHON:-}" ] || [ ! -x "$CTRL_PYTHON" ]; then
-  echo "[星穹Strata] 错误：安装元数据异常，未定位到可执行 strata 或内置 Python" >&2
+if [ -z "${STRATA_BIN:-}" ] || [ ! -x "$STRATA_BIN" ] || [ -z "${CTRL_PYTHON:-}" ] || [ ! -x "$CTRL_PYTHON" ] || [ -z "${ENGINE_BIN:-}" ] || [ ! -x "$ENGINE_BIN" ]; then
+  echo "[星穹Strata] 错误：安装元数据异常，未定位到可执行 strata、引擎二进制或内置 Python" >&2
   exit 1
 fi
 

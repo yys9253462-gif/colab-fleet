@@ -18,8 +18,8 @@ import (
 //go:embed models/*.yaml guidance/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=37、uncensored=33、image=25、video=11、audio=30）。
-const ExpectedBuiltinCount = 136
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=39、uncensored=36、image=25、video=11、audio=30）。
+const ExpectedBuiltinCount = 141
 
 const (
 	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
@@ -35,6 +35,7 @@ var manifestOrder = []string{
 	"models/llm_l4.yaml",
 	"models/g4_blackwell.yaml",
 	"models/strata.yaml",
+	"models/basalt.yaml",
 	"models/uncensored.yaml",
 	"models/uncensored_l4.yaml",
 	"models/image.yaml",
@@ -58,13 +59,14 @@ var validEngines = map[Engine]bool{
 	EngineVLLM:           true,
 	EngineLlamaServer:    true,
 	EngineStrata:         true,
+	EngineBasalt:         true,
 	EngineDiffusersImage: true,
 	EngineDiffusersVideo: true,
 	EngineTTSServer:      true,
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 136 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 141 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -162,6 +164,11 @@ func validateModelSpec(m ModelSpec, sourceFile string) error {
 			return err
 		}
 	}
+	if m.Workflow.Engine == string(EngineBasalt) {
+		if err := validateBasaltWorkflowFields(m, sourceFile); err != nil {
+			return err
+		}
+	}
 	if err := validateOptionalWorkflowExtFields(m, sourceFile); err != nil {
 		return err
 	}
@@ -210,9 +217,9 @@ func validateOptionalWorkflowExtFields(m ModelSpec, sourceFile string) error {
 func validateStrataWorkflowFields(m ModelSpec, sourceFile string) error {
 	fam := strings.ToLower(strings.TrimSpace(m.Workflow.StrataFamily))
 	switch fam {
-	case "nemochonk", "qwen38", "hy4", "ling32", "dsv41":
+	case "nemochonk", "qwen38", "hy4", "ling32", "dsv41", "q4_lite":
 	default:
-		return fmt.Errorf("%s 模型 %s 的 strata_family 仅支持 nemochonk/qwen38/hy4/ling32/dsv41，实际: %q", sourceFile, m.ID, m.Workflow.StrataFamily)
+		return fmt.Errorf("%s 模型 %s 的 strata_family 仅支持 nemochonk/qwen38/hy4/ling32/dsv41/q4_lite，实际: %q", sourceFile, m.ID, m.Workflow.StrataFamily)
 	}
 	if strings.TrimSpace(m.Workflow.StrataVariant) == "" {
 		return fmt.Errorf("%s 模型 %s 缺少必填 strata_variant 权重档位标识", sourceFile, m.ID)
@@ -247,6 +254,33 @@ func validateStrataWorkflowFields(m ModelSpec, sourceFile string) error {
 	if m.Workflow.CompanionDiskGB+m.Workflow.TableDiskGB > m.EstimatedDiskGB {
 		return fmt.Errorf("%s 模型 %s 的伴生与查表磁盘之和（%.2f GB）超出 estimated_disk_gb（%.2f GB）",
 			sourceFile, m.ID, m.Workflow.CompanionDiskGB+m.Workflow.TableDiskGB, m.EstimatedDiskGB)
+	}
+	return nil
+}
+
+// validateBasaltWorkflowFields 严格校验 Basalt 引擎配方的权重档位、投机解码器、PLE 读取模式及 Blackwell G4 专属硬拦截。
+func validateBasaltWorkflowFields(m ModelSpec, sourceFile string) error {
+	if strings.TrimSpace(m.DefaultGPU) != "G4-Blackwell-96GB" {
+		return fmt.Errorf("%s Basalt 引擎模型 %s 仅支持 Blackwell G4（G4-Blackwell-96GB），禁止声明其他默认显卡 %q",
+			sourceFile, m.ID, m.DefaultGPU)
+	}
+	switch strings.TrimSpace(m.Workflow.BasaltVariant) {
+	case "NVFP4", "MXFP8":
+	default:
+		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_variant 仅支持 NVFP4/MXFP8，实际: %q",
+			sourceFile, m.ID, m.Workflow.BasaltVariant)
+	}
+	switch strings.TrimSpace(m.Workflow.BasaltDrafter) {
+	case "dflash2", "dmtp", "mtp", "off":
+	default:
+		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_drafter 仅支持 dflash2/dmtp/mtp/off，实际: %q",
+			sourceFile, m.ID, m.Workflow.BasaltDrafter)
+	}
+	switch strings.TrimSpace(m.Workflow.BasaltPleIO) {
+	case "ram", "direct":
+	default:
+		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_ple_io 仅支持 ram/direct，实际: %q",
+			sourceFile, m.ID, m.Workflow.BasaltPleIO)
 	}
 	return nil
 }
@@ -311,10 +345,14 @@ func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
 				m.ID, m.EstimatedDiskGB, m.DefaultGPU, usableDisk)
 		}
 	}
+	if m.Workflow.Engine == string(EngineBasalt) && m.DefaultGPU != "G4-Blackwell-96GB" {
+		return fmt.Errorf("Basalt 引擎模型 %s 仅支持 Blackwell G4（G4-Blackwell-96GB），禁止声明默认显卡 %q",
+			m.ID, m.DefaultGPU)
+	}
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 136 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 141 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
@@ -604,6 +642,8 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		{"model-ling-32-air-104b-strata", CategoryLLM, "ling32", "measured"},
 		{"model-deepseek-v41-flash-763b-strata", CategoryLLM, "dsv41", "measured"},
 		{"model-deepseek-v41-flash-763b-uncensored-strata", CategoryUncensored, "dsv41", "measured"},
+		{"model-qwen4-35b-a3b-strata", CategoryLLM, "q4_lite", "estimated"},
+		{"model-qwen4-35b-a3b-uncensored-strata", CategoryUncensored, "q4_lite", "measured"},
 	} {
 		spec, ok := cat.Get(st.id)
 		if !ok || spec.Category != st.cat || spec.Workflow.Engine != string(EngineStrata) || spec.Workflow.StrataFamily != st.family {
@@ -612,6 +652,24 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		if spec.Workflow.L4SpeedSource != st.source {
 			return fmt.Errorf("Strata 配方 %s 速度来源必须为 %q，实际 %q", st.id, st.source, spec.Workflow.L4SpeedSource)
 		}
+	}
+	for _, bs := range []struct {
+		id  string
+		cat Category
+	}{
+		{"model-qwen4-35b-a3b-basalt", CategoryLLM},
+		{"model-qwen4-35b-a3b-uncensored-basalt", CategoryUncensored},
+	} {
+		spec, ok := cat.Get(bs.id)
+		if !ok || spec.Category != bs.cat || spec.Workflow.Engine != string(EngineBasalt) || spec.DefaultGPU != "G4-Blackwell-96GB" {
+			return fmt.Errorf("缺少 Basalt 旗舰配方 %s 或分类/引擎/默认显卡异常", bs.id)
+		}
+		if spec.Workflow.BasaltVariant != "NVFP4" || spec.Workflow.BasaltDrafter != "dflash2" || spec.Workflow.BasaltPleIO != "ram" || spec.Workflow.HealthPath != "/health" {
+			return fmt.Errorf("Basalt 配方 %s 核心工作流参数异常: %+v", bs.id, spec.Workflow)
+		}
+	}
+	if q4UncUD35, ok := cat.Get("model-qwen4-35b-a3b-uncensored-l4-ud35"); !ok || q4UncUD35.Category != CategoryUncensored || q4UncUD35.DefaultGPU != "L4-24GB" || q4UncUD35.DefaultQuant != "UD-Q3_K_XL" || q4UncUD35.Workflow.SpecMode != "mtp" {
+		return fmt.Errorf("缺少或异常配置 L4 无审查 Dynamic v3.5 配方 model-qwen4-35b-a3b-uncensored-l4-ud35")
 	}
 	return nil
 }
@@ -699,7 +757,7 @@ WHERE recipes.builtin = 1`
 	})
 }
 
-// EmbeddedFiles 返回全部内嵌模型清单路径与字节内容（供静态与行尾检查单测使用，恒定返回 13 份模型清单）。
+// EmbeddedFiles 返回全部内嵌模型清单路径与字节内容（供静态与行尾检查单测使用，恒定返回 14 份模型清单）。
 func EmbeddedFiles() (map[string][]byte, error) {
 	out := make(map[string][]byte, len(manifestOrder))
 	for _, relPath := range manifestOrder {

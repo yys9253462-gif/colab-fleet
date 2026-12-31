@@ -95,41 +95,44 @@ models:
       - {key: "reasoning_budget", label: "思考词元预算（-1不限/0关闭）", type: "number", default: -1}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen4-35b-a3b-l4-gguf"
-    name: "Qwen4-35B-A3B L4 极速版（IQ4_XS · PLE 词表驻内存）"
+    name: "Qwen4-35B-A3B L4 极速版（Unsloth Dynamic v3.5 · UD-Q3_K_XL + MTP）"
     category: "llm"
-    description: "通义千问 35B-A3B 混合专家 L4 专调版（4116 万下载，Apache-2.0，UD-IQ4_XS 仅 19.11 GiB 主权重进显存，10.73 GiB 20B PLE 词表自动驻留系统内存）。默认 16K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 + --n-cpu-moe auto，防爆显存；128K 约 22.4 GiB 贴边需触发自动卸载。"
+    description: "通义千问 35B-A3B 混合专家 L4 专调升级版（Apache-2.0，Unsloth Dynamic v3.5 默认 UD-Q3_K_XL：18.03 GiB 主权重进显存 + 10.73 GiB 20B PLE 词表驻留系统内存，双片磁盘 28.76 GiB），内置原生 MTP 投机解码（n_max=2），默认 32K + 混合 KV（-ctk q8_0 -ctv q4_0 + -fa on）+ -np 1 + --n-cpu-moe auto，仅约 19.6 GiB 稳跑单卡 L4。"
     default_gpu: "L4-24GB"
-    estimated_vram_gb: 20.5
-    estimated_disk_gb: 34
+    estimated_vram_gb: 19.6
+    estimated_disk_gb: 33
     model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
     license_name: "Apache-2.0"
     params_b: 35
-    default_quant: "IQ4_XS"
-    release_label: "2026-12 L4 MoE"
+    default_quant: "UD-Q3_K_XL"
+    release_label: "2026-12 L4 UDv3.5"
     source_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
     supports_tuning: true
     workflow:
       engine: "llama-server"
       model_id: "unsloth/Qwen4-35B-A3B-GGUF"
       port: 8000
-      quant_tag: "IQ4_XS"
-      ctx_size: 16384
+      quant_tag: "UD-Q3_K_XL"
+      ctx_size: 32768
       parallel_slots: "1"
       kv_cache_type: "q8_0_q4_0"
-      spec_mode: "off"
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
       n_cpu_moe: "auto"
       uncensored_lora: "off"
       l4_speed_source: "estimated"
-      l4_speed_label: "估算 42–60 tok/s（A3B 全 GPU 带宽测算；128K 贴边卸载约 25–38 tok/s）"
-      l4_ttft_label: "估算首字 <0.8s"
-      vram_ledger: "GPU权重 19.11G(PLE 10.73G驻内存) + KV(32K 0.89G / 64K 1.20G / 128K 1.82G) → 16K 20.5G / 128K 22.4G贴边"
+      l4_speed_label: "L4 估算 55–80 词元/秒（A3B 全 GPU + Dynamic v3.5 内置 MTP，按架构带宽估算）"
+      l4_ttft_label: "L4 估算首字 <0.7s"
+      vram_ledger: "主权重 18.03G(UD-Q3_K_XL) + 驻内存 PLE 10.73G + 32K 混合 KV 0.89G + 开销 0.68G → 32K 约 19.6G（64K 19.9G / 128K 20.5G）"
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --jinja --reasoning-format auto > /tmp/nexus_qwen4_l4_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_l4_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2 --jinja --reasoning-format auto > /tmp/nexus_qwen4_l4_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_l4_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen4-35B-A3B-GGUF"}
-      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "Q3_K_XL", "IQ3_S", "IQ2_XXS"]}
-      - {key: "ctx_size", label: "上下文窗口（128K 贴边建议 ≤32K）", type: "number", default: 16384}
+      - {key: "quant_tag", label: "GGUF 量化档位（Unsloth Dynamic v3.5）", type: "select", default: "UD-Q3_K_XL", options: ["UD-Q3_K_XL", "UD-Q4_K_XL", "UD-Q6_K", "UD-Q8_K_XL", "IQ4_XS", "UD-Q2_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
       - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "spec_mode", label: "投机解码开关（内置 MTP）", type: "select", default: "mtp", options: ["mtp", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步最大草稿词元", type: "number", default: 2}
       - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2", "4"]}
       - {key: "uncensored_lora", label: "无审查 LoRA 开关", type: "select", default: "off", options: ["off", "on"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}

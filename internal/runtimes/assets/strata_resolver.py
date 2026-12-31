@@ -13,6 +13,7 @@ SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.(?P<ex
 PART_RE = re.compile(r"^(?P<full>.+\.strata)\.part-(?P<suf>[a-z]{2})$", re.IGNORECASE)
 DRAFT_RE = re.compile(r"(?:^|[/_.-])(?:dmtp\d*|mtp|dflash\d*|dfly[\d.]*|dspark|draft|eagle)(?:$|[/_.-])", re.IGNORECASE)
 MTP_RT_RE = re.compile(r"(?:^|/)strata/rt/.+", re.IGNORECASE)
+MTP_DIR_RE = re.compile(r"(?:^|/)mtp/", re.IGNORECASE)
 ENGRAM_RE = re.compile(r"(?:^|[/_.-])engram(?:$|[/_.-])", re.IGNORECASE)
 VISION_RE = re.compile(r"(?:^|[/_.-])(?:mmproj|vision|projector)(?:$|[/_.-])", re.IGNORECASE)
 EXCLUDE_MAIN_RE = re.compile(r"(?:^|[/_.-])(?:imatrix|lora|adapter|patch|vocab|key)(?:$|[/_.-])", re.IGNORECASE)
@@ -106,21 +107,21 @@ def _match_variant(text, variant, strict=True):
     vl, low = (variant or "").strip().lower(), (text or "").lower()
     if not vl: return False
     if any(c in vl for c in "*?["): return fnmatch.fnmatch(low, vl) or fnmatch.fnmatch(low.rsplit("/", 1)[-1], vl)
-    return bool(re.search(r"(?:^|[^a-z0-9])" + re.escape(vl) + r"(?:$|[^a-z0-9])", low)) if strict else (vl in low)
+    return bool(re.search((r"(?:^|[^a-z0-9_])" if strict else r"(?:^|[^a-z0-9])") + re.escape(vl) + r"(?:$|[^a-z0-9_])", low))
 
 def _is_tok_or_cfg(rel_path):
     low = rel_path.lower()
     return low.rsplit("/", 1)[-1] in TOK_NAMES or low.startswith("tokenizer/")
 
 
-def select_strata_files(repo_files, variant="", spec_mode="auto", vision_mode="off", file_sizes=None):
-    """按变体筛选主权重（支持多片共享分片拉齐、分卷拼接、同仓 Engram/草稿/视觉，优先 strata/rt/* 免下无用 mtp-*.gguf）。"""
+def select_strata_files(repo_files, variant="", spec_mode="auto", vision_mode="off", file_sizes=None, family=""):
+    """按变体筛选主权重（支持多片共享分片拉齐、分卷拼接、同仓 Engram/草稿/视觉，跳过 11 GiB MTP/ 子目录与冗余 mtp-*.gguf）。"""
     clean = _norm_repo_files(repo_files)
     tok_files = [p for p in clean if _is_tok_or_cfg(p)]
     rt_files = [p for p in clean if MTP_RT_RE.fullmatch(p)]
     has_rt_dir = any(p.lower().endswith("/dense.bin") for p in rt_files)
-    raw_drafts = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and DRAFT_RE.search(p)]
-    draft_files = rt_files if has_rt_dir else raw_drafts
+    raw_drafts = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and DRAFT_RE.search(p) and not MTP_DIR_RE.search(p)]
+    draft_files = [] if (family or "").strip().lower() == "q4_lite" else (rt_files if has_rt_dir else raw_drafts)
     vision_files = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and VISION_RE.search(p)]
     engram_files = [p for p in clean if p.lower().endswith((".gguf", ".strata")) and ENGRAM_RE.search(p) and not SHARD_RE.fullmatch(p)]
     part_groups = {}
@@ -376,7 +377,8 @@ def cmd_resolve():
         from huggingface_hub import HfApi, snapshot_download
         print(f"[Strata 下载] 正在检索主仓库 {repo_id} 文件树（目标档位={variant or '默认'}）...", flush=True)
         repo_files, size_map = _repo_metadata(HfApi, repo_id)
-        entry_file, main_selected, _drafts, vision_files, _toks = select_strata_files(repo_files, variant=variant, spec_mode=spec_mode, vision_mode=vision_mode, file_sizes=size_map)
+        family = (os.environ.get("NEXUS_STRATA_FAMILY") or "").strip().lower()
+        entry_file, main_selected, _drafts, vision_files, _toks = select_strata_files(repo_files, variant=variant, spec_mode=spec_mode, vision_mode=vision_mode, file_sizes=size_map, family=family)
         if not entry_file or not main_selected:
             raise ValueError(f"仓库 {repo_id} 未匹配到可用的 Strata 主权重文件（档位={variant or '默认'}）")
         comp_selected, comp_sizes = [], {}

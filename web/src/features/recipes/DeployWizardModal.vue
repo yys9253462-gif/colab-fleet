@@ -39,21 +39,25 @@ import {
   describeImageAcceleration,
   describeVideoAcceleration,
   describeVllmAcceleration,
+  estimateBasaltVramBudget,
   evaluateRamGuard,
   evaluateVramGuard,
   formatAdvancedOptionLabel,
   formatQuantLabel,
   isAudioRecipe,
+  isBasaltRecipe,
   isDiffusersImageRecipe,
   isDiffusersVideoRecipe,
   isStrataRecipe,
   isVllmRecipe,
+  lookupBasaltVariantSpec,
   lookupTypicalRamGbForGpu,
   matchesContextPreset,
   parseExplicitVllmMemUtil,
   recipeRamBounds,
   recommendedRacerTiersForVram,
-  resolveUncensoredLoRAInfo
+  resolveUncensoredLoRAInfo,
+  type RecipeWithBasalt
 } from "./vramEstimate";
 import {
   CLOUD_DISK_SAFE_LIMIT_GB,
@@ -68,7 +72,7 @@ import {
   pickDefaultDeployNode
 } from "./nodeSource";
 
-type RecipeOut = components["schemas"]["RecipeOut"];
+type RecipeOut = RecipeWithBasalt;
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type VRAMNodeCapacity = components["schemas"]["VRAMNodeCapacity"];
@@ -186,6 +190,51 @@ const uncensoredLoraEnabled = computed({
 });
 const VLLM_ACCEL_PARAM_KEYS = new Set(["kv_cache_dtype", "spec_mode", "spec_draft_n_max", "flashinfer_autotune", "vision_mode"]);
 const STRATA_CONFIG_PARAM_KEYS = new Set(["low_ram_mode", "kv_cache_type", "spec_mode"]);
+const BASALT_CONFIG_PARAM_ORDER = [
+  "basalt_variant",
+  "basalt_drafter",
+  "basalt_ple_io",
+  "kv_cache_type",
+  "parallel_slots"
+] as const;
+const BASALT_CONFIG_PARAM_KEYS = new Set<string>(BASALT_CONFIG_PARAM_ORDER);
+const BASALT_PARAM_DEFAULTS: Readonly<Record<(typeof BASALT_CONFIG_PARAM_ORDER)[number], ExtractedParam>> = {
+  basalt_variant: {
+    key: "basalt_variant",
+    label: "Basalt 权重变体（内置 PLE + 视觉 + DFlash2）",
+    type: "select",
+    default: "NVFP4",
+    options: ["NVFP4", "MXFP8"]
+  },
+  basalt_drafter: {
+    key: "basalt_drafter",
+    label: "投机解码草稿（Drafter）",
+    type: "select",
+    default: "dflash2",
+    options: ["dflash2", "dmtp", "mtp", "off"]
+  },
+  basalt_ple_io: {
+    key: "basalt_ple_io",
+    label: "PLE 词元嵌入挂载策略",
+    type: "select",
+    default: "ram",
+    options: ["ram", "direct"]
+  },
+  kv_cache_type: {
+    key: "kv_cache_type",
+    label: "键值缓存精度（KV Cache）",
+    type: "select",
+    default: "int8",
+    options: ["int8", "fp16", "nvfp4"]
+  },
+  parallel_slots: {
+    key: "parallel_slots",
+    label: "最大并发槽位（max-running）",
+    type: "select",
+    default: "4",
+    options: ["1", "2", "4", "8"]
+  }
+};
 // L4 生图加速引擎卡片优先展示的核心控制项（仅渲染当前配方实际声明支持的字段）
 const IMAGE_ACCEL_PARAM_ORDER = [
   "quant_tag",
@@ -234,6 +283,7 @@ const IMAGE_PARAM_FALLBACK_LABELS: Record<string, string> = {
   stream_chunked: "分块实时流式（stream_chunked）"
 };
 const isStrata = computed(() => typeof isStrataRecipe === "function" && isStrataRecipe(props.recipe));
+const isBasalt = computed(() => typeof isBasaltRecipe === "function" && isBasaltRecipe(props.recipe));
 const isDiffusersImage = computed(
   () => typeof isDiffusersImageRecipe === "function" && isDiffusersImageRecipe(props.recipe)
 );
@@ -246,6 +296,31 @@ const isAudio = computed(
 const strataConfigParams = computed(() =>
   isStrata.value ? extractedParams.value.filter((p) => STRATA_CONFIG_PARAM_KEYS.has(p.key)) : []
 );
+const basaltConfigParams = computed<ExtractedParam[]>(() => {
+  if (!isBasalt.value) return [];
+  const byKey = new Map(extractedParams.value.map((p) => [p.key, p]));
+  return BASALT_CONFIG_PARAM_ORDER.map((key) => {
+    const found = byKey.get(key);
+    const fallback = BASALT_PARAM_DEFAULTS[key];
+    return {
+      key,
+      label: found?.label || fallback.label,
+      type: found?.type || fallback.type,
+      default: found?.default ?? fallback.default,
+      options: found?.options && found.options.length > 0 ? found.options : fallback.options
+    };
+  });
+});
+const basaltBudgetPreview = computed(() => {
+  if (!isBasalt.value || typeof estimateBasaltVramBudget !== "function") return null;
+  const wf = props.recipe?.workflow_json || {};
+  const variant = String(formParams.basalt_variant ?? props.recipe?.basalt_variant ?? wf.basalt_variant ?? "NVFP4");
+  const pleIo = String(formParams.basalt_ple_io ?? props.recipe?.basalt_ple_io ?? wf.basalt_ple_io ?? "ram");
+  const ctxKey = contextParam.value?.key;
+  const ctxSize = Number((ctxKey ? formParams[ctxKey] : undefined) ?? wf.ctx_size ?? 131072) || 131072;
+  const parallelSlots = Number(formParams.parallel_slots ?? wf.parallel_slots ?? 4) || 4;
+  return estimateBasaltVramBudget(variant, { ctxSize, parallelSlots, pleIo });
+});
 const vllmAccelParams = computed(() =>
   isVllmRecipe(props.recipe) ? extractedParams.value.filter((p) => VLLM_ACCEL_PARAM_KEYS.has(p.key)) : []
 );
@@ -300,6 +375,7 @@ const audioAccelSummary = computed(() =>
 const showTopQuantParam = computed(() => {
   if (!quantParam.value) return false;
   const key = quantParam.value.key;
+  if (isBasalt.value && (key === "basalt_variant" || key === "quantization")) return false;
   if (isDiffusersImage.value && key === "quant_tag") return false;
   if (isDiffusersVideo.value && key === "quant_tag") return false;
   if (isAudio.value && (key === "quant_tag" || key === "quantization")) return false;
@@ -316,6 +392,7 @@ const otherParams = computed(() =>
       p.key !== "uncensored_lora" &&
       !(isVllmRecipe(props.recipe) && VLLM_ACCEL_PARAM_KEYS.has(p.key)) &&
       !(isStrata.value && STRATA_CONFIG_PARAM_KEYS.has(p.key)) &&
+      !(isBasalt.value && BASALT_CONFIG_PARAM_KEYS.has(p.key)) &&
       !(isDiffusersImage.value && IMAGE_ACCEL_PARAM_KEYS.has(p.key)) &&
       !(isDiffusersVideo.value && VIDEO_ACCEL_PARAM_KEYS.has(p.key)) &&
       !(isAudio.value && AUDIO_ACCEL_PARAM_KEYS.has(p.key))
@@ -335,12 +412,26 @@ const estimateRequest = computed(() => {
   const lowRamModeRaw = String(formParams.low_ram_mode ?? "").trim().toLowerCase();
   const quantTagRaw = String(formParams.quant_tag ?? "").trim();
   const computeTypeRaw = String(formParams.compute_type ?? "").trim();
-  const quantValueRaw = quantParam.value
+  const basaltVariantRaw = isBasalt.value
+    ? String(formParams.basalt_variant ?? recipe.basalt_variant ?? recipe.workflow_json?.basalt_variant ?? "NVFP4").trim()
+    : "";
+  const basaltDrafterRaw = isBasalt.value
+    ? String(formParams.basalt_drafter ?? recipe.basalt_drafter ?? recipe.workflow_json?.basalt_drafter ?? "dflash2").trim()
+    : "";
+  const basaltPleIoRaw = isBasalt.value
+    ? String(formParams.basalt_ple_io ?? recipe.basalt_ple_io ?? recipe.workflow_json?.basalt_ple_io ?? "ram").trim()
+    : "";
+  const quantValueRaw = isBasalt.value
+    ? basaltVariantRaw
+    : quantParam.value
     ? String(formParams[quantParam.value.key] || "").trim()
     : quantTagRaw || String(formParams.quantization || "").trim() || computeTypeRaw;
   const payload: Partial<components["schemas"]["VRAMMatrixRequest"]> & {
     max_num_seqs?: number;
     quant_tag?: string;
+    basalt_variant?: string;
+    basalt_drafter?: string;
+    basalt_ple_io?: string;
   } = {
     recipe_id: recipe.id,
     model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
@@ -356,6 +447,9 @@ const estimateRequest = computed(() => {
     ...(uncensoredLoraEnabled.value ? { uncensored_lora: "on" } : {}),
     ...(visionModeRaw === "on" || visionModeRaw === "off" ? { vision_mode: visionModeRaw } : {}),
     ...(lowRamModeRaw === "auto" || lowRamModeRaw === "on" || lowRamModeRaw === "off" ? { low_ram_mode: lowRamModeRaw } : {}),
+    ...(basaltVariantRaw ? { basalt_variant: basaltVariantRaw } : {}),
+    ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
+    ...(basaltPleIoRaw ? { basalt_ple_io: basaltPleIoRaw } : {}),
     include_node_capacity: true
   };
   return payload;
@@ -369,11 +463,11 @@ const effectiveDiskGb = computed(() => {
   if (typeof dynamicDisk === "number" && Number.isFinite(dynamicDisk) && dynamicDisk > 0) {
     return Math.round(dynamicDisk * 10) / 10;
   }
-  return props.recipe?.estimated_disk_gb || 0;
+  return basaltBudgetPreview.value?.estimatedDiskGb || props.recipe?.estimated_disk_gb || 0;
 });
 function budgetFor(node?: PoolNodeOut | null) {
   const cap = node ? capacityById.value.get(node.id) : undefined;
-  return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization, cap);
+  return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization, cap, props.recipe);
 }
 const dynamicVramGb = computed(() => budgetFor(chosenNode.value).required);
 
@@ -1026,6 +1120,24 @@ watch(
           formParams[p.key] = p.default;
         }
       }
+      if (typeof isBasaltRecipe === "function" && isBasaltRecipe(props.recipe)) {
+        const wf = props.recipe.workflow_json || {};
+        if (!formParams.basalt_variant) {
+          formParams.basalt_variant = String(props.recipe.basalt_variant ?? wf.basalt_variant ?? "NVFP4");
+        }
+        if (!formParams.basalt_drafter) {
+          formParams.basalt_drafter = String(props.recipe.basalt_drafter ?? wf.basalt_drafter ?? "dflash2");
+        }
+        if (!formParams.basalt_ple_io) {
+          formParams.basalt_ple_io = String(props.recipe.basalt_ple_io ?? wf.basalt_ple_io ?? "ram");
+        }
+        if (!formParams.kv_cache_type) {
+          formParams.kv_cache_type = String(wf.kv_cache_type ?? "int8");
+        }
+        if (!formParams.parallel_slots) {
+          formParams.parallel_slots = String(wf.parallel_slots ?? "4");
+        }
+      }
       portManuallyEdited.value = false;
       autoPortAvoidance.value = null;
     } finally {
@@ -1208,19 +1320,47 @@ async function handleSubmit(): Promise<void> {
       .filter(dep => dep.node_id === submittedNode.id && dep.mode === submittedNode.mode)
       .map(dep => dep.id) : [];
     const submittedHfToken = hfTokenInput.value.trim();
+    const basaltVariant = isBasalt.value
+      ? String(formParams.basalt_variant ?? props.recipe.basalt_variant ?? props.recipe.workflow_json?.basalt_variant ?? "NVFP4").trim()
+      : "";
+    const basaltDrafter = isBasalt.value
+      ? String(formParams.basalt_drafter ?? props.recipe.basalt_drafter ?? props.recipe.workflow_json?.basalt_drafter ?? "dflash2").trim()
+      : "";
+    const basaltPleIo = isBasalt.value
+      ? String(formParams.basalt_ple_io ?? props.recipe.basalt_ple_io ?? props.recipe.workflow_json?.basalt_ple_io ?? "ram").trim()
+      : "";
+    const submittedParams: Record<string, unknown> = {
+      ...formParams,
+      ...(isBasalt.value
+        ? {
+            basalt_variant: basaltVariant,
+            basalt_drafter: basaltDrafter,
+            basalt_ple_io: basaltPleIo
+          }
+        : {})
+    };
+    const effectiveForceOverride = allowForceOverrideForChosen.value && forceOverride.value;
+    const deployBody: Record<string, unknown> = {
+      recipe_id: props.recipe.id,
+      node_id: submittedNode.id,
+      params: submittedParams,
+      expected_binding: fixedState.value,
+      ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
+      ...(chosenNodeLocked.value && confirmLockedNode.value ? { confirm_locked_node: true } : {}),
+      ...(submittedHfToken ? { hf_token: submittedHfToken, save_hf_token: saveHfToken.value } : {}),
+      ...(isBasalt.value
+        ? {
+            basalt_variant: basaltVariant,
+            basalt_drafter: basaltDrafter,
+            basalt_ple_io: basaltPleIo
+          }
+        : {}),
+      force_override: effectiveForceOverride,
+      replace_existing: shouldReplace
+    };
     const dep = await apiFetch<RecipeDeploymentOut>("/api/recipes/deploy", {
       method: "POST",
-      body: {
-        recipe_id: props.recipe.id,
-        node_id: submittedNode.id,
-        params: { ...formParams },
-        expected_binding: fixedState.value,
-        ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
-        ...(chosenNodeLocked.value && confirmLockedNode.value ? { confirm_locked_node: true } : {}),
-        ...(submittedHfToken ? { hf_token: submittedHfToken, save_hf_token: saveHfToken.value } : {}),
-        force_override: forceOverride.value,
-        replace_existing: shouldReplace
-      }
+      body: deployBody
     });
     if (submittedHfToken && saveHfToken.value) {
       const masked = submittedHfToken.length > 8
@@ -1284,7 +1424,17 @@ function goPlayground(): void {
 }
 
 function goRacer(): void {
-  if (props.recipe && estimate.value) {
+  if (props.recipe && isBasalt.value) {
+    const variantSpec = typeof lookupBasaltVariantSpec === "function"
+      ? lookupBasaltVariantSpec(String(formParams.basalt_variant ?? props.recipe.basalt_variant ?? props.recipe.workflow_json?.basalt_variant ?? "NVFP4"))
+      : null;
+    const required = estimate.value?.required_vram_gb || dynamicVramGb.value || variantSpec?.estimatedVramGb || 36;
+    draftStore.setRacerDraft({
+      gpuTiers: ["G4-Blackwell-96GB"],
+      minVramGb: Math.max(96, calcMinVramGbForRacer(required, false)),
+      sourceLabel: `模型「${props.recipe.name}」`
+    });
+  } else if (props.recipe && estimate.value) {
     // 优先采用顶层显存需求并按安全系数（常规 0.92 / vLLM 0.90）折算最低物理显存，终结 23 GB 仍推荐 L4 的死循环
     const required = estimate.value.required_vram_gb || dynamicVramGb.value;
     const vllm = isVllmRecipe(props.recipe);
@@ -1358,9 +1508,11 @@ function goRacer(): void {
           <AlertTriangle class="h-4 w-4 shrink-0" />
           当前显卡池暂无在线节点
         </div>
-        <p class="leading-relaxed">请先前往多区域抢卡台获取在线显卡，或在<RouterLink to="/gpu-pool" class="font-medium underline">显卡池</RouterLink>纳管自有显卡服务器。</p>
-        <button type="button" class="nexus-btn-primary" :disabled="!estimate" @click="goRacer">
-          去多区域并发抢卡
+        <p class="leading-relaxed">
+          {{ isBasalt ? "Basalt 引擎严格要求 NVIDIA Blackwell 架构（sm_120），请先前往多区域抢卡台获取 G4-Blackwell-96GB 显卡。" : "请先前往多区域抢卡台获取在线显卡，或在" }}<RouterLink v-if="!isBasalt" to="/gpu-pool" class="font-medium underline">显卡池</RouterLink><template v-if="!isBasalt">纳管自有显卡服务器。</template>
+        </p>
+        <button type="button" class="nexus-btn-primary" :disabled="!estimate && !isBasalt" @click="goRacer">
+          {{ isBasalt ? "去抢 G4-Blackwell-96GB 显卡" : "去多区域并发抢卡" }}
           <ArrowRight class="h-3.5 w-3.5" />
         </button>
       </div>
@@ -2072,6 +2224,49 @@ function goRacer(): void {
         </div>
 
         <div
+          v-if="isBasalt"
+          data-testid="basalt-config-section"
+          class="space-y-2.5 rounded-xl border border-cyan-500/35 bg-cyan-500/8 px-3.5 py-3 text-[11px] dark:border-cyan-400/35 dark:bg-cyan-950/30"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+              <Zap class="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
+              Basalt G4 Blackwell 专属引擎配置（仅支持 sm_120）
+            </span>
+            <span
+              v-if="basaltBudgetPreview"
+              data-testid="basalt-budget-badge"
+              class="rounded-md bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-cyan-900 dark:text-cyan-200"
+            >
+              {{ basaltBudgetPreview.variant }} 权重 {{ basaltBudgetPreview.weightsGb.toFixed(2) }} GiB · 预估 {{ basaltBudgetPreview.totalVramGb.toFixed(1) }} GiB
+            </span>
+          </div>
+          <p class="leading-relaxed text-nexus-secondary">
+            单包内置 PLE 词元嵌入、视觉分支与 MTP/DFlash2 投机草稿；严格限定 NVIDIA Blackwell（G4-Blackwell-96GB，驱动 ≥ 580.95.05）。
+          </p>
+          <div v-if="basaltConfigParams && basaltConfigParams.length > 0" class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <label v-for="p in basaltConfigParams" :key="p.key" class="block space-y-1">
+              <span class="font-medium text-nexus-muted">{{ p.label || p.key }}</span>
+              <select
+                v-if="p.options && p.options.length > 0"
+                v-model="formParams[p.key]"
+                :data-testid="`basalt-param-${p.key}`"
+                class="nexus-select bg-nexus-bg py-1.5"
+              >
+                <option v-for="opt in p.options" :key="opt" :value="opt">{{ formatAdvancedOptionLabel(p.key, opt) }}</option>
+              </select>
+              <input
+                v-else
+                v-model="formParams[p.key]"
+                :data-testid="`basalt-param-${p.key}`"
+                :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                class="nexus-input bg-nexus-bg py-1.5 font-mono"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div
           v-if="vllmAccelSummary"
           class="space-y-2.5 rounded-xl border border-sky-500/30 bg-sky-500/5 px-3.5 py-3 text-[11px]"
         >
@@ -2219,7 +2414,10 @@ function goRacer(): void {
           class="space-y-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300"
         >
           <div>{{ maskDeploymentText(deployError, ui.privacyMask, chosenNode) }}</div>
-          <label v-if="!hardwareBlocked && /显存|磁盘|防爆|上限|force_override/i.test(deployError)" class="flex cursor-pointer items-center gap-2 font-medium">
+          <label
+            v-if="!hardwareBlocked && allowForceOverrideForChosen && /显存|磁盘|防爆|上限|force_override/i.test(deployError)"
+            class="flex cursor-pointer items-center gap-2 font-medium"
+          >
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
             <span>我已知晓爆显存或爆盘风险，强制覆盖安全红线部署</span>
           </label>
@@ -2249,6 +2447,8 @@ function goRacer(): void {
             ? "请选择目标显卡"
             : !vramStatus
             ? (loading ? "正在核算显存…" : "等待显存估算")
+            : isBasalt && hardwareBlocked
+            ? "需 G4 Blackwell 显卡（不可强制覆盖）"
             : hardwareBlocked
             ? "所选显卡与当前精度不兼容"
             : ramBlocked

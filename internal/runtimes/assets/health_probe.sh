@@ -112,7 +112,7 @@ if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -qE "[:.]${PORT}[
   PROC_ALIVE=1
 else
   _nexus_ps_tbl=$(ps -ww -eo uid=,pid=,ppid=,stat=,args= 2>/dev/null || ps -eo uid=,pid=,ppid=,stat=,args= 2>/dev/null || true)
-  _nexus_port_pat="(--port[= ]*${PORT}|-p[= ]*${PORT}|:${PORT}|nexus_gguf_runner_${PORT}[.]sh|nexus_mm_runner_${PORT}[.]sh|nexus_mm_server_${PORT}[.]py|nexus_vllm_runner_${PORT}[.]sh|nexus_strata_runner_${PORT}[.]sh|nexus_strata_profile_${PORT}[.]json|nexus_custom_runner_${PORT}[.]sh|nexus_asr_server_${PORT}[.]py)([^0-9]|$)"
+  _nexus_port_pat="(--port[= ]*${PORT}|-p[= ]*${PORT}|:${PORT}|nexus_gguf_runner_${PORT}[.]sh|nexus_mm_runner_${PORT}[.]sh|nexus_mm_server_${PORT}[.]py|nexus_vllm_runner_${PORT}[.]sh|nexus_strata_runner_${PORT}[.]sh|nexus_strata_profile_${PORT}[.]json|nexus_basalt_runner_${PORT}[.]sh|nexus_basalt_config_${PORT}[.]json|nexus_custom_runner_${PORT}[.]sh|nexus_asr_server_${PORT}[.]py)([^0-9]|$)"
   # 优先核验已落盘端口进程号文件，再以宽行参数按当前用户扫描引擎进程，彻底排除并发探针与只读查看命令。
   _nexus_alive_hit=$(printf '%s\n' "$_nexus_ps_tbl" | awk \
     -v uid="$_nexus_uid" \
@@ -143,7 +143,7 @@ else
           print 1; exit
         }
       }
-      if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn|strata(-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
+      if (cmd ~ /(vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_strata_runner_|nexus_basalt_runner_|nexus_custom_runner_|nexus_asr_server_|sglang|(^|[\/[:space:]])(sgl-omni|ollama|uvicorn|basalt|strata(-q4-lite|-nemochonk|-engine|-hy4|-ling32|-dsv41)?)([[:space:]:]|$)|-m[[:space:]]+(uvicorn|sglang)([._[:space:]]|$))/) {
         if (cmd ~ pat) {
           print 1; exit
         }
@@ -223,7 +223,7 @@ else
   # 兼容早期未传日志名的调用。仅在同目录按修改时间选择，优先私有目录。
   for _dir in "$NEXUS_RUN_DIR" /tmp; do
     if [ "$_nexus_run_ok" != 1 ] && [ "$_dir" != /tmp ]; then continue; fi
-    for _engine in vllm gguf mm strata custom; do
+    for _engine in vllm gguf mm strata basalt custom; do
       _cand="${_dir}/nexus_${_engine}_${PORT}.log"
       if _nexus_readable_log "$_cand" && { [ -z "$LOG_FILE" ] || [ "$_cand" -nt "$LOG_FILE" ]; }; then
         LOG_FILE="$_cand"
@@ -243,8 +243,8 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
       /Engine core initialization failed/ { next }
       {
         low = tolower($0)
-        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|ValidationError|AcceleratorError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|RepositoryNotFoundError|401 Client Error|403 Client Error|404 Client Error|429 Too Many Requests|Too Many Requests|CAS Client Error|File reconstruction error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|门控模型拦截|转写需要|未找到.*sgl-?omni|CUDA 异常|依赖解析失败|ResolutionImpossible|启动脚本异常退出|权重下载异常退出|Python[[:space:]]*版本不兼容|需要[[:space:]]*Python[[:space:]]*3\.|虚拟环境.*失败|独立隔离环境|FAILED/ ||
-            low ~ /cuda out of memory|hip out of memory|no host memory|cannot allocate memory|glibc_2\.|too old for strata|checksum mismatch|exceeds available mamba cache blocks|mtp speculative decoding needs|modelopt currently only supports|provided ptx was compiled with an unsupported toolchain|repository not found|429 too many requests|too many requests|cas client error|file reconstruction error|rate limit exceeded|requires a different python|unsupported python version|compute capability|gptq[-_ ]?marlin|ffmpeg.*(not found|is required)|sgl-?omni.*not found|torch\.cuda\.is_available\(\)|found no nvidia driver|cuda initialization|dealing-with-dependency-conflicts|no solution found when resolving|conflicting dependencies|no such option:|ensurepip|invalid choice|unrecognized arguments:|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
+        if ($0 ~ /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|ValidationError|AcceleratorError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|RepositoryNotFoundError|401 Client Error|403 Client Error|404 Client Error|429 Too Many Requests|Too Many Requests|CAS Client Error|File reconstruction error|No space left|Address already in use|Errno 98|显卡不兼容|架构不兼容|硬件不兼容|磁盘空间不足拦截|门控模型拦截|转写需要|未找到.*sgl-?omni|CUDA 异常|依赖解析失败|ResolutionImpossible|启动脚本异常退出|权重下载异常退出|Python[[:space:]]*版本不兼容|需要[[:space:]]*Python[[:space:]]*3\.|虚拟环境.*失败|独立隔离环境|FAILED/ ||
+            low ~ /cuda out of memory|hip out of memory|no host memory|cannot allocate memory|glibc_2\.|too old for strata|too old for basalt|libcublas\.so\.13|sm_120|checksum mismatch|exceeds available mamba cache blocks|mtp speculative decoding needs|modelopt currently only supports|provided ptx was compiled with an unsupported toolchain|repository not found|429 too many requests|too many requests|cas client error|file reconstruction error|rate limit exceeded|requires a different python|unsupported python version|compute capability|gptq[-_ ]?marlin|ffmpeg.*(not found|is required)|sgl-?omni.*not found|torch\.cuda\.is_available\(\)|found no nvidia driver|cuda initialization|dealing-with-dependency-conflicts|no solution found when resolving|conflicting dependencies|no such option:|ensurepip|invalid choice|unrecognized arguments:|requires --jinja|failed to parse chat template|error rendering chat template|(tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)[^,{};]*(not registered|not found|unsupported|invalid)|(invalid|unsupported|unknown) (tool[-_ ]call[-_ ]parser|reasoning[-_ ]parser)|chat[_ ]template[^,{};]*(does not support|not supported|invalid|syntax error)/) {
           lines[n % 10] = $0; n++
         }
       }

@@ -2863,6 +2863,18 @@
       "DeploymentReconfigureRequest": {
         "additionalProperties": false,
         "properties": {
+          "basalt_drafter": {
+            "description": "可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off，兼容顶层或 params 传入）",
+            "type": "string"
+          },
+          "basalt_ple_io": {
+            "description": "可选 Basalt PLE 词表读取模式（ram/direct，兼容顶层或 params 传入）",
+            "type": "string"
+          },
+          "basalt_variant": {
+            "description": "可选 Basalt 权重档位（NVFP4/MXFP8，兼容顶层或 params 传入）",
+            "type": "string"
+          },
           "force_override": {
             "type": "boolean"
           },
@@ -7261,6 +7273,18 @@
       "RecipeDeployRequest": {
         "additionalProperties": false,
         "properties": {
+          "basalt_drafter": {
+            "description": "可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off，兼容顶层或 params 传入）",
+            "type": "string"
+          },
+          "basalt_ple_io": {
+            "description": "可选 Basalt PLE 词表读取模式（ram/direct，兼容顶层或 params 传入）",
+            "type": "string"
+          },
+          "basalt_variant": {
+            "description": "可选 Basalt 权重档位（NVFP4/MXFP8，兼容顶层或 params 传入）",
+            "type": "string"
+          },
           "confirm_locked_node": {
             "description": "是否已明确确认覆盖目标节点的独占认领锁",
             "type": "boolean"
@@ -10082,6 +10106,18 @@
       "VRAMMatrixRequest": {
         "additionalProperties": false,
         "properties": {
+          "basalt_drafter": {
+            "description": "可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）",
+            "type": "string"
+          },
+          "basalt_ple_io": {
+            "description": "可选 Basalt PLE 词表读取模式（ram/direct）",
+            "type": "string"
+          },
+          "basalt_variant": {
+            "description": "可选 Basalt 权重档位（NVFP4/MXFP8）",
+            "type": "string"
+          },
           "batch_size": {
             "default": 1,
             "description": "并发批次大小",
@@ -10127,6 +10163,10 @@
             "description": "可选 vLLM 键值缓存精度（auto/fp8/nvfp4）",
             "type": "string"
           },
+          "kv_cache_type": {
+            "description": "可选 KV 缓存量化精度（如 int8/fp16/nvfp4/q8_0_q4_0）",
+            "type": "string"
+          },
           "low_ram_mode": {
             "description": "可选 Strata 低内存专家映射模式（auto/on/off）",
             "type": "string"
@@ -10144,6 +10184,10 @@
             "description": "模型参数量（单位：十亿；未传时按配方回填或默认 14）",
             "format": "double",
             "type": "number"
+          },
+          "parallel_slots": {
+            "description": "可选并发推理路数（如 1/2/4/8）",
+            "type": "string"
           },
           "quant_tag": {
             "description": "可选量化与加速路线标签（用于视频/图像/音频量化路线显存与磁盘动态联动）",
@@ -10170,7 +10214,7 @@
             "type": "string"
           },
           "vision_mode": {
-            "description": "可选 vLLM 多模态视觉看图开关（off/on，开启时加载 Qwen4 原生视觉分支并计入视觉显存）",
+            "description": "可选多模态视觉看图开关（vLLM 支持 off/on，Basalt 支持 off/dynamic 且兼容 on）",
             "type": "string"
           }
         },
@@ -17200,7 +17244,7 @@
             "description": "Error"
           }
         },
-        "summary": "获取 136 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+        "summary": "获取 141 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
         "tags": [
           "配方广场"
         ]
@@ -18467,6 +18511,56 @@
               "description": "预计模型权重磁盘占用 GB（留空则自动回填或使用默认 35）",
               "format": "double",
               "type": "number"
+            }
+          },
+          {
+            "description": "可选 Basalt 权重档位（NVFP4/MXFP8）",
+            "explode": false,
+            "in": "query",
+            "name": "basalt_variant",
+            "schema": {
+              "description": "可选 Basalt 权重档位（NVFP4/MXFP8）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）",
+            "explode": false,
+            "in": "query",
+            "name": "basalt_drafter",
+            "schema": {
+              "description": "可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选 Basalt PLE 词表读取模式（ram/direct）",
+            "explode": false,
+            "in": "query",
+            "name": "basalt_ple_io",
+            "schema": {
+              "description": "可选 Basalt PLE 词表读取模式（ram/direct）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选 KV 缓存量化精度",
+            "explode": false,
+            "in": "query",
+            "name": "kv_cache_type",
+            "schema": {
+              "description": "可选 KV 缓存量化精度",
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选并发推理路数",
+            "explode": false,
+            "in": "query",
+            "name": "parallel_slots",
+            "schema": {
+              "description": "可选并发推理路数",
+              "type": "string"
             }
           }
         ],

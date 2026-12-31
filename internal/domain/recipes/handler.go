@@ -199,7 +199,7 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		OperationID: "get-recipes",
 		Method:      http.MethodGet,
 		Path:        "/api/recipes",
-		Summary:     "获取 136 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
+		Summary:     "获取 141 款内置开源模型精选与自定义导入配方列表（支持弱 ETag 304 条件缓存）",
 		Tags:        []string{"配方广场"},
 	}, func(ctx context.Context, input *listRecipesInput) (*listRecipesOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -405,6 +405,11 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 		BatchSize               int     `query:"batch_size" default:"1"`
 		ExtraOverheadGB         float64 `query:"extra_overhead_gb" default:"2"`
 		EstimatedDiskGB         float64 `query:"estimated_disk_gb" doc:"预计模型权重磁盘占用 GB（留空则自动回填或使用默认 35）"`
+		BasaltVariant           string  `query:"basalt_variant" doc:"可选 Basalt 权重档位（NVFP4/MXFP8）"`
+		BasaltDrafter           string  `query:"basalt_drafter" doc:"可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）"`
+		BasaltPLEIO             string  `query:"basalt_ple_io" doc:"可选 Basalt PLE 词表读取模式（ram/direct）"`
+		KVCacheType             string  `query:"kv_cache_type" doc:"可选 KV 缓存量化精度"`
+		ParallelSlots           string  `query:"parallel_slots" doc:"可选并发推理路数"`
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "get-vram-matrix",
@@ -429,6 +434,11 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 			BatchSize:               input.BatchSize,
 			ExtraOverheadGB:         input.ExtraOverheadGB,
 			EstimatedDiskGB:         input.EstimatedDiskGB,
+			BasaltVariant:           input.BasaltVariant,
+			BasaltDrafter:           input.BasaltDrafter,
+			BasaltPLEIO:             input.BasaltPLEIO,
+			KVCacheType:             input.KVCacheType,
+			ParallelSlots:           input.ParallelSlots,
 		})
 		if err != nil {
 			return nil, mapServiceError(err)

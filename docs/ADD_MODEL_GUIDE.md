@@ -4,8 +4,8 @@
 
 ## 第一步：按模态选择清单文件
 
-- 通用大语言模型：`internal/catalog/models/llm.yaml`（15 款）、`internal/catalog/models/llm_l4.yaml`（11 款 L4 极速双轨）、`internal/catalog/models/g4_blackwell.yaml`（含 6 款 G4 通用旗舰）与 `internal/catalog/models/strata.yaml`（含 2 款 Strata 通用稀疏专家，合计 34 款）
-- 无审查大语言模型：`internal/catalog/models/uncensored.yaml`（14 款）、`internal/catalog/models/uncensored_l4.yaml`（11 款 L4 专精）、`internal/catalog/models/g4_blackwell.yaml`（含 4 款 G4 无审查旗舰）与 `internal/catalog/models/strata.yaml`（含 2 款 Strata 无审查稀疏专家，合计 31 款）
+- 通用大语言模型：`internal/catalog/models/llm.yaml`（15 款，含 Qwen4 Dynamic v3.5）、`internal/catalog/models/llm_l4.yaml`（11 款 L4 极速双轨，含 Qwen4 Dynamic v3.5 + MTP）、`internal/catalog/models/g4_blackwell.yaml`（含 6 款 G4 通用旗舰）、`internal/catalog/models/strata.yaml`（含 6 款 Strata v0.2.47 通用稀疏专家，新增 `q4_lite` 家族）与 `internal/catalog/models/basalt.yaml`（含 1 款 G4 专属 Basalt v0.12.0 通用旗舰，合计 39 款）
+- 无审查大语言模型：`internal/catalog/models/uncensored.yaml`（14 款）、`internal/catalog/models/uncensored_l4.yaml`（12 款 L4 专精，新增 Qwen4 Dynamic v3.5 无审查）、`internal/catalog/models/g4_blackwell.yaml`（含 4 款 G4 无审查旗舰）、`internal/catalog/models/strata.yaml`（含 5 款 Strata 无审查稀疏专家，含 `q4_lite`）与 `internal/catalog/models/basalt.yaml`（含 1 款 G4 专属 Basalt 无审查旗舰，合计 36 款）
 - 图像生成模型：`internal/catalog/models/image.yaml`（10 款）、`internal/catalog/models/image_l4.yaml`（10 款 L4 专精）与 `internal/catalog/models/image_l4_plus.yaml`（5 款 2026 L4 优胜生图，合计 25 款）
 - 视频生成模型：`internal/catalog/models/video.yaml`（当前 11 款，含 3 款 L4 ComfyUI 4~8 步旗舰）
 - 语音与音乐模型：`internal/catalog/models/audio.yaml`（14 款）、`internal/catalog/models/audio_l4.yaml`（13 款 L4 专精）与 `internal/catalog/models/audio_l4_plus.yaml`（3 款 Apache-2.0 L4 语音旗舰，合计 30 款）
@@ -40,7 +40,7 @@ models:
 
 ## 第三步：校验目录及运行时
 
-当前内置清单受 `ExpectedBuiltinCount = 136` 校验（对应十三份五类清单合计 136 款：`llm=37`、`uncensored=33`、`image=25`、`video=11`、`audio=30`）。替换已有模型时保持数量不变。只想加入个人模型时，请使用配方广场的自定义导入功能。正式扩容需要同时评审总数约束及相关测试。
+当前内置清单受 `ExpectedBuiltinCount = 141` 校验（对应十四份五类清单合计 141 款：`llm=39`、`uncensored=36`、`image=25`、`video=11`、`audio=30`，全部模型清单 `<= 495` 行、5 份选型导购 `<= 500` 行，纯 LF 无 BOM；其中 `strata_family` 支持六大家族含 `q4_lite`，`basalt` 引擎由启动期校验硬绑定 `G4-Blackwell-96GB`）。替换已有模型时保持数量不变。只想加入个人模型时，请使用配方广场的自定义导入功能。正式扩容需要同时评审总数约束及相关测试。
 
 先完成前端构建，再运行以下检查。
 

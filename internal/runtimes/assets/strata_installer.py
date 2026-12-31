@@ -3,82 +3,95 @@ import contextlib, hashlib, json, os, re, shutil, subprocess, sys, tarfile, temp
 from pathlib import Path
 from urllib.parse import urlsplit
 
-PINNED_VERSION, USER_AGENT, INSTALL_LOCK_NAME = "v0.2.44", "colab-nexus-strata/2.2.83", ".nexus_strata_install.lock"
+PINNED_VERSION, USER_AGENT, INSTALL_LOCK_NAME = "v0.2.47", "colab-nexus-strata/2.2.92", ".nexus_strata_install.lock"
 ALLOWED_HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 MAX_DOWNLOAD_BYTES, MAX_EXTRACT_BYTES, MAX_EXTRACT_MEMBERS = int(1.6 * (1024 ** 3)), int(3.5 * (1024 ** 3)), 40000
 DEFAULT_MIN_INSTALL_DISK_BYTES = int(4.0 * (1024 ** 3))
 DRIVER_MIN_CUDA13, DRIVER_MIN_CUDA12, EXIT_DRIVER_INCOMPATIBLE = (580, 65), (575, 51), 21
 
-# 锁死官方 v0.2.44 受审二进制清单（与官方 SHA256SUMS.txt / strata-feed.json 逐字节对齐）
+# 锁死官方 v0.2.47 受审二进制清单（与官方 SHA256SUMS.txt / strata-feed.json 逐字节对齐）
 CONTROL_SPEC = {
-    "name": "strata-control-0.1.96-linux-x86_64.tar.gz", "version": "0.1.96", "bytes": 97197199,
-    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.44/strata-control-0.1.96-linux-x86_64.tar.gz",
-    "sha256": "44ed657d2937d18c30d934616429eb80455b0022ce7f9cb01dc7719a65bfdc88",
+    "name": "strata-control-0.1.99-linux-x86_64.tar.gz", "version": "0.1.99", "bytes": 97434847,
+    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-linux-x86_64.tar.gz",
+    "sha256": "504921c9c8ca5d14fdffc2a4e6e9547a57ae09312ceca32c1c6e05c40e5c2fd5",
 }
 ENGINE_SPECS = {
-    "nemochonk": {
-        "bin_names": ("strata-nemochonk",), "version": "0.1.96",
+    "q4_lite": {
+        "bin_names": ("strata", "strata-q4-lite"), "version": "0.1.99",
         "cuda13": {
-            "name": "strata-nemochonk-0.1.96-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 592561907, "min_driver": DRIVER_MIN_CUDA13,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.44/strata-nemochonk-0.1.96-linux-x86_64-cuda-cuda13.tar.gz",
-            "sha256": "c37467ac11654083f82c10183945128e0c2c4d12ed39cd00698f7277f2c62441",
+            "name": "strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 844527965, "min_driver": DRIVER_MIN_CUDA13,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz",
+            "sha256": "b7141c8439532224cd0f1c1dbe1dd41a70b18a5da0decda66354841aa716f656",
         },
         "cuda12": {
-            "name": "strata-nemochonk-0.1.96-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 867255115, "min_driver": DRIVER_MIN_CUDA12,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.44/strata-nemochonk-0.1.96-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "4d4bc77cd6c532816a37cbff185d5536a8717e30c2da6ed9f9a650ffed94df08",
+            "name": "strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 1305443370, "min_driver": DRIVER_MIN_CUDA12,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "ea3c0ed545b952d575aa20bc95902a8c4086c39e03cd7c25038748454e3f6e85",
+        },
+    },
+    "nemochonk": {
+        "bin_names": ("strata-nemochonk",), "version": "0.1.99",
+        "cuda13": {
+            "name": "strata-nemochonk-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 619417716, "min_driver": DRIVER_MIN_CUDA13,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-nemochonk-0.1.99-linux-x86_64-cuda-cuda13.tar.gz",
+            "sha256": "1f803d7db458cf28c5a812305ad8b76c20f5fe88fbbe25b36e9776a463ef6306",
+        },
+        "cuda12": {
+            "name": "strata-nemochonk-0.1.99-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 913301294, "min_driver": DRIVER_MIN_CUDA12,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-nemochonk-0.1.99-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "e0baa37d8c233568350f50250a60e3013e72d04aa8959ba441c76c5e59d806ba",
         },
     },
     "qwen38": {
-        "bin_names": ("strata-engine", "strata"), "version": "0.1.94",
+        "bin_names": ("strata-engine", "strata"), "version": "0.1.97",
         "cuda13": {
-            "name": "strata-engine-0.1.94-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 627649630, "min_driver": DRIVER_MIN_CUDA13,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-engine-0.1.94-linux-x86_64-cuda-cuda13.tar.gz",
-            "sha256": "67a45d7d7e1c9b5e15f13ee402eae61053db774ef8bf48f707d7fbeb00120740",
+            "name": "strata-engine-0.1.97-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 814583192, "min_driver": DRIVER_MIN_CUDA13,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.45/strata-engine-0.1.97-linux-x86_64-cuda-cuda13.tar.gz",
+            "sha256": "691f44f108405abf2a4bfeec713cb62475ba2f7abbc8d8a4c4ddabcacb98bdc7",
         },
         "cuda12": {
-            "name": "strata-engine-0.1.94-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 932841966, "min_driver": DRIVER_MIN_CUDA12,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-engine-0.1.94-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "d0e042c84f7033902ebb42336cf31bd5330564ad9edef7791a0fafae67aa1260",
+            "name": "strata-engine-0.1.97-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 1262408973, "min_driver": DRIVER_MIN_CUDA12,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.45/strata-engine-0.1.97-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "db2293bc8f3d3b54836bd363c68785a51d570a369d0455f85843b19967772c65",
         },
     },
     "hy4": {
-        "bin_names": ("strata-hy4",), "version": "0.1.95",
+        "bin_names": ("strata-hy4",), "version": "0.1.99",
         "cuda13": {
-            "name": "strata-hy4-0.1.95-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 603867607, "min_driver": DRIVER_MIN_CUDA13,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.43/strata-hy4-0.1.95-linux-x86_64-cuda-cuda13.tar.gz",
-            "sha256": "ae293c55eaab9684e52d5f39f22a1ea230ee590da3f6c2a71ff51d2216675a38",
+            "name": "strata-hy4-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 805939175, "min_driver": DRIVER_MIN_CUDA13,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-hy4-0.1.99-linux-x86_64-cuda-cuda13.tar.gz",
+            "sha256": "b2cb5a167f8465a22eb70b49d595828ad1b9d8b240d31817282c061cd7ebed8d",
         },
         "cuda12": {
-            "name": "strata-hy4-0.1.95-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 870332066, "min_driver": DRIVER_MIN_CUDA12,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.43/strata-hy4-0.1.95-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "d1dc1681f3b7be39ffaeafec9090a17e76827085593beee34f4717e35a4b08b2",
+            "name": "strata-hy4-0.1.99-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 1263551630, "min_driver": DRIVER_MIN_CUDA12,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-hy4-0.1.99-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "df6d84aca64b4f8260b4552c9707bcf72cf8e384e8ef7c6f5b31034ccffd97e3",
         },
     },
     "ling32": {
-        "bin_names": ("strata-ling32",), "version": "0.1.83",
+        "bin_names": ("strata-ling32",), "version": "0.1.99",
         "cuda13": {
-            "name": "strata-ling32-0.1.83-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 53905012, "min_driver": DRIVER_MIN_CUDA13,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-ling32-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
-            "sha256": "1651e35c220a65a66128c80ea9a659bf7778bdbd1640b1a132ac6f414182c110",
+            "name": "strata-ling32-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 57077115, "min_driver": DRIVER_MIN_CUDA13,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-ling32-0.1.99-linux-x86_64-cuda-cuda13.tar.gz",
+            "sha256": "787e11a27cebd9de250cc52313da00e4ad05e4a7e6a74a8fc7f098d2fae1fb34",
         },
         "cuda12": {
-            "name": "strata-ling32-0.1.83-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 89316668, "min_driver": DRIVER_MIN_CUDA12,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-ling32-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "bfe47d3ed4df47f8fdf7ac42e4124b6fabb51ed32ad46b1dfca4f5bc7c78def0",
+            "name": "strata-ling32-0.1.99-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 97728255, "min_driver": DRIVER_MIN_CUDA12,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-ling32-0.1.99-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "0dd7e399587bb642ecf3b2b00b6956d42bc0ed64de4b710c90d3ad271ca21b33",
         },
     },
     "dsv41": {
-        "bin_names": ("strata-dsv41",), "version": "0.1.94",
+        "bin_names": ("strata-dsv41",), "version": "0.1.99",
         "cuda13": {
-            "name": "strata-dsv41-0.1.94-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 476366818, "min_driver": DRIVER_MIN_CUDA13,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-dsv41-0.1.94-linux-x86_64-cuda-cuda13.tar.gz",
-            "sha256": "27101289dbaf8c0158a03def55feb7ae481880bcb7b6e93f94ed0e565de1922a",
+            "name": "strata-dsv41-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "bytes": 487063243, "min_driver": DRIVER_MIN_CUDA13,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-dsv41-0.1.99-linux-x86_64-cuda-cuda13.tar.gz",
+            "sha256": "372a81ff5d70dd5441332de5b1b5fa837db8d62072d5f73e478f0de49671fa16",
         },
         "cuda12": {
-            "name": "strata-dsv41-0.1.94-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 684673995, "min_driver": DRIVER_MIN_CUDA12,
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-dsv41-0.1.94-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "969c024c3317b0ed38a1f83aceb833b55339874e3805cd86045eafcefcb59c4a",
+            "name": "strata-dsv41-0.1.99-linux-x86_64-cuda-cuda12.tar.gz", "bytes": 703526376, "min_driver": DRIVER_MIN_CUDA12,
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-dsv41-0.1.99-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "756197f617b84388300c24e0595b9af966ff938adf01ff17da474d1c50dbf278",
         },
     },
 }

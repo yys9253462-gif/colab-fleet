@@ -139,6 +139,7 @@ const realQuantOptions = computed<string[]>(() => {
 
 const isVllmDeployment = computed(() => (props.deployment?.engine_type || "").trim().toLowerCase() === "vllm");
 const isStrataDeployment = computed(() => (props.deployment?.engine_type || "").trim().toLowerCase().includes("strata"));
+const isBasaltDeployment = computed(() => (props.deployment?.engine_type || "").trim().toLowerCase().includes("basalt"));
 
 const recipeDetail = ref<RecipeOut | null>(null);
 let recipeFetchCtrl: AbortController | null = null;
@@ -173,6 +174,9 @@ const reconfigCtx = ref<number | null>(null);
 const reconfigVisionMode = ref("");
 const reconfigKvCacheDtype = ref("");
 const reconfigLowRamMode = ref("");
+const reconfigBasaltVariant = ref("");
+const reconfigBasaltDrafter = ref("");
+const reconfigBasaltPleIo = ref("");
 const reconfigUncensoredLora = ref("");
 const reconfigGpuMemUtil = ref<string | number>("");
 const reconfigGpuLayers = ref<string | number>("");
@@ -183,6 +187,9 @@ const origCtx = ref<number | null>(null);
 const origVisionMode = ref("");
 const origKvCacheDtype = ref("");
 const origLowRamMode = ref("");
+const origBasaltVariant = ref("");
+const origBasaltDrafter = ref("");
+const origBasaltPleIo = ref("");
 const origUncensoredLora = ref("");
 const origGpuMemUtil = ref("");
 const origGpuLayers = ref("");
@@ -218,6 +225,33 @@ const lowRamModeOptions = computed<string[]>(() => {
   return base;
 });
 
+const basaltVariantOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "basalt_variant")?.options;
+  const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltVariant.value ? ["NVFP4", "MXFP8"] : [];
+  if (origBasaltVariant.value && !base.includes(origBasaltVariant.value)) {
+    return [...base, origBasaltVariant.value];
+  }
+  return base;
+});
+
+const basaltDrafterOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "basalt_drafter")?.options;
+  const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltDrafter.value ? ["dflash2", "dmtp", "mtp", "off"] : [];
+  if (origBasaltDrafter.value && !base.includes(origBasaltDrafter.value)) {
+    return [...base, origBasaltDrafter.value];
+  }
+  return base;
+});
+
+const basaltPleIoOptions = computed<string[]>(() => {
+  const declared = recipeExtractedParams.value.find((p) => p.key === "basalt_ple_io")?.options;
+  const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltPleIo.value ? ["ram", "direct"] : [];
+  if (origBasaltPleIo.value && !base.includes(origBasaltPleIo.value)) {
+    return [...base, origBasaltPleIo.value];
+  }
+  return base;
+});
+
 const supportsGpuLayersReconfig = computed(() =>
   Boolean(origGpuLayers.value) ||
   recipeExtractedParams.value.some((p) => p.key === "gpu_layers" || p.key === "n_gpu_layers" || p.key === "ngl")
@@ -233,7 +267,8 @@ const hasReconfigureTab = computed(() => {
     kvCacheDtypeOptions.value.length > 0 ||
     lowRamModeOptions.value.length > 0 ||
     isVllmDeployment.value ||
-    isStrataDeployment.value
+    isStrataDeployment.value ||
+    isBasaltDeployment.value
   );
 });
 
@@ -330,20 +365,31 @@ const estimateRequest = computed(() => {
   const memUtil = effectiveReconfigMemUtil.value;
   const gpuLayersClean = String(reconfigGpuLayers.value ?? "").trim();
   const gpuLayersNum = gpuLayersClean ? Number(gpuLayersClean) : NaN;
-  return {
+  const basaltVariantRaw = reconfigBasaltVariant.value.trim();
+  const basaltDrafterRaw = reconfigBasaltDrafter.value.trim();
+  const basaltPleIoRaw = reconfigBasaltPleIo.value.trim();
+  const payload: Partial<components["schemas"]["VRAMMatrixRequest"]> & {
+    basalt_variant?: string;
+    basalt_drafter?: string;
+    basalt_ple_io?: string;
+  } = {
     recipe_id: dep.recipe_id,
     model_id: dep.model_name,
     reconfigure_deployment_id: dep.id,
     context_length: reconfigCtx.value || undefined,
-    quantization: reconfigQuant.value || undefined,
+    quantization: (isBasaltDeployment.value ? basaltVariantRaw : reconfigQuant.value) || undefined,
     ...(visionRaw === "on" || visionRaw === "off" ? { vision_mode: visionRaw } : {}),
     ...(kvRaw ? { kv_cache_dtype: kvRaw } : {}),
     ...(lowRamRaw === "auto" || lowRamRaw === "on" || lowRamRaw === "off" ? { low_ram_mode: lowRamRaw } : {}),
     ...(loraRaw === "on" || loraRaw === "off" ? { uncensored_lora: loraRaw } : {}),
+    ...(basaltVariantRaw ? { basalt_variant: basaltVariantRaw } : {}),
+    ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
+    ...(basaltPleIoRaw ? { basalt_ple_io: basaltPleIoRaw } : {}),
     ...(memUtil !== null ? { gpu_memory_utilization: memUtil } : {}),
     ...(Number.isFinite(gpuLayersNum) && gpuLayersNum > 0 ? { gpu_layers: Math.round(gpuLayersNum) } : {}),
     include_node_capacity: true
   };
+  return payload;
 });
 const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
 watch(estimateRequest, () => { forceOverrideReconfig.value = false; });
@@ -352,7 +398,13 @@ const reconfigNodeCapacity = computed(
   () => estimate.value?.node_capacities?.find((c) => c.node_id === props.deployment?.node_id) ?? null
 );
 const currentBudget = computed(() =>
-  nodeBudget(estimate.value, props.hostNode?.gpu_type, reconfigQuant.value, reconfigNodeCapacity.value)
+  nodeBudget(
+    estimate.value,
+    props.hostNode?.gpu_type,
+    isBasaltDeployment.value ? reconfigBasaltVariant.value : reconfigQuant.value,
+    reconfigNodeCapacity.value,
+    props.deployment?.engine_type ? { workflow_json: { engine: props.deployment.engine_type } } : null
+  )
 );
 const hardwareBlocked = computed(() => currentBudget.value.block);
 const reconfigDiskCheck = computed(() => {
@@ -519,6 +571,21 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
     : isStrataDeployment.value
     ? "auto"
     : "";
+  origBasaltVariant.value = typeof params.basalt_variant === "string" && params.basalt_variant.trim()
+    ? params.basalt_variant.trim()
+    : isBasaltDeployment.value
+    ? "NVFP4"
+    : "";
+  origBasaltDrafter.value = typeof params.basalt_drafter === "string" && params.basalt_drafter.trim()
+    ? params.basalt_drafter.trim().toLowerCase()
+    : isBasaltDeployment.value
+    ? "dflash2"
+    : "";
+  origBasaltPleIo.value = typeof params.basalt_ple_io === "string" && params.basalt_ple_io.trim()
+    ? params.basalt_ple_io.trim().toLowerCase()
+    : isBasaltDeployment.value
+    ? "ram"
+    : "";
   origUncensoredLora.value = typeof params.uncensored_lora === "string" ? params.uncensored_lora.trim().toLowerCase() : "";
   origGpuMemUtil.value =
     params.gpu_memory_utilization !== undefined && params.gpu_memory_utilization !== null && String(params.gpu_memory_utilization).trim() !== ""
@@ -542,6 +609,9 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
   reconfigVisionMode.value = origVisionMode.value;
   reconfigKvCacheDtype.value = origKvCacheDtype.value;
   reconfigLowRamMode.value = origLowRamMode.value;
+  reconfigBasaltVariant.value = origBasaltVariant.value;
+  reconfigBasaltDrafter.value = origBasaltDrafter.value;
+  reconfigBasaltPleIo.value = origBasaltPleIo.value;
   reconfigUncensoredLora.value = origUncensoredLora.value;
   reconfigGpuMemUtil.value = origGpuMemUtil.value;
   reconfigGpuLayers.value = origGpuLayers.value;
@@ -630,6 +700,9 @@ const reconfigDirty = computed(
     reconfigVisionMode.value !== origVisionMode.value ||
     reconfigKvCacheDtype.value !== origKvCacheDtype.value ||
     reconfigLowRamMode.value !== origLowRamMode.value ||
+    reconfigBasaltVariant.value !== origBasaltVariant.value ||
+    reconfigBasaltDrafter.value !== origBasaltDrafter.value ||
+    reconfigBasaltPleIo.value !== origBasaltPleIo.value ||
     String(reconfigGpuMemUtil.value ?? "").trim() !== origGpuMemUtil.value ||
     String(reconfigGpuLayers.value ?? "").trim() !== origGpuLayers.value
 );
@@ -728,6 +801,15 @@ async function handleSave(): Promise<void> {
       if (reconfigLowRamMode.value && (reconfigLowRamMode.value !== origLowRamMode.value || origLowRamMode.value)) {
         params.low_ram_mode = reconfigLowRamMode.value;
       }
+      if (reconfigBasaltVariant.value && (reconfigBasaltVariant.value !== origBasaltVariant.value || origBasaltVariant.value)) {
+        params.basalt_variant = reconfigBasaltVariant.value;
+      }
+      if (reconfigBasaltDrafter.value && (reconfigBasaltDrafter.value !== origBasaltDrafter.value || origBasaltDrafter.value)) {
+        params.basalt_drafter = reconfigBasaltDrafter.value;
+      }
+      if (reconfigBasaltPleIo.value && (reconfigBasaltPleIo.value !== origBasaltPleIo.value || origBasaltPleIo.value)) {
+        params.basalt_ple_io = reconfigBasaltPleIo.value;
+      }
       const cleanMemUtil = String(reconfigGpuMemUtil.value ?? "").trim();
       if (cleanMemUtil !== origGpuMemUtil.value) {
         if (cleanMemUtil === "") {
@@ -783,6 +865,7 @@ const modalTitle = computed(() => {
 
 const engineBadgeLabel = computed(() => {
   const raw = (props.deployment?.engine_type || protocol.value || "").toLowerCase();
+  if (raw.includes("basalt")) return "Basalt Blackwell 引擎";
   if (raw.includes("strata")) return "Strata 混合分层引擎";
   if (raw.includes("vllm")) return "高速对话推理引擎";
   if (raw.includes("llama") || raw.includes("gguf")) return "量化推理引擎";
@@ -1125,9 +1208,33 @@ const engineBadgeLabel = computed(() => {
         </div>
 
         <div
-          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || lowRamModeOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
+          v-if="visionModeOptions.length > 0 || kvCacheDtypeOptions.length > 0 || lowRamModeOptions.length > 0 || basaltVariantOptions.length > 0 || isVllmDeployment || supportsGpuLayersReconfig"
           class="grid grid-cols-1 gap-3 sm:grid-cols-2"
         >
+          <label v-if="basaltVariantOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">Basalt 权重变体（basalt_variant）</span>
+            <select v-model="reconfigBasaltVariant" class="nexus-select">
+              <option v-for="opt in basaltVariantOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("basalt_variant", opt) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="basaltDrafterOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">Basalt 投机草稿（basalt_drafter）</span>
+            <select v-model="reconfigBasaltDrafter" class="nexus-select">
+              <option v-for="opt in basaltDrafterOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("basalt_drafter", opt) }}
+              </option>
+            </select>
+          </label>
+          <label v-if="basaltPleIoOptions.length > 0" class="space-y-1">
+            <span class="tuning-label">Basalt PLE 挂载策略（basalt_ple_io）</span>
+            <select v-model="reconfigBasaltPleIo" class="nexus-select">
+              <option v-for="opt in basaltPleIoOptions" :key="opt" :value="opt">
+                {{ formatReconfigOption("basalt_ple_io", opt) }}
+              </option>
+            </select>
+          </label>
           <label v-if="lowRamModeOptions.length > 0" class="space-y-1">
             <span class="tuning-label">Strata 低内存专家映射模式（low_ram_mode）</span>
             <select v-model="reconfigLowRamMode" class="nexus-select">

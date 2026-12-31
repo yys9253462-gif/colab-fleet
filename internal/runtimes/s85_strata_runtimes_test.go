@@ -148,7 +148,7 @@ func TestS85StrataRenderAndSecurityGuards(t *testing.T) {
 }
 
 // TestS85StrataInstallerSecurityAndDriverGate 实跑 strata_installer.py 验证：
-// 1）全部锁定 SHA-256 与官方 v0.2.44 清单格式一致；
+// 1）全部锁定 SHA-256 与官方 v0.2.47 清单（含 q4_lite 六大家族）格式一致；
 // 2）坏 SHA-256 拒装且清除落地文件；
 // 3）tar 路径穿越、绝对路径与越界软链拒装；
 // 4）非白名单 HTTP 重定向拒装；
@@ -168,17 +168,19 @@ exec(compile(src, sys.argv[1], "exec"), ns)
 
 # 1. 全部锁定清单 SHA-256 与 URL 白名单强校验
 want_hashes = {
-    "control": ("44ed657d2937d18c30d934616429eb80455b0022ce7f9cb01dc7719a65bfdc88", 97197199),
-    ("nemochonk", "cuda13"): ("c37467ac11654083f82c10183945128e0c2c4d12ed39cd00698f7277f2c62441", 592561907),
-    ("nemochonk", "cuda12"): ("4d4bc77cd6c532816a37cbff185d5536a8717e30c2da6ed9f9a650ffed94df08", 867255115),
-    ("qwen38", "cuda13"): ("67a45d7d7e1c9b5e15f13ee402eae61053db774ef8bf48f707d7fbeb00120740", 627649630),
-    ("qwen38", "cuda12"): ("d0e042c84f7033902ebb42336cf31bd5330564ad9edef7791a0fafae67aa1260", 932841966),
-    ("hy4", "cuda13"): ("ae293c55eaab9684e52d5f39f22a1ea230ee590da3f6c2a71ff51d2216675a38", 603867607),
-    ("hy4", "cuda12"): ("d1dc1681f3b7be39ffaeafec9090a17e76827085593beee34f4717e35a4b08b2", 870332066),
-    ("ling32", "cuda13"): ("1651e35c220a65a66128c80ea9a659bf7778bdbd1640b1a132ac6f414182c110", 53905012),
-    ("ling32", "cuda12"): ("bfe47d3ed4df47f8fdf7ac42e4124b6fabb51ed32ad46b1dfca4f5bc7c78def0", 89316668),
-    ("dsv41", "cuda13"): ("27101289dbaf8c0158a03def55feb7ae481880bcb7b6e93f94ed0e565de1922a", 476366818),
-    ("dsv41", "cuda12"): ("969c024c3317b0ed38a1f83aceb833b55339874e3805cd86045eafcefcb59c4a", 684673995),
+    "control": ("504921c9c8ca5d14fdffc2a4e6e9547a57ae09312ceca32c1c6e05c40e5c2fd5", 97434847),
+    ("q4_lite", "cuda13"): ("b7141c8439532224cd0f1c1dbe1dd41a70b18a5da0decda66354841aa716f656", 844527965),
+    ("q4_lite", "cuda12"): ("ea3c0ed545b952d575aa20bc95902a8c4086c39e03cd7c25038748454e3f6e85", 1305443370),
+    ("nemochonk", "cuda13"): ("1f803d7db458cf28c5a812305ad8b76c20f5fe88fbbe25b36e9776a463ef6306", 619417716),
+    ("nemochonk", "cuda12"): ("e0baa37d8c233568350f50250a60e3013e72d04aa8959ba441c76c5e59d806ba", 913301294),
+    ("qwen38", "cuda13"): ("691f44f108405abf2a4bfeec713cb62475ba2f7abbc8d8a4c4ddabcacb98bdc7", 814583192),
+    ("qwen38", "cuda12"): ("db2293bc8f3d3b54836bd363c68785a51d570a369d0455f85843b19967772c65", 1262408973),
+    ("hy4", "cuda13"): ("b2cb5a167f8465a22eb70b49d595828ad1b9d8b240d31817282c061cd7ebed8d", 805939175),
+    ("hy4", "cuda12"): ("df6d84aca64b4f8260b4552c9707bcf72cf8e384e8ef7c6f5b31034ccffd97e3", 1263551630),
+    ("ling32", "cuda13"): ("787e11a27cebd9de250cc52313da00e4ad05e4a7e6a74a8fc7f098d2fae1fb34", 57077115),
+    ("ling32", "cuda12"): ("0dd7e399587bb642ecf3b2b00b6956d42bc0ed64de4b710c90d3ad271ca21b33", 97728255),
+    ("dsv41", "cuda13"): ("372a81ff5d70dd5441332de5b1b5fa837db8d62072d5f73e478f0de49671fa16", 487063243),
+    ("dsv41", "cuda12"): ("756197f617b84388300c24e0595b9af966ff938adf01ff17da474d1c50dbf278", 703526376),
 }
 ctrl = ns["CONTROL_SPEC"]
 assert (ctrl["sha256"], ctrl["bytes"]) == want_hashes["control"]
@@ -233,7 +235,7 @@ with tempfile.TemporaryDirectory() as td:
         def __enter__(self): return self
         def __exit__(self, *a): self.close()
 
-    good_url = "https://github.com/Niko1221/Strata/releases/download/v0.2.44/test.tar.gz"
+    good_url = "https://github.com/Niko1221/Strata/releases/download/v0.2.47/test.tar.gz"
     bad_dst = td_p / "bad_sha.tar.gz"
     try:
         ns["download_stream"](good_url, bad_dst, "0" * 64, opener=lambda req, timeout=180: FakeResp(b"tampered", good_url))

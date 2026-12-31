@@ -38,6 +38,8 @@ func normalizeEngineType(raw string) string {
 		return "llama-server"
 	case "strata":
 		return "strata"
+	case "basalt":
+		return "basalt"
 	case "vllm":
 		return "vllm"
 	case "sglang":

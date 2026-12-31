@@ -4,7 +4,7 @@ import {
   Search, ShieldCheck, SlidersHorizontal, Sparkles, Star, X
 } from "lucide-vue-next";
 import RecipeCategoryIcon from "./RecipeCategoryIcon.vue";
-import type { NoviceSceneFilter, useRecipeFilters } from "./useRecipeFilters";
+import { RECIPE_ENGINE_FILTER_OPTIONS, type NoviceSceneFilter, type useRecipeFilters } from "./useRecipeFilters";
 import { RECIPE_GPU_TIER_OPTIONS } from "./vramEstimate";
 
 const props = defineProps<{
@@ -15,9 +15,9 @@ const props = defineProps<{
 const emit = defineEmits<{ compare: []; clear: [] }>();
 
 const {
-  activeCategory, gpuTierFilter, sceneFilter, onlyStarred, onlyCustom,
+  activeCategory, gpuTierFilter, engineFilter, sceneFilter, onlyStarred, onlyCustom,
   onlyRecommended, onlyVerifiedSpeed, onlyCommercialFriendly, mobileFiltersOpen,
-  activeAdvancedFilterCount, visibleCategoryTabs, categoryCounts, gpuTierCounts, customRecipesCount,
+  activeAdvancedFilterCount, visibleCategoryTabs, categoryCounts, gpuTierCounts, engineCounts, customRecipesCount,
   recommendedCount, verifiedSpeedCount, commercialFriendlyCount,
   starredIds, searchInputRef, searchQuery, sortBy, handleSearchEscape, toggleSceneFilter
 } = props.controls;
@@ -99,6 +99,20 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
           <button v-for="opt in RECIPE_GPU_TIER_OPTIONS" :key="opt.key" type="button"
             :title="opt.hint" :aria-pressed="gpuTierFilter === opt.key" @click="gpuTierFilter = opt.key">
             {{ opt.label }} <span class="num-tabular">{{ gpuTierCounts[opt.key] }}</span>
+          </button>
+        </div>
+        <div v-if="engineFilter && engineCounts" class="filter-row engines" role="group" aria-label="推理引擎">
+          <span class="filter-label"><Layers />推理引擎</span>
+          <button
+            v-for="eng in RECIPE_ENGINE_FILTER_OPTIONS"
+            :key="eng.key"
+            type="button"
+            :data-testid="`filter-engine-${eng.key}`"
+            :title="eng.hint"
+            :aria-pressed="engineFilter === eng.key"
+            @click="engineFilter = eng.key"
+          >
+            {{ eng.label }} <span class="num-tabular">{{ engineCounts[eng.key] || 0 }}</span>
           </button>
         </div>
         <div class="filter-row scenes" role="group" aria-label="常用场景">
@@ -211,7 +225,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
 .filter-body {
   display: grid;
   grid-template-columns: 1fr minmax(26rem, 37%);
-  grid-template-areas: "tiers query" "scenes personal" "guide-picks guide-picks";
+  grid-template-areas: "tiers query" "engines engines" "scenes personal" "guide-picks guide-picks";
   gap: .625rem 1rem;
   padding: 1rem var(--gutter);
 }
@@ -232,6 +246,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
 }
 #recipe-advanced { display: contents; }
 .tiers { grid-area: tiers; }
+.engines { grid-area: engines; }
 .scenes { grid-area: scenes; }
 .guide-picks { grid-area: guide-picks; }
 .personal { grid-area: personal; justify-content: flex-end; }
@@ -254,7 +269,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof F
   border-radius: 9px;
   padding: .25rem .75rem;
 }
-.tiers button, .personal button, .guide-picks button {
+.tiers button, .engines button, .personal button, .guide-picks button {
   background: var(--nexus-card-bg);
   border-color: var(--nexus-border);
 }
@@ -293,7 +308,7 @@ html.dark .guide-picks .guide-icon-commercial { color: #38bdf8; }
 @container (max-width: 70rem) {
   .filter-body {
     grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "query personal" "tiers tiers" "scenes scenes" "guide-picks guide-picks";
+    grid-template-areas: "query personal" "tiers tiers" "engines engines" "scenes scenes" "guide-picks guide-picks";
   }
   .model-types button { min-height: 3.5rem; font-size: var(--nexus-label-size); }
   .type-count { padding-inline: .375rem; }
@@ -315,7 +330,7 @@ html.dark .guide-picks .guide-icon-commercial { color: #38bdf8; }
   .has-custom button:nth-child(n+5) { grid-column: span 4; }
 }
 @container (max-width: 46rem) {
-  .filter-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: "query" "tiers" "scenes" "guide-picks" "personal"; }
+  .filter-body { grid-template-columns: minmax(0, 1fr); grid-template-areas: "query" "tiers" "engines" "scenes" "guide-picks" "personal"; }
   .filter-label { width: 100%; justify-content: flex-start; }
   .personal { justify-content: flex-start; }
   .model-types, .has-custom { grid-template-columns: repeat(3, minmax(0, 1fr)); }

@@ -11,13 +11,13 @@ guides:
     avoid_when: "T4和L4小卡放不下（请改选L4专调版）；已有G4-96GB时优先换更快的原生NVFP4版。"
   - id: "model-qwen4-35b-a3b-gguf"
     tier: "specialized"
-    badge: "40G省盘可挂无审"
+    badge: "40G动态v3.5省盘"
     commercial_use: "friendly"
     speed_verified: false
     recommended_gpus: ["A100-40GB", "A100-80GB"]
-    best_for: ["单人极速对话", "省磁盘部署", "可选无审查插件"]
-    why_choose: "四比特量化仅占35.5G磁盘且支持一键挂载无审查插件，适合A100-40GB单人省盘体验千问四代。"
-    avoid_when: "L4-24GB装不下此档（请改选L4专属IQ4_XS版）；A100多人高并发优先选官方八比特vLLM版。"
+    best_for: ["A100单人极速", "UD-Q4_K_XL高精", "可选无审查插件"]
+    why_choose: "升级Unsloth Dynamic v3.5四比特精量版（37G盘）并内置MTP加速，支持一键挂无审查插件，适合A100单人体验。"
+    avoid_when: "L4-24GB装不下UD-Q4_K_XL（请选L4专属UD-Q3_K_XL或Strata版）；多人高并发优先选官方八比特vLLM版。"
   - id: "model-muse-glimmer-15-30b"
     tier: "flagship"
     badge: "80G原版无损旗舰"
@@ -155,13 +155,13 @@ guides:
     avoid_when: "本档L4尚未真机测速且默认不开看图；需要开箱识图与128K窗口请直接选Meta官方三件套版。"
   - id: "model-qwen4-35b-a3b-l4-gguf"
     tier: "recommended"
-    badge: "L4千问四代中文强推"
+    badge: "L4千问动态版"
     commercial_use: "friendly"
     speed_verified: false
     recommended_gpus: ["L4-24GB", "A100-40GB"]
-    best_for: ["L4中文主力", "千问4代尝鲜", "可选无审查插件"]
-    why_choose: "把10.7G词表巧妙驻留内存，让35B激活3B千问四代塞进单卡L4并支持无审查插件，中文实力顶尖。"
-    avoid_when: "占20.5G紧贴L4红线、默认仅16K窗口（拉到128K会卸载降速）；要稳跑64K实测高速选Gemma 4 26B。"
+    best_for: ["L4中文主力", "内置MTP提速", "可选无审查插件"]
+    why_choose: "Unsloth Dynamic v3.5默认UD-Q3_K_XL仅19.6G稳跑L4 32K，内置MTP投机提速且10.7G词表驻内存，中文极强。"
+    avoid_when: "本档在L4为估算速度未经真机实测；追求6/8比特准无损质量可选同卡Strata版，追求实测极速可选Gemma 4 26B。"
   - id: "model-nemotron-cascade3-30b-a3b-gguf"
     tier: "recommended"
     badge: "L4长文低缓存黑马"
@@ -345,3 +345,21 @@ guides:
     best_for: ["超高并发网关", "200K~1M长文检索", "7.9秒极速冷启"]
     why_choose: "7.9秒冷启、首字0.02秒、200K上下文竟达97.3倍并发且OpenMDW-1.1宽松商用，高并发网关神兵。"
     avoid_when: "仅限G4 Blackwell显卡；中文细腻创作与多模态看图能力不如同卡Qwen4-35B-A3B NVFP4。"
+  - id: "model-qwen4-35b-a3b-strata"
+    tier: "flagship"
+    badge: "L4千问准无损王牌"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["L4跑6/8比特", "千问4代高保真", "L4+内存零换页"]
+    why_choose: "凭Strata v0.2.47把千问4代在L4抬升至UD-Q6_K与8比特UD-Q8_K_XL准无损，70.5G内零换页且自由商用。"
+    avoid_when: "须整卡独占且需34G常规内存（低内存24G）、54G磁盘，T4禁跑；L4速度为估算未实测，轻量快启选llama版。"
+  - id: "model-qwen4-35b-a3b-basalt"
+    tier: "recommended"
+    badge: "G4单包DFlash2"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4单文件极简", "内置DFlash2加速", "可选MXFP8准无损"]
+    why_choose: "Basalt单文件引擎把PLE、视觉、MTP与DFlash 2打成32G单包，默认128K四路并发，可选57.6G准BF16，自由商用。"
+    avoid_when: "仅支持Blackwell G4（L4/A100/H100架构不兼容已硬拦截），当前速度为估算未实测；需实测百词元选vLLM NVFP4版。"

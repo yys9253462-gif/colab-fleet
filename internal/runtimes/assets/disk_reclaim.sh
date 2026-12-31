@@ -173,17 +173,20 @@ model_roots = [
     home / ".cache/colab-nexus/mm_models",
     home / ".cache/colab-nexus/gguf_models",
     home / ".cache/colab-nexus/strata_models",
+    home / ".cache/colab-nexus/basalt_models",
     hf_hub,
     home / ".cache/modelscope/hub",
     Path("/tmp/nexus_mm_models"),
     Path("/tmp/nexus_gguf_models"),
     Path("/tmp/nexus_strata_models"),
+    Path("/tmp/nexus_basalt_models"),
 ]
 if my_uid is not None:
     model_roots.extend([
         Path(f"/tmp/colab-nexus-mm-models-{my_uid}"),
         Path(f"/tmp/colab-nexus-gguf-models-{my_uid}"),
         Path(f"/tmp/colab-nexus-strata-models-{my_uid}"),
+        Path(f"/tmp/colab-nexus-basalt-models-{my_uid}"),
     ])
 resolved_roots = {r for root in model_roots if _is_owned_dir(root) and (r := _safe_res(root)) is not None}
 
@@ -294,10 +297,10 @@ if Path("/tmp").is_dir() and not Path("/tmp").is_symlink() and Path("/tmp") not 
 
 for sdir in scan_dirs:
     pid_dirs = [sdir] + [d for d in priv_run_dirs if d != sdir]
-    for pat in ("nexus_mm_path_*.txt", "nexus_strata_path_*.txt", "nexus_gguf_path_*.txt", "nexus_gguf_lora_*.txt", "nexus_gguf_draft_*.txt", "nexus_gguf_mmproj_*.txt"):
+    for pat in ("nexus_mm_path_*.txt", "nexus_strata_path_*.txt", "nexus_basalt_path_*.txt", "nexus_gguf_path_*.txt", "nexus_gguf_lora_*.txt", "nexus_gguf_draft_*.txt", "nexus_gguf_mmproj_*.txt"):
         with contextlib.suppress(OSError):
             for pf in sdir.glob(pat):
-                m = re.fullmatch(r"nexus_(?:mm_path|strata_path|gguf_(?:path|lora|draft|mmproj))_(\d+)\.txt", pf.name)
+                m = re.fullmatch(r"nexus_(?:mm_path|strata_path|basalt_path|gguf_(?:path|lora|draft|mmproj))_(\d+)\.txt", pf.name)
                 if not m or not _is_owned_reg(pf) or not _port_is_active(int(m.group(1)), pid_dirs):
                     continue
                 with contextlib.suppress(OSError):
@@ -359,6 +362,7 @@ def _calc_remote_repo_bytes(siblings, is_gguf=False, ignore_pats=(), allow_pats=
 
 is_gguf_bucket = bool((os.environ.get("NEXUS_GGUF_REPO") or os.environ.get("NEXUS_GGUF_QUANT") or "").strip())
 is_strata_bucket = bool((os.environ.get("NEXUS_STRATA_REPO") or os.environ.get("NEXUS_STRATA_VARIANT") or "").strip())
+is_basalt_bucket = bool((os.environ.get("NEXUS_BASALT_REPO") or os.environ.get("NEXUS_BASALT_VARIANT") or "").strip())
 # 若存在旧版异常退出遗留的空闲 Strata /dev/shm 内存盘分载目录，无论根盘水位如何均优先回收，避免白占几十 GiB 系统内存。
 _shm_root = Path((os.environ.get("NEXUS_STRATA_SHM_DIR") or "").strip() or "/dev/shm/colab-nexus-strata-shm")
 if _is_owned_dir(_shm_root) and (_shm_res := _safe_res(_shm_root)) is not None:
@@ -376,7 +380,7 @@ if _is_owned_dir(_shm_root) and (_shm_res := _safe_res(_shm_root)) is not None:
 allow_pats = [p.strip() for p in (os.environ.get("NEXUS_MM_ALLOW_PATTERNS") or "").split(",") if p.strip()]
 ignore_pats = [p.strip() for p in (os.environ.get("NEXUS_MM_IGNORE_PATTERNS") or "").split(",") if p.strip()]
 remote_bytes = 0
-if not is_gguf_bucket and not is_strata_bucket and repo and "/" in repo and req_gb < 50000:
+if not is_gguf_bucket and not is_strata_bucket and not is_basalt_bucket and repo and "/" in repo and req_gb < 50000:
     try:
         from huggingface_hub import HfApi
         _info = HfApi().repo_info(repo_id=repo, files_metadata=True, timeout=5)

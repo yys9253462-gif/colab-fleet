@@ -18,6 +18,10 @@ export interface DeploymentDiagnosis {
     | "tool_parser"
     | "chat_template"
     | "multimodal_arch_compat"
+    | "basalt_arch_compat"
+    | "basalt_driver_compat"
+    | "basalt_cublas_missing"
+    | "basalt_loading_wait"
     | "cuda_arch"
     | "strata_driver_compat"
     | "strata_integrity"
@@ -104,6 +108,58 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
     ],
     actionKind: "redeploy",
     actionLabel: "勾选替换模式重部署"
+  },
+  {
+    code: "basalt_arch_compat",
+    pattern:
+      /(Basalt[^\n{};]{0,100}(?:Blackwell|sm_?12[01]|compute\s+capability|架构不兼容|不兼容|不支持|拒绝)|非\s*(?:SM120|Blackwell)\s*(?:架构)?(?:拒绝|不支持)|(?:requires?|only\s+supports?)\s+(?:NVIDIA\s+)?(?:Blackwell|sm_?12[01]|compute\s+capability\s*(?:>=?\s*)?12\.0)|exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b)/i,
+    title: "显卡架构不兼容 Basalt（仅支持 Blackwell sm_120）",
+    summary: "Basalt 推理引擎严格依赖 NVIDIA Blackwell 架构（sm_120 / 算力 ≥ 12.0），当前显卡架构不满足门槛，已按退出码 78 拒绝启动且不可强制覆盖。",
+    suggestions: [
+      "请更换 G4-Blackwell-96GB（或具备 sm_120 的自有 Blackwell 显卡）后重新部署。",
+      "若当前为 L4 / A100 / H100 显卡，请改选同款千问四代 llama-server（UD v3.5）或 Strata（q4_lite）配方。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "换 G4 显卡或改选引擎"
+  },
+  {
+    code: "basalt_driver_compat",
+    pattern:
+      /((?:basalt|cuda\s*13)[^\n{};]{0,80}(?:driver|驱动)[^\n{};]{0,60}(?:580\.95(?:\.05)?|too\s+old|过旧|低于)|(?:nvidia\s+)?(?:driver|驱动)[^\n{};]{0,60}(?:below|低于|<)\s*580\.95(?:\.05)?|requires?\s+(?:nvidia\s+)?driver\s*(?:>=?\s*)?580\.95\.05)/i,
+    title: "显卡驱动版本低于 Basalt 最低要求（需 ≥ 580.95.05）",
+    summary: "Basalt v0.12.0 基于 CUDA 13 构建，要求 Linux 显卡驱动版本不低于 580.95.05，当前节点驱动过旧无法拉起引擎。",
+    suggestions: [
+      "云端协作卡请换用驱动 ≥ 580.95.05 的 G4-Blackwell-96GB 节点重新部署。",
+      "自有 Blackwell 主机请升级 NVIDIA Linux 驱动至 580.95.05 及以上版本后重试。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "更换高驱动 G4 节点"
+  },
+  {
+    code: "basalt_cublas_missing",
+    pattern:
+      /(libcublas(?:Lt)?\.so\.13[^\n{};]{0,80}(?:cannot\s+open|not\s+found|missing|no\s+such\s+file|缺失|找不到)?|缺少\s*libcublas(?:Lt)?\.so\.13|nvidia-cublas-cu13[^\n{};]{0,60}(?:missing|not\s+found|failed|缺失))/i,
+    title: "缺少 CUDA 13 动态库（libcublas.so.13）",
+    summary: "Basalt 运行时未找到 CUDA 13 核心矩阵库 libcublas.so.13，动态链接加载失败。",
+    suggestions: [
+      "点击重新部署触发启动器自动补装 nvidia-cublas-cu13 并将库目录注入 LD_LIBRARY_PATH。",
+      "若持续复现，请前往「远端工作台」检查节点 CUDA 13 运行库与磁盘空间状态。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "补装 CUDA13 库重部署"
+  },
+  {
+    code: "basalt_loading_wait",
+    pattern:
+      /(basalt[^\n{};]{0,80}(?:http\s*503|status[=:\s]*503|health-loading|loading\s+weights)|\/health[^\n{};]{0,80}(?:http\s*503|status[=:\s]*503|503\s+service\s+unavailable)|(?:http\s*503|503\s+service\s+unavailable)[^\n{};]{0,80}(?:basalt|loading|权重加载|health-loading))/i,
+    title: "Basalt 权重加载阶段等待（HTTP 503 属正常探针响应）",
+    summary: "Basalt 在加载 32~58 GiB 权重包及初始化 PLE 与 DFlash2 期间会主动对 /health 返回 HTTP 503，加载完毕后自动转为 HTTP 200 就绪。",
+    suggestions: [
+      "NVFP4（32.02 GiB）通常需 1~3 分钟、MXFP8（57.62 GiB）需 2~5 分钟完成加载，请稍候刷新状态。",
+      "若超过 10 分钟仍停留在 503，请前往「远端工作台」排查磁盘读取速度或主机内存占用。"
+    ],
+    actionKind: "workbench",
+    actionLabel: "查看加载日志进度"
   },
   {
     code: "cuda_arch",
@@ -265,10 +321,11 @@ const NON_BLOCKING_PREFLIGHT = /\[自检警告\].*不阻塞启动|\[自检提示
 // 引擎常规 INFO/DEBUG 日志、启动参数字典回显（如 vLLM startup.py 的 non-default args: {...}）
 // 以及平台托管脚本的正向阶段播报绝不构成报错，必须前置排除杜绝误报。
 const INFO_OR_DEBUG_LOG = /^\s*(?:\([^)]+\)\s+)?(?:INFO|DEBUG)(?::|\s|$)|^\s*\[(?:INFO|DEBUG)\]|^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:\|\s*)?(?:INFO|DEBUG)\b/;
-const STARTUP_CONFIG_DUMP = /\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+\/\d+|Strata\s*(?:配置|下载|启动|预检))\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang|strata(?:-[a-z0-9_]+)?)\b|^\s*exec\s+(?:[^ \t]+\/)?strata(?:-[a-z0-9_]+)?\b|^\s*(?:Collecting|Using cached|Downloading|Successfully installed|Requirement already satisfied)\b/;
+const STARTUP_CONFIG_DUMP = /\bnon-default args:\s*\{|^\s*\[(?:自检通过|分词器检查通过|解析器探测|阶段\s*\d+\/\d+|Strata\s*(?:配置|下载|启动|预检)|Basalt\s*(?:配置|下载|启动|预检通过))\]|^\s*\+\s*(?:exec\s+)?(?:vllm|python3?|llama-server|sglang|strata(?:-[a-z0-9_]+)?|basalt)\b|^\s*exec\s+(?:[^ \t]+\/)?(?:strata(?:-[a-z0-9_]+)?|basalt)\b|^\s*(?:Collecting|Using cached|Downloading|Successfully installed|Requirement already satisfied)\b/;
+const BASALT_CRITICAL_SIGNAL = /(?:exit\s+(?:code|status)\s*[:=]?\s*78\b|EX_CONFIG\s*\(?78\)?|退出码\s*[:=]?\s*78\b|libcublas(?:Lt)?\.so\.13|(?:below|低于|<)\s*580\.95(?:\.05)?|health-loading.*503|HTTP\s*503[^\n{};]{0,60}basalt|basalt[^\n{};]{0,60}503)/i;
 const ENGINE_ARGS_OBJECT_DUMP = /\b(?:VllmConfig|EngineArgs|AsyncEngineArgs|ModelConfig|CacheConfig|SchedulerConfig|Namespace)\s*\(/;
 const EXPLICIT_EXCEPTION_PREFIX = /(?:^|\s|\[)(?:ERROR|FATAL|CRITICAL)(?:\s|[:\]]|$)|\b[\w.]+(?:Error|Exception)\s*:/;
-const HEALTHY_ENGINE_PROGRESS = /^\s*(?:\([^)]+\)\s+)?INFO\b.*(?:\[(?:vllm|kernel|model_runner|gpu_model_runner|weight_utils|core|engine|multiproc_executor|worker|loader|api_server|launcher|startup)\.py:\d+\]|Loading\s+(?:model|weights|checkpoint)|Model\s+loading\s+took|Capturing\s+CUDA|Application\s+startup\s+complete|Uvicorn\s+running|Started\s+server\s+process)|^\s*\[(?:阶段\s*[234]\/4|自检通过|Strata\s*(?:配置|下载|启动|就绪))\]|正在启动\s+(?:vLLM|SGLang|llama-server|Strata|strata(?:-[a-z0-9_]+)?)|strata(?:-[a-z0-9_]+)?[^\n]{0,80}(?:listening\s+on|ready|loaded\s+model|server\s+started)/i;
+const HEALTHY_ENGINE_PROGRESS = /^\s*(?:\([^)]+\)\s+)?INFO\b.*(?:\[(?:vllm|kernel|model_runner|gpu_model_runner|weight_utils|core|engine|multiproc_executor|worker|loader|api_server|launcher|startup)\.py:\d+\]|Loading\s+(?:model|weights|checkpoint)|Model\s+loading\s+took|Capturing\s+CUDA|Application\s+startup\s+complete|Uvicorn\s+running|Started\s+server\s+process)|^\s*\[(?:阶段\s*[234]\/4|自检通过|(?:Strata|Basalt)\s*(?:配置|下载|启动|就绪))\]|正在启动\s+(?:vLLM|SGLang|llama-server|Strata|Basalt|strata(?:-[a-z0-9_]+)?|basalt)|(?:strata(?:-[a-z0-9_]+)?|basalt)[^\n]{0,80}(?:listening\s+on|ready|loaded\s+model|server\s+started|health\s*200)/i;
 const TOKENIZER_PREFLIGHT = /\[分词器(?:预检|检查)失败\]|^\[部署诊断\] 分词器初始化失败/;
 const TOKENIZER_ROOT = /(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer/i;
 const TOKENIZER_CONVERSION = /you need to have sentencepiece or tiktoken installed to convert/i;
@@ -276,7 +333,7 @@ const TOKENIZER_CONVERSION = /you need to have sentencepiece or tiktoken install
 function isBenignDiagnosticLine(line: string): boolean {
   const trimmed = String(line || "").trim();
   if (!trimmed) return true;
-  if (trimmed.startsWith("[部署诊断]") || TOKENIZER_PREFLIGHT.test(trimmed)) {
+  if (trimmed.startsWith("[部署诊断]") || TOKENIZER_PREFLIGHT.test(trimmed) || BASALT_CRITICAL_SIGNAL.test(trimmed)) {
     return false;
   }
   if (

@@ -4,10 +4,13 @@ import { computed, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { AlertTriangle, ArrowRight, Calculator, CheckCircle2, Cpu, HardDrive, ShieldAlert } from "lucide-vue-next";
 import {
+  BASALT_BLACKWELL_BLOCK_REASON,
   CONTEXT_PRESETS,
   calcMinVramGbForRacer,
   formatAdvancedOptionLabel,
   formatQuantLabel,
+  isBasaltRecipe,
+  isBlackwellGpu,
   isStrataRecipe,
   isVllmRecipe,
   matchesContextPreset
@@ -37,6 +40,7 @@ const router = useRouter();
 const draftStore = useDraftStore();
 
 function goRaceForTier(tier: GPUTierEvaluation): void {
+  if (isBasalt.value && !isBlackwellGpu(tier.gpu_type)) return;
   // 按该档位真机物理可用显存减去余量核算实际需求，并按安全系数折算最低物理显存（封顶至单档显存与 128 GB 上限）
   const tierUsable = tier.usable_vram_gb > 0 ? tier.usable_vram_gb : tier.vram_gb;
   const tierRequired =
@@ -46,8 +50,8 @@ function goRaceForTier(tier: GPUTierEvaluation): void {
   const tierCap = tier.vram_gb > 0 ? Math.min(128, tier.vram_gb) : 128;
   const minVramGb = Math.max(0, Math.min(tierCap, calcMinVramGbForRacer(tierRequired, isVllmRecipe(recipe.value))));
   draftStore.setRacerDraft({
-    gpuTiers: [tier.gpu_type],
-    minVramGb,
+    gpuTiers: isBasalt.value ? ["G4-Blackwell-96GB"] : [tier.gpu_type],
+    minVramGb: isBasalt.value ? Math.max(96, minVramGb) : minVramGb,
     sourceLabel: recipe.value ? `显存矩阵 · ${recipe.value.name}` : `显存矩阵 · ${tier.gpu_type}`
   });
   emit("update:open", false);
@@ -57,6 +61,8 @@ function goRaceForTier(tier: GPUTierEvaluation): void {
 const QUANT_OPTIONS = [
   { value: "bf16", label: "原版无损 BF16（高精度）" },
   { value: "bf16_nvfp4_kv", label: "BF16 权重 + NVFP4 缓存（G4 长上下文）" },
+  { value: "NVFP4", label: "Basalt NVFP4 极速四比特（G4 32.02 GiB）" },
+  { value: "MXFP8", label: "Basalt MXFP8 准无损八比特（G4 57.62 GiB）" },
   { value: "fp16", label: "半精度 FP16" },
   { value: "fp8", label: "八比特 FP8（推荐大卡）" },
   { value: "int8", label: "八比特 INT8" },
@@ -64,7 +70,13 @@ const QUANT_OPTIONS = [
   { value: "awq", label: "AWQ 四比特预量化" },
   { value: "gptq", label: "GPTQ 四比特预量化" },
   { value: "Q4_K_M", label: "GGUF Q4_K_M 均衡量化（推荐）" },
-  { value: "UD-Q4_K_XL", label: "GGUF UD-Q4_K_XL 动态高精度四比特" },
+  { value: "UD-Q2_K_XL", label: "GGUF UD-Q2_K_XL 动态二比特（UD v3.5）" },
+  { value: "UD-Q3_K_XL", label: "GGUF UD-Q3_K_XL 动态三比特（L4 主力 · UD v3.5）" },
+  { value: "UD-Q4_K_XL", label: "GGUF UD-Q4_K_XL 动态高精度四比特（UD v3.5）" },
+  { value: "UD-Q5_K_XL", label: "GGUF UD-Q5_K_XL 动态五比特高保真（UD v3.5）" },
+  { value: "UD-Q6_K", label: "GGUF UD-Q6_K 动态六比特近无损（Strata q4_lite）" },
+  { value: "UD-Q6_K_XL", label: "GGUF UD-Q6_K_XL 动态六比特近无损加强（UD v3.5）" },
+  { value: "UD-Q8_K_XL", label: "GGUF UD-Q8_K_XL 动态八比特旗舰近无损（UD v3.5）" },
   { value: "INT4-Q4_K", label: "GGUF INT4-Q4_K 官方量化主权重" },
   { value: "IQ4_NL", label: "GGUF IQ4_NL 非线性四比特（L4 专配）" },
   { value: "IQ4_XS", label: "GGUF IQ4_XS 极限省显存档" },
@@ -92,12 +104,18 @@ const form = reactive({
 });
 
 const recipe = ref<RecipeOut | null>(null);
-const quantParam = computed(() => recipe.value?.extracted_params?.find(p => /quant/i.test(String(p.key))));
+const quantParam = computed(() => recipe.value?.extracted_params?.find(p => /quant|basalt_variant/i.test(String(p.key))));
 const contextParam = computed(() => recipe.value?.extracted_params?.find(p => /context|max_model_len|ctx/i.test(String(p.key))));
 const lowRamParam = computed(() => recipe.value?.extracted_params?.find(p => String(p.key) === "low_ram_mode"));
 const isStrata = computed(() => isStrataRecipe(recipe.value) || (result.value?.required_ram_gb ?? 0) > 0);
+const isBasalt = computed(() => typeof isBasaltRecipe === "function" && isBasaltRecipe(recipe.value));
 const quantOptions = computed(() => {
   if (!recipe.value) return QUANT_OPTIONS;
+  if (isBasalt.value) {
+    const options = quantParam.value?.options;
+    const values = Array.isArray(options) && options.length > 0 ? options.map(String) : ["NVFP4", "MXFP8"];
+    return [...new Set([form.quantization, ...values])].filter(Boolean).map(value => ({ value, label: formatQuantLabel(value) }));
+  }
   const options = quantParam.value?.options;
   const values = Array.isArray(options) ? options.map(String) : [];
   return [...new Set([form.quantization, ...values])].filter(Boolean).map(value => ({ value, label: formatQuantLabel(value) }));
@@ -108,7 +126,10 @@ watch(() => [props.open, props.initial] as const, ([open, initial]) => {
   recipe.value = initial;
   form.model_params_b = initial?.params_b ?? 27.8;
   form.estimated_disk_gb = initial?.estimated_disk_gb ?? 34;
-  form.quantization = initial ? String(quantParam.value?.default || initial.default_quant || "") : "fp8";
+  const wfBasaltVariant = typeof initial?.workflow_json?.basalt_variant === "string" ? initial.workflow_json.basalt_variant : "";
+  form.quantization = initial
+    ? String(quantParam.value?.default || (isBasaltRecipe(initial) ? wfBasaltVariant || "NVFP4" : initial.default_quant) || "")
+    : "fp8";
   const wfLowRam = typeof initial?.workflow_json?.low_ram_mode === "string" ? initial.workflow_json.low_ram_mode : "";
   form.low_ram_mode = String(lowRamParam.value?.default || wfLowRam || "auto");
   const rawCtx = initial ? Number(contextParam.value?.default) || 0 : 16384;
@@ -120,7 +141,7 @@ const matrixRequest = computed(() => {
   if (!props.open) return null;
   if (recipe.value) return {
     recipe_id: recipe.value.id,
-    quantization: quantParam.value ? form.quantization || undefined : undefined,
+    quantization: quantParam.value || isBasalt.value ? form.quantization || undefined : undefined,
     context_length: form.context_length || undefined,
     ...(isStrataRecipe(recipe.value) || lowRamParam.value ? { low_ram_mode: form.low_ram_mode || "auto" } : {})
   };
@@ -143,18 +164,42 @@ function applyPreset(p: (typeof QUICK_PRESETS)[number]): void {
   if (!form.context_length) form.context_length = 16384;
 }
 
+function isBasaltArchUnsupportedTier(tier: GPUTierEvaluation): boolean {
+  return isBasalt.value && !isBlackwellGpu(tier.gpu_type);
+}
+
 function tierStatusMeta(tier: GPUTierEvaluation): {
-  tone: "success" | "warning" | "danger";
+  tone: "success" | "warning" | "danger" | "neutral";
   label: string;
   barClass: string;
   topBorderClass: string;
+  cardClass: string;
+  reason: string;
+  canRace: boolean;
+  archUnsupported: boolean;
 } {
+  if (isBasaltArchUnsupportedTier(tier)) {
+    return {
+      tone: "neutral",
+      label: "架构不支持（需 Blackwell）",
+      barClass: "bg-slate-400 dark:bg-slate-600",
+      topBorderClass: "border-t-2 border-t-slate-400/75",
+      cardClass: "opacity-65 bg-slate-500/5",
+      reason: `架构不支持（需 Blackwell）：${BASALT_BLACKWELL_BLOCK_REASON}`,
+      canRace: false,
+      archUnsupported: true
+    };
+  }
   if (tier.status === "blocked") {
     return {
       tone: "danger",
       label: tier.ram_blocked ? "内存超限拦截" : "超限拦截",
       barClass: "bg-rose-500",
-      topBorderClass: "border-t-2 border-t-rose-500/75"
+      topBorderClass: "border-t-2 border-t-rose-500/75",
+      cardClass: "",
+      reason: tier.reason,
+      canRace: false,
+      archUnsupported: false
     };
   }
   if (tier.status === "tight" || tier.status === "warning") {
@@ -162,14 +207,22 @@ function tierStatusMeta(tier: GPUTierEvaluation): {
       tone: "warning",
       label: "空卡余量紧凑",
       barClass: "bg-amber-500",
-      topBorderClass: "border-t-2 border-t-amber-500/75"
+      topBorderClass: "border-t-2 border-t-amber-500/75",
+      cardClass: "",
+      reason: tier.reason,
+      canRace: true,
+      archUnsupported: false
     };
   }
   return {
     tone: "success",
     label: "空卡余量充足",
     barClass: "bg-emerald-500",
-    topBorderClass: "border-t-2 border-t-emerald-500/75"
+    topBorderClass: "border-t-2 border-t-emerald-500/75",
+    cardClass: "",
+    reason: tier.reason,
+    canRace: true,
+    archUnsupported: false
   };
 }
 
@@ -212,7 +265,14 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
         </button>
       </div>
       <div
-        v-if="isStrata"
+        v-if="isBasalt"
+        data-testid="basalt-matrix-banner"
+        class="rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-cyan-900 dark:text-cyan-200"
+      >
+        <strong>Basalt Blackwell 架构专属：</strong>依赖 NVIDIA Blackwell（sm_120+）硬件原生核函数，仅兼容 G4-Blackwell-96GB，其他非 Blackwell 显卡均标记为「架构不支持（需 Blackwell）」且不可强制覆盖（NVFP4 权重 32.02 GiB / MXFP8 权重 57.62 GiB）。
+      </div>
+      <div
+        v-else-if="isStrata"
         class="rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-indigo-900 dark:text-indigo-200"
       >
         <strong>Strata 混合分层架构：</strong>热专家驻留显存 + 冷专家常驻内存 + 查表放固态盘；需同步核对显存、主机系统内存与磁盘三联预算，且运行期间须整卡独占（禁止同卡混部）。
@@ -247,7 +307,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
         <label v-else class="space-y-1 sm:col-span-2">
           <span class="block text-nexus-muted">量化精度</span>
           <select
-            v-if="!recipe || quantParam"
+            v-if="!recipe || quantParam || isBasalt"
             v-model="form.quantization"
             :disabled="quantOptions.length <= 1"
             class="nexus-select bg-nexus-surface py-1.5"
@@ -397,8 +457,10 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
           <div
             v-for="tier in result.tiers || []"
             :key="tier.gpu_type"
+            :data-testid="`matrix-tier-${tier.gpu_type}`"
+            :data-arch-unsupported="tierStatusMeta(tier).archUnsupported ? 'true' : undefined"
             class="nexus-card space-y-2 rounded-xl p-3.5 text-xs"
-            :class="tierStatusMeta(tier).topBorderClass"
+            :class="[tierStatusMeta(tier).topBorderClass, tierStatusMeta(tier).cardClass]"
           >
             <div class="space-y-1">
               <div class="flex flex-wrap items-center justify-between gap-2">
@@ -456,11 +518,11 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             </div>
 
             <p class="text-[11px] leading-relaxed text-nexus-muted">
-              {{ tier.reason }}
+              {{ tierStatusMeta(tier).reason }}
             </p>
 
             <button
-              v-if="tier.status !== 'blocked'"
+              v-if="tierStatusMeta(tier).canRace"
               type="button"
               class="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 py-1.5 text-[11px] font-medium text-sky-700 transition hover:bg-sky-500/18 dark:text-sky-300"
               @click="goRaceForTier(tier)"

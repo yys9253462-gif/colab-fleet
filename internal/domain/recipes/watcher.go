@@ -262,6 +262,8 @@ func expectedLogFileForDeployment(dep RecipeDeploymentOut, port int) string {
 		return fmt.Sprintf("nexus_gguf_%d.log", port)
 	case string(catalog.EngineStrata):
 		return fmt.Sprintf("nexus_strata_%d.log", port)
+	case string(catalog.EngineBasalt):
+		return fmt.Sprintf("nexus_basalt_%d.log", port)
 	case string(catalog.EngineDiffusersImage), string(catalog.EngineDiffusersVideo),
 		string(catalog.EngineTTSServer), string(catalog.EngineAudioServer):
 		return fmt.Sprintf("nexus_mm_%d.log", port)

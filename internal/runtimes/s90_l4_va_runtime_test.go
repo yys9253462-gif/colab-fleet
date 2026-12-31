@@ -12,7 +12,7 @@ import (
 )
 
 // TestS90L4VideoAudioRuntimeFullChain 全链路实测 S90 视频与语音运行时引擎升级：
-// 1）57 份内嵌资产行数/纯 LF/零 BOM/零硬编码安全基线与双拼装源码 Python AST；
+// 1）60 份内嵌资产行数/纯 LF/零 BOM/零硬编码安全基线与双拼装源码 Python AST；
 // 2）全部 7 套 ComfyUI @ 9e2af42e 原生视频节点图、SaveVideo V3 展平键、.mp4 拾取与 checkpoints/ 映射；
 // 3）Diffusers 视频量化生命周期 _finalize_video_pipeline、分组卸载、异步取消与步级回调；
 // 4）内置音频真流式 WAV 0xFFFFFFFF 头、AceStepPipeline Diffusers 音乐推理、CosyVoice3 fp16 与 YuE2 本地 VAE；
@@ -24,8 +24,8 @@ func TestS90L4VideoAudioRuntimeFullChain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读取内嵌资产失败: %v", err)
 		}
-		if len(assets) != 57 {
-			t.Fatalf("预期内嵌资产精确 57 份，实际 %d 份", len(assets))
+		if len(assets) != 60 {
+			t.Fatalf("预期内嵌资产精确 60 份，实际 %d 份", len(assets))
 		}
 		newLimits := map[string]int{
 			"multimodal_video_i2v.py":    450,

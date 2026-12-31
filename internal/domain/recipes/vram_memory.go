@@ -332,6 +332,8 @@ func memoryParamKeys(rec RecipeOut) (contextKey, quantKey string) {
 		return "max_num_seqs", "quantization"
 	case string(catalog.EngineStrata):
 		return "ctx_size", "strata_variant"
+	case string(catalog.EngineBasalt):
+		return "ctx_size", "basalt_variant"
 	case "custom":
 		if _, _, managed := resolveManagedASREngine(rec); managed {
 			if hasParamOrWorkflowKey(rec, "compute_type") {
@@ -595,6 +597,9 @@ func recipeMemoryForTargetVRAM(rec RecipeOut, params map[string]any, batch int, 
 	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineStrata) {
 		return strataRecipeMemory(rec, params, batch, extraDelta, targetVRAMGB)
 	}
+	if ResolveAdapter(rec).EngineKind() == string(catalog.EngineBasalt) {
+		return basaltRecipeMemory(rec, params, batch, extraDelta)
+	}
 	if rec.ParamsB <= 0 {
 		return staticRecipeMemory(base, extraDelta), basis
 	}
@@ -709,13 +714,15 @@ func isRecognizedQuantValue(q string) bool {
 	}
 	switch clean {
 	case "bf16_nvfp4_kv",
-		"q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_k", "ud-q5_k_m", "ud-q6_k_xl",
+		"q8_0", "q8_k_xl", "ud-q8_k_xl",
+		"q6_k", "ud-q6_k", "q6_k_xl", "ud-q6_k_xl",
+		"q5_k_m", "q5_k_s", "q5_k", "q5_k_xl", "ud-q5_k_m", "ud-q5_k_xl",
 		"q4_k_m", "q4_k_s", "q4_k_xl", "q4_k", "int4-q4_k", "ud-q4_k_m", "ud-q4_k_s", "ud-q4_k_xl",
 		"iq4_xs", "iq4_nl", "layerfit-iq4_nl", "ud-iq4_xs", "ud-iq4_nl",
-		"q3_k_m", "q3_k_s", "q3_k_xl", "iq3_s", "iq3_xxs",
-		"q2_k", "q2_k_xl", "iq2_xxs", "iq2_xs", "iq2_s", "gsq-rco-iq2_s", "chips-compact",
-		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m",
-		"f16", "mxfp4", "nvfp4",
+		"q3_k_m", "q3_k_s", "q3_k_xl", "ud-q3_k_xl", "iq3_s", "iq3_xxs",
+		"q2_k", "q2_k_xl", "ud-q2_k_xl", "iq2_xxs", "iq2_xs", "iq2_s", "iq2_ch", "gsq-rco-iq2_s", "chips-compact", "sq-96",
+		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m", "gsq-rco-iq1_s", "gsq-rco-iq1_m",
+		"f16", "mxfp4", "nvfp4", "mxfp8",
 		"int8-convrot", "int8_convrot", "w4a8", "w4a8_int8", "comfy_int8_w4a8", "fp8_mixed",
 		"q4_k_m_4step", "q4_k_m_8step", "int8_dmd_8step", "int8_sft_25step",
 		"fp16_4step", "bf16_4step", "bf16_16step", "bf16_distilled_8step",
@@ -735,7 +742,17 @@ func estimateRequiredDiskGB(rec RecipeOut, params map[string]any) float64 {
 	engine := ResolveAdapter(rec).EngineKind()
 	if engine == string(catalog.EngineStrata) {
 		_, total := strataDiskBreakdown(rec, params)
+		if isStrataQ4Lite(rec, params) && total > 0 {
+			return total
+		}
 		return maxFloat(base, total)
+	}
+	if engine == string(catalog.EngineBasalt) {
+		_, total := basaltDiskBreakdown(rec, params)
+		if total > 0 {
+			return total
+		}
+		return base
 	}
 	if engine == string(catalog.EngineDiffusersImage) {
 		merged := mergeRecipeParams(rec, params)

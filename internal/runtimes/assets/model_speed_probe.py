@@ -405,23 +405,26 @@ def main():
     if ids:
         print("__NEXUS_SERVED_MODELS__:" + ",".join(ids), flush=True)
     engine = os.environ["NEXUS_SPEED_ENGINE"]
-    if engine not in ("llama-server", "vllm", "strata"):
+    if engine not in ("llama-server", "vllm", "strata", "strata-q4-lite", "basalt"):
         return
     model = base64.b64decode(os.environ["NEXUS_SPEED_MODEL"]).decode("utf-8")
     if model not in ids or (engine == "llama-server" and ids != [model]):
         return
-    if engine == "strata":
+    if engine in ("strata", "strata-q4-lite", "basalt"):
+        src_prefix = "basalt" if engine == "basalt" else "strata"
         gen, pre = extract_strata_timings(doc)
         if gen or pre:
-            print(f"__NEXUS_SPEED__:strata_timings,{gen},{pre}")
+            print(f"__NEXUS_SPEED__:{src_prefix}_timings,{gen},{pre}")
             return
         port = int(os.environ["NEXUS_SPEED_PORT"])
         body = read_metrics(port)
-        for cand_eng in ("vllm", "llama-server"):
-            groups = metric_groups(body, cand_eng, model)
+        # 兼容 basalt:* / vllm:* / llamacpp:* 三类 Prometheus 速度指标前缀
+        norm_body = re.sub(r"(?m)^basalt:", "llamacpp:", body) if engine == "basalt" else body
+        for cand_eng, src_body in (("vllm", body), ("llama-server", body), ("llama-server", norm_body)):
+            groups = metric_groups(src_body, cand_eng, model)
             gen, pre = rate(groups, cand_eng, "decode"), rate(groups, cand_eng, "prefill")
             if gen or pre:
-                print(f"__NEXUS_SPEED__:strata_metrics,{gen},{pre}")
+                print(f"__NEXUS_SPEED__:{src_prefix}_metrics,{gen},{pre}")
                 return
         return
     port = int(os.environ["NEXUS_SPEED_PORT"])

@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：L4 24GB 无审查专精双轨（11 款：6 款混合专家/混合架构 + 5 款稠密/多模态，与 uncensored.yaml 合计 25 款）
+# 星穹算力台二代内置模型清单：L4 24GB 无审查专精双轨（12 款：7 款混合专家/混合架构 + 5 款稠密/多模态，与 uncensored.yaml 合计 26 款）
 models:
   - id: "model-nemotron-cascade3-30b-a3b-heretic-gguf"
     name: "Nemotron Cascade 3 30B-A3B Heretic（英伟达 Mamba2+MoE 无审查 · 128K）"
@@ -432,5 +432,47 @@ models:
       - {key: "ctx_size", label: "上下文窗口", type: "number", default: 65536}
       - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q8_0", "q4_0", "off"]}
       - {key: "mmproj", label: "视觉多模态投影（Q8_0 0.58G）", type: "select", default: "on", options: ["on", "off"]}
+      - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-uncensored-l4-ud35"
+    name: "Qwen4-35B-A3B 无审查 L4 旗舰（Dynamic v3.5 · UD-Q3_K_XL + MTP）"
+    category: "uncensored"
+    description: "SC117 去审查消融版 Qwen4-35B-A3B Unsloth Dynamic v3.5 GGUF（Apache-2.0，与正版逐字节对齐：UD-Q3_K_XL 主权重 18.03 GiB 进显存 + 10.73 GiB PLE 词表驻内存，双片 28.76 GiB），内置原生 MTP 投机解码（n_max=2），32K 混合 KV 仅约 19.6 GiB，L4 单卡编程与无审查主力。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19.6
+    estimated_disk_gb: 33
+    model_repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "UD-Q3_K_XL"
+    release_label: "2026-12 L4 UDv3.5"
+    source_url: "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "UD-Q3_K_XL"
+      ctx_size: 32768
+      parallel_slots: "1"
+      kv_cache_type: "q8_0_q4_0"
+      spec_mode: "mtp"
+      spec_draft_n_max: 2
+      n_cpu_moe: "auto"
+      l4_speed_source: "measured"
+      l4_speed_label: "L4-24GB 真机实测 73.6 词元/秒（UD-Q3_K_XL 全 GPU 零卸载 + 内置 blk.40 MTP，提示词 72.9 词元/秒）"
+      l4_ttft_label: "L4-24GB 真机实测首字 1.95 秒"
+      vram_ledger: "主权重 18.03G(UD-Q3_K_XL) + 驻内存 PLE 10.73G + 32K 混合 KV 0.89G + 开销 0.68G → 32K 约 19.6G"
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 -np 1 -fa on -ctk q8_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2 --jinja --reasoning-format auto > /tmp/nexus_qwen4_unc_ud35_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_unc_ud35_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位（Dynamic v3.5）", type: "select", default: "UD-Q3_K_XL", options: ["UD-Q3_K_XL", "UD-Q4_K_XL", "UD-Q6_K", "UD-Q8_K_XL", "UD-Q2_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
+      - {key: "kv_cache_type", label: "KV 缓存量化（需 -fa on）", type: "select", default: "q8_0_q4_0", options: ["q8_0_q4_0", "q4_0", "q8_0"]}
+      - {key: "spec_mode", label: "投机解码开关（内置 MTP）", type: "select", default: "mtp", options: ["mtp", "off"]}
+      - {key: "spec_draft_n_max", label: "MTP 单步最大草稿词元", type: "number", default: 2}
+      - {key: "n_cpu_moe", label: "MoE 专家内存卸载层", type: "select", default: "auto", options: ["auto", "off", "1", "2", "4"]}
       - {key: "parallel_slots", label: "并发推理槽位", type: "select", default: "1", options: ["1", "auto"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}

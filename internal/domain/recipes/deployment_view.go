@@ -223,6 +223,34 @@ func deriveTuningParamMeta(out *RecipeDeploymentOut, rec RecipeOut) {
 				out.AvailableQuantOptions = opts
 			}
 		}
+	case string(catalog.EngineBasalt):
+		if out.ContextParamKey == nil {
+			ck := "ctx_size"
+			out.ContextParamKey = &ck
+		}
+		var opts []string
+		if p, ok := paramByKey["basalt_variant"]; ok {
+			switch rawOpts := p["options"].(type) {
+			case []any:
+				for _, raw := range rawOpts {
+					if s := strings.TrimSpace(toString(raw)); s != "" {
+						opts = append(opts, s)
+					}
+				}
+			case []string:
+				for _, raw := range rawOpts {
+					if s := strings.TrimSpace(raw); s != "" {
+						opts = append(opts, s)
+					}
+				}
+			}
+		}
+		if len(opts) == 0 {
+			opts = []string{"NVFP4", "MXFP8"}
+		}
+		qk := "basalt_variant"
+		out.QuantParamKey = &qk
+		out.AvailableQuantOptions = opts
 	}
 }
 

@@ -144,17 +144,19 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		return RecipeDeploymentOut{}, err
 	}
 	mode := s.currentMode(ctx)
-	if err := validateNoSensitiveParams(req.Params); err != nil {
+	reqParams := mergeBasaltTopLevelParams(req.Params, req.BasaltVariant, req.BasaltDrafter, req.BasaltPLEIO)
+	if err := validateNoSensitiveParams(reqParams); err != nil {
 		return RecipeDeploymentOut{}, err
 	}
-	if err := validatePorts(req.Params); err != nil {
+	if err := validatePorts(reqParams); err != nil {
 		return RecipeDeploymentOut{}, err
 	}
-	if err := validateMediaNumericParams(req.Params); err != nil {
+	if err := validateMediaNumericParams(reqParams); err != nil {
 		return RecipeDeploymentOut{}, err
 	}
-	mergedParams := mergeRecipeParams(rec, req.Params)
-	syncExplicitServicePort(req.Params, mergedParams)
+	mergedParams := mergeRecipeParams(rec, reqParams)
+	normalizeBasaltDeployParams(rec, mergedParams)
+	syncExplicitServicePort(reqParams, mergedParams)
 	if rawFrames, ok := mergedParams["frames"]; ok && rawFrames != nil {
 		if f, okF := toFloat(rawFrames); okF && f == float64(int(f)) {
 			if err := catalog.ValidateInferenceFrames(resolveModelName(rec, mergedParams), int(f)); err != nil {
@@ -189,8 +191,9 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		}
 		rec = freshRec
 		// 持节点锁与自定义配方锁后，基于最新配方重算协议、端口、合并参数并复核显存/架构/磁盘/端口守卫，杜绝并发篡改 TOCTOU 越权（P1-055）。
-		mergedParams = mergeRecipeParams(rec, req.Params)
-		syncExplicitServicePort(req.Params, mergedParams)
+		mergedParams = mergeRecipeParams(rec, reqParams)
+		normalizeBasaltDeployParams(rec, mergedParams)
+		syncExplicitServicePort(reqParams, mergedParams)
 		protocol, scopes = resolveProtocolAndScopes(rec)
 		if err := validatePorts(mergedParams); err != nil {
 			return RecipeDeploymentOut{}, err

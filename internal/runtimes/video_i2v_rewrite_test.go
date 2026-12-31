@@ -99,7 +99,7 @@ except ModuleNotFoundError:
 `
 
 // TestVideoI2VAndPromptRewriteFullSuite 全链路实测路 B 视频图生视频与 MiniMax-H3 同卡改写：
-// 1）全部 57 份内嵌资产行数红线、纯 LF 零 BOM、MultimodalServerSource Python AST 与关键静态锚点；
+// 1）全部 60 份内嵌资产行数红线、纯 LF 零 BOM、MultimodalServerSource Python AST 与关键静态锚点；
 // 2）内联图片 Data URI 严苛校验（PNG/JPEG/WebP 魔数、10 MiB 上限、SSRF/SVG/可执行标记/解压炸弹/别名冲突拦截）；
 // 3）ComfyUI 隔离输入目录 --input-directory、Wan2.2 5B 直连无 VAEEncode、LTXV 三节点链、finally 清理与纯文生拒收；
 // 4）Diffusers 零拷贝图生视图 _as_i2v_pipeline_view（零 .to()、零 from_pipe()、保留 _all_hooks）；
@@ -111,8 +111,8 @@ func TestVideoI2VAndPromptRewriteFullSuite(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读取内嵌资产失败: %v", err)
 		}
-		if len(assets) != 57 {
-			t.Fatalf("预期内嵌资产精确 57 份，实际 %d 份", len(assets))
+		if len(assets) != 60 {
+			t.Fatalf("预期内嵌资产精确 60 份，实际 %d 份", len(assets))
 		}
 		strictLimits := map[string]int{
 			"multimodal_video_i2v.py":    450,

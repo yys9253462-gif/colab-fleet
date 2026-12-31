@@ -136,6 +136,8 @@ func resolveQuantBytesFactor(raw string) (float64, string) {
 		return v, q
 	}
 	switch {
+	case strings.Contains(q, "mxfp8"):
+		return 0.96, "mxfp8"
 	case strings.Contains(q, "mxfp4"):
 		return 0.54, "mxfp4"
 	case strings.Contains(q, "q8"):
@@ -277,12 +279,32 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	if strings.TrimSpace(req.LowRAMMode) != "" {
 		params["low_ram_mode"] = strings.ToLower(strings.TrimSpace(req.LowRAMMode))
 	}
+	if strings.TrimSpace(req.BasaltVariant) != "" {
+		params["basalt_variant"] = normalizeBasaltVariant(req.BasaltVariant)
+	}
+	if strings.TrimSpace(req.BasaltDrafter) != "" {
+		params["basalt_drafter"] = normalizeBasaltDrafter(req.BasaltDrafter)
+	}
+	if strings.TrimSpace(req.BasaltPLEIO) != "" {
+		params["basalt_ple_io"] = normalizeBasaltPLEIO(req.BasaltPLEIO)
+	}
+	if strings.TrimSpace(req.KVCacheType) != "" {
+		params["kv_cache_type"] = strings.ToLower(strings.TrimSpace(req.KVCacheType))
+	}
+	if strings.TrimSpace(req.ParallelSlots) != "" {
+		params["parallel_slots"] = strings.TrimSpace(req.ParallelSlots)
+	}
 	return params
 }
 
 // checkGPUArchitectureBlock 统一裁定某显卡架构能否运行目标模型/量化组合（与部署/重配门禁、矩阵与单节点容量同源）：
 // 硬件架构拦截一律不可被 force_override 绕过，返回非空中文阻断原因。
 func checkGPUArchitectureBlock(gpuType string, rec *RecipeOut, params map[string]any, targetModel string, isVLLMEngine bool, quant string) string {
+	isBasalt := (rec != nil && isBasaltRecipe(*rec)) || strings.Contains(strings.ToLower(strings.TrimSpace(targetModel)), "-basalt")
+	if isBasalt && !supportsBlackwellNVFP4GPU(gpuType) {
+		return fmt.Sprintf("Basalt 引擎仅支持 NVIDIA Blackwell 架构（G4-Blackwell-96GB / sm_120），当前显卡 %s 架构不兼容，不可强制覆盖", gpuType)
+	}
+
 	cleanQuant := strings.TrimSpace(quant)
 	nativeKV := strings.EqualFold(cleanQuant, runtimes.Qwen4NativeKVProfile)
 	if nativeKV {
@@ -503,6 +525,7 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	}
 	requiredVRAMGB := breakdown.totalGB()
 	isStrataEngine := useRecipeBaseline && rec != nil && isStrataRecipe(*rec)
+	isBasaltEngine := useRecipeBaseline && rec != nil && isBasaltRecipe(*rec)
 	var diskBreakdown *DiskBreakdown
 	var requiredRAMGB, lowRAMMinGB float64
 	var ramModeUsed string
@@ -519,6 +542,10 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 			requiredRAMGB = minRAM
 			ramModeUsed = "resident"
 		}
+	} else if isBasaltEngine {
+		dbk, _ := basaltDiskBreakdown(*rec, recipeParams)
+		diskBreakdown = &dbk
+		requiredRAMGB, lowRAMMinGB, ramModeUsed = basaltRAMRequirement(*rec, recipeParams)
 	}
 	diskExceeded := req.EstimatedDiskGB > DiskLimitGB
 

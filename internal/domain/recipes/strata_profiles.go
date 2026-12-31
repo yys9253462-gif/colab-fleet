@@ -162,6 +162,34 @@ var strataProfilesByID = map[string]strataRuntimeProfile{
 		CompanionDiskGB:      0.0,
 		TableDiskGB:          103.0,
 	},
+	"model-qwen4-35b-a3b-strata": {
+		Family:               "q4_lite",
+		ResidentCoreVRAMGB:   5.2,
+		MinHotPoolVRAMGB:     10.5,
+		DefaultHotPoolVRAMGB: 13.4,
+		MaxHotPoolVRAMGB:     33.6,
+		DraftVRAMGB:          0.3,
+		RuntimeOverheadGB:    1.0,
+		KVBytesPerTokenF16:   25600,
+		MinRAMGB:             34.0,
+		LowRAMMinGB:          24.0,
+		CompanionDiskGB:      0.0,
+		TableDiskGB:          0.0,
+	},
+	"model-qwen4-35b-a3b-uncensored-strata": {
+		Family:               "q4_lite",
+		ResidentCoreVRAMGB:   5.2,
+		MinHotPoolVRAMGB:     10.5,
+		DefaultHotPoolVRAMGB: 13.4,
+		MaxHotPoolVRAMGB:     33.6,
+		DraftVRAMGB:          0.3,
+		RuntimeOverheadGB:    1.0,
+		KVBytesPerTokenF16:   25600,
+		MinRAMGB:             34.0,
+		LowRAMMinGB:          24.0,
+		CompanionDiskGB:      0.0,
+		TableDiskGB:          0.0,
+	},
 }
 
 var strataRepoToID = map[string]string{
@@ -174,6 +202,46 @@ var strataRepoToID = map[string]string{
 	"strata-engine/ling-3.2-air-strata":                                  "model-ling-32-air-104b-strata",
 	"ista-daslab/deepseek-v4.1-flash-1214-gsq-rco-gguf":                  "model-deepseek-v41-flash-763b-strata",
 	"atomicchat/deepseek-v4.1-flash-1214-uncensored-gsq-rco-gguf":        "model-deepseek-v41-flash-763b-uncensored-strata",
+	"unsloth/qwen4-35b-a3b-gguf":                                         "model-qwen4-35b-a3b-strata",
+	"sc117/qwen4-35b-a3b-abliterated-ud-gguf":                            "model-qwen4-35b-a3b-uncensored-strata",
+}
+
+// strataQ4LiteVariantSpec 描述 Strata q4_lite 家族（Qwen4-35B-A3B）各 UD v3.5 权重档位的精确磁盘、主机内存与大卡热池上界。
+type strataQ4LiteVariantSpec struct {
+	ExactBytes  uint64
+	DiskTotalGB float64
+	MinRAMGB    float64
+	LowRAMMinGB float64
+	MaxHotVRAM  float64
+}
+
+func lookupStrataQ4LiteVariant(variant string) (strataQ4LiteVariantSpec, bool) {
+	switch strings.ToUpper(strings.TrimSpace(variant)) {
+	case "UD-Q3_K_XL", "Q3_K_XL":
+		return strataQ4LiteVariantSpec{ExactBytes: 30881001760, DiskTotalGB: 32.0, MinRAMGB: 20.0, LowRAMMinGB: 16.0, MaxHotVRAM: 13.4}, true
+	case "UD-Q4_K_XL", "Q4_K_XL":
+		return strataQ4LiteVariantSpec{ExactBytes: 36616810784, DiskTotalGB: 38.0, MinRAMGB: 24.0, LowRAMMinGB: 18.0, MaxHotVRAM: 18.2}, true
+	case "UD-Q6_K", "Q6_K", "":
+		return strataQ4LiteVariantSpec{ExactBytes: 50947469600, DiskTotalGB: 54.0, MinRAMGB: 34.0, LowRAMMinGB: 24.0, MaxHotVRAM: 22.0}, true
+	case "UD-Q8_K_XL", "Q8_K_XL":
+		return strataQ4LiteVariantSpec{ExactBytes: 63411568928, DiskTotalGB: 64.0, MinRAMGB: 44.0, LowRAMMinGB: 30.0, MaxHotVRAM: 33.6}, true
+	default:
+		return strataQ4LiteVariantSpec{}, false
+	}
+}
+
+func isStrataQ4Lite(rec RecipeOut, params map[string]any) bool {
+	if !isStrataRecipe(rec) {
+		return false
+	}
+	fam := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "strata_family", "")))
+	if fam == "q4_lite" {
+		return true
+	}
+	if prof, ok := lookupStrataProfile(rec, params); ok && prof.Family == "q4_lite" {
+		return true
+	}
+	return false
 }
 
 // isStrataRecipe 判断配方是否由 Strata 稀疏大专家引擎承载。
@@ -349,8 +417,15 @@ func strataRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDe
 
 	overhead := math.Max(0.8, prof.RuntimeOverheadGB+extraDelta)
 	fixedWeights := prof.ResidentCoreVRAMGB + draftVRAM + visionVRAM
+	maxHotPool := prof.MaxHotPoolVRAMGB
+	if prof.Family == "q4_lite" {
+		variant := extractStringParam(params, rec.WorkflowJSON, "strata_variant", rec.DefaultQuant)
+		if spec, ok := lookupStrataQ4LiteVariant(variant); ok && spec.MaxHotVRAM > 0 {
+			maxHotPool = spec.MaxHotVRAM
+		}
+	}
 
-	hotPool := prof.DefaultHotPoolVRAMGB
+	hotPool := math.Min(maxHotPool, prof.DefaultHotPoolVRAMGB)
 	if targetVRAMGB > 0 {
 		safeCap := targetVRAMGB*VRAMHardLimitRatio - 0.25
 		// 在大卡上允许按卡容适度扩展热专家缓存池；在小卡（如 L4）上允许弹性收缩至 MinHotPoolVRAMGB，
@@ -365,7 +440,7 @@ func strataRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDe
 			// 尝试放宽至安全线上限（92% - 0.25）再测一次，适配 L4 24GB 紧凑场景
 			availForHot = safeCap - fixedWeights - kvGiB - overhead
 		}
-		hotPool = math.Min(prof.MaxHotPoolVRAMGB, math.Max(prof.MinHotPoolVRAMGB, availForHot))
+		hotPool = math.Min(maxHotPool, math.Max(prof.MinHotPoolVRAMGB, availForHot))
 	}
 
 	return memoryBreakdown(fixedWeights+hotPool, kvGiB, overhead), basis
@@ -385,6 +460,22 @@ func strataDiskBreakdown(rec RecipeOut, params map[string]any) (DiskBreakdown, f
 		}
 	}
 	engineGB := strataEngineDiskReserveGB
+	if isStrataQ4Lite(rec, params) {
+		variant := extractStringParam(params, rec.WorkflowJSON, "strata_variant", rec.DefaultQuant)
+		if spec, ok := lookupStrataQ4LiteVariant(variant); ok {
+			total := roundTo(maxFloat(spec.DiskTotalGB, compGB+tableGB+engineGB), 1)
+			weightsGB := roundTo(maxFloat(0, total-compGB-tableGB-engineGB), 1)
+			compGB = roundTo(compGB, 1)
+			tableGB = roundTo(tableGB, 1)
+			total = roundTo(weightsGB+tableGB+compGB+engineGB, 1)
+			return DiskBreakdown{
+				WeightsGB:   weightsGB,
+				TableGB:     tableGB,
+				CompanionGB: compGB,
+				EngineGB:    engineGB,
+			}, total
+		}
+	}
 	total := maxFloat(rec.EstimatedDiskGB, compGB+tableGB+engineGB)
 	if total <= 0 {
 		total = 40.0
@@ -413,6 +504,12 @@ type strataRAMEval struct {
 }
 
 func strataRAMFloorBounds(rec RecipeOut, params map[string]any) (minRAMGB, lowRAMMinGB float64) {
+	if isStrataQ4Lite(rec, params) {
+		variant := extractStringParam(params, rec.WorkflowJSON, "strata_variant", rec.DefaultQuant)
+		if spec, ok := lookupStrataQ4LiteVariant(variant); ok {
+			return roundTo(spec.MinRAMGB, 1), roundTo(spec.LowRAMMinGB, 1)
+		}
+	}
 	minRAMGB = extractFloatParam(rec.WorkflowJSON, "min_ram_gb")
 	lowRAMMinGB = extractFloatParam(rec.WorkflowJSON, "low_ram_min_gb")
 	if prof, ok := lookupStrataProfile(rec, params); ok {

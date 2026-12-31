@@ -190,6 +190,45 @@ func (StrataAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	})
 }
 
+// BasaltAdapter 负责 Basalt v0.12.0（NVIDIA Blackwell 专属原生单包引擎）安全部署脚本渲染。
+type BasaltAdapter struct{}
+
+// EngineKind 返回适配器对应的引擎标识。
+func (BasaltAdapter) EngineKind() string { return string(catalog.EngineBasalt) }
+
+// RenderScript 生成锁版本安全 Basalt 无头远端启动脚本。
+func (BasaltAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return (BasaltAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
+}
+
+func (BasaltAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
+	modelID := resolveModelName(recipe, mergedParams)
+	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
+	ctxSize := extractIntParam(mergedParams, recipe.WorkflowJSON, "ctx_size", 131072)
+	variant := normalizeBasaltVariant(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_variant", recipe.DefaultQuant))
+	kvCache := normalizeBasaltKVCache(extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_type", "int8"))
+	pleIO := normalizeBasaltPLEIO(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_ple_io", "ram"))
+	drafter := normalizeBasaltDrafter(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_drafter", "dflash2"))
+	vision := normalizeBasaltVisionMode(extractStringParam(mergedParams, recipe.WorkflowJSON, "vision_mode", "off"))
+	maxRunning := parseBasaltMaxRunning(mergedParams, recipe.WorkflowJSON)
+	return runtimes.RenderBasaltLauncher(runtimes.BasaltParams{
+		CardStart:       started,
+		ModelID:         modelID,
+		ModelAlias:      modelID,
+		Variant:         variant,
+		Port:            port,
+		CtxSize:         ctxSize,
+		KVCacheType:     kvCache,
+		PLEIO:           pleIO,
+		Drafter:         drafter,
+		VisionMode:      vision,
+		MaxRunning:      maxRunning,
+		EstimatedDiskGB: estimateRequiredDiskGB(recipe, mergedParams),
+		HFEndpoint:      hfEndpoint,
+		HFToken:         hfToken,
+	})
+}
+
 // DiffusersAdapter 负责图像与视频（含 MiniMax-H3 音画同生）Diffusers 引擎脚本渲染。
 type DiffusersAdapter struct {
 	Modality string // "image" | "video"
@@ -886,7 +925,7 @@ func shouldUseCustomStartCommand(recipe RecipeOut) bool {
 	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
 	switch eng {
 	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
-		string(catalog.EngineStrata),
+		string(catalog.EngineStrata), string(catalog.EngineBasalt),
 		string(catalog.EngineDiffusersImage), "image",
 		string(catalog.EngineDiffusersVideo), "video-diffusers", "video",
 		string(catalog.EngineTTSServer), "audio":
@@ -920,6 +959,8 @@ func ResolveAdapter(recipe RecipeOut) DeployAdapter {
 		return GGUFAdapter{}
 	case string(catalog.EngineStrata):
 		return StrataAdapter{}
+	case string(catalog.EngineBasalt):
+		return BasaltAdapter{}
 	case string(catalog.EngineDiffusersImage), "image":
 		return DiffusersAdapter{Modality: "image"}
 	case string(catalog.EngineDiffusersVideo), "video-diffusers", "video":

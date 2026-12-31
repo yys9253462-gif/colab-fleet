@@ -114,8 +114,8 @@ func TestS91EmbeddedGuidanceFilesAndFull136Coverage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取内嵌模型清单失败: %v", err)
 	}
-	if len(modelFiles) != 13 {
-		t.Fatalf("EmbeddedFiles 必须严格维持 13 份模型清单（零破坏旧单测），实际 %d 份", len(modelFiles))
+	if len(modelFiles) != 14 {
+		t.Fatalf("EmbeddedFiles 必须严格维持 14 份模型清单，实际 %d 份", len(modelFiles))
 	}
 
 	guideFiles, err := EmbeddedGuidanceFiles()
@@ -183,11 +183,11 @@ func TestS91EmbeddedGuidanceFilesAndFull136Coverage(t *testing.T) {
 	if flagshipTotal > ExpectedBuiltinCount/4 {
 		t.Errorf("全站 flagship 数量 %d 超出 25%% 上限 %d", flagshipTotal, ExpectedBuiltinCount/4)
 	}
-	if trueNVFP4Count != 9 || strataCount != 9 {
-		t.Errorf("预期命中 9 款真 NVFP4 与 9 款 Strata 模型，实际 nvfp4=%d strata=%d", trueNVFP4Count, strataCount)
+	if trueNVFP4Count != 11 || strataCount != 11 {
+		t.Errorf("预期命中 11 款真 NVFP4 与 11 款 Strata 模型，实际 nvfp4=%d strata=%d", trueNVFP4Count, strataCount)
 	}
-	if l4MeasuredCount != 57 || verifiedCount < l4MeasuredCount {
-		t.Errorf("预期 57 款 L4 实测且全部 speed_verified=true，实际 l4=%d verified=%d", l4MeasuredCount, verifiedCount)
+	if l4MeasuredCount != 59 || verifiedCount < l4MeasuredCount {
+		t.Errorf("预期 59 款 L4 实测且全部 speed_verified=true，实际 l4=%d verified=%d", l4MeasuredCount, verifiedCount)
 	}
 
 	// 验证历史编号实为 FP8 的 model-gemma4-31b-heretic-nvfp4 未被误判为纯 G4 NVFP4
@@ -516,6 +516,7 @@ func TestS91LoadFromFSNonBuiltinSkipsMissingGuidanceAndValidatesPresentGuidance(
 			"models/llm_l4.yaml":        {Data: []byte("models:\n")},
 			"models/g4_blackwell.yaml":  {Data: []byte("models:\n")},
 			"models/strata.yaml":        {Data: []byte("models:\n")},
+			"models/basalt.yaml":        {Data: []byte("models:\n")},
 			"models/uncensored.yaml":    {Data: []byte("models:\n")},
 			"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 			"models/image.yaml":         {Data: []byte("models:\n")},

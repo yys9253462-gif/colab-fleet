@@ -5,7 +5,7 @@ import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
 import { formatDeploymentNode, formatNodeLabel } from "@/shared/utils/format";
-// 模型配方广场主页面（136 款全模态旗舰置顶排序、智能选型决策台、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
+// 模型配方广场主页面（141 款全模态旗舰置顶排序、智能选型决策台、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -42,6 +42,7 @@ import { playgroundModality, toCompatibleDraftModality } from "../playground/aud
 import {
   calcMinVramGbForRacer,
   defaultVramGb,
+  isBasaltRecipe,
   isVllmRecipe,
   recommendedRacerTiersForVram,
   VRAM_SAFE_FRACTION,
@@ -319,11 +320,12 @@ function toggleCompare(rec: RecipeOut): void {
 }
 
 function goRaceForRecipe(rec: RecipeOut): void {
-  const required = defaultVramGb(rec) || 24;
+  const basalt = isBasaltRecipe(rec);
+  const required = defaultVramGb(rec) || (basalt ? 36 : 24);
   const vllm = isVllmRecipe(rec);
-  const targetVram = calcMinVramGbForRacer(required, vllm);
+  const targetVram = basalt ? Math.max(96, calcMinVramGbForRacer(required, false)) : calcMinVramGbForRacer(required, vllm);
   draftStore.setRacerDraft({
-    gpuTiers: recommendedRacerTiersForVram(required, rec.default_gpu, vllm),
+    gpuTiers: basalt ? ["G4-Blackwell-96GB"] : recommendedRacerTiersForVram(required, rec.default_gpu, vllm),
     minVramGb: targetVram,
     sourceLabel: `模型「${rec.name}」`
   });

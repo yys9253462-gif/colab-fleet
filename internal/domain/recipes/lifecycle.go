@@ -277,21 +277,45 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	}
 	defer release()
 	// 检测引擎启动级参数是否实际发生变化
-	if err := validateNoSensitiveParams(req.Params); err != nil {
+	reqParams := mergeBasaltTopLevelParams(req.Params, req.BasaltVariant, req.BasaltDrafter, req.BasaltPLEIO)
+	if err := validateNoSensitiveParams(reqParams); err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
-	if err := validatePorts(req.Params); err != nil {
+	if err := validatePorts(reqParams); err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
-	if err := validateMediaNumericParams(req.Params); err != nil {
+	if err := validateMediaNumericParams(reqParams); err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
-	mergedParams := make(map[string]any, len(dep.Params)+len(req.Params))
+	if dep.EngineType == string(catalog.EngineBasalt) && len(reqParams) > 0 {
+		reqParams = cloneParamsMap(reqParams)
+		if raw, ok := reqParams["vision_mode"]; ok && raw != nil {
+			if s := strings.TrimSpace(toString(raw)); s != "" {
+				reqParams["vision_mode"] = normalizeBasaltVisionMode(s)
+			}
+		}
+		if raw, ok := reqParams["basalt_variant"]; ok && raw != nil {
+			if s := strings.TrimSpace(toString(raw)); s != "" {
+				reqParams["basalt_variant"] = normalizeBasaltVariant(s)
+			}
+		}
+		if raw, ok := reqParams["basalt_drafter"]; ok && raw != nil {
+			if s := strings.TrimSpace(toString(raw)); s != "" {
+				reqParams["basalt_drafter"] = normalizeBasaltDrafter(s)
+			}
+		}
+		if raw, ok := reqParams["basalt_ple_io"]; ok && raw != nil {
+			if s := strings.TrimSpace(toString(raw)); s != "" {
+				reqParams["basalt_ple_io"] = normalizeBasaltPLEIO(s)
+			}
+		}
+	}
+	mergedParams := make(map[string]any, len(dep.Params)+len(reqParams))
 	for k, v := range dep.Params {
 		mergedParams[k] = v
 	}
 	engineChanged := false
-	for k, v := range req.Params {
+	for k, v := range reqParams {
 		if v == nil {
 			continue
 		}
@@ -300,7 +324,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		}
 		mergedParams[k] = v
 	}
-	syncExplicitServicePort(req.Params, mergedParams)
+	syncExplicitServicePort(reqParams, mergedParams)
 	if err := validatePorts(mergedParams); err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
@@ -391,6 +415,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
+	normalizeBasaltDeployParams(rec, mergedParams)
 	guardNode, err := s.loadNodeForReconfigureGuard(ctx, dep.NodeID, dep.Mode, dep.ID)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
@@ -566,7 +591,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			if !oldKilled && port == oldPort && !strings.EqualFold(strings.TrimSpace(modelName), strings.TrimSpace(dep.ModelName)) {
 				probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 				hp := "/v1/models"
-				if ResolveAdapter(rec).EngineKind() == string(catalog.EngineStrata) || (dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(modelName, mergedParams, rec.WorkflowJSON)) {
+				if eng := ResolveAdapter(rec).EngineKind(); eng == string(catalog.EngineStrata) || eng == string(catalog.EngineBasalt) || (dep.TuningProtocol != string(catalog.ProtocolChat) && !isSGLangOmniPipelineOrModel(modelName, mergedParams, rec.WorkflowJSON)) {
 					hp = "/health"
 				}
 				if pScript, pErr := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{Port: port, HealthPath: hp}); pErr == nil {

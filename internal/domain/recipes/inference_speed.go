@@ -19,12 +19,15 @@ func speedSourceMatchesEngine(speed *DeploymentInferenceSpeed, engine string) bo
 	}
 	return (speed.Source == "llamacpp_metrics" && engine == string(catalog.EngineLlamaServer)) ||
 		(speed.Source == "vllm_metrics" && engine == string(catalog.EngineVLLM)) ||
-		((speed.Source == "strata_metrics" || speed.Source == "strata_timings") && engine == string(catalog.EngineStrata))
+		((speed.Source == "strata_metrics" || speed.Source == "strata_timings") && (engine == string(catalog.EngineStrata) || engine == "strata-q4-lite")) ||
+		((speed.Source == "basalt_metrics" || speed.Source == "basalt_timings") && engine == string(catalog.EngineBasalt))
 }
 
 func parseInferenceSpeed(raw string) *DeploymentInferenceSpeed {
 	fields := strings.Split(raw, ",")
-	if len(fields) != 3 || (fields[0] != "llamacpp_metrics" && fields[0] != "vllm_metrics" && fields[0] != "strata_metrics" && fields[0] != "strata_timings") {
+	if len(fields) != 3 || (fields[0] != "llamacpp_metrics" && fields[0] != "vllm_metrics" &&
+		fields[0] != "strata_metrics" && fields[0] != "strata_timings" &&
+		fields[0] != "basalt_metrics" && fields[0] != "basalt_timings") {
 		return nil
 	}
 	rate := func(field string) *float64 {

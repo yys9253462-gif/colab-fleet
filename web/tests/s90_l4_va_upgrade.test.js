@@ -1,4 +1,4 @@
-// S90 L4 视频与语音前端体验、试验场异步/流式/字幕导出升级与全站 136 款计数同步专项测试
+// S90 L4 视频与语音前端体验、试验场异步/流式/字幕导出升级与全站 141 款计数同步专项测试
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -922,10 +922,10 @@ test("S90-07：TranscriptionPanel 支持 JSON/SRT/VTT/verbose_json 四格式切�
 });
 
 // =========================================================================
-// 8. 全站 136 款 / 13 份清单 / 57 份脚本计数一致性守卫（含防 130 款旧文案回退）
+// 8. 全站 141 款 / 14 份清单 / 60 份脚本计数一致性守卫（含防 130/136 款旧文案回退）
 // =========================================================================
 
-test("S90-08：全站 5 份界面、4 份核心文档与测试全面同步 136 款 / 13 份清单 / 57 份脚本且零残留 130 款", () => {
+test("S90-08：全站 5 份界面、4 份核心文档与测试全面同步 141 款 / 14 份清单 / 60 份脚本且零残留 136 款", () => {
   for (const rel of [
     "features/auth/LoginPage.vue",
     "features/onboarding/CommandPaletteModal.vue",
@@ -935,31 +935,39 @@ test("S90-08：全站 5 份界面、4 份核心文档与测试全面同步 136 �
   ]) {
     const content = readSrc(rel);
     assert.doesNotMatch(content, /130\s*款/, `${rel} 不得残留旧文案 130 款`);
-    assert.match(content, /136\s*款/, `${rel} 必须同步为 136 款`);
+    assert.doesNotMatch(content, /136\s*款/, `${rel} 不得残留旧文案 136 款`);
+    assert.match(content, /141\s*款/, `${rel} 必须同步为 141 款`);
   }
 
   const readme = readRepo("README.md");
   assert.doesNotMatch(readme, /130\s*款/);
-  assert.match(readme, /136\s*款内置配方/);
+  assert.doesNotMatch(readme, /136\s*款/);
+  assert.match(readme, /141\s*款内置配方/);
   assert.match(readme, /11\s*款视频/);
   assert.match(readme, /30\s*款语音/);
 
   const addGuide = readRepo("docs/ADD_MODEL_GUIDE.md");
   assert.doesNotMatch(addGuide, /ExpectedBuiltinCount\s*=\s*130/);
-  assert.match(addGuide, /ExpectedBuiltinCount\s*=\s*136/);
+  assert.doesNotMatch(addGuide, /ExpectedBuiltinCount\s*=\s*136/);
+  assert.match(addGuide, /ExpectedBuiltinCount\s*=\s*141/);
+  assert.match(addGuide, /llm=39/);
+  assert.match(addGuide, /uncensored=36/);
   assert.match(addGuide, /video=11/);
   assert.match(addGuide, /audio=30/);
+  assert.match(addGuide, /basalt\.yaml/);
   assert.match(addGuide, /audio_l4_plus\.yaml/);
 
   const arch = readRepo("docs/ARCHITECTURE_V2.md");
   assert.doesNotMatch(arch, /130\s*款/);
-  assert.match(arch, /136\s*款\s*YAML\s*配方/);
-  assert.match(arch, /`llm`\s*37、`uncensored`\s*33、`image`\s*25、`video`\s*11、`audio`\s*30/);
+  assert.doesNotMatch(arch, /136\s*款/);
+  assert.match(arch, /141\s*款\s*YAML\s*配方/);
+  assert.match(arch, /`llm`\s*39、`uncensored`\s*36、`image`\s*25、`video`\s*11、`audio`\s*30/);
 
   const handoff = readRepo("docs/DEVELOPER_HANDOFF.md");
-  assert.match(handoff, /共\s*57\s*份脚本/);
-  assert.match(handoff, /\*\*136 款\*\*/);
-  assert.match(handoff, /共\s*13\s*份\s*YAML\s*清单/);
+  assert.match(handoff, /共\s*60\s*份脚本/);
+  assert.match(handoff, /\*\*141 款\*\*/);
+  assert.match(handoff, /共\s*14\s*份\s*YAML\s*清单/);
+  assert.match(handoff, /basalt\.yaml/);
   assert.match(handoff, /audio_l4_plus\.yaml/);
   assert.match(handoff, /multimodal_video_infer\.py/);
   assert.match(handoff, /multimodal_audio_stream\.py/);

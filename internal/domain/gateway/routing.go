@@ -821,12 +821,17 @@ func parseDeploymentRuntimeHints(modelName, paramsRaw, workflowRaw string, wf ma
 		if engineType == "" && strings.TrimSpace(workflowString(wf, "strata_family")) != "" {
 			engineType = "strata"
 		}
+		if engineType == "" && (strings.TrimSpace(workflowString(wf, "basalt_variant")) != "" ||
+			strings.TrimSpace(workflowString(wf, "basalt_drafter")) != "" ||
+			strings.TrimSpace(workflowString(wf, "basalt_ple_io")) != "") {
+			engineType = "basalt"
+		}
 	}
 	readParallel := func(m map[string]any) (slots int, declared bool) {
 		if m == nil {
 			return 0, false
 		}
-		for _, k := range []string{"parallel_slots", "parallel", "np"} {
+		for _, k := range []string{"parallel_slots", "max_running", "parallel", "np"} {
 			v, exists := m[k]
 			if !exists || v == nil {
 				continue
@@ -864,9 +869,15 @@ func parseDeploymentRuntimeHints(modelName, paramsRaw, workflowRaw string, wf ma
 	if engineType == "" && strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), "gguf") {
 		engineType = "llama-server"
 	}
-	// llama-server 启动器默认单槽串行（-np 1），Strata 固定单槽防多并发打穿热专家缓存与触发上游双队列竞态（#12038）。
+	if engineType == "" && strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), "-basalt") {
+		engineType = "basalt"
+	}
+	// llama-server 启动器默认单槽串行（-np 1），Strata 固定单槽防多并发打穿热专家缓存与触发上游双队列竞态（#12038）；
+	// Basalt v0.12.0 默认 4 路并发（max-running=4）。
 	if parallelSlots <= 0 && (engineType == "llama-server" || engineType == "strata") {
 		parallelSlots = 1
+	} else if parallelSlots <= 0 && engineType == "basalt" {
+		parallelSlots = 4
 	}
 	return engineType, parallelSlots
 }
@@ -1099,7 +1110,7 @@ func isManagedSpeechTargetWithWF(t RouteTarget, recipeID string, recipeBuiltin i
 	case string(catalog.EngineTTSServer), string(catalog.EngineAudioServer), "audio":
 		return true
 	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
-		string(catalog.EngineStrata),
+		string(catalog.EngineStrata), string(catalog.EngineBasalt),
 		string(catalog.EngineDiffusersImage), "image",
 		string(catalog.EngineDiffusersVideo), "video-diffusers", "video":
 		return false

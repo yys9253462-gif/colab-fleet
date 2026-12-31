@@ -1,5 +1,5 @@
-"""星穹算力台：Strata 五大家族（nemochonk/qwen38/hy4/ling32/dsv41）原厂 profile.json 构造器。"""
-import contextlib, importlib, inspect, json, os, re, shutil, subprocess, sys, tempfile, types
+"""星穹算力台：Strata 六大家族（q4_lite/nemochonk/qwen38/hy4/ling32/dsv41）原厂 profile.json 构造器。"""
+import contextlib, importlib, inspect, json, os, re, shutil, subprocess, sys, tempfile, traceback, types
 from pathlib import Path
 
 DRAFT_RE = re.compile(r"(?:^|[/_.-])(?:dmtp\d*|mtp|dflash\d*|dfly[\d.]*|dspark|draft|eagle)(?:$|[/_.-])", re.IGNORECASE)
@@ -93,7 +93,7 @@ def _call_with_accepted_kwargs(fn, candidate_kwargs):
     return fn(**{k: v for k, v in candidate_kwargs.items() if v is not None and (accepts_var or k in params)})
 
 
-def _run_iq_pack(ctrl_dir, model_dir, main_file, variant, use_low_ram=False, extra_experts_bin=False):
+def _run_iq_pack(ctrl_dir, model_dir, main_file, variant, use_low_ram=False, extra_experts_bin=False, extra_flags=()):
     iq_pack = ctrl_dir / "tools" / "iq_pack.py"
     if not iq_pack.is_file():
         return None
@@ -104,11 +104,109 @@ def _run_iq_pack(ctrl_dir, model_dir, main_file, variant, use_low_ram=False, ext
     pack_dir.mkdir(mode=0o700, exist_ok=True)
     if os.name == "posix":
         os.chmod(pack_dir, 0o700)
+    flags = [str(f) for f in (extra_flags or ()) if f]
     if not (pack_dir / "native_experts.txt").is_file() or not (pack_dir / "tokenizer" / "vocab.json").is_file():
-        subprocess.run([sys.executable, str(iq_pack), "--gguf", main_file, "--out", str(pack_dir)], check=True)
+        subprocess.run([sys.executable, str(iq_pack), "--gguf", main_file, "--out", str(pack_dir), *flags], check=True)
     if extra_experts_bin and use_low_ram and not (pack_dir / "experts.bin").is_file():
-        subprocess.run([sys.executable, str(iq_pack), "--gguf", main_file, "--out", str(pack_dir), "--experts-bin"], check=True)
+        subprocess.run([sys.executable, str(iq_pack), "--gguf", main_file, "--out", str(pack_dir), "--experts-bin", *flags], check=True)
     return pack_dir
+
+
+def _run_qwen4_split_gguf(ctrl_dir, model_dir, main_file, variant):
+    """仅在直连原生不可用时调用控制包 qwen4_split_gguf.py 生成单文件 trunk40 视图（严格文件输出路径，绝不传非法 --ple-gguf）。"""
+    split_tool = ctrl_dir / "tools" / "qwen4_split_gguf.py"
+    if not split_tool.is_file():
+        return None
+    tag = re.sub(r"[^a-z0-9._-]+", "_", (variant or "default").lower()).strip("_") or "default"
+    trunk_file = Path(model_dir) / f".strata_trunk40_{tag}.gguf"
+    if trunk_file.is_symlink():
+        raise ValueError(f"Strata Qwen4 主干视图存在非法符号链接: {trunk_file}")
+    done_flag = Path(model_dir) / f".strata_trunk40_{tag}.done"
+    if not done_flag.is_file() or not trunk_file.is_file():
+        print(f"[Strata 预处理] 分片元数据需兼容拆分，正在运行 qwen4_split_gguf.py -> {trunk_file.name}...", flush=True)
+        subprocess.run([sys.executable, str(split_tool), "--gguf", main_file, "--out", str(trunk_file)], check=True)
+        _write_file_atomic(done_flag, "ok\n", my_uid=os.getuid() if hasattr(os, "getuid") else None)
+    return str(trunk_file)
+
+
+def _build_q4_lite_profile(install_meta, manifest, cfg):
+    """按 Strata v0.2.47 原厂 qwen4_family 契约生成 Qwen4-35B-A3B q4_lite profile.json（CUDA 优先直连原生零复制，兼容拆分兜底与 .strata 包）。"""
+    main_file, model_dir = manifest["main_file"], manifest["model_dir"]
+    ctrl_dir = Path(install_meta.get("ctrl_dir") or "")
+    is_strata_pkg = main_file.lower().endswith(".strata")
+    raw_kv = (cfg["kv_cache_type"] or "").strip().lower()
+    kv = raw_kv if raw_kv in ("int8", "fp16") else ("fp16" if raw_kv == "bf16" else "int8")
+    spec_mode = (cfg.get("spec_mode") or "auto").strip().lower()
+    spec_enabled = spec_mode != "off"
+    vram_gb, avail_ram = detect_gpu_vram_gb(), float(cfg.get("avail_ram_gb") or 0.0)
+    shards = [str((Path(model_dir) / rf).resolve()) for rf in (manifest.get("files") or []) if (Path(model_dir) / rf).is_file() and rf.lower().endswith(".gguf") and not DRAFT_RE.search(rf) and not VISION_RE.search(rf) and not EXCLUDE_MAIN_RE.search(rf)]
+    ple_file = next((s for s in reversed(shards) if s != main_file), "") if (not is_strata_pkg and len(shards) >= 2) else ""
+    trunk_file, pack_dir, q4f, direct_native = main_file, None, None, False
+    with contextlib.suppress(Exception):
+        q4f = importlib.import_module("strata_control.qwen4_family")
+    if not is_strata_pkg and str(ctrl_dir):
+        sup_fn = getattr(q4f, "supports_direct_native", None) if q4f else None
+        chk_fn = getattr(q4f, "split_shards_complete", None) if q4f else None
+        direct_native = bool(callable(sup_fn) and sup_fn("cuda") and (not callable(chk_fn) or chk_fn(main_file)))
+        if not direct_native:
+            trunk_file = _run_qwen4_split_gguf(ctrl_dir, model_dir, main_file, cfg["variant"]) or main_file
+        pack_flags = ("--compat-bf16", "--direct-native") if direct_native else ("--compat-bf16",)
+        print(f"[Strata 预处理] Qwen4 q4_lite 索引（direct_native={direct_native}）...", flush=True)
+        pack_dir = _run_iq_pack(ctrl_dir, model_dir, trunk_file, cfg["variant"], False, extra_experts_bin=False, extra_flags=pack_flags)
+    exp_prof_file = ""
+    if not is_strata_pkg:
+        prof_path = Path(model_dir) / getattr(q4f, "GGUF_PROFILE_FILE", "expert-profile-40x256.bin")
+        if q4f and callable(getattr(q4f, "ensure_gguf_profile", None)):
+            q4f.ensure_gguf_profile(prof_path, backend="cuda")
+        exp_prof_file = str(prof_path) if prof_path.is_file() else ""
+    args = None
+    if q4f is not None:
+        if is_strata_pkg and callable(getattr(q4f, "engine_args", None)):
+            args = [str(x) for x in _call_with_accepted_kwargs(q4f.engine_args, {
+                "model": main_file, "ple": ple_file or None, "ctx": cfg["ctx_size"], "kv": kv,
+                "vram_gb": vram_gb or 22.5, "ram_gb": avail_ram or 48.0, "backend": "cuda", "parallel": cfg.get("parallel", 1),
+            })]
+        elif not is_strata_pkg and callable(getattr(q4f, "gguf_engine_args", None)):
+            fn = q4f.gguf_engine_args
+            kw = {k: v for k, v in {
+                "pack": str(pack_dir) if pack_dir else None, "profile": exp_prof_file or None, "ctx": cfg["ctx_size"], "kv": kv,
+                "vram_gb": vram_gb or 22.5, "ram_gb": avail_ram or 48.0, "backend": "cuda",
+                "parallel": cfg.get("parallel", 1), "direct_native": direct_native,
+            }.items() if k in inspect.signature(fn).parameters}
+            args = [str(x) for x in fn(trunk_file, ple_file, **kw)]
+            if not spec_enabled:
+                out_args, idx = [], 0
+                while idx < len(args):
+                    if args[idx] in ("--spec", "--spec-min-p", "--spec-long-ctx"):
+                        idx += 2 if idx + 1 < len(args) and not args[idx + 1].startswith("--") else 1
+                        continue
+                    out_args.append(args[idx])
+                    idx += 1
+                args = out_args
+    if not args:
+        if is_strata_pkg:
+            args = ["--model", main_file, "--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512", "--kv", kv, "--max-context", str(cfg["ctx_size"])]
+        else:
+            args = (["--pack", str(pack_dir)] if pack_dir else []) + ["--native", trunk_file]
+            if not direct_native:
+                args.extend(["--native-dense-gguf", trunk_file])
+            if ple_file:
+                args.extend(["--ple-gguf", ple_file])
+            if exp_prof_file:
+                args.extend(["--expert-profile", exp_prof_file])
+            args.extend(["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512", "--kv", kv, "--max-context", str(cfg["ctx_size"])])
+        if spec_enabled:
+            args.extend(["--spec", "2"])
+    if cfg["use_low_ram"] and "--mmap-experts" not in args:
+        args.append("--mmap-experts")
+    tok_dir = str(pack_dir / "tokenizer") if (pack_dir is not None and ((pack_dir / "tokenizer" / "vocab.json").is_file() or (pack_dir / "tokenizer" / "tokenizer.json").is_file())) else manifest["tokenizer"]
+    return {
+        "exe": install_meta["engine_bin"], "args": args, "cwd": model_dir, "tokenizer": tok_dir,
+        "model_name": cfg["alias"], "arch": getattr(q4f, "ARCH", "qwen4exp_q4_lite") if q4f else "qwen4exp_q4_lite",
+        "log": cfg["engine_log"], "lib_dirs": [install_meta["engine_dir"]], "port": int(cfg["port"]),
+        "drafting": "off", "family": getattr(q4f, "FAMILY", "qwen4-35b-a3b") if q4f else "qwen4-35b-a3b",
+        "backend": "cuda",
+    }
 
 
 def _build_nemochonk_profile(install_meta, manifest, cfg):
@@ -376,6 +474,7 @@ def cmd_build_profile():
         "avail_ram_gb": avail_ram,
     }
     builders = {
+        "q4_lite": _build_q4_lite_profile,
         "nemochonk": _build_nemochonk_profile,
         "qwen38": _build_qwen38_profile,
         "hy4": _build_hy4_profile,
@@ -390,4 +489,10 @@ def cmd_build_profile():
 
 
 if __name__ == "__main__":
-    cmd_build_profile()
+    try:
+        cmd_build_profile()
+    except Exception as exc:
+        print(f"[Strata 配置错误] 生成 profile.json 失败: {exc}", flush=True)
+        traceback.print_exc(file=sys.stdout)
+        sys.stdout.flush()
+        sys.exit(1)

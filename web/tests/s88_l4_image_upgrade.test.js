@@ -1,4 +1,4 @@
-// S88 L4 生图加速体验、量化路线联动、防黑图/防崩图护栏与全站配方同步专项测试（已随 S90 升级至 136 款）
+// S88 L4 生图加速体验、量化路线联动、防黑图/防崩图护栏与全站配方同步专项测试（已随 S92 升级至 141 款）
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as vue from "vue";

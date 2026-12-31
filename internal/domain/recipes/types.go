@@ -44,8 +44,13 @@ type VRAMMatrixRequest struct {
 	GPUMemoryUtilization    float64 `json:"gpu_memory_utilization,omitempty" doc:"可选 vLLM 显存预留池占比（0.05~0.99）"`
 	KVCacheDtype            string  `json:"kv_cache_dtype,omitempty" doc:"可选 vLLM 键值缓存精度（auto/fp8/nvfp4）"`
 	UncensoredLoRA          string  `json:"uncensored_lora,omitempty" doc:"可选 LLM 无审查 LoRA 开关（on/off，开启时显存账计入对应同底座 LoRA 占用）"`
-	VisionMode              string  `json:"vision_mode,omitempty" doc:"可选 vLLM 多模态视觉看图开关（off/on，开启时加载 Qwen4 原生视觉分支并计入视觉显存）"`
+	VisionMode              string  `json:"vision_mode,omitempty" doc:"可选多模态视觉看图开关（vLLM 支持 off/on，Basalt 支持 off/dynamic 且兼容 on）"`
 	LowRAMMode              string  `json:"low_ram_mode,omitempty" doc:"可选 Strata 低内存专家映射模式（auto/on/off）"`
+	BasaltVariant           string  `json:"basalt_variant,omitempty" doc:"可选 Basalt 权重档位（NVFP4/MXFP8）"`
+	BasaltDrafter           string  `json:"basalt_drafter,omitempty" doc:"可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off）"`
+	BasaltPLEIO             string  `json:"basalt_ple_io,omitempty" doc:"可选 Basalt PLE 词表读取模式（ram/direct）"`
+	KVCacheType             string  `json:"kv_cache_type,omitempty" doc:"可选 KV 缓存量化精度（如 int8/fp16/nvfp4/q8_0_q4_0）"`
+	ParallelSlots           string  `json:"parallel_slots,omitempty" doc:"可选并发推理路数（如 1/2/4/8）"`
 }
 
 // DiskBreakdown 描述多组件推理引擎（如 Strata）的磁盘空间分项明细（单位 GB）。
@@ -320,6 +325,9 @@ type RecipeDeployRequest struct {
 	ConfirmLockedNode bool           `json:"confirm_locked_node,omitempty" doc:"是否已明确确认覆盖目标节点的独占认领锁"`
 	HFToken           string         `json:"hf_token,omitempty" maxLength:"512" doc:"可选 HuggingFace 门禁访问令牌（仅用于本次渲染启动脚本，不落入部署参数或日志明文）"`
 	SaveHFToken       bool           `json:"save_hf_token,omitempty" doc:"是否将本次填写的 HuggingFace 令牌加密保存至系统设置以便后续复用"`
+	BasaltVariant     string         `json:"basalt_variant,omitempty" doc:"可选 Basalt 权重档位（NVFP4/MXFP8，兼容顶层或 params 传入）"`
+	BasaltDrafter     string         `json:"basalt_drafter,omitempty" doc:"可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off，兼容顶层或 params 传入）"`
+	BasaltPLEIO       string         `json:"basalt_ple_io,omitempty" doc:"可选 Basalt PLE 词表读取模式（ram/direct，兼容顶层或 params 传入）"`
 }
 
 // RecipeDeploymentOut 表示单个已部署模型的完整运行态与接入信息。
@@ -375,6 +383,9 @@ type DeploymentReconfigureRequest struct {
 	RuntimeTuning *RuntimeTuningConfig `json:"runtime_tuning,omitempty"`
 	ForceOverride bool                 `json:"force_override,omitempty"`
 	HFToken       string               `json:"hf_token,omitempty" maxLength:"512" doc:"门控模型可选 HuggingFace 访问令牌（仅用于本次远端拉取，绝不落库）"`
+	BasaltVariant string               `json:"basalt_variant,omitempty" doc:"可选 Basalt 权重档位（NVFP4/MXFP8，兼容顶层或 params 传入）"`
+	BasaltDrafter string               `json:"basalt_drafter,omitempty" doc:"可选 Basalt 内置投机解码器（dflash2/dmtp/mtp/off，兼容顶层或 params 传入）"`
+	BasaltPLEIO   string               `json:"basalt_ple_io,omitempty" doc:"可选 Basalt PLE 词表读取模式（ram/direct，兼容顶层或 params 传入）"`
 }
 
 // DeploymentReconfigureResponse 表示原地重配结果。

@@ -96,6 +96,7 @@ func TestS62AudioControlsInstructionsAndYAMLFixes(t *testing.T) {
 				"models/llm_l4.yaml":        {Data: []byte("models:\n")},
 				"models/g4_blackwell.yaml":  {Data: []byte("models:\n")},
 				"models/strata.yaml":        {Data: []byte("models:\n")},
+				"models/basalt.yaml":        {Data: []byte("models:\n")},
 				"models/uncensored.yaml":    {Data: []byte("models:\n")},
 				"models/uncensored_l4.yaml": {Data: []byte("models:\n")},
 				"models/image.yaml":         {Data: []byte("models:\n")},

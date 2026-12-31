@@ -4,6 +4,275 @@ import type { components } from "@/shared/api/schema.generated";
 type RecipeOut = components["schemas"]["RecipeOut"];
 type VRAMNodeCapacity = components["schemas"]["VRAMNodeCapacity"];
 
+/** 兼容扩展字段：覆盖 Basalt 引擎配方与部署请求参数，兼容自动重生成前后的接口类型 */
+export interface BasaltWorkflowFields {
+  basalt_variant?: "NVFP4" | "MXFP8" | string;
+  basalt_drafter?: "dflash2" | "dmtp" | "mtp" | "off" | string;
+  basalt_ple_io?: "ram" | "direct" | string;
+}
+
+export type RecipeWithBasalt = RecipeOut & Partial<BasaltWorkflowFields> & {
+  workflow_json?: (Record<string, unknown> & Partial<BasaltWorkflowFields>) | null;
+};
+
+export const BASALT_BLACKWELL_BLOCK_REASON =
+  "Basalt 引擎依赖 NVIDIA Blackwell 架构（sm_120），仅支持 G4-Blackwell-96GB，当前显卡不兼容且不可强制覆盖";
+
+export interface Qwen4Ud35ShardSpec {
+  quant: string;
+  weightsBytes: number;
+  weightsGb: number;
+  pleRamBytes: number;
+  pleRamGb: number;
+  totalBytes: number;
+  totalGb: number;
+}
+
+/**
+ * unsloth/Qwen4-35B-A3B-GGUF 与 SC117/Qwen4-35B-A3B-abliterated-UD-GGUF 逐字节同源分片表
+ * 分片 1 为主权重（驻留显存），分片 2 为 PLE 词元嵌入表（卸载驻留主机内存，须从显存账中精确扣减）。
+ */
+export const QWEN4_35B_UD35_SHARD_TABLE: Readonly<Record<string, Qwen4Ud35ShardSpec>> = {
+  "UD-Q2_K_XL": {
+    quant: "UD-Q2_K_XL",
+    weightsBytes: 16161538144,
+    weightsGb: 15.05,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 27681796384,
+    totalGb: 25.78
+  },
+  "UD-Q3_K_XL": {
+    quant: "UD-Q3_K_XL",
+    weightsBytes: 19360743520,
+    weightsGb: 18.03,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 30881001760,
+    totalGb: 28.76
+  },
+  "UD-IQ4_XS": {
+    quant: "UD-IQ4_XS",
+    weightsBytes: 20516282464,
+    weightsGb: 19.11,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 32036540704,
+    totalGb: 29.84
+  },
+  IQ4_XS: {
+    quant: "IQ4_XS",
+    weightsBytes: 20516282464,
+    weightsGb: 19.11,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 32036540704,
+    totalGb: 29.84
+  },
+  "UD-Q4_K_M": {
+    quant: "UD-Q4_K_M",
+    weightsBytes: 23664328800,
+    weightsGb: 22.04,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 35184587040,
+    totalGb: 32.77
+  },
+  Q4_K_M: {
+    quant: "Q4_K_M",
+    weightsBytes: 23664328800,
+    weightsGb: 22.04,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 35184587040,
+    totalGb: 32.77
+  },
+  "UD-Q4_K_XL": {
+    quant: "UD-Q4_K_XL",
+    weightsBytes: 25096552544,
+    weightsGb: 23.37,
+    pleRamBytes: 11520258240,
+    pleRamGb: 10.73,
+    totalBytes: 36616810784,
+    totalGb: 34.1
+  },
+  "UD-Q5_K_XL": {
+    quant: "UD-Q5_K_XL",
+    weightsBytes: 27838636640,
+    weightsGb: 25.93,
+    pleRamBytes: 15360344256,
+    pleRamGb: 14.31,
+    totalBytes: 43198980896,
+    totalGb: 40.23
+  },
+  "UD-Q6_K": {
+    quant: "UD-Q6_K",
+    weightsBytes: 29186981984,
+    weightsGb: 27.18,
+    pleRamBytes: 21760487616,
+    pleRamGb: 20.27,
+    totalBytes: 50947469600,
+    totalGb: 47.45
+  },
+  Q6_K: {
+    quant: "Q6_K",
+    weightsBytes: 29186981984,
+    weightsGb: 27.18,
+    pleRamBytes: 21760487616,
+    pleRamGb: 20.27,
+    totalBytes: 50947469600,
+    totalGb: 47.45
+  },
+  "UD-Q6_K_XL": {
+    quant: "UD-Q6_K_XL",
+    weightsBytes: 30450999392,
+    weightsGb: 28.36,
+    pleRamBytes: 21760487616,
+    pleRamGb: 20.27,
+    totalBytes: 52211487008,
+    totalGb: 48.63
+  },
+  "UD-Q8_K_XL": {
+    quant: "UD-Q8_K_XL",
+    weightsBytes: 41651081312,
+    weightsGb: 38.79,
+    pleRamBytes: 21760487616,
+    pleRamGb: 20.27,
+    totalBytes: 63411568928,
+    totalGb: 59.06
+  },
+  Q8_0: {
+    quant: "Q8_0",
+    weightsBytes: 38232743776,
+    weightsGb: 35.61,
+    pleRamBytes: 21760487616,
+    pleRamGb: 20.27,
+    totalBytes: 59993231392,
+    totalGb: 55.88
+  }
+} as const;
+
+export interface BasaltVariantSpec {
+  variant: "NVFP4" | "MXFP8";
+  bytes: number;
+  weightsGb: number;
+  estimatedVramGb: number;
+  estimatedDiskGb: number;
+  summary: string;
+}
+
+/** jesdga/Qwen4-35B-A3B-Basalt 与 SC117/Qwen4-35B-A3B-abliterated-Basalt 精确单包权重规格（内置 PLE + 视觉 + MTP + DFlash2） */
+export const BASALT_QWEN4_35B_VARIANT_TABLE: Readonly<Record<"NVFP4" | "MXFP8", BasaltVariantSpec>> = {
+  NVFP4: {
+    variant: "NVFP4",
+    bytes: 34384266513,
+    weightsGb: 32.02,
+    estimatedVramGb: 36.0,
+    estimatedDiskGb: 36,
+    summary: "极速 4-bit 原生包（权重 32.02 GiB · 内置 PLE + 视觉 + MTP + DFlash2）"
+  },
+  MXFP8: {
+    variant: "MXFP8",
+    bytes: 61871688510,
+    weightsGb: 57.62,
+    estimatedVramGb: 62.0,
+    estimatedDiskGb: 62,
+    summary: "准无损 8-bit 微缩放包（权重 57.62 GiB · 内置 PLE + 视觉 + MTP + DFlash2）"
+  }
+} as const;
+
+/** 查询 Qwen4-35B-A3B Unsloth UD v3.5 量化档位精确双分片规格 */
+export function lookupQwen4Ud35Spec(quant?: string | null): Qwen4Ud35ShardSpec | null {
+  const raw = (quant || "").trim();
+  if (!raw) return null;
+  if (QWEN4_35B_UD35_SHARD_TABLE[raw]) return QWEN4_35B_UD35_SHARD_TABLE[raw];
+  const upper = raw.toUpperCase();
+  for (const [key, spec] of Object.entries(QWEN4_35B_UD35_SHARD_TABLE)) {
+    if (key.toUpperCase() === upper) return spec;
+  }
+  return null;
+}
+
+/** 按 Qwen4-35B-A3B UD v3.5 分档查询可卸载至主机内存的 PLE 体积（GiB），用于显存账扣减 */
+export function lookupQwen4PleOffloadGb(quant?: string | null): number {
+  const spec = lookupQwen4Ud35Spec(quant);
+  if (spec) return spec.pleRamGb;
+  const upper = (quant || "").trim().toUpperCase();
+  if (!upper) return 0;
+  if (/(?:^|[-_])(Q8_0|Q8_K|Q6_K)/.test(upper)) return 20.27;
+  if (/(?:^|[-_])Q5_K/.test(upper)) return 14.31;
+  if (/(?:^|[-_])(Q2_K|Q3_K|IQ4|Q4_K)/.test(upper)) return 10.73;
+  return 0;
+}
+
+/** 计算 Qwen4-35B-A3B 扣减 PLE 内存卸载后的精确显存与磁盘分项账 */
+export function estimateQwen4Ud35Vram(
+  quant?: string | null,
+  options: { overheadGb?: number } = {}
+): {
+  quant: string;
+  totalFileGb: number;
+  pleOffloadGb: number;
+  weightsVramGb: number;
+  overheadGb: number;
+  estimatedVramGb: number;
+} | null {
+  const spec = lookupQwen4Ud35Spec(quant);
+  if (!spec) return null;
+  const overheadGb = Math.max(0, Number(options.overheadGb ?? 1.57));
+  const weightsVramGb = Math.round((spec.totalGb - spec.pleRamGb) * 100) / 100;
+  const estimatedVramGb = Math.round((weightsVramGb + overheadGb) * 100) / 100;
+  return {
+    quant: spec.quant,
+    totalFileGb: spec.totalGb,
+    pleOffloadGb: spec.pleRamGb,
+    weightsVramGb,
+    overheadGb,
+    estimatedVramGb
+  };
+}
+
+/** 查询 Basalt Qwen4-35B-A3B 权重变体精确规格（NVFP4 32.02 GiB / MXFP8 57.62 GiB） */
+export function lookupBasaltVariantSpec(variant?: string | null): BasaltVariantSpec | null {
+  const norm = (variant || "").trim().toUpperCase();
+  if (norm === "NVFP4" || norm.includes("NVFP4")) return BASALT_QWEN4_35B_VARIANT_TABLE.NVFP4;
+  if (norm === "MXFP8" || norm.includes("MXFP8")) return BASALT_QWEN4_35B_VARIANT_TABLE.MXFP8;
+  return null;
+}
+
+/** 计算 Basalt 变体在不同上下文、并发槽位与 PLE 挂载策略下的精确显存预算 */
+export function estimateBasaltVramBudget(
+  variant?: string | null,
+  options: { ctxSize?: number; parallelSlots?: number; pleIo?: string | null } = {}
+): {
+  variant: "NVFP4" | "MXFP8";
+  weightsGb: number;
+  kvAndRuntimeGb: number;
+  pleVramGb: number;
+  totalVramGb: number;
+  estimatedDiskGb: number;
+} {
+  const spec = lookupBasaltVariantSpec(variant) ?? BASALT_QWEN4_35B_VARIANT_TABLE.NVFP4;
+  const ctx = Math.max(8192, Number(options.ctxSize) || 131072);
+  const slots = Math.max(1, Math.min(16, Math.round(Number(options.parallelSlots) || 4)));
+  const pleIo = (options.pleIo || "ram").trim().toLowerCase();
+  // 基线配置（131072 上下文、int8 KV、4 并发槽位）对齐规范值：NVFP4 36.0 GiB（含 3.98 GiB KV+运行时），MXFP8 62.0 GiB
+  // Basalt v0.12.0 官方 ple-io 仅支持 ram（锁内存极速）与 direct（SSD 4KiB 直读），均不额外占用显存
+  const baseOverheadGb = Math.round((spec.estimatedVramGb - spec.weightsGb) * 100) / 100;
+  const kvScale = (ctx / 131072) * (0.55 + 0.45 * (slots / 4));
+  const kvAndRuntimeGb = Math.max(1.8, Math.round((1.4 + Math.max(0, baseOverheadGb - 1.4) * kvScale) * 100) / 100);
+  const pleVramGb = pleIo === "direct" || pleIo === "ram" ? 0 : 0;
+  const totalVramGb = Math.round((spec.weightsGb + kvAndRuntimeGb + pleVramGb) * 100) / 100;
+  return {
+    variant: spec.variant,
+    weightsGb: spec.weightsGb,
+    kvAndRuntimeGb,
+    pleVramGb,
+    totalVramGb,
+    estimatedDiskGb: spec.estimatedDiskGb
+  };
+}
+
 type RecipeMemory = Pick<RecipeOut, "estimated_vram_gb" | "default_vram_gb">;
 export const VRAM_SAFE_FRACTION = 0.92;
 export const VLLM_SAFE_FRACTION = 0.9;
@@ -52,11 +321,11 @@ function lookupCanonicalGpuTier(raw?: string | null) {
 
 type Budget = {
   required_vram_gb: number;
-  input?: { quantization?: string; model_id?: string } | null;
+  input?: { quantization?: string; model_id?: string; recipe_id?: string; engine?: string } | null;
   tiers?: components["schemas"]["GPUTierEvaluation"][] | null;
 };
 
-const HARDWARE_BLOCK_REASON_RE = /原生 FP8|NVFP4|显卡架构不兼容|架构不兼容拦截|GPTQ-Marlin|Compute Capability|sm_?80|算力\s*<\s*8/i;
+const HARDWARE_BLOCK_REASON_RE = /原生 FP8|NVFP4|Basalt|Blackwell|sm_?120|不可强制覆盖|显卡架构不兼容|架构不兼容拦截|GPTQ-Marlin|Compute Capability|sm_?80|算力\s*<\s*8/i;
 
 /** 识别配方是否使用 vLLM 引擎（同卡混部默认按真机可用显存 × 90% 预占池做门禁，空卡默认与 92% 物理安全线统一） */
 export function isVllmRecipe(recipe?: { workflow_json?: Record<string, unknown> | null } | null): boolean {
@@ -64,6 +333,14 @@ export function isVllmRecipe(recipe?: { workflow_json?: Record<string, unknown> 
     ? recipe.workflow_json.engine.trim().toLowerCase()
     : "";
   return engine === "vllm";
+}
+
+/** 识别配方是否使用 Basalt Blackwell 专属原生推理引擎（严格限定 NVIDIA Blackwell sm_120+ / G4-Blackwell-96GB） */
+export function isBasaltRecipe(recipe?: { workflow_json?: Record<string, unknown> | null } | null): boolean {
+  const engine = typeof recipe?.workflow_json?.engine === "string"
+    ? recipe.workflow_json.engine.trim().toLowerCase()
+    : "";
+  return engine === "basalt";
 }
 
 /** 识别配方是否使用 Strata 稀疏大专家混合分层引擎（需显存 + 系统内存 + 磁盘三联预检且整卡独占） */
@@ -487,10 +764,38 @@ export function isBelowSM80Gpu(gpu?: string | null): boolean {
   return /\b(T4|V100|P100|P40|P4|K80|M60|TITAN\s+RTX|GTX\s*1\d{3}|RTX\s*20\d{2}|QUADRO\s+RTX\s*[4568]000)\b|^T4[-_/]|^V100[-_/]|^P100[-_/]/.test(upper);
 }
 
-/** 识别显卡是否属于 G4 Blackwell 架构（仅该架构原生支持 NVFP4 硬件四比特精度） */
-function isBlackwellGpu(gpu?: string | null): boolean {
-  const name = gpu?.trim().toUpperCase().replace(/^NVIDIA /, "") || "";
-  return ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name) || name.includes("BLACKWELL");
+/** 识别显卡是否属于 NVIDIA Blackwell 架构（含 G4-Blackwell-96GB / B200 / RTX 50 系列 / sm_120，仅该架构支持 Basalt 与原生 NVFP4） */
+export function isBlackwellGpu(gpu?: string | null): boolean {
+  const name = gpu?.trim().toUpperCase().replace(/^NVIDIA\s+/, "") || "";
+  if (!name) return false;
+  if (
+    ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name) ||
+    name.includes("BLACKWELL")
+  ) {
+    return true;
+  }
+  return /\bG4\b|^G4[-_/]|\b(?:G?B(?:100|200|300))\b|\bRTX\s*50\d{2}\b|\bRTX\s*50\b|\bSM_?12[01]\b/.test(name);
+}
+
+/** 校验目标节点显卡是否满足 Basalt 引擎的 Blackwell 硬门槛（非 Blackwell 一律硬拦截且不可强制覆盖） */
+export function checkBasaltNodeCompatibility(
+  recipe?: { workflow_json?: Record<string, unknown> | null } | null,
+  gpu?: string | null
+): { compatible: boolean; blockReason: string; allowForceOverride: boolean } {
+  if (!isBasaltRecipe(recipe)) {
+    return { compatible: true, blockReason: "", allowForceOverride: true };
+  }
+  if (!gpu?.trim()) {
+    return { compatible: true, blockReason: "", allowForceOverride: true };
+  }
+  if (isBlackwellGpu(gpu)) {
+    return { compatible: true, blockReason: "", allowForceOverride: true };
+  }
+  return {
+    compatible: false,
+    blockReason: BASALT_BLACKWELL_BLOCK_REASON,
+    allowForceOverride: false
+  };
 }
 
 /** 与后端显卡架构判定一致：全引擎拦截非 Blackwell 显卡运行 NVFP4，同时校验 Qwen4 bf16_nvfp4_kv 缓存档。 */
@@ -531,26 +836,42 @@ function matchTierEvaluation(
 }
 
 // 优先直接消费后端 VRAMNodeCapacity 下发的权威字段（required_vram_gb / hardware_block_reason / allow_force_override / disk_limit_gb），
-// 未传 nodeCapacity 时按规范显卡档位与非 SM80 架构规则兜底（向后兼容 3 参数调用）。
+// 同时对 Basalt 引擎执行 Blackwell sm_120 架构硬拦截（非 Blackwell 显卡一律不可用且强制禁止覆盖），
+// 未传 nodeCapacity 时按规范显卡档位与非 SM80 架构规则兜底（向后兼容 3/4 参数调用）。
 export function nodeBudget(
   estimate?: Budget | null,
   gpu?: string,
   quant?: string,
-  nodeCapacity?: Partial<VRAMNodeCapacity> | null
+  nodeCapacity?: Partial<VRAMNodeCapacity> | null,
+  recipe?: { workflow_json?: Record<string, unknown> | null } | null
 ) {
   const effectiveQuant = quant?.trim() || estimate?.input?.quantization;
+  const inferredBasalt =
+    isBasaltRecipe(recipe) ||
+    (estimate?.input?.engine || "").trim().toLowerCase() === "basalt" ||
+    /basalt/i.test(estimate?.input?.recipe_id || "") ||
+    /basalt/i.test(estimate?.input?.model_id || "");
+  const basaltHardBlock =
+    inferredBasalt && Boolean(gpu?.trim()) && !isBlackwellGpu(gpu)
+      ? BASALT_BLACKWELL_BLOCK_REASON
+      : "";
+
   if (nodeCapacity) {
-    const block = (nodeCapacity.hardware_block_reason || "").trim();
+    const backendBlock = (nodeCapacity.hardware_block_reason || "").trim();
+    const block = basaltHardBlock
+      ? (backendBlock && /basalt/i.test(backendBlock) && /blackwell|sm_?120/i.test(backendBlock) ? backendBlock : basaltHardBlock)
+      : backendBlock;
     const required =
       typeof nodeCapacity.required_vram_gb === "number" &&
       Number.isFinite(nodeCapacity.required_vram_gb) &&
       nodeCapacity.required_vram_gb > 0
         ? nodeCapacity.required_vram_gb
         : estimate?.required_vram_gb ?? 0;
-    const allowForceOverride =
-      typeof nodeCapacity.allow_force_override === "boolean"
-        ? nodeCapacity.allow_force_override
-        : !block;
+    const allowForceOverride = basaltHardBlock
+      ? false
+      : typeof nodeCapacity.allow_force_override === "boolean"
+      ? nodeCapacity.allow_force_override
+      : !block;
     const diskLimitGb =
       typeof nodeCapacity.disk_limit_gb === "number" &&
       Number.isFinite(nodeCapacity.disk_limit_gb) &&
@@ -569,7 +890,9 @@ export function nodeBudget(
     }
   }
   const blocked = Boolean(tier?.status === "blocked" && HARDWARE_BLOCK_REASON_RE.test(tier.reason));
-  const block = blocked
+  const block = basaltHardBlock
+    ? basaltHardBlock
+    : blocked
     ? tier!.reason
     : nvfp4Unavailable(effectiveQuant, gpu, estimate?.input?.model_id)
     ? (
@@ -579,11 +902,12 @@ export function nodeBudget(
     )
     : "";
   const tierTotal = (tier?.usable_vram_gb && tier.usable_vram_gb > 0 ? tier.usable_vram_gb : tier?.vram_gb) ?? 0;
+  const fallbackBasaltVram = inferredBasalt ? estimateBasaltVramBudget(effectiveQuant).totalVramGb : 0;
   const required =
     tier && Number.isFinite(tier.headroom_gb) && tierTotal > 0
       ? Math.max(0, Math.round((tierTotal - tier.headroom_gb) * 100) / 100)
-      : estimate?.required_vram_gb ?? 0;
-  return { required, block, allowForceOverride: !block, diskLimitGb: null as number | null };
+      : estimate?.required_vram_gb ?? fallbackBasaltVram;
+  return { required, block, allowForceOverride: basaltHardBlock ? false : !block, diskLimitGb: null as number | null };
 }
 
 /** 计算「去抢大卡」传入抢卡页的最低物理显存门槛（统一按空卡 92% 安全线折算，与后端空卡放行口径一致） */
@@ -662,6 +986,8 @@ export const QUANT_LABELS: Record<string, string> = {
   bf16: "原版无损 BF16（高精度推荐大卡）",
   bf16_nvfp4_kv: "BF16 权重 + NVFP4 缓存（G4 长上下文）",
   nvfp4: "原生四比特 NVFP4（G4 Blackwell 硬件满血加速）",
+  NVFP4: "NVFP4 极速四比特（Basalt G4 · 32.02 GiB · 内置 PLE+视觉+DFlash2）",
+  MXFP8: "MXFP8 准无损八比特（Basalt G4 · 57.62 GiB · 内置 PLE+视觉+DFlash2）",
   fp16: "半精度 FP16（通用加速）",
   fp8: "八比特 FP8（显存减半接近无损）",
   int8: "八比特 INT8（节省显存）",
@@ -673,18 +999,23 @@ export const QUANT_LABELS: Record<string, string> = {
   Q4_K_M: "Q4_K_M 均衡档（性价比最佳推荐）",
   Q4_K_S: "Q4_K_S 轻省四比特档（更省显存）",
   Q4_K_XL: "Q4_K_XL 动态高精度四比特档",
-  "UD-Q4_K_XL": "UD-Q4_K_XL 动态高精度四比特档",
+  "UD-Q2_K_XL": "UD-Q2_K_XL 动态二比特极致压缩档（Unsloth UD v3.5 · PLE 卸载 10.73 GiB）",
+  "UD-Q3_K_XL": "UD-Q3_K_XL 动态三比特 L4 主力档（Unsloth UD v3.5 · PLE 卸载 10.73 GiB）",
+  "UD-Q4_K_XL": "UD-Q4_K_XL 动态高精度四比特档（Unsloth UD v3.5 · PLE 卸载 10.73 GiB）",
   "INT4-Q4_K": "INT4-Q4_K 官方量化主权重（Meta 三件套）",
   IQ4_NL: "IQ4_NL 非线性四比特档（24G L4 专配）",
   MXFP4: "MXFP4 微缩放四比特档（低显存高速）",
   "LayerFit-IQ4_NL": "LayerFit-IQ4_NL 逐层校准四比特档",
-  "UD-IQ4_XS": "UD-IQ4_XS 动态极省四比特档",
+  "UD-IQ4_XS": "UD-IQ4_XS 动态极省四比特档（Unsloth UD v3.5 · PLE 卸载 10.73 GiB）",
   Q5_K: "Q5_K 高质量五比特均衡档",
   Q5_K_M: "Q5_K_M 高质量五比特档",
   Q5_K_S: "Q5_K_S 轻省五比特档",
+  "UD-Q5_K_XL": "UD-Q5_K_XL 动态五比特高保真档（Unsloth UD v3.5 · PLE 卸载 14.31 GiB）",
   Q6_K: "Q6_K 近无损六比特高保真档",
+  "UD-Q6_K": "UD-Q6_K 动态六比特近无损档（Strata q4_lite 推荐 · PLE 卸载 20.27 GiB）",
   "UD-Q5_K_M": "UD-Q5_K_M 动态五比特质量档",
-  "UD-Q6_K_XL": "UD-Q6_K_XL 动态六比特近无损档",
+  "UD-Q6_K_XL": "UD-Q6_K_XL 动态六比特近无损加强档（Unsloth UD v3.5 · PLE 卸载 20.27 GiB）",
+  "UD-Q8_K_XL": "UD-Q8_K_XL 动态八比特旗舰近无损档（Unsloth UD v3.5 · PLE 卸载 20.27 GiB）",
   Q8_0: "Q8_0 八比特近无损档",
   IQ4_XS: "IQ4_XS 极限省显存档",
   Q3_K_XL: "Q3_K_XL 动态三比特高省显存档",
@@ -772,6 +1103,7 @@ export function formatCompactQuantTag(raw?: string | null): string {
   const lower = clean.toLowerCase();
   if (lower === "bf16") return "BF16";
   if (lower === "nvfp4") return "NVFP4";
+  if (lower === "mxfp8") return "MXFP8";
   if (lower === "fp16") return "FP16";
   if (lower === "fp8") return "FP8";
   if (lower === "int8") return "INT8";
@@ -847,10 +1179,32 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
   },
   kv_cache_type: {
     q8_0: "Q8_0 八比特键值缓存（推荐均衡）",
+    q8_0_q4_0: "Q8_0+Q4_0 混合键值缓存（L4 长上下文推荐）",
     int8: "INT8 八比特键值缓存（长上下文推荐）",
+    nvfp4: "NVFP4 四比特键值缓存（Blackwell 极限省显存）",
     q4_0: "Q4_0 四比特键值缓存（极限省显存）",
     fp16: "FP16 半精度键值缓存（原精度）",
     auto: "自动选择键值缓存精度"
+  },
+  basalt_variant: {
+    NVFP4: "NVFP4 极速四比特（32.02 GiB · 内置 PLE+视觉+DFlash2）",
+    MXFP8: "MXFP8 准无损八比特（57.62 GiB · 内置 PLE+视觉+DFlash2）"
+  },
+  basalt_drafter: {
+    dflash2: "DFlash 2 投机草稿（默认推荐 · 无损极速提速）",
+    dmtp: "DMTP 混合投机（MTP 首词 + DFlash 2 后续 · 单卡最高速）",
+    mtp: "MTP 原生多词元预测草稿（稳态提速）",
+    off: "关闭投机草稿（spec=0 · 裸跑原速）"
+  },
+  basalt_ple_io: {
+    ram: "主机内存常驻（ram · 默认推荐，零额外显存与盘 I/O）",
+    direct: "SSD 裸盘直读（direct · 4KiB 按需直读，零主机内存占用）"
+  },
+  parallel_slots: {
+    "1": "1 路（单路独享最低显存）",
+    "2": "2 路（轻量并发槽位）",
+    "4": "4 路（G4 推荐并发槽位）",
+    "8": "8 路（高并发槽位）"
   },
   flashinfer_autotune: {
     fast_start: "极速冷启动（跳过核函数自调优 · 默认）",
@@ -991,8 +1345,8 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
 export function formatAdvancedOptionLabel(key: string, opt: string): string {
   const byKey = ADVANCED_OPTION_LABELS[key];
   if (byKey && byKey[opt]) return byKey[opt];
-  if ((key === "quant_tag" || key === "quantization") && QUANT_LABELS[opt]) return QUANT_LABELS[opt];
-  if (key === "max_num_seqs" && /^\d+$/.test(opt.trim())) return `${opt.trim()} 路并发`;
+  if ((key === "quant_tag" || key === "quantization" || key === "basalt_variant") && QUANT_LABELS[opt]) return QUANT_LABELS[opt];
+  if ((key === "max_num_seqs" || key === "parallel_slots") && /^\d+$/.test(opt.trim())) return `${opt.trim()} 路并发`;
   return opt;
 }
 
@@ -2031,6 +2385,7 @@ export function matchesRecipeGpuTier(
   const gpu = (recipe.default_gpu || "").toUpperCase();
   const fraction = VRAM_SAFE_FRACTION;
   const strata = isStrataRecipe(recipe);
+  const basalt = isBasaltRecipe(recipe);
   const ramBounds = recipeRamBounds(recipe);
   const floorRamGb = ramBounds.supportsLowRam ? ramBounds.minRamGb : ramBounds.estimatedRamGb;
   const tierRamCap = (typicalRamGb: number) =>
@@ -2041,6 +2396,11 @@ export function matchesRecipeGpuTier(
   const a10040Limit = 39.59 * fraction;
   const a10080Limit = 79.15 * fraction;
   const g4Limit = 95.59 * fraction;
+
+  // Basalt 引擎严格限定 NVIDIA Blackwell sm_120 架构，仅匹配 G4 档位
+  if (basalt) {
+    return tier === "g4" && vram <= g4Limit && tierRamCap(170.0);
+  }
 
   if (tier === "t4") {
     if (strata) return false;
@@ -2168,9 +2528,14 @@ export function extractRecipeCapabilityBadges(recipe: {
     return badges;
   }
 
+  if (isBasaltRecipe(recipe)) {
+    pushBadge("Blackwell 原生", "sky");
+    pushBadge("DFlash2 投机", "emerald");
+    return badges;
+  }
   if (isStrataRecipe(recipe)) {
     pushBadge("混合分层", "indigo");
-    if (/(95b|104b|125b|155b|763b|百亿|千亿|稀疏|大专家|nemochonk|qwen3\.8|hy4|ling|deepseek)/i.test(haystack)) {
+    if (/(q4_lite|95b|104b|125b|155b|763b|百亿|千亿|稀疏|大专家|nemochonk|qwen3\.8|qwen4|hy4|ling|deepseek)/i.test(haystack)) {
       pushBadge("稀疏大专家", "sky");
     }
   }

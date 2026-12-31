@@ -9,7 +9,7 @@ import (
 )
 
 // TestS88L4ImageRuntimeGraphsQuantAndLauncher 全量实测 S88 生图运行时引擎改造：
-// 1）57 份内嵌资产行数/LF/BOM 红线与拼装源码 Python AST；
+// 1）60 份内嵌资产行数/LF/BOM 红线与拼装源码 Python AST；
 // 2）全部 13 套无头 ComfyUI 9e2af42e 原生节点图生成器、通用文件映射器与安全启动参数；
 // 3）Diffusers 统一生命周期 _finalize_image_pipeline 全部护栏、/health 透出 l4_runtime_flags 与 ComfyUI 参数转发；
 // 4）embed.go 导出 NEXUS_MM_BASE_REPO / NEXUS_MM_AUX_REPOS / NEXUS_MM_DEFAULT_GUIDANCE_SCALE 与 bash -n 校验。
@@ -19,8 +19,8 @@ func TestS88L4ImageRuntimeGraphsQuantAndLauncher(t *testing.T) {
 		if err != nil {
 			t.Fatalf("读取内嵌资产失败: %v", err)
 		}
-		if len(assets) != 57 {
-			t.Fatalf("预期内嵌资产精确 57 份，实际 %d 份", len(assets))
+		if len(assets) != 60 {
+			t.Fatalf("预期内嵌资产精确 60 份，实际 %d 份", len(assets))
 		}
 		limits := map[string]int{
 			"multimodal_image_quant.py":  450,

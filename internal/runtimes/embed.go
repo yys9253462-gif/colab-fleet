@@ -58,7 +58,7 @@ var (
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
 	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:(?:===|==|>=|<=|!=|~=|(?:\<|\>))[A-Za-z0-9.*+_-]{1,32}(?:,(?:===|==|>=|<=|!=|~=|(?:\<|\>))[A-Za-z0-9.*+_-]{1,32})*)?$`)
 	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
-	safeLogFileRe       = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|strata|custom)_([1-9][0-9]{0,4})\.log$`)
+	safeLogFileRe       = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|strata|basalt|custom)_([1-9][0-9]{0,4})\.log$`)
 	safeIgnoreRe        = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
 	safeParserNameRe    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
 	safeStrataVariantRe = regexp.MustCompile(`^[A-Za-z0-9*?_][A-Za-z0-9._/*?-]{0,95}$`)
@@ -205,7 +205,7 @@ type StrataParams struct {
 	CardStart       time.Time
 	ModelID         string
 	ModelAlias      string
-	Family          string // 白名单：nemochonk | qwen38 | hy4 | ling32 | dsv41
+	Family          string // 白名单：q4_lite | nemochonk | qwen38 | hy4 | ling32 | dsv41
 	Variant         string
 	CompanionRepo   string
 	Port            int
@@ -217,6 +217,24 @@ type StrataParams struct {
 	VisionMode      string // 白名单：off | on
 	MinRAMGB        float64
 	LowRAMMinGB     float64
+	EstimatedDiskGB float64
+	HFEndpoint      string
+	HFToken         string
+}
+
+// BasaltParams 描述渲染锁版本安全 Basalt v0.12.0（NVIDIA Blackwell 专属）无头远端启动脚本所需的强类型参数。
+type BasaltParams struct {
+	CardStart       time.Time
+	ModelID         string
+	ModelAlias      string
+	Variant         string // 白名单：NVFP4 | MXFP8（空串默认 NVFP4）
+	Port            int
+	CtxSize         int    // 默认 131072，合法范围 256..1048576
+	KVCacheType     string // 白名单：""/auto/int8/fp16/nvfp4/k8v4/k8v5/fp8（默认 int8）
+	PLEIO           string // 白名单：""/ram/direct（默认 ram）
+	Drafter         string // 白名单：""/dflash2/dmtp/mtp/off（默认 dflash2）
+	VisionMode      string // 白名单：""/off/dynamic（兼容旧值 on 自动归一化为 dynamic；默认 off）
+	MaxRunning      int    // 默认 4，允许 1..32
 	EstimatedDiskGB float64
 	HFEndpoint      string
 	HFToken         string
@@ -916,9 +934,9 @@ func RenderStrataLauncher(p StrataParams) (string, error) {
 	}
 	family := strings.ToLower(strings.TrimSpace(p.Family))
 	switch family {
-	case "nemochonk", "qwen38", "hy4", "ling32", "dsv41":
+	case "q4_lite", "nemochonk", "qwen38", "hy4", "ling32", "dsv41":
 	default:
-		return "", fmt.Errorf("strata family 仅支持白名单 nemochonk/qwen38/hy4/ling32/dsv41，实际: %q", p.Family)
+		return "", fmt.Errorf("strata family 仅支持白名单 q4_lite/nemochonk/qwen38/hy4/ling32/dsv41，实际: %q", p.Family)
 	}
 	variant, err := SanitizeShellValue(p.Variant, "variant")
 	if err != nil {
@@ -1036,6 +1054,126 @@ func RenderStrataLauncher(p StrataParams) (string, error) {
 		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
 	)
 	return r.Replace(mustReadAsset("strata_launcher.sh")) + "\n", nil
+}
+
+// RenderBasaltLauncher 渲染锁版本受审 Basalt v0.12.0（Blackwell 专属）无头安全部署启动脚本。
+func RenderBasaltLauncher(p BasaltParams) (string, error) {
+	modelID, err := sanitizeArgToken(p.ModelID, "model_id")
+	if err != nil || modelID == "" {
+		return "", fmt.Errorf("model_id 非法或为空: %v", err)
+	}
+	modelAlias := modelID
+	if strings.TrimSpace(p.ModelAlias) != "" {
+		modelAlias, err = sanitizeArgToken(p.ModelAlias, "model_alias")
+		if err != nil || strings.Contains(modelAlias, ",") {
+			return "", fmt.Errorf("model_alias 含非法字符或逗号: %q", p.ModelAlias)
+		}
+	}
+	variant := strings.ToUpper(strings.TrimSpace(p.Variant))
+	if variant == "" {
+		variant = "NVFP4"
+	}
+	switch variant {
+	case "NVFP4", "MXFP8":
+	default:
+		return "", fmt.Errorf("basalt variant 仅支持白名单 NVFP4/MXFP8，实际: %q", p.Variant)
+	}
+	port := p.Port
+	if port == 0 {
+		port = 8000
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("basalt 监听端口越界（允许 1..65535）: %d", port)
+	}
+	ctxSize := p.CtxSize
+	if ctxSize <= 0 {
+		ctxSize = 131072
+	}
+	if ctxSize < 256 || ctxSize > 1048576 {
+		return "", fmt.Errorf("basalt ctx_size 越界（允许 256..1048576）: %d", ctxSize)
+	}
+	kvCacheType := strings.ToLower(strings.TrimSpace(p.KVCacheType))
+	if kvCacheType == "" || kvCacheType == "auto" {
+		kvCacheType = "int8"
+	}
+	switch kvCacheType {
+	case "int8", "fp16", "nvfp4", "k8v4", "k8v5", "fp8":
+	default:
+		return "", fmt.Errorf("basalt kv_cache_type 不在白名单内（允许 int8/fp16/nvfp4/k8v4/k8v5/fp8）: %q", p.KVCacheType)
+	}
+	pleIO := strings.ToLower(strings.TrimSpace(p.PLEIO))
+	if pleIO == "" {
+		pleIO = "ram"
+	}
+	switch pleIO {
+	case "ram", "direct":
+	default:
+		return "", fmt.Errorf("basalt ple_io 仅支持 ram/direct，实际: %q", p.PLEIO)
+	}
+	drafter := strings.ToLower(strings.TrimSpace(p.Drafter))
+	if drafter == "" {
+		drafter = "dflash2"
+	}
+	switch drafter {
+	case "dflash2", "dmtp", "mtp", "off":
+	default:
+		return "", fmt.Errorf("basalt drafter 仅支持 dflash2/dmtp/mtp/off，实际: %q", p.Drafter)
+	}
+	visionMode := strings.ToLower(strings.TrimSpace(p.VisionMode))
+	if visionMode == "" {
+		visionMode = "off"
+	}
+	if visionMode == "on" {
+		visionMode = "dynamic"
+	}
+	switch visionMode {
+	case "off", "dynamic":
+	default:
+		return "", fmt.Errorf("basalt vision_mode 仅支持 off/dynamic，实际: %q", p.VisionMode)
+	}
+	maxRunning := p.MaxRunning
+	if maxRunning == 0 {
+		maxRunning = 4
+	}
+	if maxRunning < 1 || maxRunning > 32 {
+		return "", fmt.Errorf("basalt max_running 越界（允许 1..32）: %d", maxRunning)
+	}
+	if !(p.EstimatedDiskGB >= 0 && p.EstimatedDiskGB <= 100000) {
+		return "", fmt.Errorf("basalt 参数 estimated_disk_gb 越界或非有限数值: %v", p.EstimatedDiskGB)
+	}
+	hfEndpoint, err := SanitizeHTTPSURL(p.HFEndpoint)
+	if err != nil {
+		return "", err
+	}
+	hfToken, err := SanitizeShellValue(p.HFToken, "hf_token")
+	if err != nil {
+		return "", err
+	}
+	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
+	if err != nil {
+		return "", err
+	}
+	withHFRetry := strings.NewReplacer("# __NEXUS_HF_RETRY__", mustReadAsset("vllm_hf_retry.py"))
+	r := strings.NewReplacer(
+		"{{MODEL_ID}}", modelID,
+		"{{MODEL_ALIAS}}", modelAlias,
+		"{{VARIANT}}", variant,
+		"{{PORT}}", strconv.Itoa(port),
+		"{{CTX_SIZE}}", strconv.Itoa(ctxSize),
+		"{{KV_CACHE_TYPE}}", kvCacheType,
+		"{{PLE_IO}}", pleIO,
+		"{{DRAFTER}}", drafter,
+		"{{VISION_MODE}}", visionMode,
+		"{{MAX_RUNNING}}", strconv.Itoa(maxRunning),
+		"{{REQUIRED_DISK_GB}}", formatDiskGB(p.EstimatedDiskGB),
+		"{{HF_ENDPOINT}}", hfEndpoint,
+		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
+		"{{BASALT_INSTALLER_PY}}", mustReadAsset("basalt_installer.py"),
+		"{{BASALT_RESOLVER_PY}}", withHFRetry.Replace(mustReadAsset("basalt_resolver.py")),
+		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+		"{{DISK_RECLAIM_BLOCK}}", mustReadAsset("disk_reclaim.sh"),
+	)
+	return r.Replace(mustReadAsset("basalt_launcher.sh")) + "\n", nil
 }
 
 // RenderMultimodalLauncher 渲染图像/音画视频/语音与音乐多模态推理服务安全启动脚本。
@@ -1197,7 +1335,7 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 		}
 	}
 	speedEngine := p.SpeedEngine
-	if (speedEngine != "llama-server" && speedEngine != "vllm" && speedEngine != "strata") || len(p.SpeedModel) == 0 || len(p.SpeedModel) > 512 {
+	if (speedEngine != "llama-server" && speedEngine != "vllm" && speedEngine != "strata" && speedEngine != "strata-q4-lite" && speedEngine != "basalt") || len(p.SpeedModel) == 0 || len(p.SpeedModel) > 512 {
 		speedEngine = ""
 	}
 	speedModel := ""
