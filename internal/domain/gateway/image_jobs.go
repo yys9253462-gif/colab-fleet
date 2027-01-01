@@ -177,13 +177,14 @@ func (st *imageFileStore) evictOldestLocked() {
 
 // cachedImageResult 记录相同确定性生图参数（携带 seed）的短期复用结果。
 type cachedImageResult struct {
-	key        string
-	body       []byte
-	nodeID     string
-	mode       string
-	delivery   string
-	createdAt  time.Time
-	lastUsedAt time.Time
+	key         string
+	body        []byte
+	contentType string
+	nodeID      string
+	mode        string
+	delivery    string
+	createdAt   time.Time
+	lastUsedAt  time.Time
 }
 
 type imageResultCache struct {
@@ -363,6 +364,45 @@ func (s *Service) getImageCache(key string) (*cachedImageResult, bool) {
 	return hit, true
 }
 
+// storeRawRasterAsFileURLJSON 校验上游返回的原始安全栅格图二进制（PNG/JPEG/WebP/GIF），
+// 存入受限本地文件缓存并构造标准 JSON 文件链接包裹（/v1/images/files/...），供同步与异步生图路径共用。
+func (s *Service) storeRawRasterAsFileURLJSON(rawBody []byte, respCT string) ([]byte, string, string) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		return nil, "invalid_image_artifact", "上游返回了空的图像生成响应"
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(respCT, ";", 2)[0]))
+	if isForbiddenMarkupMIME(mediaType) {
+		return nil, "invalid_image_artifact", "上游返回了被禁止的可执行标记文档类型"
+	}
+	if looksLikeExecutableMarkup(trimmed) {
+		return nil, "invalid_image_artifact", "上游返回的裸响应内容包含被禁止的标记文档"
+	}
+	if mediaType != "" && mediaType != "application/octet-stream" && !isSafeMediaMIME(mediaType, "image") {
+		return nil, "invalid_image_artifact", "上游返回的裸图像 Content-Type 不在安全白名单内"
+	}
+	if _, _, ok := detectSafeRasterFormat(rawBody); !ok {
+		return nil, "invalid_image_artifact", "上游返回的裸图像字节未通过安全栅格格式校验"
+	}
+	fname, storedMIME, err := s.imageFiles.put(rawBody)
+	if err != nil {
+		return nil, "image_file_store_failed", "生成图像落盘至文件缓存失败：" + err.Error()
+	}
+	wrapped, err := json.Marshal(map[string]any{
+		"created": time.Now().Unix(),
+		"data": []any{
+			map[string]any{
+				"url":       "/v1/images/files/" + fname,
+				"mime_type": storedMIME,
+			},
+		},
+	})
+	if err != nil {
+		return nil, "image_result_encode_failed", "构造图像文件链接响应失败"
+	}
+	return wrapped, "", ""
+}
+
 // normalizeAsyncImageResult 在异步生图发布终态前，将上游合法 JSON 或安全裸栅格图二进制
 // 统一规范化为可序列化的标准 JSON 信封：
 // - delivery=file_url：裸图与内联 b64_json/data:image 均写入受限文件缓存并返回有效 /v1/images/files/<name> 链接；
@@ -380,6 +420,9 @@ func (s *Service) normalizeAsyncImageResult(rawBody []byte, respCT, delivery str
 
 	// 场景一：上游直接返回安全裸栅格图二进制流（如 image/png）
 	if trimmed[0] != '{' {
+		if delivery == "file_url" {
+			return s.storeRawRasterAsFileURLJSON(rawBody, respCT)
+		}
 		if looksLikeExecutableMarkup(trimmed) {
 			return nil, "invalid_image_artifact", "上游返回的裸响应内容包含被禁止的标记文档"
 		}
@@ -389,25 +432,6 @@ func (s *Service) normalizeAsyncImageResult(rawBody []byte, respCT, delivery str
 		_, mime, ok := detectSafeRasterFormat(rawBody)
 		if !ok {
 			return nil, "invalid_image_artifact", "上游返回的裸图像字节未通过安全栅格格式校验"
-		}
-		if delivery == "file_url" {
-			fname, storedMIME, err := s.imageFiles.put(rawBody)
-			if err != nil {
-				return nil, "image_file_store_failed", "生成图像落盘至文件缓存失败：" + err.Error()
-			}
-			wrapped, err := json.Marshal(map[string]any{
-				"created": time.Now().Unix(),
-				"data": []any{
-					map[string]any{
-						"url":       "/v1/images/files/" + fname,
-						"mime_type": storedMIME,
-					},
-				},
-			})
-			if err != nil {
-				return nil, "image_result_encode_failed", "构造图像文件链接响应失败"
-			}
-			return wrapped, "", ""
 		}
 		wrapped, err := json.Marshal(map[string]any{
 			"created": time.Now().Unix(),
@@ -431,13 +455,37 @@ func (s *Service) normalizeAsyncImageResult(rawBody []byte, respCT, delivery str
 	if delivery != "file_url" {
 		return trimmed, "", ""
 	}
+	out, _, errCode, errMsg := s.normalizeSyncImageToFileURL(trimmed, respCT)
+	if errCode != "" {
+		return nil, errCode, errMsg
+	}
+	return out, "", ""
+}
+
+// normalizeSyncImageToFileURL 将同步生图显式请求 file_url/url 时的上游响应统一规范化为文件链接 JSON：
+// 1）上游返回安全裸栅格图（PNG/JPEG/WebP/GIF）时，复用 storeRawRasterAsFileURLJSON 落盘并包裹为 JSON URL；
+// 2）上游返回 JSON 内联 b64_json / data:image 时，转存至本地文件缓存并替换为 /v1/images/files/...；
+// 3）上游返回 JSON 已有外部 URL 时，保持原样透传（不下载外部链接）；
+// 4）本地文件缓存写入失败时返回明确错误码，绝不静默透传裸图或伪造有效链接。
+func (s *Service) normalizeSyncImageToFileURL(rawBody []byte, respCT string) (out []byte, rewritten bool, errCode, errMsg string) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		return nil, false, "invalid_image_artifact", "上游返回了空的图像生成响应"
+	}
+	if trimmed[0] != '{' {
+		wrapped, code, msg := s.storeRawRasterAsFileURLJSON(rawBody, respCT)
+		if code != "" {
+			return nil, false, code, msg
+		}
+		return wrapped, true, "", ""
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
-		return nil, "invalid_image_artifact", "上游返回的图像 JSON 响应无法解析"
+		return nil, false, "invalid_image_artifact", "上游返回的图像 JSON 响应无法解析"
 	}
 	dataList, ok := doc["data"].([]any)
 	if !ok || len(dataList) == 0 {
-		return nil, "invalid_image_artifact", "上游返回的图像 JSON 缺少有效 data 条目"
+		return nil, false, "invalid_image_artifact", "上游返回的图像 JSON 缺少有效 data 条目"
 	}
 	sawInline := false
 	rewrittenAny := false
@@ -483,69 +531,27 @@ func (s *Service) normalizeAsyncImageResult(rawBody []byte, respCT, delivery str
 		rewrittenAny = true
 	}
 	if storeFailed && !rewrittenAny {
-		errMsg := "生成图像转存至文件缓存失败"
+		msg := "生成图像转存至文件缓存失败"
 		if firstStoreErr != nil {
-			errMsg += "：" + firstStoreErr.Error()
+			msg += "：" + firstStoreErr.Error()
 		}
-		return nil, "image_file_store_failed", errMsg
+		return nil, false, "image_file_store_failed", msg
 	}
 	if sawInline && rewrittenAny {
 		doc["data"] = dataList
-		out, err := json.Marshal(doc)
+		encoded, err := json.Marshal(doc)
 		if err != nil {
-			return nil, "image_result_encode_failed", "序列化图像文件链接结果失败"
+			return nil, false, "image_result_encode_failed", "序列化图像文件链接结果失败"
 		}
-		return out, "", ""
+		return encoded, true, "", ""
 	}
-	return trimmed, "", ""
+	return trimmed, false, "", ""
 }
 
-// rewriteImageBodyToFileURLs 将上游生图响应中的 base64 图像转存至安全文件缓存并替换为轻量文件链接。
+// rewriteImageBodyToFileURLs 将上游生图响应中的 base64 图像或安全裸栅格图转存至安全文件缓存并替换为轻量文件链接。
 func (s *Service) rewriteImageBodyToFileURLs(rawBody []byte) ([]byte, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(rawBody, &doc); err != nil {
-		return rawBody, false
-	}
-	dataList, ok := doc["data"].([]any)
-	if !ok || len(dataList) == 0 {
-		return rawBody, false
-	}
-	rewrittenAny := false
-	for idx, item := range dataList {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		var b64Raw string
-		if sVal, ok := m["b64_json"].(string); ok && strings.TrimSpace(sVal) != "" {
-			b64Raw = strings.TrimSpace(sVal)
-		} else if uVal, ok := m["url"].(string); ok && strings.HasPrefix(strings.ToLower(strings.TrimSpace(uVal)), "data:image/") {
-			if _, after, found := strings.Cut(uVal, ","); found {
-				b64Raw = strings.TrimSpace(after)
-			}
-		}
-		if b64Raw == "" {
-			continue
-		}
-		decoded, err := base64.StdEncoding.DecodeString(b64Raw)
-		if err != nil {
-			continue
-		}
-		fname, _, err := s.imageFiles.put(decoded)
-		if err != nil {
-			continue
-		}
-		m["url"] = "/v1/images/files/" + fname
-		delete(m, "b64_json")
-		dataList[idx] = m
-		rewrittenAny = true
-	}
-	if !rewrittenAny {
-		return rawBody, false
-	}
-	doc["data"] = dataList
-	out, err := json.Marshal(doc)
-	if err != nil {
+	out, rewritten, errCode, _ := s.normalizeSyncImageToFileURL(rawBody, "")
+	if errCode != "" || !rewritten {
 		return rawBody, false
 	}
 	return out, true
@@ -1257,7 +1263,7 @@ func (m *imageJobManager) runClaimedJob(j *imageJobRecord, runCtx context.Contex
 	if committed && out.cacheKey != "" {
 		j.mu.Lock()
 		canCache := j.status == "completed" && len(j.resultBody) > 0
-		cachedEntry := cachedImageResult{body: j.resultBody, nodeID: j.nodeID, mode: string(j.mode), delivery: j.delivery}
+		cachedEntry := cachedImageResult{body: j.resultBody, contentType: "application/json; charset=utf-8", nodeID: j.nodeID, mode: string(j.mode), delivery: j.delivery}
 		j.mu.Unlock()
 		if canCache {
 			m.svc.imageCache.put(out.cacheKey, cachedEntry)

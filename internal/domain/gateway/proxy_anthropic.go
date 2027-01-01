@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -38,6 +39,7 @@ type anthropicTranslationResult struct {
 	orderedToolNames    []string
 	toolSchemas         map[string]map[string]any
 	zeroParamTools      map[string]struct{}
+	stopSequences       []string
 	toolChoiceMode      string // auto / none / required / named / ""
 	forcedToolName      string
 	forbidAllTools      bool
@@ -185,7 +187,9 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	var lastErr error
 	var lastNodeID string
+	lastLoggedModel := modelName
 	var lastUpErr *UpstreamStatusError
+	var lastUpErrOrigin error
 	attempted := 0
 	skippedByCircuit := 0
 	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
@@ -217,6 +221,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		lastLoggedModel = canonicalLoggedModelName(target.ModelName, modelName)
 		attemptStarted := time.Now()
 		if isStream {
 			var halfOpenConfirmed atomic.Bool
@@ -325,27 +330,33 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			if callErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
 				s.recordDeploymentSuccess(depKey)
-				thinking, text, toolUses, stopReason, hasMalformedTool := extractOpenAIAssistantPartsChecked(oaiResp, activeMeta)
-				if hasMalformedTool {
+				parts := extractOpenAIAssistantPartsDetailed(oaiResp, activeMeta)
+				if parts.hasMalformedTool {
 					errMsg := "上游返回的工具调用参数不是完整合法的 JSON 对象或缺少必填参数"
+					pTok, cTok := reportedUnaryChatUsage(oaiResp)
 					s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-						Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+						Protocol: "anthropic", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 						RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
+						PromptTokens: pTok, CompletionTokens: cTok,
+						timings:   engineTimings(target.DeploymentID, oaiResp),
 						LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 					})
 					setGatewayAttemptHeaders(w, target.NodeID, mode)
 					writeAnthropicErrorWithCode(w, http.StatusBadGateway, errMsg, "invalid_upstream_tool_call")
 					return
 				}
-				pTok, cTok := unaryChatUsage(activePayload, oaiResp)
-				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
+				usageDetail := unaryChatUsageDetailed(activePayload, oaiResp)
+				s.writeAnthropicUnaryDetailed(w, r, key, target, strategy, modelName, parts.thinking, parts.text, parts.toolUses, parts.stopReason, parts.stopSequence, usageDetail.PromptTokens, usageDetail.CompletionTokens, usageDetail.Cache, false, started, engineTimings(target.DeploymentID, oaiResp))
 				return
 			}
 			lastErr = callErr
 		}
 
+		obsP, obsC := extractObservedUsageFromError(lastErr)
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: mode,
+			Protocol: "anthropic", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
+			RoutingStrategy: strategy, Mode: mode,
+			PromptTokens: obsP, CompletionTokens: obsC,
 		}) {
 			s.releaseCircuitProbe(cbTok)
 			return
@@ -355,6 +366,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
 			lastUpErr = upErr
+			lastUpErrOrigin = lastErr
 			if upErr.ShouldTripDeployment {
 				s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
 				if upErr.ShouldFailover && hasMoreTargets {
@@ -365,16 +377,20 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 					continue
 				}
 			}
+			formattedMsg := formatAnthropicUpstreamErrorMessage(upErr)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: "anthropic", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: mode,
-				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
+				PromptTokens: obsP, CompletionTokens: obsC,
+				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: formattedMsg,
 			})
 			setGatewayAttemptHeaders(w, target.NodeID, mode)
-			writeAnthropicErrorWithCode(w, upErr.StatusCode, upErr.Message, upErr.ErrorCode)
+			applyUpstreamRetryAfterHeader(w, upErr.StatusCode, lastErr)
+			writeAnthropicErrorWithCode(w, upErr.StatusCode, formattedMsg, upErr.ErrorCode)
 			return
 		}
 		lastUpErr = nil
+		lastUpErrOrigin = nil
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
 
@@ -390,13 +406,17 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 
 	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
+		obsP, obsC := extractObservedUsageFromError(lastUpErrOrigin)
+		formattedMsg := formatAnthropicUpstreamErrorMessage(lastUpErr)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "anthropic", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			Protocol: "anthropic", Model: lastLoggedModel, NodeID: lastNodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: mode,
-			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
+			PromptTokens: obsP, CompletionTokens: obsC,
+			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: formattedMsg,
 		})
 		setGatewayAttemptHeaders(w, lastNodeID, mode)
-		writeAnthropicErrorWithCode(w, lastUpErr.StatusCode, lastUpErr.Message, lastUpErr.ErrorCode)
+		applyUpstreamRetryAfterHeader(w, lastUpErr.StatusCode, lastUpErrOrigin)
+		writeAnthropicErrorWithCode(w, lastUpErr.StatusCode, formattedMsg, lastUpErr.ErrorCode)
 		return
 	}
 
@@ -405,12 +425,30 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		errMsg = lastErr.Error()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "anthropic", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+		Protocol: "anthropic", Model: lastLoggedModel, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	setGatewayAttemptHeaders(w, lastNodeID, mode)
 	writeAnthropicErrorWithCode(w, http.StatusBadGateway, errMsg, "upstream_unavailable")
+}
+
+// formatAnthropicUpstreamErrorMessage 为克劳德接口组装保留客户端可恢复语义的上游错误消息。
+// 仅当上游确实提供可信原始上下文/预算数字时，才在前缀附带标准可恢复短语，绝不伪造未知数字或误标纯输出上限超限。
+func formatAnthropicUpstreamErrorMessage(upErr *UpstreamStatusError) string {
+	if upErr == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(upErr.Message)
+	if hint := strings.TrimSpace(upErr.ContextOverflow.AnthropicRecoveryHint()); hint != "" {
+		if msg == "" {
+			return hint
+		}
+		if !strings.Contains(strings.ToLower(msg), strings.ToLower(hint)) {
+			return hint + "（" + msg + "）"
+		}
+	}
+	return msg
 }
 
 func writeAnthropicError(w http.ResponseWriter, statusCode int, message string) {
@@ -499,8 +537,311 @@ func appendSystemInstructionToOpenAIMessages(msgs []any, instruction string) []a
 	return out
 }
 
+// parseStrictAnthropicInt 严格解析 Anthropic 请求中的整数字段，拒绝非整数、小数、字符串数字与布尔值。
+func parseStrictAnthropicInt(raw any) (int64, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < float64(math.MinInt64) || v > float64(math.MaxInt64) {
+			return 0, false
+		}
+		return int64(v), true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt64) && f <= float64(math.MaxInt64) {
+			return int64(f), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// cloneJSONValue 递归深拷贝 JSON 映射与切片，确保转换后的结构化输出 schema 与调用方原请求相互隔离。
+func cloneJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = cloneJSONValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = cloneJSONValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// validateAnthropicCompactionUnsupported 显式拦截 Anthropic 服务端上下文压缩参数与历史 compaction 摘要块，
+// 避免在翻译为 OpenAI 对话载荷时被静默丢弃并退化为空助手消息。
+func validateAnthropicCompactionUnsupported(in map[string]any) error {
+	if rawCM, exists := in["context_management"]; exists && rawCM != nil {
+		cm, ok := rawCM.(map[string]any)
+		if !ok {
+			return &anthropicRequestError{
+				code:    "unsupported_compaction",
+				message: "字段 context_management 格式非法，当前网关不支持 Anthropic 服务端上下文压缩（compaction）",
+			}
+		}
+		for k, v := range cm {
+			if v == nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "edits") {
+				if edits, okEdits := v.([]any); okEdits {
+					if len(edits) == 0 {
+						continue
+					}
+				}
+				return &anthropicRequestError{
+					code:    "unsupported_compaction",
+					message: "当前网关不支持 Anthropic 服务端上下文压缩（context_management.edits），请移除该参数或由客户端以普通 text 摘要发送",
+				}
+			}
+			return &anthropicRequestError{
+				code:    "unsupported_compaction",
+				message: "当前网关不支持 Anthropic 服务端上下文压缩（context_management），请移除该参数",
+			}
+		}
+	}
+	if rawMsgs, ok := in["messages"].([]any); ok {
+		for _, item := range rawMsgs {
+			mm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			blocks, ok := mm["content"].([]any)
+			if !ok {
+				continue
+			}
+			for _, b := range blocks {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(anthropicStringField(bm, "type")), "compaction") {
+					return &anthropicRequestError{
+						code:    "unsupported_compaction",
+						message: "当前网关不支持 Anthropic 服务端上下文压缩摘要块（type=compaction），请将摘要以普通 text 文本块传递",
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// extractAnthropicStopSequences 提取请求声明的自定义停止序列，保留原样字符（含换行与空格）供响应侧精确比对。
+func extractAnthropicStopSequences(raw any) []string {
+	switch seq := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(seq))
+		for _, s := range seq {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(seq))
+		for _, item := range seq {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// normalizeAnthropicEffortForModel 校验 Anthropic output_config.effort 并按目标模型族归一化为上游可接受档位。
+func normalizeAnthropicEffortForModel(rawEffort, model string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(rawEffort)) {
+	case "low":
+		return "low", true
+	case "medium":
+		return "medium", true
+	case "high":
+		return "high", true
+	case "xhigh", "max":
+		if isGPTOSSModel(model) {
+			return "high", true
+		}
+		return "xhigh", true
+	default:
+		return "", false
+	}
+}
+
+// parseAnthropicOutputConfig 解析并校验 Anthropic 顶层 output_config（含 format 结构化输出与 effort 推理力度档位）。
+func parseAnthropicOutputConfig(in map[string]any, modelName string) (responseFormat map[string]any, effort string, hasEffort bool, err error) {
+	rawOC, exists := in["output_config"]
+	if !exists || rawOC == nil {
+		return nil, "", false, nil
+	}
+	oc, ok := rawOC.(map[string]any)
+	if !ok {
+		return nil, "", false, &anthropicRequestError{
+			code:    "invalid_output_config",
+			message: "字段 output_config 必须为 JSON 对象",
+		}
+	}
+	if rawFmt, hasFmt := oc["format"]; hasFmt && rawFmt != nil {
+		fmtMap, ok := rawFmt.(map[string]any)
+		if !ok {
+			return nil, "", false, &anthropicRequestError{
+				code:    "invalid_output_format",
+				message: "字段 output_config.format 必须为 JSON 对象",
+			}
+		}
+		fmtType := strings.ToLower(strings.TrimSpace(anthropicStringField(fmtMap, "type")))
+		switch fmtType {
+		case "json_schema":
+			schemaMap, ok := fmtMap["schema"].(map[string]any)
+			if !ok || len(schemaMap) == 0 {
+				return nil, "", false, &anthropicRequestError{
+					code:    "invalid_output_format",
+					message: "output_config.format.type 为 json_schema 时必须提供非空的 schema 对象",
+				}
+			}
+			schemaName := strings.TrimSpace(anthropicStringField(fmtMap, "name"))
+			if schemaName == "" {
+				schemaName = "anthropic_output"
+			}
+			jsonSchemaObj := map[string]any{
+				"name":   schemaName,
+				"schema": cloneJSONValue(schemaMap),
+				"strict": true,
+			}
+			if desc := strings.TrimSpace(anthropicStringField(fmtMap, "description")); desc != "" {
+				jsonSchemaObj["description"] = desc
+			}
+			responseFormat = map[string]any{
+				"type":        "json_schema",
+				"json_schema": jsonSchemaObj,
+			}
+		default:
+			return nil, "", false, &anthropicRequestError{
+				code:    "unsupported_output_format",
+				message: fmt.Sprintf("当前网关不支持 output_config.format.type=%q（仅支持 json_schema）", fmtType),
+			}
+		}
+	}
+	if rawEff, hasEff := oc["effort"]; hasEff && rawEff != nil {
+		effStr, ok := rawEff.(string)
+		if !ok {
+			return nil, "", false, &anthropicRequestError{
+				code:    "invalid_effort",
+				message: "字段 output_config.effort 必须为字符串类型",
+			}
+		}
+		normEff, valid := normalizeAnthropicEffortForModel(effStr, modelName)
+		if !valid {
+			return nil, "", false, &anthropicRequestError{
+				code:    "invalid_effort",
+				message: fmt.Sprintf("字段 output_config.effort 取值不受支持：%q（仅支持 low、medium、high、xhigh、max）", effStr),
+			}
+		}
+		effort = normEff
+		hasEffort = true
+	}
+	return responseFormat, effort, hasEffort, nil
+}
+
+type anthropicMergedMessage struct {
+	role       string
+	rawContent any
+	merged     bool
+}
+
+func anthropicContentToBlocks(raw any) []any {
+	switch v := raw.(type) {
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []any{map[string]any{"type": "text", "text": v}}
+	case []any:
+		out := make([]any, len(v))
+		copy(out, v)
+		return out
+	default:
+		return nil
+	}
+}
+
+// mergeAdjacentAnthropicMessages 按 Anthropic Messages 协议将相邻同角色消息合并为同一逻辑轮次，
+// 保留原顺序与全部内容块（text/thinking/image/tool_use/tool_result），避免相邻 assistant 工具调用被错误拆轮并伪造取消占位。
+func mergeAdjacentAnthropicMessages(rawMsgs []any) []anthropicMergedMessage {
+	merged := make([]anthropicMergedMessage, 0, len(rawMsgs))
+	for _, item := range rawMsgs {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := strings.TrimSpace(anthropicStringField(mm, "role"))
+		if len(merged) > 0 && role != "" && strings.EqualFold(merged[len(merged)-1].role, role) {
+			prev := &merged[len(merged)-1]
+			var combined []any
+			if prev.merged {
+				combined, _ = prev.rawContent.([]any)
+			} else {
+				combined = anthropicContentToBlocks(prev.rawContent)
+			}
+			combined = append(combined, anthropicContentToBlocks(mm["content"])...)
+			prev.rawContent = combined
+			prev.merged = true
+			continue
+		}
+		merged = append(merged, anthropicMergedMessage{
+			role:       role,
+			rawContent: mm["content"],
+		})
+	}
+	return merged
+}
+
 func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultImages bool) (anthropicTranslationResult, error) {
 	res := anthropicTranslationResult{}
+	if err := validateAnthropicCompactionUnsupported(in); err != nil {
+		return res, err
+	}
+	if rawMT, exists := in["max_tokens"]; exists && rawMT != nil {
+		mt, ok := parseStrictAnthropicInt(rawMT)
+		if !ok {
+			return res, &anthropicRequestError{code: "invalid_max_tokens", message: "字段 max_tokens 必须为正整数"}
+		}
+		if mt == 0 {
+			return res, &anthropicRequestError{
+				code:    "unsupported_cache_prewarm",
+				message: "当前网关不支持 Anthropic 零输出缓存预热（max_tokens=0），请传入大于 0 的 max_tokens",
+			}
+		}
+		if mt < 0 {
+			return res, &anthropicRequestError{code: "invalid_max_tokens", message: "字段 max_tokens 必须大于 0"}
+		}
+	}
+
+	modelName := asString(in["model"])
+	responseFormat, effortVal, hasEffort, ocErr := parseAnthropicOutputConfig(in, modelName)
+	if ocErr != nil {
+		return res, ocErr
+	}
+
 	msgs := make([]any, 0)
 	if sysStr, ok := in["system"].(string); ok && strings.TrimSpace(sysStr) != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": sysStr})
@@ -519,13 +860,8 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 	}
 
 	if rawMsgs, ok := in["messages"].([]any); ok {
-		for _, item := range rawMsgs {
-			mm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := mm["role"].(string)
-			converted, hasToolImg, hasAnyImg := translateAnthropicMessage(role, mm["content"], stripToolResultImages)
+		for _, turn := range mergeAdjacentAnthropicMessages(rawMsgs) {
+			converted, hasToolImg, hasAnyImg := translateAnthropicMessage(turn.role, turn.rawContent, stripToolResultImages)
 			if hasToolImg {
 				res.hasToolResultImages = true
 			}
@@ -551,11 +887,18 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 				if seq, ok := v.([]any); ok && len(seq) == 0 {
 					continue
 				}
+				if seq, ok := v.([]string); ok && len(seq) == 0 {
+					continue
+				}
+				res.stopSequences = extractAnthropicStopSequences(v)
 				out["stop"] = v
 			} else {
 				out[k] = v
 			}
 		}
+	}
+	if responseFormat != nil {
+		out["response_format"] = responseFormat
 	}
 
 	var oaiTools []any
@@ -563,7 +906,12 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 	var toolSchemas map[string]map[string]any
 	var zeroParamTools map[string]struct{}
 	if rawTools, ok := in["tools"].([]any); ok && len(rawTools) > 0 {
-		oaiTools, validToolNames, toolSchemas, zeroParamTools = translateAnthropicTools(rawTools)
+		var toolsErr error
+		oaiTools, validToolNames, toolSchemas, zeroParamTools, toolsErr = translateAnthropicToolsChecked(rawTools)
+		if toolsErr != nil {
+			res.payload = out
+			return res, toolsErr
+		}
 		if len(oaiTools) > 0 {
 			out["tools"] = oaiTools
 			res.allowedToolNames = validToolNames
@@ -625,9 +973,18 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 		res.disableParallel = true
 	}
 
-	// 解析克劳德顶层 thinking 思考开关与预算并映射为 chat_template_kwargs 及 reasoning_budget / reasoning_budget_tokens，
-	// 兼容热调 OverrideClient 优先级与强制工具调用防冲突。
-	if rawThinking, ok := in["thinking"].(map[string]any); ok && rawThinking != nil {
+	// 解析克劳德顶层 thinking（enabled / disabled / adaptive）与 output_config.effort：
+	// 1）disabled 优先级最高，即使同时传入 effort 也保持关闭思考；
+	// 2）enabled 保留固定预算并尊重客户端显式 effort（未传则默认 high）；
+	// 3）adaptive 映射为目标引擎推理投入档位（注：本地开源模型并非原生 Anthropic adaptive 算法，仅按档位适配），
+	//    显式 effort 透传为 reasoning_effort，未传 effort 时默认 high 且受强制工具调用防冲突规则保护；
+	// 4）未知 thinking.type 或 adaptive 混传 budget_tokens 直接返回 400，绝不静默吞掉。
+	if rawThinkingVal, hasThinking := in["thinking"]; hasThinking && rawThinkingVal != nil {
+		rawThinking, ok := rawThinkingVal.(map[string]any)
+		if !ok {
+			res.payload = out
+			return res, &anthropicRequestError{code: "invalid_thinking", message: "字段 thinking 必须为 JSON 对象"}
+		}
 		thinkingType := strings.ToLower(strings.TrimSpace(anthropicStringField(rawThinking, "type")))
 		switch thinkingType {
 		case "disabled":
@@ -645,13 +1002,43 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 					ctk = map[string]any{}
 				}
 				ctk["enable_thinking"] = true
-				ctk["reasoning_effort"] = "high"
+				targetEffort := "high"
+				if hasEffort {
+					targetEffort = effortVal
+					out["reasoning_effort"] = effortVal
+				}
+				ctk["reasoning_effort"] = targetEffort
 				out["chat_template_kwargs"] = ctk
 				if budget, okB := parseOptionalInt(rawThinking["budget_tokens"]); okB && budget > 0 {
 					out["reasoning_budget"] = budget
 					out["reasoning_budget_tokens"] = budget
 				}
 			}
+		case "adaptive":
+			if rawBudget, hasBT := rawThinking["budget_tokens"]; hasBT && rawBudget != nil {
+				res.payload = out
+				return res, &anthropicRequestError{
+					code:    "invalid_thinking",
+					message: "thinking.type 为 adaptive 时不支持同时指定 budget_tokens",
+				}
+			}
+			if !hasForcedToolChoice(out) {
+				if hasEffort {
+					out["reasoning_effort"] = effortVal
+				} else {
+					out["reasoning_effort"] = "high"
+				}
+			}
+		default:
+			res.payload = out
+			return res, &anthropicRequestError{
+				code:    "invalid_thinking",
+				message: fmt.Sprintf("字段 thinking.type 取值不受支持：%q（仅支持 enabled、disabled、adaptive）", thinkingType),
+			}
+		}
+	} else if hasEffort {
+		if !hasForcedToolChoice(out) {
+			out["reasoning_effort"] = effortVal
 		}
 	}
 
@@ -749,6 +1136,11 @@ func normalizeAnthropicToolParametersSchemaWithZeroFlagBudget(raw any, reqBudget
 }
 
 func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[string]map[string]any, map[string]struct{}) {
+	oaiTools, validNames, toolSchemas, zeroParamTools, _ := translateAnthropicToolsChecked(rawTools)
+	return oaiTools, validNames, toolSchemas, zeroParamTools
+}
+
+func translateAnthropicToolsChecked(rawTools []any) ([]any, map[string]struct{}, map[string]map[string]any, map[string]struct{}, error) {
 	oaiTools := make([]any, 0, len(rawTools))
 	validNames := make(map[string]struct{}, len(rawTools))
 	toolSchemas := make(map[string]map[string]any, len(rawTools))
@@ -756,7 +1148,7 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 	nameToPos := make(map[string]int, len(rawTools))
 	reqSchemaBudget := newRequestSchemaExpandBudget()
 
-	for _, item := range rawTools {
+	for i, item := range rawTools {
 		tm, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -786,6 +1178,16 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 			"description": desc,
 			"parameters":  normSchema,
 		}
+		if rawStrict, hasStrict := tm["strict"]; hasStrict && rawStrict != nil {
+			strictBool, okStrict := rawStrict.(bool)
+			if !okStrict {
+				return nil, nil, nil, nil, &anthropicRequestError{
+					code:    "invalid_tools",
+					message: fmt.Sprintf("tools[%d].strict 必须为布尔类型", i),
+				}
+			}
+			fn["strict"] = strictBool
+		}
 		entry := map[string]any{"type": "function", "function": fn}
 		if pos, dup := nameToPos[name]; dup {
 			// 同名工具定义按裁剪名确定性去重（后者覆盖前者且保留原顺序）。
@@ -802,7 +1204,7 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[st
 			delete(zeroParamTools, name)
 		}
 	}
-	return oaiTools, validNames, toolSchemas, zeroParamTools
+	return oaiTools, validNames, toolSchemas, zeroParamTools, nil
 }
 
 func translateAnthropicToolChoice(rawChoice any, validNames map[string]struct{}) (choice any, disableParallel bool, err error) {
@@ -1482,7 +1884,7 @@ func (s *Service) callOpenAIForAnthropic(
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-		return nil, ClassifyUpstreamHTTPStatus("Anthropic 转译上游", resp.StatusCode, errBody)
+		return nil, classifyUpstreamHTTPResponse("Anthropic 转译上游", resp, errBody)
 	}
 	rawBody, err := readBodyWithLimit(resp.Body, 16*1024*1024)
 	if err != nil {
@@ -1526,6 +1928,65 @@ func mapAnthropicStopReason(rawFinishReason string, hasToolUses bool) string {
 	}
 }
 
+// matchAnthropicStopSequence 仅当上游 choice.stop_reason 明确为字符串且精确等于请求声明的某个 stop_sequences 项时返回命中，
+// 绝不将数值 token ID、自然 EOS、null 或未声明字符串伪造为匹配停止序列。
+func matchAnthropicStopSequence(rawChoiceStopReason any, declared []string) (string, bool) {
+	if len(declared) == 0 || rawChoiceStopReason == nil {
+		return "", false
+	}
+	s, ok := rawChoiceStopReason.(string)
+	if !ok || s == "" {
+		return "", false
+	}
+	for _, seq := range declared {
+		if s == seq {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// resolveAnthropicStopReason 综合工具调用、finish_reason 与上游明确返回的停止序列，确定 Anthropic 终态 stop_reason 与 stop_sequence。
+func resolveAnthropicStopReason(rawFinishReason string, rawChoiceStopReason any, declared []string, hasExecutableToolUse bool) (string, any) {
+	if hasExecutableToolUse {
+		return "tool_use", nil
+	}
+	fr := strings.ToLower(strings.TrimSpace(rawFinishReason))
+	if fr == "length" {
+		return "max_tokens", nil
+	}
+	if matched, ok := matchAnthropicStopSequence(rawChoiceStopReason, declared); ok && (fr == "" || fr == "stop" || fr == "stop_sequence") {
+		return "stop_sequence", matched
+	}
+	return mapAnthropicStopReason(rawFinishReason, false), nil
+}
+
+// mergeAnthropicTextAndRefusal 统一保留上游正文与 refusal 拒绝/不可用说明，避免空正文吞掉说明或双字段重复拼接。
+func mergeAnthropicTextAndRefusal(text, refusal string) string {
+	if refusal == "" {
+		return text
+	}
+	if text == "" {
+		return refusal
+	}
+	if strings.Contains(text, refusal) {
+		return text
+	}
+	if strings.HasSuffix(text, "\n") || strings.HasSuffix(text, " ") {
+		return text + refusal
+	}
+	return text + "\n" + refusal
+}
+
+type anthropicAssistantParts struct {
+	thinking         string
+	text             string
+	toolUses         []map[string]any
+	stopReason       string
+	stopSequence     any
+	hasMalformedTool bool
+}
+
 func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, toolUses []map[string]any, stopReason string) {
 	return extractOpenAIAssistantPartsWithMeta(resp, anthropicTranslationResult{})
 }
@@ -1548,18 +2009,27 @@ func isEmptyAnthropicToolArgs(raw any) bool {
 }
 
 func extractOpenAIAssistantPartsChecked(resp map[string]any, meta anthropicTranslationResult) (thinking, text string, toolUses []map[string]any, stopReason string, hasMalformedTool bool) {
+	parts := extractOpenAIAssistantPartsDetailed(resp, meta)
+	return parts.thinking, parts.text, parts.toolUses, parts.stopReason, parts.hasMalformedTool
+}
+
+func extractOpenAIAssistantPartsDetailed(resp map[string]any, meta anthropicTranslationResult) anthropicAssistantParts {
 	choices, ok := resp["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		return "", "", nil, "end_turn", false
+		return anthropicAssistantParts{stopReason: "end_turn"}
 	}
 	ch, _ := choices[0].(map[string]any)
 	rawFinishReason, _ := ch["finish_reason"].(string)
+	rawChoiceStopReason := ch["stop_reason"]
 	msg, _ := ch["message"].(map[string]any)
 	if msg == nil {
-		return "", "", nil, mapAnthropicStopReason(rawFinishReason, false), false
+		sr, ss := resolveAnthropicStopReason(rawFinishReason, rawChoiceStopReason, meta.stopSequences, false)
+		return anthropicAssistantParts{stopReason: sr, stopSequence: ss}
 	}
-	text = extractAnthropicTextFromOpenAI(msg["content"])
-	thinking, _ = msg["reasoning_content"].(string)
+	text := extractAnthropicTextFromOpenAI(msg["content"])
+	refusalText := extractAnthropicTextFromOpenAI(msg["refusal"])
+	text = mergeAnthropicTextAndRefusal(text, refusalText)
+	thinking, _ := msg["reasoning_content"].(string)
 	if strings.TrimSpace(thinking) == "" {
 		if rVal, _ := msg["reasoning"].(string); strings.TrimSpace(rVal) != "" || thinking == "" {
 			thinking = rVal
@@ -1568,6 +2038,8 @@ func extractOpenAIAssistantPartsChecked(resp map[string]any, meta anthropicTrans
 
 	isLengthTruncated := strings.EqualFold(strings.TrimSpace(rawFinishReason), "length")
 	hasTruncatedTool := false
+	hasMalformedTool := false
+	var toolUses []map[string]any
 	usedIDs := make(map[string]struct{})
 	effectiveAllowedNames := meta.allowedToolNames
 	if meta.toolChoiceMode == "named" && strings.TrimSpace(meta.forcedToolName) != "" {
@@ -1679,6 +2151,13 @@ func extractOpenAIAssistantPartsChecked(resp map[string]any, meta anthropicTrans
 	}
 
 	hasExecutableToolUse := len(toolUses) > 0 && !(isLengthTruncated && hasTruncatedTool) && !hasMalformedTool
-	stopReason = mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
-	return thinking, text, toolUses, stopReason, hasMalformedTool
+	stopReason, stopSeq := resolveAnthropicStopReason(rawFinishReason, rawChoiceStopReason, meta.stopSequences, hasExecutableToolUse)
+	return anthropicAssistantParts{
+		thinking:         thinking,
+		text:             text,
+		toolUses:         toolUses,
+		stopReason:       stopReason,
+		stopSequence:     stopSeq,
+		hasMalformedTool: hasMalformedTool,
+	}
 }

@@ -4,6 +4,8 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -229,6 +231,535 @@ func isUpstreamEngineFatal500(lowReason, lowRaw string) bool {
 	return check(lowReason) || check(lowRaw)
 }
 
+const maxParsedTokenCount = 1_000_000_000
+
+var (
+	reAnthropicInputPlusOutput = regexp.MustCompile(`(?i)input length and\s+` + "`?" + `max_tokens` + "`?" + `\s+exceed context limit:\s*(\d+)\s*\+\s*(\d+)\s*>\s*(\d+)`)
+	reAnthropicPromptTooLong   = regexp.MustCompile(`(?i)prompt is too long:\s*(\d+)\s*tokens?\s*>\s*(\d+)`)
+	reVLLMClassicBreakdown     = regexp.MustCompile(`(?i)maximum context length is\s*(\d+)\s*tokens?.*?\((\d+)\s+in the messages,\s*(\d+)\s+in the completion\)`)
+	reVLLMMaxTokensTooLarge    = regexp.MustCompile(`(?i)'?(?:max_tokens|max_completion_tokens)'?(?:\s+or\s+'?(?:max_completion_tokens|max_tokens)'?)?\s+is too large:\s*(\d+)`)
+	reTGICombinedOverflow      = regexp.MustCompile(`(?i)must be\s*<=\s*(\d+).*?given:\s*(\d+)\s+` + "`?" + `inputs` + "`?" + `\s+tokens?\s+and\s+(\d+)\s+` + "`?" + `max_new_tokens` + "`?")
+	reSumExceedsLimit          = regexp.MustCompile(`(?i)(\d+)\s*\+\s*(\d+)\s*(?:=\s*\d+\s*)?(?:>|exceeds?)\s*(?:(?:the\s+)?(?:available\s+)?context(?:\s+(?:window|limit|length|size))?\s*(?:is|of)?\s*[:=(]?\s*)?(\d+)`)
+	reParenPairExceeds         = regexp.MustCompile(`\(\s*(\d+)\s*>\s*(\d+)\s*\)`)
+
+	reInputTokensKV      = regexp.MustCompile(`(?i)\b(?:n_prompt_tokens|prompt_tokens|input_tokens)\s*[:=]\s*(\d+)`)
+	reInputTokensPhrase  = regexp.MustCompile(`(?i)\b(?:prompt|input)\s+(?:has|length(?:\s+is)?|is|of)\s*(\d+)\s*tokens?\b`)
+	reInputTokensParen   = regexp.MustCompile(`(?i)\b(?:prompt|input)\s*[:=(]\s*(\d+)\s*(?:tokens?)?\)?`)
+	reInputTokensLeading = regexp.MustCompile(`(?i)\b(\d+)\s*(?:input|prompt)\s*tokens?\b`)
+	reLlamaRequestTokens = regexp.MustCompile(`(?i)\b(?:request|prompt)\s*\(\s*(\d+)\s*tokens?\s*\)\s*exceeds\s+(?:the\s+)?(?:available\s+)?context`)
+	reDecoderPromptLen   = regexp.MustCompile(`(?i)decoder prompt\s*\(\s*length\s+(\d+)\s*\)`)
+	rePromptShort        = regexp.MustCompile(`(?i)\b(?:prompt|input|request)\s+(\d+)\s*(?:\+|/|tokens?\b)`)
+	reInMessagesTokens   = regexp.MustCompile(`(?i)\b(\d+)\s+in the messages\b`)
+
+	reMaxTokensKV         = regexp.MustCompile(`(?i)\b(?:max_tokens|max_completion_tokens|max_new_tokens|requested_max_tokens|n_predict)\s*[:=(]\s*(\d+)`)
+	reMaxTokensPhrase     = regexp.MustCompile(`(?i)\b(?:max_tokens|max_completion_tokens|max_new_tokens)\s+(?:is\s+|of\s+)?(\d+)\b`)
+	reMaxTokensLeading    = regexp.MustCompile(`(?i)\b(\d+)\s*(?:max_tokens|max_completion_tokens|max_new_tokens)\b`)
+	reInCompletionTokens  = regexp.MustCompile(`(?i)\b(\d+)\s+in the completion\b`)
+	reOutputLimitKV       = regexp.MustCompile(`(?i)\b(?:max_output_tokens|output_limit|max_allowed_output_tokens)\s*[:=]\s*(\d+)`)
+	reOutputLimitPhrase   = regexp.MustCompile(`(?i)\b(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output|completion|generation)\s+(?:tokens?|length|limit)\s*(?:is|of)?\s*[:=(]?\s*(\d+)`)
+	reOutputLimitCompare  = regexp.MustCompile(`(?i)(?:less than or equal to|at most|<=|>)\s*(\d+)`)
+	reOutputReqCompare    = regexp.MustCompile(`(?i)\b(?:max_tokens|max_completion_tokens|max_output_tokens|max_new_tokens)\s*[:=(]?\s*(\d+)\s*(?:>|exceeds?)`)
+
+	reContextLimitKV      = regexp.MustCompile(`(?i)\b(?:n_ctx|context_window|context_limit|context_length|max_context_length|max_model_len)\s*[:=]\s*(\d+)`)
+	reContextLimitMaxWord = regexp.MustCompile(`(?i)\b(?:maximum|max)\s+(?:context|model|sequence)\s+(?:length|window|size|limit)\s*(?:is|of)?\s*[:=(]?\s*(\d+)`)
+	reContextLimitNamed   = regexp.MustCompile(`(?i)\b(?:available\s+)?context\s+(?:window|limit|length|size)\s*(?:is|of)?\s*[:=(]?\s*(\d+)`)
+	reContextLimitBefore  = regexp.MustCompile(`(?i)\b(\d+)\s*(?:tokens?\s+)?context\s+(?:window|limit|length|size)\b`)
+	reContextLimitShort   = regexp.MustCompile(`(?i)\bcontext\s*[:=(]?\s*(\d+)\b`)
+	reTrailingGtLimit     = regexp.MustCompile(`>\s*(\d+)\b`)
+)
+
+func parsePositiveTokenInt(raw any) int {
+	switch v := raw.(type) {
+	case int:
+		if v > 0 && v <= maxParsedTokenCount {
+			return v
+		}
+	case int64:
+		if v > 0 && v <= maxParsedTokenCount {
+			return int(v)
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v && v > 0 && v <= maxParsedTokenCount {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 && n <= maxParsedTokenCount {
+			return int(n)
+		}
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" || len(s) > 10 {
+			return 0
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0
+			}
+		}
+		if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= maxParsedTokenCount {
+			return n
+		}
+	}
+	return 0
+}
+
+func firstRegexPositiveInt(text string, patterns ...*regexp.Regexp) int {
+	for _, re := range patterns {
+		if m := re.FindStringSubmatch(text); len(m) >= 2 {
+			if n := parsePositiveTokenInt(m[1]); n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+type parsedUpstreamErrorFields struct {
+	errType      string
+	errCode      string
+	errParam     string
+	message      string
+	inputTokens  int
+	maxTokens    int
+	contextLimit int
+	outputLimit  int
+}
+
+func extractUpstreamErrorFields(rawBody []byte) parsedUpstreamErrorFields {
+	var out parsedUpstreamErrorFields
+	raw := strings.ReplaceAll(strings.TrimSpace(string(rawBody)), "\x00", "")
+	if raw == "" {
+		return out
+	}
+
+	readMapFields := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		if out.errType == "" {
+			if s, ok := m["type"].(string); ok {
+				out.errType = strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+		if out.errCode == "" {
+			if s, ok := m["code"].(string); ok {
+				out.errCode = strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+		if out.errParam == "" {
+			if s, ok := m["param"].(string); ok {
+				out.errParam = strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+		if out.inputTokens == 0 {
+			for _, k := range []string{"n_prompt_tokens", "prompt_tokens", "input_tokens"} {
+				if n := parsePositiveTokenInt(m[k]); n > 0 {
+					out.inputTokens = n
+					break
+				}
+			}
+		}
+		if out.maxTokens == 0 {
+			for _, k := range []string{"max_tokens", "max_completion_tokens", "requested_max_tokens", "n_predict"} {
+				if n := parsePositiveTokenInt(m[k]); n > 0 {
+					out.maxTokens = n
+					break
+				}
+			}
+		}
+		if out.contextLimit == 0 {
+			for _, k := range []string{"n_ctx", "context_limit", "context_window", "context_length", "max_context_length", "max_model_len"} {
+				if n := parsePositiveTokenInt(m[k]); n > 0 {
+					out.contextLimit = n
+					break
+				}
+			}
+		}
+		if out.outputLimit == 0 {
+			for _, k := range []string{"max_output_tokens", "output_limit", "max_allowed_output_tokens"} {
+				if n := parsePositiveTokenInt(m[k]); n > 0 {
+					out.outputLimit = n
+					break
+				}
+			}
+		}
+	}
+
+	if strings.HasPrefix(raw, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) == nil && obj != nil {
+			if errVal, ok := obj["error"]; ok {
+				switch ev := errVal.(type) {
+				case map[string]any:
+					readMapFields(ev)
+					if msg, ok := ev["message"].(string); ok && strings.TrimSpace(msg) != "" {
+						out.message = strings.TrimSpace(msg)
+					}
+				case string:
+					if strings.TrimSpace(ev) != "" {
+						out.message = strings.TrimSpace(ev)
+					}
+				}
+			}
+			if detailMap, ok := obj["detail"].(map[string]any); ok {
+				readMapFields(detailMap)
+				if out.message == "" {
+					if dm := strings.TrimSpace(asString(detailMap["message"])); dm != "" {
+						out.message = dm
+					} else if dm := strings.TrimSpace(asString(detailMap["msg"])); dm != "" {
+						out.message = dm
+					}
+				}
+			} else if detailStr, ok := obj["detail"].(string); ok && out.message == "" && strings.TrimSpace(detailStr) != "" {
+				out.message = strings.TrimSpace(detailStr)
+			} else if detailList, ok := obj["detail"].([]any); ok && out.message == "" && len(detailList) > 0 {
+				out.message = summarizeValidationDetailList(detailList)
+			}
+			readMapFields(obj)
+			if out.message == "" {
+				if msg, ok := obj["message"].(string); ok && strings.TrimSpace(msg) != "" {
+					out.message = strings.TrimSpace(msg)
+				}
+			}
+		}
+	}
+	if out.message == "" {
+		out.message = raw
+	}
+	if len(out.message) > 8192 {
+		out.message = out.message[:8192]
+	}
+	return out
+}
+
+func containsAnySubstr(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// InspectUpstreamContextOverflow 解析上游原始错误响应体，精确区分输入超窗、输入加输出预算超窗与纯输出上限超限，
+// 仅在响应体中存在可信原始数字时填充对应词元计数，未知字段恒保持 0，绝不估算或伪造。
+func InspectUpstreamContextOverflow(rawBody []byte) UpstreamContextOverflowInfo {
+	fields := extractUpstreamErrorFields(rawBody)
+	msg := fields.message
+	low := strings.ToLower(msg)
+
+	// 1. 优先辨认结构化上下文错误类型/错误码（如 llama.cpp 的 exceed_context_size_error、OpenAI/vLLM 的 context_length_exceeded）。
+	hasStructuredContextCode := false
+	switch fields.errType {
+	case "exceed_context_size_error", "context_length_exceeded", "context_window_exceeded", "prompt_too_long", "input_too_long":
+		hasStructuredContextCode = true
+	}
+	switch fields.errCode {
+	case "exceed_context_size_error", "context_length_exceeded", "context_window_exceeded", "prompt_too_long", "input_too_long":
+		hasStructuredContextCode = true
+	}
+
+	hasContextNoun := containsAnySubstr(low,
+		"context window",
+		"context length",
+		"context limit",
+		"context size",
+		"maximum model length",
+		"max_model_len",
+		"maximum sequence length",
+		"max sequence length",
+	)
+	hasOverflowVerb := containsAnySubstr(low,
+		"exceed",
+		"too long",
+		"too large",
+		"larger than",
+		"longer than",
+		"greater than",
+		"overflow",
+		"no room",
+		"must be <=",
+		">",
+	)
+	hasPromptAndOutputSum := (containsAnySubstr(low, "prompt", "input") &&
+		containsAnySubstr(low, "max_tokens", "max_completion_tokens", "max_new_tokens", "in the completion") &&
+		containsAnySubstr(low, "+", " and ", "combined", "total", "in the messages")) ||
+		reAnthropicInputPlusOutput.MatchString(msg) ||
+		reVLLMClassicBreakdown.MatchString(msg) ||
+		reTGICombinedOverflow.MatchString(msg)
+
+	mentionsContext := hasContextNoun ||
+		hasPromptAndOutputSum ||
+		containsAnySubstr(low,
+			"context_length_exceeded",
+			"exceed_context_size",
+			"exceeds context",
+			"exceed context",
+			"exceeds the context",
+			"exceed the context",
+			"exceeds the available context",
+			"exceeds available context",
+			"prompt is too long",
+			"prompt too long",
+			"input is too long",
+			"input too long",
+			"exceeds maximum input",
+			"exceeds the maximum input",
+			"exceeds maximum prompt",
+			"exceeds the maximum prompt",
+		)
+
+	// 2. 识别「纯输出上限超限」（例如仅请求的 max_tokens 超过模型单次最大输出限制，绝不能误判为上下文窗口溢出）。
+	isLowerBoundErr := containsAnySubstr(low,
+		"must be >= 1",
+		"must be >= 0",
+		"greater than or equal to 1",
+		"greater than or equal to 0",
+		"at least 1",
+		"must be positive",
+		"must be > 0",
+		"greater than 0",
+	)
+	hasStructuredOutputLimitCode := fields.errCode == "max_tokens_exceeded" ||
+		fields.errCode == "output_limit_exceeded" ||
+		fields.errCode == "max_output_tokens_exceeded" ||
+		fields.errType == "max_tokens_exceeded" ||
+		fields.errType == "output_limit_exceeded"
+	hasExplicitOutputLimitPhrase := containsAnySubstr(low,
+		"maximum allowed output tokens",
+		"max allowed output tokens",
+		"maximum output tokens",
+		"max output tokens",
+		"maximum output length",
+		"max output length",
+		"maximum completion tokens",
+		"max completion tokens",
+		"maximum allowed completion tokens",
+		"maximum generation tokens",
+		"maximum generation limit",
+		"maximum allowed generation",
+		"output token limit",
+		"output tokens limit",
+		"output limit",
+	)
+	hasOutputParamUpperBound := !isLowerBoundErr &&
+		containsAnySubstr(low, "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens", "output tokens", "completion tokens") &&
+		containsAnySubstr(low, "exceed", "too large", "too high", "greater than", "less than or equal", "at most", "must be <=", "cannot be greater than", "<=", ">")
+
+	if !hasStructuredContextCode && !mentionsContext && (hasStructuredOutputLimitCode || hasExplicitOutputLimitPhrase || hasOutputParamUpperBound) {
+		info := UpstreamContextOverflowInfo{
+			Kind:        ContextOverflowOutputLimitOnly,
+			MaxTokens:   fields.maxTokens,
+			OutputLimit: fields.outputLimit,
+		}
+		if info.OutputLimit == 0 {
+			info.OutputLimit = firstRegexPositiveInt(msg, reOutputLimitKV, reOutputLimitPhrase, reOutputLimitCompare)
+		}
+		if info.MaxTokens == 0 {
+			info.MaxTokens = firstRegexPositiveInt(msg, reOutputReqCompare, reVLLMMaxTokensTooLarge)
+		}
+		if info.MaxTokens > 0 && info.OutputLimit > 0 && info.MaxTokens == info.OutputLimit {
+			// 若文本仅出现单一上限数字（如 "max_tokens exceeds the maximum allowed output tokens (32768)"），不将其重复误填为请求值。
+			info.MaxTokens = 0
+		}
+		return info
+	}
+
+	// 3. 精准判定文本级上下文溢出信号（禁止宽泛匹配所有 "exceeds the maximum"）。
+	hasTextContextOverflow := (hasContextNoun && hasOverflowVerb) ||
+		containsAnySubstr(low,
+			"maximum context length",
+			"max context length",
+			"context_length_exceeded",
+			"exceed_context_size",
+			"exceeds context",
+			"exceed context",
+			"exceeds the context",
+			"exceed the context",
+			"exceeds the available context",
+			"exceeds available context",
+			"context window exceeded",
+			"context length exceeded",
+			"context limit exceeded",
+			"context size exceeded",
+			"longer than the maximum model length",
+			"exceeds maximum model length",
+			"exceeds the maximum model length",
+			"exceeds max_model_len",
+			"longer than the model's context length",
+			"longer than context length",
+			"longer than the context",
+			"prompt is too long",
+			"prompt too long",
+			"input is too long",
+			"input too long",
+			"too many tokens",
+			"exceeds maximum input length",
+			"exceeds the maximum input length",
+			"exceeds maximum prompt length",
+			"exceeds the maximum prompt length",
+			"input tokens + max_tokens",
+			"input tokens + max_completion_tokens",
+		) ||
+		hasPromptAndOutputSum
+
+	if !hasStructuredContextCode && !hasTextContextOverflow {
+		return UpstreamContextOverflowInfo{}
+	}
+
+	// 4. 在已确认上下文溢出的前提下提取可信原始数字（JSON 结构化字段优先，缺失处由精确正则补全，绝不伪造）。
+	info := UpstreamContextOverflowInfo{
+		InputTokens:  fields.inputTokens,
+		MaxTokens:    fields.maxTokens,
+		ContextLimit: fields.contextLimit,
+	}
+
+	if m := reAnthropicInputPlusOutput.FindStringSubmatch(msg); len(m) == 4 {
+		if info.InputTokens == 0 {
+			info.InputTokens = parsePositiveTokenInt(m[1])
+		}
+		if info.MaxTokens == 0 {
+			info.MaxTokens = parsePositiveTokenInt(m[2])
+		}
+		if info.ContextLimit == 0 {
+			info.ContextLimit = parsePositiveTokenInt(m[3])
+		}
+	} else if m := reAnthropicPromptTooLong.FindStringSubmatch(msg); len(m) == 3 {
+		if info.InputTokens == 0 {
+			info.InputTokens = parsePositiveTokenInt(m[1])
+		}
+		if info.ContextLimit == 0 {
+			info.ContextLimit = parsePositiveTokenInt(m[2])
+		}
+	} else if m := reVLLMClassicBreakdown.FindStringSubmatch(msg); len(m) == 4 {
+		if info.ContextLimit == 0 {
+			info.ContextLimit = parsePositiveTokenInt(m[1])
+		}
+		if info.InputTokens == 0 {
+			info.InputTokens = parsePositiveTokenInt(m[2])
+		}
+		if info.MaxTokens == 0 {
+			info.MaxTokens = parsePositiveTokenInt(m[3])
+		}
+	} else if m := reTGICombinedOverflow.FindStringSubmatch(msg); len(m) == 4 {
+		if info.ContextLimit == 0 {
+			info.ContextLimit = parsePositiveTokenInt(m[1])
+		}
+		if info.InputTokens == 0 {
+			info.InputTokens = parsePositiveTokenInt(m[2])
+		}
+		if info.MaxTokens == 0 {
+			info.MaxTokens = parsePositiveTokenInt(m[3])
+		}
+	} else if m := reSumExceedsLimit.FindStringSubmatch(msg); len(m) == 4 {
+		if info.InputTokens == 0 {
+			info.InputTokens = parsePositiveTokenInt(m[1])
+		}
+		if info.MaxTokens == 0 {
+			info.MaxTokens = parsePositiveTokenInt(m[2])
+		}
+		if info.ContextLimit == 0 {
+			info.ContextLimit = parsePositiveTokenInt(m[3])
+		}
+	}
+
+	if info.InputTokens == 0 {
+		info.InputTokens = firstRegexPositiveInt(msg,
+			reInputTokensKV,
+			reInputTokensPhrase,
+			reInputTokensParen,
+			reInputTokensLeading,
+			reLlamaRequestTokens,
+			reDecoderPromptLen,
+			rePromptShort,
+			reInMessagesTokens,
+		)
+	}
+	if info.MaxTokens == 0 {
+		info.MaxTokens = firstRegexPositiveInt(msg,
+			reVLLMMaxTokensTooLarge,
+			reMaxTokensKV,
+			reMaxTokensPhrase,
+			reMaxTokensLeading,
+			reInCompletionTokens,
+		)
+	}
+	if info.ContextLimit == 0 {
+		info.ContextLimit = firstRegexPositiveInt(msg,
+			reContextLimitKV,
+			reContextLimitMaxWord,
+			reContextLimitNamed,
+			reContextLimitBefore,
+			reContextLimitShort,
+		)
+	}
+	if info.InputTokens == 0 && info.ContextLimit == 0 {
+		if m := reParenPairExceeds.FindStringSubmatch(msg); len(m) == 3 {
+			info.InputTokens = parsePositiveTokenInt(m[1])
+			info.ContextLimit = parsePositiveTokenInt(m[2])
+		}
+	}
+	if info.ContextLimit == 0 && info.InputTokens > 0 {
+		if m := reTrailingGtLimit.FindStringSubmatch(msg); len(m) == 2 {
+			info.ContextLimit = parsePositiveTokenInt(m[1])
+		}
+	}
+
+	// 5. 根据可信数值与原文语义精准划分溢出种类。
+	mentionsNoOutputRoom := containsAnySubstr(low, "no room for output", "leaving 0", "0 tokens for output", "无输出空间")
+	mentionsCombinedBudget := hasPromptAndOutputSum ||
+		reVLLMMaxTokensTooLarge.MatchString(msg) ||
+		reSumExceedsLimit.MatchString(msg) ||
+		(containsAnySubstr(low, "max_tokens", "max_completion_tokens", "max_new_tokens", "in the completion") && !mentionsNoOutputRoom)
+	mentionsInputOnly := containsAnySubstr(low,
+		"prompt is too long",
+		"prompt too long",
+		"input is too long",
+		"input too long",
+		"decoder prompt",
+		"exceeds maximum input",
+		"exceeds the maximum input",
+		"exceeds maximum prompt",
+		"exceeds the maximum prompt",
+	) || mentionsNoOutputRoom
+
+	switch {
+	case info.InputTokens > 0 && info.ContextLimit > 0:
+		switch {
+		case info.InputTokens > info.ContextLimit:
+			info.Kind = ContextOverflowInput
+		case info.MaxTokens > 0 && info.InputTokens+info.MaxTokens > info.ContextLimit:
+			info.Kind = ContextOverflowInputPlusOutput
+		case info.InputTokens == info.ContextLimit && info.MaxTokens == 0 && mentionsNoOutputRoom:
+			info.Kind = ContextOverflowInput
+		case mentionsCombinedBudget:
+			info.Kind = ContextOverflowInputPlusOutput
+		case mentionsInputOnly:
+			info.Kind = ContextOverflowInput
+		default:
+			info.Kind = ContextOverflowGeneric
+		}
+	case mentionsCombinedBudget:
+		info.Kind = ContextOverflowInputPlusOutput
+	case mentionsInputOnly:
+		info.Kind = ContextOverflowInput
+	default:
+		info.Kind = ContextOverflowGeneric
+	}
+	return info
+}
+
+func contextOverflowFriendlyHint(info UpstreamContextOverflowInfo) string {
+	switch info.Kind {
+	case ContextOverflowInputPlusOutput:
+		return "（输入与请求输出预算之和超出模型当前上下文上限，请减小 max_tokens 或精简对话历史）"
+	case ContextOverflowOutputLimitOnly:
+		return "（请求的输出词元上限超出当前模型单次最大输出限制，请调小 max_tokens 后重试）"
+	default:
+		return "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+	}
+}
+
 // ClassifyUpstreamHTTPStatus 按 BUG-87 铁律与引擎崩溃分级规则对上游 HTTP 状态码分级：
 // 1）4xx（含 422 tool_arguments_too_large）属于业务/参数异常，原样透传且绝不触发任何熔断；
 // 2）500 严禁触发整张显卡节点熔断（ShouldTripCircuit=false），但若命中明确的引擎解析/运行时崩溃特征
@@ -248,17 +779,18 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 	errType := "upstream_model_error"
 	errCode := fmt.Sprintf("upstream_http_%d", statusCode)
 	friendlyHint := ""
+	var overflowInfo UpstreamContextOverflowInfo
 
 	switch {
 	case statusCode == 400:
 		errType = "invalid_request_error"
-		if strings.Contains(low, "maximum context length") ||
-			strings.Contains(low, "exceeds the maximum") ||
-			strings.Contains(low, "exceeds context") ||
-			strings.Contains(low, "context_length_exceeded") ||
-			strings.Contains(low, "too many tokens") {
+		overflowInfo = InspectUpstreamContextOverflow(rawBody)
+		if overflowInfo.IsContextOverflow() {
 			errCode = "context_length_exceeded"
-			friendlyHint = "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+			friendlyHint = contextOverflowFriendlyHint(overflowInfo)
+		} else if overflowInfo.Kind == ContextOverflowOutputLimitOnly {
+			errCode = "invalid_request"
+			friendlyHint = contextOverflowFriendlyHint(overflowInfo)
 		} else if isUpstreamImageUnsupportedError(statusCode, reason) {
 			errCode = "image_not_supported"
 			friendlyHint = "（当前在线模型以纯文本模式运行，不支持图片或多模态视觉输入，请移除图片内容或切换至视觉多模态模型）"
@@ -278,13 +810,12 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 	case statusCode == 422:
 		errType = "invalid_request_error"
 		errCode = "unprocessable_entity"
-		if strings.Contains(low, "maximum context length") ||
-			strings.Contains(low, "exceeds the maximum") ||
-			strings.Contains(low, "exceeds context") ||
-			strings.Contains(low, "context_length_exceeded") ||
-			strings.Contains(low, "too many tokens") {
+		overflowInfo = InspectUpstreamContextOverflow(rawBody)
+		if overflowInfo.IsContextOverflow() {
 			errCode = "context_length_exceeded"
-			friendlyHint = "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+			friendlyHint = contextOverflowFriendlyHint(overflowInfo)
+		} else if overflowInfo.Kind == ContextOverflowOutputLimitOnly {
+			friendlyHint = contextOverflowFriendlyHint(overflowInfo)
 		} else if isUpstreamImageUnsupportedError(statusCode, reason) {
 			errCode = "image_not_supported"
 			friendlyHint = "（当前在线模型以纯文本模式运行，不支持图片或多模态视觉输入，请移除图片内容或切换至视觉多模态模型）"
@@ -326,11 +857,44 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 		ShouldTripCircuit:    shouldTrip,
 		ShouldFailover:       shouldFailover,
 		ShouldTripDeployment: shouldTripDeployment,
+		ContextOverflow:      overflowInfo,
 	}
 }
 
-// classifyEmbeddedUpstreamClientError 识别上游在 HTTP 200 JSON/SSE 体内嵌返回明确 4xx/500 业务错误的场景，
-// 防止超上下文、限流、模型不存在或单次 500 业务错被错包为 502 并误熔断健康节点。
+func parseEmbeddedHTTPStatus(raw any) int {
+	switch c := raw.(type) {
+	case float64:
+		if !math.IsNaN(c) && !math.IsInf(c, 0) && math.Trunc(c) == c && c >= 100 && c <= 999 {
+			return int(c)
+		}
+	case int:
+		return c
+	case int64:
+		if c >= 100 && c <= 999 {
+			return int(c)
+		}
+	case json.Number:
+		if n, err := c.Int64(); err == nil && n >= 100 && n <= 999 {
+			return int(n)
+		}
+	case string:
+		s := strings.TrimSpace(c)
+		if len(s) == 3 && s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' && s[2] >= '0' && s[2] <= '9' {
+			if n, err := strconv.Atoi(s); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func isRecognizedEmbeddedHTTPStatus(code int) bool {
+	return (code >= 400 && code <= 500) || code == 502 || code == 503 || code == 504
+}
+
+// classifyEmbeddedUpstreamClientError 识别上游在 HTTP 200 JSON/SSE 体内嵌返回明确 4xx/500/502/503/504 错误的场景：
+// 1）优先尊重明确且属于既有分类策略的 HTTP 400..500 与 502/503/504 状态码，保留 502/503/504 即时节点熔断与故障转移语义；
+// 2）不将非 HTTP 业务内部编码误判为 HTTP 状态，其余情形按结构化类型、上下文溢出诊断与错误消息精确推断。
 func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *UpstreamStatusError {
 	if errVal == nil {
 		return nil
@@ -339,29 +903,13 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 	if !ok {
 		return nil
 	}
-	parseStatusInt := func(raw any) int {
-		switch c := raw.(type) {
-		case float64:
-			return int(c)
-		case int:
-			return c
-		case int64:
-			return int(c)
-		case json.Number:
-			if n, err := c.Int64(); err == nil {
-				return int(n)
-			}
-		case string:
-			if n, err := strconv.Atoi(strings.TrimSpace(c)); err == nil {
-				return n
-			}
-		}
-		return 0
+	codeNum := 0
+	if c := parseEmbeddedHTTPStatus(errMap["code"]); isRecognizedEmbeddedHTTPStatus(c) {
+		codeNum = c
+	} else if s := parseEmbeddedHTTPStatus(errMap["status"]); isRecognizedEmbeddedHTTPStatus(s) {
+		codeNum = s
 	}
-	codeNum := parseStatusInt(errMap["code"])
-	if codeNum == 0 {
-		codeNum = parseStatusInt(errMap["status"])
-	}
+
 	codeStr := ""
 	if cs, ok := errMap["code"].(string); ok {
 		codeStr = strings.ToLower(strings.TrimSpace(cs))
@@ -369,17 +917,15 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 	typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(errMap["type"])))
 	msg := strings.TrimSpace(fmt.Sprint(errMap["message"]))
 	lowMsg := strings.ToLower(msg)
+	raw, _ := json.Marshal(map[string]any{"error": errMap})
 
-	if codeNum < 400 || codeNum > 500 {
+	if !isRecognizedEmbeddedHTTPStatus(codeNum) {
+		overflowInfo := InspectUpstreamContextOverflow(raw)
 		switch {
 		case typ == "rate_limit_error" || typ == "rate_limit_exceeded" || typ == "too_many_requests" ||
 			codeStr == "rate_limit_exceeded" || codeStr == "rate_limit_error" || codeStr == "too_many_requests":
 			codeNum = 429
-		case typ == "exceed_context_size_error" || typ == "context_length_exceeded" ||
-			codeStr == "context_length_exceeded" || codeStr == "exceed_context_size_error" ||
-			strings.Contains(lowMsg, "maximum context length") ||
-			strings.Contains(lowMsg, "exceeds the maximum") ||
-			strings.Contains(lowMsg, "exceeds context"):
+		case overflowInfo.IsContextOverflow() || overflowInfo.Kind == ContextOverflowOutputLimitOnly:
 			codeNum = 400
 		case typ == "not_found_error" || typ == "model_not_found" || codeStr == "model_not_found":
 			codeNum = 404
@@ -400,7 +946,6 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 			return nil
 		}
 	}
-	raw, _ := json.Marshal(map[string]any{"error": errMap})
 	return ClassifyUpstreamHTTPStatus(serviceLabel, codeNum, raw)
 }
 
@@ -823,7 +1368,17 @@ func ApplyTuningToImagePayload(payload map[string]any, tuning *RuntimeTuning) {
 	}
 }
 
-// ApplyTuningToVideoPayload 将视频运行期热调参数注入 /v1/videos/generations 载荷（保留客户端 num_frames/steps 优先权）。
+func hasNonEmptyPayloadValue(v any) bool {
+	if v == nil {
+		return false
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s) != ""
+	}
+	return true
+}
+
+// ApplyTuningToVideoPayload 将视频运行期热调参数注入 /v1/videos/generations 载荷（保留客户端 num_frames/steps/size 优先权）。
 func ApplyTuningToVideoPayload(payload map[string]any, tuning *RuntimeTuning) {
 	if isNeutralTuning(tuning) {
 		return
@@ -867,10 +1422,12 @@ func ApplyTuningToVideoPayload(payload map[string]any, tuning *RuntimeTuning) {
 		}
 	}
 	if w, h, ok := parseResolutionWH(tuning.Resolution); ok {
-		hasR := payload["resolution"] != nil
+		hasR := hasNonEmptyPayloadValue(payload["resolution"])
+		hasS := hasNonEmptyPayloadValue(payload["size"])
 		hasW := payload["width"] != nil
 		hasH := payload["height"] != nil
-		if ov || (!hasR && !hasW && !hasH) {
+		if ov || (!hasR && !hasS && !hasW && !hasH) {
+			delete(payload, "size")
 			payload["width"] = w
 			payload["height"] = h
 			payload["resolution"] = fmt.Sprintf("%dx%d", w, h)

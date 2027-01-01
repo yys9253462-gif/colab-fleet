@@ -746,7 +746,12 @@ func TestS62EmbeddingsLowAllocAndNosniffAndPatchLowCopy(t *testing.T) {
 	svc, store, router, _, apiKey := openPhase2GatewayEnv(t, core.ModeLive)
 	seedR29NodeAndDep(t, svc, "node-s62-emb", up.URL, "BAAI/bge-m3", "openai-chat", "live", "{}", core.UTCNowISO(), false)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"BAAI/bge-m3","input":"星穹算力台"}`))
+	inputs64 := make([]string, 64)
+	for i := range inputs64 {
+		inputs64[i] = "星穹算力台"
+	}
+	reqBytes, _ := json.Marshal(map[string]any{"model": "BAAI/bge-m3", "input": inputs64})
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", bytes.NewReader(reqBytes))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)

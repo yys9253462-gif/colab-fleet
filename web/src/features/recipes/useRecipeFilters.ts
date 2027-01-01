@@ -528,7 +528,7 @@ export function useRecipeFilters(
         : "";
       const basaltVariant = typeof r.workflow_json?.basalt_variant === "string" ? r.workflow_json.basalt_variant : "";
       const basaltHint = isBasaltRecipe(r)
-        ? `basalt blackwell sm_120 g4 basalt引擎 dflash2 nvfp4 mxfp8 ${basaltVariant}`
+        ? `basalt blackwell sm_120 g4 basalt引擎 dflash2 nvfp4 mxfp8 stq ${basaltVariant}`
         : "";
       const ud35Hint = /ud[-_ ]?v3\.5|ud-q[2-8]_k|abliterated-ud-gguf/i.test(`${r.id} ${r.name} ${r.model_repo} ${r.default_quant}`)
         ? "ud v3.5 ud35 unsloth ple"

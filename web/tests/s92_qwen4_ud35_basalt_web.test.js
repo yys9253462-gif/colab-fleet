@@ -636,10 +636,10 @@ test("S92-04：VramMatrixModal 针对 Basalt 仅 G4 放行，L4/A100/H100/T4 标
 });
 
 // =========================================================================
-// 5. deployDiagnostics、TuningReconfigureModal、ModelSpeedReadout、Dashboard 与 141 款同步
+// 5. deployDiagnostics、TuningReconfigureModal、ModelSpeedReadout、Dashboard 与 144 款同步
 // =========================================================================
 
-test("S92-05：Basalt 诊断规则（78/非SM120/驱动580.95.05/libcublas13/503等待）、调优测速总览与 141 款同步", async () => {
+test("S92-05：Basalt 诊断规则（78/非SM120/驱动580.95.05/libcublas13/503等待）、调优测速总览与 144 款同步", async () => {
   // 5A. 退出码 78 / 非 SM120 Blackwell 架构拒绝
   const diagExit78 = deployDiagnostics.diagnoseDeploymentLogs(
     ["[Basalt 预检] GPU compute capability 8.9 < 12.0，退出码 78 拒绝启动"],
@@ -812,7 +812,7 @@ test("S92-05：Basalt 诊断规则（78/非SM120/驱动580.95.05/libcublas13/503
   const dashSrc = readSrc("features/dashboard/DashboardPage.vue");
   assert.match(dashSrc, /basalt:\s*["']Basalt Blackwell 引擎["']/);
 
-  // 5H. 前端 6 处写死配方总数全部同步为 141 款（零 136 款残留）
+  // 5H. 前端 6 处写死配方总数全部同步为 144 款（零 136 款残留）
   for (const rel of [
     "features/auth/LoginPage.vue",
     "features/onboarding/CommandPaletteModal.vue",
@@ -823,6 +823,6 @@ test("S92-05：Basalt 诊断规则（78/非SM120/驱动580.95.05/libcublas13/503
   ]) {
     const content = readSrc(rel);
     assert.doesNotMatch(content, /136\s*款/, `${rel} 不得残留 136 款`);
-    assert.match(content, /141\s*款/, `${rel} 必须同步为 141 款`);
+    assert.match(content, /144\s*款/, `${rel} 必须同步为 144 款`);
   }
 });

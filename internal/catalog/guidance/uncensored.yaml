@@ -38,7 +38,7 @@ guides:
     recommended_gpus: ["L4-24GB", "A100-40GB", "A100-80GB", "G4-Blackwell-96GB"]
     best_for: ["L4综合无审查主力", "四档思考可控对话", "工具调用日常助手"]
     why_choose: "216万下载零拒答整模型，L4唯一真机实测破40词元/秒的30B稠密款（无损DFlash2提速3倍），64K仅18.3G自由商用。"
-    avoid_when: "本配方不含视觉看图；偏爱极致角色扮演文风选Artemis，在G4大卡上Qwen4 NVFP4速度高出5倍以上。"
+    avoid_when: "默认关看图以保64K余量（开同仓3.58G视觉建议切IQ4_XS）；在G4大卡上选Basalt单包或Qwen4 NVFP4速度高出数倍。"
   - id: "model-qwen4-35b-a3b-uncensored-gguf"
     tier: "flagship"
     badge: "中大卡全网人气王"
@@ -334,3 +334,21 @@ guides:
     best_for: ["G4单包零拒答", "128K四路并发", "内置视觉与DFlash2"]
     why_choose: "SC117消融版封装Basalt单文件，32G NVFP4全内置PLE、视觉与DFlash 2，可选57.6G MXFP8准无损，自由商用。"
     avoid_when: "仅支持Blackwell G4（L4/A100/H100架构不兼容已硬拦截），当前未真机实测；需实测231+词元选vLLM NVFP4版。"
+  - id: "model-muse-glimmer-15-30b-uncensored-basalt"
+    tier: "recommended"
+    badge: "G4稠密无审查单包"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4无审查极速稠密", "内置DFlash2加速", "动态零闲置看图"]
+    why_choose: "nokeepai 25万下载消融版封装Basalt 18G单包，内置DFlash2与动态看图，兼有STQ轻量档，Apache-2.0自由商用。"
+    avoid_when: "仅支持Blackwell G4（非SM120硬拦截），当前速度为估算待真机实测；非G4大卡改选vLLM无审查版，L4选GGUF版。"
+  - id: "model-muse-glimmer-15-30b-uncensored-vllm"
+    tier: "recommended"
+    badge: "80G无损DFlash2"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["A100-80GB", "H100-80GB", "G4-Blackwell-96GB"]
+    best_for: ["零量化损耗无审查", "A100与H100大卡", "多模态加DFlash2"]
+    why_choose: "OpenUncensored原版BF16零量化无审查整模型，默认挂官方DFlash2助手无损提速并保留完整视觉，自由商用。"
+    avoid_when: "满配需约62G显存与65G盘（40G卡需切FP8并关草稿头），当前为估算速度待实测；G4追求极限速度优先Basalt单包。"

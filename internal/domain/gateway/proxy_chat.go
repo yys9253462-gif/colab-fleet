@@ -224,7 +224,9 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 	var lastErr error
 	var lastNodeID string
+	lastLoggedModel := modelName
 	var lastUpErr *UpstreamStatusError
+	var lastUpErrOrigin error
 	attempted := 0
 	skippedByCircuit := 0
 	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
@@ -256,6 +258,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		lastLoggedModel = canonicalLoggedModelName(target.ModelName, modelName)
 		attemptStarted := time.Now()
 		if isStream {
 			var halfOpenConfirmed atomic.Bool
@@ -377,7 +380,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: mode,
+			Protocol: "openai-chat", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: mode,
 		}) {
 			s.releaseCircuitProbe(cbTok)
 			return
@@ -391,6 +394,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.releaseCircuitProbe(cbTok)
 			lastUpErr = upErr
+			lastUpErrOrigin = lastErr
 			if upErr.ShouldTripDeployment {
 				s.recordDeploymentEngineFailure(r.Context(), depKey, target.NodeID, upErr.Message)
 				if upErr.ShouldFailover && hasMoreTargets {
@@ -402,15 +406,17 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: "openai-chat", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: mode,
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			setGatewayAttemptHeaders(w, target.NodeID, mode)
+			applyUpstreamRetryAfterHeader(w, upErr.StatusCode, lastErr)
 			writeUpstreamStatusError(w, upErr)
 			return
 		}
 		lastUpErr = nil
+		lastUpErrOrigin = nil
 		// 仅断连/超时/502/503/504 网关级故障计入节点熔断，并尝试切换下一健康候选节点。
 		s.recordNodeFailureWithToken(r.Context(), cbTok, lastErr.Error())
 	}
@@ -427,11 +433,12 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-chat", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			Protocol: "openai-chat", Model: lastLoggedModel, NodeID: lastNodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: mode,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
 		})
 		setGatewayAttemptHeaders(w, lastNodeID, mode)
+		applyUpstreamRetryAfterHeader(w, lastUpErr.StatusCode, lastUpErrOrigin)
 		writeUpstreamStatusError(w, lastUpErr)
 		return
 	}
@@ -441,7 +448,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		errMsg = lastErr.Error()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "openai-chat", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+		Protocol: "openai-chat", Model: lastLoggedModel, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
@@ -638,6 +645,23 @@ func (s *Service) buildChatUpstreamRequest(
 		forward["model"] = target.ModelName
 	}
 	ApplyTuningToChatPayloadWithEngine(forward, target.Tuning, target.EngineType)
+	// 模型短名经路由解析为 gpt-oss 全名后二次保护：gpt-oss 仅支持 low/medium/high，避免 xhigh/max 直接塞给模板报错。
+	if isGPTOSSModel(asString(forward["model"])) {
+		if eff, ok := forward["reasoning_effort"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(eff)) {
+			case "xhigh", "max":
+				forward["reasoning_effort"] = "high"
+			}
+		}
+		if ctk, ok := forward["chat_template_kwargs"].(map[string]any); ok && ctk != nil {
+			if eff, okE := ctk["reasoning_effort"].(string); okE {
+				switch strings.ToLower(strings.TrimSpace(eff)) {
+				case "xhigh", "max":
+					ctk["reasoning_effort"] = "high"
+				}
+			}
+		}
+	}
 	bodyBytes, err := json.Marshal(forward)
 	if err != nil {
 		return nil, err
@@ -704,7 +728,7 @@ func (s *Service) forwardChatUnaryWithHooks(
 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-		return ClassifyUpstreamHTTPStatus("对话推理引擎", resp.StatusCode, errBody)
+		return classifyUpstreamHTTPResponse("对话推理引擎", resp, errBody)
 	}
 	rawBody, err := readBodyWithLimit(resp.Body, 16*1024*1024)
 	if err != nil {
@@ -734,7 +758,7 @@ func (s *Service) forwardChatUnaryWithHooks(
 		onBeforeLog()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		Protocol: "openai-chat", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: mode,
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		LatencyMS: latency,
@@ -791,7 +815,7 @@ func isSubstantiveChatStreamChunk(chunk map[string]any) bool {
 		if delta == nil {
 			continue
 		}
-		if c, _ := delta["content"].(string); c != "" {
+		if extractAnthropicTextFromOpenAI(delta["content"]) != "" {
 			return true
 		}
 		if r, _ := delta["reasoning"].(string); r != "" {
@@ -928,12 +952,15 @@ func (s *Service) forwardChatStreamWithCallbacks(
 	streamErrType := ""
 	streamErrCode := ""
 	var streamUpErr *UpstreamStatusError
-	sawChoices, sawDone := false, false
+	sawChoices, sawSubstantive, sawDone := false, false, false
 	toolNorm := newOpenAIStreamToolNormalizer(policy)
 	var timings nativeTimings
 	var sseAcc sseEventAccumulator
 
 	writeExtraChunk := func(extra map[string]any) error {
+		if isSubstantiveChatStreamChunk(extra) {
+			sawSubstantive = true
+		}
 		if !headerSent {
 			if cErr := commitHeaders(); cErr != nil {
 				return cErr
@@ -969,12 +996,7 @@ func (s *Service) forwardChatStreamWithCallbacks(
 				return
 			}
 			frameSeq++
-			for _, extra := range toolNorm.flushBeforeDone() {
-				if err := writeExtraChunk(extra); err != nil {
-					writeErr = err
-					break
-				}
-			}
+			flushed := toolNorm.flushBeforeDone()
 			if normErr := toolNorm.streamError(); normErr != nil {
 				streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
 				streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
@@ -987,10 +1009,20 @@ func (s *Service) forwardChatStreamWithCallbacks(
 				cancelStream()
 				return
 			}
+			for _, extra := range flushed {
+				if err := writeExtraChunk(extra); err != nil {
+					writeErr = err
+					break
+				}
+			}
 			if writeErr != nil {
 				streamStatus = 499
 				streamErrMsg = "客户端在流式输出途中断开连接"
 				cancelStream()
+				return
+			}
+			if !sawSubstantive {
+				streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回有效内容前结束了推理流"
 				return
 			}
 			if !headerSent {
@@ -1080,7 +1112,11 @@ func (s *Service) forwardChatStreamWithCallbacks(
 			}
 		}
 		lineOut := mirrored + "\n\n"
-		shouldCommit := headerSent || isSubstantiveChatStreamChunk(chunkObj) ||
+		isSub := isSubstantiveChatStreamChunk(chunkObj)
+		if isSub {
+			sawSubstantive = true
+		}
+		shouldCommit := headerSent || isSub ||
 			len(preHeaderLines) >= maxPreHeaderSSELines || preHeaderBytes+len(lineOut) > maxPreHeaderSSEBytes
 		if shouldCommit {
 			if !headerSent {
@@ -1252,7 +1288,7 @@ func (s *Service) forwardChatStreamWithCallbacks(
 	}
 	modelName, _ := origPayload["model"].(string)
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		Protocol: "openai-chat", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: mode,
 		PromptTokens: usagePrompt, CompletionTokens: usageComp,
 		timings:   timings,
@@ -1374,7 +1410,7 @@ func (s *Service) serveSimulationChat(
 			f.Flush()
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			Protocol: "openai-chat", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: statusCode, Mode: string(core.ModeSimulation),
 			PromptTokens: promptTok, CompletionTokens: compTok,
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
@@ -1461,7 +1497,7 @@ func (s *Service) serveSimulationChat(
 		}
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		Protocol: "openai-chat", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: statusCode, Mode: string(core.ModeSimulation),
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		LatencyMS: max(int64(1), time.Since(started).Milliseconds()), ErrorMessage: errMsg,

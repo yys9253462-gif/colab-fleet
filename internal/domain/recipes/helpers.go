@@ -421,13 +421,13 @@ func validateMediaNumericParams(params map[string]any) error {
 	if err := validateLlamaEnumParam(params, "strata_family", []string{"q4_lite", "nemochonk", "qwen38", "hy4", "ling32", "dsv41"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "basalt_variant", []string{"nvfp4", "mxfp8"}); err != nil {
+	if err := validateLlamaEnumParam(params, "basalt_variant", []string{"nvfp4", "mxfp8", "stq-3.50bpw", "stq-3.00bpw", "stq-2.50bpw", "stq-2.00bpw"}); err != nil {
 		return err
 	}
 	if err := validateLlamaEnumParam(params, "basalt_drafter", []string{"dflash2", "dmtp", "mtp", "off"}); err != nil {
 		return err
 	}
-	if err := validateLlamaEnumParam(params, "basalt_ple_io", []string{"ram", "direct"}); err != nil {
+	if err := validateLlamaEnumParam(params, "basalt_ple_io", []string{"ram", "direct", "none"}); err != nil {
 		return err
 	}
 	if _, err := parseLlamaSpecDraftNMax(params, nil); err != nil {

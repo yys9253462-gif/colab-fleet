@@ -103,7 +103,7 @@ const DECK_CATEGORY_LABELS: Record<string, string> = {
 
 /**
  * 五大模态 × 四档显卡「一键抄作业」真实调研场景首推槽位表
- * 所有模型 ID 与场景卖点均严格对齐全量 141 款清单实证核查结果。
+ * 所有模型 ID 与场景卖点均严格对齐全量 144 款清单实证核查结果。
  */
 export const CURATED_DECK_SLOTS: Readonly<
   Record<string, Readonly<Partial<Record<RecipeGpuTierFilter, readonly CuratedDeckSlot[]>>>>

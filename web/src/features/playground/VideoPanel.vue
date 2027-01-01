@@ -33,8 +33,10 @@ import {
   classifyPlaygroundError,
   decodeBase64ToBlobUrl,
   isSafeMediaMime,
-  sanitizeMediaMime,
-  type PlaygroundErrorGuide
+  looksLikeMarkupBytes,
+  resolveSafeVideoFormat,
+  type PlaygroundErrorGuide,
+  type SafeVideoFormatInfo
 } from "./errorGuidance";
 import {
   buildVideoFrameOptions,
@@ -65,6 +67,8 @@ interface VideoOutputItem {
   url: string;
   isBlob: boolean;
   ext?: string;
+  mimeType?: string;
+  formatLabel?: string;
   model: string;
   prompt: string;
   originalPrompt?: string;
@@ -75,6 +79,24 @@ interface VideoOutputItem {
   meta: string;
   asyncStatus?: string;
   taskId?: string;
+}
+
+interface RecoverableVideoJob {
+  jobId: string;
+  statusPath: string;
+  eventsPath: string;
+  model: string;
+  prompt: string;
+  simulated: boolean;
+  hasFirstFrame: boolean;
+  hasLastFrame: boolean;
+  archiveParams: Record<string, unknown>;
+  nodeId?: string;
+  lastStatus: string;
+  lastStage: string;
+  lastProgress: number | null;
+  lastQueuePos: number | null;
+  elapsedBaseSec: number;
 }
 
 interface VideoResultEntry {
@@ -118,6 +140,7 @@ interface VideoJobSnapshot {
 }
 
 const MAX_VIDEOS = 8;
+const MAX_VIDEO_POLL_ROUNDS = 600;
 const SAFE_VIDEO_FILE_PATH_RE = /^\/v1\/videos\/files\/[A-Za-z0-9._-]+$/;
 const VIDEO_JOB_TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "uncertain"]);
 
@@ -188,6 +211,8 @@ const activeJobId = ref("");
 const jobStatusText = ref("");
 const jobProgress = ref<number | null>(null);
 const jobQueuePos = ref<number | null>(null);
+const recoverableJob = ref<RecoverableVideoJob | null>(null);
+const pollExhaustedNotice = ref("");
 const errorText = ref("");
 const errorGuide = ref<PlaygroundErrorGuide | null>(null);
 const videos = ref<VideoOutputItem[]>([]);
@@ -613,7 +638,7 @@ watch(
 watch(
   () => props.model,
   (next, prev) => {
-    if (prev && prev.trim() && next !== prev && (abortCtrl || activeJobId.value)) {
+    if (prev && prev.trim() && next !== prev && (abortCtrl || (loading.value && activeJobId.value))) {
       cancelGenerate();
     }
   }
@@ -696,8 +721,8 @@ function handleErrorAction(): void {
   else if (act === "retry") void generateVideo();
 }
 
-function startTimer(): void {
-  elapsedSec.value = 0;
+function startTimer(baseSec = 0): void {
+  elapsedSec.value = Math.max(0, Math.round(baseSec));
   stopTimer();
   ticker = window.setInterval(() => {
     elapsedSec.value += 1;
@@ -716,6 +741,11 @@ function resetJobProgress(): void {
   jobStatusText.value = "";
   jobProgress.value = null;
   jobQueuePos.value = null;
+}
+
+function clearRecoverableJob(): void {
+  recoverableJob.value = null;
+  pollExhaustedNotice.value = "";
 }
 
 function applyJobSnapshot(snap: VideoJobSnapshot): void {
@@ -737,7 +767,7 @@ function applyJobSnapshot(snap: VideoJobSnapshot): void {
     const stageDesc = stage || "显卡逐帧渲染中";
     jobStatusText.value = prog !== null ? `${stageDesc} · ${prog}%` : stageDesc;
   } else if (st === "completed") {
-    jobStatusText.value = "渲染完成，正在加载 MP4 视频流";
+    jobStatusText.value = "渲染完成，正在加载视频流";
   } else if (stage) {
     jobStatusText.value = stage;
   }
@@ -805,8 +835,13 @@ function extractVideoOutputFromSnapshot(snap: VideoJobSnapshot): {
   videoUrl: string;
   isBlob: boolean;
   entry?: VideoResultEntry;
+  format: SafeVideoFormatInfo | null;
 } | null {
   const firstEntry = snap.result?.data?.[0] || snap.data?.[0];
+  const declaredMime = firstEntry?.mime_type?.trim();
+  if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
+    throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+  }
   const rawDirect =
     snap.video_url ||
     snap.result?.video_url ||
@@ -816,27 +851,34 @@ function extractVideoOutputFromSnapshot(snap: VideoJobSnapshot): {
     "";
   if (rawDirect.trim()) {
     if (/^data:/i.test(rawDirect.trim())) {
+      const format = resolveSafeVideoFormat({ mimeType: declaredMime, b64: rawDirect, url: rawDirect });
+      if (!format) {
+        throw new Error("无法识别服务端返回的视频容器格式（仅支持 MP4 / WebM / Ogg），已安全拦截");
+      }
       return {
-        videoUrl: decodeBase64ToBlobUrl(rawDirect, "video/mp4", "video"),
+        videoUrl: decodeBase64ToBlobUrl(rawDirect, format.mime, "video"),
         isBlob: true,
-        entry: firstEntry
+        entry: firstEntry,
+        format
       };
     }
     const safeUrl = resolvePlayableVideoUrl(rawDirect);
     if (!safeUrl) {
       throw new Error("服务端返回的视频地址协议不受支持，已安全拦截");
     }
-    return { videoUrl: safeUrl, isBlob: false, entry: firstEntry };
+    const format = resolveSafeVideoFormat({ mimeType: declaredMime, url: rawDirect });
+    return { videoUrl: safeUrl, isBlob: false, entry: firstEntry, format };
   }
   if (firstEntry?.b64_json) {
-    const declaredMime = firstEntry.mime_type?.trim();
-    if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
-      throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+    const format = resolveSafeVideoFormat({ mimeType: declaredMime, b64: firstEntry.b64_json });
+    if (!format) {
+      throw new Error("无法识别服务端返回的视频容器格式（仅支持 MP4 / WebM / Ogg），已安全拦截");
     }
     return {
-      videoUrl: decodeBase64ToBlobUrl(firstEntry.b64_json, declaredMime || "video/mp4", "video"),
+      videoUrl: decodeBase64ToBlobUrl(firstEntry.b64_json, format.mime, "video"),
       isBlob: true,
-      entry: firstEntry
+      entry: firstEntry,
+      format
     };
   }
   return null;
@@ -860,7 +902,8 @@ async function cancelRemoteVideoJob(jobId: string): Promise<void> {
 }
 
 function cancelGenerate(): void {
-  const jobId = activeJobId.value;
+  const jobId = activeJobId.value || recoverableJob.value?.jobId || "";
+  clearRecoverableJob();
   resetJobProgress();
   if (jobId) {
     void cancelRemoteVideoJob(jobId);
@@ -871,6 +914,8 @@ function cancelGenerate(): void {
     if (!isUnmounted) {
       ui.notify("info", jobId ? "已通知远端显卡中止视频渲染任务" : "已中止视频生成等待");
     }
+  } else if (jobId && !isUnmounted) {
+    ui.notify("info", "已通知远端显卡中止视频渲染任务");
   }
   stopTimer();
   loading.value = false;
@@ -901,13 +946,7 @@ async function subscribeVideoJobEvents(
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let latest: VideoJobSnapshot | null = null;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (signal.aborted || isUnmounted) return latest;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
+    const consumeLines = (lines: string[]): VideoJobSnapshot | null => {
       for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line.startsWith("data:")) continue;
@@ -918,17 +957,35 @@ async function subscribeVideoJobEvents(
           latest = snap;
           applyJobSnapshot(snap);
           if (VIDEO_JOB_TERMINAL_STATES.has((snap.status || "").trim().toLowerCase())) {
-            try {
-              await reader.cancel();
-            } catch {
-              /* 忽略流关闭异常 */
-            }
             return snap;
           }
         } catch {
           /* 忽略非 JSON 心跳数据帧 */
         }
       }
+      return null;
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (signal.aborted || isUnmounted) return latest;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      const terminalSnap = consumeLines(lines);
+      if (terminalSnap) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* 忽略流关闭异常 */
+        }
+        return terminalSnap;
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      const terminalSnap = consumeLines(buffer.split(/\r?\n/));
+      if (terminalSnap) return terminalSnap;
     }
     return latest;
   } catch (err) {
@@ -943,7 +1000,7 @@ async function pollVideoJobUntilTerminal(
   signal: AbortSignal
 ): Promise<VideoJobSnapshot> {
   let lastSnap: VideoJobSnapshot | null = null;
-  for (let round = 0; round < 600; round += 1) {
+  for (let round = 0; round < MAX_VIDEO_POLL_ROUNDS; round += 1) {
     if (signal.aborted || isUnmounted) {
       throw new DOMException("已中止轮询", "AbortError");
     }
@@ -984,7 +1041,172 @@ async function pollVideoJobUntilTerminal(
       signal.addEventListener("abort", onAbort, { once: true });
     });
   }
-  return lastSnap || { status: "failed", error: "异步视频渲染轮询超时，请稍后重试" };
+  // 轮询上限到达但远端未进入终态时，原样保留最新非终态快照，绝不伪造 completed 或 failed
+  return lastSnap || { status: "running", stage: "远端任务仍在处理中" };
+}
+
+function finalizeAsyncVideoJob(
+  snap: VideoJobSnapshot,
+  ctx: {
+    jobId: string;
+    statusPath: string;
+    eventsPath: string;
+    model: string;
+    prompt: string;
+    simulated: boolean;
+    hasFirstFrame: boolean;
+    hasLastFrame: boolean;
+    archiveParams: Record<string, unknown>;
+    nodeId?: string;
+  }
+): { keepPending: boolean } {
+  const finalState = (snap.status || "").trim().toLowerCase();
+  if (finalState === "cancelled") {
+    clearRecoverableJob();
+    ui.notify("info", "远端视频渲染任务已取消");
+    return { keepPending: false };
+  }
+  if (finalState === "failed" || finalState === "uncertain") {
+    clearRecoverableJob();
+    throw new Error(snap.error || snap.message || "远端视频渲染失败，请稍后重试");
+  }
+  if (finalState !== "completed") {
+    if (ctx.jobId) activeJobId.value = ctx.jobId;
+    const progSuffix = jobProgress.value !== null ? `（当前进度 ${jobProgress.value}%）` : "";
+    const statusLabel = finalState === "queued" || finalState === "pending" ? "排队中" : "处理中";
+    recoverableJob.value = {
+      ...ctx,
+      nodeId: snap.node_id || ctx.nodeId,
+      lastStatus: finalState || "running",
+      lastStage: (snap.stage || "").trim(),
+      lastProgress: jobProgress.value,
+      lastQueuePos: jobQueuePos.value,
+      elapsedBaseSec: elapsedSec.value
+    };
+    jobStatusText.value = `本地轮询已达上限，远端任务仍在${statusLabel}${progSuffix}`;
+    pollExhaustedNotice.value = `本地轮询已达上限，远端视频任务仍在${statusLabel}（未中断）${progSuffix}，已保留任务编号，可继续轮询或刷新进度，无需重新提交。`;
+    ui.notify(
+      "info",
+      "本地轮询已达上限，远端视频任务仍在处理中（未中断）",
+      ctx.jobId ? `任务编号：${ctx.jobId}，可点击「继续轮询 / 刷新进度」恢复查询` : "可稍后继续查询进度"
+    );
+    return { keepPending: true };
+  }
+
+  clearRecoverableJob();
+  const media = extractVideoOutputFromSnapshot(snap);
+  if (!media) {
+    throw new Error("异步视频任务已完成，但未返回有效的视频文件链接或视频数据");
+  }
+  const rewriteInfo = extractPromptRewriteInfo(snap, ctx.prompt);
+  const formatLabel = media.format?.label || "视频";
+  const resultLabel = ctx.simulated
+    ? "演练样片（未调用真实模型）"
+    : media.isBlob
+      ? `生成 ${formatLabel} 异步成片`
+      : `直链 ${formatLabel} 异步成片`;
+  const meta = ctx.simulated
+    ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
+    : `${media.entry?.frames ? `${media.entry.frames} 帧 · ` : ""}${media.entry?.fps ? `${media.entry.fps} 帧/秒 · ` : ""}${media.isBlob ? formatLabel : `直链 ${formatLabel}`} · 耗时 ${elapsedSec.value} 秒`;
+  pushVideoWithCap({
+    id: `vid-${Date.now()}`,
+    url: media.videoUrl,
+    isBlob: media.isBlob,
+    ext: media.format?.ext,
+    mimeType: media.format?.mime,
+    formatLabel: media.format?.label,
+    model: ctx.model,
+    prompt: ctx.prompt,
+    ...rewriteInfo,
+    hasFirstFrame: ctx.hasFirstFrame,
+    hasLastFrame: ctx.hasLastFrame,
+    meta,
+    taskId: ctx.jobId || undefined
+  });
+  ui.notify("success", ctx.simulated ? "已取得演练样片" : "视频渲染完成", meta);
+  emit("archive", {
+    model: ctx.model,
+    nodeId: snap.node_id || ctx.nodeId,
+    prompt: ctx.prompt,
+    outputText: ctx.simulated ? meta : `${resultLabel}（${meta}）`,
+    params: {
+      ...ctx.archiveParams,
+      ...(ctx.simulated ? { mode: "simulation" } : {})
+    }
+  });
+  return { keepPending: false };
+}
+
+async function resumePendingVideoJob(): Promise<void> {
+  const pending = recoverableJob.value;
+  if (!pending || loading.value) return;
+  errorGuide.value = null;
+  if (!props.apiKey.trim()) {
+    errorText.value = "当前尚未配置统一网关接口密钥，点击右侧即可一键签发会话密钥。";
+    errorGuide.value = {
+      kind: "missing_key",
+      hint: "签发后自动保存在当前标签页会话内，随后可继续查询原异步视频任务，无需重新提交。",
+      action: "issue_key",
+      actionLabel: "一键签发临时密钥"
+    };
+    return;
+  }
+
+  loading.value = true;
+  errorText.value = "";
+  pollExhaustedNotice.value = "";
+  activeJobId.value = pending.jobId;
+  jobStatusText.value = "正在恢复查询远端视频任务进度...";
+  jobProgress.value = pending.lastProgress;
+  jobQueuePos.value = pending.lastQueuePos;
+  startTimer(pending.elapsedBaseSec);
+  const controller = new AbortController();
+  abortCtrl = controller;
+  let keepPending = true;
+  let lastHttpStatus = 0;
+
+  try {
+    const authHeader = `Bearer ${props.apiKey.trim()}`;
+    let snap: VideoJobSnapshot | null = pending.eventsPath
+      ? await subscribeVideoJobEvents(pending.eventsPath, authHeader, controller.signal)
+      : null;
+    if (isUnmounted || controller.signal.aborted) return;
+    if ((!snap || !VIDEO_JOB_TERMINAL_STATES.has((snap.status || "").trim().toLowerCase())) && pending.statusPath) {
+      snap = await pollVideoJobUntilTerminal(pending.statusPath, authHeader, controller.signal);
+      if (isUnmounted || controller.signal.aborted) return;
+    }
+    if (!snap) {
+      snap = { status: pending.lastStatus || "running", stage: pending.lastStage, progress: pending.lastProgress ?? undefined };
+    }
+    const outcome = finalizeAsyncVideoJob(snap, pending);
+    keepPending = outcome.keepPending;
+  } catch (err) {
+    if (isUnmounted || controller.signal.aborted) return;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      ui.notify("info", "已中止视频进度查询等待");
+      keepPending = false;
+    } else {
+      const msg = translateNetworkError(err);
+      errorText.value = msg;
+      errorGuide.value = classifyPlaygroundError(lastHttpStatus, msg);
+      // 仅在已知任务因非终态查询失败时保留任务编号，避免误丢任务或重复提交
+      if (recoverableJob.value) {
+        recoverableJob.value = { ...recoverableJob.value, elapsedBaseSec: elapsedSec.value };
+        keepPending = true;
+      } else {
+        keepPending = false;
+      }
+    }
+  } finally {
+    if (abortCtrl === controller) {
+      stopTimer();
+      if (!keepPending) {
+        resetJobProgress();
+      }
+      abortCtrl = null;
+      loading.value = false;
+    }
+  }
 }
 
 function formatFrameSourceTag(v: VideoOutputItem): string {
@@ -1039,12 +1261,15 @@ async function generateVideo(): Promise<void> {
 
   loading.value = true;
   errorText.value = "";
+  clearRecoverableJob();
   resetJobProgress();
   jobStatusText.value = "正在提交视频渲染任务...";
   startTimer();
   const controller = new AbortController();
   abortCtrl = controller;
   let lastHttpStatus = 0;
+  let keepPending = false;
+  let submittedJobContext: RecoverableVideoJob | null = null;
 
   try {
     const requestedFrames = frames.value !== null && isMiniMaxH3.value ? Math.max(124, frames.value) : frames.value;
@@ -1114,6 +1339,28 @@ async function generateVideo(): Promise<void> {
 
       const statusPath = (snap.status_url || (jobId ? `/v1/videos/jobs/${encodeURIComponent(jobId)}` : "")).trim();
       const eventsPath = (snap.events_url || (jobId ? `/v1/videos/jobs/${encodeURIComponent(jobId)}/events` : "")).trim();
+      const jobCtx = {
+        jobId,
+        statusPath,
+        eventsPath,
+        model,
+        prompt,
+        simulated: simulatedJob,
+        hasFirstFrame,
+        hasLastFrame,
+        archiveParams,
+        nodeId: snap.node_id || archiveNodeId(jobRes)
+      };
+      if (jobId) {
+        submittedJobContext = {
+          ...jobCtx,
+          lastStatus: (snap.status || "").trim().toLowerCase() || "queued",
+          lastStage: (snap.stage || "").trim(),
+          lastProgress: jobProgress.value,
+          lastQueuePos: jobQueuePos.value,
+          elapsedBaseSec: elapsedSec.value
+        };
+      }
       const initialState = (snap.status || "").trim().toLowerCase();
       if (jobId && !VIDEO_JOB_TERMINAL_STATES.has(initialState)) {
         const sseSnap = eventsPath ? await subscribeVideoJobEvents(eventsPath, authHeader, controller.signal) : null;
@@ -1125,47 +1372,11 @@ async function generateVideo(): Promise<void> {
         }
       }
 
-      const finalState = (snap.status || "").trim().toLowerCase();
-      if (finalState === "cancelled") {
-        ui.notify("info", "远端视频渲染任务已取消");
-        return;
+      if (VIDEO_JOB_TERMINAL_STATES.has((snap.status || "").trim().toLowerCase())) {
+        submittedJobContext = null;
       }
-      if (finalState === "failed" || finalState === "uncertain") {
-        throw new Error(snap.error || snap.message || "远端视频渲染失败，请稍后重试");
-      }
-
-      const media = extractVideoOutputFromSnapshot(snap);
-      if (!media) {
-        throw new Error("异步视频任务已完成，但未返回有效的 MP4 文件链接或视频数据");
-      }
-      const rewriteInfo = extractPromptRewriteInfo(snap, prompt);
-      const resultLabel = simulatedJob ? "演练样片（未调用真实模型）" : "直链 MP4 异步成片";
-      const meta = simulatedJob
-        ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
-        : `${media.entry?.frames ? `${media.entry.frames} 帧 · ` : ""}${media.entry?.fps ? `${media.entry.fps} 帧/秒 · ` : ""}直链 MP4 · 耗时 ${elapsedSec.value} 秒`;
-      pushVideoWithCap({
-        id: `vid-${Date.now()}`,
-        url: media.videoUrl,
-        isBlob: media.isBlob,
-        model,
-        prompt,
-        ...rewriteInfo,
-        hasFirstFrame,
-        hasLastFrame,
-        meta,
-        taskId: jobId || undefined
-      });
-      ui.notify("success", simulatedJob ? "已取得演练样片" : "视频渲染完成", meta);
-      emit("archive", {
-        model,
-        nodeId: snap.node_id || archiveNodeId(jobRes),
-        prompt,
-        outputText: simulatedJob ? meta : `${resultLabel}（${meta}）`,
-        params: {
-          ...archiveParams,
-          ...(simulatedJob ? { mode: "simulation" } : {})
-        }
-      });
+      const outcome = finalizeAsyncVideoJob(snap, jobCtx);
+      keepPending = outcome.keepPending;
       return;
     }
 
@@ -1194,22 +1405,39 @@ async function generateVideo(): Promise<void> {
       throw new Error(translateHttpError(res.status, parsedErr, rawErr, "/v1/videos/generations"));
     }
 
-    // 路径一：上游直接返回裸 video/mp4 或二进制视频流（统一收口为白名单视频类型）
+    // 路径一：上游直接返回裸视频流或二进制视频流（综合响应头与字节魔数识别真实容器，绝不强标 MP4）
     if (contentType.startsWith("video/") || contentType.includes("application/octet-stream")) {
       const rawBlob = await res.blob();
       if (isUnmounted || controller.signal.aborted) return;
       if (rawBlob.size === 0) throw new Error("服务端返回了空的视频二进制流");
-      const safeType = sanitizeMediaMime(contentType, "video/mp4", "video");
-      const ext = safeType === "video/webm" ? "webm" : safeType === "video/ogg" ? "ogg" : "mp4";
+      let rawBytes: Uint8Array | null = null;
+      if (typeof rawBlob.arrayBuffer === "function") {
+        rawBytes = new Uint8Array(await rawBlob.arrayBuffer());
+        if (looksLikeMarkupBytes(rawBytes)) {
+          throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+        }
+      }
+      const isOctetStream = contentType.includes("application/octet-stream");
+      const detectedFormat = resolveSafeVideoFormat({
+        mimeType: isOctetStream ? undefined : contentType,
+        bytes: rawBytes
+      });
+      if (!detectedFormat) {
+        throw new Error("无法识别服务端返回的视频容器格式（仅支持 MP4 / WebM / Ogg），已安全拦截");
+      }
+      const safeType = detectedFormat.mime;
+      const ext = detectedFormat.ext;
       const blob = new Blob([rawBlob], { type: safeType });
       const videoUrl = URL.createObjectURL(blob);
-      const resultLabel = simulated ? "演练样片（未调用真实模型）" : `直出 ${ext.toUpperCase()} 视频流`;
+      const resultLabel = simulated ? "演练样片（未调用真实模型）" : `直出 ${detectedFormat.label} 视频流`;
       const meta = `${resultLabel} · ${formatBytes(blob.size)} · 耗时 ${elapsedSec.value} 秒`;
       pushVideoWithCap({
         id: `vid-${Date.now()}`,
         url: videoUrl,
         isBlob: true,
         ext,
+        mimeType: safeType,
+        formatLabel: detectedFormat.label,
         model,
         prompt,
         hasFirstFrame,
@@ -1271,39 +1499,66 @@ async function generateVideo(): Promise<void> {
         ui.notify("info", "视频已进入异步渲染队列", `任务编号：${taskId}`);
         return;
       }
-      throw new Error("服务端未返回有效 MP4 视频流或异步任务回执");
+      throw new Error("服务端未返回有效视频流或异步任务回执");
     }
 
     let videoUrl = "";
     let isBlob = false;
+    let videoFormat: SafeVideoFormatInfo | null = null;
     if (first?.b64_json) {
       const declaredMime = first.mime_type?.trim();
       if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
         throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
       }
-      videoUrl = decodeBase64ToBlobUrl(first.b64_json, declaredMime || "video/mp4", "video");
+      videoFormat = resolveSafeVideoFormat({ mimeType: declaredMime, b64: first.b64_json });
+      if (!videoFormat) {
+        throw new Error("无法识别服务端返回的视频容器格式（仅支持 MP4 / WebM / Ogg），已安全拦截");
+      }
+      videoUrl = decodeBase64ToBlobUrl(first.b64_json, videoFormat.mime, "video");
       isBlob = true;
     } else if (/^data:/i.test(directUrl.trim())) {
-      videoUrl = decodeBase64ToBlobUrl(directUrl, "video/mp4", "video");
+      const declaredMime = first?.mime_type?.trim();
+      if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
+        throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+      }
+      videoFormat = resolveSafeVideoFormat({ mimeType: declaredMime, b64: directUrl, url: directUrl });
+      if (!videoFormat) {
+        throw new Error("无法识别服务端返回的视频容器格式（仅支持 MP4 / WebM / Ogg），已安全拦截");
+      }
+      videoUrl = decodeBase64ToBlobUrl(directUrl, videoFormat.mime, "video");
       isBlob = true;
     } else if (SAFE_VIDEO_FILE_PATH_RE.test(directUrl.trim())) {
+      const declaredMime = first?.mime_type?.trim();
+      if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
+        throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+      }
+      videoFormat = resolveSafeVideoFormat({ mimeType: declaredMime, url: directUrl });
       videoUrl = resolveApiUrl(directUrl.trim());
     } else if (isSafeHttpUrl(directUrl)) {
+      const declaredMime = first?.mime_type?.trim();
+      if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
+        throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+      }
+      videoFormat = resolveSafeVideoFormat({ mimeType: declaredMime, url: directUrl });
       videoUrl = directUrl.trim();
     } else {
-      // 上游返回的地址会绑定到"下载 MP4"链接，非 http(s) 协议（如 javascript:、blob:）一律丢弃。
+      // 上游返回的地址会绑定到下载链接，非 http(s) 协议（如 javascript:、blob:）一律丢弃。
       throw new Error("服务端返回的视频地址协议不受支持，已拦截");
     }
 
     const rewriteInfo = extractPromptRewriteInfo(parsed, prompt);
-    const resultLabel = simulated ? "演练样片（未调用真实模型）" : "生成 MP4 视频";
+    const formatLabel = videoFormat?.label || "视频";
+    const resultLabel = simulated ? "演练样片（未调用真实模型）" : `生成 ${formatLabel} 视频`;
     const meta = simulated
       ? `${resultLabel} · 耗时 ${elapsedSec.value} 秒`
-      : `${first?.frames ? `${first.frames} 帧 · ` : ""}${first?.fps ? `${first.fps} 帧/秒 · ` : ""}耗时 ${elapsedSec.value} 秒`;
+      : `${first?.frames ? `${first.frames} 帧 · ` : ""}${first?.fps ? `${first.fps} 帧/秒 · ` : ""}${videoFormat ? `${formatLabel} · ` : ""}耗时 ${elapsedSec.value} 秒`;
     pushVideoWithCap({
       id: `vid-${Date.now()}`,
       url: videoUrl,
       isBlob,
+      ext: videoFormat?.ext,
+      mimeType: videoFormat?.mime,
+      formatLabel: videoFormat?.label,
       model,
       prompt,
       ...rewriteInfo,
@@ -1330,11 +1585,24 @@ async function generateVideo(): Promise<void> {
       const msg = translateNetworkError(err);
       errorText.value = msg;
       errorGuide.value = classifyPlaygroundError(lastHttpStatus, msg);
+      // 异步建单已成功但中途遇到网络/状态查询波动（非远端终态失败）时，保留任务编号供继续查询，避免重复提交
+      if (submittedJobContext && activeJobId.value) {
+        recoverableJob.value = {
+          ...submittedJobContext,
+          lastProgress: jobProgress.value,
+          lastQueuePos: jobQueuePos.value,
+          elapsedBaseSec: elapsedSec.value
+        };
+        pollExhaustedNotice.value = "查询进度时连接中断，远端视频任务可能仍在处理中，已保留任务编号，可点击「继续轮询 / 刷新进度」恢复，无需重新提交。";
+        keepPending = true;
+      }
     }
   } finally {
     if (abortCtrl === controller) {
       stopTimer();
-      resetJobProgress();
+      if (!keepPending) {
+        resetJobProgress();
+      }
       abortCtrl = null;
       loading.value = false;
     }
@@ -1669,6 +1937,39 @@ onDeactivated(() => {
       </div>
 
       <div
+        v-if="!loading && recoverableJob"
+        role="status"
+        data-testid="video-poll-exhausted-banner"
+        class="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-200"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-medium">{{ pollExhaustedNotice || "本地轮询已达上限，远端视频任务仍在处理中（未中断）" }}</span>
+          <span class="font-mono text-[10px] opacity-85">任务 {{ recoverableJob.jobId }}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="video-resume-poll-btn"
+            class="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+            @click="void resumePendingVideoJob()"
+          >
+            <RefreshCw class="h-3 w-3" />
+            继续轮询 / 刷新进度
+          </button>
+          <CopyButton :text="recoverableJob.jobId" label="复制任务编号" toast-target="异步任务编号" size="xs" />
+          <button
+            type="button"
+            data-testid="video-cancel-pending-btn"
+            class="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+            @click="cancelGenerate"
+          >
+            <Square class="h-3 w-3" />
+            中止远端任务
+          </button>
+        </div>
+      </div>
+
+      <div
         v-if="errorText"
         class="space-y-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300"
       >
@@ -1874,7 +2175,7 @@ onDeactivated(() => {
               class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 font-medium text-nexus-text hover:border-sky-500/50 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:text-white"
             >
               <Download class="h-3 w-3" />
-              下载 {{ (v.ext || "mp4").toUpperCase() }}
+              下载 {{ v.formatLabel || (v.ext ? v.ext.toUpperCase() : "视频") }}
             </a>
           </div>
         </div>

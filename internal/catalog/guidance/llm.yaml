@@ -313,7 +313,7 @@ guides:
     measured_summary: "G4-96GB实测62~64词元/秒、首字0.08秒、400K并发24.3倍"
     recommended_gpus: ["G4-Blackwell-96GB"]
     best_for: ["400K图文长文", "稠密稳定智能体", "四档深度思考"]
-    why_choose: "Meta官方量化感知蒸馏四比特版，仅16.7G权重就在G4开出400K窗口24倍并发与原生看图能力。"
+    why_choose: "Meta官方量化感知蒸馏四比特版，仅16.7G权重就在G4开出400K窗口24倍并发与原生看图，并支持一键开官方DFlash2加速。"
     avoid_when: "仅限G4显卡且30B稠密速度（64词元/秒）慢于混合专家；纯求极速响应优先选Qwen4或Qwen3.6 NVFP4。"
   - id: "model-qwen3-coder-next-nvfp4"
     tier: "specialized"
@@ -363,3 +363,12 @@ guides:
     best_for: ["G4单文件极简", "内置DFlash2加速", "可选MXFP8准无损"]
     why_choose: "Basalt单文件引擎把PLE、视觉、MTP与DFlash 2打成32G单包，默认128K四路并发，可选57.6G准BF16，自由商用。"
     avoid_when: "仅支持Blackwell G4（L4/A100/H100架构不兼容已硬拦截），当前速度为估算未实测；需实测百词元选vLLM NVFP4版。"
+  - id: "model-muse-glimmer-15-30b-basalt"
+    tier: "recommended"
+    badge: "G4稠密18G极速包"
+    commercial_use: "friendly"
+    speed_verified: false
+    recommended_gpus: ["G4-Blackwell-96GB"]
+    best_for: ["G4稠密单包极速", "内置DFlash2提速", "零闲置动态看图"]
+    why_choose: "Basalt单包将Muse Glimmer 1.5 NVFP4、视觉塔与DFlash2压缩进18G文件，动态看图闲置零显存且自由商用。"
+    avoid_when: "仅支持Blackwell G4（非SM120架构硬拦截），当前为估算速度待实测；需400K大并发或实测基线选vLLM NVFP4版。"

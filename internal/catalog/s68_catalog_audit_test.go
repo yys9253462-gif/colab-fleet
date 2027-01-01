@@ -12,8 +12,8 @@ import (
 // TestS68CatalogFull74CalibrationAndGuard 严格校验全 74 款内置模型的显存、磁盘、规范显卡档位、
 // 真机物理显存安全上限（通用 92% / vLLM 90% 池）、悬崖死锁区零命中与第四章全量校准基准。
 func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
-	if ExpectedBuiltinCount != 141 {
-		t.Fatalf("内置模型预期总数必须保持 141，实际为 %d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 144 {
+		t.Fatalf("内置模型预期总数必须保持 144，实际为 %d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
@@ -25,8 +25,8 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 
 	// 1. 验证五大分类精确计数，不删减既有模型 ID。
 	wantCategoryCounts := map[Category]int{
-		CategoryLLM:        39,
-		CategoryUncensored: 36,
+		CategoryLLM:        40,
+		CategoryUncensored: 38,
 		CategoryImage:      25,
 		CategoryVideo:      11,
 		CategoryAudio:      30,
@@ -269,8 +269,11 @@ func TestS68CatalogFull74CalibrationAndGuard(t *testing.T) {
 		"model-drama-3-int4":                  {64.0, 28.0, "A100-80GB", "int4", 0},
 		"model-funasr-sensevoice-small":       {3.0, 2.0, "T4-16GB", "fp32", 0},
 		"model-fun-asr-nano-2512":             {3.5, 4.0, "L4-24GB", "bf16", 0},
-		"model-dots-tts-mf":                   {16.0, 8.0, "L4-24GB", "bf16", 0},
-		"model-qwen3-tts-06b-l4":              {10.5, 5.0, "L4-24GB", "bf16", 0},
+		"model-dots-tts-mf":                         {16.0, 8.0, "L4-24GB", "bf16", 0},
+		"model-qwen3-tts-06b-l4":                    {10.5, 5.0, "L4-24GB", "bf16", 0},
+		"model-muse-glimmer-15-30b-basalt":          {24.5, 20.0, "G4-Blackwell-96GB", "nvfp4", 0},
+		"model-muse-glimmer-15-30b-uncensored-basalt": {24.5, 20.0, "G4-Blackwell-96GB", "nvfp4", 0},
+		"model-muse-glimmer-15-30b-uncensored-vllm": {61.5, 65.0, "A100-80GB", "bf16", 0},
 	}
 
 	if len(expected) != ExpectedBuiltinCount {

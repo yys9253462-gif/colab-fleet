@@ -126,22 +126,29 @@ echo "[阶段 3/4] 正在生成 basalt_config.json（version 2，127.0.0.1:${NEX
 python3 - "$NEXUS_BASALT_MANIFEST_FILE" "$NEXUS_BASALT_CONFIG_FILE" <<'__NEXUS_BASALT_CFG__'
 import json, os, pathlib, sys, tempfile
 man = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+repo_low = (os.environ.get("NEXUS_BASALT_REPO") or "").strip().lower()
+alias_val = (os.environ.get("NEXUS_BASALT_ALIAS") or os.environ.get("NEXUS_BASALT_REPO") or "basalt-model").strip()
+is_glimmer = ("muse-glimmer" in repo_low) or ("museglimmer" in repo_low) or ("muse-glimmer" in alias_val.lower()) or ("museglimmer" in alias_val.lower())
 drafter = (os.environ.get("NEXUS_BASALT_DRAFTER") or "dflash2").strip().lower()
 vision_val = (os.environ.get("NEXUS_BASALT_VISION") or "off").strip().lower()
 if vision_val == "on":
     vision_val = "dynamic"
+ple_io = (os.environ.get("NEXUS_BASALT_PLE_IO") or "").strip().lower()
 model_entry = {
     "model": str(man["model_path"]),
-    "alias": (os.environ.get("NEXUS_BASALT_ALIAS") or os.environ.get("NEXUS_BASALT_REPO") or "basalt-model").strip(),
+    "alias": alias_val,
     "gpu": 0,
     "kv": (os.environ.get("NEXUS_BASALT_KV") or "int8").strip().lower(),
     "max-context": int((os.environ.get("NEXUS_BASALT_CTX") or "131072").strip()),
-    "ple-io": (os.environ.get("NEXUS_BASALT_PLE_IO") or "ram").strip().lower(),
     "vision": vision_val,
     "max-running": int((os.environ.get("NEXUS_BASALT_MAX_RUNNING") or "4").strip()),
 }
+if not is_glimmer and ple_io in ("ram", "direct"):
+    model_entry["ple-io"] = ple_io
 if drafter == "off":
     model_entry["spec"] = 0
+elif is_glimmer:
+    model_entry["spec"] = 16
 elif drafter:
     model_entry["drafter"] = drafter
 cfg = {

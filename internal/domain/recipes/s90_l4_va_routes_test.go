@@ -1,4 +1,4 @@
-// 本文件验证阶段 2.5 视频多路线决议器、视频/语音/转写适配器渲染、同卡共驻降池护栏、动态显存联动、架构拦截与 141 款零死锁区。
+// 本文件验证阶段 2.5 视频多路线决议器、视频/语音/转写适配器渲染、同卡共驻降池护栏、动态显存联动、架构拦截与 144 款零死锁区。
 package recipes
 
 import (
@@ -28,8 +28,8 @@ func (c *captureDeployExecutor) ExecNodeCommand(_ context.Context, _ string, com
 // 3）4 款大卡视频配方平滑透传原 spec 默认值。
 func TestS90VideoQuantRoutesConsistencyAndSingleRoutePassthrough(t *testing.T) {
 	cat := catalog.MustLoad()
-	if cat.Len() != 141 {
-		t.Fatalf("内置配方总数应为 141，实际 %d", cat.Len())
+	if cat.Len() != 144 {
+		t.Fatalf("内置配方总数应为 144，实际 %d", cat.Len())
 	}
 	videos := cat.ByCategory(string(catalog.CategoryVideo))
 	if len(videos) != 11 {
@@ -578,13 +578,13 @@ func TestS90DynamicVRAMArchitectureGuardsAndAll136NoDeadlock(t *testing.T) {
 		}
 	}
 
-	// 4. 全量 141 款内置配方严禁落入 L4 (20.69, 22.08] 或 T4 (13.80, 14.72] 悬崖死锁区
+	// 4. 全量 144 款内置配方严禁落入 L4 (20.69, 22.08] 或 T4 (13.80, 14.72] 悬崖死锁区
 	allRecipes, err := svc.ListRecipes(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(allRecipes) != 141 {
-		t.Fatalf("ListRecipes 应返回 141 款内置配方，实际 %d", len(allRecipes))
+	if len(allRecipes) != 144 {
+		t.Fatalf("ListRecipes 应返回 144 款内置配方，实际 %d", len(allRecipes))
 	}
 	for _, rec := range allRecipes {
 		v := rec.DefaultVRAMGB

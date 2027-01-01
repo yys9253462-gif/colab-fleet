@@ -326,7 +326,7 @@
             "type": "number"
           },
           "balance_partial": {
-            "description": "是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计",
+            "description": "是否处于已知与未公开余额混合状态（known\u003e0 且 unknown\u003e0；全部未公开时为 false，由 known=0 且 unknown\u003e0 表达）",
             "type": "boolean"
           },
           "burn_forecast_text": {
@@ -4892,7 +4892,7 @@
             "type": "number"
           },
           "balance_partial": {
-            "description": "是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计",
+            "description": "是否处于已知与未公开余额混合状态（known\u003e0 且 unknown\u003e0；全部未公开时为 false，由 known=0 且 unknown\u003e0 表达）",
             "type": "boolean"
           },
           "by_account": {
@@ -10316,6 +10316,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "mmproj": {
+            "description": "可选 GGUF 视觉多模态投影开关（on/off/auto）",
+            "type": "string"
+          },
           "model_id": {
             "description": "本次部署实际使用的模型仓库",
             "type": "string"
@@ -10350,7 +10354,7 @@
             "type": "string"
           },
           "spec_mode": {
-            "description": "可选投机解码模式（auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark）",
+            "description": "可选投机解码模式（auto/on/off/mtp/dflash/dmtp5/dflash2/dfly2.1/dspark）",
             "type": "string"
           },
           "strata_variant": {

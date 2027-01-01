@@ -315,6 +315,9 @@ func buildMatrixRecipeParams(rec RecipeOut, req VRAMMatrixRequest) map[string]an
 	if strings.TrimSpace(req.SpecMode) != "" {
 		params["spec_mode"] = strings.ToLower(strings.TrimSpace(req.SpecMode))
 	}
+	if strings.TrimSpace(req.MMProj) != "" {
+		params["mmproj"] = strings.ToLower(strings.TrimSpace(req.MMProj))
+	}
 	return params
 }
 
@@ -424,6 +427,9 @@ func overlayMatrixRequestOnDeployment(req VRAMMatrixRequest, rec RecipeOut, exis
 	}
 	if strings.TrimSpace(req.SpecMode) == "" {
 		req.SpecMode = strings.ToLower(strings.TrimSpace(toString(existing["spec_mode"])))
+	}
+	if strings.TrimSpace(req.MMProj) == "" {
+		req.MMProj = strings.ToLower(strings.TrimSpace(toString(existing["mmproj"])))
 	}
 	return req
 }

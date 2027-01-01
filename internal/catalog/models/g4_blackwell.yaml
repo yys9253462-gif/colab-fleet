@@ -95,7 +95,7 @@ models:
   - id: "model-muse-glimmer-15-30b-nvfp4"
     name: "Muse Glimmer 1.5 30B NVFP4（Meta 官方 Blackwell 极速版）"
     category: "llm"
-    description: "Meta 官方量化感知蒸馏 Muse Glimmer 1.5 30B 原生 NVFP4（Apache-2.0，G4 真机实测权重 16.68 GiB、可用 KV 74.63 GiB、400K 并发 24.3x、实测 62–64 tok/s、首字 0.07–0.09s），原生 1M 上下文与四档思考。"
+    description: "Meta 官方量化感知蒸馏 Muse Glimmer 1.5 30B 原生 NVFP4（Apache-2.0，G4 真机实测权重 16.68 GiB、可用 KV 74.63 GiB、400K 并发 24.3x、裸跑实测 62–64 tok/s、首字 0.07–0.09s），原生 1M 上下文与四档思考，支持一键开启官方 DFlash-2 投机解码（NVFP4-assistant 仅 1.74 GiB）。"
     default_gpu: "G4-Blackwell-96GB"
     estimated_vram_gb: 22.7
     estimated_disk_gb: 19
@@ -115,6 +115,8 @@ models:
       kv_cache_dtype: "fp8"
       max_model_len: 409600
       max_num_seqs: 64
+      spec_mode: "off"
+      spec_draft_n_max: 15
       flashinfer_autotune: "fast_start"
       tool_call_parser: "muse_glimmer"
       reasoning_parser: "muse_glimmer"
@@ -130,6 +132,8 @@ models:
       - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 409600}
       - {key: "max_num_seqs", label: "最大并发序列数（防 Mamba 超块）", type: "number", default: 64}
+      - {key: "spec_mode", label: "官方 DFlash-2 投机解码（NVFP4-assistant 1.74G）", type: "select", default: "off", options: ["off", "dflash"]}
+      - {key: "spec_draft_n_max", label: "DFlash-2 单步预测词元数", type: "number", default: 15}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen3-coder-next-nvfp4"
@@ -429,5 +433,50 @@ models:
       - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "nvfp4", "auto"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
       - {key: "max_num_seqs", label: "最大并发序列数（防 Mamba 超块）", type: "number", default: 64}
+      - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-muse-glimmer-15-30b-uncensored-vllm"
+    name: "Muse Glimmer 1.5 30B 无审查旗舰（vLLM 原版 BF16/FP8 + DFlash 2）"
+    category: "uncensored"
+    description: "OpenUncensored 378 赞消融去拒绝版 Muse Glimmer 1.5 30B（Apache-2.0，原版 BF16 权重 55.47 GiB 保留完整多模态视觉、四档思考与工具调用）。默认开启官方 DFlash-2 投机解码（meta-models/Muse-Glimmer-1.5-30B-assistant 5.16 GiB，无损提速且最终词元 100% 由无审查主模型校验），80GB/G4 稳跑 BF16 无损，40GB 卡可切在线 FP8 并关闭草稿头运行。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 61.5
+    estimated_disk_gb: 65
+    model_repo: "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored"
+    license_name: "Apache-2.0"
+    params_b: 30
+    default_quant: "bf16"
+    release_label: "2026-12 DFlash2"
+    source_url: "https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "bf16"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      max_num_seqs: 32
+      spec_mode: "dflash"
+      spec_draft_n_max: 15
+      flashinfer_autotune: "fast_start"
+      tool_call_parser: "muse_glimmer"
+      reasoning_parser: "muse_glimmer"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "80G/G4 估算加速（原版无损 BF16 + 官方 DFlash 2 投机解码；待真机实测）"
+      l4_ttft_label: "估算首字 <0.15s"
+      vram_ledger: "主权重 51.66G（含视觉）+ DFlash2 助手 5.50G + 128K FP8 KV 0.91G + 开销 3.80G → 约 61.9G（A100-80GB/H100/G4 稳跑；40G 卡切 FP8+关草稿约 32.5G）"
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --max-num-seqs {max_num_seqs} --kv-cache-dtype {kv_cache_dtype} --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer > /tmp/nexus_glimmer15_unc_vllm_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_glimmer15_unc_vllm_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored"}
+      - {key: "quantization", label: "量化方式", type: "select", default: "bf16", options: ["bf16", "fp8"]}
+      - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "fp8", options: ["fp8", "auto", "nvfp4"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "max_num_seqs", label: "最大并发序列数", type: "number", default: 32}
+      - {key: "spec_mode", label: "官方 DFlash-2 投机解码（assistant 5.16G）", type: "select", default: "dflash", options: ["dflash", "off"]}
+      - {key: "spec_draft_n_max", label: "DFlash-2 单步预测词元数", type: "number", default: 15}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}

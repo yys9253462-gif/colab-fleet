@@ -292,6 +292,9 @@ func modelCacheLayout(repo string) (cacheLayout, bool) {
 		// 按瑞典 A6 887,808 词元实测极限校准（含 QSA 索引块对齐与 PagedAttention 页碎片，24,576 字节/词元），杜绝 900K 在 G4 误放行。
 		p = cacheLayout{fullBytesPerToken: 24576, fixedBytesPerSeq: recurrentCacheBytes(30, 4096, 16, 128) + 10*4*(128*2+3*8)}
 	case "meta-models/muse-glimmer-1.5-30b", "meta-models/muse-glimmer-1.5-30b-nvfp4",
+		"openuncensored/muse-glimmer-1.5-30b-uncensored", "nokeepai/muse-glimmer-1.5-30b-unbound",
+		"jesdga/muse-glimmer-1.5-basalt", "nokeepai/muse-glimmer-1.5-30b-unbound-basalt",
+		"pfrdn/muse-glimmer-1.5-30b-nvfp4-uncensored-basalt",
 		"meta-models/muse-glimmer-1.5-30b-gguf",
 		"unsloth/muse-glimmer-1.5-30b-gguf", "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
 		// 52 层中 13 层全注意力、39 层滑窗 2048，每层 2 个 KV 头、头维 128。
@@ -421,6 +424,9 @@ func modelGGUFAuxMemory(rec RecipeOut, params map[string]any, quantTag string) (
 		case "meta-models/muse-glimmer-1.5-30b-gguf", "unsloth/muse-glimmer-1.5-30b-gguf":
 			diskGiB += 1.55
 			vramGiB += 1.95 // 1.55 GiB INT4/Q4 mmproj + 0.40 GiB 视觉编码临时缓冲
+		case "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf":
+			diskGiB += 3.58
+			vramGiB += 3.98 // 3.58 GiB F16 mmproj + 0.40 GiB 视觉编码临时缓冲
 		case "openbmb/minicpm-v-4.7-35b-a3b-gguf":
 			diskGiB += 0.85
 			vramGiB += 1.25 // 0.85 GiB mmproj-f16-4x + 0.40 GiB 视觉编码缓冲

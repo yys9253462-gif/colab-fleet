@@ -183,10 +183,36 @@ const reportedTotalBalance = computed(() => accountsQuery.data.value?.total_cu_b
 const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
 const usableBalance = computed(() => accountsQuery.data.value?.usable_cu_balance ?? 0);
 
+const coverageSummary = computed(() => {
+  const ledgerVal = ledgerQuery.data.value as
+    | Partial<Pick<AccountListSummary, "balance_partial" | "known_balance_accounts" | "unknown_balance_accounts">>
+    | undefined;
+  if (
+    ledgerVal &&
+    (typeof ledgerVal.known_balance_accounts === "number" ||
+      typeof ledgerVal.unknown_balance_accounts === "number" ||
+      typeof ledgerVal.balance_partial === "boolean")
+  ) {
+    return ledgerQuery.data.value;
+  }
+  const accVal = accountsQuery.data.value as
+    | Partial<Pick<AccountListSummary, "balance_partial" | "known_balance_accounts" | "unknown_balance_accounts">>
+    | undefined;
+  if (
+    accVal &&
+    (typeof accVal.known_balance_accounts === "number" ||
+      typeof accVal.unknown_balance_accounts === "number" ||
+      typeof accVal.balance_partial === "boolean")
+  ) {
+    return accVal;
+  }
+  return ledgerQuery.data.value;
+});
+
 const poolBalanceCoverage = computed(() => {
   const input = {
     mode: isSimulationMode.value ? "simulation" : "live",
-    summary: ledgerQuery.data.value,
+    summary: coverageSummary.value,
     accounts: accountItems.value,
     accountsLoaded: accountsQuery.isSuccess?.value ?? accountsQuery.data.value !== undefined,
     accountsError: accountsQuery.isError?.value ?? false,
@@ -204,21 +230,28 @@ const poolBalanceCoverage = computed(() => {
     allUnknown,
     knownCount: reportedBalanceCount.value,
     unknownCount: unreportedBalanceCount.value,
-    maskLabel: "待核对",
+    maskLabel: "未公开",
     coverageNote: ""
   };
 });
 
 const allUnreported = computed(
   () =>
-    (activeBalanceAccounts.value.length > 0 && unreportedBalanceCount.value === activeBalanceAccounts.value.length) ||
-    poolBalanceCoverage.value.allUnknown
+    !isSimulationMode.value &&
+    ((activeBalanceAccounts.value.length > 0 && unreportedBalanceCount.value === activeBalanceAccounts.value.length) ||
+      poolBalanceCoverage.value.allUnknown)
 );
 const hasUnreportedWithZeroUsable = computed(
   () => !allUnreported.value && (unreportedBalanceCount.value > 0 || poolBalanceCoverage.value.isPartial) && usableBalance.value <= 0
 );
 const balanceCardLabel = computed(() =>
-  isSimulationMode.value ? "全池剩余计算单元" : poolBalanceCoverage.value.isPartial ? "已知余额合计" : "全池剩余计算单元"
+  isSimulationMode.value
+    ? "全池剩余计算单元"
+    : allUnreported.value
+    ? "全池剩余计算单元"
+    : poolBalanceCoverage.value.isPartial
+    ? "已知余额合计"
+    : "全池剩余计算单元"
 );
 
 const balanceCardSubtitle = computed(() => {
@@ -768,7 +801,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         :label="balanceCardLabel ?? '全池剩余计算单元'"
         tone="balance"
         :icon="Coins"
-        :amount="allUnreported ? '待核对' : reportedTotalBalance.toFixed(1)"
+        :amount="allUnreported ? (poolBalanceCoverage?.maskLabel || '未公开') : reportedTotalBalance.toFixed(1)"
         :unit="allUnreported ? '' : '计算单元'"
         :note="balanceCardSubtitle"
         :loading="accountsQuery.isLoading.value"

@@ -4,6 +4,7 @@ from pathlib import Path
 # 保存原始标准输出流供单测捕获；探测阶段全部库导入日志强制导向标准错误，避免污染参数输出。
 _OUT = sys.stdout
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+DFLASH_MODEL_RE = re.compile(r"^meta-models/Muse-Glimmer-1\.5-30B(?:-NVFP4)?-assistant$")
 DISABLE_VALS = {"none", "off", "false", "disabled", "0"}
 
 def _norm_override(raw):
@@ -240,22 +241,17 @@ def _probe_main():
     kv_dtype = (os.environ.get("NEXUS_VLLM_KV_DTYPE") or "").strip().lower()
     spec_mode = (os.environ.get("NEXUS_VLLM_SPEC_MODE") or "").strip().lower()
     spec_n_raw = (os.environ.get("NEXUS_VLLM_SPEC_N") or "").strip()
+    spec_model = (os.environ.get("NEXUS_VLLM_SPEC_MODEL") or "").strip()
     autotune_mode = (os.environ.get("NEXUS_VLLM_AUTOTUNE") or "").strip().lower()
     max_seqs_raw = (os.environ.get("NEXUS_VLLM_MAX_NUM_SEQS") or "").strip()
     moe_backend = (os.environ.get("NEXUS_VLLM_MOE_BACKEND") or "").strip().lower()
 
     help_err = ""
     try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--help"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        proc = subprocess.run([sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--help"], capture_output=True, text=True, timeout=60)
         help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
     except Exception as exc:
-        help_txt = ""
-        help_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+        help_txt, help_err = "", f"{type(exc).__name__}: {str(exc)[:120]}"
 
     def choices(flag):
         m = re.search(re.escape(flag) + r"\s+\{([^}]+)\}", help_txt, re.S)
@@ -266,95 +262,67 @@ def _probe_main():
         for mp in mod_paths:
             try:
                 mgr = getattr(__import__(mp, fromlist=[attr_name]), attr_name, None)
-                if mgr is None:
-                    continue
+                if mgr is None: continue
                 mgrs.append(mgr)
                 batches = [mgr.list_registered()] if callable(getattr(mgr, "list_registered", None)) else []
                 for da in (dict_attr, "lazy_" + dict_attr):
                     raw = getattr(mgr, da, None)
-                    if isinstance(raw, dict):
-                        batches.append(list(raw.keys()))
-                    elif raw:
-                        batches.append(raw)
+                    if isinstance(raw, dict): batches.append(list(raw.keys()))
+                    elif raw: batches.append(raw)
                 for batch in batches:
                     for item in (batch or []):
                         s = str(item or "").strip()
-                        if s and SAFE.fullmatch(s) and s not in names:
-                            names.append(s)
-            except Exception:
-                continue
+                        if s and SAFE.fullmatch(s) and s not in names: names.append(s)
+            except Exception: continue
         for item in choices(flag_name):
-            if item not in names:
-                names.append(item)
+            if item not in names: names.append(item)
         return names, mgrs
 
     def verify_loadable(name, mgrs, getter_name):
-        checked = False
-        last_exc = None
+        checked, last_exc = False, None
         for mgr in mgrs:
             getter = getattr(mgr, getter_name, None)
-            if not callable(getter):
-                continue
+            if not callable(getter): continue
             checked = True
             try:
-                if getter(name) is not None:
-                    return True
+                if getter(name) is not None: return True
             except Exception as exc:
                 last_exc = exc
-                continue
-        if not checked:
-            return True
+        if not checked: return True
         if last_exc is not None:
             print(f"[解析器探测] 跳过不可用解析器 {name}（{type(last_exc).__name__}: {str(last_exc)[:100]}）", file=sys.stderr)
         return False
 
     def pick_ordered(cands, reg):
-        if not cands or not reg:
-            return []
-        low_map = {r.lower(): r for r in reg}
-        ordered, seen = [], set()
+        if not cands or not reg: return []
+        low_map, ordered, seen = {r.lower(): r for r in reg}, [], set()
         for c in cands:
             hit = low_map.get(c.lower())
-            if hit and hit.lower() not in seen:
-                seen.add(hit.lower())
-                ordered.append(hit)
+            if hit and hit.lower() not in seen: seen.add(hit.lower()); ordered.append(hit)
         for c in cands:
             cl = c.lower()
             for r in reg:
                 rl = r.lower()
-                if (rl.startswith(cl + "_") or rl.startswith(cl + "-")) and rl not in seen:
-                    seen.add(rl)
-                    ordered.append(r)
+                if (rl.startswith(cl + "_") or rl.startswith(cl + "-")) and rl not in seen: seen.add(rl); ordered.append(r)
         return ordered
 
     def pick_verified(cands, reg, mgrs, getter_name):
-        for cand in pick_ordered(cands, reg):
-            if verify_loadable(cand, mgrs, getter_name):
-                return cand
-        return ""
+        return next((c for c in pick_ordered(cands, reg) if verify_loadable(c, mgrs, getter_name)), "")
 
-    flags = []
-    if "--allowed-media-domains" in help_txt:
-        flags.extend(["--allowed-media-domains", "inline-only.invalid"])
+    flags = ["--allowed-media-domains", "inline-only.invalid"] if "--allowed-media-domains" in help_txt else []
+    if "muse" in low and "glimmer" in low and "--generation-config" in help_txt and "--generation-config" not in extra_args:
+        flags.extend(["--generation-config", "auto"])
 
     pr, pt = "", ""
     if not skip_reasoning and "--reasoning-parser" in help_txt and r_cands:
         r_reg, r_mgrs = collect_registered(
-            (
-                "vllm.reasoning",
-                "vllm.reasoning.abs_reasoning_parsers",
-                "vllm.entrypoints.openai.reasoning_parsers",
-                "vllm.entrypoints.openai.reasoning_parsers.abs_reasoning_parsers",
-            ),
-            "ReasoningParserManager",
-            "reasoning_parsers",
-            "--reasoning-parser",
+            ("vllm.reasoning", "vllm.reasoning.abs_reasoning_parsers", "vllm.entrypoints.openai.reasoning_parsers", "vllm.entrypoints.openai.reasoning_parsers.abs_reasoning_parsers"),
+            "ReasoningParserManager", "reasoning_parsers", "--reasoning-parser",
         )
         pr = pick_verified(r_cands, r_reg, r_mgrs, "get_reasoning_parser")
         if explicit_reason and pr.lower() != explicit_reason.lower():
             print(f"[解析器探测] 显式指定的思考解析器 {explicit_reason} 不可用，已回退至 {pr or '无'}", file=sys.stderr)
-        if pr:
-            flags.extend(["--reasoning-parser", pr])
+        if pr: flags.extend(["--reasoning-parser", pr])
 
     if not skip_tool and "--enable-auto-tool-choice" in help_txt and "--tool-call-parser" in help_txt and t_cands:
         t_reg, t_mgrs = collect_registered(
@@ -401,7 +369,30 @@ def _probe_main():
         print(f"[核函数后端] 已指定 vLLM MoE 计算后端：--moe-backend {moe_backend}", file=sys.stderr)
 
     spec_json = ""
-    if moe_backend == "b12x" and spec_mode in ("mtp", "auto"):
+    if spec_mode == "dflash" and "--speculative-config" in help_txt and "--speculative-config" not in extra_args:
+        if not DFLASH_MODEL_RE.fullmatch(spec_model):
+            print(f"[投机解码] 拒绝未受审 DFlash 草稿仓库 {spec_model or '空'}，已跳过投机解码", file=sys.stderr)
+        else:
+            dflash_ok = "dflash" in help_txt.lower()
+            if not dflash_ok:
+                try:
+                    import importlib.util as _iu
+                    dflash_ok = any(_iu.find_spec(m) is not None for m in ("vllm.v1.spec_decode.dflash", "vllm.spec_decode.dflash"))
+                except Exception:
+                    dflash_ok = False
+            if not dflash_ok:
+                try:
+                    from vllm.config.speculative import SpeculativeConfig as _SC
+                    dflash_ok = "dflash" in str(getattr(_SC, "__annotations__", "")).lower()
+                except Exception:
+                    dflash_ok = False
+            if dflash_ok:
+                spec_n = int(spec_n_raw) if spec_n_raw.isdigit() and 1 <= int(spec_n_raw) <= 16 else 15
+                spec_json = f'{{"method":"dflash","model":"{spec_model}","num_speculative_tokens":{spec_n}}}'
+                print(f"[投机解码] 已启用官方 DFlash-2 投机解码（model={spec_model}，num_speculative_tokens={spec_n}）", file=sys.stderr)
+            else:
+                print("[投机解码] 当前 vLLM 暂不支持 dflash 投机解码，已自动回退常规解码以保底启动", file=sys.stderr)
+    elif moe_backend == "b12x" and spec_mode in ("mtp", "auto"):
         print("[投机解码] 当前已启用 Blackwell b12x 专家后端，为兼容未量化 MTP 层已自动跳过投机解码", file=sys.stderr)
     elif spec_mode in ("mtp", "auto") and "--speculative-config" in help_txt and "--speculative-config" not in extra_args:
         spec_n = int(spec_n_raw) if spec_n_raw.isdigit() and 1 <= int(spec_n_raw) <= 8 else 2
@@ -416,17 +407,8 @@ def _probe_main():
             spec_json = f'{{"method":"mtp","num_speculative_tokens":{spec_n}}}'
             print(f"[投机解码] 自动识别到模型内置 {mtp_layers} 层 MTP 预测头，已开启原生投机加速（num_speculative_tokens={spec_n}）", file=sys.stderr)
 
-    note = ""
-    if help_err:
-        note = f"（help 探测异常：{help_err}）"
-    elif disable_tool:
-        note = "（配方显式关闭工具解析）"
-    elif not pt and not skip_tool:
-        note = "（未匹配到当前引擎已注册的工具解析器）"
-    print(
-        f"[解析器探测] 模型={model_id or 'unknown'} 思考解析器={pr or '无'} 工具解析器={pt or '无'}{note}",
-        file=sys.stderr,
-    )
+    note = f"（help 探测异常：{help_err}）" if help_err else ("（配方显式关闭工具解析）" if disable_tool else ("（未匹配到当前引擎已注册的工具解析器）" if not pt and not skip_tool else ""))
+    print(f"[解析器探测] 模型={model_id or 'unknown'} 思考解析器={pr or '无'} 工具解析器={pt or '无'}{note}", file=sys.stderr)
     return " ".join(flags), spec_json
 
 

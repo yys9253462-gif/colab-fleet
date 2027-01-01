@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -39,6 +40,11 @@ func simulationMediaItem(modality, model string) map[string]any {
 // Validate the protocol envelope before returning success or recording successful inference.
 // Binary audio can legitimately be raw PCM, and silent recordings can produce an empty text or srt transcription.
 func validateModelResponse(path, mediaType, format string, body []byte) error {
+	return validateModelResponseWithExpectedEmbeddings(path, mediaType, format, body, 0)
+}
+
+// validateModelResponseWithExpectedEmbeddings 在原有协议信封校验基础上，支持对 /v1/embeddings 校验返回条数与下标唯一覆盖性。
+func validateModelResponseWithExpectedEmbeddings(path, mediaType, format string, body []byte, expectedEmbeddings int) error {
 	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
 	format = strings.ToLower(strings.TrimSpace(format))
 	raw := bytes.TrimSpace(body)
@@ -245,25 +251,111 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			}
 		}
 	case "/v1/embeddings":
-		var res struct {
-			Data []struct {
-				Embedding embeddingVectorValidator `json:"embedding"`
-			} `json:"data"`
-			Error json.RawMessage `json:"error"`
-		}
-		if json.Unmarshal(raw, &res) != nil || hasResponseError(res.Error) || len(res.Data) == 0 {
-			return bad
-		}
-		for _, item := range res.Data {
-			if !item.Embedding.valid {
-				return bad
-			}
-		}
+		return validateEmbeddingsResponse(raw, expectedEmbeddings)
 	}
 	return nil
 }
 
-var errInvalidEmbeddingVector = errors.New("无效的向量嵌入数组")
+var (
+	errInvalidEmbeddingVector = errors.New("无效的向量嵌入数组")
+	errInvalidEmbeddingIndex  = errors.New("无效的向量嵌入下标 index")
+)
+
+// embeddingIndexValidator 原位零分配校验单条向量对象的 index 字段，确保其显式存在且为严格非负整数。
+type embeddingIndexValidator struct {
+	present bool
+	value   int
+}
+
+func (v *embeddingIndexValidator) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errInvalidEmbeddingIndex
+	}
+	const maxIndexInt = int(^uint(0) >> 1)
+	n := 0
+	for _, b := range trimmed {
+		if b < '0' || b > '9' {
+			return errInvalidEmbeddingIndex
+		}
+		d := int(b - '0')
+		if n > (maxIndexInt-d)/10 {
+			return errInvalidEmbeddingIndex
+		}
+		n = n*10 + d
+	}
+	v.present = true
+	v.value = n
+	return nil
+}
+
+// validateEmbeddingsResponse 校验 /v1/embeddings 上游响应体：
+// 1）无顶层 error 且 data 非空；
+// 2）若已知期望条数（expectedCount > 0），len(data) 必须严格等于 expectedCount；
+// 3）每条记录必须包含合法向量（有限浮点数组或 4 字节对齐 Base64）及显式非负整数 index；
+// 4）所有 index 必须严格无重复且完整覆盖 0..len(data)-1（允许上游合法乱序返回如 [1, 0]）。
+func validateEmbeddingsResponse(raw []byte, expectedCount int) error {
+	bad := &UpstreamStatusError{
+		StatusCode:        http.StatusBadGateway,
+		Message:           "上游返回了与请求不符的模型响应",
+		ErrorType:         "upstream_error",
+		ErrorCode:         "invalid_upstream_response",
+		ShouldTripCircuit: true,
+	}
+	var res struct {
+		Data []struct {
+			Index     embeddingIndexValidator  `json:"index"`
+			Embedding embeddingVectorValidator `json:"embedding"`
+		} `json:"data"`
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &res) != nil || hasResponseError(res.Error) || len(res.Data) == 0 {
+		return bad
+	}
+	n := len(res.Data)
+	if expectedCount > 0 && n != expectedCount {
+		return &UpstreamStatusError{
+			StatusCode:        http.StatusBadGateway,
+			Message:           fmt.Sprintf("上游向量嵌入返回条数不符（期望 %d 条，实际 %d 条）", expectedCount, n),
+			ErrorType:         "upstream_error",
+			ErrorCode:         "invalid_upstream_response",
+			ShouldTripCircuit: true,
+		}
+	}
+	// 常见批处理（<=64）使用栈上数组零分配标记已出现下标，超过 64 按需分配切片。
+	var stackSeen [64]bool
+	var seen []bool
+	if n <= len(stackSeen) {
+		seen = stackSeen[:n]
+	} else {
+		seen = make([]bool, n)
+	}
+	for _, item := range res.Data {
+		if !item.Embedding.valid {
+			return bad
+		}
+		if !item.Index.present || item.Index.value < 0 || item.Index.value >= n {
+			return &UpstreamStatusError{
+				StatusCode:        http.StatusBadGateway,
+				Message:           "上游向量嵌入返回了缺失或越界的 index 下标",
+				ErrorType:         "upstream_error",
+				ErrorCode:         "invalid_upstream_response",
+				ShouldTripCircuit: true,
+			}
+		}
+		if seen[item.Index.value] {
+			return &UpstreamStatusError{
+				StatusCode:        http.StatusBadGateway,
+				Message:           fmt.Sprintf("上游向量嵌入返回了重复的 index 下标（%d）", item.Index.value),
+				ErrorType:         "upstream_error",
+				ErrorCode:         "invalid_upstream_response",
+				ShouldTripCircuit: true,
+			}
+		}
+		seen[item.Index.value] = true
+	}
+	return nil
+}
 
 // embeddingVectorValidator 原位流式校验单条向量字段，消除 []*float64 逐元素指针与 json.RawMessage 拷贝造成的内存放大。
 type embeddingVectorValidator struct {

@@ -53,6 +53,37 @@ func IsVerifiedQwen4VisionRepo(modelID string) bool {
 	return ok
 }
 
+// IsBasaltMuseGlimmerRepo 判断目标仓库是否属于 Muse Glimmer 1.5 30B 的 Basalt 单包家族（稠密模型，无 PLE 词表，内置单一 DFlash-2 草稿头）。
+func IsBasaltMuseGlimmerRepo(modelID string) bool {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(low, "muse-glimmer") || strings.Contains(low, "museglimmer")
+}
+
+// VLLMDFlashNVFP4Assistant 与 VLLMDFlashBF16Assistant 为 Meta 官方受审 DFlash-2 投机解码草稿仓库。
+const (
+	VLLMDFlashNVFP4Assistant = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+	VLLMDFlashBF16Assistant  = "meta-models/Muse-Glimmer-1.5-30B-assistant"
+)
+
+// LookupVLLMDFlashAssistant 按受审白名单查询 vLLM 模型对应的官方 DFlash-2 草稿模型及显存/磁盘增量（GiB）。
+func LookupVLLMDFlashAssistant(modelID, quant string) (assistantRepo string, vramGiB, diskGiB float64, ok bool) {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	qLow := strings.ToLower(strings.TrimSpace(quant))
+	switch low {
+	case "meta-models/muse-glimmer-1.5-30b-nvfp4":
+		return VLLMDFlashNVFP4Assistant, 2.00, 1.85, true
+	case "meta-models/muse-glimmer-1.5-30b",
+		"openuncensored/muse-glimmer-1.5-30b-uncensored",
+		"nokeepai/muse-glimmer-1.5-30b-unbound":
+		if qLow == "nvfp4" {
+			return VLLMDFlashNVFP4Assistant, 2.00, 1.85, true
+		}
+		return VLLMDFlashBF16Assistant, 5.50, 5.45, true
+	default:
+		return "", 0, 0, false
+	}
+}
+
 var (
 	safePipelineKind = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
@@ -85,10 +116,12 @@ type VLLMParams struct {
 	EstimatedDiskGB float64
 	// KVCacheDtype 可选 vLLM 键值缓存精度（""/auto 默认，fp8 适配 L4/A100/H100/G4，nvfp4 为 G4 Blackwell 专属）。
 	KVCacheDtype string
-	// SpecMode 可选 vLLM 原生投机解码模式（""/off 关闭，auto 自动探测，mtp 启用多词元预测头）。
+	// SpecMode 可选 vLLM 原生投机解码模式（""/off 关闭，auto 自动探测，mtp 启用多词元预测头，dflash 启用受审官方 DFlash-2 助手）。
 	SpecMode string
-	// SpecDraftNMax 可选 MTP 投机单步草稿词元数（0 表示按默认 2，显式范围 1..8）。
+	// SpecDraftNMax 可选投机单步草稿词元数（0 表示按模式默认：mtp=2、dflash=15；显式范围 mtp 1..8，dflash 1..16）。
 	SpecDraftNMax int
+	// SpecDraftModel 可选受审白名单 DFlash-2 草稿模型仓库（仅在 spec_mode=dflash 时生效）。
+	SpecDraftModel string
 	// FlashInferAutotune 可选核函数调优模式（""/fast_start 默认极速冷启，max_throughput 开启自调优换取极限吞吐）。
 	FlashInferAutotune string
 	// MaxNumSeqs 可选最大并发解码序列数（0 表示启动器安全默认 64，显式范围 1..1024，防止 Mamba/GDN 混合架构超块崩毁）。
@@ -604,16 +637,33 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	}
 	specMode := strings.ToLower(strings.TrimSpace(p.SpecMode))
 	switch specMode {
-	case "", "auto", "mtp", "off":
+	case "", "auto", "mtp", "dflash", "off":
 	default:
-		return "", fmt.Errorf("vLLM spec_mode 仅支持 auto/mtp/off，实际: %q", p.SpecMode)
+		return "", fmt.Errorf("vLLM spec_mode 仅支持 auto/mtp/dflash/off，实际: %q", p.SpecMode)
 	}
-	if p.SpecDraftNMax < 0 || p.SpecDraftNMax > 8 {
-		return "", fmt.Errorf("vLLM spec_draft_n_max 越界（允许 0 表示自动或 1..8）: %d", p.SpecDraftNMax)
+	maxSpecN := 8
+	if specMode == "dflash" || specMode == "off" || specMode == "" {
+		maxSpecN = 16
+	}
+	if p.SpecDraftNMax < 0 || p.SpecDraftNMax > maxSpecN {
+		return "", fmt.Errorf("vLLM spec_draft_n_max 越界（允许 0 表示自动或 1..%d）: %d", maxSpecN, p.SpecDraftNMax)
 	}
 	specNStr := ""
-	if p.SpecDraftNMax > 0 {
+	if p.SpecDraftNMax > 0 && specMode != "off" && specMode != "" {
 		specNStr = strconv.Itoa(p.SpecDraftNMax)
+	}
+	specDraftModel := ""
+	if specMode == "dflash" {
+		cand := strings.TrimSpace(p.SpecDraftModel)
+		if cand == "" {
+			if autoDraft, _, _, ok := LookupVLLMDFlashAssistant(modelID, p.SelectedQuant); ok {
+				cand = autoDraft
+			}
+		}
+		if cand != VLLMDFlashNVFP4Assistant && cand != VLLMDFlashBF16Assistant {
+			return "", fmt.Errorf("vLLM dflash 投机解码仅允许受审官方 Muse Glimmer 1.5 草稿仓库，拒绝: %q", cand)
+		}
+		specDraftModel = cand
 	}
 	autotuneMode := strings.ToLower(strings.TrimSpace(p.FlashInferAutotune))
 	switch autotuneMode {
@@ -713,6 +763,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{KV_CACHE_DTYPE}}", kvCacheDtype,
 		"{{SPEC_MODE}}", specMode,
 		"{{SPEC_DRAFT_N_MAX}}", specNStr,
+		"{{SPEC_DRAFT_MODEL}}", specDraftModel,
 		"{{FLASHINFER_AUTOTUNE}}", autotuneMode,
 		"{{MAX_NUM_SEQS}}", maxSeqsStr,
 		"{{MOE_BACKEND}}", moeBackend,
@@ -1079,9 +1130,9 @@ func RenderBasaltLauncher(p BasaltParams) (string, error) {
 		variant = "NVFP4"
 	}
 	switch variant {
-	case "NVFP4", "MXFP8":
+	case "NVFP4", "MXFP8", "STQ-3.50BPW", "STQ-3.00BPW", "STQ-2.50BPW", "STQ-2.00BPW":
 	default:
-		return "", fmt.Errorf("basalt variant 仅支持白名单 NVFP4/MXFP8，实际: %q", p.Variant)
+		return "", fmt.Errorf("basalt variant 仅支持白名单 NVFP4/MXFP8/STQ-3.50BPW/STQ-3.00BPW/STQ-2.50BPW/STQ-2.00BPW，实际: %q", p.Variant)
 	}
 	port := p.Port
 	if port == 0 {
@@ -1106,23 +1157,41 @@ func RenderBasaltLauncher(p BasaltParams) (string, error) {
 	default:
 		return "", fmt.Errorf("basalt kv_cache_type 不在白名单内（允许 int8/fp16/nvfp4/k8v4/k8v5/fp8）: %q", p.KVCacheType)
 	}
+	isGlimmer := IsBasaltMuseGlimmerRepo(modelID)
 	pleIO := strings.ToLower(strings.TrimSpace(p.PLEIO))
-	if pleIO == "" {
-		pleIO = "ram"
-	}
-	switch pleIO {
-	case "ram", "direct":
-	default:
-		return "", fmt.Errorf("basalt ple_io 仅支持 ram/direct，实际: %q", p.PLEIO)
+	if isGlimmer {
+		if pleIO == "" || pleIO == "none" || pleIO == "ram" || pleIO == "direct" {
+			// Muse Glimmer 1.5 为稠密模型无 PLE 词表，统一置空避免写入不被接受的 ple-io 配置键。
+			pleIO = ""
+		} else {
+			return "", fmt.Errorf("basalt ple_io 非法: %q", p.PLEIO)
+		}
+	} else {
+		if pleIO == "" {
+			pleIO = "ram"
+		}
+		switch pleIO {
+		case "ram", "direct":
+		default:
+			return "", fmt.Errorf("basalt ple_io 仅支持 ram/direct，实际: %q", p.PLEIO)
+		}
 	}
 	drafter := strings.ToLower(strings.TrimSpace(p.Drafter))
 	if drafter == "" {
 		drafter = "dflash2"
 	}
-	switch drafter {
-	case "dflash2", "dmtp", "mtp", "off":
-	default:
-		return "", fmt.Errorf("basalt drafter 仅支持 dflash2/dmtp/mtp/off，实际: %q", p.Drafter)
+	if isGlimmer {
+		switch drafter {
+		case "dflash2", "off":
+		default:
+			return "", fmt.Errorf("basalt Muse Glimmer 1.5 drafter 仅支持 dflash2/off，实际: %q", p.Drafter)
+		}
+	} else {
+		switch drafter {
+		case "dflash2", "dmtp", "mtp", "off":
+		default:
+			return "", fmt.Errorf("basalt drafter 仅支持 dflash2/dmtp/mtp/off，实际: %q", p.Drafter)
+		}
 	}
 	visionMode := strings.ToLower(strings.TrimSpace(p.VisionMode))
 	if visionMode == "" {

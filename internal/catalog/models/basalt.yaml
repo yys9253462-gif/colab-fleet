@@ -1,4 +1,4 @@
-# 星穹算力台二代内置模型清单：Basalt v0.12.0 原生单包引擎（2 款：通用旗舰 1 款 + 去审查 1 款，严格 Blackwell G4 sm_120 专属）
+# 星穹算力台二代内置模型清单：Basalt v0.12.0 原生单包引擎（4 款：通用旗舰 2 款 + 去审查 2 款，严格 Blackwell G4 sm_120 专属）
 models:
   - id: "model-qwen4-35b-a3b-basalt"
     name: "Qwen4-35B-A3B Basalt（G4 Blackwell 专属 · 单文件 NVFP4/MXFP8 + DFlash 2）"
@@ -82,5 +82,85 @@ models:
       - {key: "ctx_size", label: "最大上下文长度", type: "number", default: 131072}
       - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "nvfp4"]}
       - {key: "vision_mode", label: "多模态视觉看图（内置视觉模块）", type: "select", default: "off", options: ["off", "dynamic"]}
+      - {key: "parallel_slots", label: "最大并发推理路数", type: "select", default: "4", options: ["1", "2", "4", "8"]}
+      - {key: "port", label: "服务监听端口", type: "number", default: 8000}
+  - id: "model-muse-glimmer-15-30b-basalt"
+    name: "Muse Glimmer 1.5 30B Basalt（G4 Blackwell 专属 · 官方 18G 单包 + DFlash 2 + 动态看图）"
+    category: "llm"
+    description: "Basalt v0.12.0 官方原生单包版 Muse Glimmer 1.5 30B（jesdga 41.7 万下载，Apache-2.0，单文件 17.98 GiB 全内置 NVFP4 主权重 + 1.61 GiB ViT-G/14 视觉塔 + 1.74 GiB DFlash 2 草稿头），默认 128K int8 KV + 4 路并发 + spec=16 极速投机解码与 dynamic 零闲置显存看图。仅支持 Blackwell G4（sm_120），非 SM120 显卡已硬拦截。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 24.5
+    estimated_disk_gb: 20
+    model_repo: "jesdga/Muse-Glimmer-1.5-Basalt"
+    license_name: "Apache-2.0"
+    params_b: 30.0
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4 Basalt"
+    source_url: "https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt"
+    supports_tuning: true
+    workflow:
+      engine: "basalt"
+      model_id: "jesdga/Muse-Glimmer-1.5-Basalt"
+      port: 8000
+      health_path: "/health"
+      basalt_variant: "NVFP4"
+      basalt_drafter: "dflash2"
+      ctx_size: 131072
+      kv_cache_type: "int8"
+      vision_mode: "dynamic"
+      parallel_slots: "4"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4-96GB 估算极速（Basalt 18G 单包 + 内置 DFlash 2 spec=16，参考同架构 Blackwell 基准；待真机实测）"
+      l4_ttft_label: "G4-96GB 估算首字 <0.1 秒"
+      vram_ledger: "NVFP4 主权重+DFlash2 约 16.4G（17.98G 单包全内置视觉与草稿）+ 动态视觉峰值缓冲 1.9G + 128K int8 KV×4 约 3.54G + 开销 2.65G → 约 24.5G（仅支持 G4 sm_120）"
+      packages: ["huggingface_hub"]
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "jesdga/Muse-Glimmer-1.5-Basalt"}
+      - {key: "basalt_variant", label: "Basalt 权重档位（官方单包 NVFP4 17.98 GiB）", type: "select", default: "NVFP4", options: ["NVFP4"]}
+      - {key: "basalt_drafter", label: "内置 DFlash 2 投机加速（spec=16）", type: "select", default: "dflash2", options: ["dflash2", "off"]}
+      - {key: "ctx_size", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "nvfp4"]}
+      - {key: "vision_mode", label: "多模态视觉看图（dynamic 闲置 0 GiB 显存）", type: "select", default: "dynamic", options: ["dynamic", "off"]}
+      - {key: "parallel_slots", label: "最大并发推理路数", type: "select", default: "4", options: ["1", "2", "4", "8"]}
+      - {key: "port", label: "服务监听端口", type: "number", default: 8000}
+  - id: "model-muse-glimmer-15-30b-uncensored-basalt"
+    name: "Muse Glimmer 1.5 30B 去审查 Basalt（G4 Blackwell 专属 · 18G 单包 + DFlash 2 + 动态看图）"
+    category: "uncensored"
+    description: "nokeepai Unbound 去审查消融版 Muse Glimmer 1.5 30B 封装为 Basalt v0.12.0 原生单包（25.2 万下载，Apache-2.0，默认 NVFP4 17.98 GiB 全内置 1.61 GiB 视觉塔 + 1.74 GiB DFlash 2 草稿头，另可选 STQ-3.50BPW 15.33 GiB / STQ-3.00BPW 13.86 GiB），默认 128K int8 KV + 4 路并发 + spec=16 极速零拒答。仅支持 Blackwell G4（sm_120），非 SM120 显卡已硬拦截。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 24.5
+    estimated_disk_gb: 20
+    model_repo: "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt"
+    license_name: "Apache-2.0"
+    params_b: 30.0
+    default_quant: "nvfp4"
+    release_label: "2026-12 G4 Basalt"
+    source_url: "https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt"
+    supports_tuning: true
+    workflow:
+      engine: "basalt"
+      model_id: "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt"
+      port: 8000
+      health_path: "/health"
+      basalt_variant: "NVFP4"
+      basalt_drafter: "dflash2"
+      ctx_size: 131072
+      kv_cache_type: "int8"
+      vision_mode: "dynamic"
+      parallel_slots: "4"
+      l4_tier_status: "large_gpu_only"
+      l4_speed_source: "estimated"
+      l4_speed_label: "G4-96GB 估算极速（Basalt 无审查单包 + 内置 DFlash 2 spec=16，参考同架构 Blackwell 基准；待真机实测）"
+      l4_ttft_label: "G4-96GB 估算首字 <0.1 秒"
+      vram_ledger: "NVFP4 主权重+DFlash2 约 16.4G（17.98G 单包全内置视觉与草稿）+ 动态视觉峰值缓冲 1.9G + 128K int8 KV×4 约 3.54G + 开销 2.65G → 约 24.5G（可选 STQ-3.50/3.00bpw；仅支持 G4）"
+      packages: ["huggingface_hub"]
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt"}
+      - {key: "basalt_variant", label: "Basalt 权重档位（NVFP4 18G / STQ 3.50-3.00bpw）", type: "select", default: "NVFP4", options: ["NVFP4", "STQ-3.50BPW", "STQ-3.00BPW"]}
+      - {key: "basalt_drafter", label: "内置 DFlash 2 投机加速（spec=16）", type: "select", default: "dflash2", options: ["dflash2", "off"]}
+      - {key: "ctx_size", label: "最大上下文长度", type: "number", default: 131072}
+      - {key: "kv_cache_type", label: "KV 缓存量化精度", type: "select", default: "int8", options: ["int8", "fp16", "nvfp4"]}
+      - {key: "vision_mode", label: "多模态视觉看图（dynamic 闲置 0 GiB 显存）", type: "select", default: "dynamic", options: ["dynamic", "off"]}
       - {key: "parallel_slots", label: "最大并发推理路数", type: "select", default: "4", options: ["1", "2", "4", "8"]}
       - {key: "port", label: "服务监听端口", type: "number", default: 8000}

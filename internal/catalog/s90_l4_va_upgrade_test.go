@@ -15,15 +15,15 @@ import (
 // 4. audio_controls.go 全 30 款音频能力矩阵（含 9 款 SGLang Omni 禁用 lora_id/steps 与 6 款 ASR 转写矩阵）；
 // 5. 启动期强守卫对缺失许可警示、SGLang 虚标 fp8 与 L4 悬崖区/NVFP4 的反向拦截。
 func TestS90L4VideoAndAudioCatalogUpgrade(t *testing.T) {
-	if ExpectedBuiltinCount != 141 {
-		t.Fatalf("ExpectedBuiltinCount 应为 141，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 144 {
+		t.Fatalf("ExpectedBuiltinCount 应为 144，实际=%d", ExpectedBuiltinCount)
 	}
 	cat, err := Load()
 	if err != nil {
-		t.Fatalf("加载 141 款内置模型清单失败: %v", err)
+		t.Fatalf("加载 144 款内置模型清单失败: %v", err)
 	}
-	if cat.Len() != 141 {
-		t.Fatalf("内置模型总数应为 141，实际=%d", cat.Len())
+	if cat.Len() != 144 {
+		t.Fatalf("内置模型总数应为 144，实际=%d", cat.Len())
 	}
 
 	// 1. 核验全部 14 份内嵌 YAML 文件：纯 LF、零 BOM、<= 495 行

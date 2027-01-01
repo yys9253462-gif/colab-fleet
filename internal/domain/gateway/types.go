@@ -78,6 +78,69 @@ func (e *RateLimitError) Unwrap() error {
 	return ErrRateLimited
 }
 
+// UpstreamContextOverflowKind 标识上游上下文窗口或输出上限超限的精确语义种类。
+type UpstreamContextOverflowKind string
+
+const (
+	// ContextOverflowNone 表示非上下文窗口或输出上限类错误。
+	ContextOverflowNone UpstreamContextOverflowKind = ""
+	// ContextOverflowInput 表示输入本身已超出模型上下文窗口上限。
+	ContextOverflowInput UpstreamContextOverflowKind = "input_exceeds_context"
+	// ContextOverflowInputPlusOutput 表示输入与请求输出预算之和超出模型上下文窗口上限。
+	ContextOverflowInputPlusOutput UpstreamContextOverflowKind = "input_plus_output_exceeds_context"
+	// ContextOverflowOutputLimitOnly 表示仅请求的输出预算超出模型单次最大输出限额，未触发输入上下文溢出。
+	ContextOverflowOutputLimitOnly UpstreamContextOverflowKind = "output_limit_only"
+	// ContextOverflowGeneric 表示已确认为上下文窗口溢出，但上游原文未区分纯输入或输入加输出预算。
+	ContextOverflowGeneric UpstreamContextOverflowKind = "context_overflow"
+)
+
+// UpstreamContextOverflowInfo 描述从上游原始错误体中提取的结构化上下文/输出预算溢出诊断结果。
+// 仅当响应体中存在可信原始正整数时填充对应数值字段，未知时恒保持 0，绝不估算或伪造。
+type UpstreamContextOverflowInfo struct {
+	Kind         UpstreamContextOverflowKind
+	InputTokens  int
+	MaxTokens    int
+	ContextLimit int
+	OutputLimit  int
+}
+
+// IsContextOverflow 返回是否属于真正的上下文窗口溢出（不包含纯输出上限超限）。
+func (i UpstreamContextOverflowInfo) IsContextOverflow() bool {
+	return i.Kind == ContextOverflowInput ||
+		i.Kind == ContextOverflowInputPlusOutput ||
+		i.Kind == ContextOverflowGeneric
+}
+
+// HasReliableNumbers 返回是否具备该溢出种类所需的全部可信原始数字。
+func (i UpstreamContextOverflowInfo) HasReliableNumbers() bool {
+	switch i.Kind {
+	case ContextOverflowInput:
+		return i.InputTokens > 0 && i.ContextLimit > 0
+	case ContextOverflowInputPlusOutput:
+		return i.InputTokens > 0 && i.MaxTokens > 0 && i.ContextLimit > 0
+	case ContextOverflowOutputLimitOnly:
+		return i.OutputLimit > 0
+	default:
+		return false
+	}
+}
+
+// AnthropicRecoveryHint 在具备可信原始数字时返回克劳德协议客户端可识别的原生恢复提示前缀；
+// 缺乏可信数字或属于纯输出上限超限时返回空串，绝不伪造数字或误导客户端触发上下文压缩。
+func (i UpstreamContextOverflowInfo) AnthropicRecoveryHint() string {
+	switch i.Kind {
+	case ContextOverflowInput:
+		if i.InputTokens > 0 && i.ContextLimit > 0 {
+			return fmt.Sprintf("prompt is too long: %d tokens > %d maximum", i.InputTokens, i.ContextLimit)
+		}
+	case ContextOverflowInputPlusOutput:
+		if i.InputTokens > 0 && i.MaxTokens > 0 && i.ContextLimit > 0 {
+			return fmt.Sprintf("input length and `max_tokens` exceed context limit: %d + %d > %d", i.InputTokens, i.MaxTokens, i.ContextLimit)
+		}
+	}
+	return ""
+}
+
 // UpstreamStatusError 表示上游推理服务返回了业务 HTTP 状态码（BUG-87：按状态码与引擎故障特征分级决定节点熔断、部署隔离与故障转移）。
 type UpstreamStatusError struct {
 	StatusCode           int
@@ -87,6 +150,7 @@ type UpstreamStatusError struct {
 	ShouldTripCircuit    bool
 	ShouldFailover       bool
 	ShouldTripDeployment bool
+	ContextOverflow      UpstreamContextOverflowInfo // 结构化上下文/输出预算溢出诊断（非此类错误时为零值）
 }
 
 func (e *UpstreamStatusError) Error() string {
@@ -269,6 +333,7 @@ type RouteTarget struct {
 	ParallelSlots     int     // 部署并行槽位数（0 表示未声明走默认策略，1 表示单槽严格串行）
 	GenerationTPS     float64 // 近期实测解码速率（词元/秒，来自 gateway_requests.timings_generation_tps）
 	Tuning            *RuntimeTuning
+	CreatedAtUnix     int64 // 部署落库创建时间戳（Unix 秒，0 表示缺失或不可解析）
 }
 
 // GatewayRequestLog 表示单条网关请求计量流水。

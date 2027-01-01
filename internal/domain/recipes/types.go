@@ -52,7 +52,8 @@ type VRAMMatrixRequest struct {
 	BasaltPLEIO             string  `json:"basalt_ple_io,omitempty" doc:"可选 Basalt PLE 词表读取模式（ram/direct）"`
 	KVCacheType             string  `json:"kv_cache_type,omitempty" doc:"可选 KV 缓存量化精度（如 int8/fp16/nvfp4/q8_0_q4_0）"`
 	ParallelSlots           string  `json:"parallel_slots,omitempty" doc:"可选并发推理路数（如 1/2/4/8）"`
-	SpecMode                string  `json:"spec_mode,omitempty" doc:"可选投机解码模式（auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark）"`
+	SpecMode                string  `json:"spec_mode,omitempty" doc:"可选投机解码模式（auto/on/off/mtp/dflash/dmtp5/dflash2/dfly2.1/dspark）"`
+	MMProj                  string  `json:"mmproj,omitempty" doc:"可选 GGUF 视觉多模态投影开关（on/off/auto）"`
 }
 
 // DiskBreakdown 描述多组件推理引擎（如 Strata）的磁盘空间分项明细（单位 GB）。

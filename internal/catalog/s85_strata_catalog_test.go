@@ -10,15 +10,15 @@ import (
 // TestS85StrataBuiltinCatalogFourFlagships 验证首批 4 款免门禁 Strata 王牌配方的全部元数据、
 // 协议推导、默认健康路径、实测/估算速度口径以及 ToMap 透传一致性。
 func TestS85StrataBuiltinCatalogFourFlagships(t *testing.T) {
-	if ExpectedBuiltinCount != 141 {
-		t.Fatalf("ExpectedBuiltinCount 应升级为 141，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 144 {
+		t.Fatalf("ExpectedBuiltinCount 应升级为 144，实际=%d", ExpectedBuiltinCount)
 	}
 	if got := ResolveProtocol(string(CategoryLLM), string(EngineStrata)); got != ProtocolChat {
 		t.Fatalf("EngineStrata 协议推导应为 %s，实际=%s", ProtocolChat, got)
 	}
 	cat := MustLoad()
-	if cat.Len() != 141 {
-		t.Fatalf("内置目录总数应为 141，实际=%d", cat.Len())
+	if cat.Len() != 144 {
+		t.Fatalf("内置目录总数应为 144，实际=%d", cat.Len())
 	}
 
 	type wantStrata struct {

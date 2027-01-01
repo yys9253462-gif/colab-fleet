@@ -253,7 +253,161 @@ export function resolveBase64ImageMime(b64: string, defaultMime = "image/png"): 
   return mime;
 }
 
-/** 将 Base64（含或不含 data: 前缀）转为轻量浏览器 Blob URL，强制执行严格安全媒体类型白名单与真实栅格魔数识别 */
+const SAFE_MP4_FTYP_BRANDS = new Set([
+  "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
+  "mp41", "mp42", "mp71", "avc1", "hvc1", "hev1",
+  "M4V ", "m4v ", "f4v ", "dash", "msdh", "msix",
+  "3gp4", "3gp5", "3gp6", "3gp7", "3g2a", "qt  "
+]);
+
+export interface SafeVideoFormatInfo {
+  mime: "video/mp4" | "video/webm" | "video/ogg";
+  ext: "mp4" | "webm" | "ogg";
+  label: "MP4" | "WebM" | "Ogg";
+}
+
+/** 按受支持的安全视频 MIME 构造标准格式元信息 */
+export function videoFormatFromMime(mime: string | null | undefined): SafeVideoFormatInfo | null {
+  const normalized = normalizeMime(mime);
+  if (normalized === "video/mp4") return { mime: "video/mp4", ext: "mp4", label: "MP4" };
+  if (normalized === "video/webm") return { mime: "video/webm", ext: "webm", label: "WebM" };
+  if (normalized === "video/ogg") return { mime: "video/ogg", ext: "ogg", label: "Ogg" };
+  return null;
+}
+
+/** 按文件地址后缀或 data:video/...;base64 头识别受支持的安全视频格式 */
+export function videoFormatFromUrl(url: string | null | undefined): SafeVideoFormatInfo | null {
+  const raw = (url || "").trim();
+  if (!raw) return null;
+  if (/^data:/i.test(raw)) {
+    const commaIdx = raw.indexOf(",");
+    if (commaIdx === -1) return null;
+    const header = raw.slice(5, commaIdx);
+    const firstPart = header.split(";")[0] || "";
+    return videoFormatFromMime(firstPart);
+  }
+  const cleanPath = raw.split(/[?#]/, 1)[0].toLowerCase();
+  const match = cleanPath.match(/\.([a-z0-9]{2,5})$/);
+  if (!match) return null;
+  if (match[1] === "mp4" || match[1] === "m4v") return { mime: "video/mp4", ext: "mp4", label: "MP4" };
+  if (match[1] === "webm") return { mime: "video/webm", ext: "webm", label: "WebM" };
+  if (match[1] === "ogg" || match[1] === "ogv") return { mime: "video/ogg", ext: "ogg", label: "Ogg" };
+  return null;
+}
+
+/** 根据容器头魔数识别安全白名单内的真实视频格式（WebM / Ogg / MP4，严禁放行伪装标记文档或 AVIF 图像） */
+export function detectSafeVideoMimeFromBytes(
+  bytes: Uint8Array
+): "video/mp4" | "video/webm" | "video/ogg" | null {
+  if (!bytes || bytes.byteLength < 4 || looksLikeMarkupBytes(bytes)) return null;
+  // WebM (EBML): 1A 45 DF A3
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return "video/webm";
+  }
+  // Ogg: 4F 67 67 53 ("OggS")，校验版本号为 0
+  if (
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53 &&
+    (bytes.byteLength < 5 || bytes[4] === 0x00)
+  ) {
+    return "video/ogg";
+  }
+  // MP4: offset 4..7 为 "ftyp"，排除 AVIF 图像品牌
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    if (bytes.byteLength < 12) return "video/mp4";
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+    if (brand === "avif" || brand === "avis") return null;
+    if (SAFE_MP4_FTYP_BRANDS.has(brand)) return "video/mp4";
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const boxSize = Math.min(bytes.byteLength, view.getUint32(0, false) || bytes.byteLength);
+    for (let off = 16; off + 4 <= boxSize; off += 4) {
+      const compat = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+      if (SAFE_MP4_FTYP_BRANDS.has(compat)) return "video/mp4";
+    }
+  }
+  return null;
+}
+
+/** 快速解析 Base64（或 data: 地址）视频的真实安全媒体类型（优先按容器魔数识别，防止省略 mime_type 时误标 MP4） */
+export function resolveBase64VideoMime(
+  b64: string,
+  declaredMime?: string | null
+): "video/mp4" | "video/webm" | "video/ogg" | null {
+  const raw = b64.trim();
+  let pure = raw;
+  let explicitMime = declaredMime ? normalizeMime(declaredMime) : "";
+  if (/^data:/i.test(raw)) {
+    const commaIdx = raw.indexOf(",");
+    if (commaIdx === -1) {
+      throw new Error("服务端返回的媒体数据格式无效，已安全拦截");
+    }
+    const header = raw.slice(5, commaIdx);
+    const parts = header.split(";").map((part) => part.trim().toLowerCase());
+    if (!parts.includes("base64")) {
+      throw new Error("服务端返回的媒体数据缺少 Base64 编码标记，已安全拦截");
+    }
+    explicitMime = parts[0] || "";
+    if (!isSafeMediaMime(explicitMime, "video")) {
+      throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+    }
+    pure = raw.slice(commaIdx + 1);
+  } else if (explicitMime && !isSafeMediaMime(explicitMime, "video")) {
+    throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+  }
+  const compact = pure.replace(/\s+/g, "");
+  const headLen = Math.min(compact.length, 96);
+  const alignedLen = headLen - (headLen % 4);
+  const prefix = alignedLen > 0 ? compact.slice(0, alignedLen) : compact;
+  if (prefix) {
+    const bin = globalThis.atob(prefix);
+    const sample = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      sample[i] = bin.charCodeAt(i);
+    }
+    if (looksLikeMarkupBytes(sample)) {
+      throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+    }
+    const detected = detectSafeVideoMimeFromBytes(sample);
+    if (detected) return detected;
+  }
+  const fromDeclared = videoFormatFromMime(explicitMime);
+  return fromDeclared ? fromDeclared.mime : null;
+}
+
+/** 统一解析视频容器与媒体类型（综合字节魔数、Base64 头、响应头/声明 MIME 与地址后缀，绝不无依据强标 MP4） */
+export function resolveSafeVideoFormat(input: {
+  mimeType?: string | null;
+  url?: string | null;
+  bytes?: Uint8Array | null;
+  b64?: string | null;
+}): SafeVideoFormatInfo | null {
+  if (input.bytes && input.bytes.byteLength > 0) {
+    if (looksLikeMarkupBytes(input.bytes)) {
+      throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+    }
+    const detected = detectSafeVideoMimeFromBytes(input.bytes);
+    if (detected) return videoFormatFromMime(detected);
+  }
+  if (input.b64 && input.b64.trim()) {
+    const detected = resolveBase64VideoMime(input.b64, input.mimeType);
+    if (detected) return videoFormatFromMime(detected);
+  }
+  const fromMime = videoFormatFromMime(input.mimeType);
+  if (fromMime) return fromMime;
+  const fromUrl = videoFormatFromUrl(input.url);
+  if (fromUrl) return fromUrl;
+  return null;
+}
+
+/** 将 Base64（含或不含 data: 前缀）转为轻量浏览器 Blob URL，强制执行严格安全媒体类型白名单与真实容器魔数识别 */
 export function decodeBase64ToBlobUrl(
   b64: string,
   defaultMime: string,
@@ -271,6 +425,12 @@ export function decodeBase64ToBlobUrl(
       throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
     }
     const detected = detectSafeImageMimeFromBytes(bytes);
+    if (detected) finalMime = detected;
+  } else if (kind === "video") {
+    if (looksLikeMarkupBytes(bytes)) {
+      throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+    }
+    const detected = detectSafeVideoMimeFromBytes(bytes);
     if (detected) finalMime = detected;
   }
   return URL.createObjectURL(new Blob([bytes], { type: finalMime }));

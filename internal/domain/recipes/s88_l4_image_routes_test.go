@@ -39,8 +39,8 @@ func assertBashSyntaxOK(t *testing.T, bashBin, name, script string) {
 // 凡暴露 quant_tag 选项的每一档位均能被 ResolveImageQuantRoute 精确解析，且默认档与 YAML 清单 100% 一致。
 func TestS88ImageQuantRoutesConsistencyWithCatalog(t *testing.T) {
 	cat := catalog.MustLoad()
-	if cat.Len() != 141 {
-		t.Fatalf("内置配方总数应为 141，实际 %d", cat.Len())
+	if cat.Len() != 144 {
+		t.Fatalf("内置配方总数应为 144，实际 %d", cat.Len())
 	}
 	images := cat.ByCategory(string(catalog.CategoryImage))
 	if len(images) != 25 {

@@ -152,8 +152,10 @@ export const QWEN4_35B_UD35_SHARD_TABLE: Readonly<Record<string, Qwen4Ud35ShardS
   }
 } as const;
 
+export type BasaltVariantKey = "NVFP4" | "MXFP8" | "STQ-3.50BPW" | "STQ-3.00BPW" | "STQ-2.50BPW" | "STQ-2.00BPW";
+
 export interface BasaltVariantSpec {
-  variant: "NVFP4" | "MXFP8";
+  variant: BasaltVariantKey;
   bytes: number;
   weightsGb: number;
   estimatedVramGb: number;
@@ -180,6 +182,57 @@ export const BASALT_QWEN4_35B_VARIANT_TABLE: Readonly<Record<"NVFP4" | "MXFP8", 
     summary: "准无损 8-bit 微缩放包（权重 57.62 GiB · 内置 PLE + 视觉 + MTP + DFlash2）"
   }
 } as const;
+
+/** jesdga/Muse-Glimmer-1.5-Basalt 与 nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt 精确单包规格（稠密 30B，全内置视觉 + DFlash2） */
+export const BASALT_MUSE_GLIMMER_VARIANT_TABLE: Readonly<
+  Record<"NVFP4" | "STQ-3.50BPW" | "STQ-3.00BPW" | "STQ-2.50BPW" | "STQ-2.00BPW", BasaltVariantSpec>
+> = {
+  NVFP4: {
+    variant: "NVFP4",
+    bytes: 19307681427,
+    weightsGb: 17.98,
+    estimatedVramGb: 24.5,
+    estimatedDiskGb: 20,
+    summary: "原生 4-bit 单包（17.98 GiB · 内置 ViT 视觉塔 + DFlash2 草稿）"
+  },
+  "STQ-3.50BPW": {
+    variant: "STQ-3.50BPW",
+    bytes: 16457349867,
+    weightsGb: 15.33,
+    estimatedVramGb: 19.3,
+    estimatedDiskGb: 17,
+    summary: "STQ-Trellis 3.50bpw 单包（15.33 GiB · 内置视觉 + DFlash2）"
+  },
+  "STQ-3.00BPW": {
+    variant: "STQ-3.00BPW",
+    bytes: 14886582970,
+    weightsGb: 13.86,
+    estimatedVramGb: 17.8,
+    estimatedDiskGb: 16,
+    summary: "STQ-Trellis 3.00bpw 单包（13.86 GiB · 内置视觉 + DFlash2）"
+  },
+  "STQ-2.50BPW": {
+    variant: "STQ-2.50BPW",
+    bytes: 13313718850,
+    weightsGb: 12.40,
+    estimatedVramGb: 16.4,
+    estimatedDiskGb: 14,
+    summary: "STQ-Trellis 2.50bpw 单包（12.40 GiB · 内置视觉 + DFlash2）"
+  },
+  "STQ-2.00BPW": {
+    variant: "STQ-2.00BPW",
+    bytes: 11742951883,
+    weightsGb: 10.94,
+    estimatedVramGb: 14.9,
+    estimatedDiskGb: 13,
+    summary: "STQ-Trellis 2.00bpw 单包（10.94 GiB · 内置视觉 + DFlash2）"
+  }
+} as const;
+
+export function isBasaltMuseGlimmerModel(idOrRepo?: string | null): boolean {
+  const low = (idOrRepo || "").trim().toLowerCase();
+  return low.includes("muse-glimmer") || low.includes("museglimmer");
+}
 
 /** 查询 Qwen4-35B-A3B Unsloth UD v3.5 量化档位精确双分片规格 */
 export function lookupQwen4Ud35Spec(quant?: string | null): Qwen4Ud35ShardSpec | null {
@@ -232,11 +285,21 @@ export function estimateQwen4Ud35Vram(
   };
 }
 
-/** 查询 Basalt Qwen4-35B-A3B 权重变体精确规格（NVFP4 32.02 GiB / MXFP8 57.62 GiB） */
-export function lookupBasaltVariantSpec(variant?: string | null): BasaltVariantSpec | null {
+/** 查询 Basalt 权重变体精确规格（默认兼容 Qwen4 NVFP4/MXFP8，传入 Muse Glimmer 标识时自动按 18G 稠密家族核算） */
+export function lookupBasaltVariantSpec(variant?: string | null, modelHint?: string | null): BasaltVariantSpec | null {
   const norm = (variant || "").trim().toUpperCase();
+  if (isBasaltMuseGlimmerModel(modelHint)) {
+    if (norm in BASALT_MUSE_GLIMMER_VARIANT_TABLE) {
+      return BASALT_MUSE_GLIMMER_VARIANT_TABLE[norm as keyof typeof BASALT_MUSE_GLIMMER_VARIANT_TABLE];
+    }
+    if (norm.includes("NVFP4")) return BASALT_MUSE_GLIMMER_VARIANT_TABLE.NVFP4;
+    return null;
+  }
   if (norm === "NVFP4" || norm.includes("NVFP4")) return BASALT_QWEN4_35B_VARIANT_TABLE.NVFP4;
   if (norm === "MXFP8" || norm.includes("MXFP8")) return BASALT_QWEN4_35B_VARIANT_TABLE.MXFP8;
+  if (norm in BASALT_MUSE_GLIMMER_VARIANT_TABLE) {
+    return BASALT_MUSE_GLIMMER_VARIANT_TABLE[norm as keyof typeof BASALT_MUSE_GLIMMER_VARIANT_TABLE];
+  }
   return null;
 }
 
@@ -250,16 +313,20 @@ export function estimateBasaltVramBudget(
     kvCacheType?: string | null;
     visionMode?: string | null;
     drafter?: string | null;
+    modelHint?: string | null;
   } = {}
 ): {
-  variant: "NVFP4" | "MXFP8";
+  variant: BasaltVariantKey;
   weightsGb: number;
   kvAndRuntimeGb: number;
   pleVramGb: number;
   totalVramGb: number;
   estimatedDiskGb: number;
 } {
-  const spec = lookupBasaltVariantSpec(variant) ?? BASALT_QWEN4_35B_VARIANT_TABLE.NVFP4;
+  const isGlimmer = isBasaltMuseGlimmerModel(options.modelHint);
+  const spec =
+    lookupBasaltVariantSpec(variant, options.modelHint) ??
+    (isGlimmer ? BASALT_MUSE_GLIMMER_VARIANT_TABLE.NVFP4 : BASALT_QWEN4_35B_VARIANT_TABLE.NVFP4);
   const ctx = Math.max(8192, Number(options.ctxSize) || 131072);
   const slots = Math.max(1, Math.min(16, Math.round(Number(options.parallelSlots) || 4)));
   const pleIo = (options.pleIo || "ram").trim().toLowerCase();
@@ -1349,8 +1416,12 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
     auto: "自动选择键值缓存精度"
   },
   basalt_variant: {
-    NVFP4: "NVFP4 极速四比特（32.02 GiB · 内置 PLE+视觉+DFlash2）",
-    MXFP8: "MXFP8 准无损八比特（57.62 GiB · 内置 PLE+视觉+DFlash2）"
+    NVFP4: "NVFP4 极速四比特（原生单包 · 内置视觉与 DFlash2）",
+    MXFP8: "MXFP8 准无损八比特（57.62 GiB · 内置 PLE+视觉+DFlash2）",
+    "STQ-3.50BPW": "STQ-3.50bpw 精量单包（15.33 GiB · 内置视觉+DFlash2）",
+    "STQ-3.00BPW": "STQ-3.00bpw 轻盈单包（13.86 GiB · 内置视觉+DFlash2）",
+    "STQ-2.50BPW": "STQ-2.50bpw 极省显存包（12.40 GiB · 内置视觉+DFlash2）",
+    "STQ-2.00BPW": "STQ-2.00bpw 极限压缩包（10.94 GiB · 内置视觉+DFlash2）"
   },
   basalt_drafter: {
     dflash2: "DFlash 2 投机草稿（默认推荐 · 无损极速提速）",
@@ -1381,7 +1452,8 @@ const ADVANCED_OPTION_LABELS: Record<string, Record<string, string>> = {
   },
   vision_mode: {
     off: "关闭视觉（纯文本极速模式 · 省约 2.64 GiB 显存）",
-    on: "开启原生视觉看图（加载 Qwen4 视觉分支 · 约 +2.64 GiB 显存）"
+    on: "开启原生视觉看图（加载 Qwen4 视觉分支 · 约 +2.64 GiB 显存）",
+    dynamic: "动态视觉看图（Basalt 闲置 0 GiB 显存 · 仅看图时加载）"
   },
   quant_tag: {
     comfy_int8_w4a8: "ComfyUI INT8+W4A8 直驻（L4 极速推荐）",
@@ -2970,6 +3042,8 @@ export type ExtendedVRAMMatrixRequest = Partial<components["schemas"]["VRAMMatri
   kv_cache_type?: string;
   parallel_slots?: string;
   strata_variant?: string;
+  spec_mode?: string;
+  mmproj?: string;
 };
 
 export type NormalizedEngineKind = "basalt" | "strata" | "vllm" | "llama-server" | "other";
@@ -3170,9 +3244,13 @@ export function buildDeployMatrixRequest(input: BuildDeployMatrixInput): Extende
   const basaltDrafterRaw = isBasalt
     ? String(formParams.basalt_drafter ?? recipe.basalt_drafter ?? wf.basalt_drafter ?? "dflash2").trim()
     : "";
-  const basaltPleIoRaw = isBasalt
-    ? String(formParams.basalt_ple_io ?? recipe.basalt_ple_io ?? wf.basalt_ple_io ?? "ram").trim()
-    : "";
+  const isBasaltGlimmer = isBasalt && isBasaltMuseGlimmerModel(String(formParams.model_id ?? wf.model_id ?? recipe.model_repo ?? recipe.id ?? ""));
+  const basaltPleIoRaw =
+    isBasalt && !isBasaltGlimmer
+      ? String(formParams.basalt_ple_io ?? recipe.basalt_ple_io ?? wf.basalt_ple_io ?? "ram").trim()
+      : "";
+  const specModeRaw = String(formParams.spec_mode ?? wf.spec_mode ?? "").trim().toLowerCase();
+  const mmprojRaw = String(formParams.mmproj ?? wf.mmproj ?? "").trim().toLowerCase();
 
   const quantValueRaw = resolveEffectiveQuantization(formParams, recipe, quantParamKey);
   const ctxSource = contextParamKey
@@ -3208,6 +3286,8 @@ export function buildDeployMatrixRequest(input: BuildDeployMatrixInput): Extende
     ...(strataVariantRaw ? { strata_variant: strataVariantRaw } : {}),
     ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
     ...(basaltPleIoRaw ? { basalt_ple_io: basaltPleIoRaw } : {}),
+    ...(specModeRaw ? { spec_mode: specModeRaw } : {}),
+    ...(mmprojRaw ? { mmproj: mmprojRaw } : {}),
     include_node_capacity: input.includeNodeCapacity ?? true
   };
 }
@@ -3233,11 +3313,12 @@ export function extractReconfigureInitialState(
   dep: Pick<
     components["schemas"]["RecipeDeploymentOut"],
     "engine_type" | "quant_param_key" | "context_param_key" | "params"
-  >
+  > & { model_name?: string; recipe_id?: string }
 ): ReconfigFormState {
   const params = ((dep.params || {}) as Record<string, unknown>);
   const engine = resolveMatrixEngineKind(dep);
   const isBasalt = engine === "basalt";
+  const isBasaltGlimmer = isBasalt && isBasaltMuseGlimmerModel(dep.model_name || dep.recipe_id || "");
   const isStrata = engine === "strata";
 
   // 唯一权威量化状态：Basalt 优先读取 basalt_variant / quant_param_key，不再分裂两套状态
@@ -3274,7 +3355,9 @@ export function extractReconfigureInitialState(
       ? "dflash2"
       : "";
   const basaltPleIo =
-    typeof params.basalt_ple_io === "string" && params.basalt_ple_io.trim()
+    isBasaltGlimmer
+      ? ""
+      : typeof params.basalt_ple_io === "string" && params.basalt_ple_io.trim()
       ? params.basalt_ple_io.trim().toLowerCase()
       : isBasalt
       ? "ram"
@@ -3354,7 +3437,11 @@ export function buildReconfigureMatrixRequest(
   const basaltVariantRaw = isBasalt ? canonicalQuant : "";
   const strataVariantRaw = engine === "strata" ? canonicalQuant : "";
   const basaltDrafterRaw = isBasalt ? String(state.basaltDrafter || depParams.basalt_drafter || "").trim() : "";
-  const basaltPleIoRaw = isBasalt ? String(state.basaltPleIo || depParams.basalt_ple_io || "").trim() : "";
+  const isBasaltGlimmer = isBasalt && isBasaltMuseGlimmerModel(deployment.model_name || deployment.recipe_id);
+  const basaltPleIoRaw =
+    isBasalt && !isBasaltGlimmer ? String(state.basaltPleIo || depParams.basalt_ple_io || "").trim() : "";
+  const specModeRaw = String(depParams.spec_mode || "").trim().toLowerCase();
+  const mmprojRaw = String(depParams.mmproj || "").trim().toLowerCase();
 
   return {
     recipe_id: deployment.recipe_id,
@@ -3372,6 +3459,8 @@ export function buildReconfigureMatrixRequest(
     ...(strataVariantRaw ? { strata_variant: strataVariantRaw } : {}),
     ...(basaltDrafterRaw ? { basalt_drafter: basaltDrafterRaw } : {}),
     ...(basaltPleIoRaw ? { basalt_ple_io: basaltPleIoRaw } : {}),
+    ...(specModeRaw ? { spec_mode: specModeRaw } : {}),
+    ...(mmprojRaw ? { mmproj: mmprojRaw } : {}),
     ...(effectiveMemUtil !== null ? { gpu_memory_utilization: effectiveMemUtil } : {}),
     ...(Number.isFinite(gpuLayersNum) && gpuLayersNum > 0 ? { gpu_layers: Math.round(gpuLayersNum) } : {}),
     include_node_capacity: input.includeNodeCapacity ?? true

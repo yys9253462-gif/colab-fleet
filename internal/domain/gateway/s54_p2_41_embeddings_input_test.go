@@ -63,8 +63,29 @@ func TestS54S53P241EmbeddingsInputValidationAndCircuitSafety(t *testing.T) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		w.Header().Set("Content-Type", "application/json")
-		if arr, ok := body["input"].([]any); ok && len(arr) == 0 {
-			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+		if arr, ok := body["input"].([]any); ok {
+			if len(arr) == 0 {
+				_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+				return
+			}
+			// 仅字符串数组与二维词元数组视为多条批量输入；一维词元整数数组对应单条输入。
+			count := 1
+			if _, isNum := arr[0].(float64); !isNum {
+				count = len(arr)
+			}
+			items := make([]map[string]any, 0, count)
+			for idx := 0; idx < count; idx++ {
+				items = append(items, map[string]any{
+					"object":    "embedding",
+					"index":     idx,
+					"embedding": []float64{0.1, 0.2},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data":   items,
+				"usage":  map[string]any{"prompt_tokens": count * 2, "total_tokens": count * 2},
+			})
 			return
 		}
 		_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":2,"total_tokens":2}}`))

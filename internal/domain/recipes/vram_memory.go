@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 // 配方基线包含运行缓冲。矩阵允许显式调整其中 2 GiB 的预留，与部署比较时用默认值。
@@ -723,6 +724,7 @@ func isRecognizedQuantValue(q string) bool {
 		"q2_k", "q2_k_xl", "ud-q2_k_xl", "iq2_xxs", "iq2_xs", "iq2_s", "iq2_ch", "gsq-rco-iq2_s", "chips-compact", "sq-96",
 		"iq1_s", "iq1_m", "ud-iq1_s", "ud-iq1_m", "gsq-rco-iq1_s", "gsq-rco-iq1_m",
 		"f16", "mxfp4", "nvfp4", "mxfp8",
+		"stq-3.50bpw", "stq-3.00bpw", "stq-2.50bpw", "stq-2.00bpw",
 		"int8-convrot", "int8_convrot", "w4a8", "w4a8_int8", "comfy_int8_w4a8", "fp8_mixed",
 		"q4_k_m_4step", "q4_k_m_8step", "int8_dmd_8step", "int8_sft_25step",
 		"fp16_4step", "bf16_4step", "bf16_16step", "bf16_distilled_8step",
@@ -768,6 +770,22 @@ func estimateRequiredDiskGB(rec RecipeOut, params map[string]any) float64 {
 		if isVideoRouteModelRepo(rec, rawModelName(rec, merged)) {
 			if route, ok := resolveVideoQuantRouteForRecipe(rec, merged); ok && route.DiskGB > 0 {
 				return route.DiskGB
+			}
+		}
+		return base
+	}
+	if engine == string(catalog.EngineVLLM) {
+		merged := mergeRecipeParams(rec, params)
+		specMode := strings.ToLower(strings.TrimSpace(extractStringParam(merged, rec.WorkflowJSON, "spec_mode", "")))
+		if specMode == "dflash" {
+			modelID := resolveModelName(rec, merged)
+			quant := extractStringParam(merged, rec.WorkflowJSON, "quantization", rec.DefaultQuant)
+			if _, _, draftDisk, ok := runtimes.LookupVLLMDFlashAssistant(modelID, quant); ok && draftDisk > 0 {
+				// 仅在配方默认未开启 dflash（如默认 off 的既有配方动态开启 dflash）时在基线上叠加草稿盘占位，避免对默认已计入草稿盘的配方重复累加。
+				defaultSpec := strings.ToLower(strings.TrimSpace(extractStringParam(nil, rec.WorkflowJSON, "spec_mode", "")))
+				if defaultSpec != "dflash" {
+					return roundTo(base+draftDisk, 1)
+				}
 			}
 		}
 		return base

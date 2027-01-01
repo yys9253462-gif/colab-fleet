@@ -1,5 +1,5 @@
 // S91 模型配方广场前端导购体验全栈重构专项回归测试
-// 覆盖：recipeGuide 纯函数与 141 款实盘槽位对账、智能选型决策台与 E2E 防冲突红线、
+// 覆盖：recipeGuide 纯函数与 144 款实盘槽位对账、智能选型决策台与 E2E 防冲突红线、
 // 筛选排序与中文同义词全文搜索、移动端无空行结构守卫、卡片 7 层层级与无 guide 优雅降级、对比抽屉 4 组对照行
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -566,10 +566,10 @@ function makeSampleRecipes() {
 }
 
 // =========================================================================
-// 1. recipeGuide.ts 纯函数 + 141 款实盘 YAML ID 交叉对账 + 决策台选卡逻辑
+// 1. recipeGuide.ts 纯函数 + 144 款实盘 YAML ID 交叉对账 + 决策台选卡逻辑
 // =========================================================================
 
-test("S91-01：recipeGuide 四个锁签纯函数、141 款真实清单槽位对账与决策台多视角选卡", () => {
+test("S91-01：recipeGuide 四个锁签纯函数、144 款真实清单槽位对账与决策台多视角选卡", () => {
   const samples = makeSampleRecipes();
   const byId = new Map(samples.map((r) => [r.id, r]));
 
@@ -630,9 +630,9 @@ test("S91-01：recipeGuide 四个锁签纯函数、141 款真实清单槽位对�
   assert.match(spdNoGuide.summaryText, /估算 28 词元\/秒/);
   assert.match(spdNoGuide.vramLedger, /权重 10\.2G/);
 
-  // 1D. 实盘 141 款 YAML ID 交叉对账 + 参数规模十倍换算防线：CURATED_DECK_SLOTS 全部槽位须存在、分类一致且无十倍笔误
+  // 1D. 实盘 144 款 YAML ID 交叉对账 + 参数规模十倍换算防线：CURATED_DECK_SLOTS 全部槽位须存在、分类一致且无十倍笔误
   const realCatalog = parseBuiltinCatalogMeta();
-  assert.equal(realCatalog.size, 141, "实盘内置目录应为 141 款");
+  assert.equal(realCatalog.size, 144, "实盘内置目录应为 144 款");
   for (const [cat, tierMap] of Object.entries(recipeGuide.CURATED_DECK_SLOTS)) {
     for (const [tier, slots] of Object.entries(tierMap)) {
       const seen = new Set();
@@ -1262,7 +1262,7 @@ test("S91-07：RecipesPage 接入决策台、实现定位高亮防漏清理并�
   assert.match(pageSrc, /scrollIntoView\(\{\s*behavior:\s*"smooth",\s*block:\s*"center"\s*\}\)/);
   assert.match(pageSrc, /1800/, "定位高亮须保持 1.8 秒后自动复位");
   // 契约五保留防线
-  assert.match(pageSrc, /141\s*款/);
+  assert.match(pageSrc, /144\s*款/);
   assert.match(pageSrc, /function openDeployWizard/);
   assert.match(pageSrc, /@refresh-nodes=/);
   assert.match(pageSrc, /nodes-updated-at="nodesQuery\.dataUpdatedAt/);

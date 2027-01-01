@@ -301,7 +301,12 @@ export function resolvePoolBalanceCoverage(input: PoolBalanceCoverageInput): Poo
     unknownCount = Math.max(1, localUnknown);
   }
 
-  if (unknownCount > 0 && knownCount === 0 && input.summary?.balance_partial !== true) {
+  // 当已确知有效计算账号中无任何已公开余额（known === 0 && unknown > 0）时，
+  // 即使后端同步标记了 balance_partial: true，也必须优先判定为全未知（all_unknown），
+  // 绝不能把全未公开压成“已知余额合计”或展示数值 0。
+  const knownCountAuthoritative =
+    hasBackendKnown || activeAccounts.length > 0 || input.accountsLoaded === true;
+  if (unknownCount > 0 && knownCount === 0 && knownCountAuthoritative) {
     return {
       state: "all_unknown",
       cardTitle: "全池剩余计算单元",

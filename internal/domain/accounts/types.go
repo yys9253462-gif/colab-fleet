@@ -126,7 +126,7 @@ type AccountListSummary struct {
 	Mode                         string       `json:"mode" doc:"当前系统运行模式（live 或 simulation）"`
 	TotalCUBalance               float64      `json:"total_cu_balance" doc:"全账号总计算单元余额"`
 	UsableCUBalance              float64      `json:"usable_cu_balance" doc:"可用于算力的非冻结账号有效余额"`
-	BalancePartial               bool         `json:"balance_partial" doc:"是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计"`
+	BalancePartial               bool         `json:"balance_partial" doc:"是否处于已知与未公开余额混合状态（known>0 且 unknown>0；全部未公开时为 false，由 known=0 且 unknown>0 表达）"`
 	KnownBalanceAccounts         int          `json:"known_balance_accounts" doc:"余额已公开的非停用算力及存算一体账号数"`
 	UnknownBalanceAccounts       int          `json:"unknown_balance_accounts" doc:"余额未公开的非停用算力及存算一体账号数"`
 	ActiveBillingNodesCount      int          `json:"active_billing_nodes_count" doc:"当前正在计费的云端协作节点数"`

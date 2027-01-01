@@ -255,7 +255,7 @@ func TestR29G06FiveModalities502FailoverAndCircuitTrip(t *testing.T) {
 			_, _ = w.Write([]byte(`{"text":"备用节点转写成功"}`))
 		case "/v1/embeddings":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":[{"embedding":[0.5,-0.5]}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[0.5,-0.5]}]}`))
 		}
 	}))
 	defer backupSrv.Close()

@@ -46,6 +46,14 @@ var vllmWeightProfiles = map[string]vllmWeightProfile{
 		BaseOverheadGiB: 3.80,
 		IsVLM:           true,
 	},
+	"openuncensored/muse-glimmer-1.5-30b-uncensored": {
+		// OpenUncensored 消融无审查原版（全仓 55.47 GiB / 51.66 GiB 文本+视觉），拆分文本主干 50.16 GiB + 视觉编码器 1.50 GiB。
+		DefaultQuant:    "bf16",
+		TextWeightsGiB:  50.16,
+		VisionAudioGiB:  1.50,
+		BaseOverheadGiB: 3.80,
+		IsVLM:           true,
+	},
 	"qwen/qwen3.8-27b-fp8": {
 		// 全仓实测 28.77 GiB，拆分文本主干 27.27 GiB + 视觉编码器 1.50 GiB。
 		DefaultQuant:    "fp8",
@@ -245,6 +253,12 @@ func modelVLLMWeightAndOverhead(rec RecipeOut, params map[string]any, quant stri
 		if visionMode == "on" {
 			visionW = qwen4VisionWeightsGiB
 			overhead += qwen4VisionOverheadGiB
+		}
+	}
+	specMode := strings.ToLower(strings.TrimSpace(extractStringParam(params, rec.WorkflowJSON, "spec_mode", "")))
+	if specMode == "dflash" {
+		if _, draftVRAM, _, okDraft := runtimes.LookupVLLMDFlashAssistant(repo, targetQuant); okDraft {
+			textW += draftVRAM
 		}
 	}
 	return textW + visionW, overhead, true

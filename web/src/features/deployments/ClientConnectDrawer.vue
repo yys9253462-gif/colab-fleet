@@ -5,7 +5,7 @@ import { maskSensitive } from "@/shared/utils/format";
 import { computed, ref, watch } from "vue";
 import { BookOpen, Code2, Info, KeyRound, Terminal } from "lucide-vue-next";
 import { makeGatewayExample } from "./gatewayExamples";
-import { audioCapabilities, deploymentAudioProtocol } from "../playground/audioCapabilities";
+import { audioCapabilities, CLONE_VOICE_PLACEHOLDER, deploymentAudioProtocol } from "../playground/audioCapabilities";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import HighlightedCodeBlock from "../playground/HighlightedCodeBlock.vue";
@@ -53,6 +53,10 @@ watch(chat, (canChat) => {
   if (!canChat) activeClient.value = "curl";
 });
 
+const requiresCloneVoice = computed(
+  () => audio.value && audioCaps.value.speech && !transcription.value && audioCaps.value.requiresClone
+);
+
 const examples = computed(() => {
   const access = props.deployment.gateway_access;
   const key = activeApiKey.value || "YOUR_API_KEY";
@@ -65,7 +69,7 @@ const examples = computed(() => {
     transcription.value,
     props.deployment.recipe_id
   );
-  if (audio.value || !activeApiKey.value || props.deployment.fixed_model_key || props.freshKey) return { ...fallback, key };
+  if (audio.value || protocol.value === "openai-video" || !activeApiKey.value || props.deployment.fixed_model_key || props.freshKey) return { ...fallback, key };
   return {
     powershell: fallback.powershell,
     curl: access?.curl_example?.replaceAll(savedKey, key) || fallback.curl,
@@ -126,6 +130,20 @@ const guideSteps = computed(() => {
             ? "可在试验场的「转写」中上传录音，或参照下方示例调用 /v1/audio/transcriptions。"
             : "可在试验场体验多模态生成，或参照下方代码调用接口。"
         }}
+      </span>
+    </div>
+
+    <div
+      v-if="requiresCloneVoice"
+      role="note"
+      data-testid="clone-voice-prerequisite"
+      class="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+    >
+      <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+      <span>
+        前置说明：该声音克隆模型必须提供参考录音音色，请先在试验场「我的音色」上传并登记参考录音，再将下方示例中的
+        <code class="font-mono">{{ CLONE_VOICE_PLACEHOLDER }}</code>
+        替换为已登记音色名称（若已在部署热调中配置合法默认参考音色，可省略 <code class="font-mono">voice</code> 直接沿用默认）。
       </span>
     </div>
 

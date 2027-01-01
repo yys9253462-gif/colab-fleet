@@ -1,4 +1,4 @@
-"""星穹算力台：Basalt .basalt 模型包安全检索器与下载器（精确匹配 NVFP4/MXFP8，精确字节与修订校验）。"""
+"""星穹算力台：Basalt .basalt 模型包安全检索器与下载器（精确匹配 NVFP4/MXFP8/STQ，精确字节与修订校验）。"""
 import contextlib, glob, inspect, json, os, re, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
@@ -9,7 +9,7 @@ if "hf_fetch" not in globals():
 DL_LOCK_NAME, PACK_META_NAME = ".nexus_download.lock", ".nexus_pack_meta.json"
 SKIP_PATH_RE = re.compile(r"(?:^|/)(?:delta|mtp_patch|patches?|drafts?)(?:/|$)", re.IGNORECASE)
 SKIP_TOKEN_RE = re.compile(r"(?:^|[/_.-])(?:delta|mtp_patch|patch)(?:$|[/_.-])", re.IGNORECASE)
-VARIANT_ORDER = ("NVFP4", "MXFP8")
+VARIANT_ORDER = ("NVFP4", "MXFP8", "STQ-3.50BPW", "STQ-3.00BPW", "STQ-2.50BPW", "STQ-2.00BPW")
 
 def _safe_resolve(path):
     with contextlib.suppress(OSError, RuntimeError): return Path(path).resolve()

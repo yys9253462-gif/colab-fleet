@@ -66,7 +66,7 @@ test("S70-01 配方页支持 L4 实测与估算来源区分、显存分项账解
   assert.equal(est.extractL4RecipeMeta({ workflow_json: { engine: "vllm" } }), null);
 });
 
-test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与显存账且同步 141 款文案", () => {
+test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与显存账且同步 144 款文案", () => {
   const card = readSrc("features/recipes/RecipeCard.vue");
   const drawer = readSrc("features/recipes/ModelCompareDrawer.vue");
   assert.match(card, /extractL4RecipeMeta/);
@@ -83,6 +83,6 @@ test("S70-02 RecipeCard 与 ModelCompareDrawer 渲染 L4 实测/估算标签与�
     const src = readSrc(rel);
     assert.doesNotMatch(src, /130\s*款/, `${rel} 不得残留旧文案 130 款`);
     assert.doesNotMatch(src, /136\s*款/, `${rel} 不得残留旧文案 136 款`);
-    assert.match(src, /141\s*款/, `${rel} 必须同步为 141 款内置配方`);
+    assert.match(src, /144\s*款/, `${rel} 必须同步为 144 款内置配方`);
   }
 });

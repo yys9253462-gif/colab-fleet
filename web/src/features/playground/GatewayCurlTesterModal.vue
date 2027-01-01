@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { powerShellRequest } from "../deployments/powerShellRequest";
+import {
+  audioCapabilities,
+  CLONE_VOICE_PLACEHOLDER,
+  CLONE_VOICE_PRECONDITION_HINT
+} from "./audioCapabilities";
 import "./gatewayDialogs.css";
 // 六模态三语言统一网关代码调试与一键连通测试弹窗（含语音转写 multipart 模板、零依赖语法着色、严格防注入转义且零明文令牌泄漏）
-import { computed, ref, watch } from "vue";
+import { computed, getCurrentInstance, onBeforeUnmount, ref, watch } from "vue";
 import {
   Activity,
   AlertTriangle,
@@ -167,21 +172,43 @@ const imageSize = ref<"1024x1024" | "1024x576" | "768x1024">("1024x1024");
 const audioFormat = ref<"wav" | "mp3">("wav");
 const asrResponseFormat = ref<"json" | "text">("json");
 const wrapLines = ref(true);
+interface PingTargetSnapshot {
+  modality: TesterModality;
+  modalityLabel: string;
+  protocol: string;
+  model: string;
+  endpoint: string;
+}
+
 const testingPing = ref(false);
 const pingResult = ref<GatewayPingResult | null>(null);
 const pingError = ref("");
+const pingTarget = ref<PingTargetSnapshot | null>(null);
+let pingGeneration = 0;
+let pingAbortCtrl: AbortController | null = null;
 
 const currentMeta = computed(() => MODALITY_LIST.find((m) => m.key === modality.value) || MODALITY_LIST[0]);
+
+function invalidateConnectivityPing(): void {
+  pingGeneration += 1;
+  if (pingAbortCtrl) {
+    pingAbortCtrl.abort();
+    pingAbortCtrl = null;
+  }
+  testingPing.value = false;
+  pingResult.value = null;
+  pingError.value = "";
+  pingTarget.value = null;
+}
 
 watch(
   () => [props.open, props.initialModality, props.initialModel, props.initialBaseUrl] as const,
   ([isOpen, initMod, initModel]) => {
+    invalidateConnectivityPing();
     if (!isOpen) return;
     modality.value = initMod || "chat";
     modelInput.value = initModel || "";
     promptInput.value = "";
-    pingResult.value = null;
-    pingError.value = "";
     baseUrlInput.value = resolveDefaultBaseUrl();
   },
   { immediate: true }
@@ -285,6 +312,13 @@ const effectiveModel = computed(() => {
 
 const effectivePrompt = computed(() => promptInput.value.trim() || currentMeta.value.defaultPrompt);
 
+const audioCaps = computed(() =>
+  modality.value === "audio"
+    ? audioCapabilities(effectiveModel.value, currentMeta.value.gatewayProtocol)
+    : null
+);
+const requiresCloneVoice = computed(() => Boolean(audioCaps.value?.requiresClone));
+
 const payloadObj = computed<Record<string, unknown>>(() => {
   const mod = modality.value;
   const model = effectiveModel.value;
@@ -300,7 +334,12 @@ const payloadObj = computed<Record<string, unknown>>(() => {
     return { model, prompt };
   }
   if (mod === "audio") {
-    return { model, input: prompt, response_format: audioFormat.value };
+    return {
+      model,
+      input: prompt,
+      ...(requiresCloneVoice.value ? { voice: CLONE_VOICE_PLACEHOLDER } : {}),
+      response_format: audioFormat.value
+    };
   }
   return {
     model,
@@ -310,6 +349,36 @@ const payloadObj = computed<Record<string, unknown>>(() => {
 });
 
 const endpointUrl = computed(() => `${sanitizedUrlInfo.value.baseUrl}${currentMeta.value.endpointSuffix}`);
+
+const currentPingTarget = computed<PingTargetSnapshot>(() => ({
+  modality: modality.value,
+  modalityLabel: currentMeta.value.label,
+  protocol: currentMeta.value.gatewayProtocol,
+  model: effectiveModel.value,
+  endpoint: endpointUrl.value
+}));
+
+function isSamePingTarget(a: PingTargetSnapshot | null, b: PingTargetSnapshot): boolean {
+  return Boolean(
+    a &&
+      a.modality === b.modality &&
+      a.protocol === b.protocol &&
+      a.model === b.model &&
+      a.endpoint === b.endpoint
+  );
+}
+
+watch(
+  () => [modality.value, currentMeta.value.gatewayProtocol, effectiveModel.value, endpointUrl.value] as const,
+  () => {
+    invalidateConnectivityPing();
+  },
+  { flush: "sync" }
+);
+
+if (getCurrentInstance()) {
+  onBeforeUnmount(() => invalidateConnectivityPing());
+}
 
 const generatedCode = computed(() => {
   const mod = modality.value;
@@ -390,13 +459,47 @@ const generatedCode = computed(() => {
     ].join("\n");
   }
 
-  if (lang === "powershell") return powerShellRequest(url, SAFE_API_KEY_PLACEHOLDER,
-    payload, mod === "audio" ? "output." + audioFormat.value : undefined);
+  if (lang === "powershell") {
+    return powerShellRequest(
+      url,
+      SAFE_API_KEY_PLACEHOLDER,
+      payload,
+      mod === "audio" ? "output." + audioFormat.value : undefined,
+      undefined,
+      mod === "audio" && requiresCloneVoice.value
+        ? { notes: [CLONE_VOICE_PRECONDITION_HINT] }
+        : mod === "video"
+          ? { videoAutoSave: true }
+          : undefined
+    );
+  }
 
   if (lang === "curl") {
     const bodyStr = JSON.stringify(payload);
+    if (mod === "video") {
+      return [
+        `# 星穹算力台 · ${currentMeta.value.label}（请将 ${SAFE_API_KEY_PLACEHOLDER} 替换为统一网关专属密钥）`,
+        "# 根据响应 Content-Type 自动保存原始视频流（MP4/WebM/Ogg）或打印 JSON 结果",
+        `if ctype=$(curl -sS --fail-with-body --max-time 600 -X POST ${escapeShellSingleQuoted(url)} \\`,
+        `  -H 'Content-Type: application/json' \\`,
+        `  -H ${escapeShellSingleQuoted(`Authorization: Bearer ${SAFE_API_KEY_PLACEHOLDER}`)} \\`,
+        `  --data-raw ${escapeShellSingleQuoted(bodyStr)} \\`,
+        "  --output video_response.tmp -w '%{content_type}'); then",
+        '  case "${ctype%%;*}" in',
+        '    video/mp4) mv video_response.tmp output.mp4 && echo "已保存 output.mp4（video/mp4）" ;;',
+        '    video/webm) mv video_response.tmp output.webm && echo "已保存 output.webm（video/webm）" ;;',
+        '    video/ogg) mv video_response.tmp output.ogg && echo "已保存 output.ogg（video/ogg）" ;;',
+        '    application/octet-stream) mv video_response.tmp output.bin && echo "已保存原始视频流 output.bin" ;;',
+        '    *) cat video_response.tmp && echo "" && rm -f video_response.tmp ;;',
+        "  esac",
+        "else",
+        "  cat video_response.tmp >&2; rm -f video_response.tmp; exit 1",
+        "fi"
+      ].join("\n");
+    }
     const lines = [
       `# 星穹算力台 · ${currentMeta.value.label}（请将 ${SAFE_API_KEY_PLACEHOLDER} 替换为统一网关专属密钥）`,
+      ...(mod === "audio" && requiresCloneVoice.value ? [`# ${CLONE_VOICE_PRECONDITION_HINT}`] : []),
       `curl -sS${mod === "chat" && streamEnabled.value ? " -N" : ""} --fail-with-body -X POST ${escapeShellSingleQuoted(url)} \\`,
       `  -H 'Content-Type: application/json' \\`,
       `  -H ${escapeShellSingleQuoted(`Authorization: Bearer ${SAFE_API_KEY_PLACEHOLDER}`)} \\`,
@@ -441,8 +544,67 @@ const generatedCode = computed(() => {
       }
       return lines.join("\n");
     }
+    if (mod === "video") {
+      return [
+        "# 依赖安装：pip install httpx",
+        "import base64",
+        "import json",
+        "from pathlib import Path",
+        "import httpx",
+        "",
+        `endpoint = ${toPythonString(url)}`,
+        `api_key = ${toPythonString(SAFE_API_KEY_PLACEHOLDER)}`,
+        `payload = json.loads(${toPythonString(JSON.stringify(payload))})`,
+        "",
+        "resp = httpx.post(",
+        "    endpoint,",
+        '    headers={"Authorization": "Bearer " + api_key},',
+        "    json=payload,",
+        "    timeout=600.0,",
+        ")",
+        "resp.raise_for_status()",
+        'content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()',
+        'ext_map = {"video/mp4": "mp4", "video/webm": "webm", "video/ogg": "ogg"}',
+        "raw_bytes = resp.content",
+        "def sniff_video_ext(raw):",
+        '    if raw[:4] == b"\\x1a\\x45\\xdf\\xa3":',
+        '        return "webm"',
+        '    if raw[:4] == b"OggS":',
+        '        return "ogg"',
+        '    if len(raw) >= 8 and raw[4:8] == b"ftyp":',
+        '        return "mp4"',
+        '    return ""',
+        'sniffed_raw = sniff_video_ext(raw_bytes) if not content_type else ""',
+        'if content_type in ext_map or content_type.startswith("video/") or content_type == "application/octet-stream" or sniffed_raw:',
+        '    ext = ext_map.get(content_type) or sniff_video_ext(raw_bytes) or "bin"',
+        '    out = f"output.{ext}"',
+        "    Path(out).write_bytes(raw_bytes)",
+        '    print(f"已保存 {out}（{content_type or ext}）")',
+        'elif not content_type or content_type == "application/json" or content_type.endswith("+json"):',
+        "    body = resp.json()",
+        '    items = body.get("data") if isinstance(body, dict) else None',
+        "    item = items[0] if isinstance(items, list) and items else (body if isinstance(body, dict) else {})",
+        '    if isinstance(item, dict) and item.get("b64_json"):',
+        '        raw_b64 = item["b64_json"]',
+        '        mime = (item.get("mime_type") or "").split(";", 1)[0].strip().lower()',
+        '        if raw_b64.startswith("data:") and "," in raw_b64:',
+        '            header, raw_b64 = raw_b64.split(",", 1)',
+        "            if not mime:",
+        '                mime = header[5:].split(";", 1)[0].strip().lower()',
+        "        video_bytes = base64.b64decode(raw_b64)",
+        '        ext = ext_map.get(mime) or sniff_video_ext(video_bytes) or "mp4"',
+        '        out = f"output.{ext}"',
+        "        Path(out).write_bytes(video_bytes)",
+        '        print(f"已保存 {out}")',
+        "    else:",
+        "        print(body)",
+        "else:",
+        '    raise RuntimeError(f"收到不受支持的视频响应类型：{content_type}")'
+      ].join("\n");
+    }
     return [
       "# 依赖安装：pip install httpx",
+      ...(mod === "audio" && requiresCloneVoice.value ? [`# ${CLONE_VOICE_PRECONDITION_HINT}`] : []),
       "import httpx",
       ...(mod === "audio" ? ["from pathlib import Path"] : []),
       "",
@@ -465,8 +627,66 @@ const generatedCode = computed(() => {
   }
 
   // JavaScript / Node.js 18+ 原生 fetch
+  if (mod === "video") {
+    return [
+      "// 适用于 Node.js 18+ 原生 fetch（自动兼容 JSON 与原始视频流 MP4/WebM/Ogg）",
+      'import { writeFile } from "node:fs/promises";',
+      "",
+      `const endpoint = ${toJsSafeJson(url, 0)};`,
+      `const apiKey = ${toJsSafeJson(SAFE_API_KEY_PLACEHOLDER, 0)};`,
+      `const payload = ${toJsSafeJson(payload, 2)};`,
+      "",
+      "const res = await fetch(endpoint, {",
+      '  method: "POST",',
+      "  headers: {",
+      '    "Content-Type": "application/json",',
+      '    Authorization: "Bearer " + apiKey',
+      "  },",
+      "  body: JSON.stringify(payload)",
+      "});",
+      'if (!res.ok) throw new Error("请求失败：" + res.status);',
+      'const contentType = (res.headers?.get("content-type") || "").split(";")[0].trim().toLowerCase();',
+      'const extMap = { "video/mp4": "mp4", "video/webm": "webm", "video/ogg": "ogg" };',
+      "const sniffVideoExt = (bytes) => {",
+      '  if (bytes.length >= 4 && bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return "webm";',
+      '  if (bytes.length >= 4 && bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) return "ogg";',
+      '  if (bytes.length >= 8 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) return "mp4";',
+      '  return "";',
+      "};",
+      'if (extMap[contentType] || contentType.startsWith("video/") || contentType === "application/octet-stream") {',
+      "  const bytes = new Uint8Array(await res.arrayBuffer());",
+      '  const ext = extMap[contentType] || sniffVideoExt(bytes) || "bin";',
+      '  const outFile = "output." + ext;',
+      "  await writeFile(outFile, bytes);",
+      '  process.stdout.write(`已保存 ${outFile}（${contentType || ext}）\\n`);',
+      '} else if (!contentType || contentType === "application/json" || contentType.endsWith("+json")) {',
+      "  const body = await res.json();",
+      "  const item = Array.isArray(body?.data) && body.data.length > 0 ? body.data[0] : body;",
+      "  if (item?.b64_json) {",
+      "    let rawB64 = String(item.b64_json);",
+      '    let mime = String(item.mime_type || "").split(";")[0].trim().toLowerCase();',
+      '    if (rawB64.startsWith("data:") && rawB64.includes(",")) {',
+      '      const idx = rawB64.indexOf(",");',
+      '      if (!mime) mime = rawB64.slice(5, idx).split(";")[0].trim().toLowerCase();',
+      "      rawB64 = rawB64.slice(idx + 1);",
+      "    }",
+      '    const bytes = Uint8Array.from(Buffer.from(rawB64, "base64"));',
+      '    const ext = extMap[mime] || sniffVideoExt(bytes) || "mp4";',
+      '    const outFile = "output." + ext;',
+      "    await writeFile(outFile, bytes);",
+      '    process.stdout.write(`已保存 ${outFile}\\n`);',
+      "  } else {",
+      '    process.stdout.write(JSON.stringify(body, null, 2) + "\\n");',
+      "  }",
+      "} else {",
+      '  throw new Error("收到不受支持的视频响应类型：" + contentType);',
+      "}"
+    ].join("\n");
+  }
+
   return [
     "// 适用于 Node.js 18+ 原生 fetch",
+    ...(mod === "audio" && requiresCloneVoice.value ? [`// ${CLONE_VOICE_PRECONDITION_HINT}`] : []),
     ...(mod === "audio" ? ['import { writeFile } from "node:fs/promises";'] : []),
     "",
     `const endpoint = ${toJsSafeJson(url, 0)};`,
@@ -485,47 +705,69 @@ const generatedCode = computed(() => {
     mod === "audio"
       ? `await writeFile(${toJsSafeJson(`output.${audioFormat.value}`, 0)}, new Uint8Array(await res.arrayBuffer()));\nprocess.stdout.write("音频文件已保存\\n");`
       : mod === "chat" && streamEnabled.value
-      ? 'for await (const chunk of res.body) process.stdout.write(new TextDecoder().decode(chunk));'
+      ? [
+          'const decoder = new TextDecoder("utf-8");',
+          "for await (const chunk of res.body) {",
+          "  process.stdout.write(decoder.decode(chunk, { stream: true }));",
+          "}",
+          "const tail = decoder.decode();",
+          "if (tail) process.stdout.write(tail);"
+        ].join("\n")
       : 'process.stdout.write(JSON.stringify(await res.json(), null, 2) + "\\n");'
   ].join("\n");
 });
 
 async function runConnectivityPing(): Promise<void> {
-  if (testingPing.value) return;
+  const snapshot: PingTargetSnapshot = { ...currentPingTarget.value };
+  if (testingPing.value && isSamePingTarget(pingTarget.value, snapshot)) return;
+  const gen = ++pingGeneration;
+  if (pingAbortCtrl) {
+    pingAbortCtrl.abort();
+  }
+  const ctrl = new AbortController();
+  pingAbortCtrl = ctrl;
   testingPing.value = true;
   pingError.value = "";
   pingResult.value = null;
+  pingTarget.value = snapshot;
   try {
-    pingResult.value = await apiFetch<GatewayPingResult>("/api/gateway/ping", {
+    const res = await apiFetch<GatewayPingResult>("/api/gateway/ping", {
       method: "POST",
       body: {
-        model: effectiveModel.value,
-        protocol: currentMeta.value.gatewayProtocol
-      }
+        model: snapshot.model,
+        protocol: snapshot.protocol
+      },
+      signal: ctrl.signal
     });
+    if (gen !== pingGeneration || !isSamePingTarget(snapshot, currentPingTarget.value)) return;
+    pingTarget.value = snapshot;
+    pingResult.value = res;
   } catch (err) {
+    if (gen !== pingGeneration || !isSamePingTarget(snapshot, currentPingTarget.value)) return;
+    pingTarget.value = snapshot;
     pingError.value = err instanceof Error ? err.message : "网关连通探测失败";
   } finally {
-    testingPing.value = false;
+    if (gen === pingGeneration) {
+      if (pingAbortCtrl === ctrl) pingAbortCtrl = null;
+      testingPing.value = false;
+    }
   }
 }
 
 function selectModality(next: TesterModality): void {
   if (next === modality.value) return;
+  invalidateConnectivityPing();
   modality.value = next;
-  pingResult.value = null;
-  pingError.value = "";
   const initMod = props.initialModality || "chat";
   modelInput.value = next === initMod ? (props.initialModel || "") : "";
 }
 
 function resetDefaults(): void {
+  invalidateConnectivityPing();
   baseUrlInput.value = resolveDefaultBaseUrl();
   const initMod = props.initialModality || "chat";
   modelInput.value = modality.value === initMod ? (props.initialModel || "") : "";
   promptInput.value = "";
-  pingResult.value = null;
-  pingError.value = "";
   streamEnabled.value = true;
   imageSize.value = "1024x1024";
   audioFormat.value = "wav";
@@ -590,6 +832,7 @@ const highlightLang = computed(() =>
       <!-- 连通探测结果条 -->
       <div
         v-if="pingResult || pingError"
+        data-testid="gateway-ping-banner"
         class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px]"
         :class="
           pingError || !pingResult?.ok
@@ -597,12 +840,19 @@ const highlightLang = computed(() =>
             : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
         "
       >
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <StatusBadge
             :tone="pingError || !pingResult?.ok ? 'danger' : 'success'"
             :label="pingError || !pingResult?.ok ? '未就绪' : '网关畅通'"
             size="xs"
           />
+          <span
+            v-if="pingTarget"
+            data-testid="gateway-ping-target"
+            class="rounded-md border border-current/20 bg-current/5 px-1.5 py-0.5 font-mono text-[10px]"
+          >
+            {{ pingTarget.modalityLabel }} · {{ pingTarget.model }}（{{ pingTarget.protocol }}）
+          </span>
           <span>{{ pingError || pingResult?.diagnostic }}</span>
         </div>
         <span v-if="pingResult" class="font-mono">{{ formatLatencyMs(pingResult.latency_ms) }}</span>
@@ -674,6 +924,16 @@ const highlightLang = computed(() =>
             {{ currentMeta.responseHint }}
           </div>
         </div>
+      </div>
+
+      <div
+        v-if="modality === 'audio' && requiresCloneVoice"
+        role="note"
+        data-testid="tester-clone-voice-warning"
+        class="flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-800 dark:text-amber-200"
+      >
+        <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+        <span>{{ CLONE_VOICE_PRECONDITION_HINT }}</span>
       </div>
 
       <div

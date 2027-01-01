@@ -86,7 +86,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			Protocol: "openai-embeddings", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			PromptTokens: promptTok, LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
@@ -109,6 +109,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	var lastErr error
 	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
+	lastModelName := canonicalLoggedModelName(targets[0].ModelName, modelName)
 	attempted := 0
 	skippedByCircuit := 0
 	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
@@ -129,6 +130,8 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		loggedModel := canonicalLoggedModelName(target.ModelName, modelName)
+		lastModelName = loggedModel
 		forward := cloneShallowMap(payload)
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
@@ -151,7 +154,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 				promptTok = max(0, promptTok)
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: "openai-embeddings", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 				PromptTokens: promptTok, LatencyMS: time.Since(started).Milliseconds(),
 			})
@@ -170,7 +173,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 		lastErr = callErr
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			Protocol: "openai-embeddings", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			s.releaseCircuitProbe(cbTok)
 			return
@@ -187,7 +190,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: "openai-embeddings", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
@@ -202,7 +205,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	if attempted == 0 && skippedByCircuit > 0 {
 		code := writeRouteError(w, ErrNoHealthyNodes)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-embeddings", Model: modelName, KeyID: key.ID,
+			Protocol: "openai-embeddings", Model: lastModelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
 		})
@@ -211,7 +214,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 
 	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-embeddings", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			Protocol: "openai-embeddings", Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
 		})
@@ -225,12 +228,49 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		errMsg = lastErr.Error()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "openai-embeddings", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+		Protocol: "openai-embeddings", Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	setGatewayAttemptHeaders(w, lastNodeID, string(core.ModeLive))
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
+}
+
+// canonicalLoggedModelName 返回已解析目标部署的规范模型名，仅在目标模型名为空时回退客户端传入名，
+// 确保同一规范模型经由全名与无歧义短名调用时在计量指标中归并统计。
+func canonicalLoggedModelName(targetModelName, fallbackModelName string) string {
+	if canonical := strings.TrimSpace(targetModelName); canonical != "" {
+		return canonical
+	}
+	return fallbackModelName
+}
+
+// expectedEmbeddingCount 从已通过 validateEmbeddingInput 校验的输入形态推导期望返回的嵌入向量条数：
+// 单字符串与一维词元数组期望 1 条；字符串数组与二维词元数组期望元素个数；无法判定时返回 0。
+func expectedEmbeddingCount(raw any) int {
+	switch v := raw.(type) {
+	case string:
+		return 1
+	case []string:
+		return len(v)
+	case []int:
+		if len(v) == 0 {
+			return 0
+		}
+		return 1
+	case [][]int:
+		return len(v)
+	case []any:
+		if len(v) == 0 {
+			return 0
+		}
+		if _, ok := parseIntTokenSlice(v); ok {
+			return 1
+		}
+		return len(v)
+	default:
+		return 0
+	}
 }
 
 // extractEmbeddingInputTexts 兼容 OpenAI /v1/embeddings 全部四种合法 input 形态：

@@ -2,7 +2,7 @@
 
 # 星穹算力台二代 · Colab Fleet
 
-**多账号混合算力调度 · 141 款全模态模型一键部署 · 兼容 OpenAI / Anthropic 智能网关**
+**多账号混合算力调度 · 144 款全模态模型一键部署 · 兼容 OpenAI / Anthropic 智能网关**
 
 [![最新正式版](https://img.shields.io/github/v/release/yys9253462-gif/colab-fleet?display_name=tag&color=2563eb&label=最新正式版)](https://github.com/yys9253462-gif/colab-fleet/releases/latest)
 [![开源协议](https://img.shields.io/badge/许可证-GPL--3.0--or--later-16a34a)](LICENSE)
@@ -10,7 +10,7 @@
 [![前端栈](https://img.shields.io/badge/前端-Vue%203%20%2B%20TypeScript-42b883)](docs/ARCHITECTURE_V2.md)
 [![支持平台](https://img.shields.io/badge/平台-Linux%20x64%2FARM64%20%7C%20Windows%20x64%20%7C%20Docker-475569)](#安装到-vps)
 
-用中文面板统一纳管多 Google Colab 账号与自有显卡主机，从 **141 款内置配方**一键部署模型（涵盖 39 款大语言模型、36 款无审查模型、25 款图像、11 款视频、30 款语音与音乐及转写），并通过兼容 OpenAI 与 Anthropic 的统一网关调用。
+用中文面板统一纳管多 Google Colab 账号与自有显卡主机，从 **144 款内置配方**一键部署模型（涵盖 39 款大语言模型、38 款无审查模型、25 款图像、11 款视频、30 款语音与音乐及转写），并通过兼容 OpenAI 与 Anthropic 的统一网关调用。
 
 [实拍预览](#控制台实拍预览) · [核心能力](#核心能力) · [下载 Windows 版](#下载-windows-版) · [安装到 VPS](#安装到-vps) · [Docker 部署](#使用-docker-compose-安装) · [最新正式版下载](https://github.com/yys9253462-gif/colab-fleet/releases/latest)
 
@@ -27,7 +27,7 @@
 ## 核心能力
 
 - **混合算力统一池化与防漏扣费**：同一面板纳管多 Colab 账号（支持 `G4-Blackwell 96GB`、`H100`、`A100`、`L4`、`T4`）与自有 Linux GPU 服务器；实时监测显存占用、算力负载、核心温度、系统内存与磁盘余量，支持多区域并发抢卡、空闲自动销卡、定时保活以及云端未定位实例全自动核对。
-- **141 款内置配方与智能选型广场**：覆盖通用对话、无审查推理、生图、视频与语音/转写/音乐 5 大赛道，内置结构化选型导购、智能选型决策台与三枚快筛（首推旗舰 / 真机实测 / 商用友好），部署前自动核算显存安全红线、磁盘空间与显卡架构兼容。
+- **144 款内置配方与智能选型广场**：覆盖通用对话、无审查推理、生图、视频与语音/转写/音乐 5 大赛道，内置结构化选型导购、智能选型决策台与三枚快筛（首推旗舰 / 真机实测 / 商用友好），部署前自动核算显存安全红线、磁盘空间与显卡架构兼容。
 - **多推理引擎统一编排**：集成 `vLLM`、`llama.cpp`（含 Qwen4 Unsloth Dynamic v3.5 + 内置 MTP）、`Strata v0.2.47`（全六大家族含 `q4_lite` 异构流式推理，让单张 L4 24GB 也能零换页跑 6/8-bit Qwen4 与千亿专家模型）、`Basalt v0.12.0`（Blackwell G4 专属单文件 NVFP4/MXFP8 + 内置 DFlash 2 引擎）、`ComfyUI`、`Diffusers` 与 `vLLM-Omni / SGLang-Omni`，自动下发最优化量化档位、加速内核与卸载策略。
 - **首尾帧图生视频与同卡中文自动改写**：`MiniMax-H3`（首尾双帧 `FL2VA`）、`Wan2.2 TI2V-5B`、`LTX-Video 2B/13B`、`LTX-2.5 FP8` 五款视频模型**零额外下载**直通参考图生视频；`MiniMax-H3` 原生复用自带 `Qwen3-VL` 同卡原地将中文提示词改写为三段式英文脚本（零额外显卡、零额外权重下载）。
 - **企业级统一接口网关**：兼容 OpenAI 与 Anthropic 协议，默认 `cache_aware` 缓存亲和智能路由，支持多卡自动溢出、故障切换、长任务异步渲染队列与服务端事件推送（SSE）、多密钥分模型鉴权及严格内联媒体安全校验。
@@ -43,7 +43,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/recipes-plaza.png" alt="智能模型配方广场（浅色主题）" /><br />
-      <sub><b>智能模型配方广场（浅色）</b> · 141 款模型导购、决策台与三枚快筛</sub>
+      <sub><b>智能模型配方广场（浅色）</b> · 144 款模型导购、决策台与三枚快筛</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/recipes-dark.png" alt="智能模型配方广场（深色主题）" /><br />
@@ -69,7 +69,7 @@
 
 ---
 
-## 141 款内置配方一览
+## 144 款内置配方一览
 
 | 赛道 | 数量 | 核心推理后端 | 典型代表与特色能力 |
 | --- | :---: | --- | --- |

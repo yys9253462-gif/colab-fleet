@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 const (
@@ -42,6 +44,8 @@ var (
 	safeVideoFileTokenRe = regexp.MustCompile(`^[a-f0-9]{32}\.(mp4|webm|ogg)$`)
 	// ErrVideoQueueFull 表示视频异步队列或保留配额已满。
 	ErrVideoQueueFull = errors.New("视频异步任务队列已满，请稍后重试")
+	// videoShutdownLogBudget 控制停机取消未派发排队视频任务时写入 499 计量日志的总预算上限。
+	videoShutdownLogBudget = 2 * time.Second
 )
 
 type cachedVideoFile struct {
@@ -361,12 +365,14 @@ func (j *videoJobRecord) snapshotLocked() VideoJobSnapshot {
 		EventsURL:         "/v1/videos/jobs/" + j.id + "/events",
 		CancelURL:         "/v1/videos/jobs/" + j.id + "/cancel",
 	}
-	if j.status == "completed" && len(j.resultBody) > 0 {
+	if j.status == "completed" {
 		if j.videoURL != "" && j.videoFiles != nil && !videoFileReferencePresent(j.videoFiles, j.videoURL) {
 			snap.VideoURL = ""
+			snap.Result = nil
 			snap.ErrorCode = "result_expired"
 			snap.Stage = "生成的视频文件已过期并自动清理"
-		} else {
+			snap.Error = "生成的视频文件已过期并自动清理，请重新发起生成"
+		} else if len(j.resultBody) > 0 {
 			snap.Result = json.RawMessage(j.resultBody)
 		}
 	}
@@ -545,6 +551,56 @@ func (m *videoJobManager) releaseResult(j *videoJobRecord) {
 	j.resultBody = nil
 }
 
+// logShutdownRequestWithBudget 在停机预算上下文内为关机取消的未派发视频任务写入 499 计量日志：
+// 若异步批写队列活跃则非阻塞入队（由停机刷盘阶段统一落库）；否则受控于 ctx 预算同步写库；
+// 预算耗尽或写库失败时明确计入丢弃日志统计，绝不阻塞关闭或伪造成功。
+func (s *Service) logShutdownRequestWithBudget(ctx context.Context, entry GatewayRequestLog) {
+	if s == nil || s.store == nil || s.store.SQL == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		s.recordDroppedRequestLogs(1)
+		slog.Warn("停机日志写入预算已耗尽，已统计丢弃排队视频取消日志", "protocol", entry.Protocol, "error", ctx.Err())
+		return
+	}
+	if entry.ID == "" {
+		entry.ID = "gwr-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = core.UTCNowISO()
+	}
+	entry = sanitizeRequestLogEntry(entry)
+	if entry.StatusCode != 200 || (entry.Mode != "" && entry.Mode != string(core.ModeLive)) {
+		entry.timings = nativeTimings{}
+	}
+	if s.logWriter != nil && s.logWriter.enqueue(entry) {
+		return
+	}
+	writeCtx := ctx
+	if writeCtx == nil {
+		budget := videoShutdownLogBudget
+		if budget <= 0 {
+			budget = 2 * time.Second
+		}
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(context.Background(), budget)
+		defer cancel()
+	}
+	if entry.Mode == "" {
+		entry.Mode = string(s.RuntimeMode(writeCtx))
+	}
+	if entry.StatusCode != 200 || entry.Mode != string(core.ModeLive) {
+		entry.timings = nativeTimings{}
+	}
+	if err := db.RunWithRetry(writeCtx, 3, func() error {
+		_, execErr := s.store.SQL.ExecContext(writeCtx, insertRequestLogSQL, entry.insertArgs()...)
+		return execErr
+	}); err != nil {
+		s.recordDroppedRequestLogs(1)
+		slog.Warn("停机同步写入视频排队取消日志失败已统计丢弃", "log_id", entry.ID, "protocol", entry.Protocol, "error", RedactSecretText(err.Error()))
+	}
+}
+
 func (m *videoJobManager) closeWithContext(ctx context.Context) error {
 	if m == nil {
 		return nil
@@ -562,6 +618,15 @@ func (m *videoJobManager) closeWithContext(ctx context.Context) error {
 		if m.closedDone == nil {
 			m.closedDone = make(chan struct{})
 		}
+		type shutdownQueuedVideoLog struct {
+			model     string
+			keyID     string
+			strategy  string
+			mode      core.RuntimeMode
+			latencyMS int64
+			errCode   string
+		}
+		var queuedLogs []shutdownQueuedVideoLog
 		now := time.Now()
 		for _, j := range m.jobs {
 			j.mu.Lock()
@@ -573,6 +638,18 @@ func (m *videoJobManager) closeWithContext(ctx context.Context) error {
 				j.updatedAt = now
 				m.releasePayload(j)
 				j.notifyLocked()
+				strategy := j.strategy
+				if strategy == "" {
+					strategy = DefaultRoutingStrategy
+				}
+				queuedLogs = append(queuedLogs, shutdownQueuedVideoLog{
+					model:     j.model,
+					keyID:     j.keyID,
+					strategy:  strategy,
+					mode:      j.mode,
+					latencyMS: max(int64(0), now.Sub(j.createdAt).Milliseconds()),
+					errCode:   j.errCode,
+				})
 			} else if !j.isTerminalLocked() {
 				j.status = "cancelling"
 				j.stage = "网关停机中，正在通知远端中止推理"
@@ -589,6 +666,32 @@ func (m *videoJobManager) closeWithContext(ctx context.Context) error {
 
 		go func() {
 			defer close(m.closedDone)
+			if len(queuedLogs) > 0 && m.svc != nil {
+				budget := videoShutdownLogBudget
+				if budget <= 0 {
+					budget = 2 * time.Second
+				}
+				logCtx, cancel := context.WithTimeout(context.Background(), budget)
+				defer cancel()
+				for i, item := range queuedLogs {
+					if logCtx.Err() != nil {
+						remaining := int64(len(queuedLogs) - i)
+						m.svc.recordDroppedRequestLogs(remaining)
+						slog.Warn("停机日志写入预算耗尽，剩余排队视频取消日志已统计丢弃", "dropped", remaining, "error", logCtx.Err())
+						break
+					}
+					m.svc.logShutdownRequestWithBudget(logCtx, GatewayRequestLog{
+						Protocol:        "openai-video",
+						Model:           item.model,
+						KeyID:           item.keyID,
+						RoutingStrategy: item.strategy,
+						StatusCode:      499,
+						Mode:            string(item.mode),
+						LatencyMS:       item.latencyMS,
+						ErrorMessage:    item.errCode,
+					})
+				}
+			}
 			m.wg.Wait()
 		}()
 	})
@@ -1455,7 +1558,7 @@ func (s *Service) submitAsyncVideoJob(w http.ResponseWriter, r *http.Request, ke
 	preForward := prepareVideoForward(payload, target)
 	if err := validateVideoSteps(target.ModelName, preForward); err != nil {
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-video", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: "openai-video", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
 			StatusCode: http.StatusUnprocessableEntity, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error(),
 		})
 		setGatewayAttemptHeaders(w, target.NodeID, string(mode))

@@ -80,7 +80,7 @@ models:
   - id: "model-muse-glimmer-15-30b"
     name: "Muse Glimmer 1.5 30B（Meta 原版无损 vLLM 旗舰）"
     category: "llm"
-    description: "Meta 最新开源 30B 稠密多模态代码与智能体旗舰（Apache-2.0 免门禁，原始 BF16 权重 55.49 GB，原生百万级上下文与四档思考深度）。实测 vLLM 夜间版原生支持思考分离与 muse_glimmer 工具调用解析，80GB/96GB 卡默认原版无损 BF16 满血运行，40GB 卡可选在线 FP8 量化。"
+    description: "Meta 最新开源 30B 稠密多模态代码与智能体旗舰（Apache-2.0 免门禁，原始 BF16 权重 55.49 GB，原生百万级上下文与四档思考深度）。实测 vLLM 夜间版原生支持思考分离与 muse_glimmer 工具调用解析，80GB/96GB 卡默认原版无损 BF16 满血运行并支持一键开启官方 DFlash-2 投机加速（assistant 5.16 GiB），40GB 卡可选在线 FP8 量化。"
     default_gpu: "A100-80GB"
     estimated_vram_gb: 56
     estimated_disk_gb: 59
@@ -98,6 +98,8 @@ models:
       quantization: "bf16"
       kv_cache_dtype: "auto"
       max_model_len: 32768
+      spec_mode: "off"
+      spec_draft_n_max: 15
       flashinfer_autotune: "fast_start"
       tool_call_parser: "muse_glimmer"
       reasoning_parser: "muse_glimmer"
@@ -108,6 +110,8 @@ models:
       - {key: "quantization", label: "量化方式", type: "select", default: "bf16", options: ["bf16", "fp8"]}
       - {key: "kv_cache_dtype", label: "vLLM 键值缓存精度", type: "select", default: "auto", options: ["auto", "fp8", "nvfp4"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 32768}
+      - {key: "spec_mode", label: "官方 DFlash-2 投机解码（assistant 5.16G）", type: "select", default: "off", options: ["off", "dflash"]}
+      - {key: "spec_draft_n_max", label: "DFlash-2 单步预测词元数", type: "number", default: 15}
       - {key: "flashinfer_autotune", label: "核函数自调优模式", type: "select", default: "fast_start", options: ["fast_start", "max_throughput"]}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-fp8"

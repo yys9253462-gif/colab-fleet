@@ -600,7 +600,66 @@ func schemaForbidsAdditionalProperties(schema map[string]any) bool {
 	return ok && !ap
 }
 
+// schemaIsNullOnly 判断子模式是否仅表示 JSON null 类型（涵盖 type:"null"、const:null 或全 null 的 enum）。
+func schemaIsNullOnly(schema map[string]any) bool {
+	if schema == nil {
+		return false
+	}
+	if _, hasProps := schema["properties"].(map[string]any); hasProps {
+		return false
+	}
+	if schema["items"] != nil {
+		return false
+	}
+	for _, comb := range []string{"anyOf", "oneOf", "allOf"} {
+		if _, hasComb := schema[comb].([]any); hasComb {
+			return false
+		}
+	}
+	if rawType, hasType := schema["type"]; hasType && rawType != nil {
+		switch t := rawType.(type) {
+		case string:
+			return strings.EqualFold(strings.TrimSpace(t), "null")
+		case []any:
+			if len(t) == 0 {
+				return false
+			}
+			for _, item := range t {
+				if !strings.EqualFold(strings.TrimSpace(asString(item)), "null") {
+					return false
+				}
+			}
+			return true
+		case []string:
+			if len(t) == 0 {
+				return false
+			}
+			for _, item := range t {
+				if !strings.EqualFold(strings.TrimSpace(item), "null") {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if constVal, hasConst := schema["const"]; hasConst {
+		return constVal == nil
+	}
+	if enumRaw, hasEnum := schema["enum"].([]any); hasEnum && len(enumRaw) > 0 {
+		for _, item := range enumRaw {
+			if item != nil {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // schemaExpectsStringType 判断属性模式是否仅声明字符串类型（允许与 null 组合），用于 Qwen XML 保持字符串字面量不被误转型。
+// 兼容 JSON Schema 2020-12 省略 type、仅通过字符串型 const 或全字符串（可含 null）enum 约束字段值的合法声明。
 func schemaExpectsStringType(schema map[string]any, depth int) (wantString, allowsNull bool) {
 	if schema == nil || depth >= maxSchemaRecursionDepth {
 		return false, false
@@ -625,6 +684,39 @@ func schemaExpectsStringType(schema map[string]any, depth int) (wantString, allo
 		for _, item := range t {
 			inspectTypeName(asString(item))
 		}
+	case []string:
+		for _, item := range t {
+			inspectTypeName(item)
+		}
+	}
+	if constVal, hasConst := schema["const"]; hasConst {
+		switch constVal.(type) {
+		case string:
+			sawString = true
+		case nil:
+			allowsNull = true
+		default:
+			sawNonString = true
+		}
+	}
+	if enumRaw, hasEnum := schema["enum"]; hasEnum {
+		switch ev := enumRaw.(type) {
+		case []any:
+			for _, item := range ev {
+				switch item.(type) {
+				case string:
+					sawString = true
+				case nil:
+					allowsNull = true
+				default:
+					sawNonString = true
+				}
+			}
+		case []string:
+			if len(ev) > 0 {
+				sawString = true
+			}
+		}
 	}
 	if _, ok := schema["properties"].(map[string]any); ok {
 		sawNonString = true
@@ -639,7 +731,7 @@ func schemaExpectsStringType(schema map[string]any, depth int) (wantString, allo
 				if !ok {
 					continue
 				}
-				if strings.EqualFold(strings.TrimSpace(asString(bm["type"])), "null") {
+				if schemaIsNullOnly(bm) {
 					allowsNull = true
 					continue
 				}

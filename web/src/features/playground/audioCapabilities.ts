@@ -125,6 +125,11 @@ export function toCompatibleDraftModality(tab: PlaygroundTabKey): "chat" | "imag
 export const speechSample = "欢迎来到星穹算力台二代。";
 export const musicSample = "[verse]\n夜风掠过海岸线，星光落在浪花间\n[chorus]\n扬起风帆奔向明天";
 export const musicStyle = "indie folk, acoustic guitar, warm female vocal, 96 BPM";
+/** 声音克隆必需型 TTS 示例中用于替换的已登记音色占位标识 */
+export const CLONE_VOICE_PLACEHOLDER = "YOUR_REGISTERED_VOICE";
+/** 声音克隆必需型 TTS 的前置条件统一中文说明 */
+export const CLONE_VOICE_PRECONDITION_HINT =
+  `前置说明：该声音克隆模型必须提供参考录音音色，请先在「我的音色」上传并登记参考录音，再将 voice 中的 ${CLONE_VOICE_PLACEHOLDER} 替换为已登记音色名称（若已在部署热调中设置合法默认参考音色，可省略 voice 沿用默认）。`;
 export const speakerOptions = {
   kokoro: kokoroSpeakerGroups.flatMap(group => group.speakers.map(speaker => speaker.value)),
   qwen: ["Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric", "Ryan", "Aiden", "Ono_Anna", "Sohee"]

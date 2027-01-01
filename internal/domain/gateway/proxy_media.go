@@ -156,11 +156,12 @@ func (s *Service) handleJSONMediaForward(
 
 	if mode == core.ModeSimulation {
 		target := targets[0]
+		loggedModel := canonicalLoggedModelName(target.ModelName, modelName)
 		if modality == "video" {
 			forward := prepareVideoForward(payload, target)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-					Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeSimulation),
 					LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error(),
 				})
@@ -171,7 +172,7 @@ func (s *Service) handleJSONMediaForward(
 		}
 		simBody, _ := json.Marshal(map[string]any{
 			"created":      time.Now().Unix(),
-			"data":         []any{simulationMediaItem(modality, modelName)},
+			"data":         []any{simulationMediaItem(modality, loggedModel)},
 			"x_nexus_meta": map[string]any{"node_id": target.NodeID, "mode": string(core.ModeSimulation), "modality": modality},
 		})
 		if modality == "image" && resolveImageDeliveryMode(payload, false) == "file_url" {
@@ -181,7 +182,7 @@ func (s *Service) handleJSONMediaForward(
 			}
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
@@ -201,11 +202,15 @@ func (s *Service) handleJSONMediaForward(
 		imageCacheKey = buildImageCacheKey(mode, key.ID, targets[0], payload, imageDelivery)
 		if hit, ok := s.getImageCache(imageCacheKey); ok {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: protocol, Model: modelName, KeyID: key.ID,
+				Protocol: protocol, Model: canonicalLoggedModelName(targets[0].ModelName, modelName), KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(mode),
 				LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 			})
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			hitCT := hit.contentType
+			if hitCT == "" {
+				hitCT = "application/json; charset=utf-8"
+			}
+			w.Header().Set("Content-Type", hitCT)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("X-Nexus-Node-Id", hit.nodeID)
 			w.Header().Set("X-Nexus-Mode", hit.mode)
@@ -228,7 +233,7 @@ func (s *Service) handleJSONMediaForward(
 	if !budgetOK {
 		errMsg := "媒体生成响应内存背压保护已触发，请稍后重试"
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: protocol, Model: modelName, KeyID: key.ID,
+			Protocol: protocol, Model: canonicalLoggedModelName(targets[0].ModelName, modelName), KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusServiceUnavailable, Mode: string(mode),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 		})
@@ -249,7 +254,7 @@ func (s *Service) handleJSONMediaForward(
 		preForward := prepareImageForward(payload, targets[0])
 		_, _, _ = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, targets[0], preForward, &enhanceMemo)
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: protocol, Model: modelName, NodeID: targets[0].NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			Protocol: protocol, Model: canonicalLoggedModelName(targets[0].ModelName, modelName), NodeID: targets[0].NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -258,6 +263,7 @@ func (s *Service) handleJSONMediaForward(
 	var lastErr error
 	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
+	lastModelName := canonicalLoggedModelName(targets[0].ModelName, modelName)
 	attempted := 0
 	skippedByCircuit := 0
 	for i := 0; i < len(targets) && attempted < maxAttempts; i++ {
@@ -278,6 +284,8 @@ func (s *Service) handleJSONMediaForward(
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		loggedModel := canonicalLoggedModelName(target.ModelName, modelName)
+		lastModelName = loggedModel
 		forward := cloneShallowMap(payload)
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
@@ -288,7 +296,7 @@ func (s *Service) handleJSONMediaForward(
 			forward = prepareImageForward(payload, target)
 			origPrompt, expandedPrompt, enhancerModel = s.maybeEnhanceImagePromptCached(r.Context(), cfg, key, target, forward, &enhanceMemo)
 			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+				Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 			}) {
 				s.releaseCircuitProbe(cbTok)
 				return
@@ -308,7 +316,7 @@ func (s *Service) handleJSONMediaForward(
 			}
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
 				s.releaseCircuitProbe(cbTok)
-				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: protocol, Model: loggedModel, KeyID: key.ID, NodeID: target.NodeID,
 					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeLive), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
 				setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
@@ -326,49 +334,69 @@ func (s *Service) handleJSONMediaForward(
 			return s.postJSONToTargetTracked(r.Context(), target, upstreamPath, label, forward, attemptTimeout)
 		}()
 		if callErr == nil {
+			rewrittenToFileURL := false
+			if modality == "image" && imageDelivery == "file_url" {
+				normalized, rewritten, errCode, errMsg := s.normalizeSyncImageToFileURL(body, respHeaders.Get("Content-Type"))
+				if errCode != "" {
+					s.releaseCircuitProbe(cbTok)
+					s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+						Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
+						RoutingStrategy: strategy, StatusCode: http.StatusInternalServerError, Mode: string(core.ModeLive),
+						LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
+					})
+					setGatewayAttemptHeaders(w, target.NodeID, string(core.ModeLive))
+					writeOpenAIError(w, http.StatusInternalServerError, errMsg, "server_error", errCode)
+					return
+				}
+				body = normalized
+				rewrittenToFileURL = rewritten
+			}
 			if modality == "image" && expandedPrompt != "" {
 				body = patchEnhancedRevisedPrompt(body, origPrompt, expandedPrompt, enhancerModel)
 			}
-			if modality == "image" && imageDelivery == "file_url" {
-				if rewritten, ok := s.rewriteImageBodyToFileURLs(body); ok {
-					body = rewritten
-					w.Header().Set("X-Nexus-Image-Delivery", "file_url")
-				}
+			ct := respHeaders.Get("Content-Type")
+			if rewrittenToFileURL || ct == "" {
+				ct = "application/json; charset=utf-8"
 			}
 			if modality == "image" {
 				imageCacheKey = buildImageCacheKey(mode, key.ID, target, payload, imageDelivery)
 			}
+			cacheMiss := false
 			if modality == "image" && imageCacheKey != "" {
 				s.imageCache.put(imageCacheKey, cachedImageResult{
-					body:     body,
-					nodeID:   target.NodeID,
-					mode:     string(core.ModeLive),
-					delivery: imageDelivery,
+					body:        body,
+					contentType: ct,
+					nodeID:      target.NodeID,
+					mode:        string(core.ModeLive),
+					delivery:    imageDelivery,
 				})
-				w.Header().Set("X-Nexus-Cache", "MISS")
+				cacheMiss = true
 			}
 			s.recordNodeSuccessWithToken(cbTok)
 			s.recordDeploymentSuccess(deploymentCircuitKey(target))
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(),
 			})
 			copyPassthroughHeaders(w.Header(), respHeaders)
+			if rewrittenToFileURL {
+				w.Header().Del("Content-Disposition")
+				w.Header().Set("X-Nexus-Image-Delivery", "file_url")
+			}
+			if cacheMiss {
+				w.Header().Set("X-Nexus-Cache", "MISS")
+			}
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 			w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
-			ct := respHeaders.Get("Content-Type")
-			if ct == "" {
-				ct = "application/json; charset=utf-8"
-			}
 			w.Header().Set("Content-Type", ct)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
 			return
 		}
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			if remoteOutcome == syncMediaRemoteUncertain && resolvedBaseURL != "" && syncJobHex != "" {
 				// 客户端主动取消后异步通知已派发且未确认结束的远端节点尽早释放显卡，绝不阻断 499 返回亦不切备用节点。
@@ -390,12 +418,12 @@ func (s *Service) handleJSONMediaForward(
 					if remoteOutcome == syncMediaRemoteNotDispatched || s.confirmSyncMediaCancellation(resolvedBaseURL, modality, syncJobHex) {
 						continue
 					}
-					s.writeSyncMediaTerminationUnconfirmed(w, r, started, protocol, modelName, target.NodeID, key.ID, strategy, upErr.StatusCode, modality)
+					s.writeSyncMediaTerminationUnconfirmed(w, r, started, protocol, loggedModel, target.NodeID, key.ID, strategy, upErr.StatusCode, modality)
 					return
 				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: protocol, Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
@@ -410,7 +438,7 @@ func (s *Service) handleJSONMediaForward(
 			// 仅当远端明确确认目标任务已停止（stopped=true）时才允许继续尝试下一候选节点；
 			// 核实失败、返回 unknown/404 或旧节点不支持取消接口时一律保守返回 uncertain，禁止盲目重投。
 			if !s.confirmSyncMediaCancellation(resolvedBaseURL, modality, syncJobHex) {
-				s.writeSyncMediaTerminationUnconfirmed(w, r, started, protocol, modelName, target.NodeID, key.ID, strategy, http.StatusBadGateway, modality)
+				s.writeSyncMediaTerminationUnconfirmed(w, r, started, protocol, loggedModel, target.NodeID, key.ID, strategy, http.StatusBadGateway, modality)
 				return
 			}
 		}
@@ -419,7 +447,7 @@ func (s *Service) handleJSONMediaForward(
 	if attempted == 0 && skippedByCircuit > 0 {
 		code := writeRouteError(w, ErrNoHealthyNodes)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: protocol, Model: modelName, KeyID: key.ID,
+			Protocol: protocol, Model: lastModelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
 		})
@@ -428,7 +456,7 @@ func (s *Service) handleJSONMediaForward(
 
 	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: protocol, Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			Protocol: protocol, Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
 		})
@@ -442,7 +470,7 @@ func (s *Service) handleJSONMediaForward(
 		errMsg = lastErr.Error()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: protocol, Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+		Protocol: protocol, Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
@@ -738,10 +766,11 @@ targetLoop:
 	}
 	if mode == core.ModeSimulation {
 		target := prepared[0].target
+		loggedModel := canonicalLoggedModelName(target.ModelName, modelName)
 		if f, _ := prepared[0].payload["response_format"].(string); strings.TrimSpace(f) != "" && !strings.EqualFold(strings.TrimSpace(f), "wav") {
 			errMsg := "演练音频仅提供 WAV，请使用 response_format=wav"
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeSimulation),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 			})
@@ -750,7 +779,7 @@ targetLoop:
 			return
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
@@ -768,7 +797,7 @@ targetLoop:
 	if !budgetOK {
 		errMsg := "语音合成响应内存背压保护已触发，请稍后重试"
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+			Protocol: "openai-audio", Model: canonicalLoggedModelName(prepared[0].target.ModelName, modelName), KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusServiceUnavailable, Mode: string(mode),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 		})
@@ -788,6 +817,7 @@ targetLoop:
 	var lastErr error
 	var lastUpErr *UpstreamStatusError
 	var lastNodeID string
+	lastModelName := canonicalLoggedModelName(prepared[0].target.ModelName, modelName)
 	attempted := 0
 	skippedByCircuit := 0
 	// 请求级缓存已编码的克隆录音 Base64，避免多卡故障切换时重复编码高达 3 MiB 的音频数据。
@@ -820,6 +850,8 @@ targetLoop:
 		}
 		attempted++
 		lastNodeID = target.NodeID
+		loggedModel := canonicalLoggedModelName(target.ModelName, modelName)
+		lastModelName = loggedModel
 		forward := cloneShallowMap(cand.payload)
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
@@ -889,7 +921,7 @@ targetLoop:
 			s.releaseCircuitProbe(cbTok)
 			if errors.Is(schedErr, ErrAudioQueueFull) {
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-					Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 					RoutingStrategy: strategy, StatusCode: http.StatusTooManyRequests, Mode: string(core.ModeLive),
 					LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: schedErr.Error(),
 				})
@@ -898,7 +930,7 @@ targetLoop:
 				return
 			}
 			if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+				Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 			}) {
 				return
 			}
@@ -920,7 +952,7 @@ targetLoop:
 				s.recordNodeSuccessWithToken(cbTok)
 				s.recordDeploymentSuccess(deploymentCircuitKey(target))
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-					Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 					RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 					LatencyMS: time.Since(started).Milliseconds(),
 				})
@@ -939,7 +971,7 @@ targetLoop:
 				} else {
 					s.releaseCircuitProbe(cbTok)
 				}
-				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 					RoutingStrategy: strategy, StatusCode: code, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "Audio stream interrupted"})
 				return
 			}
@@ -1002,7 +1034,7 @@ targetLoop:
 				s.recordNodeSuccessWithToken(cbTok)
 				s.recordDeploymentSuccess(deploymentCircuitKey(target))
 				s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-					Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+					Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 					RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 					LatencyMS: time.Since(started).Milliseconds(),
 				})
@@ -1022,7 +1054,7 @@ targetLoop:
 			attemptErr = callErr
 		}
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
+			Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			s.releaseCircuitProbe(cbTok)
 			return
@@ -1048,7 +1080,7 @@ targetLoop:
 				}
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+				Protocol: "openai-audio", Model: loggedModel, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
@@ -1061,7 +1093,7 @@ targetLoop:
 	}
 
 	if errors.Is(workCtx.Err(), context.DeadlineExceeded) && r.Context().Err() == nil {
-		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID, RoutingStrategy: strategy, StatusCode: http.StatusGatewayTimeout, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "Audio request budget exceeded"})
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{Protocol: "openai-audio", Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID, RoutingStrategy: strategy, StatusCode: http.StatusGatewayTimeout, Mode: string(mode), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: "Audio request budget exceeded"})
 		setGatewayAttemptHeaders(w, lastNodeID, string(mode))
 		writeOpenAIError(w, http.StatusGatewayTimeout, "Audio request budget exceeded", "server_error", "audio_timeout")
 		return
@@ -1069,7 +1101,7 @@ targetLoop:
 	if attempted == 0 && skippedByCircuit > 0 {
 		code := writeRouteError(w, ErrNoHealthyNodes)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+			Protocol: "openai-audio", Model: lastModelName, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: code, Mode: string(core.ModeLive),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: ErrNoHealthyNodes.Error(),
 		})
@@ -1078,7 +1110,7 @@ targetLoop:
 
 	if lastUpErr != nil && !lastUpErr.ShouldTripCircuit {
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+			Protocol: "openai-audio", Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: lastUpErr.StatusCode, Mode: string(core.ModeLive),
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: lastUpErr.Message,
 		})
@@ -1092,7 +1124,7 @@ targetLoop:
 		errMsg = lastErr.Error()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
+		Protocol: "openai-audio", Model: lastModelName, NodeID: lastNodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
@@ -1395,8 +1427,12 @@ func (s *Service) postJSONToTargetWithLimitTracked(
 	}
 	format, _ := payload["response_format"].(string)
 	format = strings.ToLower(strings.TrimSpace(format))
-	if err := validateModelResponse(path, resp.Header.Get("Content-Type"), format, raw); err != nil {
-		// 远端已完整返回 HTTP 200 响应体但内容未通过协议校验（例如错配反代页或错误 MIME）：
+	expectedEmbeddings := 0
+	if path == "/v1/embeddings" {
+		expectedEmbeddings = expectedEmbeddingCount(payload["input"])
+	}
+	if err := validateModelResponseWithExpectedEmbeddings(path, resp.Header.Get("Content-Type"), format, raw, expectedEmbeddings); err != nil {
+		// 远端已完整返回 HTTP 200 响应体但内容未通过协议校验（例如错配反代页、错误 MIME 或向量条数/下标异常）：
 		// 该同步请求在远端已完整应答结束，允许按现有熔断/故障切换契约路由到健康备节点。
 		return nil, resp.Header, syncMediaRemoteFinished, baseURL, err
 	}

@@ -2615,7 +2615,7 @@ export interface components {
              * @description 在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）
              */
             active_pool_runway_hours?: number;
-            /** @description 是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计 */
+            /** @description 是否处于已知与未公开余额混合状态（known>0 且 unknown>0；全部未公开时为 false，由 known=0 且 unknown>0 表达） */
             balance_partial: boolean;
             /** @description 全池消耗与续航中文解读 */
             burn_forecast_text: string;
@@ -4595,7 +4595,7 @@ export interface components {
              * @description 在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）
              */
             active_pool_runway_hours?: number;
-            /** @description 是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计 */
+            /** @description 是否处于已知与未公开余额混合状态（known>0 且 unknown>0；全部未公开时为 false，由 known=0 且 unknown>0 表达） */
             balance_partial: boolean;
             /** @description 按账号消耗分布 */
             by_account: components["schemas"]["AccountSpendStat"][] | null;
@@ -7031,6 +7031,8 @@ export interface components {
              * @description 可选最大并发流式路数（用于 SGLang Omni 等并发音频模型动态显存重算）
              */
             max_num_seqs?: number;
+            /** @description 可选 GGUF 视觉多模态投影开关（on/off/auto） */
+            mmproj?: string;
             /** @description 本次部署实际使用的模型仓库 */
             model_id?: string;
             /**
@@ -7050,7 +7052,7 @@ export interface components {
             reconfigure_deployment_id?: string;
             /** @description 可选生图或视频分辨率（如 1024x1024） */
             resolution?: string;
-            /** @description 可选投机解码模式（auto/on/off/mtp/dmtp5/dflash2/dfly2.1/dspark） */
+            /** @description 可选投机解码模式（auto/on/off/mtp/dflash/dmtp5/dflash2/dfly2.1/dspark） */
             spec_mode?: string;
             /** @description 可选 Strata 权重量化档位（如 UD-Q6_K/UD-Q8_K_XL） */
             strata_variant?: string;

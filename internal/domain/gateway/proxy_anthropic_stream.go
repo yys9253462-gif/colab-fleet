@@ -279,12 +279,13 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 		refreshStreamDeadline(w)
 		w.WriteHeader(http.StatusOK)
 		headerSent = true
+		startPrompt, _, startCache := usageTracker.resolveWithCache(oaiPayload, 0)
 		ok := writeSSEEvent("message_start", map[string]any{
 			"type": "message_start",
 			"message": map[string]any{
 				"id": msgID, "type": "message", "role": "assistant", "model": modelName,
 				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-				"usage": map[string]any{"input_tokens": promptTok, "output_tokens": 0},
+				"usage": buildAnthropicUsageMap(startPrompt, 0, startCache),
 			},
 		})
 		if ok && onStreamHealthy != nil {
@@ -1033,11 +1034,13 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 
 	localLimit := false
 	rawFinishReason := ""
+	var rawChoiceStopReason any
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
 	streamErrCode := ""
 	var streamUpErr *UpstreamStatusError
 	sawChoices := false
+	sawSubstantive := false
 	sawNativeToolCalls := false
 	allowFallbackTagParse := !meta.forbidAllTools && len(meta.allowedToolNames) > 0
 	thinkingFallbackDisabled := false
@@ -1108,8 +1111,8 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 	processSSEEvent := func(ev sseEvent) bool {
 		raw := strings.TrimSpace(ev.payload)
 		if raw == "[DONE]" {
-			if !sawChoices {
-				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游在返回对话前结束了推理流", "stream_interrupted"
+			if !sawChoices || !sawSubstantive {
+				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游在返回有效内容前结束了推理流", "stream_interrupted"
 			}
 			sawDone = true
 			return false
@@ -1119,7 +1122,7 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 		if err != nil {
 			var upErr *UpstreamStatusError
 			if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
-				streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, upErr.Message, upErr.ErrorCode
+				streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, formatAnthropicUpstreamErrorMessage(upErr), upErr.ErrorCode
 				streamUpErr = upErr
 			} else {
 				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, err.Error(), "stream_interrupted"
@@ -1135,6 +1138,10 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			ch, _ := choices[0].(map[string]any)
 			if fr, _ := ch["finish_reason"].(string); strings.TrimSpace(fr) != "" {
 				rawFinishReason = strings.TrimSpace(fr)
+				sawSubstantive = true
+			}
+			if sr, exists := ch["stop_reason"]; exists && sr != nil {
+				rawChoiceStopReason = sr
 			}
 			delta, _ := ch["delta"].(map[string]any)
 			if delta != nil {
@@ -1145,12 +1152,8 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 					}
 				}
 				cDelta := extractAnthropicTextFromOpenAI(delta["content"])
-				if refDelta, _ := delta["refusal"].(string); refDelta != "" {
-					if cDelta == "" {
-						cDelta = refDelta
-					} else {
-						cDelta += refDelta
-					}
+				if refDelta := extractAnthropicTextFromOpenAI(delta["refusal"]); refDelta != "" {
+					cDelta = mergeAnthropicTextAndRefusal(cDelta, refDelta)
 				}
 
 				var tcList []any
@@ -1158,6 +1161,9 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 					tcList = rawTCs
 				} else if legacyFn, ok := delta["function_call"].(map[string]any); ok && len(legacyFn) > 0 {
 					tcList = []any{map[string]any{"index": 0, "function": legacyFn}}
+				}
+				if rDelta != "" || cDelta != "" || len(tcList) > 0 {
+					sawSubstantive = true
 				}
 
 				var fallbackCalls []parsedFallbackCall
@@ -1354,25 +1360,31 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 	}
 
 	// 尚未向客户端发出 HTTP 200 头与 message_start（首有效帧前遇 500 错帧/断流/客户端取消）：
-	// 绝不伪装假 200 或输出半截事件流，立即交回外层执行无缝故障转移或输出真实 HTTP 错误状态码。
+	// 绝不伪装假 200 或输出半截事件流，立即交回外层执行无缝故障转移或输出真实 HTTP 错误状态码，同时携带已观测到的实报用量。
+	wrapPreHeaderUsage := func(retErr error) error {
+		if obsP, obsC, hasObs := usageTracker.observedReportedCounts(); hasObs {
+			return wrapUpstreamObservedUsage(retErr, obsP, obsC)
+		}
+		return retErr
+	}
 	if !headerSent && (streamStatus != http.StatusOK || r.Context().Err() != nil) {
 		if onBeforeLog != nil {
 			onBeforeLog()
 		}
 		if r.Context().Err() != nil {
-			return false, r.Context().Err()
+			return false, wrapPreHeaderUsage(r.Context().Err())
 		}
 		if streamUpErr != nil {
-			return false, streamUpErr
+			return false, wrapPreHeaderUsage(streamUpErr)
 		}
 		shouldTrip := !localLimit && (streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout)
-		return false, &UpstreamStatusError{
+		return false, wrapPreHeaderUsage(&UpstreamStatusError{
 			StatusCode:        streamStatus,
 			Message:           redactSecretTextWithLimit(streamErrMsg, 600),
 			ErrorCode:         strings.TrimSpace(streamErrCode),
 			ShouldTripCircuit: shouldTrip,
 			ShouldFailover:    shouldTrip,
-		}
+		})
 	}
 
 	if writeFailed || r.Context().Err() != nil {
@@ -1410,7 +1422,8 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			thinkingTagScanner.drain(),
 			contentTagScanner.drain(),
 		)
-		promptTok, compTok = usageTracker.resolve(oaiPayload, accRunes)
+		var cacheUsage chatCacheUsage
+		promptTok, compTok, cacheUsage = usageTracker.resolveWithCache(oaiPayload, accRunes)
 		if !isLengthTruncated && hasMalformedToolUse {
 			// 普通结束遇非法工具参数或缺失必填字段：绝不以 stop_reason="tool_use" 欺骗客户端，改为显式错误终止语义。
 			localLimit = true
@@ -1421,12 +1434,12 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 				if onBeforeLog != nil {
 					onBeforeLog()
 				}
-				return false, &UpstreamStatusError{
+				return false, wrapPreHeaderUsage(&UpstreamStatusError{
 					StatusCode:        streamStatus,
 					Message:           streamErrMsg,
 					ErrorCode:         streamErrCode,
 					ShouldTripCircuit: false,
-				}
+				})
 			}
 			emit("error", map[string]any{
 				"type": "error",
@@ -1441,11 +1454,11 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			if isLengthTruncated {
 				hasExecutableToolUse = completedToolUseCount > 0 && !hasTruncatedToolUse
 			}
-			stopReason := mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
+			stopReason, stopSeq := resolveAnthropicStopReason(rawFinishReason, rawChoiceStopReason, meta.stopSequences, hasExecutableToolUse)
 			emit("message_delta", map[string]any{
 				"type":  "message_delta",
-				"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
-				"usage": map[string]any{"input_tokens": promptTok, "output_tokens": compTok},
+				"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": stopSeq},
+				"usage": buildAnthropicUsageMap(promptTok, compTok, cacheUsage),
 			})
 			emit("message_stop", map[string]any{"type": "message_stop"})
 		}
@@ -1456,13 +1469,21 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 	}
 
 	if streamStatus != http.StatusOK {
-		promptTok, compTok = usageTracker.resolve(oaiPayload, accRunes)
+		if streamErrCode == "invalid_upstream_tool_call" {
+			if obsP, obsC, hasObs := usageTracker.observedReportedCounts(); hasObs {
+				promptTok, compTok = obsP, obsC
+			} else {
+				promptTok, compTok = 0, 0
+			}
+		} else {
+			promptTok, compTok = usageTracker.resolve(oaiPayload, accRunes)
+		}
 	}
 	if onBeforeLog != nil {
 		onBeforeLog()
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		Protocol: "anthropic", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: mode,
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		timings:   timings,
@@ -1495,6 +1516,24 @@ func (s *Service) writeAnthropicUnary(
 	started time.Time,
 	timings nativeTimings,
 ) {
+	s.writeAnthropicUnaryDetailed(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, nil, inTok, outTok, chatCacheUsage{}, isStream, started, timings)
+}
+
+func (s *Service) writeAnthropicUnaryDetailed(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy, modelName, thinking, text string,
+	toolUses []map[string]any,
+	stopReason string,
+	stopSequence any,
+	inTok, outTok int,
+	cacheUsage chatCacheUsage,
+	isStream bool,
+	started time.Time,
+	timings nativeTimings,
+) {
 	mode := string(s.RuntimeMode(r.Context()))
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 
@@ -1514,14 +1553,14 @@ func (s *Service) writeAnthropicUnary(
 		blocks = append(blocks, toolUses...)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": msgID, "type": "message", "role": "assistant", "model": modelName,
-			"content": blocks, "stop_reason": stopReason, "stop_sequence": nil,
-			"usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok},
+			"content": blocks, "stop_reason": stopReason, "stop_sequence": stopSequence,
+			"usage": buildAnthropicUsageMap(inTok, outTok, cacheUsage),
 		})
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+			Protocol: "anthropic", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: statusCode, Mode: mode,
 			PromptTokens: inTok, CompletionTokens: outTok,
 			timings:   timings,
@@ -1546,7 +1585,7 @@ func (s *Service) writeAnthropicUnary(
 			writeFailed = true
 		}
 	}
-	emit("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": msgID, "type": "message", "role": "assistant", "model": modelName, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": map[string]any{"input_tokens": inTok, "output_tokens": 0}}})
+	emit("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": msgID, "type": "message", "role": "assistant", "model": modelName, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": buildAnthropicUsageMap(inTok, 0, cacheUsage)}})
 	idx := 0
 	if thinking != "" {
 		emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
@@ -1590,13 +1629,13 @@ func (s *Service) writeAnthropicUnary(
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 		idx++
 	}
-	emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil}, "usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok}})
+	emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": stopSequence}, "usage": buildAnthropicUsageMap(inTok, outTok, cacheUsage)})
 	emit("message_stop", map[string]any{"type": "message_stop"})
 	if writeFailed {
 		statusCode, errMsg = 499, "客户端在 Anthropic 演练流式输出途中断开连接"
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
-		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+		Protocol: "anthropic", Model: canonicalLoggedModelName(target.ModelName, modelName), NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: statusCode, Mode: mode,
 		PromptTokens: inTok, CompletionTokens: outTok,
 		timings:   timings,

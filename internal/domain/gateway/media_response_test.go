@@ -55,7 +55,7 @@ func TestHTTPMediaAndEmbeddingResponses(t *testing.T) {
 		{"videos/generations", "video", []reply{{"application/json", `{"data":[{"url":"https://media.example.test/video.mp4"}]}`}, {"video/mp4", string(mp4)}}},
 		{"audio/speech", "audio", []reply{{"audio/wav", string(wav)}, {"application/octet-stream", string(wav)}, {"audio/wav", string(streamWAV)}}},
 		{"audio/transcriptions", "audio", []reply{{"application/json", `{"text":""}`}, {"text/plain", "recognized speech"}, {"text/vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello"}}},
-		{"embeddings", "chat", []reply{{"application/json", `{"data":[{"embedding":[0.25,-0.75]}]}`}, {"application/json", `{"data":[{"embedding":"AACAPw=="}]}`}}},
+		{"embeddings", "chat", []reply{{"application/json", `{"data":[{"index":0,"embedding":[0.25,-0.75]}]}`}, {"application/json", `{"data":[{"index":0,"embedding":"AACAPw=="}]}`}}},
 	} {
 		valid := len(ep.valid)
 		all := append(ep.valid, reply{"application/json", ""}, reply{"text/html", "<html><h1>Sign in</h1></html>"}, reply{"application/json", `{"error":{"message":"failed"}}`}, reply{"application/json", `{}`})

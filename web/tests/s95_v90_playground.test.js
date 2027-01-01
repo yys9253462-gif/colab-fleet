@@ -974,6 +974,7 @@ test("S95-#78：GatewayCurlTesterModal 对不支持的本地录音文件名明�
         {
           vue,
           "../deployments/powerShellRequest": { powerShellRequest },
+          "./audioCapabilities": audioCapsMod,
           "@/shared/api/client": { apiFetch: async () => ({}), resolveApiUrl: (p) => p },
           "@/shared/utils/format": formatUtil
         },

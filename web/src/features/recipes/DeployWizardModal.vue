@@ -47,6 +47,7 @@ import {
   formatAdvancedOptionLabel,
   formatQuantLabel,
   isAudioRecipe,
+  isBasaltMuseGlimmerModel,
   isBasaltRecipe,
   isDiffusersImageRecipe,
   isDiffusersVideoRecipe,
@@ -291,6 +292,14 @@ const IMAGE_PARAM_FALLBACK_LABELS: Record<string, string> = {
 };
 const isStrata = computed(() => typeof isStrataRecipe === "function" && isStrataRecipe(props.recipe));
 const isBasalt = computed(() => typeof isBasaltRecipe === "function" && isBasaltRecipe(props.recipe));
+const isBasaltGlimmer = computed(
+  () =>
+    isBasalt.value &&
+    typeof isBasaltMuseGlimmerModel === "function" &&
+    isBasaltMuseGlimmerModel(
+      String(formParams.model_id ?? props.recipe?.workflow_json?.model_id ?? props.recipe?.model_repo ?? props.recipe?.id ?? "")
+    )
+);
 const isDiffusersImage = computed(
   () => typeof isDiffusersImageRecipe === "function" && isDiffusersImageRecipe(props.recipe)
 );
@@ -324,7 +333,10 @@ const strataConfigParams = computed(() => {
 const basaltConfigParams = computed<ExtractedParam[]>(() => {
   if (!isBasalt.value) return [];
   const byKey = new Map(extractedParams.value.map((p) => [p.key, p]));
-  return BASALT_CONFIG_PARAM_ORDER.map((key) => {
+  const keys = isBasaltGlimmer.value
+    ? BASALT_CONFIG_PARAM_ORDER.filter((k) => k !== "basalt_ple_io")
+    : BASALT_CONFIG_PARAM_ORDER;
+  return keys.map((key) => {
     const found = byKey.get(key);
     const fallback = BASALT_PARAM_DEFAULTS[key];
     return {
@@ -339,15 +351,16 @@ const basaltConfigParams = computed<ExtractedParam[]>(() => {
 const basaltBudgetPreview = computed(() => {
   if (!isBasalt.value || typeof estimateBasaltVramBudget !== "function") return null;
   const wf = props.recipe?.workflow_json || {};
+  const modelHint = String(formParams.model_id ?? wf.model_id ?? props.recipe?.model_repo ?? props.recipe?.id ?? "");
   const variant = String(formParams.basalt_variant ?? props.recipe?.basalt_variant ?? wf.basalt_variant ?? "NVFP4");
-  const pleIo = String(formParams.basalt_ple_io ?? props.recipe?.basalt_ple_io ?? wf.basalt_ple_io ?? "ram");
+  const pleIo = isBasaltGlimmer.value ? "" : String(formParams.basalt_ple_io ?? props.recipe?.basalt_ple_io ?? wf.basalt_ple_io ?? "ram");
   const kvCacheType = String(formParams.kv_cache_type ?? wf.kv_cache_type ?? "int8");
   const visionMode = String(formParams.vision_mode ?? wf.vision_mode ?? "off");
   const drafter = String(formParams.basalt_drafter ?? props.recipe?.basalt_drafter ?? wf.basalt_drafter ?? "dflash2");
   const ctxKey = contextParam.value?.key;
   const ctxSize = Number((ctxKey ? formParams[ctxKey] : undefined) ?? wf.ctx_size ?? 131072) || 131072;
   const parallelSlots = Number(formParams.parallel_slots ?? wf.parallel_slots ?? 4) || 4;
-  const local = estimateBasaltVramBudget(variant, { ctxSize, parallelSlots, pleIo, kvCacheType, visionMode, drafter });
+  const local = estimateBasaltVramBudget(variant, { ctxSize, parallelSlots, pleIo, kvCacheType, visionMode, drafter, modelHint });
   const matrixTotal = estimate.value?.required_vram_gb;
   if (typeof matrixTotal === "number" && Number.isFinite(matrixTotal) && matrixTotal > 0) {
     return {
@@ -1215,13 +1228,16 @@ watch(
       }
       if (typeof isBasaltRecipe === "function" && isBasaltRecipe(props.recipe)) {
         const wf = props.recipe.workflow_json || {};
+        const glimmerBasalt =
+          typeof isBasaltMuseGlimmerModel === "function" &&
+          isBasaltMuseGlimmerModel(String(wf.model_id ?? props.recipe.model_repo ?? props.recipe.id ?? ""));
         if (!formParams.basalt_variant) {
           formParams.basalt_variant = String(props.recipe.basalt_variant ?? wf.basalt_variant ?? "NVFP4");
         }
         if (!formParams.basalt_drafter) {
           formParams.basalt_drafter = String(props.recipe.basalt_drafter ?? wf.basalt_drafter ?? "dflash2");
         }
-        if (!formParams.basalt_ple_io) {
+        if (!glimmerBasalt && !formParams.basalt_ple_io) {
           formParams.basalt_ple_io = String(props.recipe.basalt_ple_io ?? wf.basalt_ple_io ?? "ram");
         }
         if (!formParams.kv_cache_type) {
@@ -1425,16 +1441,17 @@ async function handleSubmit(): Promise<void> {
     const basaltDrafter = isBasalt.value
       ? String(formParams.basalt_drafter ?? props.recipe.basalt_drafter ?? props.recipe.workflow_json?.basalt_drafter ?? "dflash2").trim()
       : "";
-    const basaltPleIo = isBasalt.value
-      ? String(formParams.basalt_ple_io ?? props.recipe.basalt_ple_io ?? props.recipe.workflow_json?.basalt_ple_io ?? "ram").trim()
-      : "";
+    const basaltPleIo =
+      isBasalt.value && !isBasaltGlimmer.value
+        ? String(formParams.basalt_ple_io ?? props.recipe.basalt_ple_io ?? props.recipe.workflow_json?.basalt_ple_io ?? "ram").trim()
+        : "";
     const submittedParams: Record<string, unknown> = {
       ...formParams,
       ...(isBasalt.value
         ? {
             basalt_variant: basaltVariant,
             basalt_drafter: basaltDrafter,
-            basalt_ple_io: basaltPleIo
+            ...(basaltPleIo ? { basalt_ple_io: basaltPleIo } : {})
           }
         : {})
     };
@@ -1451,7 +1468,7 @@ async function handleSubmit(): Promise<void> {
         ? {
             basalt_variant: basaltVariant,
             basalt_drafter: basaltDrafter,
-            basalt_ple_io: basaltPleIo
+            ...(basaltPleIo ? { basalt_ple_io: basaltPleIo } : {})
           }
         : {}),
       force_override: effectiveForceOverride,
@@ -1525,7 +1542,10 @@ function goPlayground(): void {
 function goRacer(): void {
   if (props.recipe && isBasalt.value) {
     const variantSpec = typeof lookupBasaltVariantSpec === "function"
-      ? lookupBasaltVariantSpec(String(formParams.basalt_variant ?? props.recipe.basalt_variant ?? props.recipe.workflow_json?.basalt_variant ?? "NVFP4"))
+      ? lookupBasaltVariantSpec(
+          String(formParams.basalt_variant ?? props.recipe.basalt_variant ?? props.recipe.workflow_json?.basalt_variant ?? "NVFP4"),
+          props.recipe.model_repo || props.recipe.id
+        )
       : null;
     const required = estimate.value?.required_vram_gb || dynamicVramGb.value || variantSpec?.estimatedVramGb || 36;
     draftStore.setRacerDraft({

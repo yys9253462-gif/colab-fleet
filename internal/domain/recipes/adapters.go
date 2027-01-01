@@ -68,6 +68,15 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 			autoMemUtilFallback = autoUtil
 		}
 	}
+	specMode := strings.ToLower(strings.TrimSpace(extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", "")))
+	specDraftModel := ""
+	if specMode == "dflash" {
+		draftRepo, _, _, okDraft := runtimes.LookupVLLMDFlashAssistant(modelID, quant)
+		if !okDraft {
+			return "", fmt.Errorf("%w: 模型仓库 %s 不在受审官方 DFlash-2 草稿白名单内，禁止开启 spec_mode=dflash", ErrBadRequest, modelID)
+		}
+		specDraftModel = draftRepo
+	}
 	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
 		CardStart:            started,
 		ModelID:              modelID,
@@ -82,8 +91,9 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		TrustRemoteCode:      trustRemote,
 		EstimatedDiskGB:      estimateRequiredDiskGB(recipe, mergedParams),
 		KVCacheDtype:         extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_dtype", ""),
-		SpecMode:             extractStringParam(mergedParams, recipe.WorkflowJSON, "spec_mode", ""),
+		SpecMode:             specMode,
 		SpecDraftNMax:        specDraftNMax,
+		SpecDraftModel:       specDraftModel,
 		FlashInferAutotune:   extractStringParam(mergedParams, recipe.WorkflowJSON, "flashinfer_autotune", ""),
 		MaxNumSeqs:           extractIntParam(mergedParams, recipe.WorkflowJSON, "max_num_seqs", 0),
 		MoEBackend:           extractStringParam(mergedParams, recipe.WorkflowJSON, "moe_backend", ""),
@@ -207,7 +217,10 @@ func (BasaltAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	ctxSize := extractIntParam(mergedParams, recipe.WorkflowJSON, "ctx_size", 131072)
 	variant := normalizeBasaltVariant(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_variant", recipe.DefaultQuant))
 	kvCache := normalizeBasaltKVCache(extractStringParam(mergedParams, recipe.WorkflowJSON, "kv_cache_type", "int8"))
-	pleIO := normalizeBasaltPLEIO(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_ple_io", "ram"))
+	pleIO := ""
+	if !runtimes.IsBasaltMuseGlimmerRepo(modelID) {
+		pleIO = normalizeBasaltPLEIO(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_ple_io", "ram"))
+	}
 	drafter := normalizeBasaltDrafter(extractStringParam(mergedParams, recipe.WorkflowJSON, "basalt_drafter", "dflash2"))
 	vision := normalizeBasaltVisionMode(extractStringParam(mergedParams, recipe.WorkflowJSON, "vision_mode", "off"))
 	maxRunning := parseBasaltMaxRunning(mergedParams, recipe.WorkflowJSON)

@@ -951,13 +951,14 @@ func (s *Service) loadActiveDeploymentsWithMetrics(ctx context.Context, needLate
 		        COALESCE(d.runtime_tuning_json, '{}'),
 		        COALESCE(d.params_json, '{}'),
 		        COALESCE(NULLIF(r.id, ''), NULLIF(d.recipe_id, ''), ''), COALESCE(r.builtin, 0), COALESCE(r.category, ''),
-		        COALESCE(r.workflow_json, '{}')
+		        COALESCE(r.workflow_json, '{}'),
+		        COALESCE(d.created_at, '')
 		 FROM recipe_deployments d
 		 INNER JOIN pool_nodes n ON n.id = d.node_id
 		 LEFT JOIN accounts a ON a.id = n.account_id
 		 LEFT JOIN recipes r ON r.id = d.recipe_id
 		 WHERE `+core.RoutableDeploymentSQL+`
-		 ORDER BY d.created_at DESC`,
+		 ORDER BY d.created_at DESC, d.id ASC`,
 		mode,
 	)
 	if err != nil {
@@ -975,16 +976,17 @@ func (s *Service) loadActiveDeploymentsWithMetrics(ctx context.Context, needLate
 	}
 	for rows.Next() {
 		var t RouteTarget
-		var accountID, tuningRaw, paramsRaw, recipeID, recipeCategory, workflowRaw string
+		var accountID, tuningRaw, paramsRaw, recipeID, recipeCategory, workflowRaw, createdAtRaw string
 		var recipeBuiltin int
 		if scanErr := rows.Scan(
 			&t.DeploymentID, &t.NodeID, &t.NodeName, &t.GPUType,
 			&t.ModelName, &t.GatewayProtocol, &t.EndpointURL,
 			&t.CUPerHour, &accountID, &t.AccountBalance, &tuningRaw, &paramsRaw,
-			&recipeID, &recipeBuiltin, &recipeCategory, &workflowRaw,
+			&recipeID, &recipeBuiltin, &recipeCategory, &workflowRaw, &createdAtRaw,
 		); scanErr != nil {
 			return nil, scanErr
 		}
+		t.CreatedAtUnix = parseDeploymentCreatedUnix(createdAtRaw)
 		if strings.TrimSpace(accountID) != "" {
 			t.AccountBalance = effectiveBalanceMap[accountID]
 		}
@@ -1520,14 +1522,29 @@ func (s *Service) orderTargets(targets []RouteTarget, strategy string) []RouteTa
 	return s.orderTargetsWithAffinity(targets, strategy, "")
 }
 
+// parseDeploymentCreatedUnix 将部署落库的创建时间文本解析为稳定的 Unix 秒时间戳；
+// 空值、不可解析或非正时间戳统一回退为 0，绝不使用当前请求时间伪造模型创建日。
+func parseDeploymentCreatedUnix(raw string) int64 {
+	ts, ok := core.ParseUTCTimestamp(raw)
+	if !ok {
+		return 0
+	}
+	unix := ts.Unix()
+	if unix < 0 {
+		return 0
+	}
+	return unix
+}
+
 // buildAvailableModelsFromTargets 从已加载的部署清单构建去重模型列表，避免重复查库。
+// 同名同模态多副本去重时采用确定性的最早有效部署落库时间（Unix 秒），确保同一未变化模型跨查询与扩容保持稳定；
+// 若所有部署均缺少有效创建时间，则稳定回退为 0，绝不使用 time.Now().Unix()。
 func buildAvailableModelsFromTargets(all []RouteTarget) []OpenAIModelObject {
-	nowUnix := time.Now().Unix()
 	type modelModalityKey struct {
 		model    string
 		modality string
 	}
-	seen := make(map[modelModalityKey]bool, len(all))
+	idxByKey := make(map[modelModalityKey]int, len(all))
 	out := make([]OpenAIModelObject, 0, len(all))
 	for _, t := range all {
 		// 按 (模型名小写, 模态) 组合去重，避免同名异模态部署被静默吞掉导致对应作用域密钥不可见。
@@ -1535,14 +1552,21 @@ func buildAvailableModelsFromTargets(all []RouteTarget) []OpenAIModelObject {
 			model:    strings.ToLower(strings.TrimSpace(t.ModelName)),
 			modality: strings.ToLower(strings.TrimSpace(t.Modality)),
 		}
-		if seen[key] {
+		if idx, exists := idxByKey[key]; exists {
+			if t.CreatedAtUnix > 0 && (out[idx].Created == 0 || t.CreatedAtUnix < out[idx].Created) {
+				out[idx].Created = t.CreatedAtUnix
+			}
 			continue
 		}
-		seen[key] = true
+		created := t.CreatedAtUnix
+		if created < 0 {
+			created = 0
+		}
+		idxByKey[key] = len(out)
 		out = append(out, OpenAIModelObject{
 			ID:       t.ModelName,
 			Object:   "model",
-			Created:  nowUnix,
+			Created:  created,
 			OwnedBy:  "colab-nexus",
 			Modality: t.Modality,
 			NodeID:   t.NodeID,

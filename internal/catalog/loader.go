@@ -18,8 +18,8 @@ import (
 //go:embed models/*.yaml guidance/*.yaml
 var embeddedModelsFS embed.FS
 
-// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=39、uncensored=36、image=25、video=11、audio=30）。
-const ExpectedBuiltinCount = 141
+// ExpectedBuiltinCount 为 2026-12 精选全模态内置模型强制预期数量（llm=40、uncensored=38、image=25、video=11、audio=30）。
+const ExpectedBuiltinCount = 144
 
 const (
 	// builtinVRAMHardLimitRatio 为内置模型在默认云卡真机物理可用显存上的通用安全红线比例（92%）。
@@ -66,7 +66,7 @@ var validEngines = map[Engine]bool{
 	EngineAudioServer:    true,
 }
 
-// Load 加载并强校验编译期内嵌的全部 141 款内置模型清单。
+// Load 加载并强校验编译期内嵌的全部 144 款内置模型清单。
 func Load() (*Catalog, error) {
 	return LoadFromFS(embeddedModelsFS, true)
 }
@@ -278,23 +278,37 @@ func validateBasaltWorkflowFields(m ModelSpec, sourceFile string) error {
 		return fmt.Errorf("%s Basalt 引擎模型 %s 仅支持 Blackwell G4（G4-Blackwell-96GB），禁止声明其他默认显卡 %q",
 			sourceFile, m.ID, m.DefaultGPU)
 	}
-	switch strings.TrimSpace(m.Workflow.BasaltVariant) {
-	case "NVFP4", "MXFP8":
+	switch strings.ToUpper(strings.TrimSpace(m.Workflow.BasaltVariant)) {
+	case "NVFP4", "MXFP8", "STQ-3.50BPW", "STQ-3.00BPW", "STQ-2.50BPW", "STQ-2.00BPW":
 	default:
-		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_variant 仅支持 NVFP4/MXFP8，实际: %q",
+		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_variant 仅支持 NVFP4/MXFP8/STQ-*BPW，实际: %q",
 			sourceFile, m.ID, m.Workflow.BasaltVariant)
 	}
+	isGlimmer := strings.Contains(strings.ToLower(m.ModelRepo), "muse-glimmer") || strings.Contains(strings.ToLower(m.ModelRepo), "museglimmer")
 	switch strings.TrimSpace(m.Workflow.BasaltDrafter) {
-	case "dflash2", "dmtp", "mtp", "off":
+	case "dflash2", "off":
+	case "dmtp", "mtp":
+		if isGlimmer {
+			return fmt.Errorf("%s Basalt Muse Glimmer 模型 %s 仅支持 dflash2/off，实际: %q",
+				sourceFile, m.ID, m.Workflow.BasaltDrafter)
+		}
 	default:
 		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_drafter 仅支持 dflash2/dmtp/mtp/off，实际: %q",
 			sourceFile, m.ID, m.Workflow.BasaltDrafter)
 	}
-	switch strings.TrimSpace(m.Workflow.BasaltPleIO) {
-	case "ram", "direct":
-	default:
-		return fmt.Errorf("%s Basalt 模型 %s 的 basalt_ple_io 仅支持 ram/direct，实际: %q",
-			sourceFile, m.ID, m.Workflow.BasaltPleIO)
+	pleIO := strings.ToLower(strings.TrimSpace(m.Workflow.BasaltPleIO))
+	if isGlimmer {
+		if pleIO != "" && pleIO != "none" {
+			return fmt.Errorf("%s Basalt Muse Glimmer 稠密模型 %s 不含 PLE 词表，basalt_ple_io 必须留空或 none，实际: %q",
+				sourceFile, m.ID, m.Workflow.BasaltPleIO)
+		}
+	} else {
+		switch pleIO {
+		case "ram", "direct":
+		default:
+			return fmt.Errorf("%s Basalt 模型 %s 的 basalt_ple_io 仅支持 ram/direct，实际: %q",
+				sourceFile, m.ID, m.Workflow.BasaltPleIO)
+		}
 	}
 	return nil
 }
@@ -366,7 +380,7 @@ func validateBuiltinModelGPUAndVRAM(m ModelSpec) error {
 	return nil
 }
 
-// validateBuiltinInvariants 强校验 141 款模型全量与核心旗舰不变量。
+// validateBuiltinInvariants 强校验 144 款模型全量与核心旗舰不变量。
 func validateBuiltinInvariants(cat *Catalog) error {
 	if cat.Len() != ExpectedBuiltinCount {
 		return fmt.Errorf("内置模型总数必须为 %d 款，实际加载 %d 款", ExpectedBuiltinCount, cat.Len())
@@ -381,6 +395,9 @@ func validateBuiltinInvariants(cat *Catalog) error {
 		"model-muse-glimmer-15-30b-gguf",
 		"model-muse-glimmer-15-30b-official-gguf",
 		"model-muse-glimmer-15-30b-uncensored-gguf",
+		"model-muse-glimmer-15-30b-basalt",
+		"model-muse-glimmer-15-30b-uncensored-basalt",
+		"model-muse-glimmer-15-30b-uncensored-vllm",
 	} {
 		if _, ok := cat.Get(museID); !ok {
 			return fmt.Errorf("缺少核心 2026-12 智能体旗舰 %s", museID)

@@ -82,8 +82,8 @@ func TestR35AllBuiltinLLMRecipesIncludeToolCallConfig(t *testing.T) {
 			t.Errorf("大语言模型配方 %s 使用了非预期引擎 %q", spec.ID, spec.Workflow.Engine)
 		}
 	}
-	if llmCount != 75 || vllmCount != 20 || llamaCount != 42 || strataCount != 11 || basaltCount != 2 {
-		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d strata=%d basalt=%d（预期 75 / 20 / 42 / 11 / 2）", llmCount, vllmCount, llamaCount, strataCount, basaltCount)
+	if llmCount != 78 || vllmCount != 21 || llamaCount != 42 || strataCount != 11 || basaltCount != 4 {
+		t.Fatalf("内置大语言模型计数异常: total=%d vllm=%d llama=%d strata=%d basalt=%d（预期 78 / 21 / 42 / 11 / 4）", llmCount, vllmCount, llamaCount, strataCount, basaltCount)
 	}
 }
 

@@ -183,8 +183,8 @@ func TestS91EmbeddedGuidanceFilesAndFull136Coverage(t *testing.T) {
 	if flagshipTotal > ExpectedBuiltinCount/4 {
 		t.Errorf("全站 flagship 数量 %d 超出 25%% 上限 %d", flagshipTotal, ExpectedBuiltinCount/4)
 	}
-	if trueNVFP4Count != 11 || strataCount != 11 {
-		t.Errorf("预期命中 11 款真 NVFP4 与 11 款 Strata 模型，实际 nvfp4=%d strata=%d", trueNVFP4Count, strataCount)
+	if trueNVFP4Count != 13 || strataCount != 11 {
+		t.Errorf("预期命中 13 款真 NVFP4 与 11 款 Strata 模型，实际 nvfp4=%d strata=%d", trueNVFP4Count, strataCount)
 	}
 	if l4MeasuredCount != 59 || verifiedCount < l4MeasuredCount {
 		t.Errorf("预期 59 款 L4 实测且全部 speed_verified=true，实际 l4=%d verified=%d", l4MeasuredCount, verifiedCount)

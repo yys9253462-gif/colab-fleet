@@ -604,12 +604,144 @@ func (s *Service) openUpstreamStream(
 	return resp, cancelStream, nil
 }
 
+// upstreamResponseMetaError 在不改动 UpstreamStatusError 导出结构的前提下，沿错误链透传：
+// 1）上游 HTTP 429 经规范校验且同源有效的 Retry-After 等待头与过期时刻；
+// 2）流式首包前失败或取消时上游已明确上报的可信用量（供外层日志归因，避免 0/0 丢失）。
+type upstreamResponseMetaError struct {
+	err              error
+	retryAfter       string
+	retryAfterExpiry time.Time
+	hasRetryAfter    bool
+	observedPrompt   int
+	observedComp     int
+	hasObservedUsage bool
+}
+
+func (e *upstreamResponseMetaError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *upstreamResponseMetaError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+const maxUpstreamRetryAfterSeconds = 365 * 24 * 60 * 60
+
+// parseUpstreamRetryAfter 依据 RFC 9110 严格校验上游 Retry-After 响应头：
+// 仅接受非负纯十进制整数秒数或未过期的标准 HTTP-date；非法格式、负值、控制字符与已过期时间一律丢弃。
+func parseUpstreamRetryAfter(raw string, now time.Time) (headerVal string, expiresAt time.Time, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 128 {
+		return "", time.Time{}, false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", time.Time{}, false
+		}
+	}
+	allDigits := true
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		sec, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil || sec < 0 || sec > maxUpstreamRetryAfterSeconds {
+			return "", time.Time{}, false
+		}
+		if sec == 0 {
+			return "0", time.Time{}, true
+		}
+		return strconv.FormatInt(sec, 10), now.Add(time.Duration(sec) * time.Second), true
+	}
+	parsedTime, err := http.ParseTime(trimmed)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	if !parsedTime.After(now) {
+		return "", time.Time{}, false
+	}
+	if parsedTime.Sub(now) > time.Duration(maxUpstreamRetryAfterSeconds)*time.Second {
+		return "", time.Time{}, false
+	}
+	return parsedTime.UTC().Format(http.TimeFormat), parsedTime.UTC(), true
+}
+
+// classifyUpstreamHTTPResponse 统一封装上游非 2xx 分类，并在上游确为 HTTP 429 时保留经规范校验的 Retry-After。
+func classifyUpstreamHTTPResponse(serviceLabel string, resp *http.Response, rawBody []byte) error {
+	if resp == nil {
+		return ClassifyUpstreamHTTPStatus(serviceLabel, http.StatusBadGateway, rawBody)
+	}
+	upErr := ClassifyUpstreamHTTPStatus(serviceLabel, resp.StatusCode, rawBody)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if val, exp, ok := parseUpstreamRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			return &upstreamResponseMetaError{
+				err:              upErr,
+				retryAfter:       val,
+				retryAfterExpiry: exp,
+				hasRetryAfter:    true,
+			}
+		}
+	}
+	return upErr
+}
+
+// applyUpstreamRetryAfterHeader 仅当最终输出给客户端的错误确系同源上游 429 且等待提示仍未过期时，回写 Retry-After。
+func applyUpstreamRetryAfterHeader(w http.ResponseWriter, statusCode int, err error) {
+	if w == nil || statusCode != http.StatusTooManyRequests || err == nil {
+		return
+	}
+	var meta *upstreamResponseMetaError
+	if !errors.As(err, &meta) || !meta.hasRetryAfter || strings.TrimSpace(meta.retryAfter) == "" {
+		return
+	}
+	var upErr *UpstreamStatusError
+	if !errors.As(meta.err, &upErr) || upErr.StatusCode != http.StatusTooManyRequests {
+		return
+	}
+	if !meta.retryAfterExpiry.IsZero() && !time.Now().Before(meta.retryAfterExpiry) {
+		return
+	}
+	w.Header().Set("Retry-After", meta.retryAfter)
+}
+
+func wrapUpstreamObservedUsage(err error, promptTokens, compTokens int) error {
+	if err == nil {
+		return nil
+	}
+	return &upstreamResponseMetaError{
+		err:              err,
+		observedPrompt:   max(0, promptTokens),
+		observedComp:     max(0, compTokens),
+		hasObservedUsage: true,
+	}
+}
+
+func extractObservedUsageFromError(err error) (int, int) {
+	if err == nil {
+		return 0, 0
+	}
+	var meta *upstreamResponseMetaError
+	if errors.As(err, &meta) && meta.hasObservedUsage {
+		return max(0, meta.observedPrompt), max(0, meta.observedComp)
+	}
+	return 0, 0
+}
+
 func readStreamUpstreamError(label string, resp *http.Response, cancelStream context.CancelFunc, timeout time.Duration) error {
 	// 上游已给出错误状态。只在限定时间内补读诊断；正文中断时仍按原状态和已读内容分类。
 	watchdog := newStreamIdleWatchdog(cancelStream, timeout)
 	defer watchdog.Stop()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	return ClassifyUpstreamHTTPStatus(label, resp.StatusCode, body)
+	return classifyUpstreamHTTPResponse(label, resp, body)
 }
 
 // writeOpenAIError 输出 OpenAI 标准结构化错误 JSON，便于各类客户端清晰展示中文诊断。
@@ -1141,7 +1273,7 @@ func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 			lk := strings.ToLower(k)
 			switch lk {
 			case "tools", "functions", "response_format", "guided_json", "structured_outputs",
-				"metadata", "chat_template_kwargs", "tool_choice":
+				"output_config", "metadata", "chat_template_kwargs", "tool_choice":
 				// 仅在请求根层级跳过工具声明、结构化输出定义与非媒体元数据，禁止在嵌套载荷内伪造同名键绕过校验。
 				if ctx == mediaCtxRoot {
 					continue

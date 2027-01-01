@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 const (
@@ -14,6 +15,16 @@ const (
 	BasaltNVFP4Bytes uint64 = 34384266513
 	// BasaltMXFP8Bytes 为 jesdga / SC117 Qwen4-35B-A3B-Basalt MXFP8 单包的精确字节数（57.62 GiB，准 BF16 无损）。
 	BasaltMXFP8Bytes uint64 = 61871688510
+	// BasaltMuseGlimmerNVFP4Bytes 为 Muse Glimmer 1.5 30B Basalt NVFP4 单包的精确字节数（17.98 GiB，全内置主权重+视觉+DFlash 2）。
+	BasaltMuseGlimmerNVFP4Bytes uint64 = 19307681427
+	// BasaltMuseGlimmerSTQ35Bytes 为 Muse Glimmer 1.5 30B Basalt STQ-3.50bpw 单包的精确字节数（15.33 GiB）。
+	BasaltMuseGlimmerSTQ35Bytes uint64 = 16457349867
+	// BasaltMuseGlimmerSTQ30Bytes 为 Muse Glimmer 1.5 30B Basalt STQ-3.00bpw 单包的精确字节数（13.86 GiB）。
+	BasaltMuseGlimmerSTQ30Bytes uint64 = 14886582970
+	// BasaltMuseGlimmerSTQ25Bytes 为 Muse Glimmer 1.5 30B Basalt STQ-2.50bpw 单包的精确字节数（12.40 GiB）。
+	BasaltMuseGlimmerSTQ25Bytes uint64 = 13313718850
+	// BasaltMuseGlimmerSTQ20Bytes 为 Muse Glimmer 1.5 30B Basalt STQ-2.00bpw 单包的精确字节数（10.94 GiB）。
+	BasaltMuseGlimmerSTQ20Bytes uint64 = 11742951883
 	// basaltEngineDiskReserveGB 为 Basalt v0.12.0 二进制与运行库（含可选 cuBLAS 13）的保守磁盘占位（GB）。
 	basaltEngineDiskReserveGB = 0.5
 )
@@ -22,10 +33,13 @@ type basaltVariantSpec struct {
 	Variant        string
 	ExactBytes     uint64
 	CoreVRAMGB     float64 // GPU 驻留主体显存（含内置 DFlash 2/MTP 头，不含 KV 与固定开销）
+	DrafterVRAMGB  float64 // 关闭投机解码（drafter=off / spec=0）时可回收的草稿头显存（GiB）
+	VisionVRAMGB   float64 // 开启 vision=dynamic 时的视觉编码器峰值工作区增量（GiB）
 	RuntimeOverGB  float64
 	RAMModePLEGB   float64 // ple_io=ram 全表锁内存预估主机内存需求（GiB）
 	DirectPLEGB    float64 // ple_io=direct SSD 4KiB 直读预估主机内存需求（GiB）
 	DefaultDiskGB  float64
+	HasPLE         bool    // 是否具备 Qwen4 等大 n-gram PLE 词表（Muse Glimmer 稠密模型为 false）
 }
 
 var basaltVariantSpecs = map[string]basaltVariantSpec{
@@ -33,20 +47,92 @@ var basaltVariantSpecs = map[string]basaltVariantSpec{
 		Variant:       "NVFP4",
 		ExactBytes:    BasaltNVFP4Bytes,
 		CoreVRAMGB:    26.5,
+		DrafterVRAMGB: 0.6,
 		RuntimeOverGB: 3.0,
 		RAMModePLEGB:  16.0,
 		DirectPLEGB:   6.0,
 		DefaultDiskGB: 36.0,
+		HasPLE:        true,
 	},
 	"MXFP8": {
 		Variant:       "MXFP8",
 		ExactBytes:    BasaltMXFP8Bytes,
 		CoreVRAMGB:    49.5,
+		DrafterVRAMGB: 0.6,
 		RuntimeOverGB: 3.0,
 		RAMModePLEGB:  26.0,
 		DirectPLEGB:   6.0,
 		DefaultDiskGB: 61.0,
+		HasPLE:        true,
 	},
+}
+
+var basaltMuseGlimmerVariantSpecs = map[string]basaltVariantSpec{
+	"NVFP4": {
+		Variant:       "NVFP4",
+		ExactBytes:    BasaltMuseGlimmerNVFP4Bytes,
+		CoreVRAMGB:    16.4,
+		DrafterVRAMGB: 1.74,
+		VisionVRAMGB:  1.9,
+		RuntimeOverGB: 2.65,
+		RAMModePLEGB:  6.0,
+		DirectPLEGB:   6.0,
+		DefaultDiskGB: 20.0,
+		HasPLE:        false,
+	},
+	"STQ-3.50BPW": {
+		Variant:       "STQ-3.50BPW",
+		ExactBytes:    BasaltMuseGlimmerSTQ35Bytes,
+		CoreVRAMGB:    13.7,
+		DrafterVRAMGB: 1.74,
+		VisionVRAMGB:  1.9,
+		RuntimeOverGB: 2.65,
+		RAMModePLEGB:  6.0,
+		DirectPLEGB:   6.0,
+		DefaultDiskGB: 17.0,
+		HasPLE:        false,
+	},
+	"STQ-3.00BPW": {
+		Variant:       "STQ-3.00BPW",
+		ExactBytes:    BasaltMuseGlimmerSTQ30Bytes,
+		CoreVRAMGB:    12.2,
+		DrafterVRAMGB: 1.74,
+		VisionVRAMGB:  1.9,
+		RuntimeOverGB: 2.65,
+		RAMModePLEGB:  6.0,
+		DirectPLEGB:   6.0,
+		DefaultDiskGB: 15.5,
+		HasPLE:        false,
+	},
+	"STQ-2.50BPW": {
+		Variant:       "STQ-2.50BPW",
+		ExactBytes:    BasaltMuseGlimmerSTQ25Bytes,
+		CoreVRAMGB:    10.8,
+		DrafterVRAMGB: 1.74,
+		VisionVRAMGB:  1.9,
+		RuntimeOverGB: 2.65,
+		RAMModePLEGB:  6.0,
+		DirectPLEGB:   6.0,
+		DefaultDiskGB: 14.0,
+		HasPLE:        false,
+	},
+	"STQ-2.00BPW": {
+		Variant:       "STQ-2.00BPW",
+		ExactBytes:    BasaltMuseGlimmerSTQ20Bytes,
+		CoreVRAMGB:    9.3,
+		DrafterVRAMGB: 1.74,
+		VisionVRAMGB:  1.9,
+		RuntimeOverGB: 2.65,
+		RAMModePLEGB:  6.0,
+		DirectPLEGB:   6.0,
+		DefaultDiskGB: 12.5,
+		HasPLE:        false,
+	},
+}
+
+// isBasaltMuseGlimmerRecipe 判断 Basalt 配方是否属于 Muse Glimmer 1.5 30B 稠密家族。
+func isBasaltMuseGlimmerRecipe(rec RecipeOut, params map[string]any) bool {
+	return runtimes.IsBasaltMuseGlimmerRepo(resolveModelName(rec, params))
 }
 
 // isBasaltRecipe 判断配方是否由 Basalt 原生单包引擎承载。
@@ -54,13 +140,13 @@ func isBasaltRecipe(rec RecipeOut) bool {
 	return ResolveAdapter(rec).EngineKind() == string(catalog.EngineBasalt)
 }
 
-// normalizeBasaltVariant 归一化 Basalt 权重档位（空串默认 NVFP4，白名单 NVFP4 / MXFP8）。
+// normalizeBasaltVariant 归一化 Basalt 权重档位（空串默认 NVFP4，白名单 NVFP4 / MXFP8 / STQ-*BPW）。
 func normalizeBasaltVariant(raw string) string {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "", "NVFP4":
 		return "NVFP4"
-	case "MXFP8":
-		return "MXFP8"
+	case "MXFP8", "STQ-3.50BPW", "STQ-3.00BPW", "STQ-2.50BPW", "STQ-2.00BPW":
+		return strings.ToUpper(strings.TrimSpace(raw))
 	default:
 		return strings.ToUpper(strings.TrimSpace(raw))
 	}
@@ -176,13 +262,19 @@ func resolveBasaltVariantSpec(rec RecipeOut, params map[string]any) basaltVarian
 		raw = extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant)
 	}
 	norm := normalizeBasaltVariant(raw)
+	if isBasaltMuseGlimmerRecipe(rec, params) {
+		if spec, ok := basaltMuseGlimmerVariantSpecs[norm]; ok {
+			return spec
+		}
+		return basaltMuseGlimmerVariantSpecs["NVFP4"]
+	}
 	if spec, ok := basaltVariantSpecs[norm]; ok {
 		return spec
 	}
 	return basaltVariantSpecs["NVFP4"]
 }
 
-// basaltRecipeMemory 核算 Basalt v0.12.0 单包引擎在 NVFP4 / MXFP8 下的显存明细：
+// basaltRecipeMemory 核算 Basalt v0.12.0 单包引擎在 NVFP4 / MXFP8 / STQ 下的显存明细：
 // 综合主体权重、内置投机草稿头（off 减载）、多模态视觉开关（dynamic 增量）、上下文长度、KV 缓存精度与并发路数。
 func basaltRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDelta float64) (VRAMBreakdown, string) {
 	spec := resolveBasaltVariantSpec(rec, params)
@@ -197,10 +289,18 @@ func basaltRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDe
 
 	weights := spec.CoreVRAMGB
 	if drafter == "off" {
-		weights = maxFloat(1.0, weights-0.6)
+		drop := spec.DrafterVRAMGB
+		if drop <= 0 {
+			drop = 0.6
+		}
+		weights = maxFloat(1.0, weights-drop)
 	}
 	if vision == "dynamic" {
-		weights += 1.1
+		vDelta := spec.VisionVRAMGB
+		if vDelta <= 0 {
+			vDelta = 1.1
+		}
+		weights += vDelta
 	}
 
 	var kvGiB float64
@@ -215,8 +315,12 @@ func basaltRecipeMemory(rec RecipeOut, params map[string]any, batch int, extraDe
 }
 
 // basaltRAMRequirement 评估 Basalt 在 ple_io=ram（全表锁内存）与 ple_io=direct（SSD 4KiB 直读）下的主机内存需求（GiB）。
+// 对 Muse Glimmer 1.5 等不含 PLE 词表的稠密模型直接返回常规内存基线与 "standard" 模式。
 func basaltRAMRequirement(rec RecipeOut, params map[string]any) (requiredRAMGB, directRAMGB float64, mode string) {
 	spec := resolveBasaltVariantSpec(rec, params)
+	if !spec.HasPLE {
+		return roundTo(spec.DirectPLEGB, 1), roundTo(spec.DirectPLEGB, 1), "standard"
+	}
 	pleIO := normalizeBasaltPLEIO(extractStringParam(params, rec.WorkflowJSON, "basalt_ple_io", "ram"))
 	if pleIO == "direct" {
 		return roundTo(spec.DirectPLEGB, 1), roundTo(spec.DirectPLEGB, 1), "direct"

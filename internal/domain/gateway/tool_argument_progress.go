@@ -4,6 +4,8 @@ package gateway
 import (
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -76,12 +78,13 @@ type toolArgumentState struct {
 	stackLen    int
 
 	// 顶层键集合（有界记录）：用于零全量缓存判断流式工具参数是否齐全 schema.required 必填字段。
-	topLevelKeys map[string]struct{}
-	curKeyBuf    strings.Builder
-	capturingKey bool
-	keyTooLong   bool
-	curKeyUniBuf [4]byte
-	curKeyUniLen uint8
+	topLevelKeys    map[string]struct{}
+	curKeyBuf       strings.Builder
+	capturingKey    bool
+	keyTooLong      bool
+	curKeyUniBuf    [4]byte
+	curKeyUniLen    uint8
+	pendingHighSurr rune // 待与紧随的低代理项配对的 UTF-16 高代理项（0xD800..0xDBFF），0 表示无挂起
 }
 
 func isJSONSpace(c byte) bool {
@@ -260,11 +263,43 @@ func (s *toolArgumentState) beginTopLevelKeyCapture() {
 	s.curKeyBuf.Reset()
 	s.keyTooLong = false
 	s.curKeyUniLen = 0
+	s.pendingHighSurr = 0
 	s.capturingKey = s.stackLen == 1 && len(s.topLevelKeys) < maxTrackedTopLevelKeys
+}
+
+func (s *toolArgumentState) appendTopLevelKeyRune(r rune) {
+	if !s.capturingKey || s.keyTooLong {
+		return
+	}
+	if !utf8.ValidRune(r) {
+		r = utf8.RuneError
+	}
+	n := utf8.RuneLen(r)
+	if n < 0 {
+		r = utf8.RuneError
+		n = utf8.RuneLen(r)
+	}
+	if s.curKeyBuf.Len()+n > maxTrackedTopLevelKeyLen {
+		s.keyTooLong = true
+		return
+	}
+	s.curKeyBuf.WriteRune(r)
+}
+
+func (s *toolArgumentState) flushPendingTopLevelKeySurrogate() {
+	if s.pendingHighSurr == 0 {
+		return
+	}
+	s.pendingHighSurr = 0
+	s.appendTopLevelKeyRune(utf8.RuneError)
 }
 
 func (s *toolArgumentState) appendTopLevelKeyByte(c byte) {
 	if !s.capturingKey || s.keyTooLong {
+		return
+	}
+	s.flushPendingTopLevelKeySurrogate()
+	if s.keyTooLong {
 		return
 	}
 	if s.curKeyBuf.Len() >= maxTrackedTopLevelKeyLen {
@@ -276,8 +311,10 @@ func (s *toolArgumentState) appendTopLevelKeyByte(c byte) {
 
 func (s *toolArgumentState) finishTopLevelKeyCapture() {
 	if !s.capturingKey {
+		s.pendingHighSurr = 0
 		return
 	}
+	s.flushPendingTopLevelKeySurrogate()
 	s.capturingKey = false
 	if !s.keyTooLong {
 		if s.topLevelKeys == nil {
@@ -290,6 +327,7 @@ func (s *toolArgumentState) finishTopLevelKeyCapture() {
 	s.curKeyBuf.Reset()
 	s.keyTooLong = false
 	s.curKeyUniLen = 0
+	s.pendingHighSurr = 0
 }
 
 func (s *toolArgumentState) stepString(c byte) {
@@ -306,10 +344,25 @@ func (s *toolArgumentState) stepString(c byte) {
 		if s.unicodeN == 0 && s.capturingKey && !s.keyTooLong && s.curKeyUniLen == 4 {
 			if code, err := strconv.ParseUint(string(s.curKeyUniBuf[:]), 16, 32); err == nil {
 				r := rune(code)
-				if s.curKeyBuf.Len()+4 <= maxTrackedTopLevelKeyLen {
-					s.curKeyBuf.WriteRune(r)
-				} else {
-					s.keyTooLong = true
+				switch {
+				case r >= 0xD800 && r <= 0xDBFF:
+					// UTF-16 高代理项：若有前序孤立高代理项则先落盘为替换符，再暂存当前高代理项等待配对。
+					s.flushPendingTopLevelKeySurrogate()
+					if !s.keyTooLong {
+						s.pendingHighSurr = r
+					}
+				case r >= 0xDC00 && r <= 0xDFFF:
+					// UTF-16 低代理项：若存在挂起高代理项则合成完整码点，否则按孤立代理项写替换符。
+					if s.pendingHighSurr != 0 {
+						combined := utf16.DecodeRune(s.pendingHighSurr, r)
+						s.pendingHighSurr = 0
+						s.appendTopLevelKeyRune(combined)
+					} else {
+						s.appendTopLevelKeyRune(utf8.RuneError)
+					}
+				default:
+					s.flushPendingTopLevelKeySurrogate()
+					s.appendTopLevelKeyRune(r)
 				}
 			}
 			s.curKeyUniLen = 0

@@ -80,7 +80,8 @@ type AccountBalanceSummary struct {
 }
 
 // SummarizeAccountBalancesDetailed 汇总已知余额总额、可调度余额，以及非停用算力/存算一体账号的已知/未知余额账号计数。
-// 仅在存在余额未公开或待观测的活跃算力/存算一体账号时将 BalancePartial 置为 true，避免将已知子集误呈现为完整全池余额。
+// 仅在既有已知余额账号又存在未知余额账号（known > 0 && unknown > 0）时将 BalancePartial 置为 true；
+// 当全部活跃算力/存算一体账号余额均未公开（known == 0 && unknown > 0）时，BalancePartial 为 false，由已知=0且未知>0准确表达全未知语义。
 func SummarizeAccountBalancesDetailed(items []AccountBalanceView) AccountBalanceSummary {
 	var total, dispatchable float64
 	var known, unknown int
@@ -104,7 +105,7 @@ func SummarizeAccountBalancesDetailed(items []AccountBalanceView) AccountBalance
 		DispatchableCU:         RoundFloat(dispatchable, 4),
 		KnownBalanceAccounts:   known,
 		UnknownBalanceAccounts: unknown,
-		BalancePartial:         unknown > 0,
+		BalancePartial:         known > 0 && unknown > 0,
 	}
 }
 

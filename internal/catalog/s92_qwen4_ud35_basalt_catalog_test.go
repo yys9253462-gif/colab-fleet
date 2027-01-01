@@ -10,12 +10,12 @@ import (
 )
 
 // TestS92Qwen4UD35StrataAndBasaltCatalogFull141 验证方案 3（L4 + G4 双旗舰大满贯）的目录、导购与引擎解析不变量：
-// 1. 141 款内置配方精确分类分布、14 份模型清单 <= 495 行纯 LF 无 BOM、5 份导购清单 <= 500 行纯 LF 无 BOM；
+// 1. 144 款内置配方精确分类分布、14 份模型清单 <= 495 行纯 LF 无 BOM、5 份导购清单 <= 500 行纯 LF 无 BOM；
 // 2. 2 款原地升级（UD v3.5 + MTP）与 5 款新增（L4 无审查 UD v3.5、Strata q4_lite×2、Basalt×2）全字段核验；
 // 3. EngineBasalt 协议推导、默认健康路径 /health、ToMap 键透传以及首推配额上限。
 func TestS92Qwen4UD35StrataAndBasaltCatalogFull141(t *testing.T) {
-	if ExpectedBuiltinCount != 141 {
-		t.Fatalf("ExpectedBuiltinCount 应为 141，实际=%d", ExpectedBuiltinCount)
+	if ExpectedBuiltinCount != 144 {
+		t.Fatalf("ExpectedBuiltinCount 应为 144，实际=%d", ExpectedBuiltinCount)
 	}
 	if got := ResolveProtocol(string(CategoryLLM), string(EngineBasalt)); got != ProtocolChat {
 		t.Fatalf("EngineBasalt 协议推导应为 %s，实际=%s", ProtocolChat, got)
@@ -26,16 +26,16 @@ func TestS92Qwen4UD35StrataAndBasaltCatalogFull141(t *testing.T) {
 
 	cat, err := Load()
 	if err != nil {
-		t.Fatalf("加载 141 款内置模型清单失败: %v", err)
+		t.Fatalf("加载 144 款内置模型清单失败: %v", err)
 	}
-	if cat.Len() != 141 {
-		t.Fatalf("内置模型总数应为 141，实际=%d", cat.Len())
+	if cat.Len() != 144 {
+		t.Fatalf("内置模型总数应为 144，实际=%d", cat.Len())
 	}
 
 	// 1. 校验五大分类精确计数
 	wantCat := map[Category]int{
-		CategoryLLM:        39,
-		CategoryUncensored: 36,
+		CategoryLLM:        40,
+		CategoryUncensored: 38,
 		CategoryImage:      25,
 		CategoryVideo:      11,
 		CategoryAudio:      30,

@@ -30,6 +30,7 @@ import {
   extractReconfigureInitialState,
   formatAdvancedOptionLabel,
   formatQuantLabel,
+  isBasaltMuseGlimmerModel,
   matchesContextPreset,
   normalizeVisionMode,
   parseExplicitVllmMemUtil,
@@ -284,9 +285,17 @@ const basaltVariantOptions = computed<string[]>(() => {
   return base;
 });
 
+const isBasaltGlimmerDeployment = computed(
+  () =>
+    isBasaltDeployment.value &&
+    typeof isBasaltMuseGlimmerModel === "function" &&
+    isBasaltMuseGlimmerModel(props.deployment?.model_name || props.deployment?.recipe_id || "")
+);
+
 const basaltDrafterOptions = computed<string[]>(() => {
   const declared = recipeExtractedParams.value.find((p) => p.key === "basalt_drafter")?.options;
-  const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltDrafter.value ? ["dflash2", "dmtp", "mtp", "off"] : [];
+  const fallback = isBasaltGlimmerDeployment.value ? ["dflash2", "off"] : ["dflash2", "dmtp", "mtp", "off"];
+  const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltDrafter.value ? fallback : [];
   if (origBasaltDrafter.value && !base.includes(origBasaltDrafter.value)) {
     return [...base, origBasaltDrafter.value];
   }
@@ -294,6 +303,7 @@ const basaltDrafterOptions = computed<string[]>(() => {
 });
 
 const basaltPleIoOptions = computed<string[]>(() => {
+  if (isBasaltGlimmerDeployment.value) return [];
   const declared = recipeExtractedParams.value.find((p) => p.key === "basalt_ple_io")?.options;
   const base = declared && declared.length > 0 ? declared : isBasaltDeployment.value || origBasaltPleIo.value ? ["ram", "direct"] : [];
   if (origBasaltPleIo.value && !base.includes(origBasaltPleIo.value)) {

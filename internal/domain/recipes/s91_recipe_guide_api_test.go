@@ -15,7 +15,7 @@ import (
 )
 
 // TestS91RecipesAPIAndServiceAttachGuideAndCloneIsolation 验证：
-// 1. GET /api/recipes 全量 141 款内置配方均返回结构化 guide，未实测项省略 measured_summary；
+// 1. GET /api/recipes 全量 144 款内置配方均返回结构化 guide，未实测项省略 measured_summary；
 // 2. GetRecipe 对内置配方深拷贝挂载 guide，修改返回切片不影响底层目录；
 // 3. 导入、克隆与局部编辑得到的自定义配方 guide 恒为 nil（JSON 中省略 guide 键）。
 func TestS91RecipesAPIAndServiceAttachGuideAndCloneIsolation(t *testing.T) {
@@ -179,7 +179,7 @@ func TestS91RecipesAPIAndServiceAttachGuideAndCloneIsolation(t *testing.T) {
 		t.Fatalf("PATCH 自定义配方后必须保持 Guide=nil，实际 %+v", patched.Guide)
 	}
 
-	// 7. 混合列表中内置 141 款均有 guide、2 款自定义均为 nil
+	// 7. 混合列表中内置 144 款均有 guide、2 款自定义均为 nil
 	allAfter, err := svc.ListRecipes(ctx, "")
 	if err != nil {
 		t.Fatalf("混合查询 ListRecipes 失败: %v", err)

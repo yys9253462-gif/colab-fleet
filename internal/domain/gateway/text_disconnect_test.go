@@ -75,7 +75,7 @@ func TestTextGatewayDistinguishesCallerCancellation(t *testing.T) {
 						return
 					}
 					w.Header().Set("Content-Type", "application/json")
-					fmt.Fprint(w, `{"choices":[{"message":{"content":"好"},"finish_reason":"stop"}],"data":[{"embedding":[1]}]}`)
+					fmt.Fprint(w, `{"choices":[{"message":{"content":"好"},"finish_reason":"stop"}],"data":[{"index":0,"embedding":[1]}]}`)
 				}))
 				defer backup.Close()
 

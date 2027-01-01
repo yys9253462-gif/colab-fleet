@@ -78,7 +78,7 @@ type LedgerSummaryOut struct {
 	TotalCUBalance              float64               `json:"total_cu_balance" doc:"全池非禁用已知余额账号剩余总计算单元（与 /api/accounts 的 total_cu_balance 同源一致）"`
 	TotalCURemaining            float64               `json:"total_cu_remaining" doc:"全池剩余计算单元（与 total_cu_balance 同源同值）"`
 	DispatchableCURemaining     float64               `json:"dispatchable_cu_remaining" doc:"可调度健康算力号剩余计算单元（与 /api/accounts 的 usable_cu_balance 同源一致）"`
-	BalancePartial              bool                  `json:"balance_partial" doc:"是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计"`
+	BalancePartial              bool                  `json:"balance_partial" doc:"是否处于已知与未公开余额混合状态（known>0 且 unknown>0；全部未公开时为 false，由 known=0 且 unknown>0 表达）"`
 	KnownBalanceAccounts        int                   `json:"known_balance_accounts" doc:"余额已公开的非停用算力及存算一体账号数"`
 	UnknownBalanceAccounts      int                   `json:"unknown_balance_accounts" doc:"余额未公开的非停用算力及存算一体账号数"`
 	ActiveBurnRatePerHour       float64               `json:"active_burn_rate_per_hour" doc:"当前口径活跃计费显卡每小时燃烧速率"`

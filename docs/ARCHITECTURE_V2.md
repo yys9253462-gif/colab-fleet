@@ -2,7 +2,7 @@
 
 ## 运行方式
 
-Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、141 款 YAML 配方（14 份模型清单与 5 份选型导购：`llm` 39、`uncensored` 36、`image` 25、`video` 11、`audio` 30）、60 份远端运行时脚本（含 `Strata v0.2.47` 六大家族 `q4_lite`、`Basalt v0.12.0` Blackwell G4 专属单包引擎与 Qwen4 Unsloth Dynamic v3.5 + MTP 适配）和数据库迁移。默认 `all` 角色在一个进程中提供面板、推理网关和后台任务，数据存入 SQLite。代理拨号由内嵌的 sing-box 处理。使用 Colab 云卡还需要官方 CLI。
+Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、144 款 YAML 配方（14 份模型清单与 5 份选型导购：`llm` 39、`uncensored` 36、`image` 25、`video` 11、`audio` 30）、60 份远端运行时脚本（含 `Strata v0.2.47` 六大家族 `q4_lite`、`Basalt v0.12.0` Blackwell G4 专属单包引擎与 Qwen4 Unsloth Dynamic v3.5 + MTP 适配）和数据库迁移。默认 `all` 角色在一个进程中提供面板、推理网关和后台任务，数据存入 SQLite。代理拨号由内嵌的 sing-box 处理。使用 Colab 云卡还需要官方 CLI。
 
 需要独立扩展时，用 `COLAB_NEXUS_ROLE` 分别启动 `control`、`gateway` 和 `worker`。共享 PostgreSQL 存储和 Redis 消息及互斥锁的配置见[多实例部署说明](../deploy/README.md#从源码构建)。多个实例需要使用同一主密钥。
 
@@ -10,7 +10,7 @@ Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、141 款 YAML 配方（14 
 
 - `internal/core`：配置、口令哈希（`PBKDF2-HMAC-SHA256`）、加密保险箱（二代 `AES-256-GCM` + 透明兼容一代 `Fernet`）。
 - `internal/infra`：双模数据库（`db`）、双模事件与分布式锁总线（`bus`）、全原生谷歌协议与隧道（`colab`）、代码级内嵌全协议代理核与防内网探测（`proxycore`）。
-- `internal/catalog` & `internal/runtimes`：内嵌声明式模型目录（14 份清单共 141 款配方 + 5 份导购）与 60 份远端脚本（涵盖 vLLM、llama.cpp Dynamic v3.5、Strata v0.2.47、Basalt v0.12.0、多模态推理服务、部署启动、显卡重置与音色训练）。
+- `internal/catalog` & `internal/runtimes`：内嵌声明式模型目录（14 份清单共 144 款配方 + 5 份导购）与 60 份远端脚本（涵盖 vLLM、llama.cpp Dynamic v3.5、Strata v0.2.47、Basalt v0.12.0、多模态推理服务、部署启动、显卡重置与音色训练）。
 - `internal/domain`：十三个垂直业务域（`auth`、`accounts`、`cu`、`deployments`、`proxies`、`pool`、`racer`、`recipes`、`gateway`、`workbench`、`ledger`、`mcp`、`training`）。
 - `internal/migratev1`：一代 `22` 张数据库表、`Fernet` 密文与隔离钥匙串只读无损迁移引擎。
 - `web/`：`Vue 3.5` + `TypeScript` + `Vite 6` + `Vue Router 4`（按页懒加载）+ `Pinia` + `TanStack Vue Query` + 自动生成 `OpenAPI 3.1` 强类型客户端。
