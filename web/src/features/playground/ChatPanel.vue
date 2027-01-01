@@ -47,6 +47,7 @@ const QUICK_PROMPTS = [
 const props = defineProps<{
   model: string;
   apiKey: string;
+  deploymentId?: string;
   issuingKey?: boolean;
   canUseDeploymentKey?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
@@ -350,7 +351,11 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   const validated = validateSendPreconditions();
   if (!validated) return;
   const { model, requestKey, parsedTemp, parsedTopP, parsedMaxTokens } = validated;
-  const sameTarget = () => props.model.trim() === model && props.apiKey.trim() === requestKey;
+  const pinnedDeploymentId = (props.deploymentId || "").trim();
+  const sameTarget = () =>
+    props.model.trim() === model &&
+    props.apiKey.trim() === requestKey &&
+    (props.deploymentId || "").trim() === pinnedDeploymentId;
 
   errorText.value = "";
   editingMsgId.value = null;
@@ -423,12 +428,17 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   const started = performance.now();
 
   try {
+    const requestHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${requestKey}`
+    };
+    // 仅在精确部署试聊锁定时透传 X-Nexus-Deployment-ID，未锁定时不传以保留模型池负载均衡
+    if (pinnedDeploymentId) {
+      requestHeaders["X-Nexus-Deployment-ID"] = pinnedDeploymentId;
+    }
     const res = await modelFetch(resolveApiUrl("/v1/chat/completions"), {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${requestKey}`
-      },
+      headers: requestHeaders,
       body: JSON.stringify(reqBody),
       signal: myCtrl.signal
     });

@@ -46,6 +46,7 @@ const MAX_SEED_INT32 = 2147483647;
 const props = defineProps<{
   model: string;
   apiKey: string;
+  deploymentId?: string;
   issuingKey?: boolean;
   protocol: string;
   recipeId?: string | null;
@@ -95,6 +96,8 @@ const audios = ref<AudioOutputItem[]>([]);
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
 let liveAudioCtx: AudioContext | null = null;
+let activeLiveStreamer: { feed: (chunk: Uint8Array) => void; finish: () => void; stop: () => void } | null = null;
+let activeStreamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 let isUnmounted = false;
 let applyingPrefill = false;
 let pendingHydrationPrefill: { id: number; text: string; params?: Record<string, unknown> } | null = null;
@@ -117,17 +120,40 @@ function formatTtfbLabel(ms: number): string {
 }
 
 function stopLiveStreamAudio(): void {
-  if (liveAudioCtx) {
+  const streamer = activeLiveStreamer;
+  activeLiveStreamer = null;
+  if (streamer) {
     try {
-      void liveAudioCtx.close();
+      streamer.stop();
+    } catch {
+      /* 忽略流式调度器停止异常 */
+    }
+  }
+  if (liveAudioCtx) {
+    const ctx = liveAudioCtx;
+    liveAudioCtx = null;
+    try {
+      void ctx.close();
     } catch {
       /* 忽略已关闭上下文异常 */
     }
-    liveAudioCtx = null;
   }
 }
 
-/** 修正流式 WAV 占位头（0xFFFFFFFF 或 0）的 RIFF/data 字节长度，保证浏览器解码、拖动与下载完全合法 */
+function cancelActiveStreamReader(): void {
+  const reader = activeStreamReader;
+  activeStreamReader = null;
+  if (!reader) return;
+  try {
+    void reader.cancel().catch(() => {
+      /* 忽略取消流读取异常 */
+    });
+  } catch {
+    /* 忽略取消流读取异常 */
+  }
+}
+
+/** 修正流式 WAV 占位头（0xFFFFFFFF 或 0）的 RIFF/data 字节长度：独立判定两者，严禁覆写已合法的有限 data 长度 */
 function fixStreamingWavHeader(raw: Uint8Array): Uint8Array {
   if (raw.byteLength < 44) return raw;
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -139,47 +165,130 @@ function fixStreamingWavHeader(raw: Uint8Array): Uint8Array {
   }
   const riffSize = view.getUint32(4, true);
   let offset = 12;
+  let fmtFound = false;
+  let audioFormat = 0;
+  let channels = 0;
+  let blockAlign = 0;
+  let bitsPerSample = 0;
   let dataSizeOffset = -1;
+  let dataPayloadOffset = -1;
+  let dataChunkSize = 0;
+
   while (offset + 8 <= raw.byteLength) {
     const chunkId = view.getUint32(offset, false);
     const chunkSize = view.getUint32(offset + 4, true);
+    if (chunkId === 0x666d7420) {
+      if (chunkSize < 16 || chunkSize === 0xffffffff || offset + 8 + chunkSize > raw.byteLength) {
+        return raw;
+      }
+      fmtFound = true;
+      audioFormat = view.getUint16(offset + 8, true);
+      channels = view.getUint16(offset + 10, true);
+      blockAlign = view.getUint16(offset + 20, true);
+      bitsPerSample = view.getUint16(offset + 22, true);
+      offset += 8 + chunkSize + (chunkSize % 2);
+      continue;
+    }
     if (chunkId === 0x64617461) {
       dataSizeOffset = offset + 4;
+      dataPayloadOffset = offset + 8;
+      dataChunkSize = chunkSize;
       break;
     }
-    if (chunkSize === 0xffffffff || offset + 8 + chunkSize > raw.byteLength) break;
+    if (chunkSize === 0xffffffff || offset + 8 + chunkSize > raw.byteLength) {
+      return raw;
+    }
     offset += 8 + chunkSize + (chunkSize % 2);
   }
+
+  if (!fmtFound || dataSizeOffset < 0 || dataPayloadOffset < 0) return raw;
+
   const needFixRiff = riffSize === 0xffffffff || riffSize === 0;
-  const needFixData =
-    dataSizeOffset >= 0 &&
-    (view.getUint32(dataSizeOffset, true) === 0xffffffff || view.getUint32(dataSizeOffset, true) === 0);
+  const needFixData = dataChunkSize === 0xffffffff || dataChunkSize === 0;
   if (!needFixRiff && !needFixData) return raw;
+
+  const frameAlign =
+    blockAlign > 0
+      ? blockAlign
+      : channels > 0 && bitsPerSample > 0 && bitsPerSample % 8 === 0
+      ? channels * (bitsPerSample / 8)
+      : 0;
+  const remainingAfterDataHeader = raw.byteLength - dataPayloadOffset;
+
+  if (!needFixData) {
+    // 已有有限 data 长度：严格校验长度边界、PCM 帧对齐与后续合法元数据子块，确认合法后仅修复 RIFF 长度，绝不破坏 data 长度
+    if (dataChunkSize > remainingAfterDataHeader) return raw;
+    if (audioFormat === 1 && frameAlign > 0 && dataChunkSize % frameAlign !== 0) return raw;
+    let trail = dataPayloadOffset + dataChunkSize;
+    if (dataChunkSize % 2 === 1 && trail < raw.byteLength) {
+      trail += 1;
+    }
+    while (trail < raw.byteLength) {
+      if (trail + 8 > raw.byteLength) return raw;
+      const trailSize = view.getUint32(trail + 4, true);
+      if (trailSize === 0xffffffff || trail + 8 + trailSize > raw.byteLength) return raw;
+      trail += 8 + trailSize;
+      if (trailSize % 2 === 1 && trail < raw.byteLength) {
+        trail += 1;
+      }
+    }
+  } else {
+    // data 为流式占位值：校验剩余音频体字节非空且符合采样帧边界，避免把损坏或残帧静默拼入
+    if (remainingAfterDataHeader <= 0) return raw;
+    if (audioFormat === 1 && frameAlign > 0 && remainingAfterDataHeader % frameAlign !== 0) return raw;
+  }
 
   const fixed = new Uint8Array(raw);
   const outView = new DataView(fixed.buffer, fixed.byteOffset, fixed.byteLength);
-  outView.setUint32(4, Math.max(0, fixed.byteLength - 8), true);
-  if (dataSizeOffset >= 0) {
-    const payloadBytes = Math.max(0, fixed.byteLength - (dataSizeOffset + 4));
-    outView.setUint32(dataSizeOffset, payloadBytes, true);
+  if (needFixRiff) {
+    outView.setUint32(4, Math.max(0, fixed.byteLength - 8), true);
+  }
+  if (needFixData) {
+    outView.setUint32(dataSizeOffset, Math.max(0, fixed.byteLength - dataPayloadOffset), true);
   }
   return fixed;
 }
 
-/** 轻量级 PCM16 流式边收边播调度器（仅在浏览器支持 AudioContext 且为标准 PCM16 WAV 时启播，失败静默降级） */
+/** 轻量级 PCM16 增量 WAV 流式边收边播调度器（严格等待 fmt 与 data 块头收齐后启播，跳过扩展元数据块并按有限 data 边界止播） */
 function createLiveWavStreamer() {
-  let headerParsed = false;
+  type WavParsePhase = "riff" | "chunks" | "data" | "done" | "invalid";
+  let phase: WavParsePhase = "riff";
+  let fmtParsed = false;
   let audioFormat = 0;
   let channels = 1;
   let sampleRate = 24000;
   let bitsPerSample = 16;
-  let dataOffset = 44;
-  let headerBuf = new Uint8Array(0);
+  let skipBytesRemaining = 0;
+  let dataBytesRemaining: number | null = null;
+  let pending = new Uint8Array(0);
   let leftover = new Uint8Array(0);
   let nextPlayTime = 0;
+  let stopped = false;
+  let streamFinished = false;
+  let ownedCtx: AudioContext | null = null;
+  const activeSources = new Set<AudioBufferSourceNode>();
+
+  function closeOwnedContext(): void {
+    if (!ownedCtx) return;
+    const ctxToClose = ownedCtx;
+    ownedCtx = null;
+    if (liveAudioCtx === ctxToClose) {
+      liveAudioCtx = null;
+    }
+    try {
+      void ctxToClose.close();
+    } catch {
+      /* 忽略已关闭上下文异常 */
+    }
+  }
 
   function ensureContext(): AudioContext | null {
-    if (liveAudioCtx) return liveAudioCtx;
+    if (stopped) return null;
+    if (ownedCtx) return ownedCtx;
+    if (liveAudioCtx) {
+      ownedCtx = liveAudioCtx;
+      return ownedCtx;
+    }
     const AudioCtxCtor =
       typeof AudioContext !== "undefined"
         ? AudioContext
@@ -188,16 +297,19 @@ function createLiveWavStreamer() {
         : undefined;
     if (!AudioCtxCtor) return null;
     try {
-      liveAudioCtx = new AudioCtxCtor({ sampleRate });
-      nextPlayTime = liveAudioCtx.currentTime + 0.04;
-      return liveAudioCtx;
+      const ctx = new AudioCtxCtor({ sampleRate });
+      liveAudioCtx = ctx;
+      ownedCtx = ctx;
+      nextPlayTime = ctx.currentTime + 0.04;
+      return ctx;
     } catch {
       return null;
     }
   }
 
   function schedulePcm16(pcmBytes: Uint8Array): void {
-    if (audioFormat !== 1 || bitsPerSample !== 16 || channels < 1) return;
+    if (stopped || !pcmBytes.byteLength) return;
+    if (audioFormat !== 1 || bitsPerSample !== 16 || channels < 1 || sampleRate <= 0) return;
     const frameBytes = channels * 2;
     const combined = new Uint8Array(leftover.byteLength + pcmBytes.byteLength);
     combined.set(leftover, 0);
@@ -207,7 +319,7 @@ function createLiveWavStreamer() {
     if (usableBytes <= 0) return;
 
     const ctx = ensureContext();
-    if (!ctx) return;
+    if (!ctx || stopped) return;
     const frameCount = usableBytes / frameBytes;
     try {
       const audioBuf = ctx.createBuffer(channels, frameCount, sampleRate);
@@ -222,6 +334,13 @@ function createLiveWavStreamer() {
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
       src.connect(ctx.destination);
+      activeSources.add(src);
+      src.onended = () => {
+        activeSources.delete(src);
+        if (streamFinished && activeSources.size === 0) {
+          closeOwnedContext();
+        }
+      };
       const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTime);
       src.start(startAt);
       nextPlayTime = startAt + audioBuf.duration;
@@ -231,45 +350,142 @@ function createLiveWavStreamer() {
   }
 
   function feed(chunk: Uint8Array): void {
-    if (!chunk.byteLength) return;
-    if (!headerParsed) {
-      const merged = new Uint8Array(headerBuf.byteLength + chunk.byteLength);
-      merged.set(headerBuf, 0);
-      merged.set(chunk, headerBuf.byteLength);
-      headerBuf = merged;
-      if (headerBuf.byteLength < 44) return;
-      const view = new DataView(headerBuf.buffer, headerBuf.byteOffset, headerBuf.byteLength);
-      if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) {
-        headerParsed = true;
-        audioFormat = 0;
+    if (stopped || !chunk.byteLength || phase === "done" || phase === "invalid") return;
+    if (phase === "data" && pending.byteLength === 0) {
+      if (dataBytesRemaining === null) {
+        schedulePcm16(chunk);
         return;
       }
-      audioFormat = view.getUint16(20, true);
-      channels = view.getUint16(22, true);
-      sampleRate = view.getUint32(24, true);
-      bitsPerSample = view.getUint16(34, true);
-      let off = 12;
-      dataOffset = 44;
-      while (off + 8 <= headerBuf.byteLength) {
-        if (view.getUint32(off, false) === 0x64617461) {
-          dataOffset = off + 8;
-          break;
-        }
-        const sz = view.getUint32(off + 4, true);
-        if (sz === 0xffffffff || off + 8 + sz > headerBuf.byteLength) break;
-        off += 8 + sz + (sz % 2);
+      const usable = Math.min(chunk.byteLength, dataBytesRemaining);
+      if (usable > 0) {
+        schedulePcm16(chunk.subarray(0, usable));
+        dataBytesRemaining -= usable;
       }
-      headerParsed = true;
-      if (headerBuf.byteLength > dataOffset) {
-        schedulePcm16(headerBuf.slice(dataOffset));
+      if (dataBytesRemaining === 0) {
+        phase = "done";
+        leftover = new Uint8Array(0);
       }
-      headerBuf = new Uint8Array(0);
       return;
     }
-    schedulePcm16(chunk);
+
+    const merged = new Uint8Array(pending.byteLength + chunk.byteLength);
+    merged.set(pending, 0);
+    merged.set(chunk, pending.byteLength);
+    pending = merged;
+
+    if (phase === "riff") {
+      if (pending.byteLength < 12) return;
+      const view = new DataView(pending.buffer, pending.byteOffset, pending.byteLength);
+      if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) {
+        phase = "invalid";
+        pending = new Uint8Array(0);
+        return;
+      }
+      pending = pending.slice(12);
+      phase = "chunks";
+    }
+
+    while (phase === "chunks") {
+      if (skipBytesRemaining > 0) {
+        const toSkip = Math.min(skipBytesRemaining, pending.byteLength);
+        if (toSkip > 0) {
+          pending = pending.slice(toSkip);
+          skipBytesRemaining -= toSkip;
+        }
+        if (skipBytesRemaining > 0) return;
+      }
+      if (pending.byteLength < 8) return;
+      const view = new DataView(pending.buffer, pending.byteOffset, pending.byteLength);
+      const chunkId = view.getUint32(0, false);
+      const chunkSize = view.getUint32(4, true);
+
+      if (chunkId === 0x666d7420) {
+        if (chunkSize < 16 || chunkSize === 0xffffffff) {
+          phase = "invalid";
+          pending = new Uint8Array(0);
+          return;
+        }
+        if (pending.byteLength < 8 + chunkSize) return;
+        audioFormat = view.getUint16(8, true);
+        channels = view.getUint16(10, true);
+        sampleRate = view.getUint32(12, true);
+        bitsPerSample = view.getUint16(22, true);
+        fmtParsed = true;
+        pending = pending.slice(8 + chunkSize);
+        if (chunkSize % 2 === 1) {
+          skipBytesRemaining = 1;
+        }
+        continue;
+      }
+
+      if (chunkId === 0x64617461) {
+        if (!fmtParsed) {
+          phase = "invalid";
+          pending = new Uint8Array(0);
+          return;
+        }
+        pending = pending.slice(8);
+        dataBytesRemaining = chunkSize === 0xffffffff || chunkSize === 0 ? null : chunkSize;
+        phase = "data";
+        break;
+      }
+
+      if (chunkSize === 0xffffffff) {
+        phase = "invalid";
+        pending = new Uint8Array(0);
+        return;
+      }
+      pending = pending.slice(8);
+      skipBytesRemaining = chunkSize + (chunkSize % 2);
+    }
+
+    if (phase === "data" && pending.byteLength > 0) {
+      const pcm = pending;
+      pending = new Uint8Array(0);
+      if (dataBytesRemaining === null) {
+        schedulePcm16(pcm);
+      } else {
+        const usable = Math.min(pcm.byteLength, dataBytesRemaining);
+        if (usable > 0) {
+          schedulePcm16(pcm.subarray(0, usable));
+          dataBytesRemaining -= usable;
+        }
+        if (dataBytesRemaining === 0) {
+          phase = "done";
+          leftover = new Uint8Array(0);
+        }
+      }
+    }
   }
 
-  return { feed };
+  function finish(): void {
+    streamFinished = true;
+    pending = new Uint8Array(0);
+    leftover = new Uint8Array(0);
+    if (activeSources.size === 0) {
+      closeOwnedContext();
+    }
+  }
+
+  function stop(): void {
+    stopped = true;
+    streamFinished = true;
+    pending = new Uint8Array(0);
+    leftover = new Uint8Array(0);
+    for (const src of activeSources) {
+      try {
+        src.onended = null;
+        if (typeof src.stop === "function") src.stop();
+        if (typeof src.disconnect === "function") src.disconnect();
+      } catch {
+        /* 忽略已停止音源节点的异常 */
+      }
+    }
+    activeSources.clear();
+    closeOwnedContext();
+  }
+
+  return { feed, finish, stop };
 }
 
 function applyPrefill(p: { id: number; text: string; params?: Record<string, unknown> }): void {
@@ -353,9 +569,10 @@ watch(
 
     // 真实切换至其他音频模型时中止旧模型在途合成，防止旧结果回写并错配新模型视图
     if (!isInitialMount && prevModel.trim() && prevModel !== nextModel && abortCtrl) {
+      cancelActiveStreamReader();
+      stopLiveStreamAudio();
       abortCtrl.abort();
       abortCtrl = null;
-      stopLiveStreamAudio();
       stopTimer();
       loading.value = false;
       liveTtfbMs.value = null;
@@ -456,6 +673,7 @@ function stopTimer(): void {
 }
 
 function cancelGenerate(): void {
+  cancelActiveStreamReader();
   stopLiveStreamAudio();
   if (abortCtrl) {
     abortCtrl.abort();
@@ -615,12 +833,18 @@ async function generateAudio(): Promise<void> {
     if (resolvedInstructions) body.instructions = resolvedInstructions;
     if (useStream) body.stream = true;
 
+    const pinnedDeploymentId = (props.deploymentId || "").trim();
+    const requestHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${props.apiKey.trim()}`
+    };
+    if (pinnedDeploymentId) {
+      requestHeaders["X-Nexus-Deployment-ID"] = pinnedDeploymentId;
+    }
+
     const res = await modelFetch(resolveApiUrl("/v1/audio/speech"), {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${props.apiKey.trim()}`
-      },
+      headers: requestHeaders,
       body: JSON.stringify(body),
       signal: controller.signal
     });
@@ -647,31 +871,64 @@ async function generateAudio(): Promise<void> {
       usedStreamingBody = true;
       streamingReceiving.value = true;
       const reader = res.body.getReader();
+      activeStreamReader = reader;
       const chunks: Uint8Array[] = [];
       let totalBytes = 0;
       const isWavStream = !headerContentType.includes("mpeg") && !headerContentType.includes("mp3");
       const livePlayer = isWavStream ? createLiveWavStreamer() : null;
+      if (livePlayer) {
+        activeLiveStreamer = livePlayer;
+      }
+      let streamCompleted = false;
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (isUnmounted || abortCtrl !== controller) {
-          stopLiveStreamAudio();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            streamCompleted = true;
+            break;
+          }
+          if (isUnmounted || abortCtrl !== controller || controller.signal.aborted) {
+            livePlayer?.stop();
+            stopLiveStreamAudio();
+            try {
+              await reader.cancel();
+            } catch {
+              /* 忽略中止关闭异常 */
+            }
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            if (ttfbMs === undefined) {
+              ttfbMs = Math.max(1, Math.round(performance.now() - started));
+              liveTtfbMs.value = ttfbMs;
+            }
+            chunks.push(value);
+            totalBytes += value.byteLength;
+            livePlayer?.feed(value);
+          }
+        }
+      } finally {
+        if (activeStreamReader === reader) {
+          activeStreamReader = null;
+        }
+        if (!streamCompleted || isUnmounted || abortCtrl !== controller || controller.signal.aborted) {
+          livePlayer?.stop();
+          if (activeLiveStreamer === livePlayer) {
+            activeLiveStreamer = null;
+          }
           try {
             await reader.cancel();
           } catch {
-            /* 忽略中止关闭异常 */
+            /* 忽略提前取消时的读取器关闭异常 */
           }
-          return;
+        } else {
+          livePlayer?.finish();
         }
-        if (value && value.byteLength > 0) {
-          if (ttfbMs === undefined) {
-            ttfbMs = Math.max(1, Math.round(performance.now() - started));
-            liveTtfbMs.value = ttfbMs;
-          }
-          chunks.push(value);
-          totalBytes += value.byteLength;
-          livePlayer?.feed(value);
+        try {
+          reader.releaseLock();
+        } catch {
+          /* 忽略已释放锁异常 */
         }
       }
       if (isUnmounted || abortCtrl !== controller) {
@@ -738,6 +995,7 @@ async function generateAudio(): Promise<void> {
     });
   } catch (err) {
     if (isUnmounted || abortCtrl !== controller) return;
+    stopLiveStreamAudio();
     if (err instanceof DOMException && err.name === "AbortError") {
       ui.notify("info", "已取消本次音频合成");
     } else {
@@ -793,6 +1051,7 @@ onDeactivated(() => {
     v-if="operation === 'transcription'"
     :model="model"
     :api-key="apiKey"
+    :deployment-id="deploymentId"
     :issuing-key="issuingKey"
     :prefill-language="prefillLanguage"
     @request-quick-key="emit('request-quick-key')"

@@ -276,6 +276,42 @@
         ],
         "type": "object"
       },
+      "AccountFilterOption": {
+        "additionalProperties": false,
+        "properties": {
+          "account_alias": {
+            "description": "账号别名（已删除账号自动回退窗口终点前最新非空历史别名）",
+            "type": "string"
+          },
+          "account_id": {
+            "description": "账号编号",
+            "type": "string"
+          },
+          "adjustment_records": {
+            "description": "其中余额调整类流水笔数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "consumption_records": {
+            "description": "其中算力消耗/估算/冲回类流水笔数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "records_count": {
+            "description": "当前窗口内全部可查询账本流水笔数（含消费与余额调整）",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account_id",
+          "account_alias",
+          "records_count",
+          "consumption_records",
+          "adjustment_records"
+        ],
+        "type": "object"
+      },
       "AccountListSummary": {
         "additionalProperties": false,
         "properties": {
@@ -288,6 +324,10 @@
             "description": "在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）",
             "format": "double",
             "type": "number"
+          },
+          "balance_partial": {
+            "description": "是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计",
+            "type": "boolean"
           },
           "burn_forecast_text": {
             "description": "全池消耗与续航中文解读",
@@ -307,6 +347,11 @@
               "array",
               "null"
             ]
+          },
+          "known_balance_accounts": {
+            "description": "余额已公开的非停用算力及存算一体账号数",
+            "format": "int64",
+            "type": "integer"
           },
           "min_active_account_runway_hours": {
             "description": "当前在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）",
@@ -342,6 +387,11 @@
             "format": "double",
             "type": "number"
           },
+          "unknown_balance_accounts": {
+            "description": "余额未公开的非停用算力及存算一体账号数",
+            "format": "int64",
+            "type": "integer"
+          },
           "usable_cu_balance": {
             "description": "可用于算力的非冻结账号有效余额",
             "format": "double",
@@ -354,6 +404,9 @@
           "mode",
           "total_cu_balance",
           "usable_cu_balance",
+          "balance_partial",
+          "known_balance_accounts",
+          "unknown_balance_accounts",
           "active_billing_nodes_count",
           "total_burn_rate_cu_per_hour",
           "idle_standby_cu_balance",
@@ -445,6 +498,11 @@
             "$ref": "#/components/schemas/AccountEntitlements",
             "description": "订阅来源和硬件申请资格，独立于余额及本地参考档位"
           },
+          "estimated_available_cu": {
+            "description": "扣除 2 小时封顶逐卡在途估算消耗后的当前预计可用计算单元（与续航同源，未知起点有余额时省略）",
+            "format": "double",
+            "type": "number"
+          },
           "estimated_hours_by_gpu": {
             "additionalProperties": {
               "format": "double",
@@ -466,9 +524,18 @@
             "description": "是否存在尚未手工确认到期日的有效计算单元批次",
             "type": "boolean"
           },
+          "has_unknown_inflight_start": {
+            "description": "上次官方余额同步后是否发现开卡时刻不明的在途计费云卡",
+            "type": "boolean"
+          },
           "id": {
             "description": "账号唯一标识",
             "type": "string"
+          },
+          "inflight_cu": {
+            "description": "按 2 小时在途封顶与逐卡起算点估算的未出账在途消耗（CU）",
+            "format": "double",
+            "type": "number"
           },
           "inventory_warning": {
             "description": "官方计费或实例数与已定位云端会话不一致时的持续提示",
@@ -909,7 +976,11 @@
             "type": "string"
           },
           "created_at": {
-            "description": "发生时间",
+            "description": "发生原始时间文本",
+            "type": "string"
+          },
+          "created_at_utc": {
+            "description": "统一规范化为标准 RFC3339 UTC 的发生时间（非法日历日期省略）",
             "type": "string"
           },
           "detail": {
@@ -4757,7 +4828,11 @@
             "type": "number"
           },
           "created_at": {
-            "description": "记账时间",
+            "description": "记账原始时间文本",
+            "type": "string"
+          },
+          "created_at_utc": {
+            "description": "统一规范化为标准 RFC3339 UTC 的记账时间（非法日历日期省略）",
             "type": "string"
           },
           "cu_consumed": {
@@ -4816,6 +4891,10 @@
             "format": "double",
             "type": "number"
           },
+          "balance_partial": {
+            "description": "是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计",
+            "type": "boolean"
+          },
           "by_account": {
             "description": "按账号消耗分布",
             "items": {
@@ -4869,10 +4948,25 @@
             "format": "double",
             "type": "number"
           },
+          "filter_accounts": {
+            "description": "当前窗口内全部可按账号筛选的账号清单（包含仅有余额调整流水的账号与已删账号历史流水）",
+            "items": {
+              "$ref": "#/components/schemas/AccountFilterOption"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "idle_standby_cu_balance": {
             "description": "当前无在跑计费卡的可调度账号闲置备用计算单元总量",
             "format": "double",
             "type": "number"
+          },
+          "known_balance_accounts": {
+            "description": "余额已公开的非停用算力及存算一体账号数",
+            "format": "int64",
+            "type": "integer"
           },
           "live_total_cu": {
             "description": "真实云端（live）历史总消耗（严格独立口径）",
@@ -4932,6 +5026,11 @@
             "format": "double",
             "type": "number"
           },
+          "unknown_balance_accounts": {
+            "description": "余额未公开的非停用算力及存算一体账号数",
+            "format": "int64",
+            "type": "integer"
+          },
           "window_consumed_cu": {
             "description": "近 N 天窗口内当前口径累计消耗",
             "format": "double",
@@ -4952,11 +5051,15 @@
           "total_cu_balance",
           "total_cu_remaining",
           "dispatchable_cu_remaining",
+          "balance_partial",
+          "known_balance_accounts",
+          "unknown_balance_accounts",
           "active_burn_rate_per_hour",
           "idle_standby_cu_balance",
           "runway_burn_rate_cu_per_hour",
           "daily_curve",
           "by_account",
+          "filter_accounts",
           "by_gpu",
           "checked_at"
         ],

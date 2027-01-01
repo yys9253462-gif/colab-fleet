@@ -14,13 +14,20 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// The authoritative mapping is kept in the database, not only in the CLI
-// sidecar. Keep released tombstones so a stale sidecar (e.g. failed rename)
-// cannot resurrect a released ID after restart. A newly confirmed allocation
-// may replace a tombstone but not somebody else's still-active identity.
+// persistPublicRuntimeIdentity 将公开运行时端点映射持久写入数据库，而不仅仅依赖本地命令行附属文件。
+// 保留已退场墓碑（released=1），防止旧附属文件在重启后复活已释放实例；
+// 新确认的分配可合法复用已退场端点，但绝不可覆盖尚未退场的其他活跃身份。
+// 注意：此处仅落盘公开运行时的稳定身份映射，并不代表本地显卡池节点已完成当前生命周期登记；
+// 在新节点正式以 running/warm/orphan 态入池前，账本未决公开运行时闸门仍会持续保护 CU 归属（#54）。
 func (b *colabRuntimeBridge) persistPublicRuntimeIdentity(ctx context.Context, accountID, endpoint, runtimeID string) error {
 	if b == nil || b.store == nil || b.store.SQL == nil {
 		return errors.New("public runtime identity store unavailable")
+	}
+	accountID = strings.TrimSpace(accountID)
+	endpoint = strings.TrimSpace(endpoint)
+	runtimeID = strings.TrimSpace(runtimeID)
+	if accountID == "" || endpoint == "" || runtimeID == "" {
+		return errors.New("invalid public runtime identity")
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()

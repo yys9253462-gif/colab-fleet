@@ -64,6 +64,7 @@ interface VideoOutputItem {
   id: string;
   url: string;
   isBlob: boolean;
+  ext?: string;
   model: string;
   prompt: string;
   originalPrompt?: string;
@@ -150,6 +151,7 @@ const SAMPLE_PROMPTS = [
 const props = defineProps<{
   model: string;
   apiKey: string;
+  deploymentId?: string;
   recipeId?: string | null;
   pipelineKind?: string | null;
   issuingKey?: boolean;
@@ -1069,6 +1071,14 @@ async function generateVideo(): Promise<void> {
       ...(explicitEnhanceFalse ? { enhance_prompt: false } : {})
     };
     const authHeader = `Bearer ${props.apiKey.trim()}`;
+    const pinnedDeploymentId = (props.deploymentId || "").trim();
+    const requestHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: authHeader
+    };
+    if (pinnedDeploymentId) {
+      requestHeaders["X-Nexus-Deployment-ID"] = pinnedDeploymentId;
+    }
     const reqBody = JSON.stringify(requestPayload);
 
     // 优先对接新异步视频队列 POST /v1/videos/jobs；遇旧后端 404/405/501 自动平滑回退同步接口
@@ -1076,10 +1086,7 @@ async function generateVideo(): Promise<void> {
       resolveApiUrl("/v1/videos/jobs"),
       {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: authHeader
-        },
+        headers: requestHeaders,
         body: reqBody,
         signal: controller.signal
       },
@@ -1166,10 +1173,7 @@ async function generateVideo(): Promise<void> {
     jobStatusText.value = "当前后端使用同步通道，正在渲染视频...";
     const res = await modelFetch(resolveApiUrl("/v1/videos/generations"), {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: authHeader
-      },
+      headers: requestHeaders,
       body: reqBody,
       signal: controller.signal
     }, 20 * 60_000);
@@ -1196,14 +1200,16 @@ async function generateVideo(): Promise<void> {
       if (isUnmounted || controller.signal.aborted) return;
       if (rawBlob.size === 0) throw new Error("服务端返回了空的视频二进制流");
       const safeType = sanitizeMediaMime(contentType, "video/mp4", "video");
+      const ext = safeType === "video/webm" ? "webm" : safeType === "video/ogg" ? "ogg" : "mp4";
       const blob = new Blob([rawBlob], { type: safeType });
       const videoUrl = URL.createObjectURL(blob);
-      const resultLabel = simulated ? "演练样片（未调用真实模型）" : "直出 MP4 视频流";
+      const resultLabel = simulated ? "演练样片（未调用真实模型）" : `直出 ${ext.toUpperCase()} 视频流`;
       const meta = `${resultLabel} · ${formatBytes(blob.size)} · 耗时 ${elapsedSec.value} 秒`;
       pushVideoWithCap({
         id: `vid-${Date.now()}`,
         url: videoUrl,
         isBlob: true,
+        ext,
         model,
         prompt,
         hasFirstFrame,
@@ -1864,11 +1870,11 @@ onDeactivated(() => {
             <a
               v-if="v.url"
               :href="v.url"
-              :download="buildReadableDownloadName('星穹视频', v.model, v.prompt, 'mp4')"
+              :download="buildReadableDownloadName('星穹视频', v.model, v.prompt, v.ext || 'mp4')"
               class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 font-medium text-nexus-text hover:border-sky-500/50 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:text-white"
             >
               <Download class="h-3 w-3" />
-              下载 MP4
+              下载 {{ (v.ext || "mp4").toUpperCase() }}
             </a>
           </div>
         </div>

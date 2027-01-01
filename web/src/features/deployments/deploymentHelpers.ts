@@ -79,16 +79,22 @@ export interface DeploymentsEmptyStateInput {
   hasRemoteNodes: boolean;
   runningCount: number;
   currentTabUnfilteredCount: number;
+  /** 当前分类在前端已加载到的记录条数（未加载完后端全量历史时用于明确提示搜索范围） */
+  loadedCurrentTabCount?: number;
+  /** 是否允许继续加载更多更早的历史记录 */
+  canLoadMoreHistory?: boolean;
 }
 
 export interface DeploymentsEmptyStateView {
   isFilteredEmpty: boolean;
+  /** 是否因仅加载了部分历史记录导致的局部无匹配（严禁误报“全库无匹配”） */
+  isPartialHistoryScope?: boolean;
   title: string;
   description: string;
   primaryLabel: string;
-  primaryAction: "clear-search" | "go-recipes" | "show-all";
+  primaryAction: "clear-search" | "go-recipes" | "show-all" | "load-more";
   secondaryLabel?: string;
-  secondaryAction?: "go-recipes";
+  secondaryAction?: "go-recipes" | "clear-search";
 }
 
 export function resolveDeploymentsEmptyState(
@@ -97,11 +103,30 @@ export function resolveDeploymentsEmptyState(
   const cleanSearch = input.searchQuery.trim();
   const runningCount = Math.max(0, Math.round(Number(input.runningCount) || 0));
   const tabCount = Math.max(0, Math.round(Number(input.currentTabUnfilteredCount) || 0));
+  const hasLoadedCount =
+    typeof input.loadedCurrentTabCount === "number" && Number.isFinite(input.loadedCurrentTabCount);
+  const loadedCount = hasLoadedCount ? Math.max(0, Math.round(input.loadedCurrentTabCount!)) : tabCount;
+  const isPartialScope = hasLoadedCount && loadedCount < tabCount;
 
   if (cleanSearch) {
+    if (isPartialScope) {
+      const unloadedCount = tabCount - loadedCount;
+      const canLoadMore = Boolean(input.canLoadMoreHistory);
+      return {
+        isFilteredEmpty: true,
+        isPartialHistoryScope: true,
+        title: `当前已加载的 ${loadedCount} 条历史中无匹配`,
+        description: `仅在当前已加载的 ${loadedCount} 条记录中搜索「${cleanSearch}」未命中（全库共 ${tabCount} 条，另有 ${unloadedCount} 条更早历史尚未加载）。${canLoadMore ? "可继续加载更多历史再搜索，或清空筛选查看已加载记录。" : "可调整筛选条件或清空筛选查看已加载记录。"}`,
+        primaryLabel: canLoadMore ? "继续加载更多历史" : "清空筛选条件",
+        primaryAction: canLoadMore ? "load-more" : "clear-search",
+        secondaryLabel: canLoadMore ? "清空筛选条件" : "前往模型配方广场",
+        secondaryAction: canLoadMore ? "clear-search" : "go-recipes"
+      };
+    }
     if (input.statusFilter === "active") {
       return {
         isFilteredEmpty: true,
+        isPartialHistoryScope: false,
         title: "没有匹配的在线模型",
         description:
           runningCount > 0
@@ -115,6 +140,7 @@ export function resolveDeploymentsEmptyState(
     }
     return {
       isFilteredEmpty: true,
+      isPartialHistoryScope: false,
       title: "没有匹配的模型部署记录",
       description:
         tabCount > 0

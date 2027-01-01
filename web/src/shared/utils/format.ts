@@ -174,9 +174,86 @@ export function formatCompactNumber(value: number | null | undefined): string {
   return value.toLocaleString("zh-CN");
 }
 
+const STRICT_ISO_OR_SQLITE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[ Tt](\d{2}):(\d{2}):(\d{2})(?:([.,])(\d+))?(?:([Zz])|([+-])(\d{2})(?::?(\d{2}))?)?$/;
+
+function isLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+/**
+ * 严格解析后端与历史数据库 UTC 时间戳（兼容空格/T/t 分隔、无时区默认按 UTC、点或逗号小数、小写 z 及 ±HH:MM / ±HHMM / ±HH 偏移，并拒绝平年 2 月 29 日等非法日历顺延）
+ */
+export function parseUtcTimestamp(input: string | number | Date | null | undefined): Date | null {
+  if (input === null || input === undefined || input === "") {
+    return null;
+  }
+  if (input instanceof Date) {
+    return Number.isNaN(input.getTime()) ? null : input;
+  }
+  if (typeof input === "number") {
+    if (!Number.isFinite(input)) return null;
+    const d = new Date(input);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const match = STRICT_ISO_OR_SQLITE_RE.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracDigits = match[8] ?? "";
+  const tzSign = match[10];
+  const tzHour = match[11] ? Number(match[11]) : 0;
+  const tzMin = match[12] ? Number(match[12]) : 0;
+
+  if (
+    month < 1 || month > 12 ||
+    day < 1 || day > daysInMonth(year, month) ||
+    hour < 0 || hour > 23 ||
+    minute < 0 || minute > 59 ||
+    second < 0 || second > 59 ||
+    tzHour > 23 || tzMin > 59
+  ) {
+    return null;
+  }
+
+  const ms = fracDigits ? Number(fracDigits.slice(0, 3).padEnd(3, "0")) : 0;
+  let utcMs = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  if (tzSign) {
+    const offsetMs = (tzHour * 60 + tzMin) * 60_000;
+    utcMs += tzSign === "+" ? -offsetMs : offsetMs;
+  }
+  const d = new Date(utcMs);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function parseDateSafe(input: string | number | Date | null | undefined): Date | null {
   if (input === null || input === undefined || input === "") {
     return null;
+  }
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    // 凡匹配完整年月日时分秒形态的文本，一律走严格 UTC 解析，拒绝非法日历顺延并消除无时区 8 小时偏移
+    if (/^\d{4}-\d{2}-\d{2}[ Tt]\d{2}:\d{2}:\d{2}/.test(trimmed)) {
+      return parseUtcTimestamp(trimmed);
+    }
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? null : d;
   }
   const d = input instanceof Date ? input : new Date(input);
   return Number.isNaN(d.getTime()) ? null : d;
@@ -193,6 +270,54 @@ export function formatDateTime(input: string | number | Date | null | undefined)
   const d = parseDateSafe(input);
   if (!d) return "--";
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+/**
+ * 格式化含完整四位年份的本地分钟级时间（YYYY-MM-DD HH:mm）
+ */
+export function formatFullMinute(input: string | number | Date | null | undefined): string {
+  const d = parseDateSafe(input);
+  if (!d) return "--";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/**
+ * 计算本地时区相对协调世界时的偏移标识（如 UTC+08:00、UTC-05:00、UTC+00:00）
+ */
+export function formatUtcOffset(date: Date): string {
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMin);
+  return `UTC${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+}
+
+/**
+ * 格式化含完整四位年份、分钟与明确时区的本地时间（如 2027-01-07 09:00 UTC+08:00）
+ */
+export function formatDateTimeWithTz(input: string | number | Date | null | undefined): string {
+  const d = parseDateSafe(input);
+  if (!d) return "--";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())} ${formatUtcOffset(d)}`;
+}
+
+/**
+ * 生成算力批次真实到期日二次确认弹窗文案：完整展示四位年份、时间与明确时区，并提示相对当前时间属于已过期还是未来有效期
+ */
+export function buildBatchExpiryConfirmDescription(
+  expiresIso: string | null | undefined,
+  nowMs = Date.now()
+): string {
+  const d = parseDateSafe(expiresIso);
+  if (!d) {
+    return "确认批次真实到期时间？确认后将按此时间计算临期和续航；若日期已过，会立即清零该批次的剩余额度。不确定请取消。";
+  }
+  const formattedLocal = formatDateTimeWithTz(d);
+  const diffMs = d.getTime() - nowMs;
+  if (diffMs <= 0) {
+    return `确认批次真实到期时间：${formattedLocal}（该时间早于当前时间，已过期）？确认后该批次将立即过期并清零剩余额度，且确认后不可直接修改。不确定请取消。`;
+  }
+  const remainingText = formatDuration(Math.max(60, Math.round(diffMs / 1000)));
+  return `确认批次真实到期时间：${formattedLocal}（未来日期，距今约 ${remainingText}）？确认后将按此时间计算临期和续航，且确认后不可直接修改。不确定请取消。`;
 }
 
 /**
@@ -261,7 +386,19 @@ export function formatNodeLabel(node: NodeLabel, privacy: boolean): string {
   if (!privacy) return node.name;
   const gpu = node.gpu_type?.trim() || "显卡";
   if (!node.id) return gpu;
-  const key = (node.mode || "") + ":" + node.id;
+  const mode = node.mode?.trim() || "";
+  let key = mode + ":" + node.id;
+  // 历史任务等缺少运行模式上下文时，若本会话内已有唯一同编号节点映射则优先复用，确保跨页面核对同一序号
+  if (!mode && !nodeNumbers.has(key)) {
+    const suffix = ":" + node.id;
+    const matchedKeys: string[] = [];
+    for (const existingKey of nodeNumbers.keys()) {
+      if (existingKey.endsWith(suffix)) matchedKeys.push(existingKey);
+    }
+    if (matchedKeys.length === 1) {
+      key = matchedKeys[0];
+    }
+  }
   if (!nodeNumbers.has(key)) nodeNumbers.set(key, nodeNumbers.size + 1);
   return `${gpu} #${String(nodeNumbers.get(key)).padStart(2, "0")}`;
 }

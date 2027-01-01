@@ -386,21 +386,50 @@ function mergeExtraDeployments(base: RecipeDeploymentOut[], extras: RecipeDeploy
     return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
   });
 }
+// 分页追拉更多历史记录状态：防止总库超 300 条时只能停留前 300 条而无法搜到更早历史
+type HistoryTab = "all" | "failed" | "ended";
+const extraHistoryByTab = reactive<Record<HistoryTab, RecipeDeploymentOut[]>>({
+  all: [],
+  failed: [],
+  ended: []
+});
+const extraHistoryNextOffset = reactive<Record<HistoryTab, number>>({
+  all: 300,
+  failed: 200,
+  ended: 200
+});
+const extraHistoryExhausted = reactive<Record<HistoryTab, boolean>>({
+  all: false,
+  failed: false,
+  ended: false
+});
+const loadingMoreHistory = ref(false);
+
 const failedDeployments = computed(() => {
   const local = deployments.value.filter((d) => (d.status || "").toLowerCase() === "failed");
-  if (!needsFailedSupplement.value) return local;
-  const extra = (failedDepsQuery.data.value?.items || []).filter((d) => (d.status || "").toLowerCase() === "failed");
-  return mergeExtraDeployments(local, extra);
+  const base = !needsFailedSupplement.value
+    ? local
+    : mergeExtraDeployments(
+        local,
+        (failedDepsQuery.data.value?.items || []).filter((d) => (d.status || "").toLowerCase() === "failed")
+      );
+  return mergeExtraDeployments(base, extraHistoryByTab.failed);
 });
 const endedDeployments = computed(() => {
   const local = deployments.value.filter((d) => !isActiveStatus(d.status));
-  if (!needsEndedSupplement.value) return local;
-  const extra = (endedDepsQuery.data.value?.items || []).filter((d) => !isActiveStatus(d.status));
-  return mergeExtraDeployments(local, extra);
+  const base = !needsEndedSupplement.value
+    ? local
+    : mergeExtraDeployments(
+        local,
+        (endedDepsQuery.data.value?.items || []).filter((d) => !isActiveStatus(d.status))
+      );
+  return mergeExtraDeployments(base, extraHistoryByTab.ended);
 });
 const allTabDeployments = computed(() => {
-  if (!needsAllSupplement.value) return deployments.value;
-  return mergeExtraDeployments(deployments.value, allExtraDepsQuery.data.value?.items ?? []);
+  const base = !needsAllSupplement.value
+    ? deployments.value
+    : mergeExtraDeployments(deployments.value, allExtraDepsQuery.data.value?.items ?? []);
+  return mergeExtraDeployments(base, extraHistoryByTab.all);
 });
 const tabSupplementPending = computed(() =>
   (statusFilter.value === "failed" && needsFailedSupplement.value && failedDepsQuery.isPending.value) ||
@@ -474,11 +503,68 @@ const filteredDeployments = computed(() => {
   if (!q) return base;
   return base.filter((d) => `${d.model_name} ${d.recipe_name} ${displayNode(d)} ${d.id}`.toLowerCase().includes(q));
 });
-const unfilteredCurrentTabCount = computed(() => {
-  if (statusFilter.value === "active") return Math.max(totalRunningCount.value, activeDeployments.value.length) + remoteModels.value.length;
+const loadedCurrentTabLocalCount = computed(() => {
+  if (statusFilter.value === "active") return activeDeployments.value.length;
+  if (statusFilter.value === "failed") return failedDeployments.value.length;
+  if (statusFilter.value === "ended") return endedDeployments.value.length;
+  return allTabDeployments.value.length;
+});
+const unfilteredCurrentTabLocalTotal = computed(() => {
+  if (statusFilter.value === "active") return Math.max(totalRunningCount.value, activeDeployments.value.length);
   if (statusFilter.value === "failed") return Math.max(totalFailedCount.value, failedDeployments.value.length);
   if (statusFilter.value === "ended") return Math.max(totalEndedCount.value, endedDeployments.value.length);
-  return Math.max(totalAllCount.value, allTabDeployments.value.length) + remoteModels.value.length;
+  return Math.max(totalAllCount.value, allTabDeployments.value.length);
+});
+const hasMoreUnloadedHistory = computed(
+  () => unfilteredCurrentTabLocalTotal.value > loadedCurrentTabLocalCount.value
+);
+const unloadedHistoryCount = computed(() =>
+  Math.max(0, unfilteredCurrentTabLocalTotal.value - loadedCurrentTabLocalCount.value)
+);
+const canLoadMoreHistory = computed(() => {
+  if (statusFilter.value === "active") return false;
+  return hasMoreUnloadedHistory.value && !extraHistoryExhausted[statusFilter.value];
+});
+
+async function loadMoreHistory(): Promise<void> {
+  if (loadingMoreHistory.value || statusFilter.value === "active") return;
+  const tab: HistoryTab = statusFilter.value;
+  if (extraHistoryExhausted[tab] || !hasMoreUnloadedHistory.value) return;
+  loadingMoreHistory.value = true;
+  try {
+    const pageLimit = 200;
+    const offset = extraHistoryNextOffset[tab];
+    const params = new URLSearchParams({ limit: String(pageLimit), offset: String(offset) });
+    if (tab !== "all") params.set("status", tab);
+    const res = await apiFetch<components["schemas"]["DeploymentListResponse"]>(
+      `/api/recipes/deployments?${params.toString()}`
+    );
+    const fetched = res.items ?? [];
+    if (fetched.length > 0) {
+      extraHistoryByTab[tab] = mergeExtraDeployments(extraHistoryByTab[tab], fetched);
+      extraHistoryNextOffset[tab] = offset + fetched.length;
+    }
+    if (fetched.length < pageLimit) {
+      extraHistoryExhausted[tab] = true;
+    }
+  } catch (err) {
+    ui.notify("error", "加载更多历史部署失败", err instanceof Error ? err.message : "");
+  } finally {
+    loadingMoreHistory.value = false;
+  }
+}
+
+const unfilteredCurrentTabCount = computed(() => {
+  if (statusFilter.value === "active") return unfilteredCurrentTabLocalTotal.value + remoteModels.value.length;
+  if (statusFilter.value === "failed") return unfilteredCurrentTabLocalTotal.value;
+  if (statusFilter.value === "ended") return unfilteredCurrentTabLocalTotal.value;
+  return unfilteredCurrentTabLocalTotal.value + remoteModels.value.length;
+});
+const loadedCurrentTabCount = computed(() => {
+  if (statusFilter.value === "active" || statusFilter.value === "all") {
+    return loadedCurrentTabLocalCount.value + remoteModels.value.length;
+  }
+  return loadedCurrentTabLocalCount.value;
 });
 
 const deploymentsEmptyState = computed(() => {
@@ -487,13 +573,27 @@ const deploymentsEmptyState = computed(() => {
     searchQuery: debouncedSearch.value,
     hasRemoteNodes: hasRemoteNodes.value,
     runningCount: Math.max(totalRunningCount.value, activeDeployments.value.length) + remoteModels.value.length,
-    currentTabUnfilteredCount: unfilteredCurrentTabCount.value
+    currentTabUnfilteredCount: unfilteredCurrentTabCount.value,
+    loadedCurrentTabCount: loadedCurrentTabCount.value,
+    canLoadMoreHistory: canLoadMoreHistory.value
   };
   if (typeof resolveDeploymentsEmptyState === "function") {
     return resolveDeploymentsEmptyState(input);
   }
   const cleanSearch = input.searchQuery.trim();
   if (cleanSearch) {
+    if (input.loadedCurrentTabCount < input.currentTabUnfilteredCount) {
+      return {
+        isFilteredEmpty: true,
+        isPartialHistoryScope: true,
+        title: `当前已加载的 ${input.loadedCurrentTabCount} 条历史中无匹配`,
+        description: `仅在当前已加载的 ${input.loadedCurrentTabCount} 条记录中搜索「${cleanSearch}」未命中（全库共 ${input.currentTabUnfilteredCount} 条，另有 ${input.currentTabUnfilteredCount - input.loadedCurrentTabCount} 条更早历史尚未加载）。`,
+        primaryLabel: input.canLoadMoreHistory ? "继续加载更多历史" : "清空筛选条件",
+        primaryAction: (input.canLoadMoreHistory ? "load-more" : "clear-search") as "load-more" | "clear-search",
+        secondaryLabel: input.canLoadMoreHistory ? "清空筛选条件" : "前往模型配方广场",
+        secondaryAction: (input.canLoadMoreHistory ? "clear-search" : "go-recipes") as "clear-search" | "go-recipes"
+      };
+    }
     return {
       isFilteredEmpty: true,
       title: input.statusFilter === "active" ? "没有匹配的在线模型" : "没有匹配的模型部署记录",
@@ -525,6 +625,10 @@ function clearSearchFilter(): void {
 
 function handleEmptyPrimaryAction(): void {
   const act = deploymentsEmptyState.value.primaryAction;
+  if (act === "load-more") {
+    void loadMoreHistory();
+    return;
+  }
   if (act === "clear-search") {
     clearSearchFilter();
     return;
@@ -537,7 +641,12 @@ function handleEmptyPrimaryAction(): void {
 }
 
 function handleEmptySecondaryAction(): void {
-  if (deploymentsEmptyState.value.secondaryAction === "go-recipes") {
+  const act = deploymentsEmptyState.value.secondaryAction;
+  if (act === "clear-search") {
+    clearSearchFilter();
+    return;
+  }
+  if (act === "go-recipes") {
     void router.push("/recipes");
   }
 }
@@ -1408,18 +1517,34 @@ function refreshAll(): void {
         @navigate-fix="(p) => handleNavigateFix(p, dep)"
       />
 
-      <!-- 超过 12 条部署记录时启用分页条，防百条历史部署拖爆 DOM 节点与首开掉帧 -->
+      <!-- 超过 12 条部署记录或存在未加载历史时启用分页与加载更多入口，杜绝只搜前 300 条却不提示范围 -->
       <div
-        v-if="totalPages > 1"
+        v-if="totalPages > 1 || hasMoreUnloadedHistory"
         class="nexus-card deployment-pagination"
         role="navigation"
         aria-label="模型列表分页"
       >
-        <span class="text-nexus-secondary tabular-nums" aria-live="polite">
-          第 {{ safeCurrentPage }} / {{ totalPages }} 页 · 共 {{ filteredDeployments.length }} 条匹配记录<template v-if="currentTabTotalCount > filteredDeployments.length">（全库共 {{ currentTabTotalCount }} 条，已展示最近 {{ filteredDeployments.length }} 条）</template>
+        <span class="text-nexus-secondary tabular-nums" aria-live="polite" data-testid="deployments-scope-summary">
+          <template v-if="debouncedSearch.trim() && hasMoreUnloadedHistory">
+            第 {{ safeCurrentPage }} / {{ totalPages }} 页 · 仅在已加载的 {{ loadedCurrentTabLocalCount }} 条历史中匹配到 {{ filteredDeployments.length }} 条（全库共 {{ unfilteredCurrentTabLocalTotal }} 条，另有 {{ unloadedHistoryCount }} 条更早历史未加载）
+          </template>
+          <template v-else>
+            第 {{ safeCurrentPage }} / {{ totalPages }} 页 · 共 {{ filteredDeployments.length }} 条匹配记录<template v-if="currentTabTotalCount > filteredDeployments.length">（全库共 {{ currentTabTotalCount }} 条，已展示最近 {{ filteredDeployments.length }} 条）</template>
+          </template>
         </span>
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
           <button
+            v-if="canLoadMoreHistory"
+            type="button"
+            data-testid="deployments-load-more"
+            :disabled="loadingMoreHistory"
+            class="nexus-btn-secondary"
+            @click="loadMoreHistory"
+          >
+            {{ loadingMoreHistory ? "正在加载更多历史…" : `加载更多历史（剩余 ${unloadedHistoryCount} 条）` }}
+          </button>
+          <button
+            v-if="totalPages > 1"
             type="button"
             :disabled="safeCurrentPage <= 1"
             class="nexus-btn-secondary"
@@ -1429,6 +1554,7 @@ function refreshAll(): void {
             上一页
           </button>
           <button
+            v-if="totalPages > 1"
             type="button"
             :disabled="safeCurrentPage >= totalPages"
             class="nexus-btn-secondary"

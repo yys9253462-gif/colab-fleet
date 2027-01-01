@@ -24,6 +24,10 @@ export function usePlaygroundKey(
     safeSession.removeItem(MANUAL);
   }
 
+  function clearDeploymentKeyDraft() {
+    incoming.value = null;
+  }
+
   /** 运行模式切换时完整清理内存中的手填密钥、一次性入场密钥与已失效快照记录，杜绝跨模式串用 */
   function resetForModeSwitch() {
     useDeploymentKey();
@@ -44,7 +48,25 @@ export function usePlaygroundKey(
   watch([model, tab], ([name, active]) => {
     const draft = incoming.value;
     if (draft && (draft.model !== name || draft.tab !== active)) incoming.value = null;
-  });
+  }, { flush: "sync" });
+
+  // 当同名模型切换精确部署实例或主动解除实例锁定时，立即清除旧的一次性入场草稿，杜绝继续沿用上一实例编号或密钥。
+  if (targetDeploymentId) {
+    watch(
+      targetDeploymentId,
+      (nextId, prevId) => {
+        const cleanNext = (nextId || "").trim();
+        const cleanPrev = (prevId || "").trim();
+        if (cleanNext === cleanPrev) return;
+        const draft = incoming.value;
+        if (!draft) return;
+        if (!cleanNext || draft.id !== cleanNext) {
+          incoming.value = null;
+        }
+      },
+      { flush: "sync" }
+    );
+  }
   // 一次性明文只覆盖跳转到列表首次拉回之间的空档。后续保留部署编号以跟随拆分，
   // 即使停服导致整条记录消失，也不能把旧密钥从草稿里恢复。
   watch(() => {
@@ -88,8 +110,17 @@ export function usePlaygroundKey(
   const deploymentKey = computed(() => {
     const name = model.value;
     if (!name) return "";
-    const draft = incoming.value?.model === name && incoming.value.tab === tab.value ? incoming.value : null;
-    const pinnedId = (draft?.id || targetDeploymentId?.value || "").trim();
+    const explicitId = (targetDeploymentId?.value || "").trim();
+    const rawDraft =
+      incoming.value?.model === name && incoming.value.tab === tab.value
+        ? incoming.value
+        : null;
+    // 明确当前用户指定的部署编号优先，旧一次性草稿仅在模型、模态及实例编号一致时才可补齐
+    const draft =
+      rawDraft && (!explicitId || rawDraft.id === explicitId)
+        ? rawDraft
+        : null;
+    const pinnedId = explicitId || (draft?.id || "").trim();
     const current = compatible.value.find(dep => {
       if (dep.model_name.trim() !== name || (pinnedId && dep.id !== pinnedId)) return false;
       const access = dep.gateway_access;
@@ -123,6 +154,7 @@ export function usePlaygroundKey(
   }
   return {
     apiKeyInput,
+    clearDeploymentKeyDraft,
     invalidateKey,
     receiveDeploymentKey,
     resetForModeSwitch,

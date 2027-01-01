@@ -7,20 +7,21 @@ L4_BASE_REPO = (os.environ.get("NEXUS_MM_BASE_REPO") or "").strip()
 
 
 def _parse_default_guidance_scale(raw: Optional[str] = None) -> Optional[float]:
-    val = (L4_DEFAULT_GUIDANCE_SCALE if raw is None else raw).strip()
-    if not val:
-        return None
-    try:
-        num = float(val)
-    except ValueError:
-        return None
-    return num if 0.0 <= num <= 30.0 else None
+    import math
+    if raw is None:
+        base_raw = globals().get("L4_DEFAULT_GUIDANCE_SCALE") or ""
+        val = (str(base_raw) if str(base_raw).strip() else (os.environ.get("NEXUS_MM_DEFAULT_GUIDANCE_SCALE") or "")).strip()
+    else:
+        val = str(raw).strip()
+    if not val: return None
+    try: num = float(val)
+    except ValueError: return None
+    return num if (math.isfinite(num) and 0.0 <= num <= 30.0) else None
 
 
 def _detect_gpu_cc_and_free_gb(torch_mod: Any) -> Tuple[int, float]:
     cc_major, free_gb = 0, 0.0
-    if torch_mod is None:
-        return cc_major, free_gb
+    if torch_mod is None: return cc_major, free_gb
     try:
         if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
             cc_major = int(torch_mod.cuda.get_device_capability(0)[0])
@@ -34,32 +35,53 @@ def _assert_image_hardware_compat(quant_tag: str, repo_id: str, cc_major: int) -
     """硬件架构前置护栏：NVFP4 严禁低于 sm_100，FP8 量化严禁低于 sm_80（如 T4/V100）。"""
     sig = f"{quant_tag or ''} {repo_id or ''}".lower()
     if "nvfp4" in sig and 0 < cc_major < 10:
-        raise RuntimeError(
-            f"[星穹多模态] 硬件架构拦截：当前 GPU 算力 sm_{cc_major}x 非 Blackwell（sm_100+），"
-            "禁止加载 NVFP4 量化生图模型（L4 请改选 INT8-ConvRot / FP8 / GGUF 档位）"
-        )
+        raise RuntimeError(f"[星穹多模态] 硬件架构拦截：当前 GPU 算力 sm_{cc_major}x 非 Blackwell（sm_100+），禁止加载 NVFP4 量化生图模型（L4 请改选 INT8-ConvRot / FP8 / GGUF 档位）")
     if "fp8" in (quant_tag or "").lower() and 0 < cc_major < 8:
-        raise RuntimeError(
-            f"[星穹多模态] 硬件架构拦截：当前 GPU 算力 sm_{cc_major}x 低于 sm_80（T4/V100 不支持 FP8 硬件加速），"
-            "请改选 BF16/FP16 或 GGUF 量化档位"
-        )
+        raise RuntimeError(f"[星穹多模态] 硬件架构拦截：当前 GPU 算力 sm_{cc_major}x 低于 sm_80（T4/V100 不支持 FP8 硬件加速），请改选 BF16/FP16 或 GGUF 量化档位")
 
 
 def _resolve_local_lora_source(model_dir: str, lora_repo: str, lora_weight: str) -> Tuple[str, Optional[str]]:
-    """优先从启动期预下载落盘的 $MODEL_DIR/_aux_lora 读取 LoRA，彻底避开清除 HF_TOKEN 后 401。"""
-    if model_dir:
-        local_dir = Path(model_dir) / "_aux_lora"
-        if local_dir.is_dir():
-            if lora_weight and (local_dir / lora_weight).is_file():
-                return str(local_dir), lora_weight
-            st_files = sorted(p.relative_to(local_dir).as_posix() for p in local_dir.rglob("*.safetensors") if p.is_file())
-            if st_files:
-                if lora_weight:
-                    for fn in st_files:
-                        if fn.endswith(lora_weight) or Path(fn).name == Path(lora_weight).name:
-                            return str(local_dir), fn
-                return str(local_dir), st_files[0]
-    return lora_repo, (lora_weight or None)
+    """按仓库身份隔离目录优先读取预下载 LoRA 并核验元信息，严防换仓同名权重误用旧仓或显式缺件误落其他权重。"""
+    import hashlib, re
+    repo, weight = (lora_repo or "").strip(), (lora_weight or "").strip()
+    if model_dir and repo:
+        local_root = Path(model_dir) / "_aux_lora"
+        if local_root.is_dir():
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo).strip("_")[:80] or "lora"
+            scoped_dir = local_root / f"{slug}__{hashlib.sha256(repo.lower().encode('utf-8')).hexdigest()[:12]}"
+            def _meta_repo(d: Path) -> str:
+                mp = d / ".nexus_lora_meta.json"
+                if mp.is_file() and not mp.is_symlink():
+                    try: return str(json.loads(mp.read_text(encoding="utf-8")).get("repo_id") or "").strip()
+                    except Exception: pass
+                return ""
+            if scoped_dir.is_dir():
+                mrepo = _meta_repo(scoped_dir)
+                if not mrepo or mrepo.lower() == repo.lower():
+                    if weight:
+                        if (scoped_dir / weight).is_file() and not (scoped_dir / weight).is_symlink(): return str(scoped_dir), weight
+                        for p in sorted(scoped_dir.rglob("*.safetensors")):
+                            if p.is_file() and not p.is_symlink():
+                                rel = p.relative_to(scoped_dir).as_posix()
+                                if rel == weight or rel.endswith("/" + weight): return str(scoped_dir), rel
+                        return repo, weight
+                    mp = scoped_dir / ".nexus_lora_meta.json"
+                    sel_w = ""
+                    if mp.is_file() and not mp.is_symlink():
+                        try: sel_w = str(json.loads(mp.read_text(encoding="utf-8")).get("selected_weight") or "").strip()
+                        except Exception: pass
+                    if sel_w and (scoped_dir / sel_w).is_file() and not (scoped_dir / sel_w).is_symlink(): return str(scoped_dir), sel_w
+                    st_files = sorted(p.relative_to(scoped_dir).as_posix() for p in scoped_dir.rglob("*.safetensors") if p.is_file() and not p.is_symlink())
+                    if st_files: return str(scoped_dir), st_files[0]
+                return repo, (weight or None)
+            has_scoped = any(c.is_dir() and (c / ".nexus_lora_meta.json").is_file() for c in local_root.iterdir())
+            root_mr = _meta_repo(local_root)
+            if not has_scoped and (not root_mr or root_mr.lower() == repo.lower()):
+                if weight:
+                    return (str(local_root), weight) if ((local_root / weight).is_file() and not (local_root / weight).is_symlink()) else (repo, weight)
+                flat_st = sorted(p.name for p in local_root.glob("*.safetensors") if p.is_file() and not p.is_symlink())
+                if flat_st: return str(local_root), flat_st[0]
+    return repo, (weight or None)
 
 
 def _resolve_local_base_source(model_dir: str, base_repo: str) -> str:

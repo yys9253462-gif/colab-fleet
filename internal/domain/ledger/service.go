@@ -145,12 +145,13 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	startDate, endDate := startDay.Format(time.DateOnly), endDay.Format(time.DateOnly)
 
 	out := LedgerSummaryOut{
-		Mode:       mode,
-		Days:       days,
-		DailyCurve: make([]DailyCurvePoint, 0, days),
-		ByAccount:  make([]AccountSpendStat, 0),
-		ByGPU:      make([]GPUSpendStat, 0),
-		CheckedAt:  now.Format("2006-01-02T15:04:05Z"),
+		Mode:           mode,
+		Days:           days,
+		DailyCurve:     make([]DailyCurvePoint, 0, days),
+		ByAccount:      make([]AccountSpendStat, 0),
+		FilterAccounts: make([]AccountFilterOption, 0),
+		ByGPU:          make([]GPUSpendStat, 0),
+		CheckedAt:      now.Format("2006-01-02T15:04:05Z"),
 	}
 
 	// 1. 严格分口径统计 live 与 simulation 各自历史总消耗（排除手动余额校准调节项，绝不混算）。
@@ -283,6 +284,45 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		)
 		if err != nil {
 			return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
+		}
+
+		// 3b. 独立查询当前窗口内全部可筛选账号列表（包含仅有 balance_adjustment_cu != 0 余额调整流水的账号与仍有历史流水的已删除账号），
+		// 严格与账本明细查询口径一致，绝不污染 ByAccount 消费统计与消费总额。
+		filterOrderSQL := `ORDER BY f.entries DESC, f.account_key ASC`
+		if s.store.Dialect == db.DialectPostgres {
+			filterOrderSQL = `ORDER BY f.entries DESC, f.account_key COLLATE "C" ASC`
+		}
+		err = querySummaryRows(
+			ctx,
+			tx,
+			`WITH acct_filter AS (
+				SELECT account_id AS account_key,
+				       COUNT(*) AS entries,
+				       SUM(CASE WHEN balance_adjustment_cu = 0 THEN 1 ELSE 0 END) AS consumption_entries,
+				       SUM(CASE WHEN balance_adjustment_cu <> 0 THEN 1 ELSE 0 END) AS adjustment_entries
+				FROM ledger_records
+				WHERE mode = ? AND `+utcTimelineWindowSQL+` AND account_id IS NOT NULL AND account_id <> ''
+				GROUP BY account_id
+			)
+			SELECT f.account_key,
+			       COALESCE(NULLIF(a.alias, ''),
+			           (SELECT h.account_alias FROM ledger_records h
+			            WHERE h.account_id = f.account_key AND h.mode = ? AND (`+hTimelineKey+`) < ? AND h.account_alias <> ''
+			            `+aliasOrderSQL+`), ''),
+			       f.entries, f.consumption_entries, f.adjustment_entries
+			FROM acct_filter f LEFT JOIN accounts a ON a.id = f.account_key
+			`+filterOrderSQL,
+			func(rows *sql.Rows) error {
+				var opt AccountFilterOption
+				if scanErr := rows.Scan(&opt.AccountID, &opt.AccountAlias, &opt.RecordsCount, &opt.ConsumptionRecords, &opt.AdjustmentRecords); scanErr != nil {
+					return scanErr
+				}
+				out.FilterAccounts = append(out.FilterAccounts, opt)
+				return nil
+			}, mode, startDate, endDate, mode, endDate,
+		)
+		if err != nil {
+			return LedgerSummaryOut{}, fmt.Errorf("查询账本可筛选账号清单失败: %w", err)
 		}
 
 		// 4. 按显卡分布，已关联显卡的停机估算冲回直接按原卡型计入。
@@ -418,22 +458,26 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 				if dKey == todayPrefix {
 					out.TodayOfficialConsumedCU = offByDay[dKey]
 					out.TodayEstimatedConsumedCU = estByDay[dKey]
-					out.TodayIncludesEstimate = math.Abs(estByDay[dKey]) > 0.00005
+					out.TodayIncludesEstimate = math.Abs(estByDay[dKey]) > 1e-9
 				}
 			}
 		}
 	}
 
-	// 5. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
+	// 5. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源），
+	// 并同步输出已知/未知余额账号计数及部分余额标记，避免将混合池已知部分合计误表现为完整全池余额。
 	balances, err := ReadAccountBalances(ctx, tx, now, "")
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询全池有效算力余额失败: %w", err)
 	}
-	totalPoolCU, dispatchableCU := SummarizeAccountBalances(balances)
+	balSummary := SummarizeAccountBalancesDetailed(balances)
 	// 保留四位小数精度，彻底避免 0.001 CU 等合法微额余额被提前两位舍入抹零误判耗尽。
-	out.TotalCUBalance = RoundFloat(totalPoolCU, 4)
+	out.TotalCUBalance = RoundFloat(balSummary.TotalCU, 4)
 	out.TotalCURemaining = out.TotalCUBalance
-	out.DispatchableCURemaining = RoundFloat(dispatchableCU, 4)
+	out.DispatchableCURemaining = RoundFloat(balSummary.DispatchableCU, 4)
+	out.BalancePartial = balSummary.BalancePartial
+	out.KnownBalanceAccounts = balSummary.KnownBalanceAccounts
+	out.UnknownBalanceAccounts = balSummary.UnknownBalanceAccounts
 
 	// 6. 查询当前口径四层统一续航指标（决策 2 方案 A）：
 	// 保留全池实际总燃速展示不变；续航主数字采用最快断卡最短板（min_active_account_runway_hours），
@@ -663,7 +707,7 @@ func (s *Service) populateSummaryWindowPrecise(
 				if isLive {
 					out.TodayOfficialConsumedCU = rounded.OfficialConsumedCU
 					out.TodayEstimatedConsumedCU = rounded.EstimatedConsumedCU
-					out.TodayIncludesEstimate = math.Abs(rounded.EstimatedConsumedCU) > 0.00005
+					out.TodayIncludesEstimate = math.Abs(rounded.EstimatedConsumedCU) > 1e-9
 				}
 			}
 		} else {
@@ -671,8 +715,43 @@ func (s *Service) populateSummaryWindowPrecise(
 		}
 	}
 
-	// 2. 补齐账号别名（优先当前账号表，已删除账号回退到窗口终点前最新一条非空历史别名）
-	if len(accMap) > 0 {
+	// 2. 独立聚合当前窗口内全部可筛选账号（包含仅余额调整流水的账号与已删除账号），与账号消耗分布共用实时/历史别名补齐。
+	filterAccMap := make(map[string]*AccountFilterOption)
+	if err := querySummaryRows(
+		ctx,
+		tx,
+		`SELECT account_id, balance_adjustment_cu, created_at
+		 FROM ledger_records
+		 WHERE mode = ? AND account_id IS NOT NULL AND account_id <> ''
+		   AND ((`+utcTimelineWindowSQL+`) OR `+utcTimelineIsNonCanonicalSQL+`)`,
+		func(rows *sql.Rows) error {
+			var accID, stamp string
+			var balAdj float64
+			if scanErr := rows.Scan(&accID, &balAdj, &stamp); scanErr != nil {
+				return scanErr
+			}
+			if _, ok := inUTCTimelineWindow(stamp, startDay, endDay); !ok {
+				return nil
+			}
+			opt := filterAccMap[accID]
+			if opt == nil {
+				opt = &AccountFilterOption{AccountID: accID}
+				filterAccMap[accID] = opt
+			}
+			opt.RecordsCount++
+			if balAdj != 0 {
+				opt.AdjustmentRecords++
+			} else {
+				opt.ConsumptionRecords++
+			}
+			return nil
+		}, mode, startDate, endDate,
+	); err != nil {
+		return fmt.Errorf("查询账本可筛选账号清单失败: %w", err)
+	}
+
+	// 补齐账号别名（优先当前账号表，已删除账号回退到窗口终点前最新一条非空历史别名）
+	if len(accMap) > 0 || len(filterAccMap) > 0 {
 		liveAliases := make(map[string]string)
 		if err := querySummaryRows(ctx, tx, `SELECT id, alias FROM accounts`, func(rows *sql.Rows) error {
 			var id, alias string
@@ -696,6 +775,13 @@ func (s *Service) populateSummaryWindowPrecise(
 				ast.AccountAlias = alias
 			} else {
 				missingAliasIDs[ak.accountID] = struct{}{}
+			}
+		}
+		for accID, opt := range filterAccMap {
+			if alias := liveAliases[accID]; alias != "" {
+				opt.AccountAlias = alias
+			} else {
+				missingAliasIDs[accID] = struct{}{}
 			}
 		}
 		if len(missingAliasIDs) > 0 {
@@ -736,6 +822,13 @@ func (s *Service) populateSummaryWindowPrecise(
 					}
 				}
 			}
+			for accID, opt := range filterAccMap {
+				if opt.AccountAlias == "" {
+					if cand, ok := bestAlias[accID]; ok {
+						opt.AccountAlias = cand.alias
+					}
+				}
+			}
 		}
 
 		for _, ast := range accMap {
@@ -750,6 +843,16 @@ func (s *Service) populateSummaryWindowPrecise(
 				return c
 			}
 			return cmp.Compare(a.AccountAlias, b.AccountAlias)
+		})
+
+		for _, opt := range filterAccMap {
+			out.FilterAccounts = append(out.FilterAccounts, *opt)
+		}
+		slices.SortFunc(out.FilterAccounts, func(a, b AccountFilterOption) int {
+			if c := cmp.Compare(b.RecordsCount, a.RecordsCount); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.AccountID, b.AccountID)
 		})
 	}
 
@@ -1000,6 +1103,9 @@ func (s *Service) listRecordsWithMaxLimit(
 			r.NodeID = &v
 		}
 		r.AccountingCategory, _ = classifyLedgerRecord(r.Mode, r.Note, r.BalanceAdjustmentCU)
+		if canonicalUTC, ok := NormalizeLedgerTimestampUTC(r.CreatedAt); ok {
+			r.CreatedAtUTC = canonicalUTC
+		}
 		items = append(items, r)
 	}
 	return items, total, rows.Err()
@@ -1362,6 +1468,9 @@ func (s *Service) ListAuditLogs(
 		}
 		a.Metadata = make(map[string]any)
 		_ = json.Unmarshal([]byte(metaRaw), &a.Metadata)
+		if canonicalUTC, ok := NormalizeLedgerTimestampUTC(a.CreatedAt); ok {
+			a.CreatedAtUTC = canonicalUTC
+		}
 		items = append(items, a)
 	}
 	if err := rows.Err(); err != nil {

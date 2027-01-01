@@ -404,6 +404,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 		activeLiveRaceChecked := false
 		activeLiveRace := false
 		deferredRaceAdoption := 0
+		deferredBillableRaceAdoption := 0
 
 		remoteEndpoints := make(map[string]bool, len(assignments))
 		for _, rt := range assignments {
@@ -540,6 +541,9 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 				}
 				if activeLiveRace {
 					deferredRaceAdoption++
+					if !colab.IsCPUAccelerator(rt.Accelerator) {
+						deferredBillableRaceAdoption++
+					}
 					continue
 				}
 				nodeID := "node-colab-" + uuid.NewString()[:10]
@@ -619,7 +623,8 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 
 		// 余额对齐与真实降幅 > 0.005 CU 自动记账（前缀「谷歌官方账单余额同步实扣」）。
 		// 扣费与审计必须使用同一个余额采样时刻。会话清单可能在数秒后才返回。
-		loggedConsumed, err = reconcileSampledCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now, receivedAt, remoteEndpoints)
+		// 若本轮因活跃抢卡延后纳管了可计费云端新卡，余额下降同样保守落余额调整，绝不错摊给存量单卡。
+		loggedConsumed, err = reconcileSampledCUBalanceWithGuardTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now, receivedAt, remoteEndpoints, deferredBillableRaceAdoption > 0)
 		if err != nil {
 			return err
 		}

@@ -110,6 +110,14 @@ def _prepare_comfy_model_links(model_dir: str, link_root: Path) -> Path:
     root = Path(model_dir)
     if not root.is_dir():
         return link_root
+    active_lora_sub = ""
+    cfg_lora_repo = (globals().get("L4_LORA_REPO") or os.environ.get("NEXUS_MM_LORA_REPO") or "").strip()
+    if cfg_lora_repo:
+        import hashlib, re
+        _ls = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg_lora_repo).strip("_")[:80] or "lora"
+        _lh = hashlib.sha256(cfg_lora_repo.lower().encode("utf-8")).hexdigest()[:12]
+        if (root / "_aux_lora" / f"{_ls}__{_lh}").is_dir():
+            active_lora_sub = f"{_ls}__{_lh}"
     for path in sorted(root.rglob("*.safetensors")):
         if not path.is_file():
             continue
@@ -117,7 +125,9 @@ def _prepare_comfy_model_links(model_dir: str, link_root: Path) -> Path:
         if any(p.startswith(".") for p in parts) or (parts and parts[0] == "_aux_base"):
             continue
         from_aux_lora = bool(parts and parts[0] == "_aux_lora")
-        eff = parts[2:] if (len(parts) >= 3 and parts[0] == "_aux_repos") else (parts[1:] if from_aux_lora else parts)
+        if from_aux_lora and active_lora_sub and (len(parts) < 3 or parts[1] != active_lora_sub):
+            continue
+        eff = parts[2:] if (len(parts) >= 3 and parts[0] == "_aux_repos") else (parts[2:] if (from_aux_lora and active_lora_sub) else (parts[1:] if from_aux_lora else parts))
         dst = link_root / _classify_comfy_weight_category(eff, from_aux_lora=from_aux_lora) / path.name
         if dst.exists() or dst.is_symlink():
             continue

@@ -237,7 +237,46 @@ function toJsSafeJson(value: unknown, indent = 2): string {
     .replace(/</g, "\\u003c");
 }
 
+const UNSUPPORTED_ASR_FILENAME_RE = /[\u0000-\u001f\u007f"'\\;$`@<,]/g;
+
+/** 校验转写示例本地录音文件名：保留全部安全规则，发现不受支持字符时明确提示，绝不静默改写为另一文件名 */
+function validateTranscriptionFileName(raw: string): {
+  fileName: string;
+  unsupported: boolean;
+  warning: string;
+  invalidChars: string[];
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { fileName: "sample.wav", unsupported: false, warning: "", invalidChars: [] };
+  }
+  const matches = trimmed.match(UNSUPPORTED_ASR_FILENAME_RE);
+  if (!matches) {
+    return { fileName: trimmed, unsupported: false, warning: "", invalidChars: [] };
+  }
+  const uniqueChars = Array.from(
+    new Set(
+      matches.map((ch) => {
+        const code = ch.charCodeAt(0);
+        if (code < 0x20 || code === 0x7f) return `控制字符(0x${code.toString(16).padStart(2, "0")})`;
+        return ch;
+      })
+    )
+  );
+  return {
+    fileName: "",
+    unsupported: true,
+    invalidChars: uniqueChars,
+    warning: `当前本地录音文件名包含示例模板不支持的特殊字符（${uniqueChars.join("、")}），未静默改写文件名；请重命名本地录音文件或调整输入，避免包含单双引号、反斜杠、逗号（,）、控制字符或命令特殊符号（; $ \` @ <）。`
+  };
+}
+
 const sanitizedUrlInfo = computed(() => sanitizeBaseUrl(baseUrlInput.value));
+const transcriptionFileInfo = computed(() =>
+  modality.value === "transcription"
+    ? validateTranscriptionFileName(promptInput.value)
+    : { fileName: "sample.wav", unsupported: false, warning: "", invalidChars: [] as string[] }
+);
 
 const effectiveModel = computed(() => {
   const clean = modelInput.value.replace(/[\u0000-\u001f\u007f]/g, "").trim();
@@ -279,9 +318,18 @@ const generatedCode = computed(() => {
   const url = endpointUrl.value;
   const payload = payloadObj.value;
 
-  // 语音转写（ASR）专用 multipart/form-data 三语言模板（全链路严格防注入转义，并剥离 curl --form 语法特殊字符 @ < ,）
+  // 语音转写（ASR）专用 multipart/form-data 三语言模板（发现不支持的文件名字符时明确提示，绝不静默改写为错误文件名）
   if (mod === "transcription") {
-    const safeFileName = effectivePrompt.value.replace(/[\u0000-\u001f\u007f"'\\;$`@<,]/g, "").trim() || "sample.wav";
+    const fileInfo = transcriptionFileInfo.value;
+    if (fileInfo.unsupported) {
+      const commentPrefix = lang === "javascript" ? "//" : "#";
+      return [
+        `${commentPrefix} 提示：当前填写的本地录音文件名包含示例模板不支持的安全敏感字符（${fileInfo.invalidChars.join("、")}）。`,
+        `${commentPrefix} 为避免静默改写导致本地读取不到文件，此处暂不生成改写后的上传示例。`,
+        `${commentPrefix} 请将本地录音重命名（移除单双引号、反斜杠、逗号与 ; $ \` @ < 及控制字符）并修改上方文件名后，再复制运行。`
+      ].join("\n");
+    }
+    const safeFileName = fileInfo.fileName.replace(/[\u0000-\u001f\u007f"'\\;$`@<,]/g, "").trim() || "sample.wav";
     const model = effectiveModel.value;
     if (lang === "powershell") return powerShellRequest(url, SAFE_API_KEY_PLACEHOLDER,
       { model, response_format: asrResponseFormat.value }, undefined, safeFileName);
@@ -628,6 +676,16 @@ const highlightLang = computed(() =>
         </div>
       </div>
 
+      <div
+        v-if="modality === 'transcription' && transcriptionFileInfo.warning"
+        role="alert"
+        data-testid="asr-filename-warning"
+        class="flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-800 dark:text-amber-200"
+      >
+        <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+        <span>{{ transcriptionFileInfo.warning }}</span>
+      </div>
+
       <!-- 三语言代码预览终端（亮色柔化外框，深色画布护对比度） -->
       <div class="gateway-example-code">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2">
@@ -660,12 +718,19 @@ const highlightLang = computed(() =>
               {{ wrapLines ? "取消折行" : "自动折行" }}
             </button>
             <CopyButton
+              v-if="!(modality === 'transcription' && transcriptionFileInfo.unsupported)"
               :text="generatedCode"
               label="复制完整代码"
               toast-target="调试代码"
               variant="dark"
               size="xs"
             />
+            <span
+              v-else
+              class="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-300"
+            >
+              请先修正文件名
+            </span>
           </div>
         </div>
         <div class="max-h-72 w-full overflow-x-auto overflow-y-auto p-3.5">

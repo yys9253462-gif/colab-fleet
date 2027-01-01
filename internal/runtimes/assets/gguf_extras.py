@@ -52,9 +52,30 @@ def select_mmproj_file(repo_files, preferred_quant="", file_sizes=None):
     cands.sort(key=lambda it: (it[1] if it[1] > 0 else (1 << 60), len(it[0]), it[0].lower()))
     return next((p for tag in order for p, _ in cands if _ext_match_tag(p[:-5], tag)), cands[0][0])
 
-def has_builtin_qwen4_ud35_mtp(repo_id, preferred_quant="", repo_files=None):
-    """判断主模型是否为已原生内置 blk.40 MTP 的 Qwen4-35B-A3B Dynamic v3.5（UD-*）量化权重。"""
+_EXT_QUANT_RE = _ext_re.compile(r"(?:^|[/_.-])((?:ud[-_])?(?:i?q\d+_[a-z0-9_]+|bf16|f16|fp16|q8_0|q4_0))(?:$|[/_.-])", _ext_re.IGNORECASE)
+
+def extract_effective_quant(selected_files, entry_file="", fallback_quant=""):
+    """从实际选中的主权重路径解析真实生效量化档位，避免自动回退后辅助选择仍沿用原请求档位。"""
+    cands = [str(f or "").strip().replace("\\", "/") for f in ([entry_file] if entry_file else []) + list(selected_files or ()) if f]
+    for f in cands:
+        if (m := _EXT_QUANT_RE.search(f)):
+            return m.group(1)
+    return (fallback_quant or "").strip()
+
+def has_builtin_qwen4_ud35_mtp(repo_id, preferred_quant="", repo_files=None, selected_files=None, entry_file=""):
+    """基于实际选中的主权重（优先于请求档位）判断是否为已原生内置 blk.40 MTP 的 Qwen4-35B-A3B Dynamic v3.5（UD-*）。"""
     rid = (repo_id or "").strip().lower()
+    sel = [str(f or "").strip().replace("\\", "/") for f in (selected_files or ()) if f]
+    if entry_file:
+        ef = str(entry_file).strip().replace("\\", "/")
+        if ef and ef not in sel:
+            sel.insert(0, ef)
+    if sel:
+        is_q4 = ("qwen4-35b-a3b" in rid) or any("qwen4-35b-a3b" in f.lower() for f in sel)
+        if not is_q4:
+            return False
+        # 严格以实际选中的主权重路径为准，避免同仓其他未选中变体干扰判定
+        return any(bool(_ext_re.search(r"(?:^|[/_.-])ud-", f.lower())) for f in sel)
     q = (preferred_quant or "").strip().lower()
     files = [str(f or "").strip().replace("\\", "/") for f in (repo_files or ())]
     is_q4 = ("qwen4-35b-a3b" in rid) or any("qwen4-35b-a3b" in f.lower() for f in files)
@@ -64,13 +85,19 @@ def has_builtin_qwen4_ud35_mtp(repo_id, preferred_quant="", repo_files=None):
         return True
     if not q:
         return False
-    # 兼容未写 UD- 前缀但同仓实际仅以 UD-<quant> 提供的 Dynamic v3.5 档位，同时排除显式非 UD 同名权重
     has_ud_match = any(f.lower().endswith(".gguf") and _ext_match_tag(f[:-5], f"ud-{q}") for f in files)
     has_plain_match = any(f.lower().endswith(".gguf") and _ext_match_tag(f[:-5], q) and not _ext_re.search(r"(?:^|[/_-])ud-", f.lower()) for f in files)
     return has_ud_match and not has_plain_match
 
-def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selector):
-    """根据环境变量场景开关统一决定配套草稿权重（dflash/mtp）与视觉投影权重（mmproj）。"""
+def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selector, selected_files=None, entry_file=""):
+    """根据实际选中的主权重（支持回退后真实档位）与环境变量开关统一决定配套草稿权重与视觉投影权重。"""
+    eff_selected, eff_entry = list(selected_files or ()), str(entry_file or "").strip()
+    if not eff_selected and not eff_entry and callable(sel_fn := globals().get("select_gguf_files")):
+        with _ext_cl.suppress(Exception):
+            e_auto, s_auto, _ = sel_fn(repo_files, preferred_quant, file_sizes=size_map or None)
+            if e_auto and s_auto:
+                eff_entry, eff_selected = e_auto, list(s_auto)
+    eff_quant = extract_effective_quant(eff_selected, eff_entry, preferred_quant)
     spec_mode = (env.get("NEXUS_LLAMA_SPEC_MODE") or "").strip().lower()
     if not spec_mode:
         legacy = (env.get("NEXUS_LLAMA_SPEC_DFLASH") or "auto").strip().lower()
@@ -78,17 +105,17 @@ def resolve_aux_files(repo_files, preferred_quant, size_map, env, dflash_selecto
     draft_file, draft_kind = "", ""
     if (env.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip() and spec_mode not in ("off", "0", "false", "none"):
         if spec_mode in ("dflash", "auto"):
-            if (df := dflash_selector(repo_files, preferred_quant, file_sizes=size_map or None)):
+            if (df := dflash_selector(repo_files, eff_quant, file_sizes=size_map or None)):
                 draft_file, draft_kind = df, "dflash"
         if not draft_file and spec_mode == "mtp":
-            if has_builtin_qwen4_ud35_mtp(env.get("NEXUS_GGUF_REPO") or "", preferred_quant, repo_files):
+            if has_builtin_qwen4_ud35_mtp(env.get("NEXUS_GGUF_REPO") or "", eff_quant, repo_files, selected_files=eff_selected, entry_file=eff_entry):
                 print("[星穹GGUF] 检测到 Qwen4-35B-A3B Dynamic v3.5（UD-*）已原生内置 blk.40 MTP，自动跳过冗余下载外部 MTP/mtp-*.gguf，将直接使用原生内置 MTP 投机解码", flush=True)
-            elif (mf := select_mtp_draft_file(repo_files, preferred_quant, file_sizes=size_map or None)):
+            elif (mf := select_mtp_draft_file(repo_files, eff_quant, file_sizes=size_map or None)):
                 draft_file, draft_kind = mf, "mtp"
     mmproj_req = (env.get("NEXUS_LLAMA_MMPROJ") or "off").strip().lower()
     mmproj_file = ""
     if (env.get("NEXUS_GGUF_MMPROJ_PATH_FILE") or "").strip() and mmproj_req in ("on", "1", "true", "auto"):
-        mmproj_file = select_mmproj_file(repo_files, preferred_quant, file_sizes=size_map or None)
+        mmproj_file = select_mmproj_file(repo_files, eff_quant, file_sizes=size_map or None)
     return draft_file, draft_kind, mmproj_file
 
 def download_safe_lora(dl_fn, cache_root_path, lora_repo, lora_file, my_uid=None, retry_dl_fn=None):

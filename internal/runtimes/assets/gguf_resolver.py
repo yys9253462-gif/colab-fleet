@@ -12,20 +12,16 @@ DL_LOCK_NAME, LEGACY_CACHE_ROOT, DEFAULT_UNKNOWN_MIN_FREE_BYTES = ".nexus_downlo
 def _safe_resolve(path):
     try: return Path(path).resolve()
     except (OSError, RuntimeError): return None
-
 def _resolve_unknown_min_free_bytes():
     raw = (os.environ.get("NEXUS_MIN_UNKNOWN_FREE_BYTES") or "").strip()
     try: return v if raw and (v := int(raw)) > 0 else DEFAULT_UNKNOWN_MIN_FREE_BYTES
     except ValueError: return DEFAULT_UNKNOWN_MIN_FREE_BYTES
-
 def _phys_size(st):
     blk = getattr(st, "st_blocks", None)
     return min(st.st_size, blk * 512) if blk is not None else st.st_size
-
 def is_excluded(rel_path):
     low = rel_path.lower()
     return not low.endswith(".gguf") or low.endswith(".key.gguf") or any(t in low for t in ("mmproj", "imatrix", "projector", "-lora")) or bool(EXCLUDE_TOKEN_RE.search(low))
-
 def match_quant(text, tag, strict=True):
     ct = (tag or "").strip().lower()
     if not ct: return False
@@ -34,32 +30,39 @@ def match_quant(text, tag, strict=True):
 
 def select_gguf_files(repo_files, preferred_quant="", file_sizes=None):
     clean = [norm for raw in repo_files for norm in (str(raw or "").strip().replace("\\", "/"),) if norm and not norm.startswith("/") and ".." not in norm.split("/") and not is_excluded(norm)]
-    if not clean:
-        return "", [], ""
+    if not clean: return "", [], ""
     buckets, groups = {}, []
     for p in sorted(set(clean)):
         if (m := SHARD_RE.fullmatch(p)):
             base, idx, total = m.group("base"), int(m.group("idx")), int(m.group("total"))
-            b = buckets.setdefault(base.lower(), {"base": base, "total": total, "shards": {}})
-            b["shards"][idx], b["total"] = p, max(int(b["total"]), total)
+            b = buckets.setdefault(base.lower(), {"base": base, "totals": set(), "shards": {}, "dups": [], "bad": []})
+            b["totals"].add(total)
+            if total <= 0 or idx < 1 or idx > total: b["bad"].append(p)
+            elif idx in b["shards"]: b["dups"].append(idx)
+            else: b["shards"][idx] = p
         else:
-            groups.append({"group_key": p[:-5], "entry_file": p, "files": [p], "is_complete": True, "is_sharded": False, "total_bytes": int((file_sizes or {}).get(p, 0) or 0)})
+            groups.append({"group_key": p[:-5], "entry_file": p, "files": [p], "is_complete": True, "is_sharded": False, "missing": [], "total": 1, "total_bytes": int((file_sizes or {}).get(p, 0) or 0)})
     for b in buckets.values():
-        sm, tot = b["shards"], int(b["total"])
-        idxs = sorted(sm.keys())
-        files, has1 = [sm[i] for i in idxs], 1 in sm
-        groups.append({"group_key": b["base"], "entry_file": sm[1] if has1 else files[0], "files": files, "is_complete": has1 and len(files) == tot and idxs == list(range(1, tot + 1)), "is_sharded": True, "total_bytes": sum(int((file_sizes or {}).get(fp, 0) or 0) for fp in files)})
+        sm, tots = b["shards"], sorted(b["totals"])
+        idxs, tot = sorted(sm.keys()), (tots[0] if len(tots) == 1 else (max(tots) if tots else 0))
+        files = [sm[i] for i in idxs] + list(b["bad"])
+        missing = [i for i in range(1, tot + 1) if i not in sm] if tot > 0 else []
+        ok = len(tots) == 1 and tot > 0 and not b["dups"] and not b["bad"] and 1 in sm and len(sm) == tot and idxs == list(range(1, tot + 1))
+        groups.append({"group_key": b["base"], "entry_file": sm.get(1, files[0]), "files": files, "is_complete": ok, "is_sharded": True, "missing": missing, "total": tot, "conflict": len(tots) > 1 or bool(b["dups"]) or bool(b["bad"]), "total_bytes": sum(int((file_sizes or {}).get(fp, 0) or 0) for fp in files)})
     if file_sizes and any(int(g["total_bytes"]) >= MAIN_WEIGHT_MIN_BYTES for g in groups):
         groups = [g for g in groups if g["is_sharded"] or int(g["total_bytes"]) == 0 or int(g["total_bytes"]) >= TINY_PATCH_MAX_BYTES] or groups
-    pool = sorted([g for g in groups if g["is_complete"]] or groups, key=lambda g: (len(g["entry_file"]), g["entry_file"].lower()))
-    pick = lambda tag: next((g for g in pool if match_quant(g["group_key"], tag, True)), None) or next((g for g in pool if match_quant(g["group_key"], tag, False)), None)
+    complete = sorted([g for g in groups if g["is_complete"]], key=lambda g: (len(g["entry_file"]), g["entry_file"].lower()))
+    if not complete:
+        desc = "；".join(f"{g['group_key']}（声明共 {g['total']} 片，缺失第 {g['missing']} 片）" if g.get("missing") else f"{g['group_key']}（分片元信息冲突/不完整，已得 {len(g['files'])}/{g['total']} 片）" for g in groups[:4])
+        raise ValueError(f"仓库 GGUF 主权重分片尚未同步完整，已拒绝下载缺片组：{desc}")
+    pick = lambda tag: next((g for g in complete if match_quant(g["group_key"], tag, True)), None) or next((g for g in complete if match_quant(g["group_key"], tag, False)), None)
     pref = (preferred_quant or "").strip()
-    if pref and (h := pick(pref)):
-        return h["entry_file"], list(h["files"]), pref
+    if pref and (h := pick(pref)): return h["entry_file"], list(h["files"]), pref
+    incomp_pref = pref and any(not g["is_complete"] and (match_quant(g["group_key"], pref, True) or match_quant(g["group_key"], pref, False)) for g in groups)
+    fb_reason = f"仓库 {pref} 分片不完整，已自动回退" if incomp_pref else f"仓库无 {pref}，已自动回退"
     for fb in FALLBACK_ORDER:
-        if (h := pick(fb)):
-            return h["entry_file"], list(h["files"]), (f"{fb}（仓库无 {pref}，已自动回退）" if pref else fb)
-    return pool[0]["entry_file"], list(pool[0]["files"]), (f"默认可用主权重（仓库无 {pref}，已自动回退）" if pref else "默认可用主权重")
+        if (h := pick(fb)): return h["entry_file"], list(h["files"]), (f"{fb}（{fb_reason}）" if pref else fb)
+    return complete[0]["entry_file"], list(complete[0]["files"]), (f"默认可用主权重（{fb_reason}）" if pref else "默认可用主权重")
 
 def select_dflash_draft_file(repo_files, preferred_quant="", file_sizes=None):
     """在同仓库中匹配非分片、非 mmproj/key 的 DFlash 加速草稿权重，默认 4-bit 紧凑优先，高配显式 Q8_0/BF16 时跟档。"""
@@ -190,62 +193,44 @@ def _stale_path_file(pf, my_uid, proc_root="/proc"):
     try:
         m, tables = re.match(r"nexus_(?:mm_path|gguf_(?:path|lora|draft|mmproj))_(\d+)\.txt$", pf.name), [Path(proc_root, "net", n) for n in ("tcp", "tcp6")]
         rows = [r.split() for t in tables if t.is_file() for r in t.read_text(encoding="ascii", errors="ignore").splitlines()[1:]]
-        if not m or not any(t.is_file() for t in tables) or any(len(r) > 3 and r[3] == "0A" and r[1].upper().endswith(":%04X" % int(m.group(1))) for r in rows):
-            return False
+        if not m or not any(t.is_file() for t in tables) or any(len(r) > 3 and r[3] == "0A" and r[1].upper().endswith(":%04X" % int(m.group(1))) for r in rows): return False
         pid, pid_mtime = _read_pid_file(pf.parent / f"nexus_port_{m.group(1)}.pid", my_uid)
-        if not pid:
-            return True
+        if not pid: return True
         pdir = Path(proc_root, pid)
-        if not pdir.is_dir() or (my_uid is not None and pdir.lstat().st_uid != my_uid):
-            return True
+        if not pdir.is_dir() or (my_uid is not None and pdir.lstat().st_uid != my_uid): return True
         pstat, sys_stat = pdir / "stat", Path(proc_root, "stat")
         if pstat.is_file():
-            try:
-                fields = pstat.read_bytes().rsplit(b")", 1)[1].split()
-            except (FileNotFoundError, ProcessLookupError):
-                return True
-            if not fields or fields[0] in (b"Z", b"X", b"x"):
-                return True
+            try: fields = pstat.read_bytes().rsplit(b")", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError): return True
+            if not fields or fields[0] in (b"Z", b"X", b"x"): return True
             if sys_stat.is_file() and len(fields) > 19:
                 btime = next((int(ln.split()[1]) for ln in sys_stat.read_text(encoding="ascii", errors="ignore").splitlines() if ln.startswith("btime ")), 0)
-                if btime > 0 and btime + int(fields[19]) / max(1, os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100) > pid_mtime + 2.0:
-                    return True
-        elif sys_stat.is_file():
-            return True
+                if btime > 0 and btime + int(fields[19]) / max(1, os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100) > pid_mtime + 2.0: return True
+        elif sys_stat.is_file(): return True
         return False
-    except (OSError, ValueError):
-        return False
-
+    except (OSError, ValueError): return False
 def active_protected_dirs(cache_root, path_glob):
     """扫描当前用户私有运行目录与历史 /tmp 中归属当前用户的活跃模型路径文件；单文件异常与 ELOOP 均隔离不中止全目录。"""
     protected, root_path = set(), Path(cache_root)
-    if _has_symlink_in_chain(root_path) or (root_resolved := _safe_resolve(root_path)) is None:
-        return protected
+    if _has_symlink_in_chain(root_path) or (root_resolved := _safe_resolve(root_path)) is None: return protected
     my_uid = os.getuid() if hasattr(os, "getuid") else None
     run_dir, home = (os.environ.get("NEXUS_RUN_DIR") or "").strip(), (os.environ.get("HOME") or "").strip().rstrip("/")
-    search_dirs = ([Path(run_dir)] if run_dir else []) + (
-        [Path(home) / ".cache" / "colab-nexus" / "run"] if (home and home != "/tmp" and not _has_symlink_in_chain(home) and os.path.isdir(home)) else []
-    ) + ([Path(f"/tmp/colab-nexus-run-{my_uid}")] if my_uid is not None else []) + [Path("/tmp")]
+    search_dirs = ([Path(run_dir)] if run_dir else []) + ([Path(home) / ".cache" / "colab-nexus" / "run"] if (home and home != "/tmp" and not _has_symlink_in_chain(home) and os.path.isdir(home)) else []) + ([Path(f"/tmp/colab-nexus-run-{my_uid}")] if my_uid is not None else []) + [Path("/tmp")]
     globs = (path_glob,) if isinstance(path_glob, str) else tuple(path_glob)
     for sdir in search_dirs:
         try:
-            if _has_symlink_in_chain(sdir) or not sdir.is_dir() or (sdir != Path("/tmp") and my_uid is not None and sdir.lstat().st_uid != my_uid):
-                continue
+            if _has_symlink_in_chain(sdir) or not sdir.is_dir() or (sdir != Path("/tmp") and my_uid is not None and sdir.lstat().st_uid != my_uid): continue
             entries = [pf for g in globs for pf in sdir.glob(g)]
-        except (OSError, RuntimeError):
-            continue
+        except (OSError, RuntimeError): continue
         for pf in entries:
             with contextlib.suppress(OSError, RuntimeError):
-                if pf.is_symlink() or not pf.is_file() or (my_uid is not None and pf.lstat().st_uid != my_uid) or _stale_path_file(pf, my_uid):
-                    continue
+                if pf.is_symlink() or not pf.is_file() or (my_uid is not None and pf.lstat().st_uid != my_uid) or _stale_path_file(pf, my_uid): continue
                 raw = pf.read_text(encoding="utf-8", errors="ignore").strip()[:4096]
                 cand = _safe_resolve(raw) if raw else None
-                if cand is None or cand == root_resolved:
-                    continue
+                if cand is None or cand == root_resolved: continue
                 for cur in (cand, *cand.parents):
                     if cur.parent == root_resolved:
-                        if not cur.is_symlink() and (my_uid is None or not cur.exists() or cur.lstat().st_uid == my_uid):
-                            protected.add(cur)
+                        if not cur.is_symlink() and (my_uid is None or not cur.exists() or cur.lstat().st_uid == my_uid): protected.add(cur)
                         break
     return protected
 
@@ -399,9 +384,10 @@ def main():
         raise ValueError(f"仓库 {repo_id} 未找到任何可用的主模型 .gguf 权重文件（已自动过滤 mmproj/patch/draft/lora/.key）")
     draft_pf, draft_kf, mmproj_pf = (os.environ.get("NEXUS_GGUF_DRAFT_PATH_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_DRAFT_KIND_FILE") or "").strip(), (os.environ.get("NEXUS_GGUF_MMPROJ_PATH_FILE") or "").strip()
     draft_file, draft_kind, mmproj_file = "", "", ""
-    if (aux_fn := globals().get("resolve_aux_files")): draft_file, draft_kind, mmproj_file = aux_fn(repo_files, quant_tag, size_map, os.environ, select_dflash_draft_file)
+    if (aux_fn := globals().get("resolve_aux_files")): draft_file, draft_kind, mmproj_file = aux_fn(repo_files, quant_tag, size_map, os.environ, select_dflash_draft_file, selected_files=main_files, entry_file=entry_file)
     elif draft_pf and (os.environ.get("NEXUS_LLAMA_SPEC_DFLASH") or "auto").strip().lower() not in ("off", "0", "false", "none"):
-        if (df := select_dflash_draft_file(repo_files, quant_tag, file_sizes=size_map or None)): draft_file, draft_kind = df, "dflash"
+        eff_q = globals()["extract_effective_quant"](main_files, entry_file, quant_tag) if "extract_effective_quant" in globals() else quant_tag
+        if (df := select_dflash_draft_file(repo_files, eff_q, file_sizes=size_map or None)): draft_file, draft_kind = df, "dflash"
     for af, tag_msg in ((draft_file, f"{draft_kind.upper()} 投机加速草稿权重"), (mmproj_file, "视觉投影权重")):
         if af and af not in selected_files:
             selected_files = list(selected_files) + [af]; print(f"[星穹GGUF] 检测到配套{tag_msg}：{af}（将同步拉取）", flush=True)
@@ -476,6 +462,13 @@ def main():
     local_entry = _safe_resolve(entry_raw)
     if t_res is None or local_entry is None or entry_raw.is_symlink() or not local_entry.is_file() or os.path.commonpath([str(t_res), str(local_entry)]) != str(t_res):
         raise RuntimeError(f"模型权重下载完成后校验失败: {entry_raw}")
+    bad_shards = []
+    for rf in main_files:
+        rp, res_p = target_dir / rf, _safe_resolve(target_dir / rf)
+        if rp.is_symlink() or res_p is None or not res_p.is_file() or os.path.commonpath([str(t_res), str(res_p)]) != str(t_res): bad_shards.append(f"{rf}(缺失)"); continue
+        exp_sz, act_sz = int(size_map.get(rf, 0) or 0), int(res_p.lstat().st_size)
+        if (exp_sz > 0 and act_sz != exp_sz) or act_sz <= 0: bad_shards.append(f"{rf}(预期{exp_sz}/实际{act_sz})")
+    if bad_shards: raise RuntimeError("GGUF 主权重分片下载完整性校验失败，已拒绝标记就绪：" + "，".join(bad_shards[:6]))
     _write_path_file_atomic(path_file, str(local_entry), my_uid=my_uid)
     if (wbytes_pf := (os.environ.get("NEXUS_GGUF_WEIGHT_BYTES_FILE") or "").strip()) and (calc_fn := globals().get("calc_main_weight_bytes")):
         _write_path_file_atomic(wbytes_pf, str(calc_fn(target_dir, main_files)), my_uid=my_uid)

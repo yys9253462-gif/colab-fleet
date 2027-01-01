@@ -208,6 +208,9 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
     req_enhance = getattr(req, "enhance_prompt", None)
     rewrite_mode = ""
     neg = (req.negative_prompt or "").strip() if getattr(req, "negative_prompt", None) else ""
+    def_cfg_fn = globals().get("_parse_default_guidance_scale")
+    deploy_guidance = def_cfg_fn() if callable(def_cfg_fn) else None
+    eff_guidance = float(req.guidance_scale) if req.guidance_scale is not None else deploy_guidance
     vid_gen = _build_torch_generator(req.seed)
     actual_frames = req_frames
     w, h = 768, 512
@@ -228,10 +231,20 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
             fw, fh, w_mult, f_step, f_hi, def_fps = _comfy_video_grid_defaults(kind)
             actual_frames = _align_mod_plus_one(req_frames, f_step, 9, f_hi)
             w, h = _resolve_video_wh(eff_req_w, eff_req_h, fw, fh, w_mult, lo=256, hi=1920)
-            eff_fps = int(req.fps) if ("fps" in fields_set or int(req.fps) != int(DEFAULT_FPS)) else def_fps
+            # 优先级：逐请求显式 FPS > 显式部署/配方 FPS > 未配置时的模型族原生默认 FPS
+            has_deploy_fps = globals().get("HAS_EXPLICIT_DEPLOY_FPS")
+            if has_deploy_fps is None:
+                raw_env_fps = (os.environ.get("NEXUS_MM_FPS") or "").strip()
+                has_deploy_fps = bool(raw_env_fps.isdigit() and 4 <= int(raw_env_fps) <= 60) and ((os.environ.get("NEXUS_MM_FPS_EXPLICIT") or "").strip().lower() != "0")
+            if "fps" in fields_set or int(req.fps) != int(DEFAULT_FPS):
+                eff_fps = int(req.fps)
+            elif has_deploy_fps:
+                eff_fps = int(DEFAULT_FPS)
+            else:
+                eff_fps = int(def_fps)
             comfy_out = pipe(
                 prompt=eff_prompt, width=w, height=h, num_frames=actual_frames, fps=eff_fps,
-                num_inference_steps=eff_steps, seed=req.seed, guidance_scale=req.guidance_scale,
+                num_inference_steps=eff_steps, seed=req.seed, guidance_scale=eff_guidance,
                 negative_prompt=neg, run_control=run_control, first_image=first_img, last_image=last_img,
             )
             raw_mp4 = getattr(comfy_out, "mp4_bytes", None)
@@ -269,8 +282,8 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
                     else:
                         ref_im = first_img or last_img
                         w, h = int(getattr(ref_im, "width", 960)), int(getattr(ref_im, "height", 544))
-                    if req.guidance_scale is not None:
-                        h3_kw["guidance_scale"] = float(req.guidance_scale)
+                    if eff_guidance is not None:
+                        h3_kw["guidance_scale"] = float(eff_guidance)
                     if neg:
                         h3_kw["negative_prompt"] = neg
                     if vid_gen is not None:
@@ -289,9 +302,9 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
                     if cls_name == "LTX2Pipeline" or "ltx-2" in low_id:
                         actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
                         w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
-                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "frame_rate": float(req.fps)})
+                        raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "frame_rate": float(eff_fps)})
                         if any(tok in low_id for tok in ("ltx-2.5", "distilled")):
-                            g_val = float(req.guidance_scale) if req.guidance_scale is not None else 1.0
+                            g_val = float(eff_guidance) if eff_guidance is not None else 1.0
                             raw_kw.update({"guidance_scale": g_val, "audio_guidance_scale": g_val, "stg_scale": 0.0, "audio_stg_scale": 0.0, "modality_scale": 1.0, "audio_modality_scale": 1.0})
                             if eff_steps == 8:
                                 try:
@@ -306,43 +319,45 @@ def _gen_videos_impl(req: Any, run_control: Any = None) -> Dict[str, Any]:
                                 raw_kw["num_inference_steps"] = eff_steps
                         else:
                             raw_kw["num_inference_steps"] = eff_steps
-                            if req.guidance_scale is not None:
-                                raw_kw["guidance_scale"] = float(req.guidance_scale)
+                            if eff_guidance is not None:
+                                raw_kw["guidance_scale"] = float(eff_guidance)
                             if neg:
                                 raw_kw["negative_prompt"] = neg
                     elif cls_name == "LTXPipeline" or ("ltx-video" in low_id and "ltx-2" not in low_id):
                         actual_frames = _align_mod_plus_one(req_frames, 8, 9, 257)
                         w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
                         raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
-                        if req.guidance_scale is not None:
-                            raw_kw["guidance_scale"] = float(req.guidance_scale)
+                        if eff_guidance is not None:
+                            raw_kw["guidance_scale"] = float(eff_guidance)
                         if neg:
                             raw_kw["negative_prompt"] = neg
                     elif cls_name == "Kandinsky5T2VPipeline" or "kandinsky-5" in low_id:
                         actual_frames = _align_mod_plus_one(req_frames, 4, 9, 121)
                         w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 32, lo=256, hi=1920)
                         raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps,
-                                       "guidance_scale": float(req.guidance_scale) if req.guidance_scale is not None else 5.0})
+                                       "guidance_scale": float(eff_guidance) if eff_guidance is not None else 5.0})
                         if neg:
                             raw_kw["negative_prompt"] = neg
                     elif cls_name == "HeliosPyramidPipeline" or "helios" in low_id:
                         actual_frames = _align_mod_plus_one(req_frames, 4, 9, 241)
                         w, h = _resolve_video_wh(eff_req_w, eff_req_h, 640, 384, 16, lo=256, hi=1280)
                         raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
+                        if eff_guidance is not None:
+                            raw_kw["guidance_scale"] = float(eff_guidance)
                     elif cls_name == "WanPipeline" or "wan2." in low_id:
                         actual_frames = _align_mod_plus_one(req_frames, 4, 9, 161)
                         w, h = _resolve_video_wh(eff_req_w, eff_req_h, 832, 480, 16, lo=256, hi=1280)
                         raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
-                        if req.guidance_scale is not None:
-                            raw_kw["guidance_scale"] = float(req.guidance_scale)
+                        if eff_guidance is not None:
+                            raw_kw["guidance_scale"] = float(eff_guidance)
                         if neg:
                             raw_kw["negative_prompt"] = neg
                     else:
                         actual_frames = req_frames
                         w, h = _resolve_video_wh(eff_req_w, eff_req_h, 768, 512, 16, lo=256, hi=2048)
                         raw_kw.update({"num_frames": actual_frames, "width": w, "height": h, "num_inference_steps": eff_steps})
-                        if req.guidance_scale is not None:
-                            raw_kw["guidance_scale"] = float(req.guidance_scale)
+                        if eff_guidance is not None:
+                            raw_kw["guidance_scale"] = float(eff_guidance)
                         if neg:
                             raw_kw["negative_prompt"] = neg
                     if first_img is not None:

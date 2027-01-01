@@ -13,7 +13,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatShortTime, maskAccountAlias } from "@/shared/utils/format";
+import { buildBatchExpiryConfirmDescription, formatFullMinute, maskAccountAlias } from "@/shared/utils/format";
 import { isAccountCooling } from "../racer/racerAccounts";
 import { gpuEligibility, preferredRaceTier } from "./gpuEligibility";
 
@@ -199,6 +199,10 @@ function beginExpiryEdit(batch: string): void {
   expiryLocalDate.value = "";
   expiryRequest.value = null;
 }
+
+const expiryConfirmDescription = computed(() =>
+  expiryRequest.value ? buildBatchExpiryConfirmDescription(expiryRequest.value.expires) : ""
+);
 
 function requestExpiryConfirmation(): void {
   const date = new Date(expiryLocalDate.value);
@@ -744,10 +748,10 @@ function goConsumeInRacer(): void {
             <span class="inline-flex items-center gap-1 num-tabular">
               <Clock3 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <template v-if="item.expiry_confirmed === false">
-                到期日待确认（参考 {{ formatShortTime(item.expires_at) }}，不自动清零）
+                到期日待确认（参考 {{ formatFullMinute(item.expires_at) }}，不自动清零）
               </template>
               <template v-else>
-                {{ isBatchExpired(item) ? "已于" : "到期" }} {{ formatShortTime(item.expires_at) }}
+                {{ isBatchExpired(item) ? "已于" : "到期" }} {{ formatFullMinute(item.expires_at) }}
               </template>
             </span>
           </div>
@@ -774,7 +778,7 @@ function goConsumeInRacer(): void {
   <ConfirmActionModal
     :open="expiryConfirmOpen"
     title="确认真实到期日"
-    :description="`确认批次真实到期时间：${expiryRequest ? formatShortTime(expiryRequest.expires) : ''}？确认后将按此时间计算临期和续航；若日期已过，会立即清零该批次的剩余额度。不确定请取消。`"
+    :description="expiryConfirmDescription"
     confirm-label="确认到期日"
     :loading="confirmExpiryMutation.isPending.value"
     @update:open="(v) => { expiryConfirmOpen = v; if (!v) expiryRequest = null; }"

@@ -401,6 +401,16 @@ function clearAccountFilter(): void {
   void router.replace({ query });
 }
 
+// 明确区分活跃模型部署查询的三种观测态：加载中 / 查询失败待核对 / 已成功核对，绝不将尚未返回的查询结果误报为显卡空闲
+const deploymentsLoadState = computed<"loading" | "error" | "ready">(() => {
+  if (activeDeploymentsQuery.data.value !== undefined) return "ready";
+  if (activeDeploymentsQuery.isError.value) return "error";
+  return "loading";
+});
+const deploymentsStaleError = computed(
+  () => activeDeploymentsQuery.data.value !== undefined && activeDeploymentsQuery.isError.value
+);
+
 // 按节点标识汇总当前活跃模型部署（过滤已停止、失败、异常与停止中记录）
 const activeDeploymentsByNode = computed<Record<string, NodeDeploymentBrief[]>>(() => {
   const map: Record<string, NodeDeploymentBrief[]> = {};
@@ -647,6 +657,8 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :batch-heartbeating="batchHeartbeating"
         :deployments-by-node="activeDeploymentsByNode"
         :deployments-observed-at="activeDeploymentsQuery.isSuccess.value ? activeDeploymentsQuery.dataUpdatedAt.value : 0"
+        :deployments-state="deploymentsLoadState"
+        :deployments-stale-error="deploymentsStaleError"
         :refresh-snapshot-for-node="refreshSnapshotForNode"
         :accounts="accounts"
         :accounts-ready="accountsQuery.isSuccess.value"

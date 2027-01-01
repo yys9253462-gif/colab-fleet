@@ -173,6 +173,8 @@ with tempfile.TemporaryDirectory() as td:
         "(out / 'tokenizer').mkdir(parents=True, exist_ok=True)\n"
         "(out / 'native_experts.txt').write_text('ok', encoding='utf-8')\n"
         "(out / 'tokenizer' / 'vocab.json').write_text('{}', encoding='utf-8')\n"
+        "(out / 'index.txt').write_text('blk.0.hc_attn_up.weight 0 4 0 16\\n', encoding='utf-8')\n"
+        "(out / 'dense.bin').write_bytes(b'BF16DENSE')\n"
         "with open(r'" + str(calls_log) + "', 'a', encoding='utf-8') as f:\n"
         "    f.write(json.dumps({'tool': 'iq_pack', 'argv': sys.argv[1:]}) + '\\n')\n",
         encoding="utf-8",

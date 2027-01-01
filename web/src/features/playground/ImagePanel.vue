@@ -24,10 +24,15 @@ import { resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
-import { buildReadableDownloadName } from "./downloadName";
+import { buildReadableDownloadName, resolveImageDownloadExt } from "./downloadName";
 import {
   classifyPlaygroundError,
   decodeBase64ToBlobUrl,
+  detectSafeImageMimeFromBytes,
+  isSafeMediaMime,
+  looksLikeMarkupBytes,
+  normalizeImageMime,
+  resolveBase64ImageMime,
   type PlaygroundErrorGuide
 } from "./errorGuidance";
 
@@ -35,6 +40,8 @@ interface GeneratedImageItem {
   id: string;
   src: string;
   isBlob: boolean;
+  mimeType: string;
+  ext: string;
   model: string;
   prompt: string;
   revisedPrompt?: string;
@@ -42,6 +49,42 @@ interface GeneratedImageItem {
   size: string;
   latencySec: string;
   simulated: boolean;
+}
+
+const FALLBACK_SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"]);
+
+function safeNormalizeImageMime(mime?: string | null): string {
+  if (typeof normalizeImageMime === "function") return normalizeImageMime(mime);
+  const clean = (mime || "").split(";", 1)[0].trim().toLowerCase();
+  return clean === "image/jpg" ? "image/jpeg" : clean;
+}
+
+function safeIsImageMime(mime?: string | null): boolean {
+  if (typeof isSafeMediaMime === "function") return isSafeMediaMime(mime, "image");
+  return FALLBACK_SAFE_IMAGE_MIMES.has(safeNormalizeImageMime(mime));
+}
+
+function safeDetectImageBytesMime(bytes: Uint8Array): string | null {
+  return typeof detectSafeImageMimeFromBytes === "function" ? detectSafeImageMimeFromBytes(bytes) : null;
+}
+
+function safeLooksLikeMarkup(bytes: Uint8Array): boolean {
+  return typeof looksLikeMarkupBytes === "function" ? looksLikeMarkupBytes(bytes) : false;
+}
+
+function safeResolveBase64ImageMime(b64: string, fallback = "image/png"): string {
+  if (typeof resolveBase64ImageMime === "function") return resolveBase64ImageMime(b64, fallback);
+  return safeNormalizeImageMime(fallback) || "image/png";
+}
+
+function safeResolveImageExt(mime?: string | null, fallbackUrl?: string): string {
+  if (typeof resolveImageDownloadExt === "function") return resolveImageDownloadExt(mime, fallbackUrl);
+  const m = safeNormalizeImageMime(mime);
+  if (m === "image/jpeg") return "jpg";
+  if (m === "image/webp") return "webp";
+  if (m === "image/gif") return "gif";
+  if (m === "image/avif") return "avif";
+  return "png";
 }
 
 const MAX_IMAGES = 16;
@@ -82,6 +125,7 @@ const SAMPLE_PROMPTS = [
 const props = defineProps<{
   model: string;
   apiKey: string;
+  deploymentId?: string;
   issuingKey?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
   onlineChatModels?: string[];
@@ -345,72 +389,147 @@ async function generateImage(): Promise<void> {
       ...(effectiveEnhancerModel ? { prompt_enhancer_model: effectiveEnhancerModel } : {})
     };
 
+    const pinnedDeploymentId = (props.deploymentId || "").trim();
+    const requestHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${props.apiKey.trim()}`
+    };
+    if (pinnedDeploymentId) {
+      requestHeaders["X-Nexus-Deployment-ID"] = pinnedDeploymentId;
+    }
+
     const res = await modelFetch(resolveApiUrl("/v1/images/generations"), {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${props.apiKey.trim()}`
-      },
+      headers: requestHeaders,
       body: JSON.stringify({ model, prompt, response_format: "b64_json", ...params }),
       signal: controller.signal
     }, 10 * 60_000);
 
     lastHttpStatus = res.status;
-    const raw = await res.text();
-    if (isUnmounted || controller.signal.aborted) return;
     if (!res.ok) {
+      const rawErr = await res.text();
+      if (isUnmounted || controller.signal.aborted) return;
       let parsedErr: Record<string, unknown> | null = null;
       try {
-        parsedErr = JSON.parse(raw) as Record<string, unknown>;
+        parsedErr = JSON.parse(rawErr) as Record<string, unknown>;
       } catch {
         parsedErr = null;
       }
-      throw new Error(translateHttpError(res.status, parsedErr, raw, "/v1/images/generations"));
+      throw new Error(translateHttpError(res.status, parsedErr, rawErr, "/v1/images/generations"));
     }
 
-    const parsed = JSON.parse(raw) as {
-      data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
-      x_nexus_prompt_enhancer?: { original_prompt?: string; revised_prompt?: string; enhancer_model?: string };
-    };
+    const rawContentType = res.headers.get("content-type") || "";
+    const normalizedContentType = safeNormalizeImageMime(rawContentType);
     const simulated = res.headers.get("X-Nexus-Mode") === "simulation";
     const elapsed = ((performance.now() - started) / 1000).toFixed(2);
     const displaySize = (typeof params.size === "string" && params.size) || "模型最优画幅";
-    const enhMeta = parsed.x_nexus_prompt_enhancer;
     const items: GeneratedImageItem[] = [];
-    try {
-      for (let idx = 0; idx < (parsed.data || []).length; idx += 1) {
-        const entry = (parsed.data || [])[idx];
-        let src = "";
-        let isBlob = false;
-        if (entry.b64_json) {
-          src = decodeBase64ToBlobUrl(entry.b64_json, "image/png", "image");
-          isBlob = true;
-        } else if (entry.url && isRasterData(entry.url)) {
-          src = decodeBase64ToBlobUrl(entry.url, "image/png", "image");
-          isBlob = true;
-        } else if (entry.url && isSafeHttpUrl(entry.url)) {
-          src = entry.url;
-        }
-        if (src) {
-          const rev = (entry.revised_prompt || enhMeta?.revised_prompt || "").trim();
-          items.push({
-            id: `img-${Date.now()}-${idx}`,
-            src,
-            isBlob,
-            model,
-            prompt,
-            ...(rev && rev !== prompt ? { revisedPrompt: rev } : {}),
-            ...(enhMeta?.enhancer_model ? { enhancerModel: enhMeta.enhancer_model } : {}),
-            size: displaySize,
-            latencySec: elapsed,
-            simulated
-          });
-        }
+
+    // 路径一：同步接口直接返回合法裸栅格图像二进制响应（image/png、image/jpeg、image/webp、image/gif、image/avif）
+    if (normalizedContentType.startsWith("image/") || normalizedContentType === "application/octet-stream") {
+      if (normalizedContentType.startsWith("image/") && !safeIsImageMime(normalizedContentType)) {
+        throw new Error("服务端返回了不受支持的图像媒体类型，已安全拦截");
       }
-    } catch (decodeErr) {
-      // 多图批次解码中途抛错时释放已创建的前序对象链接，防止内存泄漏
-      for (const it of items) revokeItem(it);
-      throw decodeErr;
+      const rawBuf =
+        typeof res.arrayBuffer === "function"
+          ? await res.arrayBuffer()
+          : await (await res.blob()).arrayBuffer();
+      if (isUnmounted || controller.signal.aborted) return;
+      const bytes = new Uint8Array(rawBuf);
+      if (bytes.byteLength === 0) {
+        throw new Error("服务端返回了空的图像数据");
+      }
+      if (safeLooksLikeMarkup(bytes)) {
+        throw new Error("服务端返回了不受支持的图像媒体类型，已安全拦截");
+      }
+      const detectedMime = safeDetectImageBytesMime(bytes);
+      if (normalizedContentType === "application/octet-stream" && !detectedMime) {
+        throw new Error("服务端返回了不受支持的图像媒体类型，已安全拦截");
+      }
+      const finalMime = detectedMime || normalizedContentType;
+      const ext = safeResolveImageExt(finalMime);
+      const src = URL.createObjectURL(new Blob([bytes], { type: finalMime }));
+      items.push({
+        id: `img-${Date.now()}-0`,
+        src,
+        isBlob: true,
+        mimeType: finalMime,
+        ext,
+        model,
+        prompt,
+        size: displaySize,
+        latencySec: elapsed,
+        simulated
+      });
+    } else {
+      // 路径二：标准 JSON 信封响应（支持 b64_json、data: URL 及安全外链，按真实 MIME 与魔数保留格式与下载扩展名）
+      const raw = await res.text();
+      if (isUnmounted || controller.signal.aborted) return;
+      let parsed: {
+        data?: Array<{ b64_json?: string; url?: string; mime_type?: string; revised_prompt?: string }>;
+        x_nexus_prompt_enhancer?: { original_prompt?: string; revised_prompt?: string; enhancer_model?: string };
+      };
+      try {
+        parsed = JSON.parse(raw) as {
+          data?: Array<{ b64_json?: string; url?: string; mime_type?: string; revised_prompt?: string }>;
+          x_nexus_prompt_enhancer?: { original_prompt?: string; revised_prompt?: string; enhancer_model?: string };
+        };
+      } catch {
+        throw new Error("服务端返回的生图响应既非受支持的图像流，也非合法的 JSON 结构。");
+      }
+      const enhMeta = parsed.x_nexus_prompt_enhancer;
+      try {
+        for (let idx = 0; idx < (parsed.data || []).length; idx += 1) {
+          const entry = (parsed.data || [])[idx];
+          let src = "";
+          let isBlob = false;
+          let mimeType = "image/png";
+          let ext = "png";
+          if (entry.b64_json) {
+            const declaredMime = safeNormalizeImageMime(entry.mime_type);
+            if (declaredMime && !safeIsImageMime(declaredMime)) {
+              throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+            }
+            src = declaredMime
+              ? decodeBase64ToBlobUrl(entry.b64_json, declaredMime, "image")
+              : decodeBase64ToBlobUrl(entry.b64_json, "image/png", "image");
+            mimeType = safeResolveBase64ImageMime(entry.b64_json, declaredMime || "image/png");
+            ext = safeResolveImageExt(mimeType);
+            isBlob = true;
+          } else if (entry.url && isRasterData(entry.url)) {
+            src = decodeBase64ToBlobUrl(entry.url, "image/png", "image");
+            mimeType = safeResolveBase64ImageMime(entry.url, "image/png");
+            ext = safeResolveImageExt(mimeType);
+            isBlob = true;
+          } else if (entry.url && isSafeHttpUrl(entry.url)) {
+            src = entry.url;
+            const declaredMime = safeNormalizeImageMime(entry.mime_type);
+            mimeType = declaredMime && safeIsImageMime(declaredMime) ? declaredMime : "";
+            ext = safeResolveImageExt(mimeType, entry.url);
+          }
+          if (src) {
+            const rev = (entry.revised_prompt || enhMeta?.revised_prompt || "").trim();
+            items.push({
+              id: `img-${Date.now()}-${idx}`,
+              src,
+              isBlob,
+              mimeType,
+              ext,
+              model,
+              prompt,
+              ...(rev && rev !== prompt ? { revisedPrompt: rev } : {}),
+              ...(enhMeta?.enhancer_model ? { enhancerModel: enhMeta.enhancer_model } : {}),
+              size: displaySize,
+              latencySec: elapsed,
+              simulated
+            });
+          }
+        }
+      } catch (decodeErr) {
+        // 多图批次解码中途抛错时释放已创建的前序对象链接，防止内存泄漏
+        for (const it of items) revokeItem(it);
+        throw decodeErr;
+      }
     }
 
     if (isUnmounted || controller.signal.aborted) {
@@ -465,7 +584,8 @@ function downloadImage(item: GeneratedImageItem): void {
   const a = document.createElement("a");
   if (!item.isBlob && !isSafeHttpUrl(item.src)) return;
   a.href = item.src;
-  a.download = buildReadableDownloadName("星穹绘图", item.model, item.prompt, "png");
+  const ext = item.ext || safeResolveImageExt(item.mimeType, item.isBlob ? undefined : item.src);
+  a.download = buildReadableDownloadName("星穹绘图", item.model, item.prompt, ext);
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -837,7 +957,7 @@ onBeforeUnmount(() => {
           @click="() => { if (previewItem) downloadImage(previewItem); }"
         >
           <Download class="h-3.5 w-3.5" />
-          无损下载 PNG
+          {{ (previewItem.ext || "png") === "png" ? "无损下载 PNG" : `下载原图 ${(previewItem.ext || "png").toUpperCase()}` }}
         </button>
       </template>
     </ModalDialog>

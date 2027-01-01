@@ -43,10 +43,26 @@ def _reference_wav_path(req: _AudReq) -> Optional[str]:
                 raise HTTPException(status_code=422, detail="参考音频缓存目录权限异常")
     except OSError:
         raise HTTPException(status_code=422, detail="参考音频缓存目录不可用")
-    path = cache_dir / (hashlib.sha256(raw).hexdigest()[:32] + ".wav")
+    digest = hashlib.sha256(raw).hexdigest()
+    path = cache_dir / (digest[:32] + ".wav")
     if path.is_symlink() or cache_dir.is_symlink():
         raise HTTPException(status_code=422, detail="参考音频缓存目录不可用")
+    cache_valid = False
     if path.is_file():
+        try:
+            st_f = path.lstat()
+            if not path.is_symlink() and int(st_f.st_size) == len(raw):
+                h_cur = hashlib.sha256()
+                with open(path, "rb") as rf:
+                    while True:
+                        blk = rf.read(65536)
+                        if not blk:
+                            break
+                        h_cur.update(blk)
+                cache_valid = (h_cur.hexdigest() == digest)
+        except OSError:
+            cache_valid = False
+    if cache_valid:
         try:
             os.utime(path, None)
         except OSError:
@@ -54,14 +70,26 @@ def _reference_wav_path(req: _AudReq) -> Optional[str]:
     else:
         tmp_name = None
         try:
-            with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=".ref_", suffix=".tmp", delete=False) as tmp:
                 tmp_name = tmp.name
                 tmp.write(raw)
+                tmp.flush()
+                try:
+                    os.fsync(tmp.fileno())
+                except (OSError, AttributeError, ValueError):
+                    pass
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, path)
             tmp_name = None
+        except OSError:
+            raise HTTPException(status_code=500, detail="参考录音缓存写入或损坏重建失败")
         finally:
             if tmp_name:
-                Path(tmp_name).unlink(missing_ok=True)
+                try:
+                    Path(tmp_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
         # 只回收本服务命名的哈希缓存，不碰其他文件；按 mtime 倒序保留最近 31 个旧文件（真 LRU）。
         import re
         old_scored = []

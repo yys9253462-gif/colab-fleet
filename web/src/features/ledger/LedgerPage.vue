@@ -38,13 +38,16 @@ import LedgerRecordsTable from "./LedgerRecordsTable.vue";
 import {
   formatLedgerAmount,
   ledgerRecordParams,
+  mergeLedgerFilterAccounts,
   resolveLedgerTodaySummaryMeta,
+  resolvePoolBalanceCoverage,
   type LedgerGpuFilter,
   type LedgerSummaryWithEstimate
 } from "./ledgerRecords";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
 type LedgerSummaryOut = LedgerSummaryWithEstimate;
+type LedgerRecordOut = components["schemas"]["LedgerRecordOut"];
 type AuditExportOut = components["schemas"]["AuditExportOut"];
 type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
 
@@ -100,24 +103,33 @@ const breakdownTab = ref<"gpu" | "account">("gpu");
 const detailTab = ref<"records" | "audit">(route.query.tab === "audit" ? "audit" : "records");
 const auditAction = ref("");
 const auditStatus = ref("");
-const drillAccountId = ref<string>(typeof route.query.account === "string" ? route.query.account : "");
+const routeAccount = computed<string>(() =>
+  typeof route.query.account === "string" ? route.query.account.trim() : ""
+);
+const drillAccountId = ref<string>(routeAccount.value);
 const routeGpu = computed<LedgerGpuFilter>(() =>
   typeof route.query.gpu === "string" && route.query.gpu ? route.query.gpu : route.query.gpu_unassigned === "true" ? null : ""
 );
 const drillGpuType = ref<LedgerGpuFilter>(routeGpu.value);
 
 watch(
-  () => [route.query.tab, route.query.account] as const,
-  ([rawTab, rawAcc]) => {
+  () => route.query.tab,
+  (rawTab) => {
     if (rawTab === "audit" || rawTab === "records") {
       detailTab.value = rawTab;
     }
-    if (typeof rawAcc === "string" && rawAcc) {
-      drillAccountId.value = rawAcc;
-      detailTab.value = "records";
-    }
   }
 );
+
+watch(routeAccount, (nextAcc, prevAcc) => {
+  if (nextAcc) {
+    drillAccountId.value = nextAcc;
+    detailTab.value = "records";
+  } else if (prevAcc) {
+    // URL 中的账号深链参数被移除或清空（例如点击侧栏普通账本入口或浏览器后退），同步清空旧账号筛选
+    drillAccountId.value = "";
+  }
+});
 
 watch(routeGpu, (gpu) => {
   drillGpuType.value = gpu;
@@ -164,21 +176,47 @@ const activeBalanceAccounts = computed(() =>
     (acc) => acc.role !== "storage" && !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase())
   )
 );
-const allUnreported = computed(
-  () =>
-    mode.value === "live" &&
-    activeBalanceAccounts.value.length > 0 &&
-    activeBalanceAccounts.value.every((acc) => acc.cu_balance_reported === false)
-);
-const unreportedMaskLabel = computed(() =>
-  activeBalanceAccounts.value.some((acc) => acc.cli_managed && !acc.cli_web_oauth) ? "待核实" : "未公开"
-);
 
 // 与顶栏及账号池保持 100% 同源口径：优先消费后端统一后的 total_cu_remaining / total_cu_balance
 const poolTotalRemaining = computed(
   () => summary.value?.total_cu_remaining ?? summary.value?.total_cu_balance ?? 0
 );
 const dispatchableRemaining = computed(() => summary.value?.dispatchable_cu_remaining);
+
+// 统一余额覆盖度判定：优先消费后端 balance_partial / known_balance_accounts / unknown_balance_accounts，缺失时按本地账号列表兜底
+const poolBalanceCoverage = computed(() => {
+  const input = {
+    mode: mode.value,
+    summary: summary.value,
+    accounts: accountsSummaryQuery.data.value?.items,
+    accountsLoaded: accountsSummaryQuery.isSuccess?.value ?? accountsSummaryQuery.data.value !== undefined,
+    accountsError: accountsSummaryQuery.isError?.value ?? false,
+    knownRemainingCu: poolTotalRemaining.value
+  };
+  if (typeof resolvePoolBalanceCoverage === "function") {
+    return resolvePoolBalanceCoverage(input);
+  }
+  const unknownCount = activeBalanceAccounts.value.filter((acc) => acc.cu_balance_reported === false).length;
+  const knownCount = activeBalanceAccounts.value.length - unknownCount;
+  const allUnknown = mode.value === "live" && activeBalanceAccounts.value.length > 0 && unknownCount === activeBalanceAccounts.value.length;
+  const isPartial = mode.value === "live" && unknownCount > 0 && knownCount > 0;
+  return {
+    state: mode.value === "simulation" ? "simulation" : allUnknown ? "all_unknown" : isPartial ? "partial" : "complete",
+    cardTitle: mode.value === "simulation" ? "全池真实余额参考" : isPartial ? "已知余额合计" : "全池剩余计算单元",
+    isPartial,
+    allUnknown,
+    knownCount,
+    unknownCount,
+    maskLabel: activeBalanceAccounts.value.some((acc) => acc.cli_managed && !acc.cli_web_oauth) ? "待核实" : "未公开",
+    coverageNote: allUnknown
+      ? `${unknownCount} 个活跃算力账号余额未公开，请在官方控制台核对`
+      : isPartial
+      ? `已知余额合计（另有 ${unknownCount} 个账号未公开，非完整全池总额${poolTotalRemaining.value <= 1e-9 ? "，不代表全池余额耗尽" : ""}）`
+      : ""
+  };
+});
+const allUnreported = computed(() => poolBalanceCoverage.value.allUnknown);
+const unreportedMaskLabel = computed(() => poolBalanceCoverage.value.maskLabel);
 
 const todaySummaryMeta = computed(() => {
   if (typeof resolveLedgerTodaySummaryMeta === "function") {
@@ -188,7 +226,7 @@ const todaySummaryMeta = computed(() => {
     return { caption: "仿真演练 · 按 UTC 统计", breakdownText: "", includesEstimate: false };
   }
   const est = Number(summary.value?.today_estimated_consumed_cu ?? 0);
-  const includesEst = Boolean(summary.value?.today_includes_estimate) || (Number.isFinite(est) && est > 0);
+  const includesEst = Boolean(summary.value?.today_includes_estimate) || (Number.isFinite(est) && Math.abs(est) > 1e-9);
   return {
     caption: includesEst
       ? "本地净记账（含待官方核对的停机估算） · 按 UTC 统计"
@@ -208,9 +246,35 @@ const curveData = computed<ChartDataPoint[]>(() =>
 
 const byGpuList = computed(() => summary.value?.by_gpu ?? []);
 const byAccountList = computed(() => summary.value?.by_account ?? []);
-const filterableAccounts = computed(() => byAccountList.value.filter(item => item.account_id));
+const observedRecordsForFilter = ref<Array<Pick<LedgerRecordOut, "account_id" | "account_alias" | "balance_adjustment_cu">>>([]);
+const observedRecordsComplete = ref(false);
+
+function handleRecordsObserved(payload: {
+  items: Array<Pick<LedgerRecordOut, "account_id" | "account_alias" | "balance_adjustment_cu">>;
+  complete: boolean;
+}): void {
+  observedRecordsForFilter.value = payload.items;
+  observedRecordsComplete.value = payload.complete;
+}
+
+// 合并消费汇总账号、后端筛选清单、当前流水账号（含仅有余额调整流水与历史已删除账号）与正常托管账号目录
+const filterableAccounts = computed(() => {
+  const backendList = summary.value?.filter_accounts ?? summary.value?.record_accounts ?? null;
+  if (typeof mergeLedgerFilterAccounts === "function") {
+    return mergeLedgerFilterAccounts({
+      backendFilterAccounts: backendList,
+      byAccount: byAccountList.value,
+      observedRecords: observedRecordsForFilter.value,
+      observedRecordsComplete: observedRecordsComplete.value,
+      directoryAccounts: accountsSummaryQuery.data.value?.items
+    });
+  }
+  return byAccountList.value.filter(item => item.account_id);
+});
 
 watch([mode, days], () => {
+  observedRecordsForFilter.value = [];
+  observedRecordsComplete.value = false;
   if (syncingServerMode) {
     syncingServerMode = false;
     return;
@@ -238,18 +302,22 @@ const runwaySubtitle = computed(() => {
     return simNote;
   }
   if (allUnreported.value) {
-    return `${activeBalanceAccounts.value.length} 个活跃算力账号余额未公开，请在官方控制台核对`;
+    return poolBalanceCoverage.value.coverageNote || `${activeBalanceAccounts.value.length} 个活跃算力账号余额未公开，请在官方控制台核对`;
   }
+  const coveragePrefix =
+    poolBalanceCoverage.value.isPartial || poolBalanceCoverage.value.state === "error"
+      ? `${poolBalanceCoverage.value.coverageNote} · `
+      : "";
   const dispPrefix =
     typeof dispatchableRemaining.value === "number" &&
     Number.isFinite(dispatchableRemaining.value) &&
     Math.abs(dispatchableRemaining.value - poolTotalRemaining.value) >= 0.1
       ? `可调度 ${formatCu(dispatchableRemaining.value, 1)} · `
       : "";
-  if (rate <= 0) return `${dispPrefix}当前零计费显卡运行`;
+  if (rate <= 0) return `${coveragePrefix}${dispPrefix}当前零计费显卡运行`;
   if (minHrs !== undefined && minHrs !== null && Number.isFinite(minHrs)) {
     const parts = [
-      `${dispPrefix}${formatCuRate(rate)}`,
+      `${coveragePrefix}${dispPrefix}${formatCuRate(rate)}`,
       minHrs <= 0 ? "最快断卡 余额已耗尽" : `最快断卡 ${formatRunwayHoursText(minHrs)}`
     ];
     if (typeof activePoolHrs === "number" && Number.isFinite(activePoolHrs)) {
@@ -260,7 +328,7 @@ const runwaySubtitle = computed(() => {
     }
     return parts.join(" · ");
   }
-  return `${dispPrefix}当前燃速 ${formatCuRate(rate)}`;
+  return `${coveragePrefix}${dispPrefix}当前燃速 ${formatCuRate(rate)}`;
 });
 
 function todayStamp(): string {
@@ -499,11 +567,11 @@ const pruneMutation = useMutation({
     <section class="ledger-metrics" aria-label="账本摘要" :aria-busy="summaryPending">
       <div class="metric-card nexus-card-hover balance">
         <BalanceOrbit class="ledger-orbit" />
-        <span class="metric-label"><span><Coins aria-hidden="true" /></span>{{ mode === 'simulation' ? '全池真实余额参考' : '全池剩余计算单元' }}</span>
+        <span class="metric-label" data-testid="ledger-balance-label"><span><Coins aria-hidden="true" /></span>{{ mode === 'simulation' ? '全池真实余额参考' : (poolBalanceCoverage?.cardTitle ?? '全池剩余计算单元') }}</span>
         <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
         <span v-else-if="allUnreported" class="metric-amount"><strong class="metric-value">{{ unreportedMaskLabel }}</strong></span>
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ poolTotalRemaining.toFixed(1) }}</strong>计算单元</span>
-        <span class="metric-detail">{{ summaryPending ? "正在读取…" : runwaySubtitle }}</span>
+        <span class="metric-detail" data-testid="ledger-balance-detail">{{ summaryPending ? "正在读取…" : runwaySubtitle }}</span>
       </div>
       <div class="metric-card nexus-card-hover today">
         <span class="metric-label"><span><Flame aria-hidden="true" /></span>今日已耗算力</span>
@@ -748,6 +816,7 @@ const pruneMutation = useMutation({
         :enabled="modeResolved"
         :accounts="filterableAccounts"
         :gpu-types="byGpuList"
+        @records-observed="handleRecordsObserved"
         @go-racer="router.push('/racer')"
         @switch-mode="selectMode($event)"
       />

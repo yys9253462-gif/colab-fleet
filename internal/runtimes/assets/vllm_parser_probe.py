@@ -1,35 +1,22 @@
-import contextlib
-import json
-import os
+import contextlib, json, os, re, stat, subprocess, sys
 from pathlib import Path
-import re
-import stat
-import subprocess
-import sys
 
 # 保存原始标准输出流供单测捕获；探测阶段全部库导入日志强制导向标准错误，避免污染参数输出。
 _OUT = sys.stdout
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 DISABLE_VALS = {"none", "off", "false", "disabled", "0"}
 
-
 def _norm_override(raw):
     val = (raw or "").strip()
-    if not val:
-        return "", False
-    if val.lower() in DISABLE_VALS:
-        return "", True
+    if not val: return "", False
+    if val.lower() in DISABLE_VALS: return "", True
     return (val if SAFE.fullmatch(val) else ""), False
 
-
 def _dedup(items):
-    out = []
-    seen = set()
+    out, seen = [], set()
     for it in items:
         s = str(it or "").strip()
-        if s and SAFE.fullmatch(s) and s.lower() not in seen:
-            seen.add(s.lower())
-            out.append(s)
+        if s and SAFE.fullmatch(s) and s.lower() not in seen: seen.add(s.lower()); out.append(s)
     return tuple(out)
 
 
@@ -94,62 +81,77 @@ def _detect_local_mtp_layers(model_id):
     return None
 
 
+def _read_template_file_text(fp):
+    try:
+        if not fp.is_file() or fp.stat().st_size > 2 * 1024 * 1024: return ""
+        text = fp.read_text(encoding="utf-8", errors="ignore")
+        if fp.name.endswith(".json"):
+            tpl = json.loads(text).get("chat_template")
+            if isinstance(tpl, str) and tpl.strip(): return tpl
+            if isinstance(tpl, list):
+                joined = "\n".join(str(x.get("template") or "") for x in tpl if isinstance(x, dict))
+                if joined.strip(): return joined
+            return ""
+        return text if text.strip() else ""
+    except Exception:
+        return ""
+
+def _collect_additional_templates(base_dir):
+    out = []
+    add_dir = base_dir / "additional_chat_templates"
+    try:
+        if not add_dir.is_dir(): return out
+        cands = sorted(p for p in add_dir.glob("*.jinja") if p.is_file())
+        cands.sort(key=lambda p: (0 if p.name.lower() == "tool_use.jinja" else (1 if "tool" in p.name.lower() else 2), p.name.lower()))
+        out.extend(cands[:8])
+    except Exception:
+        pass
+    return out
+
 def _read_local_chat_template(model_id, explicit_tpl):
-    """仅读取本地已存在的模板或 HF 本地缓存，绝不发起联网下载。"""
-    candidates = []
+    """仅读取本地已存在的模板或 HF 本地缓存（含 Transformers 现代 additional_chat_templates/tool_use.jinja），绝不联网下载。"""
+    candidates, seen = [], set()
+    def _add(fp):
+        key = str(fp)
+        if key not in seen:
+            seen.add(key); candidates.append(fp)
     if explicit_tpl:
-        candidates.append(Path(explicit_tpl))
+        ep = Path(explicit_tpl)
+        if ep.is_dir():
+            for p in _collect_additional_templates(ep): _add(p)
+            _add(ep / "chat_template.jinja"); _add(ep / "tokenizer_config.json")
+        else:
+            _add(ep)
     if model_id:
         p = Path(model_id)
         if p.is_dir():
-            candidates.extend([p / "chat_template.jinja", p / "tokenizer_config.json"])
+            for ap in _collect_additional_templates(p): _add(ap)
+            _add(p / "chat_template.jinja"); _add(p / "tokenizer_config.json")
         else:
             try:
                 from huggingface_hub import try_to_load_from_cache
-
-                for fname in ("chat_template.jinja", "tokenizer_config.json"):
+                snap_dirs = []
+                for fname in ("additional_chat_templates/tool_use.jinja", "chat_template.jinja", "tokenizer_config.json"):
                     hit = try_to_load_from_cache(repo_id=model_id, filename=fname)
                     if isinstance(hit, str) and hit:
-                        candidates.append(Path(hit))
+                        hp = Path(hit); _add(hp)
+                        if fname in ("chat_template.jinja", "tokenizer_config.json") and hp.parent not in snap_dirs: snap_dirs.append(hp.parent)
+                for sd in snap_dirs:
+                    for ap in _collect_additional_templates(sd): _add(ap)
             except Exception:
                 pass
-    for fp in candidates:
-        try:
-            if not fp.is_file() or fp.stat().st_size > 2 * 1024 * 1024:
-                continue
-            text = fp.read_text(encoding="utf-8", errors="ignore")
-            if fp.name.endswith(".json"):
-                obj = json.loads(text)
-                tpl = obj.get("chat_template")
-                if isinstance(tpl, str) and tpl.strip():
-                    return tpl
-                if isinstance(tpl, list):
-                    parts = [str(x.get("template") or "") for x in tpl if isinstance(x, dict)]
-                    joined = "\n".join(parts)
-                    if joined.strip():
-                        return joined
-            elif text.strip():
-                return text
-        except Exception:
-            continue
-    return ""
+    parts = [txt for fp in candidates if (txt := _read_template_file_text(fp))]
+    return "\n".join(parts)
 
 
 def _infer_tool_from_template(tpl):
-    if not tpl:
-        return ()
-    if "tool\u2581calls\u2581begin" in tpl or "<\uff5ctool" in tpl:
-        return ("deepseek_v31", "deepseek_v3")
-    if "[TOOL_CALLS]" in tpl:
-        return ("mistral",)
-    if "<|python_tag|>" in tpl:
-        return ("llama3_json",)
-    if "<|tool_call>" in tpl and "call:" in tpl:
-        return ("gemma4",)
-    if "<tool_call>" in tpl and ("<function=" in tpl or "<parameter=" in tpl):
-        return ("qwen3_coder", "qwen3_xml")
-    if "<tool_call>" in tpl:
-        return ("hermes",)
+    if not tpl: return ()
+    if "tool\u2581calls\u2581begin" in tpl or "<\uff5ctool" in tpl: return ("deepseek_v31", "deepseek_v3")
+    if "[TOOL_CALLS]" in tpl: return ("mistral",)
+    if "<|python_tag|>" in tpl: return ("llama3_json",)
+    if "<|tool_call>" in tpl and "call:" in tpl: return ("gemma4",)
+    if "<tool_call>" in tpl and ("<function=" in tpl or "<parameter=" in tpl): return ("qwen3_coder", "qwen3_xml")
+    if "<tool_call>" in tpl: return ("hermes",)
     return ()
 
 

@@ -77,15 +77,76 @@ if base_repo and base_repo.lower() != main_repo.lower():
         )
 
 if lora_repo:
-    lora_dir = local_dir / "_aux_lora"
+    import hashlib, json, tempfile
+    lora_root = local_dir / "_aux_lora"
+    lora_root.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", lora_repo).strip("_")[:80] or "lora"
+    rh = hashlib.sha256(lora_repo.lower().encode("utf-8")).hexdigest()[:12]
+    lora_dir = lora_root / f"{slug}__{rh}"
     lora_dir.mkdir(parents=True, exist_ok=True)
-    if lora_weight:
-        if not (lora_dir / lora_weight).is_file():
+    lora_rev = (os.environ.get("NEXUS_MM_LORA_REVISION") or "").strip()
+    if not lora_rev:
+        try:
+            from huggingface_hub import HfApi
+            lora_rev = str(getattr(HfApi().repo_info(repo_id=lora_repo), "sha", "") or "").strip()
+        except Exception:
+            lora_rev = ""
+    meta_path = lora_dir / ".nexus_lora_meta.json"
+    meta = {}
+    if meta_path.is_file() and not meta_path.is_symlink():
+        try:
+            doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict): meta = doc
+        except Exception:
+            meta = {}
+    def _sha256_file(fp: Path) -> str:
+        h = hashlib.sha256()
+        with open(fp, "rb") as fh:
+            while (blk := fh.read(1 << 20)): h.update(blk)
+        return h.hexdigest()
+    def _lora_hit() -> bool:
+        if str(meta.get("repo_id") or "").strip().lower() != lora_repo.lower(): return False
+        if lora_rev and str(meta.get("revision") or "").strip() != lora_rev: return False
+        fmeta = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+        if lora_weight:
+            fp = lora_dir / lora_weight
+            rec = fmeta.get(lora_weight) if isinstance(fmeta.get(lora_weight), dict) else {}
+            if not (fp.is_file() and not fp.is_symlink() and int(fp.stat().st_size) > 0): return False
+            return (not rec.get("sha256")) or (_sha256_file(fp) == rec.get("sha256"))
+        sel_w = str(meta.get("selected_weight") or "").strip()
+        if meta.get("mode") != "snapshot" or not sel_w: return False
+        fp = lora_dir / sel_w
+        rec = fmeta.get(sel_w) if isinstance(fmeta.get(sel_w), dict) else {}
+        if not (fp.is_file() and not fp.is_symlink() and int(fp.stat().st_size) > 0): return False
+        return (not rec.get("sha256")) or (_sha256_file(fp) == rec.get("sha256"))
+    if not _lora_hit():
+        dl_kw = {"revision": lora_rev} if lora_rev else {}
+        if lora_weight:
             print(f"[星穹多模态] 预拉加速 LoRA：{lora_repo}::{lora_weight}", flush=True)
-            hf_hub_download(repo_id=lora_repo, filename=lora_weight, local_dir=str(lora_dir))
-    elif not any(lora_dir.rglob("*.safetensors")):
-        print(f"[星穹多模态] 预拉加速 LoRA 仓库：{lora_repo}", flush=True)
-        snapshot_download(repo_id=lora_repo, local_dir=str(lora_dir), allow_patterns=["*.safetensors", "*.json"])
+            hf_hub_download(repo_id=lora_repo, filename=lora_weight, local_dir=str(lora_dir), **dl_kw)
+            fp = lora_dir / lora_weight
+            if not (fp.is_file() and not fp.is_symlink() and int(fp.stat().st_size) > 0):
+                raise RuntimeError(f"预拉 LoRA 权重后目标文件缺失或为空：{lora_repo}::{lora_weight}")
+            files_map = dict(meta.get("files") or {}) if str(meta.get("repo_id") or "").lower() == lora_repo.lower() and (not lora_rev or str(meta.get("revision") or "") == lora_rev) else {}
+            files_map[lora_weight] = {"size": int(fp.stat().st_size), "sha256": _sha256_file(fp)}
+            new_meta = {"repo_id": lora_repo, "revision": lora_rev, "mode": meta.get("mode") or "single", "selected_weight": meta.get("selected_weight") or lora_weight, "files": files_map}
+        else:
+            print(f"[星穹多模态] 预拉加速 LoRA 仓库：{lora_repo}", flush=True)
+            snapshot_download(repo_id=lora_repo, local_dir=str(lora_dir), allow_patterns=["*.safetensors", "*.json"], **dl_kw)
+            st_list = sorted(p.relative_to(lora_dir).as_posix() for p in lora_dir.rglob("*.safetensors") if p.is_file() and not p.is_symlink() and int(p.stat().st_size) > 0)
+            if not st_list:
+                raise RuntimeError(f"预拉 LoRA 仓库未找到有效 .safetensors 权重：{lora_repo}")
+            files_map = {rel: {"size": int((lora_dir / rel).stat().st_size), "sha256": _sha256_file(lora_dir / rel)} for rel in st_list}
+            new_meta = {"repo_id": lora_repo, "revision": lora_rev, "mode": "snapshot", "selected_weight": st_list[0], "files": files_map}
+        fd, tmp_m = tempfile.mkstemp(dir=str(lora_dir), prefix=".lora_meta_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(new_meta, ensure_ascii=False, indent=2) + "\n")
+            if os.name == "posix": os.chmod(tmp_m, 0o600)
+            os.replace(tmp_m, meta_path)
+            tmp_m = ""
+        finally:
+            if tmp_m and os.path.exists(tmp_m): os.unlink(tmp_m)
 __NEXUS_MM_AUX_DL__
   }
   if ! _nexus_run_aux_py; then

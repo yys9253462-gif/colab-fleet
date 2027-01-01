@@ -516,6 +516,7 @@ test("1648-3/4/6/8/9: DashboardPage 演练与混合未公开口径、活跃部�
               return {};
             }
           },
+          "@/features/ledger/ledgerRecords": execModule(readSrc("features/ledger/ledgerRecords.ts"), { "@/shared/utils/format": formatUtil }),
           "@/shared/api/deploymentList": {
             deploymentListQuery: (params = {}) => {
               const q = deploymentListQuery(params);
@@ -898,6 +899,7 @@ test("1648-9 & 1648-11 & 1648-12: AppShell 5 处 query 透传 signal、活跃部
             useQueryClient: () => ({ invalidateQueries() {}, refetchQueries: async () => {} })
           },
           "@/shared/utils/safeStorage": { safeLocal: { getItem: () => null, setItem() {} } },
+          "@/features/ledger/ledgerRecords": execModule(readSrc("features/ledger/ledgerRecords.ts"), { "@/shared/utils/format": formatUtil }),
           "@/shared/api/deploymentList": { deploymentListQuery },
           "@/shared/api/client": {
             apiFetch: async (path, opts) => {

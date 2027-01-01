@@ -64,6 +64,10 @@ const props = withDefaults(
     batchHeartbeating?: boolean;
     deploymentsByNode?: Record<string, NodeDeploymentBrief[]>;
     deploymentsObservedAt?: number;
+    /** 活跃模型部署列表的查询状态：loading=加载中 / error=查询失败待核对 / ready=已成功取得观测 */
+    deploymentsState?: "loading" | "error" | "ready";
+    /** 已有旧观测数据时最近一次后台刷新是否失败 */
+    deploymentsStaleError?: boolean;
     refreshSnapshotForNode?: (nodeId: string) => Promise<{ models: string[]; observedAt: number } | null>;
     accountsReady?: boolean;
     accounts: components["schemas"]["AccountOut"][];
@@ -84,6 +88,8 @@ const props = withDefaults(
     batchHeartbeating: false,
     deploymentsByNode: () => ({}),
     deploymentsObservedAt: 0,
+    deploymentsState: "ready",
+    deploymentsStaleError: false,
     updatingMeta: false,
     failedCloudNodeIds: () => new Set<string>(),
     accountFilterId: null,
@@ -525,12 +531,23 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               <span v-if="!isDeploymentOnline(dep.status)" class="starting">启动中</span>
               <ArrowUpRight />
             </button>
+            <span v-if="deploymentsStaleError" class="idle-message" data-testid="node-deployments-stale">刷新失败 · 显示上次观测</span>
           </div>
-          <span v-else-if="!isDiscoveredCloud(node) || node.mode !== 'live'" class="idle-message">未搭建模型（显卡空闲）</span>
+          <span
+            v-else-if="deploymentsState === 'loading'"
+            class="idle-message"
+            data-testid="node-deployments-loading"
+          >部署状态加载中…</span>
+          <span
+            v-else-if="deploymentsState === 'error' || deploymentsStaleError"
+            class="idle-message"
+            data-testid="node-deployments-error"
+          >部署状态待核对（查询失败）</span>
+          <span v-else-if="!isDiscoveredCloud(node) || node.mode !== 'live'" class="idle-message" data-testid="node-deployments-idle">未搭建模型（显卡空闲）</span>
           <NodeSnapshot v-if="node.source_type === 'colab' && node.mode === 'live' && (node.colab_endpoint || isDiscoveredCloud(node)) && ['running', 'warm'].includes(node.status)"
             :node="node" :models="nodeDeployments(node.id).map(d => d.name)" :now-ms="nowMs"
             :observed-at="deploymentsObservedAt" :refresh-before-export="refreshSnapshotForNode"
-            :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
+            :receiving="deploymentsState !== 'loading' && deploymentsState !== 'error' && isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
         </div>
 
         <div class="gpu-readings" :class="{ 'has-account': node.source_type === 'colab' }">

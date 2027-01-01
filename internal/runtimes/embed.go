@@ -163,6 +163,8 @@ type MultimodalParams struct {
 	Steps          int
 	Frames         int
 	FPS            int
+	// FPSExplicit 标记部署/配方是否显式配置了帧率（为 false 且 FPS<=0 时由模型族使用原生默认帧率）。
+	FPSExplicit    bool
 	Resolution     string
 	Packages       []string
 	AllowPatterns  []string
@@ -1220,6 +1222,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	if frames > 4096 {
 		return "", fmt.Errorf("frames 越界（上限 4096）: %d", frames)
 	}
+	fpsExplicit := p.FPSExplicit || p.FPS > 0
 	fps := p.FPS
 	if fps <= 0 {
 		fps = 24
@@ -1268,7 +1271,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		}
 	}
 	preferFP16 := "0"
-	if modality == "image" && (strings.Contains(strings.ToLower(modelID), "sdxl") || strings.Contains(strings.ToLower(modelID), "xl-turbo")) {
+	if modality == "image" && (strings.Contains(strings.ToLower(modelID), "sdxl") || strings.Contains(strings.ToLower(modelID), "xl-turbo")) && !allowPatternsExcludeFP16Variant(p.AllowPatterns) {
 		preferFP16 = "1"
 	}
 
@@ -1277,6 +1280,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs, pipeKind)
 	allows := sanitizeIgnorePatterns(p.AllowPatterns, false)
 	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
+	p.FPSExplicit = fpsExplicit
 	l4EnvLines, err := renderMultimodalL4EnvBlock(p)
 	if err != nil {
 		return "", err
@@ -1595,10 +1599,37 @@ func renderMultimodalL4EnvBlock(p MultimodalParams) (string, error) {
 	if vaeSlicing != "" {
 		lines = append(lines, fmt.Sprintf("export NEXUS_MM_VAE_SLICING=%q", vaeSlicing))
 	}
+	lines = append(lines, fmt.Sprintf("export NEXUS_MM_FPS_EXPLICIT=%q", boolFlag(p.FPSExplicit)))
 	if p.CoResident {
 		lines = append(lines, `export NEXUS_MM_CO_RESIDENT="1"`)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// allowPatternsExcludeFP16Variant 判断显式 allow_patterns 是否只允许非 fp16 全精度权重而排除了 .fp16. 变体，
+// 防止 SDXL 自动 FP16 偏好与显式全精度权重白名单冲突导致两份权重都被排除。
+func allowPatternsExcludeFP16Variant(allows []string) bool {
+	if len(allows) == 0 {
+		return false
+	}
+	hasWeightPat, allowsFP16 := false, false
+	for _, raw := range allows {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		isWeight := strings.HasSuffix(s, ".safetensors") || strings.HasSuffix(s, ".bin") || strings.HasSuffix(s, ".ckpt") || strings.HasSuffix(s, ".gguf")
+		if strings.Contains(s, ".fp16.") || strings.Contains(s, "*") && strings.HasSuffix(s, ".safetensors") && !strings.HasSuffix(s, "model.safetensors") {
+			allowsFP16 = true
+		}
+		if s == "*" || s == "**/*" {
+			allowsFP16 = true
+		}
+		if isWeight {
+			hasWeightPat = true
+		}
+	}
+	return hasWeightPat && !allowsFP16
 }
 
 func normalizeHFEndpoint(endpoint string) string {

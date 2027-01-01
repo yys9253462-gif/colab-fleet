@@ -5,24 +5,17 @@ DL_LOCK_NAME = ".nexus_download.lock"
 LEGACY_CACHE_ROOT = "/tmp/nexus_mm_models"
 DEFAULT_UNKNOWN_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
 
+_WEIGHT_EXTS = (".safetensors", ".bin", ".ckpt", ".gguf", ".pt", ".pth", ".onnx")
 def _safe_resolve(path):
-    """安全解析路径：同时捕获 OSError 与 Python 3.12 循环软链（ELOOP）抛出的 RuntimeError。"""
-    try:
-        return Path(path).resolve()
-    except (OSError, RuntimeError):
-        return None
-
+    try: return Path(path).resolve()
+    except (OSError, RuntimeError): return None
 def _resolve_unknown_min_free_bytes():
     raw = (os.environ.get("NEXUS_MIN_UNKNOWN_FREE_BYTES") or "").strip()
-    try:
-        return v if raw and (v := int(raw)) > 0 else DEFAULT_UNKNOWN_MIN_FREE_BYTES
-    except ValueError:
-        return DEFAULT_UNKNOWN_MIN_FREE_BYTES
-
+    try: return v if raw and (v := int(raw)) > 0 else DEFAULT_UNKNOWN_MIN_FREE_BYTES
+    except ValueError: return DEFAULT_UNKNOWN_MIN_FREE_BYTES
 def _phys_size(st):
     blk = getattr(st, "st_blocks", None)
     return min(st.st_size, blk * 512) if blk is not None else st.st_size
-
 def dir_bytes(root_path):
     """统计目录真实磁盘占用字节（POSIX 按 min(st_size, st_blocks*512) 避免稀疏半截文件虚算，跳过软链与锁文件）。"""
     total = 0
@@ -32,8 +25,7 @@ def dir_bytes(root_path):
                 if fn != DL_LOCK_NAME:
                     with contextlib.suppress(OSError):
                         st = os.lstat(os.path.join(dp, fn))
-                        if (st.st_mode & 0o170000) == 0o100000:
-                            total += _phys_size(st)
+                        if (st.st_mode & 0o170000) == 0o100000: total += _phys_size(st)
     return total
 
 def _safe_existing_bytes(target_dir, file_items):
@@ -81,67 +73,46 @@ def is_ignored(rel_path, patterns):
         if not pat: continue
         if "/" not in pat and not any(ch in pat for ch in ("*", "?", "[")):
             if clean_rel == pat: return True
-        elif fnmatch.fnmatch(clean_rel, pat) or ("/" not in pat and fnmatch.fnmatch(os.path.basename(clean_rel), pat)):
-            return True
+        elif fnmatch.fnmatch(clean_rel, pat) or ("/" not in pat and fnmatch.fnmatch(os.path.basename(clean_rel), pat)): return True
     return False
-def is_allowed(rel_path, patterns):
-    return (not patterns) or is_ignored(rel_path, patterns)
-
+def is_allowed(rel_path, patterns): return (not patterns) or is_ignored(rel_path, patterns)
 def _has_symlink_in_chain(path):
-    p = Path(path)
-    for cur in (p, *p.parents):
+    for cur in (Path(path), *Path(path).parents):
         try:
-            if cur.is_symlink():
-                return True
-        except OSError:
-            return True
+            if cur.is_symlink(): return True
+        except OSError: return True
     return False
-
 def resolve_default_cache_dir(env=None, uid=None):
     """返回当前用户私有隔离的 0700 多模态模型缓存目录，避免共享 /tmp 固定目录遭跨用户劫持或误删。"""
-    src = os.environ if env is None else env
-    my_uid = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
-    h = (src.get("HOME") or "").strip()
-    h_norm = h.rstrip("/\\") if len(h) > 1 else h
+    src, my_uid = (os.environ if env is None else env), (uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else None))
+    h = (src.get("HOME") or "").strip(); h_norm = h.rstrip("/\\") if len(h) > 1 else h
     if h_norm:
         hp = Path(h_norm)
-        if hp.is_absolute() and ".." not in hp.parts and not h_norm.startswith("//") and hp not in (Path("/"), Path("/tmp")) and not _has_symlink_in_chain(hp) and hp.is_dir():
-            if uid is not None or my_uid is None or hp.lstat().st_uid == my_uid:
-                return hp / ".cache" / "colab-nexus" / "mm_models"
+        if hp.is_absolute() and ".." not in hp.parts and not h_norm.startswith("//") and hp not in (Path("/"), Path("/tmp")) and not _has_symlink_in_chain(hp) and hp.is_dir() and (uid is not None or my_uid is None or hp.lstat().st_uid == my_uid):
+            return hp / ".cache" / "colab-nexus" / "mm_models"
     u = my_uid if my_uid is not None else 0
     return Path(f"/tmp/colab-nexus-mm-models-{u}") if (uid is not None or os.name == "posix") else Path(tempfile.gettempdir()) / f"colab-nexus-mm-models-{u}"
-
 def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
     """全链校验缓存根目录非符号链接、属主一致且无组/他人写权限，按需以 0700 安全创建。"""
     raw = str(raw_path or "").strip()
-    if not raw:
-        raise ValueError("模型缓存根目录为空")
-    norm = raw.rstrip("/\\") if len(raw) > 1 else raw
-    root = Path(norm)
-    if not root.is_absolute() or ".." in root.parts or norm.startswith("//") or root in (Path("/"), Path("/tmp")):
-        raise ValueError("模型缓存根目录路径非法")
+    if not raw: raise ValueError("模型缓存根目录为空")
+    norm = raw.rstrip("/\\") if len(raw) > 1 else raw; root = Path(norm)
+    if not root.is_absolute() or ".." in root.parts or norm.startswith("//") or root in (Path("/"), Path("/tmp")): raise ValueError("模型缓存根目录路径非法")
     uid = my_uid if my_uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
     chain = list(reversed((root, *root.parents)))
     for anc in chain:
-        if anc.is_symlink():
-            raise ValueError(f"模型缓存目录链路存在非法符号链接: {anc}")
-        if anc != root and anc.exists() and uid is not None and (anc.lstat().st_mode & 0o1000) == 0 and (anc.lstat().st_mode & 0o002) != 0:
-            raise ValueError(f"模型缓存父目录允许他人写入: {anc}")
+        if anc.is_symlink(): raise ValueError(f"模型缓存目录链路存在非法符号链接: {anc}")
+        if anc != root and anc.exists() and uid is not None and (anc.lstat().st_mode & 0o1000) == 0 and (anc.lstat().st_mode & 0o002) != 0: raise ValueError(f"模型缓存父目录允许他人写入: {anc}")
     if create:
         for d in (p for p in chain if not p.exists()):
-            if d.is_symlink():
-                raise ValueError(f"模型缓存目录存在非法符号链接: {d}")
+            if d.is_symlink(): raise ValueError(f"模型缓存目录存在非法符号链接: {d}")
             d.mkdir(mode=0o700, exist_ok=True)
-            if os.name == "posix":
-                os.chmod(d, 0o700)
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("模型缓存根目录不存在或非合法目录")
+            if os.name == "posix": os.chmod(d, 0o700)
+    if root.is_symlink() or not root.is_dir(): raise ValueError("模型缓存根目录不存在或非合法目录")
     if uid is not None:
         st = root.lstat()
-        if st.st_uid != uid:
-            raise ValueError("模型缓存根目录属主与当前用户不一致")
-        if (st.st_mode & 0o022) != 0:
-            raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
+        if st.st_uid != uid: raise ValueError("模型缓存根目录属主与当前用户不一致")
+        if (st.st_mode & 0o022) != 0: raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
     return root
 
 def _read_pid_file(pidf, my_uid):
@@ -365,36 +336,41 @@ def main():
     from huggingface_hub import HfApi, snapshot_download
 
     print(f"[星穹多模态] 正在检索仓库 {repo_id} 文件元数据与磁盘水位...", flush=True)
-    api, total_bytes, file_count, wanted_sizes, meta_ok = HfApi(), 0, 0, {}, False
+    api, total_bytes, file_count, wanted_sizes, meta_ok, saw_siblings, repo_has_weights = HfApi(), 0, 0, {}, False, False, False
     for attempt in range(2):
         try:
             siblings = list(getattr(api.repo_info(repo_id=repo_id, files_metadata=True), "siblings", None) or [])
+            saw_siblings = bool(siblings)
+            all_rfs = {str(getattr(s, "rfilename", "") or "") for s in siblings if getattr(s, "rfilename", None)}
+            repo_has_weights = any(rf.lower().endswith(_WEIGHT_EXTS) for rf in all_rfs)
             if prefer_fp16 and siblings:
-                all_rfs = {str(getattr(s, "rfilename", "") or "") for s in siblings}
+                # 仅当替代 FP16 变体与对应全精度权重均属于当前显式 allow/ignore 有效集合时，才跳过全精度副本
                 paired_fp32 = [
-                    glob.escape(rf[:-len(".fp16.safetensors")] + ".safetensors") for rf in sorted(all_rfs)
-                    if "/" in rf and rf.endswith(".fp16.safetensors") and not is_ignored(rf, ignore_patterns)
-                    and (rf[:-len(".fp16.safetensors")] + ".safetensors") in all_rfs
-                    and not is_ignored(rf[:-len(".fp16.safetensors")] + ".safetensors", ignore_patterns)
+                    glob.escape(fp32) for rf in sorted(all_rfs)
+                    if "/" in rf and rf.endswith(".fp16.safetensors")
+                    and is_allowed(rf, allow_patterns) and not is_ignored(rf, ignore_patterns)
+                    and (fp32 := rf[:-len(".fp16.safetensors")] + ".safetensors") in all_rfs
+                    and is_allowed(fp32, allow_patterns) and not is_ignored(fp32, ignore_patterns)
                 ]
                 if paired_fp32:
                     ignore_patterns.extend(paired_fp32)
                     print(f"[星穹多模态] 检测到 {len(paired_fp32)} 组半精度 fp16 变体权重，已自动跳过同组件全精度副本以降低盘占与内存峰值", flush=True)
             for sib in siblings:
                 rf = str(getattr(sib, "rfilename", "") or "")
-                if not rf or not is_allowed(rf, allow_patterns) or is_ignored(rf, ignore_patterns):
-                    continue
+                if not rf or not is_allowed(rf, allow_patterns) or is_ignored(rf, ignore_patterns): continue
                 sz = getattr(sib, "size", None)
                 if sz is None and (lfs_obj := getattr(sib, "lfs", None)):
                     sz = lfs_obj.get("size") if isinstance(lfs_obj, dict) else getattr(lfs_obj, "size", 0)
                 total_bytes += int(sz or 0); file_count += 1; wanted_sizes[rf] = int(sz or 0)
             meta_ok = total_bytes > 0; break
         except Exception as exc:
-            total_bytes, file_count, wanted_sizes = 0, 0, {}
-            if attempt == 0:
-                time.sleep(0.5)
-            else:
-                print(f"[星穹多模态][警告] 元数据查询失败（{type(exc).__name__}: {str(exc)[:120]}），将执行保守防爆盘体检", flush=True)
+            total_bytes, file_count, wanted_sizes, saw_siblings, repo_has_weights = 0, 0, {}, False, False
+            if attempt == 0: time.sleep(0.5)
+            else: print(f"[星穹多模态][警告] 元数据查询失败（{type(exc).__name__}: {str(exc)[:120]}），将执行保守防爆盘体检", flush=True)
+    if saw_siblings:
+        if not wanted_sizes: raise RuntimeError(f"模型下载规则冲突：仓库 {repo_id} 在当前 allow/ignore 筛选下未匹配到任何文件，已拒绝标记就绪")
+        if repo_has_weights and not any(rf.lower().endswith(_WEIGHT_EXTS) for rf in wanted_sizes):
+            raise RuntimeError(f"模型下载规则冲突：仓库 {repo_id} 存在权重文件但当前 allow/ignore 规则排除了全部权重，已拒绝标记就绪")
 
     target_dir.mkdir(mode=0o700, exist_ok=True)
     if target_dir.is_symlink() or not target_dir.is_dir() or (my_uid is not None and target_dir.lstat().st_uid != my_uid):
@@ -488,6 +464,17 @@ def main():
     finally:
         stop_evt.set(); mon_thread.join(timeout=1.0)
     if (final_res := _safe_resolve(target_dir)) is None: raise RuntimeError("模型缓存目录路径解析异常")
+    if wanted_sizes:
+        missing = []
+        for rf in wanted_sizes:
+            fp = target_dir / rf
+            fp_res = _safe_resolve(fp)
+            if fp.is_symlink() or fp_res is None or not fp_res.is_file(): missing.append(rf); continue
+            with contextlib.suppress(ValueError):
+                if os.path.commonpath([str(final_res), str(fp_res)]) != str(final_res): missing.append(rf); continue
+            st_fn = getattr(fp_res, "lstat", fp_res.stat)
+            if int(getattr(st_fn(), "st_size", 0) or 0) <= 0: missing.append(rf)
+        if missing: raise RuntimeError(f"模型下载完成后必需文件缺失或为空，已拒绝标记就绪：{', '.join(missing[:6])}")
     _write_path_file_atomic(path_file, str(final_res), my_uid=my_uid)
     print(f"[星穹多模态] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{final_res}", flush=True)
 if __name__ == "__main__":

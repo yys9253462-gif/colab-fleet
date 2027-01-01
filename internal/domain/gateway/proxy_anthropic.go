@@ -70,6 +70,11 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "anthropic", started) {
 		return
 	}
+	reqDepID, depErr := extractRequestedDeploymentID(r)
+	if depErr != nil {
+		writeAnthropicErrorWithCode(w, http.StatusBadRequest, depErr.Error(), "invalid_deployment_id")
+		return
+	}
 
 	isStream := false
 	if rawStream, exists := payload["stream"]; exists {
@@ -95,7 +100,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 
 	sampledMode := s.RuntimeMode(r.Context())
-	r = r.WithContext(withSampledMode(r.Context(), sampledMode))
+	r = r.WithContext(withRequestedDeploymentID(withSampledMode(r.Context(), sampledMode), reqDepID))
 	mode := string(sampledMode)
 	cfg, _ := s.GetConfig(r.Context())
 	affinityKey := extractChatAffinityKey(r.Header, payload)
@@ -320,7 +325,18 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			if callErr == nil {
 				s.recordNodeSuccessWithToken(cbTok)
 				s.recordDeploymentSuccess(depKey)
-				thinking, text, toolUses, stopReason := extractOpenAIAssistantPartsWithMeta(oaiResp, activeMeta)
+				thinking, text, toolUses, stopReason, hasMalformedTool := extractOpenAIAssistantPartsChecked(oaiResp, activeMeta)
+				if hasMalformedTool {
+					errMsg := "上游返回的工具调用参数不是完整合法的 JSON 对象或缺少必填参数"
+					s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+						Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
+						RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: mode,
+						LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
+					})
+					setGatewayAttemptHeaders(w, target.NodeID, mode)
+					writeAnthropicErrorWithCode(w, http.StatusBadGateway, errMsg, "invalid_upstream_tool_call")
+					return
+				}
 				pTok, cTok := unaryChatUsage(activePayload, oaiResp)
 				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
 				return
@@ -403,8 +419,10 @@ func writeAnthropicError(w http.ResponseWriter, statusCode int, message string) 
 
 func anthropicErrorType(statusCode int) string {
 	switch statusCode {
-	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return "invalid_request_error"
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large"
 	case http.StatusUnauthorized:
 		return "authentication_error"
 	case http.StatusForbidden:
@@ -1513,15 +1531,32 @@ func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, to
 }
 
 func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTranslationResult) (thinking, text string, toolUses []map[string]any, stopReason string) {
+	thinking, text, toolUses, stopReason, _ = extractOpenAIAssistantPartsChecked(resp, meta)
+	return thinking, text, toolUses, stopReason
+}
+
+// isEmptyAnthropicToolArgs 判断原始参数是否为显式缺省空值（nil、空串或字面 null），仅允许对无必填字段工具兼容回退为 {}。
+func isEmptyAnthropicToolArgs(raw any) bool {
+	if raw == nil {
+		return true
+	}
+	if s, ok := raw.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		return trimmed == "" || trimmed == "null"
+	}
+	return false
+}
+
+func extractOpenAIAssistantPartsChecked(resp map[string]any, meta anthropicTranslationResult) (thinking, text string, toolUses []map[string]any, stopReason string, hasMalformedTool bool) {
 	choices, ok := resp["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		return "", "", nil, "end_turn"
+		return "", "", nil, "end_turn", false
 	}
 	ch, _ := choices[0].(map[string]any)
 	rawFinishReason, _ := ch["finish_reason"].(string)
 	msg, _ := ch["message"].(map[string]any)
 	if msg == nil {
-		return "", "", nil, mapAnthropicStopReason(rawFinishReason, false)
+		return "", "", nil, mapAnthropicStopReason(rawFinishReason, false), false
 	}
 	text = extractAnthropicTextFromOpenAI(msg["content"])
 	thinking, _ = msg["reasoning_content"].(string)
@@ -1534,6 +1569,10 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 	isLengthTruncated := strings.EqualFold(strings.TrimSpace(rawFinishReason), "length")
 	hasTruncatedTool := false
 	usedIDs := make(map[string]struct{})
+	effectiveAllowedNames := meta.allowedToolNames
+	if meta.toolChoiceMode == "named" && strings.TrimSpace(meta.forcedToolName) != "" {
+		effectiveAllowedNames = map[string]struct{}{strings.TrimSpace(meta.forcedToolName): {}}
+	}
 	appendToolCall := func(rawID string, fn map[string]any) {
 		if fn == nil || meta.forbidAllTools || (meta.disableParallel && len(toolUses) > 0) {
 			return
@@ -1545,10 +1584,10 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 			}
 			return
 		}
-		// 若本次请求声明了工具白名单，过滤掉上游幻觉或截断产生的未声明幽灵工具；
-		// 若处于 length 长度截断且参数为空/未闭合（典型如后续工具在函数名阶段截断为半截前缀），同步置截断标记保留 max_tokens。
-		if len(meta.allowedToolNames) > 0 {
-			if _, allowed := meta.allowedToolNames[name]; !allowed {
+		// 显式具名 tool_choice 与声明白名单双重约束：非目标工具或未声明幽灵工具绝不放行；
+		// 若处于 length 长度截断且参数为空/未闭合，同步置截断标记保留 max_tokens。
+		if len(effectiveAllowedNames) > 0 {
+			if _, allowed := effectiveAllowedNames[name]; !allowed {
 				if isLengthTruncated {
 					if _, validObj := parseStrictAnthropicToolInputObject(fn["arguments"]); !validObj {
 						hasTruncatedTool = true
@@ -1557,29 +1596,43 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 				return
 			}
 		}
-		var inputObj map[string]any
-		if isLengthTruncated {
-			parsed, validObj := parseStrictAnthropicToolInputObject(fn["arguments"])
-			if !validObj {
-				// length 截断下的残缺或空参数绝不伪造 {}，亦不抢占禁用并行唯一名额。
-				hasTruncatedTool = true
-				return
-			}
-			inputObj = parsed
-		} else {
-			inputObj = normalizeAnthropicToolInputObject(fn["arguments"])
-		}
 		var schema map[string]any
 		if meta.toolSchemas != nil {
 			schema = meta.toolSchemas[name]
+		}
+		requiredFields := collectSchemaRequiredFields(schema, 0)
+		_, isZero := meta.zeroParamTools[name]
+
+		var inputObj map[string]any
+		parsed, validObj := parseStrictAnthropicToolInputObject(fn["arguments"])
+		if validObj {
+			inputObj = parsed
+		} else if isLengthTruncated {
+			// length 截断下的残缺或空参数绝不伪造 {}，亦不抢占禁用并行唯一名额。
+			hasTruncatedTool = true
+			return
+		} else if len(requiredFields) == 0 && (isZero || isEmptyAnthropicToolArgs(fn["arguments"])) {
+			// 仅对无必填参数的零参工具或显式空缺省参数保留兼容空对象 {}；非空损坏 JSON 绝不静默伪造 {}。
+			inputObj = map[string]any{}
+		} else {
+			hasMalformedTool = true
+			return
 		}
 		if schema != nil {
 			if unwrapped := unwrapStringifiedSchemaFields(inputObj, schema); unwrapped != nil {
 				inputObj = unwrapped
 			}
 		}
-		if _, isZero := meta.zeroParamTools[name]; isZero {
+		if isZero {
 			inputObj = sanitizeZeroParamToolInput(name, inputObj, schema)
+		}
+		if len(missingRequiredSchemaFields(inputObj, schema)) > 0 {
+			if isLengthTruncated {
+				hasTruncatedTool = true
+			} else {
+				hasMalformedTool = true
+			}
+			return
 		}
 		toolUses = append(toolUses, map[string]any{
 			"type":  "tool_use",
@@ -1600,9 +1653,9 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 		}
 	} else if legacyFn, ok := msg["function_call"].(map[string]any); ok {
 		appendToolCall("", legacyFn)
-	} else if !meta.forbidAllTools && len(meta.allowedToolNames) > 0 {
+	} else if !meta.forbidAllTools && len(effectiveAllowedNames) > 0 {
 		// 上游未返回结构化工具调用时，复用同源 <tool_call> 标签兜底提取器扫描正文及空正文时的思考尾部。
-		remText, calls := extractToolCallTagsFromText(text, meta.allowedToolNames, meta.toolSchemas)
+		remText, calls := extractToolCallTagsFromText(text, effectiveAllowedNames, meta.toolSchemas)
 		if isLengthTruncated && hasUnclosedToolCallTag(remText) {
 			hasTruncatedTool = true
 		}
@@ -1612,7 +1665,7 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 				appendToolCall("", map[string]any{"name": c.name, "arguments": c.args})
 			}
 		} else if strings.TrimSpace(text) == "" && thinking != "" {
-			remThinking, rCalls := extractToolCallTagsFromText(thinking, meta.allowedToolNames, meta.toolSchemas)
+			remThinking, rCalls := extractToolCallTagsFromText(thinking, effectiveAllowedNames, meta.toolSchemas)
 			if isLengthTruncated && hasUnclosedToolCallTag(remThinking) {
 				hasTruncatedTool = true
 			}
@@ -1625,7 +1678,7 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 		}
 	}
 
-	hasExecutableToolUse := len(toolUses) > 0 && !(isLengthTruncated && hasTruncatedTool)
+	hasExecutableToolUse := len(toolUses) > 0 && !(isLengthTruncated && hasTruncatedTool) && !hasMalformedTool
 	stopReason = mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
-	return thinking, text, toolUses, stopReason
+	return thinking, text, toolUses, stopReason, hasMalformedTool
 }

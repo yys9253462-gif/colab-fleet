@@ -7,7 +7,15 @@ import { ChevronDown, ChevronLeft, ChevronRight, RotateCcw, RefreshCw } from "lu
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskAccountAlias } from "@/shared/utils/format";
-import { formatLedgerAmount, formatRecordTime, ledgerRecordParams, type LedgerGpuFilter } from "./ledgerRecords";
+import {
+  formatLedgerAmount,
+  formatRecordTime,
+  ledgerRecordParams,
+  mergeLedgerFilterAccounts,
+  resolveLedgerRecordCategory,
+  type LedgerFilterAccountOption,
+  type LedgerGpuFilter
+} from "./ledgerRecords";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
@@ -29,8 +37,8 @@ const props = withDefaults(
     mode: "live" | "simulation";
     /** 统计窗口天数 */
     days: number;
-    /** 可供筛选的账号维度汇总 */
-    accounts: AccountSpendStat[];
+    /** 可供筛选的账号维度汇总或合并候选列表 */
+    accounts: Array<AccountSpendStat | LedgerFilterAccountOption>;
     /** 可供筛选的显卡维度汇总 */
     gpuTypes: GPUSpendStat[];
     /** 外部双向联动钻取的账号编号 */
@@ -48,6 +56,10 @@ const emit = defineEmits<{
   (e: "switch-mode", next: "live" | "simulation"): void;
   (e: "update:accountFilter", val: string): void;
   (e: "update:gpuFilter", val: LedgerGpuFilter): void;
+  (e: "records-observed", payload: {
+    items: Array<Pick<LedgerRecordOut, "account_id" | "account_alias" | "balance_adjustment_cu">>;
+    complete: boolean;
+  }): void;
 }>();
 
 const ui = useUiStore();
@@ -60,17 +72,6 @@ const jumpPageInput = ref("");
 const selectedAccountId = ref(props.accountFilter || "");
 const selectedGpuType = ref<LedgerGpuFilter>(props.gpuFilter);
 const namedGpuTypes = computed(() => props.gpuTypes.filter(gpu => gpu.gpu_type));
-// 若当前通过网址参数或仅含余额校准流水的账号不在汇总列表中，保留该已选选项避免下拉框回退为空白。
-const hasUnlistedSelectedAccount = computed(
-  () => Boolean(selectedAccountId.value) && !props.accounts.some(acc => acc.account_id === selectedAccountId.value)
-);
-// 若深链或零净耗显卡档位暂不在汇总列表内，保留该已选选项避免下拉框回退为空白。
-const hasUnlistedSelectedGpu = computed(
-  () =>
-    typeof selectedGpuType.value === "string" &&
-    selectedGpuType.value !== "" &&
-    !namedGpuTypes.value.some(gpu => gpu.gpu_type === selectedGpuType.value)
-);
 // 原有选项值保留实际卡型名；额外的表单选项不能占用任何历史卡型的值。
 const unassignedOption = computed(() => {
   const names = new Set(namedGpuTypes.value.map(gpu => gpu.gpu_type));
@@ -134,8 +135,106 @@ const recordsQuery = useQuery({
 });
 const recordsPending = computed(() => !props.enabled || recordsQuery.isLoading.value);
 
-const items = computed(() => (recordsQuery.data.value?.items ?? []).map(row => ({ ...row, amount: resolveAmountDisplay(row) })));
+const rawItems = computed(() => recordsQuery.data.value?.items ?? []);
 const total = computed(() => recordsQuery.data.value?.total ?? 0);
+
+// 合并父级候选清单与当前明细表中出现的所有账号（包含仅有余额调整流水的账号与历史已删除账号）
+const mergedAccountOptions = computed<LedgerFilterAccountOption[]>(() => {
+  const fromProps: LedgerFilterAccountOption[] = props.accounts
+    .filter((acc) => Boolean(acc.account_id))
+    .map((acc) => ({
+      account_id: acc.account_id,
+      account_alias: acc.account_alias || acc.account_id,
+      consumed_cu: acc.consumed_cu ?? 0,
+      records_count: Math.max(0, Number(acc.records_count) || 0),
+      count_known: "count_known" in acc ? Boolean(acc.count_known) : true,
+      source: "source" in acc ? acc.source : "spend_summary"
+    }));
+  const observedComplete = !selectedAccountId.value && selectedGpuType.value === "" && total.value <= rawItems.value.length;
+  if (typeof mergeLedgerFilterAccounts === "function") {
+    const backendLike = fromProps.filter((x) => x.source === "backend_all");
+    const spendLike = fromProps.filter((x) => x.source === "spend_summary");
+    const dirLike = fromProps
+      .filter((x) => x.source === "directory" || x.source === "observed_records")
+      .map((x) => ({ id: x.account_id, alias: x.account_alias }));
+    const merged = mergeLedgerFilterAccounts({
+      backendFilterAccounts: backendLike.length > 0 ? backendLike : undefined,
+      byAccount: spendLike,
+      observedRecords: rawItems.value,
+      observedRecordsComplete: observedComplete,
+      directoryAccounts: dirLike
+    });
+    // 保留父级传入的 observed_records 来源信息
+    const propObservedMap = new Map(fromProps.filter((x) => x.source === "observed_records").map((x) => [x.account_id, x]));
+    return merged.map((opt) => {
+      const po = propObservedMap.get(opt.account_id);
+      if (po && opt.source === "directory") {
+        return { ...opt, records_count: po.records_count, count_known: po.count_known, source: "observed_records" };
+      }
+      return opt;
+    });
+  }
+  const byId = new Map<string, LedgerFilterAccountOption>(fromProps.map((x) => [x.account_id, x]));
+  for (const row of rawItems.value) {
+    const id = (row.account_id ?? "").trim();
+    if (!id || byId.has(id)) continue;
+    byId.set(id, {
+      account_id: id,
+      account_alias: row.account_alias?.trim() || id,
+      consumed_cu: 0,
+      records_count: 1,
+      count_known: false,
+      source: "observed_records"
+    });
+  }
+  return Array.from(byId.values());
+});
+
+// 将已观察到的流水账号回传给父页，确保筛选下拉与导出作用域共享仅调账账号及历史已删除账号
+watch(
+  [rawItems, total, selectedAccountId, selectedGpuType],
+  ([rows, totalCount, accFilter, gpuFilter]) => {
+    if (!rows.length) return;
+    const isUnfilteredAll = !accFilter && gpuFilter === "";
+    if (!isUnfilteredAll) return;
+    emit("records-observed", {
+      items: rows.map((r) => ({
+        account_id: r.account_id,
+        account_alias: r.account_alias,
+        balance_adjustment_cu: r.balance_adjustment_cu
+      })),
+      complete: totalCount <= rows.length
+    });
+  },
+  { immediate: true }
+);
+
+// 若当前通过网址深链传入了一个不在任何候选与流水中存在的账号编号，保留兜底选项避免下拉框回退为空白。
+const hasUnlistedSelectedAccount = computed(
+  () => Boolean(selectedAccountId.value) && !mergedAccountOptions.value.some((acc) => acc.account_id === selectedAccountId.value)
+);
+// 若深链或零净耗显卡档位暂不在汇总列表内，保留该已选选项避免下拉框回退为空白。
+const hasUnlistedSelectedGpu = computed(
+  () =>
+    typeof selectedGpuType.value === "string" &&
+    selectedGpuType.value !== "" &&
+    !namedGpuTypes.value.some((gpu) => gpu.gpu_type === selectedGpuType.value)
+);
+
+function formatAccountOptionLabel(acc: LedgerFilterAccountOption): string {
+  const name = maskAccountAlias(acc.account_alias || acc.account_id, ui.privacyMask);
+  if (acc.count_known) return `${name}（${acc.records_count} 笔）`;
+  if (acc.source === "observed_records") return `${name}（含调账流水）`;
+  return name;
+}
+
+const items = computed(() =>
+  rawItems.value.map((row) => ({
+    ...row,
+    amount: resolveAmountDisplay(row),
+    category: resolveLedgerRecordCategory(row)
+  }))
+);
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 // 清理或筛选后总页数变少时把当前页拉回范围内，避免停在越界空页。
 watch(totalPages, (maxPage) => {
@@ -183,12 +282,18 @@ function resolveAmountDisplay(row: LedgerRecordOut) {
   };
 }
 
-function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolveAmountDisplay> }): string {
+function buildCopyText(
+  row: LedgerRecordOut & {
+    amount: ReturnType<typeof resolveAmountDisplay>;
+    category?: ReturnType<typeof resolveLedgerRecordCategory>;
+  }
+): string {
   const accName = ui.privacyMask
     ? maskAccountAlias(row.account_alias || row.account_id || "未知账号", true)
     : row.account_alias || row.account_id || "未知账号";
   const amount = row.amount;
-  return `[${formatRecordTime(row.created_at)}] ${accName} | ${amount.kindLabel} | ${amount.text} | ${displayNote(row.note) || "无备注"}`;
+  const cat = row.category ?? resolveLedgerRecordCategory(row);
+  return `[${formatRecordTime(row.created_at)}] ${accName} | ${cat.detailLabel} | ${amount.kindLabel} | ${amount.text} | ${displayNote(row.note) || "无备注"}`;
 }
 </script>
 
@@ -206,9 +311,8 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
           <option v-if="hasUnlistedSelectedAccount" :value="selectedAccountId">
             {{ maskAccountAlias(selectedAccountId, ui.privacyMask) }}（仅调账/已指定）
           </option>
-          <option v-for="acc in accounts" :key="acc.account_id" :value="acc.account_id">
-            {{ maskAccountAlias(acc.account_alias || acc.account_id, ui.privacyMask) }}
-            （{{ acc.records_count }} 笔）
+          <option v-for="acc in mergedAccountOptions" :key="acc.account_id" :value="acc.account_id">
+            {{ formatAccountOptionLabel(acc) }}
           </option>
         </select>
 
@@ -307,6 +411,14 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                     :label="row.mode === 'live' ? '真实云端' : '仿真演练'"
                     size="xs"
                   />
+                  <StatusBadge
+                    v-if="row.category"
+                    data-testid="ledger-category-badge"
+                    :tone="row.category.tone"
+                    :label="row.category.badgeLabel"
+                    :title="row.category.detailLabel"
+                    size="xs"
+                  />
                 </div>
                 <div class="entry-type">
                   <span class="text-nexus-secondary">{{ row.amount.kindLabel }}</span>
@@ -337,6 +449,9 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
             class="entry-expanded"
           >
             <div class="font-mono text-[10px] text-nexus-muted break-all">流水编号：{{ row.id }}</div>
+            <div v-if="row.category" class="text-[11px] text-nexus-secondary" data-testid="ledger-category-detail">
+              统计口径：{{ row.category.detailLabel }}
+            </div>
             <p class="whitespace-pre-wrap break-words text-xs leading-relaxed text-nexus-text">
               {{ displayNote(row.note) || "该条流水未附带额外备注说明。" }}
             </p>
@@ -405,11 +520,21 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                 {{ row.amount.text }}
               </td>
               <td class="whitespace-nowrap px-3 py-2.5">
-                <StatusBadge
-                  :tone="row.mode === 'live' ? 'success' : 'warning'"
-                  :label="row.mode === 'live' ? '真实云端' : '仿真演练'"
-                  size="xs"
-                />
+                <div class="flex flex-wrap items-center gap-1">
+                  <StatusBadge
+                    :tone="row.mode === 'live' ? 'success' : 'warning'"
+                    :label="row.mode === 'live' ? '真实云端' : '仿真演练'"
+                    size="xs"
+                  />
+                  <StatusBadge
+                    v-if="row.category"
+                    data-testid="ledger-category-badge"
+                    :tone="row.category.tone"
+                    :label="row.category.badgeLabel"
+                    :title="row.category.detailLabel"
+                    size="xs"
+                  />
+                </div>
               </td>
               <td class="max-w-[340px] truncate px-3 py-2.5 text-nexus-muted" :title="displayNote(row.note)">
                 {{ displayNote(row.note) || "--" }}
@@ -424,6 +549,10 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                       <span class="font-mono">流水编号：{{ row.id }}</span>
                       <span>·</span>
                       <span>入账时间：{{ formatRecordTime(row.created_at) }}</span>
+                      <template v-if="row.category">
+                        <span>·</span>
+                        <span data-testid="ledger-category-detail">统计口径：{{ row.category.detailLabel }}</span>
+                      </template>
                     </div>
                     <p class="whitespace-pre-wrap break-words leading-relaxed text-nexus-text">
                       {{ displayNote(row.note) || "该条流水未附带额外备注说明。" }}

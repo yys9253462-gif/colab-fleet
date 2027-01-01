@@ -579,10 +579,11 @@ type imageJobRecord struct {
 	receiptMu      sync.Mutex // 单任务回执持久化顺序锁；严格位于 mu 之外，避免持内存锁执行同步写库阻塞查询与订阅
 	receiptSeq     uint64
 	finalizing     bool // 内部态：正在落盘终态回执，期间对外快照保持非终态且绝不暴露结果，确保单调可见
-	id             string
-	keyID          string
-	keyHash        string
-	strategy       string
+	id                    string
+	keyID                 string
+	keyHash               string
+	strategy              string
+	requestedDeploymentID string
 	payloadBytes   int64
 	resultBytes    int64
 	dispatchTarget *RouteTarget
@@ -1105,7 +1106,7 @@ func (m *imageJobManager) dequeueAndClaim() (*imageJobRecord, context.Context, c
 				m.mu.Unlock()
 				continue
 			}
-			runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), job.mode), job.createdAt.Add(job.timeout))
+			runCtx, cancel := context.WithDeadline(withRequestedDeploymentID(withSampledMode(context.Background(), job.mode), job.requestedDeploymentID), job.createdAt.Add(job.timeout))
 			job.cancel = cancel
 			job.status = "running"
 			job.stage = "Scheduling image generation"
@@ -1645,7 +1646,12 @@ func (s *Service) submitAsyncImageJob(w http.ResponseWriter, r *http.Request, ke
 		writeOpenAIError(w, http.StatusServiceUnavailable, "Image job mode unavailable or changed", "server_error", "job_mode_unavailable")
 		return
 	}
-	r = r.WithContext(withSampledMode(r.Context(), mode))
+	reqDepID, depErr := extractRequestedDeploymentID(r)
+	if depErr != nil {
+		writeOpenAIError(w, http.StatusBadRequest, depErr.Error(), "invalid_request_error", "invalid_deployment_id")
+		return
+	}
+	r = r.WithContext(withRequestedDeploymentID(withSampledMode(r.Context(), mode), reqDepID))
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "image", key.AllowedModels)
 	if rErr != nil {
 		if rErr == ErrModelNotAllowed {
@@ -1681,7 +1687,7 @@ func (s *Service) submitAsyncImageJob(w http.ResponseWriter, r *http.Request, ke
 		}
 	}
 	j := &imageJobRecord{id: newRandomJobID(), keyID: key.ID, keyHash: core.HashToken(strings.TrimSpace(extractGatewayAPIKeyForProtocol(r, "openai-image"))),
-		model: target.ModelName, mode: mode, strategy: strategy, payload: cloneShallowMap(payload), delivery: delivery, timeout: timeout,
+		model: target.ModelName, mode: mode, strategy: strategy, requestedDeploymentID: reqDepID, payload: cloneShallowMap(payload), delivery: delivery, timeout: timeout,
 		status: "queued", stage: "Queued", progress: 5, createdAt: now, updatedAt: now}
 	snap, err := s.imageJobs.submit(j)
 	if err != nil {

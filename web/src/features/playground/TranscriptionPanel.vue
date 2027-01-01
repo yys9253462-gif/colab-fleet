@@ -22,6 +22,7 @@ import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 const props = defineProps<{
   model: string;
   apiKey: string;
+  deploymentId?: string;
   issuingKey?: boolean;
   prefillLanguage?: { id: number; language: string } | null;
 }>();
@@ -63,9 +64,14 @@ const errorGuide = ref<PlaygroundErrorGuide | null>(null);
 const simulated = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
-const canDownloadSubtitle = computed(
-  () => Boolean(text.value) && (resultFormat.value === "srt" || resultFormat.value === "vtt" || resultFormat.value === "verbose_json")
-);
+// 详细时间戳（verbose_json）在无语音时展示文本合法为空，只要已完成转写且保留了有效原始结构即可下载 .json
+const canDownloadSubtitle = computed(() => {
+  if (text.value === null) return false;
+  if (resultFormat.value === "verbose_json") {
+    return rawResultPayload.value.trim().length > 0;
+  }
+  return Boolean(text.value) && (resultFormat.value === "srt" || resultFormat.value === "vtt");
+});
 const downloadButtonLabel = computed(() => {
   if (resultFormat.value === "srt") return "下载 .srt 字幕";
   if (resultFormat.value === "vtt") return "下载 .vtt 字幕";
@@ -178,9 +184,13 @@ function previewMime(selection: File): string {
 function formatSegmentTime(sec: unknown): string {
   const num = Number(sec);
   if (!Number.isFinite(num) || num < 0) return "00:00.00";
-  const mins = Math.floor(num / 60);
-  const rem = num - mins * 60;
-  return `${String(mins).padStart(2, "0")}:${rem.toFixed(2).padStart(5, "0")}`;
+  // 先统一四舍五入为整数厘秒再按 6000 厘秒拆分分/秒，杜绝 59.999 显示成 00:60.00 等跨分钟未进位错误
+  const totalCentis = Math.round(num * 100);
+  const mins = Math.floor(totalCentis / 6000);
+  const remCentis = totalCentis % 6000;
+  const secs = Math.floor(remCentis / 100);
+  const centis = remCentis % 100;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(centis).padStart(2, "0")}`;
 }
 
 function downloadTranscript(): void {
@@ -290,9 +300,16 @@ async function transcribe(): Promise<void> {
   let lastHttpStatus = 0;
 
   try {
+    const pinnedDeploymentId = (props.deploymentId || "").trim();
+    const requestHeaders: Record<string, string> = {
+      Authorization: "Bearer " + props.apiKey.trim()
+    };
+    if (pinnedDeploymentId) {
+      requestHeaders["X-Nexus-Deployment-ID"] = pinnedDeploymentId;
+    }
     const res = await modelFetch(resolveApiUrl("/v1/audio/transcriptions"), {
       method: "POST",
-      headers: { Authorization: "Bearer " + props.apiKey.trim() },
+      headers: requestHeaders,
       body: form,
       signal: controller.signal
     }, 10 * 60_000);

@@ -715,6 +715,9 @@ func restorePreviousDesktop(target, helper, data string) error {
 		return err
 	}
 	defer dbPlan.cleanup()
+	if err = dbPlan.setExecutableDigests(helper, target); err != nil {
+		return err
+	}
 	// 原程序副本即当前更新助手，先拷贝到目标卷临时文件，确保后续重命名具备原子性。
 	rollback, err := os.CreateTemp(filepath.Dir(target), ".colab-fleet-*.rollback")
 	if err != nil {
@@ -728,8 +731,14 @@ func restorePreviousDesktop(target, helper, data string) error {
 	if err = dbPlan.apply(); err != nil {
 		return err
 	}
+	if err = triggerDesktopRecoveryFault("before_replace_exe"); err != nil {
+		return dbPlan.undoApplied(err)
+	}
 	if err = replaceDesktopFile(rollbackName, target); err != nil {
 		return dbPlan.undoApplied(err)
+	}
+	if err = dbPlan.markExeRestored(); err != nil {
+		return err
 	}
 	dbPlan.finish()
 	return nil

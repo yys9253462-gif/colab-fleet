@@ -794,7 +794,7 @@ test("CL64 B12-08 & B12-12：ImagePanel 拦截越界 CFG/Seed 不静默丢弃，
 
   // VideoPanel 同样固化来源 model 并监听模型切换中止
   const videoSrc = readSrc("features/playground/VideoPanel.vue");
-  assert.match(videoSrc, /buildReadableDownloadName\('星穹视频',\s*v\.model,\s*v\.prompt,\s*'mp4'\)/);
+  assert.match(videoSrc, /buildReadableDownloadName\('星穹视频',\s*v\.model,\s*v\.prompt,\s*(?:v\.ext\s*\|\|\s*)?'mp4'\)/);
   assert.match(videoSrc, /watch\(\s*\(\)\s*=>\s*props\.model/);
 });
 

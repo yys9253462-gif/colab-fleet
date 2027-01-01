@@ -71,14 +71,14 @@ function formatRunway(account?: AccountPoints): string {
         <template v-else-if="!account">核对节点关联的账号后，可查看计算点。</template>
         <template v-else-if="account.remaining == null">{{ account.remainingNote === "未公开" ? "上游未提供该账号的计算点余额。" : "账号完成首次余额同步后显示计算点。" }}</template>
         <template v-else>
-          剩余计算点取自最近一次官方余额同步。预计可用计算点按有效账面余额扣减同步后仍在用的云卡消耗，新开卡从开卡时起算。
+          剩余计算点取自最近一次官方余额同步。预计可用计算点按有效账面余额扣减同步后在途消耗（单卡在途估算上限 2 小时，新开卡从开卡时起算，待复核停机云卡按仍在计费纳入估算）。
           <template v-if="account.rate != null">账号当前合计费率 {{ formatCuRate(account.rate) }}。</template>
           <template v-if="account.estimateDetail">{{ account.estimateDetail }}</template>
           <template v-else-if="account.estimateNote === '待核对费率'">部分在用显卡的费率尚待核对。</template>
           <template v-else-if="account.estimated == null">批次到期或卡的起始时间不明确时，请重新同步账号余额。</template>
           <template v-else>可用时长按预计可用计算点与当前合计费率同源估算，并结合已确认到期批次。</template>
           <template v-if="account.hasUnconfirmedExpiry"> 含到期日待确认批次，未含未知到期日风险。</template>
-          <template v-if="(account.unverifiedStoppedCount ?? 0) > 0"> 另有 {{ account.unverifiedStoppedCount }} 张待复核停机云卡仍可能产生费用。</template>
+          <template v-if="(account.unverifiedStoppedCount ?? 0) > 0"> 其中含 {{ account.unverifiedStoppedCount }} 张待复核停机云卡，已按可能继续计费纳入当前燃速与预计可用计算点。</template>
         </template>
       </p>
     </details>

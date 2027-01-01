@@ -321,8 +321,22 @@ func (a *audioScheduler) acquireForDeployment(ctx context.Context, nodeID, deplo
 		slot.seenASRAt = now
 	}
 	coresident = slot.isCoresidentLocked(now)
-	// 当无同节点排队项（防插队饿死）且同时满足部署级上限与节点总预算时立即放行。
-	if len(slot.waiters) == 0 && a.canAdmitLocked(slot, dep, nil, coresident) {
+	// #56：同节点低并发部署（如 ASR max=1）已有排队项时，只要当前部署自身无排队且满足双层容量护栏、
+	// 且队列中不存在优先级更高或相等且当前同样可放行的等待者，就允许直接放行，消除跨部署队头阻塞。
+	canBypass := dep.waiters == 0 && a.canAdmitLocked(slot, dep, nil, coresident)
+	if canBypass && len(slot.waiters) > 0 {
+		for _, existing := range slot.waiters {
+			if existing.priority < priority {
+				break
+			}
+			exDep := slot.deployments[existing.deploymentKey]
+			if exDep != nil && a.canAdmitLocked(slot, exDep, existing, coresident) {
+				canBypass = false
+				break
+			}
+		}
+	}
+	if canBypass {
 		slot.active++
 		dep.active++
 		if kind == "tts" {
@@ -359,6 +373,15 @@ func (a *audioScheduler) acquireForDeployment(ctx context.Context, nodeID, deplo
 	}
 	if !inserted {
 		slot.waiters = append(slot.waiters, waiter)
+	}
+	// 入队或部署配置刷新后立即扫描一次可放行候选，避免可用容量在等待释放事件期间空闲饥饿。
+	a.wakeEligibleLocked(slot, now)
+	select {
+	case <-waiter.ready:
+		coresident = slot.isCoresidentLocked(now)
+		a.mu.Unlock()
+		return a.makeRelease(nodeID, depKey, kind), coresident, nil
+	default:
 	}
 	a.mu.Unlock()
 
@@ -563,41 +586,83 @@ type parsedWAVPCM struct {
 }
 
 func extractLinearWAVPCM(raw []byte) (parsedWAVPCM, bool) {
-	if len(raw) < 44 || !bytes.Equal(raw[:4], []byte("RIFF")) || !bytes.Equal(raw[8:12], []byte("WAVE")) {
+	if !validWAV(raw) || !bytes.Equal(raw[:4], []byte("RIFF")) || !bytes.Equal(raw[8:12], []byte("WAVE")) {
 		return parsedWAVPCM{}, false
 	}
-	var out parsedWAVPCM
-	var gotFmt, gotData bool
-	pos := 12
-	for pos+8 <= len(raw) {
-		chunkID := string(raw[pos : pos+4])
-		chunkSize := int(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
-		pos += 8
-		if chunkSize < 0 || pos+chunkSize > len(raw) {
-			break
+	end := len(raw)
+	if riffSize := binary.LittleEndian.Uint32(raw[4:8]); riffSize != 0 && riffSize != 0xffffffff {
+		if riffSize < 4 || uint64(riffSize) > uint64(end-8) {
+			return parsedWAVPCM{}, false
 		}
-		chunk := raw[pos : pos+chunkSize]
+		end = int(riffSize) + 8
+	}
+	var out parsedWAVPCM
+	var gotFmt bool
+	var dataChunks [][]byte
+	var totalData int
+	for pos := 12; pos < end; {
+		if end-pos < 8 {
+			return parsedWAVPCM{}, false
+		}
+		chunkID := string(raw[pos : pos+4])
+		size := uint64(binary.LittleEndian.Uint32(raw[pos+4 : pos+8]))
+		pos += 8
+		remaining := uint64(end - pos)
+		if chunkID == "data" {
+			switch {
+			case size == 0xffffffff:
+				size = remaining
+			case size == 0 && !followsWAVChunk(raw[pos:end], binary.LittleEndian):
+				size = remaining
+			}
+		}
+		if size > remaining {
+			return parsedWAVPCM{}, false
+		}
+		chunk := raw[pos : pos+int(size)]
 		switch chunkID {
 		case "fmt ":
-			if len(chunk) >= 16 {
-				out.audioFormat = binary.LittleEndian.Uint16(chunk[0:2])
-				out.numChannels = binary.LittleEndian.Uint16(chunk[2:4])
-				out.sampleRate = binary.LittleEndian.Uint32(chunk[4:8])
-				out.byteRate = binary.LittleEndian.Uint32(chunk[8:12])
-				out.blockAlign = binary.LittleEndian.Uint16(chunk[12:14])
-				out.bitsPerSample = binary.LittleEndian.Uint16(chunk[14:16])
-				gotFmt = out.audioFormat == 1 && out.numChannels > 0 && out.sampleRate > 0
+			if gotFmt || len(chunk) < 16 {
+				return parsedWAVPCM{}, false
 			}
+			out.audioFormat = binary.LittleEndian.Uint16(chunk[0:2])
+			out.numChannels = binary.LittleEndian.Uint16(chunk[2:4])
+			out.sampleRate = binary.LittleEndian.Uint32(chunk[4:8])
+			out.byteRate = binary.LittleEndian.Uint32(chunk[8:12])
+			out.blockAlign = binary.LittleEndian.Uint16(chunk[12:14])
+			out.bitsPerSample = binary.LittleEndian.Uint16(chunk[14:16])
+			if out.audioFormat != 1 || out.numChannels == 0 || out.sampleRate == 0 || out.blockAlign == 0 {
+				return parsedWAVPCM{}, false
+			}
+			gotFmt = true
 		case "data":
-			out.pcm = chunk
-			gotData = true
+			// #69：按容器原始顺序保留全部合法 data 块采样，绝不只保留最后一块。
+			if len(chunk) > 0 {
+				dataChunks = append(dataChunks, chunk)
+				totalData += len(chunk)
+			}
 		}
-		pos += chunkSize
-		if chunkSize%2 == 1 {
+		pos += int(size)
+		if size%2 == 1 && pos < end {
 			pos++
 		}
 	}
-	return out, gotFmt && gotData
+	if !gotFmt || totalData == 0 || uint64(totalData)%uint64(out.blockAlign) != 0 {
+		return parsedWAVPCM{}, false
+	}
+	if len(dataChunks) == 1 {
+		out.pcm = dataChunks[0]
+	} else {
+		merged := make([]byte, 0, totalData)
+		for _, c := range dataChunks {
+			if uint64(len(c))%uint64(out.blockAlign) != 0 {
+				return parsedWAVPCM{}, false
+			}
+			merged = append(merged, c...)
+		}
+		out.pcm = merged
+	}
+	return out, true
 }
 
 func buildWAVHeader(meta parsedWAVPCM, dataSize uint32) []byte {

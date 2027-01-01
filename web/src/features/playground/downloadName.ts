@@ -14,6 +14,34 @@ function sanitizeSegment(raw: string, maxLen: number): string {
     .slice(0, maxLen);
 }
 
+const IMAGE_MIME_EXT_MAP: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif"
+};
+
+/** 按真实安全图像媒体类型或地址后缀推导下载扩展名（绝不把未转码的非 PNG 图像误标为 png） */
+export function resolveImageDownloadExt(mime?: string | null, fallbackUrl?: string): string {
+  const normalized = (mime || "").split(";", 1)[0].trim().toLowerCase();
+  if (normalized && IMAGE_MIME_EXT_MAP[normalized]) {
+    return IMAGE_MIME_EXT_MAP[normalized];
+  }
+  if (fallbackUrl) {
+    const cleanPath = fallbackUrl.trim().split(/[?#]/, 1)[0].toLowerCase();
+    const match = cleanPath.match(/\.([a-z0-9]{2,5})$/);
+    if (match) {
+      const ext = match[1] === "jpeg" ? "jpg" : match[1];
+      if (ext === "png" || ext === "jpg" || ext === "webp" || ext === "gif" || ext === "avif") {
+        return ext;
+      }
+    }
+  }
+  return "png";
+}
+
 /** 生成人类可读、跨平台安全的文件名，例如：星穹绘图_FLUX2-dev_霓虹古镇海报_1210_0125.png */
 export function buildReadableDownloadName(
   prefix: string,

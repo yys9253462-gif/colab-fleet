@@ -20,6 +20,8 @@ export interface AccountPoints {
   unverifiedStoppedCount?: number;
 }
 
+const INFLIGHT_WINDOW_CAP_MS = 2 * 3_600_000;
+
 function validAmount(value: number | undefined | null): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -169,6 +171,10 @@ function summarize(
     if (expiry > observedAt && expiry <= now) latestConfirmedExpiry = Math.max(latestConfirmedExpiry, expiry);
   }
   const elapsedHours = Math.max(0, elapsedMs) / 3_600_000;
+  // 与后端 EstimateNodesInflightCU 100% 统一：单卡在途估算窗口受 2 小时上限约束，杜绝旧余额观测窗将预计可用 CU 扣成 0 导致与续航矛盾
+  const windowFloor = now - INFLIGHT_WINDOW_CAP_MS;
+  const baseStart = Math.max(observedAt, windowFloor);
+  const windowCapped = observedAt < windowFloor;
   let consumed = 0;
   let hasStartGap = false;
   let hasCardStartedAfterObserved = false;
@@ -195,7 +201,8 @@ function summarize(
     if (started > observedAt) {
       hasCardStartedAfterObserved = true;
     }
-    consumed += node.cu_per_hour * Math.max(0, now - Math.max(observedAt, started)) / 3_600_000;
+    const effectiveStart = exact ? Math.max(baseStart, started) : baseStart;
+    consumed += node.cu_per_hour * Math.max(0, now - effectiveStart) / 3_600_000;
   }
 
   // 统一扣除起点：以有效账面余额扣除在途消耗；若存在补录批次使账面高于观测值，预计值明确不超过当前有效账面余额。
@@ -214,8 +221,8 @@ function summarize(
         : null;
 
     if (adjustedBackendRunway !== null) {
-      // 当已知每张卡的精确开卡起点且预计可用 CU > 0 时，若后端续航为 0（旧余额观测窗夸大在途消耗）
-      // 或新开卡晚于余额观测且后端续航与一致口径差距明显（且非已确认批次到期导致），优先采用一致口径回算续航。
+      // 当已知每张卡的精确开卡起点且预计可用 CU > 0 时，若后端续航为 0、新开卡窗冲突、后端漏计待复核停机卡而更乐观、
+      // 或 2 小时封顶窗口下随时间滚动导致后端线性扣减与一致估算偏离，统一按本地同源估算输出续航以消除矛盾。
       const backendZeroConflict = Boolean(localEval && result.estimated! > 0 && adjustedBackendRunway <= 0);
       const newCardWindowConflict = Boolean(
         localEval &&
@@ -223,7 +230,22 @@ function summarize(
           !localEval.truncatedByBatchExpiry &&
           localEval.hours - adjustedBackendRunway > 0.05
       );
-      if (backendZeroConflict || newCardWindowConflict) {
+      const backendOverOptimisticConflict = Boolean(
+        localEval && adjustedBackendRunway - localEval.hours > 0.1
+      );
+      const cappedWindowDriftConflict = Boolean(
+        localEval &&
+          windowCapped &&
+          elapsedHours > 0 &&
+          !localEval.truncatedByBatchExpiry &&
+          localEval.hours - adjustedBackendRunway > 0.1
+      );
+      if (
+        backendZeroConflict ||
+        newCardWindowConflict ||
+        backendOverOptimisticConflict ||
+        cappedWindowDriftConflict
+      ) {
         result.runwayHours = localEval!.hours;
       } else {
         result.runwayHours = adjustedBackendRunway;
@@ -246,11 +268,13 @@ export function poolAccountPoints(
   const unverifiedStoppedByAccount = new Map<string, number>();
   for (const node of nodes) {
     if (!node.account_id || node.mode !== mode || node.source_type !== "colab") continue;
-    if (needsReleaseCheck(node)) {
+    const unverifiedStopped = needsReleaseCheck(node);
+    if (unverifiedStopped) {
       unverifiedStoppedByAccount.set(node.account_id, (unverifiedStoppedByAccount.get(node.account_id) ?? 0) + 1);
+    } else if (!["running", "warm", "orphan"].includes(node.status)) {
       continue;
     }
-    if (!["running", "warm", "orphan"].includes(node.status)) continue;
+    // 与后端 ComputeAccountRunway 口径保持 100% 一致：待复核停机云卡（status=stopped 且未确认停机）仍可能继续计费，必须纳入在途消耗与燃速计算
     const active = byAccount.get(node.account_id);
     if (active) active.push(node);
     else byAccount.set(node.account_id, [node]);

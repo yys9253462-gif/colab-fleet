@@ -360,6 +360,10 @@ const selectedDepInstanceLabel = computed(() =>
     : ""
 );
 const audioDeployment = computed(() => {
+  if (selectedDeploymentId.value.trim() && selectedDep.value) {
+    const depTab = getDepTab(selectedDep.value);
+    if (depTab === "audio") return selectedDep.value;
+  }
   const model = selectedModel.value.trim().toLowerCase();
   const available = currentTabOnlineDeps.value;
   const exact = available.filter(dep => dep.model_name.trim().toLowerCase() === model);
@@ -376,6 +380,9 @@ const audioDeployment = computed(() => {
 });
 const videoDeployment = computed(() => {
   if (activeTab.value !== "video") return undefined;
+  if (selectedDeploymentId.value.trim() && selectedDep.value && getDepTab(selectedDep.value) === "video") {
+    return selectedDep.value;
+  }
   const model = selectedModel.value.trim().toLowerCase();
   const available = currentTabOnlineDeps.value;
   const exact = available.filter((dep) => dep.model_name.trim().toLowerCase() === model);
@@ -416,12 +423,17 @@ function clearPinnedDeployment(): void {
   selectedDeploymentId.value = "";
   pinnedDeploymentModel.value = "";
   lockedLaunchId.value = "";
+  lockedLaunchModel.value = "";
   customModelMode.value = false;
+  clearDeploymentKeyDraft?.();
   syncUrlQuery(activeTab.value, selectedModel.value, undefined, "");
 }
 
 function selectSpecificDeployment(dep: RecipeDeploymentOut): void {
   const cleanModel = dep.model_name.trim();
+  clearDeploymentKeyDraft?.();
+  lockedLaunchId.value = "";
+  lockedLaunchModel.value = "";
   selectedDeploymentId.value = dep.id;
   pinnedDeploymentModel.value = cleanModel;
   selectedModel.value = cleanModel;
@@ -461,7 +473,7 @@ const selectedImageNodeInfo = computed<{ vramGb: number | null; gpuType: string 
   return { vramGb: inferVramFromGpuLabel(dep.node_name), gpuType: null };
 });
 
-const { apiKeyInput, invalidateKey, receiveDeploymentKey, resetForModeSwitch, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
+const { apiKeyInput, clearDeploymentKeyDraft, invalidateKey, receiveDeploymentKey, resetForModeSwitch, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
   usePlaygroundKey(
     onlineDeployments,
     currentTabOnlineDeps,
@@ -595,6 +607,7 @@ watch(
       activeTab.value = resolvedTab;
     }
     if (cleanDepId !== selectedDeploymentId.value) {
+      clearDeploymentKeyDraft?.();
       selectedDeploymentId.value = cleanDepId;
       pinnedDeploymentModel.value = cleanDepId ? (cleanModel || selectedModel.value.trim()) : "";
       if (cleanDepId) lockedLaunchId.value = cleanDepId;
@@ -806,9 +819,11 @@ async function deleteTask(id: string): Promise<boolean> {
 
 function switchTab(tab: ActiveTab): void {
   if (activeTab.value === tab) return;
+  clearDeploymentKeyDraft?.();
   lockedLaunchModel.value = "";
   lockedLaunchId.value = "";
   selectedDeploymentId.value = "";
+  pinnedDeploymentModel.value = "";
   pendingLaunchVoiceId.value = "";
   prefillPrompt.value = null;
   prefillLang.value = null;
@@ -825,9 +840,11 @@ function switchTab(tab: ActiveTab): void {
 function handleModelSelect(val: string): void {
   const prevModel = selectedModel.value.trim();
   const cleanVal = val.trim();
+  clearDeploymentKeyDraft?.();
   lockedLaunchModel.value = "";
   lockedLaunchId.value = "";
   selectedDeploymentId.value = "";
+  pinnedDeploymentModel.value = "";
   pendingLaunchVoiceId.value = "";
   prefillPrompt.value = null;
   selectedModel.value = cleanVal;
@@ -1154,7 +1171,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1 text-[11px] text-sky-900 dark:text-sky-200"
       >
         <span>
-          已锁定指定部署实例：<strong>{{ selectedDepInstanceLabel }}</strong>（刷新后保持锁定，不退回同名随机匹配）
+          已锁定指定部署实例：<strong>{{ selectedDepInstanceLabel }}</strong>（请求将定向路由至该实例，刷新后保持锁定，不退回同名随机匹配）
         </span>
         <div class="flex flex-wrap items-center gap-1.5">
           <select
@@ -1247,6 +1264,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @open-key-editor="handleOpenKeyEditor"
       :model="selectedModel"
       :api-key="apiKeyInput"
+      :deployment-id="selectedDeploymentId.trim()"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-prompt="prefillPrompt"
       @request-quick-key="handleRequestQuickKey"
@@ -1256,6 +1274,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       v-else-if="!unavailableModel && activeTab === 'image'"
       :model="selectedModel"
       :api-key="apiKeyInput"
+      :deployment-id="selectedDeploymentId.trim()"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-prompt="prefillPrompt"
       :online-chat-models="onlineChatModels"
@@ -1270,6 +1289,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       v-else-if="!unavailableModel && activeTab === 'video'"
       :model="selectedModel"
       :api-key="apiKeyInput"
+      :deployment-id="selectedDeploymentId.trim()"
       :recipe-id="videoDeployment === null ? null : videoDeployment?.recipe_id"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-prompt="prefillPrompt"
@@ -1282,6 +1302,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       v-else-if="!unavailableModel && activeTab === 'audio'"
       :model="selectedModel"
       :api-key="apiKeyInput"
+      :deployment-id="selectedDeploymentId.trim()"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :recipe-id="audioDeployment === null ? null : audioDeployment?.recipe_id"
       :protocol="deploymentAudioProtocol(audioDeployment?.gateway_access?.protocol, audioDeployment?.tuning_protocol)"
@@ -1297,6 +1318,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       v-else-if="!unavailableModel && activeTab === 'transcription'"
       :model="selectedModel"
       :api-key="apiKeyInput"
+      :deployment-id="selectedDeploymentId.trim()"
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :prefill-language="prefillLang"
       @request-quick-key="handleRequestQuickKey"

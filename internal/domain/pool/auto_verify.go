@@ -999,36 +999,51 @@ func (s *Service) verifyAccountUnlocated(ctx context.Context, accountID string, 
 				}
 				safeToStop, guardErr := s.canAutoStopUnmanagedEndpoint(ctx, accountID, ep)
 				if rErr == nil && guardErr == nil && safeToStop {
-					verified, relErr := s.operator.ReleaseRuntime(ctx, ReleaseRuntimeRequest{
-						AccountID:          accountID,
-						ColabEndpoint:      ep,
-						EndpointURL:        rem.EndpointURL,
-						CLISessionName:     sess,
-						EnforceDoubleCheck: true,
-						Mode:               string(core.ModeLive),
-					})
-					if relErr == nil && verified {
-						_ = s.advanceRevisionAndRecalcBurn(ctx, accountID, s.nowUTC())
-						summaryMsg := fmt.Sprintf("已自动定位到竞速冗余实例（%s）并双查停机止费", formatInstanceSpecLabel(rem))
-						resolved, _ := s.resolveAccountNoticesTx(ctx, accountID, cleanEmail, loserNoticeIDs, observedAt, s.nowUTC(),
-							summaryMsg,
-							map[string]any{
-								"verify_outcome":    VerifyStatusResolvedStopped,
-								"resolved_endpoint": ep,
-								"auto_action":       "auto_stop_loser",
-								"summary":           summaryMsg,
-							}, true)
-						if resolved == 0 {
-							resolved = 1
-						}
-						stoppedCount += resolved
-						lastResolvedEP = ep
-						continue
-					}
-					if relErr != nil {
-						stopRetryErr = SanitizeLogError(relErr.Error(), 160)
+					pendingSnaps, snapErr := s.snapshotPendingStoppedNodesForEndpoint(ctx, accountID, ep)
+					if snapErr != nil {
+						stopRetryErr = SanitizeLogError(snapErr.Error(), 160)
 					} else {
-						stopRetryErr = ErrStopNotVerified.Error()
+						verified, relErr := s.operator.ReleaseRuntime(ctx, ReleaseRuntimeRequest{
+							AccountID:          accountID,
+							ColabEndpoint:      ep,
+							EndpointURL:        rem.EndpointURL,
+							CLISessionName:     sess,
+							EnforceDoubleCheck: true,
+							Mode:               string(core.ModeLive),
+						})
+						if relErr == nil && verified {
+							summaryMsg := fmt.Sprintf("已自动定位到竞速冗余实例（%s）并双查停机止费", formatInstanceSpecLabel(rem))
+							upgradedIDs, persistErr := s.confirmVerifiedCloudEndpointStopTx(
+								ctx, accountID, ep, cleanEmail, AutoVerifyActor, "auto_stop_loser", summaryMsg, pendingSnaps, s.nowUTC(),
+							)
+							if persistErr != nil {
+								stopRetryErr = SanitizeLogError(persistErr.Error(), 160)
+							} else {
+								for _, nid := range upgradedIDs {
+									s.invalidateNodeTunnel(nid)
+									s.InvalidateRemoteNode(nid)
+								}
+								delete(pendingStopByEP, ep)
+								resolved, _ := s.resolveAccountNoticesTx(ctx, accountID, cleanEmail, loserNoticeIDs, observedAt, s.nowUTC(),
+									summaryMsg,
+									map[string]any{
+										"verify_outcome":    VerifyStatusResolvedStopped,
+										"resolved_endpoint": ep,
+										"auto_action":       "auto_stop_loser",
+										"summary":           summaryMsg,
+									}, true)
+								if resolved == 0 {
+									resolved = 1
+								}
+								stoppedCount += resolved
+								lastResolvedEP = ep
+								continue
+							}
+						} else if relErr != nil {
+							stopRetryErr = SanitizeLogError(relErr.Error(), 160)
+						} else {
+							stopRetryErr = ErrStopNotVerified.Error()
+						}
 					}
 				}
 			}
@@ -1385,6 +1400,10 @@ func (s *Service) StopDiscoveredCloudInstance(ctx context.Context, accountID str
 	if !safe {
 		return CloudVerifyStopInstanceResult{}, fmt.Errorf("%w: 该端点已在显卡池活跃登记或存在在跑任务，请在显卡池节点卡片上操作释放", ErrNodeStateConflict)
 	}
+	pendingSnaps, snapErr := s.snapshotPendingStoppedNodesForEndpoint(ctx, accountID, ep)
+	if snapErr != nil {
+		return CloudVerifyStopInstanceResult{}, snapErr
+	}
 
 	// 冻结停机前截止时刻，严守红线 3。
 	stopStarted := s.nowUTC()
@@ -1406,7 +1425,28 @@ func (s *Service) StopDiscoveredCloudInstance(ctx context.Context, accountID str
 	}
 
 	now := s.nowUTC()
-	_ = s.advanceRevisionAndRecalcBurn(ctx, accountID, now)
+	summaryMsg := fmt.Sprintf("已对定位到的云端实例（%s）执行双查停机止费", ep)
+	upgradedIDs, persistErr := s.confirmVerifiedCloudEndpointStopTx(
+		ctx, accountID, ep, accEmail, actor, "manual_oneclick_stop", summaryMsg, pendingSnaps, now,
+	)
+	if persistErr != nil {
+		// 事务落库失败、节点复活或账号换绑时，绝不可假宣称本站已收敛，保留未决证据并触发复核。
+		mgr := s.ensureAutoVerify()
+		mgr.mu.Lock()
+		st := mgr.getOrCreateLocked(accountID)
+		st.status = VerifyStatusVerifying
+		st.cleanObservations = nil
+		st.nextRetryAt = now
+		st.verifyError = SanitizeLogError(persistErr.Error(), 160)
+		st.summary = fmt.Sprintf("云端实例（%s）双查停机回执落库受阻，已保留现场并触发自动复核", ep)
+		mgr.mu.Unlock()
+		s.NotifyUnlocatedVerifyRequested(ctx, []string{accountID}, "post_stop_persist_failed")
+		return CloudVerifyStopInstanceResult{}, persistErr
+	}
+	for _, nid := range upgradedIDs {
+		s.invalidateNodeTunnel(nid)
+		s.InvalidateRemoteNode(nid)
+	}
 
 	// 从内存已发现列表中移除该端点。
 	mgr := s.ensureAutoVerify()
@@ -1441,7 +1481,6 @@ func (s *Service) StopDiscoveredCloudInstance(ctx context.Context, accountID str
 			toResolve = append(toResolve, n.NoticeID)
 		}
 	}
-	summaryMsg := fmt.Sprintf("已对定位到的云端实例（%s）执行双查停机止费", ep)
 	resolvedCnt := 0
 	if len(toResolve) > 0 && cleanEmail != "" {
 		resolvedCnt, _ = s.resolveAccountNoticesTx(ctx, accountID, cleanEmail, toResolve, stopStarted, now,
@@ -1472,9 +1511,6 @@ func (s *Service) StopDiscoveredCloudInstance(ctx context.Context, accountID str
 			}
 		}
 	}
-	// 写入本次一键停机审计。
-	_ = writeAuditInTx(ctx, s.store.SQL, actor, "pool.cloud_verify_stopped", ep, "ok", summaryMsg,
-		map[string]any{"account_id": accountID, "endpoint": ep, "mode": string(core.ModeLive), "verified_stopped": true}, now.Format("2006-01-02T15:04:05Z"))
 
 	remNotices, _ := pendingWinnerNotices(ctx, s.store.Reader(), string(core.ModeLive), accountID, now)
 	remIntents, _ := pendingPublicCreateIntents(ctx, s.store.Reader(), accountID, 50)
@@ -2361,6 +2397,256 @@ func (s *Service) canAutoStopUnmanagedEndpoint(ctx context.Context, accountID, e
 		return false, err
 	}
 	return !blocked, nil
+}
+
+type pendingStoppedNodeSnapshot struct {
+	ID               string
+	PresenceRevision int64
+}
+
+// endpointMatchesPoolNodeSQL 统一匹配同账号下与给定云端端点（或经公开运行时双向映射）对应的实机云卡记录。
+const endpointMatchesPoolNodeSQL = `(
+	TRIM(COALESCE(n.colab_endpoint, '')) = ?
+	OR LOWER(TRIM(COALESCE(n.colab_endpoint, ''))) = LOWER(?)
+	OR EXISTS (
+		SELECT 1 FROM colab_public_runtime_links l
+		WHERE l.account_id = n.account_id
+		  AND (
+			  (TRIM(l.endpoint) = TRIM(COALESCE(n.colab_endpoint, '')) AND LOWER(TRIM(l.runtime_id)) = LOWER(?))
+			  OR
+			  (LOWER(TRIM(l.runtime_id)) = LOWER(TRIM(COALESCE(n.colab_endpoint, ''))) AND TRIM(l.endpoint) = ?)
+		  )
+	)
+)`
+
+// snapshotPendingStoppedNodesForEndpoint 在发起云端双查释放前冻结同账号同端点下尚未确认停机的旧行及其存在性修订号，
+// 防止停机在途期间被并发复活或新实例替换后发生误确认（#47）。
+func (s *Service) snapshotPendingStoppedNodesForEndpoint(ctx context.Context, accountID, endpoint string) ([]pendingStoppedNodeSnapshot, error) {
+	ep := strings.TrimSpace(endpoint)
+	if accountID == "" || ep == "" {
+		return nil, nil
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT n.id, n.colab_presence_revision
+		FROM pool_nodes n
+		WHERE n.account_id = ?
+		  AND n.source_type = 'colab'
+		  AND n.mode = 'live'
+		  AND n.status = 'stopped'
+		  AND n.verified_stopped = 0
+		  AND `+endpointMatchesPoolNodeSQL+`
+		ORDER BY n.id ASC`, accountID, ep, ep, ep, ep)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var snaps []pendingStoppedNodeSnapshot
+	for rows.Next() {
+		var snap pendingStoppedNodeSnapshot
+		if scanErr := rows.Scan(&snap.ID, &snap.PresenceRevision); scanErr != nil {
+			return nil, scanErr
+		}
+		snaps = append(snaps, snap)
+	}
+	return snaps, rows.Err()
+}
+
+// confirmVerifiedCloudEndpointStopTx 统一自动精准败方停机与手动一键停机的双查成功回执落库流程（#47）：
+// 1）先锁账号核对状态与登记邮箱一致，防停机期间账号换绑或停用；
+// 2）拦截停机期间该端点已复活或存在业务占用的活跃行，绝不盲确认覆盖；
+// 3）按停机前冻结的存在性修订号，仅将同端点未确认停机历史行原地升级为 verified_stopped=1 并清理风险字段（保留原有结算历史，零重复补扣）；
+// 4）同事务推进账号同步修订、重算燃速（燃速即时收敛归零）并写入可供 hasStoppedEndpointAtOrAfter 认可的停机证据。
+func (s *Service) confirmVerifiedCloudEndpointStopTx(
+	ctx context.Context,
+	accountID, endpoint, expectedEmail, actor, autoAction, summaryMsg string,
+	pendingSnaps []pendingStoppedNodeSnapshot,
+	now time.Time,
+) ([]string, error) {
+	accountID = strings.TrimSpace(accountID)
+	ep := strings.TrimSpace(endpoint)
+	expectedEmail = strings.TrimSpace(expectedEmail)
+	nowISO := now.UTC().Format("2006-01-02T15:04:05Z")
+
+	var upgradedIDs []string
+	err := db.RunWithRetry(ctx, 4, func() error {
+		upgradedIDs = nil
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accountID); err != nil {
+			return err
+		}
+		var curStatus, curEmail string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(status,''), COALESCE(email,'') FROM accounts WHERE id=?`, accountID).Scan(&curStatus, &curEmail); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNodeNotFound
+			}
+			return err
+		}
+		if curStatus != "active" || (expectedEmail != "" && !strings.EqualFold(strings.TrimSpace(curEmail), expectedEmail)) {
+			return fmt.Errorf("%w: 停机期间账号状态或绑定邮箱已变更，已保留未决证据请重新核对", ErrNodeStateConflict)
+		}
+
+		// 核查停机期间是否发生节点复活、新实例纳管或业务占用。
+		var hasActiveConflict bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM pool_nodes n
+			WHERE n.account_id = ?
+			  AND n.source_type = 'colab'
+			  AND n.mode = 'live'
+			  AND `+endpointMatchesPoolNodeSQL+`
+			  AND (
+				  n.status IN ('running', 'warm', 'orphan')
+				  OR TRIM(COALESCE(n.lock_holder, '')) <> ''
+				  OR EXISTS(SELECT 1 FROM racer_tasks t WHERE t.winner_node_id = n.id AND n.status <> 'stopped')
+				  OR EXISTS(SELECT 1 FROM recipe_deployments d WHERE d.node_id = n.id AND d.status NOT IN ('stopped', 'failed'))
+				  OR EXISTS(SELECT 1 FROM training_jobs j WHERE j.node_id = n.id AND j.status IN ('preparing', 'training', 'saving') AND COALESCE(j.finished_at, '') = '')
+			  )
+		)`, accountID, ep, ep, ep, ep).Scan(&hasActiveConflict); err != nil {
+			return err
+		}
+		if hasActiveConflict {
+			return fmt.Errorf("%w: 停机期间该端点已恢复运行或存在活跃占用，已拒绝假收敛并转入复核", ErrNodeStateConflict)
+		}
+
+		// 核对事务内当前同端点所有未确认停机行，确保与停机前冻结快照完全吻合，防并发冒出新代际停机行被误确认。
+		snapByID := make(map[string]int64, len(pendingSnaps))
+		for _, snap := range pendingSnaps {
+			snapByID[snap.ID] = snap.PresenceRevision
+		}
+		curRows, err := tx.QueryContext(ctx, `SELECT n.id, n.colab_presence_revision
+			FROM pool_nodes n
+			WHERE n.account_id = ?
+			  AND n.source_type = 'colab'
+			  AND n.mode = 'live'
+			  AND n.status = 'stopped'
+			  AND n.verified_stopped = 0
+			  AND `+endpointMatchesPoolNodeSQL+`
+			ORDER BY n.id ASC`, accountID, ep, ep, ep, ep)
+		if err != nil {
+			return err
+		}
+		var livePending []pendingStoppedNodeSnapshot
+		for curRows.Next() {
+			var cur pendingStoppedNodeSnapshot
+			if scanErr := curRows.Scan(&cur.ID, &cur.PresenceRevision); scanErr != nil {
+				_ = curRows.Close()
+				return scanErr
+			}
+			livePending = append(livePending, cur)
+		}
+		if err := curRows.Err(); err != nil {
+			_ = curRows.Close()
+			return err
+		}
+		_ = curRows.Close()
+
+		for _, cur := range livePending {
+			wantRev, ok := snapByID[cur.ID]
+			if !ok || cur.PresenceRevision != wantRev {
+				return fmt.Errorf("%w: 停机期间待复核节点身份或修订已变化，已保留现场并触发复核", ErrNodeStateConflict)
+			}
+		}
+
+		// 对冻结快照中每条仍处于未确认停机态的旧行执行原地确认升级（不重复结算）。
+		for _, snap := range pendingSnaps {
+			var curStatus string
+			var curVerified int
+			var curRev int64
+			qErr := tx.QueryRowContext(ctx, `SELECT status, verified_stopped, colab_presence_revision
+				FROM pool_nodes
+				WHERE id = ? AND account_id = ? AND source_type = 'colab' AND mode = 'live'`,
+				snap.ID, accountID).Scan(&curStatus, &curVerified, &curRev)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				// 已被并发清理，幂等跳过。
+				continue
+			}
+			if qErr != nil {
+				return qErr
+			}
+			if curStatus == "stopped" && curVerified == 1 {
+				// 已被并发二次确认，幂等跳过且不重复结算。
+				continue
+			}
+			if curStatus != "stopped" || curRev != snap.PresenceRevision {
+				return fmt.Errorf("%w: 停机期间待复核节点状态或修订已变更，已拒绝覆盖并触发复核", ErrNodeStateConflict)
+			}
+
+			var nodeName, stoppedAtISO, nodeEp string
+			upErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
+				SET verified_stopped = 1,
+				    stopped_at = COALESCE(NULLIF(stopped_at, ''), ?),
+				    lock_holder = NULL, locked_at = NULL,
+				    proxy_token_encrypted = '', jupyter_kernel_id = NULL,
+				    gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
+				    updated_at = ?
+				WHERE id = ? AND account_id = ? AND source_type = 'colab' AND mode = 'live'
+				  AND status = 'stopped' AND verified_stopped = 0
+				  AND colab_presence_revision = ?
+				RETURNING name, COALESCE(NULLIF(stopped_at, ''), updated_at), TRIM(COALESCE(colab_endpoint, ''))`,
+				nowISO, nowISO, snap.ID, accountID, snap.PresenceRevision,
+			).Scan(&nodeName, &stoppedAtISO, &nodeEp)
+			if errors.Is(upErr, sql.ErrNoRows) {
+				return fmt.Errorf("%w: 待复核节点在更新确认态时发生并发冲突", ErrNodeStateConflict)
+			}
+			if upErr != nil {
+				return upErr
+			}
+			if strings.TrimSpace(stoppedAtISO) == "" {
+				stoppedAtISO = nowISO
+			}
+			if strings.TrimSpace(nodeEp) == "" {
+				nodeEp = ep
+			}
+			nodeMeta := map[string]any{
+				"settled_cu":           0.0,
+				"already_synced_cu":    0.0,
+				"dedup_skipped":        false,
+				"verified_stopped":     true,
+				"recheck_upgrade":      true,
+				"cascaded_deployments": 0,
+				"mode":                 string(core.ModeLive),
+				"stopped_at":           stoppedAtISO,
+				"account_id":           accountID,
+				"colab_endpoint":       nodeEp,
+				"auto_action":          autoAction,
+			}
+			detail := fmt.Sprintf("云端核对停机完成未核实停机节点「%s」的停费二次复核确认（无重复结算）", nodeName)
+			if err := writeAuditInTx(ctx, tx, actor, "pool.node_stopped", snap.ID, "ok", detail, nodeMeta, nowISO); err != nil {
+				return err
+			}
+			upgradedIDs = append(upgradedIDs, snap.ID)
+		}
+
+		if _, _, err := advanceAccountSyncRevisionInTx(ctx, tx, accountID); err != nil {
+			return err
+		}
+		if err := RecalculateAccountBurnRateInTx(ctx, tx, accountID, string(core.ModeLive), nowISO); err != nil {
+			return err
+		}
+		stopAuditMeta := map[string]any{
+			"account_id":       accountID,
+			"endpoint":         ep,
+			"colab_endpoint":   ep,
+			"mode":             string(core.ModeLive),
+			"stopped_at":       nowISO,
+			"verified_stopped": true,
+			"auto_action":      autoAction,
+		}
+		if len(upgradedIDs) > 0 {
+			stopAuditMeta["upgraded_node_ids"] = upgradedIDs
+		}
+		if err := writeAuditInTx(ctx, tx, actor, "pool.cloud_verify_stopped", ep, "ok", summaryMsg, stopAuditMeta, nowISO); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return upgradedIDs, nil
 }
 
 func (s *Service) advanceRevisionAndRecalcBurn(ctx context.Context, accountID string, now time.Time) error {

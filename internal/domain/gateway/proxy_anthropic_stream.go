@@ -323,10 +323,19 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 	emittedToolUse := false
 	completedToolUseCount := 0
 	hasTruncatedToolUse := false
+	hasMalformedToolUse := false
+
+	effectiveAllowedToolNames := meta.allowedToolNames
+	if meta.toolChoiceMode == "named" && strings.TrimSpace(meta.forcedToolName) != "" {
+		effectiveAllowedToolNames = map[string]struct{}{strings.TrimSpace(meta.forcedToolName): {}}
+	}
 
 	isToolNameAllowed := func(name string) bool {
 		if meta.forbidAllTools {
 			return false
+		}
+		if meta.toolChoiceMode == "named" && strings.TrimSpace(meta.forcedToolName) != "" {
+			return name == strings.TrimSpace(meta.forcedToolName)
 		}
 		if len(meta.allowedToolNames) == 0 {
 			return true
@@ -336,14 +345,14 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 	}
 
 	isCompleteAllowedToolName := func(name string) bool {
-		return name != "" && len(meta.allowedToolNames) > 0 && isToolNameAllowed(name)
+		return name != "" && len(effectiveAllowedToolNames) > 0 && isToolNameAllowed(name)
 	}
 
 	hasAllowedToolNamePrefix := func(prefix string) bool {
-		if prefix == "" || len(meta.allowedToolNames) == 0 {
+		if prefix == "" || len(effectiveAllowedToolNames) == 0 {
 			return false
 		}
-		for allowed := range meta.allowedToolNames {
+		for allowed := range effectiveAllowedToolNames {
 			if strings.HasPrefix(allowed, prefix) {
 				return true
 			}
@@ -511,11 +520,43 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			return
 		}
 		slotComplete := slot.progress.complete()
-		// 若因 length 截断结束：未开块且参数为空/未闭合的残缺工具直接丢弃并记录截断标记，严禁伪造 "{}" 或误判为完整 tool_use。
-		if truncatedByLength && !slot.started && !slotComplete {
+		var schema map[string]any
+		if meta.toolSchemas != nil {
+			schema = meta.toolSchemas[slot.name]
+		}
+		requiredFields := collectSchemaRequiredFields(schema, 0)
+		missingRequired := len(requiredFields) > 0 && (!slotComplete || len(slot.progress.missingRequiredKeys(requiredFields)) > 0)
+		zeroCompat := !truncatedByLength && isZeroParamTool(slot.name) && len(requiredFields) == 0
+
+		// 若因 length 截断结束：未开块且参数为空/未闭合/缺必填字段的残缺工具直接丢弃并记录截断标记，严禁伪造 "{}" 或误判为完整 tool_use。
+		if truncatedByLength && !slot.started && (!slotComplete || missingRequired) {
 			hasTruncatedToolUse = true
 			discardToolSlot(slot)
 			return
+		}
+		// 普通结束（如 finish_reason=tool_calls / stop）时统一校验 JSON 完整性与必填参数：
+		// 仅零参工具或无必填字段且上游未输出非空残串时允许空对象 {}；非法 JSON 或缺失 required 参数绝不伪造 {} 或标为可执行 tool_use。
+		if !truncatedByLength && !zeroCompat {
+			emptyNoRequired := !slot.progress.hasContent && !slot.emittedArg && len(requiredFields) == 0
+			if !emptyNoRequired && (!slotComplete || missingRequired) {
+				hasMalformedToolUse = true
+				if !slot.started {
+					discardToolSlot(slot)
+					return
+				}
+				emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": slot.blkIdx})
+				slot.closed = true
+				if slot.rawID != "" {
+					closedToolIDs[slot.rawID] = slot
+				}
+				if slot.hasOAIIdx {
+					closedOAIIdxSlots[slot.rawOAIIdx] = slot
+				}
+				if activeToolSlot == slot {
+					activeToolSlot = nil
+				}
+				return
+			}
 		}
 		if !slot.started {
 			if isZeroParamTool(slot.name) {
@@ -526,10 +567,6 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 				}
 				cleanJSON := "{}"
 				if !slot.strictZeroParamOverflow {
-					var schema map[string]any
-					if meta.toolSchemas != nil {
-						schema = meta.toolSchemas[slot.name]
-					}
 					cleanJSON = cleanZeroParamStreamArgs(slot.name, rawArgs, schema)
 				}
 				startToolSlot(slot)
@@ -546,16 +583,16 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 		}
 
 		if truncatedByLength {
-			// 已开块但遇 length 截断时绝不补发 "{}"，仅当已发出完整闭合 JSON 对象才计为可执行工具调用；
+			// 已开块但遇 length 截断时绝不补发 "{}"，仅当已发出完整闭合 JSON 对象且必填字段齐全才计为可执行工具调用；
 			// 任一已开块工具参数残缺时必须标记截断，保证响应保留 stop_reason="max_tokens"。
-			if slot.emittedArg && slotComplete {
+			if slot.emittedArg && slotComplete && !missingRequired {
 				completedToolUseCount++
 			} else {
 				hasTruncatedToolUse = true
 			}
 		} else {
 			if !slot.emittedArg {
-				// 无参工具在正常结束时补发合法空 JSON 对象分片，防止客户端拼接空串解析报错。
+				// 仅在无必填字段的零参/空参工具正常结束时补发合法空 JSON 对象分片，防止客户端拼接空串解析报错。
 				emitToolArgDelta(slot, "{}")
 			}
 			completedToolUseCount++
@@ -1066,6 +1103,164 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 		return rDelta, cDelta
 	}
 
+	var sseAcc sseEventAccumulator
+	sawDone := false
+	processSSEEvent := func(ev sseEvent) bool {
+		raw := strings.TrimSpace(ev.payload)
+		if raw == "[DONE]" {
+			if !sawChoices {
+				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游在返回对话前结束了推理流", "stream_interrupted"
+			}
+			sawDone = true
+			return false
+		}
+		frameSeq++
+		chunk, err := decodeChatChunk(raw)
+		if err != nil {
+			var upErr *UpstreamStatusError
+			if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
+				streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, upErr.Message, upErr.ErrorCode
+				streamUpErr = upErr
+			} else {
+				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, err.Error(), "stream_interrupted"
+			}
+			return false
+		}
+		timings.observeChunk(target.DeploymentID, chunk, sawChoices)
+		if usage, ok := chunk["usage"].(map[string]any); ok {
+			usageTracker.observe(usage, frameSeq)
+		}
+		if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
+			sawChoices = true
+			ch, _ := choices[0].(map[string]any)
+			if fr, _ := ch["finish_reason"].(string); strings.TrimSpace(fr) != "" {
+				rawFinishReason = strings.TrimSpace(fr)
+			}
+			delta, _ := ch["delta"].(map[string]any)
+			if delta != nil {
+				rDelta, _ := delta["reasoning_content"].(string)
+				if strings.TrimSpace(rDelta) == "" {
+					if rAlt, _ := delta["reasoning"].(string); strings.TrimSpace(rAlt) != "" || rDelta == "" {
+						rDelta = rAlt
+					}
+				}
+				cDelta := extractAnthropicTextFromOpenAI(delta["content"])
+				if refDelta, _ := delta["refusal"].(string); refDelta != "" {
+					if cDelta == "" {
+						cDelta = refDelta
+					} else {
+						cDelta += refDelta
+					}
+				}
+
+				var tcList []any
+				if rawTCs, ok := delta["tool_calls"].([]any); ok && len(rawTCs) > 0 {
+					tcList = rawTCs
+				} else if legacyFn, ok := delta["function_call"].(map[string]any); ok && len(legacyFn) > 0 {
+					tcList = []any{map[string]any{"index": 0, "function": legacyFn}}
+				}
+
+				var fallbackCalls []parsedFallbackCall
+				if len(tcList) > 0 {
+					sawNativeToolCalls = true
+					rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
+					if remText := contentTagScanner.drain(); remText != "" {
+						cDelta = remText + cDelta
+					}
+				} else if allowFallbackTagParse && !sawNativeToolCalls {
+					if strings.TrimSpace(cDelta) != "" {
+						// 一旦出现任何非空白正文增量，立即作废思考候选调用并原样输出思考，与非流式语义严格对齐。
+						rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
+					}
+					if rDelta != "" && !thinkingFallbackDisabled {
+						if thinkingHeldRaw.Len() > 0 {
+							thinkingHeldRaw.WriteString(rDelta)
+							rDelta = ""
+							if thinkingHeldRaw.Len() > maxStreamToolTagBufferBytes {
+								// 超出单标签安全缓冲上限时禁用本轮思考兜底并按原序刷出思考与暂存空白正文，防止超长草稿误触发 tool_use。
+								rDelta, cDelta = discardThinkingFallback("", cDelta)
+							}
+						} else {
+							emitThink, heldRaw, matched := thinkingTagScanner.feedCaptureFirstCall(rDelta, effectiveAllowedToolNames, meta.toolSchemas)
+							rDelta = emitThink
+							if matched {
+								thinkingHeldRaw.WriteString(heldRaw)
+							}
+						}
+					}
+					thinkingHasBuffered := thinkingHeldRaw.Len() > 0 || thinkingTagScanner.inTag || thinkingTagScanner.tagBuf.Len() > 0
+					if cDelta != "" {
+						if strings.TrimSpace(cDelta) == "" && !thinkingFallbackDisabled && thinkingHasBuffered {
+							if thinkingDeferredBlankContent.Len()+len(cDelta) <= 1<<20 {
+								thinkingDeferredBlankContent.WriteString(cDelta)
+								cDelta = ""
+							} else {
+								rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
+							}
+						}
+					} else if !thinkingHasBuffered && thinkingDeferredBlankContent.Len() > 0 {
+						cDelta = thinkingDeferredBlankContent.String()
+						thinkingDeferredBlankContent.Reset()
+					}
+					if cDelta != "" {
+						emitContent, cCalls, _ := contentTagScanner.feed(cDelta, effectiveAllowedToolNames, meta.toolSchemas)
+						cDelta = emitContent
+						if len(cCalls) > 0 {
+							fallbackCalls = append(fallbackCalls, cCalls...)
+						}
+					}
+				}
+
+				hasSubstantiveText := strings.TrimSpace(rDelta) != "" || strings.TrimSpace(cDelta) != ""
+				if hasOpenTools() && hasSubstantiveText {
+					// 仅收到实质思考或正文增量（非单换行等纯空白）时，先丢弃白名单外的零参/半截头帧，再闭合已完成或未收参零参工具块释放实时流式刷出。
+					prunePendingInvalidToolSlots(nil)
+					if hasOpenTools() && allOpenToolsReadyForText() {
+						closeToolBlocks()
+						flushPending()
+					}
+				}
+				if hasOpenTools() && (rDelta != "" || cDelta != "") {
+					// 同一工具的参数 JSON 可能跨帧夹杂文本，先暂存待工具闭合后按序刷出；超限时返回 422 且不计入熔断。
+					if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
+						localLimit = true
+						streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "工具交错文本超出限制", "tool_arguments_too_large"
+						cancelStream()
+						return false
+					}
+				} else {
+					emitText("thinking", rDelta)
+					emitText("text", cDelta)
+				}
+
+				if len(tcList) == 0 && len(fallbackCalls) > 0 {
+					tcList = buildFallbackToolCalls(fallbackCalls)
+				}
+
+				if len(tcList) > 0 {
+					argLimitExceeded := false
+					for _, tcItem := range tcList {
+						tcm, ok := tcItem.(map[string]any)
+						if !ok {
+							continue
+						}
+						if !handleToolDelta(tcm) {
+							argLimitExceeded = true
+							break
+						}
+					}
+					if argLimitExceeded {
+						localLimit = true
+						streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "并发工具调用暂存参数超出限制", "tool_arguments_too_large"
+						cancelStream()
+						return false
+					}
+				}
+			}
+		}
+		return !writeFailed
+	}
+
 	for !writeFailed {
 		line, readErr := readStreamLineWithProgress(reader, onLineProgress)
 		if errors.Is(readErr, errStreamLineTooLong) {
@@ -1073,8 +1268,13 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			break
 		}
 		if len(line) > 0 {
-			trimmed := strings.TrimSpace(line)
-			if isMeaningfulSSEDataLine(trimmed) {
+			trimmed := strings.TrimRight(line, "\r\n")
+			events, _, meaningful, accErr := sseAcc.feedLine(trimmed)
+			if accErr != nil {
+				streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, accErr.Error(), "stream_interrupted"
+				break
+			}
+			if meaningful {
 				lastDataAt = time.Now()
 				watchdog.Reset()
 			} else if noDataLimit > 0 && time.Since(lastDataAt) > noDataLimit {
@@ -1082,154 +1282,26 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 				cancelStream()
 				break
 			}
-			if strings.HasPrefix(trimmed, "data:") {
-				raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if raw == "[DONE]" {
-					if !sawChoices {
-						streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, "上游在返回对话前结束了推理流", "stream_interrupted"
-					}
+			stopLoop := false
+			for _, ev := range events {
+				if !processSSEEvent(ev) {
+					stopLoop = true
 					break
 				}
-				frameSeq++
-				chunk, err := decodeChatChunk(raw)
-				if err != nil {
-					var upErr *UpstreamStatusError
-					if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
-						streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, upErr.Message, upErr.ErrorCode
-						streamUpErr = upErr
-					} else {
-						streamStatus, streamErrMsg, streamErrCode = http.StatusBadGateway, err.Error(), "stream_interrupted"
-					}
-					break
-				}
-				timings.observeChunk(target.DeploymentID, chunk, sawChoices)
-				if usage, ok := chunk["usage"].(map[string]any); ok {
-					usageTracker.observe(usage, frameSeq)
-				}
-				if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
-					sawChoices = true
-					ch, _ := choices[0].(map[string]any)
-					if fr, _ := ch["finish_reason"].(string); strings.TrimSpace(fr) != "" {
-						rawFinishReason = strings.TrimSpace(fr)
-					}
-					delta, _ := ch["delta"].(map[string]any)
-					if delta != nil {
-						rDelta, _ := delta["reasoning_content"].(string)
-						if strings.TrimSpace(rDelta) == "" {
-							if rAlt, _ := delta["reasoning"].(string); strings.TrimSpace(rAlt) != "" || rDelta == "" {
-								rDelta = rAlt
-							}
-						}
-						cDelta := extractAnthropicTextFromOpenAI(delta["content"])
-
-						var tcList []any
-						if rawTCs, ok := delta["tool_calls"].([]any); ok && len(rawTCs) > 0 {
-							tcList = rawTCs
-						} else if legacyFn, ok := delta["function_call"].(map[string]any); ok && len(legacyFn) > 0 {
-							tcList = []any{map[string]any{"index": 0, "function": legacyFn}}
-						}
-
-						var fallbackCalls []parsedFallbackCall
-						if len(tcList) > 0 {
-							sawNativeToolCalls = true
-							rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
-							if remText := contentTagScanner.drain(); remText != "" {
-								cDelta = remText + cDelta
-							}
-						} else if allowFallbackTagParse && !sawNativeToolCalls {
-							if strings.TrimSpace(cDelta) != "" {
-								// 一旦出现任何非空白正文增量，立即作废思考候选调用并原样输出思考，与非流式语义严格对齐。
-								rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
-							}
-							if rDelta != "" && !thinkingFallbackDisabled {
-								if thinkingHeldRaw.Len() > 0 {
-									thinkingHeldRaw.WriteString(rDelta)
-									rDelta = ""
-									if thinkingHeldRaw.Len() > maxStreamToolTagBufferBytes {
-										// 超出单标签安全缓冲上限时禁用本轮思考兜底并按原序刷出思考与暂存空白正文，防止超长草稿误触发 tool_use。
-										rDelta, cDelta = discardThinkingFallback("", cDelta)
-									}
-								} else {
-									emitThink, heldRaw, matched := thinkingTagScanner.feedCaptureFirstCall(rDelta, meta.allowedToolNames, meta.toolSchemas)
-									rDelta = emitThink
-									if matched {
-										thinkingHeldRaw.WriteString(heldRaw)
-									}
-								}
-							}
-							thinkingHasBuffered := thinkingHeldRaw.Len() > 0 || thinkingTagScanner.inTag || thinkingTagScanner.tagBuf.Len() > 0
-							if cDelta != "" {
-								if strings.TrimSpace(cDelta) == "" && !thinkingFallbackDisabled && thinkingHasBuffered {
-									if thinkingDeferredBlankContent.Len()+len(cDelta) <= 1<<20 {
-										thinkingDeferredBlankContent.WriteString(cDelta)
-										cDelta = ""
-									} else {
-										rDelta, cDelta = discardThinkingFallback(rDelta, cDelta)
-									}
-								}
-							} else if !thinkingHasBuffered && thinkingDeferredBlankContent.Len() > 0 {
-								cDelta = thinkingDeferredBlankContent.String()
-								thinkingDeferredBlankContent.Reset()
-							}
-							if cDelta != "" {
-								emitContent, cCalls, _ := contentTagScanner.feed(cDelta, meta.allowedToolNames, meta.toolSchemas)
-								cDelta = emitContent
-								if len(cCalls) > 0 {
-									fallbackCalls = append(fallbackCalls, cCalls...)
-								}
-							}
-						}
-
-						hasSubstantiveText := strings.TrimSpace(rDelta) != "" || strings.TrimSpace(cDelta) != ""
-						if hasOpenTools() && hasSubstantiveText {
-							// 仅收到实质思考或正文增量（非单换行等纯空白）时，先丢弃白名单外的零参/半截头帧，再闭合已完成或未收参零参工具块释放实时流式刷出。
-							prunePendingInvalidToolSlots(nil)
-							if hasOpenTools() && allOpenToolsReadyForText() {
-								closeToolBlocks()
-								flushPending()
-							}
-						}
-						if hasOpenTools() && (rDelta != "" || cDelta != "") {
-							// 同一工具的参数 JSON 可能跨帧夹杂文本，先暂存待工具闭合后按序刷出；超限时返回 422 且不计入熔断。
-							if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
-								localLimit = true
-								streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "工具交错文本超出限制", "tool_arguments_too_large"
-								cancelStream()
-								break
-							}
-						} else {
-							emitText("thinking", rDelta)
-							emitText("text", cDelta)
-						}
-
-						if len(tcList) == 0 && len(fallbackCalls) > 0 {
-							tcList = buildFallbackToolCalls(fallbackCalls)
-						}
-
-						if len(tcList) > 0 {
-							argLimitExceeded := false
-							for _, tcItem := range tcList {
-								tcm, ok := tcItem.(map[string]any)
-								if !ok {
-									continue
-								}
-								if !handleToolDelta(tcm) {
-									argLimitExceeded = true
-									break
-								}
-							}
-							if argLimitExceeded {
-								localLimit = true
-								streamStatus, streamErrMsg, streamErrCode = http.StatusUnprocessableEntity, "并发工具调用暂存参数超出限制", "tool_arguments_too_large"
-								cancelStream()
-								break
-							}
-						}
-					}
-				}
+			}
+			if stopLoop || sawDone {
+				break
 			}
 		}
 		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if ev, ok := sseAcc.flushEOF(); ok {
+					_ = processSSEEvent(ev)
+					if sawDone || streamStatus != http.StatusOK || writeFailed {
+						break
+					}
+				}
+			}
 			if totalTimedOut.Load() {
 				streamStatus, streamErrMsg, streamErrCode = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出超过单流最大时长上限（%s）", maxStreamDur), "stream_max_duration_exceeded"
 			} else if watchdog.TimedOut() {
@@ -1252,7 +1324,7 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 		blankContent := thinkingDeferredBlankContent.String()
 		thinkingDeferredBlankContent.Reset()
 		if rawHeld != "" && !thinkingFallbackDisabled && !sawNativeToolCalls && !emittedToolUse && !hasOpenTools() {
-			remThink, rCalls := extractToolCallTagsFromText(rawHeld, meta.allowedToolNames, meta.toolSchemas)
+			remThink, rCalls := extractToolCallTagsFromText(rawHeld, effectiveAllowedToolNames, meta.toolSchemas)
 			if isLengthTruncated && hasUnclosedToolCallTag(remThink) {
 				hasTruncatedToolUse = true
 			}
@@ -1339,17 +1411,44 @@ func (s *Service) forwardAnthropicStreamWithCallbacks(
 			contentTagScanner.drain(),
 		)
 		promptTok, compTok = usageTracker.resolve(oaiPayload, accRunes)
-		hasExecutableToolUse := emittedToolUse
-		if isLengthTruncated {
-			hasExecutableToolUse = completedToolUseCount > 0 && !hasTruncatedToolUse
+		if !isLengthTruncated && hasMalformedToolUse {
+			// 普通结束遇非法工具参数或缺失必填字段：绝不以 stop_reason="tool_use" 欺骗客户端，改为显式错误终止语义。
+			localLimit = true
+			streamStatus = http.StatusBadGateway
+			streamErrCode = "invalid_upstream_tool_call"
+			streamErrMsg = "上游返回的工具调用参数不是完整合法的 JSON 对象或缺少必填参数"
+			if !headerSent {
+				if onBeforeLog != nil {
+					onBeforeLog()
+				}
+				return false, &UpstreamStatusError{
+					StatusCode:        streamStatus,
+					Message:           streamErrMsg,
+					ErrorCode:         streamErrCode,
+					ShouldTripCircuit: false,
+				}
+			}
+			emit("error", map[string]any{
+				"type": "error",
+				"error": map[string]string{
+					"type":    anthropicErrorType(streamStatus),
+					"code":    streamErrCode,
+					"message": streamErrMsg,
+				},
+			})
+		} else {
+			hasExecutableToolUse := completedToolUseCount > 0
+			if isLengthTruncated {
+				hasExecutableToolUse = completedToolUseCount > 0 && !hasTruncatedToolUse
+			}
+			stopReason := mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
+			emit("message_delta", map[string]any{
+				"type":  "message_delta",
+				"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
+				"usage": map[string]any{"input_tokens": promptTok, "output_tokens": compTok},
+			})
+			emit("message_stop", map[string]any{"type": "message_stop"})
 		}
-		stopReason := mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
-		emit("message_delta", map[string]any{
-			"type":  "message_delta",
-			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
-			"usage": map[string]any{"input_tokens": promptTok, "output_tokens": compTok},
-		})
-		emit("message_stop", map[string]any{"type": "message_stop"})
 		if writeFailed {
 			streamStatus, streamErrMsg, streamErrCode = 499, "客户端在 Anthropic 流式输出途中断开连接", ""
 			streamUpErr = nil

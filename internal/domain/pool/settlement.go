@@ -319,11 +319,11 @@ func hasStoppedEndpointAtOrAfter(
 	}
 	_ = rows.Close()
 
-	// 兜底核查 audit_logs 中持久化的已确认停机与停机留痕清理证据（pool_nodes 留痕行被手动清除后依然生效）。
+	// 兜底核查 audit_logs 中持久化的已确认停机与停机留痕清理证据（pool_nodes 留痕行被手动清除或未登记云卡经自动核对停机后依然生效）。
 	// 使用 10 位日期下界（提前 1 天）并转义 LIKE 通配符，避免空格/时区文本漏查、通配误命中及硬编码 LIMIT 50 截断。
 	auditSince := startUTC.Add(-24 * time.Hour).Format("2006-01-02")
 	auditRows, err := q.QueryContext(ctx, `SELECT COALESCE(metadata_json, ''), created_at FROM audit_logs
-		WHERE action IN ('pool.node_stopped', 'pool.node_reconciled', 'pool.node_vanished', 'pool.keep_alive_session_gone', 'pool.node_deleted')
+		WHERE action IN ('pool.node_stopped', 'pool.node_reconciled', 'pool.node_vanished', 'pool.keep_alive_session_gone', 'pool.node_deleted', 'pool.cloud_verify_stopped')
 		  AND created_at >= ?
 		  AND metadata_json LIKE ? ESCAPE '\'
 		  AND metadata_json LIKE ? ESCAPE '\'

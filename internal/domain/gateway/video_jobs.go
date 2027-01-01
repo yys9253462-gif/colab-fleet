@@ -273,10 +273,11 @@ type VideoJobSnapshot struct {
 
 type videoJobRecord struct {
 	mu                sync.Mutex
-	id                string
-	keyID             string
-	keyHash           string
-	strategy          string
+	id                    string
+	keyID                 string
+	keyHash               string
+	strategy              string
+	requestedDeploymentID string
 	payloadBytes      int64
 	resultBytes       int64
 	dispatchTarget    *RouteTarget
@@ -766,7 +767,7 @@ func (m *videoJobManager) dequeueAndClaim() (*videoJobRecord, context.Context, c
 				m.mu.Unlock()
 				continue
 			}
-			runCtx, cancel := context.WithDeadline(withSampledMode(context.Background(), job.mode), job.createdAt.Add(job.timeout))
+			runCtx, cancel := context.WithDeadline(withRequestedDeploymentID(withSampledMode(context.Background(), job.mode), job.requestedDeploymentID), job.createdAt.Add(job.timeout))
 			job.cancel = cancel
 			job.status = "running"
 			job.stage = "正在调度显卡节点生成视频"
@@ -1413,7 +1414,12 @@ func (s *Service) submitAsyncVideoJob(w http.ResponseWriter, r *http.Request, ke
 		writeOpenAIError(w, http.StatusServiceUnavailable, "当前运行模式暂不可用或与密钥绑定模式不一致", "server_error", "job_mode_unavailable")
 		return
 	}
-	r = r.WithContext(withSampledMode(r.Context(), mode))
+	reqDepID, depErr := extractRequestedDeploymentID(r)
+	if depErr != nil {
+		writeOpenAIError(w, http.StatusBadRequest, depErr.Error(), "invalid_request_error", "invalid_deployment_id")
+		return
+	}
+	r = r.WithContext(withRequestedDeploymentID(withSampledMode(r.Context(), mode), reqDepID))
 	videoMedia, vErr := normalizeAndValidateVideoPayload(payload)
 	if vErr != nil {
 		code := writeVideoValidationError(w, vErr)
@@ -1470,8 +1476,9 @@ func (s *Service) submitAsyncVideoJob(w http.ResponseWriter, r *http.Request, ke
 		keyHash:       core.HashToken(strings.TrimSpace(extractGatewayAPIKeyForProtocol(r, "openai-video"))),
 		model:         target.ModelName,
 		mode:          mode,
-		strategy:      strategy,
-		payload:       cloneShallowMap(payload),
+		strategy:              strategy,
+		requestedDeploymentID: reqDepID,
+		payload:               cloneShallowMap(payload),
 		hasFirstFrame: videoMedia.HasFirstFrame,
 		hasLastFrame:  videoMedia.HasLastFrame,
 		timeout:       timeout,

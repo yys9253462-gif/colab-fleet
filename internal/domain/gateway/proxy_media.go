@@ -103,10 +103,15 @@ func (s *Service) handleJSONMediaForward(
 		return
 	}
 
+	reqDepID, depErr := extractRequestedDeploymentID(r)
+	if depErr != nil {
+		writeOpenAIError(w, http.StatusBadRequest, depErr.Error(), "invalid_request_error", "invalid_deployment_id")
+		return
+	}
 	cfg, _ := s.GetConfig(r.Context())
 	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
 	mode := s.RuntimeMode(r.Context())
-	r = r.WithContext(withSampledMode(r.Context(), mode))
+	r = r.WithContext(withRequestedDeploymentID(withSampledMode(r.Context(), mode), reqDepID))
 	var videoMedia videoMediaRefs
 	if modality == "video" {
 		var vErr error
@@ -534,10 +539,15 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqDepID, depErr := extractRequestedDeploymentID(r)
+	if depErr != nil {
+		writeOpenAIError(w, http.StatusBadRequest, depErr.Error(), "invalid_request_error", "invalid_deployment_id")
+		return
+	}
 	cfg, _ := s.GetConfig(r.Context())
 	// B05-F-10：单次数据面请求在路由前固定运行模式快照，杜绝并发切换 live/simulation 导致路由、执行与审计分裂。
 	mode := s.RuntimeMode(r.Context())
-	r = r.WithContext(withSampledMode(r.Context(), mode))
+	r = r.WithContext(withRequestedDeploymentID(withSampledMode(r.Context(), mode), reqDepID))
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-speech", key.AllowedModels)
 	if rErr == ErrModelNotAllowed {
 		s.rejectModelNotAllowed(w, r, key, modelName, "openai-audio", started)

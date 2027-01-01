@@ -45,6 +45,15 @@ type AccountSpendStat struct {
 	RecordsCount int     `json:"records_count" doc:"流水笔数"`
 }
 
+// AccountFilterOption 描述账本流水可筛选账号选项（同时覆盖普通消费流水与仅余额调整流水，含仍有历史流水的已删除账号）。
+type AccountFilterOption struct {
+	AccountID          string `json:"account_id" doc:"账号编号"`
+	AccountAlias       string `json:"account_alias" doc:"账号别名（已删除账号自动回退窗口终点前最新非空历史别名）"`
+	RecordsCount       int    `json:"records_count" doc:"当前窗口内全部可查询账本流水笔数（含消费与余额调整）"`
+	ConsumptionRecords int    `json:"consumption_records" doc:"其中算力消耗/估算/冲回类流水笔数"`
+	AdjustmentRecords  int    `json:"adjustment_records" doc:"其中余额调整类流水笔数"`
+}
+
 // GPUSpendStat 按显卡档位分组的算力消耗统计。
 type GPUSpendStat struct {
 	GPUType         string  `json:"gpu_type" doc:"显卡档位"`
@@ -66,19 +75,23 @@ type LedgerSummaryOut struct {
 	TotalConsumedCU             float64            `json:"total_consumed_cu" doc:"当前口径历史总消耗计算单元"`
 	LiveTotalCU                 float64            `json:"live_total_cu" doc:"真实云端（live）历史总消耗（严格独立口径）"`
 	SimulationTotalCU           float64            `json:"simulation_total_cu" doc:"仿真演练（simulation）历史总消耗（严格独立口径）"`
-	TotalCUBalance              float64            `json:"total_cu_balance" doc:"全池非禁用已知余额账号剩余总计算单元（与 /api/accounts 的 total_cu_balance 同源一致）"`
-	TotalCURemaining            float64            `json:"total_cu_remaining" doc:"全池剩余计算单元（与 total_cu_balance 同源同值）"`
-	DispatchableCURemaining     float64            `json:"dispatchable_cu_remaining" doc:"可调度健康算力号剩余计算单元（与 /api/accounts 的 usable_cu_balance 同源一致）"`
-	ActiveBurnRatePerHour       float64            `json:"active_burn_rate_per_hour" doc:"当前口径活跃计费显卡每小时燃烧速率"`
-	EstimatedRunwayHours        *float64           `json:"estimated_runway_hours,omitempty" doc:"按最快断卡（木桶最短板）计算的预计剩余续航小时数"`
-	MinActiveAccountRunwayHours *float64           `json:"min_active_account_runway_hours,omitempty" doc:"在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）"`
-	ActivePoolRunwayHours       *float64           `json:"active_pool_runway_hours,omitempty" doc:"在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）"`
-	IdleStandbyCUBalance        float64            `json:"idle_standby_cu_balance" doc:"当前无在跑计费卡的可调度账号闲置备用计算单元总量"`
-	RunwayBurnRateCUPerHour     float64            `json:"runway_burn_rate_cu_per_hour" doc:"参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）"`
-	DailyCurve                  []DailyCurvePoint  `json:"daily_curve" doc:"连续近 N 天每日算力消耗曲线（空日补零）"`
-	ByAccount                   []AccountSpendStat `json:"by_account" doc:"按账号消耗分布"`
-	ByGPU                       []GPUSpendStat     `json:"by_gpu" doc:"按显卡档位消耗分布"`
-	CheckedAt                   string             `json:"checked_at" doc:"统计生成时间"`
+	TotalCUBalance              float64               `json:"total_cu_balance" doc:"全池非禁用已知余额账号剩余总计算单元（与 /api/accounts 的 total_cu_balance 同源一致）"`
+	TotalCURemaining            float64               `json:"total_cu_remaining" doc:"全池剩余计算单元（与 total_cu_balance 同源同值）"`
+	DispatchableCURemaining     float64               `json:"dispatchable_cu_remaining" doc:"可调度健康算力号剩余计算单元（与 /api/accounts 的 usable_cu_balance 同源一致）"`
+	BalancePartial              bool                  `json:"balance_partial" doc:"是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计"`
+	KnownBalanceAccounts        int                   `json:"known_balance_accounts" doc:"余额已公开的非停用算力及存算一体账号数"`
+	UnknownBalanceAccounts      int                   `json:"unknown_balance_accounts" doc:"余额未公开的非停用算力及存算一体账号数"`
+	ActiveBurnRatePerHour       float64               `json:"active_burn_rate_per_hour" doc:"当前口径活跃计费显卡每小时燃烧速率"`
+	EstimatedRunwayHours        *float64              `json:"estimated_runway_hours,omitempty" doc:"按最快断卡（木桶最短板）计算的预计剩余续航小时数"`
+	MinActiveAccountRunwayHours *float64              `json:"min_active_account_runway_hours,omitempty" doc:"在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）"`
+	ActivePoolRunwayHours       *float64              `json:"active_pool_runway_hours,omitempty" doc:"在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）"`
+	IdleStandbyCUBalance        float64               `json:"idle_standby_cu_balance" doc:"当前无在跑计费卡的可调度账号闲置备用计算单元总量"`
+	RunwayBurnRateCUPerHour     float64               `json:"runway_burn_rate_cu_per_hour" doc:"参与预计可用时长计算的真实分母燃速（已排除无主卡与冻结/未上报僵尸卡）"`
+	DailyCurve                  []DailyCurvePoint     `json:"daily_curve" doc:"连续近 N 天每日算力消耗曲线（空日补零）"`
+	ByAccount                   []AccountSpendStat    `json:"by_account" doc:"按账号消耗分布"`
+	FilterAccounts              []AccountFilterOption `json:"filter_accounts" doc:"当前窗口内全部可按账号筛选的账号清单（包含仅有余额调整流水的账号与已删账号历史流水）"`
+	ByGPU                       []GPUSpendStat        `json:"by_gpu" doc:"按显卡档位消耗分布"`
+	CheckedAt                   string                `json:"checked_at" doc:"统计生成时间"`
 }
 
 // LedgerRecordOut 单条算力消耗账单流水。
@@ -94,19 +107,21 @@ type LedgerRecordOut struct {
 	AccountingCategory  string  `json:"accounting_category,omitempty" doc:"统计口径分类：official_confirmed/local_stop_estimate/estimate_offset/balance_adjustment/simulation"`
 	Mode                string  `json:"mode" doc:"口径模式：live 或 simulation"`
 	Note                string  `json:"note" doc:"中文备注"`
-	CreatedAt           string  `json:"created_at" doc:"记账时间"`
+	CreatedAt           string  `json:"created_at" doc:"记账原始时间文本"`
+	CreatedAtUTC        string  `json:"created_at_utc,omitempty" doc:"统一规范化为标准 RFC3339 UTC 的记账时间（非法日历日期省略）"`
 }
 
 // AuditLogOut 单条系统操作审计日志。
 type AuditLogOut struct {
-	ID        string         `json:"id" doc:"审计编号"`
-	Actor     string         `json:"actor" doc:"操作者"`
-	Action    string         `json:"action" doc:"动作标识"`
-	Resource  string         `json:"resource" doc:"目标资源"`
-	Status    string         `json:"status" doc:"执行结果状态"`
-	Detail    string         `json:"detail" doc:"中文详情说明"`
-	Metadata  map[string]any `json:"metadata" doc:"结构化扩展元数据"`
-	CreatedAt string         `json:"created_at" doc:"发生时间"`
+	ID           string         `json:"id" doc:"审计编号"`
+	Actor        string         `json:"actor" doc:"操作者"`
+	Action       string         `json:"action" doc:"动作标识"`
+	Resource     string         `json:"resource" doc:"目标资源"`
+	Status       string         `json:"status" doc:"执行结果状态"`
+	Detail       string         `json:"detail" doc:"中文详情说明"`
+	Metadata     map[string]any `json:"metadata" doc:"结构化扩展元数据"`
+	CreatedAt    string         `json:"created_at" doc:"发生原始时间文本"`
+	CreatedAtUTC string         `json:"created_at_utc,omitempty" doc:"统一规范化为标准 RFC3339 UTC 的发生时间（非法日历日期省略）"`
 }
 
 // AuditExportItem 保留脱敏审计文件公开的六个字段。

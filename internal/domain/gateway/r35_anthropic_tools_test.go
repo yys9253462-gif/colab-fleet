@@ -534,7 +534,7 @@ func TestR35AnthropicUnaryResponseToolHardening(t *testing.T) {
 							{"id":"","type":"function","function":{"name":"tool_null","arguments":"null"}},
 							{"id":"call:0/bad.id","type":"function","function":{"name":"tool_double","arguments":"\"{\\\"city\\\":\\\"Tokyo\\\"}\""}},
 							{"id":"call_dup","type":"function","function":{"name":"tool_obj","arguments":{"n":42}}},
-							{"id":"call_dup","type":"function","function":{"name":"tool_broken","arguments":"{broken"}},
+							{"id":"call_dup","type":"function","function":{"name":"tool_empty_args","arguments":""}},
 							{"id":"call_empty_name","type":"function","function":{"name":"  ","arguments":"{}"}}
 						]
 					}

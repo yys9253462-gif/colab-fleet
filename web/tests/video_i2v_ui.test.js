@@ -651,7 +651,7 @@ test("VID-05：同步 JSON 回退路径完整提取改写字段，PlaygroundPage
   // 3) 静态防线核查：既有测试定位符完好保留
   const videoSrc = readSrc("features/playground/VideoPanel.vue");
   assert.match(videoSrc, /isSafeMediaMime\(declaredMime,\s*"video"\)/);
-  assert.match(videoSrc, /buildReadableDownloadName\('星穹视频',\s*v\.model,\s*v\.prompt,\s*'mp4'\)/);
+  assert.match(videoSrc, /buildReadableDownloadName\('星穹视频',\s*v\.model,\s*v\.prompt,\s*(?:v\.ext\s*\|\|\s*)?'mp4'\)/);
   assert.match(videoSrc, /watch\(\s*\(\)\s*=>\s*props\.model/);
   assert.doesNotMatch(videoSrc, /\|\|\s*parsed\.task_id\s*\|\|\s*parsed\.id/);
   assert.match(videoSrc, /描述画面主体/);

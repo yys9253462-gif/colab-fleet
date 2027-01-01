@@ -294,33 +294,69 @@ export function useRecipeFilters(
       : BASE_CATEGORY_TABS;
   });
 
-  function applyRouteFilterQuery(fromRouteChange = false): void {
-    const rawCat = typeof route.query.category === "string" ? route.query.category.trim().toLowerCase() : "";
-    if (rawCat && VALID_CATEGORY_KEYS.has(rawCat)) {
-      activeCategory.value = rawCat;
+  interface RouteFilterSnapshot {
+    category: string;
+    scene: string;
+    engine: string;
+    search: string;
+  }
+
+  function readRouteFilterSnapshot(): RouteFilterSnapshot {
+    return {
+      category: typeof route.query.category === "string" ? route.query.category.trim().toLowerCase() : "",
+      scene: typeof route.query.scene === "string" ? route.query.scene.trim().toLowerCase() : "",
+      engine: typeof route.query.engine === "string" ? route.query.engine.trim().toLowerCase() : "",
+      search: typeof route.query.search === "string" ? route.query.search.trim() : ""
+    };
+  }
+
+  function applyRouteFilterQuery(fromRouteChange = false, prev?: RouteFilterSnapshot): void {
+    const cur = readRouteFilterSnapshot();
+    const prevCat = prev?.category ?? "";
+    const prevScene = prev?.scene ?? "";
+    const prevEngine = prev?.engine ?? "";
+    const prevSearch = prev?.search ?? "";
+
+    if (cur.category && VALID_CATEGORY_KEYS.has(cur.category)) {
+      activeCategory.value = cur.category;
+    } else if (fromRouteChange && (prevCat !== "" || (prevScene === "asr" && cur.scene !== "asr"))) {
+      // 从带分类或语音场景深链后退/跳转回无分类查询参数的普通目录时，同步重置残留分类筛选
+      activeCategory.value = "all";
     }
-    const rawScene = typeof route.query.scene === "string" ? route.query.scene.trim().toLowerCase() : "";
-    if (rawScene && VALID_SCENE_KEYS.has(rawScene as NoviceSceneFilter)) {
-      sceneFilter.value = rawScene as NoviceSceneFilter;
-      if (rawScene === "asr" && !rawCat) {
+
+    if (cur.scene && VALID_SCENE_KEYS.has(cur.scene as NoviceSceneFilter)) {
+      sceneFilter.value = cur.scene as NoviceSceneFilter;
+      if (cur.scene === "asr" && !cur.category) {
         activeCategory.value = "audio";
       }
-    } else if (rawCat || fromRouteChange) {
-      // 路由携带新分类或查询变更未指定场景时重置残留场景筛选，防止跨分区筛选交集恒为空
+    } else if (cur.category || (fromRouteChange && prevScene !== "")) {
+      // 路由携带新分类或移除原有场景查询参数时重置残留场景筛选，防止跨分区筛选交集恒为空
       sceneFilter.value = "all";
     }
-    const rawEngine = typeof route.query.engine === "string" ? route.query.engine.trim().toLowerCase() : "";
-    if (rawEngine && VALID_ENGINE_KEYS.has(rawEngine as RecipeEngineFilter)) {
-      engineFilter.value = rawEngine as RecipeEngineFilter;
-    } else if (fromRouteChange && rawEngine === "") {
+
+    if (cur.engine && VALID_ENGINE_KEYS.has(cur.engine as RecipeEngineFilter)) {
+      engineFilter.value = cur.engine as RecipeEngineFilter;
+    } else if (fromRouteChange && cur.engine === "" && prevEngine !== "") {
       engineFilter.value = "all";
     }
+
     if (typeof route.query.search === "string") {
-      const trimmed = route.query.search.trim();
-      if (trimmed || fromRouteChange) {
-        searchQuery.value = trimmed;
-        debouncedSearch.value = trimmed;
+      if (cur.search || fromRouteChange) {
+        if (searchTimer !== null) {
+          window.clearTimeout(searchTimer);
+          searchTimer = null;
+        }
+        searchQuery.value = cur.search;
+        debouncedSearch.value = cur.search;
       }
+    } else if (fromRouteChange && prevSearch !== "") {
+      // 从带搜索词深链后退/返回普通目录时，同步清空深链注入的搜索关键词及未执行的去抖定时器
+      if (searchTimer !== null) {
+        window.clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      searchQuery.value = "";
+      debouncedSearch.value = "";
     }
   }
 
@@ -348,8 +384,14 @@ export function useRecipeFilters(
 
   watch(
     () => [route.query.category, route.query.scene, route.query.engine, route.query.search] as const,
-    () => {
-      applyRouteFilterQuery(true);
+    (_next, prevTuple) => {
+      const prevSnapshot: RouteFilterSnapshot = {
+        category: typeof prevTuple?.[0] === "string" ? prevTuple[0].trim().toLowerCase() : "",
+        scene: typeof prevTuple?.[1] === "string" ? prevTuple[1].trim().toLowerCase() : "",
+        engine: typeof prevTuple?.[2] === "string" ? prevTuple[2].trim().toLowerCase() : "",
+        search: typeof prevTuple?.[3] === "string" ? prevTuple[3].trim() : ""
+      };
+      applyRouteFilterQuery(true, prevSnapshot);
     }
   );
 

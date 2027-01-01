@@ -76,18 +76,108 @@ export function parseInline(input: string): InlineNode[] {
   return nodes;
 }
 
+function hasClosingBackticks(text: string, fromIndex: number, tickLen: number): boolean {
+  let i = fromIndex;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let run = 0;
+      while (i + run < text.length && text[i + run] === "`") run += 1;
+      if (run === tickLen) return true;
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/** 按表格规范拆分单元格：正确识别反斜杠转义竖线（\|）与行内代码反引号内竖线，避免列错位与截断 */
+function splitTableRowRaw(line: string): { cells: string[]; hasDelimiter: boolean } {
+  const clean = line.trim();
+  if (!clean) return { cells: [], hasDelimiter: false };
+
+  const rawCells: string[] = [];
+  let current = "";
+  let inCodeTickLen = 0;
+  let hasDelimiter = false;
+  let startsWithPipe = false;
+  let endsWithPipe = false;
+
+  let i = 0;
+  while (i < clean.length) {
+    const ch = clean[i];
+
+    // 仅当同行存在配对闭合反引号时进入行内代码态，防止孤立反引号吞并后续分列符
+    if (ch === "`") {
+      let run = 0;
+      while (i + run < clean.length && clean[i + run] === "`") run += 1;
+      if (inCodeTickLen === 0) {
+        if (hasClosingBackticks(clean, i + run, run)) {
+          inCodeTickLen = run;
+        }
+      } else if (run === inCodeTickLen) {
+        inCodeTickLen = 0;
+      }
+      current += clean.slice(i, i + run);
+      i += run;
+      continue;
+    }
+
+    // 处理反斜杠转义竖线（奇数反斜杠紧跟 | 时还原为字面 | 且不拆列；行内代码中 \| 同样按 GFM 还原为 |）
+    if (ch === "\\") {
+      let slashRun = 0;
+      while (i + slashRun < clean.length && clean[i + slashRun] === "\\") slashRun += 1;
+      if (i + slashRun < clean.length && clean[i + slashRun] === "|") {
+        if (slashRun % 2 === 1) {
+          current += "\\".repeat(slashRun - 1) + "|";
+          i += slashRun + 1;
+          continue;
+        }
+        current += "\\".repeat(slashRun);
+        i += slashRun;
+        continue;
+      }
+      current += "\\".repeat(slashRun);
+      i += slashRun;
+      continue;
+    }
+
+    if (ch === "|" && inCodeTickLen === 0) {
+      hasDelimiter = true;
+      if (i === 0) startsWithPipe = true;
+      if (i === clean.length - 1) endsWithPipe = true;
+      rawCells.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+
+    current += ch;
+    i += 1;
+  }
+  rawCells.push(current);
+
+  if (startsWithPipe && rawCells.length > 0 && rawCells[0] === "") {
+    rawCells.shift();
+  }
+  if (endsWithPipe && rawCells.length > 0 && rawCells[rawCells.length - 1] === "") {
+    rawCells.pop();
+  }
+  return {
+    cells: rawCells.map((cell) => cell.trim()),
+    hasDelimiter
+  };
+}
+
 function splitTableRow(line: string): string[] {
-  let clean = line.trim();
-  if (clean.startsWith("|")) clean = clean.slice(1);
-  if (clean.endsWith("|")) clean = clean.slice(0, -1);
-  return clean.split("|").map((cell) => cell.trim());
+  return splitTableRowRaw(line).cells;
 }
 
 function isTableSeparator(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
-  const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  const { cells, hasDelimiter } = splitTableRowRaw(trimmed);
+  return hasDelimiter && cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
 }
 
 function isBlockStarter(line: string, nextLine?: string): boolean {
@@ -99,7 +189,7 @@ function isBlockStarter(line: string, nextLine?: string): boolean {
   if (/^>\s?/.test(t)) return true;
   if (/^[-*+]\s+/.test(t)) return true;
   if (/^\d+\.\s+/.test(t)) return true;
-  if (t.includes("|") && nextLine !== undefined && isTableSeparator(nextLine)) return true;
+  if (splitTableRowRaw(t).hasDelimiter && nextLine !== undefined && isTableSeparator(nextLine)) return true;
   return false;
 }
 
@@ -179,11 +269,11 @@ function parseLinesRange(lines: string[], startIndex: number): ParsedBlockEntry[
     }
 
     // 扩展表格
-    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+    if (splitTableRowRaw(trimmed).hasDelimiter && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = splitTableRow(trimmed).map((cell) => parseInline(cell));
       i += 2;
       const rows: InlineNode[][][] = [];
-      while (i < lines.length && lines[i].trim().includes("|") && !/^```/.test(lines[i].trim())) {
+      while (i < lines.length && !/^```/.test(lines[i].trim()) && splitTableRowRaw(lines[i]).hasDelimiter) {
         const cells = splitTableRow(lines[i]);
         while (cells.length < headers.length) cells.push("");
         rows.push(cells.slice(0, headers.length).map((cell) => parseInline(cell)));

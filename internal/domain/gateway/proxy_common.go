@@ -118,11 +118,58 @@ type fixedBinding struct{ model, mode string }
 // sampledModeContextKey 在单次数据面请求路由前锁定采样后的运行模式快照，杜绝同一次请求中途切换 live/simulation 导致路由、执行与审计分裂。
 type sampledModeContextKey struct{}
 
+type requestedDeploymentIDContextKey struct{}
+
+// HeaderNexusDeploymentID 指定精确实例试聊锁定的请求头（HTTP 规范大小写不敏感）。
+const HeaderNexusDeploymentID = "X-Nexus-Deployment-ID"
+
 func withSampledMode(ctx context.Context, mode core.RuntimeMode) context.Context {
 	if mode != core.ModeLive && mode != core.ModeSimulation {
 		return ctx
 	}
 	return context.WithValue(ctx, sampledModeContextKey{}, mode)
+}
+
+func withRequestedDeploymentID(ctx context.Context, deploymentID string) context.Context {
+	clean := strings.TrimSpace(deploymentID)
+	if clean == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, requestedDeploymentIDContextKey{}, clean)
+}
+
+func requestedDeploymentIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(requestedDeploymentIDContextKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+// extractRequestedDeploymentID 从请求头 X-Nexus-Deployment-ID（或兼容查询参数 deployment_id）提取精确部署锁定编号并校验合法性。
+func extractRequestedDeploymentID(r *http.Request) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	raw := strings.TrimSpace(r.Header.Get(HeaderNexusDeploymentID))
+	if raw == "" && r.URL != nil {
+		raw = strings.TrimSpace(r.URL.Query().Get("deployment_id"))
+	}
+	if raw == "" {
+		return "", nil
+	}
+	if len(raw) > 128 {
+		return "", errors.New("请求头 X-Nexus-Deployment-ID 长度不能超过 128 字节")
+	}
+	for _, ch := range raw {
+		if ch <= 0x20 || ch == 0x7f {
+			return "", errors.New("请求头 X-Nexus-Deployment-ID 不能包含空白或控制字符")
+		}
+	}
+	return raw, nil
 }
 
 // isMeaningfulSSEDataLine 判定当前 SSE 行是否为承载非空载荷的有效 data: 帧（仅此类行允许重置流式空闲看门狗，纯空行与 : keepalive 注释不得续命）。
@@ -595,6 +642,15 @@ func classifyRouteError(err error) (int, string, string) {
 	var mmErr *ModalityMismatchError
 	if errors.As(err, &mmErr) {
 		return http.StatusNotFound, "invalid_request_error", "model_modality_mismatch"
+	}
+	if errors.Is(err, ErrDeploymentModelMismatch) {
+		return http.StatusNotFound, "invalid_request_error", "deployment_model_mismatch"
+	}
+	if errors.Is(err, ErrDeploymentNotFound) {
+		return http.StatusNotFound, "invalid_request_error", "deployment_not_found"
+	}
+	if errors.Is(err, ErrDeploymentUnavailable) {
+		return http.StatusServiceUnavailable, "service_unavailable_error", "deployment_unavailable"
 	}
 	if errors.Is(err, ErrModelNotFound) {
 		return http.StatusNotFound, "invalid_request_error", "model_not_found"

@@ -440,7 +440,7 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 		Port:                 extractPort(mergedParams, recipe.WorkflowJSON, defaultPort),
 		Steps:                steps,
 		Frames:               frames,
-		FPS:                  extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 24),
+		FPS:                  extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 0),
 		Resolution:           extractStringParam(mergedParams, recipe.WorkflowJSON, "resolution", defaultRes),
 		Packages:             extractStringSlice(recipe.WorkflowJSON, "packages"),
 		AllowPatterns:        allowPatterns,

@@ -51,12 +51,11 @@ import { normalizePreflightScore, resolvePreflightGrade } from "@/shared/utils/p
 import QuickStartChecklist from "@/features/onboarding/QuickStartChecklist.vue";
 import type { PreflightReport } from "@/features/onboarding/HealthCheckModal.vue";
 
+import { resolvePoolBalanceCoverage } from "@/features/ledger/ledgerRecords";
+import type { LedgerSummaryWithEstimate } from "@/features/ledger/ledgerRecords";
+
 type AccountListSummary = components["schemas"]["AccountListSummary"];
-type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"] & {
-  today_official_consumed_cu?: number;
-  today_estimated_consumed_cu?: number;
-  today_includes_estimate?: boolean;
-};
+type LedgerSummaryOut = LedgerSummaryWithEstimate;
 type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
@@ -183,20 +182,56 @@ const reportedTotalBalance = computed(() => accountsQuery.data.value?.total_cu_b
 
 const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
 const usableBalance = computed(() => accountsQuery.data.value?.usable_cu_balance ?? 0);
+
+const poolBalanceCoverage = computed(() => {
+  const input = {
+    mode: isSimulationMode.value ? "simulation" : "live",
+    summary: ledgerQuery.data.value,
+    accounts: accountItems.value,
+    accountsLoaded: accountsQuery.isSuccess?.value ?? accountsQuery.data.value !== undefined,
+    accountsError: accountsQuery.isError?.value ?? false,
+    knownRemainingCu: reportedTotalBalance.value
+  };
+  if (typeof resolvePoolBalanceCoverage === "function") {
+    return resolvePoolBalanceCoverage(input);
+  }
+  const allUnknown = !isSimulationMode.value && activeBalanceAccounts.value.length > 0 && unreportedBalanceCount.value === activeBalanceAccounts.value.length;
+  const isPartial = !isSimulationMode.value && !allUnknown && unreportedBalanceCount.value > 0;
+  return {
+    state: isSimulationMode.value ? "simulation" : allUnknown ? "all_unknown" : isPartial ? "partial" : "complete",
+    cardTitle: isPartial ? "已知余额合计" : "全池剩余计算单元",
+    isPartial,
+    allUnknown,
+    knownCount: reportedBalanceCount.value,
+    unknownCount: unreportedBalanceCount.value,
+    maskLabel: "待核对",
+    coverageNote: ""
+  };
+});
+
 const allUnreported = computed(
-  () => activeBalanceAccounts.value.length > 0 && unreportedBalanceCount.value === activeBalanceAccounts.value.length
+  () =>
+    (activeBalanceAccounts.value.length > 0 && unreportedBalanceCount.value === activeBalanceAccounts.value.length) ||
+    poolBalanceCoverage.value.allUnknown
 );
 const hasUnreportedWithZeroUsable = computed(
-  () => !allUnreported.value && unreportedBalanceCount.value > 0 && usableBalance.value <= 0
+  () => !allUnreported.value && (unreportedBalanceCount.value > 0 || poolBalanceCoverage.value.isPartial) && usableBalance.value <= 0
+);
+const balanceCardLabel = computed(() =>
+  isSimulationMode.value ? "全池剩余计算单元" : poolBalanceCoverage.value.isPartial ? "已知余额合计" : "全池剩余计算单元"
 );
 
 const balanceCardSubtitle = computed(() => {
   const totalAcc = accountsQuery.data.value?.total ?? accountItems.value.length;
   if (allUnreported.value) {
-    return `${unreportedBalanceCount.value} 个活跃算力账号余额未公开，请在官方控制台核对`;
+    const cnt = unreportedBalanceCount.value || poolBalanceCoverage.value.unknownCount;
+    return `${cnt} 个活跃算力账号余额未公开，请在官方控制台核对`;
   }
-  if (unreportedBalanceCount.value > 0) {
-    return `${reportedBalanceCount.value} 个账号已公开余额 · 另有 ${unreportedBalanceCount.value} 个未公开`;
+  if (unreportedBalanceCount.value > 0 || poolBalanceCoverage.value.isPartial) {
+    const knownCnt = unreportedBalanceCount.value > 0 ? reportedBalanceCount.value : poolBalanceCoverage.value.knownCount;
+    const unknownCnt = unreportedBalanceCount.value > 0 ? unreportedBalanceCount.value : poolBalanceCoverage.value.unknownCount;
+    const zeroHint = reportedTotalBalance.value <= 1e-9 ? "，不代表全池余额耗尽" : "";
+    return `${knownCnt} 个账号已公开余额 · 另有 ${unknownCnt} 个未公开（非完整全池总额${zeroHint}）`;
   }
   return `可调度 ${formatCu(usableBalance.value, 1)} · 托管 ${totalAcc} 个账号`;
 });
@@ -262,7 +297,7 @@ const windowConsumed = computed(() => ledgerQuery.data.value?.window_consumed_cu
 const todayIncludesEstimate = computed(() => {
   if (isSimulationMode.value) return false;
   const s = ledgerQuery.data.value;
-  return Boolean(s?.today_includes_estimate) || (typeof s?.today_estimated_consumed_cu === "number" && s.today_estimated_consumed_cu > 0);
+  return Boolean(s?.today_includes_estimate) || (typeof s?.today_estimated_consumed_cu === "number" && Math.abs(s.today_estimated_consumed_cu) > 1e-9);
 });
 
 const chartVariant = ref<"line" | "bar">("line");
@@ -730,7 +765,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 
     <section class="metrics" aria-label="算力与计费概览">
       <DashboardMetric
-        label="全池剩余计算单元"
+        :label="balanceCardLabel ?? '全池剩余计算单元'"
         tone="balance"
         :icon="Coins"
         :amount="allUnreported ? '待核对' : reportedTotalBalance.toFixed(1)"

@@ -253,8 +253,8 @@ def _update_audio_l4_runtime_flags(kind: str, extra: Optional[Dict[str, Any]] = 
     return flags
 
 
-def _iter_kokoro_stream_chunks(pipe: Any, req: Any, norm_fmt: str):
-    """原生 Kokoro 生成器真流式输出：首块即发 44 字节 0xFFFFFFFF 流式 WAV 头（或裸 PCM），逐块产出音频字节。"""
+def _iter_kokoro_stream_chunks(pipe: Any, req: Any, norm_fmt: str, cancel_event: Any = None):
+    """原生 Kokoro 生成器真流式输出：首块即发 44 字节 0xFFFFFFFF 流式 WAV 头（或裸 PCM），逐块产出音频字节并响应取消事件。"""
     global _KOKORO_ZH_PIPELINE, _KOKORO_ZH_FAIL_AT
     active_pipe = pipe
     requested_voice = (getattr(req, "voice", "") or "").strip().lower()
@@ -287,26 +287,39 @@ def _iter_kokoro_stream_chunks(pipe: Any, req: Any, norm_fmt: str):
                 voice_name = "zf_xiaobei"
     header_sent = False
     yielded_any = False
-    for _gs, _ps, audio_seg in active_pipe(req.input, voice=voice_name, speed=req.speed):
-        if audio_seg is None:
-            continue
-        pcm_bytes, nch = _audio_array_to_pcm16_bytes(audio_seg)
-        if not pcm_bytes:
-            continue
-        if norm_fmt == "wav" and not header_sent:
-            yield _build_streaming_wav_header(24000, nch, 16)
-            header_sent = True
-        yielded_any = True
-        yield pcm_bytes
-    if not yielded_any:
+    src_iter = active_pipe(req.input, voice=voice_name, speed=req.speed)
+    try:
+        for _gs, _ps, audio_seg in src_iter:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if audio_seg is None:
+                continue
+            pcm_bytes, nch = _audio_array_to_pcm16_bytes(audio_seg)
+            if not pcm_bytes:
+                continue
+            if norm_fmt == "wav" and not header_sent:
+                yield _build_streaming_wav_header(24000, nch, 16)
+                header_sent = True
+            yielded_any = True
+            yield pcm_bytes
+    finally:
+        close_fn = getattr(src_iter, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+    if not yielded_any and (cancel_event is None or not cancel_event.is_set()):
         raise HTTPException(status_code=502, detail="Kokoro 流式合成未生成任何音频采样")
 
 
-def _iter_sentence_stream_chunks(pipe: Any, kind: str, req: Any, req_steps: Optional[int], norm_fmt: str):
-    """通用分句流式生成器：将长文本按句切分并逐句调用前向合成，首句完成即刻吐出 WAV 头与 PCM 块。"""
+def _iter_sentence_stream_chunks(pipe: Any, kind: str, req: Any, req_steps: Optional[int], norm_fmt: str, cancel_event: Any = None):
+    """通用分句流式生成器：将长文本按句切分并逐句调用前向合成，客户端取消时立即停止后续句合成。"""
     sentences = _split_text_for_stream(getattr(req, "input", ""))
     header_sent = False
     for seg_text in sentences:
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if hasattr(req, "model_copy"):
             sub_req = req.model_copy(update={"input": seg_text})
         elif hasattr(req, "copy"):
@@ -314,6 +327,8 @@ def _iter_sentence_stream_chunks(pipe: Any, kind: str, req: Any, req_steps: Opti
         else:
             sub_req = type(req)(**dict(vars(req), input=seg_text))
         wav_bytes = _run_audio_forward_locked(pipe, kind, sub_req, req_steps)
+        if cancel_event is not None and cancel_event.is_set():
+            return
         pcm_bytes, sr, ch = _strip_wav_header_to_pcm(wav_bytes)
         if not pcm_bytes:
             continue
@@ -324,57 +339,103 @@ def _iter_sentence_stream_chunks(pipe: Any, kind: str, req: Any, req_steps: Opti
 
 
 def _create_audio_streaming_response(req: Any, norm_fmt: str) -> Any:
-    """为内置音频服务创建真流式 StreamingResponse：在常驻显卡线程生成音频块并经有界队列实时刷出。"""
+    """为内置音频服务创建真流式 StreamingResponse：在常驻显卡线程生成音频块并经有界队列实时刷出，客户端断连/取消时安全停止并释放锁。"""
     if norm_fmt not in {"wav", "pcm"}:
         raise HTTPException(status_code=422, detail="流式音频仅支持 response_format=wav 或 pcm")
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps
     chunk_q: Any = _as_queue.Queue(maxsize=16)
+    cancel_evt = threading.Event()
     sentinel = object()
 
+    def _drain_queue() -> None:
+        while True:
+            try:
+                chunk_q.get_nowait()
+            except _as_queue.Empty:
+                break
+
+    def _q_put(item: Any) -> bool:
+        while not cancel_evt.is_set():
+            try:
+                chunk_q.put(item, timeout=0.05)
+                return True
+            except _as_queue.Full:
+                continue
+        return False
+
     def _produce_on_gpu() -> None:
+        if cancel_evt.is_set():
+            return
+        gen = None
         try:
             with _LOCK:
+                if cancel_evt.is_set():
+                    return
                 pipe, kind = _load_pipeline_locked()
+                if cancel_evt.is_set():
+                    return
                 with _torch_inference_ctx():
-                    gen = _iter_kokoro_stream_chunks(pipe, req, norm_fmt) if kind == "kokoro" else _iter_sentence_stream_chunks(pipe, kind, req, req_steps, norm_fmt)
+                    gen = _iter_kokoro_stream_chunks(pipe, req, norm_fmt, cancel_event=cancel_evt) if kind == "kokoro" else _iter_sentence_stream_chunks(pipe, kind, req, req_steps, norm_fmt, cancel_event=cancel_evt)
                     for piece in gen:
-                        chunk_q.put(("data", piece))
+                        if cancel_evt.is_set() or not _q_put(("data", piece)):
+                            break
         except BaseException as exc:
-            chunk_q.put(("error", exc))
+            if not cancel_evt.is_set():
+                _q_put(("error", exc))
         finally:
-            chunk_q.put(("end", sentinel))
+            if gen is not None:
+                close_fn = getattr(gen, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            if not cancel_evt.is_set():
+                _q_put(("end", sentinel))
 
     def _run_producer() -> None:
         try:
             _run_on_gpu_thread(_produce_on_gpu)
         except BaseException as exc:
-            chunk_q.put(("error", exc))
-            chunk_q.put(("end", sentinel))
+            if not cancel_evt.is_set():
+                _q_put(("error", exc))
+                _q_put(("end", sentinel))
 
     worker = threading.Thread(target=_run_producer, name="nexus-audio-stream", daemon=True)
     worker.start()
 
     # 阻塞等待首个数据块或错误，使参数 422 / 队列 429 在响应头发送前正确返回 HTTP 状态码
-    first_kind, first_val = chunk_q.get()
+    try:
+        first_kind, first_val = chunk_q.get()
+    except BaseException:
+        cancel_evt.set()
+        _drain_queue()
+        raise
     if first_kind == "error":
+        cancel_evt.set()
+        _drain_queue()
         if isinstance(first_val, HTTPException):
             raise first_val
         raise HTTPException(status_code=500, detail=f"{type(first_val).__name__}: {str(first_val)[:300]}")
 
     def _stream_iter():
-        if first_kind == "data":
-            yield first_val
-        elif first_kind == "end":
-            return
-        while True:
-            ev, payload = chunk_q.get()
-            if ev == "data":
-                yield payload
-            elif ev == "error":
-                print(f"[星穹多模态] 音频流式输出中断：{type(payload).__name__}: {payload}", flush=True)
-                break
-            else:
-                break
+        try:
+            if first_kind == "data":
+                yield first_val
+            elif first_kind == "end":
+                return
+            while True:
+                ev, payload = chunk_q.get()
+                if ev == "data":
+                    yield payload
+                elif ev == "error":
+                    print(f"[星穹多模态] 音频流式输出中断：{type(payload).__name__}: {payload}", flush=True)
+                    break
+                else:
+                    break
+        finally:
+            cancel_evt.set()
+            _drain_queue()
 
     media_type = "audio/wav" if norm_fmt == "wav" else "audio/pcm"
     resp_cls = _FastAPIStreamingResponse

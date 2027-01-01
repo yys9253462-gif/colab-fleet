@@ -89,16 +89,38 @@ _nexus_set_stage() {
   printf '%s\n' "$1" > "$STAGE_FILE" 2>/dev/null || true
 }
 _nexus_read_cgroup_oom() {
-  _cg_oom="unknown"; _cg_kill="unknown"
-  if [ -r /sys/fs/cgroup/memory.events ]; then
-    _cg_oom="$(awk '$1=="oom"{print $2}' /sys/fs/cgroup/memory.events 2>/dev/null || echo unknown)"
-    _cg_kill="$(awk '$1=="oom_kill"{print $2}' /sys/fs/cgroup/memory.events 2>/dev/null || echo unknown)"
-  elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then
-    _cg_kill="$(awk '$1=="oom_kill"{print $2}' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null || echo unknown)"
-    _cg_oom="$_cg_kill"
+  _cg_oom="unknown"; _cg_kill="unknown"; _cg_scope="unknown"
+  _cg_proc=""
+  if [ -r /proc/self/cgroup ]; then
+    _cg_proc="$(awk -F: '$1=="0"||$2~/(^|,)memory(,|$)/{print $1 ":" $3; exit}' /proc/self/cgroup 2>/dev/null | tr -cd 'A-Za-z0-9_./:-' || true)"
   fi
-  [ -n "${_cg_oom:-}" ] || _cg_oom="unknown"
-  [ -n "${_cg_kill:-}" ] || _cg_kill="unknown"
+  if [ -r /sys/fs/cgroup/memory.events ]; then
+    _cg_oom="$(awk '$1=="oom"{print $2; exit}' /sys/fs/cgroup/memory.events 2>/dev/null || echo unknown)"
+    _cg_kill="$(awk '$1=="oom_kill"{print $2; exit}' /sys/fs/cgroup/memory.events 2>/dev/null || echo unknown)"
+    _cg_ino="$(stat -c '%d_%i' /sys/fs/cgroup/memory.events 2>/dev/null || echo x)"
+    _cg_scope="v2_${_cg_ino}_${_cg_proc:-root}"
+  elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then
+    _cg_kill="$(awk '$1=="oom_kill"{print $2; exit}' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null || echo unknown)"
+    _cg_oom="$_cg_kill"
+    _cg_ino="$(stat -c '%d_%i' /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null || echo x)"
+    _cg_scope="v1_${_cg_ino}_${_cg_proc:-root}"
+  fi
+  case "${_cg_oom:-}" in ""|*[!0-9]*) _cg_oom="unknown" ;; esac
+  case "${_cg_kill:-}" in ""|*[!0-9]*) _cg_kill="unknown" ;; esac
+  [ -n "${_cg_scope:-}" ] || _cg_scope="unknown"
+}
+_nexus_read_cgroup_oom
+_NEXUS_CG_SCOPE_BEFORE="$_cg_scope"
+_NEXUS_CG_OOM_BEFORE="$_cg_oom"
+_NEXUS_CG_KILL_BEFORE="$_cg_kill"
+_nexus_calc_cg_delta() {
+  local _b="$1" _a="$2" _sm="$3"
+  if [ "$_sm" != "1" ]; then printf 'unknown'; return 0; fi
+  case "$_b:$_a" in
+    *[!0-9:]*|:|*:|*:) printf 'unknown'; return 0 ;;
+  esac
+  if [ "$_a" -lt "$_b" ] 2>/dev/null; then printf 'unknown'; return 0; fi
+  printf '%s' "$((_a - _b))"
 }
 _nexus_record_strata_exit() {
   [ "$_NEXUS_EXIT_WRITTEN" = "1" ] && return 0
@@ -112,6 +134,12 @@ _nexus_record_strata_exit() {
   fi
   _ready_ok="0"; [ -f "$READY_FILE" ] && _ready_ok="1"
   _nexus_read_cgroup_oom
+  _cg_scope_match="0"
+  if [ "$_NEXUS_CG_SCOPE_BEFORE" != "unknown" ] && [ "$_cg_scope" != "unknown" ] && [ "$_NEXUS_CG_SCOPE_BEFORE" = "$_cg_scope" ]; then
+    _cg_scope_match="1"
+  fi
+  _cg_oom_delta="$(_nexus_calc_cg_delta "$_NEXUS_CG_OOM_BEFORE" "$_cg_oom" "$_cg_scope_match")"
+  _cg_kill_delta="$(_nexus_calc_cg_delta "$_NEXUS_CG_KILL_BEFORE" "$_cg_kill" "$_cg_scope_match")"
   _tmp_exit="${EXIT_FILE}.tmp.$$"
   {
     printf 'attempt_id=%s\n' "$NEXUS_ATTEMPT_ID"
@@ -121,9 +149,14 @@ _nexus_record_strata_exit() {
     printf 'ready=%s\n' "$_ready_ok"
     printf 'cgroup_oom=%s\n' "$_cg_oom"
     printf 'cgroup_oom_kill=%s\n' "$_cg_kill"
+    printf 'cgroup_oom_before=%s\n' "$_NEXUS_CG_OOM_BEFORE"
+    printf 'cgroup_oom_kill_before=%s\n' "$_NEXUS_CG_KILL_BEFORE"
+    printf 'cgroup_oom_delta=%s\n' "$_cg_oom_delta"
+    printf 'cgroup_oom_kill_delta=%s\n' "$_cg_kill_delta"
+    printf 'cgroup_scope_match=%s\n' "$_cg_scope_match"
   } > "$_tmp_exit" 2>/dev/null && mv -f "$_tmp_exit" "$EXIT_FILE" 2>/dev/null || rm -f "$_tmp_exit" 2>/dev/null || true
   if [ "$_rc" != "0" ]; then
-    echo "[星穹退出] attempt_id=${NEXUS_ATTEMPT_ID} stage=${NEXUS_STRATA_STAGE} exit_code=${_rc} signal=${_sig} ready=${_ready_ok} cgroup_oom=${_cg_oom} cgroup_oom_kill=${_cg_kill}"
+    echo "[星穹退出] attempt_id=${NEXUS_ATTEMPT_ID} stage=${NEXUS_STRATA_STAGE} exit_code=${_rc} signal=${_sig} ready=${_ready_ok} cgroup_oom=${_cg_oom} cgroup_oom_kill=${_cg_kill} cgroup_oom_before=${_NEXUS_CG_OOM_BEFORE} cgroup_oom_kill_before=${_NEXUS_CG_KILL_BEFORE} cgroup_oom_delta=${_cg_oom_delta} cgroup_oom_kill_delta=${_cg_kill_delta} cgroup_scope_match=${_cg_scope_match}"
   fi
 }
 

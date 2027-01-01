@@ -2583,6 +2583,27 @@ export interface components {
             /** @description 套餐推测的依据与限制 */
             suggestion_reason?: string;
         };
+        AccountFilterOption: {
+            /** @description 账号别名（已删除账号自动回退窗口终点前最新非空历史别名） */
+            account_alias: string;
+            /** @description 账号编号 */
+            account_id: string;
+            /**
+             * Format: int64
+             * @description 其中余额调整类流水笔数
+             */
+            adjustment_records: number;
+            /**
+             * Format: int64
+             * @description 其中算力消耗/估算/冲回类流水笔数
+             */
+            consumption_records: number;
+            /**
+             * Format: int64
+             * @description 当前窗口内全部可查询账本流水笔数（含消费与余额调整）
+             */
+            records_count: number;
+        };
         AccountListSummary: {
             /**
              * Format: int64
@@ -2594,6 +2615,8 @@ export interface components {
              * @description 在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）
              */
             active_pool_runway_hours?: number;
+            /** @description 是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计 */
+            balance_partial: boolean;
             /** @description 全池消耗与续航中文解读 */
             burn_forecast_text: string;
             /**
@@ -2603,6 +2626,11 @@ export interface components {
             idle_standby_cu_balance: number;
             /** @description 账号脱敏列表 */
             items: components["schemas"]["AccountOut"][] | null;
+            /**
+             * Format: int64
+             * @description 余额已公开的非停用算力及存算一体账号数
+             */
+            known_balance_accounts: number;
             /**
              * Format: double
              * @description 当前在跑账号中最快断卡的预计剩余可用时长（木桶最短板，小时）
@@ -2635,6 +2663,11 @@ export interface components {
              * @description 全账号总计算单元余额
              */
             total_cu_balance: number;
+            /**
+             * Format: int64
+             * @description 余额未公开的非停用算力及存算一体账号数
+             */
+            unknown_balance_accounts: number;
             /**
              * Format: double
              * @description 可用于算力的非冻结账号有效余额
@@ -2694,6 +2727,11 @@ export interface components {
             email_masked: string;
             /** @description 订阅来源和硬件申请资格，独立于余额及本地参考档位 */
             entitlements?: components["schemas"]["AccountEntitlements"];
+            /**
+             * Format: double
+             * @description 扣除 2 小时封顶逐卡在途估算消耗后的当前预计可用计算单元（与续航同源，未知起点有余额时省略）
+             */
+            estimated_available_cu?: number;
             /** @description 按当前余额估算的各档显卡连续运行时长（小时） */
             estimated_hours_by_gpu: {
                 [key: string]: number;
@@ -2707,8 +2745,15 @@ export interface components {
             has_credentials: boolean;
             /** @description 是否存在尚未手工确认到期日的有效计算单元批次 */
             has_unconfirmed_expiry: boolean;
+            /** @description 上次官方余额同步后是否发现开卡时刻不明的在途计费云卡 */
+            has_unknown_inflight_start?: boolean;
             /** @description 账号唯一标识 */
             id: string;
+            /**
+             * Format: double
+             * @description 按 2 小时在途封顶与逐卡起算点估算的未出账在途消耗（CU）
+             */
+            inflight_cu?: number;
             /** @description 官方计费或实例数与已定位云端会话不一致时的持续提示 */
             inventory_warning?: string;
             /** @description 最近一次同步或执行异常摘要 */
@@ -2898,8 +2943,10 @@ export interface components {
             action: string;
             /** @description 操作者 */
             actor: string;
-            /** @description 发生时间 */
+            /** @description 发生原始时间文本 */
             created_at: string;
+            /** @description 统一规范化为标准 RFC3339 UTC 的发生时间（非法日历日期省略） */
+            created_at_utc?: string;
             /** @description 中文详情说明 */
             detail: string;
             /** @description 审计编号 */
@@ -4512,8 +4559,10 @@ export interface components {
              * @description 账号余额调整（带符号的 CU 差额，单独列示）
              */
             balance_adjustment_cu?: number;
-            /** @description 记账时间 */
+            /** @description 记账原始时间文本 */
             created_at: string;
+            /** @description 统一规范化为标准 RFC3339 UTC 的记账时间（非法日历日期省略） */
+            created_at_utc?: string;
             /**
              * Format: double
              * @description 消耗计算单元（CU）
@@ -4546,6 +4595,8 @@ export interface components {
              * @description 在跑账号池加权可续时长（在跑账号有效余额之和除以在跑总燃速，小时）
              */
             active_pool_runway_hours?: number;
+            /** @description 是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计 */
+            balance_partial: boolean;
             /** @description 按账号消耗分布 */
             by_account: components["schemas"]["AccountSpendStat"][] | null;
             /** @description 按显卡档位消耗分布 */
@@ -4571,11 +4622,18 @@ export interface components {
              * @description 按最快断卡（木桶最短板）计算的预计剩余续航小时数
              */
             estimated_runway_hours?: number;
+            /** @description 当前窗口内全部可按账号筛选的账号清单（包含仅有余额调整流水的账号与已删账号历史流水） */
+            filter_accounts: components["schemas"]["AccountFilterOption"][] | null;
             /**
              * Format: double
              * @description 当前无在跑计费卡的可调度账号闲置备用计算单元总量
              */
             idle_standby_cu_balance: number;
+            /**
+             * Format: int64
+             * @description 余额已公开的非停用算力及存算一体账号数
+             */
+            known_balance_accounts: number;
             /**
              * Format: double
              * @description 真实云端（live）历史总消耗（严格独立口径）
@@ -4630,6 +4688,11 @@ export interface components {
              * @description 全池剩余计算单元（与 total_cu_balance 同源同值）
              */
             total_cu_remaining: number;
+            /**
+             * Format: int64
+             * @description 余额未公开的非停用算力及存算一体账号数
+             */
+            unknown_balance_accounts: number;
             /**
              * Format: double
              * @description 近 N 天窗口内当前口径累计消耗

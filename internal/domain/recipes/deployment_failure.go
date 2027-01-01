@@ -2,6 +2,7 @@ package recipes
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -162,10 +163,30 @@ func classifyDeploymentFailure(p LiveProbeParsed) (string, bool) {
 	return "进程已退出，探针未捕获可确认的具体错误。", false
 }
 
-var strataExitStatusRe = regexp.MustCompile(`\[星穹退出\][^\n]*\bstage=([A-Za-z0-9_.-]+)[^\n]*\bexit_code=(-?\d+)[^\n]*\bsignal=([A-Za-z0-9_.-]+)[^\n]*\bcgroup_oom=([A-Za-z0-9_.-]+)[^\n]*\bcgroup_oom_kill=([A-Za-z0-9_.-]+)`)
+var (
+	strataExitStatusRe = regexp.MustCompile(`\[星穹退出\][^\n]*\bstage=([A-Za-z0-9_.-]+)[^\n]*\bexit_code=(-?\d+)[^\n]*\bsignal=([A-Za-z0-9_.-]+)[^\n]*\bcgroup_oom=([A-Za-z0-9_.-]+)[^\n]*\bcgroup_oom_kill=([A-Za-z0-9_.-]+)`)
+	strataExitKVRe     = regexp.MustCompile(`\b([a-z0-9_]+)=([A-Za-z0-9_.:-]+)`)
+)
+
+func parseStrictNonNegInt(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
 
 // classifyStrataExitStatus 解析 Strata 监督脚本落盘的退出状态回执：
-// 仅在 cgroup_oom_kill 为正整数时归因为 OOM，否则如实呈现退出阶段、退出码与信号，绝不把通用退出或 137 武断归因 OOM。
+// 仅在同一 cgroup 作用域可信匹配且本次启动窗口净增 cgroup_oom_kill_delta > 0（且前后计数无回退或矛盾）时报告本窗口新增 cgroup OOM 事件；
+// 对旧版无基线回执、历史累计未增加（1->1）、作用域变化、计数非数字或下降等情形，一律如实呈现退出阶段/退出码/信号与累计/未知计数，绝不误判为本次 OOM。
 func classifyStrataExitStatus(candidates []string) (string, bool) {
 	for _, line := range candidates {
 		m := strataExitStatusRe.FindStringSubmatch(line)
@@ -173,10 +194,44 @@ func classifyStrataExitStatus(candidates []string) (string, bool) {
 			continue
 		}
 		stage, exitCode, sig, cgOOM, cgKill := m[1], m[2], m[3], m[4], m[5]
-		if cgKill != "" && cgKill != "0" && cgKill != "unknown" {
-			return "系统内存不足，容器触发 cgroup OOM 终止（阶段=" + stage + "，退出码=" + exitCode + "，信号=" + sig + "，cgroup_oom_kill=" + cgKill + "）。", true
+		kv := make(map[string]string, 12)
+		for _, pair := range strataExitKVRe.FindAllStringSubmatch(line, -1) {
+			if len(pair) == 3 {
+				kv[pair[1]] = pair[2]
+			}
 		}
-		return "Strata 服务在阶段 " + stage + " 异常退出（退出码=" + exitCode + "，信号=" + sig + "，cgroup_oom=" + cgOOM + "，cgroup_oom_kill=" + cgKill + "），请查看脱敏引擎与运行日志定位具体原因。", true
+		scopeMatch, hasScope := kv["cgroup_scope_match"]
+		killDeltaStr, hasKillDelta := kv["cgroup_oom_kill_delta"]
+		killBeforeStr, hasKillBefore := kv["cgroup_oom_kill_before"]
+
+		if hasKillDelta && (!hasScope || scopeMatch == "1") {
+			if delta, ok := parseStrictNonNegInt(killDeltaStr); ok && delta > 0 {
+				consistent := true
+				if hasKillBefore {
+					beforeVal, okB := parseStrictNonNegInt(killBeforeStr)
+					afterVal, okA := parseStrictNonNegInt(cgKill)
+					if !okB || !okA || afterVal < beforeVal || (afterVal-beforeVal) != delta {
+						consistent = false
+					}
+				} else if afterVal, okA := parseStrictNonNegInt(cgKill); !okA || afterVal < delta {
+					consistent = false
+				}
+				if consistent {
+					return "本次启动窗口内所在容器 cgroup 新增 OOM 终止事件（阶段=" + stage + "，退出码=" + exitCode + "，信号=" + sig + "，窗口新增 cgroup_oom_kill_delta=" + killDeltaStr + "，累计 cgroup_oom_kill=" + cgKill + "；共享 cgroup 内不排除同容器其他进程触发，请结合脱敏引擎日志确认）。", true
+				}
+			}
+		}
+		deltaNote := "未知/无基线"
+		if hasScope && scopeMatch != "1" {
+			deltaNote = "作用域变化无法比对"
+		} else if hasKillDelta {
+			if _, ok := parseStrictNonNegInt(killDeltaStr); ok {
+				deltaNote = killDeltaStr
+			} else {
+				deltaNote = "未知(" + killDeltaStr + ")"
+			}
+		}
+		return "Strata 服务在阶段 " + stage + " 异常退出（退出码=" + exitCode + "，信号=" + sig + "，累计 cgroup_oom=" + cgOOM + "，累计 cgroup_oom_kill=" + cgKill + "，窗口新增=" + deltaNote + "，未确认本次 OOM 归因），请查看脱敏引擎与运行日志定位具体原因。", true
 	}
 	return "", false
 }

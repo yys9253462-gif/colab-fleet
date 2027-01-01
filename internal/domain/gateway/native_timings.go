@@ -98,8 +98,22 @@ func (sample *nativeTimings) observeChunk(deploymentID string, chunk map[string]
 		}
 	}
 	if final {
-		if next := engineTimings(deploymentID, chunk); next.deploymentID != "" {
-			*sample = next
+		next := engineTimings(deploymentID, chunk)
+		if next.deploymentID == "" {
+			return
 		}
+		// 同一部署的结束分片与后续 usage 尾帧按阶段合并：仅当新帧提供该阶段合法正数速率时更新，
+		// 缺字段或未上报另一阶段时保留先前已观测到的有效速率，绝不归零或擦除。
+		if sample.deploymentID == "" || sample.deploymentID != next.deploymentID {
+			*sample = next
+			return
+		}
+		if next.promptTPS != nil {
+			sample.promptTPS = next.promptTPS
+		}
+		if next.generationTPS != nil {
+			sample.generationTPS = next.generationTPS
+		}
+		sample.observedAt = next.observedAt
 	}
 }

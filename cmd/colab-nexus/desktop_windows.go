@@ -169,6 +169,13 @@ func runDesktop(noBrowser bool) error {
 	}
 	defer lock.Truncate(0)
 
+	// 在独占持有 desktop.lock 之后、任何打开数据库或启动服务之前，先执行桌面更新回滚恢复门禁核验（#49），
+	// 严禁在回滚未完成时直接打开缺失 WAL 事务或与程序版本失配的旧主库。
+	currentExe, _ := os.Executable()
+	if err := app.VerifyDesktopRecoveryGate(dataDir, currentExe); err != nil {
+		return err
+	}
+
 	settings := core.LoadSettings()
 	settings.Host, settings.Role = "127.0.0.1", core.RoleAll
 	settings.DBPath = filepath.Join(dataDir, "nexus_v2.db")

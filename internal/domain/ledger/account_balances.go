@@ -70,18 +70,48 @@ func ReadAccountBalances(ctx context.Context, reader ledgerReader, now time.Time
 	return items, nil
 }
 
-// SummarizeAccountBalances 与账号页一致，已知、可用的账号计入总余额，计算和混合角色计入可调度余额。
-func SummarizeAccountBalances(items []AccountBalanceView) (total, dispatchable float64) {
+// AccountBalanceSummary 汇总全池已知余额总额、可调度余额以及活跃算力账号的余额公开覆盖情况。
+type AccountBalanceSummary struct {
+	TotalCU                float64
+	DispatchableCU         float64
+	KnownBalanceAccounts   int
+	UnknownBalanceAccounts int
+	BalancePartial         bool
+}
+
+// SummarizeAccountBalancesDetailed 汇总已知余额总额、可调度余额，以及非停用算力/存算一体账号的已知/未知余额账号计数。
+// 仅在存在余额未公开或待观测的活跃算力/存算一体账号时将 BalancePartial 置为 true，避免将已知子集误呈现为完整全池余额。
+func SummarizeAccountBalancesDetailed(items []AccountBalanceView) AccountBalanceSummary {
+	var total, dispatchable float64
+	var known, unknown int
 	for _, a := range items {
-		if !a.CUBalanceReported || a.Status == "frozen" || a.Status == "paused" || a.Status == "disabled" || a.Status == "expired" {
+		if a.Status == "frozen" || a.Status == "paused" || a.Status == "disabled" || a.Status == "expired" {
 			continue
 		}
-		total += a.CUBalance
-		if a.Role == "compute" || a.Role == "hybrid" {
-			dispatchable += a.CUBalance
+		isComputePool := a.Role == "compute" || a.Role == "hybrid"
+		if a.CUBalanceReported {
+			total += a.CUBalance
+			if isComputePool {
+				dispatchable += a.CUBalance
+				known++
+			}
+		} else if isComputePool {
+			unknown++
 		}
 	}
-	return RoundFloat(total, 4), RoundFloat(dispatchable, 4)
+	return AccountBalanceSummary{
+		TotalCU:                RoundFloat(total, 4),
+		DispatchableCU:         RoundFloat(dispatchable, 4),
+		KnownBalanceAccounts:   known,
+		UnknownBalanceAccounts: unknown,
+		BalancePartial:         unknown > 0,
+	}
+}
+
+// SummarizeAccountBalances 与账号页一致，已知、可用的账号计入总余额，计算和混合角色计入可调度余额。
+func SummarizeAccountBalances(items []AccountBalanceView) (total, dispatchable float64) {
+	summary := SummarizeAccountBalancesDetailed(items)
+	return summary.TotalCU, summary.DispatchableCU
 }
 
 // PoolRunwayBurnStats 同时包含全池实际计费燃速（用于面板总燃速展示）与可调度余额同口径续航分母燃速。

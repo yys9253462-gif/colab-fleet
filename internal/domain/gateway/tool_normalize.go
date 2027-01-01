@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -42,6 +43,7 @@ type chatToolPolicy struct {
 	toolChoiceMode         string // auto / none / required / named / ""
 	forcedToolName         string
 	forcedAnyTool          bool
+	disableParallel        bool
 }
 
 func (p chatToolPolicy) isZeroParamTool(name string) bool {
@@ -60,8 +62,39 @@ func (p chatToolPolicy) isAllowedName(name string) bool {
 	return ok
 }
 
+// isResponseToolAllowed 校验响应侧工具调用名称是否同时满足声明白名单与显式具名 tool_choice 约束。
+func (p chatToolPolicy) isResponseToolAllowed(name string) bool {
+	clean := strings.TrimSpace(name)
+	if clean == "" || p.toolChoiceMode == "none" {
+		return false
+	}
+	if p.toolChoiceMode == "named" && strings.TrimSpace(p.forcedToolName) != "" {
+		return clean == strings.TrimSpace(p.forcedToolName)
+	}
+	return p.isAllowedName(clean)
+}
+
+// hasResponseAllowedConstraint 返回响应侧是否存在需要强约束的函数名集合（白名单或显式具名 tool_choice）。
+func (p chatToolPolicy) hasResponseAllowedConstraint() bool {
+	return len(p.allowedNames) > 0 || (p.toolChoiceMode == "named" && strings.TrimSpace(p.forcedToolName) != "")
+}
+
+// effectiveResponseAllowedNames 返回用于兜底标签提取与白名单约束的有效工具名集合。
+func (p chatToolPolicy) effectiveResponseAllowedNames() map[string]struct{} {
+	if p.toolChoiceMode == "named" && strings.TrimSpace(p.forcedToolName) != "" {
+		return map[string]struct{}{strings.TrimSpace(p.forcedToolName): {}}
+	}
+	return p.allowedNames
+}
+
 func (p chatToolPolicy) hasAllowedNamePrefix(prefix string) bool {
-	if prefix == "" || len(p.allowedNames) == 0 {
+	if prefix == "" {
+		return false
+	}
+	if p.toolChoiceMode == "named" && strings.TrimSpace(p.forcedToolName) != "" {
+		return strings.HasPrefix(strings.TrimSpace(p.forcedToolName), prefix)
+	}
+	if len(p.allowedNames) == 0 {
 		return false
 	}
 	for name := range p.allowedNames {
@@ -177,6 +210,112 @@ func inlineLocalSchemaRefs(schema map[string]any) map[string]any {
 	return inlineLocalSchemaRefsWithBudget(schema, nil)
 }
 
+func isSchemaAnnotationKeyword(k string) bool {
+	switch k {
+	case "title", "description", "default", "deprecated", "readOnly", "writeOnly", "examples", "$comment":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSchemaLiteralDataKeyword(k string) bool {
+	switch k {
+	case "const", "enum", "default", "examples", "required", "dependentRequired":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSchemaMapOfSubschemasKeyword(k string) bool {
+	switch k {
+	case "properties", "patternProperties", "dependentSchemas", "$defs", "definitions":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSchemaArrayOfSubschemasKeyword(k string) bool {
+	switch k {
+	case "allOf", "anyOf", "oneOf", "prefixItems":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSchemaSingleSubschemaKeyword(k string) bool {
+	switch k {
+	case "items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
+		"contains", "propertyNames", "not", "if", "then", "else", "contentSchema":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSchemaCompositionSensitiveKeyword(k string) bool {
+	switch k {
+	case "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
+		"allOf", "anyOf", "oneOf", "not", "if", "then", "else", "$ref",
+		"dependentSchemas", "dependentRequired", "dependencies",
+		"patternProperties", "propertyNames", "contains":
+		return true
+	default:
+		return false
+	}
+}
+
+// mergeRefTargetWithSiblings 按 JSON Schema Draft 2020-12 语义合并 $ref 目标与兄弟关键字：
+// 1）兄弟全为纯注释关键字，或与目标校验关键字互不重叠且双方不含组合敏感关键字时，安全扁平合并；
+// 2）存在同名校验约束重叠（如 minLength/required）、组合敏感关键字或非对象目标时，采用语义等价的 allOf 合取，绝不浅覆写丢失原约束。
+func mergeRefTargetWithSiblings(resolved any, siblings map[string]any) any {
+	if len(siblings) == 0 {
+		return resolved
+	}
+	resolvedMap, ok := resolved.(map[string]any)
+	if !ok || resolvedMap == nil {
+		return map[string]any{
+			"allOf": []any{resolved, siblings},
+		}
+	}
+
+	allAnnotations := true
+	canFlatMerge := true
+	for k := range resolvedMap {
+		if isSchemaCompositionSensitiveKeyword(k) {
+			canFlatMerge = false
+			break
+		}
+	}
+	for k := range siblings {
+		if isSchemaAnnotationKeyword(k) {
+			continue
+		}
+		allAnnotations = false
+		if isSchemaCompositionSensitiveKeyword(k) {
+			canFlatMerge = false
+			continue
+		}
+		if _, conflict := resolvedMap[k]; conflict {
+			canFlatMerge = false
+		}
+	}
+
+	if allAnnotations || canFlatMerge {
+		merged := cloneMapShallow(resolvedMap)
+		for k, sv := range siblings {
+			merged[k] = sv
+		}
+		return merged
+	}
+	return map[string]any{
+		"allOf": []any{resolvedMap, siblings},
+	}
+}
+
 func inlineLocalSchemaRefsWithBudget(schema map[string]any, reqBudget *schemaExpandBudget) map[string]any {
 	if schema == nil {
 		return nil
@@ -197,97 +336,162 @@ func inlineLocalSchemaRefsWithBudget(schema map[string]any, reqBudget *schemaExp
 	}
 	budgetExceeded := false
 
-	var expand func(node any, depth int, isRoot bool) any
-	expand = func(node any, depth int, isRoot bool) any {
-		switch v := node.(type) {
-		case []any:
-			expandedNodes++
-			if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
-				budgetExceeded = true
-				hasUnresolvedOrCyclic = true
-				return deepCloneJSONValue(v)
+	var expandSchema func(node any, depth int, isRoot bool) any
+	expandSchemaFields := func(src map[string]any, depth int, isRoot bool, skipRef bool) map[string]any {
+		out := make(map[string]any, len(src))
+		for k, val := range src {
+			if skipRef && k == "$ref" {
+				continue
 			}
-			out := make([]any, len(v))
-			for i, elem := range v {
-				out[i] = expand(elem, depth, false)
+			// 仅顶层根节点跳过定义池，绝不误删 properties.definitions 等业务参数名。
+			if isRoot && (k == "$defs" || k == "definitions") {
+				continue
 			}
-			return out
-		case map[string]any:
-			expandedNodes++
-			if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
-				budgetExceeded = true
-				hasUnresolvedOrCyclic = true
-				return deepCloneJSONValue(v)
-			}
-			if refRaw, hasRef := v["$ref"]; hasRef {
-				refStr, ok := refRaw.(string)
-				refStr = strings.TrimSpace(refStr)
-				if !ok || refStr == "" {
-					hasUnresolvedOrCyclic = true
-					return deepCloneJSONValue(v)
-				}
-				if !strings.HasPrefix(refStr, "#/$defs/") && !strings.HasPrefix(refStr, "#/definitions/") {
-					hasUnresolvedOrCyclic = true
-					return deepCloneJSONValue(v)
-				}
-				if visiting[refStr] || depth >= maxSchemaRecursionDepth || budgetExceeded || refExpansions >= maxSchemaRefExpansions || expandedNodes >= maxSchemaExpandedNodes {
-					if refExpansions >= maxSchemaRefExpansions || expandedNodes >= maxSchemaExpandedNodes {
+			switch {
+			case isSchemaLiteralDataKeyword(k):
+				// JSON Schema 2020-12 §6.1.2/6.1.3：const/enum/default/examples 等为实例数据字面量，严禁当子 schema 改写。
+				out[k] = deepCloneJSONValue(val)
+			case isSchemaMapOfSubschemasKeyword(k):
+				// properties / patternProperties / dependentSchemas 的键为业务属性名，仅对每个值做子 schema 展开，
+				// 避免字面名为 "$ref" 的业务属性被误判为引用节点。
+				if subMap, ok := val.(map[string]any); ok {
+					expandedNodes++
+					if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
 						budgetExceeded = true
+						hasUnresolvedOrCyclic = true
+						out[k] = deepCloneJSONValue(subMap)
+						continue
 					}
-					hasUnresolvedOrCyclic = true
-					return deepCloneJSONValue(v)
+					nextMap := make(map[string]any, len(subMap))
+					for propName, propSchema := range subMap {
+						nextMap[propName] = expandSchema(propSchema, depth, false)
+					}
+					out[k] = nextMap
+				} else {
+					out[k] = deepCloneJSONValue(val)
 				}
-				target, found := resolveLocalJSONPointer(schema, refStr)
-				if !found {
-					hasUnresolvedOrCyclic = true
-					return deepCloneJSONValue(v)
-				}
-				remaining := bytesLimit - addedBytes
-				est := estimateJSONNodeBytes(target, remaining, 0)
-				if est > remaining {
-					budgetExceeded = true
-					hasUnresolvedOrCyclic = true
-					return deepCloneJSONValue(v)
-				}
-				addedBytes += est
-				refExpansions++
-				visiting[refStr] = true
-				resolved := expand(target, depth+1, false)
-				delete(visiting, refStr)
-
-				resolvedMap, ok := resolved.(map[string]any)
-				if !ok {
-					return resolved
-				}
-				// JSON Schema 2020-12 允许 $ref 与 description/default 等兄弟字段共存，保留兄弟覆写。
-				if len(v) > 1 {
-					merged := cloneMapShallow(resolvedMap)
-					for k, sv := range v {
-						if k == "$ref" {
-							continue
+			case k == "dependencies":
+				// 兼容 Draft-07 dependencies：数组值为属性名列表深拷贝，对象/布尔值为子 schema 展开。
+				if depMap, ok := val.(map[string]any); ok {
+					expandedNodes++
+					if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
+						budgetExceeded = true
+						hasUnresolvedOrCyclic = true
+						out[k] = deepCloneJSONValue(depMap)
+						continue
+					}
+					nextMap := make(map[string]any, len(depMap))
+					for depKey, depVal := range depMap {
+						if _, isArr := depVal.([]any); isArr {
+							nextMap[depKey] = deepCloneJSONValue(depVal)
+						} else {
+							nextMap[depKey] = expandSchema(depVal, depth, false)
 						}
-						merged[k] = expand(sv, depth+1, false)
 					}
-					return merged
+					out[k] = nextMap
+				} else {
+					out[k] = deepCloneJSONValue(val)
 				}
-				return resolvedMap
-			}
-
-			out := make(map[string]any, len(v))
-			for k, val := range v {
-				// 仅顶层根节点跳过定义池，绝不误删 properties.definitions 等业务参数名。
-				if isRoot && (k == "$defs" || k == "definitions") {
-					continue
+			case isSchemaArrayOfSubschemasKeyword(k):
+				if arr, ok := val.([]any); ok {
+					expandedNodes++
+					if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
+						budgetExceeded = true
+						hasUnresolvedOrCyclic = true
+						out[k] = deepCloneJSONValue(arr)
+						continue
+					}
+					nextArr := make([]any, len(arr))
+					for i, elem := range arr {
+						nextArr[i] = expandSchema(elem, depth, false)
+					}
+					out[k] = nextArr
+				} else {
+					out[k] = deepCloneJSONValue(val)
 				}
-				out[k] = expand(val, depth, false)
+			case isSchemaSingleSubschemaKeyword(k):
+				if arr, ok := val.([]any); ok && k == "items" {
+					// 兼容 Draft-07 tuple 形态 items: [subschema1, subschema2]。
+					expandedNodes++
+					if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
+						budgetExceeded = true
+						hasUnresolvedOrCyclic = true
+						out[k] = deepCloneJSONValue(arr)
+						continue
+					}
+					nextArr := make([]any, len(arr))
+					for i, elem := range arr {
+						nextArr[i] = expandSchema(elem, depth, false)
+					}
+					out[k] = nextArr
+				} else {
+					out[k] = expandSchema(val, depth, false)
+				}
+			default:
+				// 其余非子 schema 关键字（如 type、minLength、format、description、自定义扩展注释）原样深拷贝保真。
+				out[k] = deepCloneJSONValue(val)
 			}
-			return out
-		default:
-			return v
 		}
+		return out
 	}
 
-	expanded, ok := expand(schema, 0, true).(map[string]any)
+	expandSchema = func(node any, depth int, isRoot bool) any {
+		v, ok := node.(map[string]any)
+		if !ok {
+			return deepCloneJSONValue(node)
+		}
+		expandedNodes++
+		if budgetExceeded || expandedNodes > maxSchemaExpandedNodes {
+			budgetExceeded = true
+			hasUnresolvedOrCyclic = true
+			return deepCloneJSONValue(v)
+		}
+		if refRaw, hasRef := v["$ref"]; hasRef {
+			refStr, ok := refRaw.(string)
+			refStr = strings.TrimSpace(refStr)
+			if !ok || refStr == "" {
+				hasUnresolvedOrCyclic = true
+				return deepCloneJSONValue(v)
+			}
+			if !strings.HasPrefix(refStr, "#/$defs/") && !strings.HasPrefix(refStr, "#/definitions/") {
+				hasUnresolvedOrCyclic = true
+				return deepCloneJSONValue(v)
+			}
+			if visiting[refStr] || depth >= maxSchemaRecursionDepth || budgetExceeded || refExpansions >= maxSchemaRefExpansions || expandedNodes >= maxSchemaExpandedNodes {
+				if refExpansions >= maxSchemaRefExpansions || expandedNodes >= maxSchemaExpandedNodes {
+					budgetExceeded = true
+				}
+				hasUnresolvedOrCyclic = true
+				return deepCloneJSONValue(v)
+			}
+			target, found := resolveLocalJSONPointer(schema, refStr)
+			if !found {
+				hasUnresolvedOrCyclic = true
+				return deepCloneJSONValue(v)
+			}
+			remaining := bytesLimit - addedBytes
+			est := estimateJSONNodeBytes(target, remaining, 0)
+			if est > remaining {
+				budgetExceeded = true
+				hasUnresolvedOrCyclic = true
+				return deepCloneJSONValue(v)
+			}
+			addedBytes += est
+			refExpansions++
+			visiting[refStr] = true
+			resolved := expandSchema(target, depth+1, false)
+			delete(visiting, refStr)
+
+			if len(v) > 1 {
+				siblings := expandSchemaFields(v, depth+1, isRoot, true)
+				return mergeRefTargetWithSiblings(resolved, siblings)
+			}
+			return resolved
+		}
+		return expandSchemaFields(v, depth, isRoot, false)
+	}
+
+	expanded, ok := expandSchema(schema, 0, true).(map[string]any)
 	if reqBudget != nil {
 		reqBudget.remainingBytes -= addedBytes
 		if reqBudget.remainingBytes < 0 {
@@ -359,6 +563,15 @@ func isZeroParamToolSchema(schema map[string]any) bool {
 	}
 	if reqRaw, exists := schema["required"]; exists && reqRaw != nil {
 		if reqs, ok := reqRaw.([]any); ok && len(reqs) > 0 {
+			return false
+		}
+		if reqs, ok := reqRaw.([]string); ok && len(reqs) > 0 {
+			return false
+		}
+	}
+	// JSON Schema 2020-12 §6.5.2：声明正数 minProperties 的开放对象要求至少传入属性，绝不可归类为零参工具。
+	if rawMinProps, exists := schema["minProperties"]; exists && rawMinProps != nil {
+		if minProps, ok := jsonFloat64(rawMinProps); ok && !math.IsNaN(minProps) && !math.IsInf(minProps, 0) && minProps > 0 {
 			return false
 		}
 	}
@@ -496,6 +709,184 @@ func unwrapValueBySchema(val any, propSchema map[string]any, depth int) (any, bo
 	return unwrapValueBySchemaPrecomputed(val, propSchema, depth, wantObj, wantArr)
 }
 
+// collectSchemaRequiredFields 递归收集工具参数 schema（含顶层 allOf 合取分支）声明的全部必填属性名。
+func collectSchemaRequiredFields(schema map[string]any, depth int) []string {
+	if schema == nil || depth >= maxSchemaRecursionDepth {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	addReq := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	if reqs, ok := schema["required"].([]any); ok {
+		for _, item := range reqs {
+			if s, ok := item.(string); ok {
+				addReq(s)
+			}
+		}
+	} else if reqs, ok := schema["required"].([]string); ok {
+		for _, s := range reqs {
+			addReq(s)
+		}
+	}
+	if allOf, ok := schema["allOf"].([]any); ok {
+		for _, branch := range allOf {
+			if bm, ok := branch.(map[string]any); ok {
+				for _, k := range collectSchemaRequiredFields(bm, depth+1) {
+					addReq(k)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// missingRequiredSchemaFields 检查已解析的工具参数对象是否缺失 schema 声明的必填字段。
+func missingRequiredSchemaFields(input map[string]any, schema map[string]any) []string {
+	required := collectSchemaRequiredFields(schema, 0)
+	if len(required) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, k := range required {
+		if input == nil {
+			missing = append(missing, k)
+			continue
+		}
+		if _, exists := input[k]; !exists {
+			missing = append(missing, k)
+		}
+	}
+	return missing
+}
+
+// schemaAcceptsStringValue 判断给定字符串值本身是否满足目标属性 schema 的有效分支（涵盖 type 联合、anyOf、oneOf、allOf、const、enum 与长度约束）。
+// 当字符串本身已经合法时，严禁将其自动解包为对象或数组而破坏类型与 schema 契约。
+func schemaAcceptsStringValue(val string, schema map[string]any, depth int) bool {
+	if schema == nil || depth >= maxSchemaRecursionDepth {
+		return false
+	}
+	if constVal, hasConst := schema["const"]; hasConst {
+		cs, ok := constVal.(string)
+		if !ok || cs != val {
+			return false
+		}
+	}
+	if enumRaw, hasEnum := schema["enum"].([]any); hasEnum {
+		matched := false
+		for _, item := range enumRaw {
+			if es, ok := item.(string); ok && es == val {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if minLenRaw, hasMin := schema["minLength"]; hasMin && minLenRaw != nil {
+		if minLen, ok := jsonFloat64(minLenRaw); ok && !math.IsNaN(minLen) && !math.IsInf(minLen, 0) {
+			if float64(utf8.RuneCountInString(val)) < minLen {
+				return false
+			}
+		}
+	}
+	if maxLenRaw, hasMax := schema["maxLength"]; hasMax && maxLenRaw != nil {
+		if maxLen, ok := jsonFloat64(maxLenRaw); ok && !math.IsNaN(maxLen) && !math.IsInf(maxLen, 0) {
+			if float64(utf8.RuneCountInString(val)) > maxLen {
+				return false
+			}
+		}
+	}
+
+	hasExplicitType := false
+	if rawType, exists := schema["type"]; exists && rawType != nil {
+		hasExplicitType = true
+		allowsString := false
+		switch t := rawType.(type) {
+		case string:
+			allowsString = strings.EqualFold(strings.TrimSpace(t), "string")
+		case []any:
+			for _, item := range t {
+				if strings.EqualFold(strings.TrimSpace(asString(item)), "string") {
+					allowsString = true
+					break
+				}
+			}
+		case []string:
+			for _, item := range t {
+				if strings.EqualFold(strings.TrimSpace(item), "string") {
+					allowsString = true
+					break
+				}
+			}
+		}
+		if !allowsString {
+			return false
+		}
+	}
+
+	hasCombinator := false
+	if allOf, ok := schema["allOf"].([]any); ok && len(allOf) > 0 {
+		hasCombinator = true
+		for _, branch := range allOf {
+			bm, ok := branch.(map[string]any)
+			if !ok || !schemaAcceptsStringValue(val, bm, depth+1) {
+				return false
+			}
+		}
+	}
+	if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
+		hasCombinator = true
+		matched := false
+		for _, branch := range anyOf {
+			if bm, ok := branch.(map[string]any); ok && schemaAcceptsStringValue(val, bm, depth+1) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
+		hasCombinator = true
+		matchedCount := 0
+		for _, branch := range oneOf {
+			if bm, ok := branch.(map[string]any); ok && schemaAcceptsStringValue(val, bm, depth+1) {
+				matchedCount++
+			}
+		}
+		if matchedCount == 0 {
+			return false
+		}
+	}
+
+	if hasExplicitType || hasCombinator {
+		return true
+	}
+	if _, hasConst := schema["const"]; hasConst {
+		return true
+	}
+	if _, hasEnum := schema["enum"]; hasEnum {
+		return true
+	}
+	// 无显式 type 且无组合器时，若仅含对象或数组结构关键字（兼容省略 type 的对象/数组定义），不视为接受字符串。
+	for _, k := range []string{"properties", "additionalProperties", "required", "minProperties", "maxProperties", "patternProperties", "items", "prefixItems", "minItems", "maxItems"} {
+		if _, exists := schema[k]; exists {
+			return false
+		}
+	}
+	return true
+}
+
 func unwrapValueBySchemaPrecomputed(val any, propSchema map[string]any, depth int, wantObj, wantArr bool) (any, bool) {
 	if propSchema == nil || depth >= maxSchemaRecursionDepth {
 		return val, false
@@ -503,6 +894,10 @@ func unwrapValueBySchemaPrecomputed(val any, propSchema map[string]any, depth in
 	switch v := val.(type) {
 	case string:
 		if !wantObj && !wantArr {
+			return val, false
+		}
+		// 若当前字符串值本身已经满足 schema 的有效分支（含联合 type、anyOf、oneOf 字符串分支），原样保留绝不解包篡改类型。
+		if schemaAcceptsStringValue(v, propSchema, 0) {
 			return val, false
 		}
 		trimmed := strings.TrimSpace(v)
@@ -767,6 +1162,11 @@ func extractChatToolPolicy(payload map[string]any) chatToolPolicy {
 			policy.hasTools = true
 		}
 	}
+	if rawPTC, exists := payload["parallel_tool_calls"]; exists {
+		if b, ok := rawPTC.(bool); ok && !b {
+			policy.disableParallel = true
+		}
+	}
 	if tc, exists := payload["tool_choice"]; exists && tc != nil {
 		switch v := tc.(type) {
 		case string:
@@ -801,10 +1201,19 @@ func extractChatToolPolicy(payload map[string]any) chatToolPolicy {
 				}
 			}
 		}
-	} else if fcStr, ok := payload["function_call"].(string); ok {
-		low := strings.ToLower(strings.TrimSpace(fcStr))
-		if low == "auto" || low == "none" {
-			policy.toolChoiceMode = low
+	} else if fcRaw, exists := payload["function_call"]; exists && fcRaw != nil {
+		switch v := fcRaw.(type) {
+		case string:
+			low := strings.ToLower(strings.TrimSpace(v))
+			if low == "auto" || low == "none" {
+				policy.toolChoiceMode = low
+			}
+		case map[string]any:
+			if fnName := strings.TrimSpace(asString(v["name"])); fnName != "" {
+				policy.toolChoiceMode = "named"
+				policy.forcedToolName = fnName
+				policy.forcedAnyTool = true
+			}
 		}
 	}
 	policy.allowFallbackTextParse = policy.hasTools && policy.toolChoiceMode != "none" && len(policy.allowedNames) > 0
@@ -985,8 +1394,12 @@ func prepareChatRequestPayload(orig map[string]any) (map[string]any, chatToolPol
 		out["tools"] = normTools
 		policy.hasTools = true
 		if rawPTC, exists := out["parallel_tool_calls"]; exists {
-			if _, ok := rawPTC.(bool); !ok {
+			ptcBool, ok := rawPTC.(bool)
+			if !ok {
 				return nil, policy, "invalid_parallel_tool_calls", "字段 parallel_tool_calls 必须为布尔类型"
+			}
+			if !ptcBool {
+				policy.disableParallel = true
 			}
 		}
 		if rawTC, exists := out["tool_choice"]; exists {
@@ -1518,29 +1931,76 @@ func alignToolResponsesWithPending(group []map[string]any, pending []pendingTool
 		unmatchedMsgs = append(unmatchedMsgs, msg)
 	}
 
-	// 再对缺少 tool_call_id 的回执按 name 或剩余顺序回填；带有未知非空 tool_call_id 的直接归为孤儿。
+	// 再对缺少 tool_call_id 的回执分三步严格归属；带有未知非空 tool_call_id 的直接归为孤儿：
+	// 1）具名回执优先精确区分大小写匹配同名待决槽位；
+	// 2）未精确命中的具名回执仅允许唯一无歧义的大小写不敏感匹配，明确不匹配或有大小写歧义时归入孤儿 extras，绝不回退位置错配不同函数；
+	// 3）仅真正无名（name 为空）且无 ID 的旧版回执保留位置回填兼容。
+	namedNoID := make([]map[string]any, 0)
+	anonNoID := make([]map[string]any, 0)
 	for _, msg := range unmatchedMsgs {
 		tid := strings.TrimSpace(asString(msg["tool_call_id"]))
 		if tid != "" {
 			extras = append(extras, msg)
 			continue
 		}
+		if strings.TrimSpace(asString(msg["name"])) != "" {
+			namedNoID = append(namedNoID, msg)
+		} else {
+			anonNoID = append(anonNoID, msg)
+		}
+	}
+
+	// Pass 2a：具名无 ID 回执优先按区分大小写精确名称匹配。
+	remainingNamed := make([]map[string]any, 0)
+	for _, msg := range namedNoID {
 		msgName := strings.TrimSpace(asString(msg["name"]))
 		targetIdx := -1
-		if msgName != "" {
-			for idx, p := range pending {
-				if assigned[idx] == nil && strings.EqualFold(p.name, msgName) {
+		for idx, p := range pending {
+			if assigned[idx] == nil && p.name == msgName {
+				targetIdx = idx
+				break
+			}
+		}
+		if targetIdx >= 0 {
+			msg["tool_call_id"] = pending[targetIdx].id
+			assigned[targetIdx] = msg
+		} else {
+			remainingNamed = append(remainingNamed, msg)
+		}
+	}
+
+	// Pass 2b：仅在未占用槽位中存在唯一无歧义的大小写折叠函数名时允许回退匹配；否则归入孤儿 extras。
+	for _, msg := range remainingNamed {
+		msgName := strings.TrimSpace(asString(msg["name"]))
+		targetIdx := -1
+		matchedName := ""
+		ambiguous := false
+		for idx, p := range pending {
+			if assigned[idx] == nil && strings.EqualFold(p.name, msgName) {
+				if targetIdx < 0 {
 					targetIdx = idx
+					matchedName = p.name
+				} else if p.name != matchedName {
+					ambiguous = true
 					break
 				}
 			}
 		}
-		if targetIdx < 0 {
-			for idx := range pending {
-				if assigned[idx] == nil {
-					targetIdx = idx
-					break
-				}
+		if targetIdx >= 0 && !ambiguous {
+			msg["tool_call_id"] = pending[targetIdx].id
+			assigned[targetIdx] = msg
+		} else {
+			extras = append(extras, msg)
+		}
+	}
+
+	// Pass 2c：真正无名且无 ID 的旧版回执按剩余未占槽位顺序回填。
+	for _, msg := range anonNoID {
+		targetIdx := -1
+		for idx := range pending {
+			if assigned[idx] == nil {
+				targetIdx = idx
+				break
 			}
 		}
 		if targetIdx >= 0 {
@@ -2291,6 +2751,10 @@ func extractFallbackToolCallsFromCompletion(completion map[string]any, policy ch
 	if !policy.allowFallbackTextParse || len(policy.allowedNames) == 0 {
 		return false
 	}
+	effectiveAllowed := policy.effectiveResponseAllowedNames()
+	if len(effectiveAllowed) == 0 {
+		return false
+	}
 	choices, ok := completion["choices"].([]any)
 	if !ok {
 		return false
@@ -2313,8 +2777,11 @@ func extractFallbackToolCallsFromCompletion(completion map[string]any, policy ch
 		}
 
 		content, _ := msg["content"].(string)
-		remContent, calls := extractToolCallTagsFromText(content, policy.allowedNames, policy.toolSchemas)
+		remContent, calls := extractToolCallTagsFromText(content, effectiveAllowed, policy.toolSchemas)
 		if len(calls) > 0 {
+			if policy.disableParallel && len(calls) > 1 {
+				calls = calls[:1]
+			}
 			msg["content"] = remContent
 			msg["tool_calls"] = buildNormalizedToolCallSlice(calls)
 			if fr := strings.TrimSpace(asString(ch["finish_reason"])); fr == "" || fr == "stop" {
@@ -2324,14 +2791,17 @@ func extractFallbackToolCallsFromCompletion(completion map[string]any, policy ch
 			continue
 		}
 
-		// 若正文为空而思考字段尾部泄露了 <tool_call>，仅在命中工具白名单时兜底提取。
+		// 若正文为空而思考字段尾部泄露了 <tool_call>，仅在命中有效允许工具集合时兜底提取。
 		if strings.TrimSpace(content) == "" {
 			reasoning := asString(msg["reasoning_content"])
 			if reasoning == "" {
 				reasoning = asString(msg["reasoning"])
 			}
-			remReasoning, rCalls := extractToolCallTagsFromText(reasoning, policy.allowedNames, policy.toolSchemas)
+			remReasoning, rCalls := extractToolCallTagsFromText(reasoning, effectiveAllowed, policy.toolSchemas)
 			if len(rCalls) > 0 {
+				if policy.disableParallel && len(rCalls) > 1 {
+					rCalls = rCalls[:1]
+				}
 				if _, ok := msg["reasoning_content"]; ok {
 					msg["reasoning_content"] = remReasoning
 				}
@@ -2522,7 +2992,7 @@ func applyPolicyToChatCompletion(completion map[string]any, policy chatToolPolic
 		}
 
 		if rawTCs, ok := msg["tool_calls"].([]any); ok && len(rawTCs) > 0 {
-			// 1. L4：存在请求工具白名单时，过滤幽灵或截断的未声明函数名。
+			// 1. L4：同时落实请求工具白名单、显式具名 tool_choice 过滤以及 parallel_tool_calls=false 数量上限。
 			filtered := make([]any, 0, len(rawTCs))
 			for _, tcItem := range rawTCs {
 				tc, ok := tcItem.(map[string]any)
@@ -2531,11 +3001,13 @@ func applyPolicyToChatCompletion(completion map[string]any, policy chatToolPolic
 				}
 				fn, _ := tc["function"].(map[string]any)
 				fnName := strings.TrimSpace(asString(fn["name"]))
-				if len(policy.allowedNames) > 0 {
-					if _, allowed := policy.allowedNames[fnName]; !allowed {
-						changed = true
-						continue
-					}
+				if policy.hasResponseAllowedConstraint() && !policy.isResponseToolAllowed(fnName) {
+					changed = true
+					continue
+				}
+				if policy.disableParallel && len(filtered) >= 1 {
+					changed = true
+					continue
 				}
 
 				if fn != nil {
@@ -2604,18 +3076,16 @@ func applyPolicyToChatCompletion(completion map[string]any, policy chatToolPolic
 			continue
 		}
 
-		// 5. 上游原生返回 message.function_call 时同样纳入白名单过滤、零参清理与字符串化字段解包。
+		// 5. 上游原生返回 message.function_call 时同样纳入白名单与具名 tool_choice 过滤、零参清理与字符串化字段解包。
 		if fc, ok := msg["function_call"].(map[string]any); ok && fc != nil {
 			fnName := strings.TrimSpace(asString(fc["name"]))
-			if len(policy.allowedNames) > 0 {
-				if _, allowed := policy.allowedNames[fnName]; !allowed {
-					delete(msg, "function_call")
-					if fr == "function_call" || fr == "tool_calls" {
-						ch["finish_reason"] = "stop"
-					}
-					changed = true
-					continue
+			if policy.hasResponseAllowedConstraint() && !policy.isResponseToolAllowed(fnName) {
+				delete(msg, "function_call")
+				if fr == "function_call" || fr == "tool_calls" {
+					ch["finish_reason"] = "stop"
 				}
+				changed = true
+				continue
 			}
 			if curName := asString(fc["name"]); curName != fnName {
 				fc["name"] = fnName
@@ -2905,7 +3375,7 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 						}
 						setReasoningDelta(rDelta)
 					} else {
-						emitThink, heldRaw, matched := st.thinkingTagScanner.feedCaptureFirstCall(rDelta, n.policy.allowedNames, n.policy.toolSchemas)
+						emitThink, heldRaw, matched := st.thinkingTagScanner.feedCaptureFirstCall(rDelta, n.policy.effectiveResponseAllowedNames(), n.policy.toolSchemas)
 						if matched || emitThink != rDelta {
 							rDelta = emitThink
 							setReasoningDelta(rDelta)
@@ -2972,7 +3442,7 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 				blankCont := st.thinkingDeferredBlankContent.String()
 				st.thinkingDeferredBlankContent.Reset()
 				if rawHeld != "" && !st.thinkingFallbackDisabled && !st.sawNativeToolCalls && st.nextEmitIdx == 0 {
-					remThink, rCalls := extractToolCallTagsFromText(rawHeld, n.policy.allowedNames, n.policy.toolSchemas)
+					remThink, rCalls := extractToolCallTagsFromText(rawHeld, n.policy.effectiveResponseAllowedNames(), n.policy.toolSchemas)
 					if isLengthTrunc && hasUnclosedToolCallTag(remThink) {
 						hasUnclosedTag = true
 					}
@@ -3079,7 +3549,7 @@ func (n *openAIStreamToolNormalizer) flushBeforeDone() []map[string]any {
 			blankCont := st.thinkingDeferredBlankContent.String()
 			st.thinkingDeferredBlankContent.Reset()
 			if rawHeld != "" && !st.thinkingFallbackDisabled && !st.sawNativeToolCalls && st.nextEmitIdx == 0 {
-				remThink, rCalls := extractToolCallTagsFromText(rawHeld, n.policy.allowedNames, n.policy.toolSchemas)
+				remThink, rCalls := extractToolCallTagsFromText(rawHeld, n.policy.effectiveResponseAllowedNames(), n.policy.toolSchemas)
 				if len(rCalls) > 0 {
 					if remThink != "" {
 						extra = append(extra, n.makeDeltaChunk(chIdx, map[string]any{"reasoning_content": remThink}, nil))
@@ -3304,7 +3774,7 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			}
 			if tcName != "" && existing.name != "" && tcName != existing.name {
 				canConcat := !existing.emittedStart && !existing.dropped && !existing.progress.hasContent &&
-					len(n.policy.allowedNames) > 0 && !n.policy.isAllowedName(existing.name) &&
+					n.policy.hasResponseAllowedConstraint() && !n.policy.isResponseToolAllowed(existing.name) &&
 					n.policy.hasAllowedNamePrefix(strings.TrimSpace(existing.name+rawName))
 				if !canConcat {
 					return true
@@ -3338,7 +3808,7 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			canConcatFragment := !st.lastSlot.emittedStart && !st.lastSlot.dropped &&
 				st.lastSlot.name != "" && tcName != "" &&
 				!st.lastSlot.progress.hasContent &&
-				len(n.policy.allowedNames) > 0 && !n.policy.isAllowedName(st.lastSlot.name) &&
+				n.policy.hasResponseAllowedConstraint() && !n.policy.isResponseToolAllowed(st.lastSlot.name) &&
 				n.policy.hasAllowedNamePrefix(strings.TrimSpace(st.lastSlot.name+rawName))
 			if tcName == "" || st.lastSlot.name == "" || sameNameContinuation || canConcatFragment {
 				slot = st.lastSlot
@@ -3393,10 +3863,10 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 		if tcName != "" {
 			if slot.name == "" {
 				slot.name = tcName
-			} else if !slot.emittedStart && len(n.policy.allowedNames) > 0 && !n.policy.isAllowedName(slot.name) &&
+			} else if !slot.emittedStart && n.policy.hasResponseAllowedConstraint() && !n.policy.isResponseToolAllowed(slot.name) &&
 				!slot.progress.hasContent &&
 				n.policy.hasAllowedNamePrefix(strings.TrimSpace(slot.name+rawName)) {
-				// 白名单模式下当前名尚未完整命中且尚未收到参数，且拼接结果命中白名单前缀时，允许跨帧拼接函数名分片（含连续相同首分片）。
+				// 白名单或具名 tool_choice 模式下当前名尚未完整命中且尚未收到参数，且拼接结果命中允许前缀时，允许跨帧拼接函数名分片（含连续相同首分片）。
 				slot.name = strings.TrimSpace(slot.name + rawName)
 			}
 		}
@@ -3409,9 +3879,15 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 		}
 		slot.progress.add(argChunk)
 
-		// L4：有请求工具白名单时，若首帧尚无函数名或尚为合法前缀分片则短暂扣留；无法匹配白名单时立刻静默丢弃。
+		// L4：有请求工具白名单或具名 tool_choice 时，若首帧尚无函数名或尚为合法前缀分片则短暂扣留；无法匹配或违反 parallel_tool_calls=false 时立刻丢弃。
 		if !slot.emittedStart {
-			if len(n.policy.allowedNames) > 0 {
+			if n.policy.disableParallel && st.nextEmitIdx >= 1 {
+				slot.dropped = true
+				slot.pendingArgs.Reset()
+				changed = true
+				continue
+			}
+			if n.policy.hasResponseAllowedConstraint() {
 				if slot.name == "" {
 					if argChunk != "" {
 						if slot.pendingArgs.Len()+len(argChunk) > maxDeferredNameArgBufferBytes {
@@ -3426,7 +3902,7 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 					changed = true
 					continue
 				}
-				if _, allowed := n.policy.allowedNames[slot.name]; !allowed {
+				if !n.policy.isResponseToolAllowed(slot.name) {
 					if argChunk == "" && !slot.progress.hasContent && n.policy.hasAllowedNamePrefix(slot.name) {
 						changed = true
 						continue
@@ -3649,6 +4125,12 @@ func (n *openAIStreamToolNormalizer) applyExtractedStreamToolCalls(st *streamCho
 	st.sawToolCalls = true
 	out := make([]any, 0, len(calls))
 	for _, c := range calls {
+		if n.policy.hasResponseAllowedConstraint() && !n.policy.isResponseToolAllowed(c.name) {
+			continue
+		}
+		if n.policy.disableParallel && st.nextEmitIdx >= 1 {
+			break
+		}
 		if len(st.slots) >= maxStreamToolSlots {
 			n.fatalErr = errStreamToolSlotsTooMany
 			return
@@ -3929,7 +4411,7 @@ func (sc *streamToolCallTagScanner) feedCaptureFirstCall(delta string, allowedNa
 
 // feedFallbackContent 以零缓冲优先策略扫描流式文本增量：普通文本直接放行，仅在匹配 <tool_call> 前缀时局部缓冲标签体。
 func (n *openAIStreamToolNormalizer) feedFallbackContent(st *streamChoiceToolState, delta string) (emitText string, calls []parsedFallbackCall, modified bool) {
-	return st.tagScanner.feed(delta, n.policy.allowedNames, n.policy.toolSchemas)
+	return st.tagScanner.feed(delta, n.policy.effectiveResponseAllowedNames(), n.policy.toolSchemas)
 }
 
 func trailingTagPrefixLen(s, tag string) int {

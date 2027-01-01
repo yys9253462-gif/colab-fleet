@@ -76,23 +76,19 @@ def _write_file_atomic(dest_path, text, my_uid=None):
     finally:
         if tmp_path:
             with contextlib.suppress(OSError): os.unlink(tmp_path)
-def _norm_repo_files(repo_files):
-    return sorted({p for raw in (repo_files or []) if (p := str(raw or "").strip().replace("\\", "/")) and not p.startswith("/") and ".." not in p.split("/")})
+def _norm_repo_files(repo_files): return sorted({p for raw in (repo_files or []) if (p := str(raw or "").strip().replace("\\", "/")) and not p.startswith("/") and ".." not in p.split("/")})
 def _match_variant(text, variant, strict=True):
     vl, low = (variant or "").strip().lower(), (text or "").lower()
     if not vl: return False
     if any(c in vl for c in "*?["): return fnmatch.fnmatch(low, vl) or fnmatch.fnmatch(low.rsplit("/", 1)[-1], vl)
     return bool(re.search((r"(?:^|[^a-z0-9_])" if strict else r"(?:^|[^a-z0-9])") + re.escape(vl) + r"(?:$|[^a-z0-9_])", low))
-def _is_tok_or_cfg(rel_path):
-    low = rel_path.lower()
-    return low.rsplit("/", 1)[-1] in TOK_NAMES or low.startswith("tokenizer/")
-
+def _is_tok_or_cfg(rel_path): low = rel_path.lower(); return low.rsplit("/", 1)[-1] in TOK_NAMES or low.startswith("tokenizer/")
 def _is_valid_shared_shard(b_base, cand_base, cand_ext, buckets_with_s1):
-    """仅当候选非其他量化组、不含任何量化标签且与当前组具同源共享前缀或显式共享标记时，才允许作为共享分片补位。"""
+    """仅当候选非其他量化组、不含任何量化标签且与当前组同目录同源共享前缀或显式共享标记时，才允许作为共享分片补位。"""
     if (cand_base.lower(), cand_ext) in buckets_with_s1 or QUANT_TAG_RE.search(cand_base): return False
     b_dir, b_name = (b_base.rsplit("/", 1)[0].lower(), b_base.rsplit("/", 1)[1].lower()) if "/" in b_base else ("", b_base.lower())
     c_dir, c_name = (cand_base.rsplit("/", 1)[0].lower(), cand_base.rsplit("/", 1)[1].lower()) if "/" in cand_base else ("", cand_base.lower())
-    if c_dir and c_dir != b_dir: return False
+    if c_dir != b_dir: return False
     if b_name.startswith(c_name + "-") or b_name.startswith(c_name + "_"): return True
     if SHARED_HINT_RE.search(c_name):
         prefix = re.split(r"(?:^|[_.-])(?:shared|ple|embed|common)(?:$|[_.-])", c_name, maxsplit=1)[0].rstrip("-_.")
@@ -100,7 +96,7 @@ def _is_valid_shared_shard(b_base, cand_base, cand_ext, buckets_with_s1):
     return False
 
 def select_strata_files(repo_files, variant="", spec_mode="auto", vision_mode="off", file_sizes=None, family=""):
-    """按变体严格筛选完整主权重（显式档位缺失/缺片硬报错不降档、严禁跨量化混拼，仅允许可验证共享 PLE 补位）。"""
+    """按变体严格筛选完整主权重（显式档位缺失/缺片/声明冲突硬报错不降档、严禁跨量化或跨总数混拼，仅允许同目录可验证共享 PLE 补位）。"""
     clean = _norm_repo_files(repo_files)
     tok_files = [p for p in clean if _is_tok_or_cfg(p)]
     rt_files = [p for p in clean if MTP_RT_RE.fullmatch(p)]
@@ -117,28 +113,38 @@ def select_strata_files(repo_files, variant="", spec_mode="auto", vision_mode="o
     buckets, singles, all_shards = {}, [], []
     for full_name, parts in sorted(part_groups.items()):
         ordered_p = sorted(parts)
-        singles.append({"key": full_name, "entry": full_name, "files": ordered_p, "total": len(ordered_p), "ext": "strata", "parts": ordered_p, "complete": True, "missing": []})
+        singles.append({"key": full_name, "entry": full_name, "files": ordered_p, "total": len(ordered_p), "ext": "strata", "parts": ordered_p, "complete": True, "missing": [], "conflict": ""})
     for p in mains:
         if (m := SHARD_RE.fullmatch(p)):
             idx, tot, ext, base = int(m.group("idx")), int(m.group("total")), m.group("ext").lower(), m.group("base")
             all_shards.append((p, base, idx, tot, ext))
-            b = buckets.setdefault((base.lower(), ext), {"base": base, "ext": ext, "total": tot, "shards": {}})
-            b["shards"][idx], b["total"] = p, max(b["total"], tot)
+            b = buckets.setdefault((base.lower(), ext), {"base": base, "ext": ext, "totals": set(), "shards": {}, "dups": [], "bad": []})
+            b["totals"].add(tot)
+            if tot <= 0 or idx < 1 or idx > tot: b["bad"].append(p)
+            elif idx in b["shards"]: b["dups"].append(idx)
+            else: b["shards"][idx] = p
         else:
-            singles.append({"key": p, "entry": p, "files": [p], "total": 1, "ext": p.rsplit(".", 1)[-1].lower(), "complete": True, "missing": []})
+            singles.append({"key": p, "entry": p, "files": [p], "total": 1, "ext": p.rsplit(".", 1)[-1].lower(), "complete": True, "missing": [], "conflict": ""})
     groups = list(singles)
-    buckets_with_s1 = {k for k, b in buckets.items() if 1 in b["shards"]}
-    for b in buckets.values():
+    clean_bkeys = {k for k, b in buckets.items() if len(b["totals"]) == 1 and not b["dups"] and not b["bad"]}
+    buckets_with_s1 = {k for k in clean_bkeys if 1 in buckets[k]["shards"]}
+    for bk, b in buckets.items():
+        tots = sorted(b["totals"])
+        conflict = f"分片总数声明冲突({tots})" if len(tots) > 1 else (f"存在重复分片编号({sorted(set(b['dups']))})" if b["dups"] else (f"存在非法分片编号({b['bad'][0]})" if b["bad"] else ""))
+        if conflict:
+            ordered = [b["shards"][i] for i in sorted(b["shards"])] + list(b["bad"])
+            groups.append({"key": b["base"], "entry": b["shards"].get(1, ordered[0]), "files": ordered, "total": max(tots) if tots else 0, "ext": b["ext"], "complete": False, "missing": [], "conflict": conflict})
+            continue
         if buckets_with_s1 and 1 not in b["shards"]: continue
-        sm, tot, ext = dict(b["shards"]), int(b["total"]), b["ext"]
+        sm, tot, ext = dict(b["shards"]), int(tots[0]), b["ext"]
         if len(sm) < tot:
             for miss_idx in range(2, tot + 1):
                 if miss_idx in sm: continue
-                vs = [sp for sp, sb, si, st, se in all_shards if si == miss_idx and st == tot and se == ext and sp not in sm.values() and _is_valid_shared_shard(b["base"], sb, se, buckets_with_s1)]
+                vs = [sp for sp, sb, si, st, se in all_shards if (sb.lower(), se) in clean_bkeys and si == miss_idx and st == tot and se == ext and sp not in sm.values() and _is_valid_shared_shard(b["base"], sb, se, buckets_with_s1)]
                 if len(vs) == 1: sm[miss_idx] = vs[0]
         missing = [i for i in range(1, tot + 1) if i not in sm]
         ordered = [sm[i] for i in sorted(sm.keys())]
-        groups.append({"key": b["base"], "entry": sm.get(1, ordered[0]), "files": ordered, "total": tot, "ext": ext, "complete": len(missing) == 0, "missing": missing})
+        groups.append({"key": b["base"], "entry": sm.get(1, ordered[0]), "files": ordered, "total": tot, "ext": ext, "complete": len(missing) == 0 and len(sm) == tot, "missing": missing, "conflict": ""})
     groups.sort(key=lambda g: (len(g["entry"]), g["entry"].lower()))
     valid_groups = [g for g in groups if not re.search(r"engram[-_]?q[23]_k", g["key"], re.IGNORECASE)] or groups
     complete_groups = [g for g in valid_groups if g["complete"]]
@@ -154,6 +160,8 @@ def select_strata_files(repo_files, variant="", spec_mode="auto", vision_mode="o
             hits = comp
         chosen = hits[0]
         if not chosen["complete"]:
+            if chosen.get("conflict"):
+                raise ValueError(f"请求的量化档位 {explicit!r} 分片元信息冲突（{chosen['key']}：{chosen['conflict']}，严禁混拼或静默降档）；可用完整档位: {avail_desc}")
             raise ValueError(f"请求的量化档位 {explicit!r} 分片不完整（{chosen['key']} 缺失第 {chosen['missing']} 片，共 {chosen['total']} 片，严禁跨量化混拼或静默降档）；可用完整档位: {avail_desc}")
     else:
         if not complete_groups: raise ValueError("仓库中未找到分片完整的 Strata 主权重组")
@@ -198,48 +206,41 @@ def plan_shm_offload(files, size_map, disk_free_bytes, shm_free_bytes, avail_ram
     off_set = set(offload)
     return offload, [f for f in files if f not in off_set]
 
-def check_disk_headroom(disk_files, size_map, disk_free_bytes, existing_files=None, comp_need_bytes=0, min_buffer_gb=10.0, shm_free_bytes=0):
-    """下载前硬磁盘预检：核算分载后待新增落盘字节与临时安全余量，装不下立即报清晰中文错误终止。"""
+def check_disk_headroom(disk_files, size_map, disk_free_bytes, existing_files=None, comp_need_bytes=0, min_buffer_gb=10.0, shm_free_bytes=0, extra_join_bytes=0):
+    """下载前硬磁盘预检：核算待新增落盘、分卷原子拼接所需整份临时成品及安全余量，装不下立即拦截。"""
     gib, exist_set = 1024 ** 3, set(existing_files or ())
     net_new_b = sum(int(size_map.get(f, 0)) for f in disk_files if f not in exist_set) + max(0, int(comp_need_bytes or 0))
-    if net_new_b <= 0 or disk_free_bytes < 0: return
-    need_b = net_new_b + int(float(min_buffer_gb) * gib)
+    join_need_b = max(max(0, int(extra_join_bytes or 0)), sum(int(size_map.get(f, 0)) for f in disk_files if PART_RE.fullmatch(f)))
+    if (net_new_b + join_need_b) <= 0 or disk_free_bytes < 0: return
+    need_b = net_new_b + join_need_b + int(float(min_buffer_gb) * gib)
     if disk_free_bytes < need_b:
-        raise RuntimeError(
-            f"磁盘空间不足（下载前硬预检拦截）：分载规划后仍需新增落盘 {net_new_b / gib:.1f} GiB + 临时下载安全缓冲 {float(min_buffer_gb):.1f} GiB"
-            f"（共需 {need_b / gib:.1f} GiB），当前根盘可用仅 {disk_free_bytes / gib:.1f} GiB（/dev/shm 可用 {max(0, shm_free_bytes) / gib:.1f} GiB）。"
-            f"请清理旧缓存、更换更大磁盘节点，或对 763B 模型选用 /dev/shm ≥ 75 GiB 的大内存云卡后重试。"
-        )
+        j_note = f" + 分卷原子拼接临时成品 {join_need_b / gib:.1f} GiB" if join_need_b > 0 else ""
+        raise RuntimeError(f"磁盘空间不足（下载前硬预检拦截）：仍需新增落盘 {net_new_b / gib:.1f} GiB{j_note} + 安全缓冲 {float(min_buffer_gb):.1f} GiB（共需 {need_b / gib:.1f} GiB），当前根盘可用仅 {disk_free_bytes / gib:.1f} GiB（/dev/shm 可用 {max(0, shm_free_bytes) / gib:.1f} GiB）。请清理旧缓存或更换更大磁盘节点后重试。")
 
-def _shm_available():
-    return os.name == "posix" and Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)
-
-def join_strata_parts(target_dir, full_rel, part_rels, expected_bytes=0, part_sizes=None):
-    """原子校验拼接 .strata.part-* 为完整 .strata 文件；成品精确长度确认完好前绝不删除可恢复分卷。"""
+def _shm_available(): return os.name == "posix" and Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)
+def join_strata_parts(target_dir, full_rel, part_rels, expected_bytes=0, part_sizes=None, force_rebuild=False):
+    """原子校验拼接 .strata.part-* 为完整 .strata 文件；成品精确长度与修订确认完好前绝不删除可恢复分卷。"""
     base, dst, pmap = Path(target_dir), Path(target_dir) / full_rel, (part_sizes or {})
     part_paths = [base / pr for pr in part_rels]
     parts_present = all(pp.is_file() and not pp.is_symlink() for pp in part_paths)
     want_total = int(expected_bytes or 0)
-    if want_total <= 0 and part_rels and all(int(pmap.get(pr, 0) or 0) > 0 for pr in part_rels):
-        want_total = sum(int(pmap[pr]) for pr in part_rels)
-    if want_total <= 0 and parts_present:
-        want_total = sum(int(pp.stat().st_size) for pp in part_paths)
-    if dst.is_file() and not dst.is_symlink():
+    if want_total <= 0 and part_rels and all(int(pmap.get(pr, 0) or 0) > 0 for pr in part_rels): want_total = sum(int(pmap[pr]) for pr in part_rels)
+    if want_total <= 0 and parts_present: want_total = sum(int(pp.stat().st_size) for pp in part_paths)
+    if not force_rebuild and dst.is_file() and not dst.is_symlink():
         dst_sz = int(dst.stat().st_size)
         if want_total > 0 and dst_sz == want_total:
             for pp in part_paths:
                 with contextlib.suppress(OSError): pp.unlink()
             return dst
         if want_total <= 0 and dst_sz > 0 and not parts_present: return dst
-        if not parts_present:
-            raise RuntimeError(f"拼接成品 {full_rel} 字节数不符（预期 {want_total}，实际 {dst_sz}）且分卷不齐，无法恢复")
-    if not parts_present:
-        missing = [pr for pr, pp in zip(part_rels, part_paths) if not (pp.is_file() and not pp.is_symlink())]
-        raise RuntimeError(f"分卷拼接中止：缺少分卷文件 {', '.join(missing)}")
+        if not parts_present: raise RuntimeError(f"拼接成品 {full_rel} 字节数不符（预期 {want_total}，实际 {dst_sz}）且分卷不齐，无法恢复")
+    if not parts_present: raise RuntimeError(f"分卷拼接中止：缺少分卷文件 {', '.join(pr for pr, pp in zip(part_rels, part_paths) if not (pp.is_file() and not pp.is_symlink()))}")
     for pr, pp in zip(part_rels, part_paths):
         exp_p, act_p = int(pmap.get(pr, 0) or 0), int(pp.stat().st_size)
-        if act_p <= 0 or (exp_p > 0 and act_p != exp_p):
-            raise RuntimeError(f"分卷 {pr} 完整性校验失败（预期 {exp_p} 字节，实际 {act_p} 字节），已中止拼接并保留原分卷")
+        if act_p <= 0 or (exp_p > 0 and act_p != exp_p): raise RuntimeError(f"分卷 {pr} 完整性校验失败（预期 {exp_p} 字节，实际 {act_p} 字节），已中止拼接并保留原分卷")
+    cur_free = -1
+    with contextlib.suppress(OSError, AttributeError): cur_free = int(shutil.disk_usage(str(base)).free)
+    if want_total > 0 and 0 <= cur_free < want_total: raise RuntimeError(f"磁盘空间不足（分卷拼接前拦截）：拼接 {full_rel} 需 {want_total / (1024 ** 3):.1f} GiB 临时成品空间，当前仅余 {cur_free / (1024 ** 3):.1f} GiB，已中止并保留原分卷")
     tmp, written = dst.with_name(dst.name + ".joining"), 0
     try:
         with open(tmp, "wb") as out:
@@ -247,8 +248,7 @@ def join_strata_parts(target_dir, full_rel, part_rels, expected_bytes=0, part_si
                 with open(pp, "rb") as src:
                     while (buf := src.read(16 << 20)): out.write(buf); written += len(buf)
             out.flush(); os.fsync(out.fileno())
-        if written <= 0 or (want_total > 0 and written != want_total):
-            raise RuntimeError(f"拼接成品 {full_rel} 字节数校验失败（预期 {want_total} 字节，实际写入 {written} 字节），已保留原分卷")
+        if written <= 0 or (want_total > 0 and written != want_total): raise RuntimeError(f"拼接成品 {full_rel} 字节数校验失败（预期 {want_total} 字节，实际写入 {written} 字节），已保留原分卷")
         os.replace(tmp, dst); tmp = None
     finally:
         if tmp is not None:
@@ -256,7 +256,6 @@ def join_strata_parts(target_dir, full_rel, part_rels, expected_bytes=0, part_si
     for pp in part_paths:
         with contextlib.suppress(OSError): pp.unlink()
     return dst
-
 def _repo_metadata_ext(api_cls, repo_id):
     size_map, oid_map, files, revision = {}, {}, [], ""
     try:
@@ -273,23 +272,16 @@ def _repo_metadata_ext(api_cls, repo_id):
     except Exception:
         files = list(hf_fetch(lambda **auth: api_cls(**auth).list_repo_files(repo_id=repo_id)))
     return files, size_map, oid_map, revision
-
-def _repo_metadata(api_cls, repo_id):
-    files, size_map, _, _ = _repo_metadata_ext(api_cls, repo_id)
-    return files, size_map
-
+def _repo_metadata(api_cls, repo_id): files, size_map, _, _ = _repo_metadata_ext(api_cls, repo_id); return files, size_map
 def _safe_unlink_in_dir(path, root_real):
     with contextlib.suppress(OSError, RuntimeError, ValueError):
         if root_real is None or path.is_symlink() or not path.is_file(): return
-        resolved = _safe_resolve(path)
-        if resolved is not None and os.path.commonpath([str(root_real), str(resolved)]) == str(root_real): path.unlink()
-
+        if (resolved := _safe_resolve(path)) is not None and os.path.commonpath([str(root_real), str(resolved)]) == str(root_real): path.unlink()
 def _read_pack_meta(target_dir):
     with contextlib.suppress(Exception):
         mp = target_dir / PACK_META_NAME
         if mp.is_file() and not mp.is_symlink() and isinstance(doc := json.loads(mp.read_text(encoding="utf-8")), dict): return doc
     return {}
-
 def _snapshot_with_retry(snapshot_fn, repo_id, files, local_dir, revision="", sleep_fn=time.sleep):
     if not files: return
     pats = [glob.escape(f) if any(c in f for c in "*?[") else f for f in files]
@@ -305,22 +297,18 @@ def _snapshot_with_retry(snapshot_fn, repo_id, files, local_dir, revision="", sl
             return
         except Exception as exc:
             err_s = f"{type(exc).__name__} {exc}".lower()
-            if any(k in err_s for k in ("gatedrepo", "gated repo", "401", "403", "access to model")):
-                raise RuntimeError(f"门控模型拦截：目标仓库 {repo_id} 需要访问授权，请配置有效 HF_TOKEN 后重试。") from exc
+            if any(k in err_s for k in ("gatedrepo", "gated repo", "401", "403", "access to model")): raise RuntimeError(f"门控模型拦截：目标仓库 {repo_id} 需要访问授权，请配置有效 HF_TOKEN 后重试。") from exc
             if any(k in err_s for k in ("404", "repositorynotfound", "repository not found")) or attempt >= 2: raise
-            if any(k in err_s for k in ("429", "too many requests", "cas client error", "xet")):
-                os.environ["HF_HUB_DISABLE_XET"], os.environ["HF_HUB_ENABLE_HF_TRANSFER"], workers = "1", "0", 2
+            if any(k in err_s for k in ("429", "too many requests", "cas client error", "xet")): os.environ["HF_HUB_DISABLE_XET"], os.environ["HF_HUB_ENABLE_HF_TRANSFER"], workers = "1", "0", 2
             wait_s = 3 if attempt == 0 else 8
             print(f"[Strata 下载][警告] 第 {attempt + 1} 轮异常（{type(exc).__name__}），{wait_s}s 后降级重试...", flush=True)
             sleep_fn(wait_s)
-
 def format_byte_progress(cur_b, tot_b, spd_bps):
     spd_mb = max(0.0, float(spd_bps or 0.0)) / (1024 * 1024)
     if tot_b > 0:
         shown = min(cur_b, tot_b)
         return f"[权重下载进度] bytes {shown / (1024 ** 3):.2f}/{tot_b / (1024 ** 3):.2f} GB ({min(100.0, (shown / tot_b) * 100.0):.1f}%) ｜ 实时速率 {spd_mb:.1f} MB/s"
     return f"[权重下载进度] bytes {cur_b / (1024 ** 3):.2f} GB ｜ 实时速率 {spd_mb:.1f} MB/s"
-
 def detect_available_ram_gb(proc_meminfo="/proc/meminfo", cgroup_v2_dir="/sys/fs/cgroup", cgroup_v1_dir="/sys/fs/cgroup/memory"):
     """读取宿主可用内存并按 cgroup v1/v2 上限钳位（兼容导出）。"""
     avail_b = total_b = 0
@@ -335,21 +323,15 @@ def detect_available_ram_gb(proc_meminfo="/proc/meminfo", cgroup_v2_dir="/sys/fs
                 lim, cur = int(raw_max), int(cur_p.read_text(encoding="ascii", errors="ignore").strip())
                 if 0 < lim < (total_b or (1 << 50)): avail_b = min(avail_b, max(0, lim - cur)) if avail_b > 0 else max(0, lim - cur); break
     return round(avail_b / (1024 ** 3), 2) if avail_b > 0 else 0.0
-
 def decide_low_ram(low_ram_mode, avail_ram_gb, min_ram_gb=0.0, low_ram_min_gb=0.0):
     mode = (low_ram_mode or "auto").strip().lower()
-    if mode == "on": return True
-    if mode == "off": return False
-    return bool(avail_ram_gb > 0 and min_ram_gb > 0 and avail_ram_gb < min_ram_gb)
-
+    return True if mode == "on" else (False if mode == "off" else bool(avail_ram_gb > 0 and min_ram_gb > 0 and avail_ram_gb < min_ram_gb))
 def _find_tokenizer_path(model_dir):
     base = Path(model_dir)
     return str((base / "tokenizer").resolve()) if (base / "tokenizer").is_dir() else str(base.resolve())
-
 def _verify_files_exact(target_dir, t_real, shm_sub, shm_set, expected_sizes):
     """下载或拼接完成后逐文件校验存在性、目录边界及精确字节数，任何缺失/截断/超大立即抛错。"""
-    shm_real = _safe_resolve(shm_sub) if shm_sub is not None else None
-    all_sized, bad = True, []
+    shm_real, all_sized, bad = (_safe_resolve(shm_sub) if shm_sub is not None else None), True, []
     for rf, exp_sz in expected_sizes.items():
         fp = target_dir / rf
         if not fp.exists(): bad.append(f"{rf}（缺失，预期 {exp_sz} 字节）"); continue
@@ -366,6 +348,18 @@ def _verify_files_exact(target_dir, t_real, shm_sub, shm_set, expected_sizes):
     if bad: raise RuntimeError("Strata 权重完整性校验失败，已拒绝发布清单：" + "；".join(bad[:6]))
     return all_sized
 
+def _can_reuse_joined(prev_meta, entry_file, ordered_parts, revision, oid_map, expected_joined):
+    """校验已拼接 .strata 成品是否绑定当前不可变修订与全部分卷 OID，严禁仅凭字节等长跨修订复用。"""
+    jmap = prev_meta.get("joined") if isinstance(prev_meta.get("joined"), dict) else {}
+    jm = jmap.get(entry_file)
+    if not isinstance(jm, dict) or expected_joined <= 0 or jm.get("parts") != ordered_parts or int(jm.get("total_bytes") or 0) != expected_joined: return False
+    j_rev, j_oids = str(jm.get("revision") or "").strip(), (jm.get("part_oids") if isinstance(jm.get("part_oids"), dict) else {})
+    has_oids = any(str(oid_map.get(p) or "").strip() for p in ordered_parts)
+    if revision and j_rev != revision: return False
+    if not revision and not has_oids: return False
+    if has_oids and any((ro := str(oid_map.get(p) or "").strip()) and str(j_oids.get(p) or "").strip() != ro for p in ordered_parts): return False
+    return bool(j_rev or has_oids)
+
 def cmd_resolve():
     repo_id, variant = (os.environ.get("NEXUS_STRATA_REPO") or "").strip(), (os.environ.get("NEXUS_STRATA_VARIANT") or "").strip()
     companion_repo = (os.environ.get("NEXUS_STRATA_COMPANION_REPO") or "").strip()
@@ -377,8 +371,7 @@ def cmd_resolve():
     safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id).strip("_")[:100] or "strata_model"
     target_dir = cache_root / safe_slug
     c_res, t_res = _safe_resolve(cache_root), _safe_resolve(target_dir)
-    if safe_slug in (".", "..") or target_dir.is_symlink() or c_res is None or t_res is None or t_res.parent != c_res:
-        raise ValueError("Strata 模型缓存子目录非法")
+    if safe_slug in (".", "..") or target_dir.is_symlink() or c_res is None or t_res is None or t_res.parent != c_res: raise ValueError("Strata 模型缓存子目录非法")
     target_dir.mkdir(mode=0o700, exist_ok=True)
     if os.name == "posix": os.chmod(target_dir, 0o700)
     lock_fd = open_dir_lock(target_dir)
@@ -395,23 +388,27 @@ def cmd_resolve():
             comp_files, comp_sizes, comp_oids, comp_rev = _repo_metadata_ext(HfApi, companion_repo)
             main_set = set(main_selected)
             comp_selected = [f for f in select_companion_files(comp_files, spec_mode=spec_mode, vision_mode=vision_mode) if f not in main_set]
-        part_rels_all = [f for f in main_selected if (pm := PART_RE.fullmatch(f)) and pm.group("full") == entry_file]
+        prev_meta = _read_pack_meta(target_dir)
+        prev_rev = str(prev_meta.get("revision") or "").strip()
+        prev_files = prev_meta.get("files") if isinstance(prev_meta.get("files"), dict) else {}
+        prev_joined = prev_meta.get("joined") if isinstance(prev_meta.get("joined"), dict) else {}
+        part_rels_all = sorted(f for f in main_selected if (pm := PART_RE.fullmatch(f)) and pm.group("full") == entry_file)
         expected_joined = sum(int(size_map.get(f, 0)) for f in part_rels_all) if (part_rels_all and all(int(size_map.get(f, 0)) > 0 for f in part_rels_all)) else 0
         need_join = bool(part_rels_all)
         if part_rels_all:
             joined_path = target_dir / entry_file
-            if joined_path.is_file() and not joined_path.is_symlink() and expected_joined > 0 and int(joined_path.stat().st_size) == expected_joined:
+            if joined_path.is_file() and not joined_path.is_symlink() and expected_joined > 0 and int(joined_path.stat().st_size) == expected_joined and _can_reuse_joined(prev_meta, entry_file, part_rels_all, revision, oid_map, expected_joined):
                 main_selected, need_join = [f for f in main_selected if f not in part_rels_all], False
-        prev_meta = _read_pack_meta(target_dir)
-        prev_rev, prev_files = prev_meta.get("revision", ""), (prev_meta.get("files") if isinstance(prev_meta.get("files"), dict) else {})
+        prev_part_oids = (prev_joined.get(entry_file) or {}).get("part_oids") if isinstance(prev_joined.get(entry_file), dict) else {}
         existing_on_disk = set()
         for rf in main_selected:
             fp = target_dir / rf
             if fp.is_symlink() and not fp.exists():
                 with contextlib.suppress(OSError): fp.unlink()
             elif not rf.endswith(".incomplete") and fp.is_file() and not fp.is_symlink():
-                exp_sz = int(size_map.get(rf, 0))
-                rev_chg = bool((revision and prev_rev and prev_rev != revision) or (oid_map.get(rf) and prev_files.get(rf) and prev_files.get(rf) != oid_map.get(rf)))
+                exp_sz, old_oid = int(size_map.get(rf, 0)), (prev_files.get(rf) or (prev_part_oids.get(rf) if isinstance(prev_part_oids, dict) else ""))
+                is_part_f = rf in part_rels_all
+                rev_chg = bool((revision and ((prev_rev != revision) if is_part_f else (prev_rev and prev_rev != revision))) or (oid_map.get(rf) and ((old_oid != oid_map.get(rf)) if is_part_f else (old_oid and old_oid != oid_map.get(rf)))))
                 with contextlib.suppress(OSError):
                     st_sz = int(fp.lstat().st_size)
                     if not rev_chg and ((exp_sz > 0 and st_sz == exp_sz) or (exp_sz <= 0 and st_sz > 0)): existing_on_disk.add(rf)
@@ -425,7 +422,7 @@ def cmd_resolve():
             with contextlib.suppress(OSError):
                 shm_free = shutil.disk_usage("/dev/shm").free
                 shm_files, disk_main_files = plan_shm_offload(main_selected, size_map, max(0, raw_disk_free - comp_need_b), shm_free, int(detect_available_ram_gb() * (1024 ** 3)), existing_files=existing_on_disk)
-        check_disk_headroom(disk_main_files, size_map, raw_disk_free, existing_files=existing_on_disk, comp_need_bytes=comp_need_b, min_buffer_gb=10.0, shm_free_bytes=shm_free)
+        check_disk_headroom(disk_main_files, size_map, raw_disk_free, existing_files=existing_on_disk, comp_need_bytes=comp_need_b, min_buffer_gb=10.0, shm_free_bytes=shm_free, extra_join_bytes=(expected_joined if need_join else 0))
         total_bytes = sum(int(size_map.get(f, 0)) for f in main_selected) + sum(int(comp_sizes.get(f, 0)) for f in comp_selected)
         tracked_files, stop_evt, shm_sub = list(dict.fromkeys(main_selected + comp_selected)), threading.Event(), None
         if shm_files:
@@ -464,7 +461,7 @@ def cmd_resolve():
             stop_evt.set(); mon.join(timeout=1.0)
         if need_join and part_rels_all:
             print(f"[Strata 拼接] 正在校验并顺序拼接 {len(part_rels_all)} 个分卷为 {entry_file}...", flush=True)
-            join_strata_parts(target_dir, entry_file, sorted(part_rels_all), expected_bytes=expected_joined, part_sizes=size_map)
+            join_strata_parts(target_dir, entry_file, part_rels_all, expected_bytes=expected_joined, part_sizes=size_map, force_rebuild=True)
         t_real = _safe_resolve(target_dir)
         if t_real is None: raise RuntimeError(f"主权重目标目录解析失败: {target_dir}")
         verify_map = {rf: int(size_map.get(rf, 0)) for rf in main_selected if not (need_join and rf in part_rels_all)}
@@ -480,9 +477,15 @@ def cmd_resolve():
         mtp_dir = str((target_dir / rt_dense).parent.resolve()) if rt_dense else ""
         engram_f = next((str((target_dir / p).resolve()) for p in tracked_files if ENGRAM_RE.search(p) and (target_dir / p).is_file()), "")
         final_files = list(dict.fromkeys(([entry_file] if part_rels_all else []) + [f for f in tracked_files if not (part_rels_all and f in part_rels_all)]))
-        manifest = {"model_dir": str(t_real), "main_file": str(local_entry), "tokenizer": _find_tokenizer_path(t_real), "engram_file": engram_f, "dmtp5_file": dmtp5, "mtp_dir": mtp_dir, "draft_file": dmtp5 or (str((target_dir / all_drafts[0]).resolve()) if all_drafts else ""), "mmproj_file": next((str((target_dir / p).resolve()) for p in vision_files if (target_dir / p).is_file()), ""), "shm_dir": shm_dir_used, "files": final_files, "requested_variant": variant, "resolved_variant": Path(entry_file).stem, "size_verified": size_verified, "revision": revision}
+        joined_sig = ("joined:" + ",".join(str(oid_map.get(p) or "") for p in part_rels_all)) if part_rels_all else ""
+        file_oids = {k: (oid_map.get(k) or comp_oids.get(k) or (joined_sig if k == entry_file else "")) for k in verify_map}
+        new_joined = dict(prev_joined)
+        if part_rels_all:
+            new_joined[entry_file] = {"revision": revision, "parts": part_rels_all, "part_oids": {p: str(oid_map.get(p) or "") for p in part_rels_all}, "total_bytes": expected_joined}
+            for p in part_rels_all: file_oids[p] = str(oid_map.get(p) or "")
+        manifest = {"model_dir": str(t_real), "main_file": str(local_entry), "tokenizer": _find_tokenizer_path(t_real), "engram_file": engram_f, "dmtp5_file": dmtp5, "mtp_dir": mtp_dir, "draft_file": dmtp5 or (str((target_dir / all_drafts[0]).resolve()) if all_drafts else ""), "mmproj_file": next((str((target_dir / p).resolve()) for p in vision_files if (target_dir / p).is_file()), ""), "shm_dir": shm_dir_used, "files": final_files, "file_oids": file_oids, "requested_variant": variant, "resolved_variant": Path(entry_file).stem, "size_verified": size_verified, "revision": revision}
         with contextlib.suppress(Exception):
-            _write_file_atomic(target_dir / PACK_META_NAME, json.dumps({"revision": revision, "files": {k: oid_map.get(k) or comp_oids.get(k, "") for k in verify_map}}, ensure_ascii=False) + "\n", my_uid=my_uid)
+            _write_file_atomic(target_dir / PACK_META_NAME, json.dumps({"revision": revision, "files": file_oids, "joined": new_joined}, ensure_ascii=False) + "\n", my_uid=my_uid)
         _write_file_atomic(path_file, str(t_real) + "\n", my_uid=my_uid)
         if manifest_file: _write_file_atomic(manifest_file, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", my_uid=my_uid)
         v_note = "全量精确字节校验通过" if size_verified else "部分文件缺少元数据长度，仅校验非空"

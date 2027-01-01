@@ -115,16 +115,24 @@ func escapeBillingLikePattern(raw string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(raw)
 }
 
+var (
+	// deletedStoppedAuditPageSize 与 deletedStoppedAuditMaxPages 控制 72 小时删卡归因审计稳定分页步长与保护上限，
+	// 避免单次 LIMIT 1000 被同账号较新的窗外历史批清回执挤掉仍在对账窗内的有效删卡快照（#38）。
+	deletedStoppedAuditPageSize = 500
+	deletedStoppedAuditMaxPages = 200
+)
+
 // loadStoppedBillingRowsTx 双源读取同账号已确认停机（verified_stopped=1）的延迟实扣归因候选：
 // 1）仍在 pool_nodes 表中的已确认停机云端记录；
-// 2）已在 72 小时对账窗口内被用户单删或批量清理、但保留在 audit_logs（pool.node_deleted）中的只读归因快照。
-// 按节点编号去重，确保删除显卡池可见历史卡片后仍保留完整的延迟实扣归因证据，且不误扩大窗口或绕过多候选歧义护栏。
-func loadStoppedBillingRowsTx(ctx context.Context, tx *sql.Tx, accountID string, auditWindowStart time.Time) ([]rawStoppedBillingRow, error) {
+// 2）已在对账窗口内被用户单删或批量清理、但保留在 audit_logs（pool.node_deleted）中的只读归因快照。
+// 采用基于 (created_at DESC, id DESC) 的稳定分页流式读取，并按真实 stopped_at 提前过滤窗外历史清理回执；
+// 若触及分页安全上限仍有剩余记录，返回 truncated=true，供调用方明确降级为未知归因，绝不在不完整集合上误判唯一候选。
+func loadStoppedBillingRowsTx(ctx context.Context, tx *sql.Tx, accountID string, auditWindowStart time.Time) ([]rawStoppedBillingRow, bool, error) {
 	stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
 	rows, err := tx.QueryContext(ctx, `SELECT id,gpu_type,cu_per_hour,COALESCE(zero_cu_t4,0)<>0,created_at,COALESCE(runtime_started_at,''),`+stopExpr+`
  FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var list []rawStoppedBillingRow
 	seenIDs := make(map[string]bool)
@@ -132,66 +140,138 @@ func loadStoppedBillingRowsTx(ctx context.Context, tx *sql.Tx, accountID string,
 		var r rawStoppedBillingRow
 		if scanErr := rows.Scan(&r.id, &r.gpuType, &r.cuPerHour, &r.zeroCUT4, &r.createdAt, &r.runtimeStartedAt, &r.stoppedAt); scanErr != nil {
 			_ = rows.Close()
-			return nil, scanErr
+			return nil, false, scanErr
 		}
 		list = append(list, r)
 		seenIDs[r.id] = true
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, err
+		return nil, false, err
 	}
 	_ = rows.Close()
 
-	// 兜底读取持久化删除归因快照（提前 1 天下界兼容旧时区文本，精确时间窗仍由调用方统一过滤）。
-	auditSince := auditWindowStart.UTC().Add(-24 * time.Hour).Format("2006-01-02")
-	auditRows, err := tx.QueryContext(ctx, `SELECT resource, COALESCE(metadata_json, '') FROM audit_logs
-		WHERE action = 'pool.node_deleted'
-		  AND created_at >= ?
-		  AND metadata_json LIKE ? ESCAPE '\'
-		ORDER BY created_at DESC LIMIT 1000`,
-		auditSince, `%"account_id":"`+escapeBillingLikePattern(accountID)+`"%`)
-	if err != nil {
-		return nil, err
+	// 兜底稳定分页读取持久化删除归因快照（提前 1 天下界兼容旧时区文本，流式按真实 stopped_at 过滤窗外旧清理回执）。
+	pageSize := deletedStoppedAuditPageSize
+	if pageSize <= 0 {
+		pageSize = 500
 	}
-	defer auditRows.Close()
-	for auditRows.Next() {
-		var nodeID, rawMeta string
-		if scanErr := auditRows.Scan(&nodeID, &rawMeta); scanErr != nil {
-			return nil, scanErr
-		}
-		nodeID = strings.TrimSpace(nodeID)
-		if nodeID == "" || seenIDs[nodeID] {
-			continue
-		}
-		var meta deletedStoppedNodeAuditMeta
-		if json.Unmarshal([]byte(rawMeta), &meta) != nil {
-			continue
-		}
-		if !meta.VerifiedStopped || strings.TrimSpace(meta.Mode) != "live" || strings.TrimSpace(meta.AccountID) != accountID {
-			continue
-		}
-		stoppedAt := strings.TrimSpace(meta.StoppedAt)
-		createdAt := strings.TrimSpace(meta.CreatedAt)
-		rtStart := strings.TrimSpace(meta.RuntimeStartedAt)
-		if createdAt == "" {
-			createdAt = rtStart
-		}
-		if stoppedAt == "" || createdAt == "" {
-			continue
-		}
-		seenIDs[nodeID] = true
-		list = append(list, rawStoppedBillingRow{
-			id:               nodeID,
-			gpuType:          strings.TrimSpace(meta.GPUType),
-			cuPerHour:        meta.CUPerHour,
-			zeroCUT4:         meta.ZeroCUT4,
-			createdAt:        createdAt,
-			runtimeStartedAt: rtStart,
-			stoppedAt:        stoppedAt,
-		})
+	maxPages := deletedStoppedAuditMaxPages
+	if maxPages <= 0 {
+		maxPages = 200
 	}
-	return list, auditRows.Err()
+	likePattern := `%"account_id":"` + escapeBillingLikePattern(accountID) + `"%`
+	hasWindowFloor := !auditWindowStart.IsZero()
+	auditSince := ""
+	if hasWindowFloor {
+		auditSince = auditWindowStart.UTC().Add(-24 * time.Hour).Format("2006-01-02")
+	}
+
+	var cursorCreated, cursorID string
+	for page := 0; page < maxPages; page++ {
+		var query string
+		var args []any
+		if hasWindowFloor {
+			if page == 0 {
+				query = `SELECT id, created_at, resource, COALESCE(metadata_json, '') FROM audit_logs
+					WHERE action = 'pool.node_deleted'
+					  AND created_at >= ?
+					  AND metadata_json LIKE ? ESCAPE '\'
+					ORDER BY created_at DESC, id DESC LIMIT ?`
+				args = []any{auditSince, likePattern, pageSize + 1}
+			} else {
+				query = `SELECT id, created_at, resource, COALESCE(metadata_json, '') FROM audit_logs
+					WHERE action = 'pool.node_deleted'
+					  AND created_at >= ?
+					  AND metadata_json LIKE ? ESCAPE '\'
+					  AND (created_at < ? OR (created_at = ? AND id < ?))
+					ORDER BY created_at DESC, id DESC LIMIT ?`
+				args = []any{auditSince, likePattern, cursorCreated, cursorCreated, cursorID, pageSize + 1}
+			}
+		} else {
+			if page == 0 {
+				query = `SELECT id, created_at, resource, COALESCE(metadata_json, '') FROM audit_logs
+					WHERE action = 'pool.node_deleted'
+					  AND metadata_json LIKE ? ESCAPE '\'
+					ORDER BY created_at DESC, id DESC LIMIT ?`
+				args = []any{likePattern, pageSize + 1}
+			} else {
+				query = `SELECT id, created_at, resource, COALESCE(metadata_json, '') FROM audit_logs
+					WHERE action = 'pool.node_deleted'
+					  AND metadata_json LIKE ? ESCAPE '\'
+					  AND (created_at < ? OR (created_at = ? AND id < ?))
+					ORDER BY created_at DESC, id DESC LIMIT ?`
+				args = []any{likePattern, cursorCreated, cursorCreated, cursorID, pageSize + 1}
+			}
+		}
+
+		auditRows, qErr := tx.QueryContext(ctx, query, args...)
+		if qErr != nil {
+			return nil, false, qErr
+		}
+		fetched := 0
+		hasMore := false
+		for auditRows.Next() {
+			var auditID, auditCreated, nodeID, rawMeta string
+			if scanErr := auditRows.Scan(&auditID, &auditCreated, &nodeID, &rawMeta); scanErr != nil {
+				_ = auditRows.Close()
+				return nil, false, scanErr
+			}
+			fetched++
+			if fetched > pageSize {
+				hasMore = true
+				continue
+			}
+			cursorCreated = auditCreated
+			cursorID = auditID
+
+			nodeID = strings.TrimSpace(nodeID)
+			if nodeID == "" || seenIDs[nodeID] {
+				continue
+			}
+			var meta deletedStoppedNodeAuditMeta
+			if json.Unmarshal([]byte(rawMeta), &meta) != nil {
+				continue
+			}
+			if !meta.VerifiedStopped || strings.TrimSpace(meta.Mode) != "live" || strings.TrimSpace(meta.AccountID) != accountID {
+				continue
+			}
+			stoppedAt := strings.TrimSpace(meta.StoppedAt)
+			createdAt := strings.TrimSpace(meta.CreatedAt)
+			rtStart := strings.TrimSpace(meta.RuntimeStartedAt)
+			if createdAt == "" {
+				createdAt = rtStart
+			}
+			if stoppedAt == "" || createdAt == "" {
+				continue
+			}
+			if hasWindowFloor {
+				stopTime, ok := parseISOUTC(stoppedAt)
+				if !ok || stopTime.Before(auditWindowStart) {
+					continue
+				}
+			}
+			seenIDs[nodeID] = true
+			list = append(list, rawStoppedBillingRow{
+				id:               nodeID,
+				gpuType:          strings.TrimSpace(meta.GPUType),
+				cuPerHour:        meta.CUPerHour,
+				zeroCUT4:         meta.ZeroCUT4,
+				createdAt:        createdAt,
+				runtimeStartedAt: rtStart,
+				stoppedAt:        stoppedAt,
+			})
+		}
+		if rowsErr := auditRows.Err(); rowsErr != nil {
+			_ = auditRows.Close()
+			return nil, false, rowsErr
+		}
+		_ = auditRows.Close()
+		if !hasMore {
+			return list, false, nil
+		}
+	}
+	return list, true, nil
 }
 
 // 同时兼容旧版同步审计的余额字段；缺失或未公开的余额不能当成 0。
@@ -378,6 +458,22 @@ func reconcileSampledCUBalanceTx(
 	now, receivedAt time.Time,
 	remoteEndpoints map[string]bool,
 ) (float64, error) {
+	return reconcileSampledCUBalanceWithGuardTx(ctx, tx, accountID, liveBalance, officialRate, recordLedger, now, receivedAt, remoteEndpoints, false)
+}
+
+// reconcileSampledCUBalanceWithGuardTx 在余额对账时支持传入活跃抢卡窗口延后纳管标记：
+// 当本轮官方清单存在尚未写入 pool_nodes 的在途可计费云端新卡时，余额降幅统一保守记为未确认余额调整，绝不错摊给存量单卡。
+func reconcileSampledCUBalanceWithGuardTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	liveBalance float64,
+	officialRate float64,
+	recordLedger bool,
+	now, receivedAt time.Time,
+	remoteEndpoints map[string]bool,
+	hasDeferredBillableAdoption bool,
+) (float64, error) {
 	debitISO := formatISOUTC(receivedAt)
 	target := round4(math.Max(0, liveBalance))
 	nowISO := formatISOUTC(now)
@@ -426,7 +522,7 @@ func reconcileSampledCUBalanceTx(
 			effectiveDrop := round4(-ledgerDiff + prevMicroDrop)
 			if effectiveDrop > LiveBalanceSyncLedgerMinDelta {
 				effectiveStart := round4(target + effectiveDrop)
-				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, effectiveStart, target, officialRate, true, now, nowISO, debitISO, remoteEndpoints)
+				loggedConsumed, err = recordLiveBalanceDropWithGuardTx(ctx, tx, accountID, effectiveStart, target, officialRate, true, now, nowISO, debitISO, remoteEndpoints, hasDeferredBillableAdoption)
 				if err != nil {
 					return 0, err
 				}
@@ -522,7 +618,7 @@ func reconcileSampledCUBalanceTx(
 			effectiveDrop := round4(-ledgerDiff + prevMicroDrop)
 			if effectiveDrop > LiveBalanceSyncLedgerMinDelta {
 				effectiveStart := round4(target + effectiveDrop)
-				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, effectiveStart, target, officialRate, false, now, nowISO, debitISO, remoteEndpoints)
+				loggedConsumed, err = recordLiveBalanceDropWithGuardTx(ctx, tx, accountID, effectiveStart, target, officialRate, false, now, nowISO, debitISO, remoteEndpoints, hasDeferredBillableAdoption)
 				if err != nil {
 					return 0, err
 				}
@@ -600,8 +696,28 @@ func recordLiveBalanceDropTx(
 	nowISO, debitISO string,
 	remoteEndpoints map[string]bool,
 ) (float64, error) {
+	return recordLiveBalanceDropWithGuardTx(ctx, tx, accountID, curBal, target, officialRate, fromBatches, now, nowISO, debitISO, remoteEndpoints, false)
+}
+
+func recordLiveBalanceDropWithGuardTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	curBal, target, officialRate float64,
+	fromBatches bool,
+	now time.Time,
+	nowISO, debitISO string,
+	remoteEndpoints map[string]bool,
+	hasDeferredBillableAdoption bool,
+) (float64, error) {
 	deltaConsumed := round4(curBal - target)
 	if curBal <= 0 || deltaConsumed <= LiveBalanceSyncLedgerMinDelta {
+		return 0, nil
+	}
+	if hasDeferredBillableAdoption {
+		if err := writeAccountBalanceAdjustment(ctx, tx, accountID, curBal, target, nowISO); err != nil {
+			return 0, err
+		}
 		return 0, nil
 	}
 	previous, err := previousBalanceObservation(ctx, tx, accountID)
@@ -897,9 +1013,13 @@ func lookupStoppedNodeForDelayedBillingWithEndpointsTx(
 	if !previousAt.IsZero() && previousAt.Before(auditFloor) {
 		auditFloor = previousAt
 	}
-	all, err := loadStoppedBillingRowsTx(ctx, tx, accountID, auditFloor)
+	all, truncated, err := loadStoppedBillingRowsTx(ctx, tx, accountID, auditFloor)
 	if err != nil {
 		return nil, err
+	}
+	if truncated {
+		// 删卡审计分页若触及保护上限仍未遍历完，绝不在不完整候选集合上判定唯一候选或无候选，保守降级为未知归因。
+		return nil, nil
 	}
 	var intervalRows, stoppedInIntervalRows, windowRows []rawStoppedBillingRow
 	for _, r := range all {
@@ -990,19 +1110,28 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 	delayedCard *stoppedBillingCandidate,
 	remoteEndpoints map[string]bool,
 ) (float64, error) {
-	// An unresolved public create may have charged this account before its
-	// receipt is available. Also cover the gap between durable endpoint binding
-	// and local node registration. Alias rows for one runtime are evidence of
-	// the same identity; a registered unreleased endpoint satisfies that group.
-	// Retired mappings alone are not active billing candidates.
+	// 未决公开创建或其持久映射尚未绑定当前本地活跃计费节点前，持续保护账户级官方余额降幅，
+	// 严禁被同端点的历史已确认停机行（72 小时留痕）、未确认停机旧行、不同归属邮箱行或更早代际僵尸行误解除保护（#54）。
 	var unresolvedPublicRuntime bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM colab_public_runtime_links l
 		WHERE l.account_id=? AND (l.pending_create=1 OR (l.released=0 AND NOT EXISTS (
 			SELECT 1 FROM colab_public_runtime_links mapped
-			JOIN pool_nodes n ON n.account_id=mapped.account_id AND n.colab_endpoint=mapped.endpoint
+			JOIN pool_nodes n ON n.account_id=mapped.account_id
+				AND TRIM(COALESCE(n.colab_endpoint,''))=TRIM(mapped.endpoint)
 			WHERE mapped.account_id=l.account_id AND mapped.runtime_id=l.runtime_id
 				AND mapped.released=0 AND n.source_type='colab' AND n.mode='live'
+				AND n.status IN ('running', 'warm', 'orphan')
+				AND (TRIM(COALESCE(n.account_owner_hash,''))='' OR TRIM(COALESCE(mapped.owner_hash,''))='' OR n.account_owner_hash=mapped.owner_hash)
+				AND NOT EXISTS (
+					SELECT 1 FROM pool_nodes stopped_prev
+					WHERE stopped_prev.account_id=n.account_id
+						AND TRIM(COALESCE(stopped_prev.colab_endpoint,''))=TRIM(mapped.endpoint)
+						AND stopped_prev.source_type='colab' AND stopped_prev.mode='live'
+						AND stopped_prev.status='stopped' AND stopped_prev.verified_stopped=1
+						AND COALESCE(NULLIF(stopped_prev.stopped_at,''), stopped_prev.updated_at) > n.created_at
+						AND COALESCE(NULLIF(stopped_prev.stopped_at,''), stopped_prev.updated_at) > n.updated_at
+				)
 		)))
 	)`, accountID).Scan(&unresolvedPublicRuntime); err != nil {
 		return 0, err
@@ -1143,9 +1272,12 @@ func writeBalanceSyncLedgerWithEndpointsTx(
 		if !okFrom && okTo {
 			auditFloor = to.Add(-stoppedNodeSettlementWindow)
 		}
-		recentList, qErr := loadStoppedBillingRowsTx(ctx, tx, accountID, auditFloor)
+		recentList, recentTruncated, qErr := loadStoppedBillingRowsTx(ctx, tx, accountID, auditFloor)
 		if qErr != nil {
 			return 0, qErr
+		}
+		if recentTruncated {
+			return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 		}
 		for _, r := range recentList {
 			if colab.IsCPUAccelerator(r.gpuType) || (r.zeroCUT4 && r.cuPerHour <= 0) {

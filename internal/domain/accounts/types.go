@@ -104,8 +104,11 @@ type AccountOut struct {
 	CUBalance            float64              `json:"cu_balance" doc:"经 90 天批次校准后的当前可用计算单元余额"`
 	CUTotalGranted       float64              `json:"cu_total_granted" doc:"历史累计授信计算单元总量"`
 	ExpiringSoonCU       float64              `json:"expiring_soon_cu" doc:"14 天内即将过期的计算单元数量"`
-	BurnRatePerHour      float64              `json:"burn_rate_per_hour" doc:"当前每小时实时计算单元燃烧速率"`
-	CurrentRunwayHours   *float64             `json:"current_runway_hours,omitempty" doc:"结合当前在跑燃速、已确认到期批次硬截断与在途估算的实时可用时长（小时）"`
+	BurnRatePerHour         float64              `json:"burn_rate_per_hour" doc:"当前每小时实时计算单元燃烧速率"`
+	InflightCU              float64              `json:"inflight_cu,omitempty" doc:"按 2 小时在途封顶与逐卡起算点估算的未出账在途消耗（CU）"`
+	EstimatedAvailableCU    *float64             `json:"estimated_available_cu,omitempty" doc:"扣除 2 小时封顶逐卡在途估算消耗后的当前预计可用计算单元（与续航同源，未知起点有余额时省略）"`
+	HasUnknownInflightStart bool                 `json:"has_unknown_inflight_start,omitempty" doc:"上次官方余额同步后是否发现开卡时刻不明的在途计费云卡"`
+	CurrentRunwayHours      *float64             `json:"current_runway_hours,omitempty" doc:"结合当前在跑燃速、已确认到期批次硬截断与在途估算的实时可用时长（小时）"`
 	HasUnconfirmedExpiry bool                 `json:"has_unconfirmed_expiry" doc:"是否存在尚未手工确认到期日的有效计算单元批次"`
 	EstimatedHoursByGPU  map[string]float64   `json:"estimated_hours_by_gpu" doc:"按当前余额估算的各档显卡连续运行时长（小时）"`
 	RecommendedGPU       *string              `json:"recommended_gpu,omitempty" doc:"结合余额与订阅档位推荐的显卡型号"`
@@ -123,6 +126,9 @@ type AccountListSummary struct {
 	Mode                         string       `json:"mode" doc:"当前系统运行模式（live 或 simulation）"`
 	TotalCUBalance               float64      `json:"total_cu_balance" doc:"全账号总计算单元余额"`
 	UsableCUBalance              float64      `json:"usable_cu_balance" doc:"可用于算力的非冻结账号有效余额"`
+	BalancePartial               bool         `json:"balance_partial" doc:"是否存在余额未公开或待观测的活跃算力账号，导致余额总额仅为已知部分合计"`
+	KnownBalanceAccounts         int          `json:"known_balance_accounts" doc:"余额已公开的非停用算力及存算一体账号数"`
+	UnknownBalanceAccounts       int          `json:"unknown_balance_accounts" doc:"余额未公开的非停用算力及存算一体账号数"`
 	ActiveBillingNodesCount      int          `json:"active_billing_nodes_count" doc:"当前正在计费的云端协作节点数"`
 	TotalBurnRateCUPerHour       float64      `json:"total_burn_rate_cu_per_hour" doc:"全池当前每小时合并燃烧速率"`
 	PoolRunwayHoursAtCurrentBurn *float64     `json:"pool_runway_hours_at_current_burn,omitempty" doc:"按最快断卡（木桶最短板）估算的预计续航小时数"`

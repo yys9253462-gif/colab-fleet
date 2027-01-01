@@ -459,6 +459,17 @@ func MirrorChatSSEReasoningLine(line string) (string, string) {
 		}
 		if c, ok := delta["content"].(string); ok {
 			chunkText.WriteString(c)
+		} else if parts, ok := delta["content"].([]any); ok {
+			for _, part := range parts {
+				if pm, ok := part.(map[string]any); ok {
+					if txt, ok := pm["text"].(string); ok {
+						chunkText.WriteString(txt)
+					}
+				}
+			}
+		}
+		if ref, ok := delta["refusal"].(string); ok && ref != "" {
+			chunkText.WriteString(ref)
 		}
 		if mirrorReasoningMap(delta) {
 			changed = true
@@ -496,6 +507,17 @@ func mirrorChatChunk(obj map[string]any) (changed bool, text string) {
 		}
 		if c, ok := delta["content"].(string); ok {
 			sb.WriteString(c)
+		} else if parts, ok := delta["content"].([]any); ok {
+			for _, part := range parts {
+				if pm, ok := part.(map[string]any); ok {
+					if txt, ok := pm["text"].(string); ok {
+						sb.WriteString(txt)
+					}
+				}
+			}
+		}
+		if ref, ok := delta["refusal"].(string); ok && ref != "" {
+			sb.WriteString(ref)
 		}
 		if mirrorReasoningMap(delta) {
 			changed = true
@@ -547,7 +569,7 @@ func mirrorReasoningMap(m map[string]any) bool {
 }
 
 func extractDeltaText(rawJSON string) string {
-	if !strings.Contains(rawJSON, `"content"`) {
+	if !strings.Contains(rawJSON, `"content"`) && !strings.Contains(rawJSON, `"refusal"`) {
 		return ""
 	}
 	var obj map[string]any
@@ -560,12 +582,27 @@ func extractDeltaText(rawJSON string) string {
 	}
 	var sb strings.Builder
 	for _, item := range choices {
-		if ch, ok := item.(map[string]any); ok {
-			if delta, ok := ch["delta"].(map[string]any); ok {
-				if c, ok := delta["content"].(string); ok {
-					sb.WriteString(c)
+		choice, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if c, ok := delta["content"].(string); ok {
+			sb.WriteString(c)
+		} else if parts, ok := delta["content"].([]any); ok {
+			for _, part := range parts {
+				if pm, ok := part.(map[string]any); ok {
+					if txt, ok := pm["text"].(string); ok {
+						sb.WriteString(txt)
+					}
 				}
 			}
+		}
+		if ref, ok := delta["refusal"].(string); ok && ref != "" {
+			sb.WriteString(ref)
 		}
 	}
 	return sb.String()

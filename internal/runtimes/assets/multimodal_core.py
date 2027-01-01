@@ -15,7 +15,10 @@ _DEFAULT_PORTS = {"image": 8188, "video": 8200, "audio": 8090}
 SERVER_PORT = int(os.environ.get("NEXUS_MM_PORT") or str(_DEFAULT_PORTS.get(MODALITY, 8188)))
 DEFAULT_STEPS = max(1, min(200, int(os.environ.get("NEXUS_MM_STEPS") or "8")))
 DEFAULT_FRAMES = max(8, min(362, int(os.environ.get("NEXUS_MM_FRAMES") or "49")))
-DEFAULT_FPS = max(4, min(60, int(os.environ.get("NEXUS_MM_FPS") or "24")))
+_RAW_ENV_FPS = (os.environ.get("NEXUS_MM_FPS") or "").strip()
+_PARSED_ENV_FPS = max(4, min(60, int(_RAW_ENV_FPS))) if (_RAW_ENV_FPS.isdigit()) else None
+HAS_EXPLICIT_DEPLOY_FPS = (_PARSED_ENV_FPS is not None) and ((os.environ.get("NEXUS_MM_FPS_EXPLICIT") or "").strip().lower() != "0")
+DEFAULT_FPS = _PARSED_ENV_FPS if _PARSED_ENV_FPS is not None else 24
 _RAW_ENV_RESOLUTION = (os.environ.get("NEXUS_MM_RESOLUTION") or "").strip()
 DEFAULT_RESOLUTION = _RAW_ENV_RESOLUTION or "1024x1024"
 EAGER_LOAD = (os.environ.get("NEXUS_MM_EAGER_LOAD") or "0").strip().lower() in {"1", "true", "yes"}

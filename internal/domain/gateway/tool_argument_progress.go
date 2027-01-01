@@ -1,7 +1,16 @@
 // 包 gateway 的流式工具参数严格 JSON 对象完成度追踪器（有界栈 O(深度) 空间，零参数文本缓存）。
 package gateway
 
-const maxToolArgJSONDepth = 1024
+import (
+	"strconv"
+	"strings"
+)
+
+const (
+	maxToolArgJSONDepth      = 1024
+	maxTrackedTopLevelKeys   = 256
+	maxTrackedTopLevelKeyLen = 256
+)
 
 type jsonExpectKind uint8
 
@@ -65,6 +74,14 @@ type toolArgumentState struct {
 	inlineStack [32]byte
 	heapStack   []byte
 	stackLen    int
+
+	// 顶层键集合（有界记录）：用于零全量缓存判断流式工具参数是否齐全 schema.required 必填字段。
+	topLevelKeys map[string]struct{}
+	curKeyBuf    strings.Builder
+	capturingKey bool
+	keyTooLong   bool
+	curKeyUniBuf [4]byte
+	curKeyUniLen uint8
 }
 
 func isJSONSpace(c byte) bool {
@@ -188,6 +205,7 @@ func (s *toolArgumentState) stepStructural(c byte) {
 			s.strForKey = true
 			s.escaped = false
 			s.unicodeN = 0
+			s.beginTopLevelKeyCapture()
 			return
 		}
 		s.fail()
@@ -200,6 +218,7 @@ func (s *toolArgumentState) stepStructural(c byte) {
 		s.strForKey = true
 		s.escaped = false
 		s.unicodeN = 0
+		s.beginTopLevelKeyCapture()
 	case jsonExpectColon:
 		if c != ':' {
 			s.fail()
@@ -237,22 +256,90 @@ func (s *toolArgumentState) stepStructural(c byte) {
 	}
 }
 
+func (s *toolArgumentState) beginTopLevelKeyCapture() {
+	s.curKeyBuf.Reset()
+	s.keyTooLong = false
+	s.curKeyUniLen = 0
+	s.capturingKey = s.stackLen == 1 && len(s.topLevelKeys) < maxTrackedTopLevelKeys
+}
+
+func (s *toolArgumentState) appendTopLevelKeyByte(c byte) {
+	if !s.capturingKey || s.keyTooLong {
+		return
+	}
+	if s.curKeyBuf.Len() >= maxTrackedTopLevelKeyLen {
+		s.keyTooLong = true
+		return
+	}
+	s.curKeyBuf.WriteByte(c)
+}
+
+func (s *toolArgumentState) finishTopLevelKeyCapture() {
+	if !s.capturingKey {
+		return
+	}
+	s.capturingKey = false
+	if !s.keyTooLong {
+		if s.topLevelKeys == nil {
+			s.topLevelKeys = make(map[string]struct{}, 8)
+		}
+		if len(s.topLevelKeys) < maxTrackedTopLevelKeys {
+			s.topLevelKeys[s.curKeyBuf.String()] = struct{}{}
+		}
+	}
+	s.curKeyBuf.Reset()
+	s.keyTooLong = false
+	s.curKeyUniLen = 0
+}
+
 func (s *toolArgumentState) stepString(c byte) {
 	if s.unicodeN > 0 {
 		if !isJSONHexDigit(c) {
 			s.fail()
 			return
 		}
+		if s.capturingKey && !s.keyTooLong && int(s.curKeyUniLen) < len(s.curKeyUniBuf) {
+			s.curKeyUniBuf[s.curKeyUniLen] = c
+			s.curKeyUniLen++
+		}
 		s.unicodeN--
+		if s.unicodeN == 0 && s.capturingKey && !s.keyTooLong && s.curKeyUniLen == 4 {
+			if code, err := strconv.ParseUint(string(s.curKeyUniBuf[:]), 16, 32); err == nil {
+				r := rune(code)
+				if s.curKeyBuf.Len()+4 <= maxTrackedTopLevelKeyLen {
+					s.curKeyBuf.WriteRune(r)
+				} else {
+					s.keyTooLong = true
+				}
+			}
+			s.curKeyUniLen = 0
+		}
 		return
 	}
 	if s.escaped {
 		s.escaped = false
 		switch c {
-		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case '"', '\\', '/':
+			s.appendTopLevelKeyByte(c)
+			return
+		case 'b':
+			s.appendTopLevelKeyByte('\b')
+			return
+		case 'f':
+			s.appendTopLevelKeyByte('\f')
+			return
+		case 'n':
+			s.appendTopLevelKeyByte('\n')
+			return
+		case 'r':
+			s.appendTopLevelKeyByte('\r')
+			return
+		case 't':
+			s.appendTopLevelKeyByte('\t')
 			return
 		case 'u':
 			s.unicodeN = 4
+			s.curKeyUniLen = 0
 			return
 		default:
 			s.fail()
@@ -271,11 +358,14 @@ func (s *toolArgumentState) stepString(c byte) {
 	if c == '"' {
 		s.tok = jsonTokNone
 		if s.strForKey {
+			s.finishTopLevelKeyCapture()
 			s.expect = jsonExpectColon
 		} else {
 			s.expect = jsonExpectCommaOrClose
 		}
+		return
 	}
+	s.appendTopLevelKeyByte(c)
 }
 
 func (s *toolArgumentState) stepNumber(c byte) {
@@ -403,6 +493,29 @@ func (s *toolArgumentState) add(delta string) {
 
 func (s *toolArgumentState) complete() bool {
 	return s.started && s.closed && !s.invalid && s.tok == jsonTokNone && s.stackLen == 0 && s.expect == jsonExpectEOF
+}
+
+// hasTopLevelKey 判断已解析的顶层 JSON 对象是否包含指定键名。
+func (s *toolArgumentState) hasTopLevelKey(key string) bool {
+	if len(s.topLevelKeys) == 0 {
+		return false
+	}
+	_, ok := s.topLevelKeys[key]
+	return ok
+}
+
+// missingRequiredKeys 检查已解析的顶层 JSON 对象是否缺失 schema 声明的必填字段。
+func (s *toolArgumentState) missingRequiredKeys(required []string) []string {
+	if len(required) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, k := range required {
+		if !s.hasTopLevelKey(k) {
+			missing = append(missing, k)
+		}
+	}
+	return missing
 }
 
 // toolArgumentProgress 按槽位管理多个并发工具调用的参数完成度状态。

@@ -92,6 +92,12 @@ func parseLedgerTimelineUTC(raw string) (time.Time, bool) {
 	if len(norm) > 19 && norm[19] == ',' {
 		norm = norm[:19] + "." + norm[20:]
 	}
+	if idx := strings.IndexAny(norm[19:], "+-"); idx > 0 {
+		sep := 19 + idx
+		if strings.TrimSpace(norm[19:sep]) == "" || strings.HasSuffix(norm[:sep], " ") {
+			norm = strings.TrimRight(norm[:sep], " ") + norm[sep:]
+		}
+	}
 	if strings.HasSuffix(norm, "z") {
 		norm = norm[:len(norm)-1] + "Z"
 	}
@@ -111,6 +117,17 @@ func parseLedgerTimelineUTC(raw string) (time.Time, bool) {
 		return t.UTC(), true
 	}
 	return time.Time{}, false
+}
+
+// NormalizeLedgerTimestampUTC 将账本或审计记录中的合法历史 UTC/带偏移时间戳规范化为标准 RFC3339 UTC 字符串
+// （整秒形如 2026-12-31T23:30:00Z，含小数秒自动去尾零形如 2026-12-31T23:30:00.123Z）。
+// 对平年 2 月 29 日、4 月 31 日等非法日历日期严格返回 ("", false)，绝不静默滚动日期。
+func NormalizeLedgerTimestampUTC(raw string) (string, bool) {
+	t, ok := parseLedgerTimelineUTC(raw)
+	if !ok {
+		return "", false
+	}
+	return t.UTC().Format(time.RFC3339Nano), true
 }
 
 func timelineSortKey(raw string) string {

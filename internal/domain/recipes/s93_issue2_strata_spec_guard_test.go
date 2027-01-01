@@ -85,11 +85,11 @@ func TestS93Issue2StrataNativeSpecGuardAndFailureClassification(t *testing.T) {
 			wantMatched: true,
 		},
 		{
-			name: "cgroup_oom_kill大于0明确归因cgroup_OOM",
+			name: "窗口内cgroup_oom_kill净增大于0明确报告本窗口新增OOM事件",
 			logs: []string{
-				"[星穹退出] attempt_id=a3 stage=4_serve_load exit_code=137 signal=SIG9 ready=0 cgroup_oom=1 cgroup_oom_kill=1",
+				"[星穹退出] attempt_id=a3 stage=4_serve_load exit_code=137 signal=SIG9 ready=0 cgroup_oom=2 cgroup_oom_kill=2 cgroup_oom_before=1 cgroup_oom_kill_before=1 cgroup_oom_delta=1 cgroup_oom_kill_delta=1 cgroup_scope_match=1",
 			},
-			wantSub:     "容器触发 cgroup OOM 终止",
+			wantSub:     "新增 OOM 终止事件",
 			wantMatched: true,
 		},
 		{

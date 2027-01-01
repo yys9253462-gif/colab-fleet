@@ -125,55 +125,84 @@ def _video_termination_unconfirmed_response() -> Any:
     }})
 
 
-def _save_video_file_artifact(raw_mp4: bytes, job_id: Optional[str] = None) -> str:
-    """将生成的 MP4 原始字节落盘至当前用户私有 0700 目录并自动清理过期缓存，返回绝对文件路径。"""
+_VIDEO_ARTIFACT_MAX_BYTES = 512 * 1024 * 1024
+_VIDEO_ARTIFACT_TTL_SECONDS = 1800.0
+_VIDEO_ARTIFACT_LOCK = threading.Lock()
+
+
+def _save_video_file_artifact(raw_mp4: bytes, job_id: Optional[str] = None, max_bytes: Optional[int] = None) -> str:
+    """将生成的 MP4 原始字节落盘至当前用户私有 0700 目录；写入前计入待写入字节并发串行清理，严防超 512 MiB 上限。"""
+    cap = int(max_bytes) if max_bytes is not None else int(globals().get("_VIDEO_ARTIFACT_MAX_BYTES", 512 * 1024 * 1024))
+    ttl_s = float(globals().get("_VIDEO_ARTIFACT_TTL_SECONDS", 1800.0))
+    new_size = len(raw_mp4)
+    if cap <= 0 or new_size > cap:
+        raise RuntimeError(f"视频产物大小（{new_size} 字节）超过本地缓存上限（{cap} 字节），已拒绝落盘")
     run_d = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
     base_root = Path(run_d) if (run_d and Path(run_d).is_dir() and not Path(run_d).is_symlink()) else Path(tempfile.gettempdir())
     out_dir = base_root / f"video_out_{SERVER_PORT}"
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if out_dir.is_symlink() or not out_dir.is_dir():
-        raise RuntimeError("视频输出目录存在符号链接或状态异常")
-    if os.name == "posix":
-        try:
-            os.chmod(out_dir, 0o700)
-        except OSError:
-            pass
-    # 清理超过 30 分钟或总占用超过 512 MiB 的历史产物，防止节点磁盘被大视频撑爆
-    entries, now = [], time.time()
-    for path in out_dir.iterdir():
-        if not path.name.startswith("nexus_vid_") or path.suffix != ".mp4" or path.is_symlink():
-            continue
-        try:
-            st = path.stat()
-            if path.is_file():
-                entries.append((st.st_mtime, st.st_size, path))
-        except OSError:
-            continue
-    total = sum(sz for _, sz, _ in entries)
-    for mt, sz, path in sorted(entries, key=lambda x: x[0]):
-        if now - mt <= 1800.0 and total <= 512 * 1024 * 1024:
-            continue
-        try:
-            path.unlink()
-            total -= sz
-        except OSError:
-            continue
-    tag = job_id if (job_id and re.fullmatch(r"[a-f0-9]{24}", job_id)) else uuid.uuid4().hex[:16]
-    dest = out_dir / f"nexus_vid_{tag}.mp4"
-    fd, tmp_path = tempfile.mkstemp(dir=str(out_dir), prefix=".vid_art_", suffix=".mp4")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw_mp4)
+    lock = globals().get("_VIDEO_ARTIFACT_LOCK")
+    if lock is None:
+        lock = _save_video_file_artifact.__dict__.setdefault("_lock", threading.Lock())
+    with lock:
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if out_dir.is_symlink() or not out_dir.is_dir():
+            raise RuntimeError("视频输出目录存在符号链接或状态异常")
         if os.name == "posix":
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, dest)
-    finally:
-        if os.path.exists(tmp_path):
             try:
-                os.unlink(tmp_path)
+                os.chmod(out_dir, 0o700)
             except OSError:
                 pass
-    return str(dest)
+        tag = job_id if (job_id and re.fullmatch(r"[a-f0-9]{24}", job_id)) else uuid.uuid4().hex[:16]
+        dest = out_dir / f"nexus_vid_{tag}.mp4"
+        if dest.is_symlink():
+            raise RuntimeError("视频输出目标文件存在非法符号链接")
+        # 核算现有历史产物（同目标覆盖替换不重复计入旧副本），先清超 TTL 项，再按最旧优先淘汰直至 (现存 + 待写入) <= 上限
+        entries, now = [], time.time()
+        for path in out_dir.iterdir():
+            if path == dest or not path.name.startswith("nexus_vid_") or path.suffix != ".mp4" or path.is_symlink():
+                continue
+            try:
+                st = path.stat()
+                if path.is_file():
+                    entries.append((st.st_mtime, int(st.st_size), path))
+            except OSError:
+                continue
+        live_entries = []
+        for mt, sz, path in sorted(entries, key=lambda x: x[0]):
+            if now - mt > ttl_s:
+                try:
+                    path.unlink()
+                    continue
+                except OSError:
+                    pass
+            live_entries.append((mt, sz, path))
+        other_total = sum(sz for _, sz, _ in live_entries)
+        for _mt, sz, path in live_entries:
+            if other_total + new_size <= cap:
+                break
+            try:
+                path.unlink()
+                other_total -= sz
+            except OSError:
+                continue
+        if other_total + new_size > cap:
+            raise RuntimeError(f"视频缓存清理后剩余占用与待写入合计（{other_total + new_size} 字节）仍超出上限（{cap} 字节），已拒绝落盘")
+        fd, tmp_path = tempfile.mkstemp(dir=str(out_dir), prefix=".vid_art_", suffix=".mp4")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_mp4)
+                fh.flush()
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, dest)
+            tmp_path = ""
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        return str(dest)
 
 
 @app.post("/v1/videos/jobs/{job_id}/cancel")

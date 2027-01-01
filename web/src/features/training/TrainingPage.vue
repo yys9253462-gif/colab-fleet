@@ -17,7 +17,7 @@ import { ApiError, apiFetch, getStoredToken, resolveApiUrl, handleUnauthorizedRe
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatNodeLabel } from "@/shared/utils/format";
 import { trainingAvailability } from "./trainingAvailability";
 import TrainingOverview from "./TrainingOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -119,7 +119,10 @@ const voxNodes = computed(() => {
   return (nodesQ.data.value?.items ?? [])
     .filter((n) => n.status === "running" || n.status === "warm")
     .map((n) => ({
-      id: n.id, name: n.name, gpu: n.gpu_type,
+      id: n.id,
+      name: n.name,
+      gpu: n.gpu_type,
+      mode: n.mode,
       ...(!nodesReady
         ? { ready: false, reason: "显卡状态待核对" }
         : !depsReady
@@ -129,6 +132,37 @@ const voxNodes = computed(() => {
         : trainingAvailability(n, deployments, jobs.value, curModel.value.deployPattern))
     }));
 });
+
+/** 统一使用全站同源节点唯一匿名标签（按 mode:id 稳定编号），杜绝录屏隐私开启时不同同型显卡渲染成完全相同文案 */
+function formatTrainingNodeOptionText(node: {
+  id: string;
+  mode?: string;
+  name: string;
+  gpu: string;
+  ready: boolean;
+  reason?: string;
+}): string {
+  const label = formatNodeLabel(
+    { id: node.id, mode: node.mode, name: node.name, gpu_type: node.gpu },
+    ui.privacyMask
+  );
+  const base = ui.privacyMask ? label : `${label} · ${node.gpu}`;
+  return node.ready ? base : `${base}（${node.reason || "未部署 " + curModel.value.deployHint}）`;
+}
+
+/** 训练历史列表与详情页复用显卡池同源匿名节点编号，跨页、排序与刷新均保持唯一可核对身份 */
+function formatTrainingJobNode(target: Pick<Job, "node_id" | "node_name">): string {
+  const host = (nodesQ.data.value?.items ?? []).find((n) => n.id === target.node_id);
+  return formatNodeLabel(
+    {
+      id: target.node_id || "",
+      mode: host?.mode,
+      name: target.node_name || host?.name || target.node_id || "未知节点",
+      gpu_type: host?.gpu_type || ""
+    },
+    ui.privacyMask
+  );
+}
 
 // ---------- 新建 ----------
 const name = ref("");
@@ -793,8 +827,14 @@ function showTasks() {
             <label for="training-gpu" class="text-xs font-medium text-nexus-secondary">在哪张卡上训练</label>
             <select id="training-gpu" v-model="nodeId" :disabled="creating" class="nexus-select">
               <option value="" disabled>选择显卡</option>
-              <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
-                {{ maskAccountAlias(n.name, ui.privacyMask) }} · {{ n.gpu }}{{ n.ready ? "" : `（${n.reason || "未部署 " + curModel.deployHint}）` }}
+              <option
+                v-for="n in voxNodes"
+                :key="n.id"
+                :value="n.id"
+                :disabled="!n.ready"
+                :title="formatTrainingNodeOptionText(n)"
+              >
+                {{ formatTrainingNodeOptionText(n) }}
               </option>
             </select>
             <button v-if="voxNodes.length && voxNodes.some((n) => !n.ready && !n.reason)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
@@ -893,7 +933,7 @@ function showTasks() {
             <strong>{{ j.name }}</strong>
             <span class="status-label" :class="statusClass(j)">{{ statusLabel(j) }}</span>
           </span>
-          <span class="job-meta">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ maskAccountAlias(j.node_name || j.node_id, ui.privacyMask) }} · {{ fmtSec(j.source_seconds) }}</span>
+          <span class="job-meta">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ formatTrainingJobNode(j) }} · {{ fmtSec(j.source_seconds) }}</span>
           <span v-if="j.status === 'training' && j.progress_total" class="mt-2 block h-1.5 overflow-hidden rounded bg-nexus-elevated">
             <span class="block h-full rounded-full bg-nexus-accent" :style="{ width: `${progressPercent(j.progress_step, j.progress_total)}%` }" />
           </span>
@@ -912,7 +952,7 @@ function showTasks() {
           <span class="section-icon"><AudioLines aria-hidden="true" /></span>
           <div>
             <h2 class="text-base font-semibold text-nexus-text">{{ job.name }}</h2>
-            <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ maskAccountAlias(job.node_name || job.node_id, ui.privacyMask) }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
+            <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ formatTrainingJobNode(job) }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
           </div>
           <span class="status-label" :class="statusClass(job)">{{ statusLabel(job) }}</span>
         </div>

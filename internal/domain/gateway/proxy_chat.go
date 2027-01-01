@@ -165,6 +165,11 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-chat", started) {
 		return
 	}
+	reqDepID, depErr := extractRequestedDeploymentID(r)
+	if depErr != nil {
+		writeOpenAIError(w, http.StatusBadRequest, depErr.Error(), "invalid_request_error", "invalid_deployment_id")
+		return
+	}
 	normPayload, policy, prepErrCode, prepErrMsg := prepareChatRequestPayload(payload)
 	if prepErrMsg != "" {
 		writeOpenAIError(w, http.StatusBadRequest, prepErrMsg, "invalid_request_error", prepErrCode)
@@ -172,7 +177,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	sampledMode := s.RuntimeMode(r.Context())
-	r = r.WithContext(withSampledMode(r.Context(), sampledMode))
+	r = r.WithContext(withRequestedDeploymentID(withSampledMode(r.Context(), sampledMode), reqDepID))
 	mode := string(sampledMode)
 	cfg, _ := s.GetConfig(r.Context())
 	affinityKey := extractChatAffinityKey(r.Header, normPayload)
@@ -924,9 +929,9 @@ func (s *Service) forwardChatStreamWithCallbacks(
 	streamErrCode := ""
 	var streamUpErr *UpstreamStatusError
 	sawChoices, sawDone := false, false
-	skipNextBlank := false
 	toolNorm := newOpenAIStreamToolNormalizer(policy)
 	var timings nativeTimings
+	var sseAcc sseEventAccumulator
 
 	writeExtraChunk := func(extra map[string]any) error {
 		if !headerSent {
@@ -950,6 +955,155 @@ func (s *Service) forwardChatStreamWithCallbacks(
 		return flushStream(w)
 	}
 
+	// dispatchSSEEvent 处理按 WHATWG SSE 规范组装完整的单个事件（含多 data: 行拼接结果与 [DONE]）。
+	dispatchSSEEvent := func(ev sseEvent) {
+		raw := strings.TrimSpace(ev.payload)
+		var chunkObj map[string]any
+		var normChanged bool
+		var suppressCurrent bool
+		var writeErr error
+
+		if raw == "[DONE]" {
+			if !sawChoices {
+				streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回对话前结束了推理流"
+				return
+			}
+			frameSeq++
+			for _, extra := range toolNorm.flushBeforeDone() {
+				if err := writeExtraChunk(extra); err != nil {
+					writeErr = err
+					break
+				}
+			}
+			if normErr := toolNorm.streamError(); normErr != nil {
+				streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
+				streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
+				streamUpErr = &UpstreamStatusError{
+					StatusCode: http.StatusUnprocessableEntity,
+					Message:    normErr.Error(),
+					ErrorType:  "invalid_request_error",
+					ErrorCode:  "tool_arguments_too_large",
+				}
+				cancelStream()
+				return
+			}
+			if writeErr != nil {
+				streamStatus = 499
+				streamErrMsg = "客户端在流式输出途中断开连接"
+				cancelStream()
+				return
+			}
+			if !headerSent {
+				if cErr := commitHeaders(); cErr != nil {
+					streamStatus = 499
+					streamErrMsg = "无法向客户端发送响应头"
+					cancelStream()
+					return
+				}
+			}
+			sawDone = true
+			refreshStreamDeadline(w)
+			_, writeErr = io.WriteString(w, "data: [DONE]\n\n")
+			if writeErr != nil || flushStream(w) != nil {
+				streamStatus = 499
+				streamErrMsg = "客户端在流式输出途中断开连接"
+				cancelStream()
+			}
+			return
+		}
+
+		frameSeq++
+		chunk, err := decodeChatChunk(raw)
+		chunkObj = chunk
+		if err != nil {
+			var upErr *UpstreamStatusError
+			if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
+				streamStatus = upErr.StatusCode
+				streamErrMsg = upErr.Message
+				streamErrType = upErr.ErrorType
+				streamErrCode = upErr.ErrorCode
+				streamUpErr = upErr
+			} else {
+				streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
+			}
+			return
+		}
+		choices, _ := chunk["choices"].([]any)
+		sawChoices = sawChoices || len(choices) > 0
+		timings.observeChunk(target.DeploymentID, chunk, sawChoices)
+		if usage, ok := chunk["usage"].(map[string]any); ok {
+			usageTracker.observe(usage, frameSeq)
+		}
+		var preChunks []map[string]any
+		preChunks, normChanged, suppressCurrent = toolNorm.processChunk(chunkObj)
+		if normErr := toolNorm.streamError(); normErr != nil {
+			// 工具参数已无法完整转发：终止本次输出并由下方统一写出明确的错误事件。
+			// 这是模型输出过长，不是节点故障，用 422 避免计入节点熔断。
+			streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
+			streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
+			streamUpErr = &UpstreamStatusError{
+				StatusCode: http.StatusUnprocessableEntity,
+				Message:    normErr.Error(),
+				ErrorType:  "invalid_request_error",
+				ErrorCode:  "tool_arguments_too_large",
+			}
+			cancelStream()
+			return
+		}
+		for _, pre := range preChunks {
+			if err := writeExtraChunk(pre); err != nil {
+				writeErr = err
+				break
+			}
+		}
+		if writeErr != nil {
+			streamStatus = 499
+			streamErrMsg = "客户端在流式输出途中断开连接"
+			cancelStream()
+			return
+		}
+		if suppressCurrent {
+			return
+		}
+		// 复用上面 decodeChatChunk 的解码结果做思维链镜像、工具规范化与词元计数，每个片段只解析一次 JSON。
+		mirrorChanged, chunkTxt := mirrorChatChunk(chunkObj)
+		if nRunes := utf8.RuneCountInString(chunkTxt); nRunes > 0 {
+			accRunes += nRunes
+			usageTracker.markOutput(frameSeq)
+		}
+		mirrored := ev.singleLine
+		if ev.multiLine || mirrored == "" || normChanged || mirrorChanged {
+			if encoded, encErr := marshalJSONNoEscape(chunkObj); encErr == nil {
+				mirrored = "data: " + string(encoded)
+			} else if mirrored == "" {
+				mirrored = "data: " + raw
+			}
+		}
+		lineOut := mirrored + "\n\n"
+		shouldCommit := headerSent || isSubstantiveChatStreamChunk(chunkObj) ||
+			len(preHeaderLines) >= maxPreHeaderSSELines || preHeaderBytes+len(lineOut) > maxPreHeaderSSEBytes
+		if shouldCommit {
+			if !headerSent {
+				if cErr := commitHeaders(); cErr != nil {
+					streamStatus = 499
+					streamErrMsg = "无法向客户端发送响应头"
+					cancelStream()
+					return
+				}
+			}
+			refreshStreamDeadline(w)
+			_, writeErr = io.WriteString(w, lineOut)
+			if writeErr != nil || flushStream(w) != nil {
+				streamStatus = 499
+				streamErrMsg = "客户端在流式输出途中断开连接"
+				cancelStream()
+			}
+		} else {
+			preHeaderLines = append(preHeaderLines, lineOut)
+			preHeaderBytes += len(lineOut)
+		}
+	}
+
 	for streamStatus == http.StatusOK {
 		line, readErr := readStreamLineWithProgress(reader, onLineProgress)
 		if errors.Is(readErr, errStreamLineTooLong) {
@@ -958,7 +1112,12 @@ func (s *Service) forwardChatStreamWithCallbacks(
 		}
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
-			if isMeaningfulSSEDataLine(trimmed) {
+			events, isDataLine, meaningful, accErr := sseAcc.feedLine(trimmed)
+			if accErr != nil {
+				streamStatus, streamErrMsg = http.StatusBadGateway, accErr.Error()
+				break
+			}
+			if meaningful {
 				lastDataAt = time.Now()
 				watchdog.Reset()
 			} else if noDataLimit > 0 && time.Since(lastDataAt) > noDataLimit {
@@ -966,166 +1125,44 @@ func (s *Service) forwardChatStreamWithCallbacks(
 				cancelStream()
 				break
 			}
-			if skipNextBlank && trimmed == "" {
-				skipNextBlank = false
-				continue
-			}
-			skipNextBlank = false
-			var writeErr error
-			var suppressCurrent bool
-			if strings.HasPrefix(trimmed, "data:") {
-				raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				var chunkObj map[string]any
-				var normChanged bool
-				if raw == "[DONE]" {
-					if !sawChoices {
-						streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回对话前结束了推理流"
-						break
-					}
-					frameSeq++
-					for _, extra := range toolNorm.flushBeforeDone() {
-						if err := writeExtraChunk(extra); err != nil {
-							writeErr = err
-							break
-						}
-					}
-					if normErr := toolNorm.streamError(); normErr != nil {
-						streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
-						streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
-						streamUpErr = &UpstreamStatusError{
-							StatusCode: http.StatusUnprocessableEntity,
-							Message:    normErr.Error(),
-							ErrorType:  "invalid_request_error",
-							ErrorCode:  "tool_arguments_too_large",
-						}
-						cancelStream()
-						break
-					}
-					if writeErr != nil {
-						streamStatus = 499
-						streamErrMsg = "客户端在流式输出途中断开连接"
-						cancelStream()
-						break
-					}
-					if !headerSent {
-						if cErr := commitHeaders(); cErr != nil {
-							streamStatus = 499
-							streamErrMsg = "无法向客户端发送响应头"
-							cancelStream()
-							break
-						}
-					}
-					sawDone = true
-					trimmed += "\n"
-				} else {
-					frameSeq++
-					chunk, err := decodeChatChunk(raw)
-					chunkObj = chunk
-					if err != nil {
-						var upErr *UpstreamStatusError
-						if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
-							streamStatus = upErr.StatusCode
-							streamErrMsg = upErr.Message
-							streamErrType = upErr.ErrorType
-							streamErrCode = upErr.ErrorCode
-							streamUpErr = upErr
-						} else {
-							streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
-						}
-						break
-					}
-					choices, _ := chunk["choices"].([]any)
-					sawChoices = sawChoices || len(choices) > 0
-					timings.observeChunk(target.DeploymentID, chunk, sawChoices)
-					if usage, ok := chunk["usage"].(map[string]any); ok {
-						usageTracker.observe(usage, frameSeq)
-					}
-					var preChunks []map[string]any
-					preChunks, normChanged, suppressCurrent = toolNorm.processChunk(chunkObj)
-					if normErr := toolNorm.streamError(); normErr != nil {
-						// 工具参数已无法完整转发：终止本次输出并由下方统一写出明确的错误事件。
-						// 这是模型输出过长，不是节点故障，用 422 避免计入节点熔断。
-						streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
-						streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
-						streamUpErr = &UpstreamStatusError{
-							StatusCode: http.StatusUnprocessableEntity,
-							Message:    normErr.Error(),
-							ErrorType:  "invalid_request_error",
-							ErrorCode:  "tool_arguments_too_large",
-						}
-						cancelStream()
-						break
-					}
-					for _, pre := range preChunks {
-						if err := writeExtraChunk(pre); err != nil {
-							writeErr = err
-							break
-						}
-					}
-					if writeErr != nil {
-						streamStatus = 499
-						streamErrMsg = "客户端在流式输出途中断开连接"
-						cancelStream()
+			if len(events) > 0 {
+				for _, ev := range events {
+					dispatchSSEEvent(ev)
+					if streamStatus != http.StatusOK || sawDone {
 						break
 					}
 				}
-				if suppressCurrent {
-					skipNextBlank = true
-				} else {
-					// 复用上面 decodeChatChunk 的解码结果做思维链镜像、工具规范化与词元计数，每个片段只解析一次 JSON。
-					mirrored := trimmed
-					if chunkObj != nil {
-						mirrorChanged, chunkTxt := mirrorChatChunk(chunkObj)
-						if nRunes := utf8.RuneCountInString(chunkTxt); nRunes > 0 {
-							accRunes += nRunes
-							usageTracker.markOutput(frameSeq)
-						}
-						if normChanged || mirrorChanged {
-							if encoded, encErr := marshalJSONNoEscape(chunkObj); encErr == nil {
-								mirrored = "data: " + string(encoded)
-							}
-						}
-					}
-					lineOut := mirrored + "\n"
-					shouldCommit := headerSent || sawDone || isSubstantiveChatStreamChunk(chunkObj) ||
-						len(preHeaderLines) >= maxPreHeaderSSELines || preHeaderBytes+len(lineOut) > maxPreHeaderSSEBytes
-					if shouldCommit {
-						if !headerSent {
-							if cErr := commitHeaders(); cErr != nil {
-								streamStatus = 499
-								streamErrMsg = "无法向客户端发送响应头"
-								cancelStream()
-								break
-							}
-						}
-						refreshStreamDeadline(w)
-						_, writeErr = io.WriteString(w, lineOut)
-					} else {
-						preHeaderLines = append(preHeaderLines, lineOut)
-						preHeaderBytes += len(lineOut)
-					}
-				}
-			} else {
+			} else if !isDataLine && trimmed != "" && !sseAcc.hasData {
+				// 透传独立于事件之外的 SSE 注释或控制字段行（如 : keepalive、event:），不打断多行 data 组装。
 				lineOut := trimmed + "\n"
+				var writeErr error
 				if headerSent {
 					refreshStreamDeadline(w)
 					_, writeErr = io.WriteString(w, lineOut)
+					if writeErr != nil || flushStream(w) != nil {
+						streamStatus = 499
+						streamErrMsg = "客户端在流式输出途中断开连接"
+						cancelStream()
+						break
+					}
 				} else if len(preHeaderLines) > 0 && len(preHeaderLines) < maxPreHeaderSSELines && preHeaderBytes+len(lineOut) <= maxPreHeaderSSEBytes {
 					preHeaderLines = append(preHeaderLines, lineOut)
 					preHeaderBytes += len(lineOut)
 				}
 			}
-			if headerSent && !suppressCurrent && (writeErr != nil || flushStream(w) != nil) {
-				streamStatus = 499
-				streamErrMsg = "客户端在流式输出途中断开连接"
-				cancelStream()
-				break
-			}
 		}
-		if sawDone {
+		if streamStatus != http.StatusOK || sawDone {
 			break
 		}
 		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if ev, ok := sseAcc.flushEOF(); ok {
+					dispatchSSEEvent(ev)
+					if streamStatus != http.StatusOK || sawDone {
+						break
+					}
+				}
+			}
 			if totalTimedOut.Load() {
 				streamStatus, streamErrMsg = http.StatusGatewayTimeout, fmt.Sprintf("上游流式输出超过单流最大时长上限（%s）", maxStreamDur)
 			} else if watchdog.TimedOut() {

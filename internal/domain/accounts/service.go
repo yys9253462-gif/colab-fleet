@@ -294,8 +294,8 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		globalAsyncQuota = s.resolveGlobalAsyncQuotaProject(ctx, reader)
 	}
 	dirtyAccountIDs := make([]string, 0)
-	totalCU := 0.0
-	usableCU := 0.0
+	balanceViews := make([]ledger.AccountBalanceView, 0, len(raws))
+	isLiveMode := mode == string(core.ModeLive)
 	for _, r := range raws {
 		bal, expSoon, batches, needsPersist := evaluateAccountBatchesReadOnly(batchesByAccount[r.id], r.cuBalance, now)
 		if needsPersist {
@@ -303,36 +303,44 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		}
 		detail := runwayOverview.AccountDetails[r.id]
 		effBurnRate := round4(detail.ActiveBurnRate)
-		if mode == string(core.ModeLive) && effBurnRate <= 0 && r.activeGPUCount == 0 {
+		if isLiveMode && effBurnRate <= 0 && r.activeGPUCount == 0 {
 			effBurnRate = round2(r.burnRate)
 		}
+		var estimatedAvail *float64
+		if r.balanceReported && !(isLiveMode && detail.HasUnknownInflightStart && detail.EffectiveBalance > 0) {
+			val := round4(detail.EstimatedAvailableCU)
+			estimatedAvail = &val
+		}
 		item := AccountOut{
-			ActiveGPUCount:       r.activeGPUCount,
-			ID:                   r.id,
-			Alias:                r.alias,
-			Email:                r.email,
-			EmailMasked:          MaskEmail(r.email),
-			Tier:                 r.tier,
-			Role:                 r.role,
-			StorageAccountID:     nullStringPtr(r.storageID),
-			Status:               r.status,
-			Note:                 r.note,
-			ProxyURLMasked:       nullStringPtr(r.proxyMasked),
-			CUBalanceReported:    r.balanceReported,
-			HasCredentials:       strings.TrimSpace(r.credsEnc) != "" || r.cliManaged,
-			CLIManaged:           r.cliManaged,
-			CLIWebOAuth:          r.cliManaged && r.publicBinding,
-			CUBalance:            bal,
-			CUTotalGranted:       round4(r.cuTotalGranted),
-			ExpiringSoonCU:       expSoon,
-			BurnRatePerHour:      effBurnRate,
-			CurrentRunwayHours:   detail.CurrentRunwayHours,
-			HasUnconfirmedExpiry: hasUnconfirmedBatchItems(batches),
-			CooldownUntil:        nullStringPtr(r.cooldownUntil),
-			LastError:            nullStringPtr(r.lastError),
-			Batches:              batches,
-			CreatedAt:            r.createdAt,
-			UpdatedAt:            r.updatedAt,
+			ActiveGPUCount:          r.activeGPUCount,
+			ID:                      r.id,
+			Alias:                   r.alias,
+			Email:                   r.email,
+			EmailMasked:             MaskEmail(r.email),
+			Tier:                    r.tier,
+			Role:                    r.role,
+			StorageAccountID:        nullStringPtr(r.storageID),
+			Status:                  r.status,
+			Note:                    r.note,
+			ProxyURLMasked:          nullStringPtr(r.proxyMasked),
+			CUBalanceReported:       r.balanceReported,
+			HasCredentials:          strings.TrimSpace(r.credsEnc) != "" || r.cliManaged,
+			CLIManaged:              r.cliManaged,
+			CLIWebOAuth:             r.cliManaged && r.publicBinding,
+			CUBalance:               bal,
+			CUTotalGranted:          round4(r.cuTotalGranted),
+			ExpiringSoonCU:          expSoon,
+			BurnRatePerHour:         effBurnRate,
+			InflightCU:              round4(detail.InflightCU),
+			EstimatedAvailableCU:    estimatedAvail,
+			HasUnknownInflightStart: detail.HasUnknownInflightStart,
+			CurrentRunwayHours:      detail.CurrentRunwayHours,
+			HasUnconfirmedExpiry:    hasUnconfirmedBatchItems(batches),
+			CooldownUntil:           nullStringPtr(r.cooldownUntil),
+			LastError:               nullStringPtr(r.lastError),
+			Batches:                 batches,
+			CreatedAt:               r.createdAt,
+			UpdatedAt:               r.updatedAt,
 		}
 		item.setBalanceObservation(mode, r.observedAt, r.officialSnapshot)
 		item.InventoryWarning = inventoryWarning(mode, r.inventory)
@@ -340,15 +348,18 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		item.applyGlobalAsyncQuotaFallback(mode, globalAsyncQuota)
 		item.EstimatedHoursByGPU, item.RecommendedGPU = ComputeRunwayMetricsWithEntitlements(bal, r.tier, r.role, item.Entitlements)
 		items = append(items, item)
-		// 全池剩余与可调度余额统一口径：排除冻结/暂停/禁用/过期与未公开余额账号，与 /api/ledger/summary 保持 100% 同源一致。
-		isDisabled := r.status == "frozen" || r.status == "paused" || r.status == "disabled" || r.status == "expired"
-		if !isDisabled && r.balanceReported {
-			totalCU += bal
-			if r.role == "compute" || r.role == "hybrid" {
-				usableCU += bal
-			}
-		}
+		balanceViews = append(balanceViews, ledger.AccountBalanceView{
+			ID:                r.id,
+			Role:              r.role,
+			Status:            r.status,
+			CUBalance:         bal,
+			CUBalanceReported: r.balanceReported,
+		})
 	}
+	// 全池剩余、可调度余额与已知/未知余额账号计数完全复用账本同源口径，确保总览与账本零偏差。
+	balSummary := ledger.SummarizeAccountBalancesDetailed(balanceViews)
+	totalCU := balSummary.TotalCU
+	usableCU := balSummary.DispatchableCU
 
 	activeBillingCnt := runwayOverview.ActiveNodeCount
 	totalBurnRate := runwayOverview.TotalBurnRate
@@ -404,6 +415,9 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		Mode:                         mode,
 		TotalCUBalance:               round4(totalCU),
 		UsableCUBalance:              round4(usableCU),
+		BalancePartial:               balSummary.BalancePartial,
+		KnownBalanceAccounts:         balSummary.KnownBalanceAccounts,
+		UnknownBalanceAccounts:       balSummary.UnknownBalanceAccounts,
 		ActiveBillingNodesCount:      activeBillingCnt,
 		TotalBurnRateCUPerHour:       totalBurnRate,
 		PoolRunwayHoursAtCurrentBurn: runway,
@@ -453,35 +467,53 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 		_ = s.persistDirtyAccountBatches(ctx, []string{id}, now)
 	}
 	effBurnRate := s.querySingleAccountModeBurnRate(ctx, reader, id, mode, burnRate, activeGPUCount)
+	isLiveMode := mode == string(core.ModeLive)
 	var currentRunway *float64
-	if effBurnRate > 0 && balanceReported {
-		bs, _ := cu.Load(ctx, reader, id, now)
-		if detail, rErr := ledger.ComputeAccountRunway(ctx, reader, id, mode, bs, bal, observedAt.String, effBurnRate, balanceReported, now); rErr == nil {
-			currentRunway = detail.CurrentRunwayHours
+	var estimatedAvail *float64
+	var inflightCU float64
+	var hasUnknownInflightStart bool
+	if balanceReported {
+		if effBurnRate > 0 {
+			bs, _ := cu.Load(ctx, reader, id, now)
+			if detail, rErr := ledger.ComputeAccountRunway(ctx, reader, id, mode, bs, bal, observedAt.String, effBurnRate, balanceReported, now); rErr == nil {
+				currentRunway = detail.CurrentRunwayHours
+				inflightCU = round4(detail.InflightCU)
+				hasUnknownInflightStart = detail.HasUnknownInflightStart
+				if !(isLiveMode && detail.HasUnknownInflightStart && detail.EffectiveBalance > 0) {
+					val := round4(detail.EstimatedAvailableCU)
+					estimatedAvail = &val
+				}
+			}
+		} else {
+			val := round4(bal)
+			estimatedAvail = &val
 		}
 	}
 	item := &AccountOut{
-		ActiveGPUCount:       activeGPUCount,
-		ID:                   id,
-		Alias:                alias,
-		Email:                email,
-		EmailMasked:          MaskEmail(email),
-		Tier:                 tier,
-		Role:                 role,
-		StorageAccountID:     nullStringPtr(storageID),
-		Status:               status,
-		Note:                 note,
-		ProxyURLMasked:       nullStringPtr(proxyMasked),
-		CUBalanceReported:    balanceReported,
-		HasCredentials:       strings.TrimSpace(credsEnc) != "" || cliManaged,
-		CLIManaged:           cliManaged,
-		CLIWebOAuth:          cliManaged && publicBinding,
-		CUBalance:            bal,
-		CUTotalGranted:       round4(cuTotalGranted),
-		ExpiringSoonCU:       expSoon,
-		BurnRatePerHour:      effBurnRate,
-		CurrentRunwayHours:   currentRunway,
-		HasUnconfirmedExpiry: hasUnconfirmedBatchItems(batches),
+		ActiveGPUCount:          activeGPUCount,
+		ID:                      id,
+		Alias:                   alias,
+		Email:                   email,
+		EmailMasked:             MaskEmail(email),
+		Tier:                    tier,
+		Role:                    role,
+		StorageAccountID:        nullStringPtr(storageID),
+		Status:                  status,
+		Note:                    note,
+		ProxyURLMasked:          nullStringPtr(proxyMasked),
+		CUBalanceReported:       balanceReported,
+		HasCredentials:          strings.TrimSpace(credsEnc) != "" || cliManaged,
+		CLIManaged:              cliManaged,
+		CLIWebOAuth:             cliManaged && publicBinding,
+		CUBalance:               bal,
+		CUTotalGranted:          round4(cuTotalGranted),
+		ExpiringSoonCU:          expSoon,
+		BurnRatePerHour:         effBurnRate,
+		InflightCU:              inflightCU,
+		EstimatedAvailableCU:    estimatedAvail,
+		HasUnknownInflightStart: hasUnknownInflightStart,
+		CurrentRunwayHours:      currentRunway,
+		HasUnconfirmedExpiry:    hasUnconfirmedBatchItems(batches),
 		CooldownUntil:        nullStringPtr(cooldownUntil),
 		LastError:            nullStringPtr(lastError),
 		Batches:              batches,

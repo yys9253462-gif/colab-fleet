@@ -1364,6 +1364,36 @@ func (s *Service) resolveModelTargetsWithAffinity(ctx context.Context, cfg Gatew
 	reqMod := strings.ToLower(strings.TrimSpace(requestedModality))
 	cleanModel := strings.TrimSpace(modelName)
 
+	// 精确部署锁定路由（X-Nexus-Deployment-ID）：在完成密钥鉴权与模型白名单核验后，
+	// 严格仅筛选目标 deployment_id；不存在/不匹配/无权/不在线时直接返回明确错误，绝不静默回退或负载均衡到同名池其他实例。
+	if reqDepID := requestedDeploymentIDFromContext(ctx); reqDepID != "" {
+		for _, t := range all {
+			if t.DeploymentID != reqDepID {
+				continue
+			}
+			if !keyAllowsModelName(allowed, t.ModelName) {
+				return nil, cfg.RoutingStrategy, ErrModelNotAllowed
+			}
+			lvl := modelNameMatchLevel(t.ModelName, cleanModel)
+			if lvl == 0 || (lvl < 3 && strings.Contains(cleanModel, "/")) {
+				return nil, cfg.RoutingStrategy, fmt.Errorf("%w：部署 %s 承载的是「%s」，与请求模型「%s」不符", ErrDeploymentModelMismatch, reqDepID, t.ModelName, cleanModel)
+			}
+			actual := effectiveTargetModality(t, reqMod)
+			if actual != reqMod {
+				return nil, cfg.RoutingStrategy, &ModalityMismatchError{
+					Model:             cleanModel,
+					RequestedModality: reqMod,
+					ActualModality:    actual,
+				}
+			}
+			if s.IsCircuitOpen(t.NodeID) || s.IsDeploymentCircuitOpen(deploymentCircuitKey(t)) {
+				return nil, cfg.RoutingStrategy, fmt.Errorf("%w（部署 %s）", ErrDeploymentUnavailable, reqDepID)
+			}
+			return []RouteTarget{t}, cfg.RoutingStrategy, nil
+		}
+		return nil, cfg.RoutingStrategy, fmt.Errorf("%w（部署 %s）", ErrDeploymentNotFound, reqDepID)
+	}
+
 	sameModMatched := make([]RouteTarget, 0)
 	otherModMatch := ""
 	otherBestLevel := 0

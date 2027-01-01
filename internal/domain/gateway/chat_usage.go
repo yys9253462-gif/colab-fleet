@@ -105,14 +105,15 @@ func (u *streamUsageTracker) observe(usage map[string]any, frameSeq int) {
 	}
 	if ct < 0 && total >= 0 && u.hasResolvedPrompt && total >= u.prompt {
 		derived := total - u.prompt
-		if !u.hasDirectComp || derived >= u.comp {
+		// 累计推导值同样保持非递减：只要此前已解析出更高输出词元（无论直接实报还是推导），绝不允许后续较低推导覆写下界。
+		if !u.hasResolvedComp || derived >= u.comp {
 			u.comp = derived
 			u.hasResolvedComp = true
 			u.compObservedFrame = frameSeq
 		}
 	} else if pt < 0 && total >= 0 && u.hasResolvedComp && total >= u.comp {
 		derived := total - u.comp
-		if !u.hasDirectPrompt || derived > u.prompt {
+		if !u.hasResolvedPrompt || derived > u.prompt {
 			u.prompt = derived
 			u.hasResolvedPrompt = true
 		}
