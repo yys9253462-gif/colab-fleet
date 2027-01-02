@@ -236,6 +236,7 @@ const maxParsedTokenCount = 1_000_000_000
 var (
 	reAnthropicInputPlusOutput = regexp.MustCompile(`(?i)input length and\s+` + "`?" + `max_tokens` + "`?" + `\s+exceed context limit:\s*(\d+)\s*\+\s*(\d+)\s*>\s*(\d+)`)
 	reAnthropicPromptTooLong   = regexp.MustCompile(`(?i)prompt is too long:\s*(\d+)\s*tokens?\s*>\s*(\d+)`)
+	reStrataCombinedOverflow   = regexp.MustCompile(`(?i)\b(?:prompt|input)\s*\(\s*(\d+)(?:\s*tokens?)?\s*\)\s*\+\s*max(?:[\s_]+(?:completion|new|output))?[\s_]+tokens?\s*\(\s*(\d+)(?:\s*tokens?)?\s*\)\s*(?:>|exceeds?)\s*(?:(?:the\s+)?(?:available\s+)?context(?:\s+(?:window|limit|length|size))?\s*(?:is|of)?\s*[:=(]?\s*)?(\d+)(?:\s*tokens?)?\)?`)
 	reVLLMClassicBreakdown     = regexp.MustCompile(`(?i)maximum context length is\s*(\d+)\s*tokens?.*?\((\d+)\s+in the messages,\s*(\d+)\s+in the completion\)`)
 	reVLLMMaxTokensTooLarge    = regexp.MustCompile(`(?i)'?(?:max_tokens|max_completion_tokens)'?(?:\s+or\s+'?(?:max_completion_tokens|max_tokens)'?)?\s+is too large:\s*(\d+)`)
 	reTGICombinedOverflow      = regexp.MustCompile(`(?i)must be\s*<=\s*(\d+).*?given:\s*(\d+)\s+` + "`?" + `inputs` + "`?" + `\s+tokens?\s+and\s+(\d+)\s+` + "`?" + `max_new_tokens` + "`?")
@@ -251,9 +252,9 @@ var (
 	rePromptShort        = regexp.MustCompile(`(?i)\b(?:prompt|input|request)\s+(\d+)\s*(?:\+|/|tokens?\b)`)
 	reInMessagesTokens   = regexp.MustCompile(`(?i)\b(\d+)\s+in the messages\b`)
 
-	reMaxTokensKV         = regexp.MustCompile(`(?i)\b(?:max_tokens|max_completion_tokens|max_new_tokens|requested_max_tokens|n_predict)\s*[:=(]\s*(\d+)`)
-	reMaxTokensPhrase     = regexp.MustCompile(`(?i)\b(?:max_tokens|max_completion_tokens|max_new_tokens)\s+(?:is\s+|of\s+)?(\d+)\b`)
-	reMaxTokensLeading    = regexp.MustCompile(`(?i)\b(\d+)\s*(?:max_tokens|max_completion_tokens|max_new_tokens)\b`)
+	reMaxTokensKV         = regexp.MustCompile(`(?i)\b(?:max[\s_]+tokens|max[\s_]+completion[\s_]+tokens|max[\s_]+new[\s_]+tokens|requested[\s_]+max[\s_]+tokens|n_predict)\s*[:=(]\s*(\d+)(?:\s*tokens?)?\)?`)
+	reMaxTokensPhrase     = regexp.MustCompile(`(?i)\b(?:max[\s_]+tokens|max[\s_]+completion[\s_]+tokens|max[\s_]+new[\s_]+tokens)\s+(?:is\s+|of\s+)?(\d+)\b`)
+	reMaxTokensLeading    = regexp.MustCompile(`(?i)\b(\d+)\s*(?:max[\s_]+tokens|max[\s_]+completion[\s_]+tokens|max[\s_]+new[\s_]+tokens)\b`)
 	reInCompletionTokens  = regexp.MustCompile(`(?i)\b(\d+)\s+in the completion\b`)
 	reOutputLimitKV       = regexp.MustCompile(`(?i)\b(?:max_output_tokens|output_limit|max_allowed_output_tokens)\s*[:=]\s*(\d+)`)
 	reOutputLimitPhrase   = regexp.MustCompile(`(?i)\b(?:maximum|max)\s+(?:allowed\s+)?(?:number\s+of\s+)?(?:output|completion|generation)\s+(?:tokens?|length|limit)\s*(?:is|of)?\s*[:=(]?\s*(\d+)`)
@@ -482,9 +483,10 @@ func InspectUpstreamContextOverflow(rawBody []byte) UpstreamContextOverflowInfo 
 		">",
 	)
 	hasPromptAndOutputSum := (containsAnySubstr(low, "prompt", "input") &&
-		containsAnySubstr(low, "max_tokens", "max_completion_tokens", "max_new_tokens", "in the completion") &&
+		containsAnySubstr(low, "max_tokens", "max tokens", "max_completion_tokens", "max completion tokens", "max_new_tokens", "max new tokens", "in the completion") &&
 		containsAnySubstr(low, "+", " and ", "combined", "total", "in the messages")) ||
 		reAnthropicInputPlusOutput.MatchString(msg) ||
+		reStrataCombinedOverflow.MatchString(msg) ||
 		reVLLMClassicBreakdown.MatchString(msg) ||
 		reTGICombinedOverflow.MatchString(msg)
 
@@ -599,6 +601,8 @@ func InspectUpstreamContextOverflow(rawBody []byte) UpstreamContextOverflowInfo 
 			"exceeds maximum prompt length",
 			"exceeds the maximum prompt length",
 			"input tokens + max_tokens",
+			"input tokens + max tokens",
+			"prompt tokens + max tokens",
 			"input tokens + max_completion_tokens",
 		) ||
 		hasPromptAndOutputSum
@@ -630,6 +634,16 @@ func InspectUpstreamContextOverflow(rawBody []byte) UpstreamContextOverflowInfo 
 		}
 		if info.ContextLimit == 0 {
 			info.ContextLimit = parsePositiveTokenInt(m[2])
+		}
+	} else if m := reStrataCombinedOverflow.FindStringSubmatch(msg); len(m) == 4 {
+		if info.InputTokens == 0 {
+			info.InputTokens = parsePositiveTokenInt(m[1])
+		}
+		if info.MaxTokens == 0 {
+			info.MaxTokens = parsePositiveTokenInt(m[2])
+		}
+		if info.ContextLimit == 0 {
+			info.ContextLimit = parsePositiveTokenInt(m[3])
 		}
 	} else if m := reVLLMClassicBreakdown.FindStringSubmatch(msg); len(m) == 4 {
 		if info.ContextLimit == 0 {
@@ -708,9 +722,10 @@ func InspectUpstreamContextOverflow(rawBody []byte) UpstreamContextOverflowInfo 
 	// 5. 根据可信数值与原文语义精准划分溢出种类。
 	mentionsNoOutputRoom := containsAnySubstr(low, "no room for output", "leaving 0", "0 tokens for output", "无输出空间")
 	mentionsCombinedBudget := hasPromptAndOutputSum ||
+		reStrataCombinedOverflow.MatchString(msg) ||
 		reVLLMMaxTokensTooLarge.MatchString(msg) ||
 		reSumExceedsLimit.MatchString(msg) ||
-		(containsAnySubstr(low, "max_tokens", "max_completion_tokens", "max_new_tokens", "in the completion") && !mentionsNoOutputRoom)
+		(containsAnySubstr(low, "max_tokens", "max tokens", "max_completion_tokens", "max completion tokens", "max_new_tokens", "max new tokens", "in the completion") && !mentionsNoOutputRoom)
 	mentionsInputOnly := containsAnySubstr(low,
 		"prompt is too long",
 		"prompt too long",

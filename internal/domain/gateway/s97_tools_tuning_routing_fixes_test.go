@@ -215,6 +215,50 @@ func TestS97ToolsTuningRouting_Issue99_ContextOverflowClassification(t *testing.
 				wantRecoveryHint: "input length and `max_tokens` exceed context limit: 1024 + 131072 > 131072",
 			},
 			{
+				name:             "Strata官方原文空格max_tokens含建议130040不得误抓建议值",
+				status:           400,
+				body:             `{"error":{"message":"request exceeds the context window: prompt (1024 tokens) + max tokens (131072) exceeds the context (131072); requests are never truncated. Send a smaller max_tokens (at most 130040 here), or add \"fit_max_tokens\": true to the model's strata-<model>.json to shorten it to the room left (#545)","type":"invalid_request_error"}}`,
+				wantErrCode:      "context_length_exceeded",
+				wantKind:         ContextOverflowInputPlusOutput,
+				wantInput:        1024,
+				wantMaxTokens:    131072,
+				wantContextLimit: 131072,
+				wantRecoveryHint: "input length and `max_tokens` exceed context limit: 1024 + 131072 > 131072",
+			},
+			{
+				name:             "Strata官方原文空格max_tokens替换建议130048仍取原请求131072",
+				status:           400,
+				body:             `{"error":{"message":"request exceeds the context window: prompt (1024 tokens) + max tokens (131072) exceeds the context (131072); requests are never truncated. Send a smaller max_tokens (at most 130048 here), or add \"fit_max_tokens\": true to the model's strata-<model>.json to shorten it to the room left (#545)","type":"invalid_request_error"}}`,
+				wantErrCode:      "context_length_exceeded",
+				wantKind:         ContextOverflowInputPlusOutput,
+				wantInput:        1024,
+				wantMaxTokens:    131072,
+				wantContextLimit: 131072,
+				wantRecoveryHint: "input length and `max_tokens` exceed context limit: 1024 + 131072 > 131072",
+			},
+			{
+				name:             "Strata精简空格max_tokens无后续建议句",
+				status:           400,
+				body:             `{"error":{"message":"request exceeds the context window: prompt (1024 tokens) + max tokens (131072) exceeds the context (131072)","type":"invalid_request_error"}}`,
+				wantErrCode:      "context_length_exceeded",
+				wantKind:         ContextOverflowInputPlusOutput,
+				wantInput:        1024,
+				wantMaxTokens:    131072,
+				wantContextLimit: 131072,
+				wantRecoveryHint: "input length and `max_tokens` exceed context limit: 1024 + 131072 > 131072",
+			},
+			{
+				name:             "仅含建议at_most数字且缺原请求预算不得误填MaxTokens",
+				status:           400,
+				body:             `{"error":{"message":"request exceeds the context window: prompt (1024 tokens) exceeds budget for context (131072); Send a smaller max_tokens (at most 130048 here)","type":"invalid_request_error"}}`,
+				wantErrCode:      "context_length_exceeded",
+				wantKind:         ContextOverflowInputPlusOutput,
+				wantInput:        1024,
+				wantMaxTokens:    0,
+				wantContextLimit: 131072,
+				wantRecoveryHint: "",
+			},
+			{
 				name:             "llamaCpp结构化类型加字段",
 				status:           400,
 				body:             `{"error":{"type":"exceed_context_size_error","code":"context_length_exceeded","message":"request (518 tokens) exceeds the available context size (512 tokens), try increasing it","n_prompt_tokens":518,"n_ctx":512}}`,
@@ -369,6 +413,12 @@ func TestS97ToolsTuningRouting_Issue99_ContextOverflowClassification(t *testing.
 			case "strata_input_plus_output":
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":{"message":"request exceeds the context window: prompt (1024) + max_tokens (131072) > 131072"}}`))
+			case "strata_official_space_130040":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"request exceeds the context window: prompt (1024 tokens) + max tokens (131072) exceeds the context (131072); requests are never truncated. Send a smaller max_tokens (at most 130040 here), or add \"fit_max_tokens\": true to the model's strata-<model>.json to shorten it to the room left (#545)"}}`))
+			case "strata_official_space_130048":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"request exceeds the context window: prompt (1024 tokens) + max tokens (131072) exceeds the context (131072); requests are never truncated. Send a smaller max_tokens (at most 130048 here), or add \"fit_max_tokens\": true to the model's strata-<model>.json to shorten it to the room left (#545)"}}`))
 			case "llama_structured":
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = w.Write([]byte(`{"error":{"type":"exceed_context_size_error","code":"context_length_exceeded","message":"request rejected due to context size"}}`))
@@ -431,15 +481,21 @@ func TestS97ToolsTuningRouting_Issue99_ContextOverflowClassification(t *testing.
 			}
 		}
 
-		// 2. Strata 输入加输出预算超窗：Anthropic 保留 input length and max_tokens 可恢复语义
-		scenario.Store("strata_input_plus_output")
-		for _, stream := range []bool{false, true} {
-			aRec := callAnthropic(stream)
-			aBody := aRec.Body.String()
-			if aRec.Code != http.StatusBadRequest ||
-				!strings.Contains(aBody, `"code":"context_length_exceeded"`) ||
-				!strings.Contains(aBody, "input length and `max_tokens` exceed context limit: 1024 + 131072 > 131072") {
-				t.Fatalf("Anthropic Strata 输入加输出超窗 stream=%v 语义不符: code=%d body=%s", stream, aRec.Code, aBody)
+		// 2. Strata 输入加输出预算超窗（含官方真实空格 max tokens 原文及不同建议值反对照）：Anthropic 保留可恢复语义且不误用建议数字
+		for _, sc := range []string{"strata_input_plus_output", "strata_official_space_130040", "strata_official_space_130048"} {
+			scenario.Store(sc)
+			for _, stream := range []bool{false, true} {
+				aRec := callAnthropic(stream)
+				aBody := aRec.Body.String()
+				if aRec.Code != http.StatusBadRequest ||
+					!strings.Contains(aBody, `"type":"invalid_request_error"`) ||
+					!strings.Contains(aBody, `"code":"context_length_exceeded"`) ||
+					!strings.Contains(aBody, "input length and `max_tokens` exceed context limit: 1024 + 131072 > 131072") {
+					t.Fatalf("Anthropic Strata 合计超窗[%s] stream=%v 语义不符: code=%d body=%s", sc, stream, aRec.Code, aBody)
+				}
+				if strings.Contains(aBody, "exceed context limit: 1024 + 130040") || strings.Contains(aBody, "exceed context limit: 1024 + 130048") {
+					t.Fatalf("Anthropic Strata 合计超窗[%s] stream=%v 不得把建议较小预算误当作原请求预算: %s", sc, stream, aBody)
+				}
 			}
 		}
 
